@@ -229,15 +229,14 @@ inline bool windowsScriptHostImage(const std::wstring& image) {
         matches(GetSystemWow64DirectoryW(directory, MAX_PATH));
 }
 
-inline bool scriptHostRunsVbs(HANDLE host, const std::wstring& hostImage,
-    const std::wstring& scriptPath, DWORD steamPid) {
-    if (!absoluteVbsPath(scriptPath) || !steamPid || !windowsScriptHostImage(hostImage) ||
-        !alive(host) || parent(host) != steamPid) return false;
+inline std::wstring scriptHostVbsOperand(HANDLE host, const std::wstring& hostImage, DWORD steamPid) {
+    if (!steamPid || !windowsScriptHostImage(hostImage) ||
+        !alive(host) || parent(host) != steamPid) return {};
     const auto command = commandLine(host);
-    if (!command || command->empty()) return false;
+    if (!command || command->empty()) return {};
     int count = 0;
     const auto args = CommandLineToArgvW(command->c_str(), &count);
-    if (!args) return false;
+    if (!args) return {};
     const auto freeArguments = [](LPWSTR* value) noexcept { LocalFree(value); };
     const std::unique_ptr<LPWSTR, decltype(freeArguments)> ownedArguments(args, freeArguments);
     // Check the script operand, not a matching path passed as a script argument.
@@ -246,7 +245,14 @@ inline bool scriptHostRunsVbs(HANDLE host, const std::wstring& hostImage,
         const auto arg = args[i];
         if (_wcsicmp(arg, L"//B") && _wcsicmp(arg, L"//I") && _wcsicmp(arg, L"//NoLogo")) break;
     }
-    return i < count && samePath(scriptPath, args[i]) && alive(host);
+    if (i == count) return {};
+    std::wstring operand(args[i]);
+    return absoluteVbsPath(operand) && alive(host) ? operand : std::wstring{};
+}
+
+inline bool scriptHostRunsVbs(HANDLE host, const std::wstring& hostImage,
+    const std::wstring& scriptPath, DWORD steamPid) {
+    return absoluteVbsPath(scriptPath) && samePath(scriptHostVbsOperand(host, hostImage, steamPid), scriptPath);
 }
 }
 
@@ -438,7 +444,7 @@ class ProcessOwner final {
     // Only the existing source owner can combine its actual fresh observation
     // with held process facts. Caller-constructed source DTOs cannot mint this.
     ProcessGroupCapture acquireGroup(const std::shared_ptr<ProcessLease>&,
-        const ProcessGroupSeed&) const;
+        const ProcessGroupSeed&, DWORD nativePrimaryPid) const;
 public:
     ProcessOwner(const ProcessOwner&) = delete;
     ProcessOwner& operator=(const ProcessOwner&) = delete;
