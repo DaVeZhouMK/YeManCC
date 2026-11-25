@@ -209,6 +209,45 @@ inline std::optional<std::wstring> commandLine(HANDLE h) {
     const std::wstring out(value->buffer, value->length / sizeof(wchar_t));
     return out.find(L'\0') == std::wstring::npos ? std::optional<std::wstring>(out) : std::nullopt;
 }
+
+inline bool absoluteVbsPath(const std::wstring& path) noexcept {
+    if (path.size() < 8 || path.find(L'\0') != std::wstring::npos) return false;
+    const auto drive = path[0];
+    return ((drive >= L'A' && drive <= L'Z') || (drive >= L'a' && drive <= L'z')) &&
+        path[1] == L':' && (path[2] == L'\\' || path[2] == L'/') &&
+        _wcsicmp(path.c_str() + path.size() - 4, L".vbs") == 0;
+}
+
+inline bool windowsScriptHostImage(const std::wstring& image) {
+    wchar_t directory[MAX_PATH];
+    const auto matches = [&](UINT size) {
+        if (!size || size >= MAX_PATH) return false;
+        const std::wstring prefix(directory, size);
+        return samePath(image, prefix + L"\\wscript.exe") || samePath(image, prefix + L"\\cscript.exe");
+    };
+    return matches(GetSystemDirectoryW(directory, MAX_PATH)) ||
+        matches(GetSystemWow64DirectoryW(directory, MAX_PATH));
+}
+
+inline bool scriptHostRunsVbs(HANDLE host, const std::wstring& hostImage,
+    const std::wstring& scriptPath, DWORD steamPid) {
+    if (!absoluteVbsPath(scriptPath) || !steamPid || !windowsScriptHostImage(hostImage) ||
+        !alive(host) || parent(host) != steamPid) return false;
+    const auto command = commandLine(host);
+    if (!command || command->empty()) return false;
+    int count = 0;
+    const auto args = CommandLineToArgvW(command->c_str(), &count);
+    if (!args) return false;
+    const auto freeArguments = [](LPWSTR* value) noexcept { LocalFree(value); };
+    const std::unique_ptr<LPWSTR, decltype(freeArguments)> ownedArguments(args, freeArguments);
+    // Check the script operand, not a matching path passed as a script argument.
+    int i = 1;
+    for (; i < count; ++i) {
+        const auto arg = args[i];
+        if (_wcsicmp(arg, L"//B") && _wcsicmp(arg, L"//I") && _wcsicmp(arg, L"//NoLogo")) break;
+    }
+    return i < count && samePath(scriptPath, args[i]) && alive(host);
+}
 }
 
 class ProcessOwner;
