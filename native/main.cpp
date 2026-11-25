@@ -84973,7 +84973,11 @@ static FanReadyDelivery fanHostScheduleEmergencyResume(unsigned long long shared
             return FanReadyDelivery::Idle; // Close completion owns the next edge.
         }
         if(fanHostScheduleFanResume(generation).awaitingPower)return FanReadyDelivery::Deferred;
-        if(fanActivityIntentPresent())ipc_emit("fan.resume-ready", {{"generation",generation},{"scope","fan-only"}});
+        if(fanActivityIntentPresent()){
+            // Preserve a wake accepted for this boundary even if the Fan IPC is lost.
+            if(g_fanPhysicalWake.claimReady(generation))publishSharedFanWake(generation);
+            ipc_emit("fan.resume-ready", {{"generation",generation},{"scope","fan-only"}});
+        }
         return FanReadyDelivery::Settled;
     }
     // A newer 506/507 pair can form within the same public generation after S4.

@@ -212,6 +212,27 @@ static void testSharedFanProjection(){
  check("wrong shared generation hides the old Fan wake",projected()==0);
  --sharedGeneration;dispatchFact(506,120);drain();
  check("new physical sleep retires the old projected Fan wake",projected()==0);
+
+ reset();active=true;
+ dispatchFact(506,100);drain();
+ const auto privateSleep=currentFanPowerGeneration();
+ fanHostScheduleEmergencyResume(sharedGeneration);
+ check("Win5 unpaired 506 cannot use a pre-existing public Ready as a new wake",
+       g_fanPhysicalWake.awaitingWake(privateSleep)&&!fanHostPowerMayWrite()&&projected()==0&&resumes.empty());
+
+ reset();active=true;
+ g_fanPhysicalWake.confirmedSuspend(sharedGeneration);
+ const auto sharedSleep=currentFanPowerGeneration();
+ fanHostQueueSuspend("fixture-public-suspend",sharedSleep);
+ dispatchFact(506,100);drain();
+ // An admitted public wake can outlive the optional Fan notification.
+ const auto delivery=fanHostScheduleEmergencyResume(sharedGeneration);
+ check("confirmed public wake without 507 publishes durable Fan readiness",
+       delivery==FanReadyDelivery::Settled&&resumes==::std::vector<unsigned long long>{sharedSleep}&&
+       !g_fanPhysicalWake.physical(sharedSleep)&&projected()==sharedSleep&&projectedPowerEvents.size()==1);
+ dispatchFact(506,120);drain();
+ check("a subsequent private sleep retires the projected public Fan wake",
+       currentFanPowerGeneration()>sharedSleep&&projected()==0&&!fanHostPowerMayWrite());
 }
 static void testSharedPower(){
  testSharedFanProjection();
