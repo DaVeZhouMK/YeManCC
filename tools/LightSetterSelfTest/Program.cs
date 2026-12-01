@@ -138,6 +138,12 @@ internal static class LightSetterSelfTest
     }
     public static void Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--aya-oem-restore")
+        {
+            var ayaChecks = AyaneoOemLightingRestoreTests.Run();
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = true, checks = ayaChecks, hardwareWrites = false, HCAssemblyLoaded = false }));
+            return;
+        }
         if (args.Length == 1 && args[0] == "--apex-hid-v2") { ApexLightingTests.Run(); return; }
         if (args.Length == 1 && args[0] == "--aokzoe-hid-v2-reenable") { AokzoeLightingTests.Run(); return; }
         if (args.Length != 0)

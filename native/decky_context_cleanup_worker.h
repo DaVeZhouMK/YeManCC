@@ -210,18 +210,20 @@ inline Json dispatch(const steamsession::Session& steam,bool fromUi,const std::s
     }catch(const nlohmann::json::exception& error){result["protocolError"]=error.id;}
     catch(const std::exception& error){const std::string reason=error.what();if(reason.starts_with("decky-cleanup-worker-")&&reason.size()<=96)result["reason"]=reason;}
     catch(...){/* Unknown dispatch state stays uncertain; never replay it. */}
-    const auto workFinishedAt=lifecycle?GetTickCount64():0ull;
+    const auto workFinishedAt=GetTickCount64();
     if(listenerWork)listenerWork->cancel();
     owner.requestCancel();reader.requestCancel();const auto stopped=owner.stop(0,400);const auto readStopped=reader.stop(200);
     // Use only the existing query handle after teardown. Do not wait for a
     // sample or report an in-flight CPU total as the cost of the whole child.
     FILETIME created{},exited{},kernel{},user{};
-    const bool childCpuKnown=lifecycle&&stopped.fullyDestroyed&&readStopped&&child.value&&
+    const bool childCpuKnown=stopped.fullyDestroyed&&readStopped&&child.value&&
         WaitForSingleObject(child.value,0)==WAIT_OBJECT_0&&GetProcessTimes(child.value,&created,&exited,&kernel,&user);
     if(child.value)CloseHandle(child.value);child.value=nullptr;
     const auto snapshot=owner.snapshot();const bool destroyed=stopped.fullyDestroyed&&readStopped&&snapshot.handles==0&&snapshot.pendingIo==0&&snapshot.jobActiveProcesses==0;
     commandChild.confirmed(destroyed);
-    if(lifecycle)try{
+    // Only the parent can attest to its timings and resource return.
+    result.erase("cleanupWorkerTiming");
+    try{
         Json timing={{"workMs",workFinishedAt-startedAt},{"cleanupMs",GetTickCount64()-workFinishedAt}};
         if(destroyed&&childCpuKnown){
             const auto ticks=[](const FILETIME& t){return (static_cast<unsigned long long>(t.dwHighDateTime)<<32)|t.dwLowDateTime;};

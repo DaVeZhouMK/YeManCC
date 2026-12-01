@@ -106,7 +106,7 @@ const functions = new Set(['steamReadVisible', 'detectSteamState', 'acceptSteamS
   'retireSteamObservation', 'cancelSteamPowerWait', 'confirmSteamState', 'launch', 'showNotice',
   'switchSteamMode', 'toggleSteamPower', 'steamActionText']);
 const variables = new Set(['running', 'steamUiState', 'steamPendingTarget', 'steamReadEpoch', 'steamEventTimer',
-  'steamObservationEpoch', 'steamStateReadBusy', 'steamObservationCancellation', 'steamObservationScopePending',
+  'steamObservationEpoch', 'steamStateReadBusy', 'steamObservationCancellation', 'steamObservationBlocked',
   'steamStateRefreshQueued', 'steamReadBudget', 'steamLastStatusRead', 'steamForceObservation', 'busy', 'errMsg',
   'steamRunKnown', 'steamStateStale', 'steamChecking', 'noticeTimer', 'steamConfirmation', 'steamConfirmationHint',
   'steamActive', 'steamPowerIntent', 'steamPowerPending', 'steamVisibilitySeedPending', 'STEAM_CONFIRM_TIMEOUT_MS',
@@ -312,24 +312,30 @@ if(shortcutOnly){
  const moduleCode=(rel)=>{const ast=ts.createSourceFile(rel,shortcutSources[rel],ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);return transformSync(ast.statements.filter(n=>!ts.isImportDeclaration(n)).map(n=>n.getText(ast)).join('\n'),{loader:'ts',format:'cjs'}).code;};
  const runtimeCode=moduleCode(runtimeRel),actionsCode=moduleCode(actionsRel);
  const fan={exports:{}};vm.runInNewContext(moduleCode(fanRel),{module:fan,exports:fan.exports});
- const powerModule={exports:{}};vm.runInNewContext(moduleCode(powerRel),{module:powerModule,exports:powerModule.exports,queueMicrotask,setTimeout,clearTimeout});
- function shortcutFixture(f,path='X:/Steam/steam.exe',realPower=false){
+ const powerModule={exports:{}};vm.runInNewContext(moduleCode(powerRel),{module:powerModule,exports:powerModule.exports,queueMicrotask,setTimeout,clearTimeout,AbortController});
+ function shortcutFixture(f,path='X:/Steam/steam.exe',realPower=false,observeEarlier){
   const h={now:100000,apps:[{path,name:'Selected app'}],power:{generation:7,known:true,phase:'ready',inputReady:true,hardwareWritesAllowed:true,suspendSerial:1,observedNotificationSequence:1,publicationRevision:1},events:new Map(),complete:[],fanCommands:[],fanSaves:[],claims:0,releases:0,holds:0,settingsReads:0,powerReads:0,powerSignals:[],holdPower:null,holdPowerAt:1,holdSettings:null,holdFanWrite:null,holdWindow:null,taskViews:0,windowReads:0,minimizes:0};
   const powerEvents=new Map(),shared=realPower?powerModule.exports.createSharedPowerLifecycleSource({
-   read:async()=>({...h.power}),listen(name,fn){powerEvents.set(name,fn);return()=>powerEvents.delete(name);},
+   read:async()=>{h.sharedReads=(h.sharedReads??0)+1;const sampled={...h.power};await h.holdSharedPower;return sampled;},listen(name,fn){powerEvents.set(name,fn);return()=>powerEvents.delete(name);},
   }):null;
   if(shared)h.publishPower=patch=>{h.power={...h.power,...patch};powerEvents.get('power.lifecycleChanged')?.(h.power);};
   h.getSharedPower=shared?.getSharedPowerLifecycle??(()=>h.power);
+  const offEarlier=observeEarlier&&shared?.onSharedPowerLifecycle(state=>observeEarlier(h,state));
   const frames={side:'ac',actualSide:'ac',identity:{pid:0},frameRates:{ac:{fps:45,lastFps:45}},frameRateApplied:true};
   h.frameReads=[];h.frameWrites=[];h.frameApplied=[];
   class Clock extends Date {static now(){return h.now;}}
   const a={exports:{}};vm.runInNewContext(actionsCode,{module:a,exports:a.exports,Error,Promise,Date:Clock,Map,Set,AbortController});
   const module={exports:{}},shell={execute:async(file,args)=>{assert.equal(args.length,0);f.shells.push(file);return f.shellResult;}};
-  vm.runInNewContext(runtimeCode,{module,exports:module.exports,Error,Promise,
-   createControllerShortcutActions:a.exports.createControllerShortcutActions,launchSteamAddon:f.addon,
+  vm.runInNewContext(runtimeCode,{module,exports:module.exports,Error,Promise,Date:Clock,
+   createControllerShortcutActions:a.exports.createControllerShortcutActions,readShortcutActionRequest:a.exports.readShortcutActionRequest,
+   SHORTCUT_ACTION_CAPACITY:a.exports.SHORTCUT_ACTION_CAPACITY,launchSteamAddon:f.addon,
    shell:{...shell,taskView:async()=>{h.taskViews++;return true;}},windowApi:{getState:async signal=>{h.windowReads++;h.windowSignal=signal;if(h.holdWindow)await h.holdWindow;return {visible:true,minimized:false};},minimize:async()=>{h.minimizes++;return true;}},powerLifecycle:{get:async(_timeout,signal)=>{h.powerReads++;h.powerSignals.push(signal);const result={...h.power,...h.nativePower?.(h.powerReads)};if(h.holdPower&&h.powerReads===h.holdPowerAt)await h.holdPower;return result;}},
    on:(name,fn)=>{h.events.set(name,fn);return()=>h.events.delete(name);},onSharedPowerLifecycle:shared?.onSharedPowerLifecycle??((fn,options)=>{fn(h.power);h.publishPower=patch=>{const prior=h.power;h.power={...prior,...patch};if(Object.keys(patch).some(key=>prior[key]!==h.power[key]&&key!=='publicationRevision'&&(key!=='suspendSerial'||options?.observeSuspendSerial)&&(key!=='observedNotificationSequence'||options?.observeNotificationSequence)))fn(h.power);};return()=>{};}),
    beginSharedPowerLifecycleReadback:shared?.beginSharedPowerLifecycleReadback??(()=>()=>{}),getSharedPowerLifecycle:h.getSharedPower,
+   requestSharedPowerLifecycleReconcile:shared?.requestSharedPowerLifecycleReconcile??(()=>{}),
+   requestSharedPowerLifecycleScopedReadback:shared?.requestSharedPowerLifecycleScopedReadback??(()=>{}),
+   setTimeout:(run,delay)=>{const token={run,delay};(h.retryTimers??=new Set()).add(token);return token;},
+   clearTimeout:token=>h.retryTimers?.delete(token),
    isSharedPowerLifecycleAdmitted:powerModule.exports.isSharedPowerLifecycleAdmitted,
    invoke:async(cmd,args,options)=>{if(cmd==='input.shortcutAction.claim'){h.claims++;return h.onClaim?.(args.id,options,h.claims)??{ok:true};}assert.equal(cmd,'input.shortcutAction.complete');h.complete.push(args.outcome);return h.onComplete?.(args.id,options)??{ok:true};},
    readSettingsSection:async name=>{assert(['quickApps','fan'].includes(name));h.settingsReads++;if(h.holdSettings)await h.holdSettings;return name==='fan'?{preset:'soft'}:{apps:h.apps};},
@@ -354,9 +360,9 @@ if(shortcutOnly){
   const submit=(id,actionId,params,powerScope)=>h.events.get('input.shortcutAction')({schemaVersion:1,id,actionId,params,issuedAtUnixMs:h.now,expiresAtUnixMs:h.now+30000,powerGeneration:powerScope?.[0]??7,inputRevision:3,...(powerScope===undefined?{}:{powerScope})});
   h.submit=(id='one',appPath=path,powerScope)=>submit(id,'app.launchQuickApp',{appPath},powerScope);
   h.submitFan=(id,preset)=>submit(id,'fan.switchPreset',{preset});
-  h.submitSwitch=id=>submit(id,'os.switchProgram',{});
+  h.submitSwitch=(id,powerScope)=>submit(id,'os.switchProgram',{},powerScope);
   h.submitFrame=(id,fps='60')=>submit(id,'display.frameRateControl',{operation:'set',fps});
-  h.invalidate=()=>h.publishPower({notificationPending:true});h.stop=()=>h.runtime.stop();return h;
+  h.invalidate=()=>h.publishPower({notificationPending:true});h.stop=()=>{h.runtime.stop();offEarlier?.();};return h;
  }
  await check('shortcut app: actual request routes selected Steam through the common owner and deduplicates',async()=>{
   const f=fixture(),h=shortcutFixture(f);try{assert.equal(h.submit(),true);for(let i=0;i<100;i++)assert.equal(h.submit(),false);await h.runtime.idle();assert.equal(f.launches,1);assert.equal(f.arguments[0].args.selectedExecutable,'X:/Steam/steam.exe');assert.equal(f.shells.length,0);assert.equal(f.checks,0);assert.equal(h.complete.length,1);assert.equal(h.complete[0].state,'applied');assert.equal(h.holds,1);assert.equal(h.releases,1);}finally{h.stop();}
@@ -456,6 +462,23 @@ if(shortcutOnly){
    release();await flush();assert.equal(f.launches,1);assert.equal(h.complete.length,1);
   }finally{release();h.stop();await h.runtime.idle();}
  });
+ await check('shortcut app: same-scope readmission releases the old scoped ticket',async()=>{
+  const f=fixture(),scope=[7,1,1];let successor=false;
+  const h=shortcutFixture(f,undefined,true,(host,state)=>{
+   if(state.notificationPending){host.holdPower=null;host.publishPower({publicationRevision:3,notificationPending:false});}
+   else if(state.publicationRevision===3)successor=host.submit('readmitted',undefined,scope);
+  });
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  let release;h.holdPower=new Promise(resolve=>release=resolve);
+  try{
+   await flush();assert(h.submit('old',undefined,scope));await flush();assert.equal(h.powerReads,1);
+   h.publishPower({publicationRevision:2,notificationPending:true});await flush();
+   assert(successor,'a new ticket can arrive before the runtime subscriber sees the Ready');
+   assert.equal(f.launches,1,'new scoped ticket must complete before the old read returns');
+   assert.equal(h.complete.length,1);
+   release();await h.runtime.idle();assert.equal(f.launches,1);assert.equal(h.complete.length,1);
+  }finally{release();h.stop();await h.runtime.idle();}
+ });
  await check('shortcut app: stale FPS preflight releases both reads before their replies',async()=>{
   const flush=()=>new Promise(resolve=>setImmediate(resolve)),beforeReply={};
   for(const stage of ['holdFrameEffective','holdFrameSnapshot']){
@@ -530,24 +553,42 @@ if(shortcutOnly){
    const held=new Promise(resolve=>release=resolve);
    try{
     await flush();assert.equal(h.getSharedPower()?.suspendSerial,1);
-    h.holdPower=held;
+    const reads=h.sharedReads;
+    h.holdSharedPower=held;
     assert(h.submit('fresh',undefined,[generation,2,2]));await flush();
-    assert.equal(h.powerReads,1);
+    assert.equal(h.sharedReads,reads+1);assert.equal(h.claims,0);
     h.power={...h.power,generation,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
-    h.holdPower=null;release();await h.runtime.idle();
-    // The first read captured old facts. A fresh claim in this case must not
-    // grant the old range even if its reply was already in flight.
-    assert.equal(f.launches,0);
+    h.holdSharedPower=null;release();await flush();await h.runtime.idle();
+    // The first common read captured old facts and cannot authorize the ticket.
+    assert.equal(h.claims,0);assert.equal(f.launches,0);
    }finally{release();h.stop();await h.runtime.idle();}
    const f2=fixture(),h2=shortcutFixture(f2,undefined,true);
    try{
     await flush();assert.equal(h2.getSharedPower()?.suspendSerial,1);
     h2.power={...h2.power,generation,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
-    assert(h2.submit('fresh',undefined,[generation,2,2]));await h2.runtime.idle();
+    assert(h2.submit('fresh',undefined,[generation,2,2]));await flush();await h2.runtime.idle();
     rows.push({generation,serial:h2.getSharedPower()?.suspendSerial,launches:f2.launches,feedback:h2.complete.map(value=>value.state)});
    }finally{h2.stop();}
   }
   assert.deepEqual(rows,[7,8].map(generation=>({generation,serial:2,launches:1,feedback:['applied']})));
+ });
+ await check('shortcut app: a future ticket retires the old window read before public confirmation',async()=>{
+  const f=fixture(),h=shortcutFixture(f,undefined,true),flush=()=>new Promise(resolve=>setImmediate(resolve));
+  let releaseWindow,releasePower;
+  try{
+   await flush();h.holdWindow=new Promise(resolve=>releaseWindow=resolve);
+   assert(h.submitSwitch('old-window',[7,1,1]));await flush();
+   assert.equal(h.windowReads,1);
+   const claims=h.claims;
+   h.power={...h.power,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
+   h.holdSharedPower=new Promise(resolve=>releasePower=resolve);
+   assert(h.submit('new-app',undefined,[7,2,2]));await flush();
+   assert.equal(h.windowSignal.aborted,true,'the newer scope must retire the old read before the shared reply');
+   assert.equal(h.claims,claims,'the ticket alone cannot admit the new action');
+   releaseWindow();await flush();assert.equal(h.minimizes,0);
+   h.holdSharedPower=null;releasePower();await flush();await h.runtime.idle();
+   assert.equal(f.launches,1);assert.deepEqual(h.complete.map(value=>value.state),['applied']);
+  }finally{releaseWindow?.();releasePower?.();h.stop();await h.runtime.idle();}
  });
  await check('shortcut app: one ordered Ready retires old scoped work and preserves newer queued tickets',async()=>{
   const flush=()=>new Promise(resolve=>setImmediate(resolve)),f=fixture(),h=shortcutFixture(f,undefined,true),claims=[],sent=[];
@@ -571,15 +612,15 @@ if(shortcutOnly){
   for(const [supplied,readback] of [
    [[7,1,2],{suspendSerial:2,observedNotificationSequence:2}],
    [[7,2,1],{suspendSerial:2,observedNotificationSequence:2}],
-   [[7,2,2],{suspendSerial:2,observedNotificationSequence:2,inputReady:false}],
+   [[7,2,2],{suspendSerial:2,observedNotificationSequence:2,phase:'suspended',hardwareWritesAllowed:false,inputReady:false}],
    [[7,2,2],{suspendSerial:2,observedNotificationSequence:3}],
   ]){
    const f=fixture(),h=shortcutFixture(f,undefined,true);
    try{
     await flush();h.power={...h.power,...readback,publicationRevision:2};
-    assert(h.submit('mismatch',undefined,supplied));await h.runtime.idle();assert.equal(f.launches,0);
+    assert(h.submit('mismatch',undefined,supplied));await flush();await h.runtime.idle();assert.equal(f.launches,0);
     assert.equal(h.complete.some(value=>value.state==='applied'),false);
-    h.publishPower({inputReady:true,publicationRevision:3});
+    h.publishPower({phase:'ready',hardwareWritesAllowed:true,inputReady:true,publicationRevision:3});
     assert(h.submit('current',undefined,[7,h.power.suspendSerial,h.power.observedNotificationSequence]));
     await h.runtime.idle();assert.equal(f.launches,1);assert.equal(h.complete.at(-1)?.state,'applied');
    }finally{h.stop();}
@@ -622,6 +663,147 @@ if(shortcutOnly){
    assert.deepEqual(h.fanCommands,['soft']);assert.equal(h.releases,0);assert.equal(h.complete.length,0);
    h.holdFanWrite=null;release();await h.runtime.idle();assert.deepEqual(h.fanCommands,['soft','aggressive']);assert.equal(h.releases,2);assert.equal(h.complete.length,1);
   }finally{release();h.stop();await h.runtime.idle();}
+ });
+ await check('shortcut app: early scoped tickets wait for input even with spare queue capacity',async()=>{
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  for(const order of ['ticket-first','partial-first']){
+   const f=fixture(),h=shortcutFixture(f,undefined,true),scope=[7,2,2];
+   const partial={phase:'ready',suspendSerial:2,observedNotificationSequence:2,publicationRevision:2,inputReady:false};
+   try{
+    await flush();
+    if(order==='partial-first')h.publishPower(partial);
+    else h.power={...h.power,...partial};
+    assert(h.submit('early',undefined,scope));await flush();
+    assert.equal(h.claims,0,order+' claimed before input Ready');
+    assert.equal(f.launches+h.complete.length,0);
+    h.publishPower({inputReady:true,publicationRevision:3});await flush();await h.runtime.idle();
+    assert.equal(f.launches,1,order);
+    assert.deepEqual(h.complete.map(value=>value.state),['applied']);
+   }finally{h.stop();await h.runtime.idle();}
+  }
+ });
+ await check('shortcut app: lost input Ready is recovered through the scoped shared read',async()=>{
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  for(const outcome of ['ready','new-suspend','expired','stopped']){
+   const f=fixture(),h=shortcutFixture(f,undefined,true),scope=[7,2,2];
+   try{
+    await flush();
+    h.publishPower({suspendSerial:2,observedNotificationSequence:2,publicationRevision:2,inputReady:false});
+    assert(h.submit('waiting-input',undefined,scope));await flush();
+    assert.equal(h.claims,0);
+    assert.equal(h.retryTimers?.size,1,'partial Ready must retain one bounded read retry');
+    const [first]=h.retryTimers;
+    h.now+=first.delay;h.retryTimers.delete(first);first.run();await flush();
+    assert.equal(h.claims,0,'unchanged partial Ready must not claim');
+    assert.equal(h.retryTimers.size,1,'unchanged readback must retain exactly one retry');
+    const [retry]=h.retryTimers;
+    if(outcome==='new-suspend')h.publishPower({phase:'suspended',suspendSerial:3,observedNotificationSequence:3,publicationRevision:3,hardwareWritesAllowed:false});
+    else if(outcome==='expired')h.now+=30000;
+    else if(outcome==='stopped')h.stop();
+    else h.power={...h.power,inputReady:true,publicationRevision:3}; // No broadcast.
+    if(outcome==='new-suspend'||outcome==='stopped')assert.equal(h.retryTimers.size,0,outcome);
+    h.retryTimers.delete(retry);retry.run(); // A canceled callback may already have been queued.
+    await flush();await h.runtime.idle();
+    assert.equal(f.launches,outcome==='ready'?1:0,outcome);
+    if(outcome!=='ready')assert.equal(h.claims,0,outcome);
+    assert.deepEqual(h.complete.map(value=>value.state),outcome==='ready'?['applied']:[],outcome);
+    assert.equal(h.retryTimers.size,0,outcome);
+   }finally{h.stop();await h.runtime.idle();}
+  }
+ });
+ for(const order of ['cold-read','pending-read']) await check('shortcut app: scoped ticket waits for '+order,async()=>{
+  const f=fixture(),h=shortcutFixture(f,undefined,true),scope=[7,1,1];
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  let release;
+  const held=new Promise(resolve=>release=resolve);
+  try{
+   if(order==='pending-read'){
+    await flush();
+    h.publishPower({publicationRevision:2,notificationPending:true,inputReady:false,hardwareWritesAllowed:false});
+   }
+   h.holdSharedPower=held;
+   assert(h.submit('waiting',undefined,scope));await flush();
+   assert.equal(h.claims,0,'unconfirmed scope cannot claim');
+   assert.equal(f.launches+h.complete.length,0);
+   h.publishPower({publicationRevision:3,notificationPending:false,inputReady:true,hardwareWritesAllowed:true});
+   await flush();await h.runtime.idle();
+   assert.equal(f.launches,1);
+   assert.deepEqual(h.complete.map(value=>value.state),['applied']);
+   h.holdSharedPower=null;release();await flush();
+   assert.equal(f.launches,1,'late shared read cannot replay the ticket');
+  }finally{h.holdSharedPower=null;release();h.stop();await h.runtime.idle();}
+ });
+ await check('shortcut app: a full retired scope cannot reject the next Ready queue',async()=>{
+  const f=fixture(),h=shortcutFixture(f,undefined,true),claims=[];
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));let release;
+  f.hold=new Promise(r=>release=r);h.onClaim=id=>{claims.push(id);return {ok:true};};
+  const oldScope=[7,1,1],newScope=[7,2,2];
+  try{
+   await flush();assert(h.submit('old-issued',undefined,oldScope));await flush();
+   assert.equal(f.launches,1,'old Native launch is already issued');
+   for(let i=0;i<15;i++)assert(h.submit('old-waiting-'+i,undefined,oldScope));
+   h.publishPower({publicationRevision:2});await flush();
+   assert.equal(h.submit('old-overflow',undefined,oldScope),false,'metadata-only updates cannot increase the 16-ticket limit');
+   const oldClaims=claims.length,feedbackBefore=h.complete.length;
+   h.publishPower({suspendSerial:2,observedNotificationSequence:2,publicationRevision:3});
+   for(let i=0;i<16;i++)assert(h.submit('new-waiting-'+i,undefined,newScope),'new tickets must fit before the old launch returns');
+   assert.equal(h.submit('new-waiting-0',undefined,newScope),false,'current deduplication still applies');
+   assert.equal(h.submit('new-overflow',undefined,newScope),false,'current queue still stops at 16 tickets');
+   await flush();assert.equal(f.launches,1);assert.equal(claims.length,oldClaims,'the issued action still holds the serial lane');
+   assert.equal(h.complete.length,feedbackBefore+1,'only the true overflow sends busy feedback');
+   f.hold=null;release();await h.runtime.idle();
+   assert.equal(f.launches,17);assert.equal(h.releases,17);
+   assert.deepEqual([...new Set(claims.slice(oldClaims))],Array.from({length:16},(_,i)=>'new-waiting-'+i));
+   assert.equal(h.complete.slice(feedbackBefore+1).length,16);
+   assert(h.complete.slice(feedbackBefore+1).every(result=>result.state==='applied'));
+  }finally{f.hold=null;release();h.stop();await h.runtime.idle();}
+ });
+ await check('shortcut app: full queue retains newer tickets until the common source confirms them',async()=>{
+  for(const mode of ['readback','event','pending','input-not-ready','denied','superseded','expired','stop']){
+   const f=fixture(),h=shortcutFixture(f,undefined,true),claims=[];
+   const flush=()=>new Promise(resolve=>setImmediate(resolve));let releaseLaunch,releaseRead;
+   f.hold=new Promise(r=>releaseLaunch=r);h.onClaim=id=>{claims.push(id);return {ok:true};};
+   const oldScope=[7,1,1],newScope=[7,2,2];
+   const current={phase:'ready',inputReady:true,hardwareWritesAllowed:true,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
+   try{
+    await flush();assert(h.submit('old-issued',undefined,oldScope));await flush();
+    assert.equal(f.launches,1);
+    for(let i=0;i<15;i++)assert(h.submit('old-waiting-'+i,undefined,oldScope));
+    const oldClaims=claims.length,reads=h.sharedReads;
+    if(mode!=='event')h.power={...h.power,...current}; // Native moved, no renderer event.
+    h.holdSharedPower=new Promise(r=>releaseRead=r);
+    const batchSize=mode==='pending'?15:16;
+    for(let i=0;i<batchSize;i++)assert(h.submit('early-'+i,undefined,newScope),'a newer ticket must survive the full old queue');
+    assert.equal(h.submit('early-0',undefined,newScope),false);
+    if(mode!=='pending')assert.equal(h.submit('early-overflow',undefined,newScope),false,'only one 16-ticket successor scope may wait');
+    await flush();
+    assert.equal(h.sharedReads,reads+1,'one common read serves the whole batch');
+    assert.equal(h.getSharedPower()?.suspendSerial,1,'a ticket is not a public Ready receipt');
+    assert.equal(claims.length,oldClaims);assert.equal(f.launches,1);assert.equal(h.complete.length,0,'unconfirmed tickets send no feedback and the old launch is still in flight');
+    if(mode==='event')h.publishPower(current);
+    if(mode==='pending'){
+     h.publishPower({...current,notificationPending:true,inputReady:false,hardwareWritesAllowed:false});
+     assert(h.submit('early-15',undefined,newScope));
+     assert.equal(h.submit('early-15',undefined,newScope),false);
+     assert.equal(h.submit('early-overflow',undefined,newScope),false,'a pending scope cannot exceed its deferred capacity');
+     h.publishPower({...current,notificationPending:false,publicationRevision:3});
+    }
+    if(mode==='denied')h.publishPower({...current,phase:'suspended',inputReady:false,hardwareWritesAllowed:false,publicationRevision:3});
+    if(mode==='input-not-ready')h.publishPower({...current,inputReady:false});
+    if(mode==='superseded')h.publishPower({...current,suspendSerial:3,observedNotificationSequence:3,publicationRevision:3});
+    if(mode==='expired')h.now+=30001;
+    if(mode==='stop')h.stop();
+    releaseRead();await flush();
+    assert.equal(claims.length,oldClaims);assert.equal(f.launches,1,'the old action keeps the serial execution lane');
+    if(mode==='denied')h.publishPower({...current,publicationRevision:4});
+    if(mode==='input-not-ready')h.publishPower({...current,publicationRevision:3});
+    f.hold=null;releaseLaunch();await h.runtime.idle();
+    const accepted=mode==='readback'||mode==='event'||mode==='pending'||mode==='input-not-ready';
+    assert.equal(f.launches,accepted?17:1,mode);
+    assert.deepEqual([...new Set(claims.slice(oldClaims))],accepted?Array.from({length:16},(_,i)=>'early-'+i):[],mode);
+    assert.equal(h.complete.filter(result=>result.state==='applied').length,accepted?16:0,mode);
+   }finally{h.holdSharedPower=null;releaseRead?.();f.hold=null;releaseLaunch();h.stop();await h.runtime.idle();}
+  }
  });
  await check('shortcut app: merged Ready releases the old Task View state read before its reply',async()=>{
   const f=fixture(),h=shortcutFixture(f);let release;h.holdWindow=new Promise(r=>release=r);

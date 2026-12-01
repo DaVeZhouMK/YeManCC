@@ -16,7 +16,7 @@ export function editMirrorFrameSetting(current:FrameRateSetting,kind:'fps'|'ceil
   }
   if(!FRAME_RATE_CEILINGS.includes(numeric))throw Error('FRAME_MIRROR_INVALID_VALUE');
   if(numeric===0)return frameRateSetting({fps:0,ceiling:0,lastFps:current.fps||current.lastFps});
-  const fps=Math.min(numeric,current.fps||current.lastFps||90);
+  const fps=numeric;
   return frameRateSetting({...current,fps,lastFps:fps,ceiling:numeric});
 }
 export function createFrameMirrorActions(deps:{

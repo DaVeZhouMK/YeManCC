@@ -564,10 +564,21 @@
     "expectedOtherManagedPassed": 81,
     "expectedTsError": "Error: Fan Host 当前不可控制: suspended",
     "preExecutionPrediction": "D:\\Codex\\2026-10-19\\wo-z\\work\\explicit-off-host-chain-b0-20261019\\fault-prerun-prediction.json",
-    "originalSourceSha256": "cc18646ecf45ede661f0274c869e6b648fea9338b36f7ad35d5a66a716d9930c",
-    "privateFaultSha256": "111b1212ef97825bf9dc20e888cfaefb1a3d8df5b3f430107b803017b5b26186"
+    "originalSourceSha256": "fbb7cb095f8992ba2434866df951300290c734cffd50579be24b08993081ff44",
+    "privateFaultSha256": "8a1e55a6f7798106d265d96ff9cccf479a06acb17164fca846fcffc02568b25b"
   },
   "sources": [
+    "src/bug-report/availability.ts",
+    "src/bug-report/client.ts",
+    "src/version.ts",
+    "src/bug-report/queue.ts",
+    "src/bug-report/classify.ts",
+    "src/bug-report/endpoint.mjs",
+    "src/bug-report/wire-values.json",
+    "src/bridge/virtualOutputStatus.ts",
+    "src/bug-report/rules.json",
+    "src/bridge/virtualTargetPolicy.ts",
+    "src/bridge/monitorControlFeed.ts",
     "FanLab/DeviceCoreSharedDependencies.cs",
     "FanLab/RuntimeDependencyContract.cs",
     "FanLab/fan-backend/Asus/AsusFanBackendController.cs",
@@ -714,6 +725,17 @@
     "tsconfig.node.json"
   ],
   "reviewedSourceHashes": [
+    {"path": "src/bug-report/availability.ts", "sha256": "d28150b6bf84500f67dfbf6e8b0d06fd38706c2384ea56de4eaae8103691e014"},
+    {"path": "src/bug-report/client.ts", "sha256": "bc4052f5a05960cbe4cec28b9c3c84336987b311cda14f7b44ac3fd95d45263f"},
+    {"path": "src/version.ts", "sha256": "a4894f41e06c37f9f1564dcdb4c18c103e8c621399cf5b1b1a636e47ef1c28fa"},
+    {"path": "src/bug-report/queue.ts", "sha256": "20e7f280dc86af1989a6be78414d86c0c2773926267b966655c8cbd897715d79"},
+    {"path": "src/bug-report/classify.ts", "sha256": "cd2c669450617f93fc367647d9f8d9286eaa9d6a81248e8a3a9947d496d2d167"},
+    {"path": "src/bug-report/endpoint.mjs", "sha256": "e45be00c02d5336a8c749865e058e217373a18e2dd0bd15d50a0e2e8aebd6570"},
+    {"path": "src/bug-report/wire-values.json", "sha256": "546b5ac13979e83eda63735ac80ebe848f91fa53aea02a7566f0e7a3b051db36"},
+    {"path": "src/bridge/virtualOutputStatus.ts", "sha256": "5a9cc689e7ee4d5877deee8e370d9e92238259ec4bb56ec2cee6aacc6100e677"},
+    {"path": "src/bug-report/rules.json", "sha256": "2c9b72dd4fedbdd5e8a43a24b1c8a62ca6906c095cb4db8a8afaf685f0b6c36e"},
+    {"path": "src/bridge/virtualTargetPolicy.ts", "sha256": "17c4541fbdc5bf9383a5f8504c430356925c86beeb42ff5ca1a0611a05b31841"},
+    {"path": "src/bridge/monitorControlFeed.ts", "sha256": "1880b376ea507b2ef9db9849ac89ff5e361e4b2bf193ea7c82fc86956ddf4b9d"},
     {
       "path": "capabilities/AsusFanCapabilitySession.cs",
       "sha256": "305b947ba9d2f24748459e2ceba48ab6e762b50f766fac02a457ef267f8bc549"
@@ -808,7 +830,7 @@
     },
     {
       "path": "FanLab/real-host/Program.cs",
-      "sha256": "a338d9e6f94bda21b0b6a18673845f862c46818389a8408a3bbcfeb78a6bdf5a"
+      "sha256": "32ea389608a0ced467ec3ae4bdff6cf77950f8a2f8ad81502794a0a00657be9f"
     },
     {
       "path": "FanLab/real-host/Section18CandidateFakes.cs",
@@ -856,7 +878,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "53e6893faf1a458fce698fd6d5393be55257aded5bef71d7323d9f8120953597"
+      "sha256": "4300606ec691ef3b2f7320d1194f4d95ca6c95d246d3c30bcb2bd701cdf466fe"
     },
     {
       "path": "PowerControl/GameTitlePolicy.json",
@@ -868,11 +890,11 @@
     },
     {
       "path": "src/bridge/api.ts",
-      "sha256": "d48af1e3fbb9a521790c828bb2f1d2b94c11bf140613c7257286c4861ee7951d"
+      "sha256": "d8208de0177ad087d9c4f0386425a37bfee405c9aadd9437f46a40fc0aa9de2d"
     },
     {
       "path": "src/bridge/autofloat.ts",
-      "sha256": "583521967a8c16bb795262e737f33fb424e3ced8534b5d675b3f250619b5cf89"
+      "sha256": "64f072ab74246306dbc7aecbc5ffe01aebc5b703b4369584b902f17db41fcab2"
     },
     {
       "path": "src/bridge/controllerPersona.ts",
@@ -888,7 +910,7 @@
     },
     {
       "path": "src/bridge/fanApi.ts",
-      "sha256": "94336d52c03c4b33d4c4f0655bc6be9525e9b16fdaed47ac8f3bd932a60a5cd2"
+      "sha256": "cf1c388497cbb843a60b2ce858daea38a9275d5e3b1267eb401b7f85815b3798"
     },
     {
       "path": "src/bridge/fanCurve.ts",
@@ -904,7 +926,7 @@
     },
     {
       "path": "src/bridge/fanHost.ts",
-      "sha256": "cc18646ecf45ede661f0274c869e6b648fea9338b36f7ad35d5a66a716d9930c"
+      "sha256": "fbb7cb095f8992ba2434866df951300290c734cffd50579be24b08993081ff44"
     },
     {
       "path": "src/bridge/fanHostInstallerAsset.json",
@@ -920,7 +942,7 @@
     },
     {
       "path": "src/bridge/frameRateLimits.ts",
-      "sha256": "a137d33eaf44e1bea311e6d8e23099bf2be2f78c0f965d7e0e16fb36b6fb9fb8"
+      "sha256": "9475662db54db219a7083966e68c32bcabc07c4e0f4c6adbd74a6a7f81975d05"
     },
     {
       "path": "src/bridge/frameRateModel.ts",
@@ -932,7 +954,7 @@
     },
     {
       "path": "src/bridge/gamedetect.ts",
-      "sha256": "14beb27dc26314ebe56c8f7b671d48d27f5473044755707292ffbb0b8070deae"
+      "sha256": "24b60a357a01bc34303c7257dc1d903ec3e49f9d81cd67545a076f2bbc349445"
     },
     {
       "path": "src/bridge/gamePolicyHysteresis.ts",
@@ -940,7 +962,7 @@
     },
     {
       "path": "src/bridge/gamePolicyTarget.ts",
-      "sha256": "52f6d315ec5c64ab41e3ead9ee90b72428e8b152dfd450f68d1c9e302df6d181"
+      "sha256": "da0e0d49fc49d635ece6168784aad5016463ff1a3f9cfa7917c64e55fc58e413"
     },
     {
       "path": "src/bridge/gamingHomePolicy.ts",
@@ -964,7 +986,7 @@
     },
     {
       "path": "src/bridge/ipc.ts",
-      "sha256": "e57333bcab925b49b25b66d3e47e261bd66a7bf2fe3457389c5038e272336a58"
+      "sha256": "12f3ffa527d64e19f9930bc2934779074da64d3765206801c9760e272acab0d3"
     },
     {
       "path": "src/bridge/monitorAppliedTdp.ts",
@@ -976,7 +998,7 @@
     },
     {
       "path": "src/bridge/monitorData.ts",
-      "sha256": "a0beb49bbafe636e509bda6cdd3629a58cc22aa4f121a81ff5f8cccc11052e40"
+      "sha256": "4bb124284b2bf52280f0c84337a5d617882c4a97d49523e198bb3ae28f2b86d6"
     },
     {
       "path": "src/bridge/monitorDisplayFeed.ts",
@@ -1020,11 +1042,11 @@
     },
     {
       "path": "src/bridge/performanceSchedule.ts",
-      "sha256": "7cedeccf0ae18cf53f5060b1b18a50a14fe28165f6bc2f499b112cc652fbb86e"
+      "sha256": "a37a53a158f290058f19c0bc054ef7dd806e1f77d01eeb0794c92569d4d16597"
     },
     {
       "path": "src/bridge/powerSource.ts",
-      "sha256": "7f82d6af17534d9028024dd640c7ea052585a2e6c6d87900636b9f34ceccc480"
+      "sha256": "036507e07587c189baa02439380e4902f630d28feabc643b75459d37f219cc52"
     },
     {
       "path": "src/bridge/quickAppDefaults.ts",
@@ -1036,7 +1058,7 @@
     },
     {
       "path": "src/bridge/settingsRepository.ts",
-      "sha256": "f6297d5c3e4b3741c3ca2f06d567208a0aef7eb5c680102bfd6b66a2b5f61481"
+      "sha256": "a6e594566871dee7bf247f72dda0be3fc039a453931d0e4b0885af95a758e575"
     },
     {
       "path": "src/bridge/settingsSnapshot.ts",
@@ -1060,11 +1082,11 @@
     },
     {
       "path": "src/bridge/uiLifecycle.ts",
-      "sha256": "5acf35ef13f30e44103b9c7d5326b72ee29df549cf361b3d304aa7653be3174a"
+      "sha256": "a4e2fba38759f32743ae495a758cd364b3f2a3ced3b222d4161e342e2147ceca"
     },
     {
       "path": "src/bridge/yeman.ts",
-      "sha256": "7fc8c5b00c6e402769cbdb0ffdb3e39adcf3576ae28ff1856fa3e9eaeaabdc31"
+      "sha256": "45e6fc04190b9205734b845c25f1c5adace88352fac4d2bb5e5f58ea99926039"
     },
     {
       "path": "src/radial/availability.ts",
@@ -1076,7 +1098,7 @@
     },
     {
       "path": "src/scheduler.ts",
-      "sha256": "f1ba53a4cf871ac67485ed52933ad5ca83b6f9f3b2be553d38aa42dfe357b9da"
+      "sha256": "c276bb4b6290724edbead52bc7b35573e452aba5da4b849502195799135b0b4c"
     },
     {
       "path": "tools/fan_explicit_off_host_chain_selftest.ts",
@@ -1164,7 +1186,7 @@
     },
     {
       "path": "FanLab/real-host/FanRemotePowerIntake.cs",
-      "sha256": "0d88139d4c72f4cbd5052bd0504d541b041a8b0e001159bc8f7ebf2f858d8e73"
+      "sha256": "4bcdbdf7733f240a812b488beabbe35199e1015984c555d578b3fe83f09bf10e"
     },
     {
       "path": "FanLab/real-host/FanRemotePowerScope.cs",
@@ -1172,7 +1194,7 @@
     },
     {
       "path": "FanLab/real-host/FanRemotePowerSettlement.cs",
-      "sha256": "72755d00204baa0e4096d3e06d67cf70338d6efb2f7c77a79fe0370d55b7a6e2"
+      "sha256": "7c010443816f632850bf3505740614cf333af79aef91cbd0586885ae30bfc401"
     },
     {
       "path": "FanLab/real-host/MiniAmdFanContractAdapter.cs",
@@ -1228,7 +1250,7 @@
     },
     {
       "path": "src/bridge/powerLifecycleState.ts",
-      "sha256": "044b7867829c9cfbe854b9e2e9ee0ff061a9726664ee822b0a416d2a7bff0d69"
+      "sha256": "12120f6d77cae19be9d7762d6ea28883f93f0039b838bcbf8b92ac0678a9a1e4"
     },
     {
       "path": "src/bridge/settingsBaseline.ts",
@@ -1247,7 +1269,7 @@
       "sha256": "440cb241da5c923f4b4cb0aa833fba51950e2489fff4b8924dffac7c9b294a2f"
     }
   ],
-  "actualOriginalTsCompilerInputs": 87,
+  "actualOriginalTsCompilerInputs": 98,
   "publicBusinessNeverRun": false,
   "physicalAcceptance": false,
   "fullGoalComplete": false,

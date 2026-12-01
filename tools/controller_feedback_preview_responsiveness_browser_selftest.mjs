@@ -10,9 +10,9 @@ import { createServer } from 'node:http';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 assert(process.argv[2], 'Pass a fresh evidence directory');
 const out = path.resolve(process.argv[2]), baseline = process.argv.includes('--baseline');
-const selectedIndex=process.argv.indexOf('--case'),persistenceSelected=selectedIndex>=0&&process.argv[selectedIndex+1]==='feedback-persistence',ayaVibrationSelected=selectedIndex>=0&&!persistenceSelected;
+const selectedIndex=process.argv.indexOf('--case'),persistenceSelected=selectedIndex>=0&&process.argv[selectedIndex+1]==='feedback-persistence',previewPowerSelected=selectedIndex>=0&&process.argv[selectedIndex+1]==='preview-power',ayaVibrationSelected=selectedIndex>=0&&!persistenceSelected&&!previewPowerSelected;
 const manualVibrationSelected=ayaVibrationSelected&&process.argv[selectedIndex+1]==='manual-vibration';
-if(selectedIndex>=0)assert(['aya-vibration','manual-vibration','feedback-persistence'].includes(process.argv[selectedIndex+1])&&!baseline,'Unknown or baseline-only selected feedback case');
+if(selectedIndex>=0)assert(['aya-vibration','manual-vibration','feedback-persistence','preview-power'].includes(process.argv[selectedIndex+1])&&!baseline,'Unknown or baseline-only selected feedback case');
 const sourceOverrides = new Map();
 for (const [option, relative] of [['--card-source', 'src/components/ControllerFeedbackCapabilitiesCard.vue'], ['--artwork-source', 'src/components/ControllerVectorArtwork.ts'], ['--visualizer-source', 'src/components/GamepadVisualizer.vue']]) {
   const index = process.argv.indexOf(option);
@@ -37,9 +37,11 @@ function source(file) {
 source(fileURLToPath(import.meta.url));
 const ipc = `const listeners=new Map();
 export function on(name,fn){let set=listeners.get(name);if(!set)listeners.set(name,set=new Set());set.add(fn);return()=>set.delete(fn)};
-window.__emit=(name,state)=>{for(const fn of listeners.get(name)||[])fn(state)};
+window.__power={known:true,phase:'ready',generation:3,suspendSerial:2,observedNotificationSequence:10,publicationRevision:10,hardwareWritesAllowed:true};
+window.__emit=(name,state)=>{if(name==='gamepad.state'&&!Object.hasOwn(state,'inputReceiptPowerScope')){const p=window.__power;state={...state,inputReceiptPowerScope:[p.generation,p.suspendSerial,p.observedNotificationSequence]}}for(const fn of listeners.get(name)||[])fn(state)};
 window.__listenerCount=()=>[...listeners.values()].reduce((n,set)=>n+set.size,0);
 export async function invoke(cmd,args={}){window.f.calls.push({cmd,args:structuredClone(args)});
+if(cmd==='power.lifecycle'){window.f.calls.pop();return structuredClone(window.__power)};
 if(cmd==='gamepad.feedbackCapabilities')return structuredClone(window.f.caps);
 if(cmd==='gamepad.vibrate'){window.f.vibrations.push(args.strength);const reply=window.f.vibrationReplies?.shift();if(reply?.deferred)return await new Promise((resolve,reject)=>window.f.pendingVibrations.push({resolve,reject}));if(reply?.reject)throw Error('MEMORY_IPC_TIMEOUT');return structuredClone(reply?.result??reply??{ok:true})};
 if(cmd==='gamepad.setLed'){if(!window.f.persistenceTest)throw Error('Unexpected hardware lighting request');window.f.applies.push(structuredClone(args));return {ok:true,ownershipRequestCompleted:args.ownership==='oem',physicalEffectVerified:false}};
@@ -50,8 +52,8 @@ const mocks = {
   '@/router': `export const ROUTES=[{path:'/button-mapping',title:'Controller'}];`,
   '@/bridge/performanceSchedule': `export async function loadPerformanceSchedule(){return {enabled:false}};`,
   '@/bridge/yeman': `export async function summonGet(){return {enabled:true}};`,
-  '@/robust/frontendDiagnostics': `export function reportFrontendTrace(){};`,
-  '@/bridge/settingsRepository': `export async function loadSettings(){return structuredClone(window.f.settings)};
+  '@/robust/frontendDiagnostics': `export function reportFrontendTrace(){};export function observeGamepadOverlaySessionEntry(){};`,
+  '@/bridge/settingsRepository': `export function getSettingsRecoveryState(){return {persisted:true}};export async function loadSettings(){return structuredClone(window.f.settings)};
 export async function saveSettingsSection(section,value){const state=window.f,snapshot=JSON.parse(JSON.stringify(value));state.saved.push({section,value:snapshot});const reply=state.saveReplies?.shift();if(reply?.deferred)await new Promise((resolve,reject)=>state.pendingSaves.push({resolve,reject}));if(reply?.reject)throw Error('MEMORY_SETTINGS_WRITE_UNCONFIRMED');state.settings[section]=snapshot;state.committed.push({section,value:snapshot})};`,
 };
 const feedbackReportArg=process.argv.indexOf('--native-feedback-report');
@@ -81,7 +83,7 @@ app.mount('#app');await nextTick();await nextTick()};
 window.mount('card');`;
 const plugin = { name: 'feedback-preview-fixture', setup(b) {
   b.onResolve({ filter: /.*/ }, a => {
-    if (a.path === './ipc' && a.importer.endsWith('api.ts')) return { path: '@/bridge/ipc', namespace: 'memory' };
+    if (a.path === './ipc' && /(?:api|powerLifecycleState)\.ts$/.test(a.importer)) return { path: '@/bridge/ipc', namespace: 'memory' };
     if (a.path in mocks) return { path: a.path, namespace: 'memory' };
   });
   b.onLoad({ filter: /.*/, namespace: 'memory' }, a => ({ contents: mocks[a.path], loader: 'ts', resolveDir: repo }));
@@ -127,7 +129,81 @@ try {
     await page.evaluate(async args => window.mount(...args), [mode, persona, keepAlive]);
     if (mode === 'card') await page.getByRole('slider', { name: '震动强度', exact: true }).waitFor({ state: 'visible' });
   }
-  if(!ayaVibrationSelected&&!persistenceSelected){
+  if(previewPowerSelected){
+    await mount('preview','steamdeck');
+    await page.clock.install();
+    const old=[3,2,10],current=[3,3,12];
+    const key=page.locator('[data-oem-key="turbo"].live');
+    const power=patch=>page.evaluate(async patch=>{Object.assign(window.__power,patch);window.__emit('power.lifecycleChanged',structuredClone(window.__power));await window.__tick()},patch);
+    const frame=(scope,pressed=true)=>page.evaluate(async ({scope,pressed})=>{const buttons=Array(18).fill(false);buttons[1]=pressed;window.__emit('gamepad.state',{connected:true,buttons,axes:[0,0,0,0],oemPressedKeys:pressed?['turbo']:[],inputReceiptPowerScope:scope});await window.__tick()},{scope,pressed});
+    await page.evaluate(()=>window.catalog({supported:true,familyId:'onexplayer',deviceClass:'HandheldCompanion.Devices.OneXPlayerApex',keys:[{keyId:'turbo',label:'Turbo',backIndex:null,captureImplemented:true}]}));
+    await power({});
+    await frame(old);check(await key.count()===1,'initial scoped held key is visible');
+    await power({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:3,observedNotificationSequence:11,publicationRevision:11});
+    check(await key.count()===0,'suspend clears sampled held key and pulse');
+    await power({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:12,publicationRevision:12});
+    await page.evaluate(()=>{
+      window.__testExits=0;
+      window.addEventListener('ipc:gamepad.testmode',e=>{if(e.detail===false)window.__testExits++});
+      window.dispatchEvent(new CustomEvent('ipc:gamepad.testmode',{detail:true}));
+    });
+    await frame(old);check(await key.count()===0,'late old frame does not light current preview');
+    await page.clock.fastForward(3100);
+    check(await page.evaluate(()=>window.__testExits)===0,'late old B cannot arm the test-mode hold');
+    await frame(undefined);check(await key.count()===0,'unscoped frame does not light current preview');
+    await frame(current);check(await key.count()===1,'current held key resumes normally');
+    await page.clock.fastForward(3100);
+    check(await page.evaluate(()=>window.__testExits)===1,'current B still exits test mode after the original hold');
+    await power({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:4,observedNotificationSequence:13,publicationRevision:13});
+    await frame([3,4,14]);check(await key.count()===0,'early frame cannot grant its own admission');
+    await power({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:14,publicationRevision:14});
+    check(await key.count()===1,'matching Ready can present the retained current frame');
+    await page.evaluate(()=>window.catalog({supported:true,familyId:'msi-claw',deviceClass:'HandheldCompanion.Devices.ClawCG3EM',keys:[{keyId:'m1',label:'M1',backIndex:1,captureImplemented:true}]}));
+    const msiKey=page.locator('[data-oem-key="m1"].live');
+    const msiEdge=scope=>page.evaluate(async scope=>{window.__emit('oem.keys.observed',{schemaVersion:1,familyId:'msi-claw',deviceClass:'HandheldCompanion.Devices.ClawCG3EM',route:'msi-dinput',observedKeys:['m1'],inputReceiptPowerScope:scope});await window.__tick()},scope);
+    await msiEdge(current);
+    check(await msiKey.count()===0,'late MSI observation cannot pulse in the next public Ready');
+    await msiEdge(undefined);
+    check(await msiKey.count()===0,'unscoped MSI observation cannot pulse');
+    await msiEdge([3,4,14]);
+    check(await msiKey.count()===1,'current MSI observation pulses without held input');
+    await page.clock.fastForward(3100);
+    check(await msiKey.count()===0,'MSI pulse expires without held input');
+    await page.evaluate(()=>window.catalog({supported:true,familyId:'onexplayer',deviceClass:'HandheldCompanion.Devices.OneXPlayerApex',keys:[{keyId:'turbo',label:'Turbo',backIndex:null,captureImplemented:true}]}));
+    await frame([3,4,14],false);
+    const keyboardEdge=scope=>page.evaluate(async scope=>{window.__emit('oem.keys.observed',{schemaVersion:1,familyId:'onexplayer',deviceClass:'HandheldCompanion.Devices.OneXPlayerApex',route:'keyboard-chord',observedKeys:['turbo'],inputReceiptPowerScope:scope});await window.__tick()},scope);
+    await keyboardEdge(current);
+    check(await key.count()===0,'late keyboard chord cannot pulse in the next public Ready');
+    await keyboardEdge(undefined);
+    check(await key.count()===0,'unscoped keyboard chord cannot pulse');
+    await keyboardEdge([3,4,14]);
+    check(await key.count()===1,'current keyboard chord still pulses');
+    await page.clock.fastForward(3100);
+    check(await key.count()===0,'keyboard chord does not become held input');
+    for(const [route,familyId,deviceClass,keyId] of [
+      ['onex-hid','onexplayer','HandheldCompanion.Devices.OneXPlayerApex','turbo'],
+      ['gpd-hid','gpd','HandheldCompanion.Devices.GPDWin5','l4'],
+    ]){
+      await page.evaluate(args=>window.catalog({supported:true,...args,keys:[{keyId:args.keyId,label:args.keyId,backIndex:null,captureImplemented:true}]}),{familyId,deviceClass,keyId});
+      const live=page.locator('[data-oem-key="'+keyId+'"].live');
+      const edge=scope=>page.evaluate(async receipt=>{window.__emit('oem.keys.observed',receipt);await window.__tick()},
+        {schemaVersion:1,familyId,deviceClass,route,observedKeys:[keyId],inputReceiptPowerScope:scope});
+      await edge(current);check(await live.count()===0,route+' old read cannot pulse');
+      await edge(undefined);check(await live.count()===0,route+' missing scope cannot pulse');
+      await edge([3,4,14]);check(await live.count()===1,route+' accepts a new read on current Ready');
+      await page.clock.fastForward(3100);
+      check(await live.count()===0,route+' pulse expires without inventing a hold');
+    }
+    await page.evaluate(()=>window.catalog({supported:true,familyId:'onexplayer',deviceClass:'HandheldCompanion.Devices.OneXPlayer3',keys:[{keyId:'home',label:'Home',backIndex:null,captureImplemented:true},{keyId:'l4',label:'L4',backIndex:1,captureImplemented:true}]}));
+    for(const [route,keyId] of [['onex-x2-home-click','home'],['onex-x2-rear','l4']]){
+      const live=page.locator('[data-oem-key="'+keyId+'"].live');
+      const edge=scope=>page.evaluate(async ({route,keyId,scope})=>{window.__emit('oem.keys.observed',{schemaVersion:1,familyId:'onexplayer',deviceClass:'HandheldCompanion.Devices.OneXPlayer3',route,observedKeys:[keyId],inputReceiptPowerScope:scope});await window.__tick()},{route,keyId,scope});
+      await edge(current);check(await live.count()===0,route+' old read cannot pulse');
+      await edge(undefined);check(await live.count()===0,route+' missing read scope cannot pulse');
+      await edge([3,4,14]);check(await live.count()===1,route+' current read pulses');
+      await page.clock.fastForward(3100);check(await live.count()===0,route+' pulse does not invent a hold');
+    }
+  }else if(!ayaVibrationSelected&&!persistenceSelected){
   for (const height of [720, 800]) {
     await page.setViewportSize({ width: 1280, height });
     await mount('reference');

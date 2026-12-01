@@ -1009,7 +1009,12 @@ static void recordInspection(unsigned long long generation, const char* purpose,
         facts["snapshotPurpose"] = label;
         facts["snapshotReason"] = actionBoundary ? "action-boundary" : changed ? "state-change" : "periodic";
         if (changed || actionBoundary) sgRecordFact("sleep-steam-inspected", facts);
-        else appendNativeLifecycleLog("sleep-steam-inspected", facts);
+        else {
+            // Native's envelope owns pid; preserve the inspected game identity separately.
+            if (const auto gamePid = observed.find("pid"); gamePid != observed.end())
+                facts["gamePid"] = *gamePid;
+            appendNativeLifecycleLog("sleep-steam-inspected", facts);
+        }
     } catch (...) { /* Logging is never an inspection or recovery prerequisite. */ }
 }
 static json inspect(unsigned long long generation, const char* diagnosticPurpose = "observation") {

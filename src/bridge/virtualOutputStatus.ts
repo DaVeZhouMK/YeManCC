@@ -59,6 +59,10 @@ export interface VirtualOutputPresentation {
   tone: 'on' | 'off' | 'pending' | 'warning';
 }
 
+export function hasVirtualHostEpoch(value: unknown): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
 const REASONS: Record<string, string> = {
   [STEAM_DECK_SELF_OUTPUT_REASON]: STEAM_DECK_SELF_OUTPUT_MESSAGE,
   'backend-fault-hold': '后端发生错误，虚拟输出已停止，请重新选择手柄模式重试。',
@@ -178,7 +182,7 @@ export function virtualOutputPresentation(
   if (runtime.state === 'recovering') return pending('正在恢复', '恢复完成后会重新确认设备和输入状态。');
   const outputReady = runtime.boundPersona === persona && runtime.hostAlive === true && runtime.prepared === true &&
     runtime.neutralized === true && runtime.frameAccepted === true && runtime.sourceLive === true &&
-    runtime.sourceCurrent !== false && runtime.hostEpoch !== 0;
+    runtime.sourceCurrent !== false && hasVirtualHostEpoch(runtime.hostEpoch);
   if (runtime.suppressionState === 'degraded' || runtime.reason === 'suppression-degraded') {
     const inspecting = protection?.locked === true && (protection.phase === 'pending' || protection.phase === 'verifying' || protection.verificationPending === true);
     return { text: '虚拟手柄-' + (outputReady ? inspecting ? '检查中，隔离异常' : '已开启，隔离异常' : '隔离异常'), tone: 'warning',
@@ -206,7 +210,7 @@ export function virtualOutputPresentation(
   if (protection?.phase === 'expired' || protection?.phase === 'cancelled')
     return pending('状态待确认', '本次检查已超时或取消，尚未取得新的最终运行结果。');
   if (runtime.state === 'active' && runtime.boundPersona === persona && runtime.hostAlive && runtime.prepared &&
-      runtime.neutralized && runtime.frameAccepted && runtime.sourceLive && runtime.hostEpoch !== 0) {
+      runtime.neutralized && runtime.frameAccepted && runtime.sourceLive && hasVirtualHostEpoch(runtime.hostEpoch)) {
     return { text: '虚拟手柄-成功开启', tone: 'on',
       detail: '虚拟设备已创建，后端已接收当前手柄输入。Steam 中的设备数量和背键编辑仍以实际表现为准。' };
   }

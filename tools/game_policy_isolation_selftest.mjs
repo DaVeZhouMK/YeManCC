@@ -178,7 +178,7 @@ async function fixture(options = {}) {
       './powerLifecycleState':{...sharedPower,isSharedPowerLifecycleAdmitted:powerModule.isSharedPowerLifecycleAdmitted},
       './settingsSnapshot':load('src/bridge/settingsSnapshot.ts'),'./controllerPersona':personas,'./performanceControls':coreModel,'./powerSource':{powerSourceMode:vue.ref('ac')},'./gamePolicyTarget':target,'./gamedetect':detector,
       './gameCorePolicy':{},'./api':{powerLifecycle:{get:async()=>({...nativePower})},fs:{exists:async p=>store.has(p),readTextFile:async p=>{if(configPort.fault==='read'&&p===file)throw Error('Owned config read denied after wake');if(configPort.fault==='hold'&&p===file){const raw=store.get(p);return new Promise(resolve=>configPort.releaseRead=()=>resolve(raw));}return store.get(p);},writeTextFileAtomic:async(p,v)=>{configPort.writes.push({path:p,content:v});store.set(p,v);}}},
-      './settingsRepository':{...serviceRepository,validateSettingsRead:async()=>{}},'./bootModeGlobalPreferences':load('src/bridge/bootModeGlobalPreferences.ts',{'./inputConfigHash':hash,'./settingsBaseline':baseline}),
+      './settingsRepository':{...serviceRepository,readPerformanceScheduleSettings:serviceRepository.loadSettings,validateSettingsRead:async()=>{}},'./bootModeGlobalPreferences':load('src/bridge/bootModeGlobalPreferences.ts',{'./inputConfigHash':hash,'./settingsBaseline':baseline}),
       './frameRateLimits':{...frameModel,ensureGlobalFrameRates:async()=>frameModel.frameRatePair({}),loadGlobalFrameRates:async()=>frameModel.frameRatePair({})},
       './yeman':{getTdpHardwareMinimum:()=>2,getTdpHardwareMaximum:()=>150,detectPerformanceTemplate:async()=> 'portable'},'./cpuProfiles':{loadCpuProfiles:async()=>({profiles:{}})},'./autofloat':{},
     },clock);
@@ -188,6 +188,9 @@ async function fixture(options = {}) {
   }
 
   const broadcastPower=async changes=>{nativePower={...nativePower,...changes};for(const cb of [...powerListeners.get('power.lifecycleChanged')||[]])cb({...nativePower});await flush();};
+  const stopNestedReady=options.reopenPower ? sharedPower.onSharedPowerLifecycle(power=>{
+    if(power.publicationRevision===2)void broadcastPower({publicationRevision:3,hardwareWritesAllowed:true});
+  }) : ()=>{};
   const input = evaluate(fs.readFileSync(path.join(root,'src/bridge/gameInputOverride.ts'),'utf8')+'\nexport const __inputState=()=>({active,running,pending,dirty,sessionId,epoch});', {
     './powerLifecycleState':{...sharedPower,isSharedPowerLifecycleAdmitted:powerModule.isSharedPowerLifecycleAdmitted},'./powerResume':load('src/bridge/powerResume.ts'),
     './gyroPresetModel':load('src/bridge/gyroPresetModel.ts'),
@@ -199,7 +202,7 @@ async function fixture(options = {}) {
     './gamePolicyTarget': target, './gamedetect': detector, './performanceControls': load('src/bridge/performanceControls.ts'), './performanceSchedule': perf, '@/scheduler': scheduler,
     './powerSource': {powerSourceMode:vue.ref('ac')}, './yeman':{detectPowerMode:async()=> 'ac'}, './autofloat':{setFloatRtssLinked(){}},
     './frameRateLimits':{loadGlobalFrameRates:async()=>({ac:{fps:60,lastFps:60,ceiling:60},dc:{fps:30,lastFps:30,ceiling:30}}),onFrameRatesChanged:()=>()=>{},dedicatedFrameRatePair:(_,global)=>global,applyIndependentFrameRates:async()=>true},
-    './api': { powerLifecycle: { get: async () => ({ phase: powerPhase, hardwareWritesAllowed: powerPhase === 'ready' }) } },
+    './api': { powerLifecycle: { get: async (_timeout,signal) => options.readRuntimePower ? options.readRuntimePower({...nativePower},signal) : options.actualConfigResident ? {...nativePower} : ({ phase: powerPhase, hardwareWritesAllowed: powerPhase === 'ready' }) } },
     ...(options.actualConfigResident?{'./powerLifecycleState':{...sharedPower,isSharedPowerLifecycleAdmitted:powerModule.isSharedPowerLifecycleAdmitted},'./powerResume':load('src/bridge/powerResume.ts'),'./monitorData':{subscribeMonitorSnapshot:cb=>{configMonitors.add(cb);return()=>configMonitors.delete(cb);}},'./monitorSnapshotSignals':load('src/bridge/monitorSnapshotSignals.ts',{'./monitorFrameTime':load('src/bridge/monitorFrameTime.ts'),'./monitorCoreTiles':load('src/bridge/monitorCoreTiles.ts')}),'./autofloat':{setFloatRtssLinked(){},getFloatInfo:()=>({enabled:false})},'./powerSource':{powerSourceMode:vue.ref('ac'),powerSourceBatteryPresent:vue.ref(true)}}:{}),
     './quickActionLock': { isQuickActionBusy: () => quickBusy },
     './gameCorePolicy': {
@@ -240,7 +243,7 @@ async function fixture(options = {}) {
     async unblockCas() { const blocked = heldCas;heldCas=null;resolveBlockedCas = null; blocked?.release?.(); await flush(); },
     async blockConfig() { let release;const promise=new Promise(resolve=>release=resolve);heldConfig=resolveBlockedConfig={promise,release}; },
     async unblockConfig() { const blocked = heldConfig;heldConfig=null;resolveBlockedConfig = null; blocked?.release?.(); await flush(); },
-    stop() { input.stopGameInputOverrideWatch(); runtime.stopGamePolicyRuntime();stopPowerProbe(); },
+    stop() { input.stopGameInputOverrideWatch(); runtime.stopGamePolicyRuntime();stopNestedReady();stopPowerProbe(); },
   };
 }
 await check('后台覆盖确认后注销重试；两分钟空闲不再读输入或专属配置', async () => {
@@ -467,10 +470,31 @@ if(inputOwnerOnly)await check('公共睡眠配置：真实配置读取失败不�
  }
 });
 
+if(inputOwnerOnly)await check('resident policy retires preflight across nested same-scope Ready',async()=>{
+ let hold=false,release,oldSignal;const revisions=[];
+ const f=await fixture({actualConfig:true,actualConfigResident:true,reopenPower:true,readRuntimePower:(power,signal)=>{
+  revisions.push(power.publicationRevision);
+  if(hold&&!oldSignal){oldSignal=signal;return new Promise(resolve=>release=()=>resolve(power));}
+  return power;
+ }});
+ try{
+  hold=true;await f.emit(A);assert(oldSignal&&!oldSignal.aborted);
+  const before=revisions.length;
+  await f.broadcastPower({publicationRevision:2,hardwareWritesAllowed:false});
+  assert(oldSignal.aborted,'nested Ready must cancel the old policy preflight');
+  assert.deepEqual(revisions.slice(before),[3],'the original owner must continue once before the old reply');
+  const current=structuredClone(f.calls);release();await flush();
+  assert.deepEqual(f.calls,current,'a late preflight must not execute any policy');
+  await f.broadcastPower({publicationRevision:4});
+  assert.deepEqual(revisions.slice(before),[3],'metadata-only Ready must not run another preflight');
+ }finally{release?.();f.stop();await flush();f.assertClosed();}
+});
+
 if(inputOwnerOnly)await check('resident TDP repeats bounded checks only for a new committed sleep scope',async()=>{
  const entry=profile('steamdeck','fps');entry.ac.tdpMax=25;entry.dc.tdpMax=15;
  const f=await fixture({actualConfig:true,actualConfigResident:true,wakeTdpReplay:true,config:{entries:{'a.exe':entry}}});
  try{
+  await f.emit(A);
   await f.pokeRetry();await f.tick(4000);await f.pokeRetry();await f.tick(8000);await f.pokeRetry();
   const settled=f.calls.tdp.slice();
   assert(settled.length>=2&&settled.every(serial=>serial===7),JSON.stringify({settled,resident:f.residentState()}));
@@ -840,16 +864,14 @@ function detectionFixture(detectorSource = null, { sharedTransport = false } = {
   f.show=()=>{visible=true;doc.visibilityState='visible';doc.dispatchEvent({type:'visibilitychange'});};
   f.advance=async(ms)=>{const end=now+ms;for(let guard=0;guard<1000;guard++){const due=[...timers].filter(([,t])=>t.at<=end).sort((a,b)=>a[1].at-b[1].at)[0];if(!due)break;now=Math.max(now,due[1].at);timers.delete(due[0]);due[1].fn();await flushDetection();}now=end;await flushDetection();};
   const ipc=load('src/bridge/ipc.ts',{},clock);
-  f.loadGameControl=(detector=f.detector)=>{
-    const api=load('src/bridge/api.ts',{'./ipc':ipc,'./steamInstallationFacts':{createSteamInstallationReader:()=>()=>{}},'./bootModeGlobalPreferences':{captureBootPreferenceWrite(options){assert.equal(options.bootContext,undefined);return {origin:options.origin};}}},clock);
-    return load('src/bridge/gameproc.ts',{'./ipc':ipc,'./api':api,'./gamedetect':detector,'./powerLifecycleState':{...f.powerModule,...f.sharedPower}},clock);
-  };
+  f.loadApi=()=>load('src/bridge/api.ts',{'./ipc':ipc,'../bug-report/availability':load('src/bug-report/availability.ts'),'../bug-report/client':{captureBug(){throw Error('Unexpected capability diagnostic in game recovery fixture');}},'./steamInstallationFacts':{createSteamInstallationReader:()=>()=>{}},'./bootModeGlobalPreferences':{captureBootPreferenceWrite(options){assert.equal(options.bootContext,undefined);return {origin:options.origin};}}},clock);
+  f.loadGameControl=(detector=f.detector)=>load('src/bridge/gameproc.ts',{'./ipc':ipc,'./api':f.loadApi(),'./gamedetect':detector,'./powerLifecycleState':{...f.powerModule,...f.sharedPower}},clock);
   f.power={phase:'ready',generation:100,known:true,hardwareWritesAllowed:true,inputReady:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:1};
   const powerModule=load('src/bridge/powerLifecycleState.ts',{'./ipc':{invoke:()=>{throw Error('Unexpected shared singleton read');},on:()=>()=>{}}},clock);
   f.sharedPower=powerModule.createSharedPowerLifecycleSource({read:async()=>{const state={...f.power};return f.powerReadHook?f.powerReadHook(state):state;},listen:sharedTransport?ipc.on:(name,listener)=>{if(!events.has('public:'+name))events.set('public:'+name,new Set());events.get('public:'+name).add(listener);return()=>events.get('public:'+name).delete(listener);},clock:{setTimeout:clock.setTimeout,clearTimeout:clock.clearTimeout}});
   f.stopPowerProbe=f.sharedPower.onSharedPowerLifecycle(()=>{});f.powerModule=powerModule;
   f.broadcastPower=state=>{f.power={...state};if(sharedTransport)f.emitNative('power.lifecycleChanged',state);else for(const cb of [...events.get('public:power.lifecycleChanged')||[]])cb({...state});};
-  const uiPower=load('src/bridge/uiLifecycle.ts',{'./ipc':ipc,'./powerLifecycleState':f.sharedPower},clock);
+  const uiPower=load('src/bridge/uiLifecycle.ts',{'./ipc':ipc,'./powerLifecycleState':{...powerModule,...f.sharedPower}},clock);
   const scheduler=load('src/scheduler.ts',{'./bridge/uiLifecycle':{...uiPower,isUiVisible:()=>visible,onUiVisibilityChange:()=>()=>{}},'./bridge/powerLifecycleState':f.sharedPower},clock);
   f.scheduler={...scheduler,registerScheduledTask(...args){f.schedules.push({name:args[0],ms:args[1],options:args[3]});return scheduler.registerScheduledTask(...args);}};
   f.detector=evaluate(detectorSource??fs.readFileSync(path.join(root,'src/bridge/gamedetect.ts'),'utf8'),{'./ipc':ipc,'./powerLifecycleState':{...f.sharedPower,isSharedPowerLifecycleAdmitted:powerModule.isSharedPowerLifecycleAdmitted},'@/scheduler':f.scheduler,'../../PowerControl/GameTitlePolicy.json':JSON.parse(fs.readFileSync(path.join(root,'PowerControl/GameTitlePolicy.json'),'utf8'))},clock);
@@ -864,7 +886,7 @@ function quickMenuControlFixture(f, { actualSuspend = false, ensureTarget = asyn
  const ts=require('typescript'),descriptor=parse(raw).descriptor;
  const ast=ts.createSourceFile('GameQuickActions.ts',descriptor.scriptSetup.content,ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);
  const names=new Set(['refreshMenuState','flushMenuStateRefresh','refreshControlState','retireControlStateRead','togglePause','closeCurrentGame','onTargetReadiness','onWakeGameRecovery','onSuspendedStateSync']);
- const states=new Set(['disposed','menuStateEpoch','taskViewSessionEpoch','controlStateRead','resumePreflight','targetEpoch','losslessReadEpoch','menuStateRefreshPending','stopTargetReadiness','stopPolicyGame','stopWakeGameRecovery','wakeGameRecoveryRevision']);
+ const states=new Set(['disposed','menuStateEpoch','taskViewSessionEpoch','controlStateRead','resumePreflight','targetEpoch','losslessReadEpoch','menuStateRefreshPending','stopTargetReadiness','stopPolicyGame','stopWakeGameRecovery','wakeGameRecoveryRevision','pauseObservationScope']);
  const state=ast.statements.filter(ts.isVariableStatement).flatMap(n=>[...n.declarationList.declarations]).filter(d=>states.has(d.name.getText(ast))).map(d=>'let '+d.getText(ast)+';');
  const calls=ast.statements.filter(ts.isExpressionStatement).filter(n=>ts.isCallExpression(n.expression)).filter(n=>{
   const call=n.expression,name=call.expression.getText(ast),first=call.arguments[0]?.getText(ast);
@@ -872,13 +894,17 @@ function quickMenuControlFixture(f, { actualSuspend = false, ensureTarget = asyn
  });
  const funcs=ast.statements.filter(n=>ts.isFunctionDeclaration(n)&&names.has(n.name?.text));
  assert(calls.some(n=>n.expression.expression.getText(ast)==='onMounted')&&funcs.length>=4,'extract actual menu lifecycle and control reads');
- const props=vue.reactive({open:true}),busy=vue.ref(false),pauseBusy=vue.ref(false),closeBusy=vue.ref(false),paused=vue.ref(false),reads=[],stops=[];
+ const props=vue.reactive({open:true}),busy=vue.ref(false),pauseBusy=vue.ref(false),closeBusy=vue.ref(false),paused=vue.ref(false),pauseStateKnown=vue.ref(false),reads=[],stops=[];
  const disabledForAction=vue.computed(()=>busy.value||pauseBusy.value);
- let unmount,hold=null,holdCommand='fs.exists',stateSuspended=true;
+ let unmount,hold=null,holdCommand='fs.exists',stateSuspended=true,failNextRead=null;
  const original=JSON.stringify({root:TMNT.pid,processes:[{pid:TMNT.pid,processCreated:TMNT.processCreated}]});
  const gameControl=f.loadGameControl();
  f.pauseFilePort=msg=>{
   if(msg.cmd==='game.resume')return true;
+  if(failNextRead?.cmd===msg.cmd){if(--failNextRead.count===0)failNextRead=null;queueMicrotask(()=>f.fail(msg.id,'transient pause record read failure'));return true;}
+  if(msg.cmd==='game.pauseRecord.active'){
+   queueMicrotask(()=>f.reply(msg.id,stateSuspended));return true;
+  }
   if(msg.cmd==='game.pauseRecord.settle'){
    const actual=stateSuspended?original:null;
    const answer=actual===msg.args.raw||actual===msg.args.expected?'committed':'changed';
@@ -894,17 +920,17 @@ function quickMenuControlFixture(f, { actualSuspend = false, ensureTarget = asyn
  };
  const source=[...state,...funcs.map(n=>n.getText(ast)),...calls.map(n=>n.getText(ast)),'export {togglePause,closeCurrentGame};'].join(String.fromCharCode(10));
  const noop=()=>{};
- const action=evaluate(source,{}, {props,paused,pauseBusy,closeBusy,locked:{value:null},disabledForAction,
+ const action=evaluate(source,{}, {props,paused,pauseStateKnown,pauseBusy,closeBusy,locked:{value:null},disabledForAction,
   nextTick:vue.nextTick,watch:(...args)=>stops.push(vue.watch(...args)),onMounted:callback=>callback(),onBeforeUnmount:callback=>{unmount=callback;},
   window:f.menuWindow,AbortController:f.readAbortController,
   getCurrentGame:f.detector.getCurrentGame,isGameStatusCurrent:f.detector.isGameStatusCurrent,subscribeGameTargetReadiness:f.detector.subscribeGameTargetReadiness,
   onSharedPowerLifecycle:f.sharedPower.onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted:f.powerModule.isSharedPowerLifecycleAdmitted,
-  getSharedPowerLifecycle:f.sharedPower.getSharedPowerLifecycle,sharedPowerWriteScope:f.powerModule.sharedPowerWriteScope,
+  getSharedPowerLifecycle:f.sharedPower.getSharedPowerLifecycle,sharedPowerOperationKey:f.powerModule.sharedPowerOperationKey,
   // Use the authoritative identity stream directly so the app's permanent
   // policy subscriber is not part of this owned menu's cleanup check.
   subscribePolicyGameStatus:f.detector.subscribeGameStatus,isTargetCurrent:target=>target?f.detector.isCurrentGameTarget(target):f.detector.getCurrentGame()===null,
   targetGame:{get value(){return f.detector.getCurrentGame();}},getLockedGameTarget:()=>null,syncCurrentTarget:noop,
-  hasSuspendedState:(pid,birth,signal)=>{const read={pid,birth,signal,settled:false};reads.push(read);return gameControl.hasSuspendedState(pid,birth,signal).finally(()=>{read.settled=true;});},
+  hasSuspendedState:(pid,birth,signal,anyRecorded)=>{const read={pid,birth,signal,settled:false};reads.push(read);return gameControl.hasSuspendedState(pid,birth,signal,anyRecorded).finally(()=>{read.settled=true;});},
   resumeGame:gameControl.resumeGame,suspendGame:actualSuspend?gameControl.suspendGame:()=>{throw Error('unexpected suspend');},status:noop,
   closeGame:gameControl.closeGame,releaseTarget:noop,refreshGameStatusStrict:f.detector.refreshGameStatusStrict,
   ensureTarget,assertActionTarget:target=>assert(f.detector.isCurrentGameTarget(target)),isActionTargetCurrent:f.detector.isCurrentGameTarget,
@@ -913,7 +939,7 @@ function quickMenuControlFixture(f, { actualSuspend = false, ensureTarget = asyn
   subscribeGameTrainerState:()=>noop,refreshLosslessState:noop,refreshSpeedState:noop,closeLosslessMenu:noop,fsrResolve:null,
   onGamepadBack:noop,resizeOptiDialog:noop,onTargetLost:noop,refreshGame:noop,QUICKAPP_SUSPENDED_EVENT:'quickapp:suspended-state',
  });
- return {props,busy,paused,pauseBusy,closeBusy,reads,togglePause:action.togglePause,closeCurrentGame:action.closeCurrentGame,closeGame:gameControl.closeGame,setSuspended(value){stateSuspended=value;},holdRead(promise,cmd='fs.exists'){hold=promise;holdCommand=cmd;},close(){unmount();for(const stop of stops)stop();}};
+ return {props,busy,paused,pauseStateKnown,pauseBusy,closeBusy,reads,togglePause:action.togglePause,closeCurrentGame:action.closeCurrentGame,closeGame:gameControl.closeGame,setSuspended(value){stateSuspended=value;},failRead(cmd='fs.exists',count=1){failNextRead={cmd,count};},holdRead(promise,cmd='fs.exists'){hold=promise;holdCommand=cmd;},close(){unmount();for(const stop of stops)stop();}};
 }
 await check('non-Steam quick menu rereads pause after coalesced Ready without a feature receipt',async()=>{
  const f=detectionFixture(),block=blockDisplayScheduler(f),seen=[];
@@ -967,37 +993,67 @@ await check('non-Steam menu receives completed wake from the public snapshot',as
  const commands=cmd=>f.messages.filter(m=>m.cmd===cmd);
  try{
   await f.detector.refreshGameStatusStrict();menu=quickMenuControlFixture(f);await flushDetection();assert(menu.paused.value);
-  menu.holdRead(new Promise(resolve=>{releaseOld=resolve;}),'fs.readTextFile');
   f.native=versionedGame(TMNT,11,10);
   const ready={...initial,publicationRevision:2,suspendSerial:1,observedNotificationSequence:2};
-  f.broadcastPower(ready);await flushDetection();
-  const old=menu.reads.at(-1);assert(old&&!old.settled);
+  f.broadcastPower(ready);await f.detector.refreshGameStatusStrict();await flushDetection();
+  assert(f.detector.isGameStatusCurrent());
+  menu.holdRead(new Promise(resolve=>{releaseOld=resolve;}),'fs.readTextFile');
+  f.signal('quickapp:suspended-state');await flushDetection();
+  const old=menu.reads.at(-1);assert(old?.pid===TMNT.pid&&!old.settled);
   const observed=menu.reads.length;
   menu.setSuspended(false);
+  menu.failRead();
   const completed={...ready,gameWakeRecoveryRevision:1};
   f.broadcastPower(completed);await flushDetection();
   assert(old.signal.aborted,'a lost private completion must retire the in-flight old pause read');
-  assert.equal(menu.reads.length,observed+1);
+  assert.equal(menu.reads.length,observed+2,'the failed pause observation gets one same-scope read');
   assert.equal(menu.paused.value,false);
   releaseOld(JSON.stringify({root:TMNT.pid,processes:[{pid:TMNT.pid,processCreated:TMNT.processCreated}]}));
   f.broadcastPower(ready);f.broadcastPower(completed);await flushDetection();
-  assert.equal(menu.reads.length,observed+1,'old and duplicate snapshots must not reread');
+  assert.equal(menu.reads.length,observed+2,'old and duplicate snapshots must not reread');
   assert.equal(menu.paused.value,false);
+  menu.failRead('game.pauseRecord.active');
+  f.broadcastPower({...completed,gameWakeRecoveryRevision:2});await flushDetection();
+  assert.equal(menu.reads.length,observed+4,'a failed Native pause record query is not a confirmed absence');
+  assert.equal(menu.paused.value,false,'the retry confirms the current pause state');
+  menu.failRead('game.pauseRecord.active',2);
+  f.broadcastPower({...completed,gameWakeRecoveryRevision:3});await flushDetection();
+  assert.equal(menu.reads.length,observed+6,'a second failure must not loop');
+  assert.equal(menu.pauseStateKnown.value,false,'two failed reads do not authorize a pause action');
+  await menu.togglePause();
+  assert.equal(commands('game.resume').length,0);
 
   const pending={...completed,publicationRevision:3,suspendSerial:2,observedNotificationSequence:3,
-   phase:'resuming',hardwareWritesAllowed:false,notificationPending:true,gameWakeRecoveryRevision:2};
+   phase:'resuming',hardwareWritesAllowed:false,notificationPending:true,gameWakeRecoveryRevision:4};
+  const targetedReads=()=>menu.reads.filter(read=>read.pid!==undefined).length;
+  const beforePending=targetedReads();
   f.broadcastPower(pending);await flushDetection();
-  assert.equal(menu.reads.length,observed+1,'a terminal notice cannot grant current read admission');
+  assert.equal(targetedReads(),beforePending,'a terminal notice cannot grant target-scoped read admission');
   f.native=versionedGame(TMNT,12,10);
   f.broadcastPower({...pending,publicationRevision:4,phase:'ready',hardwareWritesAllowed:true,notificationPending:false});
   await f.detector.refreshGameStatusStrict();await flushDetection();
-  assert.equal(menu.reads.length,observed+2,'the current Ready observes the retained change once');
+  assert.equal(targetedReads(),beforePending+1,'the current Ready observes the retained change once');
+  assert.equal(menu.pauseStateKnown.value,true,'a valid current observation restores the control');
+  menu.setSuspended(true);
+  f.signal('quickapp:suspended-state');await flushDetection();
+  assert(menu.paused.value&&menu.pauseStateKnown.value);
+  const stillSuspended={...pending,publicationRevision:5,suspendSerial:3,observedNotificationSequence:4,
+   phase:'suspended',notificationPending:false};
+  f.broadcastPower(stillSuspended);await flushDetection();
+  assert.equal(menu.pauseStateKnown.value,false,'a new suspend retires a known pause even without another completion revision');
+  await menu.togglePause();
+  menu.setSuspended(false);
+  f.native=versionedGame(TMNT,13,10);
+  f.broadcastPower({...stillSuspended,publicationRevision:6,phase:'ready',hardwareWritesAllowed:true});
+  await f.detector.refreshGameStatusStrict();await flushDetection();
+  assert.equal(menu.pauseStateKnown.value,true,'current Ready can confirm pause without a new completion revision');
+  assert.equal(menu.paused.value,false);
   assert.equal(commands('game.resume').length,0);
   assert.equal(commands('game.pauseRecord.settle').length,0);
  }finally{releaseOld?.('');menu?.close();off();block();f.stopPowerProbe();}
  await flushDetection();assert.equal(f.timers.size,0);assert(f.abortRecords.every(r=>r.callbacks.size===0));
 });
-await check('non-Steam pause button cannot reuse an older click after target validation',async()=>{
+await check('non-Steam pause button cannot reuse an older click after saved-record preflight',async()=>{
  for(const boundary of ['coalesced-ready','notification-only','metadata-only']){
   const f=detectionFixture(null,{sharedTransport:true}),block=blockDisplayScheduler(f);
   const initial={...f.power,suspendSerial:0};f.broadcastPower(initial);f.native=versionedGame(TMNT,10,10);
@@ -1006,13 +1062,14 @@ await check('non-Steam pause button cannot reuse an older click after target val
   const settled=()=>f.messages.filter(msg=>msg.cmd==='game.pauseRecord.settle');
   try{
    await f.detector.refreshGameStatusStrict();
-   const target=f.detector.getCurrentGame();let pending=new Promise(resolve=>{release=()=>resolve(target);});
-   menu=quickMenuControlFixture(f,{ensureTarget:async()=>{const waiting=pending;pending=null;return waiting?await waiting:f.detector.getCurrentGame();}});
+   const target=f.detector.getCurrentGame();
+   menu=quickMenuControlFixture(f);
    await flushDetection();assert(menu.paused.value);
    const file=f.pauseFilePort;f.pauseFilePort=msg=>{
     if(msg.cmd!=='game.resume')return file(msg);
     queueMicrotask(()=>f.reply(msg.id,{resumed:1,failedPids:[],stalePids:[]}));return true;
    };
+   menu.holdRead(new Promise(resolve=>{release=()=>resolve(JSON.stringify({root:TMNT.pid,processes:[{pid:TMNT.pid,processCreated:TMNT.processCreated}]}));}),'fs.readTextFile');
    const old=menu.togglePause();await flushDetection();assert(menu.pauseBusy.value);assert.equal(commands().length,0);
    f.native=versionedGame(TMNT,11,10);
    f.broadcastPower({...initial,publicationRevision:2,suspendSerial:boundary==='coalesced-ready'?1:0,
@@ -1033,9 +1090,13 @@ await check('non-Steam pause button cannot reuse an older click after target val
 });
 for(const stage of ['menu target validation','bridge target validation']){
  await check(`non-Steam close retires a click across ${stage}`,async()=>{
-  for(const changed of [true,false]){
+  for(const boundary of ['new-scope','metadata','reentrant-readmission']){
+   const changed=boundary!=='metadata';
    const f=detectionFixture(null,{sharedTransport:true}),block=blockDisplayScheduler(f);
    const initial={...f.power,suspendSerial:0};f.broadcastPower(initial);f.native=versionedGame(TMNT,10,10);
+   const reopen=f.sharedPower.onSharedPowerLifecycle(power=>{
+    if(boundary==='reentrant-readmission'&&power.publicationRevision===2)f.broadcastPower({...initial,publicationRevision:3});
+   });
    const stop=f.detector.subscribeGameStatus(()=>{});let menu,release;
    const closePosts=()=>f.messages.filter(msg=>msg.cmd==='game.close');
    try{
@@ -1055,17 +1116,28 @@ for(const stage of ['menu target validation','bridge target validation']){
      if(msg.cmd!=='game.close')return file?.(msg);
      queueMicrotask(()=>f.reply(msg.id,{ok:false,attempted:false,exited:false}));return true;
     };
-    const old=click();await flushDetection();assert(entered);assert.equal(closePosts().length,0);
+    let oldSettled=false;
+    const old=click().finally(()=>{oldSettled=true;});await flushDetection();assert(entered);assert.equal(closePosts().length,0);
     f.native=versionedGame(TMNT,11,10);
-    f.broadcastPower({...initial,publicationRevision:2,suspendSerial:Number(changed),observedNotificationSequence:changed?2:1});
+    if(boundary==='reentrant-readmission')f.broadcastPower({...initial,publicationRevision:2,hardwareWritesAllowed:false});
+    else f.broadcastPower({...initial,publicationRevision:2,suspendSerial:Number(changed),observedNotificationSequence:changed?2:1});
     await f.detector.refreshGameStatusStrict();await flushDetection();
     assert(f.detector.isCurrentGameTarget(target),'the same game is still the current target');
+    if(stage==='bridge target validation'&&changed){
+     assert(oldSettled,'retired target validation must release the queue before its old reply');
+     await click();await flushDetection();
+     assert.equal(closePosts().length,1,'a fresh click can dispatch while the retired read is still held');
+     release();await old;await flushDetection();
+     assert.equal(closePosts().length,1,'the late read cannot replay the retired click');
+     assert.equal(f.messages.filter(msg=>msg.cmd==='game.pauseRecord.settle').length,0);
+     continue;
+    }
     release();await old;await flushDetection();
     if(menu)assert.equal(menu.closeBusy.value,false,'closing state is released');
     assert.equal(closePosts().length,changed?0:1,'only a current power scope can close a game');
     if(changed){await click();await flushDetection();assert.equal(closePosts().length,1,'a fresh click can close the same game');}
     assert.equal(f.messages.filter(msg=>msg.cmd==='game.pauseRecord.settle').length,0);
-   }finally{release?.();menu?.close();stop();block();f.stopPowerProbe();}
+   }finally{release?.();menu?.close();stop();reopen();block();f.stopPowerProbe();}
    await flushDetection();assert.equal(f.timers.size,0);
   }
  });
@@ -1102,17 +1174,17 @@ await check('non-Steam resume retires unsent preflight and waits for a submitted
 
   const submitted=menu.togglePause();await flushDetection();assert.equal(resumeMessages().length,1);
   const request=resumeMessages()[0];assert.deepEqual(request.args.pids,[{pid:TMNT.pid,processCreated:TMNT.processCreated}]);
-  f.native=versionedGame(TMNT,12,10);f.broadcastPower({...f.power,publicationRevision:3,observedNotificationSequence:3,suspendSerial:2});await flushDetection();
-  assert(menu.pauseBusy.value,'power change released an already submitted command');
-  await menu.togglePause();assert.equal(resumeMessages().length,1);
   const file=f.pauseFilePort;
   f.pauseFilePort=msg=>msg.cmd==='game.resume.status'||file(msg);
+  f.native=versionedGame(TMNT,12,10);f.broadcastPower({...f.power,publicationRevision:3,observedNotificationSequence:3,suspendSerial:2});await flushDetection();
+  assert(menu.pauseBusy.value,'the menu remains busy until the current receipt read returns');
+  await menu.togglePause();assert.equal(resumeMessages().length,1);
   const result={resumed:1,failedPids:[],stalePids:[]};
-  f.reply(request.id,result);await submitted;await flushDetection();
+  f.reply(request.id,result);await flushDetection();
   assert(menu.paused.value);assert.equal(recordChanges().length,0);
   const receipts=f.messages.filter(msg=>msg.cmd==='game.resume.status');assert.equal(receipts.length,1);
   assert.equal(receipts[0].args.requestId,request.args.requestId);
-  f.reply(receipts[0].id,{requestId:request.args.requestId,state:'completed',result});await flushDetection();
+  f.reply(receipts[0].id,{requestId:request.args.requestId,state:'completed',result});await submitted;await flushDetection();
   assert(!menu.pauseBusy.value);assert(!menu.paused.value);assert.equal(resumeMessages().length,1);
   assert.equal(recordChanges().length,1);assert.equal(recordChanges()[0].cmd,'game.pauseRecord.settle');assert.equal(recordChanges()[0].args.raw,null);
  }finally{releaseOld?.(true);releaseTimed?.(payload);releaseUnreadable?.(payload);for(const request of resumeMessages())f.reply(request.id,{resumed:1});menu?.close();stop();block();f.stopPowerProbe();}
@@ -1259,7 +1331,7 @@ await check('non-Steam resume resolves a lost reply by receipt without replay',a
  }
 });
 await check('non-Steam resume checks one receipt after both deliveries are lost',async()=>{
- for(const scenario of ['lost','new-boundary','budget']){
+ for(const scenario of ['lost','new-boundary','budget','budget-notification','budget-new-boundary']){
   const f=detectionFixture(),game=f.loadGameControl();
   const calls=cmd=>f.messages.filter(m=>m.cmd===cmd);
   const saved=JSON.stringify({root:TMNT.pid,pids:[TMNT.pid],processes:[{pid:TMNT.pid,processCreated:TMNT.processCreated}]});
@@ -1289,13 +1361,29 @@ await check('non-Steam resume checks one receipt after both deliveries are lost'
     assert.equal(calls('game.resume.status').length,1,'suspension must stop the status retry');
     assert.equal(calls('game.pauseRecord.settle').length,0);
     f.broadcastPower({...initial,publicationRevision:3,suspendSerial:1,observedNotificationSequence:2});
-   }else if(scenario==='budget'){
+   }else if(scenario.startsWith('budget')){
     await f.advance(20000);
     assert.equal(calls('game.resume.status').length,4,'only three fallback reads');
     assert.equal(calls('game.pauseRecord.settle').length,0);
     assert.equal(f.timers.size,0,'exhausted fallback must not keep a timer');
-    nativeDone=true;
-    f.broadcastPower({...initial,publicationRevision:3,suspendSerial:1,observedNotificationSequence:2});
+    nativeDone=scenario==='budget';
+    const next={...initial,publicationRevision:3,suspendSerial:scenario==='budget-notification'?0:1,observedNotificationSequence:2};
+    f.broadcastPower(next);
+    await flushDetection();
+    assert.equal(calls('game.resume.status').length,5);
+    if(scenario==='budget-notification'){
+     await f.advance(20000);
+     assert.equal(calls('game.resume.status').length,5,'notification alone cannot renew the budget');
+     assert.equal(f.timers.size,0);
+     nativeDone=true;
+     f.emitNative('game.resume.completed',{requestId:calls('game.resume')[0].args.requestId});
+    }else if(scenario==='budget-new-boundary'){
+     await f.advance(499);
+     assert.equal(calls('game.resume.status').length,5,'a repeated Ready cannot spend the next retry early');
+     nativeDone=true;
+     await f.advance(1);
+     assert.equal(calls('game.resume.status').length,6,'the new suspend boundary retries a still-running receipt');
+    }
    }else{
     nativeDone=true;await f.advance(500);
    }
@@ -1450,8 +1538,83 @@ await check('non-Steam completion retires its held pre-completion status read',a
   await flushDetection();assert.equal(f.timers.size,0);assert(f.abortRecords.every(r=>r.callbacks.size===0));
  }
 });
+await check('non-Steam resume preserves the final observation interrupted by same-scope readmission',async()=>{
+ const f=detectionFixture(),game=f.loadGameControl();
+ const initial={...f.power,suspendSerial:0};
+ const calls=cmd=>f.messages.filter(m=>m.cmd===cmd);
+ const saved=JSON.stringify({root:TMNT.pid,pids:[TMNT.pid],processes:[{pid:TMNT.pid,processCreated:TMNT.processCreated}]});
+ let disk=saved;
+ try{
+  f.broadcastPower(initial);await flushDetection();
+  const off=f.sharedPower.onSharedPowerLifecycle(power=>{
+   if(power.notificationPending)f.broadcastPower({...initial,publicationRevision:3});
+  });
+  try{
+   f.pauseFilePort=msg=>{
+    const reply=value=>queueMicrotask(()=>f.reply(msg.id,value));
+    if(msg.cmd==='game.resume'||msg.cmd==='game.resume.status')return true;
+    if(msg.cmd==='fs.exists'){reply(disk!==null);return true;}
+    if(msg.cmd==='fs.readTextFile'){reply(disk);return true;}
+    if(msg.cmd!=='game.pauseRecord.settle')return false;
+    assert.equal(msg.args.expected,saved);disk=msg.args.raw;reply('committed');return true;
+   };
+   const first=game.resumeGame();await flushDetection();await f.advance(8000);
+   const reads=()=>calls('game.resume.status');
+   const answer=(msg,state)=>f.reply(msg.id,{requestId:msg.args.requestId,state,...(state==='completed'?{result:{resumed:1,failedPids:[],stalePids:[]}}:{})});
+   for(const delay of [500,1500,4000]){answer(reads().at(-1),'running');await flushDetection();await f.advance(delay);}
+   await first;assert.equal(reads().length,4);
+   const retired=reads().at(-1);
+   f.broadcastPower({...initial,notificationPending:true,publicationRevision:2});await flushDetection();
+   assert.equal(reads().length,5,'same-scope Ready must replace the retired read');
+   answer(retired,'completed');answer(reads().at(-1),'running');await flushDetection();
+   assert.equal(disk,saved,'only a current completion can settle the record');
+   await f.advance(3999);assert.equal(reads().length,5);
+   await f.advance(1);assert.equal(reads().length,6,'the interrupted final timer must retain its observation slot');
+   assert(reads().every(msg=>msg.args.requestId===calls('game.resume')[0].args.requestId));
+   answer(reads().at(-1),'completed');await flushDetection();
+   assert.equal(calls('game.resume').length,1);assert.equal(calls('game.pauseRecord.settle').length,1);assert.equal(disk,null);
+  }finally{off();}
+ }finally{f.stopPowerProbe();}
+});
+await check('non-Steam resume renews exhausted receipt checks after same-scope readmission',async()=>{
+ const f=detectionFixture(),game=f.loadGameControl();
+ const initial={...f.power,suspendSerial:0};
+ const calls=cmd=>f.messages.filter(m=>m.cmd===cmd),reads=()=>calls('game.resume.status');
+ const saved=JSON.stringify({root:TMNT.pid,pids:[TMNT.pid],processes:[{pid:TMNT.pid,processCreated:TMNT.processCreated}]});
+ let disk=saved;
+ const off=f.sharedPower.onSharedPowerLifecycle(power=>{
+  if(power.notificationPending)f.broadcastPower({...initial,publicationRevision:4,observedNotificationSequence:2});
+ });
+ try{
+  f.broadcastPower(initial);await flushDetection();
+  f.pauseFilePort=msg=>{
+   const reply=value=>queueMicrotask(()=>f.reply(msg.id,value));
+   if(msg.cmd==='game.resume'||msg.cmd==='game.resume.status')return true;
+   if(msg.cmd==='fs.exists'){reply(disk!==null);return true;}
+   if(msg.cmd==='fs.readTextFile'){reply(disk);return true;}
+   if(msg.cmd!=='game.pauseRecord.settle')return false;
+   assert.equal(msg.args.expected,saved);disk=msg.args.raw;reply('committed');return true;
+  };
+  const answer=state=>{const msg=reads().at(-1);assert(msg);f.reply(msg.id,{requestId:msg.args.requestId,state,...(state==='completed'?{result:{resumed:1,failedPids:[],stalePids:[]}}:{})});};
+  const original=game.resumeGame();await flushDetection();await f.advance(8000);
+  for(const delay of [500,1500,4000]){answer('running');await flushDetection();await f.advance(delay);}
+  await original;answer('running');await flushDetection();assert.equal(reads().length,4);
+  f.broadcastPower({...initial,publicationRevision:2,observedNotificationSequence:2});await flushDetection();
+  assert.equal(reads().length,5,'a newer notification can prompt one immediate read');
+  answer('running');await flushDetection();await f.advance(4000);
+  assert.equal(reads().length,5,'notification metadata must not renew an exhausted budget');
+  f.broadcastPower({...initial,notificationPending:true,publicationRevision:3,observedNotificationSequence:2});await flushDetection();
+  assert.equal(reads().length,6,'same-scope Ready immediately rechecks the original receipt');
+  answer('running');await flushDetection();await f.advance(499);assert.equal(reads().length,6);
+  await f.advance(1);assert.equal(reads().length,7,'readmission must renew the exhausted receipt budget');
+  assert(reads().every(msg=>msg.args.requestId===calls('game.resume')[0].args.requestId));
+  answer('completed');await flushDetection();
+  assert.equal(calls('game.resume').length,1);assert.equal(calls('game.pauseRecord.settle').length,1);assert.equal(disk,null);
+  await f.advance(4000);assert.equal(reads().length,7,'verified receipt retires the renewed budget');
+ }finally{off();f.stopPowerProbe();}
+});
 await check('non-Steam resume retires a status reply across the public power boundary',async()=>{
- for(const change of ['suspended','coalesced','same-scope-return']){
+ for(const change of ['suspended','coalesced','same-scope-return','nested-same-scope']){
   const f=detectionFixture(),game=f.loadGameControl();
   const calls=cmd=>f.messages.filter(m=>m.cmd===cmd);
   const initial={...f.power,suspendSerial:0};
@@ -1460,6 +1623,9 @@ await check('non-Steam resume retires a status reply across the public power bou
   const completed={resumed:1,failedPids:[],stalePids:[]};
   try{
    f.broadcastPower(initial);await flushDetection();
+   const reopen=change==='nested-same-scope'?f.sharedPower.onSharedPowerLifecycle(power=>{
+    if(power.publicationRevision===2)f.broadcastPower({...initial,publicationRevision:3});
+   }):()=>{};
    f.menuWindow.addEventListener(game.QUICKAPP_SUSPENDED_EVENT,()=>settled++);
    f.pauseFilePort=msg=>{
     const reply=value=>queueMicrotask(()=>f.reply(msg.id,value));
@@ -1472,9 +1638,10 @@ await check('non-Steam resume retires a status reply across the public power bou
    const first=game.resumeGame();await flushDetection();await f.advance(8000);
    const old=calls('game.resume.status').at(-1);assert(old);
    const oldWait=f.abortRecords.find(record=>record.callbacks.size>0);assert(oldWait);
-   const ready={...initial,publicationRevision:3,...(change==='same-scope-return'?{}:{suspendSerial:1,observedNotificationSequence:2})};
+   const ready={...initial,publicationRevision:3,...(change.endsWith('same-scope')||change==='same-scope-return'?{}:{suspendSerial:1,observedNotificationSequence:2})};
    if(change!=='coalesced')f.broadcastPower({...initial,phase:'suspended',hardwareWritesAllowed:false,publicationRevision:2});
-   if(change!=='suspended')f.broadcastPower(ready);
+   if(change!=='suspended'&&change!=='nested-same-scope')f.broadcastPower(ready);
+   reopen();
    await flushDetection();
    assert.equal(oldWait.signal.aborted,true,'the retired read must release its IPC wait');
    assert.equal(oldWait.callbacks.size,0,'the retired read must clear its abort listener');
@@ -1498,7 +1665,7 @@ await check('non-Steam resume retires a status reply across the public power bou
  }
 });
 await check('non-Steam resume rechecks its late command reply before settling',async()=>{
- for(const change of ['coalesced','hint-first','same-scope']){
+ for(const change of ['coalesced','hint-first','same-scope','held-coalesced','held-suspended']){
   const f=detectionFixture(null,{sharedTransport:true}),game=f.loadGameControl();
   const calls=cmd=>f.messages.filter(m=>m.cmd===cmd);
   const initial={...f.power,suspendSerial:0};
@@ -1518,22 +1685,28 @@ await check('non-Steam resume rechecks its late command reply before settling',a
     assert.equal(msg.args.expected,saved);assert.equal(msg.args.raw,null);
     disk=null;reply('committed');return true;
    };
-   const first=game.resumeGame();await flushDetection();
+   let firstReply;
+   const first=game.resumeGame().then(result=>{firstReply=result;return result;});await flushDetection();
    const command=calls('game.resume').at(-1);assert(command);
-   if(change==='coalesced')f.broadcastPower(current);
+   if(change==='held-suspended')f.broadcastPower({...initial,phase:'suspended',hardwareWritesAllowed:false,publicationRevision:2});
+   if(change==='coalesced'||change==='held-coalesced')f.broadcastPower(current);
    if(change==='hint-first')f.emitNative('power.resumed',{generation:current.generation,
     readbackScope:{suspendSerial:current.suspendSerial,notificationSequence:current.observedNotificationSequence}});
    if(change==='same-scope')f.broadcastPower({...initial,publicationRevision:2});
-   f.reply(command.id,completed);const firstReply=await first;await flushDetection();
+   if(!change.startsWith('held-'))f.reply(command.id,completed);
+   await flushDetection();
    if(change!=='same-scope'){
     assert.equal(calls('game.pauseRecord.settle').length,0,change+' cannot settle from an old command reply');
-    assert.equal(firstReply.ok,false);assert.equal(disk,saved);assert.equal(settled,0);
-    if(change==='hint-first'){
+    assert.equal(disk,saved);assert.equal(settled,0);
+    if(change==='hint-first'||change==='held-suspended'){
+     assert.equal(firstReply?.ok,false,'retirement releases a closed scope without waiting for the old IPC');
      assert.equal(calls('game.resume.status').length,0,'an unconfirmed scope cannot start a receipt read');
-     f.broadcastPower(current);await flushDetection();
+     f.broadcastPower({...current,publicationRevision:3});await flushDetection();
     }
-    assert.equal(calls('game.resume.status').length,1);
+    assert.equal(calls('game.resume.status').length,1,change+' must read back the original request without waiting for the old reply or timeout');
     const receipt=calls('game.resume.status').at(-1);assert.equal(receipt.args.requestId,command.args.requestId);
+    f.reply(command.id,completed);await flushDetection();
+    assert.equal(calls('game.pauseRecord.settle').length,0,'a late command return cannot race the current readback');
     f.reply(receipt.id,{requestId:command.args.requestId,state:'completed',result:completed});await flushDetection();
    }else{
     assert.equal(firstReply.ok,true);assert.equal(calls('game.resume.status').length,0);
@@ -1541,6 +1714,7 @@ await check('non-Steam resume rechecks its late command reply before settling',a
    assert.equal(calls('game.resume').length,1);assert.equal(calls('game.pauseRecord.settle').length,1);
    assert.equal(disk,null);assert.equal(settled,1);
    assert.equal(f.events.get('ipc:game.resume.completed')?.size??0,0);
+   await first;
   }finally{f.stopPowerProbe();}
   await flushDetection();assert.equal(f.timers.size,0);
  }
@@ -1579,7 +1753,7 @@ await check('non-Steam resume rechecks a late settlement in the current public s
  await flushDetection();assert.equal(f.timers.size,0);
 });
 await check('non-Steam resume settles the original pause record after a lost settlement reply',async()=>{
- for(const scenario of ['reply-lost','new-boundary','changed-record','budget']){
+ for(const scenario of ['reply-lost','new-boundary','changed-record','budget','budget-new-boundary']){
   const f=detectionFixture(),game=f.loadGameControl();
   const initial={...f.power,suspendSerial:0};
   const saved=JSON.stringify({root:TMNT.pid,pids:[TMNT.pid],processes:[{pid:TMNT.pid,processCreated:TMNT.processCreated}]});
@@ -1600,7 +1774,7 @@ await check('non-Steam resume settles the original pause record after a lost set
     if(msg.cmd!=='game.pauseRecord.settle')return false;
     ++attempts;
     assert.equal(msg.args.expected,saved);assert.equal(msg.args.raw,null);
-    if(scenario==='budget'&&attempts<5){reply('unavailable');return true;}
+    if(scenario.startsWith('budget')&&attempts<(scenario==='budget'?5:6)){reply('unavailable');return true;}
     if(attempts===1&&scenario==='new-boundary')return true;
     if(disk!==null&&disk!==saved){reply('changed');return true;}
     if(disk!==null){disk=null;++writes;}
@@ -1608,7 +1782,7 @@ await check('non-Steam resume settles the original pause record after a lost set
     return true;
    };
    const first=game.resumeGame();await flushDetection();
-   if(scenario!=='budget')await f.advance(5000);
+   if(!scenario.startsWith('budget'))await f.advance(5000);
    assert.equal((await first).ok,false);
    assert.equal(attempts,1);
    assert.equal(settlements,0);
@@ -1616,16 +1790,20 @@ await check('non-Steam resume settles the original pause record after a lost set
     f.broadcastPower({...initial,phase:'suspended',hardwareWritesAllowed:false,publicationRevision:2,suspendSerial:1});
     await f.advance(20000);assert.equal(attempts,1,'a suspended owner must not retry settlement');
     f.broadcastPower({...initial,publicationRevision:3,suspendSerial:1,observedNotificationSequence:2});
-   }else if(scenario==='budget'){
+   }else if(scenario.startsWith('budget')){
     await f.advance(20000);assert.equal(attempts,4,'only three fallback settlements');
     assert.equal(f.timers.size,0);assert.equal(writes,0);
     f.broadcastPower({...initial,publicationRevision:2,suspendSerial:1,observedNotificationSequence:2});
+    if(scenario==='budget-new-boundary'){
+     await flushDetection();assert.equal(attempts,5,'new Ready tries only the original compare-and-set');
+     await f.advance(500);
+    }
    }else{
     if(scenario==='changed-record')disk=replacement;
     await f.advance(500);
    }
    await flushDetection();
-   assert.equal(attempts,scenario==='budget'?5:2,scenario+' must finish the original settlement without another click');
+   assert.equal(attempts,scenario==='budget-new-boundary'?6:scenario==='budget'?5:2,scenario+' must finish the original settlement without another click');
    assert.equal(disk,scenario==='changed-record'?replacement:null);
    assert.equal(writes,1);assert.equal(settlements,Number(scenario!=='changed-record'));
    assert.equal(invalidations,Number(scenario==='changed-record'));
@@ -1634,6 +1812,39 @@ await check('non-Steam resume settles the original pause record after a lost set
   }finally{f.stopPowerProbe();}
   await flushDetection();assert.equal(f.timers.size,0);assert.equal(f.events.get('public:power.lifecycleChanged')?.size??0,0);
  }
+});
+await check('non-Steam pause-record settlement retains its final slot across same-cycle revocation',async()=>{
+ const f=detectionFixture(null,{sharedTransport:true}),game=f.loadGameControl();
+ const initial={...f.power,suspendSerial:0};
+ const saved=JSON.stringify({root:TMNT.pid,pids:[TMNT.pid],processes:[{pid:TMNT.pid,processCreated:TMNT.processCreated}]});
+ let attempts=0,held,settlements=0;
+ try{
+  f.broadcastPower(initial);await flushDetection();
+  f.menuWindow.addEventListener(game.QUICKAPP_SUSPENDED_EVENT,()=>settlements++);
+  f.pauseFilePort=msg=>{
+   const reply=value=>queueMicrotask(()=>f.reply(msg.id,value));
+   if(msg.cmd==='fs.exists'){reply(true);return true;}
+   if(msg.cmd==='fs.readTextFile'){reply(saved);return true;}
+   if(msg.cmd==='game.resume'){reply({resumed:1,failedPids:[],stalePids:[]});return true;}
+   if(msg.cmd!=='game.pauseRecord.settle')return false;
+   assert.equal(msg.args.expected,saved);assert.equal(msg.args.raw,null);
+   if(++attempts===4)held=msg;
+   else reply(attempts===6?'committed':'unavailable');
+   return true;
+  };
+  assert.equal((await game.resumeGame()).ok,false);
+  await f.advance(500);await f.advance(1500);await f.advance(4000);
+  assert.equal(attempts,4);assert(held);
+  f.broadcastPower({...initial,publicationRevision:2,hardwareWritesAllowed:false});
+  f.broadcastPower({...initial,publicationRevision:3});await flushDetection();
+  assert.equal(attempts,4,'a submitted CAS must keep its slot until it returns');
+  f.reply(held.id,'unavailable');await flushDetection();
+  assert.equal(attempts,5);assert.equal(settlements,0);
+  await f.advance(3999);assert.equal(attempts,5);
+  await f.advance(1);assert.equal(attempts,6,'retired CAS must leave one bounded fallback');
+  assert.equal(settlements,1);assert.equal(f.messages.filter(m=>m.cmd==='game.resume').length,1);
+  assert.equal(f.timers.size,0);
+ }finally{f.stopPowerProbe();}
 });
 await check('non-Steam pause-record conflict refreshes only the current menu state',async()=>{
  for(const replacement of ['cleared-by-wake','another-game','new-pause-for-current-game']){
@@ -1651,6 +1862,7 @@ await check('non-Steam pause-record conflict refreshes only the current menu sta
    f.pauseFilePort=msg=>{
     const reply=value=>queueMicrotask(()=>f.reply(msg.id,value));
     if(msg.cmd==='game.resume'||msg.cmd==='game.pauseRecord.settle')return true;
+    if(msg.cmd==='game.pauseRecord.active'){reply(disk!==null);return true;}
     if(msg.cmd==='fs.exists'){
      reply(msg.args.path.endsWith('quickapp_suspended.json')&&disk!==null);return true;
     }
@@ -1667,6 +1879,7 @@ await check('non-Steam pause-record conflict refreshes only the current menu sta
    const currentCommit=calls('game.pauseRecord.settle').at(-1);
    assert.notEqual(currentCommit?.id,oldCommit.id);
    assert.deepEqual(currentCommit.args,oldCommit.args,'retry must compare the exact original pause record');
+   await f.detector.refreshGameStatusStrict();await flushDetection();
    assert(menu.paused.value,'the new scope observed the old record before native settlement completed');
    const readsBefore=menu.reads.length;
    disk=replacement==='cleared-by-wake'?null:replacement==='another-game'?
@@ -1675,7 +1888,7 @@ await check('non-Steam pause-record conflict refreshes only the current menu sta
    const retained=disk;
    f.reply(currentCommit.id,'changed');await flushDetection();
    assert.equal(menu.reads.length,readsBefore+1,replacement+' must trigger one current-menu read');
-   assert.equal(menu.paused.value,replacement==='new-pause-for-current-game',replacement);
+   assert.equal(menu.paused.value,retained!==null,replacement+' preserves the saved resume owner');
    f.reply(oldCommit.id,'committed');await flushDetection();
    assert.equal(menu.reads.length,readsBefore+1,'late older settlement cannot refresh the menu again');
    assert.equal(disk,retained);
@@ -1701,6 +1914,7 @@ await check('non-Steam reopened menu can reconcile a committed pause-record dele
    const reply=value=>queueMicrotask(()=>f.reply(msg.id,value));
    if(msg.cmd==='fs.exists'){reply(disk!==null);return true;}
    if(msg.cmd==='fs.readTextFile'){reply(disk);return true;}
+   if(msg.cmd==='game.pauseRecord.active'){reply(disk!==null);return true;}
    if(msg.cmd==='game.resume'){reply({resumed:1,failedPids:[],stalePids:[]});return true;}
    if(msg.cmd==='game.suspend'){reply({paused:false});return true;}
    if(msg.cmd==='game.close'){reply({ok:false,attempted:false,exited:false});return true;}
@@ -1792,6 +2006,7 @@ await check('non-Steam manual pause releases a lost reply without replaying the 
    f.pauseFilePort=msg=>{
     const reply=value=>queueMicrotask(()=>f.reply(msg.id,value));
     const isMarker=msg.args.path?.includes('manual-suspended');
+    if(msg.cmd==='game.pauseRecord.active'){reply(marker);return true;}
     if(msg.cmd==='fs.exists'){reply(isMarker&&marker);return true;}
     if(msg.cmd==='fs.readTextFile'&&isMarker){reply(`pid=${TMNT.pid}|created=${TMNT.processCreated}|state=suspended`);return true;}
     if(msg.cmd==='game.suspend'){marker=true;if(outcome==='confirmed')reply(receipt);return true;}
@@ -1832,7 +2047,7 @@ await check('non-Steam manual pause releases a lost reply without replaying the 
  }
 });
 await check('non-Steam manual resume selects the current marker over an old menu record',async()=>{
- for(const test of ['old-root','reused-pid','no-current-marker','wrong-state','sleep-during-read','lost-reply']){
+ for(const test of ['old-root','reused-pid','no-current-marker','wrong-state','sleep-during-read','merged-ready-during-read','lost-reply']){
   const f=detectionFixture(null,{sharedTransport:true}),block=blockDisplayScheduler(f);
   const ready={...f.power,suspendSerial:0};f.broadcastPower(ready);f.native=versionedGame(TMNT,10,10);
   const stop=f.detector.subscribeGameStatus(()=>{}),calls=cmd=>f.messages.filter(msg=>msg.cmd===cmd);
@@ -1844,6 +2059,7 @@ await check('non-Steam manual resume selects the current marker over an old menu
   const result={resumed:1,failedPids:[],stalePids:[]};
   try{
    await f.detector.refreshGameStatusStrict();menu=quickMenuControlFixture(f,{actualSuspend:true});
+   const game=f.loadGameControl(),current=f.detector.getCurrentGame();
    f.pauseFilePort=msg=>{
     const reply=value=>queueMicrotask(()=>f.reply(msg.id,value));
     const isMarker=msg.args.path?.endsWith(`manual-suspended\\${target.pid}.txt`);
@@ -1863,14 +2079,39 @@ await check('non-Steam manual resume selects the current marker over an old menu
     return false;
    };
    await flushDetection();
+   assert.equal(menu.paused.value,true,'the menu shows the saved pause owner independently of the current marker');
    if(test==='no-current-marker'||test==='wrong-state'){
-    assert.equal(menu.paused.value,false,`${test} must not show Continue`);
-    const stale=await f.loadGameControl().resumeGame(undefined,f.detector.getCurrentGame());
+    const stale=await game.resumeGame(undefined,current);
     assert.equal(stale.ok,false);assert.equal(calls('game.resume').length,0);continue;
    }
-   assert.equal(menu.paused.value,true,`${test}: old menu record must not mask the exact current pause marker`);
+   if(test==='merged-ready-during-read'){
+    hold=true;
+    let retired;
+    const old=game.resumeGame(undefined,current).then(result=>{retired=result;});
+    await flushDetection();
+    assert(read,'original marker IPC is in flight');
+    const obsolete=read;
+    f.broadcastPower({...ready,publicationRevision:2});
+    await flushDetection();
+    assert.equal(retired,undefined,'metadata-only updates retain the same read');
+    f.broadcastPower({...ready,publicationRevision:3,suspendSerial:1,observedNotificationSequence:3});
+    await flushDetection();
+    hold=false;
+    const fresh=game.resumeGame(undefined,current);
+    await flushDetection();
+    assert.equal(retired?.ok,false,'new public boundary must release the lock before the obsolete reply');
+    assert.equal((await fresh).ok,true);
+    f.reply(obsolete.id,markerText());
+    await old;await flushDetection();
+    assert.equal(calls('game.resume').length,1);
+    assert.deepEqual(calls('game.resume')[0].args.pids,[target]);
+    assert.equal(calls('game.pauseRecord.settle').length,0);
+    continue;
+   }
    hold=test==='sleep-during-read';
-   const click=menu.togglePause();await flushDetection();
+   let settled=false;
+   const resume=()=>game.resumeGame(undefined,current);
+   const click=resume().finally(()=>{settled=true;});await flushDetection();
    if(hold){
     assert(read,'click is waiting for the marker read');
     f.broadcastPower({...ready,phase:'suspended',hardwareWritesAllowed:false,publicationRevision:2,suspendSerial:1,observedNotificationSequence:2});
@@ -1879,19 +2120,18 @@ await check('non-Steam manual resume selects the current marker over an old menu
     await click;await flushDetection();
     assert.equal(calls('game.resume').length,0,'a newer sleep retires the preflight before native dispatch');
     f.broadcastPower({...ready,publicationRevision:3,suspendSerial:1,observedNotificationSequence:3});
-    await flushDetection();await menu.togglePause();
+    await flushDetection();assert.equal((await resume()).ok,true);
    }
    if(test==='lost-reply'){
-    assert.equal(calls('game.resume').length,1);assert(menu.pauseBusy.value);
+    assert.equal(calls('game.resume').length,1);assert.equal(settled,false);
     await f.advance(8000);
     assert.equal(calls('game.resume.status').length,1);
    }
-   await click;await flushDetection();
+   assert.equal((await click).ok,test!=='sleep-during-read');await flushDetection();
    assert.equal(calls('game.resume').length,1);assert.equal(calls('game.suspend').length,0);
    assert.deepEqual(calls('game.resume')[0].args.pids,[target]);
    assert.equal(calls('game.pauseRecord.settle').length,0);
-   assert.equal(menu.pauseBusy.value,false,`${test}: the menu queue must be available`);
-   assert.equal(menu.paused.value,false,`${test}: the original marker must be settled`);
+   assert.equal(marker,false,`${test}: the exact native marker must be settled`);
   }finally{menu?.close();stop();block();f.stopPowerProbe();}
   await flushDetection();assert.equal(f.timers.size,0);
  }
@@ -2348,6 +2588,39 @@ await check('自愈：WebView传输恢复事件在空闲或请求在途均撤销
 });
 
 
+await check('stale WebView recovery cannot cancel a newer game observation',async()=>{
+ const f=detectionFixture(null,{sharedTransport:true}),seen=[];
+ f.native=versionedGame(TMNT,10,10);
+ await f.detector.refreshGameStatusStrict();
+ const stop=f.detector.subscribeGameTargetReadiness(value=>seen.push(value));
+ let pending;
+ try{
+  f.native=versionedGame(NEXT_GAME,11,11);
+  f.emitNative('webview.recovering',{generation:8});
+  assert.equal(f.detector.isGameStatusCurrent(),false,'a new recovery still invalidates the old target');
+  await f.advance(500);
+  assert.deepEqual(seen,[true,false,true]);
+  assert.equal(f.detector.getCurrentGame()?.pid,NEXT_GAME.pid);
+  f.hold=true;
+  pending=f.detector.refreshGameStatusStrict().then(value=>({value}),error=>({error}));
+  await flushDetection();
+  const current=f.messages.at(-1),count=f.messages.length;
+  for(const generation of [8,7])f.emitNative('webview.recovering',{generation});
+  const stayedCurrent=f.detector.isGameStatusCurrent();
+  f.reply(current.id,f.native);
+  const result=await pending;
+  assert.equal(result.error,undefined,'stale recovery must not reject the new request');
+  assert.equal(stayedCurrent,true,'stale recovery must not revoke the current target');
+  assert.equal(result.value?.pid,NEXT_GAME.pid);
+  f.hold=false;await f.advance(60000);
+  assert.equal(f.messages.length,count,'stale recovery must not reschedule discovery');
+  assert.deepEqual(seen,[true,false,true]);
+ }finally{
+  stop();f.stopPowerProbe();for(const {id} of f.messages)f.fail(id,'fixture cleanup');
+  await pending;await flushDetection();assert.equal(f.timers.size,0);
+ }
+});
+
 await check('自愈：最后订阅撤销时在途观察至多八秒释放且不能重建后台恢复',async()=>{
  for(const [replyKind,foreground] of [['none',false],['stale',false],['fresh',false],['stale',true]]){
   const f=detectionFixture(null,{sharedTransport:true}),block=blockDisplayScheduler(f);f.native=versionedGame();await f.detector.refreshGameStatusStrict();const stop=f.detector.subscribeGameStatus(()=>{});f.hold=true;
@@ -2431,6 +2704,34 @@ await check('游戏关联读取跟随公共目标确认，迟到的旧电源通�
   const result=await newRead;assert.equal(result.game?.pid,TMNT.pid);assert.equal(result.game?.powerGeneration,'101');assert.equal(result.steam.reason,'no-association');
   assert.equal(reads().length,2,'power observations must not request metadata themselves');
  }finally{reader.dispose();await Promise.allSettled([old,newRead]);f.stopPowerProbe();await flushDetection();assert.equal(f.sharedPower.getSharedPowerLifecycleDiagnostics().subscriberCount,0);assert.equal(f.timers.size,0);}
+});
+await check('Steam association retires old coalesced reads before a reentrant request',async()=>{
+ const f=detectionFixture(null,{sharedTransport:true}),reader=f.loadMetadata();
+ const reads=()=>f.messages.filter(message=>message.cmd==='gameSteam.context.get');
+ let old,next,joined;
+ try{
+  f.native=versionedGame(TMNT,10,10);await f.detector.refreshGameStatusStrict();
+  f.broadcastPower({...f.power,generation:101,suspendSerial:1,observedNotificationSequence:2,publicationRevision:2});
+  await f.advance(300);assert(f.detector.isGameStatusCurrent());
+  old=reader.read();await flushDetection();assert.equal(reads().length,1);
+  const original=reads()[0],signal=f.abortRecords.at(-1).signal;
+  signal.addEventListener('abort',()=>{next=reader.read();},{once:true});
+  f.emitNative('gameSteam.context.changed');await flushDetection();
+  assert(signal.aborted);assert.equal((await old).steam.reason,'request-invalidated');
+  assert(next,'the old transport must synchronously request the successor');
+  assert.equal(reads().length,2,'the successor must not join the retired transport');
+  joined=reader.read();await flushDetection();assert.equal(reads().length,2,'current requests share the new transport');
+  const fresh=reads()[1];
+  f.reply(original.id,null);await flushDetection();
+  const game={...fresh.args.expectedGame,rulesEpoch:'1',powerGeneration:'101',processValidated:false};
+  f.reply(fresh.id,{schemaVersion:1,game,steam:{status:'unknown',reason:'no-association',processValidated:false,currentSource:false}});
+  for(const pending of [next,joined]){
+   const result=await pending;assert.equal(result.game?.powerGeneration,'101');assert.equal(result.steam.reason,'no-association');
+  }
+ }finally{
+  reader.dispose();f.stopPowerProbe();for(const message of f.messages)f.fail(message.id,'fixture cleanup');
+  await Promise.allSettled([old,next,joined]);await flushDetection();assert.equal(f.timers.size,0);
+ }
 });
 await check('旧唤醒和重复Ready不触发已确认游戏的额外扫描',async()=>{
  const f=detectionFixture(null,{sharedTransport:true}),block=blockDisplayScheduler(f);
@@ -2587,6 +2888,62 @@ await check('game detection deduplicates native power rejection without resettin
  }finally{stop();f.stopPowerProbe();await flushDetection();assert.equal(f.timers.size,0);assert.equal(f.sharedPower.getSharedPowerLifecycleDiagnostics().subscriberCount,0);}
 });
 
+await check('one-shot game policy read revalidates a target after its observers leave',async()=>{
+ const f=detectionFixture(null,{sharedTransport:true});
+ f.native=versionedGame(TMNT,10,10);
+ await f.policy.detectPolicyGame();
+ const stop=f.policy.subscribePolicyGameStatus(()=>{});
+ try{
+  await flushDetection();stop();
+  assert.equal(f.scheduler.hasScheduledTask('game-status'),false);
+  f.broadcastPower({...f.power,phase:'suspending',suspendSerial:1,notificationPending:true,
+   hardwareWritesAllowed:false,publicationRevision:2,observedNotificationSequence:2});
+  f.native=versionedGame(NEXT_GAME,11,11);
+  f.broadcastPower({...f.power,phase:'ready',generation:101,notificationPending:false,
+   hardwareWritesAllowed:true,publicationRevision:3});
+  await flushDetection();
+  const reads=f.messages.length;
+  const current=await f.policy.detectPolicyGame();
+  assert.equal(current?.pid,NEXT_GAME.pid,'one-shot policy read returned the pre-sleep target');
+  assert.equal(f.messages.length,reads+1);
+  assert.equal(f.messages.at(-1).args.expectedPowerSuspendSerial,1);
+  assert.equal(f.detector.isGameStatusCurrent(),true);
+  assert.equal((await f.policy.detectPolicyGame())?.pid,NEXT_GAME.pid);
+  assert.equal(f.messages.length,reads+1,'same authority must reuse the confirmed target');
+  assert.equal(f.scheduler.hasScheduledTask('game-status'),false);
+ }finally{stop();f.stopPowerProbe();await flushDetection();assert.equal(f.timers.size,0);}
+});
+
+await check('game detection reconciles a new admission after same-scope revocation',async()=>{
+ const f=detectionFixture(null,{sharedTransport:true});
+ f.native=versionedGame(TMNT);await f.detector.refreshGameStatusStrict();
+ const stop=f.detector.subscribeGameTargetReadiness(()=>{});
+ const deny=async()=>{
+  const read=f.detector.refreshGameStatusStrict();await flushDetection();
+  f.fail(f.messages.at(-1).id,'GAME_TARGET_POWER_ADMISSION_EXPIRED');
+  await assert.rejects(read,/GAME_TARGET_POWER_ADMISSION_EXPIRED/);await flushDetection();
+ };
+ try{
+  f.hold=true;await deny();
+  const before=f.sharedPower.getSharedPowerLifecycleDiagnostics().counters.readStarted;
+  const prior=f.sharedPower.getSharedPowerLifecycle();
+  f.broadcastPower({...f.power,notificationPending:true,hardwareWritesAllowed:false,publicationRevision:2});
+  f.broadcastPower({...f.power,notificationPending:false,hardwareWritesAllowed:true,publicationRevision:3});
+  await flushDetection();
+  const ready=f.sharedPower.getSharedPowerLifecycle();
+  assert.equal(ready.observedNotificationSequence,prior.observedNotificationSequence);
+  assert.equal(ready.admissionRevision,prior.admissionRevision+1);
+  f.power={...f.power,phase:'suspended',generation:101,suspendSerial:2,hardwareWritesAllowed:false,
+   notificationPending:true,publicationRevision:4,observedNotificationSequence:2};
+  await deny();
+  assert.equal(f.sharedPower.getSharedPowerLifecycleDiagnostics().counters.readStarted,before+1,
+   'the first denial after readmission must recheck shared power');
+  assert.equal(f.sharedPower.getSharedPowerLifecycle().phase,'suspended');
+  assert.equal(f.detector.getCurrentGame()?.pid,TMNT.pid);
+  assert.equal(f.detector.isGameStatusCurrent(),false);
+ }finally{stop();f.stopPowerProbe();await flushDetection();assert.equal(f.timers.size,0);}
+});
+
 await check('game detection renews exhausted recovery only for a new sleep scope',async()=>{
  const f=detectionFixture(null,{sharedTransport:true});
  const current=versionedGame(TMNT,10,10),stale=versionedGame(TMNT,9,9);
@@ -2625,6 +2982,81 @@ await check('game detection renews exhausted recovery only for a new sleep scope
   assert.equal(f.detector.getCurrentGame()?.pid,TMNT.pid);
   assert.deepEqual(readiness,[true,false,true]);
  }finally{stop();f.stopPowerProbe();await flushDetection();assert.equal(f.timers.size,0);assert.equal(f.sharedPower.getSharedPowerLifecycleDiagnostics().subscriberCount,0);}
+});
+
+await check('game detection recovers an exhausted read after same-scope readmission',async()=>{
+ const f=detectionFixture(null,{sharedTransport:true});
+ const target=versionedGame(TMNT,10,10);
+ f.broadcastPower({...f.power,suspendSerial:1});f.native=target;
+ await f.detector.refreshGameStatusStrict();
+ const ready={...f.power,publicationRevision:2,observedNotificationSequence:2};
+ const reopen=f.sharedPower.onSharedPowerLifecycle(state=>{
+  if(state.publicationRevision===3)f.broadcastPower({...ready,publicationRevision:4});
+ });
+ const stop=f.detector.subscribeGameTargetReadiness(()=>{});
+ try{
+  const start=f.messages.length;
+  f.native={...target,observationState:'pending'};
+  f.broadcastPower(ready);await flushDetection();await f.advance(20000);
+  assert.equal(f.messages.length,start+4,'exhaust the existing three timed recovery reads');
+  f.broadcastPower({...ready,hardwareWritesAllowed:false,publicationRevision:3});
+  await flushDetection();
+  assert.equal(f.messages.length,start+5,'one observation after readmission');
+  f.native=target;
+  await f.advance(499);assert.equal(f.messages.length,start+5);
+  await f.advance(1);assert.equal(f.messages.length,start+6,'same-scope readmission restores the bounded retry');
+  assert(f.detector.isGameStatusCurrent());
+  assert.equal(f.detector.getCurrentGame()?.pid,TMNT.pid);
+  await f.advance(60000);assert.equal(f.messages.length,start+6);
+ }finally{stop();reopen();f.stopPowerProbe();await flushDetection();assert.equal(f.timers.size,0);}
+});
+
+await check('non-Steam detection retains a confirmed Ready readback behind an in-flight read',async()=>{
+ for(const outcome of ['pending','confirmed','superseded','unsubscribe']){
+  const f=detectionFixture(null,{sharedTransport:true}),target=versionedGame(TMNT,10,10);
+  f.broadcastPower({...f.power,suspendSerial:0});f.native=target;
+  await f.detector.refreshGameStatusStrict();
+  const stop=f.detector.subscribeGameTargetReadiness(()=>{});
+  try{
+   const ready={...f.power,generation:101,suspendSerial:1,observedNotificationSequence:2,publicationRevision:2};
+   f.native={...target,observationState:'pending'};
+   const start=f.messages.length;
+   f.broadcastPower(ready);await flushDetection();await f.advance(20000);
+   assert.equal(f.messages.length,start+4,'exhaust the original retry budget');
+   f.hold=true;
+   const reading=f.detector.refreshGameStatusStrict().catch(()=>null);
+   await flushDetection();
+   const old=f.messages.at(-1);
+   assert.equal(f.messages.length,start+5);
+   let checks=0;
+   f.powerReadHook=state=>{checks++;return state;};
+   for(let i=0;i<2;i++){
+    f.sharedPower.requestSharedPowerLifecycleReconcile('fixture-confirmed-ready');
+    await flushDetection();
+   }
+   assert.equal(checks,2,'both confirmations used the public readback');
+   assert.equal(f.messages.length,start+5,'no concurrent scan');
+   if(outcome==='superseded')f.broadcastPower({...ready,generation:102,suspendSerial:2,publicationRevision:3,
+    observedNotificationSequence:3,phase:'suspended',hardwareWritesAllowed:false,notificationPending:true});
+   if(outcome==='unsubscribe')stop();
+   f.reply(old.id,outcome==='confirmed'?target:{...target,observationState:'pending'});
+   await reading;await flushDetection();
+   f.hold=false;f.native=target;
+   await f.advance(3999);assert.equal(f.messages.length,start+5,'preserve backoff');
+   await f.advance(1);
+   const continued=outcome==='pending';
+   assert.equal(f.messages.length,start+5+Number(continued),`only outstanding current demand gets the retained recheck: ${outcome}`);
+   if(continued)assert.deepEqual(f.messages.at(-1).args,{automatic:true,expectedPowerGeneration:101,
+    expectedPowerSuspendSerial:1,expectedPowerNotificationSequence:2});
+   assert.equal(f.detector.isGameStatusCurrent(),continued||outcome==='confirmed');
+   await f.advance(60000);
+   assert.equal(f.messages.length,start+5+Number(continued),'no renewed retry budget');
+  }finally{
+   stop();f.stopPowerProbe();
+   for(const msg of f.messages)f.fail(msg.id,'fixture terminal');
+   await flushDetection();assert.equal(f.timers.size,0);
+  }
+ }
 });
 
 await check('non-Steam detection rechecks an unconfirmed target on public game recovery completion',async()=>{
@@ -2678,6 +3110,71 @@ await check('non-Steam detection rechecks an unconfirmed target on public game r
    assert.deepEqual(readiness,outcome==='confirmed'||outcome==='in-flight'||outcome==='in-flight-confirmed'?[true,false,true]:[true,false]);
   }finally{stop();f.stopPowerProbe();await flushDetection();assert.equal(f.timers.size,0);}
  }
+});
+
+await check('non-Steam readiness resumes on window return after exhausted wake reads',async()=>{
+ for(const trigger of ['native','visibility'])for(const outcome of ['ready','suspended','unsubscribed']){
+  const f=detectionFixture(null,{sharedTransport:true}),seen=[];
+  const target=versionedGame(TMNT,10,10);
+  f.broadcastPower({...f.power,suspendSerial:0});f.native=target;
+  await f.detector.refreshGameStatusStrict();
+  const stop=f.detector.subscribeGameTargetReadiness(value=>seen.push(value));
+  try{
+   const ready={...f.power,generation:101,suspendSerial:1,observedNotificationSequence:2,publicationRevision:2};
+   const before=f.messages.length;
+   f.native={...target,observationState:'pending'};
+   f.broadcastPower(ready);await flushDetection();await f.advance(20000);
+   assert.equal(f.messages.length,before+4,'exhaust the bounded wake reads');
+   assert.deepEqual(seen,[true,false]);
+   assert.equal(f.detector.getCurrentGame()?.pid,TMNT.pid,'unknown is not game exit');
+   assert.equal(f.scheduler.hasScheduledTask('game-status'),false);
+   if(outcome==='unsubscribed')stop();
+   if(outcome==='suspended')f.broadcastPower({...ready,generation:102,suspendSerial:2,publicationRevision:3,
+    observedNotificationSequence:3,phase:'suspended',notificationPending:true,hardwareWritesAllowed:false});
+   f.native=target;
+   if(trigger==='visibility')f.show();
+   else for(const name of ['window.restored','window.shown','window.focus'])f.emitNative(name);
+   await flushDetection();await f.advance(1000);
+   assert.equal(f.messages.length,before+4+Number(outcome==='ready'),`window return confirms only current demand: ${trigger}/${outcome}`);
+   if(outcome==='ready'){
+    assert.deepEqual(f.messages.at(-1).args,{automatic:true,expectedPowerGeneration:101,
+     expectedPowerSuspendSerial:1,expectedPowerNotificationSequence:2});
+    assert.deepEqual(seen,[true,false,true]);
+    f.emitNative('window.focus');
+   }
+   await f.advance(60000);
+   assert.equal(f.messages.length,before+4+Number(outcome==='ready'),'no extra poll or retry budget');
+  }finally{stop();f.stopPowerProbe();await flushDetection();assert.equal(f.timers.size,0);}
+ }
+});
+
+await check('non-Steam reentrant Ready keeps the trailing detection after abort',async()=>{
+ const f=detectionFixture(null,{sharedTransport:true}),seen=[];
+ f.broadcastPower({...f.power,suspendSerial:0});f.native=versionedGame(TMNT,10,10);
+ await f.detector.refreshGameStatusStrict();
+ const stop=f.detector.subscribeGameTargetReadiness(value=>seen.push(value));
+ try{
+  const before=f.messages.length;
+  f.hold=true;
+  const first={...f.power,generation:101,suspendSerial:1,observedNotificationSequence:2,publicationRevision:2};
+  f.broadcastPower(first);await flushDetection();assert.equal(f.messages.length,before+1);
+  const old=f.messages.at(-1),signal=f.abortRecords.at(-1).signal;
+  const suspended={...first,generation:102,suspendSerial:2,observedNotificationSequence:3,publicationRevision:3,
+   phase:'suspended',hardwareWritesAllowed:false,notificationPending:true};
+  const ready={...suspended,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,publicationRevision:4};
+  signal.addEventListener('abort',()=>{
+   f.hold=false;f.native=versionedGame(NEXT_GAME,11,11);f.broadcastPower(ready);
+  },{once:true});
+  f.broadcastPower(suspended);await flushDetection();
+  assert(signal.aborted);
+  assert.equal(f.sharedPower.getSharedPowerLifecycle().publicationRevision,4);
+  await f.advance(100);
+  assert.equal(f.messages.length,before+2,'the stale suspend must not cancel the trailing current Ready read');
+  assert.equal(f.detector.getCurrentGame()?.pid,NEXT_GAME.pid);
+  assert.deepEqual(seen,[true,false,true]);
+  f.reply(old.id,versionedGame(TMNT,10,10));f.broadcastPower(ready);await f.advance(60000);
+  assert.equal(f.messages.length,before+2,'a late reply or duplicate Ready cannot cause another read');
+ }finally{stop();f.stopPowerProbe();await flushDetection();assert.equal(f.timers.size,0);}
 });
 
 await check('non-Steam recovery completion rechecks a preterminal cold game observation',async()=>{
@@ -2759,9 +3256,154 @@ await check('non-Steam recovery completion fences an older empty game observatio
  }
 });
 
+await check('non-Steam foreground discovery fences a preterminal game observation',async()=>{
+ for(const outcome of ['restored','current-empty','same-target','different-target','new-suspend','new-selection','explicit-pid']){
+  const f=detectionFixture(null,{sharedTransport:true}),readiness=[];
+  const target=versionedGame(TMNT,10,10),selected=versionedGame(NEXT_GAME,12,12);
+  f.broadcastPower({...f.power,suspendSerial:0});f.native=target;
+  await f.detector.refreshGameStatusStrict();
+  const stop=f.detector.subscribeGameTargetReadiness(value=>readiness.push(value));
+  let pending,selection;
+  try{
+   const ready={...f.power,generation:101,suspendSerial:1,publicationRevision:2,observedNotificationSequence:2};
+   const completed={...ready,gameWakeRecoveryRevision:1};
+   const before=f.messages.length;f.hold=true;
+   f.broadcastPower(ready);
+   pending=f.detector.refreshGameStatusStrict(outcome==='explicit-pid'?NEXT_GAME.pid:0).then(value=>({value}),error=>({error}));
+   await flushDetection();assert.equal(f.messages.length,before+1);
+   const old=f.messages.at(-1);
+   assert.equal(old.args.automatic,false);
+   assert.equal(old.args.pid,outcome==='explicit-pid'?NEXT_GAME.pid:undefined);
+   f.broadcastPower(completed);await flushDetection();
+   assert.equal(f.messages.length,before+1,'the public completion must join the current read');
+   if(outcome==='new-suspend')f.broadcastPower({...completed,generation:102,suspendSerial:2,
+    publicationRevision:3,observedNotificationSequence:3,phase:'suspended',notificationPending:true,hardwareWritesAllowed:false});
+   if(outcome==='new-selection'){
+    selection=f.detector.refreshGameStatusStrict(NEXT_GAME.pid);
+    await flushDetection();assert.equal(f.messages.length,before+2);
+    f.reply(f.messages.at(-1).id,selected);await selection;
+   }
+   const preterminal=outcome==='same-target'?target:outcome==='explicit-pid'?selected:
+    outcome==='different-target'?versionedGame(NEXT_GAME,11,11):noGame(11,11);
+   f.reply(old.id,{...preterminal,observationState:'complete'});await flushDetection();
+   const recheck=['restored','current-empty','different-target'].includes(outcome);
+   const changedBySelection=outcome==='new-selection'||outcome==='explicit-pid';
+   assert.equal(f.detector.getCurrentGame()?.pid,changedBySelection?NEXT_GAME.pid:TMNT.pid,
+    `do not publish a preterminal foreground discovery: ${outcome}`);
+   assert.equal(f.messages.length,before+1+Number(recheck||outcome==='new-selection'));
+   if(recheck){
+    assert.deepEqual(readiness,[true,false],'the held read cannot restore readiness from the old observation');
+    const current=f.messages.at(-1);
+    assert.deepEqual(current.args,old.args,'recheck discovery without selecting a PID or changing the sleep scope');
+    f.reply(current.id,outcome==='current-empty'?noGame(11,11):target);
+   }
+   const result=await pending;
+   if(outcome==='new-suspend')assert(result.error,'the retired foreground caller must not succeed');
+   else assert.equal(result.value?.pid,outcome==='current-empty'?undefined:changedBySelection?NEXT_GAME.pid:TMNT.pid);
+   assert.deepEqual(readiness,outcome==='new-suspend'?[true,false]:[true,false,true]);
+   f.broadcastPower(completed);await f.advance(60000);
+   assert.equal(f.messages.length,before+1+Number(recheck||outcome==='new-selection'),'no retry after settlement');
+  }finally{
+   stop();f.stopPowerProbe();
+   for(const message of f.messages)f.fail(message.id,'fixture terminal');
+   await pending;await selection;await flushDetection();
+   assert.equal(f.timers.size,0);assert(f.abortRecords.every(r=>r.callbacks.size===0));
+  }
+ }
+});
+
+await check('non-Steam terminal recovery recertifies an already-committed discovery',async()=>{
+ for(const outcome of ['restored','confirmed-exit','different-target-twice','same-target','explicit-pid','late-observer','new-suspend','unsubscribe']){
+  const f=detectionFixture(null,{sharedTransport:true}),readiness=[];
+  const prior=versionedGame(TMNT,10,10),empty=noGame(11,11);
+  f.broadcastPower({...f.power,suspendSerial:0});f.native=prior;
+  await f.detector.refreshGameStatusStrict();
+  let stop=f.detector.subscribeGameTargetReadiness(value=>readiness.push(value));
+  try{
+   const ready={...f.power,generation:101,suspendSerial:1,observedNotificationSequence:2,publicationRevision:2};
+   const completed={...ready,gameWakeRecoveryRevision:1};
+   const kept=outcome==='same-target'||outcome==='explicit-pid';
+   const different=outcome==='different-target-twice';
+   f.native=kept?prior:different?versionedGame(NEXT_GAME,11,11):empty;
+   f.broadcastPower(ready);await flushDetection();await f.advance(100);
+   if(outcome==='explicit-pid')await f.detector.refreshGameStatusStrict(TMNT.pid);
+   if(different)await f.detector.refreshGameStatusStrict();
+   assert(f.detector.isGameStatusCurrent(),'the ordinary discovery has already committed before completion');
+   assert.equal(f.detector.getCurrentGame()?.pid,kept?TMNT.pid:different?NEXT_GAME.pid:undefined);
+   assert.equal(f.scheduler.hasScheduledTask('game-status'),false,'this consumer has no detection poll');
+   const count=f.messages.length; f.hold=true;
+   if(outcome==='late-observer')stop();
+   f.broadcastPower(completed);await flushDetection();
+   if(outcome==='late-observer'){
+    assert.equal(f.messages.length,count,'no IO while no detector observer is subscribed');
+    stop=f.detector.subscribeGameTargetReadiness(value=>readiness.push(value));await flushDetection();
+   }
+   const recheck=!kept;
+   assert.equal(f.detector.isGameStatusCurrent(),!recheck,`only discovery from before this terminal edge needs recertification: ${outcome}`);
+   assert.equal(f.messages.length,count+Number(recheck),`one terminal recheck without a poll: ${outcome}`);
+   const retired=outcome==='new-suspend'||outcome==='unsubscribe';
+   if(recheck){
+    const read=f.messages.at(-1);
+    assert.deepEqual(read.args,{automatic:true,expectedPowerGeneration:101,expectedPowerSuspendSerial:1,expectedPowerNotificationSequence:2});
+    if(outcome==='new-suspend')f.broadcastPower({...completed,generation:102,suspendSerial:2,observedNotificationSequence:3,
+     publicationRevision:3,phase:'suspended',notificationPending:true,hardwareWritesAllowed:false});
+    if(outcome==='unsubscribe')stop();
+    f.reply(read.id,outcome==='confirmed-exit'?empty:kept?prior:versionedGame(TMNT,12,12));await flushDetection();
+   }
+   assert.equal(f.detector.isGameStatusCurrent(),!retired);
+   assert.equal(f.detector.getCurrentGame()?.pid,kept||!retired&&outcome!=='confirmed-exit'?TMNT.pid:undefined);
+   if(recheck&&!retired)assert.equal(readiness.at(-1),true,'the current read restores readiness');
+   f.broadcastPower(completed);await f.advance(60000);
+   assert.equal(f.messages.length,count+Number(recheck),'duplicate/late completion never starts another read');
+  }finally{
+   stop();f.stopPowerProbe();for(const message of f.messages)f.fail(message.id,'fixture terminal');await flushDetection();
+   assert.equal(f.timers.size,0);assert(f.abortRecords.every(r=>!r.callbacks.size));
+  }
+ }
+});
+
+await check('non-Steam readiness remount retires its abandoned terminal read',async()=>{
+ for(const remaining of [false,true]){
+  const f=detectionFixture(null,{sharedTransport:true}),prior=versionedGame(TMNT,10,10),empty=noGame(11,11);
+  f.broadcastPower({...f.power,suspendSerial:0});f.native=prior;
+  await f.detector.refreshGameStatusStrict();
+  const stop=f.detector.subscribeGameTargetReadiness(()=>{});
+  const stopRemaining=remaining?f.detector.subscribeGameTargetReadiness(()=>{}):()=>{};
+  let stopNew=()=>{};
+  try{
+   const ready={...f.power,generation:101,suspendSerial:1,observedNotificationSequence:2,publicationRevision:2};
+   f.native=empty;f.broadcastPower(ready);await f.advance(100);
+   assert(f.detector.isGameStatusCurrent()&&f.detector.getCurrentGame()===null);
+   const count=f.messages.length;
+   f.hold=true;f.broadcastPower({...ready,gameWakeRecoveryRevision:1});await flushDetection();
+   assert.equal(f.messages.length,count+1,'terminal notification started the first confirmation');
+   const old=f.messages.at(-1),oldWait=f.abortRecords.find(r=>r.callbacks.size);
+   assert(oldWait&&!oldWait.signal.aborted);
+   stop();
+   const releasedAtStop=oldWait.signal.aborted&&!oldWait.callbacks.size;
+   const seen=[];stopNew=f.detector.subscribeGameTargetReadiness(value=>seen.push(value));
+   await f.advance(100);
+   const confirmation=f.messages.at(-1);
+   assert.equal(f.messages.length,count+(remaining?1:2),'new demand uses a fresh IPC without waiting for the abandoned reply or timeout');
+   assert.equal(releasedAtStop,!remaining,'only the last background subscriber retires the held IPC');
+   assert.equal(confirmation.id===old.id,remaining);
+   assert.deepEqual(confirmation.args,{automatic:true,expectedPowerGeneration:101,expectedPowerSuspendSerial:1,expectedPowerNotificationSequence:2});
+   f.reply(confirmation.id,versionedGame(TMNT,12,12));await flushDetection();
+   if(!remaining){f.reply(old.id,versionedGame(NEXT_GAME,13,13));await flushDetection();}
+   assert(f.detector.isGameStatusCurrent());assert.equal(f.detector.getCurrentGame()?.pid,TMNT.pid);
+   assert.equal(seen.at(-1),true);
+  }finally{
+   stopNew();stopRemaining();stop();f.stopPowerProbe();
+   for(const message of f.messages)f.fail(message.id,'fixture terminal');await flushDetection();
+   assert.equal(f.timers.size,0);assert(f.abortRecords.every(r=>!r.callbacks.size));
+  }
+ }
+});
+
 await check('non-Steam completion observed by current power readback survives a lost push',async()=>{
- const f=detectionFixture(null,{sharedTransport:true}),readiness=[],revisions=[],ordinary=[];
  const target=versionedGame(TMNT,10,10);
+ for(const confirmReady of [false,true]){
+ const f=detectionFixture(null,{sharedTransport:true}),readiness=[],revisions=[],ordinary=[];
  f.broadcastPower({...f.power,suspendSerial:0});f.native=target;
  await f.detector.refreshGameStatusStrict();
  const stop=f.detector.subscribeGameTargetReadiness(value=>readiness.push(value));
@@ -2774,19 +3416,17 @@ await check('non-Steam completion observed by current power readback survives a 
   f.broadcastPower(ready);await flushDetection();await f.advance(20000);
   assert.deepEqual(readiness,[true,false]);
   const exhausted=f.messages.length,business=ordinary.length,at=f.sharedPower.getSharedPowerLifecycleDiagnostics();
-  const accept=f.sharedPower.beginSharedPowerLifecycleReadback();
+  const accept=f.sharedPower.beginSharedPowerLifecycleReadback({confirmReady});
   accept({...completed,suspendSerial:0,gameWakeRecoveryRevision:9});
-  accept({...completed,known:false,hardwareWritesAllowed:false,gameWakeRecoveryRevision:9});
-  accept({...completed,hardwareWritesAllowed:false,gameWakeRecoveryRevision:9});
   await flushDetection();
-  assert.equal(f.messages.length,exhausted,'old scope and denied receipts cannot signal current recovery');
+  assert.equal(f.messages.length,exhausted,'old scope cannot signal current recovery');
   assert.deepEqual(revisions,[0,0]);
   f.native=target;accept({...completed,fanWakeGeneration:99});await flushDetection();
   assert.equal(f.messages.length,exhausted+1,'same power revision can carry a new game completion');
   assert.deepEqual(readiness,[true,false,true]);
   assert.deepEqual(revisions,[0,0,1]);
   assert.equal(ordinary.length,business,'completion does not replay ordinary Ready');
-  assert.deepEqual(structuredClone(f.sharedPower.getSharedPowerLifecycle()),completed,'readback supplies only the completion field');
+  assert.deepEqual(structuredClone(f.sharedPower.getSharedPowerLifecycle()),{...completed,admissionRevision:0},'readback supplies only the completion field without revoking admission');
   assert.equal(f.sharedPower.getSharedPowerLifecycleDiagnostics().counters.readStarted,at.counters.readStarted,'no separate public read');
   accept(completed);f.broadcastPower(completed);await f.advance(60000);
   assert.equal(f.messages.length,exhausted+1,'readback and delayed push deduplicate');
@@ -2795,9 +3435,34 @@ await check('non-Steam completion observed by current power readback survives a 
   f.broadcastPower(blocked);await flushDetection();
   f.sharedPower.beginSharedPowerLifecycleReadback()({...blocked,hardwareWritesAllowed:true,gameWakeRecoveryRevision:2});
   await flushDetection();
-  assert.deepEqual(structuredClone(f.sharedPower.getSharedPowerLifecycle()),blocked,'the direct read cannot open a denied snapshot or advance its completion revision');
+  assert.deepEqual(structuredClone(f.sharedPower.getSharedPowerLifecycle()),{...blocked,admissionRevision:1},'the direct read cannot open a denied snapshot or advance its completion revision');
   assert.equal(f.messages.length,exhausted+1);
  }finally{offRevision();offOrdinary();stop();f.stopPowerProbe();await flushDetection();assert.equal(f.timers.size,0);}
+ }
+ for(const known of [false,true]){
+  const f=detectionFixture(null,{sharedTransport:true}),revisions=[];
+  const ready={...f.power,suspendSerial:0};
+  f.native=target;f.broadcastPower(ready);await f.detector.refreshGameStatusStrict();
+  const stop=f.detector.subscribeGameTargetReadiness(()=>{});
+  const off=f.sharedPower.onSharedPowerLifecycle(state=>revisions.push(state.gameWakeRecoveryRevision??0),{observeGameWakeRecovery:true});
+  let returnPower;
+  f.powerReadHook=()=>new Promise(resolve=>{returnPower=resolve;});
+  try{
+   const calls=f.messages.length;
+   f.sharedPower.beginSharedPowerLifecycleReadback()({...ready,known,hardwareWritesAllowed:false,gameWakeRecoveryRevision:9});
+   await flushDetection();
+   assert.equal(f.sharedPower.getSharedPowerLifecycle().hardwareWritesAllowed,false,'current same-stamp denial must close admission');
+   assert.equal(f.messages.length,calls,'a closed boundary cannot start game recovery');
+   assert.deepEqual(revisions,[0,0],'a denied direct reply cannot publish a recovery completion');
+   f.sharedPower.beginSharedPowerLifecycleReadback()({...ready,gameWakeRecoveryRevision:10});
+   await flushDetection();
+   assert.deepEqual(revisions,[0,0],'a direct positive read cannot bypass the denial');
+   assert(returnPower,'the original shared read must settle the denial');
+   returnPower({...ready,gameWakeRecoveryRevision:1});await flushDetection();
+   assert.deepEqual(revisions,[0,0,1],'only the confirmed completion may advance recovery after denial');
+   assert.equal(f.sharedPower.getSharedPowerLifecycle().hardwareWritesAllowed,true);
+  }finally{off();stop();f.stopPowerProbe();await flushDetection();assert.equal(f.timers.size,0);}
+ }
 });
 
 if(detectionOnly&&exactCase==='game detection recovers after a stale reply to a new public observation')await check('game detection recovers after a stale reply to a new public observation',async()=>{
@@ -2914,23 +3579,27 @@ if(detectionOnly&&exactCase==='game profile auto memory resumes after queued wor
 });
 
 await check('game profile auto memory rechecks configuration after an interrupted public scope',async()=>{
- for(const scenario of ['rejected','coalesced-stale-success','stopped','config-update','current-failure']){
+ for(const scenario of ['rejected','coalesced-stale-success','stopped','config-update','second-suspend','current-failure']){
   const f=detectionFixture(),power={...f.sharedPower,isSharedPowerLifecycleAdmitted:f.powerModule.isSharedPowerLifecycleAdmitted};
   const policyStops=[];
   const policy=load('src/bridge/gamePolicyTarget.ts',{'./gamePolicyHysteresis':hysteresis,'./gamedetect':{
    ...f.detector,subscribeGameStatus(cb){const stop=f.detector.subscribeGameStatus(cb);policyStops.push(stop);return stop;},
   }});
   const target=load('src/bridge/gameCustomProfileTarget.ts',{'./gamePolicyHysteresis':hysteresis});
-  const listeners=new Set(),reads=[],writes=[],restores=[];
-  let settle,fail;
+  const listeners=new Set(),reads=[],signals=[],writes=[],restores=[];
+  let settle,fail,settleSuccessor;
   const old=new Promise((resolve,reject)=>{settle=resolve;fail=reject;});
+  const successorRead=new Promise(resolve=>{settleSuccessor=resolve;});
   const config=autoMemory=>({autoMemory,entries:{},rtss:{}});
   const auto=load('src/bridge/gameProfileAutoMemory.ts',{
    './gamePolicyTarget':policy,'./gamedetect':f.detector,'./settingsRepository':{getSettingsGeneration:()=>1},
    './powerLifecycleState':power,'./gameCustomProfileTarget':target,'./performanceSchedule':{
-    loadGameCustomConfig:async()=>{
-     reads.push(f.power.suspendSerial);
-     return reads.length===1?old:config(scenario==='rejected');
+    loadGameCustomConfig:async(_access,{signal})=>{
+     reads.push(f.power.suspendSerial);signals.push(signal);
+     if(reads.length===1)return old;
+     if(scenario==='current-failure')throw Error('the current read failed');
+     if(reads.length===2&&scenario==='second-suspend')return successorRead;
+     return config(scenario==='rejected');
     },
     onGameCustomConfigChanged(cb){listeners.add(cb);return()=>listeners.delete(cb);},
     async createGameCustomProfile(identity,_name,{automatic,admit}){
@@ -2946,37 +3615,518 @@ await check('game profile auto memory rechecks configuration after an interrupte
    auto.startGameProfileAutoMemory();await flushDetection();assert.deepEqual(reads,[7]);
    if(scenario==='current-failure'){
     fail(Error('the current read failed'));await flushDetection();
-    assert.deepEqual(reads,[7]);assert.equal(auto.getGameProfileAutoMemoryDiagnostics().lastError,'the current read failed');
+    assert.deepEqual(reads,[7,7],'the initial Ready allows only one confirmed retry');
+    assert.deepEqual(writes,[]);assert.deepEqual(restores,[]);
+    assert.equal(auto.getGameProfileAutoMemoryDiagnostics().lastError,'the current read failed');
     continue;
    }
    if(scenario==='coalesced-stale-success')f.broadcastPower({...f.power,suspendSerial:8,publicationRevision:2});
    else{
     f.broadcastPower({...f.power,notificationPending:true,hardwareWritesAllowed:false,publicationRevision:2});
     await flushDetection();assert.deepEqual(reads,[7]);
+    assert(signals[0].aborted,'the public fence must retire the original wait');
+    if(scenario==='stopped')auto.stopGameProfileAutoMemory();
+    if(scenario==='config-update')for(const listener of listeners)listener(config(false));
     f.broadcastPower({...f.power,notificationPending:false,hardwareWritesAllowed:true,publicationRevision:3});
    }
    await flushDetection();await f.detector.refreshGameStatusStrict();
-   assert(f.detector.isGameStatusCurrent());assert.deepEqual(reads,[7],'the current read cannot overlap the original operation');
-   if(scenario==='stopped')auto.stopGameProfileAutoMemory();
-   if(scenario==='config-update')for(const listener of listeners)listener(config(false));
+   assert(f.detector.isGameStatusCurrent());assert(signals[0].aborted);
+   const successor=!['stopped','config-update'].includes(scenario);
+   const expected=successor?[7,f.power.suspendSerial]:[7];
+   assert.deepEqual(reads,expected,`${scenario}: current Ready must not wait for the original receipt`);
+   if(scenario==='second-suspend'){
+    f.broadcastPower({...f.power,suspendSerial:8,notificationPending:true,hardwareWritesAllowed:false,publicationRevision:4});
+    await flushDetection();assert(signals[1].aborted);assert.deepEqual(reads,expected);
+    f.broadcastPower({...f.power,notificationPending:false,hardwareWritesAllowed:true,publicationRevision:5});
+    expected.push(8);await flushDetection();await f.detector.refreshGameStatusStrict();
+    assert.deepEqual(reads,expected);settleSuccessor(config(true));
+   }
    if(scenario==='rejected')fail(Error('retired pre-sleep configuration read'));
    else settle(config(true));
    await flushDetection();
-   const successor=!['stopped','config-update'].includes(scenario);
-   assert.deepEqual(reads,successor?[7,f.power.suspendSerial]:[7],`${scenario}: the retired operation must release exactly one required current read`);
+   assert.deepEqual(reads,expected,`${scenario}: a late receipt must not start another read`);
    assert.deepEqual(writes,scenario==='rejected'?[TMNT.pid]:[],`${scenario}: only the current opted-in game may be created`);
    assert.deepEqual(restores,scenario==='rejected'?[true]:[]);
    assert.equal(auto.getGameProfileAutoMemoryDiagnostics().lastError,'');
   }finally{
-   settle(config(false));auto.stopGameProfileAutoMemory();for(const stop of policyStops)stop();f.stopPowerProbe();await flushDetection();
+   settle(config(false));settleSuccessor(config(false));auto.stopGameProfileAutoMemory();for(const stop of policyStops)stop();f.stopPowerProbe();await flushDetection();
    assert.equal(listeners.size,0);assert.equal(f.timers.size,0);assert.equal(f.sharedPower.getSharedPowerLifecycleDiagnostics().subscriberCount,0);
   }
  }
 });
 
+const autoMemoryStoreCase=async (stage)=>{
+ const {createPerformanceMemoryFixture,frames}=await import('./fixtures/performance_memory_fixture.mjs');
+ const legacy={version:1,autoMemory:true,entries:{'previous.exe':{displayName:'Previous game',enabled:false}},rtss:{},futureMetadata:{retained:true}};
+ const ready={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:1,suspendSerial:7,observedNotificationSequence:10,publicationRevision:10};
+ const fileRead=stage==='file-read-ahead', fileSignals=[];
+ const restoreFrames=stage==='restore-frame-read';
+ const sameGameRestore=stage==='restore-same-game';
+ const restoreRead=restoreFrames||sameGameRestore||['restore-core-read','restore-settings-read','restore-cpu-read','restore-custom-read'].includes(stage);
+ let restoreReads=0, restoreSignal;
+ const lostWrite=stage==='lost-write-receipt',queuedWrite=stage==='queued-write-receipt';
+ const runningLost=stage.startsWith('running-lost-'), runningWrite=stage==='running-write-receipt'||runningLost;
+ const revokedWrite=stage==='running-lost-revoked', wrongTicket=stage==='running-lost-wrong-ticket';
+ const stoppedWrite=stage==='running-lost-stopped';
+ const interruptedWrite=lostWrite||queuedWrite||runningWrite, statuses=[];
+ const interruptedCreate=['create-config','create-snapshot','queued-create'].includes(stage);
+ const heldReadIndex=stage==='create-config'?2:stage==='queued-create'?4:['observation','preflight','read-ahead'].includes(stage)?1:0;
+ let entered,release,reads=0,replies=0;
+ let snapshotReads=0, fileReads=0, starts=0, commits=0;
+ const reading=new Promise(resolve=>{entered=resolve;}),held=new Promise(resolve=>{release=resolve;});
+ const owner=createPerformanceMemoryFixture({gameActive:true,ports:{lifecycle:ready,
+  actualCpuProfiles:stage==='restore-cpu-read',
+  ...(fileRead?{initialCustom:{...legacy,autoMemory:false}}:{customDocuments:[]}),
+  initialSettings:{performanceSchedule:{version:2,enabled:true,configured:false},rtss:{},gameCustom:legacy},
+  frameRateService:({repository,targets,gameDetection,yeman,powerSource,loadGameCustomConfig})=>restoreFrames
+   ? load('src/bridge/frameRateLimits.ts',{'./api':{},'./powerLifecycleState':{},'./gamedetect':gameDetection,
+    './powerSource':{powerSourceMode:powerSource},'./settingsRepository':repository,'./yeman':yeman,'./gamePolicyTarget':targets,
+    './frameRateModel':frames,'./performanceSchedule':{loadGameCustomConfig},'./autofloat':{}})
+   : {...frames,loadGlobalFrameRates:async()=>frames.frameRatePair({}),ensureGlobalFrameRates:async()=>frames.frameRatePair({})},
+  async beforeSettingsRead(key){
+   if(key==='gameCustom'&&++reads===heldReadIndex){entered();await held;}
+   if(stage==='restore-cpu-read'&&key==='cpu'&&restores===1&&++restoreReads===1){entered();await held;}
+   if(restoreFrames&&key==='rtss'&&restores===1&&++restoreReads===1){entered();await held;}
+  },
+  async beforeRestoreCoreRead(signal){
+   if(stage==='create-snapshot'&&++snapshotReads===1){entered();await held;}
+   if((stage==='restore-core-read'||sameGameRestore)&&restores===1&&++restoreReads===1){restoreSignal=signal;entered();await held;}
+  },
+  async beforeSettingsLoad(){if(stage==='restore-settings-read'&&restores===1&&++restoreReads===1){entered();await held;}},
+  async beforeCustomRead(_path,options){
+   if(stage==='restore-custom-read'&&restores===1&&++restoreReads===1){restoreSignal=options?.signal;entered();await held;}
+   ++fileReads;
+   if(fileRead&&fileSignals.push(options?.signal)===1||stage==='commit'&&owner.effects.includes('file-save')){entered();await held;}
+  },
+  async beforeCustomWriteStart(){if(queuedWrite&&++starts===1){entered();await held;}},
+  async beforeCustomWriteCommit(){if(runningWrite&&++commits===1){entered();await held;}},
+  async customWriteStatus(status){
+   statuses.push(status.state);
+   if(wrongTicket&&statuses.length===2)return {...status,ticket:status.ticket+1};
+  },
+  async afterCustomWrite(){
+   if(runningLost&&++replies===1)await new Promise(()=>{});
+   if(stage==='write-receipt'||lostWrite&&owner.effects.length===1){entered();await held;}
+  }
+ }});
+ const tick=()=>new Promise(resolve=>setImmediate(resolve));
+ if(stage==='ordinary'){
+  assert.equal((await owner.schedule.loadGameCustomConfig()).autoMemory,true);
+  assert.deepEqual(owner.effects,['file-save','settings-save']);
+  assert.equal(owner.settings.gameCustom.autoMemory,false);
+  return;
+ }
+ const target=load('src/bridge/gameCustomProfileTarget.ts',{'./gamePolicyHysteresis':hysteresis});
+ const power={getSharedPowerLifecycle:owner.readRuntimePower,isSharedPowerLifecycleAdmitted:owner.isPowerAdmitted,onSharedPowerLifecycle:owner.observePower};
+ let restores=0,retired=false;
+ const auto=load('src/bridge/gameProfileAutoMemory.ts',{
+  './gamePolicyTarget':{getPolicyGame:()=>owner.game,subscribePolicyGameStatus:()=>()=>{}},
+  './gamedetect':{detectedGameName:g=>g.name,isGameStatusCurrent:()=>true,subscribeGameTargetReadiness:()=>()=>{}},
+  './settingsRepository':owner.settingsRepository,'./powerLifecycleState':power,'./gameCustomProfileTarget':target,
+  './performanceSchedule':{...owner.schedule,async restorePerformanceScheduleIfConfigured(side,options){
+   assert(options.ownsPowerRequest());++restores;
+   if(restoreRead)return owner.schedule.restorePerformanceScheduleIfConfigured(side,options);
+  }}
+ });
+ const off=owner.observePower();
+ try{
+  await tick();assert(owner.isPowerAdmitted(owner.readRuntimePower()));
+  let attempt;
+  if(['observation','commit','write-receipt','read-ahead'].includes(stage)||fileRead||interruptedCreate||interruptedWrite||restoreRead)auto.startGameProfileAutoMemory();
+  else attempt=owner.schedule.createGameCustomProfile(target.captureGameCustomProfileTarget(owner.game,1),'Game',{
+   automatic:true,admit:()=>!retired&&owner.isPowerAdmitted(owner.readRuntimePower()),
+  }).then(value=>({value}),error=>({error}));
+  await Promise.race([reading,tick().then(()=>assert.fail('the held operation was not entered'))]);
+  retired=true;
+  owner.publishRuntimePower({phase:'suspending',hardwareWritesAllowed:false,suspendSerial:8,observedNotificationSequence:11,publicationRevision:11});
+  assert(!owner.isPowerAdmitted(owner.readRuntimePower()));
+  if(restoreRead){
+   const oldConfig=owner.schedule.getGameCustomConfig();
+   assert(oldConfig.entries['game.exe'],'the old profile was committed before restore');
+   assert.deepEqual(owner.hardwareWrites,[]);
+   const effectsBeforeWake=[...owner.effects];
+   if(!sameGameRestore)owner.setGame({...owner.game,name:'next.exe',path:'C:/Games/next.exe',pid:24,processCreated:'created-24'});
+   owner.publishRuntimePower({...ready,suspendSerial:8,observedNotificationSequence:12,publicationRevision:12});
+   await tick();
+   const current=owner.schedule.getGameCustomConfig();
+   if(sameGameRestore){
+    assert.equal(restores,2,'same game must resume its interrupted performance restore');
+    assert.deepEqual(owner.effects.filter(x=>x==='file-save'),effectsBeforeWake.filter(x=>x==='file-save'),'resume must reuse the committed profile');
+   }else assert(current.entries['next.exe'],'current Ready must not wait for the retired performance read');
+   if(stage==='restore-core-read'||stage==='restore-custom-read'||sameGameRestore)assert.equal(restoreSignal?.aborted,true);
+   assert.deepEqual(current.entries['game.exe'],oldConfig.entries['game.exe']);
+   assert.equal(restores,2);
+   const completedWrites=structuredClone(owner.hardwareWrites),completedEffects=[...owner.effects];
+   release();await tick();
+   assert.deepEqual(owner.hardwareWrites,completedWrites,'late old read must not apply any settings');
+   assert.deepEqual(owner.effects,completedEffects,'late old read must not replay the file write');
+   return;
+  }
+  if(interruptedWrite){
+   assert.deepEqual(owner.effects,lostWrite?['file-save']:[]);
+   owner.setGame({...owner.game,name:'next.exe',path:'C:/Games/next.exe',pid:24,processCreated:'created-24'});
+   owner.publishRuntimePower({...ready,suspendSerial:8,observedNotificationSequence:12,publicationRevision:12});
+   await new Promise(resolve=>setTimeout(resolve,2100));
+   if(runningWrite){
+    assert.deepEqual(statuses,['running']);assert.equal(restores,0);assert.deepEqual(owner.effects,[]);
+    if(revokedWrite)owner.publishRuntimePower({phase:'suspending',hardwareWritesAllowed:false,suspendSerial:9,observedNotificationSequence:13,publicationRevision:13});
+    if(stoppedWrite)auto.stopGameProfileAutoMemory();
+    release();await tick();assert.deepEqual(owner.effects,['file-save']);
+    if(runningLost){
+     await new Promise(resolve=>setTimeout(resolve,900));
+     const continued=!revokedWrite&&!wrongTicket&&!stoppedWrite;
+     const config=await owner.schedule.loadGameCustomConfig('read-only',{requireReady:!revokedWrite});
+     assert(config.entries['game.exe']);
+     assert.equal(!!config.entries['next.exe'],continued);
+     assert.equal(restores,continued?1:0);
+     assert.deepEqual(owner.effects,continued?['file-save','file-save','file-save']:['file-save']);
+     assert.deepEqual(statuses,revokedWrite||stoppedWrite?['running']:['running','committed']);
+     return;
+    }
+    owner.publishRuntimePower({...ready,suspendSerial:9,observedNotificationSequence:14,publicationRevision:14});
+    await tick();
+   }
+   const persisted=await owner.schedule.loadGameCustomConfig('read-only',{requireReady:true});
+   assert.equal(!!persisted.entries['game.exe'],!queuedWrite);
+   assert(persisted.entries['next.exe'],'a retired or finished write must not permanently block the next profile');
+   assert.deepEqual(statuses,[lostWrite?'committed':queuedWrite?'retired':'running']);
+   const effects=queuedWrite?['file-save','settings-save']:['file-save','file-save','file-save'];
+   assert.equal(restores,1);assert.deepEqual(owner.effects,effects);
+   release();await tick();assert.equal(restores,1);assert.deepEqual(owner.effects,effects);
+   assert.equal(auto.getGameProfileAutoMemoryDiagnostics().lastError,'');
+   return;
+  }
+  if(interruptedCreate){
+   await tick();assert.equal(restores,0);assert.deepEqual(owner.effects,[]);
+   owner.publishRuntimePower({...ready,suspendSerial:8,observedNotificationSequence:12,publicationRevision:12});
+   await tick();
+   assert.equal(restores,1,`${stage}: the current creation must not wait for a retired preparation receipt`);
+   const effects=['file-save','settings-save'];
+   assert.deepEqual(owner.effects,effects);
+   const cached=owner.schedule.getGameCustomConfig();
+   assert(cached.entries['game.exe']&&cached.entries['previous.exe']);
+   release();await tick();
+   assert.deepEqual(owner.schedule.getGameCustomConfig(),cached);
+   assert.deepEqual(owner.effects,effects);assert.equal(restores,1);assert.deepEqual(owner.hardwareWrites,[]);
+   return;
+  }
+  if(fileRead){
+   await tick();assert.equal(fileSignals.length,1);assert.deepEqual(owner.effects,[]);
+   owner.publishRuntimePower({...ready,suspendSerial:8,observedNotificationSequence:12,publicationRevision:12});
+   await tick();assert.equal(fileSignals.length,2,'current Ready must reach the file port without the old file receipt');
+   assert(fileSignals[0]?.aborted);assert.equal(fileSignals[1]?.aborted,false);
+   const cached=owner.schedule.getGameCustomConfig();assert(!cached.autoMemory&&cached.entries['previous.exe']);
+   release();await tick();assert.equal(fileSignals.length,2);
+   assert.deepEqual(owner.schedule.getGameCustomConfig(),cached);
+   assert.deepEqual(owner.effects,[]);assert.equal(restores,0);assert.deepEqual(owner.hardwareWrites,[]);
+   return;
+  }
+  if(stage==='read-ahead'){
+   await tick();assert.equal(reads,1);assert.deepEqual(owner.effects,[]);
+   owner.publishRuntimePower({...ready,suspendSerial:8,observedNotificationSequence:12,publicationRevision:12});
+   await tick();
+   assert.equal(restores,1,'current Ready must recover while the retired read has no receipt');
+   const effects=['file-save','settings-save'];
+   assert.deepEqual(owner.effects,effects);
+   const cached=owner.schedule.getGameCustomConfig();
+   assert(cached.autoMemory&&cached.entries['game.exe']&&cached.entries['previous.exe']);
+   release();await tick();
+   assert.deepEqual(owner.schedule.getGameCustomConfig(),cached,'the retired read must not replace the current cache');
+   assert.deepEqual(owner.effects,effects);assert.equal(restores,1);assert.deepEqual(owner.hardwareWrites,[]);
+   return;
+  }
+  if(stage==='commit'||stage==='write-receipt'){
+   const readsBeforeReady=fileReads;
+   owner.publishRuntimePower({...ready,suspendSerial:8,observedNotificationSequence:12,publicationRevision:12});
+   await tick();assert(auto.getGameProfileAutoMemoryDiagnostics().busy,'current Ready bypassed the unsettled original write');
+   assert.equal(fileReads,readsBeforeReady,'current Ready must not read ahead of the unsettled write');
+   assert.deepEqual(owner.effects,['file-save']);
+   release();await tick();
+   const persisted=await owner.schedule.loadGameCustomConfig('read-only',{requireReady:true});
+   assert(persisted.entries['game.exe'],'the submitted file must stay committed');
+   assert.deepEqual(owner.effects,['file-save'],'no stale cleanup or duplicate profile write');
+   assert.deepEqual(owner.settings.gameCustom,legacy);
+   assert.equal(restores,0);assert.equal(auto.getGameProfileAutoMemoryDiagnostics().lastError,'');
+   return;
+  }
+  release();
+  if(attempt)assert((await attempt).error,'old profile preflight survived suspend');
+  await tick();
+  assert.deepEqual(owner.effects,[],`${stage}: retired read dispatched a file or legacy settings write`);
+  assert.deepEqual(owner.settings.gameCustom,legacy);
+  owner.publishRuntimePower({...ready,suspendSerial:8,observedNotificationSequence:12,publicationRevision:12});
+  auto.startGameProfileAutoMemory();
+  await tick();
+  const persisted=await owner.schedule.loadGameCustomConfig('read-only',{requireReady:true});
+  assert(persisted.entries['game.exe'],`current opted-in game did not recover: ${JSON.stringify({reads,power:owner.readRuntimePower(),auto:auto.getGameProfileAutoMemoryDiagnostics(),effects:owner.effects})}`);
+  assert.equal(persisted.entries['previous.exe'].displayName,'Previous game');
+  assert.deepEqual(persisted.futureMetadata,{retained:true});
+  assert.equal(owner.settings.gameCustom.autoMemory,false,'the confirmed migration retires the old section');
+  owner.publishRuntimePower({publicationRevision:13});
+  await tick();
+  assert.equal(restores,1,'the current game may create and restore only once');
+  assert.deepEqual(owner.effects,['file-save','settings-save'],'only one profile commit may precede legacy cleanup');
+  assert.deepEqual(owner.hardwareWrites,[]);
+ }finally{release();auto.stopGameProfileAutoMemory();off();await tick();}
+};
+await check('game profile auto memory does not migrate a retired config observation',()=>autoMemoryStoreCase('observation'));
+await check('game profile auto memory does not wait for a retired config read',()=>autoMemoryStoreCase('read-ahead'));
+await check('game profile auto memory does not wait for a retired config file reply',()=>autoMemoryStoreCase('file-read-ahead'));
+await check('game profile auto memory retires a performance read after its profile commit',()=>autoMemoryStoreCase('restore-core-read'));
+await check('game profile auto memory resumes a committed profile for the same game after sleep',()=>autoMemoryStoreCase('restore-same-game'));
+await check('game profile auto memory retires a settings read after its profile commit',()=>autoMemoryStoreCase('restore-settings-read'));
+await check('game profile auto memory retires a CPU profile read after its profile commit',()=>autoMemoryStoreCase('restore-cpu-read'));
+await check('game profile auto memory retires a custom file read after its profile commit',()=>autoMemoryStoreCase('restore-custom-read'));
+await check('game profile auto memory retires a frame settings read after its profile commit',()=>autoMemoryStoreCase('restore-frame-read'));
+await check('performance restore keeps an issued custom migration until its receipt',async()=>{
+ const {createPerformanceMemoryFixture}=await import('./fixtures/performance_memory_fixture.mjs');
+ const ready={known:true,phase:'ready',hardwareWritesAllowed:true,generation:1,suspendSerial:7,observedNotificationSequence:10,publicationRevision:10};
+ let begin,release,submitted=false,nextDone=false;
+ const entered=new Promise(resolve=>{begin=resolve;}),held=new Promise(resolve=>{release=resolve;});
+ const owner=createPerformanceMemoryFixture({gameActive:true,ports:{lifecycle:ready,customDocuments:[],
+  initialSettings:{gameCustom:{version:1,autoMemory:true,entries:{},rtss:{}}},
+  async beforeCustomWriteCommit(){submitted=true;begin();await held;},
+ }});
+ const tick=()=>new Promise(setImmediate),controller=new AbortController();
+ const off=owner.observePower(power=>{if(!owner.isPowerAdmitted(power))controller.abort();});
+ let old,next;
+ try{
+  await tick();
+  old=owner.schedule.restorePerformanceScheduleIfConfigured(undefined,{ownsPowerRequest:()=>!controller.signal.aborted,powerReadSignal:controller.signal}).then(()=>null,error=>error);
+  await Promise.race([entered,tick()]);assert(submitted,'legacy migration reached the native write before the new sleep');
+  owner.publishRuntimePower({...ready,phase:'suspending',hardwareWritesAllowed:false,suspendSerial:8,observedNotificationSequence:11,publicationRevision:11});
+  assert(controller.signal.aborted);
+  next=owner.schedule.loadGameCustomConfig('read-only').then(config=>{nextDone=true;return config;});
+  await tick();assert(!nextDone,'a successor may not read ahead of an issued migration');
+  release();const result=await old;assert.equal(result?.message,'outdated');
+  assert.equal((await next).autoMemory,true);
+  assert.deepEqual(owner.effects,['file-save','settings-save']);
+  assert.deepEqual(owner.hardwareWrites,[]);
+ }finally{release();await old;await next;off();}
+});
+await check('game profile auto memory does not migrate a retired create preflight',()=>autoMemoryStoreCase('preflight'));
+await check('game profile auto memory observes a committed profile after retired write confirmation',()=>autoMemoryStoreCase('commit'));
+await check('game profile auto memory keeps the queue until the submitted write receipt',()=>autoMemoryStoreCase('write-receipt'));
+await check('game profile auto memory recovers a committed write with a lost response',()=>autoMemoryStoreCase('lost-write-receipt'));
+await check('game profile auto memory retires a queued write before its delayed start',()=>autoMemoryStoreCase('queued-write-receipt'));
+await check('game profile auto memory cannot overtake a running native write',()=>autoMemoryStoreCase('running-write-receipt'));
+await check('game profile auto memory follows a running write to completion without another Ready',()=>autoMemoryStoreCase('running-lost-current'));
+await check('game profile auto memory abandons pending write confirmation on a newer sleep',()=>autoMemoryStoreCase('running-lost-revoked'));
+await check('game profile auto memory abandons pending write confirmation when stopped',()=>autoMemoryStoreCase('running-lost-stopped'));
+await check('game profile auto memory rejects another ticket as proof of completion',()=>autoMemoryStoreCase('running-lost-wrong-ticket'));
+const rebuiltGameAutoMemoryCase=async(mode)=>{
+ const {createPerformanceMemoryFixture,frames}=await import('./fixtures/performance_memory_fixture.mjs');
+ let enter,release,releaseProbe,oldPending=true,reads=0;
+ const inFlightRevoked=mode==='lost-hint-inflight-revoked',exhausted=mode==='lost-hint-exhausted';
+ const lostHint=mode.startsWith('lost-hint'),revoked=inFlightRevoked||mode==='revoked'||mode==='slow-revoked'||mode==='lost-hint-revoked';
+ const queued=mode==='queued',slow=mode.startsWith('slow')||lostHint,stopped=mode==='slow-stopped';
+ const probes=[],probeTimers=new Map();let nextProbeTimer=0;
+ const probeClock={setTimeout(fn,ms){const id=++nextProbeTimer;probeTimers.set(id,{fn,ms});return id;},clearTimeout(id){probeTimers.delete(id);}};
+ const entered=new Promise(resolve=>enter=resolve),held=new Promise(resolve=>release=resolve);
+ const holdPrevious=async p=>{if(oldPending&&p.endsWith('game-custom.json')){oldPending=false;enter();await held;}};
+ const f=createPerformanceMemoryFixture({gameActive:true,ports:{
+  lifecycle:{known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:1,suspendSerial:7,observedNotificationSequence:10,publicationRevision:10},
+  initialCustom:{version:1,autoMemory:true,entries:{},rtss:{}},
+  frameRateService:()=>({...frames,loadGlobalFrameRates:async()=>frames.frameRatePair({}),ensureGlobalFrameRates:async()=>frames.frameRatePair({})}),
+  async beforeCustomRead(){++reads;},
+  beforeCustomWriteStart:queued?holdPrevious:undefined,
+  beforeCustomWriteCommit:queued?undefined:holdPrevious,
+  deliverCustomWriteHint:()=>!lostHint,
+  async customWriteStatus(status,signal){
+   if(!signal)return;
+   probes.push({...status,signal});
+   if(inFlightRevoked)await new Promise(resolve=>releaseProbe=resolve);
+   if(exhausted&&probes.length===1)return {ticket:status.ticket+1,state:'committed'};
+  },
+  async afterCustomWrite(p){if(!queued&&p.endsWith('game-custom.json')&&f.effects.length===2)await new Promise(()=>{});},
+ }});
+ const target=load('src/bridge/gameCustomProfileTarget.ts',{'./gamePolicyHysteresis':hysteresis});
+ const power={getSharedPowerLifecycle:f.readRuntimePower,isSharedPowerLifecycleAdmitted:f.isPowerAdmitted,onSharedPowerLifecycle:f.observePower};
+ let restores=0;
+ const newAuto=(schedule,clock)=>load('src/bridge/gameProfileAutoMemory.ts',{
+  './gamePolicyTarget':{getPolicyGame:()=>f.game,subscribePolicyGameStatus:()=>()=>{}},
+  './gamedetect':{detectedGameName:g=>g.name,isGameStatusCurrent:()=>true,subscribeGameTargetReadiness:()=>()=>{}},
+  './settingsRepository':f.settingsRepository,'./powerLifecycleState':power,'./gameCustomProfileTarget':target,
+  './performanceSchedule':{...schedule,async restorePerformanceScheduleIfConfigured(_side,{ownsPowerRequest}){assert(ownsPowerRequest());++restores;}},
+ },clock);
+ const old=newAuto(f.schedule),newSchedule=f.newSchedule(),next=newAuto(newSchedule,lostHint?probeClock:undefined),off=f.observePower();
+ const tick=()=>new Promise(resolve=>setImmediate(resolve));
+ try{
+  await tick();old.startGameProfileAutoMemory();
+  await Promise.race([entered,tick().then(()=>assert.fail('old write did not reach Native'))]);
+  f.publishRuntimePower({phase:'suspending',hardwareWritesAllowed:false,suspendSerial:8,observedNotificationSequence:11,publicationRevision:11});
+  old.stopGameProfileAutoMemory();
+  f.setGame({...f.game,name:'next.exe',path:'C:/Games/next.exe',pid:24,processCreated:'created-24'});
+  f.publishRuntimePower({phase:'ready',hardwareWritesAllowed:true,suspendSerial:8,observedNotificationSequence:12,publicationRevision:12});
+  const before=reads;next.startGameProfileAutoMemory();await tick();
+  if(queued){
+   const saved=await newSchedule.loadGameCustomConfig('read-only');
+   assert(!saved.entries['game.exe']);assert(saved.entries['next.exe']);assert.equal(restores,1);
+   assert.deepEqual(f.effects,['file-save','file-save','file-save']);
+   release();await tick();assert.deepEqual(f.effects,['file-save','file-save','file-save']);assert.equal(restores,1);
+   return;
+  }
+  assert.equal(reads,before,'rebuilt page read before the previous Native write settled');
+  assert.deepEqual(f.effects,['file-save']);assert.equal(restores,0);
+  if(slow){
+   await new Promise(resolve=>setTimeout(resolve,2150));
+   assert.equal(reads,before,'a slow Native write must not let the next page read ahead');
+   assert.deepEqual(f.effects,['file-save']);assert.equal(restores,0);
+   f.publishWriteSettled(1);await tick();
+   assert.equal(reads,before,'completion of another ticket cannot unlock the waiting read');
+  }
+  const revoke=()=>f.publishRuntimePower({phase:'suspending',hardwareWritesAllowed:false,suspendSerial:9,observedNotificationSequence:13,publicationRevision:15});
+  if(revoked&&!inFlightRevoked)revoke();
+  if(stopped)next.stopGameProfileAutoMemory();
+  const fireProbe=async()=>{
+   const [timer]=probeTimers.entries();if(!timer)return;
+   probeTimers.delete(timer[0]);timer[1].fn();await tick();
+  };
+  if(lostHint&&!inFlightRevoked){
+   await fireProbe();
+   assert.equal(reads,before);assert.deepEqual(f.effects,['file-save']);
+  }
+  if(exhausted){
+   await fireProbe();await fireProbe();
+   assert.equal(probeTimers.size,0);assert.equal(reads,before);
+   // Another publication in the same scope must not refill the budget.
+   f.publishRuntimePower({publicationRevision:13});await tick();
+   assert.equal(probeTimers.size,0);
+  }
+  release();
+  if(lostHint){await tick();await fireProbe();}
+  if(inFlightRevoked){
+   assert.equal(probes.length,1);assert.equal(probes[0].state,'committed');assert.equal(probes[0].signal.aborted,false);
+   revoke();assert.equal(probes[0].signal.aborted,true);
+   releaseProbe();await tick();assert.equal(reads,before);assert.equal(probeTimers.size,0);
+  }
+  if(exhausted){
+   assert.equal(reads,before);assert.equal(restores,0);
+   f.publishWriteSettled(2);await tick();
+  }
+  await new Promise(resolve=>setTimeout(resolve,400));
+  const saved=await newSchedule.loadGameCustomConfig('read-only');
+  const continueCurrent=!revoked&&!stopped;
+  assert(saved.entries['game.exe']);assert.equal(!!saved.entries['next.exe'],continueCurrent);
+  assert.equal(restores,continueCurrent?1:0);assert.deepEqual(f.effects,continueCurrent?['file-save','file-save','file-save','file-save']:['file-save','file-save']);
+  if(lostHint){
+   const expected=inFlightRevoked?[[2,'committed']]:revoked?[]:exhausted?[[2,'running'],[2,'running'],[2,'running']]:[[2,'running'],[2,'committed']];
+   assert.deepEqual(probes.map(p=>[p.ticket,p.state]),expected);
+   assert.equal(probeTimers.size,0);
+  }
+  const writes=f.effects.length;f.publishWriteSettled(2);f.publishWriteSettled(2);await tick();
+  assert.equal(f.effects.length,writes);assert.equal(restores,continueCurrent?1:0);
+ }finally{release();releaseProbe?.();old.stopGameProfileAutoMemory();next.stopGameProfileAutoMemory();off();await tick();assert.equal(f.writeSettledListeners.size,0);assert.equal(probeTimers.size,0);}
+};
+await check('rebuilt game auto memory waits for Native before reading its successor baseline',()=>rebuiltGameAutoMemoryCase('running'));
+await check('rebuilt game auto memory stops on a new sleep while its predecessor still owns the file',()=>rebuiltGameAutoMemoryCase('revoked'));
+await check('rebuilt game auto memory retires only the previous power scope reserved write',()=>rebuiltGameAutoMemoryCase('queued'));
+await check('rebuilt game auto memory resumes after the short write checks run out',()=>rebuiltGameAutoMemoryCase('slow'));
+await check('rebuilt game auto memory ignores a late terminal hint after a new sleep',()=>rebuiltGameAutoMemoryCase('slow-revoked'));
+await check('rebuilt game auto memory releases its terminal listener when stopped',()=>rebuiltGameAutoMemoryCase('slow-stopped'));
+await check('rebuilt game auto memory recovers a finished write even when its terminal hint is lost',()=>rebuiltGameAutoMemoryCase('lost-hint'));
+await check('rebuilt game auto memory cancels the lost-hint recheck on a new sleep',()=>rebuiltGameAutoMemoryCase('lost-hint-revoked'));
+await check('rebuilt game auto memory discards an in-flight terminal check after suspend',()=>rebuiltGameAutoMemoryCase('lost-hint-inflight-revoked'));
+await check('rebuilt game auto memory exhausts its rechecks without consuming a wrong-ticket result',()=>rebuiltGameAutoMemoryCase('lost-hint-exhausted'));
+await check('game write settlement uses the WebView IPC event and releases its listener',async()=>{
+ const f=detectionFixture(null,{sharedTransport:true}),api=f.loadApi(),tickets=[];
+ const off=api.fs.onGameCustomWriteSettled(ticket=>tickets.push(ticket));
+ try{
+  for(const ticket of [undefined,0,-1,'7',1.5,7])f.emitNative('fs.gameCustomWriteSettled',{ticket});
+  assert.deepEqual(tickets,[7]);assert.deepEqual(f.messages,[]);
+  off();f.emitNative('fs.gameCustomWriteSettled',{ticket:8});assert.deepEqual(tickets,[7]);
+ }finally{off();f.stopPowerProbe();await flushDetection();assert.equal(f.events.get('ipc:fs.gameCustomWriteSettled')?.size,0);}
+});
+const autoMemoryBlockedCreateCase=async(lostHint)=>{
+ const f=detectionFixture(null,{sharedTransport:true}),initial={...f.power,suspendSerial:7};
+ const power={...f.sharedPower,isSharedPowerLifecycleAdmitted:f.powerModule.isSharedPowerLifecycleAdmitted};
+ const target=load('src/bridge/gameCustomProfileTarget.ts',{'./gamePolicyHysteresis':hysteresis});
+ const listeners=new Set(),configListeners=new Set();let rejectCreate,attempts=0,restores=0;
+ const timers=new Map();let timerId=0;
+ const config={autoMemory:true,entries:{},rtss:{}};
+ const send=ticket=>{for(const fn of listeners)fn(ticket);};
+ const auto=load('src/bridge/gameProfileAutoMemory.ts',{
+  './gamePolicyTarget':f.policy,'./gamedetect':f.detector,'./settingsRepository':{getSettingsGeneration:()=>1},
+  './powerLifecycleState':power,'./gameCustomProfileTarget':target,'./performanceSchedule':{
+   loadGameCustomConfig:async()=>structuredClone(config),
+   onGameCustomConfigChanged(cb){configListeners.add(cb);return()=>configListeners.delete(cb);},
+   onGameCustomWriteSettled(cb){listeners.add(cb);return()=>listeners.delete(cb);},
+   async confirmRunningGameCustomWriteSettled(ticket,signal){assert(lostHint);assert.equal(ticket,9);assert(!signal.aborted);return true;},
+   async createGameCustomProfile(identity,_name,{admit}){
+    assert(admit());assert.equal(identity.pid,TMNT.pid);
+    if(++attempts===1)await new Promise((_,reject)=>rejectCreate=reject);
+    return true;
+   },
+   async restorePerformanceScheduleIfConfigured(_side,{ownsPowerRequest}){assert(ownsPowerRequest());++restores;},
+  },
+ },{setTimeout(fn){const id=++timerId;timers.set(id,fn);return id;},clearTimeout(id){timers.delete(id);}});
+ try{
+  f.broadcastPower(initial);f.native=versionedGame();await f.detector.refreshGameStatusStrict();
+  auto.startGameProfileAutoMemory();await flushDetection();assert.equal(attempts,1);assert(rejectCreate);
+  if(!lostHint)send(9);
+  send(8);await flushDetection();assert.equal(attempts,1);
+  rejectCreate(Object.assign(Error('waiting on prior ticket'),{pendingGameCustomWriteTicket:9}));
+  if(lostHint){
+   await flushDetection();assert.equal(attempts,1);assert.equal(timers.size,1);
+   const [[id,fn]]=timers;timers.delete(id);fn();
+  }
+  await flushDetection();assert.equal(attempts,2);assert.equal(restores,1);
+  send(9);send(10);await flushDetection();assert.equal(attempts,2);assert.equal(restores,1);
+ }finally{rejectCreate?.(Error('fixture ended'));auto.stopGameProfileAutoMemory();f.stopPowerProbe();await flushDetection();assert.equal(listeners.size,0);assert.equal(configListeners.size,0);assert.equal(timers.size,0);}
+};
+await check('auto memory handles a write-settled hint before its create preflight reports the blocked ticket',()=>autoMemoryBlockedCreateCase(false));
+await check('auto memory retries blocked create once after confirming the exact running ticket without a hint',()=>autoMemoryBlockedCreateCase(true));
+for(const stage of ['create-config','create-snapshot','queued-create']){
+ await check(`game profile auto memory retires ${stage} before the first write`,()=>autoMemoryStoreCase(stage));
+}
+await check('ordinary game profile configuration still migrates legacy storage',()=>autoMemoryStoreCase('ordinary'));
+
+await check('game profile auto memory recovers one lost config read after wake',async()=>{
+ for(const scenario of ['recover','restart-ready','second-failure','new-suspend','stopped']){
+  const f=detectionFixture(null,{sharedTransport:true});
+  const ready={...f.power,suspendSerial:8,publicationRevision:3,observedNotificationSequence:3};
+  const suspended={...ready,phase:'suspended',hardwareWritesAllowed:false,publicationRevision:2,observedNotificationSequence:2};
+  const auto=load('src/bridge/gameProfileAutoMemory.ts',{
+   './gamePolicyTarget':f.policy,'./gamedetect':f.detector,'./settingsRepository':{getSettingsGeneration:()=>1},
+   './powerLifecycleState':{...f.sharedPower,isSharedPowerLifecycleAdmitted:f.powerModule.isSharedPowerLifecycleAdmitted},
+   './gameCustomProfileTarget':load('src/bridge/gameCustomProfileTarget.ts',{'./gamePolicyHysteresis':hysteresis}),
+   './performanceSchedule':{},
+  });
+  let reads=0,writes=0,confirmRequests=0,confirmReads=0,release;
+  const current=()=>f.sharedPower.getSharedPowerLifecycle();
+  const owner=auto.createGameProfileAutoMemory({generation:()=>1,game:()=>TMNT,
+   powerReady:()=>f.powerModule.isSharedPowerLifecycleAdmitted(current()),ready:()=>f.powerModule.isSharedPowerLifecycleAdmitted(current()),
+   admissionKey:()=>JSON.stringify([current()?.suspendSerial,current()?.observedNotificationSequence,current()?.admissionRevision]),
+   subscribeReady:listener=>f.sharedPower.onSharedPowerLifecycle(listener,{observeSuspendSerial:true,observeNotificationSequence:true}),
+   confirmReady:listener=>{++confirmRequests;return f.sharedPower.requestSharedPowerLifecycleReadyConfirmation(listener);},
+   subscribeConfig:()=>()=>{},subscribeGame:()=>()=>{},confirmWriteSettled:async()=>false,
+   async load(){if(++reads===1||scenario==='second-failure')throw Error('lost config read');return {autoMemory:true,entries:{},rtss:{}};},
+   async create(_target,_name,{admit}){assert(admit());++writes;return true;},restore:async()=>{},
+  });
+  try{
+   const restartReady=scenario==='restart-ready';
+   f.broadcastPower(restartReady?ready:suspended);await flushDetection();
+   f.powerReadHook=state=>{if(++confirmReads!==1)return state;return new Promise(resolve=>{release=()=>resolve(state);});};
+   owner.start();await flushDetection();
+   if(!restartReady){assert.equal(reads,0);f.broadcastPower(ready);await flushDetection();}
+   assert.equal(reads,1);assert.equal(confirmReads,1,`${scenario}: a lost read must ask the public owner for a current Ready`);assert.equal(writes,0);
+   if(scenario==='new-suspend')f.broadcastPower({...suspended,suspendSerial:9,publicationRevision:4,observedNotificationSequence:4});
+   if(scenario==='stopped')owner.stop();
+   release();await flushDetection();
+   assert.equal(reads,scenario==='new-suspend'||scenario==='stopped'?1:2);
+   assert.equal(writes,scenario==='recover'||restartReady?1:0);
+   assert.equal(confirmRequests,1,'the retry must not arm another Ready confirmation');
+   assert.equal(f.sharedPower.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations,0);
+  }finally{owner.stop();release?.();f.stopPowerProbe();await flushDetection();}
+ }
+});
+
 await check('game profile auto memory retries a failed creation only after public readmission',async()=>{
- for(const scenario of ['same-scope','merged','off','already-exists','restore-failed','reply-lost']){
+ for(const scenario of ['same-scope','merged','off','already-exists','restore-failed','reply-lost','reentrant-readmission']){
   const f=detectionFixture(null,{sharedTransport:true}),initial={...f.power,suspendSerial:7};
+  const reopen=f.sharedPower.onSharedPowerLifecycle(state=>{
+   if(scenario==='reentrant-readmission'&&state.publicationRevision===2)f.broadcastPower({...initial,publicationRevision:3});
+  });
   const power={...f.sharedPower,isSharedPowerLifecycleAdmitted:f.powerModule.isSharedPowerLifecycleAdmitted};
   const target=load('src/bridge/gameCustomProfileTarget.ts',{'./gamePolicyHysteresis':hysteresis});
   const listeners=new Set(),attempts=[],writes=[];
@@ -3014,18 +4164,18 @@ await check('game profile auto memory retries a failed creation only after publi
    const ready={...initial,publicationRevision:3,suspendSerial:merged?8:7};
    if(!merged){
     f.broadcastPower({...initial,phase:'suspending',hardwareWritesAllowed:false,inputReady:false,publicationRevision:2});
-    await flushDetection();assert.deepEqual(attempts,[7]);
+    if(scenario!=='reentrant-readmission'){await flushDetection();assert.deepEqual(attempts,[7]);}
    }
    if(scenario==='off')for(const cb of listeners)cb({...config,autoMemory:false});
    f.broadcastPower(ready);await flushDetection();await f.advance(1250);
    assert(f.detector.isGameStatusCurrent(),'the same game has been revalidated');
-   const shouldRetry=scenario==='same-scope'||merged||scenario==='reply-lost';
+   const shouldRetry=scenario==='same-scope'||merged||scenario==='reply-lost'||scenario==='reentrant-readmission';
    assert.deepEqual(attempts,shouldRetry?[7,ready.suspendSerial]:[7],`${scenario}: only unconfirmed creation can retry after readmission`);
    f.broadcastPower(ready);await flushDetection();
    assert.equal(attempts.length,shouldRetry?2:1,'duplicate Ready must not repeat creation');
    assert.deepEqual(writes,shouldRetry||scenario==='restore-failed'?[TMNT.pid]:[]);
    assert.equal(restored,scenario==='reply-lost'?0:writes.length);
-  }finally{auto.stopGameProfileAutoMemory();f.stopPowerProbe();await flushDetection();assert.equal(listeners.size,0);}
+  }finally{auto.stopGameProfileAutoMemory();reopen();f.stopPowerProbe();await flushDetection();assert.equal(listeners.size,0);}
  }
 });
 
@@ -3173,6 +4323,87 @@ await check('game status fanout resumes only the undelivered observers after a n
    for(const {id} of f.messages)f.fail(id,'fixture cleanup');
    await flushDetection();assert.equal(f.timers.size,0);
   }
+ }
+});
+
+await check('game status replay waits for the current power scope',async()=>{
+ for(const outcome of ['same-target','replacement','unsubscribed']){
+  const f=detectionFixture(null,{sharedTransport:true}),seen=[];
+  f.broadcastPower({...f.power,suspendSerial:1});f.native=versionedGame(TMNT,10,10);
+  await f.detector.refreshGameStatusStrict();
+  let stop=()=>{};
+  try{
+   const next={...f.power,generation:101,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
+   f.broadcastPower({...next,phase:'suspended',hardwareWritesAllowed:false,inputReady:false});
+   const before=f.messages.length;
+   stop=f.detector.subscribeGameStatus(game=>seen.push([game?.pid,f.detector.isGameStatusPowerCurrent()]));
+   assert.deepEqual(seen,[],'remount must not replay the game from before suspend');
+   assert.equal(f.detector.getCurrentGame()?.pid,TMNT.pid,'keep the previous display cache');
+   await flushDetection();assert.equal(f.messages.length,before,'no recognition call while suspended');
+   if(outcome==='unsubscribed')stop();
+   const target=outcome==='replacement'?NEXT_GAME:TMNT;
+   f.native=versionedGame(target,11,outcome==='replacement'?11:10);
+   f.broadcastPower({...next,publicationRevision:3});
+   await flushDetection();await f.advance(100);
+   assert.deepEqual(seen,outcome==='unsubscribed'?[]:[[target.pid,true]],'fresh recognition delivers only the current target once');
+   assert.equal(f.messages.length,before+Number(outcome!=='unsubscribed'));
+  }finally{
+   stop();f.stopPowerProbe();for(const {id} of f.messages)f.fail(id,'fixture cleanup');
+   await flushDetection();assert.equal(f.timers.size,0);
+  }
+ }
+});
+
+await check('game status replay waits after same-scope power admission reopens',async()=>{
+ const f=detectionFixture(null,{sharedTransport:true}),seen=[];
+ const ready={...f.power,suspendSerial:1};
+ f.broadcastPower(ready);f.native=versionedGame(TMNT,10,10);
+ await f.detector.refreshGameStatusStrict();
+ const keep=f.detector.subscribeGameTargetReadiness(()=>{});
+ let stop=()=>{};
+ try{
+  f.broadcastPower({...ready,hardwareWritesAllowed:false,publicationRevision:2});
+  assert.equal(f.detector.isGameStatusPowerCurrent(),false);
+  f.hold=true;f.broadcastPower({...ready,publicationRevision:3});
+  await flushDetection();
+  const confirmation=f.messages.at(-1);
+  assert.equal(f.messages.length,2,'reopening must start a current confirmation');
+  stop=f.detector.subscribeGameStatus(game=>seen.push(game?.pid));
+  assert.deepEqual(seen,[],'reopening alone must not replay the revoked target');
+  f.reply(confirmation.id,versionedGame(NEXT_GAME,11,11));await flushDetection();
+  assert.deepEqual(seen,[NEXT_GAME.pid]);
+  assert(f.detector.isGameStatusCurrent());
+ }finally{
+  stop();keep();f.stopPowerProbe();for(const {id} of f.messages)f.fail(id,'fixture cleanup');
+  await flushDetection();assert.equal(f.timers.size,0);
+ }
+});
+
+await check('game policy retires a read across reentrant same-scope readmission',async()=>{
+ const f=detectionFixture(null,{sharedTransport:true}),seen=[];
+ const ready={...f.power,suspendSerial:1};
+ const reopen=f.sharedPower.onSharedPowerLifecycle(state=>{
+  if(state.publicationRevision===2)f.broadcastPower({...ready,publicationRevision:3});
+ });
+ f.broadcastPower(ready);f.native=versionedGame(TMNT,10,10);
+ await f.policy.detectPolicyGame();
+ let stop=()=>{};
+ try{
+  f.hold=true;
+  const old=f.detector.refreshGameStatusStrict().catch(()=>null);await flushDetection();
+  const stale=f.messages.at(-1),wait=f.abortRecords.at(-1);
+  f.broadcastPower({...ready,hardwareWritesAllowed:false,publicationRevision:2});
+  stop=f.policy.subscribePolicyGameStatus(game=>seen.push(game?.pid));
+  await f.advance(100);
+  assert.deepEqual(seen,[],'a nested Ready must not replay the revoked target');
+  assert(wait.signal.aborted,'a nested Ready must retire the pre-denial read');
+  const fresh=f.messages.at(-1);assert.notEqual(fresh.id,stale.id);
+  f.reply(stale.id,versionedGame(TMNT,10,10));await old;
+  f.reply(fresh.id,versionedGame(NEXT_GAME,11,11));await flushDetection();
+  assert.deepEqual(seen,[NEXT_GAME.pid]);
+ }finally{
+  stop();reopen();f.stopPowerProbe();for(const {id} of f.messages)f.fail(id,'fixture cleanup');
+  await flushDetection();assert(f.abortRecords.every(r=>!r.callbacks.size));
  }
 });
 

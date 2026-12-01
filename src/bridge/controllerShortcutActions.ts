@@ -19,6 +19,7 @@ export interface ShortcutExecutionContext {
   read<T>(load: (signal: AbortSignal) => Promise<T>): Promise<T>;
 }
 export const SHORTCUT_FRAME_RATES = [15,20,25,30,40,45,50,60,72,90,120,144,165,200,240,300] as const;
+export const SHORTCUT_ACTION_CAPACITY = 16;
 export function parseUiShortcutParameters(actionId: string, raw: unknown): Record<string,string> | null {
   if (!UI_SHORTCUT_ACTIONS.includes(actionId as UiShortcutAction) || !raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const p = raw as Record<string, unknown>;
@@ -67,19 +68,36 @@ export function createControllerShortcutActions(deps: {
   capture?:(request:ShortcutActionRequest)=>()=>boolean;
 }) {
   const clock=deps.clock??Date.now,seen=new Map<string,number>();
-  const pending=new Map<ShortcutActionRequest,AbortController>();
-  let ended=false,queue:Promise<void>=Promise.resolve();
-  function invalidate(retire:(request:ShortcutActionRequest)=>boolean=()=>true){
-    for(const [request,controller] of [...pending])if(retire(request))controller.abort();
+  type Work={request:ShortcutActionRequest;controller:AbortController;current:()=>boolean;run:()=>Promise<void>};
+  const waiting=new Map<ShortcutActionRequest,Work>();
+  let ended=false,active:Work|null=null,draining:Promise<void>|null=null;
+  function invalidate(retire:(request:ShortcutActionRequest,current:()=>boolean)=>boolean=()=>true){
+    const retired:AbortController[]=[];
+    if(active&&retire(active.request,active.current))retired.push(active.controller);
+    for(const [request,work] of waiting)if(retire(request,work.current)){
+      waiting.delete(request);retired.push(work.controller);
+    }
+    for(const controller of retired)controller.abort();
   }
-  function enqueue(raw:unknown): boolean {
+  async function drain(){
+    try{
+      while(waiting.size){
+        const [request,work]=waiting.entries().next().value!;
+        waiting.delete(request);active=work;
+        await work.run().catch(()=>{});
+        active=null;
+      }
+    }finally{draining=null;}
+  }
+  // A revoked action can still own a write in flight, but cannot consume a current ticket slot.
+  const hasCapacity=()=>waiting.size+Number(active!==null&&!active.controller.signal.aborted)<SHORTCUT_ACTION_CAPACITY;
+  function enqueue(raw:unknown,canRun?:()=>boolean): boolean {
     const request=readShortcutActionRequest(raw,clock());if(!request||ended)return false;
     for(const[id,expires]of seen)if(expires<=clock())seen.delete(id);
     if(seen.has(request.id))return false;
-    if(pending.size>=16){void deps.complete(request,shortcutActionFailure(request.actionId,new Error('SHORTCUT_BUSY'))).catch(()=>{});return false;}
+    if(!hasCapacity()){void deps.complete(request,shortcutActionFailure(request.actionId,new Error('SHORTCUT_BUSY'))).catch(()=>{});return false;}
     seen.set(request.id,request.expiresAtUnixMs);while(seen.size>128)seen.delete(seen.keys().next().value!);
-    const controller=new AbortController(),captured=controller.signal,isCurrent=deps.capture?.(request)??(()=>true);
-    pending.set(request,controller);
+    const controller=new AbortController(),captured=controller.signal,isCurrent=canRun??deps.capture?.(request)??(()=>true);
     const checkScope=()=>{if(ended||captured.aborted||request.expiresAtUnixMs<=clock())throw Error('SHORTCUT_SOURCE_CHANGED')};
     const checkpoint=()=>{checkScope();if(!isCurrent())throw Error('SHORTCUT_SOURCE_CHANGED')};
     const waitForReply=async<T>(load:(signal:AbortSignal)=>Promise<T>,check=checkpoint):Promise<T>=>{
@@ -94,11 +112,13 @@ export function createControllerShortcutActions(deps: {
     const verify=async()=>{if(!await waitForReply(signal=>deps.claim(request,signal)))throw Error('SHORTCUT_SOURCE_CHANGED');};
     // Execution has settled; retiring the feedback observer does not undo or resend it.
     const complete=(outcome:ShortcutActionOutcome)=>waitForReply(signal=>deps.complete(request,outcome,signal),checkScope).catch(()=>{});
-    const run=queue.then(async()=>{
+    const run=async()=>{
       try {await verify();const outcome=await deps.execute[request.actionId](request.params,{request,checkpoint,verify,read:waitForReply});checkpoint();await complete(outcome);}
       catch(error){if(!ended&&!captured.aborted&&request.expiresAtUnixMs>clock())await complete(shortcutActionFailure(request.actionId,error));}
-      finally {pending.delete(request);}
-    });queue=run.catch(()=>{});return true;
+    };
+    waiting.set(request,{request,controller,current:isCurrent,run});
+    draining??=Promise.resolve().then(drain);
+    return true;
   }
-  return {enqueue,invalidate,stop(){ended=true;invalidate();seen.clear()},idle(){return queue},get pending(){return pending.size}};
+  return {enqueue,hasCapacity,invalidate,stop(){ended=true;invalidate();seen.clear()},idle(){return draining??Promise.resolve()},get pending(){return waiting.size+Number(active!==null)}};
 }

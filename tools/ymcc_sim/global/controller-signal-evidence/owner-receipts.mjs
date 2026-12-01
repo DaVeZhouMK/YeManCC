@@ -79,7 +79,15 @@ export function validateSensors(r,{source,tool,sdk,tools}){
  need(r.pass===true&&r.status==='PASS'&&r.sourceCurrent===true&&(!r.sourceDrift || r.sourceDrift.length===0)&&r.boundedArbitraryComDestructionProven===false&&r.fullTypedCaptureStopIntegrated===false&&r.installedAppDeviceDriverSleepDeployment===false&&r.defaultSensorActivationAllowed===false,'SENSOR_BOUNDARY');
  need(r.profiles?.length===20,'SENSOR_VARIANTS');const failures={'provider-running-is-stopped':7,'provider-unchecked-close':5,'provider-start-unknown':4,'census-unchecked-close':5,'census-cancelled-is-stopped':4};
  for(const profile of ['Release','Checked']){const rows=r.profiles.filter(x=>x.profile===profile);exact(rows,schema.sensorCases,'case','SENSOR_VARIANTS');for(const p of rows){const negative=Object.hasOwn(failures,p.case);need(p.buildExit===0&&p.accepted===true&&p.expectedNegative===negative&&p.exit===(negative?1:0),'SENSOR_PROCESS_OUTCOME');if(negative)need(p.checks===89&&p.failures===failures[p.case],'SENSOR_SPECIFIED_OWNER_NEGATIVE');else if(['memory','kernel'].includes(p.case))need(p.checks===(p.case==='memory'?89:61)&&p.failures===0,'SENSOR_OWNED_KERNEL_OR_MEMORY_CASES');}}
- need(r.inventoryConsumers?.exit===0,'SENSOR_INVENTORY_CONSUMER');exact(r.inventoryConsumers.configurations,['Release','Checked'],'name','SENSOR_INVENTORY_CONFIGS');for(const p of r.inventoryConsumers.configurations){const v=p.report;need(v?.checks===201&&v.failures?.length===0&&v.actualNativeQueryAndExport===true&&v.actualSdkMetadataCensus===true&&v.hardwareIo===false&&v.normalAppStarted===false&&v.newProductionDlls?.length===0,'SENSOR_INVENTORY_BOUNDARY');}
+ need(r.inventoryConsumers?.exit===0,'SENSOR_INVENTORY_CONSUMER');exact(r.inventoryConsumers.configurations,['Release','Checked'],'name','SENSOR_INVENTORY_CONFIGS');
+ for(const p of r.inventoryConsumers.configurations){
+  const v=p.report;need(p.exitCode===0&&v?.status==='pass'&&v.checks===618&&v.originalChecksBeforeDeviceChange===418&&
+   v.deviceChangeChecks===199&&v.defaultSensorActivationAttempts===0&&v.failures?.length===0&&
+   v.actualNativeQueryAndExport===true&&v.actualSdkMetadataCensus===true&&v.actualDeviceEvidenceTemplate===true&&
+   v.actualDeviceExportPackagingManifest===true&&v.actualDeviceChangeHelpers===true&&v.actualActorAndWndProcDeviceChangeSlices===true&&
+   v.realWindowsOpsCompiledOnly===true&&v.physicalRecoveryVerified===false&&v.hardwareIo===false&&v.normalAppStarted===false&&
+   v.newProductionDlls?.length===0,'SENSOR_INVENTORY_BOUNDARY');
+ }
  return {id:'sensor-resource-owners',pass:true,builds:20,privateKernelBuilds:2,negativeBuilds:10,inventoryBuilds:2,arbitraryComDestructionProven:false};
 }
 export function validateX2(r,{source,sdk}){

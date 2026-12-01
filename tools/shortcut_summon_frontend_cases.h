@@ -122,6 +122,22 @@ static void shortcutSteamMenuCases() {
               fixtureDeckyChecks==(variant==0?0u:1u)&&fixtureDeckyMenuDiagnostic.value("readReusedHealthy",false)==(variant==0),
               "only a confirmed QAM close may reuse health; all key receipts stay unchanged");
     }
+    // Win5: the main Steam shell closed 342 ms after a verified shared read.
+    // Only that exact close can use the same health-cache path as QAM close.
+    for (unsigned variant=0;variant<7;++variant) {
+        resetRoute(json::array());
+        const bool reusable=variant==0;
+        fixtureSteamResult["runtimeAccepted"]=variant!=1;
+        fixtureSteamResult["before"]=variant==2?0:1;
+        fixtureSteamResult["menu"]=variant==2?1:0;
+        fixtureSteamResult["menuTarget"]={{"source",variant==3?"steam-proven-game-overlay":"steam-active-context"},
+            {"isGameOverlay",variant==4},{"windowType",variant==5?1:0}};
+        if(variant==6)fixtureSteamResult["menuTarget"].erase("isGameOverlay");
+        const auto reply=nativeSteamMenuButton(false,[]{return true;});
+        check(reply==fixtureSteamResult&&fixtureSteamRequests.size()==1&&fixtureDeckyRefreshes==1&&
+              fixtureDeckyChecks==(reusable?0u:1u)&&fixtureDeckyMenuDiagnostic.value("readReusedHealthy",false)==reusable,
+              reusable?"confirmed main-shell close reuses fresh Decky health":"unconfirmed, open, or non-shell Steam action keeps its fresh health check");
+    }
     auto keyboard=rule("input.frontendButton","","press","keyboard","KeyK");keyboard["params"]={{"button","steamQuickAccess"}};
     shortcutFrontendRecordedKey(keyboard);
     check(fixtureSteamRequests.size()==1 && fixtureSteamRequests[0].value("menu","")=="quick-access","recorded keyboard source shares controller and touch Steam channel");

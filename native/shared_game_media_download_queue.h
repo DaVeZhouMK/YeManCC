@@ -362,7 +362,7 @@ inline Json queue(const fs::path& path,QueueValidation* proof=nullptr) {
   auto text=readBytes(path,16*1024*1024);
   return text?validateQueueBytes(std::move(*text),proof):Json::object();
 }
-inline Json durableQueue(const fs::path& path) {
+inline Json durableQueue(const fs::path& path,QueueValidation* proof=nullptr) {
   auto text=readBytes(path,16*1024*1024);
   if(!text)return Json::object();
   const auto parse=[](const std::string& bytes){auto j=parseBytes(bytes,1,"schemaVersion");validateQueue(j);return j;};
@@ -379,8 +379,9 @@ inline Json durableQueue(const fs::path& path) {
     repeated=cached.bytes==*text;
     if(repeated)hit=cached.document;
   }
-  if(hit)return *hit;
+  if(hit){if(proof)proof->bytes=std::move(*text);return *hit;}
   auto parsed=parse(*text);
+  if(proof)proof->bytes=*text;
   // Do not copy the parsed tree for a checkpoint that is still changing.
   auto document=repeated?std::make_shared<const Json>(parsed):nullptr;
   Entry next{std::move(*text),std::move(document)};
@@ -486,10 +487,10 @@ class Queue {
     entry["time"]=now();history.push_back(std::move(entry));
     while(history.size()>12)history.erase(history.begin());
   }
-  Json storedQueue(bool* readable=nullptr) const {
+  Json storedQueue(bool* readable=nullptr,checkpoint::QueueValidation* proof=nullptr) const {
     if(readable)*readable=false;
     const auto path=root_/L"config"/L"game-media-downloads.json";
-    try{auto state=checkpoint::durableQueue(path);if(readable)*readable=true;return state;}
+    try{auto state=checkpoint::durableQueue(path,proof);if(readable)*readable=true;return state;}
     catch(const checkpoint::UpgradeRequired&){throw;}
     catch(const std::exception& e){
       Json safe={{"enabled",false},{"recoveryRequired",true},{"recoveryReason",e.what()},{"phase","deferred"},{"reason","queue-recovery-required"},{"jobs",Json::object()},{"recoveryBlockedKeys",Json::array()}};
@@ -653,13 +654,26 @@ class Queue {
     return j;
   }
   void save(Json &j, bool wakeOwner = true,
-            const Json *validatedPrevious = nullptr) const {
+            const Json *validatedPrevious = nullptr,
+            checkpoint::QueueValidation* durableProof = nullptr, const Json* unchangedDurable = nullptr) const {
     // The optional status was validated under this same root lock. Resource
     // publication does not yield or invoke callbacks before this save; guards
     // still validate both files immediately before their atomic replacements.
     checkpoint::QueueValidation statusProof;
     auto previous = validatedPrevious ? *validatedPrevious : readStatus(&statusProof);
-    if(!validatedPrevious&&!statusMatches(previous,load()))previous=Json::object();
+    if(!validatedPrevious){
+      bool same=false;
+      if(unchangedDurable&&durableProof&&durableProof->bytes){
+        try{
+          const auto bytes=checkpoint::readBytes(root_/L"config"/L"game-media-downloads.json",16*1024*1024);
+          same=bytes==durableProof->bytes;
+          if(bytes&&!same)checkpoint::parseBytes(*bytes,1,"schemaVersion");
+        }catch(const checkpoint::UpgradeRequired&){throw;}
+        catch(const std::exception&){}
+      }
+      const bool matched=same?statusMatches(previous,*unchangedDurable):statusMatches(previous,load());
+      if(!matched)previous=Json::object();
+    }
     if (!previous.empty() &&
         previous.value("session", std::string{}) ==
             j.value("session", std::string{}) &&
@@ -699,7 +713,7 @@ class Queue {
     j["updatedAt"] = now();
     j["schemaVersion"] = 1;
     const auto path=root_/L"config"/L"game-media-downloads.json";
-    checkpoint::guardQueue(path);checkpoint::guardQueue(statusPath(),&statusProof);
+    checkpoint::guardQueue(path,durableProof);checkpoint::guardQueue(statusPath(),&statusProof);
     checkpoint::write(path,j);
     auto status=summary(j);status["queueRevision"]=j["statusRevision"];writeStatus(status,&statusProof);
     notify(root_, wakeOwner);
@@ -784,9 +798,14 @@ public:
   void configure(bool enabled, const std::string &pause,
                  int cpuThreshold = 15) {
     Lock lock(root_);
-    const auto stored=storedQueue();
+    checkpoint::QueueValidation durableProof;
+    const auto stored=storedQueue(nullptr,&durableProof);
     auto j=normalizedDocument(stored);const auto status=readStatus();
-    const bool migrated=j!=stored||!statusMatches(status,j)||!currentSummaryPolicy(status);
+    const bool normalizedUnchanged=j==stored;
+    const bool migrated=!normalizedUnchanged||!statusMatches(status,j)||!currentSummaryPolicy(status);
+    // A timed normalization or preference observation cannot be replayed from prior data.
+    const bool canReuse=normalizedUnchanged&&durableProof.bytes&&
+        j.value("manualUntil",int64_t{0})<=0&&!j.contains("wallpaperPauseOnBattery");
     const bool reclaimed = reclaimExited(j);
     if (!reclaimed && !migrated && j.value("enabled", true) == enabled &&
         j.value("pauseReason", std::string{}) == pause &&
@@ -796,7 +815,7 @@ public:
     j["cpuThreshold"] = (std::clamp)(cpuThreshold, 5, 90);
     j["pauseReason"] = pause;
     recordAdmission(j);
-    save(j);
+    save(j,true,nullptr,&durableProof,canReuse?&stored:nullptr);
   }
   bool resource(const std::string &reason, std::optional<double> cpu = {},
                 int64_t startupUntil = 0, const std::string &requiredSession = {},
@@ -978,6 +997,10 @@ public:
   void catalogResult(const std::string&,bool,const std::string& = {},size_t = 0) {}
   void enqueueCatalog(const Json&) {}
   void enqueue(const Json &targets,const std::string& requiredSession={},const Json& demand=Json::object(),const Json& replacementClaim=Json::object(),Json* unchangedSnapshot=nullptr) {
+#ifdef YMCC_IPC_PEAK_DIAGNOSTICS
+    auto* const peak=custom_steam_library::identity_cache::ipcPeak::current;
+    if(peak)peak->enqueueReached=true;
+#endif
     if(!steamDemand::allowed(demand))return;
     if (!targets.is_array() || targets.size() > 10000)
       throw std::runtime_error("media-inventory-invalid");
@@ -1016,11 +1039,13 @@ public:
             e.value("bindingRevision", uint64_t{0});
       return true;
     };
+    // Share scan bytes only during preparation. The locked pass must read current identity.
+    std::shared_ptr<const Json> admissionScan;
     for (auto target : targets) {
       if(excludedQueueTool(target)||stringField(target,"catalogSource")=="popular")continue;
       const auto exe = target.value("executable", std::string{});
       if (!exe.empty()) {
-        auto identity = pendingShortcut(target)?store.shortcutWallpaperIdentity(exe):store.identity(exe);
+        auto identity = pendingShortcut(target)?store.shortcutWallpaperIdentity(exe,nullptr,nullptr,&admissionScan):store.identity(exe);
         if (!identity.value("verified", false)) {
           if(!pendingShortcut(target))continue;
           target["appId"]=0;target["verified"]=false;target["identityPending"]=true;
@@ -1035,6 +1060,9 @@ public:
       if(!prepareMedia(target,e))continue;
       pending.push_back({std::move(target),e.value("bindingRevision",uint64_t{0})});
     }
+#ifdef YMCC_IPC_PEAK_DIAGNOSTICS
+    if(peak)peak->queuePrepared=static_cast<unsigned>(pending.size());
+#endif
     Lock lock(root_);
     if(!steamDemand::allowed(demand))return;
     bool readable=false;
@@ -1169,6 +1197,9 @@ public:
         if(!statusMatches(previous,j))previous=Json::object();
         save(j,true,&previous);
       }else save(j);
+#ifdef YMCC_IPC_PEAK_DIAGNOSTICS
+      if(peak)peak->enqueueSaved=true;
+#endif
     }else replyIfUnchanged();
   }
   // Temporary ownership is a tiny independent record. Tracking two assets
@@ -1592,9 +1623,16 @@ public:
   }
   void deferUnsupportedQuality(const std::string& token){update(token,[](Json& j){for(auto& job:j["jobs"])if(job.value("qualityUpgradeRevision",uint64_t{0})>0){job["retryAt"]=now()+3600000;job["lastError"]="download-quality-worker-upgrade-required";}});}
   void deferUnsupportedIdentities(const std::string& token){update(token,[](Json& j){for(auto& job:j["jobs"])if(job.value("identityPending",false)){job["retryAt"]=now()+3600000;job["lastError"]="download-identity-worker-upgrade-required";}});}
-  void end(const std::string &token, const std::string &phase,
-           const std::string &reason = {}, bool invalidatePowerSession = false) {
+  void end(const std::string &token, std::string phase,
+           std::string reason = {}, bool invalidatePowerSession = false,
+           HANDLE workerCancellation = nullptr) {
     update(token, [&](Json &j) {
+      // The worker's remote check precedes the file lock. Check its borrowed,
+      // one-way cancellation event here without waiting on the remote owner.
+      if(workerCancellation&&WaitForSingleObject(workerCancellation,0)!=WAIT_TIMEOUT){
+        phase="paused";
+        reason=sharedSleepPause;
+      }
       if(phase=="paused"&&reason=="download-paused"&&(invalidatePowerSession||powerPolicy::blocked()))j["wallpaperPowerCancelledSession"]=token;
       if(phase=="paused"&&reason==sharedSleepPause)markSleepActive(j,token,now());
       for (auto &job:j["jobs"]) if (job.value("state",std::string{})=="running") job["state"]="pending";

@@ -1136,6 +1136,8 @@ int wmain(int argc,wchar_t** argv) {
         const bool artworkHorizontalSuffix=argc==4 && std::wstring_view(argv[2])==L"--artwork-repair" && std::wstring_view(argv[3])==L"horizontal-suffix";
         const bool artworkManualAlias=argc==4 && std::wstring_view(argv[2])==L"--artwork-repair" && std::wstring_view(argv[3])==L"manual-alias";
         const bool artworkManualWrite=argc==4 && std::wstring_view(argv[2])==L"--artwork-repair" && std::wstring_view(argv[3])==L"manual-write";
+        const bool artworkCapturedPrimary=argc==4 && std::wstring_view(argv[2])==L"--artwork-repair" && std::wstring_view(argv[3])==L"captured-primary";
+        const bool artworkDamagedCard=argc==4 && std::wstring_view(argv[2])==L"--artwork-repair" && std::wstring_view(argv[3])==L"damaged-card";
         const bool artworkManualCache=argc==4 && std::wstring_view(argv[2])==L"--artwork-repair" && std::wstring_view(argv[3])==L"manual-cache";
         const bool artworkManualScrape=argc==4 && std::wstring_view(argv[2])==L"--artwork-repair" && std::wstring_view(argv[3])==L"manual-scrape";
         const bool artworkSlotRace=argc==4 && std::wstring_view(argv[2])==L"--artwork-repair" && std::wstring_view(argv[3])==L"slot-grid-race";
@@ -1146,7 +1148,7 @@ int wmain(int argc,wchar_t** argv) {
         const bool artworkPreimageCase=argc==4 && std::wstring_view(argv[2])==L"--artwork-repair" && std::wstring_view(argv[3])==L"preimage-case";
         const bool artworkPreimageIsolation=argc==4 && std::wstring_view(argv[2])==L"--artwork-repair" && std::wstring_view(argv[3])==L"preimage-isolation";
         const bool artworkPreimage=artworkPreimageCase||artworkPreimageIsolation||(argc==4 && std::wstring_view(argv[2])==L"--artwork-repair" && std::wstring_view(argv[3])==L"preimage");
-        const bool artworkRepair=artworkAlias||artworkHorizontalSuffix||artworkManualAlias||artworkManualWrite||artworkManualCache||artworkManualScrape||artworkSlotRace||artworkSlotVariants||artworkPreimage||(argc==3 && std::wstring_view(argv[2])==L"--artwork-repair");
+        const bool artworkRepair=artworkAlias||artworkHorizontalSuffix||artworkManualAlias||artworkManualWrite||artworkCapturedPrimary||artworkDamagedCard||artworkManualCache||artworkManualScrape||artworkSlotRace||artworkSlotVariants||artworkPreimage||(argc==3 && std::wstring_view(argv[2])==L"--artwork-repair");
         const bool scriptCardUpdate=argc==4 && std::wstring_view(argv[2])==L"--script-card-identity" && std::wstring_view(argv[3])==L"update";
         const bool scriptCardRoundtrip=argc==4 && std::wstring_view(argv[2])==L"--script-card-identity" && std::wstring_view(argv[3])==L"roundtrip";
         const bool scriptBindingRepair=argc==4 && std::wstring_view(argv[2])==L"--script-card-identity" && std::wstring_view(argv[3])==L"binding-repair";
@@ -1190,6 +1192,8 @@ int wmain(int argc,wchar_t** argv) {
             if(artworkAlias&&!label.starts_with("refresh-artwork-alias-"))return;
             if(artworkManualAlias&&!label.starts_with("refresh-artwork-manual-alias-")&&label!="artwork-add-preserves-existing-grid-and-deleted-selection")return;
             if(artworkManualWrite&&!label.starts_with("artwork-add-manual-write-")&&label!="refresh-artwork-manual-write-recover")return;
+            if(artworkCapturedPrimary&&label!="refresh-artwork-captured-primary")return;
+            if(artworkDamagedCard&&!label.starts_with("refresh-artwork-damaged-card-"))return;
             if(artworkManualCache&&!label.starts_with("artwork-slot-manual-cache-"))return;
             if(artworkManualScrape&&!label.starts_with("artwork-slot-manual-scrape-"))return;
             if(artworkGridRace&&!label.starts_with("refresh-artwork-alias-grid-race-"))return;
@@ -1472,6 +1476,69 @@ int wmain(int argc,wchar_t** argv) {
         run("rapid-transactions-use-distinct-directories",[](const fs::path& p){std::set<std::string> seen;for(int n=0;n<100;n++)check(seen.insert(toUtf8(steamTransactionDirectory(p,"19627").wstring())).second,"Same-millisecond backup collision");});
         run("refresh-success-replaces-extension",[](const fs::path& p){ArtworkRepairFixture f(p);const auto old=f.target.path.parent_path()/L"grid"/L"3221225473p.jpg";textFile(old,"old cover");const auto shortcuts=readBinaryFile(f.target.path);const auto result=fixtureRefresh(f);check(result.value("committed",false),"Refresh not committed");check(!fs::exists(old)&&readBinaryFile(old.parent_path()/L"3221225473p.png")==readBinaryFile(p/L"new-cover.png"),"Old extension was not replaced");check(readBinaryFile(f.target.path)==shortcuts,"Artwork refresh rewrote shortcut bytes");});
         run("refresh-manual-horizontal-cover-is-independent",[](const fs::path& p){ArtworkRepairFixture f(p);const auto state=fixtureScanState(f),image=p/L"long.png";writeRepairArtwork(image);writeJsonAtomic(f.data/L"config"/L"manual-overrides.json",{{"items",{{canonicalPathKey(p/L"Game"/L"Game.exe"),{{"long",{{"file",toUtf8(image.wstring())}}}}}}}});const auto result=refreshExistingSteamArtwork(f.data,state,f.target,f.data/L"state"/L"refresh.json",true,{canonicalPathKey(p/L"Game")});check(result.value("artworkFilesActivated",0)==2,"Horizontal cover did not populate both Steam IDs");check(readBinaryFile(f.target.path.parent_path()/L"grid"/L"3221225473.png")==readBinaryFile(image),"Manual horizontal cover ignored");});
+        for (const auto* variant : {"same-exe", "unrelated-exe"})
+            run((std::string("refresh-artwork-damaged-card-") + variant).c_str(), [variant](const fs::path& p) {
+                ArtworkRepairFixture f(p);
+                const bool same = std::string_view(variant) == "same-exe";
+                const auto game = p / L"Game";
+                const auto exe = game / L"Game.exe";
+                const auto grid = f.target.path.parent_path() / L"grid";
+                const auto cover = grid / L"3221225473p.png";
+                auto document = BinaryVdfDocument::parse(readBinaryFile(f.target.path));
+                auto* shortcuts = vdfFindObject(document.root(), "shortcuts");
+                shortcuts->objectValue.push_back({"1", steamShortcutNode(-1073741822, "",
+                    quotedSteamPath(same ? exe : p / L"Other" / L"Other.exe"), quotedSteamPath(game), 0)});
+                const auto original = document.serialize();
+                writeAtomic(f.target.path, original);
+                auto result = fixtureRefresh(f);
+                const auto& row = result.at("items").at(0);
+                if (same) {
+                    check(row.at("status")=="ambiguous-card"&&row.at("reason")=="incomplete-steam-shortcut-record"&&
+                        result.at("artworkFilesActivated")==0&&!fs::exists(cover), "Damaged same-EXE card did not block artwork writes");
+                } else {
+                    check(result.at("artworkFilesActivated")==1&&fs::exists(cover), "Unrelated damaged card blocked legitimate artwork repair");
+                }
+                check(readBinaryFile(f.target.path)==original, "Artwork repair changed the original shortcuts");
+            });
+        run("refresh-artwork-captured-primary",[](const fs::path& p) {
+            ArtworkRepairFixture f(p);
+            const auto game=p/L"Game", exe=game/L"Game.exe", scan=fixtureScanState(f);
+            const auto output=f.data/L"state"/L"refresh.json", grid=f.target.path.parent_path()/L"grid";
+            const auto shortcuts=readBinaryFile(f.target.path);
+            const auto old=grid/L"3221225473p.jpg";
+            textFile(old,"old cover");
+            const auto cover=p/L"new-cover.png";
+            writeRepairArtwork(cover);
+            writeJsonAtomic(f.data/L"config"/L"manual-overrides.json",{{"items",{{canonicalPathKey(exe),
+                {{"cover",{{"file",toUtf8(cover.wstring())}}}}}}}});
+            bool rejected=false;
+            try { refreshExistingSteamArtwork(f.data,scan,f.target,output,true,{canonicalPathKey(game)},game/L"Old.exe"); }
+            catch (const std::exception& error) { rejected=std::string_view(error.what()).find("游戏主程序或记录已变化")!=std::string_view::npos; }
+            check(rejected&&!fs::exists(output)&&fileText(old)=="old cover"&&readBinaryFile(f.target.path)==shortcuts,
+                "Stale editor executable was allowed to write to the grid");
+            const auto second=p/L"Other", secondExe=second/L"Game.exe";
+            textFile(secondExe,"another fixture executable");
+            auto inventory=loadLibraryScanState(scan);
+            inventory["games"].push_back({{"gameDirectory",toUtf8(second.wstring())},{"primaryExecutable",toUtf8(secondExe.wstring())}});
+            writeJsonAtomic(scan,inventory);
+            const std::set<std::string> selection={canonicalPathKey(game),canonicalPathKey(second)};
+            const std::map<std::string,std::string> captures={{canonicalPathKey(game),canonicalPathKey(exe)},
+                {canonicalPathKey(second),canonicalPathKey(secondExe)}};
+            auto stale=captures;
+            stale[canonicalPathKey(second)]=canonicalPathKey(second/L"Old.exe");
+            rejected=false;
+            try { refreshExistingSteamArtwork(f.data,scan,f.target,output,true,selection,{},stale); }
+            catch (const std::exception& error) { rejected=std::string_view(error.what()).find("游戏主程序或记录已变化")!=std::string_view::npos; }
+            check(rejected&&!fs::exists(output)&&fileText(old)=="old cover"&&readBinaryFile(f.target.path)==shortcuts,
+                "Stale batch executable was allowed to write to the grid");
+            const auto result=refreshExistingSteamArtwork(f.data,scan,f.target,output,true,selection,{},captures);
+            check(result.value("artworkFilesActivated",0)==1&&readBinaryFile(grid/L"3221225473p.png")==readBinaryFile(cover)&&
+                readBinaryFile(f.target.path)==shortcuts,
+                "Confirmed batch executable did not repair its own grid without modifying the shortcut");
+            const auto editor=refreshExistingSteamArtwork(f.data,scan,f.target,output,true,{canonicalPathKey(game)},exe);
+            check(editor.value("artworkFilesActivated",-1)==0&&readBinaryFile(f.target.path)==shortcuts,
+                "Confirmed editor executable did not accept the repaired grid");
+        });
         run("refresh-vbs-legacy-card-and-direct-card-use-their-own-ids",[](const fs::path& p) {
             Fixture f(p); f.commit();
             const auto state=fixtureScanState(f), cover=p/L"saved-cover.png", portable=p/L"broken-portable.png";
@@ -1582,7 +1649,7 @@ int wmain(int argc,wchar_t** argv) {
                     "Peer recovery modified its donor, dynamic preview or shortcut");
             });
         for (const auto* variant : {"wrong-short-corrupt-full", "wrong-full-missing-short", "different-valid-images", "second-activation-fails",
-                "corrupt-full-variants", "corrupt-short-variants", "valid-peer-variant", "unsupported-peer-variant"})
+                "corrupt-full-variants", "corrupt-short-variants", "valid-peer-variant", "unsupported-peer-variant", "missing-both"})
             run((std::string("refresh-artwork-alias-horizontal-suffix-") + variant).c_str(), [variant](const fs::path& p) {
                 ArtworkRepairFixture f(p);
                 const std::string_view mode(variant);
@@ -1590,6 +1657,14 @@ int wmain(int argc,wchar_t** argv) {
                 const auto game=p/L"Game", grid=f.target.path.parent_path()/L"grid";
                 const auto shortPng=grid/L"3221225473.png", fullPng=grid/L"13835058059610685440.png";
                 const auto shortJpg=grid/L"3221225473.jpg", fullJpg=grid/L"13835058059610685440.jpg";
+                if(mode=="missing-both"){
+                    const auto original=readBinaryFile(f.target.path);
+                    const auto result=fixtureRefresh(f);
+                    check(result.at("artworkFilesActivated")==1&&result.at("items").at(0).value("unconfirmedHorizontalArtwork",false)&&
+                        !fs::exists(shortPng)&&!fs::exists(fullPng)&&readBinaryFile(f.target.path)==original,
+                        "Portrait repair hid missing horizontal artwork or changed the shortcut");
+                    return;
+                }
                 if(mode=="corrupt-full-variants"||mode=="corrupt-short-variants"||mode=="valid-peer-variant"||mode=="unsupported-peer-variant"){
                     const bool fullDonor=mode=="corrupt-short-variants", usablePeer=mode=="valid-peer-variant", unknownPeer=mode=="unsupported-peer-variant";
                     const auto donor=fullDonor?fullPng:shortPng, peer=fullDonor?shortPng:fullPng;
@@ -1610,10 +1685,12 @@ int wmain(int argc,wchar_t** argv) {
                     if(usablePeer||unknownPeer){
                         check(result.at("artworkFilesActivated")==0&&readBinaryFile(peer)==originalPeer&&readBinaryFile(alternate)==originalAlternate,
                             "A usable or unsupported peer variant was erased");
+                        check(row.value("unconfirmedHorizontalArtwork",false),"Ambiguous horizontal artwork was treated as confirmed");
                     }else{
                         check(result.at("artworkFilesActivated")==1&&row.at("recoveredArtworkSlots")==json::array({"long"})&&
                             row.at("verifiedStaticArtworkWrites").size()==1&&readBinaryFile(peer)==donorBytes&&!fs::exists(alternate),
                             "Confirmed corrupt peer variants blocked horizontal repair");
+                        check(!row.value("unconfirmedHorizontalArtwork",false),"Repaired horizontal artwork was still reported unresolved");
                         const auto backup=fs::path(toWide(result.at("backup").get<std::string>()))/L"grid-before";
                         check(readBinaryFile(backup/peer.filename())==originalPeer&&readBinaryFile(backup/alternate.filename())==originalAlternate,
                             "A corrupt peer variant was not backed up");
@@ -1682,8 +1759,11 @@ int wmain(int argc,wchar_t** argv) {
                         check(first["artworkFilesActivated"]==1&&!first["items"][0].contains("recoveredArtworkSlots"),"Unreadable peer was treated as corrupt or blocked unrelated portrait repair");
                     });
                     check(fileText(peer)=="corrupt horizontal preimage","Unreadable peer did not survive unmodified");
+                    const auto portraitTime=fs::last_write_time(portrait);
                     const auto retry=refresh();
-                    check(retry["artworkFilesActivated"]==2&&readBinaryFile(peer)==donorBytes&&readBinaryFile(portrait)==readBinaryFile(newCover),"Repair did not recover after read permission returned");
+                    check(retry["artworkFilesActivated"]==1&&retry["items"][0]["recoveredArtworkSlots"]==json::array({"long"})&&
+                        readBinaryFile(peer)==donorBytes&&readBinaryFile(portrait)==readBinaryFile(newCover)&&fs::last_write_time(portrait)==portraitTime,
+                        "Repair did not recover the horizontal peer without rewriting the verified portrait");
                 } else {
                     const auto edited=mode=="pending-alternate-extension"?alternate:mode=="pending-changed-donor"?donor:peer;
                     bool injected=false;
@@ -3421,15 +3501,95 @@ int wmain(int argc,wchar_t** argv) {
                     {"fileName", toUtf8(selected.filename().wstring())}, {"sha256", sha256(readBinaryFile(selected))}}});
                 verifiedStaticReceipts &= jsonStringOr(repaired, "longAppId") == account.longId &&
                     repaired.value("verifiedStaticArtworkWrites", json::array()) == expectedWrites;
-                observed.push_back({{"beforePlan", before}, {"repair", result}, {"readbackPlan", inspect()}});
+                auto readback=inspect();
+                const auto coverTime=fs::last_write_time(selected);
+                check(f.call({L"--commit-refresh-steam-artwork", L"--state", f.scan.wstring(), L"--steam-root", f.steam.wstring(),
+                    L"--account", toWide(account.id), L"--select-game", repairGame.wstring(), L"--confirm-steam-closed", L"--output", receipt.wstring()}) == 0,
+                    "Repeated isolated repair did not complete");
+                const auto repeated=loadJsonDocument(receipt);
+                check(repeated.at("artworkFilesActivated")==0 && !repeated.at("steamReloadRequired").get<bool>() &&
+                    !repeated.at("items").at(0).contains("verifiedStaticArtworkWrites") && fs::last_write_time(selected)==coverTime,
+                    "Repeated repair rewrote an identical Steam cover or claimed a new write");
+                observed.push_back({{"beforePlan", before}, {"repair", result}, {"readbackPlan", std::move(readback)}, {"repeat", repeated}});
             }
             for (size_t i = 0; i < accounts.size(); ++i)
                 check(!fs::exists(configPath(accounts[i]) / L"grid" / toWide(std::string(accounts[1-i].shortId) + "p.jpg")),
                     "One account's ID appeared in another account's grid");
+            const auto landscape = f.data / L"artwork" / L"saved-long.png";
+            const auto background = f.data / L"artwork" / L"saved-hero.png";
+            writeRepairArtwork(landscape, 82);
+            writeRepairArtwork(background, 93);
+            const auto manualPath = f.data / L"config" / L"manual-overrides.json";
+            auto manual = loadJsonDocument(manualPath);
+            auto& entry = manual["items"][canonicalPathKey(repairExe)];
+            entry["long"] = {{"file", toUtf8(landscape.wstring())}};
+            entry["wallpaper"] = {{"file", toUtf8(background.wstring())}};
+            writeJsonAtomic(manualPath, manual);
+            const auto& missing = accounts[1];
+            const auto config = configPath(missing), grid = config / L"grid";
+            const auto vdfBefore = readBinaryFile(config / L"shortcuts.vdf");
+            const auto output = f.job / L"full-static-receipt.json";
+            check(f.call({L"--commit-refresh-steam-artwork", L"--state", f.scan.wstring(), L"--steam-root", f.steam.wstring(),
+                L"--account", toWide(missing.id), L"--select-game", repairGame.wstring(), L"--expected-game-primary", repairGame.wstring(),
+                repairExe.wstring(), L"--confirm-steam-closed", L"--output", output.wstring()}) == 0,
+                "Full static repair with captured primary failed");
+            const auto full = loadJsonDocument(output);
+            const auto& item = full.at("items").at(0);
+            const auto shortStem = toWide(missing.shortId), longStem = toWide(missing.longId);
+            check(full.at("accountId") == missing.id && item.at("shortAppId") == missing.shortId && item.at("longAppId") == missing.longId &&
+                full.at("artworkFilesActivated") == 3 && item.at("verifiedStaticArtworkWrites").size() == 3 &&
+                readBinaryFile(grid / (shortStem + L".png")) == readBinaryFile(landscape) &&
+                readBinaryFile(grid / (longStem + L".png")) == readBinaryFile(landscape) &&
+                readBinaryFile(grid / (shortStem + L"_hero.png")) == readBinaryFile(background) &&
+                readBinaryFile(config / L"shortcuts.vdf") == vdfBefore &&
+                !fs::exists(staleGrid / (shortStem + L".png")) && !fs::exists(staleGrid / (longStem + L".png")) &&
+                !fs::exists(staleGrid / (shortStem + L"_hero.png")),
+                "Full static repair targeted the wrong account/card, rewrote the VDF, or did not verify all slots");
             check(fileText(video) == "preview fixture untouched by static repair" && !hasStages(p) && pendingJournals(f.data).empty(),
                 "Static repair touched dynamic media or left transaction debt");
             writeJsonAtomic(p / L"replay.json", observed);
             check(verifiedStaticReceipts, "Receipt omitted the exact card and verified portrait write or claimed an unrelated slot");
+        });
+        run("discovery-producer-batch-delete-fences-confirmed-primaries",[&](const fs::path& p){
+            DiscoveryProducerFixture f(p);
+            const auto second=p/L"Second"/L"Game.exe", replacement=second.parent_path()/L"Replacement.exe", unrelated=p/L"Other"/L"Game.exe";
+            textFile(second,"fixture");textFile(replacement,"fixture");
+            auto scan=f.catalog();auto row=scan["games"][0];
+            row["gameDirectory"]=toUtf8(second.parent_path().wstring());row["primaryExecutable"]=toUtf8(second.wstring());
+            scan["games"].push_back(row);writeJsonAtomic(f.scan,scan);
+            const auto vdf=f.steam/L"userdata"/L"19627"/L"config"/L"shortcuts.vdf", output=f.data/L"state"/L"delete-plan.json";
+            const auto receipt=f.data/L"state"/L"last-steam-delete.json";
+            auto doc=BinaryVdfDocument::emptySteamShortcuts();auto* shortcuts=vdfFindObject(doc.root(),"shortcuts");
+            int index=0;for(const auto& path:{f.exe,second,unrelated}){
+                shortcuts->objectValue.push_back({std::to_string(index),steamShortcutNode(-1073741823+index,"Fixture",quotedSteamPath(path),quotedSteamPath(path.parent_path()),0)});++index;
+            }
+            writeAtomic(vdf,doc.serialize());const auto original=fileText(vdf);
+            std::string selectionReceipt;
+            const auto call=[&](bool commit,const fs::path& secondExpected,bool includeSecond=true){
+                std::vector<std::wstring> args={commit?L"--commit-delete-library-from-steam":L"--plan-delete-library-from-steam",L"--state",f.scan.wstring(),L"--steam-root",f.steam.wstring(),L"--account",L"19627",L"--select-game",toWide(jsonStringOr(scan["games"][0],"gameDirectory")),L"--select-game",second.parent_path().wstring(),L"--expected-game-primary",toWide(jsonStringOr(scan["games"][0],"gameDirectory")),f.exe.wstring(),L"--output",output.wstring()};
+                if(includeSecond)args.insert(args.end(),{L"--expected-game-primary",second.parent_path().wstring(),secondExpected.wstring()});
+                if(commit)args.insert(args.end(),{L"--confirm-steam-closed",L"--expected-delete-selection",toWide(selectionReceipt)});return f.call(args);
+            };
+            check(call(false,second,false)!=0&&!fs::exists(receipt)&&fileText(vdf)==original,"Incomplete batch consent reached VDF write");
+            check(call(false,replacement)!=0&&!fs::exists(receipt)&&fileText(vdf)==original,"Different initial primary entered the delete plan");
+            check(call(false,second)==0&&fileText(vdf)==original,"Matching plan did not stay read-only");
+            selectionReceipt=custom_steam_library::plan_receipt::deleteSelectionDigest(loadJsonDocument(output));
+            check(!selectionReceipt.empty()&&f.output.find("STEAM_DELETE_SELECTION: "+selectionReceipt)!=std::string::npos,
+                "Delete plan did not publish the selected card identities");
+            auto changed=scan;changed["games"][1]["primaryExecutable"]=toUtf8(replacement.wstring());writeJsonAtomic(f.scan,changed);
+            check(call(true,second)!=0&&!fs::exists(receipt)&&fileText(vdf)==original,"Primary changed after confirmation but a shortcut was deleted");
+            writeJsonAtomic(f.scan,scan);
+            shortcuts->objectValue[1].second=steamShortcutNode(-1073741810,"Replacement card",quotedSteamPath(second),quotedSteamPath(second.parent_path()),0);
+            writeAtomic(vdf,doc.serialize());const auto replaced=fileText(vdf);
+            check(call(true,second)!=0&&f.error.find("Steam 卡片在确认后发生变化")!=std::string::npos&&
+                !fs::exists(receipt)&&fileText(vdf)==replaced,"A new shortcut for the same executable inherited stale consent");
+            shortcuts->objectValue[1].second=steamShortcutNode(-1073741822,"Fixture",quotedSteamPath(second),quotedSteamPath(second.parent_path()),0);
+            shortcuts->objectValue[2].second=steamShortcutNode(-1073741800,"Unrelated edit",quotedSteamPath(unrelated),quotedSteamPath(unrelated.parent_path()),0);
+            writeAtomic(vdf,doc.serialize());
+            check(call(true,second)==0,"Stable captured primaries blocked the full batch delete");
+            const auto remaining=readShortcuts(vdf,"19627");
+            check(remaining.size()==1&&canonicalPathKey(expandEnvironmentPath(unquote(remaining.front().exe)))==canonicalPathKey(unrelated)&&
+                loadJsonDocument(receipt).value("deletedCount",0)==2,"Matching batch removed an unrelated shortcut or lost the receipt");
         });
         run("discovery-producer-delete-cli-refuses-unconfirmed-plan",[&](const fs::path& p){
             wchar_t mode[32]{};const auto modeSize=GetEnvironmentVariableW(L"YMCC_DELETE_RESUME_VARIANT",mode,32);const bool raceOnly=modeSize&&modeSize<32&&std::wstring(mode)==L"source-race";

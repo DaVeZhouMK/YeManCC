@@ -8,7 +8,7 @@ const parserOut=task+'/parser';fs.mkdirSync(parserOut,{recursive:true});
 const generation=spawnSync(process.execPath,['tools/monitor_memory_publication_selftest.mjs'],{cwd:root,env:{...process.env,YMCC_MONITOR_MEMORY_OUT:parserOut},windowsHide:true,encoding:'utf8',timeout:30000,maxBuffer:3e6});
 assert.equal(generation.status,0,generation.stdout+generation.stderr);
 const main=fs.readFileSync('native/main.cpp','utf8'),generated=fs.readFileSync(parserOut+'/memory-publication.cpp','utf8'),prefix=generated.slice(0,generated.indexOf('int main(int argc,char**argv)'));
-const sig='static void monitorRecordDetailedSnapshot(long long nowMs,unsigned long long pollTime,unsigned long long periodMs,bool periodKnown,bool readable,bool healthy,const ymcc::monitorgpu::Device* selectedGpu,const ymcc::monitorgpu::Readings& gpuReadings){',start=main.indexOf(sig),end=main.indexOf('\n// Fan lifecycle evidence',start);assert(start>=0&&end>start);const hook=main.slice(start,end);
+const sig='static void monitorRecordDetailedSnapshot(long long nowMs,unsigned long long pollTime,unsigned long long periodMs,bool periodKnown,bool readable,bool healthy,const ymcc::monitorgpu::Device* selectedGpu,const NativeMonitorHw& hw){',start=main.indexOf(sig),end=main.indexOf('\n// Fan lifecycle evidence',start);assert(start>=0&&end>start);const hook=main.slice(start,end);
 const stateStart=main.indexOf('struct MonitorSnapshotState {'),stateEnd=main.indexOf('\n};',stateStart);assert(stateStart>=0&&stateEnd>stateStart);
 const state=main.slice(stateStart,stateEnd+3);
 const captureStart=main.indexOf('struct MonitorDetailSnapshotCapture {');assert(captureStart>0&&captureStart<start);
@@ -61,10 +61,41 @@ static MonitorDetailSnapshotCapture monitorSnapshotRecordForDetail(long long now
 const tests=String.raw`
 int main(int argc,char**argv){assert(argc==2);json checks=json::array(),examples=json::object();unsigned failures=0;
  auto check=[&](const char*name,bool ok){checks.push_back({{"name",name},{"ok",ok}});if(!ok){++failures;std::cout<<"FAIL "<<name<<"\n";}};
- auto capture=[&](const std::vector<Row>& rows,bool diagnostic=true){auto data=buffer(rows);NativeMonitorHw hw;bool unstable=false;check("actual unified parser accepts stable synthetic rows",monitorParseHWiNFOView(data.data(),data.size(),hw,unstable,diagnostic)&&!unstable);return hw;};
+ auto capture=[&](const std::vector<Row>& rows,bool diagnostic=true,uint32_t rowSize=316){auto data=buffer(rows,rowSize);NativeMonitorHw hw;bool unstable=false;check("actual unified parser accepts stable synthetic rows",monitorParseHWiNFOView(data.data(),data.size(),hw,unstable,diagnostic)&&!unstable);return hw;};
  auto rawTop=[&](const NativeMonitorHw& hw){return json::parse(nativeMonitorTopPayloadText(hw,true,false,-1,-1,0,1700000000000LL,true,json::array(),0,{},0,0,{},{},{},{}));};
  std::vector<Row> amd={{"GPU D3D Memory Dedicated","MB",14.734375,1},{"GPU D3D Memory Dynamic","MB",34.13671875,1},{"GPU Memory Usage","MB",100,1},{"GPU Core Load","%",20,1}};
  auto hw=capture(amd);auto e=ymcc::monitordetail::gpuMemoryEvidence(hw.gpuReadings.best(),true,hw.gpuReadings);examples["local-AMD-original-label-pattern"]=e;
+ const std::vector<Row> temperatureRows={{"CPU Package","C",42,0},{"CPU Tdie","X",43,0},
+   {"CPU Tctl","C",151,0},{"CPU Tctl Power","C",44,0},{"GPU Temperature","C",45,1}};
+ const auto tempOn=capture(temperatureRows),tempOff=capture(temperatureRows,false);
+ const auto tempProof=tempOn.cpuTemperatureCandidates.record(true,true,tempOn.cpuTempValid);
+ check("temperature counters explain candidate rejection without changing selection",tempProof["eligible"]==1&&tempProof["wrongUnit"]==1&&tempProof["outOfRange"]==1&&tempProof["excludedLabel"]==1&&tempOn.cpuTempValid&&tempOn.tempC==42&&rawTop(tempOn)==rawTop(tempOff));
+ check("temperature counters stay absent when detail is off",tempOff.cpuTemperatureCandidates.record(true,true,tempOff.cpuTempValid)["reason"]=="not-collected");
+ auto unreadable=tempOn.cpuTemperatureCandidates;unreadable.observe(std::string_view("cpu package"),std::string_view("c"),0,false);
+ check("unreadable value is not a numeric zero",unreadable.record(true,true,false)["unreadable"]==1);
+ auto temperatureTop=[&](const std::vector<Row>& rows,uint32_t rowSize=460){auto sample=capture(rows,true,rowSize);sample.useGpu(sample.gpuReadings.best());return rawTop(sample);};
+ for(const auto rowSize:{316U,460U}){
+   for(const auto unit:{"\xa2\x58" "C","\xa2\x4a","\xa1\xe3" "C","\xa1\xe6","\xc2\xb0" "C","\xe2\x84\x83"}){
+     const auto p=temperatureTop({{"CPU (Tctl/Tdie)",unit,62},{"GPU Temperature",unit,52,1}},rowSize);
+     check("legacy rows accept Celsius in CP950, CP936 and UTF-8",p["cpuTempValid"]==true&&p["tempC"]==62&&p["gpuTempC"]==52);
+   }
+   for(const auto unit:{"","\xff\xfe","?","\xa2\x58" "C"}){
+     const std::vector<Row> localized={{"CPU (Tctl/Tdie)",unit,62,0,1},{"GPU Temperature",unit,52,1,1}};
+     const auto p=temperatureTop(localized,rowSize);const auto sample=capture(localized,true,rowSize);
+     check("typed CPU and GPU temperature do not depend on readable unit bytes",p["cpuTempValid"]==true&&p["tempC"]==62&&p["gpuTempC"]==52);
+     check("temperature diagnostics and publication use the same admission rule",sample.cpuTemperatureCandidates.record(true,true,sample.cpuTempValid)["eligible"]==1);
+   }
+ }
+ for(const auto unit:{"F","\xa2\x58" "F","\xa2\x4b","\xe2\x84\x89"}){
+   const auto p=temperatureTop({{"CPU Package",unit,194,0,1},{"GPU Temperature",unit,122,1,1}});
+   check("explicit Fahrenheit normalizes before range validation",p["cpuTempValid"]==true&&p["tempC"]==90&&std::abs(p["gpuTempC"].get<double>()-50.0)<1e-9);
+ }
+ const auto wrongKind=temperatureTop({{"CPU (Tctl/Tdie)","C",77,0,5},{"GPU Temperature","C",66,1,3},{"GPU Clock","MHz",1200,1}});
+ check("temperature-like names and units cannot admit a non-temperature reading kind",wrongKind["cpuTempValid"]==false&&wrongKind["gpuTempC"].is_null()&&wrongKind["gpuClockMhz"]==1200);
+ const auto unrelatedBig5=temperatureTop({{"CPU (Tctl/Tdie)","\xa2\x6a",77},{"GPU Temperature","\xa2\x6b",66,1}});
+ check("legacy Big5 bytes matching only after ASCII folding are not units",unrelatedBig5["cpuTempValid"]==false&&unrelatedBig5["gpuTempC"].is_null());
+ const auto invalidTemp=temperatureTop({{"CPU (Tctl/Tdie)","",151,0,1},{"GPU Temperature","?",std::numeric_limits<double>::quiet_NaN(),1,1},{"CPU Package Power","W",35,0,5},{"CPU Tdie RPM","",78,0,1},{"GPU Memory Junction Temperature","",97,1,1}});
+ check("typed temperature retains label, finite value and plausibility fences",invalidTemp["cpuTempValid"]==false&&invalidTemp["gpuTempC"].is_null()&&invalidTemp["tdpW"]==35);
  check("AMD actual used reading remains 100 MiB with missing capacity",e["rawUsedMb"]==100&&e["rawTotalMb"].is_null()&&e["normalizedLoadPct"].is_null()&&e["status"]=="used-without-capacity");
  check("D3D allocation rows are captured from the same existing group",e["d3dDedicatedUsedMb"]==14.734375&&e["d3dDynamicUsedMb"]==34.13671875&&e["d3dEvidenceCaptured"]==true&&e["sensorIndex"]==1);
  check("D3D does not stand in for physical memory capacity",rawTop(hw)["gpuMemoryTotalMb"].is_null()&&rawTop(hw)["gpuMemoryLoadPct"].is_null()&&rawTop(hw)["gpuMemoryUsedMb"]==100);
@@ -131,22 +162,28 @@ int main(int argc,char**argv){assert(argc==2);json checks=json::array(),examples
 
  }
  detailCache={{"schema",1},{"available",true},{"collectedAt",1700000000000LL},{"session",1},{"generation",1},{"seq",1},{"top",rawTop(hw).dump()},{"fps",nullptr}};
- monitorRecordDetailedSnapshot(1700000000000LL,1700000000ULL,1000,true,true,true,hw.gpuReadings.best(),hw.gpuReadings);
+ monitorRecordDetailedSnapshot(1700000000000LL,1700000000ULL,1000,true,true,true,hw.gpuReadings.best(),hw);
  check("detail gate off returns before copying cache or scheduling work",cacheReads==0&&jobs.empty()&&saved.empty());
- detailOn=true;monitorRecordDetailedSnapshot(1700000000000LL,1700000000ULL,1000,true,true,true,hw.gpuReadings.best(),hw.gpuReadings);
+ detailOn=true;monitorRecordDetailedSnapshot(1700000000000LL,1700000000ULL,1000,true,true,true,hw.gpuReadings.best(),hw);
  check("enabled evidence uses the existing asynchronous queue",cacheReads==1&&jobs.size()==1&&saved.empty());
- for(unsigned i=0;i<100;++i)monitorRecordDetailedSnapshot(1700000000000LL,1700000000ULL,1000,true,true,true,hw.gpuReadings.best(),hw.gpuReadings);
+ for(unsigned i=0;i<100;++i)monitorRecordDetailedSnapshot(1700000000000LL,1700000000ULL,1000,true,true,true,hw.gpuReadings.best(),hw);
  check("same-second retries do not copy or serialize diagnostic evidence",cacheReads==1&&jobs.size()==1);
  auto job=std::move(jobs.front());jobs.clear();job();const auto row=json::parse(saved.back());
  check("actual recorder routes memory proof to the high-frequency record",row["event"]=="monitor-data-snapshot"&&row["lane"]=="high-frequency"&&row["gpuMemoryEvidence"]==e);
+ check("actual recorder attaches zero eligible temperature candidates only to detail",row["cpuTemperatureCandidateEvidence"]["eligible"]==0&&row["cpuTemperatureCandidateEvidence"]["selectedTemperatureValid"]==false&&!json::parse(row["snapshot"]["top"].get<std::string>()).contains("cpuTemperatureCandidateEvidence"));
+ check("detail reports selected GPU temperature separately from other admitted groups",row["gpuTemperatureEvidence"]["selectedGpuPresent"]==true&&row["gpuTemperatureEvidence"]["selectedGpuTemperatureValid"]==false&&row["gpuTemperatureEvidence"]["otherGpuGroupsWithTemperature"]==0);
+ const auto splitGpu=capture({{"GPU Power","W",60,1},{"GPU Temperature","C",53,2,1}});
+ const auto split=ymcc::monitordetail::gpuTemperatureEvidence(splitGpu.gpuReadings.best(),splitGpu.gpuReadings);
+ check("temperature from a different GPU remains diagnostic, not a replacement reading",split["admittedGpuGroups"]==2&&split["selectedGpuTemperatureValid"]==false&&split["otherGpuGroupsWithTemperature"]==1&&rawTop(splitGpu)["gpuTempC"].is_null());
  check("record uses compact counter schema; availability can still read limits",row["schemaVersion"]==2&&row["diagnosticCounters"].contains("accepted")&&!row["diagnosticCounters"].contains("queueMaxBytes")&&monitorDetailState().stats()["queueMaxBytes"]==256*1024);
  check("diagnostic evidence never enters the HUD/cache payload",row["snapshot"]["top"]==detailCache["top"]&&!json::parse(row["snapshot"]["top"].get<std::string>()).contains("d3dDedicatedUsedMb"));
  check("evidence and full record remain well inside existing byte caps",e.dump().size()<2048&&saved.back().size()+1<=32768);
  check("logging never calls another capacity reader",row["gpuMemoryEvidence"]["capacityQueried"]==false&&row["gpuMemoryEvidence"]["source"]=="existing-hwinfo-row-pass");
  detailTick=2000;detailCache["collectedAt"]=1700000001000LL;
- monitorRecordDetailedSnapshot(1700000000000LL,1700000000ULL,1000,true,true,true,hw.gpuReadings.best(),hw.gpuReadings);
+ monitorRecordDetailedSnapshot(1700000000000LL,1700000000ULL,1000,true,true,true,hw.gpuReadings.best(),hw);
  auto replacedJob=std::move(jobs.front());jobs.clear();replacedJob();
  check("a replaced unified cache cannot receive another iteration's memory evidence",json::parse(saved.back())["gpuMemoryEvidence"]["omitted"]==true);
+ check("a replaced cache cannot receive another iteration's temperature evidence",json::parse(saved.back())["cpuTemperatureCandidateEvidence"]["reason"]=="snapshot-replaced-before-diagnostic"&&json::parse(saved.back())["gpuTemperatureEvidence"]["reason"]=="snapshot-replaced-before-diagnostic");
  auto defaultHw=capture(amd,false);defaultHw.gpuReadings.retainMemoryEvidence([](uint32_t){return ymcc::monitormemory::D3DMemory{};});
  check("missing same-group D3D evidence stays unknown",ymcc::monitordetail::gpuMemoryEvidence(defaultHw.gpuReadings.best(),true,defaultHw.gpuReadings)["d3dDedicatedUsedMb"].is_null());
  json result={{"ok",failures==0},{"checks",checks},{"examples",examples},{"recordBytes",saved.back().size()+1},{"evidenceBytes",e.dump().size()},{"hardwareReads",false},{"newThreads",false},{"newPollingTimers",false}};std::ofstream(argv[1])<<result.dump(2);std::cout<<"GPU memory diagnostic: "<<checks.size()<<" checks, "<<failures<<" failed\n";return failures?2:0;

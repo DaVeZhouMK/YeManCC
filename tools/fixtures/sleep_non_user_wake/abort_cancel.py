@@ -86,6 +86,12 @@ def run(c):
     batch=[header_type('SgWakeRecoveryEntry'),header_type('SgWakeRecoveryBatch'),'static SgWakeRecoveryBatch g_sgWakeRecovery;',retirement[0]]
     parked=re.findall(r'^static std::atomic<bool> g_sgWakeRecoveryParked\{false\};$',header,re.M);assert len(parked)==1
     batch.extend(parked)
+    if 'g_sgZeroDispatchWakeBoundary' in hm:
+        declarations=re.findall(r'^static std::optional<std::pair<uint64_t,uint64_t>> g_sgZeroDispatchWakeBoundary;$',header,re.M)
+        assert len(declarations)==1
+        body=declarations[0]
+        batch.append(body)
+        fragments.append(dict(name='g_sgZeroDispatchWakeBoundary',origin='native/wake_game_recovery.h',sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
     if 'SgWakeAcceptedMarker' in header:
         map_include=re.findall(r'^#include <map>$',header,re.M);assert len(map_include)==1
         batch[:0]=map_include

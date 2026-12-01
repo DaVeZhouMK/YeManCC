@@ -154,6 +154,7 @@ inline Json retainedOfficialBackend(const std::filesystem::path& output,const st
  Json checks=Json::array();bool behavior=false,settled=false;ULONGLONG faultAt=0;
  if(boundaries){
   std::lock_guard lock(gate);actual::fixedTick=100000;
+  const auto savedBoundaryMode=actual::observedMode;
   const auto check=[&](const char* name,bool connected,bool paused){const auto v=health();
    checks.push_back({{"name",name},{"passed",v.connected==connected&&v.paused==paused},{"connected",v.connected},{"paused",v.paused},{"reason",v.reason}});};
   check("initial-connecting-preserves-verified-mirror",true,false);
@@ -431,7 +432,100 @@ inline Json retainedOfficialBackend(const std::filesystem::path& output,const st
    checks.push_back({{"name","new-persistent-outage-after-desktop-still-recycles"},
      {"passed",stuck.required&&!stuck.paused&&!stuck.connected&&stuckWindow.observe(actual::fixedTick,stuck)==Action::recycle}});
   }
-  behavior=checks.size()==55&&std::all_of(checks.begin(),checks.end(),[](const Json& r){return r.value("passed",false);});
+  {
+   const auto start=600000ULL;auto firstConnecting=actual::actualConnectionHealth();Window backstop;
+   actual::observedMode=savedBoundaryMode;
+   actual::observedMode["modeEpoch"]="initial-connecting-watch:1";
+   actual::observedMode["deckyBackendConnected"]=false;actual::observedMode["deckyBackendState"]="socket-connecting";
+   actual::observedMode["deckyClientConnected"]=true;actual::observedMode["deckyClientChecking"]=false;actual::observedMode["deckyClientVerified"]=true;
+   actual::g_deckyMirrorBroker.connected=true;
+   actual::fixedTick=start-1;actual::observedMode["deckyBackendConnected"]=true;actual::observedMode["deckyBackendState"]="socket-open";publish();
+   backstop.observe(actual::fixedTick,firstConnecting());
+   actual::fixedTick=start;actual::observedMode["deckyBackendConnected"]=false;actual::observedMode["deckyBackendState"]="socket-connecting";publish();
+   const auto first=firstConnecting();const auto connectingAction=backstop.observe(start,first);
+   checks.push_back({{"name","initial-official-connecting-shortens-one-existing-backstop"},{"passed",first.connected&&!first.paused&&connectingAction==Action::none&&backstop.timeout(start)==Window::evidenceIntervalMs},{"nextReadMs",backstop.timeout(start)}});
+   const auto prior=actual::refreshes;
+   actual::fixedTick=start+Window::evidenceIntervalMs-1;
+   for(unsigned n=0;n<1000;++n)(void)firstConnecting();
+   const bool noEarlyRead=actual::refreshes==prior;
+   actual::fixedTick=start+Window::evidenceIntervalMs;
+   const auto stillConnecting=firstConnecting();const auto continued=backstop.observe(actual::fixedTick,stillConnecting);
+   for(unsigned n=0;n<1000;++n)(void)firstConnecting();
+   checks.push_back({{"name","only-one-fast-source-read-without-repair-or-sidebar-loss"},{"passed",noEarlyRead&&actual::refreshes==prior+1&&stillConnecting.connected&&!stillConnecting.paused&&continued==Action::none&&backstop.timeout(actual::fixedTick)==Window::intervalMs},{"sourceRequests",actual::refreshes-prior},{"nextReadMs",backstop.timeout(actual::fixedTick)}});
+   actual::fixedTick+=Window::evidenceIntervalMs;actual::observedMode["deckyBackendState"]="socket-closed";publish();
+   const auto closed=firstConnecting();
+   checks.push_back({{"name","first-real-close-retains-original-grace"},{"passed",closed.paused&&!closed.connected&&backstop.observe(actual::fixedTick,closed)==Action::none}});
+   ++actual::fixedTick;actual::observedMode["modeEpoch"]="independent-connecting-watch:1";
+   actual::observedMode["deckyBackendState"]="socket-connecting";publish();
+   const auto nextDocumentAt=actual::fixedTick.load(),nextDocumentDue=nextDocumentAt+Window::evidenceIntervalMs;
+   ++actual::g_deckyMirrorBroker.authRevision;
+   const auto retiredProof=firstConnecting();
+   publish();
+   const auto currentConnecting=firstConnecting();
+   checks.push_back({{"name","only-current-peer-and-document-can-arm-first-read"},
+     {"passed",retiredProof.paused&&!retiredProof.initialBackendReadDue&&currentConnecting.connected&&currentConnecting.initialBackendReadDue==nextDocumentDue}});
+   const auto independentPrior=actual::refreshes;
+   actual::fixedTick=nextDocumentDue-1;publish();
+   actual::fixedTick=nextDocumentDue;
+   const auto independentlyObserved=firstConnecting();
+   checks.push_back({{"name","a-newer-shared-read-satisfies-the-extra-slot"},
+     {"passed",independentlyObserved.connected&&!independentlyObserved.initialBackendReadDue&&actual::refreshes==independentPrior},
+     {"sourceRequests",actual::refreshes-independentPrior}});
+   ++actual::fixedTick;actual::observedMode["modeEpoch"]="refused-connecting-watch:1";publish();
+   const auto refusedDue=actual::fixedTick.load()+Window::evidenceIntervalMs;
+   const auto beforeRefusal=firstConnecting();const auto refusalPrior=actual::refreshes;
+   actual::fixedTick=refusedDue;actual::g_steamModeObserver.refusePassiveRefresh=true;
+   const auto afterRefusal=firstConnecting();
+   for(unsigned n=0;n<1000;++n)(void)firstConnecting();
+   actual::g_steamModeObserver.refusePassiveRefresh=false;
+   checks.push_back({{"name","refused-fast-read-does-not-tight-loop-or-drop-sidebar"},
+     {"passed",beforeRefusal.initialBackendReadDue==refusedDue&&afterRefusal.connected&&!afterRefusal.initialBackendReadDue&&actual::refreshes==refusalPrior+1},
+     {"sourceRequests",actual::refreshes-refusalPrior}});
+  }
+  {
+   auto retainedHealth=actual::actualConnectionHealth();Window retainedWindow;
+   actual::observedMode=savedBoundaryMode;
+   actual::observedMode["modeEpoch"]="same-retained-page:1";
+   actual::fixedTick=1100000;publish();
+   const auto initial=retainedHealth();
+   checks.push_back({{"name","retained-opening-is-usable-during-grace"},
+    {"passed",initial.connected&&!initial.paused&&retainedWindow.observe(actual::fixedTick,initial)==Action::none}});
+   actual::fixedTick+=Window::transportGraceMs-1;publish();
+   const auto beforeGrace=retainedHealth();++actual::fixedTick;
+   const auto cached=retainedHealth();
+   checks.push_back({{"name","retained-opening-pre-grace-publication-cannot-confirm-failure"},
+    {"passed",beforeGrace.connected&&cached.connected&&retainedWindow.observe(actual::fixedTick,cached)==Action::none}});
+   actual::fixedTick+=Window::intervalMs;
+   const auto agedCache=retainedHealth();
+   checks.push_back({{"name","retained-opening-aged-cache-before-normal-read-does-not-act"},
+    {"passed",agedCache.connected&&!agedCache.paused&&retainedWindow.observe(actual::fixedTick,agedCache)==Action::none}});
+   actual::observedMode["modeEpoch"]="same-retained-page:2";publish();
+   const auto stuck=retainedHealth();const auto stuckAction=retainedWindow.observe(actual::fixedTick,stuck);
+   checks.push_back({{"name","retained-opening-fresh-post-grace-publication-enters-existing-ladder"},
+    {"passed",!stuck.connected&&!stuck.paused&&stuck.transportConnected&&stuck.sidebarVerifiedDuringBackendOutage==true&&stuckAction==Action::recycle},
+    {"connected",stuck.connected},{"reason",stuck.reason},{"entersExistingLadder",stuckAction==Action::recycle}});
+   actual::observedMode["deckyBackendConnected"]=true;actual::observedMode["deckyBackendState"]="socket-open";publish();
+   const auto opened=retainedHealth();
+   checks.push_back({{"name","retained-opening-real-open-clears-backend-fault"},
+    {"passed",opened.connected&&!opened.paused&&retainedWindow.observe(actual::fixedTick,opened)==Action::recovered}});
+   actual::observedMode["deckyBackendConnected"]=false;actual::observedMode["deckyBackendState"]="socket-connecting";
+   ++actual::fixedTick;publish();const auto again=retainedHealth();
+   actual::fixedTick+=Window::transportGraceMs;++actual::g_deckyMirrorBroker.authRevision;publish();
+   const auto newPeer=retainedHealth();
+   actual::fixedTick+=Window::transportGraceMs;actual::observedMode["modeEpoch"]="fresh-retained-page:1";publish();
+   const auto newDocument=retainedHealth();
+   checks.push_back({{"name","new-peer-and-new-document-do-not-inherit-retained-opening"},
+    {"passed",again.connected&&newPeer.connected&&newDocument.connected}});
+   actual::fixedTick+=Window::transportGraceMs;actual::observedMode.erase("deckyBackendConnected");publish();
+   const auto unknown=retainedHealth();
+   actual::observedMode["deckyBackendConnected"]=false;publish();const auto afterGap=retainedHealth();
+   checks.push_back({{"name","unknown-backend-breaks-retained-opening-proof"},
+    {"passed",unknown.connected&&afterGap.connected}});
+   actual::fixedTick+=Window::transportGraceMs;++actual::fixturePower;publish();
+   const auto newPower=retainedHealth();
+   checks.push_back({{"name","new-power-generation-does-not-inherit-retained-opening"},{"passed",newPower.connected}});
+  }
+  behavior=checks.size()==69&&std::all_of(checks.begin(),checks.end(),[](const Json& r){return r.value("passed",false);});
  }else{
   h.runtime.requestConnectionCheck();need(waitFor([&]{return lastHealthConnected.load();},1500),"initial-connecting-native-ready-must-be-usable");
    const bool checkTerminal=variant=="backend-outage"||sidebarOnly;

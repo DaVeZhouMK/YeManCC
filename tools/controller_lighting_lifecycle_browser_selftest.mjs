@@ -46,7 +46,8 @@ replace('loadSettings(){return structuredClone(window.f.settings)}',
  'loadSettings(){const result=structuredClone(window.f.settings);if(window.__deferSettings)return await new Promise(resolve=>window.__pendingSettings.push(()=>resolve(result)));return result}');
 
 const apiPath=path.join(repo,'src/bridge/api.ts'),apiBefore=fs.readFileSync(apiPath);
-const ipcMemory=String.raw`export async function invoke(cmd,args={},options={}){
+const ipcMemory=String.raw`export function on(){return ()=>{}}
+export async function invoke(cmd,args={},options={}){
  (window.__ipcLedger??=[]).push({cmd,args:structuredClone(args),options:structuredClone(options)});
  if(cmd==='gamepad.feedbackCapabilities'){
   const result=structuredClone(window.f.caps);
@@ -229,8 +230,9 @@ const defaultTests=' const directedColorCases='+JSON.stringify(directedColorCase
  assert.equal(lifecycle.filter(c=>c.status==='FAIL').length,0,'leaving lighting controls must revoke queued and pending initialization writes');
 `);
 
-const ownershipRows=lightingCatalog.domains.lighting.oemOwnership.filter(row=>['hc.device.AYANEOAIR','hc.device.AYANEOAIR1S','hc.device.AYANEOAIRPlusAMD','hc.device.AYANEOSlide'].includes(row.deviceId));
-assert.equal(ownershipRows.length,4,'Exact catalog ownership representatives');
+const ownershipRows=lightingCatalog.domains.lighting.oemOwnership.filter(row=>['hc.device.AYANEO2S','hc.device.AYANEOAIR','hc.device.AYANEOAIR1S','hc.device.AYANEOAIRPlusAMD','hc.device.AYANEOSlide'].includes(row.deviceId));
+assert.equal(ownershipRows.length,5,'Exact catalog ownership representatives');
+assert.equal(ownershipRows.find(row=>row.deviceId==='hc.device.AYANEO2S')?.protocol,'legacy-cec','Field 2S must use the catalog Legacy CEc route');
 const ownershipTests=String.raw`
  const requestedColorCaseIds=[],expectedColorCaseIds=[],actualColorCaseIds=[];
  const ownershipRows=OWNERSHIP_ROWS,ownershipCases=[];
@@ -239,9 +241,48 @@ const ownershipTests=String.raw`
  const navOwnership=async()=>{const result=await page.evaluate(()=>{const nav=window.__lightingNavigation,nodes=nav.testFocusables();const choice=document.querySelector('.ownership-field button');const edges=nodes.map(()=>[]);for(let i=0;i<nodes.length;i++)for(const [dx,dy]of [[-1,0],[1,0],[0,-1],[0,1]]){nav.testFocus(nodes[i]);nav.testMoveFocus(dx,dy);edges[i].push(nodes.indexOf(document.activeElement))}const reach=start=>{const seen=new Set([start]),todo=[start];while(todo.length)for(const next of edges[todo.shift()])if(next>=0&&!seen.has(next)){seen.add(next);todo.push(next)}return seen};const at=nodes.indexOf(choice);return{present:at>=0,reachable:at>=0&&nodes.every((_,i)=>reach(i).has(at)),returnable:at>=0&&reach(at).size===nodes.length,hiddenExcluded:nodes.every(n=>!n.disabled&&!n.closest('[inert]')&&n.getClientRects().length>0),overflow:document.documentElement.scrollWidth>1280}});assert(result.present&&result.reachable&&result.returnable&&result.hiddenExcluded&&!result.overflow,JSON.stringify(result));return result;};
  for(const height of [720,800]){
   await page.setViewportSize({width:1280,height});
+  await page.evaluate(()=>{window.__deferSettings=true;window.__pendingSettings=[]});
+  await mountOwnership({caps:{machineFamily:'ayanero',ledAvailable:true,oemRestoreAvailable:true,ledEffects:['solid']},light:{enabled:false,ownership:'ymcc',mode:'solid'}});
+  const enable=page.locator('.light-switch').first().getByRole('switch');
+  await page.waitForFunction(()=>window.__pendingSettings.length===1);
+  assert.equal(await enable.isEnabled(),false,'AYA enable must wait for saved settings');
+  assert.equal(await page.locator('.ownership-field button').first().isEnabled(),false,'AYA ownership must wait for saved settings');
+  await page.evaluate(()=>{window.__deferSettings=false;window.__pendingSettings.shift()()});
+  await page.waitForFunction(()=>document.querySelector('.light-switch [role="switch"]')?.disabled===false);
+  assert.equal(await page.evaluate(()=>window.f.applies.length),0,'Saved disabled state must not issue a write');
+  await navOwnership();
+  const explicit=await enable.evaluate(el=>{el.click();return new Promise(resolve=>setTimeout(()=>resolve({saved:window.f.saved.at(-1)?.value.feedback.lighting.enabled,applies:window.f.applies.map(a=>a.enabled),order:window.__ownershipLedger.map(row=>row.op)}),0))});
+  assert.deepEqual(explicit,{saved:true,applies:[true],order:['save','apply']},'AYA explicit enable must commit after save without slider debounce');
+  await page.getByRole('status').filter({hasText:'实体效果仍需手动确认'}).waitFor();
+  cases.push('aya-enable-after-settings-'+height);
+  await page.evaluate(()=>window.__ownershipSaveFail=true);
+  await enable.click();
+  await page.getByRole('status').filter({hasText:'灯光开关未保存'}).waitFor();
+  assert.equal(await enable.getAttribute('aria-checked'),'true');
+  assert.equal(await page.evaluate(()=>window.f.applies.length),1,'Save refusal must not issue a write');
+  cases.push('aya-enable-save-failed-'+height);
+  await page.evaluate(()=>window.__ownershipSaveFail=false);
+  const disabled=await enable.evaluate(el=>{el.click();return new Promise(resolve=>setTimeout(()=>resolve({saved:window.f.saved.at(-1)?.value.feedback.lighting.enabled,applies:window.f.applies.map(a=>a.enabled)}),0))});
+  assert.deepEqual(disabled,{saved:false,applies:[true,false]},'AYA explicit disable must commit once');
+  cases.push('aya-disable-explicit-'+height);
+  await page.evaluate(()=>{window.__settingsRuntimeFallback=true});
+  await mountOwnership({caps:{machineFamily:'ayanero',ledAvailable:true,oemRestoreAvailable:true,ledEffects:['solid']},light:{enabled:true,ownership:'ymcc',mode:'solid'}});
+  const failure=page.getByRole('status').filter({hasText:'未能读取已保存的灯光设置'});
+  await failure.or(page.locator('.light-switch [role="switch"]:enabled')).first().waitFor();
+  assert.equal(await enable.isEnabled(),false,'AYA runtime fallback must not unlock the LED switch');
+  assert.equal(await failure.isVisible(),true);
+  assert.equal(await page.locator('.ownership-field button').first().isEnabled(),false);
+  assert.deepEqual(await page.evaluate(()=>[window.f.saved.length,window.f.applies.length]),[0,0]);
+  await page.evaluate(()=>{window.hideCard()});
+  await page.locator('.ownership-field').waitFor({state:'detached'});
+  await page.evaluate(()=>{window.__settingsRuntimeFallback=false;window.showCard()});
+  await page.waitForFunction(()=>window.f.applies.length===1);
+  assert.deepEqual(await page.evaluate(()=>[window.f.saved.length,window.f.applies[0].enabled]),[0,true]);
+  assert.equal(await enable.isEnabled(),true);
+  cases.push('aya-settings-fallback-recovered-'+height);
   for(const row of ownershipRows){
    const id=row.deviceId+'-'+height;
-   await mountOwnership({caps:{machineFamily:'ayanero',ledAvailable:true,oemRestoreAvailable:true,sharedChargeIndicatorDeclared:row.sharedChargeIndicatorDeclared,ledEffects:['solid'],brightnessAvailable:true},light:{enabled:true,ownership:'ymcc',mode:'solid',color:'#2ea6ff',color2:'#9d7cff',speed:55,brightness:65}});
+   await mountOwnership({caps:{machineFamily:'ayanero',ledAvailable:true,oemRestoreAvailable:true,oemOwnershipProtocol:row.protocol,sharedChargeIndicatorDeclared:row.sharedChargeIndicatorDeclared,ledEffects:['solid'],brightnessAvailable:true},light:{enabled:true,ownership:'ymcc',mode:'solid',color:'#2ea6ff',color2:'#9d7cff',speed:55,brightness:65}});
    await page.waitForFunction(()=>window.f.applies.length===1);await navOwnership();
    await choose('原厂显示');await page.getByRole('status').filter({hasText:'归还请求已完成'}).waitFor();
    const switched=await page.evaluate(()=>({applies:window.f.applies,ledger:window.__ownershipLedger,saved:window.f.saved.at(-1).value.feedback.lighting}));

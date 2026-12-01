@@ -19,6 +19,7 @@ static LSTATUS WINAPI diagnosticRegistryRead(HKEY key,LPCWSTR subkey,LPCWSTR nam
 #include "steam_ui_mode_observer.h"
 #include "decky_sidebar_runtime.h"
 #include "decky_sidebar_diagnostics.h"
+#include <chrono>
 #include <iostream>
 #include <stdexcept>
 using namespace ymcc;
@@ -26,6 +27,122 @@ static unsigned passed=0;
 static void check(bool ok,const char* name){if(!ok)throw std::runtime_error(name);++passed;std::cout<<"PASS "<<name<<'\n';}
 template<class F>bool until(F f,DWORD ms=800){const auto end=GetTickCount64()+ms;while(!f()){if(GetTickCount64()>=end)return false;Sleep(2);}return true;}
 static steamui::ModeJson mode(const steamsession::Session& s,const char* name){return {{"known",true},{"running",true},{"mode",name},{"modeEpoch","same-renderer"},{"pid",s.pid},{"birth",std::to_string(s.created)}};}
+
+static void snapshotIngressFailureCases(){
+ using Json=deckydiag::Json;
+ using namespace std::chrono;
+ constexpr auto event="mirror-snapshot-ingress-failed";
+ const auto now=steady_clock::time_point{}+minutes{1};
+ deckydiag::MirrorIngressFailureLog log,wallpaperLog{true};
+ const Json envelope={{"revision",48ull},{"connectionRevision",7ull},{"connection","private-peer"},{"runId","private-run"},
+     {"request",{{"command","snapshot"},{"requestSource","socket-open-probe"},{"probeId","private-probe"}}}};
+ auto mutation=envelope;mutation["request"]["command"]="setTdp";
+ auto malformed=envelope;malformed["revision"]=-1;
+ for(unsigned i=0;i<100;++i){
+   check(log.observe(mutation,"queue-evicted",now).is_null(),"Mutation never spends snapshot trace budget");
+   check(log.observe(malformed,"queue-evicted",now).is_null(),"Invalid revision never spends snapshot trace budget");
+ }
+ for(const auto* stage:{"enqueue-refused","queue-evicted","peer-retired","webview-post-failed"}){
+   auto facts=log.observe(envelope,stage,now);
+   facts["account"]="private-account";
+   check(deckydiag::record(event,facts)==Json{{"event",event},{"stage",stage},{"revision",48ull},
+     {"connectionRevision",7ull},{"requestSource","socket-open-probe"}},"Only correlated failure scalars reach the log");
+ }
+ for(unsigned i=4;i<31;++i)check(log.observe(envelope,"queue-evicted",now).contains("stage"),"Failure recorded within budget");
+ check(deckydiag::record(event,log.observe(envelope,"queue-evicted",now))==Json{{"event",event},{"limitReached",true}},"One budget marker has no request data");
+ for(unsigned i=0;i<128;++i)check(log.observe(envelope,"webview-post-failed",now+minutes{5}-milliseconds{1}).is_null(),"Storm suppressed until next window");
+ auto next=envelope;next["request"]["requestSource"]="private-free-text";
+ check(log.observe(next,"peer-retired",now+minutes{5})==Json{{"stage","peer-retired"},{"revision",48ull},{"connectionRevision",7ull}},"Valid failure renews budget; free text is dropped");
+ check(deckydiag::record(event,{{"stage","success"},{"revision",48ull},{"connectionRevision",7ull}})==Json{{"event",event}},"A successful post is not receipt from JavaScript");
+ constexpr auto wallpaperEvent="mirror-wallpaper-context-ingress-failed";
+ auto wallpaper=envelope;wallpaper["request"]={{"command","wallpaper.context"},{"contextSeq",19ull},{"visible",true},{"appId","123"},{"name","private-title"}};
+ auto hidden=wallpaper;hidden["request"]["visible"]=false;
+ auto invalidSeq=wallpaper;invalidSeq["request"]["contextSeq"]=9007199254740992ull;
+ for(unsigned i=0;i<64;++i){
+   check(wallpaperLog.observe(hidden,"queue-evicted",now).is_null()&&wallpaperLog.observe(invalidSeq,"queue-evicted",now).is_null(),"Hidden or invalid contexts cannot spend the visible context budget");
+ }
+ check(log.observe(wallpaper,"queue-evicted",now).is_null()&&wallpaperLog.observe(envelope,"queue-evicted",now).is_null(),"Snapshot and wallpaper cannot spend each other's budgets");
+ for(unsigned i=0;i<31;++i){
+   auto facts=wallpaperLog.observe(wallpaper,"webview-post-failed",now);facts["appId"]="private-app";facts["requestSource"]="socket-open";
+   check(deckydiag::record(wallpaperEvent,facts)==Json{{"event",wallpaperEvent},{"stage","webview-post-failed"},{"revision",48ull},{"connectionRevision",7ull},{"contextSeq",19ull}},"Wallpaper retains only the numeric correlation and failure stage");
+ }
+ check(deckydiag::record(wallpaperEvent,wallpaperLog.observe(wallpaper,"webview-post-failed",now))==Json{{"event",wallpaperEvent},{"limitReached",true}},"Wallpaper has its own capped failure window");
+ check(wallpaperLog.observe(wallpaper,"webview-post-failed",now).is_null(),"Wallpaper storm stays capped");
+ constexpr auto hostEvent="mirror-snapshot-host-peer-rejected";
+ const Json clean={{"event",hostEvent},{"revision",48ull},{"connectionRevision",7ull}};
+ auto raw=clean;raw["connection"]="private-peer";raw["stage"]="queue-evicted";raw["probeId"]="private-probe";
+ check(deckydiag::frontendRecord(raw)==clean&&deckydiag::record(hostEvent,raw)==clean,"Host rejection keeps only safe counters in both log boundaries");
+ for(const Json& invalid:Json::array({nullptr,-1,"48",9007199254740992ull})){
+   raw["connectionRevision"]=invalid;
+   check(deckydiag::frontendRecord(raw).is_null()&&deckydiag::record(hostEvent,raw)==Json{{"event",hostEvent}},"Host rejection refuses missing or unsafe counters");
+ }
+ constexpr auto wallpaperHostEvent="mirror-wallpaper-host-peer-rejected";
+ const Json wallpaperClean={{"event",wallpaperHostEvent},{"revision",48ull},{"connectionRevision",7ull},{"contextSeq",19ull}};
+ raw=wallpaperClean;raw["appId"]="private-app";raw["token"]="private-token";
+ check(deckydiag::frontendRecord(raw)==wallpaperClean&&deckydiag::record(wallpaperHostEvent,raw)==wallpaperClean,"Wallpaper host rejection retains only bounded correlation counters");
+ raw.erase("contextSeq");
+ check(deckydiag::frontendRecord(raw).is_null(),"Wallpaper host rejection requires its context counter");
+ for(const Json& invalid:Json::array({nullptr,-1,"19",9007199254740992ull})){
+   raw["contextSeq"]=invalid;
+   check(deckydiag::frontendRecord(raw).is_null()&&deckydiag::record(wallpaperHostEvent,raw)==Json{{"event",wallpaperHostEvent}},"Wallpaper host rejection refuses unsafe context counters");
+ }
+}
+
+static void wallpaperHintQueueCases(){
+ deckydiag::WallpaperHintQueueLog log;
+ using Json=deckydiag::Json;
+ using namespace std::chrono;
+ const auto first=steady_clock::time_point{}+minutes{1},next=first+minutes{5};
+ constexpr auto event="wallpaper-foreground-hint-queue";
+ const Json hint={{"type","wallpaper-foreground-hint"},{"hintRevision",17u},{"runId","not-for-logs"}};
+ for(const Json& invalid:Json::array({nullptr,{{"type","snapshot"},{"hintRevision",17u}},{{"type","wallpaper-foreground-hint"}},
+        {{"type","wallpaper-foreground-hint"},{"hintRevision",-2}},{{"type","wallpaper-foreground-hint"},{"hintRevision","17"}},
+        {{"type","wallpaper-foreground-hint"},{"hintRevision",9007199254740992ull}}}))
+   check(log.observe(invalid,true,first).is_null(),"Unrelated, legacy or malformed hint does not issue a receipt");
+ for(const bool queued:{false,true}){
+   const auto detail=log.observe(hint,queued,first);
+   check(deckydiag::record(event,detail)==Json{{"event",event},{"hintRevision",17u},{"queued",queued}},
+        "Mirror queue result and revision are retained without run identity");
+ }
+ unsigned written=0,truncated=0;
+ for(unsigned i=0;i<128;i++){
+   const auto detail=log.observe(hint,true,first);
+   if(detail.contains("queued"))++written;
+   if(detail.contains("limitReached")){
+     ++truncated;check(deckydiag::record(event,detail)==Json{{"event",event},{"limitReached",true}},"Trace exhaustion is explicit");
+   }
+ }
+ check(written==29&&truncated==1,"Only 31 receipts and one limit record in the first window");
+ check(log.observe(hint,true,next-milliseconds{1}).is_null(),"No extra receipt just before the trace budget renews");
+ check(log.observe(hint,true,next)==Json{{"hintRevision",17u},{"queued",true}},"The first valid hint in the next window is recorded without restarting YMCC");
+ written=truncated=0;
+ for(unsigned i=0;i<128;i++){
+   const auto detail=log.observe(hint,true,next);
+   if(detail.contains("queued"))++written;
+   if(detail.contains("limitReached"))++truncated;
+ }
+ check(written==30&&truncated==1,"A sustained storm still gets one bounded budget and one marker per window");
+ check(log.observe({{"type","snapshot"},{"hintRevision",17u}},true,next+minutes{5}).is_null(),"A new window is not a receipt for unrelated traffic");
+ check(log.observe(hint,false,next+minutes{5})==Json{{"hintRevision",17u},{"queued",false}},"The following window also records refused hints without changing their queue result");
+ check(deckydiag::record(event,{{"hintRevision",17u},{"queued","true"},{"runId","not-for-logs"}})==Json{{"event",event}},"Malformed queue facts cannot be marked accepted");
+
+ deckydiag::WallpaperHintQueueLog contextLog{true};
+ constexpr auto contextEvent="wallpaper-context-receipt-queue";
+ const Json context={{"type","wallpaper-context-accepted"},{"contextSeq",8u},{"appId","private-app"},{"runId","private-run"}};
+ check(contextLog.observe(hint,true,first).is_null()&&log.observe(context,true,first).is_null(),"Hint and context receipts do not share slots");
+ for(const Json& invalid:Json::array({nullptr,-1,"8",9007199254740992ull})){
+   auto row=context;row["contextSeq"]=invalid;
+   check(contextLog.observe(row,true,first).is_null(),"Unsafe context sequence cannot spend the log budget");
+ }
+ for(const bool queued:{false,true}){
+   auto detail=contextLog.observe(context,queued,first);detail["appId"]="private-app";detail["runId"]="private-run";
+   check(deckydiag::record(contextEvent,detail)==Json{{"event",contextEvent},{"contextSeq",8u},{"queued",queued}},"Context result contains only the sequence and whether it queued");
+ }
+ for(unsigned i=0;i<29;++i)check(contextLog.observe(context,true,first).contains("queued"),"Valid context receipts recorded within their own cap");
+ check(deckydiag::record(contextEvent,contextLog.observe(context,true,first))==Json{{"event",contextEvent},{"limitReached",true}},"Context budget exhaustion gets one marker");
+ check(contextLog.observe(context,true,next-milliseconds{1}).is_null(),"Context logging stays dormant until the next valid receipt after renewal");
+ check(contextLog.observe(context,false,next)==Json{{"contextSeq",8u},{"queued",false}},"Context receipt budget renews without a timer");
+}
 
 #ifndef YMCC_READINESS_BASELINE
 static void sharedIdentityDiagnosticCases(const steamsession::Session& session,const steamui::ModeJson& proofMode){
@@ -153,6 +270,35 @@ static void clientStateDiagnosticCases(){
   check(!deckysession::diagnostic(who,value).contains("deckyBackendState")&&!deckydiag::record("steam-mode-read",{{"deckyBackendState",bad}}).contains("deckyBackendState"),"Malformed official backend state cannot leak through either native diagnostic boundary");
  }
  check(!deckydiag::record("runtime",{{"deckyBackendState","socket-closed"}}).contains("deckyBackendState"),"Official backend explanation stays within original mode log event");
+ auto missingLoader=mode(who,"bigpicture");missingLoader["deckyBackendProbeGap"]="loader-not-present";
+ const auto recordLoadMarker=[&](const auto& value){
+  auto detail=deckysession::diagnostic(who,value);detail["launchMode"]=value.value("mode",std::string{});
+  return deckydiag::record("steam-mode-read",detail);
+ };
+ for(const bool marked:{false,true}){
+  auto value=missingLoader;value["deckyFrontendLoaded"]=marked;
+  const auto record=recordLoadMarker(value);
+  check(record.value("deckyFrontendMarkedLoaded",deckydiag::Json{})==marked&&
+    record.value("deckyBackendProbeGap",std::string{})=="loader-not-present"&&
+    !record.contains("deckyBackendState")&&!record.contains("deckyBackendConnected"),
+    "Missing Loader distinguishes marked and unmarked documents without claiming a socket state");
+ }
+ for(const auto& bad:std::vector<deckydiag::Json>{nullptr,1,"true"}){
+  auto value=missingLoader;value["deckyFrontendLoaded"]=bad;
+  check(!recordLoadMarker(value).contains("deckyFrontendMarkedLoaded"),"Malformed load marker remains unknown");
+ }
+ check(!recordLoadMarker(missingLoader).contains("deckyFrontendMarkedLoaded"),"Absent load marker remains unknown");
+ for(const auto& [key,replacement]:std::vector<std::pair<const char*,deckydiag::Json>>{
+   {"birth","987"},{"known",false},{"running",false},{"mode","desktop"},{"deckyBackendProbeGap","version-unavailable"},{"deckyBackendState","socket-open"}}){
+  auto value=missingLoader;value["deckyFrontendLoaded"]=true;value[key]=replacement;
+  check(!recordLoadMarker(value).contains("deckyFrontendMarkedLoaded"),"Marker is scoped to verified Big Picture with a missing Loader");
+ }
+ auto invalidMarker=deckysession::diagnostic(who,missingLoader);invalidMarker["launchMode"]="bigpicture";invalidMarker["deckyFrontendMarkedLoaded"]="PRIVATE";
+ check(!deckydiag::record("steam-mode-read",invalidMarker).contains("deckyFrontendMarkedLoaded"),"Log boundary independently rejects arbitrary marker text");
+ invalidMarker["deckyFrontendMarkedLoaded"]=true;
+ check(!deckydiag::record("runtime",invalidMarker).contains("deckyFrontendMarkedLoaded"),"Marker does not enter other events");
+ invalidMarker["modeIdentityConfirmed"]=false;
+ check(!deckydiag::record("steam-mode-read",invalidMarker).contains("deckyFrontendMarkedLoaded"),"Log boundary independently requires matching Steam identity");
  const auto reads=registryDiagnosticReads.load();for(unsigned i=0;i<1000;++i){auto m=mode(who,"bigpicture");m["deckyClientState"]="connected";deckydiag::record("steam-mode-read",deckysession::diagnostic(who,m));}
  check(registryDiagnosticReads==reads,"Repeated finite diagnostic projection has zero additional registry reads");
 }
@@ -348,6 +494,8 @@ static void modeCancelDiagnosticCases(){
 }
 
 int main(int argc,char** argv){try{
+ if(argc==2&&std::string(argv[1])=="--wallpaper-hint-queue-only"){wallpaperHintQueueCases();std::cout<<"WALLPAPER_HINT_QUEUE_OK passed="<<passed<<" realSteam=0\n";return 0;}
+ if(argc==2&&std::string(argv[1])=="--snapshot-ingress-failure-only"){snapshotIngressFailureCases();std::cout<<"SNAPSHOT_INGRESS_FAILURE_OK passed="<<passed<<" realSteam=0\n";return 0;}
  if(argc==2&&std::string(argv[1])=="--mode-cancel-diagnostics-only"){modeCancelDiagnosticCases();std::cout<<"DECKY_MODE_CANCEL_DIAGNOSTICS_OK passed="<<passed<<" realSteam=0\n";return 0;}
  if(argc==2&&std::string(argv[1])=="--css-ready-scope-diagnostics-only"){cssReadyScopeDiagnosticCases();std::cout<<"CSS_READY_SCOPE_DIAGNOSTICS_OK passed="<<passed<<" realSteam=0\n";return 0;}
  if(argc==2&&std::string(argv[1])=="--mode-busy-diagnostics-only"){modeBusyDiagnosticCases();std::cout<<"DECKY_MODE_BUSY_DIAGNOSTICS_OK passed="<<passed<<" realSteam=0\n";return 0;}
@@ -404,6 +552,8 @@ int main(int argc,char** argv){try{
  }
 #endif
  if(argc!=1)throw std::runtime_error("Unknown readiness diagnostic selection");
+ wallpaperHintQueueCases();
+ snapshotIngressFailureCases();
 
  const steamsession::Session session{L"X:\\NeverRealSteam",123,0,100};
  steamui::ModeObserver observer;deckysidebar::Runtime decky;

@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { readControllerTailFallback } from './steam_controller_tail_fallback.cjs';
 export const SCHEMA = 'ymcc-steam-controller-consumer-evidence-v2';
 // A numeric FILETIME/u64 above 2^53 must retain its original token. The metadata
 // distinguishes a JSON numeric token from a (wrongly typed) quoted ACK scalar.
@@ -351,10 +352,14 @@ export function analyzeDirectory(input,options={}) {
   const root=fs.realpathSync(path.resolve(input));if(!fs.statSync(root).isDirectory())throw Error('Input must be a directory.');
   const files=[],diagnostics=[],rows=[],docs=new Map();
   for(const name of [...new Set([...KNOWN,...fs.readdirSync(root).filter(n=>EXTRA.test(n))])].sort()) {
-    const f=path.join(root,name);if(!fs.existsSync(f))continue;
-    if(!inRoot(root,fs.realpathSync(f)))throw Error(`Input member escapes the explicit directory: ${name}`);
-    const stat=fs.statSync(f);if(!stat.isFile()||stat.size>64*1024*1024){diagnostics.push({kind:'file-not-read',file:name,status:'unknown',reason:'not-regular-or-over-size-limit'});continue;}
-    const bytes=fs.readFileSync(f),text=bytes.toString('utf8').replace(/^\uFEFF/,''),source={file:name.replace(/\\/g,'/'),sha256:sha(bytes),bytes:bytes.length};files.push(source);
+    const f=path.join(root,name);let bytes;
+    if(fs.existsSync(f)){
+      if(!inRoot(root,fs.realpathSync(f)))throw Error(`Input member escapes the explicit directory: ${name}`);
+      const stat=fs.statSync(f);if(!stat.isFile()||stat.size>64*1024*1024){diagnostics.push({kind:'file-not-read',file:name,status:'unknown',reason:'not-regular-or-over-size-limit'});continue;}
+      bytes=fs.readFileSync(f);
+    }else if(name==='steam-controller.log')bytes=readControllerTailFallback(root);
+    if(!bytes)continue;
+    const text=bytes.toString('utf8').replace(/^\uFEFF/,''),source={file:name.replace(/\\/g,'/'),sha256:sha(bytes),bytes:bytes.length};files.push(source);
     if(name.endsWith('.json')){try{docs.set(name,{object:parseEvidenceJson(text),source,locations:jsonLocations(text)});}catch{diagnostics.push({kind:'malformed-json-document',file:name,status:'unknown'});}continue;}
     let malformed=0;for(const [i,s]of text.split(/\r?\n/).entries()){if(!s.trim())continue;let object=null;const j=s.indexOf('{');
       if(j>=0&&(s.startsWith('{')||/^\[.*\]\s*\[\w+\]/.test(s))){try{object=parseEvidenceJson(s.slice(j));}catch{malformed++;continue;}if(!object||typeof object!=='object'||Array.isArray(object)){malformed++;continue;}const t=s.match(/^\[([^\]]+)\]/)?.[1];if(!object.time&&t)object={...object,time:t};}

@@ -113,7 +113,7 @@ function set(path: string, value: unknown) {
         next.preferences = switchMonitorHudTemplate(next.preferences, value as 'A' | 'B');
     if (props.module === 'performance' && path.endsWith('.tdpCeiling')) {
         const bank = next.controls[side.value];
-        bank.tdp = Math.min(bank.tdp, value as number);
+        bank.tdp = value as number;
         bank.auto.coreSplit = Math.max(3, Math.min(bank.auto.coreSplit, Number(value) - 1));
     }
     emit('change', next);
@@ -164,7 +164,7 @@ const fields = computed<Field[]>(() => {
         return [t('显示监控', 'preferences.enabled'), s('监控模板', 'preferences.ymccTemplate', [{ value: 'A', label: 'A 模板' }, { value: 'B', label: 'B 模板' }]), s('监控位置', 'preferences.ymcc.position', [{ value: 1, label: '左上角' }, { value: 2, label: '右上角' }, { value: 4, label: '左下角' }, { value: 3, label: '右下角' }]), r('面板大小', 'preferences.ymcc.scale', .5, 1.5, .05, '×')];
     if (props.module === 'display')
         return [r(data.value.brightness == null ? '目标亮度（当前未读取）' : '屏幕亮度', 'brightness', 10, 100, 5, '%'),
-            s('分辨率', 'resolution', [{ value: 'native', label: '沿用全局基准分辨率' }, ...options([...new Set([data.value.resolution, '1280x720', '1280x800', '1920x1080'].filter(value => value && value !== 'native'))])]),
+            s('分辨率', 'resolution', [{ value: 'native', label: '保持当前分辨率' }, ...options([...new Set([data.value.resolution, '1280x720', '1280x800', '1920x1080'].filter(value => value && value !== 'native'))])]),
             s('刷新率', 'hz', [{ value: 'native', label: '沿用全局基准刷新率' }, ...options([...new Set([data.value.hz, '60', '90', '120', '144'].filter(value => value && value !== 'native'))])])];
     if (props.module === 'background')
         return [s('界面配色', 'ui.theme', [{ value: 'blue-black', label: '蓝黑' }, { value: 'red-black', label: '红黑' }, { value: 'cyberpunk', label: '黄黑' }]), r('面板透明度', 'ui.backgroundOpacity', .2, .8, .01, '×'), r('背景模糊', 'ui.backgroundBlur', 0, 24, 1), t('YMCC 动态壁纸', 'ui.dynamicBackgroundEnabled')];

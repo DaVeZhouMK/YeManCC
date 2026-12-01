@@ -83,7 +83,12 @@ function Reset-Target {
     $script:fake=[pscustomobject]@{Id=888;SessionId=42;ProcessName='steamwebhelper';Path='C:\inert Steam\bin\cef\cef.win64\steamwebhelper.exe';StartTime=$script:birth}
     $script:fake|Add-Member ScriptMethod Dispose {}
 }
-function Get-Process {param($Id,$Name,$ErrorAction)if($Id -or $Name -eq 'steamwebhelper'){$script:fake}elseif($Name -eq 'Steam'){[pscustomobject]@{SessionId=42;Id=999}}}
+function Get-Process {
+    param($Id,[string[]]$Name,$ErrorAction)
+    if($Id){if($Id -eq $script:fake.Id){$script:fake};return}
+    if($Name -contains 'Steam'){[pscustomobject]@{SessionId=42;Id=999;ProcessName='Steam'}}
+    if($Name -contains 'steamwebhelper'){$script:fake}
+}
 Reset-Target;$target=Get-SteamFocusTarget
 Assert ($target.Hwnd -eq [IntPtr]256 -and $target.Pid -eq 888 -and $target.Birth -eq $script:steamWindowBirth) 'target binds exact visible Steam helper HWND PID and birth'
 $script:fake.SessionId=99;Assert ($null -eq (Get-SteamFocusTarget)) 'another Windows session is rejected'
@@ -105,8 +110,13 @@ $api=($ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefi
 . ([scriptblock]::Create($api.Replace('Initialize-WindowApi','Initialize-InertDeclarations').Replace('YmBootWindow','YmBootWindowDeclarationsOnly')))
 Initialize-InertDeclarations
 Assert ($null -ne ('YmBootWindowDeclarationsOnly' -as [type])) 'actual Windows foreground and GUI focus declarations compile without real window operations'
-$script:requests=[Collections.Generic.List[string]]::new();$script:commandCode=0;$script:toolExists=$true
-function Start-Quiet {param($Executable,$Arguments,[switch]$Capture)$script:requests.Add($Executable+'|'+$Arguments);[pscustomobject]@{Code=$script:commandCode;Text='inert command result'}}
+$script:requests=[Collections.Generic.List[string]]::new();$script:commandCode=0;$script:toolExists=$true;$script:afterActivation=$null
+function Start-Quiet {
+    param($Executable,$Arguments,[switch]$Capture)
+    $script:requests.Add($Executable+'|'+$Arguments)
+    if($Arguments -like 'win activate handle *' -and $null -ne $script:afterActivation){& $script:afterActivation}
+    [pscustomobject]@{Code=$script:commandCode;Text='inert command result'}
+}
 function Test-InertToolExists {param($Path)$script:toolExists}
 $command=($ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Request-SteamActivation'},$false))[0].Extent.Text
 . ([scriptblock]::Create($command.Replace('[IO.File]::Exists($tool)','(Test-InertToolExists $tool)')))
@@ -118,6 +128,18 @@ Reset-Target;$script:commandCode=-2;$submitted=Request-SteamActivation (Get-Stea
 Assert (-not $submitted -and $script:requests.Count -eq 3) 'failed or timed out activation does not run another focus helper'
 $script:toolExists=$false;$submitted=Request-SteamActivation (Get-SteamFocusTarget)
 Assert (-not $submitted -and $script:requests.Count -eq 3) 'missing focus tool is explicit failure without URI or process-name fallback'
+$script:toolExists=$true;$script:commandCode=0
+foreach($replacement in @{
+    'window owner'={[YmBootWindow]::Owner=999}
+    'process birth'={$script:fake.StartTime=$script:birth.AddSeconds(1)}
+    'image path'={$script:fake.Path='C:\other Steam\bin\cef\steamwebhelper.exe'}
+}.GetEnumerator()){
+    Reset-Target;$script:requests.Clear();$script:afterActivation=$replacement.Value
+    try {
+        $submitted=Request-SteamActivation (Get-SteamFocusTarget)
+        Assert (-not $submitted -and $script:requests.Count -eq 1 -and $script:requests[0] -like '*|win activate handle 0x100') ('changed '+$replacement.Key+' between activate and focus blocks the second command')
+    } finally { $script:afterActivation=$null }
+}
 Reset-Focus;$script:sim.Front=[pscustomobject]@{Hwnd=[IntPtr]256;Pid=888};$script:sim.KeyboardMatches=$false;$ok=Invoke-SteamFocus (New-FocusPorts) 1 'startup-guard'
 Assert (-not $ok -and $script:sim.Calls -eq 1 -and $script:sim.Logs[0] -like '*foregroundConfirmed=True*keyboardFocusMatches=False*confirmed=False*') 'Steam visible in foreground cannot fake Windows keyboard focus'
 Reset-Focus;$script:sim.KeyboardKnown=$false;$ok=Invoke-SteamFocus (New-FocusPorts) 1 'startup-guard'

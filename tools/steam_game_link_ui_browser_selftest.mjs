@@ -14,7 +14,7 @@ fs.mkdirSync(out, { recursive: true });
 
 const mocks = {
   '@/bridge/sleepRecovery': `export const getAutomaticSleepRecovery=async()=>({ok:true,enabled:true,phase:'idle',generation:0,healthVerified:false});export const setAutomaticSleepRecovery=async(enabled)=>{window.__fixture.recoveryWrites++;return {ok:true,enabled,phase:'idle',generation:0,healthVerified:false}};`,
-  '@/bridge/ipc': `export const on=()=>()=>{};`,
+  '@/bridge/ipc': `export function on(event,fn){const listener=e=>fn(e.detail);window.addEventListener('ipc:'+event,listener);return()=>window.removeEventListener('ipc:'+event,listener)};export async function invoke(cmd){if(cmd!=='power.lifecycle')throw Error('unexpected '+cmd);return structuredClone(window.__fixture.power??{known:true,phase:'ready',generation:1,suspendSerial:1,observedNotificationSequence:1,publicationRevision:1,notificationPending:false,hardwareWritesAllowed:true})}`,
   '@/bridge/yeman': `
     export const STEAM_ADDONS=[];
     export const steamAddonExists=async()=>false;
@@ -31,7 +31,7 @@ const mocks = {
   '@/bridge/deckySidebar': `export const deckySidebar={get:async()=>({enabled:true,revision:1,phase:'ready'}),subscribe:()=>()=>{},setEnabled:async()=>({enabled:true,revision:2,phase:'ready'}),environment:async()=>({})};export const deckySidebarDescription=()=>'';export const deckySidebarSetupFailure=()=>''`,
   '@/bridge/steamAppearance': `export const steamAppearance={start:async()=>({backendReady:true})}`,
   '@/bridge/steamUi': `export const steamUi={read:async()=>({known:true,running:true,mode:'bigpicture',pid:111,birth:'222',reason:''}),subscribe:()=>()=>{},switchMode:async()=>{window.__fixture.modeSwitches++;return {ok:true}}}`,
-  '@/bridge/steamGameLink': `export async function getSteamGameLink(){window.__fixture.linkReads++;return JSON.parse(JSON.stringify(window.__fixture.link))}`,
+  '@/bridge/steamGameLink': `export async function getSteamGameLink(signal){const f=window.__fixture;f.linkReads++;const value=structuredClone(f.link);if(f.holdNext){f.holdNext=false;await new Promise((resolve,reject)=>{f.releaseOld=resolve;signal?.addEventListener('abort',()=>{f.retired=true;reject(Error('read retired'))},{once:true})})}return value}`,
   '@/bridge/customSteamLibrary': `export const readCustomSteamLibrarySummary=async()=>({waiting:0,joined:0,needs:0,excluded:0});export const launchCustomSteamLibrary=async()=>({ok:true})`,
   '@/components/SteamAppearanceCard.vue': `export default {template:'<div data-fixture="appearance"></div>'}`,
   '@/components/InlineIcon.vue': `export default {props:['name'],template:'<span aria-hidden="true"></span>'}`,
@@ -51,7 +51,10 @@ const result = await build({
   plugins: [{
     name: 'steam-contact-fixture',
     setup(buildApi) {
-      buildApi.onResolve({ filter: /.*/ }, (args) => args.path in mocks ? { path: args.path, namespace: 'fixture' } : undefined);
+      buildApi.onResolve({ filter: /.*/ }, (args) => {
+        const key = args.path === './ipc' && args.importer.endsWith('powerLifecycleState.ts') ? '@/bridge/ipc' : args.path;
+        return key in mocks ? { path: key, namespace: 'fixture' } : undefined;
+      });
       buildApi.onLoad({ filter: /.*/, namespace: 'fixture' }, (args) => ({ contents: mocks[args.path], loader: 'ts' }));
       buildApi.onLoad({ filter: /\.vue$/ }, (args) => {
         const { descriptor, errors } = parse(fs.readFileSync(args.path, 'utf8'), { filename: args.path });
@@ -80,6 +83,14 @@ try {
   const page = await browser.newPage({ viewport: { width: 720, height: 1000 } });
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto(`http://127.0.0.1:${server.address().port}`);
+  await page.evaluate(() => {
+    const f = window.__fixture;
+    f.publish = (phase, edge) => {
+      f.power = { known:true, phase, generation:edge, suspendSerial:edge, observedNotificationSequence:edge,
+        publicationRevision:edge, notificationPending:false, hardwareWritesAllowed:phase==='ready' };
+      window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged', {detail:f.power}));
+    };
+  });
   await page.waitForFunction(() => document.querySelector('.steam-recovery-diagnostics')?.textContent.includes('已连通'));
   const initial = await page.locator('.steam-recovery-diagnostics').innerText();
   assert.match(initial, /Steam 传输[\s\S]*已连通/);
@@ -93,9 +104,34 @@ try {
   await page.waitForFunction((before) => window.__fixture.linkReads > before, readsBeforeManual);
   cases.push('diagnostics status button refreshes only the read-only contact');
 
+  await page.evaluate(() => { window.__fixture.holdNext = true; });
+  await page.getByRole('button',{name:'检查状态',exact:true}).click();
+  await page.evaluate(() => {
+    const f = window.__fixture;
+    f.link = {...f.link, linked:true};
+    f.publish('ready', 2);
+    window.dispatchEvent(new Event('ipc:power.resumed'));
+  });
+  await page.locator('.recovery-link-states').getByText('已联合确认',{exact:true}).waitFor({timeout:2000});
+  assert.equal(await page.evaluate(() => window.__fixture.retired), true);
+  await page.evaluate(() => window.__fixture.releaseOld());
+  assert.equal(await page.locator('.recovery-link-states').getByText('已联合确认',{exact:true}).count(), 1);
+  cases.push('a new public Ready retires the held old contact read and ignores its eventual reply');
+
+  const afterReady = await page.evaluate(() => window.__fixture.linkReads);
+  await page.evaluate(() => {
+    const f = window.__fixture;
+    f.publish('ready', 2);
+    f.publish('suspended', 3);
+    window.dispatchEvent(new Event('ipc:power.resumed'));
+  });
+  assert.equal(await page.evaluate(() => window.__fixture.linkReads), afterReady);
+  assert.equal(await page.locator('.recovery-link-states').getByText('已联合确认',{exact:true}).count(), 0);
+  cases.push('duplicate Ready and untagged legacy wake do not start reads after a public suspend');
+
   await page.evaluate(() => {
     window.__fixture.link = {...window.__fixture.link, linked:true, transportConnected:false, fresh:false};
-    window.dispatchEvent(new Event('ipc:power.resumed'));
+    window.__fixture.publish('ready', 4);
   });
   await page.waitForFunction(() => document.querySelector('.steam-recovery-diagnostics')?.textContent.includes('当前联系状态待复核'));
   const stale = await page.locator('.steam-recovery-diagnostics').innerText();
@@ -106,7 +142,7 @@ try {
 
   await page.evaluate(() => {
     window.__fixture.link = {...window.__fixture.link, linked:true, transportConnected:true, fresh:true};
-    window.dispatchEvent(new Event('ipc:power.resumed'));
+    window.__fixture.publish('ready', 5);
   });
   await page.waitForFunction(() => {
     const text = document.querySelector('.steam-recovery-diagnostics')?.textContent || '';

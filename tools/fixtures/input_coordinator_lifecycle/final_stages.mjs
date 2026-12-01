@@ -14,6 +14,10 @@ const RETURN = 'return ok&&forbiddenIo==0?0:1;';
 // The synchronous observer has measurable overhead. No timing equivalence claimed.
 const HELPER = String.raw`// BEGIN YMCC_PRIVATE_FINAL_STAGE_OBSERVER_V2
 #include <cerrno>
+#pragma push_macro("GetTickCount64")
+#undef GetTickCount64
+static ULONGLONG fixtureFinalStageRealTick() noexcept { return ::GetTickCount64(); }
+#pragma pop_macro("GetTickCount64")
 static unsigned fixtureFinalStageLost=0;
 struct FixtureFinalStageErrorState {
  DWORD lastError;int standardError;
@@ -26,7 +30,7 @@ static void fixtureFinalStage(const char* stage,unsigned long long bytes=0) noex
   LARGE_INTEGER qpc{},frequency{};QueryPerformanceCounter(&qpc);QueryPerformanceFrequency(&frequency);
   static std::ofstream log{fspath::path(g_yemanccDataDir)/L"native-final-stages.jsonl",std::ios::binary|std::ios::out};
   if(!log){++fixtureFinalStageLost;return;}
-  log<<"{\"schemaVersion\":1,\"stage\":\""<<stage<<"\",\"pid\":"<<GetCurrentProcessId()<<",\"tid\":"<<GetCurrentThreadId()<<",\"tickMs\":"<<GetTickCount64()<<",\"qpc\":\""<<qpc.QuadPart<<"\",\"qpcFrequency\":\""<<frequency.QuadPart<<"\",\"bytes\":"<<bytes<<",\"lost\":"<<fixtureFinalStageLost<<"}\n";
+  log<<"{\"schemaVersion\":1,\"stage\":\""<<stage<<"\",\"pid\":"<<GetCurrentProcessId()<<",\"tid\":"<<GetCurrentThreadId()<<",\"tickBasis\":\"windows-unshifted\",\"tickMs\":"<<fixtureFinalStageRealTick()<<",\"qpc\":\""<<qpc.QuadPart<<"\",\"qpcFrequency\":\""<<frequency.QuadPart<<"\",\"bytes\":"<<bytes<<",\"lost\":"<<fixtureFinalStageLost<<"}\n";
   log.flush();if(!log)++fixtureFinalStageLost;
  }catch(...){++fixtureFinalStageLost;}
 }

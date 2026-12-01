@@ -17,6 +17,9 @@
     <Compile Include="../../FanLab/LightSetter/AyaneoSuperJoyLighting.cs" Link="AyaneoSuperJoyLighting.cs" />
     <Compile Include="../../FanLab/LightSetter/AyaneoSuperJoyConsumer.cs" Link="AyaneoSuperJoyConsumer.cs" />
     <Compile Include="../../FanLab/LightSetter/AyaneoCeWindowsEcTransport.cs" Link="AyaneoCeWindowsEcTransport.cs" />
+    <Compile Include="../../FanLab/LightSetter/AyaneoOemLightingRestore.cs" Link="AyaneoOemLightingRestore.cs" />
+    <Compile Include="../../FanLab/LightSetter/AyaneoOemRestoreWindowsPorts.cs" Link="AyaneoOemRestoreWindowsPorts.cs" />
+    <Compile Include="../../native/BatteryHost/SuperXCheckedEcWriter.cs" Link="CheckedLpcTransport.cs" />
     <Compile Include="../../FanLab/LightSetter/SuperJoyOwnerLease.cs" Link="SuperJoyOwnerLease.cs" />
     <Compile Include="../../FanLab/LightSetter/SuperJoyWindowsHidTransport.cs" Link="SuperJoyWindowsHidTransport.cs" />
   </ItemGroup>
@@ -24,5 +27,12 @@
   <ItemGroup>
     <Compile Include="../../FanLab/LightSetter/ApexLightingConsumer.cs" Link="ApexLightingConsumer.cs" />
     <Compile Include="../../FanLab/LightSetter/ApexWindowsHidTransport.cs" Link="ApexWindowsHidTransport.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="System.IO" />
+    <Reference Include="LibreHardwareMonitorLib">
+      <HintPath>../../deps/ymcc-shared-runtime/bin/LibreHardwareMonitorLib.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
   </ItemGroup>
 </Project>

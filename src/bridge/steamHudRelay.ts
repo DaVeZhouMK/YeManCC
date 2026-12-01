@@ -112,6 +112,7 @@ export function createSteamHudRelay(deps:SteamHudRelayDeps) {
       notify();
     },
     preferencesReady:()=>hello(false),available,visible:()=>confirmed||uncertain||!hiddenKnown,
+    bindingKey:()=>peer&&status?.game&&!absent?JSON.stringify([peer.connection,peer.runId,status.game]):null,
     state:():'shown'|'hidden'|'unknown'=>confirmed?'shown':uncertain||!hiddenKnown?'unknown':'hidden',
     async setVisible(show:boolean,preferences:MonitorOutputPreferences,current?:MonitorOutputCurrent):Promise<OutputAck>{
       if(current&&!await currentNow(current))return {confirmed:false,reason:expired};

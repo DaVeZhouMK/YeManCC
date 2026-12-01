@@ -1,0 +1,27 @@
+[Unit]
+Description=YeManCC minimal bug report relay
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=4
+
+[Service]
+Type=exec
+DynamicUser=yes
+WorkingDirectory=/opt/yemancc-bug-relay
+EnvironmentFile=/etc/yemancc-bug-relay/relay.env
+LoadCredential=github-app.pem:/etc/yemancc-bug-relay/github-app.pem
+Environment=YMCC_GITHUB_KEY_FILE=%d/github-app.pem
+Environment=PORT=8788
+UnsetEnvironment=YMCC_RELAY_LOCAL_TEST YMCC_GITHUB_TEST_TOKEN YMCC_RELAY_DEV_ORIGIN NODE_OPTIONS
+ExecStart=/usr/bin/node /opt/yemancc-bug-relay/tools/bug-report/serve.mjs
+Restart=on-failure
+RestartSec=15s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

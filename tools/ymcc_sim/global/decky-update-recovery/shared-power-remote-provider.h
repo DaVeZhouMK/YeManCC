@@ -115,9 +115,13 @@ static void remoteProviderLifecycle(){
 static void remoteProviderNativeAccessor(){
  using namespace ymcc::sleeppower::remote;
  ProcessHold peer;require(peer.bind(GetCurrentProcess()),"native-accessor-holds-real-authenticated-peer");
- DWORD handlesBefore=0,handlesAfter=0;require(GetProcessHandleCount(peer.get(),&handlesBefore)!=FALSE,"native-accessor-private-handle-baseline");
+ DWORD handlesCold=0,handlesBefore=0,handlesAfter=0;
+ require(GetProcessHandleCount(peer.get(),&handlesCold)!=FALSE,"native-accessor-private-handle-baseline");
  auto& provider=sharedNativeRemotePowerProvider();
  require(&provider==&sharedNativeRemotePowerProvider(),"actual-native-entry-keeps-one-provider-bound-to-original-registry");
+ const auto changeEvent=provider.changeEvent();
+ require(changeEvent&&GetProcessHandleCount(peer.get(),&handlesBefore)!=FALSE&&handlesBefore==handlesCold+1,
+     "actual-native-entry-keeps-only-one-provider-lifetime-change-event-before-any-scope");
  auto scope=provider.capture(peer.get(),{31,1},Purpose::FanResume,[](Purpose p){return p==Purpose::FanResume;});
  require(bool(scope),"actual-native-accessor-captures-using-original-reader");if(!scope)return;
  ymcc::sleeppower::SharedPowerV1 value;
@@ -126,4 +130,5 @@ static void remoteProviderNativeAccessor(){
  require(provider.outstanding()==1&&provider.current(key,peer.get(),Purpose::FanResume),"native-entry-keeps-accepted-scope-after-local-request-object-return");
  require(provider.settle(peer.get(),receipt)&&provider.outstanding()==0,"actual-native-entry-retires-only-authenticated-resource-return");
  require(GetProcessHandleCount(peer.get(),&handlesAfter)!=FALSE&&handlesAfter==handlesBefore,"native-entry-returns-all-owned-kernel-handles");
+ require(provider.changeEvent()==changeEvent,"settlement-keeps-the-original-provider-change-event");
 }

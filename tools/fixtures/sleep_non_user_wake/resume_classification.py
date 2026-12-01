@@ -82,7 +82,9 @@ static void publishSharedPowerLifecycle(const char*);
 '''
     if tagged:
         ports += '\n'+'\n'.join(declarations)+'\n'
-    if 'if(ymcc::sleeppower::task::allowed())notifySharedMediaDownloadsPower();' in actual:
+    if 'notifySharedMediaSleepPower();' in actual:
+        ports += '\nstatic void notifySharedMediaSleepPower() noexcept {}\n'
+    elif 'if(ymcc::sleeppower::task::allowed())notifySharedMediaDownloadsPower();' in actual:
         ports += r'''
 // Media task ownership is outside this fixture. A wake projection cannot run it here.
 namespace ymcc::sleeppower::task {inline bool allowed() noexcept {return false;}}
@@ -262,8 +264,9 @@ void steamOriginalRecoveryPowerReady(ULONGLONG){++softwareReadyNotices;}
 void sgApplyLongSleepResumeGrace(ULONGLONG){}
 void appendNativeLifecycleLog(const char* event,const json& value){sgRecordFact(event,value);}
 void appendFanLifecycleLog(const char* event,const json& value){sgRecordFact(event,value);}
-void sleepRecoveryAutoCloseSuspendEpisode(){}
-void sleepRecoveryAutoInteractiveResume(ULONGLONG,int,ULONGLONG){}
+static void (*fixtureClassificationSteamPort)(const char*)=nullptr;
+void sleepRecoveryAutoCloseSuspendEpisode(){if(fixtureClassificationSteamPort)fixtureClassificationSteamPort("steam-close");}
+void sleepRecoveryAutoInteractiveResume(ULONGLONG,int,ULONGLONG){if(fixtureClassificationSteamPort)fixtureClassificationSteamPort("steam-interactive");}
 '''
     ready=source[source.index('static bool powerLifecycleMatches('):source.index('static void postPowerResumeReady(')]
     f+='\n'+ready+r'''

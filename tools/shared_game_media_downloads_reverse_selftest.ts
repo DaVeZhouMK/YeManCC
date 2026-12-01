@@ -243,12 +243,14 @@ await run('interrupted-configuration-waits-for-current-status-and-recovers-after
    nativePower(f.bus,'ready',57,{notificationPending:false});
    check(f.calls.length===count+1&&f.calls.at(-1).command==='gameMedia.downloads','wake did not read native truth before the old write settled');
    f.pending.shift()!.reject(Error('held wake snapshot failed'));await tick();
+    check(f.calls.length===count+2&&f.calls.at(-1).command==='gameMedia.downloads'&&f.timers.size===0,'the first failure uses only the bounded wake read retry');
+    f.pending.shift()!.reject(Error('wake read retry failed'));await tick();
    old.resolve({...readableProgress(21),enabled:false});await tick();
-   check(f.service.state.statusRevision===20&&f.calls.length===count+1&&f.timers.size===1,'failed wake read replayed a write or failed to retain a read retry');
+    check(f.service.state.statusRevision===20&&f.calls.length===count+2&&f.timers.size===1,'failed wake reads replayed a write or lost the interrupted configuration retry');
    const [timer,retry]=[...f.timers][0];f.timers.delete(timer);retry();
-   check(f.calls.length===count+2&&f.calls.at(-1).command==='gameMedia.downloads','retry must query before reconciling the interrupted write');
+    check(f.calls.length===count+3&&f.calls.at(-1).command==='gameMedia.downloads','retry must query before reconciling the interrupted write');
    f.pending.shift()!.resolve({...readableProgress(22),enabled:!committed});await tick();
-   check(f.calls.length===count+(committed?2:3),'already applied policy replayed or a real mismatch was not repaired');
+    check(f.calls.length===count+(committed?3:4),'already applied policy replayed or a real mismatch was not repaired');
    if(!committed){check(f.calls.at(-1).args.enabled===false,'repair did not apply the latest preference');f.pending.shift()!.resolve({...readableProgress(23),enabled:false});await tick();}
    check(f.service.state.enabled===false&&f.timers.size===0,'reconciled policy did not settle');
   }finally{stop();for(const p of f.pending)p.resolve({});}

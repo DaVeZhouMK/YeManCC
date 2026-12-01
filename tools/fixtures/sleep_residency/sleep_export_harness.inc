@@ -471,13 +471,20 @@ static unsigned firstExportBudgetTests() {
     {auto fast=sgExportWindowsSleepEvidence(fixtureRoot.wstring(),"nine-second");
         expect(lastTimeout==10000&&fast.receipt["timeoutMs"]==10000&&fast.receipt["reportAvailable"]==true&&queryCalls==1,"first export forwards10000ms and retains a nine-second report");}
     simulatedQueryMs=10001;
+    const auto firstReference=tick;
     {auto first=sgExportWindowsSleepEvidence(fixtureRoot.wstring(),"short-deadline");
-        expect(queryCalls==2&&first.receipt["query"]["elapsedMs"]==10009&&first.receipt["reportAvailable"]==false&&first.receipt["status"]=="UNKNOWN","first10000ms deadline retains UNKNOWN and does not retry or include XML");}
+        expect(queryCalls==2&&first.receipt["query"]["elapsedMs"]==10009&&first.receipt["reportAvailable"]==false&&first.receipt["status"]=="UNKNOWN","first10000ms deadline retains UNKNOWN and does not retry or include XML");
+        const auto& timing=first.receipt.at("queryAdmissionTiming");
+        expect(timing.at("schema")==1&&timing.at("cooldownReferenceTickMs")==std::to_string(firstReference)&&
+            timing.at("queryDispatchTickMs")==std::to_string(firstReference),"current query keeps both pre-selection reference and adapter entry ticks");}
     const auto completed=tick;
     tick=completed+10001;
     {auto repeat=sgExportWindowsSleepEvidence(fixtureRoot.wstring(),"after-ten-seconds");
         expect(queryCalls==2&&repeat.receipt["queryAttempts"]==0&&repeat.files.empty()&&repeat.owned.empty(),"query budget does not shorten the original60000ms cooldown");
-        expect(repeat.receipt["recentDeadline"]["retryAfterMs"]==49999&&repeat.receipt["recentDeadline"]["cooldownMs"]==60000&&repeat.receipt["recentDeadline"]["originalExportId"]=="short-deadline","suppressed query preserves the exact prior operation and remaining cooldown");}
+        expect(repeat.receipt["recentDeadline"]["retryAfterMs"]==49999&&repeat.receipt["recentDeadline"]["cooldownMs"]==60000&&repeat.receipt["recentDeadline"]["originalExportId"]=="short-deadline","suppressed query preserves the exact prior operation and remaining cooldown");
+        const auto& timing=repeat.receipt.at("queryAdmissionTiming");
+        expect(timing.at("schema")==1&&timing.at("cooldownReferenceTickMs")==std::to_string(completed+10001)&&
+            timing.at("queryDispatchTickMs").is_null(),"cooldown skip retains the reference and has no adapter entry");}
     tick=completed+60000;simulatedQueryMs=9000;
     {auto expired=sgExportWindowsSleepEvidence(fixtureRoot.wstring(),"expired");expect(queryCalls==3&&lastTimeout==10000&&expired.receipt["reportAvailable"]==true,"exact60000ms expiry admits one new10000ms query");}
     ++fixtureGeneration;g_powerLifecycle=PowerLifecycle::Suspended;

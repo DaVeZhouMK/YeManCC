@@ -73,14 +73,14 @@ fs.writeFileSync(path.join(out,'oem-native-fixture.cmd'),calibrationToolchainPre
 const nativeRun=spawnSync('cmd.exe',['/d','/c',path.join(out,'oem-native-fixture.cmd')],{encoding:'utf8',windowsHide:true});
 fs.writeFileSync(path.join(out,'oem-native-fixture.log'),(nativeRun.stdout||'')+(nativeRun.stderr||''));assert.equal(nativeRun.status,0,nativeRun.stdout+nativeRun.stderr);
 const gate=native.slice(native.indexOf('    static int publishedDriverSetup = -1;'),native.indexOf('static void gamepadReadState(bool',native.indexOf('    static int publishedDriverSetup = -1;')));
-assert(gate.includes('oemMask == publishedOemMask')&&gate.includes('publishedOemMask = oemMask;')&&gate.includes('nativeOemKeyMask(false)'));
+assert(gate.includes('oemMask == publishedOemMask')&&gate.includes('publishedOemMask = oemMask;')&&gate.includes('nativeOemKeyMask(false, &inputReceiptPower)'));
 const {build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compiler-sfc');
 const {chromium}=createRequire((process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules')+'/_oem-preview.cjs')('playwright');
 const styles=[],errors=[],cases=[];
 const ayaProductFiles=['src/components/GamepadVisualizer.vue','src/components/ControllerVectorArtwork.ts','src/bridge/controllerFeatureStatus.ts','src/bridge/controllerShortcutRules.ts','src/bridge/controllerOemPresentation.ts','src/bridge/controllerPressFeedback.ts','src/bridge/controllerGamepadPresentation.ts'].filter(file=>fs.existsSync(path.join(root,file)));
 const ayaSourceHashes=ayaProductFiles.map(file=>({file,sha256:createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')}));
 const mocks={
- '@/bridge/ipc':`export function on(name,cb){const set=window.__fixture.events[name]??=new Set();set.add(cb);return()=>set.delete(cb)};export function isNativeRuntime(){return true};export async function invoke(){return {}}`,
+ '@/bridge/ipc':`export function on(name,cb){const set=window.__fixture.events[name]??=new Set();set.add(cb);return()=>set.delete(cb)};export function isNativeRuntime(){return true};export class IpcTimeoutError extends Error {};export async function invoke(method){return method==='power.lifecycle'?structuredClone(window.__fixture.power):{}}`,
  '@/bridge/yeman':`export async function summonGet(){return structuredClone(window.__fixture.gamepad)};export async function summonSet(){window.__fixture.writes++;return summonGet()};export async function oemKeysGet(){window.__fixture.catalogReads++;return structuredClone(window.__fixture.catalog)};export async function setShortcutRecording(){return {ok:true}};export async function getShortcutRecordingState(){return {active:false}}`,
  '@/bridge/gameproc':`export async function getGameInputRedistState(){return {mouseInterfaceAvailable:true}};export async function installGameInputRedist(){};export async function setMouseBackend(){window.__fixture.writes++;return {ok:true}};export async function getMouseModeState(){return {ok:false,error:"mouse-state-outside-preview-scope"}};export async function setMouseModePolicy(){throw Error("UNEXPECTED_MOUSE_MODE_WRITE")}`,
  '@/bridge/settingsRepository':`export async function loadSettings(){return structuredClone(window.__fixture.settings)};export async function compareAndSwapInputSettings(){window.__fixture.writes++;return {ok:false}}`,
@@ -91,14 +91,14 @@ const bundle=await build({stdin:{resolveDir:root,loader:'ts',contents:`
 import {createApp,h} from 'vue';import Card from './src/components/ControllerShortcutsCard.vue';import Editor from './src/views/ControllerShortcutEditorView.vue';import Preview from './src/components/GamepadVisualizer.vue';
 import {normalizeSettings} from './src/bridge/settingsRepository.ts';import {NATIVE_DEFAULT_SHORTCUTS,newControllerShortcutRule,normalizeOemKeysSnapshot} from './src/bridge/controllerShortcutRules.ts';
 const examples=Object.fromEntries(Object.entries(${JSON.stringify(examples)}).map(([id,catalog])=>[id,normalizeOemKeysSnapshot(catalog)]));
-window.__fixture={events:{},writes:0,catalogReads:0,catalog:examples.msi,gamepad:{...Object.fromEntries(NATIVE_DEFAULT_SHORTCUTS.map(d=>[d.defaultKey,false])),mouseBackend:'joyxoff'}};
-window.__emit=(name,data)=>{for(const cb of window.__fixture.events[name]??[])cb(data)};
+window.__fixture={events:{},writes:0,catalogReads:0,catalog:examples.msi,power:{known:true,phase:'ready',generation:3,suspendSerial:2,observedNotificationSequence:10,publicationRevision:10,hardwareWritesAllowed:true},gamepad:{...Object.fromEntries(NATIVE_DEFAULT_SHORTCUTS.map(d=>[d.defaultKey,false])),mouseBackend:'joyxoff'}};
+window.__emit=(name,data)=>{if(name==='gamepad.state'){const p=window.__fixture.power;data={inputReceiptPowerScope:[p.generation,p.suspendSerial,p.observedNotificationSequence],...data}}for(const cb of window.__fixture.events[name]??[])cb(data)};
 let app;window.__mount=(mode='card',device='msi',persona='disabled')=>{
  app?.unmount();const f=window.__fixture;f.catalog=examples[device];f.events={};
  f.settings=normalizeSettings({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:[{...newControllerShortcutRule('oem-test','window.summon'),inputs:[{source:'oem',code:f.catalog.keys[0]?.keyId??'claw'}],enabled:true,trigger:'press'}]}}}});
  app=createApp({render:()=>h(mode==='editor'?Editor:mode==='card'?Card:Preview,(mode==='preview'||mode==='edge-preview')?{settings:{},oemKeys:f.catalog,persona,showTestMode:false,minimumPressFeedback:mode==='edge-preview'}:{})});app.mount('#app');
 };window.__mount();`},bundle:true,write:false,format:'iife',platform:'browser',loader:{'.svg':'dataurl','.png':'dataurl'},alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'oem-preview',setup(b){
- b.onResolve({filter:/.*/},a=>a.path in mocks?{path:a.path,namespace:'mock'}:undefined);
+ b.onResolve({filter:/.*/},a=>a.path==='./ipc'&&a.importer.endsWith('powerLifecycleState.ts')?{path:'@/bridge/ipc',namespace:'mock'}:a.path in mocks?{path:a.path,namespace:'mock'}:undefined);
  b.onLoad({filter:/.*/,namespace:'mock'},a=>({contents:mocks[a.path],loader:'ts',resolveDir:root}));
  b.onLoad({filter:/\.vue$/},a=>{const {descriptor}=parse(fs.readFileSync(a.path,'utf8'),{filename:a.path});const id='data-v-'+createHash('sha1').update(a.path).digest('hex').slice(0,8);const c=compileScript(descriptor,{id,inlineTemplate:true});for(const s of descriptor.styles){const css=compileStyle({source:s.content,filename:a.path,id,scoped:s.scoped});assert.deepEqual(css.errors,[]);styles.push(css.code)}return{contents:c.content.replace('export default','const C =')+'\nC.__scopeId='+JSON.stringify(id)+';export default C;',loader:'ts',resolveDir:path.dirname(a.path)}});
  }}]});

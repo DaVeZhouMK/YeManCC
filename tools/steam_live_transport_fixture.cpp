@@ -139,7 +139,12 @@ static HINTERNET dispatchNewHttp(unsigned value){
 #endif
 ++dispatchHttpOpen;return dispatchHttp(value);}
 static HINTERNET WINAPI observedHttpOpen(LPCWSTR a,DWORD b,LPCWSTR c,LPCWSTR d,DWORD e){if(failureDiagnosticsProbe&&!dispatchProbe){++failureExternalCalls;return nullptr;}return dispatchProbe?dispatchNewHttp(1) : ::WinHttpOpen(a,b,c,d,e);}
-static BOOL WINAPI observedHttpTimeouts(HINTERNET h,int a,int b,int c,int d){return dispatchHttpOwned(h)?TRUE : ::WinHttpSetTimeouts(h,a,b,c,d);}
+static thread_local unsigned* dispatchFiniteHttpTimeouts=nullptr;
+static BOOL WINAPI observedHttpTimeouts(HINTERNET h,int a,int b,int c,int d){
+ if(!dispatchHttpOwned(h))return ::WinHttpSetTimeouts(h,a,b,c,d);
+ if(dispatchFiniteHttpTimeouts&&a>0&&a<=500&&a==b&&a==c&&a==d)++*dispatchFiniteHttpTimeouts;
+ return TRUE;
+}
 static HINTERNET WINAPI observedHttpConnect(HINTERNET h,LPCWSTR a,INTERNET_PORT b,DWORD c){return dispatchHttpOwned(h)?dispatchNewHttp(2) : ::WinHttpConnect(h,a,b,c);}
 static HINTERNET WINAPI observedHttpRequest(HINTERNET h,LPCWSTR a,LPCWSTR b,LPCWSTR c,LPCWSTR d,LPCWSTR* e,DWORD f){if(!dispatchHttpOwned(h))return ::WinHttpOpenRequest(h,a,b,c,d,e,f);if(documentProbe&&wcscmp(b,L"/json/list")==0)dispatchRead=0;if(documentPopupMapping&&wcscmp(b,L"/json/list")!=0){auto r=dispatchNewHttp(0x100+documentPopupNext++);std::string fixturePath;for(const wchar_t* ch=b;*ch;++ch)fixturePath.push_back(static_cast<char>(*ch));documentPopupRequests[r]=std::move(fixturePath);documentPopupActive.insert(r);return r;}return dispatchNewHttp(wcscmp(b,L"/json/list")==0?3:4);}
 static BOOL WINAPI observedHttpOption(HINTERNET h,DWORD a,LPVOID b,DWORD c){return dispatchHttpOwned(h)?TRUE : ::WinHttpSetOption(h,a,b,c);}
@@ -734,6 +739,187 @@ static void mainSharedIdentityFixture(bool nativeOwnerOnly=false,const std::stri
  const auto witness=[&]{return Json{{"pid",processIdentityPid},{"created",std::to_string(processIdentityBirth)},{"root","P:\\YMCC-identity-fixture"}};};
  const auto invoke=[&](DWORD account,Json request){return steamLiveRequest(account,std::move(request),[&]{++admits;return true;});};
  const auto denied=[](const Json& r){return !r.value("ok",true)&&!r.value("mutated",true);};
+ if(nativeOwnerOnly&&startAt=="qam-browser-lock"){
+   Json rows=Json::array();bool all=true;
+   const Json heldPopupRequest={{"operation","menu.qam.observe"},{"menu","quick-access"},{"menuGamePopupActivation","fixture-popup-ticket"},
+       {"menuGame",{{"version",1},{"appid",4064044731u},{"gameid64","17454939209159671808"},{"account",42u},
+        {"gamePid",500u},{"gameCreated","123456789"},{"steamPid",processIdentityPid},{"steamCreated",std::to_string(processIdentityBirth)},
+        {"hostPid",700u},{"hostCreated","123456790"},{"browserId",9u},{"registeredAppid",4064044731u},{"registeredGameid64","17454939209159671808"}}}};
+   for(const std::string_view name:{"short-holder","still-busy","edge-revoked","sleep-inspection","popup-followup",
+       "held-popup-short-holder","held-popup-still-busy","held-popup-edge-revoked","held-popup-no-native-budget"}){
+     setup();g_exitRequested=false;dispatchUpgradeHook={};
+     std::promise<void> entered,release;
+     auto holding=entered.get_future(),released=release.get_future();
+     bool holderReleased=false;
+     const auto letGo=[&]{if(!holderReleased){holderReleased=true;release.set_value();}};
+     auto holder=std::async(std::launch::async,[&]{
+       unsigned phase=0;
+       return steamLiveRequest(0,{{"operation","sleep.session.inspect"},{"sleepSessionProcess",witness()}},{},[&]{
+         if(++phase!=3)return true;
+         entered.set_value();released.wait();return false;
+       });
+     });
+     const bool synchronized=holding.wait_for(std::chrono::seconds(2))==std::future_status::ready;
+     const auto sends=dispatchSends,opens=dispatchHttpOpen,closes=dispatchHttpClose;
+     unsigned checks=0;
+     const bool sleep=name=="sleep-inspection",popup=name=="popup-followup";
+     const bool heldPopup=name.starts_with("held-popup-");
+     const bool success=name=="short-holder"||name=="held-popup-short-holder";
+     const bool revoked=name=="edge-revoked"||name=="held-popup-edge-revoked";
+     auto request=sleep?Json{{"operation","sleep.session.inspect"},{"sleepSessionProcess",witness()}}:
+       popup?Json{{"operation","menu.qam.observe"},{"menu","quick-access"}}:
+       Json{{"operation","menu.inspect"},{"menu","quick-access"},{"menuGameRead",true}};
+     if(heldPopup)request=heldPopupRequest;
+     // Keep the existing transport's mutation accounting active for a held ticket.
+     const ymcc::steamcommand::RemoteScope remote([](auto,auto,auto,auto){return true;});
+     Json result;
+     if(synchronized)result=steamLiveRequest(sleep?0:42,request,[&]{++admits;return true;},[&]{
+       if(++checks==3&&(success||revoked)){
+         letGo();holder.wait();return !revoked;
+       }
+       return true;
+     },nullptr,heldPopup?(name=="held-popup-no-native-budget"?0u:25u):sleep||popup?0u:250u);
+     const auto reason=result.value("reason",std::string{});
+     const auto readSends=dispatchSends-sends;
+     const auto readOpens=dispatchHttpOpen-opens;
+     letGo();const auto holderReply=holder.get();
+     bool sameHeldRequest=!heldPopup||!success;
+     if(heldPopup&&success&&readSends==1){
+       const auto packet=Json::parse(dispatchLastMessage,nullptr,false);
+       sameHeldRequest=packet.is_object()&&packet.value("method",std::string{})=="Runtime.evaluate"&&
+         packet.contains("params")&&packet["params"].value("expression",std::string{}).ends_with("("+request.dump()+")");
+     }
+     const bool ok=synchronized&&denied(holderReply)&&
+       (success?result.value("ok",false)&&!result.value("mutated",true)&&readSends==1&&admits==1:
+        denied(result)&&reason==(revoked?"live-action-cancelled":"live-busy")&&readSends==0&&readOpens==0&&admits==0)&&
+       sameHeldRequest&&readOpens==dispatchHttpClose-closes&&processIdentityOpens==processIdentityCloses&&
+       (name!="held-popup-no-native-budget"||checks==2);
+     rows.push_back({{"name",name},{"ok",ok},{"reason",reason},{"evalSends",readSends},{"admissions",admits},{"httpOpened",readOpens},{"ownerChecks",checks}});
+     all=all&&ok;
+   }
+    for(const std::string_view name:{"transport-short-holder","transport-still-busy","transport-edge-revoked",
+        "transport-expired","transport-admission-expired","transport-sleep-inspection","transport-popup-followup","both-locks",
+        "transport-held-popup-short-holder","transport-held-popup-still-busy","transport-held-popup-edge-revoked",
+        "transport-held-popup-both-locks","transport-held-popup-no-native-budget"}){
+      setup();g_exitRequested=false;dispatchUpgradeHook={};
+      std::promise<void> entered,release;
+      auto holding=entered.get_future(),released=release.get_future();
+      auto holder=std::async(std::launch::async,[&]{
+        // Document reads own this lock without entering steamLiveRequest.
+        std::unique_lock lock(transportMutex);
+        const TransportHoldObservation facts(lock,TransportHolder::Documents);
+        entered.set_value();released.wait();
+      });
+      const bool synchronized=holding.wait_for(std::chrono::seconds(2))==std::future_status::ready;
+      bool holderReleased=false;
+      const auto letGo=[&]{if(!holderReleased){holderReleased=true;release.set_value();}holder.wait();};
+      const bool heldPopup=name.starts_with("transport-held-popup-");
+      const bool success=name=="transport-short-holder"||name=="transport-held-popup-short-holder",
+        revoked=name=="transport-edge-revoked"||name=="transport-held-popup-edge-revoked",
+        expired=name=="transport-expired",late=name=="transport-admission-expired",both=name=="both-locks"||name=="transport-held-popup-both-locks";
+      const bool sleep=name=="transport-sleep-inspection",popup=name=="transport-popup-followup";
+      const Json request=heldPopup?heldPopupRequest:sleep?Json{{"operation","sleep.session.inspect"},{"sleepSessionProcess",witness()}}:
+        popup?Json{{"operation","menu.qam.observe"},{"menu","quick-access"}}:
+        Json{{"operation","menu.inspect"},{"menu","quick-access"},{"menuGameRead",true}};
+      std::promise<void> mainEntered,mainRelease;
+      auto mainHolding=mainEntered.get_future(),mainReleased=mainRelease.get_future();
+      std::future<Json> mainHolder;
+      if(both)mainHolder=std::async(std::launch::async,[&]{
+        unsigned phase=0;
+        return steamLiveRequest(0,{{"operation","sleep.session.inspect"},{"sleepSessionProcess",witness()}},{},[&]{
+          if(++phase!=3)return true;
+          mainEntered.set_value();mainReleased.wait();return false;
+        });
+      });
+      const bool mainReady=!both||mainHolding.wait_for(std::chrono::seconds(2))==std::future_status::ready;
+      bool mainReleasedOnce=false;
+      const auto releaseMain=[&]{if(both&&!mainReleasedOnce){mainReleasedOnce=true;mainRelease.set_value();mainHolder.wait();}};
+      auto sends=dispatchSends,opens=dispatchHttpOpen,closes=dispatchHttpClose;
+      unsigned checks=0;Json result;
+      const auto dispatchRequest=[&]{
+      return steamLiveRequest(sleep?0:42,request,[&]{++admits;if(late)Sleep(300);return true;},[&]{
+        ++checks;
+        if(both&&checks==3)releaseMain();
+        // Ordinary main and source-owner checks precede the sixth call, made
+        // only when CDP tries to wait. Keep the original try_lock miss real.
+        if(checks==6&&!both&&(success||revoked||expired||late)){
+          if(expired)Sleep(300);
+          letGo();
+        }
+        return !revoked||checks<7;
+      },nullptr,heldPopup?(name=="transport-held-popup-no-native-budget"?0u:25u):sleep||popup?0u:250u);
+      };
+      if(synchronized&&mainReady){
+        if(heldPopup){const ymcc::steamcommand::RemoteScope remote([](auto,auto,auto,auto){return true;});result=dispatchRequest();}
+        else result=dispatchRequest();
+      }
+      releaseMain();letGo();holder.get();
+      const bool mainClean=!both||denied(mainHolder.get());
+      const auto reason=result.value("reason",std::string{});
+      const auto readSends=dispatchSends-sends,readOpens=dispatchHttpOpen-opens;
+      bool inspectOnly=false;
+      if(readSends){
+        const auto packet=Json::parse(dispatchLastMessage,nullptr,false);
+        if(packet.is_object()&&packet.value("method",std::string{})=="Runtime.evaluate"&&packet.contains("params"))
+          inspectOnly=packet["params"].value("expression",std::string{}).ends_with("("+request.dump()+")");
+      }
+      const bool ok=synchronized&&mainReady&&mainClean&&readSends==(success?1u:0u)&&
+        admits==(success||late?1u:0u)&&readOpens==dispatchHttpClose-closes&&processIdentityOpens==processIdentityCloses&&
+        (success?result.value("ok",false)&&!result.value("mutated",true)&&inspectOnly:
+          denied(result)&&reason==(revoked||expired||late?"live-action-cancelled":"live-busy")&&
+          (late?readOpens>0:readOpens==0)&&(!both||checks==7));
+      rows.push_back({{"name",name},{"ok",ok},{"reason",reason},{"evalSends",readSends},{"admissions",admits},
+        {"httpOpened",readOpens},{"ownerChecks",checks},{"inspectOnly",inspectOnly}});
+      all=all&&ok;
+    }
+   Json initialRows=Json::array();bool initialAll=true;
+   for(const std::string_view name:{"ready-hint","ready-no-hint","end-before-http","end-in-upgrade","end-before-reply-acceptance","unbounded-control"}){
+     setup();g_exitRequested=false;dispatchUpgradeHook={};
+     Json request={{"operation","menu.inspect"},{"menu","quick-access"},{"menuGameRead",true}};
+     if(name!="ready-no-hint")request["menuGamePublicationHint"]={{"appid",730u},{"gameid64","730"}};
+     const bool expBefore=name=="end-before-http",expUpgrade=name=="end-in-upgrade",expReply=name=="end-before-reply-acceptance";
+     const bool bounded=name!="unbounded-control", success=!expBefore&&!expUpgrade&&!expReply;
+     const auto sends=dispatchSends,opens=dispatchHttpOpen,closes=dispatchHttpClose;
+     unsigned slices=0;
+     dispatchFiniteHttpTimeouts=&slices;
+     if(expUpgrade)dispatchUpgradeHook=[]{Sleep(120);};
+     if(expReply)dispatchReplyHook=[]{Sleep(120);};
+     Json result;
+     {
+       const auto now=GetTickCount64();
+       const ymcc::steamlive::listenersource::Deadline scope(!bounded?0:expBefore?now:now+(success?800u:80u));
+       result=steamLiveRequest(42,request,[&]{++admits;return true;},[]{return true;});
+     }
+     dispatchFiniteHttpTimeouts=nullptr;dispatchUpgradeHook={};dispatchReplyHook={};
+     const auto evals=dispatchSends-sends,opened=dispatchHttpOpen-opens;
+     bool readOnly=false;
+     if(evals){
+       const auto packet=Json::parse(dispatchLastMessage,nullptr,false);
+       if(packet.is_object()&&packet.value("method",std::string{})=="Runtime.evaluate"&&packet.contains("params")){
+         const auto& params=packet["params"];
+         const auto timeout=params.value("timeout",0u);
+         readOnly=params.value("expression",std::string{}).ends_with("("+request.dump()+")")&&
+           (bounded?timeout>0&&timeout<=(expReply?80u:800u):timeout==14000u);
+       }
+     }
+     const auto reason=result.value("reason",std::string{});
+     const bool ok=(success?result.value("ok",false)&&!result.value("mutated",true):denied(result))&&
+       (success||reason==(expBefore?"live-action-cancelled":"live-ui-read-timeout"))&&
+       evals==(success||expReply?1u:0u)&&admits==evals&&(!evals||readOnly)&&
+       // Open, candidate connect, data and EOF reads, then upgrade connect.
+       (expBefore?opened==0&&slices==0:bounded?slices==5:!slices)&&
+       opened==dispatchHttpClose-closes&&processIdentityOpens==processIdentityCloses&&
+       !ymcc::steamlive::listenersource::operationEnd;
+     initialRows.push_back({{"name",name},{"ok",ok},{"resultOk",result.value("ok",false)},{"reason",result.value("reason",std::string{})},
+       {"evalSends",evals},{"admissions",admits},{"boundedHttpSlices",slices},{"httpOpened",opened},{"httpClosed",dispatchHttpClose-closes},{"exactRead",readOnly}});
+     initialAll=initialAll&&ok;
+   }
+   dispatchProbe=processIdentityProbe=admissionProbe=false;
+   std::cout<<"MAIN_QAM_BROWSER_LOCK_RESULT "<<Json{{"ok",all},{"cases",rows},{"realSteamOperations",0}}.dump()<<"\n";
+   std::cout<<"MAIN_QAM_INITIAL_READ_DEADLINE_RESULT "<<Json{{"ok",initialAll},{"cases",initialRows},{"realSteamOperations",0}}.dump()<<"\n";
+   expect(initialAll,"first held browser read must keep the original native deadline through CDP");
+   expect(all,"only a current locked game browser read may borrow a short main lock wait");return;
+ }
 #ifdef YMCC_SOCKET_OWNER_CONSTRUCTION_FIXTURE
  if(nativeOwnerOnly&&startAt=="socket-owner-construction"){
    Json rows=Json::array();bool all=true;
@@ -1041,6 +1227,85 @@ static void mainSharedIdentityFixture(bool nativeOwnerOnly=false,const std::stri
        }
        names.push_back(item.name);
      }
+     const Json browserRead={{"operation","menu.inspect"},{"menu","quick-access"},{"menuGameRead",true}};
+     for(const auto& [name,flag,budget,shortRead]:std::initializer_list<std::tuple<const char*,Json,DWORD,bool>>{
+       {"browser-read/short",true,700,true},{"browser-read/original",true,0,false},
+       {"browser-read/non-boolean","true",250,false},{"browser-read/missing",nullptr,250,false}}){
+       prepare();dispatchReplyValue=healthy.dump();
+       Json request=browserRead;
+       if(flag.is_null())request.erase("menuGameRead");else request["menuGameRead"]=flag;
+       const auto prior=dispatchSends;
+       const auto receipt=steamLiveRequest(0,request,[&]{++admits;return true;},[]{return true;},nullptr,budget);
+       expect(receipt==healthy&&dispatchSends==prior+1&&admits==1,"browser read returns one original read-only receipt");
+       const auto params=Json::parse(dispatchLastMessage).at("params");
+       const auto timeout=params.at("timeout").get<unsigned>();
+       expect(shortRead?timeout>0&&timeout<=250:timeout==14000,"only the bounded native browser read uses a short CDP budget");
+       expect(params.at("expression").get_ref<const std::string&>().ends_with("("+request.dump()+")"),"browser budget never enters the expression");
+       names.push_back(name);
+     }
+     {
+       prepare();
+       std::promise<void> locked,release;auto ready=locked.get_future();auto done=release.get_future();
+       std::jthread owner([&]{std::lock_guard guard(transportMutex);locked.set_value();done.wait_for(std::chrono::milliseconds(1000));});
+       ready.wait();const auto prior=dispatchSends;
+       const auto receipt=steamLiveRequest(0,browserRead,[&]{++admits;return true;},[]{return true;},nullptr,250);
+       release.set_value();owner.join();
+       expect(receipt==Json{{"ok",false},{"mutated",false},{"reason","live-busy"}}&&dispatchSends==prior&&admits==0,
+           "bounded browser read never queues or sends when the original transport is busy");
+       names.push_back("browser-read/transport-busy");
+     }
+     const Json qamButton={{"operation","menu.button"},{"menu","quick-access"},{"qamRoute","game"},{"menuGame",Json::object()}};
+     const Json qamInspect={{"operation","menu.inspect"},{"menu","quick-access"},{"menuGameRead",true},
+         {"menuGamePublicationHint",{{"appid",730},{"gameid64","730"}}}};
+     const Json unscopedRead={{"operation","settings.get"}};
+     const auto contention=[&](const char* name,const Json& request,bool revoke,bool returnWhileHeld){
+       prepare();dispatchReplyValue=healthy.dump();
+       std::atomic<bool> ownerCurrent{true};
+       unsigned checksBeforeQueue=0,secondAdmissions=0;
+       std::promise<void> aboutToQueue;
+       auto entered=aboutToQueue.get_future();
+       std::future<Json> queued;
+       bool reached=false,returnedWhileHeld=false;
+       const auto holderThread=std::this_thread::get_id();
+       const auto beforeSends=dispatchSends;
+       dispatchUpgradeHook=[&]{
+         if(std::this_thread::get_id()!=holderThread)return;
+         queued=std::async(std::launch::async,[&]{
+           return steamLiveRequest(42,request,[&]{++secondAdmissions;return true;},[&]{
+             if(++checksBeforeQueue==2)aboutToQueue.set_value();
+             return ownerCurrent.load();
+           });
+         });
+         reached=entered.wait_for(std::chrono::milliseconds(1000))==std::future_status::ready;
+         if(revoke)ownerCurrent.store(false);
+         returnedWhileHeld=queued.wait_for(std::chrono::milliseconds(225))==std::future_status::ready;
+         // The holder has finished discovery. Reset the fake response stream
+         // for the next request while it is still excluded by the main lock.
+         dispatchRead=0;
+       };
+       const auto held=invoke(42,unscopedRead);
+       const auto next=queued.valid()?queued.get():Json();
+       dispatchUpgradeHook={};
+       std::cout<<"MAIN_MENU_QUEUE_CASE "<<Json{{"case",name},{"queued",reached},{"revoked",revoke},
+         {"returnedWhileHeld",returnedWhileHeld},{"expectedReturnWhileHeld",returnWhileHeld},
+         {"receipt",next},{"sends",dispatchSends-beforeSends},{"secondAdmissions",secondAdmissions}}.dump()<<"\n";
+       expect(held==healthy&&reached,"original main holder and contending request both reach the fixture checkpoints");
+       expect(returnedWhileHeld==returnWhileHeld,"only revoked origin-scoped game QAM returns while main transport remains held");
+       if(revoke)expect(next.is_object()&&next.value("reason",std::string{})=="live-action-cancelled"&&
+           next.value("requestDispatched",true)==false&&dispatchSends==beforeSends+1&&secondAdmissions==0,
+           "revoked queued request never sends or spends original admission");
+       else expect(next==healthy&&dispatchSends==beforeSends+2&&secondAdmissions==1,
+           "current original game gesture sends exactly once after the same lock becomes available");
+       names.push_back(name);
+     };
+     contention("queue/locked-inspection-revoked",qamInspect,true,true);
+     contention("queue/locked-game-button-revoked",qamButton,true,true);
+     contention("queue/locked-game-button-current",qamButton,false,false);
+     contention("queue/ordinary-read-unchanged",unscopedRead,true,false);
+     contention("queue/locked-inspection-without-tracker-revoked",browserRead,true,true);
+     contention("queue/locked-inspection-without-tracker-current",browserRead,false,false);
+     auto nonGameInspect=browserRead;nonGameInspect["menu"]="main";
+     contention("queue/non-game-browser-read-unchanged",nonGameInspect,true,false);
      prepare();dispatchProbe=processIdentityProbe=false;admissionProbe=false;
      std::cout<<"MAIN_MENU_MUTATION_FIELDS_SELECTED_RESULT "<<Json{{"ok",true},{"selection","menu-mutation-fields"},{"cases",names},{"caseCount",names.size()},
        {"checks",listenerChecks-checksBefore},{"originalDefaultGroupExecuted",false},{"originalMutationPolicyExecuted",false},{"realSteamOperations",0},{"realRecoveryOperations",0}}.dump()<<"\n";return;
@@ -1782,6 +2047,7 @@ int main(int argc,char** argv) {try {
 #endif
    if(selected=="command-busy-return"){mainSharedIdentityFixture(true,selected);return 0;}
    if(selected=="message-assembly"){mainSharedIdentityFixture(true,selected);return 0;}
+   if(selected=="qam-browser-lock"){mainSharedIdentityFixture(true,selected);return 0;}
    if(selected=="source-drain"||selected=="source-drain-bound"||selected=="source-drain-repair"||selected=="source-drain-write"||selected=="source-drain-missing"){mainSharedIdentityFixture(true,selected);return 0;}
 #ifdef YMCC_UI_RECEIPT_FIXTURE
    if(selected=="source-drain-ui"){mainSharedIdentityFixture(true,selected);return 0;}

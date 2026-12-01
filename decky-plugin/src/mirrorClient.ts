@@ -47,7 +47,18 @@ type SnapshotRequestSource = 'socket-open' | 'socket-open-probe' | 'demand-start
 // Fixed local teardown provenance only. No message, URL, credential or identity.
 export type DisconnectSource = 'unknown' | 'bootstrap-revoked' | 'bootstrap-changed' | 'demand-ended' | 'plugin-disposed' | 'plugin-pagehide' | 'plugin-initialization-failed' |
   'socket-closing' | 'socket-closed' | 'socket-error' | 'connect-deadline' | 'snapshot-deadline' | 'wallpaper-deadline' | 'message-invalid' | 'send-failed' | 'run-changed';
-export interface DisconnectFacts { source:DisconnectSource; readyStateKnown:boolean;readyState:number;connected:boolean;operationPending:boolean;probePending:boolean;snapshotPending:boolean; }
+type WallpaperDeadlineFacts = {firstContextSeq:number;contextSeq:number};
+type BootstrapChange = 'binding-unavailable'|'binding-invalid'|'run-id-changed'|'endpoint-changed'|'credential-changed'|'protocol-changed';
+export interface DisconnectFacts { source:DisconnectSource; readyStateKnown:boolean;readyState:number;connected:boolean;operationPending:boolean;probePending:boolean;snapshotPending:boolean;wallpaperDeadline?:WallpaperDeadlineFacts;bootstrapChange?:BootstrapChange; }
+type DisconnectDetail = Pick<DisconnectFacts,'wallpaperDeadline'|'bootstrapChange'>;
+function describeBootstrapChange(previous:Bootstrap,current:Bootstrap|undefined):BootstrapChange {
+  if(current==null)return 'binding-unavailable';
+  if(!validBootstrap(current))return 'binding-invalid';
+  if(current.runId!==previous.runId)return 'run-id-changed';
+  if(current.endpoint!==previous.endpoint)return 'endpoint-changed';
+  if(current.token!==previous.token)return 'credential-changed';
+  return 'protocol-changed'; // Called only for an actual replacement of a live binding.
+}
 type TdpOutcome = 'write-ack'|'saved-unconfirmed'|'owner-unconfirmed'|'unknown-receipt'|'reply-timeout'|'transport-ended';
 type NativeSnapshotFacts = {generation:number;ready:boolean;connectedAgeMs:number|null};
 interface TdpActionFacts { generation:number;elapsedMs:number|null;outcome:TdpOutcome;connectedAgeAtSendMs:number|null; }
@@ -155,7 +166,9 @@ export class MirrorClient {
   private bootstrapWaiters = new Map<object,{active:boolean;queued:boolean;notify:()=>void;stop:()=>void}>();
   private connectDeadline: {timer:ReturnType<typeof setTimeout>} | null = null;
   private snapshotDeadline: {timer:ReturnType<typeof setTimeout>} | null = null;
-  private wallpaperDeadline: null | {socket:WebSocket;runId:string;seq:number;appId?:string;timer:ReturnType<typeof setTimeout>} = null;
+  private wallpaperDeadline: null | {socket:WebSocket;runId:string;seq:number;appId?:string;timer:ReturnType<typeof setTimeout>;probeAtSend?:string;proven:boolean;retried:boolean} = null;
+  private wallpaperRetry: ((seq:number)=>void)|null=null;
+  private retryingWallpaper=false;
   private pending: null | { id: string; timer: ReturnType<typeof setTimeout>; resolve: (value: unknown) => void; reject: (error: Error) => void; performanceGeneration?:number; tdp?:PendingTdp } = null;
   private probe: null | {id:string;started:number;awaitingNative?:boolean;timer:ReturnType<typeof setTimeout>;resolve:(value:ConnectionTestResult)=>void;reject:(error:Error)=>void} = null;
   private operationError: null | { notice:string;runId:string;generation:number;identity:string } = null;
@@ -271,6 +284,7 @@ export class MirrorClient {
     if (connected !== this.state.connected) for (const listener of this.connectionListeners) { try { listener(this.connectionState()); } catch {} }
   }
   subscribeExtra(listener:(message:unknown)=>void){this.extraListeners.add(listener);return()=>{this.extraListeners.delete(listener);};}
+  subscribeWallpaperRetry(listener:(seq:number)=>void){this.wallpaperRetry=listener;return()=>{if(this.wallpaperRetry===listener)this.wallpaperRetry=null;};}
   // Observation-only, one-shot local-binding demand. A feature must still
   // check its own protocol/OFF state and explicitly acquire passive demand.
   // All waiters share the connection owner's existing capped retry timer.
@@ -340,21 +354,32 @@ export class MirrorClient {
     if(prior?.socket===socket&&prior.runId===runId){
       // Keep the original unanswered budget even as focus/events supersede the
       // selection. Only the latest sent sequence may acknowledge this request.
-      if(seq>=prior.seq){prior.seq=seq;prior.appId=appId;}
+      if(seq>prior.seq){prior.seq=seq;prior.appId=appId;prior.probeAtSend=this.probe?.id;prior.proven=false;}
       return;
     }
     this.clearWallpaperDeadline();
-    const epoch=this.epoch,pending={socket,runId,seq,appId,timer:null as unknown as ReturnType<typeof setTimeout>};
+    const epoch=this.epoch,pending={socket,runId,seq,appId,timer:null as unknown as ReturnType<typeof setTimeout>,
+      probeAtSend:this.probe?.id,proven:false,retried:this.retryingWallpaper};
     this.wallpaperDeadline=pending;
     pending.timer=this.deps.schedule(()=>{
       if(this.wallpaperDeadline!==pending||this.epoch!==epoch||this.socket!==socket||!this.passiveConsumers.has('wallpaper'))return;
       this.wallpaperDeadline=null;
-      this.disconnect('壁纸状态响应超时；正在重新连接，不重放未确认操作',undefined,undefined,'wallpaper-deadline');
+      // Only a correlated native probe issued after this selection proves a
+      // wallpaper-only outage. Renew one read, never a setting or old payload.
+      if(pending.proven&&!pending.retried&&!this.probe&&!this.snapshotDeadline&&this.wallpaperRetry){
+        this.retryingWallpaper=true;
+        try{this.wallpaperRetry(pending.seq);}catch{}finally{this.retryingWallpaper=false;}
+        if(this.epoch!==epoch||this.socket!==socket||!this.passiveConsumers.has('wallpaper'))return;
+        if(this.wallpaperDeadline)return;
+      }
+      this.disconnect('壁纸状态响应超时；正在重新连接，不重放未确认操作',undefined,undefined,'wallpaper-deadline',
+        {wallpaperDeadline:{firstContextSeq:seq,contextSeq:pending.seq}});
       this.recoverConnection();
     },10000);
   }
-  sendWallpaper(command:'wallpaper.context'|'wallpaper.status'|'wallpaper.neighbors',data:Record<string,unknown>):boolean {
-    if(!this.passiveConsumers.has('wallpaper')||!this.state.connected||!this.socket||this.binding?.wallpaperProtocol!==1)return false;
+  sendWallpaper(command:'wallpaper.context'|'wallpaper.status'|'wallpaper.neighbors',data:Record<string,unknown>,hostReplaced=false):boolean {
+    const withdrawnReady=hostReplaced&&command==='wallpaper.context'&&data.visible===false&&data.requestReady===true;
+    if((!withdrawnReady&&!this.passiveConsumers.has('wallpaper'))||!this.state.connected||!this.socket||this.binding?.wallpaperProtocol!==1)return false;
     if(command==='wallpaper.neighbors'&&this.binding?.wallpaperPrefetchProtocol!==1)return false;
     const runId=this.binding.runId,seq=data.contextSeq,visible=data.visible,appId=typeof data.appId==='string'?data.appId:undefined;
     // The wallpaper host discards invalid selections without a reply. They
@@ -439,7 +464,12 @@ export class MirrorClient {
     const same = !!current && !!this.binding && current.endpoint === this.binding.endpoint &&
       current.runId === this.binding.runId && current.token === this.binding.token && current.hudProtocol === this.binding.hudProtocol && current.wallpaperProtocol===this.binding.wallpaperProtocol && current.updaterProtocol===this.binding.updaterProtocol;
     if (same && (this.socket || this.retry !== null && !this.waitingForBootstrap)) return;
-    this.disconnect('YMCC 会话连接已更新，正在重新读取状态',undefined,undefined,'bootstrap-changed');
+    let detail:DisconnectDetail|undefined;
+    try{
+      if(this.socket&&this.binding&&typeof this.deps.transportDisconnected==='function'&&this.disconnectFacts.size<16)
+        detail={bootstrapChange:describeBootstrapChange(this.binding,current)};
+    }catch{} // Optional attribution cannot prevent teardown.
+    this.disconnect('YMCC 会话连接已更新，正在重新读取状态',undefined,undefined,'bootstrap-changed',detail);
     this.attempt = 0; this.connect();
   }
   private rejectPending(reason: string) {
@@ -474,29 +504,31 @@ export class MirrorClient {
       report({generation:snapshot.generation,ready:snapshot.ready,connectedAgeMs:age!==null&&Number.isFinite(age)&&age>=0?Math.min(3600000,Math.round(age)):null});
     }catch{} // Diagnostics cannot affect the receipt or recovery.
   }
-  private captureDisconnect(source:DisconnectSource,socket:WebSocket|null):DisconnectFacts|null {
+  private captureDisconnect(source:DisconnectSource,socket:WebSocket|null,bootstrapChange?:BootstrapChange):DisconnectFacts|null {
     try{
       if(!socket||typeof this.deps.transportDisconnected!=='function'||this.disconnectFacts.size>=16)return null;
       let raw:unknown;try{raw=socket.readyState;}catch{}
       const known=Number.isInteger(raw)&&typeof raw==='number'&&raw>=0&&raw<=3;
       return {source,readyStateKnown:known,readyState:known?raw as number:0,connected:this.state.connected,
-        operationPending:this.pending!==null,probePending:this.probe!==null,snapshotPending:this.snapshotDeadline!==null};
+        operationPending:this.pending!==null,probePending:this.probe!==null,snapshotPending:this.snapshotDeadline!==null,
+        ...(bootstrapChange?{bootstrapChange}:{})};
     }catch{return null;}
   }
-  private noteDisconnect(facts:DisconnectFacts|null):void {
+  private noteDisconnect(facts:DisconnectFacts|null,wallpaperDeadline?:WallpaperDeadlineFacts):void {
     if(!facts)return;
     try{
+      // Changing selection counters must not consume more diagnostic slots.
       const signature=JSON.stringify(facts);
       if(this.disconnectFacts.has(signature)||this.disconnectFacts.size>=16)return;
-      this.disconnectFacts.add(signature);this.deps.transportDisconnected?.(facts);
+      this.disconnectFacts.add(signature);this.deps.transportDisconnected?.(wallpaperDeadline?{...facts,wallpaperDeadline}:facts);
     }catch{} // Logging cannot interrupt teardown or its existing reconnect.
   }
-  private disconnect(reason: string, pendingReason = '连接已结束，操作结果需重新确认', closeCause?:'snapshot-timeout', source:DisconnectSource='unknown') {
+  private disconnect(reason: string, pendingReason = '连接已结束，操作结果需重新确认', closeCause?:'snapshot-timeout', source:DisconnectSource='unknown',detail?:DisconnectDetail) {
     // Retire the complete old transport before notifying render subscribers.
     // They may synchronously reconnect and submit a NEW explicit intent. Only
     // captured promises/socket belong to this teardown; never clear new work.
     const probe=this.probe,pending=this.pending,old=this.socket,opening=this.openingProbe;
-    const diagnostic=this.captureDisconnect(source,old);
+    const diagnostic=this.captureDisconnect(source,old,detail?.bootstrapChange);
     this.probe=null;this.pending=null;this.socket=null;
     // Return the retired probe's visibility before subscribers can reconnect.
     // Its later finally cannot pause a replacement or clear a real page owner.
@@ -517,7 +549,7 @@ export class MirrorClient {
     if(pending)pending.reject(new Error(pendingReason));
     if(probe)probe.reject(new Error(reason));
     if(pending?.tdp)this.noteTdp(pending.tdp,'transport-ended');
-    this.noteDisconnect(diagnostic);
+    this.noteDisconnect(diagnostic,detail?.wallpaperDeadline);
   }
   private clearRetry():void {
     const timer=this.retry;this.retry=null;this.retryLease=null;
@@ -771,7 +803,11 @@ export class MirrorClient {
           // confirmation can still reach us, even when those settings are ready.
           const provenance=snap.provenance?.kind;
           if(provenance==='unconfirmed'||(!snap.ready&&provenance!=='ymcc-native'))probe.awaitingNative=true;
-          else this.finishProbe(snap);
+          else {
+            const wallpaper=this.wallpaperDeadline;
+            if(wallpaper?.socket===socket&&message.probeId===probe.id&&probe.id!==wallpaper.probeAtSend&&snap.ready&&provenance==='ymcc-native')wallpaper.proven=true;
+            this.finishProbe(snap);
+          }
         }
         // A live opening notifies in finally. Outside it, only a new or
         // recovered proof wakes the existing native observer, not a late push.
@@ -785,7 +821,16 @@ export class MirrorClient {
           if(this.snapshotWanted())this.requestSnapshot(socket,boot.runId,'hud-peer-ready');else this.pauseSnapshotDemand('hud-peer-ready');
         }
         for(const listener of this.extraListeners){try{listener(message);}catch{}}
-      } else if((message.type==='wallpaper-context-accepted'||message.type==='wallpaper'||message.type==='wallpaper-ready')&&this.passiveConsumers.has('wallpaper')&&boot.wallpaperProtocol===1){
+      } else if(message.type==='wallpaper-foreground-hint'&&boot.wallpaperProtocol===1){
+        // An existing authenticated connection can prompt a local recheck even
+        // while wallpaper has no demand. This is not Ready or a context ACK.
+        for(const listener of this.extraListeners){try{listener(message);}catch{}}
+      } else if((message.type==='wallpaper-context-accepted'||message.type==='wallpaper'||message.type==='wallpaper-ready')&&boot.wallpaperProtocol===1){
+        // A dormant page may see revocation or an unscoped host announcement.
+        // The latter is only an owner signal; the page must not apply Ready yet.
+        if(!this.passiveConsumers.has('wallpaper')&&!(message.type==='wallpaper-ready'&&message.foreground!==true&&
+           Number.isSafeInteger(message.stateRevision)&&message.stateRevision>0&&
+           (message.enabled===false||message.enabled===true&&message.contextSeq===undefined&&typeof message.stateOwner==='string'&&message.stateOwner.length>0)))return;
         const pending=this.wallpaperDeadline;
         if(message.type==='wallpaper-context-accepted'){
           // A transport receipt is neither a readiness update nor a frame.

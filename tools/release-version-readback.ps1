@@ -17,6 +17,29 @@ function Assert-YmccExportSourceVersion([string]$ProjectRoot, [string]$ExpectedV
   return $version
 }
 
+function Assert-YmccQuickExportFloor([string]$ProjectRoot, [string]$SourceVersion) {
+  $project = [IO.Path]::GetFullPath($ProjectRoot).TrimEnd('\', '/')
+  $base = [IO.DirectoryInfo]::new($project)
+  while ($base) {
+    $main = Join-Path $base.FullName 'Mainline/YeManCC-source/YeManCC'
+    $exports = Join-Path $base.FullName 'Build/Exports'
+    $handoff = Join-Path $exports 'CURRENT-QUICK-EXPORT-BASELINE.json'
+    if ((Test-Path -LiteralPath $handoff -PathType Leaf) -and
+        ($project.Equals($main, [StringComparison]::OrdinalIgnoreCase) -or
+         $project.StartsWith($exports + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase))) {
+      $release = Get-Content -LiteralPath $handoff -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+      if ($release.schemaVersion -ne 1 -or $release.version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+        throw "QUICK_EXPORT_BASELINE_INVALID: $handoff"
+      }
+      if ([version]$SourceVersion -lt [version]$release.version) {
+        throw "QUICK_EXPORT_VERSION_ROLLBACK: snapshot $SourceVersion is older than published $($release.version). Recapture the mainline; do not reuse the old export context."
+      }
+      return
+    }
+    $base = $base.Parent
+  }
+}
+
 function Assert-YmccExportPackageVersion([string]$WorkspaceRoot, [string]$ExpectedVersion) {
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $zipPath = Join-Path $WorkspaceRoot 'Release/Packages/YeManCC.zip'

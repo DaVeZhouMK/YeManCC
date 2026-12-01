@@ -1,4 +1,6 @@
 import { http } from './api';
+import { observeFanFault } from '../bug-report/client';
+import { BUG_REPORTING_AVAILABLE } from '../bug-report/availability';
 import { fanDiagnosticLogLazy, fanDiagnosticLoggingEnabled, fanDiagnosticStateKey, getFanDiagnosticLoggingEpoch, getFanDiagnosticPowerGeneration } from './fanDiagnostics';
 
 /** Main-program boundary for the imported Fan API. Disabled by default. */
@@ -462,6 +464,7 @@ export class HttpFanApiAdapter implements FanApiAdapter {
     const bodyText = body === undefined ? undefined : JSON.stringify(body);
     let responseReceived = false;
     let responseStatus: number | undefined;
+    let faultModel: string | null | undefined;
     let diagnosticRequestId: string | undefined;
     const telemetry = diagnosticSource === 'page-telemetry' && path === '/api/state' && method === 'GET';
     const headers = this.requestHeaders;
@@ -573,6 +576,10 @@ export class HttpFanApiAdapter implements FanApiAdapter {
         // Preserve a Host error code for lifecycle safety policy. The UI still
         // translates it for users, while the lifecycle can distinguish a known
         // external-controller conflict from a retryable transport failure.
+        if (BUG_REPORTING_AVAILABLE && typeof code === 'string') {
+          const state = fanResponseState(path, parsed);
+          if (validFanResponseState(state)) faultModel = state.sourceModelClass;
+        }
         const message = (typeof hostError?.message === 'string' ? hostError.message : undefined) || `Fan API 请求失败 (${response.status})`;
         throw new FanApiError(code ? `${code}: ${message}` : message, response.status, code, path);
       }
@@ -595,6 +602,7 @@ export class HttpFanApiAdapter implements FanApiAdapter {
           error: error instanceof Error ? error.message : String(error),
         }));
       }
+      if (BUG_REPORTING_AVAILABLE && error instanceof FanApiError && headers === this.requestHeaders) observeFanFault(error.errorCode, faultModel);
       // Transport failure is not a refusal: the Host may have committed the POST.
       // Reconcile native send/header errors without replaying an uncertain mutation.
       if (!responseReceived && method === 'POST' && error instanceof Error && !(error instanceof FanApiError)

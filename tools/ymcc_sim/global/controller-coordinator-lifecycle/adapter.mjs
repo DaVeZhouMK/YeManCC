@@ -4,8 +4,12 @@ import {resolveR3ManifestPin} from '../controller-coordinator-pipe/r3-source-equ
 import {currentPreparedProfileActive} from '../controller-coordinator-pipe/r3-current-prepared.mjs';
 import {currentLifecyclePreparedSources,currentLifecyclePreparedArtifacts,currentLifecyclePreparedRegistration} from '../controller-coordinator-pipe/r3-current-run.mjs';
 import {current29LifecycleRegistration} from '../controller-coordinator-pipe/r3-terminal22-qualified-observe.mjs';
+import {frozen29LifecycleRegistration} from './frozen29.mjs';
 export const MODULE='tools/ymcc_sim/global/controller-coordinator-lifecycle',REPO=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../../..'),WORKSPACE=path.resolve(REPO,'../../..');
 export const CURRENT29_LIFECYCLE_DECLARATION_ENV='YMCC_SIM_CURRENT29_LIFECYCLE_PREPARATIONS';
+export const FROZEN29_LIFECYCLE_DECLARATION_ENV='YMCC_SIM_FROZEN29_LIFECYCLE_PREPARATIONS';
+export const FROZEN29_LIFECYCLE_DECLARATION_SHA_ENV='YMCC_SIM_FROZEN29_LIFECYCLE_DECLARATION_SHA256';
+export const FROZEN29_LIFECYCLE_MANIFEST_SHA_ENV='YMCC_SIM_FROZEN29_LIFECYCLE_MANIFEST_SHA256';
 const current29EntryInputs=[MODULE+'/adapter.mjs',MODULE+'/run.mjs','native/main.cpp',
  'tools/ymcc_sim/global/controller-coordinator-pipe/r3-terminal22-qualified-observe.mjs',
  'tools/ymcc_sim/global/controller-coordinator-pipe/r3-terminal29-lifecycle-batch-input.mjs',
@@ -16,6 +20,11 @@ const current29EntryInputs=[MODULE+'/adapter.mjs',MODULE+'/run.mjs','native/main
  'tools/ymcc_sim/global/source-snapshot.mjs','tools/ymcc_sim/global/runner.mjs'];
 export function configuredCurrent29Lifecycle(){
  const file=process.env[CURRENT29_LIFECYCLE_DECLARATION_ENV];
+ const frozen=[FROZEN29_LIFECYCLE_DECLARATION_ENV,FROZEN29_LIFECYCLE_DECLARATION_SHA_ENV,FROZEN29_LIFECYCLE_MANIFEST_SHA_ENV].map(key=>process.env[key]);
+ if(frozen.some(value=>value!==undefined)){
+  if(file!==undefined||frozen.some(value=>!value))throw Error('EXPLICIT_FROZEN_LIFECYCLE_REQUIRES_ALL_THREE_PINS_WITHOUT_CURRENT');
+  return frozen29LifecycleRegistration(REPO,...frozen);
+ }
  return file===undefined?null:current29LifecycleRegistration(REPO,file);
 }
 export function contracts(){const pin=JSON.parse(fs.readFileSync(path.join(REPO,MODULE,'precompiled-fixtures.json')));if(!Array.isArray(pin.fixtures)||pin.fixtures.length!==5)throw Error('R3_FIVE_NATIVE_LIFECYCLE_POLARITIES_REQUIRED');return pin.fixtures.map(p=>{if(path.isAbsolute(p.manifest)||p.manifest.split(/[\\/]/).includes('..'))throw Error('MANIFEST_PATH');const manifest=resolveR3ManifestPin(p),value=JSON.parse(fs.readFileSync(manifest));assertR3Native(value);return{pin:p,manifest,value};});}
@@ -23,8 +32,9 @@ export function sources(){if(currentPreparedProfileActive(REPO))return currentLi
 export function artifacts(){if(currentPreparedProfileActive(REPO))return currentLifecyclePreparedArtifacts(REPO);const c=contracts();return [...new Set([process.execPath,...c.flatMap(x=>[x.manifest,...x.value.generated.map(r=>r.path)]),...c[0].value.sources.map(x=>x.snapshot)])];}
 export function getControllerCoordinatorLifecycleAdapters({readSources=sources,readArtifacts=artifacts}={}){let registration;try{
  const explicit=readSources===sources&&readArtifacts===artifacts?configuredCurrent29Lifecycle():null;
- if(explicit)registration={evidenceInputs:current29EntryInputs,artifactInputs:explicit.artifactInputs,
-  args:['--evidence-dir','{outDir}/coordinator','--current29-preparations',explicit.input.path,'--declaration-sha256',explicit.input.sha256]};
+ if(explicit)registration={evidenceInputs:explicit.manifestSha?[...current29EntryInputs.filter(input=>input!=='native/main.cpp'),MODULE+'/frozen29.mjs']:current29EntryInputs,artifactInputs:explicit.artifactInputs,
+  args:['--evidence-dir','{outDir}/coordinator',explicit.manifestSha?'--frozen29-preparations':'--current29-preparations',explicit.input.path,'--declaration-sha256',explicit.input.sha256,
+   ...(explicit.manifestSha?['--manifest-sha256',explicit.manifestSha]:[])]};
  else registration=readSources===sources&&readArtifacts===artifacts&&currentPreparedProfileActive(REPO)
   ?currentLifecyclePreparedRegistration(REPO)
   :{evidenceInputs:readSources(),artifactInputs:readArtifacts()};

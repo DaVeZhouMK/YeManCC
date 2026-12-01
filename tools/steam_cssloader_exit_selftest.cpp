@@ -96,8 +96,11 @@ int wmain(int argc,wchar_t**argv){try{
   g_exitRequested=true;check(!productionExitInvalidation(f.session)&&f.invalidations==0,"exit fence rejects invalidation after shutdown admission closes");g_exitRequested=false;
   g_aiFanMockSession.isolated=true;check(!productionExitRefresh(f.session)&&f.refreshes==0,"isolation rejects actual recovery refresh before shared IO");g_aiFanMockSession.isolated=false;
   const auto first=f.active.load();f.stop();check(until([&]{return f.runtime.snapshot().phase=="recovering";}),"abnormal process HANDLE exit schedules bounded recovery");check(!f.confirmed&&f.invalidations==1,"exact production callback revokes the old confirmation");
+  const auto exit=f.runtime.snapshot().backendExit;
+  check(exit.observed&&exit.codeKnown&&exit.pid==GetProcessId(first)&&exit.birth&&exit.code==0xc0000005UL,"crash receipt preserves exact exited process and its status before the handle closes");
   for(unsigned n=0;n<50000;++n)f.runtime.observeMode(f.session,{steamcss::UiMode::BigPicture,"same-document:1"});Sleep(35);check(f.starts==0&&f.reads==1,"50000 mode hints do not shorten the exit delay or search again");
   f.recover(1);check(!live(first)&&live(f.active)&&f.children.size()==2,"replacement starts only after previous owned process is actually gone");
+  check(!f.runtime.snapshot().backendExit.observed,"later ready state does not repeat an old exit receipt");
   f.stop();f.recover(2);f.stop();check(until([&]{return f.runtime.snapshot().reason=="loader-crash-budget-exhausted";}),"third abnormal exit stops at the hard crash cap");
   for(unsigned n=0;n<1000;++n)f.runtime.observeMode(f.session,{steamcss::UiMode::BigPicture,"same-document:2"});check(f.runtime.requestResumeRecovery(f.session,1),"a real Ready event can be consumed without resetting exhausted budget");Sleep(300);check(f.starts==2&&f.refreshes==2&&f.runtime.snapshot().automaticRecoveries==2,"mode and Ready events cannot bypass crash exhaustion");const auto before=cpu();const auto r=f.reads.load();Sleep(200);idleCpu=(cpu()-before)/10000.0;check(f.reads==r,"exhausted backend waits without repeated process discovery");crashStarts=f.starts;
   f.runtime.requestManualRecovery();f.fresh();check(until([&]{return f.runtime.snapshot().phase=="ready"&&f.starts==3;}),"an explicit manual action can recover after the automatic cap");
@@ -107,6 +110,8 @@ int wmain(int argc,wchar_t**argv){try{
  }
  {
   Scene f(root,L"unknown");f.start(true);SetEvent(f.eventBackend.value);check(until([&]{return f.runtime.snapshot().reason=="loader-exit-not-abnormal";}),"nonprocess wait handle gives unknown exit rather than a crash grant");Sleep(250);check(f.starts==0&&f.refreshes==0,"unknown exit never starts a missing backend");
+  const auto exit=f.runtime.snapshot().backendExit;
+  check(exit.observed&&!exit.codeKnown&&!exit.pid&&!exit.birth,"unqueryable wait handle emits an unknown exit without misattributing it");
  }
  {
   Scene f(root,L"off");f.start();f.stop();check(until([&]{return f.runtime.snapshot().phase=="recovering";}),"OFF test owns a pending crash window");std::filesystem::remove(f.link);check(until([&]{return f.runtime.snapshot().phase=="disabled";}),"link OFF cancels pending recovery through directory event");Sleep(250);check(f.starts==0&&f.refreshes==0,"OFF cancels delayed CSS work with no new process");

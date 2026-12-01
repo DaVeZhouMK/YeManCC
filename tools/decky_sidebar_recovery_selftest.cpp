@@ -760,13 +760,13 @@ static void rebuildModePreflightCases(){
    case 11:waitReturns=false;break;
    }
    unsigned waits=0;std::vector<DWORD> limits;
-   const auto result=readModeBeforeRebuild([&](DWORD limit){
+   const auto result=readCleanupMode([&](DWORD limit){
        limits.push_back(limit);
        if(limits.size()==1){now+=firstCost;live=!retireBeforeWait;return first;}
        return second;
    },[&]{return live;},[&]{return now;},[&](DWORD wait){
        ++waits;assert(wait==500);now+=wait+extraWait;live=!retireDuringWait;return waitReturns;
-   },retried);
+   },true,retried);
    const bool retry=variant==1||variant==2;
    const bool waited=retry||variant==8||variant==10||variant==11;
    assert(waits==static_cast<unsigned>(waited)&&retried==retry);
@@ -779,6 +779,9 @@ static void rebuildModePreflightCases(){
  auto logged=ymcc::deckydiag::failureRecord(trace,context);
  assert(logged.at("cleanupModeReadRetried")==true&&logged.at("cleanupModeReadReason")=="live-busy");
  context.operation=Operation::ReopenBigPicture;
+ logged=ymcc::deckydiag::failureRecord(trace,context);
+ assert(logged.at("cleanupModeReadRetried")==true&&logged.at("cleanupModeReadReason")=="live-busy");
+ context.operation=Operation::Observe;
  assert(!ymcc::deckydiag::failureRecord(trace,context).contains("cleanupModeReadRetried"));
  context.operation=Operation::RebuildDocument;context.phase=Phase::Started;
  logged=ymcc::deckydiag::failureRecord(trace,context);
@@ -786,7 +789,13 @@ static void rebuildModePreflightCases(){
  context.phase=Phase::Finished;trace["cleanupModeReadReason"]="private-payload";trace["cleanupModeReadRetried"]=1;
  logged=ymcc::deckydiag::failureRecord(trace,context);
  assert(!logged.contains("cleanupModeReadRetried")&&!logged.contains("cleanupModeReadReason"));
- std::cout<<"REBUILD_MODE_PREFLIGHT_PASS cases=12 logControls=4 realSteamActions=0\n";
+ for(bool prior:{false,true}){
+   unsigned reads=0,waits=0;bool retried=prior;
+   const auto result=readCleanupMode([&](DWORD limit){assert(limit==4000);++reads;return busy;},
+       []{return true;},[]{return 100ULL;},[&](DWORD){++waits;return true;},false,retried);
+   assert(result==busy&&reads==1&&waits==0&&retried==prior);
+ }
+ std::cout<<"REBUILD_MODE_PREFLIGHT_PASS cases=12 logControls=5 singleReadControls=2 realSteamActions=0\n";
 }
 static void bigPictureRecoveryCases(){
  rebuildModePreflightCases();
@@ -924,7 +933,37 @@ static void bigPictureRecoveryCases(){
    // The lower JS rebuild still needs its original exact plugin target.
    auto page=args;page.erase("reopenBigPicture");page["finalCleanup"]=true;
    ymcc::deckyrepair::ManualRepair lower;
-   assert(lower.request(page,deps,ymcc::deckyrepair::Origin::FinalCleanup).value("reason",std::string{})=="decky-repair-context-changed");
+   const auto blocked=lower.request(page,deps,ymcc::deckyrepair::Origin::FinalCleanup);
+   const auto expected=variant==0?"frontend-proof-missing":variant==1?"frontend-not-loaded":"frontend-proof-invalid";
+   assert(blocked.value("reason",std::string{})=="decky-repair-context-changed"&&blocked.value("cleanupNotStarted",false));
+   ymcc::steamfailure::FailureContext denial;
+   denial.phase=ymcc::steamfailure::Phase::Finished;
+   denial.operation=ymcc::steamfailure::Operation::RebuildDocument;
+   const auto logged=ymcc::deckydiag::failureRecord(blocked,denial);
+   assert(logged.value("cleanupTargetGap",std::string{})==expected);
+   if(variant==0){
+     auto invalid=blocked;invalid["cleanupTargetGap"]="private-untrusted-target";
+     assert(!ymcc::deckydiag::failureRecord(invalid,denial).contains("cleanupTargetGap"));
+     invalid=blocked;invalid["uncertain"]=true;
+     assert(!ymcc::deckydiag::failureRecord(invalid,denial).contains("cleanupTargetGap"));
+     denial.operation=ymcc::steamfailure::Operation::ReopenBigPicture;
+     assert(!ymcc::deckydiag::failureRecord(blocked,denial).contains("cleanupTargetGap"));
+     denial.operation=ymcc::steamfailure::Operation::RebuildDocument;
+     denial.phase=ymcc::steamfailure::Phase::Started;
+     assert(!ymcc::deckydiag::failureRecord(blocked,denial).contains("cleanupTargetGap"));
+     denial.phase=ymcc::steamfailure::Phase::Finished;
+     mode["deckyEmptyFrontend"]=goodMode.at("deckyEmptyFrontend");
+     mode["deckyEmptyFrontend"]["loaderVersion"]="v3.4.0";
+     const auto newer=lower.request(page,deps,ymcc::deckyrepair::Origin::FinalCleanup);
+     assert(ymcc::deckydiag::failureRecord(newer,denial).value("cleanupTargetGap",std::string{})=="loader-version-incompatible");
+     mode["deckyEmptyFrontend"]["loaderVersion"]="v3.3.1";
+     mode["pid"]=session.pid+1;
+     const auto foreign=lower.request(page,deps,ymcc::deckyrepair::Origin::FinalCleanup);
+     assert(ymcc::deckydiag::failureRecord(foreign,denial).value("cleanupTargetGap",std::string{})=="document-unconfirmed");
+     mode=goodMode;mode.erase("deckyFrontendLoaded");
+     const auto unknown=lower.request(page,deps,ymcc::deckyrepair::Origin::FinalCleanup);
+     assert(ymcc::deckydiag::failureRecord(unknown,denial).value("cleanupTargetGap",std::string{})=="frontend-status-unavailable");
+   }
    assert(reservations==1&&commands.size()==2);++missingResidueCycles;
  }
  for(unsigned variant=0;variant<6;++variant){

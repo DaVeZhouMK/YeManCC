@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <mutex>
 namespace ymcc::steamgamefacts::startupdiagnostic {
-enum class Stage:unsigned { Observer,Cache,Main,Parent,Retain,Join,Count };
+enum class Stage:unsigned { Observer,Cache,Main,Parent,Retain,Join,EarlySource,Count };
 struct Receipt { const char* first=nullptr;const char* last=nullptr;std::uint64_t count=0,firstTick=0,lastTick=0; };
 struct Snapshot { DWORD pid=0;bool present=false,readBusy=false;std::uint64_t evictions=0,dropped=0;std::array<Receipt,static_cast<unsigned>(Stage::Count)> stages{}; };
 // Diagnostic PID slots only: no HANDLE, path, birth, GameID or admission right.

@@ -142,12 +142,19 @@ export function rejectAllPending(reason = 'WebView2 is recovering'): void {
   }
 }
 
+let lastWebViewRecoveryGeneration = 0;
 if (hasWebView) {
   webview.addEventListener('message', (e: MessageEvent<unknown>) => {
     const msg = e.data as IpcMessage | null;
     if (!msg || typeof msg !== 'object') return;
     if (msg.event === 'webview.recovering') {
-      const detail = msg.data as { reason?: unknown } | null;
+      const detail = msg.data as { reason?: unknown; generation?: unknown } | null;
+      const generation = detail?.generation;
+      // Discard stale recovery before it can cancel newer calls or reach any subscriber.
+      if (typeof generation === 'number' && Number.isSafeInteger(generation) && generation > 0) {
+        if (generation <= lastWebViewRecoveryGeneration) return;
+        lastWebViewRecoveryGeneration = generation;
+      }
       rejectAllPending(
         typeof detail?.reason === 'string' ? detail.reason : 'WebView2 is recovering'
       );

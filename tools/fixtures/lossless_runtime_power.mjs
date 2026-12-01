@@ -50,6 +50,11 @@ export async function runtimePowerOnly({arguments_,root,scriptDirectory,calibrat
     const projectionStart=main.indexOf('static void projectSharedPowerLifecycle(HWND window) {'),projectionEnd=main.indexOf('static DWORD WINAPI suspendResumeSubscriptionCallback(',projectionStart);assert(projectionStart>=0&&projectionEnd>projectionStart);
     const projection=main.slice(projectionStart,projectionEnd).trimEnd();assert.equal(projection.split('ymcc::lossless::runtimeMonitor()').length,2,'Common singleton adapter must be exact');
     const projected=projection.replace('ymcc::lossless::runtimeMonitor()','fixtureMonitor()');fs.writeFileSync(path.join(out,'common-projection.inc'),projected);
+    const enumRow=main.match(/^enum class PowerLifecycle\s*:[^\r\n]+\};/m);
+    const nameRow=main.match(/^static const char\* powerLifecycleName\(PowerLifecycle state\) \{[\s\S]*?^\}/m);
+    assert(enumRow&&nameRow,'Actual lifecycle phase definitions missing');
+    fs.writeFileSync(path.join(out,'common-power-phase.inc'),enumRow[0]+'\n'+nameRow[0]+'\n');
+    result.commonPowerPhase=pin(path.join(out,'common-power-phase.inc'));
     result.commonProjection={originalSha256:createHash('sha256').update(projection).digest('hex'),adapted:pin(path.join(out,'common-projection.inc')),adaptations:[{from:'ymcc::lossless::runtimeMonitor()',to:'fixtureMonitor()',count:1}],scope:'Actual complete main projection; original current Reader/Registration and actual RuntimeMonitor worker; peripheral listeners/IPC/timer terminal are inert.'};
    }
   }

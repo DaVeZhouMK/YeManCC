@@ -9,7 +9,12 @@ inline std::mutex standaloneMutex;
 inline std::atomic<UINT_PTR> standaloneGeneration{1},standalonePending{0};
 inline std::atomic<StandaloneStatus> standaloneStatus{StandaloneStatus::Idle};
 inline std::atomic<unsigned long long> standaloneRequests{0},standaloneCompleted{0};
-inline bool (*standaloneSubmit)(StandaloneAction,UINT_PTR)=nullptr;
+struct ScreenQuickAccessPress {
+    NativeSteamQamOrigin origin;
+    ymcc::sleeppower::SharedPowerV1 power;
+    UINT_PTR generation=0;
+};
+inline bool (*standaloneSubmit)(StandaloneAction,UINT_PTR,const ScreenQuickAccessPress*)=nullptr;
 // Owner-only notification, after the original button edge. -1 cancels.
 inline void (*quickAccessEdgeObserver)(int,bool)=nullptr;
 inline void (*quickAccessContextObserver)()=nullptr;
@@ -62,7 +67,7 @@ inline void standaloneFinish(UINT_PTR generation,StandaloneStatus status) {
     if(status==StandaloneStatus::Accepted)standaloneCompleted.fetch_add(1);
     if(HWND parent=owner.load())PostMessageW(parent,kStandaloneResultMessage,generation,0);
 }
-inline void standaloneDispatch(const Config& cfg,int index) {
+inline void standaloneDispatch(const Config& cfg,int index,const ScreenQuickAccessPress* press=nullptr) {
     const auto mode=activeProfile.load()==1?StandaloneSpecialMode::SteamDeck:cfg.standaloneSpecialMode;
     const auto action=standaloneAction(mode,index);
     UINT_PTR generation=0;
@@ -70,11 +75,12 @@ inline void standaloneDispatch(const Config& cfg,int index) {
         std::lock_guard<std::mutex> lock(standaloneMutex);
         generation=standaloneGeneration.load(std::memory_order_acquire);
         if(action==StandaloneAction::None || !standaloneCurrent(generation))return;
+        if(press && (press->generation!=generation || action!=StandaloneAction::SteamQuickAccess))return;
         UINT_PTR expected=0;
         if(!standalonePending.compare_exchange_strong(expected,generation))return; // no queued toggle storm
         standaloneStatus.store(StandaloneStatus::Pending);
     }
-    if(standaloneSubmit && standaloneSubmit(action,generation))standaloneRequests.fetch_add(1);
+    if(standaloneSubmit && standaloneSubmit(action,generation,press))standaloneRequests.fetch_add(1);
     else if(dryRun && !standaloneSubmit) {standaloneRequests.fetch_add(1);standaloneFinish(generation,StandaloneStatus::Accepted);}
     else standaloneFinish(generation,StandaloneStatus::QueueUnavailable);
 }

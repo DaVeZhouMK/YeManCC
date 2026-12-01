@@ -1401,18 +1401,74 @@ await test('Decky official backend state is diagnostic only and reuses one socke
  for(const [scriptName,script] of Object.entries(scripts)){
   const f=fixture({source:script});f.window.top=f.window;f.window.location={origin:'https://steamloopback.host'};f.steamClient.UI={GetUIMode:async()=>4};
   const hooks={qamBrowserViewPatch:{hasUnpatched:false},tabs:[{id:999}]};
-  f.window.__TABS_HOOK_INSTANCE=hooks;f.window.DeckyPluginLoader={tabsHook:hooks,deckyState:{publicState:()=>({versionInfo:{current:'v3.3.1'}})}};
+  let versionReads=0;
+  f.window.__TABS_HOOK_INSTANCE=hooks;f.window.DeckyPluginLoader={tabsHook:hooks,deckyState:{publicState:()=>{versionReads++;return {versionInfo:{current:'v3.3.1'}};}}};
   f.window.__YMCC_DECKY_FRONTEND__={active:true,connectionReady:true,connectionVerified:true,qamReady:true};
   let reads=0,code=0;const ws={get readyState(){reads++;return code;}};f.window.DeckyBackend={ws};
   for(const [state,label] of [[0,'socket-connecting'],[1,'socket-open'],[2,'socket-closing'],[3,'socket-closed'],[4,'socket-unavailable'],[-1,'socket-unavailable'],[NaN,'socket-unavailable'],['1','socket-unavailable'],[null,'socket-unavailable']]){
-   code=state;reads=0;const result=await f.fn({operation:'ui.mode.get'});
+   code=state;reads=0;versionReads=0;const result=await f.fn({operation:'ui.mode.get'});
    assert.equal(result.deckyBackendState,label,scriptName+' exact original backend state');
+   assert.equal(result.deckyBackendProbeGap,undefined,scriptName+' no extra field for known socket state');
    assert.equal(reads,1,scriptName+' only existing socket property is read once');
+   assert.equal(versionReads,1,scriptName+' active module skips the empty-document version read');
    assert.equal(result.deckyBackendConnected,Number.isInteger(state)?state===1:undefined);
    assert.equal(result.deckyClientConnected,true);assert.equal(result.deckyClientVerified,true);assert.equal(result.deckyHooksInstalled,true);assert.equal(result.mutated,false);
   }
+  const build='a'.repeat(64),runId='b'.repeat(32),token='c'.repeat(64);
+  f.window.__YMCC_DECKY_FRONTEND__.buildId=build;
+  f.window.__YMCC_DECKY_MIRROR__={runId,frontendBuildId:build,token,endpoint:'ws://127.0.0.1:1234/mirror'};
+  code=1;reads=0;versionReads=0;const bound=await f.fn({operation:'ui.mode.get'});
+  assert.equal(versionReads,1,scriptName+' active bridge shares one loader version read');
+  assert.equal(reads,1);assert.equal(bound.deckyBackendState,'socket-open');
+  assert.equal(bound.deckyUpdateResidue?.loaderVersion,'v3.3.1');assert(!JSON.stringify(bound).includes(token));
+  f.window.__YMCC_DECKY_MIRROR__={runId,frontendBuildId:build,revoked:true};
+  versionReads=0;const retained=await f.fn({operation:'ui.mode.get'});
+  assert.equal(versionReads,1,scriptName+' retained proof and official health share one version read');
+  assert.equal(retained.deckyUpdateResidue?.frontendBuildId,build);assert.equal(retained.deckyUpdateResidue?.loaderVersion,'v3.3.1');
+  assert.equal(retained.deckyEmptyFrontend,undefined);
+  const originalLoader=f.window.DeckyPluginLoader;
+  const readAccount=f.settings.m_CMInterface.steamid.GetAccountID;
+  let replacementReads=0;
+  const replacementLoader={deckyState:{publicState:()=>{replacementReads++;return {versionInfo:{current:'v0.0.0'}};}}};
+  f.settings.m_CMInterface.steamid.GetAccountID=()=>{f.window.DeckyPluginLoader=replacementLoader;return readAccount();};
+  reads=0;versionReads=0;const replaced=await f.fn({operation:'ui.mode.get'});
+  assert.equal(versionReads,1);assert.equal(replacementReads,1);assert.equal(reads,0);
+  assert.equal(replaced.deckyBackendProbeGap,'version-unreviewed');assert.equal(replaced.deckyBackendState,undefined);
+  f.settings.m_CMInterface.steamid.GetAccountID=readAccount;
+  f.window.DeckyPluginLoader=originalLoader;
+  const readVersion=originalLoader.deckyState.publicState;
+  let versionFailures=0;
+  originalLoader.deckyState.publicState=()=>{if(++versionFailures===1)throw Error('private fixture token');return readVersion();};
+  reads=0;const recoveredRead=await f.fn({operation:'ui.mode.get'});
+  assert.equal(versionFailures,2);assert.equal(reads,1);assert.equal(recoveredRead.deckyBackendState,'socket-open');
+  assert.equal(recoveredRead.deckyUpdateResidue?.loaderVersion,undefined);assert(!JSON.stringify(recoveredRead).includes('private fixture token'));
+  originalLoader.deckyState.publicState=readVersion;
+  delete f.window.__YMCC_DECKY_FRONTEND__;
+  f.window.DeckyPluginLoader.plugins=[];
+  f.window.__YMCC_DECKY_MIRROR__={runId,frontendBuildId:build,token,endpoint:'ws://127.0.0.1:1234/mirror'};
+  versionReads=0;const empty=await f.fn({operation:'ui.mode.get'});
+  assert.equal(versionReads,1,scriptName+' empty proof and official health share one version read');
+  assert.equal(empty.deckyEmptyFrontend?.frontendBuildId,build);assert.equal(empty.deckyEmptyFrontend?.loaderVersion,'v3.3.1');
+  assert.equal(empty.deckyUpdateResidue,undefined);assert(!JSON.stringify(empty).includes(token));
+  f.window.DeckyPluginLoader.plugins.push({name:'other'});
+  assert.equal((await f.fn({operation:'ui.mode.get'})).deckyEmptyFrontend,undefined);
   delete f.window.DeckyBackend;const missing=await f.fn({operation:'ui.mode.get'});assert.equal(missing.deckyBackendState,'socket-missing');assert.equal(missing.deckyBackendConnected,undefined);
-  f.window.DeckyPluginLoader.deckyState.publicState=()=>({versionInfo:{current:'v0.0.0'}});assert.equal((await f.fn({operation:'ui.mode.get'})).deckyBackendState,undefined);
+  for(const [gap,configure] of [
+   ['loader-not-present',()=>{delete f.window.DeckyPluginLoader;f.window.deckyHasLoaded=true;}],
+   ['version-unavailable',()=>{f.window.DeckyPluginLoader={deckyState:{publicState:()=>({})}};}],
+   ['version-unreviewed',()=>{f.window.DeckyPluginLoader.deckyState.publicState=()=>({versionInfo:{current:'v0.0.0'}});}],
+   ['probe-read-failed',()=>{f.window.DeckyPluginLoader.deckyState.publicState=()=>{throw Error('private fixture token');};}],
+   ['document-ineligible',()=>{f.window.top={};}],
+  ]){
+   configure();reads=0;f.window.DeckyBackend={ws};
+   const result=await f.fn({operation:'ui.mode.get'});
+   assert.equal(result.deckyBackendProbeGap,gap,scriptName+' diagnostic gap '+gap);
+   for(const proof of ['deckyBackendState','deckyBackendConnected','deckyClientVerified','deckyHooksInstalled'])assert.equal(result[proof],undefined);
+   assert.equal(reads,0,scriptName+' unreviewed state cannot probe a socket');
+   assert.equal(result.mutated,false);assert(!JSON.stringify(result).includes('private fixture token'));
+  }
+  f.window.top=f.window;f.steamClient.UI.GetUIMode=async()=>7;
+  const desktop=await f.fn({operation:'ui.mode.get'});assert.equal(desktop.deckyBackendProbeGap,undefined);
   assert.deepEqual(f.stats,{edits:0,saves:0,overlayWrites:0,loads:0});
  }
 });

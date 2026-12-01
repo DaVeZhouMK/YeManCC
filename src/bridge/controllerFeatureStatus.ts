@@ -1,4 +1,15 @@
 import { normalizeOemKeysSnapshot, type OemKeysSnapshot, type OemSpecialKey } from './controllerShortcutRules';
+import type { SharedPowerWriteScope } from './powerLifecycleState';
+
+/** Scoped receipts carry the range their producers captured before UI delivery. */
+export function oemObservationCurrent(raw: unknown, scope: SharedPowerWriteScope | null): boolean {
+  const receipt = raw as { familyId?: unknown; route?: unknown; inputReceiptPowerScope?: unknown } | null;
+  if (receipt?.familyId !== 'msi-claw' && receipt?.route !== 'keyboard-chord' &&
+      receipt?.route !== 'gpd-hid' && receipt?.route !== 'onex-hid' &&
+      receipt?.route !== 'onex-x2-rear' && receipt?.route !== 'onex-x2-home-click') return true;
+  const wire = receipt.inputReceiptPowerScope;
+  return Array.isArray(wire) && wire.length === 3 && scope !== null && scope.every((n, i) => n === wire[i]);
+}
 
 export interface OemInputUsage extends OemKeysSnapshot {
   deviceClass: string;

@@ -1,4 +1,6 @@
 import { invoke } from './ipc';
+import { captureBug } from '../bug-report/client';
+import { BUG_REPORTING_AVAILABLE } from '../bug-report/availability';
 import { reportFrontendError } from '@/robust/frontendDiagnostics';
 import type { DropdownOption } from '@/components/Dropdown.vue';
 import { captureBootPreferenceWrite, type BootPreferenceWrite } from './bootModeGlobalPreferences';
@@ -42,7 +44,14 @@ export function batteryChargeStatus(state: BatteryChargeState): string {
   return '当前上限未知';
 }
 const request = async (operation: string, args: Record<string, unknown> = {}, signal?: AbortSignal) => {
-  try { return parseBatteryChargeState(await invoke<unknown>(`battery.charge.${operation}`, args, { timeoutMs: 35000, signal })); }
+  try {
+    const raw = await invoke<unknown>(`battery.charge.${operation}`, args, { timeoutMs: 35000, signal });
+    let parsed: BatteryChargeState;
+    try { parsed = parseBatteryChargeState(raw); }
+    catch (error) { if (BUG_REPORTING_AVAILABLE && !signal?.aborted) captureBug('capability.charge-contract-invalid'); throw error; }
+    if (BUG_REPORTING_AVAILABLE && !signal?.aborted && operation !== 'get' && parsed.supported && !parsed.ok && parsed.verification === 'failed') captureBug('capability.charge-adapter-failed', { model: parsed.model });
+    return parsed;
+  }
   catch (error) {
     // Retain evidence even when an old/missing native command never reaches BatteryHost.
     if (!signal?.aborted) {

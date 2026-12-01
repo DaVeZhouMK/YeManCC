@@ -401,9 +401,15 @@ if (typeof window !== 'undefined') {
     const hostFrame = e.detail?.hostFrame;
     inputHostTargetActive = hostFrame?.hostActive === true && hostFrame?.firstFrame === true;
   }) as EventListener);
-  onUiVisibilityChange(({ visible }) => {
+  onUiVisibilityChange(({ visible }, visibilitySource) => {
     // 取证：uiVisible 是执行门 browserLoopAllowed() 的一半；翻转必须留痕。
-    traceGamepadAdmission('ui-visible-change', '', { visible });
+    traceGamepadAdmission('ui-visible-change', '', {
+      visible, visibilitySource,
+      ...(visible ? {
+        documentHasFocus: document.hasFocus(),
+        activeElementFocusedClass: document.activeElement?.classList.contains('focused') ?? null,
+      } : {}),
+    });
     if (visible && engineOpts && hasConnectedPad()) {
       ensureLoop(engineOpts);
     } else if (!visible && !summonActive) {
@@ -615,11 +621,12 @@ async function navigateNow(opts: GamepadEngineOptions, dir: -1 | 1, link?: Nativ
     const result = await opts.router.push(target);
     failureAt = 'after-push';
     await new Promise<void>((resolve) => window.setTimeout(resolve, 80));
-    focusFirst();
+    const initialFocusApplied = focusFirst();
     const routerFailure = isNavigationFailure(result) ? result.type : null;
     tracePageNavigation(routerFailure === null ? 'nav-done' : 'nav-rejected', dir, link, {
       from: cur, to: String(target), route: opts.router.currentRoute.value.path,
       ms: Math.round(performance.now() - startedAt),
+      initialFocusApplied,
       ...(routerFailure === null ? {} : { routerFailure }),
     });
   } catch (error) {
@@ -1764,7 +1771,7 @@ function gamepadWakeScope(state: SharedPowerLifecycleSnapshot | null): string | 
 
 let gamepadWakeCleanup: (() => void) | null = null;
 function watchGamepadWake(opts: GamepadEngineOptions): () => void {
-  let focusTimer: { id: number } | null = null;
+  let focusTimer: { id: number; admissionRevision: number } | null = null;
   let pendingFocus: string | null = null;
   let applied = gamepadWakeScope(getSharedPowerLifecycle());
   let restarting: string | null = null;
@@ -1774,11 +1781,16 @@ function watchGamepadWake(opts: GamepadEngineOptions): () => void {
     if (timer) window.clearTimeout(timer.id);
   };
   const armFocus = (scope: string, current: () => boolean) => {
-    if (pendingFocus !== scope || focusTimer || !current()) return;
-    const timer = { id: window.setTimeout(() => {
+    if (pendingFocus !== scope || !current()) return;
+    // A nested Ready can hide the denial from this subscriber. Keep the
+    // completed input restart, but retire the timer from the old admission.
+    const admissionRevision = getSharedPowerLifecycle()?.admissionRevision ?? 0;
+    if (focusTimer?.admissionRevision === admissionRevision) return;
+    cancelTimer();
+    const timer = { admissionRevision, id: window.setTimeout(() => {
       if (focusTimer !== timer) return;
       focusTimer = null;
-      if (!current()) return;
+      if (!current() || (getSharedPowerLifecycle()?.admissionRevision ?? 0) !== admissionRevision) return;
       pendingFocus = null;
       if (browserLoopAllowed()) recoverUnsettledGamepadFocus();
     }, 120) };

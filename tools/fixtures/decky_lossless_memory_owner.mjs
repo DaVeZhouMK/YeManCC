@@ -16,6 +16,14 @@ export function createOriginalLosslessMemoryOwner({withProfile=true,uiReadable=t
   if(source.includes('UIAutomationClient')){assert.ok(!source.includes('.Invoke('));events.push('readonly-status');if(!uiReadable)return {exitCode:1,stdout:'',stderr:'UIAutomation unavailable'};return {exitCode:0,stdout:JSON.stringify({title,button,status:'Scaling: "window"\nResolution: fixture\nProfile: "'+title+'"'}),stderr:''};}
   throw Error('Undeclared actual LS shell operation');
  }},windowApi:{losslessReturnTarget:async(target,enabled)=>{returnTargets.push({target:structuredClone(target),enabled});return {ok:true};}}};
+ let ticket=0,writeState='unknown';const write=api.fs.writeTextFileAtomic;
+ api.fs.losslessSettingsWriteTicket=async()=>{writeState='reserved';return ++ticket;};
+ api.fs.losslessSettingsWriteStatus=async id=>({ticket:id,state:id===ticket?writeState:'unknown'});
+ api.fs.losslessSettingsWriteCurrent=async()=>({ticket,state:writeState,remainingMs:0});
+ api.fs.writeTextFileAtomic=async(p,text,timeout,opts)=>{
+  assert.equal(opts?.losslessSettingsWriteTicket,ticket);assert.equal(timeout,2000);
+  try{await write(p,text);writeState='committed';}catch(error){writeState='failed';throw error;}
+ };
  const ready={generation:1,suspendSerial:0,phase:'ready',known:true,hardwareWritesAllowed:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:1};
  const listeners=new Map(),ipc={on:(name,fn)=>{listeners.set(name,fn);return()=>listeners.delete(name);},invoke:async command=>{assert.equal(command,'power.lifecycle');return {...ready};}};
  const power=load(fs.readFileSync(path.join(root,'src/bridge/powerLifecycleState.ts'),'utf8'),{'./ipc':ipc},{window:{},queueMicrotask,setTimeout,clearTimeout});

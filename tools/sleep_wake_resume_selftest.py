@@ -1506,6 +1506,41 @@ int passed=0;''')
       {std::lock_guard<std::mutex> lock(g_sgWorkMx);g_sgWorkStop=true;}g_sgWorkCv.notify_all();
       assert(waiter.wait_for(std::chrono::seconds(2))==std::future_status::ready&&!waiter.get());workDelay={};g_sgWorkStop=false;
      }pass("actual idle wait owns no repeating timeout and wakes immediately for shutdown");
+      for(const bool retained:{false,true}){
+       reset();
+       const auto suspend=g_sleepPowerDispatch.window(PBT_APMSUSPEND,1,100);
+       assert(suspend&&g_sleepPowerDispatch.callback(PBT_APMRESUMESUSPEND,2,[](const auto&){return true;},200));
+       g_sleepPowerDispatch.complete(suspend,3);
+       const auto pending=g_sleepPowerDispatch.pendingReplay();
+       assert(pending&&pending.type==PBT_APMRESUMESUSPEND);
+       const auto wake=g_sleepPowerDispatch.forwarded(pending.sequence,pending.type,4);
+       assert(wake&&g_sleepPowerDispatch.pendingSuspend());
+       const auto queued=fixtureWakeDelivery(generation,19);
+       const auto slot=static_cast<size_t>(queued.kind);
+       if(retained)g_sgRetainedWorkDelivery[slot]={queued,0,++g_sgRetainedWorkOrder};
+       else g_sgWorkQ.push_back(queued);
+       std::promise<void> calculated,release;auto releaseWait=release.get_future().share();
+       workDelay=[&](ULONGLONG){calculated.set_value();if(retained)releaseWait.wait();return ~ULONGLONG{0};};
+       auto waiter=std::async(std::launch::async,[&]{
+        SgWorkItem item{};std::optional<ymcc::sleeppower::SharedPowerV1> startup;
+        return sgWaitForWork(item,startup)&&!startup&&item.kind==queued.kind&&item.generation==queued.generation&&
+               item.wakeSleepSequence==queued.wakeSleepSequence&&item.wakeManualPauseFence==queued.wakeManualPauseFence;
+       });
+       assert(calculated.get_future().wait_for(std::chrono::seconds(2))==std::future_status::ready);
+       if(!retained){
+        assert(waiter.wait_for(std::chrono::milliseconds(120))==std::future_status::timeout&&"fenced queue must not wake the worker");
+        std::lock_guard<std::mutex> lock(g_sgWorkMx);
+        assert(g_sgWorkQ.size()==1&&g_sgWorkQ.front().wakeManualPauseFence==queued.wakeManualPauseFence);
+       }
+       g_sleepPowerDispatch.complete(wake,5);
+       assert(!g_sleepPowerDispatch.pendingSuspend());
+       sgNotifyWork();release.set_value();
+       assert(waiter.wait_for(std::chrono::seconds(2))==std::future_status::ready&&waiter.get());
+       workDelay={};
+       assert(g_sgWorkQ.empty()&&!sgRetainedWorkDeliveryPendingLocked());
+       pass(retained?"settlement before blocking releases the original retained wake once":
+                     "actual worker blocks with a fenced wake queued and takes it once after settlement");
+      }
      std::cout<<"sleep wake recovery production-header selftest:''')
     # Append controls only after all original C++ groups were assembled.
     cpp=cpp.replace(' std::cout<<"sleep wake recovery production-header selftest:',

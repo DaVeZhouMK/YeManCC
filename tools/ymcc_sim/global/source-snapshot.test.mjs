@@ -11,9 +11,16 @@ import {parseSnapshotArguments,SOURCE_SNAPSHOT_HELP} from './create-source-snaps
 
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const readJson=file=>JSON.parse(fs.readFileSync(file,'utf8'));
-function fixture(t){
- const temp=path.resolve(process.env.YMCC_CORE_LAYOUT_TEST_TEMP??os.tmpdir()),base=fs.mkdtempSync(path.join(temp,'ymcc-source-snapshot-test-'));
- t.after(()=>{const absolute=path.resolve(base);assert.equal(path.dirname(absolute),temp);assert(path.basename(absolute).startsWith('ymcc-source-snapshot-test-'));fs.rmSync(absolute,{recursive:true,force:true});});
+function fixture(t,coreTemp){
+ const temp=path.resolve(coreTemp??process.env.YMCC_CORE_LAYOUT_TEST_TEMP??os.tmpdir()),base=fs.mkdtempSync(path.join(temp,'ymcc-source-snapshot-test-'));
+ t.after(()=>{
+  const absolute=path.resolve(base);assert.equal(path.dirname(absolute),temp);assert(path.basename(absolute).startsWith('ymcc-source-snapshot-test-'));
+  if(coreTemp){
+   const stat=fs.lstatSync(absolute);assert(stat.isDirectory()&&!stat.isSymbolicLink());
+   assert.equal(fs.realpathSync.native(absolute).toLowerCase(),absolute.toLowerCase());
+  }
+  fs.rmSync(absolute,{recursive:true,force:true});
+ });
  const parent=path.join(base,'workspace','Mainline','YeManCC-source'),repo=path.join(parent,'YeManCC'),out=path.join(parent,'Frozen');fs.mkdirSync(repo,{recursive:true});
  const write=(rel,bytes)=>{const file=path.join(repo,...rel.split('/'));fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,bytes);return file;};
  write('native/main.cpp',Buffer.from('// uncommitted main\r\nint notRun=7;\r\n'));write('tools/fixture.mjs','// never execute fixture\n');write('src/view.txt','source');fs.mkdirSync(path.join(repo,'empty'),{recursive:true});
@@ -397,19 +404,20 @@ test('policy8: changing the configuration contract makes an old frozen build sta
  const result=f.compare();assert.equal(result.status,'STALE');assert(result.sourceDiff.changed.some(row=>row.path===rel));assert(fs.readFileSync(r.manifestFile).equals(original));
 });
 
-// The parent supplies one G-core temp root for this bounded selection. No TEMP/TMP mutation.
+// Default to the core workspace; an explicit caller may select a child root.
 function requireCoreLayoutTemp(){
  const requested=process.env.YMCC_CORE_LAYOUT_TEST_TEMP;
- assert(requested&&path.isAbsolute(requested),'Set YMCC_CORE_LAYOUT_TEST_TEMP to an existing G-core task temp directory');
- const temp=path.resolve(requested),core=path.resolve('G:/YeManCC-Work/Testing/YMCC/Workspace'),rel=path.relative(core,temp);
- assert(rel&&!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep),'Core-layout test temp must be a strict child of the G-core workspace');
+ const core=path.resolve('G:/YeManCC-Work/Testing/YMCC/Workspace');
+ assert(requested===undefined||path.isAbsolute(requested),'Explicit core-layout test temp must be absolute');
+ const temp=requested===undefined?core:path.resolve(requested),rel=path.relative(core,temp);
+ if(requested!==undefined)assert(rel&&!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep),'Core-layout test temp must be a strict child of the G-core workspace');
  assert(fs.lstatSync(temp).isDirectory()&&!fs.lstatSync(temp).isSymbolicLink());
  assert.equal(fs.realpathSync(temp).toLowerCase(),temp.toLowerCase(),'Core-layout temp ancestors cannot redirect');
  return temp;
 }
 
 function coreOwnerFixture(t){
- requireCoreLayoutTemp();const f=fixture(t),workspace=path.resolve(f.repo,'../../..');
+ const f=fixture(t,requireCoreLayoutTemp()),workspace=path.resolve(f.repo,'../../..');
  const coreWorkspace=path.join(workspace,'Testing','YMCC','Workspace'),owner=path.join(coreWorkspace,'owner-a','nested-run');
  const coreOut=path.join(owner,'Mainline','YeManCC-source','YeManCC');fs.mkdirSync(path.dirname(coreOut),{recursive:true});
  return {...f,coreWorkspace,owner,coreOut};

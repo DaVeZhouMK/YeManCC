@@ -42,6 +42,17 @@ public:
         std::lock_guard lock(mutex_);
         observeLocked(source);
     }
+    // Only optional prewarm may skip disk work, and only while an identified
+    // process from this installation still predates the committed marker.
+    template<class ReadSource>
+    bool confirmedForPrewarm(std::wstring_view root, ReadSource&& readSource) {
+        std::lock_guard lock(mutex_);
+        if (root_.empty() || !sameInstall(root_,root)) return false;
+        const auto source=readSource();
+        if (!source || source->revision<revision_) return false;
+        observeLocked(*source);
+        return !root_.empty() && createdThrough_ && verifiedFor(*source,root_) && source->session.created<=createdThrough_;
+    }
     template<class ReadSource>
     bool requiredFor(std::wstring_view root, ReadSource&& readSource) {
         std::lock_guard lock(mutex_);

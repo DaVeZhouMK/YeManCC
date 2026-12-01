@@ -1,0 +1,169 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "screen.standalone-actions",
+  "caseFilter": "menu-composition/locked-foreground",
+  "game": "S.T.A.L.K.E.R. 2",
+  "fieldDate": "2026-11-28",
+  "recordedTimezone": "Asia/Hong_Kong",
+  "archiveSha256": "8830caf787e5ace8eb02f3065b22b9f6eec8e4c92caa87fa75c743efd445a2fc",
+  "members": {
+    "native": {
+      "name": "native-lifecycle.log",
+      "bytes": 2386671,
+      "sha256": "2039cdfe93e5fc8d36aca5cdad7a7c645d26bf59fed8f558fcd4530d64642032"
+    },
+    "routes": {
+      "name": "steam-original-recovery.jsonl",
+      "bytes": 623889,
+      "sha256": "2b1598676d1a2c434f1299259de16e98ece6336d0377bacd7532dffdb3705515"
+    }
+  },
+  "profiles": {
+    "first": {
+      "held": {
+        "appid": 4279376404,
+        "browserId": 458758,
+        "gameCreated": "134402771474395180",
+        "gamePid": 13080,
+        "gameid64": "18379781702487638016",
+        "hostCreated": "134402771572152296",
+        "hostPid": 2148,
+        "registeredAppid": 1186324,
+        "registeredGameid64": "4279376404",
+        "steamCreated": "134402755044465195",
+        "steamPid": 10720
+      },
+      "routeSummaryLines": [
+        164,
+        171
+      ],
+      "commonStateLine": 175,
+      "firstQamDeltaMs": 14897,
+      "startup": {
+        "trigger": "startup",
+        "generation": "0",
+        "nativeRunning": true,
+        "steamPid": 10720,
+        "primaryLivenessPid": 3700,
+        "foregroundComparisonPid": 3700,
+        "nativePrimaryExact": false,
+        "flags": 8196,
+        "routes": [
+          "legacy-dynamic",
+          "semi-static"
+        ],
+        "publisherCalls": [
+          0,
+          0
+        ],
+        "wakeTested": false
+      },
+      "qam": {
+        "lines": [
+          1949,
+          1951,
+          1953
+        ],
+        "requestIds": [
+          1,
+          2,
+          3
+        ],
+        "outcome": "pre-dispatch-display-status-rejected",
+        "displayStatus": null,
+        "menuStates": [],
+        "physicalInput": "NOT_APPLICABLE",
+        "firstResultAt": "2026-11-28T02:19:24.336"
+      }
+    },
+    "second": {
+      "held": {
+        "appid": 4279376404,
+        "browserId": 1245190,
+        "gameCreated": "134402772978542437",
+        "gamePid": 13744,
+        "gameid64": "18379781702487638016",
+        "hostCreated": "134402773003626610",
+        "hostPid": 2888,
+        "registeredAppid": 1186324,
+        "registeredGameid64": "4279376404",
+        "steamCreated": "134402755044465195",
+        "steamPid": 10720
+      },
+      "routeSummaryLines": [
+        220,
+        227
+      ],
+      "commonStateLine": 231,
+      "firstQamDeltaMs": 12011,
+      "startup": {
+        "trigger": "startup",
+        "generation": "0",
+        "nativeRunning": true,
+        "steamPid": 10720,
+        "primaryLivenessPid": 13744,
+        "foregroundComparisonPid": 4332,
+        "nativePrimaryExact": true,
+        "flags": 8196,
+        "routes": [
+          "legacy-dynamic",
+          "semi-static"
+        ],
+        "publisherCalls": [
+          0,
+          0
+        ],
+        "wakeTested": false
+      },
+      "qam": {
+        "lines": [
+          1992,
+          1998,
+          2006,
+          2012,
+          2020
+        ],
+        "requestIds": [
+          12,
+          14,
+          17,
+          19,
+          22
+        ],
+        "outcome": "game-overlay-open",
+        "displayStatus": null,
+        "menuStates": [
+          [
+            0,
+            2
+          ],
+          [
+            0,
+            2
+          ],
+          [
+            0,
+            2
+          ],
+          [
+            0,
+            2
+          ],
+          [
+            0,
+            2
+          ]
+        ],
+        "physicalInput": "FAILED_USER_REPORT_CONTROLLER_AND_TOUCH",
+        "firstResultAt": "2026-11-28T02:21:53.666"
+      }
+    }
+  },
+  "interpretation": {
+    "sameNativeRunningBeforeBothGestures": true,
+    "uiSampleNotSimultaneousWithStartupProof": true,
+    "fieldDisplayStatusValue": "UNKNOWN",
+    "wakeRestoration": "NOT_TESTED_BY_THESE_ROWS",
+    "observedNavigationNotEquivalentToPhysicalInput": true
+  }
+}

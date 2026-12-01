@@ -29,6 +29,7 @@ param(
  [string]$Receipts='',
  [switch]$AuditRegistered,
  [switch]$RequireAll,
+ [switch]$SingleCase,
  [switch]$CommonHidRuntimeOnly,
  [string]$CommonHidRuntimeCase='',
  [string]$MainFile='',
@@ -65,5 +66,6 @@ if(-not(Test-Path -LiteralPath $pwsh)){
 $arguments+=@('--powershell',$pwsh)
 if($AuditRegistered){$arguments+='--audit-registered'}
 if($RequireAll){$arguments+='--require-all'}
+if($SingleCase){$arguments+='--single-case'}
 & $node.Source @arguments
 exit $LASTEXITCODE

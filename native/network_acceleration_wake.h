@@ -2,8 +2,8 @@
 // Included after the update-page accelerator helpers. No timer/thread/polling is
 // owned here: the root schedules the request after public Ready.
 struct NetworkAccelerationWakeScope {
-    std::uint64_t generation = 0, suspendSerial = 0;
-    bool matches(const ymcc::sleeppower::SharedPowerV1& power) const noexcept {
+    std::uint64_t generation = 0, suspendSerial = 0, notificationSequence = 0;
+    bool sameCycle(const ymcc::sleeppower::SharedPowerV1& power) const noexcept {
         return generation == power.generation && suspendSerial == power.suspendSerial;
     }
 };
@@ -220,22 +220,27 @@ static json recheckNetworkAccelerationAfterWake(NetworkAccelerationWakeScope sco
     using namespace ymcc::sleeppower;
     std::lock_guard<std::mutex> lock(g_networkAccelerationWakeMutex);
     auto result = [&](bool ok, const char* reason, bool submitted = false, DWORD error = ERROR_SUCCESS) -> json {
-        const json facts{{"generation", scope.generation}, {"suspendSerial", scope.suspendSerial}, {"ok", ok}, {"reason", reason},
+        const json facts{{"generation", scope.generation}, {"suspendSerial", scope.suspendSerial},
+            {"notificationSequence", scope.notificationSequence}, {"ok", ok}, {"reason", reason},
             {"submitted", submitted}, {"runningConfirmed", std::string(reason) == "already-running"}, {"win32Error", error}};
         appendNativeLifecycleLog("network-acceleration-wake", facts);
         return facts;
     };
     const auto statusBeforeLaunch = [&](const SharedPowerV1& current) {
-        return g_exitRequested.load(std::memory_order_acquire) || (current.generation && !scope.matches(current))
-            ? "stale-or-suspended" : "power-deferred-before-launch";
+        if (g_exitRequested.load(std::memory_order_acquire) || (current.generation && !scope.sameCycle(current)))
+            return "stale-or-suspended";
+        return current.observedNotificationSequence > scope.notificationSequence
+            ? "notification-advanced-before-launch" : "power-deferred-before-launch";
     };
     SharedPowerV1 power;
     const bool observed = readSharedSystemPower(&power, sizeof(power)) == 1;
-    if (!observed || !scope.matches(power) || g_exitRequested.load(std::memory_order_acquire))
+    if (!observed || !scope.sameCycle(power) || power.observedNotificationSequence != scope.notificationSequence ||
+        g_exitRequested.load(std::memory_order_acquire))
         return result(false, statusBeforeLaunch(power));
-    if (g_networkAccelerationWakeChecked.matches(power))
+    // A newer receipt does not refund a launch decision already spent in this suspend cycle.
+    if (g_networkAccelerationWakeChecked.sameCycle(power))
         return {{"generation", scope.generation}, {"suspendSerial", scope.suspendSerial}, {"ok", true},
-            {"reason", "already-checked"}, {"submitted", false}};
+            {"notificationSequence", scope.notificationSequence}, {"reason", "already-checked"}, {"submitted", false}};
     if (!powerAdmitted(power)) return result(false, statusBeforeLaunch(power));
     const auto previouslyChecked = g_networkAccelerationWakeChecked;
     g_networkAccelerationWakeChecked = scope;
@@ -269,4 +274,22 @@ static json recheckNetworkAccelerationAfterWake(NetworkAccelerationWakeScope sco
     const bool submitted = networkAccelerationWakeSubmit(power, blockedBeforeRun);
     if (blockedBeforeRun) return deferBeforeLaunch();
     return result(submitted, submitted ? "launch-request-accepted" : "launch-request-failed", submitted, submitted ? ERROR_SUCCESS : GetLastError());
+}
+
+static json dispatchNetworkAccelerationWake(const json& args) {
+    const auto metric = [&](const char* name) -> std::optional<std::uint64_t> {
+        if (!args.is_object()) return std::nullopt;
+        const auto it = args.find(name);
+        if (it == args.end() || !it->is_number_integer()) return std::nullopt;
+        const auto value = it->get<std::uint64_t>();
+        if (value > 9007199254740991ULL) return std::nullopt;
+        return value;
+    };
+    const auto generation = metric("generation");
+    if (!generation || !*generation) return {{"ok", false}, {"reason", "invalid-generation"}};
+    const auto serial = metric("suspendSerial");
+    if (!serial) return {{"ok", false}, {"reason", "invalid-suspend-serial"}};
+    const auto sequence = metric("notificationSequence");
+    if (!sequence) return {{"ok", false}, {"reason", "invalid-notification-sequence"}};
+    return recheckNetworkAccelerationAfterWake({*generation, *serial, *sequence});
 }

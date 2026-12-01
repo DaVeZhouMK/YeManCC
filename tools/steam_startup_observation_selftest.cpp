@@ -60,9 +60,13 @@ static struct {
 } g_steamModeObserver;
 static struct {
  ymcc::deckysidebar::State state;
+ std::string exhaustedIdentity;
  ymcc::deckysidebar::State snapshot(){return state;}
  bool exitFenced()const{return false;}
  unsigned long long connectionEvidenceEpoch()const{return 1;}
+ bool exhaustedHealthReadsFor(const std::string& identity,ULONGLONG power)const{
+  return state.connectionExhaustedAtPower==power&&!identity.empty()&&identity==exhaustedIdentity;
+ }
  bool requestConnectionCheck(bool=false){++connectionWakes;return true;}
  bool requestLaunchAdmissionRefresh(bool=false,ymcc::deckysidebar::AdmissionRefreshReceipt* = nullptr){++consumerWakes;return true;}
 } g_deckySidebarRuntime;
@@ -72,7 +76,8 @@ static void deckySidebarDiagnostic(const char* event,const json& detail,bool=fal
  if(std::string_view(event)=="steam-mode-signal"&&detail.value("publicationTrigger",std::string{})=="client-verification")++clientVerificationDiagnostics;
 }
 static struct {bool connected=false;std::optional<ULONGLONG> authenticatedPeerTick(unsigned long long* revision=nullptr){if(revision)*revision=connected?1:0;return connected?std::optional<ULONGLONG>{GetTickCount64()}:std::nullopt;}} g_deckyMirrorBroker;
-static void deckySidebarPost(const char*,const json&){}
+static unsigned modeUiNotifications=0;
+static void deckySidebarPost(const char* event,const json&){if(std::string_view(event)=="steam.uiStateChanged")++modeUiNotifications;}
 static void deckySidebarSessionDiagnostic(const Session&,const char*){}
 static void deckySidebarAdmissionWakeDiagnostic(ymcc::deckysidebar::AdmissionRefreshReceipt){}
 // Only the foreground mailbox is substituted. The lease owner is production code.
@@ -83,17 +88,24 @@ static unsigned wallpaperWakeSignals=0,managedModeSignals=0;
 static void deckySidebarResumeManagedMode(const Session&){++managedModeSignals;}
 namespace ymcc::steamcss {inline Result fixtureProbeBackend(){++probes;return {nullptr,0,"missing",{},false};}}
 static std::atomic<bool> g_steamWallpaperForegroundPending{false};
+static std::atomic<unsigned long long> g_webviewGeneration{1};
+static UINT64 g_gyroTelemetryDocument=1;
+static bool replaceDocumentDuringForegroundRead=false;
 static json foregroundProof;
 static unsigned foregroundReads=0;
-namespace ymcc::media::steamDemand {static json foreground(){++foregroundReads;return foregroundProof;}}
+namespace ymcc::media::steamDemand {static json foreground(){
+ ++foregroundReads;
+ if(std::exchange(replaceDocumentDuringForegroundRead,false))++g_gyroTelemetryDocument;
+ return foregroundProof;
+}}
 struct UiCostIpcScope {explicit UiCostIpcScope(const char*){}};
-static bool fixtureViewPresent=false;
 static HRESULT fixturePostResult=S_OK;
 static std::vector<json> fixturePosts,fixturePostFailures;
 static struct {
  HRESULT PostWebMessageAsJson(const wchar_t* wire){fixturePosts.push_back(json::parse(std::wstring(wire)));return fixturePostResult;}
 } fixtureView;
-static auto ipc_view_for_child(int childId){return childId==0&&fixtureViewPresent?&fixtureView:nullptr;}
+static decltype(&fixtureView) g_view=nullptr;
+static auto ipc_view_for_child(int childId){return childId==0?g_view:nullptr;}
 static std::wstring U2W(const std::string& value){return {value.begin(),value.end()};} // ASCII fixture envelopes
 static void appendNativeLifecycleLog(const char* event,const json& data){fixturePostFailures.push_back({{"event",event},{"data",data}});}
 // Run the extracted main.cpp callbacks with in-memory sources and process IO.
@@ -105,10 +117,12 @@ static void checkWallpaperDelivery(){
  const auto wake=[] {g_steamWallpaperForegroundPending=true;steamWallpaperForegroundPublish();};
  const auto lastIs=[](const json& proof){return !fixturePosts.empty()&&fixturePosts.back()==json{{"event","gameMedia.steamForegroundChanged"},{"data",proof}};};
  foregroundProof={{"current",true},{"revision",1}};
- wake();
- check(fixturePosts.empty()&&!g_steamWallpaperForegroundPending&&foregroundReads==1,"missing main WebView returns without posting or scheduling another wake");
- fixtureViewPresent=true;wake();
- check(fixturePosts.size()==1&&lastIs(foregroundProof),"next wake delivers the same proof after the main WebView becomes available");
+ for(unsigned i=0;i<64;++i)wake();
+ std::cout<<"ABSENT_MAIN_WALLPAPER_READS count="<<foregroundReads<<'\n';
+ check(fixturePosts.empty()&&fixturePostFailures.empty()&&!g_steamWallpaperForegroundPending&&foregroundReads==0,
+       "missing main WebView skips all 64 foreground reads without posting or scheduling another wake");
+ g_view=&fixtureView;wake();
+ check(fixturePosts.size()==1&&lastIs(foregroundProof)&&foregroundReads==1,"next wake re-reads and delivers proof when the main WebView becomes available");
  auto before=fixturePosts.size();for(unsigned i=0;i<64;++i)wake();
  check(fixturePosts.size()==before,"successful foreground notification is deduplicated during 64 repeated wakes");
  foregroundProof["revision"]=2;fixturePostResult=E_FAIL;wake();
@@ -120,6 +134,26 @@ static void checkWallpaperDelivery(){
  foregroundProof["revision"]=3;fixturePostResult=E_FAIL;wake();
  foregroundProof={{"current",false},{"revision",4}};fixturePostResult=S_OK;before=fixturePosts.size();wake();wake();
  check(fixturePosts.size()==before+1&&lastIs(foregroundProof),"new revocation supersedes failed active proof and is deduplicated after acceptance");
+ before=fixturePosts.size();const auto readsBeforeGap=foregroundReads;
+ g_view=nullptr;wake();wake();
+ check(fixturePosts.size()==before&&foregroundReads==readsBeforeGap&&!g_steamWallpaperForegroundPending,
+       "observed main WebView gap skips reading even after an accepted notification");
+ g_view=&fixtureView;wake();wake();
+ check(fixturePosts.size()==before+1&&lastIs(foregroundProof)&&foregroundReads==readsBeforeGap+2,
+       "reappearing main WebView receives the unchanged current revocation once");
+ before=fixturePosts.size();++g_gyroTelemetryDocument;wake();wake();
+ check(fixturePosts.size()==before+1&&lastIs(foregroundProof),
+       "replacement document on the same WebView receives an unchanged proof once");
+ before=fixturePosts.size();++g_webviewGeneration;wake();wake();
+ check(fixturePosts.size()==before+1&&lastIs(foregroundProof),
+       "new WebView generation with the same navigation ID receives an unchanged proof once");
+ before=fixturePosts.size();foregroundProof["revision"]=5;
+ replaceDocumentDuringForegroundRead=true;wake();
+ check(fixturePosts.size()==before&&!g_steamWallpaperForegroundPending,
+       "document changed during a proof read discards that publication without scheduling another wake");
+ foregroundProof["revision"]=6;before=fixturePosts.size();wake();wake();
+ check(fixturePosts.size()==before+1&&lastIs(foregroundProof),
+       "the next existing wake delivers current proof once after a read raced replacement");
 }
 template<class F>static bool until(F condition){const auto end=GetTickCount64()+2500;while(!condition()){if(GetTickCount64()>=end)return false;Sleep(2);}return true;}
 static void signal(const Session& s,const char* mode,const char* epoch="document-a:1",bool loaded=true,bool update=false){
@@ -194,6 +228,66 @@ int main(int argc,char** argv){try{
   g_deckyMirrorBroker.connected=false;
   productionStableBigPicture(old);
   check(wallpaperWakeSignals==wallpaperBefore+1,"detaching the peer stops only the passive wallpaper wake");
+ }
+ {
+  const auto wallpaperBefore=wallpaperWakeSignals,uiBefore=modeUiNotifications;
+  for(unsigned i=0;i<64;++i)productionModeSettled(old);
+  std::cout<<"PASSIVE_SETTLED_WALLPAPER_WAKE repeated=64 actual="<<wallpaperWakeSignals-wallpaperBefore<<'\n';
+  check(wallpaperWakeSignals==wallpaperBefore,"passive UI settlement without a peer posts no wallpaper wake");
+  check(modeUiNotifications==uiBefore+64,"passive UI settlement still releases all waiting UI requests");
+  g_deckyMirrorBroker.connected=true;
+  const auto connectedBefore=wallpaperWakeSignals;
+  productionModeSettled(old);
+  check(wallpaperWakeSignals==connectedBefore+1&&modeUiNotifications==uiBefore+65,"a connected wallpaper peer still gets the passive settlement wake");
+  productionModeSettled(newer);
+  check(wallpaperWakeSignals==connectedBefore+1&&modeUiNotifications==uiBefore+65,"wrong Steam session cannot publish a settlement wake");
+  g_deckyMirrorBroker.connected=false;
+ }
+ {
+  auto& runtime=g_deckySidebarRuntime.state;
+  auto& exhaustedIdentity=g_deckySidebarRuntime.exhaustedIdentity;
+  const auto originalRuntime=runtime;
+  const auto originalMode=g_steamModeObserver.current();
+  auto stale=originalMode;
+  stale["deckyFrontendLoaded"]=true;
+  stale.erase("deckyUpdateResidue");
+  runtime.phase="waiting-manual-steam";runtime.reason="decky-context-already-loaded";
+  g_steamModeObserver.set(stale);
+  auto before=consumerWakes;
+  productionStableBigPicture(old);
+  check(consumerWakes==before+1,"pre-exhaustion stable proof retains its admission wake");
+  runtime.connectionExhaustedAtPower=currentPowerGeneration();
+  exhaustedIdentity=ymcc::deckyupdate::ticket(old)+":"+std::to_string(old.account)+":"+std::to_string(currentPowerGeneration());
+  const auto healthBefore=connectionWakes;
+  before=consumerWakes;
+  for(unsigned i=0;i<64;++i)productionStableBigPicture(old);
+  std::cout<<"EXHAUSTED_ADMISSION_WAKE repeated=64 actual="<<consumerWakes-before<<'\n';
+  check(consumerWakes==before,"exhausted stale document avoids duplicate launch admission wakes");
+  check(connectionWakes==healthBefore+64,"exhausted stale document preserves closed-socket health notifications");
+  runtime.connectionExhaustedAtPower=currentPowerGeneration()+1;
+  before=consumerWakes;
+  productionStableBigPicture(old);
+  check(consumerWakes==before+1,"an exhaustion record for a different power generation does not suppress admission");
+  runtime.connectionExhaustedAtPower=currentPowerGeneration();
+  auto otherAccount=old;++otherAccount.account;
+  g_steamSettingsObserver.session=otherAccount;
+  before=consumerWakes;
+  productionStableBigPicture(otherAccount);
+  check(consumerWakes==before+1,"same Steam process with a changed account does not inherit the suppression");
+  g_steamSettingsObserver.session=old;
+  stale["deckyFrontendLoaded"]=false;g_steamModeObserver.set(stale);
+  before=consumerWakes;
+  productionStableBigPicture(old);
+  check(consumerWakes==before+1,"a document now proven unloaded still wakes admission");
+  stale["deckyFrontendLoaded"]=true;
+  stale["deckyUpdateResidue"]={{"protocol",1},{"active",true},{"bridgePresent",true},
+    {"frontendBuildId",std::string(64,'a')},{"loaderVersion",ymcc::deckyidentity::version}};
+  g_steamModeObserver.set(stale);
+  before=consumerWakes;
+  productionStableBigPicture(old);
+  check(consumerWakes==before+1,"a matching retained frontend can still wake admission");
+  exhaustedIdentity.clear();
+  runtime=originalRuntime;g_steamModeObserver.set(originalMode);
  }
  // General policy: Steam may predate YMCC, offline/FSE/manual-origin are
  // not prerequisites. Loaded/foreign/unknown pages still cannot be injected.

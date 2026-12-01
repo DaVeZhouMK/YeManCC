@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 const sha=text=>createHash('sha256').update(text).digest('hex');
-const declaration="static void fixtureRecordCheckProgress(const json& row){\n if(g_yemanccDataDir.empty())throw std::logic_error(\"progress-root-required\");\n static std::ofstream stream{fspath::path(g_yemanccDataDir)/L\"native-check-progress.jsonl\",std::ios::binary|std::ios::out};\n if(!stream)throw std::runtime_error(\"progress-open-failed\");\n stream<<row.dump()<<'\\n';stream.flush();if(!stream)throw std::runtime_error(\"progress-write-failed\");\n}\n";
+const declaration="static void fixtureRecordCheckProgress(const json& row){\n const auto completedAtMs=GetTickCount64();\n if(g_yemanccDataDir.empty())throw std::logic_error(\"progress-root-required\");\n static std::ofstream stream{fspath::path(g_yemanccDataDir)/L\"native-check-progress.jsonl\",std::ios::binary|std::ios::out};\n if(!stream)throw std::runtime_error(\"progress-open-failed\");\n auto observation=row;observation[\"completedAtTickMs\"]=completedAtMs;\n stream<<observation.dump()<<'\\n';stream.flush();if(!stream)throw std::runtime_error(\"progress-write-failed\");\n}\n";
 const marker='static void check(bool good,const char* name){';
 const tail="if(!good)failures.push_back({{\"case\",owner},{\"assertion\",name},{\"sourceOrdinal\",ordinal},{\"nameOccurrence\",occurrence},{\"checkIndex\",checks}});}";
 // Opt-in diagnostic endpoint. Each completed original assertion is copied to a

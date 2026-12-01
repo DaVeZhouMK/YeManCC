@@ -156,6 +156,8 @@ The original update-recovery producer executes `retainedSessionRepairTests` as a
 
 生产者同步执行 `tools/decky_resource_cache_selftest.mjs` 和 `tools/decky_resource_worker_selftest.mjs`。前者正式缓存24项，含缺失/同长度损坏/缓存损坏再填充/占用/取消/路径保护；后者同一EXE私有入口、真实Job和pipe，含EOF、卡死、Runtime OFF和Ready实际消费者，原3200ms不放宽。官方Loader只作为原字节数据缓存/还原，不执行。缓存没有独立来源权威，不绕过配套清单、OFF、电源、崩溃预算或Steam页面准入。
 
+Loader 缓存失败可通过 `tools/decky_resource_cache_selftest.mjs <new-evidence-directory> --loader-diagnostic` 单独复测，放在原有外层时间与进程守卫内执行。只选原用例并编译一次；`positive/native.json` 分列准备耗时、截止拒绝、Ready 和缓存可用状态，原 2500 ms 准入及还原断言不变。通过时只生成 `LOADER-DIAGNOSTIC.json`，不生成完整缓存回执。默认原组、负例和发布流程不受影响。
+
 PS事务增加晚到回滚竞争和Windows5.1直接源码编码回归；测试只映射真实Mutex命名空间，禁止争抢用户正式维护锁。发布Build为每次资源回归创建新的证据路径，保留旧原件。最新严格父门INCOMPLETE保留两组typed迁移缺口，单项绿不能作为整体或安装版通过。证据：本轮REPORT.md。
 
 

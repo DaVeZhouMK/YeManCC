@@ -647,7 +647,7 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
             {
                 writer.WritePropertyName("usbipTransportSummary");
                 writer.WriteStartObject();
-                writer.WriteNumber("version", 2);
+                writer.WriteNumber("version", 3);
                 writer.WriteBoolean("completePayloadRetained", false);
                 int truncatedStrings = 0, invalidScalars = 0;
                 CopyScalars(writer, transport, new[] { "controllerGenerationCurrentBefore",
@@ -678,8 +678,9 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
                     writer.WriteEndObject();
                 }
                 else writer.WriteNullValue();
-                writer.WriteNumber("stringsTruncated", truncatedStrings);
-                writer.WriteNumber("invalidScalarsOmitted", invalidScalars);
+                // In v3 only, absent projection counters encode zero.
+                if (truncatedStrings != 0) writer.WriteNumber("stringsTruncated", truncatedStrings);
+                if (invalidScalars != 0) writer.WriteNumber("invalidScalarsOmitted", invalidScalars);
                 writer.WriteEndObject();
             }
             if (original.RootElement.TryGetProperty("steamDeckPadSubmissions", out var audit) &&

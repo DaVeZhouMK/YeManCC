@@ -2,12 +2,16 @@
 // One-shot, read-only collection for a user-requested export. Never starts Steam,
 // scans libraries/drives, changes a log gate, or follows directory reparse points.
 #include <windows.h>
+#include <bcrypt.h>
+#pragma comment(lib,"bcrypt.lib")
 #include "steam_installation_facts.h"
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <utility>
 
@@ -123,12 +127,19 @@ inline SteamLogs collectSteamLogs(const steaminfo::Facts& facts) {
 // Snapshot exactly the length observed at open, not an indefinitely growing log.
 // FILE_SHARE_DELETE permits Steam rotation; failures never modify the source.
 struct SnapshotCopyEvidence {
+    struct TdpFlushWitness {
+        bool observed = false, flushed = false;
+        unsigned pendingRowsBefore = 0;
+        std::uint64_t failuresBefore = 0, failuresAfter = 0;
+    } tdpFlush;
     const char* stage = "not-started";
     bool sourceSizeKnown = false, destinationCreated = false, copyComplete = false;
     unsigned long long sourceBytesAtOpen = 0, successfulReadBytes = 0, successfulWriteBytes = 0;
     unsigned long long readCalls = 0, writeCalls = 0;
     const char* writerBoundaryField = nullptr;
     const char* writerBoundaryState = nullptr;
+    const char* sourceReadDigestState = nullptr;
+    std::array<unsigned char, 32> sourceReadSha256{};
 };
 using SnapshotSourceSync = std::function<bool(const std::function<void()>&)>;
 inline bool disappearedRotatedSnapshot(const std::wstring& source,
@@ -197,6 +208,25 @@ inline bool snapshotSharedLog(const fs::path& source, const fs::path& destinatio
     HANDLE output = CreateFileW(winPath(destination).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (output == INVALID_HANDLE_VALUE) { error = GetLastError(); return false; }
     if (evidence) evidence->destinationCreated = true;
+    struct CopyDigest {
+        BCRYPT_ALG_HANDLE algorithm = nullptr;
+        BCRYPT_HASH_HANDLE hash = nullptr;
+        ~CopyDigest() {
+            if (hash) BCryptDestroyHash(hash);
+            if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
+        }
+    } digest;
+    constexpr LONGLONG digestLimit = 8 * 1024 * 1024;
+    bool hashing = false;
+    if (evidence && writerSync && writerBoundaryField &&
+            std::string_view(writerBoundaryField) == "tdpDetailWriterBoundary") {
+        if (size.QuadPart > digestLimit) evidence->sourceReadDigestState = "size-limit";
+        else {
+            evidence->sourceReadDigestState = "unavailable";
+            hashing = BCryptOpenAlgorithmProvider(&digest.algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0 &&
+                BCryptCreateHash(digest.algorithm, &digest.hash, nullptr, 0, nullptr, 0, 0) >= 0;
+        }
+    }
     std::array<char, 65536> buffer{};
     LONGLONG remaining = size.QuadPart;
     bool ok = true;
@@ -210,6 +240,8 @@ inline bool snapshotSharedLog(const fs::path& source, const fs::path& destinatio
             error = readOk ? ERROR_HANDLE_EOF : GetLastError();
             if (!error) error = ERROR_HANDLE_EOF; ok = false; break;
         }
+        if (hashing && BCryptHashData(digest.hash, reinterpret_cast<PUCHAR>(buffer.data()), read, 0) < 0)
+            hashing = false;
         DWORD written = 0;
         if (evidence) { evidence->stage = "destination-write"; ++evidence->writeCalls; }
         const BOOL writeOk = WriteFile(output, buffer.data(), read, &written, nullptr);
@@ -224,7 +256,12 @@ inline bool snapshotSharedLog(const fs::path& source, const fs::path& destinatio
     if (!CloseHandle(output) && ok) { error = GetLastError(); ok = false; }
     sourceHandle.close();
     if (!ok) DeleteFileW(winPath(destination).c_str()); // only this CREATE_NEW fixture/staging file
-    if (evidence && ok) { evidence->stage = "copied"; evidence->copyComplete = true; }
+    if (evidence && ok) {
+        evidence->stage = "copied"; evidence->copyComplete = true;
+        if (hashing && BCryptFinishHash(digest.hash, evidence->sourceReadSha256.data(),
+                static_cast<ULONG>(evidence->sourceReadSha256.size()), 0) >= 0)
+            evidence->sourceReadDigestState = "reported";
+    }
     return ok;
 }
 } // namespace ymcc::logexport

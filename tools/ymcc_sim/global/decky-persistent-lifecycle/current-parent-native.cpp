@@ -122,6 +122,7 @@ static struct {Session sessionSnapshot()const{return {};}} g_steamSettingsObserv
 static struct {
  unsigned reads=0;void requestRefresh(const Session&){++reads;}
  bool requestDeckyResumeRefresh(const Session&,const ymcc::sleeppower::SharedPowerV1&,std::string*){return false;}
+ bool refreshQueuedDeckyResume(const Session&,const ymcc::sleeppower::SharedPowerV1&){return true;}
 } g_steamModeObserver;
 
 static unsigned long long currentPowerGeneration(){return powerGeneration;}

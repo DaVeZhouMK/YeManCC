@@ -14,15 +14,21 @@ export function parseFinalStages(text,expectedPid){
   for(const line of lines){
    if(!line)throw Error('STAGE_EMPTY_ROW');const row=JSON.parse(line);
    if(row.schemaVersion!==1||row.pid!==expectedPid||!Number.isSafeInteger(row.tid)||row.tid<=0||!Number.isSafeInteger(row.tickMs)||row.tickMs<0||!Number.isSafeInteger(row.bytes)||row.bytes<0||!Number.isSafeInteger(row.lost)||row.lost!==0||typeof row.qpc!=='string'||!/^\d{1,20}$/.test(row.qpc)||typeof row.qpcFrequency!=='string'||!/^\d{1,20}$/.test(row.qpcFrequency)||BigInt(row.qpcFrequency)<=0n)throw Error('STAGE_IDENTITY_OR_CLOCK_UNPROVEN');
-   if(rows.length){const old=rows.at(-1);if(row.tid!==old.tid||row.qpcFrequency!==old.qpcFrequency||BigInt(row.qpc)<BigInt(old.qpc)||row.tickMs<old.tickMs)throw Error('STAGE_CLOCK_OR_THREAD_CHANGED');}
+   if(row.tickBasis!==undefined&&row.tickBasis!=='windows-unshifted')throw Error('STAGE_TICK_BASIS_UNKNOWN');
+   if(rows.length){const old=rows.at(-1);if(row.tid!==old.tid||row.tickBasis!==old.tickBasis||row.qpcFrequency!==old.qpcFrequency||BigInt(row.qpc)<BigInt(old.qpc)||row.tickMs<old.tickMs)throw Error('STAGE_CLOCK_OR_THREAD_CHANGED');}
    if(thrown)throw Error('STAGE_AFTER_THROW');
    if(row.stage==='serialize-throw'&&steps[cursor]==='serialize-end'){thrown=true;}
    else{if(row.stage!==steps[cursor])throw Error('STAGE_SEQUENCE_CHANGED');++cursor;}
    rows.push(row);
   }
   const elapsed=(from,to)=>{const a=rows.find(r=>r.stage===from),b=rows.find(r=>r.stage===to);if(!a||!b)return null;return Number((BigInt(b.qpc)-BigInt(a.qpc))*1000000n/BigInt(a.qpcFrequency))/1000;};
-  const phases={bodyMs:elapsed('body-start','body-return'),reportConstructionMs:elapsed('body-return','report-built'),serializationMs:elapsed('serialize-start','serialize-end'),reportWriteEnvelopeMs:elapsed('report-write-start','report-write-end'),observedThroughMainReturnMs:elapsed('body-start','main-return')};
-  return{status:thrown?'OBSERVED_SERIALIZATION_THROW':cursor===steps.length?'OBSERVED_THROUGH_MAIN_RETURN':'OBSERVED_PREFIX',rows,lastStage:rows.at(-1).stage,phases,serializationBytes:rows.find(r=>r.stage==='serialize-end')?.bytes??null,scope:'Only measured original fixture phases. A missing end is not proof of deadlock. main-return is not OS exit, resource destruction, or physical return.',naturalExitProven:false,resourceReleaseProven:false,acceptanceGranted:false};
+  const spans=[['bodyMs','body-start','body-return'],['reportConstructionMs','body-return','report-built'],['serializationMs','serialize-start','serialize-end'],['reportWriteEnvelopeMs','report-write-start','report-write-end'],['observedThroughMainReturnMs','body-start','main-return']];
+  const phases=Object.fromEntries(spans.map(([key,from,to])=>[key,elapsed(from,to)]));
+  const tickBasis=rows[0].tickBasis??'legacy-unqualified';
+  const tickPhases=tickBasis==='windows-unshifted'?Object.fromEntries(spans.map(([key,from,to])=>{
+   const a=rows.find(r=>r.stage===from),b=rows.find(r=>r.stage===to);return [key,a&&b?b.tickMs-a.tickMs:null];
+  })):null;
+  return{status:thrown?'OBSERVED_SERIALIZATION_THROW':cursor===steps.length?'OBSERVED_THROUGH_MAIN_RETURN':'OBSERVED_PREFIX',rows,lastStage:rows.at(-1).stage,phases,tickBasis,tickPhases,serializationBytes:rows.find(r=>r.stage==='serialize-end')?.bytes??null,scope:'Only measured original fixture phases. Legacy ticks may include fixture offsets. A missing end is not proof of deadlock. main-return is not OS exit, resource destruction, or physical return.',naturalExitProven:false,resourceReleaseProven:false,acceptanceGranted:false};
  }catch(error){return failure('STAGE_INVALID:'+error.message);}
 }
 export function captureFinalStages(runtimeRoot,expectedPid){

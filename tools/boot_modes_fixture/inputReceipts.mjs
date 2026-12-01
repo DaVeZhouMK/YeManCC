@@ -13,7 +13,7 @@ const evidence=(a,states={})=>{
   hostEpoch:request.target?'3':'0',powerGeneration:request.target?'2':'0',outputSequence:request.target?'21':'0',
   sourceSequence:request.target?'20':'0',sourceIdentity:1,sourceTopology:2,
   meaning:'current-config-local-host-frame;not-game-consumption',...states};
- return {virtualOutput:{requestedPersona:request.persona,boundPersona:request.persona,hostEpoch:3,hostAlive:true,
+ return {inputReceiptPowerScope:[2,0,0],virtualOutput:{requestedPersona:request.persona,boundPersona:request.persona,hostEpoch:3,hostAlive:true,
   prepared:request.target,neutralized:true,frameAccepted:true,sourceLive:true,sourceCurrent:true,
   physicalReturnPending:false,physicalReturnFailed:false,inputApplication:proof}};
 };
@@ -67,7 +67,7 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
     const visible=a.model.normalizeBootStartupResult(legacy,legacy.boot);assert.equal(visible.status,'partial');
     assert.equal(visible.modules.input.state,'saved');assert.equal(visible.modules.gyro.state,'saved');
     q.settings.extensions.bootModesStartupResult=visible;
-    const actions=q.calls.filter(row=>!['settings.update','ipc.input.shortcutRuntime.get','ipc.input.gameOverride.session'].includes(row.op)).length;
+    const actions=q.calls.filter(row=>!['settings.update','ipc.power.lifecycle','ipc.input.shortcutRuntime.get','ipc.input.gameOverride.session'].includes(row.op)).length;
     await emit(a,evidence(a,{gyroState:'waiting'}));
     assert.equal(result(q).modules.input.state,'active');assert.equal(result(q).modules.gyro.state,'saved');
     assert.equal(q.settings.input.applyStatus,'host-acknowledged');assert.notEqual(q.settings.input.appliedRevision,q.settings.input.revision);
@@ -77,7 +77,7 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
     assert.equal(q.settings.input.appliedConfigHash,result(q).modules.input.requested.inputApplication.hash);
     assert(!result(q).pending.some(row=>row.includes('本次配置的原生')));
     const count=writes(q);for(let n=0;n<5;n++)await emit(a);assert.equal(writes(q),count);
-    assert.equal(q.calls.filter(row=>!['settings.update','ipc.input.shortcutRuntime.get','ipc.input.gameOverride.session'].includes(row.op)).length,actions);
+    assert.equal(q.calls.filter(row=>!['settings.update','ipc.power.lifecycle','ipc.input.shortcutRuntime.get','ipc.input.gameOverride.session'].includes(row.op)).length,actions);
     rows.push({mode:id,separateInputGyro:true,duplicateWrites:0,businessReplays:0});
    }finally{stop();a.boot.cancelBootModeLaunches();a.boot.cancelBootModeDeferredMouse();}
    assert.equal(q.ipcListenerCount('gamepad.state'),0);assert.equal(q.ipcListenerCount('input.shortcutRuntime'),0);
@@ -129,13 +129,15 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
  });
  await test('input receipt suppresses unknown temporary owners while ignoring retired game overlays',async()=>{
   const a=await runtimeBundle(out),q=a.ports;await start(a,'global');
-  let release;const held=new Promise(resolve=>release=resolve);q.hooks.shortcutRead=()=>held;
+  let release;const held=new Promise(resolve=>release=resolve);let reads=0;q.hooks.shortcutRead=()=>++reads===1?held:undefined;
   const stop=a.boot.observeBootModeRuntimeReceipts();
   try{
    await emit(a);assert.equal(result(q).modules.input.state,'saved');
    const normal={active:false,persona:'elite',virtualEnabled:true,gyroEnabled:true};
-   await q.emitMemoryIpc('input.shortcutRuntime',{...normal,active:true});release();await settle();
+   q.state.shortcutRuntime={...normal,active:true};
+   await q.emitMemoryIpc('input.shortcutRuntime',q.state.shortcutRuntime);release();await settle();
    await emit(a,evidence(a,{outputSequence:'22'}));assert.equal(result(q).modules.input.state,'saved');
+   q.state.shortcutRuntime=normal;
    await q.emitMemoryIpc('input.shortcutRuntime',normal);await settle();assert.equal(result(q).modules.input.state,'saved');
    q.settings.input.gameOverride={sessionId:'fixture-native-session-1',identity:'game-1',outputTarget:{persona:'elite'},gyroMotion:{enabled:true}};
    const request=a.inputReceipts.inputApplicationRequest(q.settings.input);
@@ -147,6 +149,62 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
    assert.equal(q.calls.filter(row=>row.op==='ipc.input.gameOverride.session').length,0);
    return {unknownOwnerRejected:true,lateInitialReadRejected:true,temporaryRejected:true,matchingSessionOverlayIgnored:true,staleGameNotOwner:true};
   }finally{release();stop();}
+ });
+ await test('input receipt retires a queued commit and rejoins an out-of-order Ready',async()=>{
+  const a=await runtimeBundle(out),q=a.ports;await start(a,'global');
+  const stop=a.boot.observeBootModeRuntimeReceipts();
+  let release;
+  try{
+   await settle();
+   let entered;
+   const atCommit=new Promise(resolve=>entered=resolve);
+   const hold=new Promise(resolve=>release=resolve);
+   q.hooks.inputReceiptCommit=async()=>{entered();await hold;};
+   const old=evidence(a);
+   await emit(a,old);await atCommit;
+   const resumed={...q.defaultReceiptPower,generation:3,suspendSerial:1,observedNotificationSequence:2,publicationRevision:3};
+   const suspending={...resumed,phase:'suspending',hardwareWritesAllowed:false,notificationPending:true,publicationRevision:2};
+   const power=async value=>{q.state.powerLifecycle=value;await q.emitMemoryIpc('power.lifecycleChanged',value);await settle();};
+   await power(suspending);release();await settle();delete q.hooks.inputReceiptCommit;
+   assert.equal(result(q).modules.input.state,'saved','suspend retires a receipt waiting to commit');
+   await emit(a,old);assert.equal(result(q).modules.input.state,'saved');
+   const fresh={...evidence(a,{powerGeneration:'3'}),inputReceiptPowerScope:[3,1,2]};
+   await emit(a,fresh);assert.equal(result(q).modules.input.state,'saved','early current proof cannot open admission');
+   await emit(a,old);
+   await power(resumed);
+   assert.equal(result(q).modules.input.state,'active','matching public Ready can consume the early current proof');
+   const count=writes(q);await emit(a,old);await emit(a,fresh);assert.equal(writes(q),count);
+   return {retiredCommit:true,oldScopeRejected:true,earlyCurrentScopeRecovered:true,duplicateWrites:0};
+  }finally{release?.();stop();}
+ });
+ for(const oldRead of [false,true]) await test(oldRead?'input receipt recovers after an older public Ready readback':'input receipt recovers when the new public Ready publication is lost',async()=>{
+  const a=await runtimeBundle(out),q=a.ports;await start(a,'global');
+  const stop=a.boot.observeBootModeRuntimeReceipts();
+  let release;
+  try{
+   await settle();
+   let entered;
+   const atCommit=new Promise(resolve=>entered=resolve);
+   const hold=new Promise(resolve=>release=resolve);
+   q.hooks.inputReceiptCommit=async()=>{entered();await hold;};
+   await emit(a,evidence(a));await atCommit;
+   const ready={...q.defaultReceiptPower,generation:3,suspendSerial:1,observedNotificationSequence:2,publicationRevision:3};
+   q.state.powerLifecycle=oldRead?q.defaultReceiptPower:{...ready,phase:'resuming',hardwareWritesAllowed:false};
+   const fresh={...evidence(a,{powerGeneration:'3',outputSequence:'22'}),inputReceiptPowerScope:[3,1,2]};
+   const reads=()=>q.calls.filter(row=>row.op==='ipc.power.lifecycle').length;
+   const initialReads=reads();await emit(a,fresh);
+   release();await settle();delete q.hooks.inputReceiptCommit;
+   assert.equal(result(q).modules.input.state,'saved','a newer controller scope prevents the queued old receipt from committing');
+   assert(reads()>initialReads,'the controller scope requests an authoritative read');
+   q.state.powerLifecycle=ready;
+   for(let n=0;n<100&&result(q).modules.input.state==='saved';n++) await new Promise(resolve=>setTimeout(resolve,20));
+   assert.equal(result(q).modules.input.state,'active','a readback of matching Ready releases the held receipt');
+   assert.equal(result(q).modules.input.proof.outputSequence,'22');
+   const count=writes(q),confirmedReads=reads();
+   await emit(a,evidence(a));await emit(a,fresh);
+   assert.equal(writes(q),count);assert.equal(reads(),confirmedReads);
+   return {oldReceiptRetired:true,unpublishedReadyReadBack:true,duplicateWrites:0};
+  }finally{release?.();stop();}
  });
  await test('input receipt caches early proof until startup result exists and renderer restart never replays actions',async()=>{
   const a=await runtimeBundle(out),q=a.ports,stop=a.boot.observeBootModeRuntimeReceipts();let early=0;

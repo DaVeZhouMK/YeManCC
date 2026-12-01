@@ -8,7 +8,15 @@ const validHash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(va
 const relativeFile = value => typeof value === 'string' && value.length > 0 && !path.isAbsolute(value) && !/[\0\r\n]/.test(value) && !value.split(/[\\/]/).some(part => part === '..' || part === '');
 const productFile = value => relativeFile(value) && /^(src|native|InputHost|FanLab|capabilities|CustomSteamLibrary|decky-plugin|PowerControl|GamepadPrerequisites)\//.test(value);
 const inside = (root, target) => { const rel = path.relative(root, target); return rel === '' || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep)); };
-const successful = row => row && (row.passed === true || row.pass === true || row.ok === true || row.allPassed === true || /^(PASS|ALL_PASS)$/.test(row.status ?? '')) && ![row.passed,row.pass,row.ok,row.allPassed].includes(false) && (row.status === undefined || /^(PASS|ALL_PASS)$/.test(row.status)) && (row.verdict === undefined || /^(PASS|ALL_PASS)$/.test(row.verdict)) && !(row.exitCode > 0 || row.failedCount > 0 || row.fakeGreen === true);
+// Nested measurements can describe an intentional child failure; only this receipt's outcome gates it.
+const successful = row => row &&
+  (row.passed === true || row.pass === true || row.ok === true || row.allPassed === true || /^(PASS|ALL_PASS)$/.test(row.status ?? '')) &&
+  ![row.passed,row.pass,row.ok,row.allPassed].includes(false) &&
+  (row.status === undefined || /^(PASS|ALL_PASS)$/.test(row.status)) &&
+  (row.verdict === undefined || /^(PASS|ALL_PASS)$/.test(row.verdict)) &&
+  (row.exitCode === undefined || row.exitCode === 0) &&
+  !(row.failedCount > 0 || row.fakeGreen === true || row.timedOut === true || row.cancelled === true || row.skipped === true ||
+    row.executedThisRun === false || row.actualPassedThisRun === false);
 export const LIFECYCLE_GATE_SOURCES = Object.freeze(['tools/ymcc_sim/global/capability-lifecycle/index.mjs']);
 export const EXIT_REQUIREMENTS = Object.freeze(['destroyOnExit','destroyWhenStopStalls','preventResurrectionAfterExit','explicitOffStaysOff']);
 export const PERSISTENT_REQUIREMENTS = Object.freeze(['recoverAfterSleep','recoverAfterTransientFailure','respectRecoveryLimits']);
@@ -94,6 +102,7 @@ function auditComponents(repoRoot,adapters,actual,report){
   const result=actual.get(adapter.id);
   if(component.persistence==='unknown'){row.diagnostics.push({code:'LIFECYCLE_CLASSIFICATION_UNRESOLVED'});continue;}
   if(!result){row.diagnostics.push({code:'LIFECYCLE_COMPONENT_EXECUTION_MISSING'});continue;}
+  if(result.status==='NOT_RUN'||result.status==='NOT_RUN_BUDGET'){row.diagnostics.push({code:'LIFECYCLE_COMPONENT_NOT_RUN',reason:result.reason});continue;}
   if(!originalExecutionAccepted(result)){row.componentExecutionStatus=result.status==='FAIL'?'FAIL':'NOT_ACCEPTED';row.diagnostics.push({code:'LIFECYCLE_COMPONENT_ORIGINAL_EXECUTION_NOT_ACCEPTED'});continue;}
   try{
    if(!adapter.resultFiles?.includes(component.evidenceFile))throw Error('LIFECYCLE_COMPONENT_RESULT_NOT_REQUIRED');
@@ -135,6 +144,7 @@ export function auditLifecycleAcceptance({repoRoot, adapters = [], results = [],
       report.features.push(row);
       if (feature.persistence === 'unknown') {row.diagnostics.push({code:'LIFECYCLE_CLASSIFICATION_UNRESOLVED'});continue;}
       if (!result) {row.diagnostics.push({code:'LIFECYCLE_RUNTIME_EVIDENCE_MISSING'});continue;}
+      if (result.status==='NOT_RUN'||result.status==='NOT_RUN_BUDGET') {row.diagnostics.push({code:'LIFECYCLE_RUNTIME_NOT_RUN',reason:result.reason});continue;}
       if (result.status !== 'PASS' || result.exitCode !== 0 || result.signal || result.timedOut || result.launchError || result.sourceChanged || result.candidateArtifactChanged || result.requiredEvidenceMissing || result.requiredEvidenceFailed || result.outputTruncated || result.buildError || result.missingInputs) {row.diagnostics.push({code:'LIFECYCLE_ORIGINAL_EXECUTION_NOT_ACCEPTED'});}
       try {
         if (!adapter.resultFiles?.includes(feature.evidenceFile)) throw Error('LIFECYCLE_RESULT_NOT_REQUIRED_BY_ADAPTER');

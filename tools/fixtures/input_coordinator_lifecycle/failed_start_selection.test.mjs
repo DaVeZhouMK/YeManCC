@@ -27,9 +27,12 @@ test('missing or ambiguous original case or dispatch is not projected',()=>{
 
 function example(){
  const timeline=['failed-start-candidate','failed-start-at9999','failed-start-at10000-before-reserve','failed-start-fallback-spent','failed-start-healthy-final']
-  .map(stage=>({stage,phase:'success',fallbackAttempts:1}));
+  .map((stage,i)=>({stage,requestId:1,elapsedMs:[0,9999,10000,10000,10000][i],
+   remainingMs:[30000,20001,20000,20000,0][i],phase:i===4?'success':'verifying',
+   fallbackAttempts:i<3?0:1,episodeAttempts:i<3?0:1,spent:i>=3}));
  return [{mode:'switch-recovery',exitCode:0,result:{status:'PASS',forbiddenIo:0,failures:[],checks:originalGrammar.length,
-  cases:[{name:failedStartCase,timeline,cleanup:{hostHandle:false,prepared:false,quarantined:false}}],
+  cases:[{name:failedStartCase,timeline,cleanup:{hostHandle:false,prepared:false,quarantined:false,
+   active:false,creationPossible:false,journalActive:false,routeArmed:false}}],
   assertionTrace:originalGrammar.map((label,i)=>({case:failedStartCase,assertion:reviewed.labels[label],checkIndex:i+1,passed:true}))}}];
 }
 
@@ -39,6 +42,24 @@ test('only the original selected case with the actual assertion trace and releas
   r=>r[0].result.assertionTrace[1].passed=false,r=>r[0].result.cases[0].timeline.pop(),
   r=>r[0].result.cases[0].cleanup.hostHandle=true,r=>r[0].exitCode=3,r=>r[0].result.forbiddenIo=1]){
   const rows=example();mutate(rows);assert.equal(inspectFailedStartSelection(rows).status,'FAIL');
+ }
+});
+
+test('a green trace cannot override failed-start timing, ownership or teardown evidence',()=>{
+ for(const [label,mutate] of [
+  ['early charge',r=>{r.timeline[1].fallbackAttempts=1;}],
+  ['late inspection',r=>{r.timeline[2].elapsedMs=10001;}],
+  ['renewed deadline',r=>{r.timeline[3].remainingMs=30000;}],
+  ['different request',r=>{r.timeline[4].requestId=2;}],
+  ['second shared attempt',r=>{r.timeline[4].episodeAttempts=2;}],
+  ['active target',r=>{r.cleanup.active=true;}],
+  ['creation privilege retained',r=>{r.cleanup.creationPossible=true;}],
+  ['journal retained',r=>{r.cleanup.journalActive=true;}],
+  ['route still armed',r=>{r.cleanup.routeArmed=true;}],
+  ['cleanup fact missing',r=>{delete r.cleanup.routeArmed;}],
+ ]){
+  const rows=example();mutate(rows[0].result.cases[0]);
+  assert.equal(inspectFailedStartSelection(rows).status,'FAIL',label);
  }
 });
 

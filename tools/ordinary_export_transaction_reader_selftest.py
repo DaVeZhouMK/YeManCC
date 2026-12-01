@@ -557,9 +557,27 @@ class OrdinaryExportTransactionTests(unittest.TestCase):
   self.assertEqual(pair['legacyAttemptNameReferences'][0]['filenameAttempt'],1)
   self.assertIs(cross['legacyPublicAttemptPairs']['desktopFileCountProven'],False)
   self.assertTrue(all(x['state']=='terminal-in-another-archive' for x in cross['receipts']))
+  self.assertEqual(pair['operationTerminal'],dict(state='unique-terminal-projection',
+      receiptArchiveSha256=audits[0]['zipSha256'],terminalRows=1,terminalArchives=1,
+      reported=dict(ok=True,attempts=2,cleanupOk=False,reason='ok',exportElapsedMs=14600,archiveElapsedMs=4203),
+      windowsSystemPowerReportMs=10015))
+  self.assertEqual(cross['receipts'][0]['witnesses'][0]['archiveSha256'],audits[2]['zipSha256'])
   alias=dict(audits[0],zipPath=audits[1]['zipPath'])
   same,=a.legacy_public_archive_pairs([audits[0],alias])['pairs']
   self.assertEqual(same['state'],'same-archive-bytes-under-both-names')
+ def test_legacy_pair_does_not_borrow_unrelated_or_conflicting_terminal(self):
+  receipt=self.availability();name='YeManCC-logs-20261118-003719-7012-10256843-1.zip'
+  temp=name+'.attempt-7012-10266843-0-1.zip'
+  other=dict(self.terminal(),exportOperation=self.operation(ordinal='2'))
+  conflicting=dict(self.terminal(),writerProcessCreation100ns='134394066260992256')
+  for rows,state in (([other],'terminal-not-observed'),
+                     ([conflicting],'ambiguous-or-conflicting-terminal')):
+   with self.subTest(state=state):
+    cross,_=self.cross_view([(receipt,[]),(receipt,[]),(None,rows)],basenames=[name,temp,'later.zip'])
+    pair,=cross['legacyPublicAttemptPairs']['pairs']
+    self.assertEqual(pair['operationTerminal']['state'],state)
+    self.assertEqual(pair['operationTerminal']['reported'],{})
+    self.assertIsNone(pair['operationTerminal']['windowsSystemPowerReportMs'])
  def test_legacy_filename_must_match_receipt_identity_and_identical_availability_bytes(self):
   receipt=self.availability();name='YeManCC-logs-20261118-003719-7012-10256843-1.zip'
   temp=name+'.attempt-7012-10266843-0-1.zip'

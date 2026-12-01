@@ -47,9 +47,18 @@ public:
             const auto& type=*tag->get_ptr<const Json::string_t*>();
             if(type!="wallpaper"&&type!="wallpaper-ready")return;
             std::unique_lock lock(mx_,std::try_to_lock);if(!lock||!value_.connected)return;
-            const auto enabled=message.find("enabled");if(enabled!=message.end()&&enabled->is_boolean()){value_.enabledKnown=true;value_.enabled=enabled->get<bool>();if(!value_.enabled)value_.frameQueued=false;}
             const auto seq=message.find("contextSeq");
-            if(type!="wallpaper"||seq==message.end()||!seq->is_number_unsigned()||seq->get<std::uint64_t>()!=value_.seq)return;
+            // A delayed selection reply must not overwrite the current CPU context.
+            const bool frame=type=="wallpaper";
+            if(seq==message.end()?frame:!seq->is_number_unsigned()||seq->get<std::uint64_t>()!=value_.seq)return;
+            const auto enabled=message.find("enabled");
+            if(enabled!=message.end()&&enabled->is_boolean()){
+                const bool next=enabled->get<bool>();
+                if(!value_.enabledKnown||value_.enabled!=next)value_.changeTick=now;
+                value_.enabledKnown=true;value_.enabled=next;
+                if(!next){value_.frameQueued=false;value_.kind="unknown";}
+            }
+            if(!frame)return;
             const auto e=message.find("entry");value_.frameQueued=e!=message.end()&&e->is_object();value_.kind="unknown";
             if(value_.frameQueued){const auto kind=e->value("kind",std::string{});if(kind=="video"||kind=="image")value_.kind=kind;}
             value_.changeTick=now;

@@ -48,6 +48,7 @@ function Get-BackendProcesses {if($script:Live){[pscustomobject]@{Id=42;Path=$sc
    get_themes {return $script:Rows}
    reset {
     $script:Reloads++;$script:Loads+=@((Get-ConfigHash (Join-Path $script:ThemeRoot 'YMCC Game Details\shared.css')))
+    $script:RoundLoads+=@((Get-ConfigHash (Join-Path $script:ThemeRoot 'Round\round-outline.css')))
     # Real CSSLoader scans every directory, including an empty retired folder.
     $invalid=@(Get-ChildItem -LiteralPath $script:ThemeRoot -Directory -Force|Where-Object {!(Test-Path -LiteralPath (Join-Path $_.FullName 'theme.json') -PathType Leaf)})
     if($invalid.Count){return [pscustomobject]@{fails=@($invalid|ForEach-Object {"Failed parsing '$($_.Name)': Folder does not look like a theme?"})}}
@@ -71,7 +72,20 @@ function Get-BackendProcesses {if($script:Live){[pscustomobject]@{Id=42;Path=$sc
  $themePath=Join-Path $legacyPack 'themes\YMCC Game Details\theme.json';$theme=Get-Content -LiteralPath $themePath -Raw -Encoding UTF8|ConvertFrom-Json;$theme.version='v1.0.0';[IO.File]::WriteAllText($themePath,($theme|ConvertTo-Json -Depth 12),(New-Object Text.UTF8Encoding($false)))
  $legacyFocusPath=Join-Path $legacyPack 'themes\Darken Unfocused Games\global.css'
  [IO.File]::WriteAllText($legacyFocusPath,'.BasicUI .appportrait_LibraryItemBox_WYgDg {filter:brightness(var(--ren-game-tile-brightness)) saturate(var(--ren-game-tile-saturate));}')
+ $roundPath='themes\Round\round-outline.css'
+ $roundCss=[IO.File]::ReadAllText((Join-Path $currentPack $roundPath))
+ $roundFallback='(?s)/\* Keep the gamepad outline inside the scroll clip across DOM focus handoff\. \*/.*?(?=/\* YMCC file receipt:)'
+ if([regex]::Matches($roundCss,$roundFallback).Count -ne 1){throw 'Current Round paint fallback missing or ambiguous'}
+ $legacyRound=[regex]::Replace($roundCss,$roundFallback,'')
+ $marker=[regex]::Match($legacyRound,'(?m)^/\* YMCC content receipt: exact bundled file revision\. \*/\r?\n:root \{ (--ymcc-content-[a-f0-9]{16}): 1; \}')
+ if(!$marker.Success){throw 'Round content marker missing'}
+ $sha=[Security.Cryptography.SHA256]::Create()
+ try{$bodyHash=([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($legacyRound.Substring(0,$marker.Index))))).Replace('-','').ToLowerInvariant()}
+ finally{$sha.Dispose()}
+ $legacyRoundProperty='--ymcc-content-'+$bodyHash.Substring(0,16)
+ [IO.File]::WriteAllText((Join-Path $legacyPack $roundPath),$legacyRound.Replace($marker.Groups[1].Value,$legacyRoundProperty),(New-Object Text.UTF8Encoding($false)))
  $manifestPath=Join-Path $legacyPack 'manifest.json';$manifest=Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8|ConvertFrom-Json
+ ($manifest.files|Where-Object path -eq 'Round/round-outline.css').contentProperty=$legacyRoundProperty
  foreach($file in $manifest.files){$path=Join-Path $legacyPack ('themes\'+$file.path);$file.sha256=(Get-ConfigHash $path).ToLowerInvariant();$file.bytes=(Get-Item -LiteralPath $path).Length}
  ($manifest.themes|Where-Object name -eq 'YMCC Game Details').version='v1.0.0'
  [IO.File]::WriteAllText($manifestPath,($manifest|ConvertTo-Json -Depth 16),(New-Object Text.UTF8Encoding($false)))
@@ -85,7 +99,7 @@ function Get-BackendProcesses {if($script:Live){[pscustomobject]@{Id=42;Path=$sc
  function New-Scenario([string]$Name,[switch]$NoOwner,[switch]$DisableDetails){
   $script:ThemeRoot=Join-Path $Out ($Name+'\themes');$script:PresetStateBase=Join-Path $Out ($Name+'\state');$script:PackRoot=$legacyPack
   New-Item -ItemType Directory -Path $script:ThemeRoot -Force|Out-Null
-  $script:Live=$false;$script:Editing=$false;$script:Reloads=0;$script:Loads=@();$script:Rows=@();$script:Mode='ok'
+  $script:Live=$false;$script:Editing=$false;$script:Reloads=0;$script:Loads=@();$script:RoundLoads=@();$script:Rows=@();$script:Mode='ok'
   if($NoOwner){Copy-Item -Path (Join-Path $legacyPack 'themes\*') -Destination $script:ThemeRoot -Recurse}
   else{Invoke-PresetPrepare|Out-Null;Complete-PresetReload}
   $round=Join-Path $script:ThemeRoot 'Round\config_USER.json';$value=Get-Content -LiteralPath $round -Raw -Encoding UTF8|ConvertFrom-Json;$value.active=$false;$value.Intensity='30px';$value|Add-Member -NotePropertyName fixture -NotePropertyValue @{nested='keep'} -Force;Write-ConfigAtomic $round ($value|ConvertTo-Json -Depth 12)
@@ -102,10 +116,14 @@ function Get-BackendProcesses {if($script:Live){[pscustomobject]@{Id=42;Path=$sc
  $before=Get-AppearanceStatus;$configs=@{};foreach($f in Get-ChildItem -LiteralPath $script:ThemeRoot -Filter config_USER.json -Recurse){$configs[$f.FullName]=(Get-ConfigHash $f.FullName)}
  Assert (!$before.packPrepared -and $before.packRepairRequired -and (Get-ConfigHash (Join-Path $script:ThemeRoot 'YMCC Game Details\shared.css')) -eq $legacy) 'Reproduce current package with a still-old owned CSSLoader user theme'
  Assert (![regex]::IsMatch([IO.File]::ReadAllText((Join-Path $script:ThemeRoot 'Art Hero\shared.css')),$inactiveRule)) 'Reproduce stale Art Hero without the inactive-image rule in the owned theme directory'
+ $roundTarget=Join-Path $script:ThemeRoot 'Round\round-outline.css'
+ $roundExpected=Get-ConfigHash (Join-Path $currentPack $roundPath)
+ Assert ((Get-ConfigHash $roundTarget) -eq (Get-ConfigHash (Join-Path $legacyPack $roundPath)) -and (Get-ConfigHash $roundTarget) -ne $roundExpected) 'Installed Round is still missing the gamepad-only paint fallback'
  $result=Invoke-AppearanceControl 'Ensure'
  Assert ((Get-ConfigHash (Join-Path $script:ThemeRoot 'YMCC Game Details\shared.css')) -eq $expected) 'Ensure synchronizes current bundled CSS before existing backend reload'
  Assert ((Get-ConfigHash (Join-Path $script:ThemeRoot 'Art Hero\shared.css')) -eq (Get-ConfigHash (Join-Path $currentPack $artHeroPath))) 'The same owned resource update installs the exact static-background selection repair'
  Assert ($result.ok -and $script:Reloads -eq 1 -and $script:Loads[0] -eq $expected) 'Backend rereads the new resource exactly once, without another process'
+ Assert ((Get-ConfigHash $roundTarget) -eq $roundExpected -and $script:RoundLoads.Count -eq 1 -and $script:RoundLoads[0] -eq $roundExpected) 'Only reload reads the exact new Round focus CSS bytes'
  Assert ((Get-ConfigHash (Join-Path $script:ThemeRoot 'Darken Unfocused Games\global.css')) -eq (Get-ConfigHash (Join-Path $currentPack 'themes\Darken Unfocused Games\global.css'))) 'Focus-highlight upgrade replaces the old whole-tile filter with current cover-only CSS'
  $focusConfig=Get-Content -LiteralPath (Join-Path $script:ThemeRoot 'Darken Unfocused Games\config_USER.json') -Raw|ConvertFrom-Json
  Assert (!$focusConfig.active -and $focusConfig.Brighntess -eq '0.3' -and $focusConfig.Saturation -eq '0.8' -and $focusConfig.Apply -eq 'Recent Only') 'Focus-highlight upgrade preserves user OFF, brightness, saturation and scope'

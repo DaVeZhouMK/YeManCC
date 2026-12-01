@@ -160,7 +160,7 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
   const monitorActions = createMonitorMirrorActions({allowed:()=>hostReady&&!ended,power:readMutationPower,
     read:readMonitorOutputPreferences,save:enabled=>saveSettingsSection('rtss',{monitorOutput:{enabled}}),
     scope:(snapshot=getSharedPowerLifecycle()??undefined)=>snapshot&&!snapshot.scopeReadbackPending&&isSharedPowerLifecycleAdmitted(snapshot)?JSON.stringify([
-      snapshot.generation,snapshot.suspendSerial,snapshot.observedNotificationSequence]):null,
+      snapshot.generation,snapshot.suspendSerial,snapshot.observedNotificationSequence,snapshot.admissionRevision??0]):null,
     observePower:listener=>onSharedPowerLifecycle(listener,{observeSuspendSerial:true,observeNotificationSequence:true}),
     observePreferences:onMonitorOutputPreferencesChanged,
     apply:(prefs,current)=>monitorOutputCoordinator.applyExplicit(prefs,current)});
@@ -176,7 +176,7 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
   // Its visible state is refreshed separately by gamepad.state.
   const powerSnapshotSource=(value:SharedPowerLifecycleSnapshot)=>
     JSON.stringify([value.generation,value.suspendSerial,value.observedNotificationSequence,value.phase,value.known!==false,
-      value.hardwareWritesAllowed,value.notificationPending===true,value.scopeReadbackPending===true]);
+      value.hardwareWritesAllowed,value.notificationPending===true,value.scopeReadbackPending===true,value.admissionRevision??0]);
   const publicPowerAhead=(current:SharedPowerLifecycleSnapshot,receipt:PowerLifecycleState)=>current.scopeReadbackPending||
     current.generation>receipt.generation||(current.suspendSerial??-1)>(receipt.suspendSerial??-1)||
     (current.observedNotificationSequence??-1)>(receipt.observedNotificationSequence??-1)||
@@ -195,7 +195,9 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
     const current=getSharedPowerLifecycle();
     if(current&&(publicPowerAhead(current,receipt)||receipt.observedNotificationSequence!==undefined&&
       mirrorPowerScope(current)===mirrorPowerScope(receipt)&&!isSharedPowerLifecycleAdmitted(current)))return current;
-    return receipt;
+    // Native receipts have no renderer revision. Keep the revision at read start
+    // so IO spanning a revoke and readmit cannot match the new observation.
+    return {...receipt,admissionRevision:before?.admissionRevision??0};
   };
   const losslessObserved=()=>{if(snapshotReadLease===null)relay.invalidate();};
   const losslessObservation=new DeckyLosslessObservation<LsDocument>(losslessObserved,losslessDiagnostic);
@@ -698,7 +700,10 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
           if(next===observedPowerSource)return;
           relay.advancePowerScope();
         },{observeSuspendSerial:true,observeNotificationSequence:true}));
-        stops.push(on('fan.resume-ready',refreshFan));
+        stops.push(onSharedPowerLifecycle(snapshot=>{
+          if(snapshot.known===true&&snapshot.fanWakeGeneration!==undefined&&
+            !snapshot.notificationPending&&!snapshot.scopeReadbackPending)refreshFan();
+        },{observeFanWakeGeneration:true}));
         stops.push(onFanMirrorUiGate(refreshFan));
         stops.push(onFanMirrorDisplay(refreshFan));
       } catch (error) { stopObservers(); throw error; }
@@ -743,8 +748,29 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
     reply: (connection,message) => invoke<boolean>('deckySidebar.mirrorReply',{connection,message},{timeoutMs:3000}),
   });
   let transportObservationEpoch=0;
+  const rejectedSnapshot={window:-1,receipts:0},rejectedWallpaper={window:-1,receipts:0};
+  const reportRejectedPeer=(event:MirrorRequest)=>{
+    try{
+      const request=event?.request,wallpaper=request?.command==='wallpaper.context';
+      const contextSeq=request?.contextSeq;
+      if(wallpaper?(request.visible!==true||typeof contextSeq!=='number'||!Number.isSafeInteger(contextSeq)||contextSeq<0):request?.command!=='snapshot')return;
+      const {revision,connectionRevision}=event;
+      if(typeof revision!=='number'||!Number.isSafeInteger(revision)||revision<0||
+        typeof connectionRevision!=='number'||!Number.isSafeInteger(connectionRevision)||connectionRevision<0)return;
+      const now=performance.now();if(!Number.isFinite(now)||now<0)return;
+      const budget=wallpaper?rejectedWallpaper:rejectedSnapshot;
+      if(budget.window<0||now-budget.window>=300000){budget.window=now;budget.receipts=0;}
+      if(budget.receipts>=8)return;
+      ++budget.receipts;
+      void invoke<boolean>('deckySidebar.mirrorDiagnostic',{
+        event:wallpaper?'mirror-wallpaper-host-peer-rejected':'mirror-snapshot-host-peer-rejected',revision,connectionRevision,
+        ...(wallpaper?{contextSeq}:{}),
+      },{timeoutMs:1000}).catch(()=>{});
+    }catch{/* A diagnostic failure must not affect request admission. */}
+  };
   const stopRequests = on<MirrorRequest>('deckySidebar.mirrorRequest',event => {
-    if(ended||!relay.observeAuthenticatedRequestPeer(event))return;
+    if(ended)return;
+    if(!relay.observeAuthenticatedRequestPeer(event)){reportRejectedPeer(event);return;}
     ++transportObservationEpoch;
     observeDeckyMirrorRequestPeer(event);
     if(!dispatchDeckyMirrorRequest(event))void relay.request(event);

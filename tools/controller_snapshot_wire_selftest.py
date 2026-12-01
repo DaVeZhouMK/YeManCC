@@ -66,6 +66,7 @@ OPTIONAL_PATTERNS={
  'event-broadcast':rb'^static void ipc_broadcast_json_event\(const json& message\) \{',
  'event-payload':rb'^static void ipc_emit_payload\(const std::string& ev, Payload&& data\) \{',
  'event-owned':rb'^static void ipc_emit\(const std::string& ev, json&& data\) \{',
+ 'power-resume-ready':rb'^static void ipc_emit_power_resume_ready\(',
  'controller-generated':rb'^static void ipc_broadcast_controller_snapshot_generated\(',
 }
 def extract(raw,name):return _extract.extract(raw,OWNED_CONTROLLER_PATTERN if name=='owned-controller' else (PATTERNS|OPTIONAL_PATTERNS)[name])
@@ -89,8 +90,9 @@ def candidate_fragments(raw):
  return result
 def header(parts,name,stale=False,observed=True,brokenRetry=False):
  chunks=[]
- for k in ['utf16','resolver','post','event-broadcast','controller-generated','helper','event-payload','generic','event-owned','gyro','owned-controller']:
+ for k in ['utf16','resolver','post','event-broadcast','controller-generated','helper','event-payload','generic','event-owned','power-resume-ready','gyro','owned-controller']:
   if k not in parts:continue
+  if k=='power-resume-ready' and name!='candidate':continue
   body=normalize(parts[k]).decode('utf-8')
   if k=='event-broadcast':body=body.rstrip('\n')
   if k=='controller-generated':body='template<class MakeUtf8>\n'+body
@@ -150,6 +152,7 @@ def main():
   exe=out/(profile+'.exe');flags='/O2 /DNDEBUG /MT' if profile=='Release' else '/Od /D_DEBUG /MTd /Zi'
   if args.own_controller_envelope:flags+=' /DYMCC_CONTROLLER_OWNED_ENVELOPE'
   if 'event-broadcast' in desired:flags+=' /DYMCC_GENERIC_EVENT_WIRE_REUSE'
+  if 'power-resume-ready' in desired:flags+=' /DYMCC_POWER_RESUME_READY_WIRE'
   cmd='@echo off\ncall "'+str(vc)+'" >nul\nif errorlevel 1 exit /b %errorlevel%\ncl /nologo /std:c++20 /EHsc /W4 /WX /utf-8 /DWIN32_LEAN_AND_MEAN '+flags+' /I"'+str(REPO/'deps/json')+'" /I"'+str(REPO/'native')+'" "'+str(out/'fixture.cpp')+'" /Fe:"'+str(exe)+'" /Fo:"'+str(out/(profile+'.obj'))+'"\n'
   bat=out/('build-'+profile+'.cmd');bat.write_text(cmd,encoding='utf-8')
   p=subprocess.run(['cmd.exe','/d','/c',str(bat)],cwd=out,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240);(out/('compile-'+profile+'.log')).write_bytes(p.stdout)

@@ -49,7 +49,7 @@ import { subscribePolicyGameStatus, getPolicyGame } from '@/bridge/gamePolicyTar
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import { readActivationEvidence } from '@/gamepad/activationEvidence';
 import { createTaskViewTouchActivation, readTaskViewSystemTouchEvidence } from '@/gamepad/taskViewTouchActivation';
-import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 
 const props = defineProps<{ game: DetectedGame | null; open: boolean }>();
 const emit = defineEmits<{
@@ -79,6 +79,7 @@ let controlStateRead: AbortController | null = null;
 let resumePreflight: AbortController | null = null;
 let stopWakeGameRecovery: (() => void) | null = null;
 let wakeGameRecoveryRevision = 0;
+let pauseObservationScope: string | undefined;
 let targetEpoch = 0;
 let disposed = false;
 let trainerOperationTarget: LockedGameTarget | null = null;
@@ -93,6 +94,7 @@ const losslessNext=computed(()=>losslessToggleValue(losslessState.value));
 let taskViewActionSequence = 0;
 const taskViewTouch = createTaskViewTouchActivation();
 const paused = ref(false);
+const pauseStateKnown = ref(false);
 const statusMsg = ref('');
 const errMsg = ref('');
 const speedFactor = ref<number|'unknown'>(1);
@@ -256,18 +258,31 @@ function retireControlStateRead(): void {
   read?.abort();
 }
 
-async function refreshControlState(target: DetectedGame | null): Promise<void> {
-  if (!props.open || !isTargetCurrent(target)) return;
+async function refreshControlState(target: DetectedGame | null, targetReady = isGameStatusCurrent()): Promise<void> {
+  if (!props.open || disposed || (targetReady && !isTargetCurrent(target))) return;
   retireControlStateRead();
-  if (!target) {
-    paused.value = false;
-    return;
-  }
   const read = new AbortController();
   controlStateRead = read;
+  const wakeRevision = wakeGameRecoveryRevision;
+  const powerScope = sharedPowerOperationKey(getSharedPowerLifecycle());
   try {
-    const state = await hasSuspendedState(target.pid, target.processCreated, read.signal);
-    if (controlStateRead === read && props.open && isTargetCurrent(target)) paused.value = state.suspended;
+    if (!powerScope) return;
+    // Resume owns the saved record; only the per-target marker needs recognition.
+    const readMarker = () => hasSuspendedState(targetReady ? target?.pid : undefined,
+      targetReady ? target?.processCreated : undefined, read.signal, true);
+    let state = await readMarker();
+    if (state.unconfirmed && targetReady &&
+        controlStateRead === read && props.open && !disposed && isGameStatusCurrent() && isTargetCurrent(target) &&
+        wakeRevision === wakeGameRecoveryRevision && sharedPowerOperationKey(getSharedPowerLifecycle()) === powerScope) {
+      state = await readMarker();
+    }
+    if (controlStateRead === read && props.open && !disposed &&
+        (targetReady ? isGameStatusCurrent() && isTargetCurrent(target) : state.suspended)) {
+      if (wakeRevision !== wakeGameRecoveryRevision || sharedPowerOperationKey(getSharedPowerLifecycle()) !== powerScope) return;
+      if (state.unconfirmed) { pauseStateKnown.value = false; return; }
+      paused.value = state.suspended;
+      pauseStateKnown.value = true;
+    }
   } catch { /* A retired observation cannot change this target. */ }
   finally { if (controlStateRead === read) controlStateRead = null; }
 }
@@ -279,27 +294,28 @@ function onSuspendedStateSync(): void {
 }
 
 async function togglePause(): Promise<void> {
-  if (pauseBusy.value) return;
+  if (pauseBusy.value || !pauseStateKnown.value) return;
   const epoch = targetEpoch;
-  const scope = sharedPowerWriteScope(getSharedPowerLifecycle())?.join(':');
+  const scope = sharedPowerOperationKey(getSharedPowerLifecycle());
   let target: LockedGameTarget | null = null;
   pauseBusy.value = true;
   retireControlStateRead();
   try {
     if (!scope) throw new Error('电源状态尚未就绪，请稍后重试');
-    target = await ensureTarget();
-    assertActionTarget(target);
-    if (sharedPowerWriteScope(getSharedPowerLifecycle())?.join(':') !== scope)
-      throw new Error('电源状态已变化，请重新操作');
     if (paused.value) {
       resumePreflight = new AbortController();
-      const result = await resumeGame(resumePreflight.signal, target);
-      assertActionTarget(target);
+      // Resume the saved pause owner, not whichever game is now selected.
+      const result = await resumeGame(resumePreflight.signal, undefined, true);
+      if (disposed || !props.open) return;
       retireControlStateRead();
       paused.value = result.failCount > 0;
       status(result.okCount > 0 ? '已继续 ' + result.okCount + ' 个被冻结的进程' : (result.ok ? '游戏已继续' : '继续失败：' + (result.msgs.join('；') || '没有待恢复的进程')));
     } else {
-      const result = await suspendGame(target.pid, target.name || target.title || '当前游戏', target.processCreated, target);
+      target = await ensureTarget();
+      assertActionTarget(target);
+      if (sharedPowerOperationKey(getSharedPowerLifecycle()) !== scope)
+        throw new Error('电源状态已变化，请重新操作');
+      const result = await suspendGame(target.pid, target.name || target.title || '当前游戏', target.processCreated, target, true);
       assertActionTarget(target);
       retireControlStateRead();
       paused.value = result.ok;
@@ -317,14 +333,14 @@ async function togglePause(): Promise<void> {
 async function closeCurrentGame(): Promise<void> {
   if (closeBusy.value) return;
   const epoch = targetEpoch;
-  const scope = sharedPowerWriteScope(getSharedPowerLifecycle())?.join(':');
+  const scope = sharedPowerOperationKey(getSharedPowerLifecycle());
   let target: LockedGameTarget | null = null;
   closeBusy.value = true;
   try {
     if (!scope) throw new Error('电源状态尚未就绪，请稍后重试');
     target = await ensureTarget();
     assertActionTarget(target);
-    if (sharedPowerWriteScope(getSharedPowerLifecycle())?.join(':') !== scope)
+    if (sharedPowerOperationKey(getSharedPowerLifecycle()) !== scope)
       throw new Error('电源状态已变化，请重新操作');
     const result = await closeGame(target.pid, target.name, target.processCreated, target);
     if (!result.ok) throw new Error(result.msgs.join('；') || '关闭失败');
@@ -444,20 +460,22 @@ function refreshMenuState(): void {
 }
 
 function flushMenuStateRefresh(): void {
-  if (!menuStateRefreshPending || !props.open || disposed || disabledForAction.value || !isGameStatusCurrent()) return;
-  const target = getCurrentGame();
-  if (!isTargetCurrent(target)) return;
+  if (!menuStateRefreshPending || !props.open || disposed || disabledForAction.value) return;
+  const targetReady = isGameStatusCurrent();
+  const target = targetReady ? getCurrentGame() : null;
+  if (targetReady && !isTargetCurrent(target)) return;
   menuStateRefreshPending = false;
-  locked.value = getLockedGameTarget();
-  void refreshSpeedState(target);
-  void refreshControlState(target);
+  if (targetReady) {
+    locked.value = getLockedGameTarget();
+    void refreshSpeedState(target);
+  }
+  void refreshControlState(target, targetReady);
 }
 
 function onTargetReadiness(current: boolean): void {
   if (!current) {
     retireControlStateRead();
-    resumePreflight?.abort();
-    return;
+    if (!paused.value) pauseStateKnown.value = false;
   }
   refreshMenuState();
 }
@@ -476,12 +494,12 @@ function syncCurrentTarget(next: DetectedGame | null): void {
   ++targetEpoch;
   ++menuStateEpoch;
   retireControlStateRead();
-  resumePreflight?.abort();
   ++losslessReadEpoch;
   trainerCancelRequested.value = true;
   trainerMenuOpen.value = false;
   losslessMenuTarget.value = null;
   rulesOpen.value = false;
+  pauseStateKnown.value = false;
   paused.value = false;
   speedFactor.value = 1;
   losslessState.value = null;
@@ -823,11 +841,15 @@ async function runSpeed(factor: number): Promise<void> {
 
 function onWakeGameRecovery(power: SharedPowerLifecycleSnapshot): void {
   const revision = power.gameWakeRecoveryRevision ?? 0;
-  if (revision <= wakeGameRecoveryRevision || !isSharedPowerLifecycleAdmitted(power)) return;
-  wakeGameRecoveryRevision = revision;
-  // The terminal fact invalidates the old read; the current game still owns the pause state.
+  const scope = sharedPowerOperationKey(power);
+  const completed = isSharedPowerLifecycleAdmitted(power) && revision > wakeGameRecoveryRevision;
+  if (!completed && scope === pauseObservationScope) return;
+  pauseObservationScope = scope;
+  if (completed) wakeGameRecoveryRevision = revision;
+  // A changed power scope can invalidate the observation without a game completion notice.
+  pauseStateKnown.value = false;
   retireControlStateRead();
-  refreshMenuState();
+  if (scope) refreshMenuState();
 }
 
 function onCustomStatus(value: { message?: string; error?: string }): void {
@@ -846,7 +868,7 @@ function onRulesChanged(value: { currentBlacklisted?: boolean }): void {
   }
 }
 
-watch(() => props.open, (open) => { ++menuStateEpoch; ++taskViewSessionEpoch; taskViewTouch.cancel(); if (open) refreshMenuState(); else { menuStateRefreshPending = false; retireControlStateRead(); resumePreflight?.abort(); trainerMenuOpen.value = false; closeLosslessMenu(); } });
+watch(() => props.open, (open) => { ++menuStateEpoch; ++taskViewSessionEpoch; taskViewTouch.cancel(); if (open) { pauseStateKnown.value = false; refreshMenuState(); } else { menuStateRefreshPending = false; retireControlStateRead(); resumePreflight?.abort(); trainerMenuOpen.value = false; closeLosslessMenu(); } });
 watch(disabledForAction, (busy) => { if (!busy) flushMenuStateRefresh(); });
 watch(() => [props.open, targetGame.value?.pid, targetGame.value?.processCreated, targetGame.value?.path, targetGame.value?.identityGeneration], () => { stopLosslessObservation?.();stopLosslessObservation=props.open?retainLosslessObservation():null;void refreshLosslessState(); });
 
@@ -860,7 +882,9 @@ onMounted(() => {
   window.addEventListener('ipc:gamepad-back', onGamepadBack);
   window.addEventListener('resize', resizeOptiDialog);
   window.addEventListener(QUICKAPP_SUSPENDED_EVENT, onSuspendedStateSync as EventListener);
-  stopWakeGameRecovery = onSharedPowerLifecycle(onWakeGameRecovery, { observeGameWakeRecovery: true });
+  stopWakeGameRecovery = onSharedPowerLifecycle(onWakeGameRecovery, {
+    observeGameWakeRecovery: true, observeSuspendSerial: true, observeNotificationSequence: true,
+  });
   window.addEventListener('game-quick-target-lost', onTargetLost);
   window.addEventListener('game-quick-refresh', refreshGame);
   refreshMenuState();
@@ -905,7 +929,7 @@ onBeforeUnmount(() => {
       <button type="button" data-gp-row="0" data-gp-col="1" data-gp-game-control="return-desktop" :disabled="disabledForAction" title="Win+D" @click="returnDesktop">
         <AppIcon name="return-desktop" />返回桌面
       </button>
-      <button ref="pauseButtonEl" type="button" data-gp-row="0" data-gp-col="2" :disabled="disabledForAction || !targetGame" @click="togglePause">
+      <button ref="pauseButtonEl" type="button" data-gp-row="0" data-gp-col="2" :disabled="disabledForAction || !pauseStateKnown || (!paused && !targetGame)" @click="togglePause">
         <AppIcon :name="paused ? 'play' : 'pause'" />{{ paused ? '继续游戏' : '暂停游戏' }}
       </button>
       <button type="button" class="danger" data-gp-row="0" data-gp-col="3" :disabled="disabledForAction || !targetGame" @click="closeCurrentGame">

@@ -368,11 +368,10 @@ test('other adapters and altered baseline entry retain their original output con
     assert(fs.existsSync(path.join(result.evidenceDir,'stdout.log')));
   }
 });
-test('baseline launch without remaining budget creates no process or launch receipt',async()=>{
-  const f=baselineLaunchFixture('no-budget','throw Error("must not execute");');
+test('budget exhausted after registered input hashing does not prepare a process',async()=>{  const f=fixture('budget-after-inputs','throw Error("must not start");');  const o=options();let checks=0;  const result=await executeAdapter(f,{...o,remainingMs:()=>++checks===1?1000:0});  assert.equal(checks,2);assert.equal(result.sourceInputs[0].status,'OK');  assert.deepEqual([result.status,result.executedThisRun,result.actualPassedThisRun,result.executionBudget],['NOT_RUN_BUDGET',false,false,undefined]);  assert.deepEqual(fs.readdirSync(result.evidenceDir),['result.json']);});test('baseline launch without remaining budget creates no process or launch receipt',async()=>{  const f=baselineLaunchFixture('no-budget','throw Error("must not execute");');
   const result=await executeAdapter(f.item,{...f.options,remainingMs:()=>0});
   assert.equal(result.status,'NOT_RUN_BUDGET');assert.equal(result.pid,undefined);assert.equal(result.baselineLaunchReceipt,undefined);
-  assert(!fs.existsSync(path.join(result.evidenceDir,'original.plugins.decky-update-recovery.stdout.bin')));
+  assert.equal(result.sourceInputs,undefined);  assert.equal(result.executedThisRun,false);assert.equal(result.actualPassedThisRun,false);  assert(!fs.existsSync(path.join(result.evidenceDir,'original.plugins.decky-update-recovery.stdout.bin')));
 });
 
 
@@ -448,3 +447,4 @@ test('parent-first baseline passes an actual parent observation to the real veri
  assert.match(results[0].reason,/BASELINE_PARENT_REFERENCE_REJECTED:.*CURRENT_RUN_BASELINE_REFERENCE_PARENT_PIN_MISSING/);
  assert.equal(results[0].sharedReference,undefined);assert.equal(verdictFor({results,selectedCount:2}).exitCode,2);
 });
+test('joint triage reports non-execution as a comparison gap and a pending coverage item',()=>{ const ids=['failed','timed-out','decky','budget','reference','blocked']; const rows=ids.map((id,i)=>({id,source:`tools/${id}.mjs`,scope:'behavioral-mock',status:'PASS',durationMs:100+i})); const results=rows.map((row,i)=>({...row,status:['FAIL','TIMEOUT','NOT_RUN','NOT_RUN_BUDGET','SHARED_REFERENCE','BLOCKED'][i],durationMs:0,...(i===5?{reason:'EXPLICIT_CURRENT_HOST_PAYLOAD_REQUIRED'}:{})})); const diff=compareRuns({results:rows},{results}); assert.equal(diff.regressions,2); assert.equal(diff.scopeGaps,4); assert.equal(diff.comparisonComplete,false); for(const row of diff.differences.slice(2))assert.deepEqual([row.comparableCase,row.regressed,row.recovered,row.durationDeltaMs],[false,false,false,null]); assert.equal(diff.differences[5].currentBlockReason,'EXPLICIT_CURRENT_HOST_PAYLOAD_REQUIRED'); const reverse=compareRuns({results},{results:rows}); assert(reverse.differences.slice(2).every(row=>row.scopeGap&&!row.recovered)); assert.equal(reverse.differences[5].previousBlockReason,'EXPLICIT_CURRENT_HOST_PAYLOAD_REQUIRED'); const queue=makeCoverageWorkItems({surfaces:[{domain:'plugins',path:'native/source.h',adapterIds:ids}]},results); assert.deepEqual(queue.items[0].failedAdapterIds,['failed','timed-out']); assert.deepEqual(queue.items[0].pendingAdapterIds,['decky','budget','blocked']); assert.deepEqual(queue.items[0].referencedAdapterIds,['reference']);});

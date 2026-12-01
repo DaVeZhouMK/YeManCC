@@ -9,7 +9,7 @@ import { app, fs, shell, steamInformation, proc, optiClient, losslessRuntime, ty
 import { syncOptiClientGame, flushOptiClientGames } from './optiscalerClientSync';
 import { parseLsProfiles, matchLsProfile, normalizeLsPath, lsExeKey, type LsProfile } from './losslessProfiles';
 import {readLosslessRuntime, invalidateLosslessRuntime, losslessRuntimeRevision, subscribeLosslessRuntime} from './losslessRuntimeState';
-import {getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerWriteScope} from './powerLifecycleState';
+import {getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerWriteScope} from './powerLifecycleState';
 
 type LosslessCheckpoint = (() => void) & { signal?: AbortSignal };
 
@@ -111,23 +111,32 @@ export async function resolveLs(): Promise<LsResolve> {
 // ───────────────────────── Settings.xml 写入 ─────────────────────────
 // 路径固定为 %LOCALAPPDATA%\Lossless Scaling\Settings.xml（与 LS exe 位置无关）
 
-let localAppDataCache: Promise<string> | null = null;
+let localAppDataCache: string | null = null;
+let localAppDataRead: { scope: string | undefined; task: Promise<string> } | null = null;
 async function getLocalAppData(): Promise<string> {
-  if (!localAppDataCache) {
-    localAppDataCache = (async () => {
-      const r = await shell.run('powershell', [
-        '-NoProfile',
-        '-Command',
-        'Write-Output $env:LOCALAPPDATA',
-      ]);
-      const p = (r.stdout || '').trim();
-      if (!p) throw new Error('无法获取 LOCALAPPDATA 路径');
-      return p;
-    })();
+  if (localAppDataCache !== null) return localAppDataCache;
+  const scope = sharedPowerOperationKey(getSharedPowerLifecycle());
+  if (localAppDataRead?.scope === scope && localAppDataRead) return localAppDataRead.task;
+  // Only a confirmed path can outlive the power scope that started the read.
+  const task = (async () => {
+    const r = await shell.run('powershell', [
+      '-NoProfile',
+      '-Command',
+      'Write-Output $env:LOCALAPPDATA',
+    ]);
+    const p = (r.stdout || '').trim();
+    if (!p || r.exitCode !== 0) throw new Error('无法获取 LOCALAPPDATA 路径');
+    return p;
+  })();
+  const read = { scope, task };
+  localAppDataRead = read;
+  try {
+    const p = await task;
+    if (localAppDataRead === read && sharedPowerOperationKey(getSharedPowerLifecycle()) === scope) localAppDataCache = p;
+    return p;
+  } finally {
+    if (localAppDataRead === read) localAppDataRead = null;
   }
-  const task = localAppDataCache;
-  try { return await task; }
-  catch (error) { if (localAppDataCache === task) localAppDataCache = null; throw error; }
 }
 
 export async function getLsSettingsPath(): Promise<string> {
@@ -251,15 +260,82 @@ async function readLsSettingsText(file: string): Promise<string> {
   const xml = await fs.readTextFile(file, lsSettingsMaxBytes, {bounded:true});
   validateLsSettingsText(xml); return xml;
 }
+const lsWriteTimeoutMs = 2000;
+const lsWriteRecheckMs = [250, 500, 1000] as const;
+let pendingLsWrite = 0;
+async function waitForLsWrite(checkpoint: LosslessCheckpoint, delay: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { await waitForLosslessRead(checkpoint, () => new Promise<void>(resolve => { timer = setTimeout(resolve, delay); })); }
+  finally { if (timer !== undefined) clearTimeout(timer); }
+}
+async function settleLsWrite(checkpoint: LosslessCheckpoint, ticket: number): Promise<string> {
+  for(let attempt=0;;++attempt){
+    const status=await waitForLosslessRead(checkpoint,()=>fs.losslessSettingsWriteStatus(ticket,lsWriteTimeoutMs,checkpoint.signal));
+    if(status?.ticket===ticket&&['committed','failed','retired','superseded'].includes(status.state)){
+      if(pendingLsWrite===ticket)pendingLsWrite=0;
+      return status.state;
+    }
+    const delay=lsWriteRecheckMs[attempt];
+    if(status?.ticket!==ticket||status.state!=='running'||delay===undefined)
+      throw new Error('小黄鸭配置仍有未确认写入，请稍后重试');
+    await waitForLsWrite(checkpoint, delay);
+  }
+}
+async function prepareLsSettingsAccess(checkpoint: LosslessCheckpoint): Promise<void> {
+  if (pendingLsWrite) await settleLsWrite(checkpoint, pendingLsWrite);
+  const scope = sharedPowerWriteScope(getSharedPowerLifecycle());
+  if (!scope) throw new Error('小黄鸭配置写入尚未获准');
+  // A rebuilt page has no local ticket. Inspect without retiring a queued
+  // request owned by another page; only Native decides when that ticket expires.
+  for (let attempt = 0; ; ++attempt) {
+    const current = await waitForLosslessRead(checkpoint, () => fs.losslessSettingsWriteCurrent(scope, lsWriteTimeoutMs, checkpoint.signal));
+    if (matchesLosslessScope(scope, sharedPowerWriteScope(getSharedPowerLifecycle())) &&
+        Number.isSafeInteger(current?.ticket)) {
+      if (current.ticket === 0 && current.state === 'unknown') return;
+      if (current.ticket > 0) {
+        if (['committed', 'failed', 'retired'].includes(current.state)) return;
+        const delay = lsWriteRecheckMs[attempt];
+        if (delay !== undefined && current.state === 'running') {
+          await waitForLsWrite(checkpoint, delay);
+          continue;
+        }
+        if (delay !== undefined && current.state === 'reserved' &&
+            Number.isSafeInteger(current.remainingMs) && current.remainingMs > 0 && current.remainingMs <= 8000) {
+          await waitForLsWrite(checkpoint, attempt === lsWriteRecheckMs.length - 1 ? Math.max(delay, current.remainingMs) : delay);
+          continue;
+        }
+      }
+    }
+    throw new Error('小黄鸭配置仍有未确认写入，请稍后重试');
+  }
+}
+async function writeLsSettingsFile(file:string,content:string,checkpoint:LosslessCheckpoint): Promise<void>{
+  checkpoint();
+  const scope=sharedPowerWriteScope(getSharedPowerLifecycle());
+  if(!scope||pendingLsWrite)throw new Error('小黄鸭配置写入尚未获准');
+  const ticket=await waitForLosslessRead(checkpoint,()=>fs.losslessSettingsWriteTicket(scope,lsWriteTimeoutMs,checkpoint.signal));
+  if(!Number.isSafeInteger(ticket)||ticket<=0||!matchesLosslessScope(scope,sharedPowerWriteScope(getSharedPowerLifecycle())))
+    throw new Error('小黄鸭配置写入尚未获准');
+  pendingLsWrite=ticket;
+  try{
+    await fs.writeTextFileAtomic(file,content,lsWriteTimeoutMs,{losslessSettingsWriteTicket:ticket,powerScope:scope});
+    if(pendingLsWrite===ticket)pendingLsWrite=0;
+  }catch(error){
+    // A rejected local reply can leave Native still holding the write.
+    checkpoint();
+    if(await settleLsWrite(checkpoint,ticket)!=='committed')throw error;
+  }
+  checkpoint();
+}
 async function writeLsSettingsTransaction(file: string, original: string, next: string, checkpoint: LosslessCheckpoint): Promise<void> {
   validateLsSettingsText(next);
   const backup = file + '.ymccbak';
   await waitForLosslessRead(checkpoint, async () => { if (await fs.exists(backup)) await readLsSettingsText(backup); });
-  checkpoint(); await fs.writeTextFileAtomic(backup, original); checkpoint();
+  await writeLsSettingsFile(backup,original,checkpoint);
   if (await waitForLosslessRead(checkpoint, () => readLsSettingsText(backup)) !== original) throw new Error('小黄鸭配置备份回读不一致，未覆盖原文件');
   checkpoint();
   if (await waitForLosslessRead(checkpoint, () => readLsSettingsText(file)) !== original) throw new Error('小黄鸭配置已变化，未覆盖；请重试');
-  checkpoint(); await fs.writeTextFileAtomic(file, next); checkpoint();
+  await writeLsSettingsFile(file,next,checkpoint);
   if (await waitForLosslessRead(checkpoint, () => readLsSettingsText(file)) !== next) throw new Error('小黄鸭配置写入后的回读不一致，未宣称保存成功');
 }
 
@@ -318,6 +394,7 @@ function buildProfileXml(title: string, path: string): string {
 let lsSettingsQueue: Promise<void> = Promise.resolve();
 export function ensureLsProfile(gamePath: string, checkpoint: LosslessCheckpoint = () => {}): Promise<void> {
   return withLsSettingsLock(async () => {
+    await prepareLsSettingsAccess(checkpoint);
     checkpoint();
     // Validate first; a malformed document is never a reason to close LS.
     const before = await waitForLosslessRead(checkpoint, async () => {
@@ -442,6 +519,7 @@ async function oneClickFrameGenAttempt(
   gamePath:string,checkpoint:LosslessCheckpoint,gameTarget:LosslessReturnTarget|undefined,retryAttempt:number,
 ):Promise<LsResolve> {
   checkpoint();
+  await prepareLsSettingsAccess(checkpoint);
   // 1. 已有 Profile 则跳过写入，直接最小化启动
   let already = false;
   try {
@@ -987,6 +1065,7 @@ export async function stopLosslessScaling(gamePath: string, checkpoint: Lossless
 // taking fresh XML, so LS cannot save its old in-memory association back later.
 async function changeLosslessGameProfile(gamePath:string,remove:boolean,checkpoint:LosslessCheckpoint):Promise<void> {
   return withLsSettingsLock(async () => {
+    await prepareLsSettingsAccess(checkpoint);
     const state = await waitForLosslessRead(checkpoint, () => getLosslessGameState(gamePath)); checkpoint();
     // Already absent means this game's toggle is off. Never close another
     // game's LS process just because it shares the same global settings file.
@@ -1044,18 +1123,18 @@ export function removeLosslessGameProfile(gamePath:string,checkpoint:()=>void=()
 }
 function queueLosslessAction(gamePath:string,action:LosslessAction,checkpoint:()=>void,gameTarget:LosslessReturnTarget|undefined,
     run:(check:LosslessCheckpoint)=>Promise<LosslessToggleResult>):Promise<LosslessToggleResult>{
-  const scope=sharedPowerWriteScope(getSharedPowerLifecycle());
-  if(!scope)return Promise.reject(new Error('系统电源状态尚未就绪，请在恢复后重试小黄鸭操作'));
-  const key=JSON.stringify([normalizeLsPath(gamePath),action,gameTarget?.pid,gameTarget?.processCreated,...scope]);
+  const admission=sharedPowerOperationKey(getSharedPowerLifecycle());
+  if(!admission)return Promise.reject(new Error('系统电源状态尚未就绪，请在恢复后重试小黄鸭操作'));
+  const key=JSON.stringify([normalizeLsPath(gamePath),action,gameTarget?.pid,gameTarget?.processCreated,admission]);
   if(losslessAction?.key===key&&!losslessAction.signal.aborted)return losslessAction.task;
   const serial=++losslessActionSerial;
   const owner=new AbortController();
   const revoke=()=>owner.abort(new Error('电源状态已变化，小黄鸭操作已结束，请重试'));
   const stop=onSharedPowerLifecycle(state=>{
-    if(!matchesLosslessScope(scope,sharedPowerWriteScope(state)))revoke();
+    if(sharedPowerOperationKey(state)!==admission)revoke();
   },{observeSuspendSerial:true,observeNotificationSequence:true});
   const check:LosslessCheckpoint=()=>{
-    if(!matchesLosslessScope(scope,sharedPowerWriteScope(getSharedPowerLifecycle())))revoke();
+    if(sharedPowerOperationKey(getSharedPowerLifecycle())!==admission)revoke();
     owner.signal.throwIfAborted();
     if(serial!==losslessActionSerial)throw new Error('小黄鸭操作已被较新的开关请求替代');
     checkpoint();

@@ -289,9 +289,17 @@ template<class Update> inline bool ymSettingsWriteSection(const char* section,co
 inline Json deckySidebarEnvironment(bool,const std::function<bool()>& owner={},bool=false){if(owner&&!owner())return {{"ready",false},{"reason","health-fixture-owner-expired"}};const auto image=std::filesystem::path(detail::executable());return {{"ready",std::filesystem::is_regular_file(image)&&image.parent_path()==fixtureScope.parent_path()},{"scope","only source-built owned fixture resource admission"}};}
 inline void deckySidebarDiagnostic(const char* name,const Json& detail,bool=false){std::lock_guard lock(ioMutex);diagnostics.push_back({{"event",name},{"detail",detail}});}
 inline std::string deckySidebarStartMirrorBroker(){return g_deckyMirrorBroker.start({})?std::string{}:std::string("mirror-broker-not-active");}
+// The owner and reason mapping are real; only the desktop notification sink is inert.
+inline unsigned fixtureNotifications=0;
+inline const wchar_t* fixtureNotificationBody=nullptr;
+static bool showNativeNotification(const wchar_t* title,const wchar_t* body) noexcept{
+    ++fixtureNotifications;
+    fixtureNotificationBody=title&&std::wstring_view(title)==L"Decky \u5df2\u5173\u95ed"?body:nullptr;
+    return fixtureNotificationBody!=nullptr;
+}
 #include "typed-legacy-health-close-main-consumers.inc"
 inline Json resources(){const auto state=g_deckySidebarRuntime.snapshot();auto c=fixture::state(client->snapshot());const auto value=client->snapshot();c["enabled"]=value.enabled;c["canceled"]=value.canceled;c["processId"]=value.processId;return {{"runtime",deckySidebarStateJson(state)},{"client",c},{"jobs",jobs()},{"creations",measured::creations.load()},{"cancelApiCalls",measured::cancels.load()},{"broker",g_deckyMirrorBroker.status()}};}
-inline void ipc_post_json(unsigned,const Json&){throw std::runtime_error("unexpected-non-health-ui-event");}
+inline bool ipc_post_json(unsigned,const Json&){throw std::runtime_error("unexpected-non-health-ui-event");}
 inline Json deckySidebarConnectionState(){return Json::object();}
 inline LRESULT CALLBACK window(HWND hwnd,UINT message,WPARAM wParam,LPARAM lParam){switch(message){
 #include "typed-legacy-health-close-ui-case.inc"
@@ -364,7 +372,9 @@ inline void run(ContextServer& context){
     const auto live=deckySidebarStateJson(g_deckySidebarRuntime.snapshot());
     observation={{"queued",queued},{"event",event},{"state",live},{"runId",run},{"server",context.state()}};
     check(!event.empty()&&ymcc::deckyhealth::matches(event,live,run),"scoped actual fatal evidence admitted");
+    const auto notices=fixtureNotifications;
     const auto stopAt=GetTickCount64();pump();const bool terminated=WaitForSingleObject(child.value,1000)==WAIT_OBJECT_0;const auto elapsed=GetTickCount64()-stopAt;
+    need(fixtureNotifications==notices+1&&fixtureNotificationBody&&std::wstring_view(fixtureNotificationBody)==deckySafetyNotificationBody("decky-render-failed"),"current-fatal-owner-notification");
     const auto after=resources();observation={{"offMs",elapsed},{"resources",after},{"contextAlive",context.alive()},{"server",context.state()}};
     check(terminated&&context.alive()&&zero(client->snapshot()),"normal off kills and waits for only the owned Job child");
     check(!g_deckySidebarRuntime.snapshot().enabled&&g_deckySidebarRuntime.snapshot().phase=="disabled"&&g_deckySidebarRuntime.snapshot().pid==0,"off state and process ownership are consistent");
@@ -382,8 +392,8 @@ inline void run(ContextServer& context){
     // Supplemental negative sequence starts after the original complete test.
     deckySidebarSetEnabled(true);need(await([&]{return g_deckySidebarRuntime.snapshot().phase=="loader-started";},3000),"supplemental-owned-reenable");
     const auto second=g_deckySidebarRuntime.snapshot();detail::Handle secondChild{OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,second.pid)};
-    const auto writes=settingsWrites.load();deckySidebarAcceptSafetyStop(event);
-    extra("negative.previous-run-queued-fatal-cannot-close-new-runtime",g_deckySidebarRuntime.snapshot().enabled&&g_deckySidebarRuntime.snapshot().pid==second.pid&&settingsWrites==writes,resources());
+    const auto writes=settingsWrites.load(),beforeStaleNotice=fixtureNotifications;deckySidebarAcceptSafetyStop(event);
+    extra("negative.previous-run-queued-fatal-cannot-close-new-runtime",g_deckySidebarRuntime.snapshot().enabled&&g_deckySidebarRuntime.snapshot().pid==second.pid&&settingsWrites==writes&&fixtureNotifications==beforeStaleNotice,resources());
     // A real private-storage open error must not block the production safety OFF.
     const auto savedSettings=settingsPath;settingsPath=fixtureScope;context.setStep("fatal");
     const bool safetyClosed=await([]{return !g_deckySidebarRuntime.snapshot().enabled;},1000);

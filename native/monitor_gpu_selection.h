@@ -10,6 +10,8 @@
 #include <type_traits>
 #include <utility>
 #include "monitor_memory_network.h"
+#include "monitor_scalar_units.h"
+#include "monitor_temperature.h"
 #include "monitor_voltage.h"
 namespace ymcc::monitorgpu {
 constexpr std::size_t maxDevices = 64;
@@ -211,7 +213,8 @@ public:
         return best;
     }
     template<class Resolve> bool add(std::uint32_t index,const MonitorFoldedText& name,
-        const MonitorFoldedText& unit,double value,bool readable,Resolve resolve) {
+        const MonitorFoldedText& unit,double value,bool readable,Resolve resolve,
+        std::uint32_t readingType=monitortemperature::untyped) {
         // Most rows are CPU/system/network; reject them with a 1-char prefix
         // mismatch before any GPU classification or candidate lookup.
         if(!name.startsWith("gpu") && name!="total graphics power")return false;
@@ -221,9 +224,9 @@ public:
         double admitted=-1; int priority=1;
         if(metric==Metric::Memory){admitted=unit=="%"?((name=="gpu memory usage"||name=="gpu memory load")&&monitormemory::percent(value)?value:-1):monitormemory::toMb(unit,value);}
         else if(metric==Metric::Voltage){admitted=unit=="mv"?value/1000.0:unit=="v"?value:-1;if(!monitorvoltage::valid(admitted))admitted=-1;priority=name=="gpu voltage"?1:2;}
-        else if(metric==Metric::Temperature){if((unit=="c"||unit=="\xc2\xb0" "c"||unit=="\xb0" "c"||unit=="\xe2\x84\x83"||unit=="\xa1\xe6")&&value>=0&&value<=150)admitted=value;}
-        else if(metric==Metric::Power){if((unit=="w"||unit.find("watt")!=std::string::npos)&&value>=0&&value<2000)admitted=value;priority=(name=="gpu power"||name=="total graphics power")?4:name=="gpu asic power"?2:name=="gpu chip power"?1:3;}
-        else if(metric==Metric::Clock){if(unit=="mhz"&&value>=0&&value<=10000)admitted=value;}
+        else if(metric==Metric::Temperature)admitted=monitortemperature::celsius(monitortemperature::sourceUnit(readingType,unit.bytes()),value);
+        else if(metric==Metric::Power){const auto w=monitorunits::watts(unit,value);if(w>=0&&w<2000)admitted=w;priority=(name=="gpu power"||name=="total graphics power")?4:name=="gpu asic power"?2:name=="gpu chip power"?1:3;}
+        else if(metric==Metric::Clock){const auto mhz=monitorunits::clockMHz(unit,value);if(mhz>=0&&mhz<=10000)admitted=mhz;}
         else if(metric==Metric::Load){if(unit=="%"&&monitormemory::percent(value))admitted=value;priority=name=="gpu core load"?3:name=="gpu utilization"?2:1;}
         if(admitted<0)return true;
         std::size_t slot=maxDevices;

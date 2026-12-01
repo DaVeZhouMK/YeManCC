@@ -24,8 +24,23 @@ function manualSettlement(raw){
  const source=raw.replace(/\r\n/g,'\n'),start='enum class SgManualResumeSettlement',stop='static json sgResumeGameByPids(';
  need(source.split(start).length===2&&source.split(stop).length===2,'STARTUP_EXIT_MANUAL_SETTLEMENT_BOUNDARY');
  const body=source.slice(source.indexOf(start),source.indexOf(stop)).trim();
- need(definitionDigest(body)==='914d9b230d0238f686736c020c77e557e473ea8013a7d2e1cfaf14a026b21080','STARTUP_EXIT_MANUAL_SETTLEMENT_NEEDS_REVIEW');
+ need(definitionDigest(body)==='1d36ffc7da084ab6a5bd749d062d2a799978f6e12b2b4f76514c5ca1151ecb93','STARTUP_EXIT_MANUAL_SETTLEMENT_NEEDS_REVIEW');
  return body;
+}
+function resumeLedger(raw){
+ const source=raw.replace(/\r\n/g,'\n');
+ const reviewed=[
+  ['struct SgWakeRecoveryEntry {','// The batch stays under g_sgOpMtx;','e30354034065b82b247c67145296f3d3a95a89ae218de36ed7f883c5727d1286'],
+  ['template<class Current>\nstatic bool sgWakeReserveAcceptedMarkerRoom(','static bool sgConfirmStrictWakeLeaseResume(','537d9524b4fd2364067900c7bdcfed34fc36b91355bda12b34b6e23002323056']
+ ];
+ return reviewed.map(([start,stop,sha256])=>{
+  need(source.split(start).length===2&&source.split(stop).length===2,'STARTUP_EXIT_RESUME_LEDGER_BOUNDARY');
+  const first=source.indexOf(start),last=source.indexOf(stop);
+  need(last>first,'STARTUP_EXIT_RESUME_LEDGER_ORDER');
+  const body=source.slice(first,last);
+  need(definitionDigest(body)===sha256,'STARTUP_EXIT_RESUME_LEDGER_NEEDS_REVIEW');
+  return body;
+ }).join('\n');
 }
 import {verifyCompilerSourceReview,verifyInheritedCompilerRules} from '../sleep-exit-inflight-consumer/compiler-source-review.mjs';
 import fs from'node:fs';import path from'node:path';import{spawnSync}from'node:child_process';import{createHash}from'node:crypto';
@@ -66,7 +81,7 @@ try{ const probe=root+'/os-port-probe';fs.mkdirSync(probe);const probeEnv=enviro
   let source=baseline;if(variant.targetFunction){const before=definition(baseline.replace(/\r\n/g,'\n'),variant.targetFunction);need(before.split(variant.before).length===2,'STARTUP_EXIT_SOURCE_FAULT_NOT_UNIQUE');const anchors=[...new Set([before,before.replace(/\n/g,'\r\n')])].filter(x=>baseline.includes(x));need(anchors.length===1&&baseline.split(anchors[0]).length===2,'STARTUP_EXIT_RAW_FAULT_TARGET_NOT_UNIQUE');const next=before.replace(variant.before,()=>variant.after);source=baseline.replace(anchors[0],()=>anchors[0].includes('\r\n')?next.replace(/\n/g,'\r\n'):next);}
   const stage=out+'/native-stage.cpp',defs=extract(source),cpp=out+'/startup-exit.cpp';fs.writeFileSync(stage,source);
   const changed=defs.filter((d,i)=>d.sha256!==reviewed[i].sha256).map(d=>d.name);need(JSON.stringify(changed)===JSON.stringify(variant.targetFunction?[variant.targetFunction]:[]),'STARTUP_EXIT_MUTATION_SCOPE');
-  fs.writeFileSync(cpp,fixture.replace('// EXACT_STARTUP_EXIT_CONSTANTS',globals.retry+'\n'+globals.startupScope).replace('// EXACT_STARTUP_EXIT_FUNCTIONS',cleanupDeclaration(source).text+'\n\n'+defs.flatMap(x=>x.name==='sgResumeMarkedDirectoryUnlocked'?[manualSettlement(source),x.text]:[x.text]).join('\n\n')));
+  fs.writeFileSync(cpp,fixture.replace('// EXACT_STARTUP_EXIT_CONSTANTS',globals.retry+'\n'+globals.startupScope).replace('// EXACT_STARTUP_EXIT_FUNCTIONS',cleanupDeclaration(source).text+'\n\n'+defs.flatMap(x=>x.name==='sgResumeMarkedDirectoryUnlocked'?[manualSettlement(source),x.text]:[x.text]).join('\n\n')).replace('// EXACT_STARTUP_RESUME_LEDGER',resumeLedger(fs.readFileSync(root+'/input-sources/native/wake_game_recovery.h','utf8'))));
   write(out+'/source-bindings.json',{source:{path:stage,sha256:hash(stage)},baselineSourceSha256:hash(root+'/input-sources/native/main.cpp'),fixture:{path:mod+'/fixture.cpp.in',sha256:spec.fixture.sha256},totalFullDefinitions:defs.length,actualCleanupDeclaration:cleanupDeclaration(source),productionFunctions:defs.map(({name,sha256,role})=>({name,sha256,role})),actualGlobals:spec.actualGlobals,privateSourceFault:variant.targetFunction?variant:null,positiveSourceNotPatchedByConsumer:!variant.targetFunction,allBusinessPortsMemory:true,actualOwnedFixtureThreads:true,wakeCancelAndSessionPortsMemory:true,wholeGoalComplete:false});
  const built=compile(variant.label,cpp,out),native=execute(variant.label+'-native',built.exe,[],built.env,out),event=out+'/combination.exe.boundary.jsonl';need(fs.existsSync(event),'STARTUP_EXIT_NATIVE_NOT_STARTED');const events=fs.readFileSync(event,'utf8').trim().split(/\r?\n/).map(JSON.parse);need(events.filter(x=>x.kind==='START').length===1&&events.some(x=>x.kind==='IMPORTS_VERIFIED')&&events.filter(x=>x.kind==='NATURAL_RETURN').length===1&&!events.some(x=>x.kind==='DENIED'),'STARTUP_EXIT_IMPORT_OR_TERMINAL');const records=fs.readFileSync(native.stdout,'utf8').trim().split(/\r?\n/).filter(Boolean).map(JSON.parse),terminal=records.find(x=>x.terminal),cases=records.filter(x=>x.case);need(terminal&&terminal.groups===27&&cases.length===27,'STARTUP_EXIT_FIXED27');need(JSON.stringify(cases.map(x=>({case:x.case,expected:x.expected})))===JSON.stringify(spec.fixedAssertions),'STARTUP_EXIT_IMMUTABLE_EXPECTATIONS');const failed=cases.filter(x=>!x.passed).map(x=>x.case).sort(),expected=[...variant.expectedFailedCases].sort();write(out+'/observed-results.json',{status:terminal.status,terminal,cases});const fact={compileExit:0,compiled:true,started:true,nativeExit:native.exitCode,groups:27,failedGroups:terminal.failedGroups,failedCases:failed,expectedFailedCases:expected,compilerInputs:built.compilerInputs,produced:Object.fromEntries([['cpp',cpp],['exe',built.exe],['object',built.obj],['events',event],['bindings',out+'/source-bindings.json'],['observed',out+'/observed-results.json']].map(([name,file])=>[name,{path:file,sha256:hash(file)}]))};facts[variant.label]=fact;write(root+'/progress.json',facts);write(out+'/terminal.json',fact);need(JSON.stringify(failed)===JSON.stringify(expected)&&native.exitCode===(expected.length?23:0),'STARTUP_EXIT_SPECIFIED_SEMANTIC_FAILURES:'+variant.label);
  }

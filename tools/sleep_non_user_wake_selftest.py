@@ -807,6 +807,27 @@ void verifySharedPowerDispatch(){
   scenarios.emplace_back("genuine-successor-suspend-still-accepted");
  }
  {
+  Dispatch dispatch;Receipt suspend,automatic,critical;
+  const auto post=[&](ULONG type,Dispatch::Sequence tick,Receipt& target){
+   assert(dispatch.callback(type,tick,[&](Receipt receipt){target=receipt;return true;},tick+1000));
+  };
+  post(PBT_APMSUSPEND,150,suspend);
+  post(PBT_APMRESUMEAUTOMATIC,151,automatic);
+  post(PBT_APMRESUMECRITICAL,152,critical);
+  assert(!dispatch.forwarded(automatic.sequence,automatic.type));
+  assert(!dispatch.forwarded(critical.sequence,critical.type));
+  assert(dispatch.pendingReplay().sequence==suspend.sequence);
+  dispatch.complete(dispatch.forwarded(suspend.sequence,suspend.type));
+  assert(dispatch.pendingSuspend()&&dispatch.pendingReplay().sequence==critical.sequence);
+  const auto resume=dispatch.forwarded(critical.sequence,critical.type);
+  assert(resume.sequence==critical.sequence&&resume.tick==152&&resume.fileTime100ns==1152);
+  assert(!dispatch.forwarded(automatic.sequence,automatic.type));
+  dispatch.complete(resume);
+  assert(!dispatch.forwarded(automatic.sequence,automatic.type)&&!dispatch.forwarded(critical.sequence,critical.type));
+  assert(!dispatch.pendingSuspend()&&!dispatch.hasPending()&&!dispatch.pendingReplay());
+  scenarios.emplace_back("critical-delivery-first-retires-earlier-automatic-post");
+ }
+ {
   Dispatch dispatch;Receipt failed;
   assert(!dispatch.callback(PBT_APMSUSPEND,200,[&](const Receipt& receipt){failed=receipt;return false;}));
   assert(failed&&dispatch.pendingSuspend()&&dispatch.hasPending()&&dispatch.snapshot()["failedPosts"]==1);
@@ -870,7 +891,7 @@ void verifySharedPowerDispatch(){
   assert(done["issued"]==4&&done["claimed"]==latest.sequence&&done["completed"]==latest.sequence&&done["replayDeliveries"]==2&&done["consumerActive"]==false);
   scenarios.emplace_back("reentrant-delivery-retains-latest-suspend-and-successor-resume");
  }
- assert(scenarios.size()==5);
+ assert(scenarios.size()==6);
  std::cout<<"SHARED_POWER_DISPATCH "<<json({{"scenarios",scenarios},{"groups",scenarios.size()},
   {"actualHeader","native/sleep_power_dispatch.h"},{"inMemoryOnly",true},
   {"realWindowPosts",0},{"realTimers",0},{"createdHandles",0},{"createdThreads",0},

@@ -57,7 +57,14 @@ export function prepareSensorPowerSource(main,template,providerHeader){
  if(timerBody.includes('sgRedeliverS4Wake(h);')){
   const state=[...main.matchAll(/^static struct SgFailedS4Delivery \{[\s\S]*?^\} g_sgFailedS4Delivery;/gm)];assert.equal(state.length,1,'Unique original S4 delivery state');
   parts.MESSAGES+='\n'+line('#define WM_SG_S4_WAKE ');
-  parts.ARM+='\n'+[line('static std::mutex g_sgFailedS4Mutex;'),state[0][0],take('sgRedeliverS4Wake')].join('\n');
+  const replay=take('sgRedeliverS4Wake');
+  const kernelWitness=replay.includes('g_sgLatestSleepEntryFileTime')?[
+   line('#define WM_SG_S0_WAKE '),line('static constexpr UINT WM_FAN_KERNEL_POWER_FACT '),
+   line('static std::atomic<ULONGLONG> g_sgLatestSleepEntryFileTime'),
+   ...(replay.includes('g_sgClosedSleepIntentFileTime')?[line('static std::atomic<ULONGLONG> g_sgClosedSleepIntentFileTime')]:[]),
+   'static bool sgKernelEventSupersededByS4(unsigned long long,ULONGLONG){throw std::runtime_error("unexpected kernel S4 witness in sensor-only fixture");}'
+  ]:[];
+  parts.ARM+='\n'+[...kernelWitness,line('static std::mutex g_sgFailedS4Mutex;'),state[0][0],replay].join('\n');
  }
  parts.SENSOR_ACTIVE_POWER=publicScope?line('static std::atomic<std::shared_ptr<ymcc::inputHost::sharedPower::Scope>> g_sensorActivePower'):
   'static std::atomic<std::shared_ptr<ymcc::inputHost::sharedPower::Scope>> g_sensorActivePower; // Fixture visibility only for the pinned old source.';

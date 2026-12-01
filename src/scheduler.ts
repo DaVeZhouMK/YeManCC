@@ -17,13 +17,15 @@
 // Public system Ready is a separate periodic-work gate. Already-started work
 // retains its original owner/cancellation; hiding a page never cancels it here.
 import { isUiVisible, isUiPowerReady, onUiVisibilityChange } from './bridge/uiLifecycle';
-import { onSharedPowerLifecycle } from './bridge/powerLifecycleState';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle } from './bridge/powerLifecycleState';
 
 export interface ScheduledTaskOptions {
   pauseWhenHidden?: boolean;
   runImmediately?: boolean;
   /** Read-only work must discard its own result after power or task retirement. */
   releaseReadOnPowerChange?: boolean;
+  /** A retired read may retry once in the same scheduled slot after Ready. */
+  retryRetiredRead?: boolean;
 }
 
 interface ScheduledTask {
@@ -32,6 +34,8 @@ interface ScheduledTask {
   run: (signal?: AbortSignal) => void | Promise<unknown>;
   pauseWhenHidden: boolean;
   releaseReadOnPowerChange: boolean;
+  retryRetiredRead: boolean;
+  retriedReadSlot?: number;
   nextDueAt: number;
   busy: boolean;
 }
@@ -39,14 +43,34 @@ interface ScheduledTask {
 const tasks = new Map<string, ScheduledTask>();
 let timer: number | null = null;
 let pumping = false;
-let powerReady = false;
 let activeRead: { task: ScheduledTask; controller: AbortController } | null = null;
-type LifecycleBinding = { stops: Array<() => void> };
+type PowerSnapshot = ReturnType<typeof getSharedPowerLifecycle>;
+let activeTransaction: { task: ScheduledTask; power: PowerSnapshot; releaseWait(): void } | null = null;
+type LifecycleBinding = { stops: Array<() => void>; power: PowerSnapshot };
 let lifecycleBinding: LifecycleBinding | null = null;
+
+function periodicReady(state: PowerSnapshot): boolean {
+  return isUiPowerReady(state) && state?.scopeReadbackPending !== true;
+}
+
+function samePowerScope(a: PowerSnapshot, b: PowerSnapshot): boolean {
+  return a?.generation === b?.generation && a?.suspendSerial === b?.suspendSerial &&
+    a?.observedNotificationSequence === b?.observedNotificationSequence &&
+    (a?.admissionRevision ?? 0) === (b?.admissionRevision ?? 0);
+}
+
+function canRunPeriodicWork(): boolean {
+  const observed = lifecycleBinding?.power ?? null;
+  if (!periodicReady(observed)) return false;
+  // An earlier subscriber can register work before this binding sees the
+  // new notification. Check the cached public source without starting IPC.
+  const current = getSharedPowerLifecycle();
+  return periodicReady(current) && samePowerScope(current, observed);
+}
 
 function ensureVisibilityBinding(): void {
   if (lifecycleBinding) return;
-  const binding: LifecycleBinding = { stops: [] };
+  const binding: LifecycleBinding = { stops: [], power: null };
   lifecycleBinding = binding;
   // Initial observations are synchronous. A runImmediately callback may
   // unregister its last task before subscribe() returns its disposer.
@@ -56,25 +80,22 @@ function ensureVisibilityBinding(): void {
     else stop();
   };
   try {
-  let generation: number | undefined;
-  let suspendSerial: number | undefined;
-  let notificationSequence: number | undefined;
   bind(() => onSharedPowerLifecycle(state => {
     if (lifecycleBinding !== binding) return;
-    const next = isUiPowerReady(state) && state.scopeReadbackPending !== true;
-    const scopeChanged = generation !== state.generation || suspendSerial !== state.suspendSerial ||
-      notificationSequence !== state.observedNotificationSequence;
-    generation = state.generation;
-    suspendSerial = state.suspendSerial;
-    notificationSequence = state.observedNotificationSequence;
-    const gateChanged = powerReady !== next;
-    // Abort listeners can deliver newer power synchronously. Publish this gate
-    // before calling them and use the current gate after they return.
-    powerReady = next;
+    const next = periodicReady(state);
+    const scopeChanged = !samePowerScope(binding.power, state);
+    const gateChanged = periodicReady(binding.power) !== next;
+    // Abort listeners can deliver newer power synchronously. Store this edge
+    // before calling them; the pump will check the current public scope.
+    binding.power = state;
     if (scopeChanged || !next) activeRead?.controller.abort();
-    if (!gateChanged || lifecycleBinding !== binding) return;
+    const transaction = activeTransaction;
+    if (transaction && (!next || !samePowerScope(state, transaction.power))) {
+      transaction.releaseWait();
+    }
+    if ((!gateChanged && !scopeChanged) || lifecycleBinding !== binding) return;
     scheduleNext();
-    if (powerReady) void runPump();
+    if (canRunPeriodicWork()) void runPump();
   }, { observeSuspendSerial: true, observeNotificationSequence: true }));
   if (lifecycleBinding !== binding) return;
   bind(() => onUiVisibilityChange(() => {
@@ -83,7 +104,6 @@ function ensureVisibilityBinding(): void {
   } catch (error) {
     if (lifecycleBinding === binding) {
       lifecycleBinding = null;
-      powerReady = false;
       clearTimer();
     }
     for (const stop of binding.stops) { try { stop(); } catch {} }
@@ -95,7 +115,6 @@ function removeVisibilityBindingIfIdle(): void {
   if (!lifecycleBinding || tasks.size > 0) return;
   const old = lifecycleBinding;
   lifecycleBinding = null;
-  powerReady = false;
   for (const stop of old.stops) { try { stop(); } catch {} }
 }
 
@@ -113,13 +132,15 @@ function advanceDeadline(planned: number, periodMs: number, now: number): number
 }
 
 function taskRunnable(task: ScheduledTask): boolean {
-  return powerReady && !task.busy && (!task.pauseWhenHidden || isUiVisible());
+  const transaction = activeTransaction;
+  return !task.busy && (!transaction || (task.releaseReadOnPowerChange && task.name !== transaction.task.name)) &&
+    (!task.pauseWhenHidden || isUiVisible());
 }
 
 // 单一最早截止 timer：无任务或全暂停时不布防（后者由可见性变化重新对账）。
 function scheduleNext(): void {
   clearTimer();
-  if (pumping) return;
+  if (pumping || !canRunPeriodicWork()) return;
   const now = performance.now();
   let earliest: number | null = null;
   for (const task of tasks.values()) {
@@ -128,13 +149,16 @@ function scheduleNext(): void {
     if (earliest === null || deadline < earliest) earliest = deadline;
   }
   if (earliest === null) return;
-  timer = window.setTimeout(() => {
+  const armed = window.setTimeout(() => {
+    if (timer !== armed) return;
     timer = null;
     void runPump();
   }, Math.max(0, earliest - now));
+  timer = armed;
 }
 
 function pickDueTask(): ScheduledTask | null {
+  if (!canRunPeriodicWork()) return null;
   const now = performance.now();
   let picked: ScheduledTask | null = null;
   for (const task of tasks.values()) {
@@ -144,7 +168,26 @@ function pickDueTask(): ScheduledTask | null {
   return picked;
 }
 
-// 全局异步泵：所有到期任务串行执行，避免若干 PowerShell/IPC 操作同时压到桥接层。
+// A power edge can release the pump's wait, but only settlement releases the
+// transaction slot. Current read-only tasks remain serial with each other.
+async function runTransaction(task: ScheduledTask): Promise<void> {
+  let releaseWait!: () => void;
+  const released = new Promise<void>(resolve => { releaseWait = resolve; });
+  const transaction = { task, power: getSharedPowerLifecycle(), releaseWait };
+  activeTransaction = transaction;
+  try {
+    const settled = Promise.resolve(task.run()).catch(() => {}).finally(() => settle());
+    await Promise.race([settled, released]);
+  } catch { settle(); }
+  function settle(): void {
+    if (activeTransaction !== transaction) return;
+    activeTransaction = null;
+    task.busy = false;
+    task.nextDueAt = advanceDeadline(task.nextDueAt, task.periodMs, performance.now());
+    if (!pumping) void runPump();
+  }
+}
+
 async function runPump(): Promise<void> {
   if (pumping) return;
   pumping = true;
@@ -152,18 +195,23 @@ async function runPump(): Promise<void> {
     for (;;) {
       const task = pickDueTask();
       if (task === null) break;
+      const dueAt = task.nextDueAt;
       task.nextDueAt = advanceDeadline(task.nextDueAt, task.periodMs, performance.now());
       task.busy = true;
+      if (!task.releaseReadOnPowerChange) { await runTransaction(task); continue; }
+      let readRetired = false;
       try {
-        if (task.releaseReadOnPowerChange) {
-          const owner = new AbortController();
-          activeRead = { task, controller: owner };
-          let retire!: () => void;
-          const retired = new Promise<void>(resolve => { retire = resolve; });
-          owner.signal.addEventListener('abort', retire, { once: true });
-          try { await Promise.race([retired, task.run(owner.signal)]); }
-          finally { owner.signal.removeEventListener('abort', retire); activeRead = null; }
-        } else await task.run();
+        const owner = new AbortController();
+        activeRead = { task, controller: owner };
+        let retire!: () => void;
+        const retired = new Promise<void>(resolve => { retire = resolve; });
+        owner.signal.addEventListener('abort', retire, { once: true });
+        try { await Promise.race([retired, task.run(owner.signal)]); }
+        finally {
+          readRetired = owner.signal.aborted;
+          owner.signal.removeEventListener('abort', retire);
+          activeRead = null;
+        }
       } catch {
         // 单项状态检查 best-effort：失败不产生未处理拒绝，下一槽照常重试。
       } finally {
@@ -171,6 +219,13 @@ async function runPump(): Promise<void> {
       }
       // await 之后复核身份：等待期间被同名替换/卸载 ⇒ 旧实例不再参与本轮调度。
       if (tasks.get(task.name) !== task) continue;
+      if (readRetired) {
+        if (task.retryRetiredRead && task.retriedReadSlot !== dueAt) {
+          task.retriedReadSlot = dueAt;
+          task.nextDueAt = dueAt;
+        }
+        continue;
+      }
       // P0 慢任务闸门（193 §2）：任务可能比声明周期还慢（如周期 500ms、执行 800ms）。
       // 执行前的那次推进只"预定"了本轮占用的槽；若完成时刻已越过它，必须按**原周期
       // 相位**再跳过已错过的槽，使下一截止**严格晚于完成时刻**——否则会出现"刚做完
@@ -187,6 +242,12 @@ async function runPump(): Promise<void> {
 function onVisibilityChange(): void {
   scheduleNext();
   if (isUiVisible()) void runPump();
+}
+
+function retireTaskWait(task: ScheduledTask): void {
+  if (activeRead?.task === task) activeRead.controller.abort();
+  // Let unrelated reads proceed; runTransaction still owns the write slot.
+  if (activeTransaction?.task === task) activeTransaction.releaseWait();
 }
 
 function stopTimerIfIdle(): void {
@@ -222,12 +283,13 @@ export function registerScheduledTask(
     run,
     pauseWhenHidden: options.pauseWhenHidden === true,
     releaseReadOnPowerChange: options.releaseReadOnPowerChange === true,
+    retryRetiredRead: options.retryRetiredRead === true,
     nextDueAt: performance.now() + periodMs,
     busy: false,
   };
   const previous = tasks.get(name);
   tasks.set(name, task);
-  if (previous && activeRead?.task === previous) activeRead.controller.abort();
+  if (previous) retireTaskWait(previous);
   try { ensureVisibilityBinding(); }
   catch (error) {
     if (tasks.get(name) === task) tasks.delete(name);
@@ -245,7 +307,7 @@ export function registerScheduledTask(
 function unregisterTaskInstance(task: ScheduledTask): void {
   if (tasks.get(task.name) !== task) return;
   tasks.delete(task.name);
-  if (activeRead?.task === task) activeRead.controller.abort();
+  retireTaskWait(task);
   reconcileTimer();
 }
 

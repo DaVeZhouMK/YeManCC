@@ -3,6 +3,7 @@ import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref }
 import Dropdown from './Dropdown.vue';
 import { getUiVisibilityState, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { getSharedPowerLifecycle, onSharedPowerLifecycle, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+import { onPowerSourceNotification } from '@/bridge/powerSource';
 import InlineIcon from './InlineIcon.vue';
 import { batteryCharge, batteryChargeOptions, batteryChargeStatus, type BatteryChargeReadSource, type BatteryChargeState } from '@/bridge/batteryCharge';
 const state = ref<BatteryChargeState | null>(null);
@@ -16,13 +17,15 @@ const batteryPowerPaused = (power: SharedPowerLifecycleSnapshot | null) =>
   power?.phase !== 'ready' || power.known === false || power.notificationPending === true || power.scopeReadbackPending === true;
 const powerPaused = ref(batteryPowerPaused(getSharedPowerLifecycle()));
 let readFailures = 0, refreshQueued = false, powerGeneration = 0;
+let readyReadRepairSpent = false;
 let powerSuspendSerial: number | undefined, powerNotificationSequence: number | undefined;
 let pendingRead: AbortController | undefined;
 let applyPreflightEpoch: number | undefined;
 let stopVisibility: (() => void) | undefined;
 let stopPower: (() => void) | undefined;
+const stopSource: (() => void)[] = [];
 const retryDelays = [1500, 5000, 15000];
-const readEvents = ['focus', 'ipc:window.focus', 'ipc:power.sourceChanged', 'ipc:power.acChanged'];
+const readEvents = ['focus', 'ipc:window.focus'];
 const showEvents = ['ipc:window.shown', 'ipc:window.restored', 'ipc:window.maximized', 'ipc:window.summoned'];
 const hideEvents = ['ipc:window.hidden', 'ipc:window.minimized'];
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -63,6 +66,7 @@ function applyBlocksRead() {
 function requestRead() {
   if (!active) return;
   readFailures = 0;
+  readyReadRepairSpent = false;
   if (loading.value || applyBlocksRead()) { refreshQueued = true; return; }
   void refresh();
 }
@@ -156,26 +160,41 @@ function retireRead() {
 function appeared() { if (!active) activate(); else if (!loading.value && !busy.value) requestRead(); }
 onMounted(() => {
   let observedPower='';
+  let observedAdmissionRevision: number | undefined;
   stopPower = onSharedPowerLifecycle(snapshot => {
     const next=JSON.stringify([snapshot.generation,snapshot.suspendSerial,snapshot.phase,snapshot.known!==false,
       snapshot.notificationPending===true,snapshot.scopeReadbackPending===true]);
+    // Ready can overtake a pause during another subscriber's callback.
+    const admissionRevision=snapshot.admissionRevision??0;
+    const admissionChanged=observedAdmissionRevision!==undefined&&admissionRevision!==observedAdmissionRevision;
+    observedAdmissionRevision=admissionRevision;
     // A notification can change the native request scope even when Ready stays visible.
-    const retireNotificationWork = powerGeneration !== 0 && snapshot.observedNotificationSequence !== powerNotificationSequence &&
+    const sequence = snapshot.observedNotificationSequence;
+    const notificationAdvanced = sequence !== undefined && powerNotificationSequence !== undefined && sequence > powerNotificationSequence;
+    const retireNotificationWork = powerGeneration !== 0 && sequence !== powerNotificationSequence &&
       (pendingRead !== undefined || busy.value);
-    powerNotificationSequence = snapshot.observedNotificationSequence;
-    if(next===observedPower&&!retireNotificationWork)return;
+    powerNotificationSequence = sequence;
+    if(next===observedPower&&!admissionChanged&&!retireNotificationWork){
+      if(notificationAdvanced&&active&&!powerPaused.value&&!busy.value&&!loading.value&&
+          readFailures>retryDelays.length&&!readyReadRepairSpent){
+        readyReadRepairSpent=true;
+        void refresh('settings-retry');
+      }
+      return;
+    }
     observedPower=next;
     // A missed pause must still retire reads belonging to the old power cycle.
     const scopeChanged=powerGeneration!==0&&(snapshot.generation!==powerGeneration||snapshot.suspendSerial!==powerSuspendSerial);
     powerGeneration=snapshot.generation;
     powerSuspendSerial=snapshot.suspendSerial;
     powerPaused.value=batteryPowerPaused(snapshot);
-    if(powerPaused.value||scopeChanged||retireNotificationWork){suspend();retireRead();}
+    if(powerPaused.value||scopeChanged||admissionChanged||retireNotificationWork){suspend();retireRead();}
     if(!powerPaused.value)appeared();
   }, { observeSuspendSerial: true, observeNotificationSequence: true });
   stopVisibility = onUiVisibilityChange(({ documentVisible, nativeWindowVisible }) => {
     if (documentVisible && nativeWindowVisible) activate(); else suspend();
   });
+  stopSource.push(onPowerSourceNotification('observed', requestRead));
   for (const event of readEvents) window.addEventListener(event, requestRead);
   for (const event of showEvents) window.addEventListener(event, appeared);
   for (const event of hideEvents) window.addEventListener(event, suspend);
@@ -184,6 +203,7 @@ onActivated(() => { inPage = true; activate(); });
 onDeactivated(() => { inPage = false; suspend(); });
 onBeforeUnmount(() => {
   inPage = false; suspend(); retireRead(); stopVisibility?.(); stopVisibility = undefined; stopPower?.(); stopPower = undefined;
+  for (const stop of stopSource.splice(0)) stop();
   for (const event of readEvents) window.removeEventListener(event, requestRead);
   for (const event of showEvents) window.removeEventListener(event, appeared);
   for (const event of hideEvents) window.removeEventListener(event, suspend);

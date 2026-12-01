@@ -121,7 +121,8 @@ export async function runControllerPriority(id,evidenceDir,{repoRoot=REPO}={}){
   fs.writeFileSync(path.join(dir,'stdout.log'),p.stdout??'');fs.writeFileSync(path.join(dir,'stderr.log'),p.stderr??'');
   steps.push({label,executable:powershell,args,pid:p.pid,exitCode:p.exitCode,signal:p.signal,timedOut:p.timedOut,launchError:p.launchError,outputTruncated:p.outputTruncated,ownedJob:true});
   need(!p.timedOut&&!p.launchError&&!p.signal&&!p.outputTruncated&&Number.isInteger(p.exitCode),'ORIGINAL_PROCESS_INCOMPLETE');
-  const sourcePins=spec.sources.map(relative=>{const file=path.join(sourceRoot,relative);return{path:file,sha256:hash(file)};});
+  // The adapter pins the complete compiler closure; the unchanged original script reports its own input list.
+  const sourcePins=(spec.receiptSources??spec.sources).map(relative=>{const file=path.join(sourceRoot,relative);return{path:file,sha256:hash(file)};});
   return verifyOriginalOutput(spec.kind,{...readOriginalArtifacts(path.join(dir,'artifacts')),caseNames,sourcePins,
    stdout:p.stdout??'',stderr:p.stderr??'',negative:label==='fault',exitCode:p.exitCode});
  }

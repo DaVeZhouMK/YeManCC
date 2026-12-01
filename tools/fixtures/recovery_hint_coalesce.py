@@ -43,7 +43,9 @@ def run(args,extract):
  for p in [source,out/policy.name,authority,tool['commandProcessor'],Path(__file__),template,runtime,Path(__file__).parents[1]/'steam_original_recovery_dual_route_selftest.py']:add(p)
  for p in dependencyInputs:add(p)
  exe=out/'fixture.exe';obj=out/'fixture.obj'
- command=[tool['compiler'],'/nologo','/std:c++20','/W4','/WX','/wd4505','/O2','/EHsc','/MT','/utf-8','/showIncludes',str(source),'/Fe:'+str(exe),'/Fo:'+str(obj),'/link','/incremental:no','/verbose:lib']
+ stagedJson=out/'deps/json/json.hpp'
+ includeArgs=['/I'+str(stagedJson.parent)] if stagedJson in dependencyInputs else []
+ command=[tool['compiler'],'/nologo','/std:c++20','/W4','/WX','/wd4505','/O2','/EHsc','/MT','/utf-8','/showIncludes',*includeArgs,str(source),'/Fe:'+str(exe),'/Fo:'+str(obj),'/link','/incremental:no','/verbose:lib']
  declaration={'declaredUtc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'command':command,'cwd':str(out),'environment':{k:env[k] for k in ['PATH','INCLUDE','LIB','CL','_CL_','LINK','_LINK_','VSCMD_SKIP_SENDTELEMETRY']},'inputs':list(allowed.values()),'extractions':extracted,'mutations':mutations,'oldAdapter':adapter,'selection':args.notification_case,'expectedCases':names if args.notification_case=='all' else [args.notification_case],'actualThreadAndCv':True,'clockLeaf':'SDK GetTickCount64 or controlled atomic tick; no live process/Steam/sleep/device action','fullProductTypeOrLinkClaimed':False}
  output(out/'DECLARATION.json',declaration)
  built=subprocess.run(command,cwd=out,env=env,capture_output=True,timeout=120)
@@ -119,7 +121,7 @@ struct Control {
  std::shared_ptr<ActiveGroupRequest> activeGroupRequest;
  std::shared_ptr<StartupFreshRequest> startupFreshRequest;
  std::array<std::shared_ptr<StartupFreshWait>,2> startupFreshWaits;
- U64 sequence=0,observationSequence=0,latestPower=0;std::atomic<bool> ownsRunning{false};
+ U64 sequence=0,observationSequence=0,latestPower=0,capacityDeferredWake=0;std::atomic<bool> ownsRunning{false};
  Identity boundGame,boundSteam;std::atomic<bool> active{false};bool bindingQualified=false;U64 bindingSerial=0;
  std::string boundGameId;std::uint32_t boundAppId=0;std::shared_ptr<void> boundSleepRequest;
 };

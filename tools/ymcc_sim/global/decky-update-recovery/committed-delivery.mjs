@@ -18,7 +18,7 @@ export function runCommittedDelivery({repo=root,out,selectedCase=null,sharedPowe
  if(sharedPowerProjection)files.push('native/sleep_cancel_ready.h','native/sleep_wake_admission.h','native/steam_startup_capture_diagnostic.h');
  if(sharedPowerProjection)files.push('native/steam_ui_mode_observer.h','native/steam_account_facts.h','native/steam_ui_mode_cache_miss.h');
  if(sharedPowerProjection)files.push('native/steam_session_registry_watch.h');
- if(sharedPowerProjection)files.push('native/power_source_state.h','native/steam_wallpaper_foreground.h','native/cpu_undervolt_trial_native.h');
+ if(sharedPowerProjection)files.push('native/power_source_state.h','native/steam_wallpaper_foreground.h','native/cpu_undervolt_trial_native.h','native/startup_resume_delivery.h');
  const source=new Map(files.map(relative=>[relative,fs.readFileSync(path.join(repo,relative))]));
  const templateFile='tools/ymcc_sim/global/decky-update-recovery/'+(sharedPowerProjection?'shared-power-projection.cpp':sharedPowerRevocation?'shared-power-revocation.cpp':'committed-delivery.cpp');
  const prepared=(sharedPowerProjection?prepareSharedPowerProjectionSource:sharedPowerRevocation?prepareSharedPowerRevocationSource:prepareCommittedDeliverySource)({main:source.get('native/main.cpp').toString('utf8'),template:source.get(templateFile).toString('utf8'),remoteProvider,...(sharedPowerProjection?{msiHeader:source.get('native/msi_native_foreground_isolation_runtime.h').toString('utf8'),recoveryRuntime:source.get('native/steam_original_recovery_runtime.h').toString('utf8'),recoveryAuto:source.get('native/sleep_recovery_auto.h').toString('utf8'),classificationSource:source.get('native/sleep_resume_classification_native.inc').toString('utf8')}:{})});
@@ -27,6 +27,7 @@ export function runCommittedDelivery({repo=root,out,selectedCase=null,sharedPowe
  save('fixture.cpp',prepared.code);save('sleep_power_dispatch.h',source.get('native/sleep_power_dispatch.h'));save('sleep_power_state.h',source.get('native/sleep_power_state.h'));save('json.hpp',source.get('deps/json/json.hpp'));
  if(sharedPowerRevocation)for(const name of revocationHeaders)save(name,source.get('native/'+name));
  if(!sharedPowerRevocation)save('recovery_resume_commit.h',source.get('native/recovery_resume_commit.h'));
+ if(sharedPowerProjection)save('startup_resume_delivery.h',source.get('native/startup_resume_delivery.h'));
  if(sharedPowerProjection)for(const name of ['sleep_power_revocation.h','sleep_power_observation.h','recovery_power_boundary.h','steam_original_recovery_policy.h','fan_physical_wake.h','fan_resume_owner.h'])save(name,source.get('native/'+name));
  if(sharedPowerProjection)for(const name of ["steam_cssloader_guard.h","worker_thread_name.h","process_inventory.h","steam_session_observer.h","steam_cssloader_mode.h","decky_sidebar_launch.h","steam_listener_executor.h","steam_source_owner.h","steam_window_event_budget.h","steam_ui_epoch.h","process_efficiency.h","process_handle_inheritance.h"])save(name,source.get('native/'+name));
  if(sharedPowerProjection)for(const name of ['sleep_cancel_ready.h','sleep_wake_admission.h','steam_startup_capture_diagnostic.h'])save(name,source.get('native/'+name));

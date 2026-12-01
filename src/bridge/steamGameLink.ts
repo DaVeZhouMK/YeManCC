@@ -114,7 +114,7 @@ export interface SteamGameLinkSnapshot {
   history?: unknown[];
 }
 
-export function getSteamGameLink(): Promise<SteamGameLinkSnapshot> {
+export function getSteamGameLink(signal?: AbortSignal): Promise<SteamGameLinkSnapshot> {
   if (!isNativeRuntime) {
     return Promise.resolve({
       schemaVersion: 1, phase: 'unavailable', reason: 'native-runtime-required',
@@ -123,5 +123,5 @@ export function getSteamGameLink(): Promise<SteamGameLinkSnapshot> {
       steamWrites: 0, gameLaunches: 0, focusWrites: 0, deviceWrites: 0, sleepWrites: 0,
     });
   }
-  return invoke<SteamGameLinkSnapshot>('steamGameLink.get', {});
+  return invoke<SteamGameLinkSnapshot>('steamGameLink.get', {}, { timeoutMs: 3000, signal });
 }

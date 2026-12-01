@@ -21,9 +21,13 @@ static DWORD WINAPI admissionWait(HANDLE handle,DWORD timeout){
 static std::atomic<bool> policyObserveWait{false};
 static std::atomic<unsigned> policyWaitEntries{0};
 static std::atomic<DWORD> policyLastWait{0};
+static std::atomic<void(*)(HANDLE)> beforeOwnerChildExit{nullptr};
 static DWORD WINAPI policyObservedWait(DWORD count,const HANDLE* handles,BOOL all,DWORD timeout){
   if(policyObserveWait.load()&&count==2){policyLastWait.store(timeout);policyWaitEntries.fetch_add(1);}
-  return WaitForMultipleObjects(count,handles,all,timeout);
+  const auto result=WaitForMultipleObjects(count,handles,all,timeout);
+  if(count>=4&&result==WAIT_OBJECT_0+1&&beforeOwnerChildExit.load()&&GetProcessId(handles[1]))
+    if(const auto action=beforeOwnerChildExit.exchange(nullptr))action(handles[1]);
+  return result;
 }
 #define WaitForMultipleObjects policyObservedWait
 #define CreateMutexW admissionCreateMutex
@@ -550,10 +554,10 @@ static int queueStorm(const fs::path& base,const std::string& only={},int costPu
   });
   run("clock-rollback-checkpoint-cannot-park-unrelated-automatic-work",[&](const fs::path& root){
     Queue q(root);q.enqueue(Json::array({target(570),target(620)}));q.requestSupplement(true,"steam-570");const auto token=q.start();q.claim(token);q.result(token,"steam-570",true);
-    const auto queue=root/L"config"/L"game-media-downloads.json",status=root/L"config"/L"game-media-download-progress.json";auto doc=read(queue),small=read(status);const auto until=now()+int64_t(sessionMs)+60000;doc["manualUntil"]=until;small["manualUntil"]=until;
+    const auto queue=root/L"config"/L"game-media-downloads.json",status=root/L"config"/L"game-media-download-progress.json";auto doc=read(queue),progress=read(status);const auto until=now()+int64_t(sessionMs)+60000;doc["manualUntil"]=until;progress["manualUntil"]=until;
     // Both valid stored records represent a backward clock jump; the OS clock
     // is never changed. Keep the original cached scoped nextDueAt untouched.
-    atomicWrite(queue,doc);atomicWrite(status,small);check(!manualRun(q.document()),"out-of-window manual deadline retained temporary privilege");check(q.delay()==0,"out-of-window scoped cache hid the automatic backlog");q.recheck();check(q.document().value("manualUntil",int64_t{1})==0&&q.document()["jobs"]==doc["jobs"],"clock-boundary repair changed job debt instead of retiring the invalid privilege");
+    atomicWrite(queue,doc);atomicWrite(status,progress);check(!manualRun(q.document()),"out-of-window manual deadline retained temporary privilege");check(q.delay()==0,"out-of-window scoped cache hid the automatic backlog");q.recheck();check(q.document().value("manualUntil",int64_t{1})==0&&q.document()["jobs"]==doc["jobs"],"clock-boundary repair changed job debt instead of retiring the invalid privilege");
   });
   const auto parkedPolicy=[&](const fs::path& root,const std::string& pause){
     Queue q(root);q.enqueue(Json::array({target(570)}));q.configure(true,pause);if(pause=="media-storage-unavailable")q.requestSupplement(true,"steam-570");const auto revision=q.snapshot().value("statusRevision",uint64_t{0});std::atomic<int> ac{0},cpu{0},focus{0};PolicyObserveGuard observation;
@@ -846,7 +850,7 @@ static int attachedParentUnknownChild(int argc,wchar_t** argv){
       auto context=std::make_shared<WorkerContext>(root);
       Worker worker(root,token,parent.value,context,{}, {},mediaSleepFixture::permit());
       const auto before=queue.document(),job=before["jobs"]["steam-713"];
-      const auto part=root/L"cache"/L"jobs"/L"game-media"/L"12345678901234567890123456789012.part";
+      const auto part=custom_steam_library::ioPath(root/L"cache"/L"jobs"/L"game-media"/L"12345678901234567890123456789012.part");
       auto sidecar=part;sidecar.replace_extension(L".resume.json");
       const auto partBytes=stormBytes(part),sidecarBytes=stormBytes(sidecar);
       const auto media=root/L"config"/L"game-media.json";
@@ -898,10 +902,11 @@ static int attachedParentUnknownChild(int argc,wchar_t** argv){
       report["lateCallbacks"]={{"claimDenied",lateClaimDenied},{"progressDenied",lateProgressDenied}};
       check(lateClaimDenied&&lateProgressDenied&&after["jobs"]["steam-713"]==job,
         "late old child callbacks cannot claim, publish progress or overwrite the retained job");
-      const bool retained=fs::exists(part)&&fs::exists(sidecar)&&stormBytes(part)==partBytes&&stormBytes(sidecar)==sidecarBytes;
+      const bool partRetained=fs::exists(part)&&stormBytes(part)==partBytes;
+      const bool sidecarRetained=fs::exists(sidecar)&&stormBytes(sidecar)==sidecarBytes;
       const bool noMediaWrite=fs::exists(media)==mediaExisted&&stormBytes(media)==mediaBytes;
-      report["retainedFiles"]={{"part",retained},{"sidecar",retained},{"mediaResultUnchanged",noMediaWrite}};
-      check(retained&&noMediaWrite,"attached unknown preserves exact partial/sidecar bytes and cannot publish media results");
+      report["retainedFiles"]={{"part",partRetained},{"sidecar",sidecarRetained},{"mediaResultUnchanged",noMediaWrite}};
+      check(partRetained&&sidecarRetained&&noMediaWrite,"attached unknown preserves exact partial/sidecar bytes and cannot publish media results");
       const auto finalSource=consumer.snapshot();
       check(WaitForSingleObject(parent.value,0)==WAIT_TIMEOUT&&finalSource.sampleSequence==unknown.sampleSequence&&
         finalSource.readable&&!finalSource.known&&deniedNetworkAttempts.load()==0&&batteryPowerReads.load()==0,
@@ -933,10 +938,14 @@ static void attachedParentUnknownBoundary(const fs::path& root){
     job["attempts"]=1;job["retryAt"]=123;job["automaticElapsedMs"]=4321;}),
     "attached boundary seeds existing nonzero task debt");
   const auto part=root/L"cache"/L"jobs"/L"game-media"/L"12345678901234567890123456789012.part";
-  stormFile(part,"attached owned resumable bytes");auto sidecar=part;sidecar.replace_extension(L".resume.json");
+  const auto ioPart=custom_steam_library::ioPath(part);
+  const std::string expectedPart="attached owned resumable bytes";
+  stormFile(ioPart,expectedPart);auto sidecar=part;sidecar.replace_extension(L".resume.json");
   atomicWrite(sidecar,{{"resumeProtocol",1},{"validator","\"attached-owned-etag\""}});
+  const auto ioSidecar=custom_steam_library::ioPath(sidecar);
   queue.trackTemporary(token,utf8(part.filename().wstring()),true);
-  const auto job=queue.document()["jobs"]["steam-713"];const auto partBytes=stormBytes(part),sidecarBytes=stormBytes(sidecar);
+  const auto job=queue.document()["jobs"]["steam-713"];const auto partBytes=stormBytes(ioPart),sidecarBytes=stormBytes(ioSidecar);
+  check(partBytes==expectedPart&&!sidecarBytes.empty(),"real attached child starts with both checkpoint files present");
   atomicWrite(root/L"attached-request.json",{{"fixture","attached-parent-unknown-v1"},{"root",utf8(root.wstring())},
     {"parentPid",identity.pid},{"parentBirth",identity.birth},{"session",token}});
   wchar_t executable[32768]{};const auto length=GetModuleFileNameW(nullptr,executable,32768);
@@ -1023,7 +1032,7 @@ static void attachedParentUnknownBoundary(const fs::path& root){
      {"parentPid",identity.pid},{"parentBirth",identity.birth},{"unknownSequence",ymcc::powerSource::snapshot().sampleSequence}});
   check(Queue::terminalReceipt(paused,token)&&paused.value("phase",std::string{})=="paused"&&
     paused.value("enabled",false)&&paused.value("wallpaperPauseOnBattery",false)&&paused["jobs"]["steam-713"]==job&&
-    fs::exists(part)&&fs::exists(sidecar)&&stormBytes(part)==partBytes&&stormBytes(sidecar)==sidecarBytes,
+    fs::exists(ioPart)&&fs::exists(ioSidecar)&&stormBytes(ioPart)==partBytes&&stormBytes(ioSidecar)==sidecarBytes,
     "parent rereads original paused Queue with ON, exact task debt and partial/sidecar bytes retained");
 }
 
@@ -1172,7 +1181,8 @@ static void activeTransferPowerBoundary(const fs::path& root){
     const auto id=hex(digestKey(identity))+hex(digestKey("resume:"+identity));
     const auto part=root/L"cache"/L"jobs"/L"game-media"/wide(id+".part");
     auto sidecar=part;sidecar.replace_extension(L".resume.json");
-    const auto bytes=stormBytes(part),sidecarBytes=stormBytes(sidecar);
+    const auto ioPart=custom_steam_library::ioPath(part),ioSidecar=custom_steam_library::ioPath(sidecar);
+    const auto bytes=stormBytes(ioPart),sidecarBytes=stormBytes(ioSidecar);
     const auto resume=read(sidecar);observation["retained"]={{"part",utf8(part.wstring())},
       {"partBytes",bytes.size()},{"sidecar",utf8(sidecar.wstring())},{"metadata",resume}};
     expect(bytes=="owned-inflight-chunk"&&resume.value("identity",std::string{})==identity&&
@@ -1183,7 +1193,7 @@ static void activeTransferPowerBoundary(const fs::path& root){
     queue.result(token,"steam-714",true);queue.result(token,"steam-714",false,"late-active-transfer");
     observation["afterLate"]=queue.document();
     expect(claimDenied&&progressDenied&&queue.document()["jobs"]["steam-714"]==job&&
-      stormBytes(part)==bytes&&stormBytes(sidecar)==sidecarBytes,
+      stormBytes(ioPart)==bytes&&stormBytes(ioSidecar)==sidecarBytes,
       "old active work cannot claim, charge, complete or erase retained bytes on final AC");
     expect(mediaTransferFixture::liveHandles()==0&&WaitForSingleObject(parent,0)==WAIT_TIMEOUT,
       "original Worker joined every lane and closed every controlled network handle with the owner still live");
@@ -1545,7 +1555,7 @@ static int batteryPauseProbe(const fs::path& base,const std::string& only={},con
     const auto streamed=root/L"stream-owned.mp4";{std::ofstream file(streamed,std::ios::binary);const std::string signature("\0\0\0\x18" "ftypisom",12);file.write(signature.data(),signature.size());file.seekp(32*1024*1024-1);file.put('x');}
     const auto streamEntry=store.publish(store.begin(target(710)),streamed,true);const auto streamUrl=server.expose(store,streamEntry);
     const auto pathAt=streamUrl.find('/',7),portAt=streamUrl.find(':',7);const auto port=std::stoi(streamUrl.substr(portAt+1,pathAt-portAt-1));
-    SOCKET stream=::socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);check(stream!=INVALID_SOCKET,"owned range socket");int small=4096;DWORD timeout=1000;setsockopt(stream,SOL_SOCKET,SO_RCVBUF,reinterpret_cast<char*>(&small),sizeof small);setsockopt(stream,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<char*>(&timeout),sizeof timeout);sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(static_cast<u_short>(port));address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);check(connect(stream,reinterpret_cast<sockaddr*>(&address),sizeof address)==0,"connect active range stream");
+    SOCKET stream=::socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);check(stream!=INVALID_SOCKET,"owned range socket");int receiveBuffer=4096;DWORD timeout=1000;setsockopt(stream,SOL_SOCKET,SO_RCVBUF,reinterpret_cast<char*>(&receiveBuffer),sizeof receiveBuffer);setsockopt(stream,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<char*>(&timeout),sizeof timeout);sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(static_cast<u_short>(port));address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);check(connect(stream,reinterpret_cast<sockaddr*>(&address),sizeof address)==0,"connect active range stream");
     const auto range="GET "+streamUrl.substr(pathAt)+" HTTP/1.1\r\nHost: 127.0.0.1:"+std::to_string(port)+"\r\nRange: bytes=0-33554431\r\nConnection: close\r\n\r\n";send(stream,range.data(),int(range.size()),0);char buffer[8192]{};auto received=recv(stream,buffer,sizeof buffer,0);check(received>0&&std::string(buffer,received).starts_with("HTTP/1.1 206"),"actual range stream entered the send path");
     const auto cancelAt=GetTickCount64();batteryFixtureSource(0);powerPolicy::ticket();server.powerChanged();uint64_t receivedBytes=uint64_t(received);bool closed=false;
     while((received=recv(stream,buffer,sizeof buffer,0))>0)receivedBytes+=received;closed=received==0||WSAGetLastError()==WSAECONNRESET;closesocket(stream);
@@ -1672,9 +1682,158 @@ static void originalChildModes(const fs::path& base,const fs::path& self,const s
     }
 }
 
+static void sleepDuringChildExit(const fs::path& root,bool dropReadyWake=false){
+  static std::atomic<DWORD> observedExit{STILL_ACTIVE};
+  check(!fs::exists(root),"sleep child exit root must be fresh");
+  PolicyOwnedChild child(root);
+  atomicWrite(root/L"fixture.json",{{"mode","crash"}});
+  batteryFixtureSource(1);
+  check(ymcc::powerSource::channel::startPublisher(),"owned parent power channel starts");
+  check(ymcc::powerSource::channel::publish(ymcc::powerSource::snapshot()),"owned parent publishes AC");
+  Queue queue(root);queue.enqueue(Json::array({target(570)}));
+  {
+    PolicyObserveGuard waits;
+    Supervisor owner(root,root/L"CustomSteamLibrary.exe",Limits{500,4000,15000,50,0,250},
+      ResourcePorts{[]{return 1;},[](uint64_t){return std::optional<double>{0.0};}});
+    owner.queue().configure(true,"");
+    beforeOwnerChildExit=+[](HANDLE process){DWORD code=0;if(GetExitCodeProcess(process,&code))observedExit=code;mediaSleepFixture::revoke();};
+    owner.wake(true);
+    check(waitUntil([&]{return !mediaSleepFixture::permitted&&queue.snapshot().value("resourcePauseReason",std::string{})=="system-sleep";}),"real exited child and revoked permit reach the sleep wait");
+    std::cout<<"observed child exit="<<observedExit.load()<<std::endl;
+    check(observedExit==77,"the real child crash exit won the wait before revocation");
+    const auto paused=queue.document();const auto token=stringField(paused,"session");
+    check(Queue::terminalReceipt(paused,token),"old child returns its active claim");
+    check(stringField(paused,"phase")=="paused"&&stringField(paused,"reason")==sharedSleepPause,"exit after power revocation must settle as shared sleep");
+    check(paused["jobs"]["steam-570"].value("attempts",-1)==0,"sleep does not charge a failed attempt");
+    atomicWrite(root/L"fixture.json",{{"mode","complete"}});
+    check(waitUntil([]{return policyWaitEntries.load()>0;}),"owner has entered its original wait loop");
+    mediaSleepFixture::ready();if(!dropReadyWake)notifyOwner(root);
+    check(waitUntil([&]{return queue.snapshot().value("phase",std::string{})=="completed";}),"Ready resumes the retained job with an actual new child");
+    const auto complete=queue.document();
+    check(stringField(complete,"session")!=token,"resumed child uses a new session");
+    queue.result(token,"steam-570",false,"late-old-child-result");
+    check(queue.document()==complete,"old child receipt cannot change resumed work");
+  }
+  check(SourceJob::reap()==0&&mediaSleepFixture::runtime().provider().outstanding()==0&&
+        mediaSleepFixture::runtime().provider().exitedConsumerDebtCount()==0,"both child public power leases returned");
+  mediaSleepFixture::runtime().finishStop();
+}
+
+static void emptyOwnerSleepsWithoutPolling(const fs::path& root){
+  check(!fs::exists(root),"empty owner root must be fresh");
+  batteryFixtureSource(1);
+  mediaSleepFixture::revoke();
+  PolicyObserveGuard waits;
+  Supervisor owner(root,root/L"CustomSteamLibrary.exe",Limits{500,4000,15000,50,0,250});
+  owner.queue().configure(true,"");owner.wake(true);
+  check(waitUntil([&]{return owner.queue().snapshot().value("resourcePauseReason",std::string{})=="system-sleep"&&policyLastWait==INFINITE;}),
+        "armed empty owner parks until a real notification or new work");
+}
+
+static void enqueueDuringSleep(const fs::path& base){
+  check(!fs::exists(base),"enqueue-during-sleep root must be fresh");
+  batteryFixtureSource(1);
+  check(ymcc::powerSource::channel::startPublisher()&&
+        ymcc::powerSource::channel::publish(ymcc::powerSource::snapshot()),"owned parent publishes AC");
+  for(const bool disable:{false,true}){
+    const auto root=base/(disable?L"disabled":L"resume");
+    PolicyOwnedChild child(root);
+    mediaSleepFixture::revoke();
+    PolicyObserveGuard waits;
+    Supervisor owner(root,root/L"CustomSteamLibrary.exe",Limits{500,4000,15000,50,0,250},
+      ResourcePorts{[]{return 1;},[](uint64_t){return std::optional<double>{0.0};}});
+    owner.queue().configure(true,"");owner.wake(true);
+    check(waitUntil([&]{return owner.queue().snapshot().value("resourcePauseReason",std::string{})=="system-sleep"&&policyLastWait==INFINITE;}),
+          "empty queue is parked before the new job arrives");
+    owner.queue().enqueue(Json::array({target(570)}));
+    check(waitUntil([]{return policyLastWait==250;}),"the real enqueue wake changes the owner's sleep wait");
+    const auto queued=owner.queue().document();
+    check(queued["jobs"].contains("steam-570")&&!fs::exists(root/L"started.json"),"retained work cannot launch while public power is closed");
+    if(disable){
+      owner.queue().configure(false,"");
+      check(waitUntil([]{return policyLastWait==INFINITE;}),"OFF retires the retry wait even with a retained job");
+      mediaSleepFixture::ready();notifyOwner(root);
+      check(waitUntil([&]{return owner.queue().snapshot().value("resourcePauseReason",std::string{})!="system-sleep";}),"the later Ready is observed");
+      check(!fs::exists(root/L"started.json")&&owner.queue().document()["jobs"]==queued["jobs"],"Ready cannot restart the disabled job");
+    }else{
+      mediaSleepFixture::ready(); // Deliberately omit the Ready wake signal.
+      check(waitUntil([&]{return owner.queue().snapshot().value("phase",std::string{})=="completed";}),"new work completes after the missed Ready signal");
+      const auto done=owner.queue().document();
+      check(fs::exists(root/L"started.json")&&done["history"].size()==1&&
+            Queue::terminalReceipt(done,stringField(done,"session")),"one child settles the new work");
+    }
+  }
+  check(SourceJob::reap()==0&&mediaSleepFixture::runtime().provider().outstanding()==0&&
+        mediaSleepFixture::runtime().provider().exitedConsumerDebtCount()==0,"all original child power leases returned");
+  mediaSleepFixture::runtime().finishStop();
+}
+
+static void sleepDuringWorkerSettlement(const fs::path& root,bool whileWaitingForQueue=false){
+  struct Permit final:ymcc::sleeppower::task::Permit {
+    DWORD owner=GetCurrentThreadId();
+    const bool whileWaitingForQueue;
+    HANDLE cancel=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    std::atomic<bool> reachedLane{false};
+    explicit Permit(bool delay):whileWaitingForQueue(delay){}
+    ~Permit()override{if(cancel)CloseHandle(cancel);}
+    bool current() noexcept override {
+      if(GetCurrentThreadId()!=owner){
+        if(!reachedLane.exchange(true)&&!whileWaitingForQueue){SetEvent(cancel);return true;}
+      }else if(reachedLane&&whileWaitingForQueue&&WaitForSingleObject(cancel,0)==WAIT_TIMEOUT){
+        admissionWaits=1;
+        admissionInterleave=[this]{SetEvent(cancel);};
+      }
+      return WaitForSingleObject(cancel,0)==WAIT_TIMEOUT;
+    }
+    HANDLE event()const noexcept override{return cancel;}
+  };
+  check(!fs::exists(root),"worker settlement root must be fresh");
+  batteryFixtureSource(1);
+  Queue queue(root);queue.enqueue(Json::array({target(570)}));
+  queue.requestSupplement(true,"steam-570");
+  const auto token=queue.start();
+  check(!token.empty(),"original manual request has a worker session");
+  queue.update(token,[](Json& data){data["jobs"]["steam-570"]["retryAt"]=now()+30000;});
+  const auto before=queue.document();
+  const auto permit=std::make_shared<Permit>(whileWaitingForQueue);
+  check(permit->event()!=nullptr,"fixture has a local cancellation event");
+  Worker worker(root,token,GetCurrentProcess(),{}, {}, {},permit);
+  const auto result=worker.run();
+  admissionInterleave={};
+  check(result==0&&permit->reachedLane&&WaitForSingleObject(permit->event(),0)==WAIT_OBJECT_0,
+        "the empty lane reaches settlement and its cancellation event is signaled");
+  const auto paused=queue.document();
+  check(stringField(paused,"phase")=="paused"&&stringField(paused,"reason")==sharedSleepPause,"revoked worker must settle as shared sleep");
+  check(paused["manualUntil"]==before["manualUntil"]&&paused["manualRequestId"]==before["manualRequestId"]&&
+        paused["jobs"]==before["jobs"],"sleep retains original manual request, deadline and retry debt");
+  check(Queue::terminalReceipt(paused,token)&&queue.delay()>=0,"settlement retires the old worker and keeps the normal retry eligible");
+}
+
 int wmain(int argc, wchar_t **argv) {
   try {
     mediaSleepFixture::bind();
+    if(argc==3&&std::wstring_view(argv[1])==L"--sleep-worker-settlement"){
+      const auto root=fs::absolute(argv[2]);
+      sleepDuringWorkerSettlement(root/L"before-settlement");
+      sleepDuringWorkerSettlement(root/L"while-waiting-for-queue",true);
+      std::cout<<Json({{"ok",true},{"checks",checks}}).dump()<<std::endl;return 0;
+    }
+    if(argc==3&&std::wstring_view(argv[1])==L"--sleep-child-exit"){
+      sleepDuringChildExit(fs::absolute(argv[2]));
+      std::cout<<Json({{"ok",true},{"checks",checks}}).dump()<<std::endl;return 0;
+    }
+    if(argc==3&&std::wstring_view(argv[1])==L"--sleep-child-exit-missed-ready"){
+      sleepDuringChildExit(fs::absolute(argv[2]),true);
+      std::cout<<Json({{"ok",true},{"checks",checks}}).dump()<<std::endl;return 0;
+    }
+    if(argc==3&&std::wstring_view(argv[1])==L"--sleep-empty-owner"){
+      emptyOwnerSleepsWithoutPolling(fs::absolute(argv[2]));
+      std::cout<<Json({{"ok",true},{"checks",checks}}).dump()<<std::endl;return 0;
+    }
+    if(argc==3&&std::wstring_view(argv[1])==L"--sleep-enqueue"){
+      enqueueDuringSleep(fs::absolute(argv[2]));
+      std::cout<<Json({{"ok",true},{"checks",checks}}).dump()<<std::endl;return 0;
+    }
     if(argc==4&&std::wstring_view(argv[1])==L"--sleep-child-case"){
       const auto selected=utf8(argv[3]);
       if(selected!="production"&&selected!="complete"&&selected!="unsupported")throw std::runtime_error("unknown media sleep child case");

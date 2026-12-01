@@ -91,6 +91,17 @@ constexpr bool sleepDeviceTreeSample(unsigned long long code, bool userStandby, 
     return code == 7 /* DBT_DEVNODES_CHANGED */ && !userStandby && !ageEligible;
 }
 
+template<class Json>
+bool sleepDeviceTreeSample(const Json& details) {
+    if (!details.is_object()) return false;
+    const auto code = details.find("code");
+    if (code == details.end() || !code->is_number_integer() || *code != 7) return false;
+    const auto user = details.find("userStandby");
+    const auto age = details.find("standbyAgeEligible");
+    return user != details.end() && user->is_boolean() && age != details.end() && age->is_boolean() &&
+        sleepDeviceTreeSample(7, user->template get<bool>(), age->template get<bool>());
+}
+
 // Markers are explicit opt-ins, not mere file existence. No locale/config side effects.
 constexpr bool explicitLogFlag(std::string_view value) noexcept {
     const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; };

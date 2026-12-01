@@ -744,7 +744,7 @@ if(vendorActions){
 static bool oemProducerContextCurrent(OemProducerId id){return id!=OemProducerId::OneXX2Rear&&id!=OemProducerId::OneXX2Home;}
 static std::atomic<int>g_oemBackState{0};static std::atomic<uint64_t>g_oemKeyMaskHid{0},g_oemKeyMaskMsiDinput{0};
 static uint64_t oemBackMergedKeyMask(){return displayMask|g_oemKeyMaskHid.load();}
-static uint64_t oemProducerPhysicalMask();static uint64_t nativeOemKeyboardActionMask();
+static uint64_t oemProducerPhysicalMask(${source.includes('oemProducerPhysicalMask(const ymcc::sleeppower::SharedPowerV1* previewPower')?'const ymcc::sleeppower::SharedPowerV1*':''});static uint64_t nativeOemKeyboardActionMask();
 static HWND g_hwnd=reinterpret_cast<HWND>(uintptr_t(42));static bool fixturePostAccepts=true;
 ${source.match(/^#define WM_OEM_PRODUCER_EDGE[^\n]+/m)[0]}
 static BOOL fixturePostMessage(HWND,UINT,WPARAM,LPARAM){return fixturePostAccepts;}

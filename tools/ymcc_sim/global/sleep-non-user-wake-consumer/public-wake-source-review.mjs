@@ -14,20 +14,45 @@ const need=(ok,code)=>{if(!ok)throw Error(code);};
 
 function readCurrentContinuity(repo){
  const relative='tools/ymcc_sim/global/sleep-non-user-wake-consumer/sender-current-continuity.json';
- const expected='ec3cebd60495ee035d7f06a204967d3be5eb63cfd82ce7caa9b95dec52600ba0';
+ const priorManifest='ec3cebd60495ee035d7f06a204967d3be5eb63cfd82ce7caa9b95dec52600ba0';
+ const previousExecutionManifest='59e83d7ba13c62796df45f89334b3066ae3e08beac185a7a5f50b367507e8015';
+ const expected='4bdccdc18f1bfff55dd1eb9d5d64cd117bbda2dfa02a8ee0f25d2c5aa098977c';
  const manifest=fs.readFileSync(path.join(repo,relative));
  need(digest(manifest)===expected,'NONUSER_CURRENT_CONTINUITY_MANIFEST');
- const book=JSON.parse(manifest);
+ const {currentExecutionSuccessor,...executionBook}=JSON.parse(manifest);
+ need(currentExecutionSuccessor?.schemaVersion===1&&currentExecutionSuccessor.previousManifestSha256===previousExecutionManifest&&
+  currentExecutionSuccessor.previousSnapshotSha256==='1fad0365997012ec7cd389383d0afa27b2db58bc88eb0284d7f4b42094e82311'&&
+  currentExecutionSuccessor.sourceApproval===false&&currentExecutionSuccessor.defaultParentApprovalRenewed===false&&
+  digest(JSON.stringify(executionBook)+'\n')===previousExecutionManifest,'NONUSER_CURRENT_EXECUTION_PREDECESSOR');
+ const {executionInputs,...book}=executionBook;
+ need(executionInputs?.schemaVersion===1&&executionInputs.previousManifestSha256===priorManifest&&
+  executionInputs.previousSnapshotSha256==='6fb9db8acf363512c9040b5ad2002045db4846ae18c7d490ceb132e8f78e2bf9'&&
+  executionInputs.sourceApproval===false&&executionInputs.defaultParentApprovalRenewed===false&&
+  digest(JSON.stringify(book)+'\n')===priorManifest,'NONUSER_EXECUTION_CONTINUITY_PREDECESSOR');
  need(book.schemaVersion===1&&book.previousSnapshotSha256==='42b22dff2809b546a98cab68e139aca17dc5e94618a7e31c359b1fb06ddb2146'&&
   book.sourceApproval===false&&book.defaultParentApprovalRenewed===false,'NONUSER_CURRENT_CONTINUITY_SCHEMA');
  const scope=new Set(inputFiles(repo)), pins=new Map([[relative,expected]]), predecessors=new Map();
+ for(const stage of [currentExecutionSuccessor,executionInputs]){
+  const paths=new Set();
+  for(const row of stage.deltas){
+   const file=path.join(repo,row.path),k=key(file);
+   need(scope.has(row.path)&&row.path!==relative&&!paths.has(k),'NONUSER_EXECUTION_CONTINUITY_SCOPE:'+row.path);
+   paths.add(k);
+   predecessors.set(k,reverseReviewedDelta(predecessors.get(k)??fs.readFileSync(file),row));
+   if(!pins.has(row.path))pins.set(row.path,row.afterSha256);
+  }
+ }
+ const historicalPaths=new Set();
  for(const row of book.deltas){
   const file=path.join(repo,row.path),k=key(file);
-  need(scope.has(row.path)&&!pins.has(row.path)&&!predecessors.has(k),'NONUSER_CURRENT_CONTINUITY_SCOPE:'+row.path);
-  predecessors.set(k,reverseReviewedDelta(fs.readFileSync(file),row));
-  pins.set(row.path,row.afterSha256);
+  need(scope.has(row.path)&&row.path!==relative&&!historicalPaths.has(k),'NONUSER_CURRENT_CONTINUITY_SCOPE:'+row.path);
+  historicalPaths.add(k);
+  predecessors.set(k,reverseReviewedDelta(predecessors.get(k)??fs.readFileSync(file),row));
+  if(!pins.has(row.path))pins.set(row.path,row.afterSha256);
  }
- return {pins,receipt:{manifest:relative,sha256:expected,previousSnapshotSha256:book.previousSnapshotSha256,deltas:book.deltas.length},
+ return {pins,receipt:{manifest:relative,sha256:expected,previousSnapshotSha256:book.previousSnapshotSha256,deltas:book.deltas.length,
+    executionPreviousSnapshotSha256:executionInputs.previousSnapshotSha256,executionDeltas:executionInputs.deltas.length,
+    currentPreviousSnapshotSha256:currentExecutionSuccessor.previousSnapshotSha256,currentExecutionDeltas:currentExecutionSuccessor.deltas.length},
   read(file,...args){
    const prior=predecessors.get(key(file));
    if(!prior)return fs.readFileSync(file,...args);

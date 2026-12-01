@@ -1528,6 +1528,14 @@ if($Case -eq 'CorrectionAdmission'){& {
 }}
 
 if($Case -eq 'PostCorrectionBackendDrift'){& {
+ $source=${function:Invoke-AutomaticAppearanceRefresh}.ToString()
+ $clockLeaf='$clock=[Diagnostics.Stopwatch]::StartNew()'
+ Assert ([regex]::Matches($source,[regex]::Escape($clockLeaf)).Count -eq 1) 'Exactly one clock is replaced for the post-correction test'
+ Set-Item Function:Invoke-AutomaticAppearanceRefresh ([scriptblock]::Create($source.Replace($clockLeaf,'$clock=$script:BackendDriftClock')))
+ function Start-Sleep {param([int]$Milliseconds)
+  $script:Delay+=@($Milliseconds)
+  $script:BackendDriftClock.Elapsed.TotalMilliseconds+=$Milliseconds
+ }
  Invoke-PresetPrepare|Out-Null;Complete-PresetReload
  $script:Live=$true
  $rpc=${function:Invoke-LoaderRpc}
@@ -1535,7 +1543,7 @@ if($Case -eq 'PostCorrectionBackendDrift'){& {
   if($Method -eq 'fetch_theme_path' -and $script:Applied){$script:PostReads++}
   if($Method -eq 'get_themes'){
    $script:ThemeReads++
-   $driftLimit=switch($script:DriftMode){'stable'{0} 'late-recovery'{2} 'persistent'{5} default{1}}
+   $driftLimit=switch($script:DriftMode){ {$_ -in @('stable','style-settling')}{0} 'late-recovery'{2} 'persistent'{5} default{1}}
    if($script:PostReads -gt 0 -and $script:PostReads -le $driftLimit){
     return @($script:Rows|ForEach-Object{[pscustomobject]@{name=$_.name;enabled=($_.name -cne 'Round')}})
    }
@@ -1545,16 +1553,18 @@ if($Case -eq 'PostCorrectionBackendDrift'){& {
  }
  function Get-AppearanceRenderedStatus($Session,$Status){
   $script:Samples.Add([bool]$Status.configuredMatchesBackend)
-  [pscustomobject]@{checked=$true;confirmed=($script:Applied -gt 0);reason='fixture-receipts';mismatched=@(if(!$script:Applied){'Round'})}
+  $matched=$script:Applied -gt 0 -and ($script:DriftMode -cne 'style-settling' -or $script:Samples.Count -ge 4)
+  [pscustomobject]@{checked=$true;confirmed=$matched;reason='fixture-receipts';mismatched=@(if(!$matched){'Round'})}
  }
- $observed=foreach($mode in 'stable','drift','manual-drift','late-recovery','persistent'){
+ $observed=foreach($mode in 'stable','drift','manual-drift','late-recovery','persistent','style-settling'){
+  $script:BackendDriftClock=[pscustomobject]@{Elapsed=[pscustomobject]@{TotalMilliseconds=0}}
   $script:DriftMode=$mode;$script:Applied=0;$script:PostReads=0;$script:ThemeReads=0;$script:Delay=@()
   $script:Rows=@(Get-ThemeRows|ForEach-Object{[pscustomobject]@{name=$_.name;enabled=$_.configured}})
   $script:Samples=[Collections.Generic.List[bool]]::new()
   $result=$null;$errorMessage='';$script:AppearanceFailureCode=0
   try{$result=if($mode -eq 'manual-drift'){Invoke-AppearanceControl 'Reconcile'}else{Invoke-AutomaticAppearanceRefresh -UpdateOwnedResources}}
   catch{$errorMessage=$_.Exception.Message;if($mode -cne 'persistent'){throw}}
-  [pscustomobject]@{mode=$mode;ok=[bool]$result.ok;backend=$result.snapshot.configuredMatchesBackend;renderConfirmed=$result.renderConfirmed;writes=$script:Applied;statusReads=$script:PostReads;cssReads=$script:ThemeReads;dom=$script:Samples.ToArray();waits=$script:Delay.Count;failureCode=$script:AppearanceFailureCode;error=$errorMessage;
+  [pscustomobject]@{mode=$mode;ok=[bool]$result.ok;backend=$result.snapshot.configuredMatchesBackend;renderConfirmed=$result.renderConfirmed;writes=$script:Applied;statusReads=$script:PostReads;cssReads=$script:ThemeReads;dom=$script:Samples.ToArray();waits=$script:Delay.Count;delays=$script:Delay;failureCode=$script:AppearanceFailureCode;error=$errorMessage;
     outcomes=@(if($mode -cne 'manual-drift'){for($n=0;$n -lt $script:AppearanceRenderAttempts;$n++){$script:AppearanceRenderTrace[2*$n+1]}})}
  }
  $observed|ConvertTo-Json -Depth 6|Set-Content -LiteralPath (Join-Path $Out 'backend-drift-observations.json') -Encoding UTF8
@@ -1564,6 +1574,9 @@ if($Case -eq 'PostCorrectionBackendDrift'){& {
  Assert ($drift.dom.Count -eq 3 -and $false -notin $drift.dom -and $drift.cssReads -eq ($stable.cssReads+1)) ('No post-write DOM read in the known-backend-false slot, no extra CSS reads: '+($drift|ConvertTo-Json -Compress))
  Assert (!$manual.ok -and !$manual.backend -and $manual.renderConfirmed -and $manual.dom.Count -eq 2 -and !$manual.dom[-1] -and !$manual.waits) 'Explicit manual reconciliation still reports fresh rendering independently from the backend flags'
  $late=$observed[3];$persistent=$observed[4]
+ $settling=$observed[5]
+ Assert ($settling.ok -and $settling.writes -eq 1 -and $settling.dom.Count -eq 4 -and ($settling.delays -join ',') -ceq '500' -and ($settling.outcomes -join ',') -ceq '4,5') 'Production Reconcile admits one early confirmation for a verified post-write style mismatch'
+ Assert (($drift.delays -join ',') -ceq '2000') 'Known backend drift does not admit the early style confirmation'
  Assert ($late.ok -and $late.writes -eq 1 -and $late.statusReads -eq 3 -and $late.cssReads -eq ($stable.cssReads+2) -and $late.dom.Count -eq 3 -and $false -notin $late.dom -and $late.waits -eq 2 -and ($late.outcomes -join ',') -ceq '4,2,5') ('Skip DOM only until backend flags recover; then observe without another wait: '+($late|ConvertTo-Json -Compress))
  Assert (!$persistent.ok -and $persistent.failureCode -eq 3 -and $persistent.error -like '*finite loading window*' -and $persistent.writes -eq 1 -and $persistent.statusReads -eq 5 -and $persistent.cssReads -eq ($stable.cssReads+4) -and $persistent.dom.Count -eq 2 -and $false -notin $persistent.dom -and $persistent.waits -eq 4 -and ($persistent.outcomes -join ',') -ceq '4,2,2,2,2') ('Persistent mismatch spends only the existing status slots, does not read DOM, and fails as backend-unconfirmed: '+($persistent|ConvertTo-Json -Compress))
  Assert (!$script:Resets -and !$script:Starts) 'The read-only retry neither globally resets nor launches anything'
@@ -2215,16 +2228,25 @@ if($Case -eq 'OverdueSlots'){& {
   if($scenario -ceq 'late-wake' -and $script:FakeWaits.Count -eq 1){$script:FakeRefreshClock.Elapsed.TotalMilliseconds=16000}
  }
  function Invoke-AppearanceControl([string]$ControlAction){
+  if($ControlAction -ceq 'Reconcile' -and $scenario -like 'corrected-*'){
+   $script:FakeActions.Add($ControlAction)
+   $script:FakeRefreshClock.Elapsed.TotalMilliseconds=2100
+   return [pscustomobject]@{ok=$false;snapshot=$script:FakeStatus.snapshot;renderConfirmed=$false;correctionSynchronized=$true;styleConfirmationPending=($scenario -cne 'corrected-unreadable')}
+  }
   if($ControlAction -cnotin @('Status','UpdateOwnedResources')){throw ('Unexpected retry side effect: '+$ControlAction)}
   $script:FakeActions.Add($ControlAction)
   $script:FakeReads.Add([int]$script:FakeRefreshClock.Elapsed.TotalMilliseconds)
   $attempt=$script:FakeReads.Count
   if($attempt -eq 1 -and $scenario -ceq 'slow-status'){$script:FakeRefreshClock.Elapsed.TotalMilliseconds=16000}
-  $backend=$scenario -cin @('healthy','slow-dom','recovers-on-next-read','single-overdue')
-  [pscustomobject]@{ok=$true;snapshot=[pscustomobject]@{backendReady=$backend;configuredMatchesBackend=$true;backendProcessCount=2;packPrepared=$true;revision=('a'*64);targetId=('b'*16)}}
+  $backend=$scenario -like 'corrected-*' -or $scenario -cin @('healthy','slow-dom','recovers-on-next-read','single-overdue')
+  $script:FakeStatus=[pscustomobject]@{ok=$true;snapshot=[pscustomobject]@{backendReady=$backend;configuredMatchesBackend=$true;backendProcessCount=2;packPrepared=$true;revision=('a'*64);targetId=('b'*16)}}
+  $script:FakeStatus
  }
  function Get-AppearanceRenderedStatus($Session,$Status){
   $script:FakeRenders++
+  if($scenario -like 'corrected-*'){
+   return [pscustomobject]@{checked=($script:FakeRenders -ge 2);confirmed=($scenario -ceq 'corrected-fast' -and $script:FakeRenders -ge 3);reason='render-fixture'}
+  }
   if($script:FakeRenders -eq 1){
    if($scenario -ceq 'slow-dom'){$script:FakeRefreshClock.Elapsed.TotalMilliseconds=25000}
    if($scenario -ceq 'recovers-on-next-read'){$script:FakeRefreshClock.Elapsed.TotalMilliseconds=16000}
@@ -2233,7 +2255,7 @@ if($Case -eq 'OverdueSlots'){& {
   $ok=$scenario -ceq 'healthy' -or ($scenario -cin @('recovers-on-next-read','single-overdue') -and $script:FakeRenders -eq 2)
   [pscustomobject]@{checked=$ok;confirmed=$ok;reason='render-fixture-document-not-ready'}
  }
- $expected=[ordered]@{healthy='0';normal='0,2000,7000,15000,24000';'slow-status'='0,16000,24000';'late-wake'='0,16000,24000';'slow-dom'='0,25000';'recovers-on-next-read'='0,16000';'single-overdue'='0,3500'}
+ $expected=[ordered]@{healthy='0';normal='0,2000,7000,15000,24000';'slow-status'='0,16000,24000';'late-wake'='0,16000,24000';'slow-dom'='0,25000';'recovers-on-next-read'='0,16000';'single-overdue'='0,3500';'corrected-fast'='0,2000,2600';'corrected-persistent'='0,2000,2600,15000,24000';'corrected-unreadable'='0,2000,7000,15000,24000'}
  $observed=@(foreach($scenario in $expected.Keys){
   $script:FakeRefreshClock=[pscustomobject]@{Elapsed=[pscustomobject]@{TotalMilliseconds=0}}
   $script:FakeReads=[Collections.Generic.List[int]]::new();$script:FakeWaits=[Collections.Generic.List[int]]::new();$script:FakeActions=[Collections.Generic.List[string]]::new();$script:FakeRenders=0
@@ -2245,9 +2267,12 @@ if($Case -eq 'OverdueSlots'){& {
  $observed|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $Out 'overdue-observations.json') -Encoding UTF8
  foreach($row in $observed){
   Assert (($row.reads -join ',') -ceq $expected[$row.scenario]) ('Actual observations follow the finite schedule without replaying expired slots: '+$row.scenario)
-  $ok=$row.scenario -cin @('healthy','recovers-on-next-read','single-overdue')
-  $code=if($ok){0}elseif($row.scenario -ceq 'slow-dom'){6}else{3}
+  $ok=$row.scenario -cin @('healthy','recovers-on-next-read','single-overdue','corrected-fast')
+  $code=if($ok){0}elseif($row.scenario -ceq 'slow-dom' -or $row.scenario -like 'corrected-*'){6}else{3}
   Assert ($row.result -eq $ok -and $row.failureCode -eq $code -and $row.actions[0] -ceq 'UpdateOwnedResources' -and @($row.actions|Where-Object {$_ -ceq 'UpdateOwnedResources'}).Count -eq 1 -and $row.attempts -eq $row.reads.Count -and $row.trace.Count -eq 2*$row.reads.Count) ('Result and trace still describe exactly the work done: '+$row.scenario)
+ }
+ foreach($row in ($observed|Where-Object scenario -like 'corrected-*')){
+  Assert (@($row.actions|Where-Object {$_ -ceq 'Reconcile'}).Count -eq 1 -and $row.attempts -le 5) ('Moving one read does not allow more corrections or observations: '+$row.scenario)
  }
  Assert (($observed[1].waits -join ',') -ceq '2000,5000,8000,9000' -and ($observed[3].waits -join ',') -ceq '2000,8000') 'Normal waits are unchanged and an oversleep leaves the same future deadline'
 }}

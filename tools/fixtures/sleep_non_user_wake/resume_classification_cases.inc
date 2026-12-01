@@ -565,6 +565,43 @@ void missingKernelEvidence(bool pid){
  check(resumeCount==(pid?1:0)&&generation==gen&&sharedSleepWakeClassified(gen),"missing Kernel evidence changed exact owner or generation");
  passed(pid?"missing506-and507-normal-return/pid=yes":"missing506-and507-normal-return/pid=no");
 }
+static const char* failingClassificationObserver=nullptr;
+static unsigned classificationObserverVisits[3]{};
+static void classificationObserverFault(const char* name){
+ const int index=strcmp(name,"steam-close")==0?0:strcmp(name,"steam-interactive")==0?1:
+   strcmp(name,"resume-classification-complete")==0?2:-1;
+ if(index<0)return;
+ ++classificationObserverVisits[index];
+ if(strcmp(name,failingClassificationObserver)==0)throw std::runtime_error("classification observer fault");
+}
+void classificationCompletionObserverFaults(){
+ bool allContinue=true;
+ for(const char* observer:{"steam-close","steam-interactive","resume-classification-complete"}){
+  baseCycle(true,false);const auto gen=generation;at(13000);
+  resumeAutomatic();resumeInteractive();drainActualWake();
+  check(classificationTimerDue&&frozen&&!resumeCount,"observer control did not hold the original game lease");
+  at(classificationTimerDue);
+  failingClassificationObserver=observer;
+  for(auto& visits:classificationObserverVisits)visits=0;
+  fixtureSleepFactHook=classificationObserverFault;
+  fixtureClassificationSteamPort=classificationObserverFault;
+  bool escaped=false;
+  try{sgResumeClassificationTick();}catch(const std::runtime_error&){escaped=true;}
+  fixtureSleepFactHook=nullptr;fixtureClassificationSteamPort=nullptr;
+  drainActualWake();
+  sgResumeClassificationTick();drainActualWake();
+  const bool continued=!escaped&&!classificationTimerDue&&!requestCount&&!frozen&&resumeCount==1&&
+   generation==gen&&sharedSleepWakeClassified(gen)&&classificationObserverVisits[0]==1&&
+   classificationObserverVisits[1]==1&&classificationObserverVisits[2]==1;
+  std::cout<<"CLASSIFICATION_OBSERVER_FAULT "<<json{{"observer",observer},{"escaped",escaped},
+   {"leaseRetained",frozen},{"resumes",resumeCount},{"sleepRequests",requestCount},
+   {"observerVisits",{classificationObserverVisits[0],classificationObserverVisits[1],classificationObserverVisits[2]}},
+   {"continued",continued}}.dump()<<"\n";
+  allContinue&=continued;
+  if(continued)passed(std::string("classification-completion-observer-fault/")+observer);
+ }
+ check(allContinue,"classification observer failure stranded the public wake or replayed a consumer");
+}
 void actualSettingsCancellation(){
  baseCycle(true,false);const auto original=nowFile,gen=generation;
  at(13000);originalEntry(original);resumeAutomatic();drainActualWake();
@@ -682,7 +719,7 @@ int main(int argc,char** argv){try{
   publicationEndpointAdmission();
 #endif
  }
- else if(argc==2&&strcmp(argv[1],"--classification-lifetime-only")==0){criticalDuringPending();missingKernelEvidence(true);missingKernelEvidence(false);actualSettingsCancellation();}
+ else if(argc==2&&strcmp(argv[1],"--classification-lifetime-only")==0){criticalDuringPending();missingKernelEvidence(true);missingKernelEvidence(false);actualSettingsCancellation();classificationCompletionObserverFaults();}
  else if(argc==2&&strcmp(argv[1],"--classification-edge-only")==0){wakeBeforeEntryGui(false);wakeBeforeEntryGui(true);for(int control:{0,1,2,3})queuedButtonWakeAcrossKernelEntry(control);for(int control:{0,1,2,3})queued507AcrossSuspendReceipt(control);for(int mode:{0,1,2})windowsHandoff(mode);for(int mode:{0,1,2,3})s4WakeSupersededBeforeClassification(mode);}
  else
  if(argc==2&&(strcmp(argv[1],"--s3")==0||strcmp(argv[1],"--caps-unknown")==0)){
@@ -707,7 +744,7 @@ int main(int argc,char** argv){try{
   wakeBeforeEntryGui(false);wakeBeforeEntryGui(true);
   for(int control:{0,1,2,3})queuedButtonWakeAcrossKernelEntry(control);
   for(int control:{0,1,2,3})queued507AcrossSuspendReceipt(control);
-  criticalDuringPending();missingKernelEvidence(true);missingKernelEvidence(false);actualSettingsCancellation();
+  criticalDuringPending();missingKernelEvidence(true);missingKernelEvidence(false);actualSettingsCancellation();classificationCompletionObserverFaults();
  }
  std::cout<<"RESUME_CLASSIFICATION "<<json({{"cases",resumeCases},{"count",resumeCases.size()},{"actualCommon",true},{"actualWorkerArms",3},{"osSleep",false}}).dump()<<"\n";
  return 0;

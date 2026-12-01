@@ -135,6 +135,7 @@ internal sealed partial class FanHostEngine
                     // child only now releases its parent borrower, child first.
                     entry.Scope.Dispose();
                     progressed = true;
+                    var resourceLog = entry.Scope.CaptureSettlementLogEvidence(receipt, delivery);
                     diagnostics.Write("power.remote-resource-settlement", new {
                         purpose = entry.Scope.Purpose.ToString(), outcome = receipt.Outcome.ToString(),
                         flags = (uint)receipt.Flags, delivery = delivery.ToString(), replayAllowed = false,
@@ -142,7 +143,7 @@ internal sealed partial class FanHostEngine
                         nativeRequest = $"{receipt.Request.High:x16}{receipt.Request.Low:x16}",
                         providerPid = receipt.Provider.Pid, consumerPid = receipt.Consumer.Pid,
                         sharedGeneration = entry.Scope.Binding.Captured.Generation,
-                        resourceEvidence = entry.Scope.SettlementSnapshot });
+                        resourceEvidence = resourceLog.Evidence, resourceEvidenceAllReturnedV1 = resourceLog.AllReturnedV1 });
                 }
             } while (progressed || observedSignal != Volatile.Read(ref remoteReturnSignals));
         }

@@ -154,4 +154,235 @@ template<class Check> static void trackerGameGroupProjectionCases(Check check){
     check("group-different-complete-gameids-never-mix-members",observed(different->processLifetime.group)&&observed(different->runningList.group)&&
         different->processLifetime.inventory.members.size()==3&&different->processLifetime.group.members.size()==2&&
         std::all_of(different->processLifetime.group.members.begin(),different->processLifetime.group.members.end(),[&](const auto& row){return row.fullGameIdKnown&&row.fullGameId==full&&row.appid==app;}));
+
+    // Win5 20261128-144406-10048-5751703-4, gameprocess_log.txt 21820-21826 / 22369-22373.
+    const std::string fieldPath=R"(D:\GAME\Forza Horizon 6\forzahorizon6.exe)";
+    std::vector<std::string> field={
+        R"log([2026-11-25 10:03:10] AppID 2483190 adding PID 10924 as a tracked process ""D:\GAME\Forza Horizon 6\Start.bat"")log",
+        R"log([2026-11-25 10:03:13] AppID 2483190 adding PID 19280 as a tracked process ""D:\GAME\Forza Horizon 6\forzahorizon6.exe" ")log"
+    };
+    const auto trackedField=tracker_detail::projectSource(117,field,19280,fieldPath,"2026-11-25 10:03:11","2026-11-25 10:03:16");
+    for(const auto* view:{&trackedField->processLifetime,&trackedField->runningList}){
+        const auto tag=view->group.scope==TrackerLogScope::ProcessLifetime?"-lifetime":"-running";
+        check((std::string("field-script-and-exact-exe-track-the-exe")+tag).c_str(),observed(view->group)&&view->group.selectedPid==19280&&
+            view->group.members.size()==2&&view->binding.appid==2483190&&view->binding.exactPath&&view->binding.sourceLine==2);
+    }
+    field.insert(field.end(),{
+        "[2026-11-25 10:05:48] AppID 2483190 no longer tracking PID 19280, exit code 0",
+        "[2026-11-25 10:05:48] AppID 2483190 no longer tracking PID 10924, exit code 0",
+        "[2026-11-25 10:05:48] Remove 2483190 from running list",
+        R"log([2026-11-28 13:11:25] AppID 2483190 adding PID 8132 as a tracked process ""D:\GAME\Forza Horizon 6\Start.bat"")log"
+    });
+    const auto checkLauncherOnly=[&](bool afterExit){
+        const auto projected=tracker_detail::projectSource(afterExit?119:118,field,3360,fieldPath,"2026-11-28 13:11:23","2026-11-28 13:11:28");
+        for(const auto* view:{&projected->processLifetime,&projected->runningList}){
+            const auto tag=view->group.scope==TrackerLogScope::ProcessLifetime?"-lifetime":"-running";
+            const auto& inventory=view->inventory.members;
+            check((std::string(afterExit?"field-exited-launcher-no-exe-binding":"field-active-launcher-no-exe-binding")+tag).c_str(),
+                view->binding.status=="unknown"&&view->group.status==TrackerGroupStatus::Unknown&&view->group.selectedPid==3360&&
+                !view->group.selectedRowObserved&&view->group.members.empty()&&view->inventory.complete&&
+                (afterExit?inventory.empty():(inventory.size()==1&&inventory.front().pid==8132)));
+        }
+    };
+    checkLauncherOnly(false);
+    field.insert(field.end(),{"[2026-11-28 13:11:27] AppID 2483190 no longer tracking PID 8132, exit code 0",
+                              "[2026-11-28 13:11:27] Remove 2483190 from running list"});
+    checkLauncherOnly(true);
+
+    // Win5 20261129-014909-10048-45652390-6, gameprocess_log.txt 22496-22508.
+    // Keep the launch PIDs and timing; no script or launch arguments are needed for this replay.
+    const std::string vbsId="17792412411857207296",vbsPath=R"(D:\GAME\Call of Duty HQ\sp26\sp26-cod.exe)";
+    constexpr unsigned vbsGamePid=10900;
+    const std::vector<std::string> vbsLaunch={
+        add(vbsId,19260,R"(C:\Windows\system32\wscript.exe)","2026-11-29 01:44:48"),
+        add(vbsId,18664,R"(C:\Windows\system32\cmd.exe)","2026-11-29 01:44:48"),
+        "[2026-11-29 01:44:48] AppID "+vbsId+" adding PID 7188 as a tracked process",
+        "[2026-11-29 01:44:48] AppID "+vbsId+" adding PID 14736 as a tracked process",
+        add(vbsId,4884,R"(C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe)","2026-11-29 01:44:49")
+    };
+    const auto finishVbs=[&](std::vector<std::string>& vbs){
+        for(const auto pid:{4884u,14736u,7188u,18664u,19260u})
+            vbs.push_back("[2026-11-29 01:44:51] AppID "+vbsId+" no longer tracking PID "+std::to_string(pid)+
+                (pid==7188?", exit code 2":", exit code 0"));
+    };
+    auto vbsExited=vbsLaunch;
+    finishVbs(vbsExited);
+    vbsExited.push_back("[2026-11-29 01:44:51] Remove -152348462 from running list");
+    auto vbsTracksGame=vbsLaunch;
+    // Synthetic control: Steam actually adds the configured executable under the same Type 2 card.
+    vbsTracksGame.push_back(add(vbsId,vbsGamePid,vbsPath,"2026-11-29 01:44:49"));
+    finishVbs(vbsTracksGame);
+
+    // Win5 export 20261129-024500, Steam gameprocess_log.txt 22513-22538.
+    // The game was born at 02:39:45.246. A newer launch on the same card can
+    // have a live helper without ever binding the first game's PID.
+    constexpr unsigned secondGamePid=7548, laterHelperPid=12920;
+    std::vector<std::string> secondField;
+    const auto addChain=[&](const std::array<unsigned,5>& pids,const char* scriptAt,const char* cmdAt,const char* shellAt){
+        secondField.push_back(add(vbsId,pids[0],R"(C:\Windows\system32\wscript.exe)",scriptAt));
+        secondField.push_back(add(vbsId,pids[1],R"(C:\Windows\system32\cmd.exe)",cmdAt));
+        for(const auto pid:{pids[2],pids[3]})
+            secondField.push_back(std::string("[")+cmdAt+"] AppID "+vbsId+" adding PID "+std::to_string(pid)+" as a tracked process");
+        secondField.push_back(add(vbsId,pids[4],R"(C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe)",shellAt));
+    };
+    const auto exitChain=[&](const std::array<unsigned,5>& pids,const char* at){
+        for(auto it=pids.rbegin();it!=pids.rend();++it)
+            secondField.push_back(std::string("[")+at+"] AppID "+vbsId+" no longer tracking PID "+std::to_string(*it)+
+                (*it==pids[2]?", exit code 2":", exit code 0"));
+        secondField.push_back(std::string("[")+at+"] Remove -152348462 from running list");
+    };
+    const auto projectSecondField=[&](std::uint64_t revision){
+        return tracker_detail::projectSource(revision,secondField,secondGamePid,vbsPath,"2026-11-29 02:39:43","2026-11-29 02:39:48");
+    };
+    const std::array<unsigned,5> firstChain{12272,13712,19368,8168,11144},laterChain{11960,10924,10128,18844,laterHelperPid};
+    addChain(firstChain,"2026-11-29 02:39:43","2026-11-29 02:39:44","2026-11-29 02:39:44");
+    exitChain(firstChain,"2026-11-29 02:39:47");
+    const auto firstChainExited=projectSecondField(127);
+    addChain(laterChain,"2026-11-29 02:44:20","2026-11-29 02:44:20","2026-11-29 02:44:21");
+    const auto laterChainActive=projectSecondField(128);
+    exitChain(laterChain,"2026-11-29 02:44:23");
+    const auto bothChainsExited=projectSecondField(129);
+
+    // Win5 20261129-105836, Steam gameprocess_log.txt 22543-22555.
+    // The helper was tracked in the real game's own launch, not a later one.
+    constexpr unsigned thirdGamePid=6728, sameLaunchHelperPid=2676;
+    const std::string launchAt="2026-11-29 10:56:42", exitAt="2026-11-29 10:56:45";
+    std::vector<std::string> thirdField={
+        add(vbsId,15520,R"(C:\Windows\system32\wscript.exe)","2026-11-29 10:56:41"),
+        add(vbsId,15584,R"(C:\Windows\system32\cmd.exe)",launchAt.c_str()),
+        "["+launchAt+"] AppID "+vbsId+" adding PID 13024 as a tracked process",
+        "["+launchAt+"] AppID "+vbsId+" adding PID 4792 as a tracked process",
+        add(vbsId,sameLaunchHelperPid,R"(C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe)",launchAt.c_str()),
+    };
+    const auto projectThirdField=[&](std::uint64_t revision){
+        return tracker_detail::projectSource(revision,thirdField,thirdGamePid,vbsPath,"2026-11-29 10:56:41","2026-11-29 10:56:46");
+    };
+    const auto sameLaunchActive=projectThirdField(130);
+    for(const unsigned pid:{sameLaunchHelperPid,4792u,13024u,15584u,15520u})
+        thirdField.push_back("["+exitAt+"] AppID "+vbsId+" no longer tracking PID "+std::to_string(pid)+
+            (pid==13024u?", exit code 2":", exit code 0"));
+    thirdField.push_back("["+exitAt+"] Remove -152348462 from running list");
+    const auto sameLaunchExited=projectThirdField(131);
+
+    // Win5 20261129-114734, gameprocess_log.txt 22565-22577. The target
+    // was born at 11:46:14.409, between the adds and the last removal.
+    constexpr unsigned fourthGamePid=10836, fourthHelperPid=5084;
+    const std::string fourthLaunchAt="2026-11-29 11:46:13",fourthExitAt="2026-11-29 11:46:16";
+    std::vector<std::string> fourthField={
+        add(vbsId,10444,R"(C:\Windows\system32\wscript.exe)",fourthLaunchAt.c_str()),
+        add(vbsId,5908,R"(C:\Windows\system32\cmd.exe)",fourthLaunchAt.c_str()),
+        "["+fourthLaunchAt+"] AppID "+vbsId+" adding PID 7264 as a tracked process",
+        "["+fourthLaunchAt+"] AppID "+vbsId+" adding PID 16060 as a tracked process",
+        add(vbsId,fourthHelperPid,R"(C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe)",fourthLaunchAt.c_str()),
+    };
+    const auto projectFourthField=[&](std::uint64_t revision){
+        return tracker_detail::projectSource(revision,fourthField,fourthGamePid,vbsPath,"2026-11-29 11:46:12","2026-11-29 11:46:17");
+    };
+    const auto fourthLaunchActive=projectFourthField(132);
+    for(const unsigned pid:{fourthHelperPid,16060u,7264u,5908u,10444u})
+        fourthField.push_back("["+fourthExitAt+"] AppID "+vbsId+" no longer tracking PID "+std::to_string(pid)+", exit code 0");
+    fourthField.push_back("["+fourthExitAt+"] Remove -152348462 from running list");
+    const auto fourthLaunchExited=projectFourthField(133);
+
+    // Win5 20261129-130630: gameprocess_log.txt 22600-22624 and native-detail.log 16/76.
+    // Selected game birth precedes removal, but the selected game is not in Steam's rows.
+    const auto checkFocusField=[&](const char* label,std::uint64_t revision,unsigned gamePid,
+        const std::array<unsigned,5>& pids,const char* started,const char* helperAt,const char* exited,
+        const std::array<unsigned,5>& exitCodes={},const char* cardId=nullptr,const char* runningId="-152348462"){
+        const std::string card=cardId?std::string(cardId):vbsId;
+        const auto helperPid=pids[4];
+        std::vector<std::string> rows={
+            add(card,pids[0],R"(C:\Windows\system32\wscript.exe)",started),
+            add(card,pids[1],R"(C:\Windows\system32\cmd.exe)",helperAt),
+            "["+std::string(helperAt)+"] AppID "+card+" adding PID "+std::to_string(pids[2])+" as a tracked process",
+            "["+std::string(helperAt)+"] AppID "+card+" adding PID "+std::to_string(pids[3])+" as a tracked process",
+            add(card,helperPid,R"(C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe)",helperAt)
+        };
+        const auto verify=[&](bool removed){
+            const auto projection=tracker_detail::projectSource(revision+unsigned(removed),rows,gamePid,vbsPath,started,exited);
+            for(const auto* view:{&projection->processLifetime,&projection->runningList}){
+                const auto& inventory=view->inventory.members;
+                const bool relatedHelper=std::any_of(inventory.begin(),inventory.end(),[&](const auto& row){
+                    return row.pid==helperPid&&row.gameIdRaw==card;
+                });
+                const bool lifetime=view->group.scope==TrackerLogScope::ProcessLifetime;
+                check((std::string(label)+(removed?"-removed":"-wrappers")+(lifetime?"-lifetime":"-running")).c_str(),
+                    view->inventory.complete&&view->binding.status=="unknown"&&view->group.status==TrackerGroupStatus::Unknown&&
+                    view->group.selectedPid==gamePid&&!view->group.selectedRowObserved&&view->group.members.empty()&&
+                    (removed?inventory.empty():relatedHelper&&std::none_of(inventory.begin(),inventory.end(),
+                        [&](const auto& row){return row.pid==gamePid;})));
+            }
+        };
+        verify(false);
+        for(auto i=pids.size();i>0;--i)
+            rows.push_back("["+std::string(exited)+"] AppID "+card+" no longer tracking PID "+std::to_string(pids[i-1])+", exit code "+std::to_string(exitCodes[i-1]));
+        rows.push_back("["+std::string(exited)+"] Remove "+runningId+" from running list");
+        verify(true);
+    };
+    checkFocusField("field-vbs-cod-focus-first",134,15672,{2884,16260,10324,11152,8336},
+        "2026-11-29 13:05:04","2026-11-29 13:05:05","2026-11-29 13:05:07");
+    checkFocusField("field-vbs-cod-focus-second",136,11084,{5984,7428,14748,688,16136},
+        "2026-11-29 13:05:23","2026-11-29 13:05:24","2026-11-29 13:05:26");
+    // Win5 20261129-145231: gameprocess_log.txt 22722-22734, native-detail.log 87.
+    checkFocusField("field-vbs-cod-focus-elevated-handoff",138,13636,{1980,9836,12716,9444,11176},
+        "2026-11-29 14:51:36","2026-11-29 14:51:37","2026-11-29 14:51:40",{0,0,2,2,0});
+    // Local 9950: gameprocess_log.txt 6488-6500, steam-original-recovery.jsonl 749.
+    checkFocusField("field-vbs-cod-9950-elevated-handoff",140,37920,{9336,28720,33912,35104,35076},
+        "2026-11-29 15:58:27","2026-11-29 15:58:28","2026-11-29 15:58:31",{},"15397667161619038208","-709918540");
+    checkFocusField("field-vbs-cod-9950-live-recheck",142,22916,{32452,29756,21336,19140,39172},
+        "2026-11-29 16:46:31","2026-11-29 16:46:32","2026-11-29 16:46:34",{},"15397667161619038208","-709918540");
+
+    const auto fieldReplaysReject=[&](bool lifetime){
+        const auto rejects=[&](const auto& source,unsigned targetPid,unsigned activeHelperPid=0){
+            const auto& view=lifetime?source->processLifetime:source->runningList;
+            const auto& inventory=view.inventory.members;
+            return view.inventory.complete&&view.group.selectedPid==targetPid&&
+                view.binding.status=="unknown"&&view.group.status==TrackerGroupStatus::Unknown&&
+                !view.group.selectedRowObserved&&view.group.members.empty()&&
+                (activeHelperPid?inventory.size()==3&&std::none_of(inventory.begin(),inventory.end(),
+                    [&](const auto& member){return member.pid==targetPid;})&&std::any_of(inventory.begin(),inventory.end(),
+                    [&](const auto& member){return member.pid==activeHelperPid&&member.gameIdRaw==vbsId;}):inventory.empty());
+        };
+        return rejects(firstChainExited,secondGamePid)&&rejects(laterChainActive,secondGamePid,laterHelperPid)&&
+            rejects(bothChainsExited,secondGamePid)&&rejects(sameLaunchActive,thirdGamePid,sameLaunchHelperPid)&&
+            rejects(sameLaunchExited,thirdGamePid)&&rejects(fourthLaunchActive,fourthGamePid,fourthHelperPid)&&
+            rejects(fourthLaunchExited,fourthGamePid);
+    };
+    const auto checkVbs=[&](std::uint64_t revision,const std::vector<std::string>& lines,const char* tag,bool tracked,bool wrappersExited,
+        const char* earliest="2026-11-29 01:44:47",const char* latest="2026-11-29 01:44:52",bool staleSelectedRow=false,
+        bool includeFieldReplays=false){
+        const auto projected=tracker_detail::projectSource(revision,lines,vbsGamePid,vbsPath,earliest,latest);
+        for(const auto* view:{&projected->processLifetime,&projected->runningList}){
+            const bool lifetime=view->group.scope==TrackerLogScope::ProcessLifetime;
+            const char* scope=lifetime?"-lifetime":"-running";
+            const auto& inventory=view->inventory.members;
+            check((std::string(tag)+scope).c_str(),view->inventory.complete&&view->group.selectedPid==vbsGamePid&&
+                (!includeFieldReplays||fieldReplaysReject(lifetime))&&
+                (tracked?observed(view->group)&&view->binding.exactPath&&view->binding.gameIdRaw==vbsId&&
+                    view->group.selectedRowObserved&&view->group.members.size()==1&&view->group.members.front().pid==vbsGamePid:
+                    view->binding.status=="unknown"&&view->group.status==TrackerGroupStatus::Unknown&&
+                    !view->group.selectedRowObserved&&view->group.members.empty()&&
+                    (staleSelectedRow?inventory.size()==1&&inventory.front().pid==vbsGamePid:
+                        wrappersExited?inventory.empty():!inventory.empty()&&std::none_of(inventory.begin(),inventory.end(),
+                            [&](const auto& member){return member.pid==vbsGamePid;}))));
+        }
+    };
+    checkVbs(120,vbsLaunch,"field-vbs-wrappers-only",false,false);
+    checkVbs(121,vbsExited,"field-vbs-wrappers-exited",false,true,
+        "2026-11-29 01:44:47","2026-11-29 01:44:52",false,true);
+    checkVbs(122,vbsTracksGame,"control-vbs-exact-game-survives-wrapper-exit",true,true);
+
+    // The selected process birth, not the wrapper launch, owns the parser's time window.
+    const char* lateBirth="2026-11-29 01:45:48",*lateStart="2026-11-29 01:45:46",*lateEnd="2026-11-29 01:45:51";
+    const auto delayed=[&](const std::string& path){
+        auto lines=vbsLaunch;
+        lines.push_back(add(vbsId,vbsGamePid,path,lateBirth));
+        for(const auto pid:{4884u,14736u,7188u,18664u,19260u})
+            lines.push_back("[2026-11-29 01:45:50] AppID "+vbsId+" no longer tracking PID "+std::to_string(pid)+", exit code 0");
+        return lines;
+    };
+    checkVbs(123,vbsLaunch,"control-vbs-late-target-still-absent",false,false,lateStart,lateEnd);
+    checkVbs(124,delayed(vbsPath),"control-vbs-60s-late-target-binds-at-own-birth",true,true,lateStart,lateEnd);
+    checkVbs(125,vbsTracksGame,"control-vbs-60s-late-target-rejects-prior-pid-birth",false,true,lateStart,lateEnd,true);
+    checkVbs(126,delayed(R"(D:\Other\sp26-cod.exe)"),"control-vbs-60s-late-target-rejects-wrong-directory",false,true,lateStart,lateEnd,true);
 }

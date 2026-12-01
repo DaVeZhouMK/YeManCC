@@ -272,10 +272,11 @@ struct ThreadState {
  bool allRunning()const{return known&&total&&suspended==0;}
 };
 ThreadState pauseThreadState{true,3,3};
+bool pauseThreadStateOverride=false;
 ThreadState queryThreads(DWORD pid){
  assert(pid==100);++pauseThreadQueries;
  if(pauseThreadProbeHook)pauseThreadProbeHook();
- if(!pauseDetailLogging)return {true,3,freezeDepth==0?0U:3U};
+ if(!pauseDetailLogging&&!pauseThreadStateOverride)return {true,3,freezeDepth==0?0U:3U};
  return pauseThreadState;
 }
 }
@@ -509,7 +510,7 @@ void reset(){
  emittedEvents.clear();oemWakePortCalls.clear();
  pauseDetailLogging=false;pauseThreadQueries=0;pauseThreadProbeHook={};
  pauseMetadataCalls=0;pauseMetadataHook={};
- pauseInvocationOverride=json::object();WakeGameResume::pauseThreadState={true,3,3};
+ pauseInvocationOverride=json::object();WakeGameResume::pauseThreadState={true,3,3};WakeGameResume::pauseThreadStateOverride=false;
  g_fanPhysicalWake.~Observation();new (&g_fanPhysicalWake) ymcc::fan_wake::Observation();
  SleepSteamRecovery::repeatedSuspendGeneration=0;SleepSteamRecovery::repeatedSuspendEpoch=0;
  queuedGameRecovery=0;freezeDepth=suspendCalls=resumeCalls=powerReleaseCalls=resetCalls=sensorCalls=rescanCalls=abortCalls=0;
@@ -1105,6 +1106,7 @@ int main(){
    g_sgLatestSleepEntryFileTime=300;g_sgLatestUserSleepEntryFileTime=300;
    g_sgLastKernel506EventFileTime=300;
    WakeGameResume::pauseThreadState={scenario!="unknown-return",3,scenario=="partial-return"?3U:0U};
+   WakeGameResume::pauseThreadStateOverride=scenario=="unknown-return"||scenario=="partial-return";
    if(scenario=="manual-before-queue")g_sgOriginalPowerButtonWakeFileTime=350;
    if(scenario=="public-auto-during-return")returnedPublicPublish(18,350,true);
   };

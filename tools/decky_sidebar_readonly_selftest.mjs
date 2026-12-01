@@ -428,8 +428,8 @@ await check('host read is side-effect free and exposes only continuous performan
    const before=reads,validationsBefore=validations;const next=await readHost();assert.equal(next.ready,true);assert.equal(reads,before+1,'A later display still reads the schedule');assert.equal(validations,validationsBefore+(gameActive?1:0));assert.equal(tdp(next),44,'A later display sees external schedule changes');
    // A supplied display value never replaces the ordinary action reader.
    const forged=structuredClone(await owner.schedule.loadPerformanceSchedule());forged.controls.ac.tdp=77;
-   const prior=reads;const action=await owner.schedule.getContinuousPerformanceSnapshot('effective',undefined,undefined,'ensure',{generation:ports.generation??1,schedule:forged,globalFrameRates:Promise.resolve(frameModel.frameRatePair(null,10,10))});
-   assert.equal(action.bank.tdp,44);assert.equal(reads,prior+2,'Default action keeps original schedule plus custom-config preparation reads');assert.equal(validations,gameActive?2:0);
+   const prior=reads,priorValidations=validations;const action=await owner.schedule.getContinuousPerformanceSnapshot('effective',undefined,undefined,'ensure',{generation:ports.generation??1,schedule:forged,globalFrameRates:Promise.resolve(frameModel.frameRatePair(null,10,10))});
+   assert.equal(action.bank.tdp,44);assert.equal(reads,prior+1,'Default action reads the current schedule');assert.equal(validations,priorValidations+1,'Default action validates the native config root separately');
    const generation=ports.generation??1;ports.generation=generation+1;
    await assert.rejects(owner.schedule.getContinuousPerformanceSnapshot('effective',undefined,undefined,'read-only',{generation,schedule:forged,globalFrameRates:Promise.resolve(frameModel.frameRatePair(null,10,10))}));
    assert.equal(owner.effects.length,0);assert.equal(owner.hardwareWrites.length,0);
@@ -449,7 +449,7 @@ await check('host read is side-effect free and exposes only continuous performan
   const readHost=async()=>{const start=host.replies.length;host.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId}});await flush();return host.replies.slice(start).filter(row=>row.message.type==='snapshot').at(-1)?.message.snapshot;};
   try{host.ready();const first=await readHost();assert.equal(first.ready,true);assert.equal(first.performance.scope,'game');assert.equal(first.performance.controls.find(v=>v.key==='tdp').value,32);assert.equal(reads,1);assert.equal(validations,1);
    owner.settings.performanceSchedule.controls.ac.tdp=43;const next=await readHost();assert.equal(next.performance.controls.find(v=>v.key==='tdp').value,32);assert.equal(reads,2);assert.equal(validations,2);assert.equal(owner.effects.length,0);assert.equal(owner.hardwareWrites.length,0);
-   await owner.schedule.loadGameCustomConfig();assert.equal(reads,3,'An ordinary ensure still loads settings on its own');assert.equal(validations,2);
+   await owner.schedule.loadGameCustomConfig();assert.equal(reads,2,'A standalone profile read does not copy the settings document');assert.equal(validations,3,'An ordinary ensure validates its own native config root');
    console.log(JSON.stringify({dedicatedScheduleObservation:{fullSettingsSnapshotsPerView:1,validationOnlyPerView:1,dedicatedTdp:32,externalGlobalTdp:43,displayWrites:0}}));
   }finally{host.stop();await flush();assert.equal(host.fxTimerCount(),0);assert.equal(host.observerStats().watchers,0);}
  }
@@ -646,6 +646,7 @@ await check('host read is side-effect free and exposes only continuous performan
    const host=await createMirrorHostFixture({performanceOwner:owner.schedule,frameOwner:owner.frameRateService,
     ...(ending==='new-power-generation'?{readHooks:{settingsGeneration:owner.settingsRepository.getSettingsGeneration}}:{})});host.state.game=owner.game;
    let ordinary;
+   let gatedPowerReads=0;
    const demand=subscribe=>host.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId,subscribe}});
    const snapshots=()=>host.replies.filter(row=>row.message.type==='snapshot');
    try{
@@ -660,14 +661,19 @@ await check('host read is side-effect free and exposes only continuous performan
     }
     if(ending==='new-power-generation'){
      const ready=host.state.power;
+     const powerReadsBeforeSuspend=host.counts.power;
      host.state.power={...ready,generation:2,phase:'suspending',hardwareWritesAllowed:false};host.powerChanged(true);await flush();
+     gatedPowerReads=host.counts.power-powerReadsBeforeSuspend;
+     const paused=snapshots().map(row=>row.message.snapshot);
+     assert.equal(paused.length,1);assert.equal(paused[0].generation,2);assert.equal(paused[0].ready,false);
+     assert.equal(paused[0].actions.performance,false);assert.equal(paused[0].controlAdmission,undefined);
      host.state.power={...ready,generation:2};host.powerChanged();await flush();
-     assert.deepEqual(reads,['main']);assert.equal(snapshots().length,0);
+     assert.deepEqual(reads,['main']);assert.equal(snapshots().length,1,'No Ready may escape before the current profile read');
     }
     ordinary=owner.schedule.loadGameCustomConfig('ensure',{requireReady:true,displayCurrent:()=>false});
     if(ending==='reopen')demand(true);
     release();await predecessor;await ordinary;await flush();
-    const packets=snapshots();
+    const packets=ending==='new-power-generation'?snapshots().slice(1):snapshots();
     assert.equal(packets.length,ending==='hide'||ending==='stop'?0:1);
     if(packets.length)assert.equal(packets[0].message.snapshot.ready,true);
     if(ending==='new-game-process'){
@@ -677,7 +683,7 @@ await check('host read is side-effect free and exposes only continuous performan
     if(ending==='new-power-generation'){
      assert.equal(packets[0].message.snapshot.generation,2);
      assert.equal(packets[0].message.snapshot.actions.performance,true);
-     assert.equal(host.counts.power,2,'A retired queued display must not start the independent fallback power read');
+     assert.equal(host.counts.power,2+gatedPowerReads,'A retired queued display must not start the independent fallback power read');
     }
     assert.equal(host.controllerTimerCount(),0);assert.equal(owner.schedule.getGameCustomRecoveryState().status,'ready');
     assert.equal(owner.effects.length,0);assert.equal(owner.hardwareWrites.length,0);

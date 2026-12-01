@@ -80,6 +80,14 @@ int wmain(int argc,wchar_t** argv){try{
  broken=manifest;broken["files"][0]["sha256"]=std::string(64,'f');writeReceipt(broken);check(inspect(steam,home,managedDigest)["reason"]=="resource-package-invalid","Loader entry cannot diverge from official identity");
  broken=manifest;broken["files"][1]["path"]="../outside";writeReceipt(broken);check(inspect(steam,home,managedDigest)["reason"]=="resource-package-invalid","receipt traversal rejected");
  broken=manifest;broken["files"][1]=broken["files"][0];writeReceipt(broken);check(inspect(steam,home,managedDigest)["reason"]=="resource-package-invalid","duplicate receipt path rejected");
+ broken=manifest;std::reverse(broken["files"].begin(),broken["files"].end());writeReceipt(broken);
+ check(inspect(steam,home,managedDigest).value("managedPackageVerified",false),"receipt order does not change the allowed file set");
+ broken=manifest;broken["files"][1]["path"]="license.decky-loader";writeReceipt(broken);
+ check(inspect(steam,home,managedDigest)["reason"]=="resource-package-invalid","wire names remain case-sensitive on Windows");
+ broken=manifest;broken["files"][1]["path"]=std::string("LICENSE.decky-loader")+'\0';writeReceipt(broken);
+ check(inspect(steam,home,managedDigest)["reason"]=="resource-package-invalid","wire filename cannot use a valid prefix followed by NUL");
+ broken=manifest;broken["files"][1]["sha256"]=123u;writeReceipt(broken);
+ check(inspect(steam,home,managedDigest)["reason"]=="resource-package-invalid","non-string digest is not accepted");
  broken=manifest;broken["files"][1]["bytes"]=0;writeReceipt(broken);check(inspect(steam,home,managedDigest)["reason"]=="resource-package-invalid","invalid length rejected");
  writeReceipt(manifest);file(home/L"plugins/ymcc-sidebar/dist/index.js","changed size");check(inspect(steam,home,managedDigest)["reason"]=="resource-package-mismatch","corrupt plugin length detected before bootstrap");
  file(home/L"plugins/ymcc-sidebar/dist/index.js");check(inspect(steam,home,[&](const std::wstring& path){return std::filesystem::path(path).filename()==L"index.js"?std::string(64,'f'):managedDigest(path);})["reason"]=="resource-package-mismatch","equal-length corrupt plugin hash detected");
@@ -103,21 +111,21 @@ int wmain(int argc,wchar_t** argv){try{
  for(const auto* variant:{"stopped","running","canceled","invalid","existing"}){
   const auto isolatedSteam=root/(std::string("Isolated-")+variant);file(isolatedSteam/L"steam.exe");
   const auto isolatedMarker=isolatedSteam/L".cef-enable-remote-debugging";
-  const std::string mode=variant;bool allowed=true;unsigned reads=0,parentDigests=0;
+  const std::string mode=variant;bool isolatedAllowed=true;unsigned isolatedReads=0,parentDigests=0;
   if(mode=="existing")file(isolatedMarker,"KEEP-ISOLATED-TEXT");
   ymcc::deckyresources::Options isolated;isolated.enabled=false;
   isolated.isolatedPreparation=[&]{
-   ++reads;auto observed=inspect(isolatedSteam,home,managedDigest,bundled);
-   if(reads==2&&mode=="canceled")allowed=false;
-   if(reads==2&&mode=="invalid"){observed["ready"]=false;observed["reason"]="resource-package-mismatch";}
+   ++isolatedReads;auto observed=inspect(isolatedSteam,home,managedDigest,bundled);
+   if(isolatedReads==2&&mode=="canceled")isolatedAllowed=false;
+   if(isolatedReads==2&&mode=="invalid"){observed["ready"]=false;observed["reason"]="resource-package-mismatch";}
    return observed;
   };
   const Digest noParentHash=[&](const std::wstring&)->std::string{++parentDigests;throw std::runtime_error("isolated-marker-parent-digest");};
-  const auto observed=prepare(isolatedSteam,home,noParentHash,mode=="running",[&]{return allowed;},bundled,isolated);
+  const auto observed=prepare(isolatedSteam,home,noParentHash,mode=="running",[&]{return isolatedAllowed;},bundled,isolated);
   const auto expected=mode=="running"?"steam-restart-required":mode=="canceled"?"preparation-cancelled":mode=="invalid"?"resource-package-mismatch":"ready";
   const auto reason=observed.value("reason",std::string{});const bool created=observed.value("createdSteamDebugMarker",false);
-  isolatedMarkerMeasurements.push_back({{"variant",mode},{"isolatedReads",reads},{"parentDigestCalls",parentDigests},{"reason",reason},{"ready",observed.value("ready",false)},{"createdMarker",created}});
-  check(parentDigests==0&&reads==(mode=="existing"?1u:2u)&&reason==expected&&observed.value("ready",false)==(mode=="stopped"||mode=="existing")&&created==(mode!="existing"),"isolated marker final read escaped its owner or changed readiness");
+  isolatedMarkerMeasurements.push_back({{"variant",mode},{"isolatedReads",isolatedReads},{"parentDigestCalls",parentDigests},{"reason",reason},{"ready",observed.value("ready",false)},{"createdMarker",created}});
+  check(parentDigests==0&&isolatedReads==(mode=="existing"?1u:2u)&&reason==expected&&observed.value("ready",false)==(mode=="stopped"||mode=="existing")&&created==(mode!="existing"),"isolated marker final read escaped its owner or changed readiness");
   if(mode=="existing"){std::ifstream saved(isolatedMarker);std::string content;saved>>content;check(content=="KEEP-ISOLATED-TEXT","isolated repeat overwrote user marker content");}
  }
 

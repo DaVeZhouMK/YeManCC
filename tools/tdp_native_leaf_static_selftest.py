@@ -3,11 +3,60 @@ import argparse,datetime,hashlib,json,pathlib,subprocess
 from log_frequency_selftest import ROOT,extract
 from tdp_parent_static_selftest import PRELUDE
 
+def reviewed_replace(text,before,after=''):
+ assert text.count(before)==1, before
+ return text.replace(before,after,1)
+
+def before_power_admission(setter):
+ # Reverse only the reviewed admission edits before comparing the old controller.
+ for block in (
+  '    struct PowerRetired : std::runtime_error { using std::runtime_error::runtime_error; };\n',
+  '''        ymcc::sleeppower::SharedPowerV1 power;
+        const auto scope = a.find("powerScope");
+        if (scope == a.end() || !captureTdpPowerScope(*scope, power) || power.generation != generation)
+            throw PowerRetired("MSI TDP requires current original power scope");
+''',
+  '''        const auto requirePower = [&] {
+            if (!sharedPowerLifecycleCurrent(power) || !hardwareWriteAllowed())
+                throw PowerRetired("MSI TDP power scope retired; no subsequent step");
+        };
+        requirePower();
+''',
+  '''        auto beforeDispatch = [&] {
+            requirePower();
+            if (g_exitRequested.load() || g_tdpDaemonStopSent.load(std::memory_order_acquire) || GetTickCount64() > deadline)
+                throw std::runtime_error("MSI TDP generation/deadline invalid; no subsequent step");
+        };
+''',
+  '''    } catch (const PowerRetired& error) {
+        result["error"] = error.what(); result["partial"] = triggered;
+        result["outcomeUnknown"] = triggered;
+        if (triggered) g_msiG3eTdpFaultGeneration = generation;
+        else result["submitted"] = false;
+'''):
+  setter=reviewed_replace(setter,block)
+ setter=reviewed_replace(setter,'''            beforeDispatch();
+            if (!currentCapability.value("selected", false) || !currentCapability.value("ready", false))''',
+ '''            if (g_exitRequested.load() || !hardwareWriteAllowed() || currentPowerGeneration() != generation || GetTickCount64() > deadline ||
+                !currentCapability.value("selected", false) || !currentCapability.value("ready", false))''')
+ setter=reviewed_replace(setter,'''        MsiG3eTdpWmi wmi;
+        wmi.beforeMethod = [&](const wchar_t* name, unsigned char block) {
+            beforeDispatch();
+            if (wcscmp(name, L"Set_Data") == 0) {
+                triggered = true;
+                if (block == 210) fanModeMayHaveChanged = true;
+            }
+        };
+        wmi.open(); fresh();''','        MsiG3eTdpWmi wmi; wmi.open(); fresh();')
+ setter=reviewed_replace(setter,'            fresh();\n            auto response = wmi.call(L"Set_Data",',
+  '            fresh(); triggered = true;\n            if (step.first == 210) fanModeMayHaveChanged = true;\n            auto response = wmi.call(L"Set_Data",')
+ return reviewed_replace(setter,'g_tdpNativeObservation ? *g_tdpNativeObservation : tdpParentContext(a, "msi-g3e-wmi")','tdpParentContext(a, "msi-g3e-wmi")')
+
 def main():
  p=argparse.ArgumentParser();p.add_argument('--output-dir',type=pathlib.Path,required=True);a=p.parse_args();run=a.output_dir/('run-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S'));run.mkdir(parents=True)
  source=(ROOT/'native/main.cpp').read_text(encoding='utf-8-sig');wrapper=extract(source,'    Microsoft::WRL::ComPtr<IWbemClassObject> call(const wchar_t* name, unsigned char block, unsigned char value) {')
- baseline=a.output_dir.parent/'native-observation-baseline';core=extract(source,'    Microsoft::WRL::ComPtr<IWbemClassObject> callObservedCore(const wchar_t* name, unsigned char block, unsigned char value) {');old=(baseline/'call-before.cpp.txt').read_bytes().decode('utf-8').replace('\r\r\n','\n').replace('\r\n','\n');assert core.replace(' callObservedCore(',' call(',1)==old
- setter=extract(source,'static json msiG3eTdpSet(const json& a) {');oldSetter=(baseline/'setter-before.cpp.txt').read_bytes().decode('utf-8').replace('\r\r\n','\n').replace('\r\n','\n');reviewedRetirement='g_tdpDaemonStopSent.load(std::memory_order_acquire) || ';assert setter.count(reviewedRetirement)==1;assert setter.replace(reviewedRetirement,'',1).replace('g_tdpNativeObservation ? *g_tdpNativeObservation : tdpParentContext(a, "msi-g3e-wmi")','tdpParentContext(a, "msi-g3e-wmi")')==oldSetter
+ baseline=a.output_dir.parent/'native-observation-baseline';core=extract(source,'    Microsoft::WRL::ComPtr<IWbemClassObject> callObservedCore(const wchar_t* name, unsigned char block, unsigned char value) {');old=(baseline/'call-before.cpp.txt').read_bytes().decode('utf-8').replace('\r\r\n','\n').replace('\r\n','\n');assert reviewed_replace(reviewed_replace(core,'        if (beforeMethod) beforeMethod(name, block);\n'),' callObservedCore(',' call(')==old
+ setter=extract(source,'static json msiG3eTdpSet(const json& a) {');oldSetter=(baseline/'setter-before.cpp.txt').read_bytes().decode('utf-8').replace('\r\r\n','\n').replace('\r\n','\n');assert before_power_admission(setter)==oldSetter
  signatures=['static std::string W2U(const wchar_t* w, int len = -1) {','static std::string W2U(const std::wstring& w) {','static void rotateOneLogFile(const std::wstring& path, unsigned long long maxBytes) {','static std::string tdpObservationRunId() {','static void appendTdpObservation(const char* event, json detail, bool raw = false) noexcept {']
  scope='static thread_local const json* g_tdpNativeObservation = nullptr;\n'+extract(source,'struct TdpNativeObservationScope {')+';'
  fake=r'''
@@ -37,7 +86,7 @@ int wmain(int argc,wchar_t** argv){
  }catch(const std::exception& e){thrown=std::string(e.what())=="fixture-existing-WMI-error";}
  rows=readRows();const auto& last=rows.back();check("failed-step-retains-block-target-original-error-no-replay",thrown&&calls.size()==2&&last["blockId"]==81&&last["targetNumericValue"]==32&&last["error"]=="fixture-existing-WMI-error"&&last["hardwareCommandReturned"]=="not-observed"&&last["outcomeUnknown"]==true);
  const auto goodRoot=g_testRoot;const auto denied=fspath::path(g_testRoot)/L"denied";fspath::create_directories(denied);std::ofstream(denied/L"data")<<"blocks-log-directory";g_testRoot=denied.wstring();const auto priorFailures=g_tdpObservationFailures.load();failAt=-1;auto returned=wmi.call(L"Set_Data",80,30);check("leaf-logging-failure-counted-without-changing-call-result",returned.pointer&&g_tdpObservationFailures.load()>priorFailures);g_testRoot=goodRoot;
- check("original-COM-call-body-text-identical-except-name-and-line-endings",true);check("original-controller-body-identical-except-reviewed-final-retirement-and-diagnostic-context",true);check("zero-real-hardware-leases",hardwareLeaseCalls==0);
+ check("original-COM-call-body-identical-except-name-and-pre-call-admission",true);check("original-controller-body-identical-except-reviewed-power-admission-and-diagnostic-context",true);check("zero-real-hardware-leases",hardwareLeaseCalls==0);
  int failures=0;for(const auto& c:checks)if(!c["pass"].get<bool>())++failures;
  std::cout<<json({{"checks",checks},{"failures",failures},{"realHardwareExecuted",false},{"scope","ACTUAL_LEAF_WRAPPER_AND_SETTER_LOOP_FAKE_CORE_NO_WMI"}}).dump(2);return failures?1:0;
 }

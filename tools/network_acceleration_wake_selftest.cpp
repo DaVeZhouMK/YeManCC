@@ -73,11 +73,11 @@ static bool networkAccelerationWakeSubmit(const ymcc::sleeppower::SharedPowerV1&
     return runResult;
 }
 static void check(bool ok,const char* name) { if (!ok) throw std::runtime_error(name); }
-static auto wake(unsigned long long generation, std::uint64_t serial) {
+static auto wake(unsigned long long generation, std::uint64_t serial, [[maybe_unused]] std::uint64_t sequence=fixtureSequence) {
 #if defined(YMCC_NETWORK_ACCEL_WAKE_OLD) || defined(YMCC_NETWORK_ACCEL_WAKE_GENERATION_ONLY)
     return recheckNetworkAccelerationAfterWake(generation);
 #else
-    return recheckNetworkAccelerationAfterWake({generation, serial});
+    return dispatchNetworkAccelerationWake({{"generation", generation}, {"suspendSerial", serial}, {"notificationSequence", sequence}});
 #endif
 }
 static auto checkedGeneration() {
@@ -165,14 +165,35 @@ int main(int argc, char** argv) {
             *advance=false;
             expect("launch-request-accepted",1,10,1); expect("already-checked",1,10,1);
         }
-        reset(); notifyOnProcessRead=true; expect("power-deferred-before-launch",0);
+        reset(); notifyOnProcessRead=true; expect("notification-advanced-before-launch",0);
         notifyOnProcessRead=false; expect("launch-request-accepted",1);
+        reset(); ++fixtureSequence;
+        const auto stale=wake(10,0,0);
+        check(stale["reason"]=="notification-advanced-before-launch" && stale["notificationSequence"]==0 &&
+            stale["submitted"]==false && calls==0,
+            "delayed IPC must not launch using a newer Ready receipt");
+        check(checkedGeneration()==9,"delayed IPC must not spend the cycle check");
+        expect("launch-request-accepted",1); ++fixtureSequence; expect("already-checked",1);
+#if !defined(YMCC_NETWORK_ACCEL_WAKE_OLD) && !defined(YMCC_NETWORK_ACCEL_WAKE_GENERATION_ONLY)
+        reset();
+        const json args={{"generation",10},{"suspendSerial",0}};
+        const auto checkInvalid=[](const json& req){
+            const auto reply=dispatchNetworkAccelerationWake(req);
+            check(reply["reason"]=="invalid-notification-sequence" && calls==0 && checkedGeneration()==9,
+                "malformed receipt cannot enter the wake check");
+        };
+        checkInvalid(args);
+        for (const json& sequence : {json(-1), json(0.5), json("0"), json(9007199254740992ULL)}) {
+            auto invalid=args; invalid["notificationSequence"]=sequence; checkInvalid(invalid);
+        }
+        expect("launch-request-accepted",1);
+#endif
         reset(); fixtureReadable=false; expect("power-deferred-before-launch",0);
         fixtureReadable=true; expect("launch-request-accepted",1);
         reset(); advanceOnRun=true; runResult=false; expect("launch-request-failed",1);
         advanceOnRun=false; runResult=true; expect("stale-or-suspended",1);
         expect("launch-request-accepted",2,10,1);
-        std::cout << "network acceleration native decision: 21 cases passed\n";
+        std::cout << "network acceleration native decision: 23 cases passed\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n'; return 1;

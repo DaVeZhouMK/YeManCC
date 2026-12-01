@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include "json.hpp"
 static std::atomic<unsigned> nativeEventsCreated{0},nativeEventsClosed{0},nativeCloseFailed{0},duplicatesCreated{0},duplicatesClosed{0};
@@ -137,7 +138,7 @@ int main(int argc,char** argv){
   const auto current=capture();
   require(current.generation==old.generation&&current.suspendSerial>old.suspendSerial&&!sharedPowerLifecycleCurrent(old)&&signaled(registration),"current Ready in the same generation does not revive the old ticket");
  });
- for(unsigned index=0;index<phaseHookFunctions.size();++index)run("nonready-site-"+std::to_string(index),[&]{auto old=watch(capture());phaseHookFunctions[index]();require(old.cancelled()&&signaled(old),"each original production NonReady store synchronously revokes old events");g_powerLifecycle=PowerLifecycle::Ready;g_hardwareWriteGate=true;auto fresh=watch(capture());require(old.cancelled()&&signaled(old)&&!fresh.cancelled(),"Ready never resets a cancelled prior phase event");});
+ for(const auto& [id,hook]:phaseHookFunctions)run("nonready-site-"+std::to_string(id),[&]{auto old=watch(capture());hook();require(old.cancelled()&&signaled(old),"each original production NonReady store synchronously revokes old events");g_powerLifecycle=PowerLifecycle::Ready;g_hardwareWriteGate=true;auto fresh=watch(capture());require(old.cancelled()&&signaled(old)&&!fresh.cancelled(),"Ready never resets a cancelled prior phase event");});
  run("normal-exit-fence",[]{auto old=watch(capture());actualNormalExitFence();require(g_exitRequested&&old.cancelled()&&signaled(old),"successful normal exit CAS cancels before serial cleanup");SharedPowerV1 state;require(!captureSharedPowerLifecycle(state)&&!observeSharedPowerRevocation(state),"closed Native owner rejects new captures and registrations");});
  run("fallback-exit-fence",[]{auto old=watch(capture());actualFallbackExitFence();require(g_exitRequested&&old.cancelled()&&signaled(old),"successful fallback exit CAS cancels before module shutdown");});
  run("registration-gap-first-reader",[]{auto stamp=capture();unsigned reads=0;atomicReadHook=[&](const char* name,unsigned){if(std::string(name)=="publication"&&++reads==1)g_sharedPowerRevocations.revoke();};auto denied=observeSharedPowerRevocation(stamp);atomicReadHook={};require(!denied,"registration closes a revocation racing the first read even if Native facts return to the same values");});

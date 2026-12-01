@@ -2609,7 +2609,7 @@ export function getAdapters(_repoRoot, {identityOnly=false,selectedIds}={}) {
     make("screen.standalone-actions", "display", "Screen standalone Steam menu actions in an isolated receiver VM", "node",
 
 
-      "tools/screen_standalone_special_actions_selftest.mjs", ["native/main.cpp", "native/steam_live.js", "tools/fixtures/steam_menu_composition/cases.mjs", "tools/fixtures/steam_menu_composition/navigation.mjs", "tools/fixtures/steam_menu_composition/official-methods.json", "tools/fixtures/steam_menu_composition/ds2-split-registration-field.json"]),
+      "tools/screen_standalone_special_actions_selftest.mjs", ["native/main.cpp", "native/steam_live.js", "tools/fixtures/steam_menu_composition/cases.mjs", "tools/fixtures/steam_menu_composition/navigation.mjs", "tools/fixtures/steam_menu_composition/official-methods.json", "tools/fixtures/steam_menu_composition/ds2-split-registration-field.json", "tools/fixtures/steam_menu_composition/stalker-startup-pair-field.json", "tools/fixtures/steam_menu_composition/native-shortcut-field.json", "tools/fixtures/steam_menu_composition/exact-shortcut-field.json"]),
 
 
     make("game-tools.trainer-foreground", "game-library", "Decky interactive desktop Shell launch, no replay after uncertain dispatch", "node",

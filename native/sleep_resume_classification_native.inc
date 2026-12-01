@@ -332,16 +332,22 @@ static void sgFinishResumeClassification(const char* reason,ULONGLONG acceptedBu
     const bool retryAdmissionRetained=!manual &&
         sgNonUserWakeGuardEnabled() && sgRetryAdmissionHeld(SgRetryKind::UnexpectedWake,generation,origin);
     if(!retryAdmissionRetained)sgClearUnexpectedWake(reason,!timeoutRetained&&!entryRetained);
-    sleepRecoveryAutoCloseSuspendEpisode();
+    // Classification already retired its timer. An observer cannot strand the
+    // original game lease at this point, and an uncertain call is not replayed.
+    const auto observe=[&](const char* consumer,auto&& call) noexcept {
+        try{call();}catch(...){try{sgRecordFact("resume-classification-consumer-failed",{
+            {"generation",generation},{"consumer",consumer},{"automaticReplay",false}});}catch(...){} }
+    };
+    observe("steam-close",[]{sleepRecoveryAutoCloseSuspendEpisode();});
     // Reuse the actual interactive receipt, if present; observation expiry
     // never manufactures a power-button witness or refunds an action budget.
-    if(interactive)sleepRecoveryAutoInteractiveResume(generation,PBT_APMRESUMESUSPEND,interactive);
-    sgRecordFact("resume-classification-complete",{{"generation",generation},{"reason",reason?reason:"unknown"},
+    if(interactive)observe("steam-interactive",[&]{sleepRecoveryAutoInteractiveResume(generation,PBT_APMRESUMESUSPEND,interactive);});
+    observe("completion-journal",[&]{sgRecordFact("resume-classification-complete",{{"generation",generation},{"reason",reason?reason:"unknown"},
         {"confirmedUserWake",confirmedUserWake},{"originalHumanIntent100ns",receiptOrigin},
         {"powerButtonWake100ns",receiptWake},{"observedPowerButtonWake100ns",buttonWake},
         {"timeoutObservationRetained",timeoutRetained},
         {"entryObservationRetained",entryRetained},{"retryAdmissionRetained",retryAdmissionRetained},{"powerActionDispatched",false},
-        {"detailLogsRequired",false},{"mandatoryEvidence",true}});
+        {"detailLogsRequired",false},{"mandatoryEvidence",true}});});
     // Final resource recovery uses the original common owner and exact lease.
     handlePowerResumeNotification(SgWork::WakeSuspend,reason);
     // Input Ready may already have been de-duplicated. Notify the existing

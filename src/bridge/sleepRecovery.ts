@@ -64,12 +64,20 @@ export interface AutomaticSleepRecoveryStatus {
   steamInputRecovery?: { status?: 'unknown' | 'context-current' | 'waiting-controller' | 'blocked' | 'stale-context'; reason?: string; contextMatched?: boolean; repairable?: boolean; gameInputVerified?: false } | null;
   steamRecovery?: { status?: 'unknown' | 'current' | 'blocked' | 'stale-ui'; reason?: string; associationVerified?: boolean; repairable?: boolean; appid?: number } | null;
 }
-export async function getAutomaticSleepRecovery(): Promise<AutomaticSleepRecoveryStatus> {
+export async function getAutomaticSleepRecovery(signal?: AbortSignal): Promise<AutomaticSleepRecoveryStatus> {
   requireNative();
-  return invoke('sleepRecovery.autoGet', {}, { timeoutMs: 10000 });
+  return invoke('sleepRecovery.autoGet', {}, { timeoutMs: 10000, signal });
+}
+let pendingAutomaticSleepRecoverySave: Promise<AutomaticSleepRecoveryStatus> | undefined;
+export function getPendingAutomaticSleepRecoverySave(): Promise<AutomaticSleepRecoveryStatus> | undefined {
+  return pendingAutomaticSleepRecoverySave;
 }
 export async function setAutomaticSleepRecovery(enabled: boolean, options: import('./bootModeGlobalPreferences').BootPreferenceWrite = {}): Promise<AutomaticSleepRecoveryStatus> {
   requireNative();
+  if (pendingAutomaticSleepRecoverySave) throw new Error('自动修复设置正在保存，请等待结果。');
   const write = captureBootPreferenceWrite(options);
-  return invoke('sleepRecovery.autoSet', { enabled, ...(write.origin ? { origin: write.origin } : {}), ...(write.bootContext ? { bootContext: write.bootContext } : {}) }, { timeoutMs: 15000 });
+  const pending = invoke<AutomaticSleepRecoveryStatus>('sleepRecovery.autoSet', { enabled, ...(write.origin ? { origin: write.origin } : {}), ...(write.bootContext ? { bootContext: write.bootContext } : {}) }, { timeoutMs: 15000 });
+  pendingAutomaticSleepRecoverySave = pending;
+  try { return await pending; }
+  finally { pendingAutomaticSleepRecoverySave = undefined; }
 }

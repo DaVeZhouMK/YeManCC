@@ -14,6 +14,7 @@ export function getBackgroundAdapters(){return [{
   'src/bridge/gameMediaPreparationPolicy.ts','src/bridge/gamePolicyHysteresis.ts','src/bridge/gamePolicyTarget.ts',
   'src/bridge/steamMediaPlaylist.ts','src/bridge/uiLifecycle.ts','src/scheduler.ts','PowerControl/GameTitlePolicy.json',
   'src/bridge/api.ts','src/bridge/steamHttp.ts','src/bridge/powerLifecycleState.ts','src/bridge/wallpaperPowerPolicy.ts',
+  'src/bridge/powerSource.ts','src/bridge/tdpRuntimeState.ts',
   'native/main.cpp','src/views/SettingsView.vue','deps/json/json.hpp','package.json','tsconfig.json','tsconfig.node.json',
   ...BUNDLED_AUTHORITY_SOURCES,
  ],referenceInputs:['src/App.vue'],referenceMeaning:'App rendering/visibility and dynamic-background event consumer provenance only; full App/media DOM not executed',

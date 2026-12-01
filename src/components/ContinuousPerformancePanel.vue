@@ -217,7 +217,7 @@ function frameCeiling(value: string | number) {
   if (props.summaryOnly || props.readonlyPreview || !frame.value) return;
   const max = Number(value), prior = frame.value;
   const next = max === 0 ? { fps: 0, ceiling: 0, lastFps: prior.fps || prior.lastFps } : {
-    fps: Math.min(max, prior.fps || prior.lastFps), ceiling: max, lastFps: Math.min(max, prior.fps || prior.lastFps) };
+    fps: max, ceiling: max, lastFps: max };
   frame.value = frameRateSetting(next); void saveFrame(frame.value);
 }
 function savingLevel(value: number) { void commit({ auto: { saving: SAVING_LEVELS[Math.max(0, Math.min(4, value))] } }); }
@@ -291,7 +291,7 @@ defineExpose({ reload: () => load(true) });
         <div class="slider-dropdown-row" data-gp-game-row="continuous-tdp">
           <div class="metric-label"><span>TDP</span><strong>{{draft.tdp}}<small> W</small></strong></div>
           <div class="range-body"><Slider :key="'tdp-'+powerScheme" class="bare-slider" :model-value="draft.tdp" :min="minimum" :max="Math.min(draft.tdpCeiling,maximum)" :step="1" v-bind="performanceSliderRepeat" label="TDP" :color="color" :gp-initial-focus="scope === 'effective' && nativeLayout" :gp-row="2" :gp-col="0" @update:model-value="v => change({tdp:v})" @commit="v => commit({tdp:v})" /><div class="range-ends" aria-hidden="true"><span>{{minimum}} W</span><span>{{Math.min(draft.tdpCeiling,maximum)}} W</span></div></div>
-          <Dropdown :model-value="draft.tdpCeiling" :options="ceilingOptions" :color="color" aria-label="最大 TDP" :gp-row="2" :gp-col="1" @update:model-value="v => commit({tdpCeiling:Number(v)})" />
+          <Dropdown :model-value="draft.tdpCeiling" :options="ceilingOptions" :color="color" aria-label="最大 TDP" :gp-row="2" :gp-col="1" @update:model-value="v => commit({tdpCeiling:Number(v),tdp:Number(v)})" />
         </div>
         <div class="slider-dropdown-row" data-gp-game-row="continuous-frame">
           <div class="metric-label"><span>目标帧率</span><strong>{{frame.fps===0?'关闭':frame.fps}}<small v-if="frame.fps"> FPS</small></strong></div>

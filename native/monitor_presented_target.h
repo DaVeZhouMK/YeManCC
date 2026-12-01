@@ -1,26 +1,53 @@
 #pragma once
+#include <windows.h>
+#include <climits>
 #include <string_view>
+#include "monitor_hw_text.h"
 // HWiNFO already publishes its selected PresentMon process in the sensor's
 // user caption. Consume it beside YMCC's existing elected game, without IO,
 // process enumeration, display selection, or another recognition source.
 namespace ymcc::monitorpresented {
 inline unsigned asciiLower(unsigned c) noexcept {return c>='A'&&c<='Z'?c+('a'-'A'):c;}
-inline bool targetMatches(std::string_view caption,std::wstring_view game) noexcept {
+enum class TargetMatch { Foreign, Unknown, Exact };
+inline bool validUtf8Caption(std::string_view caption) noexcept {
     constexpr std::string_view prefix="PresentMon [";
-    if(caption.size()<=prefix.size()+1||caption.size()>127||caption.substr(0,prefix.size())!=prefix||caption.back()!=']')return true;
+    if(caption.size()<=prefix.size()+5||!caption.starts_with(prefix)||caption.back()!=']'||caption.find('?')!=caption.npos)return false;
+    const auto ext=caption.substr(caption.size()-5,4);
+    if(ext[0]!='.'||asciiLower(ext[1])!='e'||asciiLower(ext[2])!='x'||asciiLower(ext[3])!='e')return false;
+    char scratch[512];
+    return !monitorhwtext::display(caption,scratch,CP_UTF8).empty();
+}
+inline TargetMatch match(std::string_view caption,std::wstring_view game,UINT ansiPage=CP_ACP) noexcept {
+    constexpr std::string_view prefix="PresentMon [";
+    if(caption.size()<=prefix.size()+1||caption.size()>127||caption.substr(0,prefix.size())!=prefix||caption.back()!=']')return TargetMatch::Unknown;
     auto name=caption.substr(prefix.size(),caption.size()-prefix.size()-1);
-    const auto slash=name.find_last_of("/\\");if(slash!=std::string_view::npos)name.remove_prefix(slash+1);
-    if(name.size()<=4||name[name.size()-4]!='.'||asciiLower(name[name.size()-3])!='e'||asciiLower(name[name.size()-2])!='x'||asciiLower(name.back())!='e')return true;
+    if(name.size()<=4||name[name.size()-4]!='.'||asciiLower(name[name.size()-3])!='e'||asciiLower(name[name.size()-2])!='x'||asciiLower(name.back())!='e')return TargetMatch::Unknown;
     name.remove_suffix(4);
     const auto gameSlash=game.find_last_of(L"/\\");if(gameSlash!=std::wstring_view::npos)game.remove_prefix(gameSlash+1);
     if(game.size()>4&&game[game.size()-4]==L'.'&&asciiLower(game[game.size()-3])=='e'&&asciiLower(game[game.size()-2])=='x'&&asciiLower(game.back())=='e')game.remove_suffix(4);
-    if(name.empty()||game.empty())return true;
-    // Old/custom captions and non-ASCII encodings cannot prove a mismatch.
-    // Preserve the existing compatibility path instead of guessing an ACP.
-    for(unsigned char c:name)if(c<32||c>126)return true;
-    for(wchar_t c:game)if(c<32||c>126)return true;
-    if(name.size()!=game.size())return false;
-    for(std::size_t i=0;i<name.size();++i)if(asciiLower(static_cast<unsigned char>(name[i]))!=asciiLower(game[i]))return false;
-    return true;
+    // '?' is not valid in a Windows filename. ANSI conversion can insert it
+    // in place of a character; it cannot prove this sensor belongs to another app.
+    if(name.empty()||game.empty()||name.find('?')!=name.npos)return TargetMatch::Unknown;
+    bool ascii=true;
+    for(unsigned char c:name){if(c<32||c==127)return TargetMatch::Unknown;if(c>127)ascii=false;}
+    if(ascii){
+        const auto slash=name.find_last_of("/\\");if(slash!=std::string_view::npos)name.remove_prefix(slash+1);
+        if(name.empty())return TargetMatch::Unknown;
+        if(name.size()!=game.size())return TargetMatch::Foreign;
+        for(std::size_t i=0;i<name.size();++i)if(asciiLower(static_cast<unsigned char>(name[i]))!=asciiLower(game[i]))return TargetMatch::Foreign;
+        return TargetMatch::Exact;
+    }
+    // Legacy bytes can prove an exact match under the configured code page,
+    // but a legacy mismatch must not be treated as conclusive.
+    wchar_t wide[128];
+    const int utf8=monitorhwtext::decode(name,wide,CP_UTF8);
+    const int size=utf8?utf8:monitorhwtext::decode(name,wide,ansiPage==CP_ACP?GetACP():ansiPage);
+    if(!size||game.size()>INT_MAX)return TargetMatch::Unknown;
+    auto leaf=std::wstring_view(wide,size);
+    const auto slash=leaf.find_last_of(L"/\\");if(slash!=std::wstring_view::npos)leaf.remove_prefix(slash+1);
+    if(leaf.empty())return TargetMatch::Unknown;
+    const int order=CompareStringOrdinal(leaf.data(),static_cast<int>(leaf.size()),game.data(),static_cast<int>(game.size()),TRUE);
+    return order==CSTR_EQUAL?TargetMatch::Exact:order&&utf8?TargetMatch::Foreign:TargetMatch::Unknown;
 }
+inline bool targetMatches(std::string_view caption,std::wstring_view game) noexcept {return match(caption,game)!=TargetMatch::Foreign;}
 }

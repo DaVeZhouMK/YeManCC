@@ -22,21 +22,59 @@ export function readDirectorySourceManifest(bytes){
 }
 
 export const CURRENT_DIRECTORY_CONTINUATION='tools/ymcc_sim/global/sleep-directory-resume-consumer/current-continuation.json';
-export function verifyCurrentDirectoryInputs(captured){
+function directoryExecutionInputs(captured){
  const bytes=captured.get(CURRENT_DIRECTORY_CONTINUATION);
- requireIdentity(Buffer.isBuffer(bytes)&&digest(bytes)==='2a621661a31740a87e3dfef68cfd0edcb865991d5ab32ec00b1e6bddd8bb0d01','active continuation manifest changed');
- const current=JSON.parse(bytes);
- requireIdentity(current.schemaVersion===1&&current.sourceApproval===false,'active continuation schema');
- for(const [name,sha] of Object.entries(current.inputs)){
-  const input=captured.get(name);
+ requireIdentity(Buffer.isBuffer(bytes)&&digest(bytes)==='82e20086e9aed4a55a488ed5ce8e5e690e5dcc289c5109b53a9f6bbcaa175e5e','active continuation manifest changed');
+ const {currentSourceSuccessor,...executionBook}=JSON.parse(bytes);
+ requireIdentity(currentSourceSuccessor?.schemaVersion===1&&currentSourceSuccessor.sourceApproval===false&&
+  currentSourceSuccessor.previousManifestSha256==='80f0d2a8ca8e14f023872d600f345fd492ea322e5d70dc7cb1bc40135c63836d'&&
+  digest(JSON.stringify(executionBook,null,2)+'\n')===currentSourceSuccessor.previousManifestSha256,'current source predecessor changed');
+ const {executionSuccessor,...current}=executionBook;
+ requireIdentity(executionSuccessor?.schemaVersion===1&&executionSuccessor.sourceApproval===false&&
+  executionSuccessor.previousManifestSha256==='e5df65bda5df1ea053f9f07129edb0d2496d4b262ff3c128241de45794fa3570'&&
+  digest(JSON.stringify(current,null,2)+'\n')===executionSuccessor.previousManifestSha256,'execution predecessor changed');
+ captured=new Map(captured);
+ const currentRestored=new Set();
+ for(const row of currentSourceSuccessor.deltas){
+  const input=captured.get(row.path);
+  requireIdentity(Buffer.isBuffer(input)&&!currentRestored.has(row.path),row.path+':not captured or duplicate current source');
+  currentRestored.add(row.path);
+  captured.set(row.path,reverseReviewedDelta(input,row));
+ }
+ const restored=new Set();
+ for(const row of executionSuccessor.deltas){
+  const input=captured.get(row.path);
+  requireIdentity(Buffer.isBuffer(input)&&!restored.has(row.path),row.path+':not captured or duplicate successor');
+  restored.add(row.path);
+  captured.set(row.path,reverseReviewedDelta(input,row));
+ }
+ const {activeExecution,...prior}=current;
+ requireIdentity(prior.schemaVersion===1&&prior.sourceApproval===false,'active continuation schema');
+ requireIdentity(activeExecution?.schemaVersion===1&&activeExecution.sourceApproval===false&&
+  activeExecution.previousManifestSha256==='2a621661a31740a87e3dfef68cfd0edcb865991d5ab32ec00b1e6bddd8bb0d01'&&
+  digest(JSON.stringify(prior,null,2)+'\n')===activeExecution.previousManifestSha256,'prior active manifest changed');
+ const originals=new Map(captured), seen=new Set(), pins={...activeExecution.historicalPinned,...prior.inputs};
+ for(const row of activeExecution.deltas){
+  requireIdentity(Object.hasOwn(pins,row.path)&&pins[row.path]===row.beforeSha256&&!seen.has(row.path),row.path+':active predecessor');
+  seen.add(row.path);
+  const input=captured.get(row.path);
+  requireIdentity(Buffer.isBuffer(input),row.path+':not captured');
+  originals.set(row.path,reverseReviewedDelta(input,row));
+ }
+ for(const [name,sha] of Object.entries(pins)){
+  const input=originals.get(name);
   requireIdentity(Buffer.isBuffer(input)&&digest(input)===sha,name+':active input changed');
  }
- return current;
+ return {current:{...prior,...activeExecution.profile,...executionSuccessor.profile,...currentSourceSuccessor.profile},prior,originals};
+}
+
+export function verifyCurrentDirectoryInputs(captured){
+ return directoryExecutionInputs(captured).current;
 }
 
 export function verifyDirectorySourceSuccessor(repo, specPath, manifestPath, captured){
- const current=verifyCurrentDirectoryInputs(captured);
- captured=new Map(captured);
+ const {prior:current,originals}=directoryExecutionInputs(captured);
+ captured=originals;
  for(const delta of current.strictS4Predecessors)captured.set(delta.path,reverseReviewedDelta(captured.get(delta.path),delta));
  const wake=current.wakeConfirmationPredecessor;
  captured.set(wake.path,reverseReviewedDelta(captured.get(wake.path),wake));

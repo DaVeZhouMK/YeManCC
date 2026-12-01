@@ -4,6 +4,7 @@ import { invoke, isNativeRuntime, on } from '@/bridge/ipc';
 import { powerLifecycle, shell, windowApi, type PowerLifecycleState } from '@/bridge/api';
 import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, onSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 import { getSettingsGeneration } from '@/bridge/settingsRepository';
+import { onPowerSourceNotification } from '@/bridge/powerSource';
 import { getContinuousPerformanceSnapshot, updateContinuousPerformanceControls } from '@/bridge/performanceSchedule';
 import { getTdpExecutionCapability } from '@/bridge/yeman';
 import type { ContinuousPerformanceSnapshot } from '@/bridge/performanceControls';
@@ -19,11 +20,14 @@ import { onFanMirrorDisplay, onFanMirrorUiGate } from '@/bridge/deckyFanDisplay'
 import { emptyRadialPerformance, radialPerformanceFrame, applyRadialPerformance, type RadialPerformanceFrame, type RadialPerformanceIntent } from './performance';
 interface Identity {wheelId:number;nonce:string}
 interface PowerPeriod {powerGeneration:number;powerSuspendSerial:number}
-interface SummonRead extends PowerPeriod {controller:AbortController}
+interface PowerAdmission extends PowerPeriod {admissionRevision:number}
+interface SummonRead extends PowerAdmission {controller:AbortController}
 interface SummonRequest extends Partial<PowerPeriod> {source?:string;x?:number;y?:number;issuedAt?:number;expiresAt?:number}
-interface Session extends Identity, PowerPeriod {settings:RadialSettings;generation:number;tdp:TdpDraft;performance:RadialPerformanceFrame;fan:RadialFanFrame;powerRead:AbortController;input:RadialInputFrame;utilities:RadialUtilities;snapshot?:ContinuousPerformanceSnapshot;pending:boolean;seen:Set<string>}
+interface Session extends Identity, PowerAdmission {summonIssuedAt:number;settings:RadialSettings;generation:number;tdp:TdpDraft;performance:RadialPerformanceFrame;fan:RadialFanFrame;powerRead:AbortController;input:RadialInputFrame;utilities:RadialUtilities;snapshot?:ContinuousPerformanceSnapshot;pending:boolean;seen:Set<string>}
 const periodAdmitted=(period:PowerPeriod,power:SharedPowerLifecycleSnapshot)=>isSharedPowerLifecycleAdmitted(power)&&!!power.inputReady&&
   power.generation===period.powerGeneration&&power.suspendSerial===period.powerSuspendSerial;
+const admissionCurrent=(admission:PowerAdmission,power:SharedPowerLifecycleSnapshot)=>periodAdmitted(admission,power)&&
+  admission.admissionRevision===(power.admissionRevision??0);
 const newerPeriod=(next:PowerPeriod,prior:PowerPeriod)=>next.powerGeneration>=prior.powerGeneration&&next.powerSuspendSerial>=prior.powerSuspendSerial&&
   (next.powerGeneration>prior.powerGeneration||next.powerSuspendSerial>prior.powerSuspendSerial);
 /** Main-document action owner. The overlay imports neither this file nor the
@@ -109,15 +113,18 @@ export function startRadialHost(router:Router){
       !Number.isSafeInteger(data.powerGeneration)||data.powerGeneration!<=0||!Number.isSafeInteger(data.powerSuspendSerial)||data.powerSuspendSerial!<0)return;
     const period={powerGeneration:data.powerGeneration!,powerSuspendSerial:data.powerSuspendSerial!};
     if(session?.powerGeneration===period.powerGeneration&&session.powerSuspendSerial===period.powerSuspendSerial){
+      // A queued toggle can predate this wheel even when the power period stayed the same.
+      if(data.issuedAt!<session.summonIssuedAt)return;
       if(data.source==='shortcut'||data.source==='settings'||!data.source)await close();return;
     }
-    const sharedAdmits=()=>{const shared=getSharedPowerLifecycle();return !!shared&&periodAdmitted(period,shared);};
+    const admission={...period,admissionRevision:getSharedPowerLifecycle()?.admissionRevision??0};
+    const sharedAdmits=()=>{const shared=getSharedPowerLifecycle();return !!shared&&admissionCurrent(admission,shared);};
     let confirmed:PowerLifecycleState|undefined;
     if(opening||summonProbe){
       if((opening&&!newerPeriod(period,opening))||(summonProbe&&!newerPeriod(period,summonProbe)))return;
       // A Native summon can arrive before its Ready event. Only a matching
       // readback accepted by the shared source can displace the old opening.
-      retireSummonProbe();const probe=summonProbe={...period,controller:new AbortController()};
+      retireSummonProbe();const probe=summonProbe={...admission,controller:new AbortController()};
       const accept=beginSharedPowerLifecycleReadback();
       try{
         confirmed=await readPower(probe.controller.signal,signal=>powerLifecycle.get(undefined,signal));
@@ -127,7 +134,7 @@ export function startRadialHost(router:Router){
       }catch{return;}
       finally{if(summonProbe===probe)summonProbe=null;}
     }
-    const work=opening={...period,controller:new AbortController()};const ticket=++epoch;
+    const work=opening={...admission,controller:new AbortController()};const ticket=++epoch;
     const accept=beginSharedPowerLifecycleReadback();
     try{const [settings,power]=await Promise.all([loadRadialSettings(),confirmed??readPower(work.controller.signal,signal=>powerLifecycle.get(undefined,signal))]);
       if(ended||ticket!==epoch||!settings.enabled||!periodAdmitted(period,power)||data.expiresAt!<=Date.now())return;
@@ -135,11 +142,11 @@ export function startRadialHost(router:Router){
       if(ticket!==epoch||!sharedAdmits())return;
       if(session)await closeSession();
       if(ended||ticket!==epoch||!sharedAdmits()||data.expiresAt!<=Date.now())return;
-      const nonce=crypto.randomUUID(),s:Session={wheelId:0,nonce,settings,generation:getSettingsGeneration(),...period,tdp:emptyTdp(),performance:emptyRadialPerformance(),fan:emptyRadialFan(),powerRead:new AbortController(),input:emptyRadialInput(),utilities:emptyRadialUtilities(),pending:false,seen:new Set()};
+      const nonce=crypto.randomUUID(),s:Session={wheelId:0,nonce,summonIssuedAt:data.issuedAt!,settings,generation:getSettingsGeneration(),...admission,tdp:emptyTdp(),performance:emptyRadialPerformance(),fan:emptyRadialFan(),powerRead:new AbortController(),input:emptyRadialInput(),utilities:emptyRadialUtilities(),pending:false,seen:new Set()};
       const source=data.source==='monitor'?'monitor':data.source==='fullscreen'?'fullscreen':data.source==='fullscreen-raw'?'fullscreen-raw':'shortcut';
       const receipt=await invoke<{id:number;nonce:string}>('radial.create',{nonce,source,...period,x:Number.isFinite(data.x)?Math.round(data.x!):0,y:Number.isFinite(data.y)?Math.round(data.y!):0,frame:frame(s)},{timeoutMs:7000});
       if(!Number.isSafeInteger(receipt.id)||receipt.id<1||receipt.nonce!==nonce)throw new Error('轮盘窗口回执无效');s.wheelId=receipt.id;
-      if(ended||ticket!==epoch){await invoke('radial.close',identity(s));return;}session=s;startHeartbeat(s);void loadTdp(s);void refreshFan(s);void refreshInput(s);utilityActions.resetSession();void refreshUtility(s,'monitor.templates');void refreshUtility(s,'steam.controls',true);
+      if(ended||ticket!==epoch||!sharedAdmits()){await invoke('radial.close',identity(s));return;}session=s;startHeartbeat(s);void loadTdp(s);void refreshFan(s);void refreshInput(s);utilityActions.resetSession();void refreshUtility(s,'monitor.templates');void refreshUtility(s,'steam.controls',true);
     }catch(e){if(!work.controller.signal.aborted)console.warn('[radial] summon',e);}
     finally{if(opening===work)opening=null;work.controller.abort();}
   }
@@ -149,7 +156,7 @@ export function startRadialHost(router:Router){
     // Native can observe the next boundary before the window delivers its event.
     accept(power);checkPowerRead(signal);
     const shared=getSharedPowerLifecycle();
-    if(!shared||!periodAdmitted(s,shared)||!periodAdmitted(s,power)||power.observedNotificationSequence!==shared.observedNotificationSequence)throw powerChanged();
+    if(!shared||!admissionCurrent(s,shared)||!periodAdmitted(s,power)||power.observedNotificationSequence!==shared.observedNotificationSequence)throw powerChanged();
     return power;
   }
   async function checkpoint(s:Session,signal:AbortSignal){if(ended||session!==s||s.generation!==getSettingsGeneration())throw new Error('会话或设置已变化，请重新呼出。');
@@ -170,7 +177,7 @@ export function startRadialHost(router:Router){
       const item=findRadialItem(s.settings,v.itemId);const parent=s.settings.pages.flatMap(p=>p.items).find(p=>p.children?.some(c=>c.id===v.itemId));
       if(!item||!item.enabled||item.action==='none'||item.action==='submenu'||(parent&&(!parent.enabled||parent.action!=='submenu')))throw new Error('动作已停用。');
       const signal=s.powerRead.signal,sequence=observedNotificationSequence,expiresAt=Number(v.expiresAt);
-      const scopeAdmitted=()=>{const shared=getSharedPowerLifecycle();return !ended&&s.generation===getSettingsGeneration()&&Date.now()<expiresAt&&!!shared&&periodAdmitted(s,shared)&&shared.observedNotificationSequence===sequence;};
+      const scopeAdmitted=()=>{const shared=getSharedPowerLifecycle();return !ended&&s.generation===getSettingsGeneration()&&Date.now()<expiresAt&&!!shared&&admissionCurrent(s,shared)&&shared.observedNotificationSequence===sequence;};
       const actionAdmitted=()=>session===s&&!signal.aborted&&scopeAdmitted();
       const checkAdmission=()=>{if(!actionAdmitted())throw powerChanged();};
       const actionPower=(load:(signal:AbortSignal)=>Promise<PowerLifecycleState>)=>readActionPower(s,signal,load);
@@ -238,10 +245,11 @@ export function startRadialHost(router:Router){
     if(ended)return;
     const notificationChanged=observedNotificationSequence!==snapshot.observedNotificationSequence;
     observedNotificationSequence=snapshot.observedNotificationSequence;
-    if(opening&&!periodAdmitted(opening,snapshot))retireOpening();
-    if(session&&!periodAdmitted(session,snapshot))void closeSession();
+    if(summonProbe&&summonProbe.admissionRevision!==(snapshot.admissionRevision??0))retireSummonProbe();
+    if(opening&&!admissionCurrent(opening,snapshot))retireOpening();
+    if(session&&!admissionCurrent(session,snapshot))void closeSession();
     else if(session&&notificationChanged){const old=session.powerRead;session.powerRead=new AbortController();old.abort();}
-  },{observeSuspendSerial:true,observeNotificationSequence:true}),on('power.sourceChanged',()=>{void close();})];
+  },{observeSuspendSerial:true,observeNotificationSequence:true}),onPowerSourceNotification('immediate',()=>{void close();})];
   const offPad=on<{connected?:boolean}>('gamepad.state',data=>{if(data.connected===false&&session)void close();});
   const settingsChanged=()=>{void configure().catch(e=>console.warn('[radial]',e));};window.addEventListener('ymcc:radial-settings-changed',settingsChanged);
   if(isNativeRuntime)void configure().catch(e=>console.warn('[radial]',e));

@@ -54,7 +54,7 @@ export const updateCacheState = reactive({ busy: false, message: '', error: '', 
 let maintenanceGeneration = 0;
 let retireDownload: (() => Promise<boolean>) | null = null;
 let initialized = false;
-let initialization: { task: Promise<void>; controller: AbortController } | null = null;
+let initialization: { task: Promise<boolean>; controller: AbortController } | null = null;
 let activeOperation = '';
 let downloadTask: Promise<boolean> | null = null;
 let installRequested = false;
@@ -108,20 +108,21 @@ function restoreSavedUpdateInfo(saved: UpdateProgressState): void {
   };
 }
 
-export async function ensureUpdateManager(): Promise<void> {
+export async function ensureUpdateManager(): Promise<boolean> {
   if (!offProgress) {
     offProgress = on<UpdateProgressState>('update.progress', merge);
   }
-  if (initialized) return;
+  if (initialized) return true;
   if (initialization) return initialization.task;
   let power = getSharedPowerLifecycle();
-  if (power && !isSharedPowerLifecycleAdmitted(power)) return;
+  if (power && !isSharedPowerLifecycleAdmitted(power)) return false;
   const generation = maintenanceGeneration;
   const controller = new AbortController();
   const currentPower = (state: ReturnType<typeof getSharedPowerLifecycle>) =>
     !state ? power === null : isSharedPowerLifecycleAdmitted(state) && (!power || (
       state.generation === power.generation && state.suspendSerial === power.suspendSerial &&
-      state.observedNotificationSequence === power.observedNotificationSequence));
+      state.observedNotificationSequence === power.observedNotificationSequence &&
+      (state.admissionRevision ?? 0) === (power.admissionRevision ?? 0)));
   const stopPower = onSharedPowerLifecycle(state => {
     if (controller.signal.aborted) return;
     if (currentPower(state)) { power ??= state; return; }
@@ -133,7 +134,7 @@ export async function ensureUpdateManager(): Promise<void> {
     try {
       const saved = await readNativeUpdateState(controller.signal);
       if (controller.signal.aborted || !currentPower(getSharedPowerLifecycle()) ||
-          generation !== maintenanceGeneration || updateCacheState.busy) return;
+          generation !== maintenanceGeneration || updateCacheState.busy) return false;
       restoreSavedUpdateInfo(saved);
       if (saved.downloadActive && saved.activeDownloadOperation === saved.operationId) {
         activeOperation = saved.operationId || '';
@@ -154,21 +155,25 @@ export async function ensureUpdateManager(): Promise<void> {
       }
       if (!updateInfo.value && !saved.downloadActive) Object.assign(updateSnapshot, initial);
       initialized = true;
+      return true;
     } catch {
       /* Native state is optional in preview, but a failed load stays retryable. */
+      return false;
     }
   })();
   if (!controller.signal.aborted) initialization = { task, controller };
-  try { await task; }
+  try { return await task; }
   finally {
     stopPower();
     if (initialization?.controller === controller) initialization = null;
   }
 }
 
-export async function checkForUpdate(appVersion: string, background = false, admissionCurrent?: () => boolean): Promise<boolean> {
+export function checkForUpdate(appVersion: string, background?: boolean, admissionCurrent?: () => boolean): Promise<boolean>;
+export function checkForUpdate(appVersion: string, background: true, admissionCurrent: () => boolean, signal: AbortSignal): Promise<boolean | 'busy'>;
+export async function checkForUpdate(appVersion: string, background = false, admissionCurrent?: () => boolean, signal?: AbortSignal): Promise<boolean | 'busy'> {
   const backgroundTicket = backgroundGeneration;
-  const backgroundCurrent = () => !background || (!backgroundGamePaused && backgroundTicket === backgroundGeneration && (admissionCurrent?.() ?? true));
+  const backgroundCurrent = () => !background || (!signal?.aborted && !backgroundGamePaused && backgroundTicket === backgroundGeneration && (admissionCurrent?.() ?? true));
   await ensureUpdateManager();
   if (!backgroundCurrent() || downloadTask || installRequested || updateCacheState.busy || updateSnapshot.installerActive === true ||
       background && updateSnapshot.stage === 'install' && updateSnapshot.repairAuthorized === true) return false;
@@ -188,17 +193,19 @@ export async function checkForUpdate(appVersion: string, background = false, adm
   updateSnapshot.message = '正在连接更新服务器';
   const ownsCheck = () => generation === maintenanceGeneration && !updateCacheState.busy &&
     activeOperation === checkOperation && updateSnapshot.operationId === checkOperation && updateInfo.value === priorInfo;
+  const restoreCheckDisplay = () => {
+    activeOperation = priorOperation;
+    Object.assign(updateSnapshot, priorDisplay);
+  };
   const acceptCheckResult = () => {
     if (!ownsCheck()) return false;
     if (backgroundCurrent()) return true;
-    // Native can return after a new Ready reopens admission. Retire the old
-    // display without treating the late manifest as current or as a failure.
-    activeOperation = priorOperation;
-    Object.assign(updateSnapshot, priorDisplay);
+    // Retire the display without publishing an old manifest or failure.
+    restoreCheckDisplay();
     return false;
   };
   try {
-    const info = await checkUpdate(UPDATE_MANIFEST_URL, background);
+    const info = await checkUpdate(UPDATE_MANIFEST_URL, background, signal);
     if (!acceptCheckResult()) return false;
     if (compareVersions(info.version, appVersion) > 0) {
       updateInfo.value = info;
@@ -225,6 +232,11 @@ export async function checkForUpdate(appVersion: string, background = false, adm
     return true;
   } catch (error) {
     if (!acceptCheckResult()) return false;
+    // The old Native read may still be releasing its mutex after local abort.
+    if (background && signal && error instanceof IpcRemoteError && error.message === 'Update manifest check already running') {
+      restoreCheckDisplay();
+      return 'busy';
+    }
     updateSnapshot.phase = 'failed';
     updateSnapshot.error = `检查失败：${error instanceof Error ? error.message : String(error)}`;
     updateSnapshot.message = updateSnapshot.error;
@@ -392,6 +404,7 @@ export async function restoreBackgroundTarget(next: UpdateInfo): Promise<void> {
 export function probeBackgroundSuccessor(
   power: { generation: number; suspendSerial: number; observedNotificationSequence: number },
   admissionCurrent?: () => boolean,
+  manifestSignal?: AbortSignal,
 ): Promise<void> {
   if (successorProbe) return successorProbe;
   const generation = backgroundGeneration;
@@ -399,8 +412,8 @@ export function probeBackgroundSuccessor(
     generation === backgroundGeneration && backgroundAllowed && (admissionCurrent?.() ?? true);
   if (!current() || !updateInfo.value || !['downloading', 'validating'].includes(updateSnapshot.phase)) return Promise.resolve();
   const task = (async () => {
-    const next = await checkUpdate(UPDATE_MANIFEST_URL, true);
-    if (!current() || !updateInfo.value || !isSuccessor(next, updateInfo.value) || (pendingTarget && !isSuccessor(next, pendingTarget))) return;
+    const next = await checkUpdate(UPDATE_MANIFEST_URL, true, manifestSignal);
+    if (manifestSignal?.aborted || !current() || !updateInfo.value || !isSuccessor(next, updateInfo.value) || (pendingTarget && !isSuccessor(next, pendingTarget))) return;
     const saved = await invoke<boolean>('app.updatePredownloadTarget', { version: next.version, sha256: next.sha256, power }, { timeoutMs: 5000 });
     // Saving the hint must precede cancellation: a crash in the handoff may not
     // bring an obsolete package back as a fresh ready notification.

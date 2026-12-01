@@ -17,7 +17,9 @@ export function createMonitorMirrorActions(deps: {
   let retire: (() => void) | undefined;
   function continueSaved(preferences: MonitorOutputPreferences) {
     const saved = JSON.stringify(preferences);
-    let live = true, reading = false, stopObserving: (() => void) | undefined, stopPreferences: (() => void) | undefined;
+    let live = true, applying = false;
+    let reading: { scope: string } | null = null;
+    let stopObserving: (() => void) | undefined, stopPreferences: (() => void) | undefined;
     const stop = () => {
       live = false;
       stopObserving?.();
@@ -27,10 +29,10 @@ export function createMonitorMirrorActions(deps: {
     retire = stop;
     const resume = async () => {
       const scope = deps.scope();
-      if (!live || reading || !scope || !deps.allowed()) return;
-      reading = true;
-      const current = () => live && deps.allowed() && deps.scope() === scope;
-      let applying = false;
+      if (!live || applying || !scope || reading?.scope === scope || !deps.allowed()) return;
+      const attempt = { scope };
+      reading = attempt;
+      const current = () => live && reading === attempt && deps.allowed() && deps.scope() === scope;
       try {
         const latest = await deps.read();
         if (!current()) return;
@@ -39,14 +41,19 @@ export function createMonitorMirrorActions(deps: {
         await deps.apply(latest, current);
       } catch { /* A failed display operation is settled by its original owner. */ }
       finally {
-        reading = false;
-        // A changed scope can retire a read, but never replay a submitted apply.
-        if (applying || current()) stop();
-        else if (live && deps.scope()) void resume();
+        if (reading === attempt) {
+          const settled = applying || current();
+          reading = null;
+          if (settled) stop();
+          else if (live && deps.scope()) void resume();
+        }
       }
     };
     stopPreferences = deps.observePreferences(latest => { if (JSON.stringify(latest) !== saved) stop(); });
-    stopObserving = deps.observePower(snapshot => { if (deps.scope(snapshot)) void resume(); });
+    stopObserving = deps.observePower(snapshot => {
+      if (!deps.scope(snapshot) && !applying) reading = null;
+      else void resume();
+    });
     if (!live) { stopObserving(); stopPreferences(); }
   }
   return { stop: () => retire?.(), async execute(args: Record<string, unknown>, context: RelayMutationContext) {

@@ -643,14 +643,19 @@ if(wakeKeptSourceSelected){
 if(selectedCase==='wake-kept-source:ROG:public-ready'){
  const symbol='projectSharedPowerLifecycle',before=extract(inert,symbol).code;
  if(before!==extract(source,symbol).code)throw Error('INPUT_PUBLIC_READY_PROJECTION_PREIMAGE_CHANGED');
+ const sharedFactPort=[['ipc_emit_shared_power_fact(state,sameFact,superseded,delivery.refusedFactReceivers)','((void)state,true)'],
+  ['ipc_emit_shared_power_fact(state,sameFact&&delivery.mainPostRefused,superseded)','((void)state,true)'],
+  ['ipc_emit_shared_power_fact(state,sameFact&&delivery.mainPostRefused)','((void)state,true)'],
+  ['ipc_emit_shared_power_fact(state,delivery.mainPostRefused)','((void)state,true)']].find(([from])=>before.includes(from));
+ if(before.includes('ipc_emit_shared_power_fact(')&&!sharedFactPort)throw Error('INPUT_PUBLIC_READY_UNKNOWN_FACT_PORT');
  const ports=[
   ['g_gameOverlay.sharedPowerChanged(power);','(void)power;'],
   ['radialOverlaySharedPowerChanged(power)','true'],
   ['(void)cpuUvTrialPowerChanged();','(void)0;'],
   ['focusIsolationSharedPowerChanged(power)','true'],
-  ['sgOfferStartupResume(power);','(void)power;'],
+  ['if(!sgOfferStartupResume(power))readyDeferred=true;','(void)power;'],
   ['[&]{sgNotifyParkedWakeGameRecovery();}','[&]{/* non-Input consumer */}'],
-  ['inputCaptureResumeSensorsForPower();','(void)0;'],
+  ['!inputCaptureResumeSensorsForPower()','false'],
   ['admitted?msiNativeForegroundSharedPowerReady(power):msiNativeForegroundSharedPowerBoundary(power)','true'],
   ['SleepRecoveryAuto::powerReady(power.generation);','(void)power;'],
   ['steamOriginalRecoveryPowerReady(power.generation);','(void)power;'],
@@ -660,13 +665,12 @@ if(selectedCase==='wake-kept-source:ROG:public-ready'){
   ['monitorSharedPowerChanged();','(void)0;'],
   ['fanHostPhysicalWakeCurrent()','false'],
   ['admitted?fanHostScheduleEmergencyResume(power.generation):fanHostPublishPhysicalWake(fanGeneration,true)','FanReadyDelivery::Idle'],
-  ['steamAppearancePublicReady(power.generation);','(void)power;'],
+  ['cssDeferred=!steamAppearancePublicReady(power.generation,&power);','cssDeferred=false;'],
   ['nativeAyaLightingPublicReady(power)','true'],
   ['projectPowerSourceRecovery(window,power)','true'],
   ['deckySidebarRecheckPublicReady(power)','true'],
   ['steamWallpaperForegroundSharedPowerChanged(power)','true'],
-  ...(before.includes('ipc_emit_shared_power_fact(')?
-   [['ipc_emit_shared_power_fact(state,delivery.mainPostRefused)','((void)state,true)']]:
+  ...(sharedFactPort?[sharedFactPort]:
    [['ipc_emit("power.lifecycleChanged",state);','(void)state;']])
  ];
  // Exact local ports only. The projection reads the original authority and

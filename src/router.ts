@@ -53,9 +53,9 @@ const ControllerShortcutEditorStandaloneView = () => import('./views/ControllerS
 export const ROUTES = [
   { path: '/schedule', name: 'schedule', title: '性能调度', icon: 'gauge', component: PerformanceScheduleView },
   { path: '/fan', name: 'fan', title: '风扇控制', icon: 'fan', component: FanView, feature: 'fan' as const },
-  { path: '/button-mapping', name: 'button-mapping', title: '控制器', icon: 'gamepad', component: ButtonMappingView, feature: 'virtual-gamepad' as const },
-  { path: '/touch-mouse', name: 'touch-mouse', title: '触控鼠标', icon: 'mouse-solid', component: TouchMouseView },
+  { path: '/button-mapping', name: 'button-mapping', title: '手柄控制', icon: 'gamepad', component: ButtonMappingView, feature: 'virtual-gamepad' as const },
   { path: '/gyro-motion', name: 'gyro-motion', title: '陀螺仪', icon: 'rotate', component: GyroMotionView, feature: 'gyro-motion' as const },
+  { path: '/touch-mouse', name: 'touch-mouse', title: '触控鼠标', icon: 'mouse-solid', component: TouchMouseView },
   { path: '/steam', name: 'steam', title: 'Steam大屏', icon: 'steam', component: SteamView },
   { path: '/power', name: 'power', title: '开机模式', icon: 'startup', component: PowerView },
   { path: '/sleep', name: 'sleep', title: '睡眠优化', icon: 'sleep', component: SleepGuardView },

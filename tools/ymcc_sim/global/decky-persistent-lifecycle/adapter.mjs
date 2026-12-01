@@ -1,10 +1,14 @@
 import {currentParentRegistration} from './current-parent-global.mjs';
+import fs from 'node:fs';
 import path from 'node:path';
 import {getDeckyUpdateRecoveryAdapters} from '../decky-update-recovery/adapter.mjs';
 import {lifecycleContract} from './contract.mjs';
 export {lifecycleContract};
 export function readDeckyPersistentDeclarationInputs(repoRoot){
  const baseline=getDeckyUpdateRecoveryAdapters(repoRoot)[0];
+ // Both parent paths consume the same official Loader workflow contract.
+ const workflows=fs.readdirSync(path.join(repoRoot,'.github/workflows'),{throwIfNoEntry:false})??[];
+ const workflowInputs=[...workflows.filter(name=>/\.ya?ml$/.test(name)).map(name=>'.github/workflows/'+name),'.github/actions/release-build/action.yml','tools/decky-loader-workflow-check.mjs'];
  const legacy={
   id:'plugins.decky-persistent-lifecycle',domain:'plugins',title:'Decky persistent lifecycle: actual owners, committed Ready health, OFF/exit and bounded recovery',
   kind:'node',path:'tools/ymcc_sim/global/decky-persistent-lifecycle/run.mjs',
@@ -12,7 +16,7 @@ export function readDeckyPersistentDeclarationInputs(repoRoot){
   profiles:['desktop','full'],scope:'behavioral-mock',
   lifecycleContract,
   resultFiles:['decky-persistent-lifecycle/native/binding-cancel-results.json','decky-persistent-lifecycle/result.json','decky-persistent-lifecycle/native/historical-callback-negative-validation.json','decky-persistent-lifecycle/typed-runtime/typed-runtime-result.json','decky-persistent-lifecycle/production-binding-wiring.json','decky-persistent-lifecycle/consumer-result.json','decky-persistent-lifecycle/b/result.json'],
-  evidenceInputs:[...new Set([...baseline.evidenceInputs,
+  evidenceInputs:[...new Set([...baseline.evidenceInputs,...workflowInputs,
    'tools/ymcc_sim/global/capability-lifecycle/index.mjs',
    'tools/ymcc_sim/global/decky-persistent-lifecycle/adapter.mjs','tools/ymcc_sim/global/decky-persistent-lifecycle/contract.mjs','tools/ymcc_sim/global/decky-persistent-lifecycle/run.mjs','tools/ymcc_sim/global/decky-persistent-lifecycle/consumer-selftest.mjs','tools/ymcc_sim/global/decky-persistent-lifecycle/native-fixture.cpp','tools/ymcc_sim/global/decky-persistent-lifecycle/typed-binding-gate.mjs',
    'native/steam_ui_mode_observer.h','native/steam_account_facts.h','native/decky_frontend_state.h',

@@ -57,8 +57,19 @@ function start({repo,callerEvidence,deadlineMs},mode){
  const sourceFiles=[...new Set([...getCssAppearanceInputs(repo),...PACKAGE_FIXTURE_AUTHORITY_SOURCES,
   ...CSS_APPEARANCE_WORKER_SOURCE_INPUTS,'tools/decky_package_maintenance_selftest.ps1'])];
  const sources=sourceFiles.map(relative=>({...pin(plain(path.join(repo,relative))),relative}));
- const tools=new Map();for(const row of [...packageTools.files,...nodeGraph.tools,...cssTools.artifactInputs.map(pin),pin(process.execPath)]){
-  const previous=tools.get(key(row.path));need(!previous||previous.sha256===row.sha256,'CONFLICTING_TOOL_PIN');need(hash(plain(row.path))===row.sha256,'TOOL_CHANGED:'+row.path);tools.set(key(row.path),{path:path.resolve(row.path),sha256:row.sha256});
+ const tools=new Map();
+ for(const row of [...packageTools.files,...nodeGraph.tools,...cssTools.artifactInputs.map(file=>({path:file})),{path:process.execPath}]){
+  const k=key(row.path);
+  const previous=tools.get(k);
+  if(previous){
+   need(row.sha256===undefined||previous.sha256===row.sha256,'CONFLICTING_TOOL_PIN');
+   // Keep the last declaration's path spelling in the worker request.
+   tools.set(k,{path:path.resolve(row.path),sha256:previous.sha256});
+   continue;
+  }
+  const actual=pin(plain(row.path));
+  need(row.sha256===undefined||actual.sha256===row.sha256,'TOOL_CHANGED:'+row.path);
+  tools.set(k,actual);
  }
  const identityScript=path.join(work,'parent-identity.ps1');
  fs.writeFileSync(identityScript,"$ErrorActionPreference='Stop'\n$p=[Diagnostics.Process]::GetProcessById("+process.pid+")\ntry { [ordered]@{pid=$p.Id;birthTicks=$p.StartTime.ToUniversalTime().Ticks.ToString();image=$p.MainModule.FileName}|ConvertTo-Json -Compress } finally {$p.Dispose()}\n");

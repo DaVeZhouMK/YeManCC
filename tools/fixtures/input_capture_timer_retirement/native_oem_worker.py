@@ -37,8 +37,11 @@ static bool nativeCapabilitiesAvailable=true;
 static HANDLE g_inputCaptureThread=nullptr;
 static std::unique_ptr<std::thread> nativeThread;
 static std::atomic<bool> nativeClosedAtTimerRegistration{false};
+static bool nativeTimersUnavailable=false;
 '''
     template=template.replace('@GLOBALS@','@GLOBALS@\n'+declarations,1)
+    # The OEM worker fixture keeps an active owner; idle wake policy is outside this case.
+    template=template.replace('@CALLBACK@','static bool inputCaptureOwnerNeedsWake() noexcept { return true; }\n@CALLBACK@',1)
     ports=r'''
 static thread_local bool g_inputCaptureOwnerDispatchesBus=false;
 static json inputHostLifecycleImplementationEvidence() noexcept{return json::object();}
@@ -47,13 +50,16 @@ static void inputCaptureLoadRealStickTestConfig(){++nativeConfigLoads;g_realStic
 static void msiCrashRecoveryInitialize(){}
 static void inputHostTargetReturnQueueColdStartup(){++nativeReturns;}
 '''
+    idle_wait=re.search(r'^static constexpr \w+ kInputCaptureOwnerIdleWaitMs\s*=\s*\d+;',text,re.M)
+    ret.need(idle_wait is not None,'Current capture owner idle wait declaration')
+    ports+=idle_wait.group(0)+'\n'
     ports+='\n'+ret.function(text,'inputCaptureOwnerFallbackBusTick')['text']+'\n'
     for name in helper_names:
         p=actual[name];ports+='\n#line '+str(p['line'])+' "actual-main.cpp"\n'+p['text']+'\n#line 1 "fixture-generated.cpp"\n'
     template=template.replace(anchor,ports+'\n'+anchor,1)
     template=template.replace('bool virtualTargetEnabled=false,motionEnabled=false,enabled=false;','bool virtualTargetEnabled=false,motionEnabled=false,enabled=false,standaloneTestLane=false;')
     timer=ret.function(template,'timeSetEvent')['text']
-    template=template.replace(timer,timer.replace('    current->flags=flags;','    nativeClosedAtTimerRegistration=g_oemInputCaptureOnly.load()&&!g_inputCaptureReady.load();\n    current->flags=flags;',1),1)
+    template=template.replace(timer,timer.replace('    current->flags=flags;','    nativeClosedAtTimerRegistration=g_oemInputCaptureOnly.load()&&!g_inputCaptureReady.load();\n    if(nativeTimersUnavailable)return 0;\n    current->flags=flags;',1),1)
     init=ret.function(template,'inputCaptureInit')['text']
     # Three cases: normal native startup; optional sensor failure at startup;
     # explicit promotion from native to the pre-existing full initialization.
@@ -88,6 +94,7 @@ static HANDLE CreateThread(LPVOID,std::size_t,DWORD(*entry)(LPVOID),LPVOID argum
     cpp+=r'''
 static json nativeScenario(unsigned kind,bool sensorStartFailure=false){
     Scenario scenario;scenario.tail=false;scenario.fault=kind==1?1:0;current=&scenario;
+    nativeTimersUnavailable=kind==3;
     nativeCapabilitiesAvailable=true;nativeClosedAtTimerRegistration=false;nativeRequestVirtual=kind==1;nativeSensorStartFailure=sensorStartFailure;nativeFullInitCalls=0;nativeConfigLoads=0;nativeReturns=0;nativeLoopCalls=0;
     g_inputCaptureReady=false;g_oemInputCaptureOnly=false;g_oemInputCaptureInitRequested=false;
     g_inputCaptureStop=false;g_exitRequested=false;g_inputReady=true;g_powerLifecycle=PowerLifecycle::Ready;g_realStickTest={};
@@ -101,6 +108,11 @@ static json nativeScenario(unsigned kind,bool sensorStartFailure=false){
     check(nativeFullInitCalls.load()==(kind==1?1u:0u),"native-only startup performs no optional sensor initialization");
     check(nativeConfigLoads==1,"same worker loads native input configuration once");
     check(nativeReturns==1,"prior native return ownership remains queued");
+    if(kind==3){
+        const auto loops=nativeLoopCalls.load();
+        check(scenario.wait([&]{return nativeLoopCalls.load()>loops+1;}),"worker keeps draining without either timer");
+        check(scenario.bus.load()>0&&!scenario.callback.joinable(),"sleep fallback dispatches BUS without a second callback owner");
+    }
     if(kind==2){
         g_powerLifecycle=PowerLifecycle::Suspending;g_realStickTest.virtualTargetEnabled=true;g_oemInputCaptureInitRequested=true;
         const auto at=nativeLoopCalls.load();
@@ -129,7 +141,7 @@ int main(int argc,char**argv){
     if(selection=="optional-failures"){
         cases.push_back(nativeScenario(1,false));cases.push_back(nativeScenario(1,true));
     }else{
-    for(unsigned kind:{0u,1u,2u})cases.push_back(nativeScenario(kind));
+    for(unsigned kind:{0u,1u,2u,3u})cases.push_back(nativeScenario(kind));
     Scenario unavailable;current=&unavailable;nativeCapabilitiesAvailable=false;
     g_captureAdmission.state.store(ymcc::captureLifecycle::AdmissionState::Idle);g_inputCaptureThread=nullptr;g_exitRequested=false;inputCaptureStart();
     check(!g_inputCaptureThread&&!nativeThread,"actual Start with missing assets and no implemented OEM source retains original rejection");
@@ -155,15 +167,15 @@ int main(int argc,char**argv){
     ret.need(built.returncode==0,'Native OEM full-worker compile failed: '+str(output/'BUILD.log'))
     result=ret.helper.execute([exe,case],output,env,output/'RUN.log',30)
     value=json.loads(result.stdout.strip().splitlines()[-1])
-    ret.need(result.returncode==0 and value.get('pass') is True,'Native OEM full-worker assertions failed')
     ret.need(source_path.read_bytes()==raw and all((ret.ROOT/n).read_bytes()==b for n,b in captured.items()),'Worker sources changed')
     dependency=json.loads(deps.read_text(encoding='utf-8-sig'))['Data']
     actualInputs=[{'path':p,'sha256':ret.sha(Path(p).read_bytes())} for p in [dependency['Source'],*dependency['Includes']]]
-    record={'atUtc':dt.datetime.now(dt.timezone.utc).isoformat(),'status':'PASS','result':value,'source':str(source_path),
+    passed=result.returncode==0 and value.get('pass') is True
+    record={'atUtc':dt.datetime.now(dt.timezone.utc).isoformat(),'status':'PASS' if passed else 'FAIL','result':value,'source':str(source_path),
         'sourceSha256':ret.sha(raw),'actualWorkerSha256':parts['inputCaptureThreadProc']['sha256'],
         'actualHelpers':{n:{k:v for k,v in actual[n].items() if k!='text'} for n in actual},'actualCompileInputs':actualInputs,
         'scope':'opt-in original Start/worker/callback fixture plus actual OEM initialization; capability/OS/full shutdown are explicit memory ports',
         'oldFreezeOrDefaultGroupsExecuted':False}
     (output/'RESULT.json').write_text(json.dumps(record,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
-    print(json.dumps({'status':'PASS','checks':value['checks'],'cases':len(value['cases']),'output':str(output)},ensure_ascii=False))
-    return 0
+    print(json.dumps({'status':record['status'],'checks':value['checks'],'cases':len(value['cases']),'output':str(output)},ensure_ascii=False))
+    return 0 if passed else 1

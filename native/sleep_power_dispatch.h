@@ -37,6 +37,7 @@ private:
     Sequence issued_=0,claimed_=0,completed_=0;
     Receipt latest_; // Latest receipt eligible for delivery, independent of diagnostic-only receipts.
     Receipt latestSleepBoundary_; // Original ingress witness; never a second power owner.
+    Receipt latestActualSuspend_; // A later query cannot erase actual suspend ingress.
     Receipt latestResumeBoundary_; // Same ordered ingress, only a scalar pause-work veto witness.
     Receipt unclaimedSuspend_; // Actual suspend delivery debt, independent of the post result and diagnostic history.
     Receipt unclaimedResume_;  // Wake after the latest pending suspend, or without one.
@@ -116,6 +117,7 @@ private:
             latestSleepBoundary_=latest_;
             observedSleepBoundary_.store(latest_.sequence,std::memory_order_release);
         }
+        if(type==PBT_APMSUSPEND)latestActualSuspend_=latest_;
         if(resumeRank(type)){
             latestResumeBoundary_=latest_;
             retainResume(unclaimedResume_,latest_);
@@ -176,16 +178,20 @@ public:
         projectionWake_=false;
         return pending;
     }
-    // One fallback per committed sleep scope. Input can owe new work after
-    // another suspend within the same generation.
+    // One initial fallback per committed scope. Only the owner's bounded
+    // UNKNOWN retry may reuse a slot after the previous delivery was taken.
     // WM_POWER_RESUME_COMMIT reserves 0 for normal and 1 for degraded delivery.
     static constexpr WPARAM committedWindowTag=2;
-    template<class Forward> void scheduleCommittedWake(Sequence generation,Sequence suspendSerial,Forward&& forward) {
+    template<class Forward> void scheduleCommittedWake(Sequence generation,Sequence suspendSerial,Forward&& forward,
+                                                       bool retryUnknown=false) {
         std::lock_guard lock(mutex_);
+        const bool sameScope=generation==lastCommittedWakeGeneration_&&suspendSerial==lastCommittedWakeSuspendSerial_;
         if(!generation||generation<lastCommittedWakeGeneration_||
-           (generation==lastCommittedWakeGeneration_&&suspendSerial<=lastCommittedWakeSuspendSerial_))return;
+           (generation==lastCommittedWakeGeneration_&&suspendSerial<lastCommittedWakeSuspendSerial_)||
+           (sameScope&&(!retryUnknown||committedWake_||committedWindowWake_)))return;
         lastCommittedWakeGeneration_=generation;
         lastCommittedWakeSuspendSerial_=suspendSerial;
+        committedWake_=false;
         committedWindowWake_=false;
         if(receiptWake_&&SetEvent(receiptWake_)){committedWake_=true;return;}
         if(suspendSerial<=(~WPARAM{0})-committedWindowTag)
@@ -197,11 +203,13 @@ public:
         committedWindowWake_=false;
         return true;
     }
-    bool takeCommittedWake() {
+    bool takeCommittedWake(Sequence& generation,Sequence& suspendSerial) {
         std::lock_guard lock(mutex_);
-        const bool pending=committedWake_;
+        if(!committedWake_)return false;
         committedWake_=false;
-        return pending;
+        generation=lastCommittedWakeGeneration_;
+        suspendSerial=lastCommittedWakeSuspendSerial_;
+        return true;
     }
     static bool transition(ULONG type) noexcept {
         switch(type){
@@ -285,6 +293,10 @@ public:
     Receipt latestSleepBoundary() const {
         std::lock_guard lock(mutex_);
         return latestSleepBoundary_;
+    }
+    Receipt latestActualSuspend() const {
+        std::lock_guard lock(mutex_);
+        return latestActualSuspend_;
     }
     Receipt latestResumeBoundary() const {
         std::lock_guard lock(mutex_);

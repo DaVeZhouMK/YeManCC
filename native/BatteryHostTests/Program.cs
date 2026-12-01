@@ -335,6 +335,20 @@ internal static class Program
                 Check(rig.Device.Writes==writes+2,"late Ready duplicated already reconciled cycle");
             }
 
+            // Both publications can be missed. The existing maintenance read
+            // must still reconcile a complete cycle in the same generation.
+            writes=rig.Device.Writes;
+            var retainedGeneration=current.Generation;
+            current.Phase=1;current.Flags=1;current.SuspendSerial++;current.PublicationRevision++;
+            current.Phase=0;current.Flags=3;current.ObservedNotificationSequence++;current.PublicationRevision++;
+            Check(pending.Count==0&&rig.Device.Writes==writes,"unpublished cycle ran work before readback");
+            tick!();
+            Check(current.Generation==retainedGeneration&&rig.Device.Raw==0x55&&rig.Device.Writes==writes+2,
+                "maintenance readback missed a complete same-generation sleep cycle or replayed policy");
+            tick!();runtime.NotifySystemPower();Drain();
+            Check(rig.Device.Writes==writes+2&&pending.Count==0&&runtime.SystemPowerWorkOutstanding==0,
+                "late notification replayed the cycle already reconciled by maintenance");
+
             // A zero return must deny admission even if the callback leaves Ready bytes in the buffer.
             coherent=false;current.PublicationRevision++;runtime.NotifySystemPower();Drain();
             Check(rig.Device.Raw==0xaa,"zero Reader return was interpreted as success");

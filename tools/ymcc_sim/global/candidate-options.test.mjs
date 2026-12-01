@@ -6,9 +6,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { configureCandidateAdapters } from './candidate-options.mjs';
-import { parseArgs } from './cli.mjs';
+import { applyJointTriageVerdict, frozenJointEvidencePlan, parseArgs, planAdapter, runFrozenJointAdapters, writeReport } from './cli.mjs';
+import { auditLifecycleAcceptance } from './capability-lifecycle/index.mjs';
+import { lifecycleContract as deckyContract } from './decky-persistent-lifecycle/contract.mjs';
 import { getExtraAdapters } from './extra-adapters.mjs';
-import { runProcess, executeAdapter, validateAdapters, MAX_ARTIFACT_INPUTS } from './runner.mjs';
+import { runProcess, executeAdapter, validateAdapters, verdictFor, MAX_ARTIFACT_INPUTS } from './runner.mjs';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const coreWorkspace = path.resolve(repo, '../../../Testing/YMCC/Workspace');
 const tempParent = fs.existsSync(coreWorkspace) ? coreWorkspace : os.tmpdir();
@@ -24,9 +26,115 @@ process.on('exit', () => {
   fs.rmSync(actual, {recursive:true,force:true});
 });
 const pin = 'a'.repeat(64);
+test('single-case regression cannot suppress inventory for full acceptance or wider selections',()=>{
+ const exact=['--mode','run','--test','fan.parent-exit-contract'];
+ assert.equal(parseArgs(exact).singleCase,undefined);
+ assert.equal(parseArgs([...exact,'--single-case']).singleCase,true);
+ for(const suffix of [['--require-all'],['--profile','full'],['--profile','sleep'],['--test','network.http-deadline'],['--capability','fan'],['--domain','fan'],['--receipt','prior.json']]){
+  assert.throws(()=>parseArgs([...exact,'--single-case',...suffix]),/SINGLE_CASE_REQUIRES_EXACT_DESKTOP_RUN/);
+ }
+ assert.throws(()=>parseArgs(['--mode','run','--single-case']),/SINGLE_CASE_REQUIRES_EXACT_DESKTOP_RUN/);
+ assert.throws(()=>parseArgs(['--mode','plan','--test','fan.parent-exit-contract','--single-case']),/SINGLE_CASE_REQUIRES_EXACT_DESKTOP_RUN/);
+ assert.throws(()=>parseArgs([...exact,'--single-case','--single-case']),/DUPLICATE_ARGUMENT:single-case/);
+});
 const options = { payloadRoot:'D:/candidate fan', lightingPayloadRoot:'D:/candidate light', expectedHelperSha256:pin,
   runtimeRoot:'D:/candidate runtime', sharedRuntimeRoot:'D:/candidate shared', hcProfile:'D:/profile.json', hcVersion:'future-candidate' };
 const byId = rows => Object.fromEntries(rows.map(row => [row.id,row]));
+test('frozen joint keeps both Decky registrations in one local evidence root', () => {
+ const core=path.dirname(coreWorkspace),localCore=path.join(coreWorkspace,'local-frozen-core');
+ const runDir=path.join(core,'Evidence','fixture','run'),controller={id:'controller.coordinator-lifecycle'};
+ const parent={id:'plugins.decky-persistent-lifecycle'},owned={id:'plugins.decky-owned-runtime-lifecycle'};
+ assert.deepEqual(frozenJointEvidencePlan({selected:[controller,parent,owned],runDir,localCore}),
+  {main:runDir,decky:path.join(localCore,'Evidence','run')});
+ assert.deepEqual(frozenJointEvidencePlan({selected:[controller],runDir,localCore}),{main:runDir});
+ for(const row of [parent,owned])assert.throws(()=>frozenJointEvidencePlan({selected:[controller,row],runDir,localCore}),/REQUIRES_DECKY_PAIR/);
+ assert.throws(()=>frozenJointEvidencePlan({selected:[controller,parent,owned],runDir,localCore:core}),/REQUIRES_LOCAL_CORE/);
+ assert.throws(()=>frozenJointEvidencePlan({selected:[controller,parent,owned],runDir:path.join(localCore,'Evidence','run'),localCore}),/REQUIRES_CORE_EVIDENCE/);
+});
+test('frozen joint triage requires explicit Decky pair and rejects full acceptance', () => {
+ const selection='controller.coordinator-lifecycle,plugins.decky-persistent-lifecycle,plugins.decky-owned-runtime-lifecycle';
+ const args=['--frozen-controller-joint','--mode','run','--out-dir',temp,'--test',selection];
+ assert.equal(parseArgs(args).jointTriage,undefined);
+ assert.equal(parseArgs([...args,'--joint-triage']).jointTriage,true);
+ assert.throws(()=>parseArgs([...args,'--require-all','--joint-triage']),/JOINT_TRIAGE_REQUIRES/);
+ assert.throws(()=>parseArgs(['--joint-triage']),/JOINT_TRIAGE_REQUIRES/);
+ assert.throws(()=>parseArgs([...args.slice(0,-1),'controller.coordinator-lifecycle','--joint-triage']),/JOINT_TRIAGE_REQUIRES/);
+});
+test('frozen joint triage preserves dispatch, lifecycle reporting and non-acceptance', async () => {
+ const controller={id:'controller.coordinator-lifecycle'},monitor={id:'lifecycle.monitor-notice-real-webview'};
+ const decky=[{id:'plugins.decky-persistent-lifecycle',lifecycleContract:deckyContract},
+  {id:'plugins.decky-owned-runtime-lifecycle',lifecycleComponent:{
+   featureId:'plugins.decky',parentAdapterId:'plugins.decky-persistent-lifecycle',role:'fixture-owned-component',
+   persistence:'persistent',rationale:'Models skipped component dispatch without probing host tools.',
+   sourceInputs:['native/decky_sidebar_runtime.h'],resources:['workers'],evidenceFile:'result.json',fullPersistentAcceptance:false,
+  }}];
+ const all=[controller,monitor,...decky];
+ for(const [tag,jointTriage,status,skip,exitCode] of [['default',false,'FAIL',false,2],['default-pass',false,'PASS',false,0],['fail',true,'FAIL',true,2],
+  ['timeout',true,'TIMEOUT',true,2],['pass',true,'PASS',false,10],['blocked',true,'BLOCKED',false,10]]){
+  const deckyDir=path.join(temp,'decky-'+tag), calls=[];
+  const actual=await runFrozenJointAdapters(all,{jointTriage,onProgress:()=>{}},{controller},{decky:deckyDir},{
+   execute:async row=>{calls.push(row.id);return {id:row.id,status:'PASS'};},
+   run:async rows=>{calls.push(...rows.map(r=>r.id));return rows.map(r=>({id:r.id,status:r===monitor?status:'PASS'}));},
+  });
+  assert.deepEqual(actual.map(r=>r.id),all.map(r=>r.id));
+  assert.deepEqual(calls,(skip?all.slice(0,2):all).map(r=>r.id));
+  assert.equal(fs.existsSync(deckyDir),!skip);
+  const verdict=applyJointTriageVerdict(verdictFor({results:actual,selectedCount:all.length}),jointTriage);
+  assert.equal(verdict.exitCode,exitCode);
+  if(tag==='pass')assert.equal(verdict.status,'JOINT_TRIAGE_ONLY_NOT_ACCEPTANCE');
+  if(skip){
+   const skipped=actual.slice(2);
+   assert(skipped.every(r=>r.status==='NOT_RUN'&&r.executedThisRun===false&&r.actualPassedThisRun===false&&r.stoppedAfter.id===monitor.id&&r.stoppedAfter.status===status));
+   assert.equal(verdictFor({results:skipped,selectedCount:skipped.length}).exitCode,10);
+   const lifecycleAcceptance=auditLifecycleAcceptance({repoRoot:repo,adapters:decky,results:skipped});
+   assert.equal(lifecycleAcceptance.softwareAcceptance,false);
+   assert.equal(lifecycleAcceptance.summary.passed,0);
+   assert(lifecycleAcceptance.features.some(row=>row.diagnostics.some(d=>d.code==='LIFECYCLE_RUNTIME_NOT_RUN')));
+   assert(lifecycleAcceptance.components.some(row=>row.componentExecutionStatus==='NOT_RUN'&&row.diagnostics.some(d=>d.code==='LIFECYCLE_COMPONENT_NOT_RUN')));
+   const reportDir=fs.mkdirSync(path.join(temp,'report-'+tag),{recursive:true});
+   writeReport({runId:tag,mode:'run',profile:'desktop',results:actual,verdict,lifecycleAcceptance},reportDir);
+   const report=fs.readFileSync(path.join(reportDir,'report.md'),'utf8');
+   assert.match(report,/记录 4 项，1 项本轮通过，2 项未运行/);
+   assert(report.includes(`${monitor.id} (${status})`));
+  }
+ }
+});
+test('global plan reports invalid core before loading adapters', () => {
+ const output=path.join(temp,'invalid-core-plan');
+ const picked='sleep.exit-inflight-consumer';
+ const child=spawnSync(process.execPath,[path.join(repo,'tools/ymcc_sim/global/cli.mjs'),
+  '--mode','plan','--test',picked,'--out-dir',output],{
+  cwd:repo,env:{...process.env,YMCC_SIM_CORE_ROOT:repo},encoding:'utf8',windowsHide:true,timeout:8000});
+ assert.equal(child.status,10,child.stderr);
+ const [run]=fs.readdirSync(output);
+ assert.deepEqual(fs.readdirSync(path.join(output,run)),['environment-blocked.json']);
+ assert.deepEqual(JSON.parse(fs.readFileSync(path.join(output,run,'environment-blocked.json'),'utf8')),{
+  schemaVersion:1,status:'BLOCKED',reason:'SIMULATION_CORE_INVALID',detail:'SIMULATION_CORE_SCOPE_INVALID',
+  noTestsExecuted:true,requestedTests:[picked],fullProductAcceptance:false});
+});
+test('Decky parent plan reports both declared payloads without changing execution admission', () => {
+ const root=path.join(temp,'decky-payload-plan');
+ const inputs=['PowerControl/decky/LICENSE.decky-loader','PowerControl/decky/PluginLoader_noconsole.exe'];
+ fs.mkdirSync(path.dirname(path.join(root,inputs[0])),{recursive:true});
+ const item={id:'plugins.decky-persistent-lifecycle',kind:'node',scope:'behavioral-mock',args:[],evidenceInputs:inputs};
+ const plan=()=>planAdapter(item,{mode:'plan'},root);
+ const ready={...item,runnableHere:true};
+ assert.deepEqual(plan(),{...item,blockedReason:'REQUIRED_INPUT_MISSING',missingRequiredInputs:inputs,runnableHere:false});
+ fs.writeFileSync(path.join(root,inputs[0]),'inert plan input');
+ fs.mkdirSync(path.join(root,inputs[1]));
+ assert.deepEqual(plan().missingRequiredInputs,[inputs[1]]);
+ assert.deepEqual(planAdapter(item,{mode:'run'},root),ready);
+ assert.deepEqual(planAdapter(item,{mode:'inventory'},root),ready);
+ const refused={...item,blockedReason:'EXISTING_REFUSAL'};
+ assert.deepEqual(planAdapter(refused,{mode:'plan'},root),{...refused,runnableHere:false});
+ const undeclared={...item,evidenceInputs:[]};
+ assert.deepEqual(planAdapter(undeclared,{mode:'plan'},root),{...undeclared,runnableHere:true});
+ const owned={...item,id:'plugins.decky-owned-runtime-lifecycle'};
+ assert.deepEqual(planAdapter(owned,{mode:'plan'},root),{...owned,runnableHere:true});
+ fs.rmdirSync(path.join(root,inputs[1]));
+ fs.writeFileSync(path.join(root,inputs[1]),'inert plan input');
+ assert.deepEqual(plan(),ready);
+});
 test('source-only regressions retain their original arguments and do not mutate registrations', () => {
   const registered=getExtraAdapters(), before=structuredClone(registered);
   const configured=byId(configureCandidateAdapters(registered));

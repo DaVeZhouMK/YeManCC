@@ -392,7 +392,18 @@ Assert ($script:logs[-1] -like '*"noKnownImagesObserved":true*' -and $script:log
 
 Assert ($body -notmatch 'taskkill\.exe|/IM\s+Xbox|Stop-Process|Disable-ScheduledTask|SetGamingFullScreenExperience\(') 'cleanup has no image-wide taskkill, service/task disabling or FSE mode write'
 
-Assert ($body.Contains("'C:\SOFT\YeMan\PowerControl\yeman-settings.json'")) 'warmup reads the production settings authority rather than the exported log copy'
+$previousStartupSource=$env:YEMAN_STARTUP_SOURCE
+try {
+    foreach($relative in 'Install One\PowerControl','Moved-Install\PowerControl'){
+        $authority=Join-Path ([IO.Path]::GetFullPath($Evidence)) $relative
+        $env:YEMAN_STARTUP_SOURCE=Join-Path $authority 'YeManSteam.bat'
+        Assert ((Get-BootSettingsPath) -ceq (Join-Path $authority 'yeman-settings.json')) 'warmup resolves settings next to the selected startup source, not a fixed install or exported log copy'
+    }
+    $env:YEMAN_STARTUP_SOURCE=$null
+    $missingSource=$null
+    try { Get-BootSettingsPath | Out-Null } catch { $missingSource=$_.Exception.Message }
+    Assert ($missingSource -ceq 'startup-source-unavailable') 'missing startup source refuses without any fallback settings path'
+} finally { $env:YEMAN_STARTUP_SOURCE=$previousStartupSource }
 
 [ordered]@{status='PASS';checks=$script:checks;consumer='actual bounded Xbox cleanup, lineage, input warmup/readiness and checkpoint consumers';sourceSha256=(Get-FileHash -LiteralPath $Candidate -Algorithm SHA256).Hash.ToLowerInvariant();realApplicationsStartedStopped=$false;realForegroundChanged=$false;fieldAcceptance=$false}|ConvertTo-Json|Tee-Object -FilePath (Join-Path $Evidence 'cleanup-result.json')
 

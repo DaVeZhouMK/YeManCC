@@ -417,7 +417,10 @@ async function mainUncertainOwnership(){
   const holdDispatch=()=>{let reject!:(error:Error)=>void;heldDispatch=new Promise<void>((_resolve,fail)=>{reject=fail;});return reject;};
   const holdDetection=()=>{let release!:()=>void;heldDetection=new Promise<void>(resolve=>{release=resolve;});return release;};
   const detectGame=async()=>{const hold=heldDetection;heldDetection=undefined;if(hold)await hold;return selected?structuredClone(selected):null;};
-  const api=load('src/bridge/api.ts',{'./steamInstallationFacts':load('src/bridge/steamInstallationFacts.ts'),'./bootModeGlobalPreferences':{captureBootPreferenceWrite:()=>{throw Error('unused boot preference write forbidden');}},'./ipc':{invoke:async(command:string,args:any,options?:{signal?:AbortSignal})=>{
+  const api=load('src/bridge/api.ts',{
+   '../bug-report/client':{captureBug:()=>{throw Error('unexpected diagnostic capture');}},
+   '../bug-report/availability':{BUG_REPORTING_AVAILABLE:false},
+   './steamInstallationFacts':load('src/bridge/steamInstallationFacts.ts'),'./bootModeGlobalPreferences':{captureBootPreferenceWrite:()=>{throw Error('unused boot preference write forbidden');}},'./ipc':{invoke:async(command:string,args:any,options?:{signal?:AbortSignal})=>{
    if(heldRead?.command===command){
     const {reply}=heldRead;heldRead=undefined;++readEntrances;
     await new Promise<void>((resolve,reject)=>{
@@ -483,7 +486,7 @@ async function mainUncertainOwnership(){
   const selected=process.argv.find(a=>a.startsWith('--sleep-mode='))?.slice('--sleep-mode='.length),all=['pending-ready','unknown-ready','late-old-ready','missed-ready','duplicate-ready','manual-power-boundary','mirror-power-boundary'];
   const confirmed=['confirmed-session-interrupted-inventory','confirmed-session-reselected','confirmed-session-same-generation','confirmed-session-missing-receipt'];
   const continuation=['same-generation-after-zero-dispatch','same-generation-before-zero-dispatch','same-generation-missing-receipt','same-generation-inventory-unknown','same-generation-inventory-rejected','same-generation-inventory-absent','coalesced-ready-retained-lease','coalesced-ready-zero-dispatch','coalesced-ready-missing-receipt','coalesced-ready-inventory-unconfirmed',...confirmed];
-  const retiredReads=['held-inventory-releases-before-reply','held-power-releases-before-reply','dispatched-cleanup-retains-receipt','target-change-retained-read','target-change-waits-ready'];
+  const retiredReads=['held-inventory-releases-before-reply','held-power-releases-before-reply','same-scope-readmission','dispatched-cleanup-retains-receipt','target-change-retained-read','target-change-waits-ready'];
   const directReads=['direct-power-ready-successor','direct-power-fence-recovery'];
   const manualReads=['manual-direct-fence','manual-delayed-ready'];
   nodeAssert(!selected||all.includes(selected)||continuation.includes(selected)||retiredReads.includes(selected)||directReads.includes(selected)||manualReads.includes(selected),'Unknown exact sleep cleanup boundary');
@@ -556,7 +559,11 @@ async function mainUncertainOwnership(){
     results.push(mode);continue;
    }
    if(retiredReads.includes(mode)){
-    const f=create();await pending(f);await flush();
+    const f=create();let offEarlier=()=>{};
+    if(mode==='same-scope-readmission')offEarlier=f.shared.onSharedPowerLifecycle((state:any)=>{
+     if(state.notificationPending)f.deliverPower({...state,notificationPending:false,publicationRevision:state.publicationRevision+1});
+    });
+    await pending(f);await flush();
     const dispatched=mode==='dispatched-cleanup-retains-receipt';
     const fail=dispatched?f.holdDispatch():undefined;
     const release=dispatched?undefined:f.holdRead(mode==='held-power-releases-before-reply'?'power.lifecycle':'proc.identities');
@@ -569,7 +576,12 @@ async function mainUncertainOwnership(){
      // Presentation-only publication has no revocation authority.
      f.deliverPower({...first,publicationRevision:first.publicationRevision+1});await flush();
      nodeAssert.equal(f.readAborts,0);
-     const next=f.emitCoalescedReady();await flush();
+     const next=mode==='same-scope-readmission'?first:f.emitCoalescedReady();
+     if(mode==='same-scope-readmission'){
+      f.deliverPower({...first,notificationPending:true,publicationRevision:first.publicationRevision+2});
+      offEarlier();
+     }
+     await flush();
      const calls=f.scripts.filter(s=>s.kind==='cleanup');
      nodeAssert.equal(calls.length,1,'the current cleanup must reach its original owner before the old read replies');
      nodeAssert.equal(calls[0].suspendSerial,dispatched?first.suspendSerial:next.suspendSerial);
@@ -584,7 +596,7 @@ async function mainUncertainOwnership(){
      nodeAssert.equal(f.shared.getSharedPowerLifecycleDiagnostics().subscriberCount,0);
      nodeAssert.equal(f.powerEvents.size,0);nodeAssert.equal(f.powerTimers.size,0);
      results.push(mode);continue;
-    }finally{release?.();fail?.(Error('inert fixture finished'));await flush();}
+    }finally{offEarlier();release?.();fail?.(Error('inert fixture finished'));await flush();}
    }
    if(mode==='mirror-power-boundary'){
     const f=create();f.setUncertain(false);

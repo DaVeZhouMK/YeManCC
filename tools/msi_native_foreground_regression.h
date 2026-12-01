@@ -1276,6 +1276,40 @@ static std::pair<unsigned,unsigned> msiNativeForegroundRegression(bool mutationP
             g_msiNativeForegroundTestIo.readerExemption=originalReader;
             g_machineIdentity.deviceClass=originalDeviceClass;
         }
+        for(bool rog:{false,true}){
+            configureFamily(rog);
+            const auto originalDeviceClass=g_machineIdentity.deviceClass;
+            const auto previousMask=g_externalPrioritySourceMask.exchange(2);
+            const bool previousPolicy=g_externalPriorityPolicyEnabled.exchange(false);
+            g_machineIdentity.deviceClass=rog?"HandheldCompanion.Devices.XboxROGAllyX":"HandheldCompanion.Devices.GPDWin5";
+            hidden={L"HID\\FOREIGN-NATIVE-OFF"};
+            enter();
+            check(rog?"ROG external priority OFF preserves ordinary native isolation with a leftover external slot":
+                "Win5 external priority OFF preserves ordinary native isolation with a leftover external slot",
+                msiNativeForegroundExternalPriorityReturnPending() && hidHideContainsPath(hidden,familyHid));
+            g_externalPriorityPolicyEnabled=true;
+            msiNativeForegroundUiEvent(true);
+            msiNativeForegroundHandleWork();
+            check(rog?"ROG verified external priority returns original native hide before takeover":
+                "Win5 verified external priority returns original native hide before takeover",
+                !msiNativeForegroundExternalPriorityReturnPending() && hidden==std::vector<std::wstring>{L"HID\\FOREIGN-NATIVE-OFF"});
+            const auto beforeWrites=writes.size();
+            msiNativeForegroundUiEvent(true);
+            msiNativeForegroundHandleWork();
+            check(rog?"ROG summon cannot hide another root while external priority holds selection":
+                "Win5 summon cannot hide another root while external priority holds selection",
+                !g_msiNativeForegroundLease.active && writes.size()==beforeWrites);
+            g_externalPriorityPolicyEnabled=false;
+            msiNativeForegroundUiEvent(true);
+            msiNativeForegroundHandleWork();
+            check(rog?"ROG disabling external priority restores ordinary native isolation":
+                "Win5 disabling external priority restores ordinary native isolation",
+                g_msiNativeForegroundLease.active && hidHideContainsPath(hidden,familyHid));
+            leave();
+            g_externalPrioritySourceMask=previousMask;
+            g_externalPriorityPolicyEnabled=previousPolicy;
+            g_machineIdentity.deviceClass=originalDeviceClass;
+        }
         for(unsigned boundary=0;boundary<7;++boundary){
             configureFamily(false);const auto now=inputHostStartProtectionNow();
             const auto ticket=g_virtualStartProtection.admit("disabled",now).requestId;

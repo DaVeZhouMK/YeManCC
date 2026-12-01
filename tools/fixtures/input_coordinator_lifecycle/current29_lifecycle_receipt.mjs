@@ -51,9 +51,13 @@ function originalSwitchBody(n, source, layout, compiled) {
   return inverse;
 }
 
-export function bindCurrent29LifecycleCandidate({n, source}) {
-  assert(n.role === 'positive' && n.mutation === null && n.status === 'NATIVE29_COMPILED_NOT_RUNTIME_ACCEPTED' &&
-    n.managedInputContract === 'current105-terminal29-shared-input-power-v1' && n.batchAfter?.status === 'AUTHORITY_STABLE',
+export function bindCurrent29LifecycleCandidate({n, source, batchAuthority, frozenBatch = false}) {
+  const authority = batchAuthority ?? n.batchAfter;
+  const staged = batchAuthority !== undefined;
+  assert(n.role === 'positive' && n.mutation === null &&
+    (staged ? n.status === 'TERMINAL29_NATIVE_ROLE_STAGED' && n.batchAfter === undefined : n.status === 'NATIVE29_COMPILED_NOT_RUNTIME_ACCEPTED' && !frozenBatch) &&
+    n.managedInputContract === 'current105-terminal29-shared-input-power-v1' &&
+    authority?.status === (frozenBatch ? 'CURRENT_SOURCE_DRIFT_AFTER_COMPILE' : 'AUTHORITY_STABLE'),
     'CURRENT29_POSITIVE_COMPILATION_REQUIRED');
   assert.deepEqual(source, JSON.parse(readPin(n.native.sourceManifest, n.native.sourceManifest.sha256)), 'CURRENT29_SOURCE_MANIFEST');
   const ledger = JSON.parse(readPin(n.compilerLedger, n.compilerLedger.sha256));
@@ -66,6 +70,9 @@ export function bindCurrent29LifecycleCandidate({n, source}) {
   const layout = JSON.parse(readPin(preparation.layout, preparation.layout.sha256));
   assert.equal(layout.managedInputContract, contractId);
   assert.equal(key(layout.sourceRoot), key(n.sourceRoot));
+  if (staged) assert(authority.source?.snapshotIntegrityVerified === true && authority.fullSourceVerificationCalls === 2 &&
+    authority.source.isCurrent === !frozenBatch && authority.source.manifestSha256 === layout.manifestSha256 &&
+    key(authority.source.snapshotRoot) === key(layout.sourceRoot), 'CURRENT29_STAGED_CAPTURE_REQUIRED');
   assert.equal(key(source.records.find(row => row.path === 'native/main.cpp').original), key(path.join(layout.sourceRoot, 'native/main.cpp')));
   const candidateMain = layout.productMainSha256;
   const profile = terminal29CompileSourceProfile(layout.sourceRoot);

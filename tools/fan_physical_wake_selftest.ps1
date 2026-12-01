@@ -113,8 +113,16 @@ if($native.Contains('static ymcc::fan_wake::Observation::OffRequest fanStartupOf
     $publish+="`nstatic ::std::atomic<unsigned long long> g_webviewGeneration{1};`nstatic ULONGLONG $documentInput=1;`n"+$offRequest
 }
 $publish+="`n"+(Get-ProductionFunction 'static bool fanStartupWakeCurrent(')+"`n"+(Get-ProductionFunction 'static json fanClaimStartupWake(')
+$fanPublicationPrefix=''
+if($sharedSnapshot.Contains('ipc_emit_shared_power_fact(')){
+    $fanPublicationPrefix='static bool fanWakeDeliveryIntent(unsigned long long,std::uint64_t&) noexcept;'+"`n"+
+        (Get-ProductionFunction 'static bool ipc_emit_shared_power_fact(')+"`n"
+}
+$fanRevocation=if($sharedSnapshot.Contains('sharedPowerFanRecoveryRevoked(')){
+    (Get-ProductionFunction 'static bool sharedPowerFanRecoveryRevoked(const ymcc::sleeppower::SharedPowerV1& latest, const json& state) {')+"`n"
+}else{''}
 $sharedSnapshot='static bool fanStartupWakeCurrent(const ymcc::sleeppower::SharedPowerV1&,unsigned long long,ULONGLONG);'+"`n"+
-    (Get-ProductionFunction 'static unsigned long long fanPublishedWakeGeneration(')+"`n"+$sharedSnapshot
+    (Get-ProductionFunction 'static unsigned long long fanPublishedWakeGeneration(')+"`n"+$fanRevocation+$fanPublicationPrefix+$sharedSnapshot
 $s0Case=[regex]::Match($native,'(?ms)^    case WM_SG_S0_WAKE: \{(?<before>.*?)        const auto applySharedWakePolicy=\[&\]\(\) -> LRESULT \{.*?^        \};\r?\n(?<after>.*?)^    \}\r?$')
 if(!$s0Case.Success){throw 'production coordinator S0 dispatch wrapper missing'}
 $publish+="`nstatic LRESULT fanSharedS0(WPARAM w, LPARAM l) {"+$s0Case.Groups['before'].Value+"const auto applySharedWakePolicy=[&]() -> LRESULT {fanStartupEligible=fixtureAcceptUserS0&&w==1;return fixtureSharedS0Policy(w,l);};`n"+$s0Case.Groups['after'].Value+"}`n"
@@ -122,7 +130,10 @@ $readyDispatch=[regex]::Match($native,'(?ms)^    case WM_POWER_RESUME_READY: \{(
 $publicFan=[regex]::Match($native,'(?ms)^    constexpr unsigned fanBit=512;(?<body>.*?)^    // A cancelled suspend can publish admitted Ready')
 $cancelTail=[regex]::Match($native,'(?ms)^    deliverReady\("input-host-rearm", \[&\]\{inputHostRequestPowerRearm\(nativeGeneration, "sleep-intent-canceled"\);\}\);\r?\n(?<body>.*?)^\}\r?\n\r?\n// Idle owns no periodic wakeup')
 if(!$readyDispatch.Success -or !$publicFan.Success -or !$cancelTail.Success){throw 'production public Ready dispatch, Fan projection or cancellation tail missing'}
-$publicReadyCode="`nstatic LRESULT fanSharedReadyDispatch(WPARAM w, LPARAM l) {"+$readyDispatch.Groups['body'].Value+"}`n"
+$publicReadyCode=''
+$f5Hint='static void ipc_emit_power_resume_ready('
+if($native.Contains($f5Hint)){$publicReadyCode=(Get-ProductionFunction $f5Hint)+"`n"}
+$publicReadyCode+="`nstatic LRESULT fanSharedReadyDispatch(WPARAM w, LPARAM l) {"+$readyDispatch.Groups['body'].Value+"}`n"
 $publicReadyCode+="`nstatic void fanCancelReadyTail(unsigned long long nativeGeneration) {`n"+@'
     const auto abortCurrent=[&]{return nativeGeneration==currentPowerGeneration() && !sharedPowerPending && !g_exitRequested.load();};
     const auto deliverReady=[](const char*,auto&& consume){consume();};

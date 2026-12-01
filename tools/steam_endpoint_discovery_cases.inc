@@ -10,7 +10,7 @@ using ymcc::deckymirror::bootstrapDiscoveryRejected;
 using ymcc::deckymirror::bootstrapTransportFailure;
 using ymcc::deckymirror::bootstrapSafeReason;
 using Stage=ymcc::steamfailure::SourceStage;
-struct Reply { DWORD code=0;Stage stage=Stage::Discovery;unsigned status=200;bool untyped=false; };
+struct Reply { DWORD code=0;Stage stage=Stage::Discovery;unsigned status=200;bool untyped=false;bool noTarget=false; };
 inline std::vector<Reply> replies;
 inline unsigned fetches=0,opens=0,closes=0,checks=0,upgrades=0,upgradeStatus=101;
 inline bool allowed=true,cancelled=false,failFirst=false,cancelAfterFetch=false,invalid=false;
@@ -52,6 +52,7 @@ struct AsyncRequest {
     unsigned status()const{return upgrading?upgradeStatus:ordinal&&ordinal<=replies.size()?replies[ordinal-1].status:200;}
     std::string httpBody(unsigned)const{
         if(cancelAfterFetch)cancelled=true;
+        if(ordinal&&ordinal<=replies.size()&&replies[ordinal-1].noTarget)return "[]";
         const bool ipv6=reinterpret_cast<std::uintptr_t>(value)==2;
         auto tab=Json{{"type","page"},{"title","SharedJSContext"},{"url","https://steamloopback.host/index.html"},
             {"webSocketDebuggerUrl",std::string("ws://")+(ipv6?"[::1]":"127.0.0.1")+":8080/devtools/page/ABC-123"}};
@@ -205,6 +206,27 @@ static int bootstrapFailureDiagnosticsFixture(bool beforeOnly=false){
         const auto result=port::failureResult([&]{port::bootstrapDiagnostic(aliases,false,discoveryFailure);},discoveryFailure);
         reasonIs(result,"mirror-bootstrap-context-unavailable");
         need(factIs(result,"winhttp","receive",ERROR_WINHTTP_CONNECTION_ERROR),"all failed aliases retain the last actual AsyncFailure code and stage");return result;
+    });
+    test("bootstrap-successful-target-list-with-no-matching-page",2,5,0,[&]{
+        const port::Reply empty{0,Stage::Discovery,200,false,true};
+        port::replies={empty,empty};Json discoveryFailure;
+        const auto result=port::failureResult([&]{port::bootstrapDiagnostic(aliases,false,discoveryFailure);},discoveryFailure);
+        reasonIs(result,"mirror-bootstrap-context-unavailable");
+        const auto expected=sf::normalize({{"schema",1},{"sourceStage","discovery"},{"signatures",Json::array({"context-missing"})}});
+        need(result.contains("steamFailure")&&result["steamFailure"]==expected,"successful target list without SharedJSContext must report context-missing");return result;
+    });
+    test("bootstrap-no-admitted-listener-is-not-a-missing-page",0,1,0,[&]{
+        port::allowed=false;Json discoveryFailure;
+        const auto result=port::failureResult([&]{port::bootstrapDiagnostic(aliases,false,discoveryFailure);},discoveryFailure);
+        reasonIs(result,"mirror-bootstrap-context-unavailable");
+        need(!result.contains("steamFailure"),"no parsed target list cannot prove a missing SharedJSContext");return result;
+    });
+    for(const bool missingFirst:{false,true})test(missingFirst?"bootstrap-missing-before-typed-alias":"bootstrap-missing-after-typed-alias",2,5,0,[&]{
+        const port::Reply empty{0,Stage::Discovery,200,false,true},failure{ERROR_WINHTTP_CONNECTION_ERROR,Stage::Receive};
+        port::replies=missingFirst?std::vector<port::Reply>{empty,failure}:std::vector<port::Reply>{failure,empty};Json discoveryFailure;
+        const auto result=port::failureResult([&]{port::bootstrapDiagnostic(aliases,false,discoveryFailure);},discoveryFailure);
+        reasonIs(result,"mirror-bootstrap-context-unavailable");
+        need(factIs(result,"winhttp","receive",ERROR_WINHTTP_CONNECTION_ERROR),"missing page must not overwrite an actual transport code in either order");return result;
     });
     test("bootstrap-non200-retains-http-discovery",2,5,0,[&]{
         port::replies={{0,Stage::Discovery,502},{0,Stage::Discovery,503}};Json discoveryFailure;

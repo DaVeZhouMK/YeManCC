@@ -24,7 +24,9 @@ function createSharedAppFixture(ports: any = {}): any {
     listen,
     clock: { setTimeout(fn, ms) { const id = ++serial; timers.set(id, { fn, ms }); return id; }, clearTimeout(id: any) { timers.delete(id); } },
   });
+  const offPeer = ports.subscribeBeforeApp?.(source);
   const off = source.onSharedPowerLifecycle((state: any) => { observed.push(structuredClone(state)); app.observe(state); }, app.sharedOptions);
+  app.watchFan(source.onSharedPowerLifecycle);
   const fact = (phase = 'ready', revision = 1, sequence = 1, extra: any = {}) => ({ generation: 2, phase, known: true,
     publicationRevision: revision, observedNotificationSequence: sequence, suspendSerial: 0, notificationPending: false,
     hardwareWritesAllowed: phase === 'ready', inputReady: phase === 'ready', ...extra });
@@ -34,8 +36,7 @@ function createSharedAppFixture(ports: any = {}): any {
     async boot(publishReady = true) { await flushApp(); assert.equal(pending.length, 1); pending.shift().resolve(fact('resuming', 0, 1)); await flushApp(); app.ready(2); await flushApp();
       // A separate simulated Native current fact follows its successful commit.
       if (publishReady) { emit(fact('ready', 1, 1)); await flushApp(); } },
-    async stop(expectedPublicPeers = 0) { const beforeHandlers = [...handlers].filter(([name]) => name !== 'fan.resume-ready').reduce((n, [, row]) => n + row.size, 0); app.stop(); off(); assert.equal(timers.size, 0, 'shared source returns every timer');
-      assert.equal(handlers.get('fan.resume-ready')?.size, 0, 'App returns the private Fan listener');
+    async stop(expectedPublicPeers = 0) { const beforeHandlers = [...handlers.values()].reduce((n, row) => n + row.size, 0); app.stop(); off(); offPeer?.(); assert.equal(timers.size, 0, 'shared source returns every timer');
       if (!expectedPublicPeers) assert.equal([...handlers.values()].reduce((n, row) => n + row.size, 0), 0, 'shared source returns every listener');
       else { assert.equal(source.getSharedPowerLifecycleDiagnostics().subscriberCount, expectedPublicPeers); assert.equal([...handlers.values()].reduce((n, row) => n + row.size, 0), beforeHandlers, 'peer retains exactly the original public listeners'); }
       while (pending.length) pending.shift().resolve(fact('ready', 999, 999)); await flushApp(); },
@@ -771,13 +772,18 @@ await test('actual App shared source merged suspend retires an unfinished pre-co
   for (const phase of ['resuming', 'ready']) {
     let release!: (owner: string) => void, reads = 0;
     const held = new Promise<string>(resolve => { release = resolve; });
-    const f = createSharedAppFixture({ ownership: () => ++reads === 1 ? held : Promise.resolve('none') });
+    let previousSignal: AbortSignal | undefined;
+    const f = createSharedAppFixture({ ownership: (signal: AbortSignal) => {
+      if (++reads === 1) { previousSignal = signal; return held; }
+      return Promise.resolve('none');
+    } });
     try {
       await f.boot(false);
       f.emit(f.fact('resuming', 0, 1, { resumeReady: true })); await flushApp();
       assert.equal(reads, 1);
       assert.equal(f.app.calls.filter((r: any) => r[0] === 'commit').length, 0);
       f.emit(f.fact(phase, 0, 1, { resumeReady: true, suspendSerial: 1 })); await flushApp();
+      assert.equal(previousSignal?.aborted, true, 'the shared boundary must retire the original ownership read');
       assert.equal(reads, 2, `current ${phase} must not wait for the previous suspend scope`);
       assert.deepEqual(f.app.calls.filter((r: any) => r[0] === 'commit'), [['commit', 2]]);
       release('auto'); await flushApp();
@@ -788,21 +794,144 @@ await test('actual App shared source merged suspend retires an unfinished pre-co
   }
 });
 
-await test('actual App shared source newer scoped hint fences unfinished Ready work until current readback', async () => {
+await test('actual App shared source newer notification replaces unfinished wake preparation', async () => {
   for (const stage of ['mode', 'ownership'] as const) {
+    const answer = stage === 'mode' ? 'ac' : 'none';
+    let release!: (value: string) => void, attempts = 0;
+    const held = new Promise<string>(resolve => { release = resolve; });
+    const f = createSharedAppFixture({ [stage]: () => ++attempts === 1 ? held : Promise.resolve(answer) });
+    const commits = () => f.app.calls.filter((row: any) => row[0] === 'commit');
+    try {
+      await f.boot(false);
+      f.emit(f.fact('resuming', 1, 1, { resumeReady: true })); await flushApp();
+      assert.equal(attempts, 1); assert.deepEqual(commits(), []);
+      f.emit(f.fact('resuming', 2, 1, { resumeReady: true })); await flushApp();
+      assert.equal(attempts, 1, 'a revision-only publication cannot replace the preparation');
+      f.emit(f.fact('resuming', 3, 2, { resumeReady: true })); await flushApp();
+      assert.equal(attempts, 2, `current ${stage} must not wait for the retired notification scope`);
+      assert.deepEqual(commits(), [['commit', 2]]);
+      release(stage === 'mode' ? 'battery' : 'auto'); await flushApp();
+      f.emit(f.fact('ready', 4, 2, { resumeReady: true })); await flushApp();
+      assert.deepEqual(commits(), [['commit', 2]], 'obsolete preparation and matching Ready cannot replay the acknowledgement');
+      assert.deepEqual(f.app.calls.filter((row: any) => row[0] === 'performance'), [['performance', 2]]);
+    } finally { release(answer); await f.stop(); }
+  }
+  let acknowledge!: (value: { ok: boolean }) => void;
+  const held = new Promise<{ ok: boolean }>(resolve => { acknowledge = resolve; });
+  const f = createSharedAppFixture({ commit: () => held });
+  const commits = () => f.app.calls.filter((row: any) => row[0] === 'commit');
+  try {
+    await f.boot(false);
+    f.emit(f.fact('resuming', 1, 1, { resumeReady: true })); await flushApp();
+    assert.deepEqual(commits(), [['commit', 2]]);
+    f.emit(f.fact('resuming', 2, 2, { resumeReady: true })); await flushApp();
+    assert.deepEqual(commits(), [['commit', 2]], 'a new receipt does not repeat an acknowledgement already sent');
+    f.emit(f.fact('ready', 3, 2, { resumeReady: true }));
+    acknowledge({ ok: true }); await flushApp();
+    assert.deepEqual(commits(), [['commit', 2]]);
+    assert.deepEqual(f.app.calls.filter((row: any) => row[0] === 'performance'), [['performance', 2]]);
+  } finally { acknowledge({ ok: true }); await f.stop(); }
+});
+
+await test('actual App shared source admitted Ready replaces unfinished wake preparation at the same notification', async () => {
+  for (const stage of ['mode', 'ownership', 'commit'] as const) {
+    const answer = stage === 'mode' ? 'ac' : 'none';
+    let release!: (value: string) => void, acknowledge!: (value: { ok: boolean }) => void;
+    const held = new Promise<string>(resolve => { release = resolve; });
+    const ack = new Promise<{ ok: boolean }>(resolve => { acknowledge = resolve; });
+    let attempts = 0, reenter: (() => void) | undefined;
+    const f = createSharedAppFixture({
+      ...(stage === 'commit' ? { commit: () => ack } : { [stage]: () => ++attempts === 1 ? held : Promise.resolve(answer) }),
+      subscribeBeforeApp: (source: any) => source.onSharedPowerLifecycle((state: any) => {
+        if (state.publicationRevision === 3) reenter?.();
+      }),
+    });
+    const commits = () => f.app.calls.filter((row: any) => row[0] === 'commit');
+    try {
+      await flushApp();
+      f.pending.shift().resolve(f.fact('ready', 1, 1, { resumeReady: true })); await flushApp();
+      assert.equal(attempts, stage === 'commit' ? 0 : 1);
+      assert.deepEqual(commits(), stage === 'commit' ? [['commit', 2]] : []);
+      reenter = () => f.emit(f.fact('ready', 4, 1, { resumeReady: true }));
+      f.emit(f.fact('ready', 3, 1, { resumeReady: true, hardwareWritesAllowed: false })); await flushApp();
+      assert.equal(f.observed.some((state: any) => state.publicationRevision === 3), false, 'App misses the outer denial');
+      assert.equal(f.observed.at(-1).admissionRevision, 1, 'nested Ready carries the revoked admission');
+      assert.equal(attempts, stage === 'commit' ? 0 : 2, `nested Ready must not wait for old ${stage}`);
+      assert.deepEqual(commits(), [['commit', 2]]);
+      release(stage === 'mode' ? 'dc' : 'auto'); acknowledge({ ok: true }); await flushApp();
+      assert.deepEqual(commits(), [['commit', 2]]);
+      assert.deepEqual(f.app.calls.filter((row: any) => row[0] === 'performance'), [['performance', 2]]);
+    } finally { release(answer); acknowledge({ ok: true }); await f.stop(); }
+  }
+  for (const stage of ['mode', 'ownership'] as const) {
+    const answer = stage === 'mode' ? 'ac' : 'none';
+    let release!: (value: string) => void, attempts = 0;
+    let acknowledge!: (value: { ok: boolean }) => void;
+    const held = new Promise<string>(resolve => { release = resolve; });
+    const ack = new Promise<{ ok: boolean }>(resolve => { acknowledge = resolve; });
+    const appliedModes: string[] = [];
+    const f = createSharedAppFixture({ [stage]: () => ++attempts === 1 ? held : Promise.resolve(answer),
+      commit: () => ack, performance: (mode: string) => { appliedModes.push(mode); } });
+    const commits = () => f.app.calls.filter((row: any) => row[0] === 'commit');
+    try {
+      await f.boot(false);
+      f.emit(f.fact('resuming', 1, 1, { resumeReady: true })); await flushApp();
+      assert.equal(attempts, 1);
+      f.emit(f.fact('resuming', 2, 1, { resumeReady: true })); await flushApp();
+      assert.equal(attempts, 1, 'a metadata update does not retire the preparation');
+      f.emit(f.fact('ready', 3, 1, { resumeReady: true, hardwareWritesAllowed: false })); await flushApp();
+      assert.equal(attempts, 1, 'diagnostic Ready cannot replace the reader');
+      assert.deepEqual(commits(), []);
+      f.emit(f.fact('ready', 4, 1, { resumeReady: true })); await flushApp();
+      assert.equal(attempts, 2, `admitted Ready must not wait for old ${stage}`);
+      assert.deepEqual(commits(), [['commit', 2]]);
+      f.emit(f.fact('ready', 5, 1, { resumeReady: true }));
+      release(stage === 'mode' ? 'dc' : 'auto'); await flushApp();
+      assert.deepEqual(commits(), [['commit', 2]], 'neither late preparation nor Ready can duplicate the in-flight acknowledgement');
+      assert.deepEqual(appliedModes, []);
+      acknowledge({ ok: true }); await flushApp();
+      assert.deepEqual(appliedModes, ['ac']);
+      assert.equal(f.app.state().followup.completed, true);
+    } finally { release(answer); acknowledge({ ok: true }); await f.stop(); }
+  }
+});
+
+await test('actual App shared source fences delayed video until current Ready', async () => {
+  const video: string[] = [];
+  const f = createSharedAppFixture({ video: (action: string) => video.push(action) });
+  try {
+    await f.boot();
+    f.wire('power.resumed', { generation: 2, readbackScope: { suspendSerial: 0, notificationSequence: 2 } }); await flushApp();
+    assert.equal(f.source.getSharedPowerLifecycle().scopeReadbackPending, true);
+    f.app.flushTimers();
+    assert.equal(video.filter(action => action === 'resume').length, 0, 'old Ready cannot resume video while current scope is unconfirmed');
+    assert.equal(f.pending.length, 1);
+    f.pending.shift().resolve(f.fact('ready', 2, 2)); await flushApp();
+    f.app.flushTimers();
+    assert.equal(video.filter(action => action === 'resume').length, 1, 'same-phase Ready must rearm the interrupted video recovery');
+    f.emit(f.fact('ready', 3, 2)); await flushApp(); f.app.flushTimers();
+    assert.equal(video.filter(action => action === 'resume').length, 1, 'a duplicate Ready does not replay video recovery');
+    assert.deepEqual(f.app.calls.filter((row: any) => row[0] === 'commit'), [['commit', 2]]);
+  } finally { await f.stop(); }
+});
+
+await test('actual App shared source newer scoped hint fences unfinished Ready work until current readback', async () => {
+  for (const [stage, notice] of [['mode', 'power.resumed'], ['ownership', 'power.resumed'],
+    ['ownership', 'power.resume-ready']] as const) {
     let release!: (value: string) => void, attempts = 0;
     const held = new Promise<string>(resolve => { release = resolve; });
     const answer = stage === 'mode' ? 'ac' : 'none';
     const f = createSharedAppFixture({ [stage]: () => ++attempts === 1 ? held : Promise.resolve(answer) });
     const calls = (name: string) => f.app.calls.filter((row: any) => row[0] === name);
     const suspendSerial = stage === 'mode' ? 0 : 1;
-    const provisional = f.fact('ready', 2, 1, { hardwareWritesAllowed: false, inputReady: false });
+    const provisional = f.fact('ready', 2, 1, { hardwareWritesAllowed: false, inputReady: false,
+      ...(notice === 'power.resume-ready' ? { resumeReady: true } : {}) });
     try {
       await flushApp(); assert.equal(f.pending.length, 1);
       f.pending.shift().resolve(f.fact('resuming', 1, 1, { resumeReady: false })); await flushApp();
       f.emit(provisional); await flushApp();
       assert.equal(attempts, 1); assert.equal(calls('commit').length, 0);
-      f.wire('power.resumed', { generation: 2, readbackScope: { suspendSerial, notificationSequence: 2 } });
+      f.wire(notice, { generation: 2, readbackScope: { suspendSerial, notificationSequence: 2 } });
       assert.equal(f.observed.at(-1).scopeReadbackPending, true);
       assert.equal(f.observed.at(-1).phase, 'ready'); assert.equal(f.observed.at(-1).suspendSerial, 0);
       // Simulate a late old Ready publication while the scoped read is pending.
@@ -811,9 +940,11 @@ await test('actual App shared source newer scoped hint fences unfinished Ready w
       assert.equal(f.source.getSharedPowerLifecycle().scopeReadbackPending, true);
       assert.deepEqual(f.app.calls, [], 'an obsolete Ready must not send resumeComplete or run follow-up work');
 
-      assert.equal(f.timers.size, 1);
-      const [id, retry] = [...f.timers][0] as [number, {fn:()=>void}];
-      f.timers.delete(id); retry.fn(); await flushApp();
+      assert.equal(f.timers.size + f.pending.length, 1, 'exactly one current read or retained retry');
+      if (f.timers.size) {
+        const [id, retry] = [...f.timers][0] as [number, {fn:()=>void}];
+        f.timers.delete(id); retry.fn(); await flushApp();
+      }
       assert.equal(f.pending.length, 1);
       f.pending.shift().resolve(f.fact('ready', 4, 2, { suspendSerial })); await flushApp();
       assert.equal(f.source.getSharedPowerLifecycle().scopeReadbackPending, undefined);
@@ -828,6 +959,22 @@ await test('actual App shared source newer scoped hint fences unfinished Ready w
 });
 
 await test('actual App shared source merged suspend preserves the acknowledged commit during daemon recovery', async () => {
+  let releaseOwnership!: (owner: string) => void;
+  let ownershipSignal: AbortSignal | undefined;
+  const heldOwnership = new Promise<string>(resolve => { releaseOwnership = resolve; });
+  const stalled = createSharedAppFixture({ ownership: (signal: AbortSignal) => { ownershipSignal = signal; return heldOwnership; } });
+  const stalledCalls = (name: string) => stalled.app.calls.filter((row: any) => row[0] === name);
+  try {
+    await stalled.boot(false);
+    stalled.emit(stalled.fact('ready', 1, 1, { resumeReady: true })); await flushApp();
+    assert.deepEqual(stalledCalls('commit'), [], 'the current observation can settle before its deadline');
+    stalled.app.flushTimers(); await flushApp();
+    assert.equal(ownershipSignal?.aborted, true, 'the preparation deadline must retire a held profile read');
+    assert.deepEqual(stalledCalls('commit'), [['commit', 2]], 'a stalled profile queue must not retain the Ready acknowledgement');
+    assert.deepEqual(stalledCalls('performance'), [['performance', 2]]);
+    releaseOwnership('auto'); await flushApp();
+    assert.deepEqual(stalledCalls('daemon'), [['daemon', 2]], 'late ownership cannot restart the daemon phase');
+  } finally { releaseOwnership('auto'); await stalled.stop(); }
   let release!: (ready: boolean) => void;
   const held = new Promise<boolean>(resolve => { release = resolve; });
   const f = createSharedAppFixture({ daemon: () => held });
@@ -857,6 +1004,69 @@ await test('actual App shared source merged suspend preserves the acknowledged c
     assert.equal(calls('background-refresh').length, backgroundChecks + 1, 'an idle new observation does not queue a second refresh');
     assert.deepEqual(calls('commit'), [['commit', 2]], 'background recovery has no effect on the shared wake commit');
   } finally { release(true); await f.stop(); }
+  for (const boundary of ['merged-ready','notification-only','denied-ready','nested-ready','disabled','unmount']) {
+    let oldReply!: (game: unknown) => void, detections = 0, allowed = true;
+    const old = new Promise<unknown>(resolve => { oldReply = resolve; });
+    const currentGame = { pid: 202, processCreated: 'current' };
+    let readmit: (() => void) | undefined;
+    const fixture = createSharedAppFixture({backgroundDetect: () => ++detections === 1 ? old : Promise.resolve(currentGame),
+      subscribeBeforeApp: boundary === 'nested-ready' ? (source: any) => source.onSharedPowerLifecycle((state: any) => {
+        if (state.publicationRevision === 3 && !state.hardwareWritesAllowed) readmit?.();
+      }) : undefined,
+      backgroundAllowed: () => allowed});
+    const results = () => fixture.app.calls.filter((row: any) => row[0] === 'background-result');
+    try {
+      await flushApp(); fixture.pending.shift().resolve(fixture.fact()); await flushApp();
+      fixture.app.requestSharedBackgroundRefresh(); await flushApp();
+      assert.equal(detections, 1, 'old game detection holds the original refresh');
+      fixture.emit(fixture.fact('ready', 2, 1)); await flushApp();
+      assert.equal(detections, 1, 'metadata-only Ready does not restart a game detection');
+      if (boundary === 'disabled') allowed = false;
+      if (boundary === 'unmount') fixture.app.stop();
+      if (boundary === 'denied-ready') {
+        fixture.emit(fixture.fact('ready', 3, 1, {hardwareWritesAllowed:false})); await flushApp();
+        assert.equal(detections, 1, 'closed admission retains intent without running another detection');
+        fixture.emit(fixture.fact('ready', 4, 1));
+      } else if (boundary === 'nested-ready') {
+        const before = fixture.source.getSharedPowerLifecycle();
+        readmit = () => fixture.emit(fixture.fact('ready', 4, 1));
+        fixture.emit(fixture.fact('ready', 3, 1, {hardwareWritesAllowed:false}));
+        assert.equal(fixture.observed.some((state: any) => state.publicationRevision === 3), false);
+        assert.equal(fixture.source.getSharedPowerLifecycle().admissionRevision, before.admissionRevision + 1);
+      } else fixture.emit(fixture.fact('ready', 3, 2, {suspendSerial:boundary === 'notification-only' ? 0 : 1}));
+      await flushApp();
+      const canContinue = boundary !== 'disabled' && boundary !== 'unmount';
+      assert.equal(detections, canContinue ? 2 : 1, `background detection must follow ${boundary} without waiting for the old read`);
+      assert.deepEqual(results(), canContinue ? [['background-result', currentGame]] : []);
+      oldReply(null); await flushApp();
+      assert.deepEqual(results(), canContinue ? [['background-result', currentGame]] : [], 'late no-game reply cannot clear the new wallpaper');
+    } finally { oldReply(null); await fixture.stop(); }
+  }
+});
+
+await test('actual App shared source waits for new recognition after a zero-action catchup', async () => {
+  let ready = false, attempts = 0;
+  let release!: (value: string) => void;
+  let notify!: (value: boolean) => void;
+  const held = new Promise<string>(resolve => { release = resolve; });
+  const publish = (value: boolean) => { ready = value; notify(value); };
+  const f = createSharedAppFixture({
+    gameReady: () => ready,
+    subscribeGameReadiness(listener: (ready: boolean) => void) { notify = listener; listener(ready); return () => {}; },
+    performance: () => ++attempts === 1 ? held : attempts === 2 ? 'retry-on-game-ready' : 'settled',
+  });
+  try {
+    await f.boot();
+    publish(true); release('retry-on-game-ready'); await flushApp();
+    assert.equal(attempts, 2, 'the same recognition must not cause an unbounded chain of zero-action retries');
+    assert.equal(f.app.state().followup.completed, false);
+    publish(true); f.emit(f.fact('ready', 2, 2)); await flushApp();
+    assert.equal(attempts, 2, 'duplicate recognition and power metadata do not grant another attempt');
+    publish(false); publish(true); await flushApp();
+    assert.equal(attempts, 3);
+    assert.equal(f.app.state().followup.completed, true);
+    assert.deepEqual(f.app.calls.filter((row: any) => row[0] === 'commit'), [['commit', 2]]);
+  } finally { release('retry-on-game-ready'); await f.stop(); }
 });
 
 await test('actual App shared source keeps a zero-action game restore eligible until recognition', async () => {
@@ -941,7 +1151,7 @@ await test('actual App shared source private Fan Ready cannot supersede a delaye
     f.pending.shift().resolve(f.fact('resuming', 1, 1, { resumeReady: false })); await flushApp();
     const publicGeneration = f.app.state().latest;
     assert.equal(publicGeneration, 2);
-    f.wire('fan.resume-ready', { generation: 200, scope: 'fan-only', source: 'kernel-s4-wake' }); await flushApp();
+    f.emit(f.fact('resuming', 1, 1, { fanWakeOnly: true, fanWakeGeneration: 200 })); await flushApp();
     assert.deepEqual(fanReady, [200], 'the Fan Host must still receive its own Ready');
     assert.equal(f.app.state().latest, publicGeneration, 'a Fan-only generation cannot advance the public owner');
     assert.equal(f.app.calls.length, 0, 'Fan Ready must not run public recovery');
@@ -959,6 +1169,9 @@ await test('actual App shared source later notification sequence resumes a retai
     await flushApp(); assert.equal(f.pending.length, 1);
     f.pending.shift().resolve(f.fact('ready', 1, 10)); await flushApp();
     f.wire('fan.resume-ready', { generation: 200, scope: 'fan-only' }); await flushApp();
+    assert.deepEqual(attempts, [], 'compatibility alone cannot run Fan recovery');
+    assert.equal(f.pending.length, 1);
+    f.pending.shift().resolve(f.fact('ready', 1, 10, { fanWakeGeneration: 200 })); await flushApp();
     assert.deepEqual(attempts, [200], 'the first Fan observation refused admission');
     f.emit(f.fact('ready', 2, 10)); await flushApp();
     assert.deepEqual(attempts, [200], 'a publication revision alone need not wake the waiting Fan');
@@ -1025,7 +1238,7 @@ function createSleepPlanFixture(options: any = {}): any {
   });
   return{...f,writes,shellCalls,values,errors,setEnabled(v:boolean){enabled=v;},get enabledReads(){return enabledReads;},get planReads(){return planReads;},
     async cold(extra:any={}){await flushApp();assert.equal(f.pending.length,1);f.pending.shift().resolve(f.fact('ready',1,1,extra));await flushApp();},
-    schedule(){f.app.sleepSchedule();},async settle(){await flushApp();f.app.flushTimers();await flushApp();},
+    schedule(){f.app.sleepSchedule();},async settle(){await new Promise<void>(resolve=>setImmediate(resolve));f.app.flushTimers();await new Promise<void>(resolve=>setImmediate(resolve));},
   };
 }
 await test('actual App sleep plan pending notification performs zero optimizer writes', async()=>{
@@ -1068,7 +1281,7 @@ await test('actual App sleep plan disabled during a submitted write does not sub
 });
 await test('actual App sleep plan public Ready heals the interrupted work without replaying an applied index', async()=>{
  let release!:()=>void;const held=new Promise<void>(r=>release=r);const f=createSleepPlanFixture({plan:(n:number)=>n===3?held:undefined});
- try{await f.cold();f.schedule();await flushApp();assert.equal(f.writes.length,1);f.emit(f.fact('ready',2,2,{hardwareWritesAllowed:false}));release();await f.settle();assert.equal(f.writes.length,1);f.emit(f.fact('ready',3,2));await f.settle();assert.equal(f.writes.length,12,'public Ready completes remaining indices');assert.equal(new Set(f.writes.map((w:any)=>w.args.slice(0,5).join(':'))).size,12,'already applied index is read back and skipped');assert(f.writes.every((w:any)=>w.admission?.expectedPowerGeneration===2),'every write forwards captured Native generation');}finally{release();await f.stop();}
+ try{await f.cold();f.schedule();await flushApp();assert.equal(f.writes.length,1);f.emit(f.fact('ready',2,2,{hardwareWritesAllowed:false}));release();await f.settle();assert.equal(f.writes.length,1);f.emit(f.fact('ready',3,2));await f.settle();assert.equal(f.writes.length,12,'public Ready completes remaining indices '+JSON.stringify({power:f.source.getSharedPowerLifecycle(),sleep:f.app.sleepState(),reads:f.pending.length,enabledReads:f.enabledReads}));assert.equal(new Set(f.writes.map((w:any)=>w.args.slice(0,5).join(':'))).size,12,'already applied index is read back and skipped');assert(f.writes.every((w:any)=>w.admission?.expectedPowerGeneration===2),'every write forwards captured Native generation');}finally{release();await f.stop();}
 });
 await test('actual App sleep plan successor bypasses a held predecessor preference', async()=>{
  let release!:(v:boolean)=>void;const held=new Promise<boolean>(r=>release=r);const f=createSleepPlanFixture({enabled:(n:number)=>n===1?held:true});
@@ -1114,7 +1327,12 @@ await test('actual App sleep plan confirmation Native rejection before new facts
 });
 await test('actual App sleep plan confirmation metadata-only ingress change heals a held plan read',async()=>{
  let release!:()=>void;const hold=new Promise<void>(r=>release=r);const f=createSleepPlanFixture({plan:(n:number)=>n===1?hold:undefined});
- try{await f.cold();f.schedule();await flushApp();const calls=structuredClone(f.app.calls);f.emit(f.fact('ready',2,2));release();await f.settle();assert.equal(f.writes.length,0);assert.equal(f.pending.length,1,'retired metadata-only reader must request public continuation confirmation');assert.equal(confirmationCount(f),1);await resolvePowerRead(f,f.fact('ready',2,2));assert.equal(f.values.size,12);assert.equal(f.writes.length,12);assert.deepEqual(f.app.calls,calls);}
+ try{await f.cold();f.schedule();await flushApp();const calls=structuredClone(f.app.calls);f.emit(f.fact('ready',2,2));await f.settle();assert.equal(f.writes.length,0);assert.equal(f.pending.length,1,'retire the held reader before its response and request public confirmation');assert.equal(confirmationCount(f),1);await resolvePowerRead(f,f.fact('ready',2,2));assert.equal(f.values.size,12);release();await f.settle();assert.equal(f.writes.length,12);assert.deepEqual(f.app.calls,calls);}
+ finally{release();await f.stop();}
+});
+await test('actual App sleep plan confirmation metadata advance waits for a submitted write receipt',async()=>{
+ let release!:()=>void;const held=new Promise<void>(r=>release=r);const f=createSleepPlanFixture({write:(n:number)=>n===1?held:undefined});
+ try{await f.cold();f.schedule();await f.settle();assert.equal(f.writes.length,1);f.emit(f.fact('ready',2,2));await f.settle();assert.equal(confirmationCount(f),0);assert.equal(f.writes.length,1);release();await f.settle();await resolvePowerRead(f,f.fact('ready',2,2));assert.equal(f.writes.length,12);assert.equal(f.values.size,12);}
  finally{release();await f.stop();}
 });
 await test('actual App sleep plan confirmation a new suspend serial bypasses a held plan read',async()=>{
@@ -1129,6 +1347,26 @@ await test('actual App sleep plan confirmation a new suspend serial bypasses a h
    f.emit(f.fact('ready',1,1));release();await f.settle();
    assert.equal(f.writes.length,12);assert.equal(f.app.sleepState().pending,false);
  } finally {release();await f.stop();}
+});
+await test('actual App sleep plan confirmation new sleep waits for the previous write receipt',async()=>{
+ for(const merged of [true,false]){
+  let release!:()=>void;const held=new Promise<void>(r=>release=r);
+  const f=createSleepPlanFixture({write:(n:number,p:any)=>{
+   assert.equal(p.admission.expectedPowerSuspendSerial,n===1?0:1);
+   return n===1?held:undefined;
+  }});
+  try{
+   await f.cold();f.schedule();await f.settle();assert.equal(f.writes.length,1);
+   if(!merged){f.emit(f.fact('suspending',2,2,{generation:3,suspendSerial:1}));await f.settle();}
+   const ready=f.fact('ready',3,2,{generation:merged?2:3,suspendSerial:1});
+   f.emit(ready);await f.settle();
+   assert.equal(f.writes.length,1,'new sleep must not dispatch another write before the previous receipt');
+   release();await f.settle();
+   assert.equal(f.writes.length,12,'the retained request resumes without another notification');
+   assert.equal(f.values.size,12,'the settled index is read back and skipped');
+   assert.equal(f.app.sleepState().pending,false);
+  }finally{release();await f.stop();}
+ }
 });
 await test('actual App sleep plan confirmation unchanged Ready closes ordinary failure without automatic write retry',async()=>{
  const f=createSleepPlanFixture({write:(n:number)=>{if(n===1)throw Error('ordinary inert IPC failure');}});

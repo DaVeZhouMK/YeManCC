@@ -14,6 +14,7 @@
 #include <fstream>
 #include <atomic>
 #include <array>
+#include <memory>
 #include <string>
 #include <vector>
 #include <stdexcept>
@@ -61,10 +62,14 @@ inline void require(bool value,const char* reason){if(!value)throw std::runtime_
 inline Json readDocument(const std::filesystem::path& path,std::size_t limit){
     require(std::filesystem::is_regular_file(path)&&std::filesystem::file_size(path)<=limit,"resource-cache-document-invalid");
     std::ifstream input(path,std::ios::binary);require(input.is_open(),"resource-cache-document-invalid");
-    std::string bytes(limit+1,'\0');input.read(bytes.data(),static_cast<std::streamsize>(bytes.size()));
-    require(!input.bad()&&input.eof()&&input.gcount()>0&&static_cast<std::size_t>(input.gcount())<=limit,"resource-cache-document-invalid");
-    bytes.resize(static_cast<std::size_t>(input.gcount()));std::vector<std::set<std::string>> objects;
-    return Json::parse(bytes,[&](int depth,Json::parse_event_t event,Json& value){
+    // Read one extra byte to enforce the cap even if the file grew after stat.
+    const auto capacity=limit+1;
+    const auto bytes=std::make_unique_for_overwrite<char[]>(capacity);
+    input.read(bytes.get(),static_cast<std::streamsize>(capacity));
+    const auto read=input.gcount();
+    require(!input.bad()&&input.eof()&&read>0&&static_cast<std::size_t>(read)<=limit,"resource-cache-document-invalid");
+    std::vector<std::set<std::string>> objects;
+    return Json::parse(bytes.get(),bytes.get()+read,[&](int depth,Json::parse_event_t event,Json& value){
         require(depth<=32,"resource-cache-document-invalid");
         if(event==Json::parse_event_t::object_start)objects.emplace_back();
         else if(event==Json::parse_event_t::key)require(!objects.empty()&&objects.back().insert(value.get<std::string>()).second,"resource-cache-document-invalid");
@@ -121,7 +126,6 @@ class Cache {
         const auto ownership=root_/L"staging-owner.json";safe(ownership);
         const Json expected={{"schemaVersion",1},{"owner","YMCC"},{"purpose","resource-cache-staging"},{"files",Json::array({"copy-stage.tmp","metadata-stage.tmp"})}};
         if(exists(ownership)){
-            require(std::filesystem::is_regular_file(ownership)&&std::filesystem::file_size(ownership)<=1024,"resource-cache-stage-owner-invalid");
             Json observed;
             try{observed=readDocument(ownership,1024);}catch(...){throw std::runtime_error("resource-cache-stage-owner-invalid");}
             require(schemaOne(observed),"resource-cache-stage-owner-invalid");
@@ -202,7 +206,6 @@ class Cache {
         const auto metadata=result.root/L"manifest.json";safe(metadata);
         if(!exists(metadata)){result.empty=std::filesystem::is_empty(result.root);return result;}
         try{
-            if(!std::filesystem::is_regular_file(metadata)||std::filesystem::file_size(metadata)>131072)return result;
             result.metadata=readDocument(metadata,131072);
             result.owned=schemaOne(result.metadata)&&result.metadata.value("owner",std::string{})=="YMCC"&&result.metadata.contains("complete")&&result.metadata["complete"].is_boolean()&&result.metadata.contains("manifest")&&slotContract(result.metadata["manifest"]);
             result.written=std::filesystem::last_write_time(metadata);

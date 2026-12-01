@@ -49,11 +49,12 @@ static json sgSleepExportSelectAnomaly(std::uint64_t exportFileTime) {
     return selectFile(fspath::path(SG_FACT_LOG+L".previous"),true);
 }
 static SgWindowsSleepExport sgExportWindowsSleepEvidence(const std::wstring& dataDir,const std::string& exportId={},
-        unsigned long long generation=currentPowerGeneration()) {
+        unsigned long long generation=currentPowerGeneration(),const std::atomic<bool>* exportCanceled=nullptr) {
     SgWindowsSleepExport result;
     // logs.exportAll owns the existing export mutex for this whole call.
     static ymcc::sleepexport::DeadlineCooldown recentDeadline;
-    const auto contextBlocker=[generation]() -> const char* {
+    const auto contextBlocker=[generation,exportCanceled]() -> const char* {
+        if(exportCanceled&&exportCanceled->load(std::memory_order_acquire))return "export-preparation-abandoned";
         if(g_exitRequested.load(std::memory_order_acquire))return "native-exit-requested";
         if(g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Ready)return "power-not-ready";
         return currentPowerGeneration()!=generation?"power-generation-changed":nullptr;
@@ -66,10 +67,11 @@ static SgWindowsSleepExport sgExportWindowsSleepEvidence(const std::wstring& dat
     ymcc::sleepexport::CaptureLoopTiming captureLoopTiming;
     bool commandTimedOut=false;
     unsigned historyDays=ymcc::sleepexport::defaultHistoryDays;
-    std::optional<std::uint64_t> preparationMs,captureCallMs,reportFileReadMs;
+    std::optional<std::uint64_t> preparationMs,captureCallMs,reportFileReadMs,queryDispatchTick;
     const auto runQuery=[&](std::uint32_t timeout)->ymcc::sleepexport::QueryResult {
         ymcc::sleepexport::QueryResult q;
         const auto started=GetTickCount64();
+        queryDispatchTick=started;
         try {
             const fspath::path root(dataDir);std::error_code ec;
             if(!root.is_absolute()||!fspath::is_directory(root,ec)||ec) {q.readError="diagnostic-directory-unavailable";return q;}
@@ -138,8 +140,19 @@ static SgWindowsSleepExport sgExportWindowsSleepEvidence(const std::wstring& dat
         };
         const char* receiptBlocker=nullptr;
         const auto receiptCurrent=[&]{receiptBlocker=contextBlocker();return receiptBlocker==nullptr;};
+        const auto cooldownReferenceTick=GetTickCount64();
         result.receipt=ymcc::sleepexport::collectWithAnomaly(select,receiptCurrent,query,
-            &recentDeadline,generation,GetTickCount64());
+            &recentDeadline,generation,cooldownReferenceTick);
+        try {
+            if(result.receipt.contains("query")&&queryDispatchTick)
+                result.receipt["queryAdmissionTiming"]={{"schema",1},
+                    {"cooldownReferenceTickMs",std::to_string(cooldownReferenceTick)},
+                    {"queryDispatchTickMs",std::to_string(*queryDispatchTick)}};
+            else if(result.receipt.value("querySuppressed",false))
+                result.receipt["queryAdmissionTiming"]={{"schema",1},
+                    {"cooldownReferenceTickMs",std::to_string(cooldownReferenceTick)},
+                    {"queryDispatchTickMs",nullptr}};
+        }catch(...){/* Preserve the original diagnostic receipt. */}
         if(receiptBlocker)try {
             const auto reason=result.receipt.value("reason","");
             if(reason=="export-context-not-current"||reason=="export-context-changed")
@@ -203,6 +216,11 @@ static SgWindowsSleepExport sgExportWindowsSleepEvidence(const std::wstring& dat
             result.receipt["queryPhaseElapsedMs"]=std::move(phases);
         }catch(...){}
         unsigned outputEvidenceBuildFailures=0;
+        if(commandTimedOut&&result.receipt.contains("query")&&captureLoopTiming.observed&&current())try {
+            result.receipt["commandCaptureDeadlineWait"]={{"schema",1},
+                {"waitTimeoutCount",captureLoopTiming.waitTimeoutCount},
+                {"waitTimeoutElapsedMs",captureLoopTiming.waitTimeoutElapsedMs}};
+        }catch(...){}
         if(!result.receipt.contains("query"))commandFailureOutput.observed=false;
         // Final drainage after job termination can see pipe closure that did not occur in the capture loop.
         const auto& pipe=captureLoopTiming.pipe;

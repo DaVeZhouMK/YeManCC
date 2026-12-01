@@ -1,0 +1,4 @@
+{
+  "routes": ["schedule", "fan", "button-mapping", "touch-mouse", "gyro-motion", "steam", "power", "sleep", "rtss", "radial", "settings", "quick", "custom-steam-library"],
+  "models": ["aokzoe-a1", "aokzoe-a1-pro", "aokzoe-a1x", "aokzoe-a2", "ayaneo-3", "ayaneo-air-2", "ayaneo-air-plus-nxx", "ayaneo-air-pro-1s", "ayaneo-flip-11", "ayaneo-next-2", "gpd-win4", "gpd-win5", "gpd-win-mini", "gpd-win-max-2", "gpd-win-max-3", "rog-ally", "rog-ally-x", "xbox-rog-ally", "xbox-rog-ally-x", "steam-deck", "steam-deck-oled", "legion-go", "legion-go-s", "msi-claw", "msi-claw-8-ai-plus", "onexplayer-3", "onexplayer-x1", "onexplayer-x2", "onexplayer-x2-mini-pro", "onexplayer-super-x"]
+}

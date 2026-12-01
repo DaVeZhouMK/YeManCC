@@ -225,8 +225,8 @@ function runPowerOrder(){
                     'field-win5-111926-notification-order','repeated-sleep-wake-cycles','shared-commit-waits-input',
                     'next-suspend-rebases-commit','shared-commit-waits-power'];
                 assert.deepEqual(result.scenarios,['msi','rog','gpd'].flatMap(family=>scenarios.map(scenario=>family+':'+scenario)).concat('unsupported:no-business',
-                    ['retry-queue-revocation','dequeued-ready-revocation','raw-suspend-before-public-latch','new-ready-during-old-ui-read','bounded-allocation-failure','queue-must-not-coalesce-across-power'].map(scenario=>'msi:'+scenario)));
-                assert.equal(result.cases,195);
+                    ['retry-queue-revocation','dequeued-ready-revocation','raw-suspend-before-public-latch','new-ready-during-old-ui-read','bounded-allocation-failure','input-not-ready-at-dequeue','new-ready-retires-deferred-edge','queue-must-not-coalesce-across-power'].map(scenario=>'msi:'+scenario)));
+                assert.equal(result.cases,200);
                 assert.deepEqual(result.fieldTrace.map(row=>row.family+':'+row.sourceLine),
                     ['msi','rog','gpd'].flatMap(family=>field.observations.map(row=>family+':'+row.line)));
             }

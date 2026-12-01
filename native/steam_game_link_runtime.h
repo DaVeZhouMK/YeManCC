@@ -167,7 +167,7 @@ static TrackerRead tracking(const Client& client,const Game& game,TrackingScope 
     try {
         const auto observed=ymcc::steamgamefacts::startupdiagnostic::ledger().snapshot(game.pid);
         json stages=json::object();
-        constexpr std::array<const char*,6> names{"observer","cache","main","parent","retain","join"};
+        constexpr std::array<const char*,7> names{"observer","cache","main","parent","retain","join","earlySource"};
         static_assert(names.size()==static_cast<unsigned>(ymcc::steamgamefacts::startupdiagnostic::Stage::Count));
         for(std::size_t index=0;index<names.size();++index){const auto& item=observed.stages[index];
             stages[names[index]]={{"count",item.count},{"first",item.first?json(item.first):json(nullptr)},

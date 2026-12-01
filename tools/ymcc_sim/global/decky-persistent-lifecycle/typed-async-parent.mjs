@@ -10,6 +10,14 @@ import assert from 'node:assert/strict';
 import {originalCommittedReadyConsumer} from './owned-run.mjs';
 import {extractDeckyReady} from '../decky-update-recovery/native-source-admission.mjs';
 
+// Preserve the exact shared prefix in both current and historical fixtures.
+// A missing or ambiguous entry is a source-admission error, not a test result.
+export function localPeerMainBoundary(source) {
+  const entries = [...source.matchAll(/\nint[ \t]+main[ \t]*\([ \t]*(?:int[ \t]+argc[ \t]*,[ \t]*char[ \t]*\*[ \t]*\*[ \t]*argv[ \t]*)?\)[ \t]*(?=\{)/g)];
+  assert(entries.length === 1 && entries[0].index > 0, 'LOCAL_PEER_MAIN_BOUNDARY_REQUIRED');
+  return entries[0].index;
+}
+
 const MODULE = 'tools/ymcc_sim/global/decky-persistent-lifecycle';
 const LEGACY = 'tools/decky_binding_cancel_selftest.cpp';
 const DRIVER = MODULE + '/typed-legacy-async-request-regression';
@@ -311,7 +319,7 @@ export function validateTypedAsyncRequestParentReceipt(value, {
   const ioBegin = legacy.indexOf('                AsyncRequest request(');
   const extractions = [
     {name:'helpers',origin:'tools/decky_binding_runtime_selftest.cpp',source:runtime,begin:0,end:sharedHelpersEnd},
-    {name:'local-peer',origin:'tools/decky_sidebar_bootstrap_selftest.cpp',source:peer,begin:0,end:peer.indexOf('\nint main()')},
+    {name:'local-peer',origin:'tools/decky_sidebar_bootstrap_selftest.cpp',source:peer,begin:0,end:localPeerMainBoundary(peer)},
     {name:'original-io',origin:LEGACY,source:legacy,begin:ioBegin,end:legacy.indexOf('\n            }catch',ioBegin)},
   ];
   const readyDeclared=fs.readFileSync(path.join(repo,DRIVER+'.mjs'),'utf8').includes("originalReadyConsumer(path.join(work,'s'),{write:true})");

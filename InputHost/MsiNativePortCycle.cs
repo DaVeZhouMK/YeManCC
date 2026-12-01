@@ -113,6 +113,8 @@ internal static class MsiNativePortCycle
         [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public string? HidCapabilityState { get; set; }
         [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public uint? LastHidOpenWin32Error { get; set; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public ushort? HidUsagePage { get; set; }
         [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public ushort? HidUsage { get; set; }
@@ -122,7 +124,7 @@ internal static class MsiNativePortCycle
         {
             Xusb=xusb;InputsValid=null;LocateResult=null;CompatibleSize=CompatibleData=null;CompatibleCount=null;
             ParentChain.Clear();ChainEnd=null;RootInChain=NoVirtualParent=GameUsage=ActiveXusb=null;InterfaceAttempts.Clear();
-            HidCapabilityState=null;HidUsagePage=HidUsage=null;MutationPolicy=null;
+            HidCapabilityState=null;LastHidOpenWin32Error=null;HidUsagePage=HidUsage=null;MutationPolicy=null;
         }
         internal void DeviceIdResult(uint result)
         {
@@ -149,6 +151,10 @@ internal static class MsiNativePortCycle
             try{
                 if(emitted)return;emitted=true;Stage=stage;
                 var record=Prefix+System.Text.Json.JsonSerializer.Serialize(this);
+                if(LastHidOpenWin32Error.HasValue && Encoding.UTF8.GetByteCount(record)+2>MaxRecordBytes){
+                    LastHidOpenWin32Error=null;
+                    record=Prefix+System.Text.Json.JsonSerializer.Serialize(this);
+                }
                 if(Encoding.UTF8.GetByteCount(record)+2>MaxRecordBytes)return;
                 Console.WriteLine(record);
             }catch{} // Diagnostic allocation/serialization/stdout must never turn 8 into 6.
@@ -592,7 +598,13 @@ internal static class MsiNativePortCycle
             if(facts is not null)facts.HidCapabilityState="interface-binding-unverified";
             if(!HidInterfaceMatches(path,instance))continue;
             using var handle=OpenHid(path,0,3,IntPtr.Zero,3,0x80,IntPtr.Zero);
-            if(handle.IsInvalid){if(facts is not null)facts.HidCapabilityState="interface-open-failed";continue;}
+            if(handle.IsInvalid){
+                if(facts is not null){
+                    facts.LastHidOpenWin32Error=unchecked((uint)Marshal.GetLastWin32Error());
+                    facts.HidCapabilityState="interface-open-failed";
+                }
+                continue;
+            }
             var attributes=new HidAttributes{Size=(uint)Marshal.SizeOf<HidAttributes>()};
             IntPtr preparsed=IntPtr.Zero;
             try{

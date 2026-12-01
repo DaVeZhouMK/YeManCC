@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { transformSync } from 'esbuild';
 import { StartupWorkBarrier, settleStartup } from '../src/robust/startupReadiness';
 import { showRouteFallback, clearRouteFallback } from '../src/robust/routeFallback';
+import { webViewRecoveryRule, type Rule } from '../src/bug-report/classify';
 
 let checks = 0;
 function check(ok: unknown, name: string): void { assert.ok(ok, name); checks++; }
@@ -21,12 +22,12 @@ assert.ok(start >= 0 && end > start);
 const frameStart = source.indexOf('function waitForRenderFrame()');
 const frameEnd = source.indexOf('// A route-ready signal', frameStart);
 const code = transformSync(source.slice(frameStart, frameEnd) + source.slice(start, end), { loader: 'ts', target: 'es2020' }).code;
-function fixture(options: { timeout?: number; content?: boolean; child?: boolean; ipcFail?: boolean; native?: boolean } = {}) {
+function fixture(options: { timeout?: number; content?: boolean; child?: boolean; ipcFail?: boolean; native?: boolean; recovery?: boolean } = {}) {
   const route = deferred<boolean>(), app = deferred<boolean>();
   const page = deferred<void>();
   const barrier = new StartupWorkBarrier();
   void barrier.track(() => page.promise).catch(() => {});
-  const state = { fallback: false, preloadCalls: 0, receipts: [] as any[], errors: [] as string[] };
+  const state = { fallback: false, preloadCalls: 0, receipts: [] as any[], errors: [] as string[], bugs: [] as Rule[] };
   const win: any = { setTimeout };
   const doc = {
     querySelector: () => options.content === false ? null : { firstElementChild: {} },
@@ -44,8 +45,13 @@ function fixture(options: { timeout?: number; content?: boolean; child?: boolean
     settleStartup: (work: Promise<boolean>) => settleStartup(work, options.timeout ?? 1000),
     showRouteFallback: () => { state.fallback = true; },
     reportError: (where: string) => state.errors.push(where),
+    captureBug: (rule: Rule | undefined) => { if (rule) state.bugs.push(rule); },
+    webViewRecoveryRule,
     invoke: async (cmd: string, receipt: any) => {
-      if (cmd === 'window.renderContext') return { generation: '7', navigationId: '9007199254740999', documentNavigationId: '9007199254741001' };
+      if (cmd === 'window.renderContext') return {
+        generation: options.child ? 'child-1' : '7', navigationId: options.child ? '1' : '9007199254740999', documentNavigationId: '9007199254741001',
+        ...(options.recovery ? { bugReportWebViewFailure: true } : {}),
+      };
       state.receipts.push(receipt);
       if (options.ipcFail) throw new Error('simulated lost acknowledgement');
       return { ok: true };
@@ -71,6 +77,7 @@ async function main() {
   check(a.state.receipts[0]?.navigationId === '9007199254740999', '64-bit navigation identity stays string');
   check(a.win.__YMCC_STARTUP_READY__?.documentNavigationId === '9007199254741001', 'cached document identity is distinct from the first-frame gate');
   check(a.win.__YMCC_STARTUP_READY__ === a.state.receipts[0], 'lost-message probe sees same durable receipt');
+  check(a.state.bugs.length === 0, 'ordinary main startup produces no WebView recovery report');
 
   const b = fixture(); const br = b.run();
   b.route.resolve(true); b.page.resolve(); await delay();
@@ -94,10 +101,15 @@ async function main() {
   check(f.win.__YMCC_STARTUP_READY__?.routeReady && f.state.errors.includes('startup.handshake'),
         'IPC delivery failure retains a probeable identity-bound receipt');
 
-  const g = fixture({ child: true }); const gr = g.run(); g.route.resolve(true); g.app.resolve(true); g.page.resolve(); await gr;
+  const g = fixture({ child: true, recovery: true }); const gr = g.run(); g.route.resolve(true); g.app.resolve(true); g.page.resolve(); await gr;
   check(g.state.preloadCalls === 0 && g.state.receipts[0]?.routeReady, 'editor popup does not bootstrap main routes');
+  check(g.state.bugs.length === 0, 'child render identity cannot supply WebView recovery evidence');
   const h = fixture({ native: false }); await h.run();
   check(h.state.receipts.length === 0 && h.state.preloadCalls === 0, 'browser preview sends no native readiness');
+
+  const recovery = fixture({ recovery: true }); const rr = recovery.run(); recovery.finish(); await rr;
+  check(recovery.state.bugs.length === 1 && recovery.state.bugs[0] === 'runtime.webview-recovering', 'replacement main document imports the Native recovery signature');
+  check(recovery.state.receipts[0]?.routeReady === true && !('bugReportWebViewFailure' in recovery.state.receipts[0]), 'outbound render readiness contract is unchanged');
 
   const rejected = new StartupWorkBarrier(); await rejected.track(async () => { throw new Error('page'); }).catch(() => {});
   check(await rejected.settle() === false, 'page rejection is explicit failure');
@@ -138,7 +150,9 @@ async function main() {
   const native = readFileSync('native/main.cpp', 'utf8');
   check(!native.includes('"dom-probe-fallback"'), 'legacy DOM-child bypass removed');
   check(native.includes('g_webviewReady || !ymcc::startupMayReveal('), 'native finalizer is idempotent and uses tested gate');
-  check(native.includes('(!g_webviewReady || g_deferFirstShow ||'), 'cold minimized summon cannot expose native shadow');
+  const coldRevealGuard = /if \(hwnd == g_hwnd &&\s*\(!g_webviewReady \|\| (?:!g_ctrl \|\| )?g_deferFirstShow \|\|[^\n]*\s*\(g_webviewRecoveryInProgress && !IsWindowVisible\(hwnd\)\)\)\)\s*\{([^}]+)\}/.exec(native)?.[1] ?? '';
+  check(coldRevealGuard.includes('g_deferFirstShow = true;') && coldRevealGuard.includes('showSplash(') &&
+    /return;\s*$/.test(coldRevealGuard) && !coldRevealGuard.includes('ShowWindow('), 'cold minimized summon cannot expose native shadow');
   check(native.includes('receipt.value("navigationId", std::string{}) == std::to_string(navigationId)'), 'probe rejects stale navigation receipt');
   check(native.includes('g_ymccSlotHandoffPlanActive.load') && native.includes('recordStartupInputAttempt(startOk);'), 'startup observes real lifecycle outcome and handoff');
   console.log(`STARTUP_FRONTEND_PASS checks=${checks} hardwareOperations=0`);

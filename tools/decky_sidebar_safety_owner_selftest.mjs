@@ -28,6 +28,8 @@ const source=String.raw`
 #include <stdexcept>
 using json=nlohmann::json;
 static std::vector<std::string> trace;
+static std::vector<std::pair<std::wstring,std::wstring>> notices;
+static std::atomic_bool g_exitRequested=false;
 static bool saveOk=true,readThrows=false,saveThrows=false,logThrows=false,environmentReady=true;
 static json written;
 static json settings={{"extensions",{{"unrelatedExtension",42}}}};
@@ -64,8 +66,9 @@ static bool ymSettingsWriteSection(const char* section,const json& value,const s
  written=draft;all[section]=draft;settings=std::move(all);return true;
 }
 static void deckySidebarDiagnostic(const char*,const json&,bool){trace.push_back("diagnostic");if(logThrows)throw std::runtime_error("logging exception");}
+static bool showNativeNotification(const wchar_t* title,const wchar_t* body) noexcept{notices.emplace_back(title,body);trace.push_back("notification");return true;}
 `+native.slice(begin,end)+"\nstatic const json bootFixtureDefaults=json::parse("+JSON.stringify(defaults)+");\n"+String.raw`
-int main(){unsigned checks=0;const auto check=[&](bool yes,const char* label){if(!yes)throw std::runtime_error(label);++checks;};const auto reset=[](){trace.clear();g_deckySidebarRuntime=RuntimeFixture{};saveOk=true;readThrows=false;saveThrows=false;logThrows=false;environmentReady=true;written=json();settings={{"extensions",{{"unrelatedExtension",42}}}};beforeWrite={};beforeEnvironment={};beforeRuntimeIntent={};resourceWrites=runtimePublications=ordinaryEnableRefunds=recoveryVetoes=0;};
+int main(){unsigned checks=0;const auto check=[&](bool yes,const char* label){if(!yes)throw std::runtime_error(label);++checks;};const auto reset=[](){trace.clear();notices.clear();g_exitRequested=false;g_deckySidebarRuntime=RuntimeFixture{};saveOk=true;readThrows=false;saveThrows=false;logThrows=false;environmentReady=true;written=json();settings={{"extensions",{{"unrelatedExtension",42}}}};beforeWrite={};beforeEnvironment={};beforeRuntimeIntent={};resourceWrites=runtimePublications=ordinaryEnableRefunds=recoveryVetoes=0;};
 json ownerRows=json::array();
 `+ipc+String.raw`
 try{
@@ -79,6 +82,23 @@ try{
  reset();logThrows=true;try{deckySidebarAcceptSafetyStop({{"reason","decky-render-failed"},{"runId",std::string(32,'a')}});}catch(...){}check(!g_deckySidebarRuntime.state.value("enabled",true),"post-close logging exception cannot defeat accepted fault close");
  reset();deckySidebarAcceptSafetyStop({{"reason","decky-render-failed"},{"runId",std::string(32,'b')}});check(trace.empty()&&g_deckySidebarRuntime.state.value("enabled",false),"stale queued run never writes or closes");
  reset();deckySidebarSetEnabled(false,"arbitrary-secret-text");check(!written["deckySidebar"].contains("disabledReason"),"unknown reasons cannot be persisted as faults");
+ const auto faultEvent=[](const char* reason){return json{{"reason",reason},{"runId",std::string(32,'a')},{"revision",g_deckySidebarRuntime.state.at("revision")}};};
+ for(const auto* reason:{"decky-render-failed","decky-frontend-incompatible","loader-crash-loop"}){
+  reset();if(std::string_view(reason)=="loader-crash-loop"){g_deckySidebarRuntime.state["phase"]="failed";g_deckySidebarRuntime.state["reason"]=reason;}
+  const auto event=faultEvent(reason);deckySidebarAcceptSafetyStop(event);deckySidebarAcceptSafetyStop(event);
+  check(notices.size()==1&&notices[0].first==L"Decky 已关闭"&&notices[0].second==deckySafetyNotificationBody(reason),"accepted fault must notify once without a renderer");
+  check(trace.front()=="close"&&trace.back()=="diagnostic","notice belongs after Runtime close and before optional diagnostics");
+ }
+ reset();for(const auto* reason:{"plugin-error","HTTP-429","unknown"})deckySidebarAcceptSafetyStop(faultEvent(reason));
+ check(notices.empty()&&trace.empty(),"non-terminal reasons must remain silent");
+ reset();deckySidebarSetEnabled(false);check(notices.empty(),"ordinary off stays silent");
+ reset();g_deckySidebarRuntime.setEnabled(false,"decky-render-failed");check(notices.empty(),"restoring a saved disabled reason does not replay an alert");
+ reset();saveThrows=true;logThrows=true;try{deckySidebarAcceptSafetyStop(faultEvent("decky-render-failed"));}catch(const std::runtime_error&){}
+ check(notices.size()==1&&!g_deckySidebarRuntime.state.value("enabled",true),"disk and log failures cannot conceal an accepted fault");
+ reset();deckySidebarAcceptSafetyStop(faultEvent("decky-render-failed"));deckySidebarSetEnabled(true);deckySidebarAcceptSafetyStop(faultEvent("decky-render-failed"));
+ check(notices.size()==2,"a later accepted fault after re-enable gets its own alert");
+ reset();g_exitRequested=true;deckySidebarAcceptSafetyStop(faultEvent("decky-render-failed"));
+ check(notices.empty()&&!g_deckySidebarRuntime.state.value("enabled",true),"exit suppresses only presentation and preserves protection");
  for(const char* mode:{"global","xbox","steam","xbox-steam"}){
   reset();auto& boot=settings["extensions"]["bootModes"];boot={{"schema",1},{"revision",2},{"current",mode},{"global",{{"steamDecky",{{"enabled",true}}}}},{"scenes",{{"steam",{{"enabled",true}}}}}};
   const auto scenes=boot["scenes"];

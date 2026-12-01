@@ -296,14 +296,9 @@ const scaleOptions = [100, 125, 150, 175, 200, 225, 250, 300].map((value) => ({
   label: `${value}%`,
 }));
 const currentDisplayMode = computed(() => displayModes.value.find((m) => m.id === displayCurrent.value) || null);
-const currentDisplayIsLandscape = computed(() => {
-  const current = currentDisplayMode.value;
-  return current ? current.width >= current.height : null;
-});
 const displayModesByDirection = computed(() => {
-  const landscape = currentDisplayIsLandscape.value;
-  if (landscape === null) return displayModes.value;
-  return displayModes.value.filter((mode) => (mode.width >= mode.height) === landscape);
+  const current = currentDisplayMode.value;
+  return current ? displayModes.value.filter((mode) => mode.orientation === current.orientation) : [];
 });
 function displayResolutionKey(mode: Pick<DisplayMode, 'width' | 'height'>): string {
   return `${mode.width}x${mode.height}`;
@@ -340,13 +335,10 @@ const displayRefreshOptions = computed(() => Array.from(new Map(
   .sort((a, b) => Number(a.value) - Number(b.value)));
 const displayRefresh = computed(() => currentDisplayMode.value?.refresh || '');
 
-function chooseDisplayMode(modes: DisplayMode[], preferredRefresh: number, current: DisplayMode | null): DisplayMode | null {
+function chooseDisplayMode(modes: DisplayMode[], preferredRefresh: number): DisplayMode | null {
   if (modes.length === 0) return null;
   return [...modes].sort((a, b) => {
-    const orientationA = current ? Number(a.orientation !== current.orientation) : 0;
-    const orientationB = current ? Number(b.orientation !== current.orientation) : 0;
-    return orientationA - orientationB
-      || Math.abs(a.refresh - preferredRefresh) - Math.abs(b.refresh - preferredRefresh)
+    return Math.abs(a.refresh - preferredRefresh) - Math.abs(b.refresh - preferredRefresh)
       || a.refresh - b.refresh;
   })[0];
 }
@@ -354,13 +346,12 @@ function chooseDisplayMode(modes: DisplayMode[], preferredRefresh: number, curre
 function modeForResolution(key: string): DisplayMode | null {
   const modes = displayModesByResolution.value.get(key) || [];
   const current = currentDisplayMode.value;
-  return chooseDisplayMode(modes, current?.refresh || 60, current);
+  return chooseDisplayMode(modes, current?.refresh || 60);
 }
 
 function modeForRefresh(refresh: number): DisplayMode | null {
-  const current = currentDisplayMode.value;
   const modes = displayRefreshModes.value.filter((mode) => mode.refresh === refresh);
-  return chooseDisplayMode(modes, refresh, current);
+  return chooseDisplayMode(modes, refresh);
 }
 const displayTopology = ref<DisplayTopology | null>(null);
 const displayTopologyOptions: Array<{ value: DisplayTopology; label: string; detail: string }> = [
@@ -417,15 +408,15 @@ async function refreshDisplayModes() {
 async function applyDisplayMode(selected: DisplayMode | null, fields: readonly ('resolution' | 'hz')[] = ['resolution', 'hz']) {
   if (!selected) return;
   const current = currentDisplayMode.value;
-  if (current && (selected.width >= selected.height) !== (current.width >= current.height)) {
-    errMsg.value = '已拦截与当前桌面方向相反的分辨率';
+  if (!current || selected.orientation !== current.orientation) {
+    errMsg.value = '当前屏幕方向未确认或已变化';
     return;
   }
   displayBusy.value = true;
   errMsg.value = '';
   try {
     statusMsg.value = '';
-    const applied = await display.setMode(selected, { fields });
+    const applied = await display.setMode(selected, { fields, keepResolution: !fields.includes('resolution') });
     if (applied.ok !== true || applied.id !== selected.id || applied.width !== selected.width || applied.height !== selected.height || applied.refresh !== selected.refresh || applied.orientation !== selected.orientation)
       throw new Error('当前显示器实际回读尚未确认');
     displayCurrent.value = applied.id;

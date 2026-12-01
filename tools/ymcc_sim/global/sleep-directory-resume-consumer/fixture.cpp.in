@@ -213,8 +213,10 @@ static ymcc::sleeppower::RevocationMirrors::Registration observeSharedPowerRevoc
 std::mutex g_sgOpMtx;
 std::function<json(const json&)> memoryResumeHandler;
 std::function<json(const json&)> memoryResumeStatus;
+std::function<json(const json&)> memoryPauseRecordActive;
 template<class F>void ipc_on(const char* name,F handler){
     if(std::string(name)=="game.resume")memoryResumeHandler=handler;
+    else if(std::string(name)=="game.pauseRecord.active")memoryPauseRecordActive=handler;
     else {assert(std::string(name)=="game.resume.status");memoryResumeStatus=handler;}
 }
 static ULONGLONG GetTickCount64(){return 1;}

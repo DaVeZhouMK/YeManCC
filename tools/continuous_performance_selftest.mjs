@@ -30,6 +30,7 @@ class TestDate extends Date { static now(){return clockMs} }
 let settings={input:{},rtss:{frameRates:frameModel.frameRatePair({}),future:'KEEP'},performanceSchedule:{configured:false,enabled:false},other:{keep:42}};
 const source={value:'ac'}, files=new Map(), writes=[], listeners=new Set();
 const sourcePath='C:\\SOFT\\YeMan\\PowerControl\\game-custom.json';
+let beforeCustomFileRead;
 files.set(sourcePath,JSON.stringify({version:1,entries:{},rtss:{}}));
 const frames={...frameModel,loadGlobalFrameRates:async()=>settings.rtss.templateDefaults===true?frameModel.frameRatePair(null,deviceTemplate==='desktop'?200:120,60):frameModel.frameRatePair(settings.rtss.frameRates),ensureGlobalFrameRates:async()=>settings.rtss.templateDefaults===true?frameModel.frameRatePair(null,deviceTemplate==='desktop'?200:120,60):frameModel.frameRatePair(settings.rtss.frameRates),
   applyIndependentFrameRates:async()=>{writes.push({kind:'fps'});return true},publishFrameRatesChanged(){}};
@@ -46,6 +47,11 @@ function publishWakePower(patch){
 }
 const gameCore={detectGameCorePolicy:async()=>{if(beforeTdpSnapshot)await beforeTdpSnapshot();return {detected:true,heterogeneous:true,smtAvailable:true}},applyGameCorePolicy:async(t,m,h,powerScope)=>{writes.push({kind:'smt',pid:t.pid,h,powerScope:clone(powerScope)});return {ok:true,applied:true}}};
 const repository={loadSettings:async()=>{ownerReads.settings++;return clone(settings)},SETTINGS_FILE:'C:\\SOFT\\YeMan\\PowerControl\\yeman-settings.json',getSettingsGeneration:()=>generation,assertSettingsGeneration:g=>{if(g!==generation)throw Error('generation')},
+  async readPerformanceScheduleSettings(includeStartupSettings){
+    const document=await repository.loadSettings();
+    return {performanceSchedule:document.performanceSchedule,bootMode:document.extensions?.bootModes?.current??null,
+      activeBoot:document.extensions?.bootModesActiveBoot??null,startupSettings:includeStartupSettings?document:undefined};
+  },
   validateSettingsRead:async()=>{},
   getSettingsSectionRevision:key=>{const json=JSON.stringify(settings[key]||{});if(json!==sectionJson){sectionJson=json;++sectionRevision}return sectionRevision},
   readSettingsSection:async key=>{ownerReads.settings++;return clone(settings[key]||{})},mergeSettings:(a,b)=>({...a,...b}),
@@ -63,7 +69,7 @@ function freshSchedule(){return evaluate(serviceSource,{
  './controllerPersona':evaluate('src/bridge/controllerPersona.ts'),
  './bootModeGlobalPreferences':evaluate('src/bridge/bootModeGlobalPreferences.ts',{'./inputConfigHash':evaluate('src/bridge/inputConfigHash.ts'),'./settingsBaseline':evaluate('src/bridge/settingsBaseline.ts',{'../../PowerControl/settings-baseline.json':JSON.parse(fs.readFileSync('PowerControl/settings-baseline.json','utf8'))})}),
   './performanceControls':models,'./powerSource':{powerSourceMode:source},'./powerLifecycleState':wakePower,'./gameCorePolicy':gameCore,
-  './gamePolicyTarget':target,'./api':{powerLifecycle:{get:async()=>clone(wakePowerFact)},fs:{exists:async p=>files.has(p),readTextFile:async p=>{ownerReads.files++;return files.get(p)},writeTextFileAtomic:async(p,v)=>{files.set(p,v)},writeTextFile:async(p,v)=>{files.set(p,v)}}},
+  './gamePolicyTarget':target,'./api':{powerLifecycle:{get:async()=>clone(wakePowerFact)},fs:{gameCustomWriteCurrent:async()=>({ticket:0,state:'unknown',remainingMs:0}),gameCustomWriteTicket:async()=>1,exists:async p=>files.has(p),readTextFile:async(p,_max,options)=>{ownerReads.files++;if(beforeCustomFileRead)await beforeCustomFileRead(p,options);return files.get(p)},writeTextFileAtomic:async(p,v)=>{files.set(p,v)},writeTextFile:async(p,v)=>{files.set(p,v)}}},
   './settingsSnapshot':evaluate('src/bridge/settingsSnapshot.ts',{'vue':require('vue')}),'./frameRateLimits':frames,'./settingsRepository':repository,'./gamedetect':{isGameStatusCurrent:()=>gameStatusCurrent,detectGame:async()=>game,validateGameTarget:async()=>true,isCurrentGameTarget:t=>!!game&&game.pid===t.pid&&game.processCreated===t.processCreated},'./yeman':yeman,'./cpuProfiles':{loadCpuProfiles:async()=>({profiles:{}})},
   './autofloat':realFloatBackend??{pauseContinuousFloatForTdpEdit:async()=>{const owner=residentOwner;if(!owner)return null;return {current:()=>residentOwner===owner,accept:(requested,accepted)=>{owner.lastReceipt={requested,accepted}},release(){}}},disableFloat:async()=>{writes.push({kind:'stop'})},enableContinuousFloat:async(bank,s,t,current,applyCore,receipt)=>{residentOwner={current,applyCore};writes.push({kind:'float',side:s,tdp:bank.tdp,target:t,receipt})},setFloatRtssLinked(){},getFloatInfo:()=>({enabled:false}),updateContinuousFloatCoreRules(){},holdContinuousFloatAfterCoreChange(){},cancelPendingRtssSync(){},notifyTdpMaxChanged:async()=>{},applyFloatSettings:async()=>{},enableFloat:async()=>{},setFloatTarget:async()=>{}},
 },{Date:TestDate,AbortController});}
@@ -71,47 +77,57 @@ const schedule=freshSchedule();
 function gamepadTdpApp(schedule, handleIpc) {
  const ts=require('typescript'),script=fs.readFileSync('src/App.vue','utf8').match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
  const tree=ts.createSourceFile('app.ts',script,ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);
- const functions=tree.statements.filter(n=>ts.isFunctionDeclaration(n)&&['applyGamepadTdp','onGamepadTdpDelta'].includes(n.name?.text)).map(n=>n.getText(tree)).join('\n');
+ const functions=tree.statements.filter(n=>ts.isFunctionDeclaration(n)&&['applyGamepadTdp','onGamepadTdpDelta','gamepadTdpScope','dispatchGamepadTdp','continueGamepadTdp','clearGamepadTdpTickets'].includes(n.name?.text)||
+  ts.isVariableStatement(n)&&n.declarationList.declarations.some(d=>d.name.getText(tree)==='gamepadTdpTickets')).map(n=>n.getText(tree)).join('\n');
  const serial=evaluate('src/gamepad/serial.ts'),module={exports:{}},feedback=[],events=[],refresh={value:0};
  const invoke=async(name,args,options)=>{feedback.push({name,args});return handleIpc ? handleIpc(name,args,options) : name==='power.lifecycle' ? clone(wakePowerFact) : {ok:true}};
- vm.runInNewContext(transformSync(functions+'\nmodule.exports={onGamepadTdpDelta,applyGamepadTdp}',{loader:'ts',format:'cjs'}).code,{
+ vm.runInNewContext(transformSync(functions+'\nmodule.exports={onGamepadTdpDelta,applyGamepadTdp,continueGamepadTdp,clearGamepadTdpTickets}',{loader:'ts',format:'cjs'}).code,{
   module,exports:module.exports,...wakePower,AbortController,SkipApplyError:schedule.SkipApplyError,invoke,
   adjustContinuousPerformanceTdp:schedule.adjustContinuousPerformanceTdp,enqueueGamepadTaskDetached:serial.enqueueGamepadTaskDetached,globalRefreshKey:refresh,
   window:{dispatchEvent:e=>events.push(e)},CustomEvent:class{constructor(type,options){this.type=type;this.detail=options?.detail}},console:{error(...args){if(process.env.YMCC_TDP_TEST_TRACE)console.error(...args)}},
  });
  const scope=()=>[wakePowerFact.generation,wakePowerFact.suspendSerial,wakePowerFact.observedNotificationSequence];
- return {feedback,events,refresh,apply:(delta,id)=>module.exports.applyGamepadTdp(delta,id??'direct',scope()),
+ const stop=wakePower.onSharedPowerLifecycle(module.exports.continueGamepadTdp,{observeSuspendSerial:true,observeNotificationSequence:true});
+ return {feedback,events,refresh,apply:(delta,id)=>module.exports.applyGamepadTdp(delta,id??'direct',scope(),wakePower.getSharedPowerLifecycle()?.admissionRevision??0),
   press:(delta,feedbackId,powerScope=scope())=>module.exports.onGamepadTdpDelta({detail:{delta,feedbackId,powerScope}}),
-  idle:()=>serial.enqueueGamepadTask(async()=>{}),pending:serial.gamepadSerialPending};
+  idle:()=>serial.enqueueGamepadTask(async()=>{}),pending:serial.gamepadSerialPending,stop:()=>{stop();module.exports.clearGamepadTdpTickets();}};
 }
 if(process.argv.includes('--gamepad-tdp-power-scope-only')) {
  const out=process.argv[2];assert(out&&!out.startsWith('--'),'Expected an evidence directory');
  const results=[];
  const defer=()=>{let release;const pending=new Promise(resolve=>{release=resolve});return {pending,release}};
  const within=async promise=>{let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('serial task did not settle')),600)})])}finally{clearTimeout(timer)}};
- for(const scenario of ['claim-reply','held-snapshot','held-validation-snapshot','native-ingress-before-save','save-settled','silent-native-after-save','held-write','completion-refused','metadata','cache-behind','unbound-event','steps-and-bounds','burst-banks']) {
+ for(const scenario of ['claim-reply','held-snapshot','held-validation-snapshot','same-scope-claim','same-scope-snapshot','native-ingress-before-save','save-settled','silent-native-after-save','held-write','unmount-held-claim','unmount-held-write','completion-refused','metadata','cache-behind','ticket-before-ready','ticket-before-ready-superseded','ticket-before-ready-unmount','unbound-event','steps-and-bounds','burst-banks']) {
   const schedule=freshSchedule();game=null;side='ac';source.value='ac';residentOwner=null;
   settings.performanceSchedule={controls:models.normalizeContinuousControls({ac:{mode:'manual',tdp:20}}),configured:true,enabled:true};
   writes.length=0;
   publishWakePower({phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:wakePowerFact.generation+1,suspendSerial:wakePowerFact.suspendSerial+1,observedNotificationSequence:wakePowerFact.observedNotificationSequence+1});
-  const off=wakePower.onSharedPowerLifecycle(()=>{},{observeSuspendSerial:true,observeNotificationSequence:true});
+  const sameScope=scenario.startsWith('same-scope-');
+  const holdClaim=['claim-reply','same-scope-claim','ticket-before-ready','unmount-held-claim'].includes(scenario);
+  const off=wakePower.onSharedPowerLifecycle(state=>{
+   if(sameScope&&state.notificationPending)publishWakePower({notificationPending:false});
+  },{observeSuspendSerial:true,observeNotificationSequence:true});
   await new Promise(setImmediate);
   const arrived=defer(),reply=defer(),advance=()=>publishWakePower({phase:'suspending',hardwareWritesAllowed:false,suspendSerial:wakePowerFact.suspendSerial+1,observedNotificationSequence:wakePowerFact.observedNotificationSequence+1});
   const ready=()=>publishWakePower({phase:'ready',hardwareWritesAllowed:true,generation:wakePowerFact.generation+1});
-  const app=gamepadTdpApp(schedule,async(name,{id})=>{
-   if(name==='input.shortcutAction.claim'&&id==='old'&&scenario==='claim-reply'){arrived.release();await reply.pending;}
+  let oldClaimSignal;
+  const app=gamepadTdpApp(schedule,async(name,{id},options)=>{
+   if(name==='input.shortcutAction.claim'&&id==='old'&&holdClaim){oldClaimSignal=options.signal;arrived.release();await reply.pending;}
    if(name==='input.shortcutAction.complete'&&scenario==='completion-refused')return {ok:false};
    return name==='power.lifecycle'?clone(wakePowerFact):{ok:true};
   });
   try {
    const before=JSON.stringify(settings), watts=()=>settings.performanceSchedule.controls.ac.tdp;
    const assertOldQuiet=()=>{assert.equal(app.events.length,0,'old UI success');assert.equal(app.feedback.filter(f=>f.name==='input.shortcutAction.complete').length,0,'old result publication');};
-   if(['claim-reply','held-snapshot','held-validation-snapshot'].includes(scenario)){
+   if(sameScope||['claim-reply','held-snapshot','held-validation-snapshot'].includes(scenario)){
     let reads=0;
-    if(scenario!=='claim-reply')beforeTdpSnapshot=async()=>{if(++reads!==(scenario==='held-snapshot'?1:2))return;arrived.release();await reply.pending};
-    app.press(2,'old');await within(arrived.pending);advance();ready();app.press(1,'new');await within(app.idle());
+    if(!holdClaim)beforeTdpSnapshot=async()=>{if(++reads!==(scenario==='held-validation-snapshot'?2:1))return;arrived.release();await reply.pending};
+    app.press(2,'old');await within(arrived.pending);
+    if(sameScope){app.press(2,'queued-old');publishWakePower({notificationPending:true});}else{advance();ready();}
+    app.press(1,'new');await within(app.idle());
     assert.equal(watts(),21,'only the new press saves');assert.equal(writes.filter(w=>w.kind==='tdp').length,1);
     assert.equal(app.events.length,1);assert.equal(app.feedback.some(f=>f.args.id==='old'&&f.name==='input.shortcutAction.complete'),false);
+    assert.equal(app.feedback.some(f=>f.args.id==='queued-old'),false);
     reply.release();await new Promise(setImmediate);assert.equal(watts(),21);
    } else if(scenario==='native-ingress-before-save'){
     beforeTdpSnapshot=async()=>{beforeTdpSnapshot=null;wakePowerFact={...wakePowerFact,notificationPending:true,observedNotificationSequence:wakePowerFact.observedNotificationSequence+1};};
@@ -119,13 +135,43 @@ if(process.argv.includes('--gamepad-tdp-power-scope-only')) {
    } else if (scenario==='save-settled'||scenario==='silent-native-after-save'){
     afterSettingsCommit=()=>{if(scenario==='save-settled')advance();else wakePowerFact={...wakePowerFact,notificationPending:true,observedNotificationSequence:wakePowerFact.observedNotificationSequence+1}};
     app.press(2,'old');await within(app.idle());assert.equal(watts(),22);assert.equal(writes.length,0,'completed save did not authorize a hardware write');assertOldQuiet();
+   } else if(scenario==='unmount-held-claim'){
+    app.press(2,'old');await within(arrived.pending);app.stop();
+    assert.equal(oldClaimSignal.aborted,true,'unmount must retire the outstanding claim wait');
+    await within(app.idle());reply.release();await new Promise(setImmediate);
+    assert.equal(watts(),20);assert.equal(writes.length,0);assertOldQuiet();
+   } else if(scenario==='unmount-held-write'){
+    afterTdpDispatch=async()=>{arrived.release();await reply.pending};app.press(2,'old');await within(arrived.pending);
+    app.stop();let finished=false;const end=app.idle().then(()=>{finished=true});await new Promise(setImmediate);
+    assert.equal(finished,false,'unmount must not release an already submitted write');
+    reply.release();await within(end);assert.equal(watts(),22);assert.equal(writes.filter(w=>w.kind==='tdp').length,1);assertOldQuiet();
    } else if(scenario==='held-write'){
     afterTdpDispatch=async()=>{arrived.release();await reply.pending};app.press(2,'old');await within(arrived.pending);advance();ready();
     let finished=false;const end=app.idle().then(()=>{finished=true});await new Promise(setImmediate);assert.equal(finished,false,'dispatched write still owns its receipt');
     reply.release();await within(end);assert.equal(watts(),22);assert.equal(writes.filter(w=>w.kind==='tdp').length,1);assert.equal(writes.filter(w=>w.kind==='cpu').length,0);assertOldQuiet();
+   } else if(scenario==='ticket-before-ready'){
+    app.press(2,'old');await within(arrived.pending);
+    const scope=[wakePowerFact.generation+1,wakePowerFact.suspendSerial+1,wakePowerFact.observedNotificationSequence+1];
+    app.press(1,'new',scope);app.press(1,'new',scope);
+    await within(app.idle());
+    assert.equal(oldClaimSignal.aborted,true,'new scope did not retire the old claim wait');
+    assert.equal(watts(),20);assert.equal(writes.length,0);assertOldQuiet();
+    assert(!app.feedback.some(f=>f.args.id==='new'),'new ticket claimed before Ready');
+    publishWakePower({generation:scope[0],suspendSerial:scope[1],observedNotificationSequence:scope[2]});
+    await within(app.idle());
+    assert.equal(watts(),21);assert.equal(writes.filter(w=>w.kind==='tdp').length,1);assert.equal(app.events.length,1);
+    reply.release();await new Promise(setImmediate);assert.equal(watts(),21);
+   } else if(scenario.startsWith('ticket-before-ready-')){
+    const scope=[wakePowerFact.generation+1,wakePowerFact.suspendSerial+1,wakePowerFact.observedNotificationSequence+1];
+    app.press(1,'new',scope);
+    if(scenario.endsWith('unmount'))app.stop();
+    const step=scenario.endsWith('unmount')?0:1;
+    publishWakePower({generation:scope[0]+step,suspendSerial:scope[1]+step,observedNotificationSequence:scope[2]+step});
+    await new Promise(setImmediate);await within(app.idle());
+    assert.equal(watts(),20);assert.equal(writes.length,0);assert.equal(app.feedback.length,0);
    } else if(scenario==='cache-behind'){
     wakePowerFact={...wakePowerFact,generation:wakePowerFact.generation+1,suspendSerial:wakePowerFact.suspendSerial+1,observedNotificationSequence:wakePowerFact.observedNotificationSequence+1,publicationRevision:wakePowerFact.publicationRevision+1};
-    app.press(1,'current');await within(app.idle());assert.equal(watts(),21);assert.equal(app.events.length,1);
+    app.press(1,'current');await new Promise(setImmediate);await within(app.idle());assert.equal(watts(),21);assert.equal(app.events.length,1);
    } else if(scenario==='completion-refused'){
     app.press(2,'old');await within(app.idle());assert.equal(watts(),22);assert.equal(writes.filter(w=>w.kind==='tdp').length,1);
     assert.equal(app.feedback.filter(f=>f.name==='input.shortcutAction.complete').length,1);assert.equal(app.events.length,0);assert.equal(app.refresh.value,0);
@@ -140,7 +186,7 @@ if(process.argv.includes('--gamepad-tdp-power-scope-only')) {
    }
    results.push({scenario,pass:true});
   } catch(error) {results.push({scenario,pass:false,error:String(error.stack??error)});}
-  finally {beforeTdpSnapshot=afterSettingsCommit=afterTdpDispatch=null;reply.release();await within(app.idle());off();}
+  finally {beforeTdpSnapshot=afterSettingsCommit=afterTdpDispatch=null;reply.release();await within(app.idle());app.stop();off();}
  }
  const pass=results.every(r=>r.pass);fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'result.json'),JSON.stringify({pass,results},null,2));
  for(const r of results)console.log(`${r.pass?'PASS':'FAIL'} ${r.scenario}${r.pass?'':' '+r.error.split('\n')[0]}`);
@@ -175,7 +221,10 @@ if(process.argv.includes('--fps-commit-scope-only')) {
 }
 if(process.argv.includes('--wake-admission-only')) {
  const out=process.argv[2];assert(out&&!out.startsWith('--'),'Explicit wake admission evidence directory required');
- const off=wakePower.onSharedPowerLifecycle(()=>{});
+ let reenterReady=false;
+ const off=wakePower.onSharedPowerLifecycle(state=>{
+  if(reenterReady&&state.notificationPending)publishWakePower({notificationPending:false});
+ });
  const flush=()=>new Promise(resolve=>setImmediate(resolve));
  await flush();assert(wakePower.isSharedPowerLifecycleAdmitted(wakePower.getSharedPowerLifecycle()));
  settings.input={};
@@ -211,6 +260,31 @@ if(process.argv.includes('--wake-admission-only')) {
  assert.equal(writes.filter(row=>row.kind==='cpu').length,0);
  assert.equal(schedule.isPerformanceScheduleBusy(),false);
  writes.length=0;
+ const architectureEntered=defer(),architectureRelease=defer(),readArchitecture=yeman.detectCoreArchitecture;
+ let architectureReads=0,architectureResult,architectureSignal,nextArchitectureResult;
+ yeman.detectCoreArchitecture=async signal=>{
+  if(++architectureReads===1){architectureSignal=signal;architectureEntered.resolve();await architectureRelease.promise;}
+  return readArchitecture(signal);
+ };
+ const oldArchitecture=schedule.restorePerformanceScheduleAfterWake('ac',false,()=>admitted).then(value=>{architectureResult=value;});
+ let nextArchitecture;
+ try{
+  await Promise.race([architectureEntered.promise,flush()]);assert.equal(architectureReads,1);
+  assert.equal(writes.filter(row=>row.kind==='tdp').length,1);
+  assert.equal(writes.filter(row=>row.kind==='cpu').length,1);
+  assert.equal(writes.filter(row=>row.kind==='core').length,0);
+  publishWakePower({generation:wakePowerFact.generation+1,suspendSerial:wakePowerFact.suspendSerial+1,
+    observedNotificationSequence:wakePowerFact.observedNotificationSequence+1});await flush();
+  assert.equal(architectureResult,'unconfirmed','retired architecture read must release the queue after the issued writes have settled');
+  assert.equal(architectureSignal?.aborted,true);
+  assert.equal(writes.filter(row=>row.kind==='tdp').length,1);
+  nextArchitecture=schedule.restorePerformanceScheduleAfterWake('ac',false,()=>admitted).then(value=>{nextArchitectureResult=value;});
+  await flush();assert.equal(nextArchitectureResult,'settled');assert.equal(architectureReads,2);
+  assert.equal(writes.filter(row=>row.kind==='tdp').length,2);
+  const completed=clone(writes);
+  architectureRelease.resolve();await oldArchitecture;await flush();assert.deepEqual(clone(writes),completed);
+ }finally{architectureRelease.resolve();await oldArchitecture;await nextArchitecture;yeman.detectCoreArchitecture=readArchitecture;}
+ writes.length=0;
  admitted=true;
  game={pid:79,processCreated:'134400010000000079',name:'wakegame',path:'C:\\Games\\wakegame.exe',source:'whitelist'};
  gameStatusCurrent=false;
@@ -221,6 +295,7 @@ if(process.argv.includes('--wake-admission-only')) {
  gameStatusCurrent=true;
  assert.equal(await schedule.restorePerformanceScheduleAfterWake('ac',false,()=>admitted),'settled');
  assert.equal(writes.filter(row=>row.kind==='tdp').length,1);
+ for(const sameScope of [false,true]){
  writes.length=0;
  const coreEntered=defer(),coreRelease=defer(),readCore=gameCore.detectGameCorePolicy;
  let reads=0,firstResult,nextResult,oldSignal;
@@ -230,14 +305,42 @@ if(process.argv.includes('--wake-admission-only')) {
  try{
   await coreEntered.promise;publishWakePower({});await flush();
   assert.equal(firstResult,undefined,'publication-only Ready must leave the original read current');
-  publishWakePower({observedNotificationSequence:wakePowerFact.observedNotificationSequence+1});await flush();
-  assert.equal(firstResult,'retry-on-ready','retired core read must return the original queue slot before its reply');
+  if(sameScope){reenterReady=true;publishWakePower({notificationPending:true});reenterReady=false;}
+  else publishWakePower({observedNotificationSequence:wakePowerFact.observedNotificationSequence+1});
+  await flush();
+  assert.equal(firstResult,'retry-on-ready',`${sameScope?'same-scope readmission':'new sequence'} must retire the core read before its reply`);
   assert.equal(oldSignal?.aborted,true);
   assert.deepEqual(writes,[]);
   next=schedule.restorePerformanceScheduleAfterWake('ac',false,()=>admitted).then(value=>{nextResult=value;});
   await flush();assert.equal(nextResult,'settled');assert.equal(reads,2);assert.equal(writes.filter(row=>row.kind==='tdp').length,1);
   coreRelease.resolve();await old;await next;assert.equal(writes.filter(row=>row.kind==='tdp').length,1);
  }finally{coreRelease.resolve();await old;await next;gameCore.detectGameCorePolicy=readCore;}
+ }
+ for(const checkpoint of ['settings','custom file']){
+ writes.length=0;
+ const checkpointEntered=defer(),checkpointRelease=defer(),readSettings=repository.readPerformanceScheduleSettings;
+ let heldCheckpoint=false,checkpointResult,newCheckpointResult,customReads=0,customSignal;
+ if(checkpoint==='settings')repository.readPerformanceScheduleSettings=async includeStartup=>{
+  if(includeStartup&&!heldCheckpoint){heldCheckpoint=true;checkpointEntered.resolve();await checkpointRelease.promise;}
+  return readSettings(includeStartup);
+ };
+ else beforeCustomFileRead=async(file,options)=>{
+  if(file===sourcePath&&++customReads===3){customSignal=options?.signal;heldCheckpoint=true;checkpointEntered.resolve();await checkpointRelease.promise;}
+ };
+ const duringCheckpoint=schedule.restorePerformanceScheduleAfterWake('ac',false,()=>admitted).then(value=>{checkpointResult=value;});
+ let newCheckpoint;
+ try{
+  await Promise.race([checkpointEntered.promise,flush()]);assert(heldCheckpoint);
+  assert.deepEqual(writes,[]);
+  publishWakePower({observedNotificationSequence:wakePowerFact.observedNotificationSequence+1});await flush();
+  assert.equal(checkpointResult,'retry-on-ready',`the retired ${checkpoint} checkpoint must release the queue before its reply`);
+  if(checkpoint==='custom file')assert.equal(customSignal?.aborted,true);
+  newCheckpoint=schedule.restorePerformanceScheduleAfterWake('ac',false,()=>admitted).then(value=>{newCheckpointResult=value;});
+  await flush();assert.equal(newCheckpointResult,'settled');assert.equal(writes.filter(row=>row.kind==='tdp').length,1);
+  const count=writes.length;
+  checkpointRelease.resolve();await duringCheckpoint;await flush();assert.equal(writes.length,count);
+ }finally{checkpointRelease.resolve();await duringCheckpoint;await newCheckpoint;repository.readPerformanceScheduleSettings=readSettings;beforeCustomFileRead=undefined;}
+ }
  game=null;
  settings.performanceSchedule={configured:true,enabled:true,controls:{ac:models.defaultContinuousBank('ac'),dc:models.defaultContinuousBank('dc')}};
  assert.equal(await schedule.restorePerformanceScheduleAfterWake('ac',false,()=>admitted),'settled');
@@ -249,7 +352,8 @@ if(process.argv.includes('--wake-admission-only')) {
   coreWrites.push({side,mode,scope:scope&&Array.from(scope)});
   if(flip){
    flip=false;
-   publishWakePower({generation:5,suspendSerial:1,observedNotificationSequence:wakePowerFact.observedNotificationSequence+1});
+   publishWakePower({generation:wakePowerFact.generation+1,suspendSerial:wakePowerFact.suspendSerial+1,
+    observedNotificationSequence:wakePowerFact.observedNotificationSequence+1});
    await flush();
   }
  };
@@ -281,6 +385,10 @@ if(process.argv.includes('--wake-admission-only')) {
  }
  fs.mkdirSync(out,{recursive:true});
  const rows=['revoked before actions; current wake can reapply once','revoked after TDP dispatch; later CPU phase stopped and original TDP not replayed','unconfirmed non-Steam identity returns a zero-action retry and the confirmed target can resume','same-generation Ready retires a held pre-dispatch core read while publication-only Ready preserves it','resident core update cannot activate on a newer sleep boundary; a rebuilt owner completes once'];
+ rows.push('retired final settings checkpoint releases the queue before its reply and cannot replay writes');
+ rows.push('retired final custom file checkpoint releases both queues before its reply and cannot replay writes');
+ rows.push('retired post-write architecture read releases the queue without replaying the settled writes');
+ rows.push('same-scope readmission retires a held core read and the successor writes once');
  fs.writeFileSync(path.join(out,'wake-admission.json'),JSON.stringify({pass:true,rows},null,2),{flag:'wx'});
  console.log(JSON.stringify({pass:true,rows}));process.exit(0);
 }

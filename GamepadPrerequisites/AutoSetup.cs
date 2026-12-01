@@ -19,6 +19,8 @@ internal static partial class Program
     // Official 1.1.50.0 package observed after its MSI removed the root device.
     const string LegacyHidHideInfSha = "8BC2D15ADE0CF1F43363F85295F9416FA87ED50F94DF25FD48F83587B0F9E2DE";
     const string LegacyHidHideSysSha = "8698BB98850ADC15459BC70E08DB27122C206607B2FE93630E344B9397E76614";
+    // The signed kernel image left behind by the bundled 1.5.230 product.
+    const string BundledHidHideSysSha = "E3BB8B6A4E4FF90290B34E710EDBEF88CF71CEC6BA0CADCB8E1685D5DD65DDB2";
     static readonly Version LegacyHidHideResidueVersion = new(1,1,50,0);
     static int StartupOwnerPid;
     static string StartupRoot = "";
@@ -211,8 +213,20 @@ internal static partial class Program
     static bool CanInstallAfterHidHideCleanup(HidHideFacts facts, bool allowLegacyDisk) => !facts.Evidence ||
         (allowLegacyDisk && HidHideLegacyFileOnly(facts));
 
+    static bool HidHideBundledFileOnly(HidHideFacts facts) => !facts.Present && !facts.Running && !facts.Stopped &&
+        facts.DriverFile && facts.DriverVersion==MinimumHidHideDriver && !facts.Cli && !facts.Repository &&
+        facts.Filters.Length==0 && facts.Products.Length==0 && facts.Packages.Length==0;
+
+    static string HidHideFileOnlyDecision(bool prepare, bool admin, bool clients, bool usbipRebootPending) =>
+        !prepare ? "PRESENT_NOT_READY_NO_REINSTALL" : usbipRebootPending ? "UPGRADE_DEFERRED" :
+        !admin ? "UPGRADE_ADMIN_REQUIRED" : clients ? "UPGRADE_CLOSE_APPS" : "INSTALL_FILE_ONLY_RESIDUE";
+
+    static string HidHidePendingFileProof(object? value) => value is null ? "clear" : value is not string[] paths ?
+        "pending-file-list-unrecognized" : paths.Any(path=>path.Contains("hidhide",StringComparison.OrdinalIgnoreCase)) ?
+        "pending-hidhide-file-operation" : "clear";
+
     const string HidHideDeviceInventoryCommand = "/enum-devices /drivers /services /stack /deviceids /format xml";
-    static string HidHideDeviceReferences(string xml, string? published)
+    static string HidHideDeviceReferences(string xml, string? published, bool includeRootInstance = false)
     {
         if (xml.Length>8*1024*1024) return "device-inventory-oversize";
         var root=XDocument.Parse(xml.TrimStart('\ufeff')).Root;
@@ -222,6 +236,7 @@ internal static partial class Program
             return "device-inventory-unrecognized";
         bool Reference(string? s) => s is not null && (s.Equals("HidHide",StringComparison.OrdinalIgnoreCase) ||
             s.Equals(@"ROOT\HIDHIDE",StringComparison.OrdinalIgnoreCase) ||
+            (includeRootInstance && s.StartsWith(@"ROOT\HIDHIDE\",StringComparison.OrdinalIgnoreCase)) ||
             s.Equals("hidhide.inf",StringComparison.OrdinalIgnoreCase) ||
             (published is not null && s.Equals(published,StringComparison.OrdinalIgnoreCase)));
         return root.Descendants().Any(x=>Reference(x.HasElements ? null : x.Value) || x.Attributes().Any(a=>Reference(a.Value)))
@@ -245,6 +260,31 @@ internal static partial class Program
             }
         }
         return true;
+    }
+
+    static string VerifyHidHideBundledFileOnly(RegistryKey machine, string system)
+    {
+        try {
+            string path=Path.Combine(system,"drivers","HidHide.sys");
+            var file=new FileInfo(path);
+            if ((file.Attributes&FileAttributes.ReparsePoint)!=0 || file.Length!=59088 || FileSha(path)!=BundledHidHideSysSha)
+                return "bundled-sys-identity-unverified";
+            var inventory=Pnp(HidHideDeviceInventoryCommand.Split(' '));
+            if (inventory.Exit!=0 || inventory.TimedOut) return "device-inventory-failed";
+            string references=HidHideDeviceReferences(inventory.Output,null,includeRootInstance:true);
+            if (references!="clear") return references;
+            if (!HidHideDeviceFiltersClear(machine)) return "device-filter-reference";
+            using var session=machine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager");
+            if (session is null) return "pending-file-list-unavailable";
+            foreach (string name in new[]{"PendingFileRenameOperations","PendingFileRenameOperations2"}) {
+                string pending=HidHidePendingFileProof(session.GetValue(name));
+                if (pending!="clear") return pending;
+            }
+            using var service=machine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\HidHide");
+            return service is null && !HidHideService().Present ? "verified" : "service-still-present";
+        } catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException or System.Xml.XmlException or InvalidOperationException or Win32Exception) {
+            return "inventory-error:"+e.GetType().Name;
+        }
     }
 
     enum HidHideLegacyServiceAction { VerifyDemandStart, RetireDisabled, VerifyAbsent }
@@ -409,7 +449,11 @@ internal static partial class Program
             result["hidhideUninstallSkippedReason"]="official-legacy-msi-not-uniquely-verified";
             return ("UNINSTALL_IDENTITY_UNVERIFIED",0);
         }
-        if (decision is not ("INSTALL_FRESH" or "UNINSTALL_LEGACY" or "INSTALL_AFTER_UNINSTALL" or "RETIRE_INACTIVE_PACKAGE" or "VERIFY_ORPHAN_BEFORE_REBOOT")) {
+        if (!installerUninstallOnly && transaction is null && decision=="PRESENT_NOT_READY_NO_REINSTALL" && HidHideBundledFileOnly(facts)) {
+            result["hidhideFileOnlyResidueCandidate"]=true;
+            decision=HidHideFileOnlyDecision(prepare,admin,clients.Length!=0,usbipRebootPending);
+        }
+        if (decision is not ("INSTALL_FRESH" or "UNINSTALL_LEGACY" or "INSTALL_AFTER_UNINSTALL" or "RETIRE_INACTIVE_PACKAGE" or "VERIFY_ORPHAN_BEFORE_REBOOT" or "INSTALL_FILE_ONLY_RESIDUE")) {
             // The CLI warning still applies; this inventory can only seed HIDMaestro's first read.
             canOfferInitialInventory=CanOfferHidHideInventory(facts,decision,transaction is not null);
             return (decision,0);
@@ -467,6 +511,26 @@ internal static partial class Program
         string system=Environment.GetFolderPath(Environment.SpecialFolder.System);
         var before=Inspect("Preflight");
         if (!CanMutate()) return (decision=="INSTALL_FRESH" ? "CLOSE_CONTROLLER_APPS_FIRST" : "UPGRADE_CLOSE_APPS",0);
+        if (decision=="INSTALL_FILE_ONLY_RESIDUE") {
+            string proof=HidHideBundledFileOnly(before) ? VerifyHidHideBundledFileOnly(machine,system) : "inventory-changed";
+            result["hidhideFileOnlyResidueProof"]=proof;
+            if (proof!="verified") return ("PRESENT_NOT_READY_NO_REINSTALL",0);
+            if (!CanMutate()) return ("UPGRADE_CLOSE_APPS",0);
+            if (YeManCC.UsbipMaintenanceState.CurrentBootSessionIdentity is null && !YeManCC.UsbipMaintenanceState.PrepareBootSessionIdentity())
+                return ("UPGRADE_BOOT_UNVERIFIED",0);
+            // One owner and one journal: never run uninstall or delete the residual file here.
+            if (!TryBeginRepair("installing")) return ("UPGRADE_JOURNAL_UNAVAILABLE",0);
+            int code=Run(installer,HidHideArguments(report+".hidhide.log"),"Installer");
+            Mark(InstallerSuccess(code) ? "reboot-after-install" : "install-failed",code);
+            if (!InstallerSuccess(code)) return ("UPGRADE_INSTALL_FAILED",0);
+            if (NeedsReboot(code)) return ("REBOOT_REQUIRED",0);
+            var afterInstall=Inspect("AfterFileOnlyInstall");
+            if (!afterInstall.Current || !afterInstall.Running) return ("REBOOT_REQUIRED",0);
+            using var key=machine.OpenSubKey(HidHideRepairKey,writable:true)!;
+            key.DeleteValue("State"); key.Flush();
+            result["hidhideTransactionCompleted"]=true;
+            return ("READY",0);
+        }
         if (decision=="VERIFY_ORPHAN_BEFORE_REBOOT") {
             if (orphan is null || orphan!=SelectManualUninstallResidue(before)) return ("UNINSTALL_IDENTITY_UNVERIFIED",0);
             string proof=VerifyLegacyHidHideDisk(machine,system,orphan,HidHideLegacyServiceAction.VerifyDemandStart);
@@ -852,6 +916,22 @@ internal static partial class Program
             "successful PnP and service cleanup can resume installation without reinstalling or replaying cleanup");
         Check(SelectManualUninstallResidue(disk) is null && SelectManualUninstallResidue(clean) is null &&
             SelectManualUninstallResidue(current) is null,"orphan recovery does not accept file-only, fresh or current installations");
+        var bundledDisk=disk with { DriverVersion=MinimumHidHideDriver };
+        Check(HidHideBundledFileOnly(bundledDisk) && !HidHideBundledFileOnly(disk) && !HidHideBundledFileOnly(clean) &&
+            !HidHideBundledFileOnly(current),"only the bundled version with a file and no installed product is a file-only candidate");
+        foreach (var blocked in new[]{bundledDisk with { Present=true },bundledDisk with { Running=true },bundledDisk with { Stopped=true },
+            bundledDisk with { Cli=true },bundledDisk with { Repository=true },bundledDisk with { Packages=[oldPackage] },
+            bundledDisk with { Products=[oldProduct] },bundledDisk with { Filters=["class:UpperFilters"] },
+            bundledDisk with { DriverVersion=null },bundledDisk with { DriverVersion=new Version(1,4,182,0) }})
+            Check(!HidHideBundledFileOnly(blocked),"no file-only recovery for any other ownership evidence or version");
+        Check(HidHideFileOnlyDecision(true,true,false,false)=="INSTALL_FILE_ONLY_RESIDUE","prepare can recover the bundled file-only residue");
+        Check(HidHideFileOnlyDecision(false,true,false,false)=="PRESENT_NOT_READY_NO_REINSTALL","check does not recover the residue");
+        Check(HidHideFileOnlyDecision(true,false,false,false)=="UPGRADE_ADMIN_REQUIRED","residue recovery needs elevation");
+        Check(HidHideFileOnlyDecision(true,true,true,false)=="UPGRADE_CLOSE_APPS","residue recovery leaves live clients alone");
+        Check(HidHideFileOnlyDecision(true,true,false,true)=="UPGRADE_DEFERRED","residue recovery waits for pending USB/IP reboot");
+        Check(HidHidePendingFileProof(null)=="clear" && HidHidePendingFileProof(new[]{@"\??\C:\Windows\other.dll"})=="clear","unrelated pending work does not block this path");
+        Check(HidHidePendingFileProof(new[]{@"\??\C:\Windows\System32\Drivers\HIDHIDE.sys",""})=="pending-hidhide-file-operation","HidHide pending delete blocks recovery");
+        Check(HidHidePendingFileProof("invalid")=="pending-file-list-unrecognized","unverified registry format blocks recovery");
         Check(HidHideRepairDecision(uninstall,nextBoot,disk)=="UNINSTALL_RESIDUE","disk pair alone does not authorize installation");
         Check(HidHideRepairDecision(cleanup,nextBoot,disk)=="INSTALL_AFTER_UNINSTALL","committed cleanup resumes without re-deletion after a blocked install");
         Check(HidHideRepairDecision(cleanup with { LegacyDiskTakeover=false },nextBoot,disk)=="UNINSTALL_RESIDUE","INF-only cleanup cannot authorize takeover of a service");
@@ -863,6 +943,8 @@ internal static partial class Program
         Check(HidHideDeviceReferences(DeviceXml("<DriverName>OEM78.INF</DriverName>"),"oem78.inf")=="device-reference","disconnected device still binds observed INF");
         Check(HidHideDeviceReferences(DeviceXml("<Stack><UpperFilter>HidHide</UpperFilter></Stack>"),null)=="device-reference","device stack filter blocks takeover");
         Check(HidHideDeviceReferences(DeviceXml(@"<HardwareIds><HardwareId>ROOT\HIDHIDE</HardwareId></HardwareIds>"),null)=="device-reference","root device blocks takeover");
+        Check(HidHideDeviceReferences(DeviceXml("").Replace(@"ROOT\OTHER\0",@"ROOT\HIDHIDE\0000"),null,includeRootInstance:true)=="device-reference",
+            "file-only recovery recognizes a root instance even without its hardware id list");
         Check(HidHideDeviceReferences("<PnpUtil/>",null)=="device-inventory-unrecognized","missing device inventory fails closed");
         Check(HidHideRepairDecision(new("uninstall-failed",oldBoot,1603),nextBoot,clean)=="UNINSTALL_FAILED","failed uninstall never retries or installs");
         Check(HidHideRepairDecision(new("uninstalling",oldBoot),nextBoot,clean)=="UPGRADE_INTERRUPTED","interrupted operation never replays");

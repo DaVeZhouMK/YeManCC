@@ -34,7 +34,8 @@ function backgroundReadAdmitted(state:DynamicBackgroundState):boolean {
 const backgroundInFlight=new Map<string,{pending:Promise<DynamicBackgroundResult|null>;signal:AbortSignal}>();
 function sameBackgroundSleep(captured:SharedPowerLifecycleSnapshot,state:SharedPowerLifecycleSnapshot|null):boolean {
   return !!state&&isSharedPowerLifecycleAdmitted(state)&&captured.generation===state.generation&&
-    captured.suspendSerial===state.suspendSerial&&captured.observedNotificationSequence===state.observedNotificationSequence;
+    captured.suspendSerial===state.suspendSerial&&captured.observedNotificationSequence===state.observedNotificationSequence&&
+    (captured.admissionRevision??0)===(state.admissionRevision??0);
 }
 async function withBackgroundPower<T>(sleep:SharedPowerLifecycleSnapshot,acdc:number,fallback:T,
     run:(current:()=>boolean,signal:AbortSignal)=>Promise<T>,cancellation=new AbortController()):Promise<T>{
@@ -56,7 +57,7 @@ export async function refreshDynamicBackground(game:DetectedGame|null,fallback?:
   if(!sleep||!isSharedPowerLifecycleAdmitted(sleep))return null;
   const acdc=captureWallpaperPower();
   if(fallback&&(fallback.pid!==game.pid||fallback.processCreated!==game.processCreated))fallback=undefined;
-  const key=JSON.stringify([acdc,sleep.generation,sleep.suspendSerial,sleep.observedNotificationSequence,game.pid,game.processCreated,game.path.split('/').join(String.fromCharCode(92)).toLowerCase(),fallback?.assetId,fallback?.bindingRevision]);
+  const key=JSON.stringify([acdc,sleep.generation,sleep.suspendSerial,sleep.observedNotificationSequence,game.pid,game.processCreated,game.path.split('/').join(String.fromCharCode(92)).toLowerCase(),fallback?.assetId,fallback?.bindingRevision,sleep.admissionRevision??0]);
   const previous=backgroundInFlight.get(key);if(previous&&!previous.signal.aborted)return previous.pending;
   const cancellation=new AbortController();
   const pending=withBackgroundPower<DynamicBackgroundResult|null>(sleep,acdc,null,

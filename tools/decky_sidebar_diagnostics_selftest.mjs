@@ -17,31 +17,42 @@ if(process.argv.includes('--repair-reply-only')){
  // expression used by the mounted template, only add runtime ref unwrapping.
  const mount=vm.runInNewContext(actual,{});
  const baselineState={enabled:true,steamKnown:true,steamRunning:true,revision:21,connectionRevision:1,pid:0,phase:'waiting-manual-steam',reason:'decky-context-already-loaded'};
+ const retainedOutage={...baselineState,phase:'frontend-attached',reason:'retained-frontend-connected',mirrorConnected:true,powerReady:true,
+  recovery:{phase:'manual-required',attempted:true,reason:'official-backend-unavailable'}};
  const identity={known:true,running:true,mode:'bigpicture',pid:124,birth:'456'};
  const cases=[];
- for(const edge of ['stable-success','stable-rejection','new-connected','same-native-wire-connected','launch-blocked','new-repairable','new-power-state','steam-identity-changed','steam-mode-changed','old-state-rejected']){
+ for(const edge of ['stable-success','stable-rejection','new-connected','same-native-wire-connected','launch-blocked','new-repairable','new-power-state','steam-identity-changed','steam-mode-changed','old-state-rejected',
+  'retained-official-accepted','retained-official-refused','retained-official-cleared','retained-official-new-revision','retained-official-power-lost']){
   let release,reject;const calls=[],notices=[],steamUiState=ref({...identity});
   const api=mount({ref,computed,...module.exports,steamUiState,showNotice:msg=>notices.push(msg),deckySidebar:{repairConnection(...args){calls.push(args);return new Promise((yes,no)=>{release=yes;reject=no;});}}});
   try{
-   api.acceptDeckyState(baselineState);assert.equal(calls.length,0);
-   const request=api.repairDeckyConnection();assert.equal(api.busy(),true);assert.deepEqual(calls,[[124,'456',21]]);assert.match(api.detail(),/正在修复连接/);
-   let phase=baselineState;
+   const initial=edge.startsWith('retained-official-')?retainedOutage:baselineState;
+   api.acceptDeckyState(initial);assert.equal(calls.length,0);
+   const request=api.repairDeckyConnection();assert.equal(api.busy(),true);assert.deepEqual(calls,[[124,'456',21]]);
+   const initialDetail=api.detail();
+   let phase=initial;
    if(edge==='new-connected'||edge==='same-native-wire-connected')phase={...phase,revision:edge==='new-connected'?22:21,connectionRevision:2,pid:98,phase:'loader-started',mirrorConnected:true};
    else if(edge==='new-power-state')phase={...phase,powerReady:false};
    else if(edge==='launch-blocked')phase={...phase,revision:22,phase:'failed',reason:'launch-failed',launchStage:'shell-token-elevated',error:5};
    else if(edge==='new-repairable')phase={...phase,revision:22,pid:98,phase:'loader-started',reason:'mirror-handshake-pending'};
-   if(phase!==baselineState)api.acceptDeckyState(phase);
+   else if(edge==='retained-official-cleared')phase={...phase,recovery:undefined};
+   else if(edge==='retained-official-new-revision')phase={...phase,connectionRevision:2};
+   else if(edge==='retained-official-power-lost')phase={...phase,powerReady:false};
+   if(phase!==initial)api.acceptDeckyState(phase);
    if(edge==='old-state-rejected')api.acceptDeckyState({...baselineState,revision:20,enabled:false,phase:'disabled'});
    if(edge==='steam-identity-changed')steamUiState.value={...identity,birth:'457'};
    if(edge==='steam-mode-changed')steamUiState.value={...identity,mode:'desktop'};
    const pending=api.detail();
    if(edge==='stable-rejection'||edge==='same-native-wire-connected')reject(Error('simulated timeout'));
-   else release({ok:edge==='stable-success'||edge==='old-state-rejected'||edge==='launch-blocked',mutated:false});
+   else release({ok:edge==='stable-success'||edge==='old-state-rejected'||edge==='launch-blocked'||edge.startsWith('retained-official-')&&edge!=='retained-official-refused',mutated:false});
    await request;
    assert.equal(api.busy(),false);assert.equal(calls.length,1);
    const after=api.detail();
+   assert.match(initialDetail,/正在修复连接/);
    if(edge==='stable-rejection')assert.match(after,/正在确认恢复结果/);
    else if(edge==='stable-success'||edge==='old-state-rejected')assert.match(after,/已请求恢复，等待连接/);
+   else if(edge==='retained-official-accepted')assert.match(after,/已请求恢复，等待连接/);
+   else if(edge==='retained-official-refused')assert.match(after,/暂时无法修复/);
    else{
     const authoritative=module.exports.deckyConnectionSummary(phase).detail;
     assert.equal(after,authoritative,'late repair reply must not hide the current status');
@@ -51,7 +62,7 @@ if(process.argv.includes('--repair-reply-only')){
   }catch(error){cases.push({edge,ok:false,error:String(error),after:api.detail(),calls,notices});}
  }
  const ok=cases.every(c=>c.ok);fs.mkdirSync(path.join(out,'validation'),{recursive:true});
- fs.writeFileSync(path.join(out,'validation/REPAIR-REPLY-OWNER.json'),JSON.stringify({ok,cases,scope:'production SFC state and actual detail binding with real Vue refs; deferred native boundary is memory only; no screen/Steam acceptance',nativeCalls:0},null,2));
+ fs.writeFileSync(path.join(out,'validation/REPAIR-REPLY-OWNER.json'),JSON.stringify({ok,cases,scope:'production SFC state and actual detail binding with real Vue refs; deferred native boundary is memory only; no screen/Steam acceptance',nativeCalls:0},null,2),{flag:'wx'});
  console.log(JSON.stringify({ok,cases:cases.length,failures:cases.filter(c=>!c.ok).map(c=>c.edge)}));if(!ok)process.exitCode=1;
 }else{
 const {deckySidebarSetupFailure:format}=module.exports,cases=[],skipped=[];const launchOnly=process.argv.includes('--launch-only');const check=(name,fn)=>{if(launchOnly&&!name.startsWith('launch-')){skipped.push(name);return;}fn();cases.push(name);};

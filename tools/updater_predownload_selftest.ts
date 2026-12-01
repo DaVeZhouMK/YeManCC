@@ -12,12 +12,14 @@ function fixture(initial: Partial<PredownloadPolicy> = {}) {
   const timers = new Map<number, { at: number; fn: () => void }>(); let timerId = 0;
   let hasPackage = false, checkFail = false, prepareFail = false, cacheMissing = false, noticeAvailable = true, ackFail = false;
   let pendingCheck: (() => Promise<void>) | null = null, pendingPrepare: (() => Promise<void>) | null = null;
+  let powerScope = 0, pendingSchedule: (() => Promise<void>) | null = null, pendingNotice: (() => Promise<void>) | null = null;
   const scheduler = createUpdatePredownloadScheduler({
     now: () => now, online: () => online, canRun:()=>!gameRunning,
+    capturePolicyScope: () => { const scope = powerScope; return () => scope === powerScope; },
     timer: (fn, ms) => { const id = ++timerId; timers.set(id, { at: now + ms, fn }); return id; },
     clearTimer: id => { timers.delete(id as number); },
     readPolicy: async () => ({ ...policy }), setEnabled: async enabled => ({ ...(policy = { ...policy, enabled }) }),
-    saveSchedule: async (failureCount, nextCheckAt) => { calls.schedule++; policy = { ...policy, failureCount, nextCheckAt }; },
+    saveSchedule: async (failureCount, nextCheckAt) => { calls.schedule++; policy = { ...policy, failureCount, nextCheckAt }; await pendingSchedule?.(); },
     initialize: async () => {}, refresh: async () => { calls.refresh++; }, current: () => current,
     check: async () => {
       calls.check++; await pendingCheck?.();
@@ -35,7 +37,7 @@ function fixture(initial: Partial<PredownloadPolicy> = {}) {
       hasPackage = true; current.progress = { phase: 'downloaded', stage: 'install' }; return true;
     },
     cancel: async () => { calls.cancel++; },
-    notify: async version => { calls.notice++; calls.noticeVersions.push(version); return noticeAvailable; },
+    notify: async version => { calls.notice++; calls.noticeVersions.push(version); await pendingNotice?.(); return noticeAvailable; },
     notified: async () => { calls.ack++; if (ackFail) throw Error('disk full'); policy = { ...policy, lastNotifiedBoot: policy.bootId }; return true; },
   });
   return { scheduler, calls, timers, policy: () => policy, current: () => current,
@@ -53,13 +55,96 @@ function fixture(initial: Partial<PredownloadPolicy> = {}) {
       current={info:{...info},progress:{phase,stage:'install',installerActive:false,repairAuthorized:false,...authority}};
     },
     savedReady() { hasPackage = true; current = { info: { ...info }, progress: { phase: 'downloaded', stage: 'install' } }; },
+    savedCompletePartial() { hasPackage = true; current = { info: { ...info }, progress: { phase: 'interrupted', stage: 'download' } }; },
     checkFails(value = true) { checkFail = value; }, prepareFails(value = true) { prepareFail = value; }, missingCache(value = true) { cacheMissing = value; },
     noticeAvailable(value: boolean) { noticeAvailable = value; }, ackFails(value: boolean) { ackFail = value; },
     holdCheck(fn: () => Promise<void>) { pendingCheck = fn; }, holdPrepare(fn: () => Promise<void>) { pendingPrepare = fn; },
+    advancePower() { ++powerScope; scheduler.wake(); },
+    holdReadyStep(step: 'schedule' | 'notice', fn: (() => Promise<void>) | null) {
+      if (step === 'schedule') pendingSchedule = fn; else pendingNotice = fn;
+    },
   };
 }
 const idleTimersOnly=process.argv.includes('--idle-timers');
 if(!idleTimersOnly){
+for (const failure of [false, true]) {
+  const f = fixture();
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  f.holdPrepare(() => { enter(); return held; });
+  f.prepareFails(failure);
+  f.scheduler.start();
+  await f.advance(15000);
+  await entered;
+  f.advancePower();
+  await f.advance(1000);
+  assert.equal(f.calls.download, 1, 'a new wake cannot overtake the submitted download');
+  release();
+  await f.advance(0);
+  check('old download '+(failure?'failure':'completion')+' cannot set the new power scope deadline', () => {
+    assert.equal(f.calls.schedule, 0);
+    assert.equal(f.calls.ack, 0);
+  });
+  f.prepareFails(false);
+  await f.advance(1000);
+  check('the next power scope resumes after the old download settles', () => {
+    assert.equal(f.calls.download, failure ? 2 : 1);
+    assert.equal(f.calls.ack, 1);
+    assert.equal(f.policy().failureCount, 0);
+  });
+  f.scheduler.stop();
+}
+for (const phase of ['waiting', 'downloading'] as const) {
+  const f = fixture();
+  let retired = false;
+  const stop = f.scheduler.subscribe(state => {
+    if (retired || state.phase !== phase || (phase === 'waiting' && state.message !== '正在后台检查新版本')) return;
+    retired = true;
+    f.advancePower();
+  });
+  try {
+    await f.scheduler.run();
+    check('public power changes inside ' + phase + ' publication retire the next action', () => {
+      assert.equal(retired, true);
+      assert.equal(f.calls.check, phase === 'waiting' ? 0 : 1);
+      assert.equal(f.calls.download, 0);
+      assert.equal(f.calls.schedule, 0);
+      assert.equal(f.calls.ack, 0);
+    });
+    await f.scheduler.run();
+    check('current Ready after ' + phase + ' publication admits one transfer', () => {
+      assert.equal(f.calls.download, 1);
+      assert.equal(f.calls.ack, 1);
+    });
+  } finally { stop(); f.scheduler.stop(); }
+}
+for (const step of ['schedule', 'notice'] as const) {
+  const f = fixture();
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  f.holdReadyStep(step, () => { enter(); return held; });
+  const old = f.scheduler.run();
+  await entered;
+  f.advancePower();
+  const notices = f.calls.notice;
+  f.holdReadyStep(step, null);
+  release();
+  await old;
+  check('superseded '+step+' reply cannot publish or acknowledge an old ready notice', () => {
+    assert.equal(f.calls.notice, notices);
+    assert.equal(f.calls.ack, 0);
+    assert.equal(f.policy().lastNotifiedBoot, '');
+  });
+  await f.scheduler.run();
+  await f.scheduler.run();
+  check('current power scope recovers the ready notice after '+step+' without downloading again', () => {
+    assert.equal(f.calls.notice, notices + 1);
+    assert.equal(f.calls.ack, 1);
+    assert.equal(f.calls.download, 1);
+  });
+}
 for(const phase of ['failed','interrupted'] as const){
  for(const revision of ['new-version','same-version-new-sha'] as const){
   const f=fixture();f.savedInstall(phase);f.manifest(revision==='new-version'?'99.0.2':info.version,'B'.repeat(64));await f.scheduler.run();
@@ -93,11 +178,15 @@ for(const blocked of ['off','offline','game'] as const){
 }
 {
  const f=fixture({enabled:false,lastNotifiedBoot:'boot-A'});f.savedReady();f.offline();await f.scheduler.run();
- check('same boot app restart verifies cache offline without another notice or HTTP',()=>{assert.equal(f.calls.cache,1);assert.equal(f.calls.check,0);assert.equal(f.calls.download,0);assert.equal(f.calls.notice,0);});
+ check('same boot app restart does not hash an acknowledged cache without demand',()=>{assert.equal(f.calls.cache,0);assert.equal(f.calls.check,0);assert.equal(f.calls.download,0);assert.equal(f.calls.notice,0);});
+}
+{
+ const f=fixture({enabled:false,lastNotifiedBoot:'boot-A'});f.savedCompletePartial();f.offline();await f.scheduler.run();
+ check('acknowledged boot still recovers an interrupted download offline',()=>{assert.equal(f.calls.cache,1);assert.equal(f.calls.check,0);assert.equal(f.calls.download,0);assert.equal(f.calls.notice,0);assert.equal(f.current().progress.phase,'downloaded');});
 }
 {
  const f=fixture({enabled:false,lastNotifiedBoot:'boot-previous'});f.savedReady();f.offline();await f.scheduler.run();await f.scheduler.run();
- check('next boot emits one ready notice even when automatic downloading is disabled',()=>{assert.equal(f.calls.notice,1);assert.equal(f.calls.ack,1);assert.equal(f.calls.check,0);});
+ check('next boot verifies the cache before notifying even with downloads disabled',()=>{assert.equal(f.calls.cache,1);assert.equal(f.calls.notice,1);assert.equal(f.calls.ack,1);assert.equal(f.calls.check,0);});
 }
 {
  const f=fixture();f.noticeAvailable(false);await f.scheduler.run();await f.scheduler.run();
@@ -218,8 +307,15 @@ else {
  }
  {
   const f=fixture({enabled:false,lastNotifiedBoot:'boot-A'});f.savedReady();f.offline();f.scheduler.start();await f.advance(15000);
-  check('disabled acknowledged cache retains its proof expiry deadline',()=>{assert.equal(f.calls.cache,1);assert.equal(delay(f),interval);});
+  check('disabled acknowledged cache creates no proof timer on restart',()=>{assert.equal(f.calls.cache,0);assert.equal(f.timers.size,0);});
   const late=[...f.timers.values()];f.scheduler.stop();const before={...f.calls};for(const t of late)t.fn();for(let i=0;i<100;i++)await Promise.resolve();assert.equal(f.timers.size,0);assert.deepEqual(f.calls,before);
+ }
+ {
+  const f=fixture({lastNotifiedBoot:'boot-A',nextCheckAt:1000000000+interval});f.savedReady();f.scheduler.start();await f.advance(15000);
+  check('acknowledged cache leaves only the scheduled check deadline',()=>{assert.equal(f.calls.cache,0);assert.equal(f.calls.check,0);assert.equal(delay(f),interval-15000);});
+  await f.advance(interval-15000);
+  check('scheduled check still verifies an acknowledged cache before reuse',()=>{assert.equal(f.calls.cache,1);assert.equal(f.calls.check,1);assert.equal(f.calls.download,0);assert.equal(f.calls.notice,0);});
+  f.scheduler.stop();
  }
  {
   const f=fixture();f.scheduler.start();await f.advance(15000);f.scheduler.invalidateCache();await f.advance(30000);

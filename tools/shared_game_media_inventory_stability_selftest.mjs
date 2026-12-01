@@ -88,6 +88,20 @@ async function currentGameAdmissionProbe(){
    check(f.submissions.length===1&&f.submissions[0].targets[0].appId===1&&f.queries.length===2,'the late old reply and repeated Ready cannot enroll or retry');
   });
   const admittedNotice=observedNotificationSequence=>({phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence,known:true,hardwareWritesAllowed:true,notificationPending:false});
+  await run('same-scope-readmission-replaces-held-game-identity',async f=>{
+   clock=123000;f.game(game());const old=f.queries[0];
+   f.lifecycle({...admittedNotice(1),publicationRevision:2});await flush();
+   check(f.queries.length===1&&!old.signal.aborted,'publication alone preserves the identity read');
+   clock=456000;const ready={...admittedNotice(1),publicationRevision:4,admissionRevision:1};
+   f.lifecycle(ready);await flush();
+   check(old.signal.aborted&&f.queries.length===2,'same Native scope with a new admission revision replaces the old identity read');
+   old.resolve({appId:99,executable:old.game.path,verified:true});await flush();
+   check(f.submissions.length===0,'the old reply cannot enroll media');
+   f.queries[1].resolve();await flush();f.lifecycle(ready);await flush();
+   check(f.submissions.length===1&&f.submissions[0].targets[0].appId===1&&f.submissions[0].targets[0].lastPlayed===123000&&f.queries.length===2,'current identity enrolls once with the original play observation');
+   f.lifecycle({...ready,publicationRevision:6,admissionRevision:2});await flush();
+   check(f.queries.length===2&&f.submissions.length===1,'a later readmission does not replay a settled enrollment');
+  });
   await run('new-sequence-reconfirms-held-game-before-enrollment',async f=>{
    clock=123000;f.game(game());const old=f.queries[0];f.confirmations=[];
    clock=456000;f.lifecycle(admittedNotice(2));await flush();
@@ -133,7 +147,17 @@ async function sharedSteamInventoryProbe(){
  const {strict:assert}=await import('node:assert');
  const selected=process.argv[5],symbol='__sharedSteamMediaInventoryFixture',moduleFile=path.resolve(out,'shared-steam-inventory.mjs');
  if(process.argv.length>6||selected!==undefined&&!selected.trim())throw Error('Invalid shared Steam inventory selection');
- await build({stdin:{contents:"export * from './src/bridge/sharedGameMedia.ts';export {steamUi} from './src/bridge/steamUi.ts';",resolveDir:project,loader:'ts'},bundle:true,platform:'node',format:'esm',outfile:moduleFile,metafile:true,plugins:[{name:'shared-steam-inventory-owned-ports',setup(api){
+ await build({stdin:{contents:"export * from './src/bridge/sharedGameMedia.ts';export {steamUi} from './src/bridge/steamUi.ts';export {startForegroundPowerSourceRefresh,powerSourceMode} from './src/bridge/powerSource.ts';",resolveDir:project,loader:'ts'},bundle:true,platform:'node',format:'esm',outfile:moduleFile,metafile:true,plugins:[{name:'shared-steam-inventory-owned-ports',setup(api){
+  api.onResolve({filter:/^\.\/(ipc|uiLifecycle|powerLifecycleState)$/},args=>args.importer.replaceAll('\\','/').endsWith('/powerSource.ts')?{path:args.path,namespace:'power-source-ports'}:null);
+  api.onLoad({filter:/.*/,namespace:'power-source-ports'},args=>{
+   const ref=`globalThis.${symbol}`;
+   const contents={
+    './ipc':`export const invoke=(...a)=>${ref}.invoke(...a),on=(...a)=>${ref}.on(...a);`,
+    './uiLifecycle':powerAdmissionFunction+`;export const isUiPowerReady=isSharedPowerLifecycleAdmitted,isUiVisible=()=>false,onUiVisibilityChange=()=>()=>{};`,
+    './powerLifecycleState':`export const getSharedPowerLifecycle=()=>${ref}.powerScope,onSharedPowerLifecycle=fn=>{fn(${ref}.powerScope);return()=>{};};`,
+   }[args.path];
+   return {contents,loader:'ts'};
+  });
   if(before)api.onLoad({filter:/sharedGameMedia\.ts$/},()=>({contents:fs.readFileSync(before,'utf8'),loader:'ts',resolveDir:project+'/src/bridge'}));
   api.onResolve({filter:/^\.\/(gameMediaDownloads|ipc|gamePolicyTarget|gameMediaPreparationPolicy|uiSettings|steamHttp|steamMediaPlaylist|steamMediaSource|powerLifecycleState|wallpaperPowerPolicy|yeman)$/},args=>{
    const source=args.importer.replaceAll('\\','/');return source.endsWith('/sharedGameMedia.ts')||source.endsWith('/steamUi.ts')?{path:args.path,namespace:'shared-steam-inventory-ports'}:null;
@@ -143,10 +167,10 @@ async function sharedSteamInventoryProbe(){
    if(args.path==='./ipc')contents=`export const invoke=(...a)=>${ref}.invoke(...a),on=(name,fn,includeDispatch)=>${ref}.on(name,fn,includeDispatch);`;
    else if(args.path==='./gameMediaDownloads')contents=`export const backgroundDownloadEnabled=()=>${ref}.enabled;export const gameMediaDownloads={get state(){return ${ref}.downloadState;},start:()=>()=>{},policy:reason=>${ref}.preparationReasons?.push(reason),subscribe:fn=>{${ref}.downloadListeners.add(fn);return()=>${ref}.downloadListeners.delete(fn);},watchCompleted:()=>()=>{},recheck:async()=>{}};`;
    else if(args.path==='./gamePolicyTarget')contents='export const subscribePolicyGameStatus=()=>()=>{},refreshPolicyGameStrict=async()=>null,isPolicyGameCurrent=()=>false,getPolicyGame=()=>null,subscribePolicyGameReadiness=()=>()=>{};';
-   else if(args.path==='./gameMediaPreparationPolicy')contents=`import {GameMediaPreparationPolicy as ActualPolicy} from './src/bridge/gameMediaPreparationPolicy.ts';export class GameMediaPreparationPolicy{constructor(ports){if(${ref}.preparationReads)return new ActualPolicy(ports);}game(){}request(){}demand(){}suspend(){}resume(){}notificationAdvanced(){}stop(){}}`;
+   else if(args.path==='./gameMediaPreparationPolicy')contents=`import {GameMediaPreparationPolicy as ActualPolicy} from './src/bridge/gameMediaPreparationPolicy.ts';export class GameMediaPreparationPolicy{constructor(ports){if(${ref}.preparationReads)return new ActualPolicy(ports);}game(){}request(){}demand(){}suspend(){}resume(){}notificationAdvanced(){}readyRechecked(){}stop(){}}`;
    else if(args.path==='./uiSettings')contents=`export const getUiSetting=()=>true,setUiSettings=async()=>{},uiSettingsLoaded=()=>${ref}.loaded;`;
    else if(args.path==='./steamMediaSource')contents=`export const installedSteamWallpaperTargets=async()=>{${ref}.installed++;return[];},resolveSteamWallpaperIdentity=async()=>{throw Error('not selected');},steamWallpaperCandidates=async()=>{throw Error('network forbidden');},normalizeSteamMediaUrl=v=>v;`;
-   else if(args.path==='./powerLifecycleState')contents=powerAdmissionFunction+`;export const onSharedPowerLifecycle=(fn,options)=>{const initial={phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:21,known:true,hardwareWritesAllowed:true,notificationPending:false};${ref}.lifecycle=fn;${ref}.observeSuspendSerial=options?.observeSuspendSerial===true;${ref}.publishNotice=state=>{if(options?.observeNotificationSequence===true)fn(state);};fn(initial);return()=>{${ref}.lifecycle=${ref}.publishNotice=null;}};`;
+   else if(args.path==='./powerLifecycleState')contents=powerAdmissionFunction+`;export const onSharedPowerLifecycle=(fn,options)=>{const initial={phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:21,known:true,hardwareWritesAllowed:true,notificationPending:false};${ref}.lifecycle=fn;${ref}.observeSuspendSerial=options?.observeSuspendSerial===true;${ref}.publishNotice=state=>{if(options?.observeNotificationSequence===true)fn(state);};${ref}.confirmReady=(state=initial)=>options?.onReadyRecheck?.(state);fn(initial);return()=>{${ref}.lifecycle=${ref}.publishNotice=null;${ref}.confirmReady=()=>{};}};`;
    else if(args.path==='./wallpaperPowerPolicy')contents=`export const wallpaperPowerBlocked=()=>${ref}.blocked,wallpaperPowerReason=()=>'wallpaper-on-battery',subscribeWallpaperPowerChanged=fn=>{${ref}.powerChanged=fn;return()=>{${ref}.powerChanged=null;}},captureWallpaperPower=()=>${ref}.powerEpoch,wallpaperPowerCurrent=epoch=>epoch===${ref}.powerEpoch;`;
    else if(args.path==='./yeman')contents='export const steamRunning=async()=>{throw Error("Private/legacy running read forbidden");};';
    else contents='export const requestSteamHttp=async()=>{throw Error("network forbidden");},parseHlsAsset=()=>{throw Error("network forbidden");};';
@@ -165,7 +189,7 @@ async function sharedSteamInventoryProbe(){
  async function fixture(beforeBoot,setup){
   const f={enabled:true,loaded:true,blocked:false,powerEpoch:1,installed:0,inventories:0,inventoryArgs:[],holdInventory:false,inventoryFlights:[],holdSnapshot:false,snapshots:[],submissions:[],events:new Map(),reads:[],hold:false,state:state(),lifecycle:null,powerChanged:null,downloadState:{},downloadListeners:new Set(),
    on(name,fn,includeDispatch){const list=f.events.get(name)||new Set(),listener=event=>includeDispatch?fn(event.detail,event):fn(event.detail);f.events.set(name,list);list.add(listener);return()=>list.delete(listener);},
-   emit(){const event=new CustomEvent('ipc:steam.uiStateChanged',{detail:{}});for(const fn of f.events.get('steam.uiStateChanged')||[])fn(event);},
+    emit(detail={}){const event=new CustomEvent('ipc:steam.uiStateChanged',{detail});for(const fn of f.events.get('steam.uiStateChanged')||[])fn(event);},
    inventoryNotice(){const event=new CustomEvent('ipc:gameMedia.inventoryChanged',{detail:{}});for(const fn of f.events.get('gameMedia.inventoryChanged')||[])fn(event);},
    snapshotNotice(){const event=new CustomEvent('ipc:gameMedia.changed',{detail:{}});for(const fn of f.events.get('gameMedia.changed')||[])fn(event);},
    manualRequest(id){f.downloadState={manualUntil:clock+30000,inventoryRequestId:id};for(const fn of f.downloadListeners)fn();},
@@ -195,7 +219,9 @@ async function sharedSteamInventoryProbe(){
     throw Error('Forbidden native command '+command);
    }};
   f.watchCalls=[];f.watchFailures=0;setup?.(f);
-  globalThis[symbol]=f;const module=await import('file:///'+moduleFile.replaceAll('\\','/')+'?fixture='+(++fixtureId));f.stop=module.startSharedGameMedia();f.displayHint=()=>module.sharedGameMedia.changed('inventory');f.steamUi=module.steamUi;await flush();beforeBoot?.(f);await advance(30000);await advance(250);return f;
+  globalThis[symbol]=f;const module=await import('file:///'+moduleFile.replaceAll('\\','/')+'?fixture='+(++fixtureId));
+  f.startPowerSource=state=>{f.powerScope=state;f.sourceMode=module.powerSourceMode;return module.startForegroundPowerSourceRefresh(()=>{});};
+  f.stop=module.startSharedGameMedia();f.displayHint=()=>module.sharedGameMedia.changed('inventory');f.subscribeMedia=fn=>module.sharedGameMedia.subscribe(fn);f.steamUi=module.steamUi;await flush();beforeBoot?.(f);await advance(30000);await advance(250);return f;
  }
  const definitions=[
   ['shared-source-without-decky',async f=>{check(f.events.get('steam.uiStateChanged')?.size===1,'wallpaper inventory must subscribe to common Steam source');check(!f.events.has('deckySidebar.updated'),'Steam inventory must not depend on Decky status');check(f.reads.length===1&&f.installed===1&&f.inventories===1,'initial shared snapshot and original startup scan are coalesced');}],
@@ -228,7 +254,31 @@ async function sharedSteamInventoryProbe(){
   ['account-change-without-process-change',async f=>{const count=f.inventories,installed=f.installed;f.state=state({observedAccount:18});f.emit();await flush();await advance(250);check(f.inventories===count+1&&f.installed===installed,'current UI account change refreshes only account media inventory');origins(f,64);}],
   ['same-pid-new-birth-refreshes-installed',async f=>{const count=f.inventories,installed=f.installed;f.state=state({birth:'67890'});f.emit();await flush();await advance(0);check(f.inventories===count+1&&f.installed===installed+1,'new Steam process identity refreshes native inventory');origins(f,32);}],
   ['late-source-read-cannot-scan-old-account',async f=>{const count=f.inventories;f.hold=true;f.emit();const old=f.reads.at(-1);f.emit();old.resolve(state({observedAccount:99}));await flush();await advance(fallbackGap);check(f.inventories===count,'superseded shared response must not scan inventory');f.reads.at(-1).resolve(state({observedAccount:18}));await flush();await advance(250);check(f.inventories===count+1,'latest shared response alone refreshes inventory');}],
-  ['unknown-recovers-from-next-shared-signal',async f=>{const count=f.inventories,installed=f.installed;f.state=state({known:true,mode:'unknown',reason:'shared-mode-pending'});f.emit();await flush();await advance(250);check(f.inventories===count,'Unknown cannot authorize a replacement account inventory');f.state=state();f.emit();await flush();await advance(fallbackGap-250);await advance(250);check(f.inventories===count+1&&f.installed===installed,'same identity recovers on public source event without native rescan');}],
+   ['unknown-recovers-from-next-shared-signal',async f=>{
+    const count=f.inventories,installed=f.installed;
+    const unknown=state({mode:'unknown',reason:'shared-mode-pending'});
+    const publish=(extra={})=>f.emit({mediaStateV1:state({reason:'published-media-notice',...extra})});
+    f.state=unknown;f.emit();await flush();await advance(250);
+    check(f.inventories===count,'Unknown cannot authorize a replacement account inventory');
+    f.state=state();f.emit();await flush();await advance(fallbackGap-250);await advance(250);
+    check(f.inventories===count,'same-context revalidation must not start a second inventory inside the passive gap');
+    await advance(4499);check(f.inventories===count,'same-context refresh does not run before the passive deadline');
+    await advance(1);
+    check(f.inventories===count+1&&f.installed===installed,'same identity still refreshes on the public source event without an installed-game rescan');origins(f,512);
+    await advance(250);
+    // Replay the Win5 five-second cadence using the two public notice forms.
+    for(let n=0;n<8;n++){
+     f.state=unknown;f.emit();await flush();publish();
+     if(n===7)f.displayHint();
+     await advance(250);await advance(fallbackGap-250);
+    }
+    assert.equal(f.inventories-count-1,4,'eight same-context confirmations coalesce into four local scans');checks++;
+    origins(f,2|512);
+    await advance(64); // Settle the final automatic inventory admission.
+    check(f.installed===installed&&timers.size===0,'settling same-context inventory leaves no installed scan or idle timer');
+    f.state=unknown;f.emit();await flush();publish();publish({observedAccount:18});await advance(250);
+    check(f.inventories===count+6&&f.installed===installed,'a real account change lifts a pending same-context delay');origins(f,64|512);
+   }],
   ['document-reentry-refreshes-local-only',async f=>{const count=f.inventories,installed=f.installed;f.state=state({modeEpoch:'document-b:1'});f.emit();await flush();await advance(250);check(f.inventories===count+1&&f.installed===installed,'new verified UI document refreshes local inventory only');origins(f,128);}],
   ['coalesced-ready-retires-inventory-and-snapshot',async f=>{
    const ready={phase:'ready',generation:1,suspendSerial:1,known:true,hardwareWritesAllowed:true,notificationPending:false};
@@ -244,9 +294,60 @@ async function sharedSteamInventoryProbe(){
     oldInventory.resolve([{appId:999,name:'stale',verified:true}]);oldSnapshot.resolve({entries:{stale:{key:'old',bindingRevision:1}},aliases:{}});
     await flush();check(f.submissions.length===beforeSubmissions&&changes.length===0,'late old results cannot submit or publish');
     currentInventory.resolve([{appId:570,name:'current',verified:true}]);currentSnapshot.resolve({entries:{fresh:{key:'fresh',bindingRevision:1}},aliases:{}});
-    await flush();check(f.submissions.length===beforeSubmissions+1&&f.submissions.at(-1).targets[0].appId===570&&changes.length===1&&changes[0].key==='fresh','fresh results complete exactly once');
+    await advance(0);await advance(63);
+    check(f.submissions.length===beforeSubmissions,'fresh automatic inventory waits for the admission window');
+    await advance(1);check(f.submissions.length===beforeSubmissions+1&&f.submissions.at(-1).targets[0].appId===570&&changes.length===1&&changes[0].key==='fresh','fresh results complete exactly once');
     const stable=[f.reads.length,f.inventories,f.snapshots.length];f.lifecycle(ready);f.lifecycle({...ready,suspendSerial:0});await advance(60000);
     check(stable.join() === [f.reads.length,f.inventories,f.snapshots.length].join(),'duplicate or old serial cannot replay work');
+   }finally{window.removeEventListener('game-media:changed',record);}
+  }],
+  ['reentrant-ready-survives-old-suspend-cleanup',async f=>{
+   const ready={phase:'ready',generation:2,suspendSerial:1,known:true,hardwareWritesAllowed:true,notificationPending:false};
+   f.holdInventory=f.holdSnapshot=true;f.snapshotNotice();await flush();
+   const old=f.snapshots.at(-1),changes=[];
+   const record=e=>changes.push(e.detail.key);
+   window.addEventListener('game-media:changed',record);
+   try{
+    old.signal.addEventListener('abort',()=>f.lifecycle(ready),{once:true});
+    f.lifecycle({...ready,phase:'suspending',hardwareWritesAllowed:false});await flush();await advance(250);
+    const current=f.snapshots.at(-1),inventory=f.inventoryFlights.at(-1);
+    check(old.signal.aborted&&current!==old&&!current.signal.aborted,'new Ready retains its snapshot after old suspend cleanup');
+    check(inventory&&!inventory.signal.aborted,'new Ready retains its inventory scan after old suspend cleanup');
+    old.resolve({entries:{old:{key:'old',bindingRevision:1}},aliases:{}});
+    current.resolve({entries:{fresh:{key:'fresh',bindingRevision:1}},aliases:{}});
+    inventory.resolve([]);await flush();
+    check(changes.join()==='fresh','only the current snapshot publishes');
+   }finally{window.removeEventListener('game-media:changed',record);}
+  }],
+  ['reentrant-suspend-stops-old-snapshot-publication',async f=>{
+   const sleep={phase:'suspended',generation:2,suspendSerial:1,observedNotificationSequence:22,known:true,hardwareWritesAllowed:false,notificationPending:true};
+   f.holdSnapshot=true;f.snapshotNotice();await flush();
+   const old=f.snapshots.at(-1),changes=[];
+   const record=e=>{changes.push(e.detail.key);if(e.detail.key==='first')f.lifecycle(sleep);};
+   window.addEventListener('game-media:changed',record);
+   try{
+    old.resolve({entries:{first:{key:'first',bindingRevision:1},second:{key:'second',bindingRevision:1}}});await flush();
+    check(old.signal.aborted&&changes.join()==='first','reentrant suspend retires the unread tail of the old snapshot');
+    f.lifecycle({...sleep,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,observedNotificationSequence:23});await flush();
+    const next=f.snapshots.at(-1);check(next!==old,'new Ready reads a fresh snapshot');
+    next.resolve({entries:{second:{key:'second',bindingRevision:1}}});await flush();
+    check(changes.join()==='first,second','the current owner publishes the previously retired row once');
+   }finally{window.removeEventListener('game-media:changed',record);}
+  }],
+  ['reentrant-suspend-stops-old-alias-publication',async f=>{
+   const sleep={phase:'suspended',generation:2,suspendSerial:1,observedNotificationSequence:22,known:true,hardwareWritesAllowed:false,notificationPending:true};
+   f.holdSnapshot=true;f.snapshotNotice();await flush();
+   const old=f.snapshots.at(-1),changes=[];
+   const record=e=>{changes.push(e.detail.key);if(e.detail.key==='alias-first')f.lifecycle(sleep);};
+   window.addEventListener('game-media:changed',record);
+   try{
+    const snapshot={aliases:{'alias-first':'first','alias-second':'second'},entries:{second:{key:'second',bindingRevision:1}}};
+    old.resolve(snapshot);await flush();
+    check(old.signal.aborted&&changes.join()==='alias-first','retired snapshot stops before the next alias or asset');
+    f.lifecycle({...sleep,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,observedNotificationSequence:23});await flush();
+    const next=f.snapshots.at(-1);check(next!==old,'current scope reads its own snapshot');
+    next.resolve(snapshot);await flush();
+    check(changes.join()==='alias-first,alias-second,second','the current snapshot delivers only the unpublished alias and asset');
    }finally{window.removeEventListener('game-media:changed',record);}
   }],
   ['notification-advance-retires-held-media-snapshot',async f=>{
@@ -268,6 +369,68 @@ async function sharedSteamInventoryProbe(){
     check(f.snapshots.length===reads+1&&f.reads.length===steam&&f.watchCalls.length===watches,'a healthy notice schedules no snapshot, Steam scan or watcher registration');
    }finally{window.removeEventListener('game-media:changed',record);}
   }],
+  ['preparation-observer-suspend-keeps-current-download-policy',async f=>{
+   const ready={phase:'ready',generation:2,suspendSerial:1,observedNotificationSequence:22,known:true,hardwareWritesAllowed:true,notificationPending:false};
+   const reads=f.preparationReads,reasons=f.preparationReasons;
+   check(reads.length===1,'initial Ready owns one capacity read');
+   let suspended=false;
+   const off=f.subscribeMedia(reason=>{
+    if(reason!=='policy'||suspended)return;
+    suspended=true;f.lifecycle({...ready,phase:'suspended',notificationPending:true,hardwareWritesAllowed:false});
+   });
+   try{
+    const before=reasons.length;
+    reads[0].resolve({blockedReason:'media-disk-space-low'});await flush();
+    check(suspended,'the old capacity projection must synchronously deliver Suspend');
+    check(reasons.slice(before).join()==='media-power-transition','old capacity callback overwrote the suspension policy');
+    await advance(5000);
+    check(reads.length===1,'suspended owner must not start another capacity read');
+    f.lifecycle(ready);await advance(250);
+    check(reads.length===2,'current Ready must start one fresh capacity read');
+    reads[1].resolve({blockedReason:'media-disk-space-low'});await flush();
+    check(reasons.at(-1)==='media-disk-space-low','current Ready can apply confirmed capacity');
+   }finally{off();}
+  },undefined,f=>{f.preparationReads=[];f.preparationReasons=[];}],
+  ['notification-advance-recovers-exhausted-preparation-read',async f=>{
+   const ready={phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:22,known:true,hardwareWritesAllowed:true,notificationPending:false};
+   const reads=f.preparationReads,reasons=f.preparationReasons;
+   check(reads.length===1,'initial Ready owns one capacity read');
+   reads[0].reject(Error('first capacity read failed'));await flush();await advance(250);
+   check(reads.length===2,'original Ready still owns one retry');
+   reads[1].reject(Error('second capacity read failed'));await flush();await advance(60000);
+   check(reads.length===2&&reasons.at(-1)==='capacity-unavailable','an idle failed read stays denied without polling');
+   f.publishNotice({...ready,observedNotificationSequence:21});await advance(250);
+   check(reads.length===2,'a duplicate observation cannot renew the exhausted read');
+   f.publishNotice(ready);await advance(250);
+   check(reads.length===3,'a newer admitted observation must replace the exhausted capacity read');
+   reads[2].resolve({blockedReason:'media-disk-space-low'});await flush();
+   check(reasons.at(-1)==='media-disk-space-low','only fresh capacity evidence replaces the unknown policy');
+   f.publishNotice({...ready,observedNotificationSequence:23});await advance(60000);
+   check(reads.length===3,'a confirmed capacity result stays idle across subsequent notices');
+  },undefined,f=>{f.preparationReads=[];f.preparationReasons=[];}],
+  ['confirmed-ready-repairs-exhausted-preparation-once',async f=>{
+   const reads=f.preparationReads,reasons=f.preparationReasons;
+   reads[0].reject(Error('first capacity read failed'));await flush();await advance(250);
+   reads[1].reject(Error('second capacity read failed'));await flush();
+   f.confirmReady();f.confirmReady();await advance(250);
+   check(reads.length===3,'same-scope confirmed Ready must repair exhausted capacity once');
+   reads[2].reject(Error('confirmed repair failed'));await flush();
+   f.confirmReady();await advance(1000);
+   check(reads.length===3&&reasons.at(-1)==='capacity-unavailable','duplicate confirmation cannot renew the failed repair');
+   f.lifecycle({phase:'suspended',generation:2,suspendSerial:1,observedNotificationSequence:22,known:true,hardwareWritesAllowed:false});
+   f.confirmReady();await advance(1000);
+   check(reads.length===3&&reasons.at(-1)==='media-power-transition','retired Ready cannot revive suspended capacity');
+  },undefined,f=>{f.preparationReads=[];f.preparationReasons=[];}],
+  ['new-suspend-cancels-exhausted-preparation-readmission',async f=>{
+   const ready={phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:22,known:true,hardwareWritesAllowed:true,notificationPending:false};
+   const reads=f.preparationReads,reasons=f.preparationReasons;
+   reads[0].reject(Error('first capacity read failed'));await flush();await advance(250);
+   reads[1].reject(Error('second capacity read failed'));await flush();
+   f.publishNotice(ready);
+   f.lifecycle({...ready,phase:'suspended',generation:2,suspendSerial:1,observedNotificationSequence:23,hardwareWritesAllowed:false});
+   f.publishNotice(ready);await advance(60000);
+   check(reads.length===2&&reasons.at(-1)==='media-power-transition','new suspend cancels queued readmission and old Ready cannot revive it');
+  },undefined,f=>{f.preparationReads=[];f.preparationReasons=[];}],
   ['notification-advance-retires-held-preparation-read',async f=>{
    const ready={phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:22,known:true,hardwareWritesAllowed:true,notificationPending:false};
    const reads=f.preparationReads,reasons=f.preparationReasons;
@@ -286,11 +449,31 @@ async function sharedSteamInventoryProbe(){
    check(reasons.at(-1)==='media-disk-space-low','only current capacity may change admission');
    f.publishNotice({...ready,observedNotificationSequence:23});await advance(60000);
    check(reads.length===3&&timers.size===0,'a healthy notification must not start a capacity read or polling');
-   for(const fn of f.events.get('gameMedia.preparationPolicyChanged')||[])fn(new CustomEvent('policy'));
-   await advance(250);check(reads.length===4,'the original event still starts a capacity read');
-   f.stop();check(reads[3].signal.aborted&&timers.size===0,'stop returns the owned capacity wait and timers');
-   const stopped=reasons.length;reads[3].resolve({});await flush();
-   check(reasons.length===stopped&&timers.size===0,'late completion after stop cannot apply policy');
+   const stopSource=f.startPowerSource({...ready,observedNotificationSequence:23});
+   const source=(notice,revision,ac,name='power.sourceChanged')=>{for(const fn of f.events.get(name)||[])fn(new CustomEvent('ipc:'+name,{detail:{known:true,ac,generation:1,suspendSerial:0,observedNotificationSequence:notice,revision}}));};
+   try{
+    source(22,4,false);await advance(250);
+    check(f.sourceMode.value===null&&reads.length===3,'an old AC/DC receipt must not trigger a capacity read');
+    source(23,5,true);await advance(250);
+    check(f.sourceMode.value==='ac'&&reads.length===4,'a current AC/DC receipt triggers one capacity read');
+    reads[3].resolve({blockedReason:'media-disk-space-low'});await flush();
+    source(23,5,true);await advance(250);
+    check(reads.length===4,'repeated current AC/DC receipt does not read twice');
+    source(22,6,false,'power.sourceHeartbeat');await advance(250);
+    check(f.sourceMode.value==='ac'&&reads.length===4,'an old heartbeat cannot restart capacity reads');
+    source(23,6,false,'power.sourceHeartbeat');await advance(250);
+    check(f.sourceMode.value==='dc'&&reads.length===5,'an admitted heartbeat continues a missed AC/DC change');
+    reads[4].resolve({blockedReason:'media-disk-space-low'});await flush();
+    source(23,6,false,'power.sourceHeartbeat');source(23,6,false);await advance(250);
+    check(reads.length===5,'heartbeat, duplicate and delayed original share one capacity read');
+    for(const fn of f.events.get('gameMedia.preparationPolicyChanged')||[])fn(new CustomEvent('policy'));
+    await advance(250);check(reads.length===6,'the original event still starts a capacity read');
+    f.stop();check(reads[5].signal.aborted&&timers.size===0,'stop returns the owned capacity wait and timers');
+    source(23,7,true,'power.sourceHeartbeat');await advance(250);
+    check(f.sourceMode.value==='ac'&&reads.length===6,'stopped media cannot read on a later admitted heartbeat');
+    const stopped=reasons.length;reads[5].resolve({});await flush();
+    check(reasons.length===stopped&&timers.size===0,'late completion after stop cannot apply policy');
+   }finally{stopSource();}
   },undefined,f=>{f.preparationReads=[];f.preparationReasons=[];}],
   ['notification-advance-retires-held-steam-account-read',async f=>{
    const ready={phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:22,known:true,hardwareWritesAllowed:true,notificationPending:false};
@@ -362,15 +545,91 @@ async function sharedSteamInventoryProbe(){
    check(f.watchCalls.join(',')==='true,true','two failures exhaust the current initial registration and its retry');
    const ready={phase:'ready',generation:1,suspendSerial:0,known:true,hardwareWritesAllowed:true,notificationPending:false};
    f.lifecycle(ready);await advance(60000);check(f.watchCalls.length===2,'no retry loop or same-scope budget refund');
-   f.lifecycle({...ready,suspendSerial:1});await advance(1000);
+   f.lifecycle({...ready,suspendSerial:1});await advance(0);await advance(250);
    check(f.watchCalls.join(',')==='true,true,true','a newer coalesced Ready can repair the observation');
-   await advance(60000);check(timers.size===0,'healthy idle retains no timer');
+   await advance(64);await advance(60000);check(timers.size===0,'healthy idle retains no timer');
+  },undefined,f=>{f.watchFailures=2;}],
+  ['media-watch-new-observation-recovers-exhausted-registration',async f=>{
+   const ready={phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:22,known:true,hardwareWritesAllowed:true,notificationPending:false};
+   check(f.watchCalls.join(',')==='true,true','initial registration budget is exhausted');
+   f.publishNotice({...ready,observedNotificationSequence:21});await advance(1000);
+   check(f.watchCalls.length===2,'duplicate receipt cannot refund the consumed retry');
+   f.publishNotice(ready);await advance(1000);
+   check(f.watchCalls.join(',')==='true,true,true','new admitted observation must recover an unconfirmed watcher');
+   f.publishNotice(ready);f.publishNotice({...ready,observedNotificationSequence:23});await advance(60000);
+   check(f.watchCalls.length===3&&timers.size===0,'confirmed watcher stays idle');
+   f.stop();await flush();check(f.watchCalls.join(',')==='true,true,true,false','stop releases the recovered watcher once');
+  },undefined,f=>{f.watchFailures=2;}],
+  ['media-watch-confirmed-ready-repairs-exhausted-registration-once',async f=>{
+   const ready={phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:22,known:true,hardwareWritesAllowed:true,notificationPending:false};
+   check(f.watchCalls.length===2,'initial registration budget is exhausted');
+   f.confirmReady();f.confirmReady();await advance(499);
+   check(f.watchCalls.length===2,'confirmation preserves the existing backoff');
+   await advance(1);
+   check(f.watchCalls.length===3,'same-scope confirmation must repair an exhausted registration');
+   f.confirmReady();await advance(1000);
+   check(f.watchCalls.length===3,'duplicate confirmation cannot renew a failed repair');
+   f.publishNotice(ready);f.confirmReady(ready);await advance(500);
+   check(f.watchCalls.length===4,'a new notice and its confirmation share one repair');
+   f.confirmReady(ready);await advance(1000);
+   check(f.watchCalls.length===4,'failed notice repair cannot be repeated by confirming it');
+   f.lifecycle({...ready,phase:'suspended',observedNotificationSequence:23,hardwareWritesAllowed:false,notificationPending:true});
+   f.confirmReady(ready);await advance(1000);
+   check(f.watchCalls.length===4,'retired confirmation cannot register during sleep');
+  },undefined,f=>{f.watchFailures=4;}],
+  ...['failure','success','suspend'].map(outcome=>[`media-watch-inflight-notice-${outcome}`,async f=>{
+   const ready={phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:22,known:true,hardwareWritesAllowed:true,notificationPending:false};
+   check(f.watchCalls.length===2&&f.watchReply,'last allotted registration is still pending');
+   const reply=f.watchReply,signal=f.watchRequestOptions.signal;
+   f.publishNotice(ready);f.publishNotice(ready);f.publishNotice({...ready,observedNotificationSequence:23});
+   await advance(500);check(f.watchCalls.length===2&&!signal.aborted,'new notices must not overlap the outstanding registration');
+   if(outcome==='suspend')f.lifecycle({...ready,phase:'suspended',observedNotificationSequence:24,hardwareWritesAllowed:false,notificationPending:true});
+   f.holdWatch=false;reply(outcome==='success');await flush();await advance(499);
+   check(f.watchCalls.length===2,'repair preserves the original backoff');
+   await advance(1);await advance(60000);
+   check(f.watchCalls.length===(outcome==='failure'?3:2),'only a current failed registration should consume the queued repair');
+  },f=>{f.holdWatch=true;},f=>{f.watchFailures=1;}]),
+  ...[false,true].map(noticeOnDenial=>[`media-watch-new-ready-after-denial-${noticeOnDenial?'same':'advanced'}-sequence`,async f=>{
+   const ready={phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:21,admissionRevision:0,known:true,hardwareWritesAllowed:true,notificationPending:false};
+   check(f.watchCalls.length===2,'registration attempts before sleep are exhausted');
+   f.lifecycle({...ready,admissionRevision:1,observedNotificationSequence:noticeOnDenial?22:21,notificationPending:true,hardwareWritesAllowed:false});
+   await advance(1000);check(f.watchCalls.length===2,'pending power cannot register a watcher');
+   const recovered={...ready,admissionRevision:1,observedNotificationSequence:22};
+   f.lifecycle(recovered);await advance(499);check(f.watchCalls.length===2,'readmission preserves the existing repair backoff');
+   await advance(1);check(f.watchCalls.length===3,'the new admitted notification must rearm the exhausted watcher once');
+   f.lifecycle(recovered);await advance(60000);
+   check(f.watchCalls.length===3,'duplicate Ready must not rearm a healthy watcher');
+   f.stop();await flush();check(f.watchCalls.join(',')==='true,true,true,false'&&timers.size===0,'stop releases the resumed watcher once and clears media timers');
+  },undefined,f=>{f.watchFailures=2;}]),
+  ['media-watch-denial-cancels-queued-observation-repair',async f=>{
+   const ready={phase:'ready',generation:1,suspendSerial:0,observedNotificationSequence:22,admissionRevision:0,known:true,hardwareWritesAllowed:true,notificationPending:false};
+   check(f.watchCalls.length===2,'initial watcher budget is exhausted');
+   f.publishNotice(ready);await advance(250);
+   check(f.watchCalls.length===2,'observation repair is still in its original backoff');
+   f.lifecycle({...ready,admissionRevision:1,notificationPending:true,hardwareWritesAllowed:false});
+   await advance(500);
+   f.lifecycle({...ready,admissionRevision:1});await advance(1000);
+   check(f.watchCalls.length===2,'same-stamp Ready must not resurrect the canceled observation repair');
+   f.publishNotice({...ready,admissionRevision:1,observedNotificationSequence:23});await advance(500);
+   check(f.watchCalls.length===3,'a strictly newer admitted observation can repair once');
   },undefined,f=>{f.watchFailures=2;}],
   ['media-watch-stop-retires-inflight-ack',async f=>{
    check(f.watchCalls.join(',')==='true'&&f.watchRequestOptions?.timeoutMs===3000,'only one bounded registration while the acknowledgement is held');
    const signal=f.watchRequestOptions.signal;f.stop();f.watchReply(true);await advance(60000);
    check(signal.aborted&&f.watchCalls.join(',')==='true,false','released waiter and ignored the late acknowledgement');
    check(timers.size===0,'stop leaves no watcher retry timer');
+  },undefined,f=>{f.holdWatch=true;}],
+  ['media-watch-new-ready-retires-older-ack',async f=>{
+   const old=f.watchRequestOptions?.signal,late=f.watchReply;
+   const ready={phase:'ready',generation:1,suspendSerial:1,known:true,hardwareWritesAllowed:true,notificationPending:false};
+   check(f.watchCalls.join(',')==='true'&&old&&!old.aborted,'previous registration must still be waiting');
+   f.holdWatch=false;
+   f.lifecycle(ready);await flush();
+   check(old.aborted&&f.watchCalls.join(',')==='true,true','new Ready must register once before the previous acknowledgement comes back');
+   late(true);f.lifecycle(ready);f.lifecycle({...ready,suspendSerial:0});await advance(1000);
+   check(f.watchCalls.join(',')==='true,true','late acknowledgement and duplicate / old Ready must not register again');
+   f.stop();f.stop();await advance(60000);
+   check(f.watchCalls.join(',')==='true,true,false'&&timers.size===0,'release returns one watcher demand and leaves no timer');
   },undefined,f=>{f.holdWatch=true;}],
   ['stop-unsubscribes-and-stays-idle',async f=>{const count=f.inventories;f.hold=true;f.emit();const pending=f.reads.at(-1);f.stop();pending.resolve(state({observedAccount:99}));await flush();await advance(60000);check(f.events.get('steam.uiStateChanged')?.size===0,'stop releases common source subscription');check(f.inventories===count&&timers.size===0,'stopped consumer leaves no scan or timer');}]
  ];

@@ -7,6 +7,7 @@ import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {gpdPreHidePrefix,gpdPreHideParameterPath,readGpdPreHideSelection} from '../../../fixtures/input_coordinator_lifecycle/gpd_pre_hide_selection.mjs';
 import {selector as win5QuarantineSelector,win5QuarantineScope} from '../../../fixtures/input_coordinator_lifecycle/win5_quarantine_projection.mjs';
+import {pcDirectSelector,pcDirectScope} from '../../../fixtures/input_coordinator_lifecycle/pc_dead_host_direct_loader.mjs';
 import {startOwnedRawProducer,rawProgramLauncherDeclaration,verifyRawProducerBudget} from '../decky-persistent-lifecycle/raw-owned-producer.mjs';
 
 const SELF=fileURLToPath(import.meta.url),REPO=path.resolve(path.dirname(SELF),'../../../..');
@@ -55,6 +56,7 @@ function managedLifecycleAdapter({caseName,deadlineEpochMs,planning,managedDll,d
   const original='tools/input_coordinator_lifecycle_selftest.mjs';
   const fixture='tools/fixtures/input_coordinator_lifecycle/';
   const win5Quarantine=caseName===win5QuarantineSelector;
+  const pcDirect=caseName===pcDirectSelector;
   const win5Source=fixture+'win5_elite_quarantine_cases.inc';
   const nativeWriterReturn=caseName==='gpd-expired-first-on-full-cycle';
   const settledFirstOn=caseName==='gpd-settled-first-on-full-cycle';
@@ -62,19 +64,29 @@ function managedLifecycleAdapter({caseName,deadlineEpochMs,planning,managedDll,d
   const lateWake=caseName==='wake-kept-source:GPD:expired-then-current';
   const psExitPair=caseName==='ps-exit-held-ownership-receipt:pair';
   const psExitReceipt=caseName==='ps-exit-held-ownership-receipt'||psExitPair;
-  const suite=gpd||lateWake||psExitReceipt||win5Quarantine?'lifecycle-directed':'target-return';
+  const suite=gpd||lateWake||psExitReceipt||win5Quarantine||pcDirect?'lifecycle-directed':'target-return';
   const pipeSource='tools/fixtures/input_coordinator_lifecycle/pipe_cases.inc';
   const args=['--out','{outDir}/p','--suite',suite,'--case',caseName];
   if(nativeWriterReturn)args.push('--native-writer-return','actual');
   const bound=managedDll!==undefined||dotnet!==undefined;
   const safePath=p=>typeof p==='string'&&path.isAbsolute(p)&&!/[\0\r\n]/.test(p)&&!p.includes('{outDir}');
-  if(!planning||bound)need(safePath(managedDll)&&path.extname(managedDll).toLowerCase()==='.dll'&&safePath(dotnet)&&path.basename(dotnet).toLowerCase()==='dotnet.exe',gpd||lateWake||win5Quarantine?'GPD_EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED':'PREPARE_REJECTION_EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED');
+  if(!planning||bound)need(safePath(managedDll)&&path.extname(managedDll).toLowerCase()==='.dll'&&safePath(dotnet)&&path.basename(dotnet).toLowerCase()==='dotnet.exe',pcDirect?'PC_DIRECT_EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED':gpd||lateWake||win5Quarantine?'GPD_EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED':'PREPARE_REJECTION_EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED');
   const artifactInputs=[];
   if(!planning){
     need(Number.isSafeInteger(deadlineEpochMs)&&deadlineEpochMs>Date.now(),'INHERITED_FUTURE_DEADLINE_REQUIRED');
     const dll=plain(managedDll),exe=plain(dotnet),dir=path.dirname(dll),stem=dll.slice(0,-4);
     artifactInputs.push(dll,plain(path.join(dir,'fixture-manifest.json')),plain(stem+'.deps.json'),plain(stem+'.runtimeconfig.json'),exe);
     args.push('--managed-dll',dll,'--dotnet',exe);
+  }
+  if(pcDirect){
+    return {id:ID,domain:'controller',title:'Original PC dead-Host direct wake control',kind:'node',
+      path:fixture+'pc_dead_host_direct_loader.mjs',args,timeoutMs:420000,inheritExecutionDeadline:true,profiles:['desktop','full'],
+      scope:'behavioral-mock',selectedCoordinatorCase:caseName,selectionDetails:{...pcDirectScope(),requiresSdkFreeManagedFixture:true},
+      evidenceInputs:[MODULE+'/supplemental.mjs',original,pipeSource,fixture+'fixture.cpp',fixture+'compiler_inputs.mjs',fixture+'pc_return_receipt.mjs',
+        fixture+'gpd_settled_first_on_inputs.mjs',fixture+'settings_mutex_isolation.mjs','native/main.cpp',
+        'tools/virtual_controller_runtime_source.mjs','tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs'],
+      artifactInputs,resultFiles:['p/RESULT.json','p/pc-direct-selection-observed.json','p/full-pipe-core/fixture-result.json'],cacheAcceptance:false,
+      boundary:'Only the original PC direct wake and owned return control. No public Ready, default suite, physical I/O or release acceptance.'};
   }
   if(win5Quarantine){
     const selection=win5QuarantineScope(caseName,fs.readFileSync(path.join(REPO,win5Source),'utf8'));
@@ -140,7 +152,7 @@ export function getSupplementalAdapter({caseName,deadlineEpochMs,planning=false,
       boundary:'One original simulated HELLO failure with a single bounded fallback and healthy final. Functional /Od fixture only. Original compile and mode caps; no default switch suite, optimized equivalence, managed Host, hardware, or release acceptance.'};
   }
   if(caseName?.startsWith(gpdPreHidePrefix))return gpdPreHideAdapter({caseName,deadlineEpochMs,planning,toolPlan,managedDll,dotnet});
-  if(caseName===win5QuarantineSelector||caseName==='prepare-rejection-cold'||caseName==='gpd-expired-first-on-full-cycle'||caseName==='gpd-settled-first-on-full-cycle'||caseName==='wake-kept-source:GPD:expired-then-current'||caseName==='ps-exit-held-ownership-receipt'||caseName==='ps-exit-held-ownership-receipt:pair')return managedLifecycleAdapter({caseName,deadlineEpochMs,planning,managedDll,dotnet});
+  if(caseName===win5QuarantineSelector||caseName===pcDirectSelector||caseName==='prepare-rejection-cold'||caseName==='gpd-expired-first-on-full-cycle'||caseName==='gpd-settled-first-on-full-cycle'||caseName==='wake-kept-source:GPD:expired-then-current'||caseName==='ps-exit-held-ownership-receipt'||caseName==='ps-exit-held-ownership-receipt:pair')return managedLifecycleAdapter({caseName,deadlineEpochMs,planning,managedDll,dotnet});
   if(caseName==='onex-diagnostic-tls-startup'){
     need(typeof planning==='boolean','SUPPLEMENTAL_PLANNING_BOOLEAN_REQUIRED');
     need(typeof toolPlan==='string'&&path.isAbsolute(toolPlan)&&!/[\0\r\n]/.test(toolPlan),'ONEX_TLS_ABSOLUTE_TOOL_PLAN_REQUIRED');

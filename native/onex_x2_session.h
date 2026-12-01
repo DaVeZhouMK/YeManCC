@@ -1,5 +1,6 @@
 #pragma once
 #include "onex_x2_protocol.h"
+#include "sleep_power_state.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,7 @@ struct Event {
     std::uint64_t generation = 0, capturedAt = 0;
     Context context{};
     std::uint8_t vendorButtonId = 0;
+    sleeppower::SharedPowerV1 observationPower;
 };
 struct Cancellation { bool read = false, write = false; };
 struct Snapshot {
@@ -88,12 +90,13 @@ public:
         retained_ = false; rearBits_ = 0; eventsHead_ = eventsCount_ = 0;
         reinitializations_ = 0; hasReinitialized_ = false; lastReinitAt_ = 0;
         reinitDue_.reset(); reportIdObserved_ = false; lastReportId_ = 0;
+        initPower_ = {};
         validFrames_ = invalidFrames_ = 0; // An old binding cannot supply new-source evidence.
         return true;
     }
     void stop(StopReason reason, std::uint64_t now) noexcept { retire(reason, now); }
     // Called only by the existing owner tick. A notice never frees pending I/O.
-    void advance(std::uint64_t now) noexcept {
+    void advance(std::uint64_t now, const sleeppower::SharedPowerV1* power = nullptr) noexcept {
         if (phase_ == Phase::Retaining) {
             retained_ = now >= add(retiredAt_, retainedNoticeMs); return;
         }
@@ -101,27 +104,43 @@ public:
         if (write_ && now >= add(writeStartedAt_, writeTimeoutMs)) {
             retire(StopReason::WriteTimeout, now); return;
         }
-        if (reinitDue_ && now >= *reinitDue_ && !write_) {
-            if (reinitializations_ < maxReinitializations &&
-                (!hasReinitialized_ || now >= add(lastReinitAt_, reinitIntervalMs))) {
-                ++reinitializations_; hasReinitialized_ = true; lastReinitAt_ = now;
-                initIndex_ = 0; initialized_ = false; initDue_ = now;
+        if (power) {
+            if (reinitDue_ && !sleeppower::samePowerRevocation(reinitPower_, *power)) reinitDue_.reset();
+            if (!write_ && initPower_.generation && !sleeppower::samePowerRevocation(initPower_, *power)) {
+                // The completed prefix belonged to an older scope. Replay from page zero.
+                initPower_ = {};
+                initIndex_ = 0;
             }
+        }
+        if (!power && reinitDue_ && now >= *reinitDue_ && !write_) {
+            if (reinitializationDue(now)) startReinitialization(now);
             reinitDue_.reset();
         }
         settleInitialization(now);
     }
-    std::optional<Operation> beginRead() noexcept {
+    std::optional<Operation> beginRead(const sleeppower::SharedPowerV1& observationPower = {}) noexcept {
         if (phase_ != Phase::Live || read_) return std::nullopt;
+        cancelledRead_ = false;
+        readObservationPower_ = observationPower;
         readBuffer_.fill(0); read_ = Operation{generation_, ++sequence_}; return read_;
     }
     std::uint8_t* readBuffer() noexcept { return readBuffer_.data(); }
     std::size_t readSize() const noexcept { return contract_.inputBytes; }
-    bool completeRead(Operation operation, bool success, std::size_t bytes, std::uint64_t now) noexcept {
+    bool completeRead(Operation operation, bool success, std::size_t bytes, std::uint64_t now,
+                      bool (*captureObservation)(sleeppower::SharedPowerV1&) noexcept = nullptr,
+                      bool operationAborted = false) noexcept {
         if (!read_ || !(*read_ == operation)) return false;
         read_.reset();
         if (phase_ != Phase::Live || operation.generation != generation_) { finishRetirement(); return true; }
+        if (cancelledRead_ && (success || operationAborted)) return true;
         if (!success) { retire(StopReason::ReadFailed, now); return true; }
+        if (captureObservation) {
+            // Settle the I/O, then validate its original scope before decoding
+            // can change held buttons or schedule a device reinitialization.
+            sleeppower::SharedPowerV1 current;
+            if (!captureObservation(current) || !sleeppower::samePowerRevocation(readObservationPower_, current))
+                return true;
+        }
         if (bytes != contract_.inputBytes || bytes > maxInputBytes) { ++invalidFrames_; return true; }
         std::size_t offset = 0;
         if (contract_.inputLayout == InputLayout::ZeroReportIdThenFrame || contract_.inputLayout == InputLayout::ReportIdThenFrame) {
@@ -135,10 +154,13 @@ public:
         if (!frame) { ++invalidFrames_; return true; }
         ++validFrames_;
         if (frame->kind == FrameKind::Status) {
-            settleInitialization(now); // A status read may precede advance on the exact final-page due tick.
+            if (!captureObservation || !initPower_.generation ||
+                sleeppower::samePowerRevocation(initPower_, readObservationPower_))
+                settleInitialization(now); // A status read may precede advance on the exact final-page due tick.
             if (frame->status == 0x20 && initialized_ && !reinitDue_ && reinitializations_ < maxReinitializations) {
                 const auto earliest = hasReinitialized_ ? add(lastReinitAt_, reinitIntervalMs) : now;
                 reinitDue_ = now > earliest ? add(now, statusDelayMs) : add(earliest, statusDelayMs);
+                reinitPower_ = readObservationPower_;
             }
             return true;
         }
@@ -156,15 +178,23 @@ public:
         else if (!frame->pressed) push({EventKind::RearObserved, frame->button, rearBits_, generation_, now, context_, frame->buttonId}, now); // Actual UP may release a retained cross-generation hold fence.
         return true;
     }
-    std::optional<Operation> beginWrite(std::uint64_t now) noexcept {
-        advance(now);
-        if (phase_ != Phase::Live || write_ || initialized_ || now < initDue_) return std::nullopt;
-        const auto step = initStep(bound_, initIndex_);
+    std::optional<Operation> beginWrite(std::uint64_t now, const sleeppower::SharedPowerV1* power = nullptr) noexcept {
+        advance(now, power);
+        if (power && !sleeppower::powerAdmitted(*power)) return std::nullopt;
+        if (phase_ != Phase::Live || write_) return std::nullopt;
+        const bool scopedRetry = power && initialized_ && reinitializationDue(now);
+        if (!scopedRetry && (initialized_ || now < initDue_)) return std::nullopt;
+        const auto step = initStep(bound_, scopedRetry ? 0 : initIndex_);
         if (!step) return std::nullopt;
         const auto report = encodeReport(*step, contract_.outputBytes);
         if (!report) { retire(StopReason::WriteFailed, now); return std::nullopt; }
+        writeStartsRetry_ = scopedRetry;
         writeBuffer_ = *report; writeDelayAfter_ = step->delayAfterMs; writeStartedAt_ = now;
         write_ = Operation{generation_, ++sequence_}; return write_;
+    }
+    void commitPreparedWrite(const sleeppower::SharedPowerV1& power, std::uint64_t now) noexcept {
+        if (writeStartsRetry_) startReinitialization(now);
+        if (!initPower_.generation) initPower_ = power;
     }
     const std::uint8_t* writeBuffer() const noexcept { return writeBuffer_.bytes.data(); }
     std::size_t writeSize() const noexcept { return writeBuffer_.size; }
@@ -180,6 +210,13 @@ public:
     bool discardPreparedWrite(Operation operation) noexcept {
         if (!write_ || !(*write_ == operation) || phase_ != Phase::Live || operation.generation != generation_) return false;
         write_.reset(); return true;
+    }
+    bool cancelReadFromOlderScope(const sleeppower::SharedPowerV1& current) noexcept {
+        if (phase_ != Phase::Live || !read_ || cancelledRead_ ||
+            !sleeppower::powerAdmitted(current) || sleeppower::samePowerRevocation(readObservationPower_, current))
+            return false;
+        cancelledRead_ = true;
+        return true;
     }
     Cancellation takeCancellation() noexcept {
         Cancellation result;
@@ -200,8 +237,20 @@ public:
             read_.has_value(), write_.has_value(), retained_, initialized_, initIndex_, eventsCount_, reinitializations_, rearBits_, validFrames_, invalidFrames_, reportIdObserved_, lastReportId_, contract_.inputLayout, contract_.inputBytes, contract_.outputBytes};
     }
 private:
+    bool reinitializationDue(std::uint64_t now) const noexcept {
+        return reinitDue_ && now >= *reinitDue_ && reinitializations_ < maxReinitializations &&
+            (!hasReinitialized_ || now >= add(lastReinitAt_, reinitIntervalMs));
+    }
+    void startReinitialization(std::uint64_t now) noexcept {
+        ++reinitializations_; hasReinitialized_ = true; lastReinitAt_ = now;
+        initIndex_ = 0; initialized_ = false; initDue_ = now;
+        reinitDue_.reset();
+    }
     void settleInitialization(std::uint64_t now) noexcept {
-        if (phase_ == Phase::Live && !write_ && !initialized_ && now >= initDue_ && !initStep(bound_, initIndex_)) initialized_ = true;
+        if (phase_ == Phase::Live && !write_ && !initialized_ && now >= initDue_ && !initStep(bound_, initIndex_)) {
+            initialized_ = true;
+            initPower_ = {};
+        }
     }
     static std::uint64_t add(std::uint64_t first, std::uint64_t second) noexcept {
         return first > UINT64_MAX - second ? UINT64_MAX : first + second;
@@ -221,6 +270,7 @@ private:
     }
     void push(Event event, std::uint64_t now) noexcept {
         if (eventsCount_ == eventCapacity) { retire(StopReason::QueueFull, now); return; }
+        event.observationPower = readObservationPower_;
         events_[(eventsHead_ + eventsCount_) % eventCapacity] = event; ++eventsCount_;
     }
     Model requested_ = Model::Unsupported, bound_ = Model::Unsupported;
@@ -232,9 +282,10 @@ private:
     std::uint64_t retryAt_ = 0, retiredAt_ = 0, initDue_ = 0, writeStartedAt_ = 0;
     std::uint64_t lastReinitAt_ = 0, validFrames_ = 0, invalidFrames_ = 0;
     std::optional<Operation> read_, write_;
+    sleeppower::SharedPowerV1 readObservationPower_, reinitPower_, initPower_;
     std::optional<std::uint64_t> reinitDue_;
     bool cancelledRead_ = false, cancelledWrite_ = false, retained_ = false;
-    bool initialized_ = false, hasReinitialized_ = false, reportIdObserved_ = false;
+    bool initialized_ = false, hasReinitialized_ = false, reportIdObserved_ = false, writeStartsRetry_ = false;
     std::uint8_t lastReportId_ = 0;
     std::size_t initIndex_ = 0;
     unsigned writeDelayAfter_ = 0, reinitializations_ = 0;

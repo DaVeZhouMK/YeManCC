@@ -7,15 +7,76 @@ import vm from 'node:vm';
 import { parseTerminalManagedPreparationArguments,prepareTerminal22,resolveTerminal22PreparationLayout } from './r3-terminal22-prepare.mjs';
 import { terminal22ExecutionFromProcess,parseTerminal22ObservationArguments,terminal22LifecyclePreparationPins,validateTerminal22LifecycleLayout,verifyTerminal22LifecycleCapture,terminal22LifecycleManagedDllPin,finalizeTerminal22LifecycleExecution,terminal26JointFixturePreflightBytes } from './r3-terminal22-qualified-observe.mjs';
 import {native29HeldInterval} from './r3-terminal29-owned-pipe.mjs';
+import {observeGeneratorInputs} from './generator-input-observation.mjs';
 import {current29LifecycleRegistration,observeRegisteredCurrent29Lifecycle} from './r3-terminal22-qualified-observe.mjs';
 import {createLifecycleInputPins,verifyLifecyclePinnedInputs} from './r3-terminal22-qualified-observe.mjs';
 import {CURRENT29_LIFECYCLE_DECLARATION_ENV,getControllerCoordinatorLifecycleAdapters,REPO as coordinatorRepo} from '../controller-coordinator-lifecycle/adapter.mjs';
+
+for(const scenario of ['unchanged','multiple-chunks','grew-before-closing','grew-during-closing','same-metadata-changed-content']){
+ test(`Terminal29 generator closing bounds input reads: ${scenario}`,async t=>{
+  const base=fs.realpathSync.native(path.resolve(coordinatorRepo,'../../../Testing/YMCC/Workspace'));
+  const owner=fs.mkdtempSync(path.join(base,'t29-input-'));
+  const input=path.join(owner,'source.fixture'),writableRoot=path.join(owner,'out');
+  const data=scenario==='multiple-chunks'?'x'.repeat(1024*1024+3):'original';
+  fs.mkdirSync(writableRoot);fs.writeFileSync(input,data,{flag:'wx'});
+  t.after(()=>{
+   assert.equal(path.dirname(owner),base);assert.equal(fs.realpathSync.native(owner),owner);
+   fs.unlinkSync(input);fs.rmdirSync(writableRoot);fs.rmdirSync(owner);
+  });
+  const original={readFile:fs.readFileSync,open:fs.openSync,read:fs.readSync,write:fs.writeSync,close:fs.closeSync,stat:fs.statSync,fstat:fs.fstatSync};
+  const initial=original.stat(input,{bigint:true});
+  const write=(data,position)=>{
+   const fd=original.open(input,'r+');try{original.write(fd,Buffer.from(data),0,data.length,position);}finally{original.close(fd);}
+  };
+  let closing=false,ownedFd,closed=false,readAll=0,opened=0,bytes=0,maxRead=0;
+  const mocks=[
+   t.mock.method(fs,'readFileSync',(file,...args)=>{if(closing&&file===input)readAll++;return original.readFile(file,...args);}),
+   t.mock.method(fs,'openSync',(file,...args)=>{const fd=original.open(file,...args);if(closing&&file===input){opened++;ownedFd=fd;}return fd;}),
+   t.mock.method(fs,'readSync',(fd,...args)=>{
+    if(closing&&fd===ownedFd&&scenario==='grew-during-closing'&&bytes===0)write('extra',8);
+    const n=original.read(fd,...args);if(closing&&fd===ownedFd){bytes+=n;maxRead=Math.max(maxRead,n);}return n;
+   }),
+   t.mock.method(fs,'closeSync',fd=>{const result=original.close(fd);if(closing&&fd===ownedFd)closed=true;return result;}),
+   t.mock.method(fs,'statSync',(file,...args)=>closing&&file===input&&scenario==='same-metadata-changed-content'?initial:original.stat(file,...args)),
+   t.mock.method(fs,'fstatSync',(fd,...args)=>closing&&fd===ownedFd&&scenario==='same-metadata-changed-content'?initial:original.fstat(fd,...args)),
+  ];
+  let result;
+  try{result=await observeGeneratorInputs({writableRoot,compilerRequest:()=>false,operation:()=>{
+   assert.equal(fs.readFileSync(input,'utf8'),data);
+   if(scenario==='grew-before-closing')write('extra',8);
+   if(scenario==='same-metadata-changed-content')write('changed!',0);
+   closing=true;
+  }});}finally{for(const mock of mocks.reverse())mock.mock.restore();}
+  const unchanged=scenario==='unchanged'||scenario==='multiple-chunks', early=scenario==='grew-before-closing';
+  t.diagnostic(JSON.stringify({scenario,status:result.status,readAll,opened,bytes,closed,maxRead}));
+  assert.deepEqual([result.status,result.closingError?.message,result.globalsRestored,result.compilerProcessesStarted],
+   [unchanged?'COMPLETED_WITHOUT_COMPILER':'INCOMPLETE_INPUT_CLOSING',unchanged?undefined:'GENERATOR_INPUT_CLOSING_INPUT_DRIFT',true,0]);
+  assert.deepEqual([readAll,opened,closed,bytes],[0,early?0:1,!early,early?0:scenario==='grew-during-closing'?9:data.length]);
+  assert(maxRead<=1024*1024);
+ });
+}
 
 test('Terminal29 registered lifecycle refuses foreign or malformed declarations before any execution',async()=>{
  const foreign=path.join(coordinatorRepo,'foreign-preparation.json'),evidence=path.join(coordinatorRepo,'not-an-evidence-root');
  assert.throws(()=>current29LifecycleRegistration(coordinatorRepo,foreign),/escaped core Workspace/);
  assert.throws(()=>observeRegisteredCurrent29Lifecycle(foreign,evidence,'bad digest'),/declaration hash required/);
  await assert.rejects(observeRegisteredCurrent29Lifecycle(foreign,evidence,'0'.repeat(64)),/escaped core Workspace/);
+});
+test('Terminal29 lifecycle observer binds declaration parsing to the verified read',async t=>{
+ const {declare}=registrationReceipts(t);
+ const {path:input,sha256}=declare([]);
+ const workspace=path.resolve(coordinatorRepo,'../../../Testing/YMCC/Workspace');
+ const read=fs.readFileSync;
+ let reads=0;
+ const mock=t.mock.method(fs,'readFileSync',function(file,...args){
+  if(file!==input) return read.call(this,file,...args);
+  if(++reads===1) return read.call(this,file,...args);
+  throw Error('declaration reopened after its hash was checked');
+ });
+ try{
+  await assert.rejects(observeRegisteredCurrent29Lifecycle(input,path.join(workspace,'not-executed'),sha256),/all original five lifecycle preparations required/);
+  assert.equal(reads,1);
+ }finally{mock.mock.restore();}
 });
 test('Terminal29 registered lifecycle keeps the original ID and budget without fallback on invalid explicit configuration',()=>{
  const key=CURRENT29_LIFECYCLE_DECLARATION_ENV,old=process.env[key];
@@ -260,6 +321,42 @@ test('terminal22 managed resume requires an explicit capture digest and existing
  assert.equal(resolve(owner).layoutMode,'G_CORE_WORKSPACE_OWNER');
 });
 
+test('Terminal29 frozen adoption verifies pinned ownership without replacing current or resume admissions',async t=>{
+ const f=producerWiringFixture(t),owner=path.join(f.coreWorkspace,'frozen-owner');
+ fs.mkdirSync(owner);
+ const {sourceRoot,authorizedBuildRoot}=resolveTerminal22PreparationLayout({primaryRoot:f.primaryRoot,workspaceRoot:owner,resume:true});
+ const metadata=path.join(sourceRoot,'.ymcc-source-snapshot');fs.mkdirSync(metadata,{recursive:true});
+ const manifestFile=path.join(metadata,'manifest.json'),bindingFile=path.join(metadata,'node-tools-binding.json');
+ const write=(file,value)=>{
+  const bytes=JSON.stringify(value);
+  fs.writeFileSync(file,bytes);
+  return lifecycleRev2CreateHash('sha256').update(bytes).digest('hex');
+ };
+ const candidate={status:'PASS',sourceRoot:f.primaryRoot,snapshotRoot:sourceRoot};
+ const wrongOwner=write(manifestFile,{...candidate,snapshotRoot:path.join(f.coreWorkspace,'different-owner')});
+ const manifestSha=()=>write(manifestFile,candidate);
+ const binding=(digest,extra={})=>write(bindingFile,{...candidate,expectedSnapshotManifestSha256:digest,...extra});
+ const common=['--repo',f.primaryRoot,'--workspace',owner,'--managed-input-contract','current105-terminal29-shared-input-power-v1'];
+ const stage=['--stage','adopt-frozen-managed'];
+ const pins=(m,n)=>['--frozen-manifest-sha256',m,'--frozen-node-binding-sha256',n];
+ const exact=(m,n)=>[...common,...stage,...pins(m,n)];
+ const other='f'.repeat(64);
+ assert.throws(()=>parseTerminalManagedPreparationArguments([...common,...stage]),/ADOPTION_REQUIRES_EXACT_FROZEN_PINS/);
+ assert.throws(()=>parseTerminalManagedPreparationArguments([...common,...pins(other,other)]),/ADOPTION_REQUIRES_EXACT_FROZEN_PINS/);
+ assert.throws(()=>parseTerminalManagedPreparationArguments([...stage,...pins(other,other)]),/ADOPTION_REQUIRES_EXACT_FROZEN_PINS/);
+ await assert.rejects(prepareTerminal22(exact(wrongOwner,binding(wrongOwner))),/ADOPTION_MANIFEST_OWNER_MISMATCH/);
+ const m=manifestSha(),n=binding(m);
+ await assert.rejects(prepareTerminal22(exact(other,n)),/RESUME_PIN_CHANGED/);
+ await assert.rejects(prepareTerminal22(exact(m,other)),/RESUME_PIN_CHANGED/);
+ await assert.rejects(prepareTerminal22(exact(m,binding(other))),/ADOPTION_NODE_BINDING_MISMATCH/);
+ await assert.rejects(prepareTerminal22(exact(m,binding(m))),/SNAPSHOT_COMPLETE_CAPTURE_MANIFEST_REQUIRED/);
+ assert(!fs.existsSync(authorizedBuildRoot));
+ fs.mkdirSync(authorizedBuildRoot,{recursive:true});
+ const existing=path.join(authorizedBuildRoot,'PREPARATION.json');fs.writeFileSync(existing,'existing receipt');
+ await assert.rejects(prepareTerminal22(exact(m,n)),/ADOPTION_REQUIRES_FRESH_BUILD_ROOT/);
+ assert.equal(fs.readFileSync(existing,'utf8'),'existing receipt');
+});
+
 test('Terminal29 preflight pin refuses source drift before tool binding without replacing whole-tree verification',async t=>{
  const contract='current105-terminal29-shared-input-power-v1',option='--expected-preflight-main-sha256';
  const sha=value=>lifecycleRev2CreateHash('sha256').update(value).digest('hex');
@@ -290,11 +387,16 @@ test('Terminal29 preflight pin refuses source drift before tool binding without 
    await assert.rejects(prepareTerminal22(args),{code:'TERMINAL29_PREFLIGHT_MAIN_CHANGED',details:{phase,path:'native/main.cpp',expected,actual}});
    assert(!fs.existsSync(owner));return;
   }
-  const copiedMain=path.join(sourceRoot,'native/main.cpp'),read=fs.readFileSync;
+  const copiedMain=path.join(sourceRoot,'native/main.cpp'),read=fs.readFileSync,rename=fs.renameSync;
   let injected=0;
+  if(phase==='before-source-after')st.mock.method(fs,'renameSync',(from,to)=>{
+   const result=rename(from,to);
+   if(to===path.join(sourceRoot,'.ymcc-source-snapshot','snapshot-after.json')&&!injected){++injected;fs.writeFileSync(main,changed);}
+   return result;
+  });
   st.mock.method(fs,'readFileSync',(...values)=>{
    const bytes=read(...values);
-   if(values[0]===(phase==='captured-main'?program:copiedMain)&&injected===0){
+   if(phase!=='before-source-after'&&values[0]===(phase==='captured-main'?program:copiedMain)&&injected===0){
     ++injected;fs.writeFileSync(phase==='other-file-drift'?another:main,changed);
    }
    return bytes;
@@ -319,7 +421,7 @@ test('Terminal29 preflight pin refuses source drift before tool binding without 
   write('InputHost/Program.cs','HostInputPowerBinding _powerBindings;');
   const main=write('native/main.cpp',original),copiedMain=path.join(sourceRoot,'native/main.cpp');
   write('1-tail/a.txt','source');write('1-tail/b.txt','source');
-  const open=fs.openSync,read=fs.readFileSync;
+  const open=fs.openSync,read=fs.readFileSync,rename=fs.renameSync;
   let injected=false,lateInjected=false,checkpointReads=0;
   // Advance only the checkpoint clock; do not sleep or manufacture a large snapshot.
   st.mock.method(performance,'now',()=>injected?4100:100);
@@ -327,10 +429,14 @@ test('Terminal29 preflight pin refuses source drift before tool binding without 
    if(file===first&&!injected){injected=true;fs.writeFileSync(main,changedDuringBatch?changed:original);}
    return open(file,...args);
   });
+  if(!changedDuringBatch)st.mock.method(fs,'renameSync',(from,to)=>{
+   const result=rename(from,to);
+   if(to===path.join(sourceRoot,'.ymcc-source-snapshot','snapshot-after.json')&&!lateInjected){lateInjected=true;fs.writeFileSync(main,changed);}
+   return result;
+  });
   st.mock.method(fs,'readFileSync',(file,...args)=>{
    const bytes=read(file,...args);
    if(file===main&&injected&&!lateInjected)++checkpointReads;
-   if(!changedDuringBatch&&file===copiedMain&&!lateInjected){lateInjected=true;fs.writeFileSync(main,changed);}
    return bytes;
   });
   const phase=changedDuringBatch?'copy-checkpoint':'before-source-after';
@@ -341,7 +447,7 @@ test('Terminal29 preflight pin refuses source drift before tool binding without 
   assert.deepEqual([injected,lateInjected,prep.status,prep.managedBuiltThisRun,prep.nodeBinding,manifest.status],[true,!changedDuringBatch,'INCOMPLETE',false,undefined,'FAIL']);
   assert.deepEqual(manifest.failure.details,{phase,path:'native/main.cpp',expected,actual});
   assert.equal(manifest.copyVerifiedFiles,changedDuringBatch?1:5);
-  assert.equal(checkpointReads,1);
+  assert.equal(checkpointReads,changedDuringBatch?1:2);
   assert.equal(fs.existsSync(copiedMain),!changedDuringBatch);
   assert.deepEqual(fs.readdirSync(authorizedBuildRoot),['PREPARATION.json']);
  });
@@ -403,6 +509,83 @@ test('Terminal29 preflight pin refuses source drift before tool binding without 
   else assert.deepEqual((mode==='selected'?manifest.failure:prep.errors[0]).details,
    {phase:mode==='selected'?'copy-checkpoint':'before-node-binding',path:watched,expected,actual});
   console.log(JSON.stringify({watchedMode:mode,verifiedFiles:manifest.copyVerifiedFiles,manifestStatus:manifest.status}));
+ });
+});
+
+test('Terminal29 copy boundary rejects a changed exact pin before reading back the private tree',async t=>{
+ const watched='decky-plugin/src/steamWallpaper.tsx';
+ for(const selected of [true,false])await t.test(selected?'selected exact pin':'unselected full comparison',async st=>{
+  const f=producerWiringFixture(st),owner=path.join(f.coreWorkspace,'readback-owner');
+  const {sourceRoot,authorizedBuildRoot}=resolveTerminal22PreparationLayout({primaryRoot:f.primaryRoot,workspaceRoot:owner});
+  const write=(rel,bytes)=>{
+   const file=path.join(f.primaryRoot,rel);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,bytes);return file;
+  };
+  write('native/main.cpp','// main');write('InputHost/Program.cs','HostInputPowerBinding _powerBindings;');
+  const original='// wallpaper before',changed='// wallpaper after';
+  const live=write(watched,original),first='0-first.txt';
+  write(first,'first');write('z-last.txt','last');
+  const meta=path.join(sourceRoot,'.ymcc-source-snapshot'),copied=path.join(sourceRoot,first);
+  const open=fs.openSync,rename=fs.renameSync;
+  let injected=false,openedCopy=false;
+  st.mock.method(fs,'renameSync',(from,to)=>{
+   const result=rename(from,to);
+   if(!injected&&to===path.join(meta,'source-before.json')){
+    injected=true;fs.writeFileSync(live,changed);
+   }
+   return result;
+  });
+  st.mock.method(fs,'openSync',(file,...args)=>{
+   if(injected&&file===copied)openedCopy=true;
+   return open(file,...args);
+  });
+  const expected=lifecycleRev2Sha(original),actual=lifecycleRev2Sha(changed);
+  const failure=selected?'TERMINAL29_PREFLIGHT_SOURCE_CHANGED':'SNAPSHOT_SOURCE_OR_COPY_DRIFT';
+  await assert.rejects(prepareTerminal22(['--repo',f.primaryRoot,'--workspace',owner,'--stage','capture',
+   '--managed-input-contract','current105-terminal29-shared-input-power-v1',
+   '--expected-preflight-main-sha256',lifecycleRev2Sha('// main'),
+   ...(selected?['--expected-preflight-source-pins',JSON.stringify([[watched,expected]])]:[])]),new RegExp('TERMINAL22_SOURCE_CAPTURE_FAILED:'+failure));
+  const manifest=JSON.parse(fs.readFileSync(path.join(meta,'manifest.json'),'utf8'));
+  assert(injected&&manifest.status==='FAIL'&&manifest.isCurrent===false);
+  if(selected)assert.deepEqual(manifest.failure.details,{phase:'before-copy-readback',path:watched,expected,actual});
+  else assert.deepEqual(manifest.sourceDiff.changed.map(row=>row.path),[watched]);
+  assert.equal(openedCopy,!selected);
+  assert.equal(Object.hasOwn(manifest,'snapshotAfter'),!selected);
+  assert.deepEqual(fs.readdirSync(authorizedBuildRoot),['PREPARATION.json']);
+  console.log(JSON.stringify({selected,privateReadbackStarted:openedCopy,copiedFiles:manifest.copyVerifiedFiles}));
+ });
+});
+
+test('Terminal29 copy boundary checks the main and Host Program pins before private readback',async t=>{
+ for(const [relative,label] of [['native/main.cpp','MAIN'],['InputHost/Program.cs','PROGRAM']])await t.test(label,async st=>{
+  const f=producerWiringFixture(st),owner=path.join(f.coreWorkspace,'readback-owner');
+  const {sourceRoot,authorizedBuildRoot}=resolveTerminal22PreparationLayout({primaryRoot:f.primaryRoot,workspaceRoot:owner});
+  const write=(rel,text)=>{
+   const file=path.join(f.primaryRoot,rel);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,text);return file;
+  };
+  const main='// main',program='HostInputPowerBinding _powerBindings;';
+  write('native/main.cpp',main);write('InputHost/Program.cs',program);write('0-first.txt','first');
+  const initial=label==='MAIN'?main:program,live=path.join(f.primaryRoot,relative),changed=initial+'\n// drift';
+  const meta=path.join(sourceRoot,'.ymcc-source-snapshot'),copied=path.join(sourceRoot,'0-first.txt');
+  const rename=fs.renameSync,open=fs.openSync;
+  let injected=false,openedCopy=false;
+  st.mock.method(fs,'renameSync',(from,to)=>{
+   const result=rename(from,to);
+   if(!injected&&to===path.join(meta,'source-before.json')){injected=true;fs.writeFileSync(live,changed);}
+   return result;
+  });
+  st.mock.method(fs,'openSync',(file,...args)=>{
+   if(injected&&file===copied)openedCopy=true;
+   return open(file,...args);
+  });
+  await assert.rejects(prepareTerminal22(['--repo',f.primaryRoot,'--workspace',owner,'--stage','capture',
+   '--managed-input-contract','current105-terminal29-shared-input-power-v1',
+   '--expected-preflight-main-sha256',lifecycleRev2Sha(main)]),/TERMINAL22_SOURCE_CAPTURE_FAILED/);
+  const manifest=JSON.parse(fs.readFileSync(path.join(meta,'manifest.json'),'utf8'));
+  assert(injected&&manifest.status==='FAIL'&&!manifest.isCurrent);
+  assert.equal(openedCopy,false,'a witnessed pin drift must not start private readback');
+  assert.equal(Object.hasOwn(manifest,'snapshotAfter'),false);
+  assert.deepEqual(manifest.failure.details,{phase:'before-copy-readback',path:relative,expected:lifecycleRev2Sha(initial),actual:lifecycleRev2Sha(changed)});
+  assert.deepEqual(fs.readdirSync(authorizedBuildRoot),['PREPARATION.json']);
  });
 });
 
@@ -596,6 +779,39 @@ function lifecycleRev2Layout(f,ownerName='rev2-owner'){
  const owner=path.join(f.coreWorkspace,ownerName),sourceRoot=path.join(owner,'Mainline','YeManCC-source','YeManCC');fs.mkdirSync(path.dirname(sourceRoot),{recursive:true});
  return {primaryRoot:f.primaryRoot,sourceRoot,workspaceRoot:owner,authorizedBuildRoot:path.join(owner,'Build','Validation','CurrentCoordinatorTerminal22')};
 }
+test('Terminal29 lifecycle receipt reads share only exact scoped Managed inputs and keep both disk checks',t=>{
+ const {coreWorkspace:owner}=producerWiringFixture(t);
+ const file=path.join(owner,'owned-receipt.json');
+ const initial=Buffer.from('\uFEFF{"generation":29}');
+ const changed=Buffer.from('{"generation":30}');
+ fs.writeFileSync(file,initial);
+ const expected={path:file,sha256:lifecycleRev2Sha(initial)};
+ const digest=f=>lifecycleRev2Sha(fs.readFileSync(f));
+ const ledger=createLifecycleInputPins(digest);
+ const read=fs.readFileSync;
+ let reads=0;
+ const mock=t.mock.method(fs,'readFileSync',function(source,...args){
+  if(source===file)reads++;
+  return read.call(this,source,...args);
+ });
+ try{
+  assert.throws(()=>ledger.readJson({path:file},owner),/input pin required/);
+  assert.throws(()=>ledger.readJson({...expected,sha256:'a'.repeat(64)},owner,{reuse:true}),/actual lifecycle input changed/);
+  assert.equal(ledger.inputs.size,0);
+  const first=ledger.readJson(expected,owner,{reuse:true});
+  assert.deepEqual(first,{pin:{...expected,bytes:initial.length},value:{generation:29}});
+  for(let i=0;i<4;i++)assert.equal(ledger.readJson(expected,owner,{reuse:true}),first);
+  assert.throws(()=>ledger.readJson(expected,path.join(owner,'other'),{reuse:true}),/escaped original authority/);
+  assert.throws(()=>ledger.readJson({...expected,sha256:'a'.repeat(64)},owner,{reuse:true}),/conflicting lifecycle input pin/);
+  assert.equal(reads,2);
+  verifyLifecyclePinnedInputs(ledger.inputs,digest,'pre');
+  fs.writeFileSync(file,changed);
+  assert.equal(ledger.readJson(expected,owner,{reuse:true}),first);
+  assert.throws(()=>verifyLifecyclePinnedInputs(ledger.inputs,digest,'post'),/lifecycle post input changed/);
+  assert.throws(()=>createLifecycleInputPins(digest).readJson(expected,owner,{reuse:true}),/actual lifecycle input changed/);
+  assert.equal(reads,5);
+ }finally{mock.mock.restore();}
+});
 test('Terminal29 lifecycle role snapshots share preflight verification and keep both bookends',t=>{
  const {coreWorkspace:owner}=producerWiringFixture(t);
  const file=path.join(owner,'role-copy.cpp'),bytes=Buffer.from('owned role copy');
@@ -646,11 +862,13 @@ test('terminal22 lifecycle qualification rev2: trusted verifier rejects repinned
  const capture=createCapturedSourceSnapshot({repoRoot:f.primaryRoot,outDir:layout.sourceRoot});assert.equal(capture.status,'PASS');layout.manifestSha256=lifecycleRev2Sha(fs.readFileSync(capture.manifestFile));layout.verifierCodeSha256=lifecycleRev2Sha(verifierBytes);
  const {verifiedAt:serialTime,...serial}=verifyTerminal22LifecycleCapture(layout,f.primaryRoot);
  const {verifiedAt:parallelTime,...parallel}=await verifyTerminal22LifecycleCapture(layout,f.primaryRoot,{parallelPrimary:true});
- assert.equal(serial.status,'FROZEN_SOURCE_VERIFIED');assert.deepEqual(parallel,serial);
+ const {verifiedAt:frozenTime,...frozen}=await verifyTerminal22LifecycleCapture(layout,f.primaryRoot,{parallelFrozenSource:true});
+ assert.equal(serial.status,'FROZEN_SOURCE_VERIFIED');assert.deepEqual(parallel,serial);assert.deepEqual(frozen,serial);
+ assert.throws(()=>verifyTerminal22LifecycleCapture(layout,f.primaryRoot,{parallelPrimary:true,parallelFrozenSource:true}),/cannot be combined/);
  const marker=path.join(f.base,'untrusted-module-executed.txt'),payload='import fs from "node:fs";fs.writeFileSync('+JSON.stringify(marker)+',"must not execute");export const forged=true;\n',copiedVerifier=path.join(layout.sourceRoot,'tools/ymcc_sim/global/source-snapshot.mjs');
  fs.writeFileSync(copiedVerifier,payload);layout.verifierCodeSha256=lifecycleRev2Sha(Buffer.from(payload));assert.throws(()=>verifyTerminal22LifecycleCapture(layout,f.primaryRoot),/differs from trusted local implementation/);assert.throws(()=>verifyTerminal22LifecycleCapture(layout,f.primaryRoot,{parallelPrimary:true}),/differs from trusted local implementation/);assert(!fs.existsSync(marker));
  fs.writeFileSync(copiedVerifier,verifierBytes);layout.verifierCodeSha256=lifecycleRev2Sha(verifierBytes);fs.writeFileSync(path.join(layout.sourceRoot,'tools/ymcc_sim/global/runner.mjs'),payload);
- assert.throws(()=>verifyTerminal22LifecycleCapture(layout,f.primaryRoot),/SNAPSHOT_CAPTURED_VERSION_CHANGED/);await assert.rejects(verifyTerminal22LifecycleCapture(layout,f.primaryRoot,{parallelPrimary:true}),/SNAPSHOT_CAPTURED_VERSION_CHANGED/);assert(!fs.existsSync(marker));
+ assert.throws(()=>verifyTerminal22LifecycleCapture(layout,f.primaryRoot),/SNAPSHOT_CAPTURED_VERSION_CHANGED/);await assert.rejects(verifyTerminal22LifecycleCapture(layout,f.primaryRoot,{parallelPrimary:true}),/SNAPSHOT_CAPTURED_VERSION_CHANGED/);await assert.rejects(verifyTerminal22LifecycleCapture(layout,f.primaryRoot,{parallelFrozenSource:true}),/SNAPSHOT_CAPTURED_VERSION_CHANGED/);assert(!fs.existsSync(marker));
 });
 test('terminal22 lifecycle qualification rev2: original producer owner and exact build relationships cannot be self declared',t=>{
  const f=producerWiringFixture(t),layout=lifecycleRev2Layout(f);assert.equal(validateTerminal22LifecycleLayout(layout,f.primaryRoot).runtimeAuthorityGranted,false);
@@ -675,6 +893,13 @@ test('terminal22 lifecycle qualification rev2: one final wall sample decides dea
  const before=finalizeTerminal22LifecycleExecution({started:0,ended:89999,complete:true,modeResults});assert.equal(before.execution.groupWallMs,89999);assert.equal(before.execution.exitCode,0);assert.equal(before.execution.outerTimedOut,false);assert.equal(before.qualificationAccepted,false);
  const after=finalizeTerminal22LifecycleExecution({started:0,ended:90001,complete:true,modeResults});assert.equal(after.status,'INCOMPLETE');assert.equal(after.deadlineExceeded,true);assert.equal(after.execution.groupWallMs,90001);assert.equal(after.execution.exitCode,1);assert.equal(after.execution.outerTimedOut,true);assert.equal(after.finishedAt,new Date(90001).toISOString());assert.equal(after.execution.observerCliExitObserved,false);
  const boundary=finalizeTerminal22LifecycleExecution({started:0,ended:90000,complete:true,modeResults});assert.equal(boundary.execution.exitCode,0);assert.equal(boundary.execution.groupWallMs,90000);
+ const wallAtStart=1760000000000;
+ const rollback=finalizeTerminal22LifecycleExecution({started:100,ended:90101,finishedWall:wallAtStart-300000,complete:true,modeResults});
+ assert.equal(rollback.execution.groupWallMs,90001);assert.equal(rollback.execution.exitCode,1);assert.equal(rollback.execution.outerTimedOut,true);
+ assert.equal(rollback.finishedAt,new Date(wallAtStart-300000).toISOString());
+ const jump=finalizeTerminal22LifecycleExecution({started:100,ended:90099,finishedWall:wallAtStart+300000,complete:true,modeResults});
+ assert.equal(jump.execution.groupWallMs,89999);assert.equal(jump.execution.exitCode,0);assert.equal(jump.execution.outerTimedOut,false);
+ assert.equal(jump.finishedAt,new Date(wallAtStart+300000).toISOString());
 });
 
 import {verifyTerminal23PipeSource,validateTerminalLifecycleNativeReceipt} from './r3-terminal22-qualified-observe.mjs';

@@ -407,6 +407,17 @@ static void sgSleepTimeoutStop(const char* reason) noexcept {
 static ULONGLONG sgSleepTimeoutOriginalIntent() {
     return g_sgSleepTimeoutWindow.active()?g_sgSleepTimeoutWindow.origin:0;
 }
+static bool sgSleepTimeoutOvertakenByNativeSuspend(ULONGLONG origin) {
+    if(!origin||g_sgSleepTimeoutReentry.adopted||
+       g_sleepPowerDispatch.observedSleepBoundarySequence()==g_sgSleepTimeoutOriginalNativeBoundary)return false;
+    const auto boundary=g_sleepPowerDispatch.latestActualSuspend();
+    using Policy=ymcc::sleeptimeout::Window;
+    // The original 506 can precede its matching early suspend notification.
+    // A new actual suspend at or after the deadline cannot become the sender's baseline.
+    return boundary.type==PBT_APMSUSPEND&&boundary.sequence>g_sgSleepTimeoutOriginalNativeBoundary&&
+        boundary.fileTime100ns>=origin&&
+        (boundary.fileTime100ns-origin)/Policy::unitsPerMs>=Policy::delayMs;
+}
 static bool sgSleepTimeoutCurrent() {
     if(g_sgSleepTimeoutEvidenceEndTick)return false;
     if(g_sgSleepTimeoutGeneration!=currentPowerGeneration())sgSleepTimeoutAdoptReentry();
@@ -419,6 +430,7 @@ static bool sgSleepTimeoutCurrent() {
         // The independent old wake guard may retire its own marker after an
         // early automatic wake. It cannot erase this separately enabled deadline.
         (inherited==0||inherited==origin)&&
+        !sgSleepTimeoutOvertakenByNativeSuspend(origin)&&
         g_sgLatestSleepEntryFileTime.load(std::memory_order_acquire)<=ownedEntry&&
         !sgUserWakeCancelsSleepIntent(origin,g_sgLastPowerButtonWakeEventFileTime.load(std::memory_order_acquire))&&
         !sgSleepTimeoutSuccessAfter(origin)&&

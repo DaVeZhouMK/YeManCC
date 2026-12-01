@@ -388,7 +388,57 @@ static void playbackRedownloadProbe(const fs::path& root,const fs::path& mp4,con
  check(restored.value("dynamicReady",false)&&restored["assets"]["dynamic"]==replaced["assets"]["dynamic"]&&restored["invalidSlots"]["static"]==image["id"]&&pendingMediaRefresh(restored,"static")&&pendingMediaRefresh(restored,"dynamic")&&httpGet(restoredUrl).starts_with("HTTP/1.1 200"),"exact explicit recovery still restores only the verified video and preserves refresh intent");
 }
 
+static int videoSleep(const fs::path& root){
+ namespace power=ymcc::sleeppower;
+ int checks=0;const auto check=[&](bool ok,const char* what){++checks;if(!ok)throw std::runtime_error(what);};
+ static std::atomic<unsigned> stage{0};
+ stage=0;
+ Server server(+[](power::SharedPowerV1* output,uint32_t bytes)->int{
+  if(bytes!=sizeof(*output))return 0;
+  const auto s=stage.load();if(s==3)return 0;
+  *output={};output->generation=s<2?1:2;output->suspendSerial=s<2?1:2;
+  output->observedNotificationSequence=output->suspendSerial;
+  output->publicationRevision=s+1;output->phase=s==1?2:0;
+  output->flags=power::kKnown|(s==1?0:power::kHardwareAllowed);return 1;
+ });
+ check(!fs::exists(root),"video sleep fixture uses a fresh root");fs::create_directories(root);Store store(root);
+ const auto input=root/L"stream.mp4";
+ {std::ofstream out(input,std::ios::binary);out.write("\0\0\0\x18" "ftypisom-fixture",20);std::array<char,65536> zeros{};for(int i=0;i<256;++i)out.write(zeros.data(),zeros.size());}
+ auto entry=store.publish(store.begin({{"appId",38801},{"name","Stream sleep fixture"}}),input,true);store.finish(entry);
+ const auto url=server.expose(store,entry);
+ check(httpGet(url,"HEAD").starts_with("HTTP/1.1 200"),"Ready allows a cached video request");
+ const auto slash=url.find('/',17);const auto port=std::stoi(url.substr(17,slash-17));
+ auto hold=[&]{
+  struct Peer{SOCKET socket=::socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);~Peer(){if(socket!=INVALID_SOCKET)closesocket(socket);}};
+  auto peer=std::make_unique<Peer>();const auto socket=peer->socket;
+  sockaddr_in address{};address.sin_family=AF_INET;address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);address.sin_port=htons(static_cast<unsigned short>(port));
+  const int receiveBuffer=8192;setsockopt(socket,SOL_SOCKET,SO_RCVBUF,reinterpret_cast<const char*>(&receiveBuffer),sizeof receiveBuffer);
+  const DWORD timeout=2000;setsockopt(socket,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<const char*>(&timeout),sizeof timeout);
+  check(connect(socket,reinterpret_cast<sockaddr*>(&address),sizeof address)==0,"slow reader connects");
+  const auto request="GET "+url.substr(slash)+" HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+  check(send(socket,request.data(),static_cast<int>(request.size()),0)==static_cast<int>(request.size()),"slow reader sends request");
+  char first[1];check(recv(socket,first,sizeof first,0)==1&&first[0]=='H',"slow reader starts the real video response");
+  return peer;
+ };
+ {
+  const auto first=hold(),second=hold();
+  server.sleepChanged();
+  char byte;check(recv(first->socket,&byte,1,0)==1&&byte=='T',"same-scope publication preserves the running transfer");
+  stage=2;server.sleepChanged();
+  const auto start=GetTickCount64();
+  check(httpGet(url,"HEAD").starts_with("HTTP/1.1 200"),"coalesced Ready releases the two old worker slots and serves a new request");
+  check(GetTickCount64()-start<2500,"old slow readers do not hold workers until the five-second send timeout");
+ }
+ stage=1;
+ check(httpGet(url,"HEAD").starts_with("HTTP/1.1 403"),"shared suspend must deny a cached video request even with AC available");
+ stage=3;
+ check(httpGet(url,"HEAD").starts_with("HTTP/1.1 403"),"unknown shared state must deny video");
+ stage=2;
+ check(httpGet(url,"HEAD").starts_with("HTTP/1.1 200"),"new Ready reuses the cached URL without an edit or another resolve");
+ std::cout<<Json({{"ok",true},{"checks",checks}}).dump()<<std::endl;return 0;
+}
 int main(int argc,char** argv){try{
+ if(argc==3&&std::string(argv[1])=="--video-sleep")return videoSleep(fs::absolute(fs::path(wide(argv[2]))));
  if(argc==4&&std::string(argv[1])=="--storage-io")return storageIoProbe(fs::absolute(fs::path(wide(argv[2]))),argv[3]);
  if(argc>1&&(std::string(argv[1])=="--recover-playback"||std::string(argv[1])=="--recover-playback-check"))return recoverDecodedPlayback(argc,argv);
  if(argc==3&&std::string(argv[1])=="--normalize-cost")return normalizationCost(fs::path(wide(argv[2])));

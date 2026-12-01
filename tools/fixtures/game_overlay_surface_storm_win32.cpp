@@ -12,8 +12,13 @@
 static unsigned removeFailures=0,destroyFailures=0;static HWND failedDestroy=nullptr;
 static BOOL fixtureRemoveSubclass(HWND h,SUBCLASSPROC p,UINT_PTR id){if(removeFailures){--removeFailures;SetLastError(ERROR_ACCESS_DENIED);return FALSE;}return ::RemoveWindowSubclass(h,p,id);}
 static BOOL fixtureDestroy(HWND h){if(destroyFailures){--destroyFailures;failedDestroy=h;SetLastError(ERROR_ACCESS_DENIED);return FALSE;}return ::DestroyWindow(h);}
+static HWND summonForeground=nullptr;
+static bool fakeCarrierForeground=false;
+static HWND fixtureCarrierForeground(){return fakeCarrierForeground?summonForeground : ::GetForegroundWindow();}
 #define RemoveWindowSubclass fixtureRemoveSubclass
+#define GetForegroundWindow() fixtureCarrierForeground()
 #include "game_overlay_presentation.h"
+#undef GetForegroundWindow
 #include "game_overlay_display_tree_lease.h"
 #include "shortcut_window_toggle.h"
 #include "window_taskbar_layout.h"
@@ -26,6 +31,7 @@ using json=nlohmann::json;
 static ymcc::gameoverlay::Carrier g_gameOverlay;
 static HWND g_hwnd=nullptr,g_gameOverlaySurface=nullptr,child=nullptr;
 static bool g_gameOverlaySurfaceAttached=false,g_webviewReady=true,g_deferFirstShow=false;
+static bool g_gameOverlaySurfaceReturnPending=false;
 static std::atomic<bool> g_fullHeight=false;
 static std::atomic<bool> g_exitRequested=false,g_shortcutRecordingActive=false;
 static ymcc::sleeppower::SharedPowerV1 sharedPower;
@@ -55,7 +61,6 @@ static bool windowPlacementIsLeft(){return false;}
 struct ReturnPort{void invalidate(){}void begin(std::uint64_t,ULONGLONG){}void end(std::uint64_t,ULONGLONG){}};static ReturnPort g_gameOverlayReturn;
 static std::atomic<std::shared_ptr<const ymcc::gameoverlay::Binding>> g_gameOverlayReturning;
 struct FocusTargetSnapshot{HWND hwnd=nullptr;DWORD pid=0;bool valid=false;};
-static HWND summonForeground=nullptr;
 static ULONGLONG summonTick=100;
 static long long g_nativeKeyboardShortcutRevision=1;
 static bool g_mainWindowWasMaximized=false;
@@ -66,8 +71,13 @@ static bool radialHasInputOwner(){return false;}static bool customSteamLibraryIn
 static bool focusTargetIdentityMatches(const FocusTargetSnapshot&,DWORD){return true;}
 static std::uint64_t currentPowerGeneration(){return 1;}
 static bool gameOverlayBindingCurrent(const ymcc::gameoverlay::Binding& b){return ymcc::presentationpower::current(&readSharedSystemPower,b.sharedPower,b.originalUiInput&&g_gameOverlay.inputReady());}
+static std::mutex g_virtualOutputObservationMx;
+static struct {std::uint64_t hostEpoch=0;int verdict=0;} g_virtualOutputSuppression;
+#define GetForegroundWindow() summonForeground
+#include "overlay-input-consumer.inc"
+#undef GetForegroundWindow
 static void closeSplash(){}static void controllerIsolationOverlayRendererProbe(){}[[maybe_unused]] static void ipc_emit(const char*,const json&){}
-[[maybe_unused]] static bool ipc_emit_shared_power_fact(const json&,bool){return true;}
+[[maybe_unused]] static bool ipc_emit_shared_power_fact(const json&,bool,bool&,std::vector<int>&){return true;}
 [[maybe_unused]] static bool sleepPowerQueueProjection(HWND){throw std::logic_error("unselected WebView transport fallback");}
 static void gameOverlayStop(const char* reason){g_gameOverlay.end(reason);}
 static constexpr UINT SUMMON_FOCUS_TIMER_ID=1,RETURN_GAME_FOCUS_TIMER_ID=2;
@@ -81,16 +91,20 @@ static bool gameOverlayOwnPresentationPeer(HWND){return false;}
 #undef DestroyWindow
 enum class GameOverlayAttempt{Ordinary,Begun,Refused};
 static std::uint64_t g_summonGeneration=0;static std::atomic<std::uint64_t> g_summonRegistrationGeneration=0;
+static std::atomic<std::uint64_t> g_quickGamePresentation=1;
+static std::uint64_t quickPresentationAtIsolation=0;
 static std::atomic<bool> g_focusIsolationGameOpen=false;static FocusTargetSnapshot g_pendingSummonTarget;
 static unsigned registrationCalls=0,ordinaryShows=0;static bool refuseRoute=false,ordinaryRoute=false;
-static GameOverlayAttempt gameOverlayTryBegin(const FocusTargetSnapshot& target,bool maximize){if(ordinaryRoute)return GameOverlayAttempt::Ordinary;return !refuseRoute&&gameOverlaySurfaceShow(target,[]{ymcc::gameoverlay::Binding b;b.globalProbe=true;b.originalUiInput=true;b.power=1;return b;}(),false,{},maximize)?GameOverlayAttempt::Begun:GameOverlayAttempt::Refused;}
+static DWORD pausedFixturePid=0;
+static bool focusTargetHasPauseMarker(DWORD pid){return pausedFixturePid&&pid==pausedFixturePid;}
+static GameOverlayAttempt gameOverlayTryBegin(const FocusTargetSnapshot& target,bool maximize){if(ordinaryRoute||(pausedFixturePid&&!target.valid))return GameOverlayAttempt::Ordinary;return !refuseRoute&&gameOverlaySurfaceShow(target,[]{ymcc::gameoverlay::Binding b;b.globalProbe=true;b.originalUiInput=true;b.power=1;return b;}(),false,{},maximize)?GameOverlayAttempt::Begun:GameOverlayAttempt::Refused;}
 static void focusShortcutInputEvidence(const char*,std::uint64_t,bool){}static void appendNativeLifecycleLog(const char*,const json&){}
 static std::atomic<bool> g_focusIsolationPrepared=false;
 static std::atomic<ULONGLONG> g_focusLightProofNotBefore=0;
 static std::pair<std::uint64_t,std::uint64_t> g_focusIsolationPowerPeriod;
 static std::pair<std::uint64_t,std::uint64_t> g_focusSessionPowerPeriod;
 static unsigned focusPowerReturns=0;
-static void focusPrepareIsolationBeforeShow(){g_focusIsolationPrepared=true;g_focusIsolationPowerPeriod={sharedPower.generation,sharedPower.suspendSerial};}
+static void focusPrepareIsolationBeforeShow(){quickPresentationAtIsolation=g_quickGamePresentation.load();g_focusIsolationPrepared=true;g_focusIsolationPowerPeriod={sharedPower.generation,sharedPower.suspendSerial};}
 static void focusEndIsolationOnUi(){g_focusIsolationPrepared=false;}
 static void focusClearSession(){++focusPowerReturns;g_focusSession={};g_focusSessionPowerPeriod={};g_gameOverlay.end("controller-focus-return");}
 static bool focusLosslessSharedPowerChanged(const ymcc::sleeppower::SharedPowerV1&){return true;}
@@ -107,13 +121,21 @@ static void bringToFront(HWND h,bool maximize){++ordinaryShows;ShowWindow(h,maxi
 #undef GetForegroundWindow
 // All other public power consumers are inert ports. The actual projector and
 // actual monitor delivery deduplication are extracted unchanged from main.cpp.
+enum class PowerLifecycle : uint8_t { Ready, Suspending, Suspended, Resuming };
+static const char* powerLifecycleName(PowerLifecycle value){
+    switch(value){case PowerLifecycle::Ready:return "Ready";case PowerLifecycle::Suspending:return "Suspending";
+    case PowerLifecycle::Suspended:return "Suspended";default:return "Resuming";}
+}
+static std::atomic<bool> g_inputReady{false};
 static std::atomic<bool> g_sharedPowerProjectionPending=false,g_sensorSuspendCallbackActive=false;
+static std::atomic<bool> g_ayaLightingProjectionRecheck=false;
 static std::atomic<bool> g_sleepPowerRedeliveryArmed=false;
 static std::atomic<bool> g_powerResumeCommitRedelivery=false,g_powerInputRecoverRedelivery=false;
 static std::atomic<std::uint64_t> g_sharedPowerPublicationRevision=0;
+static std::atomic<std::uint64_t> g_gameWakeRecoveryRevision=0;
 static unsigned redeliveries=0,otherPowerConsumers=0,monitorInvalidations=0;
 static void sleepPowerArmRedelivery(HWND){++redeliveries;g_sleepPowerRedeliveryArmed=true;}
-static void sleepPowerArmUnknownRedelivery(HWND window,unsigned long long){sleepPowerArmRedelivery(window);}
+static bool sleepPowerArmUnknownRedelivery(HWND window,unsigned long long){sleepPowerArmRedelivery(window);return true;}
 static void sharedPowerProjectionConsumerFailed(const char*,const ymcc::sleeppower::SharedPowerV1* =nullptr,const std::uint64_t* =nullptr){}
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& value){value=sharedPower;return ymcc::sleeppower::powerAdmitted(value);}
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& value){return ymcc::sleeppower::powerAdmitted(sharedPower)&&ymcc::sleeppower::samePowerRevocation(value,sharedPower);}
@@ -121,7 +143,7 @@ struct MonitorPort{unsigned deliveries=0;void sharedPowerChanged(){++deliveries;
 static std::mutex g_nativeMonitorMx;struct MonitorCvPort{unsigned notifications=0;void notify_all(){++notifications;}};static MonitorCvPort g_nativeMonitorCv;
 static std::atomic<bool> g_nativeMonitorPowerWaiting{false};
 static void monitorSnapshotInvalidate(){++monitorInvalidations;}
-static void inputCaptureResumeSensorsForPower(){++otherPowerConsumers;}
+static bool inputCaptureResumeSensorsForPower(){++otherPowerConsumers;return true;}
 static bool msiNativeForegroundSharedPowerReady(const ymcc::sleeppower::SharedPowerV1&){++otherPowerConsumers;return true;}
 static bool msiNativeForegroundSharedPowerBoundary(const ymcc::sleeppower::SharedPowerV1&){return true;}
 static bool radialOverlaySharedPowerChanged(const ymcc::sleeppower::SharedPowerV1&){return true;}
@@ -152,16 +174,22 @@ static bool fanActivityIntentPresent(){return false;}
 static void fanHostQueueSuspend(const char*,unsigned long long){throw std::logic_error("unselected Fan Host suspend");}
 static void fanHostScheduleFanResume(unsigned long long,bool){throw std::logic_error("unselected Fan Host resume");}
 static void publishSharedFanWake(unsigned long long){throw std::logic_error("unselected Fan wake publication");}
-static void steamAppearancePublicReady(unsigned long long)noexcept{++otherPowerConsumers;}
+static bool steamAppearancePublicReady(unsigned long long,const ymcc::sleeppower::SharedPowerV1*)noexcept{++otherPowerConsumers;return true;}
 static bool nativeAyaLightingPublicReady(const ymcc::sleeppower::SharedPowerV1&){return true;}
 static bool projectPowerSourceRecovery(HWND,const ymcc::sleeppower::SharedPowerV1&){return true;}
 static bool deckySidebarRecheckPublicReady(const ymcc::sleeppower::SharedPowerV1&){return true;}
 static bool steamWallpaperForegroundSharedPowerChanged(const ymcc::sleeppower::SharedPowerV1&){return true;}
-static void sgOfferStartupResume(const ymcc::sleeppower::SharedPowerV1&){++otherPowerConsumers;}
+static bool sgOfferStartupResume(const ymcc::sleeppower::SharedPowerV1&){++otherPowerConsumers;return true;}
 static void sgNotifyParkedWakeGameRecovery(){}
 static bool cpuUvTrialPowerChanged(){return false;}
-static json sharedPowerLifecycleSnapshot(){return {{"known",ymcc::sleeppower::powerObservationKnown(sharedPower)},
- {"hardwareWritesAllowed",ymcc::sleeppower::powerAdmitted(sharedPower)},{"generation",sharedPower.generation},{"phase",sharedPower.phase}};}
+static json sharedPowerLifecycleSnapshot(){
+ if(!ymcc::sleeppower::powerObservationKnown(sharedPower))return {{"known",false},{"reason","power-context-changing"}};
+ return {{"known",true},{"hardwareWritesAllowed",(sharedPower.flags&ymcc::sleeppower::kHardwareAllowed)!=0},
+  {"generation",sharedPower.generation},{"phase",powerLifecycleName(static_cast<PowerLifecycle>(sharedPower.phase))},
+  {"suspendSerial",sharedPower.suspendSerial},{"observedNotificationSequence",sharedPower.observedNotificationSequence},
+  {"notificationPending",(sharedPower.flags&ymcc::sleeppower::kNotificationPending)!=0},
+  {"inputReady",g_inputReady.load()},{"publicationRevision",sharedPower.publicationRevision}};
+}
 #include "public-power-consumers.inc"
 static void publishPowerToActualProjector(){sharedPower.publicationRevision=++g_sharedPowerPublicationRevision;g_sharedPowerProjectionPending=true;projectSharedPowerLifecycle(g_hwnd);}
 static void need(bool value,const char* why){if(!value)throw std::runtime_error(why);}
@@ -175,7 +203,45 @@ int wmain(int argc,wchar_t** argv){
  g_hwnd=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP,cls.lpszClassName,L"",WS_POPUP,0,0,500,600,nullptr,nullptr,cls.hInstance,nullptr);
  child=CreateWindowExW(0,L"STATIC",L"",WS_CHILD,0,0,20,20,g_hwnd,nullptr,cls.hInstance,nullptr);g_mainWebViewComposition.parent=g_hwnd;
  auto test=[&](const char* name,auto action){try{cleanup();action();cases.push_back({{"case",name},{"pass",true}});}catch(const std::exception& e){ok=false;cases.push_back({{"case",name},{"pass",false},{"failure",e.what()}});}cleanup();};
+ test("first-unknown-monitor-projection-is-delivered-once",[]{sharedPower.flags=0;const auto monitor=g_desktopMonitorHud.deliveries,notice=g_monitorNoticeCarrier.deliveries;monitorSharedPowerChanged();need(g_desktopMonitorHud.deliveries==monitor+1&&g_monitorNoticeCarrier.deliveries==notice+1,"initial UNKNOWN still reaches existing owners");monitorSharedPowerChanged();need(g_desktopMonitorHud.deliveries==monitor+1&&g_monitorNoticeCarrier.deliveries==notice+1,"unchanged UNKNOWN is not replayed");});
  test("96-setup-show-hide-return-cycles",[]{for(unsigned i=0;i<96;++i){need(gameOverlaySurfaceShow({},binding(),false),"show");need(g_gameOverlay.active()&&GetParent(child)==g_gameOverlaySurface,"same controller child borrowed");g_gameOverlay.end("normal-close");need(!g_gameOverlaySurface&&!g_gameOverlaySurfaceAttached&&GetParent(child)==g_hwnd&&IsWindowEnabled(child),"full return");}});
+ test("foreground-veto-rechecks-the-bound-session",[]{
+  struct ForegroundReset{~ForegroundReset(){fakeCarrierForeground=false;summonForeground=nullptr;}} reset;
+  fakeCarrierForeground=true;summonForeground=g_hwnd;
+  FocusTargetSnapshot target{g_hwnd,GetCurrentProcessId(),true};
+  auto b=binding();b.globalProbe=false;b.target=target.hwnd;b.pid=target.pid;b.birth=1;
+  need(gameOverlaySurfaceShow(target,b,false),"show with a fixed foreground target");const auto session=g_gameOverlay.snapshot();
+  summonForeground=nullptr;
+  need(!gameOverlayInputEligible(),"do not send controller input when foreground is unknown");
+  summonForeground=g_hwnd;
+  SendMessageW(session->carrier,ymcc::gameoverlay::Carrier::message,static_cast<WPARAM>(session->session),0);
+  need(g_gameOverlay.snapshot()==session&&gameOverlayInputEligible(),"same session survives a recovered foreground read");
+  summonForeground=child; // It now belongs to the carrier, not the target root.
+  need(!gameOverlayInputEligible(),"wrong root cannot receive navigation");
+  SendMessageW(session->carrier,ymcc::gameoverlay::Carrier::message,static_cast<WPARAM>(session->session),0);
+  need(!g_gameOverlay.active()&&GetParent(child)==g_hwnd,"sustained foreground change returns the surface");
+  summonForeground=g_hwnd;
+  need(gameOverlaySurfaceShow(target,b,false),"new summon on the original target");
+  const auto reopened=g_gameOverlay.snapshot();
+  SendMessageW(reopened->carrier,ymcc::gameoverlay::Carrier::message,static_cast<WPARAM>(session->session),0);
+  need(g_gameOverlay.snapshot()==reopened&&gameOverlayInputEligible(),"old session message cannot close or disable the new session");
+  sharedPower.flags|=ymcc::sleeppower::kNotificationPending;
+  need(!gameOverlayInputEligible(),"pending shared power must still deny input");
+  SendMessageW(reopened->carrier,ymcc::gameoverlay::Carrier::message,static_cast<WPARAM>(reopened->session),0);
+  need(!g_gameOverlay.active()&&GetParent(child)==g_hwnd,"persistent invalid power still retires and returns the surface");
+ });
+ test("ordinary-shortcut-waits-for-exclusive-webview-return",[]{
+  need(gameOverlaySurfaceShow({},binding(),false),"show");const auto old=g_gameOverlaySurface;
+  returnFailures=2;g_gameOverlay.end("close-fault");const auto calls=retargetCalls,shows=ordinaryShows;
+  ordinaryRoute=true;
+  const auto first=nativeYmccShortcutSummon({});
+  const bool blocked=!first&&ordinaryShows==shows&&!IsWindowVisible(g_hwnd)&&g_gameOverlaySurface==old&&retargetCalls==calls+1;
+  const auto second=nativeYmccShortcutSummon({});
+  const bool restored=second&&ordinaryShows==shows+1&&IsWindowVisible(g_hwnd)&&!g_gameOverlaySurface&&GetParent(child)==g_hwnd&&retargetCalls==calls+2;
+  ordinaryRoute=false;ordinaryShows=shows;ShowWindow(g_hwnd,SW_HIDE);
+  need(blocked,"one failed explicit retry cannot show or focus the ordinary window");
+  need(restored,"the next explicit ordinary summon returns the WebView before opening");
+ });
  test("detached-editor-keeps-width-across-target-loss-and-reopen",[]{
   RECT before{},area{};
   need(GetWindowRect(g_hwnd,&before)&&ymcc::windowlayout::safeMonitorArea(MonitorFromWindow(g_hwnd,MONITOR_DEFAULTTONEAREST),area),"read original main geometry");
@@ -205,12 +271,26 @@ int wmain(int argc,wchar_t** argv){
  });
  test("original-summon-handler-400-toggle-actions-keep-one-route",[]{const auto start=g_summonGeneration;const auto registrations=registrationCalls;for(unsigned i=0;i<400;++i){need(nativeYmccShortcutSummon({}),"actual original summon accepted");need(g_gameOverlay.active()==(i%2==0),"original toggle owns one presentation");need(!IsWindowVisible(g_hwnd),"floating route cannot show original main HWND");need(g_summonRegistrationGeneration.load()==g_summonGeneration,"hide invalidates late original registration generation too");}need(g_summonGeneration==start+400&&registrationCalls==registrations+200&&ordinaryShows==0,"one registration for each actual open, no ordinary route");});
  test("failed-floating-route-does-not-open-ordinary-window",[]{refuseRoute=true;const auto registrations=registrationCalls;const bool accepted=nativeYmccShortcutSummon({});refuseRoute=false;need(!accepted,"refused action must not report success");need(!g_gameOverlay.active()&&!IsWindowVisible(g_hwnd)&&registrationCalls==registrations&&ordinaryShows==0,"refusal cannot create duplicate presentation or registration");});
+ test("paused-captured-target-is-removed-before-summon-routing",[]{
+  const auto oldPresentation=g_quickGamePresentation.load();
+  const auto priorShows=ordinaryShows;
+  pausedFixturePid=GetCurrentProcessId();const FocusTargetSnapshot target{g_hwnd,pausedFixturePid,true};
+  const bool accepted=nativeYmccShortcutSummon(target);
+  const bool oldHandoffRevokedBeforeIsolation=quickPresentationAtIsolation!=oldPresentation;
+  pausedFixturePid=0;
+  const bool ordinary=gameOverlayMainPresented(g_hwnd)&&!g_gameOverlay.active()&&!g_pendingSummonTarget.valid;
+  ShowWindow(g_hwnd,SW_HIDE);ordinaryShows=priorShows;
+  need(oldHandoffRevokedBeforeIsolation,"new presentation must revoke old Y handoff before preparing isolation");
+  need(accepted&&ordinary,"paused foreground is not bound to the current or return presentation");
+ });
  test("minimized-main-retains-state-and-restores-maximized-surface",[]{
   ShowWindow(g_hwnd,SW_SHOWMINNOACTIVE);g_mainWindowWasMaximized=true;
   need(IsWindowVisible(g_hwnd)&&IsIconic(g_hwnd),"test requires visible minimized HWND");
   need(nativeYmccShortcutSummon({})&&g_gameOverlay.active(),"summon from minimized main");
   RECT actual{},wanted{};need(GetWindowRect(g_gameOverlaySurface,&actual)&&ymcc::windowlayout::safeMonitorArea(MonitorFromWindow(g_gameOverlaySurface,MONITOR_DEFAULTTONEAREST),wanted)&&EqualRect(&wanted,&actual),"floating surface uses actual maximized work area");
+  const auto presentationBeforeClose=g_quickGamePresentation.load();
   need(IsIconic(g_hwnd)&&nativeYmccShortcutSummon({})&&!g_gameOverlay.active()&&IsIconic(g_hwnd)&&GetParent(child)==g_hwnd,"close restores parent without raising the main window");
+  need(g_quickGamePresentation.load()!=presentationBeforeClose,"explicit close revokes the pending Y handoff");
   g_mainWindowWasMaximized=false;ShowWindow(g_hwnd,SW_RESTORE);ShowWindow(g_hwnd,SW_HIDE);
  });
  test("delayed-render-coalesces-and-replays-once-with-maximize",[]{
@@ -268,9 +348,37 @@ int wmain(int argc,wchar_t** argv){
   }
  });
  test("coalesced-suspend-serial-ready-retires-old-presentation",[]{need(gameOverlaySurfaceShow({},binding(),false),"show");++sharedPower.suspendSerial;g_gameOverlay.sharedPowerChanged(sharedPower);need(!g_gameOverlay.active()&&!g_gameOverlaySurface,"final Ready still retires pre-sleep session");});
- test("first-unknown-monitor-projection-is-delivered-once",[]{sharedPower.flags=0;const auto monitor=g_desktopMonitorHud.deliveries,notice=g_monitorNoticeCarrier.deliveries;monitorSharedPowerChanged();need(g_desktopMonitorHud.deliveries==monitor+1&&g_monitorNoticeCarrier.deliveries==notice+1,"initial UNKNOWN still reaches existing owners");monitorSharedPowerChanged();need(g_desktopMonitorHud.deliveries==monitor+1&&g_monitorNoticeCarrier.deliveries==notice+1,"unchanged UNKNOWN is not replayed");});
  test("monitor-notice-current-power-metadata-is-not-replayed",[]{sharedPower.flags|=ymcc::sleeppower::kHardwareAllowed;monitorSharedPowerChanged();const auto monitor=g_desktopMonitorHud.deliveries,notice=g_monitorNoticeCarrier.deliveries,notify=g_nativeMonitorCv.notifications;for(unsigned i=0;i<1000;++i){++sharedPower.publicationRevision;monitorSharedPowerChanged();}need(g_desktopMonitorHud.deliveries==monitor&&g_monitorNoticeCarrier.deliveries==notice&&g_nativeMonitorCv.notifications==notify,"metadata must not refresh renderers or wake collection again");sharedPower.flags|=ymcc::sleeppower::kNotificationPending;monitorSharedPowerChanged();need(g_desktopMonitorHud.deliveries==monitor+1&&g_monitorNoticeCarrier.deliveries==notice+1,"actual revocation reaches both owners");});
+ test("actual-common-projector-wakes-same-ready-monitor-waiter",[]{
+  sharedPower.flags|=ymcc::sleeppower::kHardwareAllowed;publishPowerToActualProjector();
+  const auto publication=g_sharedPowerPublicationRevision.load();
+  const auto hud=g_desktopMonitorHud.deliveries,notice=g_monitorNoticeCarrier.deliveries,notifications=g_nativeMonitorCv.notifications;
+  const auto retry=[] {g_sharedPowerProjectionPending=true;projectSharedPowerLifecycle(g_hwnd);};
+  retry();need(g_nativeMonitorCv.notifications==notifications,"unchanged fact does not wake an idle collector");
+  g_nativeMonitorPowerWaiting=true;retry();g_nativeMonitorPowerWaiting=false;
+  need(g_sharedPowerPublicationRevision==publication&&g_nativeMonitorCv.notifications==notifications+1&&
+      g_desktopMonitorHud.deliveries==hud&&g_monitorNoticeCarrier.deliveries==notice,
+      "the same Ready retry must wake the parked collector without replaying either presentation");
+  ++sharedPower.observedNotificationSequence;sharedPower.flags|=ymcc::sleeppower::kNotificationPending;
+  retry();retry();
+  need(g_nativeMonitorCv.notifications==notifications+2&&g_desktopMonitorHud.deliveries==hud+1&&
+      g_monitorNoticeCarrier.deliveries==notice+1,"new pending fact reaches both monitor owners once before any publication");
+ });
  test("actual-common-projector-retires-pending-ui-and-does-not-reopen",[]{publishPowerToActualProjector();need(gameOverlaySurfaceShow({},binding(),false),"show");sharedPower.flags|=ymcc::sleeppower::kNotificationPending;publishPowerToActualProjector();need(!g_gameOverlay.active()&&!g_gameOverlaySurface,"actual shared projection must retire UI");sharedPower.flags=ymcc::sleeppower::kKnown;publishPowerToActualProjector();need(!g_gameOverlay.active()&&!g_gameOverlaySurface,"actual Ready projection cannot summon UI");});
+ test("actual-common-projector-retires-pending-ui-before-publication-advances",[]{
+  publishPowerToActualProjector();need(gameOverlaySurfaceShow({},binding(),false),"show");
+  const auto publication=g_sharedPowerPublicationRevision.load();
+  ++sharedPower.observedNotificationSequence;sharedPower.flags|=ymcc::sleeppower::kNotificationPending;
+  g_sharedPowerProjectionPending=true;projectSharedPowerLifecycle(g_hwnd);
+  need(g_sharedPowerPublicationRevision==publication&&!g_gameOverlay.active()&&!g_gameOverlaySurface&&GetParent(child)==g_hwnd,
+      "pending fact readback must return the attached child before the next publication");
+  const auto restored=retargetCalls;
+  g_sharedPowerProjectionPending=true;projectSharedPowerLifecycle(g_hwnd);
+  need(retargetCalls==restored,"duplicate pending readback must not repeat the native return");
+  sharedPower.flags=ymcc::sleeppower::kKnown;publishPowerToActualProjector();
+  need(!g_gameOverlay.active()&&!g_gameOverlaySurface&&gameOverlaySurfaceShow({},binding(),false),
+      "current Ready waits for the next explicit summon and admits it");
+ });
  test("failed-return-at-sleep-boundary-recovers-only-on-explicit-post-wake-summon",[]{publishPowerToActualProjector();need(gameOverlaySurfaceShow({},binding(),false),"show");const auto old=g_gameOverlaySurface;returnFailures=1;sharedPower.flags|=ymcc::sleeppower::kNotificationPending;publishPowerToActualProjector();need(!g_gameOverlay.active()&&g_gameOverlaySurface==old&&!IsWindowVisible(old),"failed sleep-boundary return stays hidden and owned");sharedPower.flags=ymcc::sleeppower::kKnown;++sharedPower.suspendSerial;publishPowerToActualProjector();need(!g_gameOverlay.active()&&g_gameOverlaySurface==old,"Ready does not retry or replay hidden owner");need(gameOverlaySurfaceShow({},binding(),false),"explicit post-wake summon recovers");});
  test("actual-common-projector-contains-reentrant-close-publication",[]{publishPowerToActualProjector();need(gameOverlaySurfaceShow({},binding(),false,[]{++g_sharedPowerPublicationRevision;g_sharedPowerProjectionPending=true;projectSharedPowerLifecycle(g_hwnd);}),"show");const auto before=redeliveries;sharedPower.flags|=ymcc::sleeppower::kNotificationPending;publishPowerToActualProjector();need(!g_gameOverlay.active()&&redeliveries>before&&g_sharedPowerProjectionPending,"reentrant publication is deferred by existing owner");projectSharedPowerLifecycle(g_hwnd);need(!g_sharedPowerProjectionPending&&!g_gameOverlay.active(),"deferred current state completes without reopening");});
  test("return-failure-retries-on-next-explicit-summon",[]{
@@ -285,6 +393,12 @@ int wmain(int argc,wchar_t** argv){
  });
  test("panel-attach-failure-cleans-and-next-summon-recovers",[]{attachFailures=1;need(!gameOverlaySurfaceShow({},binding(),false),"failed panel refuses");need(!g_gameOverlaySurface&&!g_gameOverlay.active()&&GetParent(child)==g_hwnd,"partial attachment cleaned");need(gameOverlaySurfaceShow({},binding(),false),"next show");});
  test("submit-failure-cleans-and-next-summon-recovers",[]{submitFailures=1;need(!gameOverlaySurfaceShow({},binding(),false),"failed submission refuses");need(!g_gameOverlaySurface&&!g_gameOverlay.active()&&GetParent(child)==g_hwnd,"failed submission cleaned");need(gameOverlaySurfaceShow({},binding(),false),"next show");});
+ test("failed-start-does-not-retry-failed-return-in-the-same-summon",[]{
+  const auto calls=retargetCalls;submitFailures=returnFailures=1;
+  need(!gameOverlaySurfaceShow({},binding(),false),"failed submission refuses");
+  need(g_gameOverlaySurface&&g_gameOverlaySurfaceReturnPending&&!g_gameOverlay.active()&&!IsWindowVisible(g_gameOverlaySurface)&&retargetCalls==calls+2,"one attach and one failed return only");
+  need(gameOverlaySurfaceShow({},binding(),false)&&retargetCalls==calls+4,"next summon retries return then attaches once");
+ });
  test("child-restore-failure-retains-retryable-lease",[]{need(gameOverlaySurfaceShow({},binding(),false),"show");removeFailures=1;const auto old=g_gameOverlaySurface;g_gameOverlay.end("child-restore-fault");need(g_gameOverlaySurface==old&&IsWindow(old)&&!IsWindowVisible(old),"failed child restore keeps hidden retryable owner");need(gameOverlaySurfaceRestore(),"next explicit restore recovers");need(IsWindowEnabled(child)&&!(GetWindowLongPtrW(child,GWL_EXSTYLE)&WS_EX_TRANSPARENT),"child returns original interaction policy after retry");});
  test("failed-window-destruction-retains-owner-until-retry",[]{need(gameOverlaySurfaceShow({},binding(),false),"show");const auto old=g_gameOverlaySurface;destroyFailures=1;g_gameOverlay.end("destroy-fault");need(g_gameOverlaySurface==old&&IsWindow(old)&&!IsWindowVisible(old),"failed destruction cannot forget owned HWND");need(gameOverlaySurfaceRestore()&&!IsWindow(old)&&!g_gameOverlaySurface,"next explicit close destroys retained owner");});
  test("raw-reentrant-resume-cannot-close-the-current-window-overlay",[]{

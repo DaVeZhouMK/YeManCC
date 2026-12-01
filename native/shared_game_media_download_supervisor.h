@@ -354,9 +354,13 @@ class Supervisor {
     bool terminalAccepted = false;
     const auto childExit = [&] {
       DWORD code = 0;
-      if (!GetExitCodeProcess(child.hProcess, &code))
+      const bool read = GetExitCodeProcess(child.hProcess, &code) != FALSE;
+      // Process exit can win the wait even when the same permit was revoked.
+      if (!sharedPower->current())
+        failure = sleeppower::task::paused;
+      else if (!read)
         failure = "download-worker-exit-unavailable";
-      else if(code==17)failure=sharedPower->current()?"media-shared-power-unavailable":sleeppower::task::paused;
+      else if(code==17)failure="media-shared-power-unavailable";
       else if (code)
         failure = "download-worker-exited-" + std::to_string(code);
     };
@@ -455,7 +459,9 @@ class Supervisor {
         break;
     }
     if (!failure.empty()) {
-      if(failure==sleeppower::task::paused)try{queue_.markSharedSleep(token);}catch(...){/* Original terminal write still owns the same queue;always stop exact Job. */}
+      if(failure==sleeppower::task::paused&&!terminalAccepted)try{
+        if(!Queue::terminalReceipt(queue_.snapshot(),token))queue_.markSharedSleep(token);
+      }catch(...){/* Original terminal write still owns the same queue;always stop exact Job. */}
       TerminateJobObject(job, 16);
       WaitForSingleObject(child.hProcess, 2000);
       if (WaitForSingleObject(child.hProcess, 0) == WAIT_OBJECT_0&&!powerPolicy::blocked()&&failure!=sleeppower::task::paused)
@@ -493,13 +499,34 @@ class Supervisor {
       });
     }
   }
+  static bool hasRetainedQueueWork(const Json& state) {
+    return downloadsEnabled(state)&&!policyBlocked(state)&&
+        (state.value("remaining",size_t{0})>0||state.value("catalogPending",false));
+  }
+  bool hasRetainedPlaybackWork() {
+    if(!(playbackPolicy_->load(std::memory_order_acquire)&0xff))return false;
+    std::lock_guard lock(playbackMutex_);
+    const auto tick=GetTickCount64();
+    return std::any_of(playbackPending_.begin(),playbackPending_.end(),
+        [tick](const auto& task){return tick<task.expires;});
+  }
   void loop() {
     for (;;) {
       if (WaitForSingleObject(stop_, 0) == WAIT_OBJECT_0)
         return;
       int64_t delay = -1;
       try {
-        if(armed_.load()&&!sleeppower::task::allowed()){queue_.resource("system-sleep");const auto debt=SourceJob::reap();HANDLE events[]={stop_,wake_};if(waitOwner(2,events,FALSE,debt?limits_.recheck:INFINITE)==WAIT_OBJECT_0)return;continue;}
+        if(armed_.load()&&!sleeppower::task::allowed()){
+          const auto state=queue_.snapshot();
+          if(state.value("resourcePauseReason",std::string{})!="system-sleep")queue_.resource("system-sleep");
+          const auto debt=SourceJob::reap();
+          // A missed owner wake must not strand retained work. The next pass
+          // reads the public permit before it can touch any worker.
+          const bool recheck=debt||hasRetainedQueueWork(state)||hasRetainedPlaybackWork();
+          HANDLE events[]={stop_,wake_};
+          if(waitOwner(2,events,FALSE,recheck?(std::max)(limits_.recheck,DWORD{250}):INFINITE)==WAIT_OBJECT_0)return;
+          continue;
+        }
         if(armed_.load()&&queue_.snapshot().value("resourcePauseReason",std::string{})=="system-sleep")queue_.resource("");
         if (armed_.load()) {
           const auto elapsed = GetTickCount64() - processStartedTick;
@@ -569,8 +596,7 @@ class Supervisor {
       try{const auto retained=armed_.load()?queue_.snapshot():Json::object();
         // Queue repair cannot lift an explicit policy pause. The policy owner
         // publishes a wake when it changes; only eligible stranded work polls.
-        slowRecovery=armed_.load()&&downloadsEnabled(retained)&&!policyBlocked(retained)&&
-            (retained.value("remaining",size_t{0})>0||retained.value("catalogPending",false))&&delay<0;
+        slowRecovery=armed_.load()&&hasRetainedQueueWork(retained)&&delay<0;
         if(slowRecovery)delay=limits_.recheck;
       }catch(...){delay=limits_.recheck;}
       HANDLE events[] = {stop_, wake_};
@@ -677,7 +703,7 @@ public:
         watcher_(root, L"main",
                  [root, changed] { changed(Queue(root).snapshot()); }) {}
   void requestPlayback30(Json claim) {if(!stopping_.load(std::memory_order_acquire))owner_.requestPlayback30(std::move(claim));}
-  Json background(const Json &request) {
+  Json background(const Json &request, const std::function<bool()> &policyCurrent = {}) {
     if (!request.is_object())
       throw std::runtime_error("media-download-command-invalid");
     if(stopping_.load(std::memory_order_acquire))throw std::runtime_error("media-download-owner-stopped");
@@ -685,6 +711,7 @@ public:
     std::lock_guard lock(commandMutex_);
     if(stopping_.load(std::memory_order_acquire))throw std::runtime_error("media-download-owner-stopped");
     if(!steamDemand::allowed(request))return steamDemand::inactive();
+    if(policyCurrent&&!policyCurrent())throw std::runtime_error("media-download-policy-superseded");
     if(request.value("recheck",false))owner_.queue().recheck();
     const bool hasPlaybackPolicy=request.contains("playback30Idle");
     const bool playbackIdle=hasPlaybackPolicy&&request.value("playback30Idle",false)&&request.contains("pauseReason")&&stringField(request,"pauseReason").empty();
@@ -699,8 +726,9 @@ public:
     if(request.value("cancelManual",false))owner_.queue().cancelManual();
     const bool wake=request.contains("enabled")||request.value("manual",false)||request.value("cancelManual",false)||request.value("recheck",false);
     const auto status=request.find("replyStatus");
+    // A target submission may also confirm inventory without consuming status.
     const bool admissionOnly=request.contains("targets")&&!wake&&!hasPlaybackPolicy&&
-        !request.contains("catalog")&&!request.contains("inventoryRequestId");
+        !request.contains("catalog");
     const bool needsStatus=!admissionOnly||status==request.end()||!status->is_boolean()||status->get<bool>();
     Json unchangedSnapshot;
     if (request.contains("targets"))

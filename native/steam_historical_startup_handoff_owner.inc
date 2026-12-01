@@ -6,12 +6,14 @@
         std::shared_ptr<const HistoricalExitedParentEvidence> historical;
         const ULONGLONG capturedAt=GetTickCount64();
         std::atomic<bool> sourceBound{false};
+        std::atomic<bool> earlySourceBound{false};
         std::uint64_t boundGameId=0;
         unsigned boundLine=0;
         std::string boundExact;
         HistoricalStartupRetained(TrackerSteamReceipt s,std::shared_ptr<std::atomic<bool>> e,std::shared_ptr<const StartupParentObjectEvidence> h,TrackerOwnerCurrent scope)
             :steam(std::move(s)),retainedScopeCurrent(std::move(scope)),epoch(std::move(e)),pending(std::move(h)){}
-        bool current()const noexcept{return epoch&&epoch->load(std::memory_order_acquire)&&retained->load(std::memory_order_acquire)&&pending&&pending->childCurrent()&&(sourceBound.load(std::memory_order_acquire)||GetTickCount64()-capturedAt<15000);}
+        bool current()const noexcept{return epoch&&epoch->load(std::memory_order_acquire)&&retained->load(std::memory_order_acquire)&&pending&&pending->childCurrent()&&
+            (sourceBound.load(std::memory_order_acquire)||GetTickCount64()-capturedAt<(earlySourceBound.load(std::memory_order_acquire)?60000:15000));}
     };
     std::vector<std::shared_ptr<HistoricalStartupRetained>> historicalStartupParents_;
     static bool historicalSourceNativePath(const std::string& path,const std::wstring& expected){
@@ -23,6 +25,81 @@
         if(!count)return false;
         std::wstring native=target;native+=value.substr(2);std::replace(native.begin(),native.end(),L'/',L'\\');
         return _wcsicmp(native.c_str(),expected.c_str())==0;
+    }
+    struct HistoricalParentSourceRow {
+        ymcc::sleepsteam::TrackedProcessRow row;
+        bool removed=false;
+    };
+    static std::optional<HistoricalParentSourceRow> findHistoricalParentSourceRow(const SteamLogSourceView& source,
+        const StartupParentObjectEvidence& parent,bool& conflict){
+        std::optional<ymcc::sleepsteam::TrackedProcessRow> matched;
+        unsigned line=0;
+        constexpr std::string_view adding=" adding PID ";
+        for(const std::string_view text:source.lines){
+            ++line;
+            if(text.size()<22||text.compare(22,6,"AppID ")!=0)continue;
+            const auto action=text.find(' ',28);
+            if(action==std::string_view::npos||text.compare(action,adding.size(),adding)!=0)continue;
+            const auto begin=action+adding.size(),end=text.find_first_of(" ,",begin);
+            std::uint64_t pid=0;
+            if(end==std::string_view::npos||!ymcc::sleepsteam::unsignedDecimal(text.substr(begin,end-begin),pid)||
+                pid!=parent.parentPid())continue;
+            const auto rows=ymcc::sleepsteam::trackedProcessInventory({source.lines[line-1]},ymcc::sleepsteam::TrackingScope::ProcessLifetime);
+            for(const auto& row:rows.rows){
+                if(row.pid!=parent.parentPid()||!group_detail::launchWindow(parent.parentCreated(),row.at))continue;
+                if(matched||row.identityConflict||!row.fullGameIdKnown||!exactGameId(row.appid,row.fullGameId)||
+                    !historicalSourceNativePath(row.path,parent.parentNativeImage())){conflict=true;return {};}
+                matched=row;matched->sourceLine=line;
+            }
+        }
+        if(!matched)return {};
+        const auto born=parent.parentCreated();
+        const auto earliest=group_detail::localSecond(born>20000000ULL?born-20000000ULL:0);
+        const auto latest=group_detail::localSecond(born<=(std::numeric_limits<std::uint64_t>::max)()-30000000ULL?born+30000000ULL:born);
+        const auto binding=source.binding(parent.parentPid(),matched->path,earliest,latest,ymcc::sleepsteam::TrackingScope::ProcessLifetime);
+        if(binding.status!="removed"&&(binding.status!="tracked"||binding.line!=matched->sourceLine||
+            binding.appid!=matched->appid||!binding.exactPath)){conflict=true;return {};}
+        return HistoricalParentSourceRow{std::move(*matched),binding.status=="removed"};
+    }
+    // Called only by the existing capture flight, under startupCaptureMutex_.
+    // This retains an object pair, not a selected game or handoff proof.
+    void retainHistoricalParentsFromSource(const SteamLogSourceView& source,std::uint64_t generation,
+        const std::shared_ptr<std::atomic<bool>>& epoch,const TrackerOwnerCurrent& current){
+        if(source.kind!=SteamLogKind::GameProcess||source.policy!=SteamLogReadPolicy::CompleteOnly)return;
+        std::array<std::shared_ptr<HistoricalStartupRetained>,4> pending{};
+        std::size_t count=0;
+        {std::lock_guard lock(startupMutex_);
+            if(startupReadGeneration_!=generation||startupEpoch_!=epoch)return;
+            for(const auto& entry:historicalStartupParents_){
+                if(!entry->sourceBound.load(std::memory_order_acquire)&&entry->steam==source.steam&&entry->epoch==epoch&&
+                    count<pending.size())pending[count++]=entry;
+            }}
+        for(std::size_t i=0;i<count;++i){
+            const auto& entry=pending[i];
+            if(!entry->current()||!tracker_detail::ownerCurrent(entry->retainedScopeCurrent))continue;
+            if(!current())return;
+            startupdiagnostic::Scope trace(entry->pending->child()->witness().pid,startupdiagnostic::Stage::EarlySource,"early-source-context-changed");
+            bool conflict=false;
+            const auto match=findHistoricalParentSourceRow(source,*entry->pending,conflict);
+            if(!current()||!tracker_detail::ownerCurrent(entry->retainedScopeCurrent))continue;
+            std::lock_guard lock(startupMutex_);
+            if(startupReadGeneration_!=generation||startupEpoch_!=epoch||source.observation.sourceRevision!=startupSourceFrontier_)return;
+            if(!entry->current())continue;
+            if(entry->boundLine){
+                if(!match||match->row.fullGameId!=entry->boundGameId||match->row.sourceLine!=entry->boundLine||
+                    source.lines[entry->boundLine-1]!=entry->boundExact){
+                    entry->retained->store(false,std::memory_order_release);trace.reached("early-source-revoked");
+                }else trace.reached("early-source-match-unchanged");
+                continue; // Never renew the original early retention window.
+            }
+            if(!match){trace.reached(conflict?"early-source-parent-row-conflict":"early-source-parent-row-missing");continue;}
+            if(!fullShortcutIdentity(match->row.fullGameId)){trace.reached("early-source-not-exact-shortcut");continue;}
+            const auto& row=match->row;
+            entry->boundExact=source.lines[row.sourceLine-1];
+            entry->boundLine=row.sourceLine;entry->boundGameId=row.fullGameId;
+            entry->earlySourceBound.store(true,std::memory_order_release);
+            trace.reached("early-source-exact-parent-retained");
+        }
     }
 public:
     // Event-only, at most four exact object pairs on the existing source owner.
@@ -97,25 +174,11 @@ private:
                 if(entry->steam!=steam||entry->epoch!=epoch||!entry->current()||!tracker_detail::ownerCurrent(entry->retainedScopeCurrent))continue;
                 const auto& child=entry->pending->child()->witness();const auto& game=selected->gameWitness();
                 if(child.pid!=game.pid||child.created!=game.created||!samePath(child.image,game.image))continue;
-                const auto& parent=entry->pending;trace.reached("join-parent-source-row-missing");
-                std::optional<ymcc::sleepsteam::TrackedProcessRow> matched;
-                bool conflict=false;unsigned line=0;
-                for(const auto& text:source->lines){
-                    ++line;
-                    if(text.size()<22||text.compare(22,6,"AppID ")!=0||text.find(" adding PID ",22)==std::string::npos)continue;
-                    const auto rows=ymcc::sleepsteam::trackedProcessInventory(std::vector<std::string>{text},ymcc::sleepsteam::TrackingScope::ProcessLifetime);
-                    for(const auto& row:rows.rows){
-                        if(row.pid!=parent->parentPid()||!group_detail::launchWindow(parent->parentCreated(),row.at))continue;
-                        if(row.identityConflict||!row.fullGameIdKnown||!exactGameId(row.appid,row.fullGameId)||
-                            !historicalSourceNativePath(row.path,parent->parentNativeImage())){conflict=true;continue;}
-                        if(matched){conflict=true;continue;}matched=row;matched->sourceLine=line;
-                    }
-                }
+                trace.reached("join-parent-source-row-missing");
+                bool conflict=false;
+                const auto match=findHistoricalParentSourceRow(*source,*entry->pending,conflict);
+                const auto* matched=match?&match->row:nullptr;
                 if(conflict||!matched){if(conflict)trace.reached("join-parent-source-conflict");if(conflict||entry->boundLine)entry->retained->store(false,std::memory_order_release);continue;}
-                const auto earliest=group_detail::localSecond(parent->parentCreated()>20000000ULL?parent->parentCreated()-20000000ULL:0);
-                const auto latest=group_detail::localSecond(parent->parentCreated()<=(std::numeric_limits<std::uint64_t>::max)()-30000000ULL?parent->parentCreated()+30000000ULL:parent->parentCreated());
-                const auto binding=source->binding(parent->parentPid(),matched->path,earliest,latest,ymcc::sleepsteam::TrackingScope::ProcessLifetime);
-                if(binding.status!="tracked"&&binding.status!="removed"){entry->retained->store(false,std::memory_order_release);continue;}
                 const auto& exact=source->lines[matched->sourceLine-1];
                 {std::lock_guard lock(startupMutex_);
                     if(generation!=startupReadGeneration_||epoch!=startupEpoch_||!entry->current()||source->observation.sourceRevision<startupSourceFrontier_)return {};
@@ -128,7 +191,7 @@ private:
                 const auto& history=entry->historical;if(!history){trace.reached("join-source-bound-parent-pending");continue;}
                 if(result)return {};
                 result=std::shared_ptr<const HistoricalStartupHandoffEvidence>(new HistoricalStartupHandoffEvidence(history,steam,entry->retainedScopeCurrent,epoch,entry->retained,
-                    source->observation.sourceRevision,matched->fullGameId,matched->appid,matched->sourceLine,matched->path,exact,binding.status=="removed"));
+                    source->observation.sourceRevision,matched->fullGameId,matched->appid,matched->sourceLine,matched->path,exact,match->removed));
             }
             if(current()&&epoch->load(std::memory_order_acquire)&&result&&result->retainedChildCurrent()){trace.reached("join-complete-history-proof");return result;}return {};
         }catch(...){return {};}

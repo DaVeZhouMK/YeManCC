@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <set>
 #include <memory>
 // HC ISpaceWatcher parity, with durable original-state leases and no new worker.
@@ -91,6 +92,7 @@ static void oemVendorStackQueueLog(const char* state, unsigned long long submitt
 
 // Diagnostic context only. It never participates in admission or lease ownership.
 static thread_local unsigned long long g_oemVendorStackIoTraceEpoch = 0;
+static std::atomic<unsigned long long> g_oemVendorStackIoTraceOrdinal{0};
 struct OemVendorStackIoTraceScope {
     unsigned long long previous;
     explicit OemVendorStackIoTraceScope(unsigned long long epoch) noexcept
@@ -99,13 +101,14 @@ struct OemVendorStackIoTraceScope {
 };
 static void oemVendorStackIoTraceLog(const char* state, const char* phase,
                                     const char* call, const wchar_t* target,
-                                    ULONGLONG started, bool result, DWORD error) noexcept {
+                                    ULONGLONG started, unsigned long long ordinal, bool result, DWORD error) noexcept {
     const DWORD savedError = GetLastError();
     try {
         appendNativeLifecycleLog("oem-vendor-stack", {{"state", state},
             {"phase", phase}, {"call", call}, {"target", W2U(target ? target : L"")},
             {"executionEpoch", g_oemVendorStackIoTraceEpoch},
             {"epochBound", g_oemVendorStackIoTraceEpoch != 0},
+            {"ioCallOrdinal", ordinal},
             {"callStartedTickMs", started}, {"elapsedMs", GetTickCount64() - started},
             {"result", result}, {"win32Error", error},
             {"externalDefaultActionSuppressed", "NOT_CONFIRMED"}});
@@ -117,18 +120,19 @@ static auto oemVendorStackIoCall(const char* phase, const char* call,
                                  const wchar_t* target, Call operation) -> decltype(operation()) {
     const DWORD incomingError = GetLastError();
     const auto started = GetTickCount64();
-    oemVendorStackIoTraceLog("io-call-begin", phase, call, target, started, false, ERROR_SUCCESS);
+    const auto ordinal = g_oemVendorStackIoTraceOrdinal.fetch_add(1, std::memory_order_relaxed) + 1;
+    oemVendorStackIoTraceLog("io-call-begin", phase, call, target, started, ordinal, false, ERROR_SUCCESS);
     SetLastError(incomingError);
     try {
         const auto result = operation();
         const DWORD error = GetLastError();
-        oemVendorStackIoTraceLog("io-call-return", phase, call, target, started,
+        oemVendorStackIoTraceLog("io-call-return", phase, call, target, started, ordinal,
             static_cast<bool>(result), result ? ERROR_SUCCESS : error);
         SetLastError(error);
         return result;
     } catch (...) {
         const DWORD error = GetLastError();
-        oemVendorStackIoTraceLog("io-call-exception", phase, call, target, started, false, error);
+        oemVendorStackIoTraceLog("io-call-exception", phase, call, target, started, ordinal, false, error);
         SetLastError(error);
         throw;
     }

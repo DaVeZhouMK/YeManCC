@@ -5,22 +5,38 @@ export interface NetworkAccelerationWakeClock {
   clearTimeout: (timer: ReturnType<typeof setTimeout>) => void;
 }
 export function createNetworkAccelerationWakeRecovery(
-  recheck: (generation: number, suspendSerial: number) => Promise<unknown>,
+  recheck: (generation: number, suspendSerial: number, notificationSequence: number) => Promise<unknown>,
   clock: NetworkAccelerationWakeClock = {
     setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
     clearTimeout: timer => clearTimeout(timer),
   },
+  requestCurrentPower: () => void = () => {},
+  confirmCurrentPower: (accept: (generation: number, suspendSerial: number, notificationSequence: number) => void) => () => void = () => () => {},
 ) {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let generation = 0, suspendSerial = 0, attempts = 0, epoch = 0, disposed = false;
+  let notificationSequence = -1, waitingAfter = -1;
   let ready = false, inFlight = false, finished = false;
-  const cancel = () => {
+  let powerConfirmation: { release?: () => void } | null = null;
+  const validSequence = (value: number | undefined): value is number =>
+    value !== undefined && Number.isSafeInteger(value) && value >= 0;
+  const closeGate = () => {
     ready = false;
     ++epoch;
     if (timer !== null) { clock.clearTimeout(timer); timer = null; }
   };
+  const retireConfirmation = () => {
+    const old = powerConfirmation;
+    powerConfirmation = null;
+    old?.release?.();
+  };
+  const startCycle = (next: number, serial: number) => {
+    closeGate(); retireConfirmation();
+    generation = next; suspendSerial = serial; attempts = 0; inFlight = false; finished = false;
+    notificationSequence = waitingAfter = -1;
+  };
   const arm = () => {
-    if (disposed || !ready || inFlight || finished || attempts >= 2 || timer !== null) return;
+    if (disposed || !ready || inFlight || finished || attempts >= 2 || timer !== null || powerConfirmation || notificationSequence <= waitingAfter) return;
     const ticket = epoch, next = generation, serial = suspendSerial;
     const ownsScope = () => !disposed && generation === next && suspendSerial === serial;
     timer = clock.setTimeout(() => {
@@ -28,13 +44,34 @@ export function createNetworkAccelerationWakeRecovery(
       timer = null;
       inFlight = true;
       ++attempts;
-      void recheck(next, serial).then(value => {
+      const sequence = notificationSequence;
+      void recheck(next, serial, sequence).then(value => {
         if (!ownsScope()) return;
         inFlight = false;
-        const reply = value as { generation?: number; suspendSerial?: number; ok?: boolean; reason?: string; submitted?: boolean } | null;
-        finished = !(reply?.generation === next && reply.suspendSerial === serial && reply.ok === false && reply.submitted === false &&
+        const reply = value as { generation?: number; suspendSerial?: number; notificationSequence?: number;
+          ok?: boolean; reason?: string; submitted?: boolean } | null;
+        finished = !(reply?.generation === next && reply.suspendSerial === serial && reply.notificationSequence === sequence &&
+          reply.ok === false && reply.submitted === false &&
           (reply.reason === 'power-deferred-before-launch' || reply.reason === 'startup-state-unavailable' ||
-            reply.reason === 'process-state-unavailable'));
+            reply.reason === 'process-state-unavailable' || reply.reason === 'notification-advanced-before-launch'));
+        if (!finished && reply?.reason === 'notification-advanced-before-launch') {
+          waitingAfter = sequence;
+          if (attempts < 2 && notificationSequence <= waitingAfter) requestCurrentPower();
+        } else if (!finished && attempts < 2 && reply?.reason === 'power-deferred-before-launch') {
+          // Native could not confirm the gate. Cached or repeated Ready cannot
+          // substitute for a shared read started after this explicit denial.
+          const confirmation: NonNullable<typeof powerConfirmation> = {};
+          powerConfirmation = confirmation;
+          const release = confirmCurrentPower((confirmed, confirmedSerial, confirmedSequence) => {
+            if (!ownsScope() || powerConfirmation !== confirmation || confirmed !== next || confirmedSerial !== serial ||
+                !validSequence(confirmedSequence) || confirmedSequence < notificationSequence) return;
+            notificationSequence = confirmedSequence;
+            retireConfirmation();
+            arm();
+          });
+          if (powerConfirmation === confirmation) confirmation.release = release;
+          else release();
+        }
         arm();
       }, () => {
         if (!ownsScope()) return;
@@ -44,16 +81,27 @@ export function createNetworkAccelerationWakeRecovery(
     }, 5000);
   };
   return {
-    schedule(next: number, serial: number | undefined): void {
+    schedule(next: number, serial: number | undefined, sequence: number | undefined): void {
       if (disposed || !Number.isSafeInteger(next) || next <= 0 || next < generation ||
-          serial === undefined || !Number.isSafeInteger(serial) || serial < suspendSerial) return;
-      if (next !== generation || serial !== suspendSerial) {
-        cancel(); generation = next; suspendSerial = serial; attempts = 0; inFlight = false; finished = false;
-      }
+          serial === undefined || !Number.isSafeInteger(serial) || serial < suspendSerial || !validSequence(sequence)) return;
+      if (next !== generation || serial !== suspendSerial) startCycle(next, serial);
+      else if (sequence < notificationSequence) return;
+      notificationSequence = sequence;
       ready = true;
       arm();
     },
-    cancel,
-    dispose(): void { disposed = true; cancel(); },
+    observe(next: number, serial: number | undefined, sequence: number | undefined): void {
+      // A sequence-only publication may advance a retained check; it cannot create one.
+      if (disposed || next !== generation || serial !== suspendSerial || !validSequence(sequence) || sequence <= notificationSequence) return;
+      notificationSequence = sequence;
+      arm();
+    },
+    cancel(next?: number, serial?: number): void {
+      if (!disposed && next !== undefined && Number.isSafeInteger(next) && next > 0 && next >= generation &&
+          serial !== undefined && Number.isSafeInteger(serial) && serial >= suspendSerial &&
+          (next !== generation || serial !== suspendSerial)) startCycle(next, serial);
+      else closeGate();
+    },
+    dispose(): void { disposed = true; closeGate(); retireConfirmation(); },
   };
 }

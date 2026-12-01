@@ -1,6 +1,6 @@
 import { app, fs, shell, windowApi } from '@/bridge/api';
 import { invoke, on, IpcRemoteError } from '@/bridge/ipc';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
 
 /**
  * Preparation gate for the Custom Steam Library integration.
@@ -69,10 +69,11 @@ function mutateSession<T>(generation: number, action: () => Promise<T> | undefin
 
 const MUTATION_ACK_MS = 4000;
 const MUTATION_READ_MS = 1500;
+const MUTATION_RECEIPT_RECHECK_DELAYS = [1000, 2000, 4000];
 type MutationKind = 'enable' | 'disable' | 'launch';
 type LaunchReceipt = { ok: boolean; pid?: number };
 type MutationOutcome = { result?: boolean | LaunchReceipt; error?: string };
-type PendingMutation = { ticket: number; kind: MutationKind; generation: number; detach?: () => void };
+type PendingMutation = { ticket: number; kind: MutationKind; generation: number; detach?: () => void; read?: AbortController };
 let pendingMutation: PendingMutation | undefined;
 let recoveredLaunch: LaunchReceipt | undefined;
 let openRequested = false;
@@ -86,11 +87,21 @@ function createdChild(value: MutationOutcome['result']): LaunchReceipt | undefin
 }
 
 async function settlePendingMutation(pending: PendingMutation, retryMissingReply = false): Promise<MutationOutcome | undefined> {
+  const origin = sharedPowerOperationKey(getSharedPowerLifecycle());
+  if (!origin || pendingMutation !== pending) return;
+  const controller = pending.read = new AbortController();
   const read = () => invoke<{ ticket: number; state: string; outcome?: MutationOutcome }>(
-    'customSteamLibrary.settleMutation', { mutationTicket: pending.ticket }, { timeoutMs: MUTATION_READ_MS }).catch(() => null);
-  let reply = await read();
-  if (!reply && retryMissingReply && pendingMutation === pending) reply = await read();
-  if (pendingMutation !== pending || reply?.ticket !== pending.ticket) return;
+    'customSteamLibrary.settleMutation', { mutationTicket: pending.ticket }, { timeoutMs: MUTATION_READ_MS, signal: controller.signal }).catch(() => null);
+  const current = () => pendingMutation === pending && !controller.signal.aborted &&
+    sharedPowerOperationKey(getSharedPowerLifecycle()) === origin;
+  let reply;
+  try {
+    reply = await read();
+    if (!reply && retryMissingReply && current()) reply = await read();
+  } finally {
+    if (pending.read === controller) pending.read = undefined;
+  }
+  if (!current() || reply?.ticket !== pending.ticket) return;
   let outcome: MutationOutcome;
   if (reply.state === 'retired') outcome = { error: '游戏库操作已过期，请重新操作' };
   else if (reply.state === 'completed' && reply.outcome && (
@@ -103,16 +114,35 @@ async function settlePendingMutation(pending: PendingMutation, retryMissingReply
   return outcome;
 }
 
-function observePendingMutation(pending: PendingMutation): void {
+function observePendingMutation(pending: PendingMutation): () => void {
   let observing = false;
   let observeAgain = false;
+  let recheck: ReturnType<typeof setTimeout> | undefined;
+  let rechecks = 0;
+  const clearRecheck = () => {
+    if (recheck !== undefined) clearTimeout(recheck);
+    recheck = undefined;
+  };
+  const armRecheck = () => {
+    if (pendingMutation !== pending || observing || recheck !== undefined ||
+        !sharedPowerOperationKey(getSharedPowerLifecycle()) || rechecks >= MUTATION_RECEIPT_RECHECK_DELAYS.length) return;
+    recheck = setTimeout(() => {
+      recheck = undefined;
+      if (pendingMutation !== pending || !sharedPowerOperationKey(getSharedPowerLifecycle())) return;
+      rechecks++;
+      recover();
+    }, MUTATION_RECEIPT_RECHECK_DELAYS[rechecks]);
+  };
   const recover = () => {
-    if (pendingMutation !== pending) return;
+    const origin = sharedPowerOperationKey(getSharedPowerLifecycle());
+    if (!origin || pendingMutation !== pending) return;
     if (observing) { observeAgain = true; return; }
+    clearRecheck();
     const generation = sessionGeneration;
     observing = true;
     void mutateSession(generation, async () => {
-      if (pendingMutation !== pending) return;
+      // The queue may run after another suspend retired this observation.
+      if (pendingMutation !== pending || sharedPowerOperationKey(getSharedPowerLifecycle()) !== origin) return;
       const outcome = await settlePendingMutation(pending);
       if (outcome && openRequested && pending.kind === 'launch') recoveredLaunch = createdChild(outcome.result);
       if (outcome && generation === sessionGeneration) return outcome;
@@ -124,18 +154,24 @@ function observePendingMutation(pending: PendingMutation): void {
     }).catch(() => {}).finally(() => {
       observing = false;
       if (observeAgain) { observeAgain = false; recover(); }
+      armRecheck();
     });
   };
-  let scope = sharedPowerWriteScope(getSharedPowerLifecycle())?.join(':');
+  let scope = sharedPowerOperationKey(getSharedPowerLifecycle());
   const stopPower = onSharedPowerLifecycle(state => {
-    const next = sharedPowerWriteScope(state)?.join(':');
-    if (next && next !== scope) recover();
+    const next = sharedPowerOperationKey(state);
+    if (next === scope) return;
     scope = next;
+    clearRecheck();
+    // Retire only the read; the outstanding Native mutation keeps its ticket.
+    pending.read?.abort();
+    if (next) recover();
   }, { observeNotificationSequence: true, observeSuspendSerial: true });
   const stopCompletion = on<{ ticket?: number }>('customSteamLibrary.mutationCompleted', value => {
     if (value?.ticket === pending.ticket) recover();
   });
-  pending.detach = () => { stopPower(); stopCompletion(); };
+  pending.detach = () => { clearRecheck(); stopPower(); stopCompletion(); };
+  return armRecheck;
 }
 
 async function recoverPriorMutation(): Promise<void> {
@@ -159,9 +195,9 @@ async function submitSessionMutation<T extends boolean | LaunchReceipt>(kind: Mu
     pendingMutation = pending;
     // Register before reading: a completion can arrive while a reply still
     // describes the running state. The ordered queue keeps that follow-up.
-    observePendingMutation(pending);
+    const armRecheck = observePendingMutation(pending);
     const outcome = await settlePendingMutation(pending, true);
-    if (!outcome) throw new MutationUnconfirmed();
+    if (!outcome) { armRecheck(); throw new MutationUnconfirmed(); }
     if (outcome.error !== undefined) throw new Error(outcome.error);
     if (kind === 'launch' && generation !== sessionGeneration && openRequested) recoveredLaunch = createdChild(outcome.result);
     return outcome.result as T;
@@ -396,7 +432,7 @@ function beginSessionWatch(generation: number, powerInterrupted = false): void {
   sessionWatch = watch;
   const current = () => sessionWatch === watch && generation === sessionGeneration;
   let powerScope: string | undefined;
-  const admitted = () => current() && !!powerScope && sharedPowerWriteScope(getSharedPowerLifecycle())?.join(':') === powerScope;
+  const admitted = () => current() && !!powerScope && sharedPowerOperationKey(getSharedPowerLifecycle()) === powerScope;
   let readStartedAt = 0;
   let timerDue = 0;
   let returnCheckAt: number | null = null;
@@ -480,7 +516,7 @@ function beginSessionWatch(generation: number, powerInterrupted = false): void {
     stopPower?.();
   };
   stopPower = onSharedPowerLifecycle(power => {
-    const next = sharedPowerWriteScope(power)?.join(':');
+    const next = sharedPowerOperationKey(power);
     if (!next || (powerScope && next !== powerScope)) powerInterrupted = true;
     if (next === powerScope) return;
     powerScope = next;
@@ -499,10 +535,11 @@ export async function launchCustomSteamLibrary(): Promise<CustomSteamLibraryLaun
   if (!CUSTOM_STEAM_LIBRARY_INTEGRATION_ENABLED) {
     return { ok: false, executable: '', reason: 'Custom Steam Library integration is hidden' };
   }
-  const observedScope = () => sharedPowerWriteScope(getSharedPowerLifecycle())?.join(':');
-  const powerScope = sharedPowerWriteScope(getSharedPowerLifecycle());
-  if (!powerScope) return { ok: false, executable: '', reason: '电源状态尚未就绪，请稍后重试' };
-  const origin = powerScope.join(':');
+  const observedScope = () => sharedPowerOperationKey(getSharedPowerLifecycle());
+  const power = getSharedPowerLifecycle();
+  const powerScope = sharedPowerWriteScope(power);
+  const origin = sharedPowerOperationKey(power);
+  if (!powerScope || !origin) return { ok: false, executable: '', reason: '电源状态尚未就绪，请稍后重试' };
   const generation = ++sessionGeneration;
   openRequested = true;
   launchPreparation?.abort();

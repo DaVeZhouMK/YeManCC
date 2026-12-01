@@ -28,6 +28,10 @@ export function sharedPowerWriteScope(power){
       !Number.isSafeInteger(observedNotificationSequence) || observedNotificationSequence < 0) return null;
   return [generation, suspendSerial, observedNotificationSequence];
 }
+export function sharedPowerOperationKey(power: SharedPowerLifecycleSnapshot | null): string | undefined {
+  const scope = sharedPowerWriteScope(power);
+  return scope ? [...scope, power?.admissionRevision ?? 0].join(':') : undefined;
+}
 `;
 function inertPowerInput(build){
  build.onResolve({filter:/powerLifecycleState(?:\.ts)?$/},args=>{
@@ -58,7 +62,11 @@ const gameIOPlugin={name:'actual-game-policy-memory-io',setup(build){
 async function bundle(id,entry,usedPlugin=plugin){const output=path.join(evidenceDir,id+'.mjs');const built=await esbuild.build({absWorkingDir:repoRoot,entryPoints:[entry],outfile:output,bundle:true,platform:'node',format:'esm',target:'node22',alias:{'@':path.join(repoRoot,'src')},metafile:true,logLevel:'silent',plugins:[usedPlugin],banner:{js:guardBanner(id)}});fs.writeFileSync(path.join(evidenceDir,id+'.metafile.json'),JSON.stringify(built.metafile,null,2));result.bundles.push({id,path:path.basename(output),sha256:sha(fs.readFileSync(output)),esbuildVersion:esbuild.version});return output;}
 function execute(id,file,args=[]){const child=spawnSync(process.execPath,[file,...args],{cwd:repoRoot,encoding:'utf8',windowsHide:true,timeout:15000,maxBuffer:2*1024*1024});const text=(child.stdout??'')+(child.stderr??'');fs.writeFileSync(path.join(evidenceDir,id+'.log'),text);return {exitCode:child.status,errorCode:child.error?.code??null,stdout:child.stdout??''};}
 try{
- const powerText=fs.readFileSync(path.join(repoRoot,'src/bridge/powerLifecycleState.ts'),'utf8');const predicate=powerText.slice(powerText.indexOf('export function isSharedPowerLifecycleAdmitted('),powerText.indexOf('\n}',powerText.indexOf('export function isSharedPowerLifecycleAdmitted('))+2);if(!powerInputSource.includes(predicate))throw Error('INERT_POWER_PREDICATE_NOT_EXACT_PRODUCT');
+ const powerText=fs.readFileSync(path.join(repoRoot,'src/bridge/powerLifecycleState.ts'),'utf8');
+ for(const name of ['isSharedPowerLifecycleAdmitted','sharedPowerOperationKey']){
+  const start=powerText.indexOf(`export function ${name}(`),end=powerText.indexOf('\n}',start);
+  if(start<0||end<0||!powerInputSource.includes(powerText.slice(start,end+2)))throw Error('INERT_POWER_HELPER_NOT_EXACT_PRODUCT:'+name);
+ }
  verifyBundledImplementation(repoRoot);authority=lockBundledNodeTools(repoRoot);result.bundledToolAuthority=authority;esbuild=require(authority.compilerEntry);
  if(selection){
   const mode=selection==='service-power-manager-startup'?'power-manager-startup':selection==='service-power-policy-startup'?'power-policy-startup':actualPower?'power-admission':'idle-resync';

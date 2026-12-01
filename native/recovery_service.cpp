@@ -219,6 +219,7 @@ static SRWLOCK g_recoveryPowerObservationLock=SRWLOCK_INIT;
 static std::atomic<std::uint64_t> g_recoveryPowerObservationSerial{0};
 static std::uint64_t g_recoveryPowerAppliedSerial=0; // Protected by the observation lock.
 static std::uint64_t g_recoveryLastSuspendSerial=0;
+static std::uint64_t g_recoveryLastLocalResumeSerial=0;
 static HPOWERNOTIFY g_powerNotify = nullptr;
 // 唤醒恢复 grace：主进程 UI 泵在唤醒后需要时间恢复（实测 5-6s），此窗口内不判死。
 constexpr DWORD kWakeGraceMs = 15000;
@@ -236,12 +237,17 @@ static ULONG CALLBACK powerNotifyCallback(PVOID /*context*/, ULONG type, PVOID /
     if(serial==exhausted)return 0;
     const auto tick=GetTickCount64();
     AcquireSRWLockExclusive(&g_recoveryPowerObservationLock);
+    // Retain the Suspend receipt for post-exit restart even if a newer Resume
+    // took the lock first. Only the newest applied receipt changes sleep state.
+    if(type==PBT_APMSUSPEND&&serial>g_recoveryLastSuspendSerial){
+        g_recoveryLastSuspendSerial=serial;
+        g_lastSuspendTick.store(tick,std::memory_order_release);
+    }
     if(serial>g_recoveryPowerAppliedSerial){
         if(type==PBT_APMSUSPEND){
-            g_recoveryLastSuspendSerial=serial;
-            g_lastSuspendTick.store(tick,std::memory_order_release);
             g_systemSleeping.store(true,std::memory_order_release);
         }else{
+            g_recoveryLastLocalResumeSerial=serial;
             g_lastWakeTick.store(tick,std::memory_order_release);
             g_systemSleeping.store(false,std::memory_order_release);
         }
@@ -346,8 +352,9 @@ enum class RecoveryRestartPower { Admitted, Deferred, Retired };
 // The old Native process has exited. Its ticket can still veto this restart;
 // it cannot supply another Ready. A paired local power receipt only releases
 // the watchdog's replacement process, never the Native hardware gate.
+// Receipt serials are assigned before clock sampling, which can run out of order.
 static RecoveryRestartPower withRecoveryRestartPower(const ymcc::sleeppower::RecoveryTerminationPermit& origin,
-                                                     const std::function<void()>& launch) {
+                                                     const std::function<void(std::uint64_t)>& action) {
     AcquireSRWLockExclusive(&g_recoveryPowerObservationLock);
     const auto serial=g_recoveryPowerObservationSerial.load(std::memory_order_acquire);
     const auto now=GetTickCount64();
@@ -360,10 +367,10 @@ static RecoveryRestartPower withRecoveryRestartPower(const ymcc::sleeppower::Rec
               (!wake||(now>=wake&&now-wake>=kWakeGraceMs))&&
               (serial==origin.notificationSequence||(origin.boundary.required&&
                 g_recoveryLastSuspendSerial>origin.notificationSequence&&g_recoveryLastSuspendSerial<serial&&
-                wake>g_lastSuspendTick.load(std::memory_order_acquire)))&&
+                g_recoveryLastLocalResumeSerial==serial&&wake))&&
               origin.boundary.current()&&serial==g_recoveryPowerObservationSerial.load(std::memory_order_acquire)) {
         result=RecoveryRestartPower::Admitted;
-        try { if(launch) launch(); }
+        try { if(action) action(serial); }
         catch(...) { ReleaseSRWLockExclusive(&g_recoveryPowerObservationLock); throw; }
     }
     ReleaseSRWLockExclusive(&g_recoveryPowerObservationLock);
@@ -773,7 +780,7 @@ struct RecoveryOps {
     std::function<bool()> powerDeferred;
     std::function<bool()> waitTargetExit;
     std::function<OwnerProbe()> ownerProbe;
-    std::function<RecoveryRestartPower(const std::function<void()>&)> restartPower;
+    std::function<RecoveryRestartPower(const std::function<void(std::uint64_t)>&)> restartPower;
     std::function<bool()> spawnTarget;
     std::function<ULONGLONG()> now;
     std::function<ULONGLONG()> uiNow; // Working-time clock excludes system sleep.
@@ -809,8 +816,9 @@ bool waitForOwnerReleaseAndLaunch(RecoveryOps& ops, const SnapshotObservation& o
     };
     bool blockedLogged = false;
     for (;;) {
+        std::uint64_t probePowerSequence=0;
         if(ops.restartPower){
-            const auto power=ops.restartPower({});
+            const auto power=ops.restartPower([&](std::uint64_t serial){probePowerSequence=serial;});
             if(power!=RecoveryRestartPower::Admitted){
                 if(!waitForPower(power)) return false;
                 continue;
@@ -824,10 +832,15 @@ bool waitForOwnerReleaseAndLaunch(RecoveryOps& ops, const SnapshotObservation& o
         if (!probe.fanHostProcessFound && !probe.port8765Found) {
             writeLog(log, "recovery-fan-owner-state", ownerProbeFields(probe) + "," + observationFields(obs));
             if(!ops.restartPower) return ops.spawnTarget();
-            bool spawned=false;
-            const auto power=ops.restartPower([&]{spawned=ops.spawnTarget();});
-            if(power==RecoveryRestartPower::Admitted) return spawned;
-            if(!waitForPower(power)) return false;
+            bool attempted=false,spawned=false;
+            const auto power=ops.restartPower([&](std::uint64_t serial){
+                // A complete sleep/wake during the scan can already admit the
+                // new scope. Its owner still needs a new release observation.
+                if(serial!=probePowerSequence)return;
+                attempted=true;spawned=ops.spawnTarget();
+            });
+            if(attempted) return spawned;
+            if(!waitForPower(power==RecoveryRestartPower::Admitted?RecoveryRestartPower::Deferred:power)) return false;
             continue;
         }
         const ULONGLONG now = ops.now();
@@ -1545,7 +1558,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     ops.terminateTarget = [&]() { return terminateTargetProcess(process, log,terminationPermit); };
     ops.waitTargetExit = [&]() { return targetTerminationSettled(process); };
     ops.ownerProbe = []() { return probeFanHostOwner(); };
-    ops.restartPower = [&](const std::function<void()>& launch) { return withRecoveryRestartPower(terminationPermit,launch); };
+    ops.restartPower = [&](const std::function<void(std::uint64_t)>& action) { return withRecoveryRestartPower(terminationPermit,action); };
     ops.spawnTarget = [&]() { return spawnTargetProcess(options, log); };
     ops.now = []() { return GetTickCount64(); };
     ops.uiNow = []() -> ULONGLONG {

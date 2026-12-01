@@ -28,6 +28,7 @@ static ULONGLONG GetTickCount64(){return fixtureTick;}
 static ULONGLONG currentPowerGeneration(){return fixtureGeneration;}
 static bool sgModernStandbyRepairSupported(){return true;}
 static void sgNotifyWork(){}
+static void postSleepRecoveryAutoStatus(){}
 static void sgRecordFact(const char*,const json&){}
 static void steamOriginalRecoveryWake(unsigned long long){}
 static unsigned queued=0;
@@ -53,10 +54,12 @@ namespace SleepSteamRecovery {
 namespace SleepRecoveryAuto {
 using namespace ymcc::sleeprecovery;
 static void notify(){}
-static void run(ULONGLONG,ULONGLONG,bool){}
+static void run(ULONGLONG,ULONGLONG,bool,std::uint64_t,bool,ULONGLONG,ULONGLONG){}
+static void runTerminalInteractiveRead(ULONGLONG,ULONGLONG){}
 static void finish(ULONGLONG,ULONGLONG,const std::string&,const std::string&,json);
 @@STRUCT_State@@
 static State state;static std::mutex& mx=ymcc::sleeppower::nativeWakeFacts.mutex;
+static std::uint64_t nextInitialInspection=0;
 @@FUNCTION_sharedWakeFactsLocked@@
 @@FUNCTION_followsWakeBoundary@@
 @@STRUCT_WakeOperationObservation@@
@@ -74,6 +77,8 @@ static State state;static std::mutex& mx=ymcc::sleeppower::nativeWakeFacts.mutex
 @@FUNCTION_arm@@
 @@FUNCTION_captureReady@@
 @@FUNCTION_powerReady@@
+@@FUNCTION_terminalInteractiveReadCurrentLocked@@
+@@FUNCTION_runQueuedObservation@@
 @@FUNCTION_tick@@
 static void finish(ULONGLONG,ULONGLONG,const std::string& phase,const std::string& reason,json){state.phase=phase;state.reason=reason;g_sleepRecoveryAutoPending=false;}
 }
@@ -113,6 +118,26 @@ static void strictLateEntry(){fixtureTick+=100;fixtureNow+=1000000;ymcc::sleeppo
 static void strictSuccessor(){fixtureTick+=100;fixtureNow+=1000000;ymcc::sleeppower::nativeWakeFacts.interactive(7,7,fixtureTick,fixtureTick,fixtureNow);ymcc::sleeppower::nativeWakeFacts.kernel(7,507,1,-1,strictNext,fixtureNow);ymcc::sleeppower::nativeWakeFacts.ready(7);captureReady(7);}
 int main(int argc,char** argv){
 
+ if(argc==2&&std::string(argv[1])=="expired-then-next-generation"){
+ test("expired-operation-does-not-block-a-new-confirmed-generation",[]{
+    strictInitial();const auto originalArmed=state.armed;
+    fixtureNow+=61000ULL*10000;fixtureTick+=61000;tick();
+    require(!g_sleepRecoveryAutoPending&&state.seenGeneration==7&&queued==0,"expired-operation-not-retired");
+    arm(7);require(!g_sleepRecoveryAutoPending&&queued==0,"expired-generation-rearmed");
+    fixtureGeneration=8;
+    auto& capture=SleepSteamRecovery::captured;capture.generation=capture.boundaryGeneration=8;
+    capture.powerBoundaryFileTime=fixtureNow-20000;
+    require(ymcc::sleeppower::nativeWakeFacts.kernel(8,506,1,-1,capture.powerBoundaryFileTime,fixtureNow),"new-public-entry-missing");
+    arm(8);require(!g_sleepRecoveryAutoPending&&queued==0,"new-generation-admitted-without-exit");
+    require(ymcc::sleeppower::nativeWakeFacts.kernel(8,507,1,-1,fixtureNow-10000,fixtureNow),"new-public-exit-missing");
+    ymcc::sleeppower::nativeWakeFacts.ready(8);captureReady(8);
+    require(g_sleepRecoveryAutoPending&&state.seenGeneration==8&&state.armed>originalArmed,"new-generation-not-armed");
+    tick();require(queued==1,"new-generation-did-not-submit-once");
+    arm(8);tick();require(queued==1,"duplicate-new-generation-submitted");
+ });
+ std::cout<<"ENTRY_JOIN_CONSUMER "<<json{{"tests",rows.size()},{"fixtureChecks",fixtureChecks},{"failed",failed},{"cases",rows},{"selection","expired-then-next-generation"},{"nativeOsActions",0}}.dump()<<"\n";return failed?3:0;
+ }
+
  if(argc==2&&std::string(argv[1])=="ready-entry-revocation"){
  test("public-entry-revokes-old-ready-operation-before-window-dispatch",[]{
     strictInitial();require(wakeOperationAllows(7,1),"original-strict-operation-not-admitted");
@@ -145,7 +170,7 @@ int main(int argc,char** argv){
 
  test("repeated-mixed-public-retirement-keeps-first-utc",[]{ymcc::sleeppower::WakeIdentity id{7,1,9,134392907000000000ULL,10708,134392903158823114ULL};ymcc::sleeppower::WakeContinuation kept;kept.begin(id,1000,1000);require(kept.park(id,1001,entryJoinOld,107,entryJoinOld,true,true),"mixed-first107-not-parked");kept.resumed();require(kept.parkSupersededEntry(id,1002,entryJoinOld+100000ULL,entryJoinOld+10000ULL,entryJoinOld+20000ULL,true,true),"mixed-strict-entry-not-parked");kept.resumed();require(kept.parkInteractiveEntry(id,1003,entryJoinOld+100000ULL,entryJoinOld+30000ULL,entryJoinOld+60000ULL,entryJoinOld+40000ULL,true,true),"mixed-interactive-not-parked");require(kept.retiredEvent()==entryJoinOld&&kept.armed()==1000&&kept.stage()==1000,"mixed-retirement-replaced-first-anchors");require(!kept.canContinue(id,1004,entryJoinOld+60000ULL*10000ULL,true,true,true,false,true,507,entryJoinOld+50000ULL,0,0),"mixed-expired-original-utc-continued");});
  test("repeated-retirement-identity-reservation-and-deadlines-refuse",[]{for(int kind=0;kind<2;++kind)for(int mode=0;mode<5;++mode){ymcc::sleeppower::WakeIdentity id{7,1,9,134392907000000000ULL,10708,134392903158823114ULL};ymcc::sleeppower::WakeContinuation kept;kept.begin(id,1000,1000);require(kept.park(id,1001,entryJoinOld,107,entryJoinOld,true,true),"veto-first-not-parked");kept.resumed();auto other=id;if(mode==0)++other.request;const auto tick=mode==3?31000ULL:1002ULL,utc=mode==4?entryJoinOld+60000ULL*10000ULL:entryJoinOld+100000ULL;const bool result=kind==0?kept.park(other,tick,utc,107,entryJoinNew,mode!=1,mode!=2):kept.parkInteractiveEntry(other,tick,utc,entryJoinNew,entryJoinNew+100000ULL,entryJoinNew+10000ULL,mode!=1,mode!=2);require(!result&&!kept.awaiting()&&kept.retiredEvent()==entryJoinOld,"repeated-veto-refunded-or-parked");}});
- std::cout<<"ENTRY_JOIN_CONSUMER "<<json{{"tests",rows.size()},{"fixtureChecks",fixtureChecks},{"failed",failed},{"cases",rows},{"actualFunctionFragments",22},{"completeFunctions",20},{"actualRuntimeReaders",2},{"nativeOsActions",0},{"fullMainExecuted",false},{"selection","repeated-entry"}}.dump()<<"\n";return failed?3:0;
+ std::cout<<"ENTRY_JOIN_CONSUMER "<<json{{"tests",rows.size()},{"fixtureChecks",fixtureChecks},{"failed",failed},{"cases",rows},{"actualFunctionFragments",24},{"completeFunctions",22},{"actualRuntimeReaders",2},{"nativeOsActions",0},{"fullMainExecuted",false},{"selection","repeated-entry"}}.dump()<<"\n";return failed?3:0;
  }
  if(argc!=2||std::string(argv[1])!="strict-entry"){std::cerr<<"unknown selection\n";return 64;}
  test("strict-late-entry-preserves-original-episode",[]{strictInitial();const auto first=state.armed,stage=state.stageSince;strictLateEntry();tick();require(state.armed==first&&state.stageSince==stage,"strict-entry-refunded-original-clocks");require(state.seenGeneration==7&&state.wakeContinuation.awaiting(),"strict-entry-surrendered-generation");require(!g_sleepRecoveryAutoPending&&queued==0,"strict-entry-submitted-action");strictSuccessor();require(g_sleepRecoveryAutoPending&&state.phase=="waiting","strict-successor-did-not-continue");require(state.armed==first&&state.stageSince==stage,"strict-successor-refunded-clocks");require(SteamOriginalRecovery::wakeProof(7,1).eventFileTime==strictNext,"strict-runtime-reader-not-current");});
@@ -157,5 +182,5 @@ int main(int argc,char** argv){
  test("strict-original-owner-must-remain-current",[]{for(int i=0;i<4;++i){strictInitial();strictLateEntry();tick();if(i==0)fixtureAllowed=false;if(i==1)SleepSteamRecovery::captured.request->cancellation->value=false;if(i==2)g_exitRequested=true;if(i==3)++g_sleepRecoveryAutoConfigEpoch;strictSuccessor();require(!g_sleepRecoveryAutoPending&&queued==0,"strict-revoked-owner-rearmed");}});
  test("strict-repeated-entry-keeps-first-utc-anchor",[]{strictInitial();const auto first=state.armed;strictLateEntry();tick();strictSuccessor();require(state.wakeContinuation.retiredEvent()==strictFirst,"strict-first-utc-not-retained");fixtureNow+=1000000;fixtureTick+=100;ymcc::sleeppower::nativeWakeFacts.kernel(7,506,1,-1,strictNext+10000ULL,fixtureNow);tick();require(state.wakeContinuation.awaiting()&&state.wakeContinuation.retiredEvent()==strictFirst&&state.armed==first,"strict-second-entry-refunded-anchors");fixtureNow=strictFirst+60000ULL*10000ULL;strictSuccessor();require(!g_sleepRecoveryAutoPending,"strict-expired-utc-rearmed");});
  test("strict-incomplete-public-join-cannot-continue",[]{strictInitial();strictLateEntry();tick();fixtureTick+=100;fixtureNow+=1000000;ymcc::sleeppower::nativeWakeFacts.kernel(7,507,1,-1,strictNext,fixtureNow);ymcc::sleeppower::nativeWakeFacts.ready(7);captureReady(7);require(!g_sleepRecoveryAutoPending&&state.wakeContinuation.awaiting()&&queued==0,"strict-exit-ready-without-interactive-admitted");});
- std::cout<<"ENTRY_JOIN_CONSUMER "<<json{{"tests",rows.size()},{"fixtureChecks",fixtureChecks},{"failed",failed},{"cases",rows},{"actualFunctionFragments",20},{"completeFunctions",17},{"actualRuntimeReaders",2},{"nativeOsActions",0},{"fullMainExecuted",false}}.dump()<<"\n";return failed?3:0;
+ std::cout<<"ENTRY_JOIN_CONSUMER "<<json{{"tests",rows.size()},{"fixtureChecks",fixtureChecks},{"failed",failed},{"cases",rows},{"actualFunctionFragments",24},{"completeFunctions",22},{"actualRuntimeReaders",2},{"nativeOsActions",0},{"fullMainExecuted",false}}.dump()<<"\n";return failed?3:0;
 }

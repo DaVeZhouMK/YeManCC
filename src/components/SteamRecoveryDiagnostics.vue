@@ -4,6 +4,7 @@ import InlineIcon from '@/components/InlineIcon.vue';
 import SleepRecoveryPanel from '@/components/SleepRecoveryPanel.vue';
 import { getSteamGameLink, type SteamGameLinkSnapshot } from '@/bridge/steamGameLink';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
+import { onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 
 const snapshot = ref<SteamGameLinkSnapshot | null>(null);
 const busy = ref(false);
@@ -21,24 +22,47 @@ const note = computed(() => {
   return '联系状态不代表游戏内手柄、Overlay 或大屏“继续”已经恢复。';
 });
 let active = false;
-let revision = 0;
+let read: AbortController | null = null;
+let cancelConfirmation: (() => void) | undefined;
+let powerReady = false;
+let powerScope: string | undefined;
 let stopVisibility: (() => void) | undefined;
-const readEvents = ['ipc:power.resume-ready', 'ipc:power.resumed'];
-async function refresh(): Promise<void> {
-  if (!active || busy.value) return;
-  const turn = ++revision;
+let stopPower: (() => void) | undefined;
+function retireRead(): void {
+  const retired = read;
+  read = null;
+  const cancel = cancelConfirmation;
+  cancelConfirmation = undefined;
+  busy.value = false;
+  cancel?.();
+  retired?.abort();
+}
+function observationScope(state: SharedPowerLifecycleSnapshot, ready: boolean): string {
+  return JSON.stringify([state.generation, state.suspendSerial, state.observedNotificationSequence, state.admissionRevision, ready]);
+}
+async function refresh(confirmOnFailure = false): Promise<void> {
+  if (!active || !powerReady || !isUiVisible() || read) return;
+  const owner = new AbortController();
+  const scope = powerScope;
+  read = owner;
   busy.value = true;
   error.value = '';
   try {
-    const value = await getSteamGameLink();
-    if (active && turn === revision) snapshot.value = value;
+    const value = await getSteamGameLink(owner.signal);
+    if (read === owner) snapshot.value = value;
   } catch {
-    if (active && turn === revision) {
+    if (read === owner) {
       snapshot.value = null;
       error.value = 'Steam 联系状态读取失败，请重新检查。';
+      if (confirmOnFailure) {
+        cancelConfirmation = requestSharedPowerLifecycleReadyConfirmation(state => {
+          cancelConfirmation = undefined;
+          if (scope === powerScope && observationScope(state, true) === scope) void refresh();
+        });
+      }
     }
   } finally {
-    if (active && turn === revision) busy.value = false;
+    if (read === owner) { read = null; busy.value = false; }
   }
 }
 function refreshIfVisible(): void {
@@ -47,17 +71,28 @@ function refreshIfVisible(): void {
 function activate(): void {
   if (active) return;
   active = true;
-  for (const event of readEvents) window.addEventListener(event, refreshIfVisible);
-  document.addEventListener('visibilitychange', refreshIfVisible);
-  stopVisibility = onUiVisibilityChange(({ visible }) => { if (visible) refreshIfVisible(); });
-  void refresh(); // Read-only. Entering diagnostics never starts an inspection or repair.
+  stopPower = onSharedPowerLifecycle(state => {
+    const ready = state.phase === 'ready' && state.known === true &&
+      state.notificationPending !== true && state.scopeReadbackPending !== true;
+    const scope = observationScope(state, ready);
+    if (scope === powerScope) return;
+    powerScope = scope;
+    powerReady = ready;
+    retireRead();
+    snapshot.value = null;
+    error.value = '';
+    void refresh(true);
+  }, { observeSuspendSerial: true, observeNotificationSequence: true });
+  stopVisibility = onUiVisibilityChange(({ visible }) => { if (visible) refreshIfVisible(); else retireRead(); });
+  refreshIfVisible();
 }
 function deactivate(): void {
   active = false;
-  ++revision;
-  busy.value = false;
-  for (const event of readEvents) window.removeEventListener(event, refreshIfVisible);
-  document.removeEventListener('visibilitychange', refreshIfVisible);
+  retireRead();
+  powerReady = false;
+  powerScope = undefined;
+  snapshot.value = null;
+  stopPower?.(); stopPower = undefined;
   stopVisibility?.(); stopVisibility = undefined;
 }
 const globalRefreshKey = inject<Ref<number>>('globalRefreshKey');
@@ -69,7 +104,7 @@ onMounted(activate); onActivated(activate); onDeactivated(deactivate); onBeforeU
   <section class="steam-recovery-diagnostics" aria-label="非 Steam 游戏修复">
     <div class="recovery-heading">
       <h3><InlineIcon name="tools" />非 Steam 游戏修复</h3>
-      <button type="button" class="recovery-refresh" :disabled="busy" @click="refresh">
+      <button type="button" class="recovery-refresh" :disabled="busy" @click="refresh()">
         <InlineIcon name="refresh" />{{ busy ? '读取中…' : '检查状态' }}
       </button>
     </div>

@@ -26,8 +26,8 @@ export async function runPerformanceResidentOwners({out,buildFixture,savedPerfor
   const scheduled=new Map(),registrations=[],gameListeners=new Set(),readyListeners=new Set(),frameListeners=new Set(),sourceListeners=new Set(),restoreRows=[];let subscribers=0,coreDecisions=0;
   const subscribe=original=>(...args)=>{subscribers++;const stop=original(...args);let ended=false;return()=>{if(!ended){ended=true;subscribers--;}stop();};};
   const powerListeners=new Map(),powerTimers=new Map();let powerTimerId=0,runtimeNow=Date.now(),powerReadHook=null;
-  let nativePower={phase:'ready',generation:100,known:true,hardwareWritesAllowed:true,inputReady:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:1};
-  const powerModule=evaluate(path.resolve('src/bridge/powerLifecycleState.ts'),{'./ipc':{invoke:()=>{throw Error('Unexpected singleton power read');},on:()=>()=>{}}},{queueMicrotask});
+  let nativePower={phase:'ready',generation:100,known:true,hardwareWritesAllowed:true,inputReady:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:1,suspendSerial:0};
+  const powerModule=evaluate(path.resolve('src/bridge/powerLifecycleState.ts'),{'./ipc':{invoke:()=>{throw Error('Unexpected singleton power read');},on:()=>()=>{}}},{queueMicrotask,AbortController});
   const sharedPower=powerModule.createSharedPowerLifecycleSource({read:async()=>({...nativePower}),listen:(name,listener)=>{if(!powerListeners.has(name))powerListeners.set(name,new Set());powerListeners.get(name).add(listener);return()=>powerListeners.get(name).delete(listener);},clock:{setTimeout:(callback,ms)=>{const id=++powerTimerId;powerTimers.set(id,{callback:()=>{powerTimers.delete(id);callback();},ms});return id;},clearTimeout:id=>powerTimers.delete(id)}});
   const stopPowerProbe=sharedPower.onSharedPowerLifecycle(()=>{});
   let readyGame=true;
@@ -55,14 +55,14 @@ export async function runPerformanceResidentOwners({out,buildFixture,savedPerfor
    vue:{watch:(_source,listener)=>{sourceListeners.add(listener);return()=>sourceListeners.delete(listener);}},'./performanceControls':models,
    './gamedetect':gamePort,'./gamePolicyTarget':targetPort,'./powerSource':{powerSourceMode:source},'./yeman':yeman,
    './frameRateLimits':actualFrames??{...frameModel,loadGlobalFrameRates:frameService.ensureGlobalFrameRates,applyIndependentFrameRates:frameService.applyIndependentFrameRates,onFrameRatesChanged:listener=>{frameListeners.add(listener);return()=>frameListeners.delete(listener);}},
-   './performanceSchedule':{...service,onPerformanceScheduleChanged:subscribe(service.onPerformanceScheduleChanged),onGameCustomConfigChanged:subscribe(service.onGameCustomConfigChanged),onContinuousPerformanceApplied:subscribe(service.onContinuousPerformanceApplied),restorePerformanceScheduleIfConfigured:async(...args)=>{const row={options:structuredClone(args[1])};restoreRows.push(row);row.result=await service.restorePerformanceScheduleIfConfigured(...args);return row.result;}},
+   './performanceSchedule':{...service,onPerformanceScheduleChanged:subscribe(service.onPerformanceScheduleChanged),onGameCustomConfigChanged:subscribe(service.onGameCustomConfigChanged),onContinuousPerformanceApplied:subscribe(service.onContinuousPerformanceApplied),restorePerformanceScheduleIfConfigured:async(...args)=>{const options=args[1]&&Object.fromEntries(Object.entries(args[1]).filter(([key,value])=>key!=='signal'&&typeof value!=='function'));const row={options:structuredClone(options)};restoreRows.push(row);row.result=await service.restorePerformanceScheduleIfConfigured(...args);return row.result;}},
    './powerLifecycleState':powerPort,
    './powerResume':evaluate(path.resolve('src/bridge/powerResume.ts')),
    './monitorData':{subscribeMonitorSnapshot:listener=>{monitorListeners.add(listener);return()=>monitorListeners.delete(listener);}},'./monitorSnapshotSignals':monitorSignals,
    './autofloat':{setFloatRtssLinked(){},getFloatInfo:()=>({enabled:false})},'./api':apiPort,'./quickActionLock':{isQuickActionBusy:()=>false},
    './gameCorePolicy':{detectGameCorePolicy:async()=>({smtAvailable:true}),clearGameCorePolicy:async()=>{coreDecisions++;return true;},applyGameCorePolicy:async()=>{coreDecisions++;return {ok:true,applied:true};}},
    '@/scheduler':{registerScheduledTask:(name,ms,run,options)=>{assert.equal(name,'game-policy-runtime-retry');assert.equal(ms,2000);assert.equal(options.pauseWhenHidden,false);assert(!scheduled.has(name),'duplicate original retry');const task={run,ms,options};scheduled.set(name,task);registrations.push({name,ms,options});return()=>{if(scheduled.get(name)===task)scheduled.delete(name);};}},
-  },{Date:ResidentDate},'export const __residentState=()=>({active,running,dirty,appliedPerformance,tdpPending,powerHeld:typeof powerHeld==="undefined"?false:powerHeld});');
+  },{Date:ResidentDate,AbortController},'export const __residentState=()=>({active,running,dirty,appliedPerformance,tdpPending,powerHeld:typeof powerHeld==="undefined"?false:powerHeld});');
   const settle=async()=>{for(let n=0;n<4000;n++){await Promise.resolve();if(!runtime.__residentState().running){await context.drainBootQueue();if(!runtime.__residentState().running)return;}}throw Error('Original resident did not settle within bounded microtask fence');};
   const run=async()=>{const task=scheduled.get('game-policy-runtime-retry');if(task)await task.run();await settle();};
   const finishOriginalTdpChecks=async()=>{for(let n=0;n<4;n++){runtimeNow+=12000;await run();}};

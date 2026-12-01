@@ -12437,17 +12437,17 @@
     },
     {
       "path": "tools/ymcc_sim/global/controller-priority/adapter.mjs",
-      "sha256": "78b2f9311b74e8a4973ec28523817b6dcc239d9bcf57807350883ff29ddb0d9e",
+      "sha256": "0621e1f7ddabb28f92063ff6ee3b6631965324030c364982af236dc586aca1b4",
       "contentNormalization": "utf8-lf"
     },
     {
       "path": "tools/ymcc_sim/global/controller-priority/run.mjs",
-      "sha256": "77838c08825774586be4901fb35b8a5675075355382f3d8723ffd8df04f8e063",
+      "sha256": "9c68275c556061813ace57501e7cc031b302109ba52337df5599677b92eb9556",
       "contentNormalization": "utf8-lf"
     },
     {
       "path": "tools/ymcc_sim/global/controller-priority/runner.test.mjs",
-      "sha256": "f338fb723c0cde8185a8bb783dd773a8ee34b004e1e4efcd79806d02d95a62c7",
+      "sha256": "fadbe1b63ce8ffb90e8f738e96678adb49bc753dc73b6afd7d15a4d3c332675d",
       "contentNormalization": "utf8-lf"
     },
     {

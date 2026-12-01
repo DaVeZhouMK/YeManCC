@@ -1,6 +1,8 @@
 import { FRAME_RATE_CEILINGS } from './frameRateModel';
+import { observeTdpCapability } from '../bug-report/client';
+import { BUG_REPORTING_AVAILABLE } from '../bug-report/availability';
 import { onUiVisibilityChange } from './uiLifecycle';
-import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, type SharedPowerWriteScope } from './powerLifecycleState';
+import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
 import { registerScheduledTask } from '../scheduler';
 import { TdpRequestSupersededError } from '../robust/repairModel';
 // yeman.ts — 语义化后端桥层（强强壳 shell.run / fs 封装）
@@ -275,7 +277,7 @@ interface WakeSchemeAttempt {
   read<T>(work: (signal?: AbortSignal) => Promise<T>): Promise<T>;
   write<T>(work: () => Promise<T>): Promise<T>;
 }
-function readSchemeStep<T>(wake: WakeSchemeAttempt | undefined, work: (signal?: AbortSignal) => Promise<T>): Promise<T> {
+function readSchemeStep<T>(wake: Pick<WakeSchemeAttempt, 'read'> | undefined, work: (signal?: AbortSignal) => Promise<T>): Promise<T> {
   return wake ? wake.read(work) : work();
 }
 
@@ -295,7 +297,8 @@ export async function reconcilePowerSchemeAfterWake(ownsRequest?: () => boolean)
     const state = getSharedPowerLifecycle();
     return !controller.signal.aborted && ownsRequest?.() !== false && isSharedPowerLifecycleAdmitted(state) &&
       state?.generation === origin.generation && state.suspendSerial === origin.suspendSerial &&
-      state.observedNotificationSequence === origin.observedNotificationSequence;
+      state.observedNotificationSequence === origin.observedNotificationSequence &&
+      (state.admissionRevision ?? 0) === (origin.admissionRevision ?? 0);
   };
   const check = () => { if (!current()) throw new Error('Wake power scheme request retired'); };
   let wrote = false;
@@ -936,8 +939,8 @@ export function updatePackageUrl(version: string): string {
 export async function appVersion(): Promise<string> {
   return invoke<string>('app.version');
 }
-export async function checkUpdate(url: string, background = false): Promise<UpdateInfo> {
-  const manifest = await invoke<unknown>('app.checkUpdate', { url, background }, { timeoutMs: 45000 });
+export async function checkUpdate(url: string, background = false, signal?: AbortSignal): Promise<UpdateInfo> {
+  const manifest = await invoke<unknown>('app.checkUpdate', { url, background }, { timeoutMs: 45000, signal });
   return validateUpdateManifest(manifest);
 }
 export async function downloadUpdate(url: string, sha256: string, operationId: string, version: string, options: { background?: boolean; cacheOnly?: boolean; signal?: AbortSignal } = {}): Promise<string> {
@@ -1132,9 +1135,9 @@ export interface CoreArchitectureInfo {
 // Read-only architecture probe. Do not infer hybrid CPUs from model names,
 // SMT counts, CCD counts, or core counts; those are ambiguous on AMD and
 // multi-socket machines. Unsupported/unknown results stay hidden upstream.
-export async function detectCoreArchitecture(): Promise<CoreArchitectureInfo | null> {
+export async function detectCoreArchitecture(signal?: AbortSignal): Promise<CoreArchitectureInfo | null> {
   try {
-    const result = await invoke<any>('cpu.architecture', {});
+    const result = await invoke<any>('cpu.architecture', {}, { signal });
     if (!result || typeof result !== 'object') return null;
     const classes = Array.isArray(result.efficiencyClasses)
       ? result.efficiencyClasses.map(Number).filter(Number.isFinite)
@@ -1235,6 +1238,7 @@ export async function getTdpExecutionCapability(refresh = false, signal?: AbortS
     }
     assertSettingsGeneration(generation);
     if (signal?.aborted || epoch !== tdpExecutionCapabilityEpoch) throw new Error("TDP 能力请求已过期，请重试");
+    if (BUG_REPORTING_AVAILABLE) observeTdpCapability(value);
     tdpExecutionCapability = value;
     tdpExecutionCapabilityError = null;
     if (!value.ready) queueTdpRecovery();
@@ -1296,7 +1300,7 @@ const TDPCTL_EXE = (): string => join(PC_DIR, 'pawnio', 'YeManTdpCtl.exe');
 // Lazy session ownership: a blocked named-pipe server consumes no polling CPU.
 // Do not probe files or ping again before every already-owned write.
 let tdpDaemonUp = false;
-let tdpDaemonStart: Promise<boolean> | null = null;
+let tdpDaemonStart: { powerEpoch: number; task: Promise<boolean> } | null = null;
 let tdpDaemonStop: Promise<void> | null = null;
 let tdpDaemonEpoch = 0;
 
@@ -1311,53 +1315,71 @@ async function tdpDaemonAlive(): Promise<boolean> {
 
 // 确保 daemon 常驻：安全管道 ping 成功则复用；否则由 native 固定可信路径拉起并等待最多 2s。
 // 拉起失败返回 false → 调用方走一次性 CLI 直连。
-export async function ensureTdpDaemon(observation?: TdpObservationContext): Promise<boolean> {
-  const epoch = tdpDaemonEpoch;
+export async function ensureTdpDaemon(observation?: TdpObservationContext, origin?: PowerLifecycleState): Promise<boolean> {
+  const epoch = tdpDaemonEpoch, powerEpoch = tdpLifecycleEpoch;
+  const current = () => epoch === tdpDaemonEpoch && powerEpoch === tdpLifecycleEpoch;
   // A new owner waits for the prior quit receipt before reusing/starting a helper.
   if (tdpDaemonStop) await tdpDaemonStop;
-  if (epoch !== tdpDaemonEpoch) return false;
+  if (!current()) return false;
   const capability = await getTdpExecutionCapability();
-  if (epoch !== tdpDaemonEpoch) return false;
+  if (!current()) return false;
   if (capability.selected) {
     if (!capability.ready) throw new Error(capability.error || 'MSI TDP 身份/CPU 验证失败');
     return true; // Native OEM path: do not start/install a PawnIO daemon.
   }
   if (tdpDaemonUp && tdpDaemonNeedsResume) throw new Error('TDP 会话等待当前电源代次恢复');
   if (tdpDaemonUp) return true;
-  if (tdpDaemonStart) return tdpDaemonStart;
+  const state = origin ?? await readTdpLifecycle();
+  if (!current() || !state || !isSharedPowerLifecycleAdmitted(state) || tdpPowerReceiptIsOld(state)) return false;
+  const scope = sharedPowerWriteScope(state);
+  while (tdpDaemonStart) {
+    const pending = tdpDaemonStart;
+    if (pending.powerEpoch === powerEpoch) {
+      const ready = await pending.task;
+      return current() && ready;
+    }
+    // A dispatched start still owns process creation and must settle before reuse.
+    await pending.task.catch(() => false);
+    if (!current()) return false;
+  }
+  if (tdpDaemonUp && !tdpDaemonNeedsResume) return true;
   const start = (async () => {
     if (await tdpDaemonAlive()) {
-      if (epoch !== tdpDaemonEpoch) return false;
+      if (!current()) return false;
       tdpDaemonUp = true;
       return true;
     }
-    if (epoch !== tdpDaemonEpoch) return false;
+    if (!current()) return false;
     try {
-      const result = await tdpDaemon.start(observation);
+      const result = await tdpDaemon.start(scope, observation);
       if (!result?.ok) return false;
-    } catch { return false; /* No set was sent; one CLI fallback is permitted. */ }
+    } catch (error) {
+      if (/\(submitted=false\)/.test(tdpErrorText(error))) throw new TdpRequestSupersededError();
+      return false;
+    }
     for (let i = 0; i < 20; i++) {
+      if (!current()) return false;
       await new Promise((r) => setTimeout(r, 100));
-      if (epoch !== tdpDaemonEpoch) return false;
+      if (!current()) return false;
       if (await tdpDaemonAlive()) {
-        if (epoch !== tdpDaemonEpoch) return false;
+        if (!current()) return false;
         tdpDaemonUp = true;
         return true;
       }
     }
     return false;
   })();
-  tdpDaemonStart = start;
+  const pending = tdpDaemonStart = { powerEpoch, task: start };
   try {
     return await start;
   } finally {
-    if (tdpDaemonStart === start) tdpDaemonStart = null;
+    if (tdpDaemonStart === pending) tdpDaemonStart = null;
   }
 }
 
-async function tdpDaemonSet(watts: number, observation?: TdpObservationContext): Promise<Record<string, unknown> | null> {
+async function tdpDaemonSet(watts: number, powerScope: SharedPowerWriteScope | null, observation?: TdpObservationContext): Promise<Record<string, unknown> | null> {
   const verify = !!observation && observation.source !== 'autofloat';
-  const r = await tdpDaemon.request('set', { watts: Math.round(watts), ...(verify ? { verifyTdp: true } : {}) }, 5000, observation);
+  const r = await tdpDaemon.request('set', { watts: Math.round(watts), ...(verify ? { verifyTdp: true } : {}) }, 5000, observation, powerScope);
   if (!r.ok || r.rc !== 0) throw new Error(r.error || `TDP daemon rc=${r.rc}`);
   const receipt = r.result?.amdObservation;
   return receipt && typeof receipt === 'object' && !Array.isArray(receipt) ? receipt as Record<string, unknown> : null;
@@ -1387,17 +1409,17 @@ function tdpPowerReceiptIsOld(state: PowerLifecycleState): boolean {
 
 // Startup and power edges own validation. The steady-state floating path only
 // reads this immutable snapshot; native still enforces its current write lease.
-export function invalidateTdpPowerSession(phase: 'suspending' | 'suspended' | 'resuming' | 'ready' | 'unknown', generation?: number, authoritative = false, suspendSerial?: number, notificationSequence?: number): void {
+export function invalidateTdpPowerSession(phase: 'suspending' | 'suspended' | 'resuming' | 'ready' | 'unknown', generation?: number, authoritative = false, suspendSerial?: number, notificationSequence?: number, admissionChanged = false): void {
   if (suspendSerial !== undefined && tdpPowerSuspendSerial !== undefined && suspendSerial < tdpPowerSuspendSerial) return;
   if (notificationSequence !== undefined && tdpPowerNotificationSequence !== undefined && notificationSequence < tdpPowerNotificationSequence) return;
   const suspendChanged = suspendSerial !== undefined && tdpPowerGeneration > 0 && suspendSerial !== tdpPowerSuspendSerial;
   const notificationChanged = notificationSequence !== undefined && tdpPowerGeneration > 0 && notificationSequence !== tdpPowerNotificationSequence;
-  const needsResume = !authoritative || phase !== 'unknown' && phase !== 'ready' ||
+  const needsResume = !authoritative || suspendChanged || phase !== 'unknown' && phase !== 'ready' ||
     Number.isSafeInteger(generation) && generation! > tdpPowerGeneration ||
     !!tdpBlockedPhase && tdpBlockedPhase !== 'unknown';
   if (Number.isSafeInteger(generation) && generation! > 0) {
     if (generation! < tdpPowerGeneration || !authoritative && phase !== 'ready' && generation! <= tdpCommittedGeneration) return;
-    if (!suspendChanged && !notificationChanged && phase === 'ready' && !tdpBlockedPhase && !tdpDaemonNeedsResume &&
+    if (!suspendChanged && !notificationChanged && !admissionChanged && phase === 'ready' && !tdpBlockedPhase && !tdpDaemonNeedsResume &&
       tdpLifecycleSnapshot?.generation === generation && isSharedPowerLifecycleAdmitted(tdpLifecycleSnapshot)) return;
     tdpPowerGeneration = generation!;
   }
@@ -1405,7 +1427,7 @@ export function invalidateTdpPowerSession(phase: 'suspending' | 'suspended' | 'r
   if (notificationSequence !== undefined) tdpPowerNotificationSequence = notificationSequence;
   retireTdpLifecycleRead();
   tdpBlockedPhase = phase === 'ready' ? null : phase;
-  if (suspendChanged || notificationChanged) tdpRuntimeStore.invalidatePower();
+  if (suspendChanged || notificationChanged || admissionChanged) tdpRuntimeStore.invalidatePower();
   // Context contention closes write admission; it is not itself a new sleep
   // requiring owned helper handles to be rebuilt on every unknown/Ready pair.
   if (tdpDaemonUp && needsResume) tdpDaemonNeedsResume = true;
@@ -1440,7 +1462,7 @@ async function readTdpLifecycle(refresh = false): Promise<PowerLifecycleState | 
         ++tdpLifecycleEpoch;
         retireTdpRecoveryCapabilityRead();
         tdpRuntimeStore.invalidatePower();
-        if (tdpDaemonUp && generationChanged) tdpDaemonNeedsResume = true;
+        if (tdpDaemonUp && (generationChanged || suspendChanged)) tdpDaemonNeedsResume = true;
       }
       tdpLifecycleSnapshot = state; tdpPowerGeneration = Math.max(tdpPowerGeneration, state.generation);
       if (state.suspendSerial !== undefined) tdpPowerSuspendSerial = state.suspendSerial;
@@ -1490,7 +1512,10 @@ export async function primeTdpSession(initial?: Promise<PowerLifecycleState | nu
   tdpPowerGeneration = Math.max(tdpPowerGeneration, state.generation); tdpCommittedGeneration = Math.max(tdpCommittedGeneration, state.generation);
   const capability = await getTdpExecutionCapability();
   if (!current() || !capability.ready) return false;
-  const ready = !startHelper || capability.selected || await ensureTdpDaemon();
+  const ready = !startHelper || capability.selected || await ensureTdpDaemon(undefined, state).catch(error => {
+    if (error instanceof TdpRequestSupersededError) return false;
+    throw error;
+  });
   return ready && current();
 }
 if (typeof window !== 'undefined') {
@@ -1506,14 +1531,18 @@ if (typeof window !== 'undefined') {
   });
   on('window.focus', recoverIfNeeded);
   let sharedPowerKey = '';
+  let observedAdmissionRevision: number | undefined;
   onSharedPowerLifecycle(state => {
+    const revision = state.admissionRevision ?? 0;
+    const admissionChanged = observedAdmissionRevision !== undefined && revision !== observedAdmissionRevision;
+    observedAdmissionRevision = revision;
     const key = `${state.generation}:${state.suspendSerial}:${state.observedNotificationSequence}:${state.phase}:${state.known}:${state.hardwareWritesAllowed}:${state.notificationPending === true}:${state.scopeReadbackPending === true}`;
-    if (key === sharedPowerKey) return;
+    if (key === sharedPowerKey && !admissionChanged) return;
     sharedPowerKey = key;
     // This is a current native fact, not another independently ordered power edge.
     const admitted = isSharedPowerLifecycleAdmitted(state);
     const phase = admitted ? 'ready' : state.known === false || state.phase === 'ready' ? 'unknown' : state.phase;
-    invalidateTdpPowerSession(phase, state.generation, true, state.suspendSerial, state.observedNotificationSequence);
+    invalidateTdpPowerSession(phase, state.generation, true, state.suspendSerial, state.observedNotificationSequence, admissionChanged);
     if (admitted && (tdpRecoveryStop || tdpBlockedPhase || !tdpLifecycleSnapshot))
       void reconcileTdpPowerSession().catch(() => { queueTdpRecovery(); });
   }, { observeSuspendSerial: true, observeNotificationSequence: true });
@@ -1565,17 +1594,21 @@ async function resumeTdpDaemonObservedCore(required: boolean, trace: ReturnType<
     const shouldRestart = required || tdpDaemonUp;
     tdpDaemonUp = false; tdpDaemonNeedsResume = false;
     if (!shouldRestart) { trace.emit('tdp.skipped', { skipped: true, reason: 'existing-manual-no-daemon-owner' }); return true; }
-    if (!(await ensureTdpDaemon(trace.context).catch(() => false)) || !current()) return false;
+    if (!(await ensureTdpDaemon(trace.context, state).catch(() => false)) || !current()) return false;
   }
   const accepted = (r: Awaited<ReturnType<typeof tdpDaemon.request>> | null) =>
-    !!r?.ok && r.rc === 0 && r.result?.reinitialized === true && r.result?.resumeGeneration === generation;
+    !!r?.ok && r.rc === 0 && r.result?.reinitialized === true && r.result?.resumeGeneration === generation &&
+    (state.suspendSerial === undefined || r.result?.resumeSuspendSerial === state.suspendSerial);
   try {
-    const r = await tdpDaemon.request('resume', { generation }, 5000, trace.context);
+    const r = await tdpDaemon.request('resume', { generation, powerScope: sharedPowerWriteScope(state) }, 5000, trace.context);
     if (current() && accepted(r)) { tdpDaemonNeedsResume = false; return true; }
-  } catch { /* An observer timeout is not a failed operation or permission to restart. */ }
+  } catch (error) {
+    if (/\(submitted=false\)/.test(tdpErrorText(error))) return false;
+    // An observer timeout is not a failed operation or permission to restart.
+  }
   if (!current()) return false;
   // A slow resume may have completed after its observer expired. Query the
-  // generation-bound completion receipt instead of rebuilding handles again.
+  // completion receipt for this generation and suspend instead of rebuilding handles again.
   const status = await tdpDaemon.request('ping', {}, 5000).catch(() => null);
   if (current() && accepted(status)) { tdpDaemonNeedsResume = false; return true; }
   return false;
@@ -1652,6 +1685,8 @@ async function setTdpObservedCore(
     const result = await runTdpHardwareWrite(async () => {
       assertCurrent(); // A queued old side/owner must never reach the hardware.
       const lifecycle = await assertHardwareWriteAllowed(trace);
+      const powerScope = sharedPowerWriteScope(lifecycle);
+      if (!powerScope) throw new TdpRequestSupersededError();
       if (capability.selected) {
         if (!lifecycle || !Number.isSafeInteger(lifecycle.generation)) {
           throw new Error('MSI TDP 缺少有效电源代次，已拒绝写入');
@@ -1665,12 +1700,15 @@ async function setTdpObservedCore(
         trace.emit('tdp.route-selected', { route: capability.provider });
         assertCurrent();
         const response = await invoke<{ ok: boolean; rc: number; error?: string; note?: string; readbackMatched: boolean;
+          submitted?: boolean; partial?: boolean; outcomeUnknown?: boolean;
           outcome?: 'applied' | 'oem-adjusted' | 'unverified' | 'oem-rejected'; acceptedVerified?: boolean; acceptedPL1W?: number }>(
           'tdpMsi.set', { watts: w, generation: lifecycle.generation, deadlineTick: freshCapability.deadlineTick,
-            explicitRetry: opts.retryMsi === true, tdpObservation: trace.context }, { timeoutMs: 10000 });
+            powerScope, explicitRetry: opts.retryMsi === true, tdpObservation: trace.context }, { timeoutMs: 10000 });
         trace.emit('tdp.helper-result', { route: capability.provider, processStarted: false,
           hardwareCommandReturned: 'see-linked-native-result', readbackMatched: response?.readbackMatched ?? 'not-observed',
           verificationScope: 'MSI_ACPI-Get_Data-80-81-210-not-CPU-effective-power' });
+        if (response?.submitted === false && response.partial === false && response.outcomeUnknown === false)
+          throw new TdpRequestSupersededError();
         if (response?.rc === 0 && (response.outcome === 'unverified' || response.outcome === 'oem-rejected')) {
           acknowledged = false;
           trace.emit('tdp.unverified', { outcome: response.outcome, note: response.note || 'OEM 接受值尚未确认', acceptedW: null });
@@ -1688,14 +1726,18 @@ async function setTdpObservedCore(
       }
       // All frequent callers reuse the same lazy session: UI, shortcuts, Decky
       // and schedules. No float marker stat, repeated ping or per-write Python boot.
-      if (await ensureTdpDaemon(trace.context)) {
+      const powerEpoch = tdpLifecycleEpoch;
+      const daemonReady = await ensureTdpDaemon(trace.context, lifecycle);
+      if (powerEpoch !== tdpLifecycleEpoch) throw new TdpRequestSupersededError();
+      if (daemonReady) {
         trace.emit('tdp.route-selected', { route: 'daemon' });
         assertCurrent();
         try {
-          const diagnostic = await tdpDaemonSet(w, trace.context);
+          const diagnostic = await tdpDaemonSet(w, powerScope, trace.context);
           if (diagnostic) trace.emitLifecycle('daemon-write-receipt', { hardwareCommandReturned: diagnostic.hardwareCommandReturned,
             readbackMatched: diagnostic.readbackMatched, verificationScope: diagnostic.verificationScope });
         } catch (error) {
+          if (/\(submitted=false\)/.test(tdpErrorText(error))) throw new TdpRequestSupersededError();
           // A response timeout may follow a real write. Never replay it through
           // CLI or turn an unknown outcome into a second hardware operation.
           if (/hardware_resume_not_ready|stale_resume_generation|resume_hardware_failed/.test(tdpErrorText(error)))
@@ -1716,7 +1758,12 @@ async function setTdpObservedCore(
         trace.context.vendor = vendor;
         trace.emit('tdp.route-selected', { route: 'cli', fallbackReason: 'daemon-unavailable-before-write' });
         assertCurrent();
-        const direct = await shell.run(TDPCTL_EXE(), ['set', String(w), '--vendor', vendor, ...(vendor === 'amd' && trace.context.source !== 'autofloat' ? ['--verify-tdp'] : [])], 30000, trace.context);
+        const [expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence] = powerScope;
+        const direct = await shell.run(TDPCTL_EXE(), ['set', String(w), '--vendor', vendor, ...(vendor === 'amd' && trace.context.source !== 'autofloat' ? ['--verify-tdp'] : [])], 30000, trace.context,
+          { expectedPowerGeneration, expectedPowerSuspendSerial, expectedPowerNotificationSequence }).catch((error: unknown) => {
+          if (/^TDP CLI .*\(submitted=false\)$/.test(tdpErrorText(error))) throw new TdpRequestSupersededError();
+          throw error;
+        });
         if (direct.exitCode !== 0) throw new Error(direct.stderr || direct.stdout || 'TDP 直连下发失败');
       }
     });
@@ -1755,7 +1802,7 @@ export async function stopTdpDaemon(): Promise<void> {
   const stop = (async () => {
     try {
       // A submitted start can finish after OFF; retire that owned helper too.
-      if (starting) await starting.catch(() => false);
+      if (starting) await starting.task.catch(() => false);
       if (epoch !== tdpDaemonEpoch) return;
       const capability = await getTdpExecutionCapability().catch(() => null);
       if (epoch !== tdpDaemonEpoch || capability?.selected || !capability && !owned) return;
@@ -1936,19 +1983,20 @@ export async function reactivateCurrentScheme(options: SleepPowerWrite = {}): Pr
     throw new Error(`电源方案刷新失败：${(result.stderr || result.stdout).trim() || `exit ${result.exitCode}`}`);
   }
 }
-export async function importScheme(file: string, submitted = captureSleepPowerWrite(), wake?: WakeSchemeAttempt): Promise<void> {
+export async function importScheme(file: string, submitted = captureSleepPowerWrite(), wake?: WakeSchemeAttempt,
+  readScope: Pick<WakeSchemeAttempt, 'read'> | undefined = wake): Promise<void> {
   const execute = () => runSleepPowerCommand(['/import', file, PW.YEMAN], 30000, submitted);
   const r = wake ? await wake.write(execute) : await execute();
   await assertPowerWriteOwner(submitted);
   if (r.exitCode !== 0) {
     // GUID 已存在属于良性情况（方案本来就在，无需重复导入）——只要方案确实在就不算失败；
     // 否则（文件损坏/无权限）才真正抛错，避免静默失败后 setactive 报“找不到方案”。
-    if (!(await schemeExists(PW.YEMAN, wake))) {
+    if (!(await schemeExists(PW.YEMAN, readScope))) {
       throw new Error(`导入电源方案失败：${(r.stderr || r.stdout).trim() || 'exit ' + r.exitCode}`);
     }
   }
 }
-export async function schemeExists(guid: string, wake?: WakeSchemeAttempt): Promise<boolean> {
+export async function schemeExists(guid: string, wake?: Pick<WakeSchemeAttempt, 'read'>): Promise<boolean> {
   // Always query the native API afresh: a confirmed absence may authorize recovery.
   // Only an explicit old-shell unknown command permits the legacy CLI path.
   let result: unknown;
@@ -1987,13 +2035,14 @@ function logYemanSchemePersonality(details: Record<string, unknown>): void {
   } catch { /* 日志不可用也不影响电源检查流程。 */ }
 }
 
-async function ensureYemanSchemePersonality(isCurrent?: () => Promise<boolean>, wake?: WakeSchemeAttempt): Promise<void> {
+async function ensureYemanSchemePersonality(isCurrent?: () => Promise<boolean>, wake?: WakeSchemeAttempt,
+  readScope: Pick<WakeSchemeAttempt, 'read'> | undefined = wake): Promise<void> {
   // SUB_NONE 的设置直接位于方案根下；每侧仅检查一次，写入结果只记录退出码。
   const path = `SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes\\${PW.YEMAN}\\${PW.G_PERSONALITY}`;
   const checks = (['AC', 'DC'] as const).map(async (side) => {
     let stage: 'read' | 'check' | 'write' = 'read';
     try {
-      const current = await readSchemeStep(wake, signal => invoke<unknown>('registry.read', {
+      const current = await readSchemeStep(readScope, signal => invoke<unknown>('registry.read', {
         root: 'HKLM', path, name: side === 'AC' ? 'ACSettingIndex' : 'DCSettingIndex',
       }, { timeoutMs: 1500, signal }));
       if (current === 1) return;
@@ -2018,7 +2067,7 @@ async function ensureYemanSchemePersonality(isCurrent?: () => Promise<boolean>, 
       });
     }
   });
-  if (!wake) { await Promise.all(checks); return; }
+  if (!readScope) { await Promise.all(checks); return; }
   // A revoked read on one side must not release a write already issued by the other.
   for (const result of await Promise.allSettled(checks)) {
     if (result.status === 'rejected') throw result.reason;
@@ -2026,18 +2075,19 @@ async function ensureYemanSchemePersonality(isCurrent?: () => Promise<boolean>, 
 }
 
 // 方案缺失时先恢复；确认存在后尽力修正 AC/DC 电源计划类型，失败仅记日志。
-export async function ensureYemanScheme(isCurrent?: () => Promise<boolean>, submitted = captureSleepPowerWrite(), wake?: WakeSchemeAttempt): Promise<void> {
+export async function ensureYemanScheme(isCurrent?: () => Promise<boolean>, submitted = captureSleepPowerWrite(), wake?: WakeSchemeAttempt,
+  readScope: Pick<WakeSchemeAttempt, 'read'> | undefined = wake): Promise<void> {
   await assertPowerSchemeSelectionCurrent(isCurrent);
-  if (!(await schemeExists(PW.YEMAN, wake))) {
+  if (!(await schemeExists(PW.YEMAN, readScope))) {
     const pow = join(PC_DIR, 'YM.pow');
-    if (!(await readSchemeStep(wake, () => fs.exists(pow)))) throw new Error('YM.pow 电源方案文件不存在，无法恢复野蛮系统电源');
+    if (!(await readSchemeStep(readScope, () => fs.exists(pow)))) throw new Error('YM.pow 电源方案文件不存在，无法恢复野蛮系统电源');
     await assertPowerSchemeSelectionCurrent(isCurrent);
-    await importScheme(pow, submitted, wake);
-    if (!(await schemeExists(PW.YEMAN, wake))) {
+    await importScheme(pow, submitted, wake, readScope);
+    if (!(await schemeExists(PW.YEMAN, readScope))) {
       throw new Error('野蛮系统电源方案恢复失败：导入后仍未在系统电源列表中找到该方案');
     }
   }
-  await ensureYemanSchemePersonality(isCurrent, wake);
+  await ensureYemanSchemePersonality(isCurrent, wake, readScope);
   await assertPowerSchemeSelectionCurrent(isCurrent);
 }
 export async function setOverlay(guid: string, submitted?: SleepPowerWrite): Promise<void> {
@@ -2073,7 +2123,7 @@ async function setPowerValueIndexBestEffort(ac: boolean, subGroup: string, setti
     // CPU/大小核心等写入类参数：单条失败静默忽略，不阻断后续参数。
   }
 }
-export async function getActiveScheme(wake?: WakeSchemeAttempt): Promise<string> {
+export async function getActiveScheme(wake?: Pick<WakeSchemeAttempt, 'read'>): Promise<string> {
   // 优先 native PowerGetActiveScheme API（毫秒级、纯 GUID、无中文文案解析）；
   // 兜底 powercfg /getactivescheme 子进程（旧 exe 兼容）。
   try {
@@ -2098,22 +2148,31 @@ function selectedPowerSchemeBase(key: SchemeKey): string {
   return key === 'yeman' ? PW.YEMAN : PW.WIN_BAL;
 }
 
-async function switchSchemeUnsafe(key: SchemeKey, isCurrent?: () => Promise<boolean>): Promise<void> {
+async function switchSchemeUnsafe(key: SchemeKey, isCurrent?: () => Promise<boolean>,
+  readScope?: Pick<WakeSchemeAttempt, 'read'>, powerScope?: SharedPowerWriteScope): Promise<void> {
+  const submitted = powerScope && captureSleepPowerWrite({ powerAdmission: {
+    expectedPowerGeneration: powerScope[0], expectedPowerSuspendSerial: powerScope[1], expectedPowerNotificationSequence: powerScope[2],
+  } });
   await assertPowerSchemeSelectionCurrent(isCurrent);
   const base = selectedPowerSchemeBase(key);
   if (key === 'yeman') {
-    await ensureYemanScheme(isCurrent);
-  } else if (!(await schemeExists(base))) {
+    const wake: WakeSchemeAttempt | undefined = submitted && readScope ? {
+      submitted, read: work => readScope.read(work),
+      async write(work) { await assertPowerSchemeSelectionCurrent(isCurrent); return await work(); },
+    } : undefined;
+    await ensureYemanScheme(isCurrent, submitted, wake, readScope);
+  } else if (!(await schemeExists(base, readScope))) {
     throw new Error('标准平衡电源方案不存在，无法切换所选电源方案');
   }
   await assertPowerSchemeSelectionCurrent(isCurrent);
-  await setActiveScheme(base, isCurrent);
-  if (await getActiveScheme() !== base) throw new Error('切换电源方案后基方案未生效');
+  if (powerScope) await setActiveSchemeForPowerScope(base, powerScope);
+  else await setActiveScheme(base, isCurrent);
+  if (await getActiveScheme(readScope) !== base) throw new Error('切换电源方案后基方案未生效');
   if (key !== 'yeman') {
     if (key !== 'bal') await new Promise((resolve) => setTimeout(resolve, 400));
     await assertPowerSchemeSelectionCurrent(isCurrent);
-    await setOverlay(key === 'besteff' ? PW.OV_EFF : key === 'bestperf' ? PW.OV_PERF : PW.OV_NONE);
-    if (await getActiveScheme() !== base) throw new Error('切换电源方案后基方案未生效');
+    await setOverlay(key === 'besteff' ? PW.OV_EFF : key === 'bestperf' ? PW.OV_PERF : PW.OV_NONE, submitted);
+    if (await getActiveScheme(readScope) !== base) throw new Error('切换电源方案后基方案未生效');
   }
   await assertPowerSchemeSelectionCurrent(isCurrent);
   if (key === 'yeman') await rememberYemanScheme('yeman');
@@ -2133,28 +2192,36 @@ export function switchScheme(key: SchemeKey): Promise<void> {
 // AC/DC and per-game callers supply their projected choice and a generation guard.
 // Matching memory + active base avoids replaying activation/overlay. It is not an
 // overlay readback: Windows currently exposes no such receipt through this bridge.
-export function ensureSelectedPowerScheme(key: SchemeKey = 'yeman', isCurrent?: () => Promise<boolean>): Promise<void> {
+export function ensureSelectedPowerScheme(key: SchemeKey = 'yeman', isCurrent?: () => Promise<boolean>,
+  readScope?: Pick<WakeSchemeAttempt, 'read'>): Promise<void> {
+  const powerScope = readScope ? sharedPowerWriteScope(getSharedPowerLifecycle()) : undefined;
+  if (powerScope === null) return Promise.reject(new Error('电源方案请求缺少公共唤醒准入'));
+  const current = powerScope ? async () => {
+    if (isCurrent && !(await isCurrent())) return false;
+    const latest = sharedPowerWriteScope(getSharedPowerLifecycle());
+    return !!latest && powerScope.every((value, index) => value === latest[index]);
+  } : isCurrent;
   const run = powerSchemeEnsureQueue.then(async () => {
-    await assertPowerSchemeSelectionCurrent(isCurrent);
+    await assertPowerSchemeSelectionCurrent(current);
     const base = selectedPowerSchemeBase(key);
     const remembered = await readRememberedPowerScheme();
     const recovery = getSettingsRecoveryState();
     if (recovery.status !== 'ready') throw new Error('无法确认已记忆电源方案：' + (recovery.message || '配置读取未就绪'));
-    const active = await getActiveScheme();
+    const active = await getActiveScheme(readScope);
     if (!isGuid(active)) throw new Error('无法确认当前活动电源方案');
-    await assertPowerSchemeSelectionCurrent(isCurrent);
+    await assertPowerSchemeSelectionCurrent(current);
     const sameSelection = key === 'yeman'
       ? remembered?.guid === base && (remembered.mode === 'yeman' || remembered.mode === 'auto')
       : remembered?.mode === 'manual' && remembered.selectedKey === key &&
         remembered.guid === base && (remembered.selectedGuid ?? remembered.guid) === base;
     if (sameSelection && active === base) {
       if (remembered?.mode === 'auto') {
-        await assertPowerSchemeSelectionCurrent(isCurrent);
+        await assertPowerSchemeSelectionCurrent(current);
         await rememberYemanScheme('yeman');
       }
       return;
     }
-    await switchSchemeUnsafe(key, isCurrent);
+    await switchSchemeUnsafe(key, current, readScope, powerScope);
   });
   powerSchemeEnsureQueue = run.catch(() => {});
   return run;
@@ -2810,9 +2877,9 @@ async function requireRtssOutputCurrent(current:RtssOutputCurrent):Promise<void>
   if(!await current())throw Error('RTSS_OUTPUT_REQUEST_EXPIRED');
 }
 
-async function reloadRtssProfiles(dir: string,current?:RtssOutputCurrent): Promise<void> {
+async function reloadRtssProfiles(dir: string,current?:RtssOutputCurrent,powerScope?:SharedPowerWriteScope): Promise<void> {
   if(current)await requireRtssOutputCurrent(current);
-  const result = await rtss.reloadProfiles(`${dir}\\RTSSHooks64.dll`,rtssOutputOptions(current));
+  const result = await rtss.reloadProfiles(`${dir}\\RTSSHooks64.dll`,{...rtssOutputOptions(current),powerScope});
   if(current)await requireRtssOutputCurrent(current);
   if (!result?.ok) {
     const detail = result?.error || (result?.win32Error ? `Win32 ${result.win32Error}` : '未知错误');
@@ -2820,9 +2887,9 @@ async function reloadRtssProfiles(dir: string,current?:RtssOutputCurrent): Promi
   }
 }
 
-export function setRtssLimit(fps: number, isCurrent: () => boolean = () => true, retired?: Promise<undefined>): Promise<void> {
+export function setRtssLimit(fps: number, isCurrent: () => boolean = () => true, retired?: Promise<undefined>, powerScope?: SharedPowerWriteScope, reuseMatchingLimit = false): Promise<boolean> {
   const run = rtssConfigWriteQueue.then(async () => {
-    if (!isCurrent()) return;
+    if (!isCurrent()) return false;
     // Retire only read-only preparation; a submitted write keeps the queue until it settles.
     const prepare = async () => {
       const dir = await resolveRtssDir(isCurrent);
@@ -2837,7 +2904,7 @@ export function setRtssLimit(fps: number, isCurrent: () => boolean = () => true,
     const prepared = await (retired ? Promise.race([reading, retired]) : reading).catch(error => {
       if (isCurrent()) throw error;
     });
-    if (!prepared || !isCurrent()) return;
+    if (!prepared || !isCurrent()) return false;
     const { dir, global, txt } = prepared;
   // NaN/Infinity 防护：非法输入写入 0（不锁帧），绝不写坏 RTSS 配置（2026-08-05 修复）
   const v = Number.isFinite(fps) ? Math.max(0, Math.round(fps)) : 0;
@@ -2855,16 +2922,19 @@ export function setRtssLimit(fps: number, isCurrent: () => boolean = () => true,
     // lacks it, insert it at the top rather than silently reporting success.
     outLines.unshift(`Limit=${v}`);
   }
-  if (!isCurrent()) return;
-    await fs.writeTextFileAtomic(global, outLines.join('\r\n'));
-    if (!isCurrent()) return;
+  if (!isCurrent()) return false;
+    // Resume an owed reload against the fresh profile read inside this queue.
+    if (!reuseMatchingLimit || !found || outLines.some((line, index) => line !== lines[index]))
+      await fs.writeTextFileAtomic(global, outLines.join('\r\n'), undefined, {powerScope});
+    if (!isCurrent()) return false;
   // 重载配置：外部改完文件后只 LoadProfile(重新载入磁盘) + UpdateProfiles(套用到运行中的游戏)。
   // ⚠ 不要 SaveProfile —— 它会把 RTSS 内存里的旧状态写回磁盘，覆盖刚改的内容甚至写坏（损坏根因）。
   // ⚠ 不能用 rundll32：RTSS SDK 的 LoadProfile 是 void(LPCSTR)，与 rundll32
   // 的 DllEntry(HWND,HINSTANCE,LPSTR,int) ABI 不兼容，会把 HWND 当成字符串指针。
-  await reloadRtssProfiles(dir);
+  await reloadRtssProfiles(dir,undefined,powerScope);
+  return true;
   });
-  rtssConfigWriteQueue = run.catch(() => {});
+  rtssConfigWriteQueue = run.then(() => {}, () => {});
   return run;
 }
 
@@ -2892,7 +2962,8 @@ export async function adjustRtssLimit(delta: number): Promise<number | null> {
 export const RTSS_ZOOM_MIN = 1; // ≈20%
 export const RTSS_ZOOM_MAX = 12; // ≈240%
 export async function readRtssZoom(): Promise<number> {
-  const dir = await resolveRtssDir();
+  const dir = await resolveRtssDir().catch(error => { if (error instanceof RtssNotInstalledError) return null; throw error; });
+  if (dir === null) return 5;
   const global = `${dir}\\Profiles\\Global`;
   if (!(await fs.exists(global))) return 5;
   const text = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
@@ -2930,7 +3001,12 @@ async function writeRtssOsdProfile(dir: string, enabled: boolean | undefined, ra
     throw new Error('RTSS OSD 配置读回未确认；请检查配置是否被其他程序修改。');
 }
 export function setRtssZoom(ratio: number): Promise<void> {
-  const run = rtssConfigWriteQueue.then(async () => writeRtssOsdProfile(await resolveRtssDir(), undefined, ratio, true));
+  const run = rtssConfigWriteQueue.then(async () => {
+    const dir = await resolveRtssDir();
+    // An offline appearance edit must never launch RTSS or call its live
+    // profile helper. A running backend still requires reload and readback.
+    await writeRtssOsdProfile(dir, undefined, ratio, await rtssRunning());
+  });
   rtssConfigWriteQueue = run.catch(() => {});
   return run;
 }
@@ -3029,7 +3105,8 @@ export function ensureRtssOverlayInstalled(): Promise<boolean> {
   return run;
 }
 export async function readOverlayLayout(): Promise<string> {
-  const dir = await resolveRtssDir();
+  const dir = await resolveRtssDir().catch(error => { if (error instanceof RtssNotInstalledError) return null; throw error; });
+  if (dir === null) return '';
   const cfg = `${dir}\\Plugins\\Client\\OverlayEditor.cfg`;
   if (!(await fs.exists(cfg))) return '';
   return rtssIniValue(await fs.readTextFile(cfg, 1 << 20, { textEncoding: 'windows-config' }), 'Settings', 'Layout') ?? '';
@@ -3179,17 +3256,21 @@ async function restartRtss(): Promise<void> {
     }
   } catch { /* Unknown identities do not authorize affinity writes or a shell fallback. */ }
 }
-export async function monitorOn(): Promise<boolean> {
-  const l = await readOverlayLayout();
+export function monitorOn(layout?: string): Promise<boolean>;
+export function monitorOn(layout: string, distinguishUnknown: true): Promise<boolean | null>;
+export async function monitorOn(layout?: string, distinguishUnknown = false): Promise<boolean | null> {
+  const l = layout ?? await readOverlayLayout();
   if (!l || l === OVL_EMPTY) return false;
   const profiles = `${await resolveRtssDir()}\\Profiles`;
   const global = `${profiles}\\Global`;
   const text = await fs.readTextFile(global, 1 << 20, { textEncoding: 'windows-config' });
-  if (rtssIniValue(text, 'OSD', 'EnableOSD') === '0') return false;
+  const globalOsd = rtssIniValue(text, 'OSD', 'EnableOSD');
+  if (globalOsd === '0') return false;
+  if (globalOsd !== '1') return distinguishUnknown ? null : false;
   const config = `${profiles}\\Config`;
-  if (!(await fs.exists(config))) return false;
+  if (!(await fs.exists(config))) return distinguishUnknown ? null : false;
   const flags = readRtssSharedFlags(await fs.readTextFile(config, 1 << 20, {textEncoding: 'windows-config'}));
-  return flags !== null && Boolean(flags & RTSS_OSD_VISIBLE);
+  return flags === null ? (distinguishUnknown ? null : false) : Boolean(flags & RTSS_OSD_VISIBLE);
 }
 
 /* =========================================================================
@@ -3501,10 +3582,15 @@ async function readPowerPolicyIndex(setting: string, ac: boolean): Promise<numbe
   }
 }
 
-export async function optimizeSleepPowerPlans(admission: StaticWakeAdmission & { expectedPowerSuspendSerial: number; isCurrent: () => boolean }): Promise<SleepPowerPlanOptimizationResult> {
+export async function optimizeSleepPowerPlans(admission: StaticWakeAdmission & {
+  expectedPowerSuspendSerial: number;
+  isCurrent: () => boolean;
+  read: <T>(work: () => Promise<T>) => Promise<T>;
+  write: <T>(work: () => Promise<T>) => Promise<T>;
+}): Promise<SleepPowerPlanOptimizationResult> {
   if (!admission || typeof admission.isCurrent !== 'function')
     throw new Error('睡眠电源计划优化缺少公共任务准入');
-  const { expectedPowerGeneration, expectedPowerNotificationSequence, expectedPowerSuspendSerial, isCurrent } = admission;
+  const { expectedPowerGeneration, expectedPowerNotificationSequence, expectedPowerSuspendSerial, isCurrent, read, write: submit } = admission;
   const submitted = { expectedPowerGeneration, expectedPowerNotificationSequence, expectedPowerSuspendSerial, requireSleepPowerPlanEnabled: true } as const;
   const assertCurrent = () => {
     const current = captureStaticWakeAdmission();
@@ -3515,11 +3601,11 @@ export async function optimizeSleepPowerPlans(admission: StaticWakeAdmission & {
       throw new Error('睡眠电源计划优化的公共准入已失效');
   };
   assertCurrent();
-  const active = await getActiveScheme();
+  const active = await read(getActiveScheme);
   assertCurrent();
   if (!active) throw new Error('无法读取当前活动电源计划');
 
-  const listed = await shell.run('powercfg', ['/list'], 10000);
+  const listed = await read(() => shell.run('powercfg', ['/list'], 10000));
   assertCurrent();
   if (listed.exitCode !== 0) {
     throw new Error(`无法读取电源计划列表：${(listed.stderr || listed.stdout).trim() || `exit ${listed.exitCode}`}`);
@@ -3566,9 +3652,9 @@ export async function optimizeSleepPowerPlans(admission: StaticWakeAdmission & {
       for (const verb of ['/setacvalueindex', '/setdcvalueindex']) {
         const ac = verb === '/setacvalueindex';
         const expected = ac ? write.ac : write.dc;
-        const policy = await readPowerPolicyIndex(write.setting, ac);
+        const policy = await read(() => readPowerPolicyIndex(write.setting, ac));
         assertCurrent();
-        const planCurrent = await readPlanPowerIndex(target.guid, write.sub, write.setting, ac);
+        const planCurrent = await read(() => readPlanPowerIndex(target.guid, write.sub, write.setting, ac));
         assertCurrent();
         const current = planCurrent ?? policy;
         const operation = `${verb} ${write.operation}`;
@@ -3586,16 +3672,16 @@ export async function optimizeSleepPowerPlans(admission: StaticWakeAdmission & {
           return { ok: false, stopped: 'preference-disabled-or-unknown', activeGuid: active, activePreserved: false,
             processed, skippedOverlay, skipped, failed };
         }
-        const r = await shell.run('powercfg', [verb, target.guid, write.sub, write.setting, String(expected)], 5000, undefined, submitted);
+        const r = await submit(() => shell.run('powercfg', [verb, target.guid, write.sub, write.setting, String(expected)], 5000, undefined, submitted));
         assertCurrent();
         if (r.exitCode !== 0) {
           failed.push({ guid: target.guid, name: target.name, operation, exitCode: r.exitCode, detail: (r.stderr || r.stdout).trim() });
           continue;
         }
 
-        const afterPlan = await readPlanPowerIndex(target.guid, write.sub, write.setting, ac);
+        const afterPlan = await read(() => readPlanPowerIndex(target.guid, write.sub, write.setting, ac));
         assertCurrent();
-        const afterPolicy = await readPowerPolicyIndex(write.setting, ac);
+        const afterPolicy = await read(() => readPowerPolicyIndex(write.setting, ac));
         assertCurrent();
         const after = afterPlan ?? afterPolicy;
         if (after !== expected) {
@@ -3616,7 +3702,7 @@ export async function optimizeSleepPowerPlans(admission: StaticWakeAdmission & {
   // user's selected power plan, including when the active plan is non-YeMan.
   let activePreserved = false;
   try {
-    const activeAfter = await getActiveScheme();
+    const activeAfter = await read(getActiveScheme);
     assertCurrent();
     activePreserved = activeAfter.toLowerCase() === active.toLowerCase();
     if (!activePreserved) {
@@ -3864,6 +3950,9 @@ export async function writeHardwareGpuSchedule(on: boolean): Promise<boolean> {
 
 // 控制中心与 RTSS 开机启动分别管理，各自读取和切换对应的任务计划。
 export async function bootMirrorExists(): Promise<boolean> {
+  try {
+    if (await invoke<boolean>('bootTask.controlCenterPresent', {}, { timeoutMs: 3000 }) === true) return true;
+  } catch { /* Older native builds and uncertain scheduler reads use the existing lookup. */ }
   return taskExists(BOOT_CONTROL_CENTER_TASK);
 }
 

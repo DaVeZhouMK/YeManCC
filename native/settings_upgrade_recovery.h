@@ -8,8 +8,7 @@ namespace ymcc::settingsUpgrade {
 using Json = nlohmann::json;
 inline constexpr std::size_t kMaximum = 4u * 1024u * 1024u;
 inline Json document(const updateconfig::Image& image) {
-    if (image.kind == updateconfig::Kind::missing || image.kind == updateconfig::Kind::unavailable ||
-        image.info.nFileSizeHigh || image.info.nFileSizeLow > kMaximum) return Json();
+    if (image.info.nFileSizeHigh || image.info.nFileSizeLow > kMaximum) return Json();
     // Match decoded object keys too: duplicate/escaped duplicate fields cannot
     // choose an arbitrary old schema or armed startup value. Bound recursion
     // before constructing a document, like the existing runtime parser.
@@ -26,15 +25,12 @@ inline Json document(const updateconfig::Image& image) {
     } catch (...) { return Json(); }
 }
 inline updateconfig::Image readImage(const std::wstring& path, std::size_t maximum) {
-    auto image=updateconfig::read(path,maximum);
-    if(image.kind!=updateconfig::Kind::missing && image.kind!=updateconfig::Kind::unavailable) {
-        // Keep the common handle/path/size guards, but consume this document
-        // using the settings contract (64 levels; schemaVersion/baseline).
-        // An unrelated legacy root "schema" is not updater-state authority.
+    return updateconfig::readWith(path,maximum,[](updateconfig::Image& image,bool){
+        // Settings have their own depth and schema rules. Classify the bytes
+        // after the shared file checks without parsing them as updater state.
         image.value=document(image);
         image.kind=image.value.is_object()?updateconfig::Kind::ready:updateconfig::Kind::damaged;
-    }
-    return image;
+    });
 }
 inline bool validDefaults(const Json& value) {
     if (!settingsBaseline::supported(value) || !value.contains("schemaVersion") || value["schemaVersion"] != 1 ||
@@ -75,13 +71,14 @@ inline Json prepare(bool upgradeLaunch, const std::wstring& primaryPath,
     if (!upgradeLaunch) return {{"status","not-installing"}};
     const auto backupPath = primaryPath + L".bak";
     const auto primary = readImage(primaryPath,kMaximum), backup = readImage(backupPath,kMaximum);
-    const auto left = document(primary), right = document(backup);
+    const auto& left = primary.value;
+    const auto& right = backup.value;
     if (primary.kind == updateconfig::Kind::missing && backup.kind == updateconfig::Kind::missing)
         return {{"status","fresh"}};
 
     // Validate shipped defaults BEFORE altering any old entry. Old-data
     // tolerance cannot authorize incomplete/unsupported replacement resources.
-    const auto defaults = document(readImage(defaultsPath,kMaximum));
+    const auto defaults = readImage(defaultsPath,kMaximum).value;
     if (!validDefaults(defaults)) throw std::runtime_error("UPDATE_SETTINGS_DEFAULTS_INVALID");
     const bool leftGood = settingsBaseline::supported(left) && compatibleShape(left,defaults);
     const bool rightGood = settingsBaseline::supported(right) && compatibleShape(right,defaults);

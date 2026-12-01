@@ -250,6 +250,25 @@ await run('inventory bursts coalesce and retain events arriving during a scan',a
 
 await run('late cached response cannot roll back a newer edit or identity merge',()=>{const fence=new GameMediaRevisionFence();fence.observe('steam-570',5);equal(fence.outdated({mediaKey:'steam-570',mediaBindingRevision:4}),true,'new edit observed before cached response rejects stale output');equal(fence.outdated({mediaKey:'steam-570',mediaBindingRevision:5}),false,'current version allowed');fence.observe('steam-570',3);equal(fence.outdated({mediaKey:'steam-570',mediaBindingRevision:4}),true,'late lower event cannot erase known revision');fence.observe('exe-old',undefined,'steam-570');equal(fence.outdated({mediaKey:'exe-old',mediaBindingRevision:999}),true,'merged identity re-resolves even if old revision was larger');equal(fence.outdated({mediaKey:'unknown',mediaBindingRevision:1}),false,'unknown independent cache is not blocked');});
 
+await run('retiring an inventory read preserves a scan registered during abort',async()=>{
+  let id=0,release!:()=>void;
+  const held=new Promise<void>(resolve=>{release=resolve;});
+  const timers=new Map<number,()=>void>(),reads:number[]=[];
+  const scan=new MediaInventoryScan(async(_full,origin,signal)=>{
+    reads.push(origin);
+    if(origin===1){signal.addEventListener('abort',()=>scan.request(true,false,2),{once:true});await held;}
+  },()=>true,{schedule:((fn:()=>void)=>{timers.set(++id,fn);return id;}) as any,cancel:((key:number)=>timers.delete(key)) as any});
+  const fire=()=>{const [key,fn]=timers.entries().next().value!;timers.delete(key);fn();};
+  try{
+    scan.request(true,false,1);fire();equal(reads,[1],'old scan is in flight');
+    scan.retirePending();equal(timers.size,1,'the replacement keeps its own timer');
+    fire();equal(reads,[1,2],'replacement runs before the old reply');
+    release();await held;await Promise.resolve();
+    equal(timers.size,0,'late settlement leaves no retry timer');
+    equal(reads,[1,2],'the replacement is not replayed');
+  }finally{scan.stop();release();}
+});
+
 await run('revision history overflow fences in-flight reads without retaining an unbounded map',()=>{const fence=new GameMediaRevisionFence(2),read=fence.capture();fence.observe('steam-1',5);fence.observe('steam-2',1);fence.observe('steam-3',1);equal(fence.outdated({mediaKey:'steam-1',mediaBindingRevision:4,mediaReadEpoch:read}),true,'evicted known edit cannot allow an older pending read');equal(fence.outdated({mediaKey:'steam-1',mediaBindingRevision:5,mediaReadEpoch:fence.capture()}),false,'new local read after burst is allowed without polling');});
 
 
@@ -535,10 +554,13 @@ async function dcPowerCases(){
  });
  await run('DC power: merged Shared Ready releases native media IPC waits without replay',async()=>{
   for(const stage of ['gameMedia.resolve','gameMedia.background','gameMedia.edit']){
-   let waking=false,aborts=0;const calls:string[]=[];
+   let waking=false,aborts=0,releaseLookup:(entry:GameMediaEntry)=>void=()=>{};const calls:string[]=[];
    const owner=new ProductionSharedGameMedia({workAllowed:()=>true,backgroundEnabled:()=>true,invoke:(async(command,_args,options)=>{
     calls.push(command);
-    if(!waking&&command===stage)return new Promise((_resolve,reject)=>options?.signal?.addEventListener('abort',()=>{aborts++;reject(Error('IPC request retired'));},{once:true}));
+    if(!waking&&command===stage)return new Promise((resolve,reject)=>{
+     if(stage==='gameMedia.resolve')releaseLookup=resolve;
+     options?.signal?.addEventListener('abort',()=>{aborts++;if(stage!=='gameMedia.resolve')reject(Error('IPC request retired'));},{once:true});
+    });
     if(command==='gameMedia.resolve')return waking?cached(570):{...cached(570),status:'missing',ready:false};
     throw Error('unexpected replay: '+command);
    }) as typeof import('../src/bridge/ipc').invoke});
@@ -546,11 +568,12 @@ async function dcPowerCases(){
     const old=Promise.allSettled([stage==='gameMedia.edit'?owner.playbackFailed({key:'steam-570',assetId:'before-sleep',bindingRevision:4}):owner.ensure(target(570),'ymcc')]);
     await new Promise<void>(r=>setImmediate(r));equal(calls.at(-1),stage,'posted '+stage+' before merged Ready');
     waking=true;owner.sharedPowerChanged(true,true);equal(aborts,1,'retirement releases the local waiter for '+stage);
-    const [result]=await old;
+    const [result]=await Promise.race([old,new Promise<never>((_,reject)=>setImmediate(()=>reject(Error('retired lookup still waits for its transport reply'))))]);
     equal(result.status==='rejected'||result.value.status==='consumer-inactive',true,'old '+stage+' never returns a current result');
     equal((await owner.ensure(target(570),'ymcc')).ready,true,'new demand reads current cache');
+    releaseLookup({...cached(570),ready:false});await Promise.resolve();
     equal(calls.filter(command=>command===stage).length,stage==='gameMedia.resolve'?2:1,'only a fresh read, no replay of '+stage);
-   }finally{owner.stop();}
+   }finally{releaseLookup(cached(570));owner.stop();}
   }
  });
  await run('DC power: an empty queue recovers a lost post-wake capacity read once',async()=>{

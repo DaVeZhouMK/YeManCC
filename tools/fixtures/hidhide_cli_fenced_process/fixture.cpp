@@ -57,6 +57,7 @@ static bool eventReady(const std::wstring& prefix,const std::wstring& tag,const 
 static void await(const std::wstring& prefix,const std::wstring& tag,const std::wstring& suffix,DWORD budget=9000){need(eventReady(prefix,tag,suffix,budget),"private event test budget expired");}
 static std::string binding(){return "private122:"+W2U(privateRoot);}
 static void appendNativeLifecycleLog(const char* domain,const J& data){runtimeNotes.push_back({{"domain",domain},{"data",data}});}
+static bool domainLogEnabled(const char*){return true;}
 #include "hidhide_cli_writer_runtime.h"
 static std::wstring hidHideCliPath(){return ownImage();}
 #include "actual_consumer.inc"

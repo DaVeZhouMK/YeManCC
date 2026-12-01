@@ -38,30 +38,43 @@ export function startGameTrainerAutoPrepare(): () => void {
   let catalogDueAt = catalogNextCheck(Date.now());
   let restoreCatalogDueAt = true;
   let catalogOpenUntil = 0;
+  let catalogAttempt: { hintRead: AbortController | null } | null = null;
+  const retireCatalogHint = () => {
+    const read = catalogAttempt?.hintRead;
+    if (!read) return;
+    catalogAttempt = null;
+    read.abort();
+  };
   const onWindowOpened = () => { catalogOpenUntil = Date.now() + catalogOpenGrace; };
+  const hasCatalogDemand = () => !!game && isGameStatusCurrent() && isCurrentGameTarget(game) &&
+    canAutoPrepareTrainer(detectedGameName(game), game.path);
   const scheduleCatalog = () => {
     if (catalogTimer !== null) clearTimeout(catalogTimer);
     catalogTimer = null;
-    if (stopped || paused || !initialized || !getUiSetting('trainerAutoPrepare')) return;
+    if (catalogAttempt || stopped || paused || !initialized || !getUiSetting('trainerAutoPrepare') || !hasCatalogDemand()) return;
     catalogTimer = setTimeout(async () => {
       catalogTimer = null;
-      if (stopped || paused || !getUiSetting('trainerAutoPrepare')) return;
+      if (stopped || paused || !getUiSetting('trainerAutoPrepare') || !hasCatalogDemand()) return;
       if (Date.now() < Math.max(catalogDueAt, catalogOpenUntil)) { scheduleCatalog(); return; }
       const generation = getSettingsGeneration();
       const catalogObservation = catalogEpoch;
-      const catalogCurrent = () => !stopped && !paused && catalogObservation === catalogEpoch &&
+      const attempt = catalogAttempt = { hintRead: restoreCatalogDueAt ? new AbortController() : null };
+      const catalogCurrent = () => catalogAttempt === attempt && !stopped && !paused && catalogObservation === catalogEpoch &&
         getUiSetting('trainerAutoPrepare') && generation === getSettingsGeneration();
-      // Browser profile recovery may discard the localStorage schedule.
-      if (restoreCatalogDueAt) {
-        const dueAt = await readGameTrainerCatalogDueAt();
+      try {
+        // A fresh browser profile can still have a valid durable deadline.
+        if (attempt.hintRead) {
+          const dueAt = await readGameTrainerCatalogDueAt(attempt.hintRead.signal);
+          attempt.hintRead = null;
+          if (!catalogCurrent()) return;
+          restoreCatalogDueAt = false;
+          if (dueAt > Date.now()) catalogDueAt = dueAt;
+          if (Date.now() < Math.max(catalogDueAt, catalogOpenUntil)) return;
+        }
+        if (!hasCatalogDemand()) return;
+        const result = await refreshGameTrainerData();
         if (!catalogCurrent()) return;
-        restoreCatalogDueAt = false;
-        if (dueAt > Date.now()) { catalogDueAt = dueAt; scheduleCatalog(); return; }
-        if (Date.now() < catalogOpenUntil) { scheduleCatalog(); return; }
-      }
-      void refreshGameTrainerData().then(result => {
-        if (!catalogCurrent()) return;
-        if (result.catalog?.updated && game && getGameTrainerState(detectedGameName(game), game.path)?.state === 'unavailable') {
+        if (result.catalog?.updated && game && hasCatalogDemand() && getGameTrainerState(detectedGameName(game), game.path)?.state === 'unavailable') {
           const instance = trainerTaskKey(detectedGameName(game), game.path) + '|' + game.pid + '|' + game.processCreated;
           retryAt.delete(instance); transientFailures.delete(instance); schedule();
         }
@@ -70,13 +83,14 @@ export function startGameTrainerAutoPrepare(): () => void {
         if (result.catalog) {
           try { localStorage.setItem(catalogCheckKey, String(catalogDueAt)); } catch { /* Advisory only. */ }
         }
-        scheduleCatalog();
-      })
-        .catch(() => {
-          if (stopped || catalogObservation !== catalogEpoch || generation !== getSettingsGeneration()) return;
-          catalogDueAt = Date.now() + 21_600_000;
+      } catch {
+        if (catalogCurrent()) catalogDueAt = Date.now() + 21_600_000;
+      } finally {
+        if (catalogAttempt === attempt) {
+          catalogAttempt = null;
           scheduleCatalog();
-        });
+        }
+      }
     }, Math.max(0, Math.max(catalogDueAt, catalogOpenUntil) - Date.now()));
   };
   const retryAt = new Map<string, number>();
@@ -105,6 +119,7 @@ export function startGameTrainerAutoPrepare(): () => void {
       retryAt.clear(); transientFailures.clear();
       catalogDueAt = Date.now() + catalogStartupDelay;
       restoreCatalogDueAt = false; // A switch of settings source is a fresh observation.
+      retireCatalogHint();
       try { localStorage.removeItem(catalogCheckKey); } catch { /* Advisory only. */ }
       scheduleCatalog();
     }
@@ -165,21 +180,22 @@ export function startGameTrainerAutoPrepare(): () => void {
     if (timer !== null) clearTimeout(timer);
     if (catalogTimer !== null) clearTimeout(catalogTimer);
     timer = catalogTimer = null;
+    retireCatalogHint();
     retirePreparation();
   }, () => { if (paused) { paused = false; initializePreferences(); schedule(); scheduleCatalog(); } });
   const stopGame = subscribePolicyGameStatus((next) => {
     const changed = !!game !== !!next || game && next && (game.pid !== next.pid || game.processCreated !== next.processCreated || game.identityGeneration !== next.identityGeneration || trainerTaskKey(detectedGameName(game), game.path) !== trainerTaskKey(detectedGameName(next), next.path));
     if (changed) { gameEpoch++; retirePreparation(); }
-    game = next; schedule();
+    game = next; schedule(); scheduleCatalog();
   });
   const stopReadiness = subscribeGameTargetReadiness(() => {
     ++gameEpoch;
     // Unknown is not exit: keep the display, catalog and successful receipts.
     // Cancel only automatic work; its old completion cannot restore authority.
     if (!isGameStatusCurrent()) retirePreparation();
-    schedule();
+    schedule(); scheduleCatalog();
   });
-  const onPreferenceChange = () => { ++catalogEpoch; schedule(); scheduleCatalog(); };
+  const onPreferenceChange = () => { ++catalogEpoch; retireCatalogHint(); schedule(); scheduleCatalog(); };
   const stopTrainerState = subscribeGameTrainerState(() => {
     if (sourceGeneration !== getSettingsGeneration()) onPreferenceChange();
   });
@@ -187,6 +203,7 @@ export function startGameTrainerAutoPrepare(): () => void {
   for (const event of catalogWindowEvents) window.addEventListener(event, onWindowOpened);
   return () => {
     stopped = true;
+    retireCatalogHint();
     if (timer !== null) clearTimeout(timer);
     if (catalogTimer !== null) clearTimeout(catalogTimer);
     stopGame();

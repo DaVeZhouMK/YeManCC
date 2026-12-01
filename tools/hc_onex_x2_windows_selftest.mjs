@@ -29,7 +29,7 @@ const record=(log,result)=>{fs.writeFileSync(path.join(out,log),(result.stdout||
 const run=(exe,argv,log,cwd=out,env=process.env)=>{const r=record(log,spawnSync(exe,argv,{cwd,env,encoding:'utf8',windowsHide:true,timeout:30000,maxBuffer:8*1024*1024}));if(r.status!==0)throw Error(`${log}: process exit ${r.status}`);return r.stdout;};
 async function compile(argv,log,cwd,env){const r=await new Promise((resolve,reject)=>{const child=spawn('cl.exe',argv,{cwd,env,windowsHide:true,stdio:['ignore','pipe','pipe']});let stdout='',stderr='';const timer=setTimeout(()=>{child.kill();reject(Error(`${log}: compiler timeout`));},120000);child.stdout.on('data',b=>stdout+=b);child.stderr.on('data',b=>stderr+=b);child.on('error',e=>{clearTimeout(timer);reject(e);});child.on('close',status=>{clearTimeout(timer);resolve({status,stdout,stderr});});});record(log,r);if(r.status!==0)throw Error(`${log}: compiler exit ${r.status}`);}
 try{
-  const headers=['onex_x2_windows.h','onex_x2_session.h','onex_x2_protocol.h'];
+  const headers=['onex_x2_windows.h','onex_x2_session.h','onex_x2_protocol.h','sleep_power_state.h'];
   const fixtureNames=['mock_win32.h','harness.cpp','layout.generated.h','README.md'];
   const upgradePath=path.join(repo,'capabilities/upstream/f2e58468/OneXPlayer3.cs');
   if(sha(fs.readFileSync(upgradePath))!=='e3a6275e34db52fa60c7b5a421655af24d8580611fe9ebb875986817891809dc')throw Error('Independent OXP3 input source identity changed');
@@ -82,6 +82,7 @@ try{
   if(failures.length){receipt.failures=failures;throw Error(`${failures.length} compiled semantic case failures; see per-case logs (production headers untouched)`);}
   if(!options.noMutations){
     const controls=[
+      {name:'read-observation-scope-lost',header:'onex_x2_session.h',from:'event.observationPower = readObservationPower_;',to:'event.observationPower = {};',scenario:'reader-power-scope',section:'reader-power-scope'},
       {name:'first-matching-collection-wins',header:'onex_x2_windows.h',from:'for (DWORD index = 0; ; ++index) {',to:'for (DWORD index = 0; selected.empty(); ++index) {',scenario:'multi-collection',section:'filtering'},
       {name:'reopen-allowed-pid-drift',header:'onex_x2_windows.h',from:'reopenedPid != selectedPid ||',to:'/* fault: allowed PID may drift */',scenario:'reopened-identity',section:'reopen-identity'},
       {name:'selected-contract-view-overwritten',header:'onex_x2_windows.h',from:'selected = detail->DevicePath; contract = candidate; selectedPid = candidatePid;',to:'selected = detail->DevicePath; contract = {layout_, 64, 64}; selectedPid = candidatePid;',scenario:'multi-collection',section:'filtering'},
@@ -117,8 +118,9 @@ try{
     receipt.selectedMutationNames=selectedControls.map(control=>control.name);save();
     for(const c of selectedControls){const dir=path.join(out,'mutations',c.name);fs.mkdirSync(dir,{recursive:true});for(const name of [...headers,...fixtureNames])fs.copyFileSync(path.join(out,name),path.join(dir,name));
       const original=fs.readFileSync(path.join(dir,c.header),'utf8');let mutated;
-      if(c.occurrence){const chunks=original.split(c.from);if(chunks.length!==c.occurrence+1)throw Error(`${c.name}: mutation anchor drift`);mutated=chunks.slice(0,-1).join(c.from)+c.to+chunks.at(-1);}
-      else{if(original.split(c.from).length!==2)throw Error(`${c.name}: mutation anchor drift`);mutated=original.replace(c.from,c.to);}
+      const anchor=original.includes(c.from)?c.from:c.from.replace(/\n/g,'\r\n');
+      if(c.occurrence){const chunks=original.split(anchor);if(chunks.length!==c.occurrence+1)throw Error(`${c.name}: mutation anchor drift`);mutated=chunks.slice(0,-1).join(anchor)+c.to+chunks.at(-1);}
+      else{if(original.split(anchor).length!==2)throw Error(`${c.name}: mutation anchor drift`);mutated=original.replace(anchor,c.to);}
       fs.writeFileSync(path.join(dir,c.header),mutated);
       const exe=path.join(dir,'mutant.exe'),argv=[...common,'/O2','/MD',path.join(dir,'harness.cpp'),`/Fo${path.join(dir,'harness.obj')}`,`/Fe${exe}`,'/link','/INCREMENTAL:NO','/NODEFAULTLIB:hid.lib','/NODEFAULTLIB:setupapi.lib'];
       await compile(argv,`mutations/${c.name}/compile.log`,dir,env);const r=record(`mutations/${c.name}/run.log`,spawnSync(exe,[c.scenario],{cwd:dir,env,windowsHide:true,encoding:'utf8',timeout:15000}));let report;try{report=JSON.parse(r.stdout.trim());}catch{throw Error(`${c.name}: not a structured semantic rejection`);}

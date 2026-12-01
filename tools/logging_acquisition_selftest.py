@@ -307,7 +307,7 @@ def frontend_boundary_fixture(source):
    'static bool frontendUnlinkedNavigationSample(const json& trace) {',
    'static bool frontendPreviewRepeatSample(const json& trace) {',
    'static json projectMonitorHudStartupTrace(const json& value) {',
-   'static json parseFrontendTraceMessage(const std::string& message, bool gamepadComplete, bool& traceFromMessage) {')),
+   'static json parseFrontendTraceMessage(const std::string& message, bool gamepadComplete, bool& traceFromMessage, bool& linkedTraceFromMessage) {')),
   'TRACE':extract(source,'static bool appendFrontendTrace(const json& input) noexcept {'),
   'ERROR':extract(source,'static bool appendFrontendDiagnostic(const json& input) noexcept {'),
   'WEBVIEW':extract(source,'static void appendWebViewDiagnostic(json entry) {')}

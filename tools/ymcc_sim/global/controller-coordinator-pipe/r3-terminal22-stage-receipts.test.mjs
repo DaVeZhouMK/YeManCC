@@ -6,6 +6,17 @@ const text=r=>r.map(r=>JSON.stringify(r)).join('\n')+'\n';
 test('full measured phases do not prove natural exit or cleanup',()=>{const r=parseFinalStages(text(rows()),42);assert.equal(r.status,'OBSERVED_THROUGH_MAIN_RETURN');assert.equal(r.phases.bodyMs,20);assert.equal(r.phases.serializationMs,20);assert.equal(r.serializationBytes,34000);assert.equal(r.naturalExitProven,false);assert.equal(r.resourceReleaseProven,false);assert.equal(r.acceptanceGranted,false);});
 test('empty report and serialize prefix remain measured-prefix only',()=>{const r=parseFinalStages(text(rows().slice(0,5)),42);assert.equal(r.status,'OBSERVED_PREFIX');assert.equal(r.lastStage,'serialize-start');assert.equal(r.phases.serializationMs,null);assert.equal(r.phases.bodyMs,20);});
 test('body prefix never invents a body duration',()=>{const r=parseFinalStages(text(rows().slice(0,1)),42);assert.equal(r.phases.bodyMs,null);assert.equal(r.status,'OBSERVED_PREFIX');});
+test('a legacy fixture clock advance cannot become wall-time evidence',()=>{
+ const legacy=rows();for(const row of legacy.slice(1))row.tickMs+=30000;
+ const result=parseFinalStages(text(legacy),42);
+ assert.equal(result.phases.bodyMs,20);assert.equal(result.tickBasis,'legacy-unqualified');assert.equal(result.tickPhases,null);
+});
+test('explicit Windows ticks remain separate and require a consistent basis',()=>{
+ const native=rows().map(row=>({...row,tickBasis:'windows-unshifted'}));native[1].tickMs+=3;
+ const result=parseFinalStages(text(native),42);
+ assert.equal(result.phases.bodyMs,20);assert.equal(result.tickPhases.bodyMs,23);assert.equal(result.acceptanceGranted,false);
+ delete native[1].tickBasis;assert.equal(parseFinalStages(text(native),42).status,'UNKNOWN');
+});
 test('actual recorded serialize throw is distinct and not success',()=>{const r=rows().slice(0,6);r[5].stage='serialize-throw';const out=parseFinalStages(text(r),42);assert.equal(out.status,'OBSERVED_SERIALIZATION_THROW');assert.equal(out.phases.serializationMs,null);assert.equal(out.acceptanceGranted,false);});
 for(const[name,mutate]of[
  ['wrong native pid',r=>r[0].pid=99],['missing pid',r=>delete r[0].pid],

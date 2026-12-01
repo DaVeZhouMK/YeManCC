@@ -116,9 +116,87 @@ static bool onDesktop(DWORD thread,const std::wstring& expected){
 #ifdef YMCC_TEST_REAL_ROOT_EXIT
 #include YMCC_TEST_REAL_ROOT_EXIT_HEADER
 #endif
+
+#ifdef YMCC_TEST_CONTROL_FEED_HIDDEN
+// Transport-only probe: real WebView/JS, synthetic read-only packets, no device policy.
+template<class Check> static void measureHiddenControlFeed(Carrier& carrier,ICoreWebView2Controller* controller,Check&& check,Json& report){
+ struct State {Json rows=Json::array();std::map<unsigned long long,size_t> indices;unsigned long long pending=0;unsigned malformed=0;};
+ const auto state=std::make_shared<State>();auto* view=CarrierTestAccess::view(carrier);need(view&&controller,"Hidden probe has no actual controller");
+ const std::string nonce="private-control-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64());
+ EventRegistrationToken token{};
+ const auto registered=view->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>([state,nonce](ICoreWebView2*,ICoreWebView2WebMessageReceivedEventArgs* args)->HRESULT{
+  LPWSTR text=nullptr;if(FAILED(args->get_WebMessageAsJson(&text))||!text)return S_OK;
+  const auto message=Json::parse(utf8(text),nullptr,false);CoTaskMemFree(text);
+  if(message.is_discarded()||!message.is_object()||message.value("fixture",std::string{})!="monitor-control-ack")return S_OK;
+  try{
+   if(message.value("nonce",std::string{})!=nonce)return S_OK;
+   const auto seq=message.at("seq").get<unsigned long long>();const auto found=state->indices.find(seq);if(found==state->indices.end())return S_OK;
+   auto& row=state->rows[found->second];if(row.value("ackReceived",false))return S_OK;
+   if(message.at("observedAt")!=row.at("observedAt")){++state->malformed;return S_OK;}
+   row["ackReceived"]=true;row["ackRoundTripMs"]=GetTickCount64()-row.at("sentTick").get<unsigned long long>();
+   row["jsVisibility"]=message.value("visibility",std::string{});row["timerCount"]=message.value("timerCount",0ULL);
+   row["timerMaxGapMs"]=message.value("timerMaxGapMs",0.0);row["timerQuietMs"]=message.value("timerQuietMs",0.0);
+   row["jsReceivedAt"]=message.value("receivedAt",0ULL);if(state->pending==seq)state->pending=0;
+  }catch(...){++state->malformed;}return S_OK;
+ }).Get(),&token);need(SUCCEEDED(registered),"Hidden ACK receiver registration failed");
+ struct Remove {ICoreWebView2* view;EventRegistrationToken token;~Remove(){if(view)view->remove_WebMessageReceived(token);}} remove{view,token};
+ const auto window=CarrierTestAccess::window(carrier);need(window&&IsWindow(window),"Hidden probe parent missing");
+ ShowWindow(window,SW_SHOWNOACTIVATE);
+ unsigned long long seq=0;Json phases=Json::array();
+ const auto phase=[&](const char* name,DWORD duration,bool visible){
+  need(SUCCEEDED(controller->put_IsVisible(visible?TRUE:FALSE)),"Actual controller visibility transition failed");
+  BOOL actual=FALSE;need(SUCCEEDED(controller->get_IsVisible(&actual))&&bool(actual)==visible,"Actual controller visibility readback failed");
+  const auto start=GetTickCount64(),end=start+duration;auto next=start+500ULL;
+  while(GetTickCount64()<end){
+   pump();const auto now=GetTickCount64();
+   if(state->pending){auto& old=state->rows[state->indices.at(state->pending)];if(now-old.at("sentTick").get<unsigned long long>()>=6000){old["timedOut"]=true;state->pending=0;}}
+   if(now>=next&&!state->pending){
+    next=now+3000;FILETIME stamp{};GetSystemTimeAsFileTime(&stamp);ULARGE_INTEGER ticks{};ticks.LowPart=stamp.dwLowDateTime;ticks.HighPart=stamp.dwHighDateTime;
+    const auto observed=ticks.QuadPart/10000ULL-11644473600000ULL;const auto id=++seq;
+    state->indices.emplace(id,state->rows.size());state->rows.push_back({{"phase",name},{"seq",id},{"sentTick",now},{"observedAt",observed},{"phaseElapsedMs",now-start},{"nativeVisible",visible},{"ackReceived",false},{"timedOut",false}});
+    const auto payload=wide(Json{{"event","monitor.controlFeed.sample"},{"data",{{"nonce",nonce},{"seq",id},{"observedAt",observed},{"syntheticReadOnly",true}}}}.dump());
+    const auto hr=view->PostWebMessageAsJson(payload.c_str());state->rows.back()["postHr"]=static_cast<long>(hr);if(SUCCEEDED(hr))state->pending=id;
+   }
+   MsgWaitForMultipleObjects(0,nullptr,FALSE,50,QS_ALLINPUT);
+  }
+  if(state->pending&&!until([&]{return !state->pending;},6000)){state->rows[state->indices.at(state->pending)]["timedOut"]=true;state->pending=0;}
+  phases.push_back({{"name",name},{"requestedMs",duration},{"actualMs",GetTickCount64()-start},{"nativeVisible",visible}});
+ };
+ phase("visible-baseline",9000,true);phase("hidden",360000,false);phase("visible-recovery",9000,true);
+ unsigned baseline=0,hidden=0,recovery=0,lateHidden=0;bool allFresh=true,allVisibility=true;unsigned long long firstBaseline=0,lastBaseline=0,lastHidden=0,lastRecovery=0,maxAck=0,maxSourceGap=0,previousSource=0;double maxTimerGap=0;
+ for(const auto& row:state->rows){
+  const auto name=row.at("phase").get<std::string>();const bool ack=row.value("ackReceived",false);const auto sent=row.at("sentTick").get<unsigned long long>();
+  if(previousSource)maxSourceGap=std::max(maxSourceGap,sent-previousSource);previousSource=sent;
+  allFresh=allFresh&&row.at("postHr").get<long>()>=0&&ack&&!row.value("timedOut",false)&&row.value("ackRoundTripMs",6000ULL)<6000;
+  allVisibility=allVisibility&&ack&&row.value("jsVisibility",std::string{})==(name=="hidden"?"hidden":"visible");
+  maxAck=std::max(maxAck,row.value("ackRoundTripMs",0ULL));maxTimerGap=std::max(maxTimerGap,std::max(row.value("timerMaxGapMs",0.0),row.value("timerQuietMs",0.0)));
+  const auto count=row.value("timerCount",0ULL);
+  if(name=="visible-baseline"){if(!baseline)firstBaseline=count;++baseline;lastBaseline=count;}
+  if(name=="hidden"){++hidden;lastHidden=count;if(row.at("phaseElapsedMs").get<unsigned long long>()>=300000)++lateHidden;}
+  if(name=="visible-recovery"){++recovery;lastRecovery=count;}
+ }
+ report["controlFeedHidden"]={{"scope","actual-private-WebView2-transport-only"},{"hardwareAndPolicyExecuted",false},{"sourcePeriodMs",3000},{"ackLimitMs",6000},{"phases",phases},{"rows",state->rows},{"malformedAcks",state->malformed},{"maxAckRoundTripMs",maxAck},{"maxSourceGapMs",maxSourceGap},{"maxTimerGapMs",maxTimerGap},{"timerThrottlingObserved",maxTimerGap>=10000},{"lateHiddenSamples",lateHidden},{"hiddenSamples",hidden}};
+ check("visible and restored phases receive real JS samples",baseline>=3&&recovery>=3);
+ check("actual JS visibility follows the controller through six hidden minutes",allVisibility&&phases[1].at("actualMs").get<unsigned long long>()>=360000&&hidden>=110&&lateHidden>=15);
+ check("every actual hidden transport ACK stays inside the six second observation window",allFresh&&state->malformed==0&&maxSourceGap<6000);
+ check("visible timer baseline and recovery are live without disabling throttling",lastBaseline>firstBaseline&&lastRecovery>lastHidden);
+ const auto removed=view->remove_WebMessageReceived(token);remove.view=nullptr;report["controlFeedHidden"]["ackReceiverRemoveHr"]=static_cast<long>(removed);
+ check("hidden transport ACK handler is removed before controller retirement",SUCCEEDED(removed));
+}
+#endif
+
 static int worker(const std::filesystem::path& web,const std::filesystem::path& out,HANDLE jobHandle,const std::wstring& desktopName){
  Json report={{"status","FAIL"},{"cases",Json::array()},{"actualWebView2Controllers",true},{"controllerTestDouble",false},{"environmentForwardingObserver",true},{"syntheticLocalRendererHandshake",true},{"actualProductRendererVue",false},{"privateDesktop",true},{"desktopSwitched",false},{"normalYmccStarted",false},{"deviceIo",false},{"sleep",false},{"manualSleepAcceptanceReady",false}};
- bool initialized=false;OwnHandle job{jobHandle};std::vector<std::pair<UINT32,OwnHandle>> browsers;ComPtr<ICoreWebView2Environment> realEnvironment;ComPtr<ForwardEnvironment> forwarding;auto probe=std::make_shared<Probe>();unsigned checks=0;std::string error,browserAdmissionError;Json events=Json::array();
+ bool initialized=false,browserExitCheckFailed=false;OwnHandle job{jobHandle};std::vector<std::pair<UINT32,OwnHandle>> browsers;ComPtr<ICoreWebView2Environment> realEnvironment;ComPtr<ForwardEnvironment> forwarding;auto probe=std::make_shared<Probe>();unsigned checks=0;std::string error,browserAdmissionError;Json events=Json::array();
+ auto observeBrowserHandles=[&](const char* phase){
+  Json rows=Json::array();
+  for(const auto& [pid,handle]:browsers){
+   const auto state=WaitForSingleObject(handle.value,0);
+   const auto waitError=state==WAIT_FAILED?GetLastError():0;
+   rows.push_back({{"pid",pid},{"waitResult",state},{"waitError",waitError}});
+  }
+  report["browserExitObservation"][phase]={{"tickMs",GetTickCount64()},{"handles",std::move(rows)}};
+ };
  auto check=[&](const char* name,bool value){++checks;report["cases"].push_back({{"name",name},{"passed",value}});need(value,name);};
  try{
   need(job.value&&SetHandleInformation(job.value,HANDLE_FLAG_INHERIT,0)&&inJob(GetCurrentProcess(),job.value),"Worker is not a member of the exact owned Job");
@@ -173,6 +251,16 @@ static int worker(const std::filesystem::path& web,const std::filesystem::path& 
    completion->controller.Reset();
    check("stale lease is rejected and the closed composition reference is released",rejected&&completion->forwardingControllersDestroyed==1&&probe->started==1);
   }
+#elif defined(YMCC_TEST_CONTROL_FEED_HIDDEN)
+  {
+   Carrier carrier;configure(carrier);const auto owner=create(carrier,"actual-control-feed-hidden-owner");
+   check("one actual private composition controller is ready for the hidden transport probe",ready(carrier));
+   const auto completion=probe->completions.back();need(completion->realController,"Hidden probe controller is a test double");
+   measureHiddenControlFeed(carrier,completion->controller.Get(),check,report);
+   const auto weak=CarrierTestAccess::state(carrier);const auto retired=carrier.retireNotice(owner["leaseId"].get<unsigned long long>(),owner["nonce"].get<std::string>());
+   check("hidden transport probe retires its exact real controller and native owner",retired.value("leaseRetired",false)&&retired.value("resourcesDestroyed",false)&&retired.value("ownedOnly",false)&&weak.expired()&&closed(completion)&&completion->actualCloseCalls==1);
+   carrier.shutdown();completion->controller.Reset();
+  }
 #else
   auto retire=[&](Carrier& carrier,const Json& owner){const auto result=carrier.retireNotice(owner["leaseId"].get<unsigned long long>(),owner["nonce"].get<std::string>());return result.value("leaseRetired",false)&&result.value("resourcesDestroyed",false)&&result.value("ownedOnly",false);};
   {
@@ -195,9 +283,21 @@ static int worker(const std::filesystem::path& web,const std::filesystem::path& 
   check("all nine real completion callbacks forwarded and references released",probe->started==9&&probe->completed==9&&std::all_of(probe->completions.begin(),probe->completions.end(),[](const auto& c){return c->realController&&c->forwarded&&c->actualCloseCalls==1&&SUCCEEDED(c->actualCloseResult)&&c->forwardingControllersDestroyed==1&&!c->controller&&!c->heldComposition&&!c->heldHandler;}));
 #endif
   check("all production native event hooks and owners released",CarrierTestAccess::hooks()==0&&CarrierTestAccess::owners()==0);
-  forwarding.Reset();realEnvironment.Reset();check("own explicit browser exits naturally before owned Job cleanup",!browsers.empty()&&until([&]{return std::all_of(browsers.begin(),browsers.end(),[](const auto& row){return WaitForSingleObject(row.second.value,0)==WAIT_OBJECT_0;});},15000));report["browserNaturalExitBeforeJobClose"]=true;report["status"]="PASS";
+  const auto releaseBegin=GetTickCount64();
+  forwarding.Reset();realEnvironment.Reset();
+  const auto waitBegin=GetTickCount64();
+  const bool browserExited=!browsers.empty()&&until([&]{return std::all_of(browsers.begin(),browsers.end(),[](const auto& row){return WaitForSingleObject(row.second.value,0)==WAIT_OBJECT_0;});},15000);
+  report["browserExitObservation"]={{"releaseBeginTickMs",releaseBegin},{"waitBeginTickMs",waitBegin},{"waitEndTickMs",GetTickCount64()},{"boundBrowserCount",browsers.size()}};
+  browserExitCheckFailed=!browserExited;
+  check("own explicit browser exits naturally before owned Job cleanup",browserExited);report["browserNaturalExitBeforeJobClose"]=true;report["status"]="PASS";
  }catch(const std::exception& failure){error=failure.what();report["error"]=error;report["win32Error"]=GetLastError();}
- for(auto& c:probe->completions){if(c->controller)c->controller->Close();c->heldHandler.Reset();c->heldComposition.Reset();c->controller.Reset();}forwarding.Reset();realEnvironment.Reset();if(initialized)CoUninitialize();browsers.clear();job.reset();report["startedActualCompositionControllers"]=probe->started;report["completedActualCompositionControllers"]=probe->completed;report["actualControllerCloseObservations"]=Json::array();for(const auto& c:probe->completions)report["actualControllerCloseObservations"].push_back({{"realController",c->realController},{"actualCloseCalls",c->actualCloseCalls},{"actualCloseResult",(long)c->actualCloseResult},{"forwardingControllersDestroyed",c->forwardingControllersDestroyed},{"postCloseGetterResult",(long)c->afterForwardGetCore}});report["checks"]=checks;report["events"]=events;report["remainingNativeHooks"]=CarrierTestAccess::hooks();report["remainingNativeOwners"]=CarrierTestAccess::owners();std::ofstream saved(out/L"real-webview-result.json",std::ios::binary);saved<<report.dump(2)<<'\n';std::cout<<Json{{"status",report["status"]},{"checks",checks},{"actualControllers",probe->completed},{"error",error}}.dump()<<'\n';return report["status"]=="PASS"&&saved.good()?0:2;
+ if(browserExitCheckFailed)observeBrowserHandles("afterFailedWait");
+ for(auto& c:probe->completions){if(c->controller)c->controller->Close();c->heldHandler.Reset();c->heldComposition.Reset();c->controller.Reset();}
+ forwarding.Reset();realEnvironment.Reset();
+ if(browserExitCheckFailed)observeBrowserHandles("beforeComUninitialize");
+ if(initialized)CoUninitialize();
+ if(browserExitCheckFailed)observeBrowserHandles("afterComUninitialize");
+ browsers.clear();job.reset();report["startedActualCompositionControllers"]=probe->started;report["completedActualCompositionControllers"]=probe->completed;report["actualControllerCloseObservations"]=Json::array();for(const auto& c:probe->completions)report["actualControllerCloseObservations"].push_back({{"realController",c->realController},{"actualCloseCalls",c->actualCloseCalls},{"actualCloseResult",(long)c->actualCloseResult},{"forwardingControllersDestroyed",c->forwardingControllersDestroyed},{"postCloseGetterResult",(long)c->afterForwardGetCore}});report["checks"]=checks;report["events"]=events;report["remainingNativeHooks"]=CarrierTestAccess::hooks();report["remainingNativeOwners"]=CarrierTestAccess::owners();std::ofstream saved(out/L"real-webview-result.json",std::ios::binary);saved<<report.dump(2)<<'\n';std::cout<<Json{{"status",report["status"]},{"checks",checks},{"actualControllers",probe->completed},{"error",error}}.dump()<<'\n';return report["status"]=="PASS"&&saved.good()?0:2;
 }
 static std::wstring quoteWorkerArgument(const std::wstring& value){need(value.find(L'"')==std::wstring::npos,"Quoted path rejected");return L"\""+value+L"\"";}
 int wmain(int argc,wchar_t** argv){
@@ -233,17 +333,23 @@ int wmain(int argc,wchar_t** argv){
   need(assigned&&inJob(child.hProcess,job.value),"Own worker Job binding failed");
   report["ownedJobOnly"]=true;report["workerAssignedBeforeResume"]=true;
   report["workerPid"]=child.dwProcessId;report["workerStartFileTimeUtc"]=std::to_string(processBirth(child.hProcess));report["desktopName"]=utf8(name);
+
+#ifdef YMCC_TEST_CONTROL_FEED_HIDDEN
+  const auto deadline=GetTickCount64()+430000;report["workerDeadlineMs"]=430000;
+#else
   const auto deadline=GetTickCount64()+120000;
+#endif
   need(ResumeThread(child.hThread)==1,"Own worker resume failed");
   const auto remaining=[&](){const auto now=GetTickCount64();return static_cast<DWORD>(now<deadline?deadline-now:0);};
   need(WaitForSingleObject(child.hProcess,remaining())==WAIT_OBJECT_0,"Own worker original120s deadline exceeded");
+  report["workerExitObservedTickMs"]=GetTickCount64();
   DWORD code=3;need(GetExitCodeProcess(child.hProcess,&code),"Own worker exit unavailable");report["workerExitCode"]=code;
   for(;;){
    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
    need(QueryInformationJobObject(job.value,JobObjectBasicAccountingInformation,&accounting,sizeof(accounting),nullptr),"Own Job activity unavailable");
    report["activeProcessesBeforeJobClose"]=accounting.ActiveProcesses;report["totalProcessesInJob"]=accounting.TotalProcesses;
    const auto left=remaining();need(left>0,"Own Job did not drain before the original120s deadline");
-   if(accounting.ActiveProcesses==0){report["jobZeroBeforeClose"]=true;break;}
+   if(accounting.ActiveProcesses==0){report["jobZeroBeforeClose"]=true;report["jobZeroObservedTickMs"]=GetTickCount64();break;}
    Sleep(std::min<DWORD>(left,10));
   }
   exit=static_cast<int>(code);report["status"]=code==0?"PASS":"FAIL";

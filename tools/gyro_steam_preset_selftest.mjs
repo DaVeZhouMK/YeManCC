@@ -29,7 +29,12 @@ const personas = evaluate(read('src/bridge/controllerPersona.ts'));
 const targetPolicy = evaluate(read('src/bridge/virtualTargetPolicy.ts'));
 const virtualOutputStatus = evaluate(read('src/bridge/virtualOutputStatus.ts'), { './virtualTargetPolicy': targetPolicy });
 const contracts = evaluate(read('src/bridge/inputContracts.ts'), { './controllerPersona': personas });
-const presentation = evaluate(read('src/bridge/gyroPresentation.ts'));
+const presentation = evaluate(read('src/bridge/gyroPresentation.ts'), {}, {
+  requestAnimationFrame: () => 1, cancelAnimationFrame() {},
+});
+const powerHelpers = evaluate(read('src/bridge/powerLifecycleState.ts'), { './ipc': {} });
+const readyPower = (generation = 1, suspendSerial = 0, observedNotificationSequence = 0) =>
+  ({ phase: 'ready', generation, suspendSerial, observedNotificationSequence, hardwareWritesAllowed: true });
 const { descriptor, errors } = parse(read('src/views/GyroMotionView.vue'));
 assert.deepEqual(errors, []);
 const script = compileScript(descriptor, { id: 'gyro-steam-preset' });
@@ -84,9 +89,20 @@ await check('Non-Steam trigger encoding and remembered tuning stay independent',
 });
 
 const componentNames = ['GyroInputOutputPreview', 'GameProfileRemoveDialog', 'GyroSimulationWindow', 'GameProfileModeBanner', 'IntegratedPage', 'UsbipUpgradeStatus', 'SegButton', 'Slider', 'Toggle', 'Dropdown', 'InlineIcon'];
-function fixture(input) {
+function fixture(input, { power = readyPower(), cached } = {}) {
   let savedInput = structuredClone(input), ticket = 0;
-  const writes = [], timers = new Map();
+  const writes = [], timers = new Map(), activated = [], mounted = [], unmounted = [], readbacks = [];
+  const shortcut = vue.ref(null), powerListeners = new Set();
+  const window = Object.assign(new EventTarget(), {
+    setTimeout(callback) { timers.set(++ticket, callback); return ticket; }, clearTimeout(id) { timers.delete(id); },
+  });
+  let receive;
+  window.chrome = { webview: { postMessage() { throw Error('Unexpected native IPC'); }, addEventListener(_, fn) { receive = fn; } } };
+  const ipc = evaluate(read('src/bridge/ipc.ts'), {}, { window, CustomEvent, queueMicrotask });
+  const push = (output, receiptScope = [1, 0, 0]) => receive({ data: { event: 'gamepad.state',
+    data: { connected: true, inputReceiptPowerScope: receiptScope, virtualOutput: output },
+  } });
+  if (cached) push(...cached);
   const scope = vue.effectScope();
   const components = Object.fromEntries(componentNames.map(name => [name, {
     name, inheritAttrs: false,
@@ -94,12 +110,20 @@ function fixture(input) {
   }]));
   const editor = () => ({ input: structuredClone(savedInput), target: { exe: '', pid: 0, processCreated: '', generation: 1 }, ownerEpoch: 1, gameName: '' });
   const imports = {
-    vue: { ...vue, onMounted() {}, onActivated() {}, onDeactivated() {}, onBeforeUnmount() {} },
+    vue: { ...vue, onMounted(fn) { mounted.push(fn); }, onActivated(fn) { activated.push(fn); }, onDeactivated() {}, onBeforeUnmount(fn) { unmounted.push(fn); } },
     '@/bridge/controllerPersona': personas,
     '@/bridge/gyroPresetModel': model,
     '@/bridge/inputContracts': contracts,
     '@/bridge/gyroPresentation': presentation,
     '@/bridge/virtualOutputStatus': virtualOutputStatus,
+    '@/bridge/inputShortcutRuntimeState': { useInputShortcutRuntime: () => shortcut },
+    '@/bridge/powerLifecycleState': { ...powerHelpers,
+      onSharedPowerLifecycle(fn) { powerListeners.add(fn); if (power) fn(power); return () => powerListeners.delete(fn); },
+      requestSharedPowerLifecycleScopedReadback(scope) {
+        readbacks.push(plain(scope));
+        if (power) powerListeners.forEach(fn => fn({ ...power, hardwareWritesAllowed: false, scopeReadbackPending: true }));
+      },
+    },
     '@/bridge/gameInputEditor': { readGameInputEditor: async () => editor(), onGameInputEditorChanged: () => () => {} },
     '@/bridge/gyroPresetSave': { async saveGyroEditorPatch(owner, patch, isCurrent) {
       assert.equal(isCurrent(), true);
@@ -107,7 +131,8 @@ function fixture(input) {
       savedInput = { ...savedInput, ...plain(patch), revision: savedInput.revision + 1, outputTarget: { ...savedInput.outputTarget, ...plain(patch.outputTarget) } };
       return { editor: editor(), result: { ok: true, value: structuredClone(savedInput), revision: savedInput.revision } };
     } },
-    '@/bridge/ipc': { on: () => () => {}, setGyroTelemetryInterest() {}, async invoke(method) {
+    '@/bridge/ipc': { on: ipc.on, setGyroTelemetryInterest() {}, async invoke(method) {
+      if (method === 'gyro.calibrate.status') return {};
       if (method === 'input.shortcutRuntime.get') return { active: false };
       if (method === 'input.shortcutRuntime.clear') return {};
       throw Error('Unexpected IPC ' + method);
@@ -118,13 +143,180 @@ function fixture(input) {
     '@/gamepad/focus': { focusGamepadElement() {} },
   };
   for (const name of componentNames) imports['@/components/' + name + '.vue'] = { default: components[name] };
-  const component = evaluate(script.content, imports, { window: { setTimeout(callback) { timers.set(++ticket, callback); return ticket; }, clearTimeout(id) { timers.delete(id); } } }).default;
+  const component = evaluate(script.content, imports, { window }).default;
   const state = scope.run(() => component.setup({}, { expose() {} }));
-  return { state, writes, timers, dispose: () => scope.stop(), html: () => renderToString(vue.createSSRApp({ components, setup: () => ({ ...state }), render })) };
+  mounted.forEach(fn => fn());
+  return { state, writes, timers, shortcut, readbacks, setPower: next => { power = next; powerListeners.forEach(fn => fn(next)); }, push,
+    activate: () => activated.forEach(fn => fn()), dispose: () => { unmounted.forEach(fn => fn()); scope.stop(); }, html: () => renderToString(vue.createSSRApp({ components, setup: () => ({ ...state }), render })) };
 }
 function input(motion) {
   return { revision: 1, outputTarget: { persona: 'steamdeck', buttonMappingEnabled: true, gyroEnabled: true }, gyroMotion: { enabled: true, provider: 'fixture', outputMode: 'virtual-stick', ...motion } };
 }
+const readyOutput = { state: 'active', requestedPersona: 'steamdeck', boundPersona: 'steamdeck', hostEpoch: 1,
+  hostAlive: true, prepared: true, neutralized: true, frameAccepted: true, sourceLive: true, sourceCurrent: true, steamRunning: true };
+await check('Gyro keeps the initial native replay and does not re-wait after page activation', async () => {
+  const page = fixture(input({}), { cached: [readyOutput] });
+  try {
+    await page.state.load();
+    assert.equal(page.state.virtualControllerReady.value, true);
+    page.activate();
+    await vue.nextTick();
+    assert.equal(page.state.virtualControllerReady.value, true);
+    assert.equal(page.writes.length, 0);
+    assert.equal(page.timers.size, 0);
+  } finally { page.dispose(); }
+});
+await check('Gyro waits for a real ready receipt and distinguishes pending from failure', async () => {
+  const page = fixture(input({}));
+  try {
+    await page.state.load();
+    page.state.applyVirtualPad({ persona: 'disabled', buttonMappingEnabled: false });
+    page.state.applyVirtualPad({ persona: 'steamdeck', buttonMappingEnabled: true });
+    page.push(undefined);
+    assert.equal(page.state.gyroPowerState.value, 'pending');
+    assert.equal(page.state.virtualControllerReady.value, false);
+    const push = (phase, output = {}, requestId = 2) => page.push({
+      ...readyOutput, ...output, startProtection: { requestId, persona: 'steamdeck', locked: phase === 'verifying' || phase === 'pending', phase },
+    });
+    push('pending', { state: 'starting', frameAccepted: false });
+    assert.equal(page.state.gyroPowerState.value, 'pending');
+    push('verifying');
+    assert.equal(page.state.gyroPowerState.value, 'pending');
+    assert((await page.html()).includes('等待手柄就绪'));
+    push('success', {}, 1);
+    assert.equal(page.state.virtualControllerReady.value, false);
+    push('success');
+    assert.equal(page.state.gyroPowerState.value, 'on');
+    push('success', { sourceCurrent: false });
+    assert.equal(page.state.gyroPowerState.value, 'pending');
+    push('failure', { state: 'suspected-failed', reason: 'backend-fault-hold' });
+    assert.equal(page.state.gyroPowerState.value, 'warning');
+    assert.equal(page.state.virtualControllerReady.value, false);
+    assert.equal(page.timers.size, 0);
+  } finally { page.dispose(); }
+});
+const withRequest = (requestId, persona = 'steamdeck') => ({ ...readyOutput, requestedPersona: persona, boundPersona: persona,
+  startProtection: { requestId, persona, locked: false, phase: 'success' } });
+await check('Actual IPC replay rejects last sleep scope on late mount', async () => {
+  const page = fixture(input({}), { power: readyPower(2, 1, 3), cached: [withRequest(8)] });
+  try {
+    await page.state.load();
+    assert.equal(page.state.virtualControllerReady.value, false);
+    assert.equal(page.readbacks.length, 0);
+    page.push(withRequest(8), [2, 1, 3]);
+    assert.equal(page.state.virtualControllerReady.value, true);
+  } finally { page.dispose(); }
+});
+await check('Actual IPC live receipt supersedes queued cached success', async () => {
+  const page = fixture(input({}), { cached: [withRequest(8)] });
+  try {
+    page.push({ ...withRequest(9), state: 'starting', frameAccepted: false });
+    await page.state.load();
+    assert.equal(page.state.virtualControllerReady.value, false);
+    assert.equal(page.state.virtualOutputRuntime.value.startProtection.requestId, 9);
+  } finally { page.dispose(); }
+});
+await check('Gyro revokes on suspend and blocks old or unscoped success', async () => {
+  const page = fixture(input({}));
+  try {
+    await page.state.load();
+    page.push(withRequest(8));
+    assert.equal(page.state.virtualControllerReady.value, true);
+    page.setPower({ ...readyPower(), phase: 'suspended', hardwareWritesAllowed: false });
+    assert.equal(page.state.virtualControllerReady.value, false);
+    page.push(withRequest(8));
+    page.setPower(readyPower(2, 1, 3));
+    page.push(withRequest(8));
+    page.push(withRequest(8), null);
+    assert.equal(page.state.virtualControllerReady.value, false);
+    page.push(withRequest(7), [2, 1, 3]);
+    assert.equal(page.state.virtualControllerReady.value, false);
+    page.push(withRequest(8), [2, 1, 3]);
+    assert.equal(page.state.virtualControllerReady.value, true);
+    assert.equal(page.readbacks.length, 0);
+    assert.equal(page.timers.size, 0);
+  } finally { page.dispose(); }
+});
+await check('Future receipt requests one scoped readback and waits for Ready', async () => {
+  const page = fixture(input({}));
+  try {
+    await page.state.load();
+    page.push(withRequest(8));
+    page.push(withRequest(10), [2, 1, 3]);
+    assert.equal(page.state.virtualControllerReady.value, false);
+    page.setPower({ ...readyPower(2, 1, 3), scopeReadbackPending: true });
+    page.push(withRequest(9), [2, 1, 3]);
+    assert.equal(page.state.virtualControllerReady.value, false);
+    assert.deepEqual(page.readbacks, [[2, 1, 3]]);
+    page.setPower(readyPower(2, 1, 3));
+    assert.equal(page.state.virtualControllerReady.value, true);
+    assert.equal(page.state.virtualOutputRuntime.value.startProtection.requestId, 10);
+    assert.equal(page.timers.size, 0);
+  } finally { page.dispose(); }
+});
+await check('Resuming stamp can precede receipt and Ready without a duplicate read', async () => {
+  const page = fixture(input({}));
+  try {
+    await page.state.load();
+    page.push(withRequest(8));
+    const resumed = readyPower(1, 1, 3);
+    page.setPower({ ...resumed, phase: 'resuming', hardwareWritesAllowed: false });
+    page.push(withRequest(9), [1, 1, 3]);
+    assert.equal(page.state.virtualControllerReady.value, false);
+    page.setPower(resumed);
+    assert.equal(page.state.virtualControllerReady.value, true);
+    page.setPower({ ...resumed, publicationRevision: 12 });
+    assert.equal(page.state.virtualControllerReady.value, true);
+    assert.equal(page.readbacks.length, 0);
+    assert.equal(page.timers.size, 0);
+  } finally { page.dispose(); }
+});
+await check('Resuming without a new stamp cannot make an old receipt reusable', async () => {
+  const page = fixture(input({}));
+  try {
+    await page.state.load();
+    page.push(withRequest(8));
+    page.setPower({ ...readyPower(), phase: 'resuming', hardwareWritesAllowed: false });
+    page.push(withRequest(8));
+    page.setPower({ ...readyPower(), admissionRevision: 1 });
+    assert.equal(page.state.virtualControllerReady.value, false);
+    page.push(withRequest(8));
+    assert.equal(page.state.virtualControllerReady.value, true);
+  } finally { page.dispose(); }
+});
+await check('Reselecting the same persona rejects a retired success', async () => {
+  const page = fixture(input({}));
+  try {
+    await page.state.load();
+    page.push(withRequest(8));
+    page.push(undefined);
+    page.state.applyVirtualPad({ persona: 'disabled', buttonMappingEnabled: false });
+    page.state.applyVirtualPad(input({}).outputTarget);
+    page.push(withRequest(8));
+    assert.equal(page.state.virtualControllerReady.value, false);
+    page.push(withRequest(10));
+    assert.equal(page.state.virtualControllerReady.value, true);
+  } finally { page.dispose(); }
+});
+await check('Early native receipt survives settings and shortcut readback', async () => {
+  const page = fixture(input({}));
+  try {
+    await page.state.load();
+    page.push(withRequest(8));
+    page.push(withRequest(9, 'dualsense-edge'));
+    assert.equal(page.state.virtualControllerReady.value, false);
+    page.state.applyVirtualPad({ persona: 'dualsense-edge', buttonMappingEnabled: true });
+    assert.equal(page.state.virtualControllerReady.value, true);
+    page.push(withRequest(10));
+    const shortcut = { active: true, persona: 'steamdeck', virtualEnabled: true, gyroEnabled: true };
+    page.shortcut.value = shortcut;
+    assert.equal(page.state.virtualControllerReady.value, true);
+    page.shortcut.value = null;
+    assert.equal(page.state.virtualControllerReady.value, false);
+    page.shortcut.value = shortcut;
+    assert.equal(page.state.virtualControllerReady.value, true);
+  } finally { page.dispose(); }
+});
 for (const motionMode of ['on', 'off', 'toggle', 'suppress']) {
   await check('Actual page loads/saves legacy Steam ' + motionMode + ' as off/null', async () => {
     const other = { motionMode: 'toggle', motionTrigger: 'RB', aimingSightsTrigger: 'LT', gyroMultiplier: 2.2, autoCalibrate: true };
@@ -200,6 +392,7 @@ await check('Steam mapped=false keeps proven stationary IMU connected', async ()
     assert.equal(page.state.gyroConnected.value, true);
     assert.equal(page.state.stickPreviewAdmitted.value, false);
     assert.equal(page.state.simulationAdmitted.value, false);
+    page.state.virtualOutputRuntime.value = readyOutput;
     assert.equal(page.state.gyroPowerState.value, 'on');
   } finally { page.dispose(); }
 });

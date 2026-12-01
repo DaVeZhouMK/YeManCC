@@ -2273,27 +2273,36 @@ static void joinWin5LongScreenOff(){
  const std::string zero="<Data Name='SleepDurationInUs'>0</Data>";
  const std::string total="<Data Name='DurationInUs'>8661077406</Data>";
  const std::string off="<Data Name='ScreenOffDurationInUs'>8661077336</Data>";
- for(int control:{0,1,2,3,4,5,6,7,8,9,10,11}){
+ const std::string boot="<Data Name='BootId'>1</Data>";
+ const std::string scenario="<Data Name='ScenarioInstanceIdV2'>12</Data>";
+ for(int control:{0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}){
   baseCycle(false,false);const auto origin=nowFile,start=nowTick;
   sgSleepTimeoutStop("fixture-no-human-origin");
-  if(control!=1)deliver(506,control==2?1:12,origin);
+  if(control!=1)deliver(506,control==2?1:12,origin,control==9?std::string{}:boot+scenario);
   if(control==9)++generation;
   if(control==10)generation+=2;
   at(start+8663936);
   if(control==3)deliver(506,28,nowFile-10000);
+  if(control==15)deliver(506,12,0);
   if(control==4)sgSleepTimeoutRecordSystemSuccess(nowFile-10000);
   std::string fields=control==5?"":ended;
   fields+=control==6?"<Data Name='SleepEntered'>true</Data>":entered;
   if(control!=7)fields+=zero;
   fields+=total+(control==8?"<Data Name='ScreenOffDurationInUs'>1</Data>":off);
+  if(control==0)fields+="<Data Name='AudioPlaying'>true</Data><Data Name='AudioPlaybackInUs'>8661077406</Data>";
   if(control==11)fields+=ended;
+  fields+=control==13?"<Data Name='BootId'>2</Data>":boot;
+  if(control!=14)fields+=control==12?"<Data Name='ScenarioInstanceIdV2'>13</Data>":scenario;
   deliver(507,1,nowFile,fields);deliver(507,1,nowFile,fields);
-  check(count()==(control==0||control==9?1:0),"Win5 055735: wrong long screen-off attribution or duplicate record");
+  const auto caseLabel="Win5 long screen-off: wrong session attribution or duplicate record (control "+std::to_string(control)+")";
+  check(count()==(control==0||control==9||control==14?1:0),caseLabel.c_str());
   if(count()){
    const auto found=std::find_if(facts.begin(),facts.end(),[](const auto& f){return f.first=="s0-long-screen-off-not-entered";});
    const auto& d=found->second;
    check(d.at("screenOffUs")==8661077336ULL&&d.at("entryFileTime100ns")==origin&&d.at("exitFileTime100ns")==nowFile&&
          d.at("detailLogsRequired")==false&&d.at("powerActionAuthorized")==false,"Win5 055735: evidence changed the source fact or granted action");
+   check(control==0?d.value("windowsAudio",json{})==json{{"playing",true},{"playbackUs",8661077406ULL}}
+                   :!d.contains("windowsAudio"),"Win5 long screen-off: preserve supplied Windows audio accounting only");
   }
   check(!requestCount&&!sgSleepRetryActive()&&!g_sgAutomaticSleepBudget.requests(),"Win5 055735: observation changed automatic sleep authority");
  }
@@ -2339,12 +2348,15 @@ static void joinG3ELongScreenOffAfterPowerChange(){
  check(d.at("entryReason")==28&&d.at("entryFileTime100ns")==batteryEntry&&d.at("exitFileTime100ns")==nowFile&&
        d.at("screenOffUs")==31179313981ULL&&d.at("powerActionAuthorized")==false,"G3E 140347: wrong segment or action authority");
  check(!requestCount&&!sgSleepRetryActive()&&!g_sgAutomaticSleepBudget.requests(),"G3E 140347: observation changed sleep authority");
- for(int variant:{0,1,2,3,4,5,6,7,8}){
+ for(int variant:{0,1,2,3,4,5,6,7,8,9,10}){
   baseCycle(false,false);const auto begin=nowFile,tick=nowTick;
   sgSleepTimeoutStop("fixture-no-human-origin");
-  if(variant!=4)deliver(506,variant==3?1:12,begin);
+  const std::string boot1="<Data Name='BootId'>1</Data>";
+  if(variant!=4)deliver(506,variant==3?1:12,begin,boot1);
   at(tick+66445944);const auto close=nowFile-10000;
   if(variant==0)deliver(506,28,nowFile); // The successor notification may be delivered first.
+  if(variant==9)deliver(506,28,nowFile,"<Data Name='BootId'>2</Data>");
+  if(variant==10)deliver(506,28,nowFile,boot1);
   if(variant==5)sgSleepTimeoutRecordSystemSuccess(close-10000);
   auto fields=variant==1?acFields:acAccounting;
   if(variant==2)fields.replace(fields.find("PowerStateAc'>true"),18,"PowerStateAc'>false");
@@ -2353,8 +2365,9 @@ static void joinG3ELongScreenOffAfterPowerChange(){
    fields.replace(fields.find("SleepDurationInUs'>0"),20,"SleepDurationInUs'>600000000");
   }
   if(variant==8)fields+="<Data Name='PowerStateAc'>true</Data>";
+  fields+=boot1;
   deliver(507,variant==7?55:28,close,fields);
-  check((early()!=facts.end())==(variant==0),"G3E 140347: continuing AC segment association or veto failed");
+  check((early()!=facts.end())==(variant==0||variant==10),"G3E 140347: continuing AC segment association or veto failed");
   check(count()==0&&!requestCount&&!sgSleepRetryActive()&&!g_sgAutomaticSleepBudget.requests(),
         "G3E 140347: a continuing segment emitted a final diagnostic or retried sleep");
  }

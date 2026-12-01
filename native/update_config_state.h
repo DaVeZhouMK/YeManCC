@@ -59,7 +59,7 @@ inline bool ordinaryParents(const std::filesystem::path& path){auto parent=path.
     while(!parent.empty()){if(++count>64)return false;const auto flags=GetFileAttributesW(parent.c_str());if(flags!=INVALID_FILE_ATTRIBUTES){if(!(flags&FILE_ATTRIBUTE_DIRECTORY)||(flags&FILE_ATTRIBUTE_REPARSE_POINT))return false;}
         else{const auto error=GetLastError();if(error!=ERROR_FILE_NOT_FOUND&&error!=ERROR_PATH_NOT_FOUND)return false;}const auto next=parent.parent_path();if(next==parent)break;parent=next;}return true;
 }
-inline Image read(const std::wstring& input,std::size_t maximum) noexcept {
+inline Image readWith(const std::wstring& input,std::size_t maximum,void (*classify)(Image&,bool)) noexcept {
     Image out;try{const std::filesystem::path path(input);if(!path.is_absolute()||!ordinaryParents(path))return out;
         HANDLE file=CreateFileW(input.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
         if(file==INVALID_HANDLE_VALUE){const auto error=GetLastError();if(error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND)out.kind=Kind::missing;return out;}
@@ -68,11 +68,16 @@ inline Image read(const std::wstring& input,std::size_t maximum) noexcept {
         const bool oversized=out.info.nFileSizeHigh||out.info.nFileSizeLow>maximum;out.raw.resize(oversized?maximum:out.info.nFileSizeLow);DWORD got=0;
         if(!ReadFile(file,out.raw.data(),static_cast<DWORD>(out.raw.size()),&got,nullptr)||got!=out.raw.size())return out;
         BY_HANDLE_FILE_INFORMATION after{};if(!GetFileInformationByHandle(file,&after)||!sameInfo(out.info,after))return out;
-        bool future=false;out.value=parse(out.raw,&future);if(future){out.kind=Kind::unsupported;return out;}
-        if(oversized||!out.value.is_object()){out.kind=Kind::damaged;return out;}
-        for(const auto* key:{"schema","schemaVersion"})if(out.value.contains(key)&&(!integer(out.value[key],1)||out.value[key]!=1)){out.kind=Kind::damaged;return out;}
-        out.kind=Kind::ready;return out;
+        classify(out,oversized);return out;
     }catch(...){return out;}
+}
+inline Image read(const std::wstring& input,std::size_t maximum) noexcept {
+    return readWith(input,maximum,[](Image& out,bool oversized){
+        bool future=false;out.value=parse(out.raw,&future);if(future){out.kind=Kind::unsupported;return;}
+        if(oversized||!out.value.is_object()){out.kind=Kind::damaged;return;}
+        for(const auto* key:{"schema","schemaVersion"})if(out.value.contains(key)&&(!integer(out.value[key],1)||out.value[key]!=1)){out.kind=Kind::damaged;return;}
+        out.kind=Kind::ready;
+    });
 }
 inline std::wstring suffix(){static std::atomic<unsigned long long> serial{0};return std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(++serial);}
 inline void archive(const std::wstring& path,std::size_t maximum){const auto before=read(path,maximum);

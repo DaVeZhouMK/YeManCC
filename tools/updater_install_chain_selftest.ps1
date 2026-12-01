@@ -13,17 +13,17 @@ $mainSource = Join-Path $PSScriptRoot '..'
 $mainNativeSource = Join-Path $mainSource 'native\main.cpp'
 if (-not (Test-Path -LiteralPath $mainNativeSource -PathType Leaf)) { throw 'main native source missing' }
 $mainNativeText = Get-Content -LiteralPath $mainNativeSource -Raw
-# 2026-09-17 修正：Y 绑定现为多行写法（`else if (pressed(XINPUT_GAMEPAD_Y)) {`
-# + 下一行 gamepadEmitUiAction），原单行正则误报"未绑定"；放宽为 80 字符内
-# 允许换行/空白（功能断言不变：只要求 Y 探测后紧随 emit）。
-if ($mainNativeText -notmatch 'pressed\(XINPUT_GAMEPAD_Y\)\)[\s\S]{0,80}?gamepadEmitUiAction\("edit-game"\)') {
-  throw 'CustomSteamLibrary edit action is not bound to controller Y in the mainline input bridge'
-}
-# 2026-09-17 修正：child 绑定现为嵌套写法（`if (customSteamLibraryChildForeground()) {`
-# + 内层 X 探测单行），原"同一行含 &&"断言误报；放宽为 80 字符内允许换行。
-if (-not ($mainNativeText.Contains('customSteamLibraryChildForeground()') -and
-    ($mainNativeText -match 'pressed\(XINPUT_GAMEPAD_X\)\)[\s\S]{0,80}?gamepadEmitUiAction\("edit-game"\)'))) {
-  throw 'CustomSteamLibrary child edit action is not bound to controller X in the mainline input bridge'
+# Match both owners together. The main-page Y action may carry stamped input.
+$faceButtonBinding = @'
+(?x)
+if\s*\(\s*customSteamLibraryChildForeground\(\s*\)\s*\)\s*\{
+  \s*if\s*\(\s*pressed\(\s*XINPUT_GAMEPAD_X\s*\)\s*\)\s*gamepadEmitUiAction\(\s*"edit-game"\s*\)\s*;
+\s*\}\s*else\s+if\s*\(\s*pressed\(\s*XINPUT_GAMEPAD_Y\s*\)\s*\)\s*\{
+  \s*gamepadEmitUiAction\(\s*"edit-game"(?:\s*,\s*false\s*,\s*0\s*,\s*sample)?\s*\)\s*;
+\s*\}
+'@
+if ($mainNativeText -cnotmatch $faceButtonBinding) {
+  throw 'The mainline input bridge must bind child edit to X and main-page action to Y in their respective foreground branches'
 }
 
 function Get-Sha256([string]$Path) {

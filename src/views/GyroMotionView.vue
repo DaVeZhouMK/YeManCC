@@ -2,7 +2,7 @@
 // [AI:USER:GYRO] 开启→按当前全局预设使用体感；关闭→停止体感效果；预设修改保存到全局输入设置。
 // 体感开关与“虚拟手柄联动”是不同选择；未识别来源不能当作已开启，校准未确认不能当作已保存。
 // 切页不代表关闭，用户关闭后旧请求不能重新开启；输入来源/输出支持查总库与现有实现，不按设备名称猜测。
-import { CONTROLLER_PERSONA_OPTIONS, migrateControllerPersona, type ControllerPersona } from '@/bridge/controllerPersona';
+import { migrateControllerPersona, type ControllerPersona } from '@/bridge/controllerPersona';
 import GyroInputOutputPreview from '@/components/GyroInputOutputPreview.vue';
 import GameProfileRemoveDialog from '@/components/GameProfileRemoveDialog.vue';
 import { loadGameCustomConfig, removeGameCustomProfile, restorePerformanceScheduleIfConfigured, type GameCustomProfileTarget } from '@/bridge/performanceSchedule';
@@ -21,12 +21,14 @@ import InlineIcon from '@/components/InlineIcon.vue';
 import { type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { normalizeGyroTelemetry } from '@/bridge/inputContracts';
 import { invoke, on, setGyroTelemetryInterest } from '@/bridge/ipc';
+import { useInputShortcutRuntime } from '@/bridge/inputShortcutRuntimeState';
 import { readGameInputEditor, onGameInputEditorChanged, type GameInputEditor } from '@/bridge/gameInputEditor';
 import {saveGyroEditorPatch} from '@/bridge/gyroPresetSave';
 import {gyroMotionParamsForPreset} from '@/bridge/gyroPresetModel';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { createGyroPresentationGate, gyroStickPreviewSample } from '@/bridge/gyroPresentation';
 import { acceptVirtualOutputRuntime, virtualOutputPresentation, type VirtualOutputRuntimeState } from '@/bridge/virtualOutputStatus';
+import { isUiPowerReady, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 
 const simulationOpen = ref(false);
 const simulationSettings = ref<HTMLElement | null>(null);
@@ -136,51 +138,74 @@ const virtualPersona = ref<VirtualPadPersona>('disabled');
 const virtualPadEnabled = ref(false);
 const virtualPadOn = computed(() => virtualPadEnabled.value && virtualPersona.value !== 'disabled');
 // 用户裁决（2026-09-29）：启动陀螺仪改「2 个并排按钮」，去掉「陀螺仪已链接」小字。
-// 左按钮 = 陀螺仪电源三态（已开启=蓝底 / 已关闭=红 / 未识别=灰且不可到达）；
+// 左按钮的运行状态独立于开关意图；已请求但虚拟手柄未就绪时显示黄灯。
 // 未识别以 gyroConnected（真实传感器证据，1s 无 telemetry 回退）为准。
 // 右按钮 = 虚拟手柄联动（开启虚拟手柄即启动陀螺仪，关闭一起关闭）。
-type GyroPowerState = 'on' | 'off' | 'unknown';
+type GyroPowerState = 'on' | 'off' | 'unknown' | 'pending' | 'warning';
 // 用户裁决（2026-09-29）：默认开启（3 个虚拟手柄任开一个即默认联动）。
 const virtualPadLink = ref(true);
 // Temporary shortcut feedback is read-only: never feed it to the autosave watchers.
 const shortcutGyroEnabled = ref<boolean | null>(null);
-let offShortcutRuntime: (() => void) | null = null;
 let offVirtualOutput: (() => void) | null = null;
+let offVirtualPower: (() => void) | null = null;
 const virtualOutputRuntime = ref<VirtualOutputRuntimeState | null>(null);
+let virtualPower: SharedPowerLifecycleSnapshot | null = null;
+let virtualScope: SharedPowerWriteScope | null = null;
+let lastReadyVirtualScope: SharedPowerWriteScope | null = null;
+let virtualOperation: string | undefined;
+let requestFloor = -1;
+let lastReceiptPersona: string | undefined;
+type VirtualReceipt = { scope: SharedPowerWriteScope; output: VirtualOutputRuntimeState | null };
+let pendingVirtualReceipt: VirtualReceipt | null = null;
+const sameScope = (a: SharedPowerWriteScope | null, b: SharedPowerWriteScope) => a?.every((n, i) => n === b[i]) === true;
+const olderScope = (a: SharedPowerWriteScope, b: SharedPowerWriteScope) => a.some((n, i) => n < b[i]);
+const powerFloor = (power: SharedPowerLifecycleSnapshot | null): SharedPowerWriteScope =>
+  [power?.generation ?? 0, power?.suspendSerial ?? 0, power?.observedNotificationSequence ?? 0];
+const baseVirtualTargetKnown = ref(false);
 // Read-only shortcut overrides must not trigger linkage autosaves or change the selected persona.
-type GyroShortcutRuntime = { active?: boolean; gyroEnabled?: boolean; persona?: string; virtualEnabled?: boolean };
 const shortcutVirtualTarget = ref<{ persona: ControllerPersona; enabled: boolean } | null>(null);
-function applyShortcutRuntime(state: GyroShortcutRuntime | null | undefined): void {
-  if (typeof state?.active !== 'boolean') return;
-  const previous = shortcutVirtualTarget.value ?? { persona: virtualPersona.value, enabled: virtualPadEnabled.value };
-  shortcutGyroEnabled.value = state.active && typeof state.gyroEnabled === 'boolean' ? state.gyroEnabled : null;
-  shortcutVirtualTarget.value = state.active && typeof state.persona === 'string' && typeof state.virtualEnabled === 'boolean'
-    ? { persona: migrateControllerPersona(state.persona), enabled: state.virtualEnabled } : null;
-  const next = shortcutVirtualTarget.value ?? { persona: virtualPersona.value, enabled: virtualPadEnabled.value };
-  if (previous.persona !== next.persona || previous.enabled !== next.enabled) virtualOutputRuntime.value = null;
+const shortcutTargetUnconfirmed = ref(false);
+const effectiveVirtualPersona = () => {
+  const target = shortcutVirtualTarget.value;
+  return (target?.enabled ?? virtualPadEnabled.value) ? (target?.persona ?? virtualPersona.value) : 'disabled';
+};
+function retireVirtualTarget(previous: ControllerPersona): void {
+  if (effectiveVirtualPersona() === previous || previous === 'disabled' ||
+      lastReceiptPersona !== previous) return;
+  // Do not retire an early receipt for the next target, only the displaced request.
+  requestFloor = Math.max(0, requestFloor + 1);
+  lastReceiptPersona = undefined;
+  virtualOutputRuntime.value = null;
 }
+watch(useInputShortcutRuntime(), state => {
+  // The shared shortcut observer clears during readback. Null is not an OFF receipt.
+  shortcutTargetUnconfirmed.value = !state && shortcutVirtualTarget.value !== null;
+  if (shortcutTargetUnconfirmed.value) return;
+  const previous = effectiveVirtualPersona();
+  shortcutGyroEnabled.value = state?.active ? state.gyroEnabled : null;
+  shortcutVirtualTarget.value = state?.active ? { persona: state.persona, enabled: state.virtualEnabled } : null;
+  retireVirtualTarget(previous);
+}, { immediate: true, flush: 'sync' });
 const virtualControllerStatus = computed(() => {
-  if (!loaded.value) return { text: '虚拟手柄-待确认', tone: 'pending', detail: '正在读取虚拟手柄状态。' };
   const persona = shortcutVirtualTarget.value?.persona ?? virtualPersona.value;
   const requested = shortcutVirtualTarget.value?.enabled ?? virtualPadEnabled.value;
-  if (!requested || persona === 'disabled')
-    return { text: '请到控制器开启虚拟手柄', tone: 'off', detail: '请到控制器开启虚拟手柄' };
-  // Use the controller page's native admission/fault rules; linkage or saved intent is not proof of success.
   const observed = virtualOutputPresentation(virtualOutputRuntime.value, requested, persona);
-  const name = CONTROLLER_PERSONA_OPTIONS.find(option => option.value === persona)?.label || '';
-  const state = observed.tone === 'on' ? '已开启' : observed.tone === 'warning' ? '故障'
-    : observed.text.replace(/^虚拟手柄-/, '');
-  return { ...observed, text: `${name}虚拟手柄-${state}` };
+  if (!baseVirtualTargetKnown.value || shortcutTargetUnconfirmed.value) return { text: '虚拟手柄状态待确认', detail: '等待当前手柄配置。', tone: 'pending' as const };
+  if (observed.tone === 'on') return { ...observed, text: '虚拟手柄正常启用' };
+  return observed;
 });
+const virtualControllerReady = computed(() => virtualControllerStatus.value.tone === 'on');
+const gyroRequested = computed(() => shortcutGyroEnabled.value ?? enabled.value);
 const gyroPowerState = computed<GyroPowerState>(() => {
-  if (shortcutGyroEnabled.value !== null) return shortcutGyroEnabled.value ? 'on' : 'off';
-  if (enabled.value) return 'on';
-  return gyroConnected.value ? 'off' : 'unknown';
+  if (gyroRequested.value) {
+    const tone = virtualControllerStatus.value.tone;
+    return tone === 'off' ? 'warning' : tone;
+  }
+  return shortcutGyroEnabled.value === false || gyroConnected.value ? 'off' : 'unknown';
 });
-const gyroPowerText = computed(() => (gyroPowerState.value === 'on'
-  ? '陀螺仪已开启'
-  : gyroPowerState.value === 'off' ? '陀螺仪已关闭' : '陀螺仪未识别'));
-const gyroPowerClass = computed(() => gyroPowerState.value);
+const gyroPowerLabel = computed(() => ({
+  on: '已开启', off: '已关闭', unknown: '信号无', pending: '等待手柄就绪', warning: '虚拟手柄不可用',
+})[gyroPowerState.value]);
 // 联动落点：仅当联动开启时把陀螺仪电源同步到全局虚拟手柄状态。
 function applyVirtualPadLink(): void {
   // Loading a page is not a user power action: preserve native boot gyro off.
@@ -194,9 +219,14 @@ function applyVirtualPadLink(): void {
 function applyVirtualPad(target: { persona?: unknown; buttonMappingEnabled?: unknown } | null | undefined): void {
   const persona = migrateControllerPersona(target?.persona);
   const requested = target?.buttonMappingEnabled === true && persona !== 'disabled';
-  if (persona !== virtualPersona.value || requested !== virtualPadEnabled.value) virtualOutputRuntime.value = null;
+  // The initial settings read can finish after the native snapshot replay.
+  // Keep that evidence; presentation still requires the same native persona.
+  const previous = effectiveVirtualPersona();
+  const hadTarget = baseVirtualTargetKnown.value;
+  baseVirtualTargetKnown.value = true;
   virtualPersona.value = persona;
   virtualPadEnabled.value = requested;
+  if (hadTarget) retireVirtualTarget(previous);
 }
 const presetStore = ref<Record<string, Record<string, unknown> | null>>({
   fps: null, racing: null, custom: null, steam: null,
@@ -664,7 +694,7 @@ function onGyroEnabled(value: boolean): void {
 function toggleGyroPower(): void {
   if (gameLocked.value) return;
   if (gyroPowerState.value === 'unknown') return;
-  onGyroEnabled(gyroPowerState.value !== 'on');
+  onGyroEnabled(!gyroRequested.value);
 }
 // 用户裁决（2026-09-29）：右按钮=虚拟手柄联动，可点击切换（开启=联动，关闭=不联动）。
 function toggleVirtualPadLink(): void {
@@ -874,10 +904,6 @@ async function load(): Promise<void> {
   // Programmatic base reload must not enqueue an autosave.
   await nextTick();
   if (generation === loadGeneration) loaded.value = true;
-  try {
-    const runtime = await invoke<GyroShortcutRuntime>('input.shortcutRuntime.get', {});
-    if (generation === loadGeneration) applyShortcutRuntime(runtime);
-  } catch { /* Older hosts have no temporary switches. */ }
 }
 let saveTimer: ReturnType<typeof window.setTimeout> | null = null;
 let saveRequested = false;
@@ -1080,11 +1106,60 @@ watch([
 ], () => queueSave());
 // 用户裁决（2026-09-29）：虚拟手柄联动开启时，虚拟手柄开关状态变化需同步陀螺仪电源。
 watch(virtualPadOn, () => { applyVirtualPadLink(); });
+function applyVirtualReceipt(output: VirtualOutputRuntimeState | null): void {
+  // A missing observation withdraws success, but does not erase request ordering.
+  const accepted = acceptVirtualOutputRuntime(virtualOutputRuntime.value, output, requestFloor);
+  const id = accepted?.startProtection?.requestId;
+  if (typeof id === 'number' && Number.isSafeInteger(id) && id >= 0) requestFloor = Math.max(requestFloor, id);
+  if (accepted) lastReceiptPersona = accepted.requestedPersona;
+  virtualOutputRuntime.value = accepted;
+}
+function observeVirtualPower(power: SharedPowerLifecycleSnapshot): void {
+  virtualPower = power;
+  virtualScope = isUiPowerReady(power) ? sharedPowerWriteScope(power) : null;
+  if (virtualScope) lastReadyVirtualScope = virtualScope;
+  const next = virtualScope ? sharedPowerOperationKey(power) : undefined;
+  if (!next || next !== virtualOperation) {
+    virtualOutputRuntime.value = null;
+  }
+  virtualOperation = next;
+  const pending = pendingVirtualReceipt;
+  if (!pending) return;
+  if (sameScope(virtualScope, pending.scope)) {
+    pendingVirtualReceipt = null;
+    applyVirtualReceipt(pending.output);
+  } else if (olderScope(pending.scope, powerFloor(power)) ||
+      (sameScope(powerFloor(power), pending.scope) && power.phase === 'suspended')) {
+    pendingVirtualReceipt = null;
+  }
+}
+function observeVirtualOutput(state: { virtualOutput?: VirtualOutputRuntimeState; inputReceiptPowerScope?: unknown }): void {
+  const wire = state.inputReceiptPowerScope;
+  if (!Array.isArray(wire) || wire.length !== 3) return;
+  const output = state.virtualOutput ?? null;
+  // The common input event only compares the three existing scope fields.
+  if (virtualScope && wire[0] === virtualScope[0] && wire[1] === virtualScope[1] && wire[2] === virtualScope[2]) {
+    applyVirtualReceipt(output);
+    return;
+  }
+  if (wire.some((n, i) => !Number.isSafeInteger(n) || n < (i === 0 ? 1 : 0))) return;
+  const scope: SharedPowerWriteScope = [wire[0], wire[1], wire[2]];
+  const floor = powerFloor(virtualPower);
+  if (olderScope(scope, floor) || (pendingVirtualReceipt && olderScope(scope, pendingVirtualReceipt.scope))) return;
+  if (pendingVirtualReceipt && sameScope(pendingVirtualReceipt.scope, scope)) {
+    pendingVirtualReceipt.output = acceptVirtualOutputRuntime(pendingVirtualReceipt.output, output);
+  } else if (!sameScope(floor, scope)) {
+    pendingVirtualReceipt = { scope, output };
+    requestSharedPowerLifecycleScopedReadback(scope);
+  } else if (virtualPower?.phase === 'resuming' && !sameScope(lastReadyVirtualScope, scope)) {
+    // Resuming may already carry the new scope. The existing power readback
+    // will settle it; do not discard the device receipt or start a second read.
+    pendingVirtualReceipt = { scope, output };
+  }
+}
 onMounted(() => {
-  offShortcutRuntime = on('input.shortcutRuntime', applyShortcutRuntime);
-  offVirtualOutput = on<{ virtualOutput?: VirtualOutputRuntimeState }>('gamepad.state', state => {
-    virtualOutputRuntime.value = acceptVirtualOutputRuntime(virtualOutputRuntime.value, state.virtualOutput ?? null);
-  });
+  offVirtualPower = onSharedPowerLifecycle(observeVirtualPower, { observeSuspendSerial: true, observeNotificationSequence: true });
+  offVirtualOutput = on('gamepad.state', observeVirtualOutput);
   gyroPresentation.setVisible(isUiVisible());
   gyroPresentation.setActive(true);
   stopGyroVisibility = onUiVisibilityChange(({ visible }) => {
@@ -1112,7 +1187,6 @@ onMounted(() => {
   void load().catch((error) => { status.value = `读取失败：${(error as Error).message}`; });
 });
 onActivated(() => {
-  virtualOutputRuntime.value = null;
   setGyroTelemetryInterest(telemetry, true);
   gyroPresentation.setActive(true);
   if (busy.value || saveRequested || saveTimer) return;
@@ -1139,8 +1213,8 @@ onBeforeUnmount(() => {
   controllerCalibRequest = null;
   if (offCalibResult) offCalibResult();
   if (offCalibStatus) offCalibStatus();
-  offShortcutRuntime?.();
   offVirtualOutput?.();
+  offVirtualPower?.();
   window.removeEventListener('input:motion-telemetry', telemetry);
   window.removeEventListener('pointerdown', onGyroPreviewPointerDown, { capture: true } as EventListenerOptions);
   window.removeEventListener('pointerup', onGyroPreviewPointerUp, { capture: true } as EventListenerOptions);
@@ -1200,8 +1274,11 @@ async function detectMotionSources(): Promise<void> {
   <div ref="gyroSettingsRoot" class="page gyro-integrated-page" :data-gp-scope="simulationOpen ? undefined : 'gyro-page'" :data-gp-spatial="simulationOpen ? undefined : 'nearest'">
     <header v-if="!simulationOpen" class="gyro-page-heading">
       <h1>陀螺仪</h1>
-      <span class="gyro-virtual-status" :class="virtualControllerStatus.tone" :title="virtualControllerStatus.detail" role="status" aria-live="polite" aria-atomic="true"><i aria-hidden="true"/><span>{{virtualControllerStatus.text}}</span></span>
-      <button type="button" class="gyro-simulation-open" data-gp-row="-2" data-gp-col="1" @click="simulationOpen=true"><InlineIcon name="play"/>模拟陀螺仪</button>
+      <div class="gyro-heading-status" role="status" aria-live="polite" aria-atomic="true">
+        <span class="gyro-virtual-status" :class="{ on: gyroConnected }"><i aria-hidden="true"/>陀螺仪信号{{gyroConnected ? '有' : '无'}}</span>
+        <span class="gyro-virtual-status" :class="virtualControllerStatus.tone" :title="virtualControllerStatus.detail"><i aria-hidden="true"/>{{virtualControllerStatus.text}}</span>
+      </div>
+      <button type="button" class="gyro-simulation-open" data-gp-row="-2" data-gp-col="1" :disabled="!virtualControllerReady" :title="virtualControllerStatus.detail" @click="simulationOpen=true"><InlineIcon v-if="virtualControllerReady" name="play"/>{{virtualControllerReady ? '模拟陀螺仪' : virtualControllerStatus.tone === 'pending' ? '等待手柄就绪' : virtualControllerStatus.tone === 'warning' ? '虚拟手柄不可用' : '未启用虚拟手柄'}}</button>
     </header>
     <GameProfileModeBanner v-if="editingGame" :game-name="editingGame"><template #actions><button class="gyro-profile-exit" data-gyro-profile-exit data-gp-row="-1" data-gp-col="2" :disabled="controlsLocked" @click="requestProfileRemoval">退出专属</button></template></GameProfileModeBanner>
     <section class="card gyro-overview-card" aria-label="陀螺仪状态与预设">
@@ -1210,15 +1287,15 @@ async function detectMotionSources(): Promise<void> {
           <button
             type="button"
             class="gyro-power-btn"
-            :aria-label="gyroPowerText"
-            :aria-pressed="gyroPowerState === 'on'"
-            :class="gyroPowerClass"
+            :aria-label="`陀螺仪：${gyroPowerLabel}`"
+            :aria-pressed="gyroRequested"
+            :class="gyroPowerState"
             :disabled="controlsLocked || gyroPowerState === 'unknown'"
             data-gp-row="0"
             data-gp-col="0"
             @click="toggleGyroPower"
           >
-            <span>陀螺仪</span><small>{{gyroPowerState==='on'?'已开启':gyroPowerState==='off'?'已关闭':'未识别'}}</small>
+            <span>陀螺仪</span><small><i v-if="gyroPowerState === 'warning'" aria-hidden="true"/>{{gyroPowerLabel}}</small>
           </button>
           <button
             type="button"
@@ -1244,7 +1321,7 @@ async function detectMotionSources(): Promise<void> {
 
     <section class="card gyro-workflow-card" aria-label="陀螺仪预览、输入和输出">
       <h3 class="card-title"><InlineIcon name="rotate" /> 陀螺仪控制</h3>
-      <GyroInputOutputPreview :persona="virtualPersona" :trigger="motionTrigger" :mode="motionMode" :aiming-trigger="aimingSightsTrigger" :input-label="motionInputOptions.find(option=>option.value===motionInput)?.label || motionInput" :output-stick="outputStick" :output-axis="outputAxis" :steam="preset==='steam'" :motion="stickPreviewMotion" :receiving="gyroConnected && enabled && stickPreviewAdmitted && stickPreviewTarget===outputStick" :sample-received-at="stickPreviewReceivedAt" :output-shape="outputShape" :axes="gyroAxes" :connected="gyroConnected" :power="gyroPowerState" :calibration="calibUiStatus" :calibration-text="calibStatusText" :calibration-error="calibError" />
+      <GyroInputOutputPreview :persona="virtualPersona" :trigger="motionTrigger" :mode="motionMode" :aiming-trigger="aimingSightsTrigger" :input-label="motionInputOptions.find(option=>option.value===motionInput)?.label || motionInput" :output-stick="outputStick" :output-axis="outputAxis" :steam="preset==='steam'" :motion="stickPreviewMotion" :receiving="gyroConnected && gyroPowerState === 'on' && stickPreviewAdmitted && stickPreviewTarget===outputStick" :sample-received-at="stickPreviewReceivedAt" :output-shape="outputShape" :axes="gyroAxes" :connected="gyroConnected" :power="gyroPowerState === 'warning' ? 'off' : gyroPowerState === 'pending' ? 'unknown' : gyroPowerState" :calibration="calibUiStatus" :calibration-text="calibStatusText" :calibration-error="calibError" />
       <div class="gyro-workflow-section gyro-input-section">
         <h4>输入</h4>
         <div v-if="preset !== 'steam'" class="gyro-trigger-fields">
@@ -1387,7 +1464,7 @@ async function detectMotionSources(): Promise<void> {
   </div>
 
   </Teleport>
-  <GyroSimulationWindow v-if="simulationOpen" :motion="simulationMotion" :connected="gyroConnected" :enabled="enabled" :admitted="preset !== 'steam' && simulationAdmitted" @settings-host="element=>simulationSettings=element" @close="closeSimulation" />
+  <GyroSimulationWindow v-if="simulationOpen" :motion="simulationMotion" :connected="gyroConnected" :enabled="gyroPowerState === 'on'" :admitted="virtualControllerReady && preset !== 'steam' && simulationAdmitted" @settings-host="element=>simulationSettings=element" @close="closeSimulation" />
   <GameProfileRemoveDialog v-if="removal" :game-name="removal.gameName" :busy="removalBusy" :error="removalError" @cancel="cancelProfileRemoval" @confirm="confirmProfileRemoval" />
   </IntegratedPage>
 </template>
@@ -1489,6 +1566,13 @@ async function detectMotionSources(): Promise<void> {
   background: var(--danger);
   color: #fff;
 }
+.gyro-power-btn.warning {
+  border-color: color-mix(in srgb, #e5b66e 60%, transparent);
+  background: color-mix(in srgb, #e5b66e 14%, var(--bg-input));
+  color: #e5b66e;
+}
+.gyro-power-btn.warning small { display:flex; align-items:center; gap:5px; opacity:1; }
+.gyro-power-btn.warning i { width:6px; height:6px; flex:0 0 auto; border-radius:50%; background:currentColor; }
 .gyro-power-btn.unknown {
   border-color: rgba(255, 255, 255, 0.08);
   background: var(--bg-input);
@@ -1590,11 +1674,12 @@ async function detectMotionSources(): Promise<void> {
 /* The heading status is read-only and does not add a gamepad navigation stop. */
 .gyro-page-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0;padding:3px 1px 2px}
 .gyro-page-heading h1{font-size:20px;line-height:1.3;margin:0;font-weight:650;flex:0 0 auto}
-.gyro-virtual-status{display:flex;align-items:center;gap:6px;flex:1 1 auto;min-width:0;font-size:13px;line-height:1.4;color:var(--text-dim);white-space:nowrap}
-.gyro-virtual-status>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.gyro-heading-status{display:flex;align-items:center;flex:1 1 auto;min-width:0;flex-wrap:wrap;gap:2px 12px}
+.gyro-virtual-status{display:inline-flex;align-items:center;gap:6px;font-size:13px;line-height:1.4;color:var(--text-dim);white-space:nowrap}
 .gyro-virtual-status i{width:6px;height:6px;border-radius:50%;flex:0 0 auto;background:currentColor}
-.gyro-virtual-status.on{color:var(--accent)}.gyro-virtual-status.warning{color:var(--danger)}
+.gyro-virtual-status.on{color:var(--accent)}.gyro-virtual-status.warning{color:#e5b66e}
 .gyro-page-heading .gyro-simulation-open{display:flex;align-items:center;justify-content:center;gap:6px;min-height:36px;padding:6px 12px;border:1px solid var(--accent-border);border-radius:8px;font:inherit;font-size:14px;color:var(--accent);background:var(--accent-surface);white-space:nowrap;cursor:pointer}
+.gyro-page-heading .gyro-simulation-open:disabled{color:var(--text-dim);border-color:var(--console-line);background:var(--bg-input);cursor:default}
 .gyro-overview-card>.field-stack{gap:12px}
 .gyro-integrated-page .gyro-power-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .gyro-integrated-page .gyro-power-row .gyro-power-btn{display:flex;align-items:center;justify-content:space-between;gap:6px;min-height:42px;padding:8px 10px;font-size:14px;line-height:1.35;flex:initial}

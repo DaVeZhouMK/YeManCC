@@ -866,7 +866,7 @@
         },
         {
           "source": "FanLab/real-host/Program.cs",
-          "sha256": "a338d9e6f94bda21b0b6a18673845f862c46818389a8408a3bbcfeb78a6bdf5a",
+          "sha256": "32ea389608a0ced467ec3ae4bdff6cf77950f8a2f8ad81502794a0a00657be9f",
           "guardedOriginalHarness": false
         },
         {
@@ -948,7 +948,7 @@
         },
         {
           "source": "FanLab/real-host/FanRemotePowerIntake.cs",
-          "sha256": "0d88139d4c72f4cbd5052bd0504d541b041a8b0e001159bc8f7ebf2f858d8e73"
+          "sha256": "4bcdbdf7733f240a812b488beabbe35199e1015984c555d578b3fe83f09bf10e"
         },
         {
           "source": "FanLab/real-host/FanRemotePowerScope.cs",
@@ -956,7 +956,7 @@
         },
         {
           "source": "FanLab/real-host/FanRemotePowerSettlement.cs",
-          "sha256": "72755d00204baa0e4096d3e06d67cf70338d6efb2f7c77a79fe0370d55b7a6e2"
+          "sha256": "7c010443816f632850bf3505740614cf333af79aef91cbd0586885ae30bfc401"
         },
         {
           "source": "FanLab/real-host/MiniAmdFanContractAdapter.cs",

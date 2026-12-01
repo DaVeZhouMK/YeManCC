@@ -2,6 +2,7 @@
 // [AI:USER:SETTINGS] 外观、诊断日志、更新各按对应控件作用；导出日志→生成日志包，不代表问题已诊断或功能已验收。
 // 更新进度/安装结果与设置保存分别呈现；修改本项保留其他模块用户配置，具体持久化读 bridge/settingsRepository.ts。
 import DiagnosticLogPauseClearButton from '@/components/DiagnosticLogPauseClearButton.vue';
+import { BUG_REPORTING_AVAILABLE } from '@/bug-report/availability';
 import SettingsSections from '@/components/SettingsSections.vue';
 import BatteryChargeSettings from '@/components/BatteryChargeSettings.vue';
 import CcdCard from '@/components/CcdCard.vue';
@@ -17,7 +18,8 @@ const settingsRoute=useRoute();
 import { tdpDiagnosticDeliveryFailures, tdpDiagnosticDeliveryEvidence } from '@/bridge/tdpStaticDiagnostics';
 import { frontendDiagnosticDeliveryFailures, frontendDiagnosticDeliveryEvidence } from '@/robust/frontendDiagnostics';
 import { getSharedPowerLifecycleDiagnostics } from '@/bridge/powerLifecycleState';
-import { ref, onMounted, onActivated, onDeactivated, onBeforeUnmount, computed, watch } from 'vue';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
+import { ref, onMounted, onActivated, onDeactivated, onBeforeUnmount, computed, watch, defineAsyncComponent } from 'vue';
 import Toggle from '@/components/Toggle.vue';
 import { radialTestingEnabled } from '@/radial/testingState';
 import { setRadialTestingPreference } from '@/radial/testing';
@@ -212,7 +214,15 @@ async function chooseBackground() {
     bgEnabled.value = Boolean(state.enabled);
     notifyBackgroundChanged(state);
   } catch (e) {
-    errMsg.value = '背景图片设置失败：' + (e as Error).message;
+    const message = (e as Error).message;
+    if (message === 'BACKGROUND_SETTINGS_BUSY_CONFIRM') {
+      await loadBackgroundState();
+      errMsg.value = '壁纸已保存，但设置忙，暂未确认是否生效。';
+    } else {
+      errMsg.value = /^BACKGROUND_SETTINGS_BUSY_(RESERVE|COMMIT)$/.test(message)
+        ? '设置正在忙，原壁纸未更改，请稍后重试。'
+        : '壁纸设置失败：' + message;
+    }
   } finally {
     bgBusy.value = false;
   }
@@ -376,6 +386,33 @@ const uaBusy = ref(false);
 const uaReading = ref(false);
 const settingsActive = ref(false);
 const settingsSection = ref('');
+
+watch(settingsActive, (active, _, onCleanup) => {
+  if (!active) return;
+  let observing = true;
+  let scope = sharedPowerOperationKey(getSharedPowerLifecycle());
+  let cancelConfirmation: (() => void) | undefined;
+  const stop = onSharedPowerLifecycle(state => {
+    const next = sharedPowerOperationKey(state);
+    if (next === scope) return;
+    scope = next;
+    cancelConfirmation?.();
+    cancelConfirmation = undefined;
+    if (next === undefined) return;
+    const current = () => observing && settingsActive.value && next === scope &&
+      next === sharedPowerOperationKey(getSharedPowerLifecycle());
+    // Let the manager's subscriber retire the previous read before taking its slot.
+    queueMicrotask(async () => {
+      if (!current() || await ensureUpdateManager() || !current()) return;
+      cancelConfirmation = requestSharedPowerLifecycleReadyConfirmation(confirmed => {
+        cancelConfirmation = undefined;
+        if (sharedPowerOperationKey(confirmed) !== next) return;
+        queueMicrotask(() => { if (current()) void ensureUpdateManager(); });
+      });
+    });
+  }, { observeSuspendSerial: true, observeNotificationSequence: true });
+  onCleanup(() => { observing = false; cancelConfirmation?.(); stop(); });
+});
 
 // This native status read walks the process inventory. Only the Updates panel uses it.
 watch(() => settingsActive.value && settingsSection.value === 'updates', async (visible, _, onCleanup) => {
@@ -931,6 +968,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('dynamic-background:progress', onDynamicProgress);
   window.removeEventListener('ui-settings:changed',syncAppearanceSettings);
 });
+const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => import('@/components/BugReportSettings.vue')) : null;
 </script>
 
 <template>
@@ -994,6 +1032,7 @@ onBeforeUnmount(() => {
       </div>
       <p v-if="detailLogStatus" class="muted body fan-log-status" role="status">{{ detailLogStatus }}</p>
     </section>
+  <component :is="bugReportSettings" v-if="bugReportSettings" />
   <section class="card fxsound-repair-card" aria-label="FxSound 修复">
     <h3 class="card-title">音频修复</h3>
     <Toggle :model-value="fxSoundAutoRepair" label="FxSound 自动修复" color="accent" :disabled="fxSoundRepairBusy" data-fxsound-repair-toggle @update:model-value="onFxSoundRepairChange" />

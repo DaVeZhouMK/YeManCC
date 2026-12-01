@@ -3,6 +3,7 @@
 #include <mutex>
 #include <shellapi.h>
 #ifdef YMCC_TEST_ROOT_EXIT_INTENT
+#include <cstdint>
 #include <exception>
 #include <thread>
 #include <unordered_map>
@@ -25,6 +26,10 @@ static NOTIFYICONDATAW g_nid{};
 static std::map<int,int*> g_watchers;
 static unsigned inputFences=0,ccdStops=0,poolStops=0,rootDestroyDeliveries=0,ownedRoots=0,unexpectedTrayCalls=0;
 static BOOL rejectTrayCall(DWORD,PNOTIFYICONDATAW){++unexpectedTrayCalls;return FALSE;}
+static unsigned temporaryNoticeClearCalls=0;
+static HWND temporaryNoticeClearOwner{};
+// Observe the adjacent owner boundary without invoking the actual Shell tray.
+static void clearTemporaryNotification(HWND hwnd) noexcept{++temporaryNoticeClearCalls;temporaryNoticeClearOwner=hwnd;}
 struct InertOwner {
  void retire(){} void shutdown(){} void requestExitFence(){} void stop(){} void requestStop(){}
  void listen(std::nullptr_t){} void observe(std::nullptr_t){}
@@ -132,6 +137,10 @@ enum class TestFamily { Generic };
 static struct { TestFamily family{TestFamily::Generic}; } g_machineIdentity;
 static const char* ymccFamilyName(TestFamily){return "generic";}
 static bool unexpectedAsyncDispatch{};
+static struct {
+ bool start(std::uint64_t,ULONGLONG){throw std::runtime_error("Unexpected Steam library start in app.exit");}
+ bool finish(std::uint64_t,const Json&){throw std::runtime_error("Unexpected Steam library finish in app.exit");}
+} g_customLibraryMutation;
 struct IpcReply {Json body;int childId;DWORD threadId;bool rootAlive;bool exitRequested;};
 static std::vector<IpcReply> ipcReplies;
 #ifdef YMCC_TEST_REAL_ROOT_EXIT

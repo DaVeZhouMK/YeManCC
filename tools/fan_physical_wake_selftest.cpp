@@ -18,6 +18,7 @@ void check(const char* name,bool ok){++checks;if(!ok)++failures;std::cout<<(ok?"
 #include <initializer_list>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -116,6 +117,7 @@ static struct {
  S4SleepBoundary boundary;
  S4SleepBoundary latestSleepBoundary() const {return boundary;}
  ULONGLONG observedSleepBoundarySequence() const {return boundary.sequence;}
+ ULONGLONG observedSequence() const {return sharedNotificationSequence;}
  bool pendingSuspend() const {return sharedPowerPending;}
  bool signalOwnerWake() const {++publicWakeSignals;return true;}
 } g_sleepPowerDispatch;
@@ -215,6 +217,16 @@ static void ipc_emit(const char* event,const json& detail){
  if(failSuspendNotification&&::std::strcmp(event,"fan.suspending")==0)throw ::std::runtime_error("fixture-suspend-notification-failed");
  events.emplace_back(event);eventDetails.push_back(detail);
 }
+struct UiCostIpcScope{explicit UiCostIpcScope(const char*){}};
+struct FixtureFanWebView{bool view=true;};
+[[maybe_unused]] static bool g_view=true;
+[[maybe_unused]] static const ::std::vector<::std::pair<int,FixtureFanWebView*>> g_children;
+[[maybe_unused]] static bool ipc_view_for_child(int child){return child==0&&g_view;}
+[[maybe_unused]] static bool ipc_post_json(int child,const json& message,const ::std::string&,::std::optional<::std::wstring>*){
+ if(child!=0)throw ::std::logic_error("no child WebView in the Fan owner fixture");
+ ipc_emit(message.at("event").get_ref<const ::std::string&>().c_str(),message.at("data"));
+ return true;
+}
 static void appendFanLifecycleLog(const char* event,const json&){
  if(failWakeLog&&::std::strcmp(event,failWakeLog)==0){++failedWakeLogs;throw ::std::bad_alloc{};}
  if(::std::strcmp(event,"fan-physical-wake-ready")==0)++readyLogs;
@@ -261,6 +273,10 @@ using ::std::atomic;
 using ::std::strcmp;
 using ::std::move;
 using ::std::string;
+using ::std::wstring;
+using ::std::optional;
+using ::std::nullopt;
+using ::std::vector;
 using ::std::to_string;
 using ::std::unique_ptr;
 using ::std::mutex;

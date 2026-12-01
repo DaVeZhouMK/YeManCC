@@ -12,7 +12,7 @@ const performanceModels=evaluate(fs.readFileSync('src/bridge/performanceControls
 const settingsModel=directed?null:evaluate(req('esbuild').buildSync({entryPoints:['src/bridge/settingsRepository.ts'],bundle:true,write:false,platform:'node',format:'cjs',external:['vue']}).outputFiles[0].text);
 let prefs={rtss:{future:'KEEP'},tdp:{fpsLimit:75,tdpMax:27,future:'TDP'},performanceSchedule:{}},generation=1,mode='ac',game=null,initialized=true,phase='ready',actual=75,failWrite=false,failReload=false,reliablePower=true,deviceTemplate='portable',readHook=null,storeHook=null;
 let custom={entries:{},rtss:{}},schedule={configured:true,enabled:true,active:{ac:'balanced',dc:'balanced'},profiles:{ac:{balanced:{cpuPreset:'turbo',tdpMax:25,fpsTarget:30}},dc:{balanced:{cpuPreset:'balanced',tdpMax:12,fpsTarget:120}}}};
-let targetAdmission=true,powerReadHook=null,writePreparationHook=null;
+let targetAdmission=true,powerReadHook=null,writePreparationHook=null,reloadReceiptHook=null,templateReads=0;
 const readinessListeners=new Set(),appliedListeners=new Set();
 const detectionPort={isGameStatusCurrent:()=>targetAdmission,isCurrentGameTarget:captured=>targetAdmission && captured===game,
  subscribeGameTargetReadiness:cb=>{readinessListeners.add(cb);return()=>readinessListeners.delete(cb);}};
@@ -22,13 +22,14 @@ const repository={getSettingsGeneration:()=>generation,assertSettingsGeneration:
 repository.updateSettings=async mutate=>{const next=structuredClone(prefs);await mutate(next);prefs=next;trace.writes.push({key:'rtss',patch:structuredClone(next.rtss)});};
 const target={getPolicyGame:()=>game,isPolicyGameInitialized:()=>initialized,gamePolicyKey:g=>g?g.path.split(/[\/]/).at(-1).toLowerCase():'',subscribePolicyGameStatus(cb){gameListeners.add(cb);cb(game);return()=>gameListeners.delete(cb)}};
 const float={isContinuousFloat:()=>false,getFloatInfo:()=>({...optimizer}),setFloatRtssLinked:()=>{},async setFloatTarget(fps){optimizer.target=fps;trace.targets.push(fps)}};
-const yeman={async detectPerformanceTemplate(){return deviceTemplate},async detectPowerModeReliable(){trace.powerReads++;if(powerReadHook)await powerReadHook(trace.powerReads);return reliablePower?mode:null},async detectPowerMode(){trace.powerReads++;return mode},async readRtssLimit(){trace.rtssReads++;if(readHook){const hook=readHook;readHook=null;await hook()}return actual},async setRtssLimit(fps,current,retired){if(writePreparationHook){const hook=writePreparationHook;writePreparationHook=null;const read=hook();await (retired?Promise.race([read,retired]):read);}if(current&&!current())return;if(failWrite)throw Error('simulated-RTSS-write-failure');actual=fps;trace.rtss.push(fps);if(failReload)throw Error('simulated-live-reload-failure')}};
+const yeman={async detectPerformanceTemplate(){templateReads++;return deviceTemplate},async detectPowerModeReliable(){trace.powerReads++;if(powerReadHook)await powerReadHook(trace.powerReads);return reliablePower?mode:null},async detectPowerMode(){trace.powerReads++;return mode},async readRtssLimit(){trace.rtssReads++;if(readHook){const hook=readHook;readHook=null;await hook()}return actual},async setRtssLimit(fps,current,retired){if(writePreparationHook){const hook=writePreparationHook;writePreparationHook=null;const read=hook();await (retired?Promise.race([read,retired]):read);}if(current&&!current())return false;if(failWrite)throw Error('simulated-RTSS-write-failure');actual=fps;trace.rtss.push(fps);if(failReload)throw Error('simulated-live-reload-failure');if(reloadReceiptHook){const hook=reloadReceiptHook;reloadReceiptHook=null;await hook()}return true}};
 let powerFact=null,residentNow=100000;
-const powerSnapshot=()=>({phase,hardwareWritesAllowed:phase==='ready',generation:1,...powerFact});
-const api={powerLifecycle:{async get(){trace.phaseReads++;return powerSnapshot()}}};
+const powerSnapshot=()=>({phase,hardwareWritesAllowed:phase==='ready',generation:1,suspendSerial:0,observedNotificationSequence:0,...powerFact});
+let lifecycleReadHook=null;
+const api={powerLifecycle:{async get(_timeout,signal){trace.phaseReads++;return lifecycleReadHook?lifecycleReadHook(signal):powerSnapshot()}}};
 const powerEvents=new Map();
 const powerTimers=new Map();
-const powerModule=evaluate(fs.readFileSync('src/bridge/powerLifecycleState.ts','utf8'),{'./ipc':{}},{queueMicrotask,setTimeout,clearTimeout});
+const powerModule=evaluate(fs.readFileSync('src/bridge/powerLifecycleState.ts','utf8'),{'./ipc':{}},{queueMicrotask,setTimeout,clearTimeout,AbortController});
 const sharedPower=powerModule.createSharedPowerLifecycleSource({read:async()=>powerSnapshot(),listen(name,callback){powerEvents.set(name,callback);return()=>powerEvents.delete(name);},
  ...(sharedPowerOnly?{clock:{setTimeout(fn,delay){const key={};powerTimers.set(key,{fn,delay});return key;},clearTimeout:key=>powerTimers.delete(key)}}:{})});
 const perf={isPerformanceScheduleBusy:()=>false,async loadGameCustomConfig(){return structuredClone(custom)},async loadPerformanceSchedule(){return structuredClone(schedule)},resolveGameCustomProfiles:entry=>({ac:entry.acMode?schedule.profiles.ac[entry.acMode]:entry.ac,dc:entry.dcMode?schedule.profiles.dc[entry.dcMode]:entry.dc}),onGameCustomConfigChanged(cb){customListeners.add(cb);return()=>customListeners.delete(cb)},onPerformanceScheduleChanged(cb){scheduleListeners.add(cb);return()=>scheduleListeners.delete(cb)},async restorePerformanceScheduleIfConfigured(_side,options){trace.performance.push(game?.pid||null);return options?.withReceipt?{ownership:'auto',scope:game?'dedicated':'global',applied:true}:'auto'},reconcilePerformanceScheduleTdp:async()=>true};
@@ -36,12 +37,13 @@ if(!directed){
  const {continuousControlsFromSchedule,continuousControlsForEntry}=createPerformanceMemoryFixture().schedule;
  Object.assign(perf,{continuousControlsFromSchedule,continuousControlsForEntry});
 }
-const limits=evaluate(fs.readFileSync('src/bridge/frameRateLimits.ts','utf8'),{'./gamedetect':detectionPort,'./settingsRepository':repository,'./yeman':yeman,'./gamePolicyTarget':target,'./frameRateModel':model,'./performanceSchedule':perf,'./autofloat':float,'./api':api,'./powerSource':{powerSourceMode:source},'./powerLifecycleState':{...sharedPower,isSharedPowerLifecycleAdmitted:powerModule.isSharedPowerLifecycleAdmitted}});
+const loadLimits=backend=>evaluate(fs.readFileSync('src/bridge/frameRateLimits.ts','utf8'),{'./gamedetect':detectionPort,'./settingsRepository':repository,'./yeman':yeman,'./gamePolicyTarget':target,'./frameRateModel':model,'./performanceSchedule':perf,'./autofloat':backend,'./api':api,'./powerSource':{powerSourceMode:source},'./powerLifecycleState':{...sharedPower,isSharedPowerLifecycleAdmitted:powerModule.isSharedPowerLifecycleAdmitted}},{AbortController});
+const limits=loadLimits(float);
 perf.onContinuousPerformanceApplied=cb=>{appliedListeners.add(cb);return()=>appliedListeners.delete(cb);};
 const runtime=directed?null:evaluate(fs.readFileSync('src/bridge/gamePolicyRuntime.ts','utf8'),{'./performanceControls':performanceModels,'./gamedetect':detectionPort,'./powerSource':{powerSourceMode:source,powerSourceBatteryPresent:vue.ref(true)},'./yeman':yeman,'./frameRateLimits':limits,'./autofloat':float,'./gamePolicyTarget':target,'./performanceSchedule':perf,'@/scheduler':{registerScheduledTask(name,ms,run){tasks.set(name,{ms,run});return()=>tasks.delete(name)}},'./api':api,'./quickActionLock':{isQuickActionBusy:()=>false},'./gameCorePolicy':{detectGameCorePolicy:async()=>({heterogeneous:false,smtAvailable:false}),applyGameCorePolicy:async()=>({ok:true,applied:true}),clearGameCorePolicy:async()=>{trace.cores.push('clear');return true}},
  './powerLifecycleState':{...sharedPower,isSharedPowerLifecycleAdmitted:powerModule.isSharedPowerLifecycleAdmitted},
  './powerResume':evaluate(fs.readFileSync('src/bridge/powerResume.ts','utf8')),
- './monitorData':{subscribeMonitorSnapshot:()=>()=>{}},
+ './monitorData':{subscribeMonitorControlSnapshot:()=>()=>{}},
  './monitorSnapshotSignals':evaluate(fs.readFileSync('src/bridge/monitorSnapshotSignals.ts','utf8'),{'./monitorFrameTime':evaluate(fs.readFileSync('src/bridge/monitorFrameTime.ts','utf8')),'./monitorCoreTiles':evaluate(fs.readFileSync('src/bridge/monitorCoreTiles.ts','utf8'))}),
 },{AbortController,Date:class extends Date{static now(){return residentNow;}}});
 async function flush(){for(let i=0;i<120;i++){await Promise.resolve();await vue.nextTick();}}
@@ -57,12 +59,44 @@ function record(ac,dc){return model.dedicatedFrameRateRecord(rates(ac,dc))}
 if(sharedPowerOnly){
  const results=[];
  const publish=patch=>{powerFact={...powerFact,...patch};powerEvents.get('power.lifecycleChanged')?.(powerSnapshot());};
- for(const kind of ['suspend-during-rtss-read','same-generation-sequence-at-final-power-read','queued-before-suspend','held-old-rtss-read','same-scope-publication','pending-ready-refused','merged-suspend-held-power-read','merged-suspend-held-settings-read','merged-suspend-held-write-preparation','native-readback-ready-first','native-readback-suspend-first']){
+ {
+  const kind='held-lifecycle-ipc-retires-on-merged-suspend';
+  powerFact={phase:'ready',known:true,generation:79,hardwareWritesAllowed:true,inputReady:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:6,suspendSerial:11};
+  game=null;prefs={rtss:{frameRates:rates(30,30)}};mode='ac';source.value='ac';initialized=true;actual=80;
+  optimizer={enabled:true,target:75};resetTrace();
+  const off=sharedPower.onSharedPowerLifecycle(()=>{});await flush();
+  let release,aborted=false,old;
+  const prior=powerSnapshot();
+  lifecycleReadHook=signal=>{
+   lifecycleReadHook=null;
+   return new Promise((resolve,reject)=>{
+    release=()=>resolve(prior);
+    signal?.addEventListener('abort',()=>{aborted=true;reject(Error('IPC request retired'));},{once:true});
+   });
+  };
+  try{
+   old=limits.applyIndependentFrameRates();await flush();assert(release,'original lifecycle read must be in flight');
+   publish({publicationRevision:2,observedNotificationSequence:7,suspendSerial:12});
+   assert.equal(await old,false);
+   assert.equal(await limits.applyIndependentFrameRates(),true);
+   assert.deepEqual(trace.rtss,[30]);assert.deepEqual(trace.targets,[30]);
+   assert.equal(aborted,true,'the superseded lifecycle IPC must retire before the original reply');
+   release();await flush();assert.deepEqual(trace.rtss,[30]);
+   results.push({kind,status:'PASS'});
+  }catch(error){results.push({kind,status:'FAIL',error:{message:error.message,stack:error.stack}});}
+  finally{release?.();await old;lifecycleReadHook=null;off();powerFact=null;assert.equal(powerTimers.size,0);}
+ }
+ for(const kind of ['suspend-during-rtss-read','same-generation-sequence-at-final-power-read','queued-before-suspend','held-old-rtss-read','same-scope-readmission','same-scope-publication','pending-ready-refused','merged-suspend-held-power-read','merged-suspend-held-settings-read','merged-suspend-held-write-preparation','native-readback-ready-first','native-readback-suspend-first']){
   const merged=kind.startsWith('merged-suspend-');
   powerFact={phase:'ready',known:true,generation:80,hardwareWritesAllowed:true,inputReady:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:7,suspendSerial:12};
   game=null;prefs={rtss:{frameRates:rates(30,30)}};mode='ac';source.value='ac';initialized=true;actual=kind==='same-generation-sequence-at-final-power-read'?30:80;
+  const templateCase=kind==='merged-suspend-held-settings-read';
+  if(templateCase)prefs.rtss.templateDefaults=true;
+  const expectedFps=templateCase?120:30,templatesBefore=templateReads;
   optimizer={enabled:true,target:75};resetTrace();trace.powerReads=0;
-  const releaseObserver=sharedPower.onSharedPowerLifecycle(()=>{});await flush();
+  const releaseObserver=sharedPower.onSharedPowerLifecycle(state=>{
+   if(kind==='same-scope-readmission'&&state.notificationPending)publish({notificationPending:false,publicationRevision:3});
+  });await flush();
   let release,enter,task,queued,successor,observed;
   const reached=new Promise(resolve=>{enter=resolve}),held=new Promise(resolve=>{release=resolve});
   try{
@@ -108,19 +142,22 @@ if(sharedPowerOnly){
      publish({phase:'ready',generation:81,hardwareWritesAllowed:true,publicationRevision:3,observedNotificationSequence:9});
      powerEvents.get('power.suspending')?.({phase:'suspending',generation:80});
     }else if(kind==='same-generation-sequence-at-final-power-read')publish({publicationRevision:2,observedNotificationSequence:8});
+     else if(kind==='same-scope-readmission')publish({notificationPending:true,publicationRevision:2});
      else if(merged)publish({suspendSerial:13});
     else publish({publicationRevision:2});
    }
-    if(kind==='held-old-rtss-read'||merged){
+    if(kind==='held-old-rtss-read'||kind==='same-scope-readmission'||merged){
     successor=limits.applyIndependentFrameRates();
     let timeout;
     try{
       const [oldApplied,newApplied]=await Promise.race([Promise.all([task,successor]),new Promise((_,reject)=>{timeout=setTimeout(()=>reject(Error('new Ready remained queued behind the revoked read: '+kind)),1200);})]);
      assert.equal(oldApplied,false);assert.equal(newApplied,true);
-     assert.deepEqual(trace.rtss,[30]);assert.deepEqual(trace.targets,[30]);
+     assert.deepEqual(trace.rtss,[expectedFps]);assert.deepEqual(trace.targets,[expectedFps]);
      assert.equal(sharedPower.getSharedPowerLifecycleDiagnostics().subscriberCount,1,'revoked reader retained its subscription');
+     if(templateCase)assert.equal(templateReads,templatesBefore+1,'current Ready must perform the template read');
      release();await flush();
-     assert.deepEqual(trace.rtss,[30]);assert.deepEqual(trace.targets,[30]);
+     if(templateCase)assert.equal(templateReads,templatesBefore+1,'retired settings response must not start a template read');
+     assert.deepEqual(trace.rtss,[expectedFps]);assert.deepEqual(trace.targets,[expectedFps]);
      results.push({kind,status:'PASS',observed:{oldApplied,newApplied,rtss:[...trace.rtss],targets:[...trace.targets]}});
      continue;
     }finally{clearTimeout(timeout);}
@@ -144,7 +181,105 @@ if(sharedPowerOnly){
   }catch(error){results.push({kind,status:'FAIL',observed,error:{message:error.message,stack:error.stack}});}
    finally{release();await Promise.allSettled([task,queued,successor]);readHook=powerReadHook=storeHook=writePreparationHook=null;releaseObserver();powerFact=null;assert.equal(powerTimers.size,0,'scope teardown releases the shared readback clock');}
  }
- const result={option:'--shared-power-only',passed:results.filter(x=>x.status==='PASS').length,failed:results.filter(x=>x.status==='FAIL').length,cases:results,sourceBindings:['src/bridge/frameRateLimits.ts','src/bridge/powerLifecycleState.ts','tools/independent_frame_rates_selftest.mjs'].map(file=>({file,sha256:createHash('sha256').update(fs.readFileSync(file)).digest('hex')}))};
+ for(const confirmed of [true,false]){
+  const kind=confirmed?'confirmed-reload-receipt-crosses-suspend':'failed-reload-receipt-crosses-suspend';
+  powerFact={phase:'ready',known:true,generation:80,hardwareWritesAllowed:true,inputReady:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:7,suspendSerial:12};
+  game=null;prefs={rtss:{frameRates:rates(30,30)}};mode='ac';source.value='ac';actual=80;optimizer={enabled:true,target:75};resetTrace();
+  const off=sharedPower.onSharedPowerLifecycle(()=>{});await flush();
+  let enter,release,old,next;const reached=new Promise(resolve=>{enter=resolve}),held=new Promise(resolve=>{release=resolve});
+  try{
+   reloadReceiptHook=async()=>{enter();await held;if(!confirmed)throw Error('reload did not complete');};
+   old=limits.applyIndependentFrameRates().then(value=>({value}),error=>({error}));
+   await Promise.race([reached,old.then(()=>{throw Error('RTSS did not reach the reload receipt');})]);
+   publish({suspendSerial:13,observedNotificationSequence:8,publicationRevision:2});
+   next=limits.applyIndependentFrameRates();await flush();
+   assert.deepEqual(trace.rtss,[30],'the new scope waits for the submitted action to settle');
+   assert.deepEqual(trace.targets,[]);
+   release();const oldResult=await old;
+   if(confirmed)assert.equal(oldResult.value,false,'the old scope cannot report current success');
+   else assert.match(oldResult.error?.message??'',/reload did not complete/);
+   assert.equal(await next,true);
+   assert.deepEqual(trace.rtss,confirmed?[30]:[30,30],'only an unconfirmed reload should be repeated');
+   assert.deepEqual(trace.targets,[30],'only the current scope applies the optimizer target');
+   results.push({kind,status:'PASS'});
+  }catch(error){results.push({kind,status:'FAIL',error:{message:error.message,stack:error.stack}});}
+  finally{release();await Promise.allSettled([old,next]);off();powerFact=null;reloadReceiptHook=null;assert.equal(powerTimers.size,0);}
+ }
+ for(const kind of ['legacy-profile-read-after-suspend','legacy-profile-read-after-coalesced-ready','unsupported-profile-global-fallback']){
+  const fallback=kind==='unsupported-profile-global-fallback';
+  let enter,release,task,successor,first=true;
+  const reached=new Promise(resolve=>{enter=resolve}),held=new Promise(resolve=>{release=resolve});
+  const legacy={version:1,entries:{'game.exe':{displayName:'Game',enabled:true}},rtss:{'game.exe':record(45,35)}};
+  const owner=createPerformanceMemoryFixture({gameActive:true,ports:{...(fallback?{initialCustom:{...legacy,version:2}}:{customDocuments:[]}),initialSettings:{gameCustom:legacy},
+   async beforeSettingsRead(key){if(key==='gameCustom'&&first){first=false;enter();await held;}}
+  }});
+  const originalLoad=perf.loadGameCustomConfig;
+  perf.loadGameCustomConfig=owner.schedule.loadGameCustomConfig;
+  powerFact={phase:'ready',known:true,generation:80,hardwareWritesAllowed:true,inputReady:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:7,suspendSerial:12};
+  game=owner.game;prefs={rtss:{frameRates:rates(30,30)}};actual=80;optimizer={enabled:true,target:75};resetTrace();
+  const stop=sharedPower.onSharedPowerLifecycle(()=>{});
+  try{
+   await flush();task=limits.applyIndependentFrameRates();
+   if(fallback){
+    assert.equal(await task,true);assert.deepEqual(trace.rtss,[30]);assert.deepEqual(trace.targets,[30]);
+    assert.equal(owner.schedule.getGameCustomRecoveryState().reason,'unsupported');assert.deepEqual(owner.effects,[]);
+    results.push({kind,status:'PASS',observed:{storageWrites:owner.effects.length,rtss:[...trace.rtss]}});
+    continue;
+   }
+   await Promise.race([reached,task.then(()=>{throw Error('RTSS did not reach the real legacy read');})]);
+   if(kind==='legacy-profile-read-after-suspend')publish({phase:'suspended',hardwareWritesAllowed:false,publicationRevision:2,observedNotificationSequence:8,suspendSerial:13});
+   publish({phase:'ready',hardwareWritesAllowed:true,publicationRevision:3,observedNotificationSequence:9,suspendSerial:13});
+   assert.equal(await task,false);assert.deepEqual(trace.rtss,[]);
+   release();
+   // Joining the real repository queue guarantees the retired read has settled.
+   await owner.schedule.loadGameCustomConfig('read-only');
+   assert.deepEqual(owner.effects,[],'retired RTSS read migrated legacy settings');
+   successor=limits.applyIndependentFrameRates();assert.equal(await successor,true);
+   assert.deepEqual(trace.rtss,[45]);assert.deepEqual(trace.targets,[45]);
+   assert.deepEqual(owner.effects,[],'current RTSS applies the legacy cap without migrating its source');
+   assert.equal(JSON.stringify(owner.settings.gameCustom),JSON.stringify(legacy));
+   assert.equal(sharedPower.getSharedPowerLifecycleDiagnostics().subscriberCount,1);
+   results.push({kind,status:'PASS',observed:{storageWrites:owner.effects.length,rtss:[...trace.rtss],targets:[...trace.targets]}});
+  }catch(error){results.push({kind,status:'FAIL',observed:{storageEffects:owner.effects,rtss:trace.rtss},error:{message:error.message,stack:error.stack}});}
+  finally{release();await Promise.allSettled([task,successor]);perf.loadGameCustomConfig=originalLoad;stop();powerFact=null;assert.equal(powerTimers.size,0);}
+ }
+ {
+  const kind='ready-while-float-owner-drains',intervals=new Set();let interval,release,enter,closing;
+  const held=new Promise(resolve=>{release=resolve}),reached=new Promise(resolve=>{enter=resolve});
+  const realFloat=evaluate(fs.readFileSync('src/bridge/autofloat.ts','utf8'),{
+   './gamePolicyTarget':target,'./performanceControls':performanceModels,
+   './monitorControlFramerate':evaluate(fs.readFileSync('src/bridge/monitorControlFramerate.ts','utf8')),
+   './monitorSnapshotSignals':{},'./ipc':{invoke:async()=>({ok:false})},'./settingsRepository':repository,
+   './monitorData':{acquireMonitorDemand:()=>()=>{},subscribeMonitorControlSnapshot:()=>()=>{},monitorDemandConfirmed:()=>({fps:true}),monitorSnapshotEpoch:()=>1,
+    readMonitorSnapshot:()=>{enter();return held;}},
+   './yeman':{...yeman,PW:{YEMAN:'policy'},getActiveScheme:async()=>'',readPowerParams:async()=>null,
+    applyFloatPowerParams:async()=>true,getTdpHardwareMinimum:()=>2,getTdpHardwareMaximum:()=>45,
+    getTdpExecutionCapability:async()=>({ready:false}),ensureTdpDaemon:async()=>false}
+  },{performance,window:{setTimeout:()=>0,clearTimeout(){}},setInterval(fn){interval=fn;intervals.add(1);return 1;},clearInterval(id){intervals.delete(id);}});
+  const service=loadLimits(realFloat),bank={...performanceModels.defaultContinuousBank('ac'),tdp:15};
+  powerFact={phase:'ready',known:true,generation:80,hardwareWritesAllowed:true,inputReady:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:7,suspendSerial:12};
+  game=null;mode='ac';source.value='ac';prefs={rtss:{frameRates:rates(45,35)},tdp:{float:{target:75}}};actual=30;resetTrace();
+  const stop=sharedPower.onSharedPowerLifecycle(()=>{});
+  try{
+   await flush();realFloat.setFloatRtssLinked(false);
+   await realFloat.enableContinuousFloat(bank,'ac',75,async()=>true,async()=>{});assert.equal(intervals.size,1);
+   interval();await reached;
+   publish({phase:'suspended',hardwareWritesAllowed:false,publicationRevision:2,observedNotificationSequence:8,suspendSerial:13});
+   closing=realFloat.disableFloat();
+   assert(realFloat.getFloatInfo().enabled&&!realFloat.isContinuousFloat(),'old monitor read must hold the close after owner retirement');
+   publish({phase:'ready',hardwareWritesAllowed:true,publicationRevision:3,observedNotificationSequence:9,suspendSerial:13});
+   assert.equal(await service.applyIndependentFrameRates(),true);assert.deepEqual(trace.rtss,[45]);
+   assert.deepEqual(trace.writes,[],'Ready rewrote the float preference while the prior owner was draining');
+   assert.equal(realFloat.getFloatInfo().target,75);
+   release(null);await closing;assert.equal(intervals.size,0);
+   await realFloat.enableContinuousFloat(bank,'ac',75,async()=>true,async()=>{});
+   assert.equal(await service.applyIndependentFrameRates(),true);assert.equal(realFloat.getFloatInfo().target,45);
+   assert.deepEqual(trace.writes,[]);assert.deepEqual(trace.rtss,[45]);
+   results.push({kind,status:'PASS',observed:{preferenceWrites:trace.writes.length,rtss:trace.rtss,newTarget:realFloat.getFloatInfo().target}});
+  }catch(error){results.push({kind,status:'FAIL',observed:{writes:trace.writes,rtss:trace.rtss},error:{message:error.message,stack:error.stack}});}
+  finally{release(null);await closing;await realFloat.disableFloat();stop();powerFact=null;assert.equal(intervals.size,0);assert.equal(powerTimers.size,0);}
+ }
+ const result={option:'--shared-power-only',passed:results.filter(x=>x.status==='PASS').length,failed:results.filter(x=>x.status==='FAIL').length,cases:results,sourceBindings:['src/bridge/frameRateLimits.ts','src/bridge/autofloat.ts','src/bridge/performanceSchedule.ts','src/bridge/powerLifecycleState.ts','tools/fixtures/performance_memory_fixture.mjs','tools/independent_frame_rates_selftest.mjs'].map(file=>({file,sha256:createHash('sha256').update(fs.readFileSync(file)).digest('hex')}))};
  fs.writeFileSync(path.join(out,'service-results.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});console.log(JSON.stringify({option:result.option,passed:result.passed,failed:result.failed}));
  if(result.failed)process.exitCode=1;
 }else if(postPowerAwaitOnly){

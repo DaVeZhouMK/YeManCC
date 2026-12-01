@@ -4,6 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { readControllerTailFallback } = require('./steam_controller_tail_fallback.cjs');
 const LOGS = ['native-lifecycle.log', 'native-detail.log', 'focus-trace.log', 'virtual-gamepad.log'];
 const sha256 = b => crypto.createHash('sha256').update(b).digest('hex');
 function manifest(text) {
@@ -122,7 +123,9 @@ function analyze(directory, currentSource) {
     ] };
   for (const name of ['steam-controller.log', 'steam-controller-ui.log']) {
     const file = path.join(directory, name);
-    result[name] = fs.existsSync(file) ? { file, ...steamSplit(fs.readFileSync(file, 'utf8'), w) } : { missing: true };
+    const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') :
+      name === 'steam-controller.log' ? readControllerTailFallback(directory)?.toString('utf8') : undefined;
+    result[name] = text === undefined ? { missing: true } : { file, ...steamSplit(text, w) };
   }
   const inputFile = path.join(directory, 'input-capture.jsonl');
   if (fs.existsSync(inputFile)) {

@@ -85,7 +85,10 @@ type DeckyRepairNotice = { text: string; revision: number; connectionRevision: n
 const deckyRepairMessage = ref<DeckyRepairNotice | null>(null);
 function isCurrentDeckyRepairNotice(notice: DeckyRepairNotice): boolean {
   const state=deckyState.value,steam=steamUiState.value;
-  return !!state&&deckySidebarCanRepair(state)&&!state.mirrorConnected&&state.powerReady!==false&&
+  // A retained YMCC mirror can be usable while Decky's official backend is down.
+  const officialOutage=state?.phase==='frontend-attached'&&state.recovery?.phase==='manual-required'&&
+    state.recovery.reason==='official-backend-unavailable';
+  return !!state&&deckySidebarCanRepair(state)&&(!state.mirrorConnected||officialOutage)&&state.powerReady!==false&&
     state.revision===notice.revision&&(state.connectionRevision??0)===notice.connectionRevision&&
     !!steam?.known&&steam.running&&steam.mode==='bigpicture'&&steam.pid===notice.pid&&steam.birth===notice.birth;
 }
@@ -144,7 +147,7 @@ const steamPendingTarget = ref<'running' | 'desktop' | 'bigpicture' | null>(null
 type SteamObservationKind = 'published' | 'passive';
 let steamReadEpoch = 0, steamObservationEpoch = 0, steamStateReadBusy = false;
 let steamObservationCancellation: AbortController | null = null;
-let steamObservationScopePending = false;
+let steamObservationBlocked = false;
 let steamStateRefreshQueued: SteamObservationKind | null = null;
 let stopSteamUiState: (() => void) | null = null;
 let steamEventTimer: ReturnType<typeof setTimeout> | null = null;
@@ -186,7 +189,7 @@ function showNotice(message: string) {
 }
 
 function steamReadVisible() {
-  if (steamObservationScopePending) return false;
+  if (steamObservationBlocked) return false;
   // Process/status reads are independent of fan/input recovery readiness.
   if (typeof getUiVisibilityState !== 'function') return isUiVisible();
   const state = getUiVisibilityState();
@@ -220,7 +223,7 @@ function resumeQueuedSteamObservation(): void {
   if (steamStateRefreshQueued) queueSteamStateRefresh(steamStateRefreshQueued);
 }
 async function refreshSteamState(options?: { automatic: true; publishedOnly?: true }): Promise<SteamUiState | null> {
-  if (steamObservationScopePending) return null;
+  if (steamObservationBlocked) return null;
   const automatic = options?.automatic === true;
   const kind = options?.publishedOnly ? 'published' : 'passive';
   if (!automatic) {
@@ -745,30 +748,34 @@ onMounted(() => {
   steamActive = true;
   if (!stopSteamUiState) stopSteamUiState = steamUi.subscribe(onSteamStateChanged, { publishedMediaState: true });
   let sawPower = false, wakeGeneration = 0, wakeSuspendSerial = 0, wakeStage = 0;
-  let wakeNotificationSequence: number | undefined;
+  let wakeNotificationSequence: number | undefined, wakeAdmissionRevision = 0;
   stopSteamPowerObservation = onSharedPowerLifecycle(power => {
     const first = !sawPower;
     sawPower = true;
     if (power.generation <= 0 || power.generation < wakeGeneration) return;
-    const wasPending = steamObservationScopePending;
-    steamObservationScopePending = power.scopeReadbackPending === true;
+    const wasBlocked = steamObservationBlocked;
+    // A confirmed F5 permits observation before input or hardware writes are ready.
+    const stage = isSharedPowerLifecycleAdmitted(power) ? 2 :
+      (power.phase === 'resuming' || power.phase === 'ready') && power.resumeReady === true ? 1 : 0;
+    steamObservationBlocked = stage === 0 || power.scopeReadbackPending === true ||
+      power.known !== true || power.notificationPending === true;
     const suspendSerial = power.suspendSerial ?? wakeSuspendSerial;
-    const boundaryChanged = power.generation !== wakeGeneration || suspendSerial !== wakeSuspendSerial;
+    const admissionRevision = power.admissionRevision ?? 0;
+    const boundaryChanged = power.generation !== wakeGeneration || suspendSerial !== wakeSuspendSerial ||
+      admissionRevision !== wakeAdmissionRevision;
+    wakeAdmissionRevision = admissionRevision;
     const sequence = power.observedNotificationSequence;
     // A direct Ready can replace an active observation without a separate hint.
     const replaceObservation = sequence !== undefined && sequence !== wakeNotificationSequence &&
       (steamObservationCancellation !== null || steamStateRefreshQueued !== null);
     wakeNotificationSequence = sequence ?? wakeNotificationSequence;
-    if (boundaryChanged || replaceObservation || (steamObservationScopePending && !wasPending)) {
-      if (wakeGeneration > 0 && !wasPending) retireSteamObservation(true);
+    if (boundaryChanged || replaceObservation || (steamObservationBlocked && !wasBlocked)) {
+      if (wakeGeneration > 0 && !wasBlocked) retireSteamObservation(true);
       wakeGeneration = power.generation;
       wakeSuspendSerial = suspendSerial;
       wakeStage = 0;
     }
-    if (steamObservationScopePending || power.known !== true || power.notificationPending === true) return;
-    // A confirmed F5 permits observation before input or hardware writes are ready.
-    const stage = isSharedPowerLifecycleAdmitted(power) ? 2 :
-      (power.phase === 'resuming' || power.phase === 'ready') && power.resumeReady === true ? 1 : 0;
+    if (steamObservationBlocked) return;
     if (stage <= wakeStage) return;
     wakeStage = stage;
     if (!first && steamActive && steamReadVisible()) queueSteamResumeRefresh();

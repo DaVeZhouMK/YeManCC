@@ -6,7 +6,7 @@ const styles=[],errors=[],cases=[];
 const mocks={
  '@/bridge/api':`export const gamepadFeedback={capabilities:async()=>structuredClone(window.f.caps),setLed:async a=>{window.f.applies.push(structuredClone(a));return {ok:true,physicalEffectVerified:false}},vibrate:async()=>{throw Error('Unexpected vibration')}};`,
  '@/bridge/ipc':`export async function invoke(){return {}};`,
- '@/bridge/settingsRepository':`export async function loadSettings(){return structuredClone(window.f.settings)};export async function saveSettingsSection(section,value){window.f.saved.push({section,value:JSON.parse(JSON.stringify(value))});window.f.settings[section]=JSON.parse(JSON.stringify(value))};`,
+ '@/bridge/settingsRepository':`export function getSettingsRecoveryState(){return {persisted:!window.__settingsRuntimeFallback}};export async function loadSettings(){return structuredClone(window.f.settings)};export async function saveSettingsSection(section,value){window.f.saved.push({section,value:JSON.parse(JSON.stringify(value))});window.f.settings[section]=JSON.parse(JSON.stringify(value))};`,
  '@/gamepad/focus':`export function focusGamepadElement(n){n?.focus()};export function getGamepadPopupPlacement(){return {style:{},above:false}};`,
 };
 const bundle=await build({stdin:{resolveDir:repo,loader:'ts',contents:`import{createApp,h}from'vue';import Card from './src/components/ControllerFeedbackCapabilitiesCard.vue';let app;

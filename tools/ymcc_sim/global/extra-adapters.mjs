@@ -310,10 +310,11 @@ export function getExtraFactories(_repoRoot,{selectedIds}={}) {
 
 const extraIndexBytes=fs.readFileSync(new URL('./extra-adapter-index.json',import.meta.url));
 // Refresh this raw-byte pin with the source pins; registration-only plans do not load this module.
-if(createHash('sha256').update(extraIndexBytes).digest('hex')!=='74bc04a6d41c474d856b67b42913b6b547fa8f81907d233ecf986f1e4de1e22d')throw Error('EXTRA_REGISTRATION_INDEX_IDENTITY_CHANGED');
+if(createHash('sha256').update(extraIndexBytes).digest('hex')!=='dde16a206b5428ab1f01b183d530d8d630db19dea2d7925bcf47afba1e8ad3b3')throw Error('EXTRA_REGISTRATION_INDEX_IDENTITY_CHANGED');
 const extraIndex=JSON.parse(extraIndexBytes);
 export function getExtraAdapters(repoRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../..'),{selectedIds,auditReceiptIds}={}){
- const current=registrationIndexCurrent(extraIndex,repoRoot);
+ // Explicit selections check the selected factory rows live, without using cache or scanning unrelated sources.
+ const current=!(Array.isArray(selectedIds)&&selectedIds.length>0)&&registrationIndexCurrent(extraIndex,repoRoot);
  return assembleExtraAdapters(getExtraFactories(repoRoot,{selectedIds}),extraIndex,{repoRoot,selectedIds,auditReceiptIds,indexCurrent:current});
 }
 

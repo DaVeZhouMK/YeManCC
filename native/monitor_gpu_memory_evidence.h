@@ -2,8 +2,20 @@
 // Pure diagnostics of rows consumed by the existing unified HWiNFO pass.
 // Reports raw/effective values; never acquires capacity or changes readings.
 #include "monitor_gpu_selection.h"
+#include "monitor_hw_text.h"
 #include "../deps/json/json.hpp"
 namespace ymcc::monitordetail {
+inline nlohmann::json gpuTemperatureEvidence(const monitorgpu::Device* selected,const monitorgpu::Readings& readings) {
+    std::size_t otherValid=0;
+    for(std::size_t i=0;i<readings.size();++i){
+        const auto& device=readings.at(i);
+        if(&device!=selected&&device.temperature>=0)++otherValid;
+    }
+    return {{"schemaVersion",1},{"scope","admitted-device-groups-in-this-snapshot"},
+        {"admittedGpuGroups",readings.size()},{"selectedGpuPresent",selected!=nullptr},
+        {"selectedGpuTemperatureValid",selected&&selected->temperature>=0},
+        {"otherGpuGroupsWithTemperature",otherValid}};
+}
 inline nlohmann::json gpuMemoryEvidence(const monitorgpu::Device* gpu,bool healthy,const monitorgpu::Readings& readings) {
     using json=nlohmann::json;
     json result=json::object();
@@ -19,7 +31,10 @@ inline nlohmann::json gpuMemoryEvidence(const monitorgpu::Device* gpu,bool healt
     result["d3dEvidenceCaptured"]=captured;
     result["sensorIndex"]=gpu->sensorIndex;
     result["sensorId"]=gpu->key.id;result["sensorInstance"]=gpu->key.instance;
-    result["sensorName"]=monitorTextFieldView(gpu->key.name.data(),gpu->key.name.size());
+    char utf8[512];
+    const auto name=monitorhwtext::display(monitorTextFieldView(gpu->key.name.data(),gpu->key.name.size()),utf8);
+    // Invalid source text must not make the entire numeric diagnostic row unserializable.
+    result["sensorName"]=name.empty()?json(nullptr):json(name);
     result["usedReading"]=gpu->memoryUsedRank==2?json("GPU Memory Allocated"):gpu->memoryUsedRank==1?json("GPU Memory Usage"):json(nullptr);
     result["usedUnit"]=gpu->memoryUsedRank>0?json("MiB-normalized"):json(nullptr);
     result["rawUsedMb"]=amount(gpu->memory.used);

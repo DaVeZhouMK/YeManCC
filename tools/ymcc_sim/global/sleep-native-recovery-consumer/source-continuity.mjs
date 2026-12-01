@@ -6,12 +6,40 @@ import {hash} from 'node:crypto';
 const bookPath='tools/ymcc_sim/global/sleep-native-recovery-consumer/source-continuity.json';
 const previousBookHash='d7d5887b495751584ba541bc295fbb4a5489d3c74babdf5a12ec5549ebc8bc16';
 const previousSuccessorHash='b89fe83bfb16e3086401582aacb58b6c4234971b627822465b752b2a6401ae56';
-const bookHash='a2f6ca59d4082b895184c9b977461ead429ca9ec4684d87cc1cab95cbe3566d3';
+const previousExactInputsHash='a2f6ca59d4082b895184c9b977461ead429ca9ec4684d87cc1cab95cbe3566d3';
+const previousExecutionInputsHash='442fd31cce959e0c0b381e268965bc9676d8b29d1708c2c82fffbfdcd9c32db8';
+const previousCurrentExecutionHash='e8f677f3af55f49d76a3c2b9bbd013a4a315d8d3028f29d74f7ce3b4221e8e98';
+const capturedExecutionPredecessorHash='47599fcc742720f152cf96af834ee608cff5979ef737ad1222cdf00d5748f4e5';
+const bookHash='2f7afd97eabce4656119267da7f40bdfca0dbbc347888f8c1b64f47fbddb6015';
 const sha=b=>hash('sha256',b);
 
 function parseBook(manifest){
  assert.equal(sha(manifest),bookHash,'SOURCE_CONTINUITY_BOOK_CHANGED');
- const {exactCurrentInputs,...previous}=JSON.parse(manifest);
+ const {capturedExecutionInputs,...observedBook}=JSON.parse(manifest);
+ assert(capturedExecutionInputs?.schemaVersion===1&&capturedExecutionInputs.sourceApproval===false&&
+  capturedExecutionInputs.previousBookSha256===capturedExecutionPredecessorHash,'SOURCE_CONTINUITY_CAPTURED_EXECUTION_SCHEMA');
+ assert.equal(sha(JSON.stringify(observedBook)+'\n'),capturedExecutionPredecessorHash,'SOURCE_CONTINUITY_PREDECESSOR_OBSERVED_INPUTS_CHANGED');
+ const captured=new Map(capturedExecutionInputs.deltas.map(delta=>[delta.path,delta]));
+ assert.equal(captured.size,capturedExecutionInputs.deltas.length,'SOURCE_CONTINUITY_DUPLICATE_CAPTURED_EXECUTION_INPUT');
+ const {observedCurrentInputs,...previousCurrentExecution}=observedBook;
+ assert(observedCurrentInputs?.schemaVersion===1&&observedCurrentInputs.sourceApproval===false&&
+  observedCurrentInputs.previousBookSha256===previousCurrentExecutionHash,'SOURCE_CONTINUITY_OBSERVED_CURRENT_SCHEMA');
+ assert.equal(sha(JSON.stringify(previousCurrentExecution)+'\n'),previousCurrentExecutionHash,'SOURCE_CONTINUITY_PREDECESSOR_CURRENT_EXECUTION_CHANGED');
+ const observed=new Map(observedCurrentInputs.deltas.map(delta=>[delta.path,delta]));
+ assert.equal(observed.size,observedCurrentInputs.deltas.length,'SOURCE_CONTINUITY_DUPLICATE_OBSERVED_CURRENT_INPUT');
+ const {currentExecutionSuccessor,...executionBook}=previousCurrentExecution;
+ assert(currentExecutionSuccessor?.schemaVersion===1&&currentExecutionSuccessor.sourceApproval===false&&
+  currentExecutionSuccessor.previousBookSha256===previousExecutionInputsHash,'SOURCE_CONTINUITY_CURRENT_EXECUTION_SUCCESSOR_SCHEMA');
+ assert.equal(sha(JSON.stringify(executionBook)+'\n'),previousExecutionInputsHash,'SOURCE_CONTINUITY_PREDECESSOR_EXECUTION_INPUTS_CHANGED');
+ const currentExecution=new Map(currentExecutionSuccessor.deltas.map(delta=>[delta.path,delta]));
+ assert.equal(currentExecution.size,currentExecutionSuccessor.deltas.length,'SOURCE_CONTINUITY_DUPLICATE_CURRENT_EXECUTION_INPUT');
+ const {executionCurrentInputs,...exactBook}=executionBook;
+ assert(executionCurrentInputs?.schemaVersion===1&&executionCurrentInputs.sourceApproval===false&&
+  executionCurrentInputs.previousBookSha256===previousExactInputsHash,'SOURCE_CONTINUITY_EXECUTION_INPUTS_SCHEMA');
+ assert.equal(sha(JSON.stringify(exactBook)+'\n'),previousExactInputsHash,'SOURCE_CONTINUITY_PREDECESSOR_EXACT_INPUTS_CHANGED');
+ const execution=new Map(executionCurrentInputs.deltas.map(delta=>[delta.path,delta]));
+ assert.equal(execution.size,executionCurrentInputs.deltas.length,'SOURCE_CONTINUITY_DUPLICATE_EXECUTION_INPUT');
+ const {exactCurrentInputs,...previous}=exactBook;
  assert(exactCurrentInputs?.schemaVersion===1&&exactCurrentInputs.sourceApproval===false&&
   exactCurrentInputs.previousBookSha256===previousSuccessorHash,'SOURCE_CONTINUITY_EXACT_INPUTS_SCHEMA');
  assert.equal(sha(JSON.stringify(previous)+'\n'),previousSuccessorHash,'SOURCE_CONTINUITY_PREDECESSOR_SUCCESSOR_CHANGED');
@@ -23,10 +51,10 @@ function parseBook(manifest){
  assert.equal(sha(JSON.stringify(book)+'\n'),previousBookHash,'SOURCE_CONTINUITY_PREDECESSOR_BOOK_CHANGED');
  const successor=new Map(currentSourceSuccessor.deltas.map(delta=>[delta.path,delta]));
  assert.equal(successor.size,currentSourceSuccessor.deltas.length,'SOURCE_CONTINUITY_DUPLICATE_CURRENT_SUCCESSOR');
- return {book,successor,latest};
+ return {book,stages:[captured,observed,currentExecution,execution,latest,successor]};
 }
-function reverseSuccessors(name,bytes,latest,successor,reverseReviewedDelta){
- for(const stage of [latest,successor]){
+function reverseSuccessors(name,bytes,stages,reverseReviewedDelta){
+ for(const stage of stages){
   const delta=stage.get(name);
   if(delta)bytes=reverseReviewedDelta(bytes,delta);
  }
@@ -34,8 +62,8 @@ function reverseSuccessors(name,bytes,latest,successor,reverseReviewedDelta){
 }
 const readCurrentS4Ingress=()=>parseBook(fs.readFileSync(new URL('./source-continuity.json',import.meta.url))).book;
 export function reverseCurrentS4Ingress(name,bytes,reverseReviewedDelta){
- const {book,successor,latest}=parseBook(fs.readFileSync(new URL('./source-continuity.json',import.meta.url)));
- bytes=reverseSuccessors(name,bytes,latest,successor,reverseReviewedDelta);
+ const {book,stages}=parseBook(fs.readFileSync(new URL('./source-continuity.json',import.meta.url)));
+ bytes=reverseSuccessors(name,bytes,stages,reverseReviewedDelta);
  for(const stage of [book.s4FanManualIntentDeltas,book.s4ReadyTicketDeltas,book.s4ReadyTicketPriorDeltas,book.s4FanIngressDeltas,book.s4GameWakeDeltas,book.s4IngressDeltas]){
   const delta=stage.find(row=>row.path===name);
   if(delta)bytes=reverseReviewedDelta(bytes,delta);
@@ -56,7 +84,7 @@ export function verifySourceContinuity(repo,kind,spec,review,reverseReviewedDelt
   assert.equal(sha(bytes),current.get(name),'SOURCE_MOVED_DURING_REVIEW:'+name);
   return bytes;
  }
- const {book,successor,latest}=parseBook(load(bookPath)), row=book.reviews[kind];
+ const {book,stages}=parseBook(load(bookPath)), row=book.reviews[kind];
  assert(book.schemaVersion===1&&book.sourceApproval===false&&row,'SOURCE_CONTINUITY_SCHEMA');
  assert.equal(sha(load(book.verifier.path)),book.verifier.sha256,'SOURCE_CONTINUITY_VERIFIER_CHANGED');
  const entries=new Map(book.entryDeltas.map(delta=>[delta.path,delta]));
@@ -74,7 +102,7 @@ export function verifySourceContinuity(repo,kind,spec,review,reverseReviewedDelt
  assert.equal(readyPrior.size,book.s4ReadyTicketPriorDeltas.length,'SOURCE_CONTINUITY_DUPLICATE_S4_READY_PRIOR');
  assert.equal(fanManualIntent.size,book.s4FanManualIntentDeltas.length,'SOURCE_CONTINUITY_DUPLICATE_S4_FAN_MANUAL_INTENT');
  const predecessor=name=>{
-  let bytes=reverseSuccessors(name,load(name),latest,successor,reverseReviewedDelta);
+  let bytes=reverseSuccessors(name,load(name),stages,reverseReviewedDelta);
   for(const stage of [fanManualIntent,readyTicket,readyPrior,fanIngress,gameWake,ingress]){const delta=stage.get(name);if(delta)bytes=reverseReviewedDelta(bytes,delta);}
   return bytes;
  };
@@ -82,8 +110,8 @@ export function verifySourceContinuity(repo,kind,spec,review,reverseReviewedDelt
  // Bind current compile inputs even when an original review did not read them.
  const reviewedPaths=new Set([...declared,...row.contracts.map(pin=>pin.path),...entries.keys()]);
  let currentReverseDeltas=0;
- for(const name of new Set([...latest.keys(),...successor.keys()]))if(reviewedPaths.has(name)){
-  reverseSuccessors(name,load(name),latest,successor,reverseReviewedDelta);
+ for(const name of new Set(stages.flatMap(stage=>[...stage.keys()])))if(reviewedPaths.has(name)){
+  reverseSuccessors(name,load(name),stages,reverseReviewedDelta);
   currentReverseDeltas++;
  }
  assert.equal(entries.size,book.entryDeltas.length);

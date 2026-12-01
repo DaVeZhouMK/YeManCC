@@ -172,13 +172,18 @@ inline Json prepare(const std::filesystem::path& steam,const std::filesystem::pa
     struct ChildObservation{HANDLE value=nullptr;} child;
     // Use the same bounded cleanup on normal and exceptional exits. Nothing in
     // result construction or optional diagnostics may leave it to destructors.
-    bool cleanupDone=false,resourcesDestroyed=false;
+    bool cleanupDone=false,resourcesDestroyed=false,ownerReturned=false,readerReturned=false;
+    DWORD ownerStopError=ERROR_SUCCESS,readerStopError=ERROR_SUCCESS,jobActiveProcesses=0;
     const auto cleanup=[&]() noexcept{
         if(cleanupDone)return;cleanupDone=true;
         child.value=nullptr; // End observation before Owner releases its real handle.
         owner.requestCancel();reader.requestCancel();
-        const auto stopped=owner.stop(0,400);const auto readerStopped=reader.stop(200);
-        const auto snapshot=owner.snapshot();resourcesDestroyed=stopped.fullyDestroyed&&readerStopped&&snapshot.handles==0&&snapshot.pendingIo==0&&snapshot.jobActiveProcesses==0;
+        const auto stopped=owner.stop(0,400);readerReturned=reader.stop(200);
+        const auto snapshot=owner.snapshot();
+        ownerReturned=stopped.fullyDestroyed&&snapshot.handles==0&&snapshot.pendingIo==0&&snapshot.jobActiveProcesses==0;
+        resourcesDestroyed=ownerReturned&&readerReturned;
+        ownerStopError=stopped.error;jobActiveProcesses=snapshot.jobActiveProcesses;
+        if(!readerReturned)readerStopError=reader.snapshot().error;
     };
     struct CleanupOnExit{decltype(cleanup)& action;~CleanupOnExit() noexcept{action();}} cleanupOnExit{cleanup};
     const auto startedAt=GetTickCount64(),deadline=startedAt+2500;bool childExitedObserved=false;
@@ -189,6 +194,7 @@ inline Json prepare(const std::filesystem::path& steam,const std::filesystem::pa
     DWORD resourceStartError=ERROR_SUCCESS;bool prewriteMemoryFailure=false,workerStarted=false,writeAttempted=false;
     unsigned progressCount=0,inspectCount=0;std::size_t cacheStep=0;
     ULONGLONG childElapsedMs=0,inspectElapsedMs=0,cacheElapsedMs=0;
+    std::array<ULONGLONG,initialInspectStages.size()> inspectAt{};
     try{
         auto started=owner.start();workerStarted=static_cast<bool>(started);
         if(!started){
@@ -244,7 +250,7 @@ inline Json prepare(const std::filesystem::path& steam,const std::filesystem::pa
                     if(note.contains("inspectStep")){
                         require(allowRepair&&progressCount==2&&inspectCount<initialInspectStages.size()&&
                             note["inspectStep"]==initialInspectStages[inspectCount],"resource-worker-reply-invalid");
-                        inspectElapsedMs=elapsed;++inspectCount;
+                        inspectAt[inspectCount++]=inspectElapsedMs=elapsed;
                     }else if(note.contains("cacheStep")){
                         // Verify comes first; repair and seed are conditional.
                         auto next=cacheStep;
@@ -304,6 +310,10 @@ inline Json prepare(const std::filesystem::path& steam,const std::filesystem::pa
     }
     try{
         // Enrichment is optional; readiness and cleanup were decided above.
+        // Only the parent observed these returns; never use a child claim.
+        result.erase("resourceWorkerReturn");
+        if(!resourcesDestroyed)result["resourceWorkerReturn"]={{"ownerReturned",ownerReturned},{"readerReturned",readerReturned},
+            {"jobActiveProcesses",jobActiveProcesses},{"ownerStopError",ownerStopError},{"readerStopError",readerStopError}};
         result["resourceWorkerStage"]=resourceStage;
         result["resourceWorkerChildStage"]=progressCount?progressStages[progressCount-1]:"none";
         result["resourceWorkerProgressCount"]=progressCount;
@@ -314,6 +324,16 @@ inline Json prepare(const std::filesystem::path& steam,const std::filesystem::pa
         }else{
             result.erase("resourceWorkerInitialInspectStep");
             result.erase("resourceWorkerInitialInspectElapsedMs");
+        }
+        result.erase("resourceWorkerInspectWallMs");
+        if(inspectCount>1&&(!replyReceived||!resourcesDestroyed)){
+            // Derive only completed spans from the accepted progress prefix.
+            // The last reached step has no end timestamp; do not time it here.
+            constexpr std::array labels{"loaderHashSetup","loaderOpen","loaderReadAndHash","packageCheck"};
+            static_assert(labels.size()+1==initialInspectStages.size());
+            Json spans=Json::object();
+            for(unsigned i=1;i<inspectCount;++i)spans[labels[i-1]]=inspectAt[i]-inspectAt[i-1];
+            result["resourceWorkerInspectWallMs"]=std::move(spans);
         }
         if(cacheStep){
             result["resourceWorkerCacheStep"]=cacheSteps[cacheStep-1];

@@ -86,12 +86,15 @@ static void traceCases(bool control){
     check("frontend-state-fragment-is-preserved-before-parseable-current-row",first&&current.size()==1&&bytes(L"frontend-trace.log").rfind(std::string(fragment)+"\n",0)==0&&current[0]["trace"]["epoch"]==1);
     if(control)return;
     check("frontend-state-original-message-route-and-input-preserved",input==original&&current[0]["trace"]["qSeq"]==1&&current[0]["route"]=="#/fixture"&&current[0]["lane"]=="event");
+    check("frontend-first-fingerprint-carries-event-decision",current[0].at("fingerprintLaneV2")==1&&!current[0].contains("fingerprintLaneV1"));
     const auto base=bytes(L"frontend-trace.log");const auto opens=ymcc::logging::frontendBoundaryOpens;
     check("frontend-repeated-state-detail-off-does-not-open-or-append",appendFrontendTrace(trace(1,2))&&g_frontendTraceDetailSuppressed==1&&bytes(L"frontend-trace.log")==base&&ymcc::logging::frontendBoundaryOpens==opens);
     seed(L"frontend-trace-detail.log",fragment);g_domainLogEnabled[1]=true;
     check("frontend-repeat-detail-on-repairs-only-detail-stream",appendFrontendTrace(trace(1,2))&&rows(L"frontend-trace-detail.log").size()==1&&rows(L"frontend-trace-detail.log")[0]["trace"]["qSeq"]==2&&bytes(L"frontend-trace.log")==base);
+    check("frontend-unchanged-fingerprint-carries-detail-decision",rows(L"frontend-trace-detail.log")[0].at("fingerprintLaneV2")==4);
     g_domainLogEnabled[1]=false;
     check("frontend-new-owner-state-remains-resident",appendFrontendTrace(trace(2))&&rows(L"frontend-trace.log").size()==2);
+    check("frontend-same-generation-signature-change-recorded",rows(L"frontend-trace.log").back().at("fingerprintLaneV2")==3);
     auto h=denyTail(L"frontend-trace.log");const auto failures=g_frontendDiagnosticsFailures.load();const auto size=base.size();(void)size;
     const bool failed=!appendFrontendTrace(trace(3));const bool returned=giveBack(h);
     check("frontend-base-tail-denial-is-false-and-counted-once",failed&&returned&&g_frontendDiagnosticsFailures==failures+1&&rows(L"frontend-trace.log").size()==2);
@@ -212,6 +215,9 @@ static void ownerPhaseCases(bool control){
     check("owner-phase-failed-sink-does-not-consume-returned-state",refused&&returned&&g_frontendDiagnosticsFailures==failures+1&&appendFrontendTrace(denied)&&rows(L"frontend-trace.log").size()==afterDenied+1);
     const auto beforePower=rows(L"frontend-trace.log").size();++g_powerGeneration;
     check("owner-phase-original-power-generation-invalidates-both-fixed-slots",appendFrontendTrace(before)&&appendFrontendTrace(denied)&&rows(L"frontend-trace.log").size()==beforePower+2);
+    const auto powerRows=rows(L"frontend-trace.log");
+    check("owner-phase-both-slots-report-power-generation-change",powerRows.size()==beforePower+2&&
+        powerRows[beforePower].at("fingerprintLaneV2")==2&&powerRows[beforePower+1].at("fingerprintLaneV2")==2);
     auto unrecognized=before;auto raw=json::parse(before["message"].get<std::string>());raw["ownerTransitionSchema"]=true;unrecognized["message"]=raw.dump();const auto priorFailure=g_frontendDiagnosticsFailures.load();
     check("owner-phase-invalid-schema-keeps-original-generic-trace-path",appendFrontendTrace(unrecognized)&&g_frontendDiagnosticsFailures==priorFailure&&rows(L"frontend-trace.log").back()["trace"]["ownerTransitionSchema"]==true);
     check("owner-phase-real-error-stays-in-original-error-lane",appendFrontendDiagnostic(error("owner-phase-original-real-error"))&&rows(L"frontend-errors.log").size()==1&&rows(L"frontend-errors.log")[0]["severity"]=="error");
@@ -260,6 +266,57 @@ static void tracePayloadCases(){
     for(size_t i=1;i<compatible.size();++i)fallbackHonest=fallbackHonest&&compatible[i].contains("trace")&&
         !compatible[i].contains("frontendTraceFromMessageV1");
     check("duplicate keys, nested, fractional, unsafe, truncated and unrecognized lexical forms keep trace",fallbackHonest);
+    const auto nav=json{{"stage","nav-done"},{"action","page-next"},{"epoch",42},{"qSeq",3},{"t",4},
+        {"initialFocusApplied",false},{"uiActionLink",{{"schema",1},{"sequence",57},{"session","37:100"}}}};
+    const auto text=nav.dump();
+    const bool navWritten=submit(text);const auto navRow=rows(low,false).back();
+    check("linked navigation retains exact message only",navWritten&&navRow.at("message")==text&&
+        navRow.value("frontendLinkedNavigationFromMessageV1",false)&&!navRow.contains("trace"));
+    const auto duplicate=text.substr(0,text.size()-2)+",\"schema\":1}}";
+    const bool duplicateWritten=submit(duplicate);const auto duplicateRow=rows(low,false).back();
+    check("linked navigation with duplicate nested key stays inline",duplicateWritten&&duplicateRow.at("trace")==nav&&
+        !duplicateRow.contains("frontendLinkedNavigationFromMessageV1"));
+    auto sample=nav;sample["stage"]="exec-run";
+    const bool sampleWritten=submit(sample.dump());const auto sampleRow=rows(detail,false).back();
+    check("linked execution sample stays detailed and inline",sampleWritten&&sampleRow.at("trace")==sample&&
+        !sampleRow.contains("frontendLinkedNavigationFromMessageV1"));
+    check("linked navigation and samples do not claim a fingerprint decision",
+        !navRow.contains("fingerprintLaneV2")&&!sampleRow.contains("fingerprintLaneV2"));
+    const auto lowCount=rows(low).size(), detailCount=rows(detail).size();
+    const auto suppressed=g_frontendTraceDetailSuppressed.load();
+    auto unlinked=json{{"stage","entry-pass"},{"action","page-prev"},{"admissionEpoch",0}};
+    auto run=unlinked;run["stage"]="exec-run";
+    json preview={{"schemaVersion",1},{"stage","window"},{"policy","VC-PREVIEW-TRACE-20261024-R1"},
+        {"endedBy","window-budget"},{"partial",false},{"windowSequence",2},{"finalizationOverrunMs",0},
+        {"gamepadStateDeliveryCount",1},{"presentedCount",1},{"updateCount",1},
+        {"patchStartWithoutCompletionAtEnd",false},{"overwrittenPatchStartCount",0},{"updateWithoutPatchStartCount",0},
+        {"context",{{"changed",0},{"mixed",false}}},
+        {"raf",{{"pendingWhenEnding",false},{"missingCallbackCount",0},{"outsideWindowCallbackCount",0},{"cancelFailedCount",0},{"unavailableCount",0}}},
+        {"timeout",{{"cancelFailed",false}}}};
+    for(const char* metric:{"latestReceiptAgeAtPatch","patchSpan","patchToRafCallback"})
+        preview[metric]={{"count",1},{"saturated",false},{"maxMs",0}};
+    const auto submitPreview=[](const json& trace){return appendFrontendTrace({{"where","controller-preview"},{"message",trace.dump()}});};
+    g_domainLogEnabled[1]=false;
+    check("unlinked page samples and routine preview stay quiet with detail off",
+        submit(unlinked.dump())&&submit(run.dump())&&submitPreview(preview)&&rows(low).size()==lowCount&&
+        rows(detail).size()==detailCount&&g_frontendTraceDetailSuppressed==suppressed+3);
+    g_domainLogEnabled[1]=true;
+    const bool written=submit(unlinked.dump())&&submit(run.dump())&&submitPreview(preview);
+    const auto sampled=rows(detail);
+    check("unlinked page samples and routine preview only reach detail with detail on",
+        written&&rows(low).size()==lowCount&&sampled.size()==detailCount+3&&
+        sampled[detailCount].at("trace")==unlinked&&sampled[detailCount+1].at("trace")==run&&
+        sampled.back().at("trace")==preview);
+    g_domainLogEnabled[1]=false;
+    auto navDone=run;navDone["stage"]="nav-done";
+    auto anomalous=preview;anomalous["partial"]=true;
+    const bool resident=submit(navDone.dump())&&submitPreview(anomalous);
+    const auto retained=rows(low);
+    check("unlinked navigation terminal and partial preview stay resident",
+        resident&&retained.size()==lowCount+2&&retained[lowCount].at("trace")==navDone&&
+        retained.back().value("frontendPreviewTraceFromMessageV1",false)&&!retained.back().contains("trace")&&
+        json::parse(retained.back().at("message").get_ref<const std::string&>())==anomalous&&
+        rows(detail).size()==detailCount+3);
     check("layout changes create no diagnostic fault",g_frontendDiagnosticsFailures==0);
 }
 

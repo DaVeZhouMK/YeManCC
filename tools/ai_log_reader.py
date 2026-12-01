@@ -152,7 +152,7 @@ def safe_entry(name):
 
 
 def iter_log_members(archive, *, max_member=MAX_MEMBER, max_total=MAX_TOTAL, on_member_error=None,
-                     verify_directories=None):
+                     verify_directories=None, read_outer_member=None):
     """(logical entry, original bytes, metadata), including verified cost volumes.
 
     No extraction and no arbitrary recursive ZIP parsing. Duplicate outer entries
@@ -170,6 +170,7 @@ def iter_log_members(archive, *, max_member=MAX_MEMBER, max_total=MAX_TOTAL, on_
         raise ValueError('member-count budget exceeded; coverage incomplete')
     if verify_directories is None:
         verify_directories = on_member_error is not None
+    read_outer_member = read_outer_member if read_outer_member is not None else archive.read
     for info in infos:
         if info.is_dir() and not verify_directories:
             continue
@@ -179,7 +180,7 @@ def iter_log_members(archive, *, max_member=MAX_MEMBER, max_total=MAX_TOTAL, on_
         occurrence = counts[info.filename]
         counts[info.filename] += 1
         try:
-            data = archive.read(info)  # ZipInfo preserves duplicate members; validates CRC.
+            data = read_outer_member(info)  # ZipInfo preserves duplicate members; validates CRC.
         except ZIP_READ_ERRORS as ex:
             if on_member_error is None:
                 raise
@@ -392,12 +393,14 @@ def frontend_trace_message_projection(value):
         return None
     gamepad = 'frontendTraceFromMessageV1' in value
     preview = 'frontendPreviewTraceFromMessageV1' in value
-    if not gamepad and not preview:
+    linked = 'frontendLinkedNavigationFromMessageV1' in value
+    if not (gamepad or preview or linked):
         return None
-    marker = 'frontendPreviewTraceFromMessageV1' if preview else 'frontendTraceFromMessageV1'
+    marker = ('frontendPreviewTraceFromMessageV1' if preview else 'frontendLinkedNavigationFromMessageV1' if linked
+              else 'frontendTraceFromMessageV1')
     where = 'controller-preview' if preview else 'gamepad-admission'
-    if ((gamepad and preview) or value[marker] is not True or value.get('event') != 'frontend-trace' or
-            value.get('where') != where or (preview and value.get('lane') != 'event') or
+    if (sum((gamepad, preview, linked)) != 1 or value[marker] is not True or value.get('event') != 'frontend-trace' or
+            value.get('where') != where or ((preview or linked) and value.get('lane') != 'event') or
             value.get('traceParseStatus') != 'parsed' or
             value.get('messageTruncated') is not False or 'frontendMessageFromTraceV1' in value):
         return {'state': 'invalid-envelope'}
@@ -413,13 +416,23 @@ def frontend_trace_message_projection(value):
         if preview:
             return ({'state': 'restorable', 'restoredFields': {'trace': trace}} if _frontend_preview_trace_value(trace)
                     else {'state': 'unsupported-message'})
-        if (not isinstance(trace, dict) or not 6 <= len(trace) <= 40 or
-                any(type(item) not in (type(None), bool, str) and
-                    (type(item) is not int or not -(1 << 53) < item < 1 << 53) for item in trace.values())):
+        if not isinstance(trace, dict) or not 6 <= len(trace) <= 40:
+            return {'state': 'unsupported-message'}
+        link = trace.get('uiActionLink')
+        if linked and (trace.get('stage') not in ('nav-not-started', 'nav-start', 'nav-done', 'nav-rejected', 'nav-fail') or
+                       trace.get('action') not in ('page-prev', 'page-next') or not isinstance(link, dict) or
+                       link.keys() != {'schema', 'sequence', 'session'} or type(link['schema']) is not int or
+                       link['schema'] != 1 or type(link['sequence']) is not int or not 0 < link['sequence'] < 1 << 53 or
+                       not isinstance(link['session'], str) or
+                       re.fullmatch(r'[1-9][0-9]{0,9}:[1-9][0-9]{0,19}', link['session']) is None):
             return {'state': 'unsupported-message'}
         # An escaped lone surrogate is valid to Python's parser but cannot
         # have passed the Native parser. Check strings including object keys.
         for key, item in trace.items():
+            if linked and key == 'uiActionLink':
+                continue
+            if type(item) not in (type(None), bool, str) and (type(item) is not int or not -(1 << 53) < item < 1 << 53):
+                return {'state': 'unsupported-message'}
             key.encode('utf-8')
             if isinstance(item, str):
                 item.encode('utf-8')
@@ -429,6 +442,70 @@ def frontend_trace_message_projection(value):
 
 
 NATIVE_FILE_PROJECTION_MEMBER = re.compile(r'native-(?:lifecycle|detail)(?:\.log(?:\.(?:prev|previous|[0-9]+))?|\.(?:prev|previous|[0-9]+)\.log)')
+STEAM_RECOVERY_ROOT_MEMBER = re.compile(r'steam-original-recovery\.jsonl(?:\.(?:prev|previous|[0-9]+))?')
+
+
+def steam_recovery_terminal_copy_projection(row):
+    marker = 'steamRecoveryTerminalCopyV1'
+    if not isinstance(row, dict) or marker not in row:
+        return None
+    route, slots = row.get('recoveryRoute'), row.get('routeTerminals')
+    if (type(row[marker]) is not int or row[marker] != 1 or row.get('event') != 'state' or
+            row.get('schema') != 'ymcc.steam-original-recovery.v1' or route not in ('legacy-dynamic', 'semi-static')):
+        return {'state': 'invalid-envelope'}
+    if 'terminalEvidence' in row:
+        return {'state': 'conflicting-inline-field'}
+    source = slots.get(route) if isinstance(slots, dict) else None
+    if not isinstance(source, dict) or not source:
+        return {'state': 'missing-source'}
+    return {'state': 'restorable', 'restoredFields': {'terminalEvidence': source}}
+
+
+def steam_recovery_dual_terminal_copies_projection(row):
+    marker = 'steamRecoveryDualTerminalCopiesV1'
+    if not isinstance(row, dict) or marker not in row:
+        return None
+    mask, routes, slots = row[marker], row.get('dualRoutes'), row.get('routeTerminals')
+    bits = {'legacy-dynamic': 1, 'semi-static': 2}
+    if (type(mask) is not int or not 1 <= mask <= 3 or row.get('event') != 'state' or
+            row.get('schema') != 'ymcc.steam-original-recovery.v1' or not isinstance(routes, list) or len(routes) != 2 or
+            any(not isinstance(item, dict) or not isinstance(item.get('route'), str) for item in routes) or
+            {item['route'] for item in routes} != bits.keys()):
+        return {'state': 'invalid-envelope'}
+    restored = []
+    for item in routes:
+        route = item['route']
+        if mask & bits[route]:
+            if 'terminalEvidence' in item:
+                return {'state': 'conflicting-inline-field'}
+            source = slots.get(route) if isinstance(slots, dict) else None
+            if not isinstance(source, dict) or not source:
+                return {'state': 'missing-source'}
+            item = {**item, 'terminalEvidence': source}
+        restored.append(item)
+    return {'state': 'restorable', 'restoredFields': {'dualRoutes': restored}}
+
+
+def steam_recovery_result_copy_projection(row):
+    marker = 'steamRecoveryResultCopyV1'
+    if not isinstance(row, dict) or marker not in row:
+        return None
+    route, routes = row.get('recoveryRoute'), row.get('dualRoutes')
+    known_routes = ('legacy-dynamic', 'semi-static')
+    if (type(row[marker]) is not int or row[marker] != 1 or row.get('event') != 'state' or
+            row.get('schema') != 'ymcc.steam-original-recovery.v1' or route not in known_routes or
+            not isinstance(routes, list) or len(routes) != 2 or
+            any(not isinstance(item, dict) or item.get('route') not in known_routes for item in routes) or
+            routes[0]['route'] == routes[1]['route']):
+        return {'state': 'invalid-envelope'}
+    if 'lastResult' in row:
+        return {'state': 'conflicting-inline-field'}
+    result = next(item.get('result') for item in routes if item['route'] == route)
+    if not isinstance(result, dict) or not result:
+        return {'state': 'missing-source'}
+    return {'state': 'restorable', 'restoredFields': {'lastResult': result}}
+
+
 GYRO_FILE_PROJECTION_MEMBER = re.compile(r'gyro-motion(?:\.log(?:\.(?:prev|previous|[0-9]+))?|\.(?:prev|previous|[0-9]+)\.log)')
 
 
@@ -637,6 +714,70 @@ def physical_identity_scope_projection(value):
     return {'state': 'restorable', 'restoredFields': dict(PHYSICAL_IDENTITY_SCOPE_FIELDS)}
 
 
+def physical_identity_hid_path_projection(value):
+    if (not isinstance(value, dict) or value.get('event') != PHYSICAL_IDENTITY_EVENT or
+            'hidPathV1' not in value):
+        return None
+    scope = physical_identity_scope_projection(value)
+    if scope is None or scope['state'] != 'restorable':
+        return {'state': 'invalid-envelope'}
+    return _resolved_identity_hid_path_projection(value)
+
+
+def _resolved_identity_hid_path_projection(value):
+    marker, instance = value['hidPathV1'], value.get('deviceInstanceId')
+    if (type(marker) is not int or marker != 1 or value.get('resolved') is not True or not isinstance(instance, str) or
+            not instance.startswith('HID\\') or not all(c.isascii() and (c.isalnum() or c in '\\_&-.') for c in instance)):
+        return {'state': 'invalid-envelope'}
+    if 'sourcePath' in value:
+        return {'state': 'conflicting-inline-fields', 'fields': ['sourcePath']}
+    path = '\\\\?\\' + instance.lower().replace('\\', '#') + '#{4d1e55b2-f16f-11cf-88cb-001111000030}'
+    return {'state': 'restorable', 'restoredFields': {'sourcePath': path}}
+
+
+def physical_identity_selection_paths_projection(value):
+    if not isinstance(value, dict) or value.get('event') != 'physical-controller-identities':
+        return None
+    sources = value.get('sources')
+    if not isinstance(sources, list):
+        return None
+    restored = []
+    marked = False
+    for source in sources:
+        if isinstance(source, dict) and 'hidPathV1' in source:
+            projection = _resolved_identity_hid_path_projection(source)
+            if projection['state'] != 'restorable':
+                return {'state': projection['state']}
+            source = {key: item for key, item in source.items() if key != 'hidPathV1'}
+            source.update(projection['restoredFields'])
+            marked = True
+        restored.append(source)
+    return {'state': 'restorable', 'restoredFields': {'sources': restored}} if marked else None
+
+
+def input_host_dequeue_reason_projection(value):
+    marker = 'initialAdmV1'
+    if not isinstance(value, dict) or value.get('event') != 'input-host-switch-audit' or marker not in value:
+        return None
+    if (type(value[marker]) is not int or value[marker] != 1 or value.get('beat') != 'dequeue' or
+            value.get('switchWaitSample') is not True):
+        return {'state': 'invalid-envelope'}
+    if 'reason' in value:
+        return {'state': 'conflicting-inline-fields', 'fields': ['reason']}
+    return {'state': 'restorable', 'restoredFields': {'reason': 'initial-target-admission'}}
+
+
+def rog_tree_noise_scope_projection(value):
+    marker = 'rogTreeScopeV1'
+    if not isinstance(value, dict) or value.get('event') != 'rog.controller-remap-noise-ignored' or marker not in value:
+        return None
+    if type(value[marker]) is not int or value[marker] != 1:
+        return {'state': 'invalid-envelope'}
+    if 'scope' in value:
+        return {'state': 'conflicting-inline-fields', 'fields': ['scope']}
+    return {'state': 'restorable', 'restoredFields': {'scope': 'cached-bound-signature;not-fresh-device-read'}}
+
+
 def rog_discovery_scope_projection(value):
     marker = 'rogDiscoveryScopeV1'
     if not isinstance(value, dict) or value.get('event') != 'rog.hid-discovery-summary' or marker not in value:
@@ -686,6 +827,187 @@ def summon_selection_defaults_projection(value):
 
 
 SCREEN_MENU_ORIGIN_POWER = 'screenMenuOriginPowerV1'
+
+
+TOUCHPAD_IDLE_CURSOR_OBSERVER_MARKER = 'touchpadIdleCursorObserverV1'
+
+
+def touchpad_idle_cursor_observer_projection(value):
+    if not isinstance(value, dict) or TOUCHPAD_IDLE_CURSOR_OBSERVER_MARKER not in value:
+        return None
+    marker = value[TOUCHPAD_IDLE_CURSOR_OBSERVER_MARKER]
+    state = value.get('state')
+    if (value.get('event') != 'screen-touchpads-state' or value.get('callSite') != 'screenTouchpads.get' or
+            type(marker) is not int or marker != 1 or not isinstance(state, dict)):
+        return {'state': 'invalid-envelope'}
+    mask = value.get('touchpadScopeDefaultsV1', 0)
+    if ('cursorVisibilityObserver' in state or
+            ('touchpadScopeDefaultsV1' in value and (type(mask) is not int or not 1 <= mask <= 15 or mask & 6))):
+        return {'state': 'conflicting-inline-fields'}
+    observer = dict.fromkeys(('attempted', 'cleanupPending', 'pending', 'registered'), False)
+    observer.update(dict.fromkeys(('coalesced', 'edgeUpdates', 'error', 'generation', 'hiddenQueryDeferrals',
+                                   'lastEvent', 'lastEventTick', 'lastUnhookError', 'notifications',
+                                   'positionDeferrals', 'posts', 'queries', 'stale', 'unchanged', 'unhookFailures'), 0))
+    observer['eventTrace'] = dict(capacity=64, entries=[], total=0, version=2,
+                                 scope='WinEvent payload thread only; not hidden-API caller identity or a binding to later GetCursorInfo samples')
+    observer['sourceOwnerObservations'] = dict(capacity=16, cursorApiCallerProven=False, entries=[],
+        historicalEventProcessProven=False, limitHits=0, perGenerationThreadLimit=8, queriesPending=False, total=0, version=1,
+        scope='First source-TID delivery per hook generation, owner queried on existing dispatch. TID reuse/delivery delay remain possible; later events referencing this observation do not prove unchanged ownership.')
+    return {'state': 'restorable', 'cursorVisibilityObserver': observer}
+
+
+TOUCHPAD_IDLE_EXIT_RELEASE_MARKER = 'touchpadIdleExitReleaseV1'
+TOUCHPAD_IDLE_CURSOR_CONTEXT_MARKER = 'touchpadIdleCursorContextV1'
+
+
+def _touchpad_initial_object_status(value, field, key, scope_bit):
+    if not isinstance(value, dict) or field not in value:
+        return None
+    marker, state = value[field], value.get('state')
+    if (value.get('event') != 'screen-touchpads-state' or value.get('callSite') != 'screenTouchpads.get' or
+            type(marker) is not int or marker != 1 or not isinstance(state, dict)):
+        return 'invalid-envelope'
+    mask = value.get('touchpadScopeDefaultsV1', 0)
+    if (key in state or
+            ('touchpadScopeDefaultsV1' in value and (type(mask) is not int or not 1 <= mask <= 15 or mask & scope_bit))):
+        return 'conflicting-inline-fields'
+    return 'restorable'
+
+
+def touchpad_idle_exit_release_projection(value):
+    status = _touchpad_initial_object_status(value, TOUCHPAD_IDLE_EXIT_RELEASE_MARKER, 'exitInputRelease', 8)
+    if status != 'restorable':
+        return {'state': status} if status else None
+    return {'state': 'restorable', 'exitInputRelease': dict(version=1, terminalAdmissionClosed=False,
+            rounds=0, requiredConsecutiveCleanRounds=3, verified=False, checks=[],
+            scope='Touchpad sender-owned signals, controlled sources and original window handles only',
+            driverReceiptProven=False, downstreamConsumptionProven=False)}
+
+
+def touchpad_idle_cursor_context_projection(value):
+    status = _touchpad_initial_object_status(value, TOUCHPAD_IDLE_CURSOR_CONTEXT_MARKER, 'cursorVisibilityContext', 1)
+    if status != 'restorable':
+        return {'state': status} if status else None
+    return {'state': 'restorable', 'cursorVisibilityContext': dict(version=1, capacity=16, total=0, gestures=0,
+            maxCapturesPerGesture=2, entries=[], cursorApiCallerProven=False, windowIdentityHistorical=False,
+            windowTextRetained=False, scope='Sequential current-window reads at first active Deck SHOWING/hidden pair only; '
+            'WindowFromPoint is context, not hardware hit delivery, cursor owner/API caller, historical process identity, or an atomic snapshot')}
+
+
+def fan_dispatch_begin_copies_projection(value):
+    if not isinstance(value, dict) or not isinstance(value.get('details'), dict):
+        return None
+    details = value['details']
+    marker = 'perFanBeginCopiesV1'
+    if marker not in details:
+        return None
+    if (value.get('eventName') != 'hc.fan-dispatch.begin' or type(value.get('schemaVersion')) is not int or
+            value['schemaVersion'] != 2 or type(value.get('diagnosticSchemaVersion')) is not int or
+            value['diagnosticSchemaVersion'] != 1 or type(details[marker]) is not int or details[marker] != 1):
+        return {'state': 'invalid-envelope'}
+    if 'perFan' in details:
+        return {'state': 'conflicting-inline-fields', 'fields': ['perFan']}
+    fan_ids = details.get('fanIds')
+    curves = ('requestedCurve', 'normalizedCurve') if 'normalizedCurve' in details else ('requestedCurve',)
+    defaults = ('transportResult', 'callbackResult', 'readback', 'readbackMatch', 'physicalObservation',
+                'physicalWindow', 'owner')
+    if (not isinstance(fan_ids, list) or len(fan_ids) > 8 or
+            any(not isinstance(fan, str) or not 0 < len(fan) <= 64 for fan in fan_ids) or
+            any(details.get(key) != 'not-observed' for key in defaults) or
+            any(not isinstance(details.get(key), list) or
+                any(type(point) not in (int, float) or (type(point) is float and not math.isfinite(point))
+                    for point in details[key]) for key in curves)):
+        return {'state': 'unsupported-details'}
+    per_fan = [dict(fanId=fan, **{key: details[key] for key in (*curves, *defaults)}) for fan in fan_ids]
+    return {'state': 'restorable', 'restoredFields': {'perFan': per_fan}}
+
+
+def fan_remote_settlement_resource_projection(value):
+    details = value.get('details') if isinstance(value, dict) else None
+    marker = 'resourceEvidenceAllReturnedV1'
+    if not isinstance(details, dict) or marker not in details:
+        return None
+    if (value.get('eventName') != 'power.remote-resource-settlement' or
+            type(value.get('schemaVersion')) is not int or value['schemaVersion'] != 2 or
+            type(value.get('diagnosticSchemaVersion')) is not int or value['diagnosticSchemaVersion'] != 1):
+        return {'state': 'unsupported-envelope'}
+    if 'resourceEvidence' in details:
+        return {'state': 'conflicting-inline-fields'}
+    if (type(details[marker]) is not int or details[marker] != 1 or details.get('outcome') != 'Returned' or
+            type(details.get('flags')) is not int or details['flags'] != 31 or details.get('delivery') != 'Acknowledged'):
+        return {'state': 'invalid-marker-or-settlement'}
+    return {'state': 'restorable', 'resourceEvidence': dict(references=0, workers=0, calls=0, sdk=0, leases=0,
+            deliveryAttempted=True, delivery='Acknowledged', finalFlags='AllReturned')}
+
+
+def screen_menu_route_projection(value):
+    marker = 'screenMenuRouteV1'
+    if not isinstance(value, dict) or value.get('event') != 'screen-standalone-special' or marker not in value:
+        return None
+    action = value.get('action')
+    if (value.get('phase') != 'completed' or value.get('signal') != 'steam-native-button' or
+            type(value[marker]) is not int or value[marker] != 1 or type(action) is not int or action not in (1, 2)):
+        return {'state': 'invalid-envelope'}
+    fields = dict(zip(('actionName', 'menu', 'handler'),
+        ('steam-quick-access', 'quick-access', 'OnQuickAccessButtonPressed') if action == 2 else
+        ('steam-main-menu', 'main', 'OnHomeButtonPressed')))
+    if conflicts := sorted(fields.keys() & value.keys()):
+        return {'state': 'conflicting-inline-fields', 'fields': conflicts}
+    return {'state': 'restorable', 'restoredFields': fields}
+
+
+def screen_menu_output_defaults_projection(value):
+    marker = 'screenMenuOutputDefaultsV1'
+    if not isinstance(value, dict) or value.get('event') != 'screen-standalone-special' or marker not in value:
+        return None
+    defaults = {'virtual': False, 'inputSubmitted': 0, 'focusChangedByYmcc': False}
+    if value.get('phase') != 'completed' or type(value[marker]) is not int or value[marker] != 1:
+        return {'state': 'invalid-envelope'}
+    if conflicts := sorted(defaults.keys() & value.keys()):
+        return {'state': 'conflicting-inline-fields', 'fields': conflicts}
+    return {'state': 'restorable', 'restoredFields': defaults}
+
+
+def foreground_refresh_writer_job_projection(value):
+    if not isinstance(value, dict) or value.get('event') not in (
+            'native-foreground-isolation', 'msi-native-foreground-isolation'):
+        return None
+    writer = value.get('nativeRefreshWriter')
+    marker = 'jobNameFromAttemptV1'
+    if not isinstance(writer, dict) or marker not in writer:
+        return None
+    attempt = writer.get('attemptId')
+    if (type(writer[marker]) is not int or writer[marker] != 1 or
+            writer.get('writerFence') != 'inherited-exclusive-owner-file-v1' or
+            type(attempt) is not str or not 0 < len(attempt) <= 100 or attempt in ('.', '..') or
+            re.fullmatch(r'[A-Za-z0-9_{}:.\-]+', attempt) is None):
+        return {'state': 'invalid-envelope'}
+    if 'jobName' in writer:
+        return {'state': 'conflicting-inline-fields', 'fields': ['jobName']}
+    return {'state': 'restorable', 'jobName': 'Local\\YMCC.Native.Refresh.' + attempt}
+
+
+def screen_menu_focus_cache_projection(value):
+    marker = 'afterFocusCacheFromBeforeV1'
+    key = 'steamFocusCache'
+    if not isinstance(value, dict) or value.get('event') != 'screen-standalone-special':
+        return None
+    target = value.get('menuTarget')
+    context = target.get('inputContext') if isinstance(target, dict) else None
+    if not isinstance(context, dict) or marker not in context:
+        return None
+    before, after = context.get('before'), context.get('after')
+    cache = before.get(key) if isinstance(before, dict) else None
+    if (value.get('phase') != 'completed' or type(context[marker]) is not int or context[marker] != 1 or
+            type(context.get('schema')) is not int or context['schema'] != 1 or
+            context.get('scope') != 'selected-overlay-cached-navigation' or
+            context.get('diagnosticOnly') is not True or context.get('atomic') is not False or
+            not isinstance(after, dict) or not isinstance(cache, dict) or len(cache) != 9 or
+            any(type(field) not in (str, int, bool, type(None)) for field in cache.values())):
+        return {'state': 'invalid-envelope'}
+    if key in after:
+        return {'state': 'conflicting-inline-fields', 'fields': [key]}
+    return {'state': 'restorable', 'afterSteamFocusCache': dict(cache)}
 
 
 def screen_menu_origin_projection(value):
@@ -842,10 +1164,13 @@ def payload_records(name, data, file_id, fmt):
     tdp_stream = not any(separator in name for separator in ('/', '!', '\\')) and canonical_name(name) in ('tdp.log', 'tdp-detail.log')
     tdp_helper_start_stream = TDP_HELPER_START_ROOT_MEMBER.fullmatch(name) is not None
     frontend_stream = FRONTEND_CANONICAL_MESSAGE_MEMBER.fullmatch(name) is not None
+    steam_recovery_stream = STEAM_RECOVERY_ROOT_MEMBER.fullmatch(name) is not None
     native_projection_stream = NATIVE_FILE_PROJECTION_MEMBER.fullmatch(name) is not None
     target_return_stream = native_projection_stream or TARGET_RETURN_MIRROR_MEMBER.fullmatch(name) is not None
     gyro_storage_stream = native_projection_stream or GYRO_FILE_PROJECTION_MEMBER.fullmatch(name) is not None
     virtual_journal_stream = name == 'virtual-adaptation.log'
+    fan_host_stream = not any(separator in name for separator in ('/', '!', '\\')) and canonical_name(name) in (
+        'fan-host-fault.log', 'yeman-fan-host-runtime.log')
     battery_client_stream = BATTERY_CLIENT_IDENTITY_MEMBER.fullmatch(name) is not None
     line, offset, continued = 1, 0, False
     while True:
@@ -866,6 +1191,16 @@ def payload_records(name, data, file_id, fmt):
                 try:
                     row['value'] = evidence_json_loads(text.removeprefix('\ufeff') if offset == 0 else text)
                     row['record'] = 'json_record'
+                    if steam_recovery_stream:
+                        projection = steam_recovery_terminal_copy_projection(row['value'])
+                        if projection is not None:
+                            row['steamRecoveryTerminalCopy'] = projection
+                        projection = steam_recovery_dual_terminal_copies_projection(row['value'])
+                        if projection is not None:
+                            row['steamRecoveryDualTerminalCopies'] = projection
+                        projection = steam_recovery_result_copy_projection(row['value'])
+                        if projection is not None:
+                            row['steamRecoveryResultCopy'] = projection
                     if tdp_helper_start_stream:
                         projection = tdp_helper_start_context_projection(row['value'])
                         if projection is not None:
@@ -915,6 +1250,27 @@ def payload_records(name, data, file_id, fmt):
                         projection = screen_menu_origin_projection(row['value'])
                         if projection is not None:
                             row['screenMenuOrigin'] = projection
+                        projection = screen_menu_output_defaults_projection(row['value'])
+                        if projection is not None:
+                            row['screenMenuOutputDefaults'] = projection
+                        projection = screen_menu_route_projection(row['value'])
+                        if projection is not None:
+                            row['screenMenuRoute'] = projection
+                        projection = screen_menu_focus_cache_projection(row['value'])
+                        if projection is not None:
+                            row['screenMenuFocusCache'] = projection
+                        projection = foreground_refresh_writer_job_projection(row['value'])
+                        if projection is not None:
+                            row['foregroundRefreshWriterJob'] = projection
+                        projection = touchpad_idle_cursor_observer_projection(row['value'])
+                        if projection is not None:
+                            row['touchpadIdleCursorObserver'] = projection
+                        projection = touchpad_idle_exit_release_projection(row['value'])
+                        if projection is not None:
+                            row['touchpadIdleExitRelease'] = projection
+                        projection = touchpad_idle_cursor_context_projection(row['value'])
+                        if projection is not None:
+                            row['touchpadIdleCursorContext'] = projection
                         projection = ui_output_scope_projection(row['value'])
                         if projection is not None:
                             row['uiOutputScope'] = projection
@@ -930,9 +1286,28 @@ def payload_records(name, data, file_id, fmt):
                         projection = physical_identity_scope_projection(row['value'])
                         if projection is not None:
                             row['physicalIdentityScope'] = projection
+                        projection = physical_identity_hid_path_projection(row['value'])
+                        if projection is not None:
+                            row['physicalIdentityHidPath'] = projection
+                        projection = physical_identity_selection_paths_projection(row['value'])
+                        if projection is not None:
+                            row['physicalIdentitySelectionPaths'] = projection
                         projection = rog_discovery_scope_projection(row['value'])
                         if projection is not None:
                             row['rogDiscoveryScope'] = projection
+                        projection = rog_tree_noise_scope_projection(row['value'])
+                        if projection is not None:
+                            row['rogTreeNoiseScope'] = projection
+                        projection = input_host_dequeue_reason_projection(row['value'])
+                        if projection is not None:
+                            row['inputHostDequeueReason'] = projection
+                    if fan_host_stream:
+                        projection = fan_dispatch_begin_copies_projection(row['value'])
+                        if projection is not None:
+                            row['fanDispatchBeginCopies'] = projection
+                        projection = fan_remote_settlement_resource_projection(row['value'])
+                        if projection is not None:
+                            row['fanRemoteSettlementResource'] = projection
                     if virtual_journal_stream:
                         projection = virtual_journal_writer_copies(row['value'])
                         if projection is not None:

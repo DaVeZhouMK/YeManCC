@@ -31,6 +31,7 @@ struct Facts {
     std::uint64_t identityRevision=0,processEpoch=0,accountEpoch=0;
     // Rejection-only expectation from Native. Not a lease or action permission.
     std::uint64_t actionPowerGeneration=0,actionPowerSequence=0,actionPowerSerial=0;
+    std::uint64_t readRevocationSerial=0;
 };
 // Source authority is supplied only by the public Steam owner. Metadata
 // cannot construct a lease or implement current() from a retained JSON value.
@@ -58,6 +59,7 @@ inline Json encode(const Facts& f){
         {"uiAccount",f.uiAccount},{"uiAccountKnown",f.uiAccountKnown},{"identityRevision",f.identityRevision},
         {"processEpoch",f.processEpoch},{"accountEpoch",f.accountEpoch},
         {"actionPowerGeneration",f.actionPowerGeneration},{"actionPowerSequence",f.actionPowerSequence},{"actionPowerSerial",f.actionPowerSerial}};
+    if(f.readRevocationSerial)result["readRevocationSerial"]=f.readRevocationSerial;
     if(f.requested&StartupWindow)result["startupWindow"]={
         {"known",f.startupWindow.known},{"completed",f.startupWindow.completed},{"window",f.startupWindow.window},{"pid",f.startupWindow.pid},
         {"birth",f.startupWindow.processBirth},{"observedAt",f.startupWindow.observedAt},
@@ -76,6 +78,7 @@ inline std::optional<Facts> decode(const Json& value,std::uint32_t requested){
         auto text=[&](const Json& n)->std::string{if(!n.is_string())throw 0;auto s=n.get<std::string>();if(s.size()>131072||s.find('\0')!=std::string::npos)throw 0;return s;};
         if(number("version",UINT32_MAX)!=protocol||number("requested",UINT32_MAX)!=requested)return {};
         Facts f;f.requested=requested;f.observedAt=number("observedAt",UINT64_MAX);
+        if(value.contains("readRevocationSerial"))f.readRevocationSerial=number("readRevocationSerial",INT64_MAX);
         const auto& list=value.at("installations");if(!list.is_array()||list.size()>7)return {};
         for(const auto& c:list){if(!c.is_object()||!c.at("error").is_number_unsigned())return {};
             const auto error=c.at("error").get<std::uint64_t>();if(error>UINT32_MAX)return {};

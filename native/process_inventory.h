@@ -20,6 +20,21 @@
 // an action or replace a consumer's live handle, birth, path or owner checks.
 namespace ymcc::processInventory {
 using Query = NTSTATUS (NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+#ifdef YMCC_IPC_PEAK_DIAGNOSTICS
+namespace ipcPeak {
+struct Counts {
+    unsigned basicCalls = 0, detailCalls = 0, basicSizeRetries = 0, detailSizeRetries = 0;
+    unsigned fullSnapshots = 0, fullReasonMask = 0;
+    const char* request = "not-admitted";
+};
+inline thread_local Counts* current = nullptr;
+enum FullReason : unsigned {
+    Cold = 1, Rules = 2, Invalidated = 4, ForegroundEntry = 8, ReaderChanged = 16,
+    BasicUnavailable = 32, PreviousUnavailable = 64, SelectiveFailed = 128,
+    ForegroundRefreshFailed = 256, WorkingSetDue = 512, TopologyChanged = 1024
+};
+}
+#endif
 inline constexpr ULONGLONG currentTime = (std::numeric_limits<ULONGLONG>::max)();
 enum class Status { Complete, Unavailable, Failed };
 struct Entry {
@@ -310,6 +325,12 @@ class Store {
             ULONG returned = 0;
             const NTSTATUS status = query(static_cast<SYSTEM_INFORMATION_CLASS>(252),
                 scratch_.data(), static_cast<ULONG>(scratch_.size()), &returned);
+#ifdef YMCC_IPC_PEAK_DIAGNOSTICS
+            if (auto* counts = ipcPeak::current) {
+                ++counts->basicCalls;
+                if (attempt) ++counts->basicSizeRetries;
+            }
+#endif
             if (status >= 0) {
                 if (!returned || returned > scratch_.size()) {
                     error = ERROR_INVALID_DATA;
@@ -353,14 +374,21 @@ class Store {
             snapshot.error = ERROR_NOT_SUPPORTED;
             return;
         }
-        // Original class5 limits and growth: 1 MiB, 64 MiB, four attempts,
+        // Start at 2 MiB to avoid a common size retry on busy desktops.
+        // Keep the 64 MiB limit and four attempts,
         // max(double capacity, returned + 64 KiB); only the two size statuses retry.
-        constexpr std::size_t initialBytes = 1024 * 1024, maxBytes = 64 * 1024 * 1024;
+        constexpr std::size_t initialBytes = 2 * 1024 * 1024, maxBytes = 64 * 1024 * 1024;
         if (detailsScratch_.empty()) detailsScratch_.resize(initialBytes);
         for (unsigned attempt = 0; attempt != 4; ++attempt) {
             ULONG returned = 0;
             const NTSTATUS status = query(SystemProcessInformation, detailsScratch_.data(),
                 static_cast<ULONG>(detailsScratch_.size()), &returned);
+#ifdef YMCC_IPC_PEAK_DIAGNOSTICS
+            if (auto* counts = ipcPeak::current) {
+                ++counts->detailCalls;
+                if (attempt) ++counts->detailSizeRetries;
+            }
+#endif
             if (status >= 0) {
                 if (!returned || returned > detailsScratch_.size() ||
                     !detail::parseDetailRows(detailsScratch_.data(), returned, detailRows_)) {

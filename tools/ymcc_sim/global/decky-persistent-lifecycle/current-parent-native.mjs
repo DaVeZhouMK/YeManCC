@@ -28,11 +28,19 @@ const directed=args.includes('--native-case');
 const nativeId=directed?get('--native-case'):null;
 const needsReadyConsumer=nativeId===nativeReadyId;
 const consumerDirected=args.includes('--consumer-case');
+const nativeFlags=['--evidence-dir','--workspace-dir'];
+const consumerFlags=['--consumer-native','--consumer-native-sha256','--consumer-output'];
+const consume=consumerDirected||consumerFlags.some(flag=>args.includes(flag));
 function exactFlags(names){const seen=new Set();assert.equal(args.length,names.length*2,'DIRECTED_ARGUMENTS_REQUIRED');for(let i=0;i<args.length;i+=2){assert(names.includes(args[i])&&!seen.has(args[i])&&args[i+1]&&!args[i+1].startsWith('--'),'DIRECTED_ARGUMENT_INVALID');seen.add(args[i]);}}
 function checkedNative(file,digest){const bytes=fs.readFileSync(file);assert.equal(crypto.createHash('sha256').update(bytes).digest('hex'),digest,'CONSUMER_NATIVE_RECEIPT_CHANGED');const value=JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/,''));assert.equal(value.schemaVersion,1);assert(Array.isArray(value.cases));return value;}
-if(directed){exactFlags(['--evidence-dir','--workspace-dir','--native-case']);assert([nativeReadyId,nativeStopFallbackId].includes(nativeId),'NATIVE_CASE_UNKNOWN');}
-if(consumerDirected){exactFlags(['--consumer-native','--consumer-native-sha256','--consumer-output','--consumer-case']);assert.equal(get('--consumer-case'),consumerReadyId,'CONSUMER_CASE_UNKNOWN');}
-if(get('--consumer-native')){
+if(consume){
+ exactFlags(consumerDirected?[...consumerFlags,'--consumer-case']:consumerFlags);
+ if(consumerDirected)assert.equal(get('--consumer-case'),consumerReadyId,'CONSUMER_CASE_UNKNOWN');
+}else{
+ exactFlags(directed?[...nativeFlags,'--native-case']:nativeFlags);
+ if(directed)assert([nativeReadyId,nativeStopFallbackId].includes(nativeId),'NATIVE_CASE_UNKNOWN');
+}
+if(consume){
  const native=checkedNative(get('--consumer-native'),get('--consumer-native-sha256'));
  const {lifecycleConsumerTests}=await import('./consumer-selftest.mjs');
  if(consumerDirected){assert.deepEqual(native.cases.map(row=>row.id),[nativeReadyId],'DIRECTED_NATIVE_CASE_MEMBERSHIP');assert.equal(native.cases[0].passed,true,'DIRECTED_NATIVE_READY_NOT_PROVEN');}

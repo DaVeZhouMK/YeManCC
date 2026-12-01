@@ -3,6 +3,10 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 export const MODULE='tools/ymcc_sim/global/controller-priority';
 export const REPO=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../../..');
+const runtimeReceiptSources=Object.freeze([
+ 'tools/external_controller_priority_runtime_selftest.ps1','tools/external_controller_priority_runtime_selftest.cpp',
+ 'native/external_controller_priority_runtime.h','native/external_controller_priority_policy.h','native/external_controller_priority_ledger.h','deps/json/json.hpp',
+]);
 export const CASES=Object.freeze({
  'controller.external-priority-policy':{
   kind:'policy',title:'Actual external-controller arbitration: identity, timing, disconnect and negative admission',
@@ -13,7 +17,8 @@ export const CASES=Object.freeze({
  'controller.external-priority-runtime':{
   kind:'runtime',title:'Actual external-controller priority runtime: takeover, disconnect, owned return and sample-generation fences',
   script:'tools/external_controller_priority_runtime_selftest.ps1',
-  sources:['tools/external_controller_priority_runtime_selftest.ps1','tools/external_controller_priority_runtime_selftest.cpp','native/external_controller_priority_runtime.h','native/external_controller_priority_policy.h','native/external_controller_priority_ledger.h','deps/json/json.hpp'],
+  receiptSources:runtimeReceiptSources,
+  sources:[...runtimeReceiptSources,'native/monitor_game_rule_notify.h'],
   minimum:33,fault:{path:'native/external_controller_priority_runtime.h',before:'c.power!=currentPowerGeneration() || g_powerLifecycle.load()!=PowerLifecycle::Ready)return false;',after:'false || g_powerLifecycle.load()!=PowerLifecycle::Ready)return false;'},
  },
 });

@@ -45,7 +45,7 @@ const nativeOwnerOnly=process.argv[5]==='--native-owner-only'||nativeOwnerRearmO
 if(process.argv.length>6||(process.argv[5]&&!sharedReadyOnly&&!backgroundReadyOnly&&!nativeOwnerOnly))throw Error('Invalid explicit Fan wake IPC selection');
 const selected=p=>beforeRoot&&['api.ts','fanHost.ts'].includes(path.basename(p))?path.join(beforeRoot,path.basename(p).replace('.ts','.before.ts')):path.join(project,p);
 const appSource=fs.readFileSync(path.join(project,'src/App.vue'),'utf8');
-const appSuspendObserver=appSource.match(/function onFanPhysicalSuspending\(e: Event\): void \{[\s\S]*?\n\}/)?.[0];
+const appSuspendObserver=appSource.match(/function onFanPhysicalSuspending\([^\n]+\n[\s\S]*?\n\}/)?.[0];
 const appPublicSuspendPath=['powerEventGeneration','notePowerTransitionGeneration','onPowerSuspending']
  .map(name=>{const node=appSource.match(new RegExp('function '+name+'\\([^\\n]+\\n[\\s\\S]*?\\n\\}'))?.[0];assert(node,'actual public suspend function missing: '+name);return node;}).join('\n');
 assert(appSuspendObserver,'actual root Fan suspend observer missing');
@@ -62,13 +62,16 @@ assert(autoStartSource.includes('fanHostLifecycle.start(')&&appReadyObserver&&ap
 const viewPath=process.argv[4]?path.resolve(process.argv[4]):path.join(project,'src/views/FanView.vue');
 const viewSource=fs.readFileSync(viewPath,'utf8');
 const viewFunction=name=>{const match=viewSource.match(new RegExp('(?:async )?function '+name+'\\([\\s\\S]*?\\n\\}'));assert(match,'actual page function missing: '+name);return match[0];};
-const pageFunctions=['onFanPowerSuspending','ensureSupported','confirmFanHostBeforeWrite','commitControlCurve','publishControlIntent','hostHasLiveControl'].map(viewFunction).join('\n');
+const pageSuspendObserver=viewFunction('onFanPowerSuspending');
+const pageFunctions=[pageSuspendObserver,
+ ...(pageSuspendObserver.includes('retireFanPagePowerWork(')?[viewFunction('retireFanPagePowerWork')]:[]),
+ ...['ensureSupported','confirmFanHostBeforeWrite','commitControlCurve','publishControlIntent','hostHasLiveControl'].map(viewFunction)].join('\n');
 const observerModule=`export function makeFanWakeApp(fanHostLifecycle: any, curve: any[], settings: {on:boolean; readBarrier?:Promise<void>}, sharedPower: any) {
  const aiFanMockActive=false, resumeLifecycleActive=true;
  let latestResumeGeneration=4, resumeRetryTimer=null, resumeVideoTimer=null;
  const resumeRetryCounts=new Map(),resumeQueue={invalidate(){}},tdpRuntimeStore={invalidatePower(){}};
  const suspendBackgroundVideo=()=>{};
- const {getSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,onSharedPowerLifecycle,invoke}=sharedPower;
+ const {getSharedPowerLifecycle,isSharedFanSuspendSuperseded,isSharedPowerLifecycleAdmitted,onSharedPowerLifecycle,invoke}=sharedPower;
  const readSettingsSection=async<T>()=>{if(settings.readBarrier)await settings.readBarrier;return {fanControl:settings.on};}, readBootModeFanIntent=async()=>null;
  const getFanFeatureSettings=()=>({featureEnabled:true,preset:'balanced'}),getFanPresetCurve=()=>curve;
  const fanDiagnosticLog=()=>{};
@@ -83,7 +86,7 @@ const observerModule=`export function makeFanWakeApp(fanHostLifecycle: any, curv
   return sharedPower.onSharedPowerLifecycle(onSharedFanWake,${appFanWakeSubscription});
  }};
 }
-export function makeFanPage(fanHostLifecycle:any, curve:any[]) {
+export function makeFanPage(fanHostLifecycle:any, curve:any[], {isSharedFanSuspendSuperseded}:any) {
  const ref=(value:any)=>({value}), FAN_FORCE_PREVIEW=false;
  let controlCommitEpoch=1, fanPowerGeneration=fanHostLifecycle.coordinatorSnapshot.powerGeneration;
  let fanSuspendBoundary=false,fanWakeProtectionDeadline=0,fanControlSwitchProtectionDeadline=0;
@@ -100,7 +103,7 @@ const observerBundle=await build({stdin:{contents:observerModule,loader:'ts'},bu
 const files=['src/App.vue','src/views/FanView.vue','src/bridge/api.ts','src/bridge/fanHost.ts','src/bridge/ipc.ts','src/bridge/hardwareCoordinator.ts','src/bridge/powerLifecycleState.ts','tools/fixtures/fan_no_io_host.ts','tools/fan_manual_wake_ipc_selftest.mjs'];
 const hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const binding=files.map(p=>({path:p==='src/views/FanView.vue'?viewPath:selected(p),sha256:hash(p==='src/views/FanView.vue'?viewPath:selected(p))}));
-const bundle=await build({stdin:{contents:"export {powerLifecycle} from './src/bridge/api';export {FanApiError,HttpFanApiAdapter} from './src/bridge/fanApi';export {FanHostLifecycle} from './src/bridge/fanHost';export {NoIoHost} from './tools/fixtures/fan_no_io_host';export {invoke,rejectAllPending} from './src/bridge/ipc';export {onSharedPowerLifecycle,getSharedPowerLifecycle,isSharedPowerLifecycleAdmitted} from './src/bridge/powerLifecycleState';",resolveDir:project,sourcefile:'fan-manual-wake-ipc-entry.ts'},bundle:true,write:false,format:'iife',globalName:'FanTest',platform:'browser',target:'es2022',define:{'import.meta.env':'{}'},plugins:beforeRoot?[{name:'bound-before-image',setup(b){b.onLoad({filter:/[\\/]src[\\/]bridge[\\/](?:api|fanHost)\.ts$/},a=>({contents:fs.readFileSync(selected(path.relative(project,a.path)),'utf8'),loader:'ts',resolveDir:path.dirname(a.path)}));}}]:[]});
+const bundle=await build({stdin:{contents:"export {powerLifecycle} from './src/bridge/api';export {FanApiError,HttpFanApiAdapter} from './src/bridge/fanApi';export {FanHostLifecycle} from './src/bridge/fanHost';export {NoIoHost} from './tools/fixtures/fan_no_io_host';export {invoke,rejectAllPending} from './src/bridge/ipc';export {onSharedPowerLifecycle,getSharedPowerLifecycle,isSharedFanSuspendSuperseded,isSharedPowerLifecycleAdmitted} from './src/bridge/powerLifecycleState';",resolveDir:project,sourcefile:'fan-manual-wake-ipc-entry.ts'},bundle:true,write:false,format:'iife',globalName:'FanTest',platform:'browser',target:'es2022',define:{'import.meta.env':'{}'},plugins:beforeRoot?[{name:'bound-before-image',setup(b){b.onLoad({filter:/[\\/]src[\\/]bridge[\\/](?:api|fanHost)\.ts$/},a=>({contents:fs.readFileSync(selected(path.relative(project,a.path)),'utf8'),loader:'ts',resolveDir:path.dirname(a.path)}));}}]:[]});
 const code=bundle.outputFiles[0].text;
 function fixture(mode='ack',factoryType='HandheldCompanion.Devices.OneXPlayerX1Mini',qualifiedReceipts=false,readActivity=async()=>null){
  let now=0,id=0,listener,manuals=0,heldReply,rootObserver,releaseCleanup,appWake,pageApi,pageVisible=false;
@@ -290,7 +293,7 @@ function fixture(mode='ack',factoryType='HandheldCompanion.Devices.OneXPlayerX1M
   CustomEvent:class extends Event{constructor(t,i){super(t);this.detail=i?.detail;}},setTimeout:win.setTimeout,clearTimeout:clear,setInterval:win.setInterval,clearInterval:clear,
    URL,TextEncoder,TextDecoder,AbortController,crypto:webcrypto,performance:{now:()=>now},structuredClone,queueMicrotask});
  vm.runInContext(code,context,{timeout:5000});vm.runInContext(observerBundle.outputFiles[0].text,context,{timeout:5000});const api=context.FanTest;
- const notifySuspend=(detail,type='ipc:fan.suspending')=>{rootObserver({detail});if(pageVisible)pageApi.onFanPowerSuspending(new context.CustomEvent(type,{detail}));};
+ const notifySuspend=(detail,type='ipc:fan.suspending')=>{rootObserver(detail);if(pageVisible)pageApi.onFanPowerSuspending(new context.CustomEvent(type,{detail}));};
  const observe=p=>{const result={status:'pending',value:undefined,error:null};void p.then(v=>{result.status='fulfilled';result.value=v;},e=>{result.status='rejected';result.error=String(e);});return result;};
  async function flush(){for(let n=0;n<80;n++)await Promise.resolve();await new Promise(setImmediate);}
  async function advance(ms){await flush();const target=now+ms;for(let n=0;n<1000;n++){const row=[...timers.entries()].filter(([,t])=>t.due<=target).sort((a,b)=>a[1].due-b[1].due)[0];if(!row)break;const [key,t]=row;now=t.due;if(t.period)t.due+=t.period;else timers.delete(key);t.fn();await flush();}now=target;await flush();}
@@ -314,7 +317,7 @@ function fixture(mode='ack',factoryType='HandheldCompanion.Devices.OneXPlayerX1M
    },stop:async()=>{}},onControlDisplay(){}});
   appWake=context.FanRootObserver.makeFanWakeApp(life,curve,settings,api);rootObserver=appWake.onFanPhysicalSuspending;
   if(mode!=='crash-fresh-mount'){life.setPowerGeneration(3);life.observePowerBoundary('resume-ready',3);}if(startHost)await life.start();
-  if(coldWake){native={...native,generation:4,phase:'resuming',resumeReady:false,hardwareWritesAllowed:false};if(mode!=='crash-fresh-mount'){life.setPowerGeneration(4);life.observePowerBoundary('resuming',4);}host.calls=[];pageApi=context.FanRootObserver.makeFanPage(life,curve);return;}
+  if(coldWake){native={...native,generation:4,phase:'resuming',resumeReady:false,hardwareWritesAllowed:false};if(mode!=='crash-fresh-mount'){life.setPowerGeneration(4);life.observePowerBoundary('resuming',4);}host.calls=[];pageApi=context.FanRootObserver.makeFanPage(life,curve,api);return;}
   await life.apply(curve);
   native={...native,generation:4,phase:'suspended',resumeReady:false,hardwareWritesAllowed:false};
   life.setPowerGeneration(4);life.observePowerBoundary('suspending',4);await life.suspend();await host.suspend();host.generation=4;host.lease=null;host.calls=[];
@@ -325,7 +328,9 @@ function fixture(mode='ack',factoryType='HandheldCompanion.Devices.OneXPlayerX1M
   let release,fail;settings.readBarrier=new Promise((resolve,reject)=>{release=resolve;fail=reject;});
   return error=>{settings.readBarrier=null;if(error)fail(error);else release();};
  };
- return {api,calls,timers,flush,advance,observe,boot,begin,done,curve,publishFanWake,hintPowerScope,get host(){return host;},get life(){return life;},get starts(){return starts;},get manuals(){return manuals;},get native(){return native;},auto(reason='boot'){return observe(appWake.ensureFanAutoStart(reason,reason==='resume'?4:0));},rootReady(generation=4){appWake.onFanResumeReady(generation);},rootCommittedReady(generation=4){appWake.requestFanCommittedResume(generation);},rootPublicSuspend(generation){appWake.onPowerSuspending({detail:{generation}});},watchSharedWake(){return appWake.watchSharedWake();},publishShared(patch){shared={...shared,...patch};listener?.({data:{event:'power.lifecycleChanged',data:{...shared}}});},setPreference(on){settings.on=on;},setNative(v){native={...native,...v};},pageBegin(){pageVisible=true;return observe(pageApi.begin());},get page(){return pageApi.snapshot();},pageSuspend(detail,type='ipc:fan.suspending'){pageApi.onFanPowerSuspending(new context.CustomEvent(type,{detail}));},rootSuspend(detail,type){notifySuspend(detail,type);},releaseCleanup(){releaseCleanup?.();},lateReply(){heldReply?.();},failFanReads(count){failedFanReads=count;},holdNextFanRead(){holdFanRead=true;},releaseFanRead(){assert(heldFanRead,'a real Fan read must be in flight');const reply=heldFanRead;heldFanRead=undefined;reply();},holdStartupPreference};
+ const wireFanSuspend=detail=>listener?.({data:{event:'fan.suspending',data:detail}});
+ const watchPageClose=()=>api.onSharedPowerLifecycle(()=>{},{onFanSuspending:detail=>pageApi.onFanPowerSuspending(new context.CustomEvent('ipc:fan.suspending',{detail}))});
+ return {api,calls,timers,flush,advance,observe,boot,begin,done,curve,publishFanWake,hintPowerScope,wireFanSuspend,watchPageClose,get host(){return host;},get life(){return life;},get starts(){return starts;},get manuals(){return manuals;},get native(){return native;},auto(reason='boot'){return observe(appWake.ensureFanAutoStart(reason,reason==='resume'?4:0));},rootReady(generation=4){appWake.onFanResumeReady(generation);},rootCommittedReady(generation=4){appWake.requestFanCommittedResume(generation);},rootPublicSuspend(generation){appWake.onPowerSuspending({detail:{generation}});},watchSharedWake(){return appWake.watchSharedWake();},publishShared(patch){shared={...shared,...patch};listener?.({data:{event:'power.lifecycleChanged',data:{...shared}}});},setPreference(on){settings.on=on;},setNative(v){native={...native,...v};},pageBegin(){pageVisible=true;return observe(pageApi.begin());},get page(){return pageApi.snapshot();},pageSuspend(detail,type='ipc:fan.suspending'){pageApi.onFanPowerSuspending(new context.CustomEvent(type,{detail}));},rootSuspend(detail,type){notifySuspend(detail,type);},releaseCleanup(){releaseCleanup?.();},lateReply(){heldReply?.();},failFanReads(count){failedFanReads=count;},holdNextFanRead(){holdFanRead=true;},releaseFanRead(){assert(heldFanRead,'a real Fan read must be in flight');const reply=heldFanRead;heldFanRead=undefined;reply();},holdStartupPreference};
 }
 const results=[];
 async function check(name,run){if(nativeOwnerCancelOnly&&!name.startsWith('native-owner cancel '))return;if(nativeOwnerRearmOnly&&!name.startsWith('native-owner real HTTP'))return;if(nativeOwnerOnly&&!name.startsWith('native-owner '))return;if(sharedReadyOnly&&!name.startsWith('shared-ready '))return;if(backgroundReadyOnly&&!name.startsWith('background-ready '))return;try{const facts=await run();results.push({name,ok:true,...(facts?{facts}:{})});console.log('PASS '+name);}catch(error){results.push({name,ok:false,error:String(error)});console.log('FAIL '+name+': '+error);}}
@@ -372,6 +377,36 @@ await check('delayed Close catchup preserves the first start before and after it
   assert.equal(f.life.controlReady,true);
   assert.deepEqual(f.host.calls,calls,'late catchup must not reopen or replay the confirmed write');
  }finally{await f.done();}
+});
+for(const fanOnly of [false,true])await check('shared-ready completed Fan Close supersedes a late same-generation suspend during readback'+(fanOnly?' (scoped delivery first)':''),async()=>{
+ const f=fixture('ack','HandheldCompanion.Devices.GPDWin5',true);
+ let stop,stopPage;
+ try{
+  await f.boot(true);stop=f.watchSharedWake();stopPage=f.watchPageClose();await f.flush();
+  f.setNative({generation:4,phase:'ready',known:true,resumeReady:true,hardwareWritesAllowed:true,notificationPending:false});
+  await f.host.resume({generation:4});
+  f.holdNextFanRead();
+  if(fanOnly)f.publishFanWake({fanWakeGeneration:4,publicationRevision:2});
+  else f.publishShared({fanWakeGeneration:4,publicationRevision:2});
+  await f.flush();
+  if(fanOnly)assert.equal(f.api.getSharedPowerLifecycle()?.fanWakeGeneration,undefined,'scoped delivery must leave ordinary authority unchanged');
+  assert.notEqual(f.life.coordinatorSnapshot.wakeReadyGeneration,4,'fixture must hold the local Ready read');
+  assert(!f.host.calls.includes('enable'),'a public fact cannot bypass the local readiness read');
+  const before=f.life.coordinatorSnapshot,rev=f.life.controlIntentRevision,page=f.page;
+  const delayed={generation:4,scope:'fan-only',resumeCatchup:false};
+  f.wireFanSuspend(delayed);await f.flush();
+  assert.deepEqual({coordinator:f.life.coordinatorSnapshot,rev:f.life.controlIntentRevision,page:f.page},
+   {coordinator:before,rev,page},'the completed boundary cannot be reopened by its delayed Close notice');
+  f.releaseFanRead();await f.advance(2500);
+  assert.equal(f.host.calls.filter(v=>v==='enable').length,1);
+  assert.equal(f.manuals,0);
+  f.setNative({generation:5,phase:'suspended',resumeReady:false,hardwareWritesAllowed:false});
+  const next={...delayed,generation:5};
+  f.wireFanSuspend(next);f.wireFanSuspend(next);await f.flush();
+  assert.equal(f.life.coordinatorSnapshot.powerGeneration,5);
+  assert.equal(f.page.controlCommitEpoch,page.controlCommitEpoch+1);
+  assert.equal(f.host.calls.filter(v=>v==='enable').length,1);
+ }finally{stopPage?.();stop?.();await f.done();}
 });
 await check('duplicate catchup while Close is pending has no second native request or write',async()=>{const f=fixture('wake-cleanup');try{await f.boot(true);const p=await f.begin();await f.flush();const revision=f.life.controlIntentRevision;for(let n=0;n<4;n++)f.rootSuspend({generation:4,scope:'fan-only',resumeCatchup:true});assert.equal(f.life.controlIntentRevision,revision);assert(!f.host.calls.includes('enable'));f.releaseCleanup();await f.advance(1200);assert.equal(p.status,'fulfilled',p.error??'duplicate catchup blocked start');assert.equal(f.host.calls.filter(c=>c==='enable').length,1);assert.equal(f.manuals,1);assert.equal(f.starts,1);}finally{await f.done();}});
 await check('stale cleanup generation cannot cancel a current pending start',async()=>{const f=fixture('wake-cleanup');try{await f.boot(true);const p=await f.begin();await f.flush();const revision=f.life.controlIntentRevision;f.rootSuspend({generation:3,scope:'fan-only',resumeCatchup:true});assert.equal(f.life.controlIntentRevision,revision);f.releaseCleanup();await f.advance(1200);assert.equal(p.status,'fulfilled',p.error??'stale catchup blocked start');assert.equal(f.host.calls.filter(c=>c==='enable').length,1);}finally{await f.done();}});
@@ -2109,6 +2144,27 @@ for(const [route,outcome] of [['idle','regrant'],['idle','off'],['idle','new-sle
   assert.deepEqual(counts,{open:1,events:writes,acquire:writes,enable:writes});
   assert.equal(f.starts,1);assert.equal(f.manuals,0);assert(!f.life.recoveryActive);return counts;
  }finally{release?.();await nativeDone(f);}
+});
+for(const step of ['open','events'])for(const retire of [false,true])await check('native-owner real HTTP AC replay public read after '+step+': '+(retire?'retired':'current'),async()=>{
+ const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5',true);try{
+  await nativeBoot(f);f.life.adapter=new f.api.HttpFanApiAdapter('http://127.0.0.1:8765','0123456789abcdef'.repeat(4));
+  await f.host.resume({generation:4});
+  f.setNative({known:true,phase:'ready',resumeReady:true,hardwareWritesAllowed:true,physicalWakeObserved:true});f.rootReady();
+  await f.advance(1800);assert.equal(f.host.calls.filter(c=>c==='enable').length,1);
+  f.host.calls=[];
+  // Keep the established curve/owner, with a session that needs the next handshake step.
+  f.life.opened=f.host.opened=step==='events';f.life.eventsOpened=f.host.events=false;f.life.lease=f.host.lease=null;
+  const method=step==='open'?'open':'openEvents',perform=f.host[method].bind(f.host);
+  f.host[method]=async()=>{const result=await perform();f.holdNextFanRead();return result;};
+  let current=true;
+  const work=f.observe(f.life.reapplyActiveCurve('ac-changed',()=>current));await f.flush();
+  current=!retire;f.host[method]=perform;f.releaseFanRead();await f.advance(500);
+  assert.equal(work.status,'fulfilled');
+  assert.deepEqual(f.host.calls.filter(c=>['open','events','acquire','enable'].includes(c)),
+    retire?[step]:[...(step==='open'?['open']:[]),'events','acquire','enable']);
+  assert(!f.life.recoveryActive);
+  return {step,calls:f.host.calls};
+ }finally{await nativeDone(f);}
 });
 for(const outcome of ['awake','regrant','off','new-sleep','scope-replaced'])await check('native-owner real HTTP AC replay behind heartbeat keeps public wake authority: '+outcome,async()=>{
  const f=fixture('native-owner','HandheldCompanion.Devices.GPD.GPDWin5',true);let release;try{

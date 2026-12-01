@@ -293,7 +293,7 @@
                 </div>
               </section>
             </div>
-            <button id="edit-repair-steam-artwork" class="button hidden" type="button">修复本卡 Steam 素材</button>
+            <button id="edit-repair-steam-artwork" class="button hidden" type="button">同步 Steam 素材</button>
             <p id="artwork-status" class="form-help hidden"></p>
           </section>
           <form id="identity-form" class="edit-form">
@@ -322,6 +322,13 @@
                     <option value="non-game">不加入</option>
                   </select></label
                 >
+                <div class="field" role="group" aria-labelledby="edit-steam-label">
+                  <span id="edit-steam-label">Steam 状态</span>
+                  <div class="edit-steam-state-row">
+                    <span id="edit-steam-membership" class="badge warn" role="status">未确认</span>
+                    <button id="edit-remove-from-steam" class="button ghost hidden" type="button">移出 Steam</button>
+                  </div>
+                </div>
               </section>
               <section class="edit-detail-block edit-identity-block">
                 <label class="field" data-edit-row="name"
@@ -408,7 +415,7 @@
                 type="button"
               >
                 加入Steam</button
-              ><button
+              ><button id="edit-remove-game" class="button danger" type="button">删除记录</button><button
                 id="edit-back-button"
                 class="button"
                 type="button"

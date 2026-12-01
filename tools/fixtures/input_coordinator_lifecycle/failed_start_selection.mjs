@@ -3,6 +3,10 @@ import {createHash} from 'node:crypto';
 export const failedStartCase='actual-classified-failed-start-off-on-recovery';
 // Includes setup and the queued lifecycle ownership assertion.
 const originalAssertionCount=22;
+const expectedStages=['failed-start-candidate','failed-start-at9999','failed-start-at10000-before-reserve','failed-start-fallback-spent','failed-start-healthy-final'];
+const elapsedMs=[0,9999,10000,10000,10000];
+const remainingMs=[30000,20001,20000,20000,0];
+const releasedFields=['hostHandle','prepared','quarantined','active','creationPossible','journalActive','routeArmed'];
 const sha=text=>createHash('sha256').update(text).digest('hex');
 
 // Project only the generated fixture. The real scenario body and all other
@@ -40,14 +44,20 @@ export function selectFailedStartFixture(text){
 export function inspectFailedStartSelection(results){
  const [run]=results,raw=run?.result, rows=raw?.cases??[];
  const actualCases=rows.map(row=>row?.name), [row]=rows;
- const timeline=row?.timeline??[], stages=timeline.map(step=>step.stage);
- const expectedStages=['failed-start-candidate','failed-start-at9999','failed-start-at10000-before-reserve','failed-start-fallback-spent','failed-start-healthy-final'];
+ const timeline=Array.isArray(row?.timeline)?row.timeline:[], stages=timeline.map(step=>step?.stage);
+ const requestId=timeline[0]?.requestId;
+ const timingMatched=Number.isSafeInteger(requestId)&&requestId>0&&timeline.length===expectedStages.length&&
+  expectedStages.every((stage,i)=>{
+   const step=timeline[i],charged=i>=3,attempts=charged?1:0;
+   return step?.stage===stage&&step.requestId===requestId&&step.elapsedMs===elapsedMs[i]&&step.remainingMs===remainingMs[i]&&
+    step.phase===(i===4?'success':'verifying')&&step.fallbackAttempts===attempts&&step.episodeAttempts===attempts&&step.spent===charged;
+  });
+ const releaseMatched=releasedFields.every(key=>row?.cleanup?.[key]===false);
  const exact=results.length===1&&run?.mode==='switch-recovery'&&actualCases.length===1&&actualCases[0]===failedStartCase;
  const trace=raw?.assertionTrace??[];
  const passed=exact&&run.exitCode===0&&!run.signal&&!run.timedOut&&raw.status==='PASS'&&raw.forbiddenIo===0&&raw.failures?.length===0&&
   raw.checks===originalAssertionCount&&trace.length===raw.checks&&trace.every((check,index)=>check?.case===failedStartCase&&check.checkIndex===index+1&&check.passed===true)&&
-  JSON.stringify(stages)===JSON.stringify(expectedStages)&&timeline[4].phase==='success'&&timeline[4].fallbackAttempts===1&&
-  row.cleanup?.hostHandle===false&&row.cleanup?.prepared===false&&row.cleanup?.quarantined===false;
+  timingMatched&&releaseMatched;
  return {status:passed?'PASS':'FAIL',selectedCase:failedStartCase,expectedCases:[failedStartCase],actualCases,exact,semanticPassed:passed,
-  checks:raw?.checks??null,stages,terminalCleanup:row?.cleanup??null};
+  checks:raw?.checks??null,stages,timingMatched,releaseMatched,terminalCleanup:row?.cleanup??null};
 }

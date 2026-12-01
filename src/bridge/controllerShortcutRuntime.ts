@@ -1,9 +1,9 @@
 import { on, invoke } from './ipc';
 import { launchSteamAddon } from './yeman';
 import { powerLifecycle, shell, windowApi, type PowerLifecycleState } from './api';
-import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from './powerLifecycleState';
+import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from './powerLifecycleState';
 import { readSettingsSection } from './settingsRepository';
-import { createControllerShortcutActions, type ShortcutActionOutcome, type ShortcutExecutionContext } from './controllerShortcutActions';
+import { createControllerShortcutActions, readShortcutActionRequest, SHORTCUT_ACTION_CAPACITY, type ShortcutActionOutcome, type ShortcutActionRequest, type ShortcutExecutionContext } from './controllerShortcutActions';
 import { tryAcquireQuickAction } from './quickActionLock';
 import { updateMonitorOutputEnabled, monitorOutputCoordinator } from './monitorOutput';
 import { getContinuousPerformanceSnapshot, updateContinuousPerformanceControls } from './performanceSchedule';
@@ -17,6 +17,7 @@ import { fanFeatureEnabled, fanControlActive, getFanSelectedPreset, normalizeFan
 import { observeFanMirrorDisplay, isFanMirrorUiBusy } from './deckyFanDisplay';
 
 const SHORTCUT_RECEIPT_TIMEOUT_MS = 3000;
+const SHORTCUT_INPUT_READBACK_DELAY_MS = 500;
 const fanLabels:Record<FanPreset,string>={soft:'轻柔转速',balanced:'均衡转速',aggressive:'暴力转速'};
 /** Main renderer only. Mounting registers listeners; it never changes a saved setting. */
 export function startControllerShortcutRuntime() {
@@ -37,6 +38,25 @@ export function startControllerShortcutRuntime() {
     !!state&&(state.generation>origin[0]||(state.suspendSerial??-1)>origin[1]||(state.observedNotificationSequence??-1)>origin[2]);
   const inputAdmitted=(state:SharedPowerLifecycleSnapshot|null)=>
     isSharedPowerLifecycleAdmitted(state)&&state?.inputReady===true&&!state.scopeReadbackPending;
+  const awaitingInput=(state:SharedPowerLifecycleSnapshot|null)=>
+    isSharedPowerLifecycleAdmitted(state)&&!inputAdmitted(state);
+  const awaitingScope=(state:SharedPowerLifecycleSnapshot|null)=>
+    !state||state.known!==true||state.notificationPending===true||state.scopeReadbackPending===true;
+  const capture=(request:ShortcutActionRequest)=>{
+    const scope=request.powerScope;
+    const initial=getSharedPowerLifecycle();
+    let revision=!scope||matchesScope(initial,scope)?initial?.admissionRevision??0:undefined;
+    const current=()=>{
+      const power=getSharedPowerLifecycle();
+      if(scope&&passedScope(power,scope))return false;
+      if(revision===undefined&&scope&&matchesScope(power,scope))revision=power?.admissionRevision??0;
+      return revision===undefined||revision===(power?.admissionRevision??0);
+    };
+    if(request.actionId!=='display.frameRateControl')return current;
+    const identity=()=>{const game=getPolicyGame();return game?`${game.pid}:${game.processCreated}:${gamePolicyKey(game)}`:'';};
+    const original=identity(),side=powerSourceMode.value;
+    return ()=>current()&&identity()===original&&(side===null||powerSourceMode.value===side);
+  };
   const readActionPower=(context:ShortcutExecutionContext,load:(signal:AbortSignal)=>Promise<PowerLifecycleState>)=>context.read(async signal=>{
     const accept=beginSharedPowerLifecycleReadback();
     const power=await load(signal);
@@ -63,14 +83,7 @@ export function startControllerShortcutRuntime() {
     try{await ready(context);return await run()}finally{release()}
   };
   const actions=createControllerShortcutActions({
-    capture: request => {
-      const scope=request.powerScope;
-      const current=()=>!scope||!passedScope(getSharedPowerLifecycle(),scope);
-      if (request.actionId !== 'display.frameRateControl') return current;
-      const identity = () => { const game=getPolicyGame(); return game ? `${game.pid}:${game.processCreated}:${gamePolicyKey(game)}` : ''; };
-      const original=identity(),side=powerSourceMode.value;
-      return () => current() && identity()===original && (side===null || powerSourceMode.value===side);
-    },
+    capture,
     claim:async (request,signal)=>(await invoke<{ok:boolean}>('input.shortcutAction.claim',{id:request.id},{signal,timeoutMs:SHORTCUT_RECEIPT_TIMEOUT_MS})).ok===true,
     complete:async(request,outcome,signal)=>{await invoke('input.shortcutAction.complete',{id:request.id,outcome},{signal,timeoutMs:SHORTCUT_RECEIPT_TIMEOUT_MS});},
     execute:{
@@ -125,13 +138,80 @@ export function startControllerShortcutRuntime() {
       }),
     },
   });
-  let observedPower='';
-  const stops=[on('input.shortcutAction',actions.enqueue),onSharedPowerLifecycle(snapshot=>{
+  type DeferredBatch={scope:SharedPowerWriteScope;tickets:Map<string,{request:ShortcutActionRequest;canRun:()=>boolean}>;retry?:ReturnType<typeof setTimeout>};
+  let deferred:DeferredBatch|null=null,observedPower='',observedAdmissionRevision=0;
+  const isAfter=(scope:SharedPowerWriteScope,prior:SharedPowerWriteScope)=>
+    scope.every((value,i)=>value>=prior[i])&&scope.some((value,i)=>value>prior[i]);
+  const sameScope=(scope:SharedPowerWriteScope,other:SharedPowerWriteScope)=>scope.every((value,i)=>value===other[i]);
+  function clearDeferred() {
+    if(deferred?.retry!==undefined)clearTimeout(deferred.retry);
+    deferred=null;
+  }
+  function pruneDeferred(now:number) {
+    if(!deferred)return;
+    for(const [id,item] of deferred.tickets)if(item.request.expiresAtUnixMs<=now)deferred.tickets.delete(id);
+    if(!deferred.tickets.size)clearDeferred();
+  }
+  function waitForInput(batch:DeferredBatch) {
+    if(batch.retry!==undefined)return;
+    const deadline=Math.max(...Array.from(batch.tickets.values(),({request})=>request.expiresAtUnixMs));
+    batch.retry=setTimeout(()=>{
+      if(ended||deferred!==batch)return;
+      batch.retry=undefined;
+      pruneDeferred(Date.now());
+      if(deferred!==batch)return;
+      const current=getSharedPowerLifecycle();
+      if(passedScope(current,batch.scope)){clearDeferred();return;}
+      if(!matchesScope(current,batch.scope)||!awaitingInput(current))return;
+      requestSharedPowerLifecycleReconcile('shortcut-input-pending');
+      // An unchanged partial Ready is deduplicated by the shared subscription.
+      if(deferred===batch)waitForInput(batch);
+    },Math.max(0,Math.min(SHORTCUT_INPUT_READBACK_DELAY_MS,deadline-Date.now())));
+  }
+  function receive(raw:unknown):boolean {
+    const now=Date.now(),request=readShortcutActionRequest(raw,now);
+    if(ended||!request)return false;
+    pruneDeferred(now);
+    const scope=request.powerScope,state=getSharedPowerLifecycle();
+    if(!scope)return actions.enqueue(request);
+    const joinsBatch=deferred&&sameScope(scope,deferred.scope);
+    const ahead=state&&state.suspendSerial!==undefined&&state.observedNotificationSequence!==undefined&&
+      isAfter(scope,[state.generation,state.suspendSerial,state.observedNotificationSequence]);
+    const unconfirmed=awaitingScope(state)&&!passedScope(state,scope);
+    if(!joinsBatch&&!ahead&&!unconfirmed&&!(matchesScope(state,scope)&&awaitingInput(state)))return actions.enqueue(request);
+
+    // Retain one successor batch while the public owner confirms the newer scope.
+    // A scope hint retires old reads but does not admit a Native claim.
+    const newBatch=!deferred||isAfter(scope,deferred.scope);
+    if(newBatch){clearDeferred();deferred={scope,tickets:new Map()};}
+    const batch=deferred!;
+    if(!sameScope(scope,batch.scope))return false;
+    if(batch.tickets.has(request.id)||batch.tickets.size>=SHORTCUT_ACTION_CAPACITY)return false;
+    batch.tickets.set(request.id,{request,canRun:capture(request)});
+    if(matchesScope(state,scope)&&awaitingInput(state))waitForInput(batch);
+    if(newBatch){
+      if(!matchesScope(state,scope))requestSharedPowerLifecycleScopedReadback(scope);
+      else requestSharedPowerLifecycleReconcile('shortcut-input-pending');
+    }
+    return true;
+  }
+  const stops=[on('input.shortcutAction',receive),onSharedPowerLifecycle(snapshot=>{
     if(ended)return;
+    const revision=snapshot.admissionRevision??0,readmitted=revision!==observedAdmissionRevision;
     const next=JSON.stringify([snapshot.generation,snapshot.suspendSerial,snapshot.observedNotificationSequence,snapshot.phase,snapshot.known!==false,snapshot.inputReady,snapshot.hardwareWritesAllowed,snapshot.notificationPending===true,snapshot.scopeReadbackPending===true]);
-    if(next===observedPower)return;
-    observedPower=next;actions.invalidate(({powerScope})=>!powerScope||passedScope(snapshot,powerScope)||
-      (matchesScope(snapshot,powerScope)&&!inputAdmitted(snapshot)));
+    if(next===observedPower&&!readmitted)return;
+    observedPower=next;observedAdmissionRevision=revision;
+    actions.invalidate(({powerScope},current)=>!powerScope?(!readmitted||!inputAdmitted(snapshot)||!current()):
+      passedScope(snapshot,powerScope)||(matchesScope(snapshot,powerScope)&&(!inputAdmitted(snapshot)||readmitted&&!current())));
+    pruneDeferred(Date.now());
+    const batch=deferred;
+    if(!batch)return;
+    if(passedScope(snapshot,batch.scope)){clearDeferred();return;}
+    if(!matchesScope(snapshot,batch.scope)||awaitingScope(snapshot))return;
+    // Ready can reach the renderer before input is ready in the same scope.
+    if(awaitingInput(snapshot)){waitForInput(batch);return;}
+    clearDeferred();
+    if(inputAdmitted(snapshot))for(const {request,canRun} of batch.tickets.values())actions.enqueue(request,canRun);
   },{observeSuspendSerial:true,observeNotificationSequence:true})];
-  return {stop(){ended=true;actions.stop();fanActions.stop();for(const stop of stops)stop()},idle:actions.idle};
+  return {stop(){ended=true;clearDeferred();actions.stop();fanActions.stop();for(const stop of stops)stop()},idle:actions.idle};
 }

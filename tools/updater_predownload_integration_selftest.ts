@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {installUpdaterFixtureEnvironment} from './lib/updater_fixture_environment';
 import { APP_VERSION } from '../src/version';
+import { createUpdatePredownloadScheduler } from '../src/bridge/updatePredownloadScheduler';
 const parts=APP_VERSION.split('.').map(Number),version=parts[0]+'.'+parts[1]+'.'+(parts[2]+1),sha='B'.repeat(64);
 let receive:(event:{data:any})=>void=()=>{};
 const calls:{id:number;cmd:string;args:any}[]=[],pending:{id:number;cmd:string;args:any}[]=[];
@@ -26,6 +27,20 @@ const m=await import('../src/bridge/updateManager');let checks=0;
 function check(label:string,fn:()=>void){fn();checks++;console.log('PASS '+label);}
 await m.ensureUpdateManager();
 check('persisted downloaded state remains ready after restart',()=>{assert.equal(m.updateSnapshot.phase,'downloaded');assert.equal(m.updateInfo.value?.version,version);});
+const scheduler=createUpdatePredownloadScheduler({
+ now:()=>1000, timer:()=>0, clearTimer:()=>{}, online:()=>false,
+ readPolicy:async()=>({enabled:false,bootId:'boot-A',lastNotifiedBoot:'boot-A',failureCount:0,nextCheckAt:0}),
+ setEnabled:async()=>{throw Error('unexpected policy mutation');},saveSchedule:async()=>{throw Error('unexpected schedule mutation');},
+ initialize:m.ensureUpdateManager,refresh:async()=>{},current:()=>({info:m.updateInfo.value,progress:m.updateSnapshot}),
+ check:async()=>{throw Error('unexpected manifest check');},prepare:cacheOnly=>m.prepareUpdate({background:true,cacheOnly}),
+ cancel:async()=>{},notify:async()=>false,notified:async()=>false,
+});
+await scheduler.run();scheduler.stop();
+check('acknowledged restore sends neither download nor install IPC',()=>{assert.equal(calls.filter(x=>x.cmd==='app.downloadUpdate'||x.cmd==='app.installUpdate').length,0);});
+await m.downloadAndInstall();
+check('manual install after the skipped proof still reaches native install without a background download',()=>{assert.equal(calls.filter(x=>x.cmd==='app.downloadUpdate').length,0);assert.equal(calls.filter(x=>x.cmd==='app.installUpdate').length,1);});
+m.updateSnapshot.phase='downloaded';
+calls.length=0;
 await m.prepareUpdate({background:true,cacheOnly:true});
 check('background cache verification carries explicit no-network flag and cannot install',()=>{const r=calls.find(x=>x.cmd==='app.downloadUpdate')!;assert.equal(r.args.background,true);assert.equal(r.args.cacheOnly,true);assert.equal(calls.filter(x=>x.cmd==='app.installUpdate').length,0);assert.equal(m.updateSnapshot.phase,'downloaded');});
 m.updateSnapshot.phase='available';hold=true;

@@ -4,6 +4,7 @@
 #include <string>
 #include <cstdint>
 #include <windows.h>
+#include <winternl.h>
 #include <bcrypt.h>
 #include <filesystem>
 #include <set>
@@ -155,11 +156,52 @@ inline fs::path cachePath(const fs::path& root, const std::string& executable) {
     for (auto& c : key) if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_') c = '_';
     need(key.size() <= 230, "identity-cache-key-too-long"); return root / L"cache" / L"identity" / wide(key + ".json");
 }
+#ifdef YMCC_IPC_PEAK_DIAGNOSTICS
+namespace ipcPeak {
+struct Counts {
+    unsigned snapshots = 0, ancestryChecks = 0, pathProbes = 0, parses = 0, hits = 0;
+    unsigned snapshotTimed = 0, ancestryTimed = 0;
+    ULONG64 snapshotCycles = 0, ancestryCycles = 0;
+    unsigned queuePrepared = 0;
+    bool enqueueReached = false, enqueueSaved = false;
+};
+inline thread_local Counts* current = nullptr;
+struct Clock {
+    Counts* counts = current;
+    const bool ancestry;
+    ULONG64 begin = 0;
+    bool started = false;
+    explicit Clock(bool forAncestry) noexcept : ancestry(forAncestry) {
+        if (!counts) return;
+        ++(ancestry ? counts->ancestryChecks : counts->snapshots);
+        const auto saved = GetLastError();
+        started = QueryThreadCycleTime(GetCurrentThread(), &begin) != FALSE;
+        SetLastError(saved);
+    }
+    ~Clock() noexcept {
+        if (!started) return;
+        const auto saved = GetLastError();
+        ULONG64 end = 0;
+        if (QueryThreadCycleTime(GetCurrentThread(), &end) && end >= begin) {
+            (ancestry ? counts->ancestryCycles : counts->snapshotCycles) += end - begin;
+            ++(ancestry ? counts->ancestryTimed : counts->snapshotTimed);
+        }
+        SetLastError(saved);
+    }
+};
+}
+#endif
 inline void ancestry(const fs::path& file) {
+#ifdef YMCC_IPC_PEAK_DIAGNOSTICS
+    ipcPeak::Clock clock(true);
+#endif
     need(file.is_absolute(), "identity-storage-root-not-absolute");
     fs::path current;
     for (const auto& part : file) {
         need(part != L"." && part != L"..", "identity-storage-path-segment"); current /= part;
+#ifdef YMCC_IPC_PEAK_DIAGNOSTICS
+        if (clock.counts) ++clock.counts->pathProbes;
+#endif
         const auto attributes = GetFileAttributesW(ioPath(current).c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES) {
             const auto error = GetLastError(); need(error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND, "identity-storage-inspect-failed");
@@ -189,13 +231,79 @@ inline Json strictJson(const std::string& bytes) {
     };
     auto value = Json::parse(bytes, callback); need(value.is_object(), "identity-json-root"); return value;
 }
-inline Snapshot readSnapshot(const fs::path& file) {
-    ancestry(file); Snapshot result;
+inline Handle openSnapshot(const fs::path& file) {
+    ancestry(file);
     Handle handle(CreateFileW(ioPath(file).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
     if (handle.value == INVALID_HANDLE_VALUE) {
-        const auto error = GetLastError(); need(error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND, "identity-read-unavailable"); return result;
+        const auto error = GetLastError(); need(error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND, "identity-read-unavailable");
     }
+    const auto raw = handle.value;
+    handle.value = INVALID_HANDLE_VALUE;
+    return Handle(raw);
+}
+inline bool snapshotAbsent(const fs::path& file) {
+    return openSnapshot(file).value == INVALID_HANDLE_VALUE;
+}
+namespace detail {
+using NativeOpen = decltype(&NtCreateFile);
+inline NativeOpen identityNativeOpen() {
+    static const auto open = reinterpret_cast<NativeOpen>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
+    return open;
+}
+inline Handle openMediaSnapshot(const fs::path& file, NativeOpen open) {
+    const auto& path = file.native();
+    if (!open || path.size() < 4 || path.size() >= 32000 ||
+        !((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) ||
+        path[1] != L':' || path[2] != L'\\') return openSnapshot(file);
+    // The DOS and native forms must name the same ordinary path.
+    for (size_t start = 3; start < path.size();) {
+        auto end = path.find(L'\\', start);
+        if (end == std::wstring::npos) end = path.size();
+        const std::wstring_view part(path.data() + start, end - start);
+        if (part.empty() || part.back() == L'.' || part.back() == L' ' ||
+            part.find_first_of(L"/:*?\"<>|") != part.npos || part.find(L'\0') != part.npos ||
+            (end < path.size() && end + 1 == path.size())) return openSnapshot(file);
+        start = end + 1;
+    }
+    if (path.size() < 248) {
+        wchar_t normalized[MAX_PATH];
+        const auto count = GetFullPathNameW(path.c_str(), MAX_PATH, normalized, nullptr);
+        if (count != path.size() || path != normalized) return openSnapshot(file);
+    }
+    const wchar_t drive[] = {path[0], L':', L'\\', L'\0'};
+    if (GetDriveTypeW(drive) != DRIVE_FIXED) return openSnapshot(file);
+
+    auto text = L"\\??\\" + path;
+    const auto size = static_cast<USHORT>(text.size() * sizeof(wchar_t));
+    UNICODE_STRING name{size, size, text.data()};
+    OBJECT_ATTRIBUTES attributes;
+    InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE, nullptr, nullptr);
+    IO_STATUS_BLOCK io{};
+    HANDLE raw = INVALID_HANDLE_VALUE;
+    const auto status = open(&raw, FILE_GENERIC_READ, &attributes, &io, nullptr, FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_SEQUENTIAL_ONLY, nullptr, 0);
+    constexpr auto reparseEncountered = static_cast<NTSTATUS>(0xC000050Bu);
+    need(status != reparseEncountered, "identity-storage-reparse-refused");
+    if (status != 0) return openSnapshot(file);
+    Handle handle(raw);
+    wchar_t filesystem[16]{};
+    if (!GetVolumeInformationByHandleW(handle.value, nullptr, 0, nullptr, nullptr, nullptr, filesystem, 16) ||
+        std::wstring_view(filesystem) != L"NTFS") return openSnapshot(file);
+    handle.value = INVALID_HANDLE_VALUE;
+    return Handle(raw);
+}
+inline Snapshot readOpenedSnapshot(const fs::path& file, bool parse, bool media) {
+#ifdef YMCC_IPC_PEAK_DIAGNOSTICS
+    ipcPeak::Clock clock(false);
+#endif
+    Snapshot result;
+    auto handle = [&]() -> Handle {
+        if (media) return openMediaSnapshot(file, identityNativeOpen());
+        return openSnapshot(file);
+    }();
+    if (handle.value == INVALID_HANDLE_VALUE) return result;
     result.exists = true; need(GetFileInformationByHandle(handle.value, &result.info) != FALSE, "identity-read-stat-failed");
     need(!(result.info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) && result.info.nNumberOfLinks == 1, "identity-read-type-refused");
     const auto size = (uint64_t(result.info.nFileSizeHigh) << 32) | result.info.nFileSizeLow;
@@ -207,9 +315,18 @@ inline Snapshot readSnapshot(const fs::path& file) {
             need(ReadFile(handle.value, result.bytes.data() + offset, wanted, &count, nullptr) && count > 0, "identity-read-incomplete"); offset += count;
         }
         BY_HANDLE_FILE_INFORMATION after{}; need(GetFileInformationByHandle(handle.value, &after) && sameFile(result.info, after), "identity-read-changed");
-        try { result.value = strictJson(result.bytes); result.parsed = true; } catch (...) { result.value = Json::object(); }
+        if (parse) {
+            try { result.value = strictJson(result.bytes); result.parsed = true; } catch (...) { result.value = Json::object(); }
+        }
     }
     return result;
+}
+} // namespace detail
+inline Snapshot readSnapshot(const fs::path& file, bool parse = true) {
+    return detail::readOpenedSnapshot(file, parse, false);
+}
+inline Snapshot readMediaSnapshot(const fs::path& file) {
+    return detail::readOpenedSnapshot(file, false, true);
 }
 inline bool sameSnapshot(const Snapshot& a, const Snapshot& b) {
     return a.exists == b.exists && (!a.exists || (sameFile(a.info, b.info) && a.oversized == b.oversized && a.bytes == b.bytes));
@@ -250,9 +367,8 @@ inline int64_t integer(const Json& object, const char* key, int64_t fallback = 0
     if (it->is_number_unsigned()) need(it->get<uint64_t>() <= static_cast<uint64_t>((std::numeric_limits<int64_t>::max)()), "identity-integer-overflow");
     return it->get<int64_t>();
 }
-inline bool recordValid(const Snapshot& snapshot, const std::string& executable, int64_t time) {
-    if (!snapshot.exists || !snapshot.parsed || !knownSchema(snapshot.value)) return false;
-    const auto& value = snapshot.value;
+inline bool recordValidValue(const Json& value, const std::string& executable, int64_t time) {
+    if (!knownSchema(value)) return false;
     if (!value.contains("executable") || !value["executable"].is_string() || executableKey(value["executable"].get<std::string>()) != executableKey(executable)) return false;
     if (!value.contains("match") || !verifiedSteamIdentityMatch(value["match"])) return false;
     for (const auto key : {"formalName", "manifestPath"}) if (value.contains(key) && !value[key].is_string()) return false;
@@ -260,6 +376,9 @@ inline bool recordValid(const Snapshot& snapshot, const std::string& executable,
     const auto updated = integer(value, "updatedAt"); if (updated < 0 || updated > time + 300000) return false;
     if (value.contains("steamAppId") && integer(value, "steamAppId") != integer(value["match"], "appId")) return false;
     return true;
+}
+inline bool recordValid(const Snapshot& snapshot, const std::string& executable, int64_t time) {
+    return snapshot.exists && snapshot.parsed && recordValidValue(snapshot.value, executable, time);
 }
 inline std::wstring nonce() {
     unsigned char bytes[16]{}; need(BCryptGenRandom(nullptr, bytes, sizeof bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0, "identity-entropy-failed");

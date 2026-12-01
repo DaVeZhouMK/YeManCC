@@ -78,7 +78,7 @@ static bool focusLosslessContextMatches() {
 }
 
 static bool focusLosslessPowerReady(const ymcc::sleeppower::SharedPowerV1& power) noexcept {
-    return power.phase == 0 && !(power.flags & ymcc::sleeppower::kNotificationPending);
+    return ymcc::sleeppower::powerAdmitted(power);
 }
 
 static bool focusLosslessPowerRetired(const ymcc::sleeppower::SharedPowerV1& power) noexcept {
