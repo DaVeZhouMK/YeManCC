@@ -33,7 +33,23 @@ inline void plain(const fs::path& p){
 #endif
     need(fs::is_directory(s)||fs::is_regular_file(s),"storage-type-refused");
 }
-inline void ancestry(const fs::path& p){fs::path part;for(const auto& c:p){part/=c;if(present(part))plain(part);}}
+inline void ancestry(const fs::path& p){
+    fs::path part;
+    for(const auto& c:p){
+        part/=c;
+#ifdef _WIN32
+        // A successful ordinary attribute query covers existence, type and the no-reparse check.
+        if(part.has_root_directory()){
+            const auto attrs=GetFileAttributesW(part.c_str());
+            if(attrs!=INVALID_FILE_ATTRIBUTES){
+                need(!(attrs&FILE_ATTRIBUTE_REPARSE_POINT),"storage-reparse-refused");
+                if(!(attrs&FILE_ATTRIBUTE_DEVICE))continue;
+            }
+        }
+#endif
+        if(present(part))plain(part);
+    }
+}
 inline fs::path root(const fs::path& p){
     need(!p.empty()&&p.is_absolute(),"storage-root-invalid");
     for(const auto& c:p){const auto s=c.wstring();need(s!=L".."&&s!=L".","storage-root-invalid");
@@ -75,15 +91,36 @@ inline void create(const fs::path& p,const std::string& bytes){ancestry(p.parent
 inline bool controls(const fs::path& n){return n=="enabled.json"||n=="seed.json"||n=="DISABLED.json";}
 inline bool ledger(const fs::path& n){return n=="references"||n=="consumed"||n=="disabled"||n=="audited-prepublication-transfer";}
 inline bool ignored(const fs::path& n){return n=="work"||n=="monitor"||n=="status.json"||n=="summary.json"||n=="last-recovery-summary.json"||n=="last-summary.json"||n=="last-event.json"||n=="current-export.json"||n=="last-dual-route-summary.json"||n=="last-legacy-dynamic-event.json"||n=="last-semi-static-event.json"||n=="last-legacy-dynamic-summary.json"||n=="last-semi-static-summary.json"||n.extension()==".dll";}
-struct Budget {std::size_t entries=0,files=0;std::uintmax_t bytes=0;void entry(){need(++entries<=countLimit*4,"storage-count-limit");}void file(const fs::path& p){need(++files<=countLimit,"storage-count-limit");std::error_code ec;auto n=fs::file_size(p,ec);need(!ec,"storage-read-failed");need(n<=fileLimit,"storage-file-limit");need(n<=totalLimit-bytes,"storage-total-limit");bytes+=n;}};
-inline void inspectIgnored(const fs::path& p,Budget& b){plain(p);if(fs::is_directory(p))for(const auto& e:fs::recursive_directory_iterator(p)){b.entry();plain(e.path());}}
-inline std::vector<fs::path> scan(const fs::path& base,bool target){
+struct Budget {std::size_t entries=0,files=0;std::uintmax_t bytes=0;void entry(){need(++entries<=countLimit*4,"storage-count-limit");}void admitFile(){need(++files<=countLimit,"storage-count-limit");}void addBytes(std::uintmax_t n){need(n<=fileLimit,"storage-file-limit");need(n<=totalLimit-bytes,"storage-total-limit");bytes+=n;}void file(const fs::path& p){admitFile();std::error_code ec;auto n=fs::file_size(p,ec);need(!ec,"storage-read-failed");addBytes(n);}};
+inline void inspectLedgerFile(const fs::directory_entry& entry,Budget& budget,bool committed){
+#ifdef _WIN32
+    if(committed&&entry.path().extension()==".json"){
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        constexpr DWORD ordinary=FILE_ATTRIBUTE_NORMAL|FILE_ATTRIBUTE_ARCHIVE|FILE_ATTRIBUTE_READONLY|
+            FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM|FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+        // Re-query the file; enumeration's cached size cannot enforce the current budget.
+        if(GetFileAttributesExW(entry.path().c_str(),GetFileExInfoStandard,&data)&&
+            data.dwFileAttributes&&!(data.dwFileAttributes&~ordinary)&&entry.is_regular_file()){
+            budget.admitFile();
+            budget.addBytes((static_cast<std::uintmax_t>(data.nFileSizeHigh)<<32)|data.nFileSizeLow);
+            return;
+        }
+    }
+#else
+    (void)committed;
+#endif
+    plain(entry.path());
+    need(entry.is_regular_file()&&entry.path().extension()==".json","storage-unknown-entry");
+    budget.file(entry.path());
+}
+inline void inspectIgnoredChildren(const fs::path& p,Budget& b){if(fs::is_directory(p))for(const auto& e:fs::recursive_directory_iterator(p)){b.entry();plain(e.path());}}
+inline std::vector<fs::path> scan(const fs::path& base,bool target,bool committed=false){
     std::vector<fs::path> files;Budget b;ancestry(base);if(!present(base))return files;need(fs::is_directory(base),"storage-type-refused");
     for(const auto& e:fs::directory_iterator(base)){b.entry();plain(e.path());auto n=e.path().filename();
-        if(controls(n)){need(e.is_regular_file(),"storage-type-refused");b.file(e.path());files.push_back(n);}
-        else if(ledger(n)){need(e.is_directory(),"storage-type-refused");for(const auto& f:fs::directory_iterator(e.path())){b.entry();plain(f.path());need(f.is_regular_file()&&f.path().extension()==".json","storage-unknown-entry");b.file(f.path());files.push_back(n/f.path().filename());}}
+        if(controls(n)){need(e.is_regular_file(),"storage-type-refused");b.file(e.path());if(!committed)files.push_back(n);}
+        else if(ledger(n)){need(e.is_directory(),"storage-type-refused");for(const auto& f:fs::directory_iterator(e.path())){b.entry();inspectLedgerFile(f,b,committed);if(!committed)files.push_back(n/f.path().filename());}}
         else if(target&&(n=="storage-layout-v2.json"||n=="storage-layout-v2.pending")){need(e.is_regular_file(),"storage-type-refused");}
-        else if(ignored(n)){inspectIgnored(e.path(),b);}
+        else if(ignored(n)){inspectIgnoredChildren(e.path(),b);}
         else fail("storage-unknown-entry");
     }return files;
 }
@@ -142,7 +179,7 @@ inline Receipt run(const fs::path& legacyInput,const fs::path& runtimeInput){
     if(present(marker)){
         need(!present(pending),"storage-marker-interrupted");const auto bytes=read(marker);
         if(bytes!=markerBytes)(void)checkMarker(bytes,runtime,"storage-marker-invalid");
-        scan(runtime,true);inspectEnabled(runtime);return {};
+        scan(runtime,true,true);inspectEnabled(runtime);return {};
     }
     if(present(pending))(void)checkMarker(read(pending),runtime,"storage-marker-interrupted");
     const auto source=scan(legacy,false);const auto existing=scan(runtime,true);

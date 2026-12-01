@@ -81,18 +81,6 @@ export function deckySidebarSafetyReason(reason?:string):string {
   if(reason==='loader-crash-loop')return 'Decky 加载器连续异常退出，已自动关闭。请检查最近安装的插件，或更新 YMCC 后重试。';
   return '';
 }
-// Always active in YMCC, even when the Steam settings page is not mounted.
-// One existing nonmodal system notification per fault; opening the page retains the full reason.
-export function startDeckySafetyNotifications():()=>void {
-  let shown='';
-  return deckySidebar.subscribe(state=>{
-    if(state.enabled){shown='';return;}
-    const message=deckySidebarSafetyReason(state.reason);
-    if(!message||shown===state.reason)return;shown=state.reason!;
-    void invoke<boolean>('notification.show',{title:'Decky 已关闭',body:message},{timeoutMs:3000}).catch(()=>{});
-  });
-}
-
 export function deckySidebarDescription(state: DeckySidebarState | null): string {
   if (!state) return '与 Steam 联动启动；状态尚未确认';
   if (!state.enabled) return deckySidebarSafetyReason(state.reason)||'开启后自动准备所需环境，与 Steam 联动；无需手动安装 Decky/Python/Node';

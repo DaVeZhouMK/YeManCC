@@ -269,14 +269,19 @@ async function scopedCatalogSchedulePath(cacheRoot: string, script: string): Pro
   const key = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
   return `${cacheRoot}\\catalog-schedule-${key}.json`;
 }
-export async function readGameTrainerCatalogDueAt(): Promise<number> {
+export async function readGameTrainerCatalogDueAt(signal?: AbortSignal): Promise<number> {
   const generation = syncTrainerSource();
   try {
+    signal?.throwIfAborted();
     const { cacheRoot, script } = await trainerPaths();
-    const read = (path: string) => fs.readTextFile(path, 4096, { bounded: true, timeoutMs: TRAINER_CONFIG_IO_MS });
+    const read = (path: string) => {
+      signal?.throwIfAborted();
+      return fs.readTextFile(path, 4096, { bounded: true, timeoutMs: TRAINER_CONFIG_IO_MS, signal });
+    };
     let stored: string;
     try { stored = await read(await scopedCatalogSchedulePath(cacheRoot, script)); }
     catch { stored = await read(`${cacheRoot}\\${catalogScheduleFile}`); }
+    signal?.throwIfAborted();
     assertTrainerSource(generation);
     const hint: unknown = JSON.parse(stored);
     const now = Date.now();

@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "screen.standalone-actions",
+  "caseFilter": "menu-composition/locked-foreground",
+  "archiveSha256": "26b4f1a551c330947ad319b077134435f9d2b7d59f3d1f5a14d45c69361aefc2",
+  "writer": { "pid": 10048, "created": "134403160940080086", "appVersion": "0.0.44.0" },
+  "steam": { "pid": 6876, "created": "134403160949221191" },
+  "launcherOnly": {
+    "name": "Forza Horizon 6", "gamePid": 3360, "gameCreated": "134403162854238379",
+    "launcherPid": 8132, "launcherAppid": 2483190, "launcherTargetLine": 22369, "launcherRemovedLine": 22372,
+    "runningRemovedLine": 22373, "qualifiedBrowserRows": 0, "association": "ObservedNegative",
+    "actionIds": [15, 16, 17, 18, 19], "actionLines": [166, 169, 171, 173, 175]
+  },
+  "profiles": [
+    {
+      "name": "Judgment", "image": "Judgment.exe", "appid": 3867201023, "gameid64": "16609501920876298240",
+      "gamePid": 17352, "gameCreated": "134403216732001598", "hostPid": 13004, "hostCreated": "134403216776831342", "browserId": 3080204,
+      "states": [2], "actionLines": [1426], "trackerLine": 22433, "startupSummaryLine": 77, "publisherCalls": [0, 0]
+    },
+    {
+      "name": "Untitled Goose Game", "image": "Untitled.exe", "appid": 3608389535, "gameid64": "15497915044087201792",
+      "gamePid": 5744, "gameCreated": "134403217459763750", "hostPid": 11644, "hostCreated": "134403217490932198", "browserId": 3473420,
+      "states": [2, 0], "actionLines": [1493, 1496], "trackerLine": 22442, "startupSummaryLine": 99, "publisherCalls": [0, 0]
+    }
+  ],
+  "limitations": "The recorded native QAM states do not prove physical menu input or wake repair."
+}

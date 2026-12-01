@@ -5,7 +5,7 @@ import { powerSourceMode, powerSourceBatteryPresent } from './powerSource';
 import { detectPerformanceTemplate, detectPowerMode } from './yeman';
 import { loadGlobalFrameRates, onFrameRatesChanged, dedicatedFrameRatePair, applyIndependentFrameRates } from './frameRateLimits';
 import { setFloatRtssLinked, getFloatInfo } from './autofloat';
-import { subscribeMonitorSnapshot, type MonitorSnapshotView } from './monitorData';
+import { subscribeMonitorControlSnapshot, type MonitorSnapshotView } from './monitorData';
 import { monitorProofFresh } from './monitorSnapshotSignals';
 import { subscribePolicyGameStatus, getPolicyGame, gamePolicyKey, isPolicyGameInitialized } from './gamePolicyTarget';
 import { loadGameCustomConfig, loadPerformanceSchedule, restorePerformanceScheduleIfConfigured,
@@ -49,6 +49,7 @@ async function readPolicyFrameTemplate(current: () => boolean): Promise<'portabl
 let powerHeld = true, powerGeneration = 0;
 let powerNotificationSequence: number | undefined;
 let powerSuspendSerial: number | undefined;
+let powerAdmissionRevision: number | undefined;
 let dirty = true;
 let appliedPerformance = '';
 let tdpAppliedIntent = '';
@@ -98,10 +99,10 @@ function observeTdp(snapshot: MonitorSnapshotView | null): void {
       typeof top.tdpW !== 'number' || !Number.isFinite(top.tdpW) || top.tdpW < 0) { tdpHighSince = 0; return; }
   if (at! <= tdpObservedAt) return;
   const interrupted = at! - tdpObservedAt > 6000; tdpObservedAt = at!;
-  // A live float lease owns this correction. An enabled timer with an expired
-  // CPU/scene lease cannot suppress the independent saved TDP protection.
+  // A registered timer is not evidence that its consumer is progressing.
+  // Yield only to a current float owner that actually consumed a recent packet.
   const float = getFloatInfo();
-  if (float.enabled && float.tdpOwnerCurrent !== false) { tdpHighSince = 0; return; }
+  if (float.enabled && float.tdpOwnerCurrent !== false && monitorProofFresh(float.tdpControlObservedAt, now, 6000)) { tdpHighSince = 0; return; }
   if (top.tdpW <= tdpCeiling + Math.max(3, tdpCeiling * .15)) { tdpHighSince = 0; return; }
   if (!tdpHighSince || interrupted) tdpHighSince = at!;
   if (at! - tdpHighSince < 6000 || now < tdpCorrectionAfter) return;
@@ -129,7 +130,7 @@ async function reconcile(): Promise<void> {
     const power = getSharedPowerLifecycle();
     return ownerCurrent() && active && !powerHeld && generation === epoch && isSharedPowerLifecycleAdmitted(power) &&
       power?.generation === admittedGeneration && power.observedNotificationSequence === admittedPower?.observedNotificationSequence &&
-      power.suspendSerial === admittedPower?.suspendSerial;
+      power.suspendSerial === admittedPower?.suspendSerial && power.admissionRevision === admittedPower?.admissionRevision;
   };
   if (!current()) return;
   running = true; runningCurrent = current;
@@ -304,7 +305,7 @@ function invalidate(tdp = false): void { epoch += 1; retireWork(); dirty = true;
 export function startGamePolicyRuntime(): void {
   if (active) return;
   active = true; dirty = true; powerHeld = true; powerGeneration = 0; powerNotificationSequence = undefined;
-  powerSuspendSerial = undefined; lastWakeGeneration = 0; lastWakeSuspendSerial = undefined;
+  powerSuspendSerial = undefined; powerAdmissionRevision = undefined; lastWakeGeneration = 0; lastWakeSuspendSerial = undefined;
   followsTemplateDefaults = null;
   resetTdpChecks();
   ensureRetry();
@@ -315,9 +316,11 @@ export function startGamePolicyRuntime(): void {
       () => { if (active) { appliedPerformance = ''; tdpAppliedIntent = ''; appliedCpuIntent = ''; dirty = true; ensureRetry(); } }),
     onSharedPowerLifecycle(power => {
       if (!active) return;
-      const scopeChanged = power.observedNotificationSequence !== powerNotificationSequence || power.suspendSerial !== powerSuspendSerial;
+      const scopeChanged = power.observedNotificationSequence !== powerNotificationSequence || power.suspendSerial !== powerSuspendSerial ||
+        power.admissionRevision !== powerAdmissionRevision;
       powerNotificationSequence = power.observedNotificationSequence;
       powerSuspendSerial = power.suspendSerial;
+      powerAdmissionRevision = power.admissionRevision;
       if (!isSharedPowerLifecycleAdmitted(power)) {
         if (!powerHeld) epoch += 1;
         powerHeld = true;
@@ -341,7 +344,7 @@ export function startGamePolicyRuntime(): void {
         retireWork(); ensureRetry(); void reconcile();
       }
     }, { observeNotificationSequence: true, observeSuspendSerial: true }),
-    subscribeMonitorSnapshot(observeTdp),
+    subscribeMonitorControlSnapshot(observeTdp),
     subscribePolicyGameStatus(() => invalidate(true)),
     // Revalidating the same game can follow a same-generation observation.
     // Only a new wake or a change of policy should restart TDP settling.

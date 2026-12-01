@@ -355,6 +355,7 @@ static std::map<std::string,std::function<json(const json&)>>g_cmds;
 static std::deque<std::function<void()>>ayaJobs;
 static bool ayaPoolAllowed=true,ayaNotifyOk=true;static unsigned ayaRegistrations=0,ayaUnregistrations=0,ayaPosted=0;
 static bool poolSubmit(std::function<void()>job){if(!ayaPoolAllowed)return false;ayaJobs.push_back(std::move(job));return true;}
+static void nativeAyaLightingRequestProjection() noexcept;
 static bool PostMessageW(HWND,unsigned,std::uintptr_t,std::intptr_t){++ayaPosted;return true;}
 static bool WTSRegisterSessionNotification(HWND,unsigned){++ayaRegistrations;return ayaNotifyOk;}
 static bool WTSUnRegisterSessionNotification(HWND){++ayaUnregistrations;return true;}
@@ -363,7 +364,7 @@ static DWORD GetLastError(){return 5;}
 const legacyHelper=block('static json ymccLightSetterApply('),legacyAdmissionStart=legacyHelper.indexOf('    const bool legacyReturnDebtRoute = '),legacyAdmissionEnd=legacyHelper.indexOf('    const bool independentCore = ',legacyAdmissionStart);
 if(legacyAdmissionStart<0||legacyAdmissionEnd<legacyAdmissionStart)throw Error('Legacy lighting actual admission boundary absent');
 const legacyAdmission='static json actualLegacyLightingAdmission(){\n'+legacyHelper.slice(legacyAdmissionStart,legacyAdmissionEnd)+'\nreturn json{{"ok",true}};\n}\n';
-cpp=cpp.replace('static json execute(const json& a)',include('native/sleep_power_state.h')+'\n'+include('native/aya_lighting_write_owner.h')+'\n'+ayaPorts+'\n'+block('static void superJoyLightingOwnerResume() noexcept {')+'\n'+ayaRuntime+'\n'+legacyAdmission+'static json execute(const json& a)');
+cpp=cpp.replace('static json execute(const json& a)',include('native/sleep_power_state.h')+'\n'+include('native/aya_lighting_write_owner.h')+'\n'+ayaPorts+'\n'+block('static void superJoyLightingOwnerResume() noexcept {')+'\n'+ayaRuntime+'\nstatic void nativeAyaLightingRequestProjection() noexcept {}\n'+legacyAdmission+'static json execute(const json& a)');
 if(selectedCase==='aya-lifecycle'||selectedCase==='selector'){
  if(selectedCase==='aya-lifecycle'){
   const baseEvent=block('static bool nativeLifecycleEventIsBase(const char* event) {');
@@ -421,7 +422,13 @@ run("resume-once-per-generation",[&]{
 run("manual-replaces-queued-restore",[&]{nativeAyaLightingRequestRestore(4);ayaSettings["feedback"]["lighting"]["color"]="#ff0000";auto manual=nativeAyaSavedLightingRequest(ayaSettings);check(execute(manual).value("ok",false),"manual-rejected");drain();check(helperCalls==1&&ayaLastHelper["red"]==255,"queued-restore-overwrote-manual");});
 run("settings-change-before-acquire",[&]{auto request=nativeAyaSavedLightingRequest(ayaSettings);request["_ayaLightingSequence"]=g_ayaLightingWrites.sequence();request["_ayaLightingPower"]=ayaPower.load();request["_ayaLightingSuspendSerial"]=ayaSuspend.load();request["_ayaLightingModel"]=g_machineIdentity.deviceClass;ayaSettings["feedback"]["lighting"]["enabled"]=false;const auto result=execute(request);check(!result.value("ok",true)&&result.value("reason",std::string{})=="aya-lighting-saved-settings-changed"&&helperCalls==0,"stale-enabled-request-wrote");});
 run("model-change",[&]{nativeAyaLightingRequestRestore(4);g_machineIdentity.deviceClass="HandheldCompanion.Devices.AYANEOKUN";drain();check(helperCalls==0,"old-model-restore-wrote");});
-run("power-change",[&]{nativeAyaLightingRequestRestore(4);ayaPower.fetch_add(1);drain();check(helperCalls==0,"old-power-restore-wrote");powerAllowed=false;nativeAyaLightingRequestRestore(4);drain();check(helperCalls==0,"closed-power-gate-wrote");});
+run("power-change",[&]{nativeAyaLightingRequestRestore(4);ayaPower.fetch_add(1);drain();check(helperCalls==0,"old-power-restore-wrote");powerAllowed=false;nativeAyaLightingRequestRestore(4);drain();check(helperCalls==0,"closed-power-gate-wrote");
+ powerAllowed=true;check(nativeAyaLightingResume()&&ayaJobs.size()==1,"ready-not-queued-before-revocation");
+ powerAllowed=false;drain();check(helperCalls==0,"revoked-queued-restore-wrote");
+ powerAllowed=true;check(nativeAyaLightingResume(),"same-scope-readmission-rejected");drain();
+ check(helperCalls==1,"same-scope-readmission-lost-retired-restore");
+ nativeAyaLightingResume();drain();check(helperCalls==1,"duplicate-readmission-replayed-restore");
+});
 run("exit-cancels",[&]{nativeAyaLightingRequestRestore(4);g_exitRequested=true;drain();check(helperCalls==0,"exit-restore-wrote");});
 run("queue-refusal",[&]{ayaPoolAllowed=false;nativeAyaLightingRequestRestore(4);check(ayaJobs.empty()&&!g_ayaLightingRestoreQueued.load()&&helperCalls==0,"queue-refusal-invented-success");ayaPoolAllowed=true;nativeAyaLightingRequestRestore(8);drain();check(helperCalls==1,"later-real-event-cannot-retry");});
 run("registration-failure",[&]{ayaNotifyOk=false;nativeAyaLightingSessionArm(g_hwnd);check(!g_ayaLightingNotifyRegistered&&ayaRegistrations==1,"notification-failure-hidden");drain();check(helperCalls==1,"independent-startup-lost");});
@@ -449,7 +456,7 @@ json report={{"status",failures.empty()?"PASS":"FAIL"},{"cases",actual.size()},{
 }
 `;
  const at=cpp.indexOf('int main(int argc,char**argv)');if(at<0)throw Error('Missing existing selector main');const candidate=selectedCase==='aya-lifecycle'?cpp.slice(0,at)+tests:cpp;
- const negative=candidate.replace('if(!poolSubmit([power,model=context.model,sequence]{nativeAyaLightingRunRestore(power,model,sequence,2);}))return false;','// negative: public Ready records progress without submitting its lighting request');const ownerNegative=candidate.replace('            superJoyLightingOwnerResume();','            (void)route; // negative: lighting still waits for input capture');if(selectedCase==='aya-lifecycle'&&negative===candidate)throw Error('Missing actual Ready request control');
+ const negative=candidate.replace('if(!poolSubmit([power,model=context.model,sequence,deferred]{nativeAyaLightingRunRestore(power,model,sequence,2,deferred.get());}))return false;','// negative: public Ready records progress without submitting its lighting request');const ownerNegative=candidate.replace('            superJoyLightingOwnerResume();','            (void)route; // negative: lighting still waits for input capture');if(selectedCase==='aya-lifecycle'&&negative===candidate)throw Error('Missing actual Ready request control');
  const sdkSessionBindings='#define WIN32_LEAN_AND_MEAN\n#define NOMINMAX\n#include <Windows.h>\n#include <wtsapi32.h>\n#pragma comment(lib,"Wtsapi32.lib")\n#include "json.hpp"\nusing json=nlohmann::json;\n'+include('native/aya_lighting_write_owner.h')+'\nstatic HWND g_hwnd=nullptr;\nstatic constexpr UINT WM_AYA_LIGHTING_ARM=WM_APP+829;\n'+ayaRuntime.slice(ayaRuntime.indexOf('static ymcc::ayaLighting::WriteOwner g_ayaLightingWrites;'),ayaRuntime.indexOf('static ymcc::ayaLighting::Context nativeAyaLightingContext()'))+'\nstatic ymcc::ayaLighting::Context nativeAyaLightingContext(){return {};}\nstatic void nativeAyaLightingRequestRestore(unsigned){}\nstatic void appendNativeLifecycleLog(const char*,const json&){}\n'+['static void nativeAyaLightingIdentityReady() {','static void nativeAyaLightingSessionArm(','static void nativeAyaLightingSessionStop('].map(block).join('\n')+'\nint main(){return 0;}\n';
  const tool='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat',preamble=calibrationToolchainPreamble(tool),steps=[];
  const run=(exe,argv,label,exit=0)=>{const started=Date.now(),result=spawnSync(exe,argv,{cwd:out,encoding:'utf8',windowsHide:true,timeout:90000,maxBuffer:4*1024*1024});fs.writeFileSync(path.join(out,label+'.stdout.log'),result.stdout??'',{flag:'wx'});fs.writeFileSync(path.join(out,label+'.stderr.log'),result.stderr??'',{flag:'wx'});steps.push({label,exitCode:result.status,elapsedMs:Date.now()-started,error:result.error?String(result.error):null});if(result.status!==exit)throw Error(label+' wrong exit '+result.status);return result.stdout;};

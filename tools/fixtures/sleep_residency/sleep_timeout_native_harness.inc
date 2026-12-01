@@ -565,6 +565,40 @@ static unsigned runTests(){
             markerClears==previousClears&&!g_sgRetryDueTick&&apiCalls==1&&g_sgAutomaticSleepBudget.requests()==1,
             "superseded elapsed handoff must not reclassify or retire the existing accepted owner");
     });
+    scenario("consumed native suspend at deadline cannot lend its boundary to old timeout",[&]{
+        for(const bool atDeadline:{false,true}){
+            reset();originalEntry();arm();at(atDeadline?240000:1000);
+            ULONGLONG sequence=0;
+            check(g_sleepPowerDispatch.callback(PBT_APMSUSPEND,fixtureTick,[&](const auto& receipt){sequence=receipt.sequence;return true;},fixtureFileTime),
+                "public suspend ingress is observed before the timeout callback");
+            const auto delivery=g_sleepPowerDispatch.forwarded(sequence,PBT_APMSUSPEND,fixtureTick);
+            g_sleepPowerDispatch.complete(delivery,fixtureTick);
+            check(sequence&&delivery.sequence==sequence&&!g_sleepPowerDispatch.pendingSuspend(),
+                "suspend receipt is no longer pending but keeps its original boundary");
+            deadline();dispatch();
+            if(atDeadline)check(!apiCalls&&!g_sgSleepTimeoutWindow.active()&&!g_sgAutomaticSleepBudget.requests(),
+                "a post-deadline native suspend prevents the old timeout from taking ownership");
+            else check(apiCalls==1&&g_sgAutomaticSleepBudget.requests()==1,
+                "an early native suspend alone is not proof of successful original sleep");
+        }
+    });
+    scenario("native query cannot hide an actual suspend at the deadline",[&]{
+        for(const bool actual:{false,true}){
+            reset();originalEntry();arm();at(240000);
+            if(actual){
+                const auto suspend=g_sleepPowerDispatch.window(PBT_APMSUSPEND,fixtureTick,fixtureFileTime);
+                check(static_cast<bool>(suspend),"actual suspend entered public delivery");
+                g_sleepPowerDispatch.complete(suspend,fixtureTick);
+            }
+            const auto query=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPEND,fixtureTick,fixtureFileTime);
+            check(static_cast<bool>(query),"later query entered public delivery");
+            g_sleepPowerDispatch.complete(query,fixtureTick);
+            check(!g_sleepPowerDispatch.pendingSuspend(),"public delivery no longer pending");
+            deadline();dispatch();
+            check(apiCalls==(actual?0u:1u)&&g_sgAutomaticSleepBudget.requests()==apiCalls,
+                "query alone is not proof, and cannot hide an actual suspend");
+        }
+    });
     scenario("queued or rejected entry request keeps its first scheduled deadline",[&]{
         for(const bool rejected:{false,true}){
             // First send at 239900, synchronous rejection schedules after 240000.

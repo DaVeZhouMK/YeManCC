@@ -38,6 +38,9 @@ files.push(...['tools/decky_resource_cache_selftest.mjs','tools/decky_resource_c
 // Close repository-local literal reads and static local module imports. This
 // includes source modules bundled by nested consumers; assertions stay unchanged.
 const literalSeen=new Set();
+// These are not source dependencies: the appearance fixtures supply a private
+// runtime link, and the snapshot manifest describes the capture, not Decky.
+const incidentalLiteralPaths=new Set(['PowerControl/steam-appearance/backend.path','.ymcc-source-snapshot/manifest.json'].map(relative=>path.join(root,relative).toLowerCase()));
 const resolveLocalInput=candidate=>[candidate,...['.mjs','.js','.ts','.tsx','.vue','.json','.css','/index.mjs','/index.js','/index.ts'].map(ext=>candidate+ext)].find(file=>fs.existsSync(file)&&fs.statSync(file).isFile());
 for(let index=0;index<files.length;index++){
  const owner=files[index];if(!/\.(?:mjs|js|ts|tsx|vue)$/.test(owner)||literalSeen.has(owner))continue;literalSeen.add(owner);
@@ -49,7 +52,7 @@ for(let index=0;index<files.length;index++){
  for(const match of source.matchAll(/(?:from\s*|import\s*(?:\(\s*)?|require\(\s*|new URL\(\s*)['"]((?:\.|@\/)[^'"\r\n]+)['"]/g)){
   const specifier=match[1].split('?')[0];candidates.push(specifier.startsWith('@/')?path.resolve(root,'src',specifier.slice(2)):path.resolve(path.dirname(owner),specifier));
  }
- for(const candidate of candidates){if(!candidate.toLowerCase().startsWith((root+path.sep).toLowerCase()))throw Error('Local module input escaped repository: '+candidate);const resolved=resolveLocalInput(candidate);if(resolved&&!files.includes(resolved))files.push(resolved);}
+ for(const candidate of candidates){if(!candidate.toLowerCase().startsWith((root+path.sep).toLowerCase()))throw Error('Local module input escaped repository: '+candidate);if(incidentalLiteralPaths.has(candidate.toLowerCase()))continue;const resolved=resolveLocalInput(candidate);if(resolved&&!files.includes(resolved))files.push(resolved);}
 }
 // Nested native consumers compile their own source trees, not only the main
 // recovery fixture. Close every declared native translation unit/header too.

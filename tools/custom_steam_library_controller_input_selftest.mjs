@@ -486,6 +486,35 @@ try {
     } finally {delete fixtureSnapshot.manualOverrides.items[fixtureExec];}
   `);
   await command('Emulation.setDeviceMetricsOverride',{width:1280,height:720,deviceScaleFactor:1,mobile:false});
+  await test('joined-editor-artwork-sync-result-owns-visible-dialog', `
+    const key=await openJoinedArtworkFixture(),button=$('#edit-repair-steam-artwork');
+    const modal=$('#steam-add-notice-modal'),ok=$('#steam-add-notice-confirm');
+    const cases=[
+      {count:4, title:'Steam 素材同步', text:'Steam 素材已写入并校验'},
+      {count:2, partial:true, warning:'一个账户未完成。', title:'Steam 素材同步未完成', text:'一个账户未完成。'},
+      {failure:'当前 Steam 卡片未能同步。', title:'Steam 素材同步未完成', text:'当前 Steam 卡片未能同步。'},
+      {preflightFailure:'无法确认当前 Steam 状态。', title:'Steam 素材同步未完成', text:'无法确认当前 Steam 状态。'},
+    ];
+    try {
+      for(const outcome of cases){
+        Object.assign(fixtureSnapshot,{steamArtworkFilesRepaired:outcome.count??0,steamArtworkPartial:!!outcome.partial,steamAccountWriteWarning:outcome.warning??''});
+        fixtureFailures.refreshSteamArtwork=outcome.failure;
+        fixtureFailures.steamCommitPreflight=outcome.preflightFailure;
+        focusWorkspaceElement(button);routeWorkspaceAction('accept');
+        await waitFor(()=>!steamArtworkRequestInFlight&&$('#busy').classList.contains('hidden'));
+        check(activeWorkspaceModal()===modal&&document.activeElement===ok,'Sync result was hidden by the card editor');
+        check($('#steam-add-notice-title').textContent===outcome.title&&$('#steam-add-notice-message').textContent.includes(outcome.text),'Wrong static-artwork result');
+        const r=ok.getBoundingClientRect();check(r.height>=44&&r.top>=0&&r.bottom<=innerHeight,'Result confirmation is clipped');
+        routeWorkspaceAction('accept');await frames();
+        check(editorOpen()&&keyFor(selectedActionGame)===key&&activeWorkspaceModal()===$('#edit-modal')&&document.activeElement===button,'Confirm did not return to the same card and action');
+      }
+      check(fixtureCalls.filter(call=>call.command==='refreshSteamArtwork').length===3&&!fixtureCalls.some(call=>call.command==='closeSteam'||call.command==='commit'),'Acknowledging or a failed preflight performed an extra Steam operation');
+    } finally {
+      for(const field of ['steamArtworkFilesRepaired','steamArtworkPartial','steamAccountWriteWarning'])delete fixtureSnapshot[field];
+      delete fixtureFailures.refreshSteamArtwork;delete fixtureFailures.steamCommitPreflight;
+      if(!modal.classList.contains('hidden'))closeSteamAddNotice();
+    }
+  `);
   await test('joined-editor-artwork-repair-rejects-stale-close-confirmation', `
     const key=await openJoinedArtworkFixture();
     const button=$('#edit-repair-steam-artwork');check(button&&!button.disabled,'Joined editor lacks a usable Steam artwork action');
@@ -500,6 +529,40 @@ try {
       openEdit(mergedGames().find(row=>keyFor(row)!==key));closeConfirm(true);await frames();
       check(!fixtureCalls.some(call=>call.command==='refreshSteamArtwork'||call.command==='closeSteam'),'Stale confirmation closed Steam or repaired a different card');
     } finally {delete window.fixtureArtworkPreflight;}
+  `);
+  await test('joined-editor-saved-portrait-and-landscape-can-sync-after-cancelled-steam-exit', `
+    const key=await openJoinedArtworkFixture(),game=selectedActionGame,exe=normalizedUiPath(game.primaryExecutable);
+    const cover='G:/Fixture/Whisper-portrait.jpg',long='G:/Fixture/Whisper-landscape.jpg';
+    const client={pid:77,birth:'115',powerGeneration:'1',powerSequence:'0',powerSerial:'0'};
+    const writes=()=>fixtureCalls.filter(call=>call.command==='refreshSteamArtwork');
+    fixtureArtworkPreflight={steamRunning:true,steamClient:client};
+    fixtureSnapshot.manualOverrides.items[exe]={cover:{file:cover},long:{file:long},artworkProtection:{cover:'manual',long:'manual'}};
+    try {
+      artworkDraft.cover={state:'set',asset:{file:cover}};artworkDraft.dirty.cover=true;
+      artworkDraft.long={state:'set',asset:{file:long}};artworkDraft.dirty.long=true;
+      $('#edit-save-content').click();
+      await waitFor(()=>activeWorkspaceModal()?.id==='confirm-modal');
+      const save=fixtureCalls.find(call=>call.command==='saveEditor')?.arguments.operations.find(op=>op.command==='saveArtworkOverride');
+      check(save?.arguments.coverPath===cover&&save.arguments.longPath===long,'Save dropped one of the two selected images');
+      check($('#confirm-title').textContent.includes('素材已保存')&&!writes().length,'Local save wrote Steam before explicit consent');
+      $('#confirm-cancel').click();await waitFor(()=>!steamArtworkRequestInFlight);
+      check(!writes().length&&editorOpen()&&keyFor(selectedActionGame)===key&&!editDraft.artworkDirty,'Cancel wrote Steam, lost the saved draft, or left the original editor');
+      const sync=$('#edit-repair-steam-artwork');
+      check(!sync.disabled,'Cancelled exit blocked a subsequent single-card sync');
+      fixtureSnapshot.steamArtworkFilesRepaired=4;
+      sync.click();await waitFor(()=>activeWorkspaceModal()?.id==='confirm-modal');
+      $('#confirm-confirm').click();
+      await waitFor(()=>activeWorkspaceModal()?.id==='steam-add-notice-modal');
+      const args=writes()[0]?.arguments;
+      check(writes().length===1&&args.forceCloseSteam===true&&JSON.stringify(args.steamClient)===JSON.stringify(client)&&
+        JSON.stringify(args.selectedGameDirectories)===JSON.stringify([game.gameDirectory]),'Confirmed sync lost the original playable card or Steam instance');
+      check(!fixtureCalls.some(call=>call.command==='commit'||call.command==='closeSteam'),'Retry used an independent write or close action');
+      check($('#steam-add-notice-title').textContent==='Steam 素材同步','Verified writes were not shown over the editor');
+      closeSteamAddNotice();
+    } finally {
+      delete window.fixtureArtworkPreflight;delete fixtureSnapshot.manualOverrides.items[exe];
+      delete fixtureSnapshot.steamArtworkFilesRepaired;
+    }
   `);
   await command('Emulation.setDeviceMetricsOverride',{width:1920,height:1080,deviceScaleFactor:1,mobile:false});
   await evaluate(`
@@ -777,7 +840,7 @@ try {
       if(editorOpen())closeEdit();if(refreshAfterScrapeTimer)clearTimeout(refreshAfterScrapeTimer);refreshAfterScrapeTimer=0;
       silentRefreshPending=false;silentRefreshAdvisory=false;silentRefreshPreserveWaiting=false;silentRefreshRetryAt=0;silentRenderPending=false;silentRefreshClosed=false;
       if(typeof silentRefreshSteamPlan!=='undefined')silentRefreshSteamPlan=false;
-      membershipFocused=true;membershipHidden=false;steamRuntimeWatchClosed=false;steamRuntimeWatchForeground=true;steamRuntimeLastCheck=Date.now();
+      membershipFocused=true;membershipHidden=false;steamRuntimeWatchClosed=false;steamRuntimeWatchForeground=true;steamRuntimeWatchOpened=true;steamRuntimeLastCheck=Date.now();
       fixtureSnapshot.dataRoot='G:/Fixture/MembershipLibrary';fixtureSnapshot.library.games=[structuredClone(fixtureGame)];
       fixtureSnapshot.steamPlan={items:[{...structuredClone(fixtureGame),status:'ready-to-add'}],summary:{readyToAdd:1,alreadyInSteam:0}};
       applyLibrarySnapshot(structuredClone(fixtureSnapshot));await frames();
@@ -810,6 +873,22 @@ try {
     const newer=structuredClone(snapshot);newer.dataRoot='G:/Fixture/NewMembershipLibrary';newer.library.games[0].directoryName='New root retained';applyLibrarySnapshot(newer);
     fixtureHoldPlan=false;fixturePlanReleases.splice(0).forEach(fn=>fn());await membershipWait(350);
     check(snapshot.dataRoot==='G:/Fixture/NewMembershipLibrary'&&snapshot.library.games[0].directoryName==='New root retained','old membership reply replaced new root');`);
+  await test('steam-membership-unconfirmed-return-keeps-draft-and-retry', `
+    for(const mode of ['native-error','cancelled','bridge-rejection']){
+      await resetMembershipReturn();
+      membershipFocused=true;applyLibrarySnapshot(structuredClone(fixtureSnapshot));openEdit(mergedGames()[0]);await frames();
+      const draft=editDraft,remove=$('#edit-remove-from-steam'),membership=$('#edit-steam-membership');
+      check(isVisuallyPresent(remove),mode+': confirmed control not reachable');
+      membershipFocused=false;window.dispatchEvent(new Event('blur'));
+      if(mode==='bridge-rejection')fixtureFailures.plan='owned bridge rejection';
+      else fixtureSnapshot.steamPlanError=mode==='cancelled'?'':'owned native read failure';
+      returnMembershipForeground();await membershipWait(400);
+      check(membershipPlanCalls().length===1&&silentRefreshPending&&silentRefreshRetryAt-performance.now()>19000,mode+': missed the existing retry window');
+      check(membership.textContent==='未确认'&&!isVisuallyPresent(remove)&&editDraft===draft,mode+': old action stayed enabled or the draft was lost');
+      membershipFocused=false;window.dispatchEvent(new Event('blur'));await membershipWait(300);
+      check(!refreshAfterScrapeTimer&&membershipPlanCalls().length===1,mode+': retried in the background');
+      delete fixtureSnapshot.steamPlanError;
+    }`);
   await test('steam-membership-failed-return-keeps-original-retry', `
     await resetMembershipReturn();fixtureFailures.plan='owned membership read failed';returnMembershipForeground();await membershipWait(400);
     check(membershipPlanCalls().length===1&&silentRefreshPending,'failed return did not retain pending membership');

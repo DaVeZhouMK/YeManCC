@@ -5374,28 +5374,37 @@ def _daemon_dispatch_request_observed_core(v, state, req):
         resp.update({"ok": True, "rc": 0, "error": "", "result": {
             "vendor": v, "reinitialized": state.get("hardware_ready", True),
             "resumeGeneration": state.get("resume_generation"),
+            "resumeSuspendSerial": state.get("resume_suspend_serial"),
             "resumeRc": state.get("resume_rc")}})
         return resp, False
     if op == "resume":
         generation = args.get("generation")
+        serial = args.get("suspendSerial")
         if generation is not None and (type(generation) is not int or generation < 1):
             resp["error"] = "invalid_resume_generation"
             return resp, False
+        if "suspendSerial" in args and (type(serial) is not int or serial < 0 or generation is None):
+            resp["error"] = "invalid_resume_suspend_serial"
+            return resp, False
         previous = state.get("resume_generation")
-        if generation is not None and previous is not None and generation < previous:
+        previous_serial = state.get("resume_suspend_serial")
+        if ((previous_serial is not None and (serial is None or serial < previous_serial)) or
+                (generation is not None and previous is not None and generation < previous)):
             resp["error"] = "stale_resume_generation"
             return resp, False
-        reused = generation is not None and generation == previous and state.get("resume_rc") == 0
+        reused = generation is not None and generation == previous and serial == previous_serial and state.get("resume_rc") == 0
         if reused:
             rc = 0
         else:
             state["hardware_ready"] = False
             rc = _daemon_resume_hardware(v, state)
-            state.update(hardware_ready=rc == 0, resume_generation=generation, resume_rc=int(rc))
+            state.update(hardware_ready=rc == 0, resume_generation=generation,
+                         resume_suspend_serial=serial, resume_rc=int(rc))
         resp.update({"ok": rc == 0, "rc": int(rc),
                      "error": "" if rc == 0 else "resume_hardware_failed",
                      "result": {"vendor": v, "reinitialized": rc == 0,
-                                "resumeGeneration": generation, "reusedCompletion": reused}})
+                                "resumeGeneration": generation, "resumeSuspendSerial": serial,
+                                "reusedCompletion": reused}})
         return resp, False
     if op == "quit":
         resp.update({"ok": True, "rc": 0, "error": "", "result": {"stopping": True}})

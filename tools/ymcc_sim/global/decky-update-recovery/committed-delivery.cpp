@@ -25,6 +25,9 @@ static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static std::atomic<bool> g_sleepPowerRedeliveryArmed{false},g_sharedPowerProjectionPending{false};
 static unsigned long long fixturePowerGeneration=100,serial=1;
 static unsigned long long fixtureSuspendSerial=0;
+static bool unknownPower=false;
+static unsigned powerReads=0;
+static std::function<void(unsigned)> onPowerRead;
 static const struct {
  uint64_t load(std::memory_order) const noexcept {return fixtureSuspendSerial?fixtureSuspendSerial:fixturePowerGeneration;}
 } g_sharedPowerSuspendSerial;
@@ -32,7 +35,8 @@ static HWND g_hwnd=reinterpret_cast<HWND>(static_cast<UINT_PTR>(1));
 static unsigned long long currentPowerGeneration(){return fixturePowerGeneration;}
 // Explicit memory-only shared-power Reader port. Production sender and admission predicate stay complete.
 static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* output,std::uint32_t bytes) noexcept {
- if(!output||bytes<sizeof(*output))return 0;
+ if(onPowerRead)onPowerRead(++powerReads);
+ if(unknownPower||!output||bytes<sizeof(*output))return 0;
  *output={};output->generation=fixturePowerGeneration;output->suspendSerial=g_sharedPowerSuspendSerial.load(std::memory_order_acquire);output->publicationRevision=1;
  output->phase=g_powerLifecycle.load(std::memory_order_acquire)==PowerLifecycle::Ready?0u:3u;
  output->flags=ymcc::sleeppower::kKnown;
@@ -124,6 +128,7 @@ static void inputCaptureSensorThreadRecoverReturned(HWND){} // Actual STA recove
 @@DELIVERY@@
 @@OWNER_EVENT_REPLAY@@
 @@SUSPEND_ADMISSION@@
+[[maybe_unused]] static void sgNotifyWork(){} // The original sleep queue is covered by the broadcast consumer fixture.
 static LRESULT productionPowerBroadcast(UINT m,WPARAM w,LPARAM l){HWND h=g_hwnd;
 @@POWER_BROADCAST@@
 @@SUSPEND_HANDOFF@@
@@ -152,8 +157,20 @@ static const std::vector<std::string> stages={"resume-watchdog","steam-css",
 static void require(bool value,const char* message){++assertions;if(!value)failures.push_back(cases.back()+": "+message);}
 static std::vector<std::string> names(){std::vector<std::string> out;for(const auto& call:calls)out.push_back(call.stage);return out;}
 static void settle(){const auto receipt=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPENDFAILED,++serial);g_sleepPowerDispatch.complete(receipt,++serial);}
-static void reset(){settle();fixturePowerGeneration+=10;g_exitRequested=false;g_inputReady=true;g_powerLifecycle=PowerLifecycle::Ready;g_sleepPowerRedeliveryArmed=false;g_powerResumeCommitRedelivery=0;g_powerInputRecoverRedelivery=0;g_sharedPowerProjectionPending=false;calls.clear();errors.clear();resumed=json::object();interruptAt.clear();edge.clear();changed=false;failCommit=failInput=throwLog=failTimer=false;arms=inputDeliveries=commitPosts=projectionDeliveries=0;rawWindowPosts.clear();rawWindowAttempts=0;failRawWindowPost=false;}
+static void recordCommit(unsigned long long suspendSerial){fixtureSuspendSerial=suspendSerial;g_recoveryResumeCommit.record({fixturePowerGeneration,suspendSerial,++serial});}
+static void reset(){settle();fixturePowerGeneration+=10;fixtureSuspendSerial=0;unknownPower=false;g_exitRequested=false;g_inputReady=true;g_powerLifecycle=PowerLifecycle::Ready;g_sleepPowerRedeliveryArmed=false;g_powerResumeCommitRedelivery=0;g_powerInputRecoverRedelivery=0;g_sharedPowerProjectionPending=false;calls.clear();errors.clear();resumed=json::object();interruptAt.clear();edge.clear();changed=false;failCommit=failInput=throwLog=failTimer=false;arms=inputDeliveries=commitPosts=projectionDeliveries=0;rawWindowPosts.clear();rawWindowAttempts=0;failRawWindowPost=false;committedWindowPosts.clear();committedWindowAttempts=0;failCommittedWindowPost=false;}
 static void normal(){productionWakeCommit(0,static_cast<LPARAM>(fixturePowerGeneration));require(names()==stages,"one committed generation dispatches the original seven calls once");require(resumed.value("generation",0ull)==fixturePowerGeneration,"Ready event retains its captured generation");}
+static bool pumpCommittedFallback(bool event){
+ if(event){
+  if(WaitForSingleObject(g_sleepPowerDispatch.receiptWakeHandle(),0)!=WAIT_OBJECT_0)return false;
+  sleepPowerReplayWindowDelivery(g_hwnd);
+ }else{
+  if(committedWindowPosts.empty())return false;
+  const auto [w,l]=committedWindowPosts.front();committedWindowPosts.erase(committedWindowPosts.begin());
+  productionWakeCommit(w,l);
+ }
+ return true;
+}
 int main(int argc,char** argv){
  const std::string selected=argc==2?argv[1]:"";
  const auto run=[&](const std::string& name,const std::function<void()>& body){if(!selected.empty()&&selected!=name)return;reset();cases.push_back(name);try{body();}catch(const std::exception& e){failures.push_back(name+": unexpected exception "+e.what());}};
@@ -203,6 +220,86 @@ int main(int argc,char** argv){
   require(names()==stages&&inputDeliveries==1&&g_powerResumeCommitRedelivery==0&&g_powerInputRecoverRedelivery==0,"new commit drains its own debt once");
   fixtureSuspendSerial=0;
  });
+ for(const bool event:{false,true})for(const bool inputOnly:{false,true}){
+  const std::string name=std::string("committed-unknown-")+(event?"event":"window")+(inputOnly?"-input":"-fanout");
+  run(name,[&]{
+   committedWindowPosts.clear();committedWindowAttempts=0;failCommittedWindowPost=false;
+   g_sleepPowerDispatch.closeReceiptWake();
+   if(event&&!g_sleepPowerDispatch.openReceiptWake())throw std::runtime_error("could not open original owner event");
+   const auto gen=fixturePowerGeneration;
+   g_recoveryResumeCommit.record({gen,gen,++serial});
+   failCommit=failInput=failTimer=true;
+   if(inputOnly)normal();else sleepPowerPostResumeCommit(g_hwnd,gen);
+   unknownPower=true;
+   require(pumpCommittedFallback(event),"the initial fallback is delivered while the shared read is unknown");
+   unknownPower=false;
+   require(names()==(inputOnly?stages:std::vector<std::string>{})&&inputDeliveries==0&&
+           !g_sleepPowerDispatch.hasPending()&&!g_sleepPowerRedeliveryArmed&&rawWindowAttempts==0,
+           "unknown retains work without granting writes, a live timer, or a raw receipt");
+   const bool continued=pumpCommittedFallback(event);
+   require(continued&&names()==stages&&inputDeliveries==1&&
+           !g_powerInputRecoverRedelivery&&!g_powerResumeCommitRedelivery,
+           "unknown retry drains the committed scope without a fresh publication or replaying completed consumers");
+   require(!pumpCommittedFallback(event)&&committedWindowAttempts==(event?0u:2u),"the original event or window alone owns the continuation");
+   g_sleepPowerDispatch.closeReceiptWake();
+  });
+ }
+ for(const bool event:{false,true}){
+  const std::string route=event?"event":"window";
+  run("committed-unknown-"+route+"-budget",[&]{
+   g_sleepPowerDispatch.closeReceiptWake();
+   if(event&&!g_sleepPowerDispatch.openReceiptWake())throw std::runtime_error("could not open original owner event");
+   const auto gen=fixturePowerGeneration;
+   recordCommit(gen);failCommit=failInput=failTimer=true;normal();sleepPowerPostResumeCommit(g_hwnd,gen);
+   const auto initialArms=arms;
+   unknownPower=true;
+   unsigned deliveries=0;while(deliveries<8&&pumpCommittedFallback(event))++deliveries;
+   require(deliveries==4&&arms==initialArms+3&&committedWindowAttempts==(event?0u:4u),"two debts share the same three UNKNOWN attempts after the initial fallback");
+   require(names()==stages&&inputDeliveries==0&&g_powerInputRecoverRedelivery==gen&&g_powerResumeCommitRedelivery==gen&&
+           !g_sleepPowerDispatch.hasPending()&&!g_sleepPowerRedeliveryArmed&&!pumpCommittedFallback(event),"steady UNKNOWN leaves both debts parked without looping");
+   unknownPower=false;failTimer=false;sleepPowerArmRedelivery(g_hwnd);productionTimer();
+   require(names()==stages&&inputDeliveries==1&&!g_powerResumeCommitRedelivery&&!g_powerInputRecoverRedelivery,"a later valid owner delivery drains parked work once");
+   g_sleepPowerDispatch.closeReceiptWake();
+  });
+  for(const bool exit:{false,true})run("committed-unknown-"+route+(exit?"-exit":"-next-suspend"),[&]{
+   g_sleepPowerDispatch.closeReceiptWake();
+   if(event&&!g_sleepPowerDispatch.openReceiptWake())throw std::runtime_error("could not open original owner event");
+   const auto gen=fixturePowerGeneration;
+   recordCommit(gen);failCommit=failInput=failTimer=true;sleepPowerPostResumeCommit(g_hwnd,gen);
+   unknownPower=true;require(pumpCommittedFallback(event),"the initial fallback observes unknown");unknownPower=false;
+   if(exit)g_exitRequested=true;else recordCommit(gen+1);
+   require(pumpCommittedFallback(event),"the previously queued retry is delivered late");
+   require(calls.empty()&&inputDeliveries==0&&g_powerResumeCommitRedelivery==gen&&!pumpCommittedFallback(event),"a late unknown retry grants or dispatches nothing after revocation");
+   if(!exit){
+    sleepPowerPostResumeCommit(g_hwnd,gen);
+    require(pumpCommittedFallback(event)&&names()==stages&&inputDeliveries==1,"the new same-generation commit owns its own successful continuation");
+   }
+   g_sleepPowerDispatch.closeReceiptWake();
+  });
+ }
+ run("committed-unknown-all-retry-routes-refused",[]{
+  g_sleepPowerDispatch.closeReceiptWake();
+  const auto gen=fixturePowerGeneration;
+  recordCommit(gen);failCommit=failInput=failTimer=true;sleepPowerPostResumeCommit(g_hwnd,gen);
+  failCommittedWindowPost=true;unknownPower=true;
+  require(pumpCommittedFallback(false)&&committedWindowAttempts==2,"after timer refusal the UNKNOWN retry attempts the original window once");
+  require(!pumpCommittedFallback(false)&&!g_sleepPowerDispatch.hasPending()&&!g_sleepPowerRedeliveryArmed&&
+          g_powerResumeCommitRedelivery==gen&&calls.empty(),"all refused routes park debt without writes or a live transport");
+  unknownPower=false;failTimer=false;sleepPowerArmRedelivery(g_hwnd);productionTimer();
+  require(names()==stages&&inputDeliveries==1&&!g_powerResumeCommitRedelivery&&!g_powerInputRecoverRedelivery,"an independent valid delivery can drain the parked scope once");
+ });
+ run("committed-unknown-suspend-during-recheck",[]{
+  g_sleepPowerDispatch.closeReceiptWake();
+  const auto gen=fixturePowerGeneration;
+  recordCommit(gen);failCommit=failInput=failTimer=true;sleepPowerPostResumeCommit(g_hwnd,gen);
+  powerReads=0;onPowerRead=[&](unsigned read){if(read==2){recordCommit(gen+1);unknownPower=true;}};
+  require(pumpCommittedFallback(false)&&powerReads==2,"a fresh suspend commits while the old delivery is rechecking admission");
+  onPowerRead=nullptr;unknownPower=false;
+  require(committedWindowAttempts==1&&committedWindowPosts.empty()&&calls.empty()&&g_powerResumeCommitRedelivery==gen,
+          "the old read cannot schedule an unknown retry under a new suspend serial");
+  sleepPowerPostResumeCommit(g_hwnd,gen);
+  require(pumpCommittedFallback(false)&&names()==stages&&inputDeliveries==1,"the successor's own request delivers once");
+ });
  run("normal-and-duplicates",[]{normal();for(unsigned i=0;i<20;++i)productionWakeCommit(0,static_cast<LPARAM>(fixturePowerGeneration));require(names()==stages,"duplicate committed messages do not replay dispatched consumers");});
  run("pending-before",[]{g_sleepPowerDispatch.callback(PBT_APMQUERYSUSPEND,++serial,[](const auto&){return false;});require(g_sleepPowerDispatch.pendingSuspend()&&g_powerLifecycle==PowerLifecycle::Ready,"actual Dispatch pending arrives before phase transition");productionWakeCommit(1,static_cast<LPARAM>(fixturePowerGeneration));require(calls.empty(),"pending ingress blocks committed fanout before the first consumer");require(g_powerResumeCommitRedelivery==fixturePowerGeneration&&g_sleepPowerRedeliveryArmed&&arms==1,"pending ingress retains its original committed delivery debt");for(unsigned i=0;i<20;++i)productionWakeCommit(0,static_cast<LPARAM>(fixturePowerGeneration));require(calls.empty()&&arms==1,"pending storms neither dispatch nor postpone original repair");settle();productionTimer();require(names()==stages,"same-generation query failure resumes original committed debt");require(resumed.value("degraded",false),"degraded metadata survives an interrupted same-generation continuation");require(g_powerResumeCommitRedelivery==0&&!g_sleepPowerRedeliveryArmed,"completed continuation retires debt and repair timer");});
  for(const auto& stage:stages)for(const std::string change:{"pending","generation","phase","exit","reentrant","reentrant-successor"})run(stage+"-"+change,[&]{
@@ -230,6 +327,7 @@ int main(int argc,char** argv){
  run("refused-commit-post-and-timer",[]{
   if(!g_sleepPowerDispatch.openReceiptWake())throw std::runtime_error("could not open original owner event");
   const auto wake=g_sleepPowerDispatch.receiptWakeHandle();
+  recordCommit(fixturePowerGeneration);
   failCommit=failInput=failTimer=true;
   sleepPowerPostResumeCommit(g_hwnd,fixturePowerGeneration);
   require(arms==1&&!g_sleepPowerRedeliveryArmed&&calls.empty()&&g_powerResumeCommitRedelivery==fixturePowerGeneration,"refused post and timer leave committed debt without raw broadcasts");
@@ -243,6 +341,7 @@ int main(int argc,char** argv){
  run("refused-input-post-and-timer",[]{
   if(!g_sleepPowerDispatch.openReceiptWake())throw std::runtime_error("could not open original owner event");
   const auto wake=g_sleepPowerDispatch.receiptWakeHandle();
+  recordCommit(fixturePowerGeneration);
   failInput=failTimer=true;normal();
   require(g_powerInputRecoverRedelivery==fixturePowerGeneration&&inputDeliveries==0&&!g_sleepPowerRedeliveryArmed,"only input remains owed after fanout");
   const bool delivered=WaitForSingleObject(wake,0)==WAIT_OBJECT_0;
@@ -256,7 +355,7 @@ int main(int argc,char** argv){
   if(!g_sleepPowerDispatch.openReceiptWake())throw std::runtime_error("could not open original owner event");
   const auto wake=g_sleepPowerDispatch.receiptWakeHandle();
   const auto generation=fixturePowerGeneration;
-  g_recoveryResumeCommit.record({generation,1,++serial});
+  recordCommit(1);
   failCommit=failTimer=true;
   sleepPowerPostResumeCommit(g_hwnd,generation);
   require(WaitForSingleObject(wake,0)==WAIT_OBJECT_0,"first committed scope owns one fallback");
@@ -264,7 +363,7 @@ int main(int argc,char** argv){
   require(names()==stages&&inputDeliveries==1,"first Ready fanout and input complete once");
   sleepPowerPostResumeCommit(g_hwnd,generation);
   require(WaitForSingleObject(wake,0)==WAIT_TIMEOUT,"duplicate in the same scope cannot signal again");
-  g_recoveryResumeCommit.record({generation,2,++serial});
+  recordCommit(2);
   sleepPowerPostResumeCommit(g_hwnd,generation);
   const bool delivered=WaitForSingleObject(wake,0)==WAIT_OBJECT_0;
   require(delivered,"second committed Suspend in the same generation still owns one fallback");
@@ -285,7 +384,7 @@ int main(int argc,char** argv){
   const auto generation=fixturePowerGeneration;
   failInput=failTimer=true;
   for(unsigned serialInGeneration=1;serialInGeneration<=2;++serialInGeneration){
-   g_recoveryResumeCommit.record({generation,serialInGeneration,++serial});
+   recordCommit(serialInGeneration);
    productionWakeCommit(0,static_cast<LPARAM>(generation));
    const bool delivered=WaitForSingleObject(wake,0)==WAIT_OBJECT_0;
    require(delivered,"each committed suspend can wake an isolated input fallback");
@@ -299,11 +398,13 @@ int main(int argc,char** argv){
  run("refused-commit-owner-event-stale",[]{
   if(!g_sleepPowerDispatch.openReceiptWake())throw std::runtime_error("could not open original owner event");
   const auto wake=g_sleepPowerDispatch.receiptWakeHandle();
+  recordCommit(fixturePowerGeneration);
   failCommit=failTimer=true;sleepPowerPostResumeCommit(g_hwnd,fixturePowerGeneration);
   ++fixturePowerGeneration;
   require(WaitForSingleObject(wake,0)==WAIT_OBJECT_0,"an outstanding event may outlive its generation");
   sleepPowerReplayWindowDelivery(g_hwnd);
   require(calls.empty()&&g_powerResumeCommitRedelivery==0&&inputDeliveries==0,"owner event never relabels stale debt");
+  recordCommit(fixturePowerGeneration);
   sleepPowerPostResumeCommit(g_hwnd,fixturePowerGeneration);
   require(WaitForSingleObject(wake,0)==WAIT_OBJECT_0,"the successor still owns one event fallback");
   sleepPowerReplayWindowDelivery(g_hwnd);

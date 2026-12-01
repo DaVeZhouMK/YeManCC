@@ -53,8 +53,11 @@ function dispatch(cmd,args){
  }
  if(cmd==='power.setActiveScheme'){
   if(!fixture.nativeSetActiveScheme)throw Error('unknown command: power.setActiveScheme');
-  assert.deepEqual(Object.keys(args),fixture.expectedScope?['scheme','powerScope']:['scheme']);
+  const scoped=fixture.expectedScope||fixture.nativeActivationScope&&args.powerScope;
+  assert.deepEqual(Object.keys(args),scoped?['scheme','powerScope']:['scheme']);
   if(fixture.expectedScope)assert.deepEqual(args.powerScope,fixture.expectedScope);
+  if(fixture.nativeActivationScope && args.powerScope && JSON.stringify(args.powerScope)!==JSON.stringify(fixture.nativeActivationScope))
+   throw Error('power policy write scope expired');
   const guid=args.scheme;
   if(fixture.activationFailure===guid||fixture.activationFailure?.includes?.(guid))return {ok:false,code:5};
   if(!fixture.plans.has(guid))return {ok:false,code:87};
@@ -90,6 +93,7 @@ function dispatch(cmd,args){
  if(cmd==='shell.run'){
   assert.equal(args.program,'powercfg','Only in-memory powercfg is allowed');
   const [verb,guid]=args.args;fixture.calls.push(args.args);
+  if(verb==='/overlaysetactive'&&fixture.nativeActivationScope)return ok();
   if(verb==='/query')return fixture.plans.has(guid) && fixture.queryMissing!==guid?ok():bad('specified power scheme does not exist');
   if(verb==='/setacvalueindex'||verb==='/setdcvalueindex'){
    const side=verb==='/setacvalueindex'?'AC':'DC';
@@ -150,7 +154,9 @@ async function run(name,options={},expectedError=null,action='rebuildYemanScheme
  yeman.setPowerControlDir(fixture.directory);
  const release=power.onSharedPowerLifecycle(()=>{});
  publishPower();
- assert.deepEqual(power.getSharedPowerLifecycle(),fixture.power,name+' fixture published the original public snapshot');
+ const {admissionRevision,...wirePower}=power.getSharedPowerLifecycle();
+ assert(Number.isSafeInteger(admissionRevision)&&admissionRevision>=0,name+' fixture received a local admission revision');
+ assert.deepEqual(wirePower,fixture.power,name+' fixture published the original wire facts');
  let error=null;
  try{await yeman[action](action==='switchScheme'?'yeman':action==='rebuildYemanScheme'?(options.mode??'yeman'):undefined)}catch(e){error=String(e.message)}finally{
   if(fixture.power.notificationPending)changePower({phase:'ready',notificationPending:false,hardwareWritesAllowed:true});
@@ -375,19 +381,74 @@ async function wakeCase(name,options,run){
  try{await run(f);}finally{Date.now=now;off();}
  tests.push({name,action:'reconcilePowerSchemeAfterWake',pass:true,calls:f.calls,ipc:f.ipc});
 }
-await wakeCase('same generation Ready releases an old active scheme read before its reply',{},async f=>{
+for(const reentrant of [false,true])await wakeCase(reentrant?'nested same scope Ready releases an old active scheme read':'same generation Ready releases an old active scheme read before its reply',{},async f=>{
  let held;let attempts=0;let first,second;
+ let armed=false;
+ const off=power.onSharedPowerLifecycle(state=>{
+  if(armed&&!state.hardwareWritesAllowed){armed=false;changePower({hardwareWritesAllowed:true});}
+ });
  f.deferReply=(r,result)=>{if(r.cmd==='power.activeScheme'&&++attempts===1){held={id:r.id,result};return true;}return false;};
  const old=wakeScheme().then(result=>{first=result;});
  try{
   await flushWake();assert(held);assert.equal(first,undefined);
   changePower({});await flushWake();assert.equal(first,undefined,'publication-only changes keep the active read');
-  changePower({observedNotificationSequence:f.power.observedNotificationSequence+1});
+  if(reentrant){
+   const before=power.getSharedPowerLifecycle();
+   armed=true;changePower({hardwareWritesAllowed:false});
+   const after=power.getSharedPowerLifecycle();
+   assert.equal(armed,false);assert.equal(after.observedNotificationSequence,before.observedNotificationSequence);
+   assert.equal(after.admissionRevision,before.admissionRevision+1);
+  }else changePower({observedNotificationSequence:f.power.observedNotificationSequence+1});
   const next=wakeScheme().then(result=>{second=result;});await flushWake();
   assert.equal(second,'manual','successor must finish before the old read returns');
   assert.equal(first,'retry-on-ready');assert.equal(attempts,2);assert.deepEqual(f.calls,[]);
   deliver(held.id,B);await Promise.all([old,next]);assert.deepEqual(f.calls,[]);
- }finally{if(held)deliver(held.id,held.result);await old;}
+ }finally{off();if(held)deliver(held.id,held.result);await old;}
+});
+for(const activated of [false,true])await wakeCase(activated?'selected manual scheme releases a retired read after activation':'selected manual scheme releases a retired active scheme read',{
+ active:activated?B:BAL,plans:new Set([A,B,YM,BAL]),settings:{schemaVersion:1,power:{scheme:{...manualScheme,guid:BAL,selectedGuid:BAL,selectedKey:'bal'}}},
+},async f=>{
+ let held,first,second,next;
+ if(activated)f.expectedScope=power.sharedPowerWriteScope(power.getSharedPowerLifecycle());
+ let reads=0;
+ f.deferReply=(r,result)=>{if(r.cmd==='power.activeScheme'&&++reads===(activated?2:1)){held={id:r.id,result};return true;}return false;};
+ const controller=new AbortController();
+ const selected=yeman.ensureSelectedPowerScheme('bal',async()=>!controller.signal.aborted,{
+  async read(work){
+   if(controller.signal.aborted)throw Error('selected scheme read retired');
+   let abort;
+   const retired=new Promise((_,reject)=>{abort=()=>reject(Error('selected scheme read retired'));});
+   controller.signal.addEventListener('abort',abort,{once:true});
+   try{return await Promise.race([work(controller.signal),retired]);}
+   finally{controller.signal.removeEventListener('abort',abort);}
+  },
+ }).then(()=>{first='settled';},error=>{first=error.message;});
+ try{
+  await flushWake();assert(held);assert.equal(first,undefined);
+  assert.equal(f.active,BAL);
+  const activations=()=>f.ipc.filter(r=>r.cmd==='power.setActiveScheme');
+  assert.equal(activations().length,Number(activated));
+  const calls=structuredClone(f.calls), settings=structuredClone(f.settings);
+  changePower({observedNotificationSequence:f.power.observedNotificationSequence+1});
+  assert.equal(power.getSharedPowerLifecycle()?.observedNotificationSequence,f.power.observedNotificationSequence);
+  controller.abort();
+  next=yeman.ensureSelectedPowerScheme('bal').then(()=>{second='settled';});
+  await flushWake();
+  assert.equal(first,'selected scheme read retired','the old active scheme read must release the queue');
+  assert.equal(second,'settled');assert.equal(reads,activated?3:2);assert.deepEqual(f.calls,calls);
+  deliver(held.id,held.result);await flushWake();
+  assert.deepEqual(f.calls,calls);assert.deepEqual(f.settings,settings);assert.equal(activations().length,Number(activated));
+ }finally{if(held)deliver(held.id,held.result);await selected;await next;}
+});
+await wakeCase('selected scheme activation is denied when Native has a newer boundary than the renderer',{
+ active:B,plans:new Set([A,B,YM,BAL]),settings:{schemaVersion:1,power:{scheme:{...manualScheme,guid:BAL,selectedGuid:BAL,selectedKey:'bal'}}},
+},async f=>{
+ f.nativeActivationScope=[f.power.generation,f.power.suspendSerial+1,f.power.observedNotificationSequence+1];
+ // A legacy unscoped request still passes the generic Ready gate. Only the
+ // submitted scope distinguishes this already queued request from a new one.
+ await assert.rejects(yeman.ensureSelectedPowerScheme('bal',async()=>true,{read:work=>work()}), /power policy write scope expired/);
+ assert.equal(f.active,B);
+ assert.deepEqual(f.calls,[]);
 });
 await wakeCase('same generation Ready preserves settlement of an issued scheme activation',{active:B},async f=>{
  let held,first,second;
@@ -396,6 +457,7 @@ await wakeCase('same generation Ready preserves settlement of an issued scheme a
  try{
   await flushWake();assert(held);assert.equal(f.active,A);
   changePower({observedNotificationSequence:f.power.observedNotificationSequence+1});
+  assert.equal(power.getSharedPowerLifecycle()?.observedNotificationSequence,f.power.observedNotificationSequence,'activation control must publish a newer public sequence');
   const next=wakeScheme().then(result=>{second=result;});await flushWake();
   assert.equal(first,undefined);assert.equal(second,undefined,'successor must wait for an issued write receipt');
   deliver(held.id,held.result);await Promise.all([old,next]);

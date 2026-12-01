@@ -4,7 +4,8 @@ export async function wakeChainTests(root,out){
  const native=JSON.parse(fs.readFileSync(path.join(out,'native-wake-commit.json'),'utf8'));assert.equal(native.passed,true);assert.equal(native.productionBlockExtracted,true);assert.equal(native.bindingCalls,2);assert.equal(native.preflights,1);
  const req=createRequire(path.join(root,'package.json')),{build}=req('esbuild'),compiled=await build({entryPoints:[path.join(root,'decky-plugin/src/mirrorClient.ts')],bundle:true,write:false,platform:'node',format:'esm'}),{MirrorClient}=await import('data:text/javascript;base64,'+Buffer.from(compiled.outputFiles[0].contents).toString('base64'));
  const source=fs.readFileSync(path.join(root,'src/bridge/deckyMirrorHost.ts'),'utf8'),flush=async()=>{for(let i=0;i<260;i++)await Promise.resolve();};
- const powerSubscription='stops.push(onSharedPowerLifecycle(snapshot=>{';assert.equal(source.split(powerSubscription).length,2,'Host must have one shared-power subscription');
+ const powerSubscription=/stops\.push\(onSharedPowerLifecycle\(snapshot=>\{\s*if\(!observing\|\|ended\)return;\s*const next=powerSnapshotSource\(snapshot\);/g;
+ assert.equal([...source.matchAll(powerSubscription)].length,1,'Host must have one control-state power subscription');
  let checks=0;const check=(value,name)=>{checks++;assert(value,name);};
  async function exercise(hostSource=source){
   let connectionSequence=0,current=null,client=null,actionPort='hold',inFlight=null,holdReply=false,heldReply=null;
@@ -131,7 +132,7 @@ export async function wakeChainTests(root,out){
  const positive=await exercise();
  // Drop only generation 177 Ready at the actual Host subscription. The
  // original power source still consumes all native signals in this control.
- const negative=source.replace(powerSubscription,`${powerSubscription}\nif(snapshot.generation===177&&isSharedPowerLifecycleAdmitted(snapshot))return;`);assert.notEqual(negative,source);
+ const negative=source.replace(powerSubscription,match=>`${match}\nif(snapshot.generation===177&&isSharedPowerLifecycleAdmitted(snapshot))return;`);assert.notEqual(negative,source);
  let failure='';try{await exercise(negative);}catch(e){failure=e.message;}
  assert.match(failure,/native committed event must release the existing held production snapshot/,'missing production wake event subscription must fail at original held controls');
  const result={passed:true,checks,productionNativeWakeBlock:true,productionHost:true,productionClient:true,committedEventNegativeDetected:true,negativeFailure:failure,positive,actualWindowsSleep:false,actualSteamActions:0,physicalHardwareWrites:0};fs.writeFileSync(path.join(out,'wake-chain.json'),JSON.stringify(result,null,2),{flag:'wx'});return result;

@@ -46,7 +46,7 @@ import { compactFanStatus } from './fanStatusText';
 import { fanDiagnosticLog } from '@/bridge/fanDiagnostics';
 import { readSettingsSection, saveSettingsSection } from '@/bridge/settingsRepository';
 import { emitNativeEvent } from '@/bridge/ipc';
-import { onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
+import { isSharedFanSuspendSuperseded, onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
 let stopSharedFanPower: (() => void) | null = null;
 let stopFanWakeAdmission: (() => void) | null = null;
 
@@ -713,6 +713,25 @@ function onDocumentVisibilityChange(): void {
   if (controlActive.value) startTelemetry();
 }
 
+function retireFanPagePowerWork(): void {
+  fanWakeProtectionDeadline = 0;
+  fanControlSwitchProtectionDeadline = 0;
+  syncControlSwitchLock();
+  controlCommitEpoch += 1;
+  controlCommitPending.value = false;
+  hardwareControlConfirmed.value = false;
+  controlActive.value = false;
+  recovering.value = false;
+  // Release page admission. The bridge still owns any in-flight Host operation.
+  if (!closing.value) {
+    busy.value = false;
+    connecting.value = false;
+  }
+  setFanControlActive(false);
+  setFanNavigationDuty(0);
+  stopTelemetry();
+}
+
 function onFanPowerSuspending(event: Event): void {
   const detail = (event as CustomEvent<{ generation?: number; scope?: string; resumeCatchup?: boolean }>).detail;
   const generation = Number(detail?.generation) || 0;
@@ -725,34 +744,17 @@ function onFanPowerSuspending(event: Event): void {
   // Shared/legacy sleep events still retire the page epoch below.
   if (event.type === 'ipc:fan.suspending' && detail?.scope === 'fan-only') {
     if (detail.resumeCatchup === true) return;
+    if (isSharedFanSuspendSuperseded(generation)) return;
     // Match App's Fan-only ordering check before retiring the page commit.
     if (coordinator.phase === 'ready' && generation === coordinator.wakeReadyGeneration) return;
   }
-  fanWakeProtectionDeadline = 0;
-  fanControlSwitchProtectionDeadline = 0;
-  syncControlSwitchLock();
   if (generation > fanPowerGeneration) fanPowerGeneration = generation;
   // App.vue is the sole lifecycle owner. FanView only consumes the boundary
   // to close its UI/write indicator immediately; it never calls Host suspend.
   if (!fanSuspendBoundary) {
     fanSuspendBoundary = true;
   }
-  // FAN-938 R6 §P4：新睡眠使在途控制提交整体失效，避免旧曲线在唤醒前后被错误复活写入。
-  controlCommitEpoch += 1;
-  controlCommitPending.value = false;
-  controlActive.value = false;
-  recovering.value = false;
-  // The old admission task is now stale. Release only its UI admission locks so
-  // the first post-wake manual click cannot remain disabled behind a request
-  // that was superseded by this sleep generation. The lifecycle queue still
-  // serializes any already-entered Host operation and rejects stale writes.
-  if (!closing.value) {
-    busy.value = false;
-    connecting.value = false;
-  }
-  setFanControlActive(false);
-  setFanNavigationDuty(0);
-  stopTelemetry();
+  retireFanPagePowerWork();
   hostState.value = 'suspended';
   // Evidence FAN-926R-WAKEUI: the suspend boundary closed HC but could NOT prove the
   // OEM release (restore.close-hc-release-unproven), so the honest statement is
@@ -887,9 +889,11 @@ async function ensureSupported(manualRecovery = false, isCurrent: () => boolean 
  */
 async function adoptResidentControlState(): Promise<void> {
   if (FAN_FORCE_PREVIEW) return;
+  const epoch = controlCommitEpoch;
+  const cancellation = fanHostLifecycle.controlCancellationRevision;
   try {
     const remote = await fanHostLifecycle.getState({ discardSuperseded: true });
-    if (!remote) return;
+    if (!remote || epoch !== controlCommitEpoch || cancellation !== fanHostLifecycle.controlCancellationRevision) return;
     hardwareControlConfirmed.value = hostHasLiveControl(remote);
     hostState.value = fanHostLifecycle.state;
     const active = hardwareControlConfirmed.value;
@@ -925,11 +929,12 @@ async function adoptResidentControlState(): Promise<void> {
 
 /** 官方 R-B（统一文档 §35.5 ②）：点启用/切预设必须先 start() 做可达性续证。
  * 不改 apply/resume/心跳。进页 ensureSupported 仍可短路，避免每次进风扇页重建。 */
-async function confirmFanHostBeforeWrite(): Promise<void> {
+async function confirmFanHostBeforeWrite(isCurrent: () => boolean): Promise<void> {
   const gate = await fanHostLifecycle.start({
     manualRecovery: true,
     reason: 'user-action-before-control-write',
   });
+  if (!isCurrent()) return;
   if (!gate.allowed) throw new Error(gate.reason || '风扇服务不可用');
   controlReady.value = gate.writeReady;
   hostState.value = fanHostLifecycle.state;
@@ -939,6 +944,7 @@ async function applyCurveOnce(): Promise<void> {
   if (busy.value) return;
   curveSaveFailure.value = null;
   const cancellation = fanHostLifecycle.controlCancellationRevision;
+  const admissionEpoch = controlCommitEpoch;
   busy.value = true;
   try {
     fanDiagnosticLog('ui.control-enable-begin', { preset: selectedPreset.value, nodes: nodes.value });
@@ -953,7 +959,7 @@ async function applyCurveOnce(): Promise<void> {
       startBusyTicker();
       await nextTick();
     }
-    if (cancellation !== fanHostLifecycle.controlCancellationRevision) return;
+    if (admissionEpoch !== controlCommitEpoch || cancellation !== fanHostLifecycle.controlCancellationRevision) return;
     const pendingCurrent = hasCurrentControlCommit()
       && !['fault-locked', 'conflict-locked', 'unknown'].includes(fanHostLifecycle.state);
     const sameCurve = controlCommitNodes?.length === nodes.value.length && controlCommitNodes.every((node, i) =>
@@ -1111,7 +1117,7 @@ async function commitControlCurve(epoch: number, cancellation: number): Promise<
     }
     // This request's completed start already performed the control preflight.
     // Cached support still needs the existing current-start check.
-    if (supportCheck !== 'started') await confirmFanHostBeforeWrite();
+    if (supportCheck !== 'started') await confirmFanHostBeforeWrite(isCurrent);
     if (!isCurrent()) return;
     await fanHostLifecycle.apply(controlCommitNodes ?? nodes.value);
     if (!isCurrent()) return;
@@ -1265,7 +1271,7 @@ async function closeFanControl(): Promise<void> {
  * 入口：toggleControl → requestCurveApply/commitControlCurve；在途 ON 合并，已确认受控才切 OFF。
  * 保护：操作4秒、唤醒每代5秒，沿固定截止；任务结果不延长保护，解锁后仍执行真实请求准入。
  * 状态：开启/恢复投影为进行中；意图与握手不冒充已受控，顶部短句不参与控制判定。
- * 取消：closeFanControl/新睡眠推进提交 epoch；过期保存、提交、回包不得重新开启。
+ * 取消：closeFanControl/新睡眠（包括合并后的公共挂起序号）推进提交 epoch；旧回包不得重新开启。
  * 责任：本页只提交意图/显示进度；App/bridge 协调电源恢复，页面卸载不新建第二恢复任务。
  * 验证：tools/fan_host_lifecycle_selftest.ts 与 ymcc_sim/global/ui-navigation/templates/fanStatusCases.mjs。
  */
@@ -1376,17 +1382,40 @@ onMounted(() => {
   viewActive = true;
   viewVisible = !document.hidden;
   document.addEventListener('visibilitychange', onDocumentVisibilityChange);
-  window.addEventListener('ipc:fan.suspending', onFanPowerSuspending);
   stopFanWakeAdmission = fanHostLifecycle.onWakeAdmitted(onFanPowerWake);
   let sharedPowerKey = '';
+  let suspendSerial: number | undefined;
+  let admissionRevision: number | undefined;
+  let recheckAfterMergedSuspend = false;
   stopSharedFanPower = onSharedPowerLifecycle(state => {
-    const key = `${state.generation}:${state.phase}:${state.known}:${state.notificationPending}`;
+    if (state.known === false || state.notificationPending === true || state.scopeReadbackPending === true) return;
+    const serial = state.suspendSerial;
+    const advanced = serial !== undefined && suspendSerial !== undefined && serial > suspendSerial;
+    if (serial !== undefined) suspendSerial = serial;
+    const revision = state.admissionRevision ?? 0;
+    const readmitted = admissionRevision !== undefined && revision !== admissionRevision;
+    admissionRevision = revision;
+    const key = `${state.generation}:${state.phase}:${serial}:${state.known}:${state.notificationPending}:${revision}`;
     if (key === sharedPowerKey) return;
     sharedPowerKey = key;
-    if (state.known === false || state.notificationPending === true) return;
-    if (state.phase === 'suspending' || state.phase === 'suspended')
+    if (state.phase === 'suspending' || state.phase === 'suspended') {
+      recheckAfterMergedSuspend = false;
       onFanPowerSuspending(new CustomEvent('shared:power-lifecycle', { detail: state }));
-  });
+      return;
+    }
+    // OFF already retired the ON epoch; let its original completion settle.
+    if ((advanced || readmitted) && !closing.value) {
+      recheckAfterMergedSuspend ||= controlActive.value || hasCurrentControlCommit() || fanHostLifecycle.hasControlIntent;
+      retireFanPagePowerWork();
+      if (recheckAfterMergedSuspend) statusMessage.value = '风扇控制待确认';
+    }
+    if (recheckAfterMergedSuspend && state.phase === 'ready') {
+      recheckAfterMergedSuspend = false;
+      if (viewActive && viewVisible && !closing.value) void adoptResidentControlState();
+    }
+  }, { observeSuspendSerial: true, onFanSuspending: detail => {
+    onFanPowerSuspending(new CustomEvent('ipc:fan.suspending', { detail }));
+  } });
   window.addEventListener('fan:guard-state', onFanGuardState);
   window.addEventListener('ipc:gamepad-back', onFanGamepadBack);
   window.addEventListener('ipc:fan.exit.cleanup-failed', onFanExitCleanupFailed);
@@ -1467,7 +1496,6 @@ onUnmounted(() => {
   document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
   stopSharedFanPower?.(); stopSharedFanPower = null;
   stopFanWakeAdmission?.(); stopFanWakeAdmission = null;
-  window.removeEventListener('ipc:fan.suspending', onFanPowerSuspending);
   window.removeEventListener('fan:guard-state', onFanGuardState);
   window.removeEventListener('ipc:gamepad-back', onFanGamepadBack);
   window.removeEventListener('ipc:fan.exit.cleanup-failed', onFanExitCleanupFailed);

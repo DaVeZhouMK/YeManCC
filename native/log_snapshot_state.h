@@ -662,11 +662,22 @@ inline void markInputHostSwitchWaitSample(const char* event, SnapshotJson& detai
     }
 }
 
-inline void markScreenTouchpadReadRepeat(const char* event, SnapshotJson& detail) {
+inline void compactInputHostDequeueReason(const char* event, SnapshotJson& detail) {
+    if (!event || event[0] != 'i' || std::string_view(event) != "input-host-switch-audit" ||
+        !detail.is_object() || detail.contains("initialAdmV1")) return;
+    const auto beat = detail.find("beat"), sample = detail.find("switchWaitSample"), reason = detail.find("reason");
+    if (beat == detail.end() || *beat != "dequeue" || sample == detail.end() || !sample->is_boolean() ||
+        *sample != true || reason == detail.end() || *reason != "initial-target-admission") return;
+    try { detail.emplace("initialAdmV1", 1); }
+    catch (const std::bad_alloc&) { return; }
+    detail.erase(reason);
+}
+
+inline void markScreenTouchpadReadLane(const char* event, SnapshotJson& detail, bool streaming) {
     if (!event || event[0] != 's' || std::string_view(event) != "screen-touchpads-state") return;
     const auto site = detail.find("callSite");
     if (site != detail.end() && site->is_string() && site->get_ref<const std::string&>() == "screenTouchpads.get")
-        detail["screenReadRepeat"] = true;
+        detail[streaming ? "screenReadRepeat" : "screenReadResidentV1"] = true;
 }
 
 inline void compactHidHideCliReceipt(const char* event, SnapshotJson& detail) {
@@ -889,6 +900,53 @@ inline void compactPhysicalIdentityScope(const char* event, SnapshotJson& detail
     detail.erase(source);
     detail.erase(scope);
 }
+inline void compactResolvedIdentityHidPath(SnapshotJson& detail) {
+    if (!detail.is_object() || detail.contains("hidPathV1")) return;
+    const auto id = detail.find("deviceInstanceId"), path = detail.find("sourcePath"), resolved = detail.find("resolved");
+    if (resolved == detail.end() || !resolved->is_boolean() || *resolved != true ||
+        id == detail.end() || !id->is_string() || path == detail.end() || !path->is_string()) return;
+    constexpr std::string_view prefix = "\\\\?\\", suffix = "#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    const auto& instance = id->get_ref<const std::string&>();
+    const std::string_view sourcePath = path->get_ref<const std::string&>();
+    if (!std::string_view(instance).starts_with("HID\\") ||
+        sourcePath.size() != prefix.size() + instance.size() + suffix.size() ||
+        !sourcePath.starts_with(prefix) || !sourcePath.ends_with(suffix)) return;
+    for (size_t i = 0; i < instance.size(); ++i) {
+        char c = instance[i];
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        else if (c == '\\') c = '#';
+        else if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                   c == '_' || c == '&' || c == '-' || c == '.')) return;
+        if (sourcePath[prefix.size() + i] != c) return;
+    }
+    try { detail.emplace("hidPathV1", 1); }
+    catch (const std::bad_alloc&) { return; }
+    detail.erase(path);
+}
+inline void compactPhysicalIdentityHidPath(const char* event, SnapshotJson& detail) {
+    if (!event || event[0] != 'p' || !detail.is_object()) return;
+    if (std::string_view(event) == "physical-controller-identities") {
+        const auto sources = detail.find("sources");
+        if (sources != detail.end() && sources->is_array())
+            for (auto& source : *sources) compactResolvedIdentityHidPath(source);
+        return;
+    }
+    if (std::string_view(event) != "physical-controller-identity") return;
+    const auto scope = detail.find("physicalIdentityScopeV1"), reason = detail.find("snapshotReason");
+    if (scope == detail.end() || !scope->is_number_integer() || *scope != 1 || detail.contains("source") ||
+        detail.contains("observationScope") || reason == detail.end() ||
+        (*reason != "state-change" && *reason != "repeat")) return;
+    compactResolvedIdentityHidPath(detail);
+}
+inline void compactRogTreeNoiseScope(const char* event, SnapshotJson& detail) {
+    if (!event || event[0] != 'r' || std::string_view(event) != "rog.controller-remap-noise-ignored" ||
+        !detail.is_object() || detail.contains("rogTreeScopeV1")) return;
+    const auto scope = detail.find("scope");
+    if (scope == detail.end() || *scope != "cached-bound-signature;not-fresh-device-read") return;
+    try { detail.emplace("rogTreeScopeV1", 1); }
+    catch (const std::bad_alloc&) { return; }
+    detail.erase(scope);
+}
 inline void compactRogDiscoveryScope(const char* event, SnapshotJson& detail) {
     if (!event || event[0] != 'r' || std::string_view(event) != "rog.hid-discovery-summary" || !detail.is_object()) return;
     constexpr auto marker = "rogDiscoveryScopeV1";
@@ -936,11 +994,71 @@ inline void compactSummonSelectionDefaults(const char* event, SnapshotJson& deta
     detail.erase(exemption);
     detail.erase(policy);
 }
+inline void compactScreenMenuFocusCache(SnapshotJson& detail) {
+    const auto target = detail.find("menuTarget");
+    if (target == detail.end() || !target->is_object()) return;
+    const auto context = target->find("inputContext");
+    constexpr auto marker = "afterFocusCacheFromBeforeV1";
+    if (context == target->end() || !context->is_object() || context->contains(marker)) return;
+    const auto schema = context->find("schema"), scope = context->find("scope");
+    const auto diagnostic = context->find("diagnosticOnly"), atomic = context->find("atomic");
+    if (schema == context->end() || !schema->is_number_integer() || *schema != 1 ||
+        scope == context->end() || *scope != "selected-overlay-cached-navigation" ||
+        diagnostic == context->end() || *diagnostic != true || atomic == context->end() || *atomic != false) return;
+    const auto before = context->find("before"), after = context->find("after");
+    if (before == context->end() || after == context->end() || !before->is_object() || !after->is_object()) return;
+    constexpr auto key = "steamFocusCache";
+    const auto first = before->find(key), last = after->find(key);
+    if (first == before->end() || last == after->end() || !first->is_object() || !last->is_object() ||
+        first->size() != 9 || last->size() != 9) return;
+    for (const auto& [name, value] : first->items()) {
+        const auto copy = last->find(name);
+        if (copy == last->end() || !(value.is_null() || value.is_string() || value.is_boolean() || value.is_number_integer()) ||
+            value.type() != copy->type() || value != *copy) return;
+    }
+    try { context->emplace(marker, 1); }
+    catch (const std::bad_alloc&) { return; }
+    after->erase(last);
+}
+
 inline void compactScreenMenuOrigin(const char* event, SnapshotJson& detail) {
     if (!event || event[0] != 's' || std::string_view(event) != "screen-standalone-special" || !detail.is_object()) return;
+    const auto phase = detail.find("phase");
+    if (phase == detail.end() || *phase != "completed") return;
+    compactScreenMenuFocusCache(detail);
+    constexpr auto route = "screenMenuRouteV1";
+    const auto action = detail.find("action"), signal = detail.find("signal");
+    if (!detail.contains(route) && action != detail.end() && action->is_number_integer() &&
+        (*action == 1 || *action == 2) && signal != detail.end() && *signal == "steam-native-button") {
+        const bool quick = *action == 2;
+        const auto name = detail.find("actionName"), menu = detail.find("menu"), handler = detail.find("handler");
+        if (name != detail.end() && *name == (quick ? "steam-quick-access" : "steam-main-menu") &&
+            menu != detail.end() && *menu == (quick ? "quick-access" : "main") &&
+            handler != detail.end() && *handler == (quick ? "OnQuickAccessButtonPressed" : "OnHomeButtonPressed")) {
+            try {
+                detail.emplace(route, 1);
+                detail.erase(name);
+                detail.erase(menu);
+                detail.erase(handler);
+            } catch (const std::bad_alloc&) { /* Keep explicit values if allocation fails. */ }
+        }
+    }
+    constexpr auto defaults = "screenMenuOutputDefaultsV1";
+    const auto physical = detail.find("virtual"), submitted = detail.find("inputSubmitted");
+    const auto focus = detail.find("focusChangedByYmcc");
+    if (!detail.contains(defaults) && physical != detail.end() && physical->is_boolean() && *physical == false &&
+        submitted != detail.end() && submitted->is_number_integer() && *submitted == 0 &&
+        focus != detail.end() && focus->is_boolean() && *focus == false) {
+        try {
+            detail.emplace(defaults, 1);
+            detail.erase(physical);
+            detail.erase(submitted);
+            detail.erase(focus);
+        } catch (const std::bad_alloc&) { /* Keep explicit values if the marker cannot be allocated. */ }
+    }
     constexpr auto marker = "screenMenuOriginPowerV1";
-    const auto phase = detail.find("phase"), origin = detail.find("menuActionOrigin");
-    if (phase == detail.end() || *phase != "completed" || detail.contains(marker) ||
+    const auto origin = detail.find("menuActionOrigin");
+    if (detail.contains(marker) ||
         origin == detail.end() || !origin->is_object() || origin->size() != 6) return;
     const auto schema = origin->find("schema"), channel = origin->find("channel"), source = origin->find("powerSource");
     const auto power = origin->find("powerGeneration");
@@ -1017,25 +1135,28 @@ inline bool observationTelemetryKey(std::string_view path, std::string_view key,
         return key == "unchanged" || key == "lastRaiseTick" || key == "deckRaises" || key == "setWindowPos";
     return path == "cursorVisibilityContext" && key == "gestures";
 }
+inline bool sleepInspectionLogReadComplete(const SnapshotJson& log) {
+    const auto available = log.find("available"), truncated = log.find("truncated");
+    const auto copied = log.find("copiedBytes"), original = log.find("originalBytes"), limit = log.find("limitBytes");
+    return available != log.end() && *available == true && truncated != log.end() && *truncated == false &&
+        copied != log.end() && copied->is_number_unsigned() && original != log.end() && original->is_number_unsigned() &&
+        *copied == *original && limit != log.end() && limit->is_number_unsigned() &&
+        *limit > 0 && *copied <= *limit && !log.contains("reason") && !log.contains("win32Error");
+}
 inline bool observationEqual(const SnapshotJson& a, const SnapshotJson& b, SnapshotKind kind, std::string_view path = {}) {
     if (!a.is_object() || !b.is_object()) return snapshotValueEqual(a, b);
     auto ai = a.begin(), bi = b.begin();
+    const bool sleepLog = kind == SnapshotKind::sleepInspection && path == "nativePrimary.log";
+    const bool bothReadsComplete = sleepLog && sleepInspectionLogReadComplete(a) && sleepInspectionLogReadComplete(b);
     const auto skip = [&](const auto& it, const SnapshotJson& peer) {
-        if (kind == SnapshotKind::sleepInspection && path == "nativePrimary.log" && it.key() == "sourceRevision") {
+        if (sleepLog && it.key() == "sourceRevision") {
             // The tracker increments this for every source read, even if the observed state is unchanged.
-            const auto complete = [](const SnapshotJson& log) {
-                const auto available = log.find("available"), truncated = log.find("truncated");
-                const auto copied = log.find("copiedBytes"), original = log.find("originalBytes"), limit = log.find("limitBytes");
-                return available != log.end() && *available == true && truncated != log.end() && *truncated == false &&
-                    copied != log.end() && copied->is_number_unsigned() && original != log.end() && original->is_number_unsigned() &&
-                    *copied == *original && limit != log.end() && limit->is_number_unsigned() &&
-                    *limit > 0 && *copied <= *limit && !log.contains("reason") && !log.contains("win32Error");
-            };
             const auto other = peer.find(it.key());
             return it.value().is_number_unsigned() && it.value() != 0 && other != peer.end() &&
-                other->is_number_unsigned() && *other != 0 && complete(a) && complete(b);
+                other->is_number_unsigned() && *other != 0 && bothReadsComplete;
         }
         if (!observationTelemetryKey(path, it.key(), kind)) return false;
+        if (sleepLog && !bothReadsComplete) return false;
         const auto other = peer.find(it.key());
         if (other == peer.end() || it.value().type() != other->type()) return false;
         if (path == "cursorTransitionTrace" && it.key() == "entries") return it.value().is_array();
@@ -1048,6 +1169,15 @@ inline bool observationEqual(const SnapshotJson& a, const SnapshotJson& b, Snaps
         while (bi != b.end() && skip(bi, a)) ++bi;
         if (ai == a.end() || bi == b.end()) return ai == a.end() && bi == b.end();
         if (ai.key() != bi.key()) return false;
+        // Screen comparisons receive the retained state first. Only subsequent
+        // successful frame builds are routine; preserve the first build and resets.
+        if (kind == SnapshotKind::screen && path.empty() && ai.key() == "pressFrameBuilds" &&
+            ai->is_number_unsigned() && bi->is_number_unsigned() &&
+            ai->get<unsigned long long>() > 0 &&
+            bi->get<unsigned long long>() > ai->get<unsigned long long>()) {
+            ++ai; ++bi;
+            continue;
+        }
         // Recurse only through known containers: no per-record path allocation.
         std::string_view child;
         if (kind == SnapshotKind::screen) {
@@ -1308,15 +1438,85 @@ struct ForegroundWaitLogState {
             detail.erase(report);
         } catch (const std::bad_alloc&) { /* Keep the complete report if the marker cannot be allocated. */ }
     }
+    static void compactHelperDllSibling(SnapshotJson& detail) {
+        constexpr auto marker = "foregroundHelperDllSiblingV1";
+        if (detail.contains(marker) || detail.contains("foregroundEmptyHelperIdentityV1")) return;
+        const auto exe = detail.find("helperExePath"), dll = detail.find("helperDllPath");
+        if (exe == detail.end() || dll == detail.end() || !exe->is_string() || !dll->is_string()) return;
+        constexpr std::string_view exeSuffix = "\\YeManInputHost.exe", dllSuffix = "\\YeManInputHost.dll";
+        const std::string_view exePath = exe->get_ref<const std::string&>(), dllPath = dll->get_ref<const std::string&>();
+        if (exePath.size() <= exeSuffix.size() || dllPath.size() != exePath.size() ||
+            !exePath.ends_with(exeSuffix) || !dllPath.ends_with(dllSuffix) ||
+            exePath.substr(0, exePath.size() - exeSuffix.size()) != dllPath.substr(0, dllPath.size() - dllSuffix.size())) return;
+        try { detail.emplace(marker, 1); }
+        catch (const std::bad_alloc&) { return; }
+        detail.erase(dll);
+    }
+    static void compactSuccessfulExitQuerySnapshot(SnapshotJson& detail) {
+        constexpr auto marker = "helperExitQuerySuccessV1";
+        const auto phase = detail.find("phase"), reason = detail.find("reason");
+        if (phase == detail.end() || !phase->is_string() || phase->get_ref<const std::string&>().empty() ||
+            *phase == "refresh-completed" || *phase == "refresh-failed" ||
+            (reason != detail.end() && *reason == "same-helper-terminal-receipt") ||
+            detail.contains(marker) || detail.contains("helperExitQueryIdleV1")) return;
+        const auto query = detail.find("helperExitQuery");
+        if (query == detail.end() || !query->is_object() || query->size() != 6) return;
+        const auto schema = query->find("schema"), api = query->find("api"), attempted = query->find("attempted"),
+            succeeded = query->find("succeeded"), domain = query->find("errorDomain"), error = query->find("error");
+        if (schema == query->end() || !schema->is_number_integer() || *schema != 1 ||
+            api == query->end() || *api != "GetExitCodeProcess" ||
+            attempted == query->end() || !attempted->is_boolean() || *attempted != true ||
+            succeeded == query->end() || !succeeded->is_boolean() || *succeeded != true ||
+            domain == query->end() || !domain->is_null() || error == query->end() || !error->is_null()) return;
+        try { detail.emplace(marker, 1); }
+        catch (const std::bad_alloc&) { return; }
+        detail.erase(query);
+    }
+    static void compactHelperAcceptedDefaults(SnapshotJson& detail) {
+        if (auto report = detail.find("helperDiagnostic"); report != detail.end() && report->is_object() &&
+            !detail.contains("foregroundHelperAcceptedDefaultsV1") && !detail.contains("foregroundHelperEmptyStdoutV1") &&
+            report->contains("state") && (*report)["state"] == "record-accepted" &&
+            report->contains("reportedFacts") && (*report)["reportedFacts"].is_object() &&
+            report->contains("transport") && (*report)["transport"] == "delete-on-close-stdout" &&
+            report->contains("scope") && (*report)["scope"] == "helper-self-reported-existing-call-facts" &&
+            report->contains("hardwareSuccessProven") && (*report)["hardwareSuccessProven"] == false) {
+            try {
+                detail.emplace("foregroundHelperAcceptedDefaultsV1", 1);
+                report->erase("transport");
+                report->erase("scope");
+                report->erase("hardwareSuccessProven");
+            } catch (const std::bad_alloc&) { /* Preserve the original diagnostic if marker allocation fails. */ }
+        }
+    }
     static void compactReceiptScopes(const char* event,SnapshotJson& detail) {
         if(!event||(event[0]!='n'&&event[0]!='m')||eventIndex(event)<0||!detail.is_object())return;
+        compactRefreshWriterJobName(detail);
+        compactSuccessfulExitQuerySnapshot(detail);
         compactHelperEmptyStdout(detail);
+        compactHelperAcceptedDefaults(detail);
+        compactHelperDllSibling(detail);
+        constexpr auto identityMarker="foregroundEmptyHelperIdentityV1";
+        constexpr const char* identityFields[]={"helperExePath","helperExeSha256","helperDllPath","helperDllSha256"};
+        bool emptyIdentity=!detail.contains(identityMarker)&&!detail.contains("foregroundHelperDllSiblingV1");
+        for(const auto* key:identityFields){
+            const auto field=detail.find(key);
+            if(field==detail.end()||!field->is_string()||!field->get_ref<const std::string&>().empty()){
+                emptyIdentity=false;break;
+            }
+        }
+        if(emptyIdentity){
+            try {
+                detail.emplace(identityMarker,1);
+                for(const auto* key:identityFields)detail.erase(key);
+            } catch(const std::bad_alloc&) { /* Keep the explicit fields if the marker cannot be allocated. */ }
+        }
         constexpr const char* idleQueryKey = "helperExitQueryIdleV1";
         const auto query = detail.find("helperExitQuery");
         const auto reason = detail.find("reason");
         // Older readers consult the explicit query before interpreting this terminal receipt.
         const bool terminalReport = reason != detail.end() && *reason == "same-helper-terminal-receipt";
-        if (!terminalReport && query != detail.end() && query->is_object() && query->size() == 6 && !detail.contains(idleQueryKey)) {
+        if (!terminalReport && query != detail.end() && query->is_object() && query->size() == 6 &&
+            !detail.contains(idleQueryKey) && !detail.contains("helperExitQuerySuccessV1")) {
             const auto schema = query->find("schema"), api = query->find("api"), attempted = query->find("attempted");
             const auto isNull = [&](const char* key) {
                 const auto field = query->find(key);
@@ -1388,6 +1588,21 @@ struct ForegroundWaitLogState {
         compactInputBoundaryClocks(detail);
         compactInputBoundaryZeroFields(detail);
         compactConfigurationLimits(detail);
+        compactConfigurationBypassUnknown(detail);
+        constexpr auto proofMarker = "foregroundProofLimitsV1";
+        const auto suppression = detail.find("externalSuppressionVerified");
+        const auto release = detail.find("gameReleaseReceiptProven");
+        const auto blocked = detail.find("externalInputBlocked");
+        if (!detail.contains(proofMarker) && suppression != detail.end() && suppression->is_boolean() && *suppression == false &&
+            release != detail.end() && release->is_boolean() && *release == false &&
+            blocked != detail.end() && *blocked == "unverified") {
+            try {
+                detail.emplace(proofMarker, 1);
+                detail.erase(suppression);
+                detail.erase(release);
+                detail.erase(blocked);
+            } catch (const std::bad_alloc&) { /* Keep explicit proof limits. */ }
+        }
         if(detail.contains("foregroundScopeDefaultsV1"))return;
         constexpr auto configuration="selected-source configuration only; no authority to clear inherited/foreign entries";
         struct KnownScope {const char* key;const char* value;};
@@ -1414,8 +1629,23 @@ struct ForegroundWaitLogState {
         catch(const std::bad_alloc&){return;}
         for(auto* node:matches)if(node)node->erase(node->find("scope"));
     }
-    static void compactInputBoundaryZeroFields(SnapshotJson& detail) {
-        const auto boundary = detail.find("inputBoundary");
+    static void compactRefreshWriterJobName(SnapshotJson& detail) {
+        const auto writer = detail.find("nativeRefreshWriter");
+        constexpr auto marker = "jobNameFromAttemptV1";
+        if (writer == detail.end() || !writer->is_object() || writer->contains(marker)) return;
+        const auto fence = writer->find("writerFence"), id = writer->find("attemptId"), job = writer->find("jobName");
+        if (fence == writer->end() || *fence != "inherited-exclusive-owner-file-v1" ||
+            id == writer->end() || !id->is_string() || job == writer->end() || !job->is_string()) return;
+        constexpr std::string_view prefix = "Local\\YMCC.Native.Refresh.";
+        const auto& attempt = id->get_ref<const std::string&>();
+        const std::string_view name = job->get_ref<const std::string&>();
+        if (!hidHideCliReceiptAttemptId(attempt) || !name.starts_with(prefix) || name.substr(prefix.size()) != attempt) return;
+        try { writer->emplace(marker, 1); }
+        catch (const std::bad_alloc&) { return; }
+        writer->erase(job);
+    }
+    static void compactInputBoundaryZeroFields(SnapshotJson& detail, const char* field = "inputBoundary") {
+        const auto boundary = detail.find(field);
         constexpr auto marker = "zeroFieldsV1";
         if (boundary == detail.end() || !boundary->is_object() || boundary->contains(marker)) return;
         const auto captured = boundary->find("captured");
@@ -1433,8 +1663,8 @@ struct ForegroundWaitLogState {
         for (const auto* key : axes) boundary->erase(key);
         if (buttons) { boundary->erase("buttons"); boundary->erase("guide"); }
     }
-    static void compactInputBoundaryClocks(SnapshotJson& detail) {
-        const auto boundary=detail.find("inputBoundary");
+    static void compactInputBoundaryClocks(SnapshotJson& detail, const char* field = "inputBoundary") {
+        const auto boundary=detail.find(field);
         constexpr auto marker="clockCopiesV1";
         if(boundary==detail.end()||!boundary->is_object()||boundary->contains(marker))return;
         const auto captured=boundary->find("captured");
@@ -1478,6 +1708,25 @@ struct ForegroundWaitLogState {
         try {detail.emplace(marker,mask);}
         catch(const std::bad_alloc&){return;}
         for(auto* node:matches)if(node){node->erase(node->find(delivery));node->erase(node->find(ownership));}
+    }
+    static void compactConfigurationBypassUnknown(SnapshotJson& detail) {
+        constexpr auto marker = "foregroundConfigBypassUnknownV1";
+        constexpr auto field = "ymccExemptReaderCanBypassConfiguration";
+        constexpr const char* paths[] = {"beforeConfigurationEvidence", "hiddenConfigurationEvidence", "returnConfigurationEvidence"};
+        if (detail.contains(marker)) return;
+        unsigned mask = 0;
+        for (size_t i = 0; i < std::size(paths); ++i) {
+            const auto node = detail.find(paths[i]);
+            if (node == detail.end() || !node->is_object()) continue;
+            const auto schema = node->find("schema"), bypass = node->find(field);
+            if (schema != node->end() && schema->is_number_integer() && *schema == 1 &&
+                bypass != node->end() && *bypass == "unknown") mask |= 1u << i;
+        }
+        if (!mask) return;
+        try { detail.emplace(marker, mask); }
+        catch (const std::bad_alloc&) { return; }
+        for (size_t i = 0; i < std::size(paths); ++i)
+            if (mask & (1u << i)) detail.find(paths[i])->erase(field);
     }
     void forget(size_t event) noexcept {contexts[event].known=false;slots[event*2].known=slots[event*2+1].known=false;}
     static bool bounded(const SnapshotJson& value) {

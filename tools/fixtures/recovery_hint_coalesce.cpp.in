@@ -35,6 +35,13 @@ static U64 fixtureTick(){
  return realClock?realTick():tickValue.load();
 }
 #define GetTickCount64 fixtureTick
+#if !FIXTURE_NATIVE_COMMAND_CLOSURE
+enum class PowerLifecycle {Ready,Suspending};
+static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
+static std::atomic<U64> g_powerGeneration{0};
+static U64 currentPowerGeneration(){return g_powerGeneration.load();}
+#endif
+[[maybe_unused]] static bool sharedSleepWakeClassified(U64 generation){return generation==g_powerGeneration.load();}
 namespace SteamOriginalRecovery {
 using Trigger=ymcc::steamOriginal::Trigger;
 #if FIXTURE_COMMAND_READY
@@ -75,7 +82,7 @@ struct Control {
  std::shared_ptr<ActiveGroupRequest> activeGroupRequest;
  std::shared_ptr<StartupFreshRequest> startupFreshRequest;
  std::array<std::shared_ptr<StartupFreshWait>,2> startupFreshWaits;
- U64 sequence=0,observationSequence=0,latestPower=0;std::atomic<bool> ownsRunning{false};
+ U64 sequence=0,observationSequence=0,latestPower=0,capacityDeferredWake=0;std::atomic<bool> ownsRunning{false};
  ymcc::steamOriginal::Identity boundGame,boundSteam;
  std::atomic<bool> active{false};bool bindingQualified=false;U64 bindingSerial=0;
  std::string boundGameId;std::uint32_t boundAppId=0;
@@ -242,6 +249,30 @@ static void generations(){
  c->observationSequence=ULLONG_MAX;enqueue(c,Trigger::SteamChanged);
  check(c->observationSequence==ULLONG_MAX&&c->sequence==3,"observation-sequence-wrapped");
 }
+static void wakeAfterCapacityOnce(bool superseded){
+ resetClock();auto c=std::make_shared<Control>();
+ g_powerGeneration=7;g_powerLifecycle=PowerLifecycle::Ready;
+ for(U64 n=1;n<=16;++n)enqueue(c,Trigger::TargetChanged,n);
+ enqueue(c,Trigger::Wake,7);
+ check(c->pending.size()==16&&c->sequence==16,"full queue displaced existing work");
+ if(superseded){g_powerGeneration=8;g_powerLifecycle=PowerLifecycle::Suspending;}
+ advanceTick(c,1100);
+ Pending next;
+ for(U64 n=1;n<=16;++n){
+  check(takeNext(c,next)&&next.kind==Trigger::TargetChanged&&next.generation==n,"capacity continuation reordered existing work");
+ }
+ if(superseded){
+  g_powerLifecycle=PowerLifecycle::Ready;
+  check(c->pending.empty()&&c->sequence==16,"new suspend allowed the refused old Wake to return");
+  enqueue(c,Trigger::Wake,8);
+  check(takeNext(c,next)&&next.kind==Trigger::Wake&&next.generation==8&&c->pending.empty(),"new cycle did not continue normally");
+  return;
+ }
+ check(c->pending.size()==1&&c->pending.front().kind==Trigger::Wake&&c->pending.front().generation==7,
+       "released capacity did not deliver current Wake without another notification");
+ check(takeNext(c,next)&&c->pending.empty(),"capacity continuation delivered Wake more than once");
+}
+static void wakeAfterCapacity(){wakeAfterCapacityOnce(false);wakeAfterCapacityOnce(true);}
 static void laterNew(){
  resetClock();auto c=std::make_shared<Control>();enqueue(c,Trigger::TargetChanged);Worker w(c);awaitClock(2);
  advanceTick(c,1100);check(w.countAtLeast(1),"first-window-not-consumed");
@@ -369,6 +400,7 @@ static const Case cases[]={
  {"urgent-suspend-capture",urgentSuspend},{"urgent-wake",urgentWake},
  {"exact-flight-suffix",suffix},{"immediate-cancel-and-cap",cancellationAndBound},
  {"generation-and-sequences",generations},{"later-new-notification",laterNew},
+ {"wake-after-capacity",wakeAfterCapacity},
  {"idle-no-clock-and-stop",idleStop},{"deferred-stop",deferredStop},
  {"saturating-deadline",saturation},{"short-real-timing",shortRealTiming}
 #endif

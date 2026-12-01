@@ -168,7 +168,10 @@ static void sleepRecoveryAutoCaptureSuspend(unsigned long long,ULONGLONG){throw 
         _,cells,_=retained['parts']({'source':source,'mask':c['mask_cpp'],'function':retained_function},returned)
         retained_helpers='\n'.join(retained_function(name,returned) for name in retained['NAMES'][:8])
         p+='\n#include <array>\n'+cells+'\n'
-    f+='\n'+retained_helpers+'\n'+queue+'\n'
+    notify_stub='static void sgNotifyWork(){++fixtureEntryHandoffNotifies;}'
+    if p.count(notify_stub)!=1:raise RuntimeError('exact work notification port')
+    p=p.replace(notify_stub,'static void sgNotifyWork();')
+    f+='\n'+retained_helpers+'\n'+queue+'\n'+c['function']('sgNotifyWork')+'\n'
 
     with (c['out']/'native-queue-bindings.json').open('x',encoding='utf-8') as output:
         json.dump({'originalQueue':originalQueue,'sha256':hashlib.sha256(originalQueue.encode()).hexdigest(),'onlyDefinitionNameRebound':True,'originalWorkItem':workItem,'actualQueueMutexDequeAndConditionVariable':True,'workerNotStarted':True,'suspendAndReturnedPausePortsReject':True,'retainedDeliveryHelpers':retained_helpers,'retainedDeliveryHelpersSha256':hashlib.sha256(retained_helpers.encode()).hexdigest()},output,indent=2)
@@ -436,6 +439,21 @@ int main(int argc,char** argv){
      at(nowTick+10);broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMQUERYSUSPEND,0);
      sgRealWake("resume_suspend",originalGeneration,&delivered);
      check(!frozen&&resumeCount==resumes+1,"actual wake admission reaches the game recovery port once after the ignored query");
+     at(nowTick+10);
+     const auto activeSuspend=g_sleepPowerDispatch.window(PBT_APMSUSPEND,nowTick);
+     ymcc::sleeppower::Dispatch::Receipt forwardedWake;
+     const bool posted=g_sleepPowerDispatch.callback(PBT_APMRESUMECRITICAL,nowTick+1,[&](const auto& receipt){forwardedWake=receipt;return true;});
+     check(activeSuspend&&posted&&g_sleepPowerDispatch.pendingSuspend(),"ordered ingress keeps recovery blocked across the suspend and forwarded wake receipts");
+     const auto currentGeneration=currentPowerGeneration();
+     fixtureActualQueue(SgWork::WakeSuspend,currentGeneration,0);
+     const auto acceptedRevision=g_sgWorkWakeRevision;
+     check(!sgTakeWorkDeliveryLocked(delivered)&&g_sgWorkQ.size()==1,"a ready-to-dequeue wake must wait for receipt completion without surrendering the original item");
+     g_sleepPowerDispatch.complete(activeSuspend,nowTick+1);
+     check(g_sleepPowerDispatch.pendingSuspend()&&!sgTakeWorkDeliveryLocked(delivered),"completing only the older suspend does not release the worker while its wake is still pending");
+     at(nowTick+10);broadcast(g_hwnd,kSleepPowerForwardMessage,forwardedWake.type,static_cast<LPARAM>(forwardedWake.sequence));
+     check(!g_sleepPowerDispatch.pendingSuspend()&&g_sgWorkWakeRevision==acceptedRevision+1,"the final ordered completion signals the existing worker once");
+     check(sgTakeWorkDeliveryLocked(delivered)&&delivered.kind==SgWork::WakeSuspend&&delivered.generation==currentGeneration&&
+           delivered.wakeSleepSequence==activeSuspend.sequence&&!sgTakeWorkDeliveryLocked(delivered),"reuse the single original wake after the public fence closes its receipt");
     }
    }
   }else if(selected=="focus"){

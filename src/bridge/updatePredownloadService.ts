@@ -1,6 +1,6 @@
 import { watch } from 'vue';
 import { invoke, isNativeRuntime } from './ipc';
-import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile } from './powerLifecycleState';
+import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, sharedPowerWriteScope } from './powerLifecycleState';
 import { APP_VERSION } from '@/version';
 import { ensureUpdateManager, refreshAdoptedUpdate, checkForUpdate, prepareUpdate, cancelBackgroundUpdate, updateInfo, updateSnapshot, probeBackgroundSuccessor, restoreBackgroundTarget, setBackgroundGamePaused, updateCacheState } from './updateManager';
 import { validateUpdateManifest } from './yeman';
@@ -16,7 +16,9 @@ export function startUpdatePredownload(): { stop(): void } {
   let ended=false,suspending=!isSharedPowerLifecycleAdmitted(initialPower),admission=false;
   let powerRevision=0;
   let schedulerPolicyRead:AbortController|null=null;
+  let initialManifestRead:AbortController|null=null;
   let probeTimer:ReturnType<typeof setTimeout>|null=null,probeRunning=false,resumeProbe=false;
+  let successorManifestRead:AbortController|null=null;
   let adoptedRead: { controller: AbortController; current(): boolean; operationId: string | undefined;
     phase: string | undefined; installerActive: boolean | undefined; task: Promise<void | 'retired'> } | null = null;
   function capturePowerScope(){
@@ -25,7 +27,8 @@ export function startUpdatePredownload(): { stop(): void } {
       const power=getSharedPowerLifecycle();
       return !ended&&ticket===powerRevision&&!!captured&&!!power&&isSharedPowerLifecycleAdmitted(captured)&&
         isSharedPowerLifecycleAdmitted(power)&&power.generation===captured.generation&&
-        power.suspendSerial===captured.suspendSerial&&power.observedNotificationSequence===captured.observedNotificationSequence;
+        power.suspendSerial===captured.suspendSerial&&power.observedNotificationSequence===captured.observedNotificationSequence&&
+        (power.admissionRevision??0)===(captured.admissionRevision??0);
     };
   }
   const idleEvidence=()=>isSharedPowerLifecycleAdmitted(getSharedPowerLifecycle())&&isPolicyGameCurrent()&&!getPolicyGame();
@@ -63,8 +66,8 @@ export function startUpdatePredownload(): { stop(): void } {
     // Preferences are readable while held, but a completed read belongs to
     // the observation in which it started, including manager initialization.
     capturePolicyScope: () => {
-      const revision=powerRevision;
-      return () => !ended&&revision===powerRevision;
+      const revision=powerRevision,admissionRevision=getSharedPowerLifecycle()?.admissionRevision??0;
+      return () => !ended&&revision===powerRevision&&admissionRevision===(getSharedPowerLifecycle()?.admissionRevision??0);
     },
     readPolicy: async () => {
       const reader=new AbortController();schedulerPolicyRead=reader;
@@ -73,13 +76,15 @@ export function startUpdatePredownload(): { stop(): void } {
     },
     setEnabled: enabled => invoke<PredownloadPolicy>('app.updatePredownloadSet', { enabled }, { timeoutMs: 5000 }),
     saveSchedule: (failureCount, nextCheckAt) => invoke('app.updatePredownloadSchedule', { failureCount, nextCheckAt }, { timeoutMs: 5000 }),
-    initialize: ensureUpdateManager,
+    initialize: async () => { await ensureUpdateManager(); },
     refresh: refreshAdopted,
     current: () => ({ info: updateInfo.value, progress: updateSnapshot }),
     check: async () => {
-      const current=capturePowerScope();
-      const checked=await checkForUpdate(APP_VERSION,true,current);
-      return current()?checked:'retired';
+      const current=capturePowerScope(),reader=initialManifestRead=new AbortController();
+      try{
+        const checked=await checkForUpdate(APP_VERSION,true,current,reader.signal);
+        return current()?checked:'retired';
+      }finally{if(initialManifestRead===reader)initialManifestRead=null;}
     },
     prepare: cacheOnly => {
       if (!cacheOnly) return prepareUpdate({ background: true });
@@ -103,14 +108,24 @@ export function startUpdatePredownload(): { stop(): void } {
   );
   let activityRevision=0;
   let activityPending=false,activityPolicyRead:AbortController|null=null;
+  let activityNeedsRecovery=false;
   let lastGameKnown:boolean|undefined;
   const syncActivity=async()=>{
     const ticket=++activityRevision,known=isPolicyGameCurrent(),allowed=idleEvidence();
+    const power=allowed?sharedPowerWriteScope(getSharedPowerLifecycle()):null;
     const scopeCurrent=capturePowerScope();
     const current=()=>!ended&&ticket===activityRevision&&(!allowed||scopeCurrent()&&idleEvidence());
-    activityPolicyRead?.abort();activityPending=true;
-    lastGameKnown=known;admission=false;setBackgroundGamePaused(!allowed);
-    try{const receipt=await invoke<unknown>('app.updatePredownloadActivity',{known,idle:allowed},{timeoutMs:5000});
+    const retired=activityPolicyRead;activityPolicyRead=null;
+    retired?.abort();
+    // Cancellation can deliver a newer power fact synchronously. The old
+    // pause must not reach Native after the newer idle admission.
+    if(!current())return;
+    activityPending=true;activityNeedsRecovery=false;
+    lastGameKnown=known;admission=false;
+    try{
+      setBackgroundGamePaused(!allowed);
+      if(!current())return;
+      const receipt=await invoke<unknown>('app.updatePredownloadActivity',{known,idle:allowed,power},{timeoutMs:5000});
       if(receipt!==true)throw Error('后台更新活动状态未获确认');
       if(!current())return;
       admission=allowed;setBackgroundGamePaused(!admission);
@@ -123,12 +138,13 @@ export function startUpdatePredownload(): { stop(): void } {
         await restoreHint(saved,current);
         if(current())scheduler.wake(true);
       }else scheduler.progress();
-    }catch{if(current()){admission=false;setBackgroundGamePaused(true);scheduler.wake();}}
+    }catch{if(current()){activityNeedsRecovery=allowed;admission=false;setBackgroundGamePaused(true);scheduler.wake();}}
     finally{if(ticket===activityRevision)activityPending=false;reconcileProbe();}
   };
   const recover = () => { if(!ended)void syncActivity(); };
   let projectedPowerGeneration=initialPower?.generation??null,projectedSuspendSerial=initialPower?.suspendSerial;
   let projectedNotificationSequence=initialPower?.observedNotificationSequence;
+  let projectedAdmissionRevision=initialPower?.admissionRevision??0;
   let observedGame=false;
   const offGame=subscribePolicyGameStatus(()=>{observedGame=true;void syncActivity();});
   // The shared source immediately reports an already initialized target.
@@ -141,21 +157,26 @@ export function startUpdatePredownload(): { stop(): void } {
   const offPower = onSharedPowerLifecycle(snapshot=>{
     if(ended)return;
     const next=!isSharedPowerLifecycleAdmitted(snapshot);
-    const changed=next!==suspending||snapshot.generation!==projectedPowerGeneration||snapshot.suspendSerial!==projectedSuspendSerial;
+    // A nested Ready can replace a denial before this subscriber sees it.
+    const nextAdmissionRevision=snapshot.admissionRevision??0;
+    const changed=next!==suspending||snapshot.generation!==projectedPowerGeneration||
+      snapshot.suspendSerial!==projectedSuspendSerial||nextAdmissionRevision!==projectedAdmissionRevision;
     const observationChanged=snapshot.observedNotificationSequence!==projectedNotificationSequence;
     suspending=next;projectedPowerGeneration=snapshot.generation;
     projectedSuspendSerial=snapshot.suspendSerial;projectedNotificationSequence=snapshot.observedNotificationSequence;
+    projectedAdmissionRevision=nextAdmissionRevision;
     if(changed||observationChanged){
-      ++powerRevision;
+      const revision=++powerRevision;
       if(probeRunning||adoptedRead&&updateSnapshot.installerActive)resumeProbe=true;
-      // Only the wait on the read-only state query is revocable here. Keep
-      // manifest and target-save ownership until their normal IPC terminal.
-      adoptedRead?.controller.abort();
+      // Retire read-only waits. Target saves and transfers keep their owner.
       const replacingPolicyRead=schedulerPolicyRead!==null;
-      schedulerPolicyRead?.abort();
-      // A newer observation retires an unresolved activity read even when the
-      // public phase stays Ready. Leave a healthy, settled transfer alone.
-      if(changed||observationChanged&&activityPending&&!next)recover();
+      const retired=[adoptedRead?.controller,initialManifestRead,successorManifestRead,schedulerPolicyRead];
+      for(const read of retired)read?.abort();
+      // Cancellation may synchronously deliver a newer power fact.
+      if(ended||revision!==powerRevision)return;
+      // A newer observation can replace an unresolved read or retry failed
+      // idle admission. Leave a healthy, settled transfer alone.
+      if(changed||observationChanged&&!next&&(activityPending||activityNeedsRecovery&&idleEvidence()))recover();
       else if(replacingPolicyRead&&canRun())scheduler.wake();
       else if(adoptedRead&&!updateSnapshot.installerActive&&canRun())scheduler.wake();
       reconcileProbe();
@@ -195,7 +216,9 @@ export function startUpdatePredownload(): { stop(): void } {
       if(!admission&&idleEvidence())await syncActivity();
       if(current()&&canProbeSuccessor()&&power?.suspendSerial!==undefined&&power.observedNotificationSequence!==undefined){
         const {generation,suspendSerial,observedNotificationSequence}=power;
-        await probeBackgroundSuccessor({generation,suspendSerial,observedNotificationSequence},current);
+        const reader=successorManifestRead=new AbortController();
+        try{await probeBackgroundSuccessor({generation,suspendSerial,observedNotificationSequence},current,reader.signal);}
+        finally{if(successorManifestRead===reader)successorManifestRead=null;}
       }
     }catch{/* Failed probe cannot cancel a healthy transfer. */}
     finally{probeRunning=false;reconcileProbe();}
@@ -206,6 +229,8 @@ export function startUpdatePredownload(): { stop(): void } {
     if (active !== owner) return;
     ended=true;activityRevision++;if(probeTimer!==null)clearTimeout(probeTimer);probeTimer=null;
     adoptedRead?.controller.abort();
+    initialManifestRead?.abort();
+    successorManifestRead?.abort();
     activityPolicyRead?.abort();
     schedulerPolicyRead?.abort();
     setBackgroundGamePaused(true);void invoke('app.updatePredownloadActivity',{known:false,idle:false},{timeoutMs:5000}).catch(()=>{});

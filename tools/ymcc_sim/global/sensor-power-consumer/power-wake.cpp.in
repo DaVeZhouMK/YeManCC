@@ -254,7 +254,8 @@ static void fixtureActualInitPower(){
 }
 @@RECOVER@@
 @@ARM@@
-static void sleepPowerRedeliverCommitted(HWND){++independentProjection;}
+static void sleepPowerRedeliverCommitted(HWND,unsigned long long=0,uint64_t=0){++independentProjection;}
+[[maybe_unused]] static void redeliverPowerResumeReady(HWND){} // No committed Ready ticket in the sensor-only fixture.
 @@OWNER_EVENT_REPLAY@@
 static LRESULT CALLBACK windowProc(HWND h,UINT m,WPARAM w,LPARAM l){
  @@WINDOW_INGRESS@@
@@ -385,7 +386,12 @@ int main(int argc,char** argv){
   release();until([]{return completedCount()==2;});
   check(inspect(g_sensorThreadMailbox,first)==ymcc::sensors::ThreadMailbox::Result::Completed,
     "actual original STA settles the accepted ticket after the refusal observations");
-  rejectMailboxAtReset=true;g_inputCaptureSensorsSuspended=true;inputCaptureResumeSensorsForPower();
+  rejectMailboxAtReset=true;g_inputCaptureSensorsSuspended=true;
+  const auto offer=[](auto resume){
+    if constexpr(std::is_same_v<std::invoke_result_t<decltype(resume)>,bool>)return resume();
+    else { resume();return true; }
+  };
+  check(!offer([]{return inputCaptureResumeSensorsForPower();}),"actual Resume reports an unaccepted mailbox attempt to its public caller");
   {std::lock_guard<std::mutex> lock(logMx);check(fixtureRejectedReceipts.size()==2&&fixtureRejectedReceipts.back()["request"]=="resume"&&
     fixtureRejectedReceipts.back()["reason"]=="mailbox-admission-refused"&&fixtureRejectedReceipts.back()["phase"]=="admission"&&
     fixtureRejectedReceipts.back()["submissionAccepted"]==false&&fixtureRejectedReceipts.back()["commandCompleted"]==false,
@@ -511,6 +517,29 @@ int main(int argc,char** argv){
   check(old&&!old->current()&&fixturePower==generation,"public notification sequence retires old scope in the same generation");
   actualSetEvent(g_sensorThreadWake);release();until([&]{return inspect(g_sensorThreadMailbox,ticket)!=ymcc::sensors::ThreadMailbox::Result::Pending;});
   check(resumeCalls==0&&subscribed==0,"old queued scope cannot cross notification sequence");
+  check(inputCaptureResumeSensorsForPower(),"fresh sequence admits replacement Resume on the original STA");
+  until([]{return completedCount()>=2;});
+  const auto active=g_sensorActivePower.load();
+  check(active&&active!=old&&active->current()&&threadsCreated==1&&resumeCalls==1&&subscribed==1,
+      "replacement sequence resumes exactly once without rebuilding the STA");
+  check(inputCaptureResumeSensorsForPower()&&queuedCount()==2&&!debt(),
+      "duplicate current Resume retains the active lease and leaves no transport debt");
+ });
+ cases.emplace_back("public-replacement-resume-queued-before-old-dequeue",[]{
+  start();failedSignals=1;check(inputCaptureResumeSensorsForPower(),"original Resume is accepted despite its first signal failing");
+  const auto ticket=debt();const auto old=g_sensorActivePower.load();const auto generation=fixturePower.load();
+  check(ticket&&old&&old->current()&&queuedCount()==1,"original Resume owns the only pending ticket and signal debt");
+  fixtureCompletePublicNotification(PBT_APMRESUMEAUTOMATIC);
+  check(!old->current()&&fixturePower==generation,"new notification revokes original admission in the same generation");
+  check(inputCaptureResumeSensorsForPower()&&queuedCount()==2&&completedCount()==0&&subscribed==0,
+      "replacement joins the held STA queue before either Resume can run");
+  release();until([]{return completedCount()==2;});
+  const auto active=g_sensorActivePower.load();
+  check(inspect(g_sensorThreadMailbox,ticket)==ymcc::sensors::ThreadMailbox::Result::Failed&&
+      active&&active!=old&&active->current()&&threadsCreated==1&&resumeCalls==1&&subscribed==1,
+      "old ticket is rejected and only the replacement subscribes on the original STA");
+  check(inputCaptureResumeSensorsForPower()&&queuedCount()==2&&!debt(),
+      "duplicate current Resume adds no ticket and leaves no signal debt");
  });
  cases.emplace_back("public-revocation-aba-cannot-revive-queued-resume",[]{
   start();failedSignals=1;inputCaptureResumeSensorsForPower();const auto ticket=debt();const auto old=g_sensorActivePower.load();

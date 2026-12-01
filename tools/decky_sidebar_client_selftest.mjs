@@ -16,7 +16,7 @@ const selectionArgs=process.argv.slice(2);
 let exactCase=null,commandLifetimeOnly=false,legacyArtifactArgument=null,restartVariant=null;
 for(let i=0;i<selectionArgs.length;i++){
  const argument=selectionArgs[i];
- if(argument.startsWith('--restart-variant=')){assert(restartVariant===null,'CLIENT_VARIANT_DUPLICATE');restartVariant=argument.slice('--restart-variant='.length);assert(['visible-after-opening-timeout','hidden-proof-lifetimes','native-reply-proof','disconnect-diagnostics','open-before-first-reply','plugin-disposal-sources','entry-factory-activation','official-import-lifetime','official-import-no-replay','client-diagnostic','snapshot-delivery-refusal'].includes(restartVariant),'CLIENT_VARIANT_UNKNOWN');continue;}
+ if(argument.startsWith('--restart-variant=')){assert(restartVariant===null,'CLIENT_VARIANT_DUPLICATE');restartVariant=argument.slice('--restart-variant='.length);assert(['visible-after-opening-timeout','hidden-proof-lifetimes','native-reply-proof','disconnect-diagnostics','open-before-first-reply','plugin-disposal-sources','entry-factory-activation','official-import-lifetime','official-import-no-replay','client-diagnostic','snapshot-delivery-refusal','snapshot-ingress-loss'].includes(restartVariant),'CLIENT_VARIANT_UNKNOWN');continue;}
  if(argument==='--command-lifetime'){
   assert(!commandLifetimeOnly,'CLIENT_CASE_SELECTION_DUPLICATE');commandLifetimeOnly=true;continue;
  }
@@ -424,13 +424,32 @@ async function verifyOptionalDisplayIsolation() {
    assert.deepEqual(f.client.snapshot().snapshot.gameSteam,group);
    for(const edit of [v=>{delete v.game.rulesEpoch;},v=>{delete v.game.powerGeneration;},
       v=>{v.steam.processGroup.members[31].pid=v.game.pid;},v=>{v.steam.processGroup.members[0].sourceLine++;},
-      v=>{v.steam.processGroup.members.push({...v.steam.processGroup.members[31],pid:999});}]){
+      v=>{v.steam.processGroup.members.push({...v.steam.processGroup.members[31],pid:999});},
+      ...['+480',' 480','480\n','0481','0'.repeat(18)+'480',480].map(raw=>v=>{v.steam.processGroup.members[31].gameIdRaw=raw;})]){
     const bad=copy(group);edit(bad);
     socket.emit('message',{type:'snapshot',runId:'run-1',displayOnly:true,snapshot:{...base,gameSteam:bad}});
     assert.deepEqual(f.client.snapshot().snapshot.gameSteam,group,'Malformed display packet must preserve the last valid view');
    }
-   optionalContextObservations.push({kind:'process-group-validation',members:32,bigIntConversionsFull:full,bigIntConversionsDisplay:display});
+   const padded=copy(group);padded.steam.processGroup.gameIdRaw='000480';padded.steam.processGroup.members[0].gameIdRaw='000480';
+   padded.steam.processGroup.members[31].gameIdRaw='0'.repeat(17)+'480';
+   const beforePadded=steamDisplayIdReads;
+   socket.emit('message',{type:'snapshot',runId:'run-1',displayOnly:true,snapshot:{...base,gameSteam:padded}});
+   const paddedReads=steamDisplayIdReads-beforePadded;
+   assert.deepEqual(f.client.snapshot().snapshot.gameSteam,padded,'Leading zeros and original display strings must be preserved');
+   const shortcut=copy(group),appid=0xffffffff,id=String((BigInt(appid)<<32n)|0x02000000n);
+   Object.assign(shortcut.steam,{appid,gameId:id});
+   Object.assign(shortcut.steam.processGroup,{appid,gameId:id,gameIdRaw:id,gameIdKind:'shortcut-type2'});
+   for(const row of shortcut.steam.processGroup.members)row.gameIdRaw=id;
+   const beforeShortcut=steamDisplayIdReads;
+   socket.emit('message',{type:'snapshot',runId:'run-1',displayOnly:true,snapshot:{...base,gameSteam:shortcut}});
+   const shortcutReads=steamDisplayIdReads-beforeShortcut;
+   assert.deepEqual(f.client.snapshot().snapshot.gameSteam,shortcut,'A 20-digit shortcut must retain its exact identity');
+   const wrongKind=copy(shortcut);wrongKind.steam.processGroup.gameIdKind='native-app';
+   socket.emit('message',{type:'snapshot',runId:'run-1',displayOnly:true,snapshot:{...base,gameSteam:wrongKind}});
+   assert.deepEqual(f.client.snapshot().snapshot.gameSteam,shortcut,'The group cannot relabel a shortcut as a native app');
+   optionalContextObservations.push({kind:'process-group-validation',members:32,bigIntConversionsFull:full,bigIntConversionsDisplay:display,bigIntConversionsPadded:paddedReads,bigIntConversionsShortcut:shortcutReads});
    assert(full<=72&&display<=72,`One complete group validation per packet, full=${full}, display=${display}`);
+   assert.deepEqual([full,display,paddedReads,shortcutReads],[0,0,0,2],'Only the shortcut association needs BigInt conversions');
   }finally{f.client.dispose();}assert.equal(f.timers.size,0);
  }
  for(const [name,value] of [['unknown',metadata()],['pending',{...metadata(),steam:{...metadata().steam,status:'pending'}}],['cached-association',cached()],['cached-process-group',group],['no-display',undefined]]){
@@ -635,6 +654,87 @@ async function verifyHiddenOpeningTeardownReentry(){
    assert(f.sockets.flatMap(socket=>socket.sent).every(packet=>packet.command==='snapshot'));
    Object.assign(row,{verified:true,notifications,timers:f.timers.size});
   }finally{stop?.();f.client.dispose();assert.equal(f.timers.size,0);assert(f.sockets.every(socket=>socket.closed));}
+ }
+}
+
+async function verifySnapshotIngressLoss(){
+ const {load}=await import('./fixtures/decky_game_memory_store.mjs');
+ const {ReadOnlyMirrorRelay}=load(fs.readFileSync(path.join(root,'src/bridge/deckyMirrorRelay.ts'),'utf8'),{'../../decky-plugin/src/steamRunningContext':contextModule.exports});
+ const flush=()=>new Promise(resolve=>setImmediate(resolve));
+ for(const loss of ['queue-refused','webview-missed','host-rejected','sustained-webview-missed']){
+  const f=fixture(),run='c'.repeat(32),stages=[],work=[];
+  const sustained=loss==='sustained-webview-missed';
+  let reads=0,replies=0,drop=false,socket,probe,write;
+  f.bootstrap.runId=run;
+  const relay=new ReadOnlyMirrorRelay({read:async()=>{
+   ++reads;const {runId,revision,...view}=f.snapshot();return {...view,provenance:{kind:'ymcc-native',pid:123}};
+  },observe:()=>()=>{},reply:async(_connection,message)=>{++replies;socket.emit('message',message);return true;},
+   schedule:()=>assert.fail('No relay retry is needed for a request it did not consume'),cancel:()=>{}});
+  function open(next,serial){
+   socket=next;socket.readyState=1;
+   const peer={connection:String(serial),runId:run,connected:true,connectionRevision:serial};
+   assert(relay.connected(peer));
+   const rawSend=socket.send.bind(socket);
+   socket.send=raw=>{
+    rawSend(raw);const request=JSON.parse(raw);
+    if(sustained&&request.command!=='snapshot')return; // Outcome of the user's write is unknown.
+    if(drop&&(request.probeId||sustained)){
+     stages.push('broker-received');
+     if(loss==='queue-refused')return;
+     stages.push('native-queued');
+     if(loss==='webview-missed'||sustained)return;
+     stages.push('host-received');
+     const retired={...peer,connection:'999',connectionRevision:0,request};
+     assert.equal(relay.observeAuthenticatedRequestPeer(retired),false);
+     stages.push('host-rejected');return;
+    }
+    const envelope={...peer,request};
+    assert(relay.observeAuthenticatedRequestPeer(envelope));work.push(relay.request(envelope));
+   };
+   socket.emit('open');
+  }
+  try{
+   f.client.setVisible(true);const first=f.sockets.at(-1);open(first,1);await flush();
+   assert(f.client.snapshot().snapshot?.ready);assert.equal(f.timers.size,0);
+   const before={reads,replies};drop=true;probe=f.client.testConnection().catch(error=>error);
+   await flush();assert.deepEqual({reads,replies},before);
+   assert.deepEqual(stages,loss==='queue-refused'?['broker-received']:(loss==='webview-missed'||sustained)?['broker-received','native-queued']:['broker-received','native-queued','host-received','host-rejected']);
+   const id=f.client.snapshotDeadline?.timer,deadline=f.timers.get(id);
+   if(sustained){
+    write=f.client.mutate('fan.setEnabled',{enabled:false}).catch(error=>error);
+    f.fireDelay(4000);assert.match((await write)?.message??'',/未确认/);
+    assert.equal(f.client.snapshotDeadline?.timer,id,'Operation timeout must not extend the existing snapshot deadline');
+   }
+   assert.equal(deadline?.delay,15000);f.timers.delete(id);deadline.action();
+   assert.match((await probe)?.message??'',/重新连接/);
+   assert.equal(first.closeCode,4001);assert.equal(f.client.connectionVerified(run),false);
+   assert.deepEqual([...f.timers.values()].map(t=>t.delay),[250]);
+   const retryDelays=sustained?[250,1000,3000,10000,30000,30000]:[250];
+   const retired=[[first,deadline.action]];
+   for(const delay of retryDelays.slice(0,-1)){
+    assert.deepEqual([...f.timers.values()].map(t=>t.delay),[delay]);
+    f.fireDelay(delay);const current=f.sockets.at(-1);open(current,f.sockets.length);await flush();
+    for(const [old,callback] of retired){
+     callback();old.emit('message',{type:'snapshot',runId:run,snapshot:{...f.snapshot(99999),runId:run,provenance:{kind:'ymcc-native',pid:123}}});
+    }
+    assert.equal(current.closed,false);assert.equal(f.client.connectionVerified(run),false);
+    assert.deepEqual({reads,replies},before);
+    // A replacement is still waiting for its first state, so its opening
+    // deadline owns the wait even after the transport emits OPEN.
+    assert.deepEqual([...f.timers.values()].map(t=>t.delay),[10000]);
+    const lossTimer=f.timers.get(f.client.connectDeadline?.timer);
+    assert(lossTimer);retired.push([current,lossTimer.action]);f.fireDelay(10000);assert.equal(current.closed,true);
+   }
+   assert.deepEqual([...f.timers.values()].map(t=>t.delay),[retryDelays.at(-1)]);
+   drop=false;f.fireDelay(retryDelays.at(-1));const second=f.sockets.at(-1);assert.notEqual(second,first);open(second,f.sockets.length);await flush();
+   assert(f.client.snapshot().snapshot?.ready);assert.equal(f.client.connectionVerified(run),true);
+   assert.deepEqual({reads,replies},{reads:before.reads+1,replies:before.replies+1});
+   for(const [,callback] of retired)callback();
+   assert.equal(f.timers.size,0);assert.equal(second.closed,false);
+   const writes=f.sockets.flatMap(s=>s.sent).filter(p=>p.command!=='snapshot').length;
+   assert.equal(writes,sustained?1:0);
+   openingReadMeasurements.push({mode:'snapshot-ingress-'+loss,stages,readDeltaWhileLost:0,replyDeltaWhileLost:0,closeCode:first.closeCode,openingTimeouts:retired.length-1,sockets:f.sockets.length,verified:true,writes,replayedWrites:0,retryDelays,timers:f.timers.size});
+  }finally{f.client.dispose();relay.dispose();await probe;await write;await Promise.all(work);assert.equal(f.timers.size,0);assert(f.sockets.every(s=>s.closed));}
  }
 }
 
@@ -1104,10 +1204,14 @@ async function verifyDisconnectDiagnostics(){
  const plain=value=>JSON.parse(JSON.stringify(value));
  const make=()=>{const f=fixture(),facts=[];f.client.deps.transportDisconnected=row=>facts.push(plain(row));return {f,facts};};
  const row=(name,value)=>disconnectObservations.push({name,...plain(value)});
- const source=(facts,wanted)=>{assert.equal(facts.length,1,'local disconnect cause missing or duplicated');assert.equal(facts[0].source,wanted);assert.deepEqual(Object.keys(facts[0]).sort(),['connected','operationPending','probePending','readyState','readyStateKnown','snapshotPending','source'].sort());};
+ const source=(facts,wanted,bootstrapChange)=>{assert.equal(facts.length,1,'local disconnect cause missing or duplicated');assert.equal(facts[0].source,wanted);
+  assert.equal(facts[0].bootstrapChange,bootstrapChange,'bootstrap teardown must distinguish the changed field without logging its value');
+  if(wanted==='wallpaper-deadline')assert.deepEqual(facts[0].wallpaperDeadline,{firstContextSeq:1,contextSeq:1});
+  assert.deepEqual(Object.keys(facts[0]).sort(),['connected','operationPending','probePending','readyState','readyStateKnown','snapshotPending','source',
+    ...(bootstrapChange?['bootstrapChange']:[]),...(wanted==='wallpaper-deadline'?['wallpaperDeadline']:[])].sort());};
  {
   const {f,facts}=make();try{const socket=f.connect();socket.readyState=1;const sent=plain(socket.sent),timers=f.timers.size;
-   for(let n=0;n<1000;n++)assert.equal(f.client.connectionDiagnostic('run-1'),'connected');
+   for(let n=0;n<1000;n++){assert.equal(f.client.connectionDiagnostic('run-1'),'connected');f.client.bootstrapChanged();}
    assert.equal(facts.length,0,'healthy reads cannot log or acquire demand');assert.deepEqual(socket.sent,sent);assert.equal(f.timers.size,timers);
    f.client.setVisible(false);source(facts,'demand-ended');assert.equal(socket.closed,true);assert.equal(f.timers.size,0);row('healthy-quiet-and-hide',{facts,healthyReads:1000});
   }finally{f.client.dispose();assert.equal(f.timers.size,0);}
@@ -1120,10 +1224,36 @@ async function verifyDisconnectDiagnostics(){
    if(kind==='socket-closed')socket.emit('close');
    if(kind==='socket-error')socket.emit('error');
    if(kind==='run-changed')socket.emit('message',{type:'snapshot',runId:'other-native',snapshot:f.snapshot()});
-   source(facts,kind);assert.equal(facts[0].connected,true);assert.equal(facts[0].readyStateKnown,true);
+   source(facts,kind,kind==='bootstrap-changed'?'run-id-changed':undefined);assert.equal(facts[0].connected,true);assert.equal(facts[0].readyStateKnown,true);
    const before=facts.length,timers=f.timers.size,peers=f.sockets.length;for(let n=0;n<1000;n++){socket.emit('close');socket.emit('error');}
    assert.equal(facts.length,before,'late old socket events cannot log into replacement');assert.equal(f.timers.size,timers);assert.equal(f.sockets.length,peers);
    row(kind,{facts,timersAfterOriginalAction:timers,lateEdges:2000});
+  }finally{f.client.dispose();assert.equal(f.timers.size,0);}
+ }
+ for(const [kind,change] of [
+  ['binding-unavailable',()=>undefined],
+  ['binding-invalid',value=>({...value,endpoint:'invalid-endpoint'})],
+  ['endpoint-changed',value=>({...value,endpoint:'ws://127.0.0.1:12346/mirror'})],
+  ['credential-changed',value=>({...value,token:'never-log-this-token'})],
+  ['protocol-changed',value=>({...value,wallpaperProtocol:1})],
+ ]){
+  const {f,facts}=make();try{const socket=f.connect();socket.readyState=1;
+   f.nativeWindow.__YMCC_DECKY_MIRROR__=change(f.bootstrap);f.client.bootstrapChanged();
+   source(facts,'bootstrap-changed',kind);assert.equal(socket.closed,true);assert.equal(f.timers.size,1);
+   assert.equal(f.sockets.length,kind==='binding-unavailable'||kind==='binding-invalid'?1:2);
+   row('bootstrap-'+kind,{facts,peers:f.sockets.length,timers:f.timers.size});
+  }finally{f.client.dispose();assert.equal(f.timers.size,0);}
+ }
+ {
+  const {f,facts}=make();try{
+   let socket=f.connect();
+   for(const change of [{token:'never-log-a'},{token:'never-log-b'},{endpoint:'ws://127.0.0.1:12346/mirror'}]){
+    socket.readyState=1;
+    f.nativeWindow.__YMCC_DECKY_MIRROR__={...f.nativeWindow.__YMCC_DECKY_MIRROR__,...change};f.client.bootstrapChanged();
+    socket=f.sockets.at(-1);socket.readyState=1;socket.emit('open');socket.emit('message',{type:'snapshot',runId:'run-1',snapshot:f.snapshot()});
+   }
+   assert.deepEqual(facts.map(value=>value.bootstrapChange),['credential-changed','endpoint-changed'],'same cause deduplicates, different causes retain separate bounded evidence');
+   row('bootstrap-change-cause-dedup',{facts,teardowns:3});
   }finally{f.client.dispose();assert.equal(f.timers.size,0);}
  }
  {
@@ -1248,7 +1378,7 @@ async function verifyDisconnectDiagnostics(){
  {
   const options=clientDeclaration.initializer.arguments[0],callback=options.properties.find(node=>node.name?.getText(entryTree)==='transportDisconnected');assert(callback,'Actual plugin entry must wire bounded disconnect facts');
   const delivered=[],scope={window:{console:{info:value=>delivered.push(value)}}};const log=vm.runInNewContext('('+callback.initializer.getText(entryTree)+')',scope);
-  const facts={source:'socket-closed',readyStateKnown:true,readyState:3,connected:true,operationPending:false,probePending:false,snapshotPending:false};log(facts);
+  const facts={source:'bootstrap-changed',readyStateKnown:true,readyState:1,connected:true,operationPending:false,probePending:false,snapshotPending:false,bootstrapChange:'credential-changed'};log(facts);
   assert.deepEqual(delivered,['[YMCC:DeckyClient] '+JSON.stringify({schema:1,stage:'mirror-disconnect',...facts})]);scope.window.console.info=()=>{throw Error('console unavailable');};assert.doesNotThrow(()=>log(facts));row('actual-entry-console',{records:1,consoleThrowIsolated:true});
  }
 }
@@ -1612,6 +1742,7 @@ async function verifyOpenBeforeFirstReply(){
 }
 
 await check('restart run ID disconnects and no mutation replay',async()=>{
+ if(restartVariant==='snapshot-ingress-loss'){await verifySnapshotIngressLoss();return;}
  if(restartVariant==='snapshot-delivery-refusal'){await verifySnapshotDeliveryRefusal();return;}
  if(restartVariant==='client-diagnostic'){await verifyClientDiagnostic();return;}
  if(restartVariant==='official-import-lifetime'){await verifyOfficialImportLifetime();return;}
@@ -2020,7 +2151,23 @@ await check('OPEN wallpaper context without response times out and recovers with
   assert.equal(admitted.context(5,{appId:'000001',visible:false}),true);
   assert.equal(admitted.timers.size,0);assert.equal(admitted.socket.closed,false);assert.equal(admitted.client.snapshot().connected,true);
  }finally{admitted.client.dispose();}
- const f=contextFixture();try{assert.equal(f.context(),true);assert.equal(f.timers.size,1);f.fireDelay(10000);assert.equal(f.client.snapshot().connected,false);assert.equal(f.socket.closed,true);assert.equal(f.socket.closeCode,4002,'wallpaper timeout must be visible as a distinct numeric cause to the native broker');assert.equal(f.timers.size,1);f.fireDelay(250);const next=f.sockets.at(-1);next.emit('open');assert.equal(f.client.snapshot().connected,true);assert.equal(next.sent.length,0);assert.equal(f.timers.size,0);f.context(2);next.emit('message',{type:'wallpaper',runId:f.bootstrap.runId,contextSeq:2,appId:'480',enabled:true,entry:null});assert.equal(f.timers.size,0);}finally{f.client.dispose();}
+  const f=contextFixture(),facts=[];
+  f.client.deps.transportDisconnected=value=>facts.push(JSON.parse(JSON.stringify(value)));
+  let unexpectedRetries=0;const stop=f.client.subscribeWallpaperRetry(()=>{unexpectedRetries++;});
+  try{
+   assert.equal(f.context(),true);assert.equal(f.timers.size,1);const lease=[...f.timers.keys()][0];
+   assert.equal(f.context(2),true);f.ack(1);assert.deepEqual([...f.timers.keys()],[lease]);
+   f.fireDelay(10000);assert.equal(f.client.snapshot().connected,false);assert.equal(f.socket.closed,true);
+   assert.equal(unexpectedRetries,0,'without a fresh native probe the local retry owner is never invoked');
+   assert.equal(f.socket.closeCode,4002,'wallpaper timeout must be visible as a distinct numeric cause to the native broker');
+   assert.equal(facts.length,1);assert.equal(facts[0].source,'wallpaper-deadline');
+   assert.deepEqual(facts[0].wallpaperDeadline,{firstContextSeq:1,contextSeq:2},'expiry logs the original and last unanswered context without app or session identity');
+   assert.equal(f.timers.size,1);f.fireDelay(250);const next=f.sockets.at(-1);next.emit('open');
+   assert.equal(f.client.snapshot().connected,true);assert.equal(next.sent.length,0);assert.equal(f.timers.size,0);
+   f.context(3);next.emit('message',{type:'wallpaper',runId:f.bootstrap.runId,contextSeq:3,appId:'480',enabled:true,entry:null});assert.equal(f.timers.size,0);
+   f.context(4);f.fireDelay(10000);assert.equal(next.closeCode,4002);assert.equal(facts.length,1,'new sequence numbers do not defeat diagnostic deduplication');
+   disconnectObservations.push({name:'wallpaper-expired-context',facts});
+  }finally{stop();f.client.dispose();assert.equal(f.timers.size,0);}
 });
 for(const type of ['wallpaper','wallpaper-ready'])await check('correlated '+type+' response settles context transport even when disabled or empty',()=>{
  const f=contextFixture();try{f.context();assert.equal(f.timers.size,1);f.ack(1,type,{enabled:false,entry:null});assert.equal(f.timers.size,0);for(let i=0;i<1000;i++)f.client.sendWallpaper('wallpaper.status',{contextSeq:1,status:'observed'});assert.equal(f.timers.size,0);assert.equal(f.client.snapshot().connected,true);}finally{f.client.dispose();}
@@ -2057,8 +2204,64 @@ await check('local context serialization failure does not arm a transport deadli
 await check('context send exception clears its deadline and keeps only original recovery',()=>{
  const f=contextFixture();try{f.socket.send=()=>{throw Error('Inert context send failure');};assert.equal(f.context(),false);assert.equal(f.client.snapshot().connected,false);assert.equal(f.timers.size,1);assert.equal([...f.timers.values()][0].delay,250);}finally{f.client.dispose();}
 });
+async function verifySharedWallpaperOutage(){
+ let now=0;
+ const f=fixture({now:()=>now}),facts=[],retired=[],delays=[250,1000,3000,10000,30000,30000];
+ const runId=f.bootstrap.runId,context=seq=>f.client.sendWallpaper('wallpaper.context',{contextSeq:seq,appId:'480',visible:true});
+ const emit=(socket,type,body={})=>socket.emit('message',{type,runId,...body});
+ const proof=revision=>({...f.snapshot(revision),runId,provenance:{kind:'ymcc-native',pid:123}});
+ const fire=delay=>{now+=delay;f.fireDelay(delay);};
+ f.client.deps.transportDisconnected=value=>facts.push(JSON.parse(JSON.stringify(value)));
+ f.bootstrap.wallpaperProtocol=1;f.bootstrap.hudProtocol=1;
+ try{
+  f.client.setPassiveDemand('wallpaper',true);f.client.setVisible(true);
+  let socket=f.sockets.at(-1);socket.readyState=1;socket.emit('open');emit(socket,'snapshot',{snapshot:proof(1)});
+  assert(f.client.connectionVerified(runId));
+  for(let seq=1;seq<=delays.length;seq++){
+   assert(context(seq));
+   let remaining=10000,writeId;
+   if(seq===1){
+    const write=f.client.mutate('fan.setEnabled',{enabled:true}).catch(error=>error);
+    writeId=socket.sent.findLast(message=>message.command==='fan.setEnabled')?.id;assert(writeId);
+    fire(4000);remaining-=4000;assert.match((await write)?.message??'',/未确认/);
+   }
+   const probe=f.client.testConnection().catch(error=>error);
+   const probeId=socket.sent.findLast(message=>message.probeId)?.probeId;assert(probeId);
+   assert.deepEqual([...f.timers.values()].map(t=>t.delay).sort(),[10000,15000,15000]);
+   retired.push({socket,seq,probeId,writeId,callbacks:[...f.timers.values()].map(t=>t.action)});
+   now+=remaining;f.fireDelay(10000);
+   assert.match((await probe)?.message??'',/壁纸状态响应超时/);
+   assert.equal(socket.closeCode,4002);assert.equal(f.client.connectionVerified(runId),false);
+   assert.deepEqual([...f.timers.values()].map(t=>t.delay),[delays[seq-1]]);
+   fire(delays[seq-1]);socket=f.sockets.at(-1);socket.readyState=1;socket.emit('open');
+   for(const old of retired){
+    for(const callback of old.callbacks)callback();
+    emit(old.socket,'snapshot',{snapshot:proof(99999),probeId:old.probeId});
+    emit(old.socket,'wallpaper-context-accepted',{contextSeq:old.seq,appId:'480'});
+    if(old.writeId)emit(old.socket,'reply',{id:old.writeId,ok:true});
+   }
+   assert.equal(socket.closed,false);assert.equal(f.client.connectionVerified(runId),false);
+   assert.equal(socket.sent.filter(message=>message.command!=='snapshot').length,0,'New peers do not replay wallpaper requests or settings writes');
+   assert.deepEqual([...f.timers.values()].map(t=>t.delay),[15000]);
+  }
+  const nextSeq=delays.length+1;
+  assert(context(nextSeq));
+  emit(socket,'wallpaper-context-accepted',{contextSeq:nextSeq,appId:'480'});
+  assert.deepEqual([...f.timers.values()].map(t=>t.delay),[15000],'Transport receipt is not snapshot proof');
+  assert.equal(f.client.connectionVerified(runId),false);
+  emit(socket,'snapshot',{snapshot:proof(2)});
+  assert.equal(f.client.connectionVerified(runId),true);assert.equal(f.client.snapshot().snapshot.revision,2);
+  assert.equal(f.timers.size,0);
+  assert.equal(f.sockets.flatMap(s=>s.sent).filter(m=>m.command==='fan.setEnabled').length,1);
+  assert.equal(facts.length,1,'Repeated correlated deadlines do not repeat the same diagnosis');
+  assert(facts[0].probePending&&facts[0].snapshotPending);
+  disconnectObservations.push({name:'wallpaper-and-snapshot-sustained-outage',facts,closeCodes:retired.map(r=>r.socket.closeCode),retryDelays:delays,
+   replayedWrites:0,verified:true,timers:f.timers.size,simulatedMs:now});
+ }finally{f.client.dispose();assert.equal(f.timers.size,0);assert(f.sockets.every(s=>s.closed));}
+}
 await check('wallpaper timeout never replays an uncertain business write',async()=>{
  const f=contextFixture();try{f.client.setVisible(true);f.socket.emit('message',{type:'snapshot',runId:f.bootstrap.runId,snapshot:f.snapshot()});f.context();const pending=f.client.mutate('fan.setEnabled',{enabled:true}).then(()=>null,error=>error);f.fireDelay(4000);assert.equal(typeof (await pending)?.message,'string');f.fireDelay(10000);f.fireDelay(250);const next=f.sockets.at(-1);next.emit('open');assert.equal(f.sockets.flatMap(s=>s.sent).filter(m=>m.command==='fan.setEnabled').length,1);assert.equal(next.sent.some(m=>m.command==='wallpaper.context'||m.command==='fan.setEnabled'),false);next.emit('message',{type:'snapshot',runId:f.bootstrap.runId,snapshot:f.snapshot(2)});assert.equal(f.timers.size,0);}finally{f.client.dispose();}
+ await verifySharedWallpaperOutage();
 });
 
 // Field 2026-10-31: Steam's document survives a deliberate YMCC exit. Recovery

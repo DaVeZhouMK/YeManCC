@@ -22,7 +22,7 @@
     "native/input_host_exit_owner_runtime.h": "5242074b2228469bdecd61925ad0d4f76aeb79b5c1ebe47889f6474810c76d44",
     "native/exit_cleanup_wait.h": "b1ee8178e4771096ad435f3bff9ea3685d04f8bf007de2dcb9359e7e11dad0e6",
     "native/input_host_exit_retirement.h": "0a779bf12c4f6018d43a92b7e125d7090113d360636d9747fa0d3b3260891f3a",
-    "deps/json/json.hpp": "b0aa5a4c910451300865b1112185cfb03663b62ed024bf367a373af2acb3d310",
+    "deps/json/json.hpp": "aa3b2db201305507022ad9780b758dacb1a247cd6aaeee420e150e38b5c07ccb",
     "tools/input_timer_evidence_adapter_selftest.py": "0481431cb6bd1cf436cc6ca57a65546a15150fd14ecb35a26771f8a3439fb82f",
     "tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json": "aa9cfbf1174bcfa747e7bf655f90d62083e22ef311337e5895a4b0ed5c6fe2c3"
   },

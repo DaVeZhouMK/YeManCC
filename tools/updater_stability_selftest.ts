@@ -14,6 +14,7 @@ const originals={setTimeout,clearTimeout,now:Date.now};
 (globalThis as any).CustomEvent=class extends Event {detail:any;constructor(name:string,init:any){super(name);this.detail=init.detail;}};
 Object.assign(globalThis,{document:Object.assign(new EventTarget(),{visibilityState:'visible',createElement:()=>({content:{}})})});
 const win:any=new EventTarget();
+win.setTimeout=globalThis.setTimeout;win.clearTimeout=globalThis.clearTimeout;
 win.chrome={webview:{addEventListener(_name:string,cb:any){receive=cb;},postMessage(req:any){
  if(typeof req.id!=='number')return;calls.push(req);queueMicrotask(()=>{
  const reply=(value:any)=>receive({data:{id:req.id,result:value}});

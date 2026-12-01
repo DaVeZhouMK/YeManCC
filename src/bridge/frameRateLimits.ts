@@ -1,5 +1,5 @@
 import { powerLifecycle } from './api';
-import { beginSharedPowerLifecycleReadback, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
+import { beginSharedPowerLifecycleReadback, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 import { isGameStatusCurrent, isCurrentGameTarget, type DetectedGame } from './gamedetect';
 import { powerSourceMode } from './powerSource';
 import { readSettingsSection,saveSettingsSection,updateSettings,rememberOrdinaryPerformancePreferences,getSettingsGeneration,assertSettingsGeneration, type UnifiedSettings } from './settingsRepository';
@@ -7,7 +7,7 @@ import { detectPerformanceTemplate, detectPowerModeReliable,readRtssLimit,setRts
 import { getPolicyGame,gamePolicyKey,isPolicyGameInitialized } from './gamePolicyTarget';
 import { FRAME_RATE_DEFAULTS,frameRatePair,frameRateSetting,dedicatedFrameRatePair,type FrameRatePair,type FrameRateSide } from './frameRateModel';
 import { loadGameCustomConfig } from './performanceSchedule';
-import { getFloatInfo,setFloatTarget,setFloatRtssLinked,isContinuousFloat } from './autofloat';
+import { getFloatInfo,setFloatTarget,setFloatRtssLinked } from './autofloat';
 export * from './frameRateModel';
 const listeners=new Set<(pair:FrameRatePair)=>void>();
 let writeQueue:Promise<void>=Promise.resolve();
@@ -19,6 +19,8 @@ export function onFrameRatesChanged(listener:(pair:FrameRatePair)=>void):()=>voi
 // keep the original fresh reader; no resolved section is retained here.
 export async function loadGlobalFrameRates(readRtss:()=>Promise<UnifiedSettings['rtss']>=()=>readSettingsSection('rtss'),isCurrent:()=>boolean=()=>true,readTemplate=detectPerformanceTemplate):Promise<FrameRatePair> {
   const current=await readRtss();
+  // A retired settings read cannot start another probe or legacy lookup.
+  if(!isCurrent())return frameRatePair(current.frameRates);
   if(current.frameRates && current.frameRates.ac && current.frameRates.dc){
     if(current.templateDefaults===true && typeof readTemplate==='function')return frameRatePair(null,(await readTemplate())==='desktop'?200:120,60);
     return frameRatePair(current.frameRates);
@@ -35,12 +37,20 @@ export async function loadGlobalFrameRates(readRtss:()=>Promise<UnifiedSettings[
   if(isCurrent() && getSettingsGeneration()===generation){fallbackCache=fallback;fallbackGeneration=generation;}
   return frameRatePair(fallback); // migration is read-only until a real save/apply boundary
 }
-export async function ensureGlobalFrameRates():Promise<FrameRatePair> {
+type FrameRateRestoreScope = {
+  read<T>(work: () => Promise<T>): Promise<T>;
+  check(): void;
+  admitted(): boolean;
+};
+export async function ensureGlobalFrameRates(restore?: FrameRateRestoreScope):Promise<FrameRatePair> {
   const generation=getSettingsGeneration(), target=getPolicyGame();
+  const read=<T>(work:()=>Promise<T>)=>restore ? restore.read(work) : work();
   const run=writeQueue.then(async()=>{
     assertSettingsGeneration(generation);
-    const current=await readSettingsSection<any>('rtss');
-    const pair=await loadGlobalFrameRates();
+    restore?.check();
+    const current=await read(()=>readSettingsSection<any>('rtss'));
+    const pair=await read(()=>loadGlobalFrameRates(undefined,restore && (()=>restore.admitted())));
+    restore?.check();
     if((!current.frameRates?.ac || !current.frameRates?.dc) && frameTargetCurrent(target))await saveSettingsSection('rtss',{frameRates:pair,templateDefaults:false},generation,{origin:'runtime'});
     return pair;
   });writeQueue=run.then(()=>{},()=>{});return run;
@@ -66,14 +76,13 @@ export async function saveGlobalFrameRate(side:FrameRateSide,value:unknown):Prom
     for(const listener of [...listeners]){try{listener(frameRatePair(pair));}catch{/* observer failure cannot turn durable save into failure */}}return pair;
   });writeQueue=run.then(()=>{},()=>{});return run;
 }
-export async function effectiveFrameRates(isCurrent:()=>boolean=()=>true,access:'ensure'|'read-only'='ensure'):Promise<{pair:FrameRatePair;identity:string;dedicated:boolean;target:DetectedGame|null}> {
+export async function effectiveFrameRates(isCurrent:()=>boolean=()=>true,access:'ensure'|'read-only'|'runtime'='ensure'):Promise<{pair:FrameRatePair;identity:string;dedicated:boolean;target:DetectedGame|null}> {
   const pair=await loadGlobalFrameRates(undefined,isCurrent);
   if(!isCurrent())return {pair,identity:'',dedicated:false,target:null};
   const game=getPolicyGame();
   if(!game)return {pair,identity:'',dedicated:false,target:null};
-  const custom=await (access==='read-only'
-    ? loadGameCustomConfig('read-only',{requireReady:true,displayCurrent:isCurrent})
-    : loadGameCustomConfig());
+  const custom=await (access==='ensure' ? loadGameCustomConfig()
+    : loadGameCustomConfig('read-only',{requireReady:access==='read-only',displayCurrent:isCurrent}));
   const key=gamePolicyKey(game),entry=custom.entries[key];
   const dedicated=!!entry && entry.enabled!==false && custom.rtss[key]?.enabled!==false;
   return {pair:dedicated?dedicatedFrameRatePair(custom.rtss[key],pair):pair,identity:`${game.pid}:${game.processCreated}`,dedicated,target:game};
@@ -85,31 +94,37 @@ let rtssReloadPending=false;
 export function applyIndependentFrameRates(isCurrent:()=>boolean=()=>true):Promise<boolean> {
   const targetAtStart=getPolicyGame();
   let powerAtStart:SharedPowerLifecycleSnapshot|null=null, revoked=false;
+  const lifecycleRead=new AbortController();
   let retireRead!:()=>void;
   const retiredRead=new Promise<undefined>(resolve=>{retireRead=()=>resolve(undefined);});
   const readCurrent=<T>(work:Promise<T>)=>Promise.race([work,retiredRead]);
-  const samePower=(a:SharedPowerLifecycleSnapshot,b:SharedPowerLifecycleSnapshot)=>
+  const sameNativeScope=(a:SharedPowerLifecycleSnapshot,b:SharedPowerLifecycleSnapshot)=>
     a.generation===b.generation && a.observedNotificationSequence===b.observedNotificationSequence && a.suspendSerial===b.suspendSerial;
   // Capture before joining the write queue. A later Ready cannot renew an old request.
   const stopPower=onSharedPowerLifecycle(snapshot=>{
-    if(!isSharedPowerLifecycleAdmitted(snapshot) || powerAtStart && !samePower(powerAtStart,snapshot)){
+    if(!isSharedPowerLifecycleAdmitted(snapshot) || powerAtStart && (!sameNativeScope(powerAtStart,snapshot) ||
+      (powerAtStart.admissionRevision??0)!==(snapshot.admissionRevision??0))){
       revoked=true;
       retireRead();
+      lifecycleRead.abort();
     }else powerAtStart??=snapshot;
   },{observeNotificationSequence:true,observeSuspendSerial:true});
   const admitted=()=>!revoked && isCurrent() && frameTargetCurrent(targetAtStart);
   const run=applyQueue.then(async()=>{
     if(!isPolicyGameInitialized() || !admitted())return false;
     const acceptReadback=beginSharedPowerLifecycleReadback();
-    const lifecycle=await readCurrent(powerLifecycle.get().catch(()=>null));
+    const lifecycle=await readCurrent(powerLifecycle.get(undefined,lifecycleRead.signal).catch(()=>null));
     if(!lifecycle || revoked)return false;
     // Native may observe the next scope before its notification reaches the UI.
     acceptReadback(lifecycle);
-    if(!isSharedPowerLifecycleAdmitted(lifecycle) || !admitted() || powerAtStart && !samePower(powerAtStart,lifecycle))return false;
-    powerAtStart=lifecycle;
+    if(!isSharedPowerLifecycleAdmitted(lifecycle) || !admitted() || powerAtStart && !sameNativeScope(powerAtStart,lifecycle))return false;
+    const powerScope=sharedPowerWriteScope(lifecycle);
+    if(!powerScope)return false;
+    powerAtStart??=lifecycle;
     const side=await readCurrent(detectPowerModeReliable());
     if(!side || !admitted())return false;
-    const state=await readCurrent(effectiveFrameRates(admitted));
+    // A revocable runtime observation can use legacy settings, but cannot migrate them.
+    const state=await readCurrent(effectiveFrameRates(admitted,'runtime'));
     if(!state)return false;
     const targetCurrent=()=>admitted() && (state.target ? isCurrentGameTarget(state.target) : getPolicyGame()===null);
     if(!targetCurrent() || (await readCurrent(detectPowerModeReliable()))!==side || !targetCurrent())return false;
@@ -122,16 +137,17 @@ export function applyIndependentFrameRates(isCurrent:()=>boolean=()=>true):Promi
     const actual=await readCurrent(readRtssLimit(current));
     if(actual===undefined || !current())return false;
     if(actual!==value.fps || rtssReloadPending){
+      const retryReload=rtssReloadPending;
       rtssReloadPending=true;
-      await setRtssLimit(value.fps,current,retiredRead);
-      if(!current())return false;
-      rtssReloadPending=false;
+      const reloaded=await setRtssLimit(value.fps,current,retiredRead,powerScope,retryReload);
+      // A completed reload clears the debt even if the old caller was retired.
+      if(reloaded)rtssReloadPending=false;
+      if(!reloaded||!current())return false;
     }
     if(!current() || (await readCurrent(detectPowerModeReliable()))!==side)return false;
     if(!current())return false;
     const optimizer=getFloatInfo();
-    const optimizerTarget = isContinuousFloat() ? value.fps : value.fps || value.lastFps;
-    if(optimizer.enabled && optimizer.target!==optimizerTarget)await setFloatTarget(optimizerTarget);
+    if(optimizer.enabled && optimizer.target!==value.fps)await setFloatTarget(value.fps,'runtime');
     return current();
   }).finally(stopPower);applyQueue=run.then(()=>{},()=>{});return run;
 }

@@ -1,0 +1,11 @@
+reports.example.org {
+	@reports path /v1/bug-reports
+	log_skip @reports
+	handle @reports {
+		request_body {
+			max_size 2048
+		}
+		reverse_proxy 127.0.0.1:8788
+	}
+	respond 404
+}

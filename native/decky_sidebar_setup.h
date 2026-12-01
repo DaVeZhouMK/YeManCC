@@ -5,10 +5,11 @@
 #include <filesystem>
 #include <functional>
 #include <fstream>
+#include <algorithm>
 #include <array>
 #include <optional>
-#include <set>
 #include <string>
+#include <string_view>
 #include "json.hpp"
 #include "decky_loader_identity.h"
 #include "decky_sidebar_resource_cache.h"
@@ -80,17 +81,24 @@ inline std::string readManagedContract(const std::filesystem::path& home,Json& r
         }
     }
     try{
-        if((attributes&FILE_ATTRIBUTE_DIRECTORY)||std::filesystem::file_size(receipt)>131072)return "resource-package-invalid";
+        if(attributes&FILE_ATTRIBUTE_DIRECTORY)return "resource-package-invalid";
         manifest=ymcc::deckyresources::readDocument(receipt,131072);
         if(!ymcc::deckyresources::schemaOne(manifest)||manifest.value("owner",std::string{})!="YMCC"||manifest.value("origin",std::string{})!="official-release"||
             !manifest.contains("files")||!manifest["files"].is_array()||manifest["files"].size()!=managedFiles.size())return "resource-package-invalid";
         if(manifest.value("loaderVersion",std::string{})!=ymcc::deckyidentity::version||manifest.value("loaderSha256",std::string{})!=loaderSha)return "resource-upgrade-required";
-        std::set<std::string> seen;
+        std::array<bool,managedFiles.size()> seen{};
         for(const auto& entry:manifest["files"]){
-            const auto name=entry.value("path",std::string{});bool allowed=false;
-            for(const auto* expected:managedFiles)if(name==pathText(std::filesystem::path(expected))){allowed=true;break;}
-            if(!allowed||!seen.insert(name).second)return "resource-package-invalid";
-            const auto expected=entry.value("sha256",std::string{});
+            const auto& name=entry.at("path").get_ref<const std::string&>();
+            // The fixed managed names are ASCII wire paths. Match exactly,
+            // without building filesystem paths or allocating a set per read.
+            const auto allowed=std::find_if(managedFiles.begin(),managedFiles.end(),[&](std::wstring_view path){
+                return std::equal(name.begin(),name.end(),path.begin(),path.end());
+            });
+            if(allowed==managedFiles.end())return "resource-package-invalid";
+            auto& duplicate=seen[static_cast<std::size_t>(allowed-managedFiles.begin())];
+            if(duplicate)return "resource-package-invalid";
+            duplicate=true;
+            const auto& expected=entry.at("sha256").get_ref<const std::string&>();
             if(expected.size()!=64||expected.find_first_not_of("0123456789abcdef")!=std::string::npos||!entry.contains("bytes")||!entry["bytes"].is_number_integer()||entry["bytes"]<=0||entry["bytes"]>134217728)return "resource-package-invalid";
             if(name=="PluginLoader_noconsole.exe"&&expected!=loaderSha)return "resource-package-invalid";
         }

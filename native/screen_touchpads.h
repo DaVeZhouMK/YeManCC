@@ -18,6 +18,8 @@
 #include "touch_haptic_dispatch.h"
 #include "screen_touchpad_display_policy.h"
 #include "custom_touch_config.h"
+#include "sleep_power_state.h"
+#include "steam_qam_origin.h"
 #ifdef YMCC_SCREEN_NATIVE_INPUT_CANDIDATE
 #include "screen_touchpad_input_surface.h"
 #endif

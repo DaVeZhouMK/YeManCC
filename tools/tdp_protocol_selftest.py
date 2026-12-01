@@ -1022,6 +1022,25 @@ def check_daemon_resume_completion(module):
         assert not request("resume", {"generation": 9})["ok"]
         assert request("ping", {})["result"]["reinitialized"] is False
         assert request("set", {"watts": 30})["error"] == "hardware_resume_not_ready"
+
+        module._daemon_resume_hardware = lambda vendor, state: calls.append(vendor) or 0
+        state = {"intel": object()}
+        calls.clear()
+        first = request("resume", {"generation": 12, "suspendSerial": 40})
+        second = request("resume", {"generation": 12, "suspendSerial": 41})
+        assert first["ok"] and second["ok"] and len(calls) == 2, "new suspend within a generation reused old handles"
+        assert second["result"]["resumeSuspendSerial"] == 41 and not second["result"]["reusedCompletion"]
+        assert request("ping", {})["result"]["resumeSuspendSerial"] == 41
+        assert request("resume", {"generation": 12, "suspendSerial": 41})["result"]["reusedCompletion"]
+        assert not request("resume", {"generation": 12, "suspendSerial": 40})["ok"]
+        assert not request("resume", {"generation": 12})["ok"]
+        assert not request("resume", {"generation": 12, "suspendSerial": True})["ok"] and len(calls) == 2
+        module._daemon_resume_hardware = lambda vendor, state: calls.append(vendor) or 6
+        assert not request("resume", {"generation": 12, "suspendSerial": 42})["ok"]
+        assert not request("ping", {})["result"]["reinitialized"]
+        assert request("ping", {})["result"]["resumeSuspendSerial"] == 42
+        module._daemon_resume_hardware = lambda vendor, state: calls.append(vendor) or 0
+        assert request("resume", {"generation": 12, "suspendSerial": 42})["ok"] and len(calls) == 4
     finally:
         module._daemon_resume_hardware = original
 

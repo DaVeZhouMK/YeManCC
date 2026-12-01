@@ -1,6 +1,8 @@
 import { resolveFanHostConfig, joinWindowsPath, parseJson, type FanHostConfig, type FanHostPayloadManifest } from './fanHost/startupConfiguration';
 import { resolveFanHostDeployment, type FanHostDeploymentIo } from './fanHost/deployment';
 import { evaluateFanDeviceGate, type FanDeviceGateResult } from './fanHost/capabilityAdmission';
+import { captureBug, observeFanFault } from '../bug-report/client';
+import { BUG_REPORTING_AVAILABLE } from '../bug-report/availability';
 // [LIFECYCLE:FAN:ENTRY] 先读 ./fanHost/README.md，按节点联读准入/取消/成功与原验证。
 // Stable public entry: existing App/UI/tests keep importing from './fanHost'.
 export { FAN_HOST_PROTOCOL_VERSION, FAN_HOST_DEFAULT_PORT, HC_FAN_DEPENDENCY_MANIFEST, resolveFanHostConfig } from './fanHost/startupConfiguration';
@@ -1414,6 +1416,10 @@ export function unsupportedFanControlError(remote: FanState): FanApiError | null
   const legacyRejected = remote.fanCapabilitySupported == null && remote.state === 'AwaitingControl' && remote.openCalled === false && remote.openEventsCalled === false
     && typeof remote.lastError === 'string' && /HC 当前设备未声明 FanControl 能力/.test(remote.lastError);
   if (remote.fanCapabilitySupported !== false && !legacyRejected) return null;
+  if (BUG_REPORTING_AVAILABLE) {
+    if (remote.fanCapabilitySupported === false && remote.fanControlCapabilityDeclared === true) captureBug('capability.fan-declaration-conflict', { model: remote.sourceModelClass });
+    else observeFanFault('FAN_UNSUPPORTED', remote.sourceModelClass);
+  }
   return new FanApiError(typeof remote.lastError === 'string' && remote.lastError
     ? remote.lastError : 'HC 当前设备未声明可用风扇能力', 409, 'FAN_UNSUPPORTED');
 }
@@ -2591,6 +2597,12 @@ export class FanHostLifecycle {
     const read = ++this.stateReadSequence;
     const requestedRevision = this.controlIntentRevisionValue, requestedGeneration = this.powerGeneration;
     const requestedEpoch = this.heartbeatEpoch;
+    const requestedPower = getSharedPowerLifecycle();
+    const sharedSuspendCurrent = () => {
+      const power = getSharedPowerLifecycle();
+      return power?.scopeReadbackPending !== true && (requestedPower?.suspendSerial === undefined
+        || (power?.generation === requestedPower.generation && power.suspendSerial === requestedPower.suspendSerial));
+    };
     let preceding: Promise<unknown>;
     do {
       preceding = this.operation;
@@ -2599,12 +2611,16 @@ export class FanHostLifecycle {
       // Mandatory confirmations still drain prior controls and report their result.
       if (options?.discardSuperseded === true && (read !== this.stateReadSequence
           || requestedRevision !== this.controlIntentRevisionValue || requestedGeneration !== this.powerGeneration
-          || requestedEpoch !== this.heartbeatEpoch)) return null;
+          || requestedEpoch !== this.heartbeatEpoch || !sharedSuspendCurrent())) return null;
     } while (preceding !== this.operation);
     const observation = this.stateObservationRevision;
     const revision = this.controlIntentRevisionValue, generation = this.powerGeneration, session = this.sessionGeneration;
     const hostPid = this.process?.pid ?? 0;
     const hostProcess = this.process, readEpoch = this.heartbeatEpoch;
+    // A coalesced public Ready can advance the suspend serial while the Fan
+    // generation and session remain unchanged. The old GET cannot publish.
+    const observationCurrent = (observed: number, epoch: number) => sharedSuspendCurrent() &&
+      this.isStateObservationCurrent(read, observed, revision, generation, session, hostPid, hostProcess, epoch);
     let remote: FanState;
     try {
       remote = options?.diagnosticSource === 'page-telemetry'
@@ -2612,14 +2628,13 @@ export class FanHostLifecycle {
     } catch (error) {
       // A retired page observation cannot start another recovery after a newer
       // control/observation committed. Current and mandatory errors still report.
-      const current = this.isStateObservationCurrent(read, observation, revision, generation, session, hostPid, hostProcess, readEpoch);
+      const current = observationCurrent(observation, readEpoch);
       if (options?.discardSuperseded === true && !current) return null;
       if (current && isTerminalFanControlRefusal(error)) {
         const refusalEpoch = this.parkTerminalControlRefusal(revision, generation, hostProcess, readEpoch, error);
         // The refusal retires its own heartbeat epoch; a display subscriber may
         // then hand ownership to another page, manual intent or power generation.
-        if (options?.discardSuperseded === true && refusalEpoch !== undefined && !this.isStateObservationCurrent(
-          read, observation, revision, generation, session, hostPid, hostProcess, refusalEpoch)) return null;
+        if (options?.discardSuperseded === true && refusalEpoch !== undefined && !observationCurrent(observation, refusalEpoch)) return null;
       }
       // A completed current curve can outlive its missing status reply. Reuse
       // the single bounded owner for read-only reconciliation, never resubmit
@@ -2633,13 +2648,12 @@ export class FanHostLifecycle {
       }
       throw error;
     }
-    const current = this.isStateObservationCurrent(read, observation, revision, generation, session, hostPid, hostProcess, readEpoch);
+    const current = observationCurrent(observation, readEpoch);
     if (current) {
       this.observeControlDisplay(remote);
       // This publication advances the observation once before calling subscribers.
       // A subscriber may retire this page read before its packet is returned.
-      if (options?.discardSuperseded === true && !this.isStateObservationCurrent(
-        read, observation + 1, revision, generation, session, hostPid, hostProcess, readEpoch)) return null;
+      if (options?.discardSuperseded === true && !observationCurrent(observation + 1, readEpoch)) return null;
     }
     // Page observations silently retire stale reads; mandatory post-write
     // callers retain their original snapshot-return contract and own intent checks.
@@ -6205,7 +6219,10 @@ export class FanHostLifecycle {
         this.acknowledgeOriginalHcOpen(opened, origin);
         this.syncRemoteSessionState(opened);
         this.assertIntentStillCurrent(admittedIntentRevision, 'enable-after-open');
-        if (assertWakeWriteCurrent) await assertWakeWriteCurrent();
+        if (assertWakeWriteCurrent) {
+          await assertWakeWriteCurrent();
+          if (requestContext?.requestCurrent) await this.requireControlRequestCurrent(requestContext);
+        }
       }
       if (!this.eventsOpened) {
         const openGeneration = this.powerGeneration;
@@ -6216,7 +6233,10 @@ export class FanHostLifecycle {
         this.bindExplicitHcOpen(eventsOpened, openGeneration);
         this.syncRemoteSessionState(eventsOpened);
         this.assertIntentStillCurrent(admittedIntentRevision, 'enable-after-open-events');
-        if (assertWakeWriteCurrent) await assertWakeWriteCurrent();
+        if (assertWakeWriteCurrent) {
+          await assertWakeWriteCurrent();
+          if (requestContext?.requestCurrent) await this.requireControlRequestCurrent(requestContext);
+        }
       }
       const acquiringWakeLease = assertWakeWriteCurrent && !this.lease;
       await this.ensureLeaseForMutation(admittedIntentRevision);

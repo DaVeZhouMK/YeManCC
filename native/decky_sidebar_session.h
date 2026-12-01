@@ -70,6 +70,17 @@ inline Json diagnostic(const steamsession::Session& session,const Json& mode) {
         result[field.second]=known;
         if(known)result[field.first]=*value;
     }
+    const auto backendProbeGap=mode.find("deckyBackendProbeGap");
+    if(backendProbeGap!=mode.end()&&backendProbeGap->is_string()&&
+       object&&ui=="bigpicture"&&!mode.contains("deckyBackendState")&&!mode.contains("deckyBackendConnected")&&
+       deckyfrontend::backendProbeGap(backendProbeGap->get_ref<const std::string&>())){
+        result["deckyBackendProbeGap"]=*backendProbeGap;
+        if(*backendProbeGap=="loader-not-present"&&identity&&flag("known")&&flag("running")){
+            // Preserve the observed marker, not a claim that the Loader is active.
+            const auto marker=mode.find("deckyFrontendLoaded");
+            if(marker!=mode.end()&&marker->is_boolean())result["deckyFrontendMarkedLoaded"]=*marker;
+        }
+    }
     const auto backendState=mode.find("deckyBackendState");
     if(object&&backendState!=mode.end()&&backendState->is_string()&&deckyfrontend::backendState(backendState->get_ref<const std::string&>()))result["deckyBackendState"]=*backendState;
     const auto clientState=mode.find("deckyClientState");

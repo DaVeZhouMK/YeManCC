@@ -612,17 +612,21 @@ static void qamCloseHealthRead(Case& c) {
         if (kind=="stale") {
             const auto now=GetTickCount64();
             if (now-observation<debounce) Sleep(static_cast<DWORD>(debounce-(now-observation)+1));
+            // Sleep can return before the coarse tick counter crosses the cache deadline.
+            while(GetTickCount64()-observation<debounce&&GetTickCount64()-now<waitLimit)Sleep(2);
         }
         if (kind=="new-peer") ++qamPeerRevision;
         if (kind=="new-power") ++passiveGeneration;
         steamui::ConnectionRefreshQueue queue;
+        const auto ageAtRequest=GetTickCount64()-observation;
         const bool admitted=observer.requestConnectionRefresh(session,std::source_location::current(),&queue,false,kind!="opening");
         std::uint64_t publication=0;
         observer.snapshot(session,nullptr,nullptr,&publication);
         const bool retainsPublication=publication==1;
         const bool expectedReuse=kind=="fresh";
         c.check("cache-retained-only-for-fresh-confirmed-close", admitted&&queue.reusedHealthy==expectedReuse&&
-            retainsPublication==expectedReuse, {{"variant",variant},{"reused",queue.reusedHealthy}});
+            retainsPublication==expectedReuse&&(kind!="stale"||ageAtRequest>=debounce),
+            {{"variant",variant},{"reused",queue.reusedHealthy},{"ageAtRequestMs",ageAtRequest}});
         if (!expectedReuse)
             c.check("normal-shared-read-still-runs", published(2)&&calls==2, {{"variant",variant},{"calls",calls.load()}});
         else {

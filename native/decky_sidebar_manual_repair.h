@@ -40,7 +40,9 @@ inline const char* cleanupModeReadTransient(const Json& result){
 }
 inline constexpr DWORD cleanupModeReadMs=4000;
 template<class Read,class Current,class Now,class Wait>
-Json readModeBeforeRebuild(Read&& read,Current&& current,Now&& now,Wait&& wait,bool& retried){
+Json readCleanupMode(Read&& read,Current&& current,Now&& now,Wait&& wait,bool preflight,bool& retried){
+    // Lifecycle and transition readbacks keep a single read and cannot overwrite preflight evidence.
+    if(!preflight)return read(cleanupModeReadMs);
     constexpr DWORD settleMs=500; // Same cancellation-aware readback interval as Big Picture recovery.
     retried=false;
     const auto started=now();
@@ -124,14 +126,23 @@ inline bool manualLoaderContext(const std::string& installed,const std::string& 
     };
     try{return parse(observed)<=parse(installed);}catch(...){return false;}
 }
-inline Json target(const steamsession::Session& session,const Json& mode,const std::string& installed,const std::string& loader){
+inline Json target(const steamsession::Session& session,const Json& mode,const std::string& installed,const std::string& loader,
+    const char** gap=nullptr){
+    const auto refuse=[&](const char* why)->Json{if(gap)*gap=why;return {};};
     try{
-        if(!session.pid||!session.created||session.root.empty()||!deckyupdate::fingerprint(installed)||!deckyupdate::loaderVersion(loader)||
+        if(gap)*gap=nullptr;
+        if(!session.pid||!session.created||session.root.empty())return refuse("document-unconfirmed");
+        if(!deckyupdate::fingerprint(installed)||!deckyupdate::loaderVersion(loader))return refuse("install-identity-unavailable");
+        if(!mode.is_object()||!mode.contains("known")||!mode.contains("running")||!mode.contains("pid")||!mode.contains("birth")||!mode.contains("mode")||
             mode.at("known")!=true||mode.at("running")!=true||mode.at("pid")!=session.pid||mode.at("birth")!=std::to_string(session.created)||
-            mode.at("mode")!="bigpicture"||mode.at("deckyFrontendLoaded")!=true)return Json{};
+            mode.at("mode")!="bigpicture")return refuse("document-unconfirmed");
+        const auto loaded=mode.find("deckyFrontendLoaded");
+        if(loaded==mode.end()||!loaded->is_boolean())return refuse("frontend-status-unavailable");
+        if(*loaded!=true)return refuse("frontend-not-loaded");
         const auto empty=mode.value("deckyEmptyFrontend",Json());
-        if(empty.is_object()&&empty.size()==3&&empty.value("protocol",0)==1&&
-            deckyupdate::fingerprint(empty.value("frontendBuildId",std::string{}))&&manualLoaderContext(loader,empty.value("loaderVersion",std::string{})))
+        const bool emptyProof=empty.is_object()&&empty.size()==3&&empty.value("protocol",0)==1&&
+            deckyupdate::fingerprint(empty.value("frontendBuildId",std::string{}));
+        if(emptyProof&&manualLoaderContext(loader,empty.value("loaderVersion",std::string{})))
         {
             Json action={{"operation","decky.repairConnection"},{"userInitiated",true},{"expectedFrontendBuild",nullptr},
                 {"installedFrontendBuild",installed},{"loaderVersion",empty.at("loaderVersion")}};
@@ -140,11 +151,14 @@ inline Json target(const steamsession::Session& session,const Json& mode,const s
             if(empty.at("frontendBuildId")!=installed)action["expectedEmptyBridgeBuild"]=empty.at("frontendBuildId");
             return action;
         }
-        const auto prior=deckyupdate::residue(mode.at("deckyUpdateResidue"));
-        if(prior.empty()||!manualLoaderContext(loader,prior.value("loaderVersion",std::string{})))return Json{};
+        const auto source=mode.find("deckyUpdateResidue");
+        const auto prior=source==mode.end()?Json::object():deckyupdate::residue(*source);
+        if(prior.empty())return refuse(emptyProof?"loader-version-incompatible":
+            empty.is_null()&&(source==mode.end()||source->is_null())?"frontend-proof-missing":"frontend-proof-invalid");
+        if(!manualLoaderContext(loader,prior.value("loaderVersion",std::string{})))return refuse("loader-version-incompatible");
         return {{"operation","decky.repairConnection"},{"userInitiated",true},{"expectedFrontendBuild",prior.at("frontendBuildId")},
             {"installedFrontendBuild",installed},{"loaderVersion",prior.at("loaderVersion")}};
-    }catch(...){return Json{};}
+    }catch(...){return refuse("proof-read-failed");}
 }
 class AttemptBudget {
     struct Cooldown {bool spent=false;steamsession::Session session;unsigned long long last=0;};
@@ -284,9 +298,16 @@ public:
             // same-process/mode/account/epoch proof and durable reservation;
             // it must not require a healthy old plugin to recover that plugin.
             // JS context rebuild keeps the exact frontend/Loader target below.
-            auto action=reopen?Json::object():target(session,mode,installed,deps.loader);
+            const char* targetGap=nullptr;
+            auto action=reopen?Json::object():target(session,mode,installed,deps.loader,
+                origin==Origin::FinalCleanup?&targetGap:nullptr);
             if(reopen&&!deckysession::bigPicture(session,mode))return refuse("decky-bigpicture-state-changed");
-            if(!reopen&&action.is_null())return refuse("decky-repair-context-changed");
+            if(!reopen&&action.is_null()){
+                auto result=refuse("decky-repair-context-changed");
+                // Explain a no-op from facts already read by this child. Never retry a read or change its verdict.
+                if(targetGap)try{result["cleanupTargetGap"]=targetGap;}catch(...){}
+                return result;
+            }
             if(cleanup){
                 const auto epoch=args.value("modeEpoch",std::string{});
                 if(epoch.empty()||mode.value("modeEpoch",std::string{})!=epoch)return refuse("decky-cleanup-context-changed");

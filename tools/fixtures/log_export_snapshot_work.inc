@@ -87,6 +87,26 @@ int wmain(int argc,wchar_t** argv){try{
  snapshotAttemptObserver={};
  const auto& retainedAliases=aliasSnapshot["steamTailAliases"]["entries"];
  check("ordinary Steam archive omits only the exact full staged tail and records its digest",exactAlias.ok&&exactAlias.attempts==1&&exactAlias.steamCopied==3&&exactAlias.steamSkipped==1&&retainedAliases.size()==1&&retainedAliases[0]["tail"]=="steam-gameprocess.log"&&retainedAliases[0]["sha256"]==sha256File((tails/L"steam-gameprocess.log").wstring()));
+ const std::string controllerTail=std::string(2097151,'q')+"\n";
+ const auto controllerSource=mirrorSteam.root/L"logs"/L"controller.txt";
+ const auto controllerPath=tails/L"steam-controller.log";
+ const std::string controllerPrefix="prefix changed independently\n";
+ put(controllerPath,controllerTail);put(controllerSource,controllerPrefix+controllerTail);
+ tailRows[1]["truncated"]=true;tailRows[1]["copiedBytes"]=controllerTail.size();
+ tailRows[1]["originalBytes"]=controllerPrefix.size()+controllerTail.size();
+ put(tailsManifest,json{{"schema",1},{"scope","steam"},{"maxBytesPerFile",2097152},{"files",tailRows}}.dump());
+ json suffixSnapshot;
+ snapshotAttemptObserver=[&](const wchar_t* directory){std::ifstream f(fspath::path(directory)/L"snapshot-evidence"/L"log-export-snapshot.json");f>>suffixSnapshot;};
+ const auto exactSuffix=createTarArchiveWithRetry((root/L"steam-suffix.zip").wstring(),tailPaths,{},{},&mirrorSteam,nullptr,nullptr,&tailPaths);
+ check("truncated controller suffix records the exact locked comparison and existing whole-file alias",exactSuffix.ok&&
+     suffixSnapshot.contains("steamControllerTailSuffix")&&suffixSnapshot["steamControllerTailSuffix"]["canonicalOffsetBytes"]==controllerPrefix.size()&&
+     suffixSnapshot["steamControllerTailSuffix"]["sha256"]==sha256File(controllerPath.wstring())&&suffixSnapshot["steamTailAliases"]["entries"].size()==1);
+ auto mismatch=controllerPrefix+controllerTail;mismatch.back()='!';put(controllerSource,mismatch);
+ suffixSnapshot={};
+ const auto distinctSuffix=createTarArchiveWithRetry((root/L"steam-suffix-different.zip").wstring(),tailPaths,{},{},&mirrorSteam,nullptr,nullptr,&tailPaths);
+ snapshotAttemptObserver={};
+ check("controller suffix mismatch retains the independent copy",distinctSuffix.ok&&!suffixSnapshot.contains("steamControllerTailSuffix")&&
+     suffixSnapshot["steamTailAliases"]["entries"].size()==1);
  const json batchOperation={{"schema",1},{"id","37-42-3"},{"writerPid",37},{"writerProcessCreation100ns","9007199254740993"},
      {"ordinal","3"},{"startedTickMs","42"},{"scope","admitted-ordinary-log-export;diagnostic-correlation-only"}};
  std::vector<std::wstring> batchFiles;

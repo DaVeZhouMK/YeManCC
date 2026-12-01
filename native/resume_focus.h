@@ -15,6 +15,7 @@ struct ResumeFocusRequest {
     ULONGLONG notBefore = 0;
     ULONGLONG deadline = 0;
     std::optional<std::uint64_t> wakeSleepBoundary;
+    std::uint64_t quickMenuPresentation = 0;
 };
 enum class ResumeFocusGate { Ready, Deferred, Invalid, Superseded, StalePower, Exiting, Expired };
 // Only the confirmed thaw handoff may follow a later notice, and only while
@@ -85,5 +86,36 @@ template<class Current> inline bool requestWindowForegroundAsync(HWND target, co
 }
 inline bool requestWindowForegroundAsync(HWND target) {
     return requestWindowForegroundAsync(target, [] { return true; });
+}
+template<class Current> inline bool confirmQuickGameForeground(HWND target, const Current& current) {
+    if (!current()) return false;
+    if (IsIconic(target)) {
+        // Avoid leaving an activation-capable SW_RESTORE in the target queue.
+        // This runs on the focus worker; never send to its own thread.
+        const DWORD thread = GetWindowThreadProcessId(target, nullptr);
+        if (!thread || thread == GetCurrentThreadId() || !current()) return false;
+        DWORD_PTR reply = 0;
+        if (!SendMessageTimeoutW(target, WM_SYSCOMMAND, SC_RESTORE, 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, kResumeFocusProbeMs, &reply)) return false;
+    } else if (!IsWindowVisible(target)) {
+        if (!current() || !ShowWindowAsync(target, SW_SHOWNA)) return false;
+    }
+    bool positioned = false;
+    for (unsigned check=0; check<8; ++check) {
+        if (!current()) return false;
+        if (!IsIconic(target) && IsWindowVisible(target)) {
+            if (GetForegroundWindow()==target) return true;
+            if (!positioned) {
+                SetWindowPos(target, HWND_TOP, 0, 0, 0, 0,
+                    SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                positioned = true;
+            }
+            if (!current()) return false;
+            SetForegroundWindow(target);
+            if (GetForegroundWindow()==target) return true;
+        }
+        if (check!=7) Sleep(30);
+    }
+    return false;
 }
 } // namespace ymcc

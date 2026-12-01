@@ -318,15 +318,20 @@ function sessionFixture() {
   };
   return { bridge, flush, advance, reset, hold, faults, queued, reply, requests, outstanding, pendingStatus, snapshot,
     completion: (receipt: number) => receiver!({ data: { event: 'customSteamLibrary.mutationCompleted', data: { ticket: receipt } } }),
-    async startParentPower() {
-      stopParentPower = powerApi.onSharedPowerLifecycle(() => {});
+    async startParentPower(readmit = false) {
+      stopParentPower = powerApi.onSharedPowerLifecycle((state: { notificationPending?: boolean }) => {
+        if (readmit && state.notificationPending) {
+          power = { ...power, notificationPending: false, publicationRevision: power.publicationRevision + 1 };
+          receiver!({ data: { event: 'power.lifecycleChanged', data: { ...power } } });
+        }
+      });
       await flush();
     },
     status: (value: any) => { status = { ...status, ...value }; }, launchOk: (value: boolean) => { launchOk = value; },
     focus: () => browserWindow.dispatchEvent(new Event('focus')),
     visibility: (state: string) => { browserDocument.visibilityState = state; browserDocument.dispatchEvent(new Event('visibilitychange')); },
     owner: (owner: string) => receiver!({ data: { event: 'gamepad.input-owner', data: { owner } } }),
-    power: (next: Partial<typeof initialPower>) => {
+    power: (next: Partial<typeof initialPower> & { notificationPending?: boolean }) => {
       power = { ...power, ...next, publicationRevision: power.publicationRevision + 1 };
       receiver!({ data: { event: 'power.lifecycleChanged', data: { ...power } } });
     },
@@ -338,9 +343,9 @@ function sessionFixture() {
 const sessionResults: { name: string; passed: boolean; error?: string; behavior: ReturnType<ReturnType<typeof sessionFixture>['snapshot']> }[] = [];
 async function checkSessionContracts(): Promise<void> {
   const f = sessionFixture(); // one real-IPC combination, one VM, virtual time only
-  const check = async (name: string, run: () => Promise<void>) => {
+  const check = async (name: string, run: () => Promise<void>, readmit = false) => {
     await f.reset();
-    await f.startParentPower();
+    await f.startParentPower(readmit);
     let error: string | undefined;
     try { await run(); } catch (failure) {
       error = failure instanceof Error ? failure.message : String(failure);
@@ -641,6 +646,120 @@ async function checkSessionContracts(): Promise<void> {
     assert(f.requests('customSteamLibrary.settleMutation').length === 2 && f.snapshot().launches === 1 &&
       f.snapshot().minimizes === 0 && f.pendingStatus() === 1, 'completion owns one follow-up after the stale running response');
   });
+  await check('missing-completion-notification-recovers-the-original-launch', async () => {
+    f.hold.add('launch');
+    const first = f.bridge.launch(); await f.flush();
+    const launch = f.outstanding('launch')[0];
+    f.power({ suspendSerial: 2, observedNotificationSequence: 4 }); await f.advance(4000);
+    assert(!(await first).ok && f.pendingStatus() === 0, 'running ticket remains unconfirmed');
+    f.reply(launch, { ok: true, pid: 77 }, undefined, false);
+    await f.advance(1000);
+    const receipts = f.requests('customSteamLibrary.settleMutation');
+    assert(receipts.length === 2 && receipts.every(read => read.args.mutationTicket === launch.args.mutationTicket),
+      'bounded readback must recover the same ticket without a completion notification');
+    assert(f.snapshot().launches === 1 && f.snapshot().minimizes === 0 && f.pendingStatus() === 1,
+      'recovery rejoins the existing child once without launching or minimizing again');
+  });
+  await check('missing-completion-rechecks-pause-and-exhaust', async () => {
+    f.hold.add('launch');
+    const first = f.bridge.launch(); await f.flush();
+    f.power({ suspendSerial: 2, observedNotificationSequence: 4 }); await f.advance(4000);
+    assert(!(await first).ok, 'running launch is still unconfirmed');
+    const receiptCount = () => f.requests('customSteamLibrary.settleMutation').length;
+    f.power({ phase: 'suspending', hardwareWritesAllowed: false, suspendSerial: 3, observedNotificationSequence: 5 });
+    await f.advance(10000);
+    assert(receiptCount() === 1, 'sleep cancels the pending receipt timer');
+    f.power({ phase: 'ready', hardwareWritesAllowed: true, observedNotificationSequence: 6 }); await f.flush();
+    assert(receiptCount() === 2, 'current Ready checks the original ticket');
+    for (const delay of [1000, 2000, 4000]) await f.advance(delay);
+    assert(receiptCount() === 5, 'exactly three timed rechecks follow the event-driven read');
+    await f.advance(60000);
+    assert(receiptCount() === 5 && f.snapshot().launches === 1 && f.snapshot().disables === 0,
+      'exhausted observation never fabricates a terminal receipt or repeats the mutation');
+  });
+  await check('merged-ready-replaces-held-mutation-receipt', async () => {
+    f.hold.add('launch'); f.hold.add('customSteamLibrary.settleMutation');
+    const first = f.bridge.launch(); await f.flush();
+    const launch = f.outstanding('launch')[0];
+    const ticket = launch.args.mutationTicket;
+    await f.advance(4000);
+    const old = f.outstanding('customSteamLibrary.settleMutation')[0];
+    assert(!!old, 'original ticket read is pending');
+    f.reply(launch, { ok: true, pid: 77 }, undefined, false);
+    f.hold.delete('customSteamLibrary.settleMutation');
+    f.power({ suspendSerial: 2, observedNotificationSequence: 4 }); await f.flush();
+    const reads = f.requests('customSteamLibrary.settleMutation');
+    assert(reads.length === 2 && reads.every(read => read.args.mutationTicket === ticket) && f.pendingStatus() === 1,
+      'merged Ready settles the original ticket without waiting for the old read');
+    f.reply(old, { ticket, state: 'retired' }); await first; await f.flush();
+    assert(f.snapshot().launches === 1 && f.snapshot().enables === 1 && f.snapshot().disables === 0 &&
+      f.snapshot().minimizes === 0 && f.pendingStatus() === 1, 'late receipt cannot replay launch or close the recovered child');
+  });
+  await check('launch-timeout-during-suspend-defers-receipt-until-ready', async () => {
+    f.hold.add('launch');
+    const first = f.bridge.launch(); await f.flush();
+    const launch = f.outstanding('launch')[0];
+    f.power({ phase: 'suspending', hardwareWritesAllowed: false, suspendSerial: 2, observedNotificationSequence: 3 });
+    await f.advance(4000);
+    assert(!(await first).ok && f.requests('customSteamLibrary.settleMutation').length === 0,
+      'mutation timeout during Suspend must keep the ticket without reading it');
+    await f.bridge.stop();
+    assert(f.requests('customSteamLibrary.settleMutation').length === 0 && f.snapshot().disables === 0,
+      'Stop retains intent without racing the unresolved launch during Suspend');
+    f.reply(launch, { ok: true, pid: 77 }, undefined, false);
+    f.power({ phase: 'ready', hardwareWritesAllowed: true, generation: 4, observedNotificationSequence: 4 });
+    await f.flush();
+    const reads = f.requests('customSteamLibrary.settleMutation');
+    assert(reads.length === 1 && reads[0].args.mutationTicket === launch.args.mutationTicket &&
+      f.snapshot().launches === 1 && f.snapshot().disables === 1 && f.pendingStatus() === 0,
+      'Ready reconciles the original ticket and applies the retained Stop once');
+  });
+  await check('suspend-retires-mutation-read-without-losing-ticket', async () => {
+    f.hold.add('launch'); f.hold.add('customSteamLibrary.settleMutation');
+    const first = f.bridge.launch(); await f.flush();
+    const launch = f.outstanding('launch')[0];
+    const ticket = launch.args.mutationTicket;
+    await f.advance(4000);
+    const old = f.outstanding('customSteamLibrary.settleMutation')[0];
+    assert(!!old, 'original mutation ticket has a held receipt read');
+    f.power({ phase: 'suspending', hardwareWritesAllowed: false, suspendSerial: 2, observedNotificationSequence: 3 });
+    await f.flush();
+    assert(f.pending() === 0 && f.requests('customSteamLibrary.settleMutation').length === 1 && f.pendingStatus() === 0,
+      'suspend retires the old IPC wait without opening another receipt read or status watch');
+    f.reply(old, { ticket, state: 'retired' });
+    f.reply(launch, { ok: true, pid: 77 }, undefined, false);
+    f.hold.delete('customSteamLibrary.settleMutation');
+    f.power({ phase: 'ready', hardwareWritesAllowed: true, generation: 4, observedNotificationSequence: 4 });
+    await first; await f.flush();
+    const reads = f.requests('customSteamLibrary.settleMutation');
+    assert(reads.length === 2 && reads.every(read => read.args.mutationTicket === ticket) && f.pendingStatus() === 1 &&
+      f.snapshot().launches === 1 && f.snapshot().enables === 1 && f.snapshot().disables === 0 && f.snapshot().minimizes === 0,
+      'current Ready recovers only the original ticket and attaches without replay or focus transfer');
+  });
+  await check('new-suspend-retires-queued-mutation-recovery', async () => {
+    f.hold.add('launch');
+    const first = f.bridge.launch(); await f.flush();
+    const launch = f.outstanding('launch')[0];
+    const ticket = launch.args.mutationTicket;
+    await f.advance(4000); await first;
+    const before = f.requests('customSteamLibrary.settleMutation').length;
+    assert(before === 1 && f.pendingStatus() === 0, 'unconfirmed native launch retains a ticket for a later recovery');
+    f.power({ suspendSerial: 2, observedNotificationSequence: 4 });
+    f.power({ phase: 'suspending', hardwareWritesAllowed: false, suspendSerial: 3, observedNotificationSequence: 5 });
+    await f.flush();
+    assert(f.requests('customSteamLibrary.settleMutation').length === before && f.pendingStatus() === 0,
+      'a newer suspension disarms the queued recovery before it posts IPC');
+    f.reply(launch, { ok: true, pid: 77 }, undefined, false);
+    f.completion(ticket); await f.flush();
+    assert(f.requests('customSteamLibrary.settleMutation').length === before && f.pendingStatus() === 0,
+      'a completion hint while suspended does not reopen the automatic read');
+    f.power({ phase: 'ready', hardwareWritesAllowed: true, generation: 4, observedNotificationSequence: 6 });
+    await f.flush();
+    const reads = f.requests('customSteamLibrary.settleMutation');
+    assert(reads.length === before + 1 && reads.every(read => read.args.mutationTicket === ticket) && f.pendingStatus() === 1 &&
+      f.snapshot().launches === 1 && f.snapshot().disables === 0 && f.snapshot().minimizes === 0,
+      'the newest Ready reads the original ticket once and rejoins the existing child');
+  });
   await check('read-back-retires-queued-launch-before-reopen', async () => {
     f.queued.add('launch'); f.hold.add('launch');
     const first = f.bridge.launch(); await f.flush(); const old = f.outstanding('launch')[0];
@@ -663,6 +782,47 @@ async function checkSessionContracts(): Promise<void> {
     assert(f.snapshot().disables === 1 && f.pendingStatus() === 0 && f.snapshot().minimizes === 0,
       'confirmed completion resumes stop only, without reattaching the child');
   });
+  await check('same-scope-readmission-retires-old-status', async () => {
+    await f.bridge.launch(); await f.flush();
+    const old = f.activeStatus()[0];
+    f.power({}); await f.flush();
+    assert(!!old && f.activeStatus()[0] === old && f.snapshot().statusRequests === 1,
+      'metadata-only publication keeps the current status read');
+    f.power({ notificationPending: true }); await f.flush();
+    const next = f.activeStatus()[0];
+    f.reply(old, { present: false }); await f.flush();
+    assert(!!next && next !== old && f.activeStatus()[0] === next && f.snapshot().peakPendingStatus === 1 &&
+      f.snapshot().closed === 0 && f.snapshot().disables === 0 && f.snapshot().launches === 1,
+      'same-scope readmission replaces the pending audit and ignores late absence');
+  }, true);
+  await check('same-scope-readmission-retires-launch-preparation', async () => {
+    f.hold.add('pid');
+    const launch = f.bridge.launch(); await f.flush();
+    const pid = f.outstanding('pid')[0];
+    assert(!!pid && f.snapshot().enables === 1, 'parent PID lookup is pending after enable');
+    f.power({ notificationPending: true }); await f.flush();
+    f.reply(pid, 12); await f.flush();
+    assert(!(await launch).ok && f.snapshot().launches === 0 && f.snapshot().disables === 1,
+      'same-scope readmission cannot authorize an old unsubmitted launch');
+    f.hold.delete('pid');
+    assert((await f.bridge.launch()).ok && f.snapshot().launches === 1,
+      'a new click uses the current admission exactly once');
+  }, true);
+  await check('same-scope-readmission-rechecks-original-ticket', async () => {
+    f.hold.add('launch');
+    const first = f.bridge.launch(); await f.flush();
+    const launch = f.outstanding('launch')[0];
+    await f.advance(4000);
+    assert(!(await first).ok && f.snapshot().launches === 1, 'unconfirmed launch leaves its original ticket pending');
+    const before = f.requests('customSteamLibrary.settleMutation').length;
+    f.reply(launch, { ok: true, pid: 77 }, undefined, false);
+    f.power({ notificationPending: true }); await f.flush();
+    const reads = f.requests('customSteamLibrary.settleMutation');
+    assert(reads.length === before + 1 && reads.at(-1)?.args.mutationTicket === launch.args.mutationTicket &&
+      f.snapshot().launches === 1 && f.snapshot().enables === 1 && f.snapshot().disables === 0 &&
+      f.snapshot().minimizes === 0 && f.pendingStatus() === 1,
+      'readmission settles only the original ticket and attaches without replay or focus transfer');
+  }, true);
   for (const failure of ['enable', 'launch', 'launch-false']) {
     await check('launch-fault-' + failure, async () => {
       if (failure === 'launch-false') f.launchOk(false); else f.faults.add(failure);

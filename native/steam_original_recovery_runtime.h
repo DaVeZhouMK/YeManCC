@@ -160,7 +160,7 @@ struct Control {
     std::shared_ptr<ActiveGroupRequest> activeGroupRequest;
     std::shared_ptr<StartupFreshRequest> startupFreshRequest;
     std::array<std::shared_ptr<StartupFreshWait>,2> startupFreshWaits;
-    unsigned long long sequence=0,observationSequence=0;std::uint64_t latestPower=0,deferredWake=0;
+    unsigned long long sequence=0,observationSequence=0;std::uint64_t latestPower=0,deferredWake=0,capacityDeferredWake=0;
     Identity observedTarget{},observedSteam{};unsigned long long observedRules=0;
     bool targetObserved=false,steamObserved=false,bindingQualified=false;
     std::shared_ptr<SleepSteamRecovery::CaptureRequest> boundSleepRequest;
@@ -236,7 +236,70 @@ static void saveJson(const std::wstring& path,const json& value){
     std::error_code ec;fspath::create_directories(fspath::path(path).parent_path(),ec);
     if(ec||!sgWriteMonitorSnapshotDurable(path,value.dump()))throw std::runtime_error("original-recovery-evidence-write-failed");
 }
+static void compactStateTerminalCopy(json& value){
+    constexpr auto marker="steamRecoveryTerminalCopyV1";
+    if(!value.is_object()||value.contains(marker)||value.value("schema",std::string{})!="ymcc.steam-original-recovery.v1")return;
+    const auto route=value.find("recoveryRoute"), terminal=value.find("terminalEvidence"), slots=value.find("routeTerminals");
+    if(route==value.end()||(*route!="legacy-dynamic"&&*route!="semi-static")||terminal==value.end()||
+        !terminal->is_object()||terminal->empty()||slots==value.end()||!slots->is_object())return;
+    const auto source=slots->find(route->get_ref<const std::string&>());
+    if(source==slots->end()||*source!=*terminal||source->dump()!=terminal->dump())return;
+    value.emplace(marker,1);
+    value.erase("terminalEvidence");
+}
+static void compactStateDualTerminalCopies(json& value){
+    constexpr auto marker="steamRecoveryDualTerminalCopiesV1";
+    if(!value.is_object()||value.contains(marker)||value.value("schema",std::string{})!="ymcc.steam-original-recovery.v1")return;
+    const auto routes=value.find("dualRoutes"), slots=value.find("routeTerminals");
+    if(routes==value.end()||!routes->is_array()||routes->size()!=2||slots==value.end()||!slots->is_object())return;
+    unsigned seen=0, mask=0;
+    for(const auto& row:*routes){
+        if(!row.is_object())return;
+        const auto route=row.value("route",std::string{});
+        const unsigned bit=route=="legacy-dynamic"?1u:route=="semi-static"?2u:0u;
+        if(!bit||(seen&bit))return;
+        seen|=bit;
+        const auto terminal=row.find("terminalEvidence");
+        const auto source=slots->find(route);
+        if(terminal!=row.end()&&terminal->is_object()&&!terminal->empty()&&source!=slots->end()&&
+            *source==*terminal&&source->dump()==terminal->dump())mask|=bit;
+    }
+    if(!mask)return;
+    value.emplace(marker,mask);
+    for(auto& row:*routes){
+        const unsigned bit=row.at("route")=="legacy-dynamic"?1u:2u;
+        if(mask&bit)row.erase("terminalEvidence");
+    }
+}
+static void compactStateResultCopy(json& value){
+    constexpr auto marker="steamRecoveryResultCopyV1";
+    if(!value.is_object()||value.contains(marker)||value.value("schema",std::string{})!="ymcc.steam-original-recovery.v1")return;
+    const auto route=value.find("recoveryRoute"), result=value.find("lastResult"), routes=value.find("dualRoutes");
+    if(route==value.end()||(*route!="legacy-dynamic"&&*route!="semi-static")||result==value.end()||
+        !result->is_object()||result->empty()||routes==value.end()||!routes->is_array()||routes->size()!=2)return;
+    const json* source=nullptr;
+    unsigned seen=0;
+    for(const auto& row:*routes){
+        if(!row.is_object())return;
+        const auto name=row.value("route",std::string{});
+        const unsigned bit=name=="legacy-dynamic"?1u:name=="semi-static"?2u:0u;
+        if(!bit||(seen&bit))return;
+        seen|=bit;
+        if(name==route->get_ref<const std::string&>()){
+            const auto item=row.find("result");
+            if(item!=row.end())source=&*item;
+        }
+    }
+    if(!source||*source!=*result||source->dump()!=result->dump())return;
+    value.emplace(marker,1);
+    value.erase("lastResult");
+}
 static void log(const std::shared_ptr<Control>& c,const char* event,json value){
+    if(std::string_view(event)=="state"){
+        try{compactStateTerminalCopy(value);}catch(...){}
+        try{compactStateDualTerminalCopies(value);}catch(...){}
+        try{compactStateResultCopy(value);}catch(...){}
+    }
     try{std::lock_guard<std::mutex> lock(c->logMx);
         const auto path=yemancc_data_dir()+L"\\steam-original-recovery.jsonl";
         rotateOneLogFile(path,1024*1024);
@@ -271,9 +334,11 @@ static void publish(const std::shared_ptr<Control>& c,json value,const Pending* 
         {"loadedImagesInEvidenceRoot",false},{"logClearResetsRecoveryBudget",false}};
     value["gamePidSource"]="ymcc-unique-game-valve";value["atFileTime"]=std::to_string(sgNowFileTime());
     {std::lock_guard<std::mutex> lock(c->snapshotMx);c->snapshot.update(value);value=c->snapshot;}
-    // Route admission is a pre-qualification breadcrumb. Keep it live and in
-    // the log; persist status when the route reports an outcome.
-    if(!routeEvent||routeLog!=RouteStateLog::admission)saveJson(root()+L"\\status.json",value);
+    // Startup without a unique game has no route result or recovery to persist.
+    // Keep its per-route log; runOne publishes the aggregate status once.
+    const bool deferRouteStatus=routeEvent&&(routeLog==RouteStateLog::admission||
+        (routeLog==RouteStateLog::noUniqueGame&&routeEvent->kind==Trigger::Startup));
+    if(!deferRouteStatus)saveJson(root()+L"\\status.json",value);
     if(routeEvent){
         try{
             auto receipt=routeLog==RouteStateLog::admission?routeAdmissionLogProjection(value):noUniqueGameRouteLogProjection(value);
@@ -608,21 +673,41 @@ static void armStartupFreshCompletion(const std::shared_ptr<Control>& c,const st
 
 static void enqueue(const std::shared_ptr<Control>& c,Trigger kind,unsigned long long generation=0){
     if(!c)return;
+    const auto isPower=[](Trigger trigger){return trigger==Trigger::Wake||trigger==Trigger::SuspendCapture;};
     CommandRetirement retiredCommand;
     {std::lock_guard<std::mutex> lock(c->mx);if(c->stop)return;
-        if(kind==Trigger::Wake||kind==Trigger::SuspendCapture){
+        if(isPower(kind)){
             if(!generation||generation<c->latestPower)return;
             c->latestPower=generation;
         }
         for(const auto& item:c->pending)if(item.kind==kind&&item.generation==generation)return;
-        if(c->pending.size()>=16)return; // bounded; never spawn a second worker
+        const auto count=c->pending.size();
+        auto obsolete=count;
+        if(count>=16){
+            if(!isPower(kind))return;
+            for(std::size_t i=0;i<count;++i){
+                const auto& item=c->pending[i];
+                if(isPower(item.kind)&&item.generation<generation){obsolete=i;break;}
+            }
+            if(obsolete==count){
+                if(kind==Trigger::Wake)c->capacityDeferredWake=generation;
+                return;
+            }
+        }
         cancelStartupFreshLocked(c,retiredCommand); // Only cancel here; existing worker retires scopes outside consumer locks.
         Pending next{kind,generation,++c->sequence};
         if(kind==Trigger::TargetChanged){
             const auto now=GetTickCount64();
             next.notBeforeTick=now>ULLONG_MAX-100?ULLONG_MAX:now+100;
         }
-        c->pending.push_back(std::move(next));
+        if(obsolete==count)c->pending.push_back(std::move(next));
+        else{
+            // Only older power entries can be displaced. Reuse the slot in
+            // place, keeping every surviving event in FIFO order.
+            for(auto i=obsolete;i+1<count;++i)c->pending[i]=std::move(c->pending[i+1]);
+            c->pending.back()=std::move(next);
+        }
+        if(kind==Trigger::Wake)c->capacityDeferredWake=0;
         if(c->observationSequence!=ULLONG_MAX)++c->observationSequence;
     }c->cv.notify_all();if(c->observationEvent)SetEvent(c->observationEvent.get());
 }
@@ -1344,6 +1429,7 @@ static void runOne(const std::shared_ptr<Control>& c,Pending pending,const json&
 // Single existing worker only. All queue inspection remains under the original lock.
 // Any urgent item releases its FIFO predecessors; no reorder or suffix delay.
 static bool takeNext(const std::shared_ptr<Control>& c,Pending& next){
+    CommandRetirement retiredCommand;
     std::unique_lock<std::mutex> lock(c->mx);
     for(;;){
         c->cv.wait(lock,[&]{return c->stop||!c->pending.empty()||startupCommandNotifiedLocked(c);});
@@ -1363,7 +1449,21 @@ static bool takeNext(const std::shared_ptr<Control>& c,Pending& next){
                 continue; // Spurious/ordinary wakes never refresh the original deadline.
             }
         }
-        next=front;c->pending.pop_front();return true;
+        next=front;
+        const auto wake=c->capacityDeferredWake;
+        if(wake&&(wake!=c->latestPower||wake!=currentPowerGeneration()))c->capacityDeferredWake=0;
+        if(c->capacityDeferredWake&&g_powerLifecycle.load()==PowerLifecycle::Ready&&sharedSleepWakeClassified(wake)){
+            // Reuse the freed slot under the queue lock. No predecessor is
+            // displaced, and only a refused queue admission can land here.
+            cancelStartupFreshLocked(c,retiredCommand);
+            for(std::size_t i=0;i+1<c->pending.size();++i)c->pending[i]=std::move(c->pending[i+1]);
+            c->pending.back()=Pending{Trigger::Wake,wake,++c->sequence};
+            c->capacityDeferredWake=0;
+            if(c->observationSequence!=ULLONG_MAX)++c->observationSequence;
+            lock.unlock();
+            c->cv.notify_all();if(c->observationEvent)SetEvent(c->observationEvent.get());
+        }else c->pending.pop_front();
+        return true;
     }
 }
 static void run(const std::shared_ptr<Control>& c){

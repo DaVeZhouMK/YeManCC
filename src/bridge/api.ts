@@ -1,6 +1,8 @@
 // Semantic wrappers around the native shell IPC commands.
 // Names mirror exactly what native/main.cpp registers (fs.*, shell.*, app.*, os.*, dialog.*, window.*, registry.*).
-import { invoke } from './ipc';
+import { invoke, on } from './ipc';
+import { captureBug } from '../bug-report/client';
+import { BUG_REPORTING_AVAILABLE } from '../bug-report/availability';
 import { createSteamInstallationReader } from './steamInstallationFacts';
 import type { VirtualStartProtectionState } from './virtualOutputStatus';
 import type { TdpObservationContext } from './tdpStaticDiagnostics';
@@ -49,10 +51,29 @@ export const fs = {
   writeTextFile: (path: string, content: string) =>
     invoke<boolean>('fs.writeTextFile', { path, content }),
   // 原子写：native 端先写临时文件再 MoveFileEx 替换；替换失败必须 reject，禁止 UI 将未落盘状态视为成功。
-  writeTextFileAtomic: async (path: string, content: string, timeoutMs?: number, windowsConfig?: { expectedContent?: string | null; fanDeploymentRecord?: boolean } & BootPreferenceWrite): Promise<void> => {
-    const submitted=captureBootPreferenceWrite(windowsConfig??{});
-    if(windowsConfig?.fanDeploymentRecord&&!submitted.bootContext)throw Error('FAN_DEPLOYMENT_BOOT_CONTEXT_REQUIRED');
-    const ok = await invoke<boolean>('fs.writeTextFileAtomic', { path, content, ...(windowsConfig && Object.prototype.hasOwnProperty.call(windowsConfig,'expectedContent') ? { textEncoding: 'windows-config', expectedContent: windowsConfig.expectedContent } : {}),...(submitted.bootContext?{origin:submitted.origin,bootContext:submitted.bootContext}:{}),...(windowsConfig?.fanDeploymentRecord?{fanDeploymentRecord:true}:{}) }, { timeoutMs });
+  gameCustomWriteTicket: (timeoutMs: number, powerScope?: SharedPowerWriteScope) => invoke<number>('fs.gameCustomWriteTicket', powerScope ? { powerScope } : {}, { timeoutMs }),
+  gameCustomWriteStatus: (ticket: number, timeoutMs: number, signal?: AbortSignal) => invoke<{ticket: number; state: string}>('fs.gameCustomWriteStatus', { ticket }, { timeoutMs, signal }),
+  gameCustomWriteCurrent: (timeoutMs: number, signal?: AbortSignal, powerScope?: SharedPowerWriteScope) => invoke<{ticket: number; state: string; remainingMs: number}>('fs.gameCustomWriteCurrent', powerScope ? { powerScope } : {}, { timeoutMs, signal }),
+  onGameCustomWriteSettled: (listener: (ticket: number) => void) => on('fs.gameCustomWriteSettled', data => {
+    const ticket = (data as {ticket?: number} | undefined)?.ticket;
+    if (typeof ticket === 'number' && Number.isSafeInteger(ticket) && ticket > 0) listener(ticket);
+  }),
+  losslessSettingsWriteTicket: (powerScope: SharedPowerWriteScope, timeoutMs: number, signal?: AbortSignal) => invoke<number>('fs.losslessSettingsWriteTicket', { powerScope }, { timeoutMs, signal }),
+  losslessSettingsWriteStatus: (ticket: number, timeoutMs: number, signal?: AbortSignal) => invoke<{ticket: number; state: string}>('fs.losslessSettingsWriteStatus', { ticket }, { timeoutMs, signal }),
+  losslessSettingsWriteCurrent: (powerScope: SharedPowerWriteScope, timeoutMs: number, signal?: AbortSignal) => invoke<{ticket: number; state: string; remainingMs: number}>('fs.losslessSettingsWriteCurrent', { powerScope }, { timeoutMs, signal }),
+  writeTextFileAtomic: async (path: string, content: string, timeoutMs?: number, options?: {
+    expectedContent?: string | null; fanDeploymentRecord?: boolean; powerScope?: SharedPowerWriteScope;
+    gameCustomWriteTicket?: number; losslessSettingsWriteTicket?: number; signal?: AbortSignal;
+  } & BootPreferenceWrite): Promise<void> => {
+    const submitted=captureBootPreferenceWrite(options??{});
+    if(options?.fanDeploymentRecord&&!submitted.bootContext)throw Error('FAN_DEPLOYMENT_BOOT_CONTEXT_REQUIRED');
+    const ok = await invoke<boolean>('fs.writeTextFileAtomic', { path, content,
+      ...(options && Object.prototype.hasOwnProperty.call(options,'expectedContent') ? { textEncoding: 'windows-config', expectedContent: options.expectedContent } : {}),
+      ...(submitted.bootContext?{origin:submitted.origin,bootContext:submitted.bootContext}:{}),
+      ...(options?.fanDeploymentRecord?{fanDeploymentRecord:true}:{}),
+      ...(options?.powerScope?{powerScope:options.powerScope}:{}),
+      ...(options?.gameCustomWriteTicket!==undefined?{gameCustomWriteTicket:options.gameCustomWriteTicket}:{}),
+      ...(options?.losslessSettingsWriteTicket!==undefined?{losslessSettingsWriteTicket:options.losslessSettingsWriteTicket}:{}) }, { timeoutMs, signal:options?.signal });
     if (!ok) throw new Error(`原子写入失败: ${path}`);
   },
   exists: (path: string, timeoutMs?: number, signal?: AbortSignal) => invoke<boolean>('fs.exists', { path }, { timeoutMs, signal }),
@@ -78,7 +99,7 @@ export const settingsStore = {
   reset: (path: string, defaults: Record<string, unknown>) => invoke<{ ok: boolean; backups: string[]; protectedDataRecovered: boolean }>('settings.reset', { path, defaults, confirm: 'reset-application-settings' }, { timeoutMs: 15000 }),
   read: (path: string, stamp: string | null) => invoke<{ stamp: string; unchanged: boolean; content?: string; readFault?: string }>('settings.read', { path, stamp }),
   write: (path: string, content: string, transaction?: { baseline: Record<string, any>; initialize?: boolean; expectedInputRevision?: number; guardBootMode?: boolean; inputRuntimePower?: InputRuntimePower }) =>
-    invoke<boolean | { ok: boolean; content: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.write', { path, content, ...transaction }),
+    invoke<boolean | { ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.write', { path, content, ...transaction }),
 };
 
 export interface WakePasswordState {
@@ -124,7 +145,7 @@ export interface LosslessActivation { ok:boolean;enabled:boolean|null;invoked:bo
 // LS launch and UIA share exact process identity. No generic focus/input fallback.
 export const losslessRuntime = {
   detect: () => invoke<LosslessRuntimeReceipt>('lossless.detect', {}, {timeoutMs:4000}),
-  watch: (active:boolean,detailed:boolean) => invoke<boolean>('lossless.watch', {active,detailed}, {timeoutMs:3000}),
+  watch: (active:boolean,detailed:boolean,signal?:AbortSignal) => invoke<boolean>('lossless.watch', {active,detailed}, {timeoutMs:3000,signal}),
   ensureRunning: (exe: string) => invoke<{ok:boolean;started:boolean;reused:boolean;pid:number;processCreated:string;path:string;reason:string;win32Error:number}>(
     'lossless.ensureRunning', {exe}, {timeoutMs:5000}),
   observe: (identity:LosslessRuntimeIdentity) => invoke<{ok:boolean;button:string;status:string}>(
@@ -208,9 +229,11 @@ export const rtss = {
   setAffinityExact: (pid: number, processCreated: string, path: string) => invoke<{
     ok: boolean; matched: boolean; applied: boolean; error: number; reason: string;
   }>('rtss.setAffinityExact', { pid, processCreated, path }, { timeoutMs: 5000 }),
-  reloadProfiles: (dllPath: string, options:BootPreferenceWrite={}) => {
+  reloadProfiles: (dllPath: string, options:BootPreferenceWrite & {powerScope?:SharedPowerWriteScope}={}) => {
     const submitted=captureBootPreferenceWrite(options);
-    return invoke<RtssReloadResult>('rtss.reloadProfiles', { dllPath,...(submitted.bootContext?{origin:submitted.origin,bootContext:submitted.bootContext}:{}) });
+    return invoke<RtssReloadResult>('rtss.reloadProfiles', { dllPath,
+      ...(submitted.bootContext?{origin:submitted.origin,bootContext:submitted.bootContext}:{}),
+      ...(options.powerScope?{powerScope:options.powerScope}:{}) });
   },
   prepareOverlay: (dir: string, powerControlDir: string, options:BootPreferenceWrite={}) => {
     const submitted=captureBootPreferenceWrite(options);
@@ -236,9 +259,10 @@ export interface TdpDaemonResponse {
 }
 
 export const tdpDaemon = {
-  start: (tdpObservation?: TdpObservationContext) => invoke<{ ok: boolean }>('tdpDaemon.start', tdpObservation ? { tdpObservation } : {}),
-  request: (op: 'ping' | 'set' | 'resume' | 'quit', args: Record<string, unknown> = {}, timeoutMs = 3000, tdpObservation?: TdpObservationContext) =>
-    invoke<TdpDaemonResponse>('tdpDaemon.request', { op, args, timeoutMs, ...(tdpObservation ? { tdpObservation } : {}) }, { timeoutMs: timeoutMs + 1000 }),
+  start: (powerScope: SharedPowerWriteScope | null, tdpObservation?: TdpObservationContext) =>
+    invoke<{ ok: boolean }>('tdpDaemon.start', { powerScope, ...(tdpObservation ? { tdpObservation } : {}) }),
+  request: (op: 'ping' | 'set' | 'resume' | 'quit', args: Record<string, unknown> = {}, timeoutMs = 3000, tdpObservation?: TdpObservationContext, powerScope?: SharedPowerWriteScope | null) =>
+    invoke<TdpDaemonResponse>('tdpDaemon.request', { op, args, timeoutMs, ...(tdpObservation ? { tdpObservation } : {}), ...(powerScope === undefined ? {} : { powerScope }) }, { timeoutMs: timeoutMs + 1000 }),
 };
 
 export type PowerLifecyclePhase = 'ready' | 'suspending' | 'suspended' | 'resuming';
@@ -402,7 +426,10 @@ export interface VibrateResult {
 }
 
 export const gamepadFeedback = {
-  capabilities: () => invoke<LedFeedbackCapabilities>('gamepad.feedbackCapabilities', {}, { timeoutMs: 2000 }),
+  capabilities: () => invoke<LedFeedbackCapabilities>('gamepad.feedbackCapabilities', {}, { timeoutMs: 2000 }).then(value => {
+    if (BUG_REPORTING_AVAILABLE && (!value || typeof value.ledAvailable !== 'boolean' || typeof value.vibrationAvailable !== 'boolean' || !Array.isArray(value.ledEffects))) captureBug('capability.input-contract-invalid');
+    return value;
+  }),
   setLed: (args: { ownership?: 'ymcc' | 'oem'; enabled?: boolean; mode?: string; presetId?: string; color?: string; color2?: string; speed?: number; brightness?: number }) =>
     // native 侧非 ROG 后端经 YeManLightSetter 子进程直驱 HC：dll 加载 + SHA-256
     // 校验 + IsReady 轮询（≤15s）+ HC Open（≥2.4s），native 等待上限 30s。原 3s
@@ -563,10 +590,11 @@ export interface DisplayModeResult extends DisplayMode {
 
 export const display = {
   getModes: () => invoke<{ current: string; modes: DisplayMode[]; known?: boolean }>('display.getModes'),
-  setMode: (mode: DisplayMode, options: BootPreferenceWrite & { fields?: readonly DisplayPreferenceField[] } = {}) => {
+  setMode: (mode: DisplayMode, options: BootPreferenceWrite & { fields?: readonly DisplayPreferenceField[]; keepResolution?: boolean } = {}) => {
     const submitted = captureBootPreferenceWrite(options);
     return invoke<DisplayModeResult>('display.setMode', {
       ...mode, ...(submitted.origin ? { origin: submitted.origin } : {}), ...(options.fields ? { preferenceFields: [...options.fields] } : {}),
+      ...(options.keepResolution ? { keepResolution: true } : {}),
       ...(submitted.bootContext === undefined ? {} : { bootContext: submitted.bootContext }),
     });
   },

@@ -15,7 +15,7 @@ const source=p=>fs.readFileSync(path.join(root,p),'utf8');
 const steam=load(source('decky-plugin/src/steamRunningContext.ts'));
 const gameContext=load(source('src/bridge/gameSteamContextModel.ts'));
 const {MirrorClient}=load(fs.readFileSync(process.env.YMCC_MIRROR_CLIENT_SOURCE_OVERRIDE||path.join(root,'decky-plugin/src/mirrorClient.ts'),'utf8'),{'./steamRunningContext':steam,'../../src/bridge/gameSteamContextModel':gameContext});
-const {ReadOnlyMirrorRelay}=load(source('src/bridge/deckyMirrorRelay.ts'),{'../../decky-plugin/src/steamRunningContext':steam});
+const {ReadOnlyMirrorRelay}=load(source('src/bridge/deckyMirrorRelay.ts'),{'../../decky-plugin/src/steamRunningContext':steam},{AbortController});
 const {PowerChoiceDebounce}=load(source('decky-plugin/src/powerChoiceDebounce.ts'));
 const {FanChoiceDebounce}=load(source('decky-plugin/src/fanChoiceDebounce.ts'));
 const runId='a'.repeat(32),peer={connection:'1',runId,connected:true};
@@ -35,11 +35,21 @@ function clientFixture(){const c=clock(),sockets=[];let visible=false,passive=fa
  const client=new MirrorClient({bootstrap:()=>boot,socket:url=>new Socket(url),schedule:c.schedule,cancel:c.cancel,clientId:'matrix',now:c.now});
  const f={c,client,sockets,boot,get visible(){return visible;},get passive(){return passive;},show(v=true){visible=v;client.setVisible(v);},hud(v=true){passive=v;client.setPassiveVisible(v);},current:()=>sockets.at(-1),snap(s=snapshot()){f.current().emit('message',{type:'snapshot',runId,snapshot:s});},connect(){f.show();f.current().open();f.snap();},close(){client.dispose();}};return f;
 }
+function assertProtocolRecovery(f, old){
+ assert.equal(old.closed,true);
+ assert.deepEqual([...f.c.timers.values()].map(timer=>timer.delay),[250]);
+ f.c.advance(249);assert.equal(f.sockets.length,1);
+ f.c.advance(1);assert.equal(f.sockets.length,2);
+ const next=f.current();next.open();f.snap();
+ assert.equal(f.client.snapshot().connected,true);assert.equal(f.client.snapshot().snapshot.ready,true);
+ assert.deepEqual(next.sent.map(packet=>packet.command),['snapshot'],'new transport may request state but must not replay an operation');
+ assert.equal(f.c.timers.size,0);
+}
 for(const value of [null,false,true,0,1,'plain-string',[],{}])await check('消息边界','JSON root '+JSON.stringify(value)+' is contained without a callback exception',()=>{
- const f=clientFixture();try{f.connect();const before=f.current().sent.length;assert.doesNotThrow(()=>f.current().emit('message',JSON.stringify(value)));assert.equal(f.client.snapshot().connected,false);assert.equal(f.current().sent.length,before);assert.equal(f.c.timers.size,0);}finally{f.close();}
+ const f=clientFixture();try{f.connect();const socket=f.current(),before=socket.sent.length;assert.doesNotThrow(()=>socket.emit('message',JSON.stringify(value)));assert.equal(f.client.snapshot().connected,false);assert.equal(socket.sent.length,before);assertProtocolRecovery(f,socket);}finally{f.close();assert.equal(f.c.timers.size,0);}
 });
 for(const [label,patch]of [['string true',{ok:'true'}],['string false',{ok:'false'}],['numeric status',{ok:1}],['missing status',{ok:undefined}],['object notice',{notice:{text:'ok'}}],['array notice',{notice:['ok']}],['object error',{ok:false,error:{text:'failed'}}],['numeric error',{ok:false,error:12}]])await check('回执边界',label+' cannot resolve a mutation as success or enter rendered state',async()=>{
- const f=clientFixture();try{f.connect();const result=f.client.mutate('game.setField',{field:'corePolicyMode',value:'only-big'}).then(()=>({resolved:true}),()=>({resolved:false})),request=f.current().sent.at(-1);assert.doesNotThrow(()=>f.current().emit('message',{type:'reply',runId,id:request.id,ok:true,result:{saved:true,applied:true},...patch}));const state=f.client.snapshot();assert.equal(state.connected,false);assert.equal(state.busy,false);assert.equal(typeof state.notice,'string');assert.equal((await result).resolved,false);assert.equal(f.c.timers.size,0);}finally{f.close();}
+ const f=clientFixture();try{f.connect();const socket=f.current(),result=f.client.mutate('game.setField',{field:'corePolicyMode',value:'only-big'}).then(()=>({resolved:true}),()=>({resolved:false})),request=socket.sent.at(-1);assert.doesNotThrow(()=>socket.emit('message',{type:'reply',runId,id:request.id,ok:true,result:{saved:true,applied:true},...patch}));const state=f.client.snapshot();assert.equal(state.connected,false);assert.equal(state.busy,false);assert.equal(typeof state.notice,'string');assert.equal((await result).resolved,false);assert.equal(socket.sent.filter(packet=>packet.args).length,1);assertProtocolRecovery(f,socket);}finally{f.close();assert.equal(f.c.timers.size,0);}
 });
 await check('运输失败','opening snapshot send failure is contained and schedules one recovery',()=>{const f=clientFixture();try{f.show();f.current().throwSend=true;assert.doesNotThrow(()=>f.current().open());assert.equal(f.client.snapshot().connected,false);assert.equal(f.c.timers.size,1);assert.equal([...f.c.timers.values()][0].delay,250);}finally{f.close();}});
 await check('运输失败','HUD-ready resnapshot send failure consumes pending intent without replay',async()=>{const f=clientFixture();try{f.hud();f.show();f.current().open();f.snap();const pending=f.client.mutate('game.setField',{field:'corePolicyMode',value:'only-big'}).then(()=>false,()=>true);f.current().throwSend=true;assert.doesNotThrow(()=>f.current().emit('message',{type:'hud-ready',runId}));assert.equal(f.client.snapshot().connected,false);assert.equal(f.client.snapshot().busy,false);assert.equal(await pending,true);assert.equal(f.sockets[0].sent.filter(p=>p.args).length,1);}finally{f.close();}});

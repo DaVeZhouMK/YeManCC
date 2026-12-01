@@ -64,16 +64,17 @@ static int endpointTableCompleteness(const char* output,bool control) {
  struct PortsGuard {~PortsGuard(){listenerEndpointProbe=false;listenerEndpointOpen={};listenerEndpointImage={};listenerEndpointClose={};listenerEndpointQuery={};listenerEndpointTcp={};ymcc::processInventory::invalidate();}} guard;
  listenerEndpointProbe=true;
  const std::vector<Endpoint> both{{8001,8080,L"127.0.0.1"},{8002,8081,L"::1"}};
- auto test=[&](const std::string& name,const std::vector<Endpoint>& want,const char* reason,bool incomplete=false,bool ownership=false){
+ auto test=[&](const std::string& name,const std::vector<Endpoint>& want,const char* reason,bool incomplete=false,bool ownership=false,bool noCandidate=false){
   need(held.empty(),"previous image handles returned");opens=closes=unexpected=0;imageOrder.clear();events.clear();f4.calls=f6.calls=0;reset();
   inputs={{4000,1,1,L"steam.exe"},{8001,4000,2,L"steamwebhelper.exe"},{8002,4000,3,L"steamwebhelper.exe"}};
   const auto firstCheck=checks;const bool prior=ok;std::vector<Endpoint> got;std::string error;bool owned=false;
   try{if(ownership)owned=stillOwned(root,both[0],4000);else got=listeners(root,4000);}catch(const std::runtime_error& e){error=e.what();}
   need(error==(reason?reason:"")&&(ownership?!owned:got==want),"real consumer result and reason");
-  need(queryCalls==1&&queryClassValid&&listenerToolhelpCalls==0,"one original Basic topology query, no fallback");
+  const unsigned expectedQueries=(!control&&(incomplete||noCandidate))?0:1;
+  need(queryCalls==expectedQueries&&queryClassValid&&listenerToolhelpCalls==0,"Basic topology only for complete tables with a candidate");
   need(f4.calls<=2&&f6.calls<=2&&f4.calls+f6.calls<=4,"max four TCP calls, no retry");
   if(!incomplete)need(f4.calls==2&&f6.calls==2,"complete dual family uses exactly four TCP calls");
-  if(incomplete)need(opens==0&&imageOrder.empty(),"incomplete tables reject before image authorization");
+  if(incomplete||noCandidate)need(opens==0&&imageOrder.empty(),"no image authorization without a candidate from complete tables");
   need(opens==closes&&held.empty()&&unexpected==0,"all fake image handles returned, no unrecognized OS access");
   if(!imageOrder.empty()){
    const auto firstImage=std::find_if(events.begin(),events.end(),[](const auto& e){return e.rfind("open:",0)==0;});
@@ -89,7 +90,10 @@ static int endpointTableCompleteness(const char* output,bool control) {
   healthy();test("normal-v4-v6",both,nullptr);
   healthy();v4.clear();test("empty-v4",{both[1]},nullptr);
   healthy();v6.clear();test("empty-v6",{both[0]},nullptr);
-  healthy();v4.clear();v6.clear();test("empty-both",{},"live-debug-unavailable");
+  healthy();v4.clear();v6.clear();test("empty-both",{},"live-debug-unavailable",false,false,true);
+  healthy();v4[0].dwLocalAddr=0x0200007f;v6[0].ucLocalAddr[15]=2;
+  test("only-ignored-addresses",{},"live-debug-unavailable",false,false,true);
+  healthy();v4.clear();v6.clear();ipv4(8001,8080,true);test("wildcard-only-not-loopback",{},"live-debug-not-loopback");
   healthy();v6.clear();ipv6(8001,8080,true);test("v6-exposure-revokes-v4",{},"live-debug-not-loopback");
   healthy();v4.clear();ipv4(8002,8081,true);test("v4-exposure-revokes-v6",{},"live-debug-not-loopback");
   healthy();ipv4(8001,8080);ipv6(8002,8081);test("normal-duplicates-preserve-order",both,nullptr);

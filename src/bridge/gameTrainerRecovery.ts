@@ -64,12 +64,11 @@ export function startGameTrainerRecovery(): () => void {
     };
     const refresh = () => { misses = 0; cacheFaulted = false; recover(); };
     refreshShared = refresh;
-    const stopLifecycle = subscribeTrainerLifecycle(event => {
+    const stopLifecycle = subscribeTrainerLifecycle(() => {
+      paused = true;
       ++epoch; checking = null;
       if (timer !== null) clearTimeout(timer);
       timer = null;
-      paused = event !== 'ipc:power.resumed';
-      if (!paused) refresh();
     }, () => { if (paused) { paused = false; refresh(); } });
     let receivedInitial = false;
     const stopGame = subscribePolicyGameStatus(() => { receivedInitial = true; recover(); });

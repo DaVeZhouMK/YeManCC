@@ -336,7 +336,7 @@ internal static class Tests
             Check(row.GetProperty("byThread")[0].GetProperty("identity").GetProperty("description").GetString()!.Length==256, variant+": name cap survives budget fallback");
             Check(row.TryGetProperty("usbipTransportSummary",out var compact), variant+": SDK progress retained after bulk shedding");
             Check(!compact.GetProperty("completePayloadRetained").GetBoolean(), variant+": omitted SDK remains incomplete");
-            Check(compact.GetProperty("version").GetInt32()==2 && !compact.TryGetProperty("scope",out _),
+            Check(compact.GetProperty("version").GetInt32()==3 && !compact.TryGetProperty("scope",out _),
                 variant+": versioned SDK summary uses the export guide");
             var budget = row.GetProperty("diagnosticBudget");
             Check(budget.GetProperty("schemaVersion").GetInt32()==2 && budget.GetProperty("state").GetString()=="bulk-evidence-omitted" &&
@@ -394,7 +394,7 @@ internal static class Tests
                 Check(p.GetProperty("ProducerSharedSequenceBefore").GetUInt32()==uint.MaxValue && p.GetProperty("ProducerSharedSequenceAfter").GetUInt32()==0, "exact sequence values, no derived wrap interpretation");
                 Check(p.GetProperty("IdleThreadIsAlive").GetBoolean()==false && p.GetProperty("InputWaitHandlePresent").GetBoolean(), "already observed booleans retained");
                 Check(sdk.GetProperty("InputThreadIsAlive").GetBoolean() && !sdk.GetProperty("StopFlag").GetBoolean(), "input thread metadata preserved");
-                Check(compact.GetProperty("stringsTruncated").GetInt32()==0 && compact.GetProperty("invalidScalarsOmitted").GetInt32()==0, "valid scalars unmodified");
+                Check(!compact.TryGetProperty("stringsTruncated",out _) && !compact.TryGetProperty("invalidScalarsOmitted",out _), "v3 omits both zero projection counters");
             }
             else if(variant=="unsupported")
             {

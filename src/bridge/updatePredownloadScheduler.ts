@@ -23,7 +23,7 @@ export interface PredownloadDependencies {
   initialize(): Promise<void>;
   refresh(): Promise<void | 'retired'>;
   current(): { info: UpdateInfo | null; progress: UpdateProgressState };
-  check(): Promise<boolean | void | 'retired'>;
+  check(): Promise<boolean | void | 'retired' | 'busy'>;
   prepare(cacheOnly: boolean): Promise<boolean | 'retired'>;
   cancel(): Promise<void>;
   notify(version: string): Promise<boolean>;
@@ -46,6 +46,11 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
   let noticeAccepted = ''; // An ack write failure must not replay an already accepted popup.
   let state: UpdatePredownloadSnapshot = { enabled: false, phase: 'waiting', message: '正在读取后台更新策略' };
   const listeners = new Set<(state: UpdatePredownloadSnapshot) => void>();
+  function needsCacheProof(info: UpdateInfo, saved: PredownloadPolicy, checkDue: boolean) {
+    // The boot receipt suppresses a popup; it cannot verify the ZIP. Leave an
+    // unverified restore alone until the next scheduled check or manual use.
+    return verified === identity(info) || !saved.bootId || saved.lastNotifiedBoot !== saved.bootId || checkDue;
+  }
   function publish(patch: Partial<UpdatePredownloadSnapshot>) {
     if (ended) return;
     state = { ...state, ...patch, enabled: policy?.enabled ?? state.enabled };
@@ -74,7 +79,7 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
     if (policy.enabled && deps.online()) {
       deadline = policy.nextCheckAt > now ? policy.nextCheckAt : now + 30000;
     }
-    if (info && current.phase === 'downloaded') {
+    if (info && current.phase === 'downloaded' && needsCacheProof(info, policy, false)) {
       const cacheDeadline = verified === identity(info) ? verifiedAt + CHECK_INTERVAL : now;
       deadline = Math.min(deadline, cacheDeadline > now ? cacheDeadline : now + 30000);
       // A declined notification/failed acknowledgement has not completed this
@@ -116,12 +121,16 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
     policy.nextCheckAt = Math.max(quietUntil, deps.now() + (failed ? RETRY_DELAYS[Math.min(policy.failureCount - 1, RETRY_DELAYS.length - 1)] : CHECK_INTERVAL));
     await deps.saveSchedule(policy.failureCount, policy.nextCheckAt);
   }
-  async function ready(info: UpdateInfo) {
-    if (!policy || ended || deps.canRun?.() === false) return;
+  async function ready(info: UpdateInfo, stillAdmitted: () => boolean) {
+    if (!policy) return;
+    const boot = policy.bootId, key = identity(info);
+    const stillCurrent = () => {
+      const current = deps.current();
+      return stillAdmitted() && !!current.info && identity(current.info) === key && current.progress.phase === 'downloaded';
+    };
+    if (!stillCurrent()) return;
     publish({ phase: 'ready', version: info.version, percent: 100, message: 'v' + info.version + ' 已下载并校验，可在更新页安装' });
-    const boot = policy.bootId, ticket = revision, key = identity(info);
-    const stillCurrent = () => !ended && ticket === revision && deps.canRun?.() !== false &&
-      !!deps.current().info && identity(deps.current().info!) === key && deps.current().progress.phase === 'downloaded';
+    if (!stillCurrent()) return;
     if (!boot || policy.lastNotifiedBoot === boot) return;
     if (noticeAccepted !== boot) {
       if (!await deps.notify(info.version) || !stillCurrent()) return;
@@ -142,14 +151,24 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
     running = true;
     const runRevision = revision;
     let retryRetiredRead = false;
+    let currentPower = () => true;
+    const powerRetired = () => {
+      if (currentPower()) return false;
+      retryRetiredRead = true;
+      return true;
+    };
     try {
       if (await load() === 'retired') { retryRetiredRead = true; return; }
       if (ended || !policy) return;
       if (deps.now() < quietUntil) { publish({phase:'waiting',version:'',percent:0,message:'更新缓存已清理，稍后再自动检查；也可手动检查更新'}); return; }
       if (deps.canRun?.() === false) { publish({phase:'paused',message:'游戏运行或状态待确认，已暂停自动更新并保留下载进度'}); return; }
       const refreshTicket = revision;
+      currentPower = deps.capturePolicyScope?.() ?? (() => true);
+      const stillAdmitted = () => !ended && refreshTicket === revision && currentPower() && deps.canRun?.() !== false;
       const refreshed = await deps.refresh();
-      if (ended || refreshTicket !== revision || refreshed === 'retired') return;
+      if (ended || refreshTicket !== revision) return;
+      if (refreshed === 'retired') { retryRetiredRead = true; return; }
+      if (powerRetired()) return;
       let current = deps.current();
       if (busyPhases.includes(current.progress.phase || '')) { progress(); return; }
       if (current.progress.installerActive === true ||
@@ -164,23 +183,29 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
         const prepared = await deps.prepare(true);
         if (ended || runTicket !== revision) return;
         if (prepared === 'retired') { retryRetiredRead = true; return; }
+        if (powerRetired()) return;
         probed = key;
         if (prepared) { verified = key; verifiedAt = deps.now(); }
         current = deps.current();
       }
       if (current.info && current.progress.phase === 'downloaded') {
         const key = identity(current.info);
-        if (verified !== key || deps.now() - verifiedAt >= CHECK_INTERVAL) {
+        const checkDue = policy.enabled && deps.online() && deps.now() >= policy.nextCheckAt;
+        if (needsCacheProof(current.info, policy, checkDue) && (verified !== key || deps.now() - verifiedAt >= CHECK_INTERVAL)) {
           const prepared = await deps.prepare(true);
           if (ended || runTicket !== revision) return;
           if (prepared === 'retired') { retryRetiredRead = true; return; }
+          if (powerRetired()) return;
           if (prepared) { verified = key; verifiedAt = deps.now(); }
           else { verified = ''; policy.nextCheckAt = 0; }
           if (ended) return;
         }
         // When a fresh manifest is due, confirm the actual newest version before
         // consuming this boot's one popup for a possibly superseded cached ZIP.
-        if (verified === key && !(policy.enabled && deps.online() && deps.now() >= policy.nextCheckAt)) await ready(current.info);
+        if (verified === key && !(policy.enabled && deps.online() && deps.now() >= policy.nextCheckAt)) {
+          await ready(current.info, stillAdmitted);
+          if (ended || refreshTicket !== revision || powerRetired()) return;
+        }
       }
       if (!policy.enabled) {
         if (state.phase !== 'ready') publish({ phase: 'paused', message: '后台预下载已关闭，下载缓存已保留' });
@@ -198,8 +223,12 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
         ['interrupted', 'failed'].includes(current.progress.phase || '') && !verified ? identity(current.info) : '';
       const ticket = revision;
       publish({ phase: 'waiting', message: '正在后台检查新版本' });
+      if (powerRetired() || !stillAdmitted()) return;
       const checked = await deps.check();
-      if (ended || !policy.enabled || ticket !== revision || deps.canRun?.() === false || checked === 'retired') return;
+      if (ended || !policy.enabled || ticket !== revision || deps.canRun?.() === false) return;
+      if (checked === 'retired') { retryRetiredRead = true; return; }
+      if (powerRetired()) return;
+      if (checked === 'busy') return;
       current = deps.current();
       if (checked === false) {
         if (current.progress.phase === 'failed') throw Error(current.progress.error || '后台检查更新失败');
@@ -208,18 +237,23 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
       if (oldInstallIdentity && current.info && identity(current.info) === oldInstallIdentity &&
           current.progress.stage === 'install') {
         await schedule(false);
+        if (powerRetired() || ended || ticket !== revision) return;
         publish({ phase: 'paused', message: '上次安装未完成，请在更新页重试安装' }); return;
       }
       if (current.progress.phase === 'failed') throw Error(current.progress.error || '后台检查更新失败');
       if (!current.info || current.progress.phase === 'latest') {
         publish({ phase: 'idle', version: '', percent: 0, message: '当前已是最新版本，后台定期检查' });
+        if (powerRetired() || !stillAdmitted()) return;
         await schedule(false); return;
       }
       if (busyPhases.includes(current.progress.phase || '')) return;
       if (current.progress.phase !== 'downloaded' || verified !== identity(current.info)) {
         publish({ phase: 'downloading', version: current.info.version, percent: 0, message: '正在后台下载新版本' });
+        if (powerRetired() || !stillAdmitted()) return;
         const prepared = await deps.prepare(false);
-        if (ended || ticket !== revision || prepared === 'retired') return;
+        if (ended || ticket !== revision) return;
+        if (prepared === 'retired') { retryRetiredRead = true; return; }
+        if (powerRetired()) return;
         if (!prepared) {
           if(deps.current().progress.backgroundPaused){policy.nextCheckAt=0;publish({phase:'paused',message:'后台下载已暂停，空闲后自动继续'});return;}
           throw Error(deps.current().progress.error || '后台下载未完成');
@@ -230,12 +264,15 @@ export function createUpdatePredownloadScheduler(deps: PredownloadDependencies):
       }
       if (ended || !policy.enabled || ticket !== revision || deps.canRun?.() === false) return;
       await schedule(false);
-      await ready(current.info);
+      if (powerRetired()) return;
+      await ready(current.info, stillAdmitted);
     } catch (error) {
       if (!ended && runRevision === revision) {
+        if (powerRetired()) return;
         if (deps.canRun?.() === false) { publish({phase:'paused',message:'游戏运行或状态待确认，已暂停自动更新并保留下载进度'}); return; }
         const message = error instanceof Error ? error.message : String(error);
         publish({ phase: policy?.enabled === false ? 'paused' : 'failed', message: policy?.enabled === false ? '后台预下载已关闭，下载缓存已保留' : '稍后自动重试：' + message });
+        if (powerRetired() || ended || runRevision !== revision || deps.canRun?.() === false) return;
         try { if (policy?.enabled) await schedule(true); } catch { /* Keep the in-memory backoff even if the disk is full. */ }
       }
     } finally {

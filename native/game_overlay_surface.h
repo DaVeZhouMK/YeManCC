@@ -42,6 +42,7 @@ static bool gameOverlaySurfacePeerOccluded() noexcept {
 static bool gameOverlaySurfaceRestore(){
     const HWND surface=g_gameOverlaySurface;
     if(!surface)return true;
+    g_gameOverlaySurfaceReturnPending=false;
     g_gameOverlayPanel.close();
     g_mainWebViewComposition.setBackgroundInput(false);
     if(g_ctrl)g_ctrl->put_IsVisible(FALSE);
@@ -50,14 +51,22 @@ static bool gameOverlaySurfaceRestore(){
     if(!treeRestored)gameOverlaySurfaceRecord("display-child-restore-incomplete");
     const HRESULT restored=g_mainWebViewComposition.retarget(g_hwnd);
     gameOverlaySurfaceRecord("surface-return",{{"originalParentRestored",SUCCEEDED(restored)},{"hresult",static_cast<std::int64_t>(restored)}});
-    if(FAILED(restored)||!treeRestored)return false; // Keep ownership for a bounded explicit retry.
-    if(!DestroyWindow(surface)&&IsWindow(surface))return false;
+    if(FAILED(restored)||!treeRestored||(!DestroyWindow(surface)&&IsWindow(surface))){
+        g_gameOverlaySurfaceReturnPending=true;
+        return false;
+    }
     g_gameOverlaySurfaceAttached=false;g_gameOverlaySurface=nullptr;
     // Returning the same WebView does not close its editor or change its scale.
     if(g_controllerEditorWidth.active())applyControllerEditorWidth();
     RECT bounds{};
     if(g_ctrl&&!IsIconic(g_hwnd)&&GetClientRect(g_hwnd,&bounds)&&bounds.right>0&&bounds.bottom>0)g_ctrl->put_Bounds(bounds);
     return true;
+}
+// A user action can retry a failed return once. Never borrow or expose the
+// main window during an in-flight move, and never retry from background events.
+static bool gameOverlaySurfacePrepareMainShow(){
+    if(!g_gameOverlaySurface)return true;
+    return !g_gameOverlay.active()&&g_gameOverlaySurfaceReturnPending&&gameOverlaySurfaceRestore();
 }
 static LRESULT CALLBACK gameOverlaySurfaceProc(HWND h,UINT m,WPARAM w,LPARAM l){
     LRESULT result=0;
@@ -89,7 +98,7 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
        binding.power!=binding.sharedPower.generation)return false;
     // A failed return retains its hidden HWND. One new explicit summon may
     // retry that return before borrowing the same controller again; never poll.
-    if(g_gameOverlaySurface&&!gameOverlaySurfaceRestore())return false;
+    if(!gameOverlaySurfacePrepareMainShow())return false;
     binding.detachedPointer=true;
     const auto returnBinding=std::make_shared<const ymcc::gameoverlay::Binding>(binding);
     WNDCLASSEXW cls{sizeof(cls)};cls.lpfnWndProc=gameOverlaySurfaceProc;cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"YMCC_IndependentOverlaySurface";
@@ -164,7 +173,7 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
         []{return g_gameOverlayPanel.synchronize();},
         []{return gameOverlaySurfacePeerOccluded();}
     });
-    if(!begun&&g_gameOverlaySurface)gameOverlaySurfaceRestore();
+    if(!begun&&g_gameOverlaySurface&&!g_gameOverlaySurfaceReturnPending)gameOverlaySurfaceRestore();
     const HWND foregroundAfter=GetAncestor(GetForegroundWindow(),GA_ROOT);
     gameOverlaySurfaceRecord(begun?"presented":"begin-rejected",{{"foregroundAtEntry",reinterpret_cast<std::uintptr_t>(foregroundAtEntry)},
         {"foregroundAfter",reinterpret_cast<std::uintptr_t>(foregroundAfter)},{"target",reinterpret_cast<std::uintptr_t>(target.hwnd)},
@@ -174,7 +183,7 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
     return begun;
   }catch(...){
     if(g_gameOverlay.active())gameOverlayStop("independent-surface-setup-failed");
-    else if(g_gameOverlaySurface){try{gameOverlaySurfaceRestore();}catch(...){}}
+    else if(g_gameOverlaySurface&&!g_gameOverlaySurfaceReturnPending){try{gameOverlaySurfaceRestore();}catch(...){}}
     return false;
   }
 }
@@ -186,6 +195,6 @@ static void gameOverlaySurfaceControllerClosed(){
     g_gameOverlayPanel.close();
     g_gameOverlayDisplayTree.restore();
     const auto surface=g_gameOverlaySurface;
-    g_gameOverlaySurface=nullptr;g_gameOverlaySurfaceAttached=false;
+    g_gameOverlaySurface=nullptr;g_gameOverlaySurfaceAttached=false;g_gameOverlaySurfaceReturnPending=false;
     if(surface&&IsWindow(surface))DestroyWindow(surface);
 }

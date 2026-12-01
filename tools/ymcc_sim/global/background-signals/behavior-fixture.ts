@@ -39,7 +39,25 @@ await row('bridge.fixed-and-dynamic-requests',{source:'fixture-only.mp4',target:
 await row('bridge.visual-settings-feedback',{opacity:4,blur:99},'background.ts normalize -> settings IO -> public events',async()=>{const opacity=await setBackgroundOpacity(4),blur=await setBackgroundBlur(99);assert.equal(opacity,0.8);assert.equal(blur,24);assert.equal(getBackgroundOpacity(),0.8);assert.equal(getBackgroundBlur(),24);assert.deepEqual(events.map(x=>x.name),['background:opacity-changed','background:blur-changed']);notifyBackgroundChanged({enabled:true,url:'https://user-assets.localhost/fixture.png?v=1',kind:'image'});assert.match(events[2].detail.url,/&ui=\d+$/);return {opacity,blur};});
 await row('bridge.settings-io-failure',{writeRejects:true},'background.ts setBackgroundOpacity',async()=>{fixture.writeSettings=async()=>{throw Error('FIXTURE_SETTINGS_WRITE_FAILED');};await assert.rejects(setBackgroundOpacity(0.4),/FIXTURE_SETTINGS_WRITE_FAILED/);assert.equal(events.length,0);return {rejected:true,successEvent:false};});
 await row('bridge.native-io-failure',{nativeRejects:true},'background.ts backgroundInstall',async()=>{native=()=>{throw Error('FIXTURE_NATIVE_FAILED');};await assert.rejects(backgroundInstall('fixture-only.mp4'),/FIXTURE_NATIVE_FAILED/);assert.equal(events.length,0);return {rejected:true};});
-await row('dynamic.cached-media',{game,entry:'ready cached synthetic media'},'dynamicBackground.refresh -> real SharedGameMedia.lookup -> fresh game.detect -> loaded event',async()=>{const result=await refreshDynamicBackground({...game});assert.equal(result?.state.enabled,true);assert.equal(result?.state.processCreated,game.processCreated);assert.equal(result?.state.mediaBindingRevision,7);assert.equal(events[0].name,'dynamic-background:loaded');assert.deepEqual(calls.map(x=>x.op),['gameMedia.resolve','gameMedia.resolve','game.detect']);const detection=calls.at(-1);assert.equal(detection.args.expectedPowerGeneration,power.generation);assert.equal(detection.args.expectedPowerNotificationSequence,power.observedNotificationSequence);return result?.state;});
+await row('dynamic.cached-media',{game,entries:['complete pair','dynamic cache missing its static pair']},'dynamicBackground.refresh -> real SharedGameMedia.lookup -> fresh game.detect -> loaded event',async()=>{
+ const verify=async(staticReady:boolean,expectedCalls:string[])=>{
+  const first=calls.length,firstEvent=events.length;
+  native=op=>{if(op==='gameMedia.resolve')return {...media(),staticReady};if(op==='game.detect')return {...game};throw Error('UNEXPECTED_IO_OPERATION:'+op);};
+  const result=await refreshDynamicBackground({...game});
+  assert.equal(result?.state.enabled,true);assert.equal(result?.state.processCreated,game.processCreated);assert.equal(result?.state.mediaBindingRevision,7);
+  assert.deepEqual(events.slice(firstEvent).map(x=>x.name),['dynamic-background:loaded']);
+  assert.deepEqual(calls.slice(first).map(x=>x.op),expectedCalls);
+  const detection=calls.at(-1);
+  assert.equal(detection.args.expectedPowerGeneration,power.generation);
+  assert.equal(detection.args.expectedPowerNotificationSequence,power.observedNotificationSequence);
+  assert.equal(detection.args.expectedPowerSuspendSerial,power.suspendSerial);
+  return result?.state;
+ };
+ // Keep the original second lookup assertion for the cache that still needs repair.
+ await verify(false,['gameMedia.resolve','gameMedia.resolve','game.detect']);
+ const complete=await verify(true,['gameMedia.resolve','game.detect']);
+ return complete;
+});
 await row('dynamic.disabled-no-io',{enabled:false},'dynamicBackground.refresh/get',async()=>{fixture.settings.dynamicBackgroundEnabled=false;assert.equal(await refreshDynamicBackground({...game}),null);assert.deepEqual(await getDynamicBackgroundState(),{enabled:false,url:''});assert.equal(calls.length,0);noLoaded();return {disabled:true};});
 await row('dynamic.duplicate-inflight',{samePidAndCreation:true},'dynamicBackground.backgroundInFlight map',async()=>{const gate=deferred<any>();native=(op)=>op==='gameMedia.resolve'?gate.promise:op==='game.detect'?{...game}:{queued:0};const first=refreshDynamicBackground({...game}),second=refreshDynamicBackground({...game});assert.equal(calls.length,1);gate.resolve(media());assert.deepEqual(await first,await second);assert.equal(events.filter(x=>x.name==='dynamic-background:loaded').length,1);return {oneInputLookup:true,oneLoadedEvent:true};});
 await row('dynamic.coalesced-ready',{sameGame:true,sameGeneration:true,suspendSerialChanged:true,oldLegacyHeld:true},'public power -> dynamicBackground refresh and legacy migration',async()=>{

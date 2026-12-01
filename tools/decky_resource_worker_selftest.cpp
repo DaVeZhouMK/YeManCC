@@ -10,6 +10,21 @@ static thread_local DigestCalls digestCalls;
 static thread_local std::wstring_view countedManifest;
 static thread_local DWORD refusedRootReopen=0;
 static thread_local unsigned rootReopenAttempts=0;
+static thread_local bool injectReaderClose=false;
+static thread_local HANDLE readerPipeForClose=nullptr;
+static thread_local unsigned readerCloseRefusals=0;
+static BOOL WINAPI resourceFixtureDuplicateHandle(HANDLE sourceProcess,HANDLE source,HANDLE targetProcess,
+        LPHANDLE target,DWORD access,BOOL inherit,DWORD options){
+ const auto okay=::DuplicateHandle(sourceProcess,source,targetProcess,target,access,inherit,options);
+ if(okay&&injectReaderClose&&access==(GENERIC_READ|SYNCHRONIZE)&&options==0)readerPipeForClose=*target;
+ return okay;
+}
+static BOOL WINAPI resourceFixtureCloseHandle(HANDLE handle){
+ if(injectReaderClose&&readerPipeForClose&&handle==readerPipeForClose){
+  readerPipeForClose=nullptr;++readerCloseRefusals;SetLastError(ERROR_ACCESS_DENIED);return FALSE;
+ }
+ return ::CloseHandle(handle);
+}
 static HANDLE WINAPI resourceFixtureOpenProcess(DWORD access,BOOL inherit,DWORD pid){
  if(refusedRootReopen&&pid==refusedRootReopen){++rootReopenAttempts;SetLastError(ERROR_ACCESS_DENIED);return nullptr;}
  return ::OpenProcess(access,inherit,pid);
@@ -46,7 +61,11 @@ static int WSAAPI resourceFixtureBind(SOCKET socket,const sockaddr* value,int le
 #define BCryptCreateHash resourceFixtureHash
 #define GetFileAttributesW resourceFixtureAttributes
 #define OpenProcess resourceFixtureOpenProcess
+#define DuplicateHandle resourceFixtureDuplicateHandle
+#define CloseHandle resourceFixtureCloseHandle
 #include "../native/decky_binding_worker_entry.h"
+#undef CloseHandle
+#undef DuplicateHandle
 #undef OpenProcess
 #undef GetFileAttributesW
 #undef BCryptOpenAlgorithmProvider
@@ -121,6 +140,7 @@ static bool childPeer(int& exit){
             const auto* inspectStep=behavior==L"loader-open-stall"?"loader-open":behavior==L"loader-read-stall"?"loader-read":"plugin-package";
             return worker::tryRun(request,channel.cancelEvent(),[&](const Json& packet){
                 const auto bytes=packet.dump();const auto written=channel.writeFrame(std::vector<std::uint8_t>(bytes.begin(),bytes.end()),250);
+                if(behavior==L"cache-verify-stall"&&packet.contains("progress")&&packet["progress"].value("inspectStep",std::string{})=="loader-read")Sleep(80);
                 if(packet.contains("progress")&&(behavior==L"cache-verify-stall"?packet["progress"].value("cacheStep",std::string{})=="verify":
                     behavior==L"progress-stall"?packet["progress"].value("stage",std::string{})=="cache":packet["progress"].value("inspectStep",std::string{})==inspectStep)){
                     put(fs::path(nonce)/L"fixture-cache-stage-started","entered");
@@ -232,6 +252,7 @@ static Json optionalProgressLoss=Json::array();
 static Json launchPreflightRevocations=Json::array();
 static Json optionalRepairProgressLoss=Json::array();
 static Json digestWork=Json::array();
+static Json interruptedInspection=Json::array();
 static Json cases=Json::array();template<class F>static void check(const char* name,F&& work){try{work();cases.push_back({{"name",name},{"pass",true}});}catch(const std::exception& error){cases.push_back({{"name",name},{"pass",false},{"error",error.what()}});}}
 int wmain(int argc,wchar_t** argv){
  if(argc==4&&std::wstring_view(argv[1])==L"--fixture-resource-held-endpoint"){
@@ -247,6 +268,7 @@ int wmain(int argc,wchar_t** argv){
     for(const auto* name:ymcc::deckysetup::managedFiles)manifest["files"].push_back({{"path",ymcc::deckysetup::pathText(fs::path(name))},{"bytes",fs::file_size(home/name)},{"sha256",worker::digest((home/name).wstring(),[]{return true;})}});put(metadata,manifest.dump());
     const auto normal=[&]{return worker::prepare(steam,home,metadata,[]{return true;},true);};
     Json cachePreparationObservations=Json::array();
+    Json resourceCleanupObservation;
     const auto observeCachePreparation=[&](const char* stage){
         const auto handlesBefore=handles();
         auto result=normal();
@@ -314,6 +336,7 @@ int wmain(int argc,wchar_t** argv){
             need(measured.value("ready",false)&&measured.value("managedPackageVerified",false)&&measured.value("resourceWorkerDestroyed",false)&&
                 (!allowRepair||measured.value("resourceCacheAvailable",false)),"digest measurement did not reach a verified preparation");
             need(allowRepair?measured.value("resourceWorkerCacheStep",std::string{})=="verify":!measured.contains("resourceWorkerCacheStep"),"cache hit and read-only work were not distinguished");
+            need(!measured.contains("resourceWorkerInspectWallMs"),"successful preparation gained failure-only detail");
             need(counts.at("providerOpens")==1&&counts.at("providerCloses")==1&&counts.at("hashStates")== (allowRepair?3:1)*files,
                 "resource request reopened its provider or failed to hash all live and cache files independently");
         }
@@ -426,7 +449,29 @@ int wmain(int argc,wchar_t** argv){
     check("OFF during a stuck child stops only its owned Job without waiting for callback release",[&]{SetEnvironmentVariableW(L"YMCC_RESOURCE_WORKER_FIXTURE",L"stall");const auto started=GetTickCount64();const auto r=worker::prepare(steam,home,metadata,[&]{return GetTickCount64()-started<150;},true);const auto elapsed=GetTickCount64()-started;SetEnvironmentVariableW(L"YMCC_RESOURCE_WORKER_FIXTURE",nullptr);need(elapsed<=1000&&r.value("reason",std::string{})=="preparation-cancelled"&&r.value("resourceWorkerDestroyed",false),"OFF blocked on resource child");
         const auto logged=ymcc::deckydiag::record("prepare",r);
         need(!logged.value("resourceWorkerChildExitKnown",true)&&!logged.contains("resourceWorkerChildExitCode"),"our own OFF termination was reported as prior child exit");
-        need(handles()==count,"OFF resource child leaked handles");});
+        need(!logged.contains("resourceWorkerReturn")&&handles()==count,"confirmed OFF cleanup added failure facts or leaked handles");
+        // Refuse exactly the first close of the worker's read lease. Its real
+        // destructor can then close it; the explicit result must stay unknown.
+        readerCloseRefusals=0;const auto before=handles();
+        const auto incomplete=[&]{
+            struct Disable{~Disable(){injectReaderClose=false;readerPipeForClose=nullptr;}} disable;
+            injectReaderClose=true;return worker::prepare(steam,home,metadata,[]{return true;},false);
+        }();
+        const auto after=handles();const auto returned=ymcc::deckydiag::record("prepare",incomplete);
+        resourceCleanupObservation={{"closeRefusals",readerCloseRefusals},{"beforeHandles",before},{"afterHandles",after},{"record",returned}};
+        need(readerCloseRefusals==1&&before==after&&returned.value("reason",std::string{})=="resource-worker-cleanup-incomplete"&&
+            !returned.value("resourceWorkerDestroyed",true)&&!returned.value("ready",true)&&returned.value("resourceWorkerReplyReceived",false),
+            "unconfirmed explicit return changed readiness or failed to release the fixture lease");
+        const Json expected={{"ownerReturned",true},{"readerReturned",false},{"jobActiveProcesses",0u},
+            {"ownerStopError",0u},{"readerStopError",static_cast<unsigned>(ERROR_ACCESS_DENIED)}};
+        need(returned.value("resourceWorkerReturn",Json{})==expected,"parent must distinguish the returned Job from the failed reader close");
+        auto forged=incomplete;auto& facts=forged["resourceWorkerReturn"];
+        facts["path"]="private";facts["readerStopError"]=-1;facts["jobActiveProcesses"]=4294967296ull;
+        const auto filtered=ymcc::deckydiag::record("prepare",forged).value("resourceWorkerReturn",Json{});
+        need(filtered==Json{{"ownerReturned",true},{"readerReturned",false},{"ownerStopError",0u}},"invalid cleanup diagnostics survived filtering");
+        facts["readerReturned"]="false";
+        need(!ymcc::deckydiag::record("prepare",forged).contains("resourceWorkerReturn"),"invalid return status entered the log");
+    });
     check("explicit OFF at entry starts no child and touches no resource",[&]{const auto before=handles();const auto r=worker::prepare(steam,home,metadata,[]{return false;},true);need(!r.value("ready",true)&&r.value("reason",std::string{})=="preparation-cancelled"&&handles()==before,"OFF starts resource worker");});
     check("parent setup consumes child verification without any synchronous resource digest",[&]{
         ymcc::deckyresources::Options options;options.enabled=false;options.isolatedPreparation=normal;
@@ -527,7 +572,17 @@ int wmain(int argc,wchar_t** argv){
                 substepLogged.value(cacheVerify?"resourceWorkerCacheStep":"resourceWorkerInitialInspectStep",std::string{})==stage&&
                 substepLogged.contains(cacheVerify?"resourceWorkerCacheStepElapsedMs":"resourceWorkerInitialInspectElapsedMs")&&
                 !substepLogged.value("resourceWorkerReplyReceived",true),"substep stall was not distinguishable from coarse phase");
+            const auto spans=substepLogged.value("resourceWorkerInspectWallMs",Json::object());
+            interruptedInspection.push_back({{"lastStep",stage},{"wallMs",spans},{"lastInspectMs",substepLogged.at("resourceWorkerInitialInspectElapsedMs")}});
+            const std::size_t expected=cacheVerify?4:std::string_view(stage)=="plugin-package"?3:std::string_view(stage)=="loader-read"?2:1;
+            const bool fits=std::all_of(spans.begin(),spans.end(),[&](const Json& value){return value.is_number_unsigned()&&value<=substepLogged.at("resourceWorkerInitialInspectElapsedMs");});
+            need(spans.size()==expected&&fits&&spans.contains("loaderHashSetup")&&spans.contains("loaderOpen")== (expected>=2)&&
+                spans.contains("loaderReadAndHash")== (expected>=3)&&spans.contains("packageCheck")==cacheVerify&&
+                (!cacheVerify||spans.at("loaderReadAndHash")>=50u),"unfinished inspection lost completed wall spans or invented time for the stalled step");
         }
+        const auto rejected=ymcc::deckydiag::record("prepare",{{"resourceWorkerInspectWallMs",{{"loaderHashSetup",4u},
+            {"loaderOpen",-1},{"loaderReadAndHash",3600001u},{"packageCheck","10"},{"path","not-a-diagnostic"}}}});
+        need(rejected.at("resourceWorkerInspectWallMs")==Json{{"loaderHashSetup",4u}},"inspection timing filter accepted unknown or invalid fields");
         bool scopedOkay=true;
         for(const bool off:{true,false}){
             fs::remove(home/L"fixture-child-started");SetEnvironmentVariableW(L"YMCC_RESOURCE_WORKER_FIXTURE",L"stall");
@@ -566,5 +621,5 @@ int wmain(int argc,wchar_t** argv){
         need(prepared==2&&recovered&&runtime.snapshot().pid==0,"Ready did not recover resources or started a Loader");
         need(!runtime.requestPreparationRefresh(77),"duplicate Ready restarted preparation");runtime.shutdown();need(handles()==count,"committed resource recovery leaked resources");
     });
-    const auto passed=std::count_if(cases.begin(),cases.end(),[](const auto& r){return r.at("pass")==true;});const Json result={{"pass",passed==static_cast<int>(cases.size())},{"count",cases.size()},{"passed",passed},{"cases",cases},{"realSteamActions",0},{"officialLoaderExecuted",false},{"childIsOwnTestImage",true},{"exitedResourceWait",exitedResourceWait},{"optionalProgressLoss",optionalProgressLoss},{"optionalRepairProgressLoss",optionalRepairProgressLoss},{"digestWork",digestWork},{"launchPreflightRevocations",launchPreflightRevocations},{"originalStopDeadlineMs",3200},{"cachePreparationObservations",cachePreparationObservations}};put(argv[2],result.dump(2));std::cout<<result.dump()<<std::endl;return result.at("pass")==true?0:2;
+    const auto passed=std::count_if(cases.begin(),cases.end(),[](const auto& r){return r.at("pass")==true;});const Json result={{"pass",passed==static_cast<int>(cases.size())},{"count",cases.size()},{"passed",passed},{"cases",cases},{"realSteamActions",0},{"officialLoaderExecuted",false},{"childIsOwnTestImage",true},{"exitedResourceWait",exitedResourceWait},{"optionalProgressLoss",optionalProgressLoss},{"optionalRepairProgressLoss",optionalRepairProgressLoss},{"digestWork",digestWork},{"launchPreflightRevocations",launchPreflightRevocations},{"interruptedInspection",interruptedInspection},{"originalStopDeadlineMs",3200},{"cachePreparationObservations",cachePreparationObservations},{"resourceCleanupObservation",resourceCleanupObservation}};put(argv[2],result.dump(2));std::cout<<result.dump()<<std::endl;return result.at("pass")==true?0:2;
  }catch(const std::exception& error){SetEnvironmentVariableW(L"YMCC_RESOURCE_WORKER_FIXTURE",nullptr);std::cerr<<error.what()<<std::endl;return 3;}}

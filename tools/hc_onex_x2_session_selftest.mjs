@@ -84,7 +84,7 @@ function runHarness(exe, cwd, env, log) {
   return report;
 }
 try {
-  const headers = ['onex_x2_session.h', 'onex_x2_protocol.h'];
+  const headers = ['onex_x2_session.h', 'onex_x2_protocol.h', 'sleep_power_state.h'];
   const originals = headers.map(name => path.join(repo, 'native', name));
   const sources = originals.map(file => fs.readFileSync(file, 'utf8'));
   const auxiliary = [path.join(protocolFixtures, 'oracle.mjs'), path.join(protocolFixtures, 'source-pins.json')];
@@ -94,7 +94,7 @@ try {
     const quoted = [...source.matchAll(/^\s*#\s*include\s*"([^"]+)"/gm)].map(m => m[1]);
     const system = [...source.matchAll(/^\s*#\s*include\s*<([^>]+)>/gm)].map(m => m[1]);
     const allowed = ['array', 'cstddef', 'cstdint', 'optional', 'string_view'];
-    if (system.some(name => !allowed.includes(name)) || JSON.stringify(quoted) !== JSON.stringify(i === 0 ? ['onex_x2_protocol.h'] : []))
+    if (system.some(name => !allowed.includes(name)) || JSON.stringify(quoted) !== JSON.stringify(i === 0 ? ['onex_x2_protocol.h', 'sleep_power_state.h'] : []))
       throw Error(`${headers[i]}: pure-header dependency boundary changed`);
     return { header: headers[i], quoted, system };
   });
@@ -188,7 +188,7 @@ try {
     fs.mkdirSync(dir, { recursive: true });
     const mutated = sources[0].replace(control.from, control.to);
     fs.writeFileSync(path.join(dir, 'onex_x2_session.h'), mutated);
-    for (const name of ['onex_x2_protocol.h', 'harness.cpp', 'expected.generated.h']) fs.copyFileSync(path.join(out, name), path.join(dir, name));
+    for (const name of ['onex_x2_protocol.h', 'sleep_power_state.h', 'harness.cpp', 'expected.generated.h']) fs.copyFileSync(path.join(out, name), path.join(dir, name));
     const exe = path.join(dir, 'mutant.exe');
     const argv = [...common, '/O2', '/MD', path.join(dir, 'harness.cpp'), `/Fo${path.join(dir, 'harness.obj')}`, `/Fe${exe}`, '/link', '/INCREMENTAL:NO'];
     await compile(argv, `mutations/${control.name}/compile.log`, dir, env);

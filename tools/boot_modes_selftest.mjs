@@ -343,6 +343,32 @@ await test('display startup writes retain boot origin and require actual mode an
  const result=await startMode('global',doc);assert.equal(result.receipt.modules.display.state,'waiting');assert(result.receipt.pending.some(v=>v.includes('plan saved')));
  return {fourModes:rows,matchingModeIdAloneIsNotProof:true,planSaveIsNotApplication:true};
 });
+await test('display startup preserves current resolution and rejects inverted mode fallback',async()=>{
+ const mode=(width,height,refresh,orientation)=>({id:width+'x'+height+'@'+refresh+'/'+orientation,width,height,refresh,orientation});
+ const active=mode(1920,1200,60,3),inverted=mode(1280,800,60,1),safe=mode(1280,800,60,3),fast=mode(1920,1200,120,3);
+ const partial=await baseline();delete partial.display;
+ assert.equal(m.createBootModeDocument(partial).global.display.resolution,'native');
+ const cases=[
+  {name:'keep',resolution:'native',hz:'native',modes:[inverted,safe,active],expected:null},
+  {name:'wrong-angle-only',resolution:'1280x800',hz:'native',modes:[inverted,active],expected:null,skipped:true},
+  {name:'matching-angle',resolution:'1280x800',hz:'native',modes:[inverted,safe,active],expected:safe},
+  {name:'refresh-only',resolution:'native',hz:'120',modes:[mode(1280,800,120,3),active,fast],expected:fast},
+  {name:'unknown-current',resolution:'1280x800',hz:'60',modes:[inverted,safe],expected:null,skipped:true},
+ ];
+ for(const row of cases){
+  p.reset();p.state.displayModes={current:active.id,modes:row.modes};
+  p.hooks.bootDisplaySnapshot=()=>row.modes.includes(active)?{brightness:50,resolution:'1920x1200',hz:'60'}:{brightness:50,resolution:'native',hz:'native'};
+  const doc=await fresh();
+  if(row.modes.includes(active))assert.equal(doc.global.display.resolution,'native','A fresh configuration captured a resolution as an apply target');
+  doc.global.display={brightness:null,resolution:'1280x800',hz:'native'};
+  doc.scenes.steam.overrides.display={brightness:null,resolution:row.resolution,hz:row.hz};stored(doc);
+  const {receipt}=await startMode('steam',doc);
+  assert.deepEqual(p.calls.filter(c=>c.op==='display.set').map(c=>c.value),row.expected?[row.expected]:[],row.name);
+  assert.equal(receipt.skipped.some(s=>s.includes('显示模式')),row.skipped===true,row.name);
+  if(row.name==='keep')assert.equal(receipt.modules.display.state,'unchanged');
+ }
+ return {cases:cases.map(row=>row.name),realMonitorWrites:0};
+});
 await test('actual display platform rejects invented brightness and retains saved but inactive power-plan receipts',async()=>{
  assert(!process.argv.includes('--display-owner-before')||process.argv.includes('--display-boot-owner-native'),'Display before control requires its native scope');
  if(process.argv.includes('--display-boot-owner-native')){assert(!process.argv.includes('--shell-boot-owner-native')&&!process.argv.includes('--brightness-boot-owner'),'Choose one explicit display, brightness or shell owner scope');const {runDisplayOwnerNative}=await import('./boot_modes_fixture/displayOwner.mjs');return await runDisplayOwnerNative(out,process.argv.slice(2));}

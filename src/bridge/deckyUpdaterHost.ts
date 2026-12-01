@@ -2,7 +2,7 @@ import {watch} from 'vue';
 import {APP_VERSION} from '@/version';
 import {invoke} from './ipc';
 import {powerLifecycle} from './api';
-import {beginSharedPowerLifecycleReadback,getSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,onSharedPowerLifecycle,requestSharedPowerLifecycleReconcile} from './powerLifecycleState';
+import {beginSharedPowerLifecycleReadback,getSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,onSharedPowerLifecycle,requestSharedPowerLifecycleReadyConfirmation,requestSharedPowerLifecycleReconcile} from './powerLifecycleState';
 import {refreshGameStatusStrict} from './gamedetect';
 import {isPolicyGameInitialized,getPolicyGame,subscribePolicyGameStatus} from './gamePolicyTarget';
 import {ensureUpdateManager,updateSnapshot,updateInfo,checkForUpdate,prepareUpdate,downloadAndInstall} from './updateManager';
@@ -19,8 +19,10 @@ export function startDeckyUpdaterHost(allowed:()=>boolean){
     validateInstall:async()=>{
       const initial=getSharedPowerLifecycle(),preflight=new AbortController();
       installPreflight=preflight;
-      const sameScope=(state:ReturnType<typeof getSharedPowerLifecycle>)=>isSharedPowerLifecycleAdmitted(state)&&
+      const sameNativeScope=(state:ReturnType<typeof getSharedPowerLifecycle>)=>isSharedPowerLifecycleAdmitted(state)&&
         state?.generation===initial?.generation&&state?.observedNotificationSequence===initial?.observedNotificationSequence&&state?.suspendSerial===initial?.suspendSerial;
+      const sameScope=(state:ReturnType<typeof getSharedPowerLifecycle>)=>sameNativeScope(state)&&
+        (state?.admissionRevision??0)===(initial?.admissionRevision??0);
       // Retire this explicit request on any intervening denial, even if the
       // same generation returns Ready before an awaited read completes.
       const stop=onSharedPowerLifecycle(state=>{if(!sameScope(state))preflight.abort();},{observeNotificationSequence:true,observeSuspendSerial:true});
@@ -42,7 +44,7 @@ export function startDeckyUpdaterHost(allowed:()=>boolean){
           // A newer Native fact can retire this confirmation before its event arrives.
           acceptPower(power);assertPower();
           if(game||getPolicyGame())throw Error('游戏运行中，请退出游戏后安装。');
-          if(!sameScope(power))throw changedBeforeInstall();
+          if(!sameNativeScope(power))throw changedBeforeInstall();
           if(!allowed()||!isPolicyGameInitialized())throw Error('YMCC 状态已改变，请重新确认安装。');
           // The service rechecks this captured scope after its final await.
           return assertPower;
@@ -58,13 +60,17 @@ export function startDeckyUpdaterHost(allowed:()=>boolean){
       const stops:Array<()=>void>=[];
       let observing=false;
       let attempt:{scope:ReturnType<typeof getSharedPowerLifecycle>}|null=null;
+      let cancelConfirmation:(()=>void)|undefined;
+      const retire=()=>{attempt=null;cancelConfirmation?.();cancelConfirmation=undefined;};
       const sameScope=(a:ReturnType<typeof getSharedPowerLifecycle>,b:ReturnType<typeof getSharedPowerLifecycle>)=>
-        a?.generation===b?.generation&&a?.suspendSerial===b?.suspendSerial&&a?.observedNotificationSequence===b?.observedNotificationSequence;
+        a?.generation===b?.generation&&a?.suspendSerial===b?.suspendSerial&&a?.observedNotificationSequence===b?.observedNotificationSequence&&
+        (a?.admissionRevision??0)===(b?.admissionRevision??0);
       const readStatus=(initial=false)=>{
         if(disposed||!observing)return;
         const scope=getSharedPowerLifecycle();
-        if(!isSharedPowerLifecycleAdmitted(scope)&&!(initial&&scope===null)){attempt=null;return;}
+        if(!isSharedPowerLifecycleAdmitted(scope)&&!(initial&&scope===null)){retire();return;}
         if(attempt&&sameScope(attempt.scope,scope))return;
+        retire();
         const owner=attempt={scope};
         const current=()=>observing&&!disposed&&attempt===owner;
         const read=()=>current()?ensureUpdateManager():undefined;
@@ -72,9 +78,19 @@ export function startDeckyUpdaterHost(allowed:()=>boolean){
         // Let the manager retire its old read before trying its shared slot again.
         // Keep the original synchronous setup failure and rollback contract.
         const pending=initial?read():Promise.resolve().then(read);
-        void pending?.then(publish,publish);
+        void pending?.then(loaded=>{
+          if(!current())return;
+          if(loaded===false&&scope&&sameScope(scope,getSharedPowerLifecycle())){
+            cancelConfirmation=requestSharedPowerLifecycleReadyConfirmation(confirmed=>{
+              cancelConfirmation=undefined;
+              if(!current()||!sameScope(scope,confirmed))return;
+              void Promise.resolve().then(()=>sameScope(scope,getSharedPowerLifecycle())?read():undefined).then(publish,publish);
+            });
+          }
+          publish();
+        },publish);
       };
-      const stop=()=>{observing=false;attempt=null;for(const release of stops){try{release();}catch{/* Release every independently registered observation. */}}};
+      const stop=()=>{observing=false;retire();for(const release of stops){try{release();}catch{/* Release every independently registered observation. */}}};
       try{
         stops.push(watch(()=>[JSON.stringify(updateSnapshot),updateInfo.value?.version,updateInfo.value?.sha256],changed));
         stops.push(subscribePolicyGameStatus(changed));

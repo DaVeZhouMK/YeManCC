@@ -30,6 +30,7 @@ export class GameMediaPreparationPolicy {
   private stopped=false;private suspended=false;private gameRunning:boolean|null=null;private snapshot:MediaPreparationSnapshot={};
   private epoch=0;private known=false;private reading:AbortController|null=null;private recovering:number|null=null;private again=false;
   private retryResumeRead=false;
+  private capacityReadFailed=false;private readyRepairUsed=false;
   private timer:ReturnType<typeof setTimeout>|null=null;private retry:ReturnType<typeof setTimeout>|null=null;
   constructor(port:Omit<Ports,'schedule'|'cancel'>&Partial<Pick<Ports,'schedule'|'cancel'>>){this.port={schedule:(...args)=>globalThis.setTimeout(...args),cancel:(timer)=>globalThis.clearTimeout(timer),...port};this.apply();}
   private apply(){if(!this.stopped){
@@ -39,20 +40,29 @@ export class GameMediaPreparationPolicy {
   }}
   game(running:boolean){if(this.stopped||this.gameRunning===running)return;this.gameRunning=running;this.apply();}
   private current(epoch:number){return !this.stopped&&!this.suspended&&epoch===this.epoch;}
-  private retirePending(){
+  private retirePending(cancel=abortPolicyRead){
     const read=this.reading;
     ++this.epoch;this.reading=null;this.recovering=null;this.again=this.retryResumeRead=false;
+    this.capacityReadFailed=this.readyRepairUsed=false;
     if(this.timer!==null)this.port.cancel(this.timer);if(this.retry!==null)this.port.cancel(this.retry);
     this.timer=this.retry=null;
-    read?.abort();
+    if(read)cancel(read);
   }
-  suspend(){if(this.stopped)return;this.suspended=true;this.retirePending();this.apply();}
-  resume(){if(this.stopped)return;this.suspended=false;this.retirePending();this.retryResumeRead=true;this.known=false;this.apply();this.request();}
-  notificationAdvanced(){
+  suspend(cancel=abortPolicyRead){if(this.stopped)return;this.suspended=true;this.retirePending(cancel);this.apply();}
+  resume(cancel=abortPolicyRead){if(this.stopped)return;this.suspended=false;this.retirePending(cancel);this.retryResumeRead=true;this.known=false;this.apply();this.request();}
+  notificationAdvanced(cancel=abortPolicyRead){
+    if(this.stopped||this.suspended)return;
     const read=this.reading;
-    if(!read||this.stopped||this.suspended)return;
-    // Only replace the in-flight capacity read. Keep the wake and health budgets.
-    this.reading=null;this.again=false;this.request();read.abort();
+    if(!read){
+      if(this.capacityReadFailed)this.request();
+      return;
+    }
+    // Replace the in-flight read without renewing the wake or health budgets.
+    this.reading=null;this.again=false;this.request();cancel(read);
+  }
+  readyRechecked(){
+    if(this.stopped||this.suspended||!this.capacityReadFailed||this.readyRepairUsed||this.reading||this.timer!==null)return;
+    this.readyRepairUsed=true;this.request();
   }
   request(){
     if(this.stopped||this.suspended)return;
@@ -71,6 +81,7 @@ export class GameMediaPreparationPolicy {
     catch{if(current()){this.known=false;failed=true;}}
     finally{if(current()){
       const retryResumeRead=this.retryResumeRead;this.retryResumeRead=false;
+      this.capacityReadFailed=failed;
       this.reading=null;this.apply();
       if(this.current(epoch)){
         this.demand();
@@ -97,3 +108,4 @@ export class GameMediaPreparationPolicy {
   }
   stop(){if(this.stopped)return;this.stopped=true;this.retirePending();}
 }
+function abortPolicyRead(read:AbortController){read.abort();}

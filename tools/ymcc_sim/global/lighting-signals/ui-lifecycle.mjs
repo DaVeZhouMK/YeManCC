@@ -100,12 +100,27 @@ export function runUiLifecycle(outDir){
   }
   const normalize=(dir,source)=>fs.readFileSync(path.join(dir,'browser-probe.mjs'),'utf8').replaceAll(JSON.stringify(source),'"<COMPONENT_SOURCE>"');
   assert.equal(normalize(receipts[0].dir,path.join(repo,component)),normalize(receipts[1].dir,faultFile),'Positive and fault probes may differ only in explicit component path');
+  const ayaDir=path.join(out,'aya-ownership');
+  const ayaArgs=[path.join(repo,helper),ayaDir,'--ownership-only'];
+  const started=Date.now();
+  const aya=spawnSync(process.execPath,ayaArgs,{cwd:repo,windowsHide:true,encoding:'utf8',timeout:105000,maxBuffer:4<<20});
+  executions.push({exe:process.execPath,args:ayaArgs,cwd:repo,pid:aya.pid,exitCode:aya.status,signal:aya.signal,
+   error:aya.error?.message??null,elapsedMs:Date.now()-started});
+  fs.writeFileSync(path.join(out,'aya-ownership-launch.log'),(aya.stdout??'')+'\n'+(aya.stderr??''));
+  assert.ok(!aya.error&&aya.signal===null&&aya.status===0,'AYA ownership browser check must exit successfully');
+  const ayaSummary=load(path.join(ayaDir,'summary.json'));
+  const ayaBrowser=load(path.join(ayaDir,'browser-results.json'));
+  const ayaCases=[720,800].flatMap(height=>['aya-enable-after-settings','aya-enable-save-failed','aya-disable-explicit'].map(id=>id+'-'+height));
+  assert.equal(ayaSummary.sourceSha256,before[component]);
+  assert.equal(ayaSummary.apiSourceSha256,before[api]);
+  assert.ok(ayaSummary.allPassed&&ayaSummary.sourceStable&&ayaBrowser.ok&&ayaBrowser.hardwareIo===false);
+  assert.deepEqual(ayaBrowser.cases.filter(id=>id.startsWith('aya-')),ayaCases);
   const after=snapshot();assert.deepEqual(after,before,'Lifecycle source closure changed during proof');
   const cases=[...receipts[0].cases.cases.map(c=>({...c,id:'ui-lifecycle-'+c.id,consumer:component,apiConsumer:api})),
    {id:'ui-lifecycle-private-exit-hooks-fault-detected',status:'PASS',actual:{exitCode:1,failedIds:receipts[1].cases.cases.filter(c=>c.status==='FAIL').map(c=>c.id)},
     expected:{exitCode:1,failedIds:expectedFaultIds},hardwareIo:false}];
   const result={status:'PASS',scope:'Actual Vue and production API lifecycle; IPC/settings are memory ports',
-   sourceHashes:after,cases,positiveCaseCount:22,expectedFaultFailureCount:18,
+   sourceHashes:after,cases,positiveCaseCount:22,expectedFaultFailureCount:18,ayaOwnership:{evidenceDir:ayaDir,cases:ayaCases},
    negative:{source:faultFile,sourceSha256:sha(fs.readFileSync(faultFile)),disconnectedHooks:['onDeactivated(deactivateFeedback);','onBeforeUnmount(deactivateFeedback);'],
     exitCode:1,failedIds:expectedFaultIds,sameProbeExceptComponentPath:true,evidenceDir:receipts[1].dir},
    executions,executedProductModules:[component,api],hardwareIo:false,physicalEffectVerified:false,

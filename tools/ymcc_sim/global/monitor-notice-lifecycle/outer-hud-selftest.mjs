@@ -22,12 +22,13 @@ const same=(a,b)=>key(a)===key(b);
 const read=file=>JSON.parse(fs.readFileSync(file,'utf8'));
 const evidence=(dir,file,value)=>fs.writeFileSync(path.join(dir,file),JSON.stringify(value,null,2)+'\n',{flag:'wx',flush:true});
 const recoveryName='outer-hud-coalesced-ready-unblocks-failed-switch';
-const scenarioNames=['outer-hud-stop-owns-notice-retirement','outer-hud-stop-rejects-delayed-settings-admission',recoveryName];
+const settingsRecoveryName='outer-hud-final-settings-read-crosses-same-scope-hold';
+const scenarioNames=['outer-hud-stop-owns-notice-retirement','outer-hud-stop-rejects-delayed-settings-admission',recoveryName,settingsRecoveryName];
 const appScenarioNames=['app-unmount-retires-visible-owned-notice','app-unmount-rejects-delayed-settings-admission'];
 const ENTRY=`export {startMonitorHudHost} from './src/bridge/monitorHudHost';
 export {setLogSink} from './src/bridge/ipc';
 export {SHORTCUT_FEEDBACK_EVENT} from './src/bridge/shortcutActionFeedback';
-export {getSharedPowerLifecycleDiagnostics} from './src/bridge/powerLifecycleState';
+export {getSharedPowerLifecycleDiagnostics,onSharedPowerLifecycle} from './src/bridge/powerLifecycleState';
 export {normalizeSettings} from './src/bridge/settingsRepository';
 export {registerYmccHudOutputAdapter,monitorOutputCoordinator,onMonitorOutputApplied} from './src/bridge/monitorOutput';
 export {registerDeckyMirrorExtension} from './src/bridge/deckyMirrorExtensions';
@@ -122,7 +123,7 @@ function runCase(bundle,holdSettings,appUnmount=false,skipMonitorStop=false,scen
   const file=dir+'\\yeman-settings.json';
   const rejectedCommands=[];
   let settingsContent, sharedPowerBaseline, view, pulseOwner=null;
-  const memory=createMemoryHost(bundle,{decide:request=>holdSettings&&request.cmd==='settings.read'?'hold':'success'}, {
+  const memory=createMemoryHost(bundle,{decide:request=>holdSettings&&request.cmd==='settings.read'?'hold':'success',beforeHost:scenario?.beforeHost}, {
     start(api){
       sharedPowerBaseline=structuredClone(api.getSharedPowerLifecycleDiagnostics());
       settingsContent=JSON.stringify(api.normalizeSettings({rtss:{monitorOutput:{enabled:false,popupEnabled:true,output:'ymcc'}}}));
@@ -166,7 +167,8 @@ function verifyVueDispatch(view,before){
   assert(view.mounted&&before.nodeCount===1&&before.calls.length===0&&!before.hostReferenceCleared,'PRIMARY_CALLBACK_NOT_DEFERRED_TO_UNMOUNT');
   const readinessStop=after.calls.indexOf('stopResumeGameReadinessWatch');
   assert(after.nodeCount===0&&after.hostReferenceCleared&&after.backgroundPresentationDisposed&&!after.resumeLifecycleActive&&
-    after.calls[0]==='stopUndervoltRuntime'&&after.calls.includes('radialHost')&&after.calls.includes('stopDeckySafetyNotifications')&&
+    after.calls[0]==='stopUndervoltRuntime'&&after.calls.includes('radialHost')&&
+    after.calls.filter(call=>call==='stopSharedFanWakeWatch').length===1&&
     readinessStop>=0&&after.calls.lastIndexOf('stopResumeGameReadinessWatch')===readinessStop&&readinessStop<after.calls.indexOf('resumeQueue')&&
     after.calls.at(-1)==='stopStartupPerformanceWatch'&&after.errors.length===0,'INCOMPLETE_PRIMARY_VUE_CALLBACK:'+JSON.stringify(after));
   return {before,after};
@@ -296,7 +298,10 @@ async function exerciseCoalescedReady(bundle,runDir){
     ['proc.identities',()=>({known:true,processes:[]})], ['proc.running',()=>({RTSS:false})],
     ['env.get',()=>null], ['rtss.findRegisteredInstall',()=>({known:true,directory:''})],
   ]);
-  const {memory,rejectedCommands}=runCase(bundle,false,false,false,{ports});
+  let readmission=null;
+  const {memory,rejectedCommands}=runCase(bundle,false,false,false,{ports,beforeHost:(state,publish)=>{
+    if(readmission&&state.publicationRevision===14&&!state.hardwareWritesAllowed)publish(readmission);
+  }});
   const {api,clock,host}=memory;
   const ready={phase:'ready',generation:1,known:true,inputReady:true,hardwareWritesAllowed:true,publicationRevision:2,observedNotificationSequence:1,notificationPending:false,suspendSerial:0};
   let off=()=>{};
@@ -368,8 +373,23 @@ async function exerciseCoalescedReady(bundle,runDir){
     memory.publishPowerSnapshot({...nextBoundary,publicationRevision:12});
     memory.publishPowerSnapshot({...sameBoundary,publicationRevision:13},{store:false});await clock.advance(0);
     check('duplicate and old Ready do not open another carrier',memory.count('desktopHud.create')===3,host.inspect());
+    memory.policy.decide=r=>r.cmd==='monitor.hudPulse.ack'?'hold':'success';
+    await pulse(1000);
+    const oldAck=[...memory.operations.values()].find(r=>r.cmd==='monitor.hudPulse.ack');
+    check('pre-revocation ACK is still withheld',!!oldAck,host.inspect());
+    memory.policy.decide=undefined;
+    const readmissionAt=memory.trace.length,retainedOwner=owner.nonce;
+    readmission={...nextBoundary,publicationRevision:15};
+    memory.publishPowerSnapshot({...nextBoundary,publicationRevision:14,hardwareWritesAllowed:false});
+    await clock.advance(0);
+    const newAcks=memory.trace.slice(readmissionAt).filter(r=>r.type==='native.request'&&r.cmd==='monitor.hudPulse.ack');
+    check('same-boundary readmission renews the original pulse nonce before the old ACK returns',
+      newAcks.length===1&&newAcks[0].args.nonce===oldAck.args.nonce&&memory.operations.has(oldAck.id)&&owner?.nonce===retainedOwner,host.inspect());
+    memory.publishPowerSnapshot(readmission);
+    await memory.lateReplies();await clock.advance(0);
+    check('late ACK and repeated Ready preserve the same HUD and do not renew again',owner?.nonce===retainedOwner&&memory.count('monitor.hudPulse.ack',readmissionAt)===1,host.inspect());
     const disable=await api.monitorOutputCoordinator.apply({...prefs,enabled:false});
-    memory.publishPowerSnapshot({...nextBoundary,publicationRevision:14,suspendSerial:5});await clock.advance(0);
+    memory.publishPowerSnapshot({...nextBoundary,publicationRevision:16,suspendSerial:5});await clock.advance(0);
     check('explicit OFF closes the owned window and Ready does not resurrect it',disable.ok&&disable.applied==='off'&&owner===null&&memory.count('desktopHud.create')===3,disable);
   }catch(error){checks.push({name:'directed recovery completed',passed:false,detail:String(error.stack??error)});}
   finally{
@@ -380,6 +400,41 @@ async function exerciseCoalescedReady(bundle,runDir){
     evidence(runDir,recoveryName+'.trace.json',memory.trace);
   }
   return {id:recoveryName,checks,passed:checks.every(row=>row.passed)};
+}
+
+async function exerciseSettingsReadmission(bundle,runDir){
+  const {memory}=runCase(bundle,true);
+  const {clock,host}=memory;
+  const ready={phase:'ready',generation:1,known:true,inputReady:true,hardwareWritesAllowed:true,publicationRevision:2,observedNotificationSequence:1,notificationPending:false,suspendSerial:1};
+  const checks=[];
+  const check=(name,value)=>{checks.push({name,passed:Boolean(value)});assert(value,name);};
+  let error;
+  try{
+    memory.publishPowerSnapshot(ready);
+    const startup=host.ready();await clock.flush();
+    for(let attempt=1;attempt<=3;attempt++){
+      check('one serialized settings read for attempt '+attempt,memory.count('settings.read')===attempt);
+      memory.publishPowerSnapshot({...ready,notificationPending:true,publicationRevision:2*attempt+1});await clock.flush();
+      check('public hold entered for attempt '+attempt,host.inspect().recovery.powerHeld);
+      if(attempt<3)await memory.lateReplies();
+      memory.publishPowerSnapshot({...ready,publicationRevision:2*attempt+2});await clock.flush();
+      check('no notice before a current settings receipt '+attempt,memory.count('monitorNotice.create')===0);
+    }
+    check('current Ready does not duplicate the still pending repository read',memory.count('settings.read')===3);
+    memory.policy.decide=undefined;
+    await memory.lateReplies();await startup;await clock.advance(5000);
+    check('one current settings read follows the retired final result',memory.count('settings.read')===4);
+    check('one notice is created using current settings',memory.count('monitorNotice.create')===1);
+    memory.publishPowerSnapshot({...ready,publicationRevision:9});await clock.advance(30000);
+    check('duplicate Ready does not retry settings or recreate notice',memory.count('settings.read')===4&&memory.count('monitorNotice.create')===1);
+  }catch(e){error=String(e.stack??e);}
+  finally{
+    memory.stop();await memory.lateReplies();await clock.advance(12000);
+    const resources=memory.outerResources();
+    checks.push({name:'fixture resources return on stop',passed:resources.windows===0&&resources.timers===0&&resources.nativeOperations===0&&resources.host.clock.users===0&&resources.host.sampleUsers===0&&Object.values(resources.domSubscriptions).every(r=>!r.host.length),detail:resources});
+    evidence(runDir,settingsRecoveryName+'.trace.json',memory.trace);
+  }
+  return {id:settingsRecoveryName,checks,error,passed:!error&&checks.every(row=>row.passed)};
 }
 
 async function worker(args){
@@ -394,6 +449,7 @@ async function worker(args){
       cases.push(await exercise(build.bundle,hold,context.runDir,appUnmount));
     }
     if(!appUnmount)cases.push(await exerciseCoalescedReady(build.bundle,context.runDir));
+    if(!appUnmount)cases.push(await exerciseSettingsReadmission(build.bundle,context.runDir));
     if(appUnmount&&cases.every(row=>row.passed))negativeControl=await exerciseMissingStop(build.bundle,context.runDir);
     provenance=build.verify();
   } catch(e) { error=String(e.stack??e); }

@@ -49,14 +49,15 @@ inline HidHideSetupNotice hidHideCompletedSetupNotice(std::uint32_t code,
         if (hh=="CLOSE_CONTROLLER_APPS_FIRST") return N::CloseControllerApps;
         if (hh=="PRESENT_NOT_READY_NO_REINSTALL") return N::ExistingNeedsRepair;
         if (hh=="DRIVER_TOO_OLD_NO_REINSTALL") return N::ExistingDriverTooOld;
-        const bool installing=hh=="INSTALL_FRESH" || hh=="UNINSTALL_LEGACY" || hh=="INSTALL_AFTER_UNINSTALL" || hh=="RETIRE_INACTIVE_PACKAGE";
+        const bool installing=hh=="INSTALL_FRESH" || hh=="UNINSTALL_LEGACY" || hh=="INSTALL_AFTER_UNINSTALL" ||
+            hh=="RETIRE_INACTIVE_PACKAGE" || hh=="INSTALL_FILE_ONLY_RESIDUE";
         if (installing && code==12 && status=="HIDHIDE_INSTALLER_MISSING") return N::InstallerMissing;
         if (installing && code==13 && status=="HIDHIDE_INSTALLER_HASH_MISMATCH") return N::InstallerInvalid;
         if (hh=="UNINSTALL_FAILED") return N::UninstallFailed;
         if (hh=="UNINSTALL_RESIDUE") return N::UninstallResidue;
         if (hh=="UNINSTALL_IDENTITY_UNVERIFIED") return N::UninstallUnverified;
         if (hh=="UPGRADE_INSTALL_FAILED") return N::UpgradeInstallFailed;
-        if (hh=="UPGRADE_INTERRUPTED" || hh=="UPGRADE_BOOT_UNVERIFIED" || hh=="UPGRADE_DEFERRED") return N::UpgradeInterrupted;
+        if (hh=="UPGRADE_INTERRUPTED" || hh=="UPGRADE_BOOT_UNVERIFIED" || hh=="UPGRADE_DEFERRED" || hh=="UPGRADE_JOURNAL_UNAVAILABLE") return N::UpgradeInterrupted;
         if (hh=="UPGRADE_CLOSE_APPS") return N::UpgradeCloseApps;
         if (hh=="UPGRADE_ADMIN_REQUIRED") return N::UpgradeAdminRequired;
         if (hh=="MISSING" || hh=="INSTALL_POSTCONDITION_UNPROVEN") return N::Incomplete;

@@ -1,6 +1,8 @@
 ﻿[CmdletBinding()]
-param([Parameter(Mandatory=$true)][string]$ValidationRoot,[string]$BackendPath='',[string]$CaseFilter='')
+param([Parameter(Mandatory=$true)][string]$ValidationRoot,[string]$BackendPath='',[string]$CaseFilter='',[switch]$ReplayMutationOnly)
 $ErrorActionPreference='Stop'
+if($ReplayMutationOnly -and ($CaseFilter -or !$BackendPath)){throw 'Replay mutation requires its explicit mutated backend and no substring filter'}
+$replayCases=@('uncertain Shell reply never falls through to a second Process.Start','missing process acknowledgement has one bounded observation period and no replay')
 $repo=Split-Path $PSScriptRoot
 if(-not $BackendPath){$BackendPath=Join-Path $repo 'PowerControl/Trainer/TrainerBackend.psm1'}
 Import-Module $BackendPath -Force -DisableNameChecking
@@ -8,7 +10,7 @@ $module=Get-Module TrainerBackend
 [IO.Directory]::CreateDirectory($ValidationRoot)|Out-Null
 $checks=[Collections.Generic.List[object]]::new();$skipped=[Collections.Generic.List[string]]::new()
 function Assert($value,[string]$message='assertion failed'){if(-not $value){throw $message}}
-function Check([string]$name,[scriptblock]$body){if($CaseFilter -and -not $name.Contains($CaseFilter)){$skipped.Add($name);return};try{& $body;$checks.Add(@{name=$name;ok=$true});Write-Output ('PASS '+$name)}catch{$checks.Add(@{name=$name;ok=$false;error=$_.Exception.Message;stack=$_.ScriptStackTrace});Write-Output ('FAIL '+$name+': '+$_.Exception.Message)}}
+function Check([string]$name,[scriptblock]$body){if(($CaseFilter -and -not $name.Contains($CaseFilter)) -or ($ReplayMutationOnly -and $replayCases -cnotcontains $name)){$skipped.Add($name);return};try{& $body;$checks.Add(@{name=$name;ok=$true});Write-Output ('PASS '+$name)}catch{$checks.Add(@{name=$name;ok=$false;error=$_.Exception.Message;stack=$_.ScriptStackTrace});Write-Output ('FAIL '+$name+': '+$_.Exception.Message)}}
 function Fixture([scriptblock]$test,$FixtureOptions=$null){& $module {param($test,$ValidationRoot,$FixtureOptions)
  $script:calls=0;$script:gets=0;$script:releases=0;$script:finds=0;$script:foreground=$true;$script:throwDispatch=$false;$script:missing=$false;$script:knownProcess=$true
  $process=New-Object PSObject -Property @{Id=42;HasExited=$false;MainWindowHandle=[IntPtr]1};$process|Add-Member ScriptMethod Refresh {}
@@ -216,7 +218,7 @@ Check 'worker cannot rediscover Steam for old-front-end compatibility' {
  $value=& $module {Get-Command Test-TrainerSteamForeground -CommandType Function -ErrorAction SilentlyContinue};Assert (-not $value)
 }
 if($checks.Count -eq 0){throw 'No original foreground cases match the requested filter'}
-$failed=@($checks|Where-Object{-not $_.ok});$report=@{passed=($failed.Count -eq 0);passedChecks=$checks.Count-$failed.Count;failed=$failed.Count;checks=$checks.ToArray();caseFilter=$CaseFilter;skipped=$skipped.ToArray();realProcessLaunches=0;realRegistryWrites=0;realForegroundChanges=0}
+$failed=@($checks|Where-Object{-not $_.ok});$report=@{passed=($failed.Count -eq 0);passedChecks=$checks.Count-$failed.Count;failed=$failed.Count;checks=$checks.ToArray();caseFilter=$CaseFilter;replayMutationOnly=[bool]$ReplayMutationOnly;skipped=$skipped.ToArray();realProcessLaunches=0;realRegistryWrites=0;realForegroundChanges=0}
 [IO.File]::WriteAllText((Join-Path $ValidationRoot 'trainer-foreground-unit.json'),($report|ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))
 Write-Output ('Trainer foreground unit: '+($checks.Count-$failed.Count)+'/'+$checks.Count)
 if($failed.Count){exit 1}

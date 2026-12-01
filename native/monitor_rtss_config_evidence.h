@@ -2,14 +2,57 @@
 #include <windows.h>
 #include <json.hpp>
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <utility>
 
 // Explicit log export only. No discovery, SDK call, writer, cache or timer.
 // Binary configuration is evidence, never a JSON text or control input.
 namespace ymcc::rtssconfigevidence {
 using Json = nlohmann::json;
+// One latest native reply per stage, retained only in memory until a manual
+// export. These are independent observations, not an atomic switch receipt.
+enum class Stage : std::size_t { Prepare, Load, ProfileReload, OsdOn, OsdOff, Count };
+class ReplyEvidence {
+    mutable std::mutex lock_;
+    std::array<Json,static_cast<std::size_t>(Stage::Count)> latest_{};
+public:
+    void note(Stage stage,const Json& reply,std::uint64_t tick,std::string_view layout={}) noexcept {
+        try {
+            const auto index=static_cast<std::size_t>(stage);
+            if(index>=latest_.size()||!reply.is_object()||!reply.contains("ok")||!reply["ok"].is_boolean())return;
+            static constexpr const char* names[]={"prepare","load","profile-reload","osd-on","osd-off"};
+            Json row={{"stage",names[index]},{"observedAtMonotonicMs",tick},{"ok",reply["ok"]}};
+            if(stage==Stage::Load&&(layout=="YeManOBS-W-1.ovl"||layout=="YeManOBS-L-1.ovl"||layout=="YeManOBS-JJ-1.ovl"||layout=="Empty.ovl"))row["layout"]=layout;
+            for(const auto* key:{"win32Error","bridgeCode","readinessWaitMs"}){
+                const auto value=reply.find(key);
+                if(value!=reply.end()&&value->is_number_integer())row[key]=*value;
+            }
+            for(const auto* key:{"errorCode","bridgeState"}){
+                const auto value=reply.find(key);
+                if(value==reply.end()||!value->is_string())continue;
+                const auto& text=value->get_ref<const std::string&>();
+                if(!text.empty()&&text.size()<=64&&text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")==text.npos)row[key]=text;
+            }
+            std::lock_guard<std::mutex> guard(lock_);
+            auto& prior=latest_[index];
+            if(prior.is_null()||prior.value("observedAtMonotonicMs",std::uint64_t(0))<=tick)prior=std::move(row);
+        }catch(...){}
+    }
+    Json snapshot() const {
+        auto rows=Json::array();
+        std::lock_guard<std::mutex> guard(lock_);
+        for(const auto& row:latest_)if(!row.is_null())rows.push_back(row);
+        return rows;
+    }
+};
+inline ReplyEvidence& replies(){static ReplyEvidence evidence;return evidence;}
+
 inline constexpr std::uint64_t maxFileBytes = 1024ULL * 1024;
 inline std::string base64(const std::string& bytes) {
     static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -35,9 +78,10 @@ struct FileHandle {
 inline std::uint64_t sizeOf(const BY_HANDLE_FILE_INFORMATION& info) {
     return (std::uint64_t(info.nFileSizeHigh)<<32)|info.nFileSizeLow;
 }
-inline Json captureFile(const std::filesystem::path& path,const char* entry) {
+inline Json captureFile(const std::filesystem::path& path,const char* entry,std::string* privateBytes=nullptr) {
     Json row={{"entry",entry},{"maxBytes",maxFileBytes},{"capturedBytes",0},
         {"captureComplete",false},{"metadataStable",false},{"encoding","base64-original-bytes"}};
+    if(privateBytes)row["encoding"]="redacted-shared-visibility-only";
     FileHandle file(CreateFileW(path.c_str(),GENERIC_READ,
         FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
         FILE_FLAG_SEQUENTIAL_SCAN|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
@@ -60,7 +104,8 @@ inline Json captureFile(const std::filesystem::path& path,const char* entry) {
         if(!read)break;
         offset+=read;
     }
-    bytes.resize(offset);row["capturedBytes"]=offset;row["bytesBase64"]=base64(bytes);
+    bytes.resize(offset);row["capturedBytes"]=offset;
+    if(!privateBytes)row["bytesBase64"]=base64(bytes);
     BY_HANDLE_FILE_INFORMATION after{};const bool metadata=GetFileInformationByHandle(file.value,&after)!=FALSE;
     const bool complete=offset==expected&&error==ERROR_SUCCESS;
     const bool stable=metadata&&before.dwVolumeSerialNumber==after.dwVolumeSerialNumber&&
@@ -70,15 +115,52 @@ inline Json captureFile(const std::filesystem::path& path,const char* entry) {
     if(metadata)row["sourceBytesAfter"]=sizeOf(after);
     row["status"]=error!=ERROR_SUCCESS?"read-error":!complete?"partial-read":!metadata?"metadata-unavailable":!stable?"changed-during-read":"captured";
     if(error!=ERROR_SUCCESS)row["win32Error"]=error;
+    if(privateBytes&&complete&&stable)*privateBytes=std::move(bytes);
     return row;
 }
-inline Json capture(const std::wstring& registeredGlobalPath,std::uint64_t observedAtMs) noexcept {
+inline const char* sharedVisibility(std::string_view text) {
+    const auto trim=[](std::string_view value){
+        constexpr std::string_view space=" \t\r\v\f";
+        const auto first=value.find_first_not_of(space);
+        return first==value.npos?std::string_view{}:value.substr(first,value.find_last_not_of(space)-first+1);
+    };
+    const auto equals=[](std::string_view mixed,std::string_view lower){
+        if(mixed.size()!=lower.size())return false;
+        for(std::size_t i=0;i<lower.size();++i){
+            const auto c=mixed[i];if((c>='A'&&c<='Z'?c+('a'-'A'):c)!=lower[i])return false;
+        }
+        return true;
+    };
+    bool shared=false;
+    while(!text.empty()){
+        const auto end=text.find('\n');
+        const auto line=trim(text.substr(0,end));
+        text=end==text.npos?std::string_view{}:text.substr(end+1);
+        if(line.size()>2&&line.front()=='['&&line.back()==']'){
+            shared=equals(line.substr(1,line.size()-2),"shared");continue;
+        }
+        if(!shared)continue;
+        const auto keyEnd=line.find('=');
+        if(keyEnd==line.npos||!equals(trim(line.substr(0,keyEnd)),"flags"))continue;
+        const auto hex=trim(line.substr(keyEnd+1));
+        if(hex.empty()||hex.size()>8)return "invalid";
+        std::uint32_t flags=0;
+        const auto parsed=std::from_chars(hex.data(),hex.data()+hex.size(),flags,16);
+        if(parsed.ec!=std::errc{}||parsed.ptr!=hex.data()+hex.size())return "invalid";
+        return (flags&1u)?"enabled":"disabled";
+    }
+    return "missing";
+}
+template<class Decode>
+inline Json capture(const std::wstring& registeredGlobalPath,std::uint64_t observedAtMs,Decode decode) noexcept {
     try {
-        Json result={{"schemaVersion",1},{"observedAtMonotonicMs",observedAtMs},
+        Json result={{"schemaVersion",2},{"observedAtMonotonicMs",observedAtMs},
             {"evidenceScope","export-time-file-handle-bytes;not-live-RTSS-readback-or-atomic-session"},
             {"pathSource","existing-validated-directory-cache"},{"discoveryPerformed",false},
             {"configurationWrites",false},{"sdkCalls",false},{"activeProcessMatchChecked",false},
-            {"maxBytesPerFile",maxFileBytes},{"maxTotalInputBytes",2*maxFileBytes},{"files",Json::array()}};
+            {"maxBytesPerFile",maxFileBytes},{"maxTotalInputBytes",3*maxFileBytes},{"files",Json::array()},
+            {"nativeReplyScope","last-reply-per-stage-this-ymcc-process;not-one-switch"},
+            {"nativeReplies",replies().snapshot()}};
         if(registeredGlobalPath.empty()){result["status"]="directory-unregistered";return result;}
         const std::filesystem::path global(registeredGlobalPath);
         if(!global.is_absolute()||global.filename()!=L"Global"||global.parent_path().filename()!=L"Profiles"){
@@ -87,6 +169,13 @@ inline Json capture(const std::wstring& registeredGlobalPath,std::uint64_t obser
         const auto root=global.parent_path().parent_path();result["status"]="observed";
         result["files"].push_back(captureFile(root/L"Plugins"/L"Client"/L"OverlayEditor.cfg","Plugins/Client/OverlayEditor.cfg"));
         result["files"].push_back(captureFile(global,"Profiles/Global"));
+        std::string configBytes;
+        auto config=captureFile(global.parent_path()/L"Config","Profiles/Config",&configBytes);
+        if(config["status"]=="captured"){
+            try { config["sharedOsdVisibility"]=sharedVisibility(decode(configBytes)); }
+            catch(...) { config["sharedOsdVisibility"]="decode-error"; }
+        } else config["sharedOsdVisibility"]="unavailable";
+        result["files"].push_back(std::move(config));
         return result;
     }catch(...){return Json();} // No diagnostic exception may escape.
 }

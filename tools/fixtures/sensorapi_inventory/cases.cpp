@@ -1,5 +1,8 @@
 #include "sensor_device_evidence.h"
 #include "sensor_device_change.h"
+#include "hc_legacy_motion_catalog.h"
+#include "hc_model_motion_catalog.h"
+#include "sensor_virtual_link_wake.h"
 #include <dbt.h>
 #include <devpkey.h>
 #include <sstream>
@@ -12,9 +15,9 @@ struct Sink {std::atomic<std::uint64_t> activeBindingGeneration{73};};
 static std::shared_ptr<Sink> g_inputCaptureSink=std::make_shared<Sink>();
 static std::uint64_t power=7;static unsigned ticketCalls=0;static std::function<void()> ticketHook;
 static std::uint64_t currentPowerGeneration(){if(ticketHook)ticketHook();return power;}
-enum class YmccFamily { Unknown, OneXPlayer, MsiClaw, Ayanero, Lenovo, Asus, Gpd };
+enum class YmccFamily { Unknown, OneXPlayer, MsiClaw, Ayanero, Lenovo, Asus, Gpd, ZotacGamingZone, Aokzoe, Ayn, Minisforum, SuiPlay };
 // Keep the original metadata-query defaults. Recovery cases opt into a resolved OneX.
-struct Machine {std::string deviceClass="fixture-original-model";bool resolved=false;YmccFamily family=YmccFamily::Unknown;};
+struct Machine {std::string deviceClass="fixture-original-model",manufacturer,product,gyroMatrixId,accelMatrixId;bool resolved=false;YmccFamily family=YmccFamily::Unknown;};
 using MachineIdentity=Machine;
 static Machine g_machineIdentity;
 static std::string W2U(const std::wstring& value){if(value.empty())return {};const auto size=WideCharToMultiByte(CP_UTF8,0,value.data(),static_cast<int>(value.size()),nullptr,0,nullptr,nullptr);std::string result(size,0);WideCharToMultiByte(CP_UTF8,0,value.data(),static_cast<int>(value.size()),result.data(),size,nullptr,nullptr);return result;}
@@ -25,6 +28,8 @@ struct DeviceEvidenceOps {
  unsigned count=1,parents=2;int failEnumAt=-1;bool denySet=false,denyScm=false,denyProperty=false,failNodeStatus=false,failParent=false;
  bool wrongType=false,badBool=false,badString=false,hugeProperty=false,manyIds=false,bulky=false,throwProperty=false;
  bool missingService=false,denyConfig=false,failServiceStatus=false,disabledService=false,failIdentity=false;
+ std::vector<wchar_t> zoneIds{L'\0',L'\0'};CONFIGRET zoneListResult=CR_SUCCESS,zoneLocateResult=CR_SUCCESS;
+ unsigned zoneListCalls=0,zoneLocateCalls=0;
  std::string slowApi;std::uint64_t slowMs=1501,closeDelay=0;std::uintptr_t nextHandle=20;
  std::map<SC_HANDLE,std::wstring> serviceNames;
  std::uint64_t monotonicMs()const{return now;}
@@ -36,6 +41,9 @@ struct DeviceEvidenceOps {
  de::Observation observedTime(){touch("time");de::Observation r;r.ok=true;r.fileTimeUtc=134380976317120134ULL;return r;}
  de::Identity identity(){touch("identity");de::Identity r;r.pid=77;r.ok=!failIdentity;r.win32Error=failIdentity?ERROR_ACCESS_DENIED:0;r.creationFileTime=134380976317120134ULL;return r;}
  de::SetResult openSensorClass(){touch("open-class");de::SetResult r;r.ok=!denySet;r.win32Error=denySet?ERROR_ACCESS_DENIED:0;if(r.ok){r.handle=reinterpret_cast<HDEVINFO>(1);++liveSets;}return r;}
+ de::AcpiIds presentZoneImuIds(){touch("zone-list");++zoneListCalls;de::AcpiIds r;static_cast<de::Result&>(r)=de::cm_result(zoneListResult);r.multiString=zoneIds;return r;}
+ de::NodeResult locatePresentAcpiId(wchar_t*){touch("zone-locate");++zoneLocateCalls;de::NodeResult r;static_cast<de::Result&>(r)=de::cm_result(zoneLocateResult);r.node.devinst=99;return r;}
+ void setZoneIds(std::initializer_list<std::wstring> ids){zoneIds.clear();for(const auto& id:ids){zoneIds.insert(zoneIds.end(),id.begin(),id.end());zoneIds.push_back(L'\0');}zoneIds.push_back(L'\0');}
  de::NodeResult enumNode(HDEVINFO set,unsigned i){touch("enum");++enumCalls;de::NodeResult r;if(int(i)==failEnumAt){r.win32Error=ERROR_ACCESS_DENIED;return r;}if(i>=count){r.win32Error=ERROR_NO_MORE_ITEMS;return r;}r.ok=true;r.node.devinst=i+1;r.node.set=set;return r;}
  de::Property property(const de::Node& node,const de::PropertySpec& spec){
   touch("property");if(throwProperty)throw std::runtime_error("device-fixture-property-failure");
@@ -55,7 +63,7 @@ struct DeviceEvidenceOps {
   if(spec.field==de::Field::Description){if(badString){const wchar_t bad[]={L'N',L'O'};return raw(DEVPROP_TYPE_STRING,bad,sizeof(bad));}return text(bulky?std::wstring(700,L'D'):L"Bosch BMI160 Sensor");}
   return text(bulky?std::wstring(700,L'M'):L"Bosch");
  }
- de::NodeStatus nodeStatus(const de::Node&){touch("status");de::NodeStatus r;static_cast<de::Result&>(r)=de::cm_result(failNodeStatus?CR_ACCESS_DENIED:CR_SUCCESS);r.flags=0x1234;r.problem=failNodeStatus?7:0;return r;}
+ de::NodeStatus nodeStatus(const de::Node& node){touch("status");de::NodeStatus r;static_cast<de::Result&>(r)=de::cm_result(failNodeStatus?CR_ACCESS_DENIED:CR_SUCCESS);r.flags=0x1234;r.problem=failNodeStatus?7:node.devinst==99?28:0;return r;}
  de::NodeResult parent(const de::Node& node){touch("parent");de::NodeResult r;r.hasConfigRet=true;const unsigned depth=node.devinst>=1000?(node.devinst-1000)%10:0;
   if(failParent){r.configRet=CR_ACCESS_DENIED;return r;}if(depth>=parents){r.configRet=CR_NO_SUCH_DEVNODE;return r;}
   r.ok=true;r.node.devinst=depth?node.devinst+1:1000+node.devinst*10+1;return r;
@@ -72,7 +80,7 @@ struct DeviceEvidenceOps {
 };
 static DeviceEvidenceOps deviceEvidenceOps;
 static bool deviceSnapshotThrows=false;
-static json fixtureDeviceEvidenceSnapshot(){if(deviceSnapshotThrows)throw std::runtime_error("device-export-failure");return de::snapshot_with_ops<json>(deviceEvidenceOps);}
+static json fixtureDeviceEvidenceSnapshot(bool collectZone){if(deviceSnapshotThrows)throw std::runtime_error("device-export-failure");return de::snapshot_with_ops<json>(deviceEvidenceOps,collectZone);}
 static json deviceSnapshot(DeviceEvidenceOps& ops,const std::string& name){SetLastError(981);auto j=de::snapshot_with_ops<json>(ops);
  expect(GetLastError()==981,name+": snapshot preserves caller last error across API and cleanup");
  expect(ops.liveSets==0&&ops.liveServices==0,name+": owned SetupAPI and SCM/service handles actually drain");
@@ -149,6 +157,8 @@ static void actorTail(inv::Schedule& inventorySchedule,bool shutdown=false){
 // Recovery executes current main.cpp helpers and caller slices, not a reimplementation.
 // Only OS/source side effects and capability/ownership observations below are ports.
 static ymcc::sensors::device_change::Hint g_windowsSensorDeviceChange;
+static ymcc::sensors::virtual_link::Wake g_virtualGyroWake;
+static void inputCaptureVirtualGyroWakeStep(){} // Independent virtual output dispatch is outside this fixture.
 static std::mutex g_sensorThreadMx;
 static HANDLE g_sensorThread=nullptr,g_sensorThreadWake=nullptr;
 static std::uint64_t deviceChangeNow=10000;
@@ -166,9 +176,17 @@ struct DeviceChangeMeta {bool gyroPresent=false,accelPresent=false;};
 static DeviceChangeMeta deviceChangeMeta;
 static std::vector<std::string> deviceChangeEffects;
 static std::vector<json> deviceChangeLogs;
-static bool inputCaptureHcWindowsLegacyNeeded(const MachineIdentity&,bool gyro,bool accel){
+// Neither generic nor default-model recipes apply to the resolved Gaming Zone.
+static bool inputCaptureGenericHcMotionRecipe(const MachineIdentity&){return false;}
+static bool inputCaptureDefaultHcMotionIdentity(const MachineIdentity&){return false;}
+namespace ymcc::capabilities::oem::gpd { static bool isWinMax3(std::string_view){return false;} }
+// @@LEGACY_ADMISSION@@
+static bool inputCaptureHcWindowsLegacyNeeded(const MachineIdentity& identity,bool gyro,bool accel){
  ++deviceChangeAdmissionCalls;deviceChangeAdmissionUsedMissing=!gyro&&!accel;
- if(deviceChangeAdmissionHook)deviceChangeAdmissionHook();return deviceChangeLegacyNeeded;
+ if(deviceChangeAdmissionHook)deviceChangeAdmissionHook();
+ if(identity.family==YmccFamily::ZotacGamingZone)
+  return deviceChangeLegacyNeeded&&actualHcWindowsLegacyNeeded(identity,gyro,accel);
+ return deviceChangeLegacyNeeded;
 }
 static bool inputCaptureWindowsSelectionHasWork(){return deviceChangeSelectionPending||deviceChangeExplicitLease;}
 static DeviceChangeMeta inputCaptureSensorMetaSnapshot(){return deviceChangeMeta;}
@@ -197,7 +215,7 @@ static void inputCaptureStartWinRtSensorsImpl(){
 static void inputCaptureSensorWakePollStep(){++deviceChangeWakeSteps;}
 static void inputCaptureSensorHighMagKeepaliveStep(){++deviceChangeJudgeSteps;}
 static void sgNoteExternalDeviceNodeChange(){++deviceChangeOtherNotifications;}
-static void hidHideInvalidateRawInputIdentityCache(){++deviceChangeOtherNotifications;}
+static void hidHideInvalidateRawInputIdentityCache(const char* = nullptr){++deviceChangeOtherNotifications;}
 static void xinputSlotsMarkDiscoveryDirty(){++deviceChangeOtherNotifications;}
 static void rogRemapNoteDeviceTreeChange(){++deviceChangeOtherNotifications;}
 static void msiDinputNoteDeviceTreeChange(){++deviceChangeOtherNotifications;}
@@ -205,6 +223,7 @@ static void msiDinputNoteDeviceTreeChange(){++deviceChangeOtherNotifications;}
 // GetTickCount64 is the explicit deterministic OS clock port, scoped to these slices.
 // The unsignalled thread event models a live handle; WaitForSingleObject(0)/SetEvent are real.
 #define GetTickCount64 deviceChangeTick
+// @@GAMING_ZONE_IDENTITY@@
 // @@REDISCOVER@@
 // @@NOTE_DEVICE_CHANGE@@
 static UINT32 deviceChangeActorWait(){
@@ -218,8 +237,8 @@ static void deviceChangeWndProc(WPARAM w){
 // @@WM_DEVICE_CHANGE_PREDICATE@@
 // @@WM_DEVICE_CHANGE_BRANCH@@
 }
-// Only the actual first reset statement is compiled here; the remaining unsubscribe/
-// power callback effects are outside this fixture and never run on the host.
+// Compile the device-change reset near entry. Other unsubscribe and power callback
+// effects are outside this fixture and never run on the host.
 static void deviceChangeUnsubscribeReset(){
 // @@UNSUBSCRIBE_RESET@@
 }
@@ -262,7 +281,39 @@ static void deviceExportCases(){
  writeOk=true;deviceEvidenceOps=DeviceEvidenceOps{};const auto saved=packageDeviceEvidenceForTest();expect(saved["added"].size()==1&&saved["added"][0]==W2U(path)&&saved["availability"]["files"].empty(),"actual packaging adds only the newly saved device snapshot");
  const auto before=writes;deviceSnapshotThrows=true;SetLastError(813);expect(exportWindowsSensorDeviceEvidence().empty()&&writes==before&&GetLastError()==813,"snapshot exception cannot write or return stale evidence and preserves last error");deviceSnapshotThrows=false;
  const auto manifest=deviceManifestForTest();expect(manifest.find("windowsSensorDeviceEvidence=windows-sensor-devices.json;")!=std::string::npos&&manifest.find("explicit-export-only")!=std::string::npos&&manifest.find("empty-not-hardware-absence-proof")!=std::string::npos,"actual manifest describes the separately packed read-only explicit snapshot");
+ const auto previousIdentity=g_machineIdentity;
+ for(const std::string maker:{"PC PARTNER LIMITED","ZOTAC","OTHER VENDOR"}){
+  const bool admitted=maker!="OTHER VENDOR";
+  g_machineIdentity={"HandheldCompanion.Devices.GamingZone",maker,"G0A1W","","",true,YmccFamily::ZotacGamingZone};
+  deviceEvidenceOps=DeviceEvidenceOps{};deviceEvidenceOps.count=0;
+  deviceEvidenceOps.setZoneIds({L"ACPI\\BMI0160A\\0",L"USB\\VID_1EE9&PID_1590\\0",L"acpi\\bmi0160\\1"});
+  const auto savedPath=exportWindowsSensorDeviceEvidence();
+  const auto snapshot=json::parse(files.at(savedPath));
+  expect(snapshot.contains("zoneAcpiImu")==admitted&&deviceEvidenceOps.zoneListCalls==unsigned(admitted)&&deviceEvidenceOps.zoneLocateCalls==unsigned(admitted),"actual export admits only resolved exact Zone; never locates unrelated IDs");
+  if(admitted){const auto& zone=snapshot["zoneAcpiImu"];
+   expect(snapshot["sensorClass"]["nodes"].empty()&&zone["status"]=="complete"&&zone["nodes"].size()==1&&zone["nodes"][0]["metadata"]["statusQuery"]["problem"]==28,"exact ACPI node can show missing driver outside Sensor class");
+   expect(snapshot["noWrites"]==true&&snapshot["hardwareAbsenceProven"]==false&&snapshot["driverFaultProven"]==false,"Zone node evidence does not request repair or certify hardware failure");
+  }
+ }
+ g_machineIdentity=previousIdentity;
  deviceEvidenceOps=DeviceEvidenceOps{};
+}
+static void zoneDeviceEvidenceCases(){
+ {DeviceEvidenceOps ops;ops.count=0;const auto j=de::snapshot_with_ops<json>(ops,true);
+  expect(j["zoneAcpiImu"]["status"]=="complete"&&j["zoneAcpiImu"]["nodes"].empty()&&j["hardwareAbsenceProven"]==false,"empty exact enumeration is not hardware absence proof");}
+ {DeviceEvidenceOps ops;ops.zoneListResult=CR_BUFFER_SMALL;const auto j=de::snapshot_with_ops<json>(ops,true);
+  expect(j["zoneAcpiImu"]["status"]=="failed"&&j["zoneAcpiImu"]["enumeration"]["configRet"]==CR_BUFFER_SMALL&&j["truncated"]==true&&ops.zoneLocateCalls==0,"oversize inventory reports incomplete without retry or metadata queries");}
+ {DeviceEvidenceOps ops;ops.setZoneIds({L"ACPI\\BMI0160\\1"});ops.zoneLocateResult=CR_NO_SUCH_DEVNODE;
+  const auto j=de::snapshot_with_ops<json>(ops,true);const auto& node=j["zoneAcpiImu"]["nodes"][0];
+  expect(node["locate"]["configRet"]==CR_NO_SUCH_DEVNODE&&!node.contains("metadata")&&j["collectionStatus"]=="partial","device disappearance retains the observed ID without inventing driver state");}
+ {DeviceEvidenceOps ops;ops.setZoneIds({L"ACPI\\BMI0160\\1"});ops.slowApi="zone-list";
+  const auto j=de::snapshot_with_ops<json>(ops,true);
+  expect(j["overBudget"]==true&&j["zoneAcpiImu"]["status"]=="partial"&&ops.zoneLocateCalls==0&&ops.lateCalls==0,"slow targeted query shares the original export deadline");}
+ {DeviceEvidenceOps ops;ops.setZoneIds({L"ACPI\\BMI0160\\1",L"ACPI\\BMI0160\\2",L"ACPI\\BMI0160\\3",L"ACPI\\BMI0160\\4",L"ACPI\\BMI0160\\5"});
+  const auto j=de::snapshot_with_ops<json>(ops,true);
+  expect(j["zoneAcpiImu"]["status"]=="node-limit"&&j["truncated"]==true&&ops.zoneLocateCalls==de::max_zone_imu_nodes,"enumeration is bounded and never locates beyond the cap");}
+ {DeviceEvidenceOps ops;ops.zoneIds.assign(MAX_DEVICE_ID_LEN,L'X');const auto j=de::snapshot_with_ops<json>(ops,true);
+  expect(j["zoneAcpiImu"]["status"]=="partial"&&j["collectionStatus"]=="partial"&&ops.zoneLocateCalls==0,"unterminated list never becomes a complete empty enumeration");}
 }
 static std::map<std::string,std::function<json(const json&)>> handlers;
 static void ipc_on(const char* name,std::function<json(const json&)> handler){handlers[name]=std::move(handler);}
@@ -341,6 +392,22 @@ static void deviceChangeCases(){
  }
  {freshChange();g_machineIdentity.resolved=false;due();deviceChangeActorIdle();noReplacement("unresolved OneX");expect(deviceChangeAdmissionCalls==0,"unresolved identity cannot reach capability admission");}
  {freshChange();deviceChangeLegacyNeeded=false;due();deviceChangeActorIdle();noReplacement("OneX absent from WindowsLegacyNeeded");expect(deviceChangeAdmissionCalls==1&&deviceChangeAdmissionUsedMissing,"resolved OneX still requires total-library admission");}
+ const auto zoneIdentity=[&](const char* manufacturer,const char* product,const char* cls){
+  freshChange();g_machineIdentity.family=YmccFamily::ZotacGamingZone;
+  g_machineIdentity.manufacturer=manufacturer;g_machineIdentity.product=product;g_machineIdentity.deviceClass=cls;
+  g_machineIdentity.gyroMatrixId="hc-06c0b954:zotac-gamingzone:gyro:x-z-neg-y";
+  g_machineIdentity.accelMatrixId="hc-06c0b954:zotac-gamingzone:accel:x-y-z-swap-yz";
+ };
+ for(const char* manufacturer:{"PC PARTNER LIMITED","ZOTAC"}){
+  zoneIdentity(manufacturer,"G0A1W","HandheldCompanion.Devices.GamingZone");due();deviceChangeActorIdle();
+  expect(deviceChangeColdStarts==1&&deviceChangeAdmissionCalls==1&&deviceChangeAdmissionUsedMissing,"exact Zotac identity consumes one real discovery request");
+  deviceChangeActorIdle();expect(deviceChangeColdStarts==1,"Zotac does not poll without another hint");
+ }
+ zoneIdentity("OTHER VENDOR","G0A1W","HandheldCompanion.Devices.GamingZone");due();deviceChangeActorIdle();noReplacement("foreign vendor with same board");
+ zoneIdentity("ZOTAC","G0A2W","HandheldCompanion.Devices.GamingZone");due();deviceChangeActorIdle();noReplacement("unknown Zotac board");
+ zoneIdentity("ZOTAC","G0A1W","HandheldCompanion.Devices.DefaultDevice");due();deviceChangeActorIdle();noReplacement("wrong catalog class");
+ zoneIdentity("ZOTAC","G0A1W","HandheldCompanion.Devices.GamingZone");g_machineIdentity.gyroMatrixId.clear();due();deviceChangeActorIdle();noReplacement("Zotac mismatched catalog matrix");
+ zoneIdentity("ZOTAC","G0A1W","HandheldCompanion.Devices.GamingZone");deviceChangeLegacyNeeded=false;due();deviceChangeActorIdle();noReplacement("Zotac missing capability admission");
  for(const std::string owner:{"selection-pending","explicit-lease","probe","wake-recovery"}){
   freshChange();if(owner=="selection-pending")deviceChangeSelectionPending=true;if(owner=="explicit-lease")deviceChangeExplicitLease=true;
   if(owner=="probe")g_windowsSourceProbeBusy=true;if(owner=="wake-recovery")g_sensorWakePollActive=true;
@@ -448,7 +515,7 @@ static void deviceChangeCases(){
  expect(settled({}),"recovery fixture leaves no metadata worker alive");
 }
 int main(int argc,char** argv){if(argc!=2)return 2;
- deviceEvidenceCases();deviceExportCases();
+ deviceEvidenceCases();deviceExportCases();zoneDeviceEvidenceCases();
  auto trap=std::make_shared<Shared>();ci::Census::factoryForTest()=factory(trap);
  {const auto count=factories.load();for(unsigned i=0;i<20;++i){const auto q=inputCaptureSensorApiInventoryStatus();expect(q["recorded"]==false&&q["lastObservation"].is_null(),"unobserved SDK census remains unknown");}expect(factories==count,"cache-only queries cannot create a COM worker");ci::Census::cancel();settled(inputCaptureWindowsInventoryTicket());}
  {auto s=std::make_shared<Shared>();s->ambiguous=true;const auto q=run(s,"multiple SDK objects");const auto& b=q["lastObservation"];expect(q["metadataContextCurrent"]==true&&b["enumerationComplete"]==true&&b["reportedTotal"]==3,"all SDK sensor objects, including extra gyro, are enumerated");expect(b["observedGyroCandidates"]==2&&b["observedAccelCandidates"]==1,"multiple kinds retain actual candidate counts");expect(b["candidates"][0]["sourceId"].get<std::string>().find("sensorapi:{")==0,"GUID IDs remain API-qualified");expect(b["candidates"][0]["devicePath"]!=b["candidates"][0]["sourceId"],"provider path is not invented from sensor GUID");expect(b["candidates"][0]["standardGyroFieldsAdvertised"]==true&&b["candidates"][0]["actualStandardLayoutDecoded"]==false,"advertised fields are not reported as actual decoded samples");const auto count=factories.load();expect(!ci::Census::request(inputCaptureWindowsInventoryTicket(),factory(s)),"completed same scope is not enumerated repeatedly");expect(factories==count,"same-scope census has no repeated COM activation");}
@@ -480,5 +547,6 @@ int main(int argc,char** argv){if(argc!=2)return 2;
   g_inputCaptureSink->activeBindingGeneration=0;actorTail(schedule);expect(factories==count&&!ci::Census::pending(),"inactive binding cancels metadata admission");g_sensorThreadMailbox.close();}
  ci::Census::factoryForTest()={};ci::Census::cancel();settled({});for(const auto& s:allStates)expect(s->gyroReads==0&&s->accelReads==0&&s->writes==0&&s->permissions==0&&s->managers==0&&s->sensors==0&&s->reports==0,"all SDK metadata transports remain inert and COM-balanced");
  const auto originalChecksBeforeDeviceChange=checks;deviceChangeCases();
- const json report={{"status",failures.empty()?"pass":"fail"},{"originalChecksBeforeDeviceChange",originalChecksBeforeDeviceChange},{"deviceChangeChecks",checks-originalChecksBeforeDeviceChange},{"actualDeviceChangeHelpers",true},{"actualActorAndWndProcDeviceChangeSlices",true},{"physicalRecoveryVerified",false},{"checks",checks},{"failures",failures},{"actualSdkMetadataCensus",true},{"actualNativeQueryAndExport",true},{"actualDeviceEvidenceTemplate",true},{"actualDeviceExportPackagingManifest",true},{"realWindowsOpsCompiledOnly",true},{"hardwareIo",false},{"normalAppStarted",false},{"newProductionDlls",json::array()}};std::ofstream(argv[1])<<report.dump(2);std::cout<<checks<<" checks / "<<failures.size()<<" failures\n";return failures.empty()?0:1;
+ const auto deviceChangeChecks=checks-originalChecksBeforeDeviceChange;
+ const json report={{"status",failures.empty()?"pass":"fail"},{"originalChecksBeforeDeviceChange",originalChecksBeforeDeviceChange},{"deviceChangeChecks",deviceChangeChecks},{"actualDeviceChangeHelpers",true},{"actualActorAndWndProcDeviceChangeSlices",true},{"physicalRecoveryVerified",false},{"checks",checks},{"failures",failures},{"actualSdkMetadataCensus",true},{"actualNativeQueryAndExport",true},{"actualDeviceEvidenceTemplate",true},{"actualDeviceExportPackagingManifest",true},{"realWindowsOpsCompiledOnly",true},{"hardwareIo",false},{"normalAppStarted",false},{"newProductionDlls",json::array()}};std::ofstream(argv[1])<<report.dump(2);std::cout<<checks<<" checks / "<<failures.size()<<" failures\n";return failures.empty()?0:1;
 }

@@ -60,7 +60,7 @@ export function parseOptions(args){
  for(const m of o.modules)if(!CONFIG.modules[m])throw Error('UNKNOWN_MODULE:'+m);
  if(o.coordinatorCase!==undefined&&(o.coordinatorCase.trim()!==o.coordinatorCase||!o.coordinatorCase||o.modules.length||o.bugPlan||o.fullAcceptance||o.mode==='full'||o.tests.length!==1||o.tests[0]!=='controller.coordinator-lifecycle'))throw Error('COORDINATOR_CASE_REQUIRES_ONE_EXPLICIT_ORIGINAL_TEST');
  if(o.coordinatorToolPlan!==undefined&&o.coordinatorCase!=='onex-diagnostic-tls-startup')throw Error('COORDINATOR_TOOL_PLAN_REQUIRES_ONEX_TLS_CASE');
- if((o.coordinatorManagedDll!==undefined||o.coordinatorDotnet!==undefined)&&!['prepare-rejection-cold','gpd-expired-first-on-full-cycle','gpd-settled-first-on-full-cycle','gpd-win5-elite-quarantine-then-on','wake-kept-source:GPD:expired-then-current','ps-exit-held-ownership-receipt','ps-exit-held-ownership-receipt:pair'].includes(o.coordinatorCase))throw Error('COORDINATOR_PREREQUISITES_REQUIRE_MANAGED_CASE');
+ if((o.coordinatorManagedDll!==undefined||o.coordinatorDotnet!==undefined)&&!['prepare-rejection-cold','gpd-expired-first-on-full-cycle','gpd-settled-first-on-full-cycle','gpd-win5-elite-quarantine-then-on','wake-kept-source:GPD:expired-then-current','wake-dead-host:PC:direct-control','ps-exit-held-ownership-receipt','ps-exit-held-ownership-receipt:pair'].includes(o.coordinatorCase))throw Error('COORDINATOR_PREREQUISITES_REQUIRE_MANAGED_CASE');
  if(!o.help&&!o.bugPlan&&!o.modules.length&&!o.tests.length&&o.mode!=='plan'&&o.mode!=='full')throw Error('EXPLICIT_MODULE_OR_TEST_REQUIRED');
  validateInputResumeSelection(o);validateCommonHidSelection(o);
  return o;
@@ -214,7 +214,10 @@ async function executePlan(args=process.argv.slice(2),context){
  const hasTyped=selection.adapters.some(a=>a.kind==='typescript');let authority=null,toolError=null;
  const identityStart=performance.now();if(hasTyped)try{authority=lockBundledNodeTools(REPO);}catch(e){toolError=String(e.message);}
  const plan=[];for(const a of selection.adapters){if(o.mode==='run'){plan.push({id:a.id,domain:a.domain,scope:a.scope,source:a.path,timeoutMs:a.timeoutMs,cacheable:null,reasons:[],decision:o.rerun?'RUN_EXPLICIT':'CHECK_REFERENCE_UNDER_LOCK',identity:null,identityDeferredToLockedExecution:true});continue;}const file=cacheFile(a),prior=cached(file);const identity=identityFor(a,prior,o,authority,runDir);const inspection=inspectSelectedCache(a,identity,prior);
-  plan.push({id:a.id,domain:a.domain,scope:a.scope,source:a.path,timeoutMs:a.timeoutMs,cacheable:identity.cacheable,reasons:inspection.reasons,decision:o.mode==='full'||o.rerun?'RUN_EXPLICIT':inspection.reusable?inspection.status:'RUN_IF_REQUESTED',identity:identity.identity});}
+  const explicit=o.mode==='full'||o.rerun;
+  const explicitRerunRequired=!explicit&&!inspection.reusable&&!identity.cacheable;
+  const decision=explicit?'RUN_EXPLICIT':inspection.reusable?inspection.status:explicitRerunRequired?'NOT_RUN_UNPROVEN_CLOSURE':'RUN_IF_REQUESTED';
+  plan.push({id:a.id,domain:a.domain,scope:a.scope,source:a.path,timeoutMs:a.timeoutMs,cacheable:identity.cacheable,reasons:inspection.reasons,decision,identity:identity.identity,...(explicitRerunRequired?{explicitRerunRequired:true}:{})});}
  for(const a of selection.deferred)plan.push({id:a.id,domain:a.domain,scope:null,source:null,decision:o.mode==='full'?'RUN_EXPLICIT':'NOT_RUN_UNPROVEN_CLOSURE',registrationOnly:true,reasons:[o.mode==='full'?'Full delegates this registered ID to global; closure materialization and execution verdict remain unverified':'Legacy descriptor and tool preparation deferred; use explicit single-case Rerun or full acceptance'],executedThisRun:false});
  for(const a of selection.adapters){if(a.id===PREHOST_ID&&a.args.includes('--win5-return-exit2'))plan.find(row=>row.id===a.id).arguments=a.args;}
  const identityMs=performance.now()-identityStart;

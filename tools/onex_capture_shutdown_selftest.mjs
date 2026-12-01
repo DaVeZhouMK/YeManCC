@@ -20,6 +20,9 @@ fs.mkdirSync(out,{recursive:true});
 const main=fs.readFileSync(sourcePath,'utf8'),bindings=[];
 const fixtureDir=path.join(repo,'tools/fixtures/onex_capture_shutdown');
 const environmentPath=path.join(fixtureDir,'environment.h'),harnessPath=path.join(fixtureDir,'harness.cpp');
+const harness=fs.readFileSync(harnessPath,'utf8');
+const caseNames=[...harness.matchAll(/^\s*test\("([^"]+)"/gm)].map(match=>match[1]);
+assert(caseNames.length&&new Set(caseNames).size===caseNames.length,'Missing or duplicate harness cases');
 const fixedRoot=path.resolve(repo,'../../../Testing/YMCC/Evidence/HC-Code-Capability-Upgrade-20261031/upstream/source/HandheldCompanion');
 const oracle=fixedOracle(fixedRoot);
 fs.writeFileSync(path.join(out,'ORACLE.json'),JSON.stringify(oracle,null,2)+'\n');
@@ -35,34 +38,60 @@ function captureHeader(file){
  for(const m of bytes.toString('utf8').matchAll(/^\s*#include\s+"([^"\r\n]+)"/gm))captureHeader(path.resolve(path.dirname(file),m[1]));
 }
 captureHeader(path.join(repo,'capabilities/HcOemInputCapabilityBinding.h'));
+captureHeader(path.join(repo,'native/sleep_power_state.h'));
+const producerHeaders=['input_frame_submission.h','desktop_function_shortcut.h','win5_menu_shortcut_policy.h'];
+for(const name of producerHeaders)captureHeader(path.join(repo,'native',name));
 assert(headerInputs.some(x=>x.file.replaceAll('\\','/')==='capabilities/HcOneXVendorInputContract.h'),'OneX contract must be in compiled closure');
 const names=['oemProducerName','oemProducerCurrent','oemProducerBegin','oemProducerCancel','oemProducerPublish','onexCapDescriptorFor','onexBackFinalizeClose','onexBackSettleWrite','onexBackRetireStuck','onexBackRetireReadStuck','onexBackServiceWrite','onexBackServiceRead','onexBackIoQuiescent','onexBackServiceIo','onexBackClose','onexBackReadFaultRevoke','oemHidClear','onexBackApplyDescriptor','onexBackSubmitWrite','onexInitStepAt','onexBackInitPump','onexBackRequestReinit','onexBackReadHidCaps','onexBackBind','onexBackParse','onexBackStartRead','onexBackSetEnabled','onexBackPump','oemVendorHidShutdown'];
 const fn=name=>extract(main,'function',name,sourcePath,bindings);
+names.splice(names.indexOf('oemProducerPublish'),0,'oemProducerPhysicalMask','oemProducerActionMask');
+names.push('oemHidReadCanBegin','oemHidReadTakeCompletion','gpdBackParse','gpdBackStartRead','gpdBackPump');
 const definitions=names.map(fn);
 const exact=(pattern,name)=>{const m=main.match(pattern);assert(m,name);bindings.push({symbol:name,kind:'definition',file:sourcePath,startLine:main.slice(0,m.index).split('\n').length,sha256:sha(m[0])});return m[0];};
 const enumText=exact(/^enum class OnexInitProfile[^\n]+$/m,'OnexInitProfile');
 const submitEnum=exact(/^enum class OnexWriteSubmit[^\n]+$/m,'OnexWriteSubmit');
 const descriptor=extract(main,'struct','OnexCapDescriptor',sourcePath,bindings);
 const session=extract(main,'struct','OnexBackSession',sourcePath,bindings);
+const gpdStructs=['OemHidReadSession','OemHidReadCompletion'];
+const gpdTypes=gpdStructs.map(name=>extract(main,'struct',name,sourcePath,bindings));
+const gpdSessionPattern=/^struct GpdBackSession : OemHidReadSession \{[\s\S]*?^\};/m;
+const gpdSession=exact(gpdSessionPattern,'GpdBackSession');
+const gpdMask=exact(/^static constexpr BYTE kGpdBackMask = [^;]+;$/m,'kGpdBackMask');
 const state=exact(/^static OnexBackSession g_onexBack;$/m,'g_onexBack');
 const constants=[...main.matchAll(/^static constexpr [^\n]*\bkOnex\w+[^\n]*;/gm)].map(m=>m[0]).join('\n');
 assert(constants.includes('kOnexBackReadDrainLimitMs')&&constants.includes('kOnexBackWriteDrainLimitMs'));
-const producerStart=main.indexOf('enum class OemProducerId'),producerStop=main.indexOf('// Only the new OneX sources use this context fence.',producerStart);assert(producerStop>producerStart);
-const producerState=main.slice(producerStart,producerStop);bindings.push({symbol:'producer-state-and-contract',kind:'compiled-production-definitions',sha256:sha(producerState)});
+function producerDefinitions(text){
+ const start=text.indexOf('enum class OemProducerId'),stop=text.indexOf('// UI publishes immutable binding qualification;',start);
+ const keyboard=text.match(/^static std::atomic<std::shared_ptr<const OemVirtualKeyboardSample>> g_oemVirtualKeyboardSample;$/m);
+ assert(start>=0&&stop>start&&keyboard,'producer state and keyboard publication');
+ return text.slice(start,stop)+keyboard[0];
+}
+const producerState=producerDefinitions(main);bindings.push({symbol:'producer-state-and-contract',kind:'production-definitions',sha256:sha(producerState)});
+// This fixture does not project keyboard rear output or link the keyboard profiles.
+const compiledProducerState=producerState.replace(/^(    int currentBack\(uint64_t qualified\) const) \{[\s\S]*?^    \}/m,'$1;');
 const canonicalBits=[...main.matchAll(/^static constexpr uint64_t kOemBit[^;]+;/gm)].map(m=>m[0]).join('\n');
 bindings.push({symbol:'canonical-OEM-bits',kind:'compiled-production-definitions',file:sourcePath,sha256:sha(canonicalBits)},{symbol:'OneX-constants',kind:'compiled-production-definitions',file:sourcePath,sha256:sha(constants)});
 const declarations=definitions.map(code=>code.slice(0,code.indexOf('{')).trim()+';');
 // Default arguments belong on declarations once, never again on definitions.
-const bodies=definitions.map(code=>code.replace(/uint64_t observedMask = UINT64_MAX/g,'uint64_t observedMask'));
+const bodies=definitions.map(code=>code.replace(/uint64_t observedMask = UINT64_MAX/g,'uint64_t observedMask').replace(/\* (observationPower|previewPower) = nullptr/g,'* $1').replace(/bool (msiOnly|allSources) = false/g,'bool $1'));
 const cpp=[fs.readFileSync(environmentPath,'utf8'),
  '#include '+JSON.stringify(headerInputs[0].copy.replaceAll('\\','/')),
+ '#include '+JSON.stringify(headerInputs.find(input=>input.file.endsWith('sleep_power_state.h')).copy.replaceAll('\\','/')),
+ ...producerHeaders.map(name=>'#include '+JSON.stringify(headerInputs.find(input=>path.basename(input.file)===name).copy.replaceAll('\\','/'))),
+ 'struct XINPUT_GAMEPAD {};',
+ 'static ymcc::sleeppower::SharedPowerV1 fixtureReadPower; static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& output) noexcept { output=fixtureReadPower; return ymcc::sleeppower::powerAdmitted(output); } static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& power) noexcept { return ymcc::sleeppower::samePowerRevocation(power,fixtureReadPower); }',
  'namespace contract=ymcc::capabilities::oem::onex;',
  `static const json fixtureOracle=json::parse(R"ORACLE(${JSON.stringify(oracle.plans)})ORACLE");`,
- canonicalBits,producerState,
+ canonicalBits,compiledProducerState,
  'static bool oemProducerContextCurrent(OemProducerId source){return source!=OemProducerId::OneXX2Rear&&source!=OemProducerId::OneXX2Home;}',
+ 'static void oemVirtualCaptureLocked(OemProducerTokens&,const std::shared_ptr<const OemVirtualKeyboardSample>&,ULONGLONG) {}',
+ 'static void modelAdaptationOnexReport(const BYTE*,size_t,bool) noexcept {}',
+ ...gpdTypes,gpdSession,gpdMask,
+ 'static GpdBackSession g_gpdBack; static constexpr DWORD ERROR_INVALID_HANDLE=6; static BOOL HasOverlappedIoCompleted(const OVERLAPPED* ov) {return ov->hEvent && ov->hEvent->wait==WAIT_OBJECT_0;} ',
+ 'static void oemHidReadServiceClosing(OemHidReadSession& s,const char*) {require(!s.closing,"unexpected GPD close service");} static bool gpdBackBind(){require(false,"unexpected GPD bind");return false;}',
  enumText,submitEnum,descriptor,session,state,constants,...declarations,...bodies,
  'static uint64_t& fixtureProducerGeneration=g_oemProducerStates[static_cast<size_t>(OemProducerId::OneX)].generation;\nstatic uint64_t& fixtureProducerMask=g_oemProducerStates[static_cast<size_t>(OemProducerId::OneX)].mask;',
- fs.readFileSync(harnessPath,'utf8')].join('\n\n');
+ harness].join('\n\n');
 fs.writeFileSync(path.join(out,'fixture.cpp'),cpp);
 const vc='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
 assert(fs.existsSync(vc));
@@ -98,7 +127,7 @@ for(const [name,flags] of [['Release',['/O2','/MT','/DNDEBUG']],['Checked',['/Od
  configuration.compiledHeaders=[...new Set(dependencies.Data.Includes)].map(file=>({file,sha256:sha(fs.readFileSync(file))}));
  r=spawnSync(exe,[],{cwd:dir,encoding:'utf8',timeout:15000,windowsHide:true});fs.writeFileSync(path.join(dir,'run.json'),r.stdout||'');
  const report=JSON.parse(r.stdout);Object.assign(configuration,{exitCode:r.status,exeSha256:sha(fs.readFileSync(exe)),...report});save();
- assert.equal(r.status,0,r.stdout+r.stderr);assert.equal(report.status,'pass');assert.equal(report.cases.length,10,'Original ten cases must execute exactly once');console.log(`${name}: ${report.cases.length} cases / ${report.checks} checks PASS`);
+ assert.equal(r.status,0,r.stdout+r.stderr);assert.equal(report.status,'pass');assert.deepEqual(report.cases.map(item=>item.name),caseNames,'Every declared case must execute exactly once in order');console.log(`${name}: ${report.cases.length} cases / ${report.checks} checks PASS`);
 }
 if(options.mutations){
  // Each private mutation preserves the native function signature and must
@@ -109,6 +138,9 @@ if(options.mutations){
   return main.replace(original,changed);
  };
  const cases=[
+  ['action-borrows-raw-hold','read-retains-original-sleep-scope',main.replace('mask |= state.actionMask(source,power);','mask |= state.mask;')],
+  ['preview-borrows-raw-hold','read-retains-original-sleep-scope',main.replace('if (!previewPower || !OemProducerState::scopedPreview(source)) mask |= state.physicalMask;','if (true) mask |= state.physicalMask;')],
+  ['read-drops-original-sleep-scope','read-retains-original-sleep-scope',main.replace('onexBackParse(g_onexBack.buf.data(), bytes, g_onexBack.readActionGeneration, &g_onexBack.readObservationPower);','onexBackParse(g_onexBack.buf.data(), bytes, g_onexBack.readActionGeneration);')],
   ['missing-onex-shutdown','actual-source-ledger-generation-and-queue',main.replace('    g_onexBack.enabled = false; onexBackClose();','')],
   ['retired-read-never-reaped','dual-pending-shutdown-and-restart',main.replace('    // Keep observing the retained event after retirement; never publish a draining read.','    if (g_onexBack.readStuck) return;')],
   ['retired-write-never-reaped','dual-pending-shutdown-and-restart',main.replace('    // Retirement blocks new I/O, but a late terminal event still releases this owned slot.','    if (g_onexBack.writeStuck) return;')],
@@ -129,8 +161,9 @@ if(options.mutations){
 const current=fs.readFileSync(sourcePath,'utf8');evidence.sourceChangedDuringRun=sha(current)!==sha(main);evidence.selectedRangesStable=extract(current,'struct','OnexBackSession',sourcePath,[])===session&&extract(current,'struct','OnexCapDescriptor',sourcePath,[])===descriptor&&headerInputs.every(input=>sha(fs.readFileSync(input.original))===input.sha256)&&names.every(name=>extract(current,'function',name,sourcePath,[])===extract(main,'function',name,sourcePath,[]));assert(evidence.selectedRangesStable,'Selected source changed during run');
 assert([...evidence.toolInputs,...evidence.fixtureInputPaths,compiler,linker].every(input=>sha(fs.readFileSync(input.file))===input.sha256),'Tool/fixture input changed during run');
 const remainingDefinitionsStable=current.match(/^enum class OnexInitProfile[^\n]+$/m)?.[0]===enumText&&current.match(/^enum class OnexWriteSubmit[^\n]+$/m)?.[0]===submitEnum&&
+ gpdStructs.every((name,index)=>extract(current,'struct',name,sourcePath,[])===gpdTypes[index])&&current.match(gpdSessionPattern)?.[0]===gpdSession&&current.match(/^static constexpr BYTE kGpdBackMask = [^;]+;$/m)?.[0]===gpdMask&&
  [...current.matchAll(/^static constexpr uint64_t kOemBit[^;]+;/gm)].map(m=>m[0]).join('\n')===canonicalBits&&
  [...current.matchAll(/^static constexpr [^\n]*\bkOnex\w+[^\n]*;/gm)].map(m=>m[0]).join('\n')===constants&&
- current.slice(current.indexOf('enum class OemProducerId'),current.indexOf('// Only the new OneX sources use this context fence.'))===producerState;
+ producerDefinitions(current)===producerState;
 assert(remainingDefinitionsStable,'Compiled production definitions changed during run');
 evidence.passed=true;save();console.log('Evidence: '+out);

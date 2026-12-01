@@ -29,8 +29,11 @@ export function extractDeckyReady(main){
  if(!publicReady)return {index:at,code,publicReady};
  const projectionAt=uniqueAnchor(main,'static void projectSharedPowerLifecycle(HWND window) {','public Ready projection');
  const projection=cppBlock(main,main.indexOf('{',projectionAt),'public Ready projection').body;
- uniqueAnchor(projection,'!sgSleepRetryActive()&&!dispatch(deckyReconnectBit,"decky-ready",true,[&]{','public Decky delivery');
- uniqueAnchor(projection,'if(!deckySidebarRecheckPublicReady(power))','public Decky call');
+ const dispatches=['deckyReconnectBit','ownerDeduplicated'].map(bit=>'!sgSleepRetryActive()&&!dispatch('+bit+',"decky-ready",true,[&]{').filter(anchor=>projection.includes(anchor));
+ if(dispatches.length!==1)throw Error('Review unique native public Decky delivery anchor');
+ const dispatchAt=uniqueAnchor(projection,dispatches[0],'public Decky delivery');
+ const dispatch=cppBlock(projection,dispatchAt+dispatches[0].length-1,'public Decky delivery');
+ uniqueAnchor(dispatch.body,'if(!deckySidebarRecheckPublicReady(power))','public Decky call');
  const deliveryAt=uniqueAnchor(main,'static bool deckySidebarRecheckPublicReady(const ymcc::sleeppower::SharedPowerV1& power) {','Decky Ready delivery');
  const delivery=cppBlock(main,main.indexOf('{',deliveryAt),'Decky Ready delivery');
  const call='deckySidebarResumeAfterIntent(power,"public-ready")';
@@ -63,7 +66,7 @@ export function prepareNativeSource({main,template,repairHeader,automaticHeader,
  const commitMessage=main.split('\n').find(l=>l.startsWith('#define WM_POWER_RESUME_COMMIT '));
  const deliveryGlobal=main.split('\n').find(l=>l.startsWith('static std::atomic<unsigned long long> g_powerResumeCommitRedelivery'));
  if(!commitMessage||!deliveryGlobal)throw Error('Missing committed power delivery source');
- const deliveryBodies=[...(main.includes('static void sleepPowerArmUnknownRedelivery(')?['sleepPowerArmUnknownRedelivery']:[]),...(main.includes('static void sleepPowerRetainCommittedDelivery(')?['sleepPowerRetainCommittedDelivery']:[]),'sleepPowerPostResumeCommit','sleepPowerRedeliverCommitted'].map(name=>{const start=uniqueAnchor(main,'static void '+name+'(','power delivery '+name),block=cppBlock(main,main.indexOf('{',start),'power delivery '+name);return main.slice(start,block.end);});
+ const deliveryBodies=[...(main.includes('static bool sleepPowerArmUnknownRedelivery(')?['sleepPowerArmUnknownRedelivery']:[]),...(main.includes('static void sleepPowerRetainCommittedDelivery(')?['sleepPowerRetainCommittedDelivery']:[]),'sleepPowerPostResumeCommit','sleepPowerRedeliverCommitted'].map(name=>{const start=uniqueAnchor(main,(name==='sleepPowerArmUnknownRedelivery'?'static bool ':'static void ')+name+'(','power delivery '+name),block=cppBlock(main,main.indexOf('{',start),'power delivery '+name);return main.slice(start,block.end);});
  const delivery=deliveryGlobal+'\n'+deliveryBodies.join('\n');
  extraction.committedDelivery={sha256:crypto.createHash('sha256').update(delivery).digest('hex'),includesSenderAndTimerConsumer:true};
  const ready=extractDeckyReady(main);
@@ -165,7 +168,7 @@ export function prepareCommittedDeliverySource({main,template}){
  const timerAt=uniqueAnchor(main,'if(w==kSleepPowerRedeliveryTimer){','original redelivery timer'),timerBlock=cppBlock(main,main.indexOf('{',timerAt),'original redelivery timer'),timer=main.slice(timerAt,timerBlock.end);extraction.timer={begin:timerAt,end:timerBlock.end,sha256:crypto.createHash('sha256').update(timer).digest('hex')};
  const lines=['#define WM_POWER_RESUME_COMMIT ','#define WM_POWER_INPUT_RECOVER ','static constexpr UINT kSleepPowerForwardMessage=','static constexpr UINT kSharedPowerStateMessage=','static constexpr UINT_PTR kSleepPowerRedeliveryTimer=','static std::atomic<unsigned long long> g_powerResumeCommitRedelivery'].map(anchor=>{const matches=main.split('\n').filter(line=>line.startsWith(anchor));if(matches.length!==1)throw Error('Unique committed delivery declaration '+anchor);return matches[0];});
  const enumeration=main.match(/^enum class PowerLifecycle\s*:\s*uint8_t\s*\{[^\n]+\};$/m);if(!enumeration)throw Error('Committed delivery power enum missing');
- const parts={POWER_ENUM:enumeration[0],MESSAGES:lines.slice(0,5).join('\n'),DELIVERY:lines[5]+'\n'+['sleepPowerArmRedelivery',...(main.includes('static void sleepPowerArmUnknownRedelivery(')?['sleepPowerArmUnknownRedelivery']:[]),...(main.includes('static void sleepPowerRetainCommittedDelivery(')?['sleepPowerRetainCommittedDelivery']:[]),'sleepPowerPostResumeCommit','sleepPowerRedeliverCommitted'].map(name=>fragment(name,name==='sleepPowerArmRedelivery'?'static void sleepPowerArmRedelivery(HWND window) {':'static void '+name+'(')).join('\n'),COMMIT:commit,TIMER:timer};
+ const parts={POWER_ENUM:enumeration[0],MESSAGES:lines.slice(0,5).join('\n'),DELIVERY:lines[5]+'\n'+['sleepPowerArmRedelivery',...(main.includes('static bool sleepPowerArmUnknownRedelivery(')?['sleepPowerArmUnknownRedelivery']:[]),...(main.includes('static void sleepPowerRetainCommittedDelivery(')?['sleepPowerRetainCommittedDelivery']:[]),'sleepPowerPostResumeCommit','sleepPowerRedeliverCommitted'].map(name=>fragment(name,name==='sleepPowerArmRedelivery'?'static void sleepPowerArmRedelivery(HWND window) {':(name==='sleepPowerArmUnknownRedelivery'?'static bool ':'static void ')+name+'(')).join('\n'),COMMIT:commit,TIMER:timer};
  includeS4Redelivery(main,timer,parts,fragment,template);
  if(template.includes('@@OWNER_EVENT_REPLAY@@'))parts.OWNER_EVENT_REPLAY=fragment('ownerEventReplay','static void sleepPowerReplayWindowDelivery(');
  const broadcast=uniqueAnchor(main,'    case kSleepPowerForwardMessage:','ordered power broadcast');
@@ -215,21 +218,60 @@ export function prepareSharedPowerRevocationSource({main,template,remoteProvider
   parts.CURRENT_ACCESSORS='static bool captureSharedPowerLifecycle(SharedPowerV1& value) noexcept{return ymcc::sleeppower::capturePower(&readSharedSystemPower,value);}\nstatic bool sharedPowerLifecycleCurrent(const SharedPowerV1& value) noexcept{return ymcc::sleeppower::powerCurrent(&readSharedSystemPower,value);}\nstatic RevocationMirrors::Registration observeSharedPowerRevocation(const SharedPowerV1& value) noexcept{return g_sharedPowerRevocations.observe(&readSharedSystemPower,value);}';
  }
  parts.CLOSE_GATE=fragment('closeHardwareWriteGate','static void closeHardwareWriteGate(const char* reason) {');
- const phase=/^([ \t]*)g_powerLifecycle\.store\(PowerLifecycle::(?:Resuming|Suspending|Suspended), std::memory_order_release\);\r?$/gm,phaseRows=[...main.matchAll(phase)];
- if(phaseRows.length!==11)throw Error('Review original11 production NonReady stores');
- const functions=phaseRows.map((row,index)=>{let end=row.index+row[0].length;const tail=main.slice(end).match(/^\r?\n[ \t]*(?:g_sharedPowerRevocations\.revoke|revokeSharedPowerMirrors)\(\);/);if(tail)end+=tail[0].length;const code=bind('nonReady'+index,row.index,end);return 'static void phaseHook'+index+'(){\n'+code+'\n}';});
- parts.PHASE_HOOKS=functions.join('\n')+'\nstatic const std::vector<void(*)()> phaseHookFunctions{'+phaseRows.map((_,index)=>'&phaseHook'+index).join(',')+'};';
+ const phase=/^[ \t]*g_powerLifecycle\.store\(PowerLifecycle::(Resuming|Suspending|Suspended), std::memory_order_release\);\r?$/gm;
+ const phaseRows=[...main.matchAll(phase)],boundPhaseRows=[];
+ const owners=[
+  [/^static void sgFinishSleepRetryFailure\(const char\* reason(?:,\r?\n[ \t]*const SgSleepRetryFailureScope\* failureScope)?\) \{/gm,[[0,'Resuming']]],
+  ['static void sgDispatchSameModeRetry() {',[[1,'Suspending']]],
+  ['ipc_on("power.fanManualWake", [](const json& a) -> json {',[[2,'Resuming']]],
+  ['static void handlePowerResumeNotification(SgWork work, const char* reason',[[3,'Resuming']]],
+  ['static void sgBeginModernStandbyIntent(',[[4,'Suspending']]],
+  [/^static void sgHandleModernStandbyWake\(bool userWake(?:,ULONGLONG wakeAt=0)?\) \{/gm,[[5,'Resuming']]],
+  ['case WM_POWERBROADCAST: {',[[6,'Suspending'],[7,'Suspended'],[8,'Suspended'],[9,'Suspending'],[10,'Suspended']]]
+ ];
+ for(const [anchor,sites] of owners){
+  const definitions=anchor instanceof RegExp?[...main.matchAll(anchor)]:null;
+  if(definitions&&definitions.length!==1)throw Error('Review unique production NonReady owner '+anchor);
+  const begin=definitions?definitions[0].index:uniqueAnchor(main,anchor,'NonReady owner '+anchor);
+  const end=cppBlock(main,main.indexOf('{',begin),anchor).end;
+  const rows=phaseRows.filter(row=>row.index>begin&&row.index<end);
+  if(sites[0][0]===2){
+   const body=main.slice(begin,end);
+   if(body.includes('"awaiting_wake_evidence"')){
+    // Current Fan waits on public proof instead of creating a transition.
+    if(rows.length||!body.includes('fanHostScheduleFanResume(')||
+       /\bg_powerLifecycle\s*\.(?:store|exchange|compare_exchange_\w+)\s*\(|\b(?:commitPowerResume|openHardwareWriteGate)\s*\(/.test(body))
+     throw Error('Review retired Fan NonReady site');
+    bind('retiredNonReady2FanManualWake',begin,end);
+    continue;
+   }
+   if(!body.includes('g_resumeReadyGeneration.store(sharedCurrent,')||!body.includes('commitPowerResume(sharedCurrent, "fan.manual-control"'))
+    throw Error('Review historical Fan NonReady site');
+  }
+  if(rows.length!==sites.length||rows.some((row,i)=>row[1]!==sites[i][1]))throw Error('Review production NonReady sites in '+anchor);
+  for(let i=0;i<rows.length;++i)boundPhaseRows.push({row:rows[i],id:sites[i][0]});
+ }
+ if(boundPhaseRows.length!==phaseRows.length||new Set(boundPhaseRows.map(({row})=>row.index)).size!==phaseRows.length)
+  throw Error('Review unmatched production NonReady store');
+ const functions=boundPhaseRows.map(({row,id})=>{let end=row.index+row[0].length;const tail=main.slice(end).match(/^\r?\n[ \t]*(?:g_sharedPowerRevocations\.revoke|revokeSharedPowerMirrors)\(\);/);if(tail)end+=tail[0].length;const code=bind('nonReady'+id,row.index,end);return 'static void phaseHook'+id+'(){\n'+code+'\n}';});
+ parts.PHASE_HOOKS=functions.join('\n')+'\nstatic const std::vector<std::pair<unsigned,void(*)()>> phaseHookFunctions{'+boundPhaseRows.map(({id})=>'{'+id+',&phaseHook'+id+'}').join(',')+'};';
  const normalAt=uniqueAnchor(main,'if (!g_exitRequested.compare_exchange_strong(expected, true)) return;','normal exit CAS');
  let normalEnd=normalAt+'if (!g_exitRequested.compare_exchange_strong(expected, true)) return;'.length;const normalTail=main.slice(normalEnd).match(/^\r?\n[ \t]*(?:g_sharedPowerRevocations\.close|closeSharedPowerMirrors)\(\);/);if(normalTail)normalEnd+=normalTail[0].length;
  const fallbackAt=uniqueAnchor(main,'if(g_exitRequested.compare_exchange_strong(expected,true)){','fallback exit CAS');
  let fallbackEnd=fallbackAt+'if(g_exitRequested.compare_exchange_strong(expected,true)){'.length;const fallbackTail=main.slice(fallbackEnd).match(/^\r?\n[ \t]*(?:g_sharedPowerRevocations\.close|closeSharedPowerMirrors)\(\);/);if(fallbackTail)fallbackEnd+=fallbackTail[0].length;
  parts.EXIT_HOOKS='static void actualNormalExitFence(){bool expected=false;'+bind('normalExitFence',normalAt,normalEnd)+'\n}\nstatic void actualFallbackExitFence(){bool expected=false;'+bind('fallbackExitFence',fallbackAt,fallbackEnd)+'\n}}';
- parts.REMOTE_PROVIDER_INCLUDE=remoteProvider?'#include "sleep_power_remote_provider.h"\n'+fragment('nativeRemoteProvider','[[maybe_unused]] static ymcc::sleeppower::remote::NativeProvider& sharedNativeRemotePowerProvider() noexcept')+'\n#include "shared-power-remote-provider.h"':'';
+ parts.REMOTE_PROVIDER_INCLUDE='';
+ if(remoteProvider){
+  const provider=fragment('nativeRemoteProvider','[[maybe_unused]] static ymcc::sleeppower::remote::NativeProvider& sharedNativeRemotePowerProvider() noexcept');
+  const runtime=provider.includes('sharedNativeRemotePowerRuntime()')?
+   fragment('nativeRemoteRuntime','static ymcc::sleeppower::remote::NativeRemoteRuntime& sharedNativeRemotePowerRuntime() noexcept')+'\n':'';
+  parts.REMOTE_PROVIDER_INCLUDE='#include "sleep_power_remote_provider.h"\n'+runtime+provider+'\n#include "shared-power-remote-provider.h"';
+ }
  parts.REMOTE_PROVIDER_CASES=remoteProvider?' run("remote-provider-scope-lifecycle",[]{remoteProviderLifecycle();});\n run("remote-provider-request-settlement-control",[]{remoteProviderRequestControl();});\n run("remote-provider-native-accessor",[]{remoteProviderNativeAccessor();});':'';
  let code=template;for(const[name,value]of Object.entries(parts)){const marker='@@'+name+'@@';uniqueAnchor(code,marker,'power revocation fixture '+name);code=code.replace(marker,()=>value);}if(/@@[A-Z_]+@@/.test(code))throw Error('Unknown shared power revocation slot');
  const caseRows=[...code.matchAll(/\brun\("([^"\r\n]+)",/g)].map(row=>({name:row[1],at:row.index}));
- const loopAt=uniqueAnchor(code,'for(unsigned index=0;index<phaseHookFunctions.size();++index)run("nonready-site-"','original phase cases');
- caseRows.push(...phaseRows.map((_,index)=>({name:'nonready-site-'+index,at:loopAt+index/phaseRows.length})));caseRows.sort((a,b)=>a.at-b.at);
+ const loopAt=uniqueAnchor(code,'for(const auto& [id,hook]:phaseHookFunctions)run("nonready-site-"','original phase cases');
+ caseRows.push(...boundPhaseRows.map(({id},index)=>({name:'nonready-site-'+id,at:loopAt+index/boundPhaseRows.length})));caseRows.sort((a,b)=>a.at-b.at);
  const caseNames=caseRows.map(row=>row.name);if(new Set(caseNames).size!==caseNames.length)throw Error('Duplicate shared power revocation case');
  return{code,extraction,caseNames};
 }
@@ -285,10 +327,30 @@ export function prepareSharedPowerProjectionSource({main,template,msiHeader,reco
  const physicalArgs=main.includes(physicalPublish+', bool refreshAdmission) noexcept {')?', bool refreshAdmission':'';
  const fanResume=[...(fanReceipt?[fn('fanReadyDelivery','enum class FanReadyDelivery {')+';']:[]),fn('fanScheduleResult','struct FanResumeScheduleResult {')+';',fn('currentFanPowerGeneration','static unsigned long long currentFanPowerGeneration() {'),fn('fanHostPhysicalWakeCurrent','static bool fanHostPhysicalWakeCurrent() {'),fn('fanHostPowerMayWrite','static bool fanHostPowerMayWrite() {'),fn('fanHostPowerMayResume','static bool fanHostPowerMayResume() {'),fn('fanHttpPowerAdmission','struct FanHttpPowerAdmission {')+';', 'static FanResumeScheduleResult fanHostScheduleFanResume(unsigned long long,bool=false,unsigned long long=0);',fn('fanPowerStamp','static ymcc::fan_resume::PowerStamp fanResumeRequestPowerStamp('),fn('fanScheduleResume','static FanResumeScheduleResult fanHostScheduleFanResume(unsigned long long generation, bool explicitManual, unsigned long long continuingManual) {'),line(physicalPublish+(physicalArgs?physicalArgs+' = false':'')+') noexcept;'),fn('fanPhysicalPublish',physicalPublish+physicalArgs+') noexcept {'),'[[maybe_unused]] '+fn('fanSharedResume',`static ${fanReturn} fanHostScheduleEmergencyResume(unsigned long long sharedGeneration) {`)].join('\n');
  const cssConfig=main.split('\n').filter(row=>row.trim()==='cssGuard.powerReader = &readSharedSystemPower;');if(cssConfig.length>1)throw Error('Duplicate CSS public Reader binding');
- const parts={CSS_GUARD_CONFIG:cssConfig.join('\n'),CSS_MANUAL_GUARD_CONFIG:cssConfig.join('\n'),RECOVERY_PENDING:recoveryExtract(recoveryRuntime,'recoveryPending','struct Pending {')+';',FAN_RESUME:fanResume,POWER_ENUM:enumeration[0],PHASE_NAME:fn('powerLifecycleName','static const char* powerLifecycleName('),MESSAGES:['#define WM_POWER_RESUME_COMMIT ','#define WM_POWER_INPUT_RECOVER ','static constexpr UINT kSleepPowerForwardMessage=','static constexpr UINT kSharedPowerStateMessage=','static constexpr UINT_PTR kSleepPowerRedeliveryTimer='].map(line).join('\n'),READER:[fn('hardwareWriteAllowed','static bool hardwareWriteAllowed() {'),fn('currentPowerGeneration','static unsigned long long currentPowerGeneration() {'),fn('readSharedSystemPower','static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* output,')].join('\n'),ACCESSORS:[fn('captureAccessor','[[maybe_unused]] static bool captureSharedPowerLifecycle('),fn('currentAccessor','[[maybe_unused]] static bool sharedPowerLifecycleCurrent(')].join('\n'),SNAPSHOT:fn('snapshot','static json sharedPowerLifecycleSnapshot() {').replace('static json sharedPowerLifecycleSnapshot()','static json productionSharedPowerLifecycleSnapshot()'),MSI_SHARED_READY:fragment(msiHeader,'msiSharedReady','static bool msiNativeForegroundSharedPowerReady(').replace('static bool msiNativeForegroundSharedPowerReady(','static bool productionMsiNativeForegroundSharedPowerReady('),DELIVERY:[line('static std::atomic<unsigned long long> g_powerResumeCommitRedelivery'),fn('arm','static void sleepPowerArmRedelivery(HWND window) {'),...(main.includes('static void sleepPowerArmUnknownRedelivery(')?[fn('armUnknownDelivery','static void sleepPowerArmUnknownRedelivery(')]:[]),...(main.includes('static void sleepPowerRetainCommittedDelivery(')?[fn('retainDelivery','static void sleepPowerRetainCommittedDelivery(')]:[]),fn('postCommit','static void sleepPowerPostResumeCommit('),fn('redeliver','static void sleepPowerRedeliverCommitted(')].join('\n'),CSS_RESUME:fn('cssLegacyReady','static bool steamAppearanceResumeCommitted(')+'\n'+(main.includes('static void steamAppearancePublicReady(')?fn('cssPublicReady','static void steamAppearancePublicReady(unsigned long long generation) noexcept {'):''),READY_RECEIPT:readyReceipt,READY_COMMIT:fn('gateCommit','static bool commitPowerResumeGate(const PowerResumeReadyReceipt& receipt, uint64_t notification,')+'\n'+fn('readyCommit','static bool commitPowerResume(unsigned long long generation, const char* source, uint64_t ticket) {'),RECOVERY_CONSUMER:recoveryConsumerCode,RECOVERY_STARTUP_SELECTOR:recoverySelector,RECOVERY_FINAL_ADMISSION:recoveryFinalAdmission,CLASSIFICATION:classification,FAILURE_LOG:main.includes('static void sharedPowerProjectionConsumerFailed(')?fn('failureLog','static void sharedPowerProjectionConsumerFailed('):'',PUBLISHER:fn('publisher','static void publishSharedPowerLifecycle(const char* reason) {'),PROJECTION:projection,TIMER:timer};
+ const parts={CSS_GUARD_CONFIG:cssConfig.join('\n'),CSS_MANUAL_GUARD_CONFIG:cssConfig.join('\n'),RECOVERY_PENDING:recoveryExtract(recoveryRuntime,'recoveryPending','struct Pending {')+';',FAN_RESUME:fanResume,POWER_ENUM:enumeration[0],PHASE_NAME:fn('powerLifecycleName','static const char* powerLifecycleName('),MESSAGES:['#define WM_POWER_RESUME_COMMIT ','#define WM_POWER_INPUT_RECOVER ','static constexpr UINT kSleepPowerForwardMessage=','static constexpr UINT kSharedPowerStateMessage=','static constexpr UINT_PTR kSleepPowerRedeliveryTimer='].map(line).join('\n'),READER:[fn('hardwareWriteAllowed','static bool hardwareWriteAllowed() {'),fn('currentPowerGeneration','static unsigned long long currentPowerGeneration() {'),fn('readSharedSystemPower','static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* output,')].join('\n'),ACCESSORS:[fn('captureAccessor','[[maybe_unused]] static bool captureSharedPowerLifecycle('),fn('currentAccessor','[[maybe_unused]] static bool sharedPowerLifecycleCurrent(')].join('\n'),SNAPSHOT:fn('snapshot','static json sharedPowerLifecycleSnapshot() {').replace('static json sharedPowerLifecycleSnapshot()','static json productionSharedPowerLifecycleSnapshot()'),MSI_SHARED_READY:fragment(msiHeader,'msiSharedReady','static bool msiNativeForegroundSharedPowerReady(').replace('static bool msiNativeForegroundSharedPowerReady(','static bool productionMsiNativeForegroundSharedPowerReady('),DELIVERY:[line('static std::atomic<unsigned long long> g_powerResumeCommitRedelivery'),fn('arm','static void sleepPowerArmRedelivery(HWND window) {'),...(main.includes('static bool sleepPowerArmUnknownRedelivery(')?[fn('armUnknownDelivery','static bool sleepPowerArmUnknownRedelivery(')]:[]),...(main.includes('static void sleepPowerRetainCommittedDelivery(')?[fn('retainDelivery','static void sleepPowerRetainCommittedDelivery(')]:[]),fn('postCommit','static void sleepPowerPostResumeCommit('),fn('redeliver','static void sleepPowerRedeliverCommitted(')].join('\n'),CSS_RESUME:fn('cssLegacyReady','static bool steamAppearanceResumeCommitted(')+'\n'+(main.includes('static bool steamAppearancePublicReady(')?fn('cssPublicReady','static bool steamAppearancePublicReady(unsigned long long generation, const ymcc::sleeppower::SharedPowerV1* captured) noexcept {'):''),READY_RECEIPT:readyReceipt,READY_COMMIT:fn('gateCommit','static bool commitPowerResumeGate(const PowerResumeReadyReceipt& receipt, uint64_t notification,')+'\n'+fn('readyCommit','static bool commitPowerResume(unsigned long long generation, const char* source, uint64_t ticket) {'),RECOVERY_CONSUMER:recoveryConsumerCode,RECOVERY_STARTUP_SELECTOR:recoverySelector,RECOVERY_FINAL_ADMISSION:recoveryFinalAdmission,CLASSIFICATION:classification,FAILURE_LOG:main.includes('static void sharedPowerProjectionConsumerFailed(')?fn('failureLog','static void sharedPowerProjectionConsumerFailed('):'',PUBLISHER:fn('publisher','static void publishSharedPowerLifecycle(const char* reason) {'),PROJECTION:projection,TIMER:timer};
  if(main.includes('static bool ipc_emit_shared_power_fact('))
   parts.PROJECTION=fn('sharedPowerIpc','static bool ipc_emit_shared_power_fact(')+'\n'+parts.PROJECTION;
  includeS4Redelivery(main,timer,parts,fn,template);
+ if(template.includes('@@CANCELLATION_READY_READBACK@@'))parts.CANCELLATION_READY_READBACK=[
+  fn('originalSleepEntryWatermark','static void sgPublishSleepEventTime('),
+  fn('renewCancellationReady','static bool sgRenewCancellationReady('),
+ ].join('\n');
+ if(template.includes('@@STARTUP_RESUME_OFFER@@')){
+  parts.STARTUP_RESUME_OFFER=fn('startupResumeOffer',main.includes('static bool sgOfferStartupResume(')?'static bool sgOfferStartupResume(':'static void sgOfferStartupResume(');
+ }
+ if(template.includes('@@RESUME_PROBE_TIMER@@')){
+  parts.MESSAGES+='\n'+line('static constexpr UINT_PTR POWER_RESUME_NUDGE_TIMER_ID');
+  parts.RESUME_PROBE_TIMER=fn('resumeProbeTimer','if (w == POWER_RESUME_NUDGE_TIMER_ID) {');
+ }
+ if(template.includes('@@RESUME_PROBE@@')){
+  const declarations=['static constexpr UINT POWER_RESUME_PROBE_RETRY_MS','static constexpr UINT POWER_RESUME_PROBE_REPLY_MS','static unsigned long long g_resumeProbeGeneration','static uint64_t           g_resumeProbeTicket','static unsigned int g_resumeProbeAttempts','static bool g_resumeProbeInFlight','static bool g_resumeProbeForcedReset','static ULONGLONG g_resumeProbeDueTick','static std::pair<uint64_t,uint64_t> g_resumeProbeDocument'];
+  const begin=uniqueAnchor(main,'static void probePowerResumeStability(unsigned long long generation);','WebView probe declaration');
+  const end=uniqueAnchor(main,'static void armPowerResumeWatchdog(unsigned long long generation, UINT delayMs) {','end of WebView probe functions');
+  const code=main.slice(begin,end);
+  if(begin>=end||!code.includes('static void schedulePowerResumeProbe(')||!code.includes('g_view->ExecuteScript('))throw Error('WebView probe functions not bound');
+  extraction.resumeProbe={begin,end,source:'native/main.cpp',sha256:crypto.createHash('sha256').update(code).digest('hex')};
+  parts.RESUME_PROBE=[...declarations.filter(anchor=>main.includes(anchor)).map(line),code].join('\n');
+ }
  if(template.includes('@@RETRY_STOP@@'))parts.RETRY_STOP=fn('retryStop','static void sgStopSleepRetry(bool preserveEntryObservation) {');
  if(parts.SNAPSHOT.includes('g_gamepadUiWakeGeneration')){
   const anchor='static std::atomic<uint64_t> g_gamepadUiWakeGeneration';
@@ -308,7 +370,9 @@ export function prepareSharedPowerProjectionSource({main,template,msiHeader,reco
    const code=main.slice(begin,end);
    extraction.fanWakeDelivery={begin,end,sha256:crypto.createHash('sha256').update(code).digest('hex'),source:'native/main.cpp'};
    parts.FAN_RESUME='static void publishSharedFanWake(unsigned long long generation) noexcept;\n'+parts.FAN_RESUME;
-   parts.FAN_WAKE_DELIVERY=code;
+   const factDeclaration=code.includes('ipc_emit_shared_power_fact(')?
+    'static bool ipc_emit_shared_power_fact(const json&,bool,bool&,std::vector<int>&,std::optional<std::uint64_t>);\n':'';
+   parts.FAN_WAKE_DELIVERY=factDeclaration+fn('fanLegacyIpcBroadcast','static void ipc_broadcast_json_event(const json& message) {')+'\n'+code;
   }
  }
  const startupWake=projection.includes('startupClaimCurrent(')||parts.SNAPSHOT.includes('fanStartupWakeGeneration');
@@ -320,6 +384,8 @@ export function prepareSharedPowerProjectionSource({main,template,msiHeader,reco
   const helpers=[fn('fanStartupWakeCurrent','static bool fanStartupWakeCurrent('),fn('fanPublishedWakeGeneration','static unsigned long long fanPublishedWakeGeneration('),fn('fanClaimStartupWake','static json fanClaimStartupWake(')];
   if(main.includes('static ymcc::fan_wake::Observation::OffRequest fanStartupOffRequest('))helpers.unshift(
    fn('fanStartupOffRequest','static ymcc::fan_wake::Observation::OffRequest fanStartupOffRequest('));
+  if(parts.SNAPSHOT.includes('sharedPowerFanRecoveryRevoked('))helpers.push(
+   fn('sharedPowerFanRecoveryRevoked','static bool sharedPowerFanRecoveryRevoked(const ymcc::sleeppower::SharedPowerV1& latest, const json& state) {'));
   parts.SNAPSHOT=['#define YMCC_FIXTURE_FAN_STARTUP_WAKE 1',...helpers,parts.SNAPSHOT].join('\n');
  }
  if(template.includes('@@FAN_KERNEL_LEAF@@'))parts.FAN_KERNEL_LEAF=startupWake?[
@@ -340,7 +406,9 @@ export function prepareSharedPowerProjectionSource({main,template,msiHeader,reco
     parts.SNAPSHOT=line('static std::atomic<uint64_t> g_gameWakeRecoveryRevision{')+'\n'+parts.SNAPSHOT;
     parts.PUBLISHER=fn('queueSharedPowerPublication','static void queueSharedPowerPublication(HWND window) {')+'\n'+parts.PUBLISHER+'\n'+
       line('static std::atomic<HWND> g_wakeGameRecoveryStatusWindow{')+'\n'+
-      fn('postWakeGameRecoveryStatus','static void postWakeGameRecoveryStatus() noexcept {');
+      fn('postWakeGameRecoveryStatus','static void postWakeGameRecoveryStatus() noexcept {')+'\n'+
+      (main.includes('static void nativeAyaLightingRequestProjection() noexcept {')?
+        fn('nativeAyaLightingRequestProjection','static void nativeAyaLightingRequestProjection() noexcept {'):'');
    }
    parts.PUBLISHER=['static std::mutex g_sharedPowerProjectionPostMutex;','static bool g_sharedPowerProjectionPosted=','static constexpr WPARAM kSharedPowerProjectionPostReceipt='].map(line).join('\n')+'\n'+queue+parts.PUBLISHER+'\n'+fn('consumeProjectionPost','static void sleepPowerProjectionPostConsumed(WPARAM receipt) {');
   }
@@ -354,14 +422,27 @@ export function prepareSharedPowerProjectionSource({main,template,msiHeader,reco
  parts.FOCUS_RETURN_TIMER=fn('focusSessionPowerAllowsAction','static bool focusSessionPowerAllowsAction(')+'\nstatic LRESULT productionFocusReturnTimer(WPARAM w){\n'+focusReturnTimer+'\nreturn 0;\n}';
  if(template.includes('@@POWER_SOURCE_RECOVERY@@')){
   const anchor='static bool beginPowerSourceRecoveryForReady(HWND h,const ymcc::sleeppower::SharedPowerV1& power,bool sourceEdge) {';
+  const powerSourceFlags=[...main.matchAll(/^static bool g_powerSourceRecoveryRunning=[^;]+;/gm)];
+  if(powerSourceFlags.length!==1)throw Error('Unique Native source recovery flags');
   parts.POWER_SOURCE_RECOVERY=[line('#define TIMER_ID_POWER_SOURCE_RECOVERY '),line('static ymcc::powerSource::Heartbeat g_powerSourceHeartbeat;'),
-   line('static bool g_powerSourceRecoveryRunning='),line('static std::uint64_t g_powerSourceRecoverySerial='),line('static int g_lastPowerEventAc='),
+   powerSourceFlags[0][0],line('static std::uint64_t g_powerSourceRecoverySerial='),line('static int g_lastPowerEventAc='),
    ...(main.includes('static void stopPowerSourceRecovery(HWND h) {')?[fn('powerSourceStop','static void stopPowerSourceRecovery(HWND h) {')]:[]),
    ...(main.includes(anchor)?[fn('powerSourcePublicReady',anchor).replace('bool sourceEdge) {','bool sourceEdge=false) {')]:[]),
    ...(main.includes('static bool projectPowerSourceRecovery(HWND h,const ymcc::sleeppower::SharedPowerV1& power) {')?
     [fn('powerSourcePublicProjection','static bool projectPowerSourceRecovery(HWND h,const ymcc::sleeppower::SharedPowerV1& power) {')]:[]),
    fn('powerSourceBegin','static void beginPowerSourceRecovery(HWND h,bool sourceEdge) {'),
    fn('powerSourceHeartbeat','static void reconcileAcDcSourceHeartbeat(HWND h) {')].join('\n');
+ }
+ if(template.includes('@@POWER_SOURCE_SCOPED_WIRE@@')){
+  parts.POWER_SOURCE_SCOPED_WIRE=[line('#define TIMER_ID_ACDC '),line('#define ACDC_DEBOUNCE_MS '),line('#define ACDC_BURST_MS '),line('#define ACDC_BURST_LIMIT '),
+   fn('powerSourceScopedWire','static void emitScopedPowerSource('),fn('powerSourceAccept','static bool acceptAcDcSource('),
+   fn('powerSourceReceipt','static void publishPowerSourceReceipt(HWND h, const char* source) {').replace('static void publishPowerSourceReceipt(', 'static void productionPublishPowerSourceReceipt(')].join('\n');
+ }
+ if(template.includes('@@POWER_SOURCE_SNAPSHOT@@')){
+  const anchor='ipc_on("power.sourceSnapshot", [](const json& args) -> json {';
+  const at=uniqueAnchor(main,anchor,'power source snapshot IPC'),open=at+anchor.length-1;
+  parts.POWER_SOURCE_SNAPSHOT='static json productionPowerSourceSnapshot(const json& args) '+
+   main.slice(open,cppBlock(main,open,'power source snapshot IPC').end);
  }
  if(parts.MSI_SHARED_READY.includes('msiNativeForegroundContinueDeferredReady(power)')){
   parts.MSI_SHARED_READY_PORTS=fn('msiReadyWork','struct MsiNativeForegroundReadyWork {')+';\n'+

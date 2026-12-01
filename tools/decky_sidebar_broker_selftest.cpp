@@ -424,7 +424,12 @@ int main(int argc,char** argv){
             broker.reply(connection,{{"type","snapshot"},{"runId",runId},{"snapshot",snapshot}});
         }else{++mutations;broker.reply(connection,{{"type","reply"},{"runId",runId},{"id",message.value("id",std::string{})},{"ok",false},{"error","READ_ONLY_IMPLEMENTATION"}});}
     },[&](const std::string& connection,const std::string& runId,bool connected) {
-        if(relayMode)emit({{"type","peer"},{"connection",connection},{"runId",runId},{"connected",connected},{"revision",broker.status()["revision"]}});
+        if(relayMode){
+            const auto state=broker.status();
+            Json event={{"type","peer"},{"connection",connection},{"runId",runId},{"connected",connected},{"revision",state["revision"]}};
+            if(!connected&&state.contains("peerClose"))event["peerClose"]=state["peerClose"];
+            emit(event);
+        }
     }};
     if(!broker.start(relayConfig))return 3;
     const auto firstBootstrap=broker.bootstrap();emit(firstBootstrap);

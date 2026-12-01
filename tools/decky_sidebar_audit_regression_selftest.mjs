@@ -2,7 +2,9 @@
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';
 import {root,task} from './fixtures/decky_task_paths.mjs';import {load} from './fixtures/decky_game_memory_store.mjs';
 const power=load(fs.readFileSync(path.join(root,'decky-plugin/src/powerChoiceDebounce.ts'),'utf8'));
-const monitor=load(fs.readFileSync(path.join(root,'src/bridge/deckyMonitorActions.ts'),'utf8'));
+const monitorSource=fs.readFileSync(path.join(root,'src/bridge/deckyMonitorActions.ts'),'utf8');
+const monitor=load(monitorSource);
+const monitorAction=deps=>monitor.createMonitorMirrorActions({scope:()=> 'ready',observePower:()=>()=>{},observePreferences:()=>()=>{},...deps});
 const steam=load(fs.readFileSync(path.join(root,'decky-plugin/src/steamRunningContext.ts'),'utf8'));
 const relayModule=load(fs.readFileSync(path.join(root,'src/bridge/deckyMirrorRelay.ts'),'utf8'),{'../../decky-plugin/src/steamRunningContext':steam});
 const display=load(fs.readFileSync(path.join(root,'src/bridge/deckyFanDisplay.ts'),'utf8'));
@@ -19,21 +21,43 @@ await check('unrelated revision during power debounce keeps the original deadlin
 });
 await check('monitor switch never overwrites appearance saved during its power admission wait',async()=>{
  let current={enabled:true,output:'ymcc',ymcc:{opacity:.86,scale:1}},calls=0,applies=0,savedArgument;const gate=deferred();
- const action=monitor.createMonitorMirrorActions({allowed:()=>true,power:async()=>{if(++calls===2)await gate.promise;return {generation:1,phase:'ready',hardwareWritesAllowed:true};},read:async()=>structuredClone(current),save:async value=>{savedArgument=value;current=typeof value==='boolean'?{...current,enabled:value}:structuredClone(value);return structuredClone(current);},apply:async prefs=>{applies++;assert.equal(prefs.ymcc.opacity,.31);return {ok:true,applied:'off',phase:'done',reason:'inert ACK'};}});
+ const action=monitorAction({allowed:()=>true,power:async()=>{if(++calls===2)await gate.promise;return {generation:1,phase:'ready',hardwareWritesAllowed:true};},read:async()=>structuredClone(current),save:async value=>{savedArgument=value;current=typeof value==='boolean'?{...current,enabled:value}:structuredClone(value);return structuredClone(current);},apply:async prefs=>{applies++;assert.equal(prefs.ymcc.opacity,.31);return {ok:true,applied:'off',phase:'done',reason:'inert ACK'};}});
  const request=action.execute({enabled:false},{generation:1,revision:1,controlAdmission:{monitor:JSON.stringify(current)},checkpoint(){}});await flush();current.ymcc.opacity=.31;gate.resolve();const result=await request;
  assert.equal(current.ymcc.opacity,.31);assert.equal(savedArgument,false);assert.equal(result.applied,true);assert.equal(applies,1);
 });
 await check('closing QAM after monitor commit does not strand accepted display intent',async()=>{
  let current={enabled:true,output:'ymcc',ymcc:{opacity:.86}},live=true,applies=0;
- const action=monitor.createMonitorMirrorActions({allowed:()=>true,power:async()=>({generation:1,phase:'ready',hardwareWritesAllowed:true}),read:async()=>structuredClone(current),save:async value=>{current=typeof value==='boolean'?{...current,enabled:value}:structuredClone(value);live=false;return structuredClone(current);},apply:async()=>{applies++;return {ok:true,applied:'off',phase:'done',reason:'inert ACK'};}});
+ const action=monitorAction({allowed:()=>true,power:async()=>({generation:1,phase:'ready',hardwareWritesAllowed:true}),read:async()=>structuredClone(current),save:async value=>{current=typeof value==='boolean'?{...current,enabled:value}:structuredClone(value);live=false;return structuredClone(current);},apply:async()=>{applies++;return {ok:true,applied:'off',phase:'done',reason:'inert ACK'};}});
  const result=await action.execute({enabled:false},{generation:1,revision:1,controlAdmission:{monitor:JSON.stringify(current)},checkpoint(){if(!live)throw Error('QAM disconnected');}});
  assert.equal(result.saved,true);assert.equal(result.applied,true);assert.equal(applies,1);
 });
 await check('monitor display exception acknowledges saved intent as pending',async()=>{
  let current={enabled:true,output:'ymcc',ymcc:{opacity:.86}};
- const action=monitor.createMonitorMirrorActions({allowed:()=>true,power:async()=>({generation:1,phase:'ready',hardwareWritesAllowed:true}),read:async()=>structuredClone(current),save:async value=>{current=typeof value==='boolean'?{...current,enabled:value}:structuredClone(value);return structuredClone(current);},apply:async()=>{throw Error('Inert display unavailable');}});
+ const action=monitorAction({allowed:()=>true,power:async()=>({generation:1,phase:'ready',hardwareWritesAllowed:true}),read:async()=>structuredClone(current),save:async value=>{current=typeof value==='boolean'?{...current,enabled:value}:structuredClone(value);return structuredClone(current);},apply:async()=>{throw Error('Inert display unavailable');}});
  const result=await action.execute({enabled:false},{generation:1,revision:1,controlAdmission:{monitor:JSON.stringify(current)},checkpoint(){}});
  assert.equal(result.saved,true);assert.equal(result.applied,false);assert.equal(result.pending,true);assert.match(result.notice,/Inert display unavailable/);
+});
+for(const stopEarly of [false,true])await check(`saved monitor intent can replace a held read on a new admission${stopEarly?' and stop before applying':''}`,async()=>{
+ let current={enabled:false,output:'ymcc'},scope='first',reads=0,applies=0,saves=0;
+ const powerListeners=new Set(),preferenceListeners=new Set(),held=deferred(),fresh=deferred();
+ const observe=set=>listener=>{set.add(listener);listener({});return()=>set.delete(listener);};
+ const action=monitorAction({allowed:()=>true,power:async()=>({generation:1,phase:'ready',hardwareWritesAllowed:true}),
+  scope:()=>scope,observePower:observe(powerListeners),observePreferences:listener=>{preferenceListeners.add(listener);return()=>preferenceListeners.delete(listener);},
+  read:async()=>{++reads;if(reads===3)return held.promise;if(reads===4)return fresh.promise;return {...current};},
+  save:async enabled=>{saves++;current={...current,enabled};scope='second';},
+  apply:async(_prefs,owns)=>{assert(owns());applies++;return {ok:true};}});
+ try{
+  const receipt=await action.execute({enabled:true},{generation:1,controlAdmission:{monitor:JSON.stringify(current)},checkpoint(){}});
+  assert(receipt.saved&&receipt.pending);assert.equal(reads,3);
+  scope='third';for(const listener of powerListeners)listener({});await flush();
+  assert.equal(reads,4,'new admission must start its own read before the prior reply');
+  if(stopEarly)action.stop();
+  fresh.resolve({...current});await flush();
+  assert.equal(applies,stopEarly?0:1);
+  held.resolve({...current});await flush();
+  assert.equal(applies,stopEarly?0:1);assert.equal(saves,1);
+  assert.equal(powerListeners.size+preferenceListeners.size,0);
+ }finally{action.stop();held.resolve({...current});fresh.resolve({...current});}
 });
 await check('concurrent snapshot demand shares one source read and one delivery rather than duplicate frames',async()=>{
  const gate=deferred(),runId='a'.repeat(32),peer={connection:'1',runId};let reads=0;const replies=[];

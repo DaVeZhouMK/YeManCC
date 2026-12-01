@@ -615,18 +615,22 @@ inline Json resourceRevalidation(const std::filesystem::path& output,const std::
 // not revoke resource work, while actual OFF/session/Ready boundaries still do.
 inline Json preparationAdmissionHints(const std::filesystem::path& output,const Context& context){
     const auto initialHandles=handles();Json rows=Json::array();bool passed=true;
-    for(const std::string boundary:{"hint-only","off","session","ready"}){
-        std::atomic<unsigned> reads{0},canceled{0},completed{0};std::atomic<bool> entered{false},release{false};
+    for(const std::string boundary:{"hint-only","off","session","ready","account-gap","account-gap-deadline","account-switch","pid-reuse","unproven-process"}){
+        const bool keep=boundary=="account-gap"||boundary=="account-gap-deadline";
+        const bool typed=keep||boundary=="account-switch"||boundary=="pid-reuse"||boundary=="unproven-process";
+        std::atomic<unsigned> reads{0},canceled{0},completed{0},admittedAfterPreparation{0};std::atomic<bool> entered{false},release{false};
         const auto prepare=[&](const std::function<bool()>& current){
             if(++reads==1)return std::string{};
             entered=true;const auto until=GetTickCount64()+1500;
             while(!release&&current()&&GetTickCount64()<until)Sleep(1);
             if(!current()){++canceled;return std::string("preparation-cancelled");}
             if(!release)return std::string("resource-worker-deadline");
-            ++completed;return std::string{};
+            ++completed;return boundary=="account-gap-deadline"?std::string("resource-worker-deadline"):std::string{};
         };
-        Harness h(output/boundary,context,false,[]{return ymcc::deckysidebar::LaunchAdmission{false,"steam-ui-state-pending",true};},{},{},{},{},{},{},prepare);
+        Harness h(output/boundary,context,false,[&]{if(completed)++admittedAfterPreparation;return ymcc::deckysidebar::LaunchAdmission{false,"steam-ui-state-pending",true};},{},{},{},{},{},{},prepare);
         struct ReleaseBeforeOwner{std::atomic<bool>& value;~ReleaseBeforeOwner(){value=true;}} cleanup{release};
+        ymcc::steamsession::Session source{L"c:\\fixture-steam",42,123,456};
+        if(typed)h.runtime.observeSteam(1,source);
         const auto before=handles();need(h.runtime.setEnabled(true),"preparation-hint-enable");
         need(waitFor([&]{return reads==1&&h.runtime.snapshot().phase=="waiting-manual-steam";},1500),"preparation-hint-initial-wait");
         need(h.runtime.requestPreparationRefresh(77),"preparation-hint-ready");need(waitFor([&]{return entered.load();},1500),"preparation-hint-read-entered");
@@ -635,16 +639,27 @@ inline Json preparationAdmissionHints(const std::filesystem::path& output,const 
         if(boundary=="off"){boundaryAccepted=h.runtime.setEnabled(false);offRejected=!h.runtime.requestLaunchAdmissionRefresh();}
         else if(boundary=="session")h.runtime.observeSteam(1,true);
         else if(boundary=="ready"){boundaryAccepted=h.runtime.requestPreparationRefresh(78);duplicateRejected=!h.runtime.requestPreparationRefresh(78);}
-        if(boundary=="session"||boundary=="ready")need(waitFor([&]{return canceled.load()>canceledBeforeBoundary;},1500),"real-boundary-must-cancel-preparation");
+        else if(typed){
+            if(keep)source.account=0;
+            else if(boundary=="account-switch")source.account=124;
+            else if(boundary=="pid-reuse")++source.created;
+            else source.created=0;
+            h.runtime.observeSteam(1,source);
+            if(boundary=="account-gap"){source.account=123;h.runtime.observeSteam(1,source);}
+            // Give the original speculative callback time to observe the edge.
+            if(keep)Sleep(40);
+        }
+        if(boundary=="session"||boundary=="ready"||(typed&&!keep))need(waitFor([&]{return canceled.load()>canceledBeforeBoundary;},1500),"real-boundary-must-cancel-preparation");
         release=true;if(boundary!="off")need(waitFor([&]{return completed.load()>0;},1500),"preparation-hint-completion");
+        if(typed)need(waitFor([&]{return admittedAfterPreparation.load()>0;},1500),"typed-preparation-fresh-admission");
         h.runtime.shutdown();const auto resources=h.client->snapshot();
-        const bool expected=boundary=="hint-only"?reads==2&&canceled==0&&completed==1:
+        const bool expected=boundary=="hint-only"||keep?reads==2&&canceled==0&&completed==1:
             boundary=="off"?reads==2&&canceled==1&&completed==0:reads==3&&canceled==1&&completed==1;
         const bool ok=accepted==32&&canceledBeforeBoundary==0&&boundaryAccepted&&duplicateRejected&&offRejected&&expected&&
             h.plans==0&&resources.fullyDestroyed&&resources.handles==0&&resources.pendingIo==0&&resources.jobActiveProcesses==0&&before==handles()&&context.alive();
         passed=passed&&ok;rows.push_back({{"boundary",boundary},{"passed",ok},{"acceptedHints",accepted},{"reads",reads.load()},{"canceledBeforeBoundary",canceledBeforeBoundary},
             {"canceled",canceled.load()},{"completed",completed.load()},{"boundaryAccepted",boundaryAccepted},{"duplicateReadyRejected",duplicateRejected},{"offHintRejected",offRejected},
-            {"bindingPlans",h.plans.load()},{"afterOff",state(resources)},{"beforeHandles",before},{"afterHandles",handles()}});
+            {"bindingPlans",h.plans.load()},{"freshAdmissionReads",admittedAfterPreparation.load()},{"afterOff",state(resources)},{"beforeHandles",before},{"afterHandles",handles()}});
     }
     for(const std::string boundary:{"deadline-ready","deadline-session","ordinary-failure","cleanup-ready","cleanup-session","cleanup-preflight",
             "package-ready","package-session","package-preflight"}){
@@ -1157,9 +1172,53 @@ inline Json terminalReconnectRefusal(const std::filesystem::path& output){
         reservationBoundaries.push_back({{"variant",variant},{"readCalls",reads.load()},{"reserveCalls",reservations.load()},
             {"pageCallbacks",steps.load()},{"barrierExpired",barrierExpired.load()},{"passed",capturedOutcome}});
     }
+    Json commandSlot;
+    {
+        std::atomic<unsigned> rebuildRequests{0},reopenRequests{0},rebuildCalls{0},reopenCalls{0};
+        std::atomic<bool> healthy{false};
+        Json rejections=Json::array();
+        Harness h(output/"reserve-retry",context,false,
+            []{return ymcc::deckysidebar::LaunchAdmission{false,"decky-context-already-loaded",false};},{},{},{},{},
+            [&]{auto health=ymcc::deckysidebar::ConnectionHealth{true,healthy.load(),"official-backend-unavailable",false,"reserve-retry"};
+                health.transportConnected=true;return health;},
+            [&](Action action)->Json{
+                if(action==Action::rebuild)++rebuildCalls;
+                if(action==Action::reopen){++reopenCalls;healthy=true;}
+                return {{"ok",false},{"mutated",false},{"uncertain",false},{"reason","fixture-no-effect"}};
+            },{},{},[&](auto& config){
+                config.reserveConnectionStep=[&](Action action)->std::shared_ptr<ymcc::steamcommand::Reservation>{
+                    if(action==Action::rebuild&&++rebuildRequests<=2)return {};
+                    if(action==Action::reopen&&++reopenRequests==1)return {};
+                    return std::make_shared<ymcc::steamcommand::Reservation>(ymcc::steamcommand::Ticket{},false);
+                };
+                config.failureDiagnostic=[&](const Json& detail,const ymcc::steamfailure::FailureContext& scope){
+                    if(scope.phase==ymcc::steamfailure::Phase::Rejected)
+                        rejections.push_back(ymcc::deckydiag::failureRecord(detail,scope));
+                };
+            });
+        need(h.runtime.setEnabled(true),"command-slot-retry-enable");
+        need(waitFor([&]{return rebuildRequests==1;},2000),"command-slot-first-refusal-not-reached");
+        for(unsigned i=0;i<100;++i)need(h.runtime.requestConnectionCheck(),"command-slot-check-hint-refused");
+        const bool noEarlyReplay=rebuildRequests==1&&!reopenRequests&&!rebuildCalls&&!reopenCalls;
+        const bool recovered=waitFor([&]{return h.globalConnected==1;},18000);
+        h.runtime.shutdown();
+        const bool decisions=rejections.size()==2&&
+            rejections[0].value("actionOperation",std::string{})=="rebuild-ui-document"&&
+            rejections[1].value("actionOperation",std::string{})=="reopen-bigpicture"&&
+            rejections[0].value("reason",std::string{})=="steam-command-slot-unavailable"&&
+            rejections[1].value("reason",std::string{})=="steam-command-slot-unavailable"&&
+            rejections[0].value("recoveryEpisode",0ULL)>0&&
+            rejections[0]["recoveryEpisode"]==rejections[1]["recoveryEpisode"];
+        commandSlot={{"passed",noEarlyReplay&&recovered&&rebuildRequests==3&&reopenRequests==2&&rebuildCalls==1&&reopenCalls==1&&
+            decisions&&h.plans==0&&h.client->snapshot().fullyDestroyed},
+            {"rebuildRequests",rebuildRequests.load()},{"reopenRequests",reopenRequests.load()},
+            {"rebuildCalls",rebuildCalls.load()},{"reopenCalls",reopenCalls.load()},
+            {"noEarlyReplay",noEarlyReplay},{"recovered",recovered},{"rejections",rejections}};
+    }
     need(before==handles(),"terminal-reconnect-handle-leak");
-    return {{"id","native.typed-admission-park-resume-without-budget-refill"},{"passed",reservationFencePassed},
+    return {{"id","native.typed-admission-park-resume-without-budget-refill"},{"passed",reservationFencePassed&&commandSlot.value("passed",false)},
         {"reservationBoundaries",reservationBoundaries},
+        {"commandSlot",commandSlot},
         {"parameter","terminal-reconnect"},{"observations",observations},{"beforeHandles",before},{"afterHandles",handles()},
         {"cefUnaffected",context.alive()},{"fieldRootCauseProven",false},{"realSteamOrDeviceActions",0}};
 }
@@ -1603,6 +1662,7 @@ inline Json retainedBindingHandshake(const std::filesystem::path& output){
 }
 // Keep the original verified-fault case; exercise the reserved production port
 // on the same retained owner with no actual Steam command.
+inline Json exhaustedHealthReadCadence(ymcc::deckysidebar::Runtime& runtime,ULONGLONG power);
 inline Json retainedPageGrant(const std::filesystem::path& output,std::string_view selection={}){
     using Window=ymcc::deckysidebar::ConnectionRecoveryWindow;
     using Action=Window::Action;
@@ -1626,7 +1686,8 @@ inline Json retainedPageGrant(const std::filesystem::path& output,std::string_vi
             if(phase==1)sawFirstHealth=true;
             if(lateReceiptAt&&phase==3)++staleReads;
             ymcc::deckysidebar::ConnectionHealth value{phase!=0,phase==2,
-                phase==3?"official-backend-unavailable":"fixture-retained-transport",false,"fixture-retained-page"};
+                phase==3?"official-backend-unavailable":"fixture-retained-transport",false,
+                late&&!lateHealthy?"9124:14424:42:37":"fixture-retained-page"};
             value.transportConnected=phase!=0;value.powerGeneration=power;return value;
         },{},{},{},[&](auto& config){
             config.connectionPresentationChanged=[&]{++presentationChanges;};
@@ -1682,10 +1743,11 @@ inline Json retainedPageGrant(const std::filesystem::path& output,std::string_vi
         const auto plans=h.plans.load();const auto finalPid=h.client->snapshot().processId;
         const auto connectedBeforeLateRecovery=h.globalConnected.load();
         const auto exhaustion=h.runtime.snapshot();
-        bool presentation=true;
+        bool presentation=true;Json readCadence;
         if(lateHealthy)presentation=!exhaustion.connectionExhaustedAtPower&&!exhaustion.connectionExhaustedOfficialBackend&&presentationChanges==0;
         else if(late){
             presentation=exhaustion.connectionExhaustedAtPower==power&&exhaustion.connectionExhaustedOfficialBackend&&presentationChanges==1;
+            readCadence=exhaustedHealthReadCadence(h.runtime,power);
             healthPhase=2;need(h.runtime.requestConnectionCheck(),"terminal-presentation-fresh-check");
             const bool cleared=waitFor([&]{return presentationChanges.load()==2&&h.globalConnected.load()==2;},1000);
             const auto recovered=h.runtime.snapshot();
@@ -1705,7 +1767,8 @@ inline Json retainedPageGrant(const std::filesystem::path& output,std::string_vi
             (!missingProof||nextPage==Action::reopen):pending?nextPage==Action::rebuild&&resolvedAt>=pendingAt&&
             resolvedAt-pendingAt>=ymcc::deckysidebar::ConnectionRecoveryWindow::evidenceIntervalMs&&gateCalls==1&&releasedAtGate==1:
             scenario=="granted"?gateCalls==1&&releasedAtGate==1&&finalPid!=originalPid:gateCalls==0&&finalPid!=originalPid);
-        rows.push_back({{"scenario",scenario},{"passed",completed&&steps==expectedSteps&&behavior&&presentation&&returned.fullyDestroyed&&handles()==before},
+        rows.push_back({{"scenario",scenario},{"passed",completed&&steps==expectedSteps&&behavior&&presentation&&returned.fullyDestroyed&&handles()==before&&
+            (readCadence.is_null()||readCadence.value("passed",false))},
             {"steps",steps.load()},{"heldAtStep",heldAtStep.load()},{"gateCalls",gateCalls.load()},{"releasedAtGate",releasedAtGate.load()},
             {"nextPage",nextPage==Action::rebuild?"rebuild":nextPage==Action::reopen?"reopen":"none"},
             {"identityWaitMs",pendingAt&&resolvedAt>=pendingAt?resolvedAt-pendingAt:0},
@@ -1714,6 +1777,7 @@ inline Json retainedPageGrant(const std::filesystem::path& output,std::string_vi
         if(late)rows.back().update(Json{{"staleReads",staleReads.load()},{"reopen",reopen},{"exhausted",exhausted},
             {"expiredNormally",expired},{"connected",connectedBeforeLateRecovery},{"recoveryLog",h.globalRecoveryLog},
             {"presentation",presentation},{"presentationChanges",presentationChanges.load()}});
+        if(!readCadence.is_null())rows.back()["exhaustedSharedHealthReads"]=std::move(readCadence);
     }
     return rows;
 }
@@ -1826,6 +1890,7 @@ static struct {
  unsigned reads=0;std::function<void()> refreshed;
  void requestRefresh(const Session&){++reads;if(refreshed)refreshed();}
  bool requestDeckyResumeRefresh(const Session&,const ymcc::sleeppower::SharedPowerV1&,std::string*){return false;}
+ bool refreshQueuedDeckyResume(const Session&,const ymcc::sleeppower::SharedPowerV1&){return true;}
 } g_steamModeObserver;
 [[maybe_unused]] static ymcc::sleeppower::SharedPowerV1 fixtureDeckyPower(unsigned long long generation){
     using namespace ymcc::sleeppower;
@@ -2475,6 +2540,35 @@ inline auto bindingPlanForCurrentIntent(ymcc::deckysidebar::BindingMode mode,std
 #undef ProcessIdToSessionId
 #undef GetTickCount64
 #undef g_deckySidebarRuntime
+}
+inline Json exhaustedHealthReadCadence(ymcc::deckysidebar::Runtime& runtime,ULONGLONG power){
+    namespace actual=offlineConsumer;
+    actual::runtime=&runtime;actual::fixturePower=power;
+    actual::observedSession={L"fixture-steam",9124,42,14424};
+    actual::observedMode={{"known",true},{"running",true},{"mode","bigpicture"},{"pid",9124},
+        {"birth","14424"},{"modeEpoch","exhausted-page:1"},{"observedAccount",42},
+        {"deckyHooksInstalled",true},{"deckyClientConnected",true},{"deckyClientVerified",true},
+        {"deckyBackendConnected",false},{"deckyBackendState","socket-closed"}};
+    actual::g_deckyMirrorBroker.connected=true;
+    auto read=actual::actualConnectionHealth();const auto before=actual::refreshes;
+    bool sameFault=true;
+    for(ULONGLONG tick=100000;tick<130000;tick+=5000){
+        actual::fixedTick=tick;const auto h=read();
+        sameFault=sameFault&&h.required&&!h.connected&&h.identity=="9124:14424:42:37";
+    }
+    const auto early=actual::refreshes-before;
+    actual::fixedTick=130000;read();const auto idleEdge=actual::refreshes-before;
+    actual::observedSession.account=43;actual::observedMode["observedAccount"]=43;
+    actual::fixedTick=135000;const auto changed=read();const auto newAccount=actual::refreshes-before-idleEdge;
+    actual::observedMode["deckyBackendConnected"]=true;actual::observedMode["deckyBackendState"]="socket-open";
+    actual::fixedTick=135001;const auto ready=read();const auto extraOnReady=actual::refreshes-before-idleEdge-newAccount;
+    actual::runtime=nullptr;actual::fixedTick=0;actual::fixturePower=1;
+    actual::observedMode={};actual::observedSession={};actual::g_deckyMirrorBroker.connected=false;
+    return {{"passed",sameFault&&early==1&&idleEdge==2&&changed.identity=="9124:14424:43:37"&&
+        newAccount==1&&ready.connected&&!ready.paused&&extraOnReady==0},
+        {"sameFault",sameFault},{"requestsBefore30s",early},{"requestsAt30s",idleEdge},
+        {"newAccountRequestsAt5s",newAccount},{"newAccountIdentity",changed.identity},{"ready",ready.connected&&!ready.paused},
+        {"extraOnReady",extraOnReady},{"usesActualMainHealthConsumer",true}};
 }
 // Private opt-in extension of the existing ready/rebind case. No default selector change.
 
@@ -3264,7 +3358,9 @@ inline Json retainedRefresh(const std::filesystem::path& output){
     const auto base=makeRequest(51);actual::observedSession={worker::wide(base["steam"]["root"]),GetCurrentProcessId(),0,worker::decimal(base["steam"]["created"])};
     const Json good={{"known",true},{"running",true},{"mode","bigpicture"},{"pid",actual::observedSession.pid},
         {"birth",std::to_string(actual::observedSession.created)},{"observedAccount",12345678u},{"deckyAccountWatchAvailable",true},
-        {"deckyFrontendLoaded",true},{"deckyBackendConnected",true},{"deckyHooksInstalled",true},{"deckyClientConnected",true},{"deckyClientVerified",true},{"reason",runRetainedBusyProbe?Json::object():Json("")}};
+        {"deckyFrontendLoaded",true},{"deckyBackendConnected",true},{"deckyHooksInstalled",true},{"deckyClientConnected",true},{"deckyClientVerified",true},{"reason",runRetainedBusyProbe?Json::object():Json("")},
+        {"deckyUpdateResidue",{{"protocol",1},{"active",true},{"bridgePresent",true},
+            {"frontendBuildId",std::string(64,'d')},{"loaderVersion",ymcc::deckyidentity::version}}}};
     actual::observedMode=good;actual::retainedConsent=true;actual::g_deckyMirrorBroker.connected=true;actual::brokerStops=0;
     std::atomic<bool> preparationEntered{false},preparationReleased{false};
     Json trace=Json::array();auto admission=actual::actualAdmission();
@@ -3295,8 +3391,13 @@ inline Json retainedRefresh(const std::filesystem::path& output){
     {std::lock_guard lock(gate);actual::observedMode=good;actual::observedMode["mode"]="desktop";}
     need(h.runtime.requestConnectionCheck(),"known-desktop-wake");
     need(waitFor([&]{return h.runtime.snapshot().reason=="steam-bigpicture-required";}),"known-desktop-still-parks-retained-owner");
-    {std::lock_guard lock(gate);need(!actual::g_deckyMirrorBroker.connected&&actual::brokerStops>0,"known-desktop-still-stops-broker");actual::observedMode=good;}
+    need(waitFor([&]{std::lock_guard lock(gate);return !actual::g_deckyMirrorBroker.connected&&actual::brokerStops>0;}),"known-desktop-still-stops-broker");
+    // Desktop may park indefinitely after retiring the retained context. Drive
+    // the next admission turn explicitly instead of relying on an old wake.
+    need(h.runtime.requestLaunchAdmissionRefresh(),"parked-desktop-admission-wake");
+    // Publish the retained proof only while resource preparation is in flight.
     need(waitFor([&]{return preparationEntered.load();}),"real-resource-preparation-holds-original-owner");
+    {std::lock_guard lock(gate);actual::observedMode=good;}
     need(h.runtime.requestLaunchAdmissionRefresh(),"genuine-bigpicture-read-restores-admission");preparationReleased=true;
     try{h.waitForCheckpoint([&]{return h.runtime.snapshot().phase=="frontend-attached";},"verified-bigpicture-can-rebind-again");}catch(...){std::lock_guard lock(gate);std::cout<<"RETAINED_REFRESH_TRACE "<<trace.dump()<<std::endl;throw;}
     if(runRetainedBusyProbe){
@@ -3317,6 +3418,66 @@ inline Json retainedRefresh(const std::filesystem::path& output){
         {"actualBrokerCleanupGuard",true},{"transportBoundary","inert connected-state port; not real Winsock or Steam"},
         {"initialBindingPlans",plans},{"finalBindingPlans",h.plans.load()},{"beforeHandles",before},{"afterHandles",handles()},
         {"explicitOff",true},{"knownDesktop",true},{"bindingDestroyed",state.fullyDestroyed},{"externalContextAlive",context.alive()}};
+}
+inline Json registryAccountCompletion(const std::filesystem::path& output,const Context& context){
+    constexpr DWORD watchedAccount=12345678,otherAccount=watchedAccount+1;
+    const auto base=makeRequest(1).at("steam");
+    ymcc::steamsession::IdentitySnapshot facts;
+    facts.session={worker::wide(base.at("root")),GetCurrentProcessId(),0,worker::decimal(base.at("created"))};
+    facts.presence=1;facts.registeredPid=facts.session.pid;
+    facts.rootReadError=facts.registeredPidReadError=facts.accountReadError=ERROR_SUCCESS;
+    facts.windowsSessionKnown=true;facts.windowsSession=worker::number(base.at("windowsSession"),false);
+    Json rows=Json::array();
+    for(const DWORD arrivingAccount:{otherAccount,watchedAccount}){
+        ymcc::steamsession::Observer observer;
+        facts.session.account=0;
+        ymcc::steamsession::IdentityPublicationFixture::publish(observer,facts);
+        std::atomic<unsigned> cancellations{0},workerTurns{0};
+        const auto before=handles();
+        {
+            Harness h(output/std::to_string(arrivingAccount),context,false,{}, {}, {},[&]{++workerTurns;},{},{},{},{},{},
+                [&](auto& config){
+                    config.cancelConnectionRecovery=[&]{++cancellations;};
+                    config.bindingPlan=[&,plan=std::move(config.bindingPlan)](auto mode,auto generation,const auto& current){
+                        auto result=plan(mode,generation,current);
+                        const auto receipt=observer.identitySnapshot();
+                        const auto account=receipt->session.account;
+                        result.request["steam"]["account"]=account?account:watchedAccount;
+                        result.request["steam"]["identitySource"]="shared-steam-observer.v1";
+                        if(!account)result.request["steam"]["accountSource"]="verified-steam-ui";
+                        result.delegation=observer.delegateIdentity(receipt,account?account:watchedAccount,!account);
+                        need(bool(result.delegation),"registry-completion-shared-delegation");
+                        return result;
+                    };
+                });
+            h.runtime.observeSteam(1,facts.session);h.start();
+            h.waitForCheckpoint([&]{return h.healthyGeneration==1&&workerTurns>0;},"registry-completion-initial-ui-watch-live");
+            const auto binding=h.client->snapshot();const auto loader=h.runtime.snapshot().pid;
+            const auto canceled=cancellations.load();const auto turn=workerTurns.load();
+            facts.session.account=arrivingAccount;
+            ymcc::steamsession::IdentityPublicationFixture::publish(observer,facts);
+            h.runtime.observeSteam(1,observer.identitySnapshot()->session);
+            const bool same=arrivingAccount==watchedAccount;
+            const auto extraCancels=cancellations.load()-canceled;
+            if(same){
+                need(h.runtime.requestConnectionCheck(),"registry-completion-normal-connection-check-admitted");
+                h.waitForCheckpoint([&]{return workerTurns>turn;},"registry-completion-worker-remains-responsive");
+            }else{
+                h.waitForCheckpoint([&]{return h.healthyGeneration==2;},"registry-completion-different-account-rebinds");
+            }
+            const auto after=h.client->snapshot();
+            const bool sameBinding=after.generation==binding.generation&&after.processId==binding.processId;
+            const bool passed=same?(extraCancels==0&&h.plans==1&&sameBinding&&h.runtime.snapshot().pid==loader):
+                (extraCancels==1&&h.plans==2&&!sameBinding);
+            rows.push_back({{"sameAccount",same},{"cancellations",extraCancels},{"bindingPlans",h.plans.load()},
+                {"sameBinding",sameBinding},{"passed",passed}});
+            h.runtime.shutdown();const auto retired=h.client->snapshot();
+            need(retired.fullyDestroyed&&retired.handles==0&&retired.pendingIo==0&&retired.jobActiveProcesses==0&&context.alive(),
+                "registry-completion-no-owned-resources-remain");
+        }
+        need(before==handles(),"registry-completion-no-handle-leak");
+    }
+    return rows;
 }
 inline Json presencePublication(const std::filesystem::path& output){
     namespace actual=offlineConsumer;
@@ -3372,11 +3533,51 @@ inline Json presencePublication(const std::filesystem::path& output){
     need(cssNotices==265,"all-current-identity-callbacks-notify-css-including-metadata-refusal-and-off");
     actual::g_steamSettingsObserver.publisher.reset();actual::cachedIdentityPublication=false;
     need(state.fullyDestroyed&&state.handles==0&&state.pendingIo==0&&state.jobActiveProcesses==0&&before==handles()&&context.alive(),"presence-publication-returns-owned-resources-and-keeps-external-context");
+    const auto registryCompletion=registryAccountCompletion(output/"registry-completion",context);
+    std::cout<<"REGISTRY_COMPLETION "<<registryCompletion.dump()<<std::endl;
+    need(registryCompletion.at(0).at("passed")==true&&registryCompletion.at(1).at("passed")==true,
+        "matching-registry-completion-is-metadata-only-but-different-account-still-rebinds");
     return {{"passed",true},{"variant","same-session-presence-publication"},{"actualRuntime",true},{"actualMainIdentityCallback",true},
         {"actualSharedPublication",true},{"sameSessionFields",true},{"checkpoints",checkpoints},{"initialPlans",initialPlans},{"finalPlans",h.plans.load()},
         {"cssNotificationMemoryLeaf",true},{"cssNotificationCalls",cssNotices},{"staleCssNotifications",0},
         {"metadataPosts",actual::metadataPosts},{"beforeHandles",before},{"afterHandles",handles()},{"bindingDestroyed",state.fullyDestroyed},
         {"externalContextAlive",context.alive()},{"realSteamActions",0},{"defaultSuiteRun",false}};
+}
+inline Json retainedPackageMismatch(const std::filesystem::path& output){
+    using namespace ymcc::deckysidebar;
+    using Action=ConnectionRecoveryWindow::Action;
+    Controls controls(L"burst");Context context;ContextJob contextOwner(worker::number(context.lease.at("pid")));
+    std::atomic<bool> repaired=false,healthy=false;
+    std::atomic<unsigned> rejected=0,reads=0,turns=0,pageActions=0;
+    const auto before=handles();
+    Harness h(output,context,true,{}, {}, {},[&]{++turns;},{},[&]{
+        ++reads;ConnectionHealth health{true,healthy.load(),"fixture-retained-package"};
+        health.identity="same-steam-session";health.transportConnected=health.connected;return health;
+    },[&](Action){++pageActions;return Json{{"ok",false},{"mutated",false},{"reason","resource-package-mismatch"}};}, {}, {},
+    [&](Config& config){
+        config.bindingPlan=[&,next=config.bindingPlan](BindingMode mode,std::uint64_t generation,const auto& current){
+            if(mode==BindingMode::retained&&!repaired){++rejected;return BindingPlan{{},"resource-package-mismatch"};}
+            return next(mode,generation,current);
+        };
+    });
+    h.runtime.observeSteam(1,true);
+    need(h.runtime.setEnabled(true)&&waitFor([&]{return h.runtime.snapshot().reason=="resource-package-mismatch";},2200),"retained-package-first-real-plan-refusal");
+    const auto signal=[&]{
+        const auto oldReads=reads.load(),oldTurns=turns.load();
+        need(h.runtime.requestTransportRecovery()&&waitFor([&]{return reads>oldReads&&turns>oldTurns;},2200),"retained-package-same-scope-watch-signal-consumed");
+    };
+    for(unsigned i=0;i<5;++i)signal();
+    const auto blockedPlans=rejected.load(),blockedActions=pageActions.load();
+    std::cout<<"RETAINED_PACKAGE_SAME_SCOPE "<<Json{{"rejectedPlans",blockedPlans},{"pageActions",blockedActions},{"healthReads",reads.load()}}.dump()<<std::endl;
+    need(blockedPlans==1&&blockedActions==0&&h.plans==0,"retained-package-same-source-must-not-repeat-a-plan-or-escalate");
+    healthy=true;signal();
+    need(h.globalConnected>0&&rejected==1&&pageActions==0,"retained-package-late-health-is-still-observed");
+    healthy=false;repaired=true;
+    need(h.runtime.requestPreparationRefresh(1)&&waitFor([&]{return h.runtime.snapshot().phase=="frontend-attached"&&h.burstDone;},4200),"retained-package-new-preparation-refresh-rechecks-and-reattaches");
+    const auto attached=h.runtime.snapshot();h.runtime.shutdown();const auto released=h.client->snapshot();
+    const bool passed=rejected==1&&h.plans==1&&pageActions==0&&attached.pid==0&&released.fullyDestroyed&&before==handles()&&context.alive();
+    return {{"passed",passed},{"parameter","retained-refresh=package-mismatch"},{"rejectedPlans",rejected.load()},{"healthyPlans",h.plans.load()},
+        {"lateHealthy",h.globalConnected.load()},{"pageActions",pageActions.load()},{"ownedLoaderPid",attached.pid},{"released",state(released)},{"handlesReturned",before==handles()}};
 }
 inline Json offlineIdentity(const std::filesystem::path& output){
     if(runPresencePublicationProbe)return presencePublication(output);
@@ -4140,6 +4341,8 @@ int main(int argc,char** argv){
            finalAdmissionVariant!="connection-preflight-off"&&finalAdmissionVariant!="hold-attribution")return 64;
     }
     const auto parameter=argc==4?std::string_view(argv[3]):std::string_view{};
+    const bool retainedPackageSelection=parameter=="--retained-refresh=package-mismatch";
+    if(retainedPackageSelection&&std::string_view(argv[2])!="native.typed-offline-current-ui-account-consumers")return 64;
     const bool retiredOfflineSelection=parameter=="--retired-offline-proof";
     if(retiredOfflineSelection&&std::string_view(argv[2])!="native.typed-offline-current-ui-account-consumers")return 64;
     const bool deferredPreflightSelection=parameter=="--preparation-revalidation=deferred-session";
@@ -4149,7 +4352,7 @@ int main(int argc,char** argv){
     const auto pageGrantSelection=parameter=="--retained-verified-fault-only=await-identity"?"await-identity":
         parameter=="--retained-verified-fault-only=late-health"?"late-health":"";
     if(*pageGrantSelection&&std::string_view(argv[2])!="native.typed-ready-rebind")return 64;
-    if(!retiredOfflineSelection&&!deferredPreflightSelection&&!fatalHeldSelection&&!*pageGrantSelection&&finalAdmissionVariant.empty()&&argc!=2&&argc!=3&&!(argc==4&&(std::string_view(argv[3])=="--loader-native-close=joint-live"||std::string_view(argv[3])=="--loader-native-close=joint"||std::string_view(argv[3])=="--loader-native-close=final"||std::string_view(argv[3])=="--loader-native-close=reentry"||std::string_view(argv[3])=="--loader-native-close=paused"||std::string_view(argv[3]).rfind("--pre-result-retirement=",0)==0||std::string_view(argv[3])=="--global-missed-event"||std::string_view(argv[3])=="--terminal-reconnect"||std::string_view(argv[3])=="--retained-refresh"||std::string_view(argv[3])=="--retained-busy"||std::string_view(argv[3])=="--retained-first-proof"||std::string_view(argv[3])=="--retained-local-busy"||std::string_view(argv[3])=="--presence-publication"||std::string_view(argv[3])=="--queued-stable-only"||std::string_view(argv[3])=="--watch-reattach-only"||std::string_view(argv[3])=="--fresh-handshake-only"||std::string_view(argv[3])=="--retained-handshake-only"||std::string_view(argv[3])=="--retained-first-peer-only"||std::string_view(argv[3])=="--retained-verified-fault-only")))return 64;
+    if(!retainedPackageSelection&&!retiredOfflineSelection&&!deferredPreflightSelection&&!fatalHeldSelection&&!*pageGrantSelection&&finalAdmissionVariant.empty()&&argc!=2&&argc!=3&&!(argc==4&&(std::string_view(argv[3])=="--loader-native-close=joint-live"||std::string_view(argv[3])=="--loader-native-close=joint"||std::string_view(argv[3])=="--loader-native-close=final"||std::string_view(argv[3])=="--loader-native-close=reentry"||std::string_view(argv[3])=="--loader-native-close=paused"||std::string_view(argv[3]).rfind("--pre-result-retirement=",0)==0||std::string_view(argv[3])=="--global-missed-event"||std::string_view(argv[3])=="--terminal-reconnect"||std::string_view(argv[3])=="--retained-refresh"||std::string_view(argv[3])=="--retained-busy"||std::string_view(argv[3])=="--retained-first-proof"||std::string_view(argv[3])=="--retained-local-busy"||std::string_view(argv[3])=="--presence-publication"||std::string_view(argv[3])=="--queued-stable-only"||std::string_view(argv[3])=="--watch-reattach-only"||std::string_view(argv[3])=="--fresh-handshake-only"||std::string_view(argv[3])=="--retained-handshake-only"||std::string_view(argv[3])=="--retained-first-peer-only"||std::string_view(argv[3])=="--retained-verified-fault-only")))return 64;
     if(argc==4&&std::string_view(argv[3])=="--watch-reattach-only"&&std::string_view(argv[2])!="native.typed-ready-rebind")return 64;
     if(argc==4&&std::string_view(argv[3])=="--queued-stable-only"&&std::string_view(argv[2])!="native.typed-ready-rebind")return 64;
     if(argc==4&&std::string_view(argv[3])=="--fresh-handshake-only"&&std::string_view(argv[2])!="native.typed-ready-rebind")return 64;
@@ -4215,7 +4418,10 @@ int main(int argc,char** argv){
         const auto name=std::string("native.typed-history-session-")+variant+"-retained";
         test(name.c_str(),[&]{return sessionRevalidation(output/(std::string("session-")+variant),variant,true);});
     }
-    test("native.typed-offline-current-ui-account-consumers",[&]{return retiredOfflineSelection?retiredOfflineFirstProof(output/"retired-offline"):offlineIdentity(output/"offline-identity");});
+    test("native.typed-offline-current-ui-account-consumers",[&]{
+        if(retainedPackageSelection)return retainedPackageMismatch(output/"retained-package-mismatch");
+        return retiredOfflineSelection?retiredOfflineFirstProof(output/"retired-offline"):offlineIdentity(output/"offline-identity");
+    });
     test("native.typed-loader-temp-path-budget",[&]{return loaderTempPathBudget(output/"temp-path");});
     test("native.typed-admission-park-resume",[&]{return admissionParkResume(output/"admission-park");});
     test("native.typed-runtime-live-watch",[&]{return healthy(output/"healthy");});
@@ -4262,6 +4468,35 @@ int main(int argc,char** argv){
         return result;
     });
     test("native.typed-retained-ready-rebind",[&]{return ready(output/"retained-ready",true);});
+    test("native.typed-initial-mode-prewarm",[&]{
+        Controls controls(L"runtime-success-checkpoint");Context context;ContextJob contextOwner(worker::number(context.lease.at("pid")));
+        using ymcc::deckysidebar::LaunchAdmission;
+        const auto pending=[] {
+            LaunchAdmission value{false,"steam-ui-state-pending",true,"shared-mode-pending"};
+            value.modeSteamPid=1;value.modeSteamBirth=2;value.modePowerGeneration=3;
+            return value;
+        };
+        std::atomic<bool> retained{false};
+        Harness quick(output/"prewarm-quick",context,true,[&]{
+            return retained.load()?LaunchAdmission{true,{},false,{},true}:pending();
+        });
+        need(quick.runtime.setEnabled(true),"initial-mode-enable");
+        need(waitFor([&]{return quick.runtime.snapshot().admissionAttempts==1;},750),"initial-mode-first-wait");
+        need(quick.preparations==0&&quick.plans==0,"initial wait started optional preparation or binding");
+        retained=true;
+        need(quick.runtime.requestLaunchAdmissionRefresh(),"initial-mode-retained-event");
+        quick.waitForCheckpoint([&]{return quick.runtime.snapshot().phase=="frontend-attached";},"initial-mode-retained-attach");
+        quick.runtime.shutdown();
+        need(quick.preparations==0&&quick.plans==1&&quick.client->snapshot().fullyDestroyed,"retained attach did not skip prewarm or release binding");
+        Harness slow(output/"prewarm-slow",context,false,pending);
+        need(slow.runtime.setEnabled(true),"slow-mode-enable");
+        need(waitFor([&]{return slow.runtime.snapshot().admissionAttempts==1;},750)&&slow.preparations==0,"slow initial wait started preparation");
+        need(waitFor([&]{return slow.preparations==1&&slow.runtime.snapshot().admissionAttempts>=2;},3000),"persistent pending did not restore preparation on retry");
+        slow.runtime.shutdown();
+        need(slow.preparations==1&&slow.plans==0&&slow.client->snapshot().fullyDestroyed,"persistent pending duplicated work or authorized booking");
+        return Json{{"passed",true},{"retainedPreparations",quick.preparations.load()},{"retainedPlans",quick.plans.load()},
+            {"slowPreparations",slow.preparations.load()},{"slowPlans",slow.plans.load()}};
+    });
     test("native.typed-healing-resume-disconnect-owned",[&]{return healing(output/"resume-owned",false,"resume-disconnect");});
     test("native.typed-healing-resume-disconnect-retained",[&]{return healing(output/"resume-retained",true,"resume-disconnect");});
     test("native.typed-healing-resume-then-disconnect-owned",[&]{return healing(output/"resume-first-owned",false,"resume-then-disconnect");});

@@ -104,6 +104,10 @@ inline Json read(steamsession::Observer& observer, bool force = false, const std
             copyBoolean("deckyFrontendLoaded");
             for(const char* field:{"deckyBackendConnected","deckyHooksInstalled","deckyClientConnected","deckyClientChecking","deckyClientVerified"})
                 copyBoolean(field);
+            const auto backendProbeGap=result.find("deckyBackendProbeGap");
+            if(backendProbeGap!=result.end()&&backendProbeGap->is_string()&&
+               mode=="bigpicture"&&!result.contains("deckyBackendState")&&!result.contains("deckyBackendConnected")&&
+               deckyfrontend::backendProbeGap(backendProbeGap->get_ref<const std::string&>()))state["deckyBackendProbeGap"]=*backendProbeGap;
             const auto backendState=result.find("deckyBackendState");
             if(backendState!=result.end()&&backendState->is_string()&&deckyfrontend::backendState(backendState->get_ref<const std::string&>()))state["deckyBackendState"]=*backendState;
             const auto clientState=result.find("deckyClientState");

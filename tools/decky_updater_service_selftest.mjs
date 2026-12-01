@@ -1,8 +1,8 @@
 import vm from 'node:vm';import crypto from 'node:crypto';
 import fs from 'node:fs';import path from 'node:path';import assert from 'node:assert/strict';import {createRequire} from 'node:module';
 async function runUpdaterHostPowerCases({root,out,selection='all'}){
- const installCases=['read-sequence','native-sequence','handoff-sequence','denied-return','generation-change','metadata-only','healthy','legacy','stop','read-suspend-serial','native-suspend-serial','handoff-suspend-serial','held-game-read','held-power-read','submitted-install','native-readback-first','native-denial-first'];
- const observeCases=['observe-while-suspended','observe-merged-ready','observe-unsubscribed','observe-replaced'];
+ const installCases=['read-sequence','native-sequence','handoff-sequence','denied-return','generation-change','metadata-only','healthy','legacy','stop','read-suspend-serial','native-suspend-serial','handoff-suspend-serial','held-game-read','held-power-read','held-power-read-readmission','submitted-install','native-readback-first','native-denial-first'];
+ const observeCases=['observe-while-suspended','observe-merged-ready','observe-unsubscribed','observe-replaced','observe-readmission','observe-wake-read-failed','observe-wake-read-failed-unsubscribed','observe-wake-read-failed-resuspended'];
  const observing=selection==='observe'||observeCases.includes(selection),names=observing?observeCases:installCases;
  assert(selection==='all'||selection==='observe'||names.includes(selection),'Unknown updater host power case');
  fs.mkdirSync(out,{recursive:true});assert(!fs.existsSync(path.join(out,'HOST-POWER-RESULT.json')),'Raw result already exists');
@@ -22,21 +22,23 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
  }
  const loaded=[],built=await build({stdin:{contents:"export {startDeckyUpdaterHost} from './src/bridge/deckyUpdaterHost';export {powerLifecycle} from './src/bridge/api';export {onSharedPowerLifecycle,getSharedPowerLifecycle,getSharedPowerLifecycleDiagnostics} from './src/bridge/powerLifecycleState';",resolveDir:root,loader:'ts'},bundle:true,write:false,metafile:true,platform:'node',format:'cjs',target:'es2022',tsconfig:path.join(root,'tsconfig.json'),plugins:[{name:'explicit-updater-host-leaves',setup(b){b.onLoad({filter:/\.(?:ts|tsx|js|mjs)$/},a=>{const rel=path.relative(root,a.path).replaceAll('\\','/');const content=ports[rel]??fs.readFileSync(a.path,'utf8');loaded.push({path:a.path,relative:rel,kind:ports[rel]?'inert-leaf':'actual',sha256:crypto.createHash('sha256').update(content).digest('hex'),...(ports[rel]?{contents:content}:{bytes:Buffer.byteLength(content)})});return{contents:content,loader:a.path.endsWith('.tsx')?'tsx':a.path.endsWith('.ts')?'ts':'js',resolveDir:path.dirname(a.path)}})}}]});
  fs.writeFileSync(path.join(out,'HOST-POWER.cjs'),built.outputFiles[0].contents,{flag:'wx'});fs.writeFileSync(path.join(out,'HOST-POWER-GRAPH.json'),JSON.stringify({loaded,metafile:built.metafile},null,2)+'\n',{flag:'wx'});
- const flush=async()=>{for(let i=0;i<50;i++)await Promise.resolve();},defer=()=>{let resolve;const promise=new Promise(r=>resolve=r);return{promise,resolve}};
+ const flush=async()=>{for(let i=0;i<50;i++)await Promise.resolve();},defer=()=>{let resolve,reject;const promise=new Promise((r,j)=>{resolve=r;reject=j});return{promise,resolve,reject}};
  const fact=(seq=10,revision=1,extra={})=>({known:true,generation:7,phase:'ready',inputReady:true,hardwareWritesAllowed:true,notificationPending:false,publicationRevision:revision,suspendSerial:0,...(seq===undefined?{}:{observedNotificationSequence:seq}),...extra});
  const results=[];
  for(const name of names.filter(n=>selection==='all'||selection==='observe'||n===selection)){
   const events=new Map(),timers=new Map(),gameListeners=new Set(),gameGate=defer(),nativeGate=defer(),installGate=defer(),messages=[],observations=[];let serial=0,powerReads=0,installPowerReads=0,gameReads=0,installs=0,nativeSettled=false,host=null,release=null,m=null,error=null,oldPowerSignal;
   const readbackFirst=name==='native-readback-first'||name==='native-denial-first';
-  const heldRead=name==='held-game-read'||name==='held-power-read', splitPower=heldRead||name==='submitted-install'||readbackFirst;
+  const reentrant=name.endsWith('-readmission');
+  const heldRead=name==='held-game-read'||name==='held-power-read'||name==='held-power-read-readmission', splitPower=heldRead||name==='submitted-install'||readbackFirst;
   let current=fact();if(name==='legacy'){delete current.observedNotificationSequence;delete current.suspendSerial;}
-  const startsSuspended=name==='observe-while-suspended'||name==='observe-unsubscribed';
+  const failedWakeRead=name.startsWith('observe-wake-read-failed'),cancelWakeRetry=failedWakeRead&&name!=='observe-wake-read-failed';
+  const startsSuspended=name==='observe-while-suspended'||name==='observe-unsubscribed'||failedWakeRead;
   if(startsSuspended)current=fact(10,1,{phase:'suspended',inputReady:false,hardwareWritesAllowed:false,suspendSerial:1});
-  const stateReads=[],unexpected=[],preflightSignals=new Set();
+  const stateReads=[],unexpected=[],preflightSignals=new Set();let heldConfirmation;
   const h={extension:null,game:null,gameListeners,unexpected(command){unexpected.push(command);throw Error('Unexpected call '+command)},on(event,fn){let set=events.get(event);if(!set)events.set(event,set=new Set());set.add(fn);return()=>set.delete(fn)},emit(event,value){for(const fn of [...events.get(event)??[]])fn(value)},readGame(){gameReads++;return name==='held-game-read'&&gameReads>1?Promise.resolve(null):gameGate.promise},install(){installs++;return name==='submitted-install'?installGate.promise:Promise.resolve()},invoke(command,args,options){
    if(command==='power.lifecycle'){
     powerReads++;
-    if(observing)return Promise.resolve({...current});
+    if(observing)return heldConfirmation?.promise??Promise.resolve({...current});
     if(splitPower){
      if(!preflightSignals.has(options.signal))return Promise.resolve({...current});
      if(++installPowerReads===1){oldPowerSignal=options.signal;if(name!=='held-game-read')return nativeGate.promise;}
@@ -60,10 +62,10 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
   const emit=value=>{current={...value};h.emit('power.lifecycleChanged',current)};
   const peer={connection:'1',runId:'b'.repeat(32)},clientId='aabbccdd-1122-3344-5566-778899aabbcc',send=id=>h.extension.request({...peer,request:{command:'updater.request',runId:peer.runId,clientId,id,action:'install',version:'0.0.40',sha256:'a'.repeat(64)}});
   try{
-   release=m.onSharedPowerLifecycle(()=>{});await flush();assert.equal(m.getSharedPowerLifecycle().phase,startsSuspended?'suspended':'ready');
+   release=m.onSharedPowerLifecycle(state=>{if(reentrant&&state.notificationPending)emit(fact(10,3));});await flush();assert.equal(m.getSharedPowerLifecycle().phase,startsSuspended?'suspended':'ready');
    host=m.startDeckyUpdaterHost(()=>true);h.extension.connected(peer);h.extension.request({...peer,request:{command:'updater.status',runId:peer.runId}});await flush();
    if(observing){
-    const next=fact(11,2,{suspendSerial:1}),replacement={...peer,connection:'2'};
+    const next=reentrant?fact(10,2,{notificationPending:true}):fact(11,2,{suspendSerial:1}),replacement={...peer,connection:'2'};
     const status=(p,subscribe)=>h.extension.request({...p,request:{command:'updater.status',runId:p.runId,subscribe}});
     const saved=(version,operationId)=>({phase:'installing',stage:'install',installerActive:true,version,operationId,sha256:'a'.repeat(64)});
     const first=startsSuspended?0:1;
@@ -76,7 +78,25 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
     if(!startsSuspended)assert.equal(stateReads[0].signal.aborted,true,'Merged Ready must retire the old manager slot');
     observations.push({stage:'after-ready',stateReads:stateReads.length,source:m.getSharedPowerLifecycleDiagnostics()});
     assert.equal(stateReads.length,first+Number(!retired),'The admitted observer must read exactly once for its current scope');
-    if(name==='observe-unsubscribed'){
+    if(failedWakeRead){
+     if(cancelWakeRetry)heldConfirmation=defer();
+     stateReads[0].reject(Error('first post-wake Native update-state read failed'));await flush();
+     if(cancelWakeRetry){
+      assert.equal(m.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations,1);
+      if(name.endsWith('-unsubscribed'))status(peer,false);
+      else emit(fact(12,3,{phase:'suspended',hardwareWritesAllowed:false,inputReady:false,suspendSerial:2}));
+      assert.equal(m.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations,0);
+      heldConfirmation.resolve(next);heldConfirmation=undefined;await flush();
+      assert.equal(stateReads.length,1,'The retired Ready reply must not retry the old status read');
+      if(name.endsWith('-resuspended')){
+       status(peer,false);emit(fact(13,4,{suspendSerial:2}));await flush();
+       assert.equal(stateReads.length,1,'A later Ready cannot revive the unsubscribed observer');
+      }
+     }else assert.equal(stateReads.length,2,'The same confirmed Ready must recover the failed read without a second broadcast');
+    }
+    if(cancelWakeRetry){
+     assert(!messages.some(x=>x.view?.targetVersion==='99.0.0'));
+    }else if(name==='observe-unsubscribed'){
      const sent=messages.length;emit(fact(12,3,{suspendSerial:2}));await flush();assert.equal(stateReads.length,0);assert.equal(messages.length,sent);
     }else{
      if(name==='observe-replaced'){
@@ -88,8 +108,9 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
      assert.equal(published?.view?.targetVersion,'99.0.0');assert.equal(published.connection,name==='observe-replaced'?'2':'1');
      const sent=messages.length;
      if(!startsSuspended)stateReads[0].resolve(saved('100.0.0','obsolete-installer'));
-     emit({...next,publicationRevision:3});emit({...next,publicationRevision:3});h.emit('power.lifecycleChanged',fact());await flush();
-     assert.equal(stateReads.length,first+1,'Metadata, duplicate Ready and stale Ready cannot issue a new read');
+     const duplicate={...next,publicationRevision:reentrant?4:3,notificationPending:false};
+     emit(duplicate);emit(duplicate);h.emit('power.lifecycleChanged',fact());await flush();
+     assert.equal(stateReads.length,first+1+Number(failedWakeRead),'Metadata, duplicate Ready and stale Ready cannot issue a new read');
      assert.equal(messages.length,sent,'Metadata and obsolete reply must not publish');
      assert(!messages.some(x=>x.view?.targetVersion==='100.0.0'),'Old installer state must never be shown');
     }
@@ -123,12 +144,15 @@ async function runUpdaterHostPowerCases({root,out,selection='all'}){
      installGate.resolve();await flush();assert.equal(messages.filter(x=>x.type==='ymcc-updater').at(-1)?.view?.canInstall,true);
     }else{
      const previous={...current};
-     emit(fact(11,2,{generation:8,suspendSerial:1,known:false,hardwareWritesAllowed:false}));await flush();
-     assert.equal(messages.filter(x=>x.type==='ymcc-updater').at(-1)?.view?.canInstall,false);
-     emit(fact(11,3,{generation:8,suspendSerial:1}));await flush();
+     if(reentrant){emit(fact(10,2,{notificationPending:true}));await flush();}
+     else{
+      emit(fact(11,2,{generation:8,suspendSerial:1,known:false,hardwareWritesAllowed:false}));await flush();
+      assert.equal(messages.filter(x=>x.type==='ymcc-updater').at(-1)?.view?.canInstall,false);
+      emit(fact(11,3,{generation:8,suspendSerial:1}));await flush();
+     }
      assert.equal(installs,0,'Ready must not replay the revoked explicit install');
      assert.equal(messages.filter(x=>x.type==='ymcc-updater').at(-1)?.view?.canInstall,true,'Revoked preflight held the install queue after current Ready');
-     if(name==='held-power-read')assert.equal(oldPowerSignal?.aborted,true,'Only the old read-only power IPC must be aborted');
+     if(name!=='held-game-read')assert.equal(oldPowerSignal?.aborted,true,'Only the old read-only power IPC must be aborted');
      nativeSettled=true;send(2);await flush();
      assert.equal(installs,1,'A fresh confirmation must install before the old read returns');assert.equal(gameReads,2);
      gameGate.resolve(null);nativeGate.resolve(previous);send(1);await flush();

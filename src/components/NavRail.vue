@@ -36,9 +36,8 @@ function railContentFits():boolean {
   const footer=rail?.querySelector('.nav-foot');
   if(!rail||!list||!footer)return true;
   // Measure in the same zoomed coordinate space as the rendered controls.
-  const rootRect=rail.getBoundingClientRect(),listRect=list.getBoundingClientRect();
-  return (!last||last.getBoundingClientRect().bottom<=listRect.bottom+.25)&&
-    footer.getBoundingClientRect().bottom<=rootRect.bottom+.25;
+  if(last&&!(last.getBoundingClientRect().bottom<=list.getBoundingClientRect().bottom+.25))return false;
+  return footer.getBoundingClientRect().bottom<=rail.getBoundingClientRect().bottom+.25;
 }
 function balanceRailPadding(level:number):void {
   if(!level)return;

@@ -32,9 +32,12 @@ class LoaderSessionBudget {
     DWORD pid_=0,account_=0;
     ULONGLONG birth_=0;
 public:
+    bool matchesProcess(const std::wstring& root,DWORD pid,ULONGLONG birth) const noexcept {
+        return pid&&birth&&!root.empty()&&root_==root&&pid_==pid&&birth_==birth;
+    }
     bool observe(const std::wstring& root,DWORD pid,ULONGLONG birth,DWORD account) {
         if(root.empty()||!pid||!birth)return false;
-        if(root_!=root||pid_!=pid||birth_!=birth){root_=root;pid_=pid;birth_=birth;account_=account;return true;}
+        if(!matchesProcess(root,pid,birth)){root_=root;pid_=pid;birth_=birth;account_=account;return true;}
         if(!account||account_==account)return false;
         account_=account;return true;
     }
@@ -71,6 +74,7 @@ struct ConnectionHealth { bool required=false,connected=false; std::string reaso
     std::optional<ULONGLONG> sharedModeObservationAgeMs; // Age of the publication consumed, not of the first positive proof.
     ULONGLONG healthyReadDue=0; // Existing idle deadline, anchored to a reused shared publication.
     ULONGLONG powerGeneration=0; // Presentation scope only.
+    ULONGLONG initialBackendReadDue=0; // One faster shared read; never an action deadline.
 };
 // Calibrated from the 2026-11-03 archive review, not 30-second retry counts.
 // 189 completed rebinds <=5128ms, with none in (7s,90s]; retain the native
@@ -120,6 +124,8 @@ public:
                 check_=health.required&&health.connected&&health.healthyReadDue>now?
                     (std::min)(health.healthyReadDue,now+intervalMs):now+intervalMs;
             }
+            if(health.required&&health.connected&&health.initialBackendReadDue>now)
+                check_=(std::min)(check_,health.initialBackendReadDue);
             return action;
         }
         if(!active_){
@@ -219,35 +225,64 @@ public:
     ULONGLONG elapsed(ULONGLONG now)const{return now>=opened_?now-opened_:0;}
 };
 // This is evidence on the existing Runtime owner, not a second monitor.
-// A verified mirror may survive the official service. Only a definite closed
-// official socket starts its ORIGINAL transport grace; connecting is not a
-// successful reconnect. Exact scope/document changes and real success reset it.
+// A verified mirror may survive the official service. A definite close starts
+// the transport grace; a retained page can also confirm an outage with two
+// fresh connecting observations spanning that same grace. No new read is armed.
 class OfficialBackendRecoveryWindow {
     std::string scope_,document_;
-    ULONGLONG closedAt_=0;
-    std::uint64_t closedPublication_=0;
+    ULONGLONG outageAt_=0;
+    std::uint64_t outagePublication_=0;
+    struct RetainedOpening { std::uint64_t peer=0,publication=0;ULONGLONG since=0; } retainedOpening_;
+    ULONGLONG openingReadDue_=0,openingObservedAt_=0;
+    std::uint64_t openingPublication_=0;
+    void clearDocumentEvidence(){outagePublication_=0;discardRetainedOpening();openingReadDue_=openingObservedAt_=0;openingPublication_=0;}
 public:
     enum class Observation { none,pending,failed,unconfirmed,awaitingPublication };
-    void reset(){scope_.clear();document_.clear();closedAt_=0;closedPublication_=0;}
+    void reset(){scope_.clear();document_.clear();clearDocumentEvidence();}
+    void discardRetainedOpening(){retainedOpening_={};}
+    ULONGLONG initialConnectingRead(ULONGLONG now,std::uint64_t publication,ULONGLONG observedAt){
+        // The caller has current official "connecting" and a verified mirror.
+        // Repeated hints cannot extend this deadline. An independent newer
+        // observation can satisfy it without issuing a duplicate shared read.
+        if(!openingPublication_){
+            openingPublication_=publication;openingObservedAt_=observedAt;
+            openingReadDue_=now+ConnectionRecoveryWindow::evidenceIntervalMs;
+        }else if(publication>openingPublication_&&observedAt>openingObservedAt_)openingReadDue_=0;
+        return openingReadDue_;
+    }
+    void finishInitialConnectingRead(){openingReadDue_=0;}
     Observation observe(const std::string& scope,const std::string& document,ULONGLONG now,
-            bool known,bool connected,bool socketClosed,std::uint64_t publication,ULONGLONG observedAt){
-        if(scope.empty())return closedPublication_?Observation::unconfirmed:Observation::none;
-        if(scope_!=scope){scope_=scope;document_.clear();closedPublication_=0;}
-        if(connected){closedPublication_=0;return Observation::none;}
-        if(!document.empty()&&document_!=document){document_=document;closedPublication_=0;}
-        if(!closedPublication_&&known&&!document.empty()&&socketClosed&&publication){closedPublication_=publication;closedAt_=now;}
-        if(!closedPublication_)return Observation::none;
-        const bool expired=now>=closedAt_&&now-closedAt_>=ConnectionRecoveryWindow::transportGraceMs;
+            bool known,bool connected,bool socketClosed,std::uint64_t publication,ULONGLONG observedAt,std::uint64_t retainedConnectingPeer=0){
+        if(scope.empty()){discardRetainedOpening();return outagePublication_?Observation::unconfirmed:Observation::none;}
+        if(scope_!=scope){scope_=scope;document_.clear();clearDocumentEvidence();}
+        if(!document.empty()&&document_!=document){document_=document;clearDocumentEvidence();}
+        if(connected){outagePublication_=0;discardRetainedOpening();finishInitialConnectingRead();return Observation::none;}
+        if(!outagePublication_){
+            if(known&&!document.empty()&&socketClosed&&publication){outagePublication_=publication;outageAt_=now;discardRetainedOpening();}
+            else if(!retainedConnectingPeer||!known||document.empty()||!publication||!observedAt||observedAt>now)discardRetainedOpening();
+            else if(now-observedAt<ConnectionRecoveryWindow::intervalMs){
+                // An aging cache entry may be seen before the normal read
+                // returns. It neither confirms an outage nor erases the seed.
+                if(retainedOpening_.peer!=retainedConnectingPeer)retainedOpening_={retainedConnectingPeer,publication,now};
+                else if(publication>retainedOpening_.publication&&observedAt>=retainedOpening_.since&&
+                        observedAt-retainedOpening_.since>=ConnectionRecoveryWindow::transportGraceMs){
+                    outagePublication_=retainedOpening_.publication;outageAt_=retainedOpening_.since;discardRetainedOpening();
+                }
+            }
+        }
+        if(!outagePublication_)return Observation::none;
+        finishInitialConnectingRead();
+        const bool expired=now>=outageAt_&&now-outageAt_>=ConnectionRecoveryWindow::transportGraceMs;
         // Unknown proof grants no page operation and never refills this deadline.
         // Past the fast window it parks on the original idle cadence until
         // current proof returns; the old fault is retained, not marked healthy.
         if(!known||document.empty())return expired?Observation::unconfirmed:Observation::pending;
         // A follow-up read completed inside the grace cannot certify failure
-        // after it, even when its publication arrived late or is newer than Closed.
+        // after it, even when its publication arrived late or is newer than the first observation.
         if(!expired)return Observation::pending;
-        const bool observedAfterGrace=observedAt>=closedAt_&&observedAt<=now&&
-            observedAt-closedAt_>=ConnectionRecoveryWindow::transportGraceMs;
-        return publication>closedPublication_&&observedAfterGrace?Observation::failed:Observation::awaitingPublication;
+        const bool observedAfterGrace=observedAt>=outageAt_&&observedAt<=now&&
+            observedAt-outageAt_>=ConnectionRecoveryWindow::transportGraceMs;
+        return publication>outagePublication_&&observedAfterGrace?Observation::failed:Observation::awaitingPublication;
     }
 };
 // Local launch refusals are not broken Steam documents. Recheck on the same

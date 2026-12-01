@@ -8,7 +8,7 @@ let graphSerial=0,timerFixtureSerial=0;
 export const field=JSON.parse(fs.readFileSync(path.join(import.meta.dirname,'trainer_ready_tmnt_20261022.json'),'utf8'));
 export const flush=async()=>{for(let i=0;i<160;i++)await Promise.resolve();};
 const mocks={
- 'api.ts': `const f=globalThis.fx;export const powerLifecycle={get:async()=>{if(f.powerHook)await f.powerHook();return {...f.power};}};export const app={powerControlDir:async()=>f.powerDir,dataDir:async()=>f.dataDir,exeDir:async(timeoutMs)=>{f.metadataTimeouts.push(timeoutMs);return f.appDirectoryHook?f.appDirectoryHook():f.appDir;}};export const fs={exists:async p=>f.files.has(f.norm(p)),readTextFile:async(p,max)=>{f.reads.push({p,max});if(f.readHook)await f.readHook(p);if(!f.files.has(f.norm(p)))throw Error('missing');return f.files.get(f.norm(p));},sha256File:async p=>{f.hashes.push(p);if(f.hashHook)return f.hashHook(p);if(!f.files.has(f.norm(p)))throw Error('missing hash file');return f.hashValues.get(f.norm(p));},mkdir:async p=>{f.writes.push(['mkdir',p]);return true;},writeTextFileAtomic:async(p,s)=>{f.writes.push(['write',p]);f.put(p,s);},remove:async p=>{f.writes.push(['remove',p]);f.files.delete(f.norm(p));}};export const shell={hidden:async(p,a,timeoutMs)=>{f.dispatchTimeouts.push(timeoutMs);f.workers.push(a);if(f.workerHook)return f.workerHook(p,a);throw Error('Unexpected worker');},execute:async p=>{f.launches.push(p);throw Error('Unexpected process');}};`,
+ 'api.ts': `const f=globalThis.fx;export const powerLifecycle={get:(timeout,signal)=>f.readTrainerPower(timeout,signal)};export const app={powerControlDir:async()=>f.powerDir,dataDir:async()=>f.dataDir,exeDir:async(timeoutMs)=>{f.metadataTimeouts.push(timeoutMs);return f.appDirectoryHook?f.appDirectoryHook():f.appDir;}};export const fs={exists:async p=>f.files.has(f.norm(p)),readTextFile:async(p,max,options)=>{f.reads.push({p,max});if(f.readHook)await f.readHook(p,options);if(!f.files.has(f.norm(p)))throw Error('missing');return f.files.get(f.norm(p));},sha256File:async p=>{f.hashes.push(p);if(f.hashHook)return f.hashHook(p);if(!f.files.has(f.norm(p)))throw Error('missing hash file');return f.hashValues.get(f.norm(p));},mkdir:async p=>{f.writes.push(['mkdir',p]);return true;},writeTextFileAtomic:async(p,s)=>{f.writes.push(['write',p]);f.put(p,s);},remove:async p=>{f.writes.push(['remove',p]);f.files.delete(f.norm(p));}};export const shell={hidden:async(p,a,timeoutMs)=>{f.dispatchTimeouts.push(timeoutMs);f.workers.push(a);if(f.workerHook)return f.workerHook(p,a);throw Error('Unexpected worker');},execute:async p=>{f.launches.push(p);throw Error('Unexpected process');}};`,
  'gamedetect.ts': `const f=globalThis.fx;export const cleanGameTitle=s=>s.trim();export const detectedGameName=g=>g?.title||g?.name||'';export const isGameStatusCurrent=()=>f.gameCurrent&&f.game!==null;export const isCurrentGameTarget=t=>isGameStatusCurrent()&&!!t&&t.pid===f.game.pid&&String(t.processCreated)===String(f.game.processCreated)&&(!t.path||t.path.toLowerCase()===f.game.path.toLowerCase())&&(!t.identityGeneration||!f.game.identityGeneration||t.identityGeneration===f.game.identityGeneration);export const subscribeGameTargetReadiness=cb=>{f.readinessListeners.add(cb);cb(isGameStatusCurrent());return()=>f.readinessListeners.delete(cb);};`,
  'gamePolicyTarget.ts': `const f=globalThis.fx;export const getPolicyGame=()=>f.game;export const subscribePolicyGameStatus=cb=>{f.listeners.add(cb);cb(f.game);return()=>f.listeners.delete(cb)};`,
  'settingsRepository.ts': `export const getSettingsGeneration=()=>globalThis.fx.generation;`,
@@ -34,7 +34,19 @@ export async function createTrainerRecoveryFixture({ownerSource=null,recoverySou
  // records observer ownership without changing source facts or business timers.
  fx.sharedPowerClock={setTimeout(fn,ms){const id=++fx.nextTimer;fx.sharedTimers.set(id,{fn,at:fx.now+ms});if(traceTimers)timerTrace.push({operation:'create',owner:'public-observer',id,ms,at:fx.now+ms,stack:new Error().stack,callback:String(fn)});return id;},clearTimeout(id){if(traceTimers)timerTrace.push({operation:'clear',owner:'public-observer',id,existed:fx.sharedTimers.has(id)});fx.sharedTimers.delete(id);}};
  fx.put=(p,s)=>fx.files.set(fx.norm(p),s);
- fx.invoke=async(command,args,deadline)=>{if(fx.disposed)throw Error('Fixture IPC after disposal');fx.nativeReads.push({command,args,deadline});if(command==='power.lifecycle')return fx.powerReadHook?fx.powerReadHook():structuredClone(fx.power);if(command!=='game.detect')throw Error('Unexpected fixture IPC '+command);return structuredClone(fx.nativeSnapshot);};
+ fx.readTrainerPower=async(timeout,signal)=>{
+  if(signal?.aborted)throw Error('IPC request retired');
+  const reply=Promise.resolve(fx.powerHook?.(timeout,signal));
+  if(!signal){await reply;return {...fx.power};}
+  let abort;
+  const retired=new Promise((_,reject)=>{
+   abort=()=>reject(Error('IPC request retired'));
+   if(signal.aborted)abort();else signal.addEventListener('abort',abort,{once:true});
+  });
+  try{await Promise.race([reply,retired]);return {...fx.power};}
+  finally{signal.removeEventListener('abort',abort);}
+ };
+ fx.invoke=async(command,args,deadline)=>{if(fx.disposed)throw Error('Fixture IPC after disposal');fx.nativeReads.push({command,args,deadline});if(command==='power.lifecycle')return fx.powerReadHook?fx.powerReadHook(deadline):structuredClone(fx.power);if(command!=='game.detect')throw Error('Unexpected fixture IPC '+command);return structuredClone(fx.nativeSnapshot);};
  fx.registerTask=(key,interval,run,options)=>{if(fx.scheduled.has(key))throw Error('Duplicate shared scheduler owner '+key);const task={interval,run,next:fx.now+interval};fx.scheduled.set(key,task);if(options?.runImmediately)void Promise.resolve().then(run);return()=>fx.scheduled.delete(key);};
  fx.dispose=()=>{if(traceTimers&&!fx.disposed){const directory=process.env.YMCC_TRAINER_TIMER_OWNER_DIR;fs.mkdirSync(directory,{recursive:true});fs.writeFileSync(path.join(directory,String(timerFixture).padStart(4,'0')+'.json'),JSON.stringify({timerTrace,remaining:[...fx.timers].map(([id,row])=>({id,at:row.at})),remainingShared:[...fx.sharedTimers].map(([id,row])=>({id,at:row.at})),nativeReads:fx.nativeReads,power:fx.power},null,2),{flag:'wx'});}fx.disposed=true;fx.timers.clear();fx.sharedTimers.clear();fx.scheduled.clear();fx.events.clear();fx.listeners.clear();fx.readinessListeners.clear();};
 
@@ -72,7 +84,7 @@ export async function runTrainerNotificationSequenceCases({test,caseOnly=null}) 
   const ready={known:true,phase:'ready',generation:8,publicationRevision:10,observedNotificationSequence:21,suspendSerial:4,inputReady:false,hardwareWritesAllowed:true,notificationPending:false};
   f.fx.power={...ready};const stop=f.lifecycle.subscribeTrainerLifecycle(event=>events.push(event));await flush();
   const emit=async state=>{f.fx.power={...state};for(const cb of [...(f.fx.events.get('ipc:power.lifecycleChanged')||[])])cb({type:'ipc:power.lifecycleChanged',detail:{...state}});await flush();};
-  let release,stopRecovery,pending;
+  let release,stopRecovery,pending,stopReplacement,restartEvidence,expectedRestartListeners;
   try{
    assert.equal(f.sharedPower.getSharedPowerLifecycle().observedNotificationSequence,21);
    const initial=f.lifecycle.getTrainerLifecycleEpoch();
@@ -150,7 +162,8 @@ export async function runTrainerNotificationSequenceCases({test,caseOnly=null}) 
     await assert.rejects(f.lifecycle.assertTrainerPowerReady(initial,8),/电源|取消/);
     assert.equal(f.sharedPower.getSharedPowerLifecycle().phase,'ready','unordered read cannot replace public authority');
     const held=new Promise(resolve=>release=resolve);
-    f.fx.powerHook=()=>held;
+    let heldSignal;
+    f.fx.powerHook=(_timeout,signal)=>{heldSignal=signal;return held;};
     let retired=false;
     pending=assert.rejects(f.lifecycle.assertTrainerPowerReady(initial,8),/电源|取消/).then(()=>{retired=true;});
     f.fx.powerHook=null;f.fx.power=suspended;
@@ -158,6 +171,7 @@ export async function runTrainerNotificationSequenceCases({test,caseOnly=null}) 
     await flush();
     assert.equal(f.sharedPower.getSharedPowerLifecycle().suspendSerial,5,'direct receipt must hand the new suspend to the public source');
     assert(retired,'public suspend must retire another old trainer read before its reply');
+    assert.equal(heldSignal?.aborted,true,'public suspend must cancel the old trainer transport wait before its reply');
     assert.deepEqual(events,['ipc:power.suspended']);
     assert.equal(f.fx.timers.size,1,'the public retry owns recovery when both notifications are missing');
     f.fx.power={...ready,publicationRevision:12,observedNotificationSequence:23,suspendSerial:5};
@@ -166,6 +180,12 @@ export async function runTrainerNotificationSequenceCases({test,caseOnly=null}) 
     assert.equal(await f.lifecycle.assertTrainerPowerReady(f.lifecycle.getTrainerLifecycleEpoch(),8),8);
     f.fx.power=suspended;release();await flush();
     assert.equal(f.sharedPower.getSharedPowerLifecycle().phase,'ready','retired result cannot reintroduce suspend');
+    const afterDispose=new Promise(resolve=>release=resolve);
+    f.fx.powerHook=(_timeout,signal)=>{heldSignal=signal;return afterDispose;};
+    pending=assert.rejects(f.lifecycle.assertTrainerPowerReady(f.lifecycle.getTrainerLifecycleEpoch(),8),/电源|取消/);
+    stop();
+    assert.equal(heldSignal?.aborted,true,'last trainer owner must cancel its remaining transport wait');
+    await pending;pending=null;release();await flush();
     assert.equal(f.fx.workers.length+f.fx.launches.length+f.fx.writes.length,0);
    }else if(kind==='held-launch'){
     f.fx.seedIndex();const game=structuredClone(field.game);f.fx.select(game);
@@ -205,6 +225,30 @@ export async function runTrainerNotificationSequenceCases({test,caseOnly=null}) 
      assert.deepEqual(after,['ipc:power.observationChanged','ipc:power.suspending','ipc:power.resumed','confirmed-ready']);
      assert.equal(f.fx.workers.length,0);assert.equal(f.fx.writes.length,0);
     }finally{later();first();}
+    const oldEpoch=f.lifecycle.getTrainerLifecycleEpoch();
+    expectedRestartListeners={recoveringListeners:f.fx.events.get('ipc:webview.recovering').size,
+        pagehideListeners:f.fx.events.get('pagehide').size};
+    const closed={...ready,phase:'suspended',generation:11,suspendSerial:7,publicationRevision:17,
+        observedNotificationSequence:28,hardwareWritesAllowed:false};
+    const replacement=[];
+    const held=new Promise(resolve=>release=resolve);
+    f.fx.powerHook=(_timeout,signal)=>{
+     signal.addEventListener('abort',()=>{
+      f.fx.power={...closed};
+      stopReplacement=f.lifecycle.subscribeTrainerLifecycle(event=>replacement.push(event),()=>replacement.push('confirmed-ready'));
+     },{once:true});
+     return held;
+    };
+    pending=assert.rejects(f.lifecycle.assertTrainerPowerReady(oldEpoch,11),/电源|取消/);
+    stop();
+    f.fx.powerHook=null;
+    await pending;pending=null;
+    await flush();
+    const beforeWake=[...replacement];
+    const recoveringListeners=f.fx.events.get('ipc:webview.recovering')?.size??0;
+    const pagehideListeners=f.fx.events.get('pagehide')?.size??0;
+    await emit({...ready,generation:12,suspendSerial:7,publicationRevision:18,observedNotificationSequence:29});
+    restartEvidence={beforeWake,recoveringListeners,pagehideListeners,afterWake:[...replacement]};
    }else if(kind==='cycles'){
     let sequence=21,revision=10;
     for(let n=0;n<32;n++){
@@ -215,9 +259,15 @@ export async function runTrainerNotificationSequenceCases({test,caseOnly=null}) 
     assert.equal(f.fx.workers.length,0);assert.equal(f.fx.writes.length,0);assert.equal(f.fx.timers.size,0);
    }
   }finally{
-   release?.();if(pending)await pending;stopRecovery?.();stop();await flush();
-   assert.equal(f.fx.timers.size,0,'trainer timers returned before fixture disposal');assert.equal(f.fx.listeners.size,0);assert.equal(f.fx.readinessListeners.size,0);assert.equal([...f.fx.events.values()].reduce((n,s)=>n+s.size,0),0,'trainer subscriptions returned before fixture disposal');
-   f.fx.dispose();
+   release?.();if(pending)await pending;stopRecovery?.();stopReplacement?.();stop();await flush();
+   const remainingListeners=[...f.fx.events.values()].reduce((n,s)=>n+s.size,0);
+   try{
+    if(restartEvidence)assert.deepEqual({...restartEvidence,remainingListeners},{
+        beforeWake:['ipc:power.suspended'],...expectedRestartListeners,
+        afterWake:['ipc:power.suspended','ipc:power.resumed','confirmed-ready'],remainingListeners:0},
+        'last Trainer release must retire only the old owner; a reentrant subscription must read current power and retain its cleanup');
+    assert.equal(f.fx.timers.size,0,'trainer timers returned before fixture disposal');assert.equal(f.fx.listeners.size,0);assert.equal(f.fx.readinessListeners.size,0);assert.equal(remainingListeners,0,'trainer subscriptions returned before fixture disposal');
+   }finally{f.fx.dispose();}
   }
  });
  return {actualSharedSource:true,actualLifecycle:true,actualOwner:true,actualRecovery:true,cases:caseOnly?1:kinds.length};
@@ -229,10 +279,12 @@ export async function runTrainerPowerHardeningCases({test,lifecycleSource=null})
  async function fixture(){
   const f=await createTrainerRecoveryFixture({lifecycleSource}),pending=[];
   f.fx.power={...ready};f.fx.autoEnabled=true;
+  f.fx.game=structuredClone(field.game);
   f.fx.powerReadHook=()=>new Promise((resolve,reject)=>pending.push({resolve,reject}));
   const stop=f.auto.startGameTrainerAutoPrepare();await flush();
   const reply=async value=>{assert(pending.length,'owned power read expected');pending.shift().resolve(value);await flush();};
   await reply({...ready});
+  f.fx.reads.length=0;
   const cleanup=async()=>{stop();while(pending.length)pending.shift().resolve({...ready});await flush();
    assert.equal(f.fx.timers.size,0,'timers returned before fixture disposal');assert.equal(f.fx.listeners.size,0);assert.equal(f.fx.readinessListeners.size,0);
    assert.equal([...f.fx.events.values()].reduce((n,s)=>n+s.size,0),0,'all actual consumer subscriptions returned');
@@ -258,13 +310,18 @@ export async function runTrainerPowerHardeningCases({test,lifecycleSource=null})
   try{
    const catalogDueAt=f.fx.now+30000;
    assert([...f.fx.timers.values()].some(t=>t.at===catalogDueAt),'original Auto catalog deadline exists');
-   f.fx.emit('ipc:webview.recovering');await flush();
-   f.fx.emit('ipc:webview.recovering');await flush();
-   await x.reply({...ready});assert.equal(f.fx.timers.size,1,'superseded read only leaves the shared retry');
-   assert.equal([...f.fx.timers.values()][0].at-f.fx.now,1000);
-   await f.fx.advance(1000);await x.reply({...ready});
+   f.fx.emit('ipc:webview.recovering',14);await flush();
+   const old=x.pending.shift();assert(old,'original recovery read is still pending');
+   f.fx.emit('ipc:webview.recovering',15);await flush();
+   assert.equal(x.pending.length,1,'new recovery reads before the old IPC returns');
+   assert.equal(f.fx.timers.size,0,'no catalog or retry timer before fresh admission');
+   await x.reply({...ready});
    assert([...f.fx.timers.values()].some(t=>t.at===catalogDueAt),'recovery preserves the original catalog deadline');
-   f.fx.emit('ipc:webview.recovering');await flush();
+   const timers=[...f.fx.timers.keys()];
+   old.resolve({...ready,publicationRevision:99});await flush();
+   assert.deepEqual([...f.fx.timers.keys()],timers,'retired completion cannot rearm the actual catalog');
+   assert.equal(f.sharedPower.getSharedPowerLifecycle().publicationRevision,1);
+   f.fx.emit('ipc:webview.recovering',16);await flush();
   }finally{await x.cleanup();}
  });
  await test('hardening trainer: a Ready publication during recovery cannot substitute for this read',async()=>{
@@ -281,7 +338,52 @@ export async function runTrainerPowerHardeningCases({test,lifecycleSource=null})
    assert([...f.fx.timers.values()].some(t=>t.at===catalogDueAt),'recovery preserves the original catalog deadline');
   }finally{await x.cleanup();}
  });
- return {actualAuto:true,actualRecovery:true,actualLifecycle:true,cases:3};
+ await test('hardening trainer: catalog resumes without a retired advisory read',async()=>{
+  for(const ending of ['wake','off','next-suspend']){
+   const x=await fixture(),{f}=x;
+   let releaseOld,releaseCurrent,oldSignal,currentSignal;
+   try{
+    f.fx.seedIndex();f.fx.select(structuredClone(field.game));await flush();
+    const schedulePath=f.fx.dataDir+'\\trainer-cache\\catalog-schedule.json';
+    const script=f.fx.powerDir+'\\YeManTrainerPrepare.ps1';
+    const store=dueAt=>f.fx.put(schedulePath,JSON.stringify({schema:1,script,checkedAt:f.fx.now,dueAt}));
+    const reads=()=>f.fx.reads.filter(row=>row.p===schedulePath).length;
+    let attempts=0;
+    f.fx.readHook=(p,options)=>{
+     if(p!==schedulePath)return;
+     if(++attempts===1){oldSignal=options?.signal;return new Promise(resolve=>{releaseOld=resolve;});}
+     currentSignal=options?.signal;
+     if(attempts===2&&ending==='next-suspend')return new Promise(resolve=>{releaseCurrent=resolve;});
+    };
+    await f.fx.advance(30000);
+    assert.equal(reads(),1,'original catalog read must be in flight');
+    const publish=state=>{
+     for(const cb of [...f.fx.events.get('ipc:power.lifecycleChanged')])cb({type:'ipc:power.lifecycleChanged',detail:state});
+    };
+    const suspended={...ready,generation:8,publicationRevision:2,phase:'suspended',inputReady:false,hardwareWritesAllowed:false};
+    publish(suspended);await flush();
+    assert.equal(reads(),1,'public denial must stop catalog work');
+    if(ending==='off'){f.fx.autoEnabled=false;f.fx.emit('ui-settings:changed');}
+    const current={...ready,generation:8,publicationRevision:3};
+    store(f.fx.now+90000);
+    publish(current);await flush();await f.fx.advance(0);
+    if(ending==='off')assert.equal(reads(),1,'OFF prevents a successor read');
+    else assert.equal(reads(),2,'current Ready must read the advisory deadline before the retired read returns');
+    assert.equal(oldSignal?.aborted,true,'retirement reaches the original file IPC');
+    if(ending==='next-suspend'){
+     publish({...suspended,generation:9,publicationRevision:4});await flush();
+     assert.equal(currentSignal?.aborted,true,'the next sleep also retires the file IPC');
+     releaseCurrent();await flush();
+    }
+    const deadlines=[...f.fx.timers.values()].map(timer=>timer.at);
+    if(ending==='wake')assert(deadlines.includes(f.fx.now+90000),'current receipt supplies the durable deadline');
+    store(f.fx.now+180000);releaseOld();await flush();
+    assert.deepEqual([...f.fx.timers.values()].map(timer=>timer.at),deadlines,'late result cannot reschedule the catalog');
+    assert.equal(f.fx.workers.length,0,'reading the deadline never starts a worker');
+   }finally{releaseCurrent?.();releaseOld?.();await x.cleanup();}
+  }
+ });
+ return {actualAuto:true,actualRecovery:true,actualLifecycle:true,cases:4};
 }
 
 // Only the newly reported diagnostic-Ready/public-admission boundary.
@@ -290,11 +392,13 @@ export async function runTrainerReadyAdmissionCase({test,powerSource=null}) {
   const f=await createTrainerRecoveryFixture({powerSource}),pending=[];
   const ready={known:true,phase:'ready',generation:8,publicationRevision:10,inputReady:false,hardwareWritesAllowed:true,notificationPending:false};
   f.fx.power={...ready};f.fx.autoEnabled=true;
+  f.fx.game=structuredClone(field.game);
   f.fx.powerReadHook=()=>new Promise(resolve=>pending.push(resolve));
   const stop=f.auto.startGameTrainerAutoPrepare();
   const reply=async state=>{assert(pending.length,'owned read expected');pending.shift()(state);await flush();};
   try{
    await flush();await reply(ready);
+   f.fx.reads.length=0;
    const catalogDueAt=f.fx.now+30000;
    assert([...f.fx.timers.values()].some(t=>t.at===catalogDueAt),'controller absence does not hold Auto');
    f.fx.emit('ipc:webview.recovering');await flush();

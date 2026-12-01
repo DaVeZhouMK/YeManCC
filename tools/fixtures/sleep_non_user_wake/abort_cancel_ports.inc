@@ -229,8 +229,9 @@ static void inputHostRequestPowerRearm(unsigned long long generation,const char*
 [[maybe_unused]] static void appendFanLifecycleLog(const char*,const json&){}
 [[maybe_unused]] static void fanHostScheduleEmergencyResume(unsigned long long generation){++fanResumeCalls;fanResumeGeneration=generation;}
 [[maybe_unused]] static unsigned long long currentFanPowerGeneration(){return currentPowerGeneration();}
-static void ipc_emit(const char* event,const json&){
- if(std::string_view(event)=="gameMedia.resume-ready")++readyNotices;
+static json mediaReadyNotice;
+static void ipc_emit(const char* event,const json& value){
+ if(std::string_view(event)=="gameMedia.resume-ready"){++readyNotices;mediaReadyNotice=value;}
  if(std::string_view(event)=="fan.resume-ready")++fanResumeCalls;
 }
 [[maybe_unused]] static void deckySidebarResumeAfterIntent(unsigned long long){}
@@ -686,13 +687,16 @@ int main(int argc,char** argv){try{
     const bool superseding=selectedEvent=="new506-user"||selectedEvent=="new506-nonuser"||selectedEvent=="partial-running-confirmation"||selectedEvent=="unknown-running-confirmation"||selectedEvent=="new-suspend"||selectedEvent=="new-query"||selectedEvent=="exit";
     const bool early=selectedStage!="nt-return"&&selectedStage!="trace-log"&&selectedStage!="episode-close"&&selectedStage!="gate-open-log";
     const bool safe=!fanResumeCalls&&(!superseding||(!fixtureNativePowerAdmitted()&&!rearmCalls&&!readyNotices&&!sharedReadyCalls&&(selectedStage=="gate-open-log"||phase!=PowerLifecycle::Ready)&&(!early||resumeCalls==0)));
-    const bool normal=superseding||(resumeCalls==(keepResumeFailure?0U:1U)&&rearmCalls==1&&readyNotices==1&&sharedReadyCalls==1&&sharedReadyGeneration==g_powerGeneration&&phase==PowerLifecycle::Ready&&fixtureNativePowerAdmitted());
+    const bool mediaScopeMatches=mediaReadyNotice==json{{"generation",currentPowerGeneration()},{"source","sleep-intent-canceled"},
+        {"readbackScope",{{"suspendSerial",g_sharedPowerSuspendSerial.load()},{"notificationSequence",g_sleepPowerDispatch.observedSequence()}}}};
+    const bool normal=superseding||(resumeCalls==(keepResumeFailure?0U:1U)&&rearmCalls==1&&readyNotices==1&&mediaScopeMatches&&sharedReadyCalls==1&&sharedReadyGeneration==g_powerGeneration&&phase==PowerLifecycle::Ready&&fixtureNativePowerAdmitted());
     const bool steamCancelExpected=queryCancel&&!superseding;
     const bool steamCancelMatches=steamCancelCalls==(steamCancelExpected?1u:0u)&&steamCancelAtReady==steamCancelExpected;
     const bool delivered=!raced||eventPublished;
     const bool leaseDirectoriesReturned=files.finish();
     std::cout<<json({{"ntCallsWithBothLeases",ntCallsWithBothLeases},{"leaseDirectoriesReturned",leaseDirectoriesReturned},
         {"steamCancelCalls",steamCancelCalls},{"steamCancelAtReady",steamCancelAtReady},{"steamCancelMatches",steamCancelMatches},
+        {"mediaReadyNotice",mediaReadyNotice},{"mediaScopeMatches",mediaScopeMatches},
         {"settlementQueries",WakeGameResume::queryCalls},{"rawHardwareAllowed",hardwareWriteAllowed()},{"effectiveHardwareAllowed",fixtureNativePowerAdmitted()},{"ntCalls",ntCalls},{"focusCalls",focusCalls},{"markerRemovals",markerRemovals},{"suspendCount",suspendCount},{"operationHeldAtPublication",operationHeld},{"stage",selectedStage},{"event",selectedEvent},{"callbackPublished",delivered},{"resumeCalls",resumeCalls},{"rearmCalls",rearmCalls},{"readyNotices",readyNotices},{"gateOpenCalls",gateOpenCalls},{"phase",static_cast<int>(phase)},{"safe",safe},{"normal",normal},{"originalEntry",g_sgLatestSleepEntryFileTime.load()},{"originalWake",g_sgOriginalPowerButtonWakeFileTime.load()},{"taskGeneration",g_sgTask.generation},{"markerOwned",ownedTarget.markerOwned},{"pendingSuspend",g_sleepPowerDispatch.pendingSuspend()},{"physicalCalls",0}}).dump()<<'\n';
     return delivered&&safe&&normal&&steamCancelMatches&&leaseDirectoriesReturned&&ntCallsWithBothLeases==ntCalls&&!(suspendCount>0&&!markerFile)&&!(selectedEvent=="unknown-running-confirmation"&&!ownedTarget.markerOwned)?0:2;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 3;}}

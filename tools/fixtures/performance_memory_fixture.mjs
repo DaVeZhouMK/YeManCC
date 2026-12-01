@@ -24,6 +24,48 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
   const custom=ports.initialCustom?clone(ports.initialCustom):{version:1,entries:dedicated?{'game.exe':{displayName:'Game',enabled:true,controls:clone(controls)}}:{},rtss:{}};
   const customPath='C:\\SOFT\\YeMan\\PowerControl\\game-custom.json'.replace(/\\\\/g,'\\');
   const files=new Map(ports.customDocuments??[[customPath,JSON.stringify(custom)]]),effects=[],hardwareWrites=[],schemeAttempts=[],corePolicyCalls=[];
+  let writeTicket=0,writeState='unknown',writeScope,writeDeadline=0;
+  const writeSettledListeners=new Set();
+  const publishWriteSettled=ticket=>{for(const listener of writeSettledListeners)listener(ticket);};
+  const sameScope=(left,right)=>JSON.stringify(left)===JSON.stringify(right);
+  const assertScope=scope=>{if(scope)assert(sameScope(scope,sharedPower.sharedPowerWriteScope(sharedPower.getSharedPowerLifecycle())),'fixture-stale-power-scope');};
+  const inspectWrite=scope=>{
+    assertScope(scope);
+    if(writeState==='reserved'&&(Date.now()>=writeDeadline||scope&&writeScope&&!sameScope(scope,writeScope)))writeState='retired';
+    return {ticket:writeTicket,state:writeState,remainingMs:writeState==='reserved'?Math.max(1,writeDeadline-Date.now()):0};
+  };
+  const customFs={
+    exists:async p=>files.has(p),
+    readTextFile:async(p,_maxBytes,options)=>{await ports.beforeCustomRead?.(p,options);if(ports.customReadFailure)throw Error('fixture-custom-read-denied');return files.get(p)},
+    gameCustomWriteTicket:async(_timeout,scope)=>{
+      assertScope(scope);
+      if(['running','reserved'].includes(inspectWrite().state))return 0;
+      writeScope=scope;writeDeadline=Date.now()+8000;writeState='reserved';return ++writeTicket;
+    },
+    gameCustomWriteStatus:async(ticket,_timeout,signal)=>{
+      const state=ticket===writeTicket?(writeState==='reserved'?writeState='retired':writeState):ticket<writeTicket?'superseded':'unknown';
+      return (await ports.customWriteStatus?.({ticket,state},signal))??{ticket,state};
+    },
+    gameCustomWriteCurrent:async(_timeout,_signal,scope)=>{
+      const snapshot=inspectWrite(scope);
+      return (await ports.customWriteCurrent?.(snapshot))??snapshot;
+    },
+    onGameCustomWriteSettled:listener=>{writeSettledListeners.add(listener);return()=>writeSettledListeners.delete(listener);},
+    writeTextFileAtomic:async(p,v,_timeout,options)=>{
+      const ticket=options?.gameCustomWriteTicket;
+      if(ticket!==undefined){
+        await ports.beforeCustomWriteStart?.(p);
+        assertScope(options?.powerScope);
+        if(ticket!==writeTicket||inspectWrite().state!=='reserved'||!sameScope(writeScope,options?.powerScope))throw Error('fixture-write-not-admitted');
+        writeState='running';
+      }
+      try{await ports.beforeCustomWriteCommit?.(p);effects.push('file-save');files.set(p,v);if(ticket!==undefined)writeState='committed';}
+      catch(error){if(ticket!==undefined)writeState='failed';throw error;}
+      finally{if(ticket!==undefined&&ports.deliverCustomWriteHint?.(ticket)!==false)publishWriteSettled(ticket);}
+      await ports.afterCustomWrite?.(p);
+    },
+    writeTextFile:async(p,v)=>{effects.push('file-save');files.set(p,v)},
+  };
   let floating=float,ownerLease=null,ownerSide=null,ownerWatts=0,activeScheme='test-yeman',switchFailure=false;
   const gameListeners=new Set();
   const sourceMode={value:side};
@@ -39,16 +81,21 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
     getSettingsSectionRevision:key=>{const json=JSON.stringify(settings[key]??{}),previous=sectionRevisions.get(key);if(!previous||previous.json!==json)sectionRevisions.set(key,{json,revision:(previous?.revision||0)+1});return sectionRevisions.get(key).revision},
     assertSettingsGeneration:g=>assert.equal(g,ports.generation??1),mergeSettings:(a,b)=>({...a,...b}),
     readSettingsSection:async key=>{if(ports.beforeSettingsRead)await ports.beforeSettingsRead(key);return clone(settings[key]||{});},
+    readPerformanceScheduleSettings:async includeStartupSettings=>{
+      const document=await repo.loadSettings();
+      return {performanceSchedule:document.performanceSchedule??{},bootMode:document.extensions?.bootModes?.current??null,
+        activeBoot:document.extensions?.bootModesActiveBoot??null,startupSettings:includeStartupSettings?document:undefined};
+    },
     saveSettingsSection:async(key,value)=>{effects.push('settings-save');settings[key]=clone(value)},
     replaceSettingsSection:async(key,value)=>{effects.push('settings-save');settings[key]=clone(value)},
     updateSettings:async mutate=>{const next=clone(settings);mutate(next);await ports.beforeSettingsCommit?.(clone(next));effects.push('settings-save');settings=next}};
   const currentGame=t=>!!game&&game.pid===t.pid&&game.processCreated===t.processCreated&&game.path.toLowerCase()===String(t.path||'').toLowerCase()&&game.identityGeneration===t.identityGeneration;
-  const readinessListeners=new Set(),monitorListeners=new Set();
+  const readinessListeners=new Set(),monitorListeners=new Set(),monitorControlListeners=new Set();
   const gameDetection={detectGame:async()=>game,isGameStatusCurrent:()=>ports.gameReady!==false,isCurrentGameTarget:currentGame,validateGameTarget:async t=>currentGame(t),subscribeGameTargetReadiness:callback=>{readinessListeners.add(callback);return()=>readinessListeners.delete(callback)}};
-  const targets={getPolicyGame:()=>game,detectPolicyGame:async()=>game,gamePolicyKey:g=>g.name.toLowerCase(),isPolicyTargetCurrent:t=>!!game&&game.pid===t.pid&&game.processCreated===t.processCreated};
-  const yeman={detectPerformanceTemplate:async()=>ports.template??'portable',detectPowerMode:async()=>sourceMode.value,detectPowerModeReliable:async()=>sourceMode.value,
+  const targets={getPolicyGame:()=>game,detectPolicyGame:async()=>{await ports.beforePolicyGameRead?.();return game},gamePolicyKey:g=>g.name.toLowerCase(),isPolicyTargetCurrent:t=>!!game&&game.pid===t.pid&&game.processCreated===t.processCreated};
+  const yeman={detectPerformanceTemplate:async()=>ports.template??'portable',detectPowerMode:async()=>sourceMode.value,detectPowerModeReliable:async()=>{await ports.beforeReliablePowerModeRead?.();return sourceMode.value},
     getTdpHardwareMinimum:()=>ports.tdpMinimum??2,getTdpHardwareMaximum:()=>150,getTdpExecutionCapability:async()=>({selected:'offline-fixture'}),
-    getActiveScheme:async()=>activeScheme,ensureSelectedPowerScheme:async(key,current)=>{
+    getActiveScheme:async reader=>{const read=async signal=>{await ports.beforeActiveSchemeRead?.(signal);return activeScheme};return reader?reader.read(read):read()},ensureSelectedPowerScheme:async(key,current)=>{
       assert(['yeman','besteff','bal','bestperf'].includes(key));
       const attempt={key,accepted:false};schemeAttempts.push(attempt);
       await ports.beforeSelectedScheme?.(key);
@@ -58,7 +105,7 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
       if(activeScheme!==desired){activeScheme=desired;effects.push('selected-scheme');hardwareWrites.push({kind:'selected-scheme',key});}
     },PW:{YEMAN:'test-yeman',WIN_BAL:'test-balanced'},
     switchScheme:async key=>{assert.equal(key,'bal');effects.push('windows-balanced');if(switchFailure)throw Error('overlay rejected');activeScheme='test-balanced';hardwareWrites.push({kind:'balanced'});},ensureRememberedYemanSchemeActive:async()=>effects.push('ensure-scheme'),
-    setActiveScheme:async guid=>{activeScheme=guid;effects.push('set-active');hardwareWrites.push({kind:'active-scheme',guid})},detectCoreArchitecture:async()=>({heterogeneous:true}),
+    setActiveScheme:async guid=>{activeScheme=guid;effects.push('set-active');hardwareWrites.push({kind:'active-scheme',guid})},detectCoreArchitecture:async signal=>{await ports.beforeArchitectureRead?.(signal);return {heterogeneous:true}},
     setCoreModeAc:async mode=>{effects.push('core-ac');hardwareWrites.push({kind:'core',side:'ac',mode})},setCoreModeDc:async mode=>{effects.push('core-dc');hardwareWrites.push({kind:'core',side:'dc',mode})},
     setCoreModeForPowerScope:async(side,mode,scope)=>{ports.onScopedCoreWrite?.(scope);return side==='ac'?yeman.setCoreModeAc(mode):yeman.setCoreModeDc(mode)},
     setActiveSchemeForPowerScope:async(guid,scope)=>{ports.onScopedActivation?.(scope);return yeman.setActiveScheme(guid)},
@@ -80,19 +127,21 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
     assert.equal(command,'game.corePolicy.clear');const {powerScope,...target}=body;
     return {ok:await coreWrite({kind:'clear',powerScope:clone(powerScope),...(Object.keys(target).length?{target:clone(target)}:{})})};
   }}});
-  const schedule=evaluatePerformanceModule(source('src/bridge/performanceSchedule.ts'),{
+  const newSchedule=()=>evaluatePerformanceModule(source('src/bridge/performanceSchedule.ts'),{
     './bootModeGlobalPreferences':bootPreferences,'./controllerPersona':persona,'./performanceControls':models,'./powerSource':{powerSourceMode:sourceMode},
     './powerLifecycleState':sharedPower,
     './gameCorePolicy':{...corePolicy,detectGameCorePolicy:async signal=>{await ports.beforeRestoreCoreRead?.(signal);return {detected:ports.topologyDetected??true,heterogeneous:ports.heterogeneous??true,smtAvailable:ports.smtAvailable??true}}},
     './gamePolicyTarget':targets,'./gamedetect':gameDetection,'./settingsSnapshot':snapshots,'./settingsRepository':repo,'./yeman':yeman,'./cpuProfiles':ports.actualCpuProfiles?evaluatePerformanceModule(source('src/bridge/cpuProfiles.ts'),{'./settingsRepository':repo}):{loadCpuProfiles:async()=>({profiles:{}})},
-    './api':{powerLifecycle:{get:async()=>ports.lifecycle??({phase:'ready',hardwareWritesAllowed:true,generation:1})},fs:{exists:async p=>files.has(p),readTextFile:async p=>{if(ports.beforeCustomRead)await ports.beforeCustomRead(p);if(ports.customReadFailure)throw Error('fixture-custom-read-denied');return files.get(p)},writeTextFileAtomic:async(p,v)=>{effects.push('file-save');files.set(p,v)},writeTextFile:async(p,v)=>{effects.push('file-save');files.set(p,v)}}},
+    './api':{powerLifecycle:{get:async(_timeout,signal)=>{const power=ports.lifecycle??({phase:'ready',hardwareWritesAllowed:true,generation:1});await ports.beforeSchedulePowerRead?.(signal);return power}},fs:customFs},
     './frameRateLimits':frameRateService,
-    './autofloat':{reassertContinuousFloatTdp:async()=>{if(!floating)return null;if(!ownerLease||!await ownerLease())return false;return yeman.setTdp(ownerSide,ownerWatts,{isCurrent:()=>ownerLease?.isCurrent?.()!==false})},pauseContinuousFloatForTdpEdit:async()=>{if(!ownerLease)return null;const prior=ownerLease;return {current:()=>ownerLease===prior,accept:(_requested,accepted)=>{ownerWatts=accepted??0},release(){}}},getFloatInfo:()=>({enabled:floating,tdpApplied:ownerWatts,tdpOwnerCurrent:!!ownerLease&&ownerLease.isCurrent?.()!==false}),disableFloat:async()=>{effects.push('stop-float');floating=false;ownerLease=null},updateContinuousFloatCoreRules:()=>effects.push('update-core-rules'),holdContinuousFloatAfterCoreChange:()=>effects.push('hold-core'),enableContinuousFloat:async(_bank,side,_target,current)=>{effects.push('start-float');floating=true;ownerLease=current;ownerSide=side;ownerWatts=_bank.tdp},cancelPendingRtssSync(){},setFloatRtssLinked(){}}
+    './autofloat':{reassertContinuousFloatTdp:async()=>{if(!floating)return null;if(!ownerLease||!await ownerLease())return false;return yeman.setTdp(ownerSide,ownerWatts,{isCurrent:()=>ownerLease?.isCurrent?.()!==false})},pauseContinuousFloatForTdpEdit:async()=>{if(!ownerLease)return null;const prior=ownerLease;return {current:()=>ownerLease===prior,accept:(_requested,accepted)=>{ownerWatts=accepted??0},release(){}}},getFloatInfo:()=>({enabled:floating,tdpApplied:ownerWatts,tdpOwnerCurrent:!!ownerLease&&ownerLease.isCurrent?.()!==false,tdpControlObservedAt:ports.floatObservedAt??ports.now??Date.now()}),disableFloat:async()=>{effects.push('stop-float');floating=false;ownerLease=null},updateContinuousFloatCoreRules:()=>effects.push('update-core-rules'),holdContinuousFloatAfterCoreChange:()=>effects.push('hold-core'),enableContinuousFloat:async(_bank,side,_target,current)=>{effects.push('start-float');floating=true;ownerLease=current;ownerSide=side;ownerWatts=_bank.tdp},cancelPendingRtssSync(){},setFloatRtssLinked(){}}
   },{
+    AbortController,
     ...(ports.profileReadNow?{Date:class extends Date{static now(){return ports.profileReadNow();}}}:{}),
     ...(ports.scheduleClone?{structuredClone:ports.scheduleClone}:{}),
     ...(ports.scheduleStringify?{JSON:{parse:JSON.parse,stringify:ports.scheduleStringify}}:{}),
   });
+  const schedule=newSchedule();
   const powerListeners=new Set(),tasks=new Map();
   const runtimeFrameReader=ports.runtimeFrameReads ? evaluatePerformanceModule(source('src/bridge/frameRateLimits.ts'),{
     './frameRateModel':frames,'./settingsRepository':repo,'./yeman':{...yeman,detectPerformanceTemplate:ports.runtimeFrameTemplate},
@@ -104,8 +153,8 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
     './powerLifecycleState':sharedPower,
     'vue':{watch:(_ref,callback)=>{const listeners=_ref===batteryPresent?batteryListeners:powerListeners;listeners.add(callback);return()=>listeners.delete(callback)}},
     './performanceControls':models,'./powerSource':{powerSourceMode:sourceMode,powerSourceBatteryPresent:batteryPresent},'./yeman':runtimeFrameReader?{...yeman,detectPerformanceTemplate:ports.runtimeFrameTemplate}:yeman,'./performanceSchedule':schedule,'./gamedetect':gameDetection,
-    './autofloat':{setFloatRtssLinked(){},getFloatInfo:()=>({enabled:floating,tdpApplied:ownerWatts,tdpOwnerCurrent:!!ownerLease&&ownerLease.isCurrent?.()!==false})},
-    './monitorData':{subscribeMonitorSnapshot:callback=>{monitorListeners.add(callback);return()=>monitorListeners.delete(callback)}},
+    './autofloat':{setFloatRtssLinked(){},getFloatInfo:()=>({enabled:floating,tdpApplied:ownerWatts,tdpOwnerCurrent:!!ownerLease&&ownerLease.isCurrent?.()!==false,tdpControlObservedAt:ports.floatObservedAt??ports.now??Date.now()})},
+    './monitorData':{subscribeMonitorSnapshot:callback=>{monitorListeners.add(callback);return()=>monitorListeners.delete(callback)},subscribeMonitorControlSnapshot:callback=>{monitorControlListeners.add(callback);return()=>monitorControlListeners.delete(callback)}},
     './monitorSnapshotSignals':{monitorProofFresh:(at,now,age)=>Number.isFinite(at)&&at<=now&&now-at<=age},
     './gamePolicyTarget':{...targets,isPolicyGameInitialized:()=>true,subscribePolicyGameStatus:callback=>{gameListeners.add(callback);callback(game);return()=>gameListeners.delete(callback)}},
     './frameRateLimits':{...frames,loadGlobalFrameRates:runtimeFrameReader??(async()=>{await ports.beforeRuntimeFrames?.();return clone(settings.rtss.frameRates)}),onFrameRatesChanged:()=>()=>{},applyIndependentFrameRates:async()=>true},
@@ -114,16 +163,17 @@ export function createPerformanceMemoryFixture({side='ac',mode='manual',dedicate
     './quickActionLock':{isQuickActionBusy:()=>ports.isQuickActionBusy?.()??false},
     './gameCorePolicy':{...corePolicy,detectGameCorePolicy:async signal=>{if(ports.beforeRuntimeCoreRead)await ports.beforeRuntimeCoreRead(signal);return {detected:true,heterogeneous:false,smtAvailable:ports.smtAvailable??false}}}
   },{AbortController,Date:class extends Date{static now(){return ports.now??Date.now()}}});
-  return {schedule,runtime,frameRateService,powerTerminals:yeman,settingsRepository:repo,effects,hardwareWrites,schemeAttempts,corePolicyCalls,sourceMode,powerListeners,tasks,get activeScheme(){return activeScheme},get settings(){return settings},get floating(){return floating},get game(){return game},get ownerLease(){return ownerLease},get ownerSide(){return ownerSide},
+  return {schedule,newSchedule,runtime,frameRateService,powerTerminals:yeman,settingsRepository:repo,effects,hardwareWrites,schemeAttempts,corePolicyCalls,sourceMode,powerListeners,tasks,publishWriteSettled,writeSettledListeners,get activeScheme(){return activeScheme},get settings(){return settings},get floating(){return floating},get game(){return game},get ownerLease(){return ownerLease},get ownerSide(){return ownerSide},
     observePower:(listener=()=>{},options)=>sharedPower.onSharedPowerLifecycle(listener,options),
     beginPowerReadback:sharedPower.beginSharedPowerLifecycleReadback,
     isPowerAdmitted:sharedPower.isSharedPowerLifecycleAdmitted,
+    sharedPowerOperationKey:sharedPower.sharedPowerOperationKey,
     powerWriteScope:sharedPower.sharedPowerWriteScope,
     readRuntimePower:()=>sharedPower.getSharedPowerLifecycle(),
     publishRuntimePower:value=>{ports.lifecycle={...(ports.lifecycle??defaultPower),...value};runtimePowerEvents.get('power.lifecycleChanged')?.(ports.lifecycle)},
     runtimePowerListenerCount:()=>runtimePowerEvents.size,
     setTemplate:value=>{ports.template=value;batteryPresent.value=value==='desktop'?false:true;for(const callback of batteryListeners)callback()},
-    setSwitchFailure:value=>{switchFailure=value},setGame:next=>{game=next;for(const callback of gameListeners)callback(game)},setGameReady:value=>{ports.gameReady=value;for(const callback of readinessListeners)callback(value)},publishMonitor:view=>{for(const callback of monitorListeners)callback(view)},
+    setSwitchFailure:value=>{switchFailure=value},setGame:next=>{game=next;for(const callback of gameListeners)callback(game)},setGameReady:value=>{ports.gameReady=value;for(const callback of readinessListeners)callback(value)},publishMonitor:view=>{for(const callback of [...monitorListeners,...monitorControlListeners])callback(view)},publishDisplayMonitor:view=>{for(const callback of monitorListeners)callback(view)},monitorControlListenerCount:()=>monitorControlListeners.size,
     setEntry:async entry=>{const value=await schedule.loadGameCustomConfig();if(entry)value.entries['game.exe']=entry;else delete value.entries['game.exe'];await schedule.saveGameCustomConfig(value)}
   };
 }

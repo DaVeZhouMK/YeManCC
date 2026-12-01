@@ -408,7 +408,7 @@ await check('a direct pending receipt fences old Ready until current Native admi
  }finally{f.stop();}
 });
 
-await check('retired power reads release the sidebar action and original frame lock before a late reply',async()=>{
+for(const reentrant of [false,true])await check(reentrant?'same-scope reentrant readmission retires the sidebar frame power read':'retired power reads release the sidebar action and original frame lock before a late reply',async()=>{
  let armed=false,held,release,aborts=0;
  const late=new Promise(resolve=>release=resolve);
  const f=await fixture(seed(),{readHooks:{power:signal=>{
@@ -420,14 +420,32 @@ await check('retired power reads release the sidebar action and original frame l
    void late.then(()=>{signal?.removeEventListener('abort',abort);resolve(held);});
   });
  }}});
+ let stopPower;
  try{
   Object.assign(f.state.power,{suspendSerial:3,observedNotificationSequence:21,publicationRevision:10});
+  let denied=0;
+  if(reentrant)stopPower=f.observeSharedPower(value=>{
+   if(value.hardwareWritesAllowed!==false||value.publicationRevision!==12)return;
+   denied++;
+   Object.assign(f.state.power,{hardwareWritesAllowed:true,publicationRevision:13});
+   f.emit('power.lifecycleChanged',{known:true,...f.state.power});
+  });
   f.ready();const old=await f.read();assert.equal(old.actions.frames,true);
   armed=true;assert.equal(await f.request('frame.setField',{field:'acFps',value:'45'},old),undefined);
   assert(held&&f.memory.lock.isQuickActionBusy());
   const replies=()=>f.replies.filter(x=>x.message.type==='reply').map(({message})=>[message.id,message.ok]);
-  Object.assign(f.state.power,{observedNotificationSequence:22,publicationRevision:11});
+  Object.assign(f.state.power,{publicationRevision:11});
   f.emit('power.lifecycleChanged',{known:true,...f.state.power});await flush();
+  assert.equal(aborts,0);assert(f.memory.lock.isQuickActionBusy());assert.deepEqual(replies(),[]);
+  const before=f.getSharedPower();
+  Object.assign(f.state.power,reentrant?{hardwareWritesAllowed:false,publicationRevision:12}:{observedNotificationSequence:22,publicationRevision:12});
+  f.emit('power.lifecycleChanged',{known:true,...f.state.power});await flush();
+  if(reentrant){
+   const after=f.getSharedPower();
+   assert.equal(denied,1);assert.equal(after.hardwareWritesAllowed,true);
+   assert.deepEqual([after.generation,after.suspendSerial,after.observedNotificationSequence],[before.generation,before.suspendSerial,before.observedNotificationSequence]);
+   assert.equal(after.admissionRevision,before.admissionRevision+1);
+  }
   const oldSettled=replies().some(([id,ok])=>id==='host:1'&&ok===false),locked=f.memory.lock.isQuickActionBusy();
   const fresh=await f.read();
   const next=await f.request('frame.setField',{field:'acFps',value:'50'},fresh);
@@ -437,7 +455,7 @@ await check('retired power reads release the sidebar action and original frame l
   assert.deepEqual(beforeLate,{aborts:1,oldSettled:true,locked:false,newSaved:true,saves:1,applies:1});
   assert.deepEqual(replies(),[['host:1',false],['host:2',true]]);
   assert.equal(f.counts.saves,1);
- }finally{release();f.stop();}
+ }finally{release();stopPower?.();f.stop();}
 });
 
 await check('saved monitor switch waits for the current public scope before applying',async()=>{

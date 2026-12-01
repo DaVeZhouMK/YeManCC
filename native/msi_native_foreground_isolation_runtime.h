@@ -511,10 +511,11 @@ static bool msiNativeForegroundReadyWorkCurrent(const MsiNativeForegroundReadyWo
         sharedPowerLifecycleCurrent(work.power);
 }
 static void msiNativeForegroundDeferRevokedReady(const MsiNativeForegroundReadyWork& work,
-        bool queueAllocationFailed=false) noexcept {
+        bool retryRequired=false) {
+    std::lock_guard powerLock(g_msiNativeForegroundPowerMx);
     if(!g_exitRequested.load(std::memory_order_acquire)&&!inputHostExitFenceRaised()&&
        g_msiNativeForegroundEdge.load(std::memory_order_acquire)==work.edge&&
-       (queueAllocationFailed||g_msiNativeForegroundPowerHold.load(std::memory_order_acquire)||
+       (retryRequired||g_msiNativeForegroundPowerHold.load(std::memory_order_acquire)||
         !sharedPowerLifecycleCurrent(work.power)))
         g_msiNativeForegroundWorkPowerDeferred.store(true,std::memory_order_release);
 }
@@ -565,6 +566,7 @@ static void msiNativeForegroundUiEvent(bool force=false,bool sourceReturn=false,
         // rotating its edge, then release the power lock before queuing.
         const MsiNativeForegroundReadyWork previousWork{*ready,priorEdge};
         if(!msiNativeForegroundReadyWorkCurrent(previousWork)){
+            powerLock.unlock();
             msiNativeForegroundDeferRevokedReady(previousWork);
             return;
         }
@@ -573,8 +575,14 @@ static void msiNativeForegroundUiEvent(bool force=false,bool sourceReturn=false,
     if(!force && previous==owned)return; // resize/show duplicates do not cycle an active pad
     if(previous!=owned || (force && !sourceReturn))g_msiNativeForegroundSourceRetryGeneration=0; // UI/config/power boundary, not source-forced retry
     const auto edge=g_msiNativeForegroundEdge.fetch_add(1,std::memory_order_acq_rel)+1;
-    if(ready){powerLock.unlock();const MsiNativeForegroundReadyWork work{*ready,edge};msiNativeForegroundQueue(&work);}
-    else msiNativeForegroundQueue();
+    if(ready){
+        // This new edge owns the continuation. A revoked older edge cannot
+        // publish its retry after the replacement takes ownership.
+        g_msiNativeForegroundWorkPowerDeferred.store(false,std::memory_order_release);
+        powerLock.unlock();
+        const MsiNativeForegroundReadyWork work{*ready,edge};
+        msiNativeForegroundQueue(&work);
+    } else msiNativeForegroundQueue();
 }
 // Existing RawInput identity resolution supplies metadata, not a hide command.
 // Warm source return can retry a failed discovery ONCE per cache generation,
@@ -707,11 +715,13 @@ static bool msiNativeForegroundSharedPowerBoundary(const ymcc::sleeppower::Share
 static void msiNativeForegroundContinueDeferredReady(const ymcc::sleeppower::SharedPowerV1& power) {
     if(!g_msiNativeForegroundWorkPowerDeferred.load(std::memory_order_acquire)||
        !g_inputReady.load(std::memory_order_acquire))return;
+    std::unique_lock powerLock(g_msiNativeForegroundPowerMx);
     const MsiNativeForegroundReadyWork work{power,g_msiNativeForegroundEdge.load(std::memory_order_acquire)};
     // The raw suspend hook can close the private gate before public Ready changes.
-    if(!msiNativeForegroundReadyWorkCurrent(work))return;
-    if(g_msiNativeForegroundWorkPowerDeferred.exchange(false,std::memory_order_acq_rel))
-        msiNativeForegroundQueue(&work);
+    if(!msiNativeForegroundReadyWorkCurrent(work) ||
+       !g_msiNativeForegroundWorkPowerDeferred.exchange(false,std::memory_order_acq_rel))return;
+    powerLock.unlock();
+    msiNativeForegroundQueue(&work);
 }
 static bool msiNativeForegroundSharedPowerReady(const ymcc::sleeppower::SharedPowerV1& power) {
     if(!nativeForegroundFamilyAllowed())return true;
@@ -772,6 +782,12 @@ static bool msiNativeForegroundVirtualWorkHasPriority() {
     return g_inputHostVirtualIntentWriters.load(std::memory_order_acquire)!=0 ||
         g_virtualStartProtection.view(inputHostStartProtectionNow()).locked;
 }
+static bool msiNativeForegroundExternalPriorityReturnPending() {
+    std::unique_lock lock(g_msiNativeForegroundMx,std::try_to_lock);
+    return !lock.owns_lock() || g_msiNativeForegroundLease.active ||
+        g_msiNativeForegroundLease.nativeVisibilitySession ||
+        g_msiNativeForegroundCyclePending.load(std::memory_order_acquire);
+}
 // caller holds Host mutex: native-only cannot race a target build/teardown.
 static ymcc::msi::NativeForegroundFacts msiNativeForegroundFacts() {
     ymcc::msi::NativeForegroundFacts f;
@@ -783,7 +799,10 @@ static ymcc::msi::NativeForegroundFacts msiNativeForegroundFacts() {
     f.powerReady=!g_msiNativeForegroundPowerHold.load(std::memory_order_acquire) &&
         g_inputReady.load(std::memory_order_acquire) && hardwareWriteAllowed();
     f.uiOwned=g_msiNativeForegroundObserverActive.load(std::memory_order_acquire) && msiNativeForegroundUiEligible();f.exitFence=inputHostExitFenceRaised();
-    f.borrowBusy=msiForegroundIsolationBorrowBusy() || msiNativeForegroundVirtualWorkHasPriority();
+    const bool externalOwnsNativeInput=f.nativeChoice && g_externalPriorityPolicyEnabled.load(std::memory_order_acquire) &&
+        (g_externalPriorityVirtualSuspended.load(std::memory_order_acquire) ||
+         g_externalPrioritySourceMask.load(std::memory_order_acquire)!=0);
+    f.borrowBusy=msiForegroundIsolationBorrowBusy() || msiNativeForegroundVirtualWorkHasPriority() || externalOwnsNativeInput;
     f.power=f.currentPower=g_powerGeneration.load(std::memory_order_acquire);
     f.edge=f.currentEdge=g_msiNativeForegroundEdge.load(std::memory_order_acquire);
     return f;
@@ -2127,8 +2146,10 @@ static void msiNativeForegroundRefreshGameSourceLocked() {
     if(refresh==0 && !lease.pendingGameSources.empty())msiNativeForegroundQueue();
 }
 static bool msiNativeForegroundReadyWorkAdmitted(const MsiNativeForegroundReadyWork* ready) noexcept {
-    if(!ready||msiNativeForegroundReadyWorkCurrent(*ready))return true;
-    msiNativeForegroundDeferRevokedReady(*ready);
+    if(!ready||(g_inputReady.load(std::memory_order_acquire)&&msiNativeForegroundReadyWorkCurrent(*ready)))return true;
+    // Admission already failed. Preserve the work if the input or power
+    // gate recovers before the deferral lock is acquired.
+    msiNativeForegroundDeferRevokedReady(*ready,true);
     return false;
 }
 static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* ready=nullptr) {

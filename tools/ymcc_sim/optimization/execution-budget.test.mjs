@@ -34,6 +34,7 @@ function prepareControlFixture(){
 const ctx=JSON.parse(fs.readFileSync(process.argv[3],'utf8')),mode=ctx.args[0];
 if(mode==='hang'){const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true});fs.writeFileSync(path.join(ctx.runDir,'owned-descendant.json'),JSON.stringify({pid:child.pid}));setInterval(()=>{},1000);}
 else{
+ if(mode==='exit-with-descendant'){const child=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{detached:true,stdio:'ignore',windowsHide:true});fs.writeFileSync(path.join(ctx.runDir,'owned-descendant.json'),JSON.stringify({pid:child.pid}));child.unref();}
  if(mode==='drift')fs.appendFileSync(process.argv[1],'\\n// changed after launch\\n');
  if(mode==='receipt-job-publish-failure')fs.mkdirSync(path.join(ctx.runDir,'owned-job.json'));
  const result={schemaVersion:1,status:mode==='blocked'?'INCOMPLETE':'PASS_SELECTED_SCOPE',runDir:ctx.runDir,summary:{selected:1,executedThisRun:mode==='blocked'?0:1,actualPassedThisRun:mode==='blocked'?0:1}};
@@ -63,6 +64,7 @@ const run=(mode,budgetMs=10000)=>runWithWallBudget([mode,...(mode==='modeless-ru
 test('normal owned work produces current result, one guard and a finite shared budget',async()=>{
  const {exitCode,result}=await run('normal');assert.equal(exitCode,0);assert.equal(result.status,'PASS_SELECTED_SCOPE');assert.equal(result.ownedJob.jobDisposed,true);assert.equal(result.actualPassedThisRun,1);
  assert.equal(result.resourceZeroVerified,true);assert.equal(result.ownedJob.activeProcessesFinal,0);assert.equal(result.ownedJob.zeroObservedBeforeDispose,true);assert.equal(result.ownedJob.cleanupError,null);assert.equal(result.ownedJob.rootExitCode,0);
+ assert.equal(result.resourceNaturalZeroVerified,true);
 });
 test('a stale PASS-shaped file cannot mask the actual nonzero child exit',async()=>{
  const {exitCode,result}=await run('bad-exit');assert.equal(exitCode,2);assert.equal(result.status,'FAIL');
@@ -76,7 +78,32 @@ test('one deadline reclaims an owned hanging worker and its descendant and prese
  const {pid}=JSON.parse(fs.readFileSync(pidFile,'utf8'));assert.throws(()=>process.kill(pid,0));
  assert.equal(fs.existsSync(path.join(result.runDir,'execution-budget.json')),true);assert.notEqual(result.status,'PASS_SELECTED_SCOPE');
  assert.equal(result.resourceZeroVerified,true);assert.equal(result.ownedJob.activeProcessesFinal,0);assert.equal(result.ownedJob.zeroObservedBeforeDispose,true);assert.equal(result.ownedJob.terminationRequested,true);assert.equal(result.ownedJob.terminationSucceeded,true);assert.equal(result.ownedJob.cleanupError,null);
+ assert.equal(result.resourceNaturalZeroVerified,false);
 });
+function assertForcedReturn(result,pid){
+ const job=result.ownedJob;
+ assert.equal(result.processExitCode,0);assert.equal(result.timedOut,false);assert.equal(result.ownedJobVerified,true);
+ assert.equal(job.rootExitCode,0);assert.equal(job.childExitedBeforeReturn,true);assert(job.activeProcessesBeforeCleanup>0);
+ assert.equal(job.terminationRequested,true);assert.equal(job.terminationSucceeded,true);assert.equal(job.activeProcessesFinal,0);
+ assert.equal(job.zeroObservedBeforeDispose,true);assert.equal(job.cleanupError,null);assert.equal(result.resourceZeroVerified,true);
+ assert(Number.isInteger(pid)&&pid>0);assert(job.membersBeforeTermination.some(member=>member.pid===pid&&member.ownedAtQuery));
+ assert.throws(()=>process.kill(pid,0),{code:'ESRCH'});
+}
+test('a PASS worker that leaves an owned descendant cannot pass after forced reclaim',async()=>{
+ const {exitCode,result}=await run('exit-with-descendant');
+ assertForcedReturn(result,JSON.parse(fs.readFileSync(path.join(result.runDir,'owned-descendant.json'),'utf8')).pid);
+ assert.equal(result.workerStatus,'PASS_SELECTED_SCOPE');assert.equal(result.workerActualPassedThisRun,1);
+ assert.equal(result.status,'FAIL_RESOURCE_RETURN');assert.equal(exitCode,2);assert.equal(result.actualPassedThisRun,null);
+ assert.equal(result.resourceNaturalZeroVerified,false);
+},true);
+test('a zero-exit original domain that leaves an owned descendant cannot report success after forced reclaim',async()=>{
+ const entry=path.join(own,'original-exit-with-descendant.mjs');
+ fs.writeFileSync(entry,"import {spawn} from 'node:child_process';const child=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{detached:true,stdio:'ignore',windowsHide:true});console.log('OWNED_DESCENDANT_PID='+child.pid);child.unref();",{flag:'wx'});
+ const {exitCode,result}=await runWithWallBudget([],{repoRoot:repo,coreRoot:core,budgetMs:10000,outDir:own,command:{executable:process.execPath,args:[entry],sourceInputs:[entry]}});
+ assertForcedReturn(result,Number(fs.readFileSync(path.join(result.runDir,'budget.stdout.log'),'utf8').match(/^OWNED_DESCENDANT_PID=(\d+)\s*$/m)?.[1]));
+ assert.equal(result.status,'FAIL_RESOURCE_RETURN');assert.equal(exitCode,2);assert.equal(result.actualPassedThisRun,null);
+ assert.equal(result.resourceNaturalZeroVerified,false);
+},true);
 test('worker context rejects changed nonce and evidence outside the selected core',async()=>{
  const {result}=await run('normal');const context=path.join(result.runDir,'budget-context.json');
  assert.throws(()=>readBudgetWorker(context,'wrong',{coreRoot:core,repoRoot:repo}),/BUDGET_CONTEXT_INVALID/);
@@ -103,6 +130,11 @@ test('original domain command preserves its plan exit without inventing an actua
 test('legacy requests cannot replace the original front door, forge a domain, or widen the budget',()=>{
  const request={schemaVersion:1,kind:'ymcc-legacy-domain-budget',domain:'sleep',arguments:['-Domain','sleep','-Mode','sleeptypes'],budgetMs:10000,executable:'C:/synthetic/pwsh.exe'};
  const valid=validateLegacyRequest(request,repo);assert.equal(valid.entry,path.join(repo,'tools/ymcc_sim/ymcc_sim.ps1'));assert.deepEqual(valid.command.args.slice(-4),['-Domain','sleep','-Mode','sleeptypes']);
+ assert.equal(valid.command.legacyGlobalDispatch,false);
+ const global=validateLegacyRequest({...request,domain:'global',arguments:['-Domain','global','-Mode','run']},repo);
+ assert.equal(global.command.legacyGlobalDispatch,true);
+ assert.deepEqual(global.command.sourceInputs,['tools/ymcc_sim/ymcc_sim.ps1','tools/ymcc_sim/domains/global/global_domain.ps1','tools/ymcc_sim/global/cli.mjs'].map(file=>path.join(repo,file)));
+ assert.equal(validateLegacyRequest({...request,legacyGlobalDispatch:true},repo).command.legacyGlobalDispatch,false);
  for(const patch of [{domain:'unknown'},{arguments:['-Domain','fan']},{executable:'C:/synthetic/cmd.exe'},{budgetMs:1800001},{arguments:['-Domain','sleep',null]}])assert.throws(()=>validateLegacyRequest({...request,...patch},repo));
 });
 
@@ -197,6 +229,32 @@ const identityDeadlineCase=async stage=>{
 };
 test(identityCaseNames.pre,()=>identityDeadlineCase('pre'),true);
 test(identityCaseNames.post,()=>identityDeadlineCase('post'),true);
+test('missing preflight input records a terminal no-launch receipt',async()=>{
+ const missing=path.join(own,'missing-declared-input.json'),marker=path.join(own,'must-not-launch.json');
+ const args=['-e','require("node:fs").writeFileSync(process.argv[1],"started")',marker];
+ const attempts=[];
+ for(const scope of ['optimized-adapters','original-domain']){
+  const options={repoRoot:repo,coreRoot:core,workerEntry:worker,budgetMs:10000,outDir:own,additionalInputs:[missing]};
+  if(scope==='original-domain')options.command={executable:process.execPath,args,sourceInputs:[worker]};
+  try{attempts.push({scope,outcome:await runWithWallBudget(scope==='original-domain'?args:['normal'],options)});}
+  catch(error){attempts.push({scope,error:{name:error.name,code:error.code,message:error.message}});}
+ }
+ fs.writeFileSync(path.join(own,'missing-preflight.raw.json'),JSON.stringify(attempts,null,2)+'\n',{flag:'wx'});
+ assert.equal(fs.existsSync(marker),false);
+ for(const attempt of attempts){
+  assert.equal(attempt.error,undefined,attempt.scope+' must record a terminal preflight result');
+  const {exitCode,result}=attempt.outcome;
+  assert.equal(exitCode,10);assert.equal(result.status,'INCOMPLETE_IDENTITY_READ');assert.equal(result.scope,attempt.scope);
+  assert.equal(result.processStarted,false);assert.equal(result.processExitCode,null);assert.equal(result.ownedJob,null);assert.equal(result.ownedJobVerified,false);
+  assert.equal(result.timedOut,false);assert.equal(result.timeoutPhase,null);assert.equal(result.actualPassedThisRun,null);
+  assert.deepEqual(result.sourceReadErrors,[{path:missing,code:'ENOENT'}]);assert.deepEqual(result.sourceDrift,[]);
+  assert.equal(result.sourceIdentity.status,'INCOMPLETE');assert.equal(result.sourceIdentity.post,null);
+  assert.equal(result.sourceIdentity.pre.complete,false);assert.equal(result.sourceIdentity.pre.timedOut,false);
+  assert.equal(result.sourceIdentity.pre.attempted,2);assert.equal(result.sourcePins.length,1);
+  for(const name of ['owned-job.json','result.json','budget.stdout.log'])assert.equal(fs.existsSync(path.join(result.runDir,name)),false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(result.runDir,'execution-budget.json'),'utf8')),result);
+ }
+});
 async function withReceiptWriteFailure(leaf,action){const o={open:fs.openSync,write:fs.writeFileSync,close:fs.closeSync,spawn:childProcess.spawn},names=new Map(),pending=new Set();let hits=0,spawns=0,lastFile=null,value=null,error=null;const selected=f=>typeof f==='string'&&(path.basename(f)===leaf||path.basename(f).startsWith(leaf+'.'));
 fs.openSync=function(f,...a){const fd=o.open.call(fs,f,...a);names.set(fd,String(f));if(selected(String(f)))pending.add(fd);return fd;};fs.closeSync=function(fd){try{return o.close.call(fs,fd);}finally{names.delete(fd);pending.delete(fd);}};fs.writeFileSync=function(f,...a){const name=typeof f==='number'?names.get(f):String(f);if(hits===0&&selected(name)){hits++;lastFile=name;o.write.call(fs,f,'');throw Object.assign(new Error('controlled ENOSPC at actual receipt writer'),{code:'ENOSPC',path:name});}return o.write.call(fs,f,...a);};childProcess.spawn=function(...a){spawns++;return o.spawn(...a);};syncBuiltinESMExports();try{value=await action();}catch(e){error={code:e.code,message:e.message};}finally{fs.openSync=o.open;fs.writeFileSync=o.write;fs.closeSync=o.close;childProcess.spawn=o.spawn;syncBuiltinESMExports();}return{value,error,hits,spawns,lastFile,pendingFds:pending.size};}
 

@@ -5,9 +5,17 @@ assertSetup(end>=0,'Browser fixture boundary missing');
 const aliasesEnd='const styles=[];';
 const setup=base.slice(0,end).replace(aliasesEnd,"delete mocks['@/bridge/uiLifecycle'];\n"+aliasesEnd)
  .replace('const entry=`', "const entry=`import {getUiVisibilityState,startUiPowerReconciliation} from '@/bridge/uiLifecycle';\n")
+ .replace('const entry=`', "const entry=`import {onSharedPowerLifecycle} from '@/bridge/powerLifecycleState';\n")
  .replace("app.provide('globalRefreshKey',ref(0));", "const generalRefresh=ref(0);app.provide('globalRefreshKey',generalRefresh);window.__generalRefresh=()=>++generalRefresh.value;")
  .replace('const app=createApp(Page);', `const probe=window.__sessionProbe;if(probe){Object.assign(window.__fixture.snapshot,probe.status);window.__fixture.failRead=probe.failStatus;if(probe.power){window.__powerVisibility=getUiVisibilityState;startUiPowerReconciliation();}}const app=createApp(Page);`)
- .replace('const app=createApp(Page);', 'function mountPage(){const app=createApp(Page);')
+ .replace('const app=createApp(Page);', `if(probe?.reentry){
+   onSharedPowerLifecycle(power=>{
+    if(!probe.reentryArmed||power.phase!==probe.reentryPhase||power.hardwareWritesAllowed!==false)return;
+    probe.reentryArmed=false;probe.reentryRevision=power.admissionRevision;
+    probe.power=probe.reentryReady;probe.deliver({event:'power.lifecycleChanged',data:probe.power});
+   });
+   onSharedPowerLifecycle(power=>probe.reentryPhases?.push(power.phase));
+ }function mountPage(){const app=createApp(Page);`)
  .replace('window.__unmount=()=>app.unmount();', 'window.__unmount=()=>app.unmount();}window.__mount=mountPage;mountPage();')
  .replace("if(method==='steamAppearance.idlePolicy')return", "if(method==='steamAppearance.idlePolicy'&&window.__sessionProbe){const p=window.__sessionProbe;p.policyReads=(p.policyReads||0)+1;if(p.holdPolicy||p.holdPolicyAt===p.policyReads)await new Promise(r=>{p.releasePolicy=r;});}if(method==='steamAppearance.idlePolicy')return")
  .replace("repeat(32),pid:42,birth:'100'};", "repeat(32),pid:window.__sessionProbe?.policyFromStatus?f.snapshot.steamPid:42,birth:window.__sessionProbe?.policyFromStatus?f.snapshot.steamBirth:'100',automaticRepairActive:window.__sessionProbe?.automaticRepairActive,automaticAppliedRevision:window.__sessionProbe?.automaticAppliedRevision};")
@@ -37,7 +45,7 @@ try{
  const absent={known:true,running:false,mode:'stopped',pid:0,birth:'0',reason:''};
  const unknown={...absent,known:false,mode:'unknown'};
  const statusSession=state=>({steamRunning:state.running,steamPid:state.pid,steamBirth:state.birth});
- async function sessionPage({status=statusSession(steamSession()),holdUi=false,holdStatus=false,holdStatusReceipt=false,holdPolicy=false,failStatus=false,power=null,policyFromStatus=false}={}) {
+ async function sessionPage({status=statusSession(steamSession()),holdUi=false,holdStatus=false,holdStatusReceipt=false,holdPolicy=false,failStatus=false,power=null,policyFromStatus=false,reentry=false}={}) {
   const page=await browser.newPage();page.on('pageerror',e=>errors.push(e.message));
   await page.clock.install();
   await page.addInitScript(options=>{
@@ -55,7 +63,7 @@ try{
      }else queueMicrotask(()=>p.deliver({id,error:'fixture has no handler for '+cmd}));
     },
    };
-  },{status,holdUi,holdStatus,holdStatusReceipt,holdPolicy,failStatus,power,policyFromStatus,state:steamSession()});
+  },{status,holdUi,holdStatus,holdStatusReceipt,holdPolicy,failStatus,power,policyFromStatus,reentry,state:steamSession()});
   await page.goto('http://127.0.0.1:'+server.address().port);
   return {
    reads:()=>page.evaluate(()=>window.__fixture.calls.map(c=>c.action)),
@@ -713,12 +721,13 @@ try{
  cases.push('An in-flight Status from before suspend cannot repair after Ready; the fresh Status can');
  await late.close();
 
- for(const boundary of ['suspend-serial','notification-sequence']){
+ for(const boundary of ['suspend-serial','notification-sequence','same-scope-readmission','same-scope-write-readmission']){
  const priorReady={...powerState(7,1),suspendSerial:7};
- const merged=await sessionPage({power:priorReady,holdStatusReceipt:true,status:{...statusSession(steamSession()),packOwned:true,configuredMatchesBackend:false}});
+ const reentry=boundary==='same-scope-readmission'||boundary==='same-scope-write-readmission';
+ const merged=await sessionPage({power:priorReady,reentry,holdStatusReceipt:true,status:{...statusSession(steamSession()),packOwned:true,configuredMatchesBackend:false}});
  await merged.mode('桌面Steam运行中');
  await merged.page.waitForFunction(()=>typeof window.__sessionProbe.releaseStatusReceipt==='function'&&window.__powerVisibility().powerGeneration===7);
- const mergedReady={...priorReady,publicationRevision:3,...(boundary==='suspend-serial'?{suspendSerial:8}:{observedNotificationSequence:8})};
+ const mergedReady={...priorReady,publicationRevision:3,...(boundary==='suspend-serial'?{suspendSerial:8}:reentry?{}:{observedNotificationSequence:8})};
  const publishMerged=state=>merged.page.evaluate(state=>{
   const p=window.__sessionProbe;p.power=state;p.deliver({event:'power.lifecycleChanged',data:state});
  },state);
@@ -728,7 +737,19 @@ try{
   await publishMerged({...priorReady,publicationRevision:2});await merged.advance();
   await assertSessionReads(merged,1,'a publication revision alone cannot retire the held read');
  }
- await publishMerged(mergedReady);await merged.page.clock.fastForward(20);
+ if(reentry){
+  await merged.page.evaluate(({ready,phase})=>{
+   const p=window.__sessionProbe;p.reentryReady=ready;p.reentryArmed=true;p.reentryPhases=[];
+   p.reentryPhase=phase;
+   p.power={...ready,phase,hardwareWritesAllowed:false,...(phase==='resuming'?{inputReady:false}:{}),publicationRevision:2};
+   p.deliver({event:'power.lifecycleChanged',data:p.power});
+  },{ready:mergedReady,phase:boundary==='same-scope-write-readmission'?'ready':'resuming'});
+  const reentryEvidence=await merged.page.evaluate(()=>({revision:window.__sessionProbe.reentryRevision,phases:window.__sessionProbe.reentryPhases}));
+  assert(reentryEvidence.revision>0,'the public source observed loss of admission');
+  assert.deepEqual(reentryEvidence.phases,['ready'],'the later subscriber receives Ready without the overtaken Resuming');
+  powerProbes[boundary]=reentryEvidence;
+ }else await publishMerged(mergedReady);
+ await merged.page.clock.fastForward(20);
  assert.deepEqual(await merged.reads(),['Status'],'held Status from before coalesced Ready must not start a repair');
  assert.equal(await merged.page.evaluate(()=>window.__draft.getState().snapshot),null,'held Status from before coalesced Ready must not publish');
  await merged.advance();await merged.advance();
@@ -767,7 +788,8 @@ try{
   p.deliver({event:'power.resumed',data:{generation:8,readbackScope:{suspendSerial:10,notificationSequence:9}}});
  });
  await scoped.release('StatusReceipt');await scoped.advance();
- assert.equal(await scoped.page.evaluate(()=>window.__powerVisibility().visible),true,'keep the cached presentation visible');
+ assert.equal(await scoped.page.locator('.steam-appearance-card').isVisible(),true,'keep the appearance card rendered during readback');
+ assert.equal(await scoped.page.evaluate(()=>window.__powerVisibility().visible),false,'do not admit new presentation work from the cached Ready');
  assert.deepEqual(await scoped.reads(),['Status'],'a late Status cannot repair while the new public scope still needs readback');
  assert.equal(await scoped.page.evaluate(()=>window.__draft.getState().snapshot),null,'a late Status cannot fill the draft during public readback');
  await scoped.page.evaluate(()=>window.dispatchEvent(new Event('ipc:steamAppearance.backendChanged')));
@@ -783,6 +805,28 @@ try{
  await scoped.snapshot();
  cases.push('New public scope retires old theme work before Ready catch-up and resumes from readback alone');
  await scoped.close();
+ const hiddenPower=await sessionPage({power:{...powerState(10,1),suspendSerial:10},holdStatusReceipt:true,status:{...statusSession(steamSession()),packOwned:true,configuredMatchesBackend:false}});
+ await hiddenPower.mode('桌面Steam运行中');
+ await hiddenPower.page.waitForFunction(()=>typeof window.__sessionProbe.releaseStatusReceipt==='function'&&window.__powerVisibility().visible);
+ const publishHiddenPower=state=>hiddenPower.page.evaluate(state=>{
+  const p=window.__sessionProbe;p.power=state;p.deliver({event:'power.lifecycleChanged',data:state});
+ },state);
+ await hiddenPower.page.evaluate(()=>window.dispatchEvent(new Event('ipc:window.hidden')));
+ await publishHiddenPower({...powerState(11,2,'suspended'),suspendSerial:11});
+ await publishHiddenPower({...powerState(11,3),suspendSerial:11});
+ await hiddenPower.advance();
+ assert.deepEqual(await hiddenPower.reads(),['Status'],'hidden suspend and Ready must not start another Status');
+ await hiddenPower.page.evaluate(()=>{
+  window.__sessionProbe.holdStatusReceipt=false;
+  window.dispatchEvent(new Event('ipc:window.shown'));
+ });
+ await hiddenPower.advance();await hiddenPower.advance();
+ assert.deepEqual(await hiddenPower.reads(),['Status','Status','Reconcile'],'the visible current round must read and repair before the retired hidden reply returns');
+ await hiddenPower.snapshot();
+ await hiddenPower.release('StatusReceipt');await hiddenPower.advance();
+ assert.deepEqual(await hiddenPower.reads(),['Status','Status','Reconcile'],'the retired reply cannot trigger a duplicate read or repair');
+ cases.push('a suspend and Ready while hidden retire the old Status wait before the window returns');
+ await hiddenPower.close();
  if(!process.env.YMCC_APPEARANCE_TEST_POWER_ONLY){
  const sections=await sessionPage();
  await sections.snapshot();await sections.mode('桌面Steam运行中');await sections.advance();

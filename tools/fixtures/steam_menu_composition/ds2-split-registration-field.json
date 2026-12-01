@@ -54,6 +54,22 @@
       "replayExpectedMenuStates": [2, 0, 2]
     }
   },
+  "localLaunchControl": {
+    "localTime": "2026-11-28T22:04:44+08:00",
+    "originalAppId": 3549052345,
+    "originalGameId64": "15243063753600663552",
+    "registeredAppId": 3280350,
+    "registeredGameId64": "3280350",
+    "gamePid": 14184,
+    "gameCreated": "134403482841870802",
+    "steamPid": 20504,
+    "hostPid": 34528,
+    "browserId": 1441803,
+    "live": {"mode": 4, "displayStatus": 4, "runningListed": true, "browserType": 0, "registrationRows": 1},
+    "afterTestExit": {"mode": 7, "displayStatus": 11, "runningListed": false, "registrationRows": 0},
+    "fieldScope": "STARTUP_AND_RETIREMENT_ONLY",
+    "physicalInputResult": "NOT_RUN"
+  },
   "provenance": {
     "evidenceDirectory": "Win5Ds2Qam-20261127",
     "win5ArchiveSha256": "f6d1c99066097091e391d290f685e761af2abe2f149af19b0c1148d1a5e3131f",

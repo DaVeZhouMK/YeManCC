@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <chrono>
 #include <cmath>
@@ -23,6 +24,7 @@
 #include "custom-steam-library/custom_steam_library_paths.h"
 #include "shared_game_media_capacity.h"
 #include "shared_game_media_frame_probe.h"
+#include "shared_game_media_scan_projection.h"
 #include "shared_game_media_power.h"
 #include "custom-steam-library/custom_steam_library_identity_cache.h"
 #pragma comment(lib, "bcrypt.lib")
@@ -203,7 +205,7 @@ class Store {
                 if(cached.document&&cached.bytes==bytes)return cached.document;
                 std::swap(cached,retired);
             }
-            auto document=build(parseMediaBytes(bytes));
+            auto document=build(scanProjection::parse(bytes));
             Entry next{std::move(bytes),document};
             {std::lock_guard lock(mutex);std::swap(cached,next);}
             return document;
@@ -436,16 +438,42 @@ public:
     explicit Store(fs::path root):root_(std::move(root)){bindMediaPowerPreference(root_);}
     const fs::path& dataRoot() const noexcept { return root_; }
     const fs::path& root()const{return root_;}
+private:
+    static void projectSnapshotState(const Json& entry,Json& result,bool includeWallpaperPlayback){
+        if(entry.value("status",std::string{})=="pending"&&leaseOwnerGone(entry)){
+            result["leaseUntil"]=0;
+            result["leaseAbandoned"]=true;
+        }
+        if(includeWallpaperPlayback){
+            auto id=wallpaperPlaybackStamp(entry);
+            if(!id.empty())result["wallpaperPlaybackStamp"]=std::move(id);
+        }
+    }
+public:
     Json snapshot(bool includeWallpaperPlayback=false)const{
         Lock lock(root_);auto j=*readOnlyDocument();
-        for(auto& e:j["entries"]){
-            if(e.value("status",std::string{})=="pending"&&leaseOwnerGone(e)){e["leaseUntil"]=0;e["leaseAbandoned"]=true;}
-            if(includeWallpaperPlayback){
-                auto id=wallpaperPlaybackStamp(e);
-                if(!id.empty())e["wallpaperPlaybackStamp"]=std::move(id);
-            }
-        }
+        for(auto& e:j["entries"])projectSnapshotState(e,e,includeWallpaperPlayback);
         return j;
+    }
+    Json refreshSnapshot()const{
+        Lock lock(root_);const auto source=readOnlyDocument();
+        Json result={{"entries",Json::object()}};
+        if(const auto aliases=source->find("aliases");aliases!=source->end())result["aliases"]=*aliases;
+        auto& rows=result["entries"];
+        // The renderer reconciles revisions and retries here; assets are resolved separately.
+        constexpr const char* fields[]={"key","bindingRevision","wallpaperPlaybackStamp","ready","deleted","executable",
+            "refreshRequested","demandConsumer","status","leaseUntil","leaseAbandoned","retryAt","appId","name",
+            "identityVerified","staticReady","dynamicReady","deletedSlots","manualSlots","staticUnavailableUntil","videoUnavailableUntil"};
+        for(const auto& [key,entry]:source->at("entries").items()){
+            Json row=Json::object();
+            for(const auto* field:fields){
+                const auto value=entry.find(field);
+                if(value!=entry.end())row[field]=*value;
+            }
+            projectSnapshotState(entry,row,true);
+            rows.emplace(key,std::move(row));
+        }
+        return result;
     }
     Json resolve(const Json& a)const{
         if(!workDemand::allowed(a))return steamDemand::inactive();Lock lock(root_);
@@ -618,22 +646,28 @@ public:
         if(e.value("executable",std::string{}).empty())e["executable"]=a.value("executable",std::string{});
         j["entries"][e["key"].get<std::string>()]=e;workDemand::require(a);workDemand::require(e);save(j);e["acquired"]=true;return e;
     }
-    fs::path assetPath(const Json& asset)const{
+private:
+    static fs::path canonicalAssetPath(const fs::path& input){
+        auto value=fs::weakly_canonical(custom_steam_library::ioPath(input)).wstring();
+        if(value.starts_with(LR"(\\?\UNC\)"))value=LR"(\\)"+value.substr(8);
+        else if(value.starts_with(LR"(\\?\)"))value=value.substr(4);
+        return fs::path(value);
+    }
+    std::string assetRootPrefix()const{return normalized(utf8(canonicalAssetPath(root_).wstring()))+"\\";}
+    fs::path checkedAssetPath(const Json& asset,std::string* collectionRoot=nullptr)const{
         const auto id=asset.value("id",std::string{}),ext=asset.value("extension",std::string{});
         if(!safeKey(id)||(ext!="mp4"&&ext!="webm"&&ext!="jpg"&&ext!="png"&&ext!="webp"&&ext!="bmp"&&ext!="ico"))throw std::runtime_error("media-invalid-asset");
         const auto storage=asset.value("storage",std::string{});if(storage.empty())return root_/L"artwork"/L"video"/wide(id+"."+ext);
         const auto relative=fs::path(wide(storage));if(relative.is_absolute()||relative.empty()||*relative.begin()!=L"artwork")throw std::runtime_error("media-invalid-storage");
         for(const auto& part:relative)if(part==L"..")throw std::runtime_error("media-invalid-storage");
         // Resolve at the IO boundary, then keep the public asset path portable.
-        const auto canonical=[](const fs::path& input){
-            auto value=fs::weakly_canonical(custom_steam_library::ioPath(input)).wstring();
-            if(value.starts_with(LR"(\\?\UNC\)"))value=LR"(\\)"+value.substr(8);
-            else if(value.starts_with(LR"(\\?\)"))value=value.substr(4);
-            return fs::path(value);
-        };
-        const auto path=canonical(root_/relative);const auto base=normalized(utf8(canonical(root_).wstring()))+"\\";
-        if(normalized(utf8(path.wstring())).rfind(base,0)!=0)throw std::runtime_error("media-storage-escape");return path;
+        const auto path=canonicalAssetPath(root_/relative);
+        if(collectionRoot&&collectionRoot->empty())*collectionRoot=assetRootPrefix();
+        const auto base=collectionRoot?std::string_view(*collectionRoot):std::string_view{};
+        if(!normalized(utf8(path.wstring())).starts_with(collectionRoot?base:assetRootPrefix()))throw std::runtime_error("media-storage-escape");return path;
     }
+public:
+    fs::path assetPath(const Json& asset)const{return checkedAssetPath(asset);}
     static const Json* playback30Asset(const Json& original) {
         const auto it=original.find("playback30");
         if(it==original.end()||!it->is_object()||it->value("policy",0)!=playback30Policy||
@@ -947,9 +981,36 @@ public:
     Json identity(const std::string& executable,bool* storageUnavailable=nullptr)const{
         if(storageUnavailable)*storageUnavailable=false;
         try{namespace cache=custom_steam_library::identity_cache;
-            const auto snapshot=cache::readSnapshot(cache::cachePath(root_,executable));
-            if(!cache::recordValid(snapshot,executable,now()))return Json::object();
-            const auto& value=snapshot.value;const auto& match=value["match"];
+            auto snapshot=cache::readMediaSnapshot(cache::cachePath(root_,executable));
+            if(!snapshot.exists||snapshot.oversized)return Json::object();
+            std::shared_ptr<const Json> parsed;
+            Json uncached;
+            if(snapshot.bytes.size()<=16*1024){
+                // Reuse only parsing. Fresh file and handle checks precede every lookup.
+                struct Slot{std::string bytes;std::shared_ptr<const Json> value;};
+                static std::array<Slot,128> slots;
+                static std::mutex mutex;
+                const auto index=std::hash<std::string>{}(snapshot.bytes)%slots.size();
+                {std::lock_guard lock(mutex);const auto& slot=slots[index];if(slot.value&&slot.bytes==snapshot.bytes)parsed=slot.value;}
+#ifdef YMCC_IPC_PEAK_DIAGNOSTICS
+                if(auto* counts=cache::ipcPeak::current){if(parsed)++counts->hits;else ++counts->parses;}
+#endif
+                if(!parsed){
+                    try{parsed=std::make_shared<const Json>(cache::strictJson(snapshot.bytes));}
+                    catch(...){return Json::object();}
+                    Slot next{std::move(snapshot.bytes),parsed};
+                    {std::lock_guard lock(mutex);std::swap(slots[index],next);}
+                }
+            }else{
+#ifdef YMCC_IPC_PEAK_DIAGNOSTICS
+                if(auto* counts=cache::ipcPeak::current)++counts->parses;
+#endif
+                try{uncached=cache::strictJson(snapshot.bytes);}
+                catch(...){return Json::object();}
+            }
+            const auto& value=parsed?*parsed:uncached;
+            if(!cache::recordValidValue(value,executable,now()))return Json::object();
+            const auto& match=value["match"];
             return {{"appId",cache::integer(match,"appId")},{"name",stringField(value,"formalName",stringField(match,"formalName",stringField(match,"displayName")))},
                 {"verified",true},{"source","library-identity"}};
         }catch(const std::exception& error){
@@ -957,24 +1018,33 @@ public:
             return Json::object();
         }catch(...){return Json::object();} // Unknown cache state never supplies an instance or Steam ID.
     }
+private:
     // Display/cache reuse only. Steam membership still comes from the current
     // account VDF; this never changes the EXE used to validate that membership.
-    Json shortcutWallpaperIdentity(const std::string& executable,const Json* inventoryState=nullptr)const{
+    Json shortcutWallpaperIdentity(const std::string& executable,const Json* inventoryState,const Json* inventoryConfig,
+                                   std::shared_ptr<const Json>* admissionScan=nullptr)const{
         const auto exact=identity(executable);if(exact.value("verified",false))return exact;
         try{
             namespace cache=custom_steam_library::identity_cache;
-            // A saved, corrupt or future exact binding cannot be bypassed by an alias.
-            if(cache::readSnapshot(cache::cachePath(root_,executable)).exists)return Json::object();
+            // Recheck absence after the exact lookup; any record or open failure blocks aliases.
+            if(!cache::snapshotAbsent(cache::cachePath(root_,executable)))return Json::object();
             const auto key=[](const std::string& value){
                 const fs::path path(wide(value));if(!path.is_absolute())return std::string{};
                 for(const auto& part:path)if(part==L".."||part==L".")return std::string{};
                 return normalized(utf8(path.lexically_normal().wstring()));
             };
             const auto wanted=key(executable);if(wanted.empty())return Json::object();
-            const auto owned=inventoryState?nullptr:readInventoryState();
+            std::shared_ptr<const Json> owned;
+            if(!inventoryState){
+                if(admissionScan){
+                    if(!*admissionScan)*admissionScan=readInventoryState();
+                    inventoryState=admissionScan->get();
+                }else owned=readInventoryState();
+            }
             const auto& state=inventoryState?*inventoryState:*owned;
             if(!state.is_object()||!state.contains("games")||!state["games"].is_array())return Json::object();
-            const auto config=read(root_/L"config"/L"library-config.json");
+            const auto ownedConfig=inventoryConfig?Json{}:read(root_/L"config"/L"library-config.json");
+            const auto& config=inventoryConfig?*inventoryConfig:ownedConfig;
             Json found=Json::object();unsigned associations=0;
             for(const auto& game:state["games"]){
                 if(!game.is_object()||!game.contains("candidates")||!game["candidates"].is_array())continue;
@@ -1001,12 +1071,18 @@ public:
             return associations==1?found:Json::object();
         }catch(...){return Json::object();} // Missing/ambiguous library facts remain unknown.
     }
+public:
+    Json shortcutWallpaperIdentity(const std::string& executable)const{
+        return shortcutWallpaperIdentity(executable,nullptr,nullptr);
+    }
     Json collectOrphans()const{
-        Lock lock(root_);const auto j=document();std::set<std::wstring> used;
-        for(const auto& e:j["entries"])for(const auto& a:e["assets"])if(a.is_object()){
-            used.insert(assetPath(a).filename().wstring());
-            if(const auto* variant=playback30Asset(a))used.insert(assetPath(*variant).filename().wstring());
+        Lock lock(root_);const auto j=readOnlyDocument();std::set<std::wstring> used;
+        std::string collectionRoot;
+        for(const auto& e:j->at("entries"))for(const auto& a:e["assets"])if(a.is_object()){
+            used.insert(checkedAssetPath(a,&collectionRoot).filename().wstring());
+            if(const auto* variant=playback30Asset(a))used.insert(checkedAssetPath(*variant,&collectionRoot).filename().wstring());
         }
+        if(!collectionRoot.empty()&&collectionRoot!=assetRootPrefix())throw std::runtime_error("media-storage-root-changed");
         const auto directory=root_/L"artwork"/L"video";std::error_code ec;size_t examined=0,removed=0;
         for(fs::directory_iterator it(directory,ec),end;!ec&&it!=end&&examined<10000;it.increment(ec),++examined){
             if(it->is_symlink(ec)||!it->is_regular_file(ec)||used.count(it->path().filename().wstring()))continue;
@@ -1019,6 +1095,12 @@ public:
     Json inventory(const Json& shortcuts=Json::array())const{
         const auto scan=readInventoryState();const auto& state=*scan;
         const auto config=read(root_/L"config"/L"library-config.json");Json result=Json::array();
+        std::set<std::string> manuallyExcluded;
+        if(const auto buckets=config.find("manualBuckets");buckets!=config.end()&&buckets->is_object()){
+            // Normalize each exclusion once for this inventory snapshot.
+            for(auto it=buckets->begin();it!=buckets->end();++it)
+                if(stringField(it.value(),"bucket")=="non-game")manuallyExcluded.insert(normalized(it.key()));
+        }
         std::map<std::string,const Json*> added;
         if(shortcuts.is_array())for(const auto& item:shortcuts)if(item.is_object()){
             const auto executable=stringField(item,"executable");if(!executable.empty())added[normalized(executable)]=&item;
@@ -1035,12 +1117,11 @@ public:
             auto stem=wide(normalized(utf8(fs::path(wide(exe)).stem().wstring())));bool excluded=false;
             for(auto pattern:excludedStems){if(pattern.ends_with(L"*")){pattern.remove_suffix(1);if(stem.starts_with(pattern)){excluded=true;break;}}else if(stem==pattern){excluded=true;break;}}
             if(excluded)return;const auto directory=stringField(game,"gameDirectory");
-            if(const auto buckets=config.find("manualBuckets");buckets!=config.end()&&buckets->is_object()){
-                const auto directoryKey=directory.empty()?std::string{}:normalized(directory);
-                for(auto it=buckets->begin();it!=buckets->end();++it){const auto key=normalized(it.key());if((key==exeKey||!directory.empty()&&key==directoryKey)&&it.value().is_object()&&stringField(it.value(),"bucket")=="non-game")return;}
-            }
+            if(!manuallyExcluded.empty()&&(manuallyExcluded.contains(exeKey)||
+                (!directory.empty()&&manuallyExcluded.contains(normalized(directory)))))return;
             const auto found=added.find(exeKey);
-            auto id=found!=added.end()?shortcutWallpaperIdentity(exe,&state):identity(exe);if(!id.value("verified",false))id={{"appId",0},{"name",stringField(game,"primaryProductName",stringField(game,"directoryName"))},{"verified",false}};
+            // Use the same configuration snapshot for row filtering and alias eligibility.
+            auto id=found!=added.end()?shortcutWallpaperIdentity(exe,&state,&config):identity(exe);if(!id.value("verified",false))id={{"appId",0},{"name",stringField(game,"primaryProductName",stringField(game,"directoryName"))},{"verified",false}};
             id["executable"]=exe;id["gameDirectory"]=directory;id["sourceTier"]=2;id["catalogSource"]="ymcc-confirmed";
             if(found!=added.end()){id["catalogSource"]="steam-shortcut";for(const auto* field:{"shortcutAppId","steamAccount","lastPlayed"})if(found->second->contains(field))id[field]=(*found->second)[field];}
             result.push_back(std::move(id));

@@ -926,6 +926,12 @@ function Invoke-AutomaticAppearanceRefresh {
         $correctedRoot=$observedRoot
         $correctedRevision=$applied.snapshot.revision;$correctedTarget=$applied.snapshot.targetId
         if($applied.ok -and $applied.renderConfirmed -and $applied.snapshot.configuredMatchesBackend){return $applied}
+        if($applied.styleConfirmationPending -eq $true -and $i+2 -lt $offsets.Count){
+            # Move one existing read closer to the write without spending another slot
+            # or shortening the final readiness window.
+            $settleOffset=[Math]::Ceiling($clock.Elapsed.TotalMilliseconds+500)
+            $offsets[$i+1]=[Math]::Min($offsets[$i+1],$settleOffset)
+        }
     }
     $script:AppearanceFailureCode=if($script:AppearanceHelperPhase -eq 5){6}else{3}
     throw 'Automatic appearance not confirmed within the finite loading window; configuration and resident CSS retained'
@@ -1310,7 +1316,12 @@ try {
             $confirmed=$status.configuredMatchesBackend -and $render.confirmed
             if($AutomaticCorrectionStatus -and $script:AppearanceCorrectionTiming){$script:AppearanceCorrectionTiming[6]=if($confirmed){5}else{4}}
             $result=[pscustomobject]@{ok=$confirmed;snapshot=$status;renderConfirmed=[bool]$render.confirmed;message=$(if($confirmed){'Appearance differences reconciled and each theme receipt confirmed'}else{'Configuration retained; theme rendering remains unconfirmed: '+$render.reason})}
-            if($AutomaticCorrectionStatus){$result|Add-Member -NotePropertyName correctionSynchronized -NotePropertyValue $true}
+            if($AutomaticCorrectionStatus){
+                $result|Add-Member -NotePropertyName correctionSynchronized -NotePropertyValue $true
+                if(!$confirmed -and $render.checked -and !$render.confirmed -and $render.mismatched.Count -gt 0 -and !$status.backendReloadRequired){
+                    $result|Add-Member -NotePropertyName styleConfirmationPending -NotePropertyValue $true
+                }
+            }
         }
         {$_ -in @('Refresh','ScopedRefresh')} {
             $scopedTarget=''

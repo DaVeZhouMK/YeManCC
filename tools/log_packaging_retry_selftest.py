@@ -192,16 +192,22 @@ def main() -> int:
 
     check("bounded-attempt-loop", "attempt <= LOG_ARCHIVE_MAX_ATTEMPTS" in helper)
 
-    check("unique-temp-per-attempt", 'L".staging-"+archiveNonce+L"-"+std::to_wstring(attempt)' in compact_helper
+    check("unique-temp-per-attempt", 'L".ymcc.staging-"+archiveNonce+L"-"+std::to_wstring(attempt)' in compact_helper
           and 'fspath::path(stagingRoot)/L"archive-output.tmp"' in compact_helper
           and 'archiveSequence.fetch_add(' in compact_helper)
 
-    check("per-attempt-staging-root", 'L".staging-"' in helper and "remove_all(stagingRoot" in helper)
+    check("per-attempt-staging-root", 'fspath::path(finalPath).parent_path()/stagingName' in compact_helper
+          and "remove_all(stagingRoot" in helper)
 
     copy_call = "snapshotSharedLog(source,staged,copyError,0,&copyObservation,writerSource?&writerSource->lockAndFlush:nullptr,writerSource?writerSource->boundaryField:nullptr)"
     check("snapshot-copy-before-tar", copy_call in compact_helper.partition("runCapture(command")[0] and "runCapture(command" in compact_helper)
 
-    check("tar-reads-staged-entries", "buildArchiveCommand(tempPath,stagingRoot,stagedEntries)" in compact_helper and (bool(re.search(r"for\s*\(const\s+auto&\s*entry\s*:\s*entries\)", command_source)) or ("autoordered=entries;orderArchiveEntries(ordered);" in re.sub(r"\s+", "", command_source) and bool(re.search(r"for\s*\(const\s+auto&\s*entry\s*:\s*ordered\)", command_source)))))
+    compact_command = re.sub(r"\s+", "", command_source)
+    check("tar-reads-staged-entries",
+          "buildOrderedArchiveCommand(tempPath,stagingRoot,stagedEntries,listEntryCount,compression," in compact_helper
+          and "for(constauto&entry:ordered)" in compact_command
+          and "directory.lexically_relative(root)" in compact_command
+          and "*fromRoot.begin()==L\"..\"" in compact_command)
 
     check("archive-command-header-bound", '#include "log_archive_command.h"' in helper)
 
@@ -221,11 +227,16 @@ def main() -> int:
 
     check("tar-zip-stream-uses-owned-output-handle", "--format=zip -c -f -" in command_source and "archiveOutput=CreateFileW(" in compact_helper and "fspath::path(tempPath)" in helper and "si.hStdOutput = stdoutHandle ? stdoutHandle : hOutW" in capture)
 
-    check("tar-has-exact-handles-wide-cwd-and-five-minute-budget", "LOG_ARCHIVE_ATTEMPT_TIMEOUT_MS=300000" in compact_helper and "runCapture(command,LOG_ARCHIVE_ATTEMPT_TIMEOUT_MS,{},archiveInput,archiveOutput,stagingRoot.c_str())" in compact_helper and "nullptr, workingDirectory, &si, &pi" in capture)
+    check("tar-has-exact-handles-wide-cwd-and-five-minute-budget",
+          "LOG_ARCHIVE_ATTEMPT_TIMEOUT_MS=300000" in compact_helper
+          and "runCapture(command,LOG_ARCHIVE_ATTEMPT_TIMEOUT_MS,{},archiveInput,archiveOutput,commandPlan.unicodeZip?nullptr:stagingRoot.c_str())" in compact_helper
+          and "nullptr, workingDirectory, &si, &pi" in capture)
 
-    before_validation = compact_helper[compact_helper.index("constRunOutrun=runCapture(command"):compact_helper.index("constboolarchiveReady")]
+    _, capture_call, after_capture = compact_helper.partition("constRunOutrun=runCapture(command")
+    before_validation, validation_call, _ = after_capture.partition("archiveOutputReadableAndNonEmpty(tempPath,")
 
-    check("caller-closes-archive-handles-before-validation", "timing.inputClose.close(archiveInput)" in before_validation
+    check("caller-closes-archive-handles-before-validation", bool(capture_call and validation_call)
+          and "timing.inputClose.close(archiveInput)" in before_validation
           and "timing.outputClose.close(archiveOutput)" in before_validation and "constBOOLclosed=CloseHandle(handle)" in compact_helper)
 
     check("capture-does-not-close-caller-owned-archive-handles", "CloseHandle(stdinHandle)" not in capture and "CloseHandle(stdoutHandle)" not in capture)
@@ -238,7 +249,11 @@ def main() -> int:
 
     check("child-failure-keeps-original-exit-code", "result.win32Error=run.exitCode" in compact_helper)
 
-    check("list-control-files-stay-in-owned-staging", "plan.inputPath=(root/" in re.sub(r"\s+", "", command_source) and "CREATE_NEW" in command_source and "remove_all(stagingRoot" in helper)
+    check("list-control-files-stay-in-owned-staging",
+          'writeArchiveInput(plan,(root/L"archive-inputs.txt").wstring(),bytes)' in compact_command
+          and 'writeArchiveInput(plan,unicodeZipNativePath(root/L"archive-inputs.txt"),bytes)' in compact_command
+          and "plan.inputPath=path" in compact_command and "CREATE_NEW" in command_source
+          and "remove_all(stagingRoot" in helper)
 
     check("zip-member-basename-not-prefixed-with-dot-slash", 'L"./"+' not in command_source and 'L"./" +' not in command_source)
 

@@ -109,11 +109,16 @@ int wmain(int argc,wchar_t** argv) {
         check(("stale installer failure rejected: "+status).c_str(),decide(code,installer)==N::Unverified);
         installer=report("INSTALL_FRESH",code);installer["status"]="OTHER_DEPENDENCY_FAILURE";
         check(("other dependency installer failure: "+status).c_str(),decide(code,installer)==N::Unverified);
+        auto residue=report("INSTALL_FILE_ONLY_RESIDUE",code);residue["status"]=status;
+        check(("confirmed residue installer failure: "+status).c_str(),decide(code,residue)==expected);
+        residue["ownerPid"]=owner+1;
+        check(("stale residue installer failure rejected: "+status).c_str(),decide(code,residue)==N::Unverified);
         check(("missing installer status rejected: "+status).c_str(),decide(code,report("INSTALL_FRESH",code))==N::Unverified);
         check(("healthy HidHide takes precedence: "+status).c_str(),decide(code,report("READY",code))==N::None);
     }
     check("missing HidHide report retains manual guidance",decide(11,report("MISSING"))==N::Incomplete);
     check("generic process failure is unverified",decide(2,json{})==N::Unverified);
+    check("journal refusal never implies install or uninstall failure",decide(11,report("UPGRADE_JOURNAL_UNAVAILABLE"))==N::UpgradeInterrupted);
     check("successful setup no report fallback",decide(0,json{})==N::None);
     check("reboot 3010 is not failed install",decide(3010,json{})==N::RebootRequired);
     check("reboot 1641 is not failed install",decide(1641,json{})==N::RebootRequired);

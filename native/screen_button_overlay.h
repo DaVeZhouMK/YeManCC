@@ -4,8 +4,10 @@
 // No hook, periodic timer or dedicated worker.
 inline std::array<HWND,7> buttonWindows{},buttonOutlines{};
 // UI-thread only, single use by an admitted direct QAM click.
-struct QuickAccessActivation { HWND button=nullptr, previous=nullptr; DWORD previousPid=0; ULONGLONG tick=0, edgeTime=0; };
+struct QuickAccessActivation { HWND button=nullptr, previous=nullptr; DWORD previousPid=0,previousThread=0; ULONGLONG tick=0, edgeTime=0; };
 inline QuickAccessActivation quickAccessActivation;
+inline ScreenQuickAccessPress quickAccessPress;
+inline void (*quickAccessCapture)(ScreenQuickAccessPress&,const QuickAccessActivation&) noexcept=nullptr;
 inline UINT64 buttonRefreshEpoch=0; // Invalidates a refresh superseded during dispatcher work.
 struct ButtonInputRecovery {unsigned long long aborts=0,retries=0,recovered=0,failed=0;DWORD lastError=0;int lastIndex=-1;};
 inline ButtonInputRecovery buttonInputRecovery;
@@ -79,6 +81,7 @@ inline void buttonsReleaseMapped() {
     if(quickAccessEdgeObserver)quickAccessEdgeObserver(-1,false);
     standaloneCancel();screenButtonMask.store(0,std::memory_order_release);
     buttonContacts={};buttonArmed={};
+    quickAccessPress={};quickAccessActivation={};
 }
 inline bool buttonsHaveMappedWork() {
     // Own-UI MOVE can arrive at touch sampling rate. Once the game mapping is
@@ -131,6 +134,7 @@ inline void handleButtonCaptureLoss(int index,UINT32 id,bool all=false) {
     }
     if(buttonFeedbackContacts[index] && (all || buttonFeedbackContacts[index]==id))
         buttonFeedbackEvent(index,buttonFeedbackContacts[index],2,0,0,0,0);
+    if(index==2&&(all||buttonContacts[index]==id)){quickAccessPress={};quickAccessActivation={};}
     if((all||buttonContacts[index]==id)&&buttonContacts[index]&&quickAccessEdgeObserver)quickAccessEdgeObserver(-1,false);
     if(all||buttonContacts[index]==id){buttonContacts[index]=0;buttonArmed[index]=false;if(index)screenButtonMask.fetch_and(~(1u<<(index-1)),std::memory_order_release);}
 }
@@ -145,12 +149,13 @@ inline void retireExpiredMenuContact(const Config& cfg,int index) {
     if(!expiry||GetTickCount64()>=expiry)handleButtonCaptureLoss(index,buttonContacts[index]);
 }
 inline bool buttonEventAtHit(const Config& cfg,int index,UINT32 id,int phase,bool inside,bool canceled=false) {
-    if(index<0 || index>=7)return false;
+    if(index<0 || index>=7 || !id)return false;
     if(!sharedInputAllowed()){buttonsRelease();return false;}
     if(!buttonPermitted(cfg,index)) {
         // A matching UP/CANCEL still owns its release after the gate changed.
         if(phase!=0&&buttonContacts[index]==id) {
             buttonContacts[index]=0;buttonArmed[index]=false;
+            if(index==2){quickAccessPress={};quickAccessActivation={};}
             if(index)screenButtonMask.fetch_and(~(1u<<(index-1)),std::memory_order_release);
             if(quickAccessEdgeObserver)quickAccessEdgeObserver(-1,false);
         }
@@ -158,26 +163,36 @@ inline bool buttonEventAtHit(const Config& cfg,int index,UINT32 id,int phase,boo
     }
     const unsigned bit=index?1u<<(index-1):0;
     if(phase==0) {
-        if(!inside)return false;
+        if(!inside||canceled)return false;
         retireExpiredMenuContact(cfg,index);
         if(buttonContacts[index])return false;
         buttonContacts[index]=id;buttonArmed[index]=true;
-        if(steamMenuContact(cfg,index))
+        if(steamMenuContact(cfg,index)){
             menuSignalExpires[index-1].store(GetTickCount64()+kMenuSignalMaxMs,std::memory_order_release);
+            if(index==2){
+                quickAccessPress={};
+                quickAccessPress.generation=standaloneGeneration.load(std::memory_order_acquire);
+                if(quickAccessCapture)quickAccessCapture(quickAccessPress,quickAccessActivation);
+                quickAccessActivation={};
+            }
+        }
         if(bit && activeProfile.load()!=0 && !directSpecialButton(cfg,index))
             screenButtonMask.fetch_or(bit,std::memory_order_release);
-        // Direct QAM starts only after an admitted UP in standaloneSubmit.
+        // DOWN fixes intent; only an admitted UP may start the QAM action.
         // Never start the old SD observer while no virtual key will be sent.
         if(quickAccessEdgeObserver)quickAccessEdgeObserver(-1,false);
     } else {
         if(buttonContacts[index]!=id)return false;
         if(phase==1) {buttonArmed[index]=inside;return false;}
-        const bool clicked=buttonArmed[index] && !canceled && inside;
+        ScreenQuickAccessPress press;
+        if(index==2){press=quickAccessPress;quickAccessPress={};quickAccessActivation={};}
+        const bool fresh=!press.generation || GetTickCount64()<menuSignalExpires[1].load(std::memory_order_acquire);
+        const bool clicked=buttonArmed[index] && !canceled && inside && fresh;
         const bool summon=index==0 && clicked;
         buttonContacts[index]=0;buttonArmed[index]=false;
         if(bit)screenButtonMask.fetch_and(~bit,std::memory_order_release);
         if(index==2 && !clicked && quickAccessEdgeObserver)quickAccessEdgeObserver(-1,false);
-        if(clicked && directSpecialButton(cfg,index))standaloneDispatch(cfg,index);
+        if(clicked && directSpecialButton(cfg,index))standaloneDispatch(cfg,index,press.generation?&press:nullptr);
         return summon;
     }
     return false;
@@ -294,9 +309,10 @@ inline LRESULT CALLBACK buttonProc(HWND h,UINT m,WPARAM w,LPARAM lp) {
         quickAccessActivation={};
         if(m==WM_ACTIVATE&&!inputTeardown&&LOWORD(w)!=WA_INACTIVE&&!HIWORD(w)&&lp&&h==buttonWindows[2]){
             const HWND previous=reinterpret_cast<HWND>(lp);DWORD pid=0;
-            if(previous!=h&&GetWindowThreadProcessId(previous,&pid)&&pid){
+            const DWORD thread=GetWindowThreadProcessId(previous,&pid);
+            if(previous!=h&&thread&&pid){
                 FILETIME time{};GetSystemTimePreciseAsFileTime(&time);
-                quickAccessActivation={h,previous,pid,GetTickCount64(),
+                quickAccessActivation={h,previous,pid,thread,GetTickCount64(),
                     (static_cast<ULONGLONG>(time.dwHighDateTime)<<32)|time.dwLowDateTime};
             }
         }

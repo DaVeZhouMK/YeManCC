@@ -137,20 +137,14 @@ def inventory_regression(run, env, freeze, result):
     for path in ('tools/fixtures/legion_motion_consumer/extract_main.mjs',
                  'tools/fixtures/hc_reviewed_calibration/toolchain.mjs',
                  'tools/fixtures/hc_remaining_model_capabilities/expectations.mjs',
-                 'tools/fixtures/sensorapi_inventory/cases.cpp'):
+                 'tools/fixtures/sensorapi_inventory/cases.cpp', 'native/main.cpp'):
         freeze(path)
     def once(before, after):
         nonlocal text
         need(text.count(before) == 1, 'Existing inventory runner binding changed: '+before)
         text = text.replace(before, after, 1)
-    old_root = "path.join(ws,'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/SensorApiInventory-20261018')"
-    once('root='+old_root+",control=", 'root=process.env.YMCC_SENSOR_OWNERS_INVENTORY_OUT,control=')
-    once("path.join(root,'../SensorApiExplicitPair-20261018/2026-10-18T08-14-45-677Z-35432-baseline')",
-         "path.join(ws,'Build/Validation/HC-ModelCapabilities-20261017/ControllerMotion/SensorApiExplicitPair-20261018/2026-10-18T08-14-45-677Z-35432-baseline')")
     once('freeze(fileURLToPath(import.meta.url));', "freeze(path.join(repo,'tools/sensorapi_inventory_selftest.mjs'));")
-    once("actor.code.indexOf('if(!shutdown)',", "actor.code.indexOf('if(!shutdown && !inputCaptureSensorStopRequested())',")
     guard = '''
-#define NOMINMAX
 #include <initguid.h>
 #include <windows.h>
 #include <sensorsapi.h>
@@ -162,19 +156,24 @@ static std::atomic<unsigned> sensorOwnersActivations{0};
 static HRESULT WINAPI sensorOwnersDenyActivation(REFCLSID,LPUNKNOWN,DWORD,REFIID,LPVOID*){++sensorOwnersActivations;return E_ACCESSDENIED;}
 #define CoCreateInstance sensorOwnersDenyActivation
 '''
-    once("fs.writeFileSync(path.join(out,'test.cpp'),base+'\\n'+cases);",
-         "fs.writeFileSync(path.join(out,'test.cpp'),"+json.dumps(guard)+"+base+'\\n'+cases.replace(' const json report=', ' expect(sensorOwnersActivations==0,\"no default SensorManager activation\"); const json report='));")
+    report_anchor = ' const json report='
+    report_field = '{"checks",checks}'
+    report_value = report_field+',{"defaultSensorActivationAttempts",sensorOwnersActivations.load()}'
+    once("const compiledTest=base+'\\n'+cases;",
+         "assert.equal(cases.split("+json.dumps(report_anchor)+").length,2,'SENSOR_ACTIVATION_ASSERTION_ANCHOR');"
+         "const compiledTest="+json.dumps(guard)+"+base+'\\n'+cases.replace("+json.dumps(report_anchor)+
+         ", ' expect(sensorOwnersActivations==0,\"no default SensorManager activation\"); const json report=')"
+         ".replace("+json.dumps(report_field)+","+json.dumps(report_value)+");")
     adapted = run/'inventory-adapter.mjs'
     adapted.write_text(text, encoding='utf-8')
     primary, _, _ = primary_tools()
     node = primary['node']
     need(Path(node).is_file(), 'Primary Node runtime unavailable for existing inventory regression')
     child_env = dict(env)
-    child_env['YMCC_SENSOR_OWNERS_INVENTORY_OUT'] = str(run/'inventory-consumers')
+    child_env['YMCC_EVIDENCE_ROOT'] = str(run/'inventory-consumers')
     code, _, seconds = execute([node, '--input-type=module', '--eval', text], ROOT/'tools', child_env, run/'inventory.log', 60)
     row = {'exit': code, 'seconds': seconds, 'adapterSha256': sha(adapted.read_bytes()),
-           'adaptations': ['Evidence output root', 'Explicit original historical SDK seed path',
-                           'Eval module identity bound to original runner', 'Current actor metadata-tail extraction anchor',
+           'adaptations': ['Original evidence output override', 'Eval module identity bound to original runner',
                            'Denied/counted CoCreate fallback leaf'],
            'log': 'inventory.log'}
     result['inventoryConsumers'] = row
@@ -184,7 +183,9 @@ static HRESULT WINAPI sensorOwnersDenyActivation(REFCLSID,LPUNKNOWN,DWORD,REFIID
     child = json.loads(reports[0].read_text(encoding='utf-8-sig'))
     need(child['status'] == 'pass' and child['boundProductionCurrent'], 'Inventory source binding failed')
     for source in child['inputs']:
-        need(sha(Path(source['path']).read_bytes()) == source['sha256'], 'Inventory source drift: '+source['path'])
+        path = Path(source['path'])
+        data = freeze(path.relative_to(ROOT).as_posix()) if path.is_relative_to(ROOT) else path.read_bytes()
+        need(sha(data) == source['sha256'], 'Inventory source drift: '+source['path'])
     row.update(receipt=str(reports[0]), receiptSha256=sha(reports[0].read_bytes()), configurations=child['configurations'])
     print('Inventory consumers: '+', '.join(c['name']+': '+str(c['report']['checks'])+' checks' for c in child['configurations']), flush=True)
 

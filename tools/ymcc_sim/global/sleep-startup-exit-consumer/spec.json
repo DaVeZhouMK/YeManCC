@@ -3,13 +3,14 @@
   "caseId": "sleep.startup-exit-consumer",
   "fixture": {
     "path": "tools/ymcc_sim/global/sleep-startup-exit-consumer/fixture.cpp.in",
-    "sha256": "618639fec138bdc966abae477b5a2a7929165a78bb7360c82e16e4b275c22e38",
+    "sha256": "c860ac205184c462eea4805798d986189c1f73cd43ec98b08abca396891a96ad",
     "positiveGroups": 27
   },
   "productSources": [
     "native/main.cpp",
     "deps/json/json.hpp",
     "native/startup_resume_delivery.h",
+    "native/wake_game_recovery.h",
     "native/sleep_power_state.h",
     "native/sleep_power_observation.h",
     "native/sleep_recovery_record_name.h"
@@ -178,12 +179,12 @@
     },
     {
       "name": "sgResumeMarkedDirectoryUnlocked",
-      "sha256": "0364279593f36a0b46f1aac915a95a6be7cae04d78d1193474619e073499ea2c",
+      "sha256": "e696219c81f49fb57e1ed5b80bbd06627a1161fd7329a60c99bedb31ce64ec0d",
       "role": "previously-tested-support"
     },
     {
       "name": "sgResumeGameByPids",
-      "sha256": "ad866eb80764605e855cd747bbd1d2c8185f17d12515bffe068007c6d31d3549",
+      "sha256": "d9d73f0a24bb6d898c4c19422632faac49c30f93dd28049ae4d6532bfa03713f",
       "role": "previously-tested-support"
     },
     {
@@ -218,7 +219,7 @@
     },
     {
       "name": "sgResumeSleepTargetUnlocked",
-      "sha256": "46f3b534393316d699beb63a3351841c01f6a151b1545640a5097d24899e42a0",
+      "sha256": "2329a15016da605ef7832ade0600d0e9f08d97444e8f159c0cb0166aa92b8088",
       "role": "previously-tested-support"
     },
     {
@@ -238,7 +239,7 @@
     },
     {
       "name": "sgOfferStartupResume",
-      "sha256": "f65f909885b3a9ac60dda70d8f5e9cb96ee6ba36238a55d19907d264268cfbc9",
+      "sha256": "42a6c02770cb0afecfe00d7d13539c4b56d5358650a12a319e5e2f0531c5c889",
       "role": "new-target"
     },
     {
@@ -253,7 +254,7 @@
     },
     {
       "name": "sgWaitForWork",
-      "sha256": "f47f58f40c425d2c83c975bddcac4ac255aff0c4950cfcf587c97dbbcaa2352d",
+      "sha256": "f3abeba5fa1edec73fdce8e7706d370bf91d3681cc87ed79c5a56a6c4a95547b",
       "role": "new-target"
     },
     {

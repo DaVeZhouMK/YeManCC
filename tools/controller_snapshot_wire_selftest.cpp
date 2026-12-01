@@ -144,26 +144,41 @@ static void rvalueParity(){
 #ifdef YMCC_GENERIC_EVENT_WIRE_REUSE
 static void powerHintReadbackScope(){
  using candidate::PowerLifecycle;
- const auto deliver=[](const char* event,unsigned generation,PowerLifecycle phase,bool readable){
+ const auto deliver=[](const char* event,unsigned generation,PowerLifecycle phase,bool readable,
+                       uint64_t suspendSerial=4,uint64_t notificationSequence=22,bool pending=false){
   candidate::reset(1,false);
   candidate::fixtureReadbackPower.generation=readable?17u:0u;
   candidate::fixtureReadbackPower.phase=static_cast<uint32_t>(phase);
-  candidate::fixtureReadbackPower.flags=ymcc::sleeppower::kKnown;
+  candidate::fixtureReadbackPower.flags=ymcc::sleeppower::kKnown|(pending?ymcc::sleeppower::kNotificationPending:0u);
   candidate::fixtureReadbackPower.suspendSerial=4;
   candidate::fixtureReadbackPower.observedNotificationSequence=22;
-  candidate::ipc_emit(event,json{{"generation",generation}});
+#ifdef YMCC_POWER_RESUME_READY_WIRE
+  if(std::string_view(event)=="power.resume-ready")
+   candidate::ipc_emit_power_resume_ready(generation,suspendSerial,notificationSequence,true);
+  else
+#else
+  (void)suspendSerial;(void)notificationSequence;
+#endif
+   candidate::ipc_emit(event,json{{"generation",generation}});
   return json::parse(candidate::posts.at(0).second).at("data");
  };
  const json expected{{"suspendSerial",4},{"notificationSequence",22}};
  for(const auto& [event,phase]:std::array{
    std::pair{"power.suspending",PowerLifecycle::Suspending},std::pair{"power.suspending",PowerLifecycle::Suspended},
-   std::pair{"power.resuming",PowerLifecycle::Resuming},std::pair{"power.resumed",PowerLifecycle::Ready}}){
+    std::pair{"power.resuming",PowerLifecycle::Resuming},std::pair{"power.resumed",PowerLifecycle::Ready},
+    std::pair{"power.resume-ready",PowerLifecycle::Ready}}){
   const auto hint=deliver(event,17,phase,true);
-  check(hint.value("readbackScope",json{})==expected&&!hint.contains("hardwareWritesAllowed")&&!hint.contains("known"),"matching compatibility phase carries readback scope only");
+  check(hint.value("readbackScope",json{})==expected&&!hint.contains("hardwareWritesAllowed")&&!hint.contains("known")&&!hint.contains("resumeReady"),"matching compatibility phase carries readback scope only");
   check(!deliver(event,16,phase,true).contains("readbackScope"),"retired generation has no readback scope");
   check(!deliver(event,17,phase,false).contains("readbackScope"),"unreadable power has no readback scope");
  }
  check(!deliver("power.suspending",17,PowerLifecycle::Ready,true).contains("readbackScope"),"retired compatibility phase has no readback scope");
+  check(!deliver("power.resume-ready",17,PowerLifecycle::Resuming,true).contains("readbackScope"),"uncommitted F5 hint has no readback scope");
+#ifdef YMCC_POWER_RESUME_READY_WIRE
+ check(!deliver("power.resume-ready",17,PowerLifecycle::Ready,true,3,22).contains("readbackScope"),"old F5 cannot borrow a later same-generation suspend serial");
+ check(!deliver("power.resume-ready",17,PowerLifecycle::Ready,true,4,21).contains("readbackScope"),"old F5 cannot borrow a later same-generation notification");
+ check(!deliver("power.resume-ready",17,PowerLifecycle::Ready,true,4,22,true).contains("readbackScope"),"pending suspend cannot lend the old F5 a scope");
+#endif
  check(!deliver("power.sourceChanged",17,PowerLifecycle::Ready,true).contains("readbackScope"),"unrelated power event has no readback scope");
  candidate::reset(1,false);
 }

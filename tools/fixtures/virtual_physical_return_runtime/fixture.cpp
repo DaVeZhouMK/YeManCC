@@ -165,6 +165,7 @@ static ymcc::targetReturn::process::Probe fixtureProbeOwner(const ymcc::targetRe
 }
 // Entire actual runtime header; its ENV/CM and process-observation leaves are rewritten by
 // the runner. Before/After, Session, store, record transforms remain unchanged.
+static bool domainLogEnabled(const char*){return true;}
 #include "writer-runtime.fixture.h"
 static ymcc::hidHideCliWriterRuntime::JobState fixtureCliProbeJob(const std::string& name) {
  ++fixtureCliJobProbes;

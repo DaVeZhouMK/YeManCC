@@ -28,6 +28,7 @@ static Json child(const ymcc::deckyrepair::cleanupworker::Request& request,HANDL
  need(ports.lockDepth==0,"wire child serialized while original settings guard held");
  Json reply={{"ok",reserved},{"mutated",false},{"uncertain",false},{"requestDispatched",false},
   {"fixtureWorkerPid",GetCurrentProcessId()},{"fixtureGuardDepth",ports.lockDepth},{"fixtureSettingsWrites",ports.writes},{"fixtureRegistryReads",budgetWireRegistryReads.load()}};
+ reply["cleanupWorkerTiming"]={{"workMs",3600000ull},{"cleanupMs",3600000ull},{"childCpuMs",3600000ull},{"childPayload","private"}};
  if(mode=="uncertain"||mode=="held-power"||mode=="held-off"){reply["ok"]=false;reply["mutated"]=true;reply["uncertain"]=true;}
  ymcc::deckydiag::attachRecoveryBudget(reply,facts);
  if(mode=="malformed-metadata")reply["recoveryBudget"]["source"]=Json::object();
@@ -47,6 +48,12 @@ template<class State,class Stop>static Dependencies dependencies(const ymcc::ste
  deps.now=[]{return GetTickCount64();};deps.powerGeneration=[]{return currentPowerGeneration();};deps.cleanupWorker=actualMainCleanupDispatch;return deps;
 }
 static void released(const Json& reply){need(reply.value("cleanupWorkerDestroyed",false)&&reply.value("cleanupWorkerHandles",99u)==0&&reply.value("cleanupWorkerProcesses",99u)==0,"actual private child resources not returned");}
+static void measured(const Json& reply,const Json& logged){
+ const auto& timing=reply.at("cleanupWorkerTiming");
+ need(timing.is_object()&&timing.size()==3&&logged.value("cleanupWorkerTiming",Json{})==timing,"owned cleanup timing missing or inherited from child");
+ for(const auto* key:{"workMs","cleanupMs","childCpuMs"})
+  need(timing.at(key).is_number_unsigned()&&timing.at(key)<3600000ull,"private child spoofed timing or timing not typed");
+}
 static Json run(ymcc::steamsession::Session own,bool sourceReturnControls=false){
  Json mode={{"known",true},{"running",true},{"mode","bigpicture"},{"modeEpoch","budget-wire:1"},{"observedAccount",own.account},{"deckyAccountWatchAvailable",true}};fixtureOwnSteamContext(own,mode);
  const auto publish=[&]{g_steamSettingsObserver.value=fixtureSteamIdentity(own);g_steamSettingsObserver.identitySnapshot();};publish();
@@ -61,8 +68,9 @@ static Json run(ymcc::steamsession::Session own,bool sourceReturnControls=false)
   need(result.value("cleanupWorkerReplyReceived",false)&&result.value("fixtureWorkerPid",0u)!=0&&result.at("fixtureWorkerPid")!=own.pid,"metadata did not cross an authenticated actual child");
   need(result.value("fixtureGuardDepth",99u)==0&&result.value("fixtureRegistryReads",99u)==0,"child serialized under lock or independently read Steam registry");
   const bool accepted=std::string(scenario)!="reserve-refused";need(result.value("ok",!accepted)==accepted&&!result.value("mutated",true)&&!result.value("uncertain",true)&&!result.value("requestDispatched",true),"metadata changed original business reply");
-  ymcc::steamfailure::FailureContext context;context.actionId=901;context.recoveryEpisode=3;context.steamPid=own.pid;context.steamBirth=own.created;context.powerGeneration=11;context.operation=ymcc::steamfailure::Operation::RebuildDocument;
+  ymcc::steamfailure::FailureContext context;context.actionId=901;context.recoveryEpisode=3;context.steamPid=own.pid;context.steamBirth=own.created;context.powerGeneration=11;context.operation=ymcc::steamfailure::Operation::RebuildDocument;context.phase=ymcc::steamfailure::Phase::Finished;
   const auto logged=ymcc::deckydiag::failureRecord(result,context);need(logged.contains("recoveryBudget")==(std::string(scenario)!="malformed-metadata"),"wire malformed metadata changed more than optional projection");
+  measured(result,logged);
   rows.push_back({{"kind",scenario},{"result",result},{"logged",logged}});
  }
  for(const auto* boundary:{"power","off"}){
@@ -75,7 +83,36 @@ static Json run(ymcc::steamsession::Session own,bool sourceReturnControls=false)
   std::thread revoke([&]{if(WaitForSingleObject(entered.value,2500)==WAIT_OBJECT_0){if(std::string(boundary)=="power")g_powerGeneration=12;else stop=true;changed=true;}});
   Json result;try{result=repair.request(args,deps,Origin::FinalCleanup);}catch(...){revoke.join();throw;}revoke.join();released(result);
   need(changed.load()&&!result.value("ok",true)&&result.value("uncertain",false)&&!result.contains("recoveryBudget"),"late revoked child certified recovery or accepted stale metadata");
-  rows.push_back({{"kind",std::string("late-")+boundary},{"result",result},{"actualBoundaryChanged",true}});
+  need(result.at("reason")=="decky-cleanup-cancelled-unconfirmed"&&!result.at("cleanupWorkerReplyReceived").get<bool>(),"cancellation case did not exercise an unacknowledged child");
+  using Operation=ymcc::steamfailure::Operation;using Phase=ymcc::steamfailure::Phase;
+  ymcc::steamfailure::FailureContext context;context.actionId=902;context.recoveryEpisode=3;context.steamPid=own.pid;context.steamBirth=own.created;context.powerGeneration=11;context.operation=Operation::RebuildDocument;context.phase=Phase::Finished;
+  const auto logged=ymcc::deckydiag::failureRecord(result,context);
+  need(logged.value("cleanupWorkerResourcesReturned",Json{})==true&&logged.value("ok",true)==false&&logged.value("uncertain",false)&&
+       logged.value("mutated",false)==result.at("mutated")&&logged.at("reason")==result.at("reason"),"cancelled cleanup lost return proof or changed the operation verdict");
+  measured(result,logged);
+  context.operation=Operation::ReopenBigPicture;
+  const auto reopenLogged=ymcc::deckydiag::failureRecord(result,context);
+  need(reopenLogged.value("cleanupWorkerResourcesReturned",Json{})==true,"reopen cancellation lost return proof");
+  measured(result,reopenLogged);
+  auto pending=result;pending["cleanupWorkerDestroyed"]=false;
+  auto wall=result.at("cleanupWorkerTiming");wall.erase("childCpuMs");
+  need(ymcc::deckydiag::failureRecord(pending,context).value("cleanupWorkerTiming",Json{})==wall,"unreturned child was assigned a final CPU total");
+  auto malformedTiming=result;malformedTiming["cleanupWorkerTiming"]["cleanupMs"]="unknown";
+  need(!ymcc::deckydiag::failureRecord(malformedTiming,context).contains("cleanupWorkerTiming"),"invalid wall time was projected");
+  auto outOfRange=result;outOfRange["cleanupWorkerTiming"]["childCpuMs"]=3600001ull;outOfRange["cleanupWorkerTiming"]["childPayload"]="private";
+  need(ymcc::deckydiag::failureRecord(outOfRange,context).value("cleanupWorkerTiming",Json{})==wall,"unknown CPU or child payload escaped projection");
+  for(const auto* key:{"cleanupWorkerDestroyed","cleanupWorkerReplyReceived","cleanupWorkerHandles","cleanupWorkerProcesses"}){
+   auto missing=result;missing.erase(key);need(!ymcc::deckydiag::failureRecord(missing,context).contains("cleanupWorkerResourcesReturned"),"unobserved cleanup fact became a successful return");
+   auto malformed=result;malformed[key]="0";need(!ymcc::deckydiag::failureRecord(malformed,context).contains("cleanupWorkerResourcesReturned"),"malformed cleanup fact became a successful return");
+  }
+  for(const auto* key:{"cleanupWorkerHandles","cleanupWorkerProcesses"}){
+   auto stillOwned=result;stillOwned[key]=1u;need(!ymcc::deckydiag::failureRecord(stillOwned,context).contains("cleanupWorkerResourcesReturned"),"remaining cleanup ownership became a successful return");
+  }
+  context.phase=Phase::Started;const auto startedLog=ymcc::deckydiag::failureRecord(result,context);
+  need(!startedLog.contains("cleanupWorkerResourcesReturned")&&!startedLog.contains("cleanupWorkerTiming"),"pre-terminal cleanup claimed resource return or timing");
+  context.phase=Phase::Finished;context.operation=Operation::Binding;const auto bindingLog=ymcc::deckydiag::failureRecord(result,context);
+  need(!bindingLog.contains("cleanupWorkerResourcesReturned")&&!bindingLog.contains("cleanupWorkerTiming"),"unrelated operation inherited cleanup return proof or timing");
+  rows.push_back({{"kind",std::string("late-")+boundary},{"result",result},{"logged",logged},{"actualBoundaryChanged",true}});
  }
  }
  // Original Runtime creates the real FailureTrace. Its actual native callbacks
@@ -124,6 +161,8 @@ static Json run(ymcc::steamsession::Session own,bool sourceReturnControls=false)
  need(selected.size()==2&&selected[0].at("actionPhase")=="started"&&selected[1].at("actionPhase")=="finished"&&selected[0].at("actionId")==selected[1].at("actionId"),"Runtime trace detached from its original single action");
  const auto& logged=selected[1];need(logged.at("steamPid")==own.pid&&logged.at("steamBirth")==std::to_string(own.created)&&logged.at("nativePowerGeneration")==11&&logged.at("writerPowerGeneration")==12,"late receipt was stamped with a later Steam/power observation");
  need(logged.at("recoveryBudget")==receipt.at("recoveryBudget")&&logged.at("ok")==false&&logged.at("mutated")==true&&logged.at("uncertain")==true,"reservation was logged as successful UI dispatch");
+ measured(receipt,logged);
+ need(!selected[0].contains("cleanupWorkerTiming"),"Runtime start claimed measured cleanup timing");
  need(runtime.snapshot().pid==0&&!runtime.snapshot().enabled&&budgetWireRegistryReads==0,"Runtime stop retained a process or independent registry query");
  rows.push_back({{"kind","actual-runtime-private-pipe-frozen-context"},{"result",receipt},{"trace",selected},{"steps",steps.load()},{"workerThreadId",workerId},{"workerExitObservedOnHeldHandle",true},{"parkObservationMs",elapsed},{"parkWorkerCpu100ns",cpu},{"counterGranularityLimited",true},{"parkLoopDelta",parkedLoopDelta},{"sharedHealthyReturnWithoutReplay",true},{"duplicatePositiveEvents",duplicateEvents},{"offReturnPairs",offEvents},{"readsBeforeDuplicates",readsBeforeDuplicates},{"readsAfterDuplicates",readsAfterDuplicates},{"readsAfterOff",readsAfterOff}});
  return {{"kind",sourceReturnControls?"source-return-controls-only":"recovery-budget-wire-only"},{"rows",rows},{"directProductRegistryReads",budgetWireRegistryReads.load()},{"realSettingsWrites",0},{"realSteamActions",0},{"scope","Actual original child channel/shared lease/ManualRepair/Runtime/trace; settings, image/build store and UI IO ports inert. Source power/health are explicit test facts, not physical sleep/Steam acceptance."}};

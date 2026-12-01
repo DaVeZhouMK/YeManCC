@@ -6,6 +6,10 @@ import {createHash} from 'node:crypto';
 
 const root=path.resolve(import.meta.dirname,'..'),out=process.argv[2],onlyScenario=process.argv[3];
 const selectedArgs=process.argv.slice(4),waitIndex=selectedArgs.indexOf('--native-binding-wait');
+const freezeHomeHolder=selectedArgs.includes('--freeze-home-holder');
+if(freezeHomeHolder&&(onlyScenario!=='normal-home-delayed-holder'||selectedArgs.length!==2||!selectedArgs.includes('--single-viewport')))throw Error('WALLPAPER_FREEZE_HOME_HOLDER_SCOPE');
+const blurHomeHolder=selectedArgs.includes('--blur-home-holder');
+if(blurHomeHolder&&(onlyScenario!=='normal-home-delayed-holder'||selectedArgs.length!==2||!selectedArgs.includes('--single-viewport')))throw Error('WALLPAPER_BLUR_HOME_HOLDER_SCOPE');
 const documentRetirement=selectedArgs.includes('--document-retirement');
 if(documentRetirement&&(onlyScenario!=='remount-on-shared-socket'||selectedArgs.length!==2||!selectedArgs.includes('--single-viewport')))throw Error('WALLPAPER_DOCUMENT_RETIREMENT_SCOPE');
 const teardownFlags=selectedArgs.filter(arg=>arg.startsWith('--teardown-variant='));
@@ -36,12 +40,18 @@ if(hudTeardownVariant&&(hudOnlyVariant!=='already-defined'||onlyScenario!=='cold
 if(hudStartupVariant&&(hudOnlyVariant!=='already-defined'||onlyScenario!=='cold-connected-later'||bindingWaitVariant!=='normal'||teardownVariant||hudTeardownVariant||!selectedArgs.includes('--single-viewport')))throw Error('HUD_STARTUP_VARIANT_SCOPE');
 const overrideIndex=selectedArgs.indexOf('--wallpaper-source'),wallpaperSourceOverride=overrideIndex<0?null:path.resolve(selectedArgs[overrideIndex+1]||'');
 if(teardownVariant&&(onlyScenario!=='late-home-no-route-remount'||bindingWaitVariant||bootstrapConsumers||!selectedArgs.includes('--single-viewport')))throw Error('WALLPAPER_TEARDOWN_VARIANT_SCOPE');
-if(wallpaperSourceOverride&&!bindingWaitVariant&&!teardownVariant)throw Error('Wallpaper source fault selection requires an explicit original scenario variant');
+if(wallpaperSourceOverride&&!bindingWaitVariant&&!teardownVariant&&!(onlyScenario==='normal-home-delayed-holder'&&selectedArgs.includes('--single-viewport')))throw Error('Wallpaper source fault selection requires an explicit original scenario variant');
 if(bindingWaitVariant&&(!['normal','hidden','dispose','off','invalid','revoked'].includes(bindingWaitVariant)||onlyScenario!=='cold-connected-later'))throw Error('Native binding wait requires the original cold-connected-later scenario and one known variant');
 const viewports=bindingWaitVariant||selectedArgs.includes('--single-viewport')?[{width:1280,height:800}]:[{width:1280,height:800},{width:1920,height:1200},{width:1920,height:1080},{width:3840,height:2160}];
 if(!out)throw Error('validation directory required (react.js and react-dom.js)');
 const scenarios=['shared-connected','cold-connected-later','legacy-cold-no-ready','send-once-fails','hidden-then-visible','remount-on-shared-socket','dispose-while-mounted','late-home-no-route-remount','late-home-native-selection','late-home-delayed-native-root','late-nonhome-idle','normal-home-delayed-holder','detail-ignores-home-holder','pending-ready-dedupe','screensaver-obscures-visible-main','screensaver-keeps-main-focus','home-qam-same-foreground'];
-if(onlyScenario&&!scenarios.includes(onlyScenario))throw Error('Unknown wallpaper scenario: '+onlyScenario);
+const wakeScenario='win5-wake-no-dom-focus';
+if(onlyScenario&&!scenarios.includes(onlyScenario)&&onlyScenario!==wakeScenario)throw Error('Unknown wallpaper scenario: '+onlyScenario);
+const wakeFlags=selectedArgs.filter(arg=>arg==='--wake-variant'||arg.startsWith('--wake-variant='));
+const wakeVariant=wakeFlags[0]?.slice('--wake-variant='.length);
+if(wakeFlags.length&&(wakeFlags.length!==1||onlyScenario!==wakeScenario||!['slow-focus','late-blur','late-trusted-focus','hidden-notice','hint-before-freeze','hint-before-freeze-host-off','hint-before-persisted-pagehide','parked-frozen-blur','parked-hidden-blur','trace-budget','context-reissued','composition-reissued','route-left','selection-replaced','fallback-receipt','fallback-range-stall','renewed-hint','isolated-context-timeout','context-timeout-older-probe','context-timeout-withdrawn','context-timeout-superseded','shortcut-empty'].includes(wakeVariant)))throw Error('WALLPAPER_WAKE_VARIANT_UNKNOWN_OR_OUT_OF_SCOPE');
+if(wakeVariant==='fallback-range-stall'&&!selectedArgs.includes('--single-viewport'))throw Error('WALLPAPER_RANGE_STALL_VIEWPORT_SCOPE');
+const wakeFixture=onlyScenario===wakeScenario?fs.readFileSync(path.join(out,'wake-fixture.mp4')):null;
 fs.mkdirSync(out,{recursive:true});
 const {build}=createRequire(root+'/package.json')('esbuild');
 const testedSources=[];
@@ -81,22 +91,35 @@ const pinSources={name:'wallpaper-exact-tested-sources',setup(builder){builder.o
  return{contents:bytes.toString('utf8'),loader:args.path.endsWith('.tsx')?'tsx':args.path.endsWith('.ts')?'ts':args.path.endsWith('.json')?'json':'js',resolveDir:path.dirname(args.path)};
 });}};
 const startupExport=hudStartupVariant?"export {installLoaderUpdateRow} from './decky-plugin/src/deckyLoaderUpdate';export function actualConsumerStartup({client,React,DFL,routerHook,window,SP_REACTDOM,installSteamMonitorHud,installSteamWallpaper,installLoaderUpdateRow}){"+consumerStartupExpression+";return {disposeMonitorHud,disposeWallpaper,disposeLoaderUpdate};}":'';
-const consumerExports=bootstrapConsumers?startupExport+"export {installSteamMonitorHud} from './decky-plugin/src/steamMonitorHud';export {DeckyUpdaterClient} from './decky-plugin/src/deckyUpdaterClient';export function actualInstallReconcile(client){"+reconcileFactory+"}export function actualDismountFactory({client,stopBootstrapReconcile,stopBootstrapConnection,stopBootstrapWait,bootstrapListener,disposeMonitorHud,disposeWallpaper,disposeLoaderUpdate,placement}){let dismounted=false;const frontendReceipt={},disposeHudProbe=null,activeContentIntents=new Set(),pagehideListener=null,qamConnectionListener=null;"+dismountExpression+";return dismount;}":'';
+const consumerExports=bootstrapConsumers?startupExport+"export {installSteamMonitorHud} from './decky-plugin/src/steamMonitorHud';export {DeckyUpdaterClient} from './decky-plugin/src/deckyUpdaterClient';export function actualInstallReconcile(client){"+reconcileFactory+"}export function actualDismountFactory({client,stopBootstrapReconcile,stopBootstrapConnection,stopBootstrapWait,bootstrapListener,disposeMonitorHud,disposeWallpaper,disposeLoaderUpdate,placement}){let dismounted=false;const frontendReceipt={},disposeHudProbe=null,activeContentIntents=new Set(),committedQamPanels=new Map(),pagehideListener=null,qamConnectionListener=null;"+dismountExpression+";return dismount;}":'';
 const consumerPlugins=bootstrapConsumers?[(await import('./monitor_hud_vue_build.mjs')).monitorHudVuePlugin(root)]:[];
 const retirementExports=documentRetirement?"export {installWallpaperRouteFallback} from './decky-plugin/src/wallpaperRouteFallback';":'';
 const bundleBuild=await build({metafile:bootstrapConsumers||!!teardownVariant,stdin:{contents:consumerExports+retirementExports+"export {installSteamWallpaper} from './decky-plugin/src/steamWallpaper';export {MirrorClient} from './decky-plugin/src/mirrorClient';"+(bindingWaitVariant?"export const actualBootstrap="+providerExpression+";export const actualBootstrapListener=(client)=>("+listenerExpression+");":""),resolveDir:root,loader:'ts'},bundle:true,platform:'browser',format:'iife',globalName:'WallpaperStartup',plugins:[pinSources,...consumerPlugins],outfile:out+'/wallpaper-startup-bundle.js'});
 if(bootstrapConsumers||teardownVariant){const actualInputPaths=Object.keys(bundleBuild.metafile.inputs).filter(p=>p!=='<stdin>').map(p=>path.resolve(root,p));for(const p of actualInputPaths)assert(testedSources.some(row=>path.resolve(row.path)===p),'actual compiled input must have an exact snapshot: '+p);const drift=testedSources.filter(row=>createHash('sha256').update(fs.readFileSync(row.actualSource||row.path)).digest('hex')!==row.sha256);assert.deepEqual(drift,[],'no source drift during actual bundle compilation');fs.writeFileSync(path.join(out,'BUNDLE-INPUTS.json'),JSON.stringify({actualInputPaths,testedSources,metafile:bundleBuild.metafile},null,2)+String.fromCharCode(10));}
 const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/package.json')('playwright');
 const browser=await chromium.launch({headless:true,executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+const fixturePage='<!doctype html><style>html,body,#root{height:100%;margin:0}.native-detail,.native-home,.native-home-root{position:absolute;inset:0}.native-images{position:absolute;inset:0;background:red}</style><div id="root"></div>';
 const results=[],errors=[],lifecycleResults=[];let checks=0;
 const check=(value,label)=>{checks++;assert.ok(value,label)};
+let rangeMedia;
 try{
+ if(wakeVariant==='fallback-range-stall'){
+  const {wakeRangeServer}=await import('./steam_wallpaper_wake_browser_case.mjs');
+  rangeMedia=await wakeRangeServer(path.join(out,'wake-range-input.json'),fixturePage);
+ }
  for(const viewport of viewports){
-  for(const scenario of scenarios){
+  for(const scenario of onlyScenario?[onlyScenario]:scenarios){
    if(onlyScenario&&scenario!==onlyScenario)continue;
    const page=await browser.newPage({viewport});page.on('pageerror',e=>errors.push(e.message));
    await page.route('http://127.0.0.1:13140/**',route=>new URL(route.request().url()).pathname.startsWith('/asset/')?route.fulfill({contentType:'image/png',body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==','base64')}):route.fulfill({contentType:'text/html',body:'<!doctype html><style>html,body,#root{height:100%;margin:0}.native-detail,.native-home,.native-home-root{position:absolute;inset:0}.native-images{position:absolute;inset:0;background:red}</style><div id="root"></div>'}));
-   await page.goto('http://127.0.0.1:13140/');for(const file of ['react.js','react-dom.js','wallpaper-startup-bundle.js']){if(realSiblingStartup&&file==='wallpaper-startup-bundle.js')await page.evaluate(()=>{window.SP_REACT=window.React;window.SP_REACTDOM=window.ReactDOM;});await page.addScriptTag({path:path.join(out,file)});}
+   if(wakeFixture)await page.route(/\/asset\/wake-fixture\.mp4\?/,route=>{
+    const size=wakeFixture.length,match=/^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range||'');
+    const first=Number(match?.[1]||0),last=Math.min(Number(match?.[2]||size-1),size-1);
+    if(first>last)return route.fulfill({status:416,headers:{'content-range':`bytes */${size}`}});
+    return route.fulfill({status:match?206:200,contentType:'video/mp4',headers:{'accept-ranges':'bytes',
+     ...(match?{'content-range':`bytes ${first}-${last}/${size}`}:{})},body:wakeFixture.subarray(first,last+1)});
+   });
+   await page.goto(rangeMedia?.pageUrl??'http://127.0.0.1:13140/');for(const file of ['react.js','react-dom.js','wallpaper-startup-bundle.js']){if(realSiblingStartup&&file==='wallpaper-startup-bundle.js')await page.evaluate(()=>{window.SP_REACT=window.React;window.SP_REACTDOM=window.ReactDOM;});await page.addScriptTag({path:path.join(out,file)});}
    await page.evaluate(({scenario,bindingWaitVariant,bootstrapConsumers,hudOnlyVariant,teardownVariant,hudTeardownVariant,hudStartupVariant,realSiblingStartup,documentRetirement})=>{
     // Instrument only this isolated document. Forward every browser operation;
     // count actual live owners rather than inferring cleanup from DOM absence.
@@ -202,6 +225,12 @@ try{
     const mount=(appId='730')=>{const props=homePage||appId===null?{}:{match:{params:{appid:appId}}};const route=patches.get(homePage?'/library/home':'/library/app/:appid')({children:React.createElement(Original,props)});reactRoot.render(route.children);};
     if(!globalCarrier&&!hudOnlyVariant)mount(detailScope?null:'730');window.startup={hudControl:{host,installHud,disposeHud,get diagnostic(){return host.__YMCC_STEAM_MONITOR_HUD__}},remountGlobals(){ReactDOM.flushSync(()=>globalRoot.render(null));renderedGlobals=[];ReactDOM.flushSync(renderGlobals);},client,scheduled,scheduleTrace,updater,socketHistory,dismount,stopReconcile,hudStatus(){return host.__YMCC_STEAM_MONITOR_HUD__?.inspect()??null},get bootstrapEvents(){return bootstrapEvents},get placementsDisposed(){return placementsDisposed},provideBinding(kind='normal'){window.__YMCC_DECKY_MIRROR__=kind==='off'?{...bootstrap,wallpaperProtocol:undefined,...(hudOnlyVariant?{hudProtocol:undefined}:{})}:kind==='invalid'?{...bootstrap,endpoint:'ws://example.com:18181/mirror'}:kind==='revoked'?{...bootstrap,revoked:true}:bootstrap;},get socket(){return socket},logs,timers,patches,resources,globalComponents,navigate(path){nativeWindow.m_locationPathname=path;for(const listener of historyListeners)listener({pathname:path},'PUSH')},mountNative(){reactRoot.render(React.createElement(Original))},changeNativeSelection(appId,replace){nativeAppId=appId;if(replace)nativeGeneration++;rerenderNative()},showNativeHolder(){nativeHolderReady=true;rerenderNative()},disposeGlobals(){if(bootstrapConsumers)window.removeEventListener('ymcc-decky-bootstrap',countBootstrap);if(bootstrapHandler)window.removeEventListener('ymcc-decky-bootstrap',bootstrapHandler);globalRoot.unmount();globalElement.remove()},get sockets(){return sockets},mount,dispose,unmount(){reactRoot.unmount();reactRoot=ReactDOM.createRoot(document.getElementById('root'))}};
    },{scenario,bindingWaitVariant,bootstrapConsumers,hudOnlyVariant,teardownVariant,hudTeardownVariant,hudStartupVariant,realSiblingStartup,documentRetirement});
+   if(scenario===wakeScenario){
+    const {wakeForegroundCase}=await import('./steam_wallpaper_wake_browser_case.mjs');
+    results.push({viewport,scenario,variant:wakeVariant,...await wakeForegroundCase(page,check,wakeVariant,rangeMedia,path.join(out,`CONTEXT-REISSUE-${viewport.width}x${viewport.height}.json`))});
+    await page.evaluate(()=>{startup.unmount();startup.dispose();startup.disposeGlobals();startup.client.dispose()});
+    await page.close();continue;
+   }
    if(scenario==='home-qam-same-foreground'){
     const image='[data-ymcc-wallpaper-surface] img';
     const ready=()=>page.waitForFunction(selector=>document.querySelector(selector)?.naturalWidth>0,image,{timeout:3000});
@@ -454,6 +483,80 @@ try{
     await page.waitForFunction(()=>document.querySelector('[data-ymcc-wallpaper-fallback-route]')&&document.querySelector('[data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:3000});
     await page.evaluate(()=>startup.unmount());
     await page.waitForFunction(()=>!document.querySelector('.native-home-root')&&!document.querySelector('[data-ymcc-wallpaper-fallback-route]'),null,{timeout:3000});
+    const firstRoot=await page.evaluate(async()=>{
+     const settle=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+     const root=document.getElementById('root'),candidate=document.createElement('div');
+     candidate.innerHTML='<div class="native-home"><div class="native-home-images"></div></div><button class="gpfocus" data-appid="730">CS2</button>';
+     const readHomes=document.getElementsByClassName,readRoutes=document.querySelectorAll;
+     let homeScans=0,routeScans=0;
+     const sent=startup.socket.sent.length,observers=startup.resources().mutationObservers;
+     document.getElementsByClassName=function(name){if(name==='native-home-root')homeScans++;return readHomes.call(this,name);};
+     document.querySelectorAll=function(selector){if(selector==='[data-ymcc-wallpaper-route]')routeScans++;return readRoutes.call(this,selector);};
+     try{
+      for(let n=0;n<40;n++){const leaf=document.createElement('span');root.append(leaf);leaf.remove();root.classList.toggle('fixture-churn');await Promise.resolve();}
+     }finally{document.getElementsByClassName=readHomes;document.querySelectorAll=readRoutes;}
+     const waiting={homeScans,routeScans,visibleContexts:startup.socket.sent.slice(sent).filter(m=>m.command==='wallpaper.context'&&m.visible).length};
+     root.append(candidate);await settle();
+     const mountedEarly=!!candidate.querySelector('[data-ymcc-wallpaper-fallback-route]');
+     candidate.classList.add('native-home-root');await settle();
+     const mountedByClass=!!candidate.querySelector('[data-ymcc-wallpaper-fallback-route]');
+     const last=startup.socket.sent.at(-1),visibleAfterClass=startup.socket.sent.slice(sent).filter(m=>m.command==='wallpaper.context'&&m.visible);
+     candidate.remove();await settle();
+     return {waiting,mountedEarly,mountedByClass,appIds:visibleAfterClass.map(m=>m.appId),lastApp:last?.appId??null,remainingObservers:startup.resources().mutationObservers,observers};
+    });
+    fs.writeFileSync(path.join(out,`FIRST-HOME-ROOT-${viewport.width}x${viewport.height}.json`),JSON.stringify(firstRoot,null,2),{flag:'wx'});
+    check(firstRoot.waiting.homeScans===0&&firstRoot.waiting.routeScans===0&&firstRoot.waiting.visibleContexts===0&&!firstRoot.mountedEarly&&firstRoot.mountedByClass&&firstRoot.appIds.length===1&&firstRoot.appIds[0]==='730'&&firstRoot.remainingObservers===firstRoot.observers,'first Home root must recover on class assignment without broad scans on unrelated churn: '+JSON.stringify(firstRoot));
+    const cached=await page.evaluate(async()=>{
+     const shell=document.createElement('div');shell.id='fixture-cached-home';shell.style.display='none';
+     shell.innerHTML='<div class="native-home-root"><div class="native-home"><div class="native-home-images"></div></div><button class="gpfocus" data-appid="570">Dota</button></div>';
+     const before=startup.socket.sent.length;
+     document.getElementById('root').append(shell);
+     const unrelated=document.createElement('i');document.body.append(unrelated);await Promise.resolve();
+     const observerCount=startup.resources().mutationObservers,callbacks=startup.resources().mutationCallbacks;
+     for(let i=0;i<40;i++){unrelated.style.opacity=i%2?'1':'0';await Promise.resolve();}
+     const churn=startup.resources().mutationCallbacks-callbacks;
+     const readHomes=document.getElementsByClassName,readRoutes=document.querySelectorAll;
+     let homeScans=0,routeScans=0;
+     document.getElementsByClassName=function(name){if(name==='native-home-root')homeScans++;return readHomes.call(this,name);};
+     document.querySelectorAll=function(selector){if(selector==='[data-ymcc-wallpaper-route]')routeScans++;return readRoutes.call(this,selector);};
+     try{
+      for(let i=0;i<40;i++){const leaf=document.createElement('span');unrelated.append(leaf);await Promise.resolve();leaf.remove();await Promise.resolve();}
+     }finally{document.getElementsByClassName=readHomes;document.querySelectorAll=readRoutes;}
+     unrelated.remove();await Promise.resolve();
+     const isolated=!shell.querySelector('[data-ymcc-wallpaper-fallback-route]')&&
+      !startup.socket.sent.slice(before).some(m=>m.command==='wallpaper.context'&&m.visible);
+     // No mount, navigation, focus, document visibility edge or new hint.
+     shell.style.display='';
+     return {isolated,churn,homeScans,routeScans,observerCount,before};
+    });
+    const reappeared=await page.waitForFunction(()=>document.querySelector('#fixture-cached-home [data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:1800}).then(()=>true,error=>{if(error.name==='TimeoutError')return false;throw error;});
+    const visibleContexts=await page.evaluate(before=>startup.socket.sent.slice(before).filter(m=>m.command==='wallpaper.context'&&m.visible).map(m=>m.appId),cached.before);
+    const cachedResult={...cached,reappeared,visibleContexts};
+    fs.writeFileSync(path.join(out,`CSS-CACHED-HOME-${viewport.width}x${viewport.height}.json`),JSON.stringify(cachedResult,null,2),{flag:'wx'});
+    check(cached.isolated&&cached.churn===0&&reappeared&&visibleContexts.join(',')==='570','cached Home resumes on an ancestor-only CSS change without unrelated style callbacks: '+JSON.stringify(cachedResult));
+    check(cached.homeScans===0&&cached.routeScans===0,'unrelated child changes must not rescan cached Home or routes: '+JSON.stringify(cachedResult));
+    await page.evaluate(()=>document.getElementById('fixture-cached-home').remove());
+    await page.waitForFunction(()=>!document.querySelector('[data-ymcc-wallpaper-fallback-route]'));
+    // Two Steam route branches can stay mounted while CSS swaps the visible one.
+    await page.evaluate(()=>{
+     document.getElementById('root').style.display='none';
+     const shell=document.createElement('div');shell.id='fixture-home-sibling';
+     shell.innerHTML='<div class="native-home-root"><div class="native-home"><div class="native-home-images"></div></div><button class="gpfocus" data-appid="570">Dota</button></div>';
+     document.body.append(shell);startup.mount();
+    });
+    await page.waitForFunction(()=>document.querySelector('#root [data-ymcc-wallpaper-route]')&&document.querySelector('#fixture-home-sibling [data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:3000});
+    await page.evaluate(()=>{document.getElementById('root').style.display='';});
+    const normalRevealed=await page.waitForFunction(()=>!document.querySelector('[data-ymcc-wallpaper-fallback-route]')&&document.querySelector('#root [data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:1800}).then(()=>true,error=>{if(error.name==='TimeoutError')return false;throw error;});
+    const beforeHide=await page.evaluate(()=>startup.socket.sent.length);
+    await page.evaluate(()=>{document.getElementById('root').style.display='none';});
+    const fallbackRestored=await page.waitForFunction(before=>document.querySelector('#fixture-home-sibling [data-ymcc-wallpaper-surface] img')?.naturalWidth>0&&startup.socket.sent.slice(before).some(m=>m.command==='wallpaper.context'&&m.visible&&m.appId==='570'),beforeHide,{timeout:1800}).then(()=>true,error=>{if(error.name==='TimeoutError')return false;throw error;});
+    const handoff=await page.evaluate(before=>({recoveredApps:startup.socket.sent.slice(before).filter(m=>m.command==='wallpaper.context'&&m.visible).map(m=>m.appId),sockets:startup.sockets,
+     activeSurfaces:document.querySelectorAll('[data-ymcc-wallpaper-surface] img').length}),beforeHide);
+    const cssHandoff={normalRevealed,fallbackRestored,...handoff};
+    fs.writeFileSync(path.join(out,`CSS-HOME-HANDOFF-${viewport.width}x${viewport.height}.json`),JSON.stringify(cssHandoff,null,2),{flag:'wx'});
+    check(normalRevealed&&fallbackRestored&&handoff.recoveredApps.join(',')==='570'&&handoff.activeSurfaces===1&&handoff.sockets===1,'cached normal and fallback Home exchange ownership on CSS-only changes: '+JSON.stringify(cssHandoff));
+    await page.evaluate(()=>{startup.unmount();document.getElementById('fixture-home-sibling').remove();document.getElementById('root').style.display='';});
+    await page.waitForFunction(()=>!document.querySelector('[data-ymcc-wallpaper-fallback-route]'));
     // Keep the original positive: a visible Home appearing without another
     // visibility or navigation event is still discovered by its DOM observer.
     await page.evaluate(()=>startup.mountNative());
@@ -599,18 +702,39 @@ try{
        ReactDOM.flushSync(()=>root.render(route.children));
        const mounted=count(),mountedObservers=mutations.size;
        const during=requests();
-       if(earlyUnmount)root.unmount();
+       let foregroundRecovery,unmountRequests=[];
+       if(earlyUnmount){
+        root.unmount();
+        unmountRequests=requests().slice(during.length);
+        // The old document is still live but no longer has a wallpaper surface.
+        const schedule=view.setTimeout;
+        const timers=[];
+        view.setTimeout=function(fn,delay,...args){
+         if(delay===250||delay===500||delay===1250)timers.push(delay);
+         return schedule.call(this,fn,delay,...args);
+        };
+        try{
+         window.dispatchEvent(new Event('blur'));
+         const beforeHint=requests().length,logs=startup.logs.length;
+         startup.socket.emit('message',{data:JSON.stringify({type:'wallpaper-foreground-hint',runId:'startup-proof',hintRevision:5400})});
+         foregroundRecovery={timers,requests:requests().slice(beforeHint),receipts:startup.logs.slice(logs).filter(row=>row.includes('foreground-recovery-recheck')&&row.includes('"hintRevision":5400')).map(row=>JSON.parse(row.slice(row.indexOf('{')))),sockets:startup.sockets};
+        }finally{view.setTimeout=schedule;}
+       }
+       const beforeRetirement=requests().length;
        const beforeReplace=count();
        await replace();
        const afterReplace=count(),afterReplaceObservers=mutations.size;
        if(!earlyUnmount)root.unmount();
-       results.push({home,earlyUnmount,mounted,mountedObservers,beforeReplace,afterReplace,afterReplaceObservers,afterLateUnmount:count(),replaced:frame.contentDocument!==doc,hide,mainFocused,backgroundFocused,previousRequest:before.at(-1),mountRequests:during.slice(before.length),retirementRequests:requests().slice(during.length)});
+       results.push({home,earlyUnmount,mounted,mountedObservers,beforeReplace,afterReplace,afterReplaceObservers,afterLateUnmount:count(),replaced:frame.contentDocument!==doc,hide,mainFocused,backgroundFocused,previousRequest:before.at(-1),mountRequests:during.slice(before.length),retirementRequests:unmountRequests.concat(requests().slice(earlyUnmount?beforeRetirement:during.length)),foregroundRecovery});
       }}finally{frame.remove();}
       return results;
      });
      fs.writeFileSync(path.join(out,`DOCUMENT-RETIREMENT-${viewport.width}x${viewport.height}.json`),JSON.stringify(retired,null,2),{flag:'wx'});
       const routes=retired.filter(row=>!row.fallback),fallbacks=retired.filter(row=>row.fallback);
-      check(routes.length===3&&routes.every(row=>row.mounted===8&&row.beforeReplace===(row.earlyUnmount?7:8)&&row.mountedObservers===(row.home?1:0)&&row.replaced&&row.hide.length===1&&row.hide[0].trusted&&!row.hide[0].persisted),'browser replaces three instrumented route documents, two before React cleanup');
+      const recovery=routes[0]?.foregroundRecovery;
+      check(recovery?.sockets===1&&JSON.stringify(recovery.requests)===JSON.stringify([{appId:'730',visible:true}])&&recovery.receipts.some(row=>row.veto===null),'current mounted document sends exactly one foreground recovery request');
+      check(recovery.timers.length===0&&recovery.receipts.length===1,'A handled hint must not schedule focus settlement in a document with no mounted wallpaper');
+      check(routes.length===3&&routes.every(row=>row.mounted===8&&row.beforeReplace===(row.earlyUnmount?7:8)&&row.mountedObservers===0&&row.replaced&&row.hide.length===1&&row.hide[0].trusted&&!row.hide[0].persisted),'browser replaces three unfocused route documents with no selection observers, two before React cleanup');
       check(routes.every(row=>row.afterReplace===0&&row.afterReplaceObservers===0&&row.afterLateUnmount===0),'terminal pagehide retires route listeners and observations even before React unmount');
       check(routes.every(row=>row.mainFocused&&!row.backgroundFocused&&row.previousRequest?.appId==='730'&&row.previousRequest.visible===true&&row.mountRequests.length===0&&row.retirementRequests.length===0),'a background route cannot replace the visible main selection or send context at retirement');
       check(fallbacks.length===2&&fallbacks.every(row=>row.mounted.listeners>=4&&row.mounted.observers===1&&row.mounted.history&&row.mounted.portal===row.warm&&row.replaced),'cold and warm fallback documents start with real DOM and history owners');
@@ -685,11 +809,70 @@ try{
     check(await page.evaluate(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').every(m=>m.appId==='730'||m.appId==='570')&&document.querySelectorAll('[data-ymcc-wallpaper-surface]').length===1),'normal Home observes current holder with one owner, excluding previous/preload and outside scope');
     await page.evaluate(()=>startup.changeNativeSelection('730',true));
     await page.waitForFunction(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').at(-1)?.appId==='730'&&document.querySelector('[data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:3000});
-    // Churn a real hidden Home holder, replace it, then require the first
+    if(scenario==='normal-home-delayed-holder'){
+     const stable=await page.evaluate(async()=>{
+      const holder=document.querySelector('[data-ymcc-wallpaper-route] .native-home-images');
+      if(!holder||!document.hasFocus())throw Error('visible Home holder required');
+      const art=document.createElement('span');holder.append(art);await Promise.resolve();
+      const query=Element.prototype.querySelector,before=startup.resources(),sent=startup.socket.sent.length;
+      const counts={holder:0,background:0};
+      Element.prototype.querySelector=function(selector){if(selector==='.native-home-images')counts.holder++;if(selector==='.native-home')counts.background++;return query.call(this,selector);};
+      try{for(let n=0;n<40;n++){
+       if(n%2)art.setAttribute('src',String(n));else holder.classList.toggle('fixture-visible-churn');
+       await Promise.resolve();
+      }}finally{Element.prototype.querySelector=query;art.remove();}
+      return{...counts,callbacks:startup.resources().mutationCallbacks-before.mutationCallbacks,
+       sends:startup.socket.sent.slice(sent).filter(m=>m.command==='wallpaper.context').length};
+     });
+     fs.writeFileSync(path.join(out,`VISIBLE-HOLDER-WORK-${viewport.width}x${viewport.height}.json`),JSON.stringify(stable,null,2),{flag:'wx'});
+     check(stable.callbacks===40&&stable.sends===0,'40 visible attribute batches preserve the current context');
+     const changed=await page.evaluate(async()=>{
+      const selector='[data-ymcc-wallpaper-route] .native-home-images',holder=document.querySelector(selector);
+      const count=()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context'),before=count().length;
+      const preload=document.createElement('span');holder.append(preload);await Promise.resolve();
+      const query=Element.prototype.querySelector;let preloadLookups=0;
+      Element.prototype.querySelector=function(value){if(value==='.native-home-images')++preloadLookups;return query.call(this,value);};
+      try{preload.setAttribute('data-appid','570');await Promise.resolve();}
+      finally{Element.prototype.querySelector=query;}
+      const preloadRequests=count().length-before;
+      // Steam can reuse the holder and change only its explicit selection.
+      holder.setAttribute('data-appid','570');
+      await Promise.resolve();
+      const requests=count().slice(before).map(({appId,visible})=>({appId,visible}));
+      const reused=holder===document.querySelector(selector);
+      holder.removeAttribute('data-appid');
+      preload.remove();
+      return{reused,requests,preloadLookups,preloadRequests};
+     });
+     fs.writeFileSync(path.join(out,`VISIBLE-HOLDER-SELECTION-${viewport.width}x${viewport.height}.json`),JSON.stringify(changed,null,2),{flag:'wx'});
+     check(changed.reused&&changed.requests.length===1&&changed.requests[0].appId==='570'&&changed.requests[0].visible,'in-place Home selection still reports the current app once');
+     check(changed.preloadLookups===0&&changed.preloadRequests===0,'descendant appid changes do not reread or select the Home holder');
+     await page.waitForFunction(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').at(-1)?.appId==='730'&&document.querySelector('[data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:3000});
+     const identityChanges=await page.evaluate(async()=>{
+      const holder=document.querySelector('[data-ymcc-wallpaper-route] .native-home-images');
+      const count=()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context'&&m.visible);
+      const art=document.createElement('span');holder.append(art);await Promise.resolve();
+      const before=count().length;
+      holder.setAttribute('data-appid','570');art.setAttribute('src','changed-art');await Promise.resolve();
+      const source=count().slice(before).map(m=>m.appId);
+      const whileReplacing=count().length;
+      holder.classList.remove('native-home-images');art.classList.add('native-home-images');art.setAttribute('data-appid','730');await Promise.resolve();
+      const moved=count().slice(whileReplacing).map(m=>m.appId);
+      holder.removeAttribute('data-appid');holder.classList.add('native-home-images');art.remove();
+      return{source,moved};
+     });
+     check(identityChanges.source.join(',')==='570'&&identityChanges.moved.join(',')==='730','source changes still reread selection; class replacement rebinds and selects once: '+JSON.stringify(identityChanges));
+    }
+    // Churn an inactive Home holder, replace it, then require the first
     // visible request to carry the replacement's current (not previous) AppID.
     await page.evaluate(()=>startup.changeNativeSelection('570',true));
     await page.waitForFunction(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').at(-1)?.appId==='570'&&document.querySelector('[data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:3000});
-    await page.evaluate(()=>{Object.defineProperty(document,'visibilityState',{value:'hidden',configurable:true});document.dispatchEvent(new Event('visibilitychange'));});
+    const park=freezeHomeHolder?'freeze':blurHomeHolder?'blur':'hidden';
+    await page.evaluate(park=>{
+     if(park==='freeze')document.dispatchEvent(new Event('freeze'));
+     else if(park==='blur'){Object.defineProperty(document,'hasFocus',{value:()=>false,configurable:true});window.dispatchEvent(new Event('blur'));}
+     else{Object.defineProperty(document,'visibilityState',{value:'hidden',configurable:true});document.dispatchEvent(new Event('visibilitychange'));}
+    },park);
     await page.waitForFunction(()=>!document.querySelector('[data-ymcc-wallpaper-surface]'));
     const hidden=await page.evaluate(async()=>{
      const holder=document.querySelector('[data-ymcc-wallpaper-route] .native-home-images');
@@ -700,19 +883,27 @@ try{
      window.getComputedStyle=function(...args){styleReads++;return style.apply(this,args);};
      try{for(let n=0;n<40;n++){holder.classList.toggle('fixture-hidden-churn');await Promise.resolve();}}
      finally{Element.prototype.querySelector=query;window.getComputedStyle=style;}
-     return{lookups,styleReads,callbacks:startup.resources().mutationCallbacks-before.mutationCallbacks,sends:startup.socket.sent.length-sent};
+     return{lookups,styleReads,callbacks:startup.resources().mutationCallbacks-before.mutationCallbacks,sends:startup.socket.sent.length-sent,visibility:document.visibilityState,focused:document.hasFocus()};
     });
     fs.writeFileSync(path.join(out,`HIDDEN-HOLDER-WORK-${scenario}-${viewport.width}x${viewport.height}.json`),JSON.stringify(hidden,null,2),{flag:'wx'});
-    check(hidden.callbacks===40&&hidden.lookups===0&&hidden.styleReads===0&&hidden.sends===0,'hidden holder does no selection DOM reads or sends during 40 mutation batches');
+    check(hidden.callbacks===0&&hidden.lookups===0&&hidden.styleReads===0&&hidden.sends===0,'hidden holder produces no observer work during 40 mutation batches: '+JSON.stringify(hidden));
+    if(freezeHomeHolder)check(hidden.visibility==='visible','freeze parks selection without a hidden document');
+    if(blurHomeHolder)check(hidden.visibility==='visible'&&!hidden.focused,'blur parks selection while CEF still reports a visible document');
     await page.evaluate(()=>{window.fixturePreviousHolder=document.querySelector('[data-ymcc-wallpaper-route] .native-home-images');startup.changeNativeSelection('730',true);});
     await page.waitForFunction(()=>!window.fixturePreviousHolder.isConnected);
-    const firstVisible=await page.evaluate(()=>{const sent=startup.socket.sent.length;Object.defineProperty(document,'visibilityState',{value:'visible',configurable:true});document.dispatchEvent(new Event('visibilitychange'));return sent;});
+    const firstVisible=await page.evaluate(park=>{
+     const sent=startup.socket.sent.length;
+     if(park==='freeze')document.dispatchEvent(new Event('resume'));
+     else if(park==='blur'){delete document.hasFocus;window.dispatchEvent(new Event('focus'));}
+     else{Object.defineProperty(document,'visibilityState',{value:'visible',configurable:true});document.dispatchEvent(new Event('visibilitychange'));}
+     return sent;
+    },park);
     await page.waitForFunction(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').at(-1)?.appId==='730'&&document.querySelector('[data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:3000});
     check(await page.evaluate(sent=>{const requests=startup.socket.sent.slice(sent).filter(m=>m.command==='wallpaper.context'&&m.visible);return requests.length===1&&requests[0].appId==='730';},firstVisible),'unhide publishes only the latest selection once, reusing the existing session');
      await page.evaluate(()=>startup.changeNativeSelection('570',true));
-     await page.waitForFunction(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').at(-1)?.appId==='570');
+     await page.waitForFunction(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').at(-1)?.appId==='570'&&document.querySelector('[data-ymcc-wallpaper-surface] img')?.naturalWidth>0);
      await page.evaluate(()=>{const route=document.querySelector('[data-ymcc-wallpaper-route]');route.style.display='none';});
-     await page.waitForTimeout(35);
+     await page.waitForFunction(()=>!document.querySelector('[data-ymcc-wallpaper-surface] img'));
      const cssHidden=await page.evaluate(async()=>{
       const holder=document.querySelector('[data-ymcc-wallpaper-route] .native-home-images');
       if(!holder||document.visibilityState==='hidden'||!document.hasFocus())throw Error('foreground document with hidden route required');
@@ -726,12 +917,57 @@ try{
      });
      fs.writeFileSync(path.join(out,`CSS-HIDDEN-WORK-${scenario}-${viewport.width}x${viewport.height}.json`),JSON.stringify(cssHidden,null,2),{flag:'wx'});
      check(cssHidden.callbacks===40&&cssHidden.lookups===0&&cssHidden.sends===0,'CSS-hidden Home skips holder lookup and visible sends');
-     const beforeReplacement=await page.evaluate(()=>startup.socket.sent.length);
+     const beforeReplacement=await page.evaluate(()=>{
+      const socket=startup.socket,request=socket.sent.filter(m=>m.command==='wallpaper.context').at(-1);
+      // A cleared or unavailable asset can leave an enabled route without a portal.
+      socket.emit('message',{data:JSON.stringify({type:'wallpaper',runId:'startup-proof',enabled:true,stateRevision:socket.stateRevision,contextSeq:request.contextSeq,appId:request.appId,entry:null})});
+      return socket.sent.length;
+     });
      await page.evaluate(()=>{window.fixturePreviousHolder=document.querySelector('[data-ymcc-wallpaper-route] .native-home-images');startup.changeNativeSelection('730',true);});
      await page.waitForFunction(()=>!window.fixturePreviousHolder.isConnected);
-     await page.evaluate(()=>{document.querySelector('[data-ymcc-wallpaper-route]').style.display='';window.dispatchEvent(new Event('focus'));});
-     await page.waitForFunction(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').at(-1)?.appId==='730'&&document.querySelector('[data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:3000});
-     check(await page.evaluate(sent=>{const requests=startup.socket.sent.slice(sent).filter(m=>m.command==='wallpaper.context'&&m.visible);return requests.length===1&&requests[0].appId==='730';},beforeReplacement),'visible Home uses its latest holder once after CSS hiding');
+     const socketCountBeforeReturn=await page.evaluate(()=>{
+      const types=['focus','focusin','visibilitychange'],events=[],record=event=>events.push(event.type);
+      for(const type of types)window.addEventListener(type,record,true);
+      window.fixtureFinishReturn=()=>{for(const type of types)window.removeEventListener(type,record,true);return events;};
+      document.querySelector('[data-ymcc-wallpaper-route]').style.display='';return startup.sockets;
+     });
+     const returned=await page.waitForFunction(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').at(-1)?.appId==='730'&&document.querySelector('[data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:3000}).then(()=>true,error=>{if(error.name==='TimeoutError')return false;throw error;});
+     const reentry=await page.evaluate(sent=>{
+      const events=window.fixtureFinishReturn();delete window.fixtureFinishReturn;
+      return{events,requests:startup.socket.sent.slice(sent).filter(m=>m.command==='wallpaper.context'&&m.visible).map(({appId,visible})=>({appId,visible})),
+       images:document.querySelectorAll('[data-ymcc-wallpaper-surface] img').length,sockets:startup.sockets,documentFocused:document.hasFocus()};
+     },beforeReplacement);
+     fs.writeFileSync(path.join(out,`CSS-REENTRY-${scenario}-${viewport.width}x${viewport.height}.json`),JSON.stringify({returned,...reentry},null,2),{flag:'wx'});
+     check(reentry.documentFocused&&reentry.events.length===0,'CSS return has no focus or document visibility event');
+     check(returned&&reentry.requests.length===1&&reentry.requests[0].appId==='730'&&reentry.images===1&&reentry.sockets===socketCountBeforeReturn,'visible Home recovers its latest holder once on viewport return without focus');
+     if(scenario==='normal-home-delayed-holder'){
+      const parked=await page.evaluate(async()=>{
+       const ancestor=document.getElementById('root');startup.unmount();ancestor.style.display='none';
+       const sent=startup.socket.sent.length;
+       ReactDOM.flushSync(()=>startup.mount());
+       await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+       const route=ancestor.querySelector('[data-ymcc-wallpaper-route]'),holder=route?.querySelector('.native-home-images');
+       const noise=document.querySelector('[data-outside-home]'),before=startup.resources();
+       for(let n=0;n<40;n++){noise.style.opacity=n%2?'0.9':'1';await Promise.resolve();}
+       const events=[],record=e=>events.push(e.type),types=['focus','focusin','visibilitychange'];
+       for(const type of types)window.addEventListener(type,record,true);
+       window.fixtureFinishColdReturn=()=>{for(const type of types)window.removeEventListener(type,record,true);return events;};
+       return {sent,holder:!!holder,documentFocused:document.hasFocus(),hidden:getComputedStyle(ancestor).display==='none',
+        visibleContexts:startup.socket.sent.slice(sent).filter(m=>m.command==='wallpaper.context'&&m.visible).length,
+        media:ancestor.querySelectorAll('[data-ymcc-wallpaper-surface]').length,
+        viewports:before.intersectionObservers,noiseCallbacks:startup.resources().mutationCallbacks-before.mutationCallbacks,sockets:startup.sockets};
+      });
+      check(parked.holder&&parked.documentFocused&&parked.hidden&&parked.visibleContexts===0&&parked.media===0&&parked.viewports===0&&parked.noiseCallbacks===0,
+       'cold parked Home has a holder but no viewport owner, requests or unrelated mutation work');
+      await page.evaluate(()=>{document.getElementById('root').style.display='';});
+      const resumed=await page.waitForFunction(()=>document.querySelector('[data-ymcc-wallpaper-route] [data-ymcc-wallpaper-surface] img')?.naturalWidth>0,null,{timeout:3000}).then(()=>true,error=>{if(error.name==='TimeoutError')return false;throw error;});
+      const current=await page.evaluate(sent=>({events:window.fixtureFinishColdReturn(),
+       requests:startup.socket.sent.slice(sent).filter(m=>m.command==='wallpaper.context'&&m.visible).map(m=>m.appId),
+       sockets:startup.sockets,timers:startup.timers.size,images:document.querySelectorAll('[data-ymcc-wallpaper-surface] img').length}),parked.sent);
+      fs.writeFileSync(path.join(out,`CSS-COLD-HOME-${viewport.width}x${viewport.height}.json`),JSON.stringify({parked,resumed,current},null,2),{flag:'wx'});
+      check(current.events.length===0&&current.sockets===parked.sockets,'cold CSS Home return has no input, document visibility edge or reconnect');
+      check(resumed&&current.requests.join(',')==='730'&&current.images===1&&current.timers===0,'cold CSS Home regains its latest wallpaper once');
+     }
    }
    if(scenario==='shared-connected'){
     const startupRequests=await page.evaluate(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').map(({appId,contextSeq,visible,requestReady})=>({appId,contextSeq,visible,requestReady})));
@@ -790,18 +1026,28 @@ try{
      const missing=!route.querySelector(selector);
      const proto=window.MutationObserver.prototype,observe=proto.observe;
      const waiting=()=>startup.logs.filter(line=>line.includes('"stage":"background-waiting"')).length;
-     const before=waiting();let observeCalls=0;
+      const before=waiting();let observeCalls=0,unrelatedScans=0;
+      const query=Element.prototype.querySelector;
      proto.observe=function(node,options){if(node===route&&options?.subtree===true)observeCalls++;return observe.call(this,node,options);};
-     try{for(let i=0;i<24;i++){const leaf=document.createElement('i');route.append(leaf);leaf.remove();await Promise.resolve();}}
-     finally{proto.observe=observe;}
+      Element.prototype.querySelector=function(css){if(this===route&&css==='.native-detail')unrelatedScans++;return query.call(this,css);};
+      try{for(let i=0;i<24;i++){const leaf=document.createElement('i');route.append(leaf);leaf.remove();route.classList.toggle('fixture-churn');await Promise.resolve();}}
+      finally{proto.observe=observe;Element.prototype.querySelector=query;}
      const newWaitingLogs=waiting()-before;
      parent.insertBefore(original,after);await settle();
-     return {samePortal,replaced,missing,observeCalls,newWaitingLogs,restored:!!original.querySelector(selector),sends:startup.socket.sent.length-sent};
+      const restored=!!original.querySelector(selector);
+      // Steam can reuse its DOM and transfer the background class without inserting a new node.
+      const classOnly=document.createElement('div');parent.append(classOnly);await settle();
+      original.classList.remove('native-detail');await settle();
+      const classLossDetached=original.isConnected&&!original.querySelector(selector)&&!route.querySelector(selector);
+      classOnly.classList.add('native-detail');await settle();
+      const classOnlyRestored=!!classOnly.querySelector(selector)&&!original.querySelector(selector);
+      return {samePortal,replaced,missing,observeCalls,newWaitingLogs,restored,unrelatedScans,classLossDetached,classOnlyRestored,sends:startup.socket.sent.length-sent};
     });
     fs.writeFileSync(path.join(out,`BACKGROUND-OWNERSHIP-${viewport.width}x${viewport.height}.json`),JSON.stringify(background,null,2),{flag:'wx'});
     check(background.samePortal&&background.replaced,'moving the same background preserves its portal and watches its new parent for replacement');
     check(background.missing&&background.restored&&background.sends===0,'missing then replaced background recovers without new mirror traffic');
     check(background.observeCalls===0&&background.newWaitingLogs===0,'waiting for a missing background does not re-register or re-log on unrelated DOM churn');
+     check(background.unrelatedScans===0&&background.classLossDetached&&background.classOnlyRestored,'unrelated DOM churn must not scan the route, and a class-only background handover must recover: '+JSON.stringify(background));
    }
    const sent=state.contexts.length;await page.locator('button').focus();await page.waitForTimeout(80);check(await page.evaluate(()=>startup.socket.sent.filter(m=>m.command==='wallpaper.context').length)===sent,'same selected game does not resend after success');
    await page.evaluate(()=>startup.socket.emit('message',{data:JSON.stringify({type:'wallpaper-ready',runId:'startup-proof',enabled:true,resumeGeneration:2})}));
@@ -877,5 +1123,5 @@ try{
   }
  }
  check(results.length===(onlyScenario?1:scenarios.length)*viewports.length,'all requested viewport/scenario pairs executed');check(errors.length===0,'no browser exceptions');fs.writeFileSync(out+'/wallpaper-startup-results.json',JSON.stringify({ok:true,checks,results,lifecycleResults,errors,testedSources,scenarioSelection:onlyScenario||'all',bindingWaitVariant,viewports,bootstrapConsumers,hudOnlyVariant,teardownVariant,hudTeardownVariant,hudStartupVariant,realSiblingStartup,documentRetirement,sourceOverrides:{wallpaper:wallpaperSourceOverride,entry:entrySourceOverride},fixtureSha256:createHash('sha256').update(fs.readFileSync(new URL(import.meta.url))).digest('hex'),runtimeScripts:['react.js','react-dom.js'].map(name=>({name,sha256:createHash('sha256').update(fs.readFileSync(path.join(out,name))).digest('hex')})),browserVersion:browser.version(),bundleSha256:createHash('sha256').update(fs.readFileSync(out+'/wallpaper-startup-bundle.js')).digest('hex'),scope:'Production wallpaper consumer and MirrorClient with React18/Edge; deterministic transport/Steam route fixtures. No live Steam mutation.'},null,2));console.log('WALLPAPER_STARTUP_BROWSER_OK '+checks+' checks / '+results.length+' cases');
-}finally{await browser.close()}
+}finally{try{await browser.close();}finally{await rangeMedia?.close();}}
 

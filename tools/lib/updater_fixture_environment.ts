@@ -1,6 +1,12 @@
 // Shared inert browser/power ports for the existing updater memory tests.
 // No DOM rendering, OS power read, product process or installation is used.
 export function installUpdaterFixtureEnvironment(win: any, receive: (event: {data:any}) => void): void {
+  win.setTimeout ??= (callback: () => void, delay: number) => {
+    const timer = globalThis.setTimeout(callback, delay);
+    if (typeof timer === 'object') timer.unref();
+    return timer;
+  };
+  win.clearTimeout ??= globalThis.clearTimeout;
   const doc = Object.assign(new EventTarget(), {
     visibilityState: 'visible', documentElement: {dataset: {theme: 'blue-black'}},
     createElement(tag: string) {

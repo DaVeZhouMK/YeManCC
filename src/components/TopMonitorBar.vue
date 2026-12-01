@@ -63,6 +63,7 @@ onMounted(() => {
     pauseWhenHidden: true, // 窗口隐藏时暂停轮询（顶部条不可见，省 IPC）
     runImmediately: true,
     releaseReadOnPowerChange: true,
+    retryRetiredRead: true,
   });
 });
 onUnmounted(() => {

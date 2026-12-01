@@ -33,6 +33,12 @@ inline std::string_view monitorTextFieldView(const void* data, size_t bytes) {
     return {begin, end ? static_cast<size_t>(end - begin) : bytes};
 }
 
+inline std::string_view monitorTrimUnit(std::string_view unit) {
+    while (!unit.empty() && (unit.front() == ' ' || unit.front() == '\t')) unit.remove_prefix(1);
+    while (!unit.empty() && (unit.back() == ' ' || unit.back() == '\t')) unit.remove_suffix(1);
+    return unit;
+}
+
 class MonitorFoldedText {
 public:
     static constexpr size_t kNotFound = std::string::npos;
@@ -73,6 +79,7 @@ public:
         return true;
     }
     bool operator!=(const char* literal) const { return !(*this == literal); }
+    std::string_view bytes() const { return view(); }
     size_t find(const char* needle) const {
         const auto raw = view();
         const size_t n = std::strlen(needle);

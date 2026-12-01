@@ -5,7 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import vm from 'node:vm';
 import {PACKAGE_BASELINE_BUDGET,packageBaselineBudgetArgs} from './package-fixture-tools.mjs';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {prepareNativeSource,prepareSharedPowerProjectionSource,cppBlock} from './native-source-admission.mjs';
 const here=path.dirname(fileURLToPath(import.meta.url)),root=path.resolve(here,'../../../..');
 const digest=text=>crypto.createHash('sha256').update(text).digest('hex');
@@ -134,12 +134,58 @@ test('shared projection binds exact pair Startup selection and final admission b
  ])assert.throws(()=>prepareSharedPowerProjectionSource({...projectionInputs,...patch}),pattern,name);
 });
 const run=fs.readFileSync(path.join(here,'run.mjs'),'utf8');
+const routeStart=run.indexOf('const here=path.dirname(fileURLToPath(import.meta.url)),root=');
+const routeEnd=run.indexOf('const hash=file=>',routeStart);
+assert.ok(routeStart>=0&&routeEnd>routeStart);
+const actualArgumentAdmission=run.slice(routeStart,routeEnd).replace('import.meta.url','runUrl');
+const runUrl=pathToFileURL(path.join(here,'run.mjs')).href;
+function admitArguments(args,creates,env={}){
+ return JSON.parse(vm.runInNewContext(actualArgumentAdmission+`\nJSON.stringify({
+  out,mode:typeof mode==='undefined'?null:mode,selectedCase:typeof selectedCase==='undefined'?null:selectedCase
+ })`,{fileURLToPath,runUrl,path,process:{argv:['node','run.mjs',...args],env},fs:{mkdirSync(p){creates.push(p);}}},{timeout:1000}));
+}
+test('actual argument admission rejects a directed case without a mode before preparing a baseline',()=>{
+ const creates=[],out=path.join(here,'non-writing-argument-control');
+ assert.throws(()=>admitArguments(['--evidence-dir',out,'--case','decky-repeated-commit-inflight-owner'],creates),
+  /^Error: COMMITTED_SELECTION_MODE_REQUIRED$/);
+ assert.deepEqual(creates,[]);
+});
+test('actual argument admission preserves scoped routes and rejects malformed requests before output creation',()=>{
+ const out=path.join(here,'non-writing-argument-control'),selectedCase='decky-repeated-commit-inflight-owner';
+ const modes=['--committed-delivery-only','--shared-power-revocation-only','--shared-power-projection-only','--recovery-shared-power-only'];
+ for(const mode of modes){
+  const creates=[];
+  assert.deepEqual(admitArguments(['--case',selectedCase,mode,'--evidence-dir',out],creates),{out,mode,selectedCase});
+  assert.deepEqual(admitArguments(['--evidence-dir',out,mode],creates),{out,mode,selectedCase:null});
+  assert.deepEqual(creates,[out,out]);
+ }
+ for(const args of [[],['--evidence-dir',out]]){
+  const creates=[];
+  assert.deepEqual(admitArguments(args,creates,{YMCC_DECKY_ARTIFACT_ROOT:out}),{out,mode:null,selectedCase:null});
+  assert.deepEqual(creates,[out]);
+ }
+ const projection=modes[2];
+ for(const [args,reason] of [
+  [[projection,'--case',selectedCase],'INVALID_COMMITTED_SELECTION_SHAPE'],
+  [[projection,modes[1],'--evidence-dir',out],'INVALID_COMMITTED_SELECTION_SHAPE'],
+  [[projection,projection,'--evidence-dir',out],'INVALID_COMMITTED_SELECTION_SHAPE'],
+  [[projection,'--evidence-dir',out,'--case',selectedCase,'--case',selectedCase],'INVALID_COMMITTED_SELECTION_SHAPE'],
+  [['--evidence-dir',out,'--evidence-dir',out],'INVALID_COMMITTED_SELECTION_SHAPE'],
+  [[projection,'--evidence-dir',out,'--case'],'MISSING_COMMITTED_SELECTION_VALUE'],
+  [['--evidence-dir',projection],'MISSING_COMMITTED_SELECTION_VALUE'],
+  [['--evidence-dir',out,'--shared-power-projecton-only'],'UNKNOWN_COMMITTED_SELECTION_ARGUMENT']
+ ]){
+  const creates=[];
+  assert.throws(()=>admitArguments(args,creates),error=>error?.message===reason,args.join(' '));
+  assert.deepEqual(creates,[],args.join(' '));
+ }
+});
 const workerScope=run.indexOf('let nativeLaunchWorker=null,cssAppearanceWorker=null;');
 assert.ok(workerScope>=0);
-const start=run.indexOf('try{',workerScope),end=run.indexOf(' Object.assign(report,await executeBaselineResources(',start);
+const start=run.indexOf('try{',workerScope),end=run.indexOf(" report.additionalFieldRegressions.push('decky-local-resource-repair-and-owned-worker-20261023');",start);
 assert.ok(start>workerScope&&end>start);
 const actualEarlySequence=run.slice(start+4,end);
-function actualSequence(overrides={},packageExit=0){
+function actualSequence(overrides={},packageExit=0,resourceFailure=false){
  const calls=[],report={additionalFieldRegressions:[]},writes=new Set();
  const out='inert',packageOut=path.join(out,'package-maintenance');
  let packageRuns=0;
@@ -152,7 +198,7 @@ function actualSequence(overrides={},packageExit=0){
   [path.join(here,'field-record-community-maintenance-20261023.json'),'{}'],
   [path.join(packageOut,'result.json'),'{}']
  ]);
- const context={root,here,out,performance,baselineStartedAt:1,report,path,Buffer,hash:()=>given.mainSha256,
+ const context={root,here,out,performance,baselineStartedAt:1,report,path,Buffer,inputs:[],hash:()=>given.mainSha256,
   process:{env:{},cwd:()=>root},
   fs:{readFileSync(file){assert.ok(values.has(file),file);return values.get(file);},
    writeFileSync(file){assert.equal(path.dirname(file),out);assert.ok(!writes.has(file));writes.add(file);},
@@ -167,31 +213,38 @@ function actualSequence(overrides={},packageExit=0){
    return {status:packageExit};
   },
   prepareNativeSource(value){calls.push('prepare');return prepareNativeSource(value);},
-  startNativeLaunchWorker(){calls.push('native');return {};},startCssAppearanceWorker(){calls.push('css');return {};}};
- return {calls,report,get packageRuns(){return packageRuns;},execute(){vm.runInNewContext(actualEarlySequence,context,{timeout:1000});}};
+  async executeBaselineResources({deadlineEpochMs}){assert.equal(deadlineEpochMs,240001);calls.push('resources');if(resourceFailure)throw Error('resource failure');return {};},
+  startNativeLaunchWorker({deadlineMs}){assert.equal(deadlineMs,240001);calls.push('native');return {};},
+  startCssAppearanceWorker({deadlineMs}){assert.equal(deadlineMs,240001);calls.push('css');return {};}};
+ return {calls,report,get packageRuns(){return packageRuns;},execute(){return vm.runInNewContext(`(async()=>{let startRelated,nativeLaunchWorker,cssAppearanceWorker;${actualEarlySequence}})()`,context,{timeout:1000});}};
 }
-test('actual baseline sequence prepares once before either heavy worker',()=>{
- const observed=actualSequence();observed.execute();
- assert.deepEqual(observed.calls,['prepare','native','css']);
+test('actual baseline sequence prepares once, completes resources, then dispatches CSS first',async()=>{
+ const observed=actualSequence();await observed.execute();
+ assert.deepEqual(observed.calls,['prepare','resources','css','native']);
  assert.equal(observed.packageRuns,1);
  assert.equal(observed.report.nativeSourceAdmission.preparedFiles,22);
  assert.equal(observed.report.nativeSourceAdmission.businessRuns,0);
 });
-test('actual baseline sequence launches zero workers on source rejection',()=>{
+test('actual baseline sequence launches zero workers on source rejection',async()=>{
  const observed=actualSequence({main:main.replace('[]() -> ymcc::deckysidebar::LaunchAdmission {','MISSING')});
- assert.throws(()=>observed.execute(),/Review unique native launch admission anchor/);
+ await assert.rejects(observed.execute(),/Review unique native launch admission anchor/);
  assert.deepEqual(observed.calls,['prepare']);
  assert.equal(observed.packageRuns,0);
 });
-test('actual baseline sequence launches zero workers on formerly late mutation rejection',()=>{
+test('actual baseline sequence launches zero workers on formerly late mutation rejection',async()=>{
  const observed=actualSequence({repairHeader:inputs.repairHeader.replaceAll('dispatchEntered=true;','MISSING')});
- assert.throws(()=>observed.execute(),/^Error: Uncertain manual-dispatch mutation anchor must be unique$/);
+ await assert.rejects(observed.execute(),/^Error: Uncertain manual-dispatch mutation anchor must be unique$/);
  assert.deepEqual(observed.calls,['prepare']);
  assert.equal(observed.packageRuns,0);
 });
-test('actual baseline sequence launches zero workers on package rejection',()=>{
+test('actual baseline sequence launches zero workers on package rejection',async()=>{
  const observed=actualSequence({},1);
- assert.throws(()=>observed.execute(),/^Error: Decky package-maintenance consumer nonzero exit: 1$/);
+ await assert.rejects(observed.execute(),/^Error: Decky package-maintenance consumer nonzero exit: 1$/);
  assert.deepEqual(observed.calls,['prepare']);
  assert.equal(observed.packageRuns,1);
+});
+test('actual baseline sequence does not start background suites after resource failure',async()=>{
+ const observed=actualSequence({},0,true);
+ await assert.rejects(observed.execute(),/resource failure/);
+ assert.deepEqual(observed.calls,['prepare','resources']);
 });

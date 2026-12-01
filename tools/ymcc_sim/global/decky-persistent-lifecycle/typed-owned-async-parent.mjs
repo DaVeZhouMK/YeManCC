@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
-import {reconstructTypedAsyncOriginalContract,verifyTypedAsyncReadyExtraction,verifyTypedAsyncCommittedReadyExtraction,validateTypedLegacySharedReference} from './typed-async-parent.mjs';
+import {localPeerMainBoundary,reconstructTypedAsyncOriginalContract,verifyTypedAsyncReadyExtraction,verifyTypedAsyncCommittedReadyExtraction,validateTypedLegacySharedReference} from './typed-async-parent.mjs';
 import {inspectOwnedAsyncNative} from './typed-owned-async-native.mjs';
 
 const MODULE = 'tools/ymcc_sim/global/decky-persistent-lifecycle';
@@ -182,7 +182,7 @@ export function validateOwnedAsyncRequestParentReceipt(value, {
   const ioBegin = legacy.indexOf('                AsyncRequest request(');
   const extractions = [
     {name:'helpers',origin:'tools/decky_binding_runtime_selftest.cpp',source:runtime,begin:0,end:sharedHelpersEnd},
-    {name:'local-peer',origin:'tools/decky_sidebar_bootstrap_selftest.cpp',source:peer,begin:0,end:peer.indexOf('\nint main()')},
+    {name:'local-peer',origin:'tools/decky_sidebar_bootstrap_selftest.cpp',source:peer,begin:0,end:localPeerMainBoundary(peer)},
     {name:'original-io',origin:LEGACY,source:legacy,begin:ioBegin,end:legacy.indexOf('\n            }catch',ioBegin)},
   ];
   const readyDeclared=fs.readFileSync(path.join(repo,DRIVER+'.mjs'),'utf8').includes("originalReadyConsumer(path.join(work,'s'),{write:true})");

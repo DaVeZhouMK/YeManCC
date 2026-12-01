@@ -60,6 +60,7 @@ try {
   if ($TestExport -and $FullAcceptance) { throw 'Choose ordinary export or explicit FullAcceptance.' }
   if($ReleaseBugPlan -and -not $FastRelease){throw 'ReleaseBugPlan requires explicit FastRelease; full acceptance remains separate.'}
   if ($FastRelease -and ($FullAcceptance -or $TestExport)) { throw 'FastRelease is separate from TestExport and FullAcceptance.' }
+  if (!$FastRelease -and !$FullAcceptance) { Assert-YmccQuickExportFloor $ProjectRoot $sourceVersion }
   $TestExport = -not [bool]$FullAcceptance
   $env:YEMAN_FULL_ACCEPTANCE = if ($FullAcceptance) { '1' } else { '0' }
   $env:YEMAN_TEST_EXPORT = if ($FullAcceptance) { '0' } else { '1' }
@@ -91,6 +92,7 @@ try {
   }
   $null = Assert-YmccExportSourceVersion $ProjectRoot $sourceVersion $ExpectedCommit
   $readback = Assert-YmccExportPackageVersion $env:YEMAN_WORKSPACE_ROOT $sourceVersion
+  if (!$FastRelease -and !$FullAcceptance) { Assert-YmccQuickExportFloor $ProjectRoot $sourceVersion }
   $readback | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $env:YEMAN_WORKSPACE_ROOT 'Build/Validation/ExportIdentity/PACKAGE-VERSION-READBACK.json') -Encoding UTF8
   if ($DeployInstalled) {
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ProjectRoot 'tools\deploy-installed.ps1') -WorkspaceRoot $env:YEMAN_WORKSPACE_ROOT

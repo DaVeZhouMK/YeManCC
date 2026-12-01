@@ -23,6 +23,9 @@ const rootTag=app.match(/<div class="app-stage"[^>]*>/)?.[0];
 assert.ok(rootTag?.includes(':data-ui-visible="uiVisible"'));
 assert.ok(rootTag.includes(':data-ui-foreground="decorativeWindowForeground"'));
 assert.match(app,/function onBackgroundWindowActivation[^\n]+\n[^\n]+\.detail\?\.active;\s*if \(typeof active !== 'boolean'\) return;\s*decorativeWindowForeground\.value = active;/);
+const visibilityHandlers=app.slice(app.indexOf('function onBackgroundWindowHidden()'),app.indexOf('function powerEventGeneration('));
+const initialWindowState=app.match(/^  (?:const initialVisibilityRevision[^\n]*\n  )?const initialWindowState = await windowApi\.getState\(\)[\s\S]*?(?=^  const initialBackgroundState)/m)?.[0];
+assert.ok(initialWindowState);
 const {descriptor}=parse(app,{filename:appPath});
 const scope='data-v-ui-animation-test';
 const css=[];
@@ -37,9 +40,15 @@ for(const file of ['src/components/NavRail.vue','src/components/TopMonitorBar.vu
 // Same root attribute and lifecycle wiring; no normal App startup or API mocks.
 const fixture=`<script setup lang="ts">
 import {ref,onMounted,onUnmounted,nextTick} from 'vue';
-import {isUiVisible,onUiVisibilityChange,startUiPowerReconciliation} from './src/bridge/uiLifecycle';
+import {isUiVisible,onUiVisibilityChange,setNativeWindowVisible,startUiPowerReconciliation} from './src/bridge/uiLifecycle';
 const uiVisible=ref(isUiVisible());
 const decorativeWindowForeground=ref(null);
+const nativeWindowVisible=ref(true),undervoltWindowVisible=ref<boolean|null>(null);
+let nativeWindowVisibilityRevision=0,softwareWebViewRendering=false,factoryWindowForeground=null;
+const stopDynamicBackgroundWatch=()=>{},pauseBackgroundVideoForWindow=()=>{},queueSharedBackgroundRefresh=()=>{},resumeBackgroundVideo=()=>{},requestVideoPowerCheck=()=>{};
+${visibilityHandlers}
+const windowApi={getState:()=>new Promise(resolve=>{window.__releaseWindowState=resolve;})};
+window.__startWindowStateRead=async()=>{${initialWindowState}await nextTick();};
 const onActivation=event=>{
  const active=event.detail?.active;
  if(typeof active==='boolean')decorativeWindowForeground.value=active;
@@ -47,8 +56,9 @@ const onActivation=event=>{
 const scalerStyle={width:'720px',height:'420px',zoom:1,position:'static'};
 let stopUiVisibility: (()=>void)|null=null;
 window.__listenerUpdates=0;
-onMounted(()=>{stopUiVisibility=onUiVisibilityChange(({visible})=>{uiVisible.value=visible;window.__listenerUpdates++;});powerReader=startUiPowerReconciliation();window.addEventListener('ipc:window.activationChanged',onActivation);});
-onUnmounted(()=>{stopUiVisibility?.();stopUiVisibility=null;window.removeEventListener('ipc:window.activationChanged',onActivation);});
+const nativeEdges=[['ipc:window.hidden',onBackgroundWindowHidden],['ipc:window.shown',onBackgroundWindowShown]] as const;
+onMounted(()=>{stopUiVisibility=onUiVisibilityChange(({visible})=>{uiVisible.value=visible;window.__listenerUpdates++;});powerReader=startUiPowerReconciliation();window.addEventListener('ipc:window.activationChanged',onActivation);for(const [name,handler] of nativeEdges)window.addEventListener(name,handler);});
+onUnmounted(()=>{stopUiVisibility?.();stopUiVisibility=null;window.removeEventListener('ipc:window.activationChanged',onActivation);for(const [name,handler] of nativeEdges)window.removeEventListener(name,handler);});
 let powerReader=null;
 window.__fixture={flush:nextTick};
 onUnmounted(()=>powerReader?.stop());
@@ -108,6 +118,14 @@ try{
  await send('ipc:window.summoned');await page.waitForTimeout(110);state=await read();
  assert.equal(state.visible,'true');assert.equal(state.icon,'running');assert.ok(state.iconTime>hiddenFanTime+50);assert.equal(state.disc,'paused');
  checks.push('non-activating-summon-restores-visible-fan-without-focus-event');
+ const startStateRead=()=>page.evaluate(()=>{window.__pendingWindowState=window.__startWindowStateRead();});
+ const settleStateRead=visible=>page.evaluate(async visible=>{window.__releaseWindowState({visible,minimized:false,foreground:false});await window.__pendingWindowState;},visible);
+ await send('ipc:window.hidden');await startStateRead();await send('ipc:window.shown');await settleStateRead(false);
+ assert.equal((await read()).icon,'running','a stale hidden snapshot must not freeze a visible fan');
+ await startStateRead();await send('ipc:window.hidden');await settleStateRead(true);
+ assert.equal((await read()).icon,'paused','a stale shown snapshot must not restart hidden animation work');
+ await startStateRead();await settleStateRead(true);assert.equal((await read()).icon,'running','the initial snapshot still applies when no window edge intervenes');
+ checks.push('initial-window-snapshot-cannot-overwrite-newer-show-or-hide');
  await activate(true);
  for(const [off,on] of [['ipc:window.minimized','ipc:window.restored'],['ipc:window.hidden','ipc:window.maximized'],['ipc:window.hidden','ipc:window.summoned']]){await send(off);assert.equal((await read()).icon,'paused');await send(on);assert.equal((await read()).icon,'running');checks.push(off+'->'+on);}
  await power('suspending',2);assert.equal((await read()).icon,'paused');await send('ipc:window.shown');assert.equal((await read()).icon,'paused');await power('resuming',2);assert.equal((await read()).icon,'paused');await power('ready',2);assert.equal((await read()).icon,'running');checks.push('power-not-ready-cannot-resume-from-window-shown');

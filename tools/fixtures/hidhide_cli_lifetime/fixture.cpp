@@ -119,6 +119,7 @@ void beforeExitStatus(){if(fake::config.blockSettle&&fileBlocker==INVALID_HANDLE
 void onClock(){if(clockHookUsed||(!fake::config.expireAfterCommit&&!fake::config.changePowerAfterCommit))return;const auto row=diskJson();if(row.contains("record")&&row["record"]["active"].is_object()&&row["record"]["active"]["stage"]=="may-run"){clockHookUsed=true;if(fake::config.expireAfterCommit)fake::tick+=1000;if(fake::config.changePowerAfterCommit)++fake::power;log("after-real-MayRun-commit-clock-or-power-change",{{"disk",row},{"power",fake::power}});}}
 }
 static void appendNativeLifecycleLog(const char* channel,const J& row){privateWriter::log(channel,row);}
+static bool domainLogEnabled(const char*){return true;}
 #include "native/hidhide_cli_writer_runtime.h"
 #include "execution-globals.inc"
 static std::uint64_t currentPowerGeneration(){return fake::power;}

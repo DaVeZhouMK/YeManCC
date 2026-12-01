@@ -1,5 +1,5 @@
 ﻿[CmdletBinding()]
-param([switch]$Elevated,[switch]$CurrentUserFixture,[string]$ValidationRoot='', [ValidateSet('Pipeline','Cancel','Lease','LuaFailure','SessionConfig','SessionLua','Startup','TargetChange','RendererRestart')][string]$TestMode='Pipeline', [ValidatePattern('^[a-zA-Z0-9 ._-]+\.exe$')][string]$FixtureExeName='MappedFixture.exe', [string]$GameTitle='CE test fixture', [ValidatePattern('^[0-9]*$')][string]$SteamAppId='', [string]$CaseFilter='', [string]$LuaRuntimePath='', [string]$SessionSourcePath='', [ValidateSet('Serial','DuplicateSession','HelperCrash','LegacyAdoption','UnconfirmedLaunch','UnconfirmedLive','UnconfirmedWithoutGate','LegacyUndispatched','PreCreateCrash','CancelWhileWaiting','TargetChangeWhileWaiting')][string]$OwnershipCase='Serial', [ValidateSet('Healthy','OwnerDirectory','OwnerMissing','MalformedCapability','FutureConfig')][string]$StartupCase='Healthy', [switch]$TargetChangeAfterResults,[switch]$SameExeTargetChange,[switch]$HeartbeatContention,[switch]$ExternalCeDuringRecovery,[switch]$LegacyOwnerGone,[switch]$ReconcileRelease,[switch]$ReleaseAfterGameExit,[ValidateSet('None','FutureClosed')][string]$ReleaseReceiptFault='None',[switch]$ConcurrentRelease,[switch]$ForeignReleaseImage)
+param([switch]$Elevated,[switch]$CurrentUserFixture,[string]$ValidationRoot='', [ValidateSet('Pipeline','Cancel','Lease','LuaFailure','SessionConfig','SessionLua','Startup','TargetChange','RendererRestart')][string]$TestMode='Pipeline', [ValidatePattern('^[a-zA-Z0-9 ._-]+\.exe$')][string]$FixtureExeName='MappedFixture.exe', [string]$GameTitle='CE test fixture', [ValidatePattern('^[0-9]*$')][string]$SteamAppId='', [string]$CaseFilter='', [string]$LuaRuntimePath='', [string]$SessionSourcePath='', [ValidateSet('Serial','DuplicateSession','HelperCrash','LegacyAdoption','UnconfirmedLaunch','UnconfirmedLive','UnconfirmedWithoutGate','LegacyUndispatched','PreCreateCrash','CancelWhileWaiting','TargetChangeWhileWaiting')][string]$OwnershipCase='Serial', [ValidateSet('Healthy','OwnerDirectory','OwnerMissing','MalformedCapability','FutureConfig')][string]$StartupCase='Healthy', [switch]$TargetChangeAfterResults,[switch]$SameExeTargetChange,[switch]$HeartbeatContention,[switch]$CheckBackgroundDesktop,[switch]$ExternalCeDuringRecovery,[switch]$LegacyOwnerGone,[switch]$ReconcileRelease,[switch]$ReleaseAfterGameExit,[ValidateSet('None','FutureClosed')][string]$ReleaseReceiptFault='None',[switch]$ConcurrentRelease,[switch]$ForeignReleaseImage)
 if($ReconcileRelease -and ($TestMode -ne 'RendererRestart' -or $OwnershipCase -ne 'UnconfirmedLive')){throw 'ReconcileRelease extends only the exact live unknown CE boundary'}
 if($ReleaseAfterGameExit -and -not $ReconcileRelease){throw 'ReleaseAfterGameExit requires explicit release reconciliation'}
 if($ReleaseReceiptFault -ne 'None' -and -not $ReconcileRelease){throw 'ReleaseReceiptFault requires the explicit release boundary'}
@@ -10,6 +10,7 @@ if($ExternalCeDuringRecovery -and ($TestMode -ne 'RendererRestart' -or $Ownershi
 if($TargetChangeAfterResults -and $TestMode -ne 'TargetChange'){throw 'TargetChangeAfterResults applies only to the original TargetChange fixture'}
 if($SameExeTargetChange -and $TestMode -ne 'TargetChange'){throw 'SameExeTargetChange applies only to the original TargetChange fixture'}
 if($HeartbeatContention -and $TestMode -ne 'Pipeline'){throw 'HeartbeatContention applies only to the original Pipeline fixture'}
+if($CheckBackgroundDesktop -and ($TestMode -ne 'Pipeline' -or !$CurrentUserFixture)){throw 'CheckBackgroundDesktop requires Pipeline and CurrentUserFixture on the input desktop'}
 if($StartupCase -ne 'Healthy' -and $TestMode -ne 'Startup'){throw 'StartupCase applies only to the existing Startup fixture'}
 if($OwnershipCase -ne 'Serial' -and $TestMode -ne 'RendererRestart'){throw 'OwnershipCase applies only to the existing RendererRestart fixture'}
 if(($CaseFilter -or $SessionSourcePath -or $LuaRuntimePath) -and $TestMode -notin @('SessionConfig','SessionLua')){throw 'Selection options are supported only by inert SessionConfig/SessionLua'}
@@ -485,6 +486,44 @@ function SettingsSnapshot {
  while($queue.Count){$name=[string]$queue.Dequeue();$key=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($name,$false);if(-not $key){continue};try{foreach($value in ($key.GetValueNames()|Sort-Object)){$data=$key.GetValue($value,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames);$rows.Add(@{path=$name;name=$value;kind=[string]$key.GetValueKind($value);data=$data})};foreach($sub in ($key.GetSubKeyNames()|Sort-Object)){$queue.Enqueue($name+'\'+$sub)}}finally{$key.Dispose()}}
  return ,$rows.ToArray()
 }
+if($CheckBackgroundDesktop){
+ Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class CeFixtureDesktop {
+    delegate bool DesktopCallback([MarshalAs(UnmanagedType.LPWStr)] string name,IntPtr data);
+    delegate bool WindowCallback(IntPtr window,IntPtr data);
+    [DllImport("user32.dll")] static extern IntPtr GetProcessWindowStation();
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool EnumDesktops(IntPtr station,DesktopCallback callback,IntPtr data);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr OpenDesktop(string name,uint flags,bool inherit,uint access);
+    [DllImport("user32.dll",SetLastError=true)] static extern bool EnumDesktopWindows(IntPtr desktop,WindowCallback callback,IntPtr data);
+    [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(uint flags,bool inherit,uint access);
+    [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr window,out int pid);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool GetUserObjectInformation(IntPtr handle,int index,StringBuilder name,int capacity,out int needed);
+    public static string Name(IntPtr desktop){var name=new StringBuilder(256);int needed;return desktop!=IntPtr.Zero&&GetUserObjectInformation(desktop,2,name,name.Capacity*2,out needed)?name.ToString():null;}
+    public static string InputName(){IntPtr h=OpenInputDesktop(0,false,1);try{return Name(h);}finally{if(h!=IntPtr.Zero)CloseDesktop(h);}}
+    public static int ForegroundPid(){int pid;GetWindowThreadProcessId(GetForegroundWindow(),out pid);return pid;}
+    public static string[] DesktopNames(){
+        var names=new List<string>();
+        if(!EnumDesktops(GetProcessWindowStation(),delegate(string name,IntPtr data){names.Add(name);return true;},IntPtr.Zero))throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return names.ToArray();
+    }
+    public static int CountWindows(string name,int pid){
+        IntPtr h=OpenDesktop(name,0,false,1);
+        if(h==IntPtr.Zero)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        try{
+            int count=0;
+            if(!EnumDesktopWindows(h,delegate(IntPtr window,IntPtr data){int owner;GetWindowThreadProcessId(window,out owner);if(owner==pid)++count;return true;},IntPtr.Zero))throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            return count;
+        }finally{CloseDesktop(h);}
+    }
+}
+"@
+}
 $run=Join-Path $out ('fixture-'+[guid]::NewGuid().ToString('N').Substring(0,8));$pc=Join-Path $run 'PowerControl';$session=Join-Path $run ([guid]::NewGuid().ToString('N'));foreach($dir in @((Join-Path $pc 'MemoryScan'),(Join-Path $session 'requests'),(Join-Path $session 'responses'))){[IO.Directory]::CreateDirectory($dir)|Out-Null}
 $ceId=0;$report=@{ok=$false;mode=$TestMode;gameTitle=$GameTitle;steamAppId=$SteamAppId;realGameMemoryWrites=0;scope='Production CE plus adapter against owned 1MiB mapped fixture only';checks=@()};$fixture=$null;$helper=$null;$map=$null;$view=$null;$secondSession=$null;$secondHelper=$null;$firstCeProcess=$null;$secondCeProcess=$null;$externalCe=$null;$externalStop=$null;$sameExeFixture=$null;$sameExeStop=$null
 try{
@@ -500,6 +539,7 @@ try{
  & (Join-Path $PSScriptRoot 'build-game-value-scan-host.ps1') -OutputDirectory (Join-Path $out 'helper') | Out-Null
  foreach($name in @('MemoryScanHost.exe','CeScanEngine.lua')){Copy-Item -LiteralPath (Join-Path $out ('helper/'+$name)) -Destination (Join-Path $pc ('MemoryScan/'+$name))}
  $before=SettingsSnapshot;Json (Join-Path $run 'ce-settings-before.json') $before
+ if($CheckBackgroundDesktop){$report.inputDesktopBefore=[CeFixtureDesktop]::InputName();$report.foregroundPidBefore=[CeFixtureDesktop]::ForegroundPid();$desktopNamesBefore=@([CeFixtureDesktop]::DesktopNames());if(!$report.inputDesktopBefore){throw 'Fixture must be able to observe the input desktop'}}
  Pulse
  if($TestMode -eq 'Startup' -and $StartupCase -ne 'Healthy'){
   $report.startupCase=$StartupCase;$config=Read (Join-Path $session 'config.json');$expectedPhase=''
@@ -704,6 +744,13 @@ try{
   }
   }
  }
+ if($CheckBackgroundDesktop){
+  $report.inputDesktopAfterHandshake=[CeFixtureDesktop]::InputName();$report.foregroundPidAfterHandshake=[CeFixtureDesktop]::ForegroundPid()
+  $report.ceWindowDesktops=@([CeFixtureDesktop]::DesktopNames()|Where-Object{$_ -match '^YMCC-CE-[0-9a-f]{32}$' -and $_ -notin $desktopNamesBefore -and [CeFixtureDesktop]::CountWindows($_,$ceId) -gt 0})
+  $report.ceWindowsOnInputDesktop=[CeFixtureDesktop]::CountWindows($report.inputDesktopBefore,$ceId)
+  if($report.inputDesktopBefore -ne $report.inputDesktopAfterHandshake -or $report.foregroundPidAfterHandshake -eq $ceId -or $report.ceWindowDesktops.Count -ne 1 -or $report.ceWindowsOnInputDesktop -ne 0){throw 'Owned CE windows are not isolated from the input desktop'}
+  $report.checks+=@('Exact CE PID owns windows on its private Windows desktop and none on the unchanged input desktop')
+ }
  function Request([string]$action,[string]$value,[string]$expectError=''){Pulse;$id=[guid]::NewGuid().ToString('N');Json (Join-Path $session ('requests/'+$id+'.json')) @{token=$token;id=$id;action=$action;value=$value;revision=$script:revision};$response=Join-Path $session ('responses/'+$id+'.json');WaitFile $response;$result=Read $response;$script:revision=$result.state.revision;if($expectError){if($result.ok -or $result.error -notlike ('*'+$expectError+'*')){throw ('Expected '+$expectError+', got '+$result.error)}}elseif(-not$result.ok){throw ('CE '+$action+': '+$result.error)};return $result}
  if($HeartbeatContention){
   $leasePath=Join-Path $session 'ce-lease.txt';$report.heartbeatContentionBlocks=0
@@ -765,6 +812,11 @@ try{
  if($TestMode -eq 'RendererRestart' -and $OwnershipCase -eq 'UnconfirmedLive'){$report.releaseReceiptProvenance='Original helper crashed; exact held CE exit and recovered identity independently verified'}
  elseif($TestMode -eq 'RendererRestart' -and $OwnershipCase -in @('HelperCrash','LegacyAdoption')){$report.releaseReceiptProvenance='Deliberately injected false closed receipt; exact held CE exit independently verified before replacement';$report.checks+=@('Live exact CE overrides the injected false closed receipt after its owned adapter crashes')}
  else{$report.releaseReceiptProvenance='Actual adapter after exact CE exit';$report.checks+=@('Matching closed receipt is emitted after the owned CE actually exits')}
+ if($CheckBackgroundDesktop){
+  $report.ceDesktopReleased=$report.ceWindowDesktops[0] -notin @([CeFixtureDesktop]::DesktopNames());$report.foregroundPidAfterExit=[CeFixtureDesktop]::ForegroundPid()
+  if(!$report.ceDesktopReleased){throw 'Owned CE desktop was not released on close'}
+  $report.checks+=@('The private desktop is released after the exact CE and its host exit')
+ }
  $after=SettingsSnapshot;Json (Join-Path $run 'ce-settings-after.json') $after
  $firstBefore=@($before|Where-Object {$_.path -eq 'Software\Cheat Engine' -and $_.name -eq 'First Time User'})
  $firstAfter=@($after|Where-Object {$_.path -eq 'Software\Cheat Engine' -and $_.name -eq 'First Time User'})

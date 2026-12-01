@@ -27,10 +27,12 @@ export interface DesktopHudOwnerDeps {
   acquireClock?():()=>void;
 }
 export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
+  type Opening={nonce:string;id:number|null;earlyReady:number|null;epoch:number;timer:unknown;deadline:number;current?:MonitorOutputCurrent;checking?:boolean;releaseClock:()=>void;resolve:(ack:OutputAck)=>void;transport:AbortController;closedId:number|null};
   let ended=false,epoch=0,prefs=normalizeMonitorOutput(),nativeAvailable=false,recoveryBlocked=false;
   let owned:{id:number;nonce:string;target:DesktopHudTarget|null;ready:boolean;painted:boolean;prepared:boolean;actualVisible:boolean;visibilityRevision:number;seq:number;sending:boolean;current?:MonitorOutputCurrent;offSource:(()=>void)|null}|null=null;
-  let opening:{nonce:string;id:number|null;earlyReady:number|null;epoch:number;timer:unknown;deadline:number;current?:MonitorOutputCurrent;checking?:boolean;releaseClock:()=>void;resolve:(ack:OutputAck)=>void}|null=null;
-  let timer:unknown=null,uncertain=true,creating=0,lastSend=-Infinity;
+  let opening:Opening|null=null,creating:Opening|null=null;
+  let timer:unknown=null,uncertain=true,lastSend=-Infinity;
+  let frameScope=new AbortController(),frameHeld=false;
   const visibilityInterval=10000,maxVisibilityRepairs=3;
   let retirementRevision=0;
   let visibilityExpected=false,nextVisibilityCheck=Infinity,visibilityFailures=0,visibilityRepairs=0,visibilityRecoveryRevision=0;
@@ -51,7 +53,7 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
   const calls=new Set<{deadline:number;expire:(reason:string)=>void}>();
   function call<T>(command:string,args:unknown,late?:(value:T)=>void,rawSettled?:()=>void,scope?:AbortSignal):Promise<T>{
     if(scope?.aborted)return Promise.reject(Error(expired));
-    // Status never owns a native descriptor. Mutations retain their late receipts.
+    // Status has no descriptor. Create retains late receipts until its exact native close.
     const read=command==='desktopHud.status'?new AbortController():null;
     let releaseClock=()=>{},clockError:string|undefined;
     try{releaseClock=deps.acquireClock?.()??(()=>{});}catch{clockError='原生 HUD 时钟不可用。';}
@@ -67,7 +69,8 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
       if(clockError)request.expire(clockError);
       // Even on clock failure a close may be sent best-effort, but only its
       // actual id/nonce-bound reply (not dispatch) can establish hidden state.
-      void deps.invoke<T>(command,args,read?.signal).then(value=>{
+      if(command==='desktopHud.frame'&&scope?.aborted)return;
+      void deps.invoke<T>(command,args,read?.signal??(command==='desktopHud.create'||command==='desktopHud.frame'?scope:undefined)).then(value=>{
         rawSettled?.();if(finish())resolve(value);else late?.(value);
       }).catch(error=>{rawSettled?.();if(finish())reject(error);});
     });
@@ -120,13 +123,14 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
     }finally{releaseClock();}
   }
   async function tick(){
-    if(ended||!owned?.ready||!owned.offSource||owned.sending)return;
+    if(ended||frameHeld||!owned?.ready||!owned.offSource||owned.sending)return;
     if(!deps.externalClock)void verifyVisibility();
-    const own=owned,at=epoch;own.sending=true;
+    const own=owned,at=epoch,scope=frameScope;own.sending=true;
+    const currentFrame=()=>!ended&&owned===own&&epoch===at&&frameScope===scope&&!frameHeld;
     try{
       const current=own.current;
-      if(current&&!await currentNow(current)){if(owned===own&&own.current===current)await closeOwn(expired);return;}
-      if(ended||owned!==own||epoch!==at)return;
+      if(current&&!await currentNow(current)){if(currentFrame()&&own.current===current)await closeOwn(expired);return;}
+      if(!currentFrame())return;
       const data=deps.sample();if(data.source!=='ymcc-uniform')throw Error('Fixture is forbidden in desktop product HUD');
       const frame:DesktopHudFrame={type:'desktop-hud',protocol:1,hudId:own.id,nonce:own.nonce,seq:++own.seq,
         expiresAt:deps.now()+6000,show:true,preferences:hudWirePreferences(prefs),data:hudWireData(data,prefs)};
@@ -136,11 +140,11 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
         frame.policyGame=game?{pid:game.pid,processCreated:game.processCreated}:null;
       }
       lastSend=deps.now();
-      const accepted=await call<boolean>('desktopHud.frame',scopedArgs({hudId:own.id,nonce:own.nonce,frame},current));
-      if(current&&own.current===current&&!await currentNow(current)){if(owned===own&&own.current===current)await closeOwn(expired);return;}
-      if(!accepted&&owned===own){await closeOwn('独立 HUD 数据/目标身份不再有效。');return;}
-    }catch{if(owned===own)await closeOwn('独立 HUD 数据发送未确认。');}
-    finally{own.sending=false;if(!deps.externalClock&&owned===own&&!ended&&epoch===at)timer=deps.setTimer(()=>{timer=null;void tick();},1000);}
+      const accepted=await call<boolean>('desktopHud.frame',scopedArgs({hudId:own.id,nonce:own.nonce,frame},current),undefined,undefined,scope.signal);
+      if(current&&currentFrame()&&own.current===current&&!await currentNow(current)){if(currentFrame()&&own.current===current)await closeOwn(expired);return;}
+      if(!accepted&&currentFrame()){await closeOwn('独立 HUD 数据/目标身份不再有效。');return;}
+    }catch{if(currentFrame())await closeOwn('独立 HUD 数据发送未确认。');}
+    finally{if(frameScope===scope)own.sending=false;if(!deps.externalClock&&currentFrame())timer=deps.setTimer(()=>{timer=null;void tick();},1000);}
   }
   // A read-only check on the existing native pulse. No resident timer, process
   // scan or extra sensor demand. Two consecutive confirmed mismatches are
@@ -190,6 +194,15 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
   }
   function receive(name:string,event:DesktopHudEvent){
     if(ended)return;
+    if(name==='desktopHud.closed'&&!owned){
+      const pending=opening??creating,knownId=pending?.id??pending?.earlyReady;
+      if(!pending||pending.nonce!==event.nonce||!Number.isSafeInteger(event.id)||event.id<1||knownId!=null&&knownId!==event.id)return;
+      // The carrier emits closed only after destroying this exact window.
+      pending.closedId=event.id;
+      if(creating===pending)creating=null;
+      if(opening===pending){++epoch;settle({confirmed:false,reason:event.reason??'独立 HUD 已关闭。'});}
+      ++retirementRevision;uncertain=false;pending.transport.abort();changed();return;
+    }
     if(name==='desktopHud.ready'&&opening?.nonce===event.nonce){
       if(opening.id===null){opening.earlyReady=event.id;return;}
       if(owned?.id===event.id&&owned.nonce===event.nonce&&!owned.ready){owned.ready=true;if(!owned.offSource)owned.offSource=deps.acquire();void tick();}
@@ -256,7 +269,10 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
       nextVisibilityCheck=value?deps.now()+visibilityInterval:Infinity;visibilityFailures=0;
       if(!value)retireVisibilityRead();
     },
-    reconcileVisibilityAfterPowerChange(woke:boolean){
+    reconcileVisibilityAfterPowerChange(woke:boolean,held:boolean){
+      const retired=frameScope;frameScope=new AbortController();frameHeld=held;
+      if(owned)owned.sending=false;
+      retired.abort();
       retireVisibilityRead();
       if(woke&&visibilityExpected)nextVisibilityCheck=deps.now();
     },
@@ -268,7 +284,7 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
       if(deps.externalClock&&deps.now()-lastSend>=(prefs.ymcc.fields.frametimeGraph?200:1000))void tick();
     },
     clockUnavailable(reason:string){
-      const hadOutput=!!owned||!!opening||creating!==0;
+      const hadOutput=!!owned||!!opening||!!creating;
       ++epoch;uncertain=true;stopTick();settle({confirmed:false,reason});
       for(const request of [...calls])request.expire(reason);
       if(owned)reclaim({id:owned.id,nonce:owned.nonce},owned.nonce);
@@ -294,19 +310,21 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
       const nonce=deps.nonce();if(!/^[a-zA-Z0-9-]{16,80}$/.test(nonce))throw Error('Invalid desktop HUD nonce');
       let releaseClock:()=>void;
       try{releaseClock=deps.acquireClock?.()??(()=>{});}catch{return {confirmed:false,reason:'原生 HUD 时钟不可用。'};}
-      const at=++epoch;creating=at;prefs={...normalizeMonitorOutput(value),output:'ymcc',enabled:true};
+      const at=++epoch;prefs={...normalizeMonitorOutput(value),output:'ymcc',enabled:true};
       return new Promise(resolve=>{
         const timeout=deps.setTimer(()=>{if(opening?.epoch===at)expireOpening();},12000);
-        opening={nonce,id:null,earlyReady:null,epoch:at,timer:timeout,deadline:deps.now()+12000,current,releaseClock,resolve};
-        void call<{id:number;nonce:string}>('desktopHud.create',scopedArgs(deps.scope==='global'?{scope:'global',nonce}:{...target,nonce},current),result=>reclaim(result,nonce),()=>{if(creating===at)creating=0;}).then(async result=>{
+        const attempt:Opening={nonce,id:null,earlyReady:null,epoch:at,timer:timeout,deadline:deps.now()+12000,current,releaseClock,resolve,transport:new AbortController(),closedId:null};
+        opening=creating=attempt;
+        const reclaimCreate=(result:{id:number;nonce:string})=>{if(result?.id!==attempt.closedId)reclaim(result,nonce);};
+        void call<{id:number;nonce:string}>('desktopHud.create',scopedArgs(deps.scope==='global'?{scope:'global',nonce}:{...target,nonce},current),reclaimCreate,()=>{if(creating===attempt)creating=null;},attempt.transport.signal).then(async result=>{
           if(!Number.isSafeInteger(result.id)||result.id<1||result.nonce!==nonce)throw Error('Invalid native HUD creation receipt');
-          if(ended||epoch!==at||opening?.epoch!==at){reclaim(result,nonce);return;}
+          if(ended||epoch!==at||opening!==attempt){reclaimCreate(result);return;}
           // Keep the returned descriptor in this continuation while checking;
           // expiry must reclaim it even if the owner read throws or is late.
           if(current&&!await currentNow(current)){
-            reclaim(result,nonce);if(opening?.epoch===at)expireOpening(expired);return;
+            reclaimCreate(result);if(opening===attempt)expireOpening(expired);return;
           }
-          if(ended||epoch!==at||opening?.epoch!==at){reclaim(result,nonce);return;}
+          if(ended||epoch!==at||opening!==attempt){reclaimCreate(result);return;}
           nextVisibilityCheck=deps.now()+visibilityInterval;visibilityFailures=0;
           owned={id:result.id,nonce,target,ready:false,painted:false,prepared:false,actualVisible:false,visibilityRevision:0,seq:0,sending:false,current,offSource:null};opening.id=result.id;
           if(opening.earlyReady===result.id){owned.ready=true;owned.offSource=deps.acquire();void tick();}

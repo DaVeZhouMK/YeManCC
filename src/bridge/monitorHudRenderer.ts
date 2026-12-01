@@ -9,7 +9,7 @@ import MonitorHudTemplate from '../components/MonitorHudTemplate.vue';
 import MonitorCrosshair from '../components/MonitorCrosshair.vue';
 import { hudPlacement } from './monitorHudProtocol';
 import { validHudViewport, type HudViewport } from './monitorHudViewport';
-import { isHorizontalHudLayout, boundedHudData, hudFromUniformSnapshot, normalizeHudDisplayPreferences, sameHudAppearance, sameHudLayoutAppearance, sameHudDisplayInput, sameHudData, type HudData, type HudDisplayPreferences } from './monitorHudModel';
+import { boundedHudData, hudFromUniformSnapshot, normalizeHudDisplayPreferences, sameHudAppearance, sameHudLayoutAppearance, sameHudDisplayInput, sameHudData, type HudData, type HudDisplayPreferences } from './monitorHudModel';
 export function mountMonitorHud(container:HTMLElement, options:{preferences:HudDisplayPreferences;data?:HudData;viewport?:HudViewport;mouseMode?:MouseModePresentation|null;onSize?:(width:number,height:number)=>void;onError?:(error:unknown)=>void}) {
   const initialPreferences=normalizeHudDisplayPreferences(options.preferences);
   const initialData=boundedHudData(options.data??hudFromUniformSnapshot(null,Date.now(),null,initialPreferences.ymcc.fields.clock === true));
@@ -26,14 +26,14 @@ export function mountMonitorHud(container:HTMLElement, options:{preferences:HudD
   const measure=()=>{
     const el=container.querySelector<HTMLElement>('[data-monitor-hud]');if(!el||disposed)return;
     if(observer&&observed!==el){if(observed)observer.unobserve(observed);observed=el;observer.observe(el);}
-    if(isHorizontalHudLayout(preferences.value.ymcc.layout)&&!el.style.width)return;
+    if(preferences.value.ymcc.layout==='cinema'&&!el.style.width)return;
     const rect=el.getBoundingClientRect(),width=Math.ceil(rect.width),height=Math.ceil(rect.height);
     if(boardSize.value.width!==width||boardSize.value.height!==height)boardSize.value={width,height};
     try{options.onSize?.(width,height);}catch(error){if(options.onError)options.onError(error);else throw error;}
   };
   const app=createApp({setup:()=>()=>{
     const appearance=preferences.value.ymcc;
-    const panel=()=>h(MonitorHudTemplate,{appearance,fields:appearance.fields,data:data.value,onLayout:measure});
+    const panel=()=>h(MonitorHudTemplate,{appearance,fields:appearance.fields,data:data.value,fitSingleRow:true,onLayout:measure});
     const v=viewport.value;
     // A component preview has no authoritative screen geometry: never pretend its panel center is the screen center.
     if(!v||(!appearance.crosshair||appearance.crosshair==='none'))return panel();

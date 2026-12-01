@@ -47,6 +47,10 @@ public:
         if (armed_) return false;
         armed_ = true; if (!preserveAttempts) attempts_ = 0; due_ = (std::max)(now + debounce_, next_); return true;
     }
+    bool rearmUnstarted() {
+        if (armed_) return false;
+        armed_ = true; due_ = (std::max)(due_, next_); return true;
+    }
     // Move one existing slot; a failed, invalidated, or in-flight read cannot lend its cooldown.
     bool expediteKnownRead(ULONGLONG now) {
         return lastReadKnown_ && lastGap_ == gap_ && moveArmedReadEarlier(now);
@@ -206,6 +210,7 @@ class ModeObserver {
     steamsession::Session session_;
     ModeJson cached_, delivered_;
     sleeppower::SharedPowerV1 cachedPower_, queuedResumePower_, queuedDeckyWake_;
+    sleeppower::SharedPowerV1 parkedDeckyWake_; // Revoked before take(), still unspent.
     sleeppower::SharedPowerV1 inFlightPower_, earlyReadPower_;
     ModeConsumer earlyReadConsumer_ = ModeConsumer::Css;
     bool earlyReadRebuild_ = false, inFlightWindowHint_ = false;
@@ -229,6 +234,8 @@ class ModeObserver {
     std::atomic<unsigned long long> generation_{0};
     unsigned long long hintGeneration_ = 0;
     unsigned long long inFlightGeneration_ = 0, inFlightHints_ = 0;
+    unsigned long long inFlightWakePeer_ = 0;
+    std::uint64_t inFlightWakeDemand_ = 0;
     ModeReadSuperseded readDiscard_;
     ModeCacheMiss cachedLocalReadMiss_;
     std::shared_ptr<modesourcedetail::EventDiagnostics> sourceDiagnostics_ = std::make_shared<modesourcedetail::EventDiagnostics>();
@@ -383,6 +390,7 @@ class ModeObserver {
                 if (queuedPower.generation && window_.timeout(now) == 0 &&
                     ((queuedDeckyWake_.generation && !decky_) ||
                      !sleeppower::powerCurrent(config_.admissionPowerReader, queuedPower))) {
+                    if (decky_ && queuedDeckyWake_.generation) parkedDeckyWake_ = queuedDeckyWake_;
                     queuedDeckyWake_ = {}; queuedResumePower_ = {}; window_.cancel(true);
                 }
                 if (window_.earlyReadDue(now)) {
@@ -397,12 +405,17 @@ class ModeObserver {
                     readsStarted_.fetch_add(1, std::memory_order_relaxed);
                     queuedResumePower_ = {};
                     deckyWake = queuedDeckyWake_; queuedDeckyWake_ = {};
+                    parkedDeckyWake_ = {};
                     earlyReadPower_ = {}; earlyReadRebuild_ = false; inFlightWindowHint_ = false;
                     read = inFlight_ = true; session = session_; generation = generation_; hints = hintGeneration_;
-                    if (deckyWake.generation) scopedPower = deckyWake;
+                    if (deckyWake.generation) {
+                        scopedPower = deckyWake;
+                        deckyDemandRevision = deckyDemandRevocations_.load(std::memory_order_relaxed);
+                    }
                     if (scopedPower.generation) readPower = scopedPower;
                     else sleeppower::capturePower(config_.admissionPowerReader, readPower);
                     inFlightPower_ = readPower; inFlightGeneration_ = generation; inFlightHints_ = hints;
+                    inFlightWakePeer_ = 0;
                     readDiscard_ = {}; readDiscard_.readStartedTick = now;
                 } else timeout = window_.timeout(now);
             }
@@ -436,6 +449,11 @@ class ModeObserver {
                 // Stamp the peer before the read and outside the mode lock.
                 // A successful result that straddles a reconnect still belongs to the old peer.
                 if (decky_ && config_.readDeckyPeerRevision) readDeckyPeerRevision = config_.readDeckyPeerRevision();
+                if (deckyWake.generation && readDeckyPeerRevision) {
+                    std::lock_guard lock(mutex_);
+                    inFlightWakePeer_ = readDeckyPeerRevision;
+                    inFlightWakeDemand_ = deckyDemandRevision;
+                }
                 if (scopedPower.generation) {
                     const ModeReadCurrent current = [this, lifecycleCurrent, scopedPower, deckyProbeCurrent]() noexcept {
                         return lifecycleCurrent() && deckyProbeCurrent() &&
@@ -479,9 +497,10 @@ class ModeObserver {
                     window_.timeout(GetTickCount64()) != INFINITE &&
                     !sleeppower::samePowerRevocation(readPower, queuedResumePower_) &&
                     !sleeppower::samePowerRevocation(queuedResumePower_, readPower);
-                // Ready can change after the reader's final fence. Its old
-                // result still spends its slot, but must not delay the successor.
-                if (readCancelled || queuedDifferentReady) {
+                // Ready can change after the reader's final fence, even if no
+                // successor has been queued. A retired Decky wake cannot publish.
+                if (readCancelled || queuedDifferentReady ||
+                    (deckyWake.generation && !sleeppower::powerCurrent(config_.admissionPowerReader, deckyWake))) {
                     if (!queuedDifferentReady || !sleeppower::powerCurrent(config_.admissionPowerReader, queuedResumePower_)) {
                         window_.cancel(true); queuedResumePower_ = {}; queuedDeckyWake_ = {};
                     }
@@ -641,7 +660,7 @@ public:
             if (stopping_ || flag == enabled) return;
             const bool hadDemand = demand(); flag = enabled;
             if (consumer == ModeConsumer::Decky && !enabled) deckyDemandRevocations_.fetch_add(1, std::memory_order_release);
-            if (!decky_) deckyResumeHealth_ = {};
+            if (!decky_) { deckyResumeHealth_ = {}; parkedDeckyWake_ = {}; }
             if (consumer == earlyReadConsumer_ && !enabled) { window_.restoreReadDeadline(); earlyReadPower_ = {}; earlyReadRebuild_ = false; }
             if (!decky_ && queuedDeckyWake_.generation) {
                 queuedDeckyWake_ = {}; queuedResumePower_ = {}; window_.cancel(true);
@@ -668,7 +687,7 @@ public:
                 sleeppower::powerCurrent(config_.admissionPowerReader, cachedPower_);
             revokeSourceLocked(notice);
             session_ = session; cached_ = delivered_ = ModeJson{}; queuedResumePower_ = {}; queuedDeckyWake_ = {}; passivePending_ = false; ++generation_;
-            deckyResumeHealth_ = {};
+            deckyResumeHealth_ = {}; parkedDeckyWake_ = {};
             earlyReadPower_ = {}; earlyReadRebuild_ = false;
             noteCacheClearLocked("session-changed");
             // Learning/changing the account in the same process must not refill startup.
@@ -709,6 +728,15 @@ private:
             // Decide under the invalidation lock, and never substitute a pre-wake
             // receipt or a sample made to look recent by another in-flight read.
             const auto now = GetTickCount64();
+            // A passive Decky health check can share an owned wake read, but
+            // cannot give that slot independent demand past its power fence.
+            if (deckyHealth && queuedDeckyWake_.generation && window_.timeout(now) != INFINITE &&
+                sleeppower::powerCurrent(config_.admissionPowerReader, queuedDeckyWake_)) return true;
+            // An already-started wake can only answer for its original peer.
+            if (deckyHealth && inFlight_ && inFlightWakePeer_ && inFlightGeneration_ == generation_ &&
+                inFlightHints_ == hintGeneration_ && inFlightWakeDemand_ == deckyDemandRevocations_ &&
+                sleeppower::powerCurrent(config_.admissionPowerReader, inFlightPower_) && config_.readDeckyPeerRevision &&
+                config_.readDeckyPeerRevision() == inFlightWakePeer_) return true;
             bool joinInFlight = false;
             sleeppower::SharedPowerV1 current;
             if (rebuildPower && (!decky_ || !sleeppower::capturePower(config_.admissionPowerReader, current) ||
@@ -725,6 +753,8 @@ private:
             if (resumePower) {
                 if (!sleeppower::capturePower(config_.admissionPowerReader, current) ||
                     !sleeppower::samePowerRevocation(*resumePower, current)) return false;
+                if (parkedDeckyWake_.generation != current.generation ||
+                    parkedDeckyWake_.suspendSerial != current.suspendSerial) parkedDeckyWake_ = {};
                 // Another Ready consumer may already have read this exact scope.
                 // Never reuse a pending or pre-suspend appearance observation.
                 if (!inFlight_ && window_.timeout(now) == INFINITE && window_.withinReadGap(now) && source_ &&
@@ -827,6 +857,33 @@ public:
                                    std::source_location origin = std::source_location::current()) {
         return requestRefreshImpl(session, true, origin, nullptr, &power, reusedEpoch, true);
     }
+    bool refreshQueuedDeckyResume(const steamsession::Session& session, const sleeppower::SharedPowerV1& power) {
+        std::lock_guard lock(mutex_);
+        const bool parked = !queuedDeckyWake_.generation;
+        const auto previous = parked ? parkedDeckyWake_ : queuedDeckyWake_;
+        if (stopping_ || !decky_ || !(session_ == session) || !previous.generation ||
+            previous.generation != power.generation || previous.suspendSerial != power.suspendSerial ||
+            previous.observedNotificationSequence > power.observedNotificationSequence ||
+            (!parked && previous.observedNotificationSequence == power.observedNotificationSequence)) return true;
+        if (!sleeppower::powerCurrent(config_.admissionPowerReader, power)) return false;
+        // A Ready gate can reopen without advancing the notification sequence.
+        // Rearm only parked, unspent work at its original due time.
+        if (!parked) queuedDeckyWake_ = power;
+        else {
+            parkedDeckyWake_ = {};
+            if (window_.rearmUnstarted()) {
+                queuedDeckyWake_ = power;
+                if (wake_) SetEvent(wake_);
+            } else if (queuedResumePower_.generation && !sleeppower::samePowerRevocation(queuedResumePower_, power)) {
+                // A different invalidated scope cannot displace this unstarted read.
+                queuedResumePower_ = {};
+                queuedDeckyWake_ = power;
+            }
+        }
+        if (sleeppower::samePowerRevocation(queuedResumePower_, previous)) queuedResumePower_ = power;
+        if (sleeppower::samePowerRevocation(deckyResumeHealth_, previous)) deckyResumeHealth_ = power;
+        return true;
+    }
     // A Decky bridge/QAM event changes its connection observation, not the
     // verified Steam document/account association borrowed by CSS/wallpaper.
     // Keep that source lease during this read; actual session/mode/account
@@ -835,7 +892,7 @@ public:
     bool requestConnectionRefresh(const steamsession::Session& session,
                                   std::source_location origin = std::source_location::current(),
                                   ConnectionRefreshQueue* queue = nullptr, bool probeWithPeer = false,
-                                  bool confirmedQamClose = false) {
+                                  bool confirmedMenuClose = false) {
         std::lock_guard lock(mutex_);
         if (stopping_ || !decky_ || !validSession(session_) || !(session_ == session)) return false;
         // Win5: the read still showed a connecting sidebar after wake. A
@@ -845,9 +902,9 @@ public:
             const auto field = delivered_.find(name); return field != delivered_.end() && *field == value;
         };
         const auto now = GetTickCount64();
-        // Opening QAM can attach a new page. A confirmed close can reuse only
+        // Opening menus can attach a new page. An eligible close can reuse only
         // the current peer's verified read from the same debounce window.
-        if (confirmedQamClose && !inFlight_ && cached_.is_object() && publicationObservationTick_ &&
+        if (confirmedMenuClose && !inFlight_ && cached_.is_object() && publicationObservationTick_ &&
             now >= publicationObservationTick_ && now - publicationObservationTick_ < config_.debounceMs &&
             fieldIs("mode", "bigpicture") && fieldIs("deckyBackendConnected", true) &&
             fieldIs("deckyHooksInstalled", true) && fieldIs("deckyClientConnected", true) &&
@@ -996,7 +1053,7 @@ public:
             { std::lock_guard lock(mutex_); stopping_ = true; revokeSourceLocked(notice); if (stop_) SetEvent(stop_); }
             if (worker_.joinable()) worker_.join();
             { std::lock_guard lock(mutex_); if (wake_) CloseHandle(wake_); if (stop_) CloseHandle(stop_);
-                wake_ = stop_ = nullptr; session_ = {}; cached_ = delivered_ = ModeJson{}; window_.reset(); queuedResumePower_ = {}; queuedDeckyWake_ = {}; earlyReadPower_ = {}; earlyReadRebuild_ = false; deckyResumeHealth_ = {}; sawPositiveAccount_ = false; passivePending_ = false; ++generation_; cacheMiss_ = {}; }
+                wake_ = stop_ = nullptr; session_ = {}; cached_ = delivered_ = ModeJson{}; window_.reset(); queuedResumePower_ = {}; queuedDeckyWake_ = {}; parkedDeckyWake_ = {}; earlyReadPower_ = {}; earlyReadRebuild_ = false; deckyResumeHealth_ = {}; sawPositiveAccount_ = false; passivePending_ = false; ++generation_; cacheMiss_ = {}; }
         }
         emitSource(std::move(notice));
     }

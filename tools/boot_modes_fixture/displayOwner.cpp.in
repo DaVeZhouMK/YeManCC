@@ -79,6 +79,21 @@ int main(int argc,char** argv){
    reset(defaults,wire);fixtureDisplayMismatch=true;const auto mismatch=chargeHandlers.at("display.setMode")(args);need(!mismatch.value("ok",true)&&preferenceWrites==0,"Mismatched readback accepted");controls.push_back("readback-mismatch");
    reset(defaults,wire);auto malformed=args;malformed["bootContext"]=nullptr;error.clear();try{chargeHandlers.at("display.setMode")(malformed);}catch(const std::exception& e){error=e.what();}need(error=="INVALID_BOOT_MOUSE_CONTEXT"&&fixtureDisplayTests==0&&fixtureDisplayApplies==0,"Malformed context reached monitor");controls.push_back("invalid-context-before-monitor");
    reset(defaults,wire);auto invalid=args;invalid["width"]=4096;error.clear();try{chargeHandlers.at("display.setMode")(invalid);}catch(const std::exception& e){error=e.what();}need(error=="Display mode is not supported by the current monitor"&&fixtureDisplayTests==0&&fixtureDisplayApplies==0,"Unsupported mode reached monitor write");controls.push_back("unsupported-mode");
+   reset(defaults,wire);auto inverted=args;inverted["orientation"]=2;
+   fixtureDisplayModes.push_back({displayModeId(1280,720,60,2),1280,720,60,2});
+   error.clear();try{chargeHandlers.at("display.setMode")(inverted);}catch(const std::exception& e){error=e.what();}
+   need(error=="Display orientation changed or unsupported"&&fixtureDisplayTests==0&&fixtureDisplayApplies==0,"Inverted mode reached the Win32 test or write");controls.push_back("inverted-mode-rejected");
+   reset(defaults,wire);fixtureDisplayCurrent.dmDisplayOrientation=3;
+   fixtureDisplayModes.push_back({displayModeId(1280,720,60,3),1280,720,60,3});
+   auto rotated=args;rotated["orientation"]=3;const auto rotatedResult=chargeHandlers.at("display.setMode")(rotated);
+   need(rotatedResult.value("ok",false)&&fixtureDisplayApplies==1&&fixtureDisplayCurrent.dmDisplayOrientation==3&&!(fixtureDisplayCurrent.dmFields&DM_DISPLAYORIENTATION),"Same-angle mode wrote the orientation field or failed");controls.push_back("same-angle-no-orientation-write");
+   reset(defaults,wire);auto refresh=args;refresh["keepResolution"]=true;
+   error.clear();try{chargeHandlers.at("display.setMode")(refresh);}catch(const std::exception& e){error=e.what();}
+   need(error=="Current display resolution changed"&&fixtureDisplayTests==0&&fixtureDisplayApplies==0,"Stale refresh-only request reached Win32");controls.push_back("stale-refresh-no-write");
+   refresh["width"]=1920;refresh["height"]=1080;
+   fixtureDisplayModes.push_back({displayModeId(1920,1080,60,0),1920,1080,60,0});
+   const auto refreshResult=chargeHandlers.at("display.setMode")(refresh);
+   need(refreshResult.value("ok",false)&&fixtureDisplayApplies==1&&fixtureDisplayCurrent.dmFields==DM_DISPLAYFREQUENCY,"Refresh-only request wrote resolution or orientation fields");controls.push_back("refresh-only-win32-field");
   }
   observations.close();need(!observations.fail(),"Owned observation stream did not close");
   std::cout<<json{{"status","PASS"},{"rows",rows},{"controls",controls},{"realMonitorWrites",0},{"settingsPort","owned-memory"}}.dump()<<'\n';return 0;

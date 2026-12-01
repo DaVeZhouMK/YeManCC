@@ -296,16 +296,18 @@ inline std::vector<Endpoint> listeners(const std::wstring& steam, DWORD expected
     listenersource::checkpoint();
     // Only enumerate Steam's own listeners, not arbitrary localhost ports.
     const auto root = normalizedPath(steam);
-    const auto parents = listenerParents(gameInventory::resolveQuery(), expectedSteamPid);
+    std::optional<std::map<DWORD,DWORD>> parents;
     std::map<DWORD,bool> verified;
     const auto trusted = [&](DWORD pid) {
         listenersource::checkpoint();
         const auto known = verified.find(pid);
         if (known != verified.end()) return known->second;
-        const auto parent = parents.find(pid);
+        // Both tables have passed validation by the time a row reaches this check.
+        if (!parents) parents.emplace(listenerParents(gameInventory::resolveQuery(), expectedSteamPid));
+        const auto parent = parents->find(pid);
         // A fresh topology mismatch only rejects; matching still needs both
         // current images in the original child-then-parent observation order.
-        if (parent == parents.end() || (expectedSteamPid && parent->second != expectedSteamPid)) {
+        if (parent == parents->end() || (expectedSteamPid && parent->second != expectedSteamPid)) {
             verified[pid] = false;
             return false;
         }
@@ -477,6 +479,22 @@ inline bool replyEnvelopeValid(const Json& value) {
     return true;
 }
 enum class ModeTransportWait { Immediate, SharedObserver };
+struct MenuBrowserReadWindow {
+    static constexpr DWORD contentionMs = 25;
+    ULONGLONG deadline = 0;
+    bool mayWait = false;
+};
+inline bool isMenuGameBrowserRead(const Json& request, std::string_view operation) {
+    return operation=="menu.inspect"&&request.value("menuGameRead",Json())==true&&
+        request.value("menu",Json())=="quick-access"&&!menuGameMutation(request,operation);
+}
+inline bool isHeldMenuBrowserRead(const Json& request, std::string_view operation) {
+    return isMenuGameBrowserRead(request,operation)&&!request.contains("menuGamePublicationHint");
+}
+inline bool isHeldMenuPopupActivation(const Json& request, std::string_view operation) {
+    return operation=="menu.qam.observe"&&request.size()==4&&request.value("menu",Json())=="quick-access"&&
+        request.value("menuGame",Json()).is_object()&&request.value("menuGamePopupActivation",Json()).is_string();
+}
 struct ModeTransportObservation {
     enum class Wait { None, Acquired, Busy, Cancelled };
     Wait wait = Wait::None;
@@ -513,10 +531,9 @@ inline bool modeRendererReportedBusy(const Json& reply) noexcept {
 inline Json run(const std::wstring& steam, const Json& request, const std::function<bool()>& admitAction = {}, DWORD shortReadMs = 0,
     const std::function<bool()>& ownerCurrent = {}, const steamsession::Session* expectedSession = nullptr,
     steamcommand::Disposition* localCommandDisposition = nullptr, ModeTransportWait modeWait = ModeTransportWait::Immediate,
-    ModeTransportObservation* modeObservation = nullptr) {
+    ModeTransportObservation* modeObservation = nullptr, MenuBrowserReadWindow menuWindow = {}) {
     if(localCommandDisposition)*localCommandDisposition=steamcommand::Disposition::Unavailable;
-    // Interactive short reads do not queue. Only the public mode owner's
-    // in-flight read can absorb brief local contention within its own budget.
+    // Only explicit native owners can lend an existing short-read wait budget.
     const auto field = request.is_object() ? request.find("operation") : request.end();
     if (!request.is_object() || field == request.end() || !field->is_string())
         return {{"ok", false}, {"reason", "invalid-live-operation"}, {"mutated", false}, {"requestDispatched", false}};
@@ -539,7 +556,21 @@ inline Json run(const std::wstring& steam, const Json& request, const std::funct
     if (!current()) return cancelled();
     const bool runningLinkRead = isRunningLinkRead(request);
     const bool lightGamepadLease = policy.lightGamepadLease;
-    const bool shortRead = shortReadMs && (policy.shortRead || runningLinkRead);
+    const bool shortRead = shortReadMs && (policy.shortRead || runningLinkRead ||
+        (readOperation=="menu.inspect"&&request.value("menuGameRead",Json())==true));
+    const auto menuReadDeadline = [&]() -> ULONGLONG {
+        if(!expected||!ownerCurrent||!admitAction)return 0;
+        // The original gesture can lend an absolute end to its first read.
+        // Keep the queued lock policy; only the downstream I/O is bounded here.
+        if(!shortRead&&isMenuGameBrowserRead(request,readOperation))return listenersource::operationEnd;
+        if(!menuWindow.deadline||!shortRead||!isHeldMenuBrowserRead(request,readOperation))return 0;
+        return listenersource::operationEnd?(std::min)(menuWindow.deadline,listenersource::operationEnd):menuWindow.deadline;
+    }();
+    const bool finiteRead=shortRead||menuReadDeadline;
+    const auto menuReadObsolete = [&]() noexcept { return menuReadDeadline&&GetTickCount64()>=menuReadDeadline; };
+    if(menuReadObsolete())return cancelled();
+    const bool popupLockWait=menuWindow.mayWait&&!menuWindow.deadline&&shortRead&&expected&&ownerCurrent&&admitAction&&
+        isHeldMenuPopupActivation(request,readOperation);
     const bool briefModeWait = modeWait == ModeTransportWait::SharedObserver && shortRead &&
         readOperation == "ui.mode.get" && expected && ownerCurrent;
     auto* const modeFacts = briefModeWait ? modeObservation : nullptr;
@@ -607,6 +638,16 @@ inline Json run(const std::wstring& steam, const Json& request, const std::funct
                         if(modeFacts->wait==Wait::Busy)modeFacts->holderAtBusy=busy;
                     }
                     if (revoked) return cancelled();
+                } else if(menuWindow.mayWait&&(menuReadDeadline||popupLockWait)) {
+                    if(!current())return cancelled();
+                    const auto now=GetTickCount64();
+                    const auto waitEnd=menuReadDeadline?menuReadDeadline:listenersource::operationEnd;
+                    if(waitEnd&&now>=waitEnd)return cancelled();
+                    const ULONGLONG cap=MenuBrowserReadWindow::contentionMs;
+                    const auto slice=waitEnd?(std::min)(cap,waitEnd-now):cap;
+                    (void)serial.try_lock_for(std::chrono::milliseconds(slice));
+                    if(popupLockWait&&waitEnd&&GetTickCount64()>=waitEnd)return cancelled();
+                    if(!serial.owns_lock()&&(!current()||menuReadObsolete()))return cancelled();
                 }
                 if (!serial.owns_lock()) return {{"ok", false}, {"reason", "live-busy"}, {"mutated", false}};
             }
@@ -629,8 +670,9 @@ inline Json run(const std::wstring& steam, const Json& request, const std::funct
         }
     }
     const TransportHoldObservation holder(serial,classifyTransportHolder(readOperation,policy));
-    if (!current() || modeObsolete()) return cancelled();
-    const ULONGLONG deadline = modeDeadline ? modeDeadline : shortRead ? GetTickCount64() + std::min<DWORD>(shortReadMs, 4000) : 0;
+    if (!current() || modeObsolete() || menuReadObsolete()) return cancelled();
+    const ULONGLONG deadline = modeDeadline ? modeDeadline : menuReadDeadline ? menuReadDeadline :
+        shortRead ? GetTickCount64() + std::min<DWORD>(shortReadMs, 4000) : 0;
     listenersource::Deadline listenerDeadline(deadline?deadline:GetTickCount64()+16000);
     const auto remaining = [&]() -> DWORD {
         const auto now = GetTickCount64();
@@ -638,7 +680,7 @@ inline Json run(const std::wstring& steam, const Json& request, const std::funct
         return deadline ? static_cast<DWORD>(deadline - now) : 16000;
     };
     const auto shortTimeouts = [&](HINTERNET handle) {
-        if (shortRead) {
+        if (finiteRead) {
             const auto slice = std::max<DWORD>(1, std::min<DWORD>(500, remaining() / 4));
             WinHttpSetTimeouts(handle, slice, slice, slice, slice);
         }
@@ -670,7 +712,7 @@ inline Json run(const std::wstring& steam, const Json& request, const std::funct
         Json candidateFailure;
         const auto started=GetTickCount64();
         const auto selected=steamdiscovery::select<std::string>(steamdiscovery::Kind::Live,candidates,
-            [&]{if(shortRead)remaining();if(GetTickCount64()-started>5000)throw std::runtime_error("live-discovery-timeout");
+            [&]{if(finiteRead)remaining();if(GetTickCount64()-started>5000)throw std::runtime_error("live-discovery-timeout");
                 if(!current()||!process.current())throw std::runtime_error("live-action-cancelled");},
             [](const auto&){return true;},
             [&](const auto& candidate)->std::optional<std::string>{
@@ -706,7 +748,7 @@ inline Json run(const std::wstring& steam, const Json& request, const std::funct
             throw std::runtime_error("live-transport-failed");
         }
         HttpHandle pendingSocket(socket);
-        BoundedSocket bounded(socket, socketBudget);
+        BoundedSocket bounded(socket, menuReadDeadline ? remaining() : socketBudget);
         pendingSocket.h = nullptr; // The fully constructed watchdog now owns this socket.
         if (!process.current() || !stillOwned(steam, endpoint, expectedSteamPid)) throw std::runtime_error("live-debug-owner-mismatch");
         std::string message;
@@ -716,7 +758,7 @@ inline Json run(const std::wstring& steam, const Json& request, const std::funct
             params["expression"] = std::move(expression);
             params["returnByValue"] = true;
             params["awaitPromise"] = true;
-            params["timeout"] = shortRead ? remaining() : 14000;
+            params["timeout"] = finiteRead ? remaining() : 14000;
             Json::object_t packet;
             packet["id"] = 1;
             packet["method"] = "Runtime.evaluate";
@@ -733,7 +775,8 @@ inline Json run(const std::wstring& steam, const Json& request, const std::funct
         }
         // Recheck event/config/power admission after discovery and socket setup.
         // A cancelled action must not be sent merely because it entered the queue earlier.
-        if (!current() || !process.current() || (admitAction && !admitAction()) || !process.current() || !current()) return {{"ok", false}, {"reason", "live-action-cancelled"}, {"mutated", false},
+        if (!current() || !process.current() || menuReadObsolete() || (admitAction && !admitAction()) ||
+            !process.current() || !current() || menuReadObsolete()) return {{"ok", false}, {"reason", "live-action-cancelled"}, {"mutated", false},
             {"stage", "native-live-pre-dispatch"}, {"requestDispatched", false}};
         sent = true;
         const auto sendError = WinHttpWebSocketSend(socket, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, const_cast<char*>(message.data()), static_cast<DWORD>(message.size()));
@@ -744,9 +787,10 @@ inline Json run(const std::wstring& steam, const Json& request, const std::funct
         std::string response;
         unsigned messages = 0, fragments = 0;
         for (;;) {
-            if (shortRead && (++fragments > 256 || GetTickCount64() >= deadline)) throw std::runtime_error("live-ui-read-timeout");
+            if (finiteRead && (++fragments > 256 || GetTickCount64() >= deadline)) throw std::runtime_error("live-ui-read-timeout");
             char buffer[16384]; DWORD read = 0; WINHTTP_WEB_SOCKET_BUFFER_TYPE kind;
             const auto receiveError = WinHttpWebSocketReceive(socket, buffer, sizeof(buffer), &read, &kind);
+            if (menuReadObsolete()) throw std::runtime_error("live-ui-read-timeout");
             if (receiveError != NO_ERROR || kind == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
                 failure = receiveError != NO_ERROR ? steamfailure::native(steamfailure::Domain::WinHttp, receiveError, steamfailure::SourceStage::Receive) :
                     steamfailure::normalize({{"schema",1},{"domain","websocket-close"},{"sourceStage","receive"}});
@@ -775,6 +819,7 @@ inline Json run(const std::wstring& steam, const Json& request, const std::funct
             if (!remote.contains("value") || !remote["value"].is_object()) throw std::runtime_error("live-response-invalid");
             // A settled reply from an exited/revoked original instance cannot
             // become a fresh success receipt. Do not repeat finalAdmit or replay.
+            if (menuReadObsolete()) throw std::runtime_error("live-ui-read-timeout");
             if (!current() || !process.current()) {
                 // The original native result is diagnostic-only even when a
                 // request is no longer current. Never acknowledge or replay it.
@@ -799,7 +844,7 @@ inline Json run(const std::wstring& steam, const Json& request, const std::funct
             return remote["value"];
         }
     } catch (const std::exception& e) {
-        const bool uncertainMutation=sent&&(menuGameMutation(request,readOperation)||!shortRead||lightGamepadLease||readOperation=="menu.qam.retry");
+        const bool uncertainMutation=sent&&(menuGameMutation(request,readOperation)||!finiteRead||lightGamepadLease||readOperation=="menu.qam.retry");
         Json result={{"ok", false}, {"reason", uncertainMutation ? "live-transport-uncertain" : e.what()}, {"mutated", uncertainMutation}, {"requestDispatched",sent}};
         if (!failure.is_null()) result["steamFailure"] = std::move(failure);
         if(!settledNativeReturn.is_null()){
@@ -816,7 +861,8 @@ inline Json runOwned(Source& source, const std::wstring& steam, const Json& requ
     const std::function<bool()>& admitAction = {}, DWORD shortReadMs = 0,
     const std::function<bool()>& ownerCurrent = {}, const steamsession::Session* expectedSession = nullptr,
     bool borrowCommandReservation = false, steamcommand::Disposition* localCommandDisposition = nullptr,
-    ModeTransportWait modeWait = ModeTransportWait::Immediate, ModeTransportObservation* modeObservation = nullptr) {
+    ModeTransportWait modeWait = ModeTransportWait::Immediate, ModeTransportObservation* modeObservation = nullptr,
+    MenuBrowserReadWindow menuWindow = {}) {
     if(localCommandDisposition)*localCommandDisposition=steamcommand::Disposition::Unavailable;
     const auto cancelled = [] { return Json{{"ok", false}, {"reason", "live-action-cancelled"}, {"mutated", false},
         {"stage", "native-live-admission"}, {"requestDispatched", false}}; };
@@ -845,7 +891,7 @@ inline Json runOwned(Source& source, const std::wstring& steam, const Json& requ
             }
         }
     }
-    return run(steam, request, admitAction, shortReadMs, current, expectedSession, localCommandDisposition, modeWait, modeObservation);
+    return run(steam, request, admitAction, shortReadMs, current, expectedSession, localCommandDisposition, modeWait, modeObservation, menuWindow);
 }
 inline bool canDefer(const Json& result) {
     // Deferral can replay a saved write intent. Missing/malformed fields are

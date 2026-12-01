@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 #include "steam_installation_facts.h"
+#include "recovery_power_boundary.h"
 #pragma comment(lib,"bcrypt.lib")
 #pragma comment(lib,"advapi32.lib")
 #pragma comment(lib,"user32.lib")
@@ -100,6 +101,33 @@ inline std::wstring mappingName(const Request& request){
 }
 inline bool matches(const Request& a,const Request& b){return a.version==b.version&&a.size==b.size&&a.mask==b.mask&&a.callerPid==b.callerPid&&a.callerBirth==b.callerBirth&&a.nonce==b.nonce;}
 struct View {void* value=nullptr;~View(){if(value)UnmapViewOfFile(value);}View()=default;View(const View&)=delete;};
+// Rejection-only witness over the existing Native recovery mapping. No wait,
+// heartbeat, second state owner, or Steam query runs at UI delivery.
+class DeliveryWitness final {
+    struct Prefix { DWORD magic,version,sequence,pid;std::uint64_t birth; };
+    struct Record { Prefix prefix;std::byte rest[224-sizeof(Prefix)];sleeppower::RecoveryPowerBoundary boundary; };
+    static_assert(offsetof(Record,boundary)==224&&sizeof(Record)==256);
+    ProviderEndpoint endpoint_;
+    Handle mapping_;
+    View view_;
+    std::uint64_t serial_=0;
+public:
+    DeliveryWitness(ProviderEndpoint endpoint,std::uint64_t serial):endpoint_(std::move(endpoint)),serial_(serial){
+        if(!serial_||!endpoint_.current())return;
+        const auto name=L"Local\\YeManCC.RecoveryState."+std::to_wstring(endpoint_.peer->pid);
+        mapping_.value=OpenFileMappingW(FILE_MAP_READ,FALSE,name.c_str());
+        if(mapping_.value)view_.value=MapViewOfFile(mapping_.value,FILE_MAP_READ,0,0,sizeof(Record));
+    }
+    bool current() const noexcept {
+        if(!view_.value||!endpoint_.current())return false;
+        const auto& record=*static_cast<const Record*>(view_.value);
+        const auto& b=record.boundary;
+        return record.prefix.magic==0x534D4359u&&record.prefix.version==1&&
+            record.prefix.pid==endpoint_.peer->pid&&record.prefix.birth==endpoint_.peer->birth&&
+            b.magic==sleeppower::kRecoveryBoundaryMagic&&b.size==sizeof(b)&&b.version==1&&
+            static_cast<std::uint64_t>(ReadAcquire64(&b.liveSerial))==serial_;
+    }
+};
 inline bool gamingHomePackagePeer(const Peer&) noexcept;
 } // namespace ymcc::steaminfo
 #include "steam_home_client_identity.h"
@@ -128,8 +156,10 @@ inline Facts readEndpoint(const Peer& caller,const ProviderEndpoint& endpoint,st
         if(!decoded||decoded->observedAt<began||decoded->observedAt>now||now-began>2000)return {};
         return *decoded;
 }
-inline Facts read(std::uint32_t mask,DWORD expectedPid,std::uint64_t expectedBirth)noexcept{
+inline Facts read(std::uint32_t mask,DWORD expectedPid,std::uint64_t expectedBirth,
+        std::shared_ptr<const DeliveryWitness>* witness=nullptr)noexcept{
     try{
+        if(witness)witness->reset();
         if(!mask||(mask&~Supported))return {};
         Peer caller;if(!caller.load(GetCurrentProcessId()))return {};
         const auto own=std::filesystem::path(caller.path);const auto leaf=pathKey(own.filename().wstring());
@@ -137,11 +167,21 @@ inline Facts read(std::uint32_t mask,DWORD expectedPid,std::uint64_t expectedBir
         if(!home&&(leaf!=L"customsteamlibrary.exe"&&leaf!=L"steamartworklab.exe"))return {};
         if((mask&StartupWindow)&&!home)return {};
         const auto expected=home?std::wstring(LR"(c:\soft\yeman\yemancc\yemancc.exe)"):pathKey((own.parent_path().parent_path()/L"YeManCC.exe").wstring());
-        return readEndpoint(caller,findProvider(caller,expected),mask,expectedPid,expectedBirth);
+        auto endpoint=findProvider(caller,expected);
+        auto facts=readEndpoint(caller,endpoint,mask,expectedPid,expectedBirth);
+        if(witness&&facts.available){
+            auto candidate=std::make_shared<DeliveryWitness>(std::move(endpoint),facts.readRevocationSerial);
+            if(!candidate->current())return {};
+            *witness=std::move(candidate);
+        }
+        return facts;
     }catch(...){return {};}
 }
 } // namespace information_read_detail
 inline Facts read(std::uint32_t mask)noexcept{return information_read_detail::read(mask,0,0);}
+inline Facts readPresenceForDelivery(std::shared_ptr<const DeliveryWitness>& witness)noexcept{
+    return information_read_detail::read(Presence,0,0,&witness);
+}
 inline Facts readHomeStartupWindow(DWORD expectedPid,std::uint64_t expectedBirth)noexcept{
     if(!expectedPid||!expectedBirth)return {};
     return information_read_detail::read(StartupWindow,expectedPid,expectedBirth);

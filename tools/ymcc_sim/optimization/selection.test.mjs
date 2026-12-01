@@ -440,6 +440,11 @@ test('Win5 quarantine discovery binds only the extracted BUS publication paramet
  assert.deepEqual(bindWin5BusDiscovery('legacy_scan();'),{text:'legacy_scan();',receipt:null});
  assert.throws(()=>bindWin5BusDiscovery(source+'publishUi = true;'),/WIN5_XINPUT_PUBLICATION_SCOPE_CHANGED/);
  assert.throws(()=>bindWin5BusDiscovery('other(publishUi);'),/WIN5_XINPUT_PUBLICATION_SCOPE_CHANGED/);
+ const observer='    if (discoveryObserved) *discoveryObserved = discoveryPass;\n';
+ const both=bindWin5BusDiscovery(observer+source);
+ assert.equal(both.receipt.discoveryObserved,null);
+ assert.equal(both.text,'static_assert(probeSrc == kGpReadBus);\nconstexpr bool publishUi = false;\nbool* const discoveryObserved = nullptr;\n'+observer+source);
+ assert.throws(()=>bindWin5BusDiscovery(observer+'other(discoveryObserved);'),/XINPUT_DISCOVERY_OBSERVER_SCOPE_CHANGED/);
 });
 test('Win5 quarantine plans one original managed full-pipe case, never a default',async()=>noExternalReads(async()=>{
  const selected=await selectCases(parseOptions([...win5QuarantineChoice,'--mode','plan']));
@@ -530,6 +535,27 @@ test('coordinator GPD late wake routes one explicit managed case without adding 
  for(const bad of ['wake-kept-source','wake-kept-source:ROG:expired-then-current','wake-kept-source:GPD:']){
   await assert.rejects(()=>selectCases(parseOptions([...choice.slice(0,-1),bad,'--mode','plan'])),/UNKNOWN_COORDINATOR_CASE/);
  }
+ assert.throws(()=>parseOptions([...choice,'--mode','full','--full-acceptance']),/COORDINATOR_CASE_REQUIRES_ONE_EXPLICIT_ORIGINAL_TEST/);
+}));
+test('coordinator PC dead-Host control selects only the original direct route',async t=>noExternalReads(async()=>{
+ const name='wake-dead-host:PC:direct-control',choice=['--test','controller.coordinator-lifecycle','--coordinator-case',name];
+ const plan=await selectCases(parseOptions([...choice,'--mode','plan']));
+ assert.deepEqual(plan.selectedIds,['controller.coordinator-lifecycle']);assert.equal(plan.adapters.length,1);
+ assert.deepEqual(plan.coordinatorSelection.expectedCases,['WAKE/PC/wake-dead-host-real-managed-pipe']);
+ assert.equal(plan.coordinatorSelection.publicReady,false);assert.equal(plan.coordinatorSelection.defaultCoordinatorDispatched,false);
+ const [adapter]=plan.adapters;
+ assert.equal(adapter.path,'tools/fixtures/input_coordinator_lifecycle/pc_dead_host_direct_loader.mjs');assert.equal(adapter.cacheAcceptance,false);
+ assert.deepEqual(adapter.artifactInputs,[]);
+ assert(adapter.evidenceInputs.includes('tools/fixtures/input_coordinator_lifecycle/pc_return_receipt.mjs'));
+ assert.deepEqual(adapter.resultFiles,['p/RESULT.json','p/pc-direct-selection-observed.json','p/full-pipe-core/fixture-result.json']);
+ const run=[...choice,'--mode','run','--rerun'], deadline=Date.now()+20000;
+ const dir=ownedControl(t),dll=path.join(dir,'Fixture.dll'),dotnet=path.join(dir,'dotnet.exe');
+ const inputs=['--coordinator-managed-dll',dll,'--coordinator-dotnet',dotnet];
+ const selected=opts=>selectCases({...parseOptions(opts),coordinatorDeadlineEpochMs:deadline});
+ await assert.rejects(()=>selected([...run,...inputs.slice(0,2)]),/PC_DIRECT_EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED/);
+ const ready=await selected([...run,...inputs]);
+ assert.deepEqual(ready.adapters[0].args,[...adapter.args,'--managed-dll',dll,'--dotnet',dotnet]);
+ await assert.rejects(()=>selectCases(parseOptions([...choice.slice(0,-1),'wake-dead-host:PC:public-ready','--mode','plan'])),/UNKNOWN_COORDINATOR_CASE/);
  assert.throws(()=>parseOptions([...choice,'--mode','full','--full-acceptance']),/COORDINATOR_CASE_REQUIRES_ONE_EXPLICIT_ORIGINAL_TEST/);
 }));
 test('coordinator GPD absent source routes only the original native rejection case',async()=>noExternalReads(async()=>{

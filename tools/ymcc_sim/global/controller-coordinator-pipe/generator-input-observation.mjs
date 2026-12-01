@@ -143,9 +143,24 @@ export async function observeGeneratorInputs({writableRoot,operation,compilerReq
   for(const [fd,row]of leftovers){try{original.closeSync(fd);fds.delete(fd);descriptorCleanup.push({serial:row.serial,path:row.path,closed:true,observerCleanup:true});}catch(failure){descriptorCleanup.push({serial:row.serial,path:row.path,closed:false,observerCleanup:true,message:failure.message});}}
   if(closeFailures.length)closingError??={message:'GENERATOR_INPUT_CLOSE_FAILURES'};
   need(fds.size===0,'GENERATOR_LEFT_FILE_DESCRIPTORS');
+  let closingBuffer;
   for(const {pin,version:expectedVersion}of files.values()){
-   noRedirect(pin.path);const before=stat(pin.path),bytes=original.readFileSync(pin.path),after=stat(pin.path);
-   need(version(before)===expectedVersion&&version(after)===expectedVersion&&bytes.length===pin.bytes&&sha(bytes)===pin.sha256,'CLOSING_INPUT_DRIFT');
+   const check=state=>need(state.isFile()&&version(state)===expectedVersion,'CLOSING_INPUT_DRIFT');
+   noRedirect(pin.path);check(stat(pin.path));
+   const fd=original.openSync(pin.path,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0));
+   try{
+    check(original.fstatSync(fd,{bigint:true}));
+    const buffer=closingBuffer??=Buffer.allocUnsafe(1024*1024),digest=createHash('sha256');
+    let bytes=0;
+    for(;;){
+     const count=original.readSync(fd,buffer,0,Math.min(buffer.length,pin.bytes-bytes+1),null);
+     if(!count)break;
+     bytes+=count;need(bytes<=pin.bytes,'CLOSING_INPUT_DRIFT');
+     digest.update(buffer.subarray(0,count));
+    }
+    check(original.fstatSync(fd,{bigint:true}));noRedirect(pin.path);check(stat(pin.path));
+    need(bytes===pin.bytes&&digest.digest('hex')===pin.sha256,'CLOSING_INPUT_DRIFT');
+   }finally{original.closeSync(fd);}
   }
   for(const row of probes.values()){
    const options=row.options===null?undefined:row.options;

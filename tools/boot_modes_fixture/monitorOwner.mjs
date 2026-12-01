@@ -26,7 +26,7 @@ export async function runMonitorOwner(out,args=[]){
  export const steamSettings={get:async()=>{if(state.block){const block=state.block;state.block=null;block.enter();await block.wait;}await state.hook('steam-read');return steamState();},applyMonitor:async patch=>{const label=patch.position===0?'steam-hide':'steam-show';state.effects.push(label);await state.hook(label);return {...steamState(),...patch};}};
  export async function rtssRunning(){const label='rtss-read-'+(++state.rtssReads);await state.hook(label);return state.backend;}
  export async function toggleRtss(on){state.effects.push('rtss-toggle');state.backend=on;await state.hook('rtss-toggle');}
- export async function readOverlayLayout(){await state.hook('layout-read');return state.layout;}
+ export async function readOverlayLayout(){await state.hook('layout-read');return state.layout;};export async function monitorOn(layout){return !!layout&&layout!=="Empty.ovl"}
  export async function readRtssZoom(){return 5;}
  export async function setOverlayLayout(template){const label=template==='off'?'rtss-hide':'rtss-show';state.effects.push('rtss:'+template);state.layout=template==='off'?'Empty.ovl':({'W':'YeManOBS-W-1.ovl','L':'YeManOBS-L-1.ovl','J':'YeManOBS-JJ-1.ovl'})[template];await state.hook(label);return {mode:'live'};}
  `.replace('ACTUAL_OWNER',JSON.stringify(root+'/src/bridge/bootModeGlobalPreferences.ts'));

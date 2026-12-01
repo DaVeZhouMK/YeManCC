@@ -20,11 +20,15 @@ public:
         return true;
     }
 
+    bool needsOffer(const Power& current) const noexcept {
+        return state_ == State::Pending && sleeppower::powerAdmitted(current) &&
+            (!offered_ || (current.publicationRevision >= offered_->publicationRevision &&
+                           !sleeppower::samePowerRevocation(*offered_, current)));
+    }
+
     // The caller confirms this snapshot is current under the queue lock.
     bool offer(const Power& current) noexcept {
-        if (state_ != State::Pending || !sleeppower::powerAdmitted(current)) return false;
-        if (offered_ && (current.publicationRevision < offered_->publicationRevision ||
-                        sleeppower::samePowerRevocation(*offered_, current))) return false;
+        if (!needsOffer(current)) return false;
         offered_ = queued_ = current;
         return true;
     }

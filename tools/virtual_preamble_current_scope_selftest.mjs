@@ -16,7 +16,11 @@ function scopes(text){const entries=[{symbol:'TickCostStage',code:composite(text
  for(const name of ['g_tickCostSumUs','g_tickCostMaxUs','g_tickCostCount'])entries.push({symbol:name,code:exactRegex(text,new RegExp('^static std::atomic<unsigned long long> '+name+'\\[kTickCostStageCount\\];','gm'),name)});
  for(const symbol of ['tickCostEnabled','tickCostAccumulate','tickCostElapsedUs'])entries.push({symbol,...extract(text,symbol)});
  entries.push({symbol:'TickPreambleElapsedScope',code:composite(text,'TickPreambleElapsedScope','class')});return entries.map(x=>({...x,sha256:sha(x.code)}));}
-const entries=scopes(source),actual=entries.map(x=>x.code).join('\n');fs.writeFileSync(path.join(out,'actual-scope-original.hpp'),actual,{flag:'wx'});fs.writeFileSync(path.join(out,'main-original.cpp'),originalMain,{flag:'wx'});
+const entries=scopes(source);
+const callbackHeader=fs.readFileSync(path.join(R,'native/input_callback_cost.h'),'utf8').replace(/^#pragma once\r?\n/,'');
+const sampling=exactRegex(source,/^static inline callbackCost::CycleSample tickCostThreadCycleSample\(\);\r?\n\r?\nstatic constexpr unsigned kBusPreambleCycleStride[\s\S]*?^static BusPreambleCycleStage g_busPhysicalReadCycles\[2\];[^\r\n]*/gm,'BUS cycle sampling state');
+const actual=callbackHeader+'\nnamespace callbackCost = ymcc::input::callbackCost;\n'+entries.slice(0,-1).map(x=>x.code).join('\n')+'\n'+sampling+'\n'+entries.at(-1).code+'\nstatic inline callbackCost::CycleSample tickCostThreadCycleSample() { std::terminate(); }\n';
+fs.writeFileSync(path.join(out,'actual-scope-original.hpp'),actual,{flag:'wx'});fs.writeFileSync(path.join(out,'main-original.cpp'),originalMain,{flag:'wx'});
 const generated=actual.replaceAll('std::chrono::steady_clock','FixtureClock'),marker='        active_ = false;';if(generated.split(marker).length!==2)throw Error('Unique finish-discharge mutation boundary required');
 const negative=generated.replace(marker,'        /* compiled negative: omit finish discharge */');
 const jobs=[{name:'Release',flags:'/O2 /DNDEBUG /MT',code:generated,expectedNegative:false},{name:'Checked',flags:'/Od /RTC1 /D_DEBUG /D_ITERATOR_DEBUG_LEVEL=2 /MTd',code:generated,expectedNegative:false},{name:'rollback-finish-discharge',flags:'/O2 /DNDEBUG /MT',code:negative,expectedNegative:true}];

@@ -9,6 +9,9 @@ async function main(): Promise<void> {
   const files = new Map<string, string>();
   const commits: any[] = [];
   let nativeReads=0;
+  let versionedWrite = false;
+  let nativeVersion: { content: string; stamp: string } | undefined;
+  const readVersions: { requested: string | null; unchanged: boolean }[] = [];
   let failNextWrite = false;
   let deferNextRead = false;
   let deferredReadStarted: (() => void) | null = null;
@@ -18,7 +21,7 @@ async function main(): Promise<void> {
     if (cmd === 'settings.read') {
       nativeReads++;
       const content = files.get(args.path) || '';
-      const stamp = content || 'missing';
+      const stamp = nativeVersion && nativeVersion.content === content ? nativeVersion.stamp : content || 'missing';
       if (deferNextRead) {
         deferNextRead = false;
         // A changed native stamp may carry a document captured before a newer
@@ -29,7 +32,9 @@ async function main(): Promise<void> {
           deferredReadStarted?.();
         });
       }
-      return { stamp, unchanged: !!content && stamp === args.stamp, content };
+      const unchanged = !!content && stamp === args.stamp;
+      readVersions.push({ requested: args.stamp, unchanged });
+      return unchanged ? { stamp, unchanged } : { stamp, unchanged, content };
     }
     if (cmd === 'fs.exists') return files.has(args.path);
     if (cmd === 'fs.readTextFile') {
@@ -41,6 +46,10 @@ async function main(): Promise<void> {
       const parsed = JSON.parse(args.content);
       files.set(args.path, args.content);
       commits.push(parsed);
+      if (versionedWrite) {
+        nativeVersion = { content: args.content, stamp: '100:101:' + args.content.length };
+        return { ok: true, ...nativeVersion };
+      }
       return true;
     }
     throw new Error('Forbidden non-fixture IPC: ' + cmd);
@@ -87,6 +96,24 @@ async function main(): Promise<void> {
     assertDetached(loaded); structuredClone(loaded);
     assert.equal(loaded.fan.deviceIdentity.model, 'device');
   });
+
+  versionedWrite = true;
+  await repo.saveSettingsSection('fan', { fixtureCommitVersion: 1 });
+  versionedWrite = false;
+  loaded = await repo.loadSettings();
+  check('the committed document reuses its write version without a full reply', () => {
+    assert.equal(loaded.fan.fixtureCommitVersion, 1);
+    assert.deepEqual(readVersions.at(-1), { requested: nativeVersion!.stamp, unchanged: true });
+  });
+  const nativeNewer = JSON.parse(files.get(repo.SETTINGS_FILE)!);
+  nativeNewer.fan.fixtureCommitVersion = 2;
+  files.set(repo.SETTINGS_FILE, JSON.stringify(nativeNewer));
+  loaded = await repo.loadSettings();
+  check('another writer invalidates the commit receipt and returns the current document', () => {
+    assert.equal(loaded.fan.fixtureCommitVersion, 2);
+    assert.deepEqual(readVersions.at(-1), { requested: nativeVersion!.stamp, unchanged: false });
+  });
+  if (process.argv.includes('--commit-version-only')) return;
 
   const apps = ref([{ name: 'before', path: 'fixture.exe', args: ['a'], extra: { enabled: true } }]);
   const saveApps = repo.saveSettingsSection('quickApps', { apps: apps.value });

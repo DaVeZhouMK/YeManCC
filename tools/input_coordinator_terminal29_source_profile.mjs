@@ -49,6 +49,9 @@ const publicReadyAlreadyOffFixture={...publicReadyHidHideFixture,
  fixture:{...publicReadyHidHideFixture.fixture,
   original:{bytes:372277,sha256:'4d3384626a96db0f1eda2551e6f622e5b6a68aee229d127e0ad8a47a6eb9337e'},
   projected:{bytes:374281,sha256:'d4dd620e49bb9e5d978a00d2ac2194de021a263622fb942b219337bcaa8e8625'}}};
+// The PC wake-after-OFF probe is opt-in; the formal case calls keep the default.
+const publicReadyLatePcPipeCases={...publicReadyFixture.pipeCases,
+ original:{bytes:279719,sha256:'249afe032a3d10e64a37865b3f3389586ce712e70592981b2c67b06e77800dd2'}};
 // Directed cases added outside both accepted log literals. Their selection stays unchanged.
 const publicReadyDirectedProducer={bytes:259158,sha256:'158bc756e0b163bd9dc0967619d95dbb3ab8d6e98539f8415bcd0f1ce0da4024',
  locations:[{sourceLine:753,sourceUtf8Byte:106541},{sourceLine:862,sourceUtf8Byte:122766}]};
@@ -58,13 +61,35 @@ const publicReadyIpcProducer={bytes:259306,sha256:'6e1e54e8e8fc7d5b40cf693d393b8
 // BUS fixture binding and ADLX copy removal leave both log literals unchanged.
 const publicReadyBusProducer={bytes:259552,sha256:'28ed6ce62a203c8023dcba586b16d5931dac0d8537010e0db000d17ce8b22a30',
  locations:[{sourceLine:756,sourceUtf8Byte:106774},{sourceLine:865,sourceUtf8Byte:122999}]};
+// The directed public Ready case recognizes successor fact ports; both default log rows are unchanged.
+const publicReadyFactPortProducer={bytes:260032,sha256:'97d9106b4eb502ad3c0544bb1eb65684177863a32d9f0c535f3403199bf73237',
+ locations:[{sourceLine:760,sourceUtf8Byte:107254},{sourceLine:869,sourceUtf8Byte:123479}]};
+// Updated directed projection adapters only shift the two immutable log literals.
+const publicReadyDeferredConsumerProducer={bytes:260078,sha256:'4833b6f0d3c9762ef9adb7df5bf8bfc92def88c568eb42b184ec6734451d6809',
+ locations:[{sourceLine:760,sourceUtf8Byte:107300},{sourceLine:869,sourceUtf8Byte:123525}]};
 const steamRouteStatusHeaders=[
  {relative:'native/steam_original_recovery_runtime.h',bytes:120398,
   sha256:'1aea9f3a528ded1da119aaf13729fda4ea28f361955b8541dfbf5f3a3cfbafe2'},
  {relative:'native/steam_original_recovery_runtime.h',bytes:120876,
   sha256:'8b855beec8b4f6fbafc331dc2c3d0124a57269d20508265f81d5d801cab812a5'},
+ // The bounded power queue successor leaves the three guarded entry bodies intact.
+ {relative:'native/steam_original_recovery_runtime.h',bytes:121582,
+  sha256:'59bf9868b21bf3318016877e585b1f8d49a2ae3edf20e1680f67f4fc32c763a7'},
+ // Startup with no unique game defers only the per-route status write.
+ {relative:'native/steam_original_recovery_runtime.h',bytes:121734,
+  sha256:'42aa687d0d98687d10840d232398112b492fd939aaa4a34dc10414e541345e19'},
+ // Managed group requests keep the offline Start, snapshot and engine guard bodies unchanged.
+ {relative:'native/steam_original_recovery_runtime.h',bytes:125239,
+  sha256:'c5755a97a76f733438c5a4110ddf0d8ab02c084489ee3ffffa6315806f24a2bf'},
+ // Wake queue continuation leaves all three offline guard bodies unchanged.
+ {relative:'native/steam_original_recovery_runtime.h',bytes:126388,
+  sha256:'fefd1e254b292b8d295be48f167b3e9c880c75913680c23d5dd70c695fd70d53'},
 ];
 export {relative as terminal29CompileProfileRelative,settledRelative as terminal29SettledProfileRelative};
+export const terminal29ExternalPriorityTopology=Object.freeze({
+ relative:'native/external_controller_priority_runtime.h',bytes:46071,
+ sha256:'86c8d4199d449b14aaa6ffb68c3266bb5b2005ace1d08e442fb88ead00e919ee',
+});
 function exact(root,row){assert(row&&typeof row.relative==='string'&&!path.isAbsolute(row.relative)&&!row.relative.includes('\\')&&row.relative.split('/').every(p=>p!=='.'&&p!=='..'),'TERMINAL29_RELATIVE_SOURCE_REQUIRED');const file=path.join(root,row.relative),st=fs.lstatSync(file);assert(st.isFile()&&!st.isSymbolicLink(),'TERMINAL29_REGULAR_SOURCE_REQUIRED');assert.equal(path.resolve(fs.realpathSync(file)).toLowerCase(),path.resolve(file).toLowerCase(),'TERMINAL29_REDIRECTED_SOURCE');const bytes=fs.readFileSync(file);assert.equal(bytes.length,row.bytes,'TERMINAL29_SOURCE_SIZE:'+row.relative);assert.equal(sha(bytes),row.sha256,'TERMINAL29_SOURCE_SHA:'+row.relative);return bytes;}
 const key=file=>path.resolve(file).toLowerCase();
 function verifyCaptureRoot(sourceRoot,pins){
@@ -96,11 +121,13 @@ function bindSettledFixture(profile,sourceRoot,pins){
  const psSuspend=Boolean(hidHideRegistry)||fixtureBytes===psSuspendFixture.fixture.original.bytes;
  const pipeBytes=psSuspend?fs.statSync(path.join(sourceRoot,psSuspendFixture.pipeCases.relative)).size:0;
  const psExitReceipt=pipeBytes===psExitReceiptFixture.pipeCases.original.bytes;
- const publicReady=pipeBytes===publicReadyFixture.pipeCases.original.bytes;
+ const latePcPipe=hidHideRegistry===publicReadyAlreadyOffFixture&&pipeBytes===publicReadyLatePcPipeCases.original.bytes;
+ const publicReady=latePcPipe||pipeBytes===publicReadyFixture.pipeCases.original.bytes;
  if(hidHideRegistry)assert(publicReady,'TERMINAL29_HIDHIDE_REGISTRY_PUBLIC_READY_FIXTURE_PAIR_REQUIRED');
- const {fixture,pipeCases,producerData:previousProducer}=hidHideRegistry??(publicReady?publicReadyFixture:psExitReceipt?psExitReceiptFixture:psSuspend?psSuspendFixture:settled);
+ const {fixture,pipeCases:previousPipeCases,producerData:previousProducer}=hidHideRegistry??(publicReady?publicReadyFixture:psExitReceipt?psExitReceiptFixture:psSuspend?psSuspendFixture:settled);
+ const pipeCases=latePcPipe?publicReadyLatePcPipeCases:previousPipeCases;
  const producerBytes=fs.statSync(path.join(sourceRoot,profile.producerData.relative)).size;
- const producerData=(publicReady?[publicReadyDirectedProducer,publicReadyIpcProducer,publicReadyBusProducer].find(row=>row.bytes===producerBytes):undefined)??previousProducer;
+ const producerData=(publicReady?[publicReadyDirectedProducer,publicReadyIpcProducer,publicReadyBusProducer,publicReadyFactPortProducer,publicReadyDeferredConsumerProducer].find(row=>row.bytes===producerBytes):undefined)??previousProducer;
  assert.equal(fixture.relative,profile.fixture.relative);
  assert.equal(profile.fixtureSourceOverrides.filter(row=>row.relative===pipeCases.relative).length,1);
  assert.deepEqual(profile.lifecycleInputRepair.changes,[]);
@@ -154,9 +181,20 @@ export function terminal29CompileSourceProfile(sourceRoot){
   profile.inputs=profile.inputs.map(row=>row.relative===steamRouteStatusHeader.relative?steamRouteStatusHeader:row);
   pins.push(steamRouteStatusHeader);
  }
+ // The revised product's connector read has a separate fixture OS port.
+ let externalTopologyHeaderSuccessor;
+ const topology=terminal29ExternalPriorityTopology;
+ if(fs.statSync(path.join(sourceRoot,topology.relative)).size===topology.bytes){
+  exact(sourceRoot,topology);
+  const prior=profile.inputs.filter(row=>row.relative===topology.relative);
+  assert.equal(prior.length,1);
+  externalTopologyHeaderSuccessor={before:prior[0],after:topology};
+  profile.inputs=profile.inputs.map(row=>row.relative===topology.relative?topology:row);
+  pins.push(topology);
+ }
  verifyCaptureRoot(sourceRoot,pins);
  exact(repo,profile.baselineCompileProfile);for(const row of profile.inputs)exact(sourceRoot,row);readLifecycleLogData(sourceRoot,profile.producerData);assert.equal(profile.sourceApproval,false);assert.equal(profile.publicRuntime,false);
- return {...profile,nativeGuardProvenance:{actualManagedInputContract:CONTRACT,nativeSpecManagedInputContract:CONTRACT,nativeSpecKind:profile.kind,nativeSpecPath:path.join(repo,relative),nativeSpecSha256:PROFILE,...(fixtureSuccessor?{fixtureSuccessor}:{}),...(runtimeHeaderSuccessor?{runtimeHeaderSuccessor}:{}),reusedNativeSpec:false,compileOnly:true,runtimeAuthorityGranted:false,sourceApprovalGranted:false},steamRecovery:{runtimeHeader:{...profile.runtimeHeader,path:path.join(sourceRoot,profile.runtimeHeader.relative)},startSha256:profile.startSha256,exportSnapshotSha256:profile.exportSnapshotSha256,bridgeSha256:profile.bridgeSha256}};
+ return {...profile,nativeGuardProvenance:{actualManagedInputContract:CONTRACT,nativeSpecManagedInputContract:CONTRACT,nativeSpecKind:profile.kind,nativeSpecPath:path.join(repo,relative),nativeSpecSha256:PROFILE,...(fixtureSuccessor?{fixtureSuccessor}:{}),...(runtimeHeaderSuccessor?{runtimeHeaderSuccessor}:{}),...(externalTopologyHeaderSuccessor?{externalTopologyHeaderSuccessor}:{}),reusedNativeSpec:false,compileOnly:true,runtimeAuthorityGranted:false,sourceApprovalGranted:false},steamRecovery:{runtimeHeader:{...profile.runtimeHeader,path:path.join(sourceRoot,profile.runtimeHeader.relative)},startSha256:profile.startSha256,exportSnapshotSha256:profile.exportSnapshotSha256,bridgeSha256:profile.bridgeSha256}};
 }
 function transform(original,entry){assert.equal(sha(original),entry.before.sha256,'TERMINAL29_REPAIR_INPUT_CHANGED');assert.equal(Buffer.byteLength(original),entry.before.bytes);let text=original.toString('utf8');for(const change of entry.changes){assert.equal(text.split(change.before).length,2,'TERMINAL29_EXACT_REPAIR_ANCHOR');text=text.replace(change.before,()=>change.after);}assert.equal(sha(text),entry.after.sha256,'TERMINAL29_REPAIR_OUTPUT_CHANGED');let reverse=text;for(const change of [...entry.changes].reverse()){assert.equal(reverse.split(change.after).length,2);reverse=reverse.replace(change.after,()=>change.before);}assert.equal(reverse,original.toString('utf8'));return text;}
 function bindRadialFixturePower(text,sourceRoot){

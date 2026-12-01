@@ -1,9 +1,9 @@
 {
     "binary":  "MemoryScanHost.exe",
     "luaSha256":  "5296d01290641ce8536e98920fd50bdef931af0eeeed60d524f9ab7ff3aac807",
-    "sourceSha256":  "34377b6aaabc840c86f3c06e3d9a1e93f824d1c7e8f0a0432f0e752475b5be3e",
+    "sourceSha256":  "cbe2ff02a52bbeed326eabda0b00dda835f137cc7c0900373e496227cfae5502",
     "runtime":  "Windows .NET Framework 4.8 x64",
-    "binarySha256":  "66c1c9cf1815822d32dac5a715f449495ee1801bd15cf88760e0f49a5f63e7ff",
+    "binarySha256":  "e36596cd955395d862b7ace59354d2456447d08f608c5eab3f553b31d6dbf231",
     "source":  "MemoryScanHost.cs",
     "engine":  "cheat-engine",
     "schema":  2

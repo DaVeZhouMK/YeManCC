@@ -46,6 +46,8 @@ preamble = r"""
 #include <windows.h>
 #include <cassert>
 #include <atomic>
+#include <array>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <iostream>
@@ -59,6 +61,7 @@ using json = nlohmann::json;
 static ULONGLONG now=10000, created=123;
 static DWORD windowPid=42;
 static bool exited=false, openFails=false, responds=true, manualMarker=false, sleepMarker=false;
+static bool quickMainVisible=false;
 static bool inWorker=false, queueAccepts=true, postsSucceed=true, queueThrows=false, timersSucceed=true, logThrows=false;
 static int probes=0, activations=0, timers=0, closes=0, posts=0;
 static std::function<void()> onFindWindow, onProbe, onPos;
@@ -75,11 +78,13 @@ static LRESULT fakeProbe(HWND,UINT msg,WPARAM,LPARAM,UINT flags,UINT timeout,PDW
  assert((flags&SMTO_ABORTIFHUNG)&&(flags&SMTO_BLOCK)&&(flags&SMTO_ERRORONEXIT));
  ++probes;if(onProbe)onProbe();*reply=0;return responds?1:0;
 }
-static BOOL fakeVisible(HWND){return TRUE;}
+static BOOL fakeVisible(HWND hwnd){return hwnd!=(HWND)3||quickMainVisible;}
 static BOOL fakeIconic(HWND){return FALSE;}
 static BOOL fakeShow(HWND,int){assert(inWorker);return TRUE;}
 static BOOL fakePos(HWND,HWND,int,int,int,int,UINT flags){assert(inWorker&&(flags&SWP_ASYNCWINDOWPOS));if(onPos)onPos();return TRUE;}
-static BOOL fakeForeground(HWND h){assert(inWorker||h==(HWND)3);++activations;return TRUE;}
+static HWND fakeForegroundWindow=nullptr;
+static BOOL fakeForeground(HWND h){assert(inWorker||h==(HWND)3);++activations;fakeForegroundWindow=h;return TRUE;}
+static HWND fakeGetForeground(){return fakeForegroundWindow;}
 static BOOL fakeIsWindow(HWND h){return h!=nullptr;}
 static BOOL fakeBring(HWND h){assert(h==(HWND)3);return TRUE;}
 static HWND fakeActive(HWND h){assert(h==(HWND)3);return nullptr;}
@@ -98,6 +103,7 @@ static BOOL fakePost(HWND,UINT,WPARAM w,LPARAM l){assert(w==0&&l==0);++posts;ret
 #define ShowWindowAsync fakeShow
 #define SetWindowPos fakePos
 #define SetForegroundWindow fakeForeground
+#define GetForegroundWindow fakeGetForeground
 #define IsWindow fakeIsWindow
 #define BringWindowToTop fakeBring
 #define SetActiveWindow fakeActive
@@ -108,6 +114,7 @@ static BOOL fakePost(HWND,UINT,WPARAM w,LPARAM l){assert(w==0&&l==0);++posts;ret
 #include "resume_focus.h"
 #include "sleep_power_observation.h"
 static HWND g_hwnd=(HWND)3;
+static std::atomic<std::uint64_t> g_quickGamePresentation{1};
 static bool g_webviewReady=true, selfForeground=true;
 static constexpr int COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC=1;
 struct FakeControl { void MoveFocus(int){} };
@@ -162,7 +169,7 @@ begin=source.index('static std::mutex g_resumeFocusMailboxMx;')
 end=source.index('static bool captureResumeFocusPower(',begin)
 globals=source[begin:end]
 names=['focusPidIsManuallyPaused','focusGameControlBlocked','captureResumeFocusPower','focusResumeGate','focusResumeLog',
-       'focusResumeTargetPaused','focusResumePost','focusResumeBeforeProbe','focusResumeGameWorker',
+       'focusTargetHasPauseMarker','focusResumeTargetPaused','focusResumePost','focusResumeBeforeProbe','focusResumeGameWorker',
        'focusResumeRetryOnUiThread','focusResumeFocusTimerTickOnUiThread',
        'focusResumedGameOnUiThread','focusResumeContinueOnWindowMessage','focusQueueResumedGame','focusSingleResumedGame','wakeFocusNudgeRunOnUiThread']
 constants='\n'.join(next(line for line in source.splitlines() if line.startswith(prefix)) for prefix in (
@@ -170,6 +177,12 @@ constants='\n'.join(next(line for line in source.splitlines() if line.startswith
 wndproc=function('WndProc')
 message_route=re.search(r'if\(g_resumeFocusPostDeferred\.load\(std::memory_order_acquire\)\|\|g_resumeFocusRetryOnMessageAt\)\s*focusResumeContinueOnWindowMessage\(m\);',wndproc)
 assert message_route, 'ordinary WndProc must route deferred focus delivery'
+summon_body=function('nativeYmccShortcutSummon')
+paused_gate=re.search(r'const FocusTargetSnapshot empty\{\};\s*const auto& target = [^;]+;',summon_body)
+assert paused_gate, 'summon must select a safe target before binding'
+assert paused_gate.end() < summon_body.index('g_pendingSummonTarget = target;') < summon_body.index('gameOverlayTryBegin(target,maximizeWindow)')
+assert 'queueSummonGameRegistration(captured,' not in summon_body, 'registration cannot bypass the selected target'
+summon_gate='static FocusTargetSnapshot fixtureSummonTarget(const FocusTargetSnapshot& captured){'+paused_gate.group(0)+'return target;}\n'
 checks=r"""
 static int passed=0;
 static void pass(const char* s){++passed;std::cout<<"PASS "<<s<<"\n";}
@@ -181,16 +194,36 @@ static void reset(){
  g_resumeFocusPostDeferred=false;g_resumeFocusRetryOnMessageAt=0;
  notification=suspendSerial=sleepBoundary=0;publication=1;notificationPending=false;publicPowerKnown=true;
  g_resumeFocusLatestTicket=0;g_resumeFocusWorkerBusy=false;g_wakeFocusNudgeTarget={};g_wakeFocusNudgePower=powerOrigin();
+ g_quickGamePresentation=1;quickMainVisible=false;fakeForegroundWindow=nullptr;
 }
 static void queue(UINT delay=0){assert(focusQueueResumedGame(42,123,powerOrigin(),delay)==ResumeFocusDelivery::Posted);focusResumedGameOnUiThread();}
 static void run(){assert(jobs.size()==1);auto j=std::move(jobs.front());jobs.pop_front();inWorker=true;j();inWorker=false;assert(!g_resumeFocusWorkerBusy);}
 static bool status(const char* expected){for(const auto& l:logs)if(l.value("stage","")=="complete"&&l.value("gameStatus","")==expected)return true;return false;}
 int main(){
+ assert(nativeLifecycleEventIsBase("manual-game-window-handoff")&&nativeLifecycleEventIsBase("manual-game-pause-fse-landing"));
+ assert(!nativeLifecycleEventIsBase("manual-game-window-handoff-retry")&&!nativeLifecycleEventIsBase("manual-game-pause-fse-landing-probe"));
+ pass("only exact terminal Y handoff logs survive the default logging gate");
+ reset();
+ const FocusTargetSnapshot capturedGame{true,42,123};
+ g_manualPausedPid=42;
+ assert(!fixtureSummonTarget(capturedGame).valid&&!fixtureSummonTarget(capturedGame).pid);
+ g_manualPausedPid=0;manualMarker=true;
+ assert(!fixtureSummonTarget(capturedGame).valid);
+ manualMarker=false;sleepMarker=true;
+ assert(!fixtureSummonTarget(capturedGame).valid);
+ sleepMarker=false;
+ assert(fixtureSummonTarget(capturedGame).valid&&fixtureSummonTarget(capturedGame).processCreated==123);
+ g_manualPausedPid=77;
+ assert(fixtureSummonTarget(capturedGame).valid&&fixtureSummonTarget(capturedGame).pid==42);
+ pass("summon clears the paused target before overlay binding and preserves other live targets");
 #ifndef SLEEP_FOCUS_ONLY
  reset();responds=false;assert(refocusWebView(false));assert(probes==0&&activations==1);pass("YMCC summon stays on its own input queue even with a hung foreground game");
  reset();g_webviewReady=false;assert(!refocusWebView(false));assert(probes==0&&activations==0);pass("summon preserves startup render readiness gate");
 #endif
  reset();queue();assert(probes==0&&activations==0);run();assert(probes==1&&activations==1&&closes==1);pass("UI only queues; responsive exact instance activates on worker");
+ reset();focusQueueResumedGame(42,123,powerOrigin(),0,std::nullopt,1);focusResumedGameOnUiThread();run();assert(activations==1);pass("Y handoff focuses the resumed process while YMCC stays minimized");
+ reset();focusQueueResumedGame(42,123,powerOrigin(),0,std::nullopt,1);focusResumedGameOnUiThread();onProbe=[]{++g_quickGamePresentation;};run();assert(probes==1&&activations==0);pass("new overlay presentation during probe cancels Y focus");
+ reset();focusQueueResumedGame(42,123,powerOrigin(),0,std::nullopt,1);focusResumedGameOnUiThread();onPos=[]{quickMainVisible=true;};run();assert(probes==1&&activations==0);pass("main window restored before activation cannot lose focus to the old Y request");
  reset();responds=false;queue();run();assert(probes==1&&activations==0&&status("window-unresponsive-or-probe-failed"));pass("hung window never activated and worker releases busy flag");
  reset();exited=true;queue();run();assert(probes==0&&activations==0);pass("exited game is optional failure");
  reset();created=456;queue();run();assert(probes==0&&activations==0);pass("PID reuse rejected by retained process creation identity");
@@ -333,16 +366,23 @@ int main(){
 """
 cpp=out/'resume_game_focus_native_selftest.cpp'
 summon = '#define SLEEP_FOCUS_ONLY\n' if args.sleep_focus_only else function('refocusWebView')
-cpp.write_text(preamble+'\n'+constants+'\n'+globals+'\n'+summon+'\n'+'\n'.join(map(function,names))+
-               '\nstatic void fixtureWindowMessage(UINT m){'+message_route.group(0)+'}\n'+checks,'utf-8')
+cpp.write_text(preamble+'\n'+constants+'\n'+globals+'\n'+summon+'\n'+'\n'.join(map(function,names+['nativeLifecycleEventIsBase']))+
+               '\nstatic void fixtureWindowMessage(UINT m){'+message_route.group(0)+'}\n'+summon_gate+checks,'utf-8')
+quick_start=source.index('struct QuickGameHandoff {')
+quick_end=source.index('static void sgFinishManualResumeFeedback(',quick_start)
+(out/'quick_game_handoff_extracted.h').write_text(source[quick_start:quick_end],'utf-8')
 vs=Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
 assert vs.is_file()
 cmd=out/'run-focus-selftest.cmd'
 lines=['@echo off',f'call "{vs}" >nul','if not "%errorlevel%"=="0" exit /b 1']
 for src,stem in [(cpp,'resume_game_focus_native_selftest'),(repo/'tools/resume_game_focus_win32_smoketest.cpp','resume_game_focus_win32_smoketest')]:
     exe=out/(stem+'.exe')
-    lines += [f'cl /nologo /std:c++20 /utf-8 /EHsc /MT /W3 "{src}" /I"{repo / "native"}" /I"{repo / "deps/json"}" /Fo"{out/(stem+".obj")}" /Fe"{exe}" /link user32.lib',
+    lines += [f'cl /nologo /std:c++20 /utf-8 /EHsc /MT /W3 "{src}" /I"{out}" /I"{repo / "native"}" /I"{repo / "deps/json"}" /Fo"{out/(stem+".obj")}" /Fe"{exe}" /link user32.lib',
               'if not "%errorlevel%"=="0" exit /b 1',f'"{exe}"','if not "%errorlevel%"=="0" exit /b 1']
+    if stem=='resume_game_focus_win32_smoketest':
+        for mode in ['--maximized','--floating','--deferred-handoff','--retired-carrier','--retired-resume-carrier',
+                     '--bounded-restore','--bounded-restore-maximized']:
+            lines += [f'"{exe}" {mode}','if not "%errorlevel%"=="0" exit /b 1']
 cmd.write_text('\r\n'.join(lines)+'\r\n','ascii')
 result=subprocess.run(['cmd.exe','/d','/c',str(cmd)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
 (out/'resume-focus-selftest.log').write_bytes(result.stdout)

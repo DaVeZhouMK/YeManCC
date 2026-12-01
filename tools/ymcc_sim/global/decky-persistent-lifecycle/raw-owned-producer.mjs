@@ -102,7 +102,11 @@ export function startOwnedRawProducer({id,program,args,cwd,env,host,powershell,o
   try{
    fs.writeFileSync(path.join(directory,'helper.stdout.raw'),Buffer.concat(helperOut),{flag:'wx'});fs.writeFileSync(path.join(directory,'helper.stderr.raw'),Buffer.concat(helperErr),{flag:'wx'});
    assert(helperBytes<=1024*1024,'RAW_HELPER_OUTPUT_LIMIT');assert.equal(helperSignal,null,'RAW_HELPER_SIGNAL');
-   terminal=read(terminalFile);assert.equal(terminal.kind,'ymcc-raw-program-terminal-v1');assert.equal(terminal.collectionComplete,true,'RAW_COLLECTION_INCOMPLETE');
+   terminal=read(terminalFile);assert.equal(terminal.kind,'ymcc-raw-program-terminal-v1');
+   if(terminal.collectionComplete!==true){
+    const detail=typeof terminal.error==='string'?terminal.error.replace(/^;/,'').slice(0,1600):'';
+    throw Error('RAW_COLLECTION_INCOMPLETE'+(detail?': '+detail:''));
+   }
    assert.equal(terminal.declaredPinsUnchanged,true,'RAW_DECLARED_INPUT_DRIFT');assert.equal(terminal.logsClosedAndFlushed,true,'RAW_LOGS_NOT_CLOSED');
    assert.equal(terminal.job.zeroObservedBeforeDispose,true,'RAW_JOB_ZERO_NOT_OBSERVED');assert.equal(terminal.job.activeProcessesFinal,0,'RAW_DESCENDANTS_LIVE');assert.equal(terminal.job.disposed,true,'RAW_JOB_NOT_DISPOSED');
    assert.equal(terminal.job.cleanupError,null,'RAW_JOB_CLEANUP_ERROR');assert.equal(terminal.business.atomicJobAdmission,true,'RAW_JOB_ADMISSION');assert.equal(terminal.launcher.pid,child.pid,'RAW_LAUNCHER_PID');assert.notEqual(terminal.business.pid,child.pid,'RAW_BUSINESS_IS_NOT_LAUNCHER');assert.equal(key(terminal.launcher.program.path),key(powershell),'RAW_LAUNCHER_IMAGE');assert.equal(terminal.launcher.program.sha256,hash(powershell));assert.equal(terminal.launcher.helper.sha256,hash(host),'RAW_HELPER_SOURCE');

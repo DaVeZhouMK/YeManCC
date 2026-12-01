@@ -115,6 +115,7 @@ private:
             result.sourceRevision=source->observation.sourceRevision;
             std::vector<std::shared_ptr<const StartupLaunchEvidence>> previous,next;
             {std::lock_guard lock(startupMutex_);if(startupReadGeneration_!=generation||!source->observation.sourceRevision||source->observation.sourceRevision<startupSourceFrontier_||startupEpoch_!=epoch||!epoch->load()){result.status=StartupLaunchCapture::Status::ContextChanged;return result;}startupSourceFrontier_=source->observation.sourceRevision;previous=startupLaunches_;}
+            retainHistoricalParentsFromSource(*source,generation,epoch,current);
             next.reserve(32);
             for(const auto& old:previous)if(old->sourceEpochRetained()&&startupSourceMatches(*old,*source))next.push_back(old);
             for(const auto& row:source->runningInventory.rows){

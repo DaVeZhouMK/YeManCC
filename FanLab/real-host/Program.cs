@@ -7941,19 +7941,6 @@ internal sealed partial class RealHcBackend : IDisposable
         // §4.C：命令通道按实际 provider 路线定义（ROG=CPU/GPU/Mid 命令点；MSI=CPU/GPU 表通道；
         // GPD=两路 duty 逻辑通道 Fan1/Fan2；其余=aggregate）。不硬填 CPU/GPU/Mid 以免捏造第三风扇。
         var fanIds = ResolveFanCommandChannels(Route?.RestoreStrategy).ToArray();
-        var perFan = fanIds.Select(fanId => new
-        {
-            fanId,
-            requestedCurve = requested,
-            normalizedCurve = asusNormalization ? normalized : null,
-            transportResult = "not-observed",
-            callbackResult = "not-observed",
-            readback = "not-observed",
-            readbackMatch = "not-observed",
-            physicalObservation = "not-observed",
-            physicalWindow = "not-observed",
-            owner = "not-observed",
-        }).ToArray();
         return new
         {
             phase,
@@ -7975,7 +7962,7 @@ internal sealed partial class RealHcBackend : IDisposable
             physicalObservation = "not-observed",
             physicalWindow = "not-observed",
             owner = "not-observed",
-            perFan,
+            perFanBeginCopiesV1 = 1,
         };
     }
 

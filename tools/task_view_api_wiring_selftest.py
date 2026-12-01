@@ -120,12 +120,13 @@ static constexpr UINT WM_TASK_VIEW_HANDOVER=WM_APP+830;
 static std::atomic<bool> g_exitRequested{false};
 static ymcc::sleeppower::SharedPowerV1 g_taskViewFocusPower;
 static std::uint64_t fixtureSuspendSerial=0;
-static bool fixturePendingPower=false,fixturePowerKnown=true;
+static bool fixturePendingPower=false,fixturePowerKnown=true,fixturePowerAllowed=true;
 static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t size){
  if(!fixturePowerKnown||g_exitRequested||size!=sizeof(*out))return 0;
  *out={};out->generation=currentPowerGeneration();out->suspendSerial=fixtureSuspendSerial;
  out->phase=g_powerLifecycle==PowerLifecycle::Ready?0u:2u;
- out->flags=ymcc::sleeppower::kKnown|(fixturePendingPower?ymcc::sleeppower::kNotificationPending:0u);
+ out->flags=ymcc::sleeppower::kKnown|(fixturePendingPower?ymcc::sleeppower::kNotificationPending:0u)|
+     (fixturePowerAllowed&&!out->phase?ymcc::sleeppower::kHardwareAllowed:0u);
  return 1;
 }
 struct FocusLightHandoffState {std::atomic<bool> completed{false};struct {bool reclaimed=false;} result;};
@@ -168,6 +169,9 @@ static void focusReleaseOwnedTopmost(){}
 static void fixtureQueueTaskView(json& args,bool queued){
  const std::string cmd="shell.taskView";
  const int targetChildId=0;
+ const std::uint64_t resumeToken=0,libraryTicket=0;
+ struct UnrelatedReceipt { void finish(std::uint64_t,json&,bool){throw std::logic_error("unrelated receipt in Task View");} };
+ UnrelatedReceipt g_manualResumeReceipts,g_customLibraryMutation;
  json resp=json::object();
  __IPC_ADMISSION__
  ++fixturePoolAttempts;
@@ -297,6 +301,13 @@ int main(){try{
    fixturePendingPower=false;fixturePowerKnown=true;fake::onDispatch={};
  }
  receipt=prepareHandover();check(receipt&&taskViewQueueHandover(handoverArgs),"accepted current Task View did not post a handover");
+ fixturePowerAllowed=false;
+ check(!taskViewQueueHandover(handoverArgs)&&!taskViewConsumeHandover(receipt->serial)&&g_taskViewHandoverReceipt.load()==receipt,
+       "same-stamp public denial must park the Task View handover without consuming it");
+ fixturePowerAllowed=true;
+ check(taskViewQueueHandover(handoverArgs)&&taskViewConsumeHandover(receipt->serial)&&!taskViewConsumeHandover(receipt->serial),
+       "the original handover can complete once when the same public scope is readmitted");
+ receipt=prepareHandover();check(receipt&&taskViewQueueHandover(handoverArgs),"new current Task View did not post a handover");
  const auto stalePower=g_taskViewFocusPower;++fixtureSuspendSerial;
  check(!taskViewFocusHandoffPaused()&&!taskViewConsumeHandover(receipt->serial),"posted stale handover minimized after same-generation sleep");
  ymcc::sleeppower::SharedPowerV1 ready;check(taskViewCapturePower(ready)&&taskViewSharedPowerChanged(ready)&&!g_taskViewHandoverReceipt.load()&&g_taskViewFocusToken==0,"coalesced Ready did not clean retired Task View token and receipt");

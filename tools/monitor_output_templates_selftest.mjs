@@ -50,13 +50,13 @@ check('RTSS retains three templates with safe old-preference/default normalizati
   for(const choice of ['W','L','J'])assert.equal(m.normalizeMonitorOutput({rtssTemplate:choice}).rtssTemplate,choice);
   assert.equal(m.normalizeMonitorOutput({rtssTemplate:'off'}).rtssTemplate,'W');
 });
-check('Default simple preset uses capsule/Tasha and the screenshot selection', () => {
-  assert.equal(defaults.output, 'ymcc'); assert.equal(defaults.ymcc.layout, 'capsule'); assert.equal(defaults.ymcc.opacity, .8);
+check('Template A uses the single row with the simple preset and Tasha', () => {
+  assert.equal(defaults.output, 'ymcc'); assert.equal(defaults.ymcc.layout, 'singleRow'); assert.equal(defaults.ymcc.opacity, .8);
   assert(defaults.ymcc.fields.cpuCores); assert(defaults.ymcc.fields.gpuBar);
   assert.equal(defaults.ymcc.dataPreset,'simple');assert.equal(defaults.ymcc.underlayPreset,'ac8-pink');assert.equal(defaults.ymcc.underlayOpacity,.25);assert.equal(defaults.ymcc.fpsEmphasis,true);
-  assert.equal(Object.values(defaults.ymcc.fields).filter(Boolean).length,21);assert.deepEqual(defaults.ymcc.fields,m.hudDataPresetFields('simple'));
+  assert.equal(Object.values(defaults.ymcc.fields).filter(Boolean).length,20);assert.deepEqual(defaults.ymcc.fields,m.hudDataPresetFields('simple'));
   assert.deepEqual(m.HUD_DATA_PRESETS.map(p=>p.label),['精简','简约','标准','详细']);
-  for(const id of ['frametime','cpuUsage','cpuUsageBar','cpuVoltage','gpuTemp','gpuVoltage','fanSpeed','fanSpeedBar','ramUsed','vramUsed','clock','netDown','diskRead'])assert.equal(defaults.ymcc.fields[id],false,id);
+  for(const id of ['fpsLimit','frametime','cpuUsage','cpuUsageBar','cpuVoltage','gpuTemp','gpuVoltage','fanSpeed','fanSpeedBar','ramUsed','vramUsed','clock','netDown','diskRead'])assert.equal(defaults.ymcc.fields[id],false,id);
 });
 check('Exactly two public display outputs; each metric has unique stable ID', () => {
   assert.deepEqual(m.MONITOR_OUTPUTS.map(x => x.value), ['desktop', 'rtss']);
@@ -140,13 +140,13 @@ function harness(options = {}) {
     async ensureRtss() { calls.push('ensure-rtss'); if(options.failEnsure)throw Error('backend unavailable'); backend = true; },
     async setSteam(pos) { calls.push('steam:' + pos); if (options.fail === 'steam:' + pos) return { confirmed: false, reason: 'queued' }; pos ? active.add('steam') : active.delete('steam'); if(pos)assert(active.size<=1); return { confirmed: true }; },
     async setRtss(show, prefs) { calls.push('rtss:' + show); if (options.fail === 'rtss:' + show) return { confirmed: false }; layout = show ? ({W:'YeManOBS-W-1.ovl',L:'YeManOBS-L-1.ovl',J:'YeManOBS-JJ-1.ovl'})[prefs.rtssTemplate] : 'Empty.ovl'; loadedLayouts.push(layout); show ? active.add('rtss') : active.delete('rtss'); if(show)assert(active.size<=1); return { confirmed: true }; },
-    async setYmcc(show, prefs) { calls.push('ymcc:' + show); if (!show && options.closeGate && !(await options.closeGate).confirmed) return {confirmed:false}; if (options.fail === 'ymcc:' + show) return { confirmed: false }; if (show) assert.equal(prefs.ymcc.layout, 'capsule'); show ? active.add('ymcc') : active.delete('ymcc'); if(show)assert(active.size<=1); return { confirmed: true }; },
+    async setYmcc(show, prefs) { calls.push('ymcc:' + show); if (!show && options.closeGate && !(await options.closeGate).confirmed) return {confirmed:false}; if (options.fail === 'ymcc:' + show) return { confirmed: false }; if (show) assert.equal(prefs.ymcc.layout, defaults.ymcc.layout); show ? active.add('ymcc') : active.delete('ymcc'); if(show)assert(active.size<=1); return { confirmed: true }; },
   };
   return { router: m.createMonitorOutputCoordinator(deps), calls, active: () => [...active], backend: () => backend, layout: () => layout, loadedLayouts };
 }
 for (const output of ['steam', 'ymcc', 'rtss']) {
   const h = harness(); const result = await h.router.apply({ ...defaults, output });
-  check('One output + retained RTSS backend: ' + output, () => { assert(result.ok); assert.equal(result.applied, output); assert.deepEqual(h.active(), [output]); assert(h.backend()); assert.deepEqual(h.calls.slice(0, 5), output === 'rtss' ? ['capabilities', 'ensure-rtss', 'steam:0', 'ymcc:false', 'rtss:true'] : ['capabilities', 'ensure-rtss', 'steam:0', 'rtss:false', 'ymcc:false']); });
+  check('One output + retained RTSS backend: ' + output, () => { assert(result.ok); assert.equal(result.applied, output); assert.deepEqual(h.active(), [output]); assert(h.backend()); assert.deepEqual(h.calls.slice(0, 5), output === 'rtss' ? ['capabilities', 'ensure-rtss', 'ymcc:false', 'rtss:true'] : ['capabilities', 'ensure-rtss', 'steam:0', 'rtss:false', 'ymcc:false']); });
 }
 {
   const h = harness(); const result = await h.router.apply({ ...defaults, enabled: false });
@@ -162,7 +162,7 @@ for (const fail of ['steam:0', 'rtss:false', 'ymcc:false']) {
 }
 {
   const h = harness({ steam: false }); const result = await h.router.apply({ ...defaults, output: 'rtss' });
-  check('Unknown Steam state cannot be treated as hidden', () => { assert(!result.ok); assert.deepEqual(h.calls, ['capabilities']); });
+  check('Unknown Steam state is outside the RTSS switch', () => { assert(result.ok); assert.deepEqual(h.calls, ['capabilities','ensure-rtss','ymcc:false','rtss:true']); });
 }
 {
   const h = harness(); const first = structuredClone(defaults); const a = h.router.apply(first); first.output = 'steam'; const b = h.router.apply({ ...defaults, output: 'rtss' });
@@ -213,14 +213,14 @@ for(const scenario of [
  {name:'backend-start-fails',active:['ymcc'],failEnsure:true},
  {name:'steam-read-unconfirmed',active:['ymcc'],steam:false},
  {name:'rtss-hide-unconfirmed',active:['ymcc'],fail:'rtss:false'},
- {name:'steam-hide-unconfirmed',active:['ymcc'],fail:'steam:0'},
+ {name:'steam-hide-unconfirmed',active:['ymcc'],fail:'steam:0',output:'ymcc'},
  {name:'unavailable-but-owned-carrier',active:['ymcc'],ymcc:false,ymccOwned:true,failEnsure:true},
  {name:'native-hide-unconfirmed-still-closes-others',active:['ymcc','rtss','steam'],fail:'ymcc:false'},
 ]){
- const h=harness(scenario);const result=await h.router.apply({...defaults,enabled:false,output:'rtss'});
+ const h=harness(scenario);const result=await h.router.apply({...defaults,enabled:false,output:scenario.output??'rtss'});
  const knownNativeClosed=scenario.fail==='ymcc:false'?h.active().includes('ymcc'):!h.active().includes('ymcc');
- const otherClosesContinue=scenario.fail==='ymcc:false'?h.calls.includes('rtss:false')&&h.calls.includes('steam:0'):true;
- const failure=scenario.steam===false||scenario.fail;
+ const otherClosesContinue=h.calls.includes('rtss:false')&&(scenario.output==='ymcc'?h.calls.includes('steam:0'):!h.calls.includes('steam:0'));
+ const failure=scenario.fail;
  offBoundaries.push({name:scenario.name,ok:knownNativeClosed&&otherClosesContinue&&!h.calls.includes('ensure-rtss')&&!h.calls.some(c=>c==='rtss:true'||c==='ymcc:true'||c==='steam:1')&&(failure?!result.ok&&result.applied==='unknown':result.ok&&result.applied==='off'),calls:h.calls,active:h.active(),result});
 }
 {
@@ -238,7 +238,7 @@ for(const scenario of [
  const closeCalls=h.calls.filter(c=>c==='ymcc:false').length;
  const ok=scenario.failCapabilities?
   !result.ok&&result.applied==='unknown'&&!h.calls.includes('ensure-rtss')&&closeCalls===(scenario.ownsYmcc?1:0)&&(scenario.ownsYmcc?h.calls[0]==='ymcc:false'&&(scenario.fail?h.active().includes('ymcc'):!h.active().includes('ymcc')):!h.calls.some(c=>c==='ymcc:false'||c==='rtss:false'||c==='steam:0')):
-  result.ok&&result.applied==='off'&&closeCalls===1&&h.calls[0]==='ymcc:false'&&!h.active().includes('ymcc')&&!h.calls.includes('rtss:false')&&!h.calls.includes('steam:0');
+  result.ok&&result.applied==='off'&&closeCalls===1&&h.calls[0]==='ymcc:false'&&!h.active().includes('ymcc')&&h.calls.includes('rtss:false')&&!h.calls.includes('steam:0');
  offBoundaries.push({name:scenario.name,ok,calls:h.calls,active:h.active(),result});
 }
 fs.writeFileSync(path.join(out,'OFF-FAILURE-BOUNDARIES.json'),JSON.stringify({ok:offBoundaries.every(c=>c.ok),cases:offBoundaries,scope:'Original production coordinator; synthetic dependency failures; no installed/native control'},null,2));

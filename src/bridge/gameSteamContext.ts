@@ -32,8 +32,9 @@ export function createGameSteamContextReader(deps: GameSteamContextReaderDeps): 
     for (const listener of [...invalidationListeners]) { try { listener(); } catch { /* Notify remaining consumers. */ } }
   };
   const retirePending = () => {
-    for (const cancellation of cancellations) cancellation.abort();
+    const retired = [...cancellations];
     cancellations.clear(); pending.clear();
+    for (const cancellation of retired) cancellation.abort();
   };
   // Revoke pending work only; never schedule a read, refresh, or warm from an event.
   const invalidate = () => { if (!disposed) { epoch++; retirePending(); publishInvalidation(); } };

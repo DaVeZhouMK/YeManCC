@@ -11,6 +11,7 @@ import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 import {readVirtualControllerSource} from './virtual_controller_runtime_source.mjs';
 import {reviewedTerminal26ProductSourceSuccessor,TERMINAL26_PRODUCT_SUCCESSOR,reviewedTerminal26MsiCleanupHeader,TERMINAL26_MSI_CLEANUP_SUCCESSOR,terminal26MsiCleanupSuccessorFiles} from './input_coordinator_terminal26_source_profile.mjs';
 import {bindCurrentOrdinarySwitchFixturePorts,bindCurrentOrdinarySwitchTopology,currentCompileCoreSymbols} from './input_coordinator_current_compile_only.mjs';
+import {terminal29CompileSourceProfile,terminal29ExternalPriorityTopology} from './input_coordinator_terminal29_source_profile.mjs';
 import {currentLifecycleModePlan,verifyCurrentLifecycleMode} from './ymcc_sim/global/controller-coordinator-pipe/r3-current-run.mjs';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const capture=process.env.YMCC_TERMINAL22_SOURCE_ROOT||root;
@@ -80,6 +81,30 @@ test('ordinary switch topology rejects changed headers and duplicate includes wh
  assert.throws(()=>bindCurrentOrdinarySwitchTopology(original+'\n#include "external_controller_priority_runtime.h"',header,opts));
  for(const managedInputContract of [undefined,'current105-terminal22-v1','current105-terminal23-sd-decoder-v1'])
   assert.deepEqual(bindCurrentOrdinarySwitchTopology(original,header,{managedInputContract}),{source:original,substitution:null});
+});
+test('ordinary switch topology for the current Terminal29 uses the scoped connector leaf without changing the owner',()=>{
+ const {relative,sha256}=terminal29ExternalPriorityTopology;
+ const header=fs.readFileSync(path.join(capture,relative),'utf8'),opts={managedInputContract:'current105-terminal29-shared-input-power-v1'};
+ const profile=terminal29CompileSourceProfile(capture),proof=profile.nativeGuardProvenance;
+ assert.deepEqual(proof.externalTopologyHeaderSuccessor.after,terminal29ExternalPriorityTopology);
+ assert.equal(proof.sourceApprovalGranted,false);
+ assert.equal(proof.runtimeAuthorityGranted,false);
+ const result=bindCurrentOrdinarySwitchTopology(original,header,opts);
+ const symbol='externalPriorityUsbPortKindWithEvidence',before=extract(header,symbol).code,after=extract(result.source,symbol).code;
+ assert.equal(result.substitution.symbol,symbol);
+ assert.equal(result.substitution.sourceSha256,sha256);
+ assert.equal(result.substitution.inverseVerified,true);
+ const port=after.slice(before.indexOf('{')+1,before.indexOf('{')+1+after.length-before.length);
+ assert.match(port,/fixtureOrdinarySwitchCliScope.*!evidence && \(desiredAccess==0 \|\| desiredAccess==GENERIC_WRITE\).*fixtureRogDeferredUsbPortKind\(root\).*fixtureCountForbiddenIo.*throw std::logic_error/);
+ assert.equal(after.replace(port,''),before);
+ const inline=header.replace(before,()=>after).replace(/^#pragma once/m,'// pragma once: private TU topology header');
+ assert.equal(result.source.replace(inline,'#include "external_controller_priority_runtime.h"'),original);
+ for(const symbol of ['externalPriorityUsbPortKind','externalPriorityObserveDevices','externalControllerPriorityMaintenanceImpl','externalPriorityEnd'])
+  assert.equal(extract(result.source,symbol).code,extract(header,symbol).code,symbol);
+ const changed=header.replace('ancestor-depth-exhausted','ancestor-depth-exhausteD');
+ assert.equal(changed.length,header.length);
+ assert.throws(()=>bindCurrentOrdinarySwitchTopology(original,changed,opts),/TERMINAL29_TOPOLOGY_PIN_CHANGED/);
+ assert.throws(()=>bindCurrentOrdinarySwitchTopology(original+'\n#include "external_controller_priority_runtime.h"',header,opts));
 });
 test('ordinary switch fixture ports reuse explicit I/O seams and preserve production core bodies',()=>{
  const opts={managedInputContract:'current105-terminal26-sdk-lifetime-compact-v1'};

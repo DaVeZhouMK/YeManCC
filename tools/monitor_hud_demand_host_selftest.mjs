@@ -15,14 +15,17 @@ const mocks={
  // isolates the persistent HUD data-demand and output-coordinator lifecycle.
  'src/bridge/monitorNoticeHost.ts':`export function startMonitorNoticeHost(){return {ready(){},update(){},stop(){}}}`,
  'src/bridge/ipc.ts':`export const isNativeRuntime=true;
+  export class IpcRemoteError extends Error {}
   export const invoke=(command,args)=>globalThis.__hudDemandHost.invoke(command,args);
   export function on(name,fn){const f=globalThis.__hudDemandHost;const listeners=f.events.get(name)||new Set();f.events.set(name,listeners);listeners.add(fn);return()=>listeners.delete(fn)}`,
  'src/bridge/api.ts':`export const fs={readTextFile(){throw Error('No compatibility file reads')}};export const windowApi={};`,
  'src/bridge/settingsRepository.ts':`export async function updateSettings(edit){edit(globalThis.__hudDemandHost.settings)}export async function readSettingsSection(name){return structuredClone(globalThis.__hudDemandHost.settings[name]||{})}
+  export async function loadSettings(){return structuredClone(globalThis.__hudDemandHost.settings)}
+  export function cachedBootStartupReceiptOwner(){return null}
   export async function saveSettingsSection(name,patch){Object.assign(globalThis.__hudDemandHost.settings[name],structuredClone(patch))}`,
  'src/bridge/yeman.ts':`const f=()=>globalThis.__hudDemandHost;export async function rtssRunning(){return true}
   export async function toggleRtss(show){assertRtss(show)}function assertRtss(show){if(!show)throw Error('RTSS must remain in background')}
-  export async function readOverlayLayout(){return f().layout}
+  export async function readOverlayLayout(){return f().layout};export async function monitorOn(layout){return !!layout&&layout!=="Empty.ovl"}
   export async function setOverlayLayout(v){f().layout=v==='off'?'Empty.ovl':({W:'YeManOBS-W-1.ovl',L:'YeManOBS-L-1.ovl',J:'YeManOBS-JJ-1.ovl'})[v];return {mode:'live'}}
   export async function readRtssZoom(){return 5}export async function detectCpuName(){return 'Fixture CPU'}`,
  'src/bridge/monitorAppliedTdp.ts':`export function advanceMonitorTdpDisplay(){}
@@ -38,6 +41,8 @@ globalThis.document=Object.assign(new EventTarget(),{visibilityState:'visible',c
 globalThis.window=Object.assign(new EventTarget(),{setTimeout(fn,ms){const id=++timerId;timers.set(id,{fn,ms});return id},clearTimeout(id){timers.delete(id)}});
 f.invoke=async(command,args={})=>{
  f.calls.push({command,args});
+ if(command==='power.lifecycle')return {known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:1,suspendSerial:1};
+ if(command==='diagnostics.frontendTrace')return true;
  if(command==='desktopHud.status')return {available:true,id:f.native?.id??0,nonce:f.native?.nonce};
  if(command==='desktopHud.create'){assert.equal(args.scope,'global');const v={id:f.nextId++,nonce:args.nonce};f.native=v;queueMicrotask(()=>f.emit('desktopHud.ready',v));return v}
  if(command==='desktopHud.frame'){queueMicrotask(()=>f.emit('desktopHud.painted',{id:args.hudId,nonce:args.nonce,seq:args.frame.seq}));return true}
@@ -67,7 +72,7 @@ try{
  const count=cmd=>f.calls.filter(c=>c.command===cmd).length;
  const controlCalls=()=>f.calls.filter(c=>c.command==='monitor.hudPulse.set'&&c.args.enabled===true&&!c.args.update).length;
  const initialClockStarts=controlCalls();
- check('saved CPU-only fields reach the actual host and native hub before its first start',()=>{assert(f.native);assert.deepEqual(f.actual,{top:true,fps:false});assert.equal(host.inspect().sampleUsers,1);assert.equal(count('monitor.snapshot'),1);assert.equal(host.inspect().clock.users,1)});
+ check('saved CPU-only fields reach the actual host and native hub before its first start',()=>{const state=host.inspect();assert(f.native);assert.deepEqual(f.actual,{top:true,fps:false});assert.equal(state.sampleUsers,1);assert.equal(count('monitor.snapshot'),1);assert.equal(state.recovery.visibilityLease,true);assert.equal(state.clock.users,2);assert.equal(initialClockStarts,1)});
  async function save(...ids){prefs=m.normalizeMonitorOutput({...prefs,ymcc:{...prefs.ymcc,fields:flags(...ids)}});await m.saveMonitorOutputPreferences(prefs);await flush()}
  await save('fps');
  check('live CPU-to-FPS change reaches existing hub without replacing the HWND, clock nonce or source read',()=>{assert.deepEqual(f.actual,{top:false,fps:true});assert.deepEqual(f.native,originalWindow);assert.equal(host.inspect().clock.nonce,originalClock);assert.equal(controlCalls(),initialClockStarts);assert.equal(count('monitor.snapshot'),1)});

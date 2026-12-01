@@ -33,6 +33,7 @@ class StartupWindowSource final {
         StartupWindowFacts result;
         bool completed=false;
         const bool reuseOwnerForRead;
+        bool allowDesktopWindow=false;
         std::unique_ptr<Peer> rootProcess;
         std::shared_ptr<const processInventory::Snapshot> topology;
         bool topologyRead=false;
@@ -93,11 +94,20 @@ class StartupWindowSource final {
                     if(!owned||!belongsToRoot(windowProcess))return false;
                     peer=&windowProcess;
                 }
-                RECT rect{};if(!GetWindowRect(window,&rect))return false;
-                if(!startupWindowCandidate(true,true,true,true,
-                    (GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_APPWINDOW)!=0,
-                    (GetWindowLongPtrW(window,GWL_STYLE)&WS_THICKFRAME)!=0,
-                    rect.right-rect.left,rect.bottom-rect.top))return false;
+                RECT rect{};
+                if(allowDesktopWindow&&IsIconic(window)){
+                    WINDOWPLACEMENT placement{sizeof(placement)};
+                    if(!GetWindowPlacement(window,&placement))return false;
+                    rect=placement.rcNormalPosition;
+                }else if(!GetWindowRect(window,&rect))return false;
+                const bool appWindow=(GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_APPWINDOW)!=0;
+                const bool resizable=(GetWindowLongPtrW(window,GWL_STYLE)&WS_THICKFRAME)!=0;
+                const int width=rect.right-rect.left,height=rect.bottom-rect.top;
+                if(!startupWindowCandidate(true,true,true,true,appWindow,resizable,width,height)){
+                    wchar_t title[16]{};
+                    if(!allowDesktopWindow||!resizable||width<480||height<270||
+                       GetWindow(window,GW_OWNER)||GetWindowTextW(window,title,16)!=5||wcscmp(title,L"Steam"))return false;
+                }
                 DWORD finalPid=0;GetWindowThreadProcessId(window,&finalPid);
                 if(finalPid!=pid||!peer->live()||!current()||!IsWindowVisible(window))return false;
                 result.known=true;result.window=reinterpret_cast<std::uintptr_t>(window);result.pid=pid;
@@ -139,11 +149,15 @@ class StartupWindowSource final {
     };
 public:
     using Post=std::function<bool(std::function<void()>,std::function<void()>)>;
-    static bool focus(const Identity& identity,steamsession::IdentityReadView view,
-            const std::function<bool()>& current,const std::function<bool()>& claim)noexcept{
+private:
+    template<class Activate>
+    static bool focusWindow(const Identity& identity,steamsession::IdentityReadView view,
+            const std::function<bool()>& current,const std::function<bool()>& claim,
+            bool allowDesktopWindow,const Activate& activate)noexcept{
         try{
             if(!identity||identity->presence!=1||!identity->session.pid||!identity->session.created||identity->session.root.empty()||!current||!claim||!current())return false;
-            Work work(std::make_shared<State>(),identity,std::move(view),GetTickCount64(),false);work.run();
+            Work work(std::make_shared<State>(),identity,std::move(view),GetTickCount64(),false);
+            work.allowDesktopWindow=allowDesktopWindow;work.run();
             if(!work.completed||!work.result.known||!work.current()||!current())return false;
             Peer target;if(!target.load(work.result.pid)||target.birth!=work.result.processBirth||!work.rootProcess||
                 !work.rootProcess->sameUser(target))return false;
@@ -151,6 +165,13 @@ public:
             const auto ready=[&]{DWORD pid=0;return work.current()&&current()&&target.live()&&
                 GetWindowThreadProcessId(window,&pid)&&pid==target.pid&&IsWindowVisible(window);};
             if(!ready()||!claim()||!ready())return false;
+            return activate(window,ready);
+        }catch(...){return false;}
+    }
+public:
+    static bool focus(const Identity& identity,steamsession::IdentityReadView view,
+            const std::function<bool()>& current,const std::function<bool()>& claim)noexcept{
+        return focusWindow(identity,std::move(view),current,claim,false,[](HWND window,const auto& ready){
             if(IsIconic(window)){
                 if(!ready())return false;
                 ShowWindow(window,SW_RESTORE);
@@ -158,7 +179,12 @@ public:
             if(!ready())return false;
             SetForegroundWindow(window);
             return GetForegroundWindow()==window;
-        }catch(...){return false;}
+        });
+    }
+    template<class Activate>
+    static bool focusForQuickPause(const Identity& identity,steamsession::IdentityReadView view,
+            const std::function<bool()>& current,const Activate& activate)noexcept{
+        return focusWindow(identity,std::move(view),current,[]{return true;},true,activate);
     }
     StartupWindowFacts read(const Identity& identity,steamsession::IdentityReadView view,const Post& post)noexcept {
         try {

@@ -134,7 +134,7 @@ static void runReal(Carrier& carrier,ICoreWebView2Environment* env,Check&& check
   compositionReleased=!mainComposition.active(),cleanupHandleReleased=!g_exitCleanupThread;
  const bool retiredAtReturn=rootDestroyed&&noticeDestroyed&&noticeOwnerReleased&&carrierEmpty&&route.delivered==1&&
   route.readyTeardownObserved&&SUCCEEDED(mainCloseResult)&&viewReleased&&controllerReleased&&compositionReleased&&
-  cleanupHandleReleased&&unexpectedTrayCalls==0;
+  cleanupHandleReleased&&unexpectedTrayCalls==0&&temporaryNoticeClearCalls==1&&temporaryNoticeClearOwner==root;
  // Keep synchronous retirement separate from consuming the quit in the UI loop.
  // Real WebView teardown can leave ordinary work pending on this private queue.
  MSG quit{};unsigned ordinaryMessages=0;DWORD queueWait=WAIT_OBJECT_0;bool sawQuit=false;
@@ -157,6 +157,7 @@ static void runReal(Carrier& carrier,ICoreWebView2Environment* env,Check&& check
   {"readyTeardownObserved",route.readyTeardownObserved},{"mainCloseHr",static_cast<long>(mainCloseResult)},
   {"viewReleased",viewReleased},{"controllerReleased",controllerReleased},{"compositionReleased",compositionReleased},
   {"cleanupHandleReleased",cleanupHandleReleased},{"unexpectedTrayCalls",unexpectedTrayCalls},
+  {"temporaryNoticeClearCalls",temporaryNoticeClearCalls},{"temporaryNoticeClearUsedRoot",temporaryNoticeClearOwner==root},
   {"retiredAtReturn",retiredAtReturn},{"quitObserved",sawQuit},{"quitCode",sawQuit?Json(quit.wParam):Json(nullptr)},
   {"otherMessagesConsumed",ordinaryMessages},{"queueObservationMs",GetTickCount64()-readStarted},{"queueLastWait",queueWait},
   {"latchedExitCode",g_exitCode.load(std::memory_order_relaxed)},{"closeViewsCalls",closeViewsCalls},{"recoveryStops",recoveryStops}};

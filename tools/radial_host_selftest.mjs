@@ -6,7 +6,7 @@ const fanReadbackNames=['fan-readback-sequence','fan-readback-coalesced','fan-re
 const inputReadNames=['held-input-preparation','held-input-global-read','held-input-saved-read','held-input-saved-read-same-wheel','settling-input-cas'];
 const settingsActionReadNames=['held-action-settings','held-tdp-final-settings','held-action-shared-settings'];
 const utilityAndPerfReadNames=['held-monitor-preflight','held-monitor-after-save','held-steam-preflight','held-steam-after-submit','held-performance-capability','held-performance-snapshot','held-tdp-capability'];
-const sleepArgs=process.argv.slice(3),allowedBoundaryNames=['pending-active','pending-summon','held-power','held-settings','summon-readback-first','summon-readback-held-power','held-checkpoint','held-create','missing-ready','duplicate-ready','held-fan-power',...fanReadbackNames,'held-action-power','action-readback-first','held-input-power','held-utility-power','settling-performance',...inputReadNames,...settingsActionReadNames,...utilityAndPerfReadNames];
+const sleepArgs=process.argv.slice(3),allowedBoundaryNames=['same-scope-readmission','pending-active','pending-summon','held-power','held-settings','summon-readback-first','summon-readback-held-power','held-checkpoint','held-create','missing-ready','duplicate-ready','held-fan-power',...fanReadbackNames,'held-action-power','action-readback-first','held-input-power','held-utility-power','settling-performance',...inputReadNames,...settingsActionReadNames,...utilityAndPerfReadNames];
 if(sleepArgs.some(arg=>arg!=='--exercise-development'&&arg!=='--sleep-lifecycle-only'&&!arg.startsWith('--sleep-boundary='))||sleepArgs.filter(arg=>arg==='--sleep-lifecycle-only').length>1||sleepArgs.filter(arg=>arg.startsWith('--sleep-boundary=')).length>1||sleepArgs.some(arg=>arg.startsWith('--sleep-boundary=')&&(!sleepArgs.includes('--sleep-lifecycle-only')||!allowedBoundaryNames.includes(arg.slice('--sleep-boundary='.length)))))throw Error('Unknown or unsupported exact radial sleep selection');
 let toolScope;try{toolScope=beginRadialHostTools(root,process.argv[2]);}catch(error){const report={pass:false,status:'BLOCKED',reason:'RADIAL_HOST_TOOL_AUTHORITY_UNAVAILABLE',error:error.message,checks:0,hardwareWrites:0,installedApplicationMutated:false};if(process.argv[2])fs.writeFileSync(process.argv[2],JSON.stringify(report,null,2));console.error(JSON.stringify(report));process.exit(7);}
 const {build}=require(toolScope.authority.compilerEntry);
@@ -14,6 +14,7 @@ const development=process.argv.includes('--exercise-development');
 const sleepOnly=process.argv.includes('--sleep-lifecycle-only'),sleepBoundary=process.argv.find(value=>value.startsWith('--sleep-boundary='))?.slice('--sleep-boundary='.length)||'';
 const state={handlers:new Map(),calls:[],revision:0,generation:1,power:1,suspendSerial:0,ready:true,hardwareWritesAllowed:true,notificationPending:false,known:true,publicationRevision:1,capable:true,ack:false,writes:[],results:[],created:[],closed:[],windows:[],model:null,delay:null};
 globalThis.__radialHostFixture=state;globalThis.window=new EventTarget();
+globalThis.document=Object.assign(new EventTarget(),{visibilityState:'hidden',createElement:()=>({})});
 // Keep original production host/actions. Only its interval clock is virtual;
 // the native transport remains the existing explicit memory terminal.
 const originalSetInterval=globalThis.setInterval,originalClearInterval=globalThis.clearInterval;
@@ -53,9 +54,9 @@ const modules={
  '@/bridge/performanceSchedule':`const s=globalThis.__radialHostFixture;export const getContinuousPerformanceSnapshot=async()=>{const value=s.snapshot(),held=s.performanceRead;if(held){s.performanceRead=null;held.entered=true;await held.promise;}return value};export const updateContinuousPerformanceControls=async(identity,patch,admit)=>{if(admit&&!admit())throw Error('fixture scheduler admission refused');s.writes.push({identity,patch});s.bank=s.patch(s.bank,patch,'ac');s.bankRevision++;const held=s.performanceAck;if(held){held.entered=true;await held.promise;}return {...s.snapshot(),tdpWriteReceipt:{requested:s.bank.tdp,accepted:s.ack?s.bank.tdp:null,ok:s.ack,proof:s.ack?'write-ack':'unconfirmed'}};};`,
  'radial-settings':`export const loadRadialSettings=async()=>{const s=globalThis.__radialHostFixture,held=s.settingsRead;if(held&&!(held.skip>0&&held.skip--)){if(!held.shared)s.settingsRead=null;held.entered=true;held.reads=(held.reads??0)+1;const value=await held.promise;if(value?.pages)return value;}return structuredClone(s.model);};`,
 };
-const compiled=await build({stdin:{contents:`export {getSharedPowerLifecycle,getSharedPowerLifecycleDiagnostics} from './src/bridge/powerLifecycleState';export {startRadialHost} from './src/radial/host';export {defaultRadialSettings} from './src/radial/model';export {isRadialTestingEnabled} from './src/radial/testingState';export {RADIAL_USER_AVAILABLE} from './src/radial/availability';export {setRadialTestingPreference,syncRadialTestingPreference} from './src/radial/testing';export {loadUiSettings,getUiSetting} from './src/bridge/uiSettings';export {defaultContinuousBank,patchContinuousBank} from './src/bridge/performanceControls';`,resolveDir:root,loader:'ts'},bundle:true,write:false,metafile:true,platform:'node',format:'cjs',alias:{'@':path.join(root,'src')},plugins:[radialHostInputPlugin(toolScope),{name:'radial-memory-contract',setup(b){b.onResolve({filter:/.*/},a=>{const owner=a.importer.replaceAll('\\','/').endsWith('/radial/host.ts');const key=a.importer.replaceAll('\\','/').endsWith('/bridge/powerLifecycleState.ts')&&a.path==='./ipc'?'@/bridge/ipc':a.importer.replaceAll('\\','/').endsWith('/bridge/uiSettings.ts')&&a.path==='./settingsRepository'?'radial-preference-repository':owner&&a.path==='./settings'?'radial-settings':owner&&a.path==='./fanHost'?'radial-fan-host':owner&&a.path==='./inputHost'?'radial-input-host':owner&&a.path==='./utilitiesHost'?'radial-utilities-host':a.path;if(key in modules)return{path:key,namespace:'fixture'};});b.onLoad({filter:/.*/,namespace:'fixture'},a=>({contents:modules[a.path],loader:'ts'}));}}]});
+const compiled=await build({stdin:{contents:`export {getSharedPowerLifecycle,getSharedPowerLifecycleDiagnostics,onSharedPowerLifecycle} from './src/bridge/powerLifecycleState';export {startForegroundPowerSourceRefresh} from './src/bridge/powerSource';export {startRadialHost} from './src/radial/host';export {defaultRadialSettings} from './src/radial/model';export {isRadialTestingEnabled} from './src/radial/testingState';export {RADIAL_USER_AVAILABLE} from './src/radial/availability';export {setRadialTestingPreference,syncRadialTestingPreference} from './src/radial/testing';export {loadUiSettings,getUiSetting} from './src/bridge/uiSettings';export {defaultContinuousBank,patchContinuousBank} from './src/bridge/performanceControls';`,resolveDir:root,loader:'ts'},bundle:true,write:false,metafile:true,platform:'node',format:'cjs',alias:{'@':path.join(root,'src')},plugins:[radialHostInputPlugin(toolScope),{name:'radial-memory-contract',setup(b){b.onResolve({filter:/.*/},a=>{const owner=a.importer.replaceAll('\\','/').endsWith('/radial/host.ts');const key=/\/bridge\/(powerLifecycleState|powerSource)\.ts$/.test(a.importer.replaceAll('\\','/'))&&a.path==='./ipc'?'@/bridge/ipc':a.importer.replaceAll('\\','/').endsWith('/bridge/uiSettings.ts')&&a.path==='./settingsRepository'?'radial-preference-repository':owner&&a.path==='./settings'?'radial-settings':owner&&a.path==='./fanHost'?'radial-fan-host':owner&&a.path==='./inputHost'?'radial-input-host':owner&&a.path==='./utilitiesHost'?'radial-utilities-host':a.path;if(key in modules)return{path:key,namespace:'fixture'};});b.onLoad({filter:/.*/,namespace:'fixture'},a=>({contents:modules[a.path],loader:'ts'}));}}]});
 completeRadialHostCompile(toolScope,compiled,Object.keys(modules));
-const module={exports:{}};new Function('require','module','exports',compiled.outputFiles[0].text)(require,module,module.exports);const {getSharedPowerLifecycle,getSharedPowerLifecycleDiagnostics,startRadialHost,defaultRadialSettings,RADIAL_USER_AVAILABLE,isRadialTestingEnabled,setRadialTestingPreference,syncRadialTestingPreference,loadUiSettings,getUiSetting,defaultContinuousBank,patchContinuousBank}=module.exports;
+const module={exports:{}};new Function('require','module','exports',compiled.outputFiles[0].text)(require,module,module.exports);const {getSharedPowerLifecycle,getSharedPowerLifecycleDiagnostics,onSharedPowerLifecycle,startRadialHost,defaultRadialSettings,RADIAL_USER_AVAILABLE,isRadialTestingEnabled,setRadialTestingPreference,syncRadialTestingPreference,loadUiSettings,getUiSetting,defaultContinuousBank,patchContinuousBank}=module.exports;
 
 for(const input of ['tools/radial_host_selftest.mjs','src/radial/availability.ts','src/radial/testingState.ts','src/radial/testing.ts','src/bridge/uiSettings.ts'])sourceHashes[input]=hash(path.join(root,input));
 await loadUiSettings();assert.equal(RADIAL_USER_AVAILABLE,true,'Actual release availability remains true');assert.equal(getUiSetting('radialTestingEnabled'),false,'Actual UI preference default remains closed');
@@ -150,10 +151,14 @@ async function exerciseSleepBoundaries(){
  let requestId=0;
  const sendIntent=(current,itemId,extra={})=>{const now=Date.now(),id='sleep-'+(++requestId);emit('radial.intent',{...current,intent:{requestId:id,itemId,revision:state.model.revision,issuedAt:now,expiresAt:now+4000,...extra}});return id;};
  for(const name of selected){
-  phase='sleep-'+name;let held=null,heldFrame,refuseFrame;
+  phase='sleep-'+name;let held=null,heldFrame,refuseFrame,stopEarlier;
   const invoke=state.invoke;
   try{
    if(name.startsWith('held-steam-'))state.utility.steam.mode='desktop';
+   let restore;
+   if(name==='same-scope-readmission')stopEarlier=onSharedPowerLifecycle(value=>{
+    if(restore&&value.hardwareWritesAllowed===false){const next=restore;restore=null;emit('power.lifecycleChanged',next);}
+   });
    ready();host=startRadialHost({push:async route=>state.windows.push(route)});await sleepFlush();
    if(name==='duplicate-ready'){
     state.invoke=(cmd,args,...rest)=>{
@@ -163,7 +168,24 @@ async function exerciseSleepBoundaries(){
    }
    let current=await summon();assert.equal(heartbeatTimers.size,1);
    const createdBefore=state.created.length,writesBefore=state.writes.length,windowsBefore=state.windows.length;
-   if(name==='pending-active'){
+   let delayedSummon;
+   if(name==='same-scope-readmission'){
+    const old=state.nativePower(),before=getSharedPowerLifecycle();
+    const issuedAt=Date.now()-50;
+    delayedSummon={source:'shortcut',powerGeneration:old.generation,powerSuspendSerial:old.suspendSerial,issuedAt,expiresAt:issuedAt+4000};
+    emit('power.lifecycleChanged',{...old,publicationRevision:old.publicationRevision+1});await sleepFlush();
+    assert.equal(isClosed(current),false,'publication metadata alone keeps the wheel open');
+    restore={...old,publicationRevision:old.publicationRevision+3};
+    emit('power.lifecycleChanged',{...old,publicationRevision:old.publicationRevision+2,hardwareWritesAllowed:false});await sleepFlush();
+    const after=getSharedPowerLifecycle();
+    assert.equal(after.admissionRevision,before.admissionRevision+1);
+    assert.deepEqual([after.generation,after.suspendSerial,after.observedNotificationSequence],[before.generation,before.suspendSerial,before.observedNotificationSequence]);
+    assert.equal(after.hardwareWritesAllowed,true);
+    assert.equal(isClosed(current),true,'same-scope retirement must close the old wheel');
+    assert.equal(heartbeatTimers.size,0);
+    sendIntent(current,'settings');await sleepFlush();assert.equal(state.windows.length,windowsBefore);
+    state.publicationRevision+=4;
+   }else if(name==='pending-active'){
     const old=state.nativePower();pending();await sleepFlush();
     assert.equal(isClosed(current),true,'pending shared power must retire the current radial session');
     assert.equal(heartbeatTimers.size,0,'pending shared fence must release the owned heartbeat');
@@ -428,6 +450,14 @@ async function exerciseSleepBoundaries(){
    }
    assert.equal(state.writes.length,writesBefore,'retired sleep work must not issue a performance write');
    current=await summon('settings');assert.equal(heartbeatTimers.size,1,'fresh explicit summon works after same-generation Ready');
+   if(delayedSummon){
+    assert(delayedSummon.expiresAt>Date.now(),'the queued request must still be within its original delivery budget');
+    const openCount=state.created.length;
+    emit('radial.summon-request',delayedSummon);await sleepFlush();
+    assert.equal(isClosed(current),false,'a queued pre-denial summon must not close the newer wheel in the same scope');
+    assert.equal(state.created.length,openCount,'an old summon must not replace the current wheel');
+    assert.equal(heartbeatTimers.size,1);
+   }
    const beforePage=state.windows.length;sendIntent(current,'settings');await until(()=>state.windows.length>=beforePage+2);
    assert.equal(heartbeatTimers.size,0);assert.equal(isClosed(current),true);
    sleepResults.push({name,passed:true,sameGeneration:state.power,newExplicitSummon:true,oldPerformanceWrites:state.writes.length-writesBefore});checks++;
@@ -435,7 +465,7 @@ async function exerciseSleepBoundaries(){
    state.invoke=invoke;refuseFrame?.(Error('fixture returned old frame'));
    state.input.readHold=state.input.casHold=null;
    state.utility.monitorRead=state.utility.steamRead=state.capabilityRead=state.performanceRead=null;
-   held?.resolve(state.nativePower());state.powerRead=state.settingsRead=state.delay=state.fan.powerRead=state.performanceAck=null;host.stop();await sleepFlush();
+   held?.resolve(state.nativePower());state.powerRead=state.settingsRead=state.delay=state.fan.powerRead=state.performanceAck=null;host.stop();stopEarlier?.();await sleepFlush();
    assert.equal(heartbeatTimers.size,0);assert.equal(powerRetryTimers.size,0);assert.equal(getSharedPowerLifecycleDiagnostics().subscriberCount,0);
   }
  }
@@ -501,7 +531,15 @@ try{
  result=await intent('utility-monitor',{utilityChoice:'stop',utilityRevision:utilityFrame('monitor.templates').sourceRevision});check(!result.outcome.ok&&state.utility.calls.length===utilityCount);
  result=await intent('utility-steam',{utilityChoice:'bigpicture',utilityRevision:utilityFrame('steam.controls').sourceRevision});check(result.outcome.ok&&result.outcome.applied&&state.utility.calls.includes('bigpicture:123'));
  result=await intent('utility-steam',{utilityChoice:'stop',utilityRevision:utilityFrame('steam.controls').sourceRevision});check(result.outcome.ok&&result.outcome.pending&&!result.outcome.applied&&state.utility.calls.includes('stop:123'));
- const old=owner;emit('power.sourceChanged',{});await until(()=>state.closed.some(c=>c.wheelId===old.wheelId));check(true);
+ const old=owner,power=state.nativePower();
+ const sourceEdge={known:true,ac:false,generation:power.generation,revision:2,suspendSerial:power.suspendSerial,observedNotificationSequence:power.observedNotificationSequence};
+ const stopSource=module.exports.startForegroundPowerSourceRefresh(()=>assert.fail('hidden fixture must not perform a foreground AC/DC read'));
+ try{
+  emit('power.sourceChanged',{...sourceEdge,observedNotificationSequence:sourceEdge.observedNotificationSequence-1});
+  await sleepFlush();assert(!state.closed.some(c=>c.wheelId===old.wheelId),'old AC/DC receipt must not close the current wheel');
+  emit('power.sourceChanged',sourceEdge);await until(()=>state.closed.some(c=>c.wheelId===old.wheelId));
+  emit('power.sourceChanged',sourceEdge);await sleepFlush();check(state.closed.filter(c=>c.wheelId===old.wheelId).length===1);
+ }finally{stopSource();}
  let release;state.delay={promise:new Promise(r=>release=r)};const before=state.created.length;emit('radial.summon-request',{source:'shortcut'});await until(()=>state.created.length>before);const late=state.created.at(-1).receipt;host.stop();release();await until(()=>state.closed.some(c=>c.wheelId===late.id&&c.nonce===late.nonce));check(true);
  check([...state.handlers.values()].every(v=>v.size===0));
  await exerciseSleepBoundaries();

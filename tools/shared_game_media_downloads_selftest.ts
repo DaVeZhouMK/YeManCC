@@ -1,6 +1,6 @@
 import {strict as assert} from 'node:assert';
 import {MediaDownloads,downloadDescription,downloadInterruptionReason,type MediaDownloadState} from '../src/bridge/gameMediaDownloads';
-import {getSharedPowerLifecycleDiagnostics} from '../src/bridge/powerLifecycleState';
+import {getSharedPowerLifecycleDiagnostics,onSharedPowerLifecycle} from '../src/bridge/powerLifecycleState';
 if(process.argv.includes('--public-power-case')) {await publicMediaPowerCases();} else {
 const events=new EventTarget();Object.assign(globalThis,{window:events});
 let checks=0;const check=(value:unknown,message:string)=>{checks++;assert.ok(value,message);};const tick=()=>new Promise(resolve=>setImmediate(resolve));
@@ -43,7 +43,12 @@ check(downloadDescription({enabled:true,pauseReason:'game-running',reason:'media
 {
  let allowed=true,id=0;const timers=new Map<number,()=>void>(),submitted:any[]=[],returns:((v:any)=>void)[]=[];
  const owner=new MediaDownloads({workAllowed:()=>allowed,ready:()=>true,enabled:()=>true,listen:()=>()=>{},schedule:((fn:any)=>{timers.set(++id,fn);return id;}) as any,cancel:((token:number)=>timers.delete(token)) as any,invoke:((command:string,args:any)=>{submitted.push({command,args});return new Promise(resolve=>returns.push(resolve));}) as any});
- const dispose=owner.start();returns.shift()!({statusRevision:1,enabled:true,resourcePauseReason:'startup-protection',startupProtectionUntil:Date.now()+30000});await tick();check(timers.size===1,'startup has one actual deferred check');
+ const startup={statusRevision:1,enabled:true,resourcePauseReason:'startup-protection',startupProtectionUntil:Date.now()+30000};
+ const dispose=owner.start();returns.shift()!(startup);await tick();
+ check(timers.size===0,'startup recovery must wait for public Ready');
+ events.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:1,suspendSerial:0}}));
+ check(submitted.at(-1)?.command==='gameMedia.downloads','public Ready rereads startup protection');
+ returns.shift()!(startup);await tick();check(timers.size===1,'startup has one actual deferred check');
  allowed=false;owner.policy('wallpaper-on-battery');check(timers.size===0,'DC policy cancels existing startup timer');returns.shift()!({statusRevision:2,enabled:true,pauseReason:'wallpaper-on-battery',phase:'paused'});await tick();
  const before=submitted.length;await owner.refresh();await owner.recheck();check(submitted.length===before,'DC cannot issue read or self-heal IPC');await assert.rejects(()=>owner.requestNow(),/wallpaper-power/);checks++;check(submitted.length===before,'manual start cannot bypass DC');
  check(downloadDescription(owner.state).includes('离电关闭'),'native pause reason visible');
@@ -74,13 +79,13 @@ console.log(JSON.stringify({ok:true,checks,scope:'production download coordinato
 }
 
 async function publicMediaPowerCases():Promise<void>{
- const args=process.argv.slice(2),names=['sequence-held-read','denial-ready','generation-change','metadata-only','startup-sequence','held-recheck','late-failure','stop','coalesced-ready'];
+ const args=process.argv.slice(2),names=['sequence-held-read','denial-ready','generation-change','metadata-only','startup-sequence','held-recheck','late-failure','stop','coalesced-ready','same-scope-readmission','recheck-observer-suspend'];
  assert.equal(args.length,4);assert.equal(args[0],'--public-power-case');assert.equal(args[2],'--out');
  const selected=args[1];assert(selected==='all'||names.includes(selected),'Unknown public media power case');
  const {writeFileSync}=await import('node:fs');const {join,isAbsolute}=await import('node:path');assert(isAbsolute(args[3]));
  const results:any[]=[];const flush=async()=>{for(let i=0;i<100;i++)await Promise.resolve();};
  for(const name of selected==='all'?names:[selected]){
-  const events=new EventTarget(),timers=new Map<number,{fn:()=>void,at:number}>(),calls:any[]=[],holds:any[]=[];let serial=0,now=0,hold=name!=='startup-sequence';
+  const events=new EventTarget(),timers=new Map<number,{fn:()=>void,at:number}>(),calls:any[]=[],holds:any[]=[];let serial=0,now=0,hold=name!=='startup-sequence'&&name!=='recheck-observer-suspend';
   class Detail extends Event {detail:any;constructor(type:string,detail:any){super(type);this.detail=detail;}}
   const original={window:(globalThis as any).window,document:(globalThis as any).document,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout};
   const state:any={known:true,phase:'ready',generation:100,hardwareWritesAllowed:true,inputReady:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:1,suspendSerial:7};
@@ -90,22 +95,39 @@ async function publicMediaPowerCases():Promise<void>{
    calls.push({command,args:{...args}});
    const status=command==='gameMedia.downloads',recheck=command==='gameMedia.background'&&args.recheck===true;
    if(status)downloads++;if(recheck)rechecks++;
+   if(recheck&&name==='recheck-observer-suspend')return {statusRevision:30,enabled:false,phase:'paused',completed:2,remaining:1};
    if((status&&downloads===1&&name!=='held-recheck'||recheck&&name==='held-recheck')&&hold){return new Promise((resolve,reject)=>holds.push({resolve,reject}));}
    return {statusRevision:20,enabled:true,phase:'paused',completed:2,remaining:1,...(name==='startup-sequence'?{resourcePauseReason:'startup-protection',startupProtectionUntil:startupDeadline}:{})};
   };
   const owner=new MediaDownloads({workAllowed:()=>true,ready:()=>true,enabled:()=>true,threshold:()=>15,listen:()=>()=>{},invoke:invoke as any,schedule:((fn:any,ms:any)=>globalThis.setTimeout(fn,ms)) as any,cancel:((id:any)=>globalThis.clearTimeout(id)) as any});
-  let stop:(()=>void)|undefined,error:any;
+  let stop:(()=>void)|undefined,offEarlier:(()=>void)|undefined,error:any;
   const publish=async(patch:any)=>{Object.assign(state,patch);events.dispatchEvent(new Detail('ipc:power.lifecycleChanged',{...state}));await flush();};
   try{
+   if(name==='same-scope-readmission')offEarlier=onSharedPowerLifecycle(snapshot=>{
+    if(snapshot.notificationPending)void publish({notificationPending:false,publicationRevision:3});
+   });
    stop=owner.start();await flush();assert.equal(downloads,1,'one initial public-admitted status read');
    if(name==='held-recheck'){await owner.refresh();void owner.recheck();await flush();assert.equal(rechecks,1);}
    const startupDue=name==='startup-sequence'?[...timers.values()][0]?.at:null;const before=downloads,writes=calls.filter(x=>x.command==='gameMedia.background'&&!x.args.recheck).length;assert.equal(writes,1,'initial already-confirmed configuration replayed at first Ready');
+   if(name==='recheck-observer-suspend'){
+    const countWrites=()=>calls.filter(x=>x.command==='gameMedia.background'&&!x.args.recheck).length;
+    const off=owner.subscribe(()=>{if(owner.state.statusRevision===30)void publish({phase:'suspended',suspendSerial:8,hardwareWritesAllowed:false,notificationPending:true,publicationRevision:2,observedNotificationSequence:2});});
+    try{await owner.recheck();assert.equal(owner.state.statusRevision,30);assert.equal(countWrites(),writes,'synchronous Suspend invalidates the recheck before it can write policy');}finally{off();}
+    await publish({phase:'ready',hardwareWritesAllowed:true,notificationPending:false,publicationRevision:3});
+    await owner.recheck();await flush();assert.equal(countWrites(),writes+1,'a fresh recheck can repair the same mismatch after Ready');
+    results.push({name,passed:true,downloads,rechecks,backgroundWrites:countWrites()});continue;
+   }
    if(name==='stop') {stop();stop=undefined;await publish({publicationRevision:2,observedNotificationSequence:2});assert.equal(downloads,before);}
    else if(name==='metadata-only'){await publish({publicationRevision:2});assert.equal(downloads,before,'publication-only update must not duplicate healthy/held work');}
    else if(name==='generation-change'){hold=false;await publish({generation:101,publicationRevision:2,observedNotificationSequence:2});assert.equal(downloads,before+1,'new generation must not join retired read');}
    else if(name==='denial-ready'){
     await publish({notificationPending:true,hardwareWritesAllowed:false,publicationRevision:2,observedNotificationSequence:2});assert.equal(downloads,before,'denied public state must not issue status read');
     hold=false;await publish({notificationPending:false,hardwareWritesAllowed:true,publicationRevision:3});assert.equal(downloads,before+1,'same-generation Ready must continue with a fresh read');
+   }else if(name==='same-scope-readmission'){
+    hold=false;await publish({notificationPending:true,publicationRevision:2});
+    assert.equal(downloads,before+1,'same-scope readmission must replace the held status read');
+    await publish({publicationRevision:4});
+    assert.equal(downloads,before+1,'ordinary publication must not repeat the status read');
    }else if(name==='coalesced-ready'){
     hold=false;await publish({publicationRevision:2,suspendSerial:8});
     assert.equal(downloads,before+1,'same-generation Ready with a new suspend serial must replace the held status read');
@@ -125,7 +147,7 @@ async function publicMediaPowerCases():Promise<void>{
    results.push({name,passed:true,downloads,rechecks,backgroundWrites:writes});
   }catch(e){error=e;results.push({name,passed:false,error:String(e),downloads,rechecks});}
   finally{
-   for(const held of holds.splice(0))held.resolve({statusRevision:1});await flush();stop?.();await flush();
+   for(const held of holds.splice(0))held.resolve({statusRevision:1});await flush();stop?.();offEarlier?.();await flush();
    assert.equal(getSharedPowerLifecycleDiagnostics().subscriberCount,0,'shared subscriber returned');assert.equal(timers.size,0,'all public and consumer timers returned');
    Object.assign(globalThis,{window:original.window,document:original.document,setTimeout:original.setTimeout,clearTimeout:original.clearTimeout});delete(globalThis as any).__mediaPowerRead;
   }
@@ -136,10 +158,152 @@ async function publicMediaPowerCases():Promise<void>{
 }
 
 async function publicMediaIpcCase(name:any,f:any){
- const check=(value:any,why:string)=>assert.ok(value,why);await f.start();
+ const check=(value:any,why:string)=>assert.ok(value,why);
+ if(name==='policy-failure-observer-suspend')f.queueStatus({});
+ await f.start();
  const writes=()=>f.messages.filter((x:any)=>x.cmd==='gameMedia.background'&&Object.hasOwn(x.args,'enabled'));
  const manual=()=>f.messages.filter((x:any)=>x.cmd==='gameMedia.background'&&x.args.manual===true);
- if(name==='policy-lost-return'||name==='policy-remote-failure'){
+ if(name==='settings-during-suspend'){
+  const settings=async (enabled:boolean)=>{f.enabled=enabled;f.bus.dispatchEvent(new Event('ui-settings:changed'));await f.flush();};
+  check(writes().length===1&&f.native.enabled===true,'initial policy has settled');
+  await f.publish({phase:'suspended',hardwareWritesAllowed:false,notificationPending:true,publicationRevision:2,suspendSerial:1,observedNotificationSequence:2});
+  await settings(false);await settings(true);await settings(false);
+  check(writes().length===1,'settings edits must not write background policy during public suspend');
+  await f.publish({phase:'ready',hardwareWritesAllowed:true,notificationPending:false,publicationRevision:3,suspendSerial:0,observedNotificationSequence:1});
+  check(writes().length===1,'a delayed Ready from before suspend must not consume the edit');
+  await f.publish({phase:'ready',hardwareWritesAllowed:true,notificationPending:false,publicationRevision:4,suspendSerial:1,observedNotificationSequence:2});
+  check(writes().length===2&&writes()[1].args.enabled===false&&f.native.enabled===false,'current Ready sends just the latest saved policy');
+  await f.publish({publicationRevision:5,observedNotificationSequence:3});
+  check(writes().length===2&&manual().length===0,'later notifications do not replay the edit');
+ }else if(name==='read-abort-reentrant-ready'){
+  const reads=()=>f.messages.filter((x:any)=>x.cmd==='gameMedia.downloads');
+  check(writes().length===1&&f.service.state.enabled===true,'initial policy has settled');
+  f.dropStatus(2);
+  f.onReadAbort(()=>{
+   f.enabled=false;f.bus.dispatchEvent(new Event('ui-settings:changed'));
+   void f.publish({phase:'ready',hardwareWritesAllowed:true,notificationPending:false,publicationRevision:3,suspendSerial:1,observedNotificationSequence:2});
+  });
+  void f.service.refresh();const obsolete=reads().at(-1);
+  await f.publish({phase:'suspended',hardwareWritesAllowed:false,notificationPending:true,publicationRevision:2,suspendSerial:1,observedNotificationSequence:2});
+  check(writes().length===2&&writes()[1].args.enabled===false,'nested Ready sends the latest saved policy once');
+  check(f.service.state.enabled===false,'outer Suspend must not retire the nested Ready policy acknowledgement');
+  f.reply(obsolete,{result:{...f.native,enabled:true,statusRevision:f.native.statusRevision+1}});
+  f.reply(reads().at(-1),{result:{...f.native}});await f.flush();await f.advance(60000);
+  check(f.service.state.enabled===false&&writes().length===2&&manual().length===0,'late status must not revive old work or cause a replay');
+ }else if(name==='pending-ingress-replaces-lost-power-read'){
+  const reads=(cmd:string)=>f.messages.filter((x:any)=>x.cmd===cmd);
+  const initialPower=reads('power.lifecycle').length,initialStatus=reads('gameMedia.downloads').length;
+  const initialCommands=reads('gameMedia.background').length;
+  await f.publish({publicationRevision:2,suspendSerial:1,observedNotificationSequence:2});
+  const beforeIngress=reads('gameMedia.downloads').length;
+  check(beforeIngress===initialStatus+1,'establish an admitted range with an explicit suspend serial');
+  f.dropPowerRead();await f.requestPowerRead();
+  const old=reads('power.lifecycle').at(-1);
+  check(reads('power.lifecycle').length===initialPower+1,'old public read is posted and its reply is absent');
+  f.dropPowerRead();
+  await f.publish({publicationRevision:3,observedNotificationSequence:3,notificationPending:true,hardwareWritesAllowed:false});
+  check(reads('power.lifecycle').length===initialPower+2,'new pending ingress must post a replacement before the old timeout');
+  check(reads('gameMedia.downloads').length===beforeIngress,'pending ingress cannot reopen the consumer');
+  const current=reads('power.lifecycle').at(-1);
+  const ready={known:true,phase:'ready',generation:100,suspendSerial:1,publicationRevision:4,
+   observedNotificationSequence:3,notificationPending:false,hardwareWritesAllowed:true,inputReady:true};
+  f.native.statusRevision++;f.native.completed=8;
+  f.setPower(ready);f.reply(current,{result:ready});await f.flush();
+  check(reads('gameMedia.downloads').length===beforeIngress+1&&f.service.state.completed===8,'replacement read alone resumes current download observation');
+  f.reply(old,{result:{...ready,publicationRevision:99,observedNotificationSequence:2}});await f.flush();
+  check(reads('gameMedia.downloads').length===beforeIngress+1&&reads('gameMedia.background').length===initialCommands,
+   'old reply cannot replay observation or background commands');
+ }else if(name==='wake-status-read-lost'){
+  const reads=()=>f.messages.filter((x:any)=>x.cmd==='gameMedia.downloads');
+  const commands=()=>f.messages.filter((x:any)=>x.cmd==='gameMedia.background').length;
+  const originalReads=reads().length,originalCommands=commands();
+  f.native.statusRevision++;f.native.completed=2;f.dropStatus(1);
+  await f.publish({publicationRevision:2,suspendSerial:1,observedNotificationSequence:2});
+  check(reads().length===originalReads+1,'merged Ready must read the current download state');
+  const lost=reads().at(-1);
+  await f.advance(4999);check(reads().length===originalReads+1,'do not replace a live read before its timeout');
+  await f.advance(5000);
+  check(reads().length===originalReads+2&&f.service.state.completed===2,'lost first wake read must recover without a progress push or another Ready');
+  f.reply(lost,{result:{...f.native,statusRevision:99,completed:99}});await f.flush();
+  check(f.service.state.completed===2,'late reply to timed-out read overwrote current progress');
+  f.dropStatus(2);await f.publish({publicationRevision:3,suspendSerial:2,observedNotificationSequence:3});
+  await f.advance(10000);check(reads().length===originalReads+4,'a new suspend serial has one independent read retry');
+  await f.publish({publicationRevision:4,observedNotificationSequence:3});
+  await f.advance(30000);check(reads().length===originalReads+4,'second failure or a duplicate wake must not create polling');
+  f.native.statusRevision++;f.native.completed=3;
+  await f.publish({publicationRevision:5,observedNotificationSequence:4});
+  check(reads().length===originalReads+5&&f.service.state.completed===3,'new admitted notice must recover the exhausted status read');
+  await f.publish({publicationRevision:6,observedNotificationSequence:5});
+  check(reads().length===originalReads+5,'a repaired status must not leave future read demand');
+  f.dropStatus(1);await f.publish({publicationRevision:7,suspendSerial:3,observedNotificationSequence:6});
+  const superseded=reads().at(-1);
+  await f.publish({phase:'suspended',notificationPending:true,hardwareWritesAllowed:false,publicationRevision:8,suspendSerial:4,observedNotificationSequence:7});
+  await f.advance(35000);check(reads().length===originalReads+6,'new suspend must cancel the pending read and its retry');
+  f.native.statusRevision++;f.native.completed=4;
+  await f.publish({phase:'ready',notificationPending:false,hardwareWritesAllowed:true,publicationRevision:9});
+  f.reply(superseded,{result:{...f.native,statusRevision:100,completed:100}});await f.flush();
+  check(reads().length===originalReads+7&&f.service.state.completed===4,'new Ready must recover independently and reject the old reply');
+  f.dropStatus(2);await f.publish({publicationRevision:10,suspendSerial:5,observedNotificationSequence:8});
+  await f.advance(40000);
+  check(reads().length===originalReads+9,'the original wake retry is now in flight');
+  f.native.statusRevision++;f.native.completed=5;
+  await f.publish({publicationRevision:11,observedNotificationSequence:9});
+  await f.publish({publicationRevision:12,observedNotificationSequence:10});
+  await f.advance(44999);
+  check(reads().length===originalReads+9,'new notices must not interrupt a live read');
+  await f.advance(45000);
+  check(reads().length===originalReads+10&&f.service.state.completed===5,'notices received during a lost read must coalesce into one follow-up');
+  await f.publish({publicationRevision:13,observedNotificationSequence:10});
+  await f.advance(70000);
+  check(reads().length===originalReads+10,'the follow-up must consume the notice without polling');
+  f.dropStatus(1);await f.publish({publicationRevision:14,suspendSerial:6,observedNotificationSequence:11});
+  const successful=reads().at(-1);
+  await f.publish({publicationRevision:15,observedNotificationSequence:12});
+  f.native.statusRevision++;f.native.completed=6;
+  f.reply(successful,{result:{...f.native}});await f.flush();
+  check(reads().length===originalReads+11&&f.service.state.completed===6,'a healthy in-flight reply satisfies the notice without another read');
+  f.dropStatus(1);await f.publish({publicationRevision:16,suspendSerial:7,observedNotificationSequence:13});
+  await f.publish({publicationRevision:17,observedNotificationSequence:14});
+  await f.publish({phase:'suspended',notificationPending:true,hardwareWritesAllowed:false,publicationRevision:18,suspendSerial:8,observedNotificationSequence:15});
+  await f.advance(80000);
+  check(reads().length===originalReads+12,'new suspend discards the queued follow-up with the old read');
+  check(commands()===originalCommands,'status recovery must not recheck the queue or replay configuration or manual work');
+ }else if(name==='wake-status-duplicate-push'){
+  const reads=()=>f.messages.filter((x:any)=>x.cmd==='gameMedia.downloads').length;
+  const initial=reads(),originalWrites=writes().length;
+  const preSleep={...f.native};
+  f.dropStatus(2);
+  await f.publish({publicationRevision:2,suspendSerial:1,observedNotificationSequence:2});
+  await f.advance(10000);
+  check(reads()===initial+2,'original wake read and its bounded retry must have expired');
+  f.pushDownloadStatus(preSleep);await f.flush();
+  f.native.statusRevision++;f.native.completed=3;
+  await f.publish({publicationRevision:3,observedNotificationSequence:3});
+  check(reads()===initial+3&&f.service.state.completed===3,'duplicate pre-sleep push must not satisfy the wake read debt');
+  await f.publish({publicationRevision:4,suspendSerial:2,observedNotificationSequence:4});
+  check(reads()===initial+4,'current scope must read even if Native progress has not changed');
+  await f.publish({publicationRevision:5,observedNotificationSequence:5});
+  await f.advance(40000);
+  check(reads()===initial+4&&writes().length===originalWrites&&manual().length===0,'a current equal-revision read settles recovery without replay or polling');
+ }else if(name==='wake-status-checkpoint-unreadable'){
+  const reads=()=>f.messages.filter((x:any)=>x.cmd==='gameMedia.downloads').length;
+  const commands=()=>f.messages.filter((x:any)=>x.cmd==='gameMedia.background').length;
+  const originalReads=reads(),originalCommands=commands();
+  const unavailable={enabled:false,phase:'deferred',reason:'queue-unreadable',checkpointReadable:false,workerPid:0};
+  f.native.statusRevision++;f.native.completed=2;f.queueStatus(unavailable);
+  await f.publish({publicationRevision:2,suspendSerial:1,observedNotificationSequence:2});
+  check(reads()===originalReads+2&&f.service.state.completed===2,'a transiently unreadable checkpoint must recover within the existing one-read wake retry');
+  f.queueStatus(unavailable,unavailable);
+  await f.publish({publicationRevision:3,suspendSerial:2,observedNotificationSequence:3});
+  check(reads()===originalReads+4&&f.service.state.reason==='queue-unreadable','a second unreadable result must remain visible without further reads');
+  await f.publish({publicationRevision:4,observedNotificationSequence:4});await f.advance(30000);
+  check(reads()===originalReads+4,'a duplicate wake or expired retry must not poll the checkpoint');
+  const upgrade={...unavailable,reason:'media-download-checkpoint-upgrade-required'};
+  f.queueStatus(upgrade);
+  await f.publish({publicationRevision:5,suspendSerial:3,observedNotificationSequence:5});
+  check(reads()===originalReads+5&&f.service.state.reason===upgrade.reason,'a checkpoint format requiring upgrade is not a transient read failure');
+  check(commands()===originalCommands,'checkpoint read recovery must not submit configuration, recheck or download commands');
+ }else if(name==='policy-lost-return'||name==='policy-remote-failure'){
   check(writes().length===1,'one original in-flight configuration');await f.publish({publicationRevision:2,observedNotificationSequence:2});
   check(writes().length===1,'a current snapshot must not replay an unknown transaction immediately');
   if(name==='policy-lost-return'){await f.advance(4999);check(writes().length===1,'original5s response clock was shortened');await f.advance(5000);}
@@ -151,6 +315,19 @@ async function publicMediaIpcCase(name:any,f:any){
   f.reply(f.heldPolicy,{error:'current original failure'});await f.flush();await f.advance(100);await f.publish({publicationRevision:2,observedNotificationSequence:2});
   await f.advance(600);await f.publish({publicationRevision:3,observedNotificationSequence:3});
   await f.advance(999);check(writes().length===1,'notification shortened original retry');await f.advance(1000);check(writes().length===2,'notification reset original retry deadline');
+ }else if(name==='policy-failure-observer-suspend'){
+  let suspended=false;
+  const off=f.service.subscribe(()=>{
+   if(suspended||f.service.state.reason!=='host-unavailable')return;
+   suspended=true;
+   void f.publish({phase:'suspended',notificationPending:true,hardwareWritesAllowed:false,publicationRevision:2,observedNotificationSequence:2,suspendSerial:1});
+  });
+  f.reply(f.heldPolicy,{error:'current original failure'});await f.flush();off();
+  check(suspended,'failure observer did not publish the public suspend');
+  check(!f.hasConsumerTimerAt(1000),'retired command rearmed its retry after public suspend');
+  await f.advance(1000);check(writes().length===1,'old retry submitted a policy during suspend');
+  await f.publish({phase:'ready',notificationPending:false,hardwareWritesAllowed:true,publicationRevision:3,observedNotificationSequence:2,suspendSerial:1});
+  check(writes().length===2&&f.service.state.enabled===true,'current Ready could not recover the saved policy once');
  }else if(name==='policy-retry-revoked-by-sleep'){
   f.reply(f.heldPolicy,{error:'current original failure'});await f.flush();await f.advance(100);
   await f.publish({phase:'suspended',notificationPending:true,hardwareWritesAllowed:false,publicationRevision:2,observedNotificationSequence:2,suspendSerial:1});
@@ -162,6 +339,32 @@ async function publicMediaIpcCase(name:any,f:any){
  }else if(name==='policy-read-confirms-same-intent'){
   f.native.enabled=true;f.native.statusRevision++;await f.publish({publicationRevision:2,observedNotificationSequence:2});await f.advance(5000);
   f.bus.dispatchEvent(new Event('ui-settings:changed'));await f.flush();check(writes().length===1,'fresh exact matching Native state was not consumed as the same original policy confirmation');
+ }else if(name==='policy-read-crosses-notice'){
+  const reads=()=>f.messages.filter((x:any)=>x.cmd==='gameMedia.downloads');
+  const originalReads=reads().length;
+  f.native.enabled=true;f.native.statusRevision++;f.dropStatus(1);
+  await f.publish({publicationRevision:2,observedNotificationSequence:2});
+  const retained=reads().at(-1);
+  check(reads().length===originalReads+1&&writes().length===1,'revoked configuration reply must trigger one status read');
+  await f.publish({publicationRevision:3,observedNotificationSequence:3});
+  check(reads().length===originalReads+1,'notification-only advance must retain the current status read');
+  f.reply(retained,{result:{...f.native}});await f.flush();
+  await f.advance(5000);
+  check(f.service.state.enabled===true&&writes().length===1&&manual().length===0,'admitted matching read must confirm without replaying work');
+  check(reads().length===originalReads+1,'confirmed configuration must not leave a retry behind');
+ }else if(name==='policy-read-timeout-new-notice'){
+  const reads=()=>f.messages.filter((x:any)=>x.cmd==='gameMedia.downloads').length;
+  const originalReads=reads();
+  f.native.enabled=true;f.native.statusRevision++;f.dropStatus(1);
+  await f.publish({publicationRevision:2,observedNotificationSequence:2});
+  check(reads()===originalReads+1&&writes().length===1,'retired configuration must start one read without writing');
+  await f.advance(5000);
+  await f.publish({publicationRevision:3,observedNotificationSequence:2});
+  check(reads()===originalReads+1,'publication-only update must leave the read retry deadline alone');
+  await f.publish({publicationRevision:4,observedNotificationSequence:3});
+  check(reads()===originalReads+2&&f.service.state.enabled===true,'new admitted notice must repair the timed-out read without waiting for the timer');
+  await f.advance(60000);
+  check(reads()===originalReads+2&&writes().length===1&&manual().length===0,'matching read must cancel fallback without replaying the configuration or manual work');
  }else if(name==='policy-latest-setting'){
   f.enabled=false;f.bus.dispatchEvent(new Event('ui-settings:changed'));await f.flush();await f.publish({publicationRevision:2,observedNotificationSequence:2});
   check(writes().length===1,'latest OFF bypassed the original unknown-completion wait');await f.advance(5000);

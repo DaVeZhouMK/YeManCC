@@ -165,11 +165,54 @@ class Policy {
         return true;
     }
     bool time() const {return (!p_.canceled||!p_.canceled())&&p_.monotonicMs()<deadline_;}
-    bool save(Json next) {
+    bool persist(const Json& next) {
         if(!time()){error_="operation-canceled-or-deadline";storageFault_=true;return false;}
         std::string e;
         if(!p_.persist(next,e)){error_="journal-persist: "+e;storageFault_=true;return false;}
+        return true;
+    }
+    bool save(Json next) {
+        if(!persist(next))return false;
         j_=std::move(next);return true;
+    }
+    // This journal is private to one synchronous operation. Keep only the
+    // replaced fields alive until the write-ahead snapshot commits.
+    class JournalFieldEdit {
+        Json& field_;
+        Json previous_;
+        bool committed_=false;
+    public:
+        JournalFieldEdit(Json& field,Json replacement) noexcept
+            :field_(field),previous_(std::move(replacement)){field_.swap(previous_);}
+        JournalFieldEdit(const JournalFieldEdit&)=delete;
+        JournalFieldEdit& operator=(const JournalFieldEdit&)=delete;
+        ~JournalFieldEdit(){if(!committed_)field_.swap(previous_);}
+        void commit() noexcept {committed_=true;}
+    };
+    bool saveScanProgress(Json errors,Json protectedDevices,Json protectedSoftware) {
+        JournalFieldEdit errorEdit(j_["scanErrors"],std::move(errors));
+        JournalFieldEdit deviceEdit(j_["protectedDevices"],std::move(protectedDevices));
+        JournalFieldEdit softwareEdit(j_["protectedSoftware"],std::move(protectedSoftware));
+        if(!persist(j_))return false;
+        errorEdit.commit();deviceEdit.commit();softwareEdit.commit();
+        return true;
+    }
+    bool beginScanProgress() {
+        JournalFieldEdit epoch(j_["lastScanEpoch"],p_.epoch());
+        JournalFieldEdit inProgress(j_["scanInProgress"],true);
+        if(!saveScanProgress(Json::array(),Json::array(),Json::array()))return false;
+        epoch.commit();inProgress.commit();
+        return true;
+    }
+    bool finishScan() {
+        // The journal is private to this synchronous operation. Preserve the
+        // previous marker unless the replacement has been committed.
+        auto& marker=j_["scanInProgress"].get_ref<Json::boolean_t&>();
+        const auto previous=marker;
+        marker=false;
+        try {if(persist(j_))return true;}
+        catch(...) {marker=previous;throw;}
+        marker=previous;return false;
     }
     bool entry(std::size_t i,Json record) {
         // Re-scan unchanged items without another whole-journal disk flush.
@@ -228,7 +271,7 @@ class Policy {
         }
         return true;
     }
-    Json result() const {auto s=status();return {{"ok",s["failed"].get<std::size_t>()==0&&s["restorePending"].get<std::size_t>()==0},{"status",s}};}
+    Json result() const {auto s=status();return {{"ok",s["failed"].get<std::size_t>()==0&&s["restorePending"].get<std::size_t>()==0},{"status",std::move(s)}};}
 public:
     explicit Policy(Ports p):p_(std::move(p)) {
         try {
@@ -276,15 +319,17 @@ public:
         else if(!s["failed"].empty())s["phase"]="partial";
         else if(j_.value("enabled",false))s["phase"]="applied";
         if(s["lastError"].get<std::string>().empty()&&!s["failed"].empty())s["lastError"]=s["failed"].back().value("error",std::string{});
-        s["items"]={{"devices",s["devices"]},{"software",s["software"]},{"timers",s["timers"]}};
+        Json items=Json::object();
         for(const auto* kind:{"devices","software","timers"}) {
             std::size_t applied=0;
             for(const auto& r:s[kind])if(r.value("stage",std::string{})=="applied"||r.value("stage",std::string{})=="preexisting")++applied;
+            items[kind]=std::move(s[kind]);
             s[kind]=applied;
         }
-        s["failures"]=s["failed"];s["failed"]=s["failures"].size();
-        s["restorePendingItems"]=s["restorePending"];s["restorePending"]=s["restorePendingItems"].size();
-        s["protectedDeviceDetails"]=s["protectedDevices"];s["protectedDevices"]=s["protectedDeviceDetails"].size();
+        s["items"]=std::move(items);
+        s["failures"]=std::move(s["failed"]);s["failed"]=s["failures"].size();
+        s["restorePendingItems"]=std::move(s["restorePending"]);s["restorePending"]=s["restorePendingItems"].size();
+        s["protectedDeviceDetails"]=std::move(s["protectedDevices"]);s["protectedDevices"]=s["protectedDeviceDetails"].size();
         return s;
     }
     Json scan(std::uint64_t budgetMs=180000) {
@@ -300,21 +345,19 @@ public:
             next["entries"]=Json::array();next["enabled"]=true;next["scanInProgress"]=true;
             if(!save(std::move(next)))return result();
         }
-        auto next=j_;next["lastScanEpoch"]=p_.epoch();next["scanInProgress"]=true;next["scanErrors"]=Json::array();next["protectedDevices"]=Json::array();next["protectedSoftware"]=Json::array();
-        if(!save(std::move(next)))return result();
+        if(!beginScanProgress())return result();
         Json items=Json::array(),protectedItems=Json::array(),errors=Json::array();std::string e;
         const bool complete=p_.collect(items,protectedItems,errors,e);
         if(!time()){error_="scan-canceled-or-deadline";return result();}
-        next=j_;next["protectedDevices"]=Json::array();next["protectedSoftware"]=Json::array();next["scanErrors"]=std::move(errors);
-        for(const auto& protectedItem:protectedItems)next[protectedItem.value("kind",std::string{})=="software"?"protectedSoftware":"protectedDevices"].push_back(protectedItem);
-        Json filtered=Json::array();
-        for(const auto& item:items) {
-            if(protectedFanProcess(item))next["protectedSoftware"].push_back({{"kind","software"},{"name",item.value("name",std::string{})},{"reason","ymcc-fanhost-owner"}});
-            else filtered.push_back(item);
+        Json protectedDevices=Json::array(),protectedSoftware=Json::array(),filtered=Json::array();
+        for(const auto& protectedItem:protectedItems)(protectedItem.value("kind",std::string{})=="software"?protectedSoftware:protectedDevices).push_back(protectedItem);
+        for(auto& item:items) {
+            if(protectedFanProcess(item))protectedSoftware.push_back({{"kind","software"},{"name",item.value("name",std::string{})},{"reason","ymcc-fanhost-owner"}});
+            else filtered.push_back(std::move(item));
         }
         items=std::move(filtered);
-        if(!complete)next["scanErrors"].push_back({{"error",e.empty()?"incomplete-snapshot":e}});
-        if(!save(std::move(next)))return result();
+        if(!complete)errors.push_back({{"error",e.empty()?"incomplete-snapshot":e}});
+        if(!saveScanProgress(std::move(errors),std::move(protectedDevices),std::move(protectedSoftware)))return result();
         planSoftware(items);
         if(!reconcileAbsentOwnedDevices(items))return result();
         // Persist replaces the JSON document. Keep owned keys and stable array
@@ -344,7 +387,7 @@ public:
             if(!time()){error_="scan-canceled-or-deadline";break;}
             if(i==j_["entries"].size()) {
                 auto r=item;r["baseline"]=current;r["owned"]=false;r["stage"]="observed";r["error"]="";
-                next=j_;next["entries"].push_back(std::move(r));
+                auto next=j_;next["entries"].push_back(std::move(r));
                 if(!save(std::move(next)))break; // Baseline must precede EVERY first write.
             }
             auto r=j_["entries"][i];
@@ -387,7 +430,7 @@ public:
             }
             r["stage"]="applied";r["error"]="";if(!entry(i,std::move(r)))break;
         }
-        if(!storageFault_&&time()) {next=j_;next["scanInProgress"]=false;(void)save(std::move(next));}
+        if(!storageFault_&&time())(void)finishScan();
         return result();
     }
     Json restore(std::uint64_t budgetMs=180000) {

@@ -22,7 +22,20 @@ export function sliderStabilityTests(root,out){
   ['transport-timeout-hidden','decky-plugin/src/mirrorClient.ts','ownsTransport()&&this.snapshotWanted()&&this.pending===null','ownsTransport()&&this.pending===null','YMCC_MIRROR_CLIENT_SOURCE_OVERRIDE','decky_sidebar_client_selftest.mjs','a timeout observer hiding the last page cannot restart paused passive snapshot demand']
  );
  // Validate every mutation before starting any original producer.
- const prepared=inputs.map(([name,relative,from,to,key,script,failure])=>{let source=fs.readFileSync(path.join(root,relative),'utf8');if(name==='layout-add-status-row'){const marker="status={performancePending?.phase==='confirming'?'等待状态确认…':performancePending?.phase==='applying'?'正在应用…':performancePending?'松开后 2 秒应用':''}";assert.equal(source.split(marker).length-1,1,name+' mutation anchor must be unique');const line=source.split('\n').find(l=>l.includes(marker));assert(line);source=source.replace(line,line+'\n      {!!performancePending&&<PanelSectionRow><div role="status">松开后 2 秒应用当前调整</div></PanelSectionRow>}');}else{assert.equal(source.split(from).length-1,1,name+' mutation anchor must be unique');source=source.replace(from,to);}// Current timeout cleanup restores passive demand after callbacks; this negative disables both restoration guards.
+ const prepared=inputs.map(([name,relative,from,to,key,script,failure])=>{let source=fs.readFileSync(path.join(root,relative),'utf8');if(name==='layout-add-status-row'){const marker="status={performancePending?.phase==='confirming'?'等待状态确认…':performancePending?.phase==='applying'?'正在应用…':performancePending?'松开后 2 秒应用':''}";assert.equal(source.split(marker).length-1,1,name+' mutation anchor must be unique');const line=source.split('\n').find(l=>l.includes(marker));assert(line);source=source.replace(line,line+'\n      {!!performancePending&&<PanelSectionRow><div role="status">松开后 2 秒应用当前调整</div></PanelSectionRow>}');}else{assert.equal(source.split(from).length-1,1,name+' mutation anchor must be unique');source=source.replace(from,to);}
+ if(name==='transport-unsent'){
+  // The final pre-send check also refuses a synchronously retired operation.
+  const finalFence='if(this.pending!==ownedPending||!ownsTransport()||!this.canSend(transport,unsent))return;';
+  assert.equal(source.split(finalFence).length,2,name+' final send fence must be unique');
+  source=source.replace(finalFence,'');
+ }
+ if(name==='transport-timeout-new-run'){
+  // Both admission and the final send check reject a stale run. Exercise the
+  // original timeout fault without changing other snapshot request sources.
+  const runFence='if(this.binding?.runId!==runId||!this.canSend(socket))return;';
+  assert.equal(source.split(runFence).length,3,name+' snapshot run fences changed');
+  source=source.replaceAll(runFence,"if((source!=='operation-timeout'&&this.binding?.runId!==runId)||!this.canSend(socket))return;");
+ }
  if(name==='transport-timeout-hidden'){
   const restore=/(reject\(new Error\('操作结果未确认'\)\);\r?\n[ \t]*if\(expired\.tdp\)this\.noteTdp\(expired\.tdp,'reply-timeout'\);\r?\n)[ \t]*this\.syncSnapshotDemand\(true\);\r?\n/g;
   assert.equal([...source.matchAll(restore)].length,1,name+' passive restoration must follow timeout rejection and TDP diagnostic');

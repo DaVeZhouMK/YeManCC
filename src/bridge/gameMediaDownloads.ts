@@ -1,6 +1,6 @@
 import {wallpaperPowerBlocked,wallpaperPowerReason,subscribeWallpaperPowerChanged} from './wallpaperPowerPolicy';
 import {invoke,on} from './ipc';
-import {onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted} from './powerLifecycleState';
+import {getSharedPowerLifecycle,onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted} from './powerLifecycleState';
 import {getUiSetting,setUiSettings,uiSettingsLoaded} from './uiSettings';
 export interface MediaDownloadState {checkpointReadable?:boolean;recoveryRequired?:boolean;startupProtectionUntil?:number;autoStopped?:number;pendingReason?:string;nextDueAt?:number;inventoryAwaitUntil?:number;inventoryReadyId?:string;manualTotal?:number;manualCompleted?:number;manualUntil?:number;manualState?:string;inventoryRequestId?:string;catalogPending?:boolean;heartbeatAt?:number;updatedAt?:number;catalogStatus?:string;catalogError?:string;catalogRetryAt?:number;catalogCount?:number;sourceCounts?:{popular:number;steamNative:number;steamShortcuts?:number;identifying?:number;ymccConfirmed:number;other:number};statusRevision?:number;activeCount?:number;parallelSlots?:number;resumedBytes?:number;resourcePauseReason?:string;systemCpuPct?:number;cpuThreshold?:number;enabled?:boolean;phase?:string;pauseReason?:string;reason?:string;current?:{name?:string;appId?:number};bytes?:number;totalBytes?:number;completed?:number;remaining?:number;failed?:number;total?:number;unavailable?:number;workerPid?:number;}
 function downloadReadUnavailable(state:MediaDownloadState){return state.checkpointReadable===false||state.phase==='deferred'&&['queue-unreadable','media-download-checkpoint-upgrade-required','host-unavailable'].includes(state.reason||'');}
@@ -66,7 +66,9 @@ interface DownloadPorts {
 export class MediaDownloads {
   state:MediaDownloadState={};
   private listeners=new Set<()=>void>();private pause='capacity-unavailable';private playback30Idle=false;private submittedPlayback30Idle=false;
-  private configurationInterrupted=false;
+  private configurationInterrupted=false;private configurationDeferredByPower=false;
+  private wakeStatusPending=false;
+  private wakeStatusFollowup=false;
   private active=false;private suspended=false;private syncing=false;private again=false;private epoch=0;
   private applied='';private submitted='';private failures=0;
   private checking:Promise<void>|null=null;private reading:Promise<void>|null=null;
@@ -104,8 +106,14 @@ export class MediaDownloads {
     ++this.commandGeneration;this.checking=null;this.again=false;
     if(!keepRetry)this.cancelRetry();
   }
-  private retireReadScope(){
-    const old=this.readAbort;this.readAbort=null;this.reading=null;old?.abort();this.cancelStartupCheck();
+  private detachReadScope(){
+    const old=this.readAbort;
+    this.readAbort=null;
+    this.reading=null;
+    this.wakeStatusPending=false;
+    this.wakeStatusFollowup=false;
+    this.cancelStartupCheck();
+    return old;
   }
   private reconcileInterruptedConfiguration(state:MediaDownloadState){
     if(!this.configurationInterrupted||!this.active||this.suspended||!this.port.workAllowed()||downloadReadUnavailable(state))return;
@@ -120,22 +128,50 @@ export class MediaDownloads {
     }
     this.configurationInterrupted=false;this.cancelRetry();this.applied='';this.sync();
   }
-  refresh():Promise<void>{
+  refresh(retryWakeRead=false):Promise<void>{
     if(!this.active||this.suspended||!this.port.ready()||!this.port.workAllowed())return Promise.resolve();
     if(this.reading)return this.reading;
-    const read=this.readAbort=new AbortController(),generation=this.commandGeneration,observation=this.acceptedNativeStates;
-    const pending=this.port.invoke<MediaDownloadState>('gameMedia.downloads',{}, {signal:read.signal,timeoutMs:5000}).then(state=>{
+    if(retryWakeRead)this.wakeStatusPending=true;
+    const read=this.readAbort=new AbortController();
+    const readStatus=async(retry:boolean):Promise<void>=>{
+      // An attempt started after the notice already services it, including the original retry.
+      this.wakeStatusFollowup=false;
+      const observation=this.acceptedNativeStates;
+      const mayRetry=()=>retry&&this.readAbort===read&&this.active&&!this.suspended&&
+        this.port.ready()&&this.port.workAllowed()&&observation===this.acceptedNativeStates;
+      let state:MediaDownloadState;
+      try{state=await this.port.invoke<MediaDownloadState>('gameMedia.downloads',{}, {signal:read.signal,timeoutMs:5000});}
+      catch{
+        // The admitted boundary can replace one lost status read, using the
+        // same cancellation scope. Never replay a queued download command.
+        if(mayRetry())await readStatus(false);
+        return;
+      }
       if(this.readAbort!==read)return;
-      this.accept(state,observation);
-      if(this.readAbort===read&&generation===this.commandGeneration)this.reconcileInterruptedConfiguration(state);
-    }).catch(()=>{/* A failed read must retain the last actual native reason. */}).finally(()=>{
+      // An explicit Native checkpoint result owns its existing recovery rules.
+      // Only an unresolved transport read can be repaired by the next notice.
+      if(downloadReadUnavailable(state)&&!(state.reason==='queue-unreadable'&&mayRetry()))this.wakeStatusPending=false;
+      this.accept(state,observation,true);
+      // Native can report a transient checkpoint failure in a successful IPC response.
+      if(state.phase==='deferred'&&state.reason==='queue-unreadable'&&mayRetry()){
+        await readStatus(false);
+        return;
+      }
+      // A sequence-only notice invalidates command replies, but this read
+      // still belongs to the same admitted scope and can confirm the policy.
+      if(this.readAbort===read)this.reconcileInterruptedConfiguration(state);
+    };
+    const pending=readStatus(retryWakeRead).catch(()=>{/* Keep the last actual native reason. */}).finally(()=>{
       if(this.readAbort!==read)return;
-      this.readAbort=null;this.reading=null;this.armStartupCheck();
-      if(this.configurationInterrupted&&!this.suspended&&this.port.workAllowed())this.scheduleRetry(()=>{void this.refresh();});
+      const followup=this.wakeStatusPending&&this.wakeStatusFollowup;
+      this.readAbort=null;this.reading=null;this.wakeStatusFollowup=false;
+      if(followup)void this.refresh();
+      this.armStartupCheck();
+      if(!this.reading&&this.configurationInterrupted&&!this.suspended&&this.port.workAllowed())this.scheduleRetry(()=>{void this.refresh();});
     });
     this.reading=pending;return pending;
   }
-  accept(state:MediaDownloadState,observation?:number){
+  accept(state:MediaDownloadState,observation?:number,scopedStatusRead=false){
     const incoming=Number(state.statusRevision||0),known=Math.max(this.authoritativeRevision,Number(this.state.statusRevision||0)),unavailable=downloadReadUnavailable(state);
     if(incoming>0&&incoming<known||incoming===0&&known>0&&!unavailable)return;
     if(unavailable){
@@ -146,6 +182,9 @@ export class MediaDownloads {
       this.authoritativeRevision=known;this.readFailureKey=key;
       this.display({...this.state,...state,statusRevision:state.statusRevision,activeCount:0,current:state.current,resourcePauseReason:state.resourcePauseReason});return;
     }
+    // A duplicate push can be queued before sleep. Only this scope's own
+    // status read can confirm an unchanged revision.
+    if(incoming>0&&(incoming>known||scopedStatusRead))this.wakeStatusPending=false;
     if(incoming>0&&incoming===known&&!downloadReadUnavailable(this.state))return;
     if(incoming===0&&JSON.stringify(state)===JSON.stringify(this.state))return;
     this.authoritativeRevision=Math.max(known,incoming);++this.acceptedNativeStates;this.readFailureKey='';
@@ -176,7 +215,14 @@ export class MediaDownloads {
     },delay);this.retry=timer;
   }
   sync(){
-    if(!this.active||!this.port.ready()||this.configurationInterrupted)return;
+    if(!this.active||!this.port.ready())return;
+    const power=getSharedPowerLifecycle();
+    if(power&&!isSharedPowerLifecycleAdmitted(power)){
+      this.configurationDeferredByPower=true;
+      return;
+    }
+    this.configurationDeferredByPower=false;
+    if(this.configurationInterrupted)return;
     const args=this.configurationArgs();
     const signature=JSON.stringify(args);
     if(this.syncing){this.again=true;return;}
@@ -184,14 +230,16 @@ export class MediaDownloads {
     if(this.retry!==null&&signature===this.submitted)return;
     if(signature!==this.submitted)this.failures=0;
     this.cancelRetry();this.submitted=signature;this.submittedPlayback30Idle ||= args.playback30Idle;this.syncing=true;const epoch=this.epoch,generation=this.commandGeneration,observation=this.acceptedNativeStates;
+    const isCurrent=()=>this.active&&epoch===this.epoch&&generation===this.commandGeneration;
     void this.port.invoke<MediaDownloadState>('gameMedia.background',args,{timeoutMs:5000}).then(state=>{
-      if(!this.active||epoch!==this.epoch||generation!==this.commandGeneration)return;
+      if(!isCurrent())return;
       this.applied=signature;this.configurationInterrupted=false;this.failures=0;this.accept(state,observation);
     }).catch(()=>{
-      if(!this.active||epoch!==this.epoch||generation!==this.commandGeneration)return;
+      if(!isCurrent())return;
       this.applied='';
       if(observation===this.acceptedNativeStates)this.display({...this.state,phase:'deferred',reason:'host-unavailable'});
-      if(!this.port.workAllowed())return;
+      // A synchronous observer can retire the command while handling the failure.
+      if(!isCurrent()||!this.port.workAllowed())return;
       this.scheduleRetry(()=>this.sync());
     }).finally(()=>{
       if(epoch!==this.epoch)return;this.syncing=false;
@@ -202,14 +250,17 @@ export class MediaDownloads {
     if(!this.active||this.suspended||!this.port.ready()||!this.port.workAllowed()||!this.port.enabled()&&!(Number(this.state.manualUntil||0)>Date.now()))return Promise.resolve();
     if(this.checking)return this.checking;
     const epoch=this.epoch,generation=this.commandGeneration,observation=this.acceptedNativeStates;
+    const isCurrent=()=>this.active&&!this.suspended&&epoch===this.epoch&&generation===this.commandGeneration;
     const pending=this.port.invoke<MediaDownloadState>('gameMedia.background',{recheck:true},{timeoutMs:5000}).then(state=>{
-      if(!this.active||this.suspended||epoch!==this.epoch||generation!==this.commandGeneration)return;this.accept(state,observation);
+      if(!isCurrent())return;
+      this.accept(state,observation);
+      if(!isCurrent()||!this.port.workAllowed())return;
       // A newer push may already have superseded this return. Repair against
       // the accepted native state; equal revisions still repair a real mismatch.
       const current=this.state;
       if(downloadReadUnavailable(current))return;
       if(current.enabled!==this.port.enabled()||current.pauseReason!==this.pause||current.cpuThreshold!==this.port.threshold()){this.applied='';this.sync();}
-    }).catch(()=>{if(this.active&&!this.suspended&&epoch===this.epoch&&generation===this.commandGeneration&&observation===this.acceptedNativeStates)this.display({...this.state,phase:'deferred',reason:'host-unavailable'});}).finally(()=>{if(this.checking===pending)this.checking=null;});
+    }).catch(()=>{if(isCurrent()&&observation===this.acceptedNativeStates)this.display({...this.state,phase:'deferred',reason:'host-unavailable'});}).finally(()=>{if(this.checking===pending)this.checking=null;});
     this.checking=pending;return pending;
   }
   private async manualCommand(args:{manual?:boolean;cancelManual?:boolean}){
@@ -223,31 +274,66 @@ export class MediaDownloads {
   cancelManual(){return this.manualCommand({cancelManual:true});}
   start(){
     if(this.active)return()=>{};
-    this.active=true;this.configurationInterrupted=false;this.suspended=true;const epoch=++this.epoch;this.applied='';this.submitted='';this.failures=0;
+    this.active=true;this.configurationInterrupted=this.configurationDeferredByPower=false;this.suspended=true;const epoch=++this.epoch;this.applied='';this.submitted='';this.failures=0;
     const off=this.port.listen(state=>{if(this.active&&epoch===this.epoch)this.accept(state);});
     const power=subscribeWallpaperPowerChanged(blocked=>{
-      this.retireReadScope();this.retireCommandScope();
-      if(blocked){this.cancelRetry();this.policy(wallpaperPowerReason());}
-      else {this.policy('capacity-unavailable');void this.refresh();}
+      const old=this.detachReadScope();
+      try{
+        this.retireCommandScope();
+        if(blocked){this.cancelRetry();this.policy(wallpaperPowerReason());}
+        else {this.policy('capacity-unavailable');void this.refresh();}
+      }finally{old?.abort();}
     });
     const settings=()=>{this.sync();this.armStartupCheck();};
     const visible=()=>{if(typeof document==='undefined'||document.visibilityState!=='hidden')void this.refresh();};
     let powerPhase='',powerGeneration=0,powerKnown:boolean|undefined,powerAdmitted:boolean|undefined,powerNotificationSequence:number|undefined,powerSuspendSerial:number|undefined;
+    let powerAdmissionRevision=0;
     const lifecycle=onSharedPowerLifecycle(state=>{
       const admitted=isSharedPowerLifecycleAdmitted(state);
-      if(!this.active||epoch!==this.epoch||powerPhase===state.phase&&powerGeneration===state.generation&&powerKnown===state.known&&powerAdmitted===admitted&&powerNotificationSequence===state.observedNotificationSequence&&powerSuspendSerial===state.suspendSerial)return;
-      const readScopeChanged=powerGeneration!==state.generation||powerAdmitted!==admitted||powerSuspendSerial!==state.suspendSerial;
+      const admissionRevision=state.admissionRevision??0,admissionChanged=admissionRevision!==powerAdmissionRevision;
+      if(!this.active||epoch!==this.epoch||!admissionChanged&&powerPhase===state.phase&&powerGeneration===state.generation&&powerKnown===state.known&&powerAdmitted===admitted&&powerNotificationSequence===state.observedNotificationSequence&&powerSuspendSerial===state.suspendSerial)return;
+      const readScopeChanged=admissionChanged||powerGeneration!==state.generation||powerAdmitted!==admitted||powerSuspendSerial!==state.suspendSerial;
+      const notificationAdvanced=powerNotificationSequence!==undefined&&state.observedNotificationSequence!==undefined&&state.observedNotificationSequence>powerNotificationSequence;
+      powerAdmissionRevision=admissionRevision;
       powerPhase=state.phase;powerGeneration=state.generation;powerKnown=state.known;powerAdmitted=admitted;powerNotificationSequence=state.observedNotificationSequence;powerSuspendSerial=state.suspendSerial;
       this.suspended=!admitted;
-      if(readScopeChanged)this.retireReadScope();
-      // A notification-only advance retires replies, not the current retry deadline.
-      this.retireCommandScope(admitted&&!readScopeChanged);
-      if(admitted&&(readScopeChanged||this.configurationInterrupted&&!this.reading&&this.retry===null))void this.refresh();
+      const old=readScopeChanged?this.detachReadScope():null;
+      try{
+        // A notification-only advance retires replies, not the current retry deadline.
+        this.retireCommandScope(admitted&&!readScopeChanged);
+        // A new receipt may repair a lost status read before its fallback timer.
+        // Leave the write retry deadline alone until Native confirms the policy.
+        const recoverWakeStatus=admitted&&this.wakeStatusPending&&notificationAdvanced;
+        if(recoverWakeStatus&&this.reading)this.wakeStatusFollowup=true;
+        if(admitted&&(readScopeChanged||recoverWakeStatus&&!this.reading||this.configurationInterrupted&&!this.reading&&(this.retry===null||notificationAdvanced)))void this.refresh(readScopeChanged);
+        if(admitted&&this.configurationDeferredByPower)this.sync();
+      }finally{
+        // Abort listeners can synchronously deliver newer power facts.
+        old?.abort();
+      }
     },{observeNotificationSequence:true,observeSuspendSerial:true});
     window.addEventListener('pageshow',visible);window.addEventListener('focus',visible);
     if(typeof document!=='undefined')document.addEventListener('visibilitychange',visible);
     window.addEventListener('ui-settings:changed',settings);window.addEventListener('ui-settings:loaded',settings);settings();
-    return()=>{if(epoch!==this.epoch)return;this.active=false;this.configurationInterrupted=false;++this.epoch;this.checking=null;this.retireReadScope();this.syncing=false;this.again=false;this.cancelRetry();power();off();lifecycle();window.removeEventListener('pageshow',visible);window.removeEventListener('focus',visible);if(typeof document!=='undefined')document.removeEventListener('visibilitychange',visible);window.removeEventListener('ui-settings:changed',settings);window.removeEventListener('ui-settings:loaded',settings);};
+    return()=>{
+      if(epoch!==this.epoch)return;
+      this.active=false;
+      this.configurationInterrupted=false;
+      ++this.epoch;
+      this.checking=null;
+      const old=this.detachReadScope();
+      try{
+        this.syncing=false;
+        this.again=false;
+        this.cancelRetry();
+        power();off();lifecycle();
+        window.removeEventListener('pageshow',visible);
+        window.removeEventListener('focus',visible);
+        if(typeof document!=='undefined')document.removeEventListener('visibilitychange',visible);
+        window.removeEventListener('ui-settings:changed',settings);
+        window.removeEventListener('ui-settings:loaded',settings);
+      }finally{old?.abort();}
+    };
   }
 }
 export const gameMediaDownloads=new MediaDownloads();

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <string_view>
 #include <vector>
 #include <type_traits>
 namespace ymcc::monitorparse {
@@ -22,6 +23,8 @@ private:
     std::size_t rowBytes_=0,sensorBytes_=0;
     std::uint64_t generation_=0;
     std::uint32_t source_=UINT32_MAX;
+    std::array<wchar_t,260> target_{};
+    std::size_t targetSize_=0;
     bool detailed_=false,staged_=false;
 public:
     Reuse()=default;
@@ -36,6 +39,15 @@ public:
     }
     void bindSource(std::uint32_t source)noexcept{
         if(source!=source_){reset();source_=source;}
+    }
+    bool bindTarget(std::wstring_view target)noexcept{
+        if(target.size()>target_.size()){reset();return false;}
+        if(target!=std::wstring_view(target_.data(),targetSize_)){
+            packet_.reset();
+            targetSize_=target.size();
+            if(targetSize_)target.copy(target_.data(),targetSize_);
+        }
+        return true;
     }
     static bool supports(std::uint64_t period,std::size_t rows,std::size_t sensors)noexcept{
         return period>=minimumPeriodMs&&period<=maximumPeriodMs&&rows>0&&sensors>0&&

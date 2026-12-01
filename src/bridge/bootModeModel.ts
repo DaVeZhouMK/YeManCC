@@ -358,6 +358,7 @@ function steamRecommendedScene(): BootModeScene {
 export function createBootModeDocument(baseline: BootModeSnapshot): BootModeDocument {
     assertBootSnapshot(baseline, 'baseline');
     const global = cloneBootValue(baseline), activeSnapshot = cloneBootValue(baseline);
+    global.display = { ...global.display, resolution: 'native' };
     // A legacy document can itself be supplied as the normalization baseline.
     // Retire shared-only modules there too, before merging saved mode fields.
     Reflect.deleteProperty(global, 'fan');

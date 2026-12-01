@@ -10,7 +10,11 @@ import App from './App.vue';
 import { router } from './router';
 import { initialPageWork, settleStartup } from './robust/startupReadiness';
 import { useDebugStore } from './stores/debug';
-import { bindGyroTelemetryDocument, invoke, isNativeRuntime } from './bridge/ipc';
+import { bindGyroTelemetryDocument, invoke, isNativeRuntime, on } from './bridge/ipc';
+import { getSettingsRecoveryState, readSettingsSection, saveSettingsSection } from './bridge/settingsRepository';
+import { captureBug, startBugReports } from './bug-report/client';
+import { BUG_REPORTING_AVAILABLE } from './bug-report/availability';
+import { fields, runtimeRule, virtualRule, webViewRecoveryRule } from './bug-report/classify';
 import { reportFrontendError } from './robust/frontendDiagnostics';
 import { clearRouteFallback, showRouteFallback } from './robust/routeFallback';
 import { APP_VERSION } from './version';
@@ -22,6 +26,19 @@ import './styles/integratedConsole.css';
 const app = createApp(App);
 app.use(createPinia());
 app.use(router);
+
+// Standalone editors share the profile but are not the scheduled upload owner.
+if (BUG_REPORTING_AVAILABLE && isNativeRuntime && !/^#\/(?:button-mapping\/shortcuts|monitor\/hud-preview)(?:[?#/]|$)/.test(window.location.hash)) {
+  startBugReports(() => router.currentRoute.value.name, {
+    async read() {
+      const ui = await readSettingsSection('ui');
+      if (getSettingsRecoveryState().status !== 'ready') throw new Error('bug-report-settings-unconfirmed');
+      return ui.bugReports;
+    },
+    write: bugReports => saveSettingsSection('ui', { bugReports }),
+  });
+  on<unknown>('gamepad.state', data => captureBug(virtualRule(fields(data).virtualOutput)));
+}
 
 let routeEpoch = 0;
 let initialRouteSettled = false;
@@ -44,6 +61,7 @@ useDebugStore().installLogSink();
 // （WebView2 DevTools 可见）并写入调试总线，便于将来定位"静默坏状态"。
 let lastSettingsStartupError = '';
 function reportError(where: string, err: unknown) {
+  if (BUG_REPORTING_AVAILABLE) captureBug(runtimeRule(where), { runtimeRoute: true });
   const msg = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
   if (/配置|settings|schema|JSON|目录/i.test(msg)) lastSettingsStartupError = msg;
   // eslint-disable-next-line no-console
@@ -128,6 +146,7 @@ router.afterEach((to, _from, failure) => {
   });
 });
 window.addEventListener('error', (e) => {
+  if (BUG_REPORTING_AVAILABLE && e instanceof ErrorEvent) captureBug('runtime.window-error', { runtimeRoute: true });
   reportError('window.error', e.error ?? e.message);
 });
 window.addEventListener('unhandledrejection', (e) => {
@@ -167,9 +186,10 @@ async function signalInitialRenderReady(): Promise<void> {
       await nextTick();
       await waitForRenderFrame();
     }
-    const context = await invoke<{ generation?: string; navigationId?: string; gyroTelemetryDocument?: string; documentNavigationId?: string }>(
+    const context = await invoke<{ generation?: string; navigationId?: string; gyroTelemetryDocument?: string; documentNavigationId?: string; bugReportWebViewFailure?: boolean }>(
       'window.renderContext', {}, { timeoutMs: 1500 },
     );
+    if (BUG_REPORTING_AVAILABLE) captureBug(webViewRecoveryRule(context));
     if (!context?.generation || !context?.navigationId || context.navigationId === '0') return;
     const receipt = {
       generation: context.generation,

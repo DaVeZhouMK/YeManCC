@@ -64,9 +64,15 @@ inline bool successfulFloatingDetail(const char* event, const Json& detail) {
     if (source == detail.end() || !source->is_string() || *source != "autofloat") return false;
     const std::string_view name(event);
     if (name == "tdp.failed" || name == "tdp.skipped" || name == "tdp.unverified" || name == "tdp.runtime-identity") return false;
+    for (const auto* key : {"stale", "ignored", "outcomeUnknown"}) {
+        const auto flag = detail.find(key);
+        if (flag != detail.end() && (!flag->is_boolean() || flag->get<bool>())) return false;
+    }
+    const auto error = detail.find("error");
+    if (error != detail.end() && (!error->is_string() || !error->get_ref<const std::string&>().empty())) return false;
     const auto rc = detail.find("rc"), ok = detail.find("ok");
-    return !(rc != detail.end() && rc->is_number_integer() && *rc != 0) &&
-        !(ok != detail.end() && ok->is_boolean() && !ok->get<bool>());
+    return (rc == detail.end() || (rc->is_number_integer() && *rc == 0)) &&
+        (ok == detail.end() || (ok->is_boolean() && ok->get<bool>()));
 }
 inline bool plainAsciiDiagnostic(std::string_view value) {
     for (unsigned char c : value) if (c >= 0x80) return false;

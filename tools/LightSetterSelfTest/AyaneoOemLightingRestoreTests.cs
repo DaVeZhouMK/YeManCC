@@ -21,8 +21,10 @@ internal static class AyaneoOemLightingRestoreTests
         Check((string)hcPin! == "f79edd9dc1c60d5b5e9f3c456174b3c049ea6087ea0c988facd95bc1c174b93c","actual helper HC profile accepts current DeviceCore runtime");
         var names=new[]{"AYANEO2","AYANEO2S","AYANEOAIR","AYANEOAIR1S","AYANEOAIRLite","AYANEOAIRPlusAMD","AYANEOAIRPlusAMDMendocino","AYANEOAIRPlusIntel","AYANEOAIRPro","AYANEOFlip1SKB","AYANEOFlipKB","AYANEOKUN","AYANEOSlide"};
         foreach(var name in names){var row=HcLightingCapabilityCatalog.ResolveOemOwnership("HandheldCompanion.Devices."+name);Check(row is not null,"eligible "+name);Check(row!.SharedChargeIndicatorDeclared==(name is "AYANEOAIR" or "AYANEOSlide"),"charge declaration "+name);}
-        foreach(var name in new[]{"AYANEO3","AYANEONEXT2","AYANEODeviceCEc","AYANEODeviceCEii","ClawCG3EM","XboxROGAllyX","OneXPlayer3","GPDWin5","Unknown"})
+        foreach(var name in new[]{"AYANEO3","AYANEONEXT2","AYANEOFlipDS","AYANEOFlip1SDS","AYANEODeviceCEc","AYANEODeviceCEii","ClawCG3EM","XboxROGAllyX","OneXPlayer3","GPDWin5","Unknown"})
             Check(HcLightingCapabilityCatalog.ResolveOemOwnership("HandheldCompanion.Devices."+name) is null,"no borrowed ownership "+name);
+        Check(HcLightingCapabilityCatalog.ResolveOemOwnership("hc.device.AYANEO2S")?.Protocol == LightingOemOwnershipProtocol.LegacyCec,
+            "AYANEO 2S canonical identity routes to Legacy CEc, not CEii or SuperJoy");
         var legacy=HcLightingCapabilityCatalog.ResolveOemOwnership(typeof(HandheldCompanion.Devices.AYANEO2).FullName)!;
         var modern=HcLightingCapabilityCatalog.ResolveOemOwnership(typeof(HandheldCompanion.Devices.AYANEOAIRPlusAMD).FullName)!;
         var trace=new (ushort,byte)[]{(0x4E,0x2E),(0x4F,0x11),(0x4E,0x2F),(0x4F,0xD1),(0x4E,0x2E),(0x4F,0x10),(0x4E,0x2F),(0x4F,0x87),(0x4E,0x2E),(0x4F,0x12),(0x4E,0x2F),(0x4F,0x00)};

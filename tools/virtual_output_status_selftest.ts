@@ -3,7 +3,7 @@ let checks = 0;
 function expect(value: boolean, reason: string) { if (!value) throw new Error(reason); ++checks; }
 const active: VirtualOutputRuntimeState = {
   state: 'active', reason: 'current-session-frame-accepted', requestedPersona: 'steamdeck',
-  boundPersona: 'steamdeck', hostAlive: true, prepared: true, neutralized: true,
+  boundPersona: 'steamdeck', hostEpoch: 1, hostAlive: true, prepared: true, neutralized: true,
   frameAccepted: true, sourceLive: true, suppressionState: 'verified',
 };
 for (const persona of ['steamdeck', 'dualsense-edge', 'elite']) {

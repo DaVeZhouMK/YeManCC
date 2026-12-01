@@ -34,6 +34,8 @@ if args.case == 'public-entry-continuation':
         if depth or text[end:end+1]!=';':raise RuntimeError('complete structure required: '+name)
         return text[start:end+1]
     parts=[{'name': 'completedInteractiveResumeLocked', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_completedInteractiveResumeLocked@@'}, {'name': 'recordInteractiveResume', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_recordInteractiveResume@@'}, {'name': 'recordCompletedResume', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_recordCompletedResume@@'}, {'name': 'proofSupersededLocked', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_proofSupersededLocked@@'}, {'name': 'wakeOperationAllowedLocked', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_wakeOperationAllowedLocked@@'}, {'name': 'wakeOperationAllows', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_wakeOperationAllows@@'}, {'name': 'wakeReadinessLocked', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_wakeReadinessLocked@@'}, {'name': 'recordKernelWake', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_recordKernelWake@@'}, {'name': 'arm', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_arm@@'}, {'name': 'captureReady', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_captureReady@@'}, {'name': 'powerReady', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_powerReady@@'}, {'name': 'tick', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_tick@@'}, {'name': 'originalWakeIdentity', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_originalWakeIdentity@@'}, {'name': 'zeroWakeActionsLocked', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_zeroWakeActionsLocked@@'}, {'name': 'zeroActionOriginalCurrentLocked', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_zeroActionOriginalCurrentLocked@@'}, {'name': 'wakeProof', 'origin': 'native/steam_original_recovery_runtime.h', 'kind': 'function', 'token': '@@FUNCTION_wakeProof@@'}, {'name': 'legacyWakeProof', 'origin': 'native/steam_original_recovery_runtime.h', 'kind': 'function', 'token': '@@FUNCTION_legacyWakeProof@@'}, {'name': 'sharedWakeFactsLocked', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_sharedWakeFactsLocked@@'}, {'name': 'followsWakeBoundary', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_followsWakeBoundary@@'}, {'name': 'originalTargetCurrent', 'origin': 'native/sleep_steam_recovery.h', 'kind': 'function', 'token': '@@FUNCTION_originalTargetCurrent@@'}, {'name': 'State', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'struct', 'token': '@@STRUCT_State@@'}, {'name': 'WakeOperationObservation', 'origin': 'native/sleep_recovery_auto.h', 'kind': 'struct', 'token': '@@STRUCT_WakeOperationObservation@@'}]
+    for name in ('terminalInteractiveReadCurrentLocked', 'runQueuedObservation'):
+        parts.append({'name': name, 'origin': 'native/sleep_recovery_auto.h', 'kind': 'function', 'token': '@@FUNCTION_'+name+'@@'})
     content=(root/'tools/fixtures/sleep_public_entry_continuation.cpp.in').read_text('utf-8-sig')
     paired=[]
     for part in parts:
@@ -45,8 +47,9 @@ if args.case == 'public-entry-continuation':
     if '@@FUNCTION_' in content or '@@STRUCT_' in content:raise RuntimeError('unconsumed original source marker')
     args.emit_cpp.parent.mkdir(parents=True,exist_ok=True)
     with args.emit_cpp.open('x',encoding='utf8',newline='\n') as output:output.write(content)
-    with args.emit_cpp.with_suffix('.pairing.json').open('x',encoding='utf8') as output:json_module.dump({'case':args.case,'status':'PREPARED_NOT_RUN','parts':paired,'completeFunctions':20,'completeTypes':2,'livePowerActions':0},output,indent=2)
-    print(json_module.dumps({'case':args.case,'status':'PREPARED_NOT_RUN','cpp':str(args.emit_cpp),'completeFunctions':20,'completeTypes':2,'livePowerActions':0}))
+    summary={'case':args.case,'status':'PREPARED_NOT_RUN','completeFunctions':sum(part['kind']=='function' for part in parts),'completeTypes':sum(part['kind']=='struct' for part in parts),'livePowerActions':0}
+    with args.emit_cpp.with_suffix('.pairing.json').open('x',encoding='utf8') as output:json_module.dump({**summary,'parts':paired},output,indent=2)
+    print(json_module.dumps({**summary,'cpp':str(args.emit_cpp)}))
     raise SystemExit(0)
 
 if args.case == 'public-final-wake':
@@ -193,35 +196,64 @@ def check(name,value):
 
     print('PASS',name)
 
-start=main.index('const ULONGLONG eventFileTime = sgKernelPowerEventFileTime(xml);')
-
-end=main.index('return ERROR_SUCCESS;',start)
-
+start=main.index('static DWORD WINAPI sgKernelPowerEventCallback(EVT_SUBSCRIBE_NOTIFY_ACTION action, PVOID replay, EVT_HANDLE event) {')
+end=main.index('// UI hints only request an off-thread read.',start)
 callback=main[start:end]
 
-witness=re.search(r'sleepRecoveryAutoRecordKernelWake\(currentPowerGeneration\(\), eventId, reason,\s*sgKernelPowerEventDataInt\(xml, "TargetState"\), eventFileTime\);',callback)
+witness=re.search(r'if\s*\(\(entering \|\| s0Exit \|\| hibernateWake\)\s*&&\s*ymcc::sleeppower::nativeWakeFacts\.kernel\(sourceGeneration,\s*eventId,\s*reason,\s*sgKernelPowerEventDataInt\(xml,\s*"TargetState"\),\s*eventFileTime,\s*observedAt\)\)',callback)
+check('kernel subscriber passes parsed original UTC event time, not fallback collection time',bool(witness) and
+      callback.index('const ULONGLONG eventFileTime = sgKernelPowerEventFileTime(xml);') < witness.start() and
+      callback.index('const auto sourceGeneration=replay?callbackGeneration:currentPowerGeneration();') < witness.start())
 
-check('kernel subscriber passes parsed original UTC event time, not fallback collection time',bool(witness))
-
-check('kernel witness recorded before shared wake message is posted',bool(witness) and witness.start()<callback.index('PostMessageW(g_hwnd, WM_SG_S0_WAKE'))
+wake_posts=list(re.finditer(r'sgPostKernelWake\([^;]+\bWM_SG_(?:S0|S4)_WAKE\b[^;]+\);',callback))
+check('public kernel witness is recorded before both shared wake messages are posted',
+      len(wake_posts)==2 and all(witness.end()<post.start() for post in wake_posts))
 
 record=auto[auto.index('static void recordKernelWake('):auto.index('static void arm(')]
+wake_owner=(root/'native/sleep_wake_admission.h').read_text('utf-8-sig')
+kernel_proof=wake_owner[wake_owner.index('    bool kernelLocked('):wake_owner.index('    void requestedLocked(')]
 
 check('subscriber records bounded Steam evidence without arming or dispatching workers',not any(s in record for s in ['poolSubmit','notify();','g_sgWorkCv','g_sleepRecoveryAutoPending.store','resumeInputContext']))
 
-check('kernel proof accepts only final button S0 exit or explicit S4 Target5', '(eventId==507&&reason==1)||(eventId==107&&targetState==5)' in record)
+check('explicit public kernel proof accepts only final button S0 exit or explicit S4 Target5',
+      'if(!((id==507&&reason==1)||(id==107&&target==5))' in kernel_proof)
 
 armProof=auto[auto.index('static void arm('):auto.index('static void run(')]
-check('raw kernel candidate alone cannot authorize: final arm rebinds actual captured generation/epoch and boundary',all(s in armProof for s in ['original.generation==gen','original.configEpoch==epoch','kernelWake.eventFileTime>original.powerBoundaryFileTime','kernelWake.eventFileTime<=sgNowFileTime()']) and 'eventFileTime>nowFileTime' in record)
-check('a synchronous prepared boundary outranks a completed prior capture at kernel proof collection','SleepSteamRecovery::wakeBoundaryFor(gen)' in record and 'preparedPending&&prepared.configEpoch==epoch' in recovery)
+check('raw kernel candidate alone cannot authorize: final arm rebinds actual captured generation/epoch and boundary',all(s in armProof for s in ['original.generation==gen','original.configEpoch==epoch','kernelWake.eventFileTime>original.powerBoundaryFileTime','kernelWake.eventFileTime<=sgNowFileTime()']) and 'at>now' in kernel_proof)
+boundary=recovery[recovery.index('static Captured wakeBoundaryFor('):recovery.index('struct NativeRecordPrefetch {')]
+power_ready=auto[auto.index('static void powerReady('):auto.index('// An acknowledged action')]
+check('Ready joins the prepared boundary before falling back to a prior completed capture',
+      'SleepSteamRecovery::wakeBoundaryFor(gen)' in power_ready and
+      boundary.index('preparedPending&&prepared.configEpoch==epoch')<boundary.index('return prepared;')<boundary.index('return captured.generation==generation'))
 check('proof follows only the exact immediately transferred prepared boundary','kernelWake.generation+1==gen' in armProof and 'original.boundaryGeneration==kernelWake.generation' in armProof)
 check('capture-ready promotion joins explicit wake or independently completed interactive resume, never capture alone','state.phase=="wake-proof-wait"' in armProof and 'if(requested)arm(gen,true)' in armProof and 'completedInteractiveResumeLocked' in armProof)
 
-check('dynamic completion accepts any507 without an OS reason whitelist','if(eventId!=507&&!(eventId==107&&targetState==5))return;' in auto and 'recordCompletedResume(gen,eventId,reason,targetState,eventFileTime)' in record)
-check('interactive proof uses received PBT time rather than delayed GUI now','sleepRecoveryAutoInteractiveResume(currentPowerGeneration(),static_cast<int>(w),powerReceipt.tick)' in main and 'const auto age=(now-receiptTick)*10000ULL' in auto)
-commit_start=main.index('static bool commitPowerResume(unsigned long long generation, const char* source) {')
-check('both Ready commit branches rejoin Steam without changing shared admission',main[commit_start:main.index('static LRESULT gamepadDispatchRawInput',commit_start)].count('sleepRecoveryAutoPowerReady(generation);')==2)
-check('a newly joined admission relays the original runtime Wake exactly once','if(relayOriginal&&!deferred)steamOriginalRecoveryWake(gen)' in armProof and 'if(state.seenGeneration==gen)return;' in armProof)
+completed=wake_owner[wake_owner.index('    void completedLocked('):wake_owner.index('    bool kernelLocked(')]
+check('dynamic completion accepts any507 without an OS reason whitelist',
+      'id!=507&&!(id==107&&target==5)' in completed and
+      'completedLocked(gen,epoch,boundary,id,reason,target,at,now);' in kernel_proof)
+check('interactive proof uses received PBT time rather than delayed GUI now',
+      bool(re.search(r'nativeWakeFacts\.interactive\(currentPowerGeneration\(\),\s*static_cast<int>\(w\),powerReceipt\.tick,GetTickCount64\(\),sgNowFileTime\(\)\);',main)) and
+      'const auto age=(tick-receipt)*10000ULL' in wake_owner and 'boundary,utc-age,receipt' in wake_owner)
+commit_start=main.index('static bool commitPowerResume(unsigned long long generation, const char* source, uint64_t ticket) {')
+commit=main[commit_start:main.index('static LRESULT gamepadDispatchRawInput',commit_start)]
+projection_start=main.index('static void projectSharedPowerLifecycle(HWND window) {')
+projection=main[projection_start:main.index('static void sgPostKernelWake(',projection_start)]
+recovery_dispatch=projection[projection.index('const auto recoveryDispatch='):projection.index('if(!recoveryDispatch(')]
+check('both Ready commit branches route Steam through the current public Ready projection',
+      commit.index('captureSharedPowerLifecycle(ready)')<commit.index('publishSharedPowerLifecycle("native-ready-current");') and
+      commit.index('if(!commitPowerResumeGate(')<commit.index('publishSharedPowerLifecycle("native-ready-commit");') and
+      not re.search(r'\b(?:SleepRecoveryAuto::powerReady|sleepRecoveryAutoPowerReady|steamOriginalRecoveryPowerReady)\(',commit) and
+      recovery_dispatch.index('if(!admitted||!sharedSleepWakeClassified(power.generation)||sgSleepRetryActive())return current();') <
+      recovery_dispatch.index('return dispatch(ownerDeduplicated,name,true,') <
+      recovery_dispatch.index('wakeDeliveryAlreadyCurrent(known,delivered,power,deliveredWakeRevision,wakeRevision))return;') <
+      recovery_dispatch.index('delivered=power;deliveredWakeRevision=wakeRevision;known=true;consume();') and
+      bool(re.search(r'recoveryDispatch\("sleep-recovery",delivery\.autoKnown,delivery\.autoRecovery,delivery\.autoWakeRevision,\s*\[&\]\{SleepRecoveryAuto::powerReady\(power\.generation\);',projection)) and
+      bool(re.search(r'recoveryDispatch\("steam-original-recovery",delivery\.originalKnown,delivery\.originalRecovery,delivery\.originalWakeRevision,\s*\[&\]\{steamOriginalRecoveryPowerReady\(power\.generation\);',projection)))
+check('a joined admission relays the original runtime Wake and guards duplicate arm',
+      'if(relayOriginal&&!deferred)steamOriginalRecoveryWake(gen)' in armProof and
+      'if(state.seenGeneration==gen&&!continuing)return;' in armProof and
+      'zeroActionOriginalCurrentLocked(original,GetTickCount64())' in armProof)
 
 
 s0=main[main.index('case WM_SG_S0_WAKE:'):main.index('case WM_SG_S4_WAKE:')]
@@ -232,9 +264,12 @@ check('confirmed retry-abort wake preserves Steam entry after owned recovery que
 
 s4=main[main.index('case WM_SG_S4_WAKE:'):main.index('case WM_SG_RESUME_GAME_FOCUS:')]
 
-check('S4 has independent final-wake Steam entry on S0-capable devices',bool(re.search(r'handlePowerResumeNotification\(SgWork::WakeHibernate, "kernel-s4-wake"\);\s*sleepRecoveryAutoArm\(currentPowerGeneration\(\)\);',s4)))
+check('S4 has an independent final-wake Steam entry bound to the accepted receipt',
+      'if(!sgAdmitS4Wake(generation,originalWake,false,&accepted))return 0;' in s4 and
+      bool(re.search(r'handlePowerResumeNotification\(SgWork::WakeHibernate, "kernel-s4-wake", &accepted\);\s*if\(wakeCurrent\(\)\)sleepRecoveryAutoArm\(accepted\.generation\);',s4)))
 
-check('traditional RESUMESUSPEND still routes to Steam gate',bool(re.search(r'sgBeginWakeGameRecovery\(expectedGeneration\);\s*sleepRecoveryAutoArm\(expectedGeneration\);',main)))
+check('traditional resume routes to Steam only while its game recovery delivery is current',
+      bool(re.search(r'const bool gameWakeAdmitted = sgBeginWakeGameRecovery\(expectedGeneration,delivery\);\s*if \(!gameWakeAdmitted \|\| !deliveryCurrent\(\)\) return;\s*sleepRecoveryAutoArm\(expectedGeneration\);',main)))
 
 arm=auto[auto.index('static void arm('):auto.index('static void run(')]
 
@@ -242,7 +277,8 @@ check('S0 candidates do not consume seen generation before kernel confirmation',
 
 check('S3 explicitly retains non-kernel admission','pbt-resume-suspend-s3' in arm and 'deferred=modernStandby&&!confirmed' in arm)
 
-check('capture pins original boundary FILETIME before delayed kernel collection','value.powerBoundaryFileTime=sgNowFileTime();value.client=prepareSession();value.boundary="power-suspend-notification"' in recovery)
+check('capture pins the original boundary FILETIME before preparing the Steam session',
+      bool(re.search(r'value\.powerBoundaryFileTime=originalBoundary\?originalBoundary:now;\s*value\.client=prepareSession\(\);value\.boundary="power-suspend-notification";',recovery)))
 
 check('reports identify confirmed-wake implementation and export waiting state','wakeAdmission' in auto and 'waiting-confirmed-wake' in auto)
 
@@ -257,15 +293,25 @@ foreground=recovery[recovery.index('static Foreground foreground('):recovery.ind
 check('Steam UI admission uses exact executable leaf rather than the production extension-stripping game stem','normalized.substr(separator+1)' in foreground and 'base=="steamwebhelper.exe"||base=="gameoverlayui.exe"' in foreground and 'W2U(sgBaseName(path))' not in foreground and '||!f.created' in foreground)
 fixture=(root/'tools/sleep_steam_only_selftest.py').read_text('utf-8-sig')
 check('Steam foreground harness consumes the actual shared production name normalizer','#include "monitor_identity.h"' in fixture and 'return nativeIdentityNormalizeName(s);' in fixture and 'return nativeIdentityNormalizeName(path);' in main)
-check('same Steam-only subscriber receives actual entering506 before exit, without changing shared sleep handlers','if (entering || leaving || hibernateWake)' in callback and 'sleepRecoveryAutoRecordKernelWake' in callback)
+check('Steam receives entering506 and final S0/S4 notifications after public fact recording',
+      witness.end()<callback.index('if (entering || s0Exit || hibernateWake) observe("steam-wake"')<
+      callback.index('sleepRecoveryAutoRecordKernelWake(')<wake_posts[0].start())
 check('final admission refuses expired proof and any exit before newer true entry',all(x in auto for x in ['proofMaximumAgeMs','proofFresh','kernelSleepEntry.eventFileTime','proofNow-kernelWake.eventFileTime<=ymcc::sleepsteam::kWakeObserveLimitMs']))
 check('read worker cannot act on a proof superseded by later actual entry','!proofSupersededLocked()' in auto and 'steam-new-entry-after-action-no-replay' in auto)
 check('entry callback never refunds reservations; tick may surrender only proof-only zero dispatches','!state.listAttempted&&!state.inputAttempted&&state.inputDispatches==0' in auto and 'seenBeforeAdmission' in auto)
 capture=recovery[recovery.index('struct CaptureGameRules {'):recovery.index('struct Captured {')]
 check('sleep capture validates exact native tracker identity before pinning preferred PID','preferredBinding.status=="tracked"' in capture and 'game.created>boundary' in capture and 'ProcessIdToSessionId' in capture)
-check('Steam-only fallback rejects multiple games or incomplete tracker instead of using current UI focus','eligible!=1' in capture and 'flag(tail.meta,"truncated")' in capture and 'GetForegroundWindow' not in capture and 'steamLiveRequest' not in capture)
+selection=capture[capture.index('static TargetSelection selectPreSleepSteamTarget('):]
+check('Steam-only fallback rejects multiple games or incomplete tracker instead of using current UI focus',
+      all(x in selection for x in ['eligible!=1','SteamLogReadPolicy::CompleteOnly','!logSource->complete',
+          'flag(logSource->meta(),"truncated")','if(!inventory.complete)']) and
+      'GetForegroundWindow' not in selection and 'steamLiveRequest' not in selection)
 check('capture diagnostics separate preferred MSI candidate from selected game and prohibit later retarget','preferredPid' in capture and 'selectedPid' in capture and 'postWakeRetargetAllowed' in capture and 'targetSelection' in recovery)
-check('fallback preserves existing explicit exclude/whitelist policy and never changes shared game target',all(x in capture for x in ['sgExcludes()','sgGameWhitelist()','sgNameExcludedBy(name,rules.whitelist)','nativeMonitorExcluded(name)']) and 'nativeValveCommit' not in capture)
+check('fallback uses a known shared rule snapshot and never changes shared game target',
+      all(x in capture for x in ['!g_gameRulesSnapshot||!g_gameRulesSnapshot->known',
+          'rules.excludes=g_gameRulesSnapshot->excludes','rules.whitelist=g_gameRulesSnapshot->whitelist',
+          'sgNameExcludedBy(name,rules.whitelist)','nativeMonitorExcluded(name)','sgNameExcludedBy(name,rules.excludes)']) and
+      'nativeValveCommit' not in capture)
 check('both preferred and reverse joins use the existing production one-PID YMCC detector', 'nativeScanGameOnePid(game.pid,L"",rules.excludes,rules.whitelist,rules.configured,&detected)' in capture and 'ymccValidated(preferred,validation)' in capture and 'ymccValidated(game,checked)' in capture)
 check('read-only join never elects/publishes or pauses the shared target', all(x not in capture for x in ['nativeValvePublish(', 'nativeDetectGame(', 'nativeValveAcquire', 'nativeValveCommit', 'sgPausePid(']))
 check('a joined binding compares exact detector PID/birth/path and stable shared rule epoch', 'sameGameIdentity(game,identity)' in capture and 'g_gameRulesEpoch.load(std::memory_order_acquire)!=rules.epoch' in capture)
@@ -277,19 +323,48 @@ check('Resuming Steam readiness requires admitted native final witness, not just
 check('Steam operation alternative is bounded and excludes real suspend, retry, stale proof and disabled/superseded generations', all(x in gate for x in ['sgSleepRetryActive()','sleepSteamRecoveryAllows(gen,epoch)','now-state.armed<ymcc::sleepsteam::kWakeObserveLimitMs','utc-event<=ymcc::sleepsteam::kWakeObserveLimitMs*10000ULL','event<=boundary']))
 check('Steam admission never changes shared hardware lifecycle/Ready gate or pause owners', all(x not in gate for x in ['g_powerLifecycle.store','openHardwareWriteGate','hardwareWriteAllowed','InputHost','sgResumeSleepTarget','nativeValvePublish']))
 check('both native Steam input and list action preflights plus postflight use the same alternative gate', recovery.count('sleepSteamWakeOperationAllows(generation,configEpoch)')>=5 and 'if(!sleepSteamWakeOperationAllows(generation,configEpoch))return reject("steam-input-resume-cancelled")' in recovery and 'if(!sleepSteamWakeOperationAllows(generation,configEpoch))return reject("steam-recovery-cancelled")' in recovery)
-check('first read, pause-release wait and continued verification consume Steam usability rather than hard shared Ready', 'now-state.armed>=1500&&steamWakeUsable' not in auto and auto.count('else if(steamWakeUsable)')>=2 and 'if(!steamWakeUsable)failure="steam-power-not-ready"' in auto)
+tick=auto[auto.index('static void tick('):]
+check('first read, pause-release wait and continued verification consume Steam usability',
+      'const bool steamWakeUsable=flag(readiness,"operationAllowed");' in tick and
+      bool(re.search(r'else if\(state.phase=="waiting"\) \{[^}]+else if\(steamWakeUsable&&now>=state.submitRetryAt\)beginSubmit\(false\);',tick)) and
+      bool(re.search(r'else if\(flag\(pause,"waitForSleepRelease"\)\)state.due=now\+750;\s*else if\(steamWakeUsable\)beginSubmit\(false\);',tick)) and
+      bool(re.search(r'if\(!steamWakeUsable\)\{\s*if\(\(state.phase=="settle-wait"\|\|state.phase=="confirm-wait"\)&&terminalInteractiveReadCurrentLocked\(gen,epoch\)\)\{\s*beginSubmit\(true\);terminalRead=true;state.phase="terminal-reading";\s*\}else failure="steam-power-not-ready";\s*\}\s*else beginSubmit\(true\);',tick)))
+terminal=auto[auto.index('static void finishTerminalInteractiveRead('):auto.index('static void run(')]
+return_gate=auto[auto.index('auto report=SleepSteamRecovery::inspect(gen);',auto.index('static void run(')):auto.index('observeAssociation(gen,epoch,report);',auto.index('static void run('))]
+queued=auto[auto.index('static void runQueuedObservation('):auto.index('static void tick(')]
+check('expired interactive proof can only queue a terminal observation with currentness before and after the read',
+      'runQueuedObservation(gen,epoch,verify,initialInspection,terminalRead,finalObservation,submitArmed,submitTick);' in tick and
+      all(part in queued for part in ['state.armed!=armed||state.stageSince!=submitted',
+          'terminalInteractiveReadCurrentLocked(gen,epoch)', 'if(terminalRead)runTerminalInteractiveRead(gen,epoch);',
+          'else run(gen,epoch,verify,initialInspection,finalObservation,armed,submitted);']) and
+      all(part in return_gate for part in ['!finalObservation||state.phase!=expected||state.armed!=armed||state.stageSince!=submitted',
+          'terminalInteractiveReadCurrentLocked(gen,epoch)',
+          'if(terminalRead){finishTerminalInteractiveRead(gen,epoch,std::move(report));return;}']) and
+      terminal.count('terminalInteractiveReadCurrentLocked(gen,epoch)')==2 and
+      'SleepSteamRecovery::inspect(gen,"terminal-interactive-read-only")' in terminal and
+      not any(x in terminal for x in ['resumeInputContext(', 'reconcile(', 'steamOriginalRecoveryWake(', 'g_powerLifecycle.store']))
 check('queued read worker revalidates Steam operation readiness before entering CDP', 'state.phase==phase&&!proofSupersededLocked()&&wakeOperationAllowedLocked(gen,epoch)' in auto)
 check('readiness evidence is exported and attached to automatic result/settling timeline with unverified gameplay', 'evidence["wakeReadiness"]=state.wakeReadiness' in auto and '{"wakeReadiness",state.wakeReadiness}' in auto and 'sleep-steam-wake-readiness' in auto and 'sharedStateModified",false' in gate and 'gameInputVerified",false' in gate)
 check('R50 marker preserves native owner/send guards, captured original identity, contact rescope and bounded wake observation', 'steam-wake-round50-native-record-diagnostic' in auto and 'steam-wake-round50-native-record-diagnostic' in recovery)
 check('Steam inspect retries only transient account/session reads and keeps original session fail-closed', all(x in recovery for x in ['sessionRetry','initialReadReason==\"steam-account-changed\"||initialReadReason==\"steam-session-changed\"','Sleep(75)','sameSession(original.client)','boundedReadOnly']))
 check('session retry evidence is exported in both Steam inspection facts and report', 'steamSessionRetry' in recovery and 'steamSessionState' in recovery)
 check('R27 uses the production native process/account wrapper in regression fixtures', "main.index('static bool sleepSteamLiveProcessMatches(')" in fixture and "replace('__LIVE_WRAPPER__',live_wrapper)" in fixture)
-check('every sleep action includes the captured process witness', 'auto result=liveRequest(original.client,request,admit)' in recovery and 'auto result=steamLiveRequest(original.client.account' not in recovery)
-check('queued capture reuses prepared account without rediscovery', 'if(!early){value.client=prepareSession();' in recovery)
+input_action=recovery[recovery.index('static json resumeInputContext('):recovery.index('static json reconcile(')]
+list_action=recovery[recovery.index('static json reconcile('):]
+check('input and list actions pass an exact Steam process witness through the shared live wrapper',
+      'liveRequest(original.client,request,dispatchAdmit' in input_action and
+      'liveRequest(client,std::move(request),dispatchAdmit' in list_action and
+      'sameClientEvidence(fresh["steamClient"],inspected["steamClient"])' in list_action and
+      'sameSession(client)&&sameGame(game)' in list_action and
+      'request["sleepSessionProcess"]={{"pid",client.pid},{"created",std::to_string(client.created)},{"root",W2U(client.root)}};' in recovery and
+      'steamLiveRequest(' not in input_action+list_action)
+check('queued capture reuses prepared account without rediscovery', bool(re.search(r'if\(!early\)\{\s*value.client=prepareSession\(\);',recovery)))
 check('account capture never reads unverified observer account and exposes redacted binding provenance', 's.account=observed.account' not in recovery and all(x in recovery for x in ['accountSource','accountPinned','foreignRegistryAccountIgnored','sleep.session.inspect']))
 cdp=(root/'native/steam_live_cdp.h').read_text('utf-8-sig')
 check('both ownership rechecks keep the exact captured Steam process', cdp.count('stillOwned(steam, endpoint, expectedSteamPid)')==2 and 'listeners(steam, expectedSteamPid)' in cdp)
-check('fixed account discovery uses a short read budget and cannot queue behind live writes', 'discovery ? 400 : 0' in main and 'if (!liveLock.try_lock())' in main and 'readOperation == "sleep.session.inspect"' in cdp)
+check('fixed account discovery uses a short read budget and cannot queue behind live writes',
+      'const bool discovery = operation == "sleep.session.inspect";' in main and 'discovery ? 400 : 0' in main and
+      bool(re.search(r'else if \([^\n]*operation == "sleep\.session\.inspect"[^\n]*\) \{\s*if \(!liveLock\.try_lock\(\)\) return',main)))
 package=(root/'package.json').read_text('utf-8-sig')
 release=(root/'tools/package-release.ps1').read_text('utf-8-sig')
 check('formal release entrypoint rebuilds the mainline before packaging', '"release": "pnpm run build && pnpm run package"' in package)
@@ -319,9 +394,14 @@ check('later foreground changes after delayed readback retain read-only waiting 
 check('delayed readback is logged as observation rather than action acceptance', 'flag(receipt.value("nativePostReturnReadback",json::object()),"readOnly")' in auto and 'delayedOriginalWindowObserved",postReturnDelayedWindowObserved' in auto)
 
 tracking=(root/'native/sleep_steam_tracking.h').read_text('utf-8-sig')
-check('native primary parser scans the complete byte-bounded snapshot within original Steam birth and capture boundary', all(x in tracking for x in ['nativePrimaryProcessInventoryText','at<earliest||at>latest','nativePrimaryMaximumBytes=2U*1024U*1024U','bytes.size()>nativePrimaryMaximumBytes','result.rows.size()>32','0.0.0.0:0']))
-primaryRead=recovery[recovery.index('static NativePrimaryRead readNativePrimary('):recovery.index('static json nativePrimaryJoin(')]
-check('native primary read wrapper does not clip later primary updates or removals by line count', 'nativePrimaryProcessInventoryText(tail.bytes' in primaryRead and '20000' not in primaryRead and 'flag(tail.meta,"truncated")' in primaryRead)
+primaryParser=tracking[tracking.index('inline NativePrimaryProcessInventory nativePrimaryProcessInventoryText('):]
+check('native primary parser scans the complete byte-bounded snapshot within original Steam birth and capture boundary',
+      'nativePrimaryMaximumBytes=8U*1024U*1024U' in tracking and
+      all(x in primaryParser for x in ['at<earliest||at>latest','bytes.size()>nativePrimaryMaximumBytes','result.rows.size()>32','0.0.0.0:0']))
+primaryRead=recovery[recovery.index('static NativePrimaryRead nativePrimaryFromSource('):recovery.index('static json nativePrimaryJoin(')]
+check('native primary read wrapper does not clip later primary updates or removals by line count',
+      all(x in primaryRead for x in ['nativePrimaryProcessInventoryText(*source->observation.bytes,localSecond(client.created),localSecond(boundary))',
+          'flag(result.log,"truncated")','!source->complete','SteamLogReadPolicy::Raw']) and '20000' not in primaryRead)
 check('malformed, removed, nonlocal and incomplete native primary evidence cannot authorize the original', all(x in recovery for x in ['!tracker.complete||!primary.inventory.complete','if(row.removed)','if(!row.local)','row.pid==pid&&originalTracked']))
 check('unobserved primary fallback requires one exact tracker member and is not called verified', all(x in recovery for x in ['members==1&&originalTracked','unique-tracker-native-primary-unobserved','nativePrimaryVerified",false']))
 check('pre-sleep preferred and reverse joins require native primary allowance before YMCC one-PID validation', all(x in recovery for x in ['flag(preferredPrimary,"originalAllowed")','if(!flag(rowPrimary,"originalAllowed"))','nativePrimaryRejectedCandidates','!nativePrimaryAllowsOriginal(client,chosen,binding.appid,']))
@@ -349,7 +429,12 @@ check('R39 lifecycle capture comes from actual merged envelope before pipe write
 check('R39 command diagnostic capture excludes SUBMIT_FRAME', 'if (ymcc::inputChainCommand::supported(command))' in main and all(x in command for x in ['PREPARE_TARGET','RECREATE_TARGET','RELEASE_TARGET','SHUTDOWN']) and 'std::strcmp(c,"SUBMIT_FRAME")' not in command)
 check('R39 projection preserves request protocol namespace and consumption unknown', all(x in command for x in ['native-lifecycle-command-receipt','input-host-bound-protocol;not-current-shared-power','"gameInputUnverified",true','"steamConsumptionProven",false']))
 check('R39 accepted and rejected existing rows append diagnostic separately', 'append(acceptedLine,lifecycleCommandEvidence,response,true,expectedStatus)' in main and 'append(rejectedLine,lifecycleCommandEvidence,response,false,expectedStatus)' in main)
-check('R39 target lifetime changes at SDK object create and closes before release', 'Created(targetCreationAttempt, _controller)' in host and 'private bool ReleaseLocalLocked(out string detail)\n        {\n            _targetCreationLifetime?.ReleaseAttempt();' in host)
+release_start=host.index('private bool ReleaseLocalLocked(')
+close_lifetime=host.index('_targetCreationLifetime?.ReleaseAttempt();',release_start)
+create_sdk=host.index('return _context.CreateController(profile);',host.index('var targetCreationAttempt ='))
+check('R39 target lifetime changes at SDK object create and closes before disposal',
+      create_sdk<host.index('_targetCreationLifetime?.Created(targetCreationAttempt, _controller);',create_sdk)<host.index('if (!targetCreationPrepared)',create_sdk) and
+      release_start<close_lifetime<host.index('_controller.Dispose();',release_start)<host.index('_context.Dispose();',release_start))
 check('R39 failed prepare has finally-closing old diagnostic token', 'if (!targetCreationPrepared) _targetCreationLifetime?.Failure(targetCreationAttempt);' in host)
 check('R39 host reply append is bounded with original response fallback', 'TryAppend(response, envelope.Command, MaxMessageBytes) ?? response' in host and all(x in lifetime for x in ['MaximumEvidenceBytes = 2048','return originalResponse','LifecycleCommand(command)']))
 check('R39 host evidence has no OS incarnation or Steam ownership', all(x in lifetime for x in ['host-local-SDK-object-creation-lifetime-diagnostic-only','osIncarnationProven','sdkOwnershipProven','steamConsumptionProven','gameInputUnverified']))
@@ -359,10 +444,21 @@ focus=(root/'native/steam_native_focus_feedback.h').read_text('utf-8-sig')
 live=(root/'native/steam_live.js').read_text('utf-8-sig')
 check('R41 native feedback is requested only by independent original-instance link read', '{"operation","sleep.inspect"},{"appids",json::array({appid})},{"runningLinkRead",true},{"nativeFocusFeedbackRead",true}' in link and 'nativeFocusFeedbackRead' not in recovery and 'nativeFocusFeedbackRead' not in auto)
 check('R41 native callback comparisons cannot authorize linked or wake actions', 'compareNativeFocus(read,appid,game.pid)' in link and 'diagnostic-only-no-admission' in focus and 'originalInstanceReattached",false' in focus)
-check('R41 asynchronous native read retains original identity/epoch postflight', link.index('compareNativeFocus(read,appid,game.pid)')<link.index('const auto mergeIdentity')<link.index('originalIdentityBracketMatched')<link.index('state.observe(e)'))
+focus_read=link.index('compareNativeFocus(read,appid,game.pid)')
+identity_postflight=link[link.index('const auto finishReadIdentity='):focus_read]
+check('R41 asynchronous native read retains original identity/epoch postflight',
+      all(x in identity_postflight for x in ['e.game=mergeIdentity(e.game,identity(gameHandle.value',
+          'e.steam=mergeIdentity(e.steam,identity(clientHandle.value', 'e.configEpoch=g_sleepRecoveryAutoConfigEpoch.load()',
+          'SleepSteamRecovery::sameClientProcess(client,after)']) and
+      focus_read<link.index('finishReadIdentity();',focus_read)<link.index('const bool originalIdentityBracketMatched=',focus_read)<
+      link.index('detail["nativeFocusFeedback"]["originalIdentityBracketMatched"]=originalIdentityBracketMatched;',focus_read)<
+      link.index('state.observe(e)',focus_read))
 check('R41 read flag rejects setters and malformed flags before subscription', "typeof request.nativeFocusFeedbackRead !== 'boolean' || request.operation !== 'sleep.inspect' || request.runningLinkRead !== true" in live)
 check('R41 temporary native subscription is bounded and own cleanup failures quarantine new registrations', all(x in live for x in ['RegisterForFocusChangeEvents(observe)','unregister.call(subscription)','__ymccNativeFocusReadQuarantine','native-focus-callback-timeout','},1000)','if(result.callbackReceived)complete()']))
-check('R41 skips configuration RPCs only on typed independent read and refreshes UI snapshot after callback', 'inputSnapshot(request.runningLinkRead!==true)' in live and 'request.runningLinkRead===true?snapshot():before' in live)
+check('R41 skips configuration RPCs on typed independent read and refreshes UI snapshot after callback',
+      live.index('inputSnapshot(request.runningLinkRead!==true,{passiveInspect:request.operation===\'sleep.inspect\'})')<
+      live.index('request.nativeFocusFeedbackRead===true?await nativeFocusFeedbackRead():null')<
+      live.index('request.runningLinkRead===true?snapshot():before'))
 check('R42 exports computed transport contact after state observation', 'detail[\"transportConnected\"]=s.transportConnected' in link and link.index('state.observe(e)') < link.index('detail[\"transportConnected\"]=s.transportConnected') < link.index('publish(c,std::move(detail)'))
 check('R43 preserves transport contact through steamGameLink.get readout', 'const bool transportConnected=flag(result,\"transportConnected\")' in link and 'result[\"transportConnected\"]=transportConnected' in link and link.index('const bool transportConnected=flag(result,\"transportConnected\")') < link.index('result.update(base())') < link.index('result[\"transportConnected\"]=transportConnected'))
 check('R43 clears stale transport contact on freshness, user-off and epoch cancellation', 'if(!flag(result,\"fresh\")){result[\"contactConnected\"]=false;result[\"transportConnected\"]=false;' in link and 'current-link-read-not-fresh' in link and 'user-disabled' in link and 'config-epoch-changed' in link)

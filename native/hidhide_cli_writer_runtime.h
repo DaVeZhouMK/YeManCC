@@ -2,6 +2,7 @@
 #include "hidhide_cli_writer_store.h"
 #include "virtual_target_return_process.h"
 #include <memory>
+#include <string_view>
 
 // Called under the existing g_hidHideMx. This is an exact native CLI-writer
 // fence, not another virtual-controller state machine or target return owner.
@@ -25,6 +26,22 @@ namespace ymcc::hidHideCliWriterRuntime {
 namespace writer=ymcc::hidhideCliWriter;
 namespace process=ymcc::targetReturn::process;
 enum class JobState { Absent, Idle, Active, Unknown };
+enum class OwnedSettlementRoute { OtherCommand, NonzeroExit, Cleanup, PendingReap };
+static const char* normalCommandTag(std::wstring_view arguments) noexcept {
+    if(arguments==L"--dev-list")return "dev-list";
+    if(arguments==L"--app-list")return "app-list";
+    if(arguments==L"--cloak-state")return "cloak-state";
+    if(arguments==L"--inv-state")return "inv-state";
+    if(arguments==L"--dev-all")return "dev-all";
+    const auto verb=arguments.substr(0,arguments.find_first_of(L" \t"));
+    if(verb==L"--dev-hide")return "dev-hide";
+    if(verb==L"--dev-unhide")return "dev-unhide";
+    if(verb==L"--app-reg")return "app-reg";
+    if(verb==L"--app-unreg")return "app-unreg";
+    if(arguments==L"--cloak-on")return "cloak-on";
+    if(arguments==L"--cloak-off")return "cloak-off";
+    return "other";
+}
 }
 static ymcc::hidHideCliWriterRuntime::JobState hidHideCliWriterProbeJob(const std::string& name) {
     using State=ymcc::hidHideCliWriterRuntime::JobState;
@@ -37,15 +54,25 @@ static ymcc::hidHideCliWriterRuntime::JobState hidHideCliWriterProbeJob(const st
     return !known?State::Unknown:info.ActiveProcesses?State::Active:State::Idle;
 }
 namespace ymcc::hidHideCliWriterRuntime {
-static void note(const std::wstring& recordPath,const char* phase,const char* reason,const writer::Attempt* attempt=nullptr) noexcept {
-    try {appendNativeLifecycleLog("hidhide-cli-writer",{
+static void note(const std::wstring& recordPath,const char* phase,const char* reason,
+                 const writer::Attempt* attempt=nullptr,const char* successfulQuery=nullptr,
+                 const char* residentRoute=nullptr,const char* normalCommand=nullptr) noexcept {
+    // Successful read settlements have no resident sink when detail is off.
+    if(successfulQuery && !domainLogEnabled("virtual") && !domainLogEnabled("gyro"))return;
+    try {json detail={
         {"phase",phase},{"reason",reason},{"recordPath",W2U(recordPath)},
         {"attemptId",attempt?attempt->attemptId:std::string{}},
         {"parentPid",attempt?attempt->parent.pid:0},{"parentBirth",attempt?attempt->parent.creationTime:std::string{}},
         {"childPid",attempt&&attempt->child?attempt->child->pid:0},
         {"childBirth",attempt&&attempt->child?attempt->child->creationTime:std::string{}},
         {"jobName",attempt?attempt->jobName:std::string{}},
-        {"scope","CLI writer only; no target/physical-return/game proof"}});
+        {"scope","CLI writer only; no target/physical-return/game proof"}};
+        if(successfulQuery) detail["writerReadSettlementV1"]=successfulQuery;
+        else if(residentRoute) {
+            detail["writerResidentSettlementV1"]=residentRoute;
+            if(normalCommand)detail["writerNormalCommandV1"]=normalCommand;
+        }
+        appendNativeLifecycleLog("hidhide-cli-writer",detail);
     }catch(...){}
 }
 static std::unique_ptr<writer::Session> open() {
@@ -83,13 +110,19 @@ static bool clearSettled(writer::Session& session) {
     }
     note(session.recordPath(),"settled","exact-native-child-and-job-writer-quiescent",&attempt);return true;
 }
-static bool settleOwned(writer::Session& session,const std::string& id) {
+static bool settleOwned(writer::Session& session,const std::string& id,OwnedSettlementRoute route,
+                        const char* successfulQuery=nullptr,const char* normalCommand=nullptr) {
     const auto* record=session.record();if(!record)return false;
     if(!record->active)return true;
     if(record->active->attemptId!=id)return false;
     const auto attempt=*record->active;
     if(!session.settle(record->revision,id)){note(session.recordPath(),"deferred",session.error().reason.c_str(),&attempt);return false;}
-    note(session.recordPath(),"settled","exact-owned-CLI-root-and-subtree-exited",&attempt);return true;
+    const char* residentRoute=route==OwnedSettlementRoute::OtherCommand?"normal-other-command":
+        route==OwnedSettlementRoute::NonzeroExit?"normal-nonzero-exit":
+        route==OwnedSettlementRoute::PendingReap?"pending-reap":"cleanup";
+    const bool normal=route==OwnedSettlementRoute::OtherCommand||route==OwnedSettlementRoute::NonzeroExit;
+    note(session.recordPath(),"settled","exact-owned-CLI-root-and-subtree-exited",&attempt,successfulQuery,residentRoute,
+        normal?normalCommand:nullptr);return true;
 }
 static bool quiescent() {
     auto session=open();return session&&clearSettled(*session);

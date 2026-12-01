@@ -19,7 +19,7 @@ if (!$run.StartsWith($base+'\',[StringComparison]::OrdinalIgnoreCase)) {throw 'U
 $probe=$base
 while($probe -and $probe.Length -gt 3){if(Test-Path -LiteralPath $probe){if((Get-Item -LiteralPath $probe -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'REPARSE_TEST_ROOT'}};$probe=Split-Path -Parent $probe}
 New-Item -ItemType Directory -Path $run -Force|Out-Null
-$identityNames=@('native/main.cpp','native/update_config_state.h','native/update_download_resume.h','native/update_download_control.h','native/update_cache_maintenance.h','native/update_install_recovery.h','native/version.h','native/shared_game_media_capacity.h','native/sleep_power_state.h','native/sleep_power_revocation.h','native/http_request_deadline.h','deps/json/json.hpp')
+$identityNames=@('native/main.cpp','native/update_config_state.h','native/update_download_resume.h','native/update_download_routes.h','native/update_download_control.h','native/update_cache_maintenance.h','native/update_install_recovery.h','native/version.h','native/shared_game_media_capacity.h','native/sleep_power_state.h','native/sleep_power_revocation.h','native/http_request_deadline.h','deps/json/json.hpp')
 $sourceBefore=[ordered]@{}
 foreach($name in $identityNames){$candidate=Join-Path $project $name;if(Test-Path -LiteralPath $candidate -PathType Leaf){$sourceBefore[$name]=(Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash}}
 $sourceBefore['harness']=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
@@ -27,7 +27,7 @@ $sourceBefore['template']=(Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'u
 $main=[IO.File]::ReadAllText((Join-Path $project 'native\main.cpp'))
 $fixture=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'updater_resume_native_fixture.cpp'))
 function Slice([string]$Start,[string]$End){$a=$main.IndexOf($Start);$b=$main.IndexOf($End,$a+1);if($a -lt 0 -or $b -le $a){throw ('PRODUCTION_BOUNDARY_MISSING '+$Start)};return $main.Substring($a,$b-$a)}
-$fixture=$fixture.Replace('//__PRODUCTION_ACTIVITY_ADMISSION__',(Slice 'static bool updateBackgroundAdmitted() {' 'static std::mutex                        g_updateOperationMtx;'))
+$fixture=$fixture.Replace('//__PRODUCTION_ACTIVITY_ADMISSION__',(Slice 'static std::mutex g_updateBackgroundActivityMutex;' 'static std::mutex                        g_updateOperationMtx;'))
 $declaration=Slice 'struct DownloadAttemptResult {' 'static bool downloadFile('
 $fixture=$fixture.Replace('//__PRODUCTION_RESULT_DECLARATION__',$declaration)
 $transport=Slice 'static std::string queryWinHttpHeader(' 'static bool downloadFile('
@@ -50,6 +50,8 @@ if($a -lt 0 -or $b -le $a){throw 'PRODUCTION_HANDLER_BOUNDARY_MISSING'}
 $handler=$main.Substring($a+$start.Length,$b-$a-$start.Length)
 $handler=[regex]::Replace($handler,'\s*\}\);\s*$','')
 $fixture=$fixture.Replace('//__PRODUCTION_UPDATE_HANDLER__',$handler)
+$installAdmission=Slice '    ipc_on("app.installUpdate", [](const json& a) -> json {' '        wchar_t recoveryExe[32768]'
+$fixture=$fixture.Replace('//__PRODUCTION_INSTALL_ADMISSION__',($installAdmission.Replace('    ipc_on("app.installUpdate", [](const json& a) -> json {','')))
 $fixture=$fixture.Replace('//__PRODUCTION_PREDOWNLOAD_POLICY__',(Slice '// Dedicated updater policy;' 'static void reg_updater()'))
 # Same production file readers and state projection, independent of the normal
 # downloader's in-memory progress port. Only protected-journal IO is inert.

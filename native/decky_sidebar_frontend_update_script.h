@@ -75,7 +75,7 @@ inline const char* frontendUpdateScript(){return R"YMCCUPDATE(// One version-spe
       };
       // A retired socket cannot authorize an import. Only the same page and
       // router may use a remaining probe to read the enabled list again.
-      const waitForSocket = () => {state.phase='waiting-loader';retry(samePageOwner);};
+      const waitForLoader = () => {state.phase='waiting-loader';retry(samePageOwner);};
       const officialOwns = () => loader.plugins.some(p=>p?.name==='ymcc-sidebar') || loader.pluginReloadQueue?.some(p=>p?.name==='ymcc-sidebar');
       // The single official reload lock can belong to any plugin. It blocks
       // dispatch, but only a row for YMCC lets us hand off the attempt entirely.
@@ -101,8 +101,12 @@ inline const char* frontendUpdateScript(){return R"YMCCUPDATE(// One version-spe
         if(deadline!==null)host.clearTimeout(deadline);deadline=null;rejectRead=null;
         if(state.phase==='current')return;
         if(!samePageOwner())return stop('canceled');
-        if(!sameOwner())return waitForSocket();
-        if(readBlock())return stop('canceled');
+        if(!sameOwner())return waitForLoader();
+        const afterRead=readBlock();
+        // The reply belongs to the old registry snapshot. Discard it and use
+        // a remaining probe only for transient readiness on the same page.
+        if(afterRead==='official-version-pending'||afterRead==='official-registry-incomplete')return waitForLoader();
+        if(afterRead)return stop('canceled');
         if(fresh())return stop('current');
         if(officialOwns())return stop('official-load-in-progress');
         if(loader.reloadLock)return waitForOfficialLock();
@@ -132,7 +136,7 @@ inline const char* frontendUpdateScript(){return R"YMCCUPDATE(// One version-spe
         reportProbe('official-probe-error');
         if(state.dispatched)return stop('failed');
         if(!samePageOwner())return stop('canceled');
-        if(!sameOwner())return waitForSocket();
+        if(!sameOwner())return waitForLoader();
         retry(owner);
       }
     };

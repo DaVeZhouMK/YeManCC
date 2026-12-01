@@ -835,6 +835,22 @@ int wmain(int argc,wchar_t** argv){
         sameOperations=sameOperations&&oldOutcome==newOutcome&&oldState.source==state.source&&oldState.copied==state.copied&&oldState.creates==state.creates&&oldState.sizes==state.sizes&&oldState.reads==state.reads&&oldState.writes==state.writes&&oldState.inputCloses==state.inputCloses&&oldState.outputCloses==state.outputCloses&&oldState.deletes==state.deletes;
     }
     check("copy-observation-optional-port-preserves-all-original-api-sequences",sameOperations);
+    const auto tdpDigestRun=[&]{DWORD code=0;const bool ok=snapshot_fault::snapshotSharedLog(
+        L"C:/snapshot-source",L"C:/snapshot-destination",code,0,&observation,&sync,"tdpDetailWriterBoundary");
+        return std::pair{ok,code};};
+    constexpr size_t digestLimit=8*1024*1024;
+    copy_port::reset(Mode::normal);copy_port::state.source.assign(digestLimit,'x');outcome=tdpDigestRun();
+    observationJson=snapshotCopyEvidence(observation);
+    check("tdp-source-digest-includes-exact-size-limit-and-all-copy-chunks",outcome.first&&
+        observationJson["sourceReadDigest"]["state"]=="reported"&&observation.readCalls>1&&
+        copy_port::state.copied==copy_port::state.source);
+    copy_port::reset(Mode::normal);copy_port::state.source.assign(digestLimit+1,'y');outcome=tdpDigestRun();
+    observationJson=snapshotCopyEvidence(observation);
+    check("tdp-source-digest-above-size-limit-still-copies-all-bytes",outcome.first&&
+        observationJson["sourceReadDigest"]==json{{"state","size-limit"}}&&copy_port::state.copied==copy_port::state.source);
+    copy_port::reset(Mode::shortWrite);outcome=tdpDigestRun();observationJson=snapshotCopyEvidence(observation);
+    check("tdp-source-digest-short-write-never-publishes-a-complete-hash",!outcome.first&&outcome.second==ERROR_WRITE_FAULT&&
+        observationJson["sourceReadDigest"]==json{{"state","unavailable"}}&&!observation.copyComplete);
     const auto observedSource=root/L"observed-source.txt",observedTarget=root/L"observed-target.txt";put(observedSource,"{}\n{");
     check("copy-observation-real-partial-json-tail-copied-byte-exact",snapshotSharedLog(observedSource,observedTarget,error,0,&observation)&&observation.sourceBytesAtOpen==4&&observation.successfulReadBytes==4&&observation.successfulWriteBytes==4&&bytes(observedSource)=="{}\n{"&&bytes(observedTarget)=="{}\n{"&&stagedFileEvidence(observedTarget,"native-lifecycle.log")["partialOrInvalidTrailingRecord"].get<bool>());
     observation.sourceSizeKnown=true;observation.sourceBytesAtOpen=(1ULL<<53)+1;observation.successfulReadBytes=(1ULL<<53)+1;observationJson=snapshotCopyEvidence(observation);
@@ -894,7 +910,12 @@ def rotation_source(source=None, selection="rotation", archive_phase=None):
     prefix='#define YMCC_CAPTURE_FINALIZATION_ONLY 1\n' if archive_phase=='capture-finalization' else ''
     ports='#include "log_export_promotion_ports.inc"\n' if archive_phase=='promotion' else '#include "log_export_snapshot_work_ports.inc"\n' if archive_phase=='snapshot-work' else ''
     unports='\n#undef MoveFileExW\n#undef CreateFileW\n' if archive_phase=='promotion' else '\n#undef snapshotSharedLog\n#undef stagedFileEvidence\n#undef CopyFileW\n' if archive_phase=='snapshot-work' else ''
-    return prefix+PRELUDE+'\n'+ports+helper+unports+'\n'+tests
+    prelude = PRELUDE
+    if selection == 'rotation':
+        prelude = prelude.replace('#include "log_export_evidence.h"',
+            '#include "log_jsonl_boundary.h"\n#define private public\n#include "buffered_domain_log.h"\n'
+            '#undef private\n#include "log_export_evidence.h"', 1)
+    return prefix+prelude+'\n'+ports+helper+unports+'\n'+tests
 
 
 def run_shared_facts(output_dir: pathlib.Path, selection: str = 'shared-facts', archive_phase=None) -> int:
@@ -916,6 +937,54 @@ def run_shared_facts(output_dir: pathlib.Path, selection: str = 'shared-facts', 
     if compiled.returncode:print(compiled.stdout+compiled.stderr);return compiled.returncode
     tested=subprocess.run([str(exe),str(run/'fixtures 中文 空格')],cwd=run,capture_output=True,encoding='utf-8',errors='replace',timeout=45)
     save('result.json',tested.stdout);save('stderr.log',tested.stderr)
+    if selection == 'rotation' and tested.returncode == 0:
+        from log_lane_audit import audit_zip, prior_snapshot_copy_failure_record
+
+        result = json.loads(tested.stdout)
+        checks = []
+        for key, expected_boundary in (('writerBoundaryArchive', 'captured-under-writer-lock'),
+                                       ('tdpFlushFailureArchive', 'flush-failed')):
+            path = pathlib.Path(result[key])
+            with zipfile.ZipFile(path) as z:
+                name = 'tdp-detail.log'
+                files = json.loads(z.read('log-export-snapshot.json'))['files']
+                witnesses = [row for row in files if 'sourceReadDigest' in row.get('copyObservation', {})]
+                retained = z.read(name)
+                expected = {'state': 'reported', 'sha256': hashlib.sha256(retained).hexdigest()}
+            evidence = audit_zip(path, {'baseEvents': []})['commonEvidence']
+            view = evidence.get('tdpDetailSourceReadDigest', {})
+            checks.append(dict(archive=str(path), passed=(len(witnesses) == 1 and witnesses[0]['entry'] == name and
+                witnesses[0]['copyObservation'].get('tdpDetailWriterBoundary') == expected_boundary and
+                witnesses[0]['copyObservation']['sourceReadDigest'] == expected and view.get('state') == 'matches')))
+            flush = expected_boundary != 'flush-failed'
+            staged = [(row['entry'], row['stagedMalformedFileSha256']) for row in files
+                      if 'stagedMalformedFileSha256' in row]
+            staged_view = evidence.get('tdpDetailStagedDigestComparison')
+            checks.append(dict(archive=str(path), witness='stagedMalformedFileSha256', passed=(
+                staged == [(name, expected['sha256'])] and retained == (path.parent / ('expected-' + name)).read_bytes()
+                and view.get('invalidRowsMatchedToSourceRead') == 1 and isinstance(staged_view, dict)
+                and staged_view['state'] == 'matches' and staged_view['sourceReadToStaged'] == 'matches'
+                if flush else not staged and staged_view is None)))
+            carrier = 'tdp.log' if flush else 'tdp-detail.log'
+            field = 'tdpFlushAtSourceOpen'
+            expected_flush = dict(schema=1, flushReturned=flush, pendingRowsBefore=1,
+                                  failureObservationsBefore=0, failureObservationsAfter=int(not flush))
+            raw_flush = [(row['entry'], row['copyObservation'][field]) for row in files
+                         if field in row.get('copyObservation', {})]
+            copies = evidence['copyObservationEvidence']['rows']
+            projected = next(row[field] for row in copies if row['entry'] == carrier)
+            checks.append(dict(archive=str(path), witness=field, passed=(raw_flush == [(carrier, expected_flush)] and
+                projected == dict(state='reported', reported=expected_flush,
+                                  failureCounterIncreased=not flush, failureCounterAtLimit=False))))
+        carried = dict(ok=False, attempts=2, **result['tdpCopyFailures'])
+        prior = prior_snapshot_copy_failure_record(carried)
+        checks.append(dict(witness='prior-tdp-copy-failure', passed=bool(prior['value'] and
+            len(prior['value']['failures']) == 2 and all(
+                row['copyObservation'][field]['state'] == 'reported' for row in prior['value']['failures']))))
+        save('tdp-source-digest-checks.json', json.dumps(checks, indent=2))
+        if not all(row['passed'] for row in checks):
+            print(json.dumps(checks, indent=2))
+            return 2
     print(tested.stdout)
     return tested.returncode
 

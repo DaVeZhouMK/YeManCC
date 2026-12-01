@@ -125,6 +125,9 @@ function evaluate(file,imports={},rtssIoState=null) {
     return loaded.exports;
   };
   function requireActual(name){
+    // This launch fixture has no telemetry transport. Fail if the disabled port is used.
+    if(name==='../bug-report/availability')return {BUG_REPORTING_AVAILABLE:false};
+    if(name==='../bug-report/client')return {captureBug(){throw Error('Unexpected bug capture in launch fixture');},observeTdpCapability(){throw Error('Unexpected TDP diagnostic in launch fixture');}};
     if((options.rtssProcessIoOnly||defaultLinkedLaunch)&&name==='../../PowerControl/settings-baseline.json')return JSON.parse(selectedInput(path.join(repoRoot,'PowerControl/settings-baseline.json')).text);
     if(options.rtssProcessIoOnly && (name==='./powerLifecycleState'||name==='./bridge/powerLifecycleState'))return {onSharedPowerLifecycle:()=>()=>{}};
     if(Object.hasOwn(actualPaths,name))return loadActual(actualPaths[name]);if(Object.hasOwn(imports,name))return imports[name];if(name==='vue')return vue;throw Error('Unexpected import '+name);
@@ -457,8 +460,9 @@ await check('actual bridge initialization is observation-free',()=>{
 await check('actual power lifecycle subscriptions do not launch or observe Steam',async()=>{
   const {state}=fixture();
   assert.deepEqual([...state.subscriptions.keys()],['window.focus','power.lifecycleChanged','power.suspending','power.resuming','power.resumed',
-    'power.resume-ready','window.shown','window.restored','window.maximized','window.summoned','webview.recovering','gameMedia.resume-ready']);
-  for(const [event,set]of state.subscriptions)if(event.startsWith('power.')){
+    'power.pending','power.ready','power.resume-ready','fan.resume-ready','fan.suspending',
+    'window.shown','window.restored','window.maximized','window.summoned','webview.recovering','gameMedia.resume-ready']);
+  for(const [event,set]of state.subscriptions)if(event.startsWith('power.')||event.startsWith('fan.')){
     assert.equal(set.size,1,'one native listener for '+event);
     for(const listener of set)listener({generation:1});
   }

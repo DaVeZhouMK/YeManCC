@@ -8,7 +8,7 @@ import Slider from '@/components/Slider.vue';
 import Toggle from '@/components/Toggle.vue';
 import { gamepadFeedback, type LedFeedbackCapabilities } from '@/bridge/api';
 import { invoke } from '@/bridge/ipc';
-import { loadSettings, saveSettingsSection } from '@/bridge/settingsRepository';
+import { getSettingsRecoveryState, loadSettings, saveSettingsSection } from '@/bridge/settingsRepository';
 import { EDIT_REPEAT_BASE_MS } from '@/gamepad/sliderRepeat';
 
 interface LightingSettings {
@@ -42,7 +42,7 @@ const caps = ref<LedFeedbackCapabilities>({
 });
 let feedbackActive = false;
 let feedbackEpoch = 0;
-let feedbackLoaded = false;
+const feedbackLoaded = ref(false);
 let capabilitiesRequest = 0;
 const currentFeedbackSession = (epoch: number) => feedbackActive && epoch === feedbackEpoch;
 const capsError = ref('');
@@ -54,6 +54,8 @@ const feedbackSaveMessage = computed(() => feedbackSaveIssue.value === 'failed'
 let feedbackSaveRequest = 0;
 let feedbackSavePending = false;
 const ayaFeedback = computed(() => caps.value.machineFamily === 'ayanero');
+const ayaLightingLoading = computed(() => ayaFeedback.value && !feedbackLoaded.value);
+const feedbackLoadFailed = ref(false);
 const oemLightingSelected = computed(() => ayaFeedback.value && settings.value.lighting.ownership === 'oem');
 const ownershipBusy = ref(false);
 const ownershipOptions = computed(() => [
@@ -195,9 +197,14 @@ function clampPresetToCaps(): void {
 }
 
 async function loadFeedback(epoch: number): Promise<void> {
+  feedbackLoadFailed.value = false;
   try {
     const all = await loadSettings();
     if (!currentFeedbackSession(epoch)) return;
+    if (ayaFeedback.value && !getSettingsRecoveryState().persisted) {
+      feedbackLoadFailed.value = true;
+      return;
+    }
     const raw = all.gamepad?.feedback as Partial<FeedbackSettings> | undefined;
     const lighting = raw?.lighting as Partial<LightingSettings> | undefined;
     settings.value = {
@@ -216,9 +223,13 @@ async function loadFeedback(epoch: number): Promise<void> {
     };
   } catch {
     if (!currentFeedbackSession(epoch)) return;
+    if (ayaFeedback.value) {
+      feedbackLoadFailed.value = true;
+      return;
+    }
     settings.value = structuredClone(DEFAULT_FEEDBACK);
   }
-  feedbackLoaded = true;
+  feedbackLoaded.value = true;
   clampLedModeToCaps();
   clampPresetToCaps();
 }
@@ -242,7 +253,7 @@ async function refreshCapabilities(showLoading = false, epoch = feedbackEpoch): 
 }
 
 async function saveFeedback(): Promise<boolean> {
-  if (!feedbackActive) return false;
+  if (!feedbackActive || ayaLightingLoading.value) return false;
   const epoch = feedbackEpoch, request = ++feedbackSaveRequest;
   feedbackSavePending = true;
   try {
@@ -286,7 +297,7 @@ async function copyDiagnostics(): Promise<void> {
 }
 let ledApplyRequest = 0;
 async function applyLed(): Promise<void> {
-  if (!feedbackActive || !ledAvailable.value) return;
+  if (!feedbackActive || ayaLightingLoading.value || !ledAvailable.value) return;
   const epoch = feedbackEpoch;
   const request = ++ledApplyRequest;
   const light = settings.value.lighting;
@@ -326,7 +337,7 @@ async function applyLed(): Promise<void> {
 }
 
 async function onOwnership(value: string | number): Promise<void> {
-  if (!feedbackActive || ownershipBusy.value || !ayaFeedback.value) return;
+  if (!feedbackActive || ownershipBusy.value || !ayaFeedback.value || ayaLightingLoading.value || !ledAvailable.value) return;
   if (value !== 'ymcc' && value !== 'oem') return;
   if (value === 'oem' && caps.value.oemRestoreAvailable !== true) return;
   const epoch = feedbackEpoch, previous = settings.value.lighting.ownership;
@@ -351,7 +362,32 @@ async function onLightingChanged(): Promise<void> {
   await saveFeedback();
   if (currentFeedbackSession(epoch)) scheduleLedApply();
 }
-function onEnabled(value: boolean): void { settings.value.lighting.enabled = value; void onLightingChanged(); }
+async function onEnabled(value: boolean): Promise<void> {
+  if (!ayaFeedback.value) {
+    settings.value.lighting.enabled = value;
+    await onLightingChanged();
+    return;
+  }
+  if (!feedbackActive || ayaLightingLoading.value || !ledAvailable.value || ownershipBusy.value || oemLightingSelected.value) return;
+  const epoch = feedbackEpoch, previous = settings.value.lighting.enabled;
+  if (applyTimer !== undefined) { window.clearTimeout(applyTimer); applyTimer = undefined; }
+  ++ledApplyRequest;
+  settings.value.lighting.enabled = value;
+  ownershipBusy.value = true;
+  // Commit the explicit switch before writing; the slider debounce is not a switch receipt.
+  try {
+    const saved = await saveFeedback();
+    if (!saved) settings.value.lighting.enabled = previous;
+    if (!currentFeedbackSession(epoch)) return;
+    if (!saved) {
+      status.value = '灯光开关未保存，未发送本次灯光请求。';
+      return;
+    }
+    await applyLed();
+  } finally {
+    ownershipBusy.value = false;
+  }
+}
 function onOff(value: boolean): void { settings.value.lighting.off = !value; void onLightingChanged(); } // B1-ext: 模型正向（开=!off）
 function onPreset(value: string | number): void { settings.value.lighting.presetId = String(value); void onLightingChanged(); }
 function onMode(value: string | number): void { settings.value.lighting.mode = String(value); void onLightingChanged(); }
@@ -386,7 +422,7 @@ function activateFeedback(): void {
   if (feedbackActive) return;
   feedbackActive = true;
   const epoch = ++feedbackEpoch;
-  const initialize = !feedbackLoaded;
+  const initialize = !feedbackLoaded.value;
   void refreshCapabilities(true, epoch).then(async () => {
     if (!currentFeedbackSession(epoch)) return;
     if (initialize) await loadFeedback(epoch);
@@ -457,7 +493,7 @@ onBeforeUnmount(deactivateFeedback);
             label="震动强度"
             unit="%"
             :value-text="`${settings.vibrationStrength}%`"
-            :disabled="!vibrationAvailable"
+            :disabled="!vibrationAvailable || ayaLightingLoading"
             @update:model-value="onStrength"
             @commit="commitStrength"
           />
@@ -482,10 +518,11 @@ onBeforeUnmount(deactivateFeedback);
           </span>
         </div>
         <p v-if="!capsLoading && !ledAvailable && ledReasonText" class="unavailable-hint">{{ ledReasonText }}</p>
+        <p v-if="ayaFeedback && feedbackLoadFailed" class="unavailable-reason" role="status">未能读取已保存的灯光设置。</p>
         <div v-if="ayaFeedback" class="setting-field ownership-field">
           <span class="field-label">灯光来源</span>
           <Dropdown :model-value="settings.lighting.ownership" :options="ownershipOptions"
-            aria-label="灯光来源" :disabled="capsLoading || ownershipBusy || !ledAvailable"
+            aria-label="灯光来源" :disabled="capsLoading || ayaLightingLoading || ownershipBusy || !ledAvailable"
             color="accent" @update:model-value="onOwnership" />
         </div>
         <p v-if="oemLightingSelected" class="unavailable-hint">
@@ -498,8 +535,8 @@ onBeforeUnmount(deactivateFeedback);
                是否实际接管灯光能力。可交互；关 = 整灯熄灭。读取中标签显示"加载中"。 -->
           <Toggle
             :model-value="settings.lighting.enabled"
-            :label="capsLoading ? '加载中' : '启用控制'"
-            :disabled="capsLoading || !ledAvailable || ownershipBusy"
+            :label="capsLoading || (ayaLightingLoading && !feedbackLoadFailed) ? '加载中' : '启用控制'"
+            :disabled="capsLoading || ayaLightingLoading || !ledAvailable || ownershipBusy"
             @update:model-value="onEnabled"
           />
         </div>
@@ -514,7 +551,7 @@ onBeforeUnmount(deactivateFeedback);
             @update:model-value="onOff"
           />
         </div>
-        <template v-if="!capsLoading && ledAvailable">
+        <template v-if="!capsLoading && !ayaLightingLoading && ledAvailable">
           <div class="setting-field effect-field" :class="{ muted: !settings.lighting.enabled }">
             <span class="field-label">灯光效果</span>
             <Dropdown

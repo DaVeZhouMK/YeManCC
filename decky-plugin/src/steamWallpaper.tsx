@@ -33,10 +33,22 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
   const traceNow=()=>globalThis.performance?.now?.()??Date.now(),traceStarted=traceNow();
   const ordinary={count:0,limit:96,end:'trace-limit'},failures={count:0,limit:8,end:'failure-trace-limit'},
     foregroundLosses={count:0,limit:16,end:'foreground-loss-trace-limit'},
-    recoveries={count:0,limit:16,end:'recovery-trace-limit'},wakeReceipts={count:0,limit:16,end:'wake-receipt-trace-limit'};
+    recoveries={count:0,limit:16,end:'recovery-trace-limit'},wakeReceipts={count:0,limit:16,end:'wake-receipt-trace-limit'},
+    fallbackReceipts={count:0,limit:16,end:'video-fallback-trace-limit'},
+    foregroundRecoveryProbes={count:0,limit:16,end:'foreground-recovery-probe-trace-limit'},
+    foregroundRecoveryReceipts={count:0,limit:16,end:'foreground-recovery-trace-limit'},
+    foregroundVideoReceipts={count:0,limit:16,end:'foreground-recovery-video-trace-limit'};
+  // Foreground checks can fill their lane without hiding the actual outcome.
+  // On the next hint after five minutes, renew both budgets without a timer.
+  const recoveryTraceWindowMs=5*60_000;
+  let foregroundTraceWindow=traceStarted,fallbackTraceWindow=traceStarted;
   const trace=(stage:string,detail:Record<string,unknown>={})=>{
     // Card changes cannot exhaust the foreground-loss or wake receipt lanes.
-    const lane=stage==='background'?foregroundLosses:stage==='playback-failed'?failures:stage==='video-recovery'?recoveries:stage==='video-recovery-ready'?wakeReceipts:ordinary;
+    const lane=stage==='background'?foregroundLosses:stage==='playback-failed'?failures:stage==='video-recovery'?recoveries:stage==='video-recovery-ready'?wakeReceipts:
+      stage==='foreground-recovery-recheck'||stage==='foreground-recovery-skipped'?foregroundRecoveryProbes:
+      stage.startsWith('video-fallback-')?fallbackReceipts:
+      stage.startsWith('foreground-recovery-video-')?foregroundVideoReceipts:
+      stage.startsWith('foreground-recovery-')?foregroundRecoveryReceipts:ordinary;
     const {limit}=lane;if(lane.count>=limit)return;const ordinal=++lane.count;
     // Reserve the final record for explicit truncation. Silence after the
     // bounded trace is not evidence that playback or background work stopped.
@@ -52,9 +64,24 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
   if(!capable)return ()=>{};
   let disposed=false,transportAvailable=true,enabled=false,nativeAdmission=false,playbackKnown=false,needReady=true,wallpaperDemand=false,sequence=0,current:WallpaperSelection|null=null,currentSeq=0,currentVisible=false,currentOwner:any=null,frame:any=null,contextPending=false,resumeGeneration=0,stateRevision=0,stateOwner:string|null=null;
   const retiredStateOwners=new Set<string>();
+  const withdrawnReadyOwners=new Set<string>();
   let wakeReceipt:{owner:object;appId:string;started:number}|null=null;
+  let foregroundRecovery:{started:number;hintRevision?:number;seq?:number;owner?:object;videoStage?:'accepted'|'revealed'}|null=null;
+  const endForegroundRecovery=(reason:'route-inactive'|'selection-replaced')=>{
+    const receipt=foregroundRecovery;foregroundRecovery=null;
+    if(receipt?.seq!==undefined)trace('foreground-recovery-ended',{seq:receipt.seq,hintRevision:receipt.hintRevision,reason});
+  };
+  let fallbackReceipt:{seq:number;started:number;failedId:string;bindingRevision:number;originalId?:string}|null=null;
+  const noteForegroundVideo=(stage:'accepted'|'revealed',seq:number,owner:object)=>{
+    const receipt=foregroundRecovery;
+    if(!receipt||receipt.seq!==seq||receipt.owner!==owner||seq!==currentSeq||owner!==currentOwner||!currentVisible)return;
+    if(stage==='accepted'?receipt.videoStage!==undefined:receipt.videoStage!=='accepted')return;
+    receipt.videoStage=stage;
+    trace('foreground-recovery-video-'+stage,{seq,hintRevision:receipt.hintRevision,sinceHintMs:Math.round(traceNow()-receipt.started)});
+  };
   const noteVideoReveal=(shown:WallpaperVideoFrame,owner:object,timing:Record<string,unknown>)=>{
     trace('video-ready',{appId:shown.appId,seq:shown.contextSeq,...timing});
+    if(!disposed&&enabled&&nativeAdmission&&foregroundRecovery)noteForegroundVideo('revealed',shown.contextSeq,owner);
     if(!wakeReceipt||disposed||!enabled||!nativeAdmission||!currentVisible||currentOwner!==owner||
        wakeReceipt.owner!==owner||wakeReceipt.appId!==shown.appId||shown.contextSeq!==currentSeq)return;
     const {started}=wakeReceipt;wakeReceipt=null;
@@ -68,7 +95,15 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
   // Wallpaper frames update only their own surface. The Steam page rerenders
   // naturally from Steam props/state; this separate signal is teardown-only.
   const routeListeners=new Set<()=>void>();
-  const owners=new Map<any,{visible:()=>boolean;clear:()=>void}>();
+  const owners=new Map<any,{foreground:WallpaperForeground;visible:()=>boolean;clear:()=>void}>();
+  const wallpaperDom=new WeakSet<Node>();
+  const rememberWallpaperDom=(node:Node|null)=>{if(node)wallpaperDom.add(node);};
+  const changedNativeSelection=(record:MutationRecord)=>{
+    if(record.type!=='childList')return true;
+    for(let i=0;i<record.addedNodes.length;i++)if(!wallpaperDom.has(record.addedNodes[i]))return true;
+    for(let i=0;i<record.removedNodes.length;i++)if(!wallpaperDom.has(record.removedNodes[i]))return true;
+    return false;
+  };
   // Space identical, unacknowledged ready retries on existing events only.
   // First selection, changed intent, forced recovery and failed sends stay immediate.
   let readyContextSentAt:number|null=null;
@@ -85,7 +120,7 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
       });
     }else{const stop=stopBootstrapWait;stopBootstrapWait=null;stop?.();}
   }
-  const report=(selection:WallpaperSelection|null,owner:any,visible:boolean,force=false)=>{
+  const report=(selection:WallpaperSelection|null,owner:any,visible:boolean,force=false,hostReplaced=false)=>{
     if(disposed||!selection)return;
     // A forced transport/ready report may only revalidate its own visible route.
     // Unknown geometry is allowed; owners reject only a known hidden route.
@@ -108,8 +143,17 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
     // Keep the same selected asset through a recheck, without inventing a new ack.
     const keep=same&&visible&&nativeAdmission&&enabled&&playbackKnown&&transportAvailable&&!!frame?.entry;
     if(!keep){frame=null;if(currentOwner)owners.get(currentOwner)?.clear();}
+    fallbackReceipt=null;
     current=selection;currentVisible=visible;currentOwner=owner;currentSeq=++sequence;
-    contextPending=!client.sendWallpaper('wallpaper.context',{contextSeq:currentSeq,appId:selection.appId,name:selection.name,visible,requestReady:needReady});
+    contextPending=!client.sendWallpaper('wallpaper.context',{contextSeq:currentSeq,appId:selection.appId,name:selection.name,visible,requestReady:needReady},hostReplaced);
+    if(foregroundRecovery){
+      if(!visible)endForegroundRecovery('route-inactive');
+      else if(foregroundRecovery.owner&&foregroundRecovery.owner!==owner)endForegroundRecovery('selection-replaced');
+      else if(foregroundRecovery.seq===undefined||same){
+        if(!contextPending){foregroundRecovery.seq=currentSeq;foregroundRecovery.owner=owner;foregroundRecovery.videoStage=undefined;}
+        trace('foreground-recovery-context',{appId:selection.appId,seq:currentSeq,sent:!contextPending,hintRevision:foregroundRecovery.hintRevision});
+      }else endForegroundRecovery('selection-replaced');
+    }
     readyContextSentAt=needReady&&!contextPending?now:null;
     syncBootstrapWait();
     trace('context',{appId:selection.appId,seq:currentSeq,visible,sent:!contextPending});refresh();
@@ -117,6 +161,7 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
   // Late callbacks can only see the stopped gate for a retired document. The
   // active set keeps only live gates for message fan-out and plugin disposal.
   const foregrounds=new WeakMap<Document,WallpaperForeground>(),activeForegrounds=new Set<WallpaperForeground>();
+  const normalHomeMounts=new Set<(doc:Document)=>void>();
   const foregroundFor=(doc:Document)=>{
     const current=foregrounds.get(doc);if(current)return current;
     const next=new WallpaperForeground(doc,()=>activeForegrounds.delete(next));
@@ -125,6 +170,8 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
   if(host.document?.defaultView)foregroundFor(host.document);
   function Surface(props:any){
     const players=React.useRef(null);const output=React.useRef(null);const root=React.useRef(null);const owner=React.useRef({}).current;const [,update]=React.useState(0);const [visible,setVisible]=React.useState(false);const admitted=React.useRef(false);const [surface,setSurface]=React.useState(null);const inView=React.useRef(false);const [viewport,setViewport]=React.useState(null);const imageNode=React.useRef(null);const [imageReady,setImageReady]=React.useState(null);
+    const bindOutput=React.useCallback((node:HTMLDivElement|null)=>{output.current=node;rememberWallpaperDom(node);},[]);
+    const revisitSelection=React.useRef(null);
     React.useEffect(()=>{
       const node=root.current as HTMLElement|null;if(!node||disposed)return;const doc=node.ownerDocument,view=doc.defaultView;if(!view)return;
       const foreground=foregroundFor(doc);if(foreground.retired)return;
@@ -141,7 +188,7 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
         }catch{}return true;
       };
       const render=()=>update((n:number)=>n+1),reset=()=>players.current?.stop();listeners.add(render);resets.add(reset);
-      owners.set(owner,{visible:()=>foregroundFor(doc).localAllowed()&&routeVisible(),clear:()=>players.current?.clearCurrent()});
+      owners.set(owner,{foreground,visible:()=>foregroundFor(doc).localAllowed()&&routeVisible(),clear:()=>players.current?.clearCurrent()});
       const selectedInVisibleRoute=(nativeHolder?:Element|null)=>{
         const focused=doc.activeElement,other=focused?.closest('[data-ymcc-wallpaper-route]');
         if(other&&other!==route&&routeVisible(other))return null;
@@ -152,28 +199,52 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
           // either Home surface arrives before a card has keyboard focus.
           (props.page==='/library/home'&&classes.homeImages?selectionFromElement(nativeHolder===undefined?route?.querySelector('.'+classes.homeImages):nativeHolder):null);
       };
-      let nativeSelectionDeferred=false,readNativeSelection:(()=>WallpaperSelection|null)|undefined;
+      let nativeSelectionDeferred=false,readNativeSelection:(()=>WallpaperSelection|null)|undefined,pauseNativeSelection:(()=>void)|undefined;
+      const selectionSuspended=(veto:string|null)=>doc.visibilityState==='hidden'||veto==='document-suspended'||veto==='window-blurred'||veto==='screensaver';
+      const normalHome=props.page==='/library/home'&&!props.routeRoot;
+      let parkedRoute:MutationObserver|null=null;
+      const watchParkedRoute=(parked:boolean)=>{
+        if(!parked){parkedRoute?.disconnect();parkedRoute=null;return;}
+        if(parkedRoute||!route?.isConnected||typeof view.MutationObserver!=='function')return;
+        // A cold cached route has no background viewport observer yet.
+        // Watch its own CSS chain only until it can request foreground proof.
+        const watcher=new view.MutationObserver(()=>{
+          if(parkedRoute===watcher&&foreground.localAllowed()&&routeVisible())updateVisibility();
+        });
+        parkedRoute=watcher;
+        for(let element:Element|null=route;element;element=element.parentElement)
+          watcher.observe(element,{attributes:true,attributeFilter:['class','style','hidden']});
+      };
       const updateVisibility=(force=false)=>{
         const veto=foreground.localVeto()??(routeVisible()?null:'route-hidden');
+        if(selectionSuspended(veto))pauseNativeSelection?.();
+        if(normalHome){
+          const parked=veto==='route-hidden';
+          if(parked)nativeSelectionDeferred=true;
+          watchParkedRoute(parked);
+        }
         const local=veto===null,native=foreground.nativeAdmitted,show=local&&native,changed=admitted.current!==show;
         admitted.current=show;if(!show)players.current?.stop();setVisible(show);
         if(changed)trace(show?'foreground':'background',show?{page:props.page}:{page:props.page,veto:veto??'native-foreground-not-confirmed'});
         if(!local&&currentOwner===owner&&current)report(current,owner,false,force);
         if(local)roots.add(owner);else roots.delete(owner);bootstrap();
         if(!local)return;
-        if(nativeSelectionDeferred){
+        if(nativeSelectionDeferred||force&&(!currentOwner||currentOwner===owner)){
           nativeSelectionDeferred=false;
-          const selection=readNativeSelection?.();
+          const selection=readNativeSelection?readNativeSelection():selectedInVisibleRoute();
           if(selection){report(selection,owner,true,force);return;}
         }
         if(currentOwner===owner&&current)report(current,owner,true,force);
       };
       const offVisibility=foreground.subscribe(updateVisibility);
+      // A CSS-only return need not emit focus or remount a wallpaper portal.
+      revisitSelection.current=()=>{if(nativeSelectionDeferred)updateVisibility();};
       const focus=(event:any)=>{if(!belongs(event.target)||!routeVisible())return;foreground.revalidateFocus(event);updateVisibility();const selection=props.appId?{appId:String(props.appId),name:''}:selectionFromElement(event.target);if(selection){report(selection,owner,foreground.localAllowed()&&routeVisible());}};
       doc.addEventListener('focusin',focus,true);
       // HUD/QAM may already own the socket. Acquire wallpaper demand first;
       // no new connection event will replay an initial request on that socket.
-      updateVisibility();const initial=routeVisible()?selectedInVisibleRoute():null;
+      updateVisibility();const initiallyShown=routeVisible(),initial=initiallyShown?selectedInVisibleRoute():null;
+      if(normalHome&&!initiallyShown)nativeSelectionDeferred=true;
       // A mounted Steam route may still have no foreground admission or card.
       // Record the actual one-time gate values; do not poll or relax playback.
       trace('route-mounted',{page:props.page,documentVisibility:doc.visibilityState,documentFocused:doc.hasFocus(),foregroundAllowed:foreground.allowed(),routeVisible:routeVisible(),selectionFound:!!initial,connected:transportAvailable,playbackKnown,enabled});
@@ -186,26 +257,36 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
           const background=route?.querySelector('.'+classes.home!)??null;
           if(!nativeBound||holder!==watched||background!==watchedBackground){
             nativeBound=true;nativeObserver?.disconnect();watched=holder;watchedBackground=background;
-            if(holder)nativeObserver?.observe(holder,{childList:true,subtree:true,attributes:true,attributeFilter:['src','class']});
+            if(holder)nativeObserver?.observe(holder,{childList:true,subtree:true,attributes:true,attributeFilter:['src','class','data-appid']});
             if(background&&background!==holder)nativeObserver?.observe(background,{childList:true,subtree:!holder});
             if(route&&route!==holder&&route!==background)nativeObserver?.observe(route,{childList:true,subtree:!holder&&!background});
           }
           return holder;
         };
+        // These foreground vetoes have their own return events. Rebind and
+        // read the current holder once on return, including any replacement.
+        pauseNativeSelection=()=>{
+          if(nativeBound){nativeObserver?.disconnect();nativeBound=false;watched=watchedBackground=null;}
+          nativeSelectionDeferred=true;
+        };
         readNativeSelection=()=>selectedInVisibleRoute(watchNativeSelection());
-        nativeObserver=new view.MutationObserver(()=>{
-          if(disposed)return;
-          // Keep the existing observation armed, but collapse hidden DOM churn
-          // into one fresh holder read when this route becomes visible again.
-          if(!foreground.localAllowed()||!routeVisible()){nativeSelectionDeferred=true;return;}
+        nativeObserver=new view.MutationObserver(records=>{
+          // Unmounting our Home portal must not reclaim selection from Detail.
+          if(disposed||!records.some(record=>record.attributeName==='data-appid'?record.target===watched:changedNativeSelection(record)))return;
+          const veto=foreground.localVeto();
+          if(selectionSuspended(veto)){pauseNativeSelection?.();return;}
+          if(veto!==null||!routeVisible()){nativeSelectionDeferred=true;return;}
           nativeSelectionDeferred=false;
           const selection=readNativeSelection?.();
           // report() still checks ownership and visibility at the send boundary.
           if(selection)report(selection,owner,true);
         });
-        watchNativeSelection();
+        if(selectionSuspended(foreground.localVeto()))pauseNativeSelection();else watchNativeSelection();
       }
+      if(normalHome)for(const notify of normalHomeMounts){try{notify(doc);}catch{}}
       return foreground.own(retiring=>{
+        revisitSelection.current=null;
+        watchParkedRoute(false);
         nativeObserver?.disconnect();offVisibility();doc.removeEventListener('focusin',focus,true);
         admitted.current=false;players.current?.stop();
         const wasCurrent=currentOwner===owner;
@@ -226,32 +307,50 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
       let target:Element|null=null;
       // Undefined before the first read, null while watching the missing target.
       let parents:Element[]|null|undefined;
-      const observer=new View.MutationObserver(()=>find());
+       const couldRevealBackground=(records:MutationRecord[])=>{
+         for(const record of records){
+           if(record.type==='attributes'){
+             const node=record.target as Element;
+             if(node!==route&&route.contains(node)&&node.classList.contains(name))return true;
+             continue;
+           }
+           for(let i=0;i<record.addedNodes.length;++i){
+             const node=record.addedNodes[i];
+             if(node.nodeType!==1||!route.contains(node))continue;
+             const element=node as Element;
+             if(element.classList.contains(name)||element.querySelector(selector))return true;
+           }
+         }
+         return false;
+       };
+       const observer=new View.MutationObserver(records=>{if(parents!==null||couldRevealBackground(records))find();});
       const find=()=>{
-        if(target&&parents){
+         const stillBackground=target?.classList.contains(name)===true;
+         if(target&&parents&&stillBackground){
           let parent=target.parentElement,index=0;
           while(parent&&index<parents.length&&parent===parents[index]){parent=parent.parentElement;++index;}
           if(index===parents.length)return true;
         }
         // The same background can move within the route. Keep its portal,
         // but follow the new ancestors so the next replacement is observed.
-        const next=target&&route.contains(target)?target:route.querySelector(selector);
+         const next=target&&stillBackground&&route.contains(target)?target:route.querySelector(selector);
         if(!next&&parents===null)return false;
         if(next!==target||parents===undefined){target=next;setSurface(next);trace(next?'background-found':'background-waiting',{page:props.page});}
         observer.disconnect();
         if(next){
           // Only direct children along the current background's ancestor chain.
           // Game-card text/animation changes inside other branches are ignored.
+           observer.observe(next,{attributes:true,attributeFilter:['class']});
           parents=[];
           for(let parent=next.parentElement;parent;parent=parent.parentElement){
             parents.push(parent);
             observer.observe(parent,{childList:true});if(parent===route)break;
           }
         }else{
-          // A stalled Steam render may finish much later. Wait for its actual
-          // DOM insertion with no timeout or polling, only while this route is visible.
+           // Steam may insert a background or give an existing node the class.
+           // Filter these records before looking up the whole route again.
           parents=null;
-          observer.observe(route,{childList:true,subtree:true});
+           observer.observe(route,{childList:true,subtree:true,attributes:true,attributeFilter:['class']});
         }
         return !!next;
       };
@@ -269,6 +368,8 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
       let ended=false;
       const updateVisibility=(show:boolean)=>{
         if(ended)return;
+        // Refresh a deferred card before the old display can become visible.
+        if(show&&!inView.current)revisitSelection.current?.();
         inView.current=show;
         setViewport((previous:any)=>previous?.target===target&&previous.visible===show?previous:{target,visible:show});
         if(!show)players.current?.stop();
@@ -303,13 +404,32 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
         if(disposed||!enabled||!admitted.current||currentOwner!==owner||!currentVisible||failed.contextSeq!==currentSeq||failed.appId!==current?.appId)return false;
         const status=temporary?'playback-interrupted':'playback-failed';
         const sent=client.sendWallpaper('wallpaper.status',{contextSeq:failed.contextSeq,appId:failed.appId,assetId:failed.entry.assetId,bindingRevision:failed.entry.bindingRevision,status});
+        const sameFallback=temporary&&fallbackReceipt?.seq===failed.contextSeq&&
+          fallbackReceipt.failedId===failed.entry.assetId&&fallbackReceipt.bindingRevision===failed.entry.bindingRevision;
+        if(!sameFallback){
+          fallbackReceipt=null;
+          if(sent&&temporary){
+            const started=traceNow();
+            if(started-fallbackTraceWindow>=recoveryTraceWindowMs){fallbackTraceWindow=started;fallbackReceipts.count=0;}
+            if(fallbackReceipts.count<fallbackReceipts.limit)fallbackReceipt={seq:failed.contextSeq,started,failedId:failed.entry.assetId,bindingRevision:failed.entry.bindingRevision};
+          }
+        }
         trace('playback-failed',{appId:failed.appId,seq:failed.contextSeq,sent,...(temporary?{temporary:true}:{})});return sent;
       },{
         entrance,allowed:()=>admitted.current,presented:(shown,timing)=>noteVideoReveal(shown,owner,timing),
-        observeComposition:reserveComposition,
+        observeComposition:renewed=>!renewed&&reserveComposition()||!!foregroundRecovery&&foregroundRecovery.owner===owner&&foregroundRecovery.seq===currentSeq&&foregroundRecoveryReceipts.count<foregroundRecoveryReceipts.limit||
+          !!fallbackReceipt?.originalId&&fallbackReceipt.seq===currentSeq&&frame?.entry?.assetId===fallbackReceipt.originalId&&fallbackReceipts.count<fallbackReceipts.limit,
         composited:(shown,{sinceRevealMs,presentedFrames})=>{
           if(disposed||!enabled||!admitted.current||currentOwner!==owner||!currentVisible||shown.contextSeq!==currentSeq||shown.appId!==current?.appId)return;
-          host.console?.info?.('[YMCC:Wallpaper] '+JSON.stringify({stage:'video-compositor-submit',ordinal:++compositionReceipts,appId:shown.appId,seq:shown.contextSeq,sinceRevealMs,presentedFrames,sinceInstallMs:Math.round(traceNow()-traceStarted)}));
+          if(compositionReceipts<compositionLimit)host.console?.info?.('[YMCC:Wallpaper] '+JSON.stringify({stage:'video-compositor-submit',ordinal:++compositionReceipts,appId:shown.appId,seq:shown.contextSeq,sinceRevealMs,presentedFrames,sinceInstallMs:Math.round(traceNow()-traceStarted)}));
+          if(foregroundRecovery?.seq===shown.contextSeq&&foregroundRecovery.owner===owner){
+            trace('foreground-recovery-first-frame',{seq:shown.contextSeq,hintRevision:foregroundRecovery.hintRevision,sinceHintMs:Math.round(traceNow()-foregroundRecovery.started)});
+            foregroundRecovery=null;
+          }
+          if(fallbackReceipt?.seq===shown.contextSeq&&fallbackReceipt.originalId===shown.entry.assetId&&fallbackReceipt.bindingRevision===shown.entry.bindingRevision){
+            trace('video-fallback-first-frame',{appId:shown.appId,seq:shown.contextSeq,sinceRequestMs:Math.round(traceNow()-fallbackReceipt.started),presentedFrames});
+            fallbackReceipt=null;
+          }
         },
         recovering:(shown,detail)=>trace('video-recovery',{appId:shown.appId,seq:shown.contextSeq,...detail})
       });
@@ -328,13 +448,13 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
       return()=>{target.removeAttribute('data-ymcc-wallpaper-target');target.removeAttribute('data-ymcc-wallpaper-ready');};
     },[surface,active,props.page,displayed?.entry?.kind,imageKey,imageReady]);
     const nativeImage=props.page==='/library/home'?classes.homeImages:classes.detailImages;
-    const content=React.createElement(React.Fragment,null,active?React.createElement('style',null,`[data-ymcc-wallpaper-target="${props.page}"]{opacity:1!important}[data-ymcc-wallpaper-target="${props.page}"] .${nativeImage}{transition:opacity ${displayed?.entry.kind==='video'?wallpaperEntranceMs(entrance):0}ms ease-out!important}[data-ymcc-wallpaper-target="${props.page}"][data-ymcc-wallpaper-ready="true"] .${nativeImage}{opacity:0!important}@media(prefers-reduced-motion:reduce){[data-ymcc-wallpaper-target="${props.page}"] .${nativeImage}{transition:none!important}}`):null,
-      React.createElement('div',{ref:output,'data-ymcc-wallpaper-surface':props.page,style:{position:'absolute',inset:0,pointerEvents:'none',zIndex:0,overflow:'hidden'}},
+    const content=React.createElement(React.Fragment,null,active?React.createElement('style',{ref:rememberWallpaperDom},`[data-ymcc-wallpaper-target="${props.page}"]{opacity:1!important}[data-ymcc-wallpaper-target="${props.page}"] .${nativeImage}{transition:opacity ${displayed?.entry.kind==='video'?wallpaperEntranceMs(entrance):0}ms ease-out!important}[data-ymcc-wallpaper-target="${props.page}"][data-ymcc-wallpaper-ready="true"] .${nativeImage}{opacity:0!important}@media(prefers-reduced-motion:reduce){[data-ymcc-wallpaper-target="${props.page}"] .${nativeImage}{transition:none!important}}`):null,
+      React.createElement('div',{ref:bindOutput,'data-ymcc-wallpaper-surface':props.page,style:{position:'absolute',inset:0,pointerEvents:'none',zIndex:0,overflow:'hidden'}},
       active&&frame.entry.kind==='image'?React.createElement('img',{key:imageKey,ref:imageNode,src:frame.entry.url,alt:'',onLoad:imageLoaded,onError:imageFailed,style:{width:'100%',height:'100%',objectFit:frame.entry.playback?.fit||'cover',opacity:frame.opacity??0.64,filter:(frame.blur??0)>0?`blur(${frame.blur}px)`:'none'}}):null));
     return React.createElement(React.Fragment,null,React.createElement('span',{ref:root,style:{display:'none'}}),surface&&active?reactDom.createPortal(content,surface):null);
   }
   const patches:Array<{path:string;patch:any}>=[];
-  let offExtra=()=>{},offConnection=()=>{},disposeFallback=()=>{},bootstrap=()=>{},bootstrapInstalled=false;
+  let offExtra=()=>{},offConnection=()=>{},offRetry=()=>{},disposeFallback=()=>{},bootstrap=()=>{},bootstrapInstalled=false;
   function dispose(){
     if(disposed)return;disposed=true;
     // A stale Steam route may reject its own removal. Still release every
@@ -349,7 +469,7 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
     for(const reset of [...resets])cleanup(reset);resets.clear();
     frame=null;enabled=false;
     for(const listener of [...listeners])cleanup(listener);
-    cleanup(offExtra);cleanup(offConnection);
+    cleanup(offExtra);cleanup(offConnection);cleanup(offRetry);
     if(bootstrapInstalled)cleanup(()=>host.removeEventListener('ymcc-decky-bootstrap',bootstrap));
     for(const {path,patch} of patches)cleanup(()=>routerHook.removePatch(path,patch));patches.length=0;
     listeners.clear();owners.clear();roots.clear();
@@ -387,10 +507,52 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
   }
   offExtra=client.subscribeExtra((message:any)=>{
     if(!message||disposed||!transportAvailable)return;
+    if(message.type==='wallpaper-foreground-hint'){
+      const hintRevision=Number.isSafeInteger(message.hintRevision)&&message.hintRevision>=0?message.hintRevision:undefined;
+      const started=traceNow();
+      if(started-foregroundTraceWindow>=recoveryTraceWindowMs){
+        foregroundTraceWindow=started;
+        foregroundRecoveryProbes.count=foregroundRecoveryReceipts.count=foregroundVideoReceipts.count=0;
+      }
+      if((currentVisible&&nativeAdmission&&frame?.entry)||!activeForegrounds.size){
+        trace('foreground-recovery-skipped',{hintRevision,reason:activeForegrounds.size?'frame-current':'no-document'});return;
+      }
+      const recheck=(foreground:WallpaperForeground)=>foreground.recheckFromNativeHint((veto,settled)=>{
+        if(!veto){
+          // The last Ready could be the temporary sleep OFF. Only the host
+          // can replace it; ask again as part of the visible context request.
+          nativeAdmission=false;
+          if(!enabled){needReady=true;readyContextSentAt=null;}
+          if(foregroundRecoveryReceipts.count<foregroundRecoveryReceipts.limit)foregroundRecovery={started,hintRevision};
+        }
+        trace('foreground-recovery-recheck',{hintRevision,veto,settled});
+      });
+      if(activeForegrounds.size===1){for(const foreground of activeForegrounds)recheck(foreground);return;}
+      const mounted=new Set<WallpaperForeground>();
+      for(const owner of owners.values())mounted.add(owner.foreground);
+      const before=currentSeq;
+      for(const foreground of mounted)recheck(foreground);
+      // A mounted document that sent a visible request has handled this hint.
+      // Otherwise retain the original fallback for documents between mounts.
+      const handled=currentSeq!==before&&currentVisible&&!contextPending;
+      for(const foreground of activeForegrounds)if(!mounted.has(foreground)){
+        if(handled)foreground.cancelForegroundRecheck();else recheck(foreground);
+      }
+      return;
+    }
     if(message.type!=='wallpaper-ready'&&message.type!=='wallpaper')return;
     if(message.type==='wallpaper'&&(message.contextSeq!==currentSeq||message.appId&&message.appId!==current?.appId))return;
     if(message.type==='wallpaper-ready'&&message.contextSeq!==undefined&&message.contextSeq!==currentSeq)return;
     const owner=typeof message.stateOwner==='string'&&message.stateOwner?message.stateOwner:null;
+    if(!wallpaperDemand&&message.type==='wallpaper-ready'&&message.enabled===true){
+      if(message.contextSeq===undefined&&message.foreground!==true&&owner&&owner.length<=128&&stateOwner&&owner!==stateOwner&&
+         !retiredStateOwners.has(owner)&&!withdrawnReadyOwners.has(owner)&&withdrawnReadyOwners.size<8&&!currentVisible&&current&&currentOwner){
+        // An unscoped hello only prompts a withdrawn request. It cannot grant playback or passive demand.
+        withdrawnReadyOwners.add(owner);needReady=true;
+        trace('ready-recheck',{reason:'host-changed'});report(current,currentOwner,false,true,true);
+      }
+      return;
+    }
     const generation=Number(message.resumeGeneration);
     // Legacy wake ordering belongs to the renderer that published it. A new
     // owner's hint still needs the correlated Ready handshake below.
@@ -402,7 +564,7 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
         if(!needReady&&current&&currentOwner){needReady=true;trace('ready-recheck',{reason:'host-changed'});report(current,currentOwner,currentVisible,true);}return;
       }
       if(stateOwner){retiredStateOwners.add(stateOwner);if(retiredStateOwners.size>8)retiredStateOwners.delete(retiredStateOwners.values().next().value!);}
-      stateOwner=owner;stateRevision=0;resumeGeneration=0;wakeReceipt=null;
+      stateOwner=owner;withdrawnReadyOwners.clear();stateRevision=0;resumeGeneration=0;wakeReceipt=null;fallbackReceipt=null;
     }
     if(message.stateRevision!==undefined){
       const revision=Number(message.stateRevision);if(!Number.isSafeInteger(revision)||revision<=0)return;
@@ -418,13 +580,14 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
     // The host may send ready(OFF) and then a disabled empty frame. Keep
     // fencing and acknowledging both, but tear down the surface only once.
     const duplicateOff=playbackKnown&&!needReady&&!enabled&&frame===null&&!nativeAdmission&&message.foreground!==true&&message.enabled===false;
-    if(message.enabled===false)wakeReceipt=null;
+    if(message.enabled===false){wakeReceipt=null;foregroundRecovery=null;for(const foreground of activeForegrounds)foreground.cancelForegroundRecheck();}
     // A current host has already accepted this visible selection. Settle
     // its Ready request before foreground listeners can synchronously report it again.
     const acceptedSelection=message.type==='wallpaper-ready'&&message.enabled===true&&owner!==null&&
       Number.isSafeInteger(message.stateRevision)&&message.contextSeq===currentSeq&&currentVisible&&!contextPending;
     if(acceptedSelection){needReady=false;readyContextSentAt=null;}
-    nativeAdmission=message.foreground===true;for(const foreground of activeForegrounds)foreground.confirmNative(nativeAdmission);
+    nativeAdmission=message.foreground===true;if(!nativeAdmission||message.enabled===false)fallbackReceipt=null;
+    for(const foreground of activeForegrounds)foreground.confirmNative(nativeAdmission);
     if(message.type==='wallpaper-ready'){playbackKnown=true;needReady=false;readyContextSentAt=null;if(duplicateOff)return;
       trace('ready',{enabled:message.enabled===true});const changed=enabled!==(message.enabled===true);enabled=message.enabled===true;
       const resumed=enabled&&Number.isSafeInteger(generation)&&generation>resumeGeneration;
@@ -441,24 +604,41 @@ export function installSteamWallpaper({host,react:React,reactDom,ui,routerHook,c
     if(message.enabled===true&&!enabled&&(playbackKnown||message.stateRevision!==undefined))return;
     playbackKnown=true;needReady=false;readyContextSentAt=null;if(duplicateOff&&message.entry===null)return;
     enabled=message.enabled===true;if(!enabled)resetPlayers();
-    if(!enabled||!nativeAdmission||!message.entry){trace('frame-empty',{appId:current?.appId,seq:currentSeq,enabled,status:typeof message.status==='string'?message.status.slice(0,64):undefined});frame=null;refresh();return;}
+    if(!enabled||!nativeAdmission||!message.entry){
+      const detail={appId:current?.appId,seq:currentSeq,enabled,status:typeof message.status==='string'?message.status.slice(0,64):undefined};
+      trace('frame-empty',detail);if(foregroundRecovery?.seq===currentSeq)trace('foreground-recovery-frame-empty',{...detail,hintRevision:foregroundRecovery.hintRevision});
+      frame=null;refresh();return;
+    }
     const entry=message.entry;
     if(!validEntry(entry)){trace('frame-rejected',{appId:current?.appId,seq:currentSeq});return;}
+    if(entry.kind==='video'&&foregroundRecovery)noteForegroundVideo('accepted',currentSeq,currentOwner);
+    // The host tags the original selected for this exact temporary failure.
+    // This is diagnostic only; the existing frame and foreground checks own playback.
+    if(fallbackReceipt?.originalId&&entry.assetId!==fallbackReceipt.originalId)fallbackReceipt=null;
+    if(fallbackReceipt?.seq===currentSeq&&!fallbackReceipt.originalId&&message.fallbackFromAssetId===fallbackReceipt.failedId&&
+       entry.kind==='video'&&entry.reducedPlayback!==true&&entry.assetId!==fallbackReceipt.failedId&&entry.bindingRevision===fallbackReceipt.bindingRevision){
+      fallbackReceipt.originalId=entry.assetId;
+      trace('video-fallback-original',{appId:current?.appId,seq:currentSeq,sinceRequestMs:Math.round(traceNow()-fallbackReceipt.started)});
+    }
     const same=frame?.contextSeq===message.contextSeq&&frame?.entry?.url===entry.url&&frame?.entry?.assetId===entry.assetId&&frame?.entry?.revision===entry.revision&&frame?.entry?.bindingRevision===entry.bindingRevision&&frame?.entry?.recoverOriginal===entry.recoverOriginal&&frame?.opacity===message.opacity&&frame?.blur===message.blur&&JSON.stringify(frame?.entry?.playback)===JSON.stringify(entry.playback);
     frame=message;if(!same){trace('frame',{appId:current?.appId,seq:currentSeq,kind:entry.kind});refresh();}
   });
-  offConnection=client.subscribe(state=>{transportAvailable=state.connected;if(!state.connected){wakeReceipt=null;nativeAdmission=false;for(const foreground of activeForegrounds)foreground.confirmNative(false);playbackKnown=false;needReady=true;readyContextSentAt=null;resetPlayers();frame=null;enabled=false;resumeGeneration=0;stateRevision=0;stateOwner=null;retiredStateOwners.clear();refresh();}else if(current&&currentOwner)report(current,currentOwner,currentVisible,true);},{connectionOnly:true});
+  offRetry=client.subscribeWallpaperRetry?.(seq=>{
+    if(currentSeq===seq&&currentVisible&&current&&currentOwner&&owners.get(currentOwner)?.visible())report(current,currentOwner,true,true);
+  })??offRetry;
+  offConnection=client.subscribe(state=>{transportAvailable=state.connected;if(!state.connected){wakeReceipt=null;foregroundRecovery=null;fallbackReceipt=null;nativeAdmission=false;for(const foreground of activeForegrounds){foreground.cancelForegroundRecheck();foreground.confirmNative(false);}playbackKnown=false;needReady=true;readyContextSentAt=null;resetPlayers();frame=null;enabled=false;resumeGeneration=0;stateRevision=0;stateOwner=null;retiredStateOwners.clear();withdrawnReadyOwners.clear();refresh();}else if(current&&currentOwner)report(current,currentOwner,currentVisible,true);},{connectionOnly:true});
   bootstrap=()=>{
     const wanted=!disposed&&roots.size>0&&host.__YMCC_DECKY_MIRROR__?.wallpaperProtocol===1&&host.__YMCC_DECKY_MIRROR__?.revoked!==true;
     if(wanted&&!wallpaperDemand){needReady=true;readyContextSentAt=null;}wallpaperDemand=wanted;
     client.setPassiveDemand('wallpaper',wanted);
     // A late bootstrap can grant demand without opening a new socket. Retry
     // only a context that was not accepted; ordinary focus/DOM updates stay idle.
-    if(wanted&&transportAvailable&&contextPending&&current&&currentOwner)report(current,currentOwner,currentVisible,true);
+    if(wanted&&transportAvailable&&contextPending&&currentVisible&&current&&currentOwner)report(current,currentOwner,true,true);
     syncBootstrapWait();
   };
   bootstrapInstalled=true;host.addEventListener('ymcc-decky-bootstrap',bootstrap);bootstrap();
-  disposeFallback=installWallpaperRouteFallback({host,react:React,reactDom,ui,routerHook,homeRootClass:classes.homeRoot,Surface,isDisposed:()=>disposed,trace});
+  const watchHomeMount=(notify:(doc:Document)=>void)=>{normalHomeMounts.add(notify);return()=>normalHomeMounts.delete(notify);};
+  disposeFallback=installWallpaperRouteFallback({host,react:React,reactDom,ui,routerHook,homeRootClass:classes.homeRoot,Surface,isDisposed:()=>disposed,trace,watchHomeMount});
     return dispose;
   }catch(error){try{dispose();}catch{}throw error;}
 }

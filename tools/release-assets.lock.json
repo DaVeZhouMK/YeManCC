@@ -104,14 +104,14 @@
       "releasePath": "pawnio/YeManTdpCtl.exe",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/YeManTdpCtl.exe",
       "fallbackPath": "PowerControl/pawnio/YeManTdpCtl.exe",
-      "sha256": "F5EE44488DFEB34948F90F93B0DAA4B41B6B43F38FECB84F5E6EECA844CB2402"
+      "sha256": "D6B5C1240DBD1E4C053F911E493C8C9D8937EFB61A16C778FE00EB98104F86F8"
     },
     {
       "component": "PawnIO",
       "releasePath": "pawnio/_internal/base_library.zip",
       "assetPath": "ThirdParty/Bundled/PawnIO-Current/_internal/base_library.zip",
       "fallbackPath": "PowerControl/pawnio/_internal/base_library.zip",
-      "sha256": "6B87FB61F62ADF00BC36454CC7100C885EBF4732D1D926EF7397DD331C0A80F8"
+      "sha256": "DD1CDC10F9966D75A3651EB43B3683F5F829AAEEA1A81AD5C872AC142CFA44D5"
     },
     {
       "component": "PawnIO",

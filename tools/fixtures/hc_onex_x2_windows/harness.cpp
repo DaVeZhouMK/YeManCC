@@ -750,7 +750,109 @@ static void completionLivePoll() {
     retirementPoll(t,4352);completionIs(t,true);staysStopped(t,4353);
 }
 
+static ymcc::sleeppower::SharedPowerV1 readPower;
+static bool captureReadPower(ymcc::sleeppower::SharedPowerV1& out) noexcept {
+    out = readPower;
+    return ymcc::sleeppower::powerAdmitted(out);
+}
+static void readPowerScope() {
+    test::section="reader-power-scope";
+    oneDevice(); p::WindowsTransport t;
+    readPower.generation=initialContext.power;
+    readPower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+    readPower.suspendSerial=3; readPower.observedNotificationSequence=10;
+    t.request(p::Model::X2,initialContext,reportLayout,startAt);
+    t.tick(startAt,nullptr,nullptr,captureReadPower);
+    auto& oldRead=mock::pending(false);
+    ++readPower.suspendSerial; ++readPower.observedNotificationSequence;
+    mock::complete(oldRead,true,oldRead.size,ERROR_SUCCESS,frame(0x22));
+    t.tick(startAt+1,nullptr,nullptr,captureReadPower);
+    check(!t.popEvent(),"old read cannot publish an edge");
+    eq(t.snapshot().rearBits,std::uint8_t{0},"old DOWN cannot consume the next current DOWN");
+    auto& newRead=mock::pending(false);
+    mock::complete(newRead,true,newRead.size,ERROR_SUCCESS,frame(0x22));
+    t.tick(startAt+2,nullptr,nullptr,captureReadPower);
+    const auto event=t.popEvent();
+    check(event&&!t.popEvent(),"current repeated DOWN publishes exactly once without rebinding");
+    check(ymcc::sleeppower::samePowerRevocation(event->observationPower,readPower),"next read yields current observation");
+    drain(t);
+}
+static unsigned reinitPermissionChecks;
+static bool withdrawPreparedReinit() { return ++reinitPermissionChecks == 1; }
+static void reinitPowerScope() {
+    test::section="reinit-power-scope";
+    enum class Boundary { Queued, Prepared, Submitted };
+    for (auto boundary : {Boundary::Queued, Boundary::Prepared, Boundary::Submitted}) {
+        oneDevice(); p::WindowsTransport t;
+        readPower={}; readPower.generation=initialContext.power;
+        readPower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+        auto step=[&](Time now){t.tick(now,nullptr,nullptr,captureReadPower);};
+        t.request(p::Model::X2,initialContext,reportLayout,0); step(0);
+        for (Time now : {4000u,4050u,4100u}) {
+            step(now); mock::complete(mock::pending(true),true); step(now);
+        }
+        auto status=[&](Time now){auto& r=mock::pending(false);mock::complete(r,true,r.size,ERROR_SUCCESS,statusFrame(r.size));step(now);};
+        status(4150);
+        if (boundary == Boundary::Prepared) {
+            reinitPermissionChecks = 0;
+            t.tick(4350,withdrawPreparedReinit,nullptr,captureReadPower);
+            eq(reinitPermissionChecks,2u,"permission changes at the final write check");
+            eq(mock::w.writesCalled,3u,"withdrawn prepared retry never reaches the device");
+            eq(t.snapshot().reinitializations,0u,"withdrawn prepared retry does not consume a retry");
+        }
+        if (boundary == Boundary::Submitted) step(4350);
+        ++readPower.suspendSerial;
+        if (boundary == Boundary::Submitted) {
+            mock::complete(mock::pending(true),true);step(4351);step(4401);
+            eq(mock::w.writesCalled,5u,"old active plan settles then starts one new first page");
+            eq(mock::pending(true).retained,expectedPage(p::Model::X2,0,64),"active plan restarts from first page");
+            eq(t.snapshot().reinitializations,1u,"restart preserves the original retry count");
+        } else {
+            step(4350);
+            eq(mock::w.writesCalled,3u,"old delayed status cannot cause a configuration write");
+            // The read started before the boundary settles first. The following status is current.
+            status(4351);status(4352);step(4552);
+            eq(mock::w.writesCalled,4u,"current status starts a new configuration once");
+            eq(t.snapshot().reinitializations,1u,"expired status does not consume a retry");
+        }
+        drain(t);
+    }
+}
+static void pendingReadAcrossPowerScope() {
+    test::section="pending-reader-power-scope";
+    for (const bool cancelWins : {false, true}) {
+        oneDevice(); p::WindowsTransport t;
+        readPower={}; readPower.generation=initialContext.power;
+        readPower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+        auto step=[&](Time now){t.tick(now,nullptr,nullptr,captureReadPower);};
+        t.request(p::Model::X2,initialContext,reportLayout,startAt);step(startAt);
+        auto& old=mock::pending(false);
+        readPower.flags=ymcc::sleeppower::kKnown;step(startAt+1);
+        eq(old.cancellations,0u,"readback without current admission does not cancel a healthy reader");
+        readPower.flags|=ymcc::sleeppower::kHardwareAllowed;++readPower.suspendSerial;
+        mock::w.cancelSucceeds=cancelWins;
+        step(startAt+2);step(startAt+3);
+        eq(old.cancellations,1u,"cancel old overlapped read exactly once on confirmed new scope");
+        eq(mock::w.readsCalled,1u,"new read waits for the old operation to settle");
+        if(cancelWins) mock::complete(old,false,0,ERROR_OPERATION_ABORTED);
+        else mock::complete(old,true,old.size,ERROR_SUCCESS,frame(0x22));
+        step(startAt+4);
+        check(!t.popEvent(),"old cancel or late success generates no event");
+        eq(t.snapshot().phase,p::Phase::Live,"read completion keeps the current device live");
+        eq(mock::w.dataOpens,1u,"reader recovery does not rebind the device");
+        auto& current=mock::pending(false);
+        mock::complete(current,true,current.size,ERROR_SUCCESS,frame(0x22));
+        step(startAt+5);
+        const auto first=t.popEvent();
+        check(first && !t.popEvent() && ymcc::sleeppower::samePowerRevocation(first->observationPower,readPower),
+              "first newly submitted read publishes one current event");
+        drain(t);
+    }
+}
 static const Case cases[]={
+    {"pending-reader-power-scope",pendingReadAcrossPowerScope},
+    {"reinit-power-scope",reinitPowerScope},
+    {"reader-power-scope",readPowerScope},
     {"completion-live-poll",completionLivePoll},
     {"completion-write-timeout",completionWriteTimeout},{"completion-pending-close-retry",completionPendingCloseRetry},
     {"completion-observation",completionObservation},

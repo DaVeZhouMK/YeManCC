@@ -864,7 +864,7 @@ static void fullPipeQueuedInitialAuthorityCase(const char* reason,bool replaceRe
 #include "prepare_ack_cases.inc"
 #include "ps_return_cases.inc"
 
-static void fullPipePsProtectedCycleCase(const std::string& variant="central",const std::string& family="ROG"){
+static void fullPipePsProtectedCycleCase(const std::string& variant="central",const std::string& family="ROG",bool probeAfterReturn=false){
  seed();fixtureFullPipe=true;fixtureWireCapture=variant.rfind("receipt-",0)==0;fixturePsSameInstanceNames=false;fullPipeFault=(variant=="wake-pc-retry-transient"||variant=="wake-pc-retry-source-timeout")?"recreate-output-stop-twice":variant.rfind("wake-pc-retry-",0)==0?"recreate-output-stop-always":"none";
  g_inputReady=true;g_powerLifecycle=PowerLifecycle::Ready;g_inputHostPowerAdmissionRevoked=false;g_sleepRecoveryOutputWanted=true;
  const int controlledFamily=family=="MSI"?0:(family=="GPD"||family=="PC")?2:1;
@@ -1033,6 +1033,20 @@ static void fullPipePsProtectedCycleCase(const std::string& variant="central",co
   if(fullPipeSpawnCount==oldSpawns+2){const auto child=fullPipeChildOutcome();cases.back()["managedReceipt"]=child;if(family=="MSI")fullPipeMsiObserveReleasedPhysicalReturn(child,"normal-PS-OFF-released-MSI-XInput");check(child.value("nativeObservedProcessExit",false)&&child.value("finalCleanupOk",false),"replacement Host also exits naturally with actual owned cleanup");}
   fullPipeDrainQueuedLifecycle();fullPipeWaitForPlayerLock(off,targetDocument("dualsense-edge",2));if(family=="MSI")fullPipeCheckUniqueOffFinal(closing.requestId,true);
   check(!g_inputHostProcess&&!g_inputHostReleaseQuarantined&&!g_hidHideVisibilityJournal.active,"dead-Host wake case ends without target visibility or process ownership debt");
+  if(probeAfterReturn){
+   const auto closed=[](){return !g_realStickTest.virtualTargetEnabled&&inputHostConfiguredPersona()=="disabled"&&
+    !g_inputHostProcess&&!g_inputHostPrepared&&!g_inputHostReleaseQuarantined&&!g_hidHideVisibilityJournal.active&&
+    fullPipeChildObservers.empty()&&g_inputHostLifecycleWorkQueue.empty()&&!g_wakeRescanRequested.load();};
+   if(restarted&&closed()&&currentPowerGeneration()==wakeGeneration){
+    const auto before=fixtureEvents.size();const auto spawns=fullPipeSpawnCount,hides=fixtureWakeHideCalls,recreates=fullPipeRecreateCommands();
+    const auto sequence=g_inputHostSequence;
+    inputHostRequestWakeRescan(wakeGeneration);inputHostConsumeWakeRescan();
+    {FullPipeWakeIoScope io;fullPipeDrainQueuedLifecycle();}
+    cases.back()["lateWakeAfterReturn"]={{"firstEventIndex",before},{"powerGeneration",wakeGeneration}};
+    check(closed()&&fullPipeSpawnCount==spawns&&fixtureWakeHideCalls==hides&&fullPipeRecreateCommands()==recreates&&g_inputHostSequence==sequence,
+     "same-power wake delivered after PC OFF return cannot reopen owned output");
+   }else check(false,"same-power wake delivered after PC OFF return cannot reopen owned output");
+  }
   cases.back()["currentPowerAck"]=fresh;cases.back()["nativeEvents"]=fixtureEvents;fixtureFullPipe=false;return;
  }
  if(variant.rfind("release-budget-",0)==0){

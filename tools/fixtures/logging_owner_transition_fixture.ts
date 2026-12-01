@@ -67,6 +67,18 @@ async function scenario(name:string,run:()=>void|Promise<void>,verify:(rows:any[
 }
 try{
  const engine=await import('../../src/gamepad/engine');
+ const sharedPower=await import('../../src/bridge/powerLifecycleState');
+ let coalesceFocusReadmission=false;
+ const publishSameScope=(change:Partial<typeof power>={})=>{
+   power={...power,...change,publicationRevision:power.publicationRevision+1};
+   emit('ipc:power.lifecycleChanged',power);
+ };
+ const stopEarlierPower=mode==='candidate'?sharedPower.onSharedPowerLifecycle(state=>{
+   if(coalesceFocusReadmission&&state.hardwareWritesAllowed===false){
+     coalesceFocusReadmission=false;
+     publishSameScope({hardwareWritesAllowed:true});
+   }
+ }):()=>{};
  const options={router:{currentRoute:{value:{path:'/fixture'}},push:async()=>{business.push(['router-push']);}},onAction:(label:string)=>business.push(['onAction',label])};
  const errorRingBefore=readFrontendErrorLog().length;
  await scenario('mount',()=>{engine.startGamepad(options as any);},rows=>check('mount-after-call-has-returned-game-consumer',rows.some(q=>q.stage==='engine-start'&&isAfter(q)&&q.owner==='game-consumer'&&q.sourceAdmission===true&&q.sourcePresent===true)));
@@ -157,8 +169,28 @@ try{
       check('current focus recovery runs once and duplicate Ready stays quiet',focusScans===scans+1&&focusTimers.size===0);
      }
    },rows=>check('focus recovery never replays the applied owner reset',!rows.some(q=>q.trigger==='gamepad-restart')));
+   wake();
+   await settle();
+   await scenario('coalesced-wake-focus-readmission',()=>{
+     const original=[...focusTimers].at(-1),scans=focusScans;
+     assert(original,'public Ready must schedule focus recovery');
+     publishSameScope();
+     check('ordinary Ready retains the pending focus timer',focusTimers.has(original[0]));
+     const revision=sharedPower.getSharedPowerLifecycle()?.admissionRevision??0;
+     coalesceFocusReadmission=true;
+     publishSameScope({hardwareWritesAllowed:false});
+     check('same scope reopened with a newer public admission',!coalesceFocusReadmission&&
+       sharedPower.getSharedPowerLifecycle()?.admissionRevision===revision+1);
+     const retry=[...focusTimers].at(-1);
+     check('coalesced denial replaces only the retired focus timer',focusTimers.size===1&&retry?.[0]!==original[0]);
+     original[1]();
+     check('coalesced denial fences the old focus callback',focusScans===scans);
+     if(retry){focusTimers.delete(retry[0]);retry[1]();}
+     check('reopened admission recovers focus once',focusScans===scans+1&&focusTimers.size===0);
+   },rows=>check('coalesced focus readmission does not restart the owner',!rows.some(q=>q.trigger==='gamepad-restart')));
   }
  }
+ stopEarlierPower();
  await scenario('call-throws',()=>{throwStart=true;try{emit('ipc:window.focus');business.push(['unexpected-no-throw']);}catch(e){business.push(['original-throw',(e as Error).message]);}finally{throwStart=false;}},rows=>check('original-call-throw-never-fabricates-after-call-result',rows.some(q=>q.phase==='before-call')&&!rows.some(isAfter)));
  await scenario('diagnostic-snapshot-failure',()=>{ports.throwSnapshot=true;emit('ipc:window.focus');ports.throwSnapshot=false;},rows=>check('diagnostic-snapshot-failure-does-not-block-original-call',rows.length===0&&ownerCalls.at(-1)?.method==='start'&&!ownerCalls.at(-1)?.threw));
  const prior=traces.length;

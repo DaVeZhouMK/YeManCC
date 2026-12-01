@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <algorithm>
 #include <utility>
@@ -21,6 +22,8 @@ inline constexpr std::size_t max_snapshot_bytes = 256 * 1024;
 inline constexpr std::size_t max_property_bytes = 4096;
 inline constexpr std::size_t max_array_entries = 16;
 inline constexpr unsigned max_nodes = 64, max_parent_depth = 6, max_services = 64;
+inline constexpr wchar_t zone_imu_id[] = L"ACPI\\BMI0160";
+inline constexpr unsigned max_zone_imu_nodes = 4, zone_acpi_list_chars = (max_zone_imu_nodes+1)*MAX_DEVICE_ID_LEN+1;
 inline constexpr GUID sensor_class = {0x5175d334,0xc371,0x4806,{0xb3,0xba,0x71,0xfd,0x53,0xc9,0x25,0x8d}};
 
 // Local SDK keys avoid INITGUID and do not change the including translation unit.
@@ -59,6 +62,7 @@ struct Property : Result {
 };
 struct Node { DEVINST devinst = 0; HDEVINFO set = INVALID_HANDLE_VALUE; SP_DEVINFO_DATA info{}; };
 struct NodeResult : Result { Node node{}; };
+struct AcpiIds : Result { std::vector<wchar_t> multiString; };
 struct SetResult : Result { HDEVINFO handle = INVALID_HANDLE_VALUE; };
 struct ServiceHandleResult : Result { SC_HANDLE handle = nullptr; };
 struct NodeStatus : Result { ULONG flags = 0, problem = 0; };
@@ -86,6 +90,19 @@ struct WindowsOps {
         SetResult r; // flags=0 intentionally includes phantom nodes; never infer presence from enumeration.
         r.handle=SetupDiGetClassDevsW(&sensor_class,nullptr,nullptr,0);
         static_cast<Result&>(r)=win_result(r.handle!=INVALID_HANDLE_VALUE,r.handle==INVALID_HANDLE_VALUE?GetLastError():ERROR_SUCCESS); return r;
+    }
+    AcpiIds presentZoneImuIds() const {
+        AcpiIds r; r.multiString.resize(zone_acpi_list_chars);
+        const CONFIGRET cr=CM_Get_Device_ID_ListW(zone_imu_id,r.multiString.data(),zone_acpi_list_chars,
+            CM_GETIDLIST_FILTER_ENUMERATOR|CM_GETIDLIST_FILTER_PRESENT);
+        static_cast<Result&>(r)=cm_result(cr);
+        if(!r.ok)r.multiString.clear();
+        return r;
+    }
+    NodeResult locatePresentAcpiId(wchar_t* id) const {
+        NodeResult r;
+        static_cast<Result&>(r)=cm_result(CM_Locate_DevNodeW(&r.node.devinst,id,CM_LOCATE_DEVNODE_NORMAL));
+        return r;
     }
     NodeResult enumNode(HDEVINFO set, unsigned index) const {
         NodeResult r; r.node.info.cbSize=sizeof(SP_DEVINFO_DATA); r.node.set=set;
@@ -230,7 +247,7 @@ template<class Json,class Ops> struct Budget {
     bool stopped() const{return timeLimit||byteLimit;}
 };
 
-template<class Json,class Ops> Json snapshot_with_ops(Ops& ops) {
+template<class Json,class Ops> Json snapshot_with_ops(Ops& ops,bool collectZoneAcpiImu=false) {
     RestoreLastError restore;
     Json root={{"schema",1},{"scope","sensor-class-PnP-driver-service-metadata"},{"readOnly",true},{"writes",false},{"noWrites",true},
         {"explicitExportOnly",true},{"status","partial"},{"hardwareAbsenceProven",false},{"driverFaultProven",false},
@@ -317,6 +334,42 @@ template<class Json,class Ops> Json snapshot_with_ops(Ops& ops) {
             }
         }
     } // RAII cleanup is mandatory even after budget exhaustion; it is included in elapsed time.
+    if(collectZoneAcpiImu) {
+        // The Zone IMU can exist outside Sensor class before a sensor driver binds.
+        // This ACPI identity is diagnostic evidence only, not a source selection rule.
+        constexpr std::wstring_view prefix=L"ACPI\\BMI0160\\";
+        root["scope"]="sensor-class-and-zone-imu-PnP-driver-service-metadata";
+        auto& zone=root["zoneAcpiImu"];
+        zone={{"scope","present ACPI instance IDs matching BMI0160 only"},{"status","NOT_COLLECTED"},
+            {"listCharLimit",zone_acpi_list_chars},{"nodeLimit",max_zone_imu_nodes},{"nodes",Json::array()}};
+        AcpiIds list;
+        if(budget.call("CM_Get_Device_ID_ListW:ZoneIMU",[&]{list=ops.presentZoneImuIds();})) {
+            zone["enumeration"]=result_json<Json>(list);
+            zone["status"]=list.ok?"partial":"failed";partial=partial||!list.ok;
+            anyTruncated=anyTruncated||(!list.ok&&list.configRet==CR_BUFFER_SMALL);
+            if(list.ok&&!list.multiString.empty()&&list.multiString.size()<=zone_acpi_list_chars){
+                auto& ids=list.multiString;
+                for(auto it=ids.begin();it!=ids.end()&&!budget.stopped();) {
+                    if(!*it){zone["status"]="complete";break;}
+                    const auto end=std::find(it,ids.end(),L'\0');
+                    if(end==ids.end())break;
+                    auto* const instanceId=&*it;
+                    const std::wstring_view id(instanceId,static_cast<std::size_t>(end-it));
+                    it=end+1;
+                    if(id.size()<=prefix.size()||_wcsnicmp(id.data(),prefix.data(),prefix.size())!=0)continue;
+                    if(id.size()>=MAX_DEVICE_ID_LEN){zone["status"]="invalid-instance-id";break;}
+                    if(zone["nodes"].size()>=max_zone_imu_nodes){zone["status"]="node-limit";anyTruncated=true;break;}
+                    NodeResult node;
+                    if(!budget.call("CM_Locate_DevNodeW:ZoneIMU",[&]{node=ops.locatePresentAcpiId(instanceId);}))break;
+                    zone["nodes"].push_back({{"enumeratedInstanceId",utf8(std::wstring(id))},{"locate",result_json<Json>(node)}});
+                    auto& entry=zone["nodes"].back();
+                    if(node.ok)read_node(entry["metadata"],node.node);
+                    else partial=true; // The device may have disappeared since enumeration.
+                }
+            }
+        }
+        partial=partial||zone["status"]!="complete";
+    }
     {
         ServiceOwner<Ops> scm(ops);ServiceHandleResult opened;
         if(budget.call("OpenSCManagerW",[&]{opened=ops.openScm();scm.handle=opened.handle;})) {
@@ -357,7 +410,7 @@ template<class Json,class Ops> Json snapshot_with_ops(Ops& ops) {
     budget.clock();
     if(budget.stopped()){partial=true;anyTruncated=true;root["sensorClass"]["truncated"]=true;root["services"]["truncated"]=true;}
     root["collectionStatus"]=partial||!root["sensorClass"]["enumerationComplete"].template get<bool>()?"partial":"complete-within-declared-scope";
-    // Interfaces and other device classes are intentionally outside this snapshot's coverage.
+    // Interfaces and unrelated device classes remain outside this snapshot's coverage.
     root["status"]="partial";root["scopeSufficientForHardwareAbsence"]=false;
     root["truncated"]=anyTruncated;root["budgetExhausted"]=budget.timeLimit;root["overBudget"]=budget.overBudget;
     root["byteLimitReached"]=budget.byteLimit;root["apiCalls"]=budget.calls;root["lastApi"]=budget.lastApi;
@@ -371,5 +424,5 @@ template<class Json,class Ops> Json snapshot_with_ops(Ops& ops) {
     for(unsigned i=0;i<2;++i)root["serializedBytes"]=root.dump(2).size();
     return root;
 }
-template<class Json> Json snapshot() { WindowsOps ops; return snapshot_with_ops<Json>(ops); }
+template<class Json> Json snapshot(bool collectZoneAcpiImu=false) { WindowsOps ops; return snapshot_with_ops<Json>(ops,collectZoneAcpiImu); }
 } // namespace ymcc::sensors::device_evidence

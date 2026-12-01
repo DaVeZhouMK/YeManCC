@@ -36,15 +36,17 @@ static unsigned long long powerGeneration=1;
 static std::atomic<unsigned long long> g_losslessReturnIdentityEpoch{1};
 static std::atomic<bool> g_losslessReturnArmed{false};
 static std::atomic<bool> g_exitRequested{false};
+static std::atomic<std::uint64_t> g_quickGamePresentation{1};
 enum class PowerLifecycle { Ready, Suspending, Suspended, Resuming };
 static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
-static bool knownPower=true, pendingPower=false;
+static bool knownPower=true, pendingPower=false, allowedPower=true;
 static std::uint64_t suspendSerial=0, powerRevision=1;
 static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t size) {
     if (!knownPower || g_exitRequested || !out || size!=sizeof(*out)) return 0;
     *out={};out->generation=powerGeneration;out->suspendSerial=suspendSerial;out->publicationRevision=powerRevision;
     out->phase=static_cast<std::uint32_t>(g_powerLifecycle.load());
-    out->flags=ymcc::sleeppower::kKnown|(pendingPower?ymcc::sleeppower::kNotificationPending:0u);
+    out->flags=ymcc::sleeppower::kKnown|(pendingPower?ymcc::sleeppower::kNotificationPending:0u)|
+        (allowedPower&&g_powerLifecycle==PowerLifecycle::Ready?ymcc::sleeppower::kHardwareAllowed:0u);
     return 1;
 }
 static std::atomic<DWORD> g_manualPausedPid{0};
@@ -161,6 +163,7 @@ static bool focusMonitorInfo(HMONITOR,std::wstring* device,RECT* rect) { if(devi
 static bool focusWindowLooksFullscreen(HWND,RECT) { return true; }
 static bool focusGameControlBlocked() { return blocked||g_manualPausedPid.load()!=0; }
 static bool focusPidIsManuallyPaused(DWORD pid) { return pid&&pid==g_manualPausedPid.load(); }
+static bool focusTargetHasPauseMarker(DWORD pid) { return focusPidIsManuallyPaused(pid); } // FakeOS has no on-disk sleep leases.
 static bool focusMainWindowIsForeground() { return foreground==g_hwnd; }
 static unsigned long long currentPowerGeneration() { return powerGeneration; }
 static HWND focusFindWindowForPid(DWORD pid,const FocusTargetSnapshot* preferred=nullptr) {
@@ -213,7 +216,7 @@ static json identity(bool enabled=true,DWORD pid=42) { const auto t=target(pid);
 static json call(const json& args) { return commands.at("game.losslessReturnTarget")(args); }
 static void reset() {
     g_losslessReturnFocus={};g_losslessReturnArmed=false;g_focusSession={};g_pendingSummonTarget={};timers.clear();postedTimers.clear();
-    g_focusSessionPowerPeriod={};g_focusIsolationPrepared=false;knownPower=true;pendingPower=false;suspendSerial=0;powerRevision=1;taskViewPaused=false;
+    g_focusSessionPowerPeriod={};g_focusIsolationPrepared=false;knownPower=true;pendingPower=false;allowedPower=true;suspendSerial=0;powerRevision=1;taskViewPaused=false;
     windows={{h(1),{1}},{h(2),{42}},{h(3),{77}},{h(4),{55}},{h(5),{43}}};
     windows.at(h(4)).cls=L"Notepad";
     processes={{1,{L"C:\\YMCC.exe"}},{42,{L"C:\\Games\\Game.exe"}},{77,{L"C:\\LS\\LosslessScaling.exe"}},{55,{L"C:\\Windows\\notepad.exe"}},{43,{L"C:\\Games\\Other.exe",456}}};
@@ -294,6 +297,21 @@ int main() {
     reset();pendingPower=true;check(call(identity())["ok"]==false&&!g_losslessReturnArmed,"pending notification rejects a fresh registration");
     reset();arm();pendingPower=true;begin();check(g_losslessReturnArmed&&timers.empty()&&requests==0&&windows.at(g_hwnd).visible,"pending notification does not start or hide an independently armed return");
     pendingPower=false;begin();check(requests==1,"first return can start after pending notice clears in the same period");
+    reset();allowedPower=false;
+    check(call(identity())["ok"]==false&&!g_losslessReturnArmed,"same-stamp public denial rejects a fresh registration");
+    reset();arm();allowedPower=false;begin();
+    check(g_losslessReturnArmed&&timers.empty()&&requests==0&&windows.at(g_hwnd).visible,
+        "same-stamp public denial leaves an armed return parked without hiding the window");
+    allowedPower=true;begin();check(requests==1,"same-stamp public admission lets the parked return begin");
+    reset();arm();acceptForeground=false;begin();const auto deadline=g_losslessReturnFocus.deadline;
+    allowedPower=false;tick(1000);
+    check(requests==1&&g_losslessReturnFocus.attempts==1&&g_losslessReturnFocus.deadline==deadline&&timers.count(RETURN_GAME_FOCUS_TIMER_ID),
+        "same-stamp public denial preserves the attempt budget and deadline without refocusing");
+    allowedPower=true;tick(1100);
+    check(requests==2&&g_losslessReturnFocus.attempts==2&&g_losslessReturnFocus.deadline==deadline,
+        "same-stamp public admission continues the original return at most once per retry window");
+    allowedPower=false;tick(10000);noResources("same-stamp public denial does not extend the return deadline");
+    allowedPower=true;noMoreRequests();
     reset();onQuery=[] {++suspendSerial;};check(call(identity())["ok"]==false&&!g_losslessReturnArmed,"sleep during registration cannot commit an old target");
     reset();arm();windows.erase(h(2));windows.emplace(h(6),Window{42});onFind=[] {++suspendSerial;};begin();
     check(requests==0,"sleep during HWND lookup cannot issue a foreground request");noResources("sleep during lookup cleans active Lossless return");

@@ -7,7 +7,7 @@ import { detectGameCorePolicy, applyGameCorePolicy, clearGameCorePolicy } from '
 import { getPolicyGame, gamePolicyKey } from './gamePolicyTarget';
 import { fs, powerLifecycle } from './api';
 import { loadGlobalFrameRates, ensureGlobalFrameRates, applyIndependentFrameRates, publishFrameRatesChanged, frameRatePair, dedicatedFrameRatePair, dedicatedFrameRateRecord, frameRateSetting, type FrameRatePair } from './frameRateLimits';
-import { loadSettings, validateSettingsRead, getSettingsGeneration, getSettingsSectionRevision, assertSettingsGeneration, updateSettings, rememberOrdinaryPerformancePreferences, mergeSettings, readSettingsSection, replaceSettingsSection, saveSettingsSection, type UnifiedSettings } from './settingsRepository';
+import { readPerformanceScheduleSettings, validateSettingsRead, getSettingsGeneration, getSettingsSectionRevision, assertSettingsGeneration, updateSettings, rememberOrdinaryPerformancePreferences, mergeSettings, readSettingsSection, replaceSettingsSection, saveSettingsSection, type UnifiedSettings } from './settingsRepository';
 import {bootStartupReceiptOwner,captureBootPreferenceWrite,type BootPreferenceWrite} from './bootModeGlobalPreferences';
 import { detectPolicyGame, isPolicyTargetCurrent } from './gamePolicyTarget';
 import { validateGameTarget, isCurrentGameTarget, isGameStatusCurrent } from './gamedetect';
@@ -450,23 +450,31 @@ export function onPerformanceScheduleChanged(
   return () => configListeners.delete(listener);
 }
 
-export async function loadPerformanceSchedule(captureStartup?: (context: ContinuousPerformanceApplicationContext | undefined, settings: UnifiedSettings) => void): Promise<PerformanceScheduleConfig> {
-  const generation = getSettingsGeneration(), settings = await loadSettings();
+type GameProfilePreparation = { signal: AbortSignal; check: () => void; current: () => boolean };
+
+export async function loadPerformanceSchedule(captureStartup?: (context: ContinuousPerformanceApplicationContext | undefined, settings: UnifiedSettings) => void,
+  preparation?: GameProfilePreparation): Promise<PerformanceScheduleConfig> {
+  preparation?.check();
+  const generation = getSettingsGeneration();
+  const settings = await waitForGameCustomRead(readPerformanceScheduleSettings(!!captureStartup), preparation?.signal);
+  preparation?.check();
   assertSettingsGeneration(generation);
   const raw = settings.performanceSchedule as any;
-  const owner = JSON.stringify([generation, settings.extensions?.bootModes?.current ?? null, settings.extensions?.bootModesActiveBoot ?? null]);
+  const owner = JSON.stringify([generation, settings.bootMode, settings.activeBoot]);
   const hasLegacyProfiles = hasLegacyScheduleProfiles(raw);
   const stored = raw.controls;
   const freshDefaults = raw.templateDefaults === true && stored === undefined && !hasLegacyProfiles;
   const incomplete = !stored || typeof stored !== 'object' || Array.isArray(stored) || !stored.ac || !stored.dc;
   const needsTemplate = incomplete && !hasLegacyProfiles && typeof detectPerformanceTemplate === 'function';
-  const template = needsTemplate ? await detectPerformanceTemplate() : 'portable';
+  const template = needsTemplate ? await waitForGameCustomRead(detectPerformanceTemplate(), preparation?.signal) : 'portable';
+  preparation?.check();
   if (needsTemplate) {
     // Template detection crosses an asynchronous native boundary. Recheck the
     // original source before publishing its result into the shared display cache.
-    const latest = await loadSettings();
+    const latest = await waitForGameCustomRead(readPerformanceScheduleSettings(), preparation?.signal);
+    preparation?.check();
     assertSettingsGeneration(generation);
-    const latestOwner = JSON.stringify([generation, latest.extensions?.bootModes?.current ?? null, latest.extensions?.bootModesActiveBoot ?? null]);
+    const latestOwner = JSON.stringify([generation, latest.bootMode, latest.activeBoot]);
     if (latestOwner !== owner || JSON.stringify(latest.performanceSchedule) !== JSON.stringify(raw))
       throw new Error('性能配置或所属模式已变化，旧机型读取已取消');
   }
@@ -483,15 +491,18 @@ export async function loadPerformanceSchedule(captureStartup?: (context: Continu
   }
   // Bind completion to the same settings snapshot as this bank. A later event
   // consumer must still validate the full durable request; no extra read here.
-  const startup = settings.extensions?.bootModesStartupResult, mode = settings.extensions?.bootModes;
-  const claim = captureStartup ? bootStartupReceiptOwner(settings) : undefined;
-  const validStartup = claim && mode?.schema === 1 && startup?.schema === 1 && startup.boot === claim.boot &&
-    startup.boot === settings.extensions?.bootModesActiveBoot && startup.mode === mode?.current &&
-    ['global', 'xbox', 'steam', 'xbox-steam'].includes(startup.mode) && startup.status !== 'failed' &&
-    Number.isSafeInteger(startup.sourceRevision) && startup.sourceRevision >= 0 &&
-    Number.isSafeInteger(startup.revision) && startup.revision >= startup.sourceRevision;
-  captureStartup?.(validStartup ? Object.freeze({ generation, boot: claim.boot, writeId: claim.writeId, mode: startup.mode,
-    sourceRevision: startup.sourceRevision, revision: startup.revision }) : undefined, settings);
+  const { startupSettings } = settings;
+  if (captureStartup && startupSettings) {
+    const startup = startupSettings.extensions?.bootModesStartupResult, mode = startupSettings.extensions?.bootModes;
+    const claim = bootStartupReceiptOwner(startupSettings);
+    const validStartup = claim && mode?.schema === 1 && startup?.schema === 1 && startup.boot === claim.boot &&
+      startup.boot === settings.activeBoot && startup.mode === mode?.current &&
+      ['global', 'xbox', 'steam', 'xbox-steam'].includes(startup.mode) && startup.status !== 'failed' &&
+      Number.isSafeInteger(startup.sourceRevision) && startup.sourceRevision >= 0 &&
+      Number.isSafeInteger(startup.revision) && startup.revision >= startup.sourceRevision;
+    captureStartup(validStartup ? Object.freeze({ generation, boot: claim.boot, writeId: claim.writeId, mode: startup.mode,
+      sourceRevision: startup.sourceRevision, revision: startup.revision }) : undefined, startupSettings);
+  }
   return structuredClone(configCache);
 }
 
@@ -693,10 +704,18 @@ export async function stopPerformanceScheduleAndUseWindowsBalanced(): Promise<vo
   });
 }
 
-export async function getPerformanceScheduleOwnership(): Promise<PerformanceScheduleOwnership> {
-  const [config, custom, side, game] = await Promise.all([
-    loadPerformanceSchedule(), loadGameCustomConfig(), detectPowerModeReliable(), detectPolicyGame(),
-  ]);
+export async function getPerformanceScheduleOwnership(wakeSignal?: AbortSignal): Promise<PerformanceScheduleOwnership> {
+  const check = () => wakeSignal?.throwIfAborted();
+  check();
+  const preparation = wakeSignal ? { signal: wakeSignal, check, current: () => !wakeSignal.aborted } : undefined;
+  const [config, custom, side, game] = await waitForGameCustomRead(Promise.all([
+    loadPerformanceSchedule(undefined, preparation),
+    // Wake preparation only observes ownership. Its retirement must release a
+    // read, never an already dispatched configuration migration.
+    wakeSignal ? loadGameCustomConfig('read-only', { signal: wakeSignal }) : loadGameCustomConfig(),
+    detectPowerModeReliable(), detectPolicyGame(),
+  ]), wakeSignal);
+  check();
   if (!side || scheduleSuspended || config.suspended) return 'none';
   const entry = game ? custom.entries[gamePolicyKey(game)] : undefined;
   if (entry && entry.enabled !== false) return continuousControlsForEntry(entry, config)[side].mode;
@@ -733,6 +752,7 @@ export async function restorePerformanceScheduleIfConfigured(expectedSide?: Powe
   }
   const reads: WakePerformanceAttempt | undefined = retired && {
     admitted, check, beginActions: check,
+    get signal() { return accepted ? undefined : signal; },
     async read(work) {
       if (accepted) return work();
       check();
@@ -760,14 +780,50 @@ export type WakePerformanceResult = 'settled' | 'retry-on-ready' | 'retry-on-gam
 class WakeGameTargetPending extends SkipApplyError {}
 
 interface WakePerformanceAttempt {
+  signal?: AbortSignal;
   admitted: () => boolean;
   check: () => void;
   read<T>(work: (signal?: AbortSignal) => Promise<T>): Promise<T>;
   beginActions: () => void;
 }
 
-function readWakePerformance<T>(wake: WakePerformanceAttempt | undefined, work: (signal?: AbortSignal) => Promise<T>): Promise<T> {
+function scopePerformanceReads(ownsScope: () => boolean) {
+  const controller = new AbortController(), { signal } = controller;
+  const current = () => !signal.aborted && ownsScope();
+  const check = () => { if (!current()) throw new SkipApplyError(); };
+  let retire!: () => void;
+  const retired = new Promise<never>((_, reject) => { retire = () => reject(new SkipApplyError()); });
+  void retired.catch(() => {});
+  const close = onSharedPowerLifecycle(() => {
+    if (!current() && !signal.aborted) { controller.abort(); retire(); }
+  }, { observeNotificationSequence: true, observeSuspendSerial: true });
+  return {
+    current, check, close, signal,
+    async read<T>(work: (signal?: AbortSignal) => Promise<T>): Promise<T> {
+      check();
+      const result = await Promise.race([work(signal), retired]);
+      check();
+      return result;
+    },
+  };
+}
+
+function readWakePerformance<T>(wake: Pick<WakePerformanceAttempt, 'read'> | undefined, work: (signal?: AbortSignal) => Promise<T>): Promise<T> {
   return wake ? wake.read(work) : work();
+}
+
+function loadScopedPerformanceSchedule(wake?: Pick<WakePerformanceAttempt, 'read' | 'check'>,
+  captureStartup?: Parameters<typeof loadPerformanceSchedule>[0]): Promise<PerformanceScheduleConfig> {
+  if (!wake) return loadPerformanceSchedule(captureStartup);
+  return wake.read(signal => loadPerformanceSchedule(captureStartup, signal && {
+    signal, check: () => wake.check(), current: () => !signal.aborted,
+  }));
+}
+
+function ensureScopedGameCustomConfig(wake?: Pick<WakePerformanceAttempt, 'signal' | 'check'>): Promise<GameCustomConfig> {
+  return loadGameCustomConfig('ensure', { restoreScope: wake?.signal && {
+    signal: wake.signal, check: () => wake.check(),
+  } });
 }
 
 export async function restorePerformanceScheduleAfterWake(expectedSide: PowerSide, dedicatedOnly: boolean,
@@ -780,7 +836,8 @@ export async function restorePerformanceScheduleAfterWake(expectedSide: PowerSid
     const state = getSharedPowerLifecycle();
     return !controller.signal.aborted && ownsWake() && isSharedPowerLifecycleAdmitted(state) &&
       state?.generation === origin.generation && state.suspendSerial === origin.suspendSerial &&
-      state.observedNotificationSequence === origin.observedNotificationSequence;
+      state.observedNotificationSequence === origin.observedNotificationSequence &&
+      (state.admissionRevision ?? 0) === (origin.admissionRevision ?? 0);
   };
   let retire!: () => void;
   const retired = new Promise<never>((_, reject) => { retire = () => reject(new SkipApplyError()); });
@@ -792,6 +849,7 @@ export async function restorePerformanceScheduleAfterWake(expectedSide: PowerSid
   let accepted = false;
   let finished = false;
   const wake: WakePerformanceAttempt = {
+    get signal() { return accepted ? undefined : controller.signal; },
     // After successful handoff the resident policy uses its normal owner checks.
     admitted: () => accepted || (!finished && current()),
     check() {
@@ -838,7 +896,7 @@ async function restorePerformanceScheduleUnsafe(expectedSide?: PowerSide, option
     const admitted = wake?.admitted ?? options.ownsPowerRequest;
     const side = await readWakePerformance(wake, () => detectPowerModeReliable());
     if (admitted?.() === false || !side || (expectedSide && side !== expectedSide)) throw new SkipApplyError();
-    const master = await loadPerformanceSchedule();
+    const master = await loadScopedPerformanceSchedule(wake);
     wake?.check();
     if (scheduleSuspended || master.suspended) return 'none';
     const requireGameReadiness = () => {
@@ -853,7 +911,7 @@ async function restorePerformanceScheduleUnsafe(expectedSide?: PowerSide, option
       throw error;
     });
     requireGameReadiness();
-    const custom = await loadGameCustomConfig();
+    const custom = await ensureScopedGameCustomConfig(wake);
     wake?.check();
     requireGameReadiness();
     if (game ? !isCurrentGameTarget(game) : getPolicyGame() !== null) throw new SkipApplyError();
@@ -863,9 +921,9 @@ async function restorePerformanceScheduleUnsafe(expectedSide?: PowerSide, option
       if (getFloatInfo().enabled) await disableFloat();
       await ensureSelectedPowerScheme(snapshot.powerScheme, async () => {
         return options.ownsPowerRequest?.() !== false && currentPerformanceTarget(snapshot.identity) && getSettingsGeneration() === snapshot.identity.generation &&
-          (await detectPowerModeReliable()) === side &&
-          normalizeControlPowerSchemes((await loadPerformanceSchedule()).powerSchemes)[side] === snapshot.powerScheme;
-      });
+          (await readWakePerformance(wake, () => detectPowerModeReliable())) === side &&
+          normalizeControlPowerSchemes((await loadScopedPerformanceSchedule(wake)).powerSchemes)[side] === snapshot.powerScheme;
+      }, wake);
     };
     const entry = key ? custom.entries[key] : undefined;
     if (entry && entry.enabled !== false) {
@@ -887,7 +945,7 @@ async function restorePerformanceScheduleUnsafe(expectedSide?: PowerSide, option
       accepted?.('dedicated', ownership, application, reused);
       return ownership;
     }
-    const config = await loadPerformanceSchedule();
+    const config = await loadScopedPerformanceSchedule(wake);
     wake?.check();
     if (!config.configured) return 'none';
     const snapshot = await getContinuousPerformanceSnapshot('global', undefined, undefined, 'ensure', undefined, wake);
@@ -1033,23 +1091,29 @@ export async function reconcilePerformanceScheduleTdp(admit: () => boolean = () 
     return admit() && (origin ? isSharedPowerLifecycleAdmitted(state) && state?.generation === origin.generation &&
       state.suspendSerial === origin.suspendSerial && state.observedNotificationSequence === origin.observedNotificationSequence : !state);
   };
+  const reader = origin ? scopePerformanceReads(powerCurrent) : undefined;
   return withScheduleOp(false, async () => {
     const generation = getSettingsGeneration(), operation = runningScheduleOpGen;
     if (!powerCurrent()) return false;
     const acceptReadback = beginSharedPowerLifecycleReadback();
-    const lifecycle = await powerLifecycle.get().catch(() => null);
+    const readPower = (signal?: AbortSignal) => powerLifecycle.get(undefined, signal).catch(() => null);
+    const lifecycle = await (reader ? reader.read(readPower) : readPower());
     if (!powerCurrent() || operation !== scheduleOpGen) return false;
     acceptReadback(lifecycle);
     if (!powerCurrent() || !lifecycle || !isSharedPowerLifecycleAdmitted(lifecycle) ||
         (origin && (lifecycle.generation !== origin.generation ||
           (lifecycle.suspendSerial !== undefined && lifecycle.suspendSerial !== origin.suspendSerial) ||
           (lifecycle.observedNotificationSequence !== undefined && lifecycle.observedNotificationSequence !== origin.observedNotificationSequence)))) return false;
-    const side = await detectPowerModeReliable();
+    const side = await readWakePerformance(reader, () => detectPowerModeReliable());
     if (!side) return false;
-    const config = await loadPerformanceSchedule(), revision = getSettingsSectionRevision('performanceSchedule');
-    const custom = await loadGameCustomConfig();
+    const config = await loadScopedPerformanceSchedule(reader), revision = getSettingsSectionRevision('performanceSchedule');
+    // The custom-file owner keeps its queue through any dispatched migration.
+    const custom = await ensureScopedGameCustomConfig(reader).catch(error => {
+      reader?.check();
+      throw error;
+    });
     if (scheduleSuspended || config.suspended || gameCustomRecovery.status !== 'ready') return false;
-    const gameReady = isGameStatusCurrent(), game = gameReady ? await detectPolicyGame() : null;
+    const gameReady = isGameStatusCurrent(), game = gameReady ? await readWakePerformance(reader, () => detectPolicyGame()) : null;
     const hasDedicated = () => Object.values(gameCustomCache?.entries ?? {}).some(entry => entry.enabled !== false);
     if (!gameReady && hasDedicated()) return false;
     const key = game ? gamePolicyKey(game) : '';
@@ -1086,7 +1150,10 @@ export async function reconcilePerformanceScheduleTdp(admit: () => boolean = () 
     const confirmed = applied && current() && accepted !== null && Number.isFinite(accepted) && accepted >= getTdpHardwareMinimum() && accepted <= bank.tdp;
     if (confirmed) await pendingApplication?.acceptTdp({ requested: bank.tdp, accepted, ok: true, proof: 'write-ack' }, current);
     return confirmed && current();
-  });
+  }).catch(error => {
+    if (error instanceof SkipApplyError && reader && !reader.current()) return false;
+    throw error;
+  }).finally(reader?.close);
 }
 
 export async function refreshPerformanceScheduleCoreMode(origin: SharedPowerWriteScope): Promise<boolean> {
@@ -1094,22 +1161,25 @@ export async function refreshPerformanceScheduleCoreMode(origin: SharedPowerWrit
     const scope = sharedPowerWriteScope(power);
     return !!scope && scope[0] === origin[0] && scope[1] === origin[1] && scope[2] === origin[2];
   };
-  const current = () => !scheduleSuspended && matches(getSharedPowerLifecycle());
-  if (!current()) return false;
+  const ownsScope = () => !scheduleSuspended && matches(getSharedPowerLifecycle());
+  if (!ownsScope()) return false;
+  const reader = scopePerformanceReads(ownsScope), { current, read } = reader;
+  // Keep config repairs under their original owners. Snapshot reads that only
+  // observe the current power scope can let the next wake through the queue.
+  const readSnapshot = () => getContinuousPerformanceSnapshot('effective', undefined, undefined, 'ensure', undefined, reader);
   return withScheduleOp(true, async () => {
     if (!current()) return false;
-    const snapshot = await getContinuousPerformanceSnapshot();
-    if (scheduleSuspended || (await loadPerformanceSchedule()).suspended || !snapshot.side || !snapshot.bank || !snapshot.configured || snapshot.bank.mode !== 'auto') return false;
-    const architecture = await detectCoreArchitecture();
-    if (!architecture?.heterogeneous || !current()) return false;
+    const snapshot = await readSnapshot();
+    if (!current() || (await loadPerformanceSchedule()).suspended || !snapshot.side || !snapshot.bank || !snapshot.configured || snapshot.bank.mode !== 'auto') return false;
+    const architecture = await read(detectCoreArchitecture);
+    if (!architecture?.heterogeneous) return false;
     const acceptReadback = beginSharedPowerLifecycleReadback();
-    const lifecycle = await powerLifecycle.get();
+    const lifecycle = await read(signal => powerLifecycle.get(undefined, signal));
     assertScheduleOpCurrent();
-    if (!current()) return false;
     acceptReadback(lifecycle);
     if (!current() || !matches(lifecycle)) return false;
-    if ((await getActiveScheme()).toLowerCase() !== PW.YEMAN.toLowerCase()) return false;
-    const latest = await getContinuousPerformanceSnapshot();
+    if ((await getActiveScheme(reader)).toLowerCase() !== PW.YEMAN.toLowerCase()) return false;
+    const latest = await readSnapshot();
     assertScheduleOpCurrent();
     if (!current() || !currentPerformanceTarget(snapshot.identity) || continuousIdentityKey(snapshot.identity) !== continuousIdentityKey(latest.identity)) return false;
     const float = getFloatInfo();
@@ -1119,12 +1189,12 @@ export async function refreshPerformanceScheduleCoreMode(origin: SharedPowerWrit
     // The delayed boot check refreshes core policy only. Reapplying the whole
     // bank here resets the live float experiment and replays TDP/CPU writes.
     if (!current()) return false;
-    const activeScheme = await getActiveScheme();
+    const activeScheme = await getActiveScheme(reader);
     assertScheduleOpCurrent();
     if (!current()) return false;
     if (activeScheme.toLowerCase() === PW.YEMAN.toLowerCase()) await setActiveSchemeForPowerScope(PW.YEMAN, origin);
     return current();
-  }, false).catch(() => false);
+  }, false).catch(() => false).finally(reader.close);
 }
 
 /** Controller repeats use the panel/mirror CAS path. Each admitted delta is saved
@@ -1397,9 +1467,13 @@ export function onGameCustomConfigChanged(listener: GameCustomConfigListener): (
   gameCustomConfigListeners.add(listener);
   return () => gameCustomConfigListeners.delete(listener);
 }
+export function onGameCustomWriteSettled(listener: (ticket: number) => void): () => void {
+  return fs.onGameCustomWriteSettled(listener);
+}
 
 const GAME_CUSTOM_IO_TIMEOUT_MS = 2000;
 const GAME_CUSTOM_OPERATION_TIMEOUT_MS = 8000;
+const GAME_CUSTOM_RUNNING_RECHECK_MS = [250, 500, 1000] as const;
 export interface GameCustomRecoveryState {
   status: 'ready' | 'runtime-fallback';
   reason: 'corrupt' | 'unsupported' | 'read-failed' | 'write-failed' | null;
@@ -1427,7 +1501,7 @@ function parseStandaloneGameCustom(raw: string): GameCustomConfig | null {
       !customObject(parsed.entries) || (parsed.rtss !== undefined && !customObject(parsed.rtss))) return null;
   return normalizeGameCustom(parsed);
 }
-interface GameCustomOperation { generation:number; path:string; active:boolean; baseline?:string | null; verify?:() => void; }
+interface GameCustomOperation { generation:number; path:string; active:boolean; baseline?:string | null; fromLegacy?:true; verify?:() => void; readSignal?:AbortSignal; writeDispatched?:true; automaticWrite?:true; writesSettled?:true; }
 interface GameCustomDocument { raw:string | null; value:GameCustomConfig | null; }
 function checkGameCustom(operation: GameCustomOperation): void {
   assertSettingsGeneration(operation.generation);
@@ -1445,25 +1519,118 @@ async function gameCustomIO<T>(operation: GameCustomOperation, promise:Promise<T
 }
 async function readStandaloneGameCustom(path:string, operation:GameCustomOperation):Promise<GameCustomDocument> {
   checkGameCustom(operation);
-  const exists = await gameCustomIO(operation,fs.exists(path),'存在性读取');
+  const exists = await gameCustomIO(operation,fs.exists(path,undefined,operation.readSignal),'存在性读取');
   if (exists !== true && exists !== false) throw new Error('游戏专属配置存在性回执无效');
   if (!exists) return {raw:null,value:null};
   // A read rejection is never converted to missing, even if the file disappears.
-  const raw = await gameCustomIO(operation,fs.readTextFile(path,GAME_CUSTOM_MAX_BYTES,{bounded:true,timeoutMs:GAME_CUSTOM_IO_TIMEOUT_MS}),'读取');
+  const raw = await gameCustomIO(operation,fs.readTextFile(path,GAME_CUSTOM_MAX_BYTES,{bounded:true,timeoutMs:GAME_CUSTOM_IO_TIMEOUT_MS,signal:operation.readSignal}),'读取');
   if (typeof raw !== 'string' || new TextEncoder().encode(raw).byteLength > GAME_CUSTOM_MAX_BYTES)
     throw new Error('游戏专属配置超过大小限制或读取回执无效');
   return {raw,value:parseStandaloneGameCustom(raw)};
 }
-// A timed-out write may still be in native I/O. Do not admit another write to
-// that path until it settles; a late receipt never publishes cache or listeners.
-const gameCustomPendingWrites = new Map<string,Promise<void>>();
+// A renderer timeout does not prove the old writer is done. Only the native
+// ticket can retire an unstarted write or confirm its actual terminal state.
+const gameCustomPendingWrites = new Map<string,{ticket:number; reply:AbortController}>();
+class GameCustomWritePendingError extends Error {
+  constructor(readonly pendingGameCustomWriteTicket: number) { super('游戏专属配置仍有未确认写入，请稍后重试'); }
+}
+function dropGameCustomWrite(path:string, pending:{ticket:number; reply:AbortController}) {
+  if(gameCustomPendingWrites.get(path)===pending)gameCustomPendingWrites.delete(path);
+}
+function gameCustomWriteIsTerminal(state: string): boolean {
+  return ['committed', 'failed', 'retired', 'superseded'].includes(state);
+}
+// Only call for the exact ticket previously confirmed running. The native
+// status command would retire a reservation, but a running ticket cannot revert.
+export async function confirmRunningGameCustomWriteSettled(ticket: number, signal: AbortSignal): Promise<boolean> {
+  const status = await fs.gameCustomWriteStatus(ticket, GAME_CUSTOM_IO_TIMEOUT_MS, signal);
+  return status?.ticket === ticket && gameCustomWriteIsTerminal(status.state);
+}
+async function delayGameCustomWriteCheck(operation:GameCustomOperation,delay:number):Promise<void> {
+  let timer:ReturnType<typeof setTimeout> | undefined;
+  try { await waitForGameCustomRead(new Promise<void>(resolve=>{timer=setTimeout(resolve,delay);}),operation.readSignal); }
+  finally { if(timer!==undefined)clearTimeout(timer); }
+}
+async function settleGameCustomWrite(operation:GameCustomOperation,path:string,pending:{ticket:number; reply:AbortController},waitingOnPredecessor=false):Promise<string> {
+  for(let attempt=0;;++attempt){
+    checkGameCustom(operation);
+    const status=await gameCustomIO(operation,fs.gameCustomWriteStatus(pending.ticket,GAME_CUSTOM_IO_TIMEOUT_MS,operation.readSignal),'写入状态');
+    if(status?.ticket===pending.ticket&&gameCustomWriteIsTerminal(status.state)){
+      dropGameCustomWrite(path,pending);
+      pending.reply.abort();
+      return status.state;
+    }
+    const delay=GAME_CUSTOM_RUNNING_RECHECK_MS[attempt];
+    if(waitingOnPredecessor&&delay===undefined&&status?.ticket===pending.ticket&&status.state==='running')
+      throw new GameCustomWritePendingError(pending.ticket);
+    if(status?.ticket!==pending.ticket||status.state!=='running'||delay===undefined)
+      throw new Error('游戏专属配置仍有未确认写入，请稍后重试');
+    // A correctly identified running write may finish without another Ready
+    // or WebView response. Recheck only within this operation's existing budget.
+    await delayGameCustomWriteCheck(operation,delay);
+  }
+}
+async function settlePendingGameCustomWrites(operation:GameCustomOperation):Promise<void> {
+  if(operation.writesSettled)return;
+  for(const [path,pending] of gameCustomPendingWrites){
+    if(path===operation.path||path.startsWith(operation.path+'.'))await settleGameCustomWrite(operation,path,pending,true);
+  }
+  // A rebuilt renderer does not know the old ticket. Take a fresh Native
+  // receipt before reading the baseline or interpreting the auto-memory opt-in.
+  const scope=gameCustomOperationPowerScope(operation);
+  for(let attempt=0;;++attempt){
+    checkGameCustom(operation);
+    const current=await gameCustomIO(operation,fs.gameCustomWriteCurrent(GAME_CUSTOM_IO_TIMEOUT_MS,operation.readSignal,scope),'写入状态');
+    checkGameCustomWriteScope(operation,scope);
+    if(Number.isSafeInteger(current?.ticket) && ((current.ticket===0&&current.state==='unknown') ||
+        (current.ticket>0&&['committed','failed','retired'].includes(current.state)))){
+      operation.writesSettled=true;
+      return;
+    }
+    const delay=GAME_CUSTOM_RUNNING_RECHECK_MS[attempt];
+    if(delay===undefined&&current?.state==='running'&&Number.isSafeInteger(current.ticket)&&current.ticket>0)
+      throw new GameCustomWritePendingError(current.ticket);
+    if(delay!==undefined&&current?.ticket>0&&Number.isSafeInteger(current.ticket)){
+      if(current.state==='running'){await delayGameCustomWriteCheck(operation,delay);continue;}
+      if(current.state==='reserved'&&Number.isSafeInteger(current.remainingMs)&&current.remainingMs>0&&current.remainingMs<=GAME_CUSTOM_OPERATION_TIMEOUT_MS){
+        await delayGameCustomWriteCheck(operation,attempt===GAME_CUSTOM_RUNNING_RECHECK_MS.length-1 ? Math.max(delay,current.remainingMs) : delay);
+        continue;
+      }
+    }
+    throw new Error('游戏专属配置仍有未确认写入，请稍后重试');
+  }
+}
+function gameCustomOperationPowerScope(operation:GameCustomOperation) {
+  if(!operation.automaticWrite)return undefined;
+  const scope=sharedPowerWriteScope(getSharedPowerLifecycle());
+  if(!scope)throw new SkipApplyError();
+  return scope;
+}
+function checkGameCustomWriteScope(operation:GameCustomOperation,expected:ReturnType<typeof gameCustomOperationPowerScope>):void {
+  const scope=gameCustomOperationPowerScope(operation);
+  if(expected&&!expected.every((value,index)=>value===scope?.[index]))throw new SkipApplyError();
+}
 async function writeGameCustomText(operation:GameCustomOperation,path:string,content:string):Promise<void> {
   checkGameCustom(operation);
   if(gameCustomPendingWrites.has(path))throw new Error('游戏专属配置仍有未确认写入，请稍后重试');
-  const pending=fs.writeTextFileAtomic(path,content);
+  const powerScope=gameCustomOperationPowerScope(operation);
+  const ticket=await gameCustomIO(operation,fs.gameCustomWriteTicket(GAME_CUSTOM_IO_TIMEOUT_MS,powerScope),'写入票据');
+  if(!Number.isSafeInteger(ticket)||ticket<=0)throw new Error('游戏专属配置仍有未确认写入，请稍后重试');
+  checkGameCustomWriteScope(operation,powerScope);
+  // Preservation writes also own the original queue slot through settlement.
+  operation.writeDispatched=true;
+  operation.readSignal=undefined;
+  const pending={ticket,reply:new AbortController()};
   gameCustomPendingWrites.set(path,pending);
-  void pending.then(()=>{if(gameCustomPendingWrites.get(path)===pending)gameCustomPendingWrites.delete(path);},()=>{if(gameCustomPendingWrites.get(path)===pending)gameCustomPendingWrites.delete(path);});
-  await gameCustomIO(operation,pending,'写入');
+  const write=fs.writeTextFileAtomic(path,content,undefined,{gameCustomWriteTicket:ticket,signal:pending.reply.signal,...(powerScope?{powerScope}:{})});
+  // WebView recovery rejects local promises even for native work still running.
+  void write.then(()=>dropGameCustomWrite(path,pending),()=>{});
+  try{await gameCustomIO(operation,write,'写入');}
+  catch(error){
+    if(gameCustomPendingWrites.get(path)!==pending)throw error;
+    checkGameCustom(operation);
+    if(await settleGameCustomWrite(operation,path,pending)!=='committed')throw error;
+  }
   const observed=await gameCustomIO(operation,fs.readTextFile(path,GAME_CUSTOM_MAX_BYTES,{bounded:true,timeoutMs:GAME_CUSTOM_IO_TIMEOUT_MS}),'写后确认');
   if(observed!==content)throw new Error('游戏专属配置写后回执未确认实际内容');
 }
@@ -1472,7 +1639,7 @@ async function writeStandaloneGameCustom(config:GameCustomConfig, operation:Game
   generation:getSettingsGeneration(),path:gameCustomPath(),active:true,
 }, beforeCommit?:()=>void):Promise<void> {
   checkGameCustom(operation);
-  if([...gameCustomPendingWrites.keys()].some(path=>path===operation.path || path.startsWith(operation.path+'.')))throw new Error('游戏专属配置仍有未确认写入，请稍后重试');
+  await settlePendingGameCustomWrites(operation);
   const main=await readStandaloneGameCustom(operation.path,operation);
   const backup=await readStandaloneGameCustom(operation.path+'.bak',operation);
   if(operation.baseline!==undefined && main.raw!==operation.baseline)throw new Error('游戏专属配置在编辑期间已变化，请重新读取后保存');
@@ -1550,10 +1717,10 @@ async function loadGameCustomConfigUnlocked(operation:GameCustomOperation = {
         reason='corrupt';next=defaultGameCustomConfig();
       }else{
         next=normalizeGameCustom(await readSettingsSection('gameCustom'));checkGameCustom(operation);
-        // A Decky display may observe legacy data without creating a file or
-        // clearing the legacy section. Ordinary YMCC/action loads still migrate.
+        operation.fromLegacy=true;
+        // Read-only consumers can use legacy data without migrating it.
         if(access==='ensure'){
-          reason='write-failed';await writeStandaloneGameCustom(next,operation);
+          reason='write-failed';await writeStandaloneGameCustom(next,operation);checkGameCustom(operation);
           await replaceSettingsSection('gameCustom',defaultGameCustomConfig() as any);checkGameCustom(operation);
         }
       }
@@ -1579,29 +1746,37 @@ function finishGameCustomReadTiming(onTiming:GameCustomReadTiming,stage:GameCust
 }
 let gameCustomLoad:Promise<GameCustomReadResult>|null=null;
 let gameCustomLoadGeneration=-1;
-async function runGameCustomOperation<T>(generation:number,action:(operation:GameCustomOperation)=>Promise<T>,loading=false,readSettlement?:GameCustomReadSettlement,onTiming?:GameCustomReadTiming,verifyDisplay?:()=>void,access:'ensure'|'read-only'='ensure'):Promise<T>{
+function waitForGameCustomRead<T>(work:Promise<T>,signal?:AbortSignal,canRetire?:()=>boolean):Promise<T>{
+  if(!signal)return work;
+  let abort!:()=>void;
+  const retired=new Promise<never>((_,reject)=>{abort=()=>{if(canRetire?.()!==false)reject(Error('MIRROR_SNAPSHOT_SOURCE_CHANGED'));};});
+  if(signal.aborted)abort();
+  else signal.addEventListener('abort',abort,{once:true});
+  return Promise.race([work,retired]).finally(()=>signal.removeEventListener('abort',abort));
+}
+async function runGameCustomOperation<T>(generation:number,action:(operation:GameCustomOperation)=>Promise<T>,loading=false,readSettlement?:GameCustomReadSettlement,onTiming?:GameCustomReadTiming,verifyDisplay?:()=>void,access:'ensure'|'read-only'='ensure',readSignal?:AbortSignal):Promise<T>{
   assertSettingsGeneration(generation);
   // Resolve the native-owned root before any standalone I/O; never guess a root
   // after discovery/read failure, and keep migration separate from root policy.
   const started=onTiming?Date.now():0;
   try{
-    if(access==='read-only')await validateSettingsRead();
-    else await loadSettings();
+    await waitForGameCustomRead(validateSettingsRead(),readSignal);
     assertSettingsGeneration(generation);
   }
   finally{if(onTiming)finishGameCustomReadTiming(onTiming,'settings',started);}
   verifyDisplay?.();
-  const operation:GameCustomOperation={generation,path:gameCustomPath(),active:true,verify:verifyDisplay};
+  const operation:GameCustomOperation={generation,path:gameCustomPath(),active:true,verify:verifyDisplay,readSignal};
   let timer:ReturnType<typeof setTimeout>|undefined;
-  try{const result=await Promise.race([action(operation),new Promise<never>((_,reject)=>{
+  try{const result=await waitForGameCustomRead(Promise.race([action(operation),new Promise<never>((_,reject)=>{
     timer=setTimeout(()=>reject(new Error('游戏专属配置操作超时')),GAME_CUSTOM_OPERATION_TIMEOUT_MS);
-  })]);
+  })]),readSignal,()=>!operation.writeDispatched);
     if(readSettlement)readSettlement.recovery={...gameCustomRecovery};
     return result;
   }catch(error){
     operation.active=false;assertSettingsGeneration(generation);
-    // A retired Decky read is not a failed configuration or recovery source.
+    // A retired observation is not a failed configuration or recovery source.
     verifyDisplay?.();
+    if(error instanceof GameCustomWritePendingError)throw error;
     gameCustomRecovery={status:'runtime-fallback',reason:error instanceof FutureGameCustomError?'unsupported':loading?'read-failed':'write-failed',source:'defaults',persisted:false,message:String((error as Error)?.message || error)};
     if(loading){gameCustomCache=defaultGameCustomConfig();gameCustomCacheGeneration=generation;
       if(readSettlement)readSettlement.recovery={...gameCustomRecovery};
@@ -1609,14 +1784,24 @@ async function runGameCustomOperation<T>(generation:number,action:(operation:Gam
     throw error;
   }finally{operation.active=false;if(timer!==undefined)clearTimeout(timer);}
 }
-export async function loadGameCustomConfig(access:'ensure'|'read-only'='ensure',options:{requireReady?:boolean;onTiming?:GameCustomReadTiming;displayCurrent?:()=>boolean}={}):Promise<GameCustomConfig>{
+export async function loadGameCustomConfig(access:'ensure'|'read-only'='ensure',options:{requireReady?:boolean;onTiming?:GameCustomReadTiming;displayCurrent?:()=>boolean;signal?:AbortSignal;forAutoMemory?:boolean;restoreScope?:Pick<GameProfilePreparation,'signal'|'check'>}={}):Promise<GameCustomConfig>{
   const generation=getSettingsGeneration(),requireReady=options.requireReady===true;
   const onTiming=access==='read-only'?options.onTiming:undefined;
+  const restoreScope=access==='ensure'?options.restoreScope:undefined;
+  const readSignal=access==='read-only'?options.signal:restoreScope?.signal;
   // Every coalesced read retains its own outcome. A later healthy read must
   // never promote an earlier display fallback into a runtime configuration.
   const read=async(verifyDisplay?:()=>void):Promise<GameCustomReadResult>=>{
     const settled:GameCustomReadSettlement={};
-    const value=await runGameCustomOperation(generation,operation=>loadGameCustomConfigUnlocked(operation,access,onTiming),true,settled,onTiming,verifyDisplay,access);
+    const value=await runGameCustomOperation(generation,async operation=>{
+      if(restoreScope){
+        operation.automaticWrite=true;
+        // Once migration is dispatched, keep its queue slot through settlement.
+        operation.verify=()=>{if(!operation.writeDispatched)restoreScope.check();};
+      }
+      if(access==='read-only'&&options.forAutoMemory){operation.automaticWrite=true;await settlePendingGameCustomWrites(operation);}
+      return loadGameCustomConfigUnlocked(operation,access,onTiming);
+    },true,settled,onTiming,verifyDisplay,access,readSignal);
     return {value,recovery:settled.recovery!};
   };
   const consume=(result:GameCustomReadResult)=>{
@@ -1625,15 +1810,17 @@ export async function loadGameCustomConfig(access:'ensure'|'read-only'='ensure',
     // Coalesced ensure callers still need separate copies of the shared result.
     return access==='read-only'?result.value:structuredClone(result.value);
   };
-  if(access==='read-only'){
+  if(access==='read-only'||restoreScope){
     // Keep the original file/CAS queue and deadlines. Never coalesce a display
     // with an ensure load, whose migration is an ordinary owner's operation.
     const queued=onTiming?Date.now():0,displayCurrent=options.displayCurrent;
-    const verifyDisplay=displayCurrent?()=>{if(!displayCurrent())throw Error('MIRROR_SNAPSHOT_SOURCE_CHANGED');}:undefined;
+    const verifyDisplay=restoreScope?.check ?? (displayCurrent||readSignal?()=>{
+      if(readSignal?.aborted||(displayCurrent&&!displayCurrent()))throw Error('MIRROR_SNAPSHOT_SOURCE_CHANGED');
+    }:undefined);
     const run=gameCustomWriteQueue.then(()=>{
       if(onTiming)finishGameCustomReadTiming(onTiming,'queue',queued);
-      // Keep the display lease through settings and each file boundary, not
-      // just the queue. Already-dispatched reads settle on their original deadline.
+      // Cancel only the read that has reached the front; never retire an older
+      // queued transaction or let a late read publish over a newer write.
       verifyDisplay?.();
       return read(verifyDisplay);
     });
@@ -1757,23 +1944,35 @@ export async function importGameCustomProfile(expected: GameCustomProfileTarget,
 /** Shared manual/automatic creation: copy performance and FPS, never input settings. */
 export async function createGameCustomProfile(
   expected: GameCustomProfileTarget, displayName: string,
-  options: { automatic?: boolean; admit?: () => boolean } = {},
+  options: { automatic?: boolean; admit?: () => boolean; signal?: AbortSignal } = {},
 ): Promise<boolean> {
   expected = { ...expected };
+  const signal = options.automatic ? options.signal : undefined;
   const verify = () => {
     assertSettingsGeneration(expected.generation);
-    if (!currentPerformanceTarget(expected) || options.admit?.() === false) throw new SkipApplyError();
+    if (signal?.aborted || !currentPerformanceTarget(expected) || options.admit?.() === false) throw new SkipApplyError();
     const game = getPolicyGame();
     if (!game || !expected.exe || gamePolicyKey(game) !== expected.exe) throw new SkipApplyError();
   };
   verify();
-  const current = await loadGameCustomConfig('ensure', { requireReady: true });
+  // Only the queued mutation may migrate for an automatic create.
+  const current = options.automatic
+    ? await loadGameCustomConfig('read-only', { requireReady: true, displayCurrent: options.admit, signal, forAutoMemory:true })
+    : await loadGameCustomConfig('ensure', { requireReady: true });
   verify();
   if (current.entries[expected.exe]) return false;
   if (options.automatic && current.autoMemory !== true) throw new SkipApplyError();
-  const schedule = await loadPerformanceSchedule();
+  const preparation = signal ? { signal, check: verify, current: () => !signal.aborted && options.admit?.() !== false } : undefined;
+  const schedule = await loadPerformanceSchedule(undefined, preparation);
   verify();
-  const source = await getContinuousPerformanceSnapshot('global');
+  const readContext = preparation && {
+    check: verify, profilePreparation: preparation,
+    read<T>(work: (signal?: AbortSignal) => Promise<T>) {
+      verify();
+      return waitForGameCustomRead(work(signal), signal);
+    },
+  };
+  const source = await getContinuousPerformanceSnapshot('global', undefined, undefined, options.automatic ? 'read-only' : 'ensure', undefined, readContext);
   verify();
   if (!currentPerformanceTarget(source.identity) || source.identity.exe !== expected.exe ||
       source.identity.pid !== expected.pid || source.identity.processCreated !== expected.processCreated)
@@ -1792,7 +1991,7 @@ export async function createGameCustomProfile(
     if (options.automatic && latest.autoMemory !== true) throw new SkipApplyError();
     latest.entries[expected.exe] = profile;
     if (!latest.rtss[expected.exe]) latest.rtss[expected.exe] = dedicatedFrameRateRecord(source.frameRates);
-  }, verify);
+  }, verify, options.automatic === true, signal);
   return true;
 }
 /** Delete one confirmed game record under the same queue as all profile writers. */
@@ -2009,7 +2208,7 @@ export async function getContinuousPerformanceSnapshot(scope: 'effective' | 'glo
   onTiming?: (stage:ContinuousPerformanceReadStage,elapsedMs:number)=>void,
   frameRateAccess: 'ensure' | 'read-only' = 'ensure',
   displayReads?: {generation:number;schedule?:PerformanceScheduleConfig|Promise<PerformanceScheduleConfig>;custom?:GameCustomConfig|Promise<GameCustomConfig>;globalFrameRates:Promise<FrameRatePair>},
-  wake?: WakePerformanceAttempt, gameReadMode: 'default' | 'observe' = 'default'): Promise<ContinuousPerformanceSnapshot> {
+  wake?: Pick<WakePerformanceAttempt, 'check' | 'read' | 'signal'> & { admitted?: WakePerformanceAttempt['admitted']; profilePreparation?: GameProfilePreparation }, gameReadMode: 'default' | 'observe' = 'default'): Promise<ContinuousPerformanceSnapshot> {
 
   const observe=<T>(stage:ContinuousPerformanceReadStage,task:Promise<T>):Promise<T>=>{
     if(!onTiming)return task;
@@ -2021,34 +2220,39 @@ export async function getContinuousPerformanceSnapshot(scope: 'effective' | 'glo
   // Only this internal read-only display may share its already-read original
   // config/FPS. Commands ignore these inputs and keep their fresh owner reads.
   const display=frameRateAccess === 'read-only' ? displayReads : undefined;
+  const preparation=frameRateAccess === 'read-only' ? wake?.profilePreparation : undefined;
+  preparation?.check();
   if(display)assertSettingsGeneration(display.generation);
   // The same display may share an in-flight owner read. Plain data is copied
   // immediately; promised data is copied at settlement, never cached or reused
   // by a command. This keeps independent device readers parallel with file IO.
   const displayRead=<T>(value:T|Promise<T>):Promise<T> => typeof (value as Promise<T>).then==='function'
     ? Promise.resolve(value).then(snapshot=>structuredClone(snapshot)) : Promise.resolve(structuredClone(value as T));
-  const globalRead=observe('performanceSchedule',display?.schedule ? displayRead(display.schedule) : loadPerformanceSchedule());
-  const customRead=observe('performanceGameConfig',display?.custom ? displayRead(display.custom) : loadGameCustomConfig(frameRateAccess));
+  const globalRead=observe('performanceSchedule',display?.schedule ? displayRead(display.schedule)
+    : preparation ? loadPerformanceSchedule(undefined,preparation) : loadScopedPerformanceSchedule(wake));
+  const customRead=observe('performanceGameConfig',display?.custom ? displayRead(display.custom)
+    : frameRateAccess==='ensure' ? ensureScopedGameCustomConfig(wake) : loadGameCustomConfig('read-only',{signal:preparation?.signal}));
   const gameRead=observe('performanceGame',readWakePerformance(wake, () => detectPolicyGame(wake ? 'default' : gameReadMode)));
   // Modern Decky controls already contain CPU values. Read legacy profiles only
   // when the selected original conversion actually consumes them; never cache.
   // Ordinary YMCC/action reads retain their original eager CPU-owner read.
   const cpuRead=frameRateAccess==='read-only'
     ? Promise.all([globalRead,customRead,gameRead]).then(([config,custom,game])=>{
+      preparation?.check();
       const entry=game?custom.entries[gamePolicyKey(game)]:undefined;
       const dedicated=scope==='dedicated'||scope==='effective'&&!!entry&&entry.enabled!==false;
       const needed=dedicated&&entry ? !entry.controls : !config.controls&&config.configured;
-      return observe('performanceCpuProfiles',needed?loadCpuProfiles():Promise.resolve(undefined));
+      return observe('performanceCpuProfiles',needed?readWakePerformance(wake, () => waitForGameCustomRead(loadCpuProfiles(),preparation?.signal)):Promise.resolve(undefined));
     })
-    : observe('performanceCpuProfiles',loadCpuProfiles());
+    : observe('performanceCpuProfiles',readWakePerformance(wake, loadCpuProfiles));
   const reads = [
     globalRead, customRead, observe('performancePowerMode',readWakePerformance(wake, () => detectPowerModeReliable())), gameRead,
     observe('performanceCore',readWakePerformance(wake, detectGameCorePolicy)),
-    observe('performanceTdpCapability',readWakePerformance(wake, () => getTdpExecutionCapability().catch(() => null))), cpuRead,
+    observe('performanceTdpCapability',readWakePerformance(wake, () => getTdpExecutionCapability(false,preparation?.signal).catch(() => null))), cpuRead,
   ] as const;
   const [global, custom, actualSide, game, architecture, capability, legacyCpu] = await Promise.all(reads).catch(async error => {
     // Config owners may already be repairing persistent data. Let them finish.
-    if (wake) await Promise.allSettled(reads);
+    if (wake && !preparation) await Promise.allSettled(reads);
     throw error;
   });
   wake?.check();
@@ -2060,7 +2264,16 @@ export async function getContinuousPerformanceSnapshot(scope: 'effective' | 'glo
   const bank = side ? controls[side] : null;
   // Decky display must not join the FPS writer queue or persist a legacy
   // migration. Explicit actions retain the original ensure/save boundary.
-  const globalFrameRates = await observe('performanceFrameRates',frameRateAccess === 'read-only' ? display?.globalFrameRates ?? loadGlobalFrameRates() : ensureGlobalFrameRates());
+  const readFrameRates = () => preparation
+    ? waitForGameCustomRead(loadGlobalFrameRates(() => {
+      preparation.check();
+      return waitForGameCustomRead(readSettingsSection('rtss'),preparation.signal);
+    },preparation.current),preparation.signal)
+    : loadGlobalFrameRates();
+  const globalFrameRates = await observe('performanceFrameRates',frameRateAccess === 'read-only'
+    ? display?.globalFrameRates ?? readFrameRates() : ensureGlobalFrameRates(wake?.admitted && {
+      read: work => wake.read(work), check: () => wake.check(), admitted: wake.admitted,
+    }));
   wake?.check();
   if(display)assertSettingsGeneration(display.generation);
   const frameRates = owner === 'dedicated' ? dedicatedFrameRatePair(custom.rtss[exe], globalFrameRates) : globalFrameRates;
@@ -2363,8 +2576,8 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
     const now = getPolicyGame();
     if ((now?.pid || 0) !== (game?.pid || 0) || String(now?.processCreated || '') !== String(game?.processCreated || '')) return false;
     if (expectedTarget && (!isPolicyTargetCurrent(expectedTarget) || !currentPerformanceTarget(expectedTarget))) return false;
-    const custom = await loadGameCustomConfig(), entry = gameKey ? custom.entries[gameKey] : undefined;
-    const config = await loadPerformanceSchedule((context, settings) => {
+    const custom = await ensureScopedGameCustomConfig(wake), entry = gameKey ? custom.entries[gameKey] : undefined;
+    const config = await loadScopedPerformanceSchedule(wake, (context, settings) => {
       tdpCheckpointRevision = getSettingsSectionRevision('performanceSchedule');
       const claim = bootStartupReceiptOwner(settings);
       const matchesClaim = (candidate?: ContinuousPerformanceApplicationContext) => !!candidate && candidate.generation === generation &&
@@ -2411,9 +2624,9 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
     activeCoreRule = null;
     // A TDP edit must not replay the selected overlay or CPU policy. Explicit
     // scheme/mode changes and restoration still use the original four-way switch.
-    await ensureSelectedPowerScheme(selectedScheme, checkpoint);
+    await ensureSelectedPowerScheme(selectedScheme, checkpoint, wake);
   } else if (bank.mode === 'manual') {
-    await ensureSelectedPowerScheme('yeman', checkpoint);
+    await ensureSelectedPowerScheme('yeman', checkpoint, wake);
   } else {
     await ensureRememberedYemanSchemeActive(wake && { current: wake.admitted, read: wake.read });
   }
@@ -2452,8 +2665,12 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
     cpuConfirmed = true;
   }
   if (!await checkpoint()) return false;
-  await setActiveScheme(PW.YEMAN);
-  const architecture = await detectCoreArchitecture();
+  if (wake) {
+    wake.check();
+    if (!bankPower) return false;
+    await setActiveSchemeForPowerScope(PW.YEMAN, bankPower);
+  } else await setActiveScheme(PW.YEMAN);
+  const architecture = await readWakePerformance(wake, detectCoreArchitecture);
   let coreState: ContinuousCoreState | null = null;
   let currentWatts: number | null = acceptedWatts;
   let liveCheckpoint: (() => Promise<boolean>) | null = null;
@@ -2461,9 +2678,9 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
     const current = sharedPowerWriteScope(getSharedPowerLifecycle());
     return bankPower && current && current[0] === bankPower[0] && current[1] === bankPower[1] ? current : null;
   };
-  const applyCore = async (watts: number, immediate = false, origin = corePower()) => {
+  const applyCore = async (watts: number, immediate = false, origin = corePower(), ownsRead?: () => boolean) => {
     const current = immediate || !liveCheckpoint ? checkpoint : liveCheckpoint;
-    const powerCurrent = () => origin !== null && corePower()?.[2] === origin[2];
+    const powerCurrent = () => origin !== null && corePower()?.[2] === origin[2] && ownsRead?.() !== false;
     if (!architecture?.heterogeneous || !origin || !powerCurrent() || !await current() || !powerCurrent()) return;
     currentWatts = watts;
     const now = Date.now();
@@ -2495,12 +2712,21 @@ async function applyContinuousBankUnsafe(side: PowerSide, requested: ContinuousS
       updateContinuousFloatCoreRules(bank);
       const origin = corePower();
       if (!origin) return;
-      const acceptReadback = beginSharedPowerLifecycleReadback();
-      const lifecycle = await powerLifecycle.get();
-      const observed = sharedPowerWriteScope(lifecycle);
-      acceptReadback(lifecycle);
-      if (observed && observed.every((value, index) => value === origin[index]) && (await getActiveScheme()).toLowerCase() === PW.YEMAN.toLowerCase() &&
-          currentWatts !== null && (!getFloatInfo().enabled || getFloatInfo().tdpApplied > 0)) await applyCore(currentWatts, true, origin);
+      // The edit is already saved. Retire the old read rather than holding up
+      // the shared schedule queue after a new power boundary.
+      const reader = scopePerformanceReads(() => corePower()?.[2] === origin[2]);
+      const { current, read } = reader;
+      try {
+        const acceptReadback = beginSharedPowerLifecycleReadback();
+        const lifecycle = await read(signal => powerLifecycle.get(undefined, signal));
+        const observed = sharedPowerWriteScope(lifecycle);
+        acceptReadback(lifecycle);
+        if (!current() || !observed?.every((value, index) => value === origin[index])) return;
+        if ((await getActiveScheme(reader)).toLowerCase() === PW.YEMAN.toLowerCase() && currentWatts !== null &&
+            (!getFloatInfo().enabled || getFloatInfo().tdpApplied > 0)) await applyCore(currentWatts, true, origin, current);
+      } catch (error) {
+        if (current()) throw error;
+      } finally { reader.close(); }
     } };
   const bankOwner = activeCoreRule;
   if (acceptedWatts !== null) await applyCore(acceptedWatts, false, bankPower);
@@ -2600,16 +2826,28 @@ export function continuousIdentityKey(identity: ContinuousPerformanceIdentity): 
   return JSON.stringify([identity.scope, identity.side, identity.actualSide ?? identity.side, identity.exe, identity.pid, identity.processCreated, identity.path?.toLowerCase(), identity.identityGeneration, identity.generation, identity.revision]);
 }
 
-async function mutateContinuousGameConfig(generation: number, mutate: (latest: GameCustomConfig) => void, verify?: () => void): Promise<void> {
-  const task=gameCustomWriteQueue.then(()=>runGameCustomOperation(generation,async operation=>{
-    operation.verify=verify;checkGameCustom(operation);
-    const latest=await loadGameCustomConfigUnlocked(operation);checkGameCustom(operation);
-    mutate(latest);checkGameCustom(operation);
-    await writeStandaloneGameCustom(latest,operation);checkGameCustom(operation);
-    gameCustomCache=latest;gameCustomCacheGeneration=generation;
-    gameCustomRecovery={status:'ready',reason:null,source:'main',persisted:true,message:''};
-    notifyGameCustomConfigChanged(latest);
-  }));
+async function mutateContinuousGameConfig(generation: number, mutate: (latest: GameCustomConfig) => void, verify?: () => void, migrateWithMutation = false, readSignal?: AbortSignal): Promise<void> {
+  const task=gameCustomWriteQueue.then(()=>{
+    if(readSignal)verify?.();
+    return runGameCustomOperation(generation,async operation=>{
+      if(readSignal)operation.automaticWrite=true;
+      operation.verify=verify;checkGameCustom(operation);
+      // Finish the previous writer before capturing a mutation baseline. It
+      // may have committed a different game's entry while this request waited.
+      await settlePendingGameCustomWrites(operation);
+      // Carry legacy data into the profile commit, without an earlier write
+      // that would invalidate this operation's observed file baseline.
+      const latest=await loadGameCustomConfigUnlocked(operation,migrateWithMutation?'read-only':'ensure');checkGameCustom(operation);
+      mutate(latest);checkGameCustom(operation);
+      await writeStandaloneGameCustom(latest,operation);checkGameCustom(operation);
+      if(migrateWithMutation&&operation.fromLegacy){
+        await replaceSettingsSection('gameCustom',defaultGameCustomConfig() as any);checkGameCustom(operation);
+      }
+      gameCustomCache=latest;gameCustomCacheGeneration=generation;
+      gameCustomRecovery={status:'ready',reason:null,source:'main',persisted:true,message:''};
+      notifyGameCustomConfigChanged(latest);
+    },false,undefined,undefined,readSignal?verify:undefined,'ensure',readSignal);
+  });
   gameCustomWriteQueue=task.catch(()=>{});
   return task;
 }

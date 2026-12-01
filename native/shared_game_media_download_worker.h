@@ -1101,8 +1101,10 @@ public:
       for(auto &lane:lanes) lane.join();
       if(!context_->failure.empty()) throw std::runtime_error(context_->failure);
       const auto finished=queue_.document();
-      queue_.end(token_, manualWorkComplete(finished)||(queue_.snapshot().value("remaining", size_t{0}) == 0&&!queue_.snapshot().value("catalogPending",false))
-                             ? "completed" : "deferred");
+      const auto state=queue_.snapshot();
+      const bool completed=manualWorkComplete(finished)||(state.value("remaining",size_t{0})==0&&!state.value("catalogPending",false));
+      if(!sharedPower_->current())throw std::runtime_error(sleeppower::task::paused);
+      queue_.end(token_,completed?"completed":"deferred",{},false,sharedPower_->event());
       return 0;
     } catch (const std::exception &e) {
       const auto reason = std::string(e.what());

@@ -191,6 +191,11 @@ struct State {
         std::uint64_t readerReturnedTick = 0, publishedTick = 0, enqueuedTick = 0, acceptedTick = 0;
     } modeHandoff;
     bool notifyCard = true;
+    struct BackendExit {
+        bool observed = false, codeKnown = false;
+        DWORD pid = 0, code = 0;
+        ULONGLONG birth = 0;
+    } backendExit;
 };
 struct ObservedUse {
     HANDLE completion = nullptr;
@@ -254,10 +259,11 @@ class Runtime {
     }
     void publish(const Link& link, const ymcc::steamsession::Session& session, const std::string& phase,
                  const std::string& reason, unsigned attempts, DWORD pid = 0, bool started = false,
-                 const State::ModeHandoff& handoff = {}, bool notifyCard = true) {
+                 const State::ModeHandoff& handoff = {}, bool notifyCard = true,
+                 const State::BackendExit& backendExit = {}) {
         State copy;
         { std::lock_guard lock(stateMutex_);
-          state_ = {link.enabled, session.pid != 0, started, pid, attempts, phase, reason, recoveryCount_, session.pid, session.created, handoff, notifyCard}; copy = state_; }
+          state_ = {link.enabled, session.pid != 0, started, pid, attempts, phase, reason, recoveryCount_, session.pid, session.created, handoff, notifyCard, backendExit}; copy = state_; }
         try { if (config_.changed) config_.changed(copy); } catch (...) {} // No observer/UI blockage.
     }
     void run() {
@@ -671,11 +677,12 @@ class Runtime {
             if (backendIndex != MAXDWORD && result == WAIT_OBJECT_0 + backendIndex) {
                 DWORD exitCode = 0; const bool exitKnown = GetExitCodeProcess(backend, &exitCode) != FALSE;
                 const auto exitedIdentity = backendIdentity(backend);
+                const State::BackendExit exit{true, exitKnown, exitedIdentity.first, exitCode, exitedIdentity.second};
                 bool confirmed = exitedIdentity.first && exitedIdentity == confirmedBackend;
                 if (!confirmed) { try { confirmed = config_.isResidentConfirmed && config_.isResidentConfirmed(session); } catch (...) {} }
                 closeBackend(); budget.pause(); modeWindow.reset(); waitingForMode = false;
                 if (config_.isIdle && config_.isIdle(session)) {
-                    publish(link, session, "idle", "appearance-applied-backend-idle", budget.used());
+                    publish(link, session, "idle", "appearance-applied-backend-idle", budget.used(), 0, false, {}, true, exit);
                 } else {
                     readOnlyHandoff = false; handoffModePending = false; exitParked = true; recoveringExit = false; idleRequested = false;
                     if (idleHelper) { CloseHandle(idleHelper); idleHelper = nullptr; }
@@ -688,7 +695,7 @@ class Runtime {
                     recoveryCount_ = recovery.used();
                     publish(link, session, scheduled ? "recovering" : "waiting-appearance",
                         scheduled ? "loader-crash-delayed-recovery" : !abnormal ? "loader-exit-not-abnormal" : !eligible ? "loader-crash-recovery-unverified" : "loader-crash-budget-exhausted",
-                        budget.used());
+                        budget.used(), 0, false, {}, true, exit);
                 }
             }
             if (helperIndex != MAXDWORD && result == WAIT_OBJECT_0 + helperIndex) {
@@ -786,9 +793,12 @@ public:
         if (wake && wake_) SetEvent(wake_);
         return true;
     }
-    bool requestPublicResumeRecovery(const ymcc::steamsession::Session& session, const ymcc::sleeppower::SharedPowerV1& power) {
+    bool requestPublicResumeRecovery(const ymcc::steamsession::Session& session, const ymcc::sleeppower::SharedPowerV1& power,
+            bool* powerDeferred=nullptr) {
         std::lock_guard lock(stateMutex_);
-        if (stopping_ || power.generation < lastResumeGeneration_) return false;
+        // Without a worker there is no resume delivery to retry. Initialize
+        // starts its own observation and resets the Ready receipt ledger.
+        if (stopping_ || !wake_ || power.generation < lastResumeGeneration_) return false;
         if (lastResumePower_.generation) {
             if (power.suspendSerial < lastResumePower_.suspendSerial ||
                 power.observedNotificationSequence < lastResumePower_.observedNotificationSequence ||
@@ -796,7 +806,10 @@ public:
                  power.suspendSerial == lastResumePower_.suspendSerial &&
                  power.observedNotificationSequence == lastResumePower_.observedNotificationSequence)) return false;
         }
-        if (!ymcc::sleeppower::powerCurrent(config_.powerReader, power)) return false;
+        if (!ymcc::sleeppower::powerCurrent(config_.powerReader, power)) {
+            if (powerDeferred) *powerDeferred = true;
+            return false;
+        }
         // Consume verified OFF/absent scopes too. Revision-only publication is
         // metadata; only the public notification/suspend boundary grants a wave.
         lastResumeGeneration_ = power.generation; lastResumePower_ = power;

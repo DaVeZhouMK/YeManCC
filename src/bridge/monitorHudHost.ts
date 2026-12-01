@@ -19,7 +19,7 @@ import { monitorOutputCoordinator, publishMonitorHudAvailability, onMonitorOutpu
   readMonitorOutputPreferences, saveMonitorHudPlacement, saveMonitorHudTemplate, onMonitorOutputApplying, registerYmccHudOutputAdapter } from './monitorOutput';
 export function startMonitorHudHost() {
   const noticeHost=startMonitorNoticeHost();
-  let cpuName='';void readMonitorCpuName().then(value=>{if(!ended)cpuName=value;});
+  let cpuName='',cpuNameRequested=false;
   let ready=false,ended=false,restoring=false,queued=false,version=0,availabilityVersion=0,lastAttemptKey='';
   let activePreferences:MonitorOutputPreferences|null=null;
   let desktopCloseSerial=0,applying=false,applyRevision=0;
@@ -31,8 +31,10 @@ export function startMonitorHudHost() {
   let retryTimer:number|null=null,retryAt=0,retryLease:(()=>void)|null=null,retrySerial=0;
   let settingsPending=false,settingsAttempts=0,restoreAttempts=0;
   let settingsPowerRevision=0,settingsReadRevision:number|null=null;
+  let settingsCommittedScope=0,finalSettingsReadContinued=false;
   let requestRevision=0,lastApplyOk=false,powerHeld=true,powerGeneration=-1,committedPowerGeneration=-1;
   let powerNotificationSequence:number|undefined,powerSuspendSerial:number|undefined,committedSuspendSerial:number|undefined;
+  let powerAdmissionRevision:number|undefined;
   let availabilityScope=new AbortController();
   let readyTask:Promise<void>|null=null,preferenceDraft:MonitorOutputPreferences|null=null;
   let diagnosticRows=0,visibilityLease:(()=>void)|null=null;
@@ -58,6 +60,10 @@ export function startMonitorHudHost() {
     readOnce:readMonitorSnapshot,acquire(need){
       const releaseClock=clock.acquire();let release:()=>void;
       try{release=acquireMonitorDemand('ymcc-product-hud',need);}catch(error){releaseClock();throw error;}
+      if(!cpuNameRequested){
+        cpuNameRequested=true;
+        void readMonitorCpuName().then(value=>{if(!ended)cpuName=value;});
+      }
       return()=>{release();releaseClock();};
     },now:Date.now});
   source.setClockEnabled(false);
@@ -70,7 +76,7 @@ export function startMonitorHudHost() {
     placementChanged:value=>{void saveMonitorHudPlacement(value).catch(error=>console.warn('监控位置保存失败',error));},
     templateChanged:(template,revision)=>{void saveMonitorHudTemplate(template,revision).catch(error=>console.warn('监控模板保存失败',error));},
     setTimer:(fn,ms)=>window.setTimeout(fn,ms),clearTimer:id=>window.clearTimeout(id as number),changed:()=>invalidate()});
-  const router=createHudCarrierRouter({available:relay.available,visible:relay.visible,state:relay.state,setVisible:relay.setVisible},desktop,'desktop-global');
+  const router=createHudCarrierRouter({available:relay.available,visible:relay.visible,state:relay.state,setVisible:relay.setVisible,bindingKey:relay.bindingKey},desktop,'desktop-global');
   const wantsHud=()=>activePreferences?.enabled===true&&activePreferences.output==='ymcc';
   function releaseVisibilityLease(){const release=visibilityLease;visibilityLease=null;release?.();}
   function syncVisibilityLease(){
@@ -81,23 +87,26 @@ export function startMonitorHudHost() {
     // windows/sample owners. It acquires no sensor demand and no JS timer.
     if(!visibilityLease){try{visibilityLease=clock.acquire();}catch{note('visibility-clock-unavailable');}}
   }
-  function cancelRetry(){
-    ++retrySerial;if(retryTimer!==null)window.clearTimeout(retryTimer);retryTimer=null;retryAt=0;
+  function cancelRetry(keepDeadline=false){
+    ++retrySerial;if(retryTimer!==null)window.clearTimeout(retryTimer);retryTimer=null;
+    if(!keepDeadline)retryAt=0;
     const release=retryLease;retryLease=null;release?.();
   }
   function scheduleRetry(){
     const attempts=settingsPending?settingsAttempts:restoreAttempts;
     if(ended||!ready||powerHeld||retryTimer!==null||(!settingsPending&&!wantsHud()))return;
     if(attempts>=maxAttempts||desktop.inspect().recoveryBlocked){note('recovery-stopped');return;}
-    const serial=++retrySerial,delay=retryDelays[Math.max(0,attempts-1)];
-    retryAt=Date.now()+delay;
+    const now=Date.now();
+    if(!retryAt)retryAt=now+retryDelays[Math.max(0,attempts-1)];
+    if(retryAt<=now){advanceRecovery();return;}
+    const serial=++retrySerial,delay=retryAt-now;
     try{retryLease=clock.acquire();}catch{/* The bounded one-shot still retires failed clock generations. */}
     retryTimer=window.setTimeout(()=>{if(serial===retrySerial)advanceRecovery();},delay);
     note('retry-scheduled');
   }
   function advanceRecovery(){
-    if(!retryAt||Date.now()<retryAt)return;
-    cancelRetry();if(ended||powerHeld)return;
+    if(ended||powerHeld||!retryAt||Date.now()<retryAt)return;
+    cancelRetry();
     if(settingsPending)void loadStartupPreferences();else invalidate();
   }
   function configureSource(prefs:MonitorOutputPreferences){
@@ -109,6 +118,7 @@ export function startMonitorHudHost() {
   async function loadStartupPreferences(){
     if(ended||settingsReadRevision!==null||(powerHeld&&powerGeneration!==-1))return;
     const powerAt=settingsReadRevision=settingsPowerRevision;
+    const committedAt=settingsCommittedScope;
     const preferenceAt=preferenceRevision,intentAt=latestIntent;
     try{
       ++settingsAttempts;const prefs=await readMonitorOutputPreferences();
@@ -124,6 +134,11 @@ export function startMonitorHudHost() {
     }finally{
       settingsReadRevision=null;
       if(!ended){
+        // A superseded last read settled without applying any HUD settings.
+        if(settingsPending&&powerAt!==settingsPowerRevision&&committedAt===settingsCommittedScope&&
+          settingsAttempts===maxAttempts&&!finalSettingsReadContinued){
+          finalSettingsReadContinued=true;--settingsAttempts;
+        }
         if(activePreferences){configureSource(activePreferences);noticeHost.ready(activePreferences);}
         const first=!ready;ready=true;if(first)relay.preferencesReady();note('preferences-loaded');
         // The repository may share or repair the document. Revalidate only
@@ -199,7 +214,7 @@ export function startMonitorHudHost() {
   });
   const offApplying=onMonitorOutputApplying((value,intent)=>{
     if(intent){
-      if(!intent.recovery){++requestRevision;restoreAttempts=0;lastAttemptKey='';cancelRetry();}
+      if(!intent.recovery){++requestRevision;restoreAttempts=0;lastAttemptKey='';cancelRetry();router.resetSteamFallback();}
       activePreferences=normalizeMonitorOutput(intent.preferences);latestIntent=intent.id;recoveryWrite=captureBootPreferenceWrite(intent.write);intentPreferenceRevision=preferenceRevision;lastApplyOk=false;settingsPending=false;
     }
     applying=value;++applyRevision;
@@ -226,9 +241,11 @@ export function startMonitorHudHost() {
   const offPower=onSharedPowerLifecycle(snapshot=>{
     const held=!isSharedPowerLifecycleAdmitted(snapshot),newGeneration=snapshot.generation!==powerGeneration;
     const suspendChanged=snapshot.suspendSerial!==powerSuspendSerial;
-    const scopeChanged=snapshot.observedNotificationSequence!==powerNotificationSequence||suspendChanged;
+    const admissionRevision=snapshot.admissionRevision??0;
+    const admissionRevoked=powerAdmissionRevision!==undefined&&admissionRevision!==powerAdmissionRevision;
+    const scopeChanged=snapshot.observedNotificationSequence!==powerNotificationSequence||suspendChanged||admissionRevision!==powerAdmissionRevision;
     if(ended||held===powerHeld&&!newGeneration&&!scopeChanged)return;
-    const readyAfterBoundary=!held&&(powerHeld||newGeneration||suspendChanged);
+    const readyAfterBoundary=!held&&(powerHeld||newGeneration||suspendChanged||admissionRevoked);
     const newCommittedGeneration=snapshot.generation!==committedPowerGeneration;
     const newCommittedBoundary=!held&&(newCommittedGeneration||(snapshot.suspendSerial!==undefined&&
       committedSuspendSerial!==undefined&&snapshot.suspendSerial>committedSuspendSerial));
@@ -236,21 +253,29 @@ export function startMonitorHudHost() {
     if(held||(powerGeneration!==-1&&(newGeneration||scopeChanged)))++settingsPowerRevision;
     ++requestRevision;powerHeld=held;powerGeneration=snapshot.generation;
     powerNotificationSequence=snapshot.observedNotificationSequence;powerSuspendSerial=snapshot.suspendSerial;
-    availabilityScope.abort();availabilityScope=new AbortController();
-    // Notification-only advances retire old requests but keep the current
-    // suspend boundary's attempts and retry delay.
-    if(!retainedReadyAdvance)cancelRetry();
+    powerAdmissionRevision=admissionRevision;
+    const retired=availabilityScope,scope=availabilityScope=new AbortController();
+    retired.abort();
+    // An abort listener can synchronously deliver a newer power observation.
+    if(ended||availabilityScope!==scope)return;
+    // Release the timer and its lease on hold. The same committed boundary
+    // resumes the original deadline; only a new boundary can reset it.
+    if(held)cancelRetry(true);
+    else if(newCommittedBoundary)cancelRetry();
     syncVisibilityLease();
-    desktop.reconcileVisibilityAfterPowerChange(readyAfterBoundary);
+    desktop.reconcileVisibilityAfterPowerChange(readyAfterBoundary,held);
     if(readyAfterBoundary)clock.reconcileAfterWake();
     if(!held){
       committedPowerGeneration=snapshot.generation;
       if(newCommittedGeneration||snapshot.suspendSerial!==undefined)committedSuspendSerial=snapshot.suspendSerial;
       if(newCommittedBoundary){
+        ++settingsCommittedScope;finalSettingsReadContinued=false;
+        router.resetSteamFallback();
         restoreAttempts=0;
         if(settingsPending)settingsAttempts=settingsReadRevision===settingsPowerRevision?1:0;
       }
-      if(settingsPending){
+      if(retryAt)scheduleRetry();
+      else if(settingsPending){
         if(!retainedReadyAdvance&&settingsAttempts<maxAttempts)void loadStartupPreferences();
       }else invalidate();
     }

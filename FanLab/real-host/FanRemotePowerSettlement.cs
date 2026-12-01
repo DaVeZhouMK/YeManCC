@@ -107,17 +107,21 @@ internal sealed partial class FanRemotePowerScope
         return delivery;
     }
 
-    internal object SettlementSnapshot
+    internal (object? Evidence, int? AllReturnedV1) CaptureSettlementLogEvidence(
+        RemotePowerSettlementV1 receipt, RemoteSettlementDelivery delivery)
     {
-        get
+        lock (owner.Gate)
         {
-            lock (owner.Gate)
-            {
-                var r = owner.Resources;
-                return new { references = owner.References, workers = r.Workers, calls = r.Calls,
-                    sdk = r.Sdk.Count, leases = r.Leases.Count, deliveryAttempted = r.DeliveryAttempted,
-                    delivery = r.Delivery.ToString(), finalFlags = r.FinalReceipt.Flags.ToString() };
-            }
+            var r = owner.Resources;
+            var flags = r.FinalReceipt.Flags;
+            if (receipt.Outcome == RemotePowerSettlementOutcome.Returned &&
+                receipt.Flags == RemotePowerSettlementFlags.AllReturned && delivery == RemoteSettlementDelivery.Acknowledged &&
+                owner.References == 0 && r.Workers == 0 && r.Calls == 0 && r.Sdk.Count == 0 && r.Leases.Count == 0 &&
+                r.DeliveryAttempted && r.Delivery == RemoteSettlementDelivery.Acknowledged && flags == RemotePowerSettlementFlags.AllReturned)
+                return (null, 1);
+            return (new { references = owner.References, workers = r.Workers, calls = r.Calls,
+                sdk = r.Sdk.Count, leases = r.Leases.Count, deliveryAttempted = r.DeliveryAttempted,
+                delivery = r.Delivery.ToString(), finalFlags = flags.ToString() }, null);
         }
     }
 

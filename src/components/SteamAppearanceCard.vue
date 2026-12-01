@@ -310,20 +310,25 @@ onMounted(() => {
   });
   let powerReady = false, suspendSerial = 0;
   let notificationSequence: number | undefined;
+  let admissionRevision: number | undefined;
   stopPower = onSharedPowerLifecycle(state => {
     const wasPending = powerScopePending;
     powerScopePending = state.scopeReadbackPending === true;
     const ready = isUiPowerReady(state), serial = state.suspendSerial ?? suspendSerial;
+    const lostReady = powerReady && !ready;
     const sequence = state.observedNotificationSequence;
-    const mergedSuspend = ready && powerReady && serial !== suspendSerial;
+    const revision = state.admissionRevision ?? 0;
+    const mergedSuspend = ready && powerReady && (serial !== suspendSerial ||
+      (admissionRevision !== undefined && revision !== admissionRevision));
     const newerObservation = ready && powerReady && sequence !== undefined &&
       notificationSequence !== undefined && sequence > notificationSequence;
     powerReady = ready;
     suspendSerial = serial;
     notificationSequence = sequence ?? notificationSequence;
-    // A new scope can invalidate Status while the old Ready remains visible.
-    if (powerScopePending) {
-      if (!wasPending) retireObservation(true);
+    admissionRevision = revision;
+    // Power can retire a Status wait even while visibility stays hidden.
+    if (powerScopePending || !ready) {
+      if (!wasPending && (powerScopePending || lostReady)) retireObservation(true);
       return;
     }
     if (mergedSuspend && !wasPending) retireObservation(true);

@@ -29,7 +29,7 @@ static int __cdecl readReadyFixture(sleeppower::SharedPowerV1* value,std::uint32
 static bool captureSharedPowerLifecycle(sleeppower::SharedPowerV1& value){return sleeppower::capturePower(&readReadyFixture,value);}
 static bool sharedPowerLifecycleCurrent(const sleeppower::SharedPowerV1& value){return sleeppower::powerCurrent(&readReadyFixture,value);}
 static struct{Session value;Session sessionSnapshot(){return value;}}g_steamSettingsObserver;
-static struct{steamcss::Runtime* actual=nullptr;unsigned publicAccepted=0;bool requestPublicResumeRecovery(const Session&s,const sleeppower::SharedPowerV1& power){const bool accepted=actual&&actual->requestPublicResumeRecovery(s,power);if(accepted)++publicAccepted;return accepted;}
+static struct{steamcss::Runtime* actual=nullptr;unsigned publicAccepted=0;bool requestPublicResumeRecovery(const Session&s,const sleeppower::SharedPowerV1& power,bool* powerDeferred){const bool accepted=actual&&actual->requestPublicResumeRecovery(s,power,powerDeferred);if(accepted)++publicAccepted;return accepted;}
 #ifdef FIXTURE_BASELINE_ROUTE
  bool requestResumeRecovery(const Session&s,ULONGLONG generation){return actual&&actual->requestResumeRecovery(s,generation);}
 #endif
@@ -154,7 +154,7 @@ static void verifyReadyFirst(const std::filesystem::path& root) {
  check(g_steamCssUse.invalidations==1,"only the worker invalidates before its one public mode request");
  const auto accepted=g_steamCssGuard.publicAccepted;
  readsBefore=readyPowerReads;
- steamAppearancePublicReady(80);
+ steamAppearancePublicReady(80,nullptr);
  const auto duplicatePublicReads=readyPowerReads-readsBefore;
  check(g_steamCssGuard.publicAccepted==accepted,"committed Ready followed by public projection must not admit a second CSS wave");
  readsBefore=readyPowerReads;
@@ -176,13 +176,13 @@ static void verifyReadyFirst(const std::filesystem::path& root) {
  check(uses==2&&refreshes==before,"healthy ready-first completion parks without repeated backend or mode work");
  powerPending=true;++powerSequence;++powerRevision;
  check(!steamAppearanceResumeCommitted(80),"pending notification does not authorize the window route");
- steamAppearancePublicReady(80);
+ steamAppearancePublicReady(80,nullptr);
  check(g_steamCssGuard.publicAccepted==accepted,"pending notification does not authorize the projection route");
  powerPending=false;++powerRevision;
- steamAppearancePublicReady(80);
+ steamAppearancePublicReady(80,nullptr);
  check(g_steamCssGuard.publicAccepted==accepted+1&&!steamAppearanceResumeCommitted(80),"true new same-generation scope admits projection first and deduplicates the window route");
  check(until([&]{return refreshes==before+1;}),"second distinct scope reaches exactly one worker refresh");
- ++powerRevision;steamAppearancePublicReady(80);
+ ++powerRevision;steamAppearancePublicReady(80,nullptr);
  check(!steamAppearanceResumeCommitted(80)&&g_steamCssGuard.publicAccepted==accepted+1,"revision-only metadata cannot create another CSS wave");
  powerGeneration=81;g_powerLifecycle=PowerLifecycle::Suspended;
  check(!steamAppearanceResumeCommitted(81),"ready-first rejects nonReady before scheduling");g_powerLifecycle=PowerLifecycle::Ready;

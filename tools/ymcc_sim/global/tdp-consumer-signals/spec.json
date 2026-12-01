@@ -62,6 +62,7 @@
     "src/bridge/monitorControlFramerate.ts",
     "src/bridge/monitorCoreTiles.ts",
     "src/bridge/monitorData.ts",
+    "src/bridge/monitorControlFeed.ts",
     "src/bridge/monitorDisplayFeed.ts",
     "src/bridge/monitorFpsHardware.ts",
     "src/bridge/monitorFrameTime.ts",
@@ -91,6 +92,7 @@
     "src/radial/testingState.ts",
     "src/robust/repairModel.ts",
     "src/scheduler.ts",
+    "tools/fixtures/tdp_readmission_reentry.ts",
     "tools/mock-shell.ts",
     "tools/tdp_frontend_static_selftest.ts"
   ],
@@ -155,6 +157,7 @@
     "src/bridge/monitorControlFramerate.ts",
     "src/bridge/monitorCoreTiles.ts",
     "src/bridge/monitorData.ts",
+    "src/bridge/monitorControlFeed.ts",
     "src/bridge/monitorDisplayFeed.ts",
     "src/bridge/monitorFpsHardware.ts",
     "src/bridge/monitorFrameTime.ts",
@@ -184,6 +187,7 @@
     "src/radial/testingState.ts",
     "src/robust/repairModel.ts",
     "src/scheduler.ts",
+    "tools/fixtures/tdp_readmission_reentry.ts",
     "tools/mock-shell.ts",
     "tools/tdp_frontend_static_selftest.ts",
     "tsconfig.json"
@@ -386,6 +390,7 @@
       "src/radial/testingState.ts",
       "src/robust/repairModel.ts",
       "src/scheduler.ts",
+      "tools/fixtures/tdp_readmission_reentry.ts",
       "tools/mock-shell.ts",
       "tools/tdp_frontend_static_selftest.ts"
     ],
@@ -470,6 +475,7 @@
       "src/radial/testingState.ts",
       "src/robust/repairModel.ts",
       "src/scheduler.ts",
+      "tools/fixtures/tdp_readmission_reentry.ts",
       "tools/mock-shell.ts",
       "tools/tdp_frontend_static_selftest.ts"
     ]
@@ -494,6 +500,18 @@
     "shared-sleep-direct-new-ready-needs-public-confirmation",
     "shared-sleep-stale-or-incomplete-ready-cannot-change-confirmed-scope",
     "shared-sleep-duplicate-ready-does-not-start-public-confirmation",
-    "shared-sleep-confirmed-new-scope-admits-only-the-new-target"
+    "shared-sleep-confirmed-new-scope-admits-only-the-new-target",
+    "shared-sleep-resume-sends-the-original-public-scope",
+    "shared-sleep-unsent-resume-cannot-borrow-an-old-ping",
+    "shared-sleep-denied-helper-start-does-not-fall-back-to-cli",
+    "shared-sleep-retired-start-probe-hands-off-to-the-current-scope",
+    "shared-sleep-coalesced-same-generation-ready-rebuilds-owned-helper-once",
+    "shared-sleep-old-helper-receipt-cannot-settle-current-suspend",
+    "shared-sleep-current-helper-receipt-settles-a-lost-response",
+    "shared-sleep-unsent-daemon-set-is-scoped-and-does-not-poison-session",
+    "shared-sleep-new-daemon-set-after-unsent-rejection-uses-healthy-session",
+    "shared-sleep-msi-writes-keep-original-scope-and-recover",
+    "shared-sleep-cli-writes-keep-original-scope-and-recover",
+    "shared-sleep-same-scope-readmission-releases-old-tdp-read"
   ]
 }

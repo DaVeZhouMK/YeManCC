@@ -33,4 +33,15 @@ inline std::string addCompletionDigest(nlohmann::json document) {
     document.erase("resultPublicationWarnings");
     return digest(std::move(document));
 }
+
+// Ignore unrelated shortcut edits and plan publication timestamps.
+inline std::string deleteSelectionDigest(const nlohmann::json& plan) {
+    nlohmann::json rows = nlohmann::json::object();
+    for (const auto& row : plan.at("items")) {
+        const auto directory = row.at("gameDirectory").get<std::string>();
+        if (rows.contains(directory)) return {};
+        rows[directory] = {row.at("primaryExecutable"), row.at("status"), row.value("shortAppId", std::string{})};
+    }
+    return digest({{"accountId", plan.at("accountId")}, {"shortcutsVdf", plan.at("shortcutsVdf")}, {"rows", std::move(rows)}});
+}
 }

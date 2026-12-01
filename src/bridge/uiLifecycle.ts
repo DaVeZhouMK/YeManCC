@@ -1,4 +1,5 @@
-import { onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
+import { isUiPowerReady, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
+export { isUiPowerReady } from './powerLifecycleState';
 
 // Presentation only. Native remains the sole power/device/output authority.
 // Hiding a view pauses its display; it never disables a user's background feature.
@@ -26,6 +27,8 @@ export interface UiCommittedPowerSnapshot {
 let lastVisible: boolean | null = null;
 let activeVisibilityEvent: Event | null = null;
 let initialized = false;
+let lastDocumentVisible = true;
+let documentPowerReadNeeded = false;
 function documentVisible(): boolean {
   return typeof document === 'undefined' || document.visibilityState === 'visible';
 }
@@ -35,10 +38,6 @@ export function getUiVisibilityState(): UiVisibilityState {
     nativeWindowVisible, powerReady, powerGeneration };
 }
 export function isUiVisible(): boolean { return documentVisible() && nativeWindowVisible && powerReady; }
-/** Presentation Ready is independent of device/input/hardware admission. */
-export function isUiPowerReady(state: SharedPowerLifecycleSnapshot | null | undefined): boolean {
-  return !!state && state.known !== false && state.phase === 'ready' && state.notificationPending !== true;
-}
 function emitIfChanged(source: UiVisibilitySource, force = false): void {
   if (typeof window === 'undefined') return;
   const state = getUiVisibilityState();
@@ -58,9 +57,19 @@ function requestNativePowerSnapshot(): void {
 function initialize(): void {
   if (initialized || typeof window === 'undefined') return;
   initialized = true;
+  lastDocumentVisible = documentVisible();
+  documentPowerReadNeeded = !lastDocumentVisible;
   document.addEventListener('visibilitychange', () => {
+    const visible = documentVisible();
+    const changed = visible !== lastDocumentVisible;
+    lastDocumentVisible = visible;
+    if (changed && !visible) documentPowerReadNeeded = true;
     emitIfChanged('document');
-    if (documentVisible() && !powerReady) requestNativePowerSnapshot();
+    // Cached Ready may predate a sleep whose notices never reached this document.
+    if (changed && visible && lastDocumentVisible && (!powerReady || documentPowerReadNeeded)) {
+      documentPowerReadNeeded = false;
+      requestNativePowerSnapshot();
+    }
   });
   for (const name of ['ipc:window.hidden', 'ipc:window.minimized']) {
     window.addEventListener(name, () => { nativeWindowVisible = false; emitIfChanged('window'); });
@@ -111,6 +120,7 @@ export function startUiPowerReconciliation(
     powerGeneration = state.generation;
     // Presentation follows system Ready; device input readiness is not a UI gate.
     powerReady = isUiPowerReady(state);
+    if (powerReady && !documentVisible()) documentPowerReadNeeded = false;
     emitIfChanged('power');
   });
   function reconcile(): void {

@@ -7,6 +7,9 @@ static BOOL CloseHandle(HANDLE handle){
 }
 static void reset(bool reading=false,bool writing=false){
  g_onexBack=OnexBackSession{};fixtureHandles={};fixtureTick=10000;
+ fixtureReadPower={};fixtureReadPower.generation=7;
+ fixtureReadPower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+ if(reading)g_onexBack.readObservationPower=fixtureReadPower;
  fixtureError=0;fixtureCancels=fixtureWaits=fixtureResults=fixtureCloses=0;
  fixtureParses=fixtureOpened=fixtureBindAttempts=fixtureInit=fixtureStartRead=0;
  fixtureProbeCaps={};fixtureOpenCaps={};fixtureProbe={};fixtureSet={};fixturePath=L"\\\\?\\hid#vid_1a86&pid_fe00&mi_02#fixture";
@@ -81,7 +84,7 @@ static void finishInit(){
 static void status(OnexInitProfile profile,bool requested){
  auto report=inputReport(g_onexBack.inputReportBytes,0xb8);const size_t o=report.size()==64?0:1;
  report[o+(profile==OnexInitProfile::X1Mini?3:5)]=requested?(profile==OnexInitProfile::X1Mini?0xfe:0x20):0;
- onexBackParse(report.data(),report.size(),g_onexBack.actionGeneration);
+ onexBackParse(report.data(),report.size(),g_onexBack.actionGeneration,&fixtureReadPower);
 }
 static void fixedPlanAndCodec(){
  for(const auto profile:{OnexInitProfile::X1,OnexInitProfile::X1Mini,OnexInitProfile::Apex}){
@@ -147,7 +150,7 @@ static void parserAndReadBoundaries(){
   check(prefixed&&!raw,"prefixed command+dynamic markers select exactly one logical layout for any report ID");
   check(contract::inputFrame(report.data(),bytes)==report.data()+1,"input offset comes from unique frame shape including nonzero and command-valued IDs");
   reset();g_onexBack.feLatched=false;g_onexBack.state=0;g_onexBack.auxKeys=0;
-  onexBackParse(report.data(),bytes,41);
+  onexBackParse(report.data(),bytes,41,&fixtureReadPower);
   check(bytes==15?g_onexBack.reinitRequested:(fixtureParses==1&&g_onexBack.state==1),"raw15 status / longer raw button frames consume their actual logical fields");
   const auto count=fixtureParses;report[2]=0;check(!contract::inputFrame(report.data(),bytes),"invalid leading marker has no input layout");onexBackParse(report.data(),bytes,41);check(fixtureParses==count,"bad leading marker rejected");
   report=inputReport(bytes,command,0x23,true,true,id);report[bytes-2]=0;
@@ -197,7 +200,7 @@ static void parserAndReadBoundaries(){
   const auto due=g_onexBack.reinitDue;for(int i=0;i<32;++i)status(profile,true);
   check(g_onexBack.reinitDue==due&&g_onexBack.reinitCount==0,"repeated status boundedly coalesces without extending due");
   fresh(profile);check(onexBackBind(),"negative status profile bound");auto wrong=inputReport(64,0xb8);wrong[profile==OnexInitProfile::X1Mini?5:3]=profile==OnexInitProfile::X1Mini?0x20:0xfe;
-  onexBackParse(wrong.data(),wrong.size(),g_onexBack.actionGeneration);check(!g_onexBack.reinitRequested,"wrong model status field cannot trigger");
+  onexBackParse(wrong.data(),wrong.size(),g_onexBack.actionGeneration,&fixtureReadPower);check(!g_onexBack.reinitRequested,"wrong model status field cannot trigger");
  }
 }
 static void queuedInitAndRateLimit(){
@@ -272,6 +275,118 @@ static void actualWriteBoundaries(){
 }
 
 int main(){try{
+ test("active-reinit-restarts-after-sleep",[]{
+  fresh(OnexInitProfile::Apex);check(onexBackBind(),"Apex source bound");finishInit();
+  status(OnexInitProfile::Apex,true);fixtureTick=g_onexBack.reinitDue;
+  fixtureWriteMode=FixtureIo::Pending;onexBackInitPump();
+  const auto writes=fixtureWrites.size(),token=g_onexBack.initAwaitingToken;
+  const auto first=fixtureWrites.back().bytes;
+  check(g_onexBack.initAwaiting&&g_onexBack.writeInFlight&&g_onexBack.initStep==0,"first reinit write in flight");
+  ++fixtureReadPower.suspendSerial;fixtureReadPower.phase=2;fixtureReadPower.flags=ymcc::sleeppower::kKnown;
+  onexBackInitPump();
+  check(g_onexBack.initAwaiting&&g_onexBack.initAwaitingToken==token&&fixtureWrites.size()==writes,"sleep preserves ownership of pending write");
+  complete(2,true,64);onexBackServiceWrite();fixtureWriteMode=FixtureIo::Sync;onexBackInitPump();
+  fixtureTick+=10000;onexBackInitPump();
+  check(!g_onexBack.initAwaiting&&!g_onexBack.writeInFlight&&fixtureWrites.size()==writes,"settled old write cannot advance to another write while suspended");
+  fixtureReadPower.phase=0;fixtureReadPower.flags|=ymcc::sleeppower::kHardwareAllowed;
+  finishInit();
+  check(fixtureWrites.size()==writes+4&&fixtureWrites[writes].bytes==first&&g_onexBack.reinitCount==1,"current scope completes one full plan from its first write");
+ });
+ test("active-reinit-completes-after-wake",[]{
+  fresh(OnexInitProfile::Apex);check(onexBackBind(),"Apex source bound");finishInit();
+  status(OnexInitProfile::Apex,true);fixtureTick=g_onexBack.reinitDue;
+  fixtureWriteMode=FixtureIo::Pending;onexBackInitPump();
+  const auto writes=fixtureWrites.size(),token=g_onexBack.initAwaitingToken;
+  const auto first=fixtureWrites.back().bytes;
+  check(g_onexBack.initAwaiting&&g_onexBack.initStep==0,"first configuration write pending");
+  ++fixtureReadPower.suspendSerial;++fixtureReadPower.observedNotificationSequence;
+  onexBackInitPump();
+  check(g_onexBack.initAwaitingToken==token&&fixtureWrites.size()==writes,"Ready cannot abandon or submit over pending old write");
+  complete(2,true,64);onexBackServiceWrite();fixtureWriteMode=FixtureIo::Sync;
+  onexBackInitPump();
+  check(!g_onexBack.initAwaiting&&fixtureWrites.size()==writes,"old write settles before current scope submits");
+  finishInit();fixtureTick+=10000;onexBackInitPump();
+  check(fixtureWrites.size()==writes+4&&fixtureWrites[writes].bytes==first&&g_onexBack.reinitCount==1,"new scope restarts once from step zero");
+ });
+ test("status-reinit-keeps-original-sleep-scope",[]{
+  fresh(OnexInitProfile::X1Mini);check(onexBackBind(),"status source bound");finishInit();
+  fixtureReadPower={};fixtureReadPower.generation=7;fixtureReadPower.suspendSerial=3;
+  fixtureReadPower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+  const auto old=fixtureReadPower;
+  auto report=inputReport(64,0xb8);report[3]=0xfe;
+  ++fixtureReadPower.suspendSerial;
+  onexBackParse(report.data(),report.size(),g_onexBack.actionGeneration,&old);
+  check(!g_onexBack.reinitRequested&&!g_onexBack.feLatched,"late status cannot request or latch reinit");
+  onexBackParse(report.data(),report.size(),g_onexBack.actionGeneration,&fixtureReadPower);
+  check(g_onexBack.reinitRequested,"current status may schedule original reinit");
+  ++fixtureReadPower.observedNotificationSequence;
+  fixtureTick=g_onexBack.reinitDue;
+  const auto writes=fixtureWrites.size();onexBackInitPump();
+  check(!g_onexBack.reinitRequested&&g_onexBack.initDone&&fixtureWrites.size()==writes,"queued old reinit expires without a write");
+  onexBackParse(report.data(),report.size(),g_onexBack.actionGeneration,&fixtureReadPower);
+  check(g_onexBack.reinitRequested,"fresh status restarts after old intent retires");
+  fixtureTick=g_onexBack.reinitDue;onexBackInitPump();
+  check(g_onexBack.reinitCount==1,"current reinit proceeds once in the original pump");
+ });
+ test("read-retains-original-sleep-scope",[]{
+  reset();g_onexBack.state=0;g_onexBack.auxKeys=0;g_onexBack.buf=inputReport(64);g_onexBack.inputReportBytes=64;
+  fixtureReadPower={};fixtureReadPower.generation=7;fixtureReadPower.suspendSerial=3;
+  fixtureReadPower.observedNotificationSequence=10;fixtureReadPower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+  auto neutral=inputReport(64,0xb2,0x23,false);
+  onexBackParse(neutral.data(),neutral.size(),g_onexBack.actionGeneration,&fixtureReadPower);
+  const size_t oldIndex=(g_oemProducerEdgeHead+g_oemProducerEdgeCount)%kOemProducerEdgeCapacity;
+  const size_t before=g_oemProducerEdgeCount;
+  check(onexBackStartRead()&&g_onexBack.readPending,"old read admitted and retained");
+  ++fixtureReadPower.suspendSerial;++fixtureReadPower.observedNotificationSequence;
+  complete(1,true,64);onexBackServiceIo();
+  check(!g_onexBack.readPending&&g_oemProducerEdgeCount==before+1,"old read reaches terminal and queues its original receipt");
+  const auto old=g_oemProducerEdges[oldIndex].observationPower;
+  check(old.suspendSerial==3&&old.observedNotificationSequence==10,"async completion retains original range");
+  check(!ymcc::sleeppower::samePowerRevocation(old,fixtureReadPower),"old edge cannot become current");
+  check(oemProducerPhysicalMask()==kOemBitL4&&!oemProducerPhysicalMask(&fixtureReadPower),"old L4 remains raw but cannot populate the current preview");
+  check(!oemProducerActionMask(false,true),"old L4 cannot populate the current live action mask");
+  fixtureReadMode=FixtureIo::Sync;fixtureReadBytes=inputReport(64,0xb2,kOnexBackR4Id,true);
+  check(onexBackStartRead()&&!g_onexBack.readPending&&g_oemProducerEdgeCount==before+2,"next sync read publishes on same owner");
+  const auto& fresh=g_oemProducerEdges[(oldIndex+1)%kOemProducerEdgeCapacity].observationPower;
+  check(ymcc::sleeppower::samePowerRevocation(fresh,fixtureReadPower),"next read retains current range");
+  check(oemProducerPhysicalMask(&fixtureReadPower)==kOemBitR4,"new R4 does not requalify the old L4");
+  const auto& freshReceipt=g_oemProducerEdges[(oldIndex+1)%kOemProducerEdgeCapacity];
+  check(oemProducerActionMask(false,true)==kOemBitR4&&freshReceipt.mask==kOemBitR4&&freshReceipt.combinedMask==kOemBitR4,"live and queued action see only current R4");
+  auto lateRelease=inputReport(64,0xb2,kOnexBackR4Id,false);
+  onexBackParse(lateRelease.data(),lateRelease.size(),g_onexBack.actionGeneration,&old);
+  check(oemProducerPhysicalMask(&fixtureReadPower)==kOemBitR4,"out-of-order old release cannot erase current evidence");
+  check(oemProducerActionMask(false,true)==kOemBitR4,"out-of-order old release cannot clear the current action mask");
+  fixtureReadBytes=lateRelease;
+  check(onexBackStartRead()&&!oemProducerPhysicalMask(&fixtureReadPower),"current release clears the qualified key");
+  fixtureReadBytes=inputReport(64);
+  check(onexBackStartRead()&&oemProducerPhysicalMask(&fixtureReadPower)==kOemBitL4,"current L4 report restores the key");
+  onexBackClose();
+  check(!oemProducerPhysicalMask(&fixtureReadPower),"closing the owner clears the qualified preview");
+  check(!oemProducerActionMask(false,true),"closing the owner clears the qualified action mask");
+ });
+ test("gpd-read-retains-original-sleep-scope",[]{
+  reset();g_gpdBack={};g_gpdBack.enabled=g_gpdBack.bound=true;
+  g_gpdBack.device=&fixtureHandles[0];g_gpdBack.ovEvent=&fixtureHandles[1];
+  g_gpdBack.actionGeneration=oemProducerBegin(OemProducerId::Gpd);
+  fixtureReadPower={};fixtureReadPower.generation=7;fixtureReadPower.suspendSerial=3;
+  fixtureReadPower.observedNotificationSequence=10;fixtureReadPower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+  g_gpdBack.buf.assign(16,0);
+  fixtureReadMode=FixtureIo::Sync;fixtureReadBytes=g_gpdBack.buf;
+  check(gpdBackStartRead(),"neutral report establishes the full report baseline");
+  const size_t before=g_oemProducerEdgeCount;
+  fixtureReadMode=FixtureIo::Pending;
+  check(gpdBackStartRead()&&g_gpdBack.readPending,"old GPD read occupies the original slot");
+  g_gpdBack.buf[9]=kGpdBackMask;
+  ++fixtureReadPower.suspendSerial;++fixtureReadPower.observedNotificationSequence;
+  complete(1,true,16);fixtureReadMode=FixtureIo::Sync;fixtureReadBytes[10]=kGpdBackMask;
+  gpdBackPump();
+  check(!g_gpdBack.readPending&&g_oemProducerEdgeCount==before+2,"late completion and fresh snapshot both terminate on the same slot");
+  const auto& old=g_oemProducerEdges[(g_oemProducerEdgeHead+before)%kOemProducerEdgeCapacity];
+  const auto& fresh=g_oemProducerEdges[(g_oemProducerEdgeHead+before+1)%kOemProducerEdgeCapacity];
+  check(old.mask==kOemBitL4&&!ymcc::sleeppower::samePowerRevocation(old.observationPower,fixtureReadPower),"late GPD L4 retains its old range");
+  check(fresh.mask==kOemBitR4&&ymcc::sleeppower::samePowerRevocation(fresh.observationPower,fixtureReadPower)&&oemProducerPhysicalMask(&fixtureReadPower)==kOemBitR4,"fresh GPD snapshot replaces L4 with current R4");
+  check(oemProducerCancel(OemProducerId::Gpd,g_gpdBack.actionGeneration)&&!oemProducerPhysicalMask(&fixtureReadPower),"withdrawing GPD clears the qualified preview");
+ });
  test("actual-source-ledger-generation-and-queue",[]{
   reset();auto& other=g_oemProducerStates[static_cast<size_t>(OemProducerId::Gpd)];other.generation=70;other.mask=123;
   g_oemProducerGenerations[static_cast<size_t>(OemProducerId::Gpd)].store(70);

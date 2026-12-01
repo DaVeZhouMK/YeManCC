@@ -191,10 +191,11 @@ export function saveReviewedProcess(record,state,prepare,final){
  if(prepare)save(record,state);
  else if(final)fs.writeFileSync(record,JSON.stringify(state,null,2)+'\n',{flag:'wx'});
 }
-export async function executeReviewed(scope,exe,web,{executionOut}={}){
+export async function executeReviewed(scope,exe,web,{executionOut,timeoutMs=150000}={}){
  const file=process.env.YMCC_RADIAL_EXECUTION_REVIEW,pin=process.env.YMCC_RADIAL_EXECUTION_REVIEW_SHA256;
  if(!file||!pin){const error=Error('NATIVE_PREEXECUTION_PARENT_REVIEW_REQUIRED');error.blocked=true;throw error;}
  need(/^[a-f0-9]{64}$/.test(pin)&&sha(file)===pin,'REVIEW_PIN');const approval=readJson(file);
+ need(timeoutMs===150000||(scope.entry==='tools/ymcc_sim/global/monitor-notice-lifecycle/real-webview-selftest.mjs'&&timeoutMs===450000&&approval.maximumExecutionMs===450000),'EXPLICIT_HIDDEN_PROBE_DURATION');
  need(approval.schemaVersion===1&&approval.approved===true&&(approval.case===scope.entry||approval.cases?.includes(scope.entry))&&approval.builds?.some(row=>key(row.preparedOut)===key(scope.out)&&row.executableSha256===sha(exe)),'REVIEW_BUILD_IDENTITY');
  need(approval.nativeToolsSha256===sha(scope.native.manifestFile)&&approval.nodeGraphSha256===scope.node.graphSha256,'REVIEW_TOOL_IDENTITY');
  need(approval.allowedBoundary==='owned-private-desktop-composition-independent-input-and-explicit-webview-runtime'&&approval.runtimeOsConfinementReviewed===true,'REVIEW_UI_RUNTIME_CONFINEMENT');
@@ -214,7 +215,7 @@ export async function executeReviewed(scope,exe,web,{executionOut}={}){
  }
  const log=path.join(out,'run.log'),writeLog=output=>fs.writeFileSync(log,output,executionOut===undefined?{}:{flag:'wx'});
  scope.nativeLaunchAttempted=true;
- const execution=run(exe,[web,out,path.join(scope.out,'frame.json')],{cwd:out,env,windowsHide:true,timeout:150000,maxBuffer:4e6});
+ const execution=run(exe,[web,out,path.join(scope.out,'frame.json')],{cwd:out,env,windowsHide:true,timeout:timeoutMs,maxBuffer:4e6});
  execution.child?.once('spawn',()=>{scope.nativeExecutionStarted=true;});
  let result;try{result=await execution;scope.nativeExecutionStarted=true;}catch(error){if(execution.child?.pid)scope.nativeExecutionStarted=true;writeLog(String(error.stdout||'')+String(error.stderr||''));throw error;}
  writeLog(result.stdout+result.stderr);

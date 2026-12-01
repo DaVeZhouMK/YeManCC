@@ -9,11 +9,15 @@ const allowedCompositionSelectors=['menu-composition/popup-native-decky-lifetime
 allowedCompositionSelectors.push('menu-composition/missing-receiver');
 allowedCompositionSelectors.push('menu-composition/proven-followup');
 allowedCompositionSelectors.push('menu-composition/base-registration');
+allowedCompositionSelectors.push('menu-composition/locked-foreground');
+allowedCompositionSelectors.push('menu-composition/popup-native-focus-negative');
+allowedCompositionSelectors.push('menu-composition/wake-qam-handoff');
+allowedCompositionSelectors.push('menu-composition/overview-button-handoff');
 if(compositionSelector!==null)assert(allowedCompositionSelectors.includes(compositionSelector),'UNKNOWN_OR_EMPTY_CASE_SELECTOR');
 const outputPath=process.argv[2]?.startsWith('--case=')?undefined:process.argv[2];
 const source=fs.readFileSync('native/steam_live.js','utf8'),cases=[];
 function fixture(options={}) {
- let menu=options.before??0,overlayMenu=options.overlayBefore??0,now=100000;
+ let menu=options.before??0,overlayMenu=options.overlayBefore??0,now=100000,monotonic=now;
  class ClockDate extends Date {static now(){return now;}}
  const calls=[],keyCalls=[];
  const window={settingsStore:{m_CMInterface:{steamid:{GetAccountID:()=>options.changedAccount?43:42}}}};
@@ -55,8 +59,8 @@ function fixture(options={}) {
  if(options.noOverlayHandler){delete overlay.OnHomeButtonPressed;delete overlay.OnQuickAccessButtonPressed;}
  if(options.noAPI){delete main.OnHomeButtonPressed;delete main.OnQuickAccessButtonPressed;}
  const client={};
- const fn=vm.runInNewContext(source,{window,SteamClient:client,Date:ClockDate,performance:{now:()=>now},setTimeout:(cb,n)=>setTimeout(cb,Math.min(n,10)),clearTimeout,console});
- return{fn,window,client,calls,keyCalls,overlayLookups,overlay,main,advance:ms=>{now+=ms;},get now(){return now;},setMenu:value=>{menu=value;},get menu(){return menu},setOverlayMenu:value=>{overlayMenu=value},get overlayMenu(){return overlayMenu}};
+ const fn=vm.runInNewContext(source,{window,SteamClient:client,Date:ClockDate,performance:{now:()=>monotonic},setTimeout:(cb,n)=>setTimeout(cb,Math.min(n,10)),clearTimeout,console});
+ return{fn,window,client,calls,keyCalls,overlayLookups,overlay,main,advance:(ms,elapsed=ms)=>{now+=ms;monotonic+=elapsed;},get now(){return now;},setMenu:value=>{menu=value;},get menu(){return menu},setOverlayMenu:value=>{overlayMenu=value},get overlayMenu(){return overlayMenu}};
 }
 async function test(name,body){
  try{await body();cases.push({name,ok:true});}
@@ -244,8 +248,12 @@ await test('route diagnostics: existing overlay inventory is not enumerated or r
 });
 const original=(f,t)=>f.fn({operation:'menu.button',menu:'quick-access',account:42,qamFollowup:t});
 await test('follow-up: immediate normal success stays exactly one call',async()=>{
- const f=fixture(),t=ticket(f),r=await original(f,t);assert(r.ok&&r.keyDelivered&&r.runtimeAccepted);assert(r.qamRecovery.terminal);
+ const f=fixture(),t=ticket(f),w=f.window.SteamUIStore.ActiveWindowInstance,receiver=w.OnQuickAccessButtonPressed;
+ assert.equal(f.window.__ymccQamFollowup,undefined);
+ const r=await original(f,t);assert(r.ok&&r.keyDelivered&&r.runtimeAccepted);assert(r.qamRecovery.terminal);
  f.advance(750);const r2=await qam(f,'retry',t);assert(r2.qamRecovery.terminal);assert(!r2.mutated);assert.equal(f.keyCalls.length,1);
+ assert((await qam(f,'dispose')).ok);assert.equal(w.OnQuickAccessButtonPressed,receiver);
+ assert.equal(f.keyCalls.length,1);
 });
 await test('follow-up: a close request never reopens the menu',async()=>{
  const f=fixture({before:2}),t=ticket(f),r=await original(f,t);assert.equal(r.qamRecovery.status,'close-request');

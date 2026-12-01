@@ -436,11 +436,15 @@ def run_adaptation_facts_case(args):
     def ident(p):
         b=p.read_bytes();return {'path':str(p),'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
     files=[ROOT/'native'/n for n in ('model_adaptation_log.h','virtual_adaptation_log_native.inc','virtual_adaptation_evidence.h','log_jsonl_boundary.h','sleep_fact_log_record.h','log_snapshot_state.h','log_frequency_policy.h')]+[ROOT/'native/main.cpp',ROOT/'deps/json/json.hpp',pathlib.Path(__file__)]
+    files += [ROOT/'native'/n for n in ('virtual_adaptation_journal_scope.h','gamepad_driver_setup.h',
+        'gamepad_driver_setup_notice.h','process_efficiency.h','process_handle_inheritance.h')]
     if args.adaptation_export_only:files += [ROOT/'native'/n for n in ('adaptation_process_export.h','log_ai_index.h','log_export_evidence.h','buffered_domain_log.h')]+[ROOT/'tools/fixtures/log_frequency_adaptation_export.cpp']
     if args.adaptation_selector_only:
         files += [ROOT/'tools/fixtures/log_frequency_frame_context.cpp']+[ROOT/'native'/n for n in (
             'log_ai_index.h','log_export_evidence.h','buffered_domain_log.h','gamepad_backend_cost_json.h',
             'gamepad_backend_cost.h','ui_gamepad_cycle_log.h','input_idle_scope.h')]
+    else:
+        files.append(ROOT/'native/sleep_steam_recovery.h')
     bound={p:p.read_bytes() for p in files}
     for p,b in bound.items():put(run/p.name,b)
     observer=bound[ROOT/'native/virtual_adaptation_log_native.inc'].decode('utf-8-sig').replace('\r\n','\n')
@@ -456,13 +460,33 @@ def run_adaptation_facts_case(args):
             'static bool nativeLifecycleRecordIsStreaming(const char* event, const json& detail) {',
             'static void systemXInputReadbackTick() {']
         reader_functions=[extract(main_source,sig) for sig in reader_signatures]
+        classifier_helpers=[extract(main_source,sig) for sig in (
+            'static bool nativeCalibrationWaitIsStreaming(', 'static bool nativeLateHideOffIsStreaming(')]
         gate='if (wasFirst || maskChanged || domainLogEnabled("virtual")) {'
-        branch='    if (std::strcmp(event, "system-xinput-readback") == 0)\n        return detail.value("reason", "") == "buttons-change";\n'
+        branch='    if (std::strcmp(event, "system-xinput-readback") == 0)\n        return ymcc::logging::logJsonText(detail, "reason") == "buttons-change";\n'
         assert reader_functions[2].count(gate)==1 and reader_functions[1].count(branch)==1
         old_reader=reader_functions[2].replace('systemXInputReadbackTick()', 'systemXInputReadbackTickUngated()',1).replace(gate,'if (true) {',1)
         failed_reader=reader_functions[2].replace('systemXInputReadbackTick()', 'systemXInputReadbackTickUnavailable()',1)
         old_classifier=reader_functions[1].replace('nativeLifecycleRecordIsStreaming(', 'nativeLifecycleRecordIsStreamingUngated(',1).replace(branch,'',1)
-        reader_code='\n'.join(reader_functions[:2])+'\n'+old_classifier+'\n#define GetTickCount64 fixtureGetTickCount64\n#define LoadLibraryW fixtureLoadLibraryW\n#define GetProcAddress fixtureGetProcAddress\n'+'\n'.join([reader_functions[2],old_reader,failed_reader])+'\n#undef GetTickCount64\n#undef LoadLibraryW\n#undef GetProcAddress\n'
+        reader_code='#define GetTickCount64 fixtureGetTickCount64\n'+'\n'.join(classifier_helpers+reader_functions[:2])+'\n'+old_classifier+'\n#define LoadLibraryW fixtureLoadLibraryW\n#define GetProcAddress fixtureGetProcAddress\n'+'\n'.join([reader_functions[2],old_reader,failed_reader])+'\n#undef GetTickCount64\n#undef LoadLibraryW\n#undef GetProcAddress\n'
+        device_log_begin = '            const auto deviceChangeCode = static_cast<unsigned long long>(w);'
+        assert main_source.count(device_log_begin) == 1
+        device_log_start = main_source.index(device_log_begin)
+        device_log_end = main_source.index('            if (retryCandidate) {', device_log_start)
+        reader_code += '''
+static json fixtureSleepRecord;
+static unsigned fixtureSleepRecords=0;
+static void sgRecordFact(const char* event,const json& details){
+    ++fixtureSleepRecords;
+    fixtureSleepRecord={{"event",event},{"details",details}};
+}
+static void fixtureDeviceChangeLog(unsigned long long w,bool standby,bool standbyAgeEligible){
+    const std::atomic<unsigned long long> g_sgLastPowerButtonSleepIntentFileTime{standby?1ULL:0ULL};
+    const unsigned long long standbyAgeMs=55;
+    const bool g_guardEnabled=true,g_sgResleepEnabled=false,retryCandidate=w==7;
+''' + main_source[device_log_start:device_log_end] + '}\n'
+        inspection_source = bound[ROOT/'native/sleep_steam_recovery.h'].decode('utf-8-sig').replace('\r\n','\n')
+        reader_code += extract(inspection_source, 'static void recordInspection(unsigned long long generation, const char* purpose, const json& observed) noexcept {') + '\n'
         save(run/'extracted-source.json',{'functions':[{'signature':sig,'sha256':hashlib.sha256(f.encode()).hexdigest()} for sig,f in zip(reader_signatures,reader_functions)],
             'ports':['clock','System32 module resolution and four XInput slot results','readback evidence sink','backend cost sink','focus snapshot','domain sink'],
             'negative':'remove only button prebuild gate and exact streaming predicate;full original functions otherwise retained'})
@@ -506,18 +530,23 @@ struct EagerFactsFixture:ymcc::adaptlog::VirtualFacts{
 static EagerFactsFixture& virtualAdaptationFactsEager(){static EagerFactsFixture value;return value;}
 """
     reader_prelude=r"""
+#include <charconv>
+#include "gamepad_driver_setup.h"
 #define YMCC_ROG_FSE_DIAGNOSTICS 0
+using HidHideQuarantineResultLog = ymcc::logging::HidHideQuarantineResultLogState;
 static std::atomic<unsigned long long> g_powerGeneration{0},g_systemXInputHeartbeatUntilTick{0};
+static std::atomic<int> g_powerLifecycle{0};
+static std::atomic<unsigned> g_xinputTopologyEpoch{1};
 static ULONGLONG fixtureTick=1000;
 static unsigned fixtureMask=1,fixtureButtons=0,fixtureReads=0,fixturePhysical=0,fixtureEvidence=0,fixtureFinishes=0,fixtureFocus=0;
-static bool fixtureDetail=false,fixtureCost=false,fixtureUnavailable=false,fixtureUseOldClassifier=false,fixtureEvidenceExact=true;
+static bool fixtureDetail=false,fixtureUnavailable=false,fixtureUseOldClassifier=false,fixtureEvidenceExact=true;
 static json fixtureLow=json::array(),fixtureHigh=json::array(),fixtureBeats=json::array();
 static struct{bool virtualTargetEnabled=true;}g_realStickTest;
 static bool g_inputHostPrepared=true;
 static struct{int system32=0;}g_gamepadBackendCost;
 static ULONGLONG fixtureGetTickCount64(){return fixtureTick;}
 static bool domainLogEnabled(const char*){return fixtureDetail;}
-static bool tickCostEnabled(){return fixtureCost;}
+static bool tickCostEnabled(){return fixtureDetail;}
 static bool focusMainWindowIsForeground(){++fixtureFocus;return false;}
 static void physicalSourceReaderTick(){++fixturePhysical;}
 static unsigned long WINAPI fixtureGetState(unsigned long slot,void* data){
@@ -552,27 +581,147 @@ static void appendDomainLog(const char*,const char*,const json& value){fixtureBe
     fixtureTick=1500;systemXInputReadbackTick();
     check("system-readback-original-one-hertz-bound-preserved",fixtureReads==4&&fixtureEvidence==1&&fixturePhysical==1);
     fixtureTick=2000;fixtureButtons=XINPUT_GAMEPAD_A;systemXInputReadbackTick();
+    check("system-readback-detail-off-unchanged-topology-skips-fast-system-probe",fixtureReads==4&&fixtureEvidence==1&&fixturePhysical==2);
+    fixtureTick=3000;++g_xinputTopologyEpoch;systemXInputReadbackTick();
     check("system-readback-detail-off-button-change-no-json-sink-or-focus",fixtureLow.size()==1&&fixtureHigh.empty()&&fixtureFocus==1&&fixtureReads==8&&fixtureEvidence==2&&fixtureBeats.empty());
-    fixtureTick=3000;fixtureDetail=true;systemXInputReadbackTick();
-    check("system-readback-detail-off-still-updated-last-button-state",fixtureLow.size()==1&&fixtureHigh.empty()&&fixtureFocus==1&&fixtureReads==12);
-    fixtureTick=4000;fixtureButtons=XINPUT_GAMEPAD_B;systemXInputReadbackTick();
+    fixtureTick=4000;fixtureDetail=true;systemXInputReadbackTick();
+    check("system-readback-detail-off-still-updated-last-button-state",fixtureLow.size()==1&&fixtureHigh.empty()&&fixtureBeats.size()==1&&fixtureFocus==2&&fixtureReads==12);
+    fixtureTick=5000;fixtureButtons=XINPUT_GAMEPAD_B;systemXInputReadbackTick();
     check("system-readback-detail-on-button-change-in-detail-only",fixtureLow.size()==1&&fixtureHigh.size()==1&&fixtureHigh[0]["reason"]=="buttons-change"&&fixtureHigh[0]["buttons0"]==XINPUT_GAMEPAD_B);
-    fixtureTick=5000;fixtureDetail=false;fixtureMask=0;systemXInputReadbackTick();
-    check("system-readback-detail-off-disconnection-resident-and-heartbeat-armed",fixtureLow.size()==2&&fixtureLow[1]["reason"]=="mask-change"&&fixtureLow[1]["connectedMask"]==0&&g_systemXInputHeartbeatUntilTick==65000);
-    fixtureTick=6000;fixtureMask=1;systemXInputReadbackTick();
-    check("system-readback-detail-off-reconnection-resident",fixtureLow.size()==3&&fixtureLow[2]["connectedMask"]==1&&g_systemXInputHeartbeatUntilTick==66000);
-    fixtureTick=7000;fixtureDetail=true;fixtureCost=true;fixtureButtons=XINPUT_GAMEPAD_A;systemXInputReadbackTick();
-    check("system-readback-original-armed-heartbeat-and-observer-payload-preserved",fixtureHigh.size()==2&&fixtureBeats.size()==1&&fixtureEvidence==7&&fixtureReads==28&&fixtureFinishes==28&&fixtureEvidenceExact);
+    fixtureTick=6000;fixtureDetail=false;fixtureMask=0;systemXInputReadbackTick();
+    check("system-readback-detail-off-disconnection-resident-and-heartbeat-armed",fixtureLow.size()==2&&fixtureLow[1]["reason"]=="mask-change"&&fixtureLow[1]["connectedMask"]==0&&g_systemXInputHeartbeatUntilTick==66000);
+    fixtureTick=7000;fixtureMask=1;++g_xinputTopologyEpoch;systemXInputReadbackTick();
+    check("system-readback-detail-off-reconnection-resident",fixtureLow.size()==3&&fixtureLow[2]["connectedMask"]==1&&g_systemXInputHeartbeatUntilTick==67000);
+    fixtureTick=8000;fixtureDetail=true;fixtureButtons=XINPUT_GAMEPAD_A;systemXInputReadbackTick();
+    check("system-readback-original-armed-heartbeat-and-observer-payload-preserved",fixtureHigh.size()==2&&fixtureBeats.size()==3&&fixtureEvidence==7&&fixtureReads==28&&fixtureFinishes==28&&fixtureEvidenceExact);
     fixtureTick=68000;systemXInputReadbackTick();
-    check("system-readback-heartbeat-expiry-still-clears-window",fixtureBeats.size()==1&&g_systemXInputHeartbeatUntilTick==0&&fixtureReads==32&&fixtureEvidence==8);
+    check("system-readback-heartbeat-expiry-still-clears-window",fixtureBeats.size()==3&&g_systemXInputHeartbeatUntilTick==0&&fixtureReads==32&&fixtureEvidence==8);
     bool resident=true;for(const char* reason:{"first","mask-change","module-or-entrypoint-unavailable","future-unknown"})resident&=
         ymcc::logging::nativeLane(nativeLifecycleEventIsBase("system-xinput-readback"),nativeLifecycleRecordIsStreaming("system-xinput-readback",{{"reason",reason}}),false)==ymcc::logging::NativeLane::event;
     check("system-readback-errors-and-unknown-retain-resident-lane",resident);
-    fixtureUnavailable=true;fixtureDetail=false;fixtureCost=false;fixtureTick=1000;const auto beforeUnavailable=fixtureLow.size();const auto beforeReads=fixtureReads;
+    using ymcc::logging::NativeLane;
+    const auto chordLane=[](const char* event,const json& record,bool detailed){
+        return ymcc::logging::nativeLane(nativeLifecycleEventIsBase(event),nativeLifecycleRecordIsStreaming(event,record),detailed);
+    };
+    const json treeSample={{"code",7ULL},{"userStandby",false},{"standbyAgeEligible",false},{"retryCandidate",true}};
+    auto routesToSample=[](const json& details){return ymcc::logging::sleepDeviceTreeSample(details);};
+    const json deviceSample={{"factEvent","device-change"},{"details",treeSample}};
+    check("sleep-device-tree-sample-suppressed-or-detailed",routesToSample(treeSample)&&
+          chordLane("sleep-device-tree-sample",deviceSample,false)==NativeLane::suppressed&&
+          chordLane("sleep-device-tree-sample",deviceSample,true)==NativeLane::detail);
+    auto changed=treeSample;changed["code"]=7;
+    check("sleep-device-tree-signed-integer-code",routesToSample(changed));
+    changed["code"]=32768;
+    check("sleep-device-arrival-stays-resident",!routesToSample(changed));
+    for(const char* field:{"userStandby","standbyAgeEligible"}){
+        auto absent=treeSample;absent.erase(field);
+        auto standby=treeSample;standby[field]=true;
+        auto wrong=treeSample;wrong[field]=0;
+        auto nullValue=treeSample;nullValue[field]=nullptr;
+        check((std::string("sleep-device-context-preserved-")+field).c_str(),
+            !routesToSample(absent)&&!routesToSample(standby)&&!routesToSample(wrong)&&!routesToSample(nullValue));
+    }
+    bool invalidCodeResident=!routesToSample(nullptr)&&!routesToSample(json::object());
+    for(const json& code:{json(7.0),json(true),json("7"),json(-7),json(nullptr)}){
+        changed=treeSample;changed["code"]=code;invalidCodeResident&=!routesToSample(changed);
+    }
+    check("sleep-device-invalid-code-stays-resident",invalidCodeResident);
+    const auto inspection=[](const json& log){return json{{"nativePrimary",{{"log",log}}}};};
+    const json completeRead={{"available",true},{"truncated",false},{"copiedBytes",10ULL},
+        {"originalBytes",10ULL},{"limitBytes",64ULL},{"sourceRevision",1ULL}};
+    auto grownRead=completeRead;grownRead["copiedBytes"]=20ULL;grownRead["originalBytes"]=20ULL;grownRead["sourceRevision"]=2ULL;
+    using ymcc::logging::SnapshotKind;
+    const auto equalRead=[&](const json& a,const json& b){return ymcc::logging::observationEqual(inspection(a),inspection(b),SnapshotKind::sleepInspection);};
+    check("sleep-inspection-complete-growth-and-revision-stay-samples",equalRead(completeRead,grownRead));
+    for(const char* mode:{"truncated","failed","short","missing-limit"}){
+        auto partial=completeRead;
+        auto next=grownRead;
+        const std::string_view shape=mode;
+        if(shape=="truncated")partial["truncated"]=next["truncated"]=true;
+        if(shape=="failed")partial["win32Error"]=next["win32Error"]=5;
+        if(shape=="short")partial["originalBytes"]=next["originalBytes"]=30ULL;
+        if(shape=="missing-limit"){partial.erase("limitBytes");next.erase("limitBytes");}
+        next["sourceRevision"]=partial["sourceRevision"];
+        ymcc::logging::JsonSnapshotLogState memo;
+        const bool first=memo.observe(inspection(partial),7,SnapshotKind::sleepInspection);
+        const bool changedRead=memo.observe(inspection(next),7,SnapshotKind::sleepInspection);
+        const bool repeated=memo.observe(inspection(next),7,SnapshotKind::sleepInspection);
+        check((std::string("sleep-inspection-preserves-read-progress-")+mode).c_str(),first&&changedRead&&!repeated);
+    }
+    fixtureDetail=false;
+    allocationCount=0;tracking=true;
+    for(unsigned i=0;i<10000;++i)fixtureDeviceChangeLog(7,false,false);
+    tracking=false;
+    check("sleep-device-off-skips-payload-construction",allocationCount==0&&fixtureSleepRecords==0);
+    fixtureDeviceChangeLog(7,true,false);
+    const bool standbyKept=fixtureSleepRecords==1&&fixtureSleepRecord["details"]["userStandby"]==true;
+    fixtureDeviceChangeLog(7,false,true);
+    const bool ageKept=fixtureSleepRecords==2&&fixtureSleepRecord["details"]["standbyAgeEligible"]==true;
+    fixtureDeviceChangeLog(32768,false,false);
+    check("sleep-device-resident-records-bypass-detail-gate",standbyKept&&ageKept&&fixtureSleepRecords==3&&
+          fixtureSleepRecord["details"]["code"]==32768&&!routesToSample(fixtureSleepRecord["details"]));
+    fixtureDetail=true;fixtureDeviceChangeLog(7,false,false);
+    auto expectedDeviceDetail=treeSample;
+    expectedDeviceDetail.update(json{{"standbyAgeMs",55},{"guardEnabled",true},{"resleepEnabled",false}});
+    check("sleep-device-detail-on-preserves-original-payload",fixtureSleepRecords==4&&
+          fixtureSleepRecord==json{{"event","device-change"},{"details",expectedDeviceDetail}});
+    const json steamFacts={{"pid",2596},{"gameCreated","134404382034175543"}};
+    const auto highBefore=fixtureHigh.size();
+    recordInspection(44,"input-postflight",steamFacts);
+    const bool actionRetained=fixtureSleepRecords==5&&fixtureSleepRecord["details"]["pid"]==2596&&
+        !fixtureSleepRecord["details"].contains("gamePid")&&fixtureSleepRecord["details"]["snapshotReason"]=="action-boundary";
+    recordInspection(44,"observation",steamFacts);
+    check("sleep-inspection-detail-preserves-game-pid-without-changing-action-baseline",actionRetained&&
+          fixtureSleepRecords==5&&fixtureHigh.size()==highBefore+1&&fixtureHigh.back()["gamePid"]==2596&&
+          fixtureHigh.back()["gameCreated"]=="134404382034175543"&&fixtureHigh.back()["snapshotReason"]=="periodic");
+    recordInspection(45,"observation",json::object());recordInspection(45,"observation",json::object());
+    check("sleep-inspection-detail-does-not-invent-missing-game-pid",fixtureHigh.size()==highBefore+2&&
+          !fixtureHigh.back().contains("gamePid"));
+    for(const char* event:{"gpd-back-chord-match","virtual-pad-backbuttons"}) {
+        for(const char* reason:{"press","release","masked"}) {
+            const json row={{"reason",reason}};
+            check((std::string(event)+"-detail-only-"+reason).c_str(),
+                  chordLane(event,row,false)==NativeLane::suppressed&&chordLane(event,row,true)==NativeLane::detail);
+        }
+    }
+    const json physicalEdge={{"reason","physical-edge"}};
+    check("gpd-chord-physical-edge-detail-only",
+          chordLane("gpd-back-chord-state",physicalEdge,false)==NativeLane::suppressed&&
+          chordLane("gpd-back-chord-state",physicalEdge,true)==NativeLane::detail);
+    for(const char* reason:{"gate-enabled","gate-disabled","gate-rebound","gate-iface-lost"}) {
+        const json row={{"reason",reason}};
+        check((std::string("gpd-chord-resident-")+reason).c_str(),
+              chordLane("gpd-back-chord-state",row,false)==NativeLane::event&&
+              chordLane("gpd-back-chord-state",row,true)==NativeLane::event);
+    }
+    const auto writerLane=[](const json& record,bool detailed){
+        constexpr const char* event="hidhide-cli-writer";
+        return ymcc::logging::nativeLane(nativeLifecycleEventIsBase(event),nativeLifecycleRecordIsStreaming(event,record),detailed);
+    };
+    const json owned={{"phase","settled"},{"reason","exact-owned-CLI-root-and-subtree-exited"}};
+    for(const char* query:{"dev-list","app-list","cloak-state","inv-state"}) {
+        auto record=owned;record["writerReadSettlementV1"]=query;
+        check((std::string("hidhide-query-detail-only-")+query).c_str(),
+              writerLane(record,false)==NativeLane::suppressed&&writerLane(record,true)==NativeLane::detail);
+    }
+    for(const char* route:{"normal-other-command","normal-nonzero-exit","cleanup","pending-reap"}) {
+        auto record=owned;record["writerResidentSettlementV1"]=route;
+        check((std::string("hidhide-resident-settlement-")+route).c_str(),
+              writerLane(record,false)==NativeLane::event&&writerLane(record,true)==NativeLane::event);
+    }
+    const json deferred={{"phase","deferred"},{"reason","recorded-CLI-child-alive-or-unknown"}};
+    auto badQuery=owned;badQuery["writerReadSettlementV1"]="dev-hide";
+    auto wrongPhase=owned;wrongPhase["writerReadSettlementV1"]="dev-list";wrongPhase["phase"]="deferred";
+    check("hidhide-legacy-deferred-and-invalid-markers-retain-resident-lane",
+          writerLane(owned,false)==NativeLane::event&&writerLane(owned,true)==NativeLane::event&&
+          writerLane(deferred,false)==NativeLane::event&&writerLane(deferred,true)==NativeLane::event&&
+          writerLane(badQuery,false)==NativeLane::event&&writerLane(badQuery,true)==NativeLane::event&&
+          writerLane(wrongPhase,false)==NativeLane::event&&writerLane(wrongPhase,true)==NativeLane::event);
+    fixtureUnavailable=true;fixtureDetail=false;fixtureTick=1000;const auto beforeUnavailable=fixtureLow.size();const auto beforeReads=fixtureReads;
     systemXInputReadbackTickUnavailable();fixtureTick=2000;systemXInputReadbackTickUnavailable();
     check("system-readback-unavailable-emitted-once-off-without-api-calls",fixtureLow.size()==beforeUnavailable+1&&fixtureLow.back()["reason"]=="module-or-entrypoint-unavailable"&&fixtureReads==beforeReads);
     fixtureUnavailable=false;fixtureUseOldClassifier=true;fixtureTick=1000;fixtureButtons=0;systemXInputReadbackTickUngated();
-    const auto oldLow=fixtureLow.size();const auto oldFocus=fixtureFocus;fixtureTick=2000;fixtureButtons=XINPUT_GAMEPAD_A;systemXInputReadbackTickUngated();
+    const auto oldLow=fixtureLow.size();const auto oldFocus=fixtureFocus;fixtureTick=2000;fixtureButtons=XINPUT_GAMEPAD_A;++g_xinputTopologyEpoch;systemXInputReadbackTickUngated();
     check("system-readback-old-gate-and-classifier-negative-reproduces-low-leak-and-focus",fixtureLow.size()==oldLow+1&&fixtureLow.back()["reason"]=="buttons-change"&&fixtureFocus==oldFocus+1);
 """
     eager=functions[selected[4]].replace('virtualAdaptationObserveRecord(', 'virtualAdaptationObserveRecordEager(',1).replace('virtualAdaptationFacts()', 'virtualAdaptationFactsEager()')
@@ -782,7 +931,7 @@ int main(){
 def run_decky_mode_health_case(args):
     # Directed original log-frequency writer; ordinary/default suite stays separate.
     phase=getattr(args,'decky_log_phase',None)
-    if phase not in (None,'memo-exception','memo-last-commit','jsonl-boundary','failure-counters'):raise ValueError('unknown original Decky logging phase')
+    if phase not in (None,'memo-exception','memo-last-commit','jsonl-boundary','failure-counters','loader-lifecycle'):raise ValueError('unknown original Decky logging phase')
     phaseInputs={ROOT/'native/log_jsonl_boundary.h':(ROOT/'native/log_jsonl_boundary.h').read_bytes()}
     import ast, shutil, time
     started=time.monotonic()
@@ -897,6 +1046,22 @@ int wmain(int argc,wchar_t** argv){
     const json trace={{"ok",false},{"steamFailure",ymcc::steamfailure::native(ymcc::steamfailure::Domain::WinHttp,12002,ymcc::steamfailure::SourceStage::Receive)}};
     count=readRows(L"decky-sidebar.log").size();for(unsigned i=0;i<2;++i)deckySidebarDiagnostic("steam-recovery-trace",trace,true,&context);
     check("decky-failure-action-correlation-writes-are-unchanged",readRows(L"decky-sidebar.log").size()==count+2&&readRows(L"decky-sidebar.log").back()["actionId"]=="31");
+    reset(root,L"backend-probe-gap");
+    auto gap=healthy;gap["modeReadPath"]="live-path";gap["deckyBackendKnown"]=false;gap.erase("deckyBackendConnected");
+    const std::vector<json> gapValues={"document-ineligible","loader-not-present","version-unavailable","version-unreviewed","probe-read-failed",nullptr,true,"PRIVATE URL / token","socket-closed"};
+    for(size_t i=0;i<gapValues.size();++i){
+        gap["deckyBackendProbeGap"]=gapValues[i];deckySidebarDiagnostic("steam-mode-read",gap,true);
+        const auto row=readRows(L"decky-sidebar.log").back();
+        check("decky-backend-gap-vocabulary-and-no-connection-proof",(i<5?row.value("deckyBackendProbeGap",json())==gapValues[i]:!row.contains("deckyBackendProbeGap"))&&
+              row.value("deckyBackendKnown",true)==false&&!row.contains("deckyBackendConnected")&&!row.contains("deckyBackendState"));
+    }
+    gap["deckyBackendProbeGap"]="version-unavailable";gap["deckyBackendState"]="socket-open";
+    deckySidebarDiagnostic("steam-mode-read",gap,true);
+    check("decky-backend-gap-cannot-contradict-existing-receipt",!readRows(L"decky-sidebar.log").back().contains("deckyBackendProbeGap"));
+    gap.erase("deckyBackendState");
+    gap["launchMode"]="desktop";gap["deckyBackendProbeGap"]="version-unavailable";deckySidebarDiagnostic("steam-mode-read",gap,true);
+    check("decky-backend-gap-only-for-bigpicture",!readRows(L"decky-sidebar.log").back().contains("deckyBackendProbeGap"));
+    check("decky-backend-gap-keeps-existing-one-row-per-live-read",readRows(L"decky-sidebar.log").size()==gapValues.size()+2);
     reset(root,L"mode-sink-recovery");g_testRoot+=L"\\missing";deckySidebarDiagnostic("steam-mode-read",healthy,true);fspath::create_directories(g_testRoot);deckySidebarDiagnostic("steam-mode-read",healthy,true);
     check("decky-healthy-failed-write-does-not-consume-first-evidence",readRows(L"decky-sidebar.log").size()==1);
     unsigned failures=0;for(const auto& row:checks)failures+=!row["pass"].get<bool>();
@@ -904,6 +1069,73 @@ int wmain(int argc,wchar_t** argv){
     return failures?3:0;
 }
 '''.replace('/*ORIGINAL_DECKY*/',original_decky).replace('/*ORIGINAL_SINK*/',original_sink)
+    if phase=='loader-lifecycle':
+        for p in [ROOT/'native/decky_sidebar_diagnostics.h',ROOT/'native/log_snapshot_state.h',ROOT/'native/decky_frontend_state.h',ROOT/'native/steam_failure_diagnostics.h',ROOT/'deps/json/json.hpp']:
+            phaseInputs[p]=p.read_bytes()
+        export_start=source.index(r'        addRotated(dataDir + L"\\decky-sidebar.log");')
+        export_end=source.index(r'        addRotated(dataDir + L"\\steam-launch.log");',export_start)
+        tests=r'''
+int wmain(int argc,wchar_t** argv){
+    if(argc!=2)return 2;const fspath::path root(argv[1]);
+    const auto retained=L"decky-loader-lifecycle.log",backup=L"decky-loader-lifecycle.log.1",ordinary=L"decky-sidebar.log";
+    const auto blockWrite=[](const wchar_t* name){fspath::create_directory(fspath::path(g_testRoot)/name);};
+    const auto fill=[](const wchar_t* name,size_t bytes){
+        std::ofstream out(fspath::path(g_testRoot)/name,std::ios::binary|std::ios::trunc);
+        out<<json{{"testPadding",std::string(bytes,'x')}}.dump()<<'\n';
+    };
+    const auto emit=[](const json& detail){deckySidebarDiagnostic("bootstrap-watch",detail,false);};
+    const auto readMode=[](unsigned duration){deckySidebarDiagnostic("steam-mode-read",{{"modeReadPath","live-path"},{"elapsedMs",duration}},true);};
+    const json exit={{"scope","loader-exit"},{"bootstrapStage","loader-exited"},{"pid",125u},{"error",42u},
+        {"loaderUptimeMs",1250u},{"crashFailures",1u},{"loaderPath","must-not-retain"},{"steamDirectory","must-not-retain"}};
+    const json start={{"scope","loader-stop"},{"bootstrapStage","loader-stop-started"},{"pid",125u},
+        {"loaderBirth100ns","123456789"},{"loaderStopCause","launch-policy-blocked"}};
+    auto finish=start;finish["bootstrapStage"]="loader-stop-finished";finish["loaderStopRootExited"]=true;
+    finish["loaderStopJobEmptyConfirmed"]=false;finish["loaderStopExitKnown"]=true;finish["loaderStopExitCode"]=42u;
+    reset(root,L"isolated-rotation");
+    const auto dir=fspath::path(g_testRoot);
+    readMode(1u);
+    emit({{"scope","loader-environment"},{"bootstrapStage","loader-temp-prepared"},{"pid",125u}});
+    emit({{"scope","loader-stop"},{"bootstrapStage","loader-exited"},{"pid",125u}});
+    auto withoutPid=exit;withoutPid["pid"]=0u;emit(withoutPid);
+    check("loader-retention-unrelated-or-invalid-does-not-open-sink",!fspath::exists(dir/retained));
+    emit(exit);emit(start);emit(start);emit(finish);
+    const auto rows=readRows(retained);
+    check("loader-retention-exit-and-two-stop-receipts",rows.size()==3&&rows[0]["error"]==42u&&rows[0]["loaderUptimeMs"]==1250u&&
+        rows[1]["loaderStopCause"]=="launch-policy-blocked"&&rows[1]["loaderBirth100ns"]=="123456789"&&
+        rows[2]["loaderStopExitCode"]==42u&&rows[2]["loaderStopRootExited"]==true&&rows[2]["loaderStopJobEmptyConfirmed"]==false);
+    check("loader-retention-minimal-fields-and-writer-identity",rows.size()==3&&rows[0]["processPid"]==GetCurrentProcessId()&&
+        rows[0].contains("writerProcessCreation100ns")&&rows[0].contains("nativePowerGeneration")&&rows[0].contains("time")&&
+        !rows[0].contains("loaderPath")&&!rows[0].contains("steamDirectory")&&!rows[0].contains("powerControlDirectory"));
+    for(unsigned i=0;i<2;++i){fill(ordinary,1024u*1024u);readMode(i);}
+    check("loader-retention-survives-two-ordinary-rotations",fspath::exists(dir/L"decky-sidebar.log.1")&&readRows(ordinary).size()==1&&rows.size()==3&&readRows(retained)==rows);
+    fill(retained,256u*1024u);emit(exit);
+    const auto rotated=readRows(retained);
+    check("loader-retention-rotates-own-active",rotated.size()==1&&rotated[0].value("bootstrapStage",std::string{})=="loader-exited"&&fspath::exists(dir/backup));
+    fill(retained,256u*1024u);emit(finish);
+    const auto active=readRows(retained),previous=readRows(backup);
+    check("loader-retention-replaces-backup-and-appends-active",active.size()==1&&active[0].value("bootstrapStage",std::string{})=="loader-stop-finished"&&previous.size()==1&&previous[0].contains("testPadding"));
+    reset(root,L"retained-unavailable");blockWrite(retained);emit(exit);
+    const auto regular=readRows(ordinary);
+    check("loader-retention-open-failure-keeps-ordinary-receipt",regular.size()==1&&regular[0]["bootstrapStage"]=="loader-exited");
+    reset(root,L"rotation-refused");blockWrite(backup);fill(retained,256u*1024u);
+    const auto path=fspath::path(g_testRoot)/retained;
+    const auto originalSize=fspath::file_size(path);
+    emit(start);
+    check("loader-retention-rotation-refusal-does-not-grow-or-skip-ordinary",fspath::file_size(path)==originalSize&&readRows(ordinary).size()==1);
+    reset(root,L"ordinary-unavailable");blockWrite(ordinary);emit(finish);
+    const auto kept=readRows(retained);
+    check("loader-retention-independent-of-ordinary-open-failure",kept.size()==1&&kept[0]["bootstrapStage"]=="loader-stop-finished");
+    const std::wstring dataDir=L"fixture";std::vector<std::wstring> exported;
+    auto addFile=[&](const std::wstring& name){exported.push_back(name);};
+    auto addRotated=[&](const std::wstring& name){addFile(name);addFile(name+L".1");addFile(name+L".prev");addFile(name+L".previous");};
+/*ACTUAL_DECKY_EXPORT*/
+    check("loader-retention-both-files-in-export-list",std::count(exported.begin(),exported.end(),dataDir+L"\\decky-loader-lifecycle.log")==1&&
+        std::count(exported.begin(),exported.end(),dataDir+L"\\decky-loader-lifecycle.log.1")==1);
+    unsigned failures=0;for(const auto& row:checks)failures+=!row["pass"].get<bool>();
+    std::cout<<json{{"selectedCase","decky-mode-health"},{"selectedPhase","loader-lifecycle"},{"checks",checks},{"failures",failures}}.dump(2)<<std::endl;
+    return failures?3:0;
+}
+'''.replace('/*ACTUAL_DECKY_EXPORT*/',source[export_start:export_end])
     if phase in ('memo-exception','memo-last-commit','jsonl-boundary','failure-counters'):
         fixture=ROOT/'tools/fixtures/log_frequency_decky_memo_exception.inc'
         paths=[fixture,ROOT/'tools/input_pipe_test_allocation_fault.h',ROOT/'native/log_snapshot_state.h',ROOT/'native/log_jsonl_boundary.h',ROOT/'native/decky_sidebar_diagnostics.h',ROOT/'native/decky_frontend_state.h',ROOT/'native/steam_failure_diagnostics.h',ROOT/'deps/json/json.hpp']
@@ -1469,8 +1701,7 @@ def run_native_sink_failure_case(args):
                              ('{checks.push_back(', '{powerLeafFixtureChecks.push_back(')):
             if prefix.count(before)!=1:raise ValueError('original power consumer fixture counter changed')
             prefix=prefix.replace(before,after,1)
-        code=prefix+selected.replace(':checks)',':powerLeafFixtureChecks)').replace('{"checks",checks}', '{"checks",powerLeafFixtureChecks}')
-    if args.native_sink_case=='startup-finite' and getattr(args,'startup_finite_phase',None)=='calibration-restore':
+        code=prefix+selected.replace(':checks)',':powerLeafFixtureChecks)').replace('{"checks",checks}', '{"checks",powerLeafFixtureChecks}')    if args.native_sink_case=='startup-finite' and getattr(args,'startup_finite_phase',None)=='calibration-restore':
         selected=(ROOT/'tools/fixtures/log_frequency_calibration_restore.inc').read_text(encoding='utf-8-sig').replace('\r\n','\n')
         for token,signature in (('@@ACTUAL_FRAME_CURRENT@@','static bool inputCaptureWindowsCalibrationFrameCurrent(const ymcc::windows_motion::Stamp& sample) {'),
             ('@@ACTUAL_NOTE_APPLIED@@','static void inputCaptureReviewedCalibrationNoteApplied(const std::string& deviceId,int weight) {'),
@@ -1866,7 +2097,7 @@ def main() -> int:
     parser.add_argument("--review-existing-run",type=pathlib.Path,help="Read an immutable completed producer after a postcheck repair;never rebuild or rerun it")
     parser.add_argument("--case", choices=["aya-keyboard-source", "exit-event-owner", "adaptation-facts", "decky-mode-health", "fan-lifecycle-envelope", "primary-log-retry", "native-sink-failure", "http-failure-reason"], help="Directed existing logging consumer; default suite remains separate")
     parser.add_argument("--deferred-post-phase",choices=["submission-kinds"],help="Only the original deferred diagnostic submission exception boundaries")
-    parser.add_argument("--decky-log-phase",choices=["memo-exception","memo-last-commit","jsonl-boundary","failure-counters"],help="Only original Decky memo, commit, JSONL boundary or failure observations")
+    parser.add_argument("--decky-log-phase",choices=["memo-exception","memo-last-commit","jsonl-boundary","failure-counters","loader-lifecycle"],help="Only the selected Decky log writer boundary")
     parser.add_argument("--startup-finite-phase",choices=["feedback-stop","lifecycle-outcomes","calibration-restore"],help="Only selected finite lifecycle receipts;default startup selection retained")
     parser.add_argument("--finite-terminal-phase",choices=["startup-outcomes","rog-recovery-outcomes","intent-delivery"],help="Only selected original finite startup, ROG recovery or bounded intent delivery outcomes")
     parser.add_argument("--native-sink-case",choices=["mirror","flush","recovery","preparation","sensor-retirement","msi-feedback","snapshots","diagnostic-memos","ipc-reoffer","record-preparation","classifier-text","path-preparation","preselection-stages","boundary-failures","deferred-post-witness","finite-terminals","intent-preflight","shortcut-outcomes","msi-return-debt","startup-finite","foreground-wait","ui-output-recovery","common-frame-recovery","quarantine-source","retained-session","touch-haptic-lanes","touch-haptic-preparation","power-leaf-failures"],help="Only selected mirror,flush/close,screen or sensor-retirement boundary;original Native append checks remain separate")
@@ -1982,7 +2213,7 @@ def main() -> int:
         "static void inputCaptureDrainQueuedSamples() {",
         "static void sgRecordFact(const char* event, const json& details) {",
         "static void record_gpu_dedicated_memory_capability(const json& result) {",
-        "static void hidHideLogPhysicalIdentityObservation(const HidHidePhysicalIdentity& resolved, std::uint64_t sourceGeneration, bool selectedChanged = true) {",
+        "static void hidHideLogPhysicalIdentityObservation(",
     )]
     # rotateOneLogFile has a forward declaration with a default argument. Select
     # its definition explicitly to avoid extracting the next unrelated function.
@@ -3214,7 +3445,7 @@ int wmain(int argc,wchar_t**argv){
     current_family = extract(current_source, "        if (controllerMotion) {")
     stable_family = extract(current_family, "if (g_sensorDetailLogging.load(std::memory_order_acquire)) {") == family_log
     static_checks = {
-        "identity-observation-helper-called-after-selected-update": identity_observer.index("g_hidHidePhysicalIdentity = resolved;") < identity_observer.index("hidHideLogPhysicalIdentityObservation(resolved, resolvedGeneration, changed);"),
+        "identity-observation-helper-called-after-selected-update": identity_observer.index("g_hidHidePhysicalIdentity = resolved;") < identity_observer.index("hidHideLogPhysicalIdentityObservation(resolved, resolvedGeneration, changed, generationNotification);"),
         "identity-observer-stable-during-selftest": extract(current_source, "static void hidHideObserveRawInputDevice(HANDLE rawDevice) {") == identity_observer,
         "identity-detail-off-gates-before-json": extract(source,"static void hidHideLogPhysicalIdentityObservation(").index('if (!changed && (!selectedChanged || !domainLogEnabled("virtual"))) return;') < extract(source,"static void hidHideLogPhysicalIdentityObservation(").index('appendNativeLifecycleLog('),
         "wake-truth-gated-before-json-construction": wake.index('if (!domainLogEnabled("virtual")) return;') < wake.index('appendDomainLog('),

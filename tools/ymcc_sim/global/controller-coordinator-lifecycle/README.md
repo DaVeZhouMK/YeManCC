@@ -29,6 +29,23 @@ limits, negative assertions and raw evidence remain. Frozen captures still
 use the explicit observer route and cannot sign current-source acceptance.
 This adds no default export, release gate, minimum case, or cache exemption.
 
+## Explicit Terminal29 frozen-source route
+
+From the canonical mainline fixture tools, select the same
+`controller.coordinator-lifecycle` ID with all three values:
+
+- `YMCC_SIM_FROZEN29_LIFECYCLE_PREPARATIONS`: the original five-role declaration under the frozen candidate's authorized build root.
+- `YMCC_SIM_FROZEN29_LIFECYCLE_DECLARATION_SHA256`: the exact declaration SHA-256.
+- `YMCC_SIM_FROZEN29_LIFECYCLE_MANIFEST_SHA256`: the exact frozen source manifest SHA-256.
+
+The current-source setting cannot be combined with this route. Registration
+rejects borrowed roles or a different Managed29 build; execution still uses
+the original observer, compiles nothing, and checks the captured source and
+actual inputs before and after all 16 modes. The adapter receipt references
+the original observation. A pass is limited to this frozen fixture selection:
+it grants no current-primary, public runtime, or combined-module acceptance.
+This route does not add an export or release prerequisite.
+
 ## Optional source-bound runtime cases
 
 The original two-argument CLI and `execute(root)` remain the full prerequisite
@@ -415,3 +432,40 @@ This explicit selector uses the producer's `--native-optimization Od` for
 functional regression; the default lifecycle set keeps `/O2`. `/Od` does not
 qualify the optimized product build, measure product performance, or replace
 the public prepared Native/managed suite.
+
+## Directed PC dead-Host wake control
+
+Use the existing `controller.coordinator-lifecycle` ID with the exact
+`--coordinator-case wake-dead-host:PC:direct-control` selector. Planning does
+not need binaries. For a run, supply a source-bound SDK-free `Fixture.dll` and
+its pinned `dotnet.exe` with `--coordinator-managed-dll` and `--coordinator-dotnet`.
+
+```powershell
+$run = 'G:/YeManCC-Work/Testing/YMCC/Run.ps1'
+$choice = @('--coordinator-case','wake-dead-host:PC:direct-control')
+& $run -Optimized -Tests controller.coordinator-lifecycle -Mode plan -ExtraArgs $choice
+$inputs = $choice + @('--coordinator-managed-dll',$fixtureDll,'--coordinator-dotnet',$dotnetExe)
+& $run -Optimized -Tests controller.coordinator-lifecycle -Mode run -Rerun -BudgetSeconds 420 -ExtraArgs $inputs
+```
+
+The existing producer compiles once and runs only `full-pipe-core` with the
+original PC `wake-dead-host` parameter. The selector changes only that run's
+generated dispatch. The original 300-second compile and 90-second case limits,
+source bookends, own-resource checks and raw failures remain. After the case,
+the adapter derives its private ledger path from the two actual PREPARE wire
+observations. It checks that the exact old owner was settled before replacement,
+that the replacement completed its own wake once, and that OFF left an empty
+ledger. It checks the event order as well as ledger revisions: old settlement
+before replacement reservation, then current wake completion, explicit OFF,
+and a stop bound to the replacement owner before final settlement. The
+observed tail must not contain a new Host start, wake attempt or target
+reservation after OFF. The observation pins the ledger bytes and retains the durable checks
+separately from producer acceptance. A raw scenario pass does not override a
+rejected source bookend. This direct control does not
+deliver public Ready or its `power-rearm`, certify physical return, or alter
+the default and release selections. No cache is accepted for this route.
+
+The native build child uses fresh `TEMP` and `TMP` paths inside its own
+evidence root. This avoids dependence on system-volume scratch capacity and
+does not modify the parent environment or the linker arguments. Empty build
+scratch is removed after the child returns; residual files stay with the run.

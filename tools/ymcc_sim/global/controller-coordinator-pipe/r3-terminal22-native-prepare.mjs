@@ -254,11 +254,11 @@ async function executeTerminal29LifecycleBatch(options){
   const file=path.join(authorityDirectory,`authority-${phase}.json`);
   return fs.existsSync(file)?[[phase,pin(file)]]:[];
  }));
- const state={schemaVersion:1,status:failures.length?'INCOMPLETE':'TERMINAL29_NATIVE_BATCH_COMPILED_ONLY',producerPid:process.pid,inputs,roles:rolesStaged,failures,
+ const state={schemaVersion:1,status:failures.length?'INCOMPLETE':'TERMINAL29_NATIVE_BATCH_COMPILED_ONLY',producerPid:process.pid,producerParentPid:process.ppid,inputs,roles:rolesStaged,failures,
   authority:authorityPins,fullSourceVerificationCalls:after?.fullSourceVerificationCalls??null,publicRuntimeAccepted:false,nativeExecuted:false};
  const resultFile=path.join(out,'NATIVE-BATCH.json');
  fs.writeFileSync(resultFile,JSON.stringify(state,null,2)+'\n',{flag:'wx'});
- console.log(JSON.stringify({status:state.status,resultFile,resultSha256:pin(resultFile).sha256,producerPid:state.producerPid,roles:rolesStaged.map(row=>row.role),failures:failures.length}));
+ console.log(JSON.stringify({status:state.status,resultFile,resultSha256:pin(resultFile).sha256,producerPid:state.producerPid,producerParentPid:state.producerParentPid,roles:rolesStaged.map(row=>row.role),failures:failures.length}));
  if(failures.length)process.exitCode=1;
  return state;
 }

@@ -335,6 +335,21 @@ int main(int argc,char** argv){
             ready();consumeForeground();ready();
             check("bounded-failure-then-one-current-retry",bounded&&queueAttempts==4&&actionTerminals==1&&
                 g_inputHostLifecycleWorkQueue.empty()&&!g_msiNativeForegroundWorkPowerDeferred);
+            begin("msi","input-not-ready-at-dequeue");
+            ready();g_inputReady=false;consumeForeground();
+            check("input-blocks-action-and-preserves-work",actionTerminals==0&&g_msiNativeForegroundWorkPowerDeferred);
+            ready();
+            check("duplicate-ready-waits-for-input",g_inputHostLifecycleWorkQueue.empty()&&g_msiNativeForegroundWorkPowerDeferred);
+            g_inputReady=true;ready();consumeForeground();ready();consumeForeground();
+            check("input-ready-continues-once",actionTerminals==1&&g_inputHostLifecycleWorkQueue.empty()&&
+                !g_msiNativeForegroundWorkPowerDeferred);
+            begin("msi","new-ready-retires-deferred-edge");
+            allocationFailures=2;ready();
+            check("old-edge-deferred",g_msiNativeForegroundWorkPowerDeferred&&g_inputHostLifecycleWorkQueue.empty());
+            ++suspendSerial;++notificationSequence;
+            ready();consumeForeground();ready();consumeForeground();
+            check("new-edge-owns-sole-continuation",actionTerminals==1&&g_inputHostLifecycleWorkQueue.empty()&&
+                !g_msiNativeForegroundWorkPowerDeferred);
             begin("msi","queue-must-not-coalesce-across-power");
             ready();
             ++suspendSerial;++notificationSequence;

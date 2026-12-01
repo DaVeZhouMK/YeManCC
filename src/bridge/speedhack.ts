@@ -282,7 +282,7 @@ type SpeedSession = {
 let speedSession: SpeedSession | null = null;
 // Ownership of a possibly-dispatched transaction is not a successful speed state.
 type SpeedCleanupLease = {id:number;target:SpeedTargetIdentity;resetConfirmed?:boolean};
-type SpeedCleanupWake = {lease:SpeedCleanupLease|SpeedSession;generation:number;sequence?:number;suspendSerial?:number};
+type SpeedCleanupWake = {lease:SpeedCleanupLease|SpeedSession;generation:number;sequence?:number;suspendSerial?:number;admissionRevision:number};
 type InterruptedSpeedCleanupWake = SpeedCleanupWake & {requiresNewSuspend:boolean};
 let speedCleanupLease:SpeedCleanupLease|null=null;
 let speedCleanupTask:Promise<SpeedResult>|null=null;
@@ -317,8 +317,11 @@ async function captureManualSpeedPower(): Promise<SpeedOperationAdmission|null> 
 function normalizedSpeedPath(value:string|undefined){return (value||'').replace(/\//g,'\\').toLowerCase();}
 function currentSpeedCleanupTarget():SpeedTargetIdentity|null{return speedCleanupLease?.target||speedSession?.target||null;}
 function releaseSpeedObservations(){if(currentSpeedCleanupTarget())return;stopSpeedGame?.();stopSpeedWake?.();stopSpeedReadiness?.();stopSpeedGame=stopSpeedWake=stopSpeedReadiness=null;pendingCleanupWake=interruptedCleanupWake=null;}
-function cleanupWakeCurrent(wake:SpeedCleanupWake,power:SharedPowerLifecycleSnapshot|null):boolean {
+function cleanupWakeNativeScope(wake:SpeedCleanupWake,power:SharedPowerLifecycleSnapshot|null):boolean {
  return isSharedPowerLifecycleAdmitted(power)&&power?.generation===wake.generation&&power.observedNotificationSequence===wake.sequence&&power.suspendSerial===wake.suspendSerial;
+}
+function cleanupWakeCurrent(wake:SpeedCleanupWake,power:SharedPowerLifecycleSnapshot|null):boolean {
+ return cleanupWakeNativeScope(wake,power)&&(power?.admissionRevision??0)===wake.admissionRevision;
 }
 async function readCleanupWake<T>(wake:SpeedCleanupWake,read:(signal:AbortSignal)=>Promise<T>):Promise<T>{
  if(!cleanupWakeCurrent(wake,getSharedPowerLifecycle()))throw retiredCleanupWake;
@@ -331,13 +334,13 @@ async function readCleanupWake<T>(wake:SpeedCleanupWake,read:(signal:AbortSignal
  }
 }
 function captureCleanupWake(lease:SpeedCleanupWake['lease'],power:SharedPowerLifecycleSnapshot):SpeedCleanupWake {
- return {lease,generation:power.generation,sequence:power.observedNotificationSequence,suspendSerial:power.suspendSerial};
+ return {lease,generation:power.generation,sequence:power.observedNotificationSequence,suspendSerial:power.suspendSerial,admissionRevision:power.admissionRevision??0};
 }
 function laterCleanupWake(next:SpeedCleanupWake,prior:InterruptedSpeedCleanupWake):boolean {
  if(next.generation!==prior.generation)return next.generation>prior.generation;
  const newerSuspend=next.suspendSerial!==undefined&&prior.suspendSerial!==undefined&&next.suspendSerial>prior.suspendSerial;
  if(prior.requiresNewSuspend)return newerSuspend;
- return newerSuspend||next.suspendSerial!==undefined&&prior.suspendSerial===undefined||
+ return newerSuspend||next.admissionRevision>prior.admissionRevision||next.suspendSerial!==undefined&&prior.suspendSerial===undefined||
   prior.sequence!==undefined&&next.sequence!==undefined&&next.sequence>prior.sequence;
 }
 function queueConfirmedCleanupWake(){
@@ -375,16 +378,18 @@ function retainSpeedObservations(){
  const release=subscribeGameStatus(reconcileTarget);
  stopSpeedGame=release;
  stopSpeedReadiness=subscribeGameTargetReadiness(current=>{if(current){queueConfirmedCleanupWake();reconcileTarget();}});
- let observedPower=false,previousReady=false,previousGeneration=0,previousSequence:number|undefined,previousSuspendSerial:number|undefined;
+ let observedPower=false,previousReady=false,previousGeneration=0,previousAdmissionRevision=0,previousSequence:number|undefined,previousSuspendSerial:number|undefined;
  stopSpeedWake=onSharedPowerLifecycle(snapshot=>{
   if(activeCleanupRead&&!cleanupWakeCurrent(activeCleanupRead.wake,snapshot))activeCleanupRead.controller.abort();
   const ready=isSharedPowerLifecycleAdmitted(snapshot);
   const mergedSuspend=previousSuspendSerial!==undefined&&snapshot.suspendSerial!==undefined&&snapshot.suspendSerial>previousSuspendSerial;
   const resumed=observedPower&&ready&&(!previousReady||snapshot.generation!==previousGeneration||mergedSuspend);
-  const changedScope=observedPower&&ready&&(previousSequence!==snapshot.observedNotificationSequence||previousSuspendSerial!==snapshot.suspendSerial);
+  const admissionRevision=snapshot.admissionRevision??0;
+  const changedScope=observedPower&&ready&&(previousSequence!==snapshot.observedNotificationSequence||previousSuspendSerial!==snapshot.suspendSerial||previousAdmissionRevision!==admissionRevision);
   observedPower=true;previousReady=ready;previousGeneration=snapshot.generation;
   previousSequence=snapshot.observedNotificationSequence;
   previousSuspendSerial=snapshot.suspendSerial;
+  previousAdmissionRevision=admissionRevision;
   // Initial snapshot replay is not a wake and must not clear a newly owned target.
   if(speedCleanupLease&&(resumed||changedScope&&(speedCleanupTask||interruptedCleanupWake))){
    pendingCleanupWake=captureCleanupWake(speedCleanupLease,snapshot);
@@ -1142,7 +1147,7 @@ async function clearGameSpeedInternal(
     if(speedCleanupLease!==capturedCleanup||!sameSpeedLease(currentSpeedCleanupTarget(),clearTarget))return {ok:false,reason:'unconfirmed',msgs:['原变速清理归属已被替代']};
     if(wake){
       const requireCurrent=(fresh:SharedPowerLifecycleSnapshot)=>{
-        if(!cleanupWakeCurrent(wake,fresh)||!cleanupWakeCurrent(wake,getSharedPowerLifecycle()))throw retiredCleanupWake;
+        if(!cleanupWakeNativeScope(wake,fresh)||!cleanupWakeCurrent(wake,getSharedPowerLifecycle()))throw retiredCleanupWake;
       };
       const readPower=async()=>{
         const acceptReadback=beginSharedPowerLifecycleReadback();

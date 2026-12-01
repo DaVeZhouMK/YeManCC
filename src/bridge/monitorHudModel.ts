@@ -15,8 +15,8 @@ import { hasFrameTimeCurve, presentedFrameTime, boundedFrameTimeValues, hasExpli
 export type MonitorOutput = 'steam' | 'ymcc' | 'rtss';
 export type RtssMonitorTemplate = 'W' | 'L' | 'J';
 export const RTSS_MONITOR_TEMPLATES = [{ value: 'W', label: '横版监控' }, { value: 'L', label: '竖版监控' }, { value: 'J', label: '极端简单' }];
-export type HudBaseLayout = 'cinema' | 'verticalLedger' | 'capsule';
-export type HudLayout = HudBaseLayout | 'honeycomb';
+export type HudBaseLayout = 'cinema' | 'singleRow' | 'verticalLedger' | 'capsule';
+export type HudLayout = HudBaseLayout | 'honeycomb' | 'transparent';
 export const MONITOR_OUTPUTS = [
   { value: 'desktop', label: '自定义监控' }, { value: 'rtss', label: 'RTSS监控' },
 ];
@@ -32,8 +32,10 @@ export function monitorOutputChoice(prefs: MonitorOutputPreferences): string {
 export type HudLayoutGroup = '横版' | '竖版' | '长方形';
 export const HUD_LAYOUTS: Array<{ value: HudLayout; label: string; group: HudLayoutGroup; base: HudBaseLayout }> = [
   { value: 'cinema', label: '电影黑条', group: '横版', base: 'cinema' },
+  { value: 'singleRow', label: '单行横版监控', group: '横版', base: 'singleRow' },
   { value: 'verticalLedger', label: '数据清单', group: '竖版', base: 'verticalLedger' },
   { value: 'capsule', label: '轻量胶囊', group: '长方形', base: 'capsule' },
+  { value: 'transparent', label: '透明模板', group: '长方形', base: 'capsule' },
   { value: 'honeycomb', label: '蜂窝监控', group: '长方形', base: 'capsule' },
 ];
 const hudLayoutBases = Object.fromEntries(HUD_LAYOUTS.map(item => [item.value, item.base])) as Record<HudLayout, HudBaseLayout>;
@@ -62,7 +64,8 @@ export function isVerticalHudLayout(layout: HudLayout): boolean {
   return hudBaseLayout(layout) === 'verticalLedger';
 }
 export function isHorizontalHudLayout(layout: HudLayout): boolean {
-  return hudBaseLayout(layout) === 'cinema';
+  const base = hudBaseLayout(layout);
+  return base === 'cinema' || base === 'singleRow';
 }
 export const HUD_FONTS = [
   { value: 'system', label: '系统默认', family: "'Segoe UI','Microsoft YaHei UI',sans-serif" },
@@ -292,6 +295,7 @@ function position(value: unknown, fallback: number): number {
   return HUD_POSITIONS.some(p => p.value === value) ? value as number : fallback;
 }
 export const HUD_DEFAULT_TEMPLATE_SCALES = { A: .7, B: .5 } as const;
+export const HUD_DEFAULT_TEMPLATE_LAYOUTS = { A: 'singleRow', B: 'capsule' } as const;
 function normalizeFlatMonitorOutput(raw?: unknown, bank?: HudTemplateId): MonitorOutputPreferences;
 function normalizeFlatMonitorOutput(raw: unknown, bank: HudTemplateId, displayOnly: true): HudDisplayPreferences;
 function normalizeFlatMonitorOutput(raw?: unknown, bank: HudTemplateId = 'A', displayOnly = false): HudDisplayPreferences {
@@ -345,7 +349,7 @@ function normalizeFlatMonitorOutput(raw?: unknown, bank: HudTemplateId = 'A', di
     rtssScale: Math.round(bounded(r.rtssScale, 100, 20, 240) / 20) * 20,
     ymcc: { visibility: HUD_VISIBILITIES.find(item => item.value === y.visibility)?.value ?? 'always', position: position(y.position, 1), dragLocked: y.dragLocked === true, dragRevision: typeof y.dragRevision === 'number' && Number.isSafeInteger(y.dragRevision) && y.dragRevision >= 0 ? y.dragRevision : 0,
       ...(typeof y.dragX === 'number' && Number.isFinite(y.dragX) && typeof y.dragY === 'number' && Number.isFinite(y.dragY) ? {dragX: bounded(y.dragX, 0, 0, 1), dragY: bounded(y.dragY, 0, 0, 1)} : {}), scale: bounded(y.scale, HUD_DEFAULT_TEMPLATE_SCALES[bank], .2, 2), saturation: bounded(y.saturation, 1, 0, 1),
-      opacity: bounded(y.opacity, HUD_DEFAULT_APPEARANCE.opacity, 0, 1), layout: normalizeHudLayout(y.layout),
+      opacity: bounded(y.opacity, HUD_DEFAULT_APPEARANCE.opacity, 0, 1), layout: y.layout == null ? HUD_DEFAULT_TEMPLATE_LAYOUTS[bank] : normalizeHudLayout(y.layout),
       textScale: hudTextScale(y.textScale,1.2), valueScales: hudValueScales(y.valueScales), showCpuName: y.showCpuName===true, showGpuName: y.showGpuName===true,
       font: HUD_FONTS.find(item => item.value === y.font)?.value ?? 'system', fpsFont: HUD_FPS_FONTS.find(item => item.value === y.fpsFont)?.value ?? 'inherit',
       radius: bounded(y.radius, 10, 0, 18), gap: bounded(y.gap, 8, 4, 16), crosshair: HUD_CROSSHAIRS.find(item => item.value === y.crosshair)?.value ?? 'none', hideUnavailable: typeof y.hideUnavailable === 'boolean' ? y.hideUnavailable : true, fpsEmphasis: y.fpsEmphasis !== false, underlay, underlayPreset, underlayImage, underlayOpacity: bounded(y.underlayOpacity, HUD_DEFAULT_APPEARANCE.underlayOpacity, 0, 1), fields: toggles, dataPresetVersion: 1, dataPreset, ...(dataPresetFields ? {dataPresetFields} : {}), fieldGroup },

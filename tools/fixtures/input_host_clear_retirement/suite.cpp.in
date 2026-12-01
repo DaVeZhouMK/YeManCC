@@ -3,6 +3,8 @@
 // and the pipe Runtime are real. Caller serializes with the actual mutex shape.
 @@PIPE_LEAVES@@
 #include "input_host_process_retirement.h"
+#include "input_host_remote_power.h"
+#include "log_snapshot_state.h"
 using json=nlohmann::json;
 namespace tr=ymcc::inputHost::pipeTransport;
 using InputHostMutex=std::mutex;
@@ -29,13 +31,23 @@ static bool g_inputHostReleaseQuarantined=false,g_inputHostStartBlocked=false,g_
 static bool g_inputHostPipeRetired=false,g_inputHostMsiStageRequested=false,g_inputHostHidHideStateQuery=false;
 static std::string g_inputHostRunId,g_inputHostHostInstanceId,g_inputHostStartupNonce,g_inputHostBoundPersona,g_inputHostLifecycle;
 static std::wstring g_inputHostPipeName;
+static std::string g_inputHostFrameReplyBinding,g_xinputReconfirmPhysicalRoot;
+static bool g_inputHostCompactFrameRequest=false;
+static std::mutex g_hidHidePhysicalIdentityMx;
+static ymcc::inputHost::sharedPower::Cache g_inputHostInputPowerCache,g_inputHostLifecyclePowerCache;
+static ymcc::inputHost::sharedPower::RemoteOffers g_inputHostRemotePowerOffers;
+// No Native remote provider is published in this local retirement fixture.
+struct UnpublishedRuntime {ymcc::sleeppower::remote::NativeProvider& provider(){std::terminate();}};
+static struct {UnpublishedRuntime* published() const noexcept {return nullptr;}} g_sharedNativeRemotePowerRuntimeGate;
+struct InputHostQuarantineLogState : ymcc::logging::FrameEvidenceLogState {unsigned long long sourceLogRecoveryEpoch=0;};
+static InputHostQuarantineLogState g_inputHostQuarantineBusLogState,g_inputHostQuarantineLifecycleLogState,g_inputHostQuarantineHeldLogState;
 static ULONGLONG g_inputHostEpoch=0,g_inputHostBoundPowerGeneration=0,g_inputHostSequence=0,g_inputHostSampleSequence=0;
 static ULONGLONG g_inputHostLastKeepAliveTick=0,g_inputHostLastPhysicalIdentityCheckTick=0,g_inputHostLastQuarantineProbeTick=0;
 static std::atomic<ULONGLONG> g_inputHostHealthySinceTick{0},g_inputHostEpochMirror{0},g_inputHostLastKeepAliveRequestTick{0};
 static std::atomic<bool> g_wakeHoldPhysicalUnhide{false},g_msiDinputReturnOwed{false},g_msiVirtualReleaseRearmEligible{false};
 static bool g_inputHostFreshNeutralAdmitted=false,g_inputHostAnalogAnchorInitialized=false,g_inputHostSourceCandidateLogged=false;
 static unsigned g_inputHostFreshNeutralFrames=0,g_inputHostFreshNeutralMask=0,g_inputHostAnalogStableFrames=0;
-static int g_inputHostAnalogAnchor=0,g_inputHostRecreatedWakePowerProof=0;
+static int g_inputHostAnalogAnchor=0,g_inputHostRecreatedWakePowerProof=0,g_inputHostKeptTupleWakeProof=0;
 static bool g_xinputPhysicalSourceLocked=false,g_xinputReconfirmRejectLogged=false;
 static unsigned g_xinputPhysicalSourceMask=0,g_xinputPreTargetSlots=0,g_xinputAdmittedMask=0,g_xinputLoggedAdmittedMask=0;
 static unsigned g_xinputReconfirmMsiGeneration=0,g_xinputConnectedMask=0;
@@ -60,7 +72,7 @@ static bool msiClawKnownBoardAuthority(){return ports.msi;}
 static bool inputHostTargetReturnHistorySettledLocked(){return ports.historySettled;}
 static void inputHostSwitchVerificationForgetAcceptedLocked(){++ports.forget;}
 static void gamepadSerialRevokeGameFeedback(){}
-namespace ymcc::screenpads {inline void observeNativeTransport(ULONGLONG,bool){}}
+namespace ymcc::screenpads {enum class NativeTransportReason {HostDetached};inline void observeNativeTransport(ULONGLONG,bool,NativeTransportReason){}}
 static void hidHideInvalidateRawInputIdentityCache(){++ports.rawInvalidations;}
 static void inputHostClearBoundPersona(){g_inputHostBoundPersona.clear();}
 static unsigned retainedSinkThrows=0;
@@ -79,6 +91,20 @@ static bool hidHideRestorePhysicalTransaction(const char*){++ports.restores;if(!
 static bool inputHostTargetReturnAfterPsQuarantineLocked(int,bool){++ports.commits;return ports.commit;}
 static bool psRetiredReturnProvenLocked(){return ports.endpointAbsent;}
 static bool msiSteamDeckRecheckOwnedRemovalDebt(){return ports.endpointAbsent;}
+// Discrete external return proofs; the original BUS and lifecycle code decides
+// when to ask for them and whether the old tuple can be cleared.
+static bool msiOwnedReturnOffEndpointAbsent(){return false;}
+static bool inputHostRuntimeMsiReturnProbeDueLocked(){return false;}
+static bool inputHostRuntimeMsiReturnRequiredLocked(){return false;}
+static bool inputHostRuntimeMsiReturnPrepareLocked(){return false;}
+static bool inputHostRuntimeMsiReturnProofCurrentLocked(){return false;}
+static bool inputHostTargetReturnSdRestorePendingLocked(){return false;}
+static bool inputHostTargetReturnCurrentProofPendingLocked(){return false;}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&){return false;}
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1&){return false;}
+struct InputHostRuntimeReturnPower {bool current() const noexcept {return true;}};
+static bool inputHostTargetReturnBeforeRuntimeRestoreLocked(const std::string&,std::uint64_t,const InputHostRuntimeReturnPower&){return ports.endpointAbsent;}
+static bool inputHostTargetReturnAfterRuntimeQuarantineLocked(const std::string&,std::uint64_t,const InputHostRuntimeReturnPower&){return ports.commit;}
 static bool inputHostQueueLifecycleWork(const char*){++ports.queued;return true;}
 static bool cleared(){return g_inputHostRunId.empty()&&g_inputHostEpoch==0&&!g_inputHostHello&&!g_inputHostPrepared&&!g_inputHostPrepareMayHaveReachedHost&&!g_inputHostTransportFault;}
 static bool msiExplicitRearmRestoredLocked(){
@@ -102,6 +128,7 @@ static void inputHostNotePublicationStage(InputHostPublicationStage){}
 @@OWNED@@
 @@DISABLED@@
 @@PIPE_ONLY_HELPER@@
+@@QUARANTINE_LOG@@
 @@BUS_QUARANTINE@@
 @@LIFECYCLE_QUARANTINE@@
 static json pipeState(){auto* owner=tr::existingProcessRuntime();if(!owner)return {{"owner",false}};
@@ -176,6 +203,11 @@ static void rawSlot(){seed();const auto h=memoryApi::source();g_inputHostUnadopt
 static void originalClose(tr::Runtime& owner){seed();adopt(owner,L"clear-original");memoryApi::failRoles=memoryApi::Original;
  g_inputHostSequence=23;
  clearCall();const auto debt=pipeState();retained("failed original Close keeps old tuple");
+ if(cleared()){
+  // A missing pipe guard already failed the assertion above. The retained
+  // tuple is a prerequisite for the diagnostic allocation checks below.
+  memoryApi::failRoles=0;cleanPrivateOwner();return;
+ }
  check(localRetiredCount()==0,"unpaid local owner cannot emit session-local-retired");
  const auto firstRows=ports.logs.size();
  ymcc::testing::allocationFault::failAfter(0);
@@ -278,13 +310,69 @@ static void explicitIntent(tr::Runtime& owner){seed();adopt(owner,L"clear-rearm"
  check(!inputHostDisabledCleanupProvenLocked(),"ON intent remains distinct from Disabled completion");cleanPrivateOwner();
  cases.push_back({{"case","explicit-intent-rearm-only-after-actual-Clear"}});
 }
-int main(){try{
- DWORD before=0,after=0;require(::GetProcessHandleCount(::GetCurrentProcess(),&before)!=FALSE,"initial kernel census");
+static void realProcessExit(){
+ seed();
+ const auto gateName=L"Local\\YmccClearRetirement-"+std::to_wstring(::GetCurrentProcessId())+L"-"+std::to_wstring(::GetTickCount64());
+ const auto close=[](HANDLE value){::CloseHandle(value);};
+ std::unique_ptr<void,decltype(close)> gate(::CreateEventW(nullptr,TRUE,FALSE,gateName.c_str()),close);
+ require(gate && ::GetLastError()!=ERROR_ALREADY_EXISTS,"create private exit gate");
+ wchar_t image[32768]{};
+ const auto imageLength=::GetModuleFileNameW(nullptr,image,static_cast<DWORD>(std::size(image)));
+ require(imageLength>0 && imageLength<std::size(image),"resolve fixture image");
+ auto command=std::wstring(L"\"")+image+L"\" --wait-exit-gate \""+gateName+L"\"";
+ STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION child{};
+ require(::CreateProcessW(image,command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&child)!=FALSE,
+         "start private fixture child");
+ g_inputHostProcess=child.hProcess;g_inputHostPrimaryThread=child.hThread;
+ g_inputHostReleaseQuarantined=true;g_inputHostStartBlocked=true;g_psEndpointOwnership.owed=true;
+ ports.endpointAbsent=false;
+ inputHostReconcileQuarantine();inputHostReconcileQuarantineOnLifecycleThread();
+ check(g_inputHostProcess==child.hProcess&&g_inputHostPrimaryThread==child.hThread&&ports.queued==0&&ports.restores==0,
+       "live process blocks BUS continuation and lifecycle restore");
+ require(::SetEvent(gate.get())&&::WaitForSingleObject(child.hProcess,5000)==WAIT_OBJECT_0,"private fixture child exits normally");
+ DWORD childExit=1;
+ require(::GetExitCodeProcess(child.hProcess,&childExit)&&childExit==0,"private fixture child returned success");
+ require(::SetHandleInformation(child.hProcess,HANDLE_FLAG_PROTECT_FROM_CLOSE,HANDLE_FLAG_PROTECT_FROM_CLOSE)!=FALSE,
+         "protect the exact exited process handle");
+ inputHostReconcileQuarantine();inputHostReconcileQuarantineOnLifecycleThread();
+ check(g_inputHostProcess==child.hProcess&&ports.queued==0&&ports.restores==0&&g_inputHostRunId=="old-run",
+       "confirmed exit with failed Close retains owner and does not queue restore");
+ require(::SetHandleInformation(child.hProcess,HANDLE_FLAG_PROTECT_FROM_CLOSE,0)!=FALSE,"unprotect the same process handle");
+ inputHostReconcileQuarantine();
+ check(!g_inputHostProcess&&g_inputHostPrimaryThread==child.hThread&&ports.queued==1&&ports.restores==0,
+       "BUS closes the original process and queues only the lifecycle owner");
+ DWORD flags=0;
+ check(!::GetHandleInformation(child.hProcess,&flags)&&::GetLastError()==ERROR_INVALID_HANDLE,
+       "original process handle is closed in the kernel");
+ inputHostReconcileQuarantineOnLifecycleThread();
+ check(!g_inputHostPrimaryThread&&g_inputHostRunId=="old-run"&&ports.restores==0&&ports.rearmCalls==0,
+       "process and creation-thread handles returned but absent endpoint proof still blocks restore");
+ check(!::GetHandleInformation(child.hThread,&flags)&&::GetLastError()==ERROR_INVALID_HANDLE,
+       "original creation-thread handle is closed in the kernel");
+ ports.endpointAbsent=true;inputHostReconcileQuarantineOnLifecycleThread();
+ reconciled(false);cleanPrivateOwner();
+ const auto originalGate=gate.get();gate.reset();
+ check(!::GetHandleInformation(originalGate,&flags)&&::GetLastError()==ERROR_INVALID_HANDLE,
+       "private exit gate handle is closed in the kernel");
+ cases.push_back({{"case","real-process-exit-close-retry-with-independent-endpoint-proof"},{"childExit",childExit}});
+}
+int wmain(int argc,wchar_t** argv){try{
+ if(argc==3&&std::wstring_view(argv[1])==L"--wait-exit-gate"){
+  HANDLE gate=::OpenEventW(SYNCHRONIZE,FALSE,argv[2]);if(!gate)return 4;
+  const auto result=::WaitForSingleObject(gate,5000);const auto closed=::CloseHandle(gate);
+  return result==WAIT_OBJECT_0&&closed?0:4;
+ }
+ DWORD cold=0,before=0,after=0;
+ require(::GetProcessHandleCount(::GetCurrentProcess(),&cold)!=FALSE,"cold kernel census");
+ // The first CreateProcess initializes process-wide Windows client state.
+ // Check the exact child handles on this pass too, then require no net growth
+ // across the original suite and a second real child after initialization.
+ realProcessExit();require(::GetProcessHandleCount(::GetCurrentProcess(),&before)!=FALSE,"warm kernel census");
  rawSlot();auto& owner=tr::processRuntime();originalClose(owner);terminalEventClose(owner);pendingIo(owner);
- busySnapshot(owner);externalGates(owner);psCommit(owner);explicitIntent(owner);
+ busySnapshot(owner);externalGates(owner);psCommit(owner);explicitIntent(owner);realProcessExit();
  cleanPrivateOwner();require(::GetProcessHandleCount(::GetCurrentProcess(),&after)!=FALSE,"final kernel census");
  check(before==after,"all private handles returned before process exit");
  const bool pass=failures.empty();std::cout<<json({{"pass",pass},{"checks",checks},{"failures",failures},{"cases",cases},
- {"negativeOnlyRawSalvage",negativeOnlyRawSalvage},{"oracleLiveBeforeExit",memoryApi::live.size()},{"handlesBefore",before},{"handlesAfter",after},
+ {"negativeOnlyRawSalvage",negativeOnlyRawSalvage},{"oracleLiveBeforeExit",memoryApi::live.size()},{"handlesCold",cold},{"handlesBefore",before},{"handlesAfter",after},
  {"productOrSdkOrDeviceExecuted",false},{"physicalEndpointFacts","named memory ports only"}}).dump(2)<<'\n';return pass?0:2;
  }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 3;}}

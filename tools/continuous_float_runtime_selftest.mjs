@@ -9,7 +9,9 @@ import {fileURLToPath} from 'node:url';
 const require=createRequire(path.resolve('package.json'));
 const {transformSync}=require('esbuild');
 const evaluatedInputs=new Map();
-let now=100000,side='ac',game={pid:101,processCreated:'birth',name:'fixture.exe'},fps=60,low=60,cpuBusy=20,cpuValid=true,gpu=null,frameAt=null,packetPid=101,cpuFailure=false,tdpFailure=false;
+const realMonitorDecoder=process.argv.includes('--real-monitor-decoder'),fixtureBirth=realMonitorDecoder?'134404274940949305':'birth';
+let intervalCallback=null;
+let now=100000,side='ac',game={pid:101,processCreated:fixtureBirth,name:'fixture.exe'},fps=60,low=60,cpuBusy=20,cpuValid=true,gpu=null,frameAt=null,packetPid=101,cpuFailure=false,tdpFailure=false;
 let fileWrites=[],fileRemoves=[],markerCost=null;
 let savedTdp=120,acceptedDelta=0,holdTdpDispatch=false,releaseTdpDispatch=null,rejectTdp=null,deferVendorOnce=false,releaseVendor=null;
 let packagePower=0,powerValid=true,hardwareAt=null,monitorDown=false,ownerValid=true,monitorRead=null;
@@ -22,7 +24,7 @@ function evaluate(file,imports={},suffix=''){
   if(process.argv.includes('--boot-performance-resident-only')){const directory=path.join(process.argv[2],'float-evaluated-inputs');fs.mkdirSync(directory,{recursive:true});const stem=path.join(directory,String(fs.readdirSync(directory).length/3).padStart(4,'0'));fs.writeFileSync(stem+'.input.ts',exactInput,{flag:'wx'});fs.writeFileSync(stem+'.output.cjs',transformed,{flag:'wx'});fs.writeFileSync(stem+'.mapping.json',JSON.stringify({file:path.resolve(file),suffix,loader:'ts',format:'cjs'}),{flag:'wx'});}
   vm.runInNewContext(transformed,
  {module,exports:module.exports,require:key=>{if(key in imports)return imports[key];throw Error('Unexpected dependency '+key)},console,structuredClone,Date:Clock,performance:{now:()=>now},
- setInterval:()=>1,clearInterval(){},setTimeout:()=>1,clearTimeout(){},window:{setTimeout:()=>1,clearTimeout(){}}});
+ setInterval:callback=>{intervalCallback=callback;return 1},clearInterval(){intervalCallback=null},setTimeout:()=>1,clearTimeout(){},window:{setTimeout:()=>1,clearTimeout(){}}});
  return module.exports;
 }
 const controlsIndex=process.argv.indexOf('--controls-source'),controlsSource=controlsIndex<0?'src/bridge/performanceControls.ts':process.argv[controlsIndex+1];
@@ -41,19 +43,65 @@ const yeman={PW:{YEMAN:'fixture'},readTdp:async()=>{if(savedTdp==='throw')throw 
  setTdp:async(s,w,opts)=>{if(holdTdpDispatch)await new Promise(resolve=>{releaseTdpDispatch=resolve});if(opts.isCurrent&&!opts.isCurrent())return false;tdpWrites.push({side:s,requested:w,at:now});if(holdTdp)await new Promise((resolve,reject)=>{releaseTdp=resolve;rejectTdp=reject});if(tdpFailure==='throw'||tdpFailure==='rollback-throw'&&tdpWrites.length>1)throw Error('transport rejected');if(tdpFailure===true||tdpFailure==='rollback-false'&&tdpWrites.length>1)return false;if(tdpFailure==='no-receipt')return true;opts.onAccepted?.(Math.min(w,acceptedCeiling)-acceptedDelta);return true}};
 const gameSource={read:()=>game},repository={getSettingsGeneration:()=>1,assertSettingsGeneration(){},readSettingsSection:async()=>({}),saveSettingsSection:async()=>{}};
 const sourceIndex=process.argv.indexOf('--autofloat-source'),runtimeSource=sourceIndex<0?'src/bridge/autofloat.ts':process.argv[sourceIndex+1];assert(sourceIndex<0||typeof runtimeSource==='string'&&path.isAbsolute(runtimeSource),'Explicit absolute float candidate');
+const controlPower=evaluate('src/bridge/powerLifecycleState.ts',{'./ipc':{invoke:async()=>null,on:()=>()=>{}}});
+const controlFeedModule=evaluate('src/bridge/monitorControlFeed.ts',{'./monitorSnapshotSignals':snapshotSignals,'./powerLifecycleState':controlPower});
+// Optional original-case boundary extension: real Native-shaped envelope and
+// real monitorData payload/lifecycle admission, not the identity decoder below.
+
+let nativeHub=null,nativeSeq=0,decodedPackets=0,decoderScope=null;
+if(realMonitorDecoder){
+ const selectionIndex=process.argv.indexOf('--filter');
+ assert(selectionIndex>=0&&process.argv[selectionIndex+1]==='后台原生推送','real decoder scope selects the original background cases explicitly; default91 is not full decoder coverage');
+ const outIndex=process.argv.indexOf('--real-monitor-decoder-out'),out=process.argv[outIndex+1];
+ assert(outIndex>=0&&out&&path.isAbsolute(out),'real decoder requires fresh absolute --real-monitor-decoder-out');
+ fs.mkdirSync(out,{recursive:false});
+ const mocks={
+  './ipc':'export const invoke=async()=>null;export const on=()=>()=>{};',
+  './api':'export const fs={readTextFile:async()=>{throw Error("No external file IO in decoder scope")}};',
+ };
+ const bundled=await require('esbuild').build({stdin:{contents:'export {createMonitorDataHub} from "./src/bridge/monitorData.ts";',loader:'ts',resolveDir:process.cwd()},bundle:true,write:false,metafile:true,platform:'node',format:'cjs',plugins:[{name:'real-monitor-data-inert-io',setup(build){
+  build.onResolve({filter:/.*/},args=>mocks[args.path]?{path:args.path,namespace:'inert-decoder'}:undefined);
+  build.onLoad({filter:/.*/,namespace:'inert-decoder'},args=>({contents:mocks[args.path],loader:'ts'}));
+  build.onLoad({filter:/\.ts$/},args=>{const data=fs.readFileSync(args.path);evaluatedInputs.set(path.resolve(args.path),{bytes:data.length,sha256:crypto.createHash('sha256').update(data).digest('hex')});return{contents:data.toString('utf8'),loader:'ts',resolveDir:path.dirname(args.path)}});
+ }}]});
+ const code=bundled.outputFiles[0].text,module={exports:{}};
+ fs.writeFileSync(path.join(out,'actual-monitor-data.cjs'),code,{flag:'wx'});
+ fs.writeFileSync(path.join(out,'metafile.json'),JSON.stringify(bundled.metafile,null,2),{flag:'wx'});
+ vm.runInNewContext(code,{module,exports:module.exports,console,structuredClone,AbortController,Date:Clock,performance:{now:()=>now},setTimeout:()=>1,clearTimeout(){},window:{setTimeout:()=>1,clearTimeout(){}}});
+ const noIO=()=>{throw Error('Native publication decode must not invoke IO or timers')};
+ nativeHub=module.exports.createMonitorDataHub({now:()=>now,invoke:noIO,readTextFile:noIO,setTimer:noIO,clearTimer:noIO});
+ decoderScope={actualMonitorData:true,rawEnvelopeSchema:1,ioBoundaryMocks:Object.keys(mocks),compiledSha256:crypto.createHash('sha256').update(code).digest('hex'),metafile:bundled.metafile};
+}
+function admitNativePacket(view){
+ if(!nativeHub||view===null)return view;
+ ++decodedPackets;
+ const decoded=nativeHub.admitDisplayPublication({schema:1,available:true,session:1,relayEpoch:0,generation:1,seq:++nativeSeq,collectedAt:view.collectedAt,heartbeatAt:view.heartbeatAt,hwinfoOkAt:view.hwinfoOkAt,topActive:view.topActive,fpsActive:view.fpsActive,hwDown:view.hwDown,top:view.top?JSON.stringify(view.top):null,fps:view.fps?JSON.stringify(view.fps):null},false);
+ if(decoded===undefined)decoderScope.rejectedPackets=(decoderScope.rejectedPackets??0)+1;
+ return decoded;
+}
+const controlPackets=new Set();let controlNonce=null,controlNonceCounter=0;
+const feedPower={phase:'ready',hardwareWritesAllowed:true,generation:1,suspendSerial:1,observedNotificationSequence:1};
+const controlChannel=controlFeedModule.createMonitorControlFeed({
+ current:()=>feedPower,watchPower:listener=>{listener(feedPower);return()=>{}},watchPacket:listener=>{controlPackets.add(listener);return()=>controlPackets.delete(listener)},
+ invoke:async(command,args)=>{if(command==='monitor.controlFeed.set'){if(args.enabled)controlNonce=args.nonce;else if(args.nonce===controlNonce)controlNonce=null;}return true},
+ decode:admitNativePacket,now:()=>now,monotonicNow:()=>now,nonce:()=>String(++controlNonceCounter),
+});
+const monitorControlListeners=new Set();let monitorReads=0;
+const monitorSample=()=>monitorRead?monitorRead():({topActive:true,fpsActive:true,collectedAt:now,heartbeatAt:now,hwinfoOkAt:now,hwDown:false,top:{tdpW:packagePower,cpuPowerValid:powerValid,hwDown:monitorDown,displayedFramerate:{source:'hwinfo-displayed',fps,fps1:low,pid:packetPid,processCreated:fixtureBirth,game:'fixture.exe',observedAt:frameAt??now,validUntil:(frameAt??now)+5000,pollPeriodMs:1000},cpuUsageValid:cpuValid,cpuUsageTs:now,ts:hardwareAt??now,cpuUsage:cpuBusy,freqMhz:5000,cpuClockValid:true,gpuSelectionPresent:gpu!==null,gpuName:'Selected iGPU',gpuUsagePct:gpu},
+ fps:{ts:frameAt??now,fps,fps1:low,gpu:95,game:'fixture.exe',pid:packetPid,processCreated:fixtureBirth,fpsSource:'hwinfo-presented',fpsObservedAt:frameAt??now,fpsValidUntil:now+5000,fpsPollPeriodMs:1000,fps1Source:'hwinfo-presented-1percent-low',fps1ObservedAt:frameAt??now,fps1ValidUntil:now+5000,fps1PollPeriodMs:1000,hardwareObservedAt:hardwareAt??now,hardwareValidUntil:now+5000,hardwarePollPeriodMs:1000}});
+async function publishMonitor(ms=1000,drain=true){now+=ms;const view=structuredClone(monitorSample());if(view?.top)view.top.ts=now;for(const listener of [...controlPackets])listener({nonce:controlNonce,observedAt:view?.fps?.hardwareObservedAt??view?.top?.ts,snapshot:structuredClone(view)});if(drain)await runtime.__test.drain();}
 const runtime=evaluate(runtimeSource,{
  './gamePolicyTarget':{getPolicyGame:()=>gameSource.read()},'./performanceControls':controls,'./monitorFpsHardware':fpsHardware,'./monitorFrameTime':frameTime,'./monitorSnapshotSignals':snapshotSignals,'./monitorControlFramerate':evaluate('src/bridge/monitorControlFramerate.ts'),
  './api':{fs:{writeTextFile:async(file)=>{fileWrites.push(file)},remove:async(file)=>{fileRemoves.push(file)}}},'./ipc':{invoke:async()=>true},'./yeman':yeman,
  './settingsRepository':repository,
  './monitorData':{acquireMonitorDemand:()=>()=>{},monitorDemandConfirmed:()=>({fps:true}),monitorSnapshotEpoch:()=>1,setMonitorDataPowerControlDir(){},
- readMonitorSnapshot:async()=>monitorRead?monitorRead():({collectedAt:now,heartbeatAt:now,hwinfoOkAt:now,hwDown:false,top:{tdpW:packagePower,cpuPowerValid:powerValid,hwDown:monitorDown,displayedFramerate:{source:'hwinfo-displayed',fps,fps1:low,pid:packetPid,processCreated:'birth',game:'fixture.exe',observedAt:frameAt??now,validUntil:(frameAt??now)+5000,pollPeriodMs:1000},cpuUsageValid:cpuValid,cpuUsageTs:now,ts:hardwareAt??now,cpuUsage:cpuBusy,freqMhz:5000,cpuClockValid:true,gpuSelectionPresent:gpu!==null,gpuName:'Selected iGPU',gpuUsagePct:gpu},
- fps:{ts:frameAt??now,fps,fps1:low,gpu:95,game:'fixture.exe',pid:packetPid,processCreated:'birth',fpsSource:'hwinfo-presented',fpsObservedAt:frameAt??now,fpsValidUntil:now+5000,fpsPollPeriodMs:1000,fps1Source:'hwinfo-presented-1percent-low',fps1ObservedAt:frameAt??now,fps1ValidUntil:now+5000,fps1PollPeriodMs:1000,hardwareObservedAt:now,hardwareValidUntil:now+5000,hardwarePollPeriodMs:1000}})},
-},'export const __test={tick,applyTdpLimit,corruptBank:value=>{if(continuousOwner)continuousOwner.bank.tdp=value},settled:async()=>{await peripheralInit},bank:()=>continuousOwner?.bank,state:()=>continuousOwner?.state,vendor:()=>tdpVendor,force:state=>{if(continuousOwner){Object.assign(continuousOwner.state,state);if(state.watts!==undefined)tdpLimit=state.watts}}};');
+ readMonitorSnapshot:async()=>{monitorReads++;return monitorSample()},subscribeMonitorControlSnapshot:listener=>{monitorControlListeners.add(listener);const stop=controlChannel.subscribe(listener);return()=>{monitorControlListeners.delete(listener);stop()}}},
+},'export const __test={tick,drain:async()=>{if(tickWork)await tickWork},applyTdpLimit,corruptBank:value=>{if(continuousOwner)continuousOwner.bank.tdp=value},settled:async()=>{await peripheralInit},bank:()=>continuousOwner?.bank,state:()=>continuousOwner?.state,vendor:()=>tdpVendor,force:state=>{if(continuousOwner){Object.assign(continuousOwner.state,state);if(state.watts!==undefined)tdpLimit=state.watts}}};');
 const cases=[],notRun=[];let failed=false;
 const filterIndex=process.argv.indexOf('--filter'),filter=filterIndex<0?null:process.argv[filterIndex+1];assert(filterIndex<0||filter,'--filter requires a case-name substring');
 async function check(name,run){if(failed||filter&&!name.includes(filter)){notRun.push(name);return;}try{await run();cases.push({name,pass:true})}catch(error){failed=true;cases.push({name,pass:false,error:error.stack})}}
 const step=async()=>{now+=1000;await runtime.__test.tick()};
-function resetState(saved=120){fileWrites=[];fileRemoves=[];parameterWrites=[];tdpWrites=[];side='ac';packagePower=0;powerValid=true;hardwareAt=null;monitorDown=false;ownerValid=true;game={pid:101,processCreated:'birth',name:'fixture.exe'};fps=60;low=60;cpuBusy=20;cpuValid=true;gpu=null;frameAt=null;packetPid=101;cpuFailure=false;tdpFailure=false;holdTdp=false;releaseTdp=null;rejectTdp=null;acceptedCeiling=35;savedTdp=saved;acceptedDelta=0;holdTdpDispatch=false;releaseTdpDispatch=null;now+=20000;}
+function resetState(saved=120){fileWrites=[];fileRemoves=[];parameterWrites=[];tdpWrites=[];side='ac';packagePower=0;powerValid=true;hardwareAt=null;monitorDown=false;ownerValid=true;game={pid:101,processCreated:fixtureBirth,name:'fixture.exe'};fps=60;low=60;cpuBusy=20;cpuValid=true;gpu=null;frameAt=null;packetPid=101;cpuFailure=false;tdpFailure=false;holdTdp=false;releaseTdp=null;rejectTdp=null;acceptedCeiling=35;savedTdp=saved;acceptedDelta=0;holdTdpDispatch=false;releaseTdpDispatch=null;now+=20000;}
 async function start(bias=50,watts=35,saving='aggressive',initial=true,saved=120,onTdpAccepted,noGame=false){
  await runtime.disableFloat();resetState(saved);
  if(noGame)game=null;
@@ -64,6 +112,54 @@ async function start(bias=50,watts=35,saving='aggressive',initial=true,saved=120
 // Importing this module only supplies this fixture; direct execution runs tests.
 export const floatFixture={runtime,step,advance:ms=>{assert(Number.isFinite(ms)&&ms>=0);now+=ms;},reset:async()=>{await runtime.disableFloat();resetState();monitorRead=null;},bind:ports=>{Object.assign(yeman,ports.yeman??{});Object.assign(repository,ports.repository??{});if(ports.game)gameSource.read=ports.game;if(ports.monitor)monitorRead=ports.monitor;},writes:()=>({tdp:structuredClone(tdpWrites),cpu:structuredClone(parameterWrites)}),now:()=>now};
 if(process.argv[1]&&path.resolve(fileURLToPath(import.meta.url))===path.resolve(process.argv[1])){
+await check('后台原生推送: 隐藏timer不执行仍把持续44W纠正到界面30W且不另读取',async()=>{
+ await start(50,30,'medium');fps=40;packagePower=44;monitorReads=0;
+ for(let n=0;n<10;n++){hardwareAt=n%3===0?now+1000:hardwareAt;await publishMonitor();}
+ assert.deepEqual(tdpWrites.map(w=>w.requested),[30]);assert.equal(monitorReads,0);assert.equal(parameterWrites.length,0);
+ assert.equal(monitorControlListeners.size,1);
+});
+await check('后台原生推送: 正常功耗重复包和传感器断档不能伪造持续超限',async()=>{
+ await start(50,30,'medium');fps=40;monitorReads=0;packagePower=30;
+ for(let n=0;n<180;n++)await publishMonitor();assert.equal(tdpWrites.length,0);
+ packagePower=44;hardwareAt=now+1000;await publishMonitor();for(let n=0;n<8;n++)await publishMonitor();assert.equal(tdpWrites.length,0);
+ hardwareAt=null;await publishMonitor(60000);assert.equal(tdpWrites.length,0,'sparse endpoints are not continuous proof');
+ packagePower=30;await publishMonitor();assert.equal(monitorReads,0);
+});
+await check('后台原生推送: 手动改15和关闭撤销旧订阅，GPU缺失不妨碍保底',async()=>{
+ await start(50,30,'medium');fps=40;packagePower=44;
+ for(let n=0;n<3;n++)await publishMonitor();
+ const edit=await runtime.pauseContinuousFloatForTdpEdit(15);assert(edit);edit.accept(15,15);edit.release();
+ for(let n=0;n<8;n++)await publishMonitor();assert.deepEqual(tdpWrites.map(w=>w.requested),[15]);
+ await runtime.disableFloat();assert.equal(monitorControlListeners.size,0);
+ for(let n=0;n<40;n++)await publishMonitor();assert.deepEqual(tdpWrites.map(w=>w.requested),[15]);
+});
+await check('后台原生推送: 健康推送抑制定时读取，推送中止后兼容timer才回退',async()=>{
+ await start(50,30,'medium');fps=40;packagePower=30;monitorReads=0;await publishMonitor();
+ assert.equal(typeof intervalCallback,'function');intervalCallback();await runtime.__test.drain();assert.equal(monitorReads,0);
+ now+=2000;intervalCallback();await runtime.__test.drain();assert.equal(monitorReads,1);assert.equal(tdpWrites.length,0);
+ now-=30000;intervalCallback();await runtime.__test.drain();assert.equal(monitorReads,2,'wall-clock rollback must not park the fallback');
+});
+await check('后台原生推送: 写入悬挂时只合并最新样本，关闭丢弃排队样本不衍生旧写',async()=>{
+ await start(50,30,'medium');fps=40;packagePower=44;monitorReads=0;holdTdp=true;
+ for(let n=0;n<6;n++)await publishMonitor();await publishMonitor(1000,false);
+ for(let n=0;n<100&&!releaseTdp;n++)await Promise.resolve();assert.equal(typeof releaseTdp,'function');
+ for(let n=0;n<100;n++)await publishMonitor(1000,false);assert.equal(tdpWrites.length,1);
+ const stopped=runtime.disableFloat();assert.equal(monitorControlListeners.size,0);holdTdp=false;releaseTdp();await stopped;
+ assert.equal(tdpWrites.length,1);assert.equal(parameterWrites.length,0);assert.equal(monitorReads,0);assert.equal(runtime.getFloatInfo().enabled,false);
+});
+await check('后台原生推送: 电源变化在端口实际派发前撤旧，排队新包不能复活旧owner',async()=>{
+ await start(50,30,'medium');fps=40;packagePower=44;holdTdpDispatch=true;
+ for(let n=0;n<6;n++)await publishMonitor();await publishMonitor(1000,false);
+ for(let n=0;n<100&&!releaseTdpDispatch;n++)await Promise.resolve();assert.equal(typeof releaseTdpDispatch,'function');
+ await publishMonitor(1000,false);runtime.invalidateFloatPowerSource('dc');releaseTdpDispatch();await runtime.__test.drain();
+ assert.equal(tdpWrites.length,0);assert.equal(parameterWrites.length,0);await runtime.disableFloat();assert.equal(monitorControlListeners.size,0);
+});
+await check('后台原生推送: 缺CPU帧率和GPU只维护当前界面TDP，不产生零瓦或CPU写入',async()=>{
+ await start(50,30,'medium');cpuValid=false;fps=0;low=0;gpu=null;packagePower=NaN;powerValid=false;
+ for(let n=0;n<8;n++)await publishMonitor();assert.deepEqual(tdpWrites.map(w=>w.requested),[30]);assert.equal(parameterWrites.length,0);
+ const edit=await runtime.pauseContinuousFloatForTdpEdit(15);assert(edit);edit.accept(15,15);edit.release();tdpWrites=[];
+ for(let n=0;n<130;n++)await publishMonitor();assert(tdpWrites.length>0);assert(tdpWrites.every(w=>w.requested===15));assert.equal(parameterWrites.length,0);
+});
 await check('无效数据慢校对: 持续缺CPU六秒恢复界面35而非旧试降30，六十秒只查缓存一百二十秒重申',async()=>{
  await start(0,35);await step();await step();assert.equal(runtime.__test.state().watts,30);
  tdpWrites=[];parameterWrites=[];cpuValid=false;sideProbes=0;
@@ -474,6 +570,7 @@ await check('finite CPU selection bounds stale high/unlimited state and rollback
 });
 await runtime.disableFloat();
 const record={pass:cases.length>0&&cases.every(c=>c.pass),count:cases.length,cases,markerCost,selection:filter??'all',notRun,scope:'Actual controller and resident tick; virtual clock and memory-only hardware; no现场 changes'};
+record.decoderScope=decoderScope?{...decoderScope,decodedPackets}:null;
 record.sources=Object.fromEntries(evaluatedInputs);record.fixtureSha256=crypto.createHash('sha256').update(fs.readFileSync(fileURLToPath(import.meta.url))).digest('hex');record.nodeSha256=crypto.createHash('sha256').update(fs.readFileSync(process.execPath)).digest('hex');
 console.log(JSON.stringify(record,null,2));if(!record.pass)process.exitCode=1;
 }

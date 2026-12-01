@@ -33,7 +33,9 @@ import { decodeDisplayedFramerate } from './monitorControlFramerate';
 // 兼容矩阵：新前端 + 旧 native（无 monitor.snapshot ⇒ unknown）→ 本会话回退四文件通路；
 // 新 native + 旧前端 → native 默认继续写四文件（takeover 以 native 会话绑定，重载/恢复复位）；
 // 无 session 字段的过渡版快照 native ⇒ 仅按代际/序号单调校验（保守：回退即拒收，标注为兼容防护）。
-import { invoke } from './ipc';
+import { invoke, on } from './ipc';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle } from './powerLifecycleState';
+import { createMonitorControlFeed } from './monitorControlFeed';
 // Software configuration is exposed by the same YMCC monitor facade, with no sensor reader.
 export { subscribeMonitorTdpState } from './monitorAppliedTdp';
 export type { TdpRuntimeSnapshot } from './tdpRuntimeState';
@@ -300,7 +302,7 @@ function isUnknownCommand(err: unknown): boolean {
 }
 
 export interface MonitorDataHub {
-  admitDisplayPublication: (raw:unknown) => MonitorSnapshotView | null | undefined;
+  admitDisplayPublication: (raw:unknown, recordTakeover?: boolean) => MonitorSnapshotView | null | undefined;
   read: () => Promise<MonitorSnapshotView | null>;
   retireReads: () => void;
   acquire: (owner: string, need: MonitorDemandNeed) => () => void;
@@ -1068,8 +1070,8 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
     };
   }
 
-  function admitDisplayPublication(raw:unknown):MonitorSnapshotView|null|undefined {
-    displayTakeoverProof = null;
+  function admitDisplayPublication(raw:unknown, recordTakeover = true):MonitorSnapshotView|null|undefined {
+    if (recordTakeover) displayTakeoverProof = null;
     if(!raw||typeof raw!=='object'||Number((raw as Record<string,unknown>).schema)!==SNAPSHOT_SCHEMA)return undefined;
     const value=raw as Record<string,unknown>;
     // Authenticated native cache events reuse the exact lifecycle/payload
@@ -1079,7 +1081,7 @@ function createMonitorDataHubOwner(deps: MonitorHubDeps,
     if (!view) return undefined;
     // Display compatibility may omit identity fields; it cannot borrow cached
     // identity to grant control. This exact packet must carry native numbers.
-    if (bindDisplayTakeover && typeof value.session === 'number' &&
+    if (recordTakeover && bindDisplayTakeover && typeof value.session === 'number' &&
         Number.isSafeInteger(value.session) && value.session > 0 &&
         typeof value.relayEpoch === 'number' && Number.isSafeInteger(value.relayEpoch) && value.relayEpoch >= 0 &&
         typeof value.generation === 'number' && typeof value.seq === 'number') displayTakeoverProof = {
@@ -1192,6 +1194,17 @@ export function subscribeMonitorHudSnapshot(listener: (snapshot: MonitorSnapshot
 export function subscribeMonitorSnapshot(listener: (snapshot: MonitorSnapshotView | null) => void): () => void {
   return displayFeed.subscribe(listener);
 }
+const controlFeed = createMonitorControlFeed({
+  current: getSharedPowerLifecycle,
+  watchPower: (listener, onReadyRecheck) => onSharedPowerLifecycle(listener, { observeSuspendSerial: true, observeNotificationSequence: true, onReadyRecheck }),
+  watchPacket: listener => on('monitor.controlFeed.sample', listener),
+  invoke: (command, args) => invoke(command, args, { timeoutMs: 2000 }),
+  decode: raw => productionHub.admitDisplayPublication(raw, false),
+  now: () => Date.now(),
+  monotonicNow: () => performance.now(),
+  nonce: () => crypto.randomUUID(),
+});
+export const subscribeMonitorControlSnapshot = controlFeed.subscribe;
 let publicationVersion=0;
 function publishDisplaySnapshot(view: MonitorSnapshotView | null, version: number): void {
   if (!view) { lastDisplayKeyView = lastDisplayFreshView = null; lastDisplayKey = ''; lastDisplayFreshAt = Number.NaN; }
@@ -1224,6 +1237,7 @@ export function acceptPublishedMonitorSnapshot(raw:unknown):void {
 }
 export const readMonitorSnapshot = async (powerSignal?: AbortSignal): Promise<MonitorSnapshotView | null> => {
   if (powerSignal?.aborted) return null;
+  const controlReadback = controlFeed.beginReadback();
   const retire = () => { ++publicationVersion; productionHub.retireReads(); };
   const version=publicationVersion;
   powerSignal?.addEventListener('abort', retire, { once: true });
@@ -1245,6 +1259,7 @@ export const readMonitorSnapshot = async (powerSignal?: AbortSignal): Promise<Mo
   if (snapshot && receipt && productionDisplayFloor && receipt.floorRevision !== productionDisplayFloor.revision()) {
     if (receipt.finish(snapshot, receipt, false) === null) return null;
   } else if (snapshot && !receipt) productionDisplayFloor?.refresh(snapshot);
+  if (!powerSignal?.aborted) controlReadback?.(snapshot);
   return snapshot; // Policy/control clients are not throttled by display publication.
 };
 export const acquireMonitorDemand = (owner: string, need: MonitorDemandNeed): (() => void) =>

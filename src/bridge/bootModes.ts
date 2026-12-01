@@ -25,6 +25,8 @@ import { normalizeInputStartupPreferences } from './inputStartupPolicy';
 import { gyroMotionParamsForPreset, isGyroPresetKey } from './gyroPresetModel';
 import { readBootDisplay, applyBootBrightness, readBootSteamStartup } from './bootModePlatform';
 import { invoke, on } from './ipc';
+import { onInputShortcutRuntime } from './inputShortcutRuntimeState';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
 import {fxSound} from './fxSound';
 import { equalSettingsDocuments } from './settingsBaseline';
 import { computeInputConfigHash } from './inputConfigHash';
@@ -902,16 +904,23 @@ async function applyRuntimeModule(id: BootModeModule, value: any, before: any, r
             const brightness = await ownedBootAction(actionOwner,()=>applyBootBrightness(value.brightness,bootPreferenceWrite(actionOwner)));
             if (brightness?.applied !== true) receipt.pending.push('屏幕亮度：' + (brightness?.reason || '原电源计划生效尚未确认'));
         }
-        if (value.resolution !== before.resolution || value.hz !== before.hz) {
+        const resolution = value.resolution === 'native' ? null : value.resolution;
+        const refresh = value.hz === 'native' ? null : value.hz;
+        if ((resolution != null && resolution !== before.resolution) || (refresh != null && Number(refresh) !== Number(before.hz))) {
             const available = await readOnce(() => display.getModes(), '可用显示模式'), active = available.modes.find(item => item.id === available.current);
-            const mode = available.modes.find(item => (value.resolution === 'native' ? active && item.width === active.width && item.height === active.height : item.width + 'x' + item.height === value.resolution) && (value.hz === 'native' ? active && item.refresh === active.refresh : item.refresh === Number(value.hz)));
-            if (!mode)
-                receipt.skipped.push('显示模式：本机不支持该分辨率或刷新率');
-            else {
-                const result = await ownedBootAction(actionOwner,()=>display.setMode(mode, bootPreferenceWrite(actionOwner)));
+            const mode = active && available.modes.find(item => item.orientation === active.orientation &&
+                item.width + 'x' + item.height === (resolution ?? active.width + 'x' + active.height) &&
+                item.refresh === (refresh == null ? active.refresh : Number(refresh)));
+            if (!active || !mode)
+                receipt.skipped.push('显示模式：当前屏幕方向下没有匹配档位');
+            else if (mode.id !== active.id) {
+                const result = await ownedBootAction(actionOwner,()=>display.setMode(mode, { ...bootPreferenceWrite(actionOwner), keepResolution: resolution == null }));
                 if (result.ok !== true || result.id !== mode.id || result.width !== mode.width || result.height !== mode.height || result.refresh !== mode.refresh || result.orientation !== mode.orientation)
                     receipt.pending.push('显示模式：实际回读与预设尚未确认一致');
             }
+        } else if (typeof value.brightness !== 'number' || value.brightness === before.brightness) {
+            recordModule(receipt, id, 'unchanged');
+            return;
         }
     }
     else if (id === 'charge') {
@@ -1209,7 +1218,10 @@ export function observeBootModeRuntimeReceipts(): () => void {
     let performanceQueued = false, performanceDirty = false;
     const generation = getSettingsGeneration();
     let proof: InputApplicationProof | undefined, proofKey = '', temporary: boolean | undefined,
-        shortcutVersion = 0, shortcutKey = '', queued = false, dirty = false;
+        shortcutKey = '', queued = false, dirty = false;
+    let inputPowerKey: string | undefined, temporaryPowerKey: string | undefined;
+    let lastInputScope: readonly number[] | null = null;
+    let pendingInput: { scope: [number, number, number]; proof: InputApplicationProof | undefined } | undefined;
     const current = () => active && generation === getSettingsGeneration();
     const retiredPerformanceReceipt = Symbol('retired performance startup receipt');
     const observePerformance = async (observed: NonNullable<typeof performanceProof>) => {
@@ -1279,7 +1291,8 @@ export function observeBootModeRuntimeReceipts(): () => void {
         } catch { return; }
         enqueuePerformance();
     }, () => { ++performanceVersion; performanceProof = undefined; performanceDirty = false; });
-    const eligible = () => current() && temporary === false;
+    const eligible = () => current() && !!inputPowerKey && temporaryPowerKey === inputPowerKey &&
+        sharedPowerOperationKey(getSharedPowerLifecycle()) === inputPowerKey && temporary === false;
     const acceptsInput = (settings: UnifiedSettings, observed: InputApplicationProof): BootStartupResult | undefined => {
         if (!eligible()) return;
         const result = normalizeBootStartupResult(settings.extensions?.bootModesStartupResult, settings.input.startupObservedBoot);
@@ -1352,30 +1365,54 @@ export function observeBootModeRuntimeReceipts(): () => void {
             finally { queued = false; }
         }).catch(error => { console.warn('输入开机回执保存未确认：', text(error)); });
     };
-    const acceptShortcut = (raw: unknown) => {
-        if (!current()) return;
-        ++shortcutVersion;
-        const value = object(raw);
-        if (typeof value.active !== 'boolean' || !(PERSONAS as readonly unknown[]).includes(value.persona) ||
-            typeof value.virtualEnabled !== 'boolean' || typeof value.gyroEnabled !== 'boolean') {
-            temporary = undefined; proof = undefined; proofKey = ''; shortcutKey = ''; return;
-        }
-        const key = JSON.stringify([value.active, value.persona, value.virtualEnabled, value.gyroEnabled]);
-        if (shortcutKey && shortcutKey !== key) { proof = undefined; proofKey = ''; }
-        shortcutKey = key; temporary = value.active;
-        enqueueInput();
-    };
-    const stopInput = on('gamepad.state', raw => {
-        if (!current()) return;
-        const next = inputApplicationFromGamepad(raw), key = next ? JSON.stringify(next) : '';
+    const setProof = (next: InputApplicationProof | undefined) => {
+        const key = next ? JSON.stringify(next) : '';
         if (key === proofKey) return;
         proof = next; proofKey = key;
         enqueueInput();
+    };
+    const stopPower = onSharedPowerLifecycle(power => {
+        const key = sharedPowerOperationKey(power);
+        if (!current() || key === inputPowerKey) return;
+        inputPowerKey = key;
+        proof = undefined; proofKey = '';
+        shortcutKey = '';
+        const scope = sharedPowerWriteScope(power);
+        if (scope) lastInputScope = scope;
+        if (scope && pendingInput) {
+            const observed = pendingInput;
+            if (scope.every((value, i) => value === observed.scope[i])) setProof(observed.proof);
+            if (scope.some((value, i) => value > observed.scope[i]) ||
+                scope.every((value, i) => value === observed.scope[i])) pendingInput = undefined;
+        }
+    }, { observeSuspendSerial: true, observeNotificationSequence: true });
+    const stopShortcut = onInputShortcutRuntime(value => {
+        if (!current()) return;
+        const key = value ? JSON.stringify(value) : '';
+        if (shortcutKey && key && shortcutKey !== key) setProof(undefined);
+        if (key) shortcutKey = key;
+        temporary = value?.active;
+        temporaryPowerKey = value ? sharedPowerOperationKey(getSharedPowerLifecycle()) : undefined;
+        enqueueInput();
     });
-    const stopShortcut = on('input.shortcutRuntime', acceptShortcut);
-    const initialVersion = shortcutVersion;
-    void optional(() => invoke('input.shortcutRuntime.get', {}), '临时手柄所有权').then(value => {
-        if (current() && shortcutVersion === initialVersion) acceptShortcut(value);
+    const stopInput = on('gamepad.state', raw => {
+        if (!current()) return;
+        const wire = object(raw).inputReceiptPowerScope;
+        if (!Array.isArray(wire) || wire.length !== 3 || wire.some((value, i) => !Number.isSafeInteger(value) || value < (i === 0 ? 1 : 0))) return;
+        const scope: [number, number, number] = [wire[0], wire[1], wire[2]];
+        const next = inputApplicationFromGamepad(raw);
+        if (next?.inputState === 'active' && next.powerGeneration !== String(scope[0])) return;
+        const power = getSharedPowerLifecycle();
+        const live = sharedPowerWriteScope(power);
+        if (live?.every((value, i) => value === scope[i]) && sharedPowerOperationKey(power) === inputPowerKey) {
+            setProof(next); return;
+        }
+        // The controller snapshot can precede the matching public Ready publication.
+        const known = [power?.generation ?? 0, power?.suspendSerial ?? 0, power?.observedNotificationSequence ?? 0];
+        if (scope.some((value, i) => value < known[i]) || lastInputScope?.every((value, i) => value === scope[i])) return;
+        if (pendingInput && !scope.every((value, i) => value >= pendingInput!.scope[i])) return;
+        pendingInput = {scope, proof: next};
+        requestSharedPowerLifecycleScopedReadback(scope);
     });
     const startupChanged = () => { enqueueInput(); enqueuePerformance(); };
     if (typeof window !== 'undefined') window.addEventListener('boot-mode:changed', startupChanged);
@@ -1419,7 +1456,7 @@ export function observeBootModeRuntimeReceipts(): () => void {
         }).catch(error => { if (error !== retiredMonitorReceipt) console.warn('监控开机回执保存未确认：', text(error)); });
     });
     return () => {
-        active = false; ++performanceVersion; performanceProof = undefined; performanceDirty = false; proof = undefined; dirty = false; stop(); stopInput(); stopShortcut(); stopPerformance();
+        active = false; ++performanceVersion; performanceProof = undefined; performanceDirty = false; proof = undefined; pendingInput = undefined; dirty = false; stop(); stopInput(); stopShortcut(); stopPower(); stopPerformance();
         if (typeof window !== 'undefined') window.removeEventListener('boot-mode:changed', startupChanged);
     };
 }
@@ -1549,8 +1586,6 @@ async function applyBootModeInQueue(id: BootModeId, document: BootModeDocument, 
     const generation = getSettingsGeneration(), beforeSettings = await readOnce(loadSettings, '开机模式设置'), before = await captureBootModeSnapshot(undefined, owner?.timing ? stage => owner.timing!.mark('apply-capture:' + stage) : undefined), next = resolveBootMode(document, id), receipt: BootModeReceipt = { mode: id, applied: [], skipped: [], pending: [...startupPending],
         modules: Object.fromEntries(BOOT_MODE_MODULES.map(module => [module, same(before[module], next[module]) ? { state: 'unchanged' as const } : { state: 'waiting' as const, detail: '尚未处理本次启动配置' }])) };
     if (owner) { startupOwners.set(receipt, owner); startupReceipt = receipt; }
-    if (next.display.resolution === 'native')
-        next.display.resolution = document.global.display.resolution ?? before.display.resolution;
     if (next.display.hz === 'native')
         next.display.hz = document.global.display.hz ?? before.display.hz;
     const current = readStoredBootMode(beforeSettings, document.global);

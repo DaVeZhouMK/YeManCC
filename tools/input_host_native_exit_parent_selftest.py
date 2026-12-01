@@ -255,6 +255,8 @@ def main():
             oldQueue='static bool inputHostQueueLifecycleWork(const char*){++ports.queued;return true;}'
             need(env.count(oldQueue)==1,'Existing lifecycle queue port')
             env=env.replace(oldQueue,'static bool inputHostQueueLifecycleWork(const char*);')
+            # Shell notification cleanup is outside this private controller fixture.
+            env+='\nstatic void clearTemporaryNotification(HWND) noexcept {}\n'
         (envDir/'environment.hpp').write_bytes(env.encode())
         leafText=inputs[ROOT/'tools/input_pipe_retirement_memory_selftest.cpp'].decode('utf-8-sig')
         marker='using json=nlohmann::json;'

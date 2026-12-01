@@ -12,6 +12,7 @@
 #include <wincrypt.h>
 #include "json.hpp"
 #include "update_download_resume.h"
+#include "update_download_routes.h"
 #include "update_config_state.h"
 #include "update_download_control.h"
 #include "update_cache_maintenance.h"
@@ -68,16 +69,18 @@ struct Scenario {
     bool stallHeaders = false, stallBody = false, failCallbackRegistration = false, failCallbackContext = false;
     size_t stallBodyAfter=SIZE_MAX;
     size_t chunkLimit=SIZE_MAX;
-    ULONGLONG readTickMs=0;
+    ULONGLONG readTickMs=0, advanceAtStallMs=0;
+    std::function<void()> onHeaders;
 };
 static std::vector<Scenario> scenarios;
 static size_t requestCount = 0, cursor = 0;
 static Scenario current;
 static std::vector<std::wstring> requestHeaders;
+static std::vector<std::wstring> requestHosts;
 static std::atomic<bool> g_poolCancel{false};
 static std::mutex g_updateOperationMtx;
 static ymcc::update_download::Control g_updateDownloadControl;
-static std::atomic<bool> g_updateBackgroundAllowed{true},g_updateGameDetected{false};
+static std::atomic<bool> g_updateGameDetected{false};
 static std::atomic<ULONGLONG> fixtureTick{1000};
 static std::atomic<ULONGLONG> g_updateGameObservationTick{1000};
 static fspath::path fixtureRoot, dataRoot;
@@ -98,7 +101,10 @@ static HINTERNET fakeWinHttpOpen(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD) {
     current = scenarios[requestCount++]; cursor = 0; requestHeaders.emplace_back();
     return reinterpret_cast<HINTERNET>(1);
 }
-static HINTERNET fakeWinHttpConnect(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD) { return reinterpret_cast<HINTERNET>(2); }
+static HINTERNET fakeWinHttpConnect(HINTERNET, LPCWSTR host, INTERNET_PORT, DWORD) {
+    requestHosts.emplace_back(host);
+    return reinterpret_cast<HINTERNET>(2);
+}
 static HINTERNET fakeWinHttpOpenRequest(HINTERNET, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR*, DWORD) { return reinterpret_cast<HINTERNET>(3); }
 static BOOL fakeWinHttpSetOption(HINTERNET,DWORD option,LPVOID value,DWORD) {
     if(option==WINHTTP_OPTION_CONTEXT_VALUE&&current.failCallbackContext){SetLastError(ERROR_ACCESS_DENIED);return FALSE;}
@@ -110,7 +116,9 @@ static BOOL fakeWinHttpSendRequest(HINTERNET handle,LPCWSTR,DWORD,LPVOID,DWORD,D
     if(fixtureCallback&&context)fixtureCallback(handle,context,WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE,nullptr,0);return TRUE;
 }
 static BOOL fakeWinHttpReceiveResponse(HINTERNET handle,LPVOID) {
+    if (current.onHeaders) current.onHeaders();
     if(current.stallHeaders){
+        fixtureTick+=current.advanceAtStallMs;
         if(fixtureHeadersEvent)SetEvent(fixtureHeadersEvent);
         if(fixtureSyncManifestRelease&&!fixtureCallbackContext&&WaitForSingleObject(fixtureSyncManifestRelease,3000)!=WAIT_OBJECT_0){SetLastError(ERROR_WINHTTP_TIMEOUT);return FALSE;}
         return TRUE;
@@ -142,7 +150,11 @@ static BOOL fakeWinHttpQueryDataAvailable(HINTERNET, LPDWORD available) {
     return TRUE;
 }
 static BOOL fakeWinHttpReadData(HINTERNET, LPVOID output, DWORD wanted, LPDWORD read) {
-    if(current.stallBody||cursor>=current.stallBodyAfter){if(fixtureHeadersEvent)SetEvent(fixtureHeadersEvent);return TRUE;}
+    if(current.stallBody||cursor>=current.stallBodyAfter){
+        fixtureTick+=current.advanceAtStallMs;
+        if(fixtureHeadersEvent)SetEvent(fixtureHeadersEvent);
+        return TRUE;
+    }
     if(cursor>=current.failAfter){if(current.cancelAtFailure)g_poolCancel=true;SetLastError(ERROR_WINHTTP_CONNECTION_ERROR);return FALSE;}
     const DWORD bytes=static_cast<DWORD>((std::min)({static_cast<size_t>(wanted),current.body.size()-cursor,current.failAfter-cursor,current.chunkLimit}));
     fixtureTick+=current.readTickMs;
@@ -221,7 +233,11 @@ static bool isSteamHostName(const wchar_t*) { return false; }
 #else
 static bool crackHttpUrl(const std::string& url, URL_COMPONENTS& uc, wchar_t* host, wchar_t*, wchar_t*, std::wstring& objectPath) {
     if (url.rfind("https://", 0) != 0) return false;
-    uc.nScheme = INTERNET_SCHEME_HTTPS; uc.nPort = 443; std::wcscpy(host, L"fixture.invalid"); objectPath = L"/YeManCC.zip"; return true;
+    const auto slash=url.find('/',8);
+    if(slash==std::string::npos||slash-8>=256)return false;
+    const auto authority=U2W(url.substr(8,slash-8));
+    uc.nScheme = INTERNET_SCHEME_HTTPS; uc.nPort = 443; std::wcscpy(host, authority.c_str());
+    objectPath=U2W(url.substr(slash));return true;
 }
 #endif
 //__PRODUCTION_ACTIVITY_ADMISSION__
@@ -273,6 +289,8 @@ static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,ui
 [[maybe_unused]] static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& value){return fixturePowerRevocations.observe(readSharedSystemPower,value);}
 static json fixtureTarget(const json& args){return {{"version",args.at("version")},{"sha256",args.at("sha256")},
     {"power",{{"generation",fixturePower.generation},{"suspendSerial",fixturePower.suspendSerial},{"observedNotificationSequence",fixturePower.observedNotificationSequence}}}};}
+static json fixtureIdleActivity(){return {{"known",true},{"idle",true},
+    {"power",json::array({fixturePower.generation,fixturePower.suspendSerial,fixturePower.observedNotificationSequence})}};}
 static bool ioShortWrite=false,ioFailFlush=false,ioFailPublish=false,ioCorruptAfterPublish=false,ioSuspendAtFlush=false;
 static BOOL fixtureAtomicWrite(HANDLE file,LPCVOID data,DWORD count,LPDWORD written,LPOVERLAPPED over){return ::WriteFile(file,data,ioShortWrite&&count>1?count/2:count,written,over);}
 static BOOL fixtureAtomicFlush(HANDLE file){if(ioFailFlush){SetLastError(ERROR_WRITE_FAULT);return FALSE;}const auto result=::FlushFileBuffers(file);if(ioSuspendAtFlush){ioSuspendAtFlush=false;++fixturePower.suspendSerial;++fixturePower.publicationRevision;}return result;}
@@ -296,7 +314,8 @@ static bool fixtureDownloadAtomicFlags(const std::wstring& path,const std::strin
 }
 static bool sgWriteFileAtomic(const std::wstring& path, const std::string& text) {return fixtureDownloadAtomicFlags(path,text,true);}
 static std::string sgReadFile(const std::wstring& path) { return readText(path); }
-static void updateProgressPost(const json& record) { progressEvents.push_back(record); }
+static std::mutex fixtureProgressMutex;
+static void updateProgressPost(const json& record) { const std::lock_guard lock(fixtureProgressMutex);progressEvents.push_back(record); }
 namespace ymcc::dedicatedmemory { static std::string bootIdentity() { return "fixture-boot-A"; } }
 static json updateProgressRead() { return progressEvents.empty() ? json::object() : progressEvents.back(); }
 static std::mutex g_updateProgressMtx;
@@ -335,12 +354,17 @@ static json fixtureDownloadUpdateReceived(const json& a) {
 #undef sgWriteFileAtomicFlags
 }
 static json fixtureDownloadUpdate(const json& args){return fixtureDownloadUpdateReceived(stampDownload(args));}
+[[maybe_unused]] static void fixtureInstallAdmission(const json& a){
+//__PRODUCTION_INSTALL_ADMISSION__
+    // Deliberately stop before any install, module, process or live-journal IO.
+}
 static void reset(const std::string& name, std::vector<Scenario> responses) {
+    g_officialUpdateOffer.store(nullptr);
     resetFixturePower();ioSuspendAtFlush=false;
     dataRoot = fixtureRoot / name; fspath::create_directories(dataRoot / "update");
     POWER_CONTROL_DIR=(dataRoot/"PowerControl").wstring();fixtureRecoveryJournal=json::object();
-    scenarios = std::move(responses); requestCount = cursor = 0; requestHeaders.clear(); progressEvents.clear(); fixtureClosedHandles=0;
-    g_poolCancel = false; g_updateBackgroundAllowed=true;g_updateGameDetected=false;
+    scenarios = std::move(responses); requestCount = cursor = 0; requestHeaders.clear(); requestHosts.clear(); progressEvents.clear(); fixtureClosedHandles=0;
+    g_poolCancel = false;setUpdateBackgroundIdle(&fixturePower);g_updateGameDetected=false;
 #ifdef YMCC_MANIFEST_LOOPBACK
     g_updateGameObservationTick=GetTickCount64();
 #else
@@ -431,7 +455,7 @@ static int updaterConfigStorm(const std::string& selected = {}) {
     test("progress persistence failure stays live but reports unknown durable state",[&]{reset("storm-progress-write-failure",{});g_updateProgress=json::object();writeText(updateProgressPath(),"{broken");failMetadataWrite=metadataWrites+1;fixtureActualProgressPost({{"phase","downloading"},{"percent",10}});failMetadataWrite=0;const auto value=fixtureActualProgressRead();check(value.at("percent")==10&&value.contains("snapshotPersistenceError")&&readText(updateProgressPath())=="{broken","failed diagnostic save hid live state or pretended persistence");fixtureActualProgressPost({{"phase","downloading"},{"percent",11}});check(!fixtureActualProgressRead().contains("snapshotPersistenceError")&&json::parse(readText(updateProgressPath())).at("percent")==11,"released progress persistence fault cannot retry");});
     const std::string payload="UPDATER CONFIG INERT PAYLOAD";writeText(fixtureRoot/"config-expected.bin",payload);const auto hash=sha256File((fixtureRoot/"config-expected.bin").wstring());
     const auto target=std::to_string(APP_VER_MAJOR)+"."+std::to_string(APP_VER_MINOR)+"."+std::to_string(APP_VER_PATCH+1);
-    const json args={{"url","https://fixture.invalid/YeManCC.zip"},{"version",target},{"sha256",hash},{"operationId","config-op"}};
+    const json args={{"url",ymcc::update_download::packageUrl(target)},{"version",target},{"sha256",hash},{"operationId","config-op"}};
     const json meta={{"url",args["url"]},{"version",target},{"sha256",hash},{"etag","\"A\""},{"totalBytes",payload.size()}};
     for(const auto& kind:std::vector<std::string>{"future","locked","directory"})test("resume "+kind+" uses bounded new-data-first recovery",[&]{
         reset("storm-resume-"+kind,{full(payload)});const auto part=dataRoot/"update/package.zip.part",side=dataRoot/"update/package.zip.part.json";
@@ -467,7 +491,7 @@ static int updaterWeakNetwork(){
  const std::string payload="WEAK NETWORK EXACT PRODUCTION PAYLOAD";
  writeText(fixtureRoot/"weak-expected.bin",payload);const auto hash=sha256File((fixtureRoot/"weak-expected.bin").wstring());
  const std::string version=std::to_string(APP_VER_MAJOR)+"."+std::to_string(APP_VER_MINOR)+"."+std::to_string(APP_VER_PATCH+1);
- const json args={{"url","https://fixture.invalid/YeManCC.zip"},{"version",version},{"sha256",hash},{"operationId","weak-network"}};
+ const json args={{"url",ymcc::update_download::packageUrl(version)},{"version",version},{"sha256",hash},{"operationId","weak-network"}};
  json records=json::array();const auto pass=[&](const char* name){records.push_back({{"name",name},{"pass",true}});};
  reset("slow-progressing-body",{});auto slow=full(payload);slow.chunkLimit=1;slow.readTickMs=10000;scenarios={slow};
  const auto began=fixtureTick.load();fixtureDownloadUpdate(args);
@@ -504,7 +528,7 @@ static int updaterWeakNetwork(){
  old.join();CloseHandle(fixtureHeadersEvent);fixtureHeadersEvent=nullptr;g_poolCancel=false;
  const auto terminal=outcome.get();
  check(entered&&returned&&terminal=="Background download paused for power transition","public power revocation returns pending package transport without renderer cancellation");
- check(g_updateBackgroundAllowed&&!g_updateGameDetected&&requestCount==1&&fixtureClosedHandles==3&&!fixtureCallbackContext&&g_updateDownloadControl.status().operation.empty(),"background remains idle and old transfer returns every transport owner");
+ check(!g_updateGameDetected&&requestCount==1&&fixtureClosedHandles==3&&!fixtureCallbackContext&&g_updateDownloadControl.status().operation.empty(),"game remains idle and old transfer returns every transport owner");
  check(readText(dataRoot/"update/package.zip.part")==payload.substr(0,4)&&!fspath::exists(dataRoot/"update/package.zip")&&updateProgressRead().value("phase","")=="interrupted","power pause retains exact partial and publishes no ready package");
  const auto checkpoint=readText(dataRoot/"update/package.zip.part.json");
  bool oldQueueRejected=false;try{fixtureDownloadUpdateReceived(oldRequest);}catch(const std::exception& e){oldQueueRejected=std::string(e.what())==terminal;}
@@ -512,13 +536,17 @@ static int updaterWeakNetwork(){
  const auto sidecar=dataRoot/"update/package.zip.part.json";
  const auto attributes=GetFileAttributesW(sidecar.c_str());
  check(attributes!=INVALID_FILE_ATTRIBUTES&&SetFileAttributesW(sidecar.c_str(),attributes|FILE_ATTRIBUTE_READONLY),"mark retained sidecar read-only before fresh admission");
- auto next=background;next["operationId"]="weak-network-next";fixtureDownloadUpdate(next);
+ auto next=background;next["operationId"]="weak-network-next";
+ fixtureRegisterPredownload();
+ check(policyHandlers.at("app.updatePredownloadActivity")(fixtureIdleActivity())==true,"current idle receipt permits retained range continuation");
+ fixtureDownloadUpdate(next);
  check(requestCount==2&&requestHeaders.back().find(L"Range: bytes=4-")!=std::wstring::npos&&readText(dataRoot/"update/package.zip")==payload,"current operation resumes exact accepted range and verifies SHA");
  pass("coalesced public Ready retires package transfer then resumes retained range with a read-only checkpoint");
  reset("power-revoked-cache-hash",{});writeText(dataRoot/"update/package.zip.part",payload);
  auto cache=background;cache["cacheOnly"]=true;revokeAtHash=true;
  bool hashPaused=false;try{fixtureDownloadUpdate(cache);}catch(const std::exception& e){hashPaused=std::string(e.what())==terminal;}
  check(hashPaused&&!revokeAtHash&&requestCount==0&&g_updateDownloadControl.status().operation.empty()&&!fspath::exists(dataRoot/"update/package.zip")&&readText(dataRoot/"update/package.zip.part")==payload,"cache-only SHA revocation preserves the unpromoted package");
+ check(policyHandlers.at("app.updatePredownloadActivity")(fixtureIdleActivity())==true,"current idle receipt permits retained hash continuation");
  fixtureDownloadUpdate(cache);
  check(requestCount==0&&readText(dataRoot/"update/package.zip")==payload&&!fspath::exists(dataRoot/"update/package.zip.part"),"current cache-only verification self-heals with no transport");
  pass("cache-only SHA returns on public revocation and recovers offline");
@@ -575,6 +603,8 @@ static int updaterManifestSerialization(){
         check(requestCount==1&&fixtureClosedHandles==3&&!fixtureCallbackContext,"retired manifest releases each handle and callback context once");
         bool queueRetired=false;try{probe(queuedBeforeSleep);}catch(const std::exception& e){queueRetired=std::string(e.what())=="Update manifest check retired by power transition";}
         check(queueRetired&&requestCount==1,"sleep-retired queued manifest reaches no transport");
+        check(policyHandlers.at("app.updatePredownloadActivity")(fixtureIdleActivity())==true,
+              "current Ready needs a new idle receipt after power retirement");
         check(probe(stampManifest(background))==json::parse(payload)&&requestCount==2&&fixtureClosedHandles==6&&!fixtureCallbackContext,
               "new Ready reuses manifest slot and closes its own transport");
     }
@@ -666,6 +696,8 @@ static int updaterManifestLoopback(){
         check(fixtureRealCloses.load()==closesBefore+3&&fixtureRealFinalCallbacks.load()==finalBefore+1,"real request, connection, session and terminal callback returned");
         std::promise<json> current;auto resultNow=current.get_future();
         g_updateGameObservationTick=GetTickCount64();
+        if (!stalledBody) check(policyHandlers.at("app.updatePredownloadActivity")(fixtureIdleActivity())==true,
+            "current Ready needs a new background idle receipt");
         std::jthread successor([&]{try{current.set_value(probe(stampManifest(input)));}catch(...){current.set_exception(std::current_exception());}});
         ManifestFixtureSocket next(manifestAccept(listener.value));
         const bool served=manifestReadRequest(next.value)&&manifestSend(next.value,"HTTP/1.1 200 OK\r\nContent-Length: "+std::to_string(payload.size())+"\r\nConnection: close\r\n\r\n"+payload);
@@ -675,6 +707,295 @@ static int updaterManifestLoopback(){
     }
     const json report={{"status","PASS"},{"checks",checks},{"realWinHttp",true},{"syntheticPowerInput",true},{"peer","loopback-only"},{"records",records}};
     writeText(fixtureRoot/"manifest-loopback.json",report.dump(2));std::cout<<"UPDATER_MANIFEST_LOOPBACK "<<report.dump()<<"\n";return 0;
+}
+#endif
+
+#ifndef YMCC_MANIFEST_LOOPBACK
+static void updaterRouteCases() {
+    using namespace ymcc::update_download;
+    std::promise<void> cdnStarted;
+    auto started=cdnStarted.get_future();
+    const auto winner=selectRoute([&](Route node,const auto& stop) {
+        if(node==Route::v6) return started.wait_for(std::chrono::seconds(1))==std::future_status::ready;
+        cdnStarted.set_value();
+        const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(1);
+        while(!stop()&&std::chrono::steady_clock::now()<end)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return false;
+    },[]{return false;});
+    check(winner==Route::v6,"first complete probe wins even when the preferred CDN is still waiting");
+    check(selectRoute([](Route,const auto&){return false;},[]{return false;})==Route::github,"both probes failed, choose official");
+    std::atomic<int> sends{0};
+    check(selectRoute([&](Route,const auto&){++sends;return true;},[]{return true;})==Route::github && sends==0,
+          "cancelled probe selection sends no requests");
+
+    const std::string version=std::to_string(APP_VER_MAJOR)+"."+std::to_string(APP_VER_MINOR)+"."+std::to_string(APP_VER_PATCH+1);
+    const std::string payload="0123456789 real hash";
+    writeText(fixtureRoot/"route-target.bin",payload);
+    const auto hash=sha256File((fixtureRoot/"route-target.bin").wstring());
+    const auto official=packageUrl(version),cdn=routeUrl(Route::cdn,official);
+    const json offer={{"version",version},{"sha256",hash}};
+    const json args={{"url",official},{"version",version},{"sha256",hash},{"operationId","route-fixture"}};
+    const auto prepareMirror=[&](const std::string& name,std::vector<Scenario> input) {
+        reset(name,std::move(input));
+        rememberOfficialUpdateOffer(offer);
+        writeText(dataRoot/"update/package.zip.part",payload.substr(0,4));
+        writeText(dataRoot/"update/package.zip.part.json",json{{"url",cdn},{"version",version},{"sha256",hash},
+            {"etag","\"A\""},{"totalBytes",payload.size()}}.dump());
+    };
+    const auto packageReady=[&]{return readText(dataRoot/"update/package.zip")==payload;};
+    const auto noReadyPublication=[&]{return !fspath::exists(dataRoot/"update/package.zip") &&
+        std::none_of(progressEvents.begin(),progressEvents.end(),[](const auto& p){return p["phase"]=="downloaded";});};
+    const auto picked=[&](std::initializer_list<std::wstring> expected){return requestHosts==std::vector<std::wstring>(expected);};
+    const RouteRequest probe{Route::cdn,true};
+    auto sample=full(std::string(probeBytes,'Z'));sample.status=206;
+    sample.headers[WINHTTP_QUERY_CONTENT_RANGE]="bytes 0-131071/200000";
+    reset("route-probe-valid",{sample});
+    const auto noWrite=dataRoot/"update/untouched.part";
+    writeText(noWrite,"probe sentinel");
+    const auto probeOnce=[&]{return downloadFileAttempt(cdn,noWrite.wstring(),{},GetTickCount64()+probeMs,
+        0,{},false,{},2ULL<<30,[]{return false;},&probe);};
+    check(probeOnce().ok && cursor==probeBytes && readText(noWrite)=="probe sentinel" && picked({L"cdn.gh-proxy.org"}) &&
+        requestHeaders[0].find(L"Range: bytes=0-131071")!=std::wstring::npos,"probe consumes exactly one requested range without touching files");
+    auto lateProbe=sample;lateProbe.readTickMs=probeMs+1;
+    reset("route-probe-late-final-byte",{lateProbe});writeText(noWrite,"probe sentinel");
+    check(!probeOnce().ok && readText(noWrite)=="probe sentinel" && fixtureClosedHandles==3,
+          "a late final probe read cannot win or touch cache");
+    auto ignored=full(std::string(probeBytes,'Z'));reset("route-probe-200",{ignored});writeText(noWrite,"probe sentinel");
+    check(!probeOnce().ok && cursor==0 && readText(noWrite)=="probe sentinel","probe rejects full 200 before body or cache IO");
+    sample.body.resize(probeBytes-1);reset("route-probe-short",{sample});
+    check(!probeOnce().ok,"truncated 206 cannot win the probe race");
+    auto silentProbe=sample;silentProbe.stallHeaders=true;silentProbe.advanceAtStallMs=probeMs+1;
+    reset("route-probe-stalled",{silentProbe});
+    const auto probeTimeout=probeOnce();
+    check(!probeTimeout.ok && probeTimeout.error.find("phase=headers")!=std::string::npos &&
+          fixtureClosedHandles==3 && !fixtureCallbackContext,"silent probe retires at the probe deadline");
+
+    prepareMirror("route-resume-good",{partial(4,payload)});
+    fixtureDownloadUpdate(args);
+    check(packageReady()&&picked({L"cdn.gh-proxy.org"})&&requestHeaders[0].find(L"Range: bytes=4-")!=std::wstring::npos,
+          "matching official offer resumes the same mirror without another probe or official download");
+    Scenario unavailable;unavailable.status=429;
+    prepareMirror("route-429-official",{unavailable,full(payload)});
+    fixtureDownloadUpdate(args);
+    check(packageReady()&&picked({L"cdn.gh-proxy.org",L"github.com"})&&requestHeaders[1].find(L"Range:")==std::wstring::npos,
+          "rate-limited mirror falls back once and does not send the mirror range to GitHub");
+    for(const bool stalledBody:{false,true}) {
+        auto stalled=partial(4,payload);
+        stalled.stallHeaders=!stalledBody;stalled.stallBodyAfter=2;
+        stalled.chunkLimit=2;stalled.advanceAtStallMs=idleMs+1;
+        auto officialResponse=full(payload);
+        officialResponse.onHeaders=[&]{check(noReadyPublication()&&!fspath::exists(dataRoot/"update/package.zip.part")&&
+            fixtureClosedHandles==3,"stalled mirror releases its handles and partial before the official transfer");};
+        prepareMirror(stalledBody?"route-stalled-body":"route-stalled-headers",{stalled,officialResponse});
+        fixtureDownloadUpdate(args);
+        const auto failedPhase=stalledBody?"phase=body":"phase=headers";
+        check(packageReady()&&picked({L"cdn.gh-proxy.org",L"github.com"})&&fixtureClosedHandles==6&&!fixtureCallbackContext&&
+              requestHeaders[1].find(L"Range:")==std::wstring::npos&&
+              std::any_of(progressEvents.begin(),progressEvents.end(),[&](const auto& p){
+                  return p.value("lastError",std::string{}).find(failedPhase)!=std::string::npos;
+              }),"stalled mirror response times out then falls back with no quarantined bytes appended");
+    }
+    auto drip=partial(4,payload);drip.chunkLimit=1;drip.readTickMs=8000;
+    auto dripFallback=full(payload);
+    dripFallback.onHeaders=[&]{check(noReadyPublication()&&!fspath::exists(dataRoot/"update/package.zip.part"),
+        "slow mirror bytes must be removed before official writes");};
+    prepareMirror("route-slow-drip",{drip,dripFallback});
+    fixtureDownloadUpdate(args);
+    check(packageReady()&&picked({L"cdn.gh-proxy.org",L"github.com"})&&fixtureClosedHandles==6&&
+          requestHeaders[1].find(L"Range:")==std::wstring::npos,
+          "slow-drip mirror must not keep the transfer indefinitely");
+    auto slowOfficial=full(payload);slowOfficial.chunkLimit=1;slowOfficial.readTickMs=8000;
+    reset("route-slow-official-control",{slowOfficial});
+    fixtureDownloadUpdate(args);
+    check(packageReady()&&picked({L"github.com"}),"slow official transport is not subject to mirror throughput policy");
+    const std::string sustained(3*mirrorProgressBytes+17,'m');
+    auto slowHealthy=full(sustained);slowHealthy.chunkLimit=mirrorProgressBytes;slowHealthy.readTickMs=mirrorProgressMs*2/3;
+    reset("route-sustained-mirror-control",{slowHealthy});
+    const auto sustainedPath=dataRoot/"update/sustained.part";
+    const RouteRequest mirror{Route::cdn};
+    check(downloadFileAttempt(cdn,sustainedPath.wstring(),{},0,0,{},false,{},2ULL<<30,[]{return false;},&mirror).ok &&
+          readText(sustainedPath)==sustained&&picked({L"cdn.gh-proxy.org"}),
+          "slow mirror renews only from real progress and may finish with a small tail");
+    auto interrupted=partial(4,payload);interrupted.failAfter=3;
+    prepareMirror("route-connection-lost",{interrupted,full(payload)});
+    fixtureDownloadUpdate(args);
+    check(packageReady()&&picked({L"cdn.gh-proxy.org",L"github.com"})&&fixtureClosedHandles==6&&
+          requestHeaders[1].find(L"Range:")==std::wstring::npos&&requestHeaders[1].find(L"If-Range:")==std::wstring::npos,
+          "connection loss after partial writes switches to a fresh official request");
+    auto bad=payload;bad.replace(4,bad.size()-4,bad.size()-4,'?');
+    prepareMirror("route-bad-hash",{partial(4,bad),full(payload)});
+    fixtureDownloadUpdate(args);
+    check(packageReady()&&picked({L"cdn.gh-proxy.org",L"github.com"})&&requestHeaders[1].find(L"If-Range:")==std::wstring::npos&&
+        std::count_if(progressEvents.begin(),progressEvents.end(),[](const auto& p){return p["phase"]=="downloaded";})==1,
+        "mirror bytes with the wrong hash never publish and trigger a clean official fallback");
+    prepareMirror("route-both-sources-corrupt",{partial(4,bad),full(bad),full(bad),full(bad)});
+    bool corruptRejected=false;try{fixtureDownloadUpdate(args);}catch(const std::exception& e){corruptRejected=std::string(e.what()).find("Checksum mismatch")!=std::string::npos;}
+    check(corruptRejected&&noReadyPublication()&&picked({L"cdn.gh-proxy.org",L"github.com",L"github.com",L"github.com"})&&
+          fixtureClosedHandles==12&&!fixtureCallbackContext&&g_updateDownloadControl.status().operation.empty(),
+          "bad hashes on both routes exhaust the bounded retry budget without publishing any package");
+    prepareMirror("route-local-metadata-failure",{partial(4,payload)});failMetadataWrite=2;
+    bool diskRejected=false;try{fixtureDownloadUpdate(args);}catch(const std::exception& e){diskRejected=std::string(e.what()).find("metadata")!=std::string::npos;}
+    check(diskRejected&&noReadyPublication()&&picked({L"cdn.gh-proxy.org"})&&fixtureClosedHandles==3&&!fixtureCallbackContext&&
+          readText(dataRoot/"update/package.zip.part")==payload.substr(0,4),"local metadata failure preserves the partial and does not trigger network fallback");
+    prepareMirror("route-resume-200",{full(payload),full(payload)});
+    fixtureDownloadUpdate(args);
+    check(packageReady()&&picked({L"cdn.gh-proxy.org",L"cdn.gh-proxy.org"})&&requestHeaders[1].find(L"Range:")==std::wstring::npos,
+          "mirror 200 during resume restarts once from zero without appending or switching prematurely");
+    auto changedLength=partial(4,payload+"x");
+    prepareMirror("route-resume-total-changed",{changedLength,full(payload)});
+    fixtureDownloadUpdate(args);
+    check(packageReady()&&picked({L"cdn.gh-proxy.org",L"cdn.gh-proxy.org"})&&
+          requestHeaders[1].find(L"Range:")==std::wstring::npos,
+          "changed mirror total restarts from zero before appending");
+    auto wrongRange=partial(5,payload);
+    prepareMirror("route-mirror-wrong-range",{wrongRange,wrongRange,full(payload)});
+    fixtureDownloadUpdate(args);
+    check(packageReady()&&picked({L"cdn.gh-proxy.org",L"cdn.gh-proxy.org",L"github.com"})&&
+          requestHeaders[1].find(L"Range:")==std::wstring::npos&&requestHeaders[2].find(L"Range:")==std::wstring::npos,
+          "a mirror with an invalid range cannot append and falls back after a single clean restart");
+    auto background=args;background["background"]=true;
+    for(const bool next:{false,true}) {
+        auto stop=unavailable;
+        stop.onHeaders=[&]{if(next) rememberOfficialUpdateOffer({{"version",std::to_string(APP_VER_MAJOR+1)+".0.0"},{"sha256",hash}});
+                          else g_updateGameDetected=true;};
+        prepareMirror(next?"route-successor-before-fallback":"route-game-before-fallback",{stop});
+        bool rejected=false;try{fixtureDownloadUpdate(background);}catch(...){rejected=true;}
+        check(rejected&&picked({L"cdn.gh-proxy.org"})&&!fspath::exists(dataRoot/"update/package.zip")&&
+              readText(dataRoot/"update/package.zip.part")==payload.substr(0,4),"game or successor before fallback keeps the partial and sends no GitHub request");
+    }
+    prepareMirror("route-without-offer",{full(payload)});g_officialUpdateOffer.store(nullptr);
+    fixtureDownloadUpdate(args);
+    check(packageReady()&&picked({L"github.com"}),"writable cache cannot authorize a mirror without a trusted manifest");
+    reset("route-foreign-input",{});auto foreign=args;foreign["url"]="https://not-a-release.invalid/YeManCC.zip";
+    bool foreignDenied=false;try{fixtureDownloadUpdate(foreign);}catch(...){foreignDenied=true;}
+    check(foreignDenied&&requestCount==0,"arbitrary package URL is rejected without network traffic");
+    Scenario redirect;redirect.status=302;
+    redirect.headers[WINHTTP_QUERY_LOCATION]="https://release-assets.githubusercontent.com/path?session=fixture-secret";
+    prepareMirror("route-mirror-redirect-forbidden",{redirect,full(payload)});
+    fixtureDownloadUpdate(args);
+    check(packageReady()&&picked({L"cdn.gh-proxy.org",L"github.com"})&&requestHeaders[1].find(L"Range:")==std::wstring::npos,
+          "even an official asset URL in a mirror redirect is rejected; a fresh request starts at the official release");
+    reset("route-official-asset-redirect",{redirect,full(payload)});fixtureDownloadUpdate(args);
+    check(packageReady()&&picked({L"github.com",L"release-assets.githubusercontent.com"})&&
+          progressEvents.back()["url"]==official,"official CDN redirect remains valid without storing its signed query");
+    for(const auto* target:{"https://release-assets.githubusercontent.com.evil.invalid/q","http://release-assets.githubusercontent.com/q",
+                             "https://release-assets.githubusercontent.com@evil.invalid/q"}){
+        redirect.headers[WINHTTP_QUERY_LOCATION]=target;
+        reset("route-redirect-invalid-"+std::to_string(checks),{redirect});
+        bool blocked=false;try{fixtureDownloadUpdate(args);}catch(...){blocked=true;}
+        check(blocked&&picked({L"github.com"}),"unapproved, credentialed or downgraded redirect is never contacted");
+    }
+    prepareMirror("route-sticky-official",{unavailable,unavailable,unavailable,unavailable});
+    bool capped=false;try{fixtureDownloadUpdate(args);}catch(...){capped=true;}
+    check(capped&&picked({L"cdn.gh-proxy.org",L"github.com",L"github.com",L"github.com"}),
+          "failing sources exhaust the official attempt budget without looping back to the mirror");
+    scenarios={full(payload)};requestCount=cursor=0;requestHeaders.clear();requestHosts.clear();
+    fixtureDownloadUpdate(args);
+    check(packageReady()&&picked({L"github.com"}),"official fallback stays selected even without any written bytes");
+
+    fixtureRegisterPredownload();
+    json stormRows=json::array();
+    const auto newVersion=std::to_string(APP_VER_MAJOR+1)+".0.0";
+    const auto newPayload=payload+" successor";
+    writeText(fixtureRoot/"route-successor.bin",newPayload);
+    const auto newHash=sha256File((fixtureRoot/"route-successor.bin").wstring());
+    constexpr size_t contenders=32;
+    enum class Storm { normal, corruptThenFallback, bothCorrupt, newerOffer, game, silentBody, connectionLost };
+    constexpr std::array<const char*,7> stormNames{"normal","mirror-corrupt","both-corrupt","newer-offer","game-pause","silent-body","connection-lost"};
+    for (const auto storm:{Storm::normal,Storm::corruptThenFallback,Storm::bothCorrupt,Storm::newerOffer,Storm::game,Storm::silentBody,Storm::connectionLost}) {
+        const auto sequence=static_cast<int>(storm);
+        const auto activeBackground=storm==Storm::normal||storm==Storm::newerOffer||storm==Storm::game;
+        const auto fallsBack=storm==Storm::corruptThenFallback||storm==Storm::silentBody||storm==Storm::connectionLost;
+        auto ownerArgs=args;ownerArgs["background"]=activeBackground;
+        ownerArgs["operationId"]="route-storm-owner-"+std::to_string(sequence);
+        std::promise<void> entered,unblock,startBurst;
+        auto waitEntered=entered.get_future(), waitUnblock=unblock.get_future();
+        auto burst=startBurst.get_future().share();
+        auto first=partial(4,storm==Storm::normal?payload:bad);
+        if (storm==Storm::silentBody) {first.chunkLimit=2;first.stallBodyAfter=2;first.advanceAtStallMs=idleMs+1;}
+        if (storm==Storm::connectionLost) first.failAfter=3;
+        first.onHeaders=[&]{entered.set_value();
+            if(waitUnblock.wait_for(std::chrono::seconds(8))!=std::future_status::ready)
+                throw std::runtime_error("route storm gate expired");};
+        std::vector<Scenario> network{first};
+        if (fallsBack) network.push_back(full(payload));
+        if (storm==Storm::bothCorrupt) for(int n=0;n<3;++n)network.push_back(full(bad));
+        prepareMirror("route-storm-"+std::to_string(sequence),std::move(network));
+        const auto metaPath=dataRoot/"update/package.zip.part.json";
+        const auto partialPath=dataRoot/"update/package.zip.part";
+        std::string terminal;
+        std::jthread owner([&]{try{fixtureDownloadUpdate(ownerArgs);}catch(const std::exception& e){terminal=e.what();}});
+        const bool reached=waitEntered.wait_for(std::chrono::seconds(2))==std::future_status::ready;
+        std::array<std::string,contenders> outcomes;
+        std::vector<std::jthread> burstThreads;
+        const auto beforeMeta=reached?readText(metaPath):std::string{};
+        const auto beforeProgress=reached?progressEvents.size():0;
+        if (reached) for(size_t i=0;i<contenders;++i) burstThreads.emplace_back([&,i]{
+            if (burst.wait_for(std::chrono::seconds(4))!=std::future_status::ready) {outcomes[i]="burst start timeout";return;}
+            try {
+                auto other=args;
+                other["operationId"]="route-storm-contender-"+std::to_string(i);
+                other["background"]=!activeBackground;
+                switch(i%7) {
+                case 1:other["version"]=newVersion;other["sha256"]=newHash;other["url"]=packageUrl(newVersion);break;
+                case 2:other["sha256"]="invalid-hash";break;
+                case 3:other["cacheOnly"]=true;break;
+                case 4:outcomes[i]=policyHandlers.at("app.clearUpdateCache")(other).value("busy",false)?"busy":"accepted";return;
+                case 5:other["sha256"]="invalid-hash";[[fallthrough]];
+                case 6:fixtureInstallAdmission(other);outcomes[i]="accepted";return;
+                }
+                fixtureDownloadUpdate(other);outcomes[i]="accepted";
+            } catch(const std::exception& e) {outcomes[i]=e.what();}
+        });
+        startBurst.set_value();
+        for(auto& thread:burstThreads)thread.join();
+        const bool singleOwner=reached&&std::all_of(outcomes.begin(),outcomes.end(),[](const auto& outcome){
+            return outcome=="busy"||outcome=="Another update operation is already in progress";});
+        const bool unchanged=reached&&requestCount==1&&progressEvents.size()==beforeProgress&&
+            g_updateDownloadControl.status().operation==ownerArgs["operationId"].get<std::string>()&&readText(metaPath)==beforeMeta&&
+            readText(partialPath)==payload.substr(0,4)&&noReadyPublication();
+        if (storm==Storm::newerOffer) rememberOfficialUpdateOffer({{"version",newVersion},{"sha256",newHash}});
+        if (storm==Storm::game) g_updateGameDetected=true;
+        unblock.set_value();owner.join();
+        check(singleOwner&&unchanged,("concurrent download, cache-only, install and clear cannot write over the active owner (round "+std::to_string(sequence)+")").c_str());
+        check(g_updateDownloadControl.status().operation.empty()&&!fixtureCallbackContext&&fixtureClosedHandles==3*requestCount,
+              "storm returns every handle and the update lease");
+        if (storm==Storm::normal||fallsBack) {
+            check(terminal.empty()&&packageReady()&&requestCount==(fallsBack?2u:1u)&&
+                  std::count_if(progressEvents.begin(),progressEvents.end(),[](const auto& p){return p["phase"]=="downloaded";})==1&&
+                  (!fallsBack||(picked({L"cdn.gh-proxy.org",L"github.com"})&&requestHeaders[1].find(L"Range:")==std::wstring::npos)),
+                  "storm leaves exactly one verified winner without appending across sources");
+            fixtureDownloadUpdate(args);
+            check(requestCount==(fallsBack?2u:1u)&&packageReady(),"losing caller reuses the verified package offline on retry");
+        } else {
+            check(!terminal.empty()&&noReadyPublication()&&requestCount==(storm==Storm::bothCorrupt?4u:1u),
+                  "failed or superseded owner publishes nothing ready and uses bounded requests");
+            scenarios.clear();requestCount=cursor=0;requestHeaders.clear();requestHosts.clear();g_updateGameDetected=false;
+            auto retry=ownerArgs;retry["operationId"]="route-storm-recovery-"+std::to_string(sequence);
+            if (storm==Storm::newerOffer) {
+                check(readText(partialPath)==payload.substr(0,4),"superseding signal preserves only the interrupted old prefix");
+                // A restart loses the in-memory mirror offer but not obsolete disk state.
+                g_officialUpdateOffer.store(nullptr);
+                retry["version"]=newVersion;retry["sha256"]=newHash;retry["url"]=packageUrl(newVersion);
+                scenarios={full(newPayload)};fixtureDownloadUpdate(retry);
+                check(picked({L"github.com"})&&requestHeaders[0].find(L"Range:")==std::wstring::npos&&
+                      readText(dataRoot/"update/package.zip")==newPayload,"successor under restart discards the old identity and installs no stale bytes");
+            } else if (storm==Storm::game) {
+                check(readText(partialPath)==payload.substr(0,4),"game pause keeps prior same-source data");
+                scenarios={partial(4,payload)};fixtureDownloadUpdate(retry);
+                check(picked({L"cdn.gh-proxy.org"})&&requestHeaders[0].find(L"Range: bytes=4-")!=std::wstring::npos&&packageReady(),
+                      "background game pause recovers from the same trusted mirror when idle");
+            } else {
+                scenarios={full(payload)};fixtureDownloadUpdate(retry);
+                check(picked({L"github.com"})&&packageReady(),"next healthy round recovers from persistent official route after both bad sources");
+            }
+        }
+        stormRows.push_back({{"scenario",stormNames[sequence]},{"contention",contenders},{"singleWriter",singleOwner&&unchanged},{"recovered",true}});
+    }
+    const json stormReport={{"status","PASS"},{"rounds",stormRows},{"totalContenders",stormRows.size()*contenders},
+        {"productionDownloadHandler",true},{"productionInstallAdmission",true},{"realNetwork",false},{"actualInstall",false}};
+    writeText(fixtureRoot/"route-storm.json",stormReport.dump(2));
+    std::cout<<"UPDATER_ROUTE_STORM "<<stormReport.dump()<<"\n";
 }
 #endif
 
@@ -696,6 +1017,7 @@ int wmain(int argc, wchar_t** argv) {
         if((argc==3||argc==4)&&std::wstring(argv[2])==L"--config-storm")return updaterConfigStorm(argc==4?W2U(argv[3]):std::string{});
         if(argc==3&&std::wstring(argv[2])==L"--weak-network")return updaterWeakNetwork();
         if(argc==3&&std::wstring(argv[2])==L"--manifest-serialization")return updaterManifestSerialization();
+        updaterRouteCases();
         using namespace ymcc::update_download;
         uint64_t number = 0;
         check(parseUnsigned64("4294967297",number) && number == 4294967297ULL,"64-bit length above 4 GiB");
@@ -723,7 +1045,7 @@ int wmain(int argc, wchar_t** argv) {
         writeText(fixtureRoot/"expected.bin",payload); const auto sha=sha256File((fixtureRoot/"expected.bin").wstring());
         const auto fixtureVersion=[](int offset){return std::to_string(APP_VER_MAJOR)+"."+std::to_string(APP_VER_MINOR)+"."+std::to_string(static_cast<long long>(APP_VER_PATCH)+offset);};
         const std::string targetVersion=fixtureVersion(1),successorVersion=fixtureVersion(2);
-        const json args={{"url","https://fixture.invalid/YeManCC.zip"},{"sha256",sha},{"version",targetVersion},{"operationId","fixture"}};
+        const json args={{"url",ymcc::update_download::packageUrl(targetVersion)},{"sha256",sha},{"version",targetVersion},{"operationId","fixture"}};
         auto seed = [&](size_t bytes, json metadata) { writeText(dataRoot/"update/package.zip.part",payload.substr(0,bytes)); writeText(dataRoot/"update/package.zip.part.json",metadata.dump()); };
         // Exercise the real new version fence before any transport/cache IO.
         reset("version-admission",{full(payload)});
@@ -849,7 +1171,7 @@ int wmain(int argc, wchar_t** argv) {
         reset("stale-game-observation",{});fixtureTick+=15001;bool staleBlocked=false;
         try{fixtureDownloadUpdate(backgroundArgs);}catch(const std::exception&){staleBlocked=true;}
         check(staleBlocked&&requestCount==0,"stale game observation fails closed before any background IO");
-        reset("unknown-game-state",{});g_updateBackgroundAllowed=false;bool unknownBlocked=false;
+        reset("unknown-game-state",{});setUpdateBackgroundIdle(nullptr);bool unknownBlocked=false;
         try{fixtureDownloadUpdate(backgroundArgs);}catch(const std::exception&){unknownBlocked=true;}
         check(unknownBlocked&&requestCount==0,"unknown or unacknowledged game activity fails closed");
         reset("game-during-body",{});seed(4,metadata);auto gameResponse=partial(4,payload);gameResponse.gameAfterFirstRead=true;scenarios={gameResponse};bool bodyPaused=false;
@@ -874,8 +1196,21 @@ int wmain(int argc, wchar_t** argv) {
             const auto failed=downloadFileAttempt(args["url"],(dataRoot/"update/package.zip.part").wstring(),{},0,0,{},true,{},0,[]{return false;});
             check(!failed.ok&&fixtureClosedHandles==3&&fixtureCallbackContext==0,"failed async construction releases all three handles and leaves no callback owner");
         }
-        reset("manual-during-game",{full(payload)});g_updateGameDetected=true;g_updateBackgroundAllowed=false;fixtureDownloadUpdate(args);
+        reset("manual-during-game",{full(payload)});g_updateGameDetected=true;setUpdateBackgroundIdle(nullptr);fixtureDownloadUpdate(args);
         check(requestCount==1&&readText(dataRoot/"update/package.zip")==payload,"explicit user update retains its own admission separate from background pause");
+        reset("idle-admission-after-merged-ready",{full(payload)});fixtureRegisterPredownload();
+        {
+            const auto& activity=policyHandlers.at("app.updatePredownloadActivity");
+            const auto retired=fixtureIdleActivity();
+            check(activity(retired)==true,"scope-bound idle is accepted before suspend");
+            fixtureCoalescedReady();
+            bool refused=false;
+            try{fixtureDownloadUpdate(backgroundArgs);}catch(const std::exception& e){refused=std::string(e.what())=="Background update paused for game activity";}
+            check(refused&&requestCount==0,"current background handler cannot use pre-sleep idle even when its own request stamp is current");
+            check(activity(fixtureIdleActivity())==true&&activity(retired)==false,"late pre-sleep activity cannot overwrite the current idle receipt");
+            fixtureDownloadUpdate(backgroundArgs);
+            check(requestCount==1&&readText(dataRoot/"update/package.zip")==payload,"same background path resumes after current idle is confirmed");
+        }
         reset("policy-roundtrip",{});fixtureRegisterPredownload();
         const auto readPolicy=[&](){return policyHandlers.at("app.updatePredownloadRead")(json::object());};
         check(readPolicy()["enabled"]==true && readPolicy()["bootId"]=="fixture-boot-A","policy defaults on with explicit OS boot identity");
@@ -894,8 +1229,18 @@ int wmain(int argc, wchar_t** argv) {
         bool disabledBlocked=false;try{fixtureDownloadUpdate(backgroundArgs);}catch(const std::exception&){disabledBlocked=true;}
         check(disabledBlocked&&requestCount==0,"persisted disabled policy rejects late queued background work");
         policyHandlers.at("app.updatePredownloadActivity")({{"known",true},{"idle",false}});
-        check(!g_updateBackgroundAllowed.load(),"game activity gate revokes native background admission");
-        policyHandlers.at("app.updatePredownloadActivity")({{"known",true},{"idle",true}});
+        check(!updateBackgroundAdmitted(fixturePower),"game activity gate revokes native background admission");
+        {
+            const auto& activity=policyHandlers.at("app.updatePredownloadActivity");
+            const auto staleIdle=fixtureIdleActivity();
+            check(activity(staleIdle)==true&&updateBackgroundAdmitted(fixturePower),"current idle authorizes the original background scope");
+            ++fixturePower.suspendSerial;++fixturePower.publicationRevision;
+            check(!updateBackgroundAdmitted(fixturePower),"coalesced next Ready does not inherit the previous idle permit");
+            check(activity(staleIdle)==false&&!updateBackgroundAdmitted(fixturePower),"late old-scope idle IPC cannot authorize the new Ready");
+            auto preNoticeIdle=fixtureIdleActivity();++fixturePower.observedNotificationSequence;
+            check(activity(preNoticeIdle)==false&&!updateBackgroundAdmitted(fixturePower),"older notification idle IPC cannot establish admission");
+            check(activity(fixtureIdleActivity())==true&&updateBackgroundAdmitted(fixturePower),"current idle receipt recovers background admission");
+        }
         auto before=readText(updatePredownloadPolicyPath());failMetadataWrite=metadataWrites+1;bool saveFailed=false;
         try{policyHandlers.at("app.updatePredownloadSet")({{"enabled",true}});}catch(const std::exception&){saveFailed=true;}
         check(saveFailed && readText(updatePredownloadPolicyPath())==before,"atomic persistence failure cannot report a fictitious enabled state");failMetadataWrite=0;

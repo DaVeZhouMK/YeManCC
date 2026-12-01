@@ -3,8 +3,11 @@
 #include "decky_sidebar_health.h"
 // Low-frequency diagnostics have an explicit field allowlist. Bootstrap tokens,
 // request args, endpoints, config contents and game identities never enter logs.
+#include <chrono>
 #include <limits>
 #include <cstring>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include "json.hpp"
@@ -54,6 +57,30 @@ inline Json supersededModeReadFields(unsigned long steamPid, unsigned long long 
     return fields;
 }
 inline constexpr unsigned long long maxBytes=1024ull*1024ull;
+
+// Input is the existing sanitized bootstrap-watch row, including its writer envelope.
+// Project the process evidence only; never duplicate paths, account, or document fields.
+inline Json loaderLifecycleReceipt(const Json& row) {
+    const auto scope=row.find("scope"),stage=row.find("bootstrapStage"),pid=row.find("pid");
+    if(scope==row.end()||stage==row.end()||pid==row.end()||!pid->is_number_unsigned()||*pid==0||*pid>0xffffffffull)return nullptr;
+    const bool exited=*scope=="loader-exit"&&*stage=="loader-exited";
+    if(!exited&&!(*scope=="loader-stop"&&(*stage=="loader-stop-started"||*stage=="loader-stop-finished")))return nullptr;
+    Json receipt={{"event","bootstrap-watch"},{"scope",*scope},{"bootstrapStage",*stage},{"pid",*pid}};
+    const auto copy=[&](const char* key){const auto it=row.find(key);if(it!=row.end())receipt[key]=*it;};
+    for(const auto* key:{"time","processPid","writerProcessCreation100ns","nativePowerGeneration","diagnosticSchema"})copy(key);
+    if(exited){
+        if(const auto error=row.find("error");error!=row.end()&&error->is_number_unsigned()&&*error<=0xffffffffull)copy("error");
+        copy("loaderUptimeMs");copy("crashFailures");
+    }else{
+        copy("loaderBirth100ns");copy("loaderStopCause");
+        if(*stage=="loader-stop-finished"){
+            if(const auto elapsed=row.find("elapsedMs");elapsed!=row.end()&&elapsed->is_number_unsigned())copy("elapsedMs");
+            for(const auto* key:{"loaderStopRootExited","loaderStopExitKnown","loaderStopJobEmptyConfirmed","loaderStopBindingDestroyed",
+                "loaderStopWait","loaderStopWaitError","loaderStopExitCode"})copy(key);
+        }
+    }
+    return receipt;
+}
 inline Json cssModeHandoffRecord(const Json& raw) {
     if (!raw.is_object()) return {};
     const auto path = raw.find("path");
@@ -187,7 +214,7 @@ inline Json normalizeRecoveryBudget(const Json& raw) {
     };
     if(!selected("operation",{"rebuild-ui-document","reopen-bigpicture"})||
        !selected("source",{"unknown","ordinary","verified-upgrade"})||
-       !selected("stage",{"eligibility","history","reservation","upgrade","primary-write","backup-write","readback","complete"})||
+       !selected("stage",{"eligibility","history","reservation","upgrade","upgrade-cancelled","upgrade-module-path","slot-already-spent","copies-unconfirmed","primary-write","backup-write","readback","complete"})||
        !selected("outcome",{"rejected","uncertain","reserved"}))return Json();
     Json row={{"schema",1},{"operation",raw.at("operation")},{"source",raw.at("source")},{"stage",raw.at("stage")},{"outcome",raw.at("outcome")}};
     for(const auto* key:{"ordinaryAvailable","upgradeAttempted","upgradeReserved","primaryWriteAccepted","backupWriteAccepted","copiesConfirmed"}){
@@ -247,11 +274,53 @@ inline Json tdpOwnerSettlementRecord(const Json& args) {
     // Mirrors APPLICATION_TDP_MAX for log validation, not action admission.
     return watts>=1&&watts<=150?args:Json{};
 }
+class WallpaperHintQueueLog {
+    using Clock=std::chrono::steady_clock;
+    static constexpr unsigned limit=32;
+    static constexpr auto window=std::chrono::minutes{5};
+    std::mutex mutex_;
+    Clock::time_point windowStart_{};
+    unsigned receipts_=0;
+    const bool contextReceipt_;
+public:
+    explicit WallpaperHintQueueLog(bool contextReceipt=false):contextReceipt_(contextReceipt){}
+    Json observe(const Json& message,bool queued,std::optional<Clock::time_point> at=std::nullopt) {
+        const auto type=message.find("type");
+        if(type==message.end()||*type!=(contextReceipt_?"wallpaper-context-accepted":"wallpaper-foreground-hint"))return nullptr;
+        const auto* sequenceKey=contextReceipt_?"contextSeq":"hintRevision";
+        const auto revision=message.find(sequenceKey);
+        if(revision==message.end()||!revision->is_number_unsigned()||*revision>9007199254740991ull)return nullptr;
+        unsigned receipt;
+        {
+            std::lock_guard lock(mutex_);
+            // Renew on a valid receipt, like the page trace. Never wake a worker
+            // to replenish logs, and do not read the clock for other replies.
+            const auto now=at?*at:Clock::now();
+            if(!receipts_||now-windowStart_>=window){windowStart_=now;receipts_=0;}
+            if(receipts_>=limit)return nullptr;
+            receipt=++receipts_;
+        }
+        if(receipt==limit)return {{"limitReached",true}};
+        return {{sequenceKey,*revision},{"queued",queued}};
+    }
+};
+inline Json hostPeerRejectionRecord(const Json& args,bool wallpaper) {
+    if(!args.is_object())return nullptr;
+    const auto revision=args.find("revision"),peer=args.find("connectionRevision");
+    const auto safe=[&](const auto& it){return it!=args.end()&&it->is_number_unsigned()&&*it<=9007199254740991ull;};
+    if(!safe(revision)||!safe(peer))return nullptr;
+    Json row={{"event",wallpaper?"mirror-wallpaper-host-peer-rejected":"mirror-snapshot-host-peer-rejected"},
+        {"revision",*revision},{"connectionRevision",*peer}};
+    if(wallpaper){const auto seq=args.find("contextSeq");if(!safe(seq))return nullptr;row["contextSeq"]=*seq;}
+    return row;
+}
 inline Json frontendRecord(const Json& args) {
     if(!args.is_object()||!args.contains("event")||!args["event"].is_string())return Json{};
     const auto event=args["event"].get<std::string>();
     if(event=="startup-phase")return startupPhaseRecord(args);
     if(event=="tdp-owner-settled")return tdpOwnerSettlementRecord(args);
+    if(event=="mirror-snapshot-host-peer-rejected"||event=="mirror-wallpaper-host-peer-rejected")
+        return hostPeerRejectionRecord(args,event=="mirror-wallpaper-host-peer-rejected");
     const auto* profile=event=="snapshot-read-finished"?snapshotProfileReadTimings(args):nullptr;
     if(args.size()>(event=="snapshot-read-finished"?32u+(snapshotInvalidationSource(args)?1u:0u)+(snapshotInvalidationSources(args)?1u:0u)+(profile?1u:0u):22u))return Json{};
     if(event!="lossless-read-start"&&event!="lossless-read-timeout"&&event!="lossless-read-finished"&&
@@ -326,9 +395,74 @@ inline Json shortcutReadRecord(const Json& raw) noexcept {
     }catch(...){return Json();}
 }
 
+inline Json cleanupWorkerTimingRecord(const Json& detail,bool allowCpu) noexcept {
+    try{
+        const auto timing=detail.find("cleanupWorkerTiming");
+        if(timing==detail.end()||!timing->is_object())return nullptr;
+        const auto valid=[&](const char* key){const auto value=timing->find(key);return value!=timing->end()&&value->is_number_unsigned()&&*value<=3600000ull;};
+        if(!valid("workMs")||!valid("cleanupMs"))return nullptr;
+        Json measured={{"workMs",timing->at("workMs")},{"cleanupMs",timing->at("cleanupMs")}};
+        if(allowCpu&&valid("childCpuMs"))measured["childCpuMs"]=timing->at("childCpuMs");
+        return measured;
+    }catch(...){return nullptr;}
+}
+
+inline Json mirrorIngressFailureFacts(const Json& detail,bool wallpaper) {
+    if(detail.value("limitReached",Json{})==true)return {{"limitReached",true}};
+    const auto stage=detail.find("stage"),revision=detail.find("revision"),connection=detail.find("connectionRevision");
+    if(stage==detail.end()||(*stage!="enqueue-refused"&&*stage!="queue-evicted"&&*stage!="peer-retired"&&*stage!="webview-post-failed")||
+       revision==detail.end()||!revision->is_number_unsigned()||connection==detail.end()||!connection->is_number_unsigned())return nullptr;
+    Json facts={{"stage",*stage},{"revision",*revision},{"connectionRevision",*connection}};
+    if(wallpaper){
+        const auto seq=detail.find("contextSeq");
+        if(seq==detail.end()||!seq->is_number_unsigned()||*seq>9007199254740991ull)return nullptr;
+        facts["contextSeq"]=*seq;
+    }else attachSnapshotRequestSource(facts,detail);
+    return facts;
+}
+
+// Only invoked on failed delivery; no success-path counter or refill timer.
+class MirrorIngressFailureLog {
+    using Clock=std::chrono::steady_clock;
+    std::mutex mutex_;
+    Clock::time_point windowStart_{};
+    unsigned count_=0;
+    const bool wallpaper_;
+public:
+    explicit MirrorIngressFailureLog(bool wallpaper=false):wallpaper_(wallpaper){}
+    Json observe(const Json& envelope,const char* stage,std::optional<Clock::time_point> at=std::nullopt) noexcept {
+        try {
+            const auto request=envelope.find("request");
+            if(request==envelope.end()||!request->is_object()||request->value("command",Json{})!=(wallpaper_?"wallpaper.context":"snapshot"))return nullptr;
+            const auto seq=request->find("contextSeq");
+            if(wallpaper_&&(request->value("visible",Json{})!=true||seq==request->end()||!seq->is_number_unsigned()||*seq>9007199254740991ull))return nullptr;
+            const auto revision=envelope.find("revision"),connection=envelope.find("connectionRevision");
+            if(revision==envelope.end()||!revision->is_number_unsigned()||connection==envelope.end()||!connection->is_number_unsigned())return nullptr;
+            unsigned receipt;
+            {
+                std::lock_guard lock(mutex_);
+                const auto now=at?*at:Clock::now();
+                if(!count_||now-windowStart_>=std::chrono::minutes{5}){windowStart_=now;count_=0;}
+                if(count_>=32)return nullptr;
+                receipt=++count_;
+            }
+            if(receipt==32)return {{"limitReached",true}};
+            Json detail={{"stage",stage},{"revision",*revision},{"connectionRevision",*connection}};
+            if(wallpaper_)detail["contextSeq"]=*seq;
+            else attachSnapshotRequestSource(detail,*request);
+            return mirrorIngressFailureFacts(detail,wallpaper_);
+        } catch (...) {return nullptr;}
+    }
+};
+
 inline Json record(const std::string& event,const Json& detail) {
     Json result={{"event",event}};
-    if(!detail.is_object())return result;
+    if(!detail.is_object())return result;    if(event=="mirror-snapshot-ingress-failed"||event=="mirror-wallpaper-context-ingress-failed"){
+        const auto facts=mirrorIngressFailureFacts(detail,event=="mirror-wallpaper-context-ingress-failed");
+        if(facts.is_object())result.update(facts);
+        return result;
+    }
+
     if(((event=="bootstrap-watch"&&detail.value("bootstrapStage",Json{})=="failed")||
         (event=="bootstrap"&&detail.value("ok",Json{})==false))&&
        detail.value("reason",Json{})=="mirror-bootstrap-cleanup-incomplete"){
@@ -336,6 +470,20 @@ inline Json record(const std::string& event,const Json& detail) {
             if(detail.contains(key)&&detail[key].is_boolean())result[key]=detail[key];
     }
     if(event=="startup-phase"){const auto startup=startupPhaseRecord(detail);return startup.is_object()?startup:result;}
+    if(event=="wallpaper-foreground-hint-queue"||event=="wallpaper-context-receipt-queue"){
+        result={{"event",event}};
+        if(const auto limit=detail.find("limitReached");limit!=detail.end()&&*limit==true){result["limitReached"]=true;return result;}
+        const auto* sequenceKey=event=="wallpaper-context-receipt-queue"?"contextSeq":"hintRevision";
+        const auto revision=detail.find(sequenceKey),queued=detail.find("queued");
+        if(revision!=detail.end()&&revision->is_number_unsigned()&&*revision<=9007199254740991ull&&
+           queued!=detail.end()&&queued->is_boolean()){
+            result[sequenceKey]=*revision;result["queued"]=*queued;
+        }
+        return result;
+    }
+    if(event=="mirror-snapshot-host-peer-rejected"||event=="mirror-wallpaper-host-peer-rejected"){
+        const auto rejected=hostPeerRejectionRecord(detail,event=="mirror-wallpaper-host-peer-rejected");return rejected.is_object()?rejected:result;
+    }
     if(event=="tdp-owner-settled"){const auto settled=tdpOwnerSettlementRecord(detail);return settled.is_object()?settled:result;}
     if(event=="steam-mode-settled"){
         const auto wake=detail.find("admissionWake");
@@ -377,6 +525,7 @@ inline Json record(const std::string& event,const Json& detail) {
         // Existing native document event only; no raw handle, URL or account.
         if(result.value("readOperation",std::string{})=="documents"){
             const auto natural=[&](const char* key,unsigned long long limit){return detail.contains(key)&&detail[key].is_number_unsigned()&&detail[key].get<unsigned long long>()<=limit;};
+            if(natural("readListenerQueries",0xffffffffull))result["readListenerQueries"]=detail["readListenerQueries"];
             if(result.value("readOk",false)&&natural("readTransportHeldTick",(std::numeric_limits<std::uint64_t>::max)()>>8)&&detail["readTransportHeldTick"]!=0u)
                 result["readTransportHeldTick"]=detail["readTransportHeldTick"];
             if(detail.contains("readThreadCpuKnown")&&detail["readThreadCpuKnown"].is_boolean()){
@@ -449,6 +598,15 @@ inline Json record(const std::string& event,const Json& detail) {
       "launchStage","launchMode","admissionRetry","admissionAttempts","admissionDetail","admissionElapsedMs","admissionNextRetryMs","admissionRecovery","deadlineMs","bootstrapStage","contextPid","contextCreated","contextGeneration","watching","ok","mutated","active","connected","steamKnown","steamRunning","steamDirectory","resourceDirectory","loaderPath","pluginPath","missingPath",
       "powerControlDirectory","directorySource","configuredOverride","logPath","createdSteamDebugMarker"})
       if(detail.contains(key)&&detail[key].is_primitive())result[key]=detail[key];
+    if(event=="connection-recovery"&&detail.contains("recoveryBudget"))try{
+        if(result.at("reason")=="decky-cleanup-budget-unavailable"){
+            const auto& stage=result.at("stage");
+            if(stage=="rebuild-ui-document"||stage=="reopen-bigpicture"){
+                auto facts=normalizeRecoveryBudget(detail.at("recoveryBudget"));
+                if(facts.is_object()&&facts.at("operation")==stage)result["recoveryBudget"]=std::move(facts);
+            }
+        }
+    }catch(...){} // An optional diagnostic must not suppress the action receipt.
     if(event=="bootstrap-watch"&&detail.value("bootstrapStage",Json{})=="official-socket-close"){
         const auto facts=ymcc::deckyhealth::officialSocketFacts(detail.value("officialSocketClose",Json{}));
         if(!facts.is_null()){
@@ -535,6 +693,19 @@ inline Json record(const std::string& event,const Json& detail) {
         // Exact framing/ownership facts. No paths, pipe payload or credentials.
         for(const auto* key:{"resourceWorkerDestroyed","resourceWorkerReplyReceived","resourceWorkerChildExitKnown","resourceWorkerChildCpuKnown"})
             if(detail.contains(key)&&detail[key].is_boolean())result[key]=detail[key];
+        if(result.contains("reason")&&result["reason"]=="resource-worker-cleanup-incomplete"&&
+           result.contains("resourceWorkerDestroyed")&&result["resourceWorkerDestroyed"]==false&&
+           detail.contains("resourceWorkerReturn")&&detail["resourceWorkerReturn"].is_object()){
+            const auto& facts=detail["resourceWorkerReturn"];
+            if(facts.contains("ownerReturned")&&facts["ownerReturned"].is_boolean()&&
+               facts.contains("readerReturned")&&facts["readerReturned"].is_boolean()&&
+               (!facts["ownerReturned"].get<bool>()||!facts["readerReturned"].get<bool>())){
+                Json clean={{"ownerReturned",facts["ownerReturned"]},{"readerReturned",facts["readerReturned"]}};
+                for(const auto* key:{"jobActiveProcesses","ownerStopError","readerStopError"})
+                    if(facts.contains(key)&&facts[key].is_number_unsigned()&&facts[key]<=4294967295ull)clean[key]=facts[key];
+                result["resourceWorkerReturn"]=std::move(clean);
+            }
+        }
         for(const auto* key:{"resourceWorkerReadError","resourceWorkerChildExitCode","resourceWorkerStartError","resourceWorkerSendError","resourceWorkerWaitError"})
             if(detail.contains(key)&&detail[key].is_number_unsigned()&&detail[key]<=4294967295ull)result[key]=detail[key];
         if(detail.contains("resourceWorkerElapsedMs")&&detail["resourceWorkerElapsedMs"].is_number_unsigned())
@@ -558,6 +729,14 @@ inline Json record(const std::string& event,const Json& detail) {
                 const auto* key="resourceWorkerInitialInspectElapsedMs";
                 if(detail.contains(key)&&detail[key].is_number_unsigned()&&detail[key]<=3600000ull)result[key]=detail[key];
             }
+        }
+        if(const auto spans=detail.find("resourceWorkerInspectWallMs");spans!=detail.end()&&spans->is_object()){
+            Json clean=Json::object();
+            for(const auto* key:{"loaderHashSetup","loaderOpen","loaderReadAndHash","packageCheck"}){
+                const auto value=spans->find(key);
+                if(value!=spans->end()&&value->is_number_unsigned()&&*value<=3600000ull)clean[key]=*value;
+            }
+            if(!clean.empty())result["resourceWorkerInspectWallMs"]=std::move(clean);
         }
         if(detail.contains("resourceWorkerCacheStep")&&detail["resourceWorkerCacheStep"].is_string()){
             const auto& step=detail["resourceWorkerCacheStep"].get_ref<const std::string&>();
@@ -682,6 +861,17 @@ inline Json record(const std::string& event,const Json& detail) {
             if(extraSlices!=detail.end()&&extraSlices->is_number_unsigned()&&*extraSlices>=1u&&*extraSlices<=2u)
                 result["modeTransportSleepInspectExtraSlices"]=*extraSlices;
         }
+        const auto backendProbeGap=detail.find("deckyBackendProbeGap");
+        if(backendProbeGap!=detail.end()&&backendProbeGap->is_string()&&
+           result.contains("launchMode")&&result.at("launchMode")=="bigpicture"&&!detail.contains("deckyBackendState")&&!detail.contains("deckyBackendConnected")&&
+           deckyfrontend::backendProbeGap(backendProbeGap->get_ref<const std::string&>())){
+            result["deckyBackendProbeGap"]=*backendProbeGap;
+            if(*backendProbeGap=="loader-not-present"&&detail.value("modeIdentityConfirmed",Json{})==true&&
+               detail.value("modeKnown",Json{})==true&&detail.value("modeRunning",Json{})==true){
+                const auto marker=detail.find("deckyFrontendMarkedLoaded");
+                if(marker!=detail.end()&&marker->is_boolean())result["deckyFrontendMarkedLoaded"]=*marker;
+            }
+        }
         const auto backendState=detail.find("deckyBackendState");
         if(backendState!=detail.end()&&backendState->is_string()&&deckyfrontend::backendState(backendState->get_ref<const std::string&>()))result["deckyBackendState"]=*backendState;
         const auto clientState=detail.find("deckyClientState");
@@ -729,6 +919,8 @@ inline Json record(const std::string& event,const Json& detail) {
         for(const auto* key:{"elapsedMs","targetCount","shortcutCount","verifiedCount","shortcutTargets","shortcutPending","slotCount","retryDelayMs"})if(detail.contains(key)&&detail[key].is_number_unsigned())result[key]=(std::min)(detail[key].get<unsigned long long>(),3600000ull);
         if(event=="wallpaper-inventory"&&detail.contains("shortcutRead")){const auto facts=shortcutReadRecord(detail["shortcutRead"]);if(facts.is_object())result["shortcutRead"]=facts;}
         if(event=="wallpaper-inventory"){
+            const auto awake=detail.find("awakeElapsedMs");
+            if(awake!=detail.end()&&awake->is_number_unsigned())result["awakeElapsedMs"]=(std::min)(awake->get<unsigned long long>(),3600000ull);
             // Ordered wire bits from InventoryOrigin in sharedGameMedia.ts. Reject unknown combinations.
             constexpr const char* names[]={"library-notice","page-hint","manual","enabled","power-recovery",
                 "steam-process","steam-account","steam-document","steam-mode","steam-revalidated"};
@@ -763,7 +955,7 @@ inline Json record(const std::string& event,const Json& detail) {
         if(detail.contains("loaderStopCause")&&detail["loaderStopCause"].is_string()){
             const auto& cause=detail["loaderStopCause"].get_ref<const std::string&>();
             for(const auto* known:{"job-create-failed","launch-failed","ownership-failed","environment-failed","runtime-stop","loader-exited",
-                "connection-recycle","connection-rebuild","connection-reopen","explicit-off","steam-unknown","steam-absent","wait-failed"})
+                "connection-recycle","connection-rebuild","connection-reopen","explicit-off","steam-unknown","steam-absent","wait-failed","launch-policy-blocked"})
                 if(cause==known){result["loaderStopCause"]=cause;break;}
         }
         if(detail.contains("loaderBirth100ns")&&detail["loaderBirth100ns"].is_string()){
@@ -793,15 +985,7 @@ inline Json record(const std::string& event,const Json& detail) {
             result["cleanupWorkerReadKind"]=detail["cleanupWorkerReadKind"];
         for(const auto* key:{"cleanupWorkerReplyReceived","readbackPending"})
             if(detail.contains(key)&&detail[key].is_boolean())result[key]=detail[key];
-        if(detail.contains("cleanupWorkerTiming")&&detail["cleanupWorkerTiming"].is_object()){
-            const auto& timing=detail["cleanupWorkerTiming"];
-            const auto valid=[&](const char* key){return timing.contains(key)&&timing[key].is_number_unsigned()&&timing[key]<=3600000ull;};
-            if(valid("workMs")&&valid("cleanupMs")){
-                Json measured={{"workMs",timing["workMs"]},{"cleanupMs",timing["cleanupMs"]}};
-                if(valid("childCpuMs"))measured["childCpuMs"]=timing["childCpuMs"];
-                result["cleanupWorkerTiming"]=std::move(measured);
-            }
-        }
+        if(auto timing=cleanupWorkerTimingRecord(detail,true);timing.is_object())result["cleanupWorkerTiming"]=std::move(timing);
     }
     if(event=="steam-mode-signal"){
         // The mode callback already reports both versions. Keep only bounded
@@ -823,6 +1007,8 @@ inline Json record(const std::string& event,const Json& detail) {
     }
     if(event=="plugin-build"&&detail.contains("buildId")&&validBuildId(detail["buildId"]))result["buildId"]=detail["buildId"];
     if(event=="prepare"||event=="environment") {
+        if(event=="prepare"&&detail.contains("resourcePrewarmDeferredForRestart")&&detail["resourcePrewarmDeferredForRestart"]==true)
+            result["resourcePrewarmDeferredForRestart"]=true;
         for(const auto* key:{"loaderExpectedSha256","loaderObservedSha256"})
             if(detail.contains(key)&&validBuildId(detail[key]))result[key]=detail[key];
         for(const auto* key:{"resourceCacheAvailable","resourceRepairAttempted","resourceWorkerDestroyed","resourceMaintenanceDeferred"})if(detail.contains(key)&&detail[key].is_boolean())result[key]=detail[key];
@@ -999,9 +1185,23 @@ inline Json failureRecord(const Json& detail,const ymcc::steamfailure::FailureCo
     row.update(ymcc::steamfailure::project(detail,context));
     try{if(context.phase==ymcc::steamfailure::Phase::Finished&&
         (context.operation==ymcc::steamfailure::Operation::RebuildDocument||context.operation==ymcc::steamfailure::Operation::ReopenBigPicture)){
-        if(context.operation==ymcc::steamfailure::Operation::RebuildDocument&&
-           detail.value("cleanupModeReadRetried",Json{})==true)
+        const auto handles=detail.find("cleanupWorkerHandles"),processes=detail.find("cleanupWorkerProcesses");
+        const bool workerReturned=detail.value("cleanupWorkerDestroyed",Json{})==true&&
+            handles!=detail.end()&&handles->is_number_unsigned()&&*handles==0u&&
+            processes!=detail.end()&&processes->is_number_unsigned()&&*processes==0u;
+        if(auto timing=cleanupWorkerTimingRecord(detail,workerReturned);timing.is_object())row["cleanupWorkerTiming"]=std::move(timing);
+        if(detail.value("cleanupModeReadRetried",Json{})==true)
             row["cleanupModeReadRetried"]=true;
+        if(context.operation==ymcc::steamfailure::Operation::RebuildDocument&&
+           detail.value("reason",Json{})=="decky-repair-context-changed"&&detail.value("ok",Json{})==false&&
+           detail.value("mutated",Json{})==false&&detail.value("uncertain",Json(false))==false&&
+           detail.value("cleanupNotStarted",Json{})==true){
+            const auto gap=detail.find("cleanupTargetGap");
+            if(gap!=detail.end()&&gap->is_string())for(const auto* label:{"document-unconfirmed","install-identity-unavailable",
+                "frontend-status-unavailable","frontend-not-loaded","frontend-proof-missing","frontend-proof-invalid",
+                "loader-version-incompatible","proof-read-failed"})
+                if(*gap==label){row["cleanupTargetGap"]=*gap;break;}
+        }
         if(context.operation==ymcc::steamfailure::Operation::ReopenBigPicture&&
            detail.value("reason",Json{})=="decky-bigpicture-reopened"&&detail.value("ok",Json{})==true&&
            detail.value("mutated",Json{})==true&&detail.value("uncertain",Json(false))==false){
@@ -1016,6 +1216,12 @@ inline Json failureRecord(const Json& detail,const ymcc::steamfailure::FailureCo
             const auto& label=socket->get_ref<const std::string&>();
             if(label=="unconfirmed"||deckyfrontend::backendState(label))row["cleanupPreflightBackendState"]=*socket;
         }
+        // Cancellation can leave the Steam action unconfirmed after all of
+        // the private worker's resources are gone. Report those facts separately.
+        if(detail.value("reason",Json{})=="decky-cleanup-cancelled-unconfirmed"&&
+           detail.value("ok",Json{})==false&&detail.value("uncertain",Json{})==true&&
+           detail.value("cleanupWorkerReplyReceived",Json{})==false&&workerReturned)
+            row["cleanupWorkerResourcesReturned"]=true;
         const auto returned=detail.find("cleanupWorkerReturn");
         if(detail.value("reason",Json{})=="decky-cleanup-worker-cleanup-incomplete"&&
            detail.value("ok",Json{})==false&&detail.value("uncertain",Json{})==true&&

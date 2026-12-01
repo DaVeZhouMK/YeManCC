@@ -24,11 +24,20 @@ const fixture = `
 import {createApp,h,ref,KeepAlive} from 'vue';
 import Component from './src/components/BatteryChargeSettings.vue';
 import * as model from './src/bridge/batteryCharge';
-import {getSharedPowerLifecycleDiagnostics} from './src/bridge/powerLifecycleState';
+import {getSharedPowerLifecycleDiagnostics,onSharedPowerLifecycle} from './src/bridge/powerLifecycleState';
+import {startForegroundPowerSourceRefresh} from './src/bridge/powerSource';
+window.__startPowerSource=()=>startForegroundPowerSourceRefresh(()=>{});
 window.__model=model;window.__powerDiagnostics=getSharedPowerLifecycleDiagnostics;
 window.__fixture={calls:[],state:null,defer:false,fail:false,failSet:false,pending:[],actualController:new URLSearchParams(location.search).get('actual-controller')==='1',power:{phase:'ready',generation:1,known:true,inputReady:true,hardwareWritesAllowed:true,publicationRevision:1,suspendSerial:0,observedNotificationSequence:1}};
 window.__publishPower=(generation,phase,notificationPending=false,suspendSerial=window.__fixture.power.suspendSerial,observedNotificationSequence=window.__fixture.power.observedNotificationSequence)=>{const f=window.__fixture;f.power={phase,generation,known:true,inputReady:phase==='ready',hardwareWritesAllowed:phase==='ready',notificationPending,suspendSerial,observedNotificationSequence,publicationRevision:f.power.publicationRevision+1};window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:structuredClone(f.power)}));};
-const fixtureApp=createApp({setup(){const shown=ref(true),version=ref(0);window.__show=v=>shown.value=v;window.__reset=v=>{window.__fixture.state=v;shown.value=true;version.value++};return()=>h(KeepAlive,{key:version.value},{default:()=>shown.value?h(Component):null})}});window.__destroy=()=>fixtureApp.unmount();fixtureApp.mount('#app');
+const stopReentry=onSharedPowerLifecycle(power=>{
+ const f=window.__fixture;
+ if(!f.reenterReady||power.phase!=='resuming')return;
+ f.reenterReady=false;
+ f.retiredAdmissionRevision=power.admissionRevision;
+ window.__publishPower(power.generation,'ready');
+});
+const fixtureApp=createApp({setup(){const shown=ref(true),version=ref(0);window.__show=v=>shown.value=v;window.__reset=v=>{window.__fixture.state=v;shown.value=true;version.value++};return()=>h(KeepAlive,{key:version.value},{default:()=>shown.value?h(Component):null})}});window.__destroy=()=>{fixtureApp.unmount();stopReentry()};fixtureApp.mount('#app');
 `;
 const ipcMock = `export const isNativeRuntime=true;export class IpcTimeoutError extends Error {} export function on(name,handler){const listener=event=>handler(event.detail);window.addEventListener('ipc:'+name,listener);return()=>window.removeEventListener('ipc:'+name,listener);}export async function invoke(cmd,args,options){const f=window.__fixture;f.calls.push({cmd,args,options});
 if(cmd==='power.lifecycle')return structuredClone(f.power);
@@ -304,6 +313,33 @@ try{
  await page.waitForFunction(()=>document.querySelector('.charge-status')?.textContent.includes('当前：80%'));
  assert.equal(await reads(),scopedReads+1,'the matched Ready starts one read without the fan/input write gate');
  assert.equal(await pendingApply.isEnabled(),true,'the battery host retains its independent admission');
+ const acdcReads=await reads();
+ await page.evaluate(()=>{
+  window.__stopPowerSource=window.__startPowerSource();
+  const {generation,suspendSerial,observedNotificationSequence}=window.__fixture.power;
+  for(const name of ['power.sourceChanged','power.acChanged','power.sourceHeartbeat'])window.dispatchEvent(new CustomEvent('ipc:'+name,{detail:{known:true,ac:true,generation,revision:1,suspendSerial:suspendSerial-1,observedNotificationSequence:observedNotificationSequence-1}}));
+ });
+ await page.waitForTimeout(40);
+ assert.equal(await reads(),acdcReads,'old AC/DC events cannot restart charge reads after a newer Ready');
+ await page.evaluate(()=>{
+  const {generation,suspendSerial,observedNotificationSequence}=window.__fixture.power;
+  window.dispatchEvent(new CustomEvent('ipc:power.sourceChanged',{detail:{known:true,ac:true,generation,revision:2,suspendSerial,observedNotificationSequence}}));
+ });
+ await page.waitForTimeout(40);
+ assert.equal(await reads(),acdcReads+1,'a current AC/DC transition preserves the charge read');
+ await page.evaluate(()=>{
+  const {generation,suspendSerial,observedNotificationSequence}=window.__fixture.power;
+  window.dispatchEvent(new CustomEvent('ipc:power.sourceHeartbeat',{detail:{known:true,ac:false,generation,revision:3,suspendSerial,observedNotificationSequence}}));
+ });
+ await page.waitForTimeout(40);
+ assert.equal(await reads(),acdcReads+2,'a current heartbeat continues the read after a missed unplug notification');
+ await page.evaluate(()=>{
+  const {generation,suspendSerial,observedNotificationSequence}=window.__fixture.power;
+  for(const name of ['power.sourceChanged','power.acChanged','power.sourceHeartbeat'])window.dispatchEvent(new CustomEvent('ipc:'+name,{detail:{known:true,ac:false,generation,revision:3,suspendSerial,observedNotificationSequence}}));
+  window.__stopPowerSource();
+ });
+ await page.waitForTimeout(40);
+ assert.equal(await reads(),acdcReads+2,'delayed plug notifications and heartbeat duplicates cannot repeat the read');
  cases.push('new scope fences old charge data and matching readback restarts the local observer once');
  await page.evaluate(()=>window.__fixture.deferSet=true);
  await choose('100%');await pendingApply.click();
@@ -362,6 +398,40 @@ try{
   assert.equal(await pendingApply.isEnabled(),true,'current readback returns Apply control');
   cases.push(`${boundary} resumes battery observation during a retired Apply preflight without replaying it`);
  }
+ await page.evaluate(()=>{window.__fixture.defer=true;window.dispatchEvent(new Event('focus'));});
+ await page.waitForFunction(()=>window.__fixture.pending.length===1);
+ const reentryReads=await reads(), reentryWrites=await writes();
+ const reentered=await page.evaluate(()=>{
+  const f=window.__fixture;
+  const oldRead=f.calls.findLast(c=>c.cmd==='battery.charge.get');
+  f.defer=false;
+  f.state={...f.state,currentLimit:80,requestedLimit:80};
+  f.reenterReady=true;
+  window.__publishPower(f.power.generation,'resuming');
+  return {revision:f.retiredAdmissionRevision,aborted:oldRead.options?.signal?.aborted};
+ });
+ assert.ok(reentered.revision>0,'the production source must observe loss of admission');
+ assert.equal(reentered.aborted,true,'same-scope Ready must retire the old battery read before it replies');
+ await page.waitForFunction(()=>document.querySelector('.charge-status')?.textContent.includes('当前：80%'));
+ await page.evaluate(()=>{const f=window.__fixture;f.pending.shift()({...f.state,currentLimit:50});
+  window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{...f.power,publicationRevision:f.power.publicationRevision+1}}));});
+ await page.waitForTimeout(40);
+ assert.match(await panel.textContent(),/当前：80%/,'a late read cannot overwrite the replacement');
+ assert.equal(await reads(),reentryReads+1,'readmission replaces the read once; publication revision alone does not refresh');
+ assert.equal(await writes(),reentryWrites,'readmission never submits a charge action');
+ cases.push('same-scope reentrant Ready retires the missed pause read and refreshes once without replaying writes');
+ await page.evaluate(()=>{window.__fixture.fail=true;window.dispatchEvent(new Event('focus'));});await page.waitForTimeout(40);
+ const repairStart=await reads(), repairWrites=await writes();
+ for(const ms of [1600,5100,15100]){await page.clock.runFor(ms);await page.waitForTimeout(30);}
+ assert.equal(await reads(),repairStart+3,'the existing retry budget is exhausted before the newer Ready');
+ const advanceReady=()=>page.evaluate(()=>{const p=window.__fixture.power;window.__publishPower(p.generation,'ready',false,p.suspendSerial,p.observedNotificationSequence+1);});
+ await advanceReady();await page.waitForTimeout(40);
+ assert.equal(await reads(),repairStart+4,'a newer same-scope Ready should repair one exhausted charging read');
+ await advanceReady();await page.clock.runFor(60000);await page.waitForTimeout(40);
+ assert.equal(await reads(),repairStart+4,'a failed repair cannot renew the retry budget');
+ assert.equal(await writes(),repairWrites,'Ready repair is read-only');
+ await page.evaluate(()=>{window.__fixture.fail=false;});
+ cases.push('new same-scope Ready repairs one exhausted charging read without renewing the retry budget');
  await page.evaluate(()=>{window.__fixture.defer=true;window.dispatchEvent(new Event('focus'))});await page.waitForTimeout(30);const destroyedReads=await reads();await page.evaluate(()=>window.__destroy());
  await page.evaluate(v=>{const f=window.__fixture;f.defer=false;for(const done of f.pending.splice(0))done(v);for(const name of ['focus','ipc:window.focus','ipc:window.restored','ipc:power.resumed'])window.dispatchEvent(new CustomEvent(name,{detail:{generation:10}}));},state);
  await page.clock.runFor(120000);await page.waitForTimeout(40);assert.equal(await reads(),destroyedReads);assert.equal(await panel.count(),0);const powerAfterUnmount=await page.evaluate(()=>window.__powerDiagnostics());assert.equal(powerAfterUnmount.subscriberCount,0);assert.equal(powerAfterUnmount.active,false);assert.equal(powerAfterUnmount.read.retryTimerActive,false);cases.push('unmount removes owned event listeners and timer; late read and wake cannot recreate the card or refresh');

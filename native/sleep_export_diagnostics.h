@@ -78,6 +78,7 @@ struct CaptureFinalization {
 struct CaptureLoopTiming {
     bool observed=false;
     std::uint64_t setupThroughResumeElapsedMs=0,loopElapsedMs=0;
+    std::uint64_t waitTimeoutCount=0,waitTimeoutElapsedMs=0;
     struct Pipe {
         bool emptyPeekObserved=false,nonemptyPeekObserved=false;
         bool emptyReadObserved=false,bytesReadObserved=false;

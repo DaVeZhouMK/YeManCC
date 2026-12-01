@@ -139,6 +139,12 @@ const publicationStart=main.indexOf('(protectionLocked ? ymcc::virtualOutputPubl
 const publicationCompare=record('actual virtual-output publication comparison',publicationStart,publicationEnd);
 const publicationAssignStart=main.indexOf(snapshotVersionEnabled?'    publishedVirtualOutputCache.assign(':'    publishedVirtualOutput = virtualOutput;',publicationAt);
 const publicationAssign=record('actual virtual-output owning assignment',publicationAssignStart,main.indexOf('    publishedBackendFault =',publicationAssignStart));
+const inputReceiptScopeTest=selectedCases.includes('input-receipt-public-power-scope');
+const inputReceiptStart=main.indexOf('    using InputReceiptScope =',main.indexOf('static void gamepadReadStateUnlocked('));
+const inputReceiptBefore=inputReceiptScopeTest?between('input receipt capture','    using InputReceiptScope =','    const json& virtualOutput = virtualOutputRuntimeSnapshot(live, statusSourceWindow);',inputReceiptStart):'';
+const inputReceiptAfter=inputReceiptScopeTest?between('input receipt revalidation','    InputReceiptScope inputReceiptScope{};','    // Event-only protection edges.',inputReceiptStart):'';
+const scopeWireAt=main.indexOf('    if (inputReceiptScope[0]) state["inputReceiptPowerScope"] = inputReceiptScope;',publicationAt);
+const inputReceiptWire=inputReceiptScopeTest?record('input receipt wire scope',scopeWireAt,main.indexOf('\n',scopeWireAt)):'';
 fs.writeFileSync(path.join(out,'source-ranges.json'),JSON.stringify(ranges,null,2)+'\n');
 const allocationBody=fs.readFileSync(path.join(frozen,'tools/controller_snapshot_wire_selftest.cpp'),'utf8').split('static thread_local bool trackAlloc=false;')[1]?.split('#include "baseline.inc"')[0];
 assert(allocationBody,'Original allocation counter body missing');
@@ -238,8 +244,9 @@ ${inactiveFrame}
 struct XINPUT_GAMEPAD {std::uint16_t wButtons=0;std::uint8_t bLeftTrigger=0,bRightTrigger=0;std::int16_t sThumbLX=0,sThumbLY=0,sThumbRX=0,sThumbRY=0;};
 static struct {ymcc::sleeppower::SharedPowerV1 sharedPower;unsigned physicalReaderPid=0,physicalReaderPacket=0,physicalReaderActualSlot=4;unsigned long long physicalReaderSequence=0;XINPUT_GAMEPAD physicalReaderRawPad{};unsigned long long readAttemptSequence=0,readPowerGeneration=0,readMsiSourceRevision=0;ULONGLONG readStartedTick=0,readCompletedTick=0;unsigned readTopologyGeneration=0,readIdentityGeneration=0;bool readContextStable=false;} g_inputCaptureGamepadSnapshot;
 static ULONGLONG mockReadStarted=0;static unsigned long long mockReadPower=0;static unsigned mockReadTopology=0;
+static unsigned mockReceiptPhase=0, mockReceiptSequence=0;
 static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t bytes){
- if(!out||bytes!=sizeof(*out))return 0;*out={};out->generation=mockReadPower;out->publicationRevision=1;out->flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;return 1;
+ if(!out||bytes!=sizeof(*out))return 0;*out={};out->generation=mockReadPower;out->publicationRevision=1;out->phase=mockReceiptPhase;out->observedNotificationSequence=mockReceiptSequence;out->flags=ymcc::sleeppower::kKnown|(mockReceiptPhase?ymcc::sleeppower::kNotificationPending:ymcc::sleeppower::kHardwareAllowed);return 1;
 }
 static ymcc::VirtualOutputSourceWindow captureProduction(){
     ymcc::sleeppower::SharedPowerV1 diagnosticReadSharedPower;
@@ -342,6 +349,17 @@ ${decision}
 static unsigned assertions=0,failed=0;static json cases=json::array(),presentationReceipts=json::array();
 static void require(bool ok,const char* message){++assertions;if(!ok)throw std::runtime_error(message);}
 static json snap(bool live=true){return virtualOutputRuntimeSnapshot(live,mockSourceWindow);}
+${inputReceiptScopeTest?`
+static json inputReceiptPowerProjection(bool interrupt) {
+${inputReceiptBefore}
+    if (interrupt) ++mockReceiptSequence;
+${inputReceiptAfter}
+    json state={{"changed",inputReceiptScope!=publishedInputReceiptScope}};
+${inputReceiptWire}
+    publishedInputReceiptScope=inputReceiptScope;
+    return state;
+}
+`:''}
 static json statusChurnReceipts=json::array(),statusConstructionReceipts=json::array(),inactiveFrameConstructionReceipts=json::array();
 static bool publicationEquivalentProduction(const json& virtualOutput,const json& publishedVirtualOutput){
  ${snapshotVersionEnabled?'g_virtualOutputSnapshotVersion.invalidate(); ymcc::virtualOutputPublication::PublishedCache publishedVirtualOutputCache;':''}
@@ -531,6 +549,22 @@ int main(){
  test("msi-off-return-unconfirmed-unchanged",[]{configureProduction("disabled",false);mockMsi=true;g_msiOwnedReturnWorking.store(true);g_msiOwnedReturnFailed.store(true);require(snap(false)["reason"]=="physical-return-pending","active return precedes old failure");g_msiOwnedReturnWorking.store(false);require(snap(false)["reason"]=="physical-return-unconfirmed","settled unconfirmed preserved");});
  test("hid-and-locked-xbox-admission-not-changed",[]{configureProduction("steamdeck",true);dead();admissionProduction();require(queueCalls==1&&!waiting(),"HID source-less allowance unchanged");reset();dead();g_xinputPhysicalSourceLocked=true;admissionProduction();require(queueCalls==1&&!waiting(),"locked Xbox source-less allowance unchanged");reset();dead();g_msiDinputRouteDinputArmed.store(true);admissionProduction();require(queueCalls==1&&!waiting(),"managed route allowance unchanged");});
  test("zero-power-cannot-establish-wait",[]{dead();mockPower=0;admissionProduction();require(!waiting(),"unknown power cannot create durable pending");});
+ ${inputReceiptScopeTest?`
+ test("input-receipt-public-power-scope",[]{
+  mockReadPower=4;mockReceiptSequence=7;
+  const auto first=inputReceiptPowerProjection(false);
+  require(first.at("inputReceiptPowerScope")==json::array({4,0,7}),"serialize the actual admitted scope");
+  require(first.at("changed").get<bool>(),"first admitted snapshot publishes");
+  require(!inputReceiptPowerProjection(false).at("changed").get<bool>(),"identical scope does not republish");
+  const auto racing=inputReceiptPowerProjection(true);
+  require(!racing.contains("inputReceiptPowerScope"),"ingress during observation prevents stamping old proof");
+  mockReceiptPhase=1;
+  require(!inputReceiptPowerProjection(false).contains("inputReceiptPowerScope"),"pending suspend has no proof scope");
+  mockReceiptPhase=0;
+  const auto ready=inputReceiptPowerProjection(false);
+  require(ready.at("changed").get<bool>()&&ready.at("inputReceiptPowerScope")==json::array({4,0,8}),"new scope publishes even with same generation");
+ });
+ `:''}
  test("steady-status-no-extra-host-blocking-or-publication",[]{
   publicationMemoBoundaryCases();
   const auto first=snap();const auto blocks=g_inputHostMx.blocks;bool same=true;

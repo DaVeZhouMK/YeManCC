@@ -92,7 +92,7 @@ if(hardeningOnly||readyAdmissionOnly){
   const trainer=fs.readFileSync(path.join(root,'src/bridge/trainerLifecycle.ts'),'utf8');
   const guard='if (recoveryPending) return; // Only this recovery\'s fresh read may resume trainer work.';assert(trainer.includes(guard));
   await expectRejected('remove trainer fresh-read gate',()=>runTrainerPowerHardeningCases({lifecycleSource:trainer.replace(guard,''),test:async(name,fn)=>{if(name.includes('publication during recovery'))await fn();}}),/publication cannot resume Auto before authoritative read/);
-  assert.deepEqual(pin(),before,'source drift during directed execution');assert.equal(checks.length,6);assert.equal(negatives.length,2);
+  assert.deepEqual(pin(),before,'source drift during directed execution');assert.equal(checks.length,7);assert.equal(negatives.length,2);
   const result={pass:true,selection:'hardening-only',checks,negatives,legacy14Executed:0,legacy27Executed:0,sourceHashes:before,elapsedMs:performance.now()-started,scope:'Actual shared source, trainer lifecycle, Auto and Recovery; inert IPC/files/DOM/logical time; no system or product operations'};
   if(out){fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'ui-power-hardening.json'),JSON.stringify(result,null,2),{flag:'wx'});}console.log(JSON.stringify(result));
  }catch(error){if(out){fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,'ui-power-hardening-failure.json'),JSON.stringify({pass:false,checks,negatives,sourceHashes:before,elapsedMs:performance.now()-started,error:String(error),stack:error.stack},null,2),{flag:'wx'});}throw error;}

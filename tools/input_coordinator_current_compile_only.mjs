@@ -13,6 +13,7 @@ import fs from 'node:fs';import path from 'node:path';import crypto from 'node:c
 import {readVirtualControllerSource,replaceUniqueSourceText} from './virtual_controller_runtime_source.mjs';
 import {terminal26RuntimeLayout} from './ymcc_sim/global/controller-coordinator-pipe/r3-terminal26-runtime-layout.mjs';
 import {terminal26NativeSourceProfileFiles,reviewedTerminal26ProductSourceSuccessor,reviewedTerminal26MsiCleanupHeader,pairTerminal26MsiPolicyProducts,admitTerminal26MsiPolicyTopology,pairTerminal26MsiPolicyFixture,pairTerminal26MsiPolicyIo} from './input_coordinator_terminal26_source_profile.mjs';
+import {terminal29ExternalPriorityTopology} from './input_coordinator_terminal29_source_profile.mjs';
 import {pairMsiJointPsWake} from './fixtures/input_coordinator_lifecycle/msi_joint_source.mjs';
 import {bindDeniedTouchpadInput} from './fixtures/input_coordinator_lifecycle/denied_touchpad_input.mjs';
 import {bindLifecycleBusDiscovery} from './fixtures/input_coordinator_lifecycle/compiler_inputs.mjs';
@@ -123,19 +124,28 @@ export function bindCurrentOrdinarySwitchFixturePorts(source,{managedInputContra
 export function bindCurrentOrdinarySwitchTopology(source,header,{managedInputContract,productPolicySuccessor}={}){
  if(managedInputContract!=='current105-terminal26-sdk-lifetime-compact-v1'&&managedInputContract!=='current105-terminal29-shared-input-power-v1')return {source,substitution:null};
  const hash=value=>crypto.createHash('sha256').update(value).digest('hex');
+ const headerSha=hash(header);
+ let symbol='externalPriorityUsbPortKind';
+ let port='\n if(fixtureOrdinarySwitchCliScope)return fixtureRogDeferredUsbPortKind(root);\n';
  if(managedInputContract==='current105-terminal29-shared-input-power-v1'){
-  if(productPolicySuccessor!==undefined||hash(header)!=='36c79886fec9c48f1aa98faa3af01c6c5b9085d0517d1224bcc384f867e05655')throw Error('CURRENT_SWITCH_TERMINAL29_TOPOLOGY_PIN_CHANGED');
+  const updated=headerSha===terminal29ExternalPriorityTopology.sha256;
+  if(productPolicySuccessor!==undefined||(!updated&&headerSha!=='36c79886fec9c48f1aa98faa3af01c6c5b9085d0517d1224bcc384f867e05655'))throw Error('CURRENT_SWITCH_TERMINAL29_TOPOLOGY_PIN_CHANGED');
+  if(updated){
+   // Both the compatibility wrapper and the new read-only path reach this leaf.
+   symbol='externalPriorityUsbPortKindWithEvidence';
+   port='\n if(fixtureOrdinarySwitchCliScope){if(!evidence && (desiredAccess==0 || desiredAccess==GENERIC_WRITE))return fixtureRogDeferredUsbPortKind(root);fixtureCountForbiddenIo("unexpected-USB-topology-query-form");throw std::logic_error("unexpected-USB-topology-query-form");}\n';
+  }
  }else if(productPolicySuccessor!==undefined)admitTerminal26MsiPolicyTopology(header,productPolicySuccessor);
- else if(hash(header)!=='bd7f452113f16779c38793f1207976e268ee370ae7c94ff4184143bbb7e1aeb5')throw Error('CURRENT_SWITCH_TOPOLOGY_HEADER_PIN_CHANGED');
- const original=extract(header,'externalPriorityUsbPortKind').code,brace=original.indexOf('{');
- const changed=original.slice(0,brace+1)+'\n if(fixtureOrdinarySwitchCliScope)return fixtureRogDeferredUsbPortKind(root);\n'+original.slice(brace+1);
+ else if(headerSha!=='bd7f452113f16779c38793f1207976e268ee370ae7c94ff4184143bbb7e1aeb5')throw Error('CURRENT_SWITCH_TOPOLOGY_HEADER_PIN_CHANGED');
+ const original=extract(header,symbol).code,brace=original.indexOf('{');
+ const changed=original.slice(0,brace+1)+port+original.slice(brace+1);
  const adapted=replaceUniqueSourceText(header,original,changed,'ordinary-switch-read-only-topology-leaf');
  const inline=adapted.replace(/^#pragma once/m,'// pragma once: private TU topology header');
  const include='#include "external_controller_priority_runtime.h"';
  const output=replaceUniqueSourceText(source,include,inline,'ordinary-switch-existing-topology-header');
  if(output.replace(inline,()=>include)!==source)throw Error('CURRENT_SWITCH_TOPOLOGY_INCLUDE_INVERSE');
  if(adapted.replace(changed,()=>original)!==header)throw Error('CURRENT_SWITCH_TOPOLOGY_BODY_INVERSE');
- return {source:output,substitution:{symbol:'externalPriorityUsbPortKind',source:'native/external_controller_priority_runtime.h',sourceSha256:hash(header),beforeSha256:hash(original),afterSha256:hash(changed),
+ return {source:output,substitution:{symbol,source:'native/external_controller_priority_runtime.h',sourceSha256:headerSha,beforeSha256:hash(original),afterSha256:hash(changed),
   scope:'Existing native ordinary switch read-only OS topology leaf; opt-in controlled internal-port input only, complete production header and nonselected body preserved',inverseVerified:true}};
 }
 // Cheap read-only generation checks precede the full source/tool batch.
@@ -335,6 +345,8 @@ function preflightSharedPowerCompileSources({sourceRoot,managedInputContract,run
  const psLocate=extract(fs.readFileSync(path.join(sourceRoot,'tools/fixtures/input_coordinator_lifecycle/ps_wake_cases.inc'),'utf8'),'fixturePsLocate');
  const guarded=guardCurrentSteam(source,{sourceRoot,managedInputContract});
  if(!guarded.nativeGuardProvenance||guarded.substitutions.length!==3)throw Error('CURRENT26_THREE_THROW_ONLY_GUARDS_REQUIRED');
+ const topologyHeader=fs.readFileSync(path.join(sourceRoot,terminal29ExternalPriorityTopology.relative),'utf8');
+ bindCurrentOrdinarySwitchTopology(source,topologyHeader,{managedInputContract});
  const data=currentLifecycleLogBoundary(sourceRoot,{managedInputContract});
  const {discoveryCode,maskCode}=currentXinputDiscovery(source);
  const busDiscovery=bindLifecycleBusDiscovery(discoveryCode+'\n'+maskCode);

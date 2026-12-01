@@ -61,6 +61,7 @@ def fixed_build_environment(source, run):
     temp.mkdir()
     env = dict(SystemRoot=str(windows), windir=str(windows), ComSpec=tools['commandProcessor']['path'],
                TEMP=str(temp), TMP=str(temp), VSLANG='1033', WindowsSDKVersion=sdk.pop(),
+               VSCMD_SKIP_SENDTELEMETRY='1', VSCMD_DISABLE_VCTIP='1',
                PATH=os.pathsep.join(map(str, (compiler.parent, windows / 'System32', windows))),
                INCLUDE=os.pathsep.join(map(str, include)), LIB=os.pathsep.join(map(str, lib)))
     return compiler, env, pins, include, lib, tools

@@ -250,12 +250,17 @@ public:
             if(reason!=28||!latestExit_.continuing||latestExit_.sessionEnded)return {};
             // A paired power-source successor may arrive first with the same timestamp.
             if(entry.at>=at){
-                if(entry.reason!=28||entry.at-at>20000000||entry.generation!=generation)return {};
+                if(entry.reason!=28||entry.at-at>20000000||entry.generation!=generation||
+                   !sameKnownKernelId(entry.identity.boot,latestExit_.identity.boot)||
+                   !sameKnownKernelId(entry.identity.boot,entries_[1].identity.boot))return {};
                 entry=entries_[1];
             }
         }else if(!latestExit_.sessionEnded)return {};
         if(!longScreenOffEntryReason(entry.reason,continuingAcSegment)||!entry.at||entry.at>=at||
-           entry.generation>generation||generation-entry.generation>1||systemWake>=entry.at||
+           entry.generation>generation||generation-entry.generation>1||
+           unknownBoundaryGeneration_>=entry.generation||systemWake>=entry.at||
+           !sameKnownKernelId(entry.identity.boot,latestExit_.identity.boot)||
+           !sameKnownKernelId(entry.identity.scenarioV2,latestExit_.identity.scenarioV2)||
            exits_[1].at>entry.at)return {};
         const auto elapsedUs=(at-entry.at)/10;
         // Accommodate Windows starting session accounting slightly after its 506.

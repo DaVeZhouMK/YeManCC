@@ -35,7 +35,7 @@ template<class... Args> static void traceLogTry(const char*,Args&&...) noexcept 
 static void publishSharedPowerLifecycle(const char*){g_sharedPowerPublicationRevision.fetch_add(1);}
 static HWND g_hwnd=nullptr;
 static void sleepPowerPostResumeCommit(HWND,unsigned long long){++terminalPosts;}
-static void steamAppearancePublicReady(unsigned long long) noexcept {}
+static bool steamAppearancePublicReady(unsigned long long,const ymcc::sleeppower::SharedPowerV1*) noexcept {return true;}
 [[maybe_unused]] static void deckySidebarRecheckRepeatedCommit(unsigned long long,uint64_t,uint64_t) noexcept {}
 static RecoveryStateSnapshot* g_recoveryStateView=nullptr;
 static std::mutex g_recoveryStateMx;
@@ -146,7 +146,7 @@ struct RecoveryMappingScope {
     HANDLE mapping=nullptr;RecoveryStateWithPower* full=nullptr;SnapshotChannel channel;bool legacy=false,prefixOnly=false;
     explicit RecoveryMappingScope(bool old=false,bool powerPrefix=false):legacy(old),prefixOnly(powerPrefix){
         recoveryFixtureNow=100000;nativeGate=true;moveNativeAuthority=false;revokeDuringCapture=false;terminalPosts=0;recoveryDispatchStorage=configuredRecoveryDispatch();
-        g_systemSleeping=false;g_lastWakeTick=0;g_lastSuspendTick=0;g_recoveryPowerObservationSerial=0;g_recoveryPowerAppliedSerial=0;
+        g_systemSleeping=false;g_lastWakeTick=0;g_lastSuspendTick=0;g_recoveryPowerObservationSerial=0;g_recoveryPowerAppliedSerial=0;g_recoveryLastSuspendSerial=0;g_recoveryLastLocalResumeSerial=0;
         g_powerLifecycle=PowerLifecycle::Ready;g_powerGeneration=7;clearPowerResumeReady();g_sgLatestSleepEntryFileTime=0;
         g_sgResumeClassification.generation=0;g_sgWakeClassificationBlockedGeneration=0;
         g_exitRequested=false;g_inputReady=false;g_recoveryResumeCommit.record({6,1,90000});g_lastPowerResumeCommitTick=90000;
@@ -239,11 +239,11 @@ struct RecoveryGuardConsumer {
     Options options;HANDLE process=nullptr;SnapshotChannel channel;const std::wstring emptyLog;
     std::wstring log;ymcc::sleeppower::RecoveryTerminationPermit terminationPermit;RecoveryOps ops;unsigned spawns=0;
     explicit RecoveryGuardConsumer(OwnRecoveryGuardChild& child){
-        recoveryFixtureNow=100000;g_systemSleeping=false;g_lastWakeTick=0;g_lastSuspendTick=0;g_recoveryPowerObservationSerial=0;g_recoveryPowerAppliedSerial=0;g_recoveryLastSuspendSerial=0;
+        recoveryFixtureNow=100000;g_systemSleeping=false;g_lastWakeTick=0;g_lastSuspendTick=0;g_recoveryPowerObservationSerial=0;g_recoveryPowerAppliedSerial=0;g_recoveryLastSuspendSerial=0;g_recoveryLastLocalResumeSerial=0;
         options.pid=child.pid;process=child.process;
         ops.processAlive=[&]{return processAlive(process);};ops.waitTargetExit=[&]{return targetTerminationSettled(process);};
         ops.ownerProbe=[] {return OwnerProbe{};};ops.spawnTarget=[&]{++spawns;return true;};ops.now=ops.uiNow=[]{return recoveryFixtureNow;};ops.sleep=[](DWORD ms){recoveryFixtureNow+=ms;};
-        ops.restartPower=[&](const std::function<void()>& launch){return withRecoveryRestartPower(terminationPermit,launch);};
+        ops.restartPower=[&](const std::function<void(std::uint64_t)>& action){return withRecoveryRestartPower(terminationPermit,action);};
 #include "recovery-final-gate.generated.h"
 #include "recovery-terminate-target.generated.h"
     }
@@ -511,6 +511,75 @@ int runRecoverySharedPowerCases(int argc,char** argv){
         recoveryCheck(result==RoundResult::Stop&&suspended&&resumed&&service.spawns==1&&guardKernelCalls==calls+1,
                       "one proved restart resumes after wake, without a second kill");
         recoveryCheck(!probedDuringHold,"no owner probe is repeated while the replacement is suspended");
+    });
+    const auto restartAfterReorderedCallbacks=[](bool sameTick,bool reverseTicks=false){
+        OwnRecoveryGuardChild child(true,true);
+        RecoveryGuardConsumer service(child);
+        RecoveryEpisodeState episode;
+        auto observation=service.observation();
+        observation.heartbeatFresh=false;
+        const auto calls=guardKernelCalls;
+        unsigned probes=0;
+        bool deferredBeforePair=false,launchedBeforeGrace=false;
+        const std::function<void()> resumeBeforeApply=[&]{
+            if(!sameTick)++recoveryFixtureNow;
+            powerNotifyCallback(nullptr,PBT_APMRESUMEAUTOMATIC,nullptr);
+            deferredBeforePair=service.ops.restartPower({})==RecoveryRestartPower::Deferred;
+        };
+        service.ops.ownerProbe=[&]{
+            if(++probes==1){
+                recoveryCheck(WaitForSingleObject(child.process,0)==WAIT_OBJECT_0,"the original target exited before the reordered callback pair");
+                ++recoveryFixtureNow;
+                const std::function<void()> resumeBeforeTick=[&]{resumeBeforeApply();++recoveryFixtureNow;};
+                if(reverseTicks) recoveryBeforeTick=&resumeBeforeTick;
+                else recoveryBeforeLocalPowerLock=&resumeBeforeApply;
+                powerNotifyCallback(nullptr,PBT_APMSUSPEND,nullptr);
+                if(reverseTicks)recoveryCheck(g_lastSuspendTick>g_lastWakeTick,"an earlier Suspend receipt can sample a later tick");
+            }
+            return OwnerProbe{};
+        };
+        service.ops.sleep=[](DWORD ms){recoveryFixtureNow+=ms;};
+        service.ops.spawnTarget=[&]{
+            launchedBeforeGrace=g_systemSleeping||recoveryFixtureNow-g_lastWakeTick.load()<kWakeGraceMs;
+            ++service.spawns;
+            return true;
+        };
+        const auto result=recoveryDecisionRound(observation,episode,service.ops,L"");
+        recoveryCheck(deferredBeforePair&&!g_systemSleeping&&!launchedBeforeGrace,"a Resume alone cannot launch and the earlier Suspend cannot relatch sleep");
+        recoveryCheck(result==RoundResult::Stop&&service.spawns==1&&probes==2&&guardKernelCalls==calls+1,
+            "a completed reordered pair resumes the original replacement once after grace and a fresh owner probe");
+    };
+    cases.emplace_back("restart-owner-release-reordered-callbacks-retain-suspend",[&]{restartAfterReorderedCallbacks(false);});
+    cases.emplace_back("restart-owner-release-reordered-callbacks-share-tick",[&]{restartAfterReorderedCallbacks(true);});
+    cases.emplace_back("restart-owner-release-reordered-tick-sampling",[&]{restartAfterReorderedCallbacks(false,true);});
+    cases.emplace_back("restart-owner-probe-cannot-cross-completed-sleep",[]{
+        OwnRecoveryGuardChild child(true,true);
+        RecoveryGuardConsumer service(child);
+        RecoveryEpisodeState episode;
+        auto observation=service.observation();
+        observation.heartbeatFresh=false;
+        const auto calls=guardKernelCalls;
+        const auto start=recoveryFixtureNow;
+        unsigned probes=0,probesAtLaunch=0;
+        service.ops.ownerProbe=[&]{
+            if(++probes==1){
+                recoveryCheck(WaitForSingleObject(child.process,0)==WAIT_OBJECT_0,"only an exited target can reach the owner scan");
+                ++recoveryFixtureNow;
+                powerNotifyCallback(nullptr,PBT_APMSUSPEND,nullptr);
+                ++recoveryFixtureNow;
+                powerNotifyCallback(nullptr,PBT_APMRESUMEAUTOMATIC,nullptr);
+                recoveryFixtureNow+=kWakeGraceMs;
+                return OwnerProbe{}; // A result sampled before the newer power cycle.
+            }
+            OwnerProbe current;
+            current.port8765Found=probes==2;
+            return current;
+        };
+        service.ops.spawnTarget=[&]{probesAtLaunch=probes;++service.spawns;return true;};
+        const auto result=recoveryDecisionRound(observation,episode,service.ops,L"");
+        recoveryCheck(probesAtLaunch==3,"a pre-sleep release cannot bypass the new scope's owner or port check");
+        recoveryCheck(result==RoundResult::Stop&&service.spawns==1&&guardKernelCalls==calls+1&&
+            recoveryFixtureNow-start<kOwnerReleaseWaitMs,"fresh release resumes the same restart within its original budget");
     });
     cases.emplace_back("restart-unmatched-or-revoked-power-cannot-launch",[]{
         for(const bool revoke:{false,true}){

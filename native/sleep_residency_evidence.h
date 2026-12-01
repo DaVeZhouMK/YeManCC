@@ -146,6 +146,20 @@ inline json makeEvidence(const std::string& xml) {
         else assessment = "software-residency-only";
     }
     result["assessment"] = assessment;
+    // Audio accounting is an independent clue, not a blocker or a Sleep verdict.
+    json audio = json::object();
+    if (const auto it = data.values.find("AudioPlaying");
+        it != data.values.end() && !data.duplicates.count(it->first)) {
+        const auto flag = trim(it->second);
+        if (flag == "true" || flag == "1") audio["playing"] = true;
+        else if (flag == "false" || flag == "0") audio["playing"] = false;
+    }
+    if (const auto it = data.values.find("AudioPlaybackInUs");
+        it != data.values.end() && !data.duplicates.count(it->first) && validDuration) {
+        const auto playback = unsignedValue(it->second);
+        if (playback && *playback <= *duration) audio["playbackUs"] = *playback;
+    }
+    if (!audio.empty()) result["windowsAudio"] = std::move(audio);
     return result;
 }
 

@@ -115,6 +115,7 @@ function appStartupConsumer(f,{restoreBoot,onStage,beginReadback=f.beginPowerRea
   restorePerformanceScheduleIfConfigured:async(...args)=>{const entry={options:Object.fromEntries(Object.entries(args[1]??{}).map(([key,value])=>[key,typeof value==='function'?'[live callback]':clone(value)])),intentAtCall:args[1]?.completedStartupIntent?.()??null};restores.push(entry);try{const result=await f.schedule.restorePerformanceScheduleIfConfigured(...args);entry.result=result;return result}catch(error){entry.error=String(error);throw error}},
   window:{setTimeout:(run,ms)=>{timers.push({run,ms});return timers.length}},refreshPerformanceScheduleCoreMode:refreshCore,
   getSharedPowerLifecycle:f.readRuntimePower,sharedPowerWriteScope:f.powerWriteScope,resumeLifecycleActive:true,
+  sharedPowerOperationKey:f.sharedPowerOperationKey,
   applyProgramControls:async()=>{fallbacks.push('legacy-no-owner-fallback')},console:{warn:(...args)=>warnings.push(args.map(String)),log:console.log},
  });
  return {...module,events,timers,warnings,restores,fallbacks,reconciles,watch};
@@ -355,7 +356,26 @@ export async function verifyPowerSchemes({output}={}){
  });
 
 
- await check('app-startup/delayed-core-stays-in-original-scope',async()=>{
+ for(const boundary of ['same-scope-readmission','metadata-only'])await check('app-startup/boot-readback/'+boundary,async()=>{
+  const initial={known:true,phase:'ready',hardwareWritesAllowed:true,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
+  const ports={lifecycle:initial},f=fixture({mode:'auto',ports});
+  f.actualReconcile=actualPowerReconcile(f,ports,extractions);
+  let calls=0,read=false;
+  const off=f.observePower(state=>{
+   if(state.notificationPending)f.publishRuntimePower({notificationPending:false,publicationRevision:4});
+  });
+  const app=appStartupConsumer(f,{restoreBoot:async()=>{++calls},onStage:async()=>settle(f,true),readNativePower:async()=>{
+   const state=f.readRuntimePower();
+   if(!read){read=true;f.publishRuntimePower({publicationRevision:3,...(boundary==='same-scope-readmission'?{notificationPending:true}:{})});}
+   return state;
+  }},extractions);
+  try{
+   await app.run();assert(read,'boot must use the Native readback');
+   assert.equal(calls,boundary==='metadata-only'?1:0,'retired boot read must not start the scene');
+  }finally{off();app.stop();f.runtime.stopGamePolicyRuntime()}
+ });
+
+ for(const boundary of ['new-scope','same-scope-readmission','metadata-only'])await check('app-startup/delayed-core/'+boundary,async()=>{
   const initial={known:true,phase:'ready',hardwareWritesAllowed:true,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
   const ports={lifecycle:initial},f=fixture({mode:'auto',ports}),called=[];
   f.actualReconcile=actualPowerReconcile(f,ports,extractions);
@@ -365,13 +385,18 @@ export async function verifyPowerSchemes({output}={}){
   }},extractions);
   try{
    await app.run();assert.equal(app.timers.length,1);assert.equal(app.timers[0].ms,3000);
-   f.publishRuntimePower({generation:3,suspendSerial:3,observedNotificationSequence:3,publicationRevision:3});
+   if(boundary==='new-scope')f.publishRuntimePower({generation:3,suspendSerial:3,observedNotificationSequence:3,publicationRevision:3});
+   else if(boundary==='same-scope-readmission'){
+    f.publishRuntimePower({notificationPending:true,publicationRevision:3});
+    f.publishRuntimePower({notificationPending:false,publicationRevision:4});
+   }else f.publishRuntimePower({publicationRevision:3});
    await settle(f,true);clear(f);app.timers[0].run();await settle(f,true);
-   assert.deepEqual(called,[{scope:[2,2,2],result:false}]);assert.deepEqual(f.hardwareWrites,[]);
+   if(boundary==='metadata-only')assert.equal(called.length,1);
+   else {assert.deepEqual(called,[]);assert.deepEqual(f.hardwareWrites,[]);}
   }finally{app.stop();f.runtime.stopGamePolicyRuntime()}
  });
 
- for(const boundary of ['native-read','scheme-read'])await check('actual-app/scheme-change/reject-superseded-'+boundary,async()=>{
+ for(const boundary of ['native-read','scheme-read','same-scope-native-read','same-scope-scheme-read'])await check('actual-app/scheme-change/reject-superseded-'+boundary,async()=>{
   const initial={known:true,phase:'ready',hardwareWritesAllowed:true,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
   const ports={lifecycle:initial},f=fixture({mode:'auto',ports});
   f.actualReconcile=actualPowerReconcile(f,ports,extractions);
@@ -380,16 +405,22 @@ export async function verifyPowerSchemes({output}={}){
   let triggered=false;
   const app=appStartupConsumer(f,{restoreBoot:async()=>{},onStage:async()=>settle(f,true),readNativePower:async()=>{
    const reading=f.readRuntimePower();
-   if(triggered&&boundary==='native-read'){triggered=false;advance();}
+   if(triggered&&boundary.endsWith('native-read')){
+    triggered=false;
+    if(boundary.startsWith('same-scope'))f.publishRuntimePower({notificationPending:true,publicationRevision:3});else advance();
+   }
    return reading;
   }},extractions);
   try{
    await app.run();
    f.runtime.stopGamePolicyRuntime();
-   const off=f.observePower();
+   const off=f.observePower(state=>{
+   if(boundary.startsWith('same-scope')&&state.notificationPending)f.publishRuntimePower({notificationPending:false,publicationRevision:4});
+  });
    try{
     await settle(f,true);clear(f);
-    if(boundary==='scheme-read')ports.beforeSchemeActiveRead=async()=>{ports.beforeSchemeActiveRead=undefined;advance();};
+    if(boundary.endsWith('scheme-read'))ports.beforeSchemeActiveRead=async()=>{ports.beforeSchemeActiveRead=undefined;
+     if(boundary.startsWith('same-scope'))f.publishRuntimePower({notificationPending:true,publicationRevision:3});else advance();};
     triggered=true;
     const previous=app.restores.length;
     await app.events.get('power.schemeChanged')();

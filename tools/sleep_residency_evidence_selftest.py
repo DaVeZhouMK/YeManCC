@@ -74,6 +74,7 @@ cpp=project/'tools/sleep_residency_evidence_selftest.cpp'
 export_inputs=[project/'native/sleep_export_diagnostics.h',project/'native/sleep_export_diagnostics_native.inc',project/'tools/fixtures/sleep_residency/sleep_export_harness.inc']
 export_inputs += [project/name for name in ['native/log_ai_index.h', 'native/screen_touchpad_log_scope.h', 'native/log_export_evidence.h', 'native/buffered_domain_log.h', 'native/log_jsonl_boundary.h', 'tools/input_pipe_test_allocation_fault.h']]
 export_inputs += [project/'native'/name for name in (
+    'oem_key_catalog_log.h','hidhide_snapshot_target_log.h','log_snapshot_state.h',
     'gamepad_backend_cost_json.h','gamepad_backend_cost.h','ui_gamepad_cycle_log.h','input_idle_scope.h',
     'input_signal_activity_log_scope.h','input_edge_log_scope.h','input_source_readback_log_scope.h',
     'virtual_adaptation_journal_scope.h','common_frame_log_scope.h','native_process_cost.h','monitor_detail_log.h',

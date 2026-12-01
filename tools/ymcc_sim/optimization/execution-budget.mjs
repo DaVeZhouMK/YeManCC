@@ -53,8 +53,9 @@ const scanSourceIdentity=(files,deadline,expected)=>{
    }
   }catch(error){
    if(expired())break;
-   if(!expected)throw error;
    readErrors.push({path:file,code:error.code??'SOURCE_READ_FAILED'});
+   // Preflight cannot admit a worker once any mandatory input is unreadable.
+   if(!expected)break;
   }finally{if(fd!==undefined)fs.closeSync(fd);}
   if(expired())break;
  }
@@ -119,7 +120,7 @@ export async function runWithWallBudget(args,{repoRoot,coreRoot,workerEntry,budg
    result.actualPassedThisRun=null;
    const businessFailure=result.workerStatus&&/^(FAIL|TIMEOUT)(?:_|$)/.test(result.workerStatus);
    const primaryProcessFailure=/^FAIL(?:_|$)/.test(originalStatus)&&Number.isInteger(result.processExitCode)&&result.processExitCode!==0&&!result.guardRecordingDiagnostic;
-   if(result.status!=='TIMEOUT'&&!businessFailure&&!primaryProcessFailure){result.status='INCOMPLETE_RECORDING';result.exitCode=Number.isInteger(result.processExitCode)&&result.processExitCode!==0?result.processExitCode:10;}
+   if(result.status!=='TIMEOUT'&&originalStatus!=='FAIL_RESOURCE_RETURN'&&!businessFailure&&!primaryProcessFailure){result.status='INCOMPLETE_RECORDING';result.exitCode=Number.isInteger(result.processExitCode)&&result.processExitCode!==0?result.processExitCode:10;}
   };
   mark();record(path.join(runDir,'execution-budget.json'),result,'final-envelope',true);mark();
   if(result.recording)console.error('YMCC_EXECUTION_RECORDING_FAILED '+JSON.stringify({schemaVersion:1,runDir,status:result.status,exitCode:result.exitCode,processStarted:result.processStarted,processExitCode:result.processExitCode,errors:recordingErrors,guardRecordingDiagnostic:result.guardRecordingDiagnostic??null,ownedJobObservation:result.ownedJob?{jobAssigned:result.ownedJob.jobAssigned,jobDisposed:result.ownedJob.jobDisposed,childExitedBeforeReturn:result.ownedJob.childExitedBeforeReturn,activeProcessesFinal:result.ownedJob.activeProcessesFinal,zeroObservedBeforeDispose:result.ownedJob.zeroObservedBeforeDispose,cleanupError:result.ownedJob.cleanupError}:null,originalClassification:result.originalClassification}));
@@ -131,13 +132,18 @@ export async function runWithWallBudget(args,{repoRoot,coreRoot,workerEntry,budg
   return finishRecording(result);
  }
  const pre=scanSourceIdentity(sourceFiles,deadline),sourcePins=pre.pins;
- if(pre.metadata.timedOut||performance.now()>=deadline-cleanupReserveMs){
-  const result={schemaVersion:1,status:'TIMEOUT',runDir,budgetMs,cleanupReserveMs,wallMs:performance.now()-started,exitCode:124,processExitCode:null,processStarted:false,launchError:null,timedOut:true,timeoutPhase:pre.metadata.timedOut?'source-identity-pre':'worker-admission',ownedJob:null,ownedJobVerified:false,sourcePins,sourceDrift:[],sourceReadErrors:[],sourceIdentity:{status:'INCOMPLETE',pre:pre.metadata,post:null},sourceClosureComplete:false,sourceIdentityScope:'Wrapper, guard, runner and explicitly supplied entry/additional inputs only; transitive worker/domain closure is not established here',workerStatus:null,workerEvidenceError:null,workerActualPassedThisRun:null,partialEvidencePreserved:true,actualPassedThisRun:null,scope:originalDomain?'original-domain':'optimized-adapters',fixtureScope:'Original selected adapters/domain only; process exit and deadline are not acceptance',fullProductAcceptance:false};
+ const timeoutPhase=pre.metadata.timedOut?'source-identity-pre':performance.now()>=deadline-cleanupReserveMs?'worker-admission':null;
+ if(timeoutPhase||!pre.metadata.complete){
+  const result={schemaVersion:1,status:timeoutPhase?'TIMEOUT':'INCOMPLETE_IDENTITY_READ',runDir,budgetMs,cleanupReserveMs,wallMs:performance.now()-started,exitCode:timeoutPhase?124:10,processExitCode:null,processStarted:false,launchError:null,timedOut:timeoutPhase!==null,timeoutPhase,ownedJob:null,ownedJobVerified:false,resourceZeroVerified:false,sourcePins,sourceDrift:[],sourceReadErrors:pre.readErrors,sourceIdentity:{status:'INCOMPLETE',pre:pre.metadata,post:null},sourceClosureComplete:false,sourceIdentityScope:'Wrapper, guard, runner and explicitly supplied entry/additional inputs only; transitive worker/domain closure is not established here',workerStatus:null,workerEvidenceError:null,workerActualPassedThisRun:null,partialEvidencePreserved:true,actualPassedThisRun:null,scope:originalDomain?'original-domain':'optimized-adapters',fixtureScope:'Original selected adapters/domain only; process exit and deadline are not acceptance',fullProductAcceptance:false};
   const completed=finishRecording(result);
   console.log(JSON.stringify({status:result.status,runDir,budgetMs,wallMs:result.wallMs,deadlineEnforced:false}));
   return completed;
  }
- const processResult=await runProcess(powershell,['-NoLogo','-NoProfile','-NonInteractive','-File',helper,'-ProgramPath',executable,'-ArgumentsPath',argumentsFile,'-DeadlineEpochMs',String(context.deadlineEpochMs),'-CleanupReserveMs',String(cleanupReserveMs),'-DeadlineReceiptPath',guardReceipt],{cwd:repoRoot,env:process.env,timeoutMs:Math.max(1,Math.floor(budgetMs-(performance.now()-started)))});
+ const globalEntry=path.join(repoRoot,'tools/ymcc_sim/global/cli.mjs');
+ const guardedGlobal=originalDomain&&(command.legacyGlobalDispatch===true||
+  (command.args[0]&&path.relative(globalEntry,path.resolve(repoRoot,command.args[0]))===''));
+ const env=guardedGlobal?{...process.env,YMCC_SIM_GLOBAL_DISPATCH_DEADLINE_MS:String(context.deadlineEpochMs-cleanupReserveMs-Math.min(1000,cleanupReserveMs))}:process.env;
+ const processResult=await runProcess(powershell,['-NoLogo','-NoProfile','-NonInteractive','-File',helper,'-ProgramPath',executable,'-ArgumentsPath',argumentsFile,'-DeadlineEpochMs',String(context.deadlineEpochMs),'-CleanupReserveMs',String(cleanupReserveMs),'-DeadlineReceiptPath',guardReceipt],{cwd:repoRoot,env,timeoutMs:Math.max(1,Math.floor(budgetMs-(performance.now()-started))),boundTimedOutOutput:true});
  record(path.join(runDir,'budget.stdout.log'),processResult.stdout??'','captured-stdout');record(path.join(runDir,'budget.stderr.log'),processResult.stderr??'','captured-stderr');
  const guardRecordingDiagnostic=readGuardRecordingDiagnostic(processResult);
  let worker=null,plan=null,guard=null,workerReadError=null;
@@ -146,6 +152,8 @@ export async function runWithWallBudget(args,{repoRoot,coreRoot,workerEntry,budg
  const workerValid=validWorker(worker,runDir),workerEvidenceError=originalDomain?null:workerReadError??(workerValid?null:'INVALID_SCHEMA');
  const ownedJobVerified=object(guard)&&guard.schemaVersion===1&&guard.jobDisposed===true&&Number.isInteger(guard.childPid)&&guard.childPid>0&&guard.exitCode===processResult.exitCode&&guard.deadlineEpochMs===context.deadlineEpochMs&&guard.cleanupReserveMs===cleanupReserveMs&&typeof guard.deadlineExpired==='boolean'&&guard.status===(guard.deadlineExpired?'TIMEOUT':guard.exitCode===0?'EXITED':'FAILED');
  const resourceZeroVerified=ownedJobVerified&&guard.resourceObservationVersion===1&&guard.jobAssigned===true&&guard.childExitedBeforeReturn===true&&guard.zeroObservedBeforeDispose===true&&guard.activeProcessesFinal===0&&Number.isInteger(guard.jobQueryCount)&&guard.jobQueryCount>0&&guard.cleanupError===null;
+ const resourceNaturalZeroVerified=resourceZeroVerified&&guard.activeProcessesBeforeCleanup===0&&guard.terminationRequested===false&&guard.terminationSucceeded===false;
+ const forcedReclaim=ownedJobVerified&&guard.resourceObservationVersion===1&&(guard.terminationRequested===true||guard.activeProcessesBeforeCleanup>0);
  const processTimeout=processResult.timedOut||processResult.exitCode===124||guard?.deadlineExpired===true||(!originalDomain&&workerValid&&/^TIMEOUT(?:_|$)/.test(worker.status));
  const ended=Number.isInteger(processResult.exitCode)&&!processResult.signal&&!processResult.launchError&&ownedJobVerified;
  const nonPassWorker=workerValid&&nonPassStatus.test(worker.status)&&worker.status!=='NOT_RUN_NO_RELEASE_BUGS';
@@ -164,11 +172,16 @@ export async function runWithWallBudget(args,{repoRoot,coreRoot,workerEntry,budg
  else if(workerValid&&worker.status==='EXPLICIT_FULL_DELEGATED'&&worker.exitCode!==processResult.exitCode)status='INCOMPLETE_RESULT';
  else if(workerValid)status=worker.status;
  else status=workerReadError==='MISSING'&&validPlan(plan,args)?'PLAN_ONLY':'INCOMPLETE_RESULT';
+ // A clean root exit does not make guard-enforced descendant cleanup a successful run.
+ if(forcedReclaim&&processResult.exitCode===0&&['ORIGINAL_DOMAIN_EXITED','PASS_SELECTED_SCOPE','COMPLETE_WITH_CACHED_REFERENCES','EXPLICIT_FULL_DELEGATED','PLAN_ONLY','NOT_RUN_NO_RELEASE_BUGS'].includes(status))status='FAIL_RESOURCE_RETURN';
  const exitCode=timeout?124:!ended?2:processResult.exitCode!==0?processResult.exitCode:/^FAIL(?:_|$)/.test(status)?2:/^(BLOCKED|INCOMPLETE|NOT_RUN)(?:_|$)/.test(status)&&status!=='NOT_RUN_NO_RELEASE_BUGS'?10:0;
  const result={schemaVersion:1,status,runDir,budgetMs,cleanupReserveMs,wallMs:performance.now()-started,exitCode,processExitCode:processResult.exitCode,processStarted:true,launchError:processResult.launchError??null,timedOut:timeout,timeoutPhase:processTimeout?'owned-process':post.metadata.timedOut?'source-identity-post':timeout?'final-classification':null,ownedJob:guard,ownedJobVerified,sourcePins,sourceDrift,sourceReadErrors,sourceIdentity,sourceClosureComplete:false,sourceIdentityScope:'Wrapper, guard, runner and explicitly supplied entry/additional inputs only; transitive worker/domain closure is not established here',workerStatus:worker?.status??null,workerEvidenceError,workerActualPassedThisRun:originalDomain||!workerValid||!ended?null:worker.summary?.actualPassedThisRun??null,partialEvidencePreserved:true,actualPassedThisRun:originalDomain||!workerValid||!ended||timeout||!post.metadata.complete||sourceDrift.length?null:worker.summary?.actualPassedThisRun??null,scope:originalDomain?'original-domain':'optimized-adapters',fixtureScope:'Original selected adapters/domain only; process exit and deadline are not acceptance',fullProductAcceptance:false};
  if(guardRecordingDiagnostic)result.guardRecordingDiagnostic=guardRecordingDiagnostic;
+ if(processResult.timeoutOutput)result.processTimeoutOutput={...processResult.timeoutOutput,pid:processResult.pid??null,signal:processResult.signal??null};
  result.resourceZeroVerified=resourceZeroVerified;
- result.resourceProofScope=resourceZeroVerified?'Current guard observed this owned Job at activeProcesses=0 before disposal; not product handles or device return.':'No complete current owned-Job zero observation; legacy disposal proof is not resource-return acceptance.';
+ result.resourceNaturalZeroVerified=resourceNaturalZeroVerified;
+ if(forcedReclaim)result.actualPassedThisRun=null;
+ result.resourceProofScope=resourceNaturalZeroVerified?'Current guard observed this owned Job naturally at activeProcesses=0; not product handles or device return.':resourceZeroVerified?'Current guard observed owned-Job zero before disposal without proof of natural exit; not product handles or device return.':'No complete current owned-Job zero observation; legacy disposal proof is not resource-return acceptance.';
  const completed=finishRecording(result,processResult);
  if(processResult.stdout)process.stdout.write(processResult.stdout);if(processResult.stderr)process.stderr.write(processResult.stderr);
  console.log(JSON.stringify({status:result.status,runDir,budgetMs,wallMs:result.wallMs,deadlineEnforced:ownedJobVerified}));
@@ -181,7 +194,9 @@ export function validateLegacyRequest(request,repoRoot){
  if(!request||request.schemaVersion!==1||request.kind!=='ymcc-legacy-domain-budget'||!domains.includes(request.domain)||!Array.isArray(request.arguments)||request.arguments.length<2||request.arguments.length>1024||request.arguments.some(a=>typeof a!=='string'||a.includes('\0'))||request.arguments[0]!=='-Domain'||request.arguments[1]!==request.domain)throw Error('LEGACY_BUDGET_REQUEST_INVALID');
  if(typeof request.executable!=='string'||!path.isAbsolute(request.executable)||!['pwsh.exe','powershell.exe'].includes(path.basename(request.executable).toLowerCase()))throw Error('LEGACY_BUDGET_POWERSHELL_REQUIRED');
  const entry=path.join(repoRoot,'tools/ymcc_sim/ymcc_sim.ps1');
- return {entry,budgetMs:validateWallBudget(request.budgetMs),command:{executable:request.executable,args:['-NoLogo','-NoProfile','-NonInteractive','-File',entry,...request.arguments],sourceInputs:[entry]}};
+ const legacyGlobalDispatch=request.domain==='global';
+ const sourceInputs=legacyGlobalDispatch?[entry,path.join(repoRoot,'tools/ymcc_sim/domains/global/global_domain.ps1'),path.join(repoRoot,'tools/ymcc_sim/global/cli.mjs')]:[entry];
+ return {entry,budgetMs:validateWallBudget(request.budgetMs),command:{executable:request.executable,args:['-NoLogo','-NoProfile','-NonInteractive','-File',entry,...request.arguments],sourceInputs,legacyGlobalDispatch}};
 }
 export async function runLegacyRequest(request,{repoRoot=path.resolve(import.meta.dirname,'../../..'),coreRoot=simulationCorePath()}={}){
  const selected=validateLegacyRequest(request,repoRoot);

@@ -124,7 +124,8 @@ async function refresh() {
       (runtime.applied !== 'rtss' || runtime.rtssTemplate !== prefs.rtssTemplate || runtime.rtssScale !== prefs.rtssScale);
     failed.value = !props.previewOnly && mismatch;
     status.value = props.previewOnly ? '浏览器示例预览 · 不接硬件、不修改输出' : mismatch ?
-      'RTSS 运行状态与已保存的模板或大小不一致；已保留设置，请重新应用监控。' :
+      (runtime.applied === 'unknown' ? 'RTSS 当前输出未确认；已保留设置，请重新应用监控。' :
+       'RTSS 运行状态与已保存的模板或大小不一致；已保留设置，请重新应用监控。') :
       '自定义监控按所选条件显示；数据由 YMCC 统一数据层提供。';
   } catch (error) { if (active && epoch === readEpoch) { applied.value = 'unknown'; status.value = '读取失败：' + String(error); failed.value = true; } }
   finally { if (active && epoch === readEpoch) { loading.value = false; if(props.overviewOnly)emit('ready'); } }
@@ -249,7 +250,7 @@ function chooseDataPreset(value: string | number) {
   prefs.ymcc.fields = { ...prefs.ymcc.dataPresetFields[prefs.ymcc.dataPreset] };
   persist(false, true);
 }
-const resetPresetTitle = computed(() => '恢复'+editingTemplate.value+'模板默认配置：'+(editingTemplate.value==='A'?'简约':'精简')+'、轻量胶囊、整体大小'+Math.round(HUD_DEFAULT_TEMPLATE_SCALES[editingTemplate.value]*100)+'%');
+const resetPresetTitle = computed(() => '恢复'+editingTemplate.value+'模板默认配置：'+(editingTemplate.value==='A'?'简约、单行横版监控':'精简、轻量胶囊')+'、整体大小'+Math.round(HUD_DEFAULT_TEMPLATE_SCALES[editingTemplate.value]*100)+'%');
 async function resetTemplate() {
   if(templateControlsDisabled.value)return;
   const selected=editingTemplate.value;

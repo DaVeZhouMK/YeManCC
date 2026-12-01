@@ -238,6 +238,11 @@
       "maxLength": 96,
       "description": "Optional MSI current HID capability observation; absent when this route did not run. It is not device or consumer success proof."
     },
+    "LastHidOpenWin32Error": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
     "HidUsagePage": {
       "type": "integer",
       "minimum": 0,

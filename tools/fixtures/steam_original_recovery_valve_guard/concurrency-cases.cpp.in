@@ -56,6 +56,7 @@ HANDLE OpenProcess(DWORD,bool,DWORD){ports::step();return ports::s.openOk?reinte
 void CloseHandle(HANDLE){ports::step();}
 bool GetProcessMemoryInfo(HANDLE,PROCESS_MEMORY_COUNTERS*p,std::size_t){ports::step();p->WorkingSetSize=ports::s.memory;return ports::s.memoryOk;}
 void nativeRefreshGameRulesEpochFromDiskLocked(){++ports::s.ruleReads;ports::hit(ports::Point::Rules);if(ports::s.rulesError==1&&ports::s.ruleReads>=ports::s.failAtSnapshot)throw std::runtime_error("fixture rules metadata/read failure");}
+void nativeReconcileGameRulesLocked(bool){nativeRefreshGameRulesEpochFromDiskLocked();}
 std::vector<std::wstring> sgExcludes(){ports::step();if(ports::s.rulesError==2&&ports::s.ruleReads>=ports::s.failAtSnapshot)throw std::runtime_error("fixture rules configuration unavailable");return ports::s.black;}
 std::vector<std::wstring> sgGameWhitelist(){ports::step();if(ports::s.rulesError==3&&ports::s.ruleReads>=ports::s.failAtSnapshot)throw std::runtime_error("fixture rules configuration unavailable");return ports::s.white;}
 void sgReadRecognitionGameRules(std::vector<std::wstring>& excludes,std::vector<std::wstring>& whitelist){auto a=sgExcludes();auto b=sgGameWhitelist();excludes.swap(a);whitelist.swap(b);}
@@ -63,7 +64,7 @@ std::vector<std::wstring> nativeConfiguredGameExes(){ports::step();if(ports::s.r
 bool nativeMonitorExcluded(const std::wstring&){ports::step();return ports::s.excluded;}
 bool nativeIsConfiguredGameExe(const std::wstring& name,const std::vector<std::wstring>& list){ports::step();return std::find(list.begin(),list.end(),name)!=list.end();}
 NativeOnePidResult nativeScanGameOnePid(DWORD,const std::wstring&,const std::vector<std::wstring>&,const std::vector<std::wstring>&,const std::vector<std::wstring>&,NativeDetectedGame*out,bool*topologyChanged=nullptr){ports::step();++ports::s.scans;if(topologyChanged)*topologyChanged=false;if(!out)return NativeOnePidResult::Rejected;*out=ports::s.candidate;return out->pid?NativeOnePidResult::Ok:NativeOnePidResult::Rejected;}
-NativeDetectedGame nativeScanGame(DWORD,const std::vector<std::wstring>&,const std::vector<std::wstring>&,const std::vector<std::wstring>&,NativeGameDiscoveryState*discoveryState=nullptr,ULONGLONG*qualificationObservedAt=nullptr){ports::step();++ports::s.scans;if(discoveryState)*discoveryState=ports::s.discoveryState;if(qualificationObservedAt)*qualificationObservedAt=ports::s.qualificationObservedAt;if(ports::s.point==ports::Point::ScanComplete)ports::hit(ports::Point::ScanComplete);return ports::s.candidate;}
+NativeDetectedGame nativeScanGame(DWORD,const std::vector<std::wstring>&,const std::vector<std::wstring>&,const std::vector<std::wstring>&,NativeGameDiscoveryState*discoveryState=nullptr,ULONGLONG*qualificationObservedAt=nullptr,ULONGLONG*topologyDue=nullptr){ports::step();++ports::s.scans;if(discoveryState)*discoveryState=ports::s.discoveryState;if(qualificationObservedAt)*qualificationObservedAt=ports::s.qualificationObservedAt;if(topologyDue)*topologyDue=0;if(ports::s.point==ports::Point::ScanComplete)ports::hit(ports::Point::ScanComplete);return ports::s.candidate;}
 bool nativeScanGameConfiguredBest(const std::vector<std::wstring>&,const std::vector<std::wstring>&,const std::vector<std::wstring>&,NativeDetectedGame*){ports::step();++ports::s.scans;return false;}
 std::wstring nativeProcessWindowTitle(DWORD){ports::step();return L"Bluey";}
 static std::atomic<bool> g_updateGameDetected{true};
@@ -73,6 +74,7 @@ static unsigned long long fixturePower=7;
 static unsigned long long currentPowerGeneration(){return fixturePower;}
 namespace ymcc::gameInventory {static std::atomic<unsigned long long>invalidation{9};}
 static std::atomic<ULONGLONG>g_focusLightProofNotBefore{0};
+static std::atomic<ULONGLONG>g_focusLightSuspendProofAfter{0};
 enum class PowerLifecycle {Ready,Suspending,Resuming};
 static std::atomic<PowerLifecycle>g_powerLifecycle{PowerLifecycle::Ready};
 static std::atomic<bool>g_exitRequested{false};
@@ -84,6 +86,14 @@ struct FixtureDownloadControl {struct State{int operation=0;};State status(){ret
 static FixtureDownloadControl g_updateDownloadControl;
 static const std::wstring MONITOR_GAME_TARGET_JSON=L"owned-memory-only";
 static bool sgWriteMonitorSnapshotDurable(const std::wstring&,const std::string&){ports::step();++ports::s.publications;return ports::s.publicationOk;}
+// No real file identity is available to prove a reusable receipt in this fixture.
+namespace ymcc::monitorEmptyTarget {
+struct Key {unsigned long long identity,rules,power,inventory;};
+struct Receipt {
+ bool canDefer(const std::wstring&,bool,Key,ULONGLONG) const noexcept{return false;}
+ void record(bool,bool,Key,ULONGLONG,std::string) noexcept{}
+};
+}
 static void steamOriginalRecoveryTargetChanged(DWORD,ULONGLONG,const std::wstring&,unsigned long long){}
 static void gamepadSerialPostEvent(const char*,const json&){}
 static void steamGameLinkNotify(){}
@@ -436,8 +446,8 @@ static unsigned long long g_gameValveGeneration=0;
 static unsigned long long g_gameNoGameEpoch=1;
 std::mutex g_gameValveMx;
 static std::mutex g_gameValvePublishMx;
-static unsigned long long g_gameValvePublishedGeneration=0;
 static json nativeGameTargetJson(const NativeGameValveSnapshot& target);
+static unsigned long long g_gameValveSettledGeneration=0;
 static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>>g_gameValveObservation;
 @@CURRENT_PUBLISHER@@
 @@CURRENT_FUNCTIONS@@
@@ -445,8 +455,8 @@ static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>>g_gameValveObs
 @@OVERLAY_QUALIFICATION@@
 struct View{NativeDetectedGame game;unsigned long long generation=0,identity=0,rules=0;double selected=0,last=0;};
 template<class T> View viewOf(const T&t){View v{t.game,t.generation,0,t.rulesEpoch,t.selectedAtEpoch,t.lastSeenEpoch};if constexpr(requires{t.identityGeneration;})v.identity=t.identityGeneration;return v;}
-#define ADAPTER(TYPE,NS,CLEAR) struct TYPE{ \
- static void reset(){NS::g_gameValveTarget={};NS::g_gameValveGeneration=0;NS::g_gameValvePublishedGeneration=0;} \
+#define ADAPTER(TYPE,NS,CLEAR,WATERMARK) struct TYPE{ \
+ static void reset(){NS::g_gameValveTarget={};NS::g_gameValveGeneration=0;NS::WATERMARK=0;} \
  static View view(){return viewOf(NS::g_gameValveTarget);} \
  static void commit(const NativeDetectedGame&g,unsigned long long e=5){std::lock_guard lock(NS::g_gameValveMx);NS::nativeValveCommitLocked(g,e);} \
  static void touch(){std::lock_guard lock(NS::g_gameValveMx);NS::nativeValveTouchLocked();} \
@@ -455,8 +465,8 @@ template<class T> View viewOf(const T&t){View v{t.game,t.generation,0,t.rulesEpo
  static bool read(NativeDetectedGame*g,unsigned long long*n){return NS::nativeValveReadCurrentTarget(g,n);} \
  static auto& raw(){return NS::g_gameValveTarget;} \
 };
-ADAPTER(Old,frozen,frozen::nativeValveClearLocked())
-ADAPTER(New,production,production::nativeValveClearLocked(NativeGameDiscoveryState::Complete))
+ADAPTER(Old,frozen,frozen::nativeValveClearLocked(),g_gameValvePublishedGeneration)
+ADAPTER(New,production,production::nativeValveClearLocked(NativeGameDiscoveryState::Complete),g_gameValveSettledGeneration)
 #undef ADAPTER
 unsigned checks=0,cases=0,maxPortSteps=0;
 void check(bool okay,const std::string& why){++checks;if(!okay)throw std::runtime_error(why);}
@@ -577,7 +587,7 @@ void emptyObservations(){
  scenario("empty qualification inventory boundary advances generation",[&]{start();const auto first=acquire();++ymcc::gameInventory::invalidation;const auto next=acquire();check(next.generation>first.generation&&next.qualificationInventory==ymcc::gameInventory::invalidation.load()&&ports::s.publications==2,"inventory invalidation did not publish");});
  scenario("first empty generation is always published",[&]{start();auto& target=New::raw();target.discoveryState=NativeGameDiscoveryState::Complete;target.qualificationObservedAt=ports::s.qualificationObservedAt;target.qualificationRulesEpoch=g_gameRulesEpoch;target.qualificationPower=fixturePower;target.qualificationInventory=ymcc::gameInventory::invalidation;const auto next=acquire();check(next.generation>0&&ports::s.publications==1,"zero generation was coalesced");});
  scenario("zero qualification never acquires reusable idle proof",[&]{start();ports::s.qualificationObservedAt=0;const auto first=acquire(),next=acquire();check(next.generation>first.generation&&ports::s.publications==2&&!production::focusLightNoGameQualified(ports::s.tick),"zero qualification became cached idle proof");});
- scenario("failed empty write retries the same generation",[&]{start();ports::s.publicationOk=false;const auto first=acquire();check(production::g_gameValvePublishedGeneration==0&&ports::s.publications==1,"failed write advanced durable watermark");ports::s.publicationOk=true;const auto next=acquire();check(next.generation==first.generation&&ports::s.publications==2&&production::g_gameValvePublishedGeneration==first.generation,"same observed empty retry must preserve generation");acquire();check(ports::s.publications==2,"successful retry was not deduplicated");});
+ scenario("failed empty write retries the same generation",[&]{start();ports::s.publicationOk=false;const auto first=acquire();check(production::g_gameValveSettledGeneration==0&&ports::s.publications==1,"failed write advanced durable watermark");ports::s.publicationOk=true;const auto next=acquire();check(next.generation==first.generation&&ports::s.publications==2&&production::g_gameValveSettledGeneration==first.generation,"same observed empty retry must preserve generation");acquire();check(ports::s.publications==2,"successful retry was not deduplicated");});
  scenario("pending complete unavailable repair transitions remain visible",[&]{start();ports::s.discoveryState=NativeGameDiscoveryState::Pending;const auto pending=acquire();acquire();check(ports::s.publications==1&&g_updateGameDetected&&g_updateGameObservationTick==0,"pending became confirmed idle");ports::s.discoveryState=NativeGameDiscoveryState::Complete;const auto complete=acquire();check(complete.generation>pending.generation&&ports::s.publications==2&&!g_updateGameDetected&&g_updateGameObservationTick==ports::s.qualificationObservedAt,"pending to complete was coalesced");ports::s.rulesError=2;const auto unknown=acquire();check(unknown.discoveryState==NativeGameDiscoveryState::Unavailable&&unknown.generation>complete.generation&&g_updateGameDetected&&g_updateGameObservationTick==0,"unavailable inputs retained idle proof");ports::s.rulesError=0;const auto repaired=acquire();check(repaired.generation>unknown.generation&&ports::s.publications==4&&production::focusLightNoGameQualified(ports::s.tick),"repair failed to republish complete empty observation");});
  scenario("valid target heartbeats and return to empty remain unchanged",[&]{start();const auto empty=acquire();ports::s.candidate=original();const auto game=production::nativeValveAcquire();const auto firstGame=New::raw();check(game.pid==original().pid&&firstGame.generation>empty.generation&&firstGame.identityGeneration!=empty.identityGeneration,"empty to game lost identity boundary");production::nativeValveAcquire();check(New::raw().generation>firstGame.generation&&New::raw().identityGeneration==firstGame.identityGeneration&&ports::s.publications==3,"valid target heartbeat was suppressed");ports::s.identityOk=false;ports::s.candidate={};const auto gone=acquire();check(gone.generation>firstGame.generation&&gone.identityGeneration!=firstGame.identityGeneration&&ports::s.publications==4,"game exit did not publish empty state");});
  scenario("strict rejected PID is unavailable and never idle",[&]{start();const auto empty=acquire();production::NativeGameValveSnapshot rejected;const auto game=production::nativeValveAcquire(999,0,&rejected);check(!game.pid&&rejected.rejectedPreferredPid==999&&rejected.discoveryState==NativeGameDiscoveryState::Unavailable&&rejected.generation>empty.generation&&!production::focusLightNoGameQualified(ports::s.tick),"strict rejected PID reused complete empty proof");const auto next=acquire();check(next.generation>rejected.generation&&production::focusLightNoGameQualified(ports::s.tick),"normal discovery did not recover after strict rejection");});

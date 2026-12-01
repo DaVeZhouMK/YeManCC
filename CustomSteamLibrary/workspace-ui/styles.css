@@ -879,6 +879,15 @@
 .edit-detail-block .field:first-child {
   margin-top:0;
 }
+.edit-steam-state-row {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:8px;
+  min-height:40px;
+}
+#edit-remove-from-steam { color:#ffc3c8; }
 .edit-detail-block .game-action-summary {
   min-height:44px;
 }
@@ -893,7 +902,7 @@
 #steam-add-notice-modal button { min-height:44px; }
 .edit-form .modal-actions.edit-actions {
   display:grid;
-  grid-template-columns:repeat(5,minmax(0,1fr));
+  grid-template-columns:repeat(6,minmax(0,1fr));
   gap:10px;
   width:100%;
   margin:0;
@@ -909,7 +918,7 @@
   padding-inline:5px;
   white-space:nowrap;
 }
-.edit-form .modal-actions.edit-actions.has-launch-file { grid-template-columns:repeat(6,minmax(0,1fr)); }
+.edit-form .modal-actions.edit-actions.has-launch-file { grid-template-columns:repeat(7,minmax(0,1fr)); }
 .edit-launch-fields:not(.hidden) { display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px 12px;padding-block:8px; }
 .edit-launch-fields .field { min-width:0;margin:0; }
 .edit-launch-source-row { display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:6px;min-height:42px; }
@@ -920,6 +929,9 @@
 #edit-launch-script { overflow-wrap:anywhere; }
 .launch-action-buttons { grid-template-columns:repeat(4,minmax(0,1fr)); }
 .launch-action-buttons .button { min-width:0;padding-inline:4px;white-space:nowrap; }
+@media (min-width:701px) and (max-width:850px) {
+  .edit-form .modal-actions.edit-actions.has-launch-file { grid-template-columns:repeat(4,minmax(0,1fr)); }
+}
 @media (max-width:700px) {
   .edit-details-grid {
     grid-template-columns:1fr;

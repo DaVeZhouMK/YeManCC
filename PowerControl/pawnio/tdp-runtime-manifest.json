@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
   "status": "CURRENT_MAINLINE_REBUILT_SOURCE_BOUND_NOT_INSTALLED",
-  "builtAtUtc": "2026-11-24T04:27:40.6672979Z",
-  "helperSha256": "f5ee44488dfeb34948f90f93b0daa4b41b6b43f38fecb84f5e6eeca844cb2402",
+  "builtAtUtc": "2026-11-27T20:52:12.5072477Z",
+  "helperSha256": "d6b5c1240dbd1e4c053f911e493c8c9d8937efb61a16c778fe00eb98104f86f8",
   "pythonVersion": "3.13.14",
   "pyinstallerVersion": "6.13.0",
   "source": {
     "path": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\PowerControl\\pawnio\\YeManTdpCtl.py",
-    "sha256": "e15c980118a9f5a4cd1720fe3660e81c6f9a478af3468a7f792600e331d19734",
-    "bytes": 258187
+    "sha256": "b819ef5d280a5ef5d4f1cb6a433d98f8b3b956928be44c528e81b5341e9fd57c",
+    "bytes": 258814
   },
   "recipe": {
     "path": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\PowerControl\\pawnio\\YeManTdpCtl.spec",
@@ -21,46 +21,46 @@
     "bytes": 105696
   },
   "command": [
-    "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\UXTU-TdpBuild-20261031\\python313\\tools\\python.exe",
+    "G:/YeManCC-Work/Testing/YMCC/Workspace/UXTU-TdpBuild-20261031/python313/tools/python.exe",
     "-m",
     "PyInstaller",
     "--noconfirm",
     "--distpath",
-    "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\OptiGameCrossTest-20261124\\build-r5\\dist",
+    "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\SharedSleepLifecycle-20261112\\all-consumers\\20261128-tdp-retry-suspend-scope\\build\\dist",
     "--workpath",
-    "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\OptiGameCrossTest-20261124\\build-r5\\work",
+    "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\SharedSleepLifecycle-20261112\\all-consumers\\20261128-tdp-retry-suspend-scope\\build\\work",
     "YeManTdpCtl.spec"
   ],
   "analysisToc": {
-    "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\OptiGameCrossTest-20261124\\build-r5\\work\\YeManTdpCtl\\Analysis-00.toc",
-    "sha256": "e65055674bca427478da58ba42f8c0a1949d38b833f5b339251db7d7cf9100d0",
-    "bytes": 31281
+    "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\SharedSleepLifecycle-20261112\\all-consumers\\20261128-tdp-retry-suspend-scope\\build\\work\\YeManTdpCtl\\Analysis-00.toc",
+    "sha256": "5de1bb07504d7e9ff8072e8cd890278d82a005a3b36f9c1da9674ee8da7122ed",
+    "bytes": 34328
   },
   "sourceBinding": {
-    "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\OptiGameCrossTest-20261124\\build-r5\\TDP-HELPER-EMBEDDED-SOURCE-BINDING.json",
-    "sha256": "72ffc9ab2baa55eda51127ffe3179308a48be3634e8e27d6b9c40b33d80d91a5",
-    "bytes": 241
+    "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\SharedSleepLifecycle-20261112\\all-consumers\\20261128-tdp-retry-suspend-scope\\build\\embedded-source-and-fixture.json",
+    "sha256": "f98cdd221956a6c17335389e58bc0c208511ea70ae86a1be34aa7f23d58266c5",
+    "bytes": 381
   },
   "fixtureResults": {
-    "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\OptiGameCrossTest-20261124\\evidence-hardened\\REPORT.json",
-    "sha256": "4a56595f9d2581c51d195fc50a4cc91f25a17a5ffb011e6b55d91b5f2d143981",
-    "bytes": 1809
+    "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\SharedSleepLifecycle-20261112\\all-consumers\\20261128-tdp-retry-suspend-scope\\helper-green.log",
+    "sha256": "b9ecd2a4c2e0a0cfa17eca9a034e7af72be9a401f454f24b4e708aeb4da8a9d6",
+    "bytes": 86355
   },
   "files": [
     {
-      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\OptiGameCrossTest-20261124\\build-r5\\dist\\YeManTdpCtl\\YeManTdpCtl.exe",
-      "sha256": "f5ee44488dfeb34948f90f93b0daa4b41b6b43f38fecb84f5e6eeca844cb2402",
-      "bytes": 1932008,
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\SharedSleepLifecycle-20261112\\all-consumers\\20261128-tdp-retry-suspend-scope\\build\\dist\\YeManTdpCtl\\YeManTdpCtl.exe",
+      "sha256": "d6b5c1240dbd1e4c053f911e493c8c9d8937efb61a16c778fe00eb98104f86f8",
+      "bytes": 1932228,
       "name": "YeManTdpCtl.exe"
     },
     {
-      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\OptiGameCrossTest-20261124\\build-r5\\dist\\YeManTdpCtl\\_internal\\base_library.zip",
-      "sha256": "6b87fb61f62adf00bc36454cc7100c885ebf4732d1d926ef7397dd331c0a80f8",
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\SharedSleepLifecycle-20261112\\all-consumers\\20261128-tdp-retry-suspend-scope\\build\\dist\\YeManTdpCtl\\_internal\\base_library.zip",
+      "sha256": "dd1cdc10f9966d75a3651eb43b3683f5f829aaeea1a81ad5c872ac142cfa44d5",
       "bytes": 1409329,
       "name": "_internal/base_library.zip"
     },
     {
-      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\OptiGameCrossTest-20261124\\build-r5\\dist\\YeManTdpCtl\\_internal\\python313.dll",
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\SharedSleepLifecycle-20261112\\all-consumers\\20261128-tdp-retry-suspend-scope\\build\\dist\\YeManTdpCtl\\_internal\\python313.dll",
       "sha256": "3a7a6170ea840bf2a2a76d05b687b946fcdc8d0cfedfe159012b38f1e8959a7c",
       "bytes": 6132448,
       "name": "_internal/python313.dll"
@@ -70,27 +70,27 @@
     {
       "releasePath": "pawnio/YeManTdpCtl.exe",
       "relative": "YeManTdpCtl.exe",
-      "beforeSha256": "0b954f0a554edc5e2c591ec76c1d3de608ee9763a02f8b1bc82f4029b61972d7",
-      "afterSha256": "f5ee44488dfeb34948f90f93b0daa4b41b6b43f38fecb84f5e6eeca844cb2402",
-      "bytes": 1932008,
-      "lockOldSha256": "0B954F0A554EDC5E2C591EC76C1D3DE608EE9763A02F8B1BC82F4029B61972D7"
+      "beforeSha256": "f5ee44488dfeb34948f90f93b0daa4b41b6b43f38fecb84f5e6eeca844cb2402",
+      "afterSha256": "d6b5c1240dbd1e4c053f911e493c8c9d8937efb61a16c778fe00eb98104f86f8",
+      "bytes": 1932228,
+      "lockOldSha256": "F5EE44488DFEB34948F90F93B0DAA4B41B6B43F38FECB84F5E6EECA844CB2402"
     },
     {
       "releasePath": "pawnio/_internal/base_library.zip",
       "relative": "_internal/base_library.zip",
-      "beforeSha256": "3f8e8c4f1d848230565daff8b1e5427ada4f8f603555461c9ff3defe86c961fa",
-      "afterSha256": "6b87fb61f62adf00bc36454cc7100c885ebf4732d1d926ef7397dd331c0a80f8",
+      "beforeSha256": "6b87fb61f62adf00bc36454cc7100c885ebf4732d1d926ef7397dd331c0a80f8",
+      "afterSha256": "dd1cdc10f9966d75a3651eb43b3683f5f829aaeea1a81ad5c872ac142cfa44d5",
       "bytes": 1409329,
-      "lockOldSha256": "3F8E8C4F1D848230565DAFF8B1E5427ADA4F8F603555461C9FF3DEFE86C961FA"
+      "lockOldSha256": "6B87FB61F62ADF00BC36454CC7100C885EBF4732D1D926EF7397DD331C0A80F8"
     }
   ],
   "sourceToBuiltCandidateBound": true,
   "driverOrModuleBytesChanged": false,
   "canonicalSourceRelativePath": "PowerControl/pawnio/YeManTdpCtl.py",
-  "canonicalSourceSha256": "e15c980118a9f5a4cd1720fe3660e81c6f9a478af3468a7f792600e331d19734",
+  "canonicalSourceSha256": "b819ef5d280a5ef5d4f1cb6a433d98f8b3b956928be44c528e81b5341e9fd57c",
   "originalReleaseFileSetRetained": true,
   "newBinaryDependenciesAdded": false,
-  "helperExecuted": true,
+  "helperExecuted": false,
   "hardwareAcceptance": false,
-  "fixtureValidation": "COMPILED_OPTISCALER_ACTUAL_GAME_SHARED_CROSS_PASS"
+  "fixtureValidation": "COMPILED_DAEMON_RESUME_SCOPE_AND_PIPE_SESSION_PASS"
 }

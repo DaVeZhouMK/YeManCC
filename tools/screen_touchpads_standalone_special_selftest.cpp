@@ -9,12 +9,39 @@
 #include <memory>
 #include <optional>
 #include <string>
+#ifdef YMCC_MENU_PAGE_PRESENTATION_TAIL
+#include "fixtures/steam_menu_native_page_cases.inc"
+int main(int argc,char**argv){return menuNativePageFixture(argc,argv);}
+#else
 #include "fixtures/steam_menu_native_continuation_cases.inc"
 int main(int argc,char**argv){return menuNativeContinuationFixture(argc,argv);}
+#endif
 #else
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <windows.h>
+namespace screenPressFixture {
+static bool active=false;
+static HWND foreground=nullptr;
+static const HWND a=reinterpret_cast<HWND>(101),b=reinterpret_cast<HWND>(102),
+    steam=reinterpret_cast<HWND>(103),button=reinterpret_cast<HWND>(104);
+static DWORD aPid=201;
+static HWND foregroundWindow(){return active?foreground:GetForegroundWindow();}
+static DWORD windowThread(HWND window,DWORD* pid){
+    if(!active)return GetWindowThreadProcessId(window,pid);
+    if(window==a){*pid=aPid;return 301;}
+    if(window==b){*pid=202;return 302;}
+    if(window==steam){*pid=203;return 303;}
+    if(window==button){*pid=204;return 304;}
+    *pid=0;return 0;
+}
+}
+#define GetForegroundWindow screenPressFixture::foregroundWindow
+#define GetWindowThreadProcessId screenPressFixture::windowThread
+#include "steam_qam_origin.h"
+#undef GetWindowThreadProcessId
+#undef GetForegroundWindow
 #include "screen_touchpads.h"
 #include "screen_special_actions.h"
 #include <iostream>
@@ -25,10 +52,74 @@ static void pump() {
 static std::vector<StandaloneAction> dispatched;
 static bool deferAction=false,acceptAction=true;
 static UINT_PTR deferredGeneration=0;
-static bool recordAction(StandaloneAction action,UINT_PTR generation) {
+static bool recordAction(StandaloneAction action,UINT_PTR generation,const ScreenQuickAccessPress*) {
     dispatched.push_back(action);deferredGeneration=generation;
     if(acceptAction && !deferAction)standaloneFinish(generation,StandaloneStatus::Accepted);
     return acceptAction;
+}
+template<class Check> static void checkQuickAccessPress(const Config& cfg,Check check) {
+    using namespace screenPressFixture;
+    using namespace ymcc::sleeppower;
+    static SharedPowerV1 power;
+    static unsigned captures=0,submits=0,qualified=0;
+    static ScreenQuickAccessPress submitted;
+    power.generation=17;power.flags=kKnown|kHardwareAllowed;
+    captures=submits=qualified=0;active=true;aPid=201;foreground=a;
+    standaloneCancel();
+    quickAccessCapture=[](ScreenQuickAccessPress& press,const QuickAccessActivation& activation) noexcept {
+        ++captures;press.power=power;
+        press.origin.window=foreground;press.origin.edgeTick=GetTickCount64();press.origin.edgeTime=100;
+        if(activation.button && activation.button==foreground){
+            press.origin.window=activation.previous;
+            press.origin.touchButton=activation.button;press.origin.touchButtonPid=204;
+            press.origin.touchButtonActivated=activation.tick;press.origin.touchButtonLimit=kMenuSignalMaxMs;
+        }
+        press.origin.windowThread=windowThread(press.origin.window,&press.origin.windowPid);
+    };
+    standaloneSubmit=[](StandaloneAction action,UINT_PTR generation,const ScreenQuickAccessPress* press){
+        ++submits;
+        if(press){
+            submitted=*press;
+            if(action==StandaloneAction::SteamQuickAccess&&press->origin.current()&&samePowerRevocation(press->power,power))++qualified;
+        }
+        standaloneFinish(generation,StandaloneStatus::Accepted);return true;
+    };
+    const auto edge=[&](UINT32 id,int phase,bool inside=true,bool canceled=false){buttonEventAtHit(cfg,2,id,phase,inside,canceled);};
+    edge(801,0);const auto down=quickAccessPress.origin.edgeTick;
+    edge(801,1);edge(899,2);
+    check("qam-down-origin-capture-once-before-release",captures==1&&submits==0&&buttonContacts[2]==801&&quickAccessPress.origin.window==a);
+    edge(801,2);edge(801,2);
+    check("qam-down-origin-matching-up-once",captures==1&&submits==1&&qualified==1&&submitted.origin.edgeTick==down&&submitted.origin.window==a&&!quickAccessPress.generation);
+    for(auto next:{b,steam}){
+        foreground=a;const auto prior=submits;
+        edge(802,0);foreground=next;
+        // A later activation record must not replace the admitted DOWN target.
+        quickAccessActivation={button,next,0,0,GetTickCount64(),101};edge(802,2);
+        check(next==b?"qam-down-origin-no-retarget-to-game-b":"qam-down-origin-no-retarget-to-steam",
+            submits==prior+1&&qualified==1&&submitted.origin.window==a&&submitted.origin.windowPid==201);
+    }
+    foreground=a;edge(803,0);aPid=999;edge(803,2);
+    check("qam-down-origin-reused-hwnd-rejected",qualified==1&&submitted.origin.windowPid==201);aPid=201;
+    foreground=button;quickAccessActivation={button,a,201,301,GetTickCount64(),100};edge(804,0);edge(804,2);
+    check("qam-down-origin-same-activation-handoff",qualified==2&&submitted.origin.window==a&&submitted.origin.touchButton==button);
+    foreground=a;edge(805,0);++power.suspendSerial;edge(805,2);
+    check("qam-down-origin-power-not-recaptured",qualified==2&&submitted.power.suspendSerial!=power.suspendSerial);
+    const auto prior=submits;
+    edge(806,0);edge(806,2,true,true);edge(806,2);
+    check("qam-down-origin-cancel-retires-contact",submits==prior&&!quickAccessPress.generation);
+    edge(807,0);handleButtonCaptureLoss(2,807);edge(807,2);
+    check("qam-down-origin-capture-loss-retires-contact",submits==prior&&!quickAccessPress.generation);
+    edge(808,0);edge(808,1,false);edge(808,2,false);
+    check("qam-down-origin-release-outside-retires-contact",submits==prior&&!quickAccessPress.generation);
+    edge(809,0);standaloneCancel();edge(809,2);
+    check("qam-down-origin-generation-change-refuses-up",submits==prior&&!quickAccessPress.generation);
+    edge(810,0);menuSignalExpires[1].store(GetTickCount64());edge(810,2);
+    check("qam-down-origin-expired-up-refused",submits==prior&&!quickAccessPress.generation);
+    edge(811,0);menuSignalExpires[1].store(GetTickCount64());foreground=b;edge(812,0);edge(811,2);
+    check("qam-down-origin-expired-contact-does-not-poison-next",submits==prior&&quickAccessPress.origin.window==b&&buttonContacts[2]==812);
+    edge(812,2);
+    check("qam-down-origin-reclaimed-current-up-once",submits==prior+1&&qualified==3&&submitted.origin.window==b&&!quickAccessPress.generation);
+    quickAccessCapture=nullptr;standaloneSubmit=recordAction;active=false;
 }
 static UINT batchAccepted=4;
 static std::vector<std::vector<INPUT>> inputBatches;
@@ -123,6 +214,7 @@ int main(int argc,char** argv) {
         Config cfg=profileDefault(3);activeProfile=appliedProfile=3;{std::lock_guard<std::mutex> lock(mutex);core.config=cfg;}
         deferAction=true;buttonEventAtHit(cfg,2,777,0,true);buttonEventAtHit(cfg,2,777,2,true);const auto stale=deferredGeneration;
         standaloneCancel();standaloneFinish(stale,StandaloneStatus::Accepted);check("cancel-rejects-late-action-receipt",!standaloneCurrent(stale)&&!standalonePending.load());
+        checkQuickAccessPress(cfg,check);
         standaloneSubmit=nullptr;result["ok"]=std::all_of(result["cases"].begin(),result["cases"].end(),[](const Json& row){return row["ok"]==true;});
         std::ofstream out(argv[1]);out<<result.dump(2);std::cout<<result.dump()<<'\n';return result["ok"]==true?0:1;
     }

@@ -26,7 +26,7 @@ const mocks={
  '@/components/SteamAppearanceCard.vue':`export default {template:'<div></div>'}`,
  '@/components/SteamQuickAccessMapping.vue':`export default {render:()=>null}`,
 };
-const styles=[];const entry=`import {createApp} from 'vue';import Steam from './src/views/SteamView.vue';createApp(Steam).mount('#app');`;
+const styles=[];const entry=`import {createApp} from 'vue';import Steam from './src/views/SteamView.vue';import {onSharedPowerLifecycle} from './src/bridge/powerLifecycleState';if (${wakeOnly}) onSharedPowerLifecycle(state=>{const f=window.fixture;if(!f.readmit||state.hardwareWritesAllowed!==false)return;const detail=f.readmit;f.readmit=null;f.power=detail;window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail}));});createApp(Steam).mount('#app');`;
 const result=await build({stdin:{contents:entry,loader:'ts',resolveDir:root},bundle:true,write:false,platform:'browser',format:'iife',loader:{'.png':'dataurl','.svg':'dataurl'},alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'mode-fixture',setup(b){
  b.onResolve({filter:/.*/},a=>a.path==='./ipc'&&/[/\\](steamUi|powerLifecycleState)\.ts$/.test(a.importer)?{path:'ipc',namespace:'fixture'}:a.path==='./yeman'&&a.importer.endsWith('steamUi.ts')?{path:'@/bridge/yeman',namespace:'fixture'}:a.path in mocks?{path:a.path,namespace:'fixture'}:undefined);
  b.onLoad({filter:/.*/,namespace:'fixture'},a=>({contents:a.path==='ipc'?ipc:mocks[a.path],loader:'ts'}));
@@ -143,6 +143,65 @@ if(wakeOnly){
   assert.equal(await read(),first+9,'Late, duplicate and idle ingress updates must not issue another status read');
   assert.equal(await status(),'桌面Steam运行中','The late stopped reply must never replace the current status');
   cases.push('direct same-suspend Ready advances notification scope, replaces one held read and keeps idle updates quiet');
+  let current={...newer,publicationRevision:11,observedNotificationSequence:13};
+  {
+   const before=await read(),retired=await page.evaluate(()=>window.fixture.retiredStatus);
+   await page.evaluate(()=>Object.assign(window.fixture,{running:false,holdStatus:true,releaseStatus:null}));
+   await dispatch('window.shown');await page.clock.runFor(5200);
+   await page.waitForFunction(()=>!!window.fixture.releaseStatus,null,{timeout:5000});
+   assert.equal(await read(),before+1);
+   const next={...current,publicationRevision:current.publicationRevision+2};
+   await page.evaluate(readmit=>Object.assign(window.fixture,{readmit,running:true,mode:'bigpicture',holdStatus:false}),next);
+   await publish({...current,publicationRevision:current.publicationRevision+1,hardwareWritesAllowed:false});
+   await page.clock.runFor(5200);
+   assert.equal(await page.evaluate(()=>window.fixture.retiredStatus),retired+1,'same-scope readmission must retire the old status read');
+   assert.equal(await read(),before+2,'one current status read must finish before the old reply');
+   await page.evaluate(()=>window.fixture.releaseStatus());
+   assert.equal(await status(),'大屏Steam运行中');
+   current=next;
+   cases.push('same-scope readmission releases the old status before accepting one current read');
+  }
+  for(const [name,denial] of [
+    ['unknown Native snapshot',()=>({known:false,reason:'power-context-changing'})],
+    ['pending suspend notification',ready=>({...ready,hardwareWritesAllowed:false,notificationPending:true})],
+  ]){
+   const before=await read();
+   const retired=await page.evaluate(()=>window.fixture.retiredStatus);
+   const previousStatus=await status();
+   await page.evaluate(()=>{const f=window.fixture;f.running=false;f.holdStatus=true;f.releaseStatus=null;});
+   await dispatch('window.shown');await page.clock.runFor(5200);
+   await page.waitForFunction(()=>!!window.fixture.releaseStatus,null,{timeout:5000});
+   assert.equal(await read(),before+1);
+   await publish(denial(current));
+   await page.evaluate(()=>{const f=window.fixture;f.releaseStatus();f.holdStatus=false;});
+   await dispatch('window.shown');await dispatch('steam.uiStateChanged');await page.clock.runFor(5200);
+   assert.equal(await status(),previousStatus,`${name} must fence the in-flight stopped reply`);
+   assert.equal(await page.evaluate(()=>window.fixture.retiredStatus),retired+1,`${name} must retire the old wait`);
+   assert.equal(await read(),before+1,`${name} must fence ordinary notices during readback`);
+   await page.evaluate(()=>{const f=window.fixture;f.running=true;f.mode=f.mode==='desktop'?'bigpicture':'desktop';});
+   await publish(current);await page.clock.runFor(5200);
+   assert.equal(await read(),before+2,`${name} must allow one new status read when the same scope is confirmed`);
+   assert.notEqual(await status(),previousStatus);
+   assert.match(await status(),/Steam运行中/);
+   current={...current,publicationRevision:current.publicationRevision+1};
+   await publish(current);await page.clock.runFor(5200);
+   assert.equal(await read(),before+2,'a revision-only duplicate must stay quiet after recovery');
+   cases.push(name+' retires one held read and restores observation once in the same scope');
+  }
+  const beforeCommittedSuspend=await read();
+  const settledSuspend={...current,generation:current.generation+1,suspendSerial:current.suspendSerial+1,
+    observedNotificationSequence:current.observedNotificationSequence+1,publicationRevision:current.publicationRevision+1,
+    phase:'suspended',hardwareWritesAllowed:false,notificationPending:false,resumeReady:false};
+  await publish(settledSuspend);
+  await dispatch('window.shown');await dispatch('steam.uiStateChanged');await page.clock.runFor(5200);
+  assert.equal(await read(),beforeCommittedSuspend,'settled suspend without a pending notification must still fence ordinary reads');
+  const awaitingF5={...settledSuspend,phase:'resuming',publicationRevision:settledSuspend.publicationRevision+1};
+  await publish(awaitingF5);await dispatch('window.shown');await page.clock.runFor(5200);
+  assert.equal(await read(),beforeCommittedSuspend,'resuming without confirmed F5 must fence ordinary reads');
+  await publish({...awaitingF5,resumeReady:true,publicationRevision:awaitingF5.publicationRevision+1});
+  await page.clock.runFor(5200);
+  assert.equal(await read(),beforeCommittedSuspend+1,'confirmed F5 must resume the read-only observation once');
+  cases.push('committed suspend and unconfirmed resuming fence ordinary hints until confirmed F5');
   const actions=await page.evaluate(()=>({launches:window.fixture.launches,switches:window.fixture.requests.length,stops:window.fixture.stops}));
   assert.deepEqual(actions,{launches:0,switches:0,stops:0});assert.deepEqual(errors,[]);
   const record={ok:true,passed:cases.length,cases,actions,errors};fs.writeFileSync(path.join(out,'wake-result.json'),JSON.stringify(record,null,2));console.log(JSON.stringify(record,null,2));

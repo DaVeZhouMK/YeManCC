@@ -17,7 +17,12 @@ class SocketAdapter {
   addEventListener(event,listener){let listeners=this.listeners.get(event);if(!listeners)this.listeners.set(event,listeners=new Set());listeners.add(listener);}
   emit(event,value){for(const listener of this.listeners.get(event)??[])listener(value);}
   send(text){this.sent.push(JSON.parse(text));this.raw.write(masked(text));}
-  close(){this.raw.destroy();}
+  close(code){
+    if(Number.isInteger(code)&&this.upgraded&&!this.raw.destroyed&&!this.raw.writableEnded){
+      const body=Buffer.alloc(2);body.writeUInt16BE(code);this.raw.end(masked(body,8));return;
+    }
+    this.raw.destroy();
+  }
 }
 function awaitState(client,predicate){if(predicate(client.snapshot()))return Promise.resolve(client.snapshot());const done=deferred();const stop=client.subscribe(state=>{if(predicate(state))done.resolve(state);});return bounded(done.promise,'client state').finally(stop);}
 

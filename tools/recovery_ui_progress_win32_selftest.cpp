@@ -5,7 +5,11 @@
 #include <windows.h>
 #include <functional>
 static ULONGLONG recoveryFixtureNow=100000;
-static ULONGLONG recoveryFixtureTick(){return recoveryFixtureNow;}
+static thread_local const std::function<void()>* recoveryBeforeTick=nullptr;
+static ULONGLONG recoveryFixtureTick(){
+    if(const auto* action=recoveryBeforeTick){recoveryBeforeTick=nullptr;(*action)();}
+    return recoveryFixtureNow;
+}
 static BOOL recoveryFixtureTerminateProcess(HANDLE,UINT);
 static thread_local const std::function<void()>* recoveryBeforeLocalPowerLock=nullptr;
 static thread_local const std::function<void()>* recoveryBeforeProcessTimes=nullptr;

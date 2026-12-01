@@ -152,7 +152,7 @@ static std::atomic<bool> fixtureResourceValid{true};
 static thread_local std::string fixtureModeRecoveryReason;
 static void deckySidebarDiagnostic(const char* event,const json& data,bool=false){++signals;if(std::string(event)=="wake-connection-check")fixtureWakeDiagnostics.push_back(data);if(std::string(event)=="prewarm"){++fixturePreparations;if(data.value("ready",false))++fixturePrepared;}if(std::string_view(event)=="update-recovery")fixtureModeRecoveryReason=data.at("reason").get<std::string>();}
 static void deckySidebarAdmissionWakeDiagnostic(ymcc::deckysidebar::AdmissionRefreshReceipt) noexcept {}
-static json deckySidebarEnvironment(bool prepare,const std::function<bool()>& mayPrepare={}) {
+static json deckySidebarEnvironment(bool prepare,const std::function<bool()>& mayPrepare={},bool=false,bool=false) {
     const auto root=std::filesystem::path(POWER_CONTROL_DIR),steamRoot=root/L"fixture-steam",home=root/L"decky";
     const auto digest=[](const std::wstring&){return fixtureResourceValid.load()?std::string(ymcc::deckysetup::loaderSha):std::string(64,'0');};
     return prepare?ymcc::deckysetup::prepare(steamRoot,home,digest,fixtureSteamPresence.load()!=0,mayPrepare):ymcc::deckysetup::inspect(steamRoot,home,digest);
@@ -722,7 +722,15 @@ int wmain(int argc,wchar_t** argv){
     for(unsigned i=0;i<100;++i)g_deckySidebarRuntime.requestLaunchAdmissionRefresh();Sleep(40);
     check(launches==beforeLaunch+1&&preflights==beforePreflight+1,"duplicate FSE/mode facts cannot restart healthy backend");
     const auto stopAt=GetTickCount64();g_deckySidebarRuntime.setEnabled(false);
-    check(WaitForSingleObject(child,2000)==WAIT_OBJECT_0&&GetTickCount64()-stopAt<3000,"Xbox OFF destroys actual owned child within a bound");CloseHandle(child);
+    const auto waitAt=GetTickCount64();
+    const auto waitResult=WaitForSingleObject(child,2000);
+    const auto waitError=waitResult==WAIT_FAILED?GetLastError():DWORD{0};
+    const auto observedAt=GetTickCount64();
+    std::cerr<<"DECKY_XBOX_OFF_WAIT "<<json{{"pid",childPid},{"disableMs",waitAt-stopAt},
+      {"waitMs",observedAt-waitAt},{"stopToObservationMs",observedAt-stopAt},
+      {"waitResult",waitResult},{"waitError",waitError}}.dump()<<'\n';
+    CloseHandle(child);
+    check(waitResult==WAIT_OBJECT_0&&observedAt-stopAt<3000,"Xbox OFF destroys actual owned child within a bound");
     for(unsigned i=0;i<10;++i){productionModeChanged(steam,mode);g_deckySidebarRuntime.requestLaunchAdmissionRefresh();}Sleep(40);
     check(!g_deckySidebarRuntime.snapshot().enabled&&g_deckySidebarRuntime.snapshot().pid==0&&launches==beforeLaunch+1,"late FSE events cannot resurrect explicit OFF");
     g_steamModeObserver.shutdown();g_deckySidebarRuntime.shutdown();

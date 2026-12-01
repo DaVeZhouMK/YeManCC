@@ -5,7 +5,7 @@ import { captureBootPreferenceWrite, assertBootPreferenceOwner, bootStartupRecei
 import { normalizeBootStartupResult } from './bootModeModel';
 import { equalSettingsDocuments } from './settingsBaseline';
 import { steamSettings, type SteamMonitorState } from './steamSettings';
-import { rtssRunning, toggleRtss, readOverlayLayout, setOverlayLayout, readRtssZoom } from './yeman';
+import { rtssRunning, toggleRtss, readOverlayLayout, setOverlayLayout, readRtssZoom, monitorOn } from './yeman';
 import { createMonitorOutputCoordinator, type AppliedMonitorOutput, type OutputAck, type MonitorOutputCurrent } from './monitorOutputCoordinator';
 import { normalizeMonitorOutput, switchMonitorHudTemplate, type HudTemplateId, selectableMonitorOutput, type RtssMonitorTemplate, type MonitorOutputPreferences } from './monitorHudModel';
 export interface YmccHudOutputAdapter {
@@ -116,18 +116,27 @@ export async function saveMonitorHudTemplate(template:HudTemplateId,revision:num
 export async function readMonitorOutputRuntime(preferences?: MonitorOutputPreferences): Promise<{ applied: AppliedMonitorOutput; backend: boolean; ymccAvailable: boolean; rtssScale: number; rtssTemplate: RtssMonitorTemplate | null; steam: SteamMonitorState }> {
   const prefs=preferences ? normalizeMonitorOutput(preferences) : await readMonitorOutputPreferences();
   const globalScope=prefs.output==='ymcc'&&(adapter?.globalFor?await adapter.globalFor(prefs):adapter?.global===true);
+  const usesSteam=prefs.output!=='rtss'&&!globalScope;
   const [steam, layout, backend, zoom, ymccAvailable] = await Promise.all([
-    globalScope?Promise.resolve({ok:false,available:false,pending:false,liveConfirmed:false,reason:'global-desktop-scope',position:0,detail:1,scale:1,saturation:1,opacity:1} as SteamMonitorState):steamSettings.get<SteamMonitorState>('monitor'), readOverlayLayout(), rtssRunning(), readRtssZoom(), adapter?.available(prefs) ?? false,
+    usesSteam?steamSettings.get<SteamMonitorState>('monitor'):Promise.resolve({ok:false,available:false,pending:false,liveConfirmed:false,reason:globalScope?'global-desktop-scope':'rtss-output-scope',position:0,detail:1,scale:1,saturation:1,opacity:1} as SteamMonitorState), readOverlayLayout(), rtssRunning(), readRtssZoom(), prefs.output==='rtss'?false:adapter?.available(prefs) ?? false,
   ]);
   const visibility=adapter?.state?await adapter.state():adapter&&await adapter.visible()?'shown':'hidden';
   const visible=visibility==='shown';
   const rtssTemplate: RtssMonitorTemplate | null = layout === 'YeManOBS-W-1.ovl' ? 'W' : layout === 'YeManOBS-L-1.ovl' ? 'L' : layout === 'YeManOBS-JJ-1.ovl' ? 'J' : null;
   const outputs: AppliedMonitorOutput[] = [];
-  const session=globalScope?null:await deckySidebar.get().catch(()=>null);
+  const session=usesSteam?await deckySidebar.get().catch(()=>null):null;
   const steamAbsent=session?.steamKnown===true&&session.steamRunning===false;
-  if (visibility==='unknown'||!globalScope&&!steamAbsent&&(!steam.available || !steam.ok || steam.via!=='live' || steam.liveConfirmed!==true)) return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
-  if (!globalScope&&!steamAbsent&&steam.position !== 0) outputs.push('steam');
-  if (!globalScope && backend && ['YeManOBS-W-1.ovl', 'YeManOBS-L-1.ovl', 'YeManOBS-JJ-1.ovl'].includes(layout)) outputs.push('rtss');
+  if (visibility==='unknown'||usesSteam&&!steamAbsent&&(!steam.available || !steam.ok || steam.via!=='live' || steam.liveConfirmed!==true)) return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
+  if (usesSteam&&!steamAbsent&&steam.position !== 0) outputs.push('steam');
+  // Empty.ovl is an explicit no-output layout. Missing or foreign config
+  // on a running RTSS is not proof that its managed output is off.
+  if (prefs.output==='rtss' && backend && !rtssTemplate && layout!=='Empty.ovl')
+    return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
+  if (!globalScope && backend && rtssTemplate) {
+    const visible = await monitorOn(layout, true).catch(() => null);
+    if (visible === null) return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
+    if (visible) outputs.push('rtss');
+  }
   if (visible || visibility === 'armed') outputs.push('ymcc');
   return { applied: outputs.length === 1 ? outputs[0] : outputs.length ? 'unknown' : 'off', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
 }
@@ -135,6 +144,7 @@ async function requireMonitorCurrent(current?:MonitorOutputCurrent){if(current&&
 const outputCoordinator = createMonitorOutputCoordinator({
   ownsYmcc:()=>adapter!==null,
   async capabilities(prefs) {
+    if(prefs.output==='rtss')return {steam:false,ymcc:false,ymccOwned:adapter!==null};
     if(prefs.output==='ymcc'&&adapter&&(adapter.globalFor?await adapter.globalFor(prefs):adapter.global===true))return {steam:false,ymccGlobal:true,ymccOwned:true,ymcc:await adapter.available(prefs)};
     const [state,session]=await Promise.all([steamSettings.get<SteamMonitorState>('monitor').catch(()=>null),deckySidebar.get().catch(()=>null)]);
     const steamAbsent=session?.steamKnown===true&&session.steamRunning===false;

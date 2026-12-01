@@ -129,14 +129,20 @@ static bool sgTakeWorkDeliveryLocked(SgWorkItem& item) {
         sgPruneRetainedWorkDeliveryLocked();SgRetainedWorkDelivery* first=nullptr;
         for(auto& pending:g_sgRetainedWorkDelivery)
             if(pending.order&&(!first||pending.order<first->order))first=&pending;
-        if(first&&first->ahead==0){item=first->item;*first={};}
+        const bool retained=first&&first->ahead==0;
+        if(!retained&&g_sgWorkQ.empty())return false;
+        const auto& head=retained?first->item:g_sgWorkQ.front();
+        const bool current=head.wakeBoundaryMatches(g_sleepPowerDispatch.observedSleepBoundarySequence(),
+            g_sharedPowerSuspendSerial.load(std::memory_order_acquire));
+        // Do not consume a current wake before the ordered ingress fence has settled.
+        if(current&&head.kind!=SgWork::Suspend&&g_sleepPowerDispatch.pendingSuspend())return false;
+        item=head;
+        if(retained)*first={};
         else {
-            if(g_sgWorkQ.empty())return false;
-            item=g_sgWorkQ.front();g_sgWorkQ.pop_front();
+            g_sgWorkQ.pop_front();
             for(auto& pending:g_sgRetainedWorkDelivery)if(pending.order&&pending.ahead)--pending.ahead;
         }
-        if(item.wakeBoundaryMatches(g_sleepPowerDispatch.observedSleepBoundarySequence(),
-            g_sharedPowerSuspendSerial.load(std::memory_order_acquire)))return true;
+        if(current)return true;
     }
 }
 static bool sgQueueReturnedPause(const SgWorkItem& item) {

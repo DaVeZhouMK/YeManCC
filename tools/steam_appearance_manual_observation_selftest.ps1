@@ -4,14 +4,22 @@ $ErrorActionPreference='Stop'
 $repo=Split-Path -Parent $PSScriptRoot
 if(!$ComponentRoot){$ComponentRoot=Join-Path $repo 'PowerControl'}
 $Out=[IO.Path]::GetFullPath($Out);New-Item -ItemType Directory -Path $Out -Force|Out-Null
+$observationTimer=[Diagnostics.Stopwatch]::StartNew()
+function Write-ObservationPhase([string]$Phase){
+ [IO.File]::AppendAllText((Join-Path $Out 'phase-timing.log'),('{0:o} {1} elapsedMs={2}' -f [DateTime]::UtcNow,$Phase,$observationTimer.ElapsedMilliseconds)+[Environment]::NewLine)
+}
+Write-ObservationPhase 'library-begin'
 . (Join-Path $PSScriptRoot 'ymcc_sim\global\decky-update-recovery\appearance-library-fixture.ps1') -ComponentRoot $ComponentRoot -EvidenceRoot $Out
+Write-ObservationPhase 'theme-copy-begin'
 $script:AppearanceObservationOnly=$true;$script:AutomaticResultProtocol=2
 New-Item -ItemType Directory -Path $script:ThemeRoot -Force|Out-Null
 Get-ChildItem -LiteralPath (Join-Path $ComponentRoot 'steam-appearance\themes') -Directory|ForEach-Object{Copy-Item -LiteralPath $_.FullName -Destination $script:ThemeRoot -Recurse -Force}
+Write-ObservationPhase 'theme-copy-end'
 $tokens=$null;$errors=$null;$ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $ComponentRoot 'steam-appearance.ps1'),[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'SOURCE_PARSE_FAILED'}
 $dispatch=@($ast.EndBlock.Statements|Where-Object{$_ -is [Management.Automation.Language.TryStatementAst] -and $_.Body.Extent.Text -match "if\(\`$Action -eq 'Automatic'\)"})
 if($dispatch.Count -ne 1){throw 'EXACT_AUTOMATIC_DISPATCH_REQUIRED'}
+Write-ObservationPhase 'dispatch-extracted'
 $script:RpcReads=New-Object Collections.Generic.List[string]
 $script:Editing=$false;$script:EditAfterRender=$false;$script:Repair=$false;$script:Prepared=$true;$script:Rendered=$true;$script:ChangedSession=$false;$script:SessionReads=0;$script:DomReads=0;$script:HintReads=0
 $SessionPid=123;$SessionBirth='456';$BackendPath=$script:BackendExe;$portOwners=@();$Payload=''
@@ -96,3 +104,4 @@ $Action='Status';$VerifyOnly=$false
 Assert ($script:ResultJson.ok -and $script:ResultJson.snapshot.themes.Count -eq 7) 'Ordinary Status dispatch still emits its full snapshot'
 [pscustomobject]@{ok=$true;passed=$cases.Count;cases=$cases.ToArray();rpcReads=$script:RpcReads.ToArray();hintReads=$script:HintReads;realSteamOperations=0;realCssOperations=0;productionThemeWrites=0;productionHelpersLaunched=0;sourceFunctions=$script:AppearanceFixtureInitialization.sourceFunctions;scope='Exact production functions and Automatic dispatch; private named events/map and owned copied configs; process/DOM/HTTP endpoints are explicit memory ports'}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $Out 'result.json') -Encoding UTF8
 Write-Output "PASS: $($cases.Count) read-only manual observation checks"
+Write-ObservationPhase 'result-written'

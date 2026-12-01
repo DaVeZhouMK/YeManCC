@@ -17,6 +17,7 @@ const isSha=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
 const PREFLIGHT_COPY_CHECK_MS=4000;
 const extraPinOption='--expected-preflight-source-pins';
 const isResumeStage=stage=>stage==='resume-managed'||stage==='resume-frozen-managed';
+const frozenAdoptionStage='adopt-frozen-managed';
 const strictChild=(root,file)=>{const relative=path.relative(root,file);return relative&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith('..'+path.sep);};
 function noPreparationReparse(file){
  for(let current=path.resolve(file);;current=path.dirname(current)){
@@ -44,11 +45,14 @@ export function resolveTerminal22PreparationLayout({primaryRoot,workspaceRoot,re
 
 export function parseTerminalManagedPreparationArguments(args){
  if(!Array.isArray(args))throw Error('STRICT_PREPARATION_ARGUMENTS');const options={};
- for(let i=0;i<args.length;i++){const key=args[i];if(!['--repo','--workspace','--managed-input-contract','--stage','--capture-sha256','--expected-preflight-main-sha256',extraPinOption].includes(key)||Object.hasOwn(options,key)||typeof args[i+1]!=='string'||!args[i+1]||args[i+1].startsWith('--'))throw Error('STRICT_PREPARATION_ARGUMENTS');options[key]=args[++i];}
- options['--stage']??='managed';if(!['capture','managed'].includes(options['--stage'])&&!isResumeStage(options['--stage']))throw Error('STRICT_PREPARATION_STAGE');
+ for(let i=0;i<args.length;i++){const key=args[i];if(!['--repo','--workspace','--managed-input-contract','--stage','--capture-sha256','--frozen-manifest-sha256','--frozen-node-binding-sha256','--expected-preflight-main-sha256',extraPinOption].includes(key)||Object.hasOwn(options,key)||typeof args[i+1]!=='string'||!args[i+1]||args[i+1].startsWith('--'))throw Error('STRICT_PREPARATION_ARGUMENTS');options[key]=args[++i];}
+ options['--stage']??='managed';const adopt=options['--stage']===frozenAdoptionStage;
+ if(!['capture','managed'].includes(options['--stage'])&&!isResumeStage(options['--stage'])&&!adopt)throw Error('STRICT_PREPARATION_STAGE');
  if(isResumeStage(options['--stage'])?!isSha(options['--capture-sha256']):Object.hasOwn(options,'--capture-sha256'))throw Error('TERMINAL22_RESUME_CAPTURE_SHA_REQUIRED_ONLY_FOR_RESUME');
  const contract=requireTerminalManagedContract(options['--managed-input-contract']);options['--managed-input-contract']=contract.id;
- if(Object.hasOwn(options,'--expected-preflight-main-sha256')&&(!contract.sharedInputPower||isResumeStage(options['--stage'])||!isSha(options['--expected-preflight-main-sha256'])))throw Error('TERMINAL29_PREFLIGHT_MAIN_SHA_REQUIRES_FRESH_CAPTURE');
+ const frozenPins=['--frozen-manifest-sha256','--frozen-node-binding-sha256'];
+ if(adopt?(!contract.sharedInputPower||!frozenPins.every(key=>isSha(options[key]))):frozenPins.some(key=>Object.hasOwn(options,key)))throw Error('TERMINAL29_ADOPTION_REQUIRES_EXACT_FROZEN_PINS');
+ if(Object.hasOwn(options,'--expected-preflight-main-sha256')&&(!contract.sharedInputPower||adopt||isResumeStage(options['--stage'])||!isSha(options['--expected-preflight-main-sha256'])))throw Error('TERMINAL29_PREFLIGHT_MAIN_SHA_REQUIRES_FRESH_CAPTURE');
  if(Object.hasOwn(options,extraPinOption)){
   if(!options['--expected-preflight-main-sha256'])throw Error('TERMINAL29_EXTRA_PREFLIGHT_PINS_REQUIRE_MAIN_PIN');
   const invalid=()=>{throw Error('TERMINAL29_EXTRA_PREFLIGHT_PINS_INVALID');};
@@ -133,6 +137,64 @@ async function compilePreparedManaged({layout,out,state,say,requireCurrent=false
  if(requireCurrent&&state.batchAfter.source?.isCurrent!==true)throw Error('TERMINAL22_RESUME_CURRENT_SOURCE_CHANGED_DURING_COMPILE');
 }
 
+async function terminalManagedLayout(roots,contractId,manifestSha256,bindingFile){
+ const {sourceRoot,primaryRoot,workspaceRoot,authorizedBuildRoot}=roots;
+ const contracts=await import(pathToFileURL(path.join(sourceRoot,moduleRelative,'r3-managed-input-contract.mjs')).href);
+ const contract=contracts.requireTerminalManagedContract(contractId);
+ const spec=JSON.parse(fs.readFileSync(path.join(sourceRoot,'tools/ymcc_sim/global/inputhost-protocol/toolchain-inputs.json'),'utf8'));
+ const dotnetPath=path.join(spec.dotnetRoot,'dotnet.exe');
+ const layout={schemaVersion:1,sourceRoot,primaryRoot,workspaceRoot,authorizedBuildRoot,
+  productMainSha256:hash(path.join(sourceRoot,'native/main.cpp')),manifestSha256,
+  nodeBindingSha256:hash(bindingFile),expandedSourceSha256:sha(readVirtualControllerSource(path.join(sourceRoot,'native/main.cpp')).source),
+  verifierCodeSha256:hash(path.join(sourceRoot,'tools/ymcc_sim/global/source-snapshot.mjs')),
+  expectationsSha256:hash(path.join(sourceRoot,moduleRelative,'r3-current105-expectations.json')),
+  sourceAuthority:{mode:'EXPLICIT_CURRENT_CAPTURE_COMPILE_ONLY'},managedInputContract:contract.id,
+  managedContractCodeSha256:hash(path.join(sourceRoot,moduleRelative,'r3-managed-input-contract.mjs')),
+  expectedManagedSources:contract.names.map(relative=>({relative,sha256:hash(path.join(sourceRoot,relative))})),
+  dotnet:{path:dotnetPath,sha256:hash(dotnetPath)}};
+ contracts.validateManagedCompileRows(layout.expectedManagedSources,contract.id);
+ return {layout,layoutPath:path.join(authorizedBuildRoot,'LAYOUT-terminal'+contract.count+'.json')};
+}
+
+async function adoptFrozenTerminal29(roots,contract,options){
+ const {sourceRoot,primaryRoot,authorizedBuildRoot}=roots;
+ const manifestFile=path.join(sourceRoot,SNAPSHOT_MANIFEST),bindingFile=path.join(path.dirname(manifestFile),NODE_TOOLS_BINDING_NAME);
+ const manifestSha256=options['--frozen-manifest-sha256'],nodeBindingSha256=options['--frozen-node-binding-sha256'];
+ noPreparationReparse(authorizedBuildRoot);
+ if(fs.existsSync(authorizedBuildRoot))throw Error('TERMINAL29_ADOPTION_REQUIRES_FRESH_BUILD_ROOT');
+ const manifest=readPinned(manifestFile,manifestSha256),binding=readPinned(bindingFile,nodeBindingSha256);
+ if(manifest.status!=='PASS'||!same(manifest.sourceRoot,primaryRoot)||!same(manifest.snapshotRoot,sourceRoot))throw Error('TERMINAL29_ADOPTION_MANIFEST_OWNER_MISMATCH');
+ if(binding.status!=='PASS'||!same(binding.sourceRoot,primaryRoot)||!same(binding.snapshotRoot,sourceRoot)||binding.expectedSnapshotManifestSha256!==manifestSha256)throw Error('TERMINAL29_ADOPTION_NODE_BINDING_MISMATCH');
+ // Verify the captured tree using the trusted entry's verifier before importing any captured fixture code.
+ const proof=await verifyCapturedSourceSnapshotParallel({manifestFile,repoRoot:primaryRoot,expectedManifestSha256:manifestSha256});
+ if(proof.status!=='FROZEN_SOURCE_VERIFIED'||proof.creationStatus!=='PASS'||!proof.snapshotIntegrityVerified||proof.sourceApprovalGranted!==false||proof.fileCount!==manifest.copyVerifiedFiles)throw Error('TERMINAL29_ADOPTION_INTACT_FROZEN_CAPTURE_REQUIRED');
+ validateManagedSourceRequirements(fs.readFileSync(path.join(sourceRoot,'InputHost/Program.cs'),'utf8'),contract.id);
+ const {layout,layoutPath}=await terminalManagedLayout(roots,contract.id,manifestSha256,bindingFile);
+ if(layout.productMainSha256!==manifest.main?.snapshot?.sha256||layout.nodeBindingSha256!==nodeBindingSha256||hash(manifestFile)!==manifestSha256)throw Error('TERMINAL29_ADOPTION_INPUT_CHANGED');
+ fs.mkdirSync(path.dirname(authorizedBuildRoot),{recursive:true});
+ noPreparationReparse(authorizedBuildRoot);
+ fs.mkdirSync(authorizedBuildRoot);
+ fs.writeFileSync(layoutPath,JSON.stringify(layout,null,2)+'\n',{flag:'wx'});
+ const resultPath=path.join(authorizedBuildRoot,'PREPARATION.json');
+ const state={schemaVersion:1,...roots,status:'ADOPTING_FROZEN_SOURCE',preparationStage:frozenAdoptionStage,managedInputContract:contract.id,
+  frozenSourceOnly:true,currentPrimaryAccepted:false,sourceCopiesThisRun:0,managedBuiltThisRun:false,sourceApprovalGranted:false,
+  publicRuntimeAccepted:false,normalHostMainExecuted:false,realSdkLoaded:false,deviceIo:false,errors:[],
+  capture:{status:manifest.status,manifestFile,copyVerifiedFiles:manifest.copyVerifiedFiles},
+  adoptedCapture:{manifestSha256,nodeBindingSha256,verifiedBeforeImport:true,fileCount:proof.fileCount,observedPrimaryCurrent:proof.isCurrent},
+  nodeBinding:{status:binding.status,path:bindingFile},layout:{path:layoutPath,sha256:hash(layoutPath)}};
+ const save=flag=>fs.writeFileSync(resultPath,JSON.stringify(state,null,2)+'\n',{flag});
+ const say=message=>{console.log(message);save('w');};
+ save('wx');
+ try{
+  await compilePreparedManaged({layout,out:authorizedBuildRoot,state,say,requireCurrent:false});
+  if(hash(layoutPath)!==state.layout.sha256||hash(bindingFile)!==nodeBindingSha256||hash(manifestFile)!==manifestSha256||
+   state.batchAfter?.status!=='AUTHORITY_STABLE'||state.batchAfter.fullSourceVerificationCalls!==2||state.batchAfter.source?.snapshotIntegrityVerified!==true)throw Error('TERMINAL29_ADOPTION_COMPILE_AUTHORITY_INCOMPLETE');
+  state.status=terminalManagedStageStatus('managed',contract.id);state.managedBuiltThisRun=true;
+  say('Frozen Managed29 build completed; current and runtime acceptance remain ungranted');
+ }catch(error){state.status='INCOMPLETE';state.errors.push({message:error.message,stack:error.stack});save('w');throw error;}
+ return state;
+}
+
 async function resumeTerminalManaged(roots,contract,captureSha,stage){
  const requireCurrent=stage==='resume-managed';
  const {authorizedBuildRoot,primaryRoot}=roots;
@@ -166,9 +228,10 @@ async function resumeTerminalManaged(roots,contract,captureSha,stage){
 export async function prepareTerminal22(args=process.argv.slice(2)){
 const options=parseTerminalManagedPreparationArguments(args);
 const selectedContract=requireTerminalManagedContract(options['--managed-input-contract']);
-const resume=isResumeStage(options['--stage']);
-const roots=resolveTerminal22PreparationLayout({primaryRoot:path.resolve(options['--repo']??defaultRepo),workspaceRoot:options['--workspace'],resume});
+const resume=isResumeStage(options['--stage']),adopt=options['--stage']===frozenAdoptionStage;
+const roots=resolveTerminal22PreparationLayout({primaryRoot:path.resolve(options['--repo']??defaultRepo),workspaceRoot:options['--workspace'],resume:resume||adopt});
 const {primaryRoot,workspaceRoot,sourceRoot,authorizedBuildRoot,layoutMode}=roots;
+if(adopt)return adoptFrozenTerminal29(roots,selectedContract,options);
 if(resume)return resumeTerminalManaged(roots,selectedContract,options['--capture-sha256'],options['--stage']);
 // This stage pins managed inputs only. Native preparation has its own source profile.
 if(selectedContract.sharedInputPower&&layoutMode!=='G_CORE_WORKSPACE_OWNER')throw Error('TERMINAL29_EXACT_CORE_CAPTURE_REQUIRED');
@@ -205,6 +268,11 @@ try{
     nextPinCheck=performance.now()+PREFLIGHT_COPY_CHECK_MS;
    }
   }
+  if(event.phase==='copy-complete'){
+   requirePreflightSource(primaryRoot,expectedPreflightMain,'before-copy-readback');
+   requireProgram(primaryRoot,'before-copy-readback');
+   requireExtra('before-copy-readback');
+  }
   if(event.phase==='before-source-after'){
    requirePreflightSource(primaryRoot,expectedPreflightMain,event.phase);
    requireProgram(primaryRoot,event.phase);
@@ -225,22 +293,8 @@ try{
  say('Binding existing Node tools to the immutable capture; no packages are installed');
  const binding=bindSnapshotNodeTools({manifestFile,expectedSnapshotManifestSha256:manifestSha256,primaryRepo:primaryRoot,allowHistoricalSnapshot:true});
  state.nodeBinding={status:binding.status,path:binding.bindingManifestFile};if(binding.status!=='PASS')throw Error('TERMINAL22_NODE_BINDING_FAILED');
- const imported=relative=>import(pathToFileURL(path.join(sourceRoot,relative)).href);
- const contracts=await imported(moduleRelative+'/r3-managed-input-contract.mjs');
- const contract=contracts.requireTerminalManagedContract(selectedContract.id);
- const spec=JSON.parse(fs.readFileSync(path.join(sourceRoot,'tools/ymcc_sim/global/inputhost-protocol/toolchain-inputs.json'),'utf8'));
- const dotnetPath=path.join(spec.dotnetRoot,'dotnet.exe');
- const layout={schemaVersion:1,sourceRoot,primaryRoot,workspaceRoot,authorizedBuildRoot,
-  productMainSha256:hash(path.join(sourceRoot,'native/main.cpp')),manifestSha256,
-  nodeBindingSha256:hash(binding.bindingManifestFile),expandedSourceSha256:sha(readVirtualControllerSource(path.join(sourceRoot,'native/main.cpp')).source),
-  verifierCodeSha256:hash(path.join(sourceRoot,'tools/ymcc_sim/global/source-snapshot.mjs')),
-  expectationsSha256:hash(path.join(sourceRoot,moduleRelative,'r3-current105-expectations.json')),
-  sourceAuthority:{mode:'EXPLICIT_CURRENT_CAPTURE_COMPILE_ONLY'},managedInputContract:contract.id,
-  managedContractCodeSha256:hash(path.join(sourceRoot,moduleRelative,'r3-managed-input-contract.mjs')),
-  expectedManagedSources:contract.names.map(relative=>({relative,sha256:hash(path.join(sourceRoot,relative))})),
-  dotnet:{path:dotnetPath,sha256:hash(dotnetPath)}};
- contracts.validateManagedCompileRows(layout.expectedManagedSources,contract.id);
- const layoutPath=path.join(authorizedBuildRoot,'LAYOUT-terminal'+contract.count+'.json');fs.writeFileSync(layoutPath,JSON.stringify(layout,null,2)+'\n');state.layout={path:layoutPath,sha256:hash(layoutPath)};
+ const {layout,layoutPath}=await terminalManagedLayout(roots,selectedContract.id,manifestSha256,binding.bindingManifestFile);
+ fs.writeFileSync(layoutPath,JSON.stringify(layout,null,2)+'\n');state.layout={path:layoutPath,sha256:hash(layoutPath)};
  if(options['--stage']==='capture'){
   state.status='SOURCE_CAPTURED_NOT_COMPILED';state.sourceCaptureOnly=true;state.managedBuiltThisRun=false;
   say('Source capture and exact managed membership recorded; no compile batch or compiler was started');return state;

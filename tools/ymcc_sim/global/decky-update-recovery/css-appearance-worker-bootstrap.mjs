@@ -41,8 +41,12 @@ export async function runCssAppearanceBootstrap([requestFile,expected,ownerPid])
    save(path.join(request.work,'bootstrap-result.json'),{status:'COMPLETED',suiteExecuted:sequenceStarted,sequenceStarted,pid:process.pid,startedAt,elapsedMs:Date.now()-started,originalReport:result.report,stages:result.stages,originalCssBlock:result.originalCssBlock,raw,sourceChanges:changed});
   }
  }catch(error){
-  let copyError=null;try{if(!raw&&!fs.existsSync(request.cssCanonical))raw=copyCanonical();}catch(e){copyError=e.stack;}
-  save(path.join(request.work,'bootstrap-result.json'),{status:'FAIL',suiteExecuted:sequenceStarted,sequenceStarted,pid:process.pid,error:error.stack??String(error),copyError,raw,sourceChanges:checked()});process.exitCode=2;
+  // A failed stage may have lost only its direct process (for example, a
+  // timed-out PowerShell with a compiler still writing). Exit promptly so
+  // the guardian can reap its Job; never try to publish that tree as raw.
+  // Preserve the original workspace for qualified post-cleanup inspection.
+  const failureEvidence=sequenceStarted?{work:request.cssWork,canonicalMapPublished:raw!==null,failedTreeCopied:false,requiresOwnerCleanupProof:true}:null;
+  save(path.join(request.work,'bootstrap-result.json'),{status:'FAIL',suiteExecuted:sequenceStarted,sequenceStarted,pid:process.pid,error:error.stack??String(error),failureEvidence,raw,sourceChanges:checked()});process.exitCode=2;
  }
 }
 if(process.argv[1]&&key(fileURLToPath(import.meta.url))===key(process.argv[1]))await runCssAppearanceBootstrap(process.argv.slice(2));

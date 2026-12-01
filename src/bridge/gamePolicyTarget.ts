@@ -1,5 +1,5 @@
 import {
-  getCurrentGame, isCurrentGameTarget, isGameStatusInitialized, isGameStatusPowerCurrent,
+  getCurrentGame, isCurrentGameTarget, isGameStatusCurrent, isGameStatusInitialized, isGameStatusPowerCurrent,
   observeGameStatusStrict, refreshGameStatusStrict, subscribeGameStatus, subscribeGameTargetReadiness, type DetectedGame, type GameStatusListener,
 } from './gamedetect';
 export { samePolicyGame, gamePolicyKey } from './gamePolicyHysteresis';
@@ -8,7 +8,7 @@ export { isGameStatusCurrent as isPolicyGameCurrent, subscribeGameTargetReadines
 // Compatibility facade only: policy consumers project the same authoritative
 // target as the top bar. Behaviour-specific debounce must not retain a second PID.
 const listeners = new Set<GameStatusListener>();
-let started = false;
+let stopGameObservation: (() => void) | null = null;
 let pending = new Set<GameStatusListener>();
 let notifying = false;
 let stopDeliveryRecheck: (() => void) | null = null;
@@ -55,9 +55,8 @@ function deliverPending(): void {
   releaseDeliveryRecheck();
 }
 function ensureStarted(): void {
-  if (started) return;
-  started = true;
-  subscribeGameStatus(() => {
+  if (stopGameObservation) return;
+  stopGameObservation = subscribeGameStatus(() => {
     // Initial unknown is not a successful empty target. The shared detector owns
     // initialization and its single background retry/poll, including null results.
     if (isGameStatusInitialized()) {
@@ -74,9 +73,8 @@ export function isPolicyTargetCurrent(target: { pid: number; processCreated: str
   return isCurrentGameTarget(target);
 }
 export async function detectPolicyGame(mode: 'default' | 'observe' = 'default'): Promise<DetectedGame | null> {
-  ensureStarted();
   if (mode === 'observe') await observeGameStatusStrict();
-  else if (!isGameStatusInitialized()) {
+  else if (!isGameStatusCurrent()) {
     // The shared detector alone owns/coalesces reads and retires their power
     // scope. A facade Promise must not keep an earlier scope installed.
     await refreshGameStatusStrict();
@@ -86,7 +84,6 @@ export async function detectPolicyGame(mode: 'default' | 'observe' = 'default'):
 }
 // Explicit recovery refreshes the authority; startup can share passive discovery.
 export async function refreshPolicyGameStrict(mode: 'force' | 'observe' = 'force'): Promise<DetectedGame | null> {
-  ensureStarted();
   if (mode === 'observe') await observeGameStatusStrict();
   else await refreshGameStatusStrict();
   return getPolicyGame();
@@ -98,10 +95,15 @@ export function subscribePolicyGameStatus(cb: GameStatusListener): () => void {
     if (isGameStatusPowerCurrent()) { pending.delete(cb); notify(cb, getPolicyGame()); }
     else { pending.add(cb); deliverPending(); }
   }
-  if (!isGameStatusInitialized()) void detectPolicyGame('observe').catch(() => {});
+  if (!isGameStatusCurrent()) void detectPolicyGame('observe').catch(() => {});
   return () => {
     listeners.delete(cb);
     pending.delete(cb);
     if (!pending.size) releaseDeliveryRecheck();
+    if (!listeners.size) {
+      const stop = stopGameObservation;
+      stopGameObservation = null;
+      stop?.();
+    }
   };
 }

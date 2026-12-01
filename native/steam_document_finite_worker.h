@@ -111,6 +111,8 @@ struct Observation {
 };
 inline void appendTransportObservation(Json& detail,const Observation& observation,bool confirmed){
     if(confirmed&&observation.transportHeldTick)detail["readTransportHeldTick"]=observation.transportHeldTick;
+    // Counts admitted proxy requests, including one that may not run before cancellation.
+    if(observation.started)detail["readListenerQueries"]=observation.listenerQueries;
 }
 struct ListenerSource {
     // Both callables must own all captured identity/power values; they must not

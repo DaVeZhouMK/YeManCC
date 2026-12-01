@@ -357,8 +357,11 @@ static const auto actualMainCleanupDispatch=[](const std::function<bool()>& befo
  return ${compiledCleanupDispatch};
 }(std::function<bool()>{});
 namespace lifecycleServiceFixture {
-struct RuntimeState {bool enabled=true,steamKnown=true,steamRunning=true;DWORD pid=0;std::string phase="frontend-attached",reason="retained-frontend-connected";};
-struct RuntimePort {RuntimeState state;std::atomic<unsigned> connectionWakes{0};std::function<bool()> ownerWake;RuntimeState snapshot()const{return state;}bool ownsLiveProcess(HANDLE process)const{return process&&WaitForSingleObject(process,0)==WAIT_TIMEOUT;}bool requestConnectionCheck(bool waitingForPublicationOnly=false){if(waitingForPublicationOnly||(ownerWake&&!ownerWake()))return false;++connectionWakes;return true;}bool requestLaunchAdmissionRefresh(bool retainedFrontendVerified=false,ymcc::deckysidebar::AdmissionRefreshReceipt* receipt=nullptr){if(receipt)*receipt={};return !state.pid&&!(retainedFrontendVerified&&state.phase=="frontend-attached"&&state.reason=="retained-frontend-connected");}};
+struct RuntimeState {bool enabled=true,steamKnown=true,steamRunning=true;DWORD pid=0;std::string phase="frontend-attached",reason="retained-frontend-connected";std::optional<ULONGLONG> connectionExhaustedAtPower;};
+struct RuntimePort {RuntimeState state;std::atomic<unsigned> connectionWakes{0};std::function<bool()> ownerWake;RuntimeState snapshot()const{return state;}
+ // This lifecycle consumer does not drive the Runtime exhaustion ladder.
+ bool exhaustedHealthReadsFor(const std::string&,ULONGLONG)const{return false;}
+ bool ownsLiveProcess(HANDLE process)const{return process&&WaitForSingleObject(process,0)==WAIT_TIMEOUT;}bool requestConnectionCheck(bool waitingForPublicationOnly=false){if(waitingForPublicationOnly||(ownerWake&&!ownerWake()))return false;++connectionWakes;return true;}bool requestLaunchAdmissionRefresh(bool retainedFrontendVerified=false,ymcc::deckysidebar::AdmissionRefreshReceipt* receipt=nullptr){if(receipt)*receipt={};return !state.pid&&!(retainedFrontendVerified&&state.phase=="frontend-attached"&&state.reason=="retained-frontend-connected");}};
 struct SessionPort {ymcc::steamsession::Session value;auto sessionSnapshot()const{return value;}auto identitySnapshot()const{return fixtureSteamIdentity(value);}bool requestIdentityRefresh(){return true;}};
 struct ModePort {Json value;ymcc::steamui::ModeObserver* actual=nullptr;mutable ymcc::steamsession::Session lastRequested;mutable std::function<void()> afterSnapshot;Json snapshot(const ymcc::steamsession::Session& session,ymcc::steamui::ModeCacheMiss* miss=nullptr,ymcc::steamui::ModeCacheTiming* timing=nullptr)const{lastRequested=session;if(miss)*miss={};if(timing)*timing={};auto result=actual?actual->snapshot(session,miss,timing):value;auto callback=afterSnapshot;afterSnapshot={};if(callback)callback();return result;}};
 static void deckySidebarAdmissionWakeDiagnostic(ymcc::deckysidebar::AdmissionRefreshReceipt){} // This fixture has no native log writer.
@@ -558,7 +561,27 @@ ${exitLeaf}
   });
  }))return workerExit;
  std::set<std::string> selectedCases;for(int i=2;i<argc;++i)selectedCases.insert(argv[i]);
- Json declaredCases=Json::array(),cases=Json::array(),upgradeActions=Json::array(),cleanupActions=Json::array(),workerResults=Json::array();auto check=[&](const char* name,auto run){declaredCases.push_back(name);if(argc>2&&!selectedCases.contains(name))return;const auto caseStarted=std::chrono::steady_clock::now();try{run();cases.push_back({{"name",name},{"pass",true}});}catch(const std::exception& e){cases.push_back({{"name",name},{"pass",false},{"error",e.what()}});}cases.back()["elapsedMs"]=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-caseStarted).count();};
+ Json declaredCases=Json::array(),cases=Json::array(),upgradeActions=Json::array(),cleanupActions=Json::array(),workerResults=Json::array();
+ const auto suiteStarted=std::chrono::steady_clock::now();
+ const auto check=[&](const char* name,auto run){
+  declaredCases.push_back(name);if(argc>2&&!selectedCases.contains(name))return;
+  const std::string_view label{name};
+  const bool trace=label=="production recovery window accepts a real reply after the old 3.2 second cutoff"||
+   label=="native managed receipt continues ordinary same-Steam hosts only after completed backend lifecycle"||
+   label=="actual owned backend confirmation borrows bounded Runtime waits after an early ready receipt";
+  const auto mark=[&](const char* phase,Json details){
+   if(!trace)return;
+   details["case"]=name;details["phase"]=phase;
+   details["suiteElapsedMs"]=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-suiteStarted).count();
+   std::cout<<"RETAINED_NATIVE_TIMING "<<details.dump()<<std::endl;
+  };
+  if(trace)mark("begin",Json::object());
+  const auto caseStarted=std::chrono::steady_clock::now();
+  try{run();cases.push_back({{"name",name},{"pass",true}});}catch(const std::exception& e){cases.push_back({{"name",name},{"pass",false},{"error",e.what()}});}
+  const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-caseStarted).count();
+  cases.back()["elapsedMs"]=elapsed;
+  if(trace)mark("end",{{"elapsedMs",elapsed},{"pass",cases.back().at("pass")}});
+ };
  auto need=[](bool value,const char* reason){if(!value)throw std::runtime_error(reason);};
  const auto initial=Json{{"enabled",true},{"pid",0u},{"steamKnown",true},{"steamRunning",true},{"phase","unavailable"},{"reason","mirror-bootstrap-session-changed"},{"revision",7u}};
  check("field failure preserves manual availability without admitting other failures",[&]{need(repairable(initial),"ROGX session rejection hides manual repair");for(const auto& [key,value]:std::vector<std::pair<std::string,Json>>{{"enabled",false},{"pid",5u},{"steamKnown",false},{"steamRunning",false},{"phase","failed"},{"reason","resource-hash-mismatch"}}){auto bad=initial;bad[key]=value;need(!repairable(bad),"unrelated failure admitted");}});
@@ -1064,6 +1087,11 @@ ${exitLeaf}
    const bool stayedSpent=gentle==count;deps.cleanupWorker={};need(stayedSpent,"uncertain cleanup refunded its budget because of an identity hint");}});
  deps.dispatch=oldDispatch;
  check("native managed receipt continues ordinary same-Steam hosts only after completed backend lifecycle",[&]{
+  const auto phaseStart=std::chrono::steady_clock::now();
+  const auto phase=[&](const char* name){
+   const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-phaseStart).count();
+   std::cout<<"RETAINED_MANAGED_PHASE "<<Json{{"phase",name},{"caseElapsedMs",elapsed}}.dump()<<std::endl;
+  };
   using namespace ymcc::deckyupdate;
   const auto oldHost=std::string("501:10001"),newHost=std::string("502:10002"),thirdHost=std::string("503:10003");
   auto observed=initialMode;observed["modeEpoch"]="managed-document-a:1";observed["deckyAccountWatchAvailable"]=true;observed["observedAccount"]=9u;
@@ -1086,7 +1114,7 @@ ${exitLeaf}
   // Automatic/ManualRepair and lifecycle service/actual private child/writer are
   // real. UI rebuild and durable reservation IO remain explicit fixture ports.
   {namespace f=lifecycleServiceFixture;auto live=session;live.pid=GetCurrentProcessId();live.created=cleanupworker::processBirth(GetCurrentProcess());need(live.created!=0,"same-host fixture birth missing");
-   f::BackendControl control;f::startFixtureBackendControl(control,need);
+   f::BackendControl control;f::startFixtureBackendControl(control,need);phase("backend-control-started");
    const auto nativeHost=cleanupworker::nativeHost(),loader=std::string(ymcc::deckyidentity::version);const auto baseline=Json{{"schemaVersion",1},{"extensions",{{"deckySidebar",{{"enabled",true}}}}},{"businessOpaque","preserve"}};
    auto view=initialMode;view["pid"]=live.pid;view["birth"]=std::to_string(live.created);view["modeEpoch"]="samehost-recovery-0:1";view["deckyAccountWatchAvailable"]=true;view["observedAccount"]=live.account;view["deckyUpdateResidue"]["loaderVersion"]=loader;
    // Existing schema operation, two strictly separated inspect shapes. An
@@ -1139,6 +1167,7 @@ ${exitLeaf}
    // Corrupt/partial/foreign history and lost readback results cannot refund
    // the old mutation. Synthetic Steam birth isolates each same original case
    // row; only the backend's PID/birth/path/session proof is actual Windows IO.
+   phase("three-recovery-cycles-complete");
    for(unsigned terminalVariant=0;terminalVariant<3;++terminalVariant){
     const auto beforeDoc="broker-before-recovery-"+std::to_string(terminalVariant),afterDoc="broker-after-recovery-"+std::to_string(terminalVariant);
     const bool expiredOriginal=terminalVariant!=0,lateReadable=terminalVariant!=2;
@@ -1221,6 +1250,7 @@ ${exitLeaf}
     workerResults.push_back({{"kind","actual-broker-terminal-readback-native-ready"},{"terminalVariant",terminalVariant},{"requests",requests.load()},{"acceptedSnapshots",requests.load()},{"deniedReadyRows",negativeRows},{"staleConnectionAndRunRefused",true},{"realConnectionChanged",true},{"originalObservationExpired",expiredOriginal},{"lateReadonlyInspectionSucceeded",expiredOriginal&&lateReadable},{"lateAllowanceExhaustedWithoutRearming",!lateReadable},{"activeOriginalWindowUnchanged",!expiredOriginal},{"lateOriginalWriteNotRearmed",true},{"nativeReplies",f::privateResults},{"originalConfirmNotReplayed",true},{"nextGentleAllowedOnlyAfterNativeReadback",true},{"brokerStopped",true},{"scope","Actual loopback broker/handshake/native IPC producer/queue/child/selector. Snapshot business provider, Steam/account/mode/time/Runtime ownership are explicit ports; not installed/physical acceptance."}});
    }
 
+   phase("broker-terminal-controls-complete");
    for(unsigned modeVariant=0;modeVariant<2;++modeVariant){
     const bool cancelBeforeSettled=modeVariant==1;
     const auto beforeDoc="mode-joint-before-"+std::to_string(modeVariant),afterDoc="mode-joint-after-"+std::to_string(modeVariant);
@@ -1553,7 +1583,9 @@ ${exitLeaf}
     lostReplyControls.push_back({{"variant",variant},{"inspectExpected",inspectExpected},{"businessBackupOnlyDifferencePositive",variant==12},{"nextGentleAllowed",variant==8||variant==11||variant==12||variant==20||variant==25||variant==30||variant==41||variant==42||variant==59||variant==64||variant==66||variant==76||variant==77||variant==80||variant==81||variant==82||variant==83||variant==87},{"privateReplies",f::privateResults}});
    }
    workerResults.push_back({{"kind","lost-confirm-readback-controls"},{"rows",lostReplyControls},{"scope","Actual private child write+read-only inspect; memory disk corruption/lost replies/native context ports, not real Steam/disk faults. Pending-parent proof and one lost readonly delivery recover within a fixed original window; explicit uncertain/mutating outcomes stay unresolved without mutation replay."}});
+   phase("lost-confirm-controls-complete");
    need(control.stop(),"never-resumed backend control was not terminated by its test Job");
+   phase("backend-control-stopped");
    workerResults.push_back({{"kind","same-host-three-cycles"},{"lostConfirmReplies",1},{"readOnlyReadbacks",1},{"backendControlStopped",true},{"backendControlEverResumed",false},{"backendControlOwnedHandles",0},{"gentleRequests",threeCycleGentle},{"cleanupDispatches",threeCycleDispatch},{"durableReservations",threeCycleReserve},{"actualPrivateReplies",threeCycleReplies},{"finalLedger",threeCycleLedger},{"scope","Actual orchestrators/service/private child/writer; modeled UI rebuild/reservation/files/account/backend proof"}});
    f::useActualPrivateChild=false;f::holdActualPrivateChild=false;f::captureManagedGuard=false;
   }
@@ -2474,7 +2506,8 @@ ${exitLeaf}
  for(const row of sdkSupplemental)assert.equal(sha(fs.readFileSync(row.path)),row.sha256,'IP Helper SDK input changed during compile');
  // Whole-suite collection envelope: two real4s boundary cases plus backend/cleanup work measured9.992s.
  // Per-case recovery/stop assertions and the outer shared deadline are unchanged.
- const nativeCollectorTimeoutMs=selectedCases===null||selectedCases.length===availableCases.length?15000:10000;
+ // Several selected cases can share real waits; selection does not lower the collector ceiling.
+ const nativeCollectorTimeoutMs=15000;
  const nativeStartedAtUtc=new Date().toISOString(),nativeStart=performance.now();const nativeRun=spawnSync(exe,[path.join(out,'native.json'),...(selectedCases??[])],{encoding:'utf8',windowsHide:true,timeout:nativeCollectorTimeoutMs});const nativeElapsedMs=performance.now()-nativeStart,nativeEndedAtUtc=new Date().toISOString();fs.writeFileSync(path.join(out,'native.log'),(nativeRun.stdout||'')+(nativeRun.stderr||''));fs.writeFileSync(path.join(out,'native-process.json'),JSON.stringify({executable:exe,sha256:sha(fs.readFileSync(exe)),args:[path.join(out,'native.json'),...(selectedCases??[])],startedAtUtc:nativeStartedAtUtc,endedAtUtc:nativeEndedAtUtc,elapsedMs:nativeElapsedMs,pid:nativeRun.pid??null,exitCode:nativeRun.status,signal:nativeRun.signal,error:nativeRun.error?.message??null,timeoutMs:nativeCollectorTimeoutMs,previousCollectorCapMs:10000,budgetScope:'whole-native-suite-process'},null,2)+'\n');assert.equal(nativeRun.status,0,'Actual native manual recovery regression failed');
  const ui=[];if(selectedCases===null){
  const module={exports:{}};vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,'src/bridge/deckySidebar.ts'),'utf8'),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,require:name=>{assert.equal(name,'./ipc');return {invoke(){throw Error('Unexpected real IPC')},on(){throw Error('Unexpected listener')}}}});const api=module.exports;
