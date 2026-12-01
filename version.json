@@ -1,11 +1,11 @@
 ﻿{
-    "version":  "0.0.44",
-    "notes":  "0.0.44：改进升级失败处理与日志、风扇唤醒及设备识别、Steam 快捷方式和手柄链路。",
-    "sha256":  "9BDF57E8C064B390D1ABBAE29D42C51AAF96F4CA53CE2DE9437E8738BD24D624",
-    "publishedAt":  "2026-11-27",
-    "buildId":  "9d5fb6a1addfc552c6c972a924fa029a2a88fc26e0d1f14743141117c9ad626b",
-    "nativeSha256":  "f21f118d3fd2b2be829986668273c014a6cefce64fd618f0b8fb8f378f1a028b",
-    "pluginSha256":  "589243970febf8e906bcf7e5175f2775779d55b4e86e69e42039da9eb243c3af",
+    "version":  "0.0.45",
+    "notes":  "0.0.45：自动更新下载加速与官方回退，改进弱网续传、Steam 侧边栏和监控。",
+    "sha256":  "F25E68A13B87CD766B8855CB7761A5099DC53C73A0ADD2A4F7602C43B8AB6846",
+    "publishedAt":  "2026-12-01",
+    "buildId":  "3dc840880a08b6ca84de165b7103d78f45d4d600251e3dab0974fa8eb482a0f5",
+    "nativeSha256":  "d43af70bc8e30594a1331dcb9908c8f9929e9458bc2d402fddba2eb4071cb699",
+    "pluginSha256":  "016b3bb27d46d05f521a1aca75acc33a7072391912d30ee954382530ad900fe9",
     "package":  "Packages/YeManCC.zip",
     "releaseMode":  "fast",
     "fixtureValidation":  "NOT_RUN"
