@@ -77,9 +77,9 @@ const bodies=[
 ];
 const ioBodies=[
  slice(main.includes('static void ymSettingsReadRawInto(') ? 'static void ymSettingsReadRawInto(' : 'static std::string ymSettingsReadRaw(', '// Merge only actual changes'),
- slice('class SettingsFileGuard {', '// Defined beside the effective input consumer.'),
+ slice('class SettingsLockTimeout :', '// Defined beside the effective input consumer.'),
  slice('static json ymSettingsReadSnapshot(', '// This storage-only recovery endpoint'),
- slice('static json ymSettingsReadUnlocked()', 'class SettingsFileGuard'),
+ slice('static json ymSettingsReadUnlocked()', 'class SettingsLockTimeout :'),
  slice('static json ymSettingsRead() {', 'static json ymSettingsSection(const char* section);'),
  slice('bool sgWriteFileAtomicFlags(', 'static bool sgWriteFileAtomicTransient('),
  bodies[0],
@@ -252,7 +252,7 @@ const source=fixtureWithSerialActionSupport
  .replace('// SETTINGS_BASELINE_BRIGHTNESS_BODY',brightnessBody)
  .replace('// SETTINGS_BASELINE_FRONTEND_IDENTITY_READER',frontendReader?.code||'')
  .replace('// SETTINGS_BASELINE_PRODUCTION_BODIES',sectionCacheOnly?'':bodies.join('\n'))
- .replace('// SETTINGS_BASELINE_MONITOR_BOUNDED_CONSUMER',monitorRootWriteOnly?boundedMonitorConsumer:'')
+ .replace('// SETTINGS_BASELINE_MONITOR_BOUNDED_CONSUMER',monitorRootWriteOnly||virtualStartWriteFailure?boundedMonitorConsumer:'')
  .replace('// SETTINGS_BASELINE_PRODUCTION_IO',ioBodies.join('\n'))
  .replace('// SETTINGS_BASELINE_PRODUCTION_HANDLER',sectionCacheOnly?'':handler+'\n'+resetHandler);
 fs.writeFileSync(path.join(evidence,'settings-baseline-native.cpp'),(virtualStartWriteFailure?'#define YMCC_SETTINGS_VIRTUAL_START_WRITE_FAILURE_SCOPE 1\n':monitorRootWriteOnly?'#define YMCC_SETTINGS_MONITOR_ROOT_WRITE_SCOPE 1\n':sectionCacheOnly?'#define YMCC_SETTINGS_SECTION_CACHE_SCOPE 1\n':serialConfigOnly?'#define YMCC_SETTINGS_SERIAL_CONFIG_SCOPE 1\n':'')+'#include <fstream>\n'+source);

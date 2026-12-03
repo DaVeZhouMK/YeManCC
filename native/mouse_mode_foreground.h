@@ -20,7 +20,10 @@ class ForegroundObserver {
  HANDLE process_=nullptr;DWORD pid_=0;std::uint64_t created_=0;
  std::wstring image_,windows_;std::string imageUtf8_;
  bool live()const{
-  return process_&&GetProcessId(process_)==pid_&&WaitForSingleObject(process_,0)==WAIT_TIMEOUT;
+  return process_&&WaitForSingleObject(process_,0)==WAIT_TIMEOUT;
+ }
+ bool identityCurrent()const{
+  return process_&&GetProcessId(process_)==pid_&&live();
  }
  bool sameSession()const{
   DWORD session=0,ownSession=0;
@@ -30,7 +33,7 @@ class ForegroundObserver {
   reset();process_=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid);if(!process_)return false;
   pid_=pid;wchar_t path[32768]{};DWORD size=32768;FILETIME birth{},end{},kernel{},user{};
   if(!QueryFullProcessImageNameW(process_,0,path,&size)||!size||
-     !GetProcessTimes(process_,&birth,&end,&kernel,&user)||!live()){
+     !GetProcessTimes(process_,&birth,&end,&kernel,&user)||!identityCurrent()){
    reset();return false;
   }
   created_=(std::uint64_t(birth.dwHighDateTime)<<32)|birth.dwLowDateTime;
@@ -68,7 +71,7 @@ class ForegroundObserver {
   c.desktop=desktopSurface(image_,windows_,cls);
   c.explorer=c.desktop&&image_==windows_+L"\\explorer.exe";
   DWORD finalPid=0;
-  if(GetForegroundWindow()!=h||!GetWindowThreadProcessId(h,&finalPid)||finalPid!=pid||!live()){
+  if(GetForegroundWindow()!=h||!GetWindowThreadProcessId(h,&finalPid)||finalPid!=pid||!identityCurrent()){
    reset();return Context{0,0,0,false,false,steam};
   }
   return c;

@@ -4070,7 +4070,7 @@ struct InputHostTargetWriteGuard {
     std::uint64_t ticket = 0;
     bool committed = false, closing = false;
     ymcc::desktopMouse::DeckProof::Change desktopDeckChange;
-    bool admit(const json& before, const json& after);
+    bool admit(const json& before, const json& after, bool recoveringPrimary = false);
     void commit() noexcept;
     ~InputHostTargetWriteGuard() noexcept;
 };
@@ -4237,7 +4237,7 @@ static bool ymSettingsWriteBoundedRecovery(json parsed,const json* baseline,json
     ymcc::bootModeShortcuts::retireGlobalSnapshot(parsed);
     const auto content=parsed.dump(2);if(content.size()>4u*1024u*1024u||!ymcc::settingsBaseline::supported(parsed))return false;
     InputHostTargetWriteGuard request;
-    if(!request.admit(trusted?backup:json::object(),parsed)){if(startProtectionBlocked)*startProtectionBlocked=true;if(committed)*committed=trusted?backup:json::object();return false;}
+    if(!request.admit(trusted?backup:json::object(),parsed,true)){if(startProtectionBlocked)*startProtectionBlocked=true;if(committed)*committed=trusted?backup:json::object();return false;}
     const bool actionRulesChanged=gamepadSerialActionRulesDiffer(gamepadSerialActionRuleSnapshot(trusted?backup:json::object()),parsed);
     GamepadSerialEvent::ConfigurationWrite actionConfiguration(actionRulesChanged);
     static unsigned long long sequence=0;const auto suffix=L".before-bounded-recovery-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(++sequence);
@@ -16229,14 +16229,16 @@ static ymcc::VirtualStartProtection::Admission inputHostTargetAdmission(
     inputHostStartProtectionLog(admission.accepted ? "accepted" : "rejected",origin);
     return admission;
 }
-bool InputHostTargetWriteGuard::admit(const json& before, const json& after) {
+bool InputHostTargetWriteGuard::admit(const json& before, const json& after, bool recoveringPrimary) {
     std::lock_guard<std::mutex> guard(g_inputShortcutRuntimeMx);
     auto oldRuntime = g_inputShortcutRuntime, nextRuntime = g_inputShortcutRuntime;
     const auto from = inputHostTargetKey(oldRuntime.effective(ymcc::inputShortcutObject(before,"input"),gameInputOwnerSession()));
     const auto to = inputHostTargetKey(nextRuntime.effective(ymcc::inputShortcutObject(after,"input"),gameInputOwnerSession()));
     const auto admission = inputHostTargetAdmission(from,to,"settings-commit");
     ticket = admission.requestId; closing = from != to && to == "disabled";
-    if(admission.accepted&&(before.empty()||(from!=to&&(from=="steamdeck"||to=="steamdeck"))))
+    // Restoring the primary can change ownership even when the backup and
+    // replacement agree: the outstanding proof belongs to the former primary.
+    if(admission.accepted&&(recoveringPrimary||before.empty()||(from!=to&&(from=="steamdeck"||to=="steamdeck"))))
         desktopDeckChange.begin(g_desktopMouseDeckProof);
     return admission.accepted;
 }
@@ -69842,13 +69844,15 @@ static ymcc::desktopMouse::DeckState desktopMouseReadDeckState() {
 static void desktopMouseRefreshDeckProof(const ymcc::sleeppower::SharedPowerV1& power) {
     using ymcc::desktopMouse::DeckState;
     static ULONGLONG nextOffer=0; // policy worker only
+    static std::uint64_t previousToken=0;
     static ymcc::desktopMouse::DeckProof::PowerStamp previousOffer;
     static std::atomic<bool> inFlight{false};
     const auto now=GetTickCount64();
     const auto stamp=desktopMouseDeckPower(power);
-    if(!stamp.generation||(stamp==previousOffer&&now<nextOffer)||
+    const auto token=g_desktopMouseDeckProof.readToken();
+    if(!stamp.generation||!token||(stamp==previousOffer&&token==previousToken&&now<nextOffer)||
        inFlight.exchange(true,std::memory_order_acq_rel))return;
-    previousOffer=stamp;nextOffer=now+1000;
+    previousOffer=stamp;previousToken=token;nextOffer=now+1000;
     if(!poolTrySubmitExisting([power,stamp]{
         struct Done{~Done(){inFlight.store(false,std::memory_order_release);}} done;
         const auto current=[&]{return g_desktopMouseBackendSelected.load(std::memory_order_acquire)&&
@@ -69856,15 +69860,15 @@ static void desktopMouseRefreshDeckProof(const ymcc::sleeppower::SharedPowerV1& 
         if(!current())return;
         auto cancellation=observeSharedPowerRevocation(power);
         if(!cancellation||cancellation.cancelled())return;
-        const auto token=g_desktopMouseDeckProof.readToken();
-        if(!token)return;
+        const auto observationToken=g_desktopMouseDeckProof.readToken();
+        if(!observationToken)return;
         const auto started=GetTickCount64();
         auto observed=DeckState::Unknown;
         try{observed=desktopMouseReadDeckState();}catch(...){}
         if(cancellation.cancelled()||!current())return;
         const auto now=GetTickCount64();
         const auto previous=g_desktopMouseDeckProof.state(now,stamp);
-        if(g_desktopMouseDeckProof.publish(token,observed,started,stamp)&&
+        if(g_desktopMouseDeckProof.publish(observationToken,observed,started,stamp)&&
            previous!=g_desktopMouseDeckProof.state(now,stamp))g_mousePolicy.wake();
     }))inFlight.store(false,std::memory_order_release);
 }

@@ -1681,5 +1681,22 @@ int main(){
     modeledTick+=1000;desktopMouseRefreshDeckProof(*modeledCoordinatorPower);deliver();
     verify(deckReads==beforeSleepReads+3&&stateFor(*modeledCoordinatorPower)==DeckState::Clear&&
         g_mousePolicy.wakes==wakeBeforeRenewal,"a stable Deck renewal does not wake or retire input");
+    const auto readyPower=*modeledCoordinatorPower;
+    ++modeledTick;
+    {
+        DesktopMouseDeckChange inProgress(g_desktopMouseDeckProof,true);
+        desktopMouseRefreshDeckProof(readyPower);
+        verify(!queued&&stateFor(readyPower)==DeckState::Unknown,"a Deck writer retires Clear and suppresses futile reads while open");
+    }
+    inputHostBeginBuildPersona("steamdeck");
+    desktopMouseRefreshDeckProof(readyPower);
+    verify(!!queued,"a settled Deck ownership change bypasses the old offer throttle");
+    deliver();
+    verify(stateFor(readyPower)==DeckState::Owned,"a new Deck build is observed on the first policy check");
+    inputHostEndBuildPersona();
+    ++modeledTick;desktopMouseRefreshDeckProof(readyPower);
+    verify(!!queued,"Deck teardown renews even when the previous job just ran");
+    deliver();
+    verify(stateFor(readyPower)==DeckState::Clear,"desktop permission returns only after a fresh Deck read");
     std::cout<<"DESKTOP_MOUSE_PRODUCTION_CHECKS="<<checks<<'\n';
 }

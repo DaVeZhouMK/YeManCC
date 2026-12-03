@@ -20,7 +20,7 @@
 using json=nlohmann::json;
 static std::wstring YM_SETTINGS_FILE,YM_SETTINGS_BACKUP_FILE;
 // FILE_SETTINGS_GUARD
-struct InputHostTargetWriteGuard{bool admit(const json&,const json&){return true;}void commit(){}};
+struct InputHostTargetWriteGuard{bool admit(const json&,const json&,bool=false){return true;}void commit(){}};
 namespace fspath=std::filesystem;
 // FILE_SETTINGS_TOUCH_HEADERS
 // FILE_SETTINGS_IO_PORTS

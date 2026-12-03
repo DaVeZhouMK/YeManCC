@@ -43,7 +43,7 @@ static std::wstring fixtureSettingsMutexName(){return L"Local\\YMCC.CssOwner.Set
 // ORIGINAL_SERIAL_FENCE
 // ORIGINAL_FILE_IO
 // ORIGINAL_SETTINGS_GUARD
-struct InputHostTargetWriteGuard {bool admit(const json&,const json&){return true;}void commit(){}};
+struct InputHostTargetWriteGuard {bool admit(const json&,const json&,bool=false){return true;}void commit(){}};
 // ORIGINAL_SETTINGS_WRITERS
 // ORIGINAL_OWNER
 static struct {bool isolated=false;} g_aiFanMockSession;

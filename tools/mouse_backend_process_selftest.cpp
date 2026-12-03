@@ -230,7 +230,7 @@ static void foregroundObserverCases(){
             need(s.calls.open==1&&s.calls.image==1&&s.calls.times==1&&s.handles.size()==1,"foreground-120-observations-reuse-one-process-identity");
             need(s.calls.foreground>=before.foreground+2&&s.calls.windowPid>=before.windowPid+2&&
                  s.calls.window>before.window&&s.calls.visible>before.visible&&s.calls.iconic>before.iconic,"foreground-each-observation-rechecks-window-and-final-hwnd-pid");
-            need(s.calls.wait>=before.wait+2&&s.calls.handlePid>=before.handlePid+2&&
+            need(s.calls.wait==before.wait+2&&s.calls.handlePid==before.handlePid+(i==0?2:1)&&
                  s.calls.session>before.session&&s.calls.ownSession>before.ownSession,"foreground-each-observation-rechecks-held-object-life-and-session");
             need(s.calls.root>before.root&&s.calls.windowClass>before.windowClass,"foreground-each-observation-rereads-root-and-class");
         }

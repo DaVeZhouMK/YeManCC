@@ -22,9 +22,7 @@
 #include "decky_sidebar_diagnostics.h"
 #if defined(YMCC_SETTINGS_VIRTUAL_START_WRITE_FAILURE_SCOPE)
 #include "input_shortcut_toggle.h"
-#if defined(YMCC_SETTINGS_VIRTUAL_START_WRITE_FAILURE_SCOPE)
 #include "desktop_mouse_deck_proof.h"
-#endif
 #include "virtual_start_protection.h"
 #endif
 #include <iostream>
@@ -248,7 +246,7 @@ static ULONGLONG GetTickCount64(){if(simulateArchiveTimeout)timeAdvance+=2100;re
 static std::wstring YM_SETTINGS_FILE,YM_SETTINGS_BACKUP_FILE;
 static std::wstring isolatedMutexName(){return L"Local\\YMCC-ConfigStorm-"+std::to_wstring(GetCurrentProcessId());}
 namespace fspath=std::filesystem;
-struct InputHostTargetWriteGuard {bool admit(const json&,const json&){return true;}void commit(){}};
+struct InputHostTargetWriteGuard {bool admit(const json&,const json&,bool=false){return true;}void commit(){}};
 static bool sgWriteFileAtomic(const std::wstring&,const std::string&);
 static HANDLE WINAPI fixtureMutex(LPSECURITY_ATTRIBUTES security,BOOL owner,LPCWSTR){return CreateMutexW(security,owner,isolatedMutexName().c_str());}
 #define CreateMutexW fixtureMutex
@@ -315,7 +313,11 @@ static void gamepadSerialPostEvent(const char* event,const json& value){fixtureB
 // SETTINGS_BASELINE_BRIGHTNESS_BODY
 static json fixtureShortcutEvents=json::array();
 static unsigned long long currentPowerGeneration(){return 0;}
-static void ipc_emit(const char* event,const json& value){fixtureShortcutEvents.push_back({{"event",event},{"value",value}});}
+static void keyFeedbackRequest(std::wstring_view,const ymcc::sleeppower::SharedPowerV1&) {}
+static thread_local unsigned long long g_gamepadSerialActionPower=0;
+static bool gamepadSerialTryPostEvent(const char* event,const json& value,unsigned long long,unsigned long long){
+ fixtureShortcutEvents.push_back({{"event",event},{"value",value}});return true;
+}
 #include "shortcut_feedback_native.h"
 // The original cases retain their two-argument port. The production reserve
 // still performs the real four-argument document/host admission and pair commit.
@@ -1383,6 +1385,7 @@ static bool failMainWrite=false;
 #if defined(YMCC_SETTINGS_VIRTUAL_START_WRITE_FAILURE_SCOPE)
 static std::uint64_t virtualStartClock=1234;
 static unsigned virtualStartMainAttempts=0;
+static std::function<void()> beforeVirtualStartMainWrite;
 #endif
 static int failWriteOrdinal=0,corruptWriteOrdinal=0,writeAttempts=0;
 static int failArchiveAt=0,archiveAttempts=0;
@@ -1391,7 +1394,7 @@ struct SettingsFileGuard {};
 static std::string ymSettingsReadRaw(const std::wstring& file){if((file==YM_SETTINGS_FILE&&failMainRead)||(file==YM_SETTINGS_BACKUP_FILE&&failBackupRead))throw std::runtime_error("fixture-sharing-or-access-error");return files.contains(file)?files[file]:std::string{};}
 static bool sgWriteFileAtomic(const std::wstring& file,const std::string& value){
 #if defined(YMCC_SETTINGS_VIRTUAL_START_WRITE_FAILURE_SCOPE)
- if(file==YM_SETTINGS_FILE){++virtualStartMainAttempts;if(failMainWrite)virtualStartClock+=37;}
+ if(file==YM_SETTINGS_FILE){++virtualStartMainAttempts;if(beforeVirtualStartMainWrite)beforeVirtualStartMainWrite();if(failMainWrite)virtualStartClock+=37;}
 #endif
 #if defined(YMCC_SETTINGS_SERIAL_CONFIG_SCOPE)
  serialConfigFixture::observeAtomicWrite(file,value);
@@ -1423,12 +1426,12 @@ static void inputHostRecordSwitchTimeout(const ymcc::VirtualStartProtection::Vie
 static void appendNativeLifecycleLog(const char*,const json&);
 // SETTINGS_BASELINE_VIRTUAL_START_GUARD
 #else
-struct InputHostTargetWriteGuard{bool admit(const json&,const json&){if(beforeTargetAdmit)beforeTargetAdmit();++admitted;return true;}void commit(){}};
+struct InputHostTargetWriteGuard{bool admit(const json&,const json&,bool=false){if(beforeTargetAdmit)beforeTargetAdmit();++admitted;return true;}void commit(){}};
 #endif
 static bool boundedMonitorLarge=false,boundedMonitorArchive=false;
 static bool ymSettingsFileExceedsLimit(const std::wstring& p){return boundedMonitorLarge&&p==YM_SETTINGS_FILE;}
 static bool ymSettingsArchiveFile(const std::wstring& a,const std::wstring& b){if(!boundedMonitorArchive)return false;files[b]=files[a];return true;}
-#ifdef YMCC_SETTINGS_MONITOR_ROOT_WRITE_SCOPE
+#if defined(YMCC_SETTINGS_MONITOR_ROOT_WRITE_SCOPE) || defined(YMCC_SETTINGS_VIRTUAL_START_WRITE_FAILURE_SCOPE)
 static bool ymSettingsWriteBoundedRecovery(json,const json*,json*,bool,long long,bool*,bool*);
 #else
 static bool ymSettingsWriteBoundedRecovery(json,const json*,json*,bool,long long,bool* handled,bool*){*handled=false;return false;}
@@ -1463,6 +1466,7 @@ static void sgStaticScanPreference(bool){effect("sleep");}
 // External wallpaper owner is an inert port in this settings-only consumer.
 static void steamWallpaperForegroundPreference(bool=false){effect("wallpaper-preference");}
 static void steamControllerCursorConfigure(const json&){effect("steam-controller-cursor");}
+static void keyFeedbackUpdateBase(const json&){effect("key-feedback-base");}
 static void steamMenuGameConfigure(const json&){effect("steam-menu-game");}
 static bool fxSoundRecoveryEnabled(){return false;}
 struct FixtureFx{void configure(bool){effect("fxsound");}};static FixtureFx g_fxSoundRecovery;
@@ -1529,6 +1533,37 @@ static int runVirtualStartWriteFailureScope(int argc,char** argv){
   check(virtualStartMainAttempts==2&&effectCalls.contains("input-refresh"),"successful control must reach the post-commit input consumer");
   check(successor.requestId!=0&&successor.requestId!=view.requestId&&successor.phase=="pending"&&observedTimeoutTicket==view.requestId,
    "success must use a fresh pending ticket after the original deadline");
+
+  auto deckBackup=before;
+  deckBackup["input"]["outputTarget"]={{"persona","steamdeck"},{"buttonMappingEnabled",true},{"gyroEnabled",false}};
+  const auto token=g_desktopMouseDeckProof.readToken();
+  using namespace ymcc::desktopMouse;
+  const DeckProof::PowerStamp power{1,2,3};
+  check(g_desktopMouseDeckProof.publish(token,DeckState::Clear,virtualStartClock,power),"fixture could not seed former primary proof");
+  {
+   InputHostTargetWriteGuard samePrimary;
+   check(samePrimary.admit(deckBackup,deckBackup)&&g_desktopMouseDeckProof.readToken()==token,
+    "ordinary unchanged-target write must not retire the Deck proof");
+   samePrimary.commit();
+  }
+  files[YM_SETTINGS_FILE]=std::string(4u*1024u*1024u+1u,'x');
+  files[YM_SETTINGS_BACKUP_FILE]=deckBackup.dump();
+  boundedMonitorLarge=boundedMonitorArchive=true;
+  beforeVirtualStartMainWrite=[&]{
+   check(!g_desktopMouseDeckProof.readToken()&&g_desktopMouseDeckProof.state(virtualStartClock,power)==DeckState::Unknown,
+    "backup promotion must retire former primary proof before main write");
+  };
+  auto recovered=deckBackup;recovered["music"]["volume"]=0.33;
+  json committed;bool handled=false,blocked=false;
+  check(ymSettingsWriteBoundedRecovery(recovered,&deckBackup,&committed,false,-1,&handled,&blocked)&&handled&&!blocked,
+   "exact bounded backup recovery path must write the primary");
+  beforeVirtualStartMainWrite={};
+  check(disk()==committed&&inputHostTargetKey(disk()["input"])=="steamdeck"&&disk()["music"]["volume"]==0.33,
+   "recovery must preserve backup Deck ownership and apply the unrelated change");
+  check(g_desktopMouseDeckProof.state(virtualStartClock,power)==DeckState::Unknown&&
+        !g_desktopMouseDeckProof.publish(token,DeckState::Clear,virtualStartClock,power),
+   "successful recovery cannot revive a captured former primary observation");
+  observations["backupPromotionRetiredDeckProof"]=true;
   std::cout<<result(true).dump()<<'\n';return 0;
  }catch(const std::exception& error){auto report=result(false);report["error"]=error.what();std::cout<<report.dump()<<'\n';return 1;}
 }
