@@ -70150,7 +70150,8 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         const bool ownedHit=desktopMouseWindowPermitted(pointerWindow,c.pid,&pointerRoot)||isPopup(pointerWindow);
         // The folder can still be active after capture ends. Limit this
         // route to the tracked menu and its taskbar, not the whole shell.
-        const bool usingTaskbarMenu=menuTaskbar&&(taskbarMenuActive||isTaskbarPopup(pointerWindow)||isTaskbarPopup(atStart()));
+        const bool usingTaskbarMenu=menuTaskbar&&(taskbarMenuActive||
+            (!gui.hwndCapture&&(isTaskbarPopup(pointerWindow)||isTaskbarPopup(atStart()))));
         const HWND taskbarRoute=shellCapture?shellCapture:usingTaskbarMenu?menuTaskbar:nullptr;
         if(taskbarRoute){
             // Both endpoints must stay on this taskbar or its tracked popup.

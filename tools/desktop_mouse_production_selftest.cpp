@@ -541,6 +541,9 @@ int main(){
             "the verified taskbar popup keeps moving after capture ends while the Explorer folder is active");
         verify(!desktopMouseDispatch(click,frame)&&!desktopMouseDispatch(scroll,frame)&&injected.size()==beforeActions+2,
             "the Explorer-active popup route authorizes positioning only");
+        capture=hwnd(30);
+        verify(step()&&moves==ownerMoves+3,"Explorer capture does not authorize motion in a separate taskbar popup");
+        capture=nullptr;
         hit=hwnd(30);
         verify(step()&&moves==ownerMoves+3,"the Explorer-active popup cannot send its movement into the folder");
         hit=hwnd(63);hitAtStart=hwnd(99);
