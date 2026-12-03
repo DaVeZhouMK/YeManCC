@@ -70162,9 +70162,10 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
        (desktopMouseShellChromeRoot(gui.hwndCapture,true)!=menuTaskbar||
         GetWindowThreadProcessId(gui.hwndCapture,nullptr)!=menuThread))return deny(RouteFact::Capture);
     const bool capturedExplorerGap=explorerGap&&gui.hwndCapture;
+    const bool foregroundPopupGap=capturedExplorerGap&&isPopup(gui.hwndCapture);
     HWND shellCapture=nullptr;
     if(gui.hwndCapture&&((!desktopMouseWindowPermitted(gui.hwndCapture,c.pid)&&!isPopup(gui.hwndCapture))||
-       (capturedExplorerGap&&GetAncestor(gui.hwndCapture,GA_ROOT)!=foreground))){
+       (capturedExplorerGap&&!foregroundPopupGap&&GetAncestor(gui.hwndCapture,GA_ROOT)!=foreground))){
         if(!(move&&c.explorer&&!c.pointerOnly))return deny(RouteFact::Capture);
         const bool held=g_desktopMouseMapper.pointerButtonHeld();
         if(!held&&!menuTaskbar)return deny(RouteFact::Capture);
@@ -70195,7 +70196,10 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         pointerWindow=WindowFromPoint(target);
         HWND pointerRoot=nullptr;
         const bool ownedHit=desktopMouseWindowPermitted(pointerWindow,c.pid,&pointerRoot)||isPopup(pointerWindow);
-        if(startMenuGap||(capturedExplorerGap&&!shellCapture)){
+        if(foregroundPopupGap){
+            // The captured same-thread popup has its own root. Stay inside that exact window.
+            if(pointerWindow!=gui.hwndCapture||atStart()!=gui.hwndCapture)return deny(RouteFact::Destination);
+        }else if(startMenuGap||(capturedExplorerGap&&!shellCapture)){
             HWND startRoot=nullptr;
             if(!ownedHit||pointerRoot!=foreground||!desktopMouseWindowPermitted(atStart(),c.pid,&startRoot)||startRoot!=foreground)
                 return deny(RouteFact::Destination);
@@ -70240,11 +70244,14 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     }
     if(startMenuGap||returnToFolder||capturedExplorerGap){
         // Hit testing can overlap a fresh capture without a foreground event.
-        const bool trackedTaskbar=returnToFolder||(capturedExplorerGap&&shellCapture&&menuTaskbar==shellCapture);
+        const bool trackedMenu=foregroundPopupGap||returnToFolder||(capturedExplorerGap&&shellCapture&&menuTaskbar==shellCapture);
         GUITHREADINFO current{};current.cbSize=sizeof(current);
         if(!GetGUIThreadInfo(0,&current)||current.hwndCapture!=gui.hwndCapture||current.hwndActive!=gui.hwndActive||
-           (trackedTaskbar&&(current.hwndMenuOwner!=gui.hwndMenuOwner||
+           (trackedMenu&&(current.hwndMenuOwner!=gui.hwndMenuOwner||
              !(current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE)))))return deny(RouteFact::GuiChangedAtHit);
+        if(foregroundPopupGap&&(!desktopMousePopup(current.hwndCapture,menuThread,c.pid)||
+           GetWindowThreadProcessId(current.hwndMenuOwner,nullptr)!=menuThread||
+           GetAncestor(current.hwndMenuOwner,GA_ROOT)!=foreground))return deny(RouteFact::GuiChangedAtHit);
     }
     if(!desktopMouseCurrent())return deny(RouteFact::ContextRevoked);
     if(!frame.fresh(GetTickCount64()))return deny(RouteFact::StaleFrame);

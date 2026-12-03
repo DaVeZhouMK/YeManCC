@@ -1244,6 +1244,63 @@ int main(){
         desktopMouseDisarm();observedWindow=10;hitRoot=hwnd(10);
     }
 
+    {
+        g_xinputPads[1]={};cursor={-200,30};
+        armFocusCase(false);
+        g_desktopMouseContext.explorer=true;
+        g_desktopMouseContext.foregroundClass="CabinetWClass";
+        read(2);desktopMousePump();
+        const auto step=[&]{modeledTick+=16;read(2);desktopMousePump();};
+        const auto beforeClick=injected.size();
+        g_xinputPads[1].sThumbLX=32767;g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;
+        step();
+        verify(injected.size()==beforeClick+1&&injected.back().kind==Event::Down&&injected.back().action==RightClick,
+            "Explorer owns X before the captured popup activation gap");
+
+        activeMissing=true;guiFlags=GUI_POPUPMENUMODE;menuOwner=modelForeground();
+        hitAtStart=capture=hit=hwnd(60);
+        cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+        const auto beforeMove=moves,beforeWake=cursorWakeAttempts,beforeVisibility=cursorInfoReads;
+        const auto noExtraInput=[&]{return injected.size()==beforeClick+2&&
+            cursorWakeAttempts==beforeWake&&cursorInfoReads==beforeVisibility;};
+        g_xinputPads[1].wButtons=0;
+        step();
+        verify(noExtraInput()&&injected.back().kind==Event::Up&&injected.back().action==RightClick&&
+            !g_desktopMouseMapper.pointerButtonHeld(),"captured Explorer popup settles X once without a wake");
+        verify(moves==beforeMove+1,"captured Explorer popup keeps moving on X release with null active window");
+        g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_LEFT_SHOULDER;
+        step();
+        verify(moves==beforeMove+2&&noExtraInput(),"captured Explorer popup allows only positioning during the activation gap");
+        g_xinputPads[1].wButtons=0;
+
+        const auto denyMove=[&](const char* detail){
+            const auto prior=moves;step();verify(moves==prior&&noExtraInput(),detail);
+        };
+        hitAtStart=hwnd(30);
+        denyMove("captured Explorer popup cannot pull the pointer in from the folder");
+        hitAtStart=hwnd(60);hit=hwnd(30);
+        denyMove("captured Explorer popup cannot move out to the folder");
+        hitAtStart=capture=hit=hwnd(61);
+        denyMove("same-process popup on another thread cannot qualify during the gap");
+        hitAtStart=hit=hwnd(60);capture=hwnd(99);
+        denyMove("foreign capture cannot qualify as the foreground Explorer popup");
+        capture=hwnd(60);menuOwner=hwnd(11);
+        denyMove("another same-process root cannot lend its menu owner to the foreground");
+        menuOwner=modelForeground();onceAtHit=[]{capture=hwnd(99);};
+        denyMove("captured Explorer popup rejects changed capture during hit testing");
+        capture=hwnd(60);onceAtHit=[]{menuOwner=hwnd(99);};
+        denyMove("captured Explorer popup rejects changed menu owner during hit testing");
+        menuOwner=modelForeground();onceAtHit=[]{guiFlags=0;};
+        denyMove("captured Explorer popup rejects lost menu mode during hit testing");
+        guiFlags=GUI_POPUPMENUMODE;revokeAtHit=true;
+        denyMove("captured Explorer popup cannot outlive its exact foreground lease");
+        observedWindow=10;revokeAtHit=false;
+
+        activeMissing=false;guiFlags=0;menuOwner=capture=nullptr;
+        hitAtStart.reset();hit=hwnd(30);cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+        desktopMouseDisarm();
+    }
+
     g_xinputPads[1]={};cursor={-200,30};
     armFocusCase(false);read(2);desktopMousePump();
     g_xinputPads[1].sThumbLX=32767;modeledTick+=16;read(2);desktopMousePump();
