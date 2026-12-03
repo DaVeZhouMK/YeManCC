@@ -9,12 +9,14 @@ import type { SteamUiState } from '@/bridge/steamUi';
 import { getUiVisibilityState, isUiPowerReady, isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { captureKeyFeedbackPopupActivation, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 const props = defineProps<{ steamState: SteamUiState | null; steamStateStale: boolean; sectionVisible: boolean }>();
 // The draft owner publishes a stable confirmed snapshot and separate pending choices.
 const draft = shallowRef(steamAppearanceDraft.getViewState());
 const snapshot = computed(() => draft.value.snapshot);
 // Slow writes never disable switches. Only an explicitly confirmed preset reset locks them.
 const busy = computed(() => draft.value.locked), reading = ref(false), editorOpen = ref(false);
+const editorOrigin = shallowRef<KeyFeedbackScope | null>(null);
 const observationBlocked = computed(() => busy.value || draft.value.saving || draft.value.pendingCount > 0);
 const notice = computed(() => draft.value.message), editButton = ref<HTMLButtonElement | null>(null);
 const appearanceReadBudget = createSteamReadBudget();
@@ -199,11 +201,17 @@ async function read(automatic = false) {
 }
 function setOne(name: AppearanceThemeName, value: boolean) { steamAppearanceDraft.set({ [name]: value }); }
 function setAll(value: boolean) { steamAppearanceDraft.set(Object.fromEntries(STEAM_APPEARANCE_THEMES.map(row => [row.name, value]))); }
-function refresh() { void steamAppearanceDraft.flush(); }
-function reset(mode: 'preset' | 'previous') { void steamAppearanceDraft.reset(mode); }
-async function openEditor() { returnFocus = document.activeElement as HTMLElement; editorOpen.value = true; if (!snapshot.value) await read(); }
+function refresh(accepted?: () => void) { void steamAppearanceDraft.flush(true, accepted); }
+function refreshFromCard(event: MouseEvent) {
+  const power = captureKeyFeedbackPopupActivation(event), target = event.currentTarget as HTMLElement;
+  refresh(power ? () => {
+    if (alive && active && readVisible() && !editorOpen.value && target.getClientRects().length && getComputedStyle(target).visibility === 'visible') sendKeyFeedback('DefaultOk', target, power);
+  } : undefined);
+}
+async function reset(mode: 'preset' | 'previous', accepted?: () => void) { if (await steamAppearanceDraft.reset(mode)) accepted?.(); }
+async function openEditor(event: MouseEvent) { editorOrigin.value = captureKeyFeedbackPopupActivation(event); returnFocus = event.currentTarget as HTMLElement; editorOpen.value = true; if (!snapshot.value) await read(); }
 async function closeEditor() {
-  editorOpen.value = false; await nextTick();
+  editorOpen.value = false; editorOrigin.value = null; await nextTick();
   const target = returnFocus?.isConnected ? returnFocus : editButton.value;
   if (target) focusGamepadElement(target);
 }
@@ -357,12 +365,12 @@ onBeforeUnmount(() => { alive = false; retireObservation(); stopPower?.(); stopV
       </div>
     </div>
     <div class="appearance-card-controls">
-      <button ref="editButton" class="appearance-edit" data-gp-row="2" data-gp-col="0" @click="openEditor">编辑外观 <span>›</span></button>
-      <button class="appearance-refresh" :disabled="busy" data-gp-row="2" data-gp-col="1" @click="refresh">{{ busy ? '处理中…' : '重新应用' }}</button>
+      <button ref="editButton" class="appearance-edit" data-gp-row="2" data-gp-col="0" data-key-feedback-own-cue @click="openEditor">编辑外观 <span>›</span></button>
+      <button class="appearance-refresh" :disabled="busy" data-gp-row="2" data-gp-col="1" data-key-feedback-own-cue @click="refreshFromCard">{{ busy ? '处理中…' : '重新应用' }}</button>
     </div>
     <div class="appearance-status-line"><span class="appearance-status-dot" :class="{ ready }"></span><span>{{ status }}</span><span v-if="reading"> · 检测中</span></div>
     <p v-if="notice" class="appearance-notice" role="status">{{ notice }}</p>
-    <SteamAppearanceEditor v-if="editorOpen" :snapshot="snapshot" :changes="draft.changes" :busy="busy" :notice="notice" :pending="draft.pendingCount > 0" :saving="draft.saving" @close="closeEditor" @change="setOne" @refresh="refresh" @reset="reset" />
+    <SteamAppearanceEditor v-if="editorOpen" :snapshot="snapshot" :changes="draft.changes" :busy="busy" :notice="notice" :pending="draft.pendingCount > 0" :saving="draft.saving" :feedback-origin="editorOrigin" @close="closeEditor" @change="setOne" @refresh="refresh" @reset="reset" />
   </section>
 </template>
 

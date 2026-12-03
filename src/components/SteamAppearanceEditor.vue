@@ -4,13 +4,52 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import { STEAM_APPEARANCE_THEMES, STEAM_APPEARANCE_DEFAULT_ENABLED, type AppearanceThemeName } from '@/bridge/steamAppearance';
 import type { AppearanceDraftViewSnapshot } from '@/bridge/steamAppearanceDraft';
 import { focusGamepadElement } from '@/gamepad/focus';
-const props = defineProps<{ snapshot: AppearanceDraftViewSnapshot | null; changes?: Readonly<Partial<Record<AppearanceThemeName, boolean>>>; busy: boolean; notice: string; pending?: boolean; saving?: boolean }>();
-const emit = defineEmits<{ (e: 'close'): void; (e: 'change', name: AppearanceThemeName, enabled: boolean): void; (e: 'refresh'): void; (e: 'reset', mode: 'preset' | 'previous'): void }>();
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+const props = defineProps<{ snapshot: AppearanceDraftViewSnapshot | null; changes?: Readonly<Partial<Record<AppearanceThemeName, boolean>>>; busy: boolean; notice: string; pending?: boolean; saving?: boolean; feedbackOrigin?: KeyFeedbackScope | null }>();
+const emit = defineEmits<{ (e: 'close'): void; (e: 'change', name: AppearanceThemeName, enabled: boolean): void; (e: 'refresh', accepted?: () => void): void; (e: 'reset', mode: 'preset' | 'previous', accepted?: () => void): void }>();
 const panel = ref<HTMLElement | null>(null);
-const resetPrompt = ref(false), resetButton = ref<HTMLButtonElement | null>(null);
-async function openReset() { resetPrompt.value = true; await nextTick(); const first = panel.value?.querySelector<HTMLElement>('[data-appearance-reset-dialog] button:not(:disabled)'); if (first) focusGamepadElement(first); }
-async function closeReset() { resetPrompt.value = false; await nextTick(); const target = resetButton.value?.disabled ? panel.value?.querySelector<HTMLElement>('.appearance-back') : resetButton.value; if (target) focusGamepadElement(target); }
-function reset(mode: 'preset' | 'previous') { void closeReset(); emit('reset', mode); }
+const resetPrompt = ref(false), resetButton = ref<HTMLButtonElement | null>(null), resetDialog = ref<HTMLElement | null>(null);
+const editorFeedback = createPopupKeyFeedback(), resetFeedback = createPopupKeyFeedback();
+let alive = true;
+function owns(target: HTMLElement | null) {
+  return !!target && [...document.querySelectorAll<HTMLElement>('[data-gp-modal]')].filter(el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible').pop() === target;
+}
+function confirmation(power: KeyFeedbackScope | null) {
+  return power ? () => {
+    const target = panel.value;
+    if (alive && target && !resetPrompt.value && owns(target)) sendKeyFeedback('DefaultOk', target, power);
+  } : undefined;
+}
+async function openReset(event: MouseEvent) {
+  if (props.busy || resetPrompt.value || !owns(panel.value)) return;
+  const power = captureKeyFeedbackPopupActivation(event);
+  resetPrompt.value = true;
+  await nextTick();
+  if (!alive || !resetPrompt.value || !owns(resetDialog.value)) return;
+  resetFeedback.show(resetDialog.value, power);
+  focusGamepadElement(resetDialog.value?.querySelector<HTMLElement>('button:not(:disabled)') ?? null);
+}
+async function closeReset(dismissed: boolean, power: KeyFeedbackScope | null = null) {
+  if (!resetPrompt.value || !owns(resetDialog.value)) return;
+  resetFeedback.close(dismissed, power);
+  resetPrompt.value = false;
+  await nextTick();
+  if (!alive || resetPrompt.value || !owns(panel.value)) return;
+  const target = resetButton.value?.disabled ? panel.value?.querySelector<HTMLElement>('.appearance-back') : resetButton.value;
+  if (target) focusGamepadElement(target);
+}
+function reset(mode: 'preset' | 'previous', event: MouseEvent) {
+  if (props.busy || !resetPrompt.value || !owns(resetDialog.value) || !(mode === 'preset' ? props.snapshot?.packAvailable : props.snapshot?.canRestore)) return;
+  const accepted = confirmation(captureKeyFeedbackPopupActivation(event));
+  void closeReset(false);
+  emit('reset', mode, accepted);
+}
+function closeEditor(power: KeyFeedbackScope | null) {
+  if (resetPrompt.value || !owns(panel.value)) return;
+  editorFeedback.close(true, power);
+  emit('close');
+}
+function refresh(power: KeyFeedbackScope | null) { if (!props.busy && !resetPrompt.value && owns(panel.value)) emit('refresh', confirmation(power)); }
 let appRoot: HTMLElement | null = null, rootWasInert = false;
 const columns = ref(window.matchMedia("(max-width:480px)").matches ? 1 : 2);
 function resize() { columns.value = window.matchMedia("(max-width:480px)").matches ? 1 : 2; }
@@ -19,11 +58,21 @@ const rows = computed(() => STEAM_APPEARANCE_THEMES.map(theme => {
   return { ...theme, state, configured: props.changes?.[theme.name] ?? state?.configured ?? STEAM_APPEARANCE_DEFAULT_ENABLED };
 }));
 const count = computed(() => rows.value.filter(row => row.configured).length);
-function refreshGamepad(event: Event) { event.preventDefault(); event.stopImmediatePropagation(); if (!props.busy && !resetPrompt.value) emit("refresh"); }
-function back(event: Event) { event.preventDefault(); event.stopImmediatePropagation(); if (resetPrompt.value) void closeReset(); else emit('close'); }
+function refreshGamepad(event: Event) {
+  if (event.defaultPrevented || !owns(resetPrompt.value ? resetDialog.value : panel.value)) return;
+  event.preventDefault(); event.stopImmediatePropagation();
+  refresh(captureKeyFeedbackGamepadPower());
+}
+function pageCommand(event: Event) { if ((event as CustomEvent<{ action?: string }>).detail?.action === 'edit-game') refreshGamepad(event); }
+function back(event: Event) {
+  if (event.defaultPrevented || !owns(resetPrompt.value ? resetDialog.value : panel.value)) return;
+  event.preventDefault(); event.stopImmediatePropagation();
+  const power = event instanceof KeyboardEvent ? (event.repeat ? null : captureKeyFeedbackActivationPower(event)) : captureKeyFeedbackGamepadPower();
+  if (resetPrompt.value) void closeReset(true, power); else closeEditor(power);
+}
 function keydown(event: KeyboardEvent) {
   if (event.key === 'Escape') { back(event); return; }
-  if (event.key !== 'Tab') return;
+  if (event.key !== 'Tab' || !owns(resetPrompt.value ? resetDialog.value : panel.value)) return;
   const scope = panel.value?.querySelector<HTMLElement>('[data-appearance-reset-dialog]') || panel.value;
   const buttons = Array.from(scope?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') || []);
   if (!buttons.length) return;
@@ -34,12 +83,15 @@ onMounted(async () => {
   appRoot = document.getElementById("app"); rootWasInert = appRoot?.hasAttribute("inert") ?? false; appRoot?.setAttribute("inert", "");
   window.addEventListener('ipc:gamepad-back', back, true);
   window.addEventListener('ipc:gamepad-edit-game', refreshGamepad, true);
+  window.addEventListener('gp:page-command', pageCommand);
   window.addEventListener('keydown', keydown, true);
   window.addEventListener('resize', resize);
-  await nextTick(); const first = panel.value?.querySelector<HTMLElement>('.appearance-theme-switch:not(:disabled)') || panel.value?.querySelector<HTMLElement>('button');
+  await nextTick(); if (!alive || !owns(panel.value)) return;
+  editorFeedback.show(panel.value, props.feedbackOrigin ?? null);
+  const first = panel.value?.querySelector<HTMLElement>('.appearance-theme-switch:not(:disabled)') || panel.value?.querySelector<HTMLElement>('button');
   if (first) focusGamepadElement(first);
 });
-onBeforeUnmount(() => { if (appRoot && !rootWasInert) appRoot.removeAttribute('inert'); window.removeEventListener('ipc:gamepad-back', back, true); window.removeEventListener('ipc:gamepad-edit-game', refreshGamepad, true); window.removeEventListener('keydown', keydown, true); window.removeEventListener('resize', resize); });
+onBeforeUnmount(() => { alive = false; resetFeedback.close(false); editorFeedback.close(false); if (appRoot && !rootWasInert) appRoot.removeAttribute('inert'); window.removeEventListener('ipc:gamepad-back', back, true); window.removeEventListener('ipc:gamepad-edit-game', refreshGamepad, true); window.removeEventListener('gp:page-command', pageCommand); window.removeEventListener('keydown', keydown, true); window.removeEventListener('resize', resize); });
 </script>
 
 <template>
@@ -47,9 +99,9 @@ onBeforeUnmount(() => { if (appRoot && !rootWasInert) appRoot.removeAttribute('i
     <section ref="panel" class="appearance-editor" data-gp-modal data-gp-page-lock data-gp-scope="steam-appearance-editor" role="dialog" aria-modal="true" aria-labelledby="appearance-editor-title">
       <header class="appearance-editor-header">
         <div><span class="appearance-eyebrow">STEAM · 外观编辑</span><h2 id="appearance-editor-title">定制你的大屏界面</h2><p>只切换效果，不改动你已经调好的参数。</p></div>
-        <div class="appearance-header-actions"><button class="appearance-apply" :disabled="busy" data-gp-row="0" data-gp-col="1" @click="emit('refresh')">重新应用外观 <span class="controller-key" data-controller-key="Y">Y</span></button><button class="appearance-back" data-gp-row="0" data-gp-col="2" @click="emit('close')">返回 <span class="controller-key" data-controller-key="B">B</span></button></div>
+        <div class="appearance-header-actions" :inert="resetPrompt || undefined"><button class="appearance-apply" :disabled="busy" data-gp-row="0" data-gp-col="1" data-key-feedback-own-cue @click="refresh(captureKeyFeedbackPopupActivation($event))">重新应用外观 <span class="controller-key" data-controller-key="Y">Y</span></button><button class="appearance-back" data-gp-row="0" data-gp-col="2" data-key-feedback-own-cue @click="closeEditor(captureKeyFeedbackPopupActivation($event))">返回 <span class="controller-key" data-controller-key="B">B</span></button></div>
       </header>
-      <div class="appearance-editor-scroll">
+      <div class="appearance-editor-scroll" :inert="resetPrompt || undefined">
         <div class="appearance-editor-summary"><span><strong>{{ count }}</strong> / {{ rows.length }} 项{{ pending ? '已选择 · 待应用' : snapshot ? '已配置开启' : '默认开启 · 状态待确认' }}</span><span>全局外观 · 不随游戏切换</span></div>
         <div class="appearance-theme-grid">
           <article v-for="(theme, index) in rows" :key="theme.name" class="appearance-theme" :class="{ unavailable: !theme.state?.installed }">
@@ -60,20 +112,20 @@ onBeforeUnmount(() => { if (appRoot && !rootWasInert) appRoot.removeAttribute('i
         </div>
         <div class="appearance-parameter-note"><span class="appearance-preserved-dot"></span><span>保留全部现有参数。参数调整将使用独立编辑区，不占用此页。</span></div>
       </div>
-      <footer class="appearance-editor-footer">
+      <footer class="appearance-editor-footer" :inert="resetPrompt || undefined">
         <div><span v-if="busy">正在恢复预设…</span><span v-else-if="notice" role="status">{{ notice }}</span><span v-else-if="saving">后台应用中，可继续调整开关…</span><span v-else-if="pending">最后一次操作后 3 秒自动应用</span><span v-else>方向键 / 左摇杆移动 · A 切换 · B 返回 · Y 重新应用</span></div>
         <div class="appearance-footer-actions">
-          <button ref="resetButton" class="appearance-reset" :disabled="busy || (!snapshot?.packAvailable && !snapshot?.canRestore)" :data-gp-row="1 + Math.ceil(rows.length / columns)" data-gp-col="0" @click="openReset">恢复预设</button>
+          <button ref="resetButton" class="appearance-reset" :disabled="busy || (!snapshot?.packAvailable && !snapshot?.canRestore)" :data-gp-row="1 + Math.ceil(rows.length / columns)" data-gp-col="0" data-key-feedback-own-cue @click="openReset">恢复预设</button>
 
         </div>
       </footer>
       <div v-if="resetPrompt" class="appearance-reset-shade">
-        <section class="appearance-reset-dialog" data-gp-modal data-gp-scope="steam-appearance-reset" data-appearance-reset-dialog role="alertdialog" aria-modal="true" aria-labelledby="appearance-reset-title">
+        <section ref="resetDialog" class="appearance-reset-dialog" data-gp-modal data-gp-scope="steam-appearance-reset" data-appearance-reset-dialog role="alertdialog" aria-modal="true" aria-labelledby="appearance-reset-title">
           <h3 id="appearance-reset-title">恢复外观</h3>
           <p>恢复 YMCC 预设会开启全部 {{ rows.length }} 项并恢复默认参数，同时暂停其它主题。原文件会备份，不会直接删除。尚未提交的开关选择将取消。</p>
-          <button class="preset-confirm" :disabled="busy || !snapshot?.packAvailable" data-gp-row="0" data-gp-col="0" @click="reset('preset')">恢复 YMCC 预设</button>
-          <button :disabled="busy || !snapshot?.canRestore" data-gp-row="1" data-gp-col="0" @click="reset('previous')">恢复接管前的外观</button>
-          <button data-gp-row="2" data-gp-col="0" @click="closeReset">取消 <span class="controller-key" data-controller-key="B">B</span></button>
+          <button class="preset-confirm" :disabled="busy || !snapshot?.packAvailable" data-gp-row="0" data-gp-col="0" data-key-feedback-own-cue @click="reset('preset', $event)">恢复 YMCC 预设</button>
+          <button :disabled="busy || !snapshot?.canRestore" data-gp-row="1" data-gp-col="0" data-key-feedback-own-cue @click="reset('previous', $event)">恢复接管前的外观</button>
+          <button data-gp-row="2" data-gp-col="0" data-key-feedback-own-cue @click="closeReset(true, captureKeyFeedbackPopupActivation($event))">取消 <span class="controller-key" data-controller-key="B">B</span></button>
         </section>
       </div>
     </section>
