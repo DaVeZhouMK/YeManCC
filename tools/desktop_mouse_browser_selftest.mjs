@@ -41,7 +41,14 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
   window.sounds=[];window.writes=[];window.widths=[];window.mock=async(name,args)=>{
     if(name==='power.lifecycle')return {phase:'ready',known:true,generation:3,suspendSerial:2,observedNotificationSequence:10,publicationRevision:1,inputReady:true,hardwareWritesAllowed:true};
     if(name==='window.controllerEditorWidth'){window.widths.push(args);return {ok:true};}
-    if(name==='mouseMode.profile.set'){saved=structuredClone(args.profile);window.writes.push(saved);}
+    if(name==='mouseMode.profile.set'){
+      const profile=structuredClone(args.profile),reply=window.profileReply;
+      window.writes.push(profile);
+      if(reply){await new Promise(resolve=>{window.releaseProfile=resolve;});window.releaseProfile=null;}
+      if(reply==='denied')return {ok:false,error:'Fixture rejected profile save'};
+      if(reply==='mismatch')return {ok:true,profile:{...profile,speed:saved.speed},presets};
+      saved=profile;
+    }
     if(name.startsWith('mouseMode.profile'))return {ok:true,profile:structuredClone(saved),presets};
     if(name==='mouseMode.rules.get')return {ok:true,blacklist:[],whitelist:[]};
     if(name==='mouseMode.setPolicy')mode=args.mode;if(name==='mouseMode.setBackend')backend=args.backend;
@@ -98,7 +105,7 @@ let browser;
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   for(const height of [720,800]){
-    const page=await browser.newPage({viewport:{width:1280,height}});
+    const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];page.on('pageerror',e=>errors.push(e.message));
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     const trigger=page.getByRole('button',{name:'编辑配置',exact:true});
@@ -135,6 +142,11 @@ try{
     }
     const pad=(action,stamp=power)=>page.evaluate(({action,stamp})=>window.pad(action,stamp),{action,stamp});
     const sound=cue=>[{cue,document:'desktop-mouse-fixture',power}];
+    const sounds=()=>page.evaluate(()=>window.sounds);
+    const clear=()=>page.evaluate(()=>{window.sounds.length=0;});
+    const reply=value=>page.evaluate(value=>{window.profileReply=value;},value);
+    const held=()=>page.waitForFunction(()=>typeof window.releaseProfile==='function');
+    const release=()=>page.evaluate(()=>window.releaseProfile());
     const openSound=await pad('confirm');
     const modal=page.getByRole('dialog',{name:'编辑 YMCC 鼠标配置'});await modal.waitFor();
     await page.waitForFunction(()=>window.widths.some(w=>w.enabled&&w.scale===2));
@@ -142,10 +154,14 @@ try{
     await pad('page-next');assert.equal(await page.evaluate(()=>window.navigated),undefined);
     await pad('nav-down');assert(await modal.evaluate(el=>el.contains(document.activeElement)));
     const primary=modal.getByRole('button',{name:'主键层'}),secondary=modal.getByRole('button',{name:'次键层'});
-    await primary.focus();await pad('nav-left');assert(await primary.evaluate(el=>el===document.activeElement));
-    await pad('nav-right');assert(await secondary.evaluate(el=>el===document.activeElement));
-    await pad('nav-left');assert(await primary.evaluate(el=>el===document.activeElement));
-    await pad('nav-right');
+    await primary.focus();assert.deepEqual(await pad('nav-left'),[]);assert(await primary.evaluate(el=>el===document.activeElement));
+    assert.deepEqual(await pad('nav-right'),sound('BasicNav'));assert(await secondary.evaluate(el=>el===document.activeElement));
+    assert.deepEqual(await pad('confirm'),sound('InnerTabs'));assert.equal(await secondary.getAttribute('aria-pressed'),'true');
+    assert.deepEqual(await pad('confirm'),[],'Confirming the same layer is silent');
+    await clear();await primary.tap();assert.deepEqual(await sounds(),sound('InnerTabs'));
+    assert.equal(await primary.getAttribute('aria-pressed'),'true');
+    assert.deepEqual(await pad('nav-right'),sound('BasicNav'));
+    assert.equal(await page.evaluate(()=>window.writes.length),0,'Layer changes are not configuration writes');
     await page.waitForFunction(()=>[...document.querySelectorAll('[data-gp-modal] img')].every(i=>i.complete&&i.naturalWidth>0));
     const png=await page.screenshot({path:path.join(out,`mouse-editor-1280x${height}.png`)});screenshotHashes[height]=hash(png);
     const a=modal.getByRole('button',{name:'A',exact:true});await a.focus();await pad('confirm');
@@ -191,14 +207,45 @@ try{
     assert.deepEqual(await pad('back'),[],'The slider consumes B without closing the editor');assert(await modal.isVisible());
     assert.equal(await speed.inputValue(),'100');
     await pad('confirm');await pad('slider-increase');await pad('confirm');assert(Number(await speed.inputValue())>100);
-    await modal.getByRole('button',{name:'保存配置'}).focus();assert.deepEqual(await pad('confirm'),sound('DefaultOk'));await modal.waitFor({state:'detached'});
+    const save=modal.getByRole('button',{name:'保存配置'});
+    await reply('accepted');await save.focus();
+    assert.deepEqual(await pad('confirm'),[],'Saving a draft must wait for its Native receipt');
+    await held();assert.deepEqual(await sounds(),[]);assert(await modal.isVisible());
+    await release();await modal.waitFor({state:'detached'});assert.deepEqual(await sounds(),sound('DefaultOk'));
     assert.equal(await page.evaluate(()=>window.writes[0].preset),2);
-    await page.getByRole('button',{name:'鼠标配置',exact:true}).click();await page.getByRole('option',{name:'Steam Xbox 桌面'}).click();
+    await presetControl.focus();assert.deepEqual(await pad('confirm'),sound('DefaultOk'));
+    assert.deepEqual(await pad('nav-up'),sound('BasicNav'));
+    assert.deepEqual(await pad('confirm'),[],'Selecting a preset does not confirm while the write is pending');
+    await held();assert.equal(await presetControl.innerText(),'自定义');
+    await release();await page.waitForFunction(()=>document.querySelector('[aria-label="鼠标配置"]:enabled')?.textContent.trim()==='Steam Xbox 桌面');
+    assert.deepEqual(await sounds(),sound('DefaultOk'));
     await page.waitForFunction(()=>window.writes.length===2&&window.writes[1].right===1);
+    await presetControl.tap();await page.getByRole('option',{name:'Steam Xbox 桌面'}).tap();
+    await page.getByRole('listbox').waitFor({state:'detached'});
+    assert.equal(await page.evaluate(()=>window.writes.length),2,'Confirming the existing preset is not a write');
+    await reply('denied');await presetControl.tap();await clear();
+    await page.getByRole('option',{name:'JoyXoff 风格'}).tap();await held();await release();
+    await page.getByRole('alert').filter({hasText:'Fixture rejected profile save'}).waitFor();
+    assert.equal(await presetControl.innerText(),'Steam Xbox 桌面');assert.deepEqual(await sounds(),[]);
     await trigger.focus();await pad('confirm');await modal.waitFor();assert(await modal.getByRole('button',{name:'次键层'}).isDisabled());
     await modal.getByRole('button',{name:'主键层'}).focus();await pad('nav-right');
     assert(!(await modal.getByRole('button',{name:'次键层'}).evaluate(el=>el===document.activeElement)));
-    await pad('back');await modal.waitFor({state:'detached'});
+    await speed.focus();await pad('confirm');await pad('slider-increase');await pad('confirm');
+    await reply('mismatch');await clear();await save.tap();await held();await release();
+    await modal.getByRole('alert').waitFor();assert(await modal.isVisible());assert.deepEqual(await sounds(),[]);
+    await reply('accepted');await save.focus();assert.deepEqual(await pad('confirm',[2,2,9]),[]);
+    await held();await release();await modal.waitFor({state:'detached'});assert.deepEqual(await sounds(),[]);
+    await trigger.focus();assert.deepEqual(await pad('confirm'),sound('ShowModal'));
+    await save.focus();assert.deepEqual(await pad('confirm'),[],'Saving identical custom settings is silent');
+    await modal.waitFor({state:'detached'});assert.equal(await page.evaluate(()=>window.writes.length),5);
+    await presetControl.tap();await clear();await page.getByRole('option',{name:'JoyXoff 风格'}).tap();await held();
+    await page.evaluate(()=>{
+      const cover=document.createElement('section');cover.id='fixture-cover';cover.dataset.gpModal='';
+      cover.style.cssText='position:fixed;inset:0';document.body.append(cover);
+    });
+    await release();await page.waitForFunction(()=>document.querySelector('[aria-label="鼠标配置"]:enabled')?.textContent.trim()==='JoyXoff 风格');
+    assert.deepEqual(await sounds(),[],'The preset can finish saving but cannot confirm behind a new modal');
+    await page.locator('#fixture-cover').evaluate(el=>el.remove());
     await page.getByRole('button',{name:'关闭',exact:true}).click();await trigger.waitFor({state:'detached'});
     await page.getByRole('button',{name:'自动',exact:true}).click();await trigger.waitFor();
     await page.getByRole('button',{name:'JoyXoff',exact:true}).click();await trigger.waitFor({state:'detached'});

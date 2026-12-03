@@ -4,8 +4,9 @@ import Dropdown from './Dropdown.vue';
 import Slider from './Slider.vue';
 import InlineIcon from './InlineIcon.vue';
 import { desktopMouseProfile, mouseActions, mouseButtons, mousePresetNames, mouseSticks, type DesktopMouseProfile } from '@/bridge/desktopMouseProfile';
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
 import { controllerEditorBackgroundHoldKey } from '@/bridge/backgroundPolicy';
@@ -16,6 +17,7 @@ const presets = ref<DesktopMouseProfile[]>([]);
 const draft = ref<DesktopMouseProfile>();
 const busy = ref(false);
 const error = ref('');
+const profileRoot = ref<HTMLElement>();
 const editButton = ref<HTMLElement>();
 const cancelButton = ref<HTMLElement>();
 const dialog = ref<HTMLElement>();
@@ -23,6 +25,11 @@ const feedback = createPopupKeyFeedback();
 const layer = ref<0|1>(0);
 let sliderDraft: {key:'speed'|'deadzone'; value:number}|undefined;
 const clone = (p:DesktopMouseProfile) => ({...p,buttons:[...p.buttons],alternate:[...p.alternate]});
+function sameProfile(expected:DesktopMouseProfile,actual:DesktopMouseProfile|undefined){
+  return !!actual && (['version','preset','left','right','speed','deadzone'] as const).every(key=>expected[key]===actual[key]) &&
+    (['buttons','alternate'] as const).every(key=>Array.isArray(actual[key])&&expected[key].length===actual[key].length&&
+      expected[key].every((action,index)=>action===actual[key][index]));
+}
 const options = computed(() => mousePresetNames.slice(0,current.value?.preset===2?3:2).map((label,value)=>({label,value})));
 const asset = (name:string) => `/desktop-mouse-glyphs/${name}.png`;
 const left = [4,6,8], right = [5,7,9];
@@ -58,14 +65,27 @@ async function refresh(){
   catch(e){if(alive)error.value=(e as Error).message;}
   finally{if(alive)busy.value=false;}
 }
-async function save(profile:DesktopMouseProfile,closeAfter=false){
-  if(props.disabled||busy.value)return;
+async function save(profile:DesktopMouseProfile){
+  if(props.disabled||busy.value||!alive)return false;
   busy.value=true;error.value='';
-  try {const reply=await desktopMouseProfile(profile);if(alive){current.value=reply.profile;if(closeAfter)close();}}
-  catch(e){if(alive)error.value=(e as Error).message;}
+  try {
+    const reply=await desktopMouseProfile(profile);
+    if(!sameProfile(profile,reply.profile))throw Error('鼠标配置回读与本次保存不一致');
+    if(!alive)return false;
+    current.value=reply.profile;
+    return true;
+  }
+  catch(e){if(alive)error.value=(e as Error).message;return false;}
   finally{if(alive)busy.value=false;}
 }
-function preset(value:string|number){const p=presets.value[Number(value)];if(p&&p.preset!==current.value?.preset)void save(clone(p));}
+async function preset(value:string|number,accepted:()=>void){
+  const p=presets.value[Number(value)];
+  if(!p||p.preset===current.value?.preset||!await save(clone(p))||props.disabled)return;
+  const root=profileRoot.value;
+  if(!root?.isConnected)return;
+  const modal=topGamepadModal(document);
+  if(!modal||modal.contains(root))accepted();
+}
 function open(event:MouseEvent){
   if(!current.value||draft.value||props.disabled||busy.value)return;
   const origin=captureKeyFeedbackPopupActivation(event);
@@ -90,7 +110,22 @@ function back(event:Event){
 }
 function buttonValue(index:number){return draft.value?.[layer.value?'alternate':'buttons'][index]??0;}
 function changeButton(index:number,value:string|number){if(draft.value)draft.value[layer.value?'alternate':'buttons'][index]=Number(value);}
-function applyDraft(){if(draft.value)void save({...clone(draft.value),preset:2},true);}
+function selectLayer(value:0|1,event:MouseEvent){
+  if(!draft.value||busy.value||(value===1&&!draft.value.buttons.includes(22)))return;
+  feedbackOnChange(event,'InnerTabs',value,()=>layer.value,()=>{layer.value=value;});
+}
+async function applyDraft(event:MouseEvent){
+  const opened=draft.value;
+  if(!opened||props.disabled||busy.value)return;
+  const profile={...clone(opened),preset:2};
+  if(sameProfile(profile,current.value)){close();return;}
+  const origin=captureKeyFeedbackPopupActivation(event);
+  if(!await save(profile)||draft.value!==opened)return;
+  const panel=dialog.value;
+  if(origin&&!props.disabled&&panel?.isConnected&&isControlAvailable(panel)&&topGamepadModal(document)===panel)
+    sendKeyFeedback('DefaultOk',panel,origin);
+  close();
+}
 function beginSlider(key:'speed'|'deadzone'){if(draft.value)sliderDraft={key,value:draft.value[key]};}
 function cancelSlider(){if(sliderDraft&&draft.value)draft.value[sliderDraft.key]=sliderDraft.value;sliderDraft=undefined;}
 watch(()=>props.disabled,value=>{if(value&&draft.value&&!busy.value)close();});
@@ -110,9 +145,9 @@ onBeforeUnmount(()=>{
 </script>
 
 <template>
-  <div class="profile" data-desktop-mouse-profile>
+  <div ref="profileRoot" class="profile" data-desktop-mouse-profile>
     <span>配置</span>
-    <Dropdown :model-value="current?.preset ?? -1" :options="options" aria-label="鼠标配置" :disabled="disabled || busy || !current" @change="preset" />
+    <Dropdown :model-value="current?.preset ?? -1" :options="options" aria-label="鼠标配置" :disabled="disabled || busy || !current" :commit="preset" />
     <button ref="editButton" class="profile-action control-button" type="button" :disabled="disabled || busy || !current" data-key-feedback-own-cue @click="open">编辑配置</button>
     <p v-if="error && !draft" class="error" role="alert">{{error}} <button v-if="!current" class="profile-action control-button" type="button" :disabled="disabled || busy" @click="refresh">重试</button></p>
   </div>
@@ -122,8 +157,8 @@ onBeforeUnmount(()=>{
         <header class="editor-bar"><h2>编辑 YMCC 鼠标配置</h2><button ref="cancelButton" type="button" :disabled="busy" data-key-feedback-own-cue @click="cancel">返回</button></header>
         <div class="editor-body">
           <div class="layers" role="group" aria-label="按键层">
-            <button type="button" :aria-pressed="layer===0" :disabled="busy" @click="layer=0">主键层</button>
-            <button type="button" :aria-pressed="layer===1" :disabled="busy || !draft.buttons.includes(22)" @click="layer=1">次键层</button>
+            <button type="button" :aria-pressed="layer===0" :disabled="busy" data-key-feedback-own-cue @click="selectLayer(0,$event)">主键层</button>
+            <button type="button" :aria-pressed="layer===1" :disabled="busy || !draft.buttons.includes(22)" data-key-feedback-own-cue @click="selectLayer(1,$event)">次键层</button>
           </div>
           <div class="controller">
             <div class="bindings" v-for="(column,index) in [left,right]" :key="index" :class="index?'right':'left'">
@@ -149,7 +184,7 @@ onBeforeUnmount(()=>{
             <Slider v-model="draft.deadzone" label="摇杆死区" :min="12" :max="45" unit="%" :disabled="busy" @gp:slider-edit-start="beginSlider('deadzone')" @commit="sliderDraft=undefined" />
           </div>
         </div>
-        <footer class="editor-bar"><p v-if="error" class="error" role="alert">{{error}}</p><button class="apply" type="button" :disabled="disabled || busy" @click="applyDraft"><InlineIcon name="check" /> 保存配置</button></footer>
+        <footer class="editor-bar"><p v-if="error" class="error" role="alert">{{error}}</p><button class="apply" type="button" :disabled="disabled || busy" data-key-feedback-own-cue @click="applyDraft"><InlineIcon name="check" /> 保存配置</button></footer>
       </section>
     </div>
   </Teleport>
