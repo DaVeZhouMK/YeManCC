@@ -726,6 +726,10 @@ function closeDialog(value: boolean | OptiAction | null, userDismissed = false, 
   });
 }
 
+function dismissOptiDialog(event: MouseEvent, value: boolean | OptiAction): void {
+  if (ownsOptiDialog()) closeDialog(value, true, captureKeyFeedbackPopupActivation(event));
+}
+
 function onGamepadBack(e: Event): void {
   if (e.defaultPrevented || !ownsOptiDialog()) return;
   e.preventDefault();
@@ -737,11 +741,8 @@ function onOptiPageCommand(event: Event): void {
 }
 
 async function runFsr(event?: MouseEvent): Promise<void> {
-function dismissOptiDialog(event: MouseEvent, value: boolean | OptiAction): void {
-  if (ownsOptiDialog()) closeDialog(value, true, captureKeyFeedbackPopupActivation(event));
-}
-
   if (busy.value) return;
+  const origin = event ? captureKeyFeedbackPopupActivation(event) : null;
   const release = tryAcquireQuickAction('top-fsr');
   if (!release) { status('', '已有其它快捷操作正在执行，请稍候'); return; }
   busy.value = true;
@@ -749,7 +750,6 @@ function dismissOptiDialog(event: MouseEvent, value: boolean | OptiAction): void
   let target: LockedGameTarget | null = null;
   let gamePath = '';
   let selectedGameName = '';
-  const origin = event ? captureKeyFeedbackPopupActivation(event) : null;
   const epoch = targetEpoch;
   const assertFsrContext = () => {
     if (disposed) throw new Error('快捷菜单已关闭，已停止后续步骤');
@@ -928,6 +928,8 @@ onMounted(() => {
   stopTrainerState = subscribeGameTrainerState(() => { trainerStateRevision.value += 1; });
   stopPolicyGame = subscribePolicyGameStatus(syncCurrentTarget);
   stopTargetReadiness = subscribeGameTargetReadiness(onTargetReadiness);
+  // Claim the inner dialog before the enclosing recognition menu reserves legacy B.
+  window.addEventListener('gp:page-command', onOptiPageCommand);
   window.addEventListener('ipc:gamepad-back', onGamepadBack);
   window.addEventListener('resize', resizeOptiDialog);
   window.addEventListener(QUICKAPP_SUSPENDED_EVENT, onSuspendedStateSync as EventListener);
@@ -942,8 +944,6 @@ onBeforeUnmount(() => {
   disposed = true;
   menuStateRefreshPending = false;
   ++menuStateEpoch;
-  // Claim the inner dialog before the enclosing recognition menu reserves legacy B.
-  window.addEventListener('gp:page-command', onOptiPageCommand);
   ++taskViewSessionEpoch;
   taskViewTouch.cancel();
   retireControlStateRead();
@@ -955,6 +955,7 @@ onBeforeUnmount(() => {
   stopTrainerState?.();
   stopTargetReadiness?.();
   stopPolicyGame?.();
+  window.removeEventListener('gp:page-command', onOptiPageCommand);
   window.removeEventListener('ipc:gamepad-back', onGamepadBack);
   window.removeEventListener('resize', resizeOptiDialog);
   window.removeEventListener(QUICKAPP_SUSPENDED_EVENT, onSuspendedStateSync as EventListener);
@@ -970,7 +971,6 @@ onBeforeUnmount(() => {
     <div class="game-quick-header">
       <div class="game-quick-target"><AppIcon name="gamepad" /><OverflowGameName :name="targetName" /></div>
     </div>
-  window.removeEventListener('gp:page-command', onOptiPageCommand);
 
     <!-- 视觉顺序即手柄横向顺序：data-gp-col 必须与按钮的 DOM 顺序一致（0 切换程序、
          1 返回桌面、2 暂停游戏、3 关闭游戏），否则手柄左右与看到的图标对不上。 -->
