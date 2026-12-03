@@ -26,7 +26,8 @@ async function commit(patch: Partial<KeyFeedbackSettings>) {
   if (busy.value) return;
   const prior = saved.value;
   const desired = { ...prior, ...patch };
-  if (Object.entries(patch).every(([key, value]) => prior[key as keyof KeyFeedbackSettings] === value &&
+  const wasMutedByGain = patch.sound === true && (prior.volume === 0 || effective.value.volume === 0);
+  if (!wasMutedByGain && Object.entries(patch).every(([key, value]) => prior[key as keyof KeyFeedbackSettings] === value &&
       effective.value[key as keyof KeyFeedbackSettings] === value)) return;
   busy.value = true;
   error.value = '';
@@ -41,6 +42,8 @@ async function commit(patch: Partial<KeyFeedbackSettings>) {
   try {
     await updateSettings(settings => {
       committed = { ...readKeyFeedback(settings.ui.keyFeedback), ...patch };
+      // Only re-enable a zero gain in the current transaction, not a stale panel snapshot.
+      if (patch.sound === true && committed.volume === 0) committed.volume = 100;
       settings.ui.keyFeedback = committed;
     });
     saved.value = committed;
@@ -56,7 +59,7 @@ async function commit(patch: Partial<KeyFeedbackSettings>) {
 function setSound(value: string | number) {
   if (value === -1) void commit({ sound: false });
   else if (value === 0 || value === 1 || value === 2)
-    void commit({ sound: true, soundIntensity: value, ...(saved.value.volume === 0 ? { volume: 100 } : {}) });
+    void commit({ sound: true, soundIntensity: value });
 }
 
 function setVibration(value: string | number) {

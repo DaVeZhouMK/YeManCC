@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { onUiVisibilityChange } from '@/bridge/uiLifecycle';
+import { captureKeyFeedbackGamepadPower, sendKeyFeedback } from '@/bridge/keyFeedback';
 const props = withDefaults(defineProps<{ name: string; interactive?: boolean }>(), { interactive: true });
 const viewport = ref<HTMLElement | null>(null), text = ref<HTMLElement | null>(null), overflow = ref(false);
 let observer: ResizeObserver | null = null, timer: ReturnType<typeof setTimeout> | undefined;
@@ -38,7 +39,10 @@ function key(event: KeyboardEvent): void {
 }
 function spatial(event: Event): void {
   const dx = (event as CustomEvent<{ dx: number }>).detail?.dx || 0;
-  if (dx && advance(dx * 70)) event.preventDefault();
+  if (dx && advance(dx * 70)) {
+    event.preventDefault();
+    sendKeyFeedback(dx > 0 ? 'SliderUp' : 'SliderDown', viewport.value, captureKeyFeedbackGamepadPower());
+  }
 }
 function tick(): void {
   const el = viewport.value, now = performance.now();

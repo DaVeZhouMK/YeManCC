@@ -71,7 +71,10 @@ export function bindKeyFeedbackDocument(documentId: string, settings: KeyFeedbac
 }
 
 export function publishKeyFeedbackSettings(settings: KeyFeedbackSettings, notifyNative = true): void {
-  soundAllowed = !!feedbackDocument && settings.sound && settings.volume > 0;
+  const allowSound = !!feedbackDocument && settings.sound && settings.volume > 0;
+  // A delayed UI acknowledgement must not regain sound after an off/on cycle.
+  if (soundAllowed && !allowSound) ++presentation;
+  soundAllowed = allowSound;
   vibrationAllowed = !!feedbackDocument && settings.vibration;
   if (notifyNative && feedbackDocument) emitNativeEvent('keyFeedback.settings', { ...keyFeedbackOutputSettings(settings), document: feedbackDocument });
 }
@@ -113,7 +116,8 @@ export function captureKeyFeedbackActivationPower(event?: MouseEvent | KeyboardE
 }
 
 export function sendKeyFeedback(cue: KeyFeedbackCue, target?: Element | null, origin?: KeyFeedbackScope | null): void {
-  if (!soundAllowed || document.visibilityState === 'hidden' || target?.closest('[data-key-feedback-silent]')) return;
+  if (!soundAllowed || document.visibilityState === 'hidden' ||
+      (target && (!target.isConnected || target.closest('[hidden], [inert], [aria-hidden="true"], [data-key-feedback-silent]')))) return;
   const scope = origin === undefined ? captureKeyFeedbackPower() : origin;
   if (!scope || ((origin !== undefined || inputPower !== undefined) && !sameKeyFeedbackScope(scope, feedbackPower()))) return;
   const [generation, suspendSerial, notificationSequence, overlay, , epoch] = scope;

@@ -137,7 +137,10 @@ import Steam from 'steam-rows';
 import Feedback from './src/components/KeyFeedbackSettings.vue';
 import Fan from './src/views/FanView.vue';
 import Gesture from './src/components/GestureSummonSettings.vue';
-import {bindKeyFeedbackDocument,readKeyFeedback,withKeyFeedbackInputPower} from '@/bridge/keyFeedback';
+import Keyboard from './src/components/ControllerOutputKeyboard.vue';
+import BackgroundPreview from './src/components/BackgroundEffectPreview.vue';
+import OverflowGameName from './src/components/OverflowGameName.vue';
+import {bindKeyFeedbackDocument,publishKeyFeedbackSettings,readKeyFeedback,withKeyFeedbackInputPower} from '@/bridge/keyFeedback';
 import {withGamepadActivation} from '@/gamepad/activationEvidence';
 import {startGamepad} from '@/gamepad/engine';
 import {gamepadSerialPending} from '@/gamepad/serial';
@@ -151,9 +154,34 @@ let stop;
 f.provider=(initial=false)=>{stop?.();let listener;
  stop=registerUpdatePredownloadProvider({read:async()=>status(initial),subscribe(fn){listener=fn},async setEnabled(on){await f.effect('predownload');const snapshot=status(f.mismatch?!on:on);listener?.(snapshot);return snapshot;}});};
 f.setUpdate=setUpdatePredownloadEnabled;
+f.setSound=enabled=>publishKeyFeedbackSettings(readKeyFeedback({sound:enabled}));
 f.hide=()=>{f.visible=false;window.dispatchEvent(new Event('ipc:window.hidden'));window.dispatchEvent(new Event('fixture:visibility'));};
 f.overlay=session=>window.dispatchEvent(new CustomEvent('ipc:window.overlayPresentation',{detail:{active:!!session,session}}));
-const Page={power:Power,rtss:Rtss,settings:Settings,feedback:Feedback,fan:Fan,steam:Steam,gesture:Gesture}[query.get('page')];
+f.selectedKeys=[];f.actions=[];
+const Nav=()=>h('div',{'data-gp-scope':'feedback-test'},[
+  h('div', {style:'display:flex;gap:8px'},[
+    h('button',{id:'first',onClick:()=>f.actions.push('first')},'First'),
+    h('button',{id:'invalid',disabled:true},'Disabled'),
+    h('fieldset',{disabled:true},[h('button',{id:'fieldset-disabled'},'In disabled fieldset')]),
+    h('button',{id:'aria-disabled','aria-disabled':'true',onClick:()=>f.actions.push('invalid')},'ARIA disabled'),
+    h('span',{id:'tab',role:'tab',tabindex:0,onClick:()=>f.actions.push('tab')},'Tab'),
+    h('button',{id:'silent','data-key-feedback-silent':'',onClick:()=>f.actions.push('silent')},'Silent'),
+  ]),h('details',[h('summary',{id:'disclosure'},'Disclosure'),h('p','Details')]),
+]);
+const KeyboardPage=()=>h(Keyboard,{actionId:'keyboard.letter',code:'KeyA',onSelect:(_id,code)=>f.selectedKeys.push(code)});
+const wallpaperPosition=ref({x:98,y:50});
+const Wallpaper=()=>h('div',{style:'width:200px'},[h(BackgroundPreview,{opacity:.6,blur:0,theme:'dark',position:wallpaperPosition.value,
+  mediaUrl:'data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="50" height="50" fill="blue"/></svg>'),
+  'onUpdate:position':value=>wallpaperPosition.value=value,onChange:value=>f.actions.push(value)})]);
+const LongName=()=>h('div',{style:'width:140px'},[h(OverflowGameName,{name:'A very long game name '.repeat(9)})]);
+const Form=()=>h('div',[
+  h('input',{id:'range',type:'range',min:0,max:1,value:0}),
+  h('select',{id:'select',onChange:event=>f.actions.push(event.target.value)},[
+    h('option',{value:'one'},'One'),h('option',{value:'disabled',disabled:true},'Disabled'),
+    h('optgroup',{label:'Hidden',hidden:true},[h('option',{value:'hidden'},'Hidden')]),h('option',{value:'two'},'Two')]),
+  h('select',{id:'single',onChange:()=>f.actions.push('invalid')},[h('option','Only one'),h('option',{disabled:true},'Disabled')]),
+]);
+const Page={power:Power,rtss:Rtss,settings:Settings,feedback:Feedback,fan:Fan,steam:Steam,gesture:Gesture,nav:Nav,keyboard:KeyboardPage,wallpaper:Wallpaper,name:LongName,form:Form}[query.get('page')];
 f.fanPress=(el,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>withGamepadActivation(el,()=>el.click()));
 f.gamepadEvent=(el,kind,detail,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>el.dispatchEvent(new CustomEvent(kind,{detail,bubbles:true,cancelable:true})));
 let uiSeq=0;
@@ -164,7 +192,7 @@ f.nativeAction=async(action,overlay,power=[f.power.gen,f.power.serial,f.power.se
   while(gamepadSerialPending()) await new Promise(requestAnimationFrame);
 };
 const hidden=ref(false);f.hidePanel=async()=>{hidden.value=true;await nextTick();};
-f.provider();bindKeyFeedbackDocument('switch-commit-fixture',readKeyFeedback(f.settings.keyFeedback));
+f.provider();bindKeyFeedbackDocument('switch-commit-fixture',readKeyFeedback(query.has('mute')?{sound:false}:f.settings.keyFeedback));
 createApp({setup:()=>()=>h('section',{hidden:hidden.value},[h(Page,query.has('compact')?{compact:true}:undefined)])}).mount('#app');`;
 const styles = [];
 function compile(source, file) {
@@ -502,6 +530,156 @@ try {
       assert.deepEqual(await sounds(),[{cue:'SliderUp',document:'switch-commit-fixture',power:[power.gen,power.serial,power.sequence],overlay:session}]);
     });
   }
+  for (const height of [720,800]) {
+    await check('Reachable controls have one cue per direction or A at 1280×'+height, 'nav', async () => {
+      await page.setViewportSize({width:1280,height});
+      await page.locator('#first').focus();
+      await page.evaluate(()=>{window.fixture.startGamepad();window.fixture.sounds=[];});
+      await page.evaluate(()=>window.fixture.nativeAction('nav-right'));
+      assert.equal(await page.evaluate(()=>document.activeElement.id),'tab');
+      assert.deepEqual(await page.evaluate(()=>window.fixture.actions),[]);
+      await expected('BasicNav');
+      await page.evaluate(()=>{window.fixture.sounds=[];return window.fixture.nativeAction('nav-left');});
+      assert.equal(await page.evaluate(()=>document.activeElement.id),'first');
+      await expected('BasicNav');
+      await page.locator('#tab').focus();
+      await page.evaluate(()=>{window.fixture.sounds=[];return window.fixture.nativeAction('confirm');});
+      assert.deepEqual(await page.evaluate(()=>window.fixture.actions),['tab']);
+      await expected('DefaultOk');
+      await page.locator('#disclosure').focus();
+      await page.evaluate(()=>{window.fixture.sounds=[];return window.fixture.nativeAction('confirm');});
+      assert.equal(await page.locator('details').evaluate(el=>el.open),true);
+      await expected('DefaultOk');
+    });
+    await check('Keyboard spatial routing confirms focus and action once at 1280×'+height, 'keyboard', async () => {
+      await page.setViewportSize({width:1280,height});
+      await page.locator('button[data-key-code="KeyA"]').focus();
+      await page.evaluate(()=>{window.fixture.startGamepad();window.fixture.overlay('23');window.fixture.sounds=[];});
+      await page.locator('button[data-key-code="KeyA"]').focus();
+      await page.evaluate(()=>window.fixture.nativeAction('nav-right','23'));
+      assert.equal(await page.evaluate(()=>document.activeElement.dataset.keyCode),'KeyS');
+      assert.deepEqual(await page.evaluate(()=>window.fixture.selectedKeys),[]);
+      await expected('BasicNav','23');
+      await page.evaluate(()=>{window.fixture.sounds=[];return window.fixture.nativeAction('confirm','23');});
+      assert.deepEqual(await page.evaluate(()=>window.fixture.selectedKeys),['KeyS']);
+      await expected('DefaultOk','23');
+    });
+  }
+  await check('A custom page direction plays only after a real focus transfer', 'nav', async () => {
+    await page.locator('#first').focus();
+    await page.evaluate(()=>{
+      window.fixture.startGamepad();
+      window.addEventListener('gp:page-command',ev=>{
+        if(ev.detail.action!=='nav-down')return;
+        ev.preventDefault();
+        if(document.activeElement.id==='first') document.querySelector('#disclosure').focus();
+      });
+    });
+    await page.evaluate(()=>window.fixture.nativeAction('nav-down'));
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'disclosure');
+    await expected('BasicNav');
+    await page.evaluate(()=>window.fixture.nativeAction('nav-down'));
+    await expected('BasicNav');
+  });
+  await check('Silenced controls, programmatic focus and old power never emit confirmation or navigation', 'nav', async () => {
+    await page.evaluate(()=>window.fixture.startGamepad());
+    await page.locator('#tab').focus();
+    assert.deepEqual(await sounds(),[]);
+    await page.evaluate(()=>window.fixture.nativeAction('nav-right'));
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'silent');
+    await page.evaluate(()=>window.fixture.nativeAction('confirm'));
+    assert.deepEqual(await page.evaluate(()=>window.fixture.actions),['silent']);
+    await page.locator('#first').focus();
+    await page.evaluate(()=>window.fixture.nativeAction('nav-right',undefined,[6,2,9]));
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'tab');
+    assert.deepEqual(await sounds(),[]);
+  });
+  await check('Setting sound off preserves the same directional and confirm behavior', 'nav&mute=1', async () => {
+    await page.evaluate(()=>window.fixture.startGamepad());
+    await page.locator('#first').focus();
+    await page.evaluate(()=>window.fixture.nativeAction('nav-right'));
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'tab');
+    await page.evaluate(()=>window.fixture.nativeAction('confirm'));
+    assert.deepEqual(await page.evaluate(()=>window.fixture.actions),['tab']);
+    assert.deepEqual(await sounds(),[]);
+  });
+  for (const [loaded, latest, output] of [[0,40,52],[40,0,130]]) {
+    await check('Sound tier preserves the current gain at save '+loaded+' → '+latest, 'feedback&base='+loaded, async () => {
+      await set({hold:'settings'});
+      await choose('声音强度','重'); await waitHeld();
+      await page.evaluate(volume=>{window.fixture.settings.keyFeedback.volume=volume;},latest);
+      await release();
+      assert.equal((await policy(1)).volume,output);
+      assert.equal(await page.evaluate(()=>window.fixture.settings.keyFeedback.volume),latest||100);
+      assert.deepEqual(await sounds(),[]);
+    });
+  }
+  await check('Wallpaper edit owns confirm and slider cues; bounds and B are silent', 'wallpaper', async () => {
+    const preview=page.getByRole('button',{name:/动态预览/});
+    await page.locator('.wallpaper-preview-frame.is-running').waitFor();
+    await page.evaluate(()=>window.fixture.startGamepad());
+    await preview.focus();
+    const action=(name,power)=>page.evaluate(([n,p])=>{window.fixture.sounds=[];return window.fixture.nativeAction(n,undefined,p);},[name,power]);
+    await action('confirm'); await expected('DefaultOk');
+    assert.equal(await preview.getAttribute('aria-pressed'),'true');
+    await action('nav-right'); await expected('SliderUp');
+    assert.match(await page.locator('.wallpaper-preview-position').innerText(),/100%/);
+    await action('nav-right'); assert.deepEqual(await sounds(),[]);
+    await action('nav-left',[6,2,9]); assert.deepEqual(await sounds(),[]);
+    await action('nav-left'); await expected('SliderDown');
+    await action('back'); assert.deepEqual(await sounds(),[]);
+    assert.equal(await preview.getAttribute('aria-pressed'),'false');
+    assert.match(await page.locator('.wallpaper-preview-position').innerText(),/98%/);
+    assert.deepEqual(await page.evaluate(()=>window.fixture.actions),[]);
+    await action('confirm'); await expected('DefaultOk');
+    await action('nav-left'); await expected('SliderDown');
+    await action('confirm'); await expected('DefaultOk');
+    assert.deepEqual(await page.evaluate(()=>window.fixture.actions),[{x:96,y:50}]);
+  });
+  await check('Overflow scroll sounds only for a real change and cannot also play navigation', 'name', async () => {
+    const name=page.getByRole('region');
+    await page.evaluate(()=>window.fixture.startGamepad());
+    await name.focus();
+    await page.evaluate(()=>window.fixture.nativeAction('nav-right'));
+    await expected('SliderUp');
+    assert.equal(await name.evaluate(el=>el.scrollLeft),70);
+    await page.evaluate(()=>{window.fixture.sounds=[];return window.fixture.nativeAction('nav-left');});
+    await expected('SliderDown');
+    await page.evaluate(()=>{window.fixture.sounds=[];return window.fixture.nativeAction('nav-left');});
+    assert.equal(await name.evaluate(el=>el.scrollLeft),0);
+    assert.deepEqual(await sounds(),[]);
+  });
+  await check('Range confirms edit start and end once, with one cue per effective adjustment', 'form', async () => {
+    const range=page.locator('#range');
+    await page.evaluate(()=>window.fixture.startGamepad()); await range.focus();
+    const action=name=>page.evaluate(n=>{window.fixture.sounds=[];return window.fixture.nativeAction(n);},name);
+    await action('confirm'); await expected('DefaultOk');
+    await action('nav-right'); await expected('SliderUp');
+    assert.equal(await range.inputValue(),'1');
+    await action('nav-right'); await expected('FailedNav');
+    await action('confirm'); await expected('DefaultOk');
+  });
+  await check('Native select confirms one eligible change and ignores a single eligible option', 'form', async () => {
+    await page.evaluate(()=>window.fixture.startGamepad());
+    await page.locator('#select').focus();
+    await page.evaluate(()=>window.fixture.nativeAction('confirm'));
+    assert.deepEqual(await page.evaluate(()=>window.fixture.actions),['two']);
+    await expected('DefaultOk');
+    await page.locator('#single').focus();
+    await page.evaluate(()=>{window.fixture.sounds=[];return window.fixture.nativeAction('confirm');});
+    assert.deepEqual(await page.evaluate(()=>window.fixture.actions),['two']);
+    assert.deepEqual(await sounds(),[]);
+  });
+  await check('Muting then unmuting does not revive an outstanding switch acknowledgement', 'power', async () => {
+    const control=button('风扇控制');
+    await set({hold:'settings'}); await control.click(); await waitHeld();
+    await page.evaluate(()=>{window.fixture.setSound(false);window.fixture.setSound(true);});
+    await release(); await enabled(control);
+    assert.equal(await control.getAttribute('aria-checked'),'true');
+    assert.deepEqual(await sounds(),[]);
+    await set({hold:null}); await control.click();
+    await expected('ToggleOff');
+  });
 } finally {
   fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify({ cases, errors, scope:'Real Vue controls, memory-only service ports, distinct simulated presentation/power epochs; no audio output or hardware writes.' }, null, 2));
   if (browser) await browser.close();

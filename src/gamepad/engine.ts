@@ -44,7 +44,8 @@ export interface GamepadEngineOptions {
 // 可聚焦元素选择器（需与各 View 的 tabindex 配合）。
 // 带 data-gp-ignore 的元素被排除——用于左侧 NavRail 的页面图标/刷新/退出，避免上下左右误切页/退出。
 const FOCUSABLE =
-  'button:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), [tabindex]:not([tabindex="-"]):not([tabindex="-1"]):not([data-gp-ignore]), input:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), select:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore])';
+  'button:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), [tabindex]:not([tabindex="-"]):not([tabindex="-1"]):not([data-gp-ignore]), input:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), select:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), details > summary:first-of-type:not([tabindex="-1"]):not([data-gp-ignore])';
+const CONFIRMABLE = 'button, a[href], summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="switch"], [role="option"], .dd-option, input[type="button"], input[type="submit"], input[type="reset"], input[type="checkbox"], input[type="radio"]';
 
 let rafId = 0;
 let prevButtons: boolean[] = [];
@@ -735,7 +736,7 @@ function focusables(measurements?: SpatialMeasurements, retainFocus?: HTMLElemen
   roots.push(...openDropdowns);
   const admitted =
     (el: HTMLElement) => {
-      if (el.hasAttribute('disabled')) return false;
+      if (el.matches(':disabled') || el.closest('[data-gp-ignore], [aria-disabled="true"]')) return false;
       if (el.getAttribute('aria-hidden') === 'true') return false;
       if (el.closest('[aria-hidden="true"]')) return false;
       if (el.closest('[hidden], [inert]')) return false;
@@ -964,8 +965,19 @@ function moveGameMenuFocus(menu: HTMLElement, base: HTMLElement, dy: number): HT
   return null;
 }
 
+function playDirectionalFocusChange(previous: Element | null): void {
+  const target = document.activeElement;
+  if (target === previous || !(target instanceof HTMLElement) || !target.matches(FOCUSABLE) ||
+      target.matches(':disabled') || target.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"], [data-gp-ignore], [data-gp-disable-nav-sounds]')) return;
+  sendKeyFeedback('BasicNav', target);
+}
+
 function moveFocus(dx: number, dy: number) {
-  if (offerPageCommand(dx < 0 ? 'nav-left' : dx > 0 ? 'nav-right' : dy < 0 ? 'nav-up' : 'nav-down')) return;
+  const before = document.activeElement;
+  if (offerPageCommand(dx < 0 ? 'nav-left' : dx > 0 ? 'nav-right' : dy < 0 ? 'nav-up' : 'nav-down')) {
+    playDirectionalFocusChange(before);
+    return;
+  }
   const measurements = createSpatialMeasurements();
   const els = focusables(measurements);
   if (els.length === 0) return;
@@ -977,14 +989,14 @@ function moveFocus(dx: number, dy: number) {
   const cur = activeFanNodeEditor() || document.activeElement as HTMLElement | null;
   // 当前焦点元素必须在列表中，否则从第一个开始
   const baseIdx = cur ? navEls.indexOf(cur) : -1;
-  if (baseIdx < 0) { sliderEditMode = false; recoverGamepadFocus(navEls); return; }
+  if (baseIdx < 0) {
+    sliderEditMode = false;
+    if (recoverGamepadFocus(navEls)) playDirectionalFocusChange(before);
+    return;
+  }
   const base = navEls[baseIdx];
   const moveTo = (target: HTMLElement) => {
-    const before = document.activeElement;
-    focusGamepadElement(target);
-    if (before !== target && document.activeElement === target && !target.closest('[data-gp-disable-nav-sounds]')) {
-      sendKeyFeedback('BasicNav', target);
-    }
+    if (focusGamepadElement(target)) playDirectionalFocusChange(before);
   };
 
   // Performance editors share a scoped row map even inside the top game menu.
@@ -1018,7 +1030,10 @@ function moveFocus(dx: number, dy: number) {
       cancelable: true,
       detail: { dx: dx > 0 ? 1 : dx < 0 ? -1 : 0, dy: dy > 0 ? 1 : dy < 0 ? -1 : 0 },
     });
-    if (!inlineEditor.dispatchEvent(editEvent)) return;
+    if (!inlineEditor.dispatchEvent(editEvent)) {
+      playDirectionalFocusChange(before);
+      return;
+    }
     // A custom handler may synchronously change layout even without consuming.
     measurements.clear();
   }
@@ -1316,6 +1331,7 @@ function activate(opts: GamepadEngineOptions, acceptPhysicalConfirm?: () => void
   }
   // 滑块：A 进入/退出编辑模式
   if (isRangeInput(el)) {
+    sendKeyFeedback('DefaultOk', el);
     if (sliderEditMode) {
       commitSlider();
       sliderEditMode = false;
@@ -1344,14 +1360,20 @@ function activate(opts: GamepadEngineOptions, acceptPhysicalConfirm?: () => void
   // 原生下拉框 → 循环 option
   if (el.tagName === 'SELECT') {
     const sel = el as HTMLSelectElement;
-    const next = (sel.selectedIndex + 1) % sel.options.length;
-    sel.selectedIndex = next;
-    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    for (let step = 1; step <= sel.options.length; ++step) {
+      const next = (sel.selectedIndex + step) % sel.options.length;
+      if (next === sel.selectedIndex) break;
+      if (sel.options[next].matches(':disabled, [hidden]') || sel.options[next].closest('optgroup[hidden]')) continue;
+      sel.selectedIndex = next;
+      sendKeyFeedback('DefaultOk', sel);
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      break;
+    }
     return;
   }
   // 其他可点击元素 → click
   if (typeof (el as any).click === 'function') {
-    const feedbackControl = el.matches('button, a[href], [role="button"], [role="switch"], [role="option"], .dd-option, input[type="checkbox"], input[type="radio"]');
+    const feedbackControl = el.matches(CONFIRMABLE);
     const feedbackAccepted = feedbackControl && !el.closest('[aria-disabled="true"], [data-key-feedback-silent], [data-settings-section][aria-pressed="true"]');
     if (feedbackAccepted && !el.closest('[data-key-feedback-own-cue], [role="switch"], [role="option"], .dd-option')) {
       sendKeyFeedback('DefaultOk', el);

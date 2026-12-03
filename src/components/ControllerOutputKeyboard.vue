@@ -19,7 +19,7 @@ function outputFor(code:string){const ids=symbols.value?['keyboard.symbol','keyb
 const enabledCodes=computed<string[]>(()=>KEYBOARD_KEY_LAYOUT.filter(k=>outputFor(k.code)).map(k=>k.code));
 const label=computed(()=>outputFor(focused.value)?.label||focused.value);
 function focusCode(code:string){focused.value=code;void nextTick(()=>focusGamepadElement(root.value?.querySelector<HTMLElement>('[data-key-code="'+code+'"]:is(button)')||null))}
-function move(dx:number,dy:number){const keys=Array.from(root.value?.querySelectorAll<HTMLElement>('.keyboard-hit-layer button:not(:disabled)')||[]);const from=keys.find(key=>key.dataset.keyCode===focused.value);if(!from)return false;const target=nearestSpatialTarget(keys,from,{dx:Math.sign(dx) as -1|0|1,dy:Math.sign(dy) as -1|0|1});if(!target?.dataset.keyCode)return false;focusCode(target.dataset.keyCode);return true}
+function move(dx:number,dy:number){const keys=Array.from(root.value?.querySelectorAll<HTMLElement>('.keyboard-hit-layer button:not(:disabled)')||[]);const from=keys.find(key=>key.dataset.keyCode===focused.value);if(!from)return false;const target=nearestSpatialTarget(keys,from,{dx:Math.sign(dx) as -1|0|1,dy:Math.sign(dy) as -1|0|1});return !!target?.dataset.keyCode&&focusGamepadElement(target)}
 function navigate(dx:number,dy:number){if(move(dx,dy))return;if(dy>0&&comboMode.value)focusGamepadElement(root.value?.querySelector<HTMLElement>('.keyboard-combo-confirm:not(:disabled)')||null);else if(dy<0)focusGamepadElement(root.value?.querySelector<HTMLElement>('header button')||null)}
 function spatial(event:Event){
   const e=event as CustomEvent<{dx:number;dy:number}>;

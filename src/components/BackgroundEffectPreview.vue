@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, sendKeyFeedback } from '@/bridge/keyFeedback';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { videoPreviewBackgroundHoldKey } from '@/bridge/backgroundPolicy';
 import { dragBackgroundPosition, normalizeBackgroundPosition, type BackgroundPosition } from '@/bridge/backgroundPosition';
@@ -103,10 +104,11 @@ function commitKeyboard(event?: KeyboardEvent) {
 }
 function center() { finishEdit(false); cancelDrag(); update({ x: 50, y: 50 }); emit('change', { x: 50, y: 50 }); }
 function beginEdit() {
-  if (!hasMedia.value || !running.value || !entry.value) return;
+  if (!hasMedia.value || !running.value || !entry.value || entry.value.disabled) return false;
   cancelDrag(); commitKeyboard();
   editOrigin = { ...position.value }; editDraft.value = { ...position.value }; editing.value = true;
   focusGamepadElement(entry.value);
+  return true;
 }
 function finishEdit(commit: boolean) {
   if (!editing.value) return;
@@ -114,29 +116,39 @@ function finishEdit(commit: boolean) {
   editing.value = false; editDraft.value = null; editOrigin = null;
   if (value) { update(value); if (commit) emit('change', value); }
 }
-function toggleEdit() { if (editing.value) finishEdit(true); else beginEdit(); }
+function toggleEdit(event?: MouseEvent) {
+  const power = event ? captureKeyFeedbackActivationPower(event) : captureKeyFeedbackGamepadPower();
+  if (editing.value) finishEdit(true);
+  else if (!beginEdit()) return;
+  sendKeyFeedback('DefaultOk', entry.value, power);
+}
 function pageCommand(event: Event) {
   const command = event as CustomEvent<{ action: string }>, action = command.detail?.action;
-  if (!active.value || !uiVisible.value || !hasMedia.value || !root.value) return;
+  if (command.defaultPrevented || !active.value || !uiVisible.value || !hasMedia.value || !root.value) return;
   const foreignModal = [...document.querySelectorAll<HTMLElement>('[data-gp-modal]')].some(modal => {
     const rect = modal.getBoundingClientRect(), style = getComputedStyle(modal);
     return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none' && !modal.contains(root.value);
   });
   if (foreignModal) { finishEdit(false); return; }
   if (!editing.value) {
-    if (action === 'confirm' && document.activeElement === entry.value) { command.preventDefault(); beginEdit(); }
+    if (action === 'confirm' && document.activeElement === entry.value) { command.preventDefault(); toggleEdit(); }
     return;
   }
   if (!root.value.contains(document.activeElement)) { finishEdit(false); return; }
   command.preventDefault();
-  if (action === 'confirm') finishEdit(true);
+  if (action === 'confirm') toggleEdit();
   else if (action === 'back') finishEdit(false);
   else if (['nav-left', 'nav-right', 'nav-up', 'nav-down'].includes(action)) {
-    editDraft.value = normalizeBackgroundPosition({
-      x: position.value.x + (action === 'nav-left' ? -2 : action === 'nav-right' ? 2 : 0),
-      y: position.value.y + (action === 'nav-up' ? -2 : action === 'nav-down' ? 2 : 0),
+    const previous = position.value;
+    const next = normalizeBackgroundPosition({
+      x: previous.x + (action === 'nav-left' ? -2 : action === 'nav-right' ? 2 : 0),
+      y: previous.y + (action === 'nav-up' ? -2 : action === 'nav-down' ? 2 : 0),
     });
-    update(editDraft.value);
+    const delta = next.x - previous.x || next.y - previous.y;
+    if (!delta) return;
+    editDraft.value = next;
+    update(next);
+    sendKeyFeedback(delta > 0 ? 'SliderUp' : 'SliderDown', entry.value, captureKeyFeedbackGamepadPower());
   }
 }
 function focusout(event: FocusEvent) { if (!root.value?.contains(event.relatedTarget as Node | null)) finishEdit(false); }
@@ -167,7 +179,7 @@ onBeforeUnmount(() => { active.value = false; suspend(); intersection?.disconnec
         @canplay="playback" @playing="previewPlaying" @pause="previewStopped" @ended="previewStopped" @error="previewError" />
       <img v-else-if="hasMedia" ref="image" class="wallpaper-preview-media" :src="mediaUrl" :style="mediaStyle" alt="" draggable="false" @error="mediaError = true" />
       <div v-else class="wallpaper-preview-ambient" :style="{ opacity: mediaStyle.opacity, filter: mediaStyle.filter }" aria-hidden="true"><span /></div>
-      <button ref="entry" type="button" class="wallpaper-preview-label" :disabled="!hasMedia" :aria-pressed="editing" aria-label="动态预览，按 A 调整壁纸位置" @click="toggleEdit">动态预览</button>
+      <button ref="entry" type="button" class="wallpaper-preview-label" :disabled="!hasMedia" :aria-pressed="editing" aria-label="动态预览，按 A 调整壁纸位置" data-key-feedback-own-cue @click="toggleEdit">动态预览</button>
       <span class="wallpaper-preview-hint">{{ editing ? '方向键 / 摇杆移动 · A 保存 · B 取消' : hasMedia ? '拖动调整位置 · A 手柄调整' : mediaError ? '壁纸暂不可用 · 动态效果' : '默认动态效果' }}</span>
     </div>
     <div class="wallpaper-preview-position"><span>{{ hasMedia ? `位置 ${Math.round(position.x)}% · ${Math.round(position.y)}%` : '选择壁纸后可拖动调整位置' }}</span><button type="button" :disabled="!hasMedia || centered" @click="center">居中</button></div>
