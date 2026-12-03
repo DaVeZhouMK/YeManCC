@@ -135,11 +135,15 @@ int main(int argc,char** argv){
         events.clear();
         verify(mapper.reset([&](Event e){events.push_back(e);return 1;})&&one(E::Up,action),"handoff releases the old click");
         ++frame.lease;
-        mapper.resumePointer(*continuation);
+        mapper.resumePointer(*continuation,42);
         sample(button,24000);
         verify(events.empty(),"fresh foreground cannot replay the held click or accumulate old motion time");
+        const auto beforeFirstMove=mapper.pointerContinuation();
+        verify(beforeFirstMove&&beforeFirstMove->handoffStartedAt==42,"the first zero-delta frame retains the original handoff age");
         sample(button,24000);
         verify(one(E::Move,0),"fresh foreground picks up the same stick gesture without requiring neutral");
+        const auto afterFirstMove=mapper.pointerContinuation();
+        verify(afterFirstMove&&!afterFirstMove->handoffStartedAt,"successful delivery ends the inherited handoff age");
         sample();
         verify(!mapper.pointerContinuation(),"returning to center ends the continuous pointer gesture");
         sample(0,24000,0,false,2,false);

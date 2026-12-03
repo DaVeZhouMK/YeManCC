@@ -69643,8 +69643,13 @@ static bool desktopMouseDisarm() {
 
 static void desktopMousePauseForFocus() {
     const auto& c=g_desktopMouseContext;
-    const DesktopMouseFocusResume resume{g_desktopMouseMapper.pointerContinuation(),c.desktopSafety,
-        g_desktopMousePower.generation,c.desktopInventory,c.rulesEpoch,GetTickCount64()};
+    const auto pointer=g_desktopMouseMapper.pointerContinuation();
+    const auto now=GetTickCount64();
+    // A second focus event can arrive before the first move in the new window.
+    // Without new motion, keep the original handoff deadline, not a fresh one.
+    const auto retiredAt=pointer?pointer->handoffStartedAt.value_or(now):now;
+    const DesktopMouseFocusResume resume{pointer,c.desktopSafety,
+        g_desktopMousePower.generation,c.desktopInventory,c.rulesEpoch,retiredAt};
     if(desktopMouseDisarm())g_desktopMouseFocusResume=resume;
     g_mousePolicy.wake();
 }
@@ -69658,7 +69663,7 @@ static bool desktopMouseFocusCanResume(const DesktopMouseFocusResume& resume,con
 
 static void desktopMouseResumePointer(const DesktopMouseFocusResume& resume,ULONGLONG now) {
     if(desktopMouseFocusCanResume(resume,g_desktopMouseContext,g_desktopMousePower.generation,now))
-        g_desktopMouseMapper.resumePointer(*resume.pointer);
+        g_desktopMouseMapper.resumePointer(*resume.pointer,resume.retiredAt);
 }
 
 static bool desktopMouseGameClear(const NativeGameValveSnapshot* snapshot,ULONGLONG now,
@@ -69852,7 +69857,7 @@ static bool desktopMouseRebindFocus(const ymcc::mousePolicy::Context& c,const st
     if(!desktopMouseCurrent()||!desktopMouseFocusCanResume(g_desktopMouseFocusResume,c,power.generation,now)||!current()){
         desktopMouseDisarm();return false;
     }
-    g_desktopMouseMapper.resumePointer(*g_desktopMouseFocusResume.pointer);
+    g_desktopMouseMapper.resumePointer(*g_desktopMouseFocusResume.pointer,g_desktopMouseFocusResume.retiredAt);
     g_desktopMouseFocusResume={};
     g_desktopMouseArmedAt.store(now,std::memory_order_relaxed);
     g_desktopMouseFeedSession.fetch_add(1,std::memory_order_release);

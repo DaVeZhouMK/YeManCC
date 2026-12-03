@@ -654,9 +654,15 @@ int main(){
         verify(desktopMouseRebindFocus(next,current)&&g_desktopMouseFeeding&&g_desktopMouseFeedSession==previousSession+1,
             "verified Explorer handoff rebinds immediately with a fresh input session");
         const auto afterFocus=moves;
+        step();
+        verify(moves==afterFocus,"first rebound sample does not move with stale frame timing");
+        observedWindow=10;hitRoot=hwnd(10);desktopMouseFocusBoundary();desktopMousePump();
+        next.window=observedWindow;next.desktopBoundary=g_desktopMouseBoundary.load();
+        verify(desktopMouseRebindFocus(next,current)&&g_desktopMouseFeedSession==previousSession+2,
+            "a second confirmed shell handoff before the first new move preserves the pushed stick");
         step();step();
         verify(moves==afterFocus+1&&injected.size()==beforeFocus+1,
-            "fresh Explorer context resumes the pushed stick but never replays the held click");
+            "the second shell window resumes the pushed stick but never replays the held click");
         g_xinputPads[1].wButtons=0;step();
         g_xinputPads[1].wButtons=button;step();
         verify(injected.size()==beforeFocus+2&&injected.back().kind==Event::Down&&injected.back().action==action,
@@ -664,6 +670,25 @@ int main(){
         desktopMouseDisarm();observedWindow=10;hitRoot=hwnd(10);
     }
 
+    g_xinputPads[1]={};cursor={-200,30};
+    armFocusCase(false);read(2);desktopMousePump();
+    g_xinputPads[1].sThumbLX=32767;modeledTick+=16;read(2);desktopMousePump();
+    const auto firstRetirement=modeledTick;
+    observedWindow=11;hitRoot=hwnd(11);desktopMouseFocusBoundary();desktopMousePump();
+    auto nextShell=previousContext;
+    nextShell.window=observedWindow;nextShell.desktopBoundary=g_desktopMouseBoundary.load();
+    nextShell.desktopSafety=g_desktopMouseSafety.load();
+    const auto current=[] {return true;};
+    modeledTick=firstRetirement+740;
+    verify(desktopMouseRebindFocus(nextShell,current),"first shell rebind is still within its original handoff allowance");
+    ++modeledTick;read(2);desktopMousePump(); // zero-delta sample, no new delivered motion
+    observedWindow=10;hitRoot=hwnd(10);desktopMouseFocusBoundary();desktopMousePump();
+    nextShell.window=observedWindow;nextShell.desktopBoundary=g_desktopMouseBoundary.load();
+    verify(g_desktopMouseFocusResume.retiredAt==firstRetirement,"rebinding without new movement never extends the handoff age");
+    modeledTick=firstRetirement+751;
+    verify(!desktopMouseRebindFocus(nextShell,current)&&!g_desktopMouseFeeding,
+        "the second shell rebind cannot renew stale movement from the first window");
+    desktopMouseDisarm();
 
     g_xinputPads[1]={};cursor={-200,30};
     armFocusCase(false);read(2);desktopMousePump();
