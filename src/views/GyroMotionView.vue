@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { feedbackOnChange } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackPopupActivation, feedbackOnChange, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 // [AI:USER:GYRO] 开启→按当前全局预设使用体感；关闭→停止体感效果；预设修改保存到全局输入设置。
 // 体感开关与“虚拟手柄联动”是不同选择；未识别来源不能当作已开启，校准未确认不能当作已保存。
 // 切页不代表关闭，用户关闭后旧请求不能重新开启；输入来源/输出支持查总库与现有实现，不按设备名称猜测。
@@ -32,6 +32,7 @@ import { acceptVirtualOutputRuntime, virtualOutputPresentation, type VirtualOutp
 import { isUiPowerReady, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 
 const simulationOpen = ref(false);
+let simulationFeedbackOrigin: KeyFeedbackScope | null = null;
 const simulationSettings = ref<HTMLElement | null>(null);
 const simulationMotion = ref({x:0,y:0});
 const stickPreviewMotion = ref({x:0,y:0});
@@ -39,7 +40,13 @@ const stickPreviewAdmitted = ref(false);
 const stickPreviewTarget = ref('');
 const stickPreviewReceivedAt = ref(-Infinity);
 const simulationAdmitted = ref(false);
+function openSimulation(event: MouseEvent) {
+  if (simulationOpen.value || !virtualControllerReady.value) return;
+  simulationFeedbackOrigin = captureKeyFeedbackPopupActivation(event);
+  simulationOpen.value = true;
+}
 function closeSimulation() {
+  simulationFeedbackOrigin = null;
   simulationSettings.value=null;simulationOpen.value=false;
   void nextTick(()=>focusGamepadElement(document.querySelector<HTMLElement>('.gyro-simulation-open')));
 }
@@ -1279,7 +1286,7 @@ async function detectMotionSources(): Promise<void> {
         <span class="gyro-virtual-status" :class="{ on: gyroConnected }"><i aria-hidden="true"/>陀螺仪信号{{gyroConnected ? '有' : '无'}}</span>
         <span class="gyro-virtual-status" :class="virtualControllerStatus.tone" :title="virtualControllerStatus.detail"><i aria-hidden="true"/>{{virtualControllerStatus.text}}</span>
       </div>
-      <button type="button" class="gyro-simulation-open" data-gp-row="-2" data-gp-col="1" :disabled="!virtualControllerReady" :title="virtualControllerStatus.detail" @click="simulationOpen=true"><InlineIcon v-if="virtualControllerReady" name="play"/>{{virtualControllerReady ? '模拟陀螺仪' : virtualControllerStatus.tone === 'pending' ? '等待手柄就绪' : virtualControllerStatus.tone === 'warning' ? '虚拟手柄不可用' : '未启用虚拟手柄'}}</button>
+      <button type="button" class="gyro-simulation-open" data-gp-row="-2" data-gp-col="1" data-key-feedback-own-cue :disabled="!virtualControllerReady" :title="virtualControllerStatus.detail" @click="openSimulation"><InlineIcon v-if="virtualControllerReady" name="play"/>{{virtualControllerReady ? '模拟陀螺仪' : virtualControllerStatus.tone === 'pending' ? '等待手柄就绪' : virtualControllerStatus.tone === 'warning' ? '虚拟手柄不可用' : '未启用虚拟手柄'}}</button>
     </header>
     <GameProfileModeBanner v-if="editingGame" :game-name="editingGame"><template #actions><button class="gyro-profile-exit" data-gyro-profile-exit data-gp-row="-1" data-gp-col="2" :disabled="controlsLocked" @click="requestProfileRemoval">退出专属</button></template></GameProfileModeBanner>
     <section class="card gyro-overview-card" aria-label="陀螺仪状态与预设">
@@ -1467,7 +1474,7 @@ async function detectMotionSources(): Promise<void> {
   </div>
 
   </Teleport>
-  <GyroSimulationWindow v-if="simulationOpen" :motion="simulationMotion" :connected="gyroConnected" :enabled="gyroPowerState === 'on'" :admitted="virtualControllerReady && preset !== 'steam' && simulationAdmitted" @settings-host="element=>simulationSettings=element" @close="closeSimulation" />
+  <GyroSimulationWindow v-if="simulationOpen" :motion="simulationMotion" :connected="gyroConnected" :enabled="gyroPowerState === 'on'" :admitted="virtualControllerReady && preset !== 'steam' && simulationAdmitted" :feedback-origin="simulationFeedbackOrigin" @settings-host="element=>simulationSettings=element" @close="closeSimulation" />
   <GameProfileRemoveDialog v-if="removal" :game-name="removal.gameName" :busy="removalBusy" :error="removalError" @cancel="cancelProfileRemoval" @confirm="confirmProfileRemoval" />
   </IntegratedPage>
 </template>

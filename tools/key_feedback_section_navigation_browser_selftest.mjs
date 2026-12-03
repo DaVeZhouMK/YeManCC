@@ -1,4 +1,4 @@
-// Real controller and touch-mouse pages in the memory-only navigation preview.
+// Real controller, touch-mouse, and gyro pages in the memory-only navigation preview.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -28,6 +28,77 @@ const server=createServer((request,response)=>{
 });
 await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
 const cases=[],failures=[];
+async function gyroFeedback(page,input,expected){
+  const open=page.getByRole('button',{name:'模拟陀螺仪',exact:true});
+  const modal=page.getByRole('dialog',{name:'模拟陀螺仪',exact:true});
+  const scene=modal.locator('.gyro-scene-tabs');
+  const fps=scene.getByRole('button',{name:'FPS 射击'});
+  const moto=scene.getByRole('button',{name:'暴力摩托'});
+  const active=locator=>locator.evaluate(el=>el===document.activeElement);
+  const playing=()=>modal.locator('.gyro-scene-viewport').getAttribute('data-playing');
+  const tap=async (control,cue)=>{
+    await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+    await control.tap();
+    assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds),cue?expected(cue):[]);
+  };
+  await open.focus();
+  assert.deepEqual(await input('confirm'),expected('ShowModal'),'Opening the simulation owns the visible modal cue');
+  await modal.waitFor();
+  await fps.focus();
+  assert.deepEqual(await input('confirm'),[],'Active tabs are no-ops');
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await active(moto),true);
+  assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  assert.equal(await moto.getAttribute('aria-pressed'),'true');
+  await tap(fps,'InnerTabs');
+  const demo=scene.locator('button').last();
+  await moto.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await active(demo),true);
+  assert.deepEqual(await input('confirm'),expected('ToggleOn'));
+  assert.equal(await demo.getAttribute('aria-pressed'),'true');
+  await tap(scene.getByRole('button',{name:'停止演示'}),'ToggleOff');
+  const drop=modal.locator('.gyro-simulation-editor .dd-trigger:enabled').first();
+  await drop.focus();
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await page.getByRole('listbox').waitFor();
+  assert.deepEqual(await input('debug'),[]);
+  assert.equal(await playing(),'false');
+  assert.deepEqual(await input('back'),expected('DefaultOk'),'Dropdown B must not also close the simulation');
+  assert.equal(await modal.count(),1);
+  const play=modal.locator('[data-gyro-enter-play]');
+  await modal.locator('.gyro-game-pedal').first().focus();
+  assert.deepEqual(await input('confirm'),[],'A on a game pedal must not act as LT or emit a cue');
+  assert.equal(await playing(),'false');
+  await play.focus();
+  assert.deepEqual(await input('confirm'),[],'A on the Start-only game control must not synthesize a cue');
+  assert.deepEqual(await input('debug'),expected('DefaultOk'));
+  assert.equal(await playing(),'true');
+  for(const action of ['nav-left','confirm','debug'])assert.deepEqual(await input(action),[]);
+  assert.deepEqual(await input('back'),expected('BasicNav'));
+  assert.equal(await playing(),'false');
+  assert.equal(await active(play),true);
+  assert.deepEqual(await input('back'),expected('HideModal'));
+  assert.equal(await modal.count(),0);
+  assert.equal(await active(open),true);
+  assert.deepEqual(await input('confirm'),expected('ShowModal'));
+  await modal.waitFor();
+  assert.deepEqual(await input('debug',[2,2,9]),[],'Old Start does not acquire feedback in the new power scope');
+  assert.equal(await playing(),'true');
+  await page.evaluate(()=>window.dispatchEvent(new Event('ipc:window.blur')));
+  assert.equal(await playing(),'false');
+  assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds),[],'Automatic stop must not emit a return cue');
+  assert.deepEqual(await input('back',[2,2,9]),[],'Old B can dismiss the window without sound');
+  assert.equal(await modal.count(),0);
+  await tap(open,'ShowModal');
+  await tap(modal.locator('.gyro-simulation-heading > button'),'HideModal');
+  assert.equal(await modal.count(),0);
+  await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;document.querySelector('.gyro-simulation-open').click();});
+  await modal.waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds),[]);
+  assert.deepEqual(await input('back'),[],'A programmatic modal open cannot create a late closing cue');
+  assert.equal(await modal.count(),0);
+}
 async function customTouchSwitches(page,input,expected,power){
   const master=page.getByRole('switch',{name:'自定义触摸按键',exact:true});
   const pad=page.getByRole('switch',{name:'触摸手柄按键',exact:true});
@@ -134,7 +205,7 @@ async function customTouchSwitches(page,input,expected,power){
 let browser;
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const route of ['/button-mapping','/touch-mouse']){
+  for(const height of [720,800])for(const route of ['/button-mapping','/touch-mouse','/gyro-motion']){
     const name=`${route} 1280x${height}`;
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];
@@ -143,7 +214,7 @@ try{
     try{
       const controller=route==='/button-mapping';
       const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:'global'});
-      if(!controller)params.set('steamMouseSeed','standard');
+      if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
       await page.goto(`http://127.0.0.1:${server.address().port}/product.html?${params}`);
       await page.waitForFunction(()=>window.__previewReady);
       await page.evaluate(()=>{
@@ -165,6 +236,27 @@ try{
         return f.sounds.slice();
       },{action,stamp,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
+      if(route==='/gyro-motion'){
+        const open=page.locator('.gyro-simulation-open');
+        await open.waitFor();
+        const virtualReceipt=power=>page.evaluate(power=>window.__emitNativeEvent('gamepad.state',{
+          connected:true,inputReceiptPowerScope:power,virtualOutput:{state:'active',
+            requestedPersona:'steamdeck',boundPersona:'steamdeck',hostEpoch:1,hostAlive:true,
+            prepared:true,neutralized:true,frameAccepted:true,sourceLive:true,sourceCurrent:true,steamRunning:true},
+        }),power);
+        await virtualReceipt([2,2,9]);
+        assert.equal(await open.isEnabled(),false,'Old virtual output must not enable the simulation');
+        await open.evaluate(el=>el.click());
+        assert.equal(await page.locator('.gyro-simulation-window').count(),0);
+        assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds),[]);
+        await virtualReceipt(power);
+        await gyroFeedback(page,input,expected);
+        assert.deepEqual(errors,[]);
+        assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
+        cases.push(name);
+        console.log('PASS '+name);
+        continue;
+      }
       const first=page.locator(controller?'[data-controller-section="controller"]':'[data-touch-mouse-section="mouse"]');
       const second=page.locator(controller?'[data-controller-section="calibration"]':'[data-touch-mouse-section="touch"]');
       const tab=page.locator(controller?'[data-controller-section="feedback"]':'[data-touch-mouse-section="custom"]');

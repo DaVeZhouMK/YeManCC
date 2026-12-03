@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { windowApi } from '@/bridge/api';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, feedbackOnGamepadReturn, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { isNativeRuntime, on as onIpc, getLastGamepadState } from '@/bridge/ipc';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { focusGamepadElement } from '@/gamepad/focus';
@@ -10,8 +11,9 @@ import {createGameHaptics,type HapticPad} from '@/gyroSimulation/haptics';
 import { loadRange3D, type Range3DRenderer } from '@/gyroSimulation/range3d';
 import MotorcycleHandlebar from './MotorcycleHandlebar.vue';
 import {renderMotorcycle} from '@/gyroSimulation/motorcycleRenderer';
-const props=defineProps<{motion:{x:number;y:number};connected:boolean;enabled:boolean;admitted:boolean}>();
+const props=defineProps<{motion:{x:number;y:number};connected:boolean;enabled:boolean;admitted:boolean;feedbackOrigin:KeyFeedbackScope|null}>();
 const emit=defineEmits<{(e:'close'):void;(e:'settings-host',element:HTMLElement|null):void}>();
+const popupFeedback=createPopupKeyFeedback();
 const scene=ref<SimulationScene>('fps'),demo=ref(false),playing=ref(false),steering=ref(0),inputActive=ref(false);
 const modelStatus=ref<'loading'|'ready'|'fallback'>('loading');let range3d:Range3DRenderer|null=null;
 const modal=ref<HTMLElement|null>(null),canvas=ref<HTMLCanvasElement|null>(null),settings=ref<HTMLElement|null>(null);
@@ -34,29 +36,50 @@ function topLayer():boolean {
 }
 function ownsBack():boolean {return topLayer()&&!modal.value?.querySelector('[aria-expanded="true"][aria-haspopup="listbox"]');}
 function clearInput(){pointerLT=false;pointerRT=false;dragging=false;mouseX=0;mouseY=0;keys.clear();}
-function stopPlay(restore=true){playing.value=false;inputActive.value=false;haptics.stop();feedbackRunning=false;clearInput();if(restore)void nextTick(()=>focusGamepadElement(playButton.value));}
-function enterPlay(){if(!ownsBack())return;if(scene.value==='motorcycle'&&motorcycle.health<=0)restart();demo.value=false;clearInput();triggerArmed=!nativePad.lt&&!nativePad.rt;playing.value=true;void nextTick(()=>focusGamepadElement(canvas.value));}
+function stopPlay(restore=true,power:KeyFeedbackScope|null=null){
+ playing.value=false;inputActive.value=false;haptics.stop();feedbackRunning=false;clearInput();
+ if(restore)void nextTick(()=>{
+  if(alive&&!playing.value)feedbackOnGamepadReturn(playButton.value,focusGamepadElement,power&&ownsBack()?power:null);
+ });
+}
+function enterPlay(power:KeyFeedbackScope|null=null){
+ if(!ownsBack())return;
+ if(scene.value==='motorcycle'&&motorcycle.health<=0)restart();
+ demo.value=false;clearInput();triggerArmed=!nativePad.lt&&!nativePad.rt;playing.value=true;
+ if(power)sendKeyFeedback('DefaultOk',playButton.value,power);
+ void nextTick(()=>focusGamepadElement(canvas.value));
+}
+function togglePlay(event:MouseEvent){
+ const power=captureKeyFeedbackPopupActivation(event);
+ if(playing.value)stopPlay(true,power);else enterPlay(power);
+}
 function restart(){haptics.stop();feedbackRunning=false;range=createRange();motorcycle=createMotorcycle();steering.value=0;lastHud=0;}
-function toggleDemo(){stopPlay(false);demo.value=!demo.value;}
-function focusPreviewEntry(){stopPlay(false);void nextTick(()=>focusGamepadElement(modal.value?.querySelector<HTMLElement>('.gyro-scene-tabs button.active')||null));}
-function back(event:Event){if(event.defaultPrevented||!ownsBack())return;event.preventDefault();if(playing.value)stopPlay();else emit('close');}
+function toggleDemo(event:MouseEvent){return feedbackOnChange(event,'switch',!demo.value,()=>demo.value,()=>{stopPlay(false);demo.value=!demo.value;});}
+function selectScene(event:MouseEvent,next:SimulationScene){return feedbackOnChange(event,'InnerTabs',next,()=>scene.value,()=>{scene.value=next;});}
+function focusPreviewEntry(event:MouseEvent){
+ const power=captureKeyFeedbackPopupActivation(event);
+ stopPlay(false);
+ void nextTick(()=>feedbackOnGamepadReturn(modal.value?.querySelector<HTMLElement>('.gyro-scene-tabs button.active')??null,focusGamepadElement,power&&ownsBack()?power:null));
+}
+function dismiss(power:KeyFeedbackScope|null){popupFeedback.close(true,power);emit('close');}
+function back(event:Event){if(event.defaultPrevented||!ownsBack())return;event.preventDefault();const power=captureKeyFeedbackGamepadPower();if(playing.value)stopPlay(true,power);else dismiss(power);}
 function pageCommand(event:Event){
  if(event.defaultPrevented)return;
  const action=(event as CustomEvent<{action?:string}>).detail?.action;
  // Start belongs to this workbench, including while the editor has focus.
  // An open dropdown or confirmation keeps ownership until it is dismissed.
- if(action==='debug'){event.preventDefault();if(ownsBack()&&!playing.value)enterPlay();return;}
+ if(action==='debug'){event.preventDefault();if(!playing.value)enterPlay(captureKeyFeedbackGamepadPower());return;}
  if(!ownsBack())return;
  if(!playing.value){
   if(action==='confirm'&&(document.activeElement as HTMLElement)?.closest('.gyro-play-button,.gyro-game-pedal'))event.preventDefault();
   return;
  }
- if(action==='back'){event.preventDefault();stopPlay();}
+ if(action==='back'){event.preventDefault();stopPlay(true,captureKeyFeedbackGamepadPower());}
  else if(action&&['nav-left','nav-right','nav-up','nav-down','confirm','slider-decrease','slider-increase','page-prev','page-next'].includes(action))event.preventDefault();
 }
 function keydown(event:KeyboardEvent){
  if(event.defaultPrevented)return;
- if(event.key==='Escape'&&ownsBack()){event.preventDefault();if(playing.value)stopPlay();else emit('close');return;}
+ if(event.key==='Escape'&&ownsBack()){event.preventDefault();const power=event.repeat?null:captureKeyFeedbackActivationPower(event);if(playing.value)stopPlay(true,power);else dismiss(power);return;}
  if(!playing.value||!ownsBack()||event.target instanceof HTMLInputElement||event.target instanceof HTMLTextAreaElement)return;
  if(['Space','ShiftLeft','ShiftRight','KeyW','KeyA','KeyS','KeyD','KeyI','KeyJ','KeyK','KeyL','KeyF','KeyR'].includes(event.code)){event.preventDefault();if(event.code==='KeyR'){if(!event.repeat)restart();}else keys.add(event.code);}
 }
@@ -143,7 +166,8 @@ onMounted(async()=>{
  window.addEventListener('ipc:window.blur',neutralize);
  window.addEventListener('ipc:gamepad-back',back);window.addEventListener('gp:page-command',pageCommand);
  window.addEventListener('keydown',keydown);window.addEventListener('keyup',keyup);window.addEventListener('blur',browserBlur);document.addEventListener('visibilitychange',visibility);
- scheduleFrame();await nextTick();focusGamepadElement(closeButton.value);
+ scheduleFrame();await nextTick();
+ if(alive){popupFeedback.show(modal.value,props.feedbackOrigin);focusGamepadElement(closeButton.value);}
 });
 onBeforeUnmount(()=>{
  alive=false;haptics.dispose();range3d?.dispose();range3d=null;clearInput();stopPad?.();stopVisibility?.();pauseRendering();emit('settings-host',null);
@@ -153,10 +177,10 @@ onBeforeUnmount(()=>{
 </script>
 <template>
  <Teleport to="body"><section ref="modal" class="gyro-simulation-window app-root" role="dialog" aria-modal="true" aria-label="模拟陀螺仪" data-gp-modal data-gp-page-lock data-gp-scope="gyro-simulation" data-gp-spatial="nearest" @focusin="focusChanged" @pointerdown.capture="pointerChanged">
-  <header class="gyro-simulation-heading"><div><h1>模拟陀螺仪</h1><button class="gyro-preview-entry" data-gp-pane="gyro-preview" @click="focusPreviewEntry">左侧试玩</button><span>右侧实时调节</span></div><button ref="closeButton" data-gp-pane="gyro-settings" @click="emit('close')"><span class="controller-key" data-controller-key="B">B</span> 返回</button></header>
+  <header class="gyro-simulation-heading"><div><h1>模拟陀螺仪</h1><button class="gyro-preview-entry" data-gp-pane="gyro-preview" data-key-feedback-own-cue @click="focusPreviewEntry">左侧试玩</button><span>右侧实时调节</span></div><button ref="closeButton" data-gp-pane="gyro-settings" data-key-feedback-own-cue @click="dismiss(captureKeyFeedbackPopupActivation($event))"><span class="controller-key" data-controller-key="B">B</span> 返回</button></header>
   <div class="gyro-simulation-body">
    <section class="gyro-simulation-preview" data-gp-pane="gyro-preview" aria-label="陀螺仪模拟窗口">
-    <div class="gyro-scene-tabs" role="group" aria-label="模拟场景"><button :class="{active:scene==='fps'}" :aria-pressed="scene==='fps'" @click="scene='fps'">FPS 射击</button><button :class="{active:scene==='motorcycle'}" :aria-pressed="scene==='motorcycle'" @click="scene='motorcycle'">暴力摩托</button><button :class="{active:demo}" :aria-pressed="demo" @click="toggleDemo">{{demo?'停止演示':'演示动作'}}</button></div>
+    <div class="gyro-scene-tabs" role="group" aria-label="模拟场景"><button :class="{active:scene==='fps'}" :aria-pressed="scene==='fps'" data-key-feedback-own-cue @click="selectScene($event,'fps')">FPS 射击</button><button :class="{active:scene==='motorcycle'}" :aria-pressed="scene==='motorcycle'" data-key-feedback-own-cue @click="selectScene($event,'motorcycle')">暴力摩托</button><button :class="{active:demo}" :aria-pressed="demo" data-key-feedback-own-cue @click="toggleDemo">{{demo?'停止演示':'演示动作'}}</button></div>
     <div class="gyro-scene-viewport" :class="{playing}" :data-scene="scene" :data-playing="playing">
      <span v-if="scene==='fps'&&modelStatus!=='ready'" class="gyro-model-loading" role="status">{{modelStatus==='loading'?'载入 3D 武器…':'3D 不可用 · 当前为简化预览'}}</span>
      <canvas ref="canvas" :tabindex="playing?0:-1" :aria-label="sceneText.title+'，按 Start 开始测试'" @click="!playing&&enterPlay()" @pointerdown="startDrag" @pointermove="movePointer" @pointerup="stopDrag" @pointercancel="stopDrag"/>
@@ -170,7 +194,7 @@ onBeforeUnmount(()=>{
      <div class="gyro-game-controls">
       <div class="gyro-game-control-row">
        <button class="gyro-game-pedal" :class="{held:hud.lt}" :aria-pressed="hud.lt" :aria-label="'LT '+sceneText.left" @click="togglePedal($event,'lt')" @pointerdown="hold($event,'lt')" @pointerup="release($event,'lt')" @pointercancel="release($event,'lt')" @lostpointercapture="pointerLT=false" @contextmenu.prevent><kbd>LT</kbd><span>{{sceneText.left}}</span></button>
-       <button ref="playButton" class="gyro-play-button" :class="{active:playing}" data-gyro-enter-play @click="playing?stopPlay():enterPlay()"><kbd :class="{ 'controller-key': playing }" :data-controller-key="playing ? 'B' : undefined">{{playing?'B':'Start'}}</kbd><span>{{playing?'返回调节':'进入试玩'}}</span></button>
+       <button ref="playButton" class="gyro-play-button" :class="{active:playing}" data-gyro-enter-play data-key-feedback-own-cue @click="togglePlay"><kbd :class="{ 'controller-key': playing }" :data-controller-key="playing ? 'B' : undefined">{{playing?'B':'Start'}}</kbd><span>{{playing?'返回调节':'进入试玩'}}</span></button>
        <button class="gyro-game-pedal" :class="{held:hud.rt}" :aria-pressed="hud.rt" :aria-label="'RT '+sceneText.right" @click="togglePedal($event,'rt')" @pointerdown="hold($event,'rt')" @pointerup="release($event,'rt')" @pointercancel="release($event,'rt')" @lostpointercapture="pointerRT=false" @contextmenu.prevent><kbd>RT</kbd><span>{{sceneText.right}}</span></button>
       </div>
       <div class="gyro-game-help"><span>{{sceneText.help}}</span><span><kbd>Start</kbd> 开始测试 · <span class="controller-key" data-controller-key="X">X</span> {{scene==='motorcycle'?'挥击':'重开'}} · <span class="controller-key" data-controller-key="B">B</span> 返回调节</span></div>
