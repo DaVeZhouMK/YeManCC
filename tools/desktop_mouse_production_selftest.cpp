@@ -4,6 +4,7 @@
 #include "../native/monitor_identity.h"
 #include "../native/sleep_power_state.h"
 #include "../native/ymcc_desktop_mouse.h"
+#include "../native/desktop_mouse_diagnostics.h"
 #include "../native/desktop_mouse_deck_proof.h"
 #include "../native/input_shortcut_toggle.h"
 #include "../native/xinput_identity_refresh_policy.h"
@@ -53,6 +54,8 @@ static bool nativeMonitorExcluded(const std::wstring& name){return name==L"syste
 static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
 static std::atomic<bool> g_desktopMouseCursorEvents{true};
 static std::atomic<std::uint64_t> g_desktopMouseSafety{1};
+static std::atomic<bool> g_domainLogEnabled[2]{};
+static ymcc::desktopMouse::RouteFacts g_desktopMouseRouteFacts;
 struct DesktopMouseFocusResume {
     std::optional<ymcc::desktopMouse::Mapper::PointerContinuation> pointer;
     ymcc::desktopMouse::DeckProof::PowerStamp power;
@@ -305,6 +308,42 @@ int main(){
     const Frame xboxFrame{{},xbox,100,1,true,xboxSerial};
     const auto dispatch=[&](const Event& event){return desktopMouseDispatch(event,xboxFrame);};
     const Event move{Event::Move,0,12,1},click{Event::Down,LeftClick},scroll{Event::Wheel,0,0,1},key{Event::Down,Backspace};
+    const auto routeFacts=[] {return g_desktopMouseRouteFacts.snapshot<json>();};
+    const auto fact=[&](const char* name){return routeFacts().at(name).get<unsigned>();};
+    {
+        const auto empty=routeFacts();
+        guiReady=false;
+        verify(!dispatch(move)&&routeFacts()==empty,"detailed mouse facts default off even for a denied move");
+        g_domainLogEnabled[1]=true;
+        verify(!dispatch(click)&&routeFacts()==empty,"the routed-movement diagnostic does not record buttons");
+        verify(!dispatch(move)&&fact("guiUnavailable")==1&&fact("activeWindow")==0,
+            "a failed GUI read is distinct from a mismatched active window");
+        guiReady=true;activePopup=hwnd(99);
+        verify(!dispatch(move)&&fact("activeWindow")==1,"diagnostic attributes an active-window mismatch");
+        activePopup=nullptr;capture=hwnd(99);
+        verify(!dispatch(move)&&fact("capture")==1,"diagnostic attributes a foreign capture");
+        capture=nullptr;hasMonitor=false;
+        verify(!dispatch(move)&&fact("destination")==1,"diagnostic attributes a denied target without storing the point");
+        hasMonitor=true;revokeAtHit=true;
+        verify(!dispatch(move)&&fact("contextRevoked")==1,"diagnostic attributes context revocation after hit testing");
+        revokeAtHit=false;observedWindow=10;
+        remapAtHit=true;
+        verify(!dispatch(move)&&fact("sourceChanged")==1,"diagnostic attributes source revocation separately");
+        remapAtHit=false;--g_xinputSlotIdentityEpoch;
+        activeMissing=true;onceAtHit=[]{capture=hwnd(99);};
+        verify(!dispatch(move)&&fact("guiChangedAtHit")==1,"late recapture is distinguishable from initial capture");
+        activeMissing=false;capture=nullptr;g_domainLogEnabled[1]=false;
+        const auto retained=routeFacts();
+        guiReady=false;
+        verify(!dispatch(move)&&routeFacts()==retained,"closing detail stops collection without clearing prior evidence");
+        guiReady=true;
+        const auto receipt=g_desktopMouseRouteFacts.exportSnapshot<json>(101, "134395000000000001", false, modeledTick);
+        const auto parsed=json::parse(receipt.dump());
+        verify(parsed.at("writerPid")==101&&parsed.at("writerProcessCreation100ns")=="134395000000000001"&&
+            parsed.at("capturedAtTickMs")==modeledTick&&parsed.at("counts")==retained&&
+            parsed.at("detailEnabledAtSnapshot")==false&&parsed.at("snapshotAtomicWithLogFiles")==false,
+            "serialized diagnostic binds counters and opt-in state to an exact process lifetime");
+    }
     {
         std::unique_lock settings(modeledSettingsMx);
         std::unique_lock shortcut(g_inputShortcutRuntimeMx);
@@ -806,8 +845,11 @@ int main(){
         auto beforeMove=moves;
         cursorWakeSucceeds=false;
         auto beforeGui=guiReads;
+        g_domainLogEnabled[1]=true;
         verify(step()&&moves==beforeMove+1&&cursorWakeAttempts==attempts+1&&cursorWakePackets==packets&&guiReads==beforeGui+3,
             "failed hidden wake rechecks routing and still positions on the unchanged hit");
+        verify(fact("cursorHidden")==1&&fact("wakeRejected")==1&&fact("wakeSubmitted")==0,
+            "visibility observation and Windows refusal are counted separately from a submitted wake");
         cursorWakeSucceeds=true;
         beforeGui=guiReads;
         verify(step(16)&&cursorWakeAttempts==attempts+1&&guiReads==beforeGui+1,
@@ -818,6 +860,8 @@ int main(){
         beforeMove=moves;
         verify(step(16)&&moves==beforeMove&&cursorWakeAttempts==attempts+2&&cursorWakePackets==packets+1,
             "ordinary hidden cursor can retry after a failed request without restarting the gesture");
+        verify(fact("wakeRejected")==1&&fact("wakeSubmitted")==1,"a successful submission never increments Windows refusal");
+        g_domainLogEnabled[1]=false;
         verify(step(64)&&step(64)&&cursorWakeAttempts==attempts+2,"successful retry ends wake requests for this hidden episode");
 
         cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
@@ -924,9 +968,13 @@ int main(){
     g_xinputPads[1].wButtons=0;read(3);desktopMousePump();
     const auto beforeIdle=g_mousePolicy.samples;
     const auto beforeIdleClock=motionClockReads;
+    const auto beforeIdleFacts=routeFacts();
+    g_domainLogEnabled[1]=true;
     for(unsigned i=0;i<10000;++i)read(3);
     verify(g_mousePolicy.samples==beforeIdle&&motionClockReads==beforeIdleClock,
         "qualified neutral sampler adds neither a wake nor a high-resolution clock read over 10000 frames");
+    verify(routeFacts()==beforeIdleFacts,"detail records nothing for 10000 neutral frames");
+    g_domainLogEnabled[1]=false;
 
     g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;
     read(3);desktopMousePump();
@@ -965,9 +1013,12 @@ int main(){
     verify(desktopMouseDeadline()!=std::chrono::steady_clock::time_point::max(),"active source supplies a worker deadline");
     modeledTick+=399;desktopMousePump();
     verify(injected.size()==9&&desktopMouseSilenceRemainingMs()==1,"silence cannot release before the deadline");
+    g_domainLogEnabled[1]=true;
     ++modeledTick;desktopMousePump();
     verify(injected.size()==10&&injected.back().kind==Event::Up&&!g_desktopMouseFeeding,
         "input silence at 400 ms releases the button and closes the feed");
+    verify(fact("feedSilence")==1&&fact("feedGameProof")==0,"feed retirement due to silence is not reported as missing game proof");
+    g_domainLogEnabled[1]=false;
     verify(desktopMouseDeadline()==std::chrono::steady_clock::time_point::max(),"inactive feed provides no watchdog deadline");
     modeledTick=100;
 
@@ -1334,9 +1385,12 @@ int main(){
     const auto expiryWakes=g_mousePolicy.samples;
     ++modeledTick;read(2);
     verify(g_mousePolicy.samples==expiryWakes,"continued physical hold adds no mailbox wake at proof expiry");
+    g_domainLogEnabled[1]=true;
     desktopMousePump();
     verify(injected.size()==beforeExpiry+2&&injected.back().kind==Event::Up&&injected.back().action==RightClick&&
         !g_desktopMouseFeeding,"proof expiry releases the right button without a focus change, game event or physical release");
+    verify(fact("feedGameProof")==1&&fact("feedSilence")==1,"game proof retirement leaves the old input-silence count unchanged");
+    g_domainLogEnabled[1]=false;
     auto renewed=noGame;renewed.qualificationObservedAt=modeledTick;publish(renewed);
     armFocusCase(true);read(2);desktopMousePump();
     verify(injected.size()==beforeExpiry+2,"fresh proof cannot replay a still-held physical button");

@@ -85,6 +85,7 @@
 #include "mouse_backend_process.h"
 #include "mouse_mode_com_apartment.h"
 #include "ymcc_desktop_mouse.h"
+#include "desktop_mouse_diagnostics.h"
 #include "desktop_mouse_deck_proof.h"
 
 using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
@@ -69580,6 +69581,11 @@ static std::atomic<ULONGLONG> g_desktopMouseGameProofAfterLaunch{0};
 static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
 static std::atomic<bool> g_desktopMouseCursorEvents{false};
 static std::atomic<std::uint64_t> g_desktopMouseSafety{1};
+static ymcc::desktopMouse::RouteFacts g_desktopMouseRouteFacts;
+
+static void desktopMouseRecordRouteFact(ymcc::desktopMouse::RouteFact fact) noexcept {
+    if(g_domainLogEnabled[1].load(std::memory_order_relaxed))g_desktopMouseRouteFacts.record(fact);
+}
 struct DesktopMouseFocusResume {
     std::optional<ymcc::desktopMouse::Mapper::PointerContinuation> pointer;
     ymcc::desktopMouse::DeckProof::PowerStamp power;
@@ -70052,6 +70058,10 @@ static DesktopCursorObservation* desktopMouseCursorVisibility(bool mayRead) {
         const auto state=!GetCursorInfo(&cursorInfo)?DesktopCursor::Unknown:
             (cursorInfo.flags&CURSOR_SUPPRESSED)?DesktopCursor::Suppressed:
             (cursorInfo.flags&CURSOR_SHOWING)?DesktopCursor::Visible:DesktopCursor::Hidden;
+        using Fact=ymcc::desktopMouse::RouteFact;
+        desktopMouseRecordRouteFact(state==DesktopCursor::Unknown?Fact::CursorUnknown:
+            state==DesktopCursor::Suppressed?Fact::CursorSuppressed:
+            state==DesktopCursor::Visible?Fact::CursorVisible:Fact::CursorHidden);
         if(cache.newGesture||state!=cache.observed.state)cache.observed={state};
         else if(confirmHidden)cache.observed.confirmHiddenAt=0;
         cache.epoch=epoch;cache.checkedAt=now;cache.newGesture=false;
@@ -70100,6 +70110,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     const auto& c=g_desktopMouseContext;
     if(!c.desktop||!c.pid)return 0;
     const bool move=e.kind==Event::Move;
+    const auto deny=[move](RouteFact fact){if(move)desktopMouseRecordRouteFact(fact);return 0;};
     const bool wheel=e.kind==Event::Wheel;
     const bool pointer=move||wheel||(e.kind==Event::Down&&e.action>=LeftClick&&e.action<=MiddleClick);
     if(c.pointerOnly&&!pointer)return 0;
@@ -70107,7 +70118,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
 
     GUITHREADINFO gui{};gui.cbSize=sizeof(gui);
     const HWND foreground=reinterpret_cast<HWND>(c.window);
-    if(!GetGUIThreadInfo(0,&gui))return 0;
+    if(!GetGUIThreadInfo(0,&gui))return deny(RouteFact::GuiUnavailable);
     const bool menuMode=(gui.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE))!=0;
     const auto menuThread=pointer&&menuMode&&gui.hwndMenuOwner?GetWindowThreadProcessId(gui.hwndMenuOwner,nullptr):0;
     const bool foregroundMenu=menuThread&&desktopMouseWindowPermitted(gui.hwndMenuOwner,c.pid)&&
@@ -70132,23 +70143,23 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     const bool activeGap=move&&!gui.hwndActive;
     const bool startMenuGap=activeGap&&c.pointerOnly&&!gui.hwndCapture;
     const bool explorerGap=activeGap&&c.explorer&&!c.pointerOnly;
-    if(!activeMatches&&!taskbarMenuActive&&!explorerGap&&!startMenuGap)return 0;
+    if(!activeMatches&&!taskbarMenuActive&&!explorerGap&&!startMenuGap)return deny(RouteFact::ActiveWindow);
     // The active taskbar menu is not a general capture grant, even if
     // Explorer owns the capture or one of our mouse buttons is still down.
     if(taskbarMenuActive&&gui.hwndCapture&&!isTaskbarPopup(gui.hwndCapture)&&
        (desktopMouseShellChromeRoot(gui.hwndCapture,true)!=menuTaskbar||
-        GetWindowThreadProcessId(gui.hwndCapture,nullptr)!=menuThread))return 0;
+        GetWindowThreadProcessId(gui.hwndCapture,nullptr)!=menuThread))return deny(RouteFact::Capture);
     const bool capturedExplorerGap=explorerGap&&gui.hwndCapture;
     HWND shellCapture=nullptr;
     if(gui.hwndCapture&&((!desktopMouseWindowPermitted(gui.hwndCapture,c.pid)&&!isPopup(gui.hwndCapture))||
        (capturedExplorerGap&&GetAncestor(gui.hwndCapture,GA_ROOT)!=foreground))){
-        if(!(move&&c.explorer&&!c.pointerOnly))return 0;
+        if(!(move&&c.explorer&&!c.pointerOnly))return deny(RouteFact::Capture);
         const bool held=g_desktopMouseMapper.pointerButtonHeld();
-        if(!held&&!menuTaskbar)return 0;
+        if(!held&&!menuTaskbar)return deny(RouteFact::Capture);
         shellCapture=isTaskbarPopup(gui.hwndCapture)?menuTaskbar:desktopMouseShellChromeRoot(gui.hwndCapture,true);
-        if(!shellCapture)return 0;
+        if(!shellCapture)return deny(RouteFact::Capture);
         // A taskbar menu can keep capture after our button goes up.
-        if(!held&&(menuTaskbar!=shellCapture||GetWindowThreadProcessId(gui.hwndCapture,nullptr)!=menuThread))return 0;
+        if(!held&&(menuTaskbar!=shellCapture||GetWindowThreadProcessId(gui.hwndCapture,nullptr)!=menuThread))return deny(RouteFact::Capture);
     }
     // Wheel may follow hover or keyboard focus. Keyboard actions require known focus.
     if((!pointer||(wheel&&gui.hwndFocus))&&!desktopMouseWindowPermitted(gui.hwndFocus,c.pid))return 0;
@@ -70160,21 +70171,22 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     DesktopCursorObservation* cursorObservation=nullptr;
     bool returnToFolder=false;
     if(pointer){
-        if(!GetCursorPos(&start))return 0;
+        if(!GetCursorPos(&start))return deny(RouteFact::CursorPositionChanged);
         target=start;
         if(move){
             RECT clip{};
-            if(!GetClipCursor(&clip)||clip.left>=clip.right||clip.top>=clip.bottom)return 0;
+            if(!GetClipCursor(&clip)||clip.left>=clip.right||clip.top>=clip.bottom)return deny(RouteFact::Destination);
             target.x=std::clamp(start.x+e.x,clip.left,clip.right-1);
             target.y=std::clamp(start.y+e.y,clip.top,clip.bottom-1);
-            if(!MonitorFromPoint(target,MONITOR_DEFAULTTONULL))return 0;
+            if(!MonitorFromPoint(target,MONITOR_DEFAULTTONULL))return deny(RouteFact::Destination);
         }
         pointerWindow=WindowFromPoint(target);
         HWND pointerRoot=nullptr;
         const bool ownedHit=desktopMouseWindowPermitted(pointerWindow,c.pid,&pointerRoot)||isPopup(pointerWindow);
         if(startMenuGap||(capturedExplorerGap&&!shellCapture)){
             HWND startRoot=nullptr;
-            if(!ownedHit||pointerRoot!=foreground||!desktopMouseWindowPermitted(atStart(),c.pid,&startRoot)||startRoot!=foreground)return 0;
+            if(!ownedHit||pointerRoot!=foreground||!desktopMouseWindowPermitted(atStart(),c.pid,&startRoot)||startRoot!=foreground)
+                return deny(RouteFact::Destination);
         }
         // A released menu may still overlap the active folder.
         const bool usingTaskbarMenu=menuTaskbar&&(taskbarMenuActive||
@@ -70189,17 +70201,17 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
                 !g_desktopMouseMapper.pointerButtonHeld()&&isTaskbarPopup(atStart());
             const auto onTaskbar=[&](HWND window){return desktopMouseShellChromeRoot(window,true)==taskbarRoute||
                 (taskbarRoute==menuTaskbar&&isTaskbarPopup(window));};
-            if(!returnToFolder&&(!onTaskbar(pointerWindow)||!onTaskbar(atStart())))return 0;
+            if(!returnToFolder&&(!onTaskbar(pointerWindow)||!onTaskbar(atStart())))return deny(RouteFact::Destination);
         }else if(!ownedHit){
             // Explorer folders can run in a different process from the real
             // desktop/taskbar. Start11 keeps its original approach-only rule.
-            if(wheel||!(c.explorer||(move&&c.pointerOnly))||gui.hwndCapture)return 0;
+            if(wheel||!(c.explorer||(move&&c.pointerOnly))||gui.hwndCapture)return deny(RouteFact::Destination);
             const HWND shellRoot=desktopMouseShellChromeRoot(pointerWindow);
-            if(!shellRoot)return 0;
+            if(!shellRoot)return deny(RouteFact::Destination);
             // A held click can move within the same shell root, but cannot
             // enter it from a different window or authorize another button.
             if(g_desktopMouseMapper.pointerButtonHeld()&&
-               !(move&&c.explorer&&!c.pointerOnly&&desktopMouseShellChromeRoot(atStart())==shellRoot))return 0;
+               !(move&&c.explorer&&!c.pointerOnly&&desktopMouseShellChromeRoot(atStart())==shellRoot))return deny(RouteFact::Destination);
         }
         if(move){
             // Sample only movement that could need a wake. Start menus and
@@ -70212,7 +70224,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
             cursorObservation=desktopMouseCursorVisibility(mayWake);
         }
         POINT last{};
-        if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return 0;
+        if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return deny(RouteFact::CursorPositionChanged);
     }
     if(startMenuGap||returnToFolder||capturedExplorerGap){
         // Hit testing can overlap a fresh capture without a foreground event.
@@ -70220,9 +70232,11 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         GUITHREADINFO current{};current.cbSize=sizeof(current);
         if(!GetGUIThreadInfo(0,&current)||current.hwndCapture!=gui.hwndCapture||current.hwndActive!=gui.hwndActive||
            (trackedTaskbar&&(current.hwndMenuOwner!=gui.hwndMenuOwner||
-             !(current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE)))))return 0;
+             !(current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE)))))return deny(RouteFact::GuiChangedAtHit);
     }
-    if(!desktopMouseCurrent()||!frame.fresh(GetTickCount64())||!desktopMouseSourceCurrent(frame))return 0;
+    if(!desktopMouseCurrent())return deny(RouteFact::ContextRevoked);
+    if(!frame.fresh(GetTickCount64()))return deny(RouteFact::StaleFrame);
+    if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
     if(move){
         static ULONGLONG nextWakeAt=0; // active motion only
         const bool hiddenWake=cursorObservation&&cursorObservation->state==DesktopCursor::Hidden&&cursorObservation->hiddenWakeRemaining&&
@@ -70235,12 +70249,15 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
             // event. Recheck only a due wake; the next frame routes any menu.
             GUITHREADINFO current{};current.cbSize=sizeof(current);
             if(!GetGUIThreadInfo(0,&current)||current.hwndActive!=foreground||current.hwndCapture||
-               (current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))||
-               !desktopMouseCurrent()||!frame.fresh(GetTickCount64())||!desktopMouseSourceCurrent(frame)||
-               cursorEpoch!=g_desktopMouseCursorEpoch.load(std::memory_order_acquire))return 0;
+               (current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE)))return deny(RouteFact::WakeRouteChanged);
+            if(!desktopMouseCurrent())return deny(RouteFact::ContextRevoked);
+            if(!frame.fresh(GetTickCount64()))return deny(RouteFact::StaleFrame);
+            if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
+            if(cursorEpoch!=g_desktopMouseCursorEpoch.load(std::memory_order_acquire))return deny(RouteFact::WakeRouteChanged);
             using Result=DesktopCursorObservation::WakeResult;
             const auto wake=desktopMouseWakeCursor(target,hiddenWake?cursorObservation:nullptr,nextWakeAt);
-            if(wake==Result::Sent)return 1;
+            if(wake==Result::Sent){desktopMouseRecordRouteFact(RouteFact::WakeSubmitted);return 1;}
+            desktopMouseRecordRouteFact(wake==Result::Failed?RouteFact::WakeRejected:RouteFact::WakeNotSubmitted);
             // After a refused SendInput, recheck routing before positioning.
             // Ordinary movement and cooldown deferrals need no second query.
             if(wake==Result::Failed){
@@ -70249,12 +70266,14 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
                 if(!GetGUIThreadInfo(0,&current)||current.hwndActive!=foreground||current.hwndCapture||
                    (current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))||
                    WindowFromPoint(target)!=pointerWindow||!desktopMouseWindowPermitted(pointerWindow,c.pid)||
-                   !GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return 0;
+                   !GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return deny(RouteFact::WakeRouteChanged);
             }
-            if(!desktopMouseCurrent()||!frame.fresh(GetTickCount64())||!desktopMouseSourceCurrent(frame))return 0;
+            if(!desktopMouseCurrent())return deny(RouteFact::ContextRevoked);
+            if(!frame.fresh(GetTickCount64()))return deny(RouteFact::StaleFrame);
+            if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
         }
         if(target.x==start.x&&target.y==start.y)return 1;
-        return SetCursorPos(target.x,target.y)?1:0;
+        return SetCursorPos(target.x,target.y)?1:deny(RouteFact::PositionRejected);
     }
     return desktopMouseSend(e);
 }
@@ -70267,11 +70286,14 @@ static std::uint64_t desktopMouseSilenceRemainingMs() {
     return InputSilenceLimitMs-std::min(elapsed,InputSilenceLimitMs);
 }
 
-static std::uint64_t desktopMouseActiveRemainingMs() {
+static std::uint64_t desktopMouseActiveRemainingMs(ymcc::desktopMouse::RouteFact* expired=nullptr) {
     const auto game=g_gameValveObservation.load(std::memory_order_acquire);
     const auto now=GetTickCount64();
     const auto& c=g_desktopMouseContext;
-    if(!desktopMouseGameClear(game.get(),now,c.rulesEpoch,g_desktopMousePower.generation,c.desktopInventory))return 0;
+    if(!desktopMouseGameClear(game.get(),now,c.rulesEpoch,g_desktopMousePower.generation,c.desktopInventory)){
+        if(expired)*expired=ymcc::desktopMouse::RouteFact::FeedGameProof;
+        return 0;
+    }
     const auto proofRemaining=ymcc::mousePolicy::DesktopGameProofMaxAgeMs-(now-game->qualificationObservedAt);
     return std::min(proofRemaining,desktopMouseSilenceRemainingMs());
 }
@@ -70292,9 +70314,11 @@ static void desktopMousePump() {
     if(g_desktopMouseContext.desktopSafety!=g_desktopMouseSafety.load(std::memory_order_acquire)||
        g_desktopMouseContext.desktopInventory!=ymcc::gameInventory::invalidation.load(std::memory_order_acquire)||
        g_desktopMousePowerCancellation.cancelled()||g_mousePolicyMode.load(std::memory_order_acquire)==0){
+        desktopMouseRecordRouteFact(RouteFact::FeedSafety);
         desktopMouseDisarm();return;
     }
     if(g_desktopMouseDeckProof.state(GetTickCount64(),desktopMouseDeckPower(g_desktopMousePower))!=DeckState::Clear){
+        desktopMouseRecordRouteFact(RouteFact::FeedDeckProof);
         desktopMouseDisarm();
         // The proof can recover before the next observation. Mark the
         // retired feed even if the same desktop is still qualified then.
@@ -70305,11 +70329,14 @@ static void desktopMousePump() {
     const bool focusRetired=g_desktopMouseContext.desktopBoundary!=g_desktopMouseBoundary.load(std::memory_order_acquire);
     if(focusRetired||
        ((g_desktopMouseInputActive||g_desktopMouseMapper.hasHeldInputs())&&!desktopMouseForegroundCurrent(g_desktopMouseContext))){
+        desktopMouseRecordRouteFact(RouteFact::FeedFocus);
         if(!focusRetired)desktopMouseFocusBoundary();
         desktopMousePauseForFocus();
         return;
     }
-    if(g_desktopMouseReleaseOwed||(g_desktopMouseInputActive&&desktopMouseActiveRemainingMs()==0)){
+    auto expired=g_desktopMouseReleaseOwed?RouteFact::FeedRelease:RouteFact::FeedSilence;
+    if(g_desktopMouseReleaseOwed||(g_desktopMouseInputActive&&desktopMouseActiveRemainingMs(&expired)==0)){
+        desktopMouseRecordRouteFact(expired);
         desktopMouseBoundary();desktopMouseDisarm();g_mousePolicy.wake();
         return;
     }
@@ -70318,6 +70345,7 @@ static void desktopMousePump() {
         return g_desktopMouseInbox.take();
     }();
     if(batch.interrupted){
+        desktopMouseRecordRouteFact(RouteFact::FeedOverflow);
         desktopMouseBoundary();desktopMouseDisarm();g_mousePolicy.wake();
         return;
     }
@@ -70329,6 +70357,7 @@ static void desktopMousePump() {
         const auto now=GetTickCount64();
         const bool sourceCurrent=desktopMouseSourceCurrent(frame);
         if(!sourceCurrent||!frame.fresh(now)){
+            desktopMouseRecordRouteFact(sourceCurrent?RouteFact::StaleFrame:RouteFact::SourceChanged);
             // Never replay a late frame. A queue delay is not a disconnect:
             // carry only proven motion across the same desktop and source.
             const auto pointer=sourceCurrent?g_desktopMouseMapper.pointerContinuation():std::nullopt;
@@ -70345,6 +70374,7 @@ static void desktopMousePump() {
         }
         g_desktopMouseInputActive=frame.live&&(digital(frame.pad)||analog(frame.pad,p.deadzone));
         if(!g_desktopMouseMapper.frame(frame,p,c.pointerOnly,[&](const Event& e){return desktopMouseDispatch(e,frame);})){
+            desktopMouseRecordRouteFact(RouteFact::MapperReset);
             g_desktopMouseInputActive=false;
             g_desktopMouseReleaseOwed=!g_desktopMouseMapper.reset(desktopMouseSend);
             if(g_desktopMouseReleaseOwed)break;
@@ -84153,6 +84183,11 @@ static void reg_fs() {
             }();
         }catch(...){} // Optional source observations never decide the export result.
         availability["nativeIpcFailureEvidence"]=ymcc::logging::ipcFailureLogStats();
+        try {
+            const auto& writer=ymcc::sleepfactlog::writerIdentity();
+            availability["desktopMouseRouteEvidence"]=g_desktopMouseRouteFacts.exportSnapshot<json>(
+                writer.pid,ymcc::sleepfactlog::writerCreation100nsJson(),domainLogEnabled("virtual"),GetTickCount64());
+        }catch(...){} // Optional diagnostic evidence never decides export success.
         availability["hidHideFailureReceiptEvidence"]=[]()->json {
             const auto& writer=ymcc::sleepfactlog::writerIdentity();
             return {{"schemaVersion",1},{"writerPid",writer.pid},
