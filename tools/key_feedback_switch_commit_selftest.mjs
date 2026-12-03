@@ -16,6 +16,7 @@ const { chromium } = createRequire(path.join(runtime, '_feedback-switch.cjs'))('
 assert(process.argv[2], 'Supply a fresh evidence path');
 const staticWakeFeedbackOnly = process.argv.includes('--static-wake-feedback-only');
 const fanFeedbackOnly = process.argv.includes('--fan-feedback-only');
+const outputFeedbackOnly = process.argv.includes('--output-feedback-only');
 const out = path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 
@@ -281,7 +282,7 @@ f.leaveOutput=async()=>{outputMounted.value=false;await nextTick();};
 const outputRule=newControllerShortcutRule('fixture',query.has('chooser')?'window.summon':'keyboard.letter');
 if(!query.has('chooser')) outputRule.params={key:'KeyA'};
 const OutputPage=()=>outputMounted.value?h(OutputAction,{rule:outputRule,variant:query.has('steps')?'steps':'tiles',disabled:false,
-  onKey:(_id,code)=>f.selectedKeys.push(code),onSequence:value=>f.actions.push(JSON.parse(value))}):null;
+  onKey:(_id,code)=>f.selectedKeys.push(code),onSequence:value=>f.actions.push(JSON.parse(value)),onOpen:open=>{if(!open)f.claimOutputReturn?.();}}):null;
 const wallpaperPosition=ref({x:98,y:50});
 const Wallpaper=()=>h('div',{style:'width:200px'},[h(BackgroundPreview,{opacity:.6,blur:0,theme:'dark',position:wallpaperPosition.value,
   mediaUrl:'data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="50" height="50" fill="blue"/></svg>'),
@@ -375,6 +376,7 @@ try {
   async function check(name, pageName, run) {
     if (staticWakeFeedbackOnly && !pageName.startsWith('sleep-guard&staticWake=')) return;
     if (fanFeedbackOnly && !/^fan(?:&|$)/.test(pageName)) return;
+    if (outputFeedbackOnly && !/^output(?:&|$)/.test(pageName)) return;
     await page.goto(`http://127.0.0.1:${server.address().port}/?page=${pageName}`);
     await run();
     assert.deepEqual(errors, []);
@@ -423,6 +425,58 @@ try {
       assert.deepEqual(await page.evaluate(()=>window.fixture.selectedKeys),[]);
     });
   }
+  for (const height of [720,800]) {
+    await check('Output picker B returns to the correct focus once at 1280x'+height, 'output&chooser=1&steps=1', async () => {
+      await page.setViewportSize({width:1280,height});
+      await page.evaluate(()=>window.fixture.startGamepad());
+      const opener=outputSummary();
+      const picker=page.locator('.output-picker');
+      const system=picker.getByRole('button',{name:/^系统动作/});
+      const input=picker.getByRole('button',{name:/^输入功能/});
+      for (const stamp of [undefined,[6,2,9]]) {
+        await opener.focus(); await pad('confirm'); await expected('DefaultOk');
+        assert.equal(await active(system),true);
+        await pad('nav-down'); assert.equal(await active(picker.getByRole('button',{name:/^键盘按键/})),true); await expected('BasicNav');
+        await pad('nav-down'); assert.equal(await active(input),true); await expected('BasicNav');
+        await pad('confirm'); await expected('DefaultOk');
+        const firstAction=picker.locator('.output-choice').first();
+        assert.equal(await active(firstAction),true,'Entering the input action list lands focus without a second cue');
+        await pad('back',stamp);
+        await picker.locator('.output-types').waitFor();
+        assert.deepEqual((await sounds()).map(record=>record.cue),stamp?[]:['BasicNav'],'B from the action list owns one navigation cue');
+        assert.equal(await active(input),true,'B returns to the category that opened the list');
+        await pad('back',stamp); await picker.waitFor({state:'detached'});
+        await page.waitForFunction(()=>document.activeElement?.matches('.output-summary'));
+        assert.deepEqual((await sounds()).map(record=>record.cue),stamp?[]:['BasicNav'],'B from the type list owns one navigation cue');
+      }
+      await pad('back'); assert.deepEqual(await sounds(),[],'B on an already closed picker cannot replay a cue');
+      assert.deepEqual(await page.evaluate(()=>[window.fixture.selectedKeys,window.fixture.actions]),[[],[]]);
+    });
+  }
+  await check('Flat output picker B and pointer cancel have separate cue ownership', 'output&chooser=1', async () => {
+    await page.evaluate(()=>window.fixture.startGamepad());
+    const opener=outputSummary(), picker=page.locator('.output-picker');
+    for (const kind of ['back','silent-back','pointer-cancel']) {
+      await opener.focus(); await pad('confirm'); await expected('DefaultOk');
+      assert.equal(await picker.evaluate(el=>el.contains(document.activeElement)),true);
+      if(kind==='silent-back')await opener.evaluate(el=>el.setAttribute('data-gp-disable-nav-sounds',''));
+      if(kind==='pointer-cancel'){await clearCues();await picker.getByRole('button',{name:'取消',exact:true}).tap();}
+      else await pad('back');
+      await picker.waitFor({state:'detached'});
+      assert.equal(await active(opener),true);
+      assert.deepEqual((await sounds()).map(record=>record.cue),kind==='back'?['BasicNav']:[]);
+      if(kind==='silent-back')await opener.evaluate(el=>el.removeAttribute('data-gp-disable-nav-sounds'));
+    }
+    await opener.focus(); await pad('confirm'); await expected('DefaultOk');
+    await page.evaluate(()=>{
+      const replacement=document.createElement('button');
+      replacement.id='replacement-focus'; document.body.append(replacement);
+      window.fixture.claimOutputReturn=()=>replacement.focus();
+    });
+    await pad('back'); await picker.waitFor({state:'detached'});
+    assert.equal(await active(page.locator('#replacement-focus')),true,'A newer focus owner wins over delayed return');
+    assert.deepEqual(await sounds(),[]);
+  });
   await check('A four-key chord rejects a fifth without a cue and applies one confirmed step', 'output', async () => {
     await page.evaluate(()=>window.fixture.startGamepad());
     await page.locator('.sequence-add-key').focus(); await pad('confirm'); await expected('ShowModal');
