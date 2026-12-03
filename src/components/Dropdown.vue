@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ref, computed, nextTick, onBeforeUnmount, onMounted } from 'vue';
+import { ref, computed, nextTick, onBeforeUnmount, onMounted, useId } from 'vue';
 import { focusGamepadElement, getGamepadPopupPlacement } from '@/gamepad/focus';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, sameKeyFeedbackScope, sendKeyFeedback } from '@/bridge/keyFeedback';
 
 export interface DropdownOption {
@@ -47,6 +48,7 @@ const open = ref(false);
 const rootEl = ref<HTMLElement | null>(null);
 const triggerEl = ref<HTMLElement | null>(null);
 const menuEl = ref<HTMLElement | null>(null);
+const menuId = `ymcc-dropdown-${useId()}`;
 const highlight = ref(0);
 // 弹层用 fixed 定位到视口（teleport 到 body），避免被 overflow 滚动容器裁切
 const menuStyle = ref<Record<string, string>>({});
@@ -132,6 +134,13 @@ function getMenuWidth(triggerWidth: number, scale: number): number {
 type FeedbackPower = ReturnType<typeof captureKeyFeedbackActivationPower>;
 let feedbackOpenPower: FeedbackPower = null;
 let feedbackOpenGeneration = 0;
+function ownsMenu(menu: HTMLElement | null | undefined): menu is HTMLElement {
+  const trigger = triggerEl.value;
+  if (!open.value || props.disabled || !menu || menu !== menuEl.value || menu.inert || !trigger?.isConnected) return false;
+  const modal = topGamepadModal(trigger.getRootNode() as Document | ShadowRoot);
+  return (!modal || modal.contains(trigger)) && isControlAvailable(trigger) && isControlAvailable(menu);
+}
+
 function openMenu(fromGamepad = false, power: FeedbackPower = null) {
   if (props.disabled || open.value) return;
   computePosition();
@@ -144,7 +153,7 @@ function openMenu(fromGamepad = false, power: FeedbackPower = null) {
     const menu = menuEl.value;
     const el = menu?.querySelector<HTMLElement>('[data-hl="true"]:not(:disabled)');
     // 焦点落到高亮项：手柄 A 打开菜单后可直接 A 确认 / B 取消 / 上下移动（与鼠标菜单一致）
-    if (!open.value || !menu || generation !== feedbackOpenGeneration) return;
+    if (generation !== feedbackOpenGeneration || !ownsMenu(menu)) return;
     feedbackOpenPower = power;
     if (power) sendKeyFeedback('DefaultOk', triggerEl.value, power);
     // With no enabled option, keep the trigger as the A/B anchor.
@@ -165,6 +174,8 @@ function openMenu(fromGamepad = false, power: FeedbackPower = null) {
 function closeMenu() {
   ++feedbackOpenGeneration;
   feedbackOpenPower = null;
+  // Vue keeps the old list in the DOM during leave; retire it synchronously.
+  if (menuEl.value) menuEl.value.inert = true;
   open.value = false;
 }
 function closeMenuFromInput(power: FeedbackPower) {
@@ -237,11 +248,12 @@ function toggle(event?: MouseEvent) {
 
 defineExpose({ openMenu, closeMenu, toggle });
 
-function select(i: number, power: FeedbackPower) {
+function select(i: number, power: FeedbackPower, menu: HTMLElement | null | undefined) {
+  if (!ownsMenu(menu)) return;
   const o = props.options[i];
   if (!o || o.disabled) return;
   if (props.commit) {
-    const origin = open.value && menuEl.value && sameKeyFeedbackScope(power, feedbackOpenPower) ? power : null;
+    const origin = sameKeyFeedbackScope(power, feedbackOpenPower) ? power : null;
     closeMenu();
     restoreTriggerFocus();
     if (o.value === props.modelValue) return;
@@ -260,14 +272,14 @@ function select(i: number, power: FeedbackPower) {
     });
     return;
   }
-  emit('update:modelValue', o.value);
-  emit('change', o.value);
   closeMenuFromInput(power);
   restoreTriggerFocus();
+  emit('update:modelValue', o.value);
+  emit('change', o.value);
 }
 
 function move(dir: 1 | -1, gamepad = false) {
-  if (!open.value || !menuEl.value) return;
+  if (!open.value || props.disabled || !menuEl.value || menuEl.value.inert) return;
   const n = props.options.length;
   if (n === 0) return; // 选项为空：不导航，避免除零/越界（2026-08-05 修复）
   // 选项列表在打开期间可能被父组件改短：先钳到合法范围再取模，避免指向陈旧下标
@@ -306,6 +318,8 @@ function onTriggerKey(e: KeyboardEvent) {
 }
 
 function onMenuKey(e: KeyboardEvent) {
+  const menu = e.currentTarget as HTMLElement;
+  if (!ownsMenu(menu)) return;
   if (e.key === 'Escape') {
     e.preventDefault();
     closeMenuFromInput(captureKeyFeedbackActivationPower(e));
@@ -318,13 +332,13 @@ function onMenuKey(e: KeyboardEvent) {
     move(-1);
   } else if (e.key === 'Enter' || e.key === ' ') {
     e.preventDefault();
-    select(highlight.value, captureKeyFeedbackActivationPower(e));
+    select(highlight.value, captureKeyFeedbackActivationPower(e), menu);
   }
 }
 
 // ── 手柄 B 键：菜单打开时拦截返回，关闭菜单并把焦点交还触发器 ──
 function onGpBack(e: Event) {
-  if (open.value && !e.defaultPrevented) {
+  if (e.target === triggerEl.value && open.value && !props.disabled && !e.defaultPrevented) {
     e.preventDefault();
     closeMenuFromInput(captureKeyFeedbackGamepadPower());
     restoreTriggerFocus();
@@ -361,15 +375,14 @@ onMounted(() => {
   window.addEventListener('resize', closeMenu);
   window.addEventListener('orientationchange', closeMenu);
   window.addEventListener('ipc:window.resized', closeMenu);
-  window.addEventListener('ipc:gamepad-back', onGpBack);
 });
 onBeforeUnmount(() => {
+  closeMenu();
   document.removeEventListener('pointerdown', onDocPointer);
   window.removeEventListener('scroll', onScroll, true);
   window.removeEventListener('resize', closeMenu);
   window.removeEventListener('orientationchange', closeMenu);
   window.removeEventListener('ipc:window.resized', closeMenu);
-  window.removeEventListener('ipc:gamepad-back', onGpBack);
 });
 
 // ── 手柄 A：打开菜单（与鼠标点击一致），不再顺序轮转档位 ──
@@ -397,6 +410,7 @@ function onGpNav(e: Event) {
     @pointerdown.stop
     @gp:dropdown-open="onGpOpen"
     @gp:dropdown-nav="onGpNav"
+    @gp:dropdown-back="onGpBack"
   >
     <button
       ref="triggerEl"
@@ -407,6 +421,7 @@ function onGpNav(e: Event) {
       :disabled="disabled"
       :aria-expanded="open"
       aria-haspopup="listbox"
+      :aria-controls="open ? menuId : undefined"
       :data-gp-row="gpRow"
       :data-gp-col="gpCol"
       @click="toggle"
@@ -426,10 +441,12 @@ function onGpNav(e: Event) {
         <div
           v-if="open"
           ref="menuEl"
+          :id="menuId"
           :class="['dd-menu', popupClass]"
           :style="menuStyle"
           :data-key-feedback-silent="navigationFeedbackOnly ? 'navigation-only' : undefined"
           role="listbox"
+          data-gp-dropdown-menu
           tabindex="-1"
           @keydown="onMenuKey"
         >
@@ -445,7 +462,7 @@ function onGpNav(e: Event) {
             :disabled="o.disabled"
             :aria-disabled="o.disabled || undefined"
             @mouseenter="!o.disabled && (highlight = i)"
-            @click="select(i, captureKeyFeedbackActivationPower($event))"
+            @click="select(i, captureKeyFeedbackActivationPower($event), ($event.currentTarget as HTMLElement).parentElement)"
           >
             <span class="dd-opt-label">
               {{ o.label }}

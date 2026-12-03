@@ -35,6 +35,7 @@ import { residentNavigationRoutes } from '@/bridge/residentNavigation';
 import { spatialNavigationTarget, createSpatialMeasurements, type SpatialMeasurements } from '@/gamepad/spatial';
 import { InputOwnerRuntime, type RuntimeStopReason } from '@/bridge/inputOwnerRuntime';
 import { withGamepadActivation } from '@/gamepad/activationEvidence';
+import { GAMEPAD_DROPDOWN_MENU, isGamepadFocusCandidate, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
 
 export interface GamepadEngineOptions {
   router: Router;
@@ -667,23 +668,6 @@ function focusFirst(): boolean {
   }
 }
 
-// A custom dropdown menu is teleported to <body>, but its trigger remains in
-// the owning page/modal. When a modal is open, never let a stale dropdown from
-// the page underneath receive navigation events; this is especially important
-// for the controller shortcut editor, whose action picker must own A/Up/Down.
-function openDropdownTrigger(): HTMLElement | null {
-  const selector = '[aria-expanded="true"][aria-haspopup="listbox"]';
-  const modals = Array.from(document.querySelectorAll<HTMLElement>('[data-gp-modal]'))
-    .filter((el) => {
-      const style = getComputedStyle(el);
-      const r = el.getBoundingClientRect();
-      return style.display !== 'none' && style.visibility !== 'hidden' && r.width > 0 && r.height > 0;
-    });
-  const modal = modals[modals.length - 1] ?? null;
-  if (modal) return modal.querySelector<HTMLElement>(selector);
-  return document.querySelector<HTMLElement>(selector);
-}
-
 function cancelSummonFocus(): void {
   summonFocusGeneration += 1;
   for (const timer of summonFocusTimers) window.clearTimeout(timer);
@@ -715,46 +699,15 @@ function scheduleSummonFocus(): void {
 // When checking if focus needs repair, a valid current element is sufficient.
 // Navigation omits the second argument and still receives the complete list.
 function focusables(measurements?: SpatialMeasurements, retainFocus?: HTMLElement | null): HTMLElement[] {
-  // Transitions can leave the old panel in the DOM briefly. Use the last
-  // visible modal so a newly opened Teleport overlay owns navigation.
-  const modals = Array.from(document.querySelectorAll<HTMLElement>('[data-gp-modal]'))
-    .filter((el) => {
-      const style = (measurements ? measurements.style(el) : getComputedStyle(el));
-      const r = (measurements ? measurements.rect(el) : el.getBoundingClientRect());
-      return style.display !== 'none' && style.visibility !== 'hidden' && r.width > 0 && r.height > 0;
-    });
-  const modal = modals[modals.length - 1] ?? null;
-  // Dropdown options are teleported to body. Keep them in the same focus
-  // scope as the open top-menu modal so A can activate the option after D-pad
-  // navigation instead of treating the option as an out-of-scope element.
+  const modal = topGamepadModal(document, measurements);
+  const popup = openGamepadDropdown(modal, measurements)?.menu ?? null;
   const roots: ParentNode[] = [modal || document];
-  const openDropdowns = Array.from(document.querySelectorAll<HTMLElement>('[role="listbox"]'))
-    .filter((el) => {
-      const style = (measurements ? measurements.style(el) : getComputedStyle(el));
-      const r = (measurements ? measurements.rect(el) : el.getBoundingClientRect());
-      return style.display !== 'none' && style.visibility !== 'hidden' && r.width > 0 && r.height > 0;
-    });
-  roots.push(...openDropdowns);
-  const admitted =
-    (el: HTMLElement) => {
-      if (el.matches(':disabled') || el.closest('[data-gp-ignore], [aria-disabled="true"]')) return false;
-      if (el.getAttribute('aria-hidden') === 'true') return false;
-      if (el.closest('[aria-hidden="true"]')) return false;
-      if (el.closest('[hidden], [inert]')) return false;
-      const closedDetails = el.closest('details:not([open])');
-      if (closedDetails && !(el.tagName === 'SUMMARY' && el.parentElement === closedDetails)) return false;
-      if (el.getAttribute('aria-disabled') === 'true') return false;
-      // Vue Transition 会在离场动画期间保留二级菜单 DOM。父气泡状态
-      // 已经折叠时，即使旧按钮仍有尺寸，也绝不能进入手柄候选列表。
-      const submenuBody = el.closest<HTMLElement>('[data-gp-game-rules-body], [data-gp-custom-body], [data-gp-timeout-body]');
-      const submenuPanel = submenuBody?.closest<HTMLElement>('[data-gp-expanded]');
-      if (submenuBody && submenuPanel?.dataset.gpExpanded !== 'true') return false;
-      const style = (measurements ? measurements.style(el) : getComputedStyle(el));
-      if (style.display === 'none' || style.visibility === 'hidden') return false;
-      const r = (measurements ? measurements.rect(el) : el.getBoundingClientRect());
-      // 必须可见且有实际尺寸
-      return r.width > 0 && r.height > 0;
-    };
+  if (popup && !roots[0].contains(popup)) roots.push(popup);
+  const admitted = (el: HTMLElement) => {
+    // The document can also contain retired or unrelated Teleports.
+    const menu = el.closest(GAMEPAD_DROPDOWN_MENU);
+    return (!menu || menu === popup) && isGamepadFocusCandidate(el, measurements);
+  };
   if (retainFocus && retainFocus.matches(FOCUSABLE) &&
     roots.some((root) => root !== retainFocus && root.contains(retainFocus)) && admitted(retainFocus)) {
     return [retainFocus];
@@ -1311,14 +1264,17 @@ function isRangeInput(el: HTMLElement | null): el is HTMLInputElement {
 
 // ── 激活当前焦点 ──
 function activate(opts: GamepadEngineOptions, acceptPhysicalConfirm?: () => void) {
-  if (offerPageCommand('confirm')) return;
+  // A focused dropdown option either owns this press or is stale. Neither
+  // case should redirect the same press to a parent page command.
+  if (!document.activeElement?.closest(GAMEPAD_DROPDOWN_MENU) && offerPageCommand('confirm')) return;
   const el = document.activeElement as HTMLElement | null;
   if (!el) return;
   // Vue 的离场动画会短暂保留已经折叠的二级菜单 DOM。即使组件已经
   // 把焦点恢复到入口，WebView2 仍可能在同一帧报告旧 activeElement。
   // A 只能激活“当前焦点列表”中的节点，禁止程序化 click 穿透到已折叠
   // 的黑白名单按钮或专属配置 AC/DC 下拉。
-  if (!focusables().includes(el)) {
+  const candidates = focusables(undefined, el);
+  if (!candidates.includes(el)) {
     const gameMenu = document.querySelector<HTMLElement>('[data-gp-game-quick-menu]');
     const recovery = el.closest('[data-gp-timeout-body]')
       ? document.querySelector<HTMLElement>('[data-gp-timeout-entry]')
@@ -1327,7 +1283,7 @@ function activate(opts: GamepadEngineOptions, acceptPhysicalConfirm?: () => void
       : el.closest('[data-gp-game-rules-body]')
         ? gameMenu?.querySelector<HTMLElement>('[data-gp-game-rules-entry]')
         : null;
-    if (!recovery || !focusGamepadElement(recovery)) recoverGamepadFocus(focusables());
+    if (!recovery || !candidates.includes(recovery) || !focusGamepadElement(recovery)) recoverGamepadFocus(candidates);
     return;
   }
   // 滑块：A 进入/退出编辑模式
@@ -1512,6 +1468,8 @@ function handleGamepadBack(opts: GamepadEngineOptions): void {
     sliderEditMode = false;
     if (isRangeInput(document.activeElement as HTMLElement | null)) { log(opts, 'B · 退出滑块编辑'); return; }
   }
+  const trigger = openGamepadDropdown(topGamepadModal(document))?.trigger;
+  if (trigger && !trigger.dispatchEvent(new CustomEvent('gp:dropdown-back', { bubbles: true, cancelable: true }))) return;
   if (offerPageCommand('back')) return;
   const backEvent = new CustomEvent('ipc:gamepad-back', { cancelable: true });
   window.dispatchEvent(backEvent);
@@ -1597,7 +1555,7 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
     else if (dy !== 0) { cancelPerformanceSliderEdit(); sliderEditMode = false; }
     return;
   }
-  const ddTrigger = openDropdownTrigger();
+  const ddTrigger = openGamepadDropdown(topGamepadModal(document))?.trigger;
   if (ddTrigger) {
     if (dy !== 0) {
       ddTrigger.dispatchEvent(new CustomEvent('gp:dropdown-nav', { bubbles: true, detail: { dir: dy } }));
@@ -1784,7 +1742,7 @@ function tick(opts: GamepadEngineOptions) {
           // ── 下拉菜单打开（teleport 到 body）时：只上下在菜单项内移动高亮，
           //    焦点严格限制在菜单内，不穿透到下层页面（修复手柄上下选出菜单外内容）；
           //    左右方向键不做事（与鼠标菜单一致，不再循环档位）──
-          const ddTrigger = openDropdownTrigger();
+          const ddTrigger = openGamepadDropdown(topGamepadModal(document))?.trigger;
           if (ddTrigger) {
             if (dirY !== 0) {
               // 上下：驱动 Dropdown 自己的 highlight（视觉与焦点一致），不跳出菜单

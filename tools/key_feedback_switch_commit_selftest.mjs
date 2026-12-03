@@ -17,6 +17,7 @@ assert(process.argv[2], 'Supply a fresh evidence path');
 const staticWakeFeedbackOnly = process.argv.includes('--static-wake-feedback-only');
 const fanFeedbackOnly = process.argv.includes('--fan-feedback-only');
 const outputFeedbackOnly = process.argv.includes('--output-feedback-only');
+const dropdownOwnerCase = process.argv.find(arg => arg.startsWith('--dropdown-owner='))?.slice('--dropdown-owner='.length);
 const out = path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 
@@ -301,6 +302,15 @@ const Dropdowns=()=>h('div', ['missing','blocked','none'].map(kind=>h(Dropdown,{
   options:[{value:'blocked',label:'Unavailable',disabled:true},...(kind==='none'?[]:[{value:'one',label:'One'},{value:'two',label:'Two'}])],
   'onUpdate:modelValue':value=>f.actions.push(value),
 })));
+const dropdownCover=ref(false);
+f.coverDropdown=async()=>{dropdownCover.value=true;await nextTick();};
+const DropdownOwner=()=>h('div',[
+  h('section',{'data-gp-modal':'dropdown-owner',style:'width:360px;min-height:140px'},[h(Dropdown,{
+    ariaLabel:'Owned dropdown',modelValue:'one',options:[{value:'one',label:'One'},{value:'two',label:'Two'}],
+    'onUpdate:modelValue':value=>f.actions.push(value),
+  })]),
+  dropdownCover.value?h('section',{'data-gp-modal':'cover',style:'width:360px;min-height:140px'},[h('button',{id:'cover-button'},'Cover action')]):null,
+]);
 const MonitorPage=()=>h(Monitor,{previewOnly:true,overviewOnly:query.has('overview')});
 const sleepMounted=ref(true);
 f.leaveSleep=async()=>{sleepMounted.value=false;await nextTick();};
@@ -309,7 +319,7 @@ f.remountFeedback=async()=>{feedbackMounted.value=false;await nextTick();feedbac
 const FeedbackPage=()=>feedbackMounted.value?h(Feedback):null;
 const SleepPage=()=>h('div',{style:'width:480px'},[h('button',{id:'above-sleep'},'Previous'),sleepMounted.value?h(SleepRecovery):null]);
 const SleepGuardPage=()=>sleepMounted.value?h(SleepGuard):null;
-const Page={power:Power,rtss:Rtss,settings:Settings,feedback:FeedbackPage,fan:Fan,steam:Steam,gesture:Gesture,nav:Nav,keyboard:KeyboardPage,output:OutputPage,wallpaper:Wallpaper,name:LongName,form:Form,dropdown:Dropdowns,monitor:MonitorPage,sleep:SleepPage,'sleep-guard':SleepGuardPage}[query.get('page')];
+const Page={power:Power,rtss:Rtss,settings:Settings,feedback:FeedbackPage,fan:Fan,steam:Steam,gesture:Gesture,nav:Nav,keyboard:KeyboardPage,output:OutputPage,wallpaper:Wallpaper,name:LongName,form:Form,dropdown:Dropdowns,'dropdown-owner':DropdownOwner,monitor:MonitorPage,sleep:SleepPage,'sleep-guard':SleepGuardPage}[query.get('page')];
 f.fanPress=(el,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>withGamepadActivation(el,()=>el.click()));
 f.gamepadEvent=(el,kind,detail,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>el.dispatchEvent(new CustomEvent(kind,{detail,bubbles:true,cancelable:true})));
 let uiSeq=0;
@@ -378,6 +388,7 @@ try {
     if (staticWakeFeedbackOnly && !pageName.startsWith('sleep-guard&staticWake=')) return;
     if (fanFeedbackOnly && !/^fan(?:&|$)/.test(pageName)) return;
     if (outputFeedbackOnly && !/^output(?:&|$)/.test(pageName)) return;
+    if (dropdownOwnerCase && pageName !== 'dropdown-owner&case='+dropdownOwnerCase) return;
     await page.goto(`http://127.0.0.1:${server.address().port}/?page=${pageName}`);
     await run();
     assert.deepEqual(errors, []);
@@ -1559,6 +1570,79 @@ try {
       assert.equal(await trigger.getAttribute('aria-expanded'),'false');
       assert.equal(await trigger.evaluate(el=>document.activeElement===el),true);
     });
+  }
+  for (const height of [720,800]) {
+    for (const mode of ['back','covered','retired']) {
+      await check(`Dropdown owns ${mode} at 1280x${height}`, 'dropdown-owner&case='+mode, async () => {
+        await page.setViewportSize({width:1280,height});
+        const trigger=page.getByRole('button',{name:'Owned dropdown',exact:true});
+        const list=page.locator('.dd-menu');
+        const two=list.locator('.dd-option').filter({hasText:'Two'});
+        await page.addStyleTag({content:'.dd-pop-leave-active {transition-duration: 4s !important}'});
+        await page.evaluate(()=>window.fixture.startGamepad());
+        await trigger.focus(); await pad('confirm'); await expected('DefaultOk');
+        assert.equal(await trigger.getAttribute('aria-controls'),await list.getAttribute('id'));
+        await pad('nav-down'); await expected('BasicNav'); assert.equal(await active(two),true);
+        await pad('nav-right'); assert.deepEqual(await sounds(),[]); assert.equal(await active(two),true);
+        await pad('nav-up'); await expected('BasicNav');
+        await pad('nav-down'); await expected('BasicNav'); assert.equal(await active(two),true);
+        await page.evaluate(()=>{
+          window.fixture.parentConfirm=0;
+          window.addEventListener('gp:page-command',event=>{
+            if(event.detail.action==='confirm') {event.preventDefault();window.fixture.parentConfirm++;}
+          });
+        });
+        if (mode==='back') {
+          await page.evaluate(()=>{
+            window.fixture.parentBack=0;
+            window.addEventListener('gp:page-command',event=>{
+              if(event.detail.action==='back') {event.preventDefault();window.fixture.parentBack++;}
+            });
+          });
+          await pad('back');
+          assert.equal(await page.evaluate(()=>window.fixture.parentBack),0,'B belongs to the open dropdown before the page command');
+          await expected('DefaultOk'); assert.equal(await active(trigger),true);
+          await pad('back'); assert.deepEqual(await sounds(),[]);
+          assert.equal(await page.evaluate(()=>window.fixture.parentBack),1);
+          assert.deepEqual(await page.evaluate(()=>window.fixture.actions),[]);
+        } else if (mode==='covered') {
+          await page.evaluate(()=>window.fixture.coverDropdown());
+          assert.equal(await active(two),true,'Focus was still on the covered list');
+          await clearCues(); await two.evaluate(el=>el.click());
+          assert.deepEqual(await page.evaluate(()=>window.fixture.actions),[],'A direct stale click cannot write behind the modal');
+          assert.deepEqual(await sounds(),[]);
+          await pad('confirm');
+          assert.deepEqual(await page.evaluate(()=>window.fixture.actions),[],'A cannot write a value from a covered list');
+          assert.deepEqual(await sounds(),[]);
+          assert.equal(await active(page.locator('#cover-button')),true);
+          await pad('back'); assert.deepEqual(await sounds(),[],'B cannot play the covered dropdown cue');
+          assert.equal(await trigger.getAttribute('aria-expanded'),'true','B is not consumed by the covered list');
+          assert.equal(await page.evaluate(()=>window.fixture.parentConfirm),0,'Stale A cannot execute a different action');
+          await pad('confirm'); assert.equal(await page.evaluate(()=>window.fixture.parentConfirm),1,'The new modal still receives its own command');
+        } else {
+          await two.evaluate(el=>{window.fixture.outgoingOption=el;});
+          await pad('confirm'); await expected('DefaultOk');
+          assert.deepEqual(await page.evaluate(()=>window.fixture.actions),['two']);
+          assert.equal(await page.evaluate(()=>window.fixture.parentConfirm),0,'A on a live option belongs to its dropdown');
+          assert.equal(await trigger.getAttribute('aria-expanded'),'false');
+          assert.equal(await list.count(),1,'Vue leaves the outgoing option in the DOM during the transition');
+          await clearCues();
+          await two.evaluate(el=>el.click());
+          assert.deepEqual(await page.evaluate(()=>window.fixture.actions),['two'],'The outgoing option cannot write again');
+          assert.deepEqual(await sounds(),[]);
+          await two.evaluate(el=>el.focus());
+          assert.equal(await active(two),false,'The outgoing option cannot take focus');
+          await pad('back'); assert.deepEqual(await sounds(),[]);
+          await trigger.click(); await expected('DefaultOk');
+          await clearCues(); await page.evaluate(()=>window.fixture.outgoingOption.click());
+          assert.deepEqual(await page.evaluate(()=>window.fixture.actions),['two'],'A newly open list does not revive an old option');
+          assert.deepEqual(await sounds(),[]);
+          await pad('nav-down'); await expected('BasicNav'); assert.equal(await active(two),true);
+          await pad('confirm'); await expected('DefaultOk');
+          assert.deepEqual(await page.evaluate(()=>window.fixture.actions),['two','two']);
+        }
+      });
+    }
   }
   for (const boundary of ['mute-cycle','was-muted','ordinary-epoch']) {
     await check('A queued input cannot acquire feedback from a later presentation: '+boundary, 'nav', async () => {
