@@ -1021,6 +1021,11 @@ static bool g_returnDesktop = true;   // 选择(Back) + A 组合按下瞬间 →
 static bool g_mouseToggle = true;     // 选择(Back) + Y 长按 0.5s → 模拟鼠标开/关
 static std::atomic<int> g_mousePolicyMode{0}; // off=0, auto=1, on=2; missing preference remains off.
 static std::string g_mouseBackend = "joyxoff";
+static std::atomic<bool> g_desktopMouseBackendSelected{false};
+static void selectMouseBackendLocked(const std::string& backend) {
+    g_mouseBackend=backend;
+    g_desktopMouseBackendSelected.store(backend=="ymcc",std::memory_order_release);
+}
 static std::atomic<bool> g_legacyGamebarMouseRetirement{false};
 static std::atomic<bool> g_desktopMouseFeeding{false};
 static std::atomic<std::uint64_t> g_desktopMouseFeedSession{0};
@@ -10121,11 +10126,11 @@ static void summonLoad() {
             g_mousePolicyMode.store(mousePolicy == "auto" ? 1 : mousePolicy == "on" ? 2 : 0);
             const std::string backend = j.value("mouseBackend", std::string("joyxoff"));
             if (backend == "joyxoff" || backend == "ymcc" || backend == "gamebar") {
-                g_mouseBackend = backend == "gamebar" ? "ymcc" : backend;
+                selectMouseBackendLocked(backend == "gamebar" ? "ymcc" : backend);
                 if (backend == "gamebar") g_legacyGamebarMouseRetirement.store(true);
             }
             else {
-                g_mouseBackend = "joyxoff";
+                selectMouseBackendLocked("joyxoff");
                 // Retired Steam desktop imports never auto-enable a second mapper.
                 if (backend == "steam") g_mousePolicyMode.store(0);
                 needsSave = true;
@@ -43000,7 +43005,8 @@ static json steamAppearanceSharedSteamRead(const json& request,const std::functi
 
 static void steamStartupLaunchWindowFact(ymcc::steamsession::WindowProcessCache&,DWORD,DWORD,const std::wstring&,std::shared_ptr<const ymcc::steamsession::IdentitySnapshot>);
 static bool desktopMouseWantsStartupWindowFact() noexcept {
-    return g_desktopMouseFeeding.load(std::memory_order_acquire)&&g_mousePolicyMode.load(std::memory_order_acquire)!=0&&
+    // Pausing the feed does not retire its cached no-game proof.
+    return g_desktopMouseBackendSelected.load(std::memory_order_acquire)&&g_mousePolicyMode.load(std::memory_order_acquire)!=0&&
         g_powerLifecycle.load(std::memory_order_acquire)==PowerLifecycle::Ready;
 }
 static bool steamSettingsObserverEarlyStart() {
@@ -69690,8 +69696,7 @@ static INT_PTR desktopMouseWithExecutableLaunch(const std::wstring& path,const s
 }
 
 static void desktopMouseGameStartupHint(std::uint64_t rules,bool recognized) {
-    if(!recognized||!g_desktopMouseFeeding.load(std::memory_order_acquire)||
-       g_mousePolicyMode.load(std::memory_order_acquire)==0)return;
+    if(!recognized||!desktopMouseWantsStartupWindowFact())return;
     const auto snapshot=g_gameValveObservation.load(std::memory_order_acquire);
     auto inventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
     if(!desktopMouseGameClear(snapshot.get(),GetTickCount64(),rules,currentPowerGeneration(),inventory)||
@@ -70298,7 +70303,7 @@ static json mouseModeSetBackend(const std::string& requestedBackend,const std::f
             g_desktopMouseOwnsJoyHandoff=g_mouseBackend=="joyxoff";
             desktopMouseBoundary();
         }
-        g_mouseBackend = backend;
+        selectMouseBackendLocked(backend);
     }
     if(!bootContext)summonSave();
     return mouseModeStateLocked();
@@ -101963,7 +101968,7 @@ static void reg_extras() {
             const std::string backend = a.value("mouseBackend", g_mouseBackend);
             if ((backend == "joyxoff" || backend == "ymcc") && !g_legacyGamebarMouseRetirement.load()) {
                 if(g_mouseBackend!=backend)desktopMouseBoundary();
-                g_mouseBackend=backend;
+                selectMouseBackendLocked(backend);
             }
         }
         summonSave();
