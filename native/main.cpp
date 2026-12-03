@@ -70183,6 +70183,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     std::optional<HWND> startWindow;
     const auto atStart=[&]{if(!startWindow)startWindow=WindowFromPoint(start);return *startWindow;};
     DesktopCursorObservation* cursorObservation=nullptr;
+    bool shellDesktopWake=false;
     bool returnToFolder=false;
     if(pointer){
         if(!GetCursorPos(&start))return deny(RouteFact::CursorPositionChanged);
@@ -70233,11 +70234,19 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         if(move){
             // Sample only movement that could need a wake. Start menus and
             // drags use checked positioning regardless of cursor visibility.
-            const bool mayWake=activeMatches&&ownedHit&&!c.pointerOnly&&!gui.hwndCapture&&
+            bool mayWake=activeMatches&&ownedHit&&!c.pointerOnly&&!gui.hwndCapture&&
                 !menuMode&&!(gui.flags&GUI_INMOVESIZE)&&!g_desktopMouseMapper.pointerButtonHeld()&&
-                (!c.explorer||(pointerRoot==foreground&&
-                  (c.foregroundClass=="CabinetWClass"||c.foregroundClass=="ExploreWClass")))&&
                 cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
+            if(mayWake&&c.explorer){
+                mayWake=pointerRoot==foreground;
+                if(mayWake&&c.foregroundClass!="CabinetWClass"&&c.foregroundClass!="ExploreWClass"){
+                    // A shell class or the Explorer PID alone does not prove
+                    // that a third-party surface is the desktop window.
+                    shellDesktopWake=(c.foregroundClass=="Progman"||c.foregroundClass=="WorkerW")&&
+                        GetShellWindow()==foreground;
+                    mayWake=shellDesktopWake;
+                }
+            }
             cursorObservation=desktopMouseCursorVisibility(mayWake);
         }
         POINT last{};
@@ -70254,17 +70263,24 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
            GetWindowThreadProcessId(current.hwndMenuOwner,nullptr)!=menuThread||
            GetAncestor(current.hwndMenuOwner,GA_ROOT)!=foreground))return deny(RouteFact::GuiChangedAtHit);
     }
+    static ULONGLONG nextWakeAt=0; // active motion only
+    bool dueWake=cursorObservation&&cursorObservation->wakeRemaining&&!cursorObservation->confirmAt&&
+        (cursorObservation->state==DesktopCursor::Hidden||cursorObservation->state==DesktopCursor::Suppressed)&&
+        GetTickCount64()>=nextWakeAt&&cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
+    if(dueWake&&c.explorer){
+        // An Explorer wake must start and end in the same authorized root.
+        HWND root=nullptr;
+        if(WindowFromPoint(target)!=pointerWindow||!desktopMouseWindowPermitted(pointerWindow,c.pid,&root)||
+           root!=foreground||(shellDesktopWake&&GetShellWindow()!=foreground))return deny(RouteFact::WakeRouteChanged);
+        dueWake=desktopMouseWindowPermitted(atStart(),c.pid,&root)&&root==foreground;
+        POINT last{};
+        if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return deny(RouteFact::CursorPositionChanged);
+    }
     if(!desktopMouseCurrent())return deny(RouteFact::ContextRevoked);
     if(!frame.fresh(GetTickCount64()))return deny(RouteFact::StaleFrame);
     if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
     if(move){
-        static ULONGLONG nextWakeAt=0; // active motion only
-        const bool needsWake=cursorObservation&&cursorObservation->wakeRemaining&&!cursorObservation->confirmAt&&
-            (cursorObservation->state==DesktopCursor::Hidden||cursorObservation->state==DesktopCursor::Suppressed);
-        // A wake in Explorer also needs the starting point in the same folder.
-        if(needsWake&&
-           GetTickCount64()>=nextWakeAt&&(!c.explorer||GetAncestor(atStart(),GA_ROOT)==foreground)&&
-           cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire)){
+        if(dueWake){
             // Hit testing can overlap a popup opening without a foreground
             // event. Recheck only a due wake; the next frame routes any menu.
             GUITHREADINFO current{};current.cbSize=sizeof(current);

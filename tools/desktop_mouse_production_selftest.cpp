@@ -166,7 +166,7 @@ static bool cursorInfoReady=true,cursorEventAtHit=false;
 static POINT cursor{-100,30},hitPoint{};
 static RECT modeledClip{-500,0,101,101};
 static bool guiReady=true,activeMissing=false,hasMonitor=true,advancingCursor=false,revokeAtHit=false,remapAtHit=false;
-static std::function<void()> onceAtHit,onceAtWake;
+static std::function<void()> onceAtHit,onceAtWake,onceAtCursorInfo;
 static unsigned moves=0,cursorReads=0,guiReads=0;
 static constexpr DWORD unsafePid=42,shellPid=43;
 static HWND shellWindow=hwnd(50),shellChildRoot=hwnd(51);
@@ -180,7 +180,7 @@ static HWND modelRoot(HWND window,UINT){return window==hwnd(30)?hitRoot:window==
 static HWND modelShellWindow(){return shellWindow;}
 static int modelClass(HWND window,wchar_t* out,int capacity){
     const std::wstring_view name=window==hwnd(60)||window==hwnd(61)||window==hwnd(63)||window==hwnd(64)?L"#32768":window==hwnd(51)||window==hwnd(56)?L"Shell_TrayWnd":
-        window==hwnd(52)?L"Shell_SecondaryTrayWnd":window==hwnd(53)?L"WorkerW":L"CabinetWClass";
+        window==hwnd(52)?L"Shell_SecondaryTrayWnd":window==hwnd(53)?L"WorkerW":window==hwnd(50)?L"Progman":L"CabinetWClass";
     if(static_cast<int>(name.size())>=capacity)return 0;
     name.copy(out,name.size());out[name.size()]=0;return static_cast<int>(name.size());
 }
@@ -191,7 +191,10 @@ static BOOL modelGui(DWORD,GUITHREADINFO* info){
     return guiReady&&info->cbSize==sizeof(*info);
 }
 static BOOL modelCursor(POINT* out){*out=cursor;if(advancingCursor&&++cursorReads>1)++out->x;return TRUE;}
-static BOOL modelCursorInfo(CURSORINFO* out){++cursorInfoReads;out->flags=cursorFlags;return cursorInfoReady&&out->cbSize==sizeof(*out);}
+static BOOL modelCursorInfo(CURSORINFO* out){
+    ++cursorInfoReads;if(auto callback=std::exchange(onceAtCursorInfo,{}))callback();
+    out->flags=cursorFlags;return cursorInfoReady&&out->cbSize==sizeof(*out);
+}
 static BOOL modelClip(RECT* out){*out=modeledClip;return TRUE;}
 static HMONITOR modelMonitor(POINT,DWORD){return hasMonitor?reinterpret_cast<HMONITOR>(1):nullptr;}
 static HWND modelHit(POINT point){
@@ -750,6 +753,44 @@ int main(){
         cursorWakeSucceeds=true;
         cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
         verify(step()&&cursorWakeAttempts==before+2,"visible gesture never emits the extra input packet");
+        modeledTick=xboxFrame.tick;
+    }
+    {
+        auto shellFrame=xboxFrame;
+        shellFrame.tick=modeledTick=1600;
+        const auto step=[&]{return desktopMouseDispatch(move,shellFrame);};
+        const auto originalContext=g_desktopMouseContext;
+        const auto originalPid=observedPid;
+        auto& context=g_desktopMouseContext;
+        observedWindow=context.window=50;observedPid=context.pid=shellPid;
+        context.explorer=true;context.foregroundClass="Progman";
+        hit=hwnd(50);cursor={-400,30};cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+        const auto beforeWake=cursorWakeAttempts,beforeRead=cursorInfoReads;
+        const auto positionOnly=[&](const char* detail){
+            const auto beforeMove=moves;
+            verify(step()&&moves==beforeMove+1&&cursorWakeAttempts==beforeWake,detail);
+        };
+        guiFlags=GUI_POPUPMENUMODE;positionOnly("a menu on the exact shell desktop still never wakes the cursor");
+        guiFlags=0;capture=hwnd(50);positionOnly("desktop capture keeps its position-only path");
+        capture=nullptr;hit=hwnd(51);positionOnly("a different taskbar root cannot inherit the desktop wake grant");
+        context.pointerOnly=true;hit=hwnd(50);positionOnly("a pointer-only surface never inherits the shell desktop wake grant");
+        context.pointerOnly=false;
+        observedWindow=context.window=53;context.foregroundClass="WorkerW";hit=hwnd(53);
+        positionOnly("a different same-process WorkerW is not the exact system shell window");
+        verify(cursorInfoReads==beforeRead,"excluded routes never read the cursor for wake");
+        observedWindow=context.window=50;context.foregroundClass="Progman";hit=hwnd(50);
+        hitAtStart=hwnd(51);positionOnly("leaving the taskbar for the shell desktop does not wake the cursor");
+        hitAtStart.reset();
+        verify(step()&&cursorWakeAttempts==beforeWake+1,"the exact shell desktop can wake a touch-suppressed cursor");
+        shellFrame.tick=modeledTick+=126;
+        onceAtCursorInfo=[] {hit=hwnd(54);};++g_desktopMouseCursorEpoch;
+        const auto beforeRaceMove=moves;
+        verify(!step()&&cursorWakeAttempts==beforeWake+1&&moves==beforeRaceMove,
+            "a replacement surface under the cursor during observation cancels the pending wake");
+        hit=hwnd(50);
+        verify(step()&&cursorWakeAttempts==beforeWake+2,"the next checked desktop frame can still recover the cursor");
+        g_desktopMouseContext=originalContext;observedPid=originalPid;observedWindow=originalContext.window;
+        hit=hwnd(30);cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
         modeledTick=xboxFrame.tick;
     }
     {
