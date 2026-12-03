@@ -6,6 +6,7 @@ import { focusGamepadElement } from '@/gamepad/focus';
 import { detectedGameName, type DetectedGame } from '@/bridge/gamedetect';
 import { gameRuleNameFromPath, getGameRules, setGameRuleList, type GameRuleList, type GameRulesSnapshot } from '@/bridge/gameRules';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
+import { captureKeyFeedbackGamepadPower, feedbackOnGamepadReturn } from '@/bridge/keyFeedback';
 
 const props = defineProps<{ game: DetectedGame | null; open: boolean }>();
 const emit = defineEmits<{
@@ -18,6 +19,7 @@ const emit = defineEmits<{
 type EditorKind = 'blacklist' | 'whitelist';
 
 const editorOpen = ref<EditorKind | null>(null);
+const panel = ref<HTMLElement | null>(null);
 const rules = ref<GameRulesSnapshot>({ blacklist: [], whitelist: [] });
 const draft = ref('');
 const busy = ref(false);
@@ -164,10 +166,24 @@ function focusOpenedBody(): void {
   });
 }
 
-function restoreRulesEntry(): void {
+function backOrigin() {
+  return { from: document.activeElement, power: captureKeyFeedbackGamepadPower() };
+}
+
+type BackOrigin = ReturnType<typeof backOrigin>;
+let rulesBack: BackOrigin | null = null;
+
+function focusBack(target: HTMLElement | null, origin: BackOrigin): void {
+  if (document.activeElement !== origin.from && document.activeElement !== document.body) return;
+  feedbackOnGamepadReturn(target, focusGamepadElement, origin.power);
+}
+
+function restoreRulesEntry(origin: BackOrigin | null): void {
   nextTick(() => {
-    const entry = document.querySelector<HTMLElement>('[data-gp-game-rules-entry]');
-    if (entry) focusGamepadElement(entry);
+    if (props.open) return;
+    const entry = panel.value?.querySelector<HTMLElement>('[data-gp-game-rules-entry]') ?? null;
+    if (origin) focusBack(entry, origin);
+    else focusGamepadElement(entry);
   });
 }
 
@@ -179,25 +195,30 @@ function disableLeavingBody(el: Element): void {
 
 function onBack(): void {
   if (!props.open) return;
+  const origin = backOrigin();
   if (editorOpen.value) {
     const closingKind = editorOpen.value;
+    const pid = props.game?.pid, processCreated = props.game?.processCreated;
     editorOpen.value = null;
     draft.value = '';
     error.value = '';
     message.value = '';
     nextTick(() => {
-      const editorButton = document.querySelector<HTMLElement>(
+      if (!props.open || editorOpen.value || pid !== props.game?.pid || processCreated !== props.game?.processCreated) return;
+      const editorButton = panel.value?.querySelector<HTMLElement>(
         `[data-gp-rule-focus="editor-${closingKind}"]`,
-      );
-      if (editorButton) focusGamepadElement(editorButton);
+      ) ?? null;
+      focusBack(editorButton, origin);
     });
     return;
   }
+  rulesBack = origin;
   emit('close');
 }
 
 watch(() => [props.open, props.game?.pid, props.game?.processCreated], (next, previous) => {
   if (props.open) {
+    rulesBack = null;
     editorOpen.value = null;
     draft.value = '';
     void loadRules();
@@ -205,7 +226,9 @@ watch(() => [props.open, props.game?.pid, props.game?.processCreated], (next, pr
     // body immediately so the next D-pad press cannot restart from page[0].
     focusOpenedBody();
   } else if (previous?.[0] === true) {
-    restoreRulesEntry();
+    const origin = rulesBack;
+    rulesBack = null;
+    restoreRulesEntry(origin);
   }
 });
 
@@ -220,6 +243,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div
+    ref="panel"
     class="game-rules-panel game-submenu-bubble"
     :class="{ expanded: open }"
     data-gp-game-rules

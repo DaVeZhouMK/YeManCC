@@ -29,6 +29,42 @@ const server=createServer((request,response)=>{
 await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
 const cases=[],failures=[];
 const routeFilter=process.env.YMCC_SECTION_FEEDBACK_ROUTE;
+const modeFilter=process.env.YMCC_SECTION_FEEDBACK_MODE;
+async function gameRulesBackFeedback(page,input,expected){
+  await page.evaluate(()=>{window.__fixture.gameRulesFeedback={lists:{blacklist:['blocked'],whitelist:['allowed']},writes:[]};});
+  const panel=page.locator('[data-gp-game-rules]');
+  const entry=panel.locator('[data-gp-game-rules-entry]');
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  await input('edit-game');
+  await panel.waitFor();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(entry),true);
+  await input('confirm');
+  await panel.locator('[data-gp-game-rules-body]').waitFor();
+  for(const [kind,stamp] of [['blacklist',undefined],['whitelist',[2,2,9]]]){
+    const editor=panel.locator(`[data-gp-rule-focus="editor-${kind}"]`);
+    const list=panel.locator(`[data-gp-rule-editor-kind="${kind}"]`);
+    const item=list.locator('[data-gp-rule-focus="rule-item"]');
+    if(kind==='blacklist')assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+    else assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+    assert.equal(await active(editor),true);
+    await input('confirm');
+    await item.waitFor();
+    assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+    assert.equal(await active(item),true);
+    assert.deepEqual(await input('back',stamp),stamp?[]:expected('BasicNav'));
+    await list.waitFor({state:'detached'});
+    assert.equal(await active(editor),true);
+    assert.equal(await panel.getAttribute('data-gp-expanded'),'true');
+  }
+  await input('confirm');
+  assert.deepEqual(await input('back'),[],'Closing a list while still on its entry does not move focus');
+  assert.deepEqual(await input('back'),expected('BasicNav'));
+  assert.equal(await active(entry),true);
+  assert.equal(await panel.getAttribute('data-gp-expanded'),'false');
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.gameRulesFeedback.writes),[]);
+}
 async function diagnosticControlsFeedback(page,input,expected){
   const diagnostics=page.locator('[data-settings-section="diagnostics"]');
   const appearance=page.locator('[data-settings-section="appearance"]');
@@ -1379,8 +1415,9 @@ async function steamWallpaperManualFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','simulation'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper']]){
+  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper']]){
     if(routeFilter&&route!==routeFilter)continue;
+    if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];
@@ -1428,7 +1465,8 @@ try{
           await page.locator('[data-gp-game-quick-menu]').waitFor();
         }
         const trigger=mode==='top'?page.getByRole('button',{name:'删除当前游戏专属配置'}):page.locator('[data-performance-remove]');
-        if(mode==='simulation')await performanceSimulationFeedback(page,input,expected);
+        if(mode==='rules')await gameRulesBackFeedback(page,input,expected);
+        else if(mode==='simulation')await performanceSimulationFeedback(page,input,expected);
         else await profileRemovalFeedback(page,input,expected,trigger);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);

@@ -599,6 +599,11 @@ export async function invoke(cmd:string,args:any={}){
   return value;
  }
  if(cmd==='game.detect'||cmd==='gameproc.detect'||cmd==='game.status'||cmd==='gameproc.status')return fixture()?.game||null;
+ if(fixture()?.gameRulesFeedback){
+  const rules=fixture().gameRulesFeedback;
+  if(cmd==='game.rules.get')return structuredClone(rules.lists);
+  if(cmd==='game.rules.set'){rules.writes.push(structuredClone(args));return {ok:false,error:'Unexpected rule write'};}
+ }
  if(cmd.includes('gamepad.state'))return getLastGamepadState();
  if(cmd==='shortcut.recording.set')return {active:args.active===true,reason:'simulator'};
  // Explicit read-only status port; ordinary scenes keep unknown capability facts.
