@@ -134,11 +134,13 @@ function getMenuWidth(triggerWidth: number, scale: number): number {
 type FeedbackPower = ReturnType<typeof captureKeyFeedbackActivationPower>;
 let feedbackOpenPower: FeedbackPower = null;
 let feedbackOpenGeneration = 0;
-function ownsMenu(menu: HTMLElement | null | undefined): menu is HTMLElement {
-  const trigger = triggerEl.value;
-  if (!open.value || props.disabled || !menu || menu !== menuEl.value || menu.inert || !trigger?.isConnected) return false;
+function ownsTrigger(trigger: HTMLElement | null): trigger is HTMLElement {
+  if (props.disabled || !trigger?.isConnected || !isControlAvailable(trigger)) return false;
   const modal = topGamepadModal(trigger.getRootNode() as Document | ShadowRoot);
-  return (!modal || modal.contains(trigger)) && isControlAvailable(trigger) && isControlAvailable(menu);
+  return !modal || modal.contains(trigger);
+}
+function ownsMenu(menu: HTMLElement | null | undefined): menu is HTMLElement {
+  return !!(open.value && menu && menu === menuEl.value && !menu.inert && ownsTrigger(triggerEl.value) && isControlAvailable(menu));
 }
 
 function openMenu(fromGamepad = false, power: FeedbackPower = null) {
@@ -264,8 +266,7 @@ function select(i: number, power: FeedbackPower, menu: HTMLElement | null | unde
       unacknowledged = false;
       void nextTick(() => {
         const target = triggerEl.value;
-        if (generation === feedbackOpenGeneration && props.modelValue === o.value && !props.disabled &&
-            target?.isConnected && target.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
+        if (generation === feedbackOpenGeneration && props.modelValue === o.value && ownsTrigger(target)) {
           sendKeyFeedback('DefaultOk', target, origin);
         }
       });

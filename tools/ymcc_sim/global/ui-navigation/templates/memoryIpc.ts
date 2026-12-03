@@ -338,6 +338,14 @@ export async function invoke(cmd:string,args:any={}){
   return {ok:mode!=='fail',exists:true,known:mode!=='unknown',running:settingsFeedback.running};
  }
  if(cmd==='background.get')return fixture().backgroundState||{enabled:false,url:''};
+ if(cmd==='dialog.openFile'&&fixture().monitorUnderlayPicker){
+  fixture().monitorUnderlayPicker.opens++;
+  return fixture().monitorUnderlayPicker.png?'C:/fixture/monitor.png':null;
+ }
+ if(cmd==='shell.run'&&fixture().monitorUnderlayPicker?.png&&args.program==='powershell.exe'&&args.args?.includes('-EncodedCommand')){
+  const png=fixture().monitorUnderlayPicker.png;
+  return {exitCode:0,stdout:`${atob(png).length}|1|${png}`,stderr:''};
+ }
  if(cmd==='dialog.openFile')return fixture().selectedBackground||null;
  if(cmd==='dialog.openFolder'&&fixture().musicFeedback)return 'C:/fixture/music';
  if(cmd==='music.setFolder'&&fixture().musicFeedback)return {enabled:true,folder:args.folder,baseUrl:'https://music-assets.invalid/',reloadRecommended:false,volume:0.8,mode:'sequential'};

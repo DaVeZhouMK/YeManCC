@@ -1294,6 +1294,7 @@ async function monitorSelectionFeedback(page,input,expected){
   const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
   const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
   const read=()=>page.evaluate(()=>({writes:window.__monitorWriteFixture.writes.slice(),applies:window.__monitorWriteFixture.applies.slice(),...window.__monitorPreview}));
+  const writesBefore=(await read()).writes.length;
   const hold=ports=>page.evaluate(ports=>{for(const port of ports)window.__monitorWriteFixture['next'+port]=()=>new Promise((resolve,reject)=>{window['__releaseMonitor'+port]=ok=>{delete window['__releaseMonitor'+port];if(ok)resolve();else reject(Error('fixture rejected '+port));};});},ports);
   const wait=port=>page.waitForFunction(port=>typeof window['__releaseMonitor'+port]==='function',port);
   const release=(port,ok)=>page.evaluate(([p,ok])=>window['__releaseMonitor'+p](ok),[port,ok]);
@@ -1310,7 +1311,7 @@ async function monitorSelectionFeedback(page,input,expected){
   await release('Save',true);await wait('Apply');await release('Apply',false);
   await page.locator('.monitor-overview-error').waitFor();assert.deepEqual(await sounds(),[]);
   assert.equal((await read()).preferences.rtssTemplate,'J','Keep saved intent even if application failed');
-  assert.deepEqual((await read()).writes,['rtss:W','rtss:J']);
+  assert.deepEqual((await read()).writes.slice(writesBefore),['rtss:W','rtss:J']);
   await clear();await simple.tap();await page.locator('.monitor-overview-error').waitFor({state:'hidden'});
   assert.deepEqual(await sounds(),expected('DefaultOk'),'Retry applies the same saved intent without a second write');
   await page.evaluate(()=>{window.__monitorWriteFixture.mismatch=true;});
@@ -1327,7 +1328,82 @@ async function monitorSelectionFeedback(page,input,expected){
   await page.evaluate(()=>{window.dispatchEvent(new Event('ipc:window.shown'));window.dispatchEvent(new Event('ipc:window.focus'));});
   await manual.tap();await page.locator('[data-monitor-edit]').waitFor();
 }
+async function monitorDropdownFeedback(page,input,expected){
+  const trigger=page.locator('.monitor-overview-visibility .dd-trigger');
+  const list=page.locator('[role=listbox]:not([inert])');
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const writes=()=>page.evaluate(()=>window.__monitorWriteFixture.writes.length);
+  const saved=()=>page.evaluate(()=>window.__monitorPreview.preferences.ymcc.visibility);
+  const hold=()=>page.evaluate(()=>{window.__monitorWriteFixture.nextSave=()=>new Promise((resolve,reject)=>{
+    window.__releaseChoice=ok=>{delete window.__releaseChoice;if(ok)resolve();else reject(Error('fixture rejected choice'));};
+  });});
+  const held=()=>page.waitForFunction(()=>typeof window.__releaseChoice==='function');
+  const release=ok=>page.evaluate(ok=>window.__releaseChoice(ok),ok);
+  const ready=()=>page.waitForFunction(()=>document.querySelector('.monitor-overview-visibility .dd-trigger:enabled'));
+  await ready();
+  await page.locator('.monitor-overview-controls [role="switch"]').nth(0).focus();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await trigger.evaluate(el=>document.activeElement===el),true);
+  const before=await trigger.innerText(), initial=await saved(), count=await writes();
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await list.waitFor();
+  assert.deepEqual(await input('confirm'),[],'Confirming the current value is silent');
+  assert.equal(await writes(),count);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.deepEqual(await input('back'),expected('DefaultOk'));
+  assert.equal(await trigger.evaluate(el=>document.activeElement===el),true);
+  assert.equal(await writes(),count);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  await hold();
+  const during=await input('confirm');
+  await held();
+  assert.deepEqual(during,[],'A on a changed option must wait for the matching write receipt');
+  assert.equal(await trigger.innerText(),before);
+  assert.equal(await saved(),initial);
+  await release(true);await ready();
+  assert.notEqual(await saved(),initial);
+  assert.notEqual(await trigger.innerText(),before);
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.equal(await writes(),count+1);
+  const accepted=await trigger.innerText(), acceptedValue=await saved();
+  for(const mismatch of [false,true]){
+    await hold();
+    await trigger.tap();await list.waitFor();await clear();
+    await list.getByRole('option').filter({hasText:before}).tap();
+    await held();assert.deepEqual(await sounds(),[]);
+    if(mismatch)await page.evaluate(()=>{window.__monitorWriteFixture.mismatch=true;});
+    await release(mismatch);await ready();
+    await page.locator('.monitor-overview-error').waitFor();
+    assert.equal(await trigger.innerText(),accepted);
+    assert.equal(await saved(),acceptedValue);
+    assert.deepEqual(await sounds(),[]);
+  }
+  await clear();await page.getByRole('switch',{name:'弹出提示'}).tap();
+  await page.locator('.monitor-overview-error').waitFor({state:'hidden'});
+  await page.waitForFunction(count=>window.__monitorWriteFixture.writes.length===count+4,count);
+  assert.equal(await saved(),acceptedValue,'A different edit cannot carry a previously rejected value');
+
+  await trigger.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  const crosshair=page.locator('.monitor-overview-crosshair .dd-trigger');
+  assert.equal(await crosshair.evaluate(el=>el===document.activeElement),true);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  await hold();assert.deepEqual(await input('confirm'),[]);await held();
+  await page.evaluate(()=>{
+    const cover=document.createElement('div');cover.id='monitor-choice-cover';cover.dataset.gpModal='covered';
+    cover.style.cssText='position:fixed;inset:0;z-index:9999';document.body.append(cover);
+  });
+  await release(true);await ready();
+  assert.equal(await page.evaluate(()=>window.__monitorPreview.preferences.ymcc.crosshair),'dot');
+  assert.deepEqual(await sounds(),[],'A matching receipt cannot play from under a newer modal');
+  await page.evaluate(()=>document.getElementById('monitor-choice-cover').remove());
+  assert.deepEqual(await sounds(),[],'A suppressed receipt cannot replay on uncover');
+}
 async function monitorEditorFeedback(page,input,expected){
+  await monitorDropdownFeedback(page,input,expected);
   await monitorSelectionFeedback(page,input,expected);
   const entry=page.locator('[data-monitor-edit]');
   const modal=page.getByRole('dialog',{name:'编辑自定义监控'});
@@ -1355,6 +1431,58 @@ async function monitorEditorFeedback(page,input,expected){
   };
   const tap=async(el,cue)=>{await clear();await el.tap();assert.deepEqual(await sounds(),cue?expected(cue):[]);};
   await open();
+  const list=page.locator('[role=listbox]:not([inert])');
+  async function selectChoice(label,key,withPad){
+    const trigger=modal.getByRole('button',{name:label,exact:true});
+    const prev=await page.evaluate(key=>window.__monitorPreview.preferences.ymcc[key],key);
+    const priorWrites=await page.evaluate(()=>window.__monitorWriteFixture.writes.length);
+    await trigger.focus();
+    assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+    await list.waitFor();
+    await holdSave();
+    if(withPad){
+      assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+      assert.deepEqual(await input('confirm'),[]);
+    }else{
+      await clear();
+      await list.locator('[role=option][aria-selected=false]').first().tap();
+    }
+    await held();assert.deepEqual(await sounds(),[]);
+    assert.equal(await page.evaluate(key=>window.__monitorPreview.preferences.ymcc[key],key),prev);
+    await release(true);
+    await page.waitForFunction(([label,key,prev])=>document.querySelector(`.dd-trigger[aria-label="${label}"]:enabled`) && window.__monitorPreview.preferences.ymcc[key]!==prev,[label,key,prev]);
+    assert.deepEqual(await sounds(),expected('DefaultOk'),label);
+    assert.equal(await page.evaluate(()=>window.__monitorWriteFixture.writes.length),priorWrites+1);
+  }
+  await selectChoice('监控出现','visibility',true);
+  await selectChoice('屏幕准星','crosshair',false);
+  await selectChoice('监控样式','layout',true);
+  await selectChoice('正文字体','font',false);
+  await selectChoice('FPS 大字字体','fpsFont',true);
+
+  const picture=modal.locator('.monitor-image-underlay--top .dd-trigger');
+  await page.evaluate(()=>{window.__fixture.monitorUnderlayPicker={opens:0,png:''};});
+  await picture.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await holdSave();
+  await clear();await list.getByRole('option',{name:'自定义图片',exact:true}).tap();
+  await held();
+  assert.equal(await page.evaluate(()=>window.__fixture.monitorUnderlayPicker.opens),1,'The picker opens without waiting for the preference write');
+  assert.deepEqual(await sounds(),[],'Canceling the file selection does not confirm an import');
+  await release(true);
+  await page.waitForFunction(()=>document.querySelector('.monitor-image-underlay--top .dd-trigger:enabled') && window.__monitorPreview.preferences.ymcc.underlayPreset==='custom');
+  assert.equal(await page.evaluate(()=>window.__monitorPreview.preferences.ymcc.underlay),'none');
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Only the custom mode was accepted');
+  const browse=modal.getByRole('button',{name:'选择图片',exact:true});
+  await page.evaluate(()=>{
+    const canvas=document.createElement('canvas');canvas.width=8;canvas.height=8;
+    const ctx=canvas.getContext('2d');ctx.fillStyle='red';ctx.fillRect(0,0,8,8);
+    window.__fixture.monitorUnderlayPicker.png=canvas.toDataURL('image/png').split(',')[1];
+  });
+  await holdSave();await browse.tap();await held();await clear();await release(true);
+  await page.waitForFunction(()=>window.__monitorPreview.preferences.ymcc.underlay==='custom');
+  assert.equal(await page.evaluate(()=>window.__fixture.monitorUnderlayPicker.opens),2);
+  assert.deepEqual(await sounds(),[],'Import must not replay the dropdown acceptance');
+  await page.evaluate(()=>{delete window.__fixture.monitorUnderlayPicker;});
   await fit.focus();
   assert.deepEqual(await input('confirm'),[],'The selected preview mode is a no-op');
   assert.deepEqual(await input('nav-right'),expected('BasicNav'));
@@ -1365,7 +1493,7 @@ async function monitorEditorFeedback(page,input,expected){
   const dropdown=modal.locator('.monitor-image-underlay--top .dd-trigger');
   await dropdown.focus();
   assert.deepEqual(await input('confirm'),expected('DefaultOk'));
-  await page.getByRole('listbox').waitFor();
+  await list.waitFor();
   assert.deepEqual(await input('back'),expected('DefaultOk'),'Dropdown B must not dismiss the editor');
   assert.equal(await modal.count(),1);
   await radius.focus();

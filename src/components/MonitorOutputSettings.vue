@@ -19,8 +19,9 @@ import { pickNativeHudUnderlayFile } from '@/bridge/monitorHudUnderlayPicker';
 import { isNativeRuntime } from '@/bridge/ipc';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
-import { HUD_DEFAULT_TEMPLATE_SCALES, HUD_TEXT_SCALE_MAX, HUD_TEMPLATES, switchMonitorHudTemplate, resetMonitorHudTemplate, type HudTemplateId, HUD_CROSSHAIRS, HUD_VISIBILITIES, HUD_UNDERLAY_PRESETS, type HudUnderlayPreset, HUD_DATA_PRESETS, hudDataPresetFields, type HudDataPresetId, hudMetricControlLabel, HUD_METRICS, HUD_LAYOUTS, HUD_FONTS, HUD_FPS_FONTS, isHorizontalHudLayout, isVerticalHudLayout, selectableMonitorOutput, monitorOutputChoice, RTSS_MONITOR_TEMPLATES, MONITOR_OUTPUTS, makeHudFixture, hudFromUniformSnapshot, normalizeMonitorOutput, type HudMetricId, type HudAppearance, type HudLayout, type HudData } from '@/bridge/monitorHudModel';
-import { readMonitorOutputPreferences, saveMonitorOutputPreferences, onMonitorOutputPreferencesChanged, readMonitorOutputRuntime, monitorOutputCoordinator, onMonitorHudAvailability } from '@/bridge/monitorOutput';
+import { HUD_DEFAULT_TEMPLATE_SCALES, HUD_TEXT_SCALE_MAX, HUD_TEMPLATES, switchMonitorHudTemplate, resetMonitorHudTemplate, type HudTemplateId, HUD_CROSSHAIRS, HUD_VISIBILITIES, HUD_UNDERLAY_PRESETS, HUD_DATA_PRESETS, hudDataPresetFields, type HudDataPresetId, hudMetricControlLabel, HUD_METRICS, HUD_LAYOUTS, HUD_FONTS, HUD_FPS_FONTS, isHorizontalHudLayout, isVerticalHudLayout, selectableMonitorOutput, monitorOutputChoice, RTSS_MONITOR_TEMPLATES, MONITOR_OUTPUTS, makeHudFixture, hudFromUniformSnapshot, normalizeMonitorOutput, type HudMetricId, type HudAppearance, type HudData } from '@/bridge/monitorHudModel';
+import { readMonitorOutputPreferences, saveMonitorOutputPreferences, saveMonitorHudChoice, onMonitorOutputPreferencesChanged, readMonitorOutputRuntime, monitorOutputCoordinator, onMonitorHudAvailability } from '@/bridge/monitorOutput';
+import { monitorHudChoiceContext, matchesMonitorHudChoice, type MonitorHudChoice } from '@/bridge/monitorHudModel';
 import { setRtssZoom } from '@/bridge/yeman';
 import { subscribeMonitorSnapshot, subscribeMonitorTdpState, type MonitorSnapshotView, type TdpRuntimeSnapshot } from '@/bridge/monitorData';
 import type { AppliedMonitorOutput } from '@/bridge/monitorOutputCoordinator';
@@ -107,7 +108,7 @@ const fieldColumns=(_group:string)=>props.editorVariant==='a'?3:2;
 const metricGroups = [...new Set(HUD_METRICS.map(metricSettingsGroup))].map(name => ({ name, metrics: HUD_METRICS.filter(m => metricSettingsGroup(m) === name) }));
 const selectedOutput = computed(() => monitorOutputChoice(prefs));
 const workbenchPanels = computed(() => prefs.output === 'ymcc' ? isHorizontalHudLayout(prefs.ymcc.layout) ? ['preview', 'appearance'] : ['appearance', 'preview'] : ['rtss']);
-const activeFieldGroup = computed({ get: () => prefs.ymcc.fieldGroup, set: value => { prefs.ymcc.fieldGroup = value; persist(false, true); } });
+const activeFieldGroup = computed({ get: () => prefs.ymcc.fieldGroup, set: value => { if (!busy.value) { prefs.ymcc.fieldGroup = value; persist(false, true); } } });
 const FIELD_CATEGORY_COLUMNS = 2;
 const selectedMetrics = computed(() => HUD_METRICS.filter(metric => prefs.ymcc.fields[metric.id]));
 const groupLabel = (name: string) => ({ '帧率': '帧率', '内存': '内存', '读写': '读写', '电池': '电池', '附加': '附加' })[name] || name;
@@ -214,20 +215,54 @@ function chooseRtssTemplate(value: string | number, event: MouseEvent) {
   if (prefs.output !== 'rtss' || (value !== 'W' && value !== 'L' && value !== 'J')) return;
   return commitOutputChoice(event, p => p.output === 'rtss' && p.rtssTemplate === value, p => { p.rtssTemplate = value; });
 }
-function chooseVisibility(value: string | number) {
+let hudChoiceWork: Promise<boolean> | undefined;
+function commitHudChoice(choice: MonitorHudChoice, accepted?: () => void) {
+  if (!active || loading.value || busy.value || templateSwitching.value || prefs.output !== 'ymcc') return;
+  const context = monitorHudChoiceContext(prefs);
+  const epoch = feedbackEpoch;
+  outputChoiceBusy.value = true;
+  failed.value = false;
+  ++readEpoch;
+  const work = (async () => {
+    try {
+      // Drain preceding slider edits before the scoped write, but never copy an
+      // unacknowledged dropdown value into their editable snapshot.
+      await liveEdits.flush(); await saveQueue;
+      if (!active || epoch !== feedbackEpoch || failed.value || monitorHudChoiceContext(prefs) !== context) return false;
+      const saved = await saveMonitorHudChoice(context, choice);
+      if (!matchesMonitorHudChoice(saved, context, choice)) throw Error('监控设置保存回读不一致');
+      if (!active || epoch !== feedbackEpoch || monitorHudChoiceContext(prefs) !== context) return false;
+      // Keep a newer drag already delivered while the write was in flight.
+      if ((prefs.ymcc.dragRevision ?? 0) > (saved.ymcc.dragRevision ?? 0)) {
+        const {dragX, dragY, dragLocked, dragRevision} = prefs.ymcc;
+        Object.assign(prefs, {...saved, ymcc: {...saved.ymcc, dragX, dragY, dragLocked, dragRevision}});
+      } else {
+        Object.assign(prefs, saved);
+      }
+    } catch (error) {
+      if (active && epoch === feedbackEpoch) {
+        status.value = '保存失败：' + (error instanceof Error ? error.message : String(error));
+        failed.value = true;
+      }
+      return false;
+    } finally { outputChoiceBusy.value = false; }
+    accepted?.();
+    return true;
+  })().finally(() => { if (hudChoiceWork === work) hudChoiceWork = undefined; });
+  hudChoiceWork = work;
+  return work;
+}
+function chooseVisibility(value: string | number, accepted: () => void) {
   const mode = HUD_VISIBILITIES.find(item => item.value === value)?.value;
-  if (!mode) return;
-  prefs.ymcc.visibility = mode; persist(false, true);
+  if (mode) void commitHudChoice({key: 'visibility', value: mode}, accepted);
 }
-function chooseCrosshair(value: string | number) {
+function chooseCrosshair(value: string | number, accepted: () => void) {
   const kind = HUD_CROSSHAIRS.find(item => item.value === value)?.value;
-  if (!kind) return;
-  prefs.ymcc.crosshair = kind; persist(false, true);
+  if (kind) void commitHudChoice({key: 'crosshair', value: kind}, accepted);
 }
-function chooseHudLayout(value: string | number) {
+function chooseHudLayout(value: string | number, accepted: () => void) {
   const layout = HUD_LAYOUTS.find(item => item.value === value)?.value;
-  if (!layout) return;
-  prefs.ymcc.layout = layout as HudLayout; persist(false, true);
+  if (layout) void commitHudChoice({key: 'layout', value: layout}, accepted);
 }
 const templateSwitching=ref(false);
 const editingTemplate=computed(()=>prefs.ymccTemplate ?? 'A');
@@ -277,12 +312,14 @@ function popupEnabled(value: boolean, accepted: () => void) {
 function mouseStatusEnabled(value: boolean, accepted: () => void) {
   commitSwitch('mouseStatusEnabled', value, p => p.mouseStatusEnabled, () => { prefs.mouseStatusEnabled = value; }, accepted);
 }
-function chooseFont(kind: 'font' | 'fpsFont', value: string | number) {
-  const choice = (kind === 'font' ? HUD_FONTS : HUD_FPS_FONTS).find(item => item.value === value);
-  if (!choice) return;
-  if (kind === 'font') prefs.ymcc.font = HUD_FONTS.find(item => item.value === choice.value)?.value ?? 'system';
-  else prefs.ymcc.fpsFont = choice.value;
-  persist(false, true);
+function chooseFont(kind: 'font' | 'fpsFont', value: string | number, accepted: () => void) {
+  if (kind === 'font') {
+    const font = HUD_FONTS.find(item => item.value === value);
+    if (font) void commitHudChoice({key: kind, value: font.value}, accepted);
+  } else {
+    const font = HUD_FPS_FONTS.find(item => item.value === value);
+    if (font) void commitHudChoice({key: kind, value: font.value}, accepted);
+  }
 }
 function toggleHardwareName(key: 'showCpuName' | 'showGpuName', value: boolean, accepted: () => void) {
   commitSwitch(key, value, p => p.ymcc[key] === true, () => { prefs.ymcc[key] = value; }, accepted);
@@ -294,33 +331,50 @@ function fpsEmphasis(value: boolean, accepted: () => void) {
 }
 const underlayInput = ref<HTMLInputElement | null>(null), underlayImporting = ref(false), underlayPicking = ref(false), underlayError = ref('');
 const underlayBusy = computed(() => underlayPicking.value || underlayImporting.value);
-async function openUnderlayPicker() {
+type UnderlayPicker = { context: string; epoch: number; modeSaved?: Promise<boolean> };
+let browserUnderlayPicker: UnderlayPicker | undefined;
+function openUnderlayPicker() {
   if (loading.value || busy.value || underlayBusy.value) return;
+  void showUnderlayPicker({context: monitorHudChoiceContext(prefs), epoch: feedbackEpoch});
+}
+async function showUnderlayPicker(request: UnderlayPicker) {
   // Native A uses a programmatic click, without browser user activation.
   // Reuse YMCC's Windows dialog; offline browser previews retain the file input.
-  if (!isNativeRuntime) { underlayInput.value?.click(); return; }
+  if (!isNativeRuntime) { browserUnderlayPicker = request; underlayInput.value?.click(); return; }
   underlayPicking.value = true; underlayError.value = '';
   try {
     const file = await pickNativeHudUnderlayFile();
-    if (file && active) await importUnderlayFile(file);
+    if (file) await importUnderlayFile(file, request);
   } catch (error) { if (active) underlayError.value = error instanceof Error ? error.message : '图片选择失败'; }
   finally { underlayPicking.value = false; }
 }
-function chooseUnderlay(value: string | number) {
-  const preset = HUD_UNDERLAY_PRESETS.find(item => item.value === value)?.value; if (!preset) return;
-  prefs.ymcc.underlayPreset = preset as HudUnderlayPreset; underlayError.value = '';
-  prefs.ymcc.underlay = preset === 'custom' && !prefs.ymcc.underlayImage ? 'none' : preset;
-  persist(false, true);
-  if (preset === 'custom') openUnderlayPicker();
+function chooseUnderlay(value: string | number, accepted: () => void) {
+  const preset = HUD_UNDERLAY_PRESETS.find(item => item.value === value)?.value;
+  if (!preset || underlayBusy.value) return;
+  const modeSaved = commitHudChoice({key: 'underlayPreset', value: preset}, accepted);
+  if (!modeSaved) return;
+  underlayError.value = '';
+  // Keep the browser's original user activation. The returned file still needs
+  // the accepted custom mode, in the same template, before it can be imported.
+  if (preset === 'custom') void showUnderlayPicker({context: monitorHudChoiceContext(prefs), epoch: feedbackEpoch, modeSaved});
 }
 async function importUnderlay(event: Event) {
   const input = event.target as HTMLInputElement, file = input.files?.[0]; input.value = '';
-  if (file) await importUnderlayFile(file);
+  const request = browserUnderlayPicker ?? {context: monitorHudChoiceContext(prefs), epoch: feedbackEpoch};
+  browserUnderlayPicker = undefined;
+  if (file) await importUnderlayFile(file, request);
 }
-async function importUnderlayFile(file: File) {
+async function importUnderlayFile(file: File, request: UnderlayPicker) {
   if (underlayImporting.value || !active) return;
   underlayImporting.value = true; underlayError.value = '';
-  try { const image = await prepareHudUnderlayFile(file); if (!active) return; prefs.ymcc.underlayImage = image; prefs.ymcc.underlayPreset = 'custom'; prefs.ymcc.underlay = 'custom'; persist(false, true); }
+  try {
+    if (request.modeSaved && !await request.modeSaved) return;
+    const current = () => active && request.epoch === feedbackEpoch && monitorHudChoiceContext(prefs) === request.context && prefs.ymcc.underlayPreset === 'custom';
+    if (!current()) return;
+    const image = await prepareHudUnderlayFile(file);
+    await hudChoiceWork;
+    if (current()) await commitHudChoice({key: 'underlayImage', value: image});
+  }
   catch (error) { underlayError.value = error instanceof Error ? error.message : '图片导入失败'; }
   finally { underlayImporting.value = false; }
 }
@@ -375,7 +429,7 @@ function field(id: HudMetricId, value: boolean, accepted: () => void) {
     prefs.ymcc.dataPresetFields[prefs.ymcc.dataPreset] = { ...prefs.ymcc.fields };
   }, accepted);
 }
-function appearance(key: keyof Omit<HudAppearance, 'layout'>, value: number, immediate = false) { (prefs.ymcc[key] as number) = value; persist(false, immediate); }
+function appearance(key: keyof Omit<HudAppearance, 'layout'>, value: number, immediate = false) { if (!busy.value) { (prefs.ymcc[key] as number) = value; persist(false, immediate); } }
 function rtssCommit(value: number, immediate = true) {
   if (outputChoiceBusy.value) return;
   prefs.rtssScale = value; ++readEpoch; failed.value = false; liveEdits.request({ preferences: true, rtss: true, immediate });
@@ -408,7 +462,7 @@ onMounted(() => { window.addEventListener('gp:page-command',templatePictureNavig
 onActivated(() => { if (!active) { active = true; observeEditorViewport(); startSnapshotView(); void refresh(); } else void nextTick(scheduleEditorFit); });
 onDeactivated(() => { void liveEdits.flush(); active = false; ++readEpoch; ++feedbackEpoch; stopEditorViewport(); stopSnapshotView(); });
 onUnmounted(() => { window.removeEventListener('gp:page-command',templatePictureNavigation);stopEditorViewport();offPlacementPreferences(); offHudAvailability?.(); offHudAvailability = null; active = false; ++readEpoch; stopSnapshotView(); void liveEdits.dispose(); });
-async function flushEdits(){ await outputChoiceWork; await liveEdits.flush(); await saveQueue; if(failed.value)throw Error(status.value); }
+async function flushEdits(){ await outputChoiceWork; await hudChoiceWork; await liveEdits.flush(); await saveQueue; if(failed.value)throw Error(status.value); }
 defineExpose({ flushEdits });
 </script>
 <template>
@@ -418,8 +472,8 @@ defineExpose({ flushEdits });
   <SegButton class="monitor-overview-output-modes" :model-value="monitorOutputChoice(prefs)" :options="MONITOR_OUTPUTS" color="accent" full :disabled="loading||busy" :gp-row="0" :commit="choose" />
   <div class="monitor-overview-controls"><Toggle :model-value="prefs.enabled" label="显示监控" :disabled="loading||busy" :gp-row="1" :gp-col="0" :commit="enabled"/><Toggle :model-value="prefs.popupEnabled" label="弹出提示" :disabled="loading||busy" :gp-row="1" :gp-col="1" :commit="popupEnabled"/><Toggle :model-value="prefs.mouseStatusEnabled" label="鼠标状态" :disabled="loading||busy" :gp-row="1" :gp-col="2" :commit="mouseStatusEnabled"/></div>
   <div v-if="prefs.output==='ymcc'" class="monitor-top-choices monitor-overview-choices">
-   <label class="monitor-overview-visibility"><span>监控出现</span><Dropdown :model-value="prefs.ymcc.visibility??'always'" :options="HUD_VISIBILITIES" aria-label="监控出现" color="accent" :disabled="loading||busy" :gp-row="2" :gp-col="0" @update:model-value="chooseVisibility"/></label>
-   <label class="monitor-overview-crosshair"><span class="monitor-crosshair-label">屏幕准星<span class="monitor-crosshair-swatch"><MonitorCrosshair :kind="prefs.ymcc.crosshair ?? 'none'" /></span></span><Dropdown :model-value="prefs.ymcc.crosshair ?? 'none'" :options="HUD_CROSSHAIRS" aria-label="屏幕准星" color="accent" :disabled="loading || busy" :gp-row="2" :gp-col="1" @update:model-value="chooseCrosshair" /></label>
+   <label class="monitor-overview-visibility"><span>监控出现</span><Dropdown :model-value="prefs.ymcc.visibility??'always'" :options="HUD_VISIBILITIES" aria-label="监控出现" color="accent" :disabled="loading||busy" :gp-row="2" :gp-col="0" :commit="chooseVisibility"/></label>
+   <label class="monitor-overview-crosshair"><span class="monitor-crosshair-label">屏幕准星<span class="monitor-crosshair-swatch"><MonitorCrosshair :kind="prefs.ymcc.crosshair ?? 'none'" /></span></span><Dropdown :model-value="prefs.ymcc.crosshair ?? 'none'" :options="HUD_CROSSHAIRS" aria-label="屏幕准星" color="accent" :disabled="loading || busy" :gp-row="2" :gp-col="1" :commit="chooseCrosshair" /></label>
   </div>
   <section v-if="prefs.output==='rtss'" class="monitor-overview-rtss"><h3>RTSS 模板与大小</h3><SegButton :model-value="prefs.rtssTemplate" :options="RTSS_MONITOR_TEMPLATES" color="accent" full :disabled="loading||busy" :commit="chooseRtssTemplate"/><Slider :model-value="prefs.rtssScale" :min="20" :max="240" :step="20" :accelerate="false" label="监控大小" unit="%" :disabled="loading||busy" @update:model-value="v=>rtssCommit(v,false)" @commit="rtssCommit"/></section>
   <p v-if="failed" class="monitor-overview-error" role="alert">{{status}}</p>
@@ -470,8 +524,8 @@ defineExpose({ flushEdits });
 
 
       <div v-if="prefs.output === 'ymcc'" class="monitor-top-choices">
-       <label class="monitor-visibility-choice"><span>监控出现</span><Dropdown :model-value="prefs.ymcc.visibility ?? 'always'" :options="HUD_VISIBILITIES" aria-label="监控出现" color="accent" :disabled="loading || busy" :gp-row="1" :gp-col="0" @update:model-value="chooseVisibility" /></label>
-       <label class="monitor-crosshair-choice"><span class="monitor-crosshair-label">屏幕准星<span class="monitor-crosshair-swatch"><MonitorCrosshair :kind="prefs.ymcc.crosshair ?? 'none'" /></span></span><Dropdown :model-value="prefs.ymcc.crosshair ?? 'none'" :options="HUD_CROSSHAIRS" aria-label="屏幕准星" color="accent" :disabled="loading || busy" :gp-row="1" :gp-col="1" @update:model-value="chooseCrosshair" /></label>
+       <label class="monitor-visibility-choice"><span>监控出现</span><Dropdown :model-value="prefs.ymcc.visibility ?? 'always'" :options="HUD_VISIBILITIES" aria-label="监控出现" color="accent" :disabled="loading || busy" :gp-row="1" :gp-col="0" :commit="chooseVisibility" /></label>
+       <label class="monitor-crosshair-choice"><span class="monitor-crosshair-label">屏幕准星<span class="monitor-crosshair-swatch"><MonitorCrosshair :kind="prefs.ymcc.crosshair ?? 'none'" /></span></span><Dropdown :model-value="prefs.ymcc.crosshair ?? 'none'" :options="HUD_CROSSHAIRS" aria-label="屏幕准星" color="accent" :disabled="loading || busy" :gp-row="1" :gp-col="1" :commit="chooseCrosshair" /></label>
       </div>
       <p v-if="failed" class="monitor-feedback monitor-feedback--failed" role="alert">{{ status }}</p>
     </section><div v-if="prefs.output==='rtss'"><section class="card rtss-output-card">
@@ -481,13 +535,13 @@ defineExpose({ flushEdits });
     </section></div></template><template #appearance><section class="card appearance-card">
           <h3 class="card-title">{{ editingTemplate }}模板 外观</h3>
           <div class="monitor-select-grid">
-            <div class="monitor-image-underlay monitor-image-underlay--top"><span class="monitor-underlay-label">图片背景</span><div class="monitor-underlay-actions"><Dropdown :model-value="prefs.ymcc.underlayPreset ?? 'none'" :options="HUD_UNDERLAY_PRESETS" aria-label="图片背景" width="100%" color="accent" :disabled="loading || busy || underlayBusy" :gp-row="2" :gp-col="0" @update:model-value="chooseUnderlay" /><button v-if="prefs.ymcc.underlayPreset === 'custom'" type="button" class="action-btn" :disabled="loading || busy || underlayBusy" data-gp-row="2" data-gp-col="1" @click="openUnderlayPicker">{{ underlayPicking ? '选择中…' : underlayImporting ? '导入中…' : '选择图片' }}</button></div><span v-if="underlayError" class="monitor-underlay-error" role="alert">{{ underlayError }}</span></div>
-            <label><span>监控样式</span><Dropdown :model-value="prefs.ymcc.layout" :options="HUD_LAYOUTS" aria-label="监控样式" width="100%" color="accent" :disabled="loading || busy" :gp-row="2" :gp-col="2" @update:model-value="chooseHudLayout" /></label>
+            <div class="monitor-image-underlay monitor-image-underlay--top"><span class="monitor-underlay-label">图片背景</span><div class="monitor-underlay-actions"><Dropdown :model-value="prefs.ymcc.underlayPreset ?? 'none'" :options="HUD_UNDERLAY_PRESETS" aria-label="图片背景" width="100%" color="accent" :disabled="loading || busy || underlayBusy" :gp-row="2" :gp-col="0" :commit="chooseUnderlay" /><button v-if="prefs.ymcc.underlayPreset === 'custom'" type="button" class="action-btn" :disabled="loading || busy || underlayBusy" data-gp-row="2" data-gp-col="1" @click="openUnderlayPicker">{{ underlayPicking ? '选择中…' : underlayImporting ? '导入中…' : '选择图片' }}</button></div><span v-if="underlayError" class="monitor-underlay-error" role="alert">{{ underlayError }}</span></div>
+            <label><span>监控样式</span><Dropdown :model-value="prefs.ymcc.layout" :options="HUD_LAYOUTS" aria-label="监控样式" width="100%" color="accent" :disabled="loading || busy" :gp-row="2" :gp-col="2" :commit="chooseHudLayout" /></label>
           </div>
           <div class="monitor-fps-emphasis" v-if="prefs.output === 'ymcc'"><Toggle :model-value="prefs.ymcc.fpsEmphasis !== false" label="FPS 突出显示" :disabled="loading || busy" :gp-row="4" :gp-col="0" :commit="fpsEmphasis" /></div>
           <div v-if="prefs.output === 'ymcc'" class="monitor-font-grid">
-            <label><span>正文字体</span><Dropdown :model-value="prefs.ymcc.font ?? 'system'" :options="HUD_FONTS" aria-label="正文字体" width="100%" :disabled="loading || busy" :gp-row="5" :gp-col="0" @update:model-value="v => chooseFont('font', v)" /></label>
-            <label><span>FPS 大字字体</span><Dropdown :model-value="prefs.ymcc.fpsFont ?? 'inherit'" :options="HUD_FPS_FONTS" aria-label="FPS 大字字体" width="100%" :disabled="loading || busy" :gp-row="6" :gp-col="0" @update:model-value="v => chooseFont('fpsFont', v)" /></label>
+            <label><span>正文字体</span><Dropdown :model-value="prefs.ymcc.font ?? 'system'" :options="HUD_FONTS" aria-label="正文字体" width="100%" :disabled="loading || busy" :gp-row="5" :gp-col="0" :commit="(v, accepted) => chooseFont('font', v, accepted)" /></label>
+            <label><span>FPS 大字字体</span><Dropdown :model-value="prefs.ymcc.fpsFont ?? 'inherit'" :options="HUD_FPS_FONTS" aria-label="FPS 大字字体" width="100%" :disabled="loading || busy" :gp-row="6" :gp-col="0" :commit="(v, accepted) => chooseFont('fpsFont', v, accepted)" /></label>
           </div>
           <div class="monitor-hardware-names"><Toggle :model-value="prefs.ymcc.showCpuName===true" label="CPU 显示设备名称" :disabled="loading || busy" :gp-row="7" :gp-col="0" :commit="(value, accepted) => toggleHardwareName('showCpuName', value, accepted)" /><Toggle :model-value="prefs.ymcc.showGpuName===true" label="GPU 显示设备名称" :disabled="loading || busy" :gp-row="7" :gp-col="1" :commit="(value, accepted) => toggleHardwareName('showGpuName', value, accepted)" /></div>
           <div class="monitor-slider-stack" v-if="prefs.output === 'ymcc'">
@@ -496,7 +550,7 @@ defineExpose({ flushEdits });
             <Slider :model-value="Math.round(prefs.ymcc.scale * 100)" :min="20" :max="200" :step="5" :accelerate="false" label="监控整体大小" unit="%" :gp-row="9" :disabled="loading || busy" @update:model-value="v => appearance('scale', v / 100)" @commit="v => appearance('scale', v / 100, true)" />
             <Slider :model-value="Math.round(prefs.ymcc.saturation * 100)" :min="0" :max="100" :step="5" :accelerate="false" label="文字对比度/饱和度" unit="%" :gp-row="10" :disabled="loading || busy" @update:model-value="v => appearance('saturation', v / 100)" @commit="v => appearance('saturation', v / 100, true)" />
             <Slider :model-value="Math.round(prefs.ymcc.opacity * 100)" :min="0" :max="100" :step="1" :accelerate="false" label="背景不透明度" unit="%" :gp-row="11" :disabled="loading || busy" @update:model-value="v => appearance('opacity', v / 100)" @commit="v => appearance('opacity', v / 100, true)" />
-            <component :is="editorVariant==='a'?'section':'details'" class="monitor-refinements" aria-label="细节外观"><h4 v-if="editorVariant==='a'" class="monitor-refinements-title">细节外观</h4><summary v-else tabindex="0" aria-label="细化外观">细化外观</summary><Slider :model-value="prefs.ymcc.radius" :min="0" :max="18" :step="1" label="圆角" unit="px" :gp-row="12" @update:model-value="v => appearance('radius', v)" @commit="v => appearance('radius', v, true)" /><Slider :model-value="prefs.ymcc.gap" :min="4" :max="16" :step="1" label="内容间距" unit="px" :gp-row="13" @update:model-value="v => appearance('gap', v)" @commit="v => appearance('gap', v, true)" /></component>
+            <component :is="editorVariant==='a'?'section':'details'" class="monitor-refinements" aria-label="细节外观"><h4 v-if="editorVariant==='a'" class="monitor-refinements-title">细节外观</h4><summary v-else tabindex="0" aria-label="细化外观">细化外观</summary><Slider :model-value="prefs.ymcc.radius" :min="0" :max="18" :step="1" label="圆角" unit="px" :gp-row="12" :disabled="loading || busy" @update:model-value="v => appearance('radius', v)" @commit="v => appearance('radius', v, true)" /><Slider :model-value="prefs.ymcc.gap" :min="4" :max="16" :step="1" label="内容间距" unit="px" :gp-row="13" :disabled="loading || busy" @update:model-value="v => appearance('gap', v)" @commit="v => appearance('gap', v, true)" /></component>
           </div>
         </section></template><template #fields-actions><div class="monitor-field-header-actions">
       <button type="button" class="monitor-fields-reset" :disabled="templateControlsDisabled" data-gp-row="13" data-gp-col="0" data-key-feedback-own-cue :aria-label="'重置模板'+editingTemplate" :title="resetPresetTitle" @click="resetTemplate">{{editorVariant==='a'?'重置模板'+editingTemplate:'重置'}}</button>

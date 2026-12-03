@@ -1,6 +1,6 @@
 import { admitHudDragPlacement, type HudDragPlacement } from './monitorHudDrag';
 import { deckySidebar } from './deckySidebar';
-import { readSettingsSection, saveSettingsSection, updateSettings, loadSettings, cachedBootStartupReceiptOwner, type UnifiedSettings } from './settingsRepository';
+import { readSettingsSection, saveSettingsSection, updateSettings, updateSettingsWithReceipt, loadSettings, cachedBootStartupReceiptOwner, type UnifiedSettings } from './settingsRepository';
 import { captureBootPreferenceWrite, assertBootPreferenceOwner, bootStartupReceiptOwner, projectBootPreferenceExtensions, type BootStartupReceiptOwner, type BootPreferenceWrite } from './bootModeGlobalPreferences';
 import { normalizeBootStartupResult } from './bootModeModel';
 import { equalSettingsDocuments } from './settingsBaseline';
@@ -8,6 +8,7 @@ import { steamSettings, type SteamMonitorState } from './steamSettings';
 import { rtssRunning, toggleRtss, readOverlayLayout, setOverlayLayout, readRtssZoom, monitorOn } from './yeman';
 import { createMonitorOutputCoordinator, type AppliedMonitorOutput, type OutputAck, type MonitorOutputCurrent } from './monitorOutputCoordinator';
 import { normalizeMonitorOutput, switchMonitorHudTemplate, type HudTemplateId, selectableMonitorOutput, type RtssMonitorTemplate, type MonitorOutputPreferences } from './monitorHudModel';
+import { applyMonitorHudChoice, matchesMonitorHudChoice, type MonitorHudChoice } from './monitorHudModel';
 export interface YmccHudOutputAdapter {
   readonly global?:boolean;
   globalFor?(preferences:MonitorOutputPreferences):Promise<boolean>;
@@ -101,6 +102,18 @@ export async function saveMonitorHudPlacement(raw:HudDragPlacement):Promise<void
     normalized={...saved,ymcc:{...saved.ymcc,...p}};settings.rtss.monitorOutput=mergeMonitorPreferences(settings.rtss.monitorOutput,normalized);
   });
   if(normalized)for(const listener of preferenceListeners){try{listener(normalized,{origin:'ordinary'});}catch{}}
+}
+// Use the current document inside the existing settings write queue. A dropdown
+// must not submit the preview's other fields or resurrect a retired template.
+export async function saveMonitorHudChoice(context: string, choice: MonitorHudChoice): Promise<MonitorOutputPreferences> {
+  const committed = await updateSettingsWithReceipt(settings => {
+    const current = settings.rtss.monitorOutput;
+    const next = applyMonitorHudChoice(selectableMonitorOutput(current), context, choice);
+    settings.rtss.monitorOutput = mergeMonitorPreferences(current, next);
+  }, settings => selectableMonitorOutput(settings.rtss.monitorOutput));
+  if (!matchesMonitorHudChoice(committed, context, choice)) throw Error('监控设置保存回读不一致');
+  for (const listener of preferenceListeners) { try { listener(committed, { origin: 'ordinary' }); } catch {} }
+  return committed;
 }
 export async function saveMonitorHudTemplate(template:HudTemplateId,revision:number,admit?:(current:MonitorOutputPreferences)=>boolean):Promise<void>{
   if((template!=='A'&&template!=='B')||!Number.isSafeInteger(revision)||revision<1)return;

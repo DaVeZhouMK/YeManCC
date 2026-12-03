@@ -1,15 +1,17 @@
-import {normalizeMonitorOutput,switchMonitorHudTemplate} from '@/bridge/monitorHudModel';
+import {applyMonitorHudChoice,normalizeMonitorOutput,switchMonitorHudTemplate,type MonitorHudChoice} from '@/bridge/monitorHudModel';
 import {createMonitorOutputCoordinator} from '@/bridge/monitorOutputCoordinator';
 let preferences=normalizeMonitorOutput({enabled:true,output:'ymcc'});let applied='ymcc';const listeners=new Set<(p:any)=>void>();
 export const readMonitorOutputPreferences=async()=>structuredClone(preferences);
 const writeFixture:{nextSave?:()=>Promise<void>;nextApply?:()=>Promise<void>;mismatch?:boolean;writes:string[];applies:string[]}={writes:[],applies:[]};
-export const saveMonitorOutputPreferences=async(raw:any)=>{
- writeFixture.writes.push(raw.output+':'+raw.rtssTemplate);
+async function save(resolve:()=>any,record=preferences){
+ writeFixture.writes.push(record.output+':'+record.rtssTemplate);
  const next=writeFixture.nextSave;
  if(next){delete writeFixture.nextSave;await next();}
  if(writeFixture.mismatch){writeFixture.mismatch=false;return structuredClone(preferences);}
- preferences=normalizeMonitorOutput(raw);for(const fn of listeners)fn(structuredClone(preferences));(window as any).__monitorPreview={preferences:structuredClone(preferences),applied};return structuredClone(preferences);
-};
+ preferences=normalizeMonitorOutput(resolve());for(const fn of listeners)fn(structuredClone(preferences));(window as any).__monitorPreview={preferences:structuredClone(preferences),applied};return structuredClone(preferences);
+}
+export const saveMonitorOutputPreferences=(raw:any)=>save(()=>raw,raw);
+export const saveMonitorHudChoice=(context:string,choice:MonitorHudChoice)=>save(()=>applyMonitorHudChoice(preferences,context,choice));
 export const onMonitorOutputPreferencesChanged=(fn:(p:any)=>void)=>{listeners.add(fn);return()=>listeners.delete(fn);};
 export const readMonitorOutputRuntime=async()=>({applied,backend:true,ymccAvailable:true,rtssScale:preferences.rtssScale,rtssTemplate:preferences.rtssTemplate,steam:{ok:true,available:true,position:0}});
 export const onMonitorHudAvailability=(fn:(v:boolean)=>void)=>{fn(true);return()=>{};};

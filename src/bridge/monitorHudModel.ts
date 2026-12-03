@@ -245,6 +245,34 @@ export interface MonitorOutputPreferences {
   ymccTemplateResets?: Partial<Record<HudTemplateId, number>>;
   ymcc: HudAppearance & { fields: HudMetricToggles; dataPresetVersion: 1; dataPreset: HudDataPresetId; dataPresetFields: Record<HudDataPresetId, HudMetricToggles>; fieldGroup: string }; rtssScale: number; rtssTemplate: RtssMonitorTemplate;
 }
+export type MonitorHudChoiceKey = keyof Pick<HudAppearance,
+  'visibility' | 'crosshair' | 'layout' | 'font' | 'fpsFont' | 'underlayPreset' | 'underlayImage'>;
+export type MonitorHudChoice = { [K in MonitorHudChoiceKey]-?: { key: K; value: NonNullable<HudAppearance[K]> } }[MonitorHudChoiceKey];
+
+export function monitorHudChoiceContext(prefs: MonitorOutputPreferences) {
+  const bank = prefs.ymccTemplate ?? 'A';
+  return `${prefs.output}:${bank}:${prefs.ymccTemplateRevision ?? 0}:${prefs.ymccTemplateResets?.[bank] ?? 0}`;
+}
+
+export function applyMonitorHudChoice(current: MonitorOutputPreferences, context: string, choice: MonitorHudChoice) {
+  if (current.output !== 'ymcc' || monitorHudChoiceContext(current) !== context ||
+      (choice.key === 'underlayImage' && current.ymcc.underlayPreset !== 'custom')) {
+    throw Error('监控模板或图片模式已更改，请重新选择');
+  }
+  const ymcc = { ...current.ymcc, [choice.key]: choice.value };
+  if (choice.key === 'underlayPreset') {
+    ymcc.underlay = choice.value === 'custom' && !ymcc.underlayImage ? 'none' : choice.value;
+  } else if (choice.key === 'underlayImage') {
+    ymcc.underlay = 'custom';
+  }
+  return normalizeMonitorOutput({ ...current, ymcc });
+}
+
+export function matchesMonitorHudChoice(prefs: MonitorOutputPreferences, context: string, choice: MonitorHudChoice) {
+  return monitorHudChoiceContext(prefs) === context && prefs.ymcc[choice.key] === choice.value &&
+    (choice.key !== 'underlayPreset' || prefs.ymcc.underlay === (choice.value === 'custom' && !prefs.ymcc.underlayImage ? 'none' : choice.value)) &&
+    (choice.key !== 'underlayImage' || prefs.ymcc.underlayPreset === 'custom' && prefs.ymcc.underlay === 'custom');
+}
 export type HudDisplayAppearance = Omit<MonitorOutputPreferences['ymcc'], 'dataPresetFields'>;
 export type HudDisplayPreferences = Omit<MonitorOutputPreferences, 'ymcc' | 'ymccTemplates' | 'ymccTemplateResets'> & { ymcc: HudDisplayAppearance };
 export interface HudData {
