@@ -69327,22 +69327,6 @@ static void desktopMousePhysicalFrame(const XINPUT_GAMEPAD& pad,ymcc::desktopMou
     if(wake)g_mousePolicy.desktopSampleReady();
 }
 
-static void desktopMouseClickSound() {
-    // 24 ms mono PCM; static storage is required for asynchronous playback.
-    static constexpr auto click=[] {
-        std::array<unsigned char,236> wave{};
-        const unsigned char header[]={'R','I','F','F',228,0,0,0,'W','A','V','E','f','m','t',' ',16,0,0,0,
-            1,0,1,0,64,31,0,0,64,31,0,0,1,0,8,0,'d','a','t','a',192,0,0,0};
-        std::copy(std::begin(header),std::end(header),wave.begin());
-        for(unsigned i=0;i<192;++i){
-            const int t=static_cast<int>(i%8),envelope=static_cast<int>((192-i)*(192-i)/1152);
-            wave[44+i]=static_cast<unsigned char>(128+(t<4?t:7-t)*envelope/3-envelope/2);
-        }
-        return wave;
-    }();
-    PlaySoundA(reinterpret_cast<LPCSTR>(click.data()),nullptr,SND_MEMORY|SND_ASYNC|SND_NODEFAULT|SND_NOSTOP);
-}
-
 static int desktopMouseSend(const ymcc::desktopMouse::Event& e) {
     using namespace ymcc::desktopMouse;
     if(e.kind==Event::Move)return 0; // Movement uses its checked screen point.
@@ -69363,9 +69347,7 @@ static int desktopMouseSend(const ymcc::desktopMouse::Event& e) {
         if(e.kind==Event::Up)k.dwFlags|=KEYEVENTF_KEYUP;
         if(e.kind==Event::Pulse){input[1]=input[0];input[1].ki.dwFlags|=KEYEVENTF_KEYUP;count=2;}
     }
-    const auto submitted=SendInput(count,input,sizeof(INPUT));
-    if(submitted==1&&e.kind==Event::Down&&e.action>=LeftClick&&e.action<=MiddleClick)desktopMouseClickSound();
-    return static_cast<int>(submitted);
+    return static_cast<int>(SendInput(count,input,sizeof(INPUT)));
 }
 
 static bool desktopMouseDisarm() {
