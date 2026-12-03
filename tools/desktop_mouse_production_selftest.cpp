@@ -686,6 +686,29 @@ int main(){
         retry.tick=modeledTick=2630;
         cursor={-400,30};cursorFlags=0;++g_desktopMouseCursorEpoch;
         const auto step=[&](ULONGLONG elapsed=0){retry.tick=modeledTick+=elapsed;return desktopMouseDispatch(move,retry);};
+        const auto before=cursorWakeAttempts;
+        verify(step()&&cursorWakeAttempts==before+1,"first hidden wake submits");
+        const auto reads=cursorInfoReads;
+        verify(step(64)&&step(60)&&cursorWakeAttempts==before+1,"a second hidden wake must wait for the cooldown");
+        const auto confirmationReads=cursorInfoReads;
+        verify(step(1)&&cursorWakeAttempts==before+2&&cursorInfoReads==confirmationReads+1,
+            "a successful send that leaves the cursor hidden gets one bounded retry after a fresh observation");
+        verify(confirmationReads==reads,"hidden wake confirmation waits without polling during the gesture");
+        verify(step(64)&&step(64)&&step(64)&&cursorWakeAttempts==before+2,"a hidden cursor gets no third wake in the same episode");
+
+        cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+        verify(step(16)&&cursorWakeAttempts==before+2,"show event re-arms a later episode without sending a wake");
+        cursorFlags=0;++g_desktopMouseCursorEpoch;
+        verify(step(16)&&cursorWakeAttempts==before+3,"new hidden episode gets an initial wake");
+        verify(step(64)&&cursorWakeAttempts==before+3,"new episode is still awaiting confirmation");
+        cursorFlags=CURSOR_SHOWING; // No event: confirmation must actually read the cursor.
+        verify(step(61)&&cursorWakeAttempts==before+3,"a now-visible cursor does not receive a retry without a hook event");
+    }
+    {
+        auto retry=xboxFrame;
+        retry.tick=modeledTick=3400;
+        cursor={-400,30};cursorFlags=0;++g_desktopMouseCursorEpoch;
+        const auto step=[&](ULONGLONG elapsed=0){retry.tick=modeledTick+=elapsed;return desktopMouseDispatch(move,retry);};
         const auto attempts=cursorWakeAttempts,packets=cursorWakePackets;
         auto beforeMove=moves;
         cursorWakeSucceeds=false;
