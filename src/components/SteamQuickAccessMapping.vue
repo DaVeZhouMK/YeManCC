@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
 import { on } from '@/bridge/ipc';
+import { captureKeyFeedbackPopupActivation, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { onInputSettingsChanged, readSettingsSection, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { CONTROLLER_TRIGGER_OPTIONS, formatControllerShortcutInputs, readControllerShortcutRules } from '@/bridge/controllerShortcutRules';
 
@@ -10,6 +11,12 @@ const rules = ref<ReturnType<typeof readControllerShortcutRules>>([]);
 const state = ref<'loading' | 'ready' | 'failed'>('loading');
 const receipt = ref('');
 const editorOpen = ref(false);
+let editorOrigin: KeyFeedbackScope | null = null;
+function openEditor(event: MouseEvent) {
+  if (editorOpen.value) return;
+  editorOrigin = captureKeyFeedbackPopupActivation(event);
+  editorOpen.value = true;
+}
 let active = false, epoch = 0, reading = false, dirty = false;
 let unsubscribeInput: (() => void) | null = null;
 let unsubscribeReceipt: (() => void) | null = null;
@@ -102,11 +109,11 @@ onBeforeUnmount(stop);
       <span class="mapping-label">Steam 三点键</span>
       <span class="mapping-value" :class="{ mapped: state === 'ready' && mappedRules.length > 0 }" role="status" aria-live="polite">{{ mappingText }}</span>
       <button v-if="state === 'failed'" type="button" class="mapping-button" data-gp-row="0" data-gp-col="3" @click="refreshMapping">重试</button>
-      <button type="button" class="mapping-button" data-gp-row="0" data-gp-col="4" @click="editorOpen = true">设置映射</button>
+      <button type="button" class="mapping-button" data-gp-row="0" data-gp-col="4" data-key-feedback-own-cue @click="openEditor">设置映射</button>
     </div>
     <p class="mapping-hint">在“前端呼出按钮”中选择“Steam 三点键”，用于呼出大屏快捷菜单和插件入口。{{ props.enabled ? '' : '插件商店已关闭，按键映射仍保留。' }}</p>
     <p v-if="receipt" class="mapping-receipt" role="status" aria-live="polite">{{ receipt }}</p>
-    <ShortcutEditor v-if="editorOpen" @close="closeEditor" />
+    <ShortcutEditor v-if="editorOpen" :feedback-origin="editorOrigin" @close="closeEditor" />
   </div>
 </template>
 

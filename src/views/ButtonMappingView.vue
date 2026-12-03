@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { feedbackOnChange, feedbackOnGamepadReturn } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackPopupActivation, feedbackOnChange, feedbackOnGamepadReturn, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 // [AI:USER:CONTROLLER] 选择SteamDeck/PS5/Xbox→请求对应虚拟输出；关闭虚拟手柄→结束虚拟输出、返回本机手柄并停止相关体感联动。
 // 切换、唤醒与退出不能留下旧输出继续响应；未确认恢复时须如实显示，保存选择不等于运行成功。
 // 切页/重新进入不是新的开启动作；公用与当前游戏专属分别编辑，外置优先是独立选择。
@@ -624,8 +624,10 @@ onActivated(() => { controllerActive=true; observeShortcutRuntime(); setGyroTele
 // The controller page is cached by KeepAlive. Do not leave a Teleport-ed
 // modal visible after navigating to another page.
 onDeactivated(() => { controllerActive=false; setGyroTelemetryInterest(physicalGyroSupported, false); channelWasInactive=true; retireChannelRead(); releaseShortcutRuntime(); observedOemKeys.value=[]; physicalGyroSupported.value=null; ++profileRemovalEpoch; editorOpen.value=false; profileRemoval.value=null; });
-function openShortcutEditor(): void {
+let shortcutEditorOrigin: KeyFeedbackScope | null = null;
+function openShortcutEditor(event: MouseEvent): void {
   if (editorOpen.value) return;
+  shortcutEditorOrigin = captureKeyFeedbackPopupActivation(event);
   editorOpen.value = true;
 }
 function closeShortcutEditor(): void {
@@ -704,7 +706,7 @@ function closeShortcutEditor(): void {
     <ControllerCalibrationCard v-if="controllerPage==='calibration'" :disabled="targetBusy || startProtectionLocked || profileRemovalBusy" />
     <ControllerFeedbackCapabilitiesCard v-if="controllerPage==='feedback'" />
     </div>
-    <ControllerShortcutEditorView v-if="editorOpen" :persona="displayPersona" @close="closeShortcutEditor" />
+    <ControllerShortcutEditorView v-if="editorOpen" :persona="displayPersona" :feedback-origin="shortcutEditorOrigin" @close="closeShortcutEditor" />
     <GameProfileRemoveDialog v-if="profileRemoval" :game-name="profileRemoval.gameName" :busy="profileRemovalBusy" :error="profileRemovalError" @cancel="cancelProfileRemoval" @confirm="confirmProfileRemoval" />
   </div>
 

@@ -50,6 +50,7 @@ function shortcutRuntimeFromMemory(){
 const steamMouseSeed=new URLSearchParams(location.search).get('steamMouseSeed');
 if(steamMouseSeed==='standard'||steamMouseSeed==='legacy-steam')files.set(shortcutSettingsPath,JSON.stringify({input:{outputTarget:{persona:'disabled',buttonMappingEnabled:false,gyroEnabled:false},gyroMotion:{enabled:false}},rtss:{monitorOutput:{enabled:true,output:'ymcc'}}}));
 const shortcutNativeState:Record<string,boolean>={enabled:true,bDoubleMinimize:true,tdpShortcut:true,fpsShortcut:true,killGame:true,openKeyboard:true,returnDesktop:true,mouseToggle:true,startDoubleF7:shortcutSeed!=='empty'};
+const shortcutFeedback = new URLSearchParams(location.search).get('shortcutFeedback') === '1';
 if(shortcutSeed){
  if(!['empty','legacy-flag-only','legacy-default','legacy-custom'].includes(shortcutSeed))throw Error('Unknown shortcut memory seed: '+shortcutSeed);
  const retired={id:'native-startDoubleF7',origin:'native-default',defaultKey:'startDoubleF7',enabled:true,actionId:'keyboard.numeric',inputs:[{source:'controller',code:'start'}],trigger:'double',holdMs:500,doubleWindowMs:500,intervalMs:150,params:{key:'F7'}};
@@ -58,6 +59,12 @@ if(shortcutSeed){
  const settings={input:{outputTarget:{persona:'steamdeck',buttonMappingEnabled:true,gyroEnabled:true},gyroMotion:{enabled:true},buttonMapping:{rules:{schemaVersion:2,closure:'UNENCLOSED',shortcutRules:rules}}},rtss:{monitorOutput:{enabled:true,output:'ymcc'}}};
  files.set(shortcutSettingsPath,JSON.stringify(settings));
  (window as any).__shortcutFixture={seed:shortcutSeed,initial:structuredClone(settings),read:()=>JSON.parse(files.get(shortcutSettingsPath)!)};
+}
+if(shortcutFeedback){
+ const settings=JSON.parse(files.get(shortcutSettingsPath)!);
+ settings.input.revision=1;
+ settings.input.buttonMapping.rules={schemaVersion:2,shortcutRulesInitialized:true,shortcutRules:[{id:'feedback-rule',origin:'custom',enabled:true,actionId:'display.brightnessAdjust',inputs:[{source:'controller',code:'start'}],trigger:'press',holdMs:500,doubleWindowMs:500,intervalMs:150,params:{linearAcceleration:true}}]};
+ files.set(shortcutSettingsPath,JSON.stringify(settings));
 }
 
 // Explicit memory-boundary leaf facts, never execution of the native class.
@@ -289,6 +296,14 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='settings.location')return {directory:'G:\\YMCC-H5-Memory',file:'G:\\YMCC-H5-Memory\\yeman-settings.json',backup:'G:\\YMCC-H5-Memory\\yeman-settings.json.bak'};
  if(cmd==='settings.read')return {stamp:String(stamp),unchanged:false,content:files.get(args.path)||JSON.stringify({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:fixture().navigationShortcuts||[]}},outputTarget:{persona:'steamdeck',buttonMappingEnabled:true,gyroEnabled:true},gyroMotion:{enabled:true}},rtss:{monitorOutput:{enabled:true,output:'ymcc'}}})};
  if(cmd==='settings.write'){
+  if(shortcutFeedback&&fixture().shortcutRemoteDelete&&typeof args.expectedInputRevision==='number'){
+   fixture().shortcutRemoteDelete=false;
+   const current=JSON.parse(files.get(args.path)!);
+   current.input.revision++;
+   current.input.buttonMapping.rules.shortcutRules=[];
+   const content=JSON.stringify(current);files.set(args.path,content);stamp++;
+   return {ok:false,reason:'revision-conflict',content};
+  }
   if(gyroPresetFixture.armed&&typeof args.expectedInputRevision==='number'){
    const next=JSON.parse(args.content),current=JSON.parse(files.get(args.path)||args.content);
    if(gyroPresetFixture.conflictNext){gyroPresetFixture.conflictNext=false;current.input.revision=args.expectedInputRevision+1;files.set(args.path,JSON.stringify(current));stamp++;gyroPresetFixture.writes.push({kind:'conflict',expected:args.expectedInputRevision,actual:current.input.revision});return {ok:false,reason:'revision-conflict',content:JSON.stringify(current)};}
@@ -487,7 +502,10 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='oem.keys.get'&&new URLSearchParams(location.search).get('radialRecorder')==='1')return {familyId:'simulator',supported:true,keys:[{keyId:'back1',label:'背键 1',backIndex:1,triggerCapability:'full',captureImplemented:true}]};
  if(cmd==='oem.keys.get')return {keys:[],devices:[],source:'preview',ready:true};
  if(shortcutSeed&&cmd==='summon.get')return {...shortcutNativeState};
- if(shortcutSeed&&cmd==='summon.set'){Object.assign(shortcutNativeState,args);return {...shortcutNativeState};}
+ if(shortcutSeed&&cmd==='summon.set'){
+  if(shortcutFeedback&&fixture().shortcutSyncFailure)throw Error('Shortcut native sync rejected');
+  Object.assign(shortcutNativeState,args);return {...shortcutNativeState};
+ }
  if(steamMouseSeed&&cmd==='summon.get')return {enabled:true,bDoubleMinimize:true,tdpShortcut:true,fpsShortcut:true,killGame:true,openKeyboard:true,returnDesktop:true,mouseToggle:true,mouseBackend:steamMouseSeed==='legacy-steam'?'steam':fixture()?.mouseModeState?.backend??'joyxoff'};
  if(cmd==='summon.get')return {enabled:true,bDoubleMinimize:true,tdpShortcut:true,fpsShortcut:true,killGame:true,openKeyboard:true,returnDesktop:true,mouseToggle:true};
  if(cmd==='gamepad.feedbackCapabilities')return {ledAvailable:true,brightnessAvailable:true,vibrationAvailable:true,familySupportsLighting:true,lightingBackendImplemented:true,physicalPrimarySlot:0,supportsSecondColor:true,ledEffects:['solid','breathing','rainbow'],ledPresets:[],vibrationReason:'ok',ledReason:'ok'};

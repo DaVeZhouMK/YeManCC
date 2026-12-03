@@ -38,7 +38,7 @@ import {
  *   keyboard.* 规则由规则表真实执行。
  */
 // 2026-10-05：快捷开关与规则编辑共用同一张卡，页面负责原有编辑器生命周期。
-const emit = defineEmits<{ (e: 'open-editor'): void }>();
+const emit = defineEmits<{ (e: 'open-editor', event: MouseEvent): void }>();
 const props = withDefaults(defineProps<{ steamDeckActive?: boolean; persona?: string; previewTarget?: HTMLElement | null; previewActive?: boolean; mouseSettingsOnly?: boolean; disabled?: boolean }>(), { steamDeckActive: false, persona: 'xbox', previewActive: true });
 const PAGE_SIZE = 8;
 const SYNC_EVENT = 'ipc:controller-shortcuts.updated';
@@ -229,7 +229,7 @@ onBeforeUnmount(() => {
       <h3 class="card-title"><InlineIcon name="keyboard" /> 手柄快捷操作</h3>
       <div class="shortcut-header-actions">
         <span class="shortcut-count" :class="{ on: enabledCount > 0 }" role="status" aria-atomic="true">{{ enabledCount }}/{{ visibleRules.length }} 已启用</span>
-        <button type="button" class="shortcut-editor-open" aria-haspopup="dialog" @click="emit('open-editor')">打开编辑器</button>
+        <button type="button" class="shortcut-editor-open" aria-haspopup="dialog" data-key-feedback-own-cue @click="emit('open-editor', $event)">打开编辑器</button>
       </div>
     </div>
     <Teleport :to="props.previewTarget || 'body'" :disabled="!props.previewTarget"><GamepadVisualizer :presentation-active="previewActive" :show-test-mode="false" :persona="props.persona" :settings="gamepad" :highlight-buttons="highlightedButtons" :oem-keys="oemKeys" :highlight-oem-keys="highlightedOemKeys" minimum-press-feedback match-steam-deck-height /></Teleport>

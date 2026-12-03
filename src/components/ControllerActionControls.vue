@@ -4,7 +4,7 @@ withDefaults(defineProps<{ name: string; enabled: boolean; disabled?: boolean }>
 const emit = defineEmits<{
   (event: 'toggle'): void;
   (event: 'remove'): void;
-  (event: 'cancel'): void;
+  (event: 'cancel', activation: MouseEvent): void;
 }>();
 </script>
 
@@ -16,7 +16,7 @@ const emit = defineEmits<{
     </div>
     <div class="action-control-buttons">
       <button type="button" class="action-delete" :disabled="disabled" @click="emit('remove')">删除动作</button>
-      <button type="button" class="action-manage-cancel" :aria-label="`取消${name}的动作操作`" :disabled="disabled" @click="emit('cancel')"><strong class="action-cancel-key" aria-hidden="true">B</strong> 取消</button>
+      <button type="button" class="action-manage-cancel" data-key-feedback-own-cue :aria-label="`取消${name}的动作操作`" :disabled="disabled" @click="emit('cancel', $event)"><strong class="action-cancel-key" aria-hidden="true">B</strong> 取消</button>
     </div>
   </div>
 </template>

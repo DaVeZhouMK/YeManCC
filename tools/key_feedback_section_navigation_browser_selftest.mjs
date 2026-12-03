@@ -348,6 +348,89 @@ async function customTouchSwitches(page,input,expected,power){
   power.splice(0,power.length,4,3,12);
 }
 let browser;
+async function shortcutEditorFeedback(page,input,expected){
+  const opener=page.getByRole('button',{name:'打开编辑器'});
+  const editor=page.getByRole('dialog',{name:'自定义快捷规则编辑器'});
+  const unsaved=page.getByRole('dialog',{name:'退出前保存修改'});
+  const action=name=>editor.locator('[data-editor-action="'+name+'"]');
+  const rule=editor.locator('[data-rule-id="feedback-rule"]');
+  const manage=editor.locator('[data-gp-modal="controller-action-management"]');
+  const parameter=editor.getByRole('switch',{name:/线性加速/});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const saved=()=>page.evaluate(()=>window.__shortcutFixture.read().input);
+  const open=async()=>{
+    await opener.focus();
+    assert.deepEqual(await input('confirm'),expected('ShowModal'));
+    await rule.waitFor();
+    await parameter.waitFor();
+  };
+  await open();
+  await input('back');
+  await editor.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),expected('HideModal'));
+  await open();
+  await rule.focus();
+  assert.deepEqual(await input('confirm'),expected('ShowModal'));
+  await manage.getByRole('switch').waitFor();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.ok(await manage.evaluate(el=>el.contains(document.activeElement)));
+  await manage.getByRole('switch').focus();
+  assert.deepEqual(await input('confirm'),expected('ToggleOff'));
+  assert.deepEqual(await input('back'),expected('HideModal'));
+  assert.ok(await rule.evaluate(el=>el===document.activeElement));
+  assert.deepEqual(await input('confirm'),expected('ShowModal'));
+  await manage.getByRole('switch').focus();
+  assert.deepEqual(await input('confirm'),expected('ToggleOn'));
+  await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  await manage.locator('.action-manage-cancel').tap();
+  assert.deepEqual(await sounds(),expected('HideModal'));
+  await parameter.focus();
+  const before=await saved();
+  assert.deepEqual(await input('confirm'),expected('ToggleOff'));
+  assert.equal((await saved()).revision,before.revision,'A draft toggle does not write');
+
+  await page.evaluate(()=>{window.__fixture.scrollSaveDelay=700;window.__fixture.shortcutSyncFailure=true;});
+  await action('apply').focus();
+  assert.deepEqual(await input('confirm'),[],'No confirmation before the write and native sync');
+  assert.deepEqual(await input('back'),[],'Busy editor owns B but cannot exit');
+  await editor.getByText(/默认快捷开关未同步/).waitFor();
+  assert.deepEqual(await sounds(),[]);
+  assert.equal((await saved()).buttonMapping.rules.shortcutRules[0].params.linearAcceleration,false);
+
+  await page.evaluate(()=>{window.__fixture.shortcutSyncFailure=false;});
+  await action('apply').focus();
+  assert.deepEqual(await input('confirm'),[]);
+  await page.evaluate(()=>window.dispatchEvent(new Event('ipc:window.hidden')));
+  await editor.getByText(/全局规则已保存/).waitFor();
+  assert.deepEqual(await sounds(),[],'An old presentation cannot regain a save cue');
+  await page.evaluate(()=>{window.dispatchEvent(new Event('ipc:window.shown'));window.dispatchEvent(new Event('ipc:window.focus'));});
+  assert.deepEqual(await input('back',[2,2,9]),[],'Old B closes without an audio request');
+  await page.locator('.editor-overlay').waitFor({state:'detached'});
+
+  await open();
+  await parameter.focus();
+  assert.deepEqual(await input('confirm'),expected('ToggleOn'));
+  assert.deepEqual(await input('back'),expected('ShowModal'));
+  await unsaved.locator('[data-close-choice="save"]').focus();
+  assert.deepEqual(await input('confirm'),[]);
+  assert.deepEqual(await input('back'),[],'Saving and closing cannot accept a second B');
+  await editor.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Save and exit emits one confirmation and no closing cue');
+
+  await open();
+  await parameter.focus();
+  assert.deepEqual(await input('confirm'),expected('ToggleOff'));
+  await page.evaluate(()=>{window.__fixture.shortcutRemoteDelete=true;});
+  await action('apply').focus();
+  assert.deepEqual(await input('confirm'),[]);
+  await editor.getByText(/当前草稿已保留/).waitFor();
+  assert.equal(await parameter.getAttribute('aria-checked'),'false');
+  assert.deepEqual((await saved()).buttonMapping.rules.shortcutRules,[],'Conflicting remote data is not overwritten');
+  assert.deepEqual(await sounds(),[],'A conflict must never emit success');
+  await page.evaluate(()=>window.__unmount());
+  await editor.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),[],'Teardown cannot create a closing sound');
+}
 async function radialEditorFeedback(page,input,expected){
   const entry=page.locator('[data-radial-edit]');
   const modal=page.getByRole('dialog',{name:'编辑触摸轮盘'});
@@ -450,20 +533,26 @@ async function radialEditorFeedback(page,input,expected){
   const record=modal.locator('[data-radial-record]');
   await page.waitForFunction(()=>window.__editorWidthFixture.owner.startsWith('radial-editor-'));
   await record.focus();
-  await input('confirm');
+  const recordOpening=await input('confirm');
   await page.locator('.editor-overlay').waitFor();
   await page.waitForFunction(()=>window.__editorWidthFixture.owner.startsWith('controller-editor-'));
   await page.locator('.editor-save-state').filter({hasText:'正在新建'}).waitFor();
+  assert.ok(recordOpening.length<=1);
+  assert.deepEqual(await sounds(),expected('ShowModal'),'Recorder presentation, not the parent button, owns the cue');
   const unsaved=page.getByRole('dialog',{name:'退出前保存修改'});
-  assert.deepEqual(await input('back'),[],'The recorder draft keeps the parent closing cue silent');
+  assert.deepEqual(await input('back'),expected('ShowModal'),'Only the unsaved prompt opens');
   await unsaved.waitFor();
-  assert.deepEqual(await input('back'),[]);
+  await unsaved.locator('[data-close-choice="save"]').focus();
+  assert.deepEqual(await input('confirm'),[],'An unfinished input cannot be saved and must stay silent');
+  await unsaved.getByRole('alert').waitFor();
+  assert.deepEqual(await input('back'),expected('HideModal'));
   await unsaved.waitFor({state:'detached'});
-  await input('back');
+  assert.deepEqual(await input('back'),expected('ShowModal'));
   const discardRecorder=unsaved.getByRole('button',{name:'放弃变动并退出'});
   await discardRecorder.focus();
-  assert.deepEqual(await input('confirm'),expected('DefaultOk'),'Only the recorder discard action can play');
+  await input('confirm');
   await page.locator('.editor-overlay').waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),expected('HideModal'),'Discard closes only the recorder branch; no stacked close cue');
   await page.waitForFunction(()=>document.activeElement?.matches('[data-radial-record]'));
   assert.equal(await modal.count(),1);
   assert.deepEqual(await input('back'),expected('HideModal'));
@@ -626,7 +715,7 @@ async function monitorEditorFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/button-mapping'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','simulation'],['/rtss'],['/radial']]){
+  for(const height of [720,800])for(const [route,mode] of [['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','simulation'],['/rtss'],['/radial']]){
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];
@@ -636,6 +725,7 @@ try{
       const controller=route==='/button-mapping';
       const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:mode&&mode!=='simulation'?'dedicated':'global'});
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
+      if(mode==='shortcuts'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
       await page.goto(`http://127.0.0.1:${server.address().port}/product.html?${params}`);
       await page.waitForFunction(()=>window.__previewReady);
       await page.evaluate(()=>{
@@ -657,8 +747,8 @@ try{
         return f.sounds.slice();
       },{action,stamp,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
-      if(route==='/rtss'||route==='/radial'){
-        await (route==='/rtss'?monitorEditorFeedback:radialEditorFeedback)(page,input,expected);
+      if(route==='/rtss'||route==='/radial'||mode==='shortcuts'){
+        await (mode==='shortcuts'?shortcutEditorFeedback:route==='/rtss'?monitorEditorFeedback:radialEditorFeedback)(page,input,expected);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
         cases.push(name);
