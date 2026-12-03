@@ -21,5 +21,6 @@ export default {
 };
 
 export const readSettingsSection = async () => ({});
+export const readKeyFeedbackConfig = async () => null;
 export const getSettingsRecoveryState = () => ({ status: 'ready' });
 export const saveSettingsSection = async () => { throw new Error('Unexpected fixture settings write'); };

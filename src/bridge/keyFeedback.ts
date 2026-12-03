@@ -2,6 +2,7 @@ import { nextTick } from 'vue';
 import { emitNativeEvent } from './ipc';
 import { getSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
 import { isGamepadActivation } from '@/gamepad/activationEvidence';
+import { topGamepadModal } from '@/gamepad/controlScope';
 
 export type KeyFeedbackCue = 'ShowModal' | 'HideModal' | 'PagedNavigation' | 'ToggleOn' | 'ToggleOff' |
   'SliderUp' | 'SliderDown' | 'ChangeTabs' | 'InnerTabs' | 'DefaultOk' | 'OpenSideMenu' | 'CloseSideMenu' | 'BasicNav' | 'FailedNav';
@@ -216,8 +217,9 @@ export function feedbackOnSwitch(event: MouseEvent, expected: boolean, read: () 
     if (!pending) return;
     pending = false;
     void nextTick(() => {
-      if (target.isConnected && read() === expected && visibleFeedbackTarget(target))
-        sendKeyFeedback(expected ? 'ToggleOn' : 'ToggleOff', target, power);
+      if (!target.isConnected || read() !== expected || !visibleFeedbackTarget(target)) return;
+      const modal = topGamepadModal(target.getRootNode() as Document | ShadowRoot);
+      if (!modal || modal.contains(target)) sendKeyFeedback(expected ? 'ToggleOn' : 'ToggleOff', target, power);
     });
   }, power);
 }

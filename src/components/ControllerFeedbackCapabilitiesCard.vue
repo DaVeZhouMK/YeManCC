@@ -252,12 +252,12 @@ async function refreshCapabilities(showLoading = false, epoch = feedbackEpoch): 
   clampPresetToCaps();
 }
 
-async function saveFeedback(): Promise<boolean> {
+async function saveFeedback(patch: { lighting?: Partial<LightingSettings>; vibrationStrength?: number }): Promise<boolean> {
   if (!feedbackActive || ayaLightingLoading.value) return false;
   const epoch = feedbackEpoch, request = ++feedbackSaveRequest;
   feedbackSavePending = true;
   try {
-    await saveSettingsSection('gamepad', { feedback: settings.value });
+    await saveSettingsSection('gamepad', { feedback: patch });
     if (currentFeedbackSession(epoch) && request === feedbackSaveRequest) feedbackSaveIssue.value = '';
     return true;
   } catch {
@@ -336,69 +336,59 @@ async function applyLed(): Promise<void> {
   }
 }
 
-async function onOwnership(value: string | number): Promise<void> {
-  if (!feedbackActive || ownershipBusy.value || !ayaFeedback.value || ayaLightingLoading.value || !ledAvailable.value) return;
-  if (value !== 'ymcc' && value !== 'oem') return;
+async function onOwnership(value: string | number, accepted: () => void): Promise<void> {
+  if (!ayaFeedback.value || (value !== 'ymcc' && value !== 'oem')) return;
   if (value === 'oem' && caps.value.oemRestoreAvailable !== true) return;
-  const epoch = feedbackEpoch, previous = settings.value.lighting.ownership;
-  if (applyTimer !== undefined) { window.clearTimeout(applyTimer); applyTimer = undefined; }
-  ++ledApplyRequest;
-  settings.value.lighting.ownership = value;
-  ownershipBusy.value = true;
-  try {
-    // Persist intent before applying. Unlike best-effort slider writes, failure
-    // here must not claim a policy that startup/recovery cannot restore.
-    if (!await saveFeedback()) throw new Error('feedback-save-unconfirmed');
-    if (!currentFeedbackSession(epoch)) return;
-    await applyLed();
-  } catch {
-    settings.value.lighting.ownership = previous;
-    if (currentFeedbackSession(epoch)) status.value = '灯光来源保存失败，未发送本次切换请求，请手动重试。';
-  } finally { ownershipBusy.value = false; }
+  await commitLighting('ownership', value, accepted);
 }
-async function onLightingChanged(): Promise<void> {
-  if (!feedbackActive) return;
+async function onLightingChanged(patch: Partial<LightingSettings>): Promise<void> {
+  if (!feedbackActive || ownershipBusy.value) return;
   const epoch = feedbackEpoch;
-  await saveFeedback();
+  Object.assign(settings.value.lighting, patch);
+  await saveFeedback({ lighting: patch });
   if (currentFeedbackSession(epoch)) scheduleLedApply();
 }
-async function onEnabled(value: boolean): Promise<void> {
-  if (!ayaFeedback.value) {
-    settings.value.lighting.enabled = value;
-    await onLightingChanged();
-    return;
+async function commitLighting<K extends keyof LightingSettings>(field: K, value: LightingSettings[K], accepted: () => void) {
+  if (!feedbackActive || !feedbackLoaded.value || !ledAvailable.value || capsLoading.value || ownershipBusy.value) return;
+  const light = settings.value.lighting;
+  if (light[field] === value || (field !== 'ownership' && (oemLightingSelected.value || (field !== 'enabled' && !light.enabled)))) return;
+  const epoch = feedbackEpoch;
+  const direct = field === 'ownership' || (field === 'enabled' && ayaFeedback.value);
+  const bestEffort = field === 'enabled' && !direct;
+  if (direct) {
+    if (applyTimer !== undefined) { window.clearTimeout(applyTimer); applyTimer = undefined; }
+    ++ledApplyRequest;
   }
-  if (!feedbackActive || ayaLightingLoading.value || !ledAvailable.value || ownershipBusy.value || oemLightingSelected.value) return;
-  const epoch = feedbackEpoch, previous = settings.value.lighting.enabled;
-  if (applyTimer !== undefined) { window.clearTimeout(applyTimer); applyTimer = undefined; }
-  ++ledApplyRequest;
-  settings.value.lighting.enabled = value;
   ownershipBusy.value = true;
-  // Commit the explicit switch before writing; the slider debounce is not a switch receipt.
+  let saved = false;
   try {
-    const saved = await saveFeedback();
-    if (!saved) settings.value.lighting.enabled = previous;
+    const patch: Partial<LightingSettings> = { [field]: value };
+    // Native wake consumes the saved preset ID directly, not the UI fallback.
+    if (field === 'mode' && value === 'preset') patch.presetId = light.presetId;
+    saved = await saveFeedback({ lighting: patch });
+    if (saved || bestEffort) settings.value.lighting[field] = value;
     if (!currentFeedbackSession(epoch)) return;
-    if (!saved) {
-      status.value = '灯光开关未保存，未发送本次灯光请求。';
-      return;
+    if (direct) {
+      if (saved) await applyLed();
+      else status.value = field === 'ownership' ? '灯光来源保存失败，未发送本次切换请求，请手动重试。' : '灯光开关未保存，未发送本次灯光请求。';
     }
-    await applyLed();
-  } finally {
-    ownershipBusy.value = false;
-  }
+  } finally { ownershipBusy.value = false; }
+  if (!currentFeedbackSession(epoch)) return;
+  if (saved) accepted();
+  if (!direct && (saved || bestEffort)) scheduleLedApply();
 }
-function onOff(value: boolean): void { settings.value.lighting.off = !value; void onLightingChanged(); } // B1-ext: 模型正向（开=!off）
-function onPreset(value: string | number): void { settings.value.lighting.presetId = String(value); void onLightingChanged(); }
-function onMode(value: string | number): void { settings.value.lighting.mode = String(value); void onLightingChanged(); }
-function onColor(value: string | number): void { settings.value.lighting.color = String(value); void onLightingChanged(); }
-function onColor2(value: string | number): void { settings.value.lighting.color2 = String(value); void onLightingChanged(); }
+function chooseLighting(field: 'presetId' | 'mode' | 'color' | 'color2', value: string | number, accepted: () => void) {
+  const options = field === 'mode' ? effectOptions.value : field === 'presetId' ? presetOptions.value : colorOptions.value;
+  if (typeof value !== 'string' || !options.some(option => option.value === value)) return;
+  if (field === 'presetId' && settings.value.lighting.mode !== 'preset') return;
+  if (field === 'color' && settings.value.lighting.mode === 'preset') return;
+  if (field === 'color2' && !(presetSecondColor.value || (supportsSecondColor.value && settings.value.lighting.mode !== 'preset'))) return;
+  return commitLighting(field, value, accepted);
+}
 function onBrightness(value: number): void {
-  settings.value.lighting.brightness = value;
-  if (settings.value.lighting.off) settings.value.lighting.off = false; // 手动调亮度即恢复
-  void onLightingChanged();
+  void onLightingChanged(settings.value.lighting.off ? { brightness: value, off: false } : { brightness: value });
 }
-function onSpeed(value: number): void { settings.value.lighting.speed = value; void onLightingChanged(); }
+function onSpeed(value: number): void { void onLightingChanged({ speed: value }); }
 
 const strengthRow = ref<HTMLElement | null>(null);
 let strengthEditStart: number | undefined;
@@ -411,7 +401,7 @@ function cancelStrengthEdit(): void {
 }
 function commitStrength(): void {
   strengthEditStart = undefined;
-  void saveFeedback();
+  void saveFeedback({ vibrationStrength: settings.value.vibrationStrength });
 }
 function onStrength(value: number): void {
   settings.value.vibrationStrength = value;
@@ -523,7 +513,7 @@ onBeforeUnmount(deactivateFeedback);
           <span class="field-label">灯光来源</span>
           <Dropdown :model-value="settings.lighting.ownership" :options="ownershipOptions"
             aria-label="灯光来源" :disabled="capsLoading || ayaLightingLoading || ownershipBusy || !ledAvailable"
-            color="accent" @update:model-value="onOwnership" />
+            color="accent" :commit="onOwnership" />
         </div>
         <p v-if="oemLightingSelected" class="unavailable-hint">
           {{ caps.sharedChargeIndicatorDeclared ? '本机手册声明摇杆灯兼作充电显示。' : '本机充电灯是否共用灯位尚未确认。' }}
@@ -536,8 +526,8 @@ onBeforeUnmount(deactivateFeedback);
           <Toggle
             :model-value="settings.lighting.enabled"
             :label="capsLoading || (ayaLightingLoading && !feedbackLoadFailed) ? '加载中' : '启用控制'"
-            :disabled="capsLoading || ayaLightingLoading || !ledAvailable || ownershipBusy"
-            @update:model-value="onEnabled"
+            :disabled="capsLoading || !feedbackLoaded || !ledAvailable || ownershipBusy"
+            :commit="(value, accepted) => commitLighting('enabled', value, accepted)"
           />
         </div>
         <!-- 灯光亮度 = HC LEDBrightness 归零：接管中把亮度降为 0（灯灭），效果保持。
@@ -548,7 +538,7 @@ onBeforeUnmount(deactivateFeedback);
             :model-value="!settings.lighting.off"
             label="灯光亮度"
             :disabled="capsLoading || !ledAvailable || ownershipBusy || !settings.lighting.enabled"
-            @update:model-value="onOff"
+            :commit="(value, accepted) => commitLighting('off', !value, accepted)"
           />
         </div>
         <template v-if="!capsLoading && !ayaLightingLoading && ledAvailable">
@@ -557,14 +547,15 @@ onBeforeUnmount(deactivateFeedback);
             <Dropdown
               :model-value="settings.lighting.mode"
               :options="effectOptions"
+              aria-label="灯光效果"
               :disabled="ownershipBusy || !settings.lighting.enabled"
               color="accent"
-              @update:model-value="onMode"
+              :commit="(value, accepted) => chooseLighting('mode', value, accepted)"
             />
           </div>
           <div v-if="settings.lighting.mode === 'preset'" class="setting-field preset-field" :class="{ muted: !settings.lighting.enabled }">
             <span class="field-label">灯光预设</span>
-            <Dropdown :model-value="settings.lighting.presetId" :options="presetOptions" :disabled="ownershipBusy || !settings.lighting.enabled" color="accent" @update:model-value="onPreset" />
+            <Dropdown :model-value="settings.lighting.presetId" :options="presetOptions" aria-label="灯光预设" :disabled="ownershipBusy || !settings.lighting.enabled" color="accent" :commit="(value, accepted) => chooseLighting('presetId', value, accepted)" />
           </div>
           <p v-if="caps.presetDeclared && caps.presetImplemented === false" class="unavailable-hint">此机型的灯光预设暂不可用。</p>
           <div v-if="settings.lighting.mode !== 'preset'" class="setting-field color-field" :class="{ muted: !settings.lighting.enabled }">
@@ -574,7 +565,8 @@ onBeforeUnmount(deactivateFeedback);
               :options="colorOptions"
               :disabled="ownershipBusy || !settings.lighting.enabled"
               color="accent"
-              @update:model-value="onColor"
+              :aria-label="splitColorEffect ? '左侧颜色' : '主颜色'"
+              :commit="(value, accepted) => chooseLighting('color', value, accepted)"
             />
           </div>
           <div v-if="(supportsSecondColor && settings.lighting.mode !== 'preset') || presetSecondColor" class="setting-field color-field" :class="{ muted: !settings.lighting.enabled }">
@@ -584,7 +576,8 @@ onBeforeUnmount(deactivateFeedback);
               :options="colorOptions"
               :disabled="ownershipBusy || !settings.lighting.enabled"
               color="accent"
-              @update:model-value="onColor2"
+              :aria-label="splitColorEffect ? '右侧颜色' : presetSecondColor ? '标志与功能键颜色' : '副颜色'"
+              :commit="(value, accepted) => chooseLighting('color2', value, accepted)"
             />
           </div>
           <p v-if="splitColorEffect" class="unavailable-hint lighting-effect-hint">当前氛围为左右分区固定配色，可分别调整；不会随屏幕或时间自动变色。</p>

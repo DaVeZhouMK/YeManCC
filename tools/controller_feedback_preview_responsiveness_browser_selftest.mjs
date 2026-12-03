@@ -10,9 +10,9 @@ import { createServer } from 'node:http';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 assert(process.argv[2], 'Pass a fresh evidence directory');
 const out = path.resolve(process.argv[2]), baseline = process.argv.includes('--baseline');
-const selectedIndex=process.argv.indexOf('--case'),persistenceSelected=selectedIndex>=0&&process.argv[selectedIndex+1]==='feedback-persistence',previewPowerSelected=selectedIndex>=0&&process.argv[selectedIndex+1]==='preview-power',ayaVibrationSelected=selectedIndex>=0&&!persistenceSelected&&!previewPowerSelected;
+const selectedIndex=process.argv.indexOf('--case'),persistenceSelected=selectedIndex>=0&&process.argv[selectedIndex+1]==='feedback-persistence',previewPowerSelected=selectedIndex>=0&&process.argv[selectedIndex+1]==='preview-power',keyFeedbackSelected=process.argv[selectedIndex+1]==='settings-key-feedback'&&selectedIndex>=0,ayaVibrationSelected=selectedIndex>=0&&!persistenceSelected&&!previewPowerSelected&&!keyFeedbackSelected;
 const manualVibrationSelected=ayaVibrationSelected&&process.argv[selectedIndex+1]==='manual-vibration';
-if(selectedIndex>=0)assert(['aya-vibration','manual-vibration','feedback-persistence','preview-power'].includes(process.argv[selectedIndex+1])&&!baseline,'Unknown or baseline-only selected feedback case');
+if(selectedIndex>=0)assert(['aya-vibration','manual-vibration','feedback-persistence','preview-power','settings-key-feedback'].includes(process.argv[selectedIndex+1])&&!baseline,'Unknown or baseline-only selected feedback case');
 const sourceOverrides = new Map();
 for (const [option, relative] of [['--card-source', 'src/components/ControllerFeedbackCapabilitiesCard.vue'], ['--artwork-source', 'src/components/ControllerVectorArtwork.ts'], ['--visualizer-source', 'src/components/GamepadVisualizer.vue']]) {
   const index = process.argv.indexOf(option);
@@ -54,7 +54,9 @@ const mocks = {
   '@/bridge/yeman': `export async function summonGet(){return {enabled:true}};`,
   '@/robust/frontendDiagnostics': `export function reportFrontendTrace(){};export function observeGamepadOverlaySessionEntry(){};`,
   '@/bridge/settingsRepository': `export function getSettingsRecoveryState(){return {persisted:true}};export async function loadSettings(){return structuredClone(window.f.settings)};
-export async function saveSettingsSection(section,value){const state=window.f,snapshot=JSON.parse(JSON.stringify(value));state.saved.push({section,value:snapshot});const reply=state.saveReplies?.shift();if(reply?.deferred)await new Promise((resolve,reject)=>state.pendingSaves.push({resolve,reject}));if(reply?.reject)throw Error('MEMORY_SETTINGS_WRITE_UNCONFIRMED');state.settings[section]=snapshot;state.committed.push({section,value:snapshot})};`,
+export async function saveSettingsSection(section,value){const state=window.f,snapshot=JSON.parse(JSON.stringify(value));state.saved.push({section,value:snapshot});const reply=state.saveReplies?.shift();if(reply?.deferred)await new Promise((resolve,reject)=>state.pendingSaves.push({resolve,reject}));if(reply?.reject)throw Error('MEMORY_SETTINGS_WRITE_UNCONFIRMED');
+const old=state.settings[section].feedback;state.settings[section].feedback={...old,...snapshot.feedback,lighting:{...old.lighting,...snapshot.feedback.lighting}};
+state.committed.push({section,value:structuredClone(state.settings[section])})};`,
 };
 const feedbackReportArg=process.argv.indexOf('--native-feedback-report');
 const nativeFeedback=feedbackReportArg>=0?JSON.parse(source(path.resolve(process.argv[feedbackReportArg+1]))):null;
@@ -69,6 +71,14 @@ import {OEM_EMPTY_SNAPSHOT,normalizeOemKeysSnapshot} from './src/bridge/controll
 import {CONTROLLER_DIAGRAMS} from './src/bridge/controllerDeviceDiagram';
 import {EDIT_REPEAT_BASE_MS} from './src/gamepad/sliderRepeat';
 import {responsivenessAudit} from './src/gamepad/engine';window.__engine=responsivenessAudit;
+import {bindKeyFeedbackDocument,readKeyFeedback,publishKeyFeedbackSettings,withKeyFeedbackInputPower} from './src/bridge/keyFeedback';
+import {getSharedPowerLifecycle,onSharedPowerLifecycle,sharedPowerWriteScope} from './src/bridge/powerLifecycleState';
+import BugReport from './src/components/BugReportSettings.vue';
+import {startBugReports} from './src/bug-report/client';
+window.startSounds=()=>{window.__stopSounds=onSharedPowerLifecycle(()=>{});bindKeyFeedbackDocument('settings-fixture',readKeyFeedback({sound:true}));};
+window.soundScope=()=>sharedPowerWriteScope(getSharedPowerLifecycle());
+window.setSound=sound=>publishKeyFeedbackSettings(readKeyFeedback({sound}));
+window.sendInput=async action=>{withKeyFeedbackInputPower([3,2,10],undefined,()=>responsivenessAudit.command(action));await nextTick()};
 window.__nodeReads=0;
 // Instrument the actual declarative model in memory; count renderer reads without editing product sources.
 function count(nodes){for(const node of nodes){const attrs=node.attrs;Object.defineProperty(node,'attrs',{get(){window.__nodeReads++;return attrs}});count(node.children||[])}}
@@ -77,13 +87,15 @@ let app;window.__tick=nextTick;window.__tdpRepeat=EDIT_REPEAT_BASE_MS;
 window.unmount=async()=>{app?.unmount();app=null;await nextTick()};
 window.mount=async(mode,persona='steamdeck',keepAlive=false,feedback={})=>{await window.unmount();
 window.f={calls:[],vibrations:[],vibrationReplies:[],pendingVibrations:[],saved:[],committed:[],saveReplies:[],pendingSaves:[],applies:[],persistenceTest:feedback.persistenceTest===true,caps:{machineFamily:feedback.family,deviceClass:feedback.deviceClass,ledAvailable:feedback.led===true,brightnessAvailable:feedback.led===true,ledEffects:feedback.led?['solid']:[],oemRestoreAvailable:feedback.oemRestore===true,vibrationAvailable:true,physicalPrimarySlot:0},settings:{gamepad:{feedback:{vibrationStrength:feedback.strength??30,lighting:{enabled:false,off:false,mode:'solid',presetId:'',color:'#2ea6ff',color2:'#9d7cff',speed:55,brightness:65}}}}};
+if(feedback.presets){window.f.caps.ledEffects.push('preset');window.f.caps.ledPresets=[{id:'first',label:'预设一'},{id:'second',label:'预设二'}];window.f.caps.presetSupportsSecondColor=true;}
+if(mode==='bug'){localStorage.clear();startBugReports(()=>null,{async read(){return {enabled:true,hours:24}},async write(value){const f=window.f;f.saved.push(value);if(f.saveReplies.shift()?.deferred)await new Promise((resolve,reject)=>f.pendingSaves.push({resolve,reject}));f.committed.push(value)}})}
 const shown=ref(true),active=ref(true),reference=ref(30),highlight=ref([]),oem=ref(OEM_EMPTY_SNAPSHOT);window.highlight=async v=>{highlight.value=v;await nextTick()};window.catalog=async v=>{oem.value=normalizeOemKeysSnapshot(v);await nextTick()};window.show=async value=>{shown.value=value;await nextTick()};window.present=async value=>{active.value=value;await nextTick()};
-app=createApp({setup(){return()=>{const card=()=>h(Card);return mode==='card'?(keepAlive?h(KeepAlive,null,()=>shown.value?card():null):card()):mode==='preview'?h(Visualizer,{settings:{},persona,presentationActive:active.value,showTestMode:false,minimumPressFeedback:true,matchSteamDeckHeight:true,highlightButtons:highlight.value,oemKeys:oem.value}):h(Slider,{modelValue:reference.value,'onUpdate:modelValue':v=>reference.value=v,min:0,max:100,step:1,label:'TDP reference',accelerate:true,repeatIntervalMs:EDIT_REPEAT_BASE_MS})}}});
+app=createApp({setup(){return()=>{const card=()=>h(mode==='bug'?BugReport:Card);return mode==='card'||mode==='bug'?(keepAlive?h(KeepAlive,null,()=>shown.value?card():null):card()):mode==='preview'?h(Visualizer,{settings:{},persona,presentationActive:active.value,showTestMode:false,minimumPressFeedback:true,matchSteamDeckHeight:true,highlightButtons:highlight.value,oemKeys:oem.value}):h(Slider,{modelValue:reference.value,'onUpdate:modelValue':v=>reference.value=v,min:0,max:100,step:1,label:'TDP reference',accelerate:true,repeatIntervalMs:EDIT_REPEAT_BASE_MS})}}});
 app.mount('#app');await nextTick();await nextTick()};
 window.mount('card');`;
 const plugin = { name: 'feedback-preview-fixture', setup(b) {
   b.onResolve({ filter: /.*/ }, a => {
-    if (a.path === './ipc' && /(?:api|powerLifecycleState)\.ts$/.test(a.importer)) return { path: '@/bridge/ipc', namespace: 'memory' };
+    if (a.path === './ipc' && /(?:api|keyFeedback|powerLifecycleState)\.ts$/.test(a.importer)) return { path: '@/bridge/ipc', namespace: 'memory' };
     if (a.path in mocks) return { path: a.path, namespace: 'memory' };
   });
   b.onLoad({ filter: /.*/, namespace: 'memory' }, a => ({ contents: mocks[a.path], loader: 'ts', resolveDir: repo }));
@@ -100,6 +112,7 @@ const plugin = { name: 'feedback-preview-fixture', setup(b) {
   });
   b.onLoad({ filter: /\.(ts|json)$/ }, a => {
     let contents=source(a.path);
+    if(keyFeedbackSelected&&a.path.replaceAll('\\','/').endsWith('/src/bug-report/availability.ts'))contents='export const BUG_REPORTING_AVAILABLE=true;';
     if(a.path.replaceAll('\\','/').endsWith('/src/gamepad/engine.ts')) contents+=`\nconst auditOptions={router:{currentRoute:{value:{path:'/button-mapping'}},push:async()=>{}}} as any;
 export const responsivenessAudit={command:(action:NativeUiAction)=>dispatchNativeUiAction(auditOptions,action),editing:()=>sliderEditMode,reset:()=>{sliderEditMode=false;resetSliderCadence()},repeat:(now:number,right:boolean)=>microAdjustSlider(now,!right,right,false,false)};`;
     return {contents,loader:a.path.endsWith('.json')?'json':'ts',resolveDir:path.dirname(a.path)};
@@ -122,14 +135,117 @@ try {
     catch (error) { if (attempt >= 31 || !['EADDRINUSE', 'EACCES'].includes(error.code)) throw error; }
   }
   browser = await chromium.launch({ headless: true, executablePath: process.env.YMCC_UI_BROWSER_EXE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' });
-  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, hasTouch: keyFeedbackSelected });
   page.on('pageerror', error => errors.push(error.message));
   await page.goto('http://127.0.0.1:' + server.address().port);
   async function mount(mode, persona, keepAlive) {
     await page.evaluate(async args => window.mount(...args), [mode, persona, keepAlive]);
     if (mode === 'card') await page.getByRole('slider', { name: '震动强度', exact: true }).waitFor({ state: 'visible' });
   }
-  if(previewPowerSelected){
+  if(keyFeedbackSelected){
+    const trace=()=>page.evaluate(()=>window.f.calls.filter(item=>item.cmd==='keyFeedback.sound').map(item=>item.args));
+    const clear=()=>page.evaluate(()=>{window.f.calls=window.f.calls.filter(item=>item.cmd!=='keyFeedback.sound')});
+    const expected=cue=>[{cue,document:'settings-fixture',power:[3,2,10]}];
+    const input=async action=>{await clear();await page.evaluate(action=>window.sendInput(action),action);return trace()};
+    const hold=()=>page.evaluate(()=>window.f.saveReplies.push({deferred:true}));
+    const pending=()=>page.waitForFunction(()=>window.f.pendingSaves.length===1);
+    const release=reject=>page.evaluate(reject=>{
+      const write=window.f.pendingSaves.shift();if(reject)write.reject(Error('REJECTED'));else write.resolve();
+    },reject);
+    const ready=async control=>{
+      await control.and(page.locator(':enabled')).waitFor({timeout:5000});
+      await page.evaluate(()=>new Promise(requestAnimationFrame));
+    };
+    const menu=page.locator('[role=listbox]:not([inert])');
+    const open=async control=>{await control.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));await menu.waitFor()};
+    const sounds=async cue=>{
+      await page.waitForFunction(()=>window.f.calls.some(item=>item.cmd==='keyFeedback.sound'));
+      assert.deepEqual(await trace(),expected(cue));
+    };
+    const focus=control=>control.evaluate(el=>el===document.activeElement);
+    const cover=()=>page.evaluate(()=>{
+      const panel=document.createElement('div');panel.dataset.gpModal='receipt-cover';
+      panel.style.cssText='position:fixed;inset:0;z-index:9999';document.body.append(panel);
+    });
+    const uncover=()=>page.locator('[data-gp-modal="receipt-cover"]').evaluate(el=>el.remove());
+    for(const height of [720,800]){
+      await page.setViewportSize({width:1280,height});await page.reload();
+      await page.waitForFunction(()=>window.f&&window.startSounds);
+      await page.evaluate(async()=>{await window.mount('bug','steamdeck',true);window.startSounds()});
+      await page.waitForFunction(()=>window.soundScope()?.join(',')==='3,2,10');
+      const auto=page.getByRole('switch',{name:'自动上传',exact:true});
+      const interval=page.getByRole('button',{name:'自动上传间隔',exact:true});
+      await ready(auto);await auto.focus();
+      assert.deepEqual(await input('nav-right'),expected('BasicNav'));assert.equal(await focus(interval),true);
+      await open(interval);assert.deepEqual(await input('confirm'),[]);
+      assert.equal(await page.evaluate(()=>window.f.saved.length),0);
+      await open(interval);assert.deepEqual(await input('back'),expected('DefaultOk'));assert.equal(await focus(interval),true);
+      await open(interval);await hold();
+      assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+      const chosen=(await menu.locator('[data-hl=true]').textContent()).trim();
+      assert.deepEqual(await input('confirm'),[]);await pending();assert.match(await interval.innerText(),/24 小时/);
+      await release(false);await ready(interval);assert.equal((await interval.innerText()).trim(),chosen);await sounds('DefaultOk');
+      await open(interval);await hold();await clear();
+      await menu.locator('[role=option][aria-selected=false]').first().tap();await pending();await release(true);await ready(interval);
+      assert.deepEqual(await trace(),[]);assert.equal((await interval.innerText()).trim(),chosen);
+      await auto.focus();await hold();assert.deepEqual(await input('confirm'),[]);await pending();
+      assert.equal(await auto.getAttribute('aria-checked'),'false','Opt-out is immediate even before its durable receipt');
+      await release(true);await ready(auto);assert.deepEqual(await trace(),[]);
+      assert.equal(await auto.getAttribute('aria-checked'),'false','A failed save must not resume sending');
+      await auto.focus();await hold();assert.deepEqual(await input('confirm'),[]);await pending();await release(false);await ready(auto);await sounds('ToggleOn');
+      await auto.focus();await hold();assert.deepEqual(await input('confirm'),[]);await pending();await cover();
+      await release(false);await ready(auto);assert.deepEqual(await trace(),[]);await uncover();
+      await auto.focus();assert.deepEqual(await input('confirm'),expected('ToggleOn'));
+      await auto.focus();assert.deepEqual(await input('confirm'),expected('ToggleOff'));
+      check(true,'Upload direction, original/B, held and rejected interval, fail-closed opt-out and modal suppression @'+height);
+
+      await page.evaluate(()=>window.mount('card','steamdeck',true,{family:'ayanero',led:true,oemRestore:true,presets:true,persistenceTest:true}));
+      const enable=page.getByRole('switch',{name:'启用控制',exact:true});
+      const lamp=page.getByRole('switch',{name:'灯光亮度',exact:true});
+      const source=page.getByRole('button',{name:'灯光来源',exact:true});
+      const mode=page.getByRole('button',{name:'灯光效果',exact:true});
+      const preset=page.getByRole('button',{name:'灯光预设',exact:true});
+      await ready(enable);await enable.focus();await hold();assert.deepEqual(await input('confirm'),[]);await pending();
+      assert.equal(await enable.getAttribute('aria-checked'),'false');
+      await release(false);await ready(enable);await sounds('ToggleOn');
+      const chooseColor=async (label,field)=>{
+        const control=page.getByRole('button',{name:label,exact:true});
+        await open(control);await hold();await clear();await menu.getByRole('option',{name:'暖白',exact:true}).tap();
+        await pending();assert.deepEqual(await trace(),[]);await release(false);await ready(control);await sounds('DefaultOk');
+        assert.deepEqual(await page.evaluate(()=>window.f.saved.at(-1).value.feedback),{lighting:{[field]:'#f4d89d'}});
+      };
+      await chooseColor('主颜色','color');
+      await open(mode);await hold();await clear();await menu.getByRole('option',{name:'预设',exact:true}).tap();
+      await pending();assert.deepEqual(await trace(),[]);assert.match(await mode.innerText(),/常亮/);
+      await release(false);await preset.waitFor();await sounds('DefaultOk');
+      assert.deepEqual(await page.evaluate(()=>window.f.saved.at(-1).value.feedback),{lighting:{mode:'preset',presetId:'first'}});
+      await chooseColor('标志与功能键颜色','color2');
+      await mode.focus();assert.deepEqual(await input('nav-down'),expected('BasicNav'));assert.equal(await focus(preset),true);
+      await open(preset);assert.deepEqual(await input('confirm'),[]);
+      await open(preset);await hold();assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+      assert.deepEqual(await input('confirm'),[]);await pending();assert.match(await preset.innerText(),/预设一/);
+      // Model a write by another settings owner while this patch is waiting.
+      await page.evaluate(()=>{window.f.settings.gamepad.feedback.vibrationStrength=91;window.f.settings.gamepad.feedback.lighting.color='#808080'});
+      await release(false);await ready(preset);await sounds('DefaultOk');
+      const saved=await page.evaluate(()=>({patch:window.f.saved.at(-1).value.feedback,feedback:window.f.settings.gamepad.feedback}));
+      assert.deepEqual(saved.patch,{lighting:{presetId:'second'}});assert.equal(saved.feedback.vibrationStrength,91);assert.equal(saved.feedback.lighting.color,'#808080');
+      await open(preset);await hold();assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+      assert.deepEqual(await input('confirm'),[]);await pending();await release(true);await ready(preset);
+      assert.match(await preset.innerText(),/预设二/);assert.deepEqual(await trace(),[]);
+      await lamp.focus();await hold();assert.deepEqual(await input('confirm'),[]);await pending();await release(false);await ready(lamp);await sounds('ToggleOff');
+      await open(source);await hold();assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+      assert.deepEqual(await input('confirm'),[]);await pending();await release(false);await ready(source);await sounds('DefaultOk');
+      assert.match(await source.innerText(),/原厂显示/);
+      assert.equal(await page.evaluate(()=>window.f.applies.at(-1).ownership),'oem');
+      await open(source);await hold();assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+      assert.deepEqual(await input('back'),expected('DefaultOk'));
+      await open(source);await hold();assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+      assert.deepEqual(await input('confirm'),[]);await pending();await page.evaluate(async()=>{await window.show(false);await window.show(true)});
+      await release(false);await ready(source);assert.match(await source.innerText(),/YMCC 灯效/);assert.deepEqual(await trace(),[]);
+      check(true,'Lighting applies accepted fields only, preserves adjacent settings, and suppresses rejected or retired confirmations @'+height);
+      await page.evaluate(async()=>{await window.unmount();window.__stopSounds()});
+    }
+  }else if(previewPowerSelected){
     await mount('preview','steamdeck');
     await page.clock.install();
     const old=[3,2,10],current=[3,3,12];
@@ -479,9 +595,14 @@ try {
       if(model[2]){
         await page.evaluate(()=>window.f.saveReplies=[{reject:true}]);
         await page.getByRole('switch',{name:'启用控制',exact:true}).click();
-        await page.waitForFunction(()=>window.f.applies.length===1);
-        check(/保存失败/.test(await saveText())&&/实体效果仍需手动确认/.test((await page.locator('.feedback-status').allTextContents()).join(' ')),'best-effort LED apply reports request and save outcomes separately '+label);
-        check(await page.evaluate(()=>window.f.applies[0].enabled===true&&window.f.committed.at(-1).value.feedback.lighting.enabled===false),'failed save cannot be presented as a committed lighting policy '+label);
+        if(model[0]==='ayanero'){
+          await page.locator('.feedback-status').filter({hasText:'灯光开关未保存'}).waitFor();
+          check(await page.evaluate(()=>window.f.applies.length===0&&window.f.committed.at(-1).value.feedback.lighting.enabled===false),'AYA does not apply a failed settings write '+label);
+        }else{
+          await page.waitForFunction(()=>window.f.applies.length===1);
+          check(/保存失败/.test(await saveText())&&/实体效果仍需手动确认/.test((await page.locator('.feedback-status').allTextContents()).join(' ')),'best-effort LED apply reports request and save outcomes separately '+label);
+          check(await page.evaluate(()=>window.f.applies[0].enabled===true&&window.f.committed.at(-1).value.feedback.lighting.enabled===false),'failed save cannot be presented as a committed lighting policy '+label);
+        }
       }
       check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1),'persistence feedback fits the handheld width '+label);
       if(model[0]==='onexplayer')await page.screenshot({path:path.join(out,model[1]+'-save-unconfirmed-'+height+'.png')});
