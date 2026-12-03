@@ -69895,8 +69895,14 @@ static void desktopMouseRefreshGameProof(const ymcc::mousePolicy::Context& conte
         auto cancellation=observeSharedPowerRevocation(power);
         const auto current=[&]{return cancellation&&!cancellation.cancelled()&&sharedPowerLifecycleCurrent(power)&&
             g_mousePolicyMode.load(std::memory_order_acquire)!=0&&mouseModeSelectedBackend()=="ymcc";};
-        if(current()&&!desktopMouseSourceKnownAbsent(power,GetTickCount64())&&!mouseModeSteamDeckBlocked())
-            nativeAutomaticGameDetection().sample(power,nullptr,current);
+        if(!current()||desktopMouseSourceKnownAbsent(power,GetTickCount64()))return;
+        // Another consumer may have refreshed the shared proof while this job waited.
+        const auto latest=g_gameValveObservation.load(std::memory_order_acquire);
+        const auto now=GetTickCount64();
+        if(latest&&now>=latest->qualificationObservedAt&&now-latest->qualificationObservedAt<refreshAgeMs&&
+           desktopMouseGameClear(latest.get(),now,g_gameRulesEpoch.load(std::memory_order_acquire),power.generation,
+               ymcc::gameInventory::invalidation.load(std::memory_order_acquire)))return;
+        if(!mouseModeSteamDeckBlocked())nativeAutomaticGameDetection().sample(power,nullptr,current);
     }))inFlight.store(false,std::memory_order_release);
 }
 

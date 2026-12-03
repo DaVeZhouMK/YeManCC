@@ -214,7 +214,8 @@ static bool poolTrySubmitExisting(std::function<void()> work){
     ++offers;if(!poolReady)return false;queued=std::move(work);return true;
 }
 static struct Detection {
-    void sample(const SharedPowerV1&,std::nullptr_t,const std::function<bool()>& current){if(current())++scans;}
+    unsigned calls=0;
+    void sample(const SharedPowerV1&,std::nullptr_t,const std::function<bool()>& current){++calls;if(current())++scans;}
 } detection;
 static Detection& nativeAutomaticGameDetection(){return detection;}
 static std::atomic<bool> g_exitRequested{false};
@@ -1505,6 +1506,41 @@ int main(){
     verify(scans==beforeScans,"fresh absence after queue admission avoids scanning");
     next();source.live=true;
     expectScan("reconnecting preserves the original cadence after cancellation");
+
+    const auto refreshedWhileQueued=[&](const char* control,const auto& update,bool expectCall){
+        next();source.live=true; // A connected-neutral source cannot prove absence.
+        constexpr auto refreshAge=2*ymcc::gameInventory::topologyIntervalMs;
+        auto stale=noGame;
+        stale.qualificationObservedAt=modeledTick-refreshAge;
+        stale.qualificationRulesEpoch=g_gameRulesEpoch.load();
+        stale.qualificationPower=g_desktopMousePower.generation;
+        stale.qualificationInventory=ymcc::gameInventory::invalidation.load();
+        publish(stale);
+        const auto priorCalls=detection.calls,priorOffers=offers;
+        const auto priorInput=injected.size();
+        refresh(&stale,true);
+        verify(offers==priorOffers+1&&queued,"aging no-game proof queues one optional refresh");
+        auto latest=stale;
+        latest.qualificationObservedAt=modeledTick;
+        update(latest,stale);
+        publish(latest);
+        deliver();
+        verify(detection.calls==priorCalls+static_cast<unsigned>(expectCall)&&injected.size()==priorInput,control);
+    };
+    refreshedWhileQueued("new current no-game proof prevents a redundant game-owner call",[](auto&,const auto&){},false);
+    refreshedWhileQueued("age boundary still lets the queued refresh reach the game owner",[](auto& next,const auto& stale){
+        next.qualificationObservedAt=stale.qualificationObservedAt;
+    },true);
+    refreshedWhileQueued("a future proof timestamp cannot cancel the queued refresh",[](auto& next,const auto&){++next.qualificationObservedAt;},true);
+    refreshedWhileQueued("wrong rules cannot cancel the queued refresh",[](auto& next,const auto&){++next.qualificationRulesEpoch;},true);
+    refreshedWhileQueued("wrong power cannot cancel the queued refresh",[](auto& next,const auto&){++next.qualificationPower;},true);
+    refreshedWhileQueued("wrong inventory cannot cancel the queued refresh",[](auto& next,const auto&){++next.qualificationInventory;},true);
+    refreshedWhileQueued("pending discovery cannot cancel the queued refresh",[](auto& next,const auto&){next.discoveryState=NativeGameDiscoveryState::Pending;},true);
+    refreshedWhileQueued("a positive game preserves the original queued observation path",[](auto& next,const auto&){next.game.pid=88;},true);
+    refreshedWhileQueued("a pre-launch proof does not cancel the queued refresh",[](auto& next,const auto&){
+        g_desktopMouseGameProofAfterLaunch=next.qualificationObservedAt;
+    },true);
+    g_desktopMouseGameProofAfterLaunch=0;
 
     const auto oldPower=g_desktopMousePower;
     verify(deckProof(DeckState::Clear,modeledTick),"seed a still-fresh Deck receipt before suspension");
