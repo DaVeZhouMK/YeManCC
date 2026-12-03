@@ -197,6 +197,7 @@ const hibLoading = ref(true); // 独立加载；失败时结束 loading 并保�
 const hibSize = ref<number | null>(null);
 const memGB = ref<number | null>(null); // 物理内存总量（GB），用于预估休眠文件大小
 const confirmOff = ref(false); // 关闭休眠二次确认（避免整行误触关闭休眠这种销毁性操作）
+const hibernateControls = ref<HTMLElement | null>(null);
 const hibernateConfirmPanel = ref<HTMLElement | null>(null);
 const hibernateConfirmFeedback = createPopupKeyFeedback();
 function retireHibernateConfirmation(): void {
@@ -218,9 +219,7 @@ function onHibernateConfirmBack(event: Event): void {
   });
   if (layers[layers.length - 1] !== hibernateConfirmPanel.value) return;
   event.preventDefault();
-  if (busy.value) return;
   cancelHibernateOff();
-  void nextTick(() => focusGamepadElement(document.querySelector<HTMLElement>('[aria-label="系统休眠开关"]')));
 }
 
 
@@ -679,15 +678,28 @@ async function confirmHibernateOff(event: MouseEvent) {
     await refreshHibernateState();
     msg.value = '休眠关闭失败：' + (e as Error).message + '（可能需要管理员权限）';
   } finally {
-    hibernateConfirmFeedback.close(!committed && panel === hibernateConfirmPanel.value && confirmOff.value, power);
+    const ownsConfirmation = panel === hibernateConfirmPanel.value && confirmOff.value;
+    hibernateConfirmFeedback.close(!committed && ownsConfirmation, power);
     confirmOff.value = false;
     busy.value = false;
+    if (ownsConfirmation) restoreHibernateFocus(panel);
   }
 }
+function restoreHibernateFocus(panel: HTMLElement) {
+  const opener = hibernateControls.value?.querySelector<HTMLElement>('[role="switch"]');
+  void nextTick(() => {
+    const active = document.activeElement;
+    if (confirmOff.value || document.visibilityState === 'hidden' ||
+        (active !== document.body && !panel.contains(active))) return;
+    if (opener?.getClientRects().length) focusGamepadElement(opener, { scroll: 'preserve' });
+  });
+}
 function cancelHibernateOff() {
-  if (busy.value || !confirmOff.value) return;
+  const panel = hibernateConfirmPanel.value;
+  if (busy.value || !confirmOff.value || !panel) return;
   hibernateConfirmFeedback.close(true);
   confirmOff.value = false;
+  restoreHibernateFocus(panel);
 }
 async function onHibSize(v: number) {
   if (busy.value) return;
@@ -758,7 +770,7 @@ refresh();
       <p v-if="!isYemanScheme" class="sleep-warning">使用野蛮电源计划后可修改按键</p>
       <p v-if="acBtnIdx===0||dcBtnIdx===0" class="sleep-warning">USB4 电源变动可能触发唤醒</p>
      </div>
-     <div class="sleep-group">
+     <div ref="hibernateControls" class="sleep-group">
       <div class="sleep-group-head"><h3><InlineIcon name="sleep"/>系统休眠</h3><span>保存会话到硬盘</span></div>
       <Toggle :model-value="hibernateOn===true" label="系统休眠开关" :description="hibDesc" :disabled="busy||hibLoading||hibernateSupported===false" :commit="onHibernate"/>
       <div v-if="confirmOff" ref="hibernateConfirmPanel" class="sleep-confirm" role="alertdialog" aria-modal="true" aria-label="关闭系统休眠确认" data-gp-modal data-gp-page-lock>

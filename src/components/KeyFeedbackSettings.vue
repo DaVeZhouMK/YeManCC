@@ -93,11 +93,11 @@ function setVibration(value: string | number) {
 </script>
 
 <template>
-  <section class="card key-feedback-settings" aria-label="按键反馈" data-key-feedback-silent>
+  <section class="card key-feedback-settings" aria-label="按键反馈">
     <h3 class="card-title">按键反馈</h3>
-    <div class="feedback-level"><span>声音强度</span><Dropdown aria-label="声音强度" :options="levels" :disabled="!ready || saving"
+    <div class="feedback-level"><span>声音强度</span><Dropdown aria-label="声音强度" navigation-feedback-only :options="levels" :disabled="!ready || saving"
       :model-value="effective.sound && effective.volume > 0 ? effective.soundIntensity ?? 1 : -1" @update:model-value="setSound" /></div>
-    <div class="feedback-level"><span>震动强度</span><Dropdown aria-label="震动强度" :options="levels" :disabled="!ready || saving"
+    <div class="feedback-level"><span>震动强度</span><Dropdown aria-label="震动强度" navigation-feedback-only :options="levels" :disabled="!ready || saving"
       :model-value="effective.vibration ? effective.intensity : -1" @update:model-value="setVibration" /></div>
     <p v-if="readError || saveError" role="status" class="key-feedback-error">{{ readError || saveError }}</p>
   </section>

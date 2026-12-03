@@ -483,12 +483,18 @@ try {
       await pad('back'); await expected('HideModal'); assert.equal(await active(hibernate),true);
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
       await pad('confirm'); await expected('ShowModal');
+      assert.equal(await active(cancel),true);
+      await pad('confirm'); await expected('HideModal');
+      assert.equal(await active(hibernate),true,'A on Cancel returns to the same switch as B');
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+      await pad('confirm'); await expected('ShowModal');
       const confirm=page.getByRole('button',{name:'确认关闭',exact:true});
       await pad('nav-left'); assert.equal(await active(confirm),true); await expected('BasicNav');
       await set({hold:'hibernate'}); await pad('confirm'); await waitHeld();
       assert.deepEqual(await sounds(),[]);
       await release(); await expected('ToggleOff');
       assert.equal(await hibernate.getAttribute('aria-checked'),'false');
+      assert.equal(await active(hibernate),true,'A after an accepted close also returns to the originating switch');
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['hibernate']);
     });
   }
@@ -1175,10 +1181,13 @@ try {
       await control.evaluate(el=>window.fixture.gamepadEvent(el,'gp:dropdown-open',null,'23'));
       const list=page.getByRole('listbox');
       await list.waitFor();
+      assert.deepEqual(await sounds(),[]);
       assert.deepEqual(await list.getByRole('option').allTextContents().then(v=>v.map(s=>s.trim())),['关闭','轻','普通','重']);
       await control.evaluate(el=>window.fixture.gamepadEvent(el,'gp:dropdown-nav',{dir:1},'23'));
       const option=list.getByRole('option',{name:choice,exact:true});
       assert.equal(await option.evaluate(el=>document.activeElement===el),true);
+      await expected('BasicNav','23');
+      await clearCues();
       await option.evaluate(el=>window.fixture.fanPress(el,'23'));
       const current=await policy(count);
       assert.equal(current.volume,52);

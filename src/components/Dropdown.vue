@@ -18,6 +18,8 @@ const props = defineProps<{
   disabled?: boolean;
   /** A persisted selection owns its confirmation, independently of menu dismissal. */
   commit?: (value: string | number, accepted: () => void) => void | Promise<void>;
+  /** Settings that must not test their own sound or vibration on activation. */
+  navigationFeedbackOnly?: boolean;
   color?: 'ac' | 'dc' | 'accent';
   ariaLabel?: string;
   placeholder?: string;
@@ -390,6 +392,7 @@ function onGpNav(e: Event) {
     class="dd"
     :class="[`dd-${color ?? 'accent'}`, { 'dd-open': open, 'dd-disabled': disabled }]"
     :style="width ? { width } : undefined"
+    :data-key-feedback-silent="navigationFeedbackOnly ? 'navigation-only' : undefined"
     data-gp-dropdown
     @pointerdown.stop
     @gp:dropdown-open="onGpOpen"
@@ -425,6 +428,7 @@ function onGpNav(e: Event) {
           ref="menuEl"
           :class="['dd-menu', popupClass]"
           :style="menuStyle"
+          :data-key-feedback-silent="navigationFeedbackOnly ? 'navigation-only' : undefined"
           role="listbox"
           tabindex="-1"
           @keydown="onMenuKey"

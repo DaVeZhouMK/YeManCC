@@ -214,14 +214,30 @@ async function settingsControlsFeedback(page,input,expected){
   assert.deepEqual(await input('confirm'),expected('InnerTabs'));
   const sound=page.getByRole('button',{name:'声音强度',exact:true});
   const vibration=page.getByRole('button',{name:'震动强度',exact:true});
+  const option=name=>page.getByRole('listbox').getByRole('option',{name,exact:true});
+  const menuClosed=()=>page.getByRole('listbox').waitFor({state:'detached'});
   await page.locator('.key-feedback-settings .dd-trigger:enabled').first().waitFor();
+  await clear();
   await sound.focus();
-  assert.deepEqual(await input('nav-down'),[],'Policy controls deliberately make no preview sound');
+  assert.deepEqual(await sounds(),[],'Programmatic focus is not directional input');
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(vibration),true);
+  assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+  assert.equal(await active(sound),true);
+  assert.deepEqual(await input('nav-down',[2,2,9]),[],'Old input can move focus but cannot play');
   assert.equal(await active(vibration),true);
   assert.deepEqual(await input('confirm'),[]);
-  await page.getByRole('listbox').waitFor();
+  await option('关闭').waitFor();
+  assert.equal(await active(option('关闭')),true);
+  assert.deepEqual(await input('nav-right'),[]);
+  assert.equal(await active(option('关闭')),true);
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(option('轻')),true);
+  assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+  assert.equal(await active(option('关闭')),true);
   assert.deepEqual(await input('back'),[]);
   assert.equal(await active(vibration),true);
+  await menuClosed();
   const nextPolicy=async n=>{
     await page.waitForFunction(n=>window.__sectionFeedback.policies.length===n,n);
     return page.evaluate(()=>window.__sectionFeedback.policies.at(-1));
@@ -231,10 +247,31 @@ async function settingsControlsFeedback(page,input,expected){
   assert.deepEqual(await nextPolicy(1),{sound:true,volume:43,vibration:true,intensity:0,document:'section-feedback'});
   assert.match(await vibration.textContent(),/轻/);
   assert.deepEqual(await sounds(),[]);
-  await vibration.tap();await page.getByRole('option',{name:'重',exact:true}).tap();
+  await menuClosed();
+  await vibration.focus();
+  assert.deepEqual(await input('confirm',undefined,true),[]);
+  await option('轻').waitFor();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(option('重')),true);
+  assert.deepEqual(await input('confirm',undefined,true),[]);
   assert.deepEqual(await nextPolicy(2),{sound:true,volume:43,vibration:true,intensity:2,document:'section-feedback'});
+  assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.confirms),[],'Neither the opener nor the teleported option may preview vibration');
   assert.deepEqual(await page.evaluate(()=>window.__settingsFeedback.policyFields),[['sound','soundIntensity'],['intensity']]);
   assert.deepEqual(await sounds(),[]);
+  await menuClosed();
+  await sound.tap();await option('关闭').tap();
+  const muted={sound:false,volume:43,vibration:true,intensity:2,document:'section-feedback'};
+  // The immediate safety mute precedes the policy publication after persistence.
+  assert.deepEqual(await nextPolicy(4),muted);
+  assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.policies[2]),muted);
+  await sound.focus();
+  assert.deepEqual(await input('nav-down'),[],'Turning sound off must also mute settings navigation');
+  assert.equal(await active(vibration),true);
+  await appearance.focus();
+  assert.deepEqual(await input('confirm',undefined,true),[]);
+  assert.equal(await appearance.getAttribute('aria-pressed'),'true');
+  assert.equal(await page.evaluate(()=>window.__sectionFeedback.confirms.length),1,'An ordinary A still requests vibration');
 }
 async function gyroFeedback(page,input,expected){
   const open=page.getByRole('button',{name:'模拟陀螺仪',exact:true});
@@ -1317,14 +1354,14 @@ try{
       const power=[3,2,10];
       await page.waitForFunction(stamp=>JSON.stringify(window.__sectionFeedback.scope())===JSON.stringify(stamp),power);
       let seq=0;
-      const input=(action,stamp=power)=>page.evaluate(async ({action,stamp,uiSeq})=>{
+      const input=(action,stamp=power,keyFeedbackConfirm=false)=>page.evaluate(async ({action,stamp,keyFeedbackConfirm,uiSeq})=>{
         const f=window.__sectionFeedback;
         f.sounds.length=0;
         window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action,uiSeq,repeat:false,
-          provenance:{session:'section-fixture',keyFeedbackPower:stamp}}}));
+          provenance:{session:'section-fixture',keyFeedbackPower:stamp,keyFeedbackConfirm}}}));
         while(f.pending())await new Promise(requestAnimationFrame);
         return f.sounds.slice();
-      },{action,stamp,uiSeq:++seq});
+      },{action,stamp,keyFeedbackConfirm,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
       if(route==='/rtss'||route==='/radial'||route==='/settings'||route==='/steam'||mode==='shortcuts'){
         if(route==='/steam')await (mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);

@@ -123,9 +123,12 @@ export function captureKeyFeedbackActivationPower(event?: MouseEvent | KeyboardE
   return event?.type === 'click' && isGamepadActivation(event) ? captureKeyFeedbackGamepadPower() : null;
 }
 
+const silentFeedbackTarget = '[hidden], [inert], [aria-hidden="true"], [data-key-feedback-silent]';
+const silentNavigationTarget = '[hidden], [inert], [aria-hidden="true"], [data-key-feedback-silent]:not([data-key-feedback-silent="navigation-only"])';
+
 export function sendKeyFeedback(cue: KeyFeedbackCue, target?: Element | null, origin?: KeyFeedbackScope | null): void {
   if (!soundAllowed || document.visibilityState === 'hidden' ||
-      (target && (!target.isConnected || target.closest('[hidden], [inert], [aria-hidden="true"], [data-key-feedback-silent]')))) return;
+      (target && (!target.isConnected || target.closest(cue === 'BasicNav' ? silentNavigationTarget : silentFeedbackTarget)))) return;
   const scope = origin === undefined ? captureKeyFeedbackPower() : origin;
   if (!scope || ((origin !== undefined || inputPower !== undefined) && !sameKeyFeedbackScope(scope, feedbackPower()))) return;
   const [generation, suspendSerial, notificationSequence, overlay, , epoch] = scope;
