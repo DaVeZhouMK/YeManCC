@@ -70,6 +70,10 @@ const gamepad = ref<GamepadSettings>({
 });
 const mouseBackendBusy = ref(false);
 const mouseBackendNotice = ref('');
+// Mouse ownership may change before the virtual-controller presentation catches up.
+const steamManagedMouse = computed(() => props.steamDeckActive || mouseModeState.value?.provider === 'steam');
+const selectedMouseBackend = computed(() => mouseModeState.value?.backend ?? gamepad.value.mouseBackend);
+const ymccMouseAvailable = computed(() => mouseModeState.value?.ymccAvailable !== false);
 
 function cloneRules(value: readonly ControllerShortcutRule[]): ControllerShortcutRule[] {
   return value.map((rule) => ({ ...rule, inputs: rule.inputs.map((input) => ({ ...input })), params: { ...rule.params } }));
@@ -183,7 +187,8 @@ function applyMouseBackend(result: MouseModeState): void {
   window.dispatchEvent(new CustomEvent('gp:mouse-mode', { detail: { ...result } }));
 }
 async function onMouseBackend(backend: MouseBackend): Promise<void> {
-  if (props.disabled || props.steamDeckActive || mouseBackendBusy.value || gamepad.value.mouseBackend === backend) return;
+  if (props.disabled || steamManagedMouse.value || mouseBackendBusy.value || selectedMouseBackend.value === backend ||
+      (backend === 'ymcc' && !ymccMouseAvailable.value)) return;
   mouseBackendBusy.value = true;
   mouseBackendNotice.value = '';
   const before = gamepad.value.mouseBackend;
@@ -247,20 +252,20 @@ onBeforeUnmount(() => {
       <button type="button" :disabled="busy || page >= totalPages - 1" @click="changePage(1)">下一页 ›</button>
     </div>
     </template>
-    <MouseModeSettings v-if="mouseSettingsOnly" :steam-deck-active="steamDeckActive" :disabled="disabled || mouseBackendBusy"><template #backend="{busy:settingsBusy}">
+    <MouseModeSettings v-if="mouseSettingsOnly" :steam-deck-active="steamManagedMouse" :disabled="disabled || mouseBackendBusy"><template #backend="{busy:settingsBusy}">
     <div class="backend-bubble">
       <div class="mouse-mode-backends"><span>鼠标模式后端</span>
       <div class="mouse-backend-control">
         <div class="mouse-backend-buttons">
-          <button type="button" :class="{ active: !steamDeckActive && gamepad.mouseBackend === 'ymcc' }" :disabled="disabled || steamDeckActive || mouseBackendBusy || settingsBusy || mouseModeState?.ymccAvailable === false" @click="onMouseBackend('ymcc')">YMCC 鼠标</button>
-          <button type="button" :class="{ active: !steamDeckActive && gamepad.mouseBackend === 'joyxoff' }" :disabled="disabled || steamDeckActive || mouseBackendBusy || settingsBusy" @click="onMouseBackend('joyxoff')">JoyXoff</button>
-          <button type="button" class="steamdeck-backend" :class="{active:steamDeckActive}" disabled :aria-pressed="steamDeckActive" :title="steamDeckActive ? '由 Steam 管理' : '仅 SD 虚拟手柄可用'">SteamDeck</button>
+          <button type="button" :class="{ active: !steamManagedMouse && selectedMouseBackend === 'ymcc' }" :disabled="disabled || steamManagedMouse || mouseBackendBusy || settingsBusy || !ymccMouseAvailable" @click="onMouseBackend('ymcc')">YMCC 鼠标</button>
+          <button type="button" :class="{ active: !steamManagedMouse && selectedMouseBackend === 'joyxoff' }" :disabled="disabled || steamManagedMouse || mouseBackendBusy || settingsBusy" @click="onMouseBackend('joyxoff')">JoyXoff</button>
+          <button type="button" class="steamdeck-backend" :class="{active:steamManagedMouse}" disabled :aria-pressed="steamManagedMouse" :title="steamManagedMouse ? '由 Steam 管理' : '仅 SD 虚拟手柄可用'">SteamDeck</button>
         </div>
         <Transition name="mouse-pop"><div v-if="mouseBackendNotice" class="mouse-backend-popover" role="alert"><InlineIcon name="warning" size="15px" /><span>{{ mouseBackendNotice }}</span><button type="button" aria-label="关闭提示" @click="mouseBackendNotice = ''">×</button></div></Transition>
       </div></div>
-      <small v-if="!steamDeckActive" class="sd-backend-hint">SteamDeck：仅 SD 虚拟手柄可用</small>
+      <small v-if="!steamManagedMouse" class="sd-backend-hint">SteamDeck：仅 SD 虚拟手柄可用</small>
       <SteamDeckMouseSensitivity v-if="steamDeckActive" class="mouse-mode-sensitivity" :disabled="busy || mouseBackendBusy || settingsBusy" />
-      <DesktopMouseProfile v-else-if="gamepad.mouseBackend === 'ymcc' && mouseModeState?.ymccAvailable !== false && mouseModeState?.mode && mouseModeState.mode !== 'off'" :disabled="disabled || mouseBackendBusy || settingsBusy" />
+      <DesktopMouseProfile v-else-if="!steamManagedMouse && selectedMouseBackend === 'ymcc' && ymccMouseAvailable && mouseModeState?.mode && mouseModeState.mode !== 'off'" :disabled="disabled || mouseBackendBusy || settingsBusy" />
     </div>
     </template></MouseModeSettings>
     <p v-if="!mouseSettingsOnly && status" class="status-line" role="status"><InlineIcon name="check" /> {{ status }}</p>

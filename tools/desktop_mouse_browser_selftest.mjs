@@ -34,14 +34,20 @@ const mock={
 };
 const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
   import {createApp} from 'vue';import Card from '@/components/ControllerShortcutsCard.vue';import {startGamepad} from '@/gamepad/engine';
+  import {acceptMouseModeState} from '@/bridge/mouseModeState';
   const presets=${JSON.stringify(presets)};let saved=structuredClone(presets[0]),sequence=0,mode='auto',backend='ymcc';
-  window.writes=[];window.widths=[];window.mock=async(name,args)=>{
+  const variant=new URLSearchParams(location.search).get('variant');
+  const ymccAvailable=variant!=='physical-deck';let provider=variant==='steam'?'steam':'ymcc';
+  const state=()=>({ok:true,mode,backend,on:false,stateKnown:provider!=='steam',controlAllowed:provider!=='steam'&&(ymccAvailable||backend==='joyxoff'),ymccAvailable,provider,scene:'ymcc',sequence:++sequence});
+  window.setProvider=next=>{provider=next;acceptMouseModeState(state());};
+  window.writes=[];window.widths=[];window.calls=[];window.mock=async(name,args)=>{
+    window.calls.push(name);
     if(name==='window.controllerEditorWidth'){window.widths.push(args);return {ok:true};}
     if(name==='mouseMode.profile.set'){saved=structuredClone(args.profile);window.writes.push(saved);}
     if(name.startsWith('mouseMode.profile'))return {ok:true,profile:structuredClone(saved),presets};
     if(name==='mouseMode.rules.get')return {ok:true,blacklist:[],whitelist:[]};
     if(name==='mouseMode.setPolicy')mode=args.mode;if(name==='mouseMode.setBackend')backend=args.backend;
-    return {ok:true,mode,backend,on:false,stateKnown:true,controlAllowed:true,ymccAvailable:true,provider:'ymcc',scene:'ymcc',sequence:++sequence};
+    return state();
   };
   const router={currentRoute:{value:{path:'/mouse'}},push:async()=>{window.navigated=true;}};
   startGamepad({router});createApp(Card,{mouseSettingsOnly:true}).mount('#app');
@@ -71,7 +77,7 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
 await bound(fileURLToPath(import.meta.url));
 const appStyles=(await Promise.all(['tokens.css','gamepad.css','integratedConsole.css'].map(file=>bound(path.join(root,'src/styles',file))))).join('\n');
 const js=result.outputFiles[0].text;
-const html=`<!doctype html><meta charset="utf-8"><style>${appStyles}\n${styles.join('\n')}\nbody{background:var(--bg-solid)}#app{width:370px;margin:25px}</style><main class="app-root"><div class="integrated-page-body" id="app"></div></main><script src=/fixture.js></script>`;
+const html=`<!doctype html><meta charset="utf-8"><style>${appStyles}\n${styles.join('\n')}\nbody{background:var(--bg-solid)}#app{width:min(370px,calc(100% - 50px));margin:25px}</style><main class="app-root"><div class="integrated-page-body" id="app"></div></main><script src=/fixture.js></script>`;
 const server=createServer(async(req,res)=>{
   try{
     if(/^\/(?:desktop-mouse-glyphs\/[a-z_]+\.png|controller-diagrams\/xbox\.svg)$/.test(req.url)){
@@ -85,10 +91,59 @@ await fs.mkdir(out,{recursive:true});
 let browser;
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+  const url=`http://127.0.0.1:${server.address().port}`;
+  for(const variant of ['steam','physical-deck']){
+    const page=await browser.newPage();
+    const errors=[];page.on('pageerror',e=>errors.push(e.message));
+    // The native mouse reply can arrive before the page's virtual-controller prop.
+    await page.goto(`${url}/?variant=${variant}`);
+    const steam=page.getByRole('button',{name:'SteamDeck',exact:true});
+    await page.getByRole('status').filter({hasText:variant==='steam'?/Steam/:/真机/}).waitFor();
+    const backend=page.getByRole('button',{name:'YMCC 鼠标',exact:true});
+    const joy=page.getByRole('button',{name:'JoyXoff',exact:true});
+    assert(await backend.isDisabled(),`${variant}: YMCC cannot be selected`);
+    assert(await page.getByRole('button',{name:'开启',exact:true}).isDisabled(),`${variant}: YMCC cannot be started`);
+    assert.equal(await page.getByRole('button',{name:'编辑配置',exact:true}).count(),0);
+    assert(!(await page.evaluate(()=>window.calls.some(name=>name.startsWith('mouseMode.profile')))));
+    if(variant==='steam'){
+      assert(await joy.isDisabled());assert.equal(await steam.getAttribute('aria-pressed'),'true');
+    }else{
+      await joy.click();
+      await page.waitForFunction(()=>document.querySelector('[data-mouse-policy=on]:enabled'));
+      assert.equal(await steam.getAttribute('aria-pressed'),'false');assert(await backend.isDisabled());
+    }
+    assert.deepEqual(errors,[]);cases.push({variant,passed:true});await page.close();
+  }
+  for(const width of [320,480]){
+    const height=560,page=await browser.newPage({viewport:{width,height}});
+    const errors=[];page.on('pageerror',e=>errors.push(e.message));
+    await page.goto(url);
+    const trigger=page.getByRole('button',{name:'编辑配置',exact:true});
+    await page.getByRole('button',{name:'关闭',exact:true}).click();await trigger.waitFor({state:'detached'});
+    const on=page.getByRole('button',{name:'开启',exact:true});
+    await on.click();await trigger.click();assert.equal(await on.getAttribute('aria-pressed'),'true');
+    const modal=page.getByRole('dialog',{name:'编辑 YMCC 鼠标配置'});await modal.waitFor();
+    const bounds=await modal.boundingBox();
+    assert(bounds.x>=0&&bounds.x+bounds.width<=width&&bounds.y>=0&&bounds.y+bounds.height<=height,`dialog fits ${width}x${height}`);
+    const body=modal.locator('.editor-body');
+    assert(await body.evaluate(el=>el.scrollWidth<=el.clientWidth),'editor should not require horizontal scrolling');
+    const clipped=await modal.locator('.dd-value').evaluateAll(labels=>labels.filter(el=>el.scrollWidth>el.clientWidth).map(el=>el.textContent.trim()));
+    assert.deepEqual(clipped,[],`mapped actions should remain readable at ${width}px`);
+    await page.waitForFunction(()=>[...document.querySelectorAll('[data-gp-modal] img')].every(i=>i.complete&&i.naturalWidth>0));
+    const png=await page.screenshot({path:path.join(out,`mouse-editor-${width}x${height}.png`)});screenshotHashes[`${width}x${height}`]=hash(png);
+    await modal.getByRole('button',{name:'A',exact:true}).click();const choices=page.getByRole('listbox');await choices.waitFor();
+    await page.waitForFunction(()=>window.widths[0]?.enabled&&window.widths[0].scale===2);
+    await page.evaluate(()=>window.setProvider('steam'));
+    await modal.waitFor({state:'detached'});await trigger.waitFor({state:'detached'});await choices.waitFor({state:'detached'});
+    await page.waitForFunction(()=>window.widths.length===2&&!window.widths[1].enabled&&window.widths[1].owner===window.widths[0].owner);
+    assert.equal(await page.evaluate(()=>window.writes.length),0);
+    await page.evaluate(()=>window.setProvider('ymcc'));await trigger.waitFor();
+    assert.deepEqual(errors,[]);cases.push({variant:'narrow',width,height,passed:true});await page.close();
+  }
   for(const height of [720,800]){
     const page=await browser.newPage({viewport:{width:1280,height}});
     const errors=[];page.on('pageerror',e=>errors.push(e.message));
-    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.goto(url);
     const trigger=page.getByRole('button',{name:'编辑配置',exact:true});
     const presetControl=page.getByRole('button',{name:'鼠标配置',exact:true});
     const colors=el=>{const s=getComputedStyle(el);return {background:s.backgroundColor,text:s.color};};
@@ -160,7 +215,7 @@ try{
   }
   for(const [file,digest] of [...sources])assert.equal(hash(await fs.readFile(file)),digest,`source changed: ${file}`);
   await fs.writeFile(path.join(out,'browser-result.json'),JSON.stringify({cases,screenshotHashes,jsSha256:hash(js),sources:Object.fromEntries(sources)},null,2));
-  console.log(`DESKTOP_MOUSE_BROWSER=${cases.length} VIEWPORTS`);
+  console.log(`DESKTOP_MOUSE_BROWSER=${cases.length} SCENARIOS`);
 }finally{
   await browser?.close();
   await new Promise(resolve=>server.close(resolve));

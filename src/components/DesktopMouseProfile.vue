@@ -156,4 +156,5 @@ footer.editor-bar{justify-content:flex-end;border-block-end:0;border-block-start
 .bindings{display:grid;gap:6px;align-self:start}.controller .bindings{align-self:center}.binding{display:grid;grid-template-columns:25px minmax(0,1fr);gap:6px;align-items:center}
 .binding img{width:24px;height:24px;object-fit:contain}.sliders{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 @media(max-width:590px){.controller{grid-template-columns:1fr 1fr;grid-template-areas:'pad pad' 'left right'}.groups,.sliders{grid-template-columns:1fr 1fr}}
+@media(max-width:420px){.controller{grid-template-columns:minmax(0,1fr);grid-template-areas:'pad' 'left' 'right'}.groups{grid-template-columns:minmax(0,1fr)}}
 </style>
