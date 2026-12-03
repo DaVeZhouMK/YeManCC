@@ -123,6 +123,30 @@ int main(int argc,char** argv){
     events.clear();verify(!mapper.reset([&](Event e){events.push_back(e);return 0;})&&one(E::Up,Win),"failed release retains debt");
     events.clear();verify(mapper.reset([&](Event e){events.push_back(e);return 1;})&&one(E::Up,Win),"release debt is retried");
 
+    for(const WORD button:std::array<WORD,2>{XINPUT_GAMEPAD_A,XINPUT_GAMEPAD_X}){
+        const auto action=button==XINPUT_GAMEPAD_A?LeftClick:RightClick;
+        sample();sample(0,24000);
+        verify(one(E::Move,0)&&mapper.pointerContinuation().has_value(),"delivery proves the active pointer gesture");
+        sample(button,24000);
+        verify(events.size()==2&&events.back().kind==E::Down&&events.back().action==action,"owned click while the stick remains held");
+        verify(sample(button,24000,0,false,2,false)&&one(E::Move,0),"temporary dispatch rejection drops only the move");
+        const auto continuation=mapper.pointerContinuation();
+        verify(continuation.has_value(),"temporary target rejection before shell handoff must not erase the continuous gesture");
+        events.clear();
+        verify(mapper.reset([&](Event e){events.push_back(e);return 1;})&&one(E::Up,action),"handoff releases the old click");
+        ++frame.lease;
+        mapper.resumePointer(*continuation);
+        sample(button,24000);
+        verify(events.empty(),"fresh foreground cannot replay the held click or accumulate old motion time");
+        sample(button,24000);
+        verify(one(E::Move,0),"fresh foreground picks up the same stick gesture without requiring neutral");
+        sample();
+        verify(!mapper.pointerContinuation(),"returning to center ends the continuous pointer gesture");
+        sample(0,24000,0,false,2,false);
+        verify(!mapper.pointerContinuation(),"a never-delivered gesture does not earn continuation");
+        mapper.reset([](Event){return 1;});
+    }
+
     using namespace ymcc::mousePolicy;
     using ymcc::mousePolicy::EmptyGameProof;
     const EmptyGameProof noGame{1,100,11,21,31,true,false};
