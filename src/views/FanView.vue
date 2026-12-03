@@ -17,7 +17,7 @@ let fanControlSwitchProtectionDeadline = 0;
 </script>
 
 <script setup lang="ts">
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackPower, feedbackOnChange, sameKeyFeedbackScope, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower, feedbackOnChange, sameKeyFeedbackScope, sendKeyFeedback } from '@/bridge/keyFeedback';
 import { DEFAULT_FAN_PRESET_CURVES } from '@/bridge/fanPresetDefaults';
 import { isGamepadActivation } from '@/gamepad/activationEvidence';
 // [AI:USER:FAN] 开启→按当前曲线请求风扇控制；关闭→结束自定义控制并交还，未完成须显示未恢复及原因。
@@ -233,6 +233,7 @@ let telemetryTimer: ReturnType<typeof window.setInterval> | null = null;
  * 一并挡住，且不改变任何全局控制意图或续租（那是 fanHost.ts heartbeat 的职责）。
  */
 let viewActive = false;
+let curveFeedbackEpoch = 0;
 let viewVisible = !document.hidden;
 /** 视图代：失活/卸载/停轮询时递增；迟到的 in-flight 结果按代丢弃，不写回已停页面。 */
 let telemetryGeneration = 0;
@@ -1355,7 +1356,7 @@ async function toggleControl(): Promise<void> {
 /** Persist the selected curve, then use the same cancellable owner as manual edits.
  * OFF, sleep, a newer edit, or a later page instance retires this save continuation.
  */
-async function saveAndApplySelectedCurve(failureMessage: string, savedMessage?: string): Promise<void> {
+async function saveAndApplySelectedCurve(failureMessage: string, savedMessage?: string, accepted?: () => void): Promise<void> {
   const revision = ++curveEditRevision;
   curveSaveFailure.value = null;
   const epoch = controlCommitEpoch;
@@ -1379,6 +1380,7 @@ async function saveAndApplySelectedCurve(failureMessage: string, savedMessage?: 
     return;
   }
   if (!isCurrent()) return;
+  accepted?.();
   if (!controlActive.value) {
     if (savedMessage) statusMessage.value = savedMessage;
     return;
@@ -1400,13 +1402,21 @@ async function choosePreset(rawValue: string | number): Promise<void> {
   await saveAndApplySelectedCurve('预设保存失败，硬件控制未改变');
 }
 
-async function resetCurve(): Promise<void> {
+async function resetCurve(event: MouseEvent): Promise<void> {
   // Reset only the currently selected preset. Other presets retain their
   // independently edited curves and will be restored when selected again.
   discardCurveDrag();
   stopGraphNodeEditing();
-  nodes.value = structuredClone(DEFAULT_FAN_PRESET_CURVES[selectedPreset.value]);
-  await saveAndApplySelectedCurve('重置保存失败，硬件控制未改变');
+  const factory = DEFAULT_FAN_PRESET_CURVES[selectedPreset.value];
+  if (!curveSaveFailure.value && factory.length === nodes.value.length &&
+      factory.every((node, i) => !curveNodeChange(node, nodes.value[i]))) return;
+  const target = event.currentTarget as HTMLElement;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const epoch = curveFeedbackEpoch;
+  nodes.value = structuredClone(factory);
+  await saveAndApplySelectedCurve('重置保存失败，硬件控制未改变', undefined, () => {
+    if (viewActive && viewVisible && epoch === curveFeedbackEpoch) sendKeyFeedback('DefaultOk', target, origin);
+  });
 }
 
 async function toggleMotion(): Promise<void> {
@@ -1513,6 +1523,7 @@ onActivated(() => {
 
 onDeactivated(() => {
   viewActive = false;
+  ++curveFeedbackEpoch;
   discardCurveDrag();
   stopGraphNodeEditing();
   stopTelemetry();
@@ -1607,7 +1618,7 @@ onUnmounted(() => { stopFanMirrorBlocker(); stopFanMirrorDisplay(); });
   <section class="fan-page">
     <section class="fan-card controls-card" aria-label="风扇控制状态">
       <div class="control-line" data-gp-row="0"><button class="control-state control-button fan-toggle" :class="{ 'fan-toggle-active': controlEstablished, 'fan-toggle-pending': controlStartPending || controlRecoveryPending }" data-gp-row="0" data-gp-col="0" type="button" :aria-pressed="controlEstablished" :aria-busy="controlStartPending || controlRecoveryPending || busy || closing" :disabled="controlSwitchLocked" data-key-feedback-own-cue @click="feedbackOnChange($event, 'switch', !controlEstablished, () => controlEstablished, toggleControl)">{{ controlText }}</button><button class="control-state control-button" data-gp-row="0" data-gp-col="1" type="button" :disabled="!supported || !controlReady" data-key-feedback-own-cue @click="feedbackOnChange($event, 'switch', !motionEnabled, () => motionEnabled, toggleMotion)">风扇图标 {{ motionEnabled ? '转动' : '静止' }}</button><span class="control-state temperature-state">温度 {{ temperatureText }}</span></div>
-      <div class="control-line" data-gp-row="1"><Dropdown class="control-dropdown" popup-class="fan-control-popup" :model-value="selectedPreset" :options="PRESET_OPTIONS" :disabled="!supported || !controlReady || busy" aria-label="转速预设" gp-row="1" gp-col="0" @change="choosePreset" /><button class="control-state control-button" data-gp-row="1" data-gp-col="1" type="button" :disabled="!supported || !controlReady || busy" @click="resetCurve">重置转速</button><span class="control-state">期望转速 {{ controlActive && temperature === null ? '无数据' : expectedDuty + '%' }}</span></div>
+      <div class="control-line" data-gp-row="1"><Dropdown class="control-dropdown" popup-class="fan-control-popup" :model-value="selectedPreset" :options="PRESET_OPTIONS" :disabled="!supported || !controlReady || busy" aria-label="转速预设" gp-row="1" gp-col="0" @change="choosePreset" /><button class="control-state control-button" data-gp-row="1" data-gp-col="1" type="button" :disabled="!supported || !controlReady || busy" data-key-feedback-own-cue @click="resetCurve">重置转速</button><span class="control-state">期望转速 {{ controlActive && temperature === null ? '无数据' : expectedDuty + '%' }}</span></div>
       <Toggle :model-value="fanBootAutoStart" label="开机/休眠唤醒启动风扇" description="根据适配机型自动启动风扇" color="accent" :gp-row="2" :gp-col="0" :commit="onFanBootAutoStartToggle" />
     </section>
     <section class="fan-card chart-card" aria-label="四节点风扇曲线">

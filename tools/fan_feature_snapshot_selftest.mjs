@@ -15,7 +15,13 @@ const mocks={
  './topmon':"import {ref} from 'vue';export const topMonitorData=ref({tempC:55});",
  './settingsRepository':`export async function readSettingsSection(){const f=globalThis.__fanFeatureFixture;f.reads++;if(f.readError)throw Error('SETTINGS_READ_FAILED');return f.saved;}
  export async function saveSettingsSection(section,value){const f=globalThis.__fanFeatureFixture;f.saves.push({section,value});if(f.saveError)throw Error('SETTINGS_WRITE_FAILED');}
-  export async function updateSettings(){throw Error('Unexpected settings transaction outside this fixture scope');}`,
+ export async function updateSettings(){throw Error('Unexpected settings transaction outside this fixture scope');}
+ export async function updateSettingsWithReceipt(mutate,select){const f=globalThis.__fanFeatureFixture;
+   const doc={fan:structuredClone(f.saved)};mutate(doc);f.saves.push({section:'fan',value:structuredClone(doc.fan)});
+   if(f.saveError)throw Error('SETTINGS_WRITE_FAILED');
+   if(f.receiptMismatch)return select({fan:structuredClone(f.saved)});
+   f.saved=structuredClone(doc.fan);f.nativeBeforeReceipt?.(f.saved);return select({fan:structuredClone(f.saved)});
+ }`,
  './fanApi':"export function createFanApiAdapter(){throw Error('This gate must not open a real Fan API');}",
  './fanDiagnostics':`export async function readFanDiagnosticLogging(){globalThis.__fanFeatureFixture.logReads++;return false;}
  export function adoptFanDiagnosticLoggingState(){}export async function configureFanDiagnosticLogging(){}`,
@@ -39,6 +45,30 @@ await check('initialization returns deep plain and structuredClone-safe data',as
 await check('coalesced initialization gives each caller an independent result',async()=>{const {module:m,f}=await fresh();const [a,b]=await Promise.all([m.initializeFanFeature(),m.initializeFanFeature()]);assert.equal(f.reads,1);assert.equal(f.logReads,1);assert.notEqual(a,b);assert.notEqual(a.nodes,b.nodes);assert.notEqual(a.presetCurves.soft,b.presetCurves.soft);a.presetCurves.soft[0].dutyPercent=99;a.deviceIdentity.nested.name='changed';assert.equal(b.presetCurves.soft[0].dutyPercent,5);assert.equal(b.deviceIdentity.nested.name,'fixture');assert.equal(m.getFanPresetCurve('soft')[0].dutyPercent,5);return {reads:f.reads,logReads:f.logReads};});
 await check('mutating an initialization result cannot edit live settings or factory defaults',async()=>{const {module:m}=await fresh();const s=await m.initializeFanFeature();s.presetCurves.aggressive[0].dutyPercent=99;s.nodes[1].dutyPercent=99;s.deviceIdentity.nested.name='caller';assert.equal(m.getFanPresetCurve('aggressive')[0].dutyPercent,25);assert.equal(m.getFanFeatureSettings().deviceIdentity.nested.name,'fixture');assert.equal(m.DEFAULT_FAN_PRESET_CURVES.aggressive[0].dutyPercent,0);});
 await check('subsequent initialization returns the current detached settings without another read',async()=>{const {module:m,f}=await fresh();await m.initializeFanFeature();await m.saveFanCurve(nodes(40),'aggressive');const s=await m.initializeFanFeature();assert.equal(s.preset,'aggressive');assert.deepEqual(s.nodes,nodes(40));assert.equal(f.reads,1);assert.equal(f.saves.length,1);});
+await check('a curve edit preserves newer sibling presets and adopts the actual receipt',async()=>{
+ const {module:m,f}=await fresh();await m.initializeFanFeature();
+ f.saved.presetCurves.soft=nodes(17);f.saved.presetCurves.future={keep:'extension'};f.saved.futureField={keep:43};
+ f.nativeBeforeReceipt=fan=>{fan.presetCurves.balanced=nodes(19);};
+ await m.saveFanCurve(nodes(40),'aggressive');
+ assert.deepEqual(f.saves[0].value.presetCurves.soft,nodes(17));
+ assert.deepEqual(f.saved.presetCurves.future,{keep:'extension'});
+ assert.deepEqual(f.saved.futureField,{keep:43});
+ assert.deepEqual(m.getFanPresetCurve('balanced'),nodes(19));
+ assert.deepEqual(m.getFanPresetCurve('aggressive'),nodes(40));assert.equal(f.reads,1);
+});
+await check('an edit preserves a legacy active curve without filling unrelated presets',async()=>{
+ const legacy={...saved(),preset:'soft',nodes:nodes(13)};delete legacy.presetCurves;
+ const {module:m,f}=await fresh({saved:legacy});await m.initializeFanFeature();
+ await m.saveFanCurve(nodes(40),'aggressive');assert.deepEqual(f.saved.presetCurves,{soft:nodes(13),aggressive:nodes(40)});
+ assert.deepEqual(m.getFanPresetCurve('soft'),nodes(13));
+});
+await check('failure or an unconfirmed receipt does not publish an edited runtime curve',async()=>{
+ for(const option of ['saveError','receiptMismatch']){
+  const {module:m,f}=await fresh({[option]:true});const original=await m.initializeFanFeature();
+  await assert.rejects(m.saveFanCurve(nodes(40),'aggressive'));
+  assert.deepEqual(m.getFanFeatureSettings(),original);assert.equal(f.saves.length,1);
+ }
+});
 await check('reading one preset does not clone unrelated device identity',async()=>{const {module:m}=await fresh();await m.initializeFanFeature();let reads=0;const identity={model:'fixture',get observation(){reads++;return 'identity';}};await m.recordFanHandshake(true,identity);reads=0;assert.deepEqual(m.getFanPresetCurve('soft'),nodes(5));assert.equal(reads,0,'single-curve query must not traverse identity');const all=m.getFanFeatureSettings();assert.equal(all.deviceIdentity.observation,'identity');assert.equal(reads,1,'full snapshot must still detach identity');return {identityReadsForPreset:0,identityReadsForFullSnapshot:reads};});
 await check('reading one valid preset does not clone the whole three-preset factory table',async()=>{const {module:m}=await fresh();await m.initializeFanFeature();const original=globalThis.structuredClone;let wholeTableClones=0;globalThis.structuredClone=(value,...args)=>{if(value&&Array.isArray(value.soft)&&Array.isArray(value.balanced)&&Array.isArray(value.aggressive))wholeTableClones++;return original(value,...args);};try{assert.deepEqual(m.getFanPresetCurve('balanced'),nodes(10));assert.equal(wholeTableClones,0);}finally{globalThis.structuredClone=original;}return {wholeTableClones};});
 await check('returned preset arrays and nodes are independent across calls',async()=>{const {module:m}=await fresh();await m.initializeFanFeature();const a=m.getFanPresetCurve('balanced'),b=m.getFanPresetCurve('balanced');assert.notEqual(a,b);assert.notEqual(a[0],b[0]);a[0].dutyPercent=99;assert.deepEqual(b,nodes(10));assert.deepEqual(m.getFanPresetCurve('balanced'),nodes(10));});
@@ -158,5 +188,5 @@ await check('valid active table avoids touching unused legacy values and fallbac
  return {legacyReadSkipped:true,invalidTableForms:5};
 });
 
-const report={ok:rows.length===19&&rows.every(r=>r.ok),checks:rows.length,rows,hostCurveCases,curveReadWork,featureOverrideLoads,curveOverrideLoads,curveSha256:createHash('sha256').update(fs.readFileSync(curveOverride||path.join(root,'src/bridge/fanCurve.ts'))).digest('hex'),sourceSha256:createHash('sha256').update(fs.readFileSync(override||featurePath)).digest('hex'),bundleSha256:createHash('sha256').update(result.outputFiles[0].contents).digest('hex'),hardwareCalls:0,scope:'actual fanFeature and Vue; inert settings/diagnostics/topmon/API; snapshot isolation and operation counts, no CPU performance comparison or device I/O'};
+const report={ok:rows.length===22&&rows.every(r=>r.ok),checks:rows.length,rows,hostCurveCases,curveReadWork,featureOverrideLoads,curveOverrideLoads,curveSha256:createHash('sha256').update(fs.readFileSync(curveOverride||path.join(root,'src/bridge/fanCurve.ts'))).digest('hex'),sourceSha256:createHash('sha256').update(fs.readFileSync(override||featurePath)).digest('hex'),bundleSha256:createHash('sha256').update(result.outputFiles[0].contents).digest('hex'),hardwareCalls:0,scope:'actual fanFeature and Vue; inert settings/diagnostics/topmon/API; snapshot isolation and operation counts, no CPU performance comparison or device I/O'};
 fs.writeFileSync(path.join(evidence,'result.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({ok:report.ok,checks:report.checks,failed:rows.filter(r=>!r.ok).map(r=>r.name),hardwareCalls:0,evidence}));if(!report.ok)process.exitCode=1;

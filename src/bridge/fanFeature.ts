@@ -1,7 +1,7 @@
 import { computed, ref, shallowRef, toRaw } from 'vue';
 import { topMonitorData } from './topmon';
 import { monitorCpuTemperature } from './monitorSnapshotSignals';
-import { readSettingsSection, saveSettingsSection, updateSettings } from './settingsRepository';
+import { readSettingsSection, saveSettingsSection, updateSettings, updateSettingsWithReceipt } from './settingsRepository';
 import { createFanApiAdapter, type FanApiAdapter, type FanNode, type FanPreset } from './fanApi';
 import { validateFanNodes } from './fanCurve';
 import { DEFAULT_FAN_PRESET_CURVES } from './fanPresetDefaults';
@@ -269,16 +269,38 @@ export async function recordFanHandshake(
 }
 
 export async function saveFanCurve(nodes: readonly FanNode[], preset: FanFeatureSettings['preset']): Promise<void> {
+  if (!isFanPreset(preset)) throw new Error('Invalid fan preset');
   const next = nodes.map((node) => ({ tempC: node.tempC, dutyPercent: node.dutyPercent }));
-  const presetCurves = normalizeFanPresetCurves(
-    settings.value.presetCurves,
-    settings.value.nodes,
-    settings.value.preset,
-  );
-  presetCurves[preset] = structuredClone(next);
-  settings.value = { ...settings.value, nodes: next, preset, presetCurves };
-  if (FAN_FORCE_PREVIEW) return;
-  await saveSettingsSection('fan', { nodes: next, preset, presetCurves });
+  if (FAN_FORCE_PREVIEW) {
+    settings.value = { ...settings.value, nodes: next, preset,
+      presetCurves: { ...settings.value.presetCurves, [preset]: structuredClone(next) } };
+    return;
+  }
+  const accepted = await updateSettingsWithReceipt(document => {
+    const fan = document.fan;
+    const table = fanPresetTableForWrite(fan);
+    table[preset] = structuredClone(next);
+    document.fan = { ...fan, nodes: next, preset, presetCurves: table };
+  }, ({ fan }) => ({ preset: fan.preset, nodes: fan.nodes, presetCurves: fan.presetCurves }));
+  const selected = accepted.presetCurves?.[preset];
+  const matches = (curve: unknown): boolean => Array.isArray(curve) && curve.length === next.length &&
+    next.every((node, i) => node.tempC === curve[i]?.tempC && node.dutyPercent === curve[i]?.dutyPercent);
+  if (accepted.preset !== preset || !matches(accepted.nodes) || !matches(selected))
+    throw new Error('风扇曲线写入未获确认');
+  const presetCurves = normalizeFanPresetCurves(accepted.presetCurves, accepted.nodes, preset);
+  // Keep the acknowledged edit distinct from the read-only fallback.
+  presetCurves[preset] = selected;
+  settings.value = { ...settings.value, preset, nodes: next, presetCurves };
+}
+
+function fanPresetTableForWrite(raw: Record<string, unknown>): Record<string, unknown> {
+  const active = isFanPreset(raw.preset) ? raw.preset : 'balanced';
+  const saved = raw.presetCurves;
+  const table: Record<string, unknown> = saved && typeof saved === 'object' && !Array.isArray(saved) ? { ...saved } : {};
+  // Preserve a real legacy curve before changing the active preset identity.
+  if (!(active in table) && normalizedPersistedCurve(raw.nodes))
+    table[active] = structuredClone(raw.nodes);
+  return table;
 }
 
 export async function setFanMotionEnabled(enabled: boolean): Promise<void> {
@@ -323,10 +345,7 @@ export async function saveFanPresetSelection(preset: FanPreset, expected: Record
     if (fingerprint(raw) !== fingerprint(expected)) throw new Error('SHORTCUT_SOURCE_CHANGED');
     const active: FanPreset = isFanPreset(raw.preset) ? raw.preset : 'balanced';
     const curves = normalizeFanPresetCurves(raw.presetCurves, raw.nodes, active);
-    const oldTable = raw.presetCurves && typeof raw.presetCurves === 'object' && !Array.isArray(raw.presetCurves) ? raw.presetCurves as Record<string, unknown> : {};
-    const table = { ...oldTable };
-    // Preserve a real legacy active curve before changing its preset identity.
-    if (!(active in table) && Array.isArray(raw.nodes) && normalizedPersistedCurve(raw.nodes)) table[active] = structuredClone(raw.nodes);
+    const table = fanPresetTableForWrite(raw);
     if (!(preset in table)) table[preset] = structuredClone(curves[preset]);
     document.fan = { ...raw, preset, nodes: structuredClone(curves[preset]), presetCurves: table };
     committed = structuredClone(document.fan) as Partial<FanFeatureSettings>;
