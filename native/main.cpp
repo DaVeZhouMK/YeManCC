@@ -43419,6 +43419,7 @@ static void steamSettingsObserverStart() {
     catch (...) { g_sdmEventPending.store(false); }
     const bool attached = g_steamObserverConsumers.attach([](bool sessionChanged) {
         steamGameLinkNotify();
+        if(sessionChanged)steamControllerCursorSignal();
         if(sessionChanged)steamOriginalRecoverySteamChanged();
         steamOriginalRecoveryBindingReady();
         if (sessionChanged || g_sdmEventPending.load() || g_steamClientPending.load()) {
@@ -69529,10 +69530,21 @@ static std::atomic<unsigned> g_desktopMouseGameLaunches{0};
 static std::atomic<ULONGLONG> g_desktopMouseGameProofAfterLaunch{0};
 static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
 static std::atomic<bool> g_desktopMouseCursorEvents{false};
+static std::atomic<std::uint64_t> g_desktopMouseSafety{1};
+struct DesktopMouseFocusResume {
+    std::optional<ymcc::desktopMouse::Mapper::PointerContinuation> pointer;
+    std::uint64_t safety=0,power=0,inventory=0,rules=0,retiredAt=0;
+};
+static DesktopMouseFocusResume g_desktopMouseFocusResume; // policy worker
 
-static void desktopMouseBoundary() noexcept {
+static void desktopMouseFocusBoundary() noexcept {
     g_desktopMouseBoundary.fetch_add(1,std::memory_order_acq_rel);
     if(g_desktopMouseFeeding.load(std::memory_order_acquire))g_mousePolicy.desktopSampleReady();
+}
+
+static void desktopMouseBoundary() noexcept {
+    g_desktopMouseSafety.fetch_add(1,std::memory_order_acq_rel);
+    desktopMouseFocusBoundary();
 }
 
 static void desktopMouseSummonBoundary() noexcept {
@@ -69596,6 +69608,7 @@ static int desktopMouseSend(const ymcc::desktopMouse::Event& e) {
 }
 
 static bool desktopMouseDisarm() {
+    g_desktopMouseFocusResume={};
     g_desktopMouseFeeding.store(false,std::memory_order_release);
     g_desktopMouseCursorEpoch.fetch_add(1,std::memory_order_release);
     {std::lock_guard lock(g_desktopMouseSampleMx);g_desktopMouseInbox.clear();}
@@ -69603,6 +69616,22 @@ static bool desktopMouseDisarm() {
     g_desktopMouseContext={};g_desktopMouseInputActive=false;
     g_desktopMouseReleaseOwed=!g_desktopMouseMapper.reset(desktopMouseSend);
     return !g_desktopMouseReleaseOwed;
+}
+
+static void desktopMousePauseForFocus() {
+    const auto& c=g_desktopMouseContext;
+    const DesktopMouseFocusResume resume{g_desktopMouseMapper.pointerContinuation(),c.desktopSafety,
+        g_desktopMousePower.generation,c.desktopInventory,c.rulesEpoch,GetTickCount64()};
+    if(desktopMouseDisarm())g_desktopMouseFocusResume=resume;
+    g_mousePolicy.wake();
+}
+
+static void desktopMouseResumePointer(const DesktopMouseFocusResume& resume,ULONGLONG now) {
+    const auto& c=g_desktopMouseContext;
+    if(resume.pointer&&resume.safety==c.desktopSafety&&resume.safety==g_desktopMouseSafety.load(std::memory_order_acquire)&&
+       resume.power==g_desktopMousePower.generation&&resume.inventory==c.desktopInventory&&resume.rules==c.rulesEpoch&&
+       now>=resume.retiredAt&&now-resume.retiredAt<=750&&g_desktopMouseSourceFence.current(resume.pointer->serial))
+        g_desktopMouseMapper.resumePointer(*resume.pointer);
 }
 
 static bool desktopMouseGameClear(const NativeGameValveSnapshot* snapshot,ULONGLONG now,
@@ -69728,6 +69757,7 @@ static bool desktopMouseCurrent() {
     const auto& c=g_desktopMouseContext;
     if(!c.desktop||!c.identityKnown||!c.classificationKnown||!c.pid||
        c.desktopBoundary!=g_desktopMouseBoundary.load(std::memory_order_acquire)||
+       c.desktopSafety!=g_desktopMouseSafety.load(std::memory_order_acquire)||
        g_mousePolicyMode.load(std::memory_order_acquire)==0||
        g_desktopMousePowerCancellation.cancelled()||!sharedPowerLifecycleCurrent(g_desktopMousePower)||
        mouseModeSteamDeckBlocked())return false;
@@ -69738,7 +69768,8 @@ static bool desktopMouseCurrent() {
     const auto inventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
     return c.rulesEpoch==g_gameRulesEpoch.load(std::memory_order_acquire)&&
         c.desktopInventory==inventory&&desktopMouseGameClear(game.get(),now,c.rulesEpoch,g_desktopMousePower.generation,inventory)&&
-        c.desktopBoundary==g_desktopMouseBoundary.load(std::memory_order_acquire);
+        c.desktopBoundary==g_desktopMouseBoundary.load(std::memory_order_acquire)&&
+        c.desktopSafety==g_desktopMouseSafety.load(std::memory_order_acquire);
 }
 
 static bool desktopMouseWindowPermitted(HWND window,DWORD owner) {
@@ -69776,19 +69807,44 @@ static bool desktopMouseSourceCurrent(const ymcc::desktopMouse::Frame& frame) {
     return current&&g_desktopMouseSourceFence.current(frame.sourceSerial);
 }
 
-static bool desktopMouseCursorVisible() {
-    struct Cache {std::uint64_t epoch=0;ULONGLONG checkedAt=0,lastMove=0;bool visible=false;};
+enum class DesktopCursor { Unknown, Visible, Hidden, Suppressed };
+static DesktopCursor desktopMouseCursorVisibility() {
+    struct Cache {std::uint64_t epoch=0;ULONGLONG checkedAt=0,lastMove=0;DesktopCursor state=DesktopCursor::Unknown;};
     static Cache cache; // policy worker only
     const auto epoch=g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
     const auto now=GetTickCount64();
-    const ULONGLONG fallbackMs=cache.visible&&g_desktopMouseCursorEvents.load(std::memory_order_relaxed)?500:250;
+    const ULONGLONG fallbackMs=cache.state==DesktopCursor::Visible&&g_desktopMouseCursorEvents.load(std::memory_order_relaxed)?500:250;
     if(cache.epoch!=epoch||now-cache.lastMove>125||now-cache.checkedAt>=fallbackMs){
         CURSORINFO cursorInfo{};cursorInfo.cbSize=sizeof(cursorInfo);
-        cache.visible=GetCursorInfo(&cursorInfo)&&(cursorInfo.flags&CURSOR_SHOWING)&&!(cursorInfo.flags&CURSOR_SUPPRESSED);
+        cache.state=!GetCursorInfo(&cursorInfo)?DesktopCursor::Unknown:
+            (cursorInfo.flags&CURSOR_SUPPRESSED)?DesktopCursor::Suppressed:
+            (cursorInfo.flags&CURSOR_SHOWING)?DesktopCursor::Visible:DesktopCursor::Hidden;
         cache.epoch=epoch;cache.checkedAt=now;
     }
     cache.lastMove=now;
-    return cache.visible;
+    return cache.state;
+}
+
+static bool desktopMouseWakeCursor(POINT target) {
+    static ULONGLONG nextAttempt=0; // active motion only
+    const auto now=GetTickCount64();
+    if(now<nextAttempt)return false;
+    nextAttempt=now+125;
+    // A real mouse-input packet lets Windows leave touch suppression. Use the
+    // center of the checked pixel's absolute bucket, including on left monitors.
+    const auto normalized=[](LONG point,int origin,int span,LONG& value){
+        const auto offset=static_cast<long long>(point)-origin;
+        if(span<=0||span>65536||offset<0||offset>=span)return false;
+        value=static_cast<LONG>(((2*offset+1)*32768)/span);
+        return (static_cast<long long>(value)*span)/65536==offset;
+    };
+    INPUT input{};input.type=INPUT_MOUSE;
+    if(!normalized(target.x,GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_CXVIRTUALSCREEN),input.mi.dx)||
+       !normalized(target.y,GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN),input.mi.dy))return false;
+    input.mi.dwFlags=MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK;
+    if(SendInput(1,&input,sizeof(input))!=1)return false;
+    g_desktopMouseCursorEpoch.fetch_add(1,std::memory_order_release);
+    return true;
 }
 
 static bool desktopMousePopup(HWND window,const GUITHREADINFO& gui,HWND foreground,DWORD pid) {
@@ -69812,7 +69868,8 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     const bool pointer=move||wheel||(e.kind==Event::Down&&e.action>=LeftClick&&e.action<=MiddleClick);
     if(c.pointerOnly&&!pointer)return 0;
     const auto cursorEpoch=move?g_desktopMouseCursorEpoch.load(std::memory_order_acquire):0;
-    if(move&&!desktopMouseCursorVisible())return 0;
+    const auto visibility=move?desktopMouseCursorVisibility():DesktopCursor::Visible;
+    if(visibility==DesktopCursor::Unknown)return 0;
 
     GUITHREADINFO gui{};gui.cbSize=sizeof(gui);
     const HWND foreground=reinterpret_cast<HWND>(c.window);
@@ -69836,16 +69893,21 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         }
         const HWND pointerWindow=WindowFromPoint(target);
         if(!desktopMouseWindowPermitted(pointerWindow,c.pid)&&!isPopup(pointerWindow)){
-            // Let an uncaptured pointer reach an open Start menu from desktop chrome, never route buttons there.
-            if(!move||!c.pointerOnly||gui.hwndCapture||g_desktopMouseMapper.pointerButtonHeld()||
+            // Explorer folders can run in a different process from the real
+            // desktop/taskbar. Start11 keeps its original approach-only rule.
+            if(wheel||!(c.explorer||(move&&c.pointerOnly))||gui.hwndCapture||g_desktopMouseMapper.pointerButtonHeld()||
                !desktopMouseMenuApproach(pointerWindow))return 0;
         }
         POINT last{};
         if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return 0;
     }
     if(!desktopMouseCurrent()||!desktopMouseSourceCurrent(frame))return 0;
-    if(move)return cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire)&&
-        ((target.x==start.x&&target.y==start.y)||SetCursorPos(target.x,target.y))?1:0;
+    if(move){
+        if(cursorEpoch!=g_desktopMouseCursorEpoch.load(std::memory_order_acquire))return 0;
+        if(target.x==start.x&&target.y==start.y)return 1;
+        if(visibility==DesktopCursor::Suppressed)return desktopMouseWakeCursor(target)?1:0;
+        return SetCursorPos(target.x,target.y)?1:0;
+    }
     return desktopMouseSend(e);
 }
 
@@ -69857,11 +69919,20 @@ static std::uint64_t desktopMouseSilenceRemainingMs() {
     return inputSilenceLimitMs-std::min(elapsed,inputSilenceLimitMs);
 }
 
+static std::uint64_t desktopMouseActiveRemainingMs() {
+    const auto game=g_gameValveObservation.load(std::memory_order_acquire);
+    const auto now=GetTickCount64();
+    const auto& c=g_desktopMouseContext;
+    if(!desktopMouseGameClear(game.get(),now,c.rulesEpoch,g_desktopMousePower.generation,c.desktopInventory))return 0;
+    const auto proofRemaining=ymcc::mousePolicy::DesktopGameProofMaxAgeMs-(now-game->qualificationObservedAt);
+    return std::min(proofRemaining,desktopMouseSilenceRemainingMs());
+}
+
 static std::chrono::steady_clock::time_point desktopMouseDeadline() {
     using Clock=std::chrono::steady_clock;
     if(!g_desktopMouseInputActive||!g_desktopMouseFeeding.load(std::memory_order_acquire))
         return Clock::time_point::max();
-    return Clock::now()+std::chrono::milliseconds(desktopMouseSilenceRemainingMs());
+    return Clock::now()+std::chrono::milliseconds(desktopMouseActiveRemainingMs());
 }
 
 static void desktopMousePump() {
@@ -69870,17 +69941,21 @@ static void desktopMousePump() {
         if(g_desktopMouseReleaseOwed)desktopMouseDisarm();
         return;
     }
-    if(g_desktopMouseContext.desktopBoundary!=g_desktopMouseBoundary.load(std::memory_order_acquire)||
+    if(g_desktopMouseContext.desktopSafety!=g_desktopMouseSafety.load(std::memory_order_acquire)||
        g_desktopMouseContext.desktopInventory!=ymcc::gameInventory::invalidation.load(std::memory_order_acquire)||
        g_desktopMousePowerCancellation.cancelled()||g_mousePolicyMode.load(std::memory_order_acquire)==0){
         desktopMouseDisarm();return;
     }
-    // A held input might not emit another event to recheck focus, and WinEvent delivery can lag.
-    if(g_desktopMouseMapper.hasHeldInputs()&&!desktopMouseForegroundCurrent(g_desktopMouseContext)){
-        desktopMouseBoundary();desktopMouseDisarm();g_mousePolicy.wake();
+    // Retire the old lease and release its buttons; only a fresh qualified
+    // desktop admission can pick up the pointer on the other side.
+    const bool focusRetired=g_desktopMouseContext.desktopBoundary!=g_desktopMouseBoundary.load(std::memory_order_acquire);
+    if(focusRetired||
+       ((g_desktopMouseInputActive||g_desktopMouseMapper.hasHeldInputs())&&!desktopMouseForegroundCurrent(g_desktopMouseContext))){
+        if(!focusRetired)desktopMouseFocusBoundary();
+        desktopMousePauseForFocus();
         return;
     }
-    if(g_desktopMouseReleaseOwed||(g_desktopMouseInputActive&&desktopMouseSilenceRemainingMs()==0)){
+    if(g_desktopMouseReleaseOwed||(g_desktopMouseInputActive&&desktopMouseActiveRemainingMs()==0)){
         desktopMouseBoundary();desktopMouseDisarm();g_mousePolicy.wake();
         return;
     }
@@ -70286,6 +70361,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
             if(!captureSharedPowerLifecycle(power))return requestRetired();
             auto cancellation=observeSharedPowerRevocation(power);
             if(!cancellation||cancellation.cancelled()||!requestCurrent())return requestRetired();
+            const auto focusResume=g_desktopMouseFocusResume;
             if(!desktopMouseDisarm())return failure("ymcc_release_pending","YMCC 鼠标按键正在释放。");
             desktopMouseLoadProfileLocked();
             g_desktopMouseActiveProfile=g_desktopMouseProfile;
@@ -70293,7 +70369,9 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
             g_desktopMouseContext=std::move(context);
             g_desktopMousePower=power;g_desktopMousePowerCancellation=std::move(cancellation);
             if(!desktopMouseCurrent()){desktopMouseDisarm();return requestRetired();}
-            g_desktopMouseArmedAt.store(GetTickCount64(),std::memory_order_relaxed);
+            const auto armedAt=GetTickCount64();
+            desktopMouseResumePointer(focusResume,armedAt);
+            g_desktopMouseArmedAt.store(armedAt,std::memory_order_relaxed);
             g_desktopMouseFeedSession.fetch_add(1,std::memory_order_release);
             g_desktopMouseFeeding.store(true,std::memory_order_release);
         }
@@ -70359,7 +70437,7 @@ static void CALLBACK desktopMouseCursorEvent(HWINEVENTHOOK,DWORD,HWND,LONG objec
         g_desktopMouseCursorEpoch.fetch_add(1,std::memory_order_release);
 }
 static void CALLBACK mousePolicyForegroundEvent(HWINEVENTHOOK,DWORD,HWND,LONG,LONG,DWORD,DWORD) {
-    desktopMouseBoundary();
+    desktopMouseFocusBoundary();
     static bool publishedUiForeground = false;
     const HWND presentation = mainUiPresentationWindow();
     const bool uiForeground = presentation && GetForegroundWindow() == presentation;
@@ -71049,11 +71127,13 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     using namespace ymcc::mousePolicy;
     const bool desktopOnly=mouseModeSelectedBackend()=="ymcc";
     const auto epochAtStart=g_desktopMouseBoundary.load(std::memory_order_acquire);
+    const auto safetyAtStart=g_desktopMouseSafety.load(std::memory_order_acquire);
     auto context=observeForeground(mouseModeSteamDeckBlocked(),g_mousePolicy.current()!=Mode::Off);
     ymcc::sleeppower::SharedPowerV1 desktopPower;
     if(desktopOnly){
         context.desktopOnly=true;
         context.desktopBoundary=epochAtStart;
+        context.desktopSafety=safetyAtStart;
         context.desktopInventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
         context.physicalDeck=desktopMousePhysicalDeck();
         context.powerReady=g_mousePolicy.current()==Mode::Off||captureSharedPowerLifecycle(desktopPower);
@@ -71104,6 +71184,7 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     }
     if(GetForegroundWindow()!=reinterpret_cast<HWND>(context.window)||
        (desktopOnly&&(epochAtStart!=g_desktopMouseBoundary.load(std::memory_order_acquire)||
+        safetyAtStart!=g_desktopMouseSafety.load(std::memory_order_acquire)||
         context.desktopInventory!=ymcc::gameInventory::invalidation.load(std::memory_order_acquire)))){
         Context unknown;unknown.desktopOnly=desktopOnly;unknown.steam=context.steam;return unknown;
     }

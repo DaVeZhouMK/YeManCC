@@ -36,8 +36,8 @@ struct Context {
  std::uint64_t rulesEpoch=0;std::uint32_t gameTargetPid=0;
  std::string applicationCategory,gameObservation;
  int customRule=0;bool customRulesKnown=true;std::uint64_t customRulesEpoch=0;
- bool desktopOnly=false,powerReady=true,physicalDeck=false,gameRunning=false,pointerOnly=false;
- std::uint64_t desktopBoundary=0,desktopInventory=0;
+ bool desktopOnly=false,powerReady=true,physicalDeck=false,gameRunning=false,pointerOnly=false,explorer=false;
+ std::uint64_t desktopBoundary=0,desktopInventory=0,desktopSafety=0;
  bool operator==(const Context&)const=default;
 };
 struct Decision {bool on=false;const char* scene="unknown";const char* reason="foreground_unconfirmed";};
