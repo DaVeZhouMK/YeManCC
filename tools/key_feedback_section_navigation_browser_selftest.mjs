@@ -30,6 +30,184 @@ await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0
 const cases=[],failures=[];
 const routeFilter=process.env.YMCC_SECTION_FEEDBACK_ROUTE;
 const modeFilter=process.env.YMCC_SECTION_FEEDBACK_MODE;
+async function calibrationFeedback(page,input,expected){
+  await page.evaluate(()=>{window.__fixture.calibrationFeedback={calls:[]};});
+  const tab=page.locator('[data-controller-section="calibration"]');
+  const panel=page.locator('.calibration-panel');
+  const master=panel.getByRole('switch',{name:'开启修正',exact:true});
+  const apply=panel.locator('[data-calibration-apply]');
+  const status=panel.getByRole('status');
+  const start=panel.getByRole('slider',{name:'起始死区'});
+  const max=panel.getByRole('slider',{name:'满输出行程'});
+  const stickMenu=panel.getByRole('button',{name:'选择摇杆',exact:true});
+  const triggerMenu=panel.getByRole('button',{name:'选择扳机',exact:true});
+  const shape=panel.getByRole('button',{name:'摇杆输出形状',exact:true});
+  const inner=panel.getByRole('slider',{name:'内圈死区',exact:true});
+  const listing=page.locator('[role=listbox][data-gp-dropdown-menu]:not([inert])');
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const calls=(kind='apply')=>page.evaluate(kind=>window.__fixture.calibrationFeedback.calls.filter(c=>c.cmd==='controller.axisCalibration.'+kind),kind);
+  const active=el=>el.evaluate(node=>node===document.activeElement);
+  const open=async button=>{
+    await button.focus(); assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+    await listing.waitFor();
+  };
+  const edit=async el=>{
+    await el.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+    assert.deepEqual(await input('nav-right'),expected('SliderUp'));
+  };
+  const pressApply=async (touch=false)=>{
+    const count=(await calls()).length;
+    if(touch){await clear();await apply.tap();assert.deepEqual(await sounds(),[]);}
+    else {await apply.focus();assert.deepEqual(await input('confirm'),[],'Apply must wait for the Native receipt');}
+    await page.waitForFunction(()=>window.__fixture.calibrationFeedback.releaseApply);
+    assert.equal((await calls()).length,count+1);
+    assert.equal(await apply.isEnabled(),false);
+    await apply.evaluate(el=>el.click());
+    assert.equal((await calls()).length,count+1,'A busy save has one owner');
+    return (await calls()).at(-1).args;
+  };
+  const release=behavior=>page.evaluate(behavior=>window.__fixture.calibrationFeedback.releaseApply(behavior),behavior);
+  await tab.focus();
+  assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  const ready=()=>page.waitForFunction(()=>document.querySelector('.calibration-master button:enabled'));
+  await ready();
+  await master.focus();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(stickMenu),true);
+  await open(stickMenu);
+  assert.deepEqual(await input('confirm'),[],'Selecting the current side only closes the menu');
+  await open(stickMenu);
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.match(await stickMenu.textContent(),/右摇杆/);
+  await open(triggerMenu);
+  assert.deepEqual(await input('back'),expected('DefaultOk'));
+  await open(triggerMenu);await clear();await listing.getByRole('option',{name:'右扳机 RT'}).tap();
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.equal(await start.inputValue(),'0');
+  await open(triggerMenu);await clear();await listing.getByRole('option',{name:'右扳机 RT'}).tap();
+  assert.deepEqual(await sounds(),[]);
+  await open(triggerMenu);await input('nav-up');assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await open(shape);await clear();await listing.getByRole('option',{name:/方形输出/}).tap();
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await open(shape);await clear();await listing.getByRole('option',{name:/方形输出/}).tap();
+  assert.deepEqual(await sounds(),[]);
+  await edit(inner);assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await edit(start);
+  assert.deepEqual([await start.inputValue(),await max.inputValue()],['31','32']);
+  assert.deepEqual(await input('back'),[]);
+  assert.deepEqual([await start.inputValue(),await max.inputValue()],['30','31']);
+  assert.equal((await calls()).length,0);
+  assert.equal(await inner.inputValue(),'1','B restores only the in-flight edit');
+  await edit(start);await input('confirm');
+  for(const behavior of ['reject','wrong-id','mismatch']){
+    const args=await pressApply();
+    assert.equal(args.expectedInputRevision,10);
+    await clear();await release(behavior);await ready();
+    assert.deepEqual(await sounds(),[]);
+    assert.equal(await apply.isEnabled(),true,'Failed save retains this draft');
+    assert.deepEqual([await start.inputValue(),await max.inputValue()],['31','32']);
+  }
+  const args=await pressApply(true);
+  assert.equal(args.config.sticks.left.innerDeadzonePct,0);
+  assert.equal(args.config.sticks.right.innerDeadzonePct,1);
+  assert.equal(args.config.sticks.right.outputShape,'circle-to-square');
+  assert.deepEqual(args.config.triggers,{lt:{startDeadzonePct:31,fullScalePct:32},rt:{startDeadzonePct:0,fullScalePct:100}});
+  await release('saved');
+  await status.filter({hasText:'参数已保存'}).waitFor();
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.equal(await apply.isEnabled(),false);
+
+  const sample=panel.locator('[data-calibrate]');
+  const releaseCenter=behavior=>page.evaluate(behavior=>window.__fixture.calibrationFeedback.releaseCenter(behavior),behavior);
+  const beginSample=async()=>{
+    await sample.focus();assert.deepEqual(await input('confirm'),[]);
+    await page.waitForFunction(()=>window.__fixture.calibrationFeedback.releaseCenter);
+  };
+  await beginSample();
+  const savedCount=(await calls()).length;
+  const center=(await calls('center.start')).at(-1).args;
+  assert.equal(center.side,'right');assert.equal(center.expectedInputRevision,11);
+  await releaseCenter('reject');await status.filter({hasText:'fixture sampling rejected'}).waitFor();
+  assert.deepEqual(await sounds(),[]);
+  await beginSample();await releaseCenter('early');
+  await status.filter({hasText:'轴心采样完成'}).waitFor();
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Early valid sampling result does not add a second cue');
+  assert.equal((await calls()).length,savedCount,'Sampling never saves calibration');
+  await beginSample();
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'),'Explicit cancel owns its own single cue');
+  await clear();await releaseCenter('early');
+  await page.waitForFunction(()=>!window.__fixture.calibrationFeedback.releaseCenter);
+  assert.deepEqual(await sounds(),[],'An ACK after cancellation cannot replay the start cue');
+
+  const publish=change=>page.evaluate(change=>{
+    const f=window.__fixture.calibrationFeedback;
+    const snapshot={...f.snapshot,observerId:f.watchId};
+    if(change==='hash')Object.assign(snapshot,{inputRevision:snapshot.inputRevision+1,inputConfigHash:'contradicts-receipt'});
+    else {snapshot.source={...snapshot.source,deviceKey:'fixture-B'};f.snapshot=structuredClone(snapshot);}
+    window.__emitNativeEvent('controller.axisCalibration.changed',snapshot);
+  },change);
+  await edit(start);await input('confirm');await pressApply();
+  await publish('hash');await release('saved');await ready();
+  await status.filter({hasText:'应用回执已过期'}).waitFor();
+  assert.deepEqual(await sounds(),[],'Same revision with a different observed hash does not confirm');
+  await pressApply();await publish('source');await release('reject');await ready();
+  assert.deepEqual(await sounds(),[],'Physical replacement retires the old receipt');
+  assert.equal(await apply.isEnabled(),false);
+
+  await edit(start);await input('confirm');await pressApply();
+  await page.evaluate(()=>{
+    const cover=document.createElement('div');cover.id='calibration-cover';cover.dataset.gpModal='true';
+    cover.style.cssText='position:fixed;inset:0;z-index:1200';document.body.append(cover);
+  });
+  await release('saved');await status.filter({hasText:'参数已保存'}).waitFor();
+  assert.deepEqual(await sounds(),[],'A covered page may receive a saved value but cannot play confirmation');
+  await page.evaluate(()=>document.getElementById('calibration-cover').remove());
+  const reset=panel.getByRole('button',{name:'恢复默认',exact:true});
+  await clear();await reset.tap();assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.equal((await calls()).length,savedCount+3,'Reset edits only the draft');
+  assert.equal(await master.getAttribute('aria-checked'),'false');
+  await master.focus();assert.deepEqual(await input('confirm'),expected('ToggleOn'));
+  await pressApply();
+  await page.locator('[data-controller-section="controller"]').tap();
+  await panel.waitFor({state:'detached'});
+  await clear();await release('saved');
+  await page.waitForFunction(()=>!window.__fixture.calibrationFeedback.releaseApply);
+  assert.deepEqual(await sounds(),[],'Leaving calibration retires the sound even when the transaction finishes');
+
+  await clear();await tab.tap();await ready();
+  assert.deepEqual(await sounds(),expected('InnerTabs'));
+  await edit(start);
+  await page.evaluate(()=>{
+    const state={...window.__uiPowerFixture.state,generation:4,suspendSerial:3,observedNotificationSequence:12,publicationRevision:12};
+    window.__uiPowerFixture.state=state;
+    window.__emitNativeEvent('power.lifecycleChanged',state);
+  });
+  await page.waitForFunction(()=>window.__sectionFeedback.scope()?.[0]===4);
+  assert.equal(await start.inputValue(),'0','A coalesced Ready retires an unconfirmed edit');
+  await start.evaluate(el=>{el.value='90';el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));});
+  assert.equal(await start.inputValue(),'0');
+  assert.equal(await apply.isEnabled(),false);
+  const next=[4,3,12];
+  await start.focus();await input('confirm',next);await input('nav-right',next);await input('confirm',next);
+  await pressApply(true);
+  await page.evaluate(()=>{
+    const state={...window.__uiPowerFixture.state,generation:5,suspendSerial:4,observedNotificationSequence:14,publicationRevision:14};
+    window.__uiPowerFixture.state=state;
+    window.__emitNativeEvent('power.lifecycleChanged',state);
+  });
+  await page.waitForFunction(()=>window.__sectionFeedback.scope()?.[0]===5);
+  await release('saved');await status.filter({hasText:'参数已保存'}).waitFor();
+  assert.deepEqual(await sounds(),[],'A save receipt cannot borrow the next power generation');
+  await page.evaluate(()=>window.__sectionFeedback.setSound(false));
+  const muted=[5,4,14];
+  await start.focus();assert.deepEqual(await input('confirm',muted),[]);
+  assert.deepEqual(await input('nav-right',muted),[]);assert.deepEqual(await input('confirm',muted),[]);
+  await pressApply(true);await release('saved');await status.filter({hasText:'参数已保存'}).waitFor();
+  assert.equal(await start.inputValue(),'2','Muting feedback does not block an otherwise valid save');
+  assert.deepEqual(await sounds(),[]);
+}
 async function gameRulesBackFeedback(page,input,expected){
   await page.evaluate(()=>{window.__fixture.gameRulesFeedback={lists:{blacklist:['blocked'],whitelist:['allowed']},writes:[]};});
   const panel=page.locator('[data-gp-game-rules]');
@@ -2232,7 +2410,7 @@ async function musicVolumeFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music'],['/quick','music-volume']]){
+  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music'],['/quick','music-volume']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -2249,6 +2427,7 @@ try{
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
       if(mode==='opti')params.set('controllerScope','global');
       if(mode?.startsWith('choices'))params.set('controllerScope','global');
+      if(mode==='calibration')params.set('controllerScope','global');
       if(mode==='choices-ccd'){
         params.set('device','uniform');
         await page.addInitScript(()=>{
@@ -2280,8 +2459,9 @@ try{
         return f.sounds.slice();
       },{action,stamp,keyFeedbackConfirm,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
-      if(route==='/rtss'||route==='/radial'||route==='/settings'||route==='/steam'||mode==='shortcuts'){
+      if(route==='/rtss'||route==='/radial'||route==='/settings'||route==='/steam'||mode==='shortcuts'||mode==='calibration'){
         if(route==='/steam')await (mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
+        else if(mode==='calibration')await calibrationFeedback(page,input,expected);
         else await (mode==='shortcuts'?shortcutEditorFeedback:route==='/rtss'?monitorEditorFeedback:route==='/settings'?settingsControlsFeedback:radialEditorFeedback)(page,input,expected);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);

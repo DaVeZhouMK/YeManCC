@@ -334,20 +334,26 @@ export class CalibrationEditor {
     this.state.feedback = this.state.dirty ? '有未应用的调整' : '参数未修改'; this.publish();
   }
   restoreDraft(draft: AxisCalibrationConfig): void { this.update(config => Object.assign(config, copy(draft))); }
-  reset(): void { this.state.centerReceipt = null; this.restoreDraft(defaultAxisCalibration()); }
-  async apply(): Promise<void> {
+  reset(): boolean {
+    const before = this.state.draft;
+    this.state.centerReceipt = null;
+    this.restoreDraft(defaultAxisCalibration());
+    return !equalConfig(before, this.state.draft);
+  }
+  async apply(): Promise<boolean> {
     const source = this.state.snapshot?.source || null;
     if (!this.mounted || this.state.applying || this.state.sampling || !this.state.dirty || !this.state.available ||
         (!this.state.draft.enabled && !this.state.snapshot?.config.enabled) ||
-        !calibrationApplyAvailable(this.state.snapshot, this.state.draft)) return;
+        !calibrationApplyAvailable(this.state.snapshot, this.state.draft)) return false;
     const life = this.life, version = this.draftVersion, config = copy(this.state.draft), binding = copy(source);
+    const expectedInputRevision = this.baseRevision;
     // The native transaction owns the durable write; there is no second settingsRepository write.
     const requestId = `calibration-${Date.now()}-${++this.editorId}-${this.life}`;
     this.state.applying = true; this.feedback('正在应用');
     try {
-      const result: ApplyReceipt = await this.port.apply({ protocol: AXIS_CALIBRATION_PROTOCOL, expectedInputRevision: this.baseRevision,
+      const result: ApplyReceipt = await this.port.apply({ protocol: AXIS_CALIBRATION_PROTOCOL, expectedInputRevision,
         source: binding, config, requestId });
-      if (!this.mounted || life !== this.life || version !== this.draftVersion || !sameNullableSource(binding, this.state.snapshot?.source || null)) { this.evidence.emit('apply', 'retired-reply', () => ({ requestId, editorLife: life, source: traceSource(binding) })); return; }
+      if (!this.mounted || life !== this.life || version !== this.draftVersion || !sameNullableSource(binding, this.state.snapshot?.source || null)) { this.evidence.emit('apply', 'retired-reply', () => ({ requestId, editorLife: life, source: traceSource(binding) })); return false; }
       if (result.requestId !== requestId) throw new Error('应用回执不属于本次操作');
       if (!result.ok || !result.saved) {
         let sourceChanged = false;
@@ -358,24 +364,28 @@ export class CalibrationEditor {
           // observation path so another device never inherits this draft.
           this.receiveSnapshot(rejectedSnapshot);
         }
-        this.feedback(sourceChanged ? '手柄来源已变化，未应用的调整已丢弃' : '应用未完成，草稿已保留；请重新进入读取最新状态'); return;
+        this.feedback(sourceChanged ? '手柄来源已变化，未应用的调整已丢弃' : '应用未完成，草稿已保留；请重新进入读取最新状态'); return false;
       }
       const snapshot = parseCalibrationSnapshot(result.snapshot);
-      if (!sameNullableSource(binding, snapshot.source) || snapshot.inputRevision !== this.baseRevision + 1 || !equalConfig(snapshot.config, config)) throw new Error('应用回执与提交内容不一致');
-      if (this.state.snapshot && snapshot.inputRevision < this.state.snapshot.inputRevision) throw new Error('应用回执已过期，请重新进入核对');
+      if (!sameNullableSource(binding, snapshot.source) || snapshot.inputRevision !== expectedInputRevision + 1 || !equalConfig(snapshot.config, config)) throw new Error('应用回执与提交内容不一致');
+      const observed = this.state.snapshot;
+      if (observed && (snapshot.inputRevision < observed.inputRevision ||
+          (snapshot.inputRevision === observed.inputRevision && snapshot.inputConfigHash !== observed.inputConfigHash))) throw new Error('应用回执已过期，请重新进入核对');
       this.baseline = copy(snapshot.config); this.state.draft = copy(snapshot.config); this.state.dirty = false;
       this.baseRevision = snapshot.inputRevision; this.state.snapshot = snapshot;
       if (snapshot.inputDocument) acceptNativeInputSettingsCommit(snapshot.inputDocument, snapshot.inputRevision, snapshot.inputConfigHash);
       this.evidence.emit('apply', 'saved-validated', () => ({ requestId, editorLife: life, saved: true, ...traceSnapshot(snapshot) }));
       this.feedback('参数已保存，生效状态以当前通路回执为准');
+      return true;
     } catch (e) { this.evidence.emit('apply', 'validation-or-transport-failed', () => ({ requestId, editorLife: life, source: traceSource(binding), error: traceError(e) })); if (this.mounted && life === this.life && version === this.draftVersion) this.feedback(e instanceof Error ? e.message : '应用失败，草稿已保留'); }
     finally { if (this.mounted && life === this.life) { this.state.applying = false; this.publish(); } }
+    return false;
   }
-  async startCenter(side: StickSide): Promise<void> {
+  async startCenter(side: StickSide): Promise<boolean> {
     const snapshot = this.state.snapshot;
-    if (!this.mounted || this.state.applying || !this.state.available || !snapshot?.source || snapshot.capabilities.sticks !== 'standard-independent') return;
-    if (!this.state.draft.enabled || !this.state.draft.sticksEnabled || !this.state.draft.sticks[side].enabled) return;
-    if (this.state.sampling) { this.cancelCenter(); return; }
+    if (!this.mounted || this.state.applying || !this.state.available || !snapshot?.source || snapshot.capabilities.sticks !== 'standard-independent') return false;
+    if (!this.state.draft.enabled || !this.state.draft.sticksEnabled || !this.state.draft.sticks[side].enabled) return false;
+    if (this.state.sampling) { this.cancelCenter(); return true; }
     const token = ++this.centerToken, life = this.life;
     const requestedSession = `axis-center-client:${crypto.randomUUID()}`;
     let activeSession = requestedSession;
@@ -394,11 +404,13 @@ export class CalibrationEditor {
       const ack = await this.port.startCenter(request);
       if (!ack || typeof ack.sessionId !== 'string' || !ack.sessionId) throw new Error('未收到有效校准会话');
       activeSession = ack.sessionId;
-      if (!this.mounted || life !== this.life || token !== this.centerToken) { stop(activeSession); return; }
+      if (!this.mounted || life !== this.life || token !== this.centerToken) { stop(activeSession); return false; }
       this.evidence.emit('center', 'ack-validated', () => ({ requestedSessionId: requestedSession, sessionId: activeSession, editorLife: life, source: traceSource(request.source), expectedInputRevision: request.expectedInputRevision, side }));
       this.centerSession = activeSession;
       const early = this.earlyCenter.get(ack.sessionId); this.earlyCenter.clear(); if (early) this.receiveCenter(early);
+      return this.state.sampling || this.state.centerReceipt?.sessionId === activeSession;
     } catch (e) { this.evidence.emit('center', 'start-or-ack-failed', () => ({ sessionId: activeSession, requestedSessionId: requestedSession, editorLife: life, source: traceSource(snapshot.source), expectedInputRevision: snapshot.inputRevision, error: traceError(e) })); stop(activeSession); if (this.mounted && life === this.life && token === this.centerToken) { this.clearCenter(); this.feedback(e instanceof Error ? e.message : '校准未完成'); } }
+    return false;
   }
   private receiveCenter(receipt: CenterReceipt): void {
     if (!this.state.sampling || !this.centerRequest || !receipt || typeof receipt.sessionId !== 'string') return;

@@ -5,6 +5,7 @@ export class IpcTimeoutError extends Error {
 }
 import {screenTouchpadDefaults,validateScreenTouchpadPatch,screenTouchpadProfile} from '@/bridge/screenTouchpads';
 import {customTouchDefaults,validCustomTouch,type CustomTouchState} from '@/bridge/customTouch';
+import { calibrationFeedbackCommand } from './calibrationFeedbackFixture';
 type CommitCustomTouch=(result?:Pick<CustomTouchState,'ok'|'reason'>,publish?:boolean)=>CustomTouchState;
 const customTouchMemory={config:customTouchDefaults(),editing:false,writes:[] as any[],failNext:false,
  nextSet:undefined as ((commit:CommitCustomTouch)=>Promise<CustomTouchState>)|undefined,
@@ -198,6 +199,9 @@ if(losslessSeed){
  (window as any).__losslessMemory=losslessMemory;
 }
 export async function invoke(cmd:string,args:any={}){
+ if(cmd.startsWith('controller.axisCalibration.') && fixture()?.calibrationFeedback) {
+  return calibrationFeedbackCommand(fixture().calibrationFeedback,cmd,args,emitNativeEvent);
+ }
  const ccd=fixture()?.ccdFeedback;
  if(ccd&&cmd==='cpu.topology')return {supported:true,available:true,singleGroupRepresentable:true,performanceSupported:true,multiCcdConfirmed:true,coreArchitectureDetected:true,heterogeneous:false,l3Domains:2,logical:8,physicalCores:4,ccdMasks:['0xf','0xf0'],domains:[{index:1,mask:'0xf',logical:4},{index:2,mask:'0xf0',logical:4}],operation:'process_affinity',effectScope:'fixture',mechanism:'SetProcessAffinityMask',topologySource:'fixture',lease:{owner:'fixture',mode:ccd.mode,generation:ccd.writes.length,active:ccd.mode!==0}};
  if(ccd&&cmd==='cpu.setCcdMode'){
