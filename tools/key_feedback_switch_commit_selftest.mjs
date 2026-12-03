@@ -46,6 +46,16 @@ const steamRows = [n=>n.tag==='SteamWallpaperPlaybackToggle', ...['pause-on-batt
   n=>n.tag==='Toggle'&&n.props.some(p=>p.exp?.content==='addon.enabled')].map(test=>find(steamSource.template.ast,test).loc.source);
 const components = new Set(['@/components/BootModesPanel.vue', '@/components/SteamMonitorSettings.vue']);
 const mocks = {
+  '@/bridge/monitorOutput': `const f=()=>window.fixture;
+    export const onMonitorOutputPreferencesChanged=()=>()=>{},onMonitorHudAvailability=()=>()=>{};
+    export const readMonitorOutputPreferences=async()=>structuredClone(f().monitorSaved);
+    export const readMonitorOutputRuntime=async()=>({applied:'ymcc',backend:true,ymccAvailable:true});
+    export async function saveMonitorOutputPreferences(value){await f().effect('monitor-template');f().monitorSaved=structuredClone(value);return f().monitorSaved;}
+    export const monitorOutputCoordinator={async apply(){throw Error('Unexpected monitor output write')}};`,
+  '@/bridge/monitorData': `export const subscribeMonitorSnapshot=()=>()=>{},subscribeMonitorTdpState=()=>()=>{};`,
+  '@/bridge/monitorGameLogo': `export const subscribeMonitorGameLogo=()=>()=>{};`,
+  '@/bridge/monitorHardwareMetadata': `export const readMonitorCpuName=async()=>'';`,
+  '@/bridge/monitorHudUnderlayPicker': `export async function pickNativeHudUnderlayFile(){throw Error('Unexpected native picker')}`,
   'settings-rows': `<script setup lang="ts">
     import { ref } from 'vue';
     import Toggle from '@/components/Toggle.vue';
@@ -80,7 +90,7 @@ const mocks = {
     const failure=computed(()=>[errMsg.value, ...errors.value,wallpaperError.value,wallpaperBatteryError.value,wallpaperDownloadSettingError.value,controllerCursorError.value,menuGameIdError.value].filter(Boolean).join(' '));
     ${steamHandlers.map(n=>n.getText(steamScript)).join('\n')}
     </script><template><div><p role="status">{{failure}}</p>${steamRows.join('')}</div></template>`,
-  '@/bridge/ipc': `export function emitNativeEvent(name,data){if(name==='keyFeedback.sound')window.fixture.sounds.push(data);if(name==='keyFeedback.settings')window.fixture.policies.push(data);}
+  '@/bridge/ipc': `export const isNativeRuntime=false;export function emitNativeEvent(name,data){if(name==='keyFeedback.sound')window.fixture.sounds.push(data);if(name==='keyFeedback.settings')window.fixture.policies.push(data);}
     export async function invoke(cmd){if(cmd!=='window.gestureSummonStatus')throw Error('Unplanned IPC '+cmd);return {enabled:false,available:true};}
     export const on=()=>()=>{};`,
   'gesture-settings': `export const loadUiSettings=async()=>{};
@@ -141,6 +151,8 @@ import Keyboard from './src/components/ControllerOutputKeyboard.vue';
 import BackgroundPreview from './src/components/BackgroundEffectPreview.vue';
 import OverflowGameName from './src/components/OverflowGameName.vue';
 import Dropdown from './src/components/Dropdown.vue';
+import Monitor from './src/components/MonitorOutputSettings.vue';
+import {normalizeMonitorOutput} from '@/bridge/monitorHudModel';
 import {bindKeyFeedbackDocument,publishKeyFeedbackSettings,readKeyFeedback,withKeyFeedbackInputPower} from '@/bridge/keyFeedback';
 import {withGamepadActivation} from '@/gamepad/activationEvidence';
 import {startGamepad} from '@/gamepad/engine';
@@ -148,6 +160,7 @@ import {enqueueGamepadTaskDetached,gamepadSerialPending} from '@/gamepad/serial'
 import {registerUpdatePredownloadProvider,setUpdatePredownloadEnabled} from '@/bridge/updatePredownload';
 const query=new URLSearchParams(location.search);
 const f=window.fixture={sounds:[],policies:[],calls:[],settings:{},task:false,taskReads:0,rtss:true,monitor:true,floating:false,visible:true,game:null,power:{ready:true,gen:7,serial:2,sequence:10}};
+f.monitorSaved=normalizeMonitorOutput({enabled:true,output:'ymcc',ymccTemplate:'A'});
 if(query.has('base')) f.settings.keyFeedback={sound:true,volume:Number(query.get('base')),vibration:false,intensity:1};
 f.effect=async port=>{f.calls.push(port);if(f.hold===port)await new Promise(resolve=>f.release=resolve);if(f.fail===port)throw Error('fixture rejected '+port);};
 const status=enabled=>({enabled,phase:'idle'});
@@ -187,7 +200,8 @@ const Dropdowns=()=>h('div', ['missing','blocked','none'].map(kind=>h(Dropdown,{
   options:[{value:'blocked',label:'Unavailable',disabled:true},...(kind==='none'?[]:[{value:'one',label:'One'},{value:'two',label:'Two'}])],
   'onUpdate:modelValue':value=>f.actions.push(value),
 })));
-const Page={power:Power,rtss:Rtss,settings:Settings,feedback:Feedback,fan:Fan,steam:Steam,gesture:Gesture,nav:Nav,keyboard:KeyboardPage,wallpaper:Wallpaper,name:LongName,form:Form,dropdown:Dropdowns}[query.get('page')];
+const MonitorPage=()=>h(Monitor,{previewOnly:true,overviewOnly:query.has('overview')});
+const Page={power:Power,rtss:Rtss,settings:Settings,feedback:Feedback,fan:Fan,steam:Steam,gesture:Gesture,nav:Nav,keyboard:KeyboardPage,wallpaper:Wallpaper,name:LongName,form:Form,dropdown:Dropdowns,monitor:MonitorPage}[query.get('page')];
 f.fanPress=(el,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>withGamepadActivation(el,()=>el.click()));
 f.gamepadEvent=(el,kind,detail,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>el.dispatchEvent(new CustomEvent(kind,{detail,bubbles:true,cancelable:true})));
 let uiSeq=0;
@@ -729,6 +743,44 @@ try {
     await page.evaluate(()=>window.fixture.hidePanelCss());
     await release();
     await page.waitForFunction(()=>document.querySelector('[aria-label="风扇控制"]')?.getAttribute('aria-checked')==='true');
+    assert.deepEqual(await sounds(),[]);
+  });
+  for (const height of [720,800]) {
+    await check('Monitor template and image background connect in both directions at 1280×'+height, 'monitor', async () => {
+      await page.setViewportSize({width:1280,height});
+      const template=page.locator('[data-monitor-template="A"]'), picture=page.getByRole('button',{name:'图片背景',exact:true});
+      await template.waitFor();
+      await page.waitForFunction(()=>!document.querySelector('[data-monitor-template="A"]').disabled);
+      await page.evaluate(()=>window.fixture.startGamepad());
+      await template.focus();
+      const action=name=>page.evaluate(n=>{window.fixture.sounds=[];return window.fixture.nativeAction(n);},name);
+      const active=control=>control.evaluate(el=>document.activeElement===el);
+      await action('nav-down'); await expected('BasicNav'); assert.equal(await active(picture),true);
+      await action('nav-up'); await expected('BasicNav'); assert.equal(await active(template),true);
+      await action('confirm'); assert.deepEqual(await sounds(),[]);
+      await action('nav-down'); await expected('BasicNav');
+      await action('confirm'); await expected('DefaultOk');
+      await action('back'); await expected('DefaultOk'); assert.equal(await active(picture),true);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+    });
+  }
+  for (const overview of [false,true]) {
+    await check('Monitor template '+(overview?'overview':'editor')+' plays one InnerTabs after save', 'monitor'+(overview?'&overview=1':''), async () => {
+      const next=page.locator(overview?'[data-monitor-overview-template="B"]':'[data-monitor-template="B"]');
+      await next.waitFor(); await page.waitForFunction(sel=>!document.querySelector(sel).disabled,overview?'[data-monitor-overview-template="B"]':'[data-monitor-template="B"]');
+      await page.evaluate(()=>window.fixture.startGamepad());
+      await set({hold:'monitor-template'}); await next.focus(); await page.evaluate(()=>window.fixture.nativeAction('confirm'));
+      await waitHeld(); assert.deepEqual(await sounds(),[]);
+      assert.equal(await page.evaluate(()=>window.fixture.monitorSaved.ymccTemplate),'A');
+      await release(); await expected('InnerTabs');
+      assert.equal(await page.evaluate(()=>window.fixture.monitorSaved.ymccTemplate),'B');
+    });
+  }
+  await check('Rejected monitor template save never announces success', 'monitor&overview=1', async () => {
+    const next=page.locator('[data-monitor-overview-template="B"]');
+    await set({fail:'monitor-template'}); await next.click();
+    await page.getByRole('alert').filter({hasText:'保存失败'}).waitFor();
+    assert.equal(await page.evaluate(()=>window.fixture.monitorSaved.ymccTemplate),'A');
     assert.deepEqual(await sounds(),[]);
   });
   await check('Muting then unmuting does not revive an outstanding switch acknowledgement', 'power', async () => {

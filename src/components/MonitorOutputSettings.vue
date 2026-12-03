@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { feedbackOnChange, feedbackOnSwitch } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackActivationPower, feedbackOnChange, feedbackOnSwitch, sendKeyFeedback } from '@/bridge/keyFeedback';
 // [AI:USER:MONITOR] “显示监控”控制显示，“弹出提示”独立；切自定义/RTSS→使用选中的输出，切页不等于关闭监控。
 // 编辑→修改当前模板；返回→回到监控页。缺数据如实显示未知/无数据，不能把预览、期望转速或TDP上限当实测。
 // 输出恢复与失败状态按实际结果呈现；具体协调读 bridge/monitorOutputCoordinator.ts，UI/手柄共性见 [AI:UI:*]。
@@ -23,7 +23,7 @@ import { readMonitorOutputPreferences, saveMonitorOutputPreferences, onMonitorOu
 import { setRtssZoom } from '@/bridge/yeman';
 import { subscribeMonitorSnapshot, subscribeMonitorTdpState, type MonitorSnapshotView, type TdpRuntimeSnapshot } from '@/bridge/monitorData';
 import type { AppliedMonitorOutput } from '@/bridge/monitorOutputCoordinator';
-import { createMonitorLiveEdits } from '@/bridge/monitorLiveEdits';
+import { createMonitorLiveEdits, type MonitorEditConfirmation } from '@/bridge/monitorLiveEdits';
 import type { MonitorOutputPreferences } from '@/bridge/monitorHudModel';
 import { createHudAgeLease } from '@/bridge/monitorHudFreshness';
 const emit=defineEmits<{(event:'close'):void;(event:'edit'):void;(event:'ready'):void}>();
@@ -153,7 +153,9 @@ const liveEdits = createMonitorLiveEdits({
   failure: error => { if (active) { status.value = String(error instanceof Error ? error.message : error); failed.value = true; } },
   timer: (callback, delay) => window.setTimeout(callback, delay), clearTimer: handle => window.clearTimeout(handle as number),
 });
-function persist(output = false, immediate = false) { ++readEpoch; failed.value = false; liveEdits.request({ preferences: true, output, immediate }); }
+function persist(output = false, immediate = false, confirmation?: MonitorEditConfirmation<MonitorOutputPreferences>) {
+  ++readEpoch; failed.value = false; liveEdits.request({ preferences: true, output, immediate, confirmation });
+}
 function choose(value: string) {
   if (value === 'rtss') prefs.output = 'rtss';
   else if (value === 'desktop') { prefs.output = 'ymcc'; prefs.ymccCarrier = 'desktop'; }
@@ -178,13 +180,19 @@ function chooseHudLayout(value: string | number) {
 const templateSwitching=ref(false);
 const editingTemplate=computed(()=>prefs.ymccTemplate ?? 'A');
 const templateControlsDisabled=computed(()=>loading.value || busy.value || templateSwitching.value);
-async function chooseTemplate(value:string|number) {
+async function chooseTemplate(value:HudTemplateId, event:MouseEvent) {
   if(value!=='A'&&value!=='B'||templateControlsDisabled.value||value===editingTemplate.value)return;
+  const power=captureKeyFeedbackActivationPower(event), target=event.currentTarget as HTMLElement;
+  const epoch=feedbackEpoch;
   templateSwitching.value=true;
   try {
     await liveEdits.flush();await saveQueue;
     if(!active)return;
-    Object.assign(prefs,switchMonitorHudTemplate(normalizeMonitorOutput(prefs),value as HudTemplateId));persist(false,true);
+    Object.assign(prefs,switchMonitorHudTemplate(normalizeMonitorOutput(prefs),value));
+    persist(false,true,power ? {key:'ymccTemplate',accepted:saved=>{
+      if(active && epoch===feedbackEpoch && editingTemplate.value===value && saved.ymccTemplate===value &&
+         target.getClientRects().length && getComputedStyle(target).visibility==='visible') sendKeyFeedback('InnerTabs',target,power);
+    }} : undefined);
   } finally {templateSwitching.value=false;}
 }
 function commitSwitch(key: string, value: boolean, read: (prefs: MonitorOutputPreferences) => boolean,
@@ -359,7 +367,7 @@ defineExpose({ flushEdits });
   <div class="monitor-overview-editor-bar">
    <button type="button" class="monitor-overview-entry" data-monitor-edit data-gp-row="3" data-gp-col="0" :disabled="loading||busy" @click="emit('edit')"><InlineIcon name="edit"/><span><strong>编辑自定义监控</strong><small>外观与显示数据</small></span></button>
    <div class="monitor-overview-template-switch" role="group" aria-label="选择监控模板">
-    <button v-for="(option,index) in HUD_TEMPLATES" :key="option.value" type="button" class="monitor-overview-template" :class="{active:editingTemplate===option.value}" :data-monitor-overview-template="option.value" :aria-pressed="editingTemplate===option.value" :disabled="templateControlsDisabled" data-gp-row="3" :data-gp-col="index+1" @click="chooseTemplate(option.value)">{{editingTemplate===option.value?'当前模板':'模板'}}{{option.value}}</button>
+    <button v-for="(option,index) in HUD_TEMPLATES" :key="option.value" type="button" class="monitor-overview-template" :class="{active:editingTemplate===option.value}" :data-monitor-overview-template="option.value" :aria-pressed="editingTemplate===option.value" :disabled="templateControlsDisabled" data-gp-row="3" :data-gp-col="index+1" data-key-feedback-own-cue @click="chooseTemplate(option.value,$event)">{{editingTemplate===option.value?'当前模板':'模板'}}{{option.value}}</button>
    </div>
   </div>
   <section class="monitor-overview-preview" aria-label="当前监控预览">
@@ -371,7 +379,7 @@ defineExpose({ flushEdits });
 </div>
 <div v-else ref="editorElement" class="monitor-output-settings sectioned-monitor monitor-header-layout monitor-template-workspace" :style="editorHeight?{height:editorHeight+'px'}:undefined"  :data-editor-variant="editorVariant" data-gp-scope="monitor" data-gp-spatial="nearest" :data-preview-only="previewOnly"><input ref="underlayInput" type="file" accept="image/png,image/jpeg,image/webp" hidden @change="importUnderlay"/><SettingsSections :layout-variant="editorVariant" :sections="prefs.output === 'ymcc' ? [{id:'output',title:'基础设置',description:'监控显隐与提示',icon:'monitor'},{id:'appearance',title:(prefs.ymccTemplate??'A')+'模板 外观',description:'位置、字体与背景',icon:'layers'},{id:'fields',title:(prefs.ymccTemplate??'A')+'模板 显示数据',description:'选择需要关注的指标',icon:'grid'}] : [{id:'output',title:'输出设置',description:'选择监控输出方式',icon:'monitor'}]" label="监控"><template #top><header class="monitor-compact-heading">
  <div class="monitor-compact-title"><h1>自定义监控</h1><span aria-live="polite">{{loading?'正在读取':templateSwitching?'正在切换':'正在编辑'}}<strong>{{editingTemplate}}模板</strong></span></div>
- <div class="monitor-compact-templates" role="group" aria-label="选择监控模板"><button v-for="option in HUD_TEMPLATES" :key="option.value" type="button" class="monitor-template-choice" :class="{active:editingTemplate===option.value}" :data-monitor-template="option.value" :aria-label="option.label" :aria-pressed="editingTemplate===option.value" :disabled="templateControlsDisabled" @click="chooseTemplate(option.value)">{{option.label}}<InlineIcon v-if="editingTemplate===option.value" name="check" /></button></div>
+ <div class="monitor-compact-templates" role="group" aria-label="选择监控模板"><button v-for="option in HUD_TEMPLATES" :key="option.value" type="button" class="monitor-template-choice" :class="{active:editingTemplate===option.value}" :data-monitor-template="option.value" :aria-label="option.label" :aria-pressed="editingTemplate===option.value" :disabled="templateControlsDisabled" data-key-feedback-own-cue @click="chooseTemplate(option.value,$event)">{{option.label}}<InlineIcon v-if="editingTemplate===option.value" name="check" /></button></div>
  <button type="button" class="monitor-editor-close" aria-label="返回" @click="emit('close')"><span class="controller-key monitor-back-key" data-controller-key="B">B</span>返回</button>
 </header>
  </template><template v-if="prefs.output==='ymcc'" #preview>
