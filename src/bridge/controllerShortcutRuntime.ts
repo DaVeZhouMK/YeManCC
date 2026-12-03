@@ -27,7 +27,7 @@ export function startControllerShortcutRuntime() {
     owner:fanHostLifecycle,enabled:()=>fanControlActive.value,currentPreset:getFanSelectedPreset,
     curve:preset=>normalizeFanPresetCurves(fanSource.presetCurves,fanSource.nodes,
       ['soft','balanced','aggressive'].includes(String(fanSource.preset))?fanSource.preset as FanPreset:'balanced')[preset],
-    save:(_nodes,preset)=>saveFanPresetSelection(preset,fanSource),
+    select:preset=>saveFanPresetSelection(preset,fanSource),
     updateActive:setFanControlActive,updateDuty:setFanNavigationDuty,power:signal=>powerLifecycle.get(undefined,signal),
     featureAllowed:()=>!ended&&fanFeatureEnabled.value,uiBusy:isFanMirrorUiBusy,display:observeFanMirrorDisplay,
     observeCapability:allowed=>recordFanHandshake(allowed),

@@ -1104,6 +1104,7 @@ async function writeSettings(
   inputRuntimePower?: InputRuntimePower,
   notifyInputChange = true,
   guardQuickApps = false,
+  fanPresetWrite?: 'select' | 'edit',
 ): Promise<UnifiedSettings> {
   assertSettingsGeneration(generation);
   if (!settingsLocationResolved || (!validatedRead && recoveryState.status === 'runtime-fallback' &&
@@ -1113,7 +1114,8 @@ async function writeSettings(
   try {
     validatedRead?.();
     const content = JSON.stringify(next, null, 2);
-    const request = guardQuickApps ? settingsStore.writeQuickApps(path, content, baseline) : settingsStore.write(path, content, {
+    const request = fanPresetWrite ? settingsStore.writeFanPreset(path, content, baseline, fanPresetWrite)
+      : guardQuickApps ? settingsStore.writeQuickApps(path, content, baseline) : settingsStore.write(path, content, {
       baseline, initialize, ...(expectedInputRevision === undefined ? {} : { expectedInputRevision }),
       ...(guardBootMode ? { guardBootMode: true } : {}),
       ...(inputRuntimePower === undefined ? {} : { inputRuntimePower: { ...inputRuntimePower } }),
@@ -1128,6 +1130,14 @@ async function writeSettings(
       if (result.ok === false && result.reason === 'quick-app-list-conflict') {
         verifiedVersion = null;
         throw new QuickAppListChanged();
+      }
+    }
+    if (fanPresetWrite) {
+      if (!isObject(result) || typeof result.ok !== 'boolean' || typeof result.content !== 'string')
+        throw new Error('风扇预设写入回执无效');
+      if (!result.ok && result.reason === 'fan-preset-conflict') {
+        verifiedVersion = null;
+        throw new FanPresetChanged();
       }
     }
     if (typeof result === 'object' && !result.ok && result.reason === 'input-runtime-power-superseded') {
@@ -1150,7 +1160,11 @@ async function writeSettings(
     }
     verifiedVersion = null;
     assertCompatibleSchema(committed);
-    const confirmedDelta = guardQuickApps
+    const confirmedDelta = fanPresetWrite
+      ? isObject(committed.fan) && committed.fan.preset === next.fan.preset &&
+        equalSettingsDocuments(next.fan.nodes, committed.fan.nodes) &&
+        (fanPresetWrite === 'select' || equalSettingsDocuments(next.fan.nodes, committed.fan.presetCurves?.[next.fan.preset]))
+      : guardQuickApps
       ? isObject(committed.quickApps) && equalSettingsDocuments(next.quickApps.apps, committed.quickApps.apps)
       : initialize || expectedInputRevision !== undefined || settingsDeltaCommitted(baseline, next, committed);
     if (!confirmedDelta) {
@@ -1167,7 +1181,7 @@ async function writeSettings(
   } catch (error) {
     assertSettingsGeneration(generation);
     validatedRead?.();
-    if (!(error instanceof QuickAppListChanged) && !(error instanceof InputSettingsCommitConflict) && !(error instanceof VirtualStartProtectionActive) && !(error instanceof InputRuntimePowerSuperseded)) {
+    if (!(error instanceof FanPresetChanged) && !(error instanceof QuickAppListChanged) && !(error instanceof InputSettingsCommitConflict) && !(error instanceof VirtualStartProtectionActive) && !(error instanceof InputRuntimePowerSuperseded)) {
       recoveryState = { status: 'runtime-fallback', reason: 'write-failed',
         source: cache ? 'cache' : 'defaults', persisted: recoveryState.persisted,
         message: String((error as Error)?.message || error) };
@@ -1493,7 +1507,8 @@ export async function replaceSettingsSection(section: SettingsSection, value: Js
   await run;
 }
 
-function queueSettingsUpdate(mutator: (settings: UnifiedSettings) => void, options: BootPreferenceWrite): Promise<UnifiedSettings> {
+function queueSettingsUpdate(mutator: (settings: UnifiedSettings) => void, options: BootPreferenceWrite,
+  fanPresetWrite?: 'select' | 'edit'): Promise<UnifiedSettings> {
   const submittedOrigin = captureBootPreferenceWrite(options);
   const generation = settingsGeneration;
   const run = writeQueue.then(async () => {
@@ -1503,6 +1518,9 @@ function queueSettingsUpdate(mutator: (settings: UnifiedSettings) => void, optio
     const path = SETTINGS_FILE;
     const next = normalize(current);
     mutator(next);
+    if (fanPresetWrite) {
+      return cache = await writeSettings(next, current, generation, path, false, undefined, undefined, false, undefined, true, false, fanPresetWrite);
+    }
     rememberOrdinaryBootPreferences(current, next, submittedOrigin);
     const snapshot = normalize(next);
     const committed = await writeBootPreference(snapshot, current, generation, path, submittedOrigin);
@@ -1521,6 +1539,16 @@ export async function updateSettings(mutator: (settings: UnifiedSettings) => voi
 export async function updateSettingsWithReceipt<T>(mutator: (settings: UnifiedSettings) => void,
   select: (committed: UnifiedSettings) => T): Promise<T> {
   return snapshotSettingsData(select(await queueSettingsUpdate(mutator, {})));
+}
+
+export class FanPresetChanged extends Error {
+  constructor() { super('风扇预设已更改，请重新操作'); }
+}
+
+/** Use the same write queue, but check the fan preimage again under the native lock. */
+export async function updateFanPresetWithReceipt(scope: 'select' | 'edit', mutate: (fan: JsonObject) => JsonObject): Promise<JsonObject> {
+  const committed = await queueSettingsUpdate(document => { document.fan = mutate(document.fan); }, {}, scope);
+  return snapshotSettingsData(committed.fan);
 }
 
 /** Commit application observations with the durable input revision checked under

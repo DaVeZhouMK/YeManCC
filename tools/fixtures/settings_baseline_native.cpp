@@ -504,6 +504,28 @@ static void quickAppsConcurrentWriters(const json& baseline, const fspath::path&
  need(fspath::remove(owned),"quick-app IO root cleanup failed");
 }
 
+static void fanPresetConcurrentWriters(const json& initial, const fspath::path& owned) {
+ const auto need=[](bool ok,const char* why){if(!ok)throw std::runtime_error(why);};
+ need(fspath::create_directory(owned),"fan IO root must not exist");
+ YM_SETTINGS_FILE=(owned/L"yeman-settings.json").wstring();YM_SETTINGS_BACKUP_FILE=YM_SETTINGS_FILE+L".bak";
+ const auto original=initial.dump();
+ {std::ofstream output(YM_SETTINGS_FILE,std::ios::binary);output<<original;need(output.good(),"fan seed failed");}
+ struct Reply{bool saved=false,conflict=false;json document;};
+ const auto write=[&](int duty){
+  auto next=initial;next["fan"]["nodes"][0]["dutyPercent"]=duty;Reply r;
+  r.saved=ymSettingsWriteDocument(next.dump(),nullptr,&initial,&r.document,false,-1,nullptr,nullptr,false,{},nullptr,nullptr,
+                                  ymcc::settingsBaseline::FanPresetWrite::Edit,&r.conflict);
+  return r;
+ };
+ auto one=std::async(std::launch::async,write,1);auto two=std::async(std::launch::async,write,2);
+ const auto a=one.get(),b=two.get();
+ need(a.saved!=b.saved&&a.conflict!=b.conflict&&a.saved!=a.conflict&&b.saved!=b.conflict,"fan race needs one winner and one conflict");
+ const auto& winner=a.saved?a.document:b.document;
+ need(json::parse(ymSettingsReadRaw(YM_SETTINGS_FILE))==winner,"fan loser changed the main document");
+ need(winner["fan"]["nodes"]==winner["fan"]["presetCurves"]["balanced"],"active curve and preset drifted");
+ need(ymSettingsReadRaw(YM_SETTINGS_BACKUP_FILE)==original,"fan loser rotated backup");
+}
+
 // One original consumer block, shared by the default IO route and exact scope.
 static json runCleanupHistory(const json& defaults, const fspath::path& root, const std::string& selected = {}) {
  int assertions=0;json cases=json::array();
@@ -1499,11 +1521,12 @@ static json inputShortcutRuntimeSnapshot(){effect("shortcut-snapshot");return js
 static void ipc_emit(const char*,const json&){effect("shortcut-event");}
 static int g_hwnd=1;
 static BOOL PostMessageW(int,UINT,WPARAM,LPARAM){effect("gesture");return TRUE;}
-static std::function<json(const json&)> writeHandler,resetHandler,quickAppsWriteHandler;
+static std::function<json(const json&)> writeHandler,resetHandler,quickAppsWriteHandler,fanPresetWriteHandler;
 static void ipc_on(const char* name,std::function<json(const json&)> handler){
  const std::string command(name);
  if(command=="settings.reset")resetHandler=std::move(handler);
  else if(command=="settings.quickApps.write")quickAppsWriteHandler=std::move(handler);
+ else if(command=="settings.fanPreset.write")fanPresetWriteHandler=std::move(handler);
  else if(command=="settings.write")writeHandler=std::move(handler);
  else throw std::runtime_error("unexpected settings registration");
 }
@@ -1514,6 +1537,44 @@ static void registerWriteHandler(){
 static void need(bool condition,const char* message){if(!condition)throw std::runtime_error(message);}
 static void seed(const json& current){files.clear();files[YM_SETTINGS_FILE]=current.dump();writes=0;admitted=0;failMainWrite=false;failWriteOrdinal=corruptWriteOrdinal=writeAttempts=0;}
 static json disk(){return json::parse(files.at(YM_SETTINGS_FILE));}
+
+static void checkFanPresetWrite(json baseline, const std::filesystem::path& owned) {
+ const auto curve=[](int duty){return json::array({{{"tempC",0},{"dutyPercent",duty}},{{"tempC",40},{"dutyPercent",20}},
+                                                 {{"tempC",70},{"dutyPercent",50}},{{"tempC",100},{"dutyPercent",100}}});};
+ baseline["fan"]={{"preset","balanced"},{"nodes",curve(0)},{"presetCurves",{{"balanced",curve(0)},{"soft",curve(3)}}}};
+ auto select=baseline;select["fan"]["preset"]="soft";select["fan"]["nodes"]=curve(3);
+ auto edit=baseline;edit["fan"]["nodes"]=curve(5);
+ const auto args=[&](const json& before,const json& next,const char* scope){return json{{"path",W2U(YM_SETTINGS_FILE)},{"baseline",before},{"content",next.dump()},{"scope",scope}};};
+ need(static_cast<bool>(fanPresetWriteHandler),"guarded fan IPC command absent");
+ for(const auto* scope:{"select","edit"}) {
+  auto peer=baseline;
+  if(std::string(scope)=="select")peer["fan"]["presetCurves"]["soft"]=curve(4);
+  else peer["fan"]["presetCurves"]["balanced"]=peer["fan"]["nodes"]=curve(6);
+  seed(peer);files[YM_SETTINGS_BACKUP_FILE]=baseline.dump();effectCalls.clear();const auto prior=files;
+  const auto result=fanPresetWriteHandler(args(baseline,std::string(scope)=="select"?select:edit,scope));
+  need(!result.value("ok",true)&&result.value("reason","")=="fan-preset-conflict","late fan conflict not returned");
+  need(files==prior&&writes==0&&admitted==0&&effectCalls.empty(),"fan conflict changed bytes or ran effects");
+ }
+ auto sibling=baseline;sibling["fan"]["presetCurves"]["aggressive"]=curve(7);sibling["fan"]["future"]=42;
+ seed(sibling);const auto selected=fanPresetWriteHandler(args(baseline,select,"select"));
+ need(selected.value("ok",false)&&disk()["fan"]["nodes"]==curve(3),"selection returned the wrong active curve");
+ need(disk()["fan"]["presetCurves"]==sibling["fan"]["presetCurves"]&&disk()["fan"]["future"]==42,"selection rewrote the saved table or unknown fields");
+ seed(sibling);const auto edited=fanPresetWriteHandler(args(baseline,edit,"edit"));
+ need(edited.value("ok",false)&&disk()["fan"]["presetCurves"]["balanced"]==curve(5)&&disk()["fan"]["presetCurves"]["aggressive"]==curve(7),"edit retired a sibling curve");
+ auto legacy=baseline;legacy["fan"]["presetCurves"].erase("balanced");legacy["fan"]["nodes"]=curve(4);
+ seed(legacy);need(fanPresetWriteHandler(args(legacy,select,"select")).value("ok",false)&&disk()["fan"]["presetCurves"]["balanced"]==curve(4),"selection lost the previous legacy curve");
+ settingsIoFixture::fanPresetConcurrentWriters(baseline,owned);
+}
+
+static int runFanPresetScope(int argc,char** argv) {
+ if(argc!=4)return 2;
+ try {
+  std::ifstream file(argv[1]);json defaults;file>>defaults;need(!file.fail(),"defaults unavailable");
+  registerWriteHandler();checkFanPresetWrite(defaults,std::filesystem::absolute(argv[3]));
+  std::cout<<json{{"status","PASS"},{"scope","fan-preset"},{"fanHandlerCases",5},{"fanRealIoWriters",2},{"installedSettingsWritten",false}}.dump()<<'\n';
+  return 0;
+ }catch(const std::exception& error){std::cerr<<"FAIL fan-preset "<<error.what()<<'\n';return 1;}
+}
 
 static int runQuickAppListScope(int argc,char** argv) {
  if(argc!=4)return 2;
@@ -2105,6 +2166,7 @@ int main(int argc,char** argv){
  return 2;
 #else
  if(argc>=3&&std::string(argv[2])=="--quick-app-list")return memoryFixture::runQuickAppListScope(argc,argv);
+ if(argc>=3&&std::string(argv[2])=="--fan-preset")return memoryFixture::runFanPresetScope(argc,argv);
  if(argc>=3&&std::string(argv[2])=="--cleanup-history")return settingsIoFixture::runCleanupHistoryScope(argc,argv);
  if(argc>=3&&std::string(argv[2])=="--upgrade-boundaries")return settingsIoFixture::runUpgradeBoundaries(argc,argv);
  try{SettingsCleanupFrontendFixture frontend;const int code=memoryFixture::run(argc,argv);frontend.close();return code;}

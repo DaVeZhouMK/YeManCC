@@ -4,10 +4,10 @@ import { createFanMirrorActions, type FanMirrorDeps, type MirrorMutationContext 
 import type { FanMirrorDisplay } from '@/bridge/deckyFanDisplay';
 import { emptyRadialFan, isRadialFanChoice, type RadialFanFrame, type RadialFanIntent } from './fan';
 type FanSource=Record<string,unknown>;
-export interface RadialFanDeps extends Omit<FanMirrorDeps,'curve'|'save'|'display'> {
+export interface RadialFanDeps extends Omit<FanMirrorDeps,'curve'|'save'|'select'|'display'> {
   read:()=>Promise<FanSource>;
   curves:(source:FanSource,preset:FanPreset)=>FanNode[];
-  save:(preset:FanPreset,expected:FanSource)=>Promise<void>;
+  save:(preset:FanPreset,expected:FanSource)=>Promise<FanNode[] | void>;
   display:FanMirrorDeps['display'];
   currentDisplay:()=>FanMirrorDisplay|null;
   nextRevision:()=>string;
@@ -15,8 +15,12 @@ export interface RadialFanDeps extends Omit<FanMirrorDeps,'curve'|'save'|'displa
 /** A bounded adapter of the existing four-choice action, never a fan owner. */
 export function createRadialFanActions(deps:RadialFanDeps) {
   let commandSource:FanSource={},fingerprint='',frame=emptyRadialFan(),stopped=false,applying=false;
-  const actions=createFanMirrorActions({...deps,curve:preset=>deps.curves(commandSource,preset),
-    save:(_nodes,preset)=>deps.save(preset,commandSource)});
+  const { save, ...mirror } = deps;
+  const actions=createFanMirrorActions({...mirror,curve:preset=>deps.curves(commandSource,preset),
+    select:async preset => {
+      const saved = await save(preset,commandSource);
+      return Array.isArray(saved) ? saved : deps.curves(commandSource,preset);
+    }});
   async function read(checkpoint:()=>void=()=>{}) {
     checkpoint();const source=await deps.read();checkpoint();if(stopped)throw Error('轮盘风扇控制已结束');
     const active=actions.pendingIntent||deps.enabled()||deps.owner.hasControlIntent,display=deps.currentDisplay();

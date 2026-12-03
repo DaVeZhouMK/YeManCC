@@ -152,7 +152,7 @@ if(sectionCacheOnly){
  // guard/raw/writer bodies remain actual shared consumers in this namespace.
  ioBodies[0]=wrapper+ioBodies[0];
 }
-const settingsWriteAnchor='    const auto settingsWrite = [](const json& a, bool guardQuickAppList) -> json {';
+const settingsWriteAnchor='    const auto settingsWrite = [](const json& a, bool guardQuickAppList';
 const handler=slice(main.includes(settingsWriteAnchor)?settingsWriteAnchor:'    ipc_on("settings.write", [](const json& a) -> json {', '    // FAN-927');
 const resetHandler=slice('    ipc_on("settings.reset", [](const json& a) -> json {','    ipc_on("settings.read",');
 const chargeRegistration=sectionCacheOnly?'':slice('static void reg_battery_charge() {','static void reg_secondary_display() {');

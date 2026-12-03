@@ -35,7 +35,7 @@ import {
   getFanPresetCurve,
   FAN_FORCE_PREVIEW,
   recordFanHandshake,
-  saveFanCurve,
+  saveFanCurve, saveFanPresetSelection,
   setFanDiagnosticLoggingEnabled,
   setFanControlActive,
   setFanNavigationDuty,
@@ -392,21 +392,24 @@ function normalizeEditedNodes(index: number, field: 'tempC' | 'dutyPercent', val
   return normalizeFanNodes(source, index, field, value);
 }
 
-function commitCurve(next: FanNode[], savedMessage?: string): void {
+function commitCurve(next: FanNode[], before: readonly FanNode[], savedMessage?: string, accepted?: () => void): Promise<void> {
   nodes.value = next;
   fanDiagnosticLog('ui.curve-edited', { preset: selectedPreset.value, nodes: next });
   // Match preset/reset: persist first, then submit only this current edit.
   // Saving owns no UI lock; an explicit ON/OFF can still supersede it.
-  void saveAndApplySelectedCurve('曲线配置保存失败，当前修改未下发', savedMessage);
+  return saveAndApplySelectedCurve('曲线配置保存失败，当前修改未下发', savedMessage, accepted, before);
 }
 
-function updateNodeValue(index: number, field: 'tempC' | 'dutyPercent', rawValue: string | number): void {
+async function updateNodeValue(index: number, field: 'tempC' | 'dutyPercent', rawValue: string | number, accepted: () => void): Promise<void> {
   const value = Number(rawValue);
   if (!Number.isFinite(value)) return;
   discardCurveDrag();
   stopGraphNodeEditing();
   configSelectedNode.value = index;
-  commitCurve(normalizeEditedNodes(index, field, value));
+  const before = nodes.value;
+  const next = normalizeEditedNodes(index, field, value);
+  if (!next.some((node, i) => curveNodeChange(before[i], node))) return;
+  await commitCurve(next, before, undefined, accepted);
 }
 
 function nodePointStyle(node: FanNode): Record<string, string> {
@@ -508,7 +511,7 @@ function onGraphNodePointerUp(index: number, event: PointerEvent): void {
   let change = curveNodeChange(drag.before[index], after[index]);
   for (let i = index + 1; !change && i < after.length; ++i) change = curveNodeChange(drag.before[i], after[i]);
   if (change) {
-    commitCurve(after);
+    void commitCurve(after, drag.before);
     if (event.isTrusted) playCurveStep(change, event, drag.power);
   }
   (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
@@ -550,9 +553,9 @@ function onGraphNodeClick(index: number, event: MouseEvent): void {
     const draft = armedCurveDraft;
     const changed = draft && ownsCurveDraft(draft) && draft.current.some((node, i) => curveNodeChange(draft.before[i], node));
     stopGraphNodeEditing(!changed, event.currentTarget as HTMLElement);
-    if (!changed) { statusMessage.value = ''; return; }
+    if (!draft || !changed) { statusMessage.value = ''; return; }
     statusMessage.value = `正在保存节点 ${index + 1}…`;
-    commitCurve(nodes.value.map((node) => ({ ...node })),
+    void commitCurve(nodes.value.map((node) => ({ ...node })), draft.before,
       `节点 ${index + 1} 已保存（未写入硬件：风扇控制未开启）`);
   } else {
     stopGraphNodeEditing();
@@ -1356,7 +1359,8 @@ async function toggleControl(): Promise<void> {
 /** Persist the selected curve, then use the same cancellable owner as manual edits.
  * OFF, sleep, a newer edit, or a later page instance retires this save continuation.
  */
-async function saveAndApplySelectedCurve(failureMessage: string, savedMessage?: string, accepted?: () => void): Promise<void> {
+async function saveAndApplySelectedCurve(failureMessage: string, savedMessage: string | undefined,
+  accepted: (() => void) | undefined, visibleBefore?: readonly FanNode[], select?: FanPreset): Promise<void> {
   const revision = ++curveEditRevision;
   curveSaveFailure.value = null;
   const epoch = controlCommitEpoch;
@@ -1371,15 +1375,23 @@ async function saveAndApplySelectedCurve(failureMessage: string, savedMessage?: 
     && (curve === nodes.value || (curve.length === nodes.value.length && curve.every((node, i) =>
       node.tempC === nodes.value[i].tempC && node.dutyPercent === nodes.value[i].dutyPercent)));
   try {
-    await saveFanCurve(curve, preset);
+    if (select) {
+      const persisted = await saveFanPresetSelection(select);
+      if (!isCurrent()) return;
+      selectedPreset.value = select;
+      nodes.value = persisted;
+    } else if (visibleBefore) {
+      await saveFanCurve(curve, preset, visibleBefore);
+      if (!isCurrent()) return;
+    } else return;
   } catch {
     if (isCurrent()) {
+      if (visibleBefore) nodes.value = visibleBefore.map(node => ({ ...node }));
       curveSaveFailure.value = failureMessage;
       statusMessage.value = failureMessage;
     }
     return;
   }
-  if (!isCurrent()) return;
   accepted?.();
   if (!controlActive.value) {
     if (savedMessage) statusMessage.value = savedMessage;
@@ -1391,15 +1403,13 @@ async function saveAndApplySelectedCurve(failureMessage: string, savedMessage?: 
   await requestCurveApply();
 }
 
-async function choosePreset(rawValue: string | number): Promise<void> {
+async function choosePreset(rawValue: string | number, accepted: () => void): Promise<void> {
   const name = String(rawValue) as FanPreset;
-  if (!Object.prototype.hasOwnProperty.call(DEFAULT_FAN_PRESET_CURVES, name)) return;
+  if (name === selectedPreset.value || !Object.prototype.hasOwnProperty.call(DEFAULT_FAN_PRESET_CURVES, name)) return;
   discardCurveDrag();
   stopGraphNodeEditing();
-  selectedPreset.value = name;
   fanDiagnosticLog('ui.preset-selected', { preset: name });
-  nodes.value = getFanPresetCurve(name);
-  await saveAndApplySelectedCurve('预设保存失败，硬件控制未改变');
+  await saveAndApplySelectedCurve('预设保存失败，硬件控制未改变', undefined, accepted, undefined, name);
 }
 
 async function resetCurve(event: MouseEvent): Promise<void> {
@@ -1413,10 +1423,11 @@ async function resetCurve(event: MouseEvent): Promise<void> {
   const target = event.currentTarget as HTMLElement;
   const origin = captureKeyFeedbackPopupActivation(event);
   const epoch = curveFeedbackEpoch;
+  const before = nodes.value;
   nodes.value = structuredClone(factory);
   await saveAndApplySelectedCurve('重置保存失败，硬件控制未改变', undefined, () => {
     if (viewActive && viewVisible && epoch === curveFeedbackEpoch) sendKeyFeedback('DefaultOk', target, origin);
-  });
+  }, before);
 }
 
 async function toggleMotion(): Promise<void> {
@@ -1618,7 +1629,7 @@ onUnmounted(() => { stopFanMirrorBlocker(); stopFanMirrorDisplay(); });
   <section class="fan-page">
     <section class="fan-card controls-card" aria-label="风扇控制状态">
       <div class="control-line" data-gp-row="0"><button class="control-state control-button fan-toggle" :class="{ 'fan-toggle-active': controlEstablished, 'fan-toggle-pending': controlStartPending || controlRecoveryPending }" data-gp-row="0" data-gp-col="0" type="button" :aria-pressed="controlEstablished" :aria-busy="controlStartPending || controlRecoveryPending || busy || closing" :disabled="controlSwitchLocked" data-key-feedback-own-cue @click="feedbackOnChange($event, 'switch', !controlEstablished, () => controlEstablished, toggleControl)">{{ controlText }}</button><button class="control-state control-button" data-gp-row="0" data-gp-col="1" type="button" :disabled="!supported || !controlReady" data-key-feedback-own-cue @click="feedbackOnChange($event, 'switch', !motionEnabled, () => motionEnabled, toggleMotion)">风扇图标 {{ motionEnabled ? '转动' : '静止' }}</button><span class="control-state temperature-state">温度 {{ temperatureText }}</span></div>
-      <div class="control-line" data-gp-row="1"><Dropdown class="control-dropdown" popup-class="fan-control-popup" :model-value="selectedPreset" :options="PRESET_OPTIONS" :disabled="!supported || !controlReady || busy" aria-label="转速预设" gp-row="1" gp-col="0" @change="choosePreset" /><button class="control-state control-button" data-gp-row="1" data-gp-col="1" type="button" :disabled="!supported || !controlReady || busy" data-key-feedback-own-cue @click="resetCurve">重置转速</button><span class="control-state">期望转速 {{ controlActive && temperature === null ? '无数据' : expectedDuty + '%' }}</span></div>
+      <div class="control-line" data-gp-row="1"><Dropdown class="control-dropdown" popup-class="fan-control-popup" :model-value="selectedPreset" :options="PRESET_OPTIONS" :disabled="!supported || !controlReady || busy" aria-label="转速预设" gp-row="1" gp-col="0" :commit="choosePreset" /><button class="control-state control-button" data-gp-row="1" data-gp-col="1" type="button" :disabled="!supported || !controlReady || busy" data-key-feedback-own-cue @click="resetCurve">重置转速</button><span class="control-state">期望转速 {{ controlActive && temperature === null ? '无数据' : expectedDuty + '%' }}</span></div>
       <Toggle :model-value="fanBootAutoStart" label="开机/休眠唤醒启动风扇" description="根据适配机型自动启动风扇" color="accent" :gp-row="2" :gp-col="0" :commit="onFanBootAutoStartToggle" />
     </section>
     <section class="fan-card chart-card" aria-label="四节点风扇曲线">
@@ -1650,7 +1661,7 @@ onUnmounted(() => { stopFanMirrorBlocker(); stopFanMirrorDisplay(); });
             @pointerdown="onGraphNodePointerDown(index, $event)" @pointermove="onGraphNodePointerMove(index, $event)" @pointerup="onGraphNodePointerUp(index, $event)" @pointercancel="onGraphNodePointerUp(index, $event)" @lostpointercapture="onGraphNodeLostCapture(index, $event)"><span>节点 {{ index + 1 }}</span></button>
         </div>
       </div>
-      <div class="node-grid" aria-label="节点配置"><article v-for="(node, index) in nodes" :key="index" class="node-card" :class="{ active: configSelectedNode === index }" @click="selectNode(index)" @focusin="selectNode(index)"><strong>节点 {{ index + 1 }}</strong><label>温度<Dropdown :model-value="node.tempC" :options="nodeDropdownOptions[index].tempC" :disabled="!supported || busy" :aria-label="`节点 ${index + 1} 温度`" :gp-row="4" :gp-col="index" @change="updateNodeValue(index, 'tempC', $event)" /></label><label>转速<Dropdown :model-value="node.dutyPercent" :options="nodeDropdownOptions[index].dutyPercent" :disabled="!supported || busy" :aria-label="`节点 ${index + 1} 转速`" :gp-row="5" :gp-col="index" @change="updateNodeValue(index, 'dutyPercent', $event)" /></label></article></div>
+      <div class="node-grid" aria-label="节点配置"><article v-for="(node, index) in nodes" :key="index" class="node-card" :class="{ active: configSelectedNode === index }" @click="selectNode(index)" @focusin="selectNode(index)"><strong>节点 {{ index + 1 }}</strong><label>温度<Dropdown :model-value="node.tempC" :options="nodeDropdownOptions[index].tempC" :disabled="!supported || busy" :aria-label="`节点 ${index + 1} 温度`" :gp-row="4" :gp-col="index" :commit="(value, accepted) => updateNodeValue(index, 'tempC', value, accepted)" /></label><label>转速<Dropdown :model-value="node.dutyPercent" :options="nodeDropdownOptions[index].dutyPercent" :disabled="!supported || busy" :aria-label="`节点 ${index + 1} 转速`" :gp-row="5" :gp-col="index" :commit="(value, accepted) => updateNodeValue(index, 'dutyPercent', value, accepted)" /></label></article></div>
     </section>
   </section>
 

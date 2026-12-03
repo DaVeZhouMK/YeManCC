@@ -103,7 +103,7 @@ const mocks = {
   '@/bridge/fanHost': `export const fanHostLifecycle={onWakeAdmitted:()=>()=>{},state:'stopped',phase:'idle',controlReady:false,coordinatorSnapshot:{powerGeneration:7}};export const resolveFanEntryAction=()=> 'idle';`,
   '@/bridge/fanFeature': `const curve=[{tempC:0,dutyPercent:0},{tempC:40,dutyPercent:20},{tempC:70,dutyPercent:45},{tempC:100,dutyPercent:90}];
     export const FAN_FORCE_PREVIEW=new URLSearchParams(location.search).has('fanReset'),getFanPresetCurve=()=>structuredClone(curve),getFanFeatureSettings=()=>({configured:true,preset:'balanced',nodes:getFanPresetCurve(),presetCurves:{balanced:getFanPresetCurve()},motionEnabled:false});
-    export const recordFanHandshake=async()=>{},saveFanCurve=async()=>window.fixture.effect('curve'),setFanDiagnosticLoggingEnabled=()=>{},setFanControlActive=()=>{},setFanNavigationDuty=()=>{},setFanMotionEnabled=async()=>{};`,
+    export const recordFanHandshake=async()=>{},saveFanCurve=async()=>window.fixture.effect('curve'),saveFanPresetSelection=async()=>{await window.fixture.effect('preset');return curve.map(n=>({...n,dutyPercent:Math.max(15,n.dutyPercent)}));},setFanDiagnosticLoggingEnabled=()=>{},setFanControlActive=()=>{},setFanNavigationDuty=()=>{},setFanMotionEnabled=async()=>{};`,
   '@/bridge/powerLifecycleState': `export const onSharedPowerLifecycle=()=>()=>{},isSharedFanSuspendSuperseded=()=>false,
     getSharedPowerLifecycle=()=>window.fixture.power,isSharedPowerLifecycleAdmitted=p=>p?.ready===true,requestSharedPowerLifecycleReconcile=()=>{};`,
   'sleep-power': `export const getSharedPowerLifecycle=()=>window.fixture.power;
@@ -312,7 +312,7 @@ const cases = [], errors = [];
 let browser;
 try {
   browser = await chromium.launch({ headless:true, executablePath:process.env.YMCC_UI_BROWSER_EXE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' });
-  const page = await browser.newPage();
+  const page = await browser.newPage({ hasTouch: true });
   page.setDefaultTimeout(5000);
   page.on('pageerror', error => errors.push(error.message));
   const button = name => page.getByRole('switch', { name, exact:true });
@@ -797,6 +797,29 @@ try {
         assert.deepEqual(await sounds(),[]);
       }
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['curve']);
+    });
+  }
+  for (const mode of ['gamepad', 'touch', 'conflict', 'old-power']) {
+    await check('Fan preset confirms only the acknowledged selection: '+mode, 'fan&fanReset=1', async () => {
+      await page.evaluate(()=>window.fixture.startGamepad());
+      const trigger=page.getByRole('button',{name:'转速预设',exact:true});
+      const action=name=>page.evaluate(name=>window.fixture.nativeAction(name),name);
+      const firstNode=page.locator('.chart-node-hit').first();
+      const original=await firstNode.getAttribute('aria-label');
+      await trigger.focus();await action('confirm');await expected('DefaultOk');await clearCues();
+      await action('nav-up');await expected('BasicNav');await clearCues();
+      await set({hold:'preset',fail:mode==='conflict'?'preset':null});
+      if(mode==='touch')await page.locator('[data-hl="true"]').tap();else await action('confirm');
+      await waitHeld();assert.deepEqual(await sounds(),[]);assert.equal(await firstNode.getAttribute('aria-label'),original);
+      if(mode==='old-power')await set({power:{ready:true,gen:8,serial:3,sequence:15}});
+      await release();
+      if(mode==='gamepad'||mode==='touch'){
+        await expected('DefaultOk');assert.notEqual(await firstNode.getAttribute('aria-label'),original);
+      } else {
+        await page.evaluate(()=>new Promise(requestAnimationFrame));assert.deepEqual(await sounds(),[]);
+        if(mode==='conflict')assert.equal(await firstNode.getAttribute('aria-label'),original);
+      }
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['preset']);
     });
   }
   await check('Fan mirror preset supersedes a held pointer without borrowing its write or cue', 'fan', async () => {

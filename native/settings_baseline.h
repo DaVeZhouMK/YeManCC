@@ -72,6 +72,44 @@ inline const Json* quickAppList(const Json& document) {
     const auto list = section->find("apps");
     return list == section->end() ? nullptr : &*list;
 }
+// A preset write may change the active pair and, for edits only, one curve.
+enum class FanPresetWrite { None, Select, Edit };
+inline bool mergeFanPresetWrite(const Json& old, const Json& baseline, Json& next, FanPresetWrite scope) {
+    const auto field = [](const Json& value, const std::string& key) -> const Json& {
+        static const Json missing;
+        if (!value.is_object()) return missing;
+        const auto it = value.find(key);
+        return it == value.end() ? missing : *it;
+    };
+    const auto known = [](const std::string& preset) { return preset == "soft" || preset == "balanced" || preset == "aggressive"; };
+    const auto active = [&](const Json& fan) -> std::string {
+        const auto& value = field(fan, "preset");
+        auto name = value.is_string() ? value.get<std::string>() : std::string{};
+        return known(name) ? name : "balanced";
+    };
+    const auto& proposed = field(next, "fan");
+    const auto& before = field(baseline, "fan");
+    const auto& current = field(old, "fan");
+    const auto preset = active(proposed), previous = active(current);
+    const auto& nodes = field(proposed, "nodes");
+    if (!old.is_object() || (!current.is_null() && !current.is_object()) ||
+        field(proposed, "preset") != preset || !nodes.is_array() || previous != active(before)) return false;
+    const auto& table = field(current, "presetCurves");
+    const auto& expected = field(before, "presetCurves");
+    if ((!table.is_null() && !table.is_object()) || field(table, preset) != field(expected, preset)) return false;
+    const auto& legacy = field(current, "nodes");
+    const auto& former = field(table, previous);
+    if ((previous == preset || former.is_null()) && legacy != field(before, "nodes")) return false;
+    Json merged = old;
+    auto& fan = merged["fan"];
+    if (previous != preset && former.is_null() && legacy.is_array())
+        fan["presetCurves"][previous] = legacy;
+    if (scope == FanPresetWrite::Edit) fan["presetCurves"][preset] = nodes;
+    fan["preset"] = preset;
+    fan["nodes"] = nodes;
+    next = std::move(merged);
+    return true;
+}
 inline bool supported(const Json& document) {
     if (!document.is_object()) return false;
     const auto schema = document.find("schemaVersion");

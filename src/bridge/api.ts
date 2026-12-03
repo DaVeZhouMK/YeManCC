@@ -102,6 +102,8 @@ export const settingsStore = {
     invoke<boolean | { ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.write', { path, content, ...transaction }),
   writeQuickApps: (path: string, content: string, baseline: Record<string, any>) =>
     invoke<{ ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.quickApps.write', { path, content, baseline }),
+  writeFanPreset: (path: string, content: string, baseline: Record<string, any>, scope: 'select' | 'edit') =>
+    invoke<{ ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.fanPreset.write', { path, content, baseline, scope }),
 };
 
 export interface WakePasswordState {

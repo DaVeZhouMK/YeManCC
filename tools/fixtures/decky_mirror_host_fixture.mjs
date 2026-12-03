@@ -159,6 +159,12 @@ export async function createMirrorHostFixture({initial={version:1,entries:{},rts
   modules['./frameRateLimits']={...modules['./frameRateLimits'],...frameOwner,loadGlobalFrameRates:rtssReader?(...args)=>frameOwner.loadGlobalFrameRates(...args):()=>frameOwner.loadGlobalFrameRates()};}
  if(monitorOwner){if(typeof monitorOwner.readMonitorOutputPreferences!=='function')throw Error('Invalid shared monitor reader');modules['./monitorOutput']={...modules['./monitorOutput'],readMonitorOutputPreferences:(...args)=>monitorOwner.readMonitorOutputPreferences(...args)};}
  if(fanOwner){modules['./fanHost']={fanHostLifecycle:fanOwner.lifecycle};modules['./fanFeature']={...fanOwner.featureBindings,getFanSelectedPreset:fanOwner.featureBindings.getFanSelectedPreset||(()=>fanOwner.featureBindings.getFanFeatureSettings().preset),saveFanCurve:async(...args)=>{counts.fanSaves++;return fanOwner.featureBindings.saveFanCurve(...args);}};}
+ const fanFeature=modules['./fanFeature'];
+ fanFeature.saveFanPresetSelection ??= async preset => {
+  const curve=fanFeature.getFanPresetCurve(preset);
+  await fanFeature.saveFanCurve(curve,preset);
+  return structuredClone(curve);
+ };
  modules['./losslessRuntimeState']={retainLosslessObservation:()=>()=>{},readLosslessProgram:async()=>{
   await readHooks.losslessProgram?.();
   return losslessOwner?losslessOwner.readLosslessProgram():structuredClone(state.losslessProgram??{known:true,running:state.lossless.running});

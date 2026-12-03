@@ -16,6 +16,8 @@ const props = defineProps<{
   modelValue: string | number;
   options: readonly DropdownOption[];
   disabled?: boolean;
+  /** A persisted selection owns its confirmation, independently of menu dismissal. */
+  commit?: (value: string | number, accepted: () => void) => void | Promise<void>;
   color?: 'ac' | 'dc' | 'accent';
   ariaLabel?: string;
   placeholder?: string;
@@ -236,6 +238,26 @@ defineExpose({ openMenu, closeMenu, toggle });
 function select(i: number, power: FeedbackPower) {
   const o = props.options[i];
   if (!o || o.disabled) return;
+  if (props.commit) {
+    const origin = open.value && menuEl.value && sameKeyFeedbackScope(power, feedbackOpenPower) ? power : null;
+    closeMenu();
+    restoreTriggerFocus();
+    if (o.value === props.modelValue) return;
+    const generation = feedbackOpenGeneration;
+    let unacknowledged = !!origin;
+    void props.commit(o.value, () => {
+      if (!unacknowledged) return;
+      unacknowledged = false;
+      void nextTick(() => {
+        const target = triggerEl.value;
+        if (generation === feedbackOpenGeneration && props.modelValue === o.value && !props.disabled &&
+            target?.isConnected && target.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
+          sendKeyFeedback('DefaultOk', target, origin);
+        }
+      });
+    });
+    return;
+  }
   emit('update:modelValue', o.value);
   emit('change', o.value);
   closeMenuFromInput(power);
