@@ -32,7 +32,7 @@ static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveOb
 // proof and its actual native consumers have their own production fixture.
 namespace ymcc::sleeppower {struct SharedPowerV1 {std::uint64_t generation=0;};}
 namespace ymcc::gameInventory {static std::atomic<std::uint64_t> invalidation{0};}
-static std::atomic<std::uint64_t> g_desktopMouseBoundary{0},g_desktopMouseSummonUntil{0};
+static std::atomic<std::uint64_t> g_desktopMouseBoundary{0},g_desktopMouseSafety{0},g_desktopMouseSummonUntil{0};
 static std::uint64_t GetTickCount64(){return 0;}
 static std::string mouseModeSelectedBackend(){return "joyxoff";}
 static bool desktopMousePhysicalDeck(){return false;}
