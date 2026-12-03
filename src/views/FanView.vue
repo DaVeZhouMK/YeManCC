@@ -423,7 +423,7 @@ const nodePointStyles = computed(() => nodes.value.map(nodePointStyle));
 
 type FeedbackPower = ReturnType<typeof captureKeyFeedbackPower>;
 type CurveDraft = { before: FanNode[]; current: FanNode[]; preset: FanPreset };
-type CurveDrag = CurveDraft & { id: number; x: number; y: number; power: FeedbackPower };
+type CurveDrag = CurveDraft & { id: number; x: number; y: number; target: HTMLElement; power: FeedbackPower };
 let pointerCurveDrag: CurveDrag | null = null;
 let armedCurveDraft: CurveDraft | null = null;
 let armedCurveFeedbackPower: FeedbackPower = null;
@@ -476,9 +476,10 @@ function onGraphNodePointerDown(index: number, event: PointerEvent): void {
   stopGraphNodeEditing();
   selectNode(index);
   draggingNode.value = index;
+  const target = event.currentTarget as HTMLElement;
   pointerCurveDrag = { ...beginCurveDraft(), id: event.pointerId, x: event.clientX, y: event.clientY,
-    power: captureKeyFeedbackActivationPower(event) };
-  (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
+    target, power: captureKeyFeedbackActivationPower(event) };
+  target.setPointerCapture?.(event.pointerId);
 }
 
 function onGraphNodePointerMove(index: number, event: PointerEvent): void {
@@ -495,8 +496,10 @@ function clearCurveDrag(): void {
 
 function discardCurveDrag(): void {
   const drag = pointerCurveDrag;
-  if (drag && ownsCurveDraft(drag) && drag.before !== drag.current) nodes.value = drag.before;
+  if (!drag) return;
   clearCurveDrag();
+  if (ownsCurveDraft(drag) && drag.before !== drag.current) nodes.value = drag.before;
+  if (drag.target.hasPointerCapture?.(drag.id)) drag.target.releasePointerCapture(drag.id);
 }
 
 function onGraphNodePointerUp(index: number, event: PointerEvent): void {
@@ -603,7 +606,9 @@ function stopGraphNodeEditing(restoreDraft = true, target?: HTMLElement): boolea
   return true;
 }
 function onFanGamepadBack(event: Event): void {
-  if (event.defaultPrevented || !stopGraphNodeEditing()) return;
+  if (event.defaultPrevented || !viewActive || !viewVisible) return;
+  if (pointerCurveDrag) discardCurveDrag();
+  else if (!stopGraphNodeEditing()) return;
   statusMessage.value = '已取消节点编辑';
   event.preventDefault();
 }
@@ -778,6 +783,8 @@ function onDocumentVisibilityChange(): void {
 }
 
 function retireFanPagePowerWork(): void {
+  discardCurveDrag();
+  stopGraphNodeEditing();
   fanWakeProtectionDeadline = 0;
   fanControlSwitchProtectionDeadline = 0;
   syncControlSwitchLock();

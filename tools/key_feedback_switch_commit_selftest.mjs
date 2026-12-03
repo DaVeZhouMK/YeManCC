@@ -15,6 +15,7 @@ const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/
 const { chromium } = createRequire(path.join(runtime, '_feedback-switch.cjs'))('playwright');
 assert(process.argv[2], 'Supply a fresh evidence path');
 const staticWakeFeedbackOnly = process.argv.includes('--static-wake-feedback-only');
+const fanFeedbackOnly = process.argv.includes('--fan-feedback-only');
 const out = path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 
@@ -109,7 +110,11 @@ const mocks = {
   '@/bridge/fanFeature': `const curve=[{tempC:0,dutyPercent:0},{tempC:40,dutyPercent:20},{tempC:70,dutyPercent:45},{tempC:100,dutyPercent:90}];
     export const FAN_FORCE_PREVIEW=new URLSearchParams(location.search).has('fanReset'),getFanPresetCurve=()=>structuredClone(curve),getFanFeatureSettings=()=>({configured:true,preset:'balanced',nodes:getFanPresetCurve(),presetCurves:{balanced:getFanPresetCurve()},motionEnabled:false});
     export const recordFanHandshake=async()=>{},saveFanCurve=async()=>window.fixture.effect('curve'),saveFanPresetSelection=async()=>{await window.fixture.effect('preset');return curve.map(n=>({...n,dutyPercent:Math.max(15,n.dutyPercent)}));},setFanDiagnosticLoggingEnabled=()=>{},setFanControlActive=()=>{},setFanNavigationDuty=()=>{},setFanMotionEnabled=async()=>{};`,
-  '@/bridge/powerLifecycleState': `export const onSharedPowerLifecycle=()=>()=>{},isSharedFanSuspendSuperseded=()=>false,
+  '@/bridge/powerLifecycleState': `export function onSharedPowerLifecycle(callback,options){
+      if(!options?.onFanSuspending)return ()=>{};
+      window.fixture.publishFanPower=callback;return ()=>{delete window.fixture.publishFanPower;};
+    }
+    export const isSharedFanSuspendSuperseded=()=>false,
     getSharedPowerLifecycle=()=>window.fixture.power,isSharedPowerLifecycleAdmitted=p=>p?.ready===true,requestSharedPowerLifecycleReconcile=()=>{};`,
   'sleep-power': `export const getSharedPowerLifecycle=()=>window.fixture.power;
     export const sharedPowerOperationKey=p=>p?.ready?[p.gen,p.serial,p.sequence].join(':'):undefined;
@@ -369,6 +374,7 @@ try {
   const sounds = () => page.evaluate(() => window.fixture.sounds);
   async function check(name, pageName, run) {
     if (staticWakeFeedbackOnly && !pageName.startsWith('sleep-guard&staticWake=')) return;
+    if (fanFeedbackOnly && !/^fan(?:&|$)/.test(pageName)) return;
     await page.goto(`http://127.0.0.1:${server.address().port}/?page=${pageName}`);
     await run();
     assert.deepEqual(errors, []);
@@ -1198,7 +1204,7 @@ try {
     }
     assert.deepEqual(await sounds(),[]);
   });
-  async function touchCurve(type, shift) {
+  async function touchCurve(type, shift, beforeRelease=async()=>{}) {
     const dot=page.locator('.chart-node-hit').nth(1);
     await dot.scrollIntoViewIfNeeded();
     const rect=await dot.boundingBox();
@@ -1214,6 +1220,7 @@ try {
       await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x,y,id:1}]});
       await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x,y:y+shift,id:1}]});
       assert.deepEqual(await sounds(),[]);
+      await beforeRelease();
       await cdp.send('Input.dispatchTouchEvent',{type,touchPoints:[]});
     } finally { await cdp.detach(); }
     const events=await page.evaluate(()=>window.fixture.touch);
@@ -1234,6 +1241,55 @@ try {
     assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
     assert.deepEqual(await sounds(),[]);
   });
+  await check('Fan gamepad B cancels a held touch draft before its late release', 'fan', async () => {
+    await page.evaluate(()=>window.fixture.startGamepad());
+    const graph=page.locator('.chart-node-hit');
+    const labels=()=>graph.evaluateAll(nodes=>nodes.map(node=>node.getAttribute('aria-label')));
+    const before=await labels();
+    await graph.nth(1).focus();
+    let cancelled;
+    await touchCurve('touchEnd',-38,async()=>{
+      assert.notDeepEqual(await labels(),before);
+      await pad('back');
+      cancelled=await labels();
+    });
+    assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[],'Late touch release cannot save a B-cancelled curve');
+    assert.deepEqual(cancelled,before);
+    assert.deepEqual(await labels(),before);
+    assert.deepEqual(await sounds(),[]);
+    assert.equal(await active(graph.nth(1)),true,'B belongs to the active edit');
+    await touchCurve('touchEnd',-38); await expected('SliderUp');
+    assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['curve']);
+  });
+  for(const [boundary,mode] of [['suspending','touch'],['ready','touch'],['ready','gamepad']]){
+    await check(`Fan ${mode} edit cannot commit after the ${boundary} power boundary`, 'fan', async () => {
+      const graph=page.locator('.chart-node-hit');
+      const labels=()=>graph.evaluateAll(nodes=>nodes.map(node=>node.getAttribute('aria-label')));
+      const before=await labels();
+      const transition=(phase,generation,suspendSerial)=>page.evaluate(state=>{
+        window.fixture.power={gen:state.generation,serial:state.suspendSerial,sequence:state.generation===7?10:15,ready:state.phase==='ready'};
+        window.fixture.publishFanPower(state);
+      },{phase,generation,suspendSerial,known:true,notificationPending:false,scopeReadbackPending:false});
+      await transition('ready',7,2);
+      if(mode==='touch'){
+        await touchCurve('touchEnd',-38,async()=>{
+          assert.notDeepEqual(await labels(),before);
+          await transition(boundary,8,3);
+          if(boundary==='suspending')await transition('ready',8,3);
+        });
+      }else{
+        await page.evaluate(()=>window.fixture.startGamepad());
+        await graph.nth(1).focus();
+        await pad('confirm'); await pad('nav-up'); await expected('SliderUp');
+        assert.notDeepEqual(await labels(),before);
+        await transition(boundary,8,3);
+        await pad('confirm');
+      }
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+      assert.deepEqual(await labels(),before);
+      assert.deepEqual(await sounds(),[]);
+    });
+  }
   for (const transition of ['power','overlay']) {
     await check('Fan edit from old '+transition+' stays silent, next gamepad edit plays once', 'fan', async () => {
       const dot=page.locator('.chart-node-hit').nth(1);
