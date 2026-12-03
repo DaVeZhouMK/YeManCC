@@ -2,7 +2,7 @@
 import {ref,watch,onMounted,onActivated,onDeactivated,onBeforeUnmount} from 'vue';
 import SectionIcon from './SettingsSectionIcon.vue';
 import {focusGamepadElement} from '@/gamepad/focus';
-import {captureKeyFeedbackActivationPower,sendKeyFeedback} from '@/bridge/keyFeedback';
+import {captureKeyFeedbackActivationPower,captureKeyFeedbackGamepadPower,sendKeyFeedback} from '@/bridge/keyFeedback';
 export interface SettingsSection { id:string; title:string; description:string; icon:string }
 const props=defineProps<{sections:SettingsSection[];label:string;layoutVariant?:'a'|'b'|'c';shareNavigationScope?:boolean;initialSection?:string}>();
 const emit=defineEmits<{ 'section-change':[id:string] }>();
@@ -22,7 +22,11 @@ function backToSection(event:Event){
  const focused=document.activeElement as HTMLElement|null;
  if(!root.value?.contains(focused)||focused?.closest('.settings-section-tabs'))return;
  const target=root.value.querySelector<HTMLElement>('[data-settings-section="'+selected.value+'"]');
- if(target && props.layoutVariant!=='c'){event.preventDefault();focusGamepadElement(target);}
+ if(target && props.layoutVariant!=='c'){
+   event.preventDefault();
+   const power=captureKeyFeedbackGamepadPower();
+   if(focusGamepadElement(target) && power && !target.closest('[data-gp-disable-nav-sounds]')) sendKeyFeedback('BasicNav',target,power);
+ }
 }
 let listening=false;
 function listen(){if(!listening){window.addEventListener('ipc:gamepad-back',backToSection);listening=true;}}
