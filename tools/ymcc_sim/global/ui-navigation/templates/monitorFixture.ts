@@ -11,7 +11,10 @@ async function save(resolve:()=>any,record=preferences){
  preferences=normalizeMonitorOutput(resolve());for(const fn of listeners)fn(structuredClone(preferences));(window as any).__monitorPreview={preferences:structuredClone(preferences),applied};return structuredClone(preferences);
 }
 export const saveMonitorOutputPreferences=(raw:any)=>save(()=>raw,raw);
-export const saveMonitorHudChoice=(context:string,choice:MonitorHudChoice)=>save(()=>applyMonitorHudChoice(preferences,context,choice));
+export const saveMonitorHudChoice=(context:string,choice:MonitorHudChoice,admit?:()=>boolean)=>save(()=>{
+ if(admit&&!admit())throw Error('monitor edit retired');
+ return applyMonitorHudChoice(preferences,context,choice);
+});
 export const onMonitorOutputPreferencesChanged=(fn:(p:any)=>void)=>{listeners.add(fn);return()=>listeners.delete(fn);};
 export const readMonitorOutputRuntime=async()=>({applied,backend:true,ymccAvailable:true,rtssScale:preferences.rtssScale,rtssTemplate:preferences.rtssTemplate,steam:{ok:true,available:true,position:0}});
 export const onMonitorHudAvailability=(fn:(v:boolean)=>void)=>{fn(true);return()=>{};};

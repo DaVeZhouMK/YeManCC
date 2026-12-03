@@ -103,15 +103,17 @@ export async function saveMonitorHudPlacement(raw:HudDragPlacement):Promise<void
   });
   if(normalized)for(const listener of preferenceListeners){try{listener(normalized,{origin:'ordinary'});}catch{}}
 }
-// Use the current document inside the existing settings write queue. A dropdown
-// must not submit the preview's other fields or resurrect a retired template.
-export async function saveMonitorHudChoice(context: string, choice: MonitorHudChoice): Promise<MonitorOutputPreferences> {
+// A discrete edit may only update its own fields in the current template.
+export async function saveMonitorHudChoice(context: string, choice: MonitorHudChoice,
+  admit?: () => boolean): Promise<MonitorOutputPreferences> {
+  let requested: MonitorOutputPreferences | undefined;
   const committed = await updateSettingsWithReceipt(settings => {
+    if (admit && !admit()) throw Error('监控编辑已失效，请重新选择');
     const current = settings.rtss.monitorOutput;
-    const next = applyMonitorHudChoice(selectableMonitorOutput(current), context, choice);
-    settings.rtss.monitorOutput = mergeMonitorPreferences(current, next);
+    requested = applyMonitorHudChoice(selectableMonitorOutput(current), context, choice);
+    settings.rtss.monitorOutput = mergeMonitorPreferences(current, requested);
   }, settings => selectableMonitorOutput(settings.rtss.monitorOutput));
-  if (!matchesMonitorHudChoice(committed, context, choice)) throw Error('监控设置保存回读不一致');
+  if (!matchesMonitorHudChoice(committed, context, choice, requested)) throw Error('监控设置保存回读不一致');
   for (const listener of preferenceListeners) { try { listener(committed, { origin: 'ordinary' }); } catch {} }
   return committed;
 }

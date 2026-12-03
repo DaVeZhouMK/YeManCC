@@ -1624,6 +1624,117 @@ async function monitorEditorFeedback(page,input,expected){
   };
   const tap=async(el,cue)=>{await clear();await el.tap();assert.deepEqual(await sounds(),cue?expected(cue):[]);};
   await open();
+  const fields=modal.locator('[data-settings-section="fields"]');
+  const preset=modal.getByRole('slider',{name:'数据预设',exact:true});
+  const readPreset=()=>page.evaluate(()=>({
+    count:window.__monitorWriteFixture.writes.length,
+    preferences:window.__monitorPreview.preferences,
+  }));
+  await fields.focus();
+  assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  const presetTrail=[];
+  for(let i=0;i<4 && !await active(preset);i++){
+    assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+    presetTrail.push(await page.evaluate(()=>document.activeElement?.outerHTML.slice(0,220)));
+  }
+  assert.equal(await active(preset),true,'Direction path to the data preset: '+presetTrail.join(' → '));
+  const beforePreset=await readPreset();
+  const presetStep=Number(await preset.inputValue());
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.deepEqual(await input('nav-right'),expected('SliderUp'));
+  assert.equal(Number(await preset.inputValue()),presetStep+1);
+  assert.deepEqual(await readPreset(),beforePreset,'A direction step changes only the local slider draft');
+  assert.deepEqual(await input('back'),[]);
+  assert.equal(Number(await preset.inputValue()),presetStep);
+  assert.deepEqual(await readPreset(),beforePreset,'B cancels without saving preset fields');
+  assert.deepEqual(await input('back'),expected('BasicNav'));
+  assert.equal(await active(fields),true);
+  const presetTrack=modal.locator('.monitor-data-preset-slider');
+  const presetLabel=()=>presetTrack.locator('.slider-val').textContent();
+  const presetReady=()=>page.waitForFunction(()=>document.querySelector('.monitor-data-preset-slider input:enabled'));
+  const stepTo=async cue=>{await preset.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+    assert.deepEqual(await input(cue==='SliderUp'?'nav-right':'nav-left'),expected(cue));};
+  await preset.focus();
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'),'Unchanged A is only the edit-mode cue');
+  assert.deepEqual(await readPreset(),beforePreset);
+
+  await stepTo('SliderUp');
+  assert.equal((await presetLabel()).trim(),'简约');
+  await holdSave();
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'),'A exits editing without a second preset sound');
+  await held();
+  assert.equal((await readPreset()).preferences.ymcc.dataPreset,'minimal');
+  await clear();await release(true);await presetReady();
+  assert.deepEqual(await sounds(),[],'The preset receipt does not replay the edit cue');
+  const afterA=await readPreset();
+  assert.equal(afterA.count,beforePreset.count+1);
+  assert.equal(afterA.preferences.ymcc.dataPreset,'simple');
+  assert.deepEqual(afterA.preferences.ymcc.fields,beforePreset.preferences.ymcc.dataPresetFields.simple);
+  assert.deepEqual(afterA.preferences.ymccTemplates.A,beforePreset.preferences.ymccTemplates.A);
+
+  const bounds=await preset.boundingBox();
+  const touchPreset=async x=>{await clear();await preset.tap({position:{x:Math.round(bounds.width*x),y:Math.floor(bounds.height/2)}});};
+  await holdSave();await touchPreset(.03);await held();
+  assert.deepEqual(await sounds(),expected('SliderDown'),'Touch release plays one directional slider cue');
+  assert.equal((await readPreset()).preferences.ymcc.dataPreset,'simple');
+  await release(true);await presetReady();
+  assert.equal((await readPreset()).preferences.ymcc.dataPreset,'minimal');
+  assert.equal((await readPreset()).count,afterA.count+1);
+  assert.deepEqual(await sounds(),expected('SliderDown'));
+  await touchPreset(.03);
+  assert.deepEqual(await sounds(),[],'Tapping the same step is silent');
+  assert.equal((await readPreset()).count,afterA.count+1);
+  const touch=await page.context().newCDPSession(page);
+  try{
+    const track=await preset.boundingBox();
+    await clear();
+    await touch.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:track.x+12,y:track.y+track.height/2}]});
+    await touch.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:track.x+track.width*.65,y:track.y+track.height/2}]});
+    await page.waitForFunction(step=>Number(document.querySelector('.monitor-data-preset-slider input').value)>step,presetStep);
+    assert.equal((await readPreset()).count,afterA.count+1,'Dragging has not entered the save queue');
+    assert.deepEqual(await sounds(),[],'Dragging does not play before release');
+    await touch.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]});
+    assert.equal(Number(await preset.inputValue()),presetStep);
+    assert.equal((await readPreset()).count,afterA.count+1);
+    assert.deepEqual(await sounds(),[]);
+  }finally{await touch.detach();}
+
+  for(const reply of ['reject','mismatch']){
+    const before=await readPreset();
+    await stepTo('SliderUp');await holdSave();
+    if(reply==='mismatch')await page.evaluate(()=>{window.__monitorWriteFixture.mismatch=true;});
+    assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+    await held();await clear();await release(reply==='mismatch');await presetReady();
+    assert.deepEqual(await sounds(),[]);
+    assert.equal(Number(await preset.inputValue()),presetStep);
+    assert.deepEqual(await readPreset(),{count:before.count+1,preferences:before.preferences});
+  }
+  await stepTo('SliderUp');
+  await page.evaluate(()=>window.dispatchEvent(new Event('ipc:window.hidden')));
+  await page.waitForFunction(step=>Number(document.querySelector('.monitor-data-preset-slider input').value)===step,presetStep);
+  const retired=await readPreset();
+  await preset.evaluate(el=>{el.value='2';el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));});
+  assert.deepEqual(await readPreset(),retired,'Late browser input/change cannot restart a hidden edit');
+  await page.evaluate(()=>{window.dispatchEvent(new Event('ipc:window.shown'));window.dispatchEvent(new Event('ipc:window.focus'));});
+  // Clear the failed-save state via a genuine retry before exercising normal close.
+  await stepTo('SliderUp');assert.deepEqual(await input('confirm'),expected('DefaultOk'));await presetReady();
+  assert.equal((await readPreset()).preferences.ymcc.dataPreset,'simple');
+  await stepTo('SliderDown');
+  await page.evaluate(()=>{
+    const p=window.__monitorPreview.preferences;
+    return window.__monitorSetPreferences({...p,ymccTemplateRevision:(p.ymccTemplateRevision??0)+1,ymcc:{...p.ymcc,font:'mono'}});
+  });
+  assert.equal(Number(await preset.inputValue()),presetStep+1,'A new template revision invalidates the old edit');
+  const newBank=await readPreset();
+  await preset.evaluate(el=>{el.value='0';el.dispatchEvent(new Event('change',{bubbles:true}));});
+  assert.deepEqual(await readPreset(),newBank);
+  await stepTo('SliderDown');
+  await tap(back,null);
+  await closed();
+  assert.equal((await readPreset()).preferences.ymcc.dataPreset,'simple','Closing the editor drops the unconfirmed draft');
+
+  await open();
   const list=page.locator('[role=listbox]:not([inert])');
   async function selectChoice(label,key,withPad){
     const trigger=modal.getByRole('button',{name:label,exact:true});
@@ -1770,6 +1881,19 @@ async function monitorEditorFeedback(page,input,expected){
   assert.deepEqual(await input('back',[2,2,9]),[],'A stale B may close but must not play');
   await closed();
   await open();
+  await fields.focus();
+  assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  const beforeWake=await readPreset();
+  const beforeWakeStep=Number(await preset.inputValue());
+  await stepTo(beforeWakeStep===3?'SliderDown':'SliderUp');
+  await page.evaluate(()=>{
+    const state={...window.__uiPowerFixture.state,generation:4,suspendSerial:3,observedNotificationSequence:12,publicationRevision:12};
+    window.__uiPowerFixture.state=state;
+    window.__emitNativeEvent('power.lifecycleChanged',state);
+  });
+  await page.waitForFunction(step=>Number(document.querySelector('.monitor-data-preset-slider input').value)===step,beforeWakeStep);
+  await preset.evaluate(el=>el.dispatchEvent(new Event('change',{bubbles:true})));
+  assert.deepEqual(await readPreset(),beforeWake,'A coalesced Ready from a new sleep generation retires the old edit');
   await clear();
   await page.evaluate(()=>window.__unmount());
   await modal.waitFor({state:'detached'});

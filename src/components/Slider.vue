@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onDeactivated } from 'vue';
 import InlineIcon from './InlineIcon.vue';
 import { editRepeatInterval } from '@/gamepad/sliderRepeat';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { captureKeyFeedbackPower, sendKeyFeedback } from '@/bridge/keyFeedback';
 
 const props = withDefaults(
@@ -16,6 +17,8 @@ const props = withDefaults(
     accelerate?: boolean;
     /** Opt-in continuous editing: accelerate the interval, keeping each step precise. */
     repeatIntervalMs?: number;
+    /** A scoped draft may not be restarted by a late input or change after cancel. */
+    requireEditStart?: boolean;
     label?: string;
     ariaLabel?:string;
     icon?: string;
@@ -68,6 +71,14 @@ function inputValue(e: Event): number {
 let editing=false, editStartValue=props.modelValue;
 let pointerCommit: number | null = null;
 let feedbackEdit: {source: number | 'key'; power: NonNullable<ReturnType<typeof captureKeyFeedbackPower>>} | null = null;
+function canFinishEdit(e: Event) {
+  if (!props.requireEditStart) return true;
+  const target = e.target as HTMLElement;
+  const modal = topGamepadModal(document);
+  if ((!modal || modal.contains(target)) && isControlAvailable(target)) return true;
+  cancelEdit(e);
+  return false;
+}
 function beginEdit(e: Event, source?: number | 'key') {
   if(props.disabled || editing)return;
   editing=true; editStartValue=props.modelValue; pointerCommit=null;
@@ -93,11 +104,12 @@ function cancelEdit(e: Event) {
   (e.target as HTMLElement).dispatchEvent(new CustomEvent('gp:slider-edit-cancel',{bubbles:true}));
 }
 function onInput(e: Event) {
+  if (props.requireEditStart && !editing) { (e.target as HTMLInputElement).value = String(props.modelValue); return; }
   beginEdit(e);
   emit('update:modelValue', inputValue(e));
 }
 function onPointerup(e: PointerEvent) {
-  if(!editing)return;
+  if(!editing || !canFinishEdit(e))return;
   const value=inputValue(e), start=editStartValue;
   const feedback=e.isTrusted && feedbackEdit?.source === e.pointerId ? feedbackEdit : null;
   endEdit(e);
@@ -111,6 +123,8 @@ function onPointerup(e: PointerEvent) {
 function onChange(e: Event) {
   const value=inputValue(e);
   if(pointerCommit===value) return;
+  if (props.requireEditStart && !editing) { (e.target as HTMLInputElement).value = String(props.modelValue); return; }
+  if (!canFinishEdit(e)) return;
   pointerCommit=null;
   endEdit(e);
   emit('commit',value);
@@ -145,7 +159,8 @@ function repeatKeyStep() {
   }, editRepeatInterval(performance.now() - keyStarted, props.repeatIntervalMs, props.accelerate));
 }
 function keyDirectionFor(key: string): number {
-  return key === 'ArrowRight' || key === 'ArrowUp' ? 1 : key === 'ArrowLeft' || key === 'ArrowDown' ? -1 : 0;
+  return key === 'ArrowRight' || key === 'ArrowUp' || (props.requireEditStart && (key === 'End' || key === 'PageUp')) ? 1 :
+    key === 'ArrowLeft' || key === 'ArrowDown' || (props.requireEditStart && (key === 'Home' || key === 'PageDown')) ? -1 : 0;
 }
 function onKeydown(e: KeyboardEvent) {
   const dir = keyDirectionFor(e.key);
@@ -153,6 +168,10 @@ function onKeydown(e: KeyboardEvent) {
   e.preventDefault();
   if (props.disabled || (props.repeatIntervalMs && e.repeat)) return;
   beginEdit(e, 'key');
+  if (props.requireEditStart && (e.key === 'Home' || e.key === 'End')) {
+    emit('update:modelValue', e.key === 'Home' ? props.min : props.max);
+    return;
+  }
   if (props.repeatIntervalMs) {
     const input = e.target as HTMLInputElement;
     if (keyInput === input && keyDirection === dir) return;
@@ -171,7 +190,7 @@ function onKeydown(e: KeyboardEvent) {
 }
 function onKeyup(e: KeyboardEvent) {
   const dir = keyDirectionFor(e.key);
-  if (!dir || (props.repeatIntervalMs && keyDirection !== dir)) return;
+  if (!dir || (props.requireEditStart && !editing) || (props.repeatIntervalMs && keyDirection !== dir) || !canFinishEdit(e)) return;
   const value = props.repeatIntervalMs && keyInput ? keyValue : props.modelValue;
   const start=editStartValue;
   const feedback=e.isTrusted && feedbackEdit?.source === 'key' ? feedbackEdit : null;

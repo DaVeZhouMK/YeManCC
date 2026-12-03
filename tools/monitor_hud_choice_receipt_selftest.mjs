@@ -22,7 +22,11 @@ const ports={
         const s=state(),next=JSON.parse(content),behavior=s.behavior;
         s.writes.push(next);
         if(behavior==='reject')throw Error('storage rejected');
-        if(behavior!=='mismatch')s.document=next;
+        if(behavior==='wrong-preset-fields') {
+          const hud=next.rtss.monitorOutput.ymcc;
+          hud.fields.cpuTemp=!hud.fields.cpuTemp;
+          s.document=next;
+        } else if(behavior!=='mismatch')s.document=next;
         return {ok:true,content:JSON.stringify(s.document)};
       }
     };`,
@@ -81,6 +85,37 @@ for (const replace of [p=>m.switchMonitorHudTemplate(p,'A',20),p=>m.resetMonitor
   assert.equal(published.length,1);
 }
 cases.push('A switched, reset or inactive template rejects the old action before storage');
+
+f.document.rtss.monitorOutput=structuredClone(saved);
+const presetScope=m.monitorHudChoiceContext(saved);
+const preset={key:'dataPreset',from:saved.ymcc.dataPreset,value:'detailed'};
+const baseline=f.document.rtss.monitorOutput;
+baseline.ymcc.fields.cpuTemp=false;
+baseline.ymcc.dataPresetFields.detailed.clock=true;
+baseline.ymcc.textScale=1.45;
+const beforePreset=structuredClone(baseline);
+const beforeWrite=f.writes.length;
+await assert.rejects(m.saveMonitorHudChoice(presetScope,preset,()=>false),/编辑已失效/);
+await assert.rejects(m.saveMonitorHudChoice(presetScope,{...preset,value:preset.from}),/数据预设已更改/);
+assert.equal(f.writes.length,beforeWrite);
+cases.push('Revoked and unchanged preset choices cannot enter storage');
+
+const afterPreset=await m.saveMonitorHudChoice(presetScope,preset);
+assert.equal(afterPreset.ymcc.dataPreset,'detailed');
+assert.deepEqual(afterPreset.ymcc.fields,beforePreset.ymcc.dataPresetFields.detailed);
+assert.deepEqual(afterPreset.ymcc.dataPresetFields[preset.from],beforePreset.ymcc.fields);
+assert.deepEqual(afterPreset.ymccTemplates.A,beforePreset.ymccTemplates.A);
+assert.equal(afterPreset.ymcc.textScale,1.45);
+assert.equal(published.length,2);
+await assert.rejects(m.saveMonitorHudChoice(presetScope,preset),/数据预设已更改/);
+assert.equal(f.writes.length,beforeWrite+1);
+cases.push('Preset commits scoped fields using current data and rejects the same old edit');
+
+f.behavior='wrong-preset-fields';
+await assert.rejects(m.saveMonitorHudChoice(presetScope,{key:'dataPreset',from:'detailed',value:preset.from}),/回执未确认|保存回读不一致/);
+assert.equal(f.document.rtss.monitorOutput.ymcc.dataPreset,preset.from);
+assert.equal(published.length,2);
+cases.push('Matching the preset ID alone cannot confirm a mismatched field receipt');
 off();
 fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({cases,storageWrites:f.writes.length,published:published.length},null,2)+'\n');
 console.log(`PASS ${cases.length} monitor HUD choice receipt cases`);

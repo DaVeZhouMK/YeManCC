@@ -17,6 +17,7 @@ import MonitorCrosshair from './MonitorCrosshair.vue';
 import { prepareHudUnderlayFile } from '@/bridge/monitorHudUnderlayImport';
 import { pickNativeHudUnderlayFile } from '@/bridge/monitorHudUnderlayPicker';
 import { isNativeRuntime } from '@/bridge/ipc';
+import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { HUD_DEFAULT_TEMPLATE_SCALES, HUD_TEXT_SCALE_MAX, HUD_TEMPLATES, switchMonitorHudTemplate, resetMonitorHudTemplate, type HudTemplateId, HUD_CROSSHAIRS, HUD_VISIBILITIES, HUD_UNDERLAY_PRESETS, HUD_DATA_PRESETS, hudDataPresetFields, type HudDataPresetId, hudMetricControlLabel, HUD_METRICS, HUD_LAYOUTS, HUD_FONTS, HUD_FPS_FONTS, isHorizontalHudLayout, isVerticalHudLayout, selectableMonitorOutput, monitorOutputChoice, RTSS_MONITOR_TEMPLATES, MONITOR_OUTPUTS, makeHudFixture, hudFromUniformSnapshot, normalizeMonitorOutput, type HudMetricId, type HudAppearance, type HudData } from '@/bridge/monitorHudModel';
@@ -216,7 +217,7 @@ function chooseRtssTemplate(value: string | number, event: MouseEvent) {
   return commitOutputChoice(event, p => p.output === 'rtss' && p.rtssTemplate === value, p => { p.rtssTemplate = value; });
 }
 let hudChoiceWork: Promise<boolean> | undefined;
-function commitHudChoice(choice: MonitorHudChoice, accepted?: () => void) {
+function commitHudChoice(choice: MonitorHudChoice, accepted?: () => void, admit?: () => boolean) {
   if (!active || loading.value || busy.value || templateSwitching.value || prefs.output !== 'ymcc') return;
   const context = monitorHudChoiceContext(prefs);
   const epoch = feedbackEpoch;
@@ -228,8 +229,8 @@ function commitHudChoice(choice: MonitorHudChoice, accepted?: () => void) {
       // Drain preceding slider edits before the scoped write, but never copy an
       // unacknowledged dropdown value into their editable snapshot.
       await liveEdits.flush(); await saveQueue;
-      if (!active || epoch !== feedbackEpoch || failed.value || monitorHudChoiceContext(prefs) !== context) return false;
-      const saved = await saveMonitorHudChoice(context, choice);
+      if (!active || epoch !== feedbackEpoch || failed.value || monitorHudChoiceContext(prefs) !== context || (admit && !admit())) return false;
+      const saved = await saveMonitorHudChoice(context, choice, admit);
       if (!matchesMonitorHudChoice(saved, context, choice)) throw Error('监控设置保存回读不一致');
       if (!active || epoch !== feedbackEpoch || monitorHudChoiceContext(prefs) !== context) return false;
       // Keep a newer drag already delivered while the write was in flight.
@@ -240,7 +241,7 @@ function commitHudChoice(choice: MonitorHudChoice, accepted?: () => void) {
         Object.assign(prefs, saved);
       }
     } catch (error) {
-      if (active && epoch === feedbackEpoch) {
+      if (active && epoch === feedbackEpoch && (!admit || admit())) {
         status.value = '保存失败：' + (error instanceof Error ? error.message : String(error));
         failed.value = true;
       }
@@ -384,21 +385,65 @@ function toggleHideUnavailable(event: MouseEvent) {
     commitSwitch('hideUnavailable', value, readHideUnavailable, () => { prefs.ymcc.hideUnavailable = value; }, accepted);
   });
 }
-const dataPresetOptions = HUD_DATA_PRESETS.map(item => ({ ...item }));
-const dataPreset = computed(() => prefs.ymcc.dataPreset);
-const dataPresetStep = computed(() => Math.max(0, dataPresetOptions.findIndex(option => option.value === dataPreset.value)));
+const dataPresetOptions = HUD_DATA_PRESETS;
+const presetPanel = ref<HTMLElement|null>(null);
+const presetEdit = shallowRef<{context: string; from: HudDataPresetId; power: string; presentation: number} | null>(null);
+const presetDraftStep = ref<number|null>(null);
+let presetPresentation = 0;
+const dataPresetContext = computed(() => monitorHudChoiceContext(prefs));
+const dataPresetStep = computed(() => presetDraftStep.value ?? dataPresetOptions.findIndex(option => option.value === prefs.ymcc.dataPreset));
 const dataPresetLabel = computed(() => dataPresetOptions[dataPresetStep.value].label);
-function chooseDataPresetStep(value: number) {
-  const option = dataPresetOptions[Math.max(0, Math.min(dataPresetOptions.length - 1, Math.round(value)))];
-  chooseDataPreset(option.value);
+function presetPower(state = getSharedPowerLifecycle()) {
+  if (!state && !isNativeRuntime) return 'browser';
+  return isUiPowerReady(state) ? sharedPowerOperationKey(state) : undefined;
 }
-function chooseDataPreset(value: string | number) {
-  const choice = HUD_DATA_PRESETS.find(item => item.value === value); if (!choice) return;
-  prefs.ymcc.dataPresetFields[prefs.ymcc.dataPreset] = { ...prefs.ymcc.fields };
-  prefs.ymcc.dataPreset = choice.value as HudDataPresetId;
-  prefs.ymcc.fields = { ...prefs.ymcc.dataPresetFields[prefs.ymcc.dataPreset] };
-  persist(false, true);
+function ownsVisiblePreset() {
+  const panel = presetPanel.value;
+  if (!panel || !isControlAvailable(panel)) return false;
+  const modal = topGamepadModal(document);
+  return !modal || modal.contains(panel);
 }
+function cancelPresetEdit() { presetEdit.value = null; presetDraftStep.value = null; }
+function invalidatePresetEdit() {
+  if (!presetEdit.value) return;
+  cancelPresetEdit();
+  if (presetPanel.value) presetPanel.value.dispatchEvent(new CustomEvent('gp:slider-edit-invalidated', {bubbles: true}));
+}
+function retirePresetPresentation() { ++presetPresentation; invalidatePresetEdit(); }
+function beginPresetEdit() {
+  const power = presetPower();
+  if (!active || templateControlsDisabled.value || !power || !ownsVisiblePreset()) return;
+  presetEdit.value = {context: dataPresetContext.value, from: prefs.ymcc.dataPreset, power, presentation: presetPresentation};
+}
+function draftPresetStep(value: number) {
+  if (presetEdit.value && Number.isInteger(value) && dataPresetOptions[value]) presetDraftStep.value = value;
+}
+function commitPresetStep(value: number) {
+  const edit = presetEdit.value;
+  const option = presetDraftStep.value === value ? dataPresetOptions[value] : undefined;
+  cancelPresetEdit();
+  if (!edit || !option || option.value === edit.from || !ownsVisiblePreset()) return;
+  const admit = () => active && edit.presentation === presetPresentation && edit.context === dataPresetContext.value && edit.power === presetPower();
+  if (admit()) void commitHudChoice({key: 'dataPreset', from: edit.from, value: option.value}, undefined, admit);
+}
+watch([dataPresetContext, () => prefs.ymcc.dataPreset, templateControlsDisabled], invalidatePresetEdit, {flush: 'sync'});
+let offPresetPower: (() => void) | undefined;
+function observePresetEdits() {
+  if (props.overviewOnly || offPresetPower) return;
+  offPresetPower = onSharedPowerLifecycle(state => {
+    if (presetEdit.value && presetEdit.value.power !== presetPower(state)) invalidatePresetEdit();
+  }, {observeNotificationSequence: true, observeSuspendSerial: true});
+  window.addEventListener('ipc:window.hidden', retirePresetPresentation);
+  window.addEventListener('ipc:window.minimized', retirePresetPresentation);
+}
+function stopPresetEdits() {
+  retirePresetPresentation();
+  offPresetPower?.(); offPresetPower = undefined;
+  window.removeEventListener('ipc:window.hidden', retirePresetPresentation);
+  window.removeEventListener('ipc:window.minimized', retirePresetPresentation);
+}
+onMounted(observePresetEdits); onActivated(observePresetEdits);
+onDeactivated(stopPresetEdits); onUnmounted(stopPresetEdits);
 const resetPresetTitle = computed(() => '恢复'+editingTemplate.value+'模板默认配置：'+(editingTemplate.value==='A'?'简约、单行横版监控':'精简、轻量胶囊')+'、整体大小'+Math.round(HUD_DEFAULT_TEMPLATE_SCALES[editingTemplate.value]*100)+'%');
 async function resetTemplate(event:MouseEvent) {
   if(templateControlsDisabled.value)return;
@@ -462,7 +507,7 @@ onMounted(() => { window.addEventListener('gp:page-command',templatePictureNavig
 onActivated(() => { if (!active) { active = true; observeEditorViewport(); startSnapshotView(); void refresh(); } else void nextTick(scheduleEditorFit); });
 onDeactivated(() => { void liveEdits.flush(); active = false; ++readEpoch; ++feedbackEpoch; stopEditorViewport(); stopSnapshotView(); });
 onUnmounted(() => { window.removeEventListener('gp:page-command',templatePictureNavigation);stopEditorViewport();offPlacementPreferences(); offHudAvailability?.(); offHudAvailability = null; active = false; ++readEpoch; stopSnapshotView(); void liveEdits.dispose(); });
-async function flushEdits(){ await outputChoiceWork; await hudChoiceWork; await liveEdits.flush(); await saveQueue; if(failed.value)throw Error(status.value); }
+async function flushEdits(){ invalidatePresetEdit(); await outputChoiceWork; await hudChoiceWork; await liveEdits.flush(); await saveQueue; if(failed.value)throw Error(status.value); }
 defineExpose({ flushEdits });
 </script>
 <template>
@@ -492,7 +537,7 @@ defineExpose({ flushEdits });
   </section>
  </template>
 </div>
-<div v-else ref="editorElement" class="monitor-output-settings sectioned-monitor monitor-header-layout monitor-template-workspace" :style="editorHeight?{height:editorHeight+'px'}:undefined"  :data-editor-variant="editorVariant" data-gp-scope="monitor" data-gp-spatial="nearest" :data-preview-only="previewOnly"><input ref="underlayInput" type="file" accept="image/png,image/jpeg,image/webp" hidden @change="importUnderlay"/><SettingsSections :layout-variant="editorVariant" :sections="prefs.output === 'ymcc' ? [{id:'output',title:'基础设置',description:'监控显隐与提示',icon:'monitor'},{id:'appearance',title:(prefs.ymccTemplate??'A')+'模板 外观',description:'位置、字体与背景',icon:'layers'},{id:'fields',title:(prefs.ymccTemplate??'A')+'模板 显示数据',description:'选择需要关注的指标',icon:'grid'}] : [{id:'output',title:'输出设置',description:'选择监控输出方式',icon:'monitor'}]" label="监控"><template #top><header class="monitor-compact-heading">
+<div v-else ref="editorElement" class="monitor-output-settings sectioned-monitor monitor-header-layout monitor-template-workspace" :style="editorHeight?{height:editorHeight+'px'}:undefined"  :data-editor-variant="editorVariant" data-gp-scope="monitor" data-gp-spatial="nearest" :data-preview-only="previewOnly"><input ref="underlayInput" type="file" accept="image/png,image/jpeg,image/webp" hidden @change="importUnderlay"/><SettingsSections :layout-variant="editorVariant" :sections="prefs.output === 'ymcc' ? [{id:'output',title:'基础设置',description:'监控显隐与提示',icon:'monitor'},{id:'appearance',title:(prefs.ymccTemplate??'A')+'模板 外观',description:'位置、字体与背景',icon:'layers'},{id:'fields',title:(prefs.ymccTemplate??'A')+'模板 显示数据',description:'选择需要关注的指标',icon:'grid'}] : [{id:'output',title:'输出设置',description:'选择监控输出方式',icon:'monitor'}]" label="监控" @section-change="invalidatePresetEdit"><template #top><header class="monitor-compact-heading">
  <div class="monitor-compact-title"><h1>自定义监控</h1><span aria-live="polite">{{loading?'正在读取':templateSwitching?'正在切换':'正在编辑'}}<strong>{{editingTemplate}}模板</strong></span></div>
  <div class="monitor-compact-templates" role="group" aria-label="选择监控模板"><button v-for="option in HUD_TEMPLATES" :key="option.value" type="button" class="monitor-template-choice" :class="{active:editingTemplate===option.value}" :data-monitor-template="option.value" :aria-label="option.label" :aria-pressed="editingTemplate===option.value" :disabled="templateControlsDisabled" data-key-feedback-own-cue @click="chooseTemplate(option.value,$event)">{{option.label}}<InlineIcon v-if="editingTemplate===option.value" name="check" /></button></div>
  <button type="button" class="monitor-editor-close" aria-label="返回" data-key-feedback-own-cue @click="emit('close',captureKeyFeedbackPopupActivation($event))"><span class="controller-key monitor-back-key" data-controller-key="B">B</span>返回</button>
@@ -562,8 +607,8 @@ defineExpose({ flushEdits });
           <span>{{ groupLabel(group.name) }}</span><small>{{ group.metrics.filter(m => prefs.ymcc.fields[m.id]).length }} / {{ group.metrics.length }}</small>
         </button>
       </div>
-      <div class="monitor-fields-head"><h3 class="card-title">自定义数据</h3><div class="monitor-fields-actions"><div class="monitor-data-preset-slider">
-        <Slider :model-value="dataPresetStep" :min="0" :max="dataPresetOptions.length - 1" :step="1" :accelerate="false" label="数据预设" :value-text="dataPresetLabel" :disabled="loading || busy" :gp-row="15" :gp-col="0" @update:model-value="chooseDataPresetStep" />
+      <div class="monitor-fields-head"><h3 class="card-title">自定义数据</h3><div class="monitor-fields-actions"><div ref="presetPanel" class="monitor-data-preset-slider" data-gp-slider-draft @gp:slider-edit-start="beginPresetEdit" @gp:slider-edit-cancel="cancelPresetEdit">
+        <Slider :model-value="dataPresetStep" require-edit-start :min="0" :max="dataPresetOptions.length - 1" :step="1" :accelerate="false" label="数据预设" :value-text="dataPresetLabel" :disabled="templateControlsDisabled" :gp-row="15" :gp-col="0" @update:model-value="draftPresetStep" @commit="commitPresetStep" />
         <div class="monitor-preset-ticks" aria-hidden="true"><span v-for="(option,index) in dataPresetOptions" :key="option.value" :class="{active:index===dataPresetStep}" :style="{left:(index / (dataPresetOptions.length - 1) * 100)+'%'}">{{option.label}}</span></div>
       </div></div></div>
       <div class="monitor-fields-workbench">

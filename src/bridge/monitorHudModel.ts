@@ -247,7 +247,8 @@ export interface MonitorOutputPreferences {
 }
 export type MonitorHudChoiceKey = keyof Pick<HudAppearance,
   'visibility' | 'crosshair' | 'layout' | 'font' | 'fpsFont' | 'underlayPreset' | 'underlayImage'>;
-export type MonitorHudChoice = { [K in MonitorHudChoiceKey]-?: { key: K; value: NonNullable<HudAppearance[K]> } }[MonitorHudChoiceKey];
+export type MonitorHudChoice = { [K in MonitorHudChoiceKey]-?: { key: K; value: NonNullable<HudAppearance[K]> } }[MonitorHudChoiceKey]
+  | { key: 'dataPreset'; from: HudDataPresetId; value: HudDataPresetId };
 
 export function monitorHudChoiceContext(prefs: MonitorOutputPreferences) {
   const bank = prefs.ymccTemplate ?? 'A';
@@ -259,6 +260,16 @@ export function applyMonitorHudChoice(current: MonitorOutputPreferences, context
       (choice.key === 'underlayImage' && current.ymcc.underlayPreset !== 'custom')) {
     throw Error('监控模板或图片模式已更改，请重新选择');
   }
+  if (choice.key === 'dataPreset') {
+    const {ymcc} = current;
+    if (ymcc.dataPreset !== choice.from || choice.value === choice.from || !HUD_DATA_PRESETS.some(p => p.value === choice.value)) {
+      throw Error('监控数据预设已更改，请重新选择');
+    }
+    return normalizeMonitorOutput({...current, ymcc: {...ymcc, dataPreset: choice.value,
+      fields: {...ymcc.dataPresetFields[choice.value]},
+      dataPresetFields: {...ymcc.dataPresetFields, [choice.from]: {...ymcc.fields}},
+    }});
+  }
   const ymcc = { ...current.ymcc, [choice.key]: choice.value };
   if (choice.key === 'underlayPreset') {
     ymcc.underlay = choice.value === 'custom' && !ymcc.underlayImage ? 'none' : choice.value;
@@ -268,8 +279,12 @@ export function applyMonitorHudChoice(current: MonitorOutputPreferences, context
   return normalizeMonitorOutput({ ...current, ymcc });
 }
 
-export function matchesMonitorHudChoice(prefs: MonitorOutputPreferences, context: string, choice: MonitorHudChoice) {
+export function matchesMonitorHudChoice(prefs: MonitorOutputPreferences, context: string, choice: MonitorHudChoice,
+  requested?: MonitorOutputPreferences) {
   return monitorHudChoiceContext(prefs) === context && prefs.ymcc[choice.key] === choice.value &&
+    (choice.key !== 'dataPreset' || !requested || HUD_METRICS.every(({id}) =>
+      prefs.ymcc.fields[id] === requested.ymcc.fields[id] &&
+      prefs.ymcc.dataPresetFields[choice.from][id] === requested.ymcc.dataPresetFields[choice.from][id])) &&
     (choice.key !== 'underlayPreset' || prefs.ymcc.underlay === (choice.value === 'custom' && !prefs.ymcc.underlayImage ? 'none' : choice.value)) &&
     (choice.key !== 'underlayImage' || prefs.ymcc.underlayPreset === 'custom' && prefs.ymcc.underlay === 'custom');
 }
