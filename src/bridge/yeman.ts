@@ -722,7 +722,7 @@ export async function summonGet(): Promise<GamepadSettings> {
     return { ...DEFAULT_GAMEPAD_SETTINGS };
   }
 }
-export async function summonSet(settings: Partial<GamepadSettings>): Promise<GamepadSettings> {
+export async function summonSet(settings: Partial<Omit<GamepadSettings, 'mouseBackend'>>): Promise<GamepadSettings> {
   const r = await invoke<Partial<GamepadSettings>>('summon.set', settings);
   return { ...DEFAULT_GAMEPAD_SETTINGS, ...r };
 }

@@ -233,10 +233,24 @@ int main(){try{
  reset();state=mouseModeSetBackend("bad");need(!state.value("ok",true)&&writes==0&&saves==0,"invalid-provider-rejected");
  reset();joyRunning=true;state=mouseModeSetBackend("steam");need(!state.value("ok",true)&&state.value("reason",std::string{})=="steam-desktop-mouse-retired"&&g_mouseBackend=="joyxoff"&&joyRunning&&reads==0&&writes==0&&saves==0,"retired-steam-backend-cannot-touch-working-provider");
  reset();state=handlers.at("summon.set")({{"mouseBackend","steam"}});need(g_mouseBackend=="joyxoff"&&state["mouseBackend"]=="joyxoff"&&writes==0,"legacy-preference-ipc-cannot-select-steam");
- reset();state=handlers.at("summon.set")({{"mouseBackend","ymcc"}});
- need(state["mouseBackend"]=="ymcc"&&savedGamepad["mouseBackend"]=="ymcc"&&policyWakes==1&&writes==0,"valid-provider-change-schedules-reconciliation-without-inline-io");
- state=handlers.at("summon.set")({{"mouseBackend","ymcc"}});
- need(policyWakes==1&&writes==0,"same-provider-save-does-not-schedule-reconciliation");
+ for(int target=0;target<5;++target){
+  reset();joyRunning=true;
+  if(target==0)g_machineIdentity.family=YmccFamily::ValveSteamDeck;
+  if(target==1)requestedPersona="steamdeck";
+  if(target==2)g_inputHostBuildPersona="steamdeck";
+  if(target==3)g_inputHostBoundPersona="steamdeck";
+  g_mouseToggle=true;
+  state=handlers.at("summon.set")({{"mouseBackend","ymcc"},{"mouseToggle",false}});
+  need(state["mouseBackend"]=="joyxoff"&&savedGamepad["mouseBackend"]=="joyxoff"&&!g_desktopMouseBackendSelected&&
+       joyRunning&&reads==0&&writes==0&&policyWakes==0,"shortcut-save-cannot-bypass-mouse-provider-ownership");
+  need(state["mouseToggle"]==false&&savedGamepad["mouseToggle"]==false&&saves==1,"shortcut-save-still-persists-shortcut-with-stale-backend");
+ }
+ reset();model=handlers.at("mouseMode.setBackend")({{"backend","ymcc"}});
+ need(model.value("ok",false)&&g_mouseBackend=="ymcc"&&g_desktopMouseOwnsJoyHandoff&&savedGamepad["mouseBackend"]=="ymcc",
+      "dedicated-backend-handler-still-selects-ymcc-and-records-joy-handoff");
+ state=handlers.at("summon.set")({{"mouseBackend","joyxoff"}});
+ need(state["mouseBackend"]=="ymcc"&&savedGamepad["mouseBackend"]=="ymcc"&&g_desktopMouseOwnsJoyHandoff&&policyWakes==0&&writes==0,
+      "stale-shortcut-save-cannot-switch-back-or-retire-joy-handoff");
  for(const char* mode:{"on","auto","off"}){
   reset();savedGamepad={{"mouseBackend","steam"},{"mouseMode",mode},{"enabled",true},{"bDoubleMinimize",false},{"startDoubleF7",false},{"tdpShortcut",true},{"fpsShortcut",false},{"killGame",true},{"openKeyboard",true},{"returnDesktop",true},{"mouseToggle",true},{"otherUserSetting",71}};
   summonLoad();need(g_mouseBackend=="joyxoff"&&g_mousePolicyMode.load()==0&&saves==1&&savedGamepad["mouseMode"]=="off"&&savedGamepad["otherUserSetting"]==71&&!g_bDoubleMinimize&&!g_fpsShortcut&&writes==0,"retired-steam-preference-migrates-off-without-input-io");

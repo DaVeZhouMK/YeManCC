@@ -102401,10 +102401,11 @@ static void reg_extras() {
     });
     ipc_on("summon.set", [](const json& a) -> json {
         std::lock_guard<std::mutex> settingsLock(g_gamepadSettingsMx);
+        // Backend changes belong to mouseMode.setBackend, which owns Deck and provider handoff checks.
         const json actionBefore={{"enabled",g_summonEnabled},{"bDoubleMinimize",g_bDoubleMinimize},
             {"startDoubleF7",g_startDoubleF7},{"tdpShortcut",g_tdpShortcut},{"fpsShortcut",g_fpsShortcut},
             {"killGame",g_killGame},{"openKeyboard",g_openKeyboard},{"returnDesktop",g_returnDesktop},
-            {"mouseToggle",g_mouseToggle},{"mouseBackend",g_mouseBackend}};
+            {"mouseToggle",g_mouseToggle}};
         bool actionChanged=false;
         for(auto it=actionBefore.begin();it!=actionBefore.end();++it)
             if(a.contains(it.key()) && a[it.key()]!=it.value()){actionChanged=true;break;}
@@ -102418,17 +102419,6 @@ static void reg_extras() {
         if (a.contains("openKeyboard")) g_openKeyboard = a.value("openKeyboard", g_openKeyboard);
         if (a.contains("returnDesktop")) g_returnDesktop = a.value("returnDesktop", g_returnDesktop);
         if (a.contains("mouseToggle")) g_mouseToggle = a.value("mouseToggle", g_mouseToggle);
-        if (a.contains("mouseBackend")) {
-            const std::string backend = a.value("mouseBackend", g_mouseBackend);
-            if ((backend == "joyxoff" || backend == "ymcc") && !g_legacyGamebarMouseRetirement.load()) {
-                if(g_mouseBackend!=backend){
-                    desktopMouseBoundary();
-                    // Also retire policy publication while no desktop feed is armed.
-                    g_mousePolicy.wake();
-                }
-                selectMouseBackendLocked(backend);
-            }
-        }
         summonSave();
         return {
             {"enabled", g_summonEnabled},
