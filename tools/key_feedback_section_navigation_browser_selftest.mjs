@@ -273,6 +273,56 @@ async function settingsControlsFeedback(page,input,expected){
   assert.equal(await appearance.getAttribute('aria-pressed'),'true');
   assert.equal(await page.evaluate(()=>window.__sectionFeedback.confirms.length),1,'An ordinary A still requests vibration');
 }
+async function mousePolicyFeedback(page,input,expected){
+  const controls=mode=>page.locator(`[data-mouse-policy="${mode}"]`);
+  const off=controls('off'), auto=controls('auto'), on=controls('on');
+  const mouse=page.locator('[data-touch-mouse-section="mouse"]');
+  const touch=page.locator('[data-touch-mouse-section="touch"]');
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  const set=reply=>page.evaluate(reply=>{window.__fixture.mousePolicyFeedback=reply;},reply);
+  const counts=()=>page.evaluate(()=>window.__fixture.mousePolicyCalls??0);
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds);
+  const held=()=>page.waitForFunction(()=>typeof window.__fixture.mousePolicyRelease==='function');
+  const release=()=>page.evaluate(()=>window.__fixture.mousePolicyRelease());
+  const ready=()=>page.locator('[data-mouse-policy="auto"]:enabled').waitFor();
+  await ready();
+  await set('accepted');
+  await off.focus();
+  assert.deepEqual(await input('confirm'),[],'Same settled policy is not sent');
+  assert.equal(await counts(),0);
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await active(auto),true);
+  assert.deepEqual(await input('nav-left'),expected('BasicNav'));
+  assert.equal(await active(off),true);
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.deepEqual(await input('confirm'),[],'A must wait for the native policy receipt');
+  await held();assert.deepEqual(await sounds(),[]);
+  await release();await ready();
+  assert.equal(await auto.getAttribute('aria-pressed'),'true');
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await clear();await off.tap();await held();assert.deepEqual(await sounds(),[]);
+  await release();await ready();
+  assert.equal(await off.getAttribute('aria-pressed'),'true');
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  for(const reply of ['denied','pending','superseded','observed']){
+    await set(reply);await on.focus();assert.deepEqual(await input('confirm'),[]);
+    await held();await release();await ready();
+    assert.deepEqual(await sounds(),[],`${reply} is not a confirmation`);
+  }
+  await set('accepted');await auto.focus();assert.deepEqual(await input('confirm',[2,2,9]),[]);
+  await held();await release();await ready();
+  assert.equal(await auto.getAttribute('aria-pressed'),'true');
+  assert.deepEqual(await sounds(),[],'A valid operation may finish without a cue for old input');
+  await on.focus();assert.deepEqual(await input('confirm'),[]);await held();
+  await touch.tap();assert.equal(await touch.getAttribute('aria-pressed'),'true');
+  await clear();await release();
+  await page.waitForFunction(()=>window.__fixture.mousePolicyRelease===null);
+  assert.deepEqual(await sounds(),[],'A retired mouse section cannot confirm');
+  await mouse.tap();await ready();
+  assert.equal(await on.getAttribute('aria-pressed'),'true');
+  assert.equal(await counts(),8);
+}
 async function gyroFeedback(page,input,expected){
   const open=page.getByRole('button',{name:'模拟陀螺仪',exact:true});
   const modal=page.getByRole('dialog',{name:'模拟陀螺仪',exact:true});
@@ -1490,6 +1540,7 @@ try{
             persona:document.querySelector('.touch-mouse-persona')?.textContent,hints:[...document.querySelectorAll('.mouse-settings-hint')].map(el=>el.textContent),power:window.__uiPowerState()}));
           throw new Error(`Mouse editor unavailable: ${JSON.stringify(state)}`,{cause:error});
         });
+        await mousePolicyFeedback(page,input,expected);
         const rules=()=>page.evaluate(()=>window.__fixture.mouseRules??{blacklist:[],whitelist:[]});
         const before=await rules();
         await add.focus();

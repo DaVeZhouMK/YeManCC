@@ -674,6 +674,7 @@ export type MouseBackend = 'ymcc' | 'joyxoff';
 
 export interface MouseModeState {
   mode?: 'auto' | 'on' | 'off';
+  policyChanged?: boolean;
   scene?: string;
   policyReason?: string;
   pending?: boolean;

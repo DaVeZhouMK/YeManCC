@@ -267,6 +267,12 @@ public:
   cv.notify_all();return wanted;
  }
  struct WaitEvidence {std::uint64_t requestedRevision=0,processedRevision=0,snapshotPublicationRevision=0;};
+ static bool directSelectionAccepted(const Json& after,const WaitEvidence& evidence){
+  return evidence.requestedRevision&&evidence.requestedRevision==evidence.processedRevision&&
+   evidence.requestedRevision==evidence.snapshotPublicationRevision&&confirmedReceipt(after)&&
+   !after.value("pending",true)&&!after.value("superseded",false)&&
+   after.value("provider",std::string{})=="ymcc"&&after.value("backendReadbackFresh",false);
+ }
  // This is a state transition, not an acknowledgement that a setting was saved.
  static const wchar_t* toggleFeedback(const Json& before,const Json& after,const WaitEvidence& evidence){
   if(!before.is_object()||!after.is_object()||!evidence.requestedRevision||evidence.requestedRevision!=evidence.processedRevision||

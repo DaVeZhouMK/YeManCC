@@ -7,7 +7,7 @@ import {mouseModeState,acceptMouseModeState} from '@/bridge/mouseModeState';
 import {mouseModeText,type MousePolicyMode} from '@/bridge/mouseModePresentation';
 import {getMouseAutoRules,setMouseAutoRuleList,type MouseAutoRules,type MouseRuleKind} from '@/bridge/mouseAutoRules';
 import {focusGamepadElement} from '@/gamepad/focus';
-import {captureKeyFeedbackGamepadPower,feedbackOnGamepadReturn,type KeyFeedbackScope} from '@/bridge/keyFeedback';
+import {captureKeyFeedbackGamepadPower,captureKeyFeedbackPopupActivation,feedbackOnGamepadReturn,sendKeyFeedback,type KeyFeedbackScope} from '@/bridge/keyFeedback';
 const props=defineProps<{steamDeckActive?:boolean;disabled?:boolean}>();
 const modes=[{value:'off',label:'关闭'},{value:'auto',label:'自动'},{value:'on',label:'开启'}] as const;
 const lists=[{kind:'blacklist',label:'鼠标黑名单',hint:'对焦这些程序时关闭鼠标'},{kind:'whitelist',label:'鼠标白名单',hint:'对焦这些程序时开启鼠标'}] as const;
@@ -25,9 +25,20 @@ async function refresh(){
   try{const value=await getMouseAutoRules();if(alive){rules.value=value;loaded.value=true;}}
   catch(e){if(alive){loaded.value=false;error.value=(e as Error).message;}}
 }
-async function selectMode(mode:MousePolicyMode){
-  if(blocked.value)return;busy.value=true;error.value='';
-  try{const state=await setMouseModePolicy(mode);if(acceptMouseModeState(state))window.dispatchEvent(new CustomEvent('gp:mouse-mode',{detail:state}));if(!state.ok)throw Error(state.error||'鼠标挡位切换失败');}
+async function selectMode(mode:MousePolicyMode,event:MouseEvent){
+  if(blocked.value)return;
+  const before=mouseModeState.value;
+  if(before?.mode===mode&&before.ok&&before.stateKnown&&!before.pending)return;
+  const origin=captureKeyFeedbackPopupActivation(event),target=event.currentTarget as HTMLElement;
+  busy.value=true;error.value='';
+  try{
+    const state=await setMouseModePolicy(mode);
+    const admitted=acceptMouseModeState(state);
+    if(admitted)window.dispatchEvent(new CustomEvent('gp:mouse-mode',{detail:state}));
+    if(!state.ok)throw Error(state.error||'鼠标挡位切换失败');
+    if(origin&&alive&&admitted&&state.policyChanged===true&&state.mode===mode&&mouseModeState.value?.mode===mode&&
+       target.getClientRects().length&&getComputedStyle(target).visibility==='visible')sendKeyFeedback('DefaultOk',target,origin);
+  }
   catch(e){if(alive)error.value=(e as Error).message;}finally{busy.value=false;}
 }
 function focusAdd(kind:MouseRuleKind,backPower?:KeyFeedbackScope|null){void nextTick(()=>{
@@ -63,7 +74,7 @@ onBeforeUnmount(()=>{alive=false;window.removeEventListener('ipc:gamepad-back',b
   <div ref="root" class="mouse-settings" aria-label="鼠标模式设置">
     <h3 class="card-title mouse-settings-title"><AppIcon name="mouse-solid"/>鼠标模式</h3>
     <div class="mouse-policy-modes" role="group" aria-label="鼠标模式" data-gp-group="mouse-policy">
-      <button v-for="mode in modes" :key="mode.value" type="button" :data-mouse-policy="mode.value" :aria-pressed="mouseModeState?.mode===mode.value" :disabled="blocked" @click="selectMode(mode.value)">{{mode.label}}</button>
+      <button v-for="mode in modes" :key="mode.value" type="button" :data-mouse-policy="mode.value" :aria-pressed="mouseModeState?.mode===mode.value" :disabled="blocked" data-key-feedback-own-cue @click="selectMode(mode.value,$event)">{{mode.label}}</button>
     </div>
     <p class="mouse-settings-hint" role="status">{{steamDeckActive?'由 Steam 管理，挡位不可切换':presentation.title+' · '+presentation.detail}}</p>
     <slot name="backend" :busy="busy"/>

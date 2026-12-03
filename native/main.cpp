@@ -70491,7 +70491,8 @@ static json mousePolicyGet() {
     std::lock_guard<std::mutex> lock(g_mouseModeMx);
     return g_mousePolicy.acceptBackendReadback(mouseModeStateLocked());
 }
-static json mousePolicySet(const std::string& mode,bool cycle=false,const std::function<bool()>& stillValid=std::function<bool()>(),const json* bootContext=nullptr) {
+static json mousePolicySet(const std::string& mode,bool cycle=false,const std::function<bool()>& stillValid=std::function<bool()>(),const json* bootContext=nullptr,
+                           std::pair<const char*,const char*>* admission=nullptr,ymcc::mousePolicy::Runtime::WaitEvidence* waitEvidence=nullptr) {
     using namespace ymcc::mousePolicy;
     if(!cycle&&mode!="auto"&&mode!="on"&&mode!="off")return {{"ok",false},{"error","未知模拟鼠标挡位"}};
     if(mouseModeSteamDeckBlocked())return mouseModeSteamDeckState(true);
@@ -70506,8 +70507,17 @@ static json mousePolicySet(const std::string& mode,bool cycle=false,const std::f
         if(selected==Mode::Off)desktopMouseBoundary();
         g_mousePolicyMode.store(selected==Mode::Auto?1:selected==Mode::On?2:0);
         if(!bootContext)summonSave();wanted=g_mousePolicy.request(selected,stillValid);
+        if(admission)*admission={name(current),name(selected)};
     }
-    return g_mousePolicy.wait(selected,wanted);
+    return g_mousePolicy.wait(selected,wanted,waitEvidence);
+}
+static json mousePolicySetDirect(const std::string& requested,const std::function<bool()>& owner,const json* bootContext) {
+    std::pair<const char*,const char*> admission{};
+    ymcc::mousePolicy::Runtime::WaitEvidence evidence;
+    auto result=mousePolicySet(requested,false,owner,bootContext,&admission,&evidence);
+    result["policyChanged"]=admission.first&&admission.first!=admission.second&&
+        result.value("mode",std::string{})==requested&&ymcc::mousePolicy::Runtime::directSelectionAccepted(result,evidence);
+    return result;
 }
 static json mouseAutoRulesSnapshot(){
  const auto state=g_mouseAutoRules.load(std::memory_order_acquire);
@@ -102303,7 +102313,7 @@ static void reg_extras() {
     ipc_on("mouseMode.setPolicy", [](const json& a) -> json {
         const auto owner=mouseModeBootOwnerCheck(a);
         GamepadSerialEvent::ConfigurationWrite actionConfiguration(true);
-        return mousePolicySet(a.value("mode",std::string{}),false,owner,a.contains("bootContext")?&a.at("bootContext"):nullptr);
+        return mousePolicySetDirect(a.value("mode",std::string{}),owner,a.contains("bootContext")?&a.at("bootContext"):nullptr);
     });
     ipc_on("mouseMode.history", [](const json&) -> json {
         return g_mousePolicy.records();

@@ -543,6 +543,19 @@ export async function invoke(cmd:string,args:any={}){
    if(base.provider==='steam'){const on=cmd==='mouseMode.set'?args.on:cmd==='mouseMode.setPolicy'?args.mode!=='off':!base.on;const state={...base,on,mode:on?'auto':'off',scene:'steam',verification:'component-readback'};if(f){f.mouseModeState=state;f.mouseWrites=(f.mouseWrites??0)+1;}return state;}
    const mode=cmd==='mouseMode.setPolicy'?args.mode:cmd==='mouseMode.set'?(args.on?'on':'off'):base.mode==='off'?'auto':base.mode==='auto'?'on':'off';
    const state={...base,mode,on:mode!=='off'&&f?.mouseEffectiveOn===true,scene:mode==='off'?'off':f?.mouseForegroundScene??'ymcc',verification:'backend-state'};
+   if(cmd==='mouseMode.setPolicy'&&f?.mousePolicyFeedback){
+    const reply=f.mousePolicyFeedback;
+    f.mousePolicyCalls=(f.mousePolicyCalls??0)+1;
+    await new Promise<void>(resolve=>{f.mousePolicyRelease=resolve;});
+    f.mousePolicyRelease=null;
+    const sequence=(base.sequence??0)+1;
+    if(reply==='denied')return {...base,ok:false,error:'Fixture refused mouse mode'};
+    if(reply==='pending')return {...state,sequence,pending:true,policyChanged:false};
+    if(reply==='superseded')return {...base,sequence,superseded:true,policyChanged:false};
+    if(reply==='observed')return {...state,sequence,policyChanged:false};
+    f.mouseModeState={...state,sequence};
+    return {...f.mouseModeState,policyChanged:base.mode!==mode};
+   }
    if(f){f.mouseModeState=state;f.mouseWrites=(f.mouseWrites??0)+1;}return state;
   }
   if(cmd==='mouseMode.setBackend'){

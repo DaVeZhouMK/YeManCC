@@ -358,6 +358,10 @@ namespace requestRegression {
  static void run(){
   auto receipt=[](bool on){return Json{{"ok",true},{"on",on},{"stateKnown",true},{"controlAllowed",true},{"provider","ymcc"}};};
   g_mousePolicy.start({[]{return Context{1,1,1,true,false,false};},[&](bool on,const auto&){return receipt(on);},[&]{return receipt(false);},{},{}},Mode::On);g_mousePolicy.set(Mode::On);
+  need(mousePolicySetDirect("auto",{},nullptr).value("policyChanged",false),"direct-mode-handler-confirms-a-changed-mode");
+  need(!mousePolicySetDirect("auto",{},nullptr).value("policyChanged",true),"direct-mode-handler-is-silent-for-same-mode");
+  need(!mousePolicySetDirect("invalid",{},nullptr).value("policyChanged",true),"direct-mode-handler-is-silent-for-invalid-mode");
+  g_mousePolicy.set(Mode::On);
   savePaused=true;auto first=std::async(std::launch::async,[]{return mousePolicySet("off");});
   {std::unique_lock lock(gateMx);need(gateCv.wait_for(lock,std::chrono::seconds(2),[]{return saveEntered;}),"mode-save-gate-reached");}
   std::promise<void> started;auto ready=started.get_future();auto second=std::async(std::launch::async,[&]{started.set_value();return mousePolicySet("on");});ready.wait();
@@ -370,8 +374,24 @@ namespace requestRegression {
   blocked.start({[]{return Context{1,1,1,true,false,false};},[&](bool on,const auto&){if(!on&&blockOff.exchange(false)){entered.set_value();providerRelease.wait_for(std::chrono::seconds(2));}return receipt(on);},[&]{return receipt(false);},{},{}},Mode::On);
   const auto offTicket=blocked.request(Mode::Off);need(providerReady.wait_for(std::chrono::seconds(2))==std::future_status::ready,"slow-provider-has-off-request");
   const auto onTicket=blocked.request(Mode::On);need(onTicket>offTicket&&blocked.current()==Mode::On,"new-mode-admitted-without-waiting-for-provider");release.set_value();
-  const auto newer=blocked.wait(Mode::On,onTicket),older=blocked.wait(Mode::Off,offTicket);
-  need(newer.value("on",false)&&older.value("mode",std::string{})=="on"&&older.value("superseded",false),"superseded-provider-wait-returns-current-mode");blocked.stop();
+  Runtime::WaitEvidence oldEvidence;
+  const auto newer=blocked.wait(Mode::On,onTicket),older=blocked.wait(Mode::Off,offTicket,&oldEvidence);
+  need(newer.value("on",false)&&older.value("mode",std::string{})=="on"&&older.value("superseded",false),"superseded-provider-wait-returns-current-mode");
+  need(!Runtime::directSelectionAccepted(older,oldEvidence),"direct-mode-receipt-rejects-superseded-publication");
+  need(!Runtime::directSelectionAccepted(newer,oldEvidence),"direct-mode-receipt-rejects-later-publication-with-the-same-mode");
+  Runtime::WaitEvidence stableEvidence;
+  const auto stableTicket=blocked.request(Mode::On);
+  const auto stable=blocked.wait(Mode::On,stableTicket,&stableEvidence);
+  need(Runtime::directSelectionAccepted(stable,stableEvidence),"direct-mode-receipt-accepts-its-confirmed-publication");
+  for(const auto& [field,value]:std::initializer_list<std::pair<const char*,Json>>{
+      {"pending",true},{"superseded",true},{"ok",false},{"stateKnown",false},{"controlAllowed",false},
+      {"provider","steam"},{"backendReadbackFresh",false}}){
+   auto refused=stable;refused[field]=value;
+   need(!Runtime::directSelectionAccepted(refused,stableEvidence),"direct-mode-receipt-rejects-nonconfirmed-state");
+  }
+  blocked.acceptBackendReadback(receipt(true));Runtime::WaitEvidence readEvidence;
+  const auto afterRead=blocked.wait(Mode::On,stableTicket,&readEvidence);
+  need(!Runtime::directSelectionAccepted(afterRead,readEvidence),"manual-readback-cannot-become-direct-mode-receipt");blocked.stop();
   // Start a fresh policy because Runtime owns its lifetime state.
   Runtime cycling;cycling.start({[]{return Context{1,1,1,true,false,false};},[&](bool on,const auto&){return receipt(on);},[&]{return receipt(false);},{},{}},Mode::Off);
   const auto cycleTicket=cycling.request(Mode::Auto);cycling.refresh();need(cycling.current()==Mode::Auto,"backend-refresh-never-replays-captured-old-mode");cycling.wait(Mode::Auto,cycleTicket);cycling.stop();
