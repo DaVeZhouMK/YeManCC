@@ -133,6 +133,15 @@ export function sendKeyFeedback(cue: KeyFeedbackCue, target?: Element | null, or
     power: [generation, suspendSerial, notificationSequence], ...(overlay ? { overlay } : epoch ? { windowEpoch: epoch } : {}) });
 }
 
+/** Explicit B return only; callers resolve the section and defer to modal owners. */
+export function feedbackOnGamepadReturn(target: HTMLElement | null, focus: (target: HTMLElement) => boolean): void {
+  if (!target || target === document.activeElement) return;
+  const power = captureKeyFeedbackGamepadPower();
+  if (focus(target) && power && !target.closest('[aria-disabled="true"], [data-gp-disable-nav-sounds]')) {
+    sendKeyFeedback('BasicNav', target, power);
+  }
+}
+
 export function feedbackOnChange<T>(event: MouseEvent, cue: 'ChangeTabs' | 'InnerTabs' | 'switch', expected: T,
   read: () => T, apply: () => void | Promise<void>): void | Promise<void> {
   const power = captureKeyFeedbackActivationPower(event);

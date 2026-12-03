@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { feedbackOnChange } from '@/bridge/keyFeedback';
+import { feedbackOnChange, feedbackOnGamepadReturn } from '@/bridge/keyFeedback';
 // [AI:USER:CONTROLLER] 选择SteamDeck/PS5/Xbox→请求对应虚拟输出；关闭虚拟手柄→结束虚拟输出、返回本机手柄并停止相关体感联动。
 // 切换、唤醒与退出不能留下旧输出继续响应；未确认恢复时须如实显示，保存选择不等于运行成功。
 // 切页/重新进入不是新的开启动作；公用与当前游戏专属分别编辑，外置优先是独立选择。
@@ -54,7 +54,7 @@ function backToControllerSection(event: Event): void {
   const focused = document.activeElement as HTMLElement | null;
   if (!controllerRoot.value?.contains(focused) || focused?.closest('.controller-page-tabs')) return;
   event.preventDefault();
-  focusGamepadElement(controllerRoot.value.querySelector<HTMLElement>('[data-controller-section="'+controllerPage.value+'"]'));
+  feedbackOnGamepadReturn(controllerRoot.value.querySelector<HTMLElement>('[data-controller-section="'+controllerPage.value+'"]'), focusGamepadElement);
 }
 onMounted(() => window.addEventListener('ipc:gamepad-back', backToControllerSection));
 onActivated(() => window.addEventListener('ipc:gamepad-back', backToControllerSection));

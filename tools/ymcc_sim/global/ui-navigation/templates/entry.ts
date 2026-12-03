@@ -13,7 +13,19 @@ import * as updater from '@/bridge/updateManager';
 (window as any).__updater=updater;
 import * as predownload from '@/bridge/updatePredownload';
 (window as any).__predownload=predownload;
-import {emitNativeEvent} from '@/bridge/ipc';
+import {emitNativeEvent,on} from '@/bridge/ipc';
+import { bindKeyFeedbackDocument, readKeyFeedback } from '@/bridge/keyFeedback';
+import { getSharedPowerLifecycle, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { gamepadSerialPending } from '@/gamepad/serial';
+if (new URLSearchParams(location.search).get('sectionFeedback') === '1') {
+ const preview=window as any;
+ const sounds:unknown[]=[];
+ const off=on('keyFeedback.sound',value=>sounds.push(value));
+ window.addEventListener('pagehide',off,{once:true});
+ preview.__sectionFeedback={sounds,pending:gamepadSerialPending,
+  scope:()=>sharedPowerWriteScope(getSharedPowerLifecycle()),
+  start:()=>{bindKeyFeedbackDocument('section-feedback',readKeyFeedback({sound:true}));preview.__gamepadAudit.startNative();}};
+}
 import {loadSettings,compareAndSwapInputSettings,saveSettingsSection} from '@/bridge/settingsRepository';
 (window as any).__virtualStartConsumer={loadSettings,compareAndSwapInputSettings,saveSettingsSection};
 (window as any).__emitNativeEvent=emitNativeEvent;

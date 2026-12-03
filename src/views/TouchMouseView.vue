@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { feedbackOnChange, feedbackOnGamepadReturn } from '@/bridge/keyFeedback';
 // [AI:USER:TOUCH-MOUSE] Independent resident page; entering selects the mouse
 // tab only. Page navigation must never change the persisted mouse policy.
 import {computed,nextTick,onActivated,onBeforeUnmount,onMounted,ref} from 'vue';
@@ -22,7 +23,8 @@ function back(event:Event){
   if(event.defaultPrevented||!root.value?.isConnected||!root.value.getClientRects().length||document.querySelector('.dd-open,[data-gp-modal],.mouse-rule-editor,.mouse-backend-popover'))return;
   const active=document.activeElement as HTMLElement|null;
   if(!root.value.contains(active)||active?.closest('.touch-mouse-tabs'))return;
-  event.preventDefault();focusGamepadElement(root.value.querySelector<HTMLElement>('[data-touch-mouse-section="'+section.value+'"]'));
+  event.preventDefault();
+  feedbackOnGamepadReturn(root.value.querySelector<HTMLElement>('[data-touch-mouse-section="'+section.value+'"]'),focusGamepadElement);
 }
 onMounted(()=>window.addEventListener('ipc:gamepad-back',back));
 onActivated(()=>select('mouse'));
@@ -33,9 +35,7 @@ onBeforeUnmount(()=>window.removeEventListener('ipc:gamepad-back',back));
     <div ref="root" class="page touch-mouse-page" data-gp-scope="touch-mouse-page" data-gp-spatial="nearest" :data-touch-mouse-panel="section">
       <header class="console-heading touch-mouse-header"><h1><AppIcon name="mouse-solid"/>触控鼠标</h1><span class="touch-mouse-persona" aria-label="当前手柄，只读"><AppIcon name="gamepad"/>{{personaLabel}}</span></header>
       <nav class="touch-mouse-tabs" aria-label="触控鼠标分区">
-        <button type="button" data-touch-mouse-section="mouse" :aria-pressed="section==='mouse'" @click="select('mouse')"><AppIcon name="mouse-solid"/>鼠标</button>
-        <button type="button" data-touch-mouse-section="touch" :aria-pressed="section==='touch'" @click="select('touch')"><AppIcon name="touch-steam"/>触控</button>
-        <button type="button" data-touch-mouse-section="custom" :aria-pressed="section==='custom'" @click="select('custom')"><AppIcon name="custom-touch"/>自定义触控</button>
+        <button v-for="item in [{id:'mouse',icon:'mouse-solid',label:'鼠标'}, {id:'touch',icon:'touch-steam',label:'触控'}, {id:'custom',icon:'custom-touch',label:'自定义触控'}] as const" :key="item.id" type="button" :data-touch-mouse-section="item.id" :aria-pressed="section===item.id" data-key-feedback-own-cue @click="feedbackOnChange($event, 'InnerTabs', item.id, () => section, () => select(item.id))"><AppIcon :name="item.icon"/>{{item.label}}</button>
       </nav>
       <ControllerShortcutsCard v-if="section==='mouse'" mouse-settings-only :persona="persona" :steam-deck-active="steamDeckActive" :disabled="!runtime" />
       <CustomTouchSettings v-else-if="section==='custom'"/>
