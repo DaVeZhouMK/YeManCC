@@ -7,6 +7,7 @@ import {mouseModeState,acceptMouseModeState} from '@/bridge/mouseModeState';
 import {mouseModeText,type MousePolicyMode} from '@/bridge/mouseModePresentation';
 import {getMouseAutoRules,setMouseAutoRuleList,type MouseAutoRules,type MouseRuleKind} from '@/bridge/mouseAutoRules';
 import {focusGamepadElement} from '@/gamepad/focus';
+import {isControlAvailable,topGamepadModal} from '@/gamepad/controlScope';
 import {captureKeyFeedbackGamepadPower,captureKeyFeedbackPopupActivation,feedbackOnGamepadReturn,sendKeyFeedback,type KeyFeedbackScope} from '@/bridge/keyFeedback';
 const props=defineProps<{steamDeckActive?:boolean;disabled?:boolean}>();
 const modes=[{value:'off',label:'关闭'},{value:'auto',label:'自动'},{value:'on',label:'开启'}] as const;
@@ -16,6 +17,7 @@ const loaded=ref(false),busy=ref(false),error=ref('');
 const editor=ref<MouseRuleKind|null>(null),draft=ref('');
 const root=ref<HTMLElement|null>(null);
 let alive=true;
+let editorSession=0;
 const blocked=computed(()=>props.disabled||props.steamDeckActive||mouseModeState.value?.provider==='steam'||mouseModeState.value?.controlAllowed!==true||busy.value);
 const presentation=computed(()=>mouseModeText(mouseModeState.value));
 async function refresh(){
@@ -46,23 +48,53 @@ function focusAdd(kind:MouseRuleKind,backPower?:KeyFeedbackScope|null){void next
   if(backPower===undefined)focusGamepadElement(target);
   else feedbackOnGamepadReturn(target,focusGamepadElement,backPower);
 });}
-function closeEditor(backPower?:KeyFeedbackScope|null){const kind=editor.value;editor.value=null;draft.value='';if(kind)focusAdd(kind,backPower);}
-function openEditor(kind:MouseRuleKind){editor.value=kind;draft.value='';void nextTick(()=>focusGamepadElement(root.value?.querySelector<HTMLElement>('.mouse-rule-editor input')??null));}
+function closeEditor(backPower?:KeyFeedbackScope|null){const kind=editor.value;editorSession++;editor.value=null;draft.value='';if(kind)focusAdd(kind,backPower);}
+function openEditor(kind:MouseRuleKind){editorSession++;editor.value=kind;draft.value='';void nextTick(()=>focusGamepadElement(root.value?.querySelector<HTMLElement>('.mouse-rule-editor input')??null));}
 async function save(kind:MouseRuleKind,values:string[]){
   if(blocked.value||!loaded.value)return false;busy.value=true;error.value='';
-  try{const value=await setMouseAutoRuleList(kind,values);if(alive)rules.value=value;return true;}
+  try{
+    const value=await setMouseAutoRuleList(kind,values);
+    const returned=value[kind],other=value[kind==='blacklist'?'whitelist':'blacklist'];
+    const requested=new Set(values);
+    // Native updates both lists in one write. Do not acknowledge a partial move.
+    if(returned.length!==values.length||returned.some((file,i)=>file!==values[i])||other.some(file=>requested.has(file)))
+      throw Error('鼠标名单回读与本次修改不一致');
+    if(alive)rules.value=value;
+    return true;
+  }
   catch(e){if(alive)error.value=(e as Error).message;return false;}finally{busy.value=false;}
 }
-async function add(path=draft.value){
-  const kind=editor.value;if(!kind)return;
+function confirmRule(origin:KeyFeedbackScope|null){
+  const panel=root.value;
+  if(!origin||!alive||!panel?.isConnected||!isControlAvailable(panel))return;
+  const modal=topGamepadModal(document);
+  if(!modal||modal.contains(panel))sendKeyFeedback('DefaultOk',panel,origin);
+}
+async function add(path=draft.value,origin:KeyFeedbackScope|null=null){
+  const kind=editor.value,session=editorSession;if(!kind||blocked.value||!loaded.value)return;
   const file=path.trim().split(/[\\/]/).pop()?.toLowerCase()??'';
   if(!file.endsWith('.exe')||/[<>:"|?*\x00-\x1f]/.test(file)||file.length>200||file.length<=4){error.value='请输入完整进程名，例如 program.exe';return;}
-  if(await save(kind,[...new Set([...rules.value[kind],file])]))closeEditor();
+  if(rules.value[kind].includes(file)){error.value='该程序已在当前名单中';return;}
+  if(await save(kind,[...rules.value[kind],file])&&alive&&session===editorSession){
+    confirmRule(origin);
+    closeEditor();
+  }
 }
-async function remove(kind:MouseRuleKind,file:string){if(await save(kind,rules.value[kind].filter(v=>v!==file)))focusAdd(kind);}
-async function choose(){
-  if(blocked.value)return;
-  try{const path=await dialog.openFile([{name:'可执行程序',extensions:['exe']}]);if(path&&alive)await add(path);}
+function submitRule(event:MouseEvent){
+  void add(draft.value,captureKeyFeedbackPopupActivation(event));
+}
+async function remove(kind:MouseRuleKind,file:string,event:MouseEvent){
+  const origin=captureKeyFeedbackPopupActivation(event),session=editorSession;
+  if(!rules.value[kind].includes(file))return;
+  if(await save(kind,rules.value[kind].filter(v=>v!==file))&&alive&&session===editorSession){
+    confirmRule(origin);
+    focusAdd(kind);
+  }
+}
+async function choose(event:MouseEvent){
+  if(blocked.value||!editor.value)return;
+  const origin=captureKeyFeedbackPopupActivation(event),session=editorSession;
+  try{const path=await dialog.openFile([{name:'可执行程序',extensions:['exe']}]);if(path&&alive&&session===editorSession)await add(path,origin);}
   catch(e){if(alive)error.value=(e as Error).message;}
 }
 function pageCommand(event:Event){if((event as CustomEvent<{action:string}>).detail?.action==='back')back(event);}
@@ -82,11 +114,11 @@ onBeforeUnmount(()=>{alive=false;window.removeEventListener('ipc:gamepad-back',b
     <section v-for="list in lists" :key="list.kind" class="mouse-rule-list" :data-mouse-rule-list="list.kind">
       <div class="mouse-rule-heading"><h4>{{list.label}} <small>{{rules[list.kind].length}}</small></h4><button type="button" :data-mouse-add="list.kind" :disabled="blocked||!loaded" :aria-expanded="editor===list.kind" @click="editor===list.kind?closeEditor():openEditor(list.kind)">{{editor===list.kind?'收起':'添加程序'}}</button></div>
       <p class="mouse-settings-hint">{{list.hint}}，覆盖系统判断。</p>
-      <ul v-if="rules[list.kind].length"><li v-for="file in rules[list.kind]" :key="file"><span>{{file}}</span><button type="button" :disabled="blocked" :aria-label="'移除 '+file" @click="remove(list.kind,file)">移除</button></li></ul>
+      <ul v-if="rules[list.kind].length"><li v-for="file in rules[list.kind]" :key="file"><span>{{file}}</span><button type="button" :disabled="blocked" :aria-label="'移除 '+file" data-key-feedback-own-cue @click="remove(list.kind,file,$event)">移除</button></li></ul>
       <p v-else class="mouse-rule-empty">{{loaded?'未添加程序，沿用系统规则':'名单尚未读取'}}</p>
       <form v-if="editor===list.kind" class="mouse-rule-editor" @submit.prevent="add()" @keydown.esc.prevent="closeEditor()">
         <label :for="'mouse-rule-'+list.kind">进程名</label><input :id="'mouse-rule-'+list.kind" v-model="draft" :disabled="blocked" placeholder="program.exe" autocomplete="off" spellcheck="false"/>
-        <div class="mouse-rule-actions"><button type="button" :disabled="blocked" @click="choose">选择 EXE</button><button type="button" :disabled="blocked" @click="keyboard.open().catch(()=>{})">键盘</button><button type="submit" :disabled="blocked||!draft.trim()">保存</button></div>
+        <div class="mouse-rule-actions"><button type="button" :disabled="blocked" data-key-feedback-own-cue @click="choose">选择 EXE</button><button type="button" :disabled="blocked" @click="keyboard.open().catch(()=>{})">键盘</button><button type="submit" :disabled="blocked||!draft.trim()" data-key-feedback-own-cue @click.prevent="submitRule">保存</button></div>
       </form>
     </section>
     <p class="mouse-settings-hint">同一程序只保留在一份名单中；添加到另一份时自动移出原名单。</p>

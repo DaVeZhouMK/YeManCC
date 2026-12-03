@@ -531,6 +531,15 @@ export async function invoke(cmd:string,args:any={}){
   if(cmd==='mouseMode.rules.set'){
    if(f.mouseRulesFail)return {ok:false,error:'鼠标名单保存失败，原配置已保留'};
    const kind='blacklist' in args?'blacklist':'whitelist',other=kind==='blacklist'?'whitelist':'blacklist';
+   if(f.mouseRuleFeedback){
+    const reply=f.mouseRuleFeedback;
+    (f.mouseRuleCalls??=[]).push(structuredClone(args));
+    await new Promise<void>(resolve=>{f.mouseRuleRelease=resolve;});
+    f.mouseRuleRelease=null;
+    if(reply==='denied')return {ok:false,error:'Fixture rejected mouse rules'};
+    if(reply==='mismatch')return {ok:true,...(f.mouseRules??{blacklist:[],whitelist:[]})};
+    if(reply==='overlap')return {ok:true,[kind]:args[kind],[other]:args[kind]};
+   }
    const before=f.mouseRules??{blacklist:[],whitelist:[]};const values=[...new Set(args[kind])];
    f.mouseRules={...before,[kind]:values,[other]:before[other].filter((v:string)=>!values.includes(v))};
    return {ok:true,...f.mouseRules};

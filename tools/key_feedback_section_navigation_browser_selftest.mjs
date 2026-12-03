@@ -359,6 +359,83 @@ async function mousePolicyFeedback(page,input,expected){
   assert.equal(await on.getAttribute('aria-pressed'),'true');
   assert.equal(await counts(),8);
 }
+async function mouseRuleFeedback(page,input,expected){
+  const add=kind=>page.locator(`[data-mouse-add="${kind}"]`);
+  const editor=page.locator('.mouse-rule-editor');
+  const textbox=editor.locator('input');
+  const submit=editor.getByRole('button',{name:'保存',exact:true});
+  const choose=editor.getByRole('button',{name:'选择 EXE',exact:true});
+  const remove=page.getByRole('button',{name:'移除 moved.exe',exact:true});
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds);
+  const setup=reply=>page.evaluate(reply=>{window.__fixture.mouseRuleFeedback=reply;},reply);
+  const held=()=>page.waitForFunction(()=>typeof window.__fixture.mouseRuleRelease==='function');
+  const release=()=>page.evaluate(()=>window.__fixture.mouseRuleRelease());
+  const rules=()=>page.evaluate(()=>window.__fixture.mouseRules);
+  const calls=()=>page.evaluate(()=>window.__fixture.mouseRuleCalls??[]);
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  async function open(kind,value){
+    await add(kind).focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+    await textbox.fill(value);
+  }
+  await page.evaluate(()=>{window.__fixture.mouseRules={blacklist:['moved.exe'],whitelist:[]};});
+  // Reload through the real owner so the initial cross-list membership is visible.
+  await page.locator('[data-touch-mouse-section="touch"]').tap();
+  await page.locator('[data-touch-mouse-section="mouse"]').tap();
+  await remove.waitFor();
+  await setup('accepted');await open('whitelist','MOVED.EXE');
+  await textbox.focus();assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  for(let i=0;i<2&&!await active(submit);i++)assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await active(submit),true,'The save button is reachable by direction');
+  assert.deepEqual(await input('confirm'),[],'A cannot confirm before the Native write receipt');
+  await held();assert.deepEqual(await sounds(),[]);
+  assert.deepEqual(await rules(),{blacklist:['moved.exe'],whitelist:[]});
+  await release();await editor.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.equal(await active(add('whitelist')),true);
+  assert.deepEqual(await rules(),{blacklist:[],whitelist:['moved.exe']});
+  assert.deepEqual(await calls(),[{whitelist:['moved.exe']}]);
+  // Touch remove uses the same receipt; a failed or contradictory save has no cue.
+  await clear();await remove.tap();await held();assert.deepEqual(await sounds(),[]);
+  await release();await remove.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.deepEqual(await rules(),{blacklist:[],whitelist:[]});
+  for(const reply of ['denied','mismatch','overlap']){
+    await setup(reply);await open('blacklist','other.exe');await submit.focus();
+    assert.deepEqual(await input('confirm'),[]);await held();await release();
+    await editor.locator('button[type="submit"]:enabled').waitFor();
+    assert.deepEqual(await sounds(),[],`${reply} cannot confirm`);
+    assert.deepEqual(await rules(),{blacklist:[],whitelist:[]});
+    assert.deepEqual(await input('back'),expected('BasicNav'));
+  }
+  await setup('accepted');await open('blacklist','invalid');await submit.focus();
+  assert.deepEqual(await input('confirm'),[],'Invalid draft is silent');
+  assert.equal((await calls()).length,5);
+  await textbox.fill('valid.exe');await submit.focus();
+  assert.deepEqual(await input('confirm',[2,2,9]),[]);await held();await release();
+  await editor.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),[],'Valid durable write cannot borrow a newer input stamp');
+  await open('blacklist','VALID.EXE');await submit.focus();
+  assert.deepEqual(await input('confirm'),[]);
+  assert.equal((await calls()).length,6,'Duplicate leaves both lists unchanged and never writes');
+  await choose.focus();assert.deepEqual(await input('confirm'),[],'Cancelling the picker is not a save');
+  assert.equal((await calls()).length,6);
+  await page.evaluate(()=>{window.__fixture.selectedBackground='C:\\Fixture\\From-Picker.EXE';});
+  assert.deepEqual(await input('confirm'),[]);await held();await release();
+  await editor.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'The picker confirms its durable write only once');
+  assert.deepEqual((await calls()).at(-1),{blacklist:['valid.exe','from-picker.exe']});
+  await open('whitelist','keyboard.exe');await clear();await textbox.press('Enter');
+  await held();assert.deepEqual(await sounds(),[]);await release();
+  await editor.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Implicit keyboard submit uses the same receipt');
+  await open('blacklist','after-leave.exe');
+  await textbox.fill('after-leave.exe');await submit.focus();
+  assert.deepEqual(await input('confirm'),[]);await held();
+  await page.locator('[data-touch-mouse-section="touch"]').tap();await clear();await release();
+  await page.waitForFunction(()=>window.__fixture.mouseRules?.blacklist.includes('after-leave.exe'));
+  assert.deepEqual(await sounds(),[],'Late success may save but cannot confirm in another section');
+}
 async function gyroFeedback(page,input,expected){
   const open=page.getByRole('button',{name:'模拟陀螺仪',exact:true});
   const modal=page.getByRole('dialog',{name:'模拟陀螺仪',exact:true});
@@ -1690,6 +1767,7 @@ try{
         assert.deepEqual(await input('back',[2,2,9]),[],'Old B may collapse the editor, but must not play');
         assert.equal(await editor.count(),0);
         assert.equal(await active(add),true);
+        await mouseRuleFeedback(page,input,expected);
       }
       assert.deepEqual(errors,[]);
       assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
