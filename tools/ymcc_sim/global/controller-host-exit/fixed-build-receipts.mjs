@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {isDeepStrictEqual} from 'node:util';
 
 const norm = file => path.win32.resolve(file).toLowerCase();
 const parse = bytes => JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
@@ -30,6 +31,32 @@ export function fixedBuildSelection(route, gateRoutes) {
  return profiles.flatMap(profile => (route === 'gates' ? Object.keys(gateRoutes) : [route]).map(variant => ({profile, route: variant})));
 }
 
+export function verifyGateRuntimeEvidence(row, runLog, processExit) {
+ const {profile, route, isCurrentSource, selection, expectedCases, exitCode, compiledBlockRawHashes,
+  compiledHostPredicateRawHash, compiledLocalRawHashes, cppSha256, executableSha256,
+  sourceDependenciesSha256, testedScopeStable, specifiedNegativeObserved, ...expected} = row;
+ const label = profile + '/' + route;
+ let raw, observedExit;
+ try {
+  // The original launcher appends stderr after the single-line stdout receipt.
+  raw = parse(Buffer.from(runLog.toString('utf8').trimStart().split('\n', 1)[0]));
+  observedExit = parse(processExit);
+ } catch (error) {
+  throw new Error('NATIVE_EXIT_FIXED_GATE_RAW_UNREADABLE:' + label, {cause: error});
+ }
+ assert(isDeepStrictEqual(raw, expected), 'NATIVE_EXIT_FIXED_GATE_RAW_MISMATCH:' + label);
+ assert([0, 1].includes(exitCode) && isDeepStrictEqual(observedExit, {exitCode}) && raw.pass === (exitCode === 0),
+  'NATIVE_EXIT_FIXED_GATE_PROCESS_EXIT:' + label);
+}
+
+function readGateRunFile(folder, name) {
+ const file = path.join(folder, name), stat = fs.lstatSync(file);
+ assert(stat.isFile() && !stat.isSymbolicLink() && norm(fs.realpathSync.native(file)) === norm(file),
+  'NATIVE_EXIT_FIXED_GATE_REDIRECTED:' + file);
+ const bytes = fs.readFileSync(file);
+ return {bytes, pin: {path: file, bytes: bytes.length, sha256: digest(bytes)}};
+}
+
 export function validateFixedBuildGraphs(result, ctx, output, route, selection, expectedLaunches) {
  const fixed = result.fixedNativeBuild, tools = ctx.tools, compiler = result.compiler;
  assert(fixed && fixed.profileSha256 === tools.profileSha256 && fixed.scenarioBinariesLaunched === expectedLaunches &&
@@ -42,6 +69,11 @@ export function validateFixedBuildGraphs(result, ctx, output, route, selection, 
   TEMP: path.join(root, 'temp'), TMP: path.join(root, 'temp'), VSLANG: '1033', WindowsSDKVersion: tools.sdkVersion,
   PATH: [path.dirname(tools.primary.compiler), path.join(windows, 'System32'), windows].join(';'),
   INCLUDE: tools.native.include.join(';'), LIB: tools.native.lib.join(';')};
+ // Historical receipts predate these two fields. A new-format receipt must bind both.
+ const telemetry = ['VSCMD_DISABLE_VCTIP', 'VSCMD_SKIP_SENDTELEMETRY'];
+ if (telemetry.some(key => Object.hasOwn(environment ?? {}, key))) {
+  for (const key of telemetry) expectedEnv[key] = '1';
+ }
  assert.deepEqual(Object.keys(environment ?? {}).sort(), Object.keys(expectedEnv).sort(), 'NATIVE_EXIT_FIXED_ENV_FIELDS');
  for (const [key, value] of Object.entries(expectedEnv)) {
   assert.equal(environment[key].toLowerCase(), value.toLowerCase(), 'NATIVE_EXIT_FIXED_ENV:' + key);
@@ -116,12 +148,19 @@ export function validateFixedBuildGraphs(result, ctx, output, route, selection, 
   const required = route === 'helper' ? ['native/input_host_exit_retirement.h', 'native/input_host_process_retirement.h'] :
    route === 'parent' ? ['native/input_host_exit_owner_runtime.h', ...generatedParent] : ['native/exit_cleanup_wait.h'];
   assert([...required, 'deps/json/json.hpp'].every(name => seenLocal.has(name)), 'NATIVE_EXIT_FIXED_LOCAL_HEADER_SET');
+  let runtimeEvidence;
   if (expectedLaunches) {
    const row = result.profiles.find(p => route === 'gates' ? p.profile === expected.profile && p.route === expected.route : p.name === expected.profile);
    assert(row && graph.binary.sha256 === (row.binarySha256 ?? row.executableSha256) && (route !== 'gates' ||
     (row.cppSha256 === graph.translationUnit.sha256 && row.sourceDependenciesSha256 === graph.dependencies.sha256)),
    'NATIVE_EXIT_FIXED_EXECUTED_BINARY');
+   if (route === 'gates') {
+    const log = readGateRunFile(folder, 'run.log'), exit = readGateRunFile(folder, 'PROCESS-EXIT.json');
+    verifyGateRuntimeEvidence(row, log.bytes, exit.bytes);
+    runtimeEvidence = {runLog: log.pin, processExit: exit.pin};
+   }
   }
-  return {...expected, includes: graph.headers.length, libraries: graph.linkSearchLibraries.length};
+  return {...expected, includes: graph.headers.length, libraries: graph.linkSearchLibraries.length,
+   ...(runtimeEvidence ? {runtimeEvidence} : {})};
  });
 }

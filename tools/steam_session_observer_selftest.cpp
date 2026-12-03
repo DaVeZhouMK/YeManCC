@@ -6,12 +6,25 @@
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <atomic>
+#include <string>
+#include <string_view>
 static std::atomic<unsigned> registryReads{0};
 static LSTATUS WINAPI countedRegGetValueW(HKEY key,LPCWSTR sub,LPCWSTR value,DWORD flags,LPDWORD type,PVOID data,LPDWORD size) {
     ++registryReads; return RegGetValueW(key,sub,value,flags,type,data,size);
 }
+// Keep the original Win32 ownership decision inside this fixture's namespace.
+static HANDLE WINAPI fixtureObserverSourceMutex(LPSECURITY_ATTRIBUTES sa,BOOL owner,LPCWSTR name){
+    if(!name||!std::wstring_view(name).starts_with(L"Local\\YeManCC.SteamSource.v1.")){
+        SetLastError(ERROR_INVALID_NAME);return nullptr;
+    }
+    static const std::wstring scope=L"Local\\YMCCFixture.Observer."+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
+    SetLastError(ERROR_SUCCESS);
+    return CreateMutexW(sa,owner,scope.c_str());
+}
 #define RegGetValueW countedRegGetValueW
+#define CreateMutexW fixtureObserverSourceMutex
 #include "steam_session_observer.h"
+#undef CreateMutexW
 #undef RegGetValueW
 
 #include <shellapi.h>
@@ -823,6 +836,83 @@ static NativePrimaryRead readNativePrimary(const Session& client,ULONGLONG bound
 #include "steam_session_observer_native_read_scope_cases.inc"
 #endif
 #include "steam_game_group_role_cases.inc"
+static void historicalStartupRetentionCases(const std::wstring& root,const std::wstring& childPath,Registry& registry){
+    using namespace ymcc::steamgamefacts;
+    const auto launcher=root+L"\\historical-launcher.exe",gamePath=root+L"\\historical-game.exe";
+    if(!CopyFileW(childPath.c_str(),launcher.c_str(),TRUE)||!CopyFileW(childPath.c_str(),gamePath.c_str(),TRUE))
+        throw std::runtime_error("historical startup fixture images");
+    Child steam(childPath);
+    registry.root(root);registry.number(L"ActiveUser",42);registry.number(L"pid",steam.pi.dwProcessId);
+    if(!g_steamSettingsObserver.start([](bool){},[]{return false;}))throw std::runtime_error("historical startup observer start");
+    auto& owner=trackerOwner();
+    struct Stop {TrackerOwner& owner;~Stop(){owner.retireStartupLaunches();g_steamSettingsObserver.stop();}} stop{owner};
+    if(!until([&]{const auto id=g_steamSettingsObserver.identitySnapshot();return id&&id->presence==1&&
+        id->session.pid==steam.pi.dwProcessId&&id->session.account==42&&id->windowsSessionKnown;}))
+        throw std::runtime_error("historical startup observer publication");
+    const auto key=MainTrackerFactsAdapter::sourceKey({steam.pi.dwProcessId,SteamGameGroupRoleFixture::birth(steam.pi.hProcess),root});
+    if(!key)throw std::runtime_error("historical startup source identity");
+    using Tree=SteamGameGroupRoleFixture::InertTree;
+    Tree exact(root,launcher,gamePath),wrongImage(root,launcher,gamePath),contradicted(root,launcher,gamePath);
+    ymcc::steamsession::WindowProcessCache cache;
+    const TrackerOwnerCurrent current=[] {return true;};
+    const auto capture=[&](Tree& tree){
+        cache.classify(tree.shippingPid,GetTickCount64(),[](const std::wstring&){return 0u;});
+        return owner.captureHistoricalWindowStartup(key,cache,tree.shippingPid,EVENT_OBJECT_CREATE,current,current);
+    };
+    if(!capture(exact)||!capture(wrongImage)||!capture(contradicted))throw std::runtime_error("real parent and game object capture");
+    const auto capturedBy=GetTickCount64();
+    std::filesystem::create_directories(root+L"\\logs");
+    const auto write=[&](const std::string& bytes){std::ofstream out(std::filesystem::path(root+L"\\logs\\gameprocess_log.txt"),
+        std::ios::binary|std::ios::trunc);out<<bytes;if(!out)throw std::runtime_error("historical startup fixture source");};
+    constexpr std::uint64_t full=(std::uint64_t{2399932135U}<<32)|0x02000000ULL,other=(std::uint64_t{2399932136U}<<32)|0x02000000ULL;
+    const auto row=[&](const Tree& tree,const std::wstring& exe,std::uint64_t id){
+        return "["+SleepSteamRecovery::localSecond(tree.rootCreated)+"] AppID "+std::to_string(id)+" adding PID "+
+            std::to_string(tree.rootPid)+" as a tracked process \""+W2U(exe)+"\"\n";
+    };
+    const auto drop=[&](const Tree& tree,std::uint64_t id){
+        return "["+SleepSteamRecovery::localSecond(sgNowFileTime())+"] AppID "+std::to_string(id)+" no longer tracking PID "+
+            std::to_string(tree.rootPid)+", exit code 0\n";
+    };
+    write(row(exact,launcher,full)+row(wrongImage,gamePath,full)+row(contradicted,launcher,full));
+    const auto before=fixtureFreshGameReads;
+    const auto early=owner.captureStartupLaunches(key,current);
+    sourceCheck("historical-startup-uses-existing-one-source-read",early.status==StartupLaunchCapture::Status::Observed&&fixtureFreshGameReads==before+1);
+    const bool rootsStopped=exact.finishRoot()&&wrongImage.finishRoot()&&contradicted.finishRoot();
+    sourceCheck("historical-startup-parent-exits-exact-child-still-live",rootsStopped&&
+        WaitForSingleObject(exact.shippingProcess.value,0)==WAIT_TIMEOUT);
+    const auto exactRow=row(exact,launcher,full),wrongRow=row(wrongImage,gamePath,full),endRows=drop(exact,full)+drop(wrongImage,full);
+    write(exactRow+wrongRow+row(contradicted,launcher,other)+endRows+drop(contradicted,other));
+    const auto refresh=owner.captureStartupLaunches(key,current);
+    sourceCheck("historical-startup-source-refresh-reuses-one-read",refresh.status==StartupLaunchCapture::Status::Observed&&fixtureFreshGameReads==before+2);
+    const auto earlySourceTrace=[](const Tree& tree){return startupdiagnostic::ledger().snapshot(tree.shippingPid).stages[
+        static_cast<unsigned>(startupdiagnostic::Stage::EarlySource)];};
+    const auto reasonIs=[](const char* reason,std::string_view expected){return reason&&reason==expected;};
+    const auto exactTrace=earlySourceTrace(exact),wrongTrace=earlySourceTrace(wrongImage),revokedTrace=earlySourceTrace(contradicted);
+    sourceCheck("historical-startup-diagnostic-distinguishes-retain-conflict-and-revocation",
+        reasonIs(exactTrace.first,"early-source-exact-parent-retained")&&reasonIs(exactTrace.last,"early-source-match-unchanged")&&
+        reasonIs(wrongTrace.last,"early-source-parent-row-conflict")&&reasonIs(revokedTrace.last,"early-source-revoked"));
+    // A reverted log must not resurrect the revoked early witness.
+    write(exactRow+row(wrongImage,launcher,full)+row(contradicted,launcher,full)+endRows+drop(contradicted,full));
+    // A real elapsed interval: do not advance the owner's clock or waive the 15 s floor.
+    const auto now=GetTickCount64();
+    if(now-capturedBy<15200)Sleep(static_cast<DWORD>(15200-(now-capturedBy)));
+    const auto lookup=[&](const Tree& tree){
+        const auto lease=processOwner().acquire(g_steamSettingsObserver,g_steamSettingsObserver.identitySnapshot(),
+            {tree.shippingPid,tree.shippingCreated,gamePath});
+        if(!lease)throw std::runtime_error("historical startup child selection lease");
+        return owner.observeHistoricalStartupHandoff(key,lease,current);
+    };
+    const auto proof=lookup(exact);
+    sourceCheck("historical-startup-uses-fresh-exact-source-after-unbound-ttl",GetTickCount64()-capturedBy>=15000&&
+        proof&&proof->fullGameId()==full&&proof->sourceRevision()>early.sourceRevision&&proof->sourceLine()==1&&proof->launcherRemoved()&&
+        proof->historicalParent()->parentPid()==exact.rootPid&&proof->historicalParent()->child()->witness().pid==exact.shippingPid&&proof->retainedChildCurrent());
+    sourceCheck("historical-startup-early-image-mismatch-never-extends-ttl",!lookup(wrongImage));
+    sourceCheck("historical-startup-later-different-card-revokes-early-source",!lookup(contradicted));
+    owner.retireStartupLaunches();
+    sourceCheck("historical-startup-scope-retirement-revokes-proof",!proof||!proof->retainedChildCurrent());
+    cache.clear();
+    sourceCheck("historical-startup-fixture-trees-return",exact.finish()&&wrongImage.finish()&&contradicted.finish());
+}
 int wmain(int argc, wchar_t** argv) {
     if(const auto result=SteamGameGroupRoleFixture::childMain(argc,argv))return *result;
     if (argc == 3 && std::wstring(argv[1]) == L"--child") {
@@ -838,8 +928,10 @@ int wmain(int argc, wchar_t** argv) {
     try {
         if(argc<2||!argv[1][0])throw std::runtime_error("empty observer output workspace");
         if(std::wstring_view(argv[1])==L"--native-read-scope")throw std::runtime_error("missing observer output workspace");
+        const bool historicalStartup=argc==5&&std::wstring_view(argv[2])==L"--steam-log-source"&&
+            std::wstring_view(argv[3])==L"--case"&&std::wstring_view(argv[4])==L"historical-startup-retention";
 #ifdef YMCC_STEAM_LOG_SOURCE_ONLY
-        if(argc!=3||(std::wstring_view(argv[2])!=L"--steam-log-source"&&std::wstring_view(argv[2])!=L"--tracker-fresh-gamelink"))
+        if(!historicalStartup&&(argc!=3||(std::wstring_view(argv[2])!=L"--steam-log-source"&&std::wstring_view(argv[2])!=L"--tracker-fresh-gamelink")))
             throw std::runtime_error("invalid source-only observer selector");
 #endif
 #ifndef YMCC_STEAM_LOG_SOURCE_ONLY
@@ -862,16 +954,19 @@ int wmain(int argc, wchar_t** argv) {
         }
 #endif
         const bool optInOnly=argc==4&&std::wstring_view(argv[2])==L"--tracker-process-group-roles"&&std::wstring_view(argv[3])==L"--fresh-opt-in-only";
-        if(!optInOnly&&argc!=2&&(argc!=3||(std::wstring_view(argv[2])!=L"--delegation-only"&&std::wstring_view(argv[2])!=L"--tracker-source-projections"&&std::wstring_view(argv[2])!=L"--tracker-fresh-gamelink"&&std::wstring_view(argv[2])!=L"--tracker-process-group-roles"&&std::wstring_view(argv[2])!=L"--steam-log-source")))
+        if(!optInOnly&&!historicalStartup&&argc!=2&&(argc!=3||(std::wstring_view(argv[2])!=L"--delegation-only"&&std::wstring_view(argv[2])!=L"--tracker-source-projections"&&std::wstring_view(argv[2])!=L"--tracker-fresh-gamelink"&&std::wstring_view(argv[2])!=L"--tracker-process-group-roles"&&std::wstring_view(argv[2])!=L"--steam-log-source")))
             throw std::runtime_error("invalid observer selector");
-        if(argc==3&&std::wstring_view(argv[2])==L"--steam-log-source"){
+        if(historicalStartup||(argc==3&&std::wstring_view(argv[2])==L"--steam-log-source")){
             const auto root=std::filesystem::absolute(argv[1]).wstring();std::filesystem::create_directories(root);
             wchar_t image[32768];GetModuleFileNameW(nullptr,image,static_cast<DWORD>(std::size(image)));
             const auto child=root+L"\\steam.exe";
             if(!CopyFileW(image,child.c_str(),TRUE))throw std::runtime_error("source selector child copy");
-            Registry registry(contextRegistryPath);steamOnlyLogSourceCases(root,child,registry);
+            Registry registry(contextRegistryPath);
+            if(historicalStartup)historicalStartupRetentionCases(root,child,registry);else steamOnlyLogSourceCases(root,child,registry);
             unsigned failures=0;for(const auto& row:sourceChecks)if(!row.at("pass").get<bool>())++failures;
-            std::cout<<"STEAM_LOG_SOURCE_JSON "<<json({{"selection","steam-log-source"},{"checks",sourceChecks},{"failures",failures},{"gameReads",fixtureFreshGameReads},{"consoleReads",fixtureFreshConsoleReads},{"actualHeldProcessLease",true},{"realSteamOperations",0}}).dump()<<std::endl;
+            json report={{"selection","steam-log-source"},{"checks",sourceChecks},{"failures",failures},{"gameReads",fixtureFreshGameReads},{"consoleReads",fixtureFreshConsoleReads},{"actualHeldProcessLease",true},{"realSteamOperations",0}};
+            if(historicalStartup)report["case"]="historical-startup-retention";
+            std::cout<<"STEAM_LOG_SOURCE_JSON "<<report.dump()<<std::endl;
             return failures?2:0;
         }
         if((argc==3||optInOnly)&&std::wstring_view(argv[2])==L"--tracker-process-group-roles"){

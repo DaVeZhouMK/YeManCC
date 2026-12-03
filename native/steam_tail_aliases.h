@@ -11,6 +11,7 @@ class SteamTailAliases {
     using Json = nlohmann::json;
     using Entries = std::vector<std::pair<std::wstring,std::wstring>>;
     static constexpr unsigned long long limit = 2 * 1024 * 1024;
+    static constexpr unsigned long long suffixSourceLimit = 8 * 1024 * 1024;
     static constexpr std::wstring_view manifest = L"steam-input-export-manifest.json";
     struct Pair { std::wstring_view tail, source; std::string_view tailUtf8, sourceUtf8; };
     static constexpr std::array pairs{
@@ -74,27 +75,42 @@ public:
                 }
                 return match;
             };
-            Json aliases=Json::array();std::array<size_t,pairs.size()> remove{};size_t count=0;
+            Json aliases=Json::array(),suffix;std::array<size_t,pairs.size()> remove{};size_t count=0;
+            std::optional<size_t> suffixOrdinal;
             for(size_t i=0;i<pairs.size();++i)if(staged_[i]){
                 const auto& pair=pairs[i];
                 if(!unique(pair.tail))continue;
                 const auto* tail=findUnique(parsed["files"],"file",pair.tailUtf8);
                 if(!tail || tail->value("sourceFile","")!=pair.sourceUtf8 || !tail->value("available",false) ||
-                        !tail->value("saved",false) || !tail->contains("truncated") || (*tail)["truncated"]!=false || !integerIs(*tail,"limitBytes",limit))continue;
+                        !tail->value("saved",false) || !tail->contains("truncated") || !(*tail)["truncated"].is_boolean() || !integerIs(*tail,"limitBytes",limit))continue;
+                const bool truncated=(*tail)["truncated"].get<bool>();
+                if(truncated && pair.tailUtf8!="steam-controller.log")continue;
                 const auto left=path(*staged_[i]);const auto bytes=fs::file_size(left,ec);
-                if(ec || bytes>limit || !integerIs(*tail,"copiedBytes",bytes) || !integerIs(*tail,"originalBytes",bytes))continue;
+                if(ec || bytes>limit || !integerIs(*tail,"copiedBytes",bytes))continue;
                 const auto canonical="steam/logs/"+std::string(pair.sourceUtf8);
                 const auto* copied=findUnique(copyRows,"entry",canonical);
                 if(!copied || !copied->value("copied",false))continue;
                 const auto right=steamFolder/L"logs"/pair.source;
-                if(fs::file_size(right,ec)!=bytes || ec)continue;
+                const auto canonicalBytes=fs::file_size(right,ec);
+                if(ec || !integerIs(*tail,"originalBytes",canonicalBytes))continue;
+                if(truncated){
+                    if(bytes!=limit || canonicalBytes<=bytes || canonicalBytes>suffixSourceLimit)continue;
+                    const auto offset=canonicalBytes-bytes;
+                    auto sha=digest.matchingDigest(winPath(left),winPath(right),bytes,canonical,offset);
+                    if(sha.size()!=64)continue;
+                    suffix={{"schema",1},{"canonical",canonical},{"canonicalBytes",canonicalBytes},
+                        {"canonicalOffsetBytes",offset},{"bytes",bytes},{"sha256",std::move(sha)}};
+                    suffixOrdinal=*staged_[i];
+                    continue;
+                }
+                if(canonicalBytes!=bytes)continue;
                 auto sha=digest.matchingDigest(winPath(left),winPath(right),bytes,canonical);if(sha.size()!=64)continue;
                 aliases.push_back({{"tail",pair.tailUtf8},{"canonical",canonical},{"bytes",bytes},{"sha256",std::move(sha)}});
                 remove[count++]=*staged_[i];
             }
-            if(!count)return;
             // Emit the mapping before excluding any member; a failed comparison keeps both.
-            snapshot["steamTailAliases"]={{"schema",1},{"entries",std::move(aliases)}};
+            if(count)snapshot["steamTailAliases"]={{"schema",1},{"entries",std::move(aliases)}};
+            if(suffixOrdinal){snapshot["steamControllerTailSuffix"]=std::move(suffix);remove[count++]=*suffixOrdinal;}
             std::sort(remove.begin(),remove.begin()+count,std::greater<>{});
             for(size_t i=0;i<count;++i)staged.erase(staged.begin()+remove[i]);
         }catch(...){} // Optional optimization; independent tails remain available on failure.

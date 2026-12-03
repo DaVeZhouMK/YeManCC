@@ -1,6 +1,7 @@
 #pragma once
 // Export-time file/staging evidence only; no hardware, controllers or polling.
 #include <windows.h>
+#include <bcrypt.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -13,6 +14,7 @@
 #include <new>
 #include "json.hpp"
 #include "buffered_domain_log.h"
+#pragma comment(lib,"bcrypt.lib")
 namespace ymcc::logexport {
 using EvidenceJson=nlohmann::json;
 struct ArchiveChildFailure {
@@ -293,7 +295,9 @@ inline void addPriorSnapshotCopyFailure(EvidenceJson& receipt,const EvidenceJson
             const auto& entry=failure.at("entry").get_ref<const std::string&>();
             if(entry.empty()||entry.size()>1024||entry.find_first_of("/\\:\0",0,4)!=std::string::npos)return;
             const auto& copy=failure.at("copyObservation");
-            if(!copy.is_object()||copy.size()<14||copy.size()>15||uintValue(copy.at("schema"))!=1||
+            const auto tdpFlush=copy.find("tdpFlushAtSourceOpen");
+            const auto baseSize=copy.size()-(tdpFlush!=copy.end()?1:0);
+            if(!copy.is_object()||baseSize<14||baseSize>15||uintValue(copy.at("schema"))!=1||
                 copy.at("scope")!="original-shared-copy-calls-only"||copy.at("copyComplete")!=false||
                 copy.at("sourceStabilityProven")!=false||copy.at("durableWriteProven")!=false||
                 copy.at("resourceReturnProven")!=false||!copy.at("destinationCreated").is_boolean()||
@@ -305,7 +309,7 @@ inline void addPriorSnapshotCopyFailure(EvidenceJson& receipt,const EvidenceJson
             if(copy.at("sourceSizeKnown")==true)uintValue(sourceBytes);
             else if(!sourceBytes.is_null())return;
             for(const auto* key:{"successfulReadBytes","successfulWriteBytes","readCalls","writeCalls"})uintValue(copy.at(key));
-            if(copy.size()==15){
+            if(baseSize==15){
                 const char* boundary=entry=="monitor-detail.log"?"monitorWriterBoundary":
                     entry=="virtual-gamepad.log"?"virtualGamepadWriterBoundary":
                     entry=="focus-trace.log"?"focusTraceWriterBoundary":
@@ -316,6 +320,18 @@ inline void addPriorSnapshotCopyFailure(EvidenceJson& receipt,const EvidenceJson
                 const auto& state=copy.at(boundary);
                 if(state!="source-open-failed"&&state!="source-size-failed"&&
                     state!="captured-under-writer-lock"&&state!="flush-failed")return;
+                if(tdpFlush!=copy.end()){
+                    constexpr std::uint64_t limit=9007199254740991ULL;
+                    if((entry!="tdp.log"&&entry!="tdp-detail.log")||!tdpFlush->is_object()||tdpFlush->size()!=5||
+                        uintValue(tdpFlush->at("schema"))!=1||uintValue(tdpFlush->at("pendingRowsBefore"))>0xffffffffu)return;
+                    const auto& flushed=tdpFlush->at("flushReturned");
+                    const auto before=uintValue(tdpFlush->at("failureObservationsBefore"));
+                    const auto after=uintValue(tdpFlush->at("failureObservationsAfter"));
+                    if(!flushed.is_boolean()||flushed!=(state!="flush-failed")||before>after||after>limit||
+                        (flushed==true&&before!=after))return;
+                }
+            }else if(tdpFlush!=copy.end()){
+                return;
             }
         }
         if(evidence.dump().size()<=maxBytes){
@@ -331,7 +347,7 @@ inline void retainPriorOrdinaryTerminal(EvidenceJson& slot,const EvidenceJson& r
         EvidenceJson terminal=EvidenceJson::object();
         for(const char* key:{"ok","cleanupOk","bodyReturned","attempts","exportElapsedMs",
                 "archiveElapsedMs","phaseTimingBuildFailures","win32Error","reason","completion",
-                "terminalStage","exportMode","exceptionClass"}){
+                "terminalStage","exportMode","exceptionClass","windowsReportFailureStage"}){
             const auto value=row.find(key);
             if(value!=row.end()&&(value->is_boolean()||value->is_number_unsigned()||
                     (value->is_number_integer()&&value->get<long long>()>=0)||
@@ -417,6 +433,25 @@ inline EvidenceJson snapshotCopyEvidence(const CopyEvidence& value) {
         {"destinationCreated",value.destinationCreated},{"copyComplete",value.copyComplete},
         {"sourceStabilityProven",false},{"durableWriteProven",false},{"resourceReturnProven",false}};
     if(value.writerBoundaryField&&value.writerBoundaryState)result[value.writerBoundaryField]=value.writerBoundaryState;
+    if(value.tdpFlush.observed)try {
+        result["tdpFlushAtSourceOpen"]={{"schema",1},{"flushReturned",value.tdpFlush.flushed},
+            {"pendingRowsBefore",value.tdpFlush.pendingRowsBefore},{"failureObservationsBefore",value.tdpFlush.failuresBefore},
+            {"failureObservationsAfter",value.tdpFlush.failuresAfter}};
+    }catch(...){/* Optional witness. */}
+    if(value.sourceReadDigestState){
+        try {
+            EvidenceJson witness={{"state",value.sourceReadDigestState}};
+            if(std::string_view(value.sourceReadDigestState)=="reported"){
+                constexpr char hex[]="0123456789abcdef";
+                std::string encoded(value.sourceReadSha256.size()*2,'0');
+                for(size_t i=0;i<value.sourceReadSha256.size();++i){
+                    const auto byte=value.sourceReadSha256[i];encoded[2*i]=hex[byte>>4];encoded[2*i+1]=hex[byte&15];
+                }
+                witness["sha256"]=std::move(encoded);
+            }
+            result["sourceReadDigest"]=std::move(witness);
+        }catch(...){/* An optional witness must not interrupt ordinary export. */}
+    }
     return result;
 }
 inline EvidenceJson bufferedLogEvidence(const char* file,const ymcc::logging::BufferedDomainLog::Evidence& value) {
@@ -427,9 +462,21 @@ inline EvidenceJson bufferedLogEvidence(const char* file,const ymcc::logging::Bu
             {"bufferedRowsAtObservation",record.bufferedRows},
             {"errorCodeObserved",record.errorCode!=0},{"errorCode",record.errorCode?EvidenceJson(record.errorCode):EvidenceJson(nullptr)}};
     };
+    EvidenceJson last=value.tailSeparators ? EvidenceJson{{"tick",value.lastTailSeparatorTick},
+        {"offsetBytes",value.lastTailSeparatorOffset}} : EvidenceJson(nullptr);
+    if(value.tailSeparators && value.lastTailWitness.bytes){
+        constexpr char hex[]="0123456789abcdef";
+        std::string digest(value.lastTailWitness.sha256.size()*2,'0');
+        for(std::size_t i=0;i<value.lastTailWitness.sha256.size();++i){
+            const auto byte=value.lastTailWitness.sha256[i];digest[2*i]=hex[byte>>4];digest[2*i+1]=hex[byte&15];
+        }
+        last["precedingBytes"]={{"length",value.lastTailWitness.bytes},{"sha256",std::move(digest)}};
+    }
     return {{"file",file},{"failureObservations",value.failureObservations},
         {"counterSaturated",value.failureObservations==ymcc::logging::BufferedDomainLog::CounterLimit},
         {"pendingRows",value.pendingRows},{"streamOpen",value.streamOpen},{"streamGood",value.streamGood},
+        {"tailSeparatorEvidence",{{"schemaVersion",1},{"accepted",value.tailSeparators},
+            {"last",std::move(last)}}},
         {"first",failure(value.first)},{"last",failure(value.last)}};
 }
 inline EvidenceJson rendererExportCounter(const EvidenceJson& args,const char* key) {
@@ -637,6 +684,20 @@ inline bool stagedJsonLineTime(const char* first,const char* last,StagedJsonTime
     return true;
 }
 
+inline void addStagedDigest(EvidenceJson& row,const char* field,std::string_view bytes) noexcept {
+    std::array<unsigned char,32> digest{};
+    const auto status=BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,
+        reinterpret_cast<PUCHAR>(const_cast<char*>(bytes.data())),static_cast<ULONG>(bytes.size()),
+        digest.data(),static_cast<ULONG>(digest.size()));
+    if(status<0)return;
+    try {
+        constexpr char hex[]="0123456789abcdef";
+        std::string encoded(digest.size()*2,'0');
+        for(size_t i=0;i<digest.size();++i){encoded[2*i]=hex[digest[i]>>4];encoded[2*i+1]=hex[digest[i]&15];}
+        row[field]=std::move(encoded);
+    }catch(...){/* Optional digest must not erase the staged boundary receipt. */}
+}
+
 inline EvidenceJson stagedFileEvidence(const std::filesystem::path& staged,const std::string& entry) noexcept {
     try {
         EvidenceJson row={{"entry",entry},{"evidenceScope","actual-staged-bytes-not-live-source"},{"originalBytesRetained",true}};
@@ -693,7 +754,12 @@ inline EvidenceJson stagedFileEvidence(const std::filesystem::path& staged,const
         row["timeScope"]="first-last-in-inspected-file-order;field-names-retained;legacy-time-zone-not-inferred";
         row["partialOrInvalidTrailingRecord"]=partialTail;row["oversizeTrailingRecordNotParsed"]=oversizeTail;
         row["recordBoundary"]=partialTail?"partial-or-invalid-tail-retained":oversizeTail?"oversize-tail-retained-not-parsed":row["endsWithNewline"].get<bool>()?"line-terminated":"valid-json-without-final-newline";
-        if(partialTail)row["status"]="snapshot-partial-tail-retained";
+        if(partialTail){
+            row["status"]="snapshot-partial-tail-retained";
+            addStagedDigest(row,"stagedTailSha256",text.substr(cursor));
+        }
+        if(entry=="tdp-detail.log"&&!offset&&invalid&&!oversize)
+            addStagedDigest(row,"stagedMalformedFileSha256",text);
         row["interpretation"]="file-snapshot-not-atomic-transaction; partial-tail-is-not-proof-of-source-corruption";
         return row;
     }catch(const std::bad_alloc&){return stagedInspectionFailure(entry,"allocation-exception");}

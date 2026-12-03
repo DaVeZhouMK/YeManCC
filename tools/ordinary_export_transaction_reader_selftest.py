@@ -557,9 +557,27 @@ class OrdinaryExportTransactionTests(unittest.TestCase):
   self.assertEqual(pair['legacyAttemptNameReferences'][0]['filenameAttempt'],1)
   self.assertIs(cross['legacyPublicAttemptPairs']['desktopFileCountProven'],False)
   self.assertTrue(all(x['state']=='terminal-in-another-archive' for x in cross['receipts']))
+  self.assertEqual(pair['operationTerminal'],dict(state='unique-terminal-projection',
+      receiptArchiveSha256=audits[0]['zipSha256'],terminalRows=1,terminalArchives=1,
+      reported=dict(ok=True,attempts=2,cleanupOk=False,reason='ok',exportElapsedMs=14600,archiveElapsedMs=4203),
+      windowsSystemPowerReportMs=10015))
+  self.assertEqual(cross['receipts'][0]['witnesses'][0]['archiveSha256'],audits[2]['zipSha256'])
   alias=dict(audits[0],zipPath=audits[1]['zipPath'])
   same,=a.legacy_public_archive_pairs([audits[0],alias])['pairs']
   self.assertEqual(same['state'],'same-archive-bytes-under-both-names')
+ def test_legacy_pair_does_not_borrow_unrelated_or_conflicting_terminal(self):
+  receipt=self.availability();name='YeManCC-logs-20261118-003719-7012-10256843-1.zip'
+  temp=name+'.attempt-7012-10266843-0-1.zip'
+  other=dict(self.terminal(),exportOperation=self.operation(ordinal='2'))
+  conflicting=dict(self.terminal(),writerProcessCreation100ns='134394066260992256')
+  for rows,state in (([other],'terminal-not-observed'),
+                     ([conflicting],'ambiguous-or-conflicting-terminal')):
+   with self.subTest(state=state):
+    cross,_=self.cross_view([(receipt,[]),(receipt,[]),(None,rows)],basenames=[name,temp,'later.zip'])
+    pair,=cross['legacyPublicAttemptPairs']['pairs']
+    self.assertEqual(pair['operationTerminal']['state'],state)
+    self.assertEqual(pair['operationTerminal']['reported'],{})
+    self.assertIsNone(pair['operationTerminal']['windowsSystemPowerReportMs'])
  def test_legacy_filename_must_match_receipt_identity_and_identical_availability_bytes(self):
   receipt=self.availability();name='YeManCC-logs-20261118-003719-7012-10256843-1.zip'
   temp=name+'.attempt-7012-10266843-0-1.zip'
@@ -986,6 +1004,34 @@ class OrdinaryExportTransactionTests(unittest.TestCase):
                                        'native-terminal-vs-pre-snapshot-phases'])
   foreign=dict(short,exportOperation=self.operation(birth='134394066260992256'),writerProcessCreation100ns='134394066260992256')
   self.assertEqual(comparisons([],[(None,[foreign])])[1]['state'],'no-comparable-terminal')
+
+ def test_checkpoint_wall_join_share_requires_consistent_full_operation_timing(self):
+  available,snapshot=self.checkpoint_wall_fixture()
+  available['windowsSleepScheduling']=dict(schema=1,scope='export-wall-intervals;may-overlap',mode='overlapped-task',
+                  reportAdapterMs=10000,remainingStateMs=203,overlapMs=203,joinMs=9797)
+  current,row=self.carrying_availability()
+  row.update(attempts=1,exportElapsedMs=12000,archiveElapsedMs=1700,
+             phaseElapsedMs=dict(available['exportPhaseTiming']['elapsedMs']))
+  carry=current['priorOrdinaryExportTerminal']['terminal']
+  carry.update(attempts=1,exportElapsedMs=12000,archiveElapsedMs=1700,phaseElapsedMs=row['phaseElapsedMs'])
+  def comparison(rows, carried=None):
+   batches=[(available,[]),(None,rows)]
+   if carried is not None:batches.append((carried,[]))
+   cross,_=self.cross_view(batches,snapshots={0:snapshot})
+   return cross['receipts'][0]['completedWallLowerBoundComparison']
+  key='windowsReportJoinShareOfNativeExport'
+  result=comparison([row],current)[key]
+  self.assertEqual((result['joinMs'],result['nativeExportMs'],result['remainingNativeWallMs']),(9797,12000,2203))
+  self.assertEqual(result['agreeingSources'],['native-terminal','preceding-terminal-carry'])
+  self.assertEqual(comparison([],current)[key]['agreeingSources'],['preceding-terminal-carry'])
+  self.assertNotIn(key,comparison([]))
+  self.assertNotIn(key,comparison([row,row],current))
+  for phases in ({k:v for k,v in row['phaseElapsedMs'].items() if k!='windowsReportAndRemainingState'},
+                 dict(row['phaseElapsedMs'],windowsReportAndRemainingState=9999)):
+   self.assertNotIn(key,comparison([dict(row,phaseElapsedMs=phases)]))
+  disagreement=copy.deepcopy(current)
+  disagreement['priorOrdinaryExportTerminal']['terminal']['exportElapsedMs']=12100
+  self.assertNotIn(key,comparison([row],disagreement))
 
  def test_checkpoint_wall_retry_total_includes_delay_once_and_requires_same_checkpoint_summary(self):
   available,snapshot=self.checkpoint_wall_fixture(attempt=2)

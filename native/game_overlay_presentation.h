@@ -219,7 +219,6 @@ public:
     void requestCheck() {
         requestCheck(snapshot());
     }
-private:
     void requestCheck(const std::shared_ptr<const Binding>& b) {
         if(!b)return;
         auto pending=queued.load(std::memory_order_acquire);
@@ -230,7 +229,6 @@ private:
             auto submitted=b->session;queued.compare_exchange_strong(submitted,0,std::memory_order_acq_rel);
         }
     }
-public:
     void noteOutput(std::uint64_t session,std::uint64_t host,std::uint64_t power,std::uint64_t source,bool neutralAccepted) {
         const auto b=snapshot();if(!b||b->originalUiInput||b->visualProbe||session!=b->session||host!=b->host||power!=b->power||source!=b->source)return;
         acceptedSession.store(neutralAccepted?session:0,std::memory_order_release);

@@ -30,6 +30,9 @@ export type IpcMessage = {
  * proves the request is no longer an unacknowledged native operation. */
 export class IpcRemoteError extends Error {}
 
+/** The local bridge could not post the message. Lost replies use other errors. */
+export class IpcPostError extends Error {}
+
 /** Only a local response timer can produce this; remote error text is not a timeout. */
 export class IpcTimeoutError extends Error {
   readonly code = 'IPC_TIMEOUT';
@@ -103,6 +106,30 @@ export function emitNativeEvent(event: string, data: unknown = {}): void {
   }
 }
 
+const gyroTelemetryConsumers = new Set<object>();
+let gyroTelemetryContext: { generation: string; document: string } | undefined;
+
+export function bindGyroTelemetryDocument(generation: string, document: string | undefined): void {
+  if (!document || document === '0') return;
+  gyroTelemetryContext = { generation, document };
+  publishGyroTelemetryInterest();
+}
+
+function publishGyroTelemetryInterest(): void {
+  if (!gyroTelemetryContext) return;
+  emitNativeEvent('gyro.telemetry.interest', {
+    ...gyroTelemetryContext,
+    interested: gyroTelemetryConsumers.size > 0,
+  });
+}
+
+export function setGyroTelemetryInterest(consumer: object, interested: boolean): void {
+  const wasInterested = gyroTelemetryConsumers.size > 0;
+  if (interested) gyroTelemetryConsumers.add(consumer);
+  else gyroTelemetryConsumers.delete(consumer);
+  if (wasInterested !== (gyroTelemetryConsumers.size > 0)) publishGyroTelemetryInterest();
+}
+
 // ── 启动性能采样已按用户要求停用（不再写 startup_trace.txt）──
 
 export function rejectAllPending(reason = 'WebView2 is recovering'): void {
@@ -115,12 +142,19 @@ export function rejectAllPending(reason = 'WebView2 is recovering'): void {
   }
 }
 
+let lastWebViewRecoveryGeneration = 0;
 if (hasWebView) {
   webview.addEventListener('message', (e: MessageEvent<unknown>) => {
     const msg = e.data as IpcMessage | null;
     if (!msg || typeof msg !== 'object') return;
     if (msg.event === 'webview.recovering') {
-      const detail = msg.data as { reason?: unknown } | null;
+      const detail = msg.data as { reason?: unknown; generation?: unknown } | null;
+      const generation = detail?.generation;
+      // Discard stale recovery before it can cancel newer calls or reach any subscriber.
+      if (typeof generation === 'number' && Number.isSafeInteger(generation) && generation > 0) {
+        if (generation <= lastWebViewRecoveryGeneration) return;
+        lastWebViewRecoveryGeneration = generation;
+      }
       rejectAllPending(
         typeof detail?.reason === 'string' ? detail.reason : 'WebView2 is recovering'
       );
@@ -152,7 +186,7 @@ export function invoke<T = unknown>(
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     if (!hasWebView) {
-      reject(new Error('Not running in WebView2'));
+      reject(new IpcPostError('Not running in WebView2'));
       return;
     }
     if (options.signal?.aborted) { reject(new Error("IPC request retired")); return; }
@@ -181,7 +215,7 @@ export function invoke<T = unknown>(
       options.signal?.removeEventListener("abort", abort);
       if (timeout) clearTimeout(timeout);
       const m = err instanceof Error ? err.message : String(err);
-      reject(err instanceof Error ? err : new Error(m));
+      reject(new IpcPostError(m));
     }
   }).then(
     (res) => {

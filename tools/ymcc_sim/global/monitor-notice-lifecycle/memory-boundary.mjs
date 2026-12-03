@@ -63,12 +63,16 @@ export function createMemoryHost(bundle, policy = {}, outer = null) {
     windows.set(value.id, value); record('native.window.created', value);
     if (value.ready) emit('monitorNotice.ready', { id: value.id, nonce: value.nonce }); return { id: value.id, nonce: value.nonce };
   };
-  const finish = request => {
+  const noticeStatus = () => {
+    const first = [...windows.values()][0];
+    return { id: first?.id ?? 0, ...(first ? { nonce: first.nonce } : {}), available: policy.available !== false, leaseProtocol: 1, ...(first ? { leaseId: first.leaseId } : {}), ready: first?.ready === true, recoveryBlocked: policy.recoveryBlocked === true };
+  };
+  const finish = (request, readSnapshot = powerSnapshot, holdCreateReply = false) => {
     const { id, cmd, args } = request;
-    if (cmd === 'power.lifecycle') { record('native.power.read',{snapshot:powerSnapshot});response(id,structuredClone(powerSnapshot));return; }
+    if (cmd === 'power.lifecycle') { record('native.power.read',{snapshot:readSnapshot});response(id,structuredClone(readSnapshot));return; }
     if (cmd === 'diagnostics.frontendTrace') { response(id, {ok:true}); return; } // Diagnostic terminal only; native persistence checked separately.
     if (cmd === 'monitorNotice.status') {
-      const first = [...windows.values()][0]; response(id, { id: first?.id ?? 0, ...(first ? { nonce: first.nonce } : {}), available: policy.available !== false, leaseProtocol: 1, ...(first ? { leaseId: first.leaseId } : {}), ready: first?.ready === true, recoveryBlocked: policy.recoveryBlocked === true });
+      response(id, noticeStatus());
     } else if (cmd === 'monitorNotice.reserve') {
       if (windows.size) { response(id, null, 'Notice owner reservation rejected'); return; }
       lease.serial++; lease.nonce = args.nonce; lease.retired = false;
@@ -79,7 +83,9 @@ export function createMemoryHost(bundle, policy = {}, outer = null) {
         record('native.lease.rejected-create', { leaseId: args.leaseId ?? null, nonce: args.nonce });
         response(id, null, 'Notice owner lease retired or replaced'); return;
       }
-      response(id, makeWindow(args));
+      const created = makeWindow(args);
+      if (holdCreateReply) held.push({ request, created });
+      else response(id, created);
     } else if (cmd === 'monitorNotice.retire') {
       const obsolete = Number.isSafeInteger(args.leaseId) && args.leaseId > 0 && args.leaseId < lease.serial;
       const matched = args.leaseId === lease.serial && args.nonce === lease.nonce;
@@ -118,7 +124,17 @@ export function createMemoryHost(bundle, policy = {}, outer = null) {
       const request = structuredClone(raw); if (typeof request.id !== 'number') throw Error('UNEXPECTED_NATIVE_EVENT');
       operations.set(request.id, request); record('native.request', { requestId: request.id, cmd: request.cmd, args: request.args });
       const decision = policy.decide?.(request, { windows, clock, trace }) ?? 'success';
-      if (decision === 'hold') { held.push(request); return; }
+      if (decision === 'hold-notice-create-reply') {
+        if (request.cmd !== 'monitorNotice.create') throw Error('FROZEN_REPLY_REQUIRES_NOTICE_CREATE');
+        finish(request, undefined, true); return;
+      }
+      if (decision === 'hold' || decision === 'hold-power-read' || decision === 'hold-notice-status') {
+        if (decision === 'hold-power-read' && request.cmd !== 'power.lifecycle') throw Error('FROZEN_REPLY_REQUIRES_POWER_READ');
+        if (decision === 'hold-notice-status' && request.cmd !== 'monitorNotice.status') throw Error('FROZEN_REPLY_REQUIRES_NOTICE_STATUS');
+        const status = decision === 'hold-notice-status' ? noticeStatus() : undefined;
+        held.push({ request, status, readSnapshot: decision === 'hold-power-read' ? structuredClone(powerSnapshot) : undefined });
+        return;
+      }
       if (decision === 'false') { response(request.id, false); return; }
       if (decision === 'error') { response(request.id, null, 'injected transient ' + request.cmd); return; }
       finish(request);
@@ -128,13 +144,18 @@ export function createMemoryHost(bundle, policy = {}, outer = null) {
   const MemoryDate = class extends Date { constructor(...args) { super(...(args.length ? args : [clock.now])); } static now() { return clock.now; } };
   const documentElement = { dataset: { theme: 'blue-black' } };
   const documentTarget = outer ? Object.assign(new MemoryEventTarget(), { documentElement, visibilityState: 'visible' }) : { documentElement };
+  const timeOrigin = clock.now;
+  const BoundaryAbortController = policy.afterAbort ? class extends AbortController {
+    abort(reason) { const first = !this.signal.aborted; super.abort(reason); if (first) policy.afterAbort(); }
+  } : AbortController;
   const context = vm.createContext({ window: dom, document: documentTarget,
     crypto: { randomUUID }, Date: MemoryDate, setTimeout: clock.set, clearTimeout: clock.clear,
-    CustomEvent, structuredClone, queueMicrotask, console, URLSearchParams, AbortController,
-    ...(outer ? { TextEncoder, TextDecoder, Event: CustomEvent } : {}) });
+    CustomEvent, structuredClone, queueMicrotask, console, URLSearchParams, AbortController: BoundaryAbortController,
+    ...(outer ? { TextEncoder, TextDecoder, Event: CustomEvent, performance: { now: () => clock.now - timeOrigin } } : {}) });
   dom.chrome = { webview }; dom.setTimeout = clock.set; dom.clearTimeout = clock.clear;
   new vm.Script(bundle, { filename: 'actual-monitor-notice.bundle.js' }).runInContext(context, { timeout: 5000 });
   const api = context.NoticeLifecycleActual; api.setLogSink(entry => record('ipc.complete', entry));
+  const offPeer = policy.beforeHost && api.onSharedPowerLifecycle(state => policy.beforeHost(state, publishPowerSnapshot), policy.beforeHostOptions);
   const capture = target => new Map([...target.listeners].map(([event, callbacks]) => [event, new Set(callbacks)]));
   const baseline = outer ? { window: capture(dom), document: capture(documentTarget) } : null;
   const host = outer ? outer.start(api) : api.startMonitorNoticeHost();
@@ -174,9 +195,10 @@ export function createMemoryHost(bundle, policy = {}, outer = null) {
   return { host, api, clock, trace, windows, operations, policy, preferences, feedback, emit, snapshot, health,publishPowerSnapshot,
     ...(outer ? { outerResources } : {}),
     async ready() { host.ready(preferences); await clock.flush(); },
-    stop() { if (stoppedAt === null) stoppedAt = clock.now; record('host.stop'); host.stop(); },
-    async lateReplies() { for (const request of held.splice(0)) { lateCallbacksDelivered++; record('late.native.reply.delivered', { cmd: request.cmd, ...(outer ? { requestId: request.id } : {}) }); finish(request); await clock.flush(); } },
-    externalLoss(reason = 'transient carrier loss') { for (const resource of [...windows.values()]) { windows.delete(resource.id); record('external.window.loss', { id: resource.id, reason }); emit('monitorNotice.closed', { id: resource.id, nonce: resource.nonce }); } },
+    stop() { if (stoppedAt === null) stoppedAt = clock.now; record('host.stop'); host.stop(); offPeer?.(); },
+    async lateReplies() { for (const { request, readSnapshot, status, created } of held.splice(0)) { lateCallbacksDelivered++; record('late.native.reply.delivered', { cmd: request.cmd, ...(outer ? { requestId: request.id } : {}) }); if(status || created) response(request.id, status ?? created); else finish(request, readSnapshot); await clock.flush(); } },
+    setPowerReadSnapshot(value) { powerSnapshot=structuredClone(value);record('native.power.read-state-changed',{snapshot:powerSnapshot}); },
+    externalLoss(reason = 'transient carrier loss', retireLease = false) { for (const resource of [...windows.values()]) { if (retireLease && lease.serial === resource.leaseId && lease.nonce === resource.nonce) lease.retired = true; windows.delete(resource.id); record('external.window.loss', { id: resource.id, reason }); emit('monitorNotice.closed', { id: resource.id, nonce: resource.nonce }); } },
     nextGeneration() { generation++; record('power.generation', { generation }); },
     deliverRetiredCallbacks() { for (const { type, listener } of dom.history.slice()) { lateCallbacksDelivered++; record('late.dom.callback.delivered', { event: type }); listener(new CustomEvent(type, { detail: type === 'ipc:input.shortcutFeedback' ? { schemaVersion: 0 } : {} })); } },
     deliverRetiredTimers() { const retired = clock.timerHistory.slice(); for (const timer of retired) { lateCallbacksDelivered++; record('late.timer.callback.delivered', { timerId: timer.id }); timer.fn(); } },

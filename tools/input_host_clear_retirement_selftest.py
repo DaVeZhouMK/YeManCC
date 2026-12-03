@@ -17,7 +17,11 @@ NATIVE=('inputHostPrimaryThreadRetirementProvenLocked','inputHostPipeOnlyReturnA
         'inputHostReconcileQuarantine','inputHostReconcileQuarantineOnLifecycleThread')
 STOP=('inputHostOwnedCleanupProvenLocked','inputHostDisabledCleanupProvenLocked')
 SOURCES=('native/main.cpp','native/input_host_pipe_transport.h','native/virtual_controller_stop_runtime.h',
-         'native/input_host_process_retirement.h','deps/json/json.hpp',MEMORY,
+         'native/input_host_process_retirement.h','native/log_snapshot_state.h',
+         'native/input_host_shared_power.h','native/input_host_remote_power.h',
+         'native/sleep_power_state.h','native/sleep_power_observation.h','native/sleep_power_revocation.h',
+         'native/sleep_power_remote_transport.h','native/sleep_power_remote_provider.h','native/sleep_power_remote_contract.h',
+         'deps/json/json.hpp',MEMORY,
          'tools/input_pipe_test_allocation_fault.h',SELF,FIX+'/suite.cpp.in',FIX+'/README.md')
 REQUIRED_NEGATIVE={
  'drop-clear-pipe-gate':'failed original Close keeps old tuple',
@@ -76,6 +80,7 @@ def main():
   receipt['sources']=[{'relative':r,'original':str(ROOT/r),'snapshot':str(src/r),'sha256':sha(b)} for r,b in inputs.items()]
   main_text=inputs['native/main.cpp'].decode('utf-8-sig');stop_text=inputs['native/virtual_controller_stop_runtime.h'].decode('utf-8-sig')
   parts={n:extract(main_text,n) for n in NATIVE};parts.update({n:extract(stop_text,n) for n in STOP})
+  parts['inputHostLogQuarantineObservationLocked']=extract(main_text,'inputHostLogQuarantineObservationLocked')
   receipt['functions']={n:{k:v for k,v in b.items() if k!='text'} for n,b in parts.items()}
   save(out/'SOURCE-FREEZE.json',{'sources':receipt['sources'],'functions':parts})
   raw=re.findall(r'^static HANDLE g_inputHostUnadoptedPipe\s*=\s*nullptr\s*;',main_text,re.M);need(len(raw)==1,'actual raw-slot declaration')
@@ -105,6 +110,7 @@ def main():
       '@@PRIMARY_HELPER@@':parts['inputHostPrimaryThreadRetirementProvenLocked']['text'],
       '@@CLEAR@@':clear,'@@OWNED@@':parts[STOP[0]]['text'],'@@DISABLED@@':parts[STOP[1]]['text'],
       '@@PIPE_ONLY_HELPER@@':parts['inputHostPipeOnlyReturnAdmittedLocked']['text'],
+      '@@QUARANTINE_LOG@@':'template<class Build>\n'+parts['inputHostLogQuarantineObservationLocked']['text'],
       '@@BUS_QUARANTINE@@':parts['inputHostReconcileQuarantine']['text'],'@@LIFECYCLE_QUARANTINE@@':lifecycle}
     generated=template
     for mark,value in replacements.items():need(generated.count(mark)==1,'fixture marker '+mark);generated=generated.replace(mark,value)

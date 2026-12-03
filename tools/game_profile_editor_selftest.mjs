@@ -15,13 +15,14 @@ function evaluate(file, imports = {}, globals = {}, expose = []) {
     source=script[1]+'\nexport { '+expose.join(',')+' };';
   }
   vm.runInNewContext(transformSync(source,{loader:'ts',format:'cjs'}).code,
-    {module,exports:module.exports,require:n=>{if(n in imports)return imports[n];throw Error('Unexpected import '+n)},console,structuredClone,performance,TextEncoder,Date,setTimeout,clearTimeout,queueMicrotask,...globals});
+    {module,exports:module.exports,require:n=>{if(n in imports)return imports[n];throw Error('Unexpected import '+n)},console,structuredClone,performance,TextEncoder,AbortController,Date,setTimeout,clearTimeout,queueMicrotask,...globals});
   return module.exports;
 }
 const models = evaluate('src/bridge/performanceControls.ts');
 const frameModel = evaluate('src/bridge/frameRateModel.ts');
 const personas = evaluate('src/bridge/controllerPersona.ts');
 let failFileWrites=false;
+let writeTicket=0,writeState='unknown';
 let gameStatusCurrent=true;
 let side='ac', game=null, generation=1, flipOnTdp=false, failSave=false, acceptedLimit=150, clockMs=Date.now(), deviceTemplate='portable';
 class TestDate extends Date { static now(){return clockMs} }
@@ -34,6 +35,7 @@ const frames={...frameModel,ensureGlobalFrameRates:async()=>clone(settings.rtss.
 const target={getPolicyGame:()=>game,detectPolicyGame:async()=>game,gamePolicyKey:g=>(g.path||g.name).split(/[\\/]/).pop().toLowerCase(),isPolicyTargetCurrent:t=>!!game&&game.pid===t.pid&&game.processCreated===t.processCreated};
 const sectionRevisions=new Map();
 const repository={SETTINGS_FILE:sourcePath.replace(/game-custom\.json$/i,'yeman-settings.json'),
+  validateSettingsRead:async()=>{},
   getSettingsSectionRevision:key=>{const json=JSON.stringify(settings[key]??{}),previous=sectionRevisions.get(key);if(!previous||previous.json!==json||previous.generation!==generation)sectionRevisions.set(key,{json,generation,revision:(previous?.revision||0)+1});return sectionRevisions.get(key).revision},
   getSettingsGeneration:()=>generation,assertSettingsGeneration:g=>{if(g!==generation)throw Error('generation')},
   readSettingsSection:async key=>clone(settings[key]||{}),mergeSettings:(a,b)=>({...a,...b}),
@@ -73,10 +75,18 @@ const autofloat={
 const snapshots=evaluate('src/bridge/settingsSnapshot.ts',{vue:require('vue')});
 const schedule=evaluate('src/bridge/performanceSchedule.ts',{
   './settingsSnapshot':snapshots,
-  './bootModeGlobalPreferences':{captureBootPreferenceWrite(){throw Error('Boot preference writes are outside this profile-input fixture')}},
+  './powerLifecycleState':evaluate('src/bridge/powerLifecycleState.ts',{'./ipc':{invoke:async()=>({phase:'ready',known:true,hardwareWritesAllowed:true,generation:1}),on:()=>()=>{}}}),
+  './bootModeGlobalPreferences':evaluate('src/bridge/bootModeGlobalPreferences.ts',{'./inputConfigHash':evaluate('src/bridge/inputConfigHash.ts'),'./settingsBaseline':evaluate('src/bridge/settingsBaseline.ts',{'../../PowerControl/settings-baseline.json':JSON.parse(fs.readFileSync('PowerControl/settings-baseline.json','utf8'))})}),
   './controllerPersona':personas,
   './performanceControls':models,'./powerSource':{powerSourceMode:source},'./gameCorePolicy':{detectGameCorePolicy:async()=>({detected:true,heterogeneous:true,smtAvailable:true}),applyGameCorePolicy:async(t,m,h)=>{writes.push({kind:'smt',pid:t.pid,h});return {ok:true,applied:true}}},
-  './gamePolicyTarget':target,'./api':{powerLifecycle:{get:async()=>({phase:'ready',hardwareWritesAllowed:true})},fs:{exists:async p=>files.has(p),readTextFile:async p=>files.get(p),writeTextFileAtomic:async(p,v)=>{if(failFileWrites&&p===sourcePath)throw Error("disk full");files.set(p,v)},writeTextFile:async(p,v)=>{files.set(p,v)}}},
+  './gamePolicyTarget':target,'./api':{powerLifecycle:{get:async()=>({phase:'ready',hardwareWritesAllowed:true})},fs:{
+    gameCustomWriteTicket:async()=>{writeState='reserved';return ++writeTicket;},
+    gameCustomWriteStatus:async ticket=>({ticket,state:ticket===writeTicket?writeState:'unknown'}),
+    gameCustomWriteCurrent:async()=>({ticket:writeTicket,state:writeState,remainingMs:0}),
+    exists:async p=>files.has(p),readTextFile:async p=>files.get(p),
+    writeTextFileAtomic:async(p,v)=>{if(failFileWrites&&p===sourcePath){writeState='failed';throw Error('disk full');}files.set(p,v);writeState='committed';},
+    writeTextFile:async(p,v)=>{files.set(p,v)},
+  }},
   './frameRateLimits':frames,'./settingsRepository':repository,'./gamedetect':{detectGame:async()=>game,isGameStatusCurrent:()=>gameStatusCurrent,isCurrentGameTarget:t=>!!game&&game.pid===t.pid&&String(game.processCreated)===String(t.processCreated)&&(!t.path||t.path.toLowerCase()===game.path.toLowerCase())&&(t.identityGeneration===undefined||t.identityGeneration===game.identityGeneration),validateGameTarget:async()=>game},'./yeman':yeman,'./cpuProfiles':{loadCpuProfiles:async()=>({profiles:{}})},
   './autofloat':autofloat,
 },{Date:TestDate});

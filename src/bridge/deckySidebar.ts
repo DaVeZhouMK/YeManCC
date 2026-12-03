@@ -58,7 +58,11 @@ export function deckyConnectionSummary(state: DeckySidebarState | null): {label:
   // earlier connection-recovery status is still present.
   if(state.phase==='failed'&&state.reason==='launch-failed'&&state.launchStage==='shell-token-elevated')return {label:'启动权限不满足',detail:deckySidebarDescription(state),tone:'warning'};
   if(state.recovery?.phase==='recovering')return {label:'正在恢复连接',detail:'恢复完成后自动可用',tone:'pending'};
-  if(state.recovery?.phase==='manual-required')return {label:'需要手动修复',detail:state.recovery.reason==='steam-ui-refresh-requires-user'?'插件后台未连接，请点击修复连接':'自动恢复未完成，请重试',tone:'warning'};
+  if(state.recovery?.phase==='manual-required'){
+    const reason=state.recovery.reason;
+    const detail=reason==='official-backend-unavailable'?'Decky 后台未能恢复':reason==='steam-ui-refresh-requires-user'?'插件后台未连接，请点击修复连接':'自动恢复未完成，请重试';
+    return {label:'需要手动修复',detail,tone:'warning'};
+  }
   if(state.phase==='unavailable'&&state.reason==='mirror-bootstrap-session-changed')return {label:'连接已中断',detail:'Steam 会话校验发生变化，请手动修复并重新验证',tone:'warning'};
   if(state.phase==='frontend-attached')return {label:'正在接续服务',detail:'侧栏已接通，插件服务尚未就绪',tone:'pending'};
   if(state.phase==='loader-started'&&state.mirrorConnected){
@@ -77,18 +81,6 @@ export function deckySidebarSafetyReason(reason?:string):string {
   if(reason==='loader-crash-loop')return 'Decky 加载器连续异常退出，已自动关闭。请检查最近安装的插件，或更新 YMCC 后重试。';
   return '';
 }
-// Always active in YMCC, even when the Steam settings page is not mounted.
-// One existing nonmodal system notification per fault; opening the page retains the full reason.
-export function startDeckySafetyNotifications():()=>void {
-  let shown='';
-  return deckySidebar.subscribe(state=>{
-    if(state.enabled){shown='';return;}
-    const message=deckySidebarSafetyReason(state.reason);
-    if(!message||shown===state.reason)return;shown=state.reason!;
-    void invoke<boolean>('notification.show',{title:'Decky 已关闭',body:message},{timeoutMs:3000}).catch(()=>{});
-  });
-}
-
 export function deckySidebarDescription(state: DeckySidebarState | null): string {
   if (!state) return '与 Steam 联动启动；状态尚未确认';
   if (!state.enabled) return deckySidebarSafetyReason(state.reason)||'开启后自动准备所需环境，与 Steam 联动；无需手动安装 Decky/Python/Node';

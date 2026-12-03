@@ -69,7 +69,7 @@ static BOOL WINAPI cacheFixtureWriteFile(HANDLE file,LPCVOID bytes,DWORD length,
 using namespace ymcc::deckysetup;
 namespace fs=std::filesystem;
 static const std::string inertLoader="inert-verified-loader-v330";
-static Json cases=Json::array(),interruptionMeasurements=Json::array();static unsigned serial=0;static std::string selectedCase;
+static Json cases=Json::array(),interruptionMeasurements=Json::array(),officialCachePreparation=nullptr;static unsigned serial=0;static std::string selectedCase;
 static void need(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
 static std::string text(const fs::path& path){std::ifstream file(path,std::ios::binary);return {std::istreambuf_iterator<char>(file),{}};}
 static void put(const fs::path& path,const std::string& bytes){fs::create_directories(path.parent_path());std::ofstream out(path,std::ios::binary|std::ios::trunc);out<<bytes;need(out.good(),"fixture write failed");}
@@ -137,13 +137,28 @@ int wmain(int argc,wchar_t** argv){try{
     check("corrupt trust metadata is not hidden by cached metadata",[&]{Fixture f(base,"trust");f.seeded();fs::remove(f.home/managedFiles[2]);put(f.receipt,"broken");auto state=f.prepare();need(!state.value("ready",true)&&state["reason"]=="resource-package-invalid","bad receipt was masked");need(!fs::exists(f.home/managedFiles[2]),"untrusted cache recreated plugin");});
     check("absent authority never grants repair even when cached blobs exist",[&]{Fixture f(base,"noauthority");f.seeded();fs::remove(f.receipt);fs::remove(f.home/managedFiles[0]);auto state=f.prepare();need(!state.value("ready",true)&&!fs::exists(f.home/managedFiles[0]),"orphan cache became authority");});
     check("corrupt cached blob never reaches live code",[&]{Fixture f(base,"badblob");f.seeded();auto bad=text(f.cache/L"a"/L"2.bin");bad[0]^=1;put(f.cache/L"a"/L"2.bin",bad);fs::remove(f.home/managedFiles[2]);auto state=f.prepare();need(!state.value("ready",true)&&state.value("resourceRepairReason",std::string{})=="resource-cache-unavailable","bad cached blob accepted");need(!fs::exists(f.home/managedFiles[2]),"bad blob was copied");});
-    check("healthy current files rebuild a corrupted local cache before reporting available",[&]{Fixture f(base,"cache-repair");f.seeded();auto bad=text(f.cache/L"a"/L"2.bin");bad[0]^=1;put(f.cache/L"a"/L"2.bin",bad);
+    check("healthy current files rebuild a corrupted local cache before reporting available",[&]{Fixture f(base,"cache-repair");f.seeded();
+        const auto live=f.home/managedFiles[0],cached=f.cache/L"a"/L"0.bin";
+        unsigned liveReads=0,cachedReads=0;
+        f.hash=[&](const std::wstring& value){const fs::path path(value);liveReads+=path==live;cachedReads+=path==cached;return digest(value);};
+        cacheBlobWriteAttempts=cacheBlobWriteCommits=0;
+        const auto hit=f.prepare();
+        need(hit.value("ready",false)&&hit.value("resourceCacheAvailable",false)&&liveReads==2&&cachedReads==1,"healthy cache did not use one live cache sweep and one cache digest");
+        need(cacheBlobWriteAttempts==0&&cacheBlobWriteCommits==0,"healthy cache rewrote a blob");
+        f.hash=digest;
+        auto bad=text(f.cache/L"a"/L"2.bin");bad[0]^=1;put(f.cache/L"a"/L"2.bin",bad);
         ymcc::deckyresources::Handle verifiedBlob;verifiedBlob.value=CreateFileW((f.cache/L"a"/L"0.bin").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
         need(verifiedBlob.value!=INVALID_HANDLE_VALUE,"verified cache read lease missing");
         cacheBlobWriteAttempts=cacheBlobWriteCommits=0;
         auto state=f.prepare();
         need(state.value("ready",false)&&state.value("resourceCacheAvailable",false)&&text(f.cache/L"a"/L"2.bin")==text(f.home/managedFiles[2]),"damaged cache was declared available");
-        need(cacheBlobWriteAttempts==1&&cacheBlobWriteCommits==1,"cache repair recopied already verified blobs");fs::remove(f.home/managedFiles[2]);state=f.prepare();need(state.value("ready",false)&&state.value("resourcesRepaired",0u)==1,"refilled cache cannot heal subsequent loss");});
+        need(cacheBlobWriteAttempts==1&&cacheBlobWriteCommits==1,"cache repair recopied already verified blobs");fs::remove(f.home/managedFiles[2]);state=f.prepare();need(state.value("ready",false)&&state.value("resourcesRepaired",0u)==1,"refilled cache cannot heal subsequent loss");
+        const auto livePlugin=f.home/managedFiles[2],cachedPlugin=f.cache/L"a"/L"2.bin",cacheManifest=f.cache/L"a"/L"manifest.json";
+        const auto savedManifest=text(cacheManifest);put(cachedPlugin,bad);bool edited=false;
+        f.hash=[&](const std::wstring& value){if(!edited&&fs::path(value)==cachedPlugin){put(livePlugin,bad);edited=true;}return digest(value);};
+        cacheBlobWriteAttempts=cacheBlobWriteCommits=0;state=f.prepare();
+        need(edited&&!state.value("resourceCacheAvailable",true)&&state.value("resourceRepairReason",std::string{})=="resource-cache-live-verification-failed","cache miss reused a stale live observation for writes");
+        need(text(livePlugin)==bad&&text(cachedPlugin)==bad&&text(cacheManifest)==savedManifest&&cacheBlobWriteAttempts==0,"late external edit or its cache was mutated");});
     check("another generation's cache cannot repair the current package",[&]{Fixture f(base,"generation");f.seeded();auto metadata=Json::parse(text(f.cache/L"a"/L"manifest.json"));metadata["manifest"]["loaderVersion"]="v99.0.0";put(f.cache/L"a"/L"manifest.json",metadata.dump());fs::remove(f.home/managedFiles[2]);auto state=f.prepare();need(!state.value("ready",true)&&!fs::exists(f.home/managedFiles[2]),"cache crossed package generation");});
     check("busy backend is preserved and prevents live replacement",[&]{Fixture f(base,"port");f.seeded();fs::remove(f.home/managedFiles[2]);ymcc::deckyresources::PortLease sentinel(0);need(sentinel.acquired(),"sentinel failed");ymcc::deckyresources::Options options;options.backendPort=boundPort(sentinel);auto state=f.prepare({},options);need(!state.value("ready",true)&&state.value("resourceRepairReason",std::string{})=="resource-cache-backend-in-use","busy backend allowed replacement");need(!fs::exists(f.home/managedFiles[2])&&sentinel.acquired(),"foreign backend or live files changed");});
     check("Loader ownership gate prevents resource repair",[&]{Fixture f(base,"owner");f.seeded();fs::remove(f.home/managedFiles[2]);ymcc::deckyresources::Options options;options.mayWrite=[]{return false;};auto state=f.prepare({},options);need(!state.value("ready",true)&&!fs::exists(f.home/managedFiles[2]),"owned Loader gate bypassed");});
@@ -159,7 +174,18 @@ int wmain(int argc,wchar_t** argv){try{
     check("reparse cache slot cannot redirect recovery writes",[&]{Fixture f(base,"reparse",true);need(fs::exists(f.cache/L"a"),"runner did not provide junction");auto state=f.prepare();need(state.value("ready",false)&&!state.value("resourceCacheAvailable",true),"cache followed junction");need(text(base/L"outside"/L"KEEP.txt")=="OUTSIDE"&&!fs::exists(base/L"outside"/L"manifest.json"),"cache escaped managed home");});
     check("first old-updater install seeds cache through program package identity",[&]{Fixture f(base,"first");const auto program=f.root/L"Program"/L"decky-package.json";put(program,f.manifest.dump());fs::remove(f.receipt);ymcc::deckyresources::Options options;options.backendPort=0;auto state=ymcc::deckysetup::prepare(f.steam,f.home,f.hash,false,{},program,options);need(state.value("ready",false)&&state.value("resourceCacheAvailable",false)&&state["managedPackageSource"]=="package","first-upgrade cache missing");fs::remove(f.home/managedFiles[2]);state=ymcc::deckysetup::prepare(f.steam,f.home,f.hash,false,{},program,options);need(state.value("ready",false)&&state.value("resourcesRepaired",0u)==1,"first-upgrade cache did not repair");});
     check("cache read and replacement handles are returned after failed repair",[&]{Fixture f(base,"handles");f.seeded();fs::remove(f.home/managedFiles[2]);DWORD before=0,after=0;need(GetProcessHandleCount(GetCurrentProcess(),&before),"handle baseline missing");ymcc::deckyresources::Options options;options.mayWrite=[]{return false;};for(unsigned i=0;i<3;++i)f.prepare({},options);need(GetProcessHandleCount(GetCurrentProcess(),&after)&&after==before,"failed repair leaked own handles");});
-    check("unmodified public Windows Loader bytes cache and restore within original preparation budget",[&]{Fixture f(base,"official");f.hash=realDigest;fs::copy_file(argv[3],f.home/managedFiles[0],fs::copy_options::overwrite_existing);need(realDigest((f.home/managedFiles[0]).wstring())==loaderSha,"official source identity mismatch");f.refreshManifest();const auto started=GetTickCount64();auto state=f.prepare([&]{return GetTickCount64()-started<2500;});need(state.value("ready",false)&&state.value("resourceCacheAvailable",false),"official bytes exceeded bounded preparation or did not cache");fs::remove(f.home/managedFiles[0]);state=f.prepare();need(state.value("ready",false)&&state.value("resourcesRepaired",0u)==1&&realDigest((f.home/managedFiles[0]).wstring())==loaderSha,"real public bytes did not restore");});
+    check("unmodified public Windows Loader bytes cache and restore within original preparation budget",[&]{
+        Fixture f(base,"official");f.hash=realDigest;fs::copy_file(argv[3],f.home/managedFiles[0],fs::copy_options::overwrite_existing);need(realDigest((f.home/managedFiles[0]).wstring())==loaderSha,"official source identity mismatch");f.refreshManifest();
+        constexpr ULONGLONG budgetMs=2500;
+        bool deadlineRefused=false;
+        const auto started=GetTickCount64();
+        auto state=f.prepare([&]{const bool current=GetTickCount64()-started<budgetMs;deadlineRefused|=!current;return current;});
+        const auto elapsed=GetTickCount64()-started;
+        const bool ready=state.value("ready",false),cacheAvailable=state.value("resourceCacheAvailable",false);
+        officialCachePreparation={{"budgetMs",budgetMs},{"elapsedMs",elapsed},{"deadlineRefused",deadlineRefused},{"ready",ready},{"cacheAvailable",cacheAvailable}};
+        need(ready&&cacheAvailable,"official bytes exceeded bounded preparation or did not cache");
+        fs::remove(f.home/managedFiles[0]);state=f.prepare();need(state.value("ready",false)&&state.value("resourcesRepaired",0u)==1&&realDigest((f.home/managedFiles[0]).wstring())==loaderSha,"real public bytes did not restore");
+    });
     check("repeated hard interruption retains only bounded owned staging and can resume preparation",[&]{
         Fixture f(base,"hard-interrupt");
         for(unsigned round=0;round<4;++round){
@@ -258,7 +284,16 @@ int wmain(int argc,wchar_t** argv){try{
     check("storm incomplete slot rehashes actual bytes before repair and publication",[&]{Fixture f(base,"storm-half");f.seeded();auto m=Json::parse(text(f.cache/L"a"/L"manifest.json"));m["complete"]=false;put(f.cache/L"a"/L"manifest.json",m.dump());fs::remove(f.home/managedFiles[2]);need(f.prepare().value("ready",false)&&f.prepare().value("resourceCacheAvailable",false),"valid incomplete cache cannot recover");});
     check("storm completed metadata never substitutes for absent blobs or Steam consent",[&]{Fixture f(base,"storm-authority");f.seeded();fs::remove(f.cache/L"a"/L"2.bin");fs::remove(f.home/managedFiles[2]);auto state=f.prepare();need(!state.value("ready",true)&&!fs::exists(f.home/managedFiles[2]),"complete flag invented payload");put(f.home/managedFiles[2],"fixture-plugins/ymcc-sidebar/dist/index.js");f.refreshManifest();need(f.prepare().value("ready",false),"explicit package restoration did not heal");fs::remove(f.steam/L".cef-enable-remote-debugging");state=inspect(f.steam,f.home,f.hash);need(!state.value("ready",true)&&!fs::exists(f.steam/L".cef-enable-remote-debugging"),"cache invented Steam authorization");});
     check("storm old package cache cannot satisfy current contract",[&]{Fixture f(base,"storm-old-package");f.seeded();put(f.home/managedFiles[2],"new-current-package");f.refreshManifest();fs::remove(f.home/managedFiles[2]);need(!f.prepare().value("ready",true)&&!fs::exists(f.home/managedFiles[2]),"old cache hash substituted for current package");});
-    check("storm legal unknown fields remain compatible and preserve current ownership",[&]{Fixture f(base,"storm-unknown");f.manifest["unknownExtension"]={{"futureNote","preserve"}};put(f.receipt,f.manifest.dump());f.seeded();auto m=Json::parse(text(f.cache/L"a"/L"manifest.json"));m["unknownExtension"]="preserve";const auto bytes=m.dump();put(f.cache/L"a"/L"manifest.json",bytes);fs::remove(f.home/managedFiles[2]);need(f.prepare().value("ready",false)&&text(f.cache/L"a"/L"manifest.json")==bytes,"legal unknown fields lost or denied repair");});
+    check("storm legal unknown fields remain compatible and preserve current ownership",[&]{
+        Fixture f(base,"storm-unknown");f.manifest["unknownExtension"]={{"futureNote","preserve"}};
+        auto receiptBytes=f.manifest.dump();receiptBytes.resize(131072,' ');put(f.receipt,receiptBytes);
+        f.seeded();const auto slot=f.cache/L"a"/L"manifest.json",owner=f.cache/L"staging-owner.json";
+        auto m=Json::parse(text(slot));m["unknownExtension"]="preserve";auto bytes=m.dump();bytes.resize(131072,' ');put(slot,bytes);
+        auto ownerBytes=text(owner);ownerBytes.resize(1024,' ');put(owner,ownerBytes);
+        fs::remove(f.home/managedFiles[2]);const auto repaired=f.prepare();
+        need(repaired.value("ready",false)&&repaired.value("resourcesRepaired",0u)==1&&text(slot)==bytes&&
+            text(f.receipt)==receiptBytes&&text(owner)==ownerBytes,"valid documents at the byte cap lost authority, were rewritten, or denied repair");
+    });
 
     for(const std::string kind:{"staging-owner","slot-metadata","managed-receipt"})check(("storm occupied read "+kind+" preserves bytes and explicit retry heals").c_str(),[&]{
         Fixture f(base,"storm-occupied");f.seeded();const auto path=kind=="staging-owner"?f.cache/L"staging-owner.json":kind=="slot-metadata"?f.cache/L"a"/L"manifest.json":f.receipt;const auto original=text(path);
@@ -269,5 +304,5 @@ int wmain(int argc,wchar_t** argv){try{
         }
         need(text(path)==original,"occupied journal changed");const auto retry=f.prepare();need(retry.value("ready",false)&&retry.value("resourceCacheAvailable",false),"read lock release did not recover on explicit retry");
     });
-    const auto passed=std::count_if(cases.begin(),cases.end(),[](const auto& c){return c.at("pass")==true;});const Json result={{"pass",passed==static_cast<int>(cases.size())},{"count",cases.size()},{"passed",passed},{"cases",cases},{"interruptionMeasurements",interruptionMeasurements},{"win32WriteBoundary","real WriteFile plus owned metadata publication pause"},{"realSteamActions",0},{"productProcessesLaunched",0},{"physicalSleep",false},{"officialLoaderExecuted",false},{"loaderFixtureAliasOnly",true}};put(argv[2],result.dump(2));std::cout<<result.dump()<<std::endl;return result.at("pass")==true?0:2;
+    const auto passed=std::count_if(cases.begin(),cases.end(),[](const auto& c){return c.at("pass")==true;});const Json result={{"pass",passed==static_cast<int>(cases.size())},{"count",cases.size()},{"passed",passed},{"cases",cases},{"interruptionMeasurements",interruptionMeasurements},{"officialCachePreparation",officialCachePreparation},{"win32WriteBoundary","real WriteFile plus owned metadata publication pause"},{"realSteamActions",0},{"productProcessesLaunched",0},{"physicalSleep",false},{"officialLoaderExecuted",false},{"loaderFixtureAliasOnly",true}};put(argv[2],result.dump(2));std::cout<<result.dump()<<std::endl;return result.at("pass")==true?0:2;
  }catch(const std::exception& error){std::cerr<<error.what()<<std::endl;return 3;}}

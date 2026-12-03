@@ -16,6 +16,8 @@ const { parse, compileScript, compileStyle } = require('vue/compiler-sfc');
 const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 const { chromium } = createRequire(path.join(runtime, '_external-priority-test.cjs'))('playwright');
 const styles = [];
+const shortcutPowerOnly = process.argv.includes('--shortcut-power-only');
+const priorityPowerOnly = process.argv.includes('--priority-power-only');
 const mocks = {
   '@/bridge/api': `
     const clone = v => structuredClone(v);
@@ -64,16 +66,24 @@ const mocks = {
         return { ok: true, content: committedContent };
       },
     };`,
-  '@/bridge/ipc': `
+  '@/bridge/ipc': `export function setGyroTelemetryInterest(){};
     export function isNativeRuntime() { return false; }
+    export class IpcTimeoutError extends Error {}
     export function on(name, cb) {
       const callbacks = window.__fixture.events[name] ??= new Set();
       callbacks.add(cb); return () => callbacks.delete(cb);
     }
     export async function invoke(method) {
       window.__fixture.requests.push(method);
-      if (method === 'oem.keys.status') return { schemaVersion: 1, deviceClass: 'unsupported', supported: false, keys: [] };
-      if (method === 'input.shortcutRuntime.get') return window.__fixture.shortcut ?? { active: false };
+      if (method === 'oem.keys.status') return structuredClone(window.__fixture.oemCatalog ?? { schemaVersion: 1, deviceClass: 'unsupported', supported: false, keys: [] });
+      if (method === 'power.lifecycle') return structuredClone(window.__fixture.power);
+      if (method === 'input.shortcutRuntime.get') {
+        const f = window.__fixture;
+        const reply = { active: false, persona: 'disabled', virtualEnabled: false, gyroEnabled: false, ...f.shortcut };
+        if (f.holdShortcut) { f.holdShortcut = false; await new Promise(resolve => { f.releaseShortcut = resolve; }); f.heldShortcutReturned = true; }
+        if (f.failShortcut) { f.failShortcut = false; throw new Error('Lost shortcut read'); }
+        return reply;
+      }
       if (method === 'input.shortcutRuntime.clear') { window.__fixture.shortcut = null; return { ok: true }; }
       throw new Error('Unexpected Native request: ' + method);
     }`,
@@ -129,31 +139,40 @@ const entry = `
   import { createApp } from 'vue';
   import Page from './src/views/ButtonMappingView.vue';
   import { normalizeSettings, evaluateInputCas, evaluateInputCasWrite, compareAndSwapInputSettings,
-    setSettingsDirectory, loadSettings, onInputSettingsChanged, clearSettingsCache } from './src/bridge/settingsRepository';
+    setSettingsDirectory, loadSettings, onInputSettingsChanged, clearSettingsCache, acceptNativeInputSettingsCommit } from './src/bridge/settingsRepository';
+  import { computeInputConfigHash } from './src/bridge/inputConfigHash';
   import { externalControllerPriorityPresentation, virtualOutputPresentation } from './src/bridge/virtualOutputStatus';
   import { notifyOverride } from '@/bridge/gameInputOverride';
+  ${shortcutPowerOnly ? `import { onInputShortcutRuntime } from './src/bridge/inputShortcutRuntimeState';
+  import { requestSharedPowerLifecycleReconcile } from './src/bridge/powerLifecycleState';
+  window.__observeShortcut = () => onInputShortcutRuntime(value => { window.__fixture.observedShortcut = value; });
+  window.__confirmPower = () => requestSharedPowerLifecycleReconcile('shortcut-foreground');` : ''}
   const settings = normalizeSettings({ input: {
     revision: 7,
     outputTarget: { persona: 'steamdeck', buttonMappingEnabled: true, futureTarget: { keep: true } },
-    ownership: { mode: 'ymcc-semantic', frontendSummonVirtualControl: true, futureOwnership: { keep: 'yes' } },
+    ownership: { mode: 'ymcc-semantic', frontendSummonVirtualControl: true, futureOwnership: { keep: 'yes' }${priorityPowerOnly ? ', externalControllerPriority: true' : ''} },
     gameOverride: { identity: 'fixture-game', outputTarget: { persona: 'dualsense-edge' }, futureGame: 42 },
   } });
-  window.__fixture = { settings, writes: [], requests: [], events: {}, conflicts: 0 };
+  window.__fixture = { settings, writes: [], requests: [], events: {}, conflicts: 0,
+    power: { phase: 'ready', known: true, hardwareWritesAllowed: true, notificationPending: false,
+      generation: 3, suspendSerial: 2, observedNotificationSequence: 10, publicationRevision: 10 } };
   setSettingsDirectory('C:/fixture-no-device');
   window.__emit = (name, payload) => { if (name === 'input.shortcutRuntime') window.__fixture.shortcut = payload; for (const cb of window.__fixture.events[name] ?? []) cb(payload); };
   window.__audit = { normalizeSettings, evaluateInputCas, evaluateInputCasWrite, compareAndSwapInputSettings,
-    externalControllerPriorityPresentation, virtualOutputPresentation, notifyOverride, loadSettings };
+    externalControllerPriorityPresentation, virtualOutputPresentation, notifyOverride, loadSettings,
+    acceptInputReceipt(input) { return acceptNativeInputSettingsCommit(input,input.revision,computeInputConfigHash(input)); } };
   let app = createApp(Page); app.mount('#app');
   window.__unmount = () => app.unmount();
   window.__reload = () => { app.unmount(); clearSettingsCache(); app = createApp(Page); app.mount('#app'); };
 `;
 const built = await build({
   stdin: { contents: entry + initialFocusSource, loader: 'ts', resolveDir: root },
-  bundle: true, write: false, platform: 'browser', format: 'iife', loader: { '.png': 'dataurl' },
+  bundle: true, write: false, platform: 'browser', format: 'iife', loader: { '.png': 'dataurl', '.svg': 'dataurl' },
   alias: { '@': path.join(root, 'src') }, define: { 'process.env.NODE_ENV': '"production"' },
   plugins: [{ name: 'external-priority-memory-fixture', setup(builder) {
     builder.onResolve({ filter: /.*/ }, args => {
       if (args.path in mocks) return { path: args.path, namespace: 'fixture' };
+      if (args.path === './ipc' && /(?:inputShortcutRuntimeState|powerLifecycleState)\.ts$/.test(args.importer)) return { path: '@/bridge/ipc', namespace: 'fixture' };
       const provider = {'./performanceSchedule':'@/bridge/performanceSchedule','./gamePolicyTarget':'@/bridge/gamePolicyTarget','./gamedetect':'@/bridge/gamedetect','./gameInputOverride':'@/bridge/gameInputOverride'}[args.path];
       if(provider) return {path:provider,namespace:'fixture'};
       if (args.path === './api' && args.importer.endsWith('settingsRepository.ts')) return { path: '@/bridge/api', namespace: 'fixture' };
@@ -182,19 +201,115 @@ const server = createServer((request, response) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const cases = [], errors = [];
 const frontendIsolationOnly = process.argv.includes('--frontend-isolation-only');
+const prioritySettingsOnly = process.argv.includes('--priority-settings-only');
 let browser;
 try {
   browser = await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const page=await browser.newPage({viewport:{width:1280,height:720}});
   page.on('pageerror',error=>errors.push(error.message));
   const toggle=page.getByRole('switch',{name:'外置优先',exact:true});
-  const idle=()=>page.waitForFunction(()=>{const t=document.querySelector('.controller-unified-header [role=switch]');return t&&!t.disabled;});
+  const idle=()=>page.waitForFunction(()=>{const t=document.querySelector('[role=switch][aria-describedby=external-priority-status]');return t&&!t.disabled;});
   const ready=async()=>{await page.goto('http://127.0.0.1:'+server.address().port);await idle();};
   const saved=()=>page.evaluate(()=>structuredClone(window.__fixture.settings.input));
-  const checked=async value=>{try{await page.waitForFunction(value=>document.querySelector('.controller-unified-header [role=switch]')?.getAttribute('aria-checked')===String(value),value,{timeout:3000});}catch(error){console.error('CURRENT_UI_STATE '+JSON.stringify(await page.evaluate(()=>({input:window.__fixture.settings.input,writes:window.__fixture.writes,title:document.querySelector('.controller-unified-header [role=switch]')?.title,checked:document.querySelector('.controller-unified-header [role=switch]')?.getAttribute('aria-checked')}))));assert.equal(await toggle.getAttribute('aria-checked'),String(value));throw error;}assert.equal(await toggle.getAttribute('aria-checked'),String(value));};
-  const emit=async value=>{await page.evaluate(value=>window.__emit('gamepad.state',value),value);await page.waitForTimeout(20);};
-  const status=page.locator('.controller-channel').first().locator('strong');
+  const checked=async value=>{try{await page.waitForFunction(value=>document.querySelector('[role=switch][aria-describedby=external-priority-status]')?.getAttribute('aria-checked')===String(value),value,{timeout:3000});}catch(error){console.error('CURRENT_UI_STATE '+JSON.stringify(await page.evaluate(()=>({input:window.__fixture.settings.input,writes:window.__fixture.writes,title:document.querySelector('[role=switch][aria-describedby=external-priority-status]')?.title,checked:document.querySelector('[role=switch][aria-describedby=external-priority-status]')?.getAttribute('aria-checked')}))));assert.equal(await toggle.getAttribute('aria-checked'),String(value));throw error;}assert.equal(await toggle.getAttribute('aria-checked'),String(value));};
+  const emit=async value=>{await page.evaluate(value=>{
+    const p=window.__fixture.power;
+    window.__emit('gamepad.state',{
+      inputReceiptPowerScope:[p.generation,p.suspendSerial,p.observedNotificationSequence],
+      ...value,
+      ...(value.virtualOutput?{virtualOutput:{startProtection:{requestId:0,locked:false,phase:'idle'},...value.virtualOutput}}:{})
+    });
+  },value);await page.waitForTimeout(20);};
+  const status=page.locator('.controller-output-status strong');
   await ready();const baseline=await saved();
+  if (priorityPowerOnly) {
+    const priority={enabled:true,state:'active',externalPresent:true,builtinHidden:true,virtualSuspended:true};
+    const paused={state:'external-priority',requestedPersona:'steamdeck'};
+    const notice=(scope,externalPriority=priority,virtualOutput=paused)=>emit({inputReceiptPowerScope:scope,externalPriority,virtualOutput});
+    const publish=patch=>page.evaluate(patch=>{
+      const f=window.__fixture;Object.assign(f.power,patch);
+      window.__emit('power.lifecycleChanged',structuredClone(f.power));
+    },patch);
+    await page.waitForFunction(()=>window.__fixture.requests.includes('input.shortcutRuntime.get'));
+    await notice(undefined);assert.match(await toggle.getAttribute('title'),/^已开启，状态待确认/,'an unscoped observation cannot confirm passthrough');
+    assert.equal(await status.textContent(),'待确认','unscoped virtual output cannot confirm pause');
+    await notice([3,2,10]);assert.match(await toggle.getAttribute('title'),/^外接手柄直通/);
+    assert.equal(await status.textContent(),'外接优先暂停');
+    await publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:3,observedNotificationSequence:11,publicationRevision:11});
+    assert.match(await toggle.getAttribute('title'),/^已开启，状态待确认/,'suspend must withdraw the old passthrough status');
+    assert.equal(await status.textContent(),'待确认','suspend must withdraw the old virtual output');
+    await notice([3,2,10]);assert.match(await toggle.getAttribute('title'),/^已开启，状态待确认/,'old receipt delivered after suspend is rejected');
+    await notice([3,3,12]);assert.match(await toggle.getAttribute('title'),/^已开启，状态待确认/,'a future receipt cannot authorize its own scope');
+    await publish({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:12,publicationRevision:12});
+    assert.match(await toggle.getAttribute('title'),/^外接手柄直通/,'matching Ready applies the retained receipt without another device event');
+    assert.equal(await status.textContent(),'外接优先暂停','matching Ready applies virtual output from the same receipt');
+    await publish({publicationRevision:13});
+    assert.match(await toggle.getAttribute('title'),/^外接手柄直通/,'metadata-only publication preserves the current report');
+    await notice([3,2,10],{...priority,state:'degraded'}, {state:'recovering',requestedPersona:'steamdeck',startProtection:{requestId:7,phase:'pending',locked:true,elapsedMs:0,remainingMs:30000}});
+    assert.match(await toggle.getAttribute('title'),/^外接手柄直通/,'late old receipt cannot replace the current report');
+    assert.equal(await status.textContent(),'外接优先暂停','late prior-round lock cannot replace the current virtual output');
+    assert.equal(await page.getByRole('button',{name:'PS5',exact:true}).isDisabled(),false);
+    await publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:4,observedNotificationSequence:13,publicationRevision:14});
+    await notice([3,3,12]);
+    await page.evaluate(() => { window.__fixture.oemCatalog = { schemaVersion: 1, supported: true,
+      familyId: 'onexplayer', deviceClass: 'HandheldCompanion.Devices.OneXPlayerApex',
+      keys: [{keyId:'turbo',label:'Turbo',backIndex:null,captureImplemented:true,triggerCapability:'full'}] }; });
+    await publish({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:14,publicationRevision:15});
+    const dedicated = page.locator('[data-feature="dedicated"] strong');
+    await page.waitForFunction(() => document.querySelector('[data-feature="dedicated"] strong')?.textContent === '待按键确认', null, {timeout:3000});
+    await emit({inputReceiptPowerScope:[3,3,12],oemPressedKeys:['turbo']});
+    assert.equal(await dedicated.textContent(),'待按键确认','prior-round sampled OEM press cannot confirm a key in the new round');
+    await emit({inputReceiptPowerScope:undefined,oemPressedKeys:['turbo']});
+    assert.equal(await dedicated.textContent(),'待按键确认','unscoped sampled OEM press cannot confirm a key');
+    await emit({inputReceiptPowerScope:[3,4,14],oemPressedKeys:['turbo']});
+    assert.equal(await dedicated.textContent(),'已收到 1/1','current sampled OEM press still confirms the key');
+    assert.match(await toggle.getAttribute('title'),/^已开启，状态待确认/,'new Ready cannot reuse the previous receipt');
+    await notice([3,4,14]);assert.match(await toggle.getAttribute('title'),/^外接手柄直通/);
+    const switchTarget=page.getByRole('button',{name:'PS5',exact:true});
+    await notice([3,4,14],priority,{...paused,startProtection:{requestId:8,phase:'pending',locked:true,elapsedMs:0,remainingMs:30000}});
+    assert.equal(await switchTarget.isDisabled(),true,'current protection still locks the target selector');
+    await notice([3,4,14],priority,{...paused,startProtection:{requestId:8,phase:'success',locked:false}});
+    assert.equal(await switchTarget.isDisabled(),false,'current terminal receipt releases the target selector');
+    assert.equal(await page.evaluate(()=>window.__fixture.writes.length),0);
+    assert.deepEqual(errors,[]);
+    console.log(JSON.stringify({status:'PASS',cases:['unscoped-receipt-cannot-confirm-priority-or-output','suspend-retires-priority-and-output','late-receipt-cannot-replace-status-or-lock-switch','early-receipt-replayed-after-matching-ready','metadata-preserves-current-priority','next-ready-requires-its-own-receipt','current-protection-locks-and-releases-switch'],hardwareCalls:0}));
+  } else if (shortcutPowerOnly) {
+    const reads=()=>page.evaluate(()=>window.__fixture.requests.filter(method=>method==='input.shortcutRuntime.get').length);
+    const activePersona=()=>page.locator('.persona-btn.active').textContent();
+    const power=patch=>page.evaluate(patch=>{
+      const f=window.__fixture;Object.assign(f.power,patch);
+      window.__emit('power.lifecycleChanged',structuredClone(f.power));
+    },patch);
+    await page.waitForFunction(()=>window.__fixture.requests.includes('input.shortcutRuntime.get'));
+    await page.evaluate(()=>{window.__offShortcut=window.__observeShortcut();});
+    const initial=await reads();
+    await page.evaluate(()=>{
+      const f=window.__fixture;f.holdShortcut=true;
+      window.__emit('input.shortcutRuntime',{active:true,persona:'elite',virtualEnabled:true,gyroEnabled:false});
+    });
+    await page.waitForFunction(()=>typeof window.__fixture.releaseShortcut==='function');
+    assert.equal(await reads(),initial+1,'page and second observer must share one runtime read');
+    await power({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:3,observedNotificationSequence:11,publicationRevision:11});
+    assert.equal(await reads(),initial+1);
+    await page.evaluate(()=>{const f=window.__fixture;f.failShortcut=true;f.shortcut={active:true,persona:'dualsense-edge',virtualEnabled:true,gyroEnabled:false};});
+    await power({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:12,publicationRevision:12});
+    await page.waitForFunction(()=>window.__fixture.failShortcut===false);
+    assert.equal(await activePersona(),'SteamDeck');
+    assert.equal(await reads(),initial+2);
+    await page.evaluate(()=>window.__confirmPower());
+    await page.waitForFunction(()=>document.querySelector('.persona-btn.active')?.textContent==='PS5');
+    assert.equal(await reads(),initial+3,'same-scope confirmation repairs the failed read once');
+    await page.evaluate(()=>window.__fixture.releaseShortcut());
+    await page.waitForFunction(()=>window.__fixture.heldShortcutReturned===true);
+    assert.equal(await activePersona(),'PS5','old reply cannot replace the recovered runtime');
+    assert.equal(await page.evaluate(()=>window.__fixture.observedShortcut?.persona),'dualsense-edge');
+    assert.equal(await page.evaluate(()=>window.__fixture.writes.length),0);
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.requests.filter(method=>method==='input.shortcutRuntime.clear')),[]);
+    await page.evaluate(()=>{window.__unmount();window.__offShortcut();});
+    assert.equal(await page.evaluate(()=>window.__fixture.events['input.shortcutRuntime'].size),0);
+    assert.deepEqual(errors,[]);
+    console.log(JSON.stringify({status:'PASS',cases:['single-read-for-page-and-shared-observer','same-scope-ready-repairs-failed-read','old-reply-cannot-replace-current-runtime','last-observer-releases-listener'],initialReads:initial,totalReads:await reads(),hardwareCalls:0}));
+  } else {
   if (!frontendIsolationOnly) {
   await checked(false);assert.equal(await page.evaluate(()=>window.__fixture.writes.length),0);
   assert.match(await toggle.getAttribute('title'),/状态待确认/);
@@ -217,7 +332,7 @@ try {
   await emit({});assert.match(await toggle.getAttribute('title'),/状态待确认/);
   cases.push('degraded, disconnect recovery and absent policy observations never claim confirmed passthrough');
   await ready();await page.evaluate(()=>window.__fixture.delayWrite=true);await toggle.click();await page.waitForFunction(()=>typeof window.__fixture.releaseWrite==='function');assert.equal(await toggle.isDisabled(),true);await checked(false);assert.match(await toggle.getAttribute('title'),/正在保存/);
-  await page.evaluate(()=>document.querySelector('.controller-unified-header [role=switch]').click());assert.equal(await page.evaluate(()=>window.__fixture.writes.length),1);
+  await page.evaluate(()=>document.querySelector('[role=switch][aria-describedby=external-priority-status]').click());assert.equal(await page.evaluate(()=>window.__fixture.writes.length),1);
   await page.evaluate(()=>{window.__fixture.delayWrite=false;window.__fixture.releaseWrite();});await idle();await checked(true);
   cases.push('pending persistence retains old checked value, blocks duplicate writes and shows saving through actual Toggle title');
   await ready();await page.evaluate(()=>window.__fixture.failWrite=true);await toggle.click();await idle();await checked(false);assert.match(await toggle.getAttribute('title'),/保存失败/);assert.equal((await saved()).revision,baseline.revision);
@@ -234,12 +349,18 @@ try {
   cases.push('repeated commit conflicts stop after one retry and leave the switch usable');
   await ready();await page.evaluate(()=>{const input=window.__fixture.settings.input;input.revision++;input.ownership.externalControllerPriority=true;});await toggle.click();await idle();await checked(true);assert.equal(await page.evaluate(()=>window.__fixture.writes.length),0);
   cases.push('a concurrent write already satisfying priority does not generate a redundant write');
-  await ready();await page.evaluate(()=>{window.__fixture.delayRead=true;window.__audit.notifyOverride();});await page.waitForFunction(()=>typeof window.__fixture.releaseRead==='function');await toggle.click();await page.waitForFunction(()=>window.__fixture.settings.input.ownership.externalControllerPriority);await page.evaluate(()=>window.__fixture.releaseRead());await idle();await checked(true);
+  await ready();assert.equal(await page.evaluate(()=>{
+    const f=window.__fixture;f.delayRead=true;return window.__audit.acceptInputReceipt(f.settings.input);
+  }),true);
+  await page.waitForFunction(()=>typeof window.__fixture.releaseRead==='function',null,{timeout:3000});
+  await toggle.click();
+  await page.waitForFunction(()=>window.__fixture.settings.input.ownership.externalControllerPriority,null,{timeout:3000});
+  await page.evaluate(()=>window.__fixture.releaseRead());await idle();await checked(true);
   cases.push('late real gameInputEditor hydration cannot roll back a newer saved priority');
   await ready();await page.evaluate(()=>window.__fixture.afterCommit=true);await toggle.click();await idle();await checked(false);assert.equal((await saved()).revision,baseline.revision+2);assert.equal((await saved()).outputTarget.persona,'elite');
   await page.evaluate(()=>window.__fixture.afterCommit=false);await toggle.click();await idle();await checked(true);assert.equal((await saved()).outputTarget.persona,'elite');
   cases.push('post-commit concurrent update wins over older successful reply and the next save preserves persona');
-  await ready();await page.evaluate(async()=>{await window.__audit.compareAndSwapInputSettings(window.__fixture.settings.input.revision,{ownership:{externalControllerPriority:true}});});await page.waitForFunction(()=>document.querySelector('.controller-unified-header [role=switch]').getAttribute('aria-checked')==='true');
+  await ready();await page.evaluate(async()=>{await window.__audit.compareAndSwapInputSettings(window.__fixture.settings.input.revision,{ownership:{externalControllerPriority:true}});});await checked(true);
   cases.push('independent repository CAS refreshes actual cached controller page through the existing notification path');
   const observations=await page.evaluate(()=>{const policy=window.__audit.externalControllerPriorityPresentation,base={enabled:true,state:'active',externalPresent:true,builtinHidden:true,virtualSuspended:true};return{valid:policy(base,true),missing:policy(null,true),mismatch:policy({...base,enabled:false},true),unknown:policy({...base,state:'unknown'},true),notHidden:policy({...base,builtinHidden:false},true),notSuspended:policy({...base,virtualSuspended:false},true),holding:policy({...base,state:'holding'},true),suspended:policy({...base,state:'suspended'},true),offPending:policy({...base,enabled:false},false)};});
   assert.equal(observations.valid.tone,'on');for(const name of ['missing','mismatch','unknown','holding','suspended','offPending'])assert.equal(observations[name].tone,'pending');assert.equal(observations.notHidden.tone,'warning');assert.equal(observations.notSuspended.tone,'warning');
@@ -254,6 +375,7 @@ try {
   const presentation=await page.evaluate(()=>{const f=window.__audit.virtualOutputPresentation,paused={state:'external-priority',requestedPersona:'steamdeck',steamRunning:false};return{paused:f(paused,true,'steamdeck'),busy:f(paused,true,'steamdeck',true),mismatch:f(paused,true,'elite')};});assert.equal(presentation.paused.text,'虚拟手柄-外接优先暂停');assert.equal(presentation.busy.tone,'pending');assert.equal(presentation.mismatch.tone,'pending');
   cases.push('real virtual output status retains busy and mismatched-target precedence before paused-source or Steam observations');
   }
+  if (!prioritySettingsOnly) {
   const isolation = page.getByRole('switch', { name: '呼出隔离', exact: true });
   const isolationIdle = () => page.waitForFunction(() => {
     const control = document.querySelector('[role="switch"][aria-label="呼出隔离"]');
@@ -319,9 +441,11 @@ try {
   assert.equal(await isolation.getAttribute('aria-checked'), 'false');
   assert.equal(await page.evaluate(() => window.__fixture.writes.length), 1);
   cases.push('pending isolation persistence locks priority and all persona buttons while controller section navigation remains usable');
-  assert.deepEqual(errors,[]);assert((await page.evaluate(()=>window.__fixture.requests)).every(method=>['input.shortcutRuntime.get','input.shortcutRuntime.clear','oem.keys.status'].includes(method)), 'Unexpected actual IPC: '+JSON.stringify(await page.evaluate(()=>window.__fixture.requests)));
+  }
+  assert.deepEqual(errors,[]);assert((await page.evaluate(()=>window.__fixture.requests)).every(method=>['power.lifecycle','input.shortcutRuntime.get','input.shortcutRuntime.clear','oem.keys.status'].includes(method)), 'Unexpected actual IPC: '+JSON.stringify(await page.evaluate(()=>window.__fixture.requests)));
   await page.evaluate(()=>window.__unmount());assert.equal(await page.evaluate(()=>Array.from(window.__fixture.events['gamepad.state']).length),0);
   cases.push('unmount removes actual native state listener and all observed IPC remains inside reviewed memory routes');
   const engine=fs.readFileSync(path.join(root,'src/gamepad/engine.ts'),'utf8');const focusFunction=engine.slice(engine.indexOf('function focusFirst(): boolean {'),engine.indexOf('// A custom dropdown menu'));const focusHookIntegrated=focusFunction.includes('gpInitialFocus')||focusFunction.includes('data-gp-initial-focus');
-  console.log(JSON.stringify({suite:'External controller priority and frontend isolation UI',fixtureSchemaVersion:2,subset:frontendIsolationOnly?'frontend-isolation':'all',legacyLayoutCompatibility:'INCOMPATIBLE_UI_STRUCTURE_RETAINED_FAILURE',passed:cases.length,cases,focusHookIntegrated,scope:'Actual current ButtonMappingView, Toggle, ControllerChannelStatus, settingsRepository and gameInputEditor. Native transport, storage and external game provider are inert; production initial-focus selection is executed, full gamepad engine is not executed.'},null,2));
+  console.log(JSON.stringify({suite:'External controller priority and frontend isolation UI',fixtureSchemaVersion:2,subset:prioritySettingsOnly?'priority-settings':frontendIsolationOnly?'frontend-isolation':'all',legacyLayoutCompatibility:'INCOMPATIBLE_UI_STRUCTURE_RETAINED_FAILURE',passed:cases.length,cases,focusHookIntegrated,scope:'Actual current ButtonMappingView, Toggle, ControllerChannelStatus, settingsRepository and gameInputEditor. Native transport, storage and external game provider are inert; full gamepad engine is not executed.'},null,2));
+  }
 } finally {if(browser)await browser.close();await new Promise(resolve=>server.close(resolve));}

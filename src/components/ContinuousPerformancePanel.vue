@@ -9,7 +9,7 @@ import GameProfileModeBanner from '@/components/GameProfileModeBanner.vue';
 import { computed, nextTick, onMounted, onBeforeUnmount, onDeactivated, ref, watch } from 'vue';
 import Slider from './Slider.vue';
 import {useRouter} from 'vue-router';
-import {undervoltState as uv,undervoltLabel,undervoltAvailable,refreshUndervoltRuntime,toggleUndervolt} from '@/bridge/undervoltRuntime';
+import {undervoltState as uv,undervoltLabel,undervoltAvailable,useUndervoltPresentation,toggleUndervolt} from '@/bridge/undervoltRuntime';
 import {ccdState as ccd,ccdAvailable,ccdOptions,refreshCcdRuntime,selectCcdMode,recordCcdVisibility} from '@/bridge/ccdRuntime';
 const uvRouter=useRouter();
 const quickAction=ref<'uv'|'ccd'>('uv');
@@ -37,7 +37,8 @@ const emit = defineEmits<{ (e: 'simulation'): void; (e: 'changed'): void }>();
 const showUv=computed(()=>!props.summaryOnly&&!props.panelSource&&props.scope!=='dedicated');
 const showCcd=computed(()=>showUv.value && snapshot.value?.hybrid===false && ccdAvailable.value);
 const quickNotice=computed(()=>quickAction.value==='ccd'?(showCcd.value?ccd.notice:''):(showUv.value?uv.notice:''));
-onMounted(()=>{if(showUv.value){void refreshUndervoltRuntime();void refreshCcdRuntime();}});
+useUndervoltPresentation(()=>showUv.value);
+onMounted(()=>{if(showUv.value)void refreshCcdRuntime();});
 const nativeLayout = computed(() => !props.panelSource || props.panelSource.nativeLayout === true);
 const snapshot = ref<ContinuousPerformanceSnapshot | null>(null), draft = ref<ContinuousSideControls | null>(null);
 watch([showCcd, () => snapshot.value?.hybrid, () => ccd.capability], () => {
@@ -153,7 +154,9 @@ async function load(force = false, checkContext = false) {
   const ticket = ++readEpoch, context = epoch, revision = draftRevision;
   refreshPending = false;
   try {
-    const value = await (props.panelSource ? props.panelSource.read(editSide.value ?? undefined) : getContinuousPerformanceSnapshot(props.scope, editSide.value ?? undefined));
+    const side = editSide.value ?? undefined;
+    const value = await (props.panelSource ? props.panelSource.read(side)
+      : getContinuousPerformanceSnapshot(props.scope, side, undefined, 'ensure', undefined, undefined, 'observe'));
     if (!alive || ticket !== readEpoch || context !== epoch) return;
     if (snapshot.value && (!sameEditContext(snapshot.value.identity, value.identity) || (snapshot.value.powerScheme ?? 'yeman') !== (value.powerScheme ?? 'yeman'))) {
       invalidateDraft();
@@ -214,7 +217,7 @@ function frameCeiling(value: string | number) {
   if (props.summaryOnly || props.readonlyPreview || !frame.value) return;
   const max = Number(value), prior = frame.value;
   const next = max === 0 ? { fps: 0, ceiling: 0, lastFps: prior.fps || prior.lastFps } : {
-    fps: Math.min(max, prior.fps || prior.lastFps), ceiling: max, lastFps: Math.min(max, prior.fps || prior.lastFps) };
+    fps: max, ceiling: max, lastFps: max };
   frame.value = frameRateSetting(next); void saveFrame(frame.value);
 }
 function savingLevel(value: number) { void commit({ auto: { saving: SAVING_LEVELS[Math.max(0, Math.min(4, value))] } }); }
@@ -238,14 +241,18 @@ onMounted(() => {
     document.removeEventListener('visibilitychange', onVisibility);
   });
   if (!props.panelSource) stops.push(subscribeMonitorTdpState(state => { runtimeTdp.value = state.status === 'applied' ? {mode:state.mode,watts:state.watts} : null; }));
+  // Synchronous subscription replays are covered by the mount read below.
+  let subscriptionsReady = false;
   if (props.panelSource) stops.push(props.panelSource.subscribe(() => { void load(false, true); }));
   else stops.push(subscribePolicyGameStatus(game => {
+    if (!subscriptionsReady) return;
     const identity = snapshot.value?.identity;
     const changed = !identity || identity.pid !== (game?.pid || 0) || identity.processCreated !== String(game?.processCreated || '') ||
       (identity.path || '').toLowerCase() !== (game?.path || '').toLowerCase() || identity.identityGeneration !== game?.identityGeneration;
     void load(changed);
-  }), onPerformanceScheduleChanged(() => { void load(false, true); }),
+  }), onPerformanceScheduleChanged(() => { if (subscriptionsReady) void load(false, true); }),
     onGameCustomConfigChanged(() => { void load(false, true); }), onFrameRatesChanged(() => { void load(); }));
+  subscriptionsReady = true;
   void load();
 });
 onBeforeUnmount(() => { invalidateDraft(); alive = false; epoch++; pending = null; for (const stop of stops) stop(); });
@@ -284,7 +291,7 @@ defineExpose({ reload: () => load(true) });
         <div class="slider-dropdown-row" data-gp-game-row="continuous-tdp">
           <div class="metric-label"><span>TDP</span><strong>{{draft.tdp}}<small> W</small></strong></div>
           <div class="range-body"><Slider :key="'tdp-'+powerScheme" class="bare-slider" :model-value="draft.tdp" :min="minimum" :max="Math.min(draft.tdpCeiling,maximum)" :step="1" v-bind="performanceSliderRepeat" label="TDP" :color="color" :gp-initial-focus="scope === 'effective' && nativeLayout" :gp-row="2" :gp-col="0" @update:model-value="v => change({tdp:v})" @commit="v => commit({tdp:v})" /><div class="range-ends" aria-hidden="true"><span>{{minimum}} W</span><span>{{Math.min(draft.tdpCeiling,maximum)}} W</span></div></div>
-          <Dropdown :model-value="draft.tdpCeiling" :options="ceilingOptions" :color="color" aria-label="最大 TDP" :gp-row="2" :gp-col="1" @update:model-value="v => commit({tdpCeiling:Number(v)})" />
+          <Dropdown :model-value="draft.tdpCeiling" :options="ceilingOptions" :color="color" aria-label="最大 TDP" :gp-row="2" :gp-col="1" @update:model-value="v => commit({tdpCeiling:Number(v),tdp:Number(v)})" />
         </div>
         <div class="slider-dropdown-row" data-gp-game-row="continuous-frame">
           <div class="metric-label"><span>目标帧率</span><strong>{{frame.fps===0?'关闭':frame.fps}}<small v-if="frame.fps"> FPS</small></strong></div>

@@ -58,6 +58,7 @@
     "src/bridge/monitorAppliedTdp.ts",
     "src/bridge/monitorCoreTiles.ts",
     "src/bridge/monitorData.ts",
+    "src/bridge/monitorControlFeed.ts",
     "src/bridge/monitorDisplayFeed.ts",
     "src/bridge/monitorFpsHardware.ts",
     "src/bridge/monitorFrameTime.ts",
@@ -90,6 +91,7 @@
     "tools/performance_schedule_tdp_selftest.ts",
     "src/bridge/bootModeSharedShortcuts.ts",
     "src/bridge/monitorControlFramerate.ts",
+    "src/bridge/networkAccelerationStartup.ts",
     "tools/ymcc_sim/global/tdp-schedule-consumer/fixture-clock.ts",
     "src/bridge/bootModeGlobalPreferences.ts"
   ],
@@ -151,6 +153,7 @@
     "src/bridge/monitorAppliedTdp.ts",
     "src/bridge/monitorCoreTiles.ts",
     "src/bridge/monitorData.ts",
+    "src/bridge/monitorControlFeed.ts",
     "src/bridge/monitorDisplayFeed.ts",
     "src/bridge/monitorFpsHardware.ts",
     "src/bridge/monitorFrameTime.ts",
@@ -183,6 +186,7 @@
     "tools/performance_schedule_tdp_selftest.ts",
     "src/bridge/bootModeSharedShortcuts.ts",
     "src/bridge/monitorControlFramerate.ts",
+    "src/bridge/networkAccelerationStartup.ts",
     "tools/ymcc_sim/global/tdp-schedule-consumer/fixture-clock.ts",
     "src/bridge/bootModeGlobalPreferences.ts"
   ],

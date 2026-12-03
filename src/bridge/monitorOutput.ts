@@ -5,7 +5,7 @@ import { captureBootPreferenceWrite, assertBootPreferenceOwner, bootStartupRecei
 import { normalizeBootStartupResult } from './bootModeModel';
 import { equalSettingsDocuments } from './settingsBaseline';
 import { steamSettings, type SteamMonitorState } from './steamSettings';
-import { rtssRunning, toggleRtss, readOverlayLayout, setOverlayLayout, readRtssZoom } from './yeman';
+import { rtssRunning, toggleRtss, readOverlayLayout, setOverlayLayout, readRtssZoom, monitorOn } from './yeman';
 import { createMonitorOutputCoordinator, type AppliedMonitorOutput, type OutputAck, type MonitorOutputCurrent } from './monitorOutputCoordinator';
 import { normalizeMonitorOutput, switchMonitorHudTemplate, type HudTemplateId, selectableMonitorOutput, type RtssMonitorTemplate, type MonitorOutputPreferences } from './monitorHudModel';
 export interface YmccHudOutputAdapter {
@@ -116,18 +116,27 @@ export async function saveMonitorHudTemplate(template:HudTemplateId,revision:num
 export async function readMonitorOutputRuntime(preferences?: MonitorOutputPreferences): Promise<{ applied: AppliedMonitorOutput; backend: boolean; ymccAvailable: boolean; rtssScale: number; rtssTemplate: RtssMonitorTemplate | null; steam: SteamMonitorState }> {
   const prefs=preferences ? normalizeMonitorOutput(preferences) : await readMonitorOutputPreferences();
   const globalScope=prefs.output==='ymcc'&&(adapter?.globalFor?await adapter.globalFor(prefs):adapter?.global===true);
+  const usesSteam=prefs.output!=='rtss'&&!globalScope;
   const [steam, layout, backend, zoom, ymccAvailable] = await Promise.all([
-    globalScope?Promise.resolve({ok:false,available:false,pending:false,liveConfirmed:false,reason:'global-desktop-scope',position:0,detail:1,scale:1,saturation:1,opacity:1} as SteamMonitorState):steamSettings.get<SteamMonitorState>('monitor'), readOverlayLayout(), rtssRunning(), readRtssZoom(), adapter?.available(prefs) ?? false,
+    usesSteam?steamSettings.get<SteamMonitorState>('monitor'):Promise.resolve({ok:false,available:false,pending:false,liveConfirmed:false,reason:globalScope?'global-desktop-scope':'rtss-output-scope',position:0,detail:1,scale:1,saturation:1,opacity:1} as SteamMonitorState), readOverlayLayout(), rtssRunning(), readRtssZoom(), prefs.output==='rtss'?false:adapter?.available(prefs) ?? false,
   ]);
   const visibility=adapter?.state?await adapter.state():adapter&&await adapter.visible()?'shown':'hidden';
   const visible=visibility==='shown';
   const rtssTemplate: RtssMonitorTemplate | null = layout === 'YeManOBS-W-1.ovl' ? 'W' : layout === 'YeManOBS-L-1.ovl' ? 'L' : layout === 'YeManOBS-JJ-1.ovl' ? 'J' : null;
   const outputs: AppliedMonitorOutput[] = [];
-  const session=globalScope?null:await deckySidebar.get().catch(()=>null);
+  const session=usesSteam?await deckySidebar.get().catch(()=>null):null;
   const steamAbsent=session?.steamKnown===true&&session.steamRunning===false;
-  if (visibility==='unknown'||!globalScope&&!steamAbsent&&(!steam.available || !steam.ok || steam.via!=='live' || steam.liveConfirmed!==true)) return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
-  if (!globalScope&&!steamAbsent&&steam.position !== 0) outputs.push('steam');
-  if (!globalScope && backend && ['YeManOBS-W-1.ovl', 'YeManOBS-L-1.ovl', 'YeManOBS-JJ-1.ovl'].includes(layout)) outputs.push('rtss');
+  if (visibility==='unknown'||usesSteam&&!steamAbsent&&(!steam.available || !steam.ok || steam.via!=='live' || steam.liveConfirmed!==true)) return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
+  if (usesSteam&&!steamAbsent&&steam.position !== 0) outputs.push('steam');
+  // Empty.ovl is an explicit no-output layout. Missing or foreign config
+  // on a running RTSS is not proof that its managed output is off.
+  if (prefs.output==='rtss' && backend && !rtssTemplate && layout!=='Empty.ovl')
+    return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
+  if (!globalScope && backend && rtssTemplate) {
+    const visible = await monitorOn(layout, true).catch(() => null);
+    if (visible === null) return { applied: 'unknown', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
+    if (visible) outputs.push('rtss');
+  }
   if (visible || visibility === 'armed') outputs.push('ymcc');
   return { applied: outputs.length === 1 ? outputs[0] : outputs.length ? 'unknown' : 'off', backend, ymccAvailable, rtssScale: zoom * 20, rtssTemplate, steam };
 }
@@ -135,6 +144,7 @@ async function requireMonitorCurrent(current?:MonitorOutputCurrent){if(current&&
 const outputCoordinator = createMonitorOutputCoordinator({
   ownsYmcc:()=>adapter!==null,
   async capabilities(prefs) {
+    if(prefs.output==='rtss')return {steam:false,ymcc:false,ymccOwned:adapter!==null};
     if(prefs.output==='ymcc'&&adapter&&(adapter.globalFor?await adapter.globalFor(prefs):adapter.global===true))return {steam:false,ymccGlobal:true,ymccOwned:true,ymcc:await adapter.available(prefs)};
     const [state,session]=await Promise.all([steamSettings.get<SteamMonitorState>('monitor').catch(()=>null),deckySidebar.get().catch(()=>null)]);
     const steamAbsent=session?.steamKnown===true&&session.steamRunning===false;
@@ -158,8 +168,11 @@ const outputCoordinator = createMonitorOutputCoordinator({
     const layout = show ? prefs.rtssTemplate : 'off'; const state = await setOverlayLayout(layout, show ? Math.round(prefs.rtssScale / 20) : undefined,current);
     if(current)await requireMonitorCurrent(current);
     const target = show ? ({ W: 'YeManOBS-W-1.ovl', L: 'YeManOBS-L-1.ovl', J: 'YeManOBS-JJ-1.ovl' })[prefs.rtssTemplate] : 'Empty.ovl';
-    let confirmed=false;if(state.mode==='live'){const loaded=await readOverlayLayout();if(current)await requireMonitorCurrent(current);confirmed=loaded===target;}
-    return { confirmed, reason: 'RTSS 模板加载/读回未确认；未继续开启目标。' };
+    // A stopped RTSS cannot draw; its OFF setting was saved and checked for
+    // the next start. Showing an output still requires a live template ACK.
+    const loaded = state.mode === 'live' ? await readOverlayLayout() : undefined;
+    if(current)await requireMonitorCurrent(current);
+    return { confirmed: state.mode === 'live' ? loaded === target : !show, reason: 'RTSS 模板加载/读回未确认；未继续开启目标。' };
   },
   async setYmcc(show, prefs,current) {
     if(current)await requireMonitorCurrent(current);
@@ -167,15 +180,15 @@ const outputCoordinator = createMonitorOutputCoordinator({
     if(current)await requireMonitorCurrent(current);return result;
   },
 });
-export const monitorOutputCoordinator={async apply(prefs:MonitorOutputPreferences,options:BootPreferenceWrite={},recoveryCurrent?:()=>boolean|Promise<boolean>){
+async function applyMonitorOutput(prefs:MonitorOutputPreferences,options:BootPreferenceWrite,requestCurrent?:()=>boolean|Promise<boolean>,recovering=false){
   let submitted=captureBootPreferenceWrite(options);
   const originalBoot=submitted.bootContext;
   const startupReceiptOwner=originalBoot?bootStartupReceiptOwner(originalBoot):cachedBootStartupReceiptOwner();
   const value=normalizeMonitorOutput(prefs);
-  const bootHudRecovery=!!(originalBoot&&recoveryCurrent&&value.enabled&&value.output==='ymcc');
+  const bootHudRecovery=!!(originalBoot&&recovering&&requestCurrent&&value.enabled&&value.output==='ymcc');
   const savedMonitorMatches=(settings:UnifiedSettings)=>equalSettingsDocuments(normalizeMonitorOutput(settings.rtss.monitorOutput),value);
-  if(originalBoot&&recoveryCurrent&&bootHudRecovery){
-    if(!await recoveryCurrent())throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');
+  if(originalBoot&&requestCurrent&&bootHudRecovery){
+    if(!await requestCurrent())throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');
     const settings=await loadSettings();
     if(!savedMonitorMatches(settings))throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');
     try{assertBootPreferenceOwner(settings,submitted);}
@@ -196,25 +209,30 @@ export const monitorOutputCoordinator={async apply(prefs:MonitorOutputPreference
       submitted=captureBootPreferenceWrite({origin:'boot-mode',bootContext:{input:settings.input,extensions:projectBootPreferenceExtensions(settings.extensions)}});
     }
   }
-  const current:MonitorOutputCurrent|undefined=submitted.bootContext||recoveryCurrent?async()=>{
-    if(recoveryCurrent&&!await recoveryCurrent())return false;
+  const current:MonitorOutputCurrent|undefined=submitted.bootContext||requestCurrent?async()=>{
+    if(requestCurrent&&!await requestCurrent())return false;
     if(submitted.bootContext){
       const settings=await loadSettings();
       assertBootPreferenceOwner(settings,submitted);
       if(bootHudRecovery&&!savedMonitorMatches(settings))return false;
     }
-    return !recoveryCurrent||await recoveryCurrent();
+    return !requestCurrent||await requestCurrent();
   }:undefined;
   if(current&&submitted.bootContext)Object.defineProperty(current,'bootContext',{value:submitted.bootContext,enumerable:false});
   if(current)await requireMonitorCurrent(current);
-  const intent:MonitorOutputIntent={id:++nextIntentId,preferences:structuredClone(value),write:captureBootPreferenceWrite(submitted),...(recoveryCurrent?{recovery:true}:{}),...(startupReceiptOwner?{startupReceiptOwner}:{})};++outputApplyCount;publishApplying(intent);
+  const intent:MonitorOutputIntent={id:++nextIntentId,preferences:structuredClone(value),write:captureBootPreferenceWrite(submitted),...(recovering?{recovery:true}:{}),...(startupReceiptOwner?{startupReceiptOwner}:{})};++outputApplyCount;publishApplying(intent);
   try{
     const result=await outputCoordinator.apply(value,current);
     if(current)await requireMonitorCurrent(current);
     for(const listener of applyListeners){try{listener(value,result,copyMonitorIntent(intent));}catch{}}
     return result;
   }finally{--outputApplyCount;publishApplying();}
-}};
+}
+export const monitorOutputCoordinator={
+  apply:(prefs:MonitorOutputPreferences,options:BootPreferenceWrite={},recoveryCurrent?:()=>boolean|Promise<boolean>)=>
+    applyMonitorOutput(prefs,options,recoveryCurrent,!!recoveryCurrent),
+  applyExplicit:(prefs:MonitorOutputPreferences,current:()=>boolean)=>applyMonitorOutput(prefs,{},current),
+};
 
 /** Atomic enabled-only shortcut edit; retain the current output, appearance and unknown fields. */
 export async function updateMonitorOutputEnabled(operation: 'toggle' | 'show' | 'hide'): Promise<MonitorOutputPreferences> {

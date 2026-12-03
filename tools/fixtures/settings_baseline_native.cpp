@@ -32,6 +32,7 @@
 #include <cwctype>
 #include <set>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 using json = nlohmann::json;
 
@@ -47,6 +48,7 @@ using json = nlohmann::json;
 // Actual settings pair reads, guards, CreateNew/flush/replace/readback remain
 // the production Win32 bodies below. Do not include the real ACL store header.
 namespace ymcc::deckyupgrade::runningstore {
+// SETTINGS_BASELINE_PUBLISHED_SPENT_SLOT
 struct FixturePort {
  bool enabled=false;
  std::wstring expectedExe;
@@ -55,6 +57,8 @@ struct FixturePort {
  Json history=Json::object();
  std::string digestValue;
  unsigned calls=0,commits=0,digestReads=0;
+ unsigned spentChecks=0;
+ std::optional<updateconfig::Image> protectedBackup;
 };
 inline FixturePort fixture;
 struct FixtureLease {
@@ -64,6 +68,14 @@ struct FixtureLease {
  FixtureLease(const FixtureLease&)=delete;
  FixtureLease& operator=(const FixtureLease&)=delete;
 };
+#if !defined(YMCC_SETTINGS_SECTION_CACHE_SCOPE)
+inline bool slotAlreadySpent(const std::wstring& exe,const std::string& version,bool reopen,const std::function<bool()>& current){
+ if(!fixture.enabled||!current()||exe!=fixture.expectedExe||version!=fixture.currentBuild.version)return false;
+ ++fixture.spentChecks;
+ const updateconfig::Image primary{updateconfig::Kind::ready,{},fixture.history};
+ return publishedSlotSpent(primary,fixture.protectedBackup?*fixture.protectedBackup:primary,fixture.currentBuild,fixture.normalizedExe,reopen)&&current();
+}
+#endif
 inline bool reserve(const std::wstring& exe,const std::string& version,bool reopen,const std::string& steamTicket,
                     const Json& priorLedger,const Json& reservedLedger,
                     const std::function<std::string(const std::wstring&)>& digest,
@@ -211,7 +223,7 @@ static bool hasBattery(){return true;}
 static unsigned fixtureRequests=0,fixtureRestores=0;
 static Json fixtureResponse,fixtureLastRequest;
 static std::function<void()> fixtureBeforeReturn;
-static Json request(const std::wstring&,const std::wstring&,const Json& input,const std::function<bool()>& = {}){
+static Json request(const std::wstring&,const std::wstring&,const Json& input,const std::function<bool()>& = {},const char* = nullptr){
  ++fixtureRequests;fixtureLastRequest=input;if(fixtureBeforeReturn)fixtureBeforeReturn();return fixtureResponse;
 }
 static void restoreAtStartup(const std::wstring&,const std::wstring&){++fixtureRestores;}
@@ -519,6 +531,43 @@ static json runCleanupHistory(const json& defaults, const fspath::path& root, co
   need(!oldPage.is_null(),"original managed v2 fixture receipt invalid");
   auto spentSettings=defaults;spentSettings["deckyContextCleanup"]=oldPage;spentSettings["deckyBigPictureRecovery"]=oldBpm;
   const auto seedSpent=[&]{write(spentSettings.dump());backupWrite(spentSettings.dump());};
+  {
+   // The prior native-owned ready receipt does not cover a changed document.
+   auto readySettings=spentSettings;
+   auto oldReady=oldPage;oldReady["status"]="ready";
+   readySettings["deckyContextCleanup"]=oldReady;
+   const auto readyBytes=readySettings.dump();
+   const auto seedReady=[&]{write(readyBytes);backupWrite(readyBytes);};
+   const auto current=[]{return true;};
+   const std::string newDocument="settings-baseline-cleanup";
+   upgrade::runningstore::FixtureLease readyPortScope;
+   auto& port=upgrade::runningstore::fixture;
+   seedReady();
+   ymcc::deckydiag::RecoveryBudgetFacts pageRefusal,bpmRefusal;
+   need(!deckySidebarReserveContextCleanup(same,newDocument,"42:123456",current,false,&pageRefusal)&&
+        !deckySidebarReserveContextCleanup(same,newDocument,"42:123456",current,true,&bpmRefusal),
+        "old ready receipt bypassed a changed document or same-instance Big Picture quota");
+   need(pageRefusal.ordinaryKnown&&!pageRefusal.ordinaryAvailable&&pageRefusal.upgradeAttempted&&!pageRefusal.upgradeReserved&&
+        bpmRefusal.ordinaryKnown&&!bpmRefusal.ordinaryAvailable&&bpmRefusal.upgradeAttempted&&!bpmRefusal.upgradeReserved&&
+        rawFile(YM_SETTINGS_FILE)==readyBytes&&rawFile(YM_SETTINGS_BACKUP_FILE)==readyBytes&&port.commits==0,
+        "unverified build changed the exact ready/BPM settings pair");
+   ymcc::deckydiag::RecoveryBudgetFacts sameDocument;
+   need(deckySidebarReserveContextCleanup(same,oldReady.at("document").get<std::string>(),"42:123456",current,false,&sameDocument)&&
+        sameDocument.ordinaryAvailable&&!sameDocument.upgradeAttempted&&port.commits==0,
+        "same-document ready receipt did not use its ordinary page allowance");
+   seedReady();
+   port.enabled=true;port.expectedExe.assign(image,imageLength);
+   port.currentBuild={std::string(64,'b'),std::string(64,'2'),APP_VER_STR};
+   port.digestValue=port.currentBuild.sha256;
+   ymcc::deckydiag::RecoveryBudgetFacts pageUpgrade,bpmUpgrade;
+   need(deckySidebarReserveContextCleanup(same,newDocument,"42:123456",current,false,&pageUpgrade)&&
+        deckySidebarReserveContextCleanup(same,newDocument,"42:123456",current,true,&bpmUpgrade)&&
+        pageUpgrade.upgradeReserved&&pageUpgrade.copiesConfirmed&&bpmUpgrade.upgradeReserved&&bpmUpgrade.copiesConfirmed,
+        "verified new build did not independently reserve both ready-document upgrade allowances");
+   const auto& granted=port.history.at("builds").at(port.currentBuild.id);
+   need(granted.at("page").at("priorLedger")==oldReady&&granted.at("bpm").at("priorLedger")==oldBpm&&port.commits==2,
+        "verified build did not archive the exact old ready and Big Picture receipts");
+  }
   seedSpent();
   const auto oldMain=rawFile(YM_SETTINGS_FILE),oldBackup=rawFile(YM_SETTINGS_BACKUP_FILE);
   need(!ymcc::deckyrepair::cleanupDocumentAvailable(spentSettings,same,"settings-baseline-cleanup")&&
@@ -539,6 +588,18 @@ static json runCleanupHistory(const json& defaults, const fspath::path& root, co
   need(bGrant.at("page").at("priorLedger")==oldPage&&
        bGrant.at("page").at("reservedLedger")==pageReceipt,
        "extra page lost the two exact original v2 ledger images");
+  const auto pageOnlyHistory=installPort.history;
+  const std::string document="settings-baseline-cleanup";
+  const auto current=[]{return true;};
+  const auto spent=[&](bool reopen,const std::function<bool()>& stillCurrent){
+   ymcc::deckydiag::RecoveryBudgetFacts facts;
+   const bool denied=deckySidebarContextCleanupAlreadySpent(same,document,stillCurrent,reopen,facts);
+   need(denied==facts.observed&&(!denied||(facts.stage==std::string("slot-already-spent")&&
+        facts.reopen==reopen&&facts.ordinaryKnown&&!facts.ordinaryAvailable&&!facts.upgradeAttempted)),
+        "spent shortcut lost its negative-only diagnostic");
+   return denied;
+  };
+  need(spent(false,current)&&!spent(true,current),"a spent native page slot also suppressed the unspent BPM slot");
   need(deckySidebarReserveContextCleanup(same,"settings-baseline-cleanup","42:123456",[]{return true;},true),
        "new B could not supplement independently spent BPM quota");
   auto bothMain=ymSettingsReadUnlocked();
@@ -553,6 +614,42 @@ static json runCleanupHistory(const json& defaults, const fspath::path& root, co
        "extra BPM archive changed the original two/seven-field receipt contracts");
   need(installPort.commits==2,"new B consumed other than one page and one BPM extra slot");
   const auto beforeRepeatMain=rawFile(YM_SETTINGS_FILE),beforeRepeatBackup=rawFile(YM_SETTINGS_BACKUP_FILE);
+  const auto digestReadsBeforeSpent=installPort.digestReads,callsBeforeSpent=installPort.calls;
+  need(spent(false,current)&&spent(true,current),"current matching protected copies did not deny both spent slots");
+  for(const auto kind:{ymcc::updateconfig::Kind::missing,ymcc::updateconfig::Kind::unavailable}){
+   installPort.protectedBackup=ymcc::updateconfig::Image{kind,{},savedBHistory};
+   need(!spent(false,current)&&!spent(true,current),"unavailable protected backup took the spent shortcut");
+  }
+  installPort.protectedBackup=ymcc::updateconfig::Image{ymcc::updateconfig::Kind::ready,{},pageOnlyHistory};
+  need(!spent(false,current)&&!spent(true,current),"divergent protected copies took the spent shortcut");
+  installPort.protectedBackup.reset();
+  auto conflictingSettings=bothBackup;conflictingSettings["deckyContextCleanup"]["document"]="conflicting-spent-document";
+  backupWrite(conflictingSettings.dump());
+  const auto beforeConflictCheck=installPort.spentChecks;
+  need(!spent(false,current)&&installPort.spentChecks==beforeConflictCheck&&spent(true,current),
+       "settings-copy mismatch reached the protected store or suppressed the independent BPM decision");
+  backupWrite(beforeRepeatBackup);
+  const auto beforeCancel=installPort.spentChecks;
+  need(!spent(false,[]{return false;})&&installPort.spentChecks==beforeCancel,"cancelled shortcut touched the protected store");
+  need(!spent(false,[&]{return installPort.spentChecks==beforeCancel;})&&installPort.spentChecks==beforeCancel+1,
+       "shortcut used a protected read completed after context cancellation");
+  const auto spentBuild=installPort.currentBuild;
+  installPort.currentBuild={std::string(64,'c'),std::string(64,'3'),APP_VER_STR};
+  need(!spent(false,current)&&!spent(true,current),"a new build was incorrectly treated as already published and spent");
+  installPort.history=upgrade::running::observe(savedBHistory,installPort.currentBuild,installPort.normalizedExe);
+  need(!spent(false,current)&&!spent(true,current),"a published new build borrowed the previous build's spent slots");
+  installPort.currentBuild=spentBuild;
+  need(!spent(false,current)&&!spent(true,current),"a rollback requiring observation took the spent shortcut");
+  installPort.history=savedBHistory;
+  seed();
+  const auto beforeOrdinary=installPort.spentChecks;
+  need(!spent(false,current)&&!spent(true,current)&&installPort.spentChecks==beforeOrdinary,
+       "available ordinary settings were suppressed by already-spent protected slots");
+  write(beforeRepeatMain);backupWrite(beforeRepeatBackup);
+  need(installPort.history==savedBHistory&&installPort.calls==callsBeforeSpent&&
+       installPort.digestReads==digestReadsBeforeSpent&&installPort.commits==2&&
+       rawFile(YM_SETTINGS_FILE)==beforeRepeatMain&&rawFile(YM_SETTINGS_BACKUP_FILE)==beforeRepeatBackup,
+       "negative-only shortcut entered reservation or modified durable state");
   need(!deckySidebarReserveContextCleanup(same,[]{return true;})&&
        !deckySidebarReserveContextCleanup(same,"settings-baseline-cleanup","42:123456",[]{return true;},true),
        "same B replayed extra page/BPM");
@@ -798,6 +895,42 @@ static int run(const json& defaults){
  need(ymSettingsReadRaw(YM_SETTINGS_FILE)==valid,"raw native reader altered a valid document");
  auto first=ymSettingsReadSnapshot("");need(first.value("content",std::string{})==valid,"actual settings snapshot changed valid bytes");
  need(ymSettingsReadSnapshot(first.value("stamp",std::string{})).value("unchanged",false),"unchanged settings do not retain metadata fast path");
+ const auto readIpcSnapshot=[&](const std::string& stamp){return ymSettingsReadSnapshot(stamp,YM_SETTINGS_FILE,nullptr,true);};
+ need(readIpcSnapshot("")==first,"IPC settings snapshot changed valid bytes");
+ need(readIpcSnapshot(first.value("stamp",std::string{})).value("unchanged",false),"IPC settings snapshot lost metadata fast path");
+ {
+  write(defaults.dump(2));
+  auto next=defaults;next["music"]["volume"]=0.41;
+  next["fixtureOpaquePayload"]=std::string(160*1024,'x');
+  json persisted;
+  BY_HANDLE_FILE_INFORMATION installed{};
+  need(ymSettingsWriteDocument(next.dump(),nullptr,&defaults,&persisted,false,-1,nullptr,nullptr,false,{},&installed),"postwrite settings fixture save failed");
+  const auto noStamp=readIpcSnapshot("");
+  const auto full=noStamp.at("content").get<std::string>();
+  need(!noStamp.value("unchanged",true)&&full.size()>160*1024&&json::parse(full)==persisted,
+       "postwrite empty stamp did not repeat the committed full document");
+  const auto commitVersion=noStamp.at("stamp").get<std::string>();
+  const auto part=[](DWORD hi,DWORD lo){return std::to_string((static_cast<unsigned long long>(hi)<<32)|lo);};
+  const auto receiptStamp=part(installed.ftLastWriteTime.dwHighDateTime,installed.ftLastWriteTime.dwLowDateTime)+":"+
+    part(installed.ftCreationTime.dwHighDateTime,installed.ftCreationTime.dwLowDateTime)+":"+
+    part(installed.nFileSizeHigh,installed.nFileSizeLow);
+  need(receiptStamp==commitVersion,"commit handle version did not match installed file");
+  const auto known=readIpcSnapshot(receiptStamp);
+  need(known.value("unchanged",false)&&!known.contains("content"),"same file version did not suppress the full reply");
+  auto newer=persisted;newer["fixtureOpaquePayload"]=std::string(160*1024+1,'x');
+  json superseding;
+  need(ymSettingsWriteDocument(newer.dump(),nullptr,&persisted,&superseding),"superseding settings save failed");
+  const auto changed=readIpcSnapshot(commitVersion);
+  need(!changed.value("unchanged",true)&&changed.at("stamp")!=commitVersion&&
+       json::parse(changed.at("content").get<std::string>())==superseding,
+       "superseding settings save was mistaken for the old version");
+  std::cout<<"EVIDENCE settings-postwrite fullBytes="<<full.size()<<" sameVersionContent=0 supersedingVersionRead=1\n";
+ }
+ const auto tooDeep=std::string("{\"deep\":")+std::string(66,'[')+"0"+std::string(66,']')+"}";
+ write(tooDeep);
+ const auto deepFault=readIpcSnapshot("");
+ need(deepFault.value("readFault",std::string{})=="invalid-document"&&deepFault==ymSettingsReadSnapshot("")&&ymSettingsReadRaw(YM_SETTINGS_FILE)==tooDeep,"IPC settings snapshot did not preserve depth rejection and original file");
+ write(valid);
  reg_battery_charge();
  need(chargeHandlers.size()==4&&ymcc::batterycharge::fixtureRestores==0,"isolated registration loaded or restored the real charge component");
  for(const char* mode:{"global","xbox","steam","xbox-steam"}){
@@ -979,12 +1112,11 @@ static int run(const json& defaults){
   const auto remember=[&](json& section,json& document){return ymcc::bootPreferences::rememberSection(document,"sleep",section,{{"pauseGameOnSleep",true}});};
   need(ymSettingsWriteSection("sleep",sleep,remember),"ordinary native preference failed its original atomic writer");
   auto committed=json::parse(ymSettingsReadRaw(YM_SETTINGS_FILE));
-  need(committed["sleep"]["pauseGameOnSleep"]==true&&committed["extensions"]["bootModes"]["global"]["sleep"]["config"]["pauseGameOnSleep"]==true&&committed["extensions"]["bootModes"]["revision"]==4,"ordinary native save did not commit preference and global intent together");
-  need(committed["extensions"]["bootModes"]["scenes"]==boot["scenes"],"ordinary native preference overwrote an independent scene");
+  need(committed["sleep"]["pauseGameOnSleep"]==true&&committed["extensions"]["bootModes"]==boot,"ordinary native sleep save changed four-mode data");
   sleep["pauseGameOnSleep"]=false;
   need(ymSettingsWriteSection("sleep",sleep),"runtime save failed original section writer");
   committed=json::parse(ymSettingsReadRaw(YM_SETTINGS_FILE));
-  need(committed["sleep"]["pauseGameOnSleep"]==false&&committed["extensions"]["bootModes"]["global"]["sleep"]["config"]["pauseGameOnSleep"]==true&&committed["extensions"]["bootModes"]["revision"]==4,"runtime save contaminated global startup intent");
+  need(committed["sleep"]["pauseGameOnSleep"]==false&&committed["extensions"]["bootModes"]==boot,"runtime sleep save changed four-mode data");
   const auto beforeFailure=ymSettingsReadRaw(YM_SETTINGS_FILE);
   HANDLE held=CreateFileW(YM_SETTINGS_FILE.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
   need(held!=INVALID_HANDLE_VALUE,"atomic preference failure setup failed");
@@ -997,35 +1129,37 @@ static int run(const json& defaults){
   };
   need(patchPreference("sleep",{{"wakePasswordEnabled",true}},ymcc::bootPreferences::WriteOrigin::Ordinary),"ordinary wake password preference failed");
   committed=json::parse(ymSettingsReadRaw(YM_SETTINGS_FILE));
-  need(committed["sleep"]["wakePasswordEnabled"]==true&&committed["extensions"]["bootModes"]["global"]["sleep"]["config"]["wakePasswordEnabled"]==true&&committed["extensions"]["bootModes"]["revision"]==5,"ordinary wake password did not atomically update global intent");
+  need(committed["sleep"]["wakePasswordEnabled"]==true&&committed["extensions"]["bootModes"]==boot,"ordinary wake password changed four-mode data");
   need(patchPreference("sleep",{{"wakePasswordEnabled",false}},ymcc::bootPreferences::WriteOrigin::BootMode),"boot wake password preference failed");
   committed=json::parse(ymSettingsReadRaw(YM_SETTINGS_FILE));
-  need(committed["sleep"]["wakePasswordEnabled"]==false&&committed["extensions"]["bootModes"]["global"]["sleep"]["config"]["wakePasswordEnabled"]==true&&committed["extensions"]["bootModes"]["revision"]==5,"boot wake password contaminated global intent");
+  need(committed["sleep"]["wakePasswordEnabled"]==false&&committed["extensions"]["bootModes"]==boot,"boot-origin wake password changed four-mode data");
   need(patchPreference("extensions",{{"deckySidebar",{{"enabled",false}}}},ymcc::bootPreferences::WriteOrigin::Ordinary),"ordinary Decky preference failed");
   committed=json::parse(ymSettingsReadRaw(YM_SETTINGS_FILE));
-  need(committed["extensions"]["deckySidebar"]["enabled"]==false&&committed["extensions"]["bootModes"]["global"]["steamDecky"]["enabled"]==false&&committed["extensions"]["bootModes"]["revision"]==6,"extensions section replaced its own projected boot intent");
+  need(committed["extensions"]["deckySidebar"]["enabled"]==false&&committed["extensions"]["bootModes"]["global"]["steamDecky"]["enabled"]==false&&committed["extensions"]["bootModes"]["revision"]==4,"extensions section replaced its own projected boot intent");
   need(committed["extensions"]["bootModes"]["scenes"]==boot["scenes"],"Decky preference changed independent scenes");
   need(patchPreference("extensions",{{"deckySidebar",{{"enabled",true}}}},ymcc::bootPreferences::WriteOrigin::BootMode),"boot Decky preference failed");
   committed=json::parse(ymSettingsReadRaw(YM_SETTINGS_FILE));
-  need(committed["extensions"]["deckySidebar"]["enabled"]==true&&committed["extensions"]["bootModes"]["global"]["steamDecky"]["enabled"]==false&&committed["extensions"]["bootModes"]["revision"]==6,"boot Decky contaminated global intent");
+  need(committed["extensions"]["deckySidebar"]["enabled"]==true&&committed["extensions"]["bootModes"]["global"]["steamDecky"]["enabled"]==false&&committed["extensions"]["bootModes"]["revision"]==4,"boot Decky contaminated global intent");
   need(patchPreference("extensions",{{"unrelatedNewExtension",42}},ymcc::bootPreferences::WriteOrigin::Ordinary),"ordinary unrelated extension save failed");
   committed=json::parse(ymSettingsReadRaw(YM_SETTINGS_FILE));
-  need(committed["extensions"]["unrelatedNewExtension"]==42&&committed["extensions"]["bootModes"]["global"]["steamDecky"]["enabled"]==false&&committed["extensions"]["bootModes"]["revision"]==6,"unrelated extension edit captured the runtime Decky value");
+  need(committed["extensions"]["unrelatedNewExtension"]==42&&committed["extensions"]["bootModes"]["global"]["steamDecky"]["enabled"]==false&&committed["extensions"]["bootModes"]["revision"]==4,"unrelated extension edit captured the runtime Decky value");
   const auto beforeDeckyFailure=ymSettingsReadRaw(YM_SETTINGS_FILE);
   held=CreateFileW(YM_SETTINGS_FILE.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
   need(held!=INVALID_HANDLE_VALUE,"Decky atomic failure setup failed");
   const bool deckyFailed=patchPreference("extensions",{{"deckySidebar",{{"enabled",false}}}},ymcc::bootPreferences::WriteOrigin::Ordinary);CloseHandle(held);
   need(!deckyFailed&&ymSettingsReadRaw(YM_SETTINGS_FILE)==beforeDeckyFailure,"failed Decky commit lost either extension or startup intent");
+  const auto modeBeforeRecovery=committed["extensions"]["bootModes"];
   need(patchPreference("sleep",{{"autoWakeRecovery",true}},ymcc::bootPreferences::WriteOrigin::Ordinary),"ordinary automatic sleep recovery preference failed");
   committed=json::parse(ymSettingsReadRaw(YM_SETTINGS_FILE));
-  need(committed["sleep"]["autoWakeRecovery"]==true&&committed["extensions"]["bootModes"]["global"]["sleep"]["steamAutoRecovery"]==true&&committed["extensions"]["bootModes"]["revision"]==7,"ordinary automatic recovery preference was not committed with global intent");
+  need(committed["sleep"]["autoWakeRecovery"]==true&&committed["extensions"]["bootModes"]==modeBeforeRecovery,"ordinary automatic recovery changed four-mode data");
   need(patchPreference("sleep",{{"autoWakeRecovery",false}},ymcc::bootPreferences::WriteOrigin::BootMode),"boot automatic recovery preference failed");
   committed=json::parse(ymSettingsReadRaw(YM_SETTINGS_FILE));
-  need(committed["sleep"]["autoWakeRecovery"]==false&&committed["extensions"]["bootModes"]["global"]["sleep"]["steamAutoRecovery"]==true&&committed["extensions"]["bootModes"]["revision"]==7,"boot automatic recovery preference contaminated global intent");
+  need(committed["sleep"]["autoWakeRecovery"]==false&&committed["extensions"]["bootModes"]==modeBeforeRecovery,"boot-origin automatic recovery changed four-mode data");
  }
  for(const auto& bad:std::vector<std::string>{std::string("\xff\xfe{\0",4),std::string("{\"x\":\"\xd6\xd0\"}",10)}){
   write(bad);const auto fault=ymSettingsReadSnapshot("");need(fault.value("readFault",std::string{})=="invalid-text-encoding"&&fault.value("content",std::string{}).empty(),"invalid file encoding crosses the asynchronous JSON response");
   need(!fault.dump().empty()&&ymSettingsReadRaw(YM_SETTINGS_FILE)==bad,"encoding fallback is not transport safe or mutates original");
+  need(readIpcSnapshot("")==fault,"IPC settings snapshot changed invalid encoding fault");
  }
  write(std::string(4*1024*1024+1,'x'));auto large=ymSettingsReadSnapshot("");need(large.value("readFault",std::string{})=="content-read-failed"||large.value("readFault",std::string{})=="content-too-large","oversized configuration is not a bounded fault");
  write(valid);HANDLE exclusive=CreateFileW(YM_SETTINGS_FILE.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr);need(exclusive!=INVALID_HANDLE_VALUE,"exclusive-read fixture handle unavailable");
@@ -1260,7 +1394,8 @@ static bool sgWriteFileAtomic(const std::wstring& file,const std::string& value)
  serialConfigFixture::observeAtomicWrite(file,value);
 #endif
 ++writeAttempts;if(failWriteOrdinal&&writeAttempts==failWriteOrdinal)return false;if(corruptWriteOrdinal&&writeAttempts==corruptWriteOrdinal){files[file]="{partial-write";++writes;return true;}if(failMainWrite&&file==YM_SETTINGS_FILE)return false;if((file.find(L".before-auto-recovery-")!=std::wstring::npos||file.find(L".before-backup-replacement-")!=std::wstring::npos)&&++archiveAttempts==failArchiveAt)return false;files[file]=value;++writes;return true;}
-static bool sgWriteFileAtomicFlags(const std::wstring& file,const std::string& value,bool durable,const std::function<void()>& prepare=nullptr,const std::function<bool()>& current={}){
+static bool sgWriteFileAtomicFlags(const std::wstring& file,const std::string& value,bool durable,const std::function<void()>& prepare=nullptr,const std::function<bool()>& current={},BY_HANDLE_FILE_INFORMATION* installed=nullptr){
+ if(installed)*installed={};
  if(!durable)throw std::runtime_error("runtime input settings lost durable write");if(current&&!current())return false;if(prepare)prepare();if(current&&!current())return false;return sgWriteFileAtomic(file,value);
 }
 static unsigned long long GetTickCount64(){
@@ -1323,7 +1458,7 @@ static void appendNativeLifecycleLog(const char* name,const json& row){
 static bool sgStaticScanEnabled(const json&){return false;}
 static void sgStaticScanPreference(bool){effect("sleep");}
 // External wallpaper owner is an inert port in this settings-only consumer.
-static void steamWallpaperForegroundPreference(const json&){effect("wallpaper-preference");}
+static void steamWallpaperForegroundPreference(bool=false){effect("wallpaper-preference");}
 static void steamControllerCursorConfigure(const json&){effect("steam-controller-cursor");}
 static void steamMenuGameConfigure(const json&){effect("steam-menu-game");}
 static bool fxSoundRecoveryEnabled(){return false;}

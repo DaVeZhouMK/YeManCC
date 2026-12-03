@@ -13,6 +13,7 @@ struct ExternalPriorityRuntime {
     std::string state="off", reason="policy-disabled", externalRoot, builtinRoot, builtinLocation;
     ymcc::externalpad::VisibilityDebt debt;
     ymcc::externalpad::Arbitration arbitration;
+    ymcc::externalpad::Arbitration uiArbitration;
     ULONGLONG nextTick=0, retryAt=0, auditAt=0, discoveryAt=0;
     ULONGLONG ledgerReadRetryAt=0;
     DWORD ledgerReadRetryDelayMs=1000;
@@ -33,7 +34,13 @@ struct ExternalPriorityRuntime {
 static void gamepadResetNativeState(bool requireRelease);
 static std::mutex g_externalPriorityMx;
 static ExternalPriorityRuntime g_externalPriority;
-static std::atomic<bool> g_externalPriorityPolicyEnabled{false};
+struct ExternalPriorityUiInput {
+    unsigned slot=4, topology=0;
+    uint64_t power=0;
+    ULONGLONG deadline=0;
+    std::string path;
+};
+static ExternalPriorityUiInput g_externalPriorityUiInput;
 static std::atomic<uint64_t> g_externalPrioritySettingsEpoch{0};
 static void externalPrioritySettingsChanged() noexcept {
     g_externalPrioritySettingsEpoch.fetch_add(1,std::memory_order_release);
@@ -47,9 +54,12 @@ static bool externalPriorityDesired(bool quietInactive=false){
     std::string stamp;
     const bool reuseFalse=quietInactive && r.disabledPolicyKnown && r.disabledPolicyEpoch==epoch &&
         now>=r.disabledPolicyReadAt && now-r.disabledPolicyReadAt<30000;
+    using ymcc::monitorGameRules::Notice;
+    const auto notice=quietInactive?ymSettingsInactiveNotice(now):Notice::Unavailable;
+    if(reuseFalse && notice==Notice::Quiet) return false;
     bool unchanged=false;
     const auto ownership=quietInactive
-        ? ymSettingsInactiveField("input","ownership",reuseFalse?r.disabledPolicyStamp:std::string{},stamp,unchanged)
+        ? ymSettingsInactiveField("input","ownership",reuseFalse&&notice==Notice::Unavailable?r.disabledPolicyStamp:std::string{},stamp,unchanged)
         : ymSettingsField("input","ownership");
     if(unchanged)return false;
     r.disabledPolicyKnown=false;
@@ -217,6 +227,14 @@ static bool externalPriorityPublishSource(const ymcc::externalpad::Candidate& c,
     g_externalPrioritySourcePower=c.power;
     return true;
 }
+static bool externalPriorityNativeInputOnly(){
+    return inputHostConfiguredPersona()=="disabled";
+}
+static bool externalPrioritySelectSource(DWORD connectedExternalMask){
+    return g_externalPriorityVirtualSuspended.load(std::memory_order_acquire) ||
+        (connectedExternalMask && g_externalPriorityPolicyEnabled.load(std::memory_order_acquire) &&
+         externalPriorityNativeInputOnly());
+}
 static bool externalPriorityFreshCandidate(const ymcc::externalpad::Candidate& c){
     std::vector<HidHidePhysicalIdentity> devices;
     if(!hidHideResolvePhysicalIdentities(devices))return false;
@@ -289,9 +307,9 @@ static bool externalPriorityRestore(){
     ymcc::externalpad::VisibilityDebt clean;
     return externalPriorityCommit(clean);
 }
-static void externalPriorityEnd(const char* reason){
+static void externalPriorityEnd(const char* reason,bool keepVerifiedSource=false){
     auto& r=g_externalPriority;r.returning=true;r.active=false;r.takingOver=false;
-    g_externalPrioritySourceMask=0;g_externalPrioritySourceDeadline=0;
+    if(!keepVerifiedSource){g_externalPrioritySourceMask=0;g_externalPrioritySourceDeadline=0;}
     externalPriorityStatus("returning",reason);
 }
 static bool externalPriorityHide(const HidHidePhysicalIdentity& builtin){
@@ -319,6 +337,68 @@ static bool externalPriorityHide(const HidHidePhysicalIdentity& builtin){
     r.builtinHidden=true;r.builtinRoot=builtin.baseContainerDeviceInstanceId;
     return externalPriorityCycle(r.builtinRoot,r.builtinLocation,false);
 }
+static void externalPriorityObserveDevices(ExternalPriorityRuntime& r,ULONGLONG now,
+        std::vector<HidHidePhysicalIdentity>& builtins,std::vector<ymcc::externalpad::Candidate>& externals){
+    std::vector<HidHidePhysicalIdentity> devices;
+    const auto topology=g_xinputTopologyEpoch.load(std::memory_order_acquire);
+    if(now>=r.discoveryAt || r.discoveryTopology!=topology){
+        r.discoveryAt=now+2000;r.discoveryTopology=topology;r.discovered.clear();
+        if(hidHideResolvePhysicalIdentities(devices))for(const auto& c:devices){
+            if(!c.resolved || hidHideIsVirtualIdentity(c.deviceInstanceId,c.baseContainerDeviceInstanceId))continue;
+            const auto root=hidHideUpper(c.baseContainerDeviceInstanceId);
+            const auto locations=msiForegroundIsolationLocations(c.baseContainerDeviceInstanceId);
+            if(locations.empty())continue;
+            // This owner only reads connector properties. Keep the legacy
+            // helper contract intact for its other consumers.
+            const int port=root.rfind("USB\\",0)==0?externalPriorityUsbPortKindWithEvidence(c.baseContainerDeviceInstanceId,nullptr,0):-1;
+            const bool internal=externalPriorityMsiBuiltin(c) || externalPriorityRogXboxBuiltin(c) || port==0;
+            r.discovered.push_back({c,hidHideUpper(W2U(locations.front())),internal,!internal && (port==1 || root.rfind("BTH",0)==0)});
+        }
+    }
+    json observed=json::array();
+    for(const auto& d:r.discovered)observed.push_back({{"root",d.source.baseContainerDeviceInstanceId},
+        {"instance",d.source.deviceInstanceId},{"location",d.location},{"vid",d.source.vendorId},{"pid",d.source.productId},
+        {"role",d.internal?"builtin":(d.external?"external":"unknown")}});
+    const auto signature=observed.dump();
+    if(signature!=r.lastDiscoverySignature){
+        r.lastDiscoverySignature=signature;
+        appendNativeLifecycleLog("external-controller-priority-topology",{{"devices",observed},
+            {"deviceClass",g_machineIdentity.deviceClass},{"builtinAuthority","known-board-plus-exact-MSI-or-ROG-Xbox-model-or-entire-internal-USB-port-chain"},
+            {"slotAndBrandAloneAccepted",false},{"powerGeneration",currentPowerGeneration()}});
+    }
+
+    for(const auto& d:r.discovered){
+        if(d.internal){builtins.push_back(d.source);continue;}
+        unsigned slot=4,readTopology=0;uint64_t readPower=0;
+        if(d.external && externalPrioritySlot(d.source,slot,&readTopology,&readPower))
+            externals.push_back({hidHideUpper(d.source.baseContainerDeviceInstanceId),d.location,slot,true,true,true,readTopology,readPower});
+    }
+}
+static void externalPriorityPublishUi(ExternalPriorityRuntime& r,ULONGLONG now,
+        const std::vector<ymcc::externalpad::Candidate>& externals){
+    const auto decision=r.uiArbitration.observe(true,true,currentPowerGeneration(),now,externals);
+    std::string path;
+    if(decision.available)for(const auto& device:r.discovered){
+        if(device.external && hidHideUpper(device.source.baseContainerDeviceInstanceId)==decision.selected.root &&
+            device.location==decision.selected.location){path=device.source.baseContainerDevicePath;break;}
+    }
+    std::lock_guard<std::mutex> lock(g_gamepadReadMx);
+    auto& input=g_externalPriorityUiInput;
+    if(path.empty() || decision.selected.topology!=g_xinputTopologyEpoch.load(std::memory_order_acquire) ||
+        decision.selected.power!=currentPowerGeneration() || g_powerLifecycle.load()!=PowerLifecycle::Ready){
+        input={};return;
+    }
+    input={decision.selected.slot,decision.selected.topology,decision.selected.power,now+1200,std::move(path)};
+}
+static unsigned externalPriorityUiSlot(DWORD physicalMask,ULONGLONG now){
+    const auto& input=g_externalPriorityUiInput;
+    if(!g_externalPriorityPolicyEnabled.load(std::memory_order_acquire) || !g_inputReady.load(std::memory_order_acquire) ||
+        g_powerLifecycle.load()!=PowerLifecycle::Ready || input.slot>=4 || now>input.deadline ||
+        input.topology!=g_xinputTopologyEpoch.load(std::memory_order_acquire) || input.power!=currentPowerGeneration() ||
+        !(physicalMask & (1u<<input.slot)))return 4;
+    const auto& path=g_axisCalibrationXinputKeys[input.slot];
+    return path && _stricmp(path->c_str(),input.path.c_str())==0 ? input.slot : 4;
+}
 static void externalControllerPriorityMaintenanceImpl(){
     std::unique_lock<std::mutex> lock(g_externalPriorityMx,std::try_to_lock);if(!lock.owns_lock())return;
     auto& r=g_externalPriority;const auto now=GetTickCount64();if(now<r.nextTick)return;r.nextTick=now+500;
@@ -332,7 +412,9 @@ static void externalControllerPriorityMaintenanceImpl(){
         r.power==currentPowerGeneration();
     const bool enabledNow=externalPriorityDesired(quietInactive);
     g_externalPriorityPolicyEnabled.store(enabledNow,std::memory_order_release);
-    if(r.enabled!=enabledNow){r.enabled=enabledNow;r.returnCycleAttempts=0;r.lastAttemptRoot.clear();r.lastAttemptLocation.clear();r.arbitration.reset();g_externalPriorityRevision.fetch_add(1,std::memory_order_release);}
+    if(r.enabled!=enabledNow){r.enabled=enabledNow;r.returnCycleAttempts=0;r.lastAttemptRoot.clear();r.lastAttemptLocation.clear();r.arbitration.reset();r.uiArbitration.reset();
+        {std::lock_guard<std::mutex> sampleLock(g_gamepadReadMx);g_externalPriorityUiInput={};}
+        g_externalPriorityRevision.fetch_add(1,std::memory_order_release);}
     if(r.power!=currentPowerGeneration()){r.power=currentPowerGeneration();r.returnCycleAttempts=0;r.auditAt=0;r.discoveryAt=0;r.lastAttemptRoot.clear();r.lastAttemptLocation.clear();}
     if(r.storeInvalid)return; // Invalid ownership records are never repaired or cleared here.
     if(!r.loaded){
@@ -370,7 +452,18 @@ static void externalControllerPriorityMaintenanceImpl(){
         // Sleep doesn't destroy the preference or manufacture an unplug.
         if(r.active)externalPriorityStatus("suspended","power-not-ready");return;
     }
-    if(!hardwareWriteAllowed()){externalPriorityStatus("waiting","hardware-write-gate-closed");return;}
+    const bool preferNativeExternal=r.enabled && externalPriorityNativeInputOnly();
+    const bool canWrite=hardwareWriteAllowed();
+    std::vector<HidHidePhysicalIdentity> builtins;
+    std::vector<ymcc::externalpad::Candidate> externals;
+    if(r.enabled && !inputHostExitFenceRaised()){
+        externalPriorityObserveDevices(r,now,builtins,externals);
+        externalPriorityPublishUi(r,now,externals);
+    }
+    if(!canWrite && (!preferNativeExternal || r.active || r.returning || r.takingOver || r.cycleProcess ||
+        g_externalPriorityVirtualSuspended.load(std::memory_order_acquire) || externalPriorityHasDebt(r.debt))){
+        externalPriorityStatus("waiting","hardware-write-gate-closed");return;
+    }
     if(r.cycleProcess){
         const auto wait=WaitForSingleObject(r.cycleProcess,0);
         if(wait!=WAIT_OBJECT_0){
@@ -395,6 +488,8 @@ static void externalControllerPriorityMaintenanceImpl(){
         else r.cycleReturnVerified=true;
     }
     if(r.returning){
+        const bool keepSource=preferNativeExternal &&
+            g_externalPrioritySourceMask.load(std::memory_order_acquire)!=0;
         if(r.releasePending){
             if(inputHostHasLocalLifecycleState() || g_inputHostReleaseQuarantined){
                 externalPriorityStatus("degraded","virtual-release-still-unverified");return;
@@ -404,55 +499,31 @@ static void externalControllerPriorityMaintenanceImpl(){
         if(now<r.retryAt)return;r.retryAt=now+3000;
         if(!externalPriorityRestore()){externalPriorityStatus("degraded","owned-visibility-return-unverified");return;}
         if(r.cycleProcess)return;
-        r.returning=false;r.arbitration.reset();r.retryAt=now+3000;
-        g_externalPriorityVirtualSuspended=false;g_externalPrioritySourceMask=0;
+        r.returning=false;r.retryAt=now+3000;
+        if(!keepSource){r.arbitration.reset();g_externalPrioritySourceMask=0;}
+        g_externalPriorityVirtualSuspended=false;
         {std::lock_guard<std::mutex> bus(g_inputCaptureBusTickMx);inputCaptureRefreshRealStickSettings(true);}
         gamepadResetNativeState(true);
         // Original source identity admission resumes; no external identity is installed into it.
         xinputSlotsRequestIdentityReprobe(0xFu,"external-priority-return");
-        msiNativeForegroundUiEvent(true);
+        if(!keepSource)msiNativeForegroundUiEvent(true);
         externalPriorityStatus(r.enabled?"waiting":"off",r.enabled?"waiting-external-controller":"policy-disabled");return;
     }
     if(!r.enabled){
         if(r.active || g_externalPriorityVirtualSuspended.load())externalPriorityEnd("policy-disabled");
-        else externalPriorityStatus("off","policy-disabled");return;
-    }
-    if(!externalPriorityKnownHandheld()){externalPriorityStatus("waiting","builtin-capability-unavailable");return;}
-    if(now<r.retryAt)return;
-    std::vector<HidHidePhysicalIdentity> devices;
-    const auto topology=g_xinputTopologyEpoch.load(std::memory_order_acquire);
-    if(now>=r.discoveryAt || r.discoveryTopology!=topology){
-        r.discoveryAt=now+2000;r.discoveryTopology=topology;r.discovered.clear();
-        if(hidHideResolvePhysicalIdentities(devices))for(const auto& c:devices){
-            if(!c.resolved || hidHideIsVirtualIdentity(c.deviceInstanceId,c.baseContainerDeviceInstanceId))continue;
-            const auto root=hidHideUpper(c.baseContainerDeviceInstanceId);
-            const auto locations=msiForegroundIsolationLocations(c.baseContainerDeviceInstanceId);
-            if(locations.empty())continue;
-            // This owner only reads connector properties. Keep the legacy
-            // helper contract intact for its other consumers.
-            const int port=root.rfind("USB\\",0)==0?externalPriorityUsbPortKindWithEvidence(c.baseContainerDeviceInstanceId,nullptr,0):-1;
-            const bool internal=externalPriorityMsiBuiltin(c) || externalPriorityRogXboxBuiltin(c) || port==0;
-            r.discovered.push_back({c,hidHideUpper(W2U(locations.front())),internal,!internal && (port==1 || root.rfind("BTH",0)==0)});
+        else {
+            if(externalPriorityNativeInputOnly() && g_externalPrioritySourceMask.exchange(0,std::memory_order_acq_rel)){
+                gamepadResetNativeState(true);
+                msiNativeForegroundUiEvent(true);
+            }
+            externalPriorityStatus("off","policy-disabled");
         }
+        return;
     }
-    json observed=json::array();
-    for(const auto& d:r.discovered)observed.push_back({{"root",d.source.baseContainerDeviceInstanceId},
-        {"instance",d.source.deviceInstanceId},{"location",d.location},{"vid",d.source.vendorId},{"pid",d.source.productId},
-        {"role",d.internal?"builtin":(d.external?"external":"unknown")}});
-    const auto signature=observed.dump();
-    if(signature!=r.lastDiscoverySignature){
-        r.lastDiscoverySignature=signature;
-        appendNativeLifecycleLog("external-controller-priority-topology",{{"devices",observed},
-            {"deviceClass",g_machineIdentity.deviceClass},{"builtinAuthority","known-board-plus-exact-MSI-or-ROG-Xbox-model-or-entire-internal-USB-port-chain"},
-            {"slotAndBrandAloneAccepted",false},{"powerGeneration",currentPowerGeneration()}});
-    }
-    std::vector<HidHidePhysicalIdentity> builtins;std::vector<ymcc::externalpad::Candidate> externals;
-    for(const auto& d:r.discovered){
-        if(d.internal){builtins.push_back(d.source);continue;}
-        unsigned slot=4,readTopology=0;uint64_t readPower=0;
-        if(d.external && externalPrioritySlot(d.source,slot,&readTopology,&readPower))
-            externals.push_back({hidHideUpper(d.source.baseContainerDeviceInstanceId),d.location,slot,true,true,true,readTopology,readPower});
-    }
+    const bool builtinAuthorized=externalPriorityKnownHandheld();
+    if(!builtinAuthorized && !preferNativeExternal){externalPriorityStatus("waiting","builtin-capability-unavailable");return;}
+    if(now<r.retryAt && !preferNativeExternal)return;
+    std::vector<HidHidePhysicalIdentity> devices;
     const bool failedStillPresent=std::any_of(externals.begin(),externals.end(),[&](const auto& c){return c.root==r.lastAttemptRoot && c.location==r.lastAttemptLocation;});
     if(!r.lastAttemptRoot.empty() && !failedStillPresent){
         if(!r.failedSourceAbsentSince)r.failedSourceAbsentSince=now;
@@ -460,7 +531,14 @@ static void externalControllerPriorityMaintenanceImpl(){
     }else r.failedSourceAbsentSince=0;
     const auto decision=r.arbitration.observe(true,true,currentPowerGeneration(),now,externals);
     r.externalPresent=decision.available;
-    if(decision.release){if(r.active || g_externalPriorityVirtualSuspended.load())externalPriorityEnd("external-disconnected");return;}
+    if(decision.release){
+        if(r.active || g_externalPriorityVirtualSuspended.load())externalPriorityEnd("external-disconnected");
+        else if(preferNativeExternal && g_externalPrioritySourceMask.exchange(0,std::memory_order_acq_rel)){
+            gamepadResetNativeState(true);
+            msiNativeForegroundUiEvent(true);
+        }
+        return;
+    }
     if(r.takingOver && now-r.takeoverSince>=8000){externalPriorityEnd("builtin-return-source-timeout");return;}
     if(!decision.available){
         if(r.active)externalPriorityStatus("holding","external-source-grace");
@@ -469,15 +547,14 @@ static void externalControllerPriorityMaintenanceImpl(){
     }
     const bool selectedChanged=r.admittedExternal.root!=decision.selected.root ||
         r.admittedExternal.location!=decision.selected.location || r.admittedExternal.slot!=decision.selected.slot;
-    if((!r.active || selectedChanged) && !externalPriorityFreshCandidate(decision.selected)){
+    if(((!preferNativeExternal && !r.active) || (r.active && selectedChanged)) && !externalPriorityFreshCandidate(decision.selected)){
+        if(preferNativeExternal)g_externalPrioritySourceDeadline=0;
         if(r.active)externalPriorityEnd("external-read-or-visibility-unverified");else externalPriorityStatus("waiting","external-read-or-visibility-unverified");return;
     }
     // The sample retains the context observed around its APIs. Never attach a
     // newer context to an old slot after a blocking read or visibility check.
     if(decision.selected.topology!=g_xinputTopologyEpoch.load(std::memory_order_acquire) ||
-        decision.selected.power!=currentPowerGeneration() || g_powerLifecycle.load()!=PowerLifecycle::Ready){
-        g_externalPrioritySourceDeadline=0;return;
-    }
+        decision.selected.power!=currentPowerGeneration() || g_powerLifecycle.load()!=PowerLifecycle::Ready)return;
     if(r.externalRoot!=decision.selected.root){gamepadResetNativeState(true);g_externalPriorityRevision.fetch_add(1,std::memory_order_release);}
     if(r.admittedExternal.root!=decision.selected.root || r.admittedExternal.location!=decision.selected.location || r.admittedExternal.slot!=decision.selected.slot){
         appendNativeLifecycleLog("external-controller-priority-source",{{"root",decision.selected.root},
@@ -486,7 +563,9 @@ static void externalControllerPriorityMaintenanceImpl(){
             {"powerGeneration",currentPowerGeneration()},{"steamConsumptionProven",false}});
     }
     r.externalRoot=decision.selected.root;r.admittedExternal=decision.selected;
+    const bool firstNativePreference=preferNativeExternal && !g_externalPrioritySourceMask.load(std::memory_order_acquire);
     if(!externalPriorityPublishSource(decision.selected,now))return;
+    if(firstNativePreference)msiNativeForegroundUiEvent(true);
     if(r.active){
         if(now>=r.auditAt){
             r.auditAt=now+5000;HidHideVisibilitySnapshot snap;
@@ -502,6 +581,13 @@ static void externalControllerPriorityMaintenanceImpl(){
         externalPriorityStatus("active","external-ready-builtin-hidden-virtual-removed");return;
     }
     if(!r.takingOver){
+        if(!builtinAuthorized || !canWrite){
+            externalPriorityStatus("waiting",builtinAuthorized?"hardware-write-gate-closed":"builtin-capability-unavailable");return;
+        }
+        if(preferNativeExternal && msiNativeForegroundExternalPriorityReturnPending()){
+            externalPriorityStatus("waiting","native-isolation-return-pending");return;
+        }
+        if(now<r.retryAt)return;
         if(r.lastAttemptRoot==decision.selected.root && r.lastAttemptLocation==decision.selected.location){
             externalPriorityStatus("degraded","takeover-attempt-held-until-reconnect-policy-toggle-or-power");return;
         }
@@ -509,6 +595,9 @@ static void externalControllerPriorityMaintenanceImpl(){
         const auto selectedBuiltin=builtins.front();
         const auto locations=msiForegroundIsolationLocations(selectedBuiltin.baseContainerDeviceInstanceId);
         if(locations.empty() || msiForegroundIsolationBorrowBusy()){externalPriorityStatus("waiting","builtin-visibility-owner-busy");return;}
+        if(preferNativeExternal && !externalPriorityFreshCandidate(decision.selected)){
+            externalPriorityStatus("waiting","external-visibility-unverified-no-takeover");return;
+        }
         r.builtinRoot=selectedBuiltin.baseContainerDeviceInstanceId;r.builtinLocation=W2U(locations.front());
         r.lastAttemptRoot=decision.selected.root;r.lastAttemptLocation=decision.selected.location;
         r.takingOver=true;r.takeoverSince=now;
@@ -536,8 +625,11 @@ static void externalControllerPriorityMaintenanceImpl(){
     }
     r.takingOver=false;r.cycleReturnVerified=false;r.returnCycleAttempts=0;
     if(builtins.size()!=1 || !externalPriorityDesired() || !externalPriorityFreshCandidate(decision.selected) ||
-        g_powerLifecycle.load()!=PowerLifecycle::Ready || !externalPriorityHide(builtins.front())){
+        g_powerLifecycle.load()!=PowerLifecycle::Ready){
         externalPriorityEnd("takeover-failed-returning-own-paths");return;
+    }
+    if(!externalPriorityHide(builtins.front())){
+        externalPriorityEnd("takeover-failed-returning-own-paths",preferNativeExternal);return;
     }
     r.nextTick=0;externalPriorityStatus("taking-over","waiting-builtin-port-refresh");
 }
@@ -549,6 +641,7 @@ static void externalControllerPriorityMaintenance() noexcept {
         try {
             std::lock_guard<std::mutex> lock(g_externalPriorityMx);
             auto& r=g_externalPriority;r.nextTick=GetTickCount64()+3000;
+            {std::lock_guard<std::mutex> sampleLock(g_gamepadReadMx);g_externalPriorityUiInput={};}
             g_externalPrioritySourceDeadline=0;
             if(r.takingOver){
                 g_externalPriorityVirtualSuspended=true;

@@ -49,6 +49,9 @@ static void resetRoute(const json& rules, const json& input = baseInput()) {
     g_frontendButtonPulse.clear();fixtureSendInputs.clear();fixtureSendCount=UINT_MAX;
     g_inputHostProcess=reinterpret_cast<HANDLE>(1);
     fixtureSteamAttempts=0;fixtureSteamThrows=false;fixtureSteamRequests.clear();fixtureSteamBeforeSend={};
+    fixtureSteamAfterSend={};fixtureSteamSession={L"fixture-steam",42,0,43};
+    fixtureDeckyEnabled=fixtureDeckyModeDemand=true;fixtureDeckyFenced=g_aiFanMockSession.isolated=false;
+    fixtureDeckyRefreshes=fixtureDeckyChecks=0;fixtureDeckyMenuDiagnostic=nullptr;
     fixtureSteamResult={{"ok",true},{"mutated",true},{"keyDelivered",true},{"runtimeAccepted",false},
         {"response","key-delivered-no-menu-state-change"},{"menuTarget",{{"source","steam-game-overlay"}}}};
     ymcc::qamfollowup::abandon(ymcc::qamfollowup::snapshot());
@@ -206,8 +209,17 @@ static uint64_t activateProducer(OemProducerId id) {
     }
     return generation;
 }
+#if defined(YMCC_ROG_CLICK_POWER_SOURCE)
+static void rogOemKeyParse(const BYTE* data,size_t len,uint64_t generation) {
+    ymcc::sleeppower::SharedPowerV1 power;
+    (void)captureSharedPowerLifecycle(power);
+    rogOemKeyParse(data,len,generation,power);
+}
+#endif
 static void producerSample(OemProducerId id, uint64_t mask, uint64_t expected=0) {
     const uint64_t generation=expected ? expected : g_oemProducerGenerations[static_cast<size_t>(id)].load();
+    ymcc::sleeppower::SharedPowerV1 observationPower;
+    (void)captureSharedPowerLifecycle(observationPower);
     BYTE data[64]{};
     switch (id) {
         case OemProducerId::Legion:
@@ -220,29 +232,29 @@ static void producerSample(OemProducerId id, uint64_t mask, uint64_t expected=0)
             if(mask&kOemBitLegionM3) data[20]|=0x04;
             if(mask&kOemBitLegionFrontL) data[18]|=0x80;
             if(mask&kOemBitLegionFrontR) data[18]|=0x40;
-            legionBackParse(data,sizeof(data),generation); break;
+            legionBackParse(data,sizeof(data),generation,&observationPower); break;
         case OemProducerId::LegionS:
             // Windows unnumbered report-ID 0 precedes the HC payload.
             if(mask&kOemBitLegionL) data[3]|=kLegionSBackBitLeft;
             if(mask&kOemBitLegionR) data[3]|=kLegionSBackBitRight;
             if(mask&kOemBitLegionFrontL) data[1]|=0x01;
             if(mask&kOemBitLegionFrontR) data[1]|=0x02;
-            legionSBackParse(data,sizeof(data),generation); break;
+            legionSBackParse(data,sizeof(data),generation,&observationPower); break;
         case OemProducerId::Gpd:
             if(mask&kOemBitL4) data[9]=kGpdBackMask;
             if(mask&kOemBitR4) data[10]=kGpdBackMask;
-            gpdBackParse(data,sizeof(data),generation); break;
+            gpdBackParse(data,sizeof(data),generation,&observationPower); break;
         case OemProducerId::OneX: {
             data[0]=kOnexBackBtnCmd; data[1]=data[62]=kOnexBackFrame;
             const uint64_t special=g_onexBack.desc.role21Orange ? kOemBitOrange : kOemBitSpecial;
             const std::pair<uint64_t,BYTE> buttons[]={{kOemBitL4,kOnexBackL4Id},{kOemBitR4,kOnexBackR4Id},{special,kOnexBackSpecialId},{kOemBitKeyboard,kOnexBackKeyboardId}};
             for (const auto& button:buttons) {
                 data[6]=button.second; data[12]=(mask&button.first) ? 1 : 0;
-                onexBackParse(data,sizeof(data),generation);
+                onexBackParse(data,sizeof(data),generation,&observationPower);
             }
             break;
         }
-        case OemProducerId::Msi: (void)msiDinputShortcutPublish(mask,generation); break;
+        case OemProducerId::Msi: (void)msiDinputShortcutPublish(mask,generation,&observationPower); break;
         default: break;
     }
 }
@@ -464,6 +476,103 @@ static void nativeOemUiMailboxCases() {
         check(g_shortcutActionMailbox.claim(id,GetTickCount64()).empty(),"UI failed request stays revoked across later guard copies "+boundary);
         check(g_shortcutActionMailbox.complete(id,outcome,GetTickCount64(),nativeShortcutUnixMs()).empty(),"cancelled UI request cannot fabricate a successful result "+boundary);
     }
+    std::string stalePower;
+    for (const bool notification:{true,false}) {
+        const std::string edge=notification?"notification-sequence":"suspend-serial";
+        const auto advance=[&]{if(notification)++fixtureNotificationSequence;else ++fixtureSuspendSerial;};
+        prepare(0,false,"disabled");g_curW=0;deliver(0,true);
+        check(fixtureJobs.size()==1,"UI actual dispatch holds one queued request before "+edge);
+        advance();flushJobs();
+        if(!fixtureShortcutActionRequests.empty())stalePower+=" queued/"+edge;
+        deliver(0,false);tick(0,fixtureTick+1);
+        const auto current=issue(0,false,"fresh-after/"+edge);const auto id=current["id"].get<std::string>();
+        ymcc::sleeppower::SharedPowerV1 uiOrigin;
+        check(captureSharedPowerLifecycle(uiOrigin)&&current.contains("powerScope")&&
+            current["powerScope"]==json::array({uiOrigin.generation,uiOrigin.suspendSerial,uiOrigin.observedNotificationSequence}),
+            "ordinary UI request carries its exact original public power scope "+edge);
+        ++fixturePublicationRevision;
+        check(g_shortcutActionMailbox.claim(id,GetTickCount64())==current,"same-scope publication preserves actual UI claim "+edge);
+        advance();
+        if(!g_shortcutActionMailbox.claim(id,GetTickCount64()).empty())stalePower+=" claim/"+edge;
+        if(!g_shortcutActionMailbox.complete(id,outcome,GetTickCount64(),nativeShortcutUnixMs()).empty())stalePower+=" result/"+edge;
+    }
+    check(stalePower.empty(),"UI new public power boundary must revoke old queued, issued and claimed work:"+stalePower);
+    prepare(0,false,"disabled");
+    const auto emitTdp=[] {
+        ymcc::sleeppower::SharedPowerV1 power;
+        captureSharedPowerLifecycle(power);
+        return nativeShortcutTdpEvent(1,power);
+    };
+    const auto tdp=emitTdp();
+    check(tdp.value("delta",0)==1&&tdp.contains("feedbackId"),"TDP adjustment has an actual Native ticket");
+    ymcc::sleeppower::SharedPowerV1 tdpOrigin;
+    check(captureSharedPowerLifecycle(tdpOrigin)&&tdp.contains("powerScope")&&
+        tdp["powerScope"]==json::array({tdpOrigin.generation,tdpOrigin.suspendSerial,tdpOrigin.observedNotificationSequence}),
+        "TDP event carries its exact original public power scope");
+    const auto tdpId=tdp["feedbackId"].get<std::string>();
+    ++fixturePublicationRevision;
+    check(!g_shortcutActionMailbox.claim(tdpId,GetTickCount64()).empty(),"same-scope publication preserves TDP claim");
+    ++fixtureSuspendSerial;
+    const auto staleTdp=g_shortcutActionMailbox.claim(tdpId,GetTickCount64());
+    const auto staleTdpResult=g_shortcutActionMailbox.complete(tdpId,outcome,GetTickCount64(),nativeShortcutUnixMs());
+    check(staleTdp.empty()&&staleTdpResult.empty(),"TDP old ticket and feedback revoked together on same-generation suspend");
+    g_powerLifecycle=PowerLifecycle::Suspended;
+    const auto suspendedTdp=emitTdp();
+    g_powerLifecycle=PowerLifecycle::Ready;
+    check(suspendedTdp.value("delta",1)==0&&!suspendedTdp.contains("feedbackId")&&!suspendedTdp.contains("powerScope"),
+        "TDP while suspended never emits an adjustment or scope");
+    const auto nextTdp=emitTdp();
+    check(nextTdp.value("delta",0)==1&&nextTdp.contains("feedbackId")&&
+        !g_shortcutActionMailbox.claim(nextTdp["feedbackId"].get<std::string>(),GetTickCount64()).empty(),"fresh TDP adjustment claims on current Ready");
+    std::string blockedAfterWake;
+    for(const bool notification:{true,false}) {
+        const std::string edge=notification?"notification-sequence":"suspend-serial";
+        prepare(0,false,"disabled");
+        const auto oldUi=issue(0,false,"mailbox-before/"+edge);
+        const auto oldUiId=oldUi["id"].get<std::string>();
+        check(g_shortcutActionMailbox.claim(oldUiId,GetTickCount64())==oldUi,"old UI request is claimed before sleep "+edge);
+        for(unsigned n=1;n<16;++n)check(emitTdp().contains("feedbackId"),"old scoped TDP ticket occupies slot "+std::to_string(n)+" "+edge);
+        ++fixturePublicationRevision;
+        check(emitTdp().value("delta",1)==0&&g_shortcutActionMailbox.size()==16,
+            "same-scope publication cannot evict existing live mailbox capacity "+edge);
+        if(notification)++fixtureNotificationSequence;else ++fixtureSuspendSerial;
+        if(notification){
+            deliver(0,false);tick(0,fixtureTick+1);deliver(0,true);flushJobs();
+            if(fixtureShortcutActionRequests.size()!=2)blockedAfterWake+=" UI/"+edge;
+        }else{
+            if(!emitTdp().contains("feedbackId"))blockedAfterWake+=" TDP/"+edge;
+        }
+        check(g_shortcutActionMailbox.complete(oldUiId,outcome,GetTickCount64(),nativeShortcutUnixMs()).empty(),
+            "old claimed result never posts after the mailbox power boundary "+edge);
+    }
+    check(blockedAfterWake.empty(),"new current press must not wait for revoked mailbox slots to expire:"+blockedAfterWake);
+    prepare(0,false,"disabled");
+    check(nativeYmccShortcutEmit("power.tdpAdjust",1)&&fixtureJobs.size()==1,"actual TDP route queued in prior public scope");
+    ++fixtureNotificationSequence;flushJobs();
+    check(fixtureDeltas.empty()&&g_shortcutActionMailbox.size()==0,"queued TDP cannot use a later public scope to issue or emit");
+    check(nativeYmccShortcutEmit("power.tdpAdjust",1)&&fixtureJobs.size()==1,"fresh TDP route queues after scope revocation");
+    ++fixturePublicationRevision;flushJobs();
+    check(fixtureDeltas==std::vector<int>{1}&&g_shortcutActionMailbox.size()==1,"current queued TDP issues once after publication refresh");
+#if defined(YMCC_NATIVE_TDP_ROUTES)
+    for(bool window:{false,true}) {
+        prepare(0,false,"disabled");
+        if(!window) {
+            fixtureInput["buttonMapping"]["rules"].erase("shortcutRules");
+            fixtureInput["revision"]=fixtureInput["revision"].get<long long>()+1;
+            GamepadSerialEvent::rulesPublished();
+            fixtureTick+=NATIVE_KEYBOARD_SHORTCUT_REFRESH_MS+1;
+            nativeKeyboardShortcutsRefresh(fixtureTick);
+            check(nativeShortcutLegacyDefaultAllowed("tdpShortcut",g_tdpShortcut),"first-run settings retain the original default TDP binding");
+        }
+        const auto press=[&]{if(window)fixtureWindowTdp(1);else nativeAdjustTdp(1);};
+        const std::string route=window?"window":"default";
+        press();check(fixtureJobs.size()==1,"actual "+route+" TDP route queues the press");
+        ++fixtureSuspendSerial;flushJobs();
+        check(fixtureDeltas.empty()&&g_shortcutActionMailbox.size()==0,"actual "+route+" TDP route retires the old press before signing");
+        press();flushJobs();
+        check(fixtureDeltas==std::vector<int>{1}&&g_shortcutActionMailbox.size()==1,"actual "+route+" TDP route resumes on a fresh press");
+    }
+#endif
     prepare(0,true,"disabled");const auto concurrent=issue(0,true,"shared-copy");const auto concurrentId=concurrent["id"].get<std::string>();
     g_inputReleaseRequired=true;
     auto first=std::async(std::launch::async,[&]{return g_shortcutActionMailbox.claim(concurrentId,GetTickCount64());});
@@ -476,6 +585,17 @@ static void nativeOemUiMailboxCases() {
     check(capacity.issue("monitor.toggle",{{"operation","toggle"}},1,1,1000,100000,[]{return true;}).empty(),"original mailbox capacity rejects seventeenth pending request");
     check(!capacity.issue("monitor.toggle",{{"operation","toggle"}},1,1,31000,130000,[]{return true;}).empty()&&capacity.size()==1,
         "original mailbox TTL reclaims expired entries without a new timer");
+    using PowerScope=ymcc::ShortcutActionMailbox::PowerScope;
+    const PowerScope currentScope{7,13,29};
+    const auto currentTicket=capacity.issueResultTicket("power.tdpAdjust",currentScope,1,31001,130001,[]{return true;});
+    check(currentTicket.contains("id")&&capacity.size()==1,"new scope replaces exhausted old scope without reusing its ids");
+    for (const auto delayed:{PowerScope{6,13,29},PowerScope{7,12,29},PowerScope{7,13,28}}) {
+        const auto old=capacity.issue("monitor.toggle",{{"operation","toggle"}},delayed,1,31002,130002,[]{return true;});
+        check(old.empty()&&capacity.size()==1,"late issuer cannot clear the current mailbox after crossing a public boundary");
+    }
+    const auto currentTicketId=currentTicket["id"].get<std::string>();
+    check(capacity.claim(currentTicketId,31003)==currentTicket&&!capacity.complete(currentTicketId,outcome,31004,130004).empty(),
+        "ticket in current public scope remains usable after late issuers");
 }
 #ifdef YMCC_SHORTCUT_TOKEN_INTERLEAVE
 static void sampledTokenWindowCases(){
@@ -560,9 +680,9 @@ static void sampledTokenIndependentFenceCases(){
 #endif
 
 #ifdef YMCC_SHORTCUT_OEM_DEMAND
-using DemandEvaluator=void(*)(WORD,const XINPUT_GAMEPAD&,ULONGLONG,bool,const uint64_t*,bool,uint64_t,const OemProducerTokens*,const ymcc::input::desktopFunction::Edge*);
+using DemandEvaluator=decltype(&nativeKeyboardShortcutsEvaluate);
 static void demandEval(DemandEvaluator fn,WORD buttons=0,ULONGLONG now=0,bool allowed=true,const uint64_t* receipt=nullptr){
- fn(buttons,XINPUT_GAMEPAD{},now?now:fixtureTick,allowed,receipt,false,0,nullptr,nullptr);
+ fn(buttons,XINPUT_GAMEPAD{},now?now:fixtureTick,allowed,receipt,false,0,nullptr,nullptr,nullptr,nullptr);
 }
 static json demandOwn(const char* source="controller",const char* code="a",const char* trigger="press"){
  auto r=rule("os.openTouchKeyboard","unused",trigger,source,code);r["params"]=json::object();return r;
@@ -602,6 +722,47 @@ static void demandReadCases(DemandEvaluator fn,bool optimized){
 static void shortcutOemDemandCases(){demandReadCases(nativeKeyboardShortcutsEvaluate,true);}
 #endif
 
+static void nativeOemQueuedPowerCases() {
+    const auto setup = [](const char* trigger) {
+        resetRoute(json::array({producerRule("l4", trigger)}));
+        fixtureCustomLibraryOwner = false; g_inputReleaseRequired = false;
+        g_machineIdentity.family = YmccFamily::OneXPlayer;
+        g_machineIdentity.deviceClass = "HandheldCompanion.Devices.OneXPlayerMini";
+        const auto generation = activateProducer(OemProducerId::OneX);
+        tick(0, fixtureTick);
+        producerSample(OemProducerId::OneX, 0); nativeOemProducerDrain();
+        return generation;
+    };
+    const auto report = [](uint64_t mask, ULONGLONG elapsed) {
+        fixtureTick += elapsed;
+        producerSample(OemProducerId::OneX, mask);
+        nativeOemProducerDrain();
+    };
+    for (const bool notification : {false, true}) {
+        const auto generation = setup("press");
+        report(kOemBitL4, 20);
+        check(fixtureJobs.size() == 1 && fixtureOwnActions.empty(), "pre-suspend OEM action reaches the original serial queue");
+        if (notification) ++fixtureNotificationSequence; else ++fixtureSuspendSerial;
+        flushJobs();
+        check(fixtureOwnActions.empty() && fixtureJobs.empty(), "same-generation public revocation cancels a queued OEM action");
+        report(0, 20); report(kOemBitL4, 20); flushJobs();
+        check(oemProducerCurrent(OemProducerId::OneX, generation) && fixtureOwnActions.size() == 1,
+            "fresh press recovers through the same OEM owner after serial cancellation");
+    }
+    const auto generation = setup("hold");
+    report(kOemBitL4, 20);
+    fixtureTick += 499; tick(0, fixtureTick); flushJobs();
+    check(fixtureOwnActions.empty(), "pre-suspend hold has not reached its ordinary threshold");
+    ++fixtureSuspendSerial;
+    report(kOemBitL4, 50); tick(0, fixtureTick); flushJobs();
+    check(fixtureOwnActions.empty(), "a current report of the held key cannot complete the pre-suspend hold");
+    report(0, 20); report(kOemBitL4, 20);
+    fixtureTick += 499; tick(0, fixtureTick); flushJobs();
+    check(fixtureOwnActions.empty(), "fresh OEM hold does not inherit elapsed time");
+    ++fixtureTick; tick(0, fixtureTick); flushJobs();
+    check(oemProducerCurrent(OemProducerId::OneX, generation) && fixtureOwnActions.size() == 1,
+        "fresh OEM hold reaches the original threshold and runs exactly once without restart");
+}
 static void nativeOemQueuedOwnerCases() {
     for (const std::string persona : {"disabled", "steamdeck"}) {
         for (int source = 0; source < 3; ++source) for (const bool mixed : {true, false}) {
@@ -2453,8 +2614,10 @@ static void nativeOemVirtualGestureCases() {
         if(std::string(boundary)=="recording")g_shortcutRecordingActive=true;
         if(std::string(boundary)=="power")++fixturePowerGeneration;
         if(std::string(boundary)=="writer")fixtureWriterAllowed=false;
-        if(std::string(boundary)=="exit")g_exitRequested=true;
-        check(fixtureVirtualRear()==3,std::string("revoked qualification cannot create new output ownership: ")+boundary);
+        const bool exiting=std::string(boundary)=="exit";
+        if(exiting)g_exitRequested=true;
+        check(fixtureVirtualRear()==((exiting||std::string(boundary)=="power")?0:3),std::string("revoked qualification cannot create new output ownership: ")+boundary);
+        if(exiting)check(!g_oemVirtualReservationsActive.load(),"exit rejects the frame without reserving the held input");
         g_shortcutRecordingActive=false;g_exitRequested=false;fixtureWriterAllowed=true;fixturePowerGeneration=savedPower;
     }
     auto mixed=producerRule("legionr");mixed["inputs"].push_back({{"source","keyboard"},{"code","KeyQ"}});
@@ -2469,7 +2632,8 @@ static void nativeOemVirtualGestureCases() {
 
     setup(mixed);producerSample(OemProducerId::Legion,kOemBitLegionR);fixtureDesktopDown.insert('Q');
     fixtureVirtualAsyncInterleave=[] {++fixturePowerGeneration;};
-    check(fixtureVirtualRear()==3,"power change during desktop member observation rejects mixed-version reservation");
+    check(fixtureVirtualRear()==0,"power change during desktop member observation discards the stale frame");
+    check(!g_oemVirtualReservationsActive.load(),"discarded frame cannot establish a mixed-version reservation");
 
     setup();producerSample(OemProducerId::Legion,kOemBitLegionR);check(fixtureVirtualRear()==0,"held-revoke control establishes source reservation");
     ++fixturePowerGeneration;g_shortcutRecordingActive=true;
@@ -2569,6 +2733,72 @@ static void nativeOemVirtualKeyboardMsiCases(bool tail=false) {
 
 static void nativeOemVirtualSourceLifeCases() {
 #if defined(YMCC_VIRTUAL_POLICY_SOURCE)
+#if defined(YMCC_HID_READ_SLOT_SOURCE)
+    for (bool goS : {false,true}) {
+        resetRoute(json::array());
+        const auto id=goS?OemProducerId::LegionS:OemProducerId::Legion;
+        activateProducer(id);
+        auto& session=goS?g_legionSBack:g_legionBack;
+        const auto start=goS?legionSBackStartRead:legionBackStartRead;
+        const auto pump=goS?legionSBackPump:legionBackPump;
+        session.enabled=true;session.device=reinterpret_cast<HANDLE>(0x502);
+        session.ovEvent=reinterpret_cast<HANDLE>(0x503);session.buf.assign(64,0);
+        if(goS)fixtureIoData[3]=kLegionSBackBitLeft;
+        else {fixtureIoData[0]=fixtureIoData[1]=1;fixtureIoData[20]=0x80;}
+        check(start()&&session.readPending,"Legion pending read issued in the original scope");
+        if(goS)++fixtureNotificationSequence;else ++fixtureSuspendSerial;
+        session.ov.Internal=0;fixtureIoWait=WAIT_OBJECT_0;fixtureIoResultOk=true;fixtureIoResultError=ERROR_SUCCESS;fixtureIoBytes=64;
+        pump();
+        check(fixtureVirtualRear()==0&&g_oemProducerEdgeCount==0,"late Legion read cannot publish virtual input or an action edge");
+        check(session.readPending&&fixtureIoReadCalls==2,"late Legion completion retires and starts one replacement read");
+        session.ov.Internal=0;pump();
+        check(fixtureVirtualRear()==1,"replacement Legion read restores virtual rear output");
+    }
+    for(bool doubleClick : {false,true}) {
+        resetRoute(json::array({producerRule("cc",doubleClick?"double":"press")}));
+        activateProducer(OemProducerId::RogClick);tick(0,10000);
+        auto& session=g_rogOemKey;
+        session.enabled=true;session.device=reinterpret_cast<HANDLE>(0x502);
+        session.ovEvent=reinterpret_cast<HANDLE>(0x503);session.buf.assign(64,0);
+        fixtureIoData[0]=0x5A;fixtureIoData[1]=166;
+        fixtureIoBytes=64;fixtureIoWait=WAIT_OBJECT_0;fixtureIoResultOk=true;fixtureIoResultError=ERROR_SUCCESS;
+        const auto complete=[&](ULONGLONG now){fixtureTick=now;session.ov.Internal=0;rogOemKeyPump();nativeOemProducerDrain();flushJobs();};
+        check(rogOemKeyStartRead()&&session.readPending,"ROG read begins in original power scope");
+        if(doubleClick)complete(10100);
+        ++fixtureSuspendSerial;
+        complete(10200);
+        check(fixtureOwnActions.empty()&&g_oemKeyMaskRog.load()==0,"old ROG read cannot publish a pulse or execute an action");
+        check(session.readPending,"ROG retires old completion and continues reading");
+        complete(10300);
+        if(doubleClick){
+            check(fixtureOwnActions.empty(),"first ROG click in new scope cannot pair with old click");
+            complete(10400);
+        }
+        check(fixtureOwnActions.size()==1,"ROG current click sequence resumes original shortcut");
+    }
+#endif
+    resetRoute(json::array());
+    g_oemBackState=1;
+    check(oemLiveBackBits()==1,"physical diagnostics retain unbound raw rear bits");
+    check(fixtureVirtualRear()==0,"unbound raw rear bits have no virtual output authority");
+    fixtureInput["buttonMapping"]["rules"]["shortcutRules"]=json::array({producerRule("l4")});
+    fixtureInput["revision"]=fixtureInput.value("revision",0ll)+1;tick(0,fixtureTick);
+    const auto rawPolicy=g_oemVirtualBindingPolicy.load();
+    check(rawPolicy&&!rawPolicy->bindings.empty(),"raw fallback control reaches installed virtual policy");
+    check(fixtureVirtualRear()==0,"installed virtual policy cannot revive unbound raw rear bits");
+
+    resetRoute(json::array());g_oemBackProfileId=static_cast<int>(OemChordProfileId::GpdWin5);
+    g_oemRearMapToL5=g_oemRearMapToR5=kOemBitL4;
+    g_oemKbDown=kVkF14;oemBackHookRecompute();
+    check(fixtureVirtualRear()==3,"current unbound keyboard press reaches virtual output");
+    ++fixtureSuspendSerial;
+    check(fixtureVirtualRear()==0,"unbound keyboard press cannot cross a new suspend scope");
+    oemBackHookRecompute();
+    check(fixtureVirtualRear()==0,"cached keyboard recompute cannot reauthorize an old press");
+    g_oemKbDown=0;oemBackHookRecompute();
+    g_oemKbDown=kVkF14;oemBackHookRecompute();
+    check(fixtureVirtualRear()==3,"observed release and new keyboard press restore output");
+
     resetRoute(json::array({producerRule("l4")}));g_oemBackProfileId=static_cast<int>(OemChordProfileId::GpdWin5);
     tick(0,fixtureTick);g_oemRearMapToL5=g_oemRearMapToR5=kOemBitL4;
     g_oemKbDown=kVkF14;oemBackHookRecompute();check(fixtureVirtualRear()==0,"GPD original keyboard gesture establishes output lease");
@@ -2585,18 +2815,55 @@ static void nativeOemVirtualSourceLifeCases() {
     g_onexX2PublishedReady=true;g_onexX2PublishedPower=currentPowerGeneration();
     g_onexX2PublishedTopology=g_onexX2DeviceEpoch.load();
     const auto gen=oemProducerBegin(OemProducerId::OneXX2Rear);
-    oemProducerPublish(OemProducerId::OneXX2Rear,gen,0,kOemBitL4);nativeOemProducerDrain();tick(0,fixtureTick);
+    const auto rearReport=[&](uint64_t held,uint64_t observed){
+        ymcc::sleeppower::SharedPowerV1 power;
+        (void)captureSharedPowerLifecycle(power);
+        oemProducerPublish(OemProducerId::OneXX2Rear,gen,held,observed,&power);
+    };
+    rearReport(0,kOemBitL4);nativeOemProducerDrain();tick(0,fixtureTick);
     g_oemRearMapToL5=g_oemRearMapToR5=kOemBitL4;
-    oemProducerPublish(OemProducerId::OneXX2Rear,gen,kOemBitL4,kOemBitL4);
+    rearReport(kOemBitL4,kOemBitL4);
     check(fixtureVirtualRear()==0,"OneX event-protocol observed DOWN reserves its own source");
-    oemProducerPublish(OemProducerId::OneXX2Rear,gen,0,kOemBitR4);
-    oemProducerPublish(OemProducerId::OneXX2Rear,gen,kOemBitL4,kOemBitL4);
+    rearReport(0,kOemBitR4);
+    rearReport(kOemBitL4,kOemBitL4);
     fixtureInput["buttonMapping"]["rules"]["shortcutRules"]=json::array();
     fixtureInput["revision"]=fixtureInput.value("revision",0ll)+1;tick(0,fixtureTick+500);
     check(fixtureVirtualRear()==0,"OneX unrelated observed ID was not an UP of the reserved key");
-    oemProducerPublish(OemProducerId::OneXX2Rear,gen,0,kOemBitL4);
-    oemProducerPublish(OemProducerId::OneXX2Rear,gen,kOemBitL4,kOemBitL4);
+    rearReport(0,kOemBitL4);
+    rearReport(kOemBitL4,kOemBitL4);
     check(fixtureVirtualRear()==3,"OneX actual observed UP releases only its own old output fence");
+    ++fixtureSuspendSerial;
+    check(fixtureVirtualRear()==0,"unbound virtual mapping rejects a stale OEM report");
+    rearReport(kOemBitL4,kOemBitL4);
+    check(fixtureVirtualRear()==3,"unbound virtual mapping resumes on a current OEM report");
+
+    fixtureInput["buttonMapping"]["rules"]["shortcutRules"]=json::array({producerRule("l4")});
+    fixtureInput["revision"]=fixtureInput.value("revision",0ll)+1;tick(0,fixtureTick+501);
+    rearReport(0,kOemBitL4);nativeOemProducerDrain();tick(0,fixtureTick+502);
+    const auto rearPolicy=g_oemVirtualBindingPolicy.load();
+    check(rearPolicy&&!rearPolicy->bindings.empty(),"observed L4 release arms the re-added binding");
+    rearReport(kOemBitL4,kOemBitL4);
+    ymcc::sleeppower::SharedPowerV1 oldPower;
+    (void)captureSharedPowerLifecycle(oldPower);
+    ++fixtureSuspendSerial;
+    check(fixtureVirtualRear()==0,"bound virtual mapping rejects a stale OEM report");
+    rearReport(kOemBitL4,kOemBitL4);
+    check(fixtureVirtualRear()==0,"fresh bound OEM input is reserved by the original policy");
+    const auto& state=g_oemProducerStates[static_cast<size_t>(OemProducerId::OneXX2Rear)];
+    check((state.virtualConsumedMask&kOemBitL4)!=0,"current virtual reservation is established");
+    oemProducerPublish(OemProducerId::OneXX2Rear,gen,0,kOemBitL4,&oldPower);
+    check((state.virtualConsumedMask&kOemBitL4)!=0,"old release cannot revoke the current reservation");
+    rearReport(0,kOemBitL4);
+    check((state.virtualConsumedMask&kOemBitL4)==0,"current release clears its reservation");
+    rearReport(kOemBitL4,kOemBitL4);
+    const auto pending=oemProducerTokensFor(kOemBitL4);
+    ++fixtureSuspendSerial;
+    nativeOemVirtualConsumeMatched(kOemBitL4,pending.virtualObservation.epoch,pending);
+    check((state.virtualConsumedMask&kOemBitL4)==0,"UI commit rejects a captured press after a same-generation suspend");
+    rearReport(kOemBitL4,kOemBitL4);
+    const auto current=oemProducerTokensFor(kOemBitL4);
+    nativeOemVirtualConsumeMatched(kOemBitL4,current.virtualObservation.epoch,current);
+    check((state.virtualConsumedMask&kOemBitL4)!=0,"UI commit reserves a press proved in the current suspend scope");
 #else
     check(false,"source lifetime variant requires the immutable binding policy consumer");
 #endif

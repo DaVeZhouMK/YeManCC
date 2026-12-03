@@ -36,6 +36,35 @@ inline Json parseDocument(const std::string& raw) noexcept {
         },false);
     }catch(...){return Json(Json::value_t::discarded);}
 }
+namespace readSnapshotDetail {
+class BoundedDom final : public nlohmann::detail::json_sax_dom_parser<Json> {
+    using Base = nlohmann::detail::json_sax_dom_parser<Json>;
+    unsigned depth_ = 0;
+public:
+    using Base::Base;
+    bool null() { return depth_ <= 64 && Base::null(); }
+    bool boolean(bool v) { return depth_ <= 64 && Base::boolean(v); }
+    bool number_integer(number_integer_t v) { return depth_ <= 64 && Base::number_integer(v); }
+    bool number_unsigned(number_unsigned_t v) { return depth_ <= 64 && Base::number_unsigned(v); }
+    bool number_float(number_float_t v, const string_t& raw) { return depth_ <= 64 && Base::number_float(v, raw); }
+    bool string(string_t& v) { return depth_ <= 64 && Base::string(v); }
+    bool binary(binary_t& v) { return depth_ <= 64 && Base::binary(v); }
+    bool key(string_t& v) { return depth_ <= 64 && Base::key(v); }
+    bool start_object(std::size_t n) { return depth_++ <= 64 && Base::start_object(n); }
+    bool start_array(std::size_t n) { return depth_++ <= 64 && Base::start_array(n); }
+    bool end_object() { --depth_; return Base::end_object(); }
+    bool end_array() { --depth_; return Base::end_array(); }
+};
+}
+// Keep the storage parser's depth limit while skipping per-node callbacks on IPC reads.
+inline Json parseReadSnapshotDocument(const std::string& raw) noexcept {
+    try {
+        Json result;
+        readSnapshotDetail::BoundedDom dom(result, false);
+        if (Json::sax_parse(raw, &dom)) return result;
+    } catch (...) {}
+    return Json(Json::value_t::discarded);
+}
 inline bool supported(const Json& document) {
     if (!document.is_object()) return false;
     const auto schema = document.find("schemaVersion");

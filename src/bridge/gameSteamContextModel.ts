@@ -85,9 +85,11 @@ function uint64(value: unknown): value is string {
   return typeof value === 'string' && /^[1-9][0-9]{0,19}$/.test(value) &&
     (value.length < 20 || value <= '18446744073709551615');
 }
+function isNativeGameId(appid: number, gameId: string): boolean {
+  return appid <= 0xffffff && gameId === String(appid);
+}
 function gameIdMatches(appid: number, gameId: string): boolean {
-  const app = BigInt(appid), full = BigInt(gameId);
-  return (appid <= 0xffffff && full === app) || full === ((app << 32n) | 0x02000000n);
+  return isNativeGameId(appid, gameId) || BigInt(gameId) === ((BigInt(appid) << 32n) | 0x02000000n);
 }
 function groupPath(value: unknown): value is string {
   return typeof value === 'string' && !!value.trim() && value.length <= 32767 && !value.includes('\0');
@@ -97,7 +99,9 @@ function groupPathKey(value: string): string {
   return path.startsWith('\\\\?\\unc\\') ? '\\\\' + path.slice(8) : path.startsWith('\\\\?\\') ? path.slice(4) : path;
 }
 function groupRawId(value: unknown, expected: string): value is string {
-  return typeof value === 'string' && /^[0-9]{1,20}$/.test(value) && BigInt(value) === BigInt(expected);
+  // The association already checked the canonical ID. Only ASCII zero padding may differ.
+  return typeof value === 'string' && (value === expected ||
+    (value.length <= 20 && value.endsWith(expected) && /^0+$/.test(value.slice(0, -expected.length))));
 }
 function parseGroup(raw: unknown, game: GameSteamTarget, appid: number, gameId: string): CachedSteamProcessGroup | null {
   const failed = (_reason: string): null => null;
@@ -107,10 +111,11 @@ function parseGroup(raw: unknown, game: GameSteamTarget, appid: number, gameId: 
     if (Object.keys(raw).some(key => !['status','reason','scope','processValidated','currentSource','roleValidated'].includes(key))) return failed('group-response-invalid');
     return {status:raw.status,reason:raw.reason,scope:'process-lifetime',processValidated:false,currentSource:false,roleValidated:false};
   }
+  const gameIdKind = isNativeGameId(appid, gameId) ? 'native-app' : 'shortcut-type2';
   if (Object.keys(raw).some(key => !['status','reason','scope','processValidated','currentSource','roleValidated','sourceRevision','selectedPid','selectedSourceLine','appid','gameId','gameIdRaw','gameIdKind','members'].includes(key)) ||
       raw.status !== 'observed' || !uint64(raw.sourceRevision) || raw.selectedPid !== game.pid ||
       !uint32(raw.selectedSourceLine) || raw.appid !== appid || raw.gameId !== gameId || !groupRawId(raw.gameIdRaw, gameId) ||
-      raw.gameIdKind !== (BigInt(gameId) === BigInt(appid) ? 'native-app' : 'shortcut-type2') ||
+      raw.gameIdKind !== gameIdKind ||
       !Array.isArray(raw.members) || !raw.members.length || raw.members.length > 32) return failed('group-association-mismatch');
   const ids = new Set<number>(), members: CachedSteamGroupMember[] = [];
   let selected = 0;
@@ -130,7 +135,7 @@ function parseGroup(raw: unknown, game: GameSteamTarget, appid: number, gameId: 
   if (selected !== 1) return failed('group-selected-row-missing');
   return {status:'observed',reason:raw.reason,scope:'process-lifetime',processValidated:false,currentSource:false,roleValidated:false,
     sourceRevision:raw.sourceRevision,selectedPid:game.pid,selectedSourceLine:raw.selectedSourceLine,appid,gameId,gameIdRaw:raw.gameIdRaw,
-    gameIdKind:BigInt(gameId) === BigInt(appid) ? 'native-app' : 'shortcut-type2',members};
+    gameIdKind,members};
 }
 export function target(value: unknown): GameSteamTarget | null {
   if (!record(value) || !uint32(value.pid) || !uint64(value.processCreated) ||
@@ -143,6 +148,13 @@ export function same(a: GameSteamTarget, b: GameSteamTarget): boolean {
 }
 export function unknown(game: GameSteamContext['game'], reason: string): GameSteamContext {
   return { schemaVersion: 1, game, steam: { status: 'unknown', processValidated: false, currentSource: false, reason } };
+}
+type AssociationFields = Pick<CachedSteamAssociation, 'appid' | 'gameId' | 'steamPid' | 'steamCreated' | 'processEpoch' | 'accountEpoch'>;
+function hasMatchingAssociation(steam: RecordValue, expected: GameSteamTarget): steam is RecordValue & AssociationFields {
+  return steam.status === 'cached-association' && uint32(steam.appid) && uint64(steam.gameId) &&
+    steam.gamePid === expected.pid && steam.gameCreated === expected.processCreated && steam.gamePath === expected.path &&
+    steam.gameIdentityGeneration === expected.identityGeneration && uint32(steam.steamPid) && steam.steamPid !== expected.pid &&
+    uint64(steam.steamCreated) && uint64(steam.processEpoch) && uint64(steam.accountEpoch) && gameIdMatches(steam.appid, steam.gameId);
 }
 export function decode(raw: unknown, expected: GameSteamTarget): GameSteamContext {
   const fallback = { ...expected, processValidated: false as const };
@@ -158,10 +170,7 @@ export function decode(raw: unknown, expected: GameSteamTarget): GameSteamContex
   if (steam.status === 'unknown' || steam.status === 'pending') {
     return { schemaVersion: 1, game, steam: { status: steam.status, processValidated: false, currentSource: false, ...reason } };
   }
-  if (steam.status !== 'cached-association' || !uint32(steam.appid) || !uint64(steam.gameId) ||
-      steam.gamePid !== expected.pid || steam.gameCreated !== expected.processCreated || steam.gamePath !== expected.path ||
-      steam.gameIdentityGeneration !== expected.identityGeneration || !uint32(steam.steamPid) || steam.steamPid === expected.pid || !uint64(steam.steamCreated) ||
-      !uint64(steam.processEpoch) || !uint64(steam.accountEpoch) || !gameIdMatches(steam.appid, steam.gameId)) return unknown(game, 'steam-association-mismatch');
+  if (!hasMatchingAssociation(steam, expected)) return unknown(game, 'steam-association-mismatch');
   return { schemaVersion: 1, game, steam: {
     status: 'cached-association', appid: steam.appid, gameId: steam.gameId,
     gamePid: expected.pid, gameCreated: expected.processCreated, gamePath: expected.path,
@@ -188,6 +197,8 @@ export function validGameSteamContext(value: unknown): value is GameSteamContext
   if (value.game.rulesEpoch !== undefined && !uint64(value.game.rulesEpoch) ||
       value.game.powerGeneration !== undefined && !uint64(value.game.powerGeneration)) return false;
   if (steam.status === 'unknown' || steam.status === 'pending') return true;
-  return decode(value, game).steam.status === 'cached-association' &&
-    (steam.processGroup === undefined || uint32(steam.appid) && uint64(steam.gameId) && !!parseGroup(steam.processGroup,game,steam.appid,steam.gameId));
+  // The wire check rejects an invalid group; decode instead supplies a fallback.
+  // Share the association check without constructing a throwaway decoded DTO.
+  return uint64(value.game.rulesEpoch) && uint64(value.game.powerGeneration) && hasMatchingAssociation(steam, game) &&
+    (steam.processGroup === undefined || !!parseGroup(steam.processGroup,game,steam.appid,steam.gameId));
 }

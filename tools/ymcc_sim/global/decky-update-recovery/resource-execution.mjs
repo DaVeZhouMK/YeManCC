@@ -28,7 +28,8 @@ export function allocateResourceBudget(deadlineEpochMs,allocatedAtEpochMs=Date.n
  return {allocatedAtEpochMs,parentStartedAtEpochMs,parentBudgetMs,originalBudgetMs,parentRemainingBeforeMs,allocatedBudgetMs:Math.min(originalBudgetMs,parentRemainingBeforeMs),deadlineEpochMs,cleanupReserveMs};
 }
 // The explicit sequential option exists for paired cost measurement of these same producers.
-export async function executeBaselineResources({repo:root,out,sourceInputs:inputs,deadlineEpochMs,mode='auto',mutations=true}){
+export async function executeBaselineResources({repo:root,out,sourceInputs:inputs,deadlineEpochMs,mode='auto',mutations=true,onRelatedLaunchers}){
+ if(onRelatedLaunchers!==undefined&&typeof onRelatedLaunchers!=='function')throw Error('Invalid related launcher consumer');
  if(typeof mutations!=='boolean'||!['auto','owned-sequential'].includes(mode)||!Number.isFinite(deadlineEpochMs)||deadlineEpochMs>Date.now()+240000)throw Error('Invalid original resource execution contract');
  const resourceStarted=performance.now(),report={resourceScheduling:{originalBaselineBudgetMs:240000,parentStartedAtEpochMs:deadlineEpochMs-240000,parentBudgetMs:240000,deadlineEpochMs,allocations:{}}},resourceOwnedProducers=[];let executionError=null;
  try{
@@ -81,12 +82,43 @@ export async function executeBaselineResources({repo:root,out,sourceInputs:input
   report.resourceWorker=await captureResource('worker','tools/decky_resource_worker_selftest.mjs','resourceWorkerTests',resourceWorkerTests);
   report.resourceScheduling={...report.resourceScheduling,mode:resourceRuntime?'owned-sequential':'original-sequential',elapsedMs:performance.now()-resourceStarted,originalBaselineBudgetMs:240000,producerCount:2,mutations,coverageChanged:false};
  }
+ if(resourceRuntime&&onRelatedLaunchers){
+  const launch=(id,stem,relative,outputName,resultName,options,validate,toolCleanupPolicy=null)=>{
+   const module=path.join(root,relative), result=path.join(out,outputName),directory=path.join(out,'owned-'+stem);
+   if(!resourceRuntime.sources.some(row=>row.path===module))throw Error('Owned producer source is not declared: '+id);
+   // The child must own fresh output and retain the original positive and negative assertions.
+   if(fs.existsSync(result))throw Error('Owned producer output already present: '+id);
+   const allocation=allocateResourceBudget(deadlineEpochMs);
+   const producer=startOwnedRawProducer({id,program:process.execPath,args:[module,...options,result],cwd:root,env:process.env,
+    host:resourceRuntime.host,powershell:resourceLauncher.program,ownerStartTicks:resourceRuntime.ownerStartTicks,directory,
+    stdoutPath:path.join(out,stem+'.stdout.bin'),stderrPath:path.join(out,stem+'.stderr.bin'),
+    ...allocation,sourceInputs:resourceRuntime.sources,toolArtifacts:resourceRuntime.tools,toolCleanupPolicy});
+   const processReceipt=path.join(out,stem+'-process.json');
+   const proof=producer.wait().then(row=>{fs.writeFileSync(processReceipt,JSON.stringify(row,null,2)+'\n',{flag:'wx'});return row;});
+   const verdict=proof.then(row=>{
+    if(row.error!==null||row.exitCode!==0||row.timedOut||row.outputTruncated||row.rawExecution?.collectionComplete!==true)throw Error('Owned '+id+' did not pass: '+JSON.stringify({error:row.error,exitCode:row.exitCode}));
+   });
+   // The guard creates its terminal file before launch; only the collected proof is final.
+   let failure=null;
+   verdict.catch(error=>{failure=error;});
+   return {assertNoTerminalFailure(){if(failure)throw failure;},async finish(){
+    await verdict;
+    const file=path.join(result,resultName),value=JSON.parse(fs.readFileSync(file,'utf8'));
+    if(!validate(value))throw Error('Owned '+id+' omitted original coverage');
+    return {value,execution:{schemaVersion:1,process:packagePin(processReceipt),result:packagePin(file),parentDeadlineEpochMs:deadlineEpochMs,parallelWithOriginalNative:true}};
+   },async stop(){const row=await producer.cancel();await proof;return {process:packagePin(processReceipt),job:row.rawExecution.job};}};
+  };
+  onRelatedLaunchers({
+   retained:()=>launch('retained-session-repair','retained-session','tools/decky_retained_session_repair_selftest.mjs','retained-session-repair','retained-session-repair.json',[],v=>v.pass&&v.completeRegression,resourceRuntime.toolCleanupPolicy),
+   trainer:()=>launch('trainer-foreground','trainer-foreground','tools/decky_trainer_foreground_selftest.mjs','trainer-foreground','result.json',['--out'],v=>v.passed===true&&v.uncertainFallbackNegativeDetected===true&&v.nativeShellCases>0&&v.sourceWiringChecks===2&&v.realProcessLaunches===0&&v.realRegistryWrites===0&&v.realSteamActions===0&&v.physicalFseAcceptance===false),
+  });
+ }
  return report;
  }catch(error){executionError=error;throw error;}
  finally{
   const cleanupErrors=[];
   for(const {family,producer}of resourceOwnedProducers){try{const proof=await producer.cancel();if(proof.rawExecution?.collectionComplete!==true||proof.rawExecution?.job?.disposed!==true)throw Error('Owned resource '+family+' collection incomplete');}catch(error){cleanupErrors.push(error);}}
   if(executionError||cleanupErrors.length)fs.writeFileSync(path.join(out,'resource-execution-failure.json'),JSON.stringify({status:'FAIL',error:String(executionError?.stack??executionError??''),cleanupErrors:cleanupErrors.map(error=>String(error.stack??error)),resourceExecutions:report.resourceExecutions,resourceScheduling:report.resourceScheduling},null,2)+'\n');
-  if(cleanupErrors.length)throw new AggregateError([...(executionError?[executionError]:[]),...cleanupErrors],'Owned resource retirement not proven');
+  if(cleanupErrors.length)throw new AggregateError([...(executionError?[executionError]:[]),...cleanupErrors],executionError?'Resource execution failed; retirement not proven: '+executionError.message:'Owned resource retirement not proven');
  }
 }

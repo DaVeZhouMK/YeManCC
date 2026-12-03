@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include "../native/external_controller_priority_ledger.h"
 #include "../native/external_controller_priority_policy.h"
+#include "../native/monitor_game_rule_notify.h"
 using json = nlohmann::json;
 namespace fspath = std::filesystem;
 namespace ep = ymcc::externalpad;
@@ -61,6 +62,7 @@ static bool g_inputHostReleaseQuarantined = false;
 static std::mutex g_inputCaptureBusTickMx;
 // Same consumer mutex as production gamepadReadState; only fake operations run.
 static std::mutex g_gamepadReadMx;
+static std::array<std::shared_ptr<const std::string>,4> g_axisCalibrationXinputKeys;
 static std::atomic<std::uint64_t> g_offlinePowerOverride{0};
 namespace offline {
 struct Device {
@@ -81,12 +83,15 @@ struct World {
     json settings = json::object(); std::vector<Device> devices;
     HidHideVisibilitySnapshot visibility; ep::VisibilityDebt durable;
     bool board = true, writes = true, host = true, stopLeavesHost = false, borrowBusy = false, exitFence = false;
+    bool nativeIsolationBusy = false;
+    std::string persona = "xbox360";
     bool resolveOk = true, loadOk = true, saveOk = true, launchOk = true, snapshotOk = true;
     std::wstring failVerb, realLedgerPath;
     ep::DebtLoadFailure loadFailure = ep::DebtLoadFailure::InvalidRecord;
     int resolves = 0, snapshots = 0, saves = 0, launches = 0, stops = 0, refreshes = 0, resets = 0, reprobes = 0;
     int loads = 0, pnpQueries = 0, settingsReads = 0; bool settingsThrow = false;
     int metadataReads = 0; bool metadataKnown = true, freezeMetadata = false;
+    ymcc::monitorGameRules::Notice settingsNotice = ymcc::monitorGameRules::Notice::Unavailable;
     std::string queryRoot; std::vector<std::string> events; std::vector<json> logs;
     std::vector<HubOpen> hubOpens; std::vector<HubQuery> hubQueries;
     bool hubOpen = false; DWORD hubDesiredAccess = 0; int hubCloses = 0;
@@ -224,12 +229,15 @@ json ymSettingsInactiveField(const char* section, const char* field,
     }
     return ymSettingsField(section, field);
 }
+static ymcc::monitorGameRules::Notice ymSettingsInactiveNotice(ULONGLONG) noexcept {
+    return offline::w.settingsNotice;
+}
 std::uint64_t currentPowerGeneration() {
     const auto overridePower = g_offlinePowerOverride.load();
     return overridePower ? overridePower : offline::w.power;
 }
 std::uint64_t inputHostEpochToken() { return 1; }
-std::string inputHostConfiguredPersona() { return "xbox360"; }
+std::string inputHostConfiguredPersona() { return offline::w.persona; }
 void appendNativeLifecycleLog(const char*, const json& value) { offline::w.logs.push_back(value); }
 bool hardwareWriteAllowed() { return offline::w.writes; }
 bool msiClawKnownBoardAuthority() { return offline::w.board; }
@@ -284,6 +292,7 @@ bool hidHideRun(const std::wstring& command, std::string*, DWORD* code) {
     return true;
 }
 bool msiForegroundIsolationBorrowBusy() { return offline::w.borrowBusy; }
+bool msiNativeForegroundExternalPriorityReturnPending() { return offline::w.nativeIsolationBusy; }
 bool inputHostHasLocalLifecycleState() { return offline::w.host; }
 bool inputHostExitFenceRaised() { return offline::w.exitFence; }
 std::wstring inputHostExecutablePath() { return L"C:\\offline-fixture\\YeManInputHost.exe"; }
@@ -295,7 +304,7 @@ void inputHostStop(const char* reason) {
 void inputCaptureRefreshRealStickSettings(bool force) { CHECK(force); ++offline::w.refreshes; offline::w.events.push_back("refresh-settings"); }
 static void gamepadResetNativeState(bool requireRelease) { CHECK(requireRelease); ++offline::w.resets; offline::w.events.push_back("reset-input"); }
 void xinputSlotsRequestIdentityReprobe(DWORD mask, const char*) { CHECK(mask == 0xFu); ++offline::w.reprobes; }
-void msiNativeForegroundUiEvent(bool force) { CHECK(force); }
+void msiNativeForegroundUiEvent(bool force) { CHECK(force); offline::w.events.push_back("foreground-reoffer"); }
 namespace ymcc::externalpad {
 bool offlineLoadDebt(const std::wstring&, VisibilityDebt& out, std::string& error, DebtLoadFailure& failure) {
     auto& w = offline::w; ++w.loads; offline::once(w.onLoad);
@@ -334,6 +343,7 @@ namespace ymcc::processEfficiency { inline constexpr auto createProcess = &offli
 #define SetupDiDestroyDeviceInfoList offline::destroySet
 #define loadDebt offlineLoadDebt
 #define saveDebt offlineSaveDebt
+static std::atomic<bool> g_externalPriorityPolicyEnabled{false};
 #include "../native/external_controller_priority_runtime.h"
 #undef GetTickCount64
 #undef GetCurrentProcessId
@@ -356,6 +366,7 @@ namespace ymcc::processEfficiency { inline constexpr auto createProcess = &offli
 namespace offline {
 void reset(bool enabled = true) {
     w = {}; g_externalPriority = {}; g_machineIdentity = {}; g_offlinePowerOverride = 0;
+    g_externalPriorityUiInput={}; g_axisCalibrationXinputKeys={};
     g_externalPriorityPolicyEnabled = false;
     g_inputReady = true; g_powerLifecycle = PowerLifecycle::Ready; g_inputHostReleaseQuarantined = false;
     g_externalPriorityVirtualSuspended = false; g_externalPrioritySourceMask = 0; g_externalPrioritySourceDeadline = 0;
@@ -423,6 +434,79 @@ void run(const char* name, const std::function<void()>& test) {
 }
 int main() {
     using namespace offline;
+    run("Only a verified external slot can steer UI across families and virtual choices", [] {
+        for(const auto* model:{"HandheldCompanion.Devices.GPDWin5","HandheldCompanion.Devices.XboxROGAllyX",
+                "HandheldCompanion.Devices.ClawA2VM","HandheldCompanion.Devices.OneXPlayer",""}){
+            for(const auto* persona:{"disabled","steamdeck"}){
+                reset(); w.persona=persona; w.writes=false; w.host=w.persona!="disabled"; w.board=false;
+                const bool known=*model!='\0';
+                g_machineIdentity={known,known?YmccFamily::Other:YmccFamily::Unknown,model,known?"physical":""};
+                w.devices.back().slot=1;
+                const auto path=w.devices.back().identity.baseContainerDevicePath;
+                g_axisCalibrationXinputKeys[1]=std::make_shared<const std::string>(path);
+                step(1000); step(1500); step(2000);
+                CHECK(externalPriorityUiSlot(3,w.now)==1);
+                CHECK(externalPriorityUiSlot(1,w.now)==4);
+                CHECK(externalPriorityUiSlot(3,w.now+1201)==4);
+                CHECK(externalPrioritySelectSource(2)==(w.persona=="disabled"));
+                CHECK((g_externalPrioritySourceMask.load()==2)==(w.persona=="disabled"));
+                CHECK(noMutations() && w.snapshots==0 && !g_externalPriorityVirtualSuspended.load());
+                g_axisCalibrationXinputKeys[1]=std::make_shared<const std::string>("replacement-path");
+                CHECK(externalPriorityUiSlot(3,w.now)==4);
+                g_axisCalibrationXinputKeys[1].reset();
+                ++g_xinputTopologyEpoch;
+                w.devices.back().slot=2;
+                g_axisCalibrationXinputKeys[2]=std::make_shared<const std::string>(path);
+                CHECK(externalPriorityUiSlot(7,w.now)==4);
+                step(2500); CHECK(externalPriorityUiSlot(5,w.now)==2);
+                ++w.power; CHECK(externalPriorityUiSlot(5,w.now)==4);
+                step(3000); CHECK(externalPriorityUiSlot(5,w.now)==2);
+                w.devices.back().fresh=false;
+                step(3500); CHECK(externalPriorityUiSlot(5,w.now)==4);
+                w.devices.back().fresh=true;
+                step(4000); CHECK(externalPriorityUiSlot(5,w.now)==2);
+                w.settings["ownership"]["externalControllerPriority"]=false;
+                step(4500); CHECK(externalPriorityUiSlot(5,w.now)==4);
+                CHECK(!externalPrioritySelectSource(4) && noMutations());
+            }
+        }
+    });
+    run("Win5 external slot is selected while foreground isolation returns its builtin hide", [] {
+        reset(); w.persona="disabled"; w.host=false; w.nativeIsolationBusy=true;
+        g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+        w.devices.front()=device("USB\\VID_045E&PID_028E\\WIN5-BUILTIN",builtinLocation,0,0);
+        w.devices.back().slot=1;
+        w.visibility.hidden={U2W(w.devices.front().identity.deviceInstanceId)};
+        step(1000); step(1500); step(2000);
+        CHECK(g_externalPriority.reason=="native-isolation-return-pending");
+        CHECK(g_externalPrioritySourceMask.load()==2);
+        CHECK(externalPrioritySelectSource(2)); CHECK(!externalPrioritySelectSource(0));
+        CHECK(!g_externalPriorityVirtualSuspended.load()); CHECK(noMutations());
+        step(2500); CHECK(noMutations());
+        CHECK(std::count(w.events.begin(),w.events.end(),"foreground-reoffer")==1);
+        w.nativeIsolationBusy=false; w.visibility.hidden.clear(); step(3000);
+        CHECK(w.launches==1); CHECK(w.durable.builtinRoot==w.devices.front().identity.baseContainerDeviceInstanceId);
+        CHECK(!hidHideContainsPath(w.visibility.hidden,w.devices.back().identity.deviceInstanceId));
+        complete(); step(3500); CHECK(g_externalPriority.active);
+    });
+    run("Win5 verified external input recovers during failed-hide cooldown without another port action", [] {
+        reset(); w.persona="disabled"; w.host=false; w.saveOk=false;
+        g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+        w.devices.back().slot=1;
+        step(1000); step(1500); step(2000); CHECK(g_externalPriority.returning);
+        CHECK(g_externalPrioritySourceMask.load()==2);
+        w.saveOk=true; step(2500); CHECK(!g_externalPriorityVirtualSuspended.load());
+        CHECK(g_externalPrioritySourceMask.load()==2 && externalPrioritySelectSource(2));
+        CHECK(std::count(w.events.begin(),w.events.end(),"foreground-reoffer")==1);
+        step(3000); step(3500); step(4000);
+        CHECK(w.now<g_externalPriority.retryAt);
+        CHECK(g_externalPrioritySourceMask.load()==2 && externalPrioritySelectSource(2));
+        CHECK(!externalPrioritySelectSource(0)); CHECK(w.launches==0 && w.stops==0);
+        step(5500); CHECK(g_externalPriority.state=="degraded");
+        CHECK(externalPrioritySelectSource(2)); CHECK(w.launches==0);
+        w.settings["ownership"]["externalControllerPriority"]=false; step(6000);
+        CHECK(!externalPrioritySelectSource(2)); CHECK(g_externalPrioritySourceMask.load()==0);
+    });
     run("ROG Xbox builtin identity survives unsupported connector query", [] {
         for (const auto& model : {std::make_pair("HandheldCompanion.Devices.XboxROGAlly", "rog-xbox:0x1B4C"), std::make_pair("HandheldCompanion.Devices.XboxROGAllyX", "rog-xbox:0x1ABE")}) {
             reset(); w.board=false; g_machineIdentity.family=YmccFamily::Other; g_machineIdentity.deviceClass=model.first; g_machineIdentity.inputHidKey=model.second;
@@ -477,6 +561,26 @@ int main() {
         externalPrioritySettingsChanged(); step(2000);
         CHECK(w.settingsReads == 3); CHECK(g_externalPriority.enabled);
         CHECK(!g_externalPriority.disabledPolicyKnown); CHECK(w.launches == 0);
+    });
+    run("quiet OFF notification skips metadata and dirty notification reads even with identical stamps", [] {
+        using ymcc::monitorGameRules::Notice;
+        reset(false); w.freezeMetadata = true; w.settingsNotice = Notice::Dirty;
+        step(1000); step(1500);
+        const int metadata = w.metadataReads;
+        w.settingsNotice = Notice::Quiet; step(2000); step(2500);
+        CHECK(w.metadataReads == metadata); CHECK(w.settingsReads == 2); CHECK(noMutations());
+        w.settings["ownership"]["externalControllerPriority"] = true;
+        w.settingsNotice = Notice::Dirty; step(3000);
+        CHECK(w.metadataReads == metadata+1); CHECK(w.settingsReads == 3);
+        CHECK(g_externalPriority.enabled); CHECK(!g_externalPriority.disabledPolicyKnown); CHECK(w.launches == 0);
+    });
+    run("quiet OFF notification cannot extend the 30-second current-byte bound", [] {
+        using ymcc::monitorGameRules::Notice;
+        reset(false); w.freezeMetadata = true; w.settingsNotice = Notice::Dirty;
+        step(1000); step(1500);
+        w.settings["ownership"]["externalControllerPriority"] = true;
+        w.settingsNotice = Notice::Quiet; step(31000); CHECK(w.settingsReads == 2);
+        step(31500); CHECK(w.settingsReads == 3); CHECK(g_externalPriority.enabled); CHECK(w.launches == 0);
     });
     run("quiet OFF metadata change observes policy before fallback", [] {
         reset(false); step(1000); step(1500);

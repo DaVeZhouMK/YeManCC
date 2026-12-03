@@ -10,6 +10,7 @@
 
 import { shell } from './api';
 import { invoke } from './ipc';
+import type { SharedPowerWriteScope } from './powerLifecycleState';
 import { CCD_MANUAL_CONTROL_ACTIVE, CPU_VOLTAGE_OFFSET_ACTIVE } from './cpuCapabilityPolicy.generated';
 
 async function tdpCtlExe(): Promise<string> {
@@ -553,7 +554,7 @@ function logUvResult(requestId: string, requested: number, result: UvSetResult,
 }
 
 export async function setUndervolt(v: number,
-    expected?: Pick<UvProbe, 'vendor' | 'unit' | 'scope'>): Promise<UvSetResult> {
+    expected?: Pick<UvProbe, 'vendor' | 'unit' | 'scope'>, powerScope?: SharedPowerWriteScope): Promise<UvSetResult> {
   const rejected = (msg: string): UvSetResult => ({
     ok: false, accepted: false, applicationState: 'failed', applied: null, msg,
   });
@@ -562,7 +563,9 @@ export async function setUndervolt(v: number,
   if (v > 0) return rejected('仅允许降压（负偏移）或以 0 恢复默认');
   const requestId = `cpu-uv:${Date.now()}:${++uvRequestSequence}`;
   try {
-    const r = await shell.run(await tdpCtlExe(), ['uv', 'set', String(v), '--receipt'], 20000);
+    const admission = powerScope && { expectedPowerGeneration: powerScope[0], expectedPowerSuspendSerial: powerScope[1],
+      expectedPowerNotificationSequence: powerScope[2] };
+    const r = await shell.run(await tdpCtlExe(), ['uv', 'set', String(v), '--receipt'], 20000, undefined, admission);
     const j = lastJsonLine(r.stdout || '');
     const vendor = validUvVendor(j?.vendor);
     const planes = j?.requested?.planes;

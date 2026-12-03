@@ -1,5 +1,8 @@
 /** Real frontend update manager and IPC, with no native process/network/installation. */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
 import { APP_VERSION } from '../src/version';
 // Always exercise a genuinely newer update; a literal 0.0.34 becomes stale at this release.
 const fixtureCurrentVersion = APP_VERSION;
@@ -10,11 +13,19 @@ const calls: {id:number;cmd:string;args:any}[] = [];
 const sha = 'A'.repeat(64);
 let injectedDownloadFailure = false;
 let seenResumeBytes = 0;
+const settingsCase = process.argv.includes('--settings-wake');
+const heldReads: number[] = [];
+const fact = (phase: string, generation: number, sequence: number) => ({
+  known:true,phase,generation,suspendSerial:generation-1,observedNotificationSequence:sequence,
+  publicationRevision:sequence,hardwareWritesAllowed:phase==='ready',notificationPending:false,
+});
+let powerFact = fact('ready',1,1);
 class FixtureCustomEvent extends Event {
   detail: unknown;
   constructor(type: string, init: {detail?: unknown}) { super(type); this.detail = init.detail; }
 }
 (globalThis as any).CustomEvent = FixtureCustomEvent;
+(globalThis as any).document = Object.assign(new EventTarget(), {visibilityState:'visible',createElement:()=>({content:{}})});
 const win = new EventTarget() as any;
 win.chrome = {webview:{
   addEventListener(_type:string, callback:typeof listener) {listener=callback;},
@@ -22,7 +33,9 @@ win.chrome = {webview:{
     if(typeof request.id !== 'number') return;
     calls.push(request);
     queueMicrotask(() => {
-      if(request.cmd === 'app.updateState') listener({data:{id:request.id,result:{
+      if(request.cmd === 'power.lifecycle') listener({data:{id:request.id,result:powerFact}});
+      else if(settingsCase && request.cmd === 'app.updateState') heldReads.push(request.id);
+      else if(request.cmd === 'app.updateState') listener({data:{id:request.id,result:{
         phase:'downloading',stage:'download',operationId:'old-operation',version:fixtureUpdateVersion,sha256:sha,
         downloadedBytes:4096,totalBytes:8192,resumedBytes:4096,percent:50,
       }}});
@@ -43,6 +56,77 @@ const manager = await import('../src/bridge/updateManager');
 win.manager = manager;
 let checks = 0;
 function check(label:string,body:()=>void){body();checks++;console.log('PASS '+label);}
+if (settingsCase) {
+  const { transformSync } = createRequire(resolve('package.json'))('esbuild') as typeof import('esbuild');
+  const { ref, watch } = await import('vue');
+  const power = await import('../src/bridge/powerLifecycleState');
+  const settingsActive = ref(false);
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  const publish = async (value: typeof powerFact) => {
+    powerFact = value;
+    listener({data:{event:'power.lifecycleChanged',data:value}});
+    await flush();
+  };
+  const setup = readFileSync('src/views/SettingsView.vue','utf8')
+    .match(/^watch\(settingsActive, \(active, _, onCleanup\) => \{[\s\S]*?^\}\);/m)?.[0];
+  const stop = power.onSharedPowerLifecycle(() => {});
+  await flush();
+  assert.equal(power.getSharedPowerLifecycle()?.phase,'ready');
+  assert(setup,'production Settings wake subscription is required');
+  new Function('watch','settingsActive','ensureUpdateManager','getSharedPowerLifecycle',
+    'onSharedPowerLifecycle','requestSharedPowerLifecycleReadyConfirmation','sharedPowerOperationKey',transformSync(setup,{loader:'ts'}).code)(watch,settingsActive,manager.ensureUpdateManager,
+      power.getSharedPowerLifecycle,power.onSharedPowerLifecycle,power.requestSharedPowerLifecycleReadyConfirmation,power.sharedPowerOperationKey);
+  settingsActive.value = true;
+  const initial = manager.ensureUpdateManager();
+  await flush();
+  assert.equal(heldReads.length,1);
+  await publish(fact('suspended',2,2));
+  await initial;
+  listener({data:{id:heldReads[0],result:{phase:'downloaded',stage:'install',operationId:'stale',
+    version:fixtureUpdateVersion,sha256:sha}}});
+  check('sleep retires the initial Settings read and rejects its late result',()=>{
+    assert.equal(heldReads.length,1);assert.equal(manager.updateInfo.value,null);
+  });
+  await publish(fact('ready',2,3));
+  check('already active Settings retries the state read on current Ready',()=>assert.equal(heldReads.length,2));
+  await publish(powerFact);
+  check('duplicate Ready does not issue a second in-flight recovery read',()=>assert.equal(heldReads.length,2));
+  settingsActive.value = false;
+  await flush();
+  await publish(fact('suspended',3,4));
+  await publish(fact('ready',3,5));
+  check('deactivation leaves the still-uninitialized manager without a Settings recovery read',()=>{
+    assert.equal(heldReads.length,2);assert.equal(manager.updateInfo.value,null);
+  });
+  settingsActive.value = true;
+  const reactivated = manager.ensureUpdateManager();
+  await flush();
+  assert.equal(heldReads.length,3);
+  // A direct current Ready can supersede an in-flight read even when a separate
+  // Suspend notification was coalesced before reaching the renderer.
+  await publish(fact('ready',4,6));
+  await reactivated;
+  check('new Ready without separate Suspend replaces the stale read',()=>assert.equal(heldReads.length,4));
+  const readyReadsBeforeFailure=calls.filter(call=>call.cmd==='power.lifecycle').length;
+  listener({data:{id:heldReads[3],error:'fixture first Ready state read lost'}});
+  await flush();
+  check('a failed Ready state read gets one replacement through fresh shared confirmation',()=>{
+    assert.equal(calls.filter(call=>call.cmd==='power.lifecycle').length,readyReadsBeforeFailure+1);
+    assert.equal(heldReads.length,5);
+  });
+  listener({data:{id:heldReads[4],result:{phase:'downloaded',stage:'install',operationId:'current',
+    version:fixtureUpdateVersion,sha256:sha,downloadActive:false}}});
+  await flush();
+  check('current state is adopted while Settings stays active',()=>{
+    assert.equal(manager.updateSnapshot.phase,'downloaded');assert.equal(manager.updateInfo.value?.version,fixtureUpdateVersion);
+    assert(calls.every(call=>['app.updateState','power.lifecycle'].includes(call.cmd)));
+  });
+  settingsActive.value = false;
+  await flush();
+  stop();
+  console.log(`UPDATER_SETTINGS_WAKE_SELFTEST_OK checks=${checks}`);
+  process.exit(0);
+}
 await manager.ensureUpdateManager();
 check('saved interrupted download remains retryable after manager restart',()=>{
   assert.equal(manager.updateSnapshot.phase,'interrupted');assert.equal(manager.updateInfo.value?.version,fixtureUpdateVersion);

@@ -34,10 +34,11 @@ static std::atomic<bool>g_desktopFunctionHookActive{false};
 static std::atomic<uint32_t>g_desktopFunctionKeys{0},g_desktopFunctionPhysicalKeys{0};
 static ymcc::input::desktopFunction::EdgeQueue g_desktopFunctionEdges;
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& value){return value.generation==g_powerGeneration.load()&&g_powerLifecycle.load()==PowerLifecycle::Ready;}
-static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& value){value={};value.generation=g_powerGeneration.load();value.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;return g_powerLifecycle.load()==PowerLifecycle::Ready&&value.generation!=0;}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& value) noexcept {value={};value.generation=g_powerGeneration.load();value.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;return g_powerLifecycle.load()==PowerLifecycle::Ready&&value.generation!=0;}
 // @forward
 static uint64_t oemProducerAuthorityMask();
-static uint64_t oemProducerPhysicalMask();
+static uint64_t oemProducerPhysicalMask(const ymcc::sleeppower::SharedPowerV1*);
+static uint64_t nativeOemKeyMask(bool, const ymcc::sleeppower::SharedPowerV1* = nullptr);
 static uint64_t nativeOemKeyboardActionMask();
 // @action
 static bool nativeShortcutUiDispatch(const NativeKeyboardShortcutRule&,uint64_t,uint64_t,uint64_t,bool,OemProducerTokens){test::fail("UI side effect is outside this OneX consumer fixture");}

@@ -61,29 +61,34 @@ function element(hidden = false) {
     querySelector: () => ({ addEventListener() {} }),
   };
 }
-function harness(cached = negative(), accountReply = ready(), runtimeReply = () => Promise.resolve({steamRunning:false,steamPath:''})) {
+function harness(cached = negative(), accountReply = ready(), runtimeReply = () => Promise.resolve({steamRunning:false,steamPath:''}), actualRuntimeTransport = false) {
+  const membershipRefreshes = [];
   const elements = new Map([
     ['#steam-target-status', element()], ['#in-steam-limitation', element(true)],
     ['#entry-view', element()], ['#library-view', element(true)],
   ]);
-  const calls = [], prompts = [], timers = [], events = new Map(), errors = [];
+  const calls = [], prompts = [], timers = [], timerDelays = [], events = new Map(), errors = [], posted = [];
   let now = 10000, focused = false;
   const doc = {hidden:false,hasFocus:()=>focused,addEventListener:(name,fn)=>addEvent(name,fn)};
   const addEvent=(name,fn)=>{const previous=events.get(name);events.set(name,()=>{previous?.();fn();});};
-  const schedule=fn=>timers.push(fn),cancel=id=>{if(id)timers[id-1]=null;};
+  const schedule=(fn,delay)=>{timerDelays.push(delay);return timers.push(fn);},cancel=id=>{if(id)timers[id-1]=null;};
+  let receive;
+  const deliveryChecks = new Map();
   const context = vm.createContext({
     snapshot: { dataRoot: 'G:\\LibraryA', steamAccounts: structuredClone(cached) },
     silentRefreshClosed: false, silentRefreshEpoch: 0,
     libraryOpenOwner: null, silentRenderPending: false,
     libraryRenderAllowed: () => focused && !doc.hidden,
     preserveNewerEditorMedia: snapshot => snapshot,
-    scheduleSilentRefresh() {},
+    membershipRefreshes,
+    scheduleSilentRefresh: options => membershipRefreshes.push(options),
     reportUiError: (_name, error) => errors.push(error.message),
     selectedSteamTarget: { accountId: '', steamRoot: '' },
     $: selector => elements.get(selector),
     libraryNotice: elements.get('#in-steam-limitation'),
     Date: { now: () => now },
     document:doc,
+    clearTimeout:cancel,
     window: { setTimeout:schedule, clearTimeout:cancel, addEventListener:addEvent },
     invoke: command => {
       calls.push(command);
@@ -98,6 +103,18 @@ function harness(cached = negative(), accountReply = ready(), runtimeReply = () 
     renderEntry() {}, clearNotice() {}, scheduleLibraryFocusRepair() {},
   });
   vm.runInContext(production, context);
+  if(actualRuntimeTransport){
+    context.fixtureInvoke=context.invoke;
+    context.window.chrome={webview:{postMessage:message=>posted.push(message),addEventListener:(_name,fn)=>{receive=fn;},
+      hostObjects:{sync:{steamPreflightDelivery:{consume:token=>{
+        const current=deliveryChecks.get(token);deliveryChecks.delete(token);return current === true;
+      }}}}}};
+    vm.runInContext(`let requestId=1;const pending=new Map();
+      ${section('function invoke(command,', 'function reportUiError(').replace('function invoke(', 'function transportInvoke(')}
+      ${section('function workspaceBridgeResult(', 'function invoke(command,')}
+      ${section("window.chrome.webview.addEventListener('message', event => {", '  if (message.scrape) {')}
+      });invoke=(command,...args)=>command==='steamCommitPreflight'?transportInvoke(command,...args):fixtureInvoke(command,...args);`,context);
+  }
   context.startSteamRuntimeWatch();
   context.renderLibrary = () => context.renderSteamTarget();
   return {
@@ -107,7 +124,11 @@ function harness(cached = negative(), accountReply = ready(), runtimeReply = () 
     tick: ms => { now += ms; },
     doc, focus:value=>{focused=value;events.get(value?'focus':'blur')?.();},
     activeTimers:()=>timers.filter(Boolean).length,
-    fireTimer:async()=>{const index=timers.findIndex(Boolean);assert(index>=0,'Expected one scheduled refresh');const fn=timers[index];timers[index]=null;now+=3000;fn();await flush();},
+    fireTimer:async()=>{const index=timers.findIndex(Boolean);assert(index>=0,'Expected a scheduled deadline or refresh');const fn=timers[index];timers[index]=null;now+=timerDelays[index];fn();await flush();},
+    posted,reply:(id,result,current=true)=>{
+      const token=String(id);deliveryChecks.set(token,current);
+      receive({data:{kind:'response',id,ok:true,result,steamPreflightDelivery:token}});
+    },
     get: expression => vm.runInContext(expression, context),
   };
 }
@@ -312,6 +333,18 @@ await run('inflight-read-completes-in-background-without-restarting-polling', as
   const pending=deferred(),h=harness(negative(),ready(),()=>pending.promise);h.page.classList.remove('hidden');h.focus(true);h.focus(false);
   assert.equal(h.activeTimers(),0);pending.resolve({steamRunning:true});await flush();assert.equal(h.activeTimers(),0);assert.equal(h.calls.filter(x=>x==='steamCommitPreflight').length,1);
 });
+await run('return-to-library-rechecks-membership-once-even-before-runtime-reply', async () => {
+  const pending = deferred(), h = harness(negative(), ready(), () => pending.promise);
+  h.context.snapshot.dataRoot = 'G:\Library';
+  h.page.classList.remove('hidden'); h.focus(true); await flush();
+  assert.equal(h.context.membershipRefreshes.length, 0); // Startup already reads membership.
+  h.focus(false); h.focus(true);
+  for (let i = 0; i < 20; ++i) h.events.get('focus')();
+  assert.equal(JSON.stringify(h.context.membershipRefreshes), '[{"advisory":true,"steamPlan":true}]');
+  assert.equal(h.calls.filter(x => x === 'steamCommitPreflight').length, 1);
+  pending.resolve({steamRunning:true}); await flush(); await h.fireTimer();
+  assert.equal(h.context.membershipRefreshes.length, 1);
+});
 await run('slow-read-coalesces-focus-storm-and-all-render-requests', async () => {
   const pending=deferred(),h=harness(negative(),ready(),()=>pending.promise);h.page.classList.remove('hidden');h.focus(true);
   for(let i=0;i<100;i++){h.focus(false);h.focus(true);h.context.renderSteamTarget();}
@@ -331,9 +364,83 @@ await run('failed-foreground-read-retains-one-normal-interval', async () => {
   const h=harness(negative(),ready(),()=>Promise.reject(Error('fixture unavailable')));h.page.classList.remove('hidden');h.focus(true);await flush();
   assert.equal(h.get('steamRuntimeState.running'),null);assert.equal(h.activeTimers(),1);h.focus(false);assert.equal(h.activeTimers(),0);
 });
+await run('lost-runtime-reply-releases-only-the-read-and-rechecks-on-return', async () => {
+  const h=harness(negative(),ready(),undefined,true);h.page.classList.remove('hidden');h.focus(true);
+  assert.equal(h.posted.length,1);
+  const old=h.posted[0].id;
+  h.focus(false);
+  await h.fireTimer();
+  assert.equal(h.get('pending.size'),0);assert.equal(h.get('steamRuntimeRequest'),null);
+  assert.equal(h.posted.length,1);assert.equal(h.activeTimers(),0);
+  h.focus(true);assert.equal(h.posted.length,2);
+  h.reply(old,{steamRunning:true});await flush();assert.equal(h.get('steamRuntimeState.running'),null);
+  h.reply(h.posted[1].id,{steamRunning:false});await flush();
+  assert.equal(h.get('steamRuntimeState.running'),false);assert.equal(h.get('pending.size'),0);
+  assert.equal(h.activeTimers(),1);assert(h.posted.every(row=>row.command==='steamCommitPreflight'));
+});
 await run('hidden-library-page-stops-the-polling-owner', async () => {
   const h=harness();h.page.classList.remove('hidden');h.focus(true);await flush();h.page.classList.add('hidden');h.context.renderSteamTarget();
   assert.equal(h.activeTimers(),0);
+});
+await run('lost-commit-preflight-releases-confirmation-without-replaying-an-action', async () => {
+  const h = harness(negative(), ready(), undefined, true);
+  const notices = [], confirmations = [];
+  Object.assign(h.context, {
+    selectedTargetArguments: () => ({selectedGameDirectories:['G:\\Game']}),
+    showSteamAddNotice: message => notices.push(message),
+    presentPendingSteamCommit: () => confirmations.push(h.get('pendingSteamCommitArguments')),
+  });
+  vm.runInContext(`let steamCommitRequestInFlight=false, pendingSteamCommitArguments=null, steamCommitConfirmationPreflight=null;
+    ${section("async function requestSteamCommit(", "$('#commit-button').addEventListener")}`, h.context);
+  const lookup = h.context.$;
+  h.context.$ = selector => selector === '#steam-commit-modal' ? element(true) : lookup(selector);
+  const first = h.context.requestSteamCommit([]);
+  assert.equal(h.posted.length, 1);
+  await h.fireTimer(); await first;
+  assert.equal(h.get('steamCommitRequestInFlight'), false);
+  assert.equal(h.get('pending.size'), 0);
+  assert.equal(notices.length, 1);
+  assert.equal(confirmations.length, 0);
+  assert.equal(h.posted.length, 1);
+  const second = h.context.requestSteamCommit([]);
+  assert.equal(h.posted.length, 2);
+  h.reply(h.posted[0].id, {steamRunning:false}); await flush();
+  assert.equal(confirmations.length, 0);
+  h.reply(h.posted[1].id, {steamRunning:false}); await second;
+  assert.equal(confirmations.length, 1);
+  assert(h.posted.every(row => row.command === 'steamCommitPreflight'));
+});
+await run('expired-preflight-response-cannot-win-before-the-timeout-callback', async () => {
+  const h = harness(negative(), ready(), undefined, true);
+  h.page.classList.remove('hidden');
+  h.focus(true);
+  const expired = h.posted[0].id;
+  h.tick(60000);
+  h.reply(expired, {steamRunning:true});
+  await flush();
+  assert.equal(h.get('steamRuntimeState.running'), null);
+  assert.equal(h.get('steamRuntimeRequest'), null);
+  assert.equal(h.get('pending.size'), 0);
+  assert.equal(h.posted.length, 1);
+  await h.fireTimer();
+  assert.equal(h.posted.length, 2);
+  h.reply(h.posted[1].id, {steamRunning:false});
+  await flush();
+  assert.equal(h.get('steamRuntimeState.running'), false);
+});
+await run('revoked-and-still-within-deadline-does-not-update-steam-state', async () => {
+  const h = harness(negative(), ready(), undefined, true);
+  h.page.classList.remove('hidden');
+  h.focus(true);
+  h.tick(100);
+  h.reply(h.posted[0].id, {steamRunning:true}, false);
+  await flush();
+  assert.equal(h.get('steamRuntimeState.running'), null);
+  assert.equal(h.get('pending.size'), 0);
+  await h.fireTimer();
+  h.reply(h.posted[1].id, {steamRunning:false});
+  await flush();
+  assert.equal(h.get('steamRuntimeState.running'), false);
 });
 const failed = cases.filter(item => !item.passed);
 const report = { allPassed: failed.length === 0, caseCount: cases.length, failedCount: failed.length, cases,

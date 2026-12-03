@@ -135,6 +135,7 @@ internal sealed partial class FanHostEngine
                     // child only now releases its parent borrower, child first.
                     entry.Scope.Dispose();
                     progressed = true;
+                    var resourceLog = entry.Scope.CaptureSettlementLogEvidence(receipt, delivery);
                     diagnostics.Write("power.remote-resource-settlement", new {
                         purpose = entry.Scope.Purpose.ToString(), outcome = receipt.Outcome.ToString(),
                         flags = (uint)receipt.Flags, delivery = delivery.ToString(), replayAllowed = false,
@@ -142,7 +143,7 @@ internal sealed partial class FanHostEngine
                         nativeRequest = $"{receipt.Request.High:x16}{receipt.Request.Low:x16}",
                         providerPid = receipt.Provider.Pid, consumerPid = receipt.Consumer.Pid,
                         sharedGeneration = entry.Scope.Binding.Captured.Generation,
-                        resourceEvidence = entry.Scope.SettlementSnapshot });
+                        resourceEvidence = resourceLog.Evidence, resourceEvidenceAllReturnedV1 = resourceLog.AllReturnedV1 });
                 }
             } while (progressed || observedSignal != Volatile.Read(ref remoteReturnSignals));
         }
@@ -359,6 +360,16 @@ internal sealed partial class FanHostEngine
             if (acceptedResumeBusiness is { Phase: not "Terminal" } b && !ResumeBusinessOwnerCurrentLocked(b))
                 RetireResumeBusinessLocked("original-business-owner-retired");
         }
+    }
+    // Called under the engine gate while deriving a read-only Host snapshot.
+    private bool ResumeAwaitingPublicGrant(HostState snapshot)
+    {
+        if (snapshot.PowerOperationStatus != "superseded" || snapshot.PowerOperationOutcome != "public-power-superseded" ||
+            snapshot.State != "AwaitingControl" || snapshot.PowerState != "On" ||
+            snapshot.UnknownState || snapshot.HcCloseCleanupPending || snapshot.CloseCalled) return false;
+        return acceptedResumeBusiness is { Phase: "AwaitingGrant" or "PendingHandoff", AttemptStatus: "superseded" } business &&
+            business.FanGeneration == snapshot.PowerOperationGeneration && business.Operation?.AttemptId == snapshot.PowerOperationAttempt &&
+            ResumeBusinessOwnerCurrentLocked(business) && BusinessDeadlineCurrent(business.FirstGrant.Request);
     }
     private void RetireResumeBusinessLocked(string reason, bool newIntent = false)
     {

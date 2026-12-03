@@ -159,6 +159,3 @@ deps/ymcc-device-core-runtime/bin/*
 /installer/packages/
 /installer/*.exe
 /installer/*.zip
-
-# Local fixture evidence is not release source.
-/--help/

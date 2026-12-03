@@ -1,19 +1,26 @@
-import {applyGameMediaRange,DEFAULT_GAME_MEDIA_PLAYBACK,randomGameMediaRange} from '../../src/bridge/gameMediaPlayback';
+import {effectiveGameMediaRange,DEFAULT_GAME_MEDIA_PLAYBACK,randomGameMediaRange} from '../../src/bridge/gameMediaPlayback';
 import {enterWallpaper,type WallpaperEntrance} from './wallpaperEntrance';
-export interface WallpaperVideoFrame {contextSeq:number;appId:string;opacity?:number;blur?:number;entry:{assetId:string;revision:string;bindingRevision:number;kind:string;url:string;playback?:typeof DEFAULT_GAME_MEDIA_PLAYBACK};}
-interface PlayerOptions {entrance?:WallpaperEntrance;allowed?:()=>boolean;presented?:(frame:WallpaperVideoFrame)=>void;recovering?:(frame:WallpaperVideoFrame,detail:{reason:string;inactiveMs:number;retryDelayMs:number;readyState:number;errorCode?:number;position?:number})=>void;now?:()=>number;schedule?:(run:()=>void,delay:number)=>ReturnType<typeof setTimeout>;cancel?:(timer:ReturnType<typeof setTimeout>)=>void;}
-type Slot={node:HTMLVideoElement;frame:WallpaperVideoFrame;key:string;ready:boolean;dead:boolean;presented:boolean;animation:Animation|null;playRequested:boolean;styleKey:string;playback:{start:number;end:number;initialStart:number}|null;position:number;progressAt:number;stableAt:number|null;interruption:{at:number;reason:string}|null;};
-const identity=(frame:WallpaperVideoFrame)=>JSON.stringify([frame.entry.assetId,frame.entry.revision,frame.entry.bindingRevision,frame.entry.url,frame.entry.playback||DEFAULT_GAME_MEDIA_PLAYBACK]);
+export interface WallpaperVideoFrame {contextSeq:number;appId:string;opacity?:number;blur?:number;entry:{assetId:string;revision:string;bindingRevision:number;kind:string;url:string;reducedPlayback?:true;recoverOriginal?:true;playback?:typeof DEFAULT_GAME_MEDIA_PLAYBACK};}
+type StartupTiming={reducedPlayback:boolean;prepareMs:number;metadataMs:number|null;seekedMs:number|null;seekTargetS:number|null;};
+type StartupMediaState={seeking:boolean;networkState:number;seekableAtTarget:boolean|null;bufferedAtTarget:boolean|null;};
+interface PlayerOptions {entrance?:WallpaperEntrance;allowed?:()=>boolean;presented?:(frame:WallpaperVideoFrame,detail:StartupTiming)=>void;observeComposition?:(renewed:boolean)=>boolean;composited?:(frame:WallpaperVideoFrame,detail:{sinceRevealMs:number;presentedFrames:number})=>void;recovering?:(frame:WallpaperVideoFrame,detail:{reason:string;inactiveMs:number;retryDelayMs:number;readyState:number;errorCode?:number;position?:number;startupMediaState?:StartupMediaState;fallbackReportSent?:boolean}&Partial<StartupTiming>)=>void;now?:()=>number;schedule?:(run:()=>void,delay:number)=>ReturnType<typeof setTimeout>;cancel?:(timer:ReturnType<typeof setTimeout>)=>void;}
+type VideoAppearance=Pick<CSSStyleDeclaration,'objectFit'|'opacity'|'filter'>;
+type Slot={node:HTMLVideoElement;frame:WallpaperVideoFrame;key:string;ready:boolean;dead:boolean;presented:boolean;compositionRequest:{id:number}|null;animation:Animation|null;playRequested:boolean;appearance:VideoAppearance|null;playback:{start:number;end:number;initialStart:number}|null;loopRange:{duration:number;start:number;end:number}|null;position:number;startedAt:number;metadataAt:number|null;seekedAt:number|null;progressAt:number;stableAt:number|null;interruption:{at:number;reason:string}|null;};
+const identity=(frame:WallpaperVideoFrame)=>JSON.stringify([frame.appId,frame.entry.assetId,frame.entry.revision,frame.entry.bindingRevision,frame.entry.url,frame.entry.playback||DEFAULT_GAME_MEDIA_PLAYBACK]);
 const progressDeadlineMs=15000,interruptionDeadlineMs=2500,stablePlaybackMs=30000,foregroundRetryMs=60000;
+const derivativeStartupMs=900;
+const quickRecoveryMs=[500,2000] as const;
+const canRecoverOriginal=(frame:WallpaperVideoFrame)=>frame.entry.reducedPlayback===true&&frame.entry.recoverOriginal===true;
 // Only the selected video owns a source. No neighbor reads or predicted decoder.
 export class WallpaperPlayers {
   private current:Slot|null=null;private container:HTMLElement|null=null;
+  private readyTarget:HTMLElement|null=null;
   private pending:{key:string;frame:WallpaperVideoFrame;container:HTMLElement}|null=null;
   private selectionTimer:ReturnType<typeof setTimeout>|null=null;private selectedAt:number|null=null;
   private recovery:{key:string;frame:WallpaperVideoFrame;container:HTMLElement;position?:number}|null=null;
-  private mediaTimer:ReturnType<typeof setTimeout>|null=null;private mediaVersion=0;
-  private selectedKey:string|null=null;private failedKey:string|null=null;private retries=0;
-  constructor(private doc:Document,private failed:(frame:WallpaperVideoFrame)=>void,private options:PlayerOptions={}){}
+  private mediaTimer:ReturnType<typeof setTimeout>|null=null;private mediaVersion=0;private mediaWatchDue=Infinity;
+  private selectedKey:string|null=null;private failure:{key:string;seq:number;deferred:boolean;temporary:boolean}|null=null;private retries=0;private selectedPresented=false;
+  constructor(private doc:Document,private failed:(frame:WallpaperVideoFrame,temporary?:boolean)=>boolean|void,private options:PlayerOptions={}){}
   private now(){return this.options.now?.()??this.doc.defaultView?.performance.now()??Date.now();}
   private schedule(run:()=>void,delay:number){return this.options.schedule?this.options.schedule(run,delay):globalThis.setTimeout(run,delay);}
   private cancel(timer:ReturnType<typeof setTimeout>|null){if(timer!==null){if(this.options.cancel)this.options.cancel(timer);else globalThis.clearTimeout(timer);}}
@@ -21,34 +28,89 @@ export class WallpaperPlayers {
   // promise cannot revive a background decoder while React is catching up.
   private admitted(){try{return this.doc.visibilityState!=='hidden'&&this.doc.hasFocus()&&(this.options.allowed?.()??false);}catch{return false;}}
   private active(slot:Slot){return !slot.dead&&this.current===slot;}
-  private release(slot:Slot|null){if(!slot||slot.dead)return;slot.dead=true;slot.animation?.cancel();slot.node.pause();slot.node.removeAttribute('src');slot.node.load();slot.node.remove();}
+  private release(slot:Slot|null){
+    if(!slot||slot.dead)return;slot.dead=true;
+    const compositionRequest=slot.compositionRequest;slot.compositionRequest=null;
+    if(compositionRequest!==null){try{slot.node.cancelVideoFrameCallback(compositionRequest.id);}catch{}}
+    slot.animation?.cancel();slot.node.pause();slot.node.removeAttribute('src');slot.node.load();slot.node.remove();
+  }
+  // One optional compositor submission receipt per decoder, not a display or
+  // sustained-playback guarantee. Neither registration nor delivery owns recovery.
+  private observeComposition(slot:Slot,revealedAt?:number){
+    const node=slot.node,{appId,contextSeq}=slot.frame;
+    try{
+      if(!this.options.composited||typeof node.requestVideoFrameCallback!=='function'||typeof node.cancelVideoFrameCallback!=='function'||!this.options.observeComposition?.(revealedAt!==undefined))return;
+      const started=this.now();
+      const request={id:node.requestVideoFrameCallback((_now,metadata)=>{
+        if(slot.compositionRequest!==request)return;slot.compositionRequest=null;
+        if(!this.active(slot)||!node.isConnected||node.parentNode!==this.container||!this.admitted()||slot.frame.appId!==appId)return;
+        if(slot.frame.contextSeq!==contextSeq){
+          // A fresh offer can keep this decoder. Never attribute its old
+          // callback to the new sequence; renew at most once, without a timer.
+          if(revealedAt===undefined&&slot.frame.contextSeq>contextSeq)this.observeComposition(slot,started);
+          return;
+        }
+        const presentationTime=metadata.presentationTime,presentedFrames=metadata.presentedFrames;
+        // Chromium's two timestamps can round the same instant differently.
+        if(!Number.isFinite(presentationTime)||presentationTime-started<-.001||!Number.isSafeInteger(presentedFrames)||presentedFrames<1)return;
+        const sinceRevealMs=presentationTime-(revealedAt??started);
+        try{this.options.composited?.(slot.frame,{sinceRevealMs:Math.round(Math.max(0,sinceRevealMs)),presentedFrames});}catch{}
+      })};
+      slot.compositionRequest=request;
+    }catch{}
+  }
   private cancelSelection(){this.cancel(this.selectionTimer);this.selectionTimer=null;this.pending=null;}
   private cancelMedia(){++this.mediaVersion;this.cancel(this.mediaTimer);this.mediaTimer=null;this.recovery=null;}
-  private releaseCurrent(){this.cancelMedia();this.container?.parentElement?.removeAttribute('data-ymcc-wallpaper-ready');this.release(this.current);this.current=null;}
-  clearCurrent(){this.cancelSelection();this.releaseCurrent();this.container=null;this.selectedKey=this.failedKey=null;this.retries=0;}
+  private clearReadyTarget(){
+    // Steam can move or detach the output before the decoder is released.
+    const target=this.readyTarget;this.readyTarget=null;
+    target?.removeAttribute('data-ymcc-wallpaper-ready');
+  }
+  private releaseCurrent(){this.cancelMedia();this.clearReadyTarget();this.release(this.current);this.current=null;}
+  clearCurrent(){this.cancelSelection();this.releaseCurrent();this.container=null;this.selectedKey=null;this.failure=null;this.retries=0;this.selectedPresented=false;}
   stop(){this.clearCurrent();this.selectedAt=null;}
   // One deadline belongs to the active decoder or its pending local reopen.
   // timeupdate only records progress; it never allocates a timer per frame.
-  // Healthy foreground video wakes at most once per15s. A browser stall signal
-  // shortens that same watch once; progress/duplicate events allocate no timer.
-  // Hidden/OFF has none.
-  private watch(slot:Slot,delay=progressDeadlineMs){
-    if(!this.active(slot)||this.mediaTimer!==null)return;
+  // Stall signals may shorten the current watch but never replace an earlier
+  // check. The callback rechecks real progress before taking recovery action.
+  private confirmationDue(slot:Slot){
+    if(!slot.ready&&!this.selectedPresented&&canRecoverOriginal(slot.frame))return slot.startedAt+derivativeStartupMs;
+    return Math.min(slot.progressAt+progressDeadlineMs,slot.interruption?slot.interruption.at+(slot.interruption.reason==='seek-timeout'?5000:interruptionDeadlineMs):Infinity);
+  }
+  private watch(slot:Slot,due=this.confirmationDue(slot)){
+    if(!this.active(slot))return;
+    if(this.mediaTimer!==null){
+      if(this.mediaWatchDue<=due)return;
+      this.cancelMedia();
+    }
     const version=++this.mediaVersion;
+    this.mediaWatchDue=due;
     this.mediaTimer=this.schedule(()=>{
       if(version!==this.mediaVersion||!this.active(slot))return;++this.mediaVersion;this.mediaTimer=null;
       if(!this.admitted()){this.stop();return;}
       this.progress(slot);
-      const remaining=Math.min(progressDeadlineMs-(this.now()-slot.progressAt),slot.interruption?interruptionDeadlineMs-(this.now()-slot.interruption.at):Infinity);
-      if(remaining>0)this.watch(slot,remaining);else this.recover(slot,slot.interruption?.reason??'progress-timeout');
-    },delay);
+      const nextDue=this.confirmationDue(slot);
+      if(nextDue>this.now()){this.watch(slot,nextDue);return;}
+      if(!slot.ready){
+        // Media can finish its initial seek before the queued ready event runs.
+        this.updateReady(slot);
+        if(!this.active(slot))return;
+        if(slot.ready){this.watch(slot);return;}
+        if(!this.selectedPresented&&canRecoverOriginal(slot.frame)){
+          this.recover(slot,slot.node.error?'media-error':'derivative-startup-timeout');return;
+        }
+      }
+      this.recover(slot,slot.interruption?.reason??'progress-timeout');
+    },Math.max(0,due-this.now()));
   }
-  private progress(slot:Slot){
+  private progress(slot:Slot,observedPosition?:number){
     if(!this.active(slot)||!slot.ready||slot.node.paused||slot.node.seeking)return;
-    const position=slot.node.currentTime;
+    const position=observedPosition??slot.node.currentTime;
     if(!Number.isFinite(position)||Math.abs(position-slot.position)<.02)return;
-    slot.position=position;slot.progressAt=this.now();slot.interruption=null;
-    if(slot.stableAt===null)slot.stableAt=slot.progressAt;
+    slot.position=position;slot.progressAt=this.now();
+    // Real progress after an interruption starts a new stability window.
+    if(slot.interruption||slot.stableAt===null)slot.stableAt=slot.progressAt;
+    slot.interruption=null;
     if(slot.progressAt-slot.stableAt>=stablePlaybackMs)this.retries=0;
   }
   private interrupted(slot:Slot,reason:string){
@@ -56,7 +118,13 @@ export class WallpaperPlayers {
     if(!this.admitted()){this.stop();return;}
     this.progress(slot);if(slot.interruption)return;
     slot.interruption={at:this.now(),reason};
-    this.cancelMedia();this.watch(slot,Math.max(0,Math.min(interruptionDeadlineMs,progressDeadlineMs-(this.now()-slot.progressAt))));
+    this.watch(slot,this.confirmationDue(slot));
+  }
+  private seeking(slot:Slot){
+    if(!this.active(slot)||!slot.presented||slot.frame.entry.recoverOriginal!==true||slot.interruption)return;
+    if(!this.admitted()){this.stop();return;}
+    slot.interruption={at:this.now(),reason:'seek-timeout'};
+    this.watch(slot,this.confirmationDue(slot));
   }
   private recover(slot:Slot,reason='media-error'){
     if(!this.active(slot))return;
@@ -66,31 +134,112 @@ export class WallpaperPlayers {
     const errorCode=slot.node.error?.code,readyState=slot.node.readyState,inactiveMs=Math.max(0,Math.round(this.now()-slot.progressAt));
     const frame=slot.frame,container=this.container,key=slot.key;
     const position=slot.ready&&Number.isFinite(slot.node.currentTime)?slot.node.currentTime:undefined;
+    const coldStartupTimeout=reason==='derivative-startup-timeout';
+    // Releasing the source resets its network and seek state. Snapshot only
+    // the existing timeout receipt, never sample these ranges during playback.
+    const startup=coldStartupTimeout&&this.options.recovering?{...this.startupTiming(slot),startupMediaState:this.startupMediaState(slot)}:undefined;
     this.releaseCurrent();
     if(!container||this.selectedKey!==key)return;
-    // SRC_NOT_SUPPORTED can also mean the browser never received media bytes.
-    // Keep that failure local; only an explicit decode error can invalidate the shared asset.
-    const terminal=this.retries>=2&&errorCode===3;
+    // A failed read or rejected source before the first frame does not prove
+    // the derivative is corrupt. Use the original for this selection now.
+    const coldReadFailure=!this.selectedPresented&&reason==='media-error'&&(errorCode===2||errorCode===4);
+    const warmRetryFailed=this.selectedPresented&&this.retries>=1&&errorCode!==3;
+    const temporary=canRecoverOriginal(frame)&&(coldStartupTimeout||coldReadFailure||warmRetryFailed);
+    const terminal=temporary||this.retries>=2&&(errorCode===3||errorCode===4&&frame.entry.reducedPlayback===true);
     // Exhausted transient failures retain one selected-foreground retry. Only
     // sustained playback progress restores the quick budget; rerenders do not.
-    const delay=terminal?0:this.retries>=2?foregroundRetryMs:[500,2000][this.retries++];
-    try{this.options.recovering?.(frame,{reason,inactiveMs,retryDelayMs:delay,readyState,errorCode,position});}catch{}
-    if(terminal){this.failedKey=key;this.failed(frame);return;}
+    const delay=terminal?0:this.retries>=2?foregroundRetryMs:quickRecoveryMs[this.retries++];
+    const coldFallback=coldStartupTimeout&&temporary;
+    let fallbackReportSent:boolean|void=undefined;
+    try{
+      // Fold the local send result into the timeout receipt. The separate
+      // failure trace has a shorter budget; neither trace is a host ACK.
+      if(coldFallback)fallbackReportSent=this.reportFailure(key,frame,temporary);
+    }finally{
+      try{this.options.recovering?.(frame,{reason,inactiveMs,retryDelayMs:delay,readyState,errorCode,position,...startup,
+        ...(typeof fallbackReportSent==='boolean'?{fallbackReportSent}:{})});}catch{}
+    }
+    if(terminal){if(!coldFallback)this.reportFailure(key,frame,temporary);return;}
     const recovery={key,frame,container,position};this.recovery=recovery;
     this.mediaTimer=this.schedule(()=>{
       if(this.recovery!==recovery)return;this.mediaTimer=null;this.recovery=null;
       if(!this.admitted()){this.stop();return;}
-      if(this.selectedKey===key)this.display(recovery.container,recovery.frame,recovery.position);
+      if(this.selectedKey===key)this.display(recovery.container,recovery.frame,recovery.key,recovery.position);
     },delay);
   }
-  private create(frame:WallpaperVideoFrame,position?:number):Slot {
+  private reportFailure(key:string,frame:WallpaperVideoFrame,temporary:boolean){
+    // A held frame can fail while the host is confirming a newer context.
+    // Record the attempted sequence even if the socket refused the send.
+    this.cancelMedia();
+    const failure={key,seq:frame.contextSeq,deferred:false,temporary};this.failure=failure;
+    const sent=this.failed(frame,temporary);failure.deferred=sent===false;
+    if(temporary&&this.failure===failure){
+      // Socket acceptance is not a host receipt. The host deduplicates this
+      // exact read-only handoff; never retry a permanent cache mutation here.
+      const version=++this.mediaVersion;
+      this.mediaTimer=this.schedule(()=>{
+        if(version!==this.mediaVersion||this.failure!==failure)return;
+        ++this.mediaVersion;this.mediaTimer=null;
+        if(!this.admitted()){this.stop();return;}
+        this.failed(frame,true);
+      },quickRecoveryMs[sent===false?0:1]);
+    }
+    return sent;
+  }
+  private startupTiming(slot:Slot):StartupTiming {
+    const elapsed=(at:number|null)=>at===null?null:Math.max(0,Math.round(at-slot.startedAt));
+    const target=slot.playback?.initialStart;
+    return {reducedPlayback:slot.frame.entry.reducedPlayback===true,prepareMs:elapsed(this.now())!,metadataMs:elapsed(slot.metadataAt),seekedMs:elapsed(slot.seekedAt),seekTargetS:target===undefined?null:Math.round(target*1000)/1000};
+  }
+  private startupMediaState({node,playback}:Slot):StartupMediaState {
+    const target=playback?.initialStart;
+    const covers=(read:()=>TimeRanges):boolean|null=>{
+      if(target===undefined||!Number.isFinite(target))return null;
+      try{
+        const ranges=read(),count=ranges.length,limit=Math.min(count,8);
+        for(let i=0;i<limit;++i)if(ranges.start(i)<=target&&target<ranges.end(i))return true;
+        return count===limit?false:null;
+      }catch{return null;}
+    };
+    return {seeking:node.seeking,networkState:node.networkState,seekableAtTarget:covers(()=>node.seekable),bufferedAtTarget:covers(()=>node.buffered)};
+  }
+  private updateReady(slot:Slot){
+    if(!this.active(slot))return;if(!this.admitted()){this.stop();return;}
+    const {node,playback:range}=slot;
+    if(node.error||node.readyState<2||node.seeking||!range)return;
+    if(!slot.ready){
+      if(node.currentTime<range.initialStart-.08)return;
+      slot.progressAt=this.now();slot.ready=true;node.dataset.ymccPrepared='true';
+      // Retire the short cold watch; healthy derivatives use the normal watch.
+      if(!this.selectedPresented&&canRecoverOriginal(slot.frame)){this.cancelMedia();this.watch(slot);}
+    }
+    this.reveal(slot);
+  }
+  private create(frame:WallpaperVideoFrame,key:string,position?:number):Slot {
+    const startedAt=this.now();
     const node=this.doc.createElement('video');node.muted=true;node.loop=true;node.playsInline=true;node.preload='metadata';node.style.width='100%';node.style.height='100%';node.setAttribute('aria-hidden','true');
-    const slot:Slot={node,frame,key:identity(frame),ready:false,dead:false,presented:false,animation:null,playRequested:false,styleKey:'',playback:null,position:0,progressAt:this.now(),stableAt:null,interruption:null};
-    const ready=()=>{if(!this.active(slot))return;if(!this.admitted()){this.stop();return;}if(node.readyState<2||node.seeking)return;const range=slot.playback;if(!range)return;if(!slot.ready&&node.currentTime<range.initialStart-.08)return;slot.ready=true;node.dataset.ymccPrepared='true';this.reveal(slot);};
-    node.addEventListener('loadedmetadata',()=>{if(!this.active(slot))return;if(!this.admitted()){this.stop();return;}if(slot.playback)return;slot.playback=randomGameMediaRange(node.duration,frame.entry.playback||DEFAULT_GAME_MEDIA_PLAYBACK);if(position!==undefined&&position>=slot.playback.start&&position<slot.playback.end-.08)slot.playback.initialStart=position;node.dataset.ymccPlaybackStart=String(slot.playback.initialStart);node.dataset.ymccPlaybackEnd=String(slot.playback.end);slot.position=slot.playback.initialStart;node.currentTime=slot.position;});
-    for(const event of ['loadeddata','seeked','canplay'])node.addEventListener(event,ready);
-    node.addEventListener('timeupdate',()=>{if(!this.active(slot))return;if(!this.admitted()){this.stop();return;}applyGameMediaRange(node,slot.playback||DEFAULT_GAME_MEDIA_PLAYBACK);this.progress(slot);});
+    const slot:Slot={node,frame,key,ready:false,dead:false,presented:false,compositionRequest:null,animation:null,playRequested:false,appearance:null,playback:null,loopRange:null,position:0,startedAt,metadataAt:null,seekedAt:null,progressAt:startedAt,stableAt:null,interruption:null};
+    node.addEventListener('loadedmetadata',()=>{if(!this.active(slot))return;if(!this.admitted()){this.stop();return;}if(slot.playback)return;slot.metadataAt=this.now();slot.playback=randomGameMediaRange(node.duration,frame.entry.playback||DEFAULT_GAME_MEDIA_PLAYBACK);if(position!==undefined&&position>=slot.playback.start&&position<slot.playback.end-.08)slot.playback.initialStart=position;node.dataset.ymccPlaybackStart=String(slot.playback.initialStart);node.dataset.ymccPlaybackEnd=String(slot.playback.end);slot.position=slot.playback.initialStart;node.currentTime=slot.position;});
+    for(const event of ['loadeddata','seeked','canplay'])node.addEventListener(event,()=>{
+      if(event==='seeked'&&!slot.ready&&this.active(slot)&&slot.playback&&slot.seekedAt===null)slot.seekedAt=this.now();
+      this.updateReady(slot);
+    });
+    node.addEventListener('timeupdate',()=>{
+      if(!this.active(slot))return;if(!this.admitted()){this.stop();return;}
+      // A queued update must not overwrite the selected seek or a pending loop seek.
+      if(!slot.ready||node.seeking||!slot.playback)return;
+      if(node.readyState<1){this.progress(slot);return;}
+      const duration=node.duration;
+      let range=slot.loopRange;
+      if(!range||!Object.is(range.duration,duration))range=slot.loopRange={duration,...effectiveGameMediaRange(duration,slot.playback)};
+      const position=node.currentTime;
+      if(position<range.start||range.end>range.start&&position>=range.end){
+        node.currentTime=range.start;this.progress(slot);return;
+      }
+      this.progress(slot,position);
+    });
     node.addEventListener('error',()=>this.recover(slot));
+    node.addEventListener('seeking',()=>this.seeking(slot));
     for(const event of ['waiting','stalled','pause'])node.addEventListener(event,()=>this.interrupted(slot,event));
     node.src=frame.entry.url;return slot;
   }
@@ -103,13 +252,33 @@ export class WallpaperPlayers {
     // failed load. Ready-event storms cannot form a microtask retry loop.
     try{void Promise.resolve(slot.node.play()).catch(()=>this.recover(slot,'play-rejected')).finally(()=>{slot.playRequested=false;});}catch{slot.playRequested=false;this.recover(slot,'play-threw');}
   }
-  private reveal(slot:Slot){if(!this.active(slot)||!this.container)return;if(!this.admitted()){this.stop();return;}const node=slot.node;if(node.style.visibility!=='visible')node.style.visibility='visible';if(!slot.presented){slot.presented=true;slot.animation=enterWallpaper(node,this.options.entrance);node.dataset.ymccEntrance=this.options.entrance||'fade';this.options.presented?.(slot.frame);}const target=this.container.parentElement;if(target&&target.getAttribute('data-ymcc-wallpaper-ready')!=='true')target.setAttribute('data-ymcc-wallpaper-ready','true');this.play(slot);}
+  private reveal(slot:Slot){
+    if(!this.active(slot)||!this.container)return;
+    if(!this.admitted()){this.stop();return;}
+    const node=slot.node;if(node.style.visibility!=='visible')node.style.visibility='visible';
+    if(!slot.presented){slot.presented=true;this.selectedPresented=true;slot.animation=enterWallpaper(node,this.options.entrance);node.dataset.ymccEntrance=this.options.entrance||'fade';this.options.presented?.(slot.frame,this.startupTiming(slot));this.observeComposition(slot);}
+    const target=this.container.parentElement;
+    if(target!==this.readyTarget){this.clearReadyTarget();this.readyTarget=target;}
+    if(target&&target.getAttribute('data-ymcc-wallpaper-ready')!=='true')target.setAttribute('data-ymcc-wallpaper-ready','true');
+    this.play(slot);
+  }
   show(container:HTMLElement,frame:WallpaperVideoFrame){
     if(!this.admitted()){this.stop();return;}
+    // Pending selection and recovery are updated only by offers with this key.
     const key=identity(frame);
     if(this.pending?.key===key){this.pending.frame=frame;this.pending.container=container;return;}
     if(this.recovery?.key===key){this.recovery.frame=frame;this.recovery.container=container;return;}
-    if(this.failedKey===key)return;
+    const failure=this.failure;
+    if(failure?.key===key){
+      // A local send is not a host ACK. A fresh offer of the same derivative
+      // can replace a context-scoped fallback. Renew only that read-only handoff;
+      // do not repeat a locally queued permanent failure.
+      if(frame.contextSeq>failure.seq){
+        if(failure.temporary?canRecoverOriginal(frame):failure.deferred)this.reportFailure(key,frame,failure.temporary);
+        else if(failure.temporary)this.cancelMedia();
+      }
+      return;
+    }
     if(this.selectedKey!==key){
       const now=this.now(),rapid=this.selectedAt!==null&&now-this.selectedAt<120;this.selectedAt=now;
       this.clearCurrent();this.selectedKey=key;
@@ -117,17 +286,24 @@ export class WallpaperPlayers {
         // A quick pass over intermediate cards must not start a decoder or
         // fetch a full clip. One short latest-selection timer, never polling.
         const next={key,frame,container};this.pending=next;
-        const start=()=>{if(this.pending!==next)return;this.selectionTimer=null;this.pending=null;if(this.admitted())this.display(next.container,next.frame);};
+        const start=()=>{if(this.pending!==next)return;this.selectionTimer=null;this.pending=null;if(this.admitted())this.display(next.container,next.frame,next.key);};
         this.selectionTimer=this.schedule(start,90);return;
       }
     }
-    this.display(container,frame);
+    this.display(container,frame,key);
   }
-  private display(container:HTMLElement,frame:WallpaperVideoFrame,position?:number){
+  private display(container:HTMLElement,frame:WallpaperVideoFrame,key:string,position?:number){
     if(!this.admitted()){this.stop();return;}
-    const key=identity(frame);if(this.selectedKey!==key||this.failedKey===key)return;
-    if(this.current?.key!==key){this.releaseCurrent();this.current=this.create(frame,position);this.watch(this.current);}
-    const slot=this.current!;slot.frame=frame;this.container=container;const node=slot.node;const fit=frame.entry.playback?.fit||'cover',opacity=String(frame.opacity??.64),filter=(frame.blur??0)>0?`blur(${frame.blur}px)`:'none',styleKey=JSON.stringify([fit,opacity,filter]);if(slot.styleKey!==styleKey){slot.styleKey=styleKey;Object.assign(node.style,{objectFit:fit,opacity,filter});}const visibility=slot.ready?'visible':'hidden';if(node.style.visibility!==visibility)node.style.visibility=visibility;
+    if(this.selectedKey!==key||this.failure?.key===key)return;
+    if(this.current?.key!==key){this.releaseCurrent();this.current=this.create(frame,key,position);this.watch(this.current);}
+    const slot=this.current!;slot.frame=frame;this.container=container;
+    const node=slot.node;
+    const objectFit=frame.entry.playback?.fit||'cover',opacity=String(frame.opacity??.64),filter=(frame.blur??0)>0?`blur(${frame.blur}px)`:'none';
+    const appearance=slot.appearance;
+    if(!appearance||appearance.objectFit!==objectFit||appearance.opacity!==opacity||appearance.filter!==filter){
+      slot.appearance={objectFit,opacity,filter};Object.assign(node.style,slot.appearance);
+    }
+    const visibility=slot.ready?'visible':'hidden';if(node.style.visibility!==visibility)node.style.visibility=visibility;
     if(node.parentNode!==container)container.appendChild(node);
     // Metadata and the selected random seek must be ready before play().
     if(slot.ready)this.reveal(slot);

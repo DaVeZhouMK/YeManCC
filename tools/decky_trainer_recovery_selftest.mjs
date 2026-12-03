@@ -21,7 +21,9 @@ const runId='b'.repeat(32),peer={connection:'1',runId,connected:true};
 export function prepareTrainerRecoveryAdmission(selected){
  const snapshots=new Map(),require=createRequire(import.meta.url);
  const read=relative=>{const file=path.resolve(root,relative);if(!snapshots.has(file))snapshots.set(file,fs.readFileSync(file));return snapshots.get(file).toString('utf8');};
- for(const relative of ['src/bridge/gameTrainer.ts','src/bridge/trainerLifecycle.ts','src/bridge/powerLifecycleState.ts','src/bridge/gameTrainerRecovery.ts','src/bridge/gameTrainerAuto.ts','tools/decky_trainer_recovery_selftest.mjs','tools/fixtures/game_trainer_recovery_fixture.mjs','tools/fixtures/trainer_ready_tmnt_20261022.json','tsconfig.json','package.json','node_modules/esbuild/lib/main.js','node_modules/@esbuild/win32-x64/esbuild.exe'])read(relative);
+ const esbuildEntry=require.resolve('esbuild');
+ const esbuildBinary=process.env.ESBUILD_BINARY_PATH||createRequire(esbuildEntry).resolve('@esbuild/win32-x64/esbuild.exe');
+ for(const relative of ['src/bridge/gameTrainer.ts','src/bridge/trainerLifecycle.ts','src/bridge/powerLifecycleState.ts','src/bridge/gameTrainerRecovery.ts','src/bridge/gameTrainerAuto.ts','tools/decky_trainer_recovery_selftest.mjs','tools/fixtures/game_trainer_recovery_fixture.mjs','tools/fixtures/trainer_ready_tmnt_20261022.json','tsconfig.json','package.json',esbuildEntry,esbuildBinary])read(relative);
  const prepared=new Map();for(const item of selected)if(item.prepare)prepared.set(item,item.prepare(read));
  if(selected.some(item=>item.realGameDetection))for(const relative of ['src/bridge/gamedetect.ts','src/bridge/gamePolicyTarget.ts','src/bridge/gamePolicyHysteresis.ts','PowerControl/GameTitlePolicy.json'])read(relative);
  if(selected.some(item=>item.mirror)){
@@ -261,6 +263,87 @@ export async function trainerRecoveryTests(out,{caseFilter=null}={}){
    f.fx.power.phase='ready';f.fx.emit('ipc:power.resumed',2);await advanceExistingPublicRetry(f);assert(ready(f));assert.equal(f.fx.timers.size,0);assert.equal(f.fx.sharedTimers.size,0);noSideEffects(f);
   }finally{stop();assert([...f.fx.events.values()].every(s=>s.size===0));f.fx.dispose();}
  });
+ await check('lifecycle: nested same-scope Ready retires trainer power preflight',async()=>{
+  const f=await createTrainerRecoveryFixture();
+  const ready={...f.fx.power,known:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:1,suspendSerial:1};
+  f.fx.power=ready;
+  const publish=state=>{
+   f.fx.power=state;
+   for(const cb of [...f.fx.events.get('ipc:power.lifecycleChanged')||[]])cb({detail:state});
+  };
+  const reopen=f.sharedPower.onSharedPowerLifecycle(state=>{
+   if(state.publicationRevision===2)publish({...ready,publicationRevision:3});
+  });
+  const stop=f.lifecycle.subscribeTrainerLifecycle(()=>{});
+  let release,signal,old;
+  try{
+   await flush();
+   f.fx.powerHook=(_timeout,owner)=>new Promise(resolve=>{release=resolve;signal=owner;});
+   old=f.lifecycle.assertTrainerPowerReady(f.lifecycle.getTrainerLifecycleEpoch()).then(()=>true,()=>false);
+   assert(signal&&!signal.aborted);
+   publish({...ready,publicationRevision:2,hardwareWritesAllowed:false});
+   assert(signal.aborted,'nested Ready must release the old trainer power wait');
+   assert.equal(await old,false);
+   f.fx.powerHook=null;
+   assert.equal(await f.lifecycle.assertTrainerPowerReady(f.lifecycle.getTrainerLifecycleEpoch()),ready.generation);
+   noSideEffects(f);
+  }finally{release?.();await old;stop();reopen();f.fx.dispose();}
+ });
+ for(const during of ['public','invalidation'])await check('lifecycle: new Ready observer waits for cancellation '+during,async()=>{
+  const f=await createTrainerRecoveryFixture();
+  const ready={...f.fx.power,known:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:1,suspendSerial:1};
+  f.fx.power=ready;
+  const calls=[];let stopNew=null;
+  const register=()=>{stopNew=f.lifecycle.subscribeTrainerLifecycle(()=>{},()=>calls.push('new-ready'));};
+  const stopPeer=f.sharedPower.onSharedPowerLifecycle(state=>{
+   if(during==='public'&&state.suspendSerial===2&&!stopNew)register();
+  },{observeSuspendSerial:true});
+  const stopOld=f.lifecycle.subscribeTrainerLifecycle(()=>{
+   if(during==='invalidation'&&!stopNew)register();
+   calls.push('old-cancelled');
+  });
+  try{
+   await flush();calls.length=0;
+   f.fx.power={...ready,publicationRevision:2,observedNotificationSequence:2,suspendSerial:2};
+   for(const cb of [...f.fx.events.get('ipc:power.lifecycleChanged')||[]])cb({detail:f.fx.power});
+   assert(stopNew,'the observer must register synchronously during the transition');
+   assert.deepEqual(calls,['old-cancelled','new-ready']);
+   noSideEffects(f);
+  }finally{stopNew?.();stopOld();stopPeer();f.fx.dispose();}
+ });
+ await check('lifecycle: retiring a confirmation preserves reentrant WebView recovery',async()=>{
+  for(const outcome of ['confirm','unsubscribe']){
+   const f=await createTrainerRecoveryFixture({separatePowerClock:true});
+   const held={...f.fx.power,phase:'suspended',known:true,hardwareWritesAllowed:false,publicationRevision:1,observedNotificationSequence:1,suspendSerial:1};
+   const ready={...held,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,publicationRevision:2,observedNotificationSequence:2};
+   f.fx.power=held;
+   const calls=[],reads=[];
+   const stopPeer=f.sharedPower.onSharedPowerLifecycle(()=>{});
+   const stop=f.lifecycle.subscribeTrainerLifecycle(event=>calls.push(event),()=>calls.push('ready'));
+   try{
+    await flush();
+    f.fx.powerReadHook=({signal})=>new Promise(resolve=>reads.push({signal,resolve}));
+    f.fx.emit('ipc:webview.recovering',14);await flush();
+    f.fx.power=ready;
+    for(const cb of [...f.fx.events.get('ipc:power.lifecycleChanged')])cb({detail:ready});
+    await flush();
+    const old=reads.at(-1);assert(old&&!old.signal.aborted);
+    assert.equal(f.sharedPower.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations,1);
+    old.signal.addEventListener('abort',()=>f.fx.emit('ipc:webview.recovering',15),{once:true});
+    calls.length=0;f.fx.emit('pagehide');await flush();
+    assert(old.signal.aborted,'the outgoing one-shot read must retire');
+    const next=reads.at(-1);assert(next!==old&&!next.signal.aborted);
+    assert.deepEqual(calls,['ipc:webview.recovering'],'the old invalidation cannot fan out after the successor');
+    if(outcome==='unsubscribe'){
+     stop();
+     assert.equal(f.sharedPower.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations,0,'the last owner must release the successor confirmation');
+    }
+    next.resolve(ready);await flush();
+    assert.deepEqual(calls,outcome==='confirm'?['ipc:webview.recovering','ready']:['ipc:webview.recovering']);
+    noSideEffects(f);
+   }finally{stop();stopPeer();for(const read of reads)read.resolve(ready);await flush();assert.equal(f.fx.sharedTimers.size,0);f.fx.dispose();}
+  }
+ });
  await check('lifecycle: WebView recovery cancels cached readiness despite a newer power admission',async()=>{
   for(const webviewGeneration of [1,1000]){
    const f=await createTrainerRecoveryFixture({separatePowerClock:true});f.fx.game=game();f.fx.seedIndex();f.fx.power.generation=100;let release;const publicReplies=[];f.fx.hashHook=()=>new Promise(resolve=>release=resolve);const stop=f.recovery.startGameTrainerRecovery();try{
@@ -274,6 +357,60 @@ export async function trainerRecoveryTests(out,{caseFilter=null}={}){
     await f.lifecycle.assertTrainerPowerReady(f.lifecycle.getTrainerLifecycleEpoch(),100);
    }finally{stop();f.fx.powerReadHook=null;for(const reply of publicReplies.splice(0))reply({...f.fx.power});await flush();assert.equal(f.fx.timers.size,0);assert.equal(f.fx.sharedTimers.size,0);assert([...f.fx.events.values()].every(s=>s.size===0));f.fx.dispose();}
   }
+ });
+ await check('lifecycle: direct trainer read cannot bypass the current shared power hold',async()=>{
+  for(const reason of ['pending','unknown']){
+   const f=await createTrainerRecoveryFixture({separatePowerClock:true});
+   const ready={phase:'ready',generation:7,known:true,hardwareWritesAllowed:true,notificationPending:false,observedNotificationSequence:12,suspendSerial:3,publicationRevision:1};
+   f.fx.power={...ready};let projected={...ready};f.fx.powerReadHook=async()=>projected;
+   const stop=f.lifecycle.subscribeTrainerLifecycle(()=>{});
+   const publish=async state=>{projected=state;for(const listener of [...f.fx.events.get('ipc:power.lifecycleChanged')])listener({detail:state});await flush();};
+   try{
+    await flush();
+    await publish({...ready,publicationRevision:2,known:reason!=='unknown',notificationPending:reason==='pending',hardwareWritesAllowed:false});
+    assert(!f.sharedPower.isSharedPowerLifecycleAdmitted(f.sharedPower.getSharedPowerLifecycle()),'public observer retains the hold');
+    await assert.rejects(f.lifecycle.assertTrainerPowerReady(f.lifecycle.getTrainerLifecycleEpoch()),/电源|取消/,reason+': same-scope direct Ready has no admission');
+    const successor={...ready,publicationRevision:3};f.fx.power=successor;await publish(successor);
+    assert.equal(await f.lifecycle.assertTrainerPowerReady(f.lifecycle.getTrainerLifecycleEpoch()),7,'direct check continues after the actual public Ready');
+    f.fx.power={...successor,generation:8};
+    await assert.rejects(f.lifecycle.assertTrainerPowerReady(f.lifecycle.getTrainerLifecycleEpoch()),/电源|取消/,'direct read cannot invent a new public generation');
+    noSideEffects(f);
+   }finally{stop();await flush();assert.equal(f.fx.sharedTimers.size,0);f.fx.dispose();}
+  }
+ });
+ await check('lifecycle: a superseded power read releases queued preparation',async()=>{
+  const f=await createTrainerRecoveryFixture({separatePowerClock:true}),g=game();
+  const initial={...f.fx.power,known:true,notificationPending:false,generation:7,suspendSerial:3,observedNotificationSequence:10,publicationRevision:20};
+  f.fx.power=initial;
+  const publish=async state=>{f.fx.power=state;for(const listener of [...f.fx.events.get('ipc:power.lifecycleChanged')])listener({detail:state});await flush();};
+  const stop=f.lifecycle.subscribeTrainerLifecycle(()=>{});
+  let release,old,next;
+  try{
+   await publish(initial);
+   assert(f.sharedPower.isSharedPowerLifecycleAdmitted(f.sharedPower.getSharedPowerLifecycle()));
+   f.fx.put(f.fx.powerDir+'\\YeManTrainerPrepare.ps1','inert worker');
+   f.fx.workerHook=async(_program,args)=>{
+    const output=args[args.indexOf('-ResultPath')+1];
+    f.fx.put(output,JSON.stringify(f.fx.requestReceipt(args,{ok:false,gameName:g.title,state:'unavailable'})));
+    return {ok:true};
+   };
+   let held=true,retired=false,successor=false;
+   f.fx.powerHook=()=>{if(held){held=false;return new Promise(resolve=>release=resolve);}};
+   old=f.trainer.prepareGameTrainer(g.title,{processPath:g.path,processTarget:g});
+   void old.then(()=>{},error=>{retired=error.name==='GameTrainerCancelledError';});
+   await flush();assert.equal(typeof release,'function');noSideEffects(f);
+   await publish({...initial,publicationRevision:21});
+   assert.equal(f.trainer.prepareGameTrainer(g.title,{processPath:g.path,processTarget:g}),old,'metadata alone must not retire a live request');
+   // A coalesced Ready can replace the scope without changing generation.
+   await publish({...initial,publicationRevision:22,suspendSerial:4,observedNotificationSequence:11});
+   next=f.trainer.prepareGameTrainer(g.title,{processPath:g.path,processTarget:g});
+   void next.then(value=>{successor=value.state==='unavailable';},()=>{});
+   await flush();
+   const beforeOldReply={retired,successor,workers:f.fx.workers.length};
+   release();await Promise.allSettled([old,next]);
+   assert.deepEqual(beforeOldReply,{retired:true,successor:true,workers:1},'a read from a retired scope must not hold the preparation queue');
+   assert.equal(f.fx.workers.length,1,'late read cannot submit a second worker');
+  }finally{release?.();await Promise.allSettled([old,next]);stop();f.fx.dispose();}
  });
  await check('lifecycle: recovery timer retires on power or page loss without an automatic replay',async()=>{
   for(const event of ['ipc:power.pending','ipc:power.resuming','ipc:webview.recovering','pagehide']){
@@ -353,6 +490,41 @@ export async function trainerRecoveryTests(out,{caseFilter=null}={}){
    assert.equal(f.fx.timers.size,0);noSideEffects(f);
   }finally{stop();assert.equal(f.fx.sharedTimers.size,0);f.fx.dispose();}
  });
+ await check('wake replaces a retired same-instance cache read before the old reply',async()=>{
+  for(const mode of ['late-success','late-fault','suspend-again','target-cleared']){
+   const f=await createTrainerRecoveryFixture({separatePowerClock:true}),g=game();
+   const initial={known:true,phase:'ready',generation:1,publicationRevision:1,observedNotificationSequence:1,suspendSerial:1,hardwareWritesAllowed:true,notificationPending:false};
+   f.fx.game=g;f.fx.power=initial;f.fx.seedIndex();
+   const reads=[];
+   f.fx.readHook=p=>p!==f.fx.indexPath||(mode==='late-success'&&reads.length>0)?undefined:new Promise((resolve,reject)=>reads.push({resolve,reject}));
+   const observe=async state=>{f.fx.power=state;for(const listener of [...f.fx.events.get('ipc:power.lifecycleChanged')])listener({type:'ipc:power.lifecycleChanged',detail:state});await flush();};
+   const stop=f.recovery.startGameTrainerRecovery();
+   try{
+    await flush();assert.equal(indexReads(f),1);assert.equal(reads.length,1);
+    const suspended={...initial,phase:'suspending',publicationRevision:2,observedNotificationSequence:2,suspendSerial:2,hardwareWritesAllowed:false};
+    await observe(suspended);assert.equal(ready(f),null);assert.equal(indexReads(f),1,'a hold cannot start a new cache read');
+    const current={...initial,publicationRevision:3,observedNotificationSequence:3,suspendSerial:2};
+    await observe(current);
+    assert.equal(indexReads(f),2,mode+': current Ready joined the retired same-instance read');
+    if(mode==='late-success'){
+     const restored=ready(f);assert(restored,'the new read must finish without the old reply or a retry tick');
+     reads[0].resolve();await flush();assert.deepEqual(ready(f),restored);assert.equal(f.fx.hashes.length,2);
+    }else{
+     reads[0].reject(Error('late retired cache read failure'));await flush();assert.equal(ready(f),null);
+     if(mode==='late-fault'){
+      const faults=[],joined=f.trainer.restoreReadyGameTrainer(g.title,g.path,{...options(g),onCacheFault:fault=>faults.push(fault)});
+      await flush();assert.equal(indexReads(f),2,'retirement must not delete the replacement read or duplicate a healthy read');
+      reads[1].resolve();assert(await joined);await flush();assert(ready(f));assert.deepEqual(faults,[]);assert.equal(f.fx.hashes.length,2);
+     }else{
+      if(mode==='suspend-again')await observe({...suspended,publicationRevision:4,observedNotificationSequence:4,suspendSerial:3});
+      else f.fx.select(null);
+      reads[1].resolve();await flush();assert.equal(ready(f,g),null,'new suspension or target loss must revoke the replacement');assert.equal(f.fx.hashes.length,0);
+     }
+    }
+    assert.equal(indexReads(f),2);assert.equal(f.fx.timers.size,0);noSideEffects(f);
+   }finally{stop();for(const read of reads)read.resolve();await flush();assert.equal(f.fx.timers.size,0);assert.equal(f.fx.sharedTimers.size,0);f.fx.dispose();}
+  }
+ });
  await check('owner shutdown removes subscriptions and timers and forbids a late hydration',async()=>{
   const f=await createTrainerRecoveryFixture();f.fx.game=game();f.fx.seedIndex();let release;f.fx.hashHook=()=>new Promise(resolve=>release=resolve);const stop=f.recovery.startGameTrainerRecovery();await flush();stop();stop();release(receipt().sha256);await flush();assert.equal(ready(f),null);assert.equal(f.fx.listeners.size,0);assert.equal(f.fx.timers.size,0);assert([...f.fx.events.values()].every(s=>s.size===0));noSideEffects(f);
  });
@@ -406,8 +578,13 @@ export async function trainerRecoveryTests(out,{caseFilter=null}={}){
     }
     if(variant==='hydrated')assert(wire.trainer.getReadyGameTrainer(target.title,target.path,target));
     stopWire();stopWire=null;await flush();const workersAtStop=wire.fx.workers.length;
-    const sharedDetectorSchedules=wire.fx.scheduled.size;assert.equal(sharedDetectorSchedules,1,'The real policy facade has its process-lifetime detector subscription');
-    wire.fx.dispose();await wire.fx.advance(5000);assert.equal(wire.fx.workers.length,workersAtStop);assert.equal(wire.fx.timers.size,0);assert.equal(wire.fx.scheduled.size,0);assert.equal(wire.fx.events.size,0);
+    const sharedDetectorSchedules=wire.fx.scheduled.size;
+    assert.equal(sharedDetectorSchedules,0,'The last policy subscriber releases the shared detector schedule');
+    const detectReadsAtStop=wire.fx.nativeReads.filter(row=>row.command==='game.detect').length;
+    await wire.fx.advance(5000);
+    assert.equal(wire.fx.nativeReads.filter(row=>row.command==='game.detect').length,detectReadsAtStop,'No detector read after the last policy subscriber stops');
+    assert.equal(wire.fx.workers.length,workersAtStop);
+    wire.fx.dispose();assert.equal(wire.fx.timers.size,0);assert.equal(wire.fx.scheduled.size,0);assert.equal(wire.fx.events.size,0);
     wireVariants.push({variant,sampleOrigin:'SYNTHETIC_WIRE_INPUT',source,prepareRequestsBeforeRecovery:expected,prepareRequestsAtStop:workersAtStop,recoveredFromUnknown:['pending','unavailable'].includes(variant),trainerLaunches:0,sharedDetectorSchedulesBeforeFixtureDispose:sharedDetectorSchedules,fixturePortsDisposed:true,nativeRuleElectionExecuted:false});
    }finally{if(stopWire)stopWire();stopPower();wire.fx.dispose();}
   }
@@ -643,7 +820,9 @@ export async function trainerRecoveryTests(out,{caseFilter=null}={}){
   const{f,g,at,respond,launch}=await launchFixture();let finish;
   try{
    f.fx.workerHook=async(_p,args)=>{await new Promise(resolve=>finish=()=>{respond(args,{ok:true,notice:'late receipt'});resolve();});return{ok:true};};
-   const pending=launch(),rejected=assert.rejects(pending,/取消|电源/);await flush();assert(finish);const resultPath=at(f.fx.workers[0],'-ResultPath');
+   const pending=launch(),rejected=assert.rejects(pending,/取消|电源/);
+   for(let attempt=0;attempt<4&&!finish;attempt++)await flush();
+   assert(finish,'uncertain launch must first reach the held worker dispatch');const resultPath=at(f.fx.workers[0],'-ResultPath');
    f.fx.power={...f.fx.power,generation:2,phase:'suspending'};f.fx.emit('ipc:power.suspending',2);await flush();assert.equal(f.fx.files.get(f.fx.norm(resultPath+'.cancel')),'cancel');finish();await rejected;
    f.fx.power.phase='ready';f.fx.emit('ipc:power.resumed',2);await f.fx.advance(90000);assert.equal(f.fx.workers.length,1);assert.equal(f.fx.files.get(f.fx.norm(resultPath+'.cancel')),'cancel');
   }finally{f.fx.dispose();}
@@ -740,6 +919,38 @@ export async function trainerRecoveryTests(out,{caseFilter=null}={}){
    await flush();await f.fx.advance(2500);assert.equal(f.fx.workers.length,1);assert(ready(f));assert.equal(f.fx.launches.length,0);
   }finally{stop();assert.equal(f.fx.timers.size,0);assert([...f.fx.events.values()].every(s=>s.size===0));f.fx.dispose();}
  });
+ await check('lifecycle: unavailable automatic preferences can resume on confirmed Ready',async()=>{
+  for(const mode of ['first-read-rejected','old-read-rejects-after-ready','preference-disabled','owner-stopped']){
+   const f=await createTrainerRecoveryFixture({separatePowerClock:true});f.fx.autoEnabled=mode!=='preference-disabled';
+   let reads=0,rejectOld,finish=()=>{};
+   f.fx.trainerPreferencesHook=async()=>{
+    if(++reads!==1)return;
+    if(mode==='old-read-rejects-after-ready')await new Promise((_resolve,reject)=>{rejectOld=reject;});
+    throw Error('fixture interrupted preferences read');
+   };
+   const stop=f.auto.startGameTrainerAutoPrepare();finish=stop;
+   try{
+    await flush();assert.equal(reads,1,mode);assert.equal(f.fx.timers.size,0,mode);
+    const publish=async snapshot=>{f.fx.power=snapshot;for(const listener of [...f.fx.events.get('ipc:power.lifecycleChanged')||[]])listener({detail:snapshot});await flush();};
+    await publish({...f.fx.power,phase:'suspending',known:true,generation:2,suspendSerial:2,observedNotificationSequence:2,hardwareWritesAllowed:false,notificationPending:false,publicationRevision:2});
+    assert.equal(f.sharedPower.isSharedPowerLifecycleAdmitted(f.sharedPower.getSharedPowerLifecycle()),false,mode+': public scope is closed');
+    await f.fx.advance(30000);assert.equal(reads,1,mode);assert.equal(f.fx.timers.size,0,mode);noSideEffects(f);
+    if(mode==='owner-stopped'){stop();finish=()=>{};}
+    const admitted={...f.fx.power,phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:3,publicationRevision:3};
+    await publish(admitted);
+    if(mode!=='owner-stopped')assert.equal(f.sharedPower.isSharedPowerLifecycleAdmitted(f.sharedPower.getSharedPowerLifecycle()),true,mode+': public scope is confirmed');
+    if(rejectOld){assert.equal(reads,1,'do not duplicate an in-flight read');rejectOld(Error('late failure'));rejectOld=null;await flush();}
+    await publish(admitted);
+    assert.equal(reads,mode==='owner-stopped'?1:2,mode+': confirmed Ready must restore the preference read once');
+    assert.equal(f.fx.trainerPreferencesLoaded===true,mode!=='owner-stopped',mode+': only a live owner reloads preferences');
+    assert.equal(f.fx.timers.size,0,mode+': recovered preference alone must not schedule without a game');
+    f.fx.seedIndex();f.fx.select(game());await flush();
+    const dueIn=[...f.fx.timers.values()].map(timer=>timer.at-f.fx.now).sort((a,b)=>a-b);
+    assert.deepEqual(dueIn,mode==='preference-disabled'||mode==='owner-stopped'?[]:[0,2500],mode+': only loaded ON plus current game may restore due catalog and preparation timers');
+    noSideEffects(f);
+   }finally{finish();rejectOld?.(Error('fixture disposed'));await flush();assert.equal(f.fx.timers.size,0);f.fx.dispose();}
+  }
+ });
  await check('lifecycle: closing the automatic owner cannot rearm from a late catalog completion',async()=>{
   const f=await createTrainerRecoveryFixture({separatePowerClock:true});f.fx.game=game();f.fx.seedIndex();f.fx.autoEnabled=true;let finish;
   try{
@@ -748,6 +959,41 @@ export async function trainerRecoveryTests(out,{caseFilter=null}={}){
    const stop=f.auto.startGameTrainerAutoPrepare();await flush();await f.fx.advance(30000);assert.equal(f.fx.workers.length,1);assert(finish);stop();finish();await flush();
    assert.equal(f.fx.timers.size,0);assert.equal(f.fx.listeners.size,0);assert([...f.fx.events.values()].every(s=>s.size===0));await f.fx.advance(86400000);assert.equal(f.fx.workers.length,1);
   }finally{f.fx.dispose();}
+ });
+ await check('catalog: first open defers a due refresh and its receipt survives a renderer restart',async()=>{
+  const storage=new Map();
+  const start=async (storageForInstance=storage)=>{
+   const f=await createTrainerRecoveryFixture({separatePowerClock:true,storage:storageForInstance});
+   f.fx.game=game();f.fx.seedIndex();f.fx.autoEnabled=true;
+   f.fx.put(f.fx.powerDir+'\\YeManTrainerPrepare.ps1','inert worker');
+   return f;
+  };
+  const a=await start(),nextCheckAt=a.fx.now+120000;
+  const worker=f=>async(_p,args)=>{
+   assert.equal(args[args.indexOf('-Mode')+1],'RefreshData');
+   const next=Math.max(nextCheckAt,f.fx.now+60000);
+   f.fx.put(args[args.indexOf('-ResultPath')+1],JSON.stringify(f.fx.requestReceipt(args,{ok:true,state:'ready',gameName:'YMCC Trainer Catalog',catalog:{available:true,nextCheckAt:next},retryAfter:next})));
+   return {ok:true};
+  };
+  a.fx.workerHook=worker(a);
+  const stopA=a.auto.startGameTrainerAutoPrepare();
+  try{
+   await flush();await a.fx.advance(28000);a.fx.emit('ipc:window.shown');
+   await a.fx.advance(2000);assert.equal(a.fx.workers.length,0);
+   await a.fx.advance(7999);assert.equal(a.fx.workers.length,0);
+   await a.fx.advance(1);assert.equal(a.fx.workers.length,1);
+   assert.equal(a.fx.launches.length,0);
+  }finally{stopA();a.fx.dispose();}
+  // Separate branches both consume the actual previous renderer's receipt.
+  for(const restartAt of [a.fx.now+1000,nextCheckAt-5000]){
+   const b=await start(new Map(storage));b.fx.now=restartAt;b.fx.workerHook=worker(b);
+   const stopB=b.auto.startGameTrainerAutoPrepare();
+   try{
+    await flush();const expected=Math.max(nextCheckAt,restartAt+30000);
+    await b.fx.advance(expected-restartAt-1);assert.equal(b.fx.workers.length,0);
+    await b.fx.advance(1);assert.equal(b.fx.workers.length,1);
+   }finally{stopB();b.fx.dispose();}
+  }
  });
  await check('lifecycle: a lost preparation dispatch acknowledgement retains its pending identity and cancellation',async()=>{
   for(const fault of ['ack','ack-timeout']){
@@ -777,6 +1023,26 @@ export async function trainerRecoveryTests(out,{caseFilter=null}={}){
    assert(f.trainer.getReadyGameTrainer(next.title,next.path,next));assert.equal(f.fx.files.get(f.fx.norm(resultPath+'.cancel')),'cancel');assert.equal(f.fx.timers.size,0);
   }finally{f.fx.dispose();}
   }
+ });
+ await check('confirmed power Ready completes cancellation fanout before trainer recovery',async()=>{
+  const f=await createTrainerRecoveryFixture(),g=game();
+  const power={phase:'ready',generation:1,known:true,hardwareWritesAllowed:true,notificationPending:false,suspendSerial:1,publicationRevision:10,observedNotificationSequence:10};
+  const publish=async state=>{f.fx.power={...state};for(const cb of [...(f.fx.events.get('ipc:power.lifecycleChanged')||[])])cb({type:'ipc:power.lifecycleChanged',detail:state});await flush();};
+  f.fx.power=power;
+  const stop=f.recovery.startGameTrainerRecovery();
+  let detach=()=>{};
+  try{
+   await flush();
+   const next={...power,generation:2,suspendSerial:2};
+   await publish({...next,phase:'suspending',hardwareWritesAllowed:false,publicationRevision:11,observedNotificationSequence:11});
+   f.fx.game=g;f.fx.seedIndex();
+   const dataDir=f.fx.dataDir;let directoryReads=0,readsAtCancellation=-1;
+   Object.defineProperty(f.fx,'dataDir',{get(){++directoryReads;return dataDir;}});
+   detach=f.lifecycle.subscribeTrainerLifecycle(event=>{if(event==='ipc:power.resumed')readsAtCancellation=directoryReads;});
+   await publish({...next,publicationRevision:12,observedNotificationSequence:12});
+   assert.equal(readsAtCancellation,0,'no cache directory query before the last owner processes cancellation');
+   assert.equal(directoryReads,1);assert.equal(indexReads(f),1);assert(ready(f));noSideEffects(f);
+  }finally{detach();stop();f.fx.dispose();}
  });
  if(!selected.length)throw Error('No recovery cases match the requested filter');
  const admission=prepareTrainerRecoveryAdmission(selected);

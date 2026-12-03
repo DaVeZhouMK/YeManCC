@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
-import { rtssIniValue, setRtssIniValue } from '@/bridge/rtssOverlay';
+import { readRtssSharedFlags, rtssIniValue, setRtssIniValue } from '@/bridge/rtssOverlay';
 
 const dir = 'C:\\TestRTSS';
 const cfg = `${dir}\\Plugins\\Client\\OverlayEditor.cfg`;
+const sharedConfig = `${dir}\\Profiles\\Config`;
+const baseShared = '[Plugins]\r\nOverlayEditor.dll=1\r\n[Shared]\r\nFlags=80000005\r\n[Other]\r\nFlags=FFFFFFFF\r\n';
+let shared = baseShared, failVisibility = false, skipVisibilityPersistence = false;
 let running = true;
-let rtssInstalled = false;
+let rtssInstalled = false, sharedConfigMissing = false;
 let failPrepare = false, failLoad = false;
 let prepareFailure: Record<string, unknown> | null = null, loadFailure: Record<string, unknown> | null = null;
 let dropPrepareReply = false, dropLoadReply = false;
@@ -15,6 +18,8 @@ let requireWindowsConfigRead = false, rejectWrite = false, staleWrite = false, c
 let failReload = false, reloadWritesBack = false;
 let atomicReplyHook: null | (() => Promise<void>) = null;
 let rtssOwnerReplyHook: null | ((cmd:string,args:any)=>Promise<void>) = null;
+let rtssReloadAdmission: null | ((args:any)=>Promise<boolean>) = null;
+let rtssAtomicAdmission: typeof rtssReloadAdmission = null;
 let completedReloads = 0;
 let omitZoomOnReload = false, blockReload: Promise<void> | null = null, configOperationActive = 0, configOperationMax = 0;
 // Exercise the real IPC timeout/cleanup code with accelerated test timers.
@@ -24,7 +29,7 @@ const documentEvents = new EventTarget();
 (globalThis as any).document = {visibilityState:'hidden',createElement:()=>({content:{}}),addEventListener:documentEvents.addEventListener.bind(documentEvents),removeEventListener:documentEvents.removeEventListener.bind(documentEvents)};
 (globalThis as any).setTimeout = (fn: (...args: any[]) => void, ms?: number, ...args: any[]) =>
   realSetTimeout(fn, ms === 15000 || ms === 6000 || ms === 10000 ? 40 : ms, ...args);
-let text = '[Settings]\r\nLayout=YeManOBS-W-1.ovl\r\nSMART=0\r\n[Other]\r\nLayout=untouched.ovl';
+let text = '[Settings]\r\nLayout=YeManOBS-W-1.ovl\r\nSMART=0\r\n[Other]\r\nLayout=untouched.ovl\r\n[OSD]\r\nEnableOSD=1';
 const calls: Array<{cmd: string; args: any}> = [];
 let handler: ((e: {data: unknown}) => void) | null = null;
 let active = 0, maxActive = 0;
@@ -34,7 +39,7 @@ let rtssOwnerWireContext:any;let rtssOwnerNativeWireChecks=0;
     addEventListener: (_type: string, fn: typeof handler) => { handler = fn; },
     postMessage: (message: any) => {
       calls.push({cmd: message.cmd, args: message.args});
-      if(rtssOwnerWireContext&&(['rtss.prepareOverlay','rtss.loadOverlay','rtss.reloadProfiles','fs.writeTextFileAtomic'].includes(message.cmd)||message.cmd==='shell.run'&&(message.args.program==='cmd'||message.args.program==='powershell.exe'&&message.args.args.includes('-File')))){
+      if(rtssOwnerWireContext&&(['rtss.prepareOverlay','rtss.loadOverlay','rtss.reloadProfiles','rtss.setOsdVisible','fs.writeTextFileAtomic'].includes(message.cmd)||message.cmd==='shell.run'&&(message.args.program==='cmd'||message.args.program==='powershell.exe'&&message.args.args.includes('-File')))){
         assert.deepEqual(message.args.bootContext,rtssOwnerWireContext,'Actual API must forward this request owner at '+message.cmd);rtssOwnerNativeWireChecks++;
       }
       if ((message.cmd === 'rtss.prepareOverlay' && dropPrepareReply) ||
@@ -45,8 +50,11 @@ let rtssOwnerWireContext:any;let rtssOwnerNativeWireChecks=0;
           case 'shell.run': if(message.args.program==='powershell.exe'&&message.args.args.includes('-File'))running=true;result = {exitCode: 0, stdout: rtssInstalled ? dir : '', stderr: ''}; break;
           case 'shell.hidden': running = true; result = {exitCode:0,stdout:'',stderr:''}; break;
           case 'proc.identities': result = {known:true,processes:[],reason:'',error:0}; break;
-          case 'fs.exists': result = rtssInstalled; break;
+          case 'env.get': result = null; break;
+          case 'rtss.findRegisteredInstall': result = {known:true,directory:rtssInstalled?dir:''}; break;
+          case 'fs.exists': result = rtssInstalled && !(sharedConfigMissing && message.args.path === sharedConfig); break;
           case 'proc.running': result = {RTSS: running}; break;
+          case 'power.lifecycle': result = {known:true,phase:'ready',generation:1,inputReady:true,hardwareWritesAllowed:true,publicationRevision:1,observedNotificationSequence:0,notificationPending:false}; break;
           case 'rtss.prepareOverlay': result = {ok: !failPrepare, error: 'prepare-failed',
             ...(failPrepare ? {win32Error: 5, path: dir + '\\Plugins\\Client\\YMCCOverlayBridge.dll'} : {}),
             ...(compatibleLoadedBridge ? {bridgeState: 'loaded_compatible', bridgeMaintenanceDeferred: true} : {}), ...(prepareFailure ?? {})}; break;
@@ -57,15 +65,35 @@ let rtssOwnerWireContext:any;let rtssOwnerNativeWireChecks=0;
             result = {ok: !failLoad, error: 'load-unconfirmed', ...(loadFailure ?? {})};
             if (!failLoad) text = setRtssIniValue(text, 'Settings', 'Layout', message.args.layout);
             break;
+          case 'rtss.setOsdVisible':
+            if (!failVisibility && !skipVisibilityPersistence) {
+              const flags = (((readRtssSharedFlags(shared) ?? 0) & ~1) | Number(message.args.visible)) >>> 0;
+              shared = setRtssIniValue(shared, 'Shared', 'Flags', flags.toString(16).toUpperCase().padStart(8, '0'));
+            }
+            result = {ok: !failVisibility, error:'visibility-unconfirmed'};
+            break;
           case 'fs.readTextFile':
+            if (message.args.path === sharedConfig) { result = shared; break; }
             if (message.args.path !== cfg && message.args.path !== dir+'\\Profiles\\Global') { handler!({data:{id:message.id,error:'unexpected RTSS config path'}});return; }
             if (requireWindowsConfigRead && message.args.textEncoding !== 'windows-config') { handler!({data:{id:message.id,error:'NATIVE_RESPONSE_SERIALIZATION_FAILED'}});return; }
             result = text; break;
           case 'fs.writeTextFileAtomic':
+            if (message.args.path === sharedConfig) {
+              assert.equal(message.args.expectedContent, shared);
+              if (!rejectWrite && !ignoreWrite) shared = message.args.content;
+              result = !rejectWrite; break;
+            }
             if (message.args.path !== cfg && message.args.path !== dir+'\\Profiles\\Global') { handler!({data:{id:message.id,error:'unexpected RTSS config path'}});return; }
             if (staleWrite || configDisappears) { handler!({data:{id:message.id,error:staleWrite?'CONFIG_TEXT_CHANGED':'CONFIG_TEXT_SOURCE_MISSING'}});return; }
+            if(rtssAtomicAdmission&&!await rtssAtomicAdmission(message.args)){
+              handler!({data:{id:message.id,error:'power policy write scope expired'}});return;
+            }
             if (!rejectWrite && !ignoreWrite) text = message.args.content; result = !rejectWrite; if(atomicReplyHook){const hook=atomicReplyHook;atomicReplyHook=null;await hook();} break;
-          case 'rtss.reloadProfiles': completedReloads++;configOperationActive++;configOperationMax=Math.max(configOperationMax,configOperationActive);if(blockReload)await blockReload;configOperationActive--;if(omitZoomOnReload)text='[Other]\r\nZoomRatio=5\r\n';if(reloadWritesBack)text=setRtssIniValue(text,'OSD','ZoomRatio','2');result={ok:!failReload,error:'reload-unconfirmed'};break;
+          case 'rtss.reloadProfiles':
+            if(rtssReloadAdmission&&!await rtssReloadAdmission(message.args)){
+              handler!({data:{id:message.id,error:'power policy write scope expired'}});return;
+            }
+            completedReloads++;configOperationActive++;configOperationMax=Math.max(configOperationMax,configOperationActive);if(blockReload)await blockReload;configOperationActive--;if(omitZoomOnReload)text='[Other]\r\nZoomRatio=5\r\n';if(reloadWritesBack)text=setRtssIniValue(text,'OSD','ZoomRatio','2');result={ok:!failReload,error:'reload-unconfirmed'};break;
           default: throw new Error(`unexpected IPC ${message.cmd}`);
         }
         if(rtssOwnerReplyHook)await rtssOwnerReplyHook(message.cmd,message.args);
@@ -79,7 +107,7 @@ let rtssOwnerWireContext:any;let rtssOwnerNativeWireChecks=0;
 };
 
 async function main() {
-  const scopes=['--boot-output-owner-only','--bridge-readiness-only','--atomic-reload-cancellation-only'].filter(flag=>process.argv.includes(flag));
+  const scopes=['--boot-output-owner-only','--bridge-readiness-only','--atomic-reload-cancellation-only','--power-write-preparation-only'].filter(flag=>process.argv.includes(flag));
   assert(scopes.length<=1,'Choose one explicit RTSS scope');
   assert(!process.argv.some(value=>value.startsWith('--rtss-owner-'))||process.argv.includes('--boot-output-owner-only'),'RTSS owner selectors require their explicit scope');
   if(process.argv.includes('--boot-output-owner-only')){
@@ -174,10 +202,117 @@ async function main() {
     const output=process.env.YEMAN_RTSS_AWAIT_TEST_OUT;if(!output)throw Error('OWNED_TEST_OUTPUT_REQUIRED');mkdirSync(output,{recursive:true});writeFileSync(output+'/rtss-results.json',JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify({suite:result.suite,option:result.option,passed:result.passed,failed:result.failed}));if(result.failed)process.exitCode=1;return;
   }
 
-  const {setOverlayLayout, readOverlayLayout, readRtssZoom, setRtssZoom, setPowerControlDir, ensureRtssOverlayInstalled} = await import('@/bridge/yeman');
+  if(process.argv.includes('--power-write-preparation-only')){
+    const {setRtssLimit,setPowerControlDir}=await import('@/bridge/yeman');
+    const {createSharedPowerLifecycleSource,isSharedPowerLifecycleAdmitted}=await import('@/bridge/powerLifecycleState');
+    setPowerControlDir('C:/TestYMCC/PowerControl');rtssInstalled=true;
+    const results:any[]=[];
+    const bounded=async<T>(promise:Promise<T>,message:string,ms=250)=>{
+      let timer:ReturnType<typeof realSetTimeout>|undefined;
+      try{return await Promise.race([promise,new Promise<never>((_,reject)=>{timer=realSetTimeout(()=>reject(Error(message)),ms);})]);}
+      finally{if(timer!==undefined)clearTimeout(timer);}
+    };
+    for(const kind of ['suspend-during-global-read','coalesced-ready-during-global-read','suspend-after-atomic-submit','suspend-after-reload-completes','resume-reloads-committed-limit','resume-rewrites-changed-limit']){
+      const resumeReload=kind.startsWith('resume-');
+      const atomic=kind==='suspend-after-atomic-submit'||resumeReload;
+      calls.length=0;text='[Framerate]\r\nLimit=75\r\n';completedReloads=0;
+      const seen=new Map<string,(data:any)=>void>();
+      let snapshot={known:true,phase:'ready',generation:8,inputReady:true,hardwareWritesAllowed:true,publicationRevision:1,observedNotificationSequence:20,suspendSerial:3,notificationPending:false};
+      const publicPower=createSharedPowerLifecycleSource({read:async()=>snapshot,listen(name,listener){seen.set(name,listener);return()=>seen.delete(name);}});
+      const publish=(next:Partial<typeof snapshot>)=>{snapshot={...snapshot,...next};seen.get('power.lifecycleChanged')?.(snapshot);};
+      let notify!:()=>void,retire!:()=>void,reached!:()=>void,release!:()=>void;
+      const known=new Promise<void>(resolve=>{notify=resolve;}),retired=new Promise<undefined>(resolve=>{retire=()=>resolve(undefined);});
+      const entered=new Promise<void>(resolve=>{reached=resolve;}),hold=new Promise<void>(resolve=>{release=resolve;});
+      let oldCurrent=true,old:Promise<boolean>|undefined,successor:Promise<boolean>|undefined;
+      const dispose=publicPower.onSharedPowerLifecycle(power=>{
+        if(isSharedPowerLifecycleAdmitted(power))notify();
+        if(power.known&&(!isSharedPowerLifecycleAdmitted(power)||power.suspendSerial!==3||power.observedNotificationSequence!==20)){oldCurrent=false;retire();}
+      },{observeSuspendSerial:true,observeNotificationSequence:true});
+      const writes=()=>calls.filter(call=>call.cmd==='fs.writeTextFileAtomic').map(call=>String(call.args.content).match(/^Limit=(\d+)$/m)?.[1]);
+      try{
+        await bounded(known,'Initial public Ready missing');
+        if(atomic)atomicReplyHook=async()=>{reached();await hold;};
+        else rtssOwnerReplyHook=async(cmd,args)=>{if(kind==='suspend-after-reload-completes' ? cmd==='rtss.reloadProfiles' : cmd==='fs.readTextFile'&&args.path===dir+'\\Profiles\\Global'){rtssOwnerReplyHook=null;reached();await hold;}};
+        old=setRtssLimit(30,()=>oldCurrent,retired);
+        await bounded(Promise.race([entered,old!.then(()=>{throw Error('Expected held IPC stage');})]),'Expected held IPC stage');
+        if(kind!=='coalesced-ready-during-global-read')publish({phase:'suspended',hardwareWritesAllowed:false,publicationRevision:2,observedNotificationSequence:21,suspendSerial:4,notificationPending:true});
+        publish({phase:'ready',hardwareWritesAllowed:true,publicationRevision:3,observedNotificationSequence:22,suspendSerial:4,notificationPending:false});
+        assert.equal(oldCurrent,false,'Shared power did not retire the old request');
+        publish({phase:'suspending',hardwareWritesAllowed:false,publicationRevision:1,observedNotificationSequence:20,suspendSerial:3,notificationPending:true});
+        const current=()=>isSharedPowerLifecycleAdmitted(publicPower.getSharedPowerLifecycle())&&publicPower.getSharedPowerLifecycle()?.suspendSerial===4;
+        assert(current(),'Late older notification undid current Ready');
+        const nextLimit=resumeReload?30:45;
+        successor=setRtssLimit(nextLimit,current,undefined,undefined,resumeReload);
+        if(atomic||kind==='suspend-after-reload-completes'){
+          const oldReloaded=kind==='suspend-after-reload-completes';
+          let settled=false;void successor.then(()=>{settled=true;});
+          await new Promise(resolve=>setImmediate(resolve));
+          assert.equal(settled,false,'Successor bypassed a submitted operation');assert.deepEqual(writes(),['30']);assert.equal(completedReloads,Number(oldReloaded));
+          if(kind==='resume-rewrites-changed-limit')text='[Framerate]\r\nLimit=60\r\n';
+          release();await bounded(Promise.all([old,successor]),'Successor did not resume after atomic settlement');
+          assert.equal(await old,oldReloaded,'Only a successful reload reply clears the old reload debt');
+        }else{
+          await bounded(Promise.all([old,successor]),'Current Ready was blocked behind a revoked configuration read');
+          assert.deepEqual(writes(),['45'],'Current owner must write before the old read returns');
+          release();await new Promise(resolve=>setImmediate(resolve));
+        }
+        const expectedWrites=kind==='resume-reloads-committed-limit'?['30']:
+          atomic||kind==='suspend-after-reload-completes'?['30',String(nextLimit)]:['45'];
+        assert.deepEqual(writes(),expectedWrites,'a matching committed limit must only reload; fresh mismatches still need a write');
+        assert.equal(completedReloads,kind==='suspend-after-reload-completes'?2:1);assert(text.includes(`Limit=${nextLimit}`));assert.equal(await successor,true);
+        results.push({kind,status:'PASS',writes:writes(),reloads:completedReloads});
+      }catch(error:any){results.push({kind,status:'FAIL',writes:writes(),reloads:completedReloads,error:error.message});}
+      finally{release();await Promise.allSettled([old,successor]);rtssOwnerReplyHook=atomicReplyHook=null;dispose();assert.equal(publicPower.getSharedPowerLifecycleDiagnostics().subscriberCount,0);}
+    }
+    for(const boundary of ['atomic-write','reload']){
+      const kind=`native-revokes-dispatched-${boundary}-before-renderer-notification`;
+      const beforeCommit=boundary==='atomic-write';
+      const command=beforeCommit?'fs.writeTextFileAtomic':'rtss.reloadProfiles';
+      calls.length=0;text='[Framerate]\r\nLimit=75\r\n';completedReloads=0;
+      const oldScope=[8,3,20] as const, nextScope=[8,4,22] as const;
+      let workerScope=oldScope.join(':'), oldCurrent=true;
+      let entered!:()=>void, release!:()=>void;
+      const atWorker=new Promise<void>(resolve=>{entered=resolve;});
+      const hold=new Promise<void>(resolve=>{release=resolve;});
+      const admit=async (args:any)=>{entered();await hold;return args.powerScope?.join(':')===workerScope;};
+      if(beforeCommit)rtssAtomicAdmission=admit;
+      else rtssReloadAdmission=admit;
+      const old=setRtssLimit(30,()=>oldCurrent,undefined,oldScope);
+      const settled=old.then(()=>null,(error:Error)=>error.message);
+      let currentResult: Promise<string|null>|undefined;
+      try {
+        await bounded(atWorker,'Request never reached the worker');
+        assert(text.includes(beforeCommit?'Limit=75':'Limit=30'),'Expected disk state before worker release');
+        workerScope=nextScope.join(':');
+        const successor=setRtssLimit(30,()=>true,undefined,nextScope);
+        currentResult=successor.then(()=>null,(error:Error)=>error.message);
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.equal(calls.filter(call=>call.cmd===command).length,1,'Still waiting for the old request outcome');
+        release();
+        assert.equal(await bounded(settled,'No old worker receipt'),'power policy write scope expired');
+        oldCurrent=false;
+        assert.equal(await bounded(currentResult,'Next scope did not resume the queue'),null);
+        const writeWire=calls.filter(call=>call.cmd==='fs.writeTextFileAtomic').map(call=>call.args.powerScope);
+        const reloadWire=calls.filter(call=>call.cmd==='rtss.reloadProfiles').map(call=>call.args.powerScope);
+        assert.deepEqual(writeWire,[oldScope,nextScope]);
+        assert.deepEqual(reloadWire,beforeCommit?[nextScope]:[oldScope,nextScope]);
+        assert.equal(completedReloads,1);
+        results.push({kind,status:'PASS',writeWire,reloadWire,reloads:completedReloads});
+      } catch(error:any) {results.push({kind,status:'FAIL',error:error.message});}
+      finally{release();await Promise.allSettled([settled,currentResult]);rtssReloadAdmission=rtssAtomicAdmission=null;}
+    }
+    const output=process.env.YEMAN_RTSS_AWAIT_TEST_OUT;if(!output)throw Error('OWNED_TEST_OUTPUT_REQUIRED');mkdirSync(output,{recursive:true});
+    const result={actualYemanApiIpcAndSharedPower:true,scope:'Memory-only Windows IPC and filesystem; no native RTSS or hardware',cases:results,failed:results.filter(row=>row.status==='FAIL').length,sourceBindings:['src/bridge/yeman.ts','src/bridge/api.ts','src/bridge/ipc.ts','src/bridge/powerLifecycleState.ts','tools/rtss_overlay_selftest.ts'].map(file=>({file,sha256:createHash('sha256').update(readFileSync(file)).digest('hex')}))};
+    writeFileSync(output+'/rtss-results.json',JSON.stringify(result,null,2)+'\n',{flag:'wx'});console.log(JSON.stringify(result.cases));if(result.failed)process.exitCode=1;return;
+  }
+
+  const {setOverlayLayout, readOverlayLayout, readRtssZoom, setRtssZoom, setPowerControlDir, ensureRtssOverlayInstalled, monitorOn} = await import('@/bridge/yeman');
   setPowerControlDir('C:\\TestYMCC\\PowerControl');
   assert.equal(await ensureRtssOverlayInstalled(), false, 'optional RTSS absence must not fail YMCC startup');
   assert(!calls.some(c => c.cmd === 'rtss.prepareOverlay'), 'no filesystem provisioning when RTSS is not installed');
+  assert.equal(await readOverlayLayout(),'');
+  assert.equal(await readRtssZoom(),5);
+  assert.equal(await monitorOn(),false);
   rtssInstalled = true;
   failPrepare = true;
   await assert.rejects(ensureRtssOverlayInstalled(), /prepare-failed/, 'real installation failures remain observable');
@@ -247,16 +382,116 @@ async function main() {
 
   running = false;
   const loads = calls.filter(c => c.cmd === 'rtss.loadOverlay').length;
+  shared=baseShared;
+  const coldStart=calls.length;
   assert.deepEqual(await setOverlayLayout('off'), {mode: 'saved'});
+  assert.equal(readRtssSharedFlags(shared),0x80000004);
+  assert.equal(rtssIniValue(shared,'Other','Flags'),'FFFFFFFF');
+  assert(!calls.slice(coldStart).some(c=>c.cmd==='rtss.setOsdVisible'||c.cmd==='rtss.reloadProfiles'));
   assert.equal(calls.filter(c => c.cmd === 'rtss.loadOverlay').length, loads);
   assert.equal(rtssIniValue(text, 'Settings', 'Layout'), 'Empty.ovl');
+  assert.equal(rtssIniValue(text, 'OSD', 'EnableOSD'), '0');
   assert.equal(rtssIniValue(text, 'Other', 'Layout'), 'untouched.ovl');
-  assert.equal(calls.find(c => c.cmd === 'fs.writeTextFileAtomic')?.args.path, cfg);
+  assert(calls.some(c => c.cmd === 'fs.writeTextFileAtomic' && c.args.path === cfg));
   assert(!calls.some(c => /triggerOverlayHotkey|shell.hidden|shell.execute/.test(c.cmd)), 'never restart/inject keys');
   const operationCases: Array<{name:string;ok:boolean;error?:string}> = [];
   const operationCase=async(name:string,run:()=>Promise<void>)=>{try{await run();operationCases.push({name,ok:true});}catch(error){operationCases.push({name,ok:false,error:String(error)});}finally{prepareFailure=null;loadFailure=null;failPrepare=false;failLoad=false;requireWindowsConfigRead=false;rejectWrite=false;staleWrite=false;configDisappears=false;ignoreWrite=false;failReload=false;reloadWritesBack=false;omitZoomOnReload=false;blockReload=null;}};
+  await operationCase('RTSS output closes real OSD before template cleanup and reopens only after target ACK',async()=>{
+    running=true;text='[Settings]\r\nLayout=YeManOBS-W-1.ovl\r\n[OSD]\r\nEnableOSD=1\r\nZoomRatio=5\r\n[Framerate]\r\nLimit=120\r\n[Hooking]\r\nEnableHooking=1\r\n';
+    shared=baseShared;
+    const start=calls.length;
+    await setOverlayLayout('off');
+    const close=calls.slice(start).map(c=>c.cmd);
+    assert(close.indexOf('fs.writeTextFileAtomic')>=0);
+    assert(close.indexOf('rtss.reloadProfiles')>close.indexOf('fs.writeTextFileAtomic'));
+    assert(close.indexOf('rtss.loadOverlay')>close.indexOf('rtss.reloadProfiles'));
+    assert(close.indexOf('rtss.setOsdVisible')>close.indexOf('rtss.reloadProfiles'));
+    assert(close.indexOf('rtss.loadOverlay')>close.indexOf('rtss.setOsdVisible'));
+    assert.equal(readRtssSharedFlags(shared),0x80000004);
+    assert(!calls.slice(start).some(c=>c.cmd==='fs.writeTextFileAtomic'&&c.args.path===sharedConfig));
+    assert.equal(rtssIniValue(text,'OSD','EnableOSD'),'0');
+    assert.equal(rtssIniValue(text,'OSD','ZoomRatio'),'5');
+    assert.equal(await monitorOn(),false);
+    const next=calls.length;
+    await setOverlayLayout('J',4);
+    const open=calls.slice(next);
+    assert.deepEqual(open.filter(c=>c.cmd==='rtss.loadOverlay').map(c=>c.args.layout),['YeManOBS-JJ-1.ovl']);
+    assert(open.findIndex(c=>c.cmd==='fs.writeTextFileAtomic')>open.findIndex(c=>c.cmd==='rtss.loadOverlay'));
+    assert.equal(open.filter(c=>c.cmd==='rtss.reloadProfiles').length,1);
+    assert(open.findIndex(c=>c.cmd==='rtss.setOsdVisible')>open.findIndex(c=>c.cmd==='rtss.reloadProfiles'));
+    assert.equal(readRtssSharedFlags(shared),0x80000005);
+    assert.equal(rtssIniValue(text,'OSD','EnableOSD'),'1');
+    assert.equal(rtssIniValue(text,'OSD','ZoomRatio'),'4');
+    assert.equal(rtssIniValue(text,'Framerate','Limit'),'120');
+    assert.equal(rtssIniValue(text,'Hooking','EnableHooking'),'1');
+    assert.equal(await monitorOn(),true);
+  });
+  await operationCase('both OSD gates admit visibility; load failure never opens either gate',async()=>{
+    running=true;text='[Settings]\r\nLayout=YeManOBS-W-1.ovl\r\n[OSD]\r\nEnableOSD=0\r\n';shared=baseShared;
+    assert.equal(await monitorOn(),false);
+    text='[Settings]\r\nLayout=YeManOBS-W-1.ovl\r\n[OSD]\r\n';
+    assert.equal(await monitorOn('YeManOBS-W-1.ovl'),false);
+    text=setRtssIniValue(text,'OSD','EnableOSD','1');shared=setRtssIniValue(shared,'Shared','Flags','80000004');
+    assert.equal(await monitorOn(),false);
+    text=setRtssIniValue(text,'OSD','EnableOSD','0');failLoad=true;
+    const start=calls.length;
+    await assert.rejects(setOverlayLayout('J'),/load-unconfirmed/);
+    assert(!calls.slice(start).some(c=>c.cmd==='rtss.setOsdVisible'||c.cmd==='rtss.reloadProfiles'));
+    assert.equal(readRtssSharedFlags(shared),0x80000004);
+  });
+  await operationCase('RTSS readback distinguishes explicit OFF from incomplete OSD gates',async()=>{
+    const layout='YeManOBS-W-1.ovl';
+    const profile=`[Settings]\r\nLayout=${layout}\r\n[OSD]\r\n`;
+    shared=baseShared;
+    for(const global of ['', 'EnableOSD=invalid', 'EnableOSD=0', 'EnableOSD=1']){
+      text=profile+global;
+      assert.equal(await monitorOn(layout,true),global==='EnableOSD=1'?true:global==='EnableOSD=0'?false:null);
+    }
+    for(const config of ['', '[Shared]\r\nFlags=invalid', '[Shared]\r\nFlags=80000004']){
+      shared=config;
+      assert.equal(await monitorOn(layout,true),config.endsWith('80000004')?false:null);
+    }
+    sharedConfigMissing=true;
+    try { assert.equal(await monitorOn(layout,true),null); assert.equal(await monitorOn(layout),false); }
+    finally { sharedConfigMissing=false; }
+    assert.equal(await monitorOn('Empty.ovl',true),false);
+  });
+  await operationCase('visibility failure or missing Config readback cannot count as live OFF success',async()=>{
+    running=true;text='[Settings]\r\nLayout=YeManOBS-W-1.ovl\r\n[OSD]\r\nEnableOSD=1\r\n';shared=baseShared;
+    try {
+      failVisibility=true;
+      await assert.rejects(setOverlayLayout('off'),/visibility-unconfirmed/);
+      assert.equal(rtssIniValue(text,'OSD','EnableOSD'),'0');
+      failVisibility=false;skipVisibilityPersistence=true;
+      await assert.rejects(setOverlayLayout('off'),/显示开关保存读回未确认/);
+    } finally { failVisibility=false;skipVisibilityPersistence=false; }
+  });
+  await operationCase('Global reload failure does not prevent live visibility OFF',async()=>{
+    running=true;text='[Settings]\r\nLayout=YeManOBS-W-1.ovl\r\n[OSD]\r\nEnableOSD=1\r\n';shared=baseShared;failReload=true;
+    await assert.rejects(setOverlayLayout('off'),/reload-unconfirmed/);
+    assert.equal(readRtssSharedFlags(shared),0x80000004);
+  });
+  await operationCase('retired intent after profile ACK cannot enable the shared visibility bit',async()=>{
+    running=true;text='[Settings]\r\nLayout=Empty.ovl\r\n[OSD]\r\nEnableOSD=0\r\n';shared=setRtssIniValue(baseShared,'Shared','Flags','80000004');
+    let current=true;
+    rtssOwnerReplyHook=async cmd=>{if(cmd==='rtss.reloadProfiles')current=false;};
+    const start=calls.length;
+    try { await assert.rejects(setOverlayLayout('L',undefined,async()=>current),/RTSS_OUTPUT_REQUEST_EXPIRED/); }
+    finally { rtssOwnerReplyHook=null; }
+    assert(!calls.slice(start).some(c=>c.cmd==='rtss.setOsdVisible'));
+    assert.equal(readRtssSharedFlags(shared),0x80000004);
+  });
+  await operationCase('OSD OFF takes effect even when the old template cannot be cleared',async()=>{
+    running=true;text='[Settings]\r\nLayout=YeManOBS-W-1.ovl\r\n[OSD]\r\nEnableOSD=1\r\n';failPrepare=true;
+    shared=baseShared;
+    await assert.rejects(setOverlayLayout('off'),/prepare-failed/);
+    assert.equal(readRtssSharedFlags(shared),0x80000004);
+    assert.equal(rtssIniValue(text,'Settings','Layout'),'YeManOBS-W-1.ovl');
+    assert.equal(rtssIniValue(text,'OSD','EnableOSD'),'0');
+    assert.equal(await monitorOn(),false);
+  });
   await operationCase('native load failure preserves diagnostic code path and OS error without writing selection',async()=>{
-    running=true;text='[Settings]\r\nLayout=Empty.ovl\r\n';const before=text,start=calls.length;
+    running=true;text='[Settings]\r\nLayout=Empty.ovl\r\n[OSD]\r\nEnableOSD=0\r\n';const before=text,start=calls.length;
     failLoad=true;loadFailure={error:'config preparation failed',errorCode:'RTSS_CONFIG_READ_FAILED',win32Error:32,path:cfg};
     let message='';try{await setOverlayLayout('W');assert.fail('expected load failure');}catch(error){message=String(error);}
     assert(message.includes('config preparation failed'));assert(message.includes('RTSS_CONFIG_READ_FAILED'));assert(message.includes('Win32 32'));assert(message.includes(cfg));assert.equal(text,before);assert.equal(calls.slice(start).filter(c=>c.cmd==='rtss.loadOverlay').length,1);assert(!calls.slice(start).some(c=>c.cmd==='fs.writeTextFileAtomic'||c.cmd==='rtss.reloadProfiles'));
@@ -278,6 +513,13 @@ async function main() {
     running=true;requireWindowsConfigRead=true;text='; 中文配置\r\n[OSD]\r\nZoomRatio=2\r\n[Other]\r\nKeep=原值\r\n';const original=text,start=calls.length;
     await setRtssZoom(4);assert.equal(await readRtssZoom(),4);
     const write=calls.slice(start).find(c=>c.cmd==='fs.writeTextFileAtomic');assert.equal(write?.args.textEncoding,'windows-config');assert.equal(write?.args.expectedContent,original);assert.equal(rtssIniValue(text,'Other','Keep'),'原值');
+  });
+  await operationCase('stopped RTSS zoom saves only the profile without a live reload or starting RTSS',async()=>{
+    running=false;failReload=true;text='[OSD]\r\nEnableOSD=0\r\nZoomRatio=2\r\n[Framerate]\r\nLimit=120\r\n';
+    const start=calls.length;await setRtssZoom(4);
+    assert.equal(rtssIniValue(text,'OSD','ZoomRatio'),'4');
+    assert.equal(rtssIniValue(text,'OSD','EnableOSD'),'0');assert.equal(rtssIniValue(text,'Framerate','Limit'),'120');
+    assert(!calls.slice(start).some(c=>['rtss.reloadProfiles','rtss.loadOverlay','rtss.setOsdVisible','shell.hidden','shell.run'].includes(c.cmd)));
   });
   await operationCase('stopped RTSS layout save uses same decoded and encoding-preserving write path',async()=>{
     running=false;requireWindowsConfigRead=true;text='; 中文模板\r\n[Settings]\r\nLayout=YeManOBS-W-1.ovl\r\n[Other]\r\nLayout=原值\r\n';const original=text,start=calls.length;

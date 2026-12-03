@@ -5,11 +5,36 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import vm from 'node:vm';
+import {OBSERVER_PUBLICATION_GENERATOR} from '../../../fixtures/steam_session_observer_publication.mjs';
 import {OWNED_SOURCES} from './owned-adapter.mjs';
 import {validateCurrentEnvelope,validateBaselineReceipt,aggregateSeven,coverageMap,allocateBudget,sourceMap,naturalExit,verifyCurrentDisk,parentDeclaration,legacyMigration,EXACT_25,REQUIREMENTS,JS_REGRESSIONS,NATIVE_REGRESSIONS,BUDGETS,currentChildToolPins} from './current-parent-global.mjs';
 import {typedIds,verifyDeferredResourceRevalidation,verifyDeferredResourceExecution,verifyDeferredResourceProof} from './typed-binding-gate.mjs';
 import {validateOriginalResult as validateCurrentOriginal,ORIGINAL_CASES as originalCoreCases} from './owned-run.mjs';
-import {createRequiredStageGuard,raceInitialProducerFailure,collectInitialProducersAfterFailure,originalJsRegressionArgs} from './current-parent-global.mjs';
+import {createRequiredStageGuard,raceInitialProducerFailure,initialResourceRelease,waitForInitialPackageWindow,collectInitialProducersAfterFailure,originalJsRegressionArgs,parseOriginalHostProof} from './current-parent-global.mjs';
+
+test('resource window requires both original process receipts and zero before disposal',t=>{
+ const root=path.resolve(import.meta.dirname,'../../../../../../../Testing/YMCC/Workspace/resource-release-memory-control');
+ const file=family=>path.join(root,`resource-${family}-process.json`);
+ const receipts=new Map();
+ const make=family=>({id:`resource-${family}`,exitCode:0,error:null,timedOut:false,outputTruncated:false,
+  rawExecution:{collectionComplete:true,job:{activeProcessesFinal:0,zeroObservedBeforeDispose:true,disposed:true,cleanupError:null}}});
+ const release=()=>initialResourceRelease(root);
+ const realpath=fs.realpathSync,stat=fs.statSync,read=fs.readFileSync;
+ const inside=filePath=>typeof filePath==='string'&&path.dirname(filePath)===root;
+ t.mock.method(fs,'realpathSync',(filePath,...args)=>{
+  if(!inside(filePath))return realpath(filePath,...args);
+  if(!receipts.has(filePath))throw Object.assign(Error('missing receipt'),{code:'ENOENT'});
+  return filePath;
+ });
+ t.mock.method(fs,'statSync',(filePath,...args)=>inside(filePath)?{isFile:()=>true,size:1024}:stat(filePath,...args));
+ t.mock.method(fs,'readFileSync',(filePath,...args)=>inside(filePath)?Buffer.from(JSON.stringify(receipts.get(filePath))):read(filePath,...args));
+ receipts.set(file('cache'),make('cache'));assert.equal(release(),null);
+ const worker=make('worker');receipts.set(file('worker'),worker);
+ worker.rawExecution.job.zeroObservedBeforeDispose=false;assert.equal(release(),null);
+ worker.rawExecution.job.zeroObservedBeforeDispose=true;
+ worker.exitCode=1;assert.equal(release(),null);
+ worker.exitCode=0;assert.deepEqual(release().map(row=>row.path),[file('cache'),file('worker')]);
+});
 // Explicit finite factory controls only; the original history-bound suite stays in else.
 const requiredStageFilterText=process.env.YMCC_PARENT_GLOBAL_CASE_FILTER;
 if(requiredStageFilterText!==undefined){
@@ -60,12 +85,99 @@ if(requiredStageFilterText!==undefined){
     await guard('current.native.entry',async()=>{const proof=await native.wait();persist(proof);naturalExit(proof,2);trace.push('native');cases.push({id:proof.id,passed:true});});
     await guard('original.plugins.decky-update-recovery',async()=>{const proof=await baseline.wait();persist(proof);naturalExit(proof,0);validateBaseline(proof);trace.push('baseline');cases.push({id:proof.id,passed:true});});
     await guard('later',()=>{trace.push('later');cases.push({id:'later',passed:true});});
-   }catch(cause){observedCause=cause;await collectInitialProducersAfterFailure([native,baseline],persist,cleanup=>cleanupErrors.push(cleanup));}
+   }catch(cause){observedCause=cause;await collectInitialProducersAfterFailure([native,baseline],persist,cleanup=>cleanupErrors.push(cleanup),Date.now()+1000);}
    return observedCause;
   })();
   return {native,baseline,done,trace,proofs,cleanupErrors,cases,failures,stops,get cause(){return observedCause;}};
  }
+ function initialParentDeadlineControl({collectAfterFailure=false,packageHint=false}={}){
+  const source=fs.readFileSync(new URL('./current-parent-global.mjs',import.meta.url),'utf8');
+  const helper=source.indexOf('function boundInitialProducerWait('),helperEnd=source.indexOf('// Request cancellation for all owned producers',helper);
+  const body=source.indexOf('  const stopInitialBaseline='),bodyEnd=source.indexOf("  await guard('official-byte-identity'",body);
+  assert(helper>=0&&helperEnd>helper&&body>helperEnd&&bodyEnd>body,'INITIAL_DEADLINE_CONTROL_SOURCE_ANCHORS');
+  const baselineId='original.plugins.decky-update-recovery',nativeId='current.native.entry', program='mock-powershell', pin={path:program};
+  const calls=[],cases=[],failures=[],stops=[],report={cases,rawEvidence:[],sourceInputs:[],toolArtifacts:[]};
+  const guard=createRequiredStageGuard({cases,collectAfterFailure,recordFailure:(id,error)=>{failures.push({id,error});cases.push({id,passed:false});},recordStop:entry=>stops.push(entry)});
+  const add=(id,passed)=>cases.push({id,passed});
+  const baselineProof=initialProof(baselineId), nativeProof=initialProof(nativeId);
+  const permanent=new Promise(()=>{});
+  const context={assert,path,report,guard,add,collectAfterFailure,baselineResult:null,raceInitialProducerFailure,naturalExit,BUDGETS,
+   baselineProcess:null,baselineProcessSha256:null,reusedBaseline:null,repo:'synthetic-repo',core:'synthetic-core',out:'synthetic-evidence',childEvidence:'synthetic-child',childWork:'synthetic-work',processExec:'never-executed',MODULE:'synthetic-module',process:{pid:1,env:{}},startedAt:Date.now(),setTimeout,clearTimeout,
+   declaration:{rawProgramLauncher:{program},baselineRequiredSources:[]},toolPins:new Map([[program,pin]]),sourcePins:new Map(),key:x=>x,
+   fs:{existsSync:file=>!file.includes('Evidence'+path.sep+'DB'),mkdirSync:()=>{}},spawnSync:()=>({status:0,stdout:'134000000000000000'}),crypto:{randomUUID:()=>'synthetic-uuid'},
+   selectedNativeTools:()=>({native:{compiler:'vctip.exe'}}),allocateBudget:(_start,_now,budget)=>({timeoutMs:budget===BUDGETS.baseline?40:1000,parentRemainingMs:1000}),
+   pin:file=>file,traceStage:()=>{},persistRaw:proof=>proof,read:()=>({cases:[]}),currentChildToolPins:()=>[],validateCurrentEnvelope:value=>value,verifyCurrentDisk:()=>[],aggregateSeven:()=>({cases:[],observations:[]}),
+   validateBaselineReceipt:()=>calls.push('accepted-baseline'),validateCalled:()=>calls.push('later'),
+   waitForInitialPackageWindow:(_baseline,_root,deadline)=>packageHint?{releasedBy:'resource-processes-exited',resources:[{path:'cache'},{path:'worker'}]}:waitForInitialPackageWindow(_baseline,_root,deadline-1000),
+   startOwnedRawProducer({id}){calls.push('launch:'+id);return {wait(){calls.push('wait:'+id);return id===nativeId?Promise.resolve(nativeProof):packageHint?permanent:Promise.resolve(baselineProof);}};}
+  };
+  context.toolPins.set('vctip.exe',pin);
+  report.lifecycleEvidence={features:[{}]};
+  const execution=vm.runInNewContext('(async()=>{let initialNative=null,initialBaseline=null,initialBaselineOut=null,rawOwnerTicks=null,initialBaselineWindowFailure=null;\n'+source.slice(helper,helperEnd)+source.slice(body,bodyEnd)+'validateCalled();\n})()',context,{timeout:1000});
+  return {execution,report,calls,cases,failures,stops,baselineId,nativeId};
+ }
  const directedControls=[
+  ['initial deadline expired package stops default mode before native launch',async()=>{
+   const c=initialParentDeadlineControl();
+   await assert.rejects(c.execution,/INITIAL_BASELINE_PACKAGE_WINDOW_EXPIRED/);
+   assert.deepEqual(c.calls,['launch:'+c.baselineId,'wait:'+c.baselineId]);
+   assert.equal(c.report.initialProducerOverlap.nativeStarted,false);
+   assert.equal(c.stops[0].id,c.baselineId);assert.equal(c.cases.length,1);assert.equal(c.cases[0].passed,false);
+  }],
+  ['initial deadline expired package keeps diagnostic native without accepting a late baseline',async()=>{
+   const c=initialParentDeadlineControl({collectAfterFailure:true});
+   await c.execution;
+   assert.deepEqual(c.calls,['launch:'+c.baselineId,'wait:'+c.baselineId,'launch:'+c.nativeId,'wait:'+c.nativeId,'later']);
+   assert.deepEqual(c.cases,[{id:c.nativeId,passed:true},{id:c.baselineId,passed:false}]);
+   assert.match(c.failures[0].error.message,/INITIAL_BASELINE_PACKAGE_WINDOW_EXPIRED/);assert.equal(c.stops.length,0);
+  }],
+  ['initial deadline package hint does not allow an indefinite terminal wait',async()=>{
+   const c=initialParentDeadlineControl({packageHint:true});
+   await assert.rejects(c.execution,/INITIAL_PRODUCER_TERMINAL_DEADLINE_EXHAUSTED:original.plugins.decky-update-recovery/);
+   assert.equal(c.report.initialProducerOverlap.release,'resource-processes-exited');assert.equal(c.report.initialProducerOverlap.resourceProcesses.length,2);assert.equal(c.report.initialProducerOverlap.nativeStarted,true);
+   assert.deepEqual(c.cases,[{id:c.nativeId,passed:true},{id:c.baselineId,passed:false}]);
+   assert.equal(c.calls.includes('accepted-baseline'),false);assert.equal(c.calls.includes('later'),false);assert.equal(c.stops[0].id,c.baselineId);
+  }],
+  ['initial package window does not wait for a hung baseline after expiry',async()=>{
+   const terminal=new Promise(()=>{});
+   let escape;
+   try{
+    const observed=await Promise.race([waitForInitialPackageWindow({wait:()=>terminal},import.meta.dirname,Date.now()-1),
+     new Promise(resolve=>{escape=setTimeout(()=>resolve(null),200);})]);
+    assert.equal(observed?.releasedBy,'baseline-package-window-expired');
+    assert.match(observed.outcome.cause.message,/INITIAL_BASELINE_PACKAGE_WINDOW_EXPIRED/);
+   }finally{clearTimeout(escape);}
+  }],
+  ['initial package window still reports an already settled baseline',async()=>{
+   const proof=initialProof('original.plugins.decky-update-recovery');
+   const actual=await waitForInitialPackageWindow({wait:()=>Promise.resolve(proof)},import.meta.dirname,Date.now()+1000);
+   assert.deepEqual(actual,{releasedBy:'baseline-terminal',outcome:{proof}});
+  }],
+  ['initial cleanup shares one deadline and collects the responsive owned sibling',async()=>{
+   const calls=[],proofs=[],errors=[],stalled={cancel(){calls.push('stalled');return new Promise(()=>{});}},
+    responsive={cancel(){calls.push('responsive');return Promise.resolve(initialProof('original.plugins.decky-update-recovery'));}};
+   let escape;
+   try{
+    const returned=await Promise.race([
+     collectInitialProducersAfterFailure([stalled,responsive],proof=>proofs.push(proof),error=>errors.push(error),Date.now()+25).then(()=>true),
+     new Promise(resolve=>{escape=setTimeout(()=>resolve(false),300);}),
+    ]);
+    assert.equal(returned,true);assert.deepEqual(calls,['stalled','responsive']);assert.equal(proofs.length,1);
+    assert.equal(errors.length,1);assert.match(errors[0].message,/INITIAL_PRODUCER_CLEANUP_DEADLINE_EXHAUSTED/);
+   }finally{clearTimeout(escape);}
+  }],
+  ['original Host stdout keeps diagnostics separate from its single terminal report',()=>{
+   const proof={status:'passed',cases:['original Host result']};
+   const terminal=JSON.stringify(proof,null,2),measurement='{"wakeInputOnly":{"power":4}}';
+   assert.deepEqual(parseOriginalHostProof(terminal),proof);
+   assert.deepEqual(parseOriginalHostProof('\uFEFF'+measurement+'\r\n'+terminal.replaceAll('\n','\r\n')+'\r\n'),proof);
+   const failed=JSON.stringify({status:'failed',cases:[{id:'old-request',passed:false}]});
+   assert.equal(parseOriginalHostProof(measurement+'\n'+failed).cases[0].passed,false);
+   assert.throws(()=>parseOriginalHostProof(measurement),/ORIGINAL_HOST_REPORT_REQUIRED/);
+   assert.throws(()=>parseOriginalHostProof(JSON.stringify(proof)+'\n'+terminal),/ORIGINAL_HOST_DIAGNOSTIC_OR_DUPLICATE_REPORT/);
+   assert.throws(()=>parseOriginalHostProof(terminal+'\n'+measurement));
+   assert.throws(()=>parseOriginalHostProof(measurement+'\n'+terminal.slice(0,-1)));
+  }],
   ['original Host runs once before both heavy producers and still honors diagnostic collection',async()=>{
    const parent=fs.readFileSync(new URL('./current-parent-global.mjs',import.meta.url),'utf8');
    const hostMatch=parent.match(/^const HOST_JS_REGRESSION='([^']+)';$/m);assert(hostMatch);
@@ -80,8 +192,8 @@ if(requiredStageFilterText!==undefined){
     const trace=[],cases=[],stops=[],report={rawEvidence:[]},repo=path.resolve('memory-repo'),work=path.join(repo,'work'),out=path.join(repo,'out');
     const add=(id,passed,details)=>cases.push({id,passed,...details});
     const guard=createRequiredStageGuard({cases,collectAfterFailure:collect,recordFailure:id=>add(id,false),recordStop:row=>stops.push(row)});
-    const context={assert,path,report,repo,work,out,process:{env:{}},processExec:'fake-node',guard,add,JS_REGRESSIONS,HOST_JS_REGRESSION:host,originalJsRegressionArgs,naturalExit,
-     fs:{existsSync:()=>true},pin:file=>file,read:()=>({status:'passed',cases:['original fake Host result']}),trace,
+    const context={assert,path,report,repo,work,out,process:{env:{}},processExec:'fake-node',guard,add,JS_REGRESSIONS,HOST_JS_REGRESSION:host,originalJsRegressionArgs,naturalExit,parseOriginalHostProof,
+     fs:{existsSync:()=>true,readFileSync:()=>'{"diagnostic":true}\n{"status":"passed","cases":["original fake Host result"]}'},pin:file=>file,read:()=>({status:'passed',cases:['original fake Host result']}),trace,
      exec(id,program,args,timeoutMs,{env,cwd}){trace.push(id);assert.equal(program,'fake-node');assert.equal(cwd,repo);assert.equal(timeoutMs,60000);
       if(id===hostId){assert.deepEqual(args,[path.join(repo,'tools',host+'.mjs')]);assert.equal(env.YMCC_DECKY_ARTIFACT_ROOT,path.join(work,host));}
       return {id,exitCode:failed&&id===hostId?1:0,elapsedMs:1,timeoutMs,stdout:{path:'fake-stdout'}};
@@ -159,12 +271,13 @@ if(requiredStageFilterText!==undefined){
 
   ['original typed source freeze includes every declared input before parent consumption',()=>{
    const repo=path.resolve(import.meta.dirname,'../../../..'),entry=path.join(repo,'tools/decky_binding_runtime_selftest.mjs'),text=fs.readFileSync(entry,'utf8');
-   const begin=text.indexOf('function freeze(file){'),boundary=text.indexOf('\nfreeze(path.join(repo,',begin),seedEnd=text.indexOf('\n// Explicit focused counterexample',boundary);
+   const begin=text.indexOf('function freeze(file){'),boundary=text.indexOf('\nfreeze(path.join(repo,',begin),seedEnd=text.indexOf('\nconst observerHeader=',boundary);
    assert(begin>=0&&boundary>begin&&seedEnd>boundary,'ORIGINAL_FREEZE_FUNCTION_AND_SEEDS_REQUIRED');
    const virtualRoot=path.join(repo,'__source_membership_readonly_memory__'),memory=new Map(),pins=[],seen=new Set();
    const memoryFs={...fs,mkdirSync:()=>undefined,writeFileSync(file,value){const relative=path.relative(virtualRoot,path.resolve(file));assert(relative&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith('..'+path.sep),'SOURCE_CONTROL_CANNOT_WRITE_OUTSIDE_MEMORY');memory.set(path.resolve(file).toLowerCase(),Buffer.isBuffer(value)?Buffer.from(value):Buffer.from(value));},
     readFileSync(file,options){const bytes=memory.get(path.resolve(file).toLowerCase());if(!bytes)return fs.readFileSync(file,options);const encoding=typeof options==='string'?options:options?.encoding;return encoding?bytes.toString(encoding):Buffer.from(bytes);}};
-   const context={repo,source:virtualRoot,pins,seen,search:[path.join(repo,'native'),path.join(repo,'deps/json'),repo],fs:memoryFs,path,assert,sha:bytes=>crypto.createHash('sha256').update(bytes).digest('hex')};
+   const context={repo,source:virtualRoot,pins,seen,search:[path.join(repo,'native'),path.join(repo,'deps/json'),repo],fs:memoryFs,path,assert,OBSERVER_PUBLICATION_GENERATOR,sha:bytes=>crypto.createHash('sha256').update(bytes).digest('hex')};
+   // Verify original freeze membership before the separate private derived-port write.
    vm.runInNewContext(text.slice(begin,boundary)+'\n'+text.slice(boundary+1,seedEnd),context,{timeout:2000});
    // Production freezes main.cpp separately as attribution, without recursing its includes.
    assert(text.includes("pins.push({path:'native/main.cpp'"),'ORIGINAL_MAIN_ATTRIBUTION_REQUIRED');const main=fs.readFileSync(path.join(repo,'native/main.cpp'));pins.push({path:'native/main.cpp',bytes:main.length,sha256:context.sha(main)});
@@ -366,11 +479,18 @@ check('real parent pins the package compiler while native child keeps its origin
  assert(!d.currentChildArtifactInputs.some(p=>path.resolve(p).replaceAll('\\','/').toLowerCase()===compiler));
  assert(d.currentChildArtifactInputs.length>0&&d.artifactInputs.length<=3072);
 });
-test('private mutation of the compiler manifest is refused before any compilation',async()=>{
- const root=path.join(core,'Workspace/DeckyPackageBudgetIntegration-20261023');fs.mkdirSync(root,{recursive:true});const temp=fs.mkdtempSync(path.join(root,'authority-negative-'));
- const modulePath=path.join(repo,'tools/ymcc_sim/global/decky-update-recovery/package-fixture-tools.mjs'),manifest=path.join(repo,'tools/ymcc_sim/global/decky-update-recovery/package-fixture-tools.json');
- fs.copyFileSync(modulePath,path.join(temp,'package-fixture-tools.mjs'));const value=JSON.parse(fs.readFileSync(manifest));value.scope+=' mutation-control';fs.writeFileSync(path.join(temp,'package-fixture-tools.json'),JSON.stringify(value));
- const {pathToFileURL}=await import('node:url');const copied=await import(pathToFileURL(path.join(temp,'package-fixture-tools.mjs')));assert.throws(()=>copied.verifyPackageFixtureTools(),/PACKAGE_FIXTURE_MANIFEST_CHANGED/);
+test('private mutation of the compiler manifest is refused before any compilation',async t=>{
+ const moduleUrl=new URL('../decky-update-recovery/package-fixture-tools.mjs',import.meta.url);
+ const manifest=new URL('./package-fixture-tools.json',moduleUrl);
+ const {verifyPackageFixtureTools}=await import(moduleUrl);
+ const read=fs.readFileSync,value=JSON.parse(read(manifest));value.scope+=' mutation-control';
+ let intercepted=0;
+ t.mock.method(fs,'readFileSync',(file,...args)=>{
+  if(file instanceof URL&&file.href===manifest.href){intercepted++;return Buffer.from(JSON.stringify(value));}
+  return read(file,...args);
+ });
+ assert.throws(()=>verifyPackageFixtureTools(),/PACKAGE_FIXTURE_MANIFEST_CHANGED/);
+ assert.equal(intercepted,1);
 });
 
 // Targeted receipt controls; no additional business producer/parent is added.

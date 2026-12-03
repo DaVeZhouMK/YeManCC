@@ -36,7 +36,7 @@ const catalog=source.slice(source.indexOf('enum class OemKeyForm'),source.indexO
 const oemGetStart=source.indexOf('    ipc_on("oem.keys.get",'),oemGetEnd=source.indexOf('    // Read-only presentation of the SAME capability-bound OEM catalog.',oemGetStart);
 assert(oemGetStart>0&&oemGetEnd>oemGetStart);const oemGetIpc=source.slice(oemGetStart,oemGetEnd);
 const recordIpc=source.slice(source.indexOf('    ipc_on("shortcut.recording.set",'),source.indexOf('    // 模拟鼠标方案与统一开关。',source.indexOf('    ipc_on("shortcut.recording.set",')));
-const recorderStart=source.indexOf('static void gamepadEval()'),focusStart=source.indexOf('    if (g_shortcutRecordingActive.load',recorderStart),focusEnd=source.indexOf('    if (radialHasInputOwner())',focusStart);assert(recorderStart>0&&focusEnd>focusStart);const focus=source.slice(focusStart,focusEnd);
+const recorderStart=source.search(/^static void gamepadEval(?:Impl)?\([^;\r\n]*\)\s*\{/m),focusStart=source.indexOf('    if (g_shortcutRecordingActive.load',recorderStart),focusEnd=source.indexOf('    if (radialHasInputOwner())',focusStart);assert(recorderStart>0&&focusEnd>focusStart);const focus=source.slice(focusStart,focusEnd);
 const models=[['AsusRogAlly','XboxROGAlly'],['AsusRogAllyX','XboxROGAllyX'],['AsusRogAllyClassic','ROGAlly'],['AsusRogAllyXClassic','ROGAllyX'],['MsiClaw','ClawA1M'],['MsiClaw','ClawG3E'],['LenovoLegionGo','LegionGoTablet'],['Gpd','GPDWin5'],['Ayanero','AYANEO2'],['Ayanero','AYANEOKUN'],['Ayanero','AYANEONEXT2'],['Aokzoe','AOKZOEA1'],['Ayn','AynLoki'],['ZotacGamingZone','GamingZone'],['OneXPlayer','OneXPlayerX1'],['OneXPlayer','OneXPlayer2'],['OneXPlayer','OneXPlayerX2'],['OneXPlayer','OneXPlayer3'],['ValveSteamDeck','SteamDeck'],['Unknown','unknown']];
 // Include canonical/aliased factory identities to prove the recording mask uses the same bound catalog as the editor.
 for(const match of fs.readFileSync(path.join(root,'capabilities/hc-device-catalog.generated.h'),'utf8').matchAll(/\{"hc\.device\.[^"]+", "([^"]+)", "([^"]+)"/g)){
@@ -551,6 +551,7 @@ ${fn('oemProducerTokensCurrent')}
 static bool g_nativeWmiAuthoritySeen=false;
 static uint32_t g_nativeOemEdgeEpochSeen=0,g_nativeShortcutLegacyOverrideMask=0;
 static bool g_nativeShortcutInventoryDirty=true;
+${source.match(/^static bool g_nativeShortcutNeedsLiveOem.*?;/m)?.[0] ? '#define YMCC_FIXTURE_OEM_DEMAND\n'+source.match(/^static bool g_nativeShortcutNeedsLiveOem.*?;/m)[0] : ''}
 static std::atomic<uint32_t>g_oemShortcutEdgePostFailures{0};
 static void nativeOemKeyboardConsumeMaintain(ULONGLONG){}
 static void nativeMsiWmiShortcutDrain(){}
@@ -566,6 +567,10 @@ static bool msiWmiGenerationCurrent(uint64_t){return false;}
 static json fixtureSettings={{"revision",1},{"virtualEnabled",false}};
 static json ymSettingsSection(const char*){return fixtureSettings;}
 static json ymSettingsFields(const char*,std::initializer_list<const char*>){return fixtureSettings;}
+static std::shared_ptr<const json> ymSettingsSectionView(const char* section, bool* primaryRead=nullptr) {
+    if (primaryRead) *primaryRead = true;
+    return std::make_shared<const json>(ymSettingsSection(section));
+}
 static uint64_t gameInputOwnerSession(){return 1;}
 namespace ymcc{static json inputShortcutContext(const json&,uint64_t){return json::object();}}
 static void nativeInputShortcutToggle(const std::string&,const std::string&,const json&){throw std::runtime_error("unselected input action");}
@@ -739,7 +744,7 @@ if(vendorActions){
 static bool oemProducerContextCurrent(OemProducerId id){return id!=OemProducerId::OneXX2Rear&&id!=OemProducerId::OneXX2Home;}
 static std::atomic<int>g_oemBackState{0};static std::atomic<uint64_t>g_oemKeyMaskHid{0},g_oemKeyMaskMsiDinput{0};
 static uint64_t oemBackMergedKeyMask(){return displayMask|g_oemKeyMaskHid.load();}
-static uint64_t oemProducerPhysicalMask();static uint64_t nativeOemKeyboardActionMask();
+static uint64_t oemProducerPhysicalMask(${source.includes('oemProducerPhysicalMask(const ymcc::sleeppower::SharedPowerV1* previewPower')?'const ymcc::sleeppower::SharedPowerV1*':''});static uint64_t nativeOemKeyboardActionMask();
 static HWND g_hwnd=reinterpret_cast<HWND>(uintptr_t(42));static bool fixturePostAccepts=true;
 ${source.match(/^#define WM_OEM_PRODUCER_EDGE[^\n]+/m)[0]}
 static BOOL fixturePostMessage(HWND,UINT,WPARAM,LPARAM){return fixturePostAccepts;}

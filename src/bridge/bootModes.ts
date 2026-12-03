@@ -20,21 +20,47 @@ import { deckySidebar } from './deckySidebar';
 import { getUiSettings, loadUiSettings, setUiSettings, type UiSettings } from './uiSettings';
 import { applyTheme } from './theme';
 import { setTrayResident } from './trayResident';
-import { shell, display, proc, fs, wakePassword } from './api';
-import { getAutomaticSleepRecovery, setAutomaticSleepRecovery } from './sleepRecovery';
+import { shell, display, proc, fs } from './api';
 import { normalizeInputStartupPreferences } from './inputStartupPolicy';
-import { gyroMotionParamsForPreset } from './gyroPresetModel';
+import { gyroMotionParamsForPreset, isGyroPresetKey } from './gyroPresetModel';
 import { readBootDisplay, applyBootBrightness, readBootSteamStartup } from './bootModePlatform';
 import { invoke, on } from './ipc';
+import { onInputShortcutRuntime } from './inputShortcutRuntimeState';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
 import {fxSound} from './fxSound';
 import { equalSettingsDocuments } from './settingsBaseline';
 import { computeInputConfigHash } from './inputConfigHash';
 import {bootStartupReceiptOwner, projectBootPreferenceExtensions, type BootStartupReceiptOwner, type BootPreferenceWrite} from './bootModeGlobalPreferences';
-import { readGamingHomeConfiguration, writeGamingHomeStartup, steamMasterSet, steamAddonExists, STEAM_ADDONS, fxExists, readHibernateState, readHibernateSize, readSleepTimeouts, setHibernate, setHibernateSize, setSleepTimeout, getPowerBtnIdx, setPowerBtnIdx, sleepGuardGet, sleepGuardSetConfig, getTdpExecutionCapability, detectCoreArchitecture, getSleepPowerPlanOptimizationEnabled, setSleepPowerPlanOptimizationEnabled, setStaticWakeAutoScanEnabled, reactivateCurrentScheme, captureSleepPowerWrite, type PowerBtnIdx } from './yeman';
-import type { SleepPowerWrite } from './yeman';
+import { readGamingHomeConfiguration, writeGamingHomeStartup, steamMasterSet, steamAddonExists, STEAM_ADDONS, fxExists, getTdpExecutionCapability, detectCoreArchitecture } from './yeman';
 const PERSONAS = ['disabled', 'elite', 'steamdeck', 'dualsense-edge'] as const;
 const MODULE_KEY = 'bootModes';
 const object = (value: unknown): Record<string, any> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {};
+/** Canonicalize local Steam parameters without changing IMU power or another preset's bank. */
+function bootGyroMotion(value: unknown): Record<string, any> {
+    const motion = { ...object(value) };
+    const preset = isGyroPresetKey(motion.activePreset) ? motion.activePreset : motion.preset;
+    if (preset === 'steam') Object.assign(motion, gyroMotionParamsForPreset('steam', { steam: motion }));
+    if (isGyroPresetKey(preset)) Object.assign(motion, { preset, activePreset: preset });
+    const presets = object(motion.presets);
+    if (presets.steam && typeof presets.steam === 'object' && !Array.isArray(presets.steam)) {
+        const steam = gyroMotionParamsForPreset('steam', presets);
+        for (const key of ['enabled', 'virtualPadLink', 'preset', 'activePreset', 'presets']) delete steam[key];
+        motion.presets = { ...presets, steam };
+    }
+    return motion;
+}
+/** Runs only on model-owned copies, through the existing save/restore transactions. */
+function normalizeBootGyroSnapshots(document: BootModeDocument): BootModeDocument {
+    const normalize = (snapshot: Partial<BootModeSnapshot> | undefined) => {
+        if (snapshot?.gyro && Object.prototype.hasOwnProperty.call(snapshot.gyro, 'motion'))
+            snapshot.gyro = { ...snapshot.gyro, motion: bootGyroMotion(snapshot.gyro.motion) };
+    };
+    normalize(document.global); normalize(document.activeSnapshot);
+    for (const scene of [...Object.values(document.scenes), ...Object.values(document.presets).flatMap(bank => Object.values(bank ?? {}))]) {
+        normalize(scene.overrides); normalize(scene.rememberedOverrides);
+    }
+    return document;
+}
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const text = (error: unknown) => error instanceof Error ? error.message : String(error);
 const applicationKey = (path: string) => path.trim().replace(/\//g, '\\').toLowerCase();
@@ -43,12 +69,14 @@ const READ_TIMEOUT_MS = 4000;
 const pendingReads = new Map<string, Promise<unknown>>();
 let readGeneration = -1;
 /** Read-only observations have a deadline. A timed-out request is reused until
- * it settles, so manual retry cannot accumulate requests against a stuck owner.
+ * it settles unless the observation is scoped to a single owner. A scoped
+ * caller waits for a new opportunity instead of reusing another owner's read.
  * Writes deliberately never use this helper: a timeout is not cancellation. */
-async function readOnce<T>(read: () => Promise<T>, label: string): Promise<T> {
+async function readOnce<T>(read: () => Promise<T>, label: string, reusePending = true): Promise<T> {
     const generation = getSettingsGeneration();
     if (readGeneration !== generation) { pendingReads.clear(); readGeneration = generation; }
     let pending = pendingReads.get(label) as Promise<T> | undefined;
+    if (pending && !reusePending) throw Error(label + '读取尚未结束，请稍后重试');
     if (!pending) {
         pending = Promise.resolve().then(read);
         pendingReads.set(label, pending);
@@ -95,7 +123,7 @@ function recordModule(receipt: BootModeReceipt, id: BootModeModule, state: BootM
 }
 let queue: Promise<unknown> = Promise.resolve();
 const serialized = <T>(run: () => Promise<T>): Promise<T> => { const result = queue.then(run); queue = result.catch(() => { }); return result; };
-const LABELS: Record<BootModeModule, string> = { performance: '性能调度', charge: '充电限制', input: '模拟鼠标', gyro: '陀螺仪', touch: '屏幕触摸配置', audioOptimization: '掌机音质优化', frameGeneration: '小黄鸭联动', softwareLaunch: '快捷应用联动', steamAppearance: 'Steam 美化', steamWallpaper: 'Steam 动态壁纸', steamDecky: 'Decky', monitor: '监控', display: '画面', background: 'YMCC 背景', sleep: '睡眠优化' };
+const LABELS: Record<BootModeModule, string> = { performance: '性能调度', charge: '充电限制', input: '模拟鼠标', gyro: '陀螺仪', touch: '屏幕触摸配置', audioOptimization: '掌机音质优化', frameGeneration: '小黄鸭联动', softwareLaunch: '快捷应用联动', steamAppearance: 'Steam 美化', steamWallpaper: 'Steam 动态壁纸', steamDecky: 'Decky', monitor: '监控', display: '画面', background: 'YMCC 背景' };
 const INPUT_PROOF_WAITING = '手柄输出：等待本次配置的原生输出回执';
 const GYRO_PROOF_WAITING = '陀螺仪：等待本次配置的原生传感器回执';
 const inputProofPending = (module: 'input' | 'gyro') => module === 'input' ? INPUT_PROOF_WAITING : GYRO_PROOF_WAITING;
@@ -122,20 +150,21 @@ const TOUCH_KEYS = Object.keys(screenTouchpadDefaults('disabled')) as Array<keyo
 function touchConfig(value: Partial<ScreenTouchpadConfig>) { const next=normalizeScreenTouchpadSummon(value);return Object.fromEntries(TOUCH_KEYS.filter(key => next[key] !== undefined).map(key => [key, next[key]])); }
 interface BootModeSharedReads {
     charge: ReturnType<typeof optional<Awaited<ReturnType<typeof batteryCharge.get>>>>;
-    hibernate: ReturnType<typeof optional<Awaited<ReturnType<typeof readHibernateState>>>>;
 }
 function sharedBootModeReads(): BootModeSharedReads {
-    return { charge: optional(() => batteryCharge.get(), '充电限制状态'), hibernate: optional(readHibernateState, '系统休眠能力') };
+    return { charge: optional(() => batteryCharge.get(undefined, 'boot-capture'), '充电限制状态') };
 }
-export async function captureBootModeSnapshot(shared?: BootModeSharedReads, observe?: (stage: string) => void): Promise<BootModeSnapshot> {
+export async function captureBootModeSnapshot(shared?: BootModeSharedReads, observe?: (stage: string) => void, options?: { skipAppearance?: boolean }): Promise<BootModeSnapshot> {
     const generation = getSettingsGeneration();
     observe?.('settings');
     const settings = await readOnce(loadSettings, '开机模式设置');
     observe?.('preferences');
     const [config] = await Promise.all([readOnce(loadPerformanceSchedule, '性能调度设置'), readOnce(loadUiSettings, '界面设置')]);
     observe?.('owners');
-    const [mouse, charge, monitor, hibernate, size, timeouts, acButton, dcButton, recovery, fx, scaling, appearance, decky, sleep, plan, screen, profiles] = await Promise.all([
-        optional(getMouseModeState, '模拟鼠标状态'), shared?.charge ?? optional(() => batteryCharge.get(), '充电限制状态'), readOnce(readMonitorOutputPreferences, '监控设置'), shared?.hibernate ?? optional(readHibernateState, '系统休眠能力'), optional(readHibernateSize, '休眠文件大小'), optional(readSleepTimeouts, '睡眠时间'), optional(() => getPowerBtnIdx(true), '交流电电源按钮'), optional(() => getPowerBtnIdx(false), '电池电源按钮'), optional(getAutomaticSleepRecovery, 'Steam 睡眠恢复设置'), optional(fxExists, '掌机音质优化'), optional(() => steamAddonExists('steamscale'), '小黄鸭联动设置'), optional(() => steamAppearance.read(), 'Steam 美化设置'), optional(() => deckySidebar.get(), 'Decky 状态'), optional(sleepGuardGet, '睡眠优化设置'), optional(getSleepPowerPlanOptimizationEnabled, '睡眠电源优化'), optional(readBootDisplay, '画面模式'),
+    const [mouse, charge, monitor, fx, scaling, appearance, decky, screen, profiles] = await Promise.all([
+        optional(getMouseModeState, '模拟鼠标状态'), shared?.charge ?? optional(() => batteryCharge.get(undefined, 'boot-capture'), '充电限制状态'), readOnce(readMonitorOutputPreferences, '监控设置'), optional(fxExists, '掌机音质优化'), optional(() => steamAddonExists('steamscale'), '小黄鸭联动设置'),
+        options?.skipAppearance ? null : optional(() => steamAppearance.read(), 'Steam 美化设置'),
+        optional(() => deckySidebar.get(), 'Decky 状态'), optional(readBootDisplay, '画面模式'),
         Promise.all(PERSONAS.map(async (persona) => [persona, await optional(() => screenTouchpadsGet(persona), '屏幕触摸配置 ' + persona)] as const)),
     ]);
     assertSettingsGeneration(generation);
@@ -146,9 +175,9 @@ export async function captureBootModeSnapshot(shared?: BootModeSharedReads, obse
     const baseBackend = masked ? settings.gamepad.mouseBackend : mouse?.backend;
     const basePolicy = masked ? settings.gamepad.mouseMode : mouse?.mode;
     const baseMouse = delegated ? 'steamdeck' : masked
-        ? basePolicy === 'off' ? 'off' : basePolicy === 'on' && ['gamebar', 'joyxoff'].includes(baseBackend)
-            ? baseBackend === 'gamebar' ? 'microsoft' : 'joyxoff' : null
-        : mouse?.stateKnown === false ? null : mouse ? mouse.on ? mouse.backend === 'gamebar' ? 'microsoft' : 'joyxoff' : 'off' : null;
+        ? basePolicy === 'off' ? 'off' : basePolicy === 'on' && ['ymcc', 'gamebar', 'joyxoff'].includes(baseBackend)
+            ? baseBackend === 'joyxoff' ? 'joyxoff' : 'ymcc' : null
+        : mouse?.stateKnown === false ? null : mouse ? mouse.on ? mouse.backend : 'off' : null;
     // A failed read stays unknown. It must not become a fabricated OFF value later applied to hardware.
     const chargeLimit = charge?.ok === true ? charge.requestedLimit ?? charge.currentLimit ?? null : null;
     const chargeEnabled = charge?.ok !== true ? null : charge.managed === false ? false : typeof chargeLimit === 'number' ? chargeLimit < 100 : null;
@@ -156,24 +185,22 @@ export async function captureBootModeSnapshot(shared?: BootModeSharedReads, obse
         performance: { schedule: config, powerSchemes: normalizeControlPowerSchemes(config.powerSchemes), controls: continuousControlsFromSchedule(config), frames: frameRatePair(settings.rtss.frameRates) },
         charge: { enabled: chargeEnabled, limit: chargeLimit },
         input: { persona: input.outputTarget.persona, outputTarget: input.outputTarget, ownership: bootInputOwnership(input.ownership), mouseBackend: baseBackend ?? null, mousePolicy: basePolicy ?? null, mouse: baseMouse },
-        gyro: { motion: input.gyroMotion },
+        gyro: { motion: bootGyroMotion(input.gyroMotion) },
         touch: { profiles: Object.fromEntries(profiles.filter(([, state]) => state).map(([persona, state]) => [persona, touchConfig(state!)])) },
         audioOptimization: { enabled: fx }, frameGeneration: { enabled: scaling }, softwareLaunch: { paths: [], timing: 'scene', delay: 0 },
         steamAppearance: { states: appearance ? Object.fromEntries(appearance.themes.map(item => [item.name, item.configured])) : {} },
         steamWallpaper: { enabled: getUiSettings().steamDynamicWallpaperEnabled, download: getUiSettings().steamWallpaperBackgroundDownload, cpuThreshold: getUiSettings().steamWallpaperDownloadCpuThreshold },
         steamDecky: { enabled: decky?.enabled ?? null }, monitor: { preferences: monitor },
         display: screen ?? { brightness: null, resolution: 'native', hz: 'native' }, background: { ui: backgroundSettings(getUiSettings()) },
-        sleep: { config: { ...(sleep ?? { ...settings.sleep }), staticWakeAutoScanEnabled: settings.sleep.staticWakeAutoScanEnabled, sleepPowerPlanOptimizationEnabled: plan }, acButton, dcButton, hibernate: hibernate?.enabledKnown ? hibernate.enabled : null, hibernateSize: size, timeouts, steamAutoRecovery: recovery?.ok ? recovery.enabled : null },
     } as unknown as BootModeSnapshot);
 }
 export async function readBootModeSupport(category?: BootModeCategory, shared?: BootModeSharedReads): Promise<BootDeviceCapabilities> {
     const generation = getSettingsGeneration();
-    const performance = !category || category === 'performance', sleep = !category || category === 'sleep';
-    const [core, tdp, charge, hib] = await Promise.all([
+    const performance = !category || category === 'performance';
+    const [core, tdp, charge] = await Promise.all([
         performance ? optional(detectCoreArchitecture, 'CPU 核心架构') : null,
         performance ? optional(getTdpExecutionCapability, '性能调度能力') : null,
-        performance ? shared?.charge ?? optional(() => batteryCharge.get(), '充电限制状态') : null,
-        sleep ? shared?.hibernate ?? optional(readHibernateState, '系统休眠能力') : null,
+        performance ? shared?.charge ?? optional(() => batteryCharge.get(undefined, 'boot-capture'), '充电限制状态') : null,
     ]);
     assertSettingsGeneration(generation);
     return {
@@ -183,7 +210,6 @@ export async function readBootModeSupport(category?: BootModeCategory, shared?: 
             charge: { state: charge?.supported ? 'supported' : charge?.kind === 'unsupported' ? 'unsupported' : 'unknown', reason: charge?.reason || '充电能力尚未确认', choices: charge?.choices },
         } : {}),
         ...(!category || category === 'input' ? { gyro: { state: 'unknown', reason: '启用时由原输入接口确认设备与体感来源' } } : {}),
-        ...(sleep ? { hibernate: { state: hib?.supportedKnown ? (hib.supported ? 'supported' : 'unsupported') : 'unknown', reason: '以系统 S4 支持状态为准' } } : {}),
     };
 }
 /** Opaque renderer-local provenance for the first unsaved mode document.
@@ -195,7 +221,7 @@ function firstModeSourceValues(settings: UnifiedSettings): Record<string, unknow
     const values: Record<string, unknown> = {};
     const paths = ['performanceSchedule', 'rtss/frameRates', 'rtss/templateDefaults', 'rtss/monitorOutput',
         'startupDesired/virtualGamepadPersona', 'startupDesired/gyroPreset',
-        'gamepad/mouseMode', 'gamepad/mouseBackend', 'sleep', 'screenTouchpads/profiles',
+        'gamepad/mouseMode', 'gamepad/mouseBackend', 'screenTouchpads/profiles',
         'extensions/deckySidebar/enabled', 'extensions/bootModes', 'ui/theme', 'ui/dynamicBackgroundEnabled',
         'ui/backgroundOpacity', 'ui/backgroundBlur', 'ui/videoBatteryPause', 'ui/steamDynamicWallpaperEnabled',
         'ui/steamWallpaperBackgroundDownload', 'ui/steamWallpaperDownloadCpuThreshold'];
@@ -233,15 +259,12 @@ export function readStoredBootMode(settings: UnifiedSettings, baseline: BootMode
         const durable = savedOverviewSnapshot(settings, baseline.performance.schedule as any);
         for (const module of ['input', 'gyro', 'background', 'steamWallpaper', 'monitor'] as const)
             document.global[module] = cloneBootValue(durable[module]);
-        document.global.sleep.config = mergeBootConfig(object(document.global.sleep.config), object(durable.sleep.config));
         const profiles = object(object(settings.screenTouchpads).profiles);
         const savedProfiles = Object.fromEntries(PERSONAS.filter(persona => profiles[persona] && typeof profiles[persona] === 'object' && !Array.isArray(profiles[persona]))
             .map(persona => [persona, touchConfig(profiles[persona])]));
         document.global.touch = mergeBootConfig(document.global.touch, { profiles: savedProfiles });
         const decky = object(settings.extensions?.deckySidebar).enabled;
         if (typeof decky === 'boolean') document.global.steamDecky.enabled = decky;
-        if (typeof settings.sleep.autoWakeRecovery === 'boolean')
-            document.global.sleep.steamAutoRecovery = settings.sleep.autoWakeRecovery;
     }
     const startup = normalizeInputStartupPreferences(settings.startupDesired);
     const input = document.global.input;
@@ -252,7 +275,7 @@ export function readStoredBootMode(settings: UnifiedSettings, baseline: BootMode
             buttonMappingEnabled: persona !== 'disabled', gyroEnabled: persona !== 'disabled' && startup.gyroPreset !== 'off' };
         if (persona === 'steamdeck') input.mouse = 'steamdeck';
         else if (input.mouse === 'steamdeck') input.mouse = settings.gamepad.mouseMode === 'off' ? 'off'
-            : settings.gamepad.mouseBackend === 'gamebar' ? 'microsoft' : 'joyxoff';
+            : ['gamebar','ymcc'].includes(settings.gamepad.mouseBackend) ? 'ymcc' : 'joyxoff';
     }
     const motion = object(document.global.gyro.motion);
     if (fresh || !Object.prototype.hasOwnProperty.call(motion, 'enabled') && Object.prototype.hasOwnProperty.call(settings.startupDesired ?? {}, 'gyroPreset'))
@@ -267,7 +290,7 @@ export function readStoredBootMode(settings: UnifiedSettings, baseline: BootMode
         initialSourceSnapshots.set(source, firstModeSourceValues(settings));
         initialDocumentSources.set(document, source);
     }
-    return document;
+    return normalizeBootGyroSnapshots(document);
 }
 /** Overview reads durable preferences only. Unknown device values remain null;
  * this view must never substitute for the editor's live capture. */
@@ -275,20 +298,19 @@ function savedOverviewSnapshot(settings: UnifiedSettings, schedule = snapshotPer
     const input = settings.input, gamepad = settings.gamepad;
     const ui = { ...getUiSettings(), ...object(settings.ui) };
     const mouse = input.outputTarget.persona === 'steamdeck' ? 'steamdeck' : gamepad.mouseMode === 'off' ? 'off'
-        : gamepad.mouseMode === 'on' ? gamepad.mouseBackend === 'gamebar' ? 'microsoft' : 'joyxoff' : null;
+        : gamepad.mouseMode === 'on' ? ['gamebar','ymcc'].includes(gamepad.mouseBackend) ? 'ymcc' : 'joyxoff' : null;
     return cloneBootValue({
         performance: { schedule, powerSchemes: normalizeControlPowerSchemes(schedule.powerSchemes), controls: continuousControlsFromSchedule(schedule), frames: frameRatePair(settings.rtss.frameRates) },
         charge: { enabled: null, limit: null },
         input: { persona: input.outputTarget.persona, outputTarget: input.outputTarget, ownership: bootInputOwnership(input.ownership),
             mouseBackend: gamepad.mouseBackend, mousePolicy: gamepad.mouseMode, mouse },
-        gyro: { motion: input.gyroMotion },
+        gyro: { motion: bootGyroMotion(input.gyroMotion) },
         touch: { profiles: object(settings.screenTouchpads).profiles || {} },
         audioOptimization: { enabled: null }, frameGeneration: { enabled: null },
         softwareLaunch: { paths: [], timing: 'scene', delay: 0 }, steamAppearance: { states: {} },
         steamWallpaper: { enabled: ui.steamDynamicWallpaperEnabled, download: ui.steamWallpaperBackgroundDownload, cpuThreshold: ui.steamWallpaperDownloadCpuThreshold },
         steamDecky: { enabled: null }, monitor: { preferences: normalizeMonitorOutput(settings.rtss.monitorOutput) },
         display: { brightness: null, resolution: 'native', hz: 'native' }, background: { ui: backgroundSettings(ui) },
-        sleep: { config: settings.sleep, acButton: null, dcButton: null, hibernate: null, hibernateSize: null, timeouts: null, steamAutoRecovery: null },
     } as unknown as BootModeSnapshot);
 }
 function assertBootSettingsReady(): void {
@@ -365,7 +387,7 @@ export function saveBootModes(document: BootModeDocument, expectedRevision = doc
             if (current.revision !== expectedRevision || editorBaseline &&
                 (editorBaseline.revision !== expectedRevision || !sameBootModeEditableContent(current, editorBaseline)))
                 throw Error('开机模式已被其他窗口修改，请重新读取');
-            saved = normalizeBootModeDocument(document, document.global);
+            saved = normalizeBootGyroSnapshots(normalizeBootModeDocument(document, document.global));
             saved.revision = nextBootRevision(current.revision);
             saved.activeSnapshot = cloneBootValue(current.activeSnapshot);
             saved.current = current.current;
@@ -385,7 +407,8 @@ export function saveBootModes(document: BootModeDocument, expectedRevision = doc
 }
 function syncStartupInput(settings: UnifiedSettings, document: BootModeDocument) {
     const snapshot = resolveBootMode(document, startupBootMode(document));
-    const preferences = normalizeInputStartupPreferences({ virtualGamepadPersona: snapshot.input.persona, gyroPreset: object(snapshot.gyro.motion).enabled ? (object(snapshot.gyro.motion).activePreset ?? object(snapshot.gyro.motion).preset ?? 'custom') : 'off' });
+    const motion = bootGyroMotion(snapshot.gyro.motion);
+    const preferences = normalizeInputStartupPreferences({ virtualGamepadPersona: snapshot.input.persona, gyroPreset: motion.enabled ? (motion.activePreset ?? motion.preset ?? 'custom') : 'off' });
     settings.startupDesired = { ...settings.startupDesired, ...preferences };
 }
 /** Boot preparation repairs stored settings; no live Xbox/Steam connection is a prerequisite. */
@@ -400,7 +423,7 @@ export function chooseBootMode(id: BootModeId, document: BootModeDocument, enabl
         if (!isBootModeId(id) || typeof enabled !== 'boolean') throw new Error('开机模式选择无效');
         assertSettingsGeneration(generation);
         await readOnce(loadSettings, '开机模式设置'); assertSettingsGeneration(generation); assertBootSettingsReady();
-        const requested = normalizeBootModeDocument(document, document.global);
+        const requested = normalizeBootGyroSnapshots(normalizeBootModeDocument(document, document.global));
         const boot = await optional(() => invoke<string>('bootMode.startup.identity', {}, { timeoutMs: 3000 }), 'Windows 启动标识');
         assertSettingsGeneration(generation);
         let copy!: BootModeDocument;
@@ -556,6 +579,8 @@ function assertSteamStartup(observed: Awaited<ReturnType<typeof readBootSteamSta
 function assertMouseState(state: MouseModeState, enabled: boolean) {
     if (state.controlAllowed === false)
         throw new BootMouseUnavailable(state.error || state.reason || '鼠标提供程序尚未连接');
+    // The YMCC mode can be saved while this UI is foreground; injection must stay paused.
+    if (enabled && state.backend === 'ymcc' && state.ok && state.mode === 'on' && !state.pending) return;
     if (!state.ok || state.stateKnown === false || state.on !== enabled || state.pending)
         throw Error(state.error || state.reason || '模拟鼠标状态未确认');
 }
@@ -582,16 +607,16 @@ async function stopMouse(isCurrent: MouseOwnerCheck = () => true) {
         throw new BootMouseUnavailable(state.reason || '模拟鼠标提供程序尚未连接');
     if (state.stateKnown === false)
         throw Error('原鼠标模拟状态未知，请重新检测');
-    if (!await isCurrent())
+    if (!await isCurrent() || isCurrent.dispatchCurrent?.() === false)
         throw Error('模拟鼠标所属模式已变化');
     if (state.on || state.mode !== 'off')
         assertMouseState(await setMouseModeEnabled(false, isCurrent.bootContext?.()), false);
 }
 async function applyMouse(value: any, isCurrent: MouseOwnerCheck = () => true) {
-    const target = value.mouse;
+    const target = value.mouse === 'microsoft' ? 'ymcc' : value.mouse;
     if (target === null || target === undefined)
         throw Error('目标模拟鼠标配置尚未确认');
-    if (!['off', 'microsoft', 'joyxoff', 'steamdeck'].includes(target))
+    if (!['off', 'ymcc', 'joyxoff', 'steamdeck'].includes(target))
         throw Error('未知模拟鼠标配置');
     if (target === 'steamdeck' && value.persona !== 'steamdeck')
         throw Error('SteamDeck 鼠标需要 SteamDeck 虚拟手柄');
@@ -599,17 +624,17 @@ async function applyMouse(value: any, isCurrent: MouseOwnerCheck = () => true) {
     if (value.persona === 'steamdeck')
         throw new BootMouseUnavailable('由 Steam 管理，桌面鼠标布局状态未确认');
     await stopMouse(isCurrent);
-    if (!await isCurrent())
+    if (!await isCurrent() || isCurrent.dispatchCurrent?.() === false)
         throw Error('模拟鼠标所属模式已变化');
     if (target === 'off')
         return;
-    const backendName = target === 'microsoft' ? 'gamebar' : 'joyxoff';
+    const backendName = target === 'ymcc' ? 'ymcc' : 'joyxoff';
     const backend = await setMouseBackend(backendName, isCurrent.bootContext?.());
     if (backend.controlAllowed === false)
         throw new BootMouseUnavailable(backend.error || backend.reason || '鼠标提供程序尚未连接');
     if (!backend.ok || backend.backend !== backendName)
         throw Error(backend.error || '模拟鼠标软件切换未确认');
-    if (!await isCurrent())
+    if (!await isCurrent() || isCurrent.dispatchCurrent?.() === false)
         throw Error('模拟鼠标所属模式已变化');
     assertMouseState(await setMouseModeEnabled(true, isCurrent.bootContext?.()), true);
 }
@@ -621,11 +646,12 @@ async function restoreMouse(value: any, isCurrent: MouseOwnerCheck = () => true)
         return;
     await stopMouse(isCurrent);
     if (!await isCurrent()) throw Error('模拟鼠标所属模式已变化，未恢复旧状态');
-    if (['gamebar', 'joyxoff'].includes(value.mouseBackend)) {
-        const backend = await setMouseBackend(value.mouseBackend, isCurrent.bootContext?.());
+    if (['gamebar', 'ymcc', 'joyxoff'].includes(value.mouseBackend)) {
+        const name = value.mouseBackend === 'joyxoff' ? 'joyxoff' : 'ymcc';
+        const backend = await setMouseBackend(name, isCurrent.bootContext?.());
         if (backend.controlAllowed === false)
             throw new BootMouseUnavailable(backend.error || backend.reason || '原鼠标提供程序尚未连接');
-        if (!backend.ok || backend.backend !== value.mouseBackend)
+        if (!backend.ok || backend.backend !== name)
             throw Error('原模拟鼠标软件恢复未确认');
     }
     if (!await isCurrent()) throw Error('模拟鼠标所属模式已变化，未恢复旧状态');
@@ -742,7 +768,7 @@ function deferBootMouse(input: BootModeSnapshot['input'], receipt: BootModeRecei
     wake();
 }
 function inputPatch(snapshot: BootModeSnapshot, settings: UnifiedSettings, activate = true): Record<string, any> {
-    const input = object(snapshot.input), rawMotion = object(object(snapshot.gyro).motion), motion = { ...rawMotion, ...(activate && rawMotion.enabled === true ? { outputMode: 'virtual-stick', unit: 'deg/s' } : {}) };
+    const input = object(snapshot.input), rawMotion = bootGyroMotion(object(snapshot.gyro).motion), motion = { ...rawMotion, ...(activate && rawMotion.enabled === true ? { outputMode: 'virtual-stick', unit: 'deg/s' } : {}) };
     return { outputTarget: { ...object(input.outputTarget), ...(activate ? { persona: input.persona, buttonMappingEnabled: input.persona !== 'disabled', gyroEnabled: rawMotion.enabled === true } : {}) }, ...(input.ownership === undefined ? {} : { ownership: bootInputOwnership(input.ownership) }), gyroMotion: motion,
         bootModeShortcuts: activate ? null : settings.input.bootModeShortcuts ?? null };
 }
@@ -753,71 +779,7 @@ async function writeBaseInput(snapshot: BootModeSnapshot, expected: number, isCu
         throw Error('全局输入配置冲突或写入未确认：' + result.reason);
     return result.value;
 }
-async function applySleep(value: any, before: any, receipt: BootModeReceipt, actionOwner?:MouseOwnerCheck, powerAdmission: SleepPowerWrite['powerAdmission'] = null) {
-    const sleepPowerWrite = () => ({ ...bootPreferenceWrite(actionOwner), powerAdmission });
-    const cfg = object(value.config), old = object(before.config);
-    const guardKeys = ['mode', 'pauseGameOnSleep', 'retryOnEntryFailure', 'retryOnSleepTimeout', 'retryOnNonUserWake'] as const;
-    const guard = Object.fromEntries(guardKeys.filter(key => cfg[key] !== undefined).map(key => [key, cfg[key]]));
-    if (guardKeys.some(key => !same(cfg[key], old[key])))
-        await ownedBootAction(actionOwner,()=>sleepGuardSetConfig(guard, bootPreferenceWrite(actionOwner)));
-    if (typeof cfg.wakePasswordEnabled === 'boolean' && cfg.wakePasswordEnabled !== old.wakePasswordEnabled) {
-        const result = await ownedBootAction(actionOwner,()=>wakePassword.set(cfg.wakePasswordEnabled, sleepPowerWrite()));
-        if (!result.ok || !result.known || result.enabled !== cfg.wakePasswordEnabled)
-            throw Error('唤醒密码设置未确认');
-        if (result.preferenceSaved === false)
-            throw Error('唤醒密码已设置，但配置记忆保存未确认');
-    }
-    if (typeof cfg.sleepPowerPlanOptimizationEnabled === 'boolean' && cfg.sleepPowerPlanOptimizationEnabled !== old.sleepPowerPlanOptimizationEnabled)
-        await ownedBootAction(actionOwner,()=>setSleepPowerPlanOptimizationEnabled(cfg.sleepPowerPlanOptimizationEnabled, bootPreferenceWrite(actionOwner)));
-    if (typeof cfg.staticWakeAutoScanEnabled === 'boolean' && cfg.staticWakeAutoScanEnabled !== old.staticWakeAutoScanEnabled)
-        await ownedBootAction(actionOwner,()=>setStaticWakeAutoScanEnabled(cfg.staticWakeAutoScanEnabled, bootPreferenceWrite(actionOwner)));
-    let powerChanged = false;
-    for (const side of ['ac', 'dc'] as const) {
-        const key = side + 'Button', idx = value[key];
-        if (Number.isInteger(idx) && idx >= 0 && idx <= 3 && idx !== before[key]) {
-            await ownedBootAction(actionOwner,()=>setPowerBtnIdx(side === 'ac', idx as PowerBtnIdx, sleepPowerWrite()));
-            if (await readOnce(() => getPowerBtnIdx(side === 'ac'), side === 'ac' ? '交流电电源按钮' : '电池电源按钮') !== idx)
-                throw Error('电源按钮回读不一致');
-            powerChanged = true;
-        }
-    }
-    const hibernateState = await readOnce(readHibernateState, '系统休眠能力');
-    const canHibernate = hibernateState.supportedKnown && hibernateState.supported;
-    const hibernateChanged = value.hibernate !== before.hibernate || (value.hibernate === true && (value.hibernateSize !== before.hibernateSize || ['acHibernate', 'dcHibernate'].some(key => value.timeouts?.[key] !== before.timeouts?.[key])));
-    if (!canHibernate && hibernateChanged)
-        receipt.skipped.push('系统 S4 休眠：本机未确认支持');
-    if (typeof value.hibernate === 'boolean' && value.hibernate !== before.hibernate) {
-        if (canHibernate) {
-            const result = await ownedBootAction(actionOwner,()=>setHibernate(value.hibernate, sleepPowerWrite()));
-            if (result.exitCode !== 0)
-                throw Error('系统休眠设置失败');
-            const confirmed = await readOnce(readHibernateState, '系统休眠能力');
-            if (!confirmed.enabledKnown || confirmed.enabled !== value.hibernate)
-                throw Error('系统休眠回读未确认');
-        }
-    }
-    if (canHibernate && value.hibernate === true && typeof value.hibernateSize === 'number' && value.hibernateSize !== before.hibernateSize) {
-        await ownedBootAction(actionOwner,()=>setHibernateSize(value.hibernateSize, sleepPowerWrite()));
-        if (await readOnce(readHibernateSize, '休眠文件大小') !== value.hibernateSize)
-            throw Error('休眠文件大小回读不一致');
-    }
-    for (const side of ['ac', 'dc'])
-        for (const kind of ['Screen', 'Sleep', 'Hibernate']) {
-            const key = side + kind, minutes = value.timeouts?.[key];
-            if (typeof minutes === 'number' && minutes >= 0 && minutes !== before.timeouts?.[key] && (kind !== 'Hibernate' || (canHibernate && value.hibernate === true))) {
-                await ownedBootAction(actionOwner,()=>setSleepTimeout(kind.toLowerCase() as 'screen' | 'sleep' | 'hibernate', side === 'ac', minutes, sleepPowerWrite()));
-                powerChanged = true;
-            }
-        }
-    if (powerChanged)
-        await ownedBootAction(actionOwner,()=>reactivateCurrentScheme(sleepPowerWrite()));
-    if (typeof value.steamAutoRecovery === 'boolean' && value.steamAutoRecovery !== before.steamAutoRecovery) {
-        const result = await ownedBootAction(actionOwner,()=>setAutomaticSleepRecovery(value.steamAutoRecovery, bootPreferenceWrite(actionOwner)));
-        if (!result.ok || result.enabled !== value.steamAutoRecovery)
-            throw Error('Steam 自动恢复设置未确认');
-    }
-}
-async function applyRuntimeModule(id: BootModeModule, value: any, before: any, receipt: BootModeReceipt, actionOwner?: MouseOwnerCheck, preservePerformanceState = false, sleepPowerAdmission: SleepPowerWrite['powerAdmission'] = null): Promise<void> {
+async function applyRuntimeModule(id: BootModeModule, value: any, before: any, receipt: BootModeReceipt, actionOwner?: MouseOwnerCheck, preservePerformanceState = false): Promise<void> {
     await requireBootActionOwner(actionOwner);
     const pendingBefore = receipt.pending.length, skippedBefore = receipt.skipped.length;
     recordModule(receipt, id, 'requested');
@@ -870,8 +832,14 @@ async function applyRuntimeModule(id: BootModeModule, value: any, before: any, r
             if (typeof boot !== 'string' || !boot) throw Error('Windows 启动标识尚未确认，未提交触摸预设');
             const result = await ownedBootAction(actionOwner,()=>screenTouchpadsSaveProfiles(patches, expected,
                 { boot, mode: receipt.mode, revision: mode.revision, ...(actionOwner?.bootContext?.() ?? mouseBootContext(settings)) }));
-            if (!result.settingsSaved) throw Error((result.persona ? result.persona + '：' : '') + (result.reason || '触摸预设未保存'));
-            if (!result.ok) receipt.pending.push('屏幕触摸：整组已保存，当前档位生效待确认（' + result.reason + '）');
+            if (result.settingsSaved !== true) throw Error((result.persona ? result.persona + '：' : '') + (result.reason || '触摸预设未保存'));
+            if (result.ok === true && result.activeApplication === 'applied' && result.applicationConfirmed === true) {
+                recordModule(receipt, id, 'active', '原生已确认当前触摸档位的配置，不代表实体输入已验证');
+                receipt.applied.push(LABELS[id]);
+                return;
+            }
+            if (!result.ok || result.activeApplication === 'pending' || result.activeApplication === 'applied' || result.applicationConfirmed === true)
+                receipt.pending.push('屏幕触摸：整组已保存，当前档位生效待确认（' + result.reason + '）');
         }
     }
     else if (id === 'audioOptimization' || id === 'frameGeneration') {
@@ -905,11 +873,15 @@ async function applyRuntimeModule(id: BootModeModule, value: any, before: any, r
             recordModule(receipt, id, 'unchanged', '本预设未指定 Steam 外观修改');
             return;
         }
-        if (Object.keys(value.states || {}).length) {
-            const state = await readOnce(() => steamAppearance.read(), 'Steam 美化设置'), result = await ownedBootAction(actionOwner,()=>steamAppearance.apply(state, value.states, bootPreferenceWrite(actionOwner)));
-            if (!result.ok)
-                receipt.pending.push('Steam 美化：' + (result.message || '等待连接'));
-        }
+        const result = await ownedBootAction(actionOwner, () => steamAppearance.applyScene(value.states, bootPreferenceWrite(actionOwner), async read => {
+            // A timed-out observation may still be running. Its result belongs
+            // to that scene request and must not admit a different write.
+            const current = await readOnce(read, 'Steam 美化预设', false);
+            await requireBootActionOwner(actionOwner);
+            return current;
+        }));
+        if (!result.ok)
+            receipt.pending.push('Steam 美化：' + (result.message || '等待连接'));
     }
     else if (id === 'steamWallpaper')
         await ownedBootAction(actionOwner,()=>setUiSettings({ steamDynamicWallpaperEnabled: value.enabled, steamWallpaperBackgroundDownload: value.download, steamWallpaperDownloadCpuThreshold: Number(value.cpuThreshold) }, bootPreferenceWrite(actionOwner)));
@@ -935,16 +907,23 @@ async function applyRuntimeModule(id: BootModeModule, value: any, before: any, r
             const brightness = await ownedBootAction(actionOwner,()=>applyBootBrightness(value.brightness,bootPreferenceWrite(actionOwner)));
             if (brightness?.applied !== true) receipt.pending.push('屏幕亮度：' + (brightness?.reason || '原电源计划生效尚未确认'));
         }
-        if (value.resolution !== before.resolution || value.hz !== before.hz) {
+        const resolution = value.resolution === 'native' ? null : value.resolution;
+        const refresh = value.hz === 'native' ? null : value.hz;
+        if ((resolution != null && resolution !== before.resolution) || (refresh != null && Number(refresh) !== Number(before.hz))) {
             const available = await readOnce(() => display.getModes(), '可用显示模式'), active = available.modes.find(item => item.id === available.current);
-            const mode = available.modes.find(item => (value.resolution === 'native' ? active && item.width === active.width && item.height === active.height : item.width + 'x' + item.height === value.resolution) && (value.hz === 'native' ? active && item.refresh === active.refresh : item.refresh === Number(value.hz)));
-            if (!mode)
-                receipt.skipped.push('显示模式：本机不支持该分辨率或刷新率');
-            else {
-                const result = await ownedBootAction(actionOwner,()=>display.setMode(mode, bootPreferenceWrite(actionOwner)));
+            const mode = active && available.modes.find(item => item.orientation === active.orientation &&
+                item.width + 'x' + item.height === (resolution ?? active.width + 'x' + active.height) &&
+                item.refresh === (refresh == null ? active.refresh : Number(refresh)));
+            if (!active || !mode)
+                receipt.skipped.push('显示模式：当前屏幕方向下没有匹配档位');
+            else if (mode.id !== active.id) {
+                const result = await ownedBootAction(actionOwner,()=>display.setMode(mode, { ...bootPreferenceWrite(actionOwner), keepResolution: resolution == null }));
                 if (result.ok !== true || result.id !== mode.id || result.width !== mode.width || result.height !== mode.height || result.refresh !== mode.refresh || result.orientation !== mode.orientation)
                     receipt.pending.push('显示模式：实际回读与预设尚未确认一致');
             }
+        } else if (typeof value.brightness !== 'number' || value.brightness === before.brightness) {
+            recordModule(receipt, id, 'unchanged');
+            return;
         }
     }
     else if (id === 'charge') {
@@ -953,7 +932,7 @@ async function applyRuntimeModule(id: BootModeModule, value: any, before: any, r
             recordModule(receipt, id, 'skipped', '预设能力尚未确认');
             return;
         }
-        const state = await readOnce(() => batteryCharge.get(), '充电限制状态');
+        const state = await readOnce(() => batteryCharge.get(undefined, 'boot-preflight'), '充电限制状态');
         if (state.ok !== true) {
             const detail = '充电限制：设备状态读取尚未确认';
             receipt.pending.push(detail); recordModule(receipt, id, 'waiting', detail); return;
@@ -998,8 +977,6 @@ async function applyRuntimeModule(id: BootModeModule, value: any, before: any, r
         }
         else { recordModule(receipt, id, 'disabled', '设备当前没有YMCC限充控制，不改写外部设置'); return; }
     }
-    else if (id === 'sleep')
-        await applySleep(value, before, receipt,actionOwner,sleepPowerAdmission);
     else if (id === 'steamDecky') {
         if (typeof value.enabled !== 'boolean') {
             receipt.skipped.push('Decky：连接状态尚未确认');
@@ -1015,7 +992,7 @@ async function applyRuntimeModule(id: BootModeModule, value: any, before: any, r
     const pending = receipt.pending.slice(pendingBefore), skipped = receipt.skipped.slice(skippedBefore);
     if (pending.length || skipped.length) {
         recordModule(receipt, id, pending.length ? 'waiting' : 'skipped', [...pending, ...skipped].join('；'), receipt.modules?.[id]?.requested);
-    } else if (['background', 'steamWallpaper', 'sleep', 'touch'].includes(id)) {
+    } else if (['background', 'steamWallpaper', 'touch'].includes(id)) {
         recordModule(receipt, id, 'saved', '配置已由原保存入口接收；不以保存回执证明运行效果');
     } else if (id === 'steamAppearance') {
         recordModule(receipt, id, 'requested', '外观应用已提交；视觉效果由原 Steam owner 确认');
@@ -1244,7 +1221,10 @@ export function observeBootModeRuntimeReceipts(): () => void {
     let performanceQueued = false, performanceDirty = false;
     const generation = getSettingsGeneration();
     let proof: InputApplicationProof | undefined, proofKey = '', temporary: boolean | undefined,
-        shortcutVersion = 0, shortcutKey = '', queued = false, dirty = false;
+        shortcutKey = '', queued = false, dirty = false;
+    let inputPowerKey: string | undefined, temporaryPowerKey: string | undefined;
+    let lastInputScope: readonly number[] | null = null;
+    let pendingInput: { scope: [number, number, number]; proof: InputApplicationProof | undefined } | undefined;
     const current = () => active && generation === getSettingsGeneration();
     const retiredPerformanceReceipt = Symbol('retired performance startup receipt');
     const observePerformance = async (observed: NonNullable<typeof performanceProof>) => {
@@ -1314,7 +1294,8 @@ export function observeBootModeRuntimeReceipts(): () => void {
         } catch { return; }
         enqueuePerformance();
     }, () => { ++performanceVersion; performanceProof = undefined; performanceDirty = false; });
-    const eligible = () => current() && temporary === false;
+    const eligible = () => current() && !!inputPowerKey && temporaryPowerKey === inputPowerKey &&
+        sharedPowerOperationKey(getSharedPowerLifecycle()) === inputPowerKey && temporary === false;
     const acceptsInput = (settings: UnifiedSettings, observed: InputApplicationProof): BootStartupResult | undefined => {
         if (!eligible()) return;
         const result = normalizeBootStartupResult(settings.extensions?.bootModesStartupResult, settings.input.startupObservedBoot);
@@ -1387,30 +1368,54 @@ export function observeBootModeRuntimeReceipts(): () => void {
             finally { queued = false; }
         }).catch(error => { console.warn('输入开机回执保存未确认：', text(error)); });
     };
-    const acceptShortcut = (raw: unknown) => {
-        if (!current()) return;
-        ++shortcutVersion;
-        const value = object(raw);
-        if (typeof value.active !== 'boolean' || !(PERSONAS as readonly unknown[]).includes(value.persona) ||
-            typeof value.virtualEnabled !== 'boolean' || typeof value.gyroEnabled !== 'boolean') {
-            temporary = undefined; proof = undefined; proofKey = ''; shortcutKey = ''; return;
-        }
-        const key = JSON.stringify([value.active, value.persona, value.virtualEnabled, value.gyroEnabled]);
-        if (shortcutKey && shortcutKey !== key) { proof = undefined; proofKey = ''; }
-        shortcutKey = key; temporary = value.active;
-        enqueueInput();
-    };
-    const stopInput = on('gamepad.state', raw => {
-        if (!current()) return;
-        const next = inputApplicationFromGamepad(raw), key = next ? JSON.stringify(next) : '';
+    const setProof = (next: InputApplicationProof | undefined) => {
+        const key = next ? JSON.stringify(next) : '';
         if (key === proofKey) return;
         proof = next; proofKey = key;
         enqueueInput();
+    };
+    const stopPower = onSharedPowerLifecycle(power => {
+        const key = sharedPowerOperationKey(power);
+        if (!current() || key === inputPowerKey) return;
+        inputPowerKey = key;
+        proof = undefined; proofKey = '';
+        shortcutKey = '';
+        const scope = sharedPowerWriteScope(power);
+        if (scope) lastInputScope = scope;
+        if (scope && pendingInput) {
+            const observed = pendingInput;
+            if (scope.every((value, i) => value === observed.scope[i])) setProof(observed.proof);
+            if (scope.some((value, i) => value > observed.scope[i]) ||
+                scope.every((value, i) => value === observed.scope[i])) pendingInput = undefined;
+        }
+    }, { observeSuspendSerial: true, observeNotificationSequence: true });
+    const stopShortcut = onInputShortcutRuntime(value => {
+        if (!current()) return;
+        const key = value ? JSON.stringify(value) : '';
+        if (shortcutKey && key && shortcutKey !== key) setProof(undefined);
+        if (key) shortcutKey = key;
+        temporary = value?.active;
+        temporaryPowerKey = value ? sharedPowerOperationKey(getSharedPowerLifecycle()) : undefined;
+        enqueueInput();
     });
-    const stopShortcut = on('input.shortcutRuntime', acceptShortcut);
-    const initialVersion = shortcutVersion;
-    void optional(() => invoke('input.shortcutRuntime.get', {}), '临时手柄所有权').then(value => {
-        if (current() && shortcutVersion === initialVersion) acceptShortcut(value);
+    const stopInput = on('gamepad.state', raw => {
+        if (!current()) return;
+        const wire = object(raw).inputReceiptPowerScope;
+        if (!Array.isArray(wire) || wire.length !== 3 || wire.some((value, i) => !Number.isSafeInteger(value) || value < (i === 0 ? 1 : 0))) return;
+        const scope: [number, number, number] = [wire[0], wire[1], wire[2]];
+        const next = inputApplicationFromGamepad(raw);
+        if (next?.inputState === 'active' && next.powerGeneration !== String(scope[0])) return;
+        const power = getSharedPowerLifecycle();
+        const live = sharedPowerWriteScope(power);
+        if (live?.every((value, i) => value === scope[i]) && sharedPowerOperationKey(power) === inputPowerKey) {
+            setProof(next); return;
+        }
+        // The controller snapshot can precede the matching public Ready publication.
+        const known = [power?.generation ?? 0, power?.suspendSerial ?? 0, power?.observedNotificationSequence ?? 0];
+        if (scope.some((value, i) => value < known[i]) || lastInputScope?.every((value, i) => value === scope[i])) return;
+        if (pendingInput && !scope.every((value, i) => value >= pendingInput!.scope[i])) return;
+        pendingInput = {scope, proof: next};
+        requestSharedPowerLifecycleScopedReadback(scope);
     });
     const startupChanged = () => { enqueueInput(); enqueuePerformance(); };
     if (typeof window !== 'undefined') window.addEventListener('boot-mode:changed', startupChanged);
@@ -1454,7 +1459,7 @@ export function observeBootModeRuntimeReceipts(): () => void {
         }).catch(error => { if (error !== retiredMonitorReceipt) console.warn('监控开机回执保存未确认：', text(error)); });
     });
     return () => {
-        active = false; ++performanceVersion; performanceProof = undefined; performanceDirty = false; proof = undefined; dirty = false; stop(); stopInput(); stopShortcut(); stopPerformance();
+        active = false; ++performanceVersion; performanceProof = undefined; performanceDirty = false; proof = undefined; pendingInput = undefined; dirty = false; stop(); stopInput(); stopShortcut(); stopPower(); stopPerformance();
         if (typeof window !== 'undefined') window.removeEventListener('boot-mode:changed', startupChanged);
     };
 }
@@ -1575,18 +1580,15 @@ export function applyBootMode(id: BootModeId, document: BootModeDocument, option
     // A new startup restore cancels any older pending mouse handoff.
     cancelBootModeDeferredMouse();
     const mouseEpoch = deferredMouseEpoch;
-    const { powerAdmission } = captureSleepPowerWrite();
-    return serialized(() => applyBootModeInQueue(id, document, mouseEpoch, undefined, [], powerAdmission));
+    return serialized(() => applyBootModeInQueue(id, document, mouseEpoch));
 }
-async function applyBootModeInQueue(id: BootModeId, document: BootModeDocument, mouseEpoch: number, owner?: StartupContext, startupPending: string[] = [], sleepPowerAdmission: SleepPowerWrite['powerAdmission'] = null): Promise<{document: BootModeDocument; receipt: BootModeReceipt}> {
+async function applyBootModeInQueue(id: BootModeId, document: BootModeDocument, mouseEpoch: number, owner?: StartupContext, startupPending: string[] = []): Promise<{document: BootModeDocument; receipt: BootModeReceipt}> {
     cancelBootModeLaunches();
-    document = normalizeBootModeDocument(document, document.global);
+    document = normalizeBootGyroSnapshots(normalizeBootModeDocument(document, document.global));
     owner?.timing?.mark('apply:settings');
     const generation = getSettingsGeneration(), beforeSettings = await readOnce(loadSettings, '开机模式设置'), before = await captureBootModeSnapshot(undefined, owner?.timing ? stage => owner.timing!.mark('apply-capture:' + stage) : undefined), next = resolveBootMode(document, id), receipt: BootModeReceipt = { mode: id, applied: [], skipped: [], pending: [...startupPending],
         modules: Object.fromEntries(BOOT_MODE_MODULES.map(module => [module, same(before[module], next[module]) ? { state: 'unchanged' as const } : { state: 'waiting' as const, detail: '尚未处理本次启动配置' }])) };
     if (owner) { startupOwners.set(receipt, owner); startupReceipt = receipt; }
-    if (next.display.resolution === 'native')
-        next.display.resolution = document.global.display.resolution ?? before.display.resolution;
     if (next.display.hz === 'native')
         next.display.hz = document.global.display.hz ?? before.display.hz;
     const current = readStoredBootMode(beforeSettings, document.global);
@@ -1784,7 +1786,7 @@ async function applyBootModeInQueue(id: BootModeId, document: BootModeDocument, 
         const pendingCount = receipt.pending.length, skippedCount = receipt.skipped.length;
         try {
             const inheritedPerformance = module === 'performance' && (id === 'global' || !Object.prototype.hasOwnProperty.call(object(document.scenes[id]?.overrides), 'performance'));
-            await applyRuntimeModule(module, next[module], before[module], receipt, currentSoftwareOwner, !!owner && inheritedPerformance, sleepPowerAdmission);
+            await applyRuntimeModule(module, next[module], before[module], receipt, currentSoftwareOwner, !!owner && inheritedPerformance);
             if (receipt.pending.length === pendingCount && receipt.skipped.length === skippedCount && receipt.modules?.[module]?.state !== 'unchanged')
                 saved.activeSnapshot[module] = cloneBootValue(next[module]);
         }
@@ -1867,7 +1869,6 @@ function unconfirmedStartupClaim(boot: string, mode: BootModeId, revision: numbe
 export function restoreSelectedBootMode(): Promise<void> {
     if (startupRestore) return startupRestore;
     const generation = getSettingsGeneration();
-    const { powerAdmission } = captureSleepPowerWrite();
     const timing = bootStartupTiming();
     return startupRestore = serialized(async () => {
         assertSettingsGeneration(generation);
@@ -2036,10 +2037,12 @@ export function restoreSelectedBootMode(): Promise<void> {
                 }
             } catch (error) { startupPending.push('Steam 开机路径：' + text(error)); }
             await requireClaim();
-            const baseline = await captureBootModeSnapshot(undefined, stage => timing.mark('capture:' + stage)), document = normalizeBootModeDocument(claimedRaw, baseline);
+            // The claimed appearance is already saved intent. The apply
+            // capture replaces the intermediate active snapshot before commit.
+            const baseline = await captureBootModeSnapshot(undefined, stage => timing.mark('capture:' + stage), { skipAppearance: true }), document = normalizeBootGyroSnapshots(normalizeBootModeDocument(claimedRaw, baseline));
             owner.revision = document.revision + 1;
             cancelBootModeDeferredMouse();
-            await applyBootModeInQueue(owner.mode, document, deferredMouseEpoch, owner, startupPending, powerAdmission);
+            await applyBootModeInQueue(owner.mode, document, deferredMouseEpoch, owner, startupPending);
             timing.mark('active-boot');
             const markActive = owner.markActive;
             delete owner.markActive;

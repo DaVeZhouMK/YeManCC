@@ -1,4 +1,6 @@
 import { http } from './api';
+import { observeFanFault } from '../bug-report/client';
+import { BUG_REPORTING_AVAILABLE } from '../bug-report/availability';
 import { fanDiagnosticLogLazy, fanDiagnosticLoggingEnabled, fanDiagnosticStateKey, getFanDiagnosticLoggingEpoch, getFanDiagnosticPowerGeneration } from './fanDiagnostics';
 
 /** Main-program boundary for the imported Fan API. Disabled by default. */
@@ -89,6 +91,8 @@ export interface FanState {
   sourceCommit?: string | null;
   state: string;
   powerState?: string;
+  /** Host retains the same interrupted recovery; this grants no write access. */
+  resumeAwaitingPublicGrant?: boolean;
   /** Protocol-2 Hosts attest the full HC lifecycle in each state snapshot. */
   protocolVersion?: string | number;
   hardwareWrites: boolean;
@@ -183,7 +187,7 @@ const FAN_DIAGNOSTIC_STATE_KEYS = [
     'fanRouteWriteReady', 'openCalled', 'openEventsCalled',
     'fanCapabilitySupported', 'fanControlCapabilityDeclared', 'fanCapabilityEvidence',
     'resumePhase', 'resumePhaseGeneration', 'controlAccepting', 'retryAfterMs',
-    'powerOperationGeneration', 'powerOperationAttempt', 'powerOperationStatus',
+    'powerOperationGeneration', 'powerOperationAttempt', 'powerOperationStatus', 'powerOperationOutcome', 'resumeAwaitingPublicGrant',
     'hcManagerFactoryStarted', 'hcManagerFactoryIsolated', 'hcOpenEventsInvoked',
     'hcManagerStatuses',
     'hcEventMode', 'leaseGeneration', 'lastTemperatureC', 'currentDutyPercent',
@@ -354,13 +358,15 @@ function validSourceFanHandshake(value: FanResponseObject): boolean {
     || (isFanResponseObject(identity) && identity.identityKind === 'fixed-source-dmi');
   if (!source) return true;
   if (typeof value.sourceModelClass !== 'string' || !value.sourceModelClass.trim()
-      || typeof value.sourceCommit !== 'string' || !/^[0-9a-f]{40}$/i.test(value.sourceCommit)
+      || typeof value.sourceCommit !== 'string'
       || (value.deviceClass !== undefined && value.deviceClass !== null)
       || !isFanResponseObject(identity)) return false;
   if (identity.identityKind !== 'fixed-source-dmi' || identity.runtimeFactory !== 'not-constructed'
       || identity.capabilityModelClass !== value.sourceModelClass || identity.capabilitySourceCommit !== value.sourceCommit
       || typeof identity.capabilityDeviceId !== 'string' || !identity.capabilityDeviceId.trim()
       || typeof identity.capabilitySourceSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(identity.capabilitySourceSha256)) return false;
+  // Source revisions can be a Git commit or the exact digest of an OEM binary.
+  if (!/^[0-9a-f]{40}$/i.test(value.sourceCommit) && value.sourceCommit !== identity.capabilitySourceSha256) return false;
   return typeof identity.manufacturer === 'string' && !!identity.manufacturer.trim()
     && typeof identity.product === 'string' && !!identity.product.trim();
 }
@@ -458,6 +464,7 @@ export class HttpFanApiAdapter implements FanApiAdapter {
     const bodyText = body === undefined ? undefined : JSON.stringify(body);
     let responseReceived = false;
     let responseStatus: number | undefined;
+    let faultModel: string | null | undefined;
     let diagnosticRequestId: string | undefined;
     const telemetry = diagnosticSource === 'page-telemetry' && path === '/api/state' && method === 'GET';
     const headers = this.requestHeaders;
@@ -569,6 +576,10 @@ export class HttpFanApiAdapter implements FanApiAdapter {
         // Preserve a Host error code for lifecycle safety policy. The UI still
         // translates it for users, while the lifecycle can distinguish a known
         // external-controller conflict from a retryable transport failure.
+        if (BUG_REPORTING_AVAILABLE && typeof code === 'string') {
+          const state = fanResponseState(path, parsed);
+          if (validFanResponseState(state)) faultModel = state.sourceModelClass;
+        }
         const message = (typeof hostError?.message === 'string' ? hostError.message : undefined) || `Fan API 请求失败 (${response.status})`;
         throw new FanApiError(code ? `${code}: ${message}` : message, response.status, code, path);
       }
@@ -591,6 +602,7 @@ export class HttpFanApiAdapter implements FanApiAdapter {
           error: error instanceof Error ? error.message : String(error),
         }));
       }
+      if (BUG_REPORTING_AVAILABLE && error instanceof FanApiError && headers === this.requestHeaders) observeFanFault(error.errorCode, faultModel);
       // Transport failure is not a refusal: the Host may have committed the POST.
       // Reconcile native send/header errors without replaying an uncertain mutation.
       if (!responseReceived && method === 'POST' && error instanceof Error && !(error instanceof FanApiError)

@@ -38,9 +38,8 @@ const SleepGuardView = () => import('./views/SleepGuardView.vue');
 const SettingsView = () => import('./views/SettingsView.vue');
 const QuickAppView = () => import('./views/QuickAppView.vue');
 const PerformanceScheduleView = () => import('./views/PerformanceScheduleView.vue');
-// Fan navigation is resident, not handshake-gated. Keep the existing bundled view;
-// rendering an entry is not hardware admission.
-import FanView from './views/FanView.vue';
+// Keep the fan route available before the hardware handshake, with its view loaded on entry.
+const FanView = () => import('./views/FanView.vue');
 const CustomSteamLibraryView = () => import('./views/CustomSteamLibraryView.vue');
 const TouchMouseView = () => import('./views/TouchMouseView.vue');
 const ButtonMappingView = () => import('./views/ButtonMappingView.vue');
@@ -54,9 +53,9 @@ const ControllerShortcutEditorStandaloneView = () => import('./views/ControllerS
 export const ROUTES = [
   { path: '/schedule', name: 'schedule', title: '性能调度', icon: 'gauge', component: PerformanceScheduleView },
   { path: '/fan', name: 'fan', title: '风扇控制', icon: 'fan', component: FanView, feature: 'fan' as const },
-  { path: '/button-mapping', name: 'button-mapping', title: '控制器', icon: 'gamepad', component: ButtonMappingView, feature: 'virtual-gamepad' as const },
-  { path: '/touch-mouse', name: 'touch-mouse', title: '触控鼠标', icon: 'mouse-solid', component: TouchMouseView },
+  { path: '/button-mapping', name: 'button-mapping', title: '手柄控制', icon: 'gamepad', component: ButtonMappingView, feature: 'virtual-gamepad' as const },
   { path: '/gyro-motion', name: 'gyro-motion', title: '陀螺仪', icon: 'rotate', component: GyroMotionView, feature: 'gyro-motion' as const },
+  { path: '/touch-mouse', name: 'touch-mouse', title: '触控鼠标', icon: 'mouse-solid', component: TouchMouseView },
   { path: '/steam', name: 'steam', title: 'Steam大屏', icon: 'steam', component: SteamView },
   { path: '/power', name: 'power', title: '开机模式', icon: 'startup', component: PowerView },
   { path: '/sleep', name: 'sleep', title: '睡眠优化', icon: 'sleep', component: SleepGuardView },
@@ -76,16 +75,6 @@ export const ROUTES = [
     hidden: true,
   },
 ];
-
-// Resolve the sidebar chunks while the native spinner is up. Importing a
-// component does not mount its page or invoke its hardware/lifecycle hooks.
-let startupRoutes: Promise<void> | undefined;
-export function preloadStartupRoutes(): Promise<void> {
-  return startupRoutes ??= Promise.all(ROUTES.filter((route) => !route.hidden && !('testing' in route)).map((route) => {
-    const component = route.component;
-    return typeof component === 'function' ? (component as () => Promise<unknown>)() : Promise.resolve(component);
-  })).then(() => undefined);
-}
 
 export const router = createRouter({
   history: createWebHashHistory(),

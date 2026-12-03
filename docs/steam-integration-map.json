@@ -12073,6 +12073,7 @@
       "visibility": "Shared HUD connection does not trigger wallpaper inventory. Only first visible wallpaper context refreshes inventory; hidden asset bursts are inert. Committed wake revokes pre-sleep visibility until a fresh renderer context.",
       "metadata": "Transient shortcut read has 5s timeout. Visible selection-only recovery once/20s; hidden/OFF/context change/connection/stop cancel it. Cache read outage does not masquerade as cache miss or submit preparation.",
       "readyReplay": "wallpaper.context.requestReady optional boolean requests read-only replay of current ON/OFF when wallpaper passive consumer returns; no library scan for handshake.",
+      "foregroundRebound": "wallpaper-foreground-hint uses the existing authenticated socket after wallpaper demand is withdrawn. One hint per fresh positive native foreground revision, retained across pending Web power admission only while current. It carries no playback permission. A hidden or suspended document parks one hint without a timer and checks on visibility or resume. A visible document rechecks immediately and at most at +250, +750 and +2000ms. It then requests a current selection and fresh native proof; no hint starts media work by itself.",
       "stateRevision": "wallpaper-ready and wallpaper frames carry optional monotonically increasing stateRevision per host lifecycle. Consumer rejects older version before state changes; ordinary frames cannot enable OFF. Duplicate/older native resumeGeneration rejected before enabling.",
       "mediaServer": "Existing native Range server validated with two stalled streaming sockets then RST; workers released for next HEAD without slow-client timeout. Native product unchanged."
     },
@@ -12080,6 +12081,7 @@
       "tools/steam_wallpaper_host_selftest.ts",
       "tools/shared_game_media_playback_visibility_browser_selftest.mjs --host-chain",
       "tools/steam_wallpaper_startup_browser_selftest.mjs",
+      "tools/steam_wallpaper_wake_browser_case.mjs",
       "tools/shared_game_media_native_selftest.cpp",
       "tools/ymcc_sim/global/adapters.mjs:plugins.wallpaper-host"
     ],
@@ -21069,6 +21071,16 @@
         "deployment": "NOT_RUN",
         "installedAcceptance": false
       },
+      "deckySteamMenuCompletion20261127": {
+        "entry": "nativeSteamMenuButton -> deckySidebarSteamMenuCompleted",
+        "routes": ["main", "quick-access"],
+        "sharedConsumers": ["ModeObserver::requestConnectionRefresh", "Decky Runtime connection check and existing admission"],
+        "condition": "One notification per confirmed key delivery in the current public Steam session and input/power scope, with Decky enabled. No UI proof, key replay, or new recovery authority.",
+        "diagnostic": "connection-check / steam-menu-completion",
+        "fixture": "tools/input_shortcut_toggle_selftest.mjs frontend-buttons",
+        "evidence": "Testing/YMCC/Evidence/DW5-SteamMenuCompletion-20261127",
+        "installedAcceptance": false
+      },
       "screenMenuRouting20261109": {
         "scope": "SD screen Steam/QAM only; direct existing menu.button route on valid UP, no screen SD menu bits",
         "preserved": [
@@ -29610,6 +29622,14 @@
     "defaultFixtures": "NOT_RUN",
     "nextNaturalNativePackageRequired": true,
     "wholeGoalComplete": false
+  },
+  "deckyRebuildReadCadence20261127": {
+    "api": "ModeObserver::requestDeckyRebuildRefresh(session, power, rebuiltEpoch)",
+    "consumer": "native/main.cpp Decky Runtime connectionStepReserved, confirmed document rebuild only",
+    "scope": "Revoke the old read as before. Move one queued read through the existing debounce only for the current session, power and cached document, without an in-flight or resume read. No additional poll or recovery authority.",
+    "fixture": "steam_ui_mode_shared_selftest --mode-source-health-overlap --case rebuild",
+    "evidence": "Testing/YMCC/Evidence/DW5-RebuildReadCadence-20261127",
+    "installedAcceptance": false
   },
   "deckySnapshotSendFailure20261114": {
     "status": "SCOPED_SOURCE_READY",

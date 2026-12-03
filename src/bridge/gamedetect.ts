@@ -1,8 +1,8 @@
 // Shared game detection for all pages.
 // Process enumeration is performed by the native shell so polling never
 // starts a short-lived PowerShell process.
-import { invoke } from './ipc';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, isSharedPowerLifecycleAdmitted } from './powerLifecycleState';
+import { invoke, IpcRemoteError } from './ipc';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, requestSharedPowerLifecycleReconcile } from './powerLifecycleState';
 import gameTitlePolicy from '../../PowerControl/GameTitlePolicy.json';
 import { registerScheduledTask } from '@/scheduler';
 
@@ -71,6 +71,7 @@ type NativeGameSnapshot = Partial<DetectedGame> & {
 };
 interface Observation { game: DetectedGame | null; generation: number; identityGeneration: number; requestMiss?: boolean }
 const listeners = new Set<GameStatusListener>();
+let pendingStatus = new Set<GameStatusListener>();
 const readinessListeners = new Set<(current: boolean) => void>();
 const readinessNotifications: boolean[] = [];
 let lastReadiness = false;
@@ -90,8 +91,13 @@ const activeReads = new Set<ReadOwner>();
 const initialPowerWaiters = new Map<ReadOwner, () => void>();
 let stopPower: (() => void) | null = null, startingPower = false;
 let committedPower: ReturnType<typeof getSharedPowerLifecycle> = null;
+let committedPowerRevoked = false;
+// Only discovery that established a new or empty selection owes a recheck
+// on a later recovery completion. A retained or explicitly selected PID does not.
+let provisionalDiscoveryWakeRevision: number | null = null;
 let normalRead: { epoch: number; owner: ReadOwner; promise: Promise<DetectedGame | null> } | null = null;
 let selectionRead: { pid: number; epoch: number; owner: ReadOwner; promise: Promise<DetectedGame | null> } | null = null;
+let readyRecheckAfter: Promise<DetectedGame | null> | null = null;
 let stopPollSchedule: (() => void) | null = null;
 const DETECTION_TIMEOUT_MS = 8000;
 const POLL_MS = 1250;
@@ -101,52 +107,133 @@ let lastNativeReadAt = -Infinity;
 let nextEventReadAt = 0;
 let recoveryNotBefore = 0;
 let recoveryAttempts = 0;
+let recoveryPower: ReturnType<typeof getSharedPowerLifecycle> = null;
+let rejectedPower: ReturnType<typeof getSharedPowerLifecycle> = null;
 let backgroundTimer: ReturnType<typeof setTimeout> | null = null;
 let backgroundTimerAt = 0;
 
 
-function powerMatches(captured: ReturnType<typeof getSharedPowerLifecycle>): boolean {
-  const now = getSharedPowerLifecycle();
-  return isSharedPowerLifecycleAdmitted(captured) && isSharedPowerLifecycleAdmitted(now) &&
-    captured?.generation === now?.generation && captured?.observedNotificationSequence === now?.observedNotificationSequence;
+function samePowerScope(a: ReturnType<typeof getSharedPowerLifecycle>, b: ReturnType<typeof getSharedPowerLifecycle>): boolean {
+  return !!a && !!b && a.generation === b.generation && a.observedNotificationSequence === b.observedNotificationSequence &&
+    a.suspendSerial === b.suspendSerial;
+}
+function powerMatches(captured: ReturnType<typeof getSharedPowerLifecycle>, now = getSharedPowerLifecycle()): boolean {
+  return isSharedPowerLifecycleAdmitted(captured) && isSharedPowerLifecycleAdmitted(now) && samePowerScope(captured, now) &&
+    captured?.admissionRevision === now?.admissionRevision;
 }
 function readCurrent(owner: ReadOwner): boolean { return !owner.revoked && (!owner.power || powerMatches(owner.power)); }
 // Readiness observers can recover an established target, but do not start cold discovery or polling.
 function hasBackgroundDemand(): boolean { return listeners.size > 0 || (initialized && readinessListeners.size > 0); }
+function retireRead(owner: ReadOwner): void {
+  if (owner.revoked) return;
+  owner.revoked = true;
+  activeReads.delete(owner);
+  if (normalRead?.owner === owner) normalRead = null;
+  if (selectionRead?.owner === owner) selectionRead = null;
+  initialPowerWaiters.get(owner)?.();
+  // This releases the renderer wait. Native still owns in-flight scan cleanup.
+  owner.cancellation.abort();
+}
 function retireReads(): void {
-  for (const owner of activeReads) if (owner.power ? !readCurrent(owner) : getSharedPowerLifecycle() && !isSharedPowerLifecycleAdmitted(getSharedPowerLifecycle())) {
-    owner.revoked = true;
-    // Retire only this renderer wait. Native keeps its own cancellation and
-    // completion boundary; aborting IPC cannot certify that a scan has ended.
-    owner.cancellation.abort();
+  const power = getSharedPowerLifecycle();
+  for (const owner of activeReads) {
+    if (!power || owner.revoked) continue;
+    // A cold read can wait for the first fact, but cannot follow it to another scope.
+    owner.power ??= power;
+    if (!readCurrent(owner)) retireRead(owner);
   }
-  if (normalRead && !readCurrent(normalRead.owner)) normalRead = null;
-  if (selectionRead && !readCurrent(selectionRead.owner)) selectionRead = null;
+}
+function retireIdleBackgroundReads(): void {
+  if (hasBackgroundDemand()) return;
+  cancelBackgroundRead();
+  for (const owner of activeReads) if (!owner.foreground) retireRead(owner);
 }
 function releasePowerIfIdle(): void {
   if (listeners.size || readinessListeners.size || activeReads.size || !stopPower) return;
-  const release = stopPower; stopPower = null; release();
+  const release = stopPower; stopPower = null; rejectedPower = null; release();
 }
 function ensurePower(): void {
   if (stopPower || startingPower) return;
   startingPower = true;
-  let observed = false;
+  let observed = false, gameWakeRevision = 0, powerDelivery = 0;
   try { stopPower = onSharedPowerLifecycle(power => {
+    const delivery = ++powerDelivery;
     const initial = !observed; observed = true;
+    const revision = power.gameWakeRecoveryRevision ?? 0;
+    const recoveryCompleted = !initial && revision > gameWakeRevision;
+    gameWakeRevision = Math.max(gameWakeRevision, revision);
+    const admitted = isSharedPowerLifecycleAdmitted(power);
     retireReads();
-    if (!isSharedPowerLifecycleAdmitted(power)) { cacheDirty = true; cancelBackgroundRead(); }
-    for (const resolve of [...initialPowerWaiters.values()]) resolve();
-    initialPowerWaiters.clear();
+    // Aborting an IPC can synchronously deliver a newer public fact.
+    if (delivery !== powerDelivery) return;
+    if (!admitted) { committedPowerRevoked = true; cacheDirty = true; cancelBackgroundRead(); }
+    else {
+      // A revoked admission retires its retry budget even when Native keeps
+      // the same sleep scope. Notification changes alone do not renew it.
+      if (recoveryPower && (recoveryPower.generation !== power.generation ||
+          recoveryPower.suspendSerial !== power.suspendSerial ||
+          (recoveryPower.admissionRevision ?? 0) !== (power.admissionRevision ?? 0))) {
+        recoveryAttempts = 0;
+        recoveryNotBefore = 0;
+        cancelBackgroundRead();
+      }
+      recoveryPower = power;
+    }
+    for (const finish of [...initialPowerWaiters.values()]) finish();
     notifyReadiness();
-    if (isSharedPowerLifecycleAdmitted(power)) {
+    if (delivery !== powerDelivery) return;
+    if (admitted) {
+      if (recoveryCompleted && hasBackgroundDemand() && !isGameStatusCurrent()) {
+        const pending = selectionRead?.promise ?? normalRead?.promise;
+        if (pending) {
+          // Joining a read started before the terminal result must not eat the hint.
+          const recheck = () => {
+            if (revision === gameWakeRevision && powerMatches(power) && !isGameStatusCurrent())
+              void refreshBackground('event');
+          };
+          void pending.then(recheck, recheck);
+          return;
+        }
+      }
       if (listeners.size && (!initial || stopPollSchedule)) void refreshBackground(initial ? 'poll' : 'event');
       else if (!listeners.size && hasBackgroundDemand() && !isGameStatusCurrent()) void refreshBackground('event');
     }
-  }, { observeNotificationSequence: true }); } finally { startingPower = false; }
+  }, {
+    observeGameWakeRecovery: true,
+    observeNotificationSequence: true,
+    observeSuspendSerial: true,
+    onReadyRecheck: (power) => {
+      if (!hasBackgroundDemand() || !powerMatches(power) || isGameStatusCurrent()) return;
+      retireReads();
+      if (!hasBackgroundDemand() || !powerMatches(power) || isGameStatusCurrent()) return;
+      const pending = selectionRead?.promise ?? (normalRead?.epoch === selectionEpoch ? normalRead.promise : null);
+      if (!pending) { void refreshBackground('event'); return; }
+      // A confirmed Ready readback can arrive while detection still sees a pending target.
+      // Remember one follow-up without restarting the active scan or its retry budget.
+      if (readyRecheckAfter === pending) return;
+      readyRecheckAfter = pending;
+      const recheck = () => {
+        if (readyRecheckAfter !== pending) return;
+        readyRecheckAfter = null;
+        if (powerMatches(power) && !isGameStatusCurrent()) void refreshBackground('event');
+      };
+      void pending.then(recheck, recheck);
+    },
+  }); } finally { startingPower = false; }
 }
 async function admitRead(owner: ReadOwner): Promise<void> {
   ensurePower();
-  if (!getSharedPowerLifecycle()) await new Promise<void>(resolve => initialPowerWaiters.set(owner, resolve));
+  // Shared observation may keep retrying while there is demand. An explicit
+  // game selection must release its own wait if the first snapshot never arrives.
+  if (!getSharedPowerLifecycle()) await new Promise<void>(resolve => {
+    const finish = () => {
+      if (!initialPowerWaiters.delete(owner)) return;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, DETECTION_TIMEOUT_MS);
+    initialPowerWaiters.set(owner, finish);
+  });
   if (owner.revoked || !isSharedPowerLifecycleAdmitted(getSharedPowerLifecycle())) throw new Error('Game target power admission unavailable');
   owner.power ??= getSharedPowerLifecycle();
   if (!readCurrent(owner)) throw new Error('Game target power admission expired');
@@ -198,8 +285,16 @@ export function getCurrentGame(): DetectedGame | null {
   return currentGame ? { ...currentGame } : null;
 }
 export function isGameStatusInitialized(): boolean { return initialized; }
+// Policy status fanout preserves its order during a same-power selection;
+// the public power scope alone can revoke an already committed notification.
+export function isGameStatusPowerCurrent(): boolean { return !committedPowerRevoked && powerMatches(committedPower); }
 export function isGameStatusCurrent(): boolean {
-  return powerMatches(committedPower) && initialized && committedSelectionEpoch === selectionEpoch && !cacheDirty && currentGeneration >= notifiedGeneration;
+  const power = getSharedPowerLifecycle();
+  // A terminal wake fact can arrive after a discovery changed the selection,
+  // without advancing the public power scope. Keep the display until reread.
+  return !committedPowerRevoked && powerMatches(committedPower, power) && initialized && committedSelectionEpoch === selectionEpoch &&
+    !cacheDirty && currentGeneration >= notifiedGeneration &&
+    (provisionalDiscoveryWakeRevision === null || (power?.gameWakeRecoveryRevision ?? 0) <= provisionalDiscoveryWakeRevision);
 }
 
 function notifyReadiness(): void {
@@ -213,6 +308,8 @@ function notifyReadiness(): void {
     while (readinessNotifications.length) {
       const snapshot = readinessNotifications.shift()!;
       for (const cb of [...readinessListeners]) {
+        // An earlier listener can synchronously revoke admission.
+        if (snapshot && !isGameStatusCurrent()) break;
         if (!readinessListeners.has(cb)) continue;
         try { cb(snapshot); } catch { /* Readiness observers cannot stop recovery. */ }
       }
@@ -227,7 +324,7 @@ export function subscribeGameTargetReadiness(cb: (current: boolean) => void): ()
   try { observer(isGameStatusCurrent()); } catch { /* Isolate initial observations too. */ }
   return () => {
     readinessListeners.delete(observer);
-    if (!hasBackgroundDemand()) cancelBackgroundRead();
+    retireIdleBackgroundReads();
     releasePowerIfIdle();
   };
 }
@@ -247,11 +344,16 @@ function sameGame(a: DetectedGame | null, b: DetectedGame | null): boolean {
     a.identityGeneration === b.identityGeneration && a.name === b.name &&
     a.title === b.title && a.path === b.path && a.source === b.source && a.whitelistRule === b.whitelistRule;
 }
-function publish(observation: Observation, owner: ReadOwner): void {
+function publish(observation: Observation, owner: ReadOwner, discoveryWakeRevision: number | null): void {
   if (!readCurrent(owner)) throw new Error('Game target power admission expired');
-  committedPower = owner.power;
   const changed = !initialized || !sameGame(observation.game, currentGame) ||
     observation.identityGeneration !== currentIdentityGeneration;
+  const stillProvisional = provisionalDiscoveryWakeRevision !== null &&
+    committedPower?.generation === owner.power?.generation && committedPower?.suspendSerial === owner.power?.suspendSerial &&
+    discoveryWakeRevision === provisionalDiscoveryWakeRevision;
+  provisionalDiscoveryWakeRevision = !observation.game || changed || stillProvisional ? discoveryWakeRevision : null;
+  committedPower = owner.power;
+  committedPowerRevoked = false;
   currentGame = observation.game ? { ...observation.game } : null;
   currentGeneration = observation.generation;
   currentIdentityGeneration = observation.identityGeneration;
@@ -259,12 +361,16 @@ function publish(observation: Observation, owner: ReadOwner): void {
   cacheDirty = false;
   recoveryAttempts = 0;
   recoveryNotBefore = 0;
+  rejectedPower = null;
   cancelBackgroundRead();
   committedSelectionEpoch = selectionEpoch;
+  if (changed) pendingStatus = new Set(listeners);
   notifyReadiness();
-  if (!changed) return;
-  for (const cb of [...listeners]) {
-    if (!listeners.has(cb)) continue;
+  // A readiness or status observer can revoke this scope synchronously.
+  // The next confirmed read can finish delivery even if the game did not change.
+  for (const cb of pendingStatus) {
+    if (!readCurrent(owner)) break;
+    pendingStatus.delete(cb);
     try { cb(getCurrentGame()); } catch { /* A consumer cannot prevent another consumer receiving a committed target. */ }
   }
 }
@@ -316,17 +422,23 @@ function followNewSelection(epoch: number): DetectedGame | null | Promise<Detect
 async function observeNative(preferredPid: number, epoch: number, owner: ReadOwner): Promise<DetectedGame | null> {
   for (let attempt = 0; attempt <= 2; attempt += 1) {
     if (!owner.foreground && !hasBackgroundDemand()) throw new Error('Game target background observation stopped');
+    // A superseding selection can share a result only inside the original power scope.
+    if (!readCurrent(owner)) throw new Error('Game target power admission expired');
     // Superseded selections that never reached native must not mutate its valve.
     if (epoch !== selectionEpoch) return followNewSelection(epoch);
     await admitRead(owner);
+    if (!readCurrent(owner)) throw new Error('Game target power admission expired');
+    if (epoch !== selectionEpoch) return followNewSelection(epoch);
     cancelBackgroundRead();
     lastNativeReadAt = performance.now();
     const invalidationAtStart = invalidationEpoch;
     const automatic = !owner.foreground;
+    const wakeRevisionAtStart = getSharedPowerLifecycle()?.gameWakeRecoveryRevision ?? 0;
     const raw = await invoke<NativeGameSnapshot | null>('game.detect', {
       ...(preferredPid > 0 ? { pid: preferredPid } : {}), automatic,
       expectedPowerGeneration: owner.power!.generation,
-      expectedPowerNotificationSequence: owner.power!.observedNotificationSequence, 
+      expectedPowerNotificationSequence: owner.power!.observedNotificationSequence,
+      ...(owner.power!.suspendSerial === undefined ? {} : { expectedPowerSuspendSerial: owner.power!.suspendSerial }),
     }, { timeoutMs: DETECTION_TIMEOUT_MS, signal: owner.cancellation.signal });
     if (!readCurrent(owner)) throw new Error('Game target power admission expired');
     // A manual reader may retain an automatic request after it was sent.
@@ -341,9 +453,18 @@ async function observeNative(preferredPid: number, epoch: number, owner: ReadOwn
       throw new Error('Game rules changed while reading');
     }
     const observation = decodeSnapshot(raw, preferredPid);
+    const wakeRevision = getSharedPowerLifecycle()?.gameWakeRecoveryRevision ?? 0;
+    // Discovery started before recovery finished cannot change the target
+    // without a fresh read. An explicit PID selection owns its own result.
+    if (preferredPid === 0 && (!currentGame || !sameGame(observation.game, currentGame)) &&
+        wakeRevision > wakeRevisionAtStart) {
+      if (attempt < 2) continue;
+      throw new Error('Game recovery completed while reading');
+    }
     const floor = Math.max(currentGeneration, notifiedGeneration);
     if (observation.generation < floor) {
-      if (currentGeneration >= notifiedGeneration && initialized && !cacheDirty) return getCurrentGame();
+      // A stale reply cannot confirm the display cache after public power changed.
+      if (isGameStatusCurrent()) return getCurrentGame();
       if (attempt < 2) continue;
       throw new Error('Game target changed while reading');
     }
@@ -365,11 +486,13 @@ async function observeNative(preferredPid: number, epoch: number, owner: ReadOwn
       cacheDirty = true;
       recoverAfterFailure();
       notifyReadiness();
+      if (!readCurrent(owner)) throw new Error('Game target power admission expired');
       return null;
     }
     if (observation.generation) versioned = true;
-    publish(observation, owner);
-    // A reentrant consumer may request a newer selection during publication.
+    publish(observation, owner, preferredPid ? null : wakeRevision);
+    // A listener can revoke power or request a new selection during publication.
+    if (!readCurrent(owner)) throw new Error('Game target power admission expired');
     if (epoch !== selectionEpoch && selectionRead) return selectionRead.promise;
     return getCurrentGame();
   }
@@ -386,7 +509,7 @@ function readAuthority(preferredPid = 0, background = false): Promise<DetectedGa
     return normalRead.promise;
   }
   const epoch = pid ? ++selectionEpoch : selectionEpoch;
-  const owner: ReadOwner = { foreground: !background || pid > 0, revoked: false, power: null, cancellation: new AbortController() };
+  const owner: ReadOwner = { foreground: !background || pid > 0, revoked: false, power: getSharedPowerLifecycle(), cancellation: new AbortController() };
   activeReads.add(owner);
   // Defer native IO until its owner is installed, including reentrant mock/bridge notifications.
   const promise = Promise.resolve().then(() => observeNative(pid, epoch, owner)).catch((error) => {
@@ -395,6 +518,12 @@ function readAuthority(preferredPid = 0, background = false): Promise<DetectedGa
     if (epoch === selectionEpoch && readCurrent(owner)) {
       cacheDirty = true;
       if (isSharedPowerLifecycleAdmitted(getSharedPowerLifecycle())) recoverAfterFailure();
+      // Native may have revoked this scope even though its publication did not reach the renderer.
+      if (owner.power && !powerMatches(owner.power, rejectedPower) && error instanceof IpcRemoteError &&
+          (error.message === 'GAME_TARGET_POWER_ADMISSION_UNAVAILABLE' || error.message === 'GAME_TARGET_POWER_ADMISSION_EXPIRED')) {
+        rejectedPower = owner.power;
+        requestSharedPowerLifecycleReconcile('game-detect-power-denied');
+      }
       notifyReadiness();
     }
     throw error;
@@ -438,27 +567,37 @@ export async function refreshGameStatusStrict(preferredPid = 0): Promise<Detecte
   const game = await readAuthority(preferredPid);
   return game ? { ...game } : null;
 }
+export async function observeGameStatusStrict(): Promise<void> {
+  if (!isGameStatusCurrent()) await readAuthority(0, true);
+}
 export async function refreshGameStatus(preferredPid = 0): Promise<DetectedGame | null> {
   try { return await refreshGameStatusStrict(preferredPid); }
   catch { return getCurrentGame(); } // Transport failure is unknown, never proof of exit.
 }
 
-export function subscribeGameStatus(cb: GameStatusListener): () => void {
+export function subscribeGameStatus(cb: GameStatusListener, options?: { skipEmptyReplay?: boolean }): () => void {
   const observer: GameStatusListener = (game) => cb(game);
   listeners.add(observer);
   ensurePower();
-  try { observer(getCurrentGame()); } catch { /* Isolate initial observers too. */ }
+  try {
+    const game = getCurrentGame();
+    if (game !== null || !options?.skipEmptyReplay) {
+      if (initialized && !isGameStatusPowerCurrent()) pendingStatus.add(observer);
+      else observer(game);
+    }
+  } catch { /* Isolate initial observers too. */ }
   if (listeners.size > 0 && !stopPollSchedule) {
     stopPollSchedule = registerScheduledTask(
       'game-status', POLL_MS, () => refreshBackground('poll'),
-      { pauseWhenHidden: false, runImmediately: true },
+      { pauseWhenHidden: false, runImmediately: true, releaseReadOnPowerChange: true },
     );
   }
   return () => {
     listeners.delete(observer);
+    pendingStatus.delete(observer);
     if (listeners.size === 0) {
       stopPollSchedule?.(); stopPollSchedule = null;
-      if (!hasBackgroundDemand()) cancelBackgroundRead();
+      retireIdleBackgroundReads();
     }
     releasePowerIfIdle();
   };
@@ -478,12 +617,17 @@ if (typeof window !== 'undefined') {
       // shells use generation ordering; old shells retain the strict result.
       if (!selectionRead) clearGameCache();
     }
-    reconcile();
+    // A late target hint can invalidate a read that already finished on Ready.
+    void refreshBackground('event');
   });
   for (const event of ['ipc:window.shown', 'ipc:window.restored', 'ipc:window.summoned',
-    'ipc:window.focus', 'ipc:power.resumed']) window.addEventListener(event, reconcile);
+    'ipc:window.focus']) window.addEventListener(event, reconcile);
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') reconcile();
+    if (document.visibilityState !== 'visible') return;
+    if (listeners.size) reconcile();
+    else if (hasBackgroundDemand() && !isGameStatusCurrent()) {
+      requestSharedPowerLifecycleReconcile('game-detect-visible');
+    }
   });
   window.addEventListener('ipc:webview.recovering', () => {
     clearGameCache();

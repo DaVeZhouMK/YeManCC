@@ -50,6 +50,7 @@ struct Control {
     std::atomic<bool> observationsClosed{false};
     std::atomic<bool> observationWorkerExited{false};
     std::atomic<unsigned> hintsPending{0};
+    bool hintWakeSucceeded=false; // Accessed only by hint producers under lifecycleMx.
     std::mutex snapshotMx;json snapshot={{"schemaVersion",1},{"phase","idle"},{"linked",false},{"readOnly",true},{"repairAuthorized",false}};
     json history=json::array();
     StartupCaptureDiagnostic startupCaptureDiagnostic; // Protected by snapshotMx; diagnostics only.
@@ -166,7 +167,7 @@ static TrackerRead tracking(const Client& client,const Game& game,TrackingScope 
     try {
         const auto observed=ymcc::steamgamefacts::startupdiagnostic::ledger().snapshot(game.pid);
         json stages=json::object();
-        constexpr std::array<const char*,6> names{"observer","cache","main","parent","retain","join"};
+        constexpr std::array<const char*,7> names{"observer","cache","main","parent","retain","join","earlySource"};
         static_assert(names.size()==static_cast<unsigned>(ymcc::steamgamefacts::startupdiagnostic::Stage::Count));
         for(std::size_t index=0;index<names.size();++index){const auto& item=observed.stages[index];
             stages[names[index]]={{"count",item.count},{"first",item.first?json(item.first):json(nullptr)},
@@ -409,7 +410,7 @@ static void publish(const std::shared_ptr<Control>& c,json value,bool logChange)
     const bool contactConnected=value.contains("contactConnected")&&value["contactConnected"].is_boolean()&&value["contactConnected"].get<bool>();
     const bool transportConnected=value.contains("transportConnected")&&value["transportConnected"].is_boolean()&&value["transportConnected"].get<bool>();
     value.update(base());value["contactConnected"]=contactConnected;value["transportConnected"]=transportConnected;value["observedAtTick"]=GetTickCount64();
-    json logged;bool logPrepared=false;
+    json logged;bool logPrepared=false,captureSelected=false;
     {std::lock_guard<std::mutex> lock(c->snapshotMx);
         try{value["startupLaunchCapture"]=startupCaptureValue(c->startupCaptureDiagnostic);}catch(...){}
         const bool previousContactConnected=flag(c->snapshot,"contactConnected");
@@ -426,10 +427,14 @@ static void publish(const std::shared_ptr<Control>& c,json value,bool logChange)
         auto& captureDiagnostic=c->startupCaptureDiagnostic;
         if(captureDiagnostic.logPending&&captureDiagnostic.diagnosticReportsRemaining){
             if(!logPrepared)try{logged=ymcc::steamlink::logpolicy::compact(value);logPrepared=true;}catch(...){}
-            if(logPrepared){captureDiagnostic.logPending=false;--captureDiagnostic.diagnosticReportsRemaining;}
+            if(logPrepared){captureDiagnostic.logPending=false;--captureDiagnostic.diagnosticReportsRemaining;captureSelected=true;}
         }
         c->snapshot=std::move(value);c->snapshot["history"]=json::array();}
-    if(logPrepared)try{appendNativeLifecycleLog("steam-game-link-state",std::move(logged));}catch(...){}
+    if(logPrepared){
+        // Preserve the original receipt even if optional provenance cannot be added.
+        try{logged.emplace("publicationCauseV1",(logChange?1u:0u)|(captureSelected?2u:0u));}catch(...){}
+        try{appendNativeLifecycleLog("steam-game-link-state",std::move(logged));}catch(...){}
+    }
 }
 static CandidateStatus sharedCandidate(const Game& original,json& receipt) {
     NativeDetectedGame found;
@@ -609,8 +614,7 @@ static void run(const std::shared_ptr<Control>& c) {
             }
         }
         const bool notified=forceObserve;
-        if(state.active()&&(forceObserve||waitPolicy.readReady(now)||now>=state.snapshot().dueTick||!enabled||state.snapshot().configEpoch!=epoch||
-            WaitForSingleObject(gameHandle.value,0)==WAIT_OBJECT_0||WaitForSingleObject(clientHandle.value,0)==WAIT_OBJECT_0)){
+        if(state.active()&&(forceObserve||waitPolicy.readReady(now)||now>=state.snapshot().dueTick||!enabled||state.snapshot().configEpoch!=epoch)){
             forceObserve=false;waitPolicy.observed(now);
             Evidence e;e.sequence=++sequence;e.tick=GetTickCount64();e.enabled=enabled;e.configEpoch=epoch;
             e.game=identity(gameHandle.value,game.pid,game.created,game.path,session);e.steam=identity(clientHandle.value,client.pid,client.created,client.root+L"\\steam.exe",session);
@@ -839,15 +843,17 @@ static void run(const std::shared_ptr<Control>& c) {
                 // Recheck once through normal discovery, never retarget its identity.
                 pending=e.enabled;idleDue=e.tick;}
         }
-        HANDLE waits[5]{c->stopEvent,c->pokeEvent};DWORD count=2,dirIndex=MAXDWORD,gameIndex=MAXDWORD,steamIndex=MAXDWORD;
-        if(directory.handle()&&!waitPolicy.directoryPending()){dirIndex=count;waits[count++]=directory.handle();}
+        HANDLE waits[5]{c->stopEvent};DWORD count=1,dirIndex=MAXDWORD,gameIndex=MAXDWORD,steamIndex=MAXDWORD;
+        // Ready process exits win over recurring hints and directory traffic.
         if(state.active()){gameIndex=count;waits[count++]=gameHandle.value;steamIndex=count;waits[count++]=clientHandle.value;}
-        else if(!revokedOriginals.empty()){gameIndex=count;waits[count++]=revokedOriginals.front().handle.value;}
+        const DWORD pokeIndex=count;waits[count++]=c->pokeEvent;
+        if(directory.handle()&&!waitPolicy.directoryPending()){dirIndex=count;waits[count++]=directory.handle();}
+        if(!state.active()&&!revokedOriginals.empty()){gameIndex=count;waits[count++]=revokedOriginals.front().handle.value;}
         const auto nowWait=GetTickCount64();const auto due=state.active()?state.snapshot().dueTick:pending?idleDue:ULLONG_MAX;
         const DWORD timeout=waitpolicy::timeout(nowWait,waitPolicy.nextDue(due),state.active()||pending||waitPolicy.scheduled());
         const auto waited=WaitForMultipleObjects(count,waits,FALSE,timeout);
         if(waited==WAIT_OBJECT_0||waited==WAIT_FAILED)break;
-        if(waited==WAIT_OBJECT_0+1){
+        if(waited==WAIT_OBJECT_0+pokeIndex){
             if(const auto pendingHints=c->hintsPending.exchange(0,std::memory_order_acq_rel)){
                 steamOriginalRecoveryObserveHint();
                 NativeGameNoGameReceipt noGame;
@@ -929,10 +935,12 @@ static void steamGameLinkStart(){
 }
 static void steamGameLinkNotify(bool windowHint){
     std::lock_guard<std::mutex> lock(SteamGameLink::lifecycleMx);
-    if(SteamGameLink::control&&SteamGameLink::control->pokeEvent){
+    if(const auto& c=SteamGameLink::control;c&&c->pokeEvent){
         using ymcc::steamlink::waitpolicy::Hint;
-        SteamGameLink::control->hintsPending.fetch_or(windowHint ? Hint::Window : Hint::Immediate, std::memory_order_release);
-        SetEvent(SteamGameLink::control->pokeEvent);
+        const auto pending=c->hintsPending.fetch_or(windowHint ? Hint::Window : Hint::Immediate, std::memory_order_release);
+        // The waiter exchanges the whole batch, including urgency upgrades posted
+        // after it has received the auto-reset signal but before it takes the hints.
+        if(!pending||!c->hintWakeSucceeded)c->hintWakeSucceeded=SetEvent(c->pokeEvent)!=FALSE;
     }
 }
 static void steamGameLinkShutdown(){

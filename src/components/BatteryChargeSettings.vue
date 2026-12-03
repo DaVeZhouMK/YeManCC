@@ -2,21 +2,30 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
 import Dropdown from './Dropdown.vue';
 import { getUiVisibilityState, onUiVisibilityChange } from '@/bridge/uiLifecycle';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+import { onPowerSourceNotification } from '@/bridge/powerSource';
 import InlineIcon from './InlineIcon.vue';
-import { batteryCharge, batteryChargeOptions, batteryChargeStatus, type BatteryChargeState } from '@/bridge/batteryCharge';
+import { batteryCharge, batteryChargeOptions, batteryChargeStatus, type BatteryChargeReadSource, type BatteryChargeState } from '@/bridge/batteryCharge';
 const state = ref<BatteryChargeState | null>(null);
 const selected = ref<number | string>('');
 const busy = ref(false), loading = ref(false), dirty = ref(false), error = ref('');
 const preferenceWarning = ref('');
 const mayRunSoftware = ref(false);
 let active = false, inPage = true, generation = 0;
-const initialPower = getSharedPowerLifecycle();
-let readFailures = 0, refreshQueued = false, powerPaused = initialPower?.phase !== 'ready' || initialPower.known === false, powerGeneration = 0;
+// BatteryHost admits its own device work; the fan/input write gate is independent.
+const batteryPowerPaused = (power: SharedPowerLifecycleSnapshot | null) =>
+  power?.phase !== 'ready' || power.known === false || power.notificationPending === true || power.scopeReadbackPending === true;
+const powerPaused = ref(batteryPowerPaused(getSharedPowerLifecycle()));
+let readFailures = 0, refreshQueued = false, powerGeneration = 0;
+let readyReadRepairSpent = false;
+let powerSuspendSerial: number | undefined, powerNotificationSequence: number | undefined;
+let pendingRead: AbortController | undefined;
+let applyPreflightEpoch: number | undefined;
 let stopVisibility: (() => void) | undefined;
 let stopPower: (() => void) | undefined;
+const stopSource: (() => void)[] = [];
 const retryDelays = [1500, 5000, 15000];
-const readEvents = ['focus', 'ipc:window.focus', 'ipc:power.sourceChanged', 'ipc:power.acChanged'];
+const readEvents = ['focus', 'ipc:window.focus'];
 const showEvents = ['ipc:window.shown', 'ipc:window.restored', 'ipc:window.maximized', 'ipc:window.summoned'];
 const hideEvents = ['ipc:window.hidden', 'ipc:window.minimized'];
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -28,7 +37,7 @@ const options = computed(() => {
 const software = computed(() => state.value?.kind === 'software-bypass-threshold');
 const canRecover = computed(() => state.value?.verification === 'unconfirmed' && !software.value && Boolean(state.value.choices.length));
 const canSelect = computed(() => Boolean(state.value?.supported || canRecover.value || mayRunSoftware.value));
-const canApply = computed(() => !busy.value && !loading.value && typeof selected.value === 'number' && selected.value >= 50 &&
+const canApply = computed(() => !powerPaused.value && !busy.value && !loading.value && typeof selected.value === 'number' && selected.value >= 50 &&
   Boolean((mayRunSoftware.value && selected.value === 100) ||
     ((state.value?.supported || canRecover.value) && state.value?.choices.includes(selected.value))));
 function accept(next: BatteryChargeState) {
@@ -44,22 +53,31 @@ function scheduleRead() {
   if (refreshQueued) { refreshQueued = false; void refresh(); return; }
   // Temporary failures get three bounded read-only attempts. Exhaustion stays
   // idle until a real foreground/power/route edge renews the budget.
-  const delay = readFailures > 0 ? retryDelays[readFailures - 1] :
+  const retry = readFailures > 0;
+  const delay = retry ? retryDelays[readFailures - 1] :
     (state.value?.supported || mayRunSoftware.value) ? 15000 : undefined;
-  if (delay !== undefined) timer = setTimeout(() => { timer = undefined; void refresh(); }, delay);
+  if (delay !== undefined) timer = setTimeout(() => { timer = undefined; void refresh(retry ? 'settings-retry' : 'settings-poll'); }, delay);
+}
+// A retired Apply may still be acknowledging firmware state in BatteryHost.
+// Keep Apply exclusive until settlement, but let the new scope observe state.
+function applyBlocksRead() {
+  return busy.value && (applyPreflightEpoch === undefined || applyPreflightEpoch === generation);
 }
 function requestRead() {
   if (!active) return;
   readFailures = 0;
-  if (loading.value || busy.value) { refreshQueued = true; return; }
+  readyReadRepairSpent = false;
+  if (loading.value || applyBlocksRead()) { refreshQueued = true; return; }
   void refresh();
 }
-async function refresh() {
-  if (!active || loading.value || busy.value) return;
+async function refresh(source: Extract<BatteryChargeReadSource, `settings-${string}`> = 'settings-edge') {
+  if (!active || loading.value || applyBlocksRead()) return;
   const epoch = generation;
+  const owner = new AbortController();
+  pendingRead = owner;
   refreshQueued = false; loading.value = true; stopTimer();
   try {
-    const next = await batteryCharge.get();
+    const next = await batteryCharge.get(owner.signal, source);
     if (active && generation === epoch) {
       accept(next); error.value = preferenceWarning.value;
       // Known unsupported hardware stays idle. An unknown transport/host or a
@@ -73,9 +91,12 @@ async function refresh() {
       if (state.value) state.value = { ...state.value, supported: false, currentLimit: null };
     }
   } finally {
-    loading.value = false;
-    if (active && generation !== epoch) requestRead();
-    else scheduleRead();
+    if (pendingRead === owner) {
+      pendingRead = undefined;
+      loading.value = false;
+      if (active && generation !== epoch) requestRead();
+      else scheduleRead();
+    }
   }
 }
 async function apply() {
@@ -90,7 +111,9 @@ async function apply() {
     // The explicit Apply also acknowledges an uncertain firmware result with
     // a fresh read. Background reads never clear recovery or replay a write.
     if (!release && canRecover.value) {
+      applyPreflightEpoch = epoch;
       const fresh = await batteryCharge.refresh();
+      applyPreflightEpoch = undefined;
       if (!active || generation !== epoch) return;
       accept(fresh);
       if (!fresh.ok || !fresh.supported || !fresh.choices.includes(target)) { error.value = '当前设置未确认'; return; }
@@ -113,8 +136,9 @@ async function apply() {
       if (state.value) state.value = { ...state.value, ok: false, supported: false, currentLimit: null, verification: 'unconfirmed' };
     }
   } finally {
+    applyPreflightEpoch = undefined;
     busy.value = false;
-    if (active && generation !== epoch) void refresh();
+    if (active && generation !== epoch) requestRead();
     else scheduleRead();
   }
 }
@@ -122,26 +146,55 @@ function activate() {
   const visibility = getUiVisibilityState();
   // BatteryHost owns availability. A separate fan/input recovery gate must not
   // leave a visible, independently readable charging card permanently stale.
-  if (!inPage || !visibility.documentVisible || !visibility.nativeWindowVisible || powerPaused || active) return;
+  if (!inPage || !visibility.documentVisible || !visibility.nativeWindowVisible || powerPaused.value || active) return;
   active = true; generation++; requestRead();
 }
 function suspend() { active = false; generation++; refreshQueued = false; stopTimer(); }
+function retireRead() {
+  if (!pendingRead) return;
+  const retired = pendingRead;
+  pendingRead = undefined;
+  loading.value = false;
+  retired.abort();
+}
 function appeared() { if (!active) activate(); else if (!loading.value && !busy.value) requestRead(); }
 onMounted(() => {
   let observedPower='';
+  let observedAdmissionRevision: number | undefined;
   stopPower = onSharedPowerLifecycle(snapshot => {
-    const next=JSON.stringify([snapshot.generation,snapshot.phase,snapshot.known!==false]);
-    if(next===observedPower)return;
+    const next=JSON.stringify([snapshot.generation,snapshot.suspendSerial,snapshot.phase,snapshot.known!==false,
+      snapshot.notificationPending===true,snapshot.scopeReadbackPending===true]);
+    // Ready can overtake a pause during another subscriber's callback.
+    const admissionRevision=snapshot.admissionRevision??0;
+    const admissionChanged=observedAdmissionRevision!==undefined&&admissionRevision!==observedAdmissionRevision;
+    observedAdmissionRevision=admissionRevision;
+    // A notification can change the native request scope even when Ready stays visible.
+    const sequence = snapshot.observedNotificationSequence;
+    const notificationAdvanced = sequence !== undefined && powerNotificationSequence !== undefined && sequence > powerNotificationSequence;
+    const retireNotificationWork = powerGeneration !== 0 && sequence !== powerNotificationSequence &&
+      (pendingRead !== undefined || busy.value);
+    powerNotificationSequence = sequence;
+    if(next===observedPower&&!admissionChanged&&!retireNotificationWork){
+      if(notificationAdvanced&&active&&!powerPaused.value&&!busy.value&&!loading.value&&
+          readFailures>retryDelays.length&&!readyReadRepairSpent){
+        readyReadRepairSpent=true;
+        void refresh('settings-retry');
+      }
+      return;
+    }
     observedPower=next;
     // A missed pause must still retire reads belonging to the old power cycle.
-    if(powerGeneration!==0&&snapshot.generation!==powerGeneration)suspend();
+    const scopeChanged=powerGeneration!==0&&(snapshot.generation!==powerGeneration||snapshot.suspendSerial!==powerSuspendSerial);
     powerGeneration=snapshot.generation;
-    powerPaused=snapshot.phase!=='ready'||snapshot.known===false;
-    if(powerPaused)suspend();else appeared();
-  });
+    powerSuspendSerial=snapshot.suspendSerial;
+    powerPaused.value=batteryPowerPaused(snapshot);
+    if(powerPaused.value||scopeChanged||admissionChanged||retireNotificationWork){suspend();retireRead();}
+    if(!powerPaused.value)appeared();
+  }, { observeSuspendSerial: true, observeNotificationSequence: true });
   stopVisibility = onUiVisibilityChange(({ documentVisible, nativeWindowVisible }) => {
     if (documentVisible && nativeWindowVisible) activate(); else suspend();
   });
+  stopSource.push(onPowerSourceNotification('observed', requestRead));
   for (const event of readEvents) window.addEventListener(event, requestRead);
   for (const event of showEvents) window.addEventListener(event, appeared);
   for (const event of hideEvents) window.addEventListener(event, suspend);
@@ -149,7 +202,8 @@ onMounted(() => {
 onActivated(() => { inPage = true; activate(); });
 onDeactivated(() => { inPage = false; suspend(); });
 onBeforeUnmount(() => {
-  inPage = false; suspend(); stopVisibility?.(); stopVisibility = undefined; stopPower?.(); stopPower = undefined;
+  inPage = false; suspend(); retireRead(); stopVisibility?.(); stopVisibility = undefined; stopPower?.(); stopPower = undefined;
+  for (const stop of stopSource.splice(0)) stop();
   for (const event of readEvents) window.removeEventListener(event, requestRead);
   for (const event of showEvents) window.removeEventListener(event, appeared);
   for (const event of hideEvents) window.removeEventListener(event, suspend);

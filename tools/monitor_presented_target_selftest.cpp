@@ -1,3 +1,4 @@
+#include "monitor_gpu_memory_evidence.h"
 // Compile the actual parser and ordinary worker's hardware-admission branch.
 struct TargetGame {std::uint64_t pid=2077,processCreated=99;std::wstring name=L"cyberpunk2077";};
 static std::string W2U(const std::wstring& s){return {s.begin(),s.end()};}
@@ -21,7 +22,7 @@ static std::vector<BYTE> targetBuffer(const char* caption,unsigned sensorSize=26
 int main(int argc,char**argv){
  if(argc!=2)return 2;constexpr std::uint64_t now=1700000000000ULL;TargetGame game;json cases=json::array();
  auto check=[&](const std::string& name,bool ok){cases.push_back({{"name",name},{"ok",ok}});if(!ok)std::cerr<<name<<'\n';};
- auto parse=[&](std::vector<BYTE>&b,ymcc::monitorparse::Reuse<NativeMonitorHw>* reuse=nullptr){NativeMonitorHw hw;bool unstable=false;const bool ok=monitorParseHWiNFOView(b.data(),b.size(),hw,unstable,false,reuse);if(!ok||unstable)throw std::runtime_error("valid target fixture rejected");return hw;};
+ auto parse=[&](std::vector<BYTE>&b,ymcc::monitorparse::Reuse<NativeMonitorHw>* reuse=nullptr,std::wstring_view target={}){NativeMonitorHw hw;bool unstable=false;const bool ok=monitorParseHWiNFOView(b.data(),b.size(),hw,unstable,false,reuse,target);if(!ok||unstable)throw std::runtime_error("valid target fixture rejected");return hw;};
  auto correct=targetBuffer("PresentMon [Cyberpunk2077.exe]");auto hw=parse(correct);
  check("actual parser retains existing PresentMon process metadata",std::string(hw.fpsTargetCaption.data())=="PresentMon [Cyberpunk2077.exe]");
  ymcc::monitorframe::Output first;first.bind(game.pid,game.processCreated,now-10000);targetOrdinary(first,hw,game,now);
@@ -45,5 +46,104 @@ int main(int argc,char**argv){
  auto raced=targetBuffer("PresentMon [Cyberpunk2077.exe]");targetRaceView=&raced;targetRaceOffset=captionOffset;NativeMonitorHw racedHw;bool unstable=false;
  const bool accepted=monitorParseHWiNFOView(raced.data(),raced.size(),racedHw,unstable);targetRaceView=nullptr;
  check("target change during one read is unstable rather than misbound",!accepted&&unstable);
+ auto titleRows=targetBuffer("PresentMon [Cyberpunk2077.exe]");
+ constexpr unsigned rowStart=48+12*268;
+ const auto add=[&](const char* label,const char* unit,double value,unsigned slot){const auto i=titleRows.size();titleRows.resize(i+316);targetPut(titleRows,40u,static_cast<unsigned>((titleRows.size()-rowStart)/316));targetPut(titleRows,i+4,slot);memcpy(titleRows.data()+i+12,label,strlen(label));memcpy(titleRows.data()+i+268,unit,strlen(unit));targetPut(titleRows,i+284,value);};
+ constexpr char otherCaption[]="PresentMon [steamwebhelper.exe]";
+ memcpy(titleRows.data()+48+2*268+136,otherCaption,sizeof(otherCaption));
+ add("Framerate Presented (avg)","FPS ",0,2);
+ add("Framerate Presented (avg)","FPS",0,10);
+ add("Framerate Presented (1% low)","FPS",19,2);
+ add("Frame Time Presented (avg)","ms",50,2);
+ add("Framerate Displayed (avg)","FPS ",61,10);
+ add("Framerate Displayed (1% low)","FPS",46,10);
+ add("Framerate Displayed (avg)","FPS",250,2);
+ auto multi=parse(titleRows,&reuse,game.name);
+ check("later zero rows and foreign time/low cannot replace the active group",multi.fps==120&&multi.fps1==80&&multi.frametimeMs==8.3&&multi.fpsSensorIndex==10);
+ check("Displayed remains independent and bound to the same known game",multi.displayedFps==61&&multi.displayedFps1==46&&multi.displayedSensorIndex==10);
+ check("unchanged HWiNFO bytes are reselected when the game changes",parse(titleRows,&reuse,L"steamwebhelper").displayedFps==250&&parse(titleRows,&reuse,game.name).displayedFps==61);
+ ymcc::monitorframe::Output multiOut;multiOut.bind(game.pid,game.processCreated,now-10000);targetOrdinary(multiOut,multi,game,now);
+ auto actual=multiOut.packet(now);check("worker publishes game Presented rather than Displayed",actual["fps"]==120&&actual["fpsSource"]=="hwinfo-presented");
+ const auto top=json::parse(nativeMonitorTopPayloadText(multi,true,false,-1,-1,0,now,true,json::array(),0,{},0,0,{},{},{},{},true,0,nullptr,game.pid,game.processCreated,W2U(game.name)));
+ check("background packet still reports independently selected Displayed",top["displayedFramerate"]["fps"]==61&&top["displayedFramerate"]["fps1"]==46&&top["displayedFramerate"]["source"]=="hwinfo-displayed");
+ auto noPresented=multi;noPresented.fps=0;
+ ymcc::monitorframe::Output displayRescue;displayRescue.bind(game.pid,game.processCreated,now-10000);targetOrdinary(displayRescue,noPresented,game,now);
+ const auto rescue=displayRescue.packet(now);check("missing Presented uses same-game Displayed with its own LOW and no foreign curve",rescue["fps"]==61&&rescue["fpsSource"]=="hwinfo-displayed"&&rescue["fps1"]==46&&!rescue.contains("frametime"));
+ add("CPU Package Power","mW ",52000,0);add("GPU Power","mW",60000,1);add("Core 0 Clock","GHz",4.5,0);add("GPU Clock","GHz",1.8,1);
+ auto converted=parse(titleRows);converted.useGpu(converted.gpuReadings.best());
+ check("CPU and GPU normalized W and MHz survive native parsing",converted.cpuPowerValid&&converted.packagePower==52&&converted.cpuClockValid&&converted.freqMhz==4500&&converted.gpuPowerW==60&&converted.gpuClockMhz==1800);
+ check("known ASCII foreign caption cannot match a non-ASCII executable",!ymcc::monitorpresented::targetMatches(otherCaption,L"\u6e38\u620f.exe"));
+ check("valid UTF-8 caption matches the known non-ASCII executable",ymcc::monitorpresented::match("PresentMon [\xe6\xb8\xb8\xe6\x88\x8f.exe]",L"\u6e38\u620f")==ymcc::monitorpresented::TargetMatch::Exact);
+ char encoded[512];
+ check("Big5 hardware display text transcodes to Traditional Chinese UTF-8",ymcc::monitorhwtext::display("GPU \xb7\xc5\xab\xd7",encoded,950)=="GPU \xe6\xba\xab\xe5\xba\xa6");
+ check("the same legacy bytes are not guessed on an unrelated locale",ymcc::monitorhwtext::display("GPU \xb7\xc5\xab\xd7",encoded,1252).empty());
+ check("decode Big5 before splitting a path, including a backslash trail byte",ymcc::monitorpresented::match("PresentMon [C:\\Games\\\xa5\x5c.exe]",L"\u529f",950)==ymcc::monitorpresented::TargetMatch::Exact);
+ check("damaged/truncated or replacement-character hardware names are rejected",ymcc::monitorhwtext::display("GPU \xb7",encoded,950).empty()&&ymcc::monitorhwtext::display("GPU \xef\xbf\xbd",encoded,950).empty());
+ add("CPU \xe5\xb0\x81\xe8\xa3\x9d\xe6\xba\xab\xe5\xba\xa6","\xa2\x4a",71,0);targetPut(titleRows,titleRows.size()-316,1u);
+ add("GPU \xe6\xba\xab\xe5\xba\xa6","\xa2\x4a",65,1);targetPut(titleRows,titleRows.size()-316,1u);
+ auto localized=parse(titleRows);localized.useGpu(localized.gpuReadings.best());
+ check("typed Traditional Chinese original labels publish CPU package and GPU edge temperature",localized.cpuTempValid&&localized.tempC==71&&localized.gpuTempC==65);
+ add("\xe6\xba\xab\xe5\xba\xa6","\xa2\x4a",90,0);targetPut(titleRows,titleRows.size()-316,1u);
+ NativeMonitorHw detailed;bool detailUnstable=false;
+ const bool detailOk=monitorParseHWiNFOView(titleRows.data(),titleRows.size(),detailed,detailUnstable,true);
+ const auto evidence=detailed.cpuTemperatureCandidates.record(true,detailOk,detailed.cpuTempValid);
+ check("detail distinguishes missing typed rows from unrecognized localized rows without raw labels",detailOk&&!detailUnstable&&evidence["typedTemperatureRows"]==3&&evidence["nonAsciiTypedTemperatureRows"]==3&&evidence["localizedTemperatureAliases"]==2&&evidence["eligible"]==1&&detailed.tempC==71);
+ check("temperature-routing evidence remains absent when detailed logging is off",localized.cpuTemperatureCandidates.record(true,true,true)["reason"]=="not-collected");
+ const char* big5Cpu="CPU \xab\xca\xb8\xcb\xb7\xc5\xab\xd7";
+ const char* big5Gpu="GPU \xb7\xc5\xab\xd7";
+ const char* gbkCpu="CPU \xb7\xe2\xd7\xb0\xce\xc2\xb6\xc8";
+ const char* gbkGpu="GPU \xce\xc2\xb6\xc8";
+ check("exact Big5/GBK temperature aliases work even when the system ANSI page differs",
+  ymcc::monitorhwtext::temperatureLabel(big5Cpu,1252)=="CPU Package"&&ymcc::monitorhwtext::temperatureLabel(big5Gpu,65001)=="GPU Temperature"&&
+  ymcc::monitorhwtext::temperatureLabel(gbkCpu,950)=="CPU Package"&&ymcc::monitorhwtext::temperatureLabel(gbkGpu,1252)=="GPU Temperature");
+ const char* longAlias="GPU \xb7\xc5\xab\xd7 (hotspot)";
+ check("cross-code-page aliases never pass partial matches",ymcc::monitorhwtext::temperatureLabel(longAlias,1252)==longAlias);
+ add(big5Cpu,"C",76,0);targetPut(titleRows,titleRows.size()-316,1u);
+ add(gbkGpu,"C",72,1);targetPut(titleRows,titleRows.size()-316,1u);
+ auto mixedCodepages=parse(titleRows);mixedCodepages.useGpu(mixedCodepages.gpuReadings.best());
+ check("mixed legacy encodings use the same native temperature routing",mixedCodepages.cpuTempValid&&mixedCodepages.tempC==76&&mixedCodepages.gpuTempC==72);
+ add(gbkCpu,"C",87,0);targetPut(titleRows,titleRows.size()-316,5u);
+ add(big5Gpu,"C",90,1);targetPut(titleRows,titleRows.size()-316,5u);
+ auto wrongAliasKind=parse(titleRows);wrongAliasKind.useGpu(wrongAliasKind.gpuReadings.best());
+ check("exact legacy labels do not bypass typed temperature admission",wrongAliasKind.tempC==76&&wrongAliasKind.gpuTempC==72);
+ auto publishTop=[&]{return json::parse(nativeMonitorTopPayloadText(localized,true,false,-1,-1,0,now,true));};
+ localized.gpuName={};constexpr char utf8Gpu[]="GPU \xe6\xba\xab\xe5\xba\xa6";memcpy(localized.gpuName.data(),utf8Gpu,sizeof(utf8Gpu));
+ check("original UTF-8 hardware name survives the top JSON publication",publishTop()["gpuName"]==utf8Gpu);
+ localized.gpuName={};localized.gpuName[0]=static_cast<char>(0xff);
+ const auto badNameTop=publishTop();
+ check("malformed hardware name clears its field without losing temperatures",badNameTop["gpuName"].is_null()&&badNameTop["tempC"]==71&&badNameTop["gpuTempC"]==65);
+ constexpr unsigned v2Cap=48+10*392+264;
+ auto unicodeCaption=targetBuffer("PresentMon [??.exe]",392);
+ constexpr char realCaption[]="PresentMon [\xe6\xb8\xb8\xe6\x88\x8f.exe]";
+ memcpy(unicodeCaption.data()+v2Cap,realCaption,sizeof(realCaption));
+ auto unicodeHw=parse(unicodeCaption,&reuse,L"\u6e38\u620f");
+ check("SM2 v2 reads the official UTF-8 caption, not the lossy ANSI field",std::string_view(unicodeHw.fpsTargetCaption.data())==realCaption&&ymcc::monitorpresented::match(unicodeHw.fpsTargetCaption.data(),L"\u6e38\u620f")==ymcc::monitorpresented::TargetMatch::Exact);
+ memset(unicodeCaption.data()+v2Cap,0,128);memcpy(unicodeCaption.data()+v2Cap,"PresentMon [foreign.exe]",sizeof("PresentMon [foreign.exe]"));
+ const auto foreignUtf8=parse(unicodeCaption,&reuse,L"\u6e38\u620f");
+ check("same-poll change of UTF-8 caption invalidates reuse and is conclusive",ymcc::monitorpresented::match(foreignUtf8.fpsTargetCaption.data(),L"\u6e38\u620f")==ymcc::monitorpresented::TargetMatch::Foreign);
+ targetRaceView=&unicodeCaption;targetRaceOffset=v2Cap;NativeMonitorHw v2Raced;bool v2Unstable=false;
+ const bool v2Accepted=monitorParseHWiNFOView(unicodeCaption.data(),unicodeCaption.size(),v2Raced,v2Unstable);
+ targetRaceView=nullptr;check("changed selected UTF-8 caption rejects a torn sample",!v2Accepted&&v2Unstable);
+ auto lossy=targetBuffer("PresentMon [??.exe]",392);memcpy(lossy.data()+v2Cap,"PresentMon [\xff.exe]",sizeof("PresentMon [\xff.exe]"));
+ check("malformed UTF-8 uses the ANSI caption without a false foreign verdict",ymcc::monitorpresented::match(parse(lossy).fpsTargetCaption.data(),L"\u6e38\u620f")==ymcc::monitorpresented::TargetMatch::Unknown);
+ targetPut(unicodeCaption,4u,1u);check("old layout version ignores the extension even when stride is long",std::string_view(parse(unicodeCaption).fpsTargetCaption.data())=="PresentMon [??.exe]");
+ const auto temperatureV2=[&](unsigned version,const char* legacy,const char* utf8,unsigned kind){
+  auto rows=targetBuffer("PresentMon [Cyberpunk2077.exe]",392);rows.resize(48+12*392+2*460);std::fill(rows.begin()+48+12*392,rows.end(),0);
+  targetPut(rows,4u,version);targetPut(rows,36u,460u);targetPut(rows,40u,2u);
+  for(unsigned i=0;i<2;++i){const auto at=48+12*392+i*460;targetPut(rows,at,kind);targetPut(rows,at+4,i);const char* label=i?"GPU Temperature":"CPU Package";memcpy(rows.data()+at+12,label,strlen(label));memcpy(rows.data()+at+268,legacy,strlen(legacy));memcpy(rows.data()+at+444,utf8,strlen(utf8));targetPut(rows,at+284,122.);}
+  auto packet=parse(rows);packet.useGpu(packet.gpuReadings.best());return packet;
+ };
+ const auto officialF=temperatureV2(2,"?","\xe2\x84\x89",1);
+ check("UTF-8 Fahrenheit corrects a lossy legacy unit in CPU and GPU",officialF.cpuTempValid&&officialF.tempC==50&&officialF.gpuTempC==50);
+ const auto invalidUnit=temperatureV2(2,"F","\xa2\x4a",1);
+ check("legacy bytes in the UTF-8 unit slot do not override recognized fallback",invalidUnit.cpuTempValid&&invalidUnit.tempC==50&&invalidUnit.gpuTempC==50);
+ const auto legacyVersion=temperatureV2(1,"C","\xe2\x84\x89",1);
+ check("legacy SM2 reader keeps the old temperature unit",legacyVersion.cpuTempValid&&legacyVersion.tempC==122&&legacyVersion.gpuTempC==122);
+ const auto wrongType=temperatureV2(2,"?","\xe2\x84\x89",2);
+ check("a UTF-8 degree unit cannot turn a different reading type into a temperature",!wrongType.cpuTempValid&&wrongType.gpuTempC<0);
+ ymcc::monitorgpu::Device malformedGpu;malformedGpu.key.name[0]=static_cast<char>(0xff);malformedGpu.memory.used=43;
+ ymcc::monitorgpu::Readings blankReadings;bool safeDetail=false;
+ try{const auto detail=json::parse(ymcc::monitordetail::gpuMemoryEvidence(&malformedGpu,true,blankReadings).dump());safeDetail=detail["sensorName"].is_null()&&detail["rawUsedMb"]==43;}catch(...){}
+ check("high-frequency evidence preserves numeric GPU data and never emits malformed name bytes",safeDetail);
  bool ok=true;for(const auto& c:cases)ok=ok&&c["ok"].get<bool>();std::ofstream(argv[1])<<json({{"ok",ok},{"checks",cases.size()},{"cases",cases},{"actualParser",true},{"actualWorkerHardwareBranch",true},{"extraProcessQueries",0},{"physicalSteamXboxDualDisplayValidation",false}}).dump(2);return ok?0:1;
 }

@@ -49,6 +49,7 @@ int wmain(int argc,wchar_t** argv){try{
     check("silent live pipe is observed empty; final drainage does not leak its closure into the loop",
         b.out.empty()&&phases.pipe.emptyPeekObserved&&!phases.pipe.nonemptyPeekObserved&&
         !phases.pipe.emptyReadObserved&&!phases.pipe.bytesReadObserved&&!phases.pipe.firstPeekError&&!phases.pipe.firstReadError);
+    check("silent deadline observes original root wait timeout returns",phases.waitTimeoutCount>0);
     unsigned cancelCalls=0;const auto c=productionRunCapture(held,5000,[&]{return ++cancelCalls>=3;});record("cancel-after-resume",c);
     check("original post-resume cancellation keeps wrapper code and finalization",c.ran&&c.exitCode==ERROR_CANCELLED&&c.completion==std::string("canceled")&&c.captureFinalization.entered&&c.captureFinalization.rootWaitResult==WAIT_OBJECT_0);
     check("canceled original root witness returns",captureWitnessReturned());
@@ -62,7 +63,8 @@ int wmain(int argc,wchar_t** argv){try{
     check("real restricted process wait records WAIT_FAILED and original immediate error5",e.ran&&e.exitCode==7&&e.completion==std::string("child-exit")&&e.captureFinalization.rootWaitResult==WAIT_FAILED&&e.captureFinalization.rootWaitError==ERROR_ACCESS_DENIED);
     check("failed final wait does not prevent separate exact owned root settlement observation",captureWitnessReturned());
     const auto before=productionRunCapture(held,5000,[]{return true;},nullptr,nullptr,nullptr,&phases);record("canceled-before-start",before);
-    check("pre-start cancellation clears previous timing and deadline job observations",!phases.observed&&!phases.deadlineJob.observed);
+    check("pre-start cancellation clears previous timing and deadline job observations",
+        !phases.observed&&!phases.deadlineJob.observed&&phases.waitTimeoutCount==0);
     const auto absent=ymcc::sleepexport::captureFinalizationEvidence(before.captureFinalization);
     check("pre-start cancellation remains unentered with null finalization returns",!before.ran&&before.exitCode==ERROR_CANCELLED&&!before.captureFinalization.entered&&absent["jobTerminationAccepted"].is_null()&&absent["rootWaitResult"].is_null()&&absent.contains("jobTerminationElapsedMs")&&absent.at("jobTerminationElapsedMs").is_null()&&absent.contains("rootWaitElapsedMs")&&absent.at("rootWaitElapsedMs").is_null()&&!captureRootWitness);
     const auto reference=ymcc::sleepexport::captureFinalizationEvidence(d.captureFinalization);bool safe=reference.is_object();unsigned faults=0;

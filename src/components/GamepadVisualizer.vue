@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { ref, shallowRef, onMounted, onBeforeUnmount, onActivated, onDeactivated, onBeforeUpdate, onUpdated, computed, watch } from 'vue';
 import { on as onIpc } from '@/bridge/ipc';
-import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerWriteScope, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { isUiPowerReady, isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { createGamepadPresenter, EMPTY_GAMEPAD_PRESENTATION } from '@/bridge/gamepadPresentation';
 import { createPressFeedback } from '@/bridge/controllerPressFeedback';
 import { createControllerPreviewTrace } from '@/robust/controllerPreviewTrace';
 import ControllerDeviceDiagram from '@/components/ControllerDeviceDiagram.vue';
 import { CONTROLLER_DIAGRAMS, controllerDiagramPersona } from '@/bridge/controllerDeviceDiagram';
 import { controllerOemDisplayCatalog, controllerOemPhysicalKeys, controllerOemPhysicalPressedKeys } from '@/bridge/controllerOemPresentation';
-import { oneXOemObservationKeys } from '@/bridge/controllerFeatureStatus';
+import { oemObservationCurrent, oneXOemObservationKeys } from '@/bridge/controllerFeatureStatus';
 
 import Toggle from '@/components/Toggle.vue';
 import type { GamepadSettings } from '@/bridge/yeman';
@@ -91,16 +92,19 @@ let stopOemObserved: (() => void) | null = null;
 let stopVisibility: (() => void) | null = null;
 let testBTimer: number | null = null;
 let testBHeld = false;
+let testPowerReady = false;
+let pendingFrame: { scope: SharedPowerWriteScope; payload: unknown } | null = null;
 // The native stream remains authoritative. Only display work pauses when hidden.
 const baseImageRevision = ref(0);
 let baseImageRetryTimer: number | null = null;
-let stopResumeReady: (() => void) | null = null;
-let stopResumed: (() => void) | null = null;
+let stopPower: (() => void) | null = null;
+let artworkPowerPaused = false;
 let imageRefreshPending = false;
 let imageFailures = 0;
 const IMAGE_RETRY_LIMIT = 3;
 
 const baseImageUrl = computed(() => `/gamepad-base.png?wake=${baseImageRevision.value}`);
+const artworkVisible = () => !artworkPowerPaused && presentationVisible();
 
 function cancelImageRetry(): void {
   if (baseImageRetryTimer !== null) window.clearTimeout(baseImageRetryTimer);
@@ -110,26 +114,26 @@ function cancelImageRetry(): void {
 function refreshBaseImage(): void {
   cancelImageRetry();
   imageFailures = 0;
-  if (!presentationVisible()) { imageRefreshPending = true; return; }
+  if (!artworkVisible()) { imageRefreshPending = true; return; }
   imageRefreshPending = false;
   baseImageRevision.value += 1;
   // Preserve the existing bounded second load after the compositor resumes.
   baseImageRetryTimer = window.setTimeout(() => {
     baseImageRetryTimer = null;
-    if (!presentationVisible()) { imageRefreshPending = true; return; }
+    if (!artworkVisible()) { imageRefreshPending = true; return; }
     baseImageRevision.value += 1;
   }, 250);
 }
 
 function onBaseImageError(): void {
   cancelImageRetry();
-  if (!presentationVisible()) { imageRefreshPending = true; return; }
+  if (!artworkVisible()) { imageRefreshPending = true; return; }
   // A missing/failed image must not create a permanent 120ms render/network loop.
   if (imageFailures >= IMAGE_RETRY_LIMIT) return;
   const delay = 120 * 2 ** imageFailures++;
   baseImageRetryTimer = window.setTimeout(() => {
     baseImageRetryTimer = null;
-    if (!presentationVisible()) { imageRefreshPending = true; return; }
+    if (!artworkVisible()) { imageRefreshPending = true; return; }
     baseImageRevision.value += 1;
   }, delay);
 }
@@ -146,7 +150,7 @@ function syncPresentationVisibility(): void {
 }
 
 function syncTestBHold(): void {
-  if (!testMode.value || !testBHeld) {
+  if (!testPowerReady || !testMode.value || !testBHeld) {
     if (testBTimer !== null) window.clearTimeout(testBTimer);
     testBTimer = null;
     return;
@@ -154,7 +158,7 @@ function syncTestBHold(): void {
   if (testBTimer !== null) return;
   testBTimer = window.setTimeout(() => {
     testBTimer = null;
-    if (testMode.value && testBHeld) setTestMode(false);
+    if (testPowerReady && testMode.value && testBHeld) setTestMode(false);
   }, 3000);
 }
 
@@ -167,6 +171,30 @@ function setTestMode(v: boolean): void {
 function onTestModeEvent(e: Event) {
   testMode.value = Boolean((e as CustomEvent<boolean>).detail);
   syncTestBHold();
+}
+
+function clearInputPresentation(): void {
+  testBHeld = false;
+  syncTestBHold();
+  pressFeedback.reset();
+  oemEdgeFeedback.reset();
+  presenter.accept(null);
+}
+
+function presentCurrentFrame(payload: unknown): void {
+  const raw = payload as { connected?: boolean; buttons?: boolean[]; oemPressedKeys?: string[] };
+  // Hidden previews still observe current frames for the existing B hold.
+  testBHeld = raw.connected === true && Boolean(raw.buttons?.[1]);
+  if (!raw.connected && testMode.value) setTestMode(false);
+  syncTestBHold();
+  if (props.minimumPressFeedback && presentationVisible()) {
+    if (raw.connected) pressFeedback.accept([
+      ...(raw.buttons || []).flatMap((down, i) => down ? ['button:' + i] : []),
+      ...(raw.oemPressedKeys || []).filter(key => props.oemKeys.keys.some(k => k.keyId === key && k.captureImplemented !== false)).map(key => 'oem:' + key),
+    ]);
+    else pressFeedback.reset();
+  }
+  presenter.accept(payload);
 }
 
 onBeforeUpdate(() => observePreview('willPatch'));
@@ -196,29 +224,79 @@ onMounted(() => {
   stopVisibility = onUiVisibilityChange(syncPresentationVisibility);
   stopState = onIpc('gamepad.state', (payload) => {
     observePreview('receipt', payload);
-    const raw = payload as { connected?: unknown; buttons?: unknown } | null;
-    // The safety/long-press path still observes EVERY snapshot while hidden.
-    // Axis-only changes must not restart a held-B deadline.
-    testBHeld = Boolean(Array.isArray(raw?.buttons) && raw.buttons[1]);
-    if (!raw?.connected && testMode.value) setTestMode(false);
-    syncTestBHold();
-    if(props.minimumPressFeedback&&presentationVisible()){const state=payload as {connected?:boolean;buttons?:boolean[];oemPressedKeys?:string[]};if(state.connected){pressFeedback.accept([...(state.buttons||[]).flatMap((down,i)=>down?['button:'+i]:[]),...(state.oemPressedKeys||[]).filter(key=>props.oemKeys.keys.some(k=>k.keyId===key&&k.captureImplemented!==false)).map(key=>'oem:'+key)])}else pressFeedback.reset()}
-    presenter.accept(payload);
+    const wire = (payload as { inputReceiptPowerScope?: unknown } | null)?.inputReceiptPowerScope;
+    if (!Array.isArray(wire) || wire.length !== 3 || wire.some((n, i) => !Number.isSafeInteger(n) || n < (i === 0 ? 1 : 0))) return;
+    const scope: SharedPowerWriteScope = [wire[0], wire[1], wire[2]];
+    const power = getSharedPowerLifecycle();
+    const live = isUiPowerReady(power) ? sharedPowerWriteScope(power) : null;
+    if (live?.every((n, i) => n === scope[i])) { presentCurrentFrame(payload); return; }
+    const floor = [power?.generation ?? 0, power?.suspendSerial ?? 0, power?.observedNotificationSequence ?? 0];
+    if (scope.some((n, i) => n < floor[i]) || scope.every((n, i) => n === floor[i]) ||
+        pendingFrame?.scope.some((n, i) => n > scope[i])) return;
+    const alreadyRequested = pendingFrame?.scope.every((n, i) => n === scope[i]);
+    pendingFrame = { scope, payload };
+    if (!alreadyRequested) requestSharedPowerLifecycleScopedReadback(scope);
   });
   stopOemObserved = onIpc('oem.keys.observed', payload => {
-    if (!props.minimumPressFeedback || !presentationVisible()) return;
+    if (!testPowerReady || !props.minimumPressFeedback || !presentationVisible()) return;
+    const power = getSharedPowerLifecycle();
+    if (!isUiPowerReady(power) || !oemObservationCurrent(payload, sharedPowerWriteScope(power))) return;
     const keys = oneXOemObservationKeys(payload, props.oemKeys);
     if (!keys.length) return;
     oemEdgeFeedback.accept(keys);
     oemEdgeFeedback.accept([]); // Visual receipt only; never synthesize held input.
   });
-  stopResumeReady = onIpc('power.resume-ready', refreshBaseImage);
-  stopResumed = onIpc('power.resumed', refreshBaseImage);
+  let readyGeneration: number | null = null;
+  let readySuspendSerial: number | undefined;
+  let readyNotificationSequence: number | undefined;
+  let readyAdmissionRevision = 0;
+  let observedSleep = false;
+  stopPower = onSharedPowerLifecycle(state => {
+    artworkPowerPaused = !isUiPowerReady(state);
+    const live = artworkPowerPaused ? null : sharedPowerWriteScope(state);
+    testPowerReady = live !== null;
+    const pending = pendingFrame;
+    const floor = [state.generation, state.suspendSerial ?? 0, state.observedNotificationSequence ?? 0];
+    if (pending?.scope.some((n, i) => n < floor[i])) pendingFrame = null;
+    if (!testPowerReady) {
+      clearInputPresentation();
+    }
+    if (artworkPowerPaused) {
+      if (baseImageRetryTimer !== null) imageRefreshPending = true;
+      cancelImageRetry();
+      if (state.known !== false && state.phase !== 'ready') observedSleep = true;
+      return;
+    }
+    // Only a current presentation wake needs to reload the artwork. A cold
+    // Ready, a duplicate publication, or input readiness alone does not.
+    const woke = observedSleep || (readyGeneration !== null &&
+      (readyGeneration !== state.generation || readySuspendSerial !== state.suspendSerial));
+    const admissionRevision = state.admissionRevision ?? 0;
+    const inputScopeChanged = readyGeneration !== null &&
+      (readyNotificationSequence !== state.observedNotificationSequence || readyAdmissionRevision !== admissionRevision);
+    readyGeneration = state.generation;
+    readySuspendSerial = state.suspendSerial;
+    readyNotificationSequence = state.observedNotificationSequence;
+    readyAdmissionRevision = admissionRevision;
+    observedSleep = false;
+    if (woke || inputScopeChanged) {
+      clearInputPresentation();
+    }
+    if (pendingFrame && live?.every((n, i) => n === pendingFrame?.scope[i])) {
+      const { payload } = pendingFrame;
+      pendingFrame = null;
+      // A prior subscriber can synchronously advance the owner during delivery.
+      const confirmed = getSharedPowerLifecycle();
+      if (isUiPowerReady(confirmed) && sharedPowerWriteScope(confirmed)?.every((n, i) => n === live[i])) presentCurrentFrame(payload);
+    }
+    if (woke || (imageRefreshPending && artworkVisible())) refreshBaseImage();
+  }, { observeSuspendSerial: true, observeNotificationSequence: true });
 });
 onActivated(() => { viewActive = true; syncPresentationVisibility(); });
 onDeactivated(() => { viewActive = false; syncPresentationVisibility(); });
 onBeforeUnmount(() => {
   stopPreviewTrace();
+  pendingFrame = null;
   pressFeedback.reset();
   oemEdgeFeedback.reset();
   stopOemObserved?.();
@@ -230,10 +308,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('ipc:gamepad.testmode', onTestModeEvent);
   stopState?.();
   stopState = null;
-  stopResumeReady?.();
-  stopResumeReady = null;
-  stopResumed?.();
-  stopResumed = null;
+  stopPower?.();
+  stopPower = null;
   if (testBTimer !== null) window.clearTimeout(testBTimer);
   testBTimer = null;
   setTestMode(false);

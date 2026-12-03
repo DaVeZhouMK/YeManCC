@@ -39,6 +39,14 @@ struct SnapshotView {
     bool topActive=false,fpsActive=false,hwDown=true;
     std::string_view top{},fps{};
 };
+struct SampleKey {
+    std::uint64_t session, generation, relayEpoch, seq;
+    std::int64_t collectedAt;
+    json evidence() const {
+        return {{"session",session},{"generation",generation},{"relayEpoch",relayEpoch},
+                {"seq",seq},{"collectedAt",collectedAt}};
+    }
+};
 inline json snapshotRecord(const SnapshotView& cache,long long observedAtMs,unsigned pid,json counters={}) {
     json data={{"schema",1},{"available",cache.available},{"session",cache.session},
         {"generation",cache.generation},{"relayEpoch",cache.relayEpoch},{"seq",cache.seq},
@@ -185,10 +193,11 @@ struct QueueDeps {
     std::function<void()> close;
 };
 class Queue {
-    struct Row {std::string line;std::uint64_t epoch;std::size_t charge;};
+    struct Row {std::string line;std::uint64_t epoch;std::size_t charge;std::optional<SampleKey> sample;};
     QueueDeps deps_;Limits limits_;
     std::mutex queueMx_,writerMx_;
     std::deque<Row> rows_;
+    std::optional<SampleKey> lastWrittenSample_; // writerMx_
     bool scheduled_=false;
     std::atomic<bool> enabled_,closeWanted_{false};
     std::atomic<std::uint64_t> epoch_{1},nextSample_{0};
@@ -224,7 +233,7 @@ public:
         }
         return epoch_.load();
     }
-    bool offer(std::string line,std::uint64_t permitEpoch){
+    bool offer(std::string line,std::uint64_t permitEpoch,std::optional<SampleKey> sample={}){
         if(line.empty()||line.size()+1>limits_.recordBytes){oversizeDrops_.fetch_add(1);return false;}
         const auto charge=line.capacity()+1;
         bool submit=false;
@@ -233,7 +242,7 @@ public:
             // Includes the currently writing row: moving a row out of the deque
             // never releases its memory budget before the sink finishes with it.
             if(pendingRows_.load()>=limits_.queueRows||charge>limits_.queueBytes-pendingBytes_.load()){fullDrops_.fetch_add(1);return false;}
-            rows_.push_back({std::move(line),permitEpoch,charge});
+            rows_.push_back({std::move(line),permitEpoch,charge,sample});
             pendingBytes_.fetch_add(charge);pendingRows_.fetch_add(1);accepted_.fetch_add(1);
             if(!scheduled_){scheduled_=true;submit=true;}}
         if(submit)startJob();return true;
@@ -244,13 +253,17 @@ public:
         for(std::size_t n=0;n<limits_.queueRows;++n){std::optional<Row> row;
             {std::lock_guard<std::mutex> lock(queueMx_);if(rows_.empty())break;row=std::move(rows_.front());rows_.pop_front();}
             if(!enabled()||row->epoch!=epoch_.load())gateDrops_.fetch_add(1);
-            else {bool ok=false;try{ok=deps_.write(row->line);}catch(...){}if(ok)written_.fetch_add(1);else ioDrops_.fetch_add(1);}
+            else {bool ok=false;try{ok=deps_.write(row->line);}catch(...){}
+                if(ok){lastWrittenSample_=row->sample;written_.fetch_add(1);}else ioDrops_.fetch_add(1);}
             const auto charge=row->charge;row.reset();release(charge);
         }
         if(closeWanted_.exchange(false)){try{deps_.close();}catch(...){}}
         if(ownsScheduledJob){{std::lock_guard<std::mutex> lock(queueMx_);scheduled_=false;}kick();}
     }
-    void flushForExport(){drain(false);withExportSourceBoundary([]{});}
+    bool flushForExport(std::optional<SampleKey>* lastWritten=nullptr){
+        drain(false);
+        return withExportSourceBoundary([&]{if(lastWritten)*lastWritten=lastWrittenSample_;});
+    }
     // Capture only opens the source and records its size under the writer lock.
     template<class Capture>
     bool withExportSourceBoundary(const Capture& capture){

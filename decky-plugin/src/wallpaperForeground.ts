@@ -1,13 +1,20 @@
-// One event-only foreground gate per Steam document, shared across route
+// One foreground gate per Steam document, shared across route
 // components. Route teardown must not forget a window blur or page freeze.
+const focusSettlementDelays=[250,500,1250] as const;
 export class WallpaperForeground {
   private focused:boolean;
   private frozen=false;
   private nativeCurrent=false;
+  private screensaver=false;
+  private navigationRoot:Element|null=null;
+  private navigationObserver:MutationObserver|null=null;
+  private recheckTimer:number|null=null;
+  private recheck:{receipt:(veto:string|null,settled:boolean)=>void;attempt:number;saverReset?:true}|null=null;
   private stopped=false;
   private listeners=new Set<(force:boolean)=>void>();
+  private cleanups=new Set<()=>void>();
   private view:Window|null;
-  constructor(private doc:Document){
+  constructor(private doc:Document,private readonly onRetired?:()=>void){
     this.view=doc.defaultView;
     this.focused=this.documentFocused();
     doc.addEventListener('visibilitychange',this.visibility);
@@ -15,36 +22,177 @@ export class WallpaperForeground {
     doc.addEventListener('resume',this.resume);
     this.view?.addEventListener('blur',this.blur);
     this.view?.addEventListener('focus',this.focus);
-    this.view?.addEventListener('pagehide',this.suspend);
+    this.view?.addEventListener('pagehide',this.pagehide);
     this.view?.addEventListener('pageshow',this.resume);
   }
   private documentFocused(){try{return this.doc.hasFocus();}catch{return false;}}
-  localAllowed(){return !this.stopped&&!this.frozen&&this.focused&&!!this.view&&!this.view.closed&&this.doc.visibilityState!=='hidden'&&this.documentFocused();}
+  localVeto(){
+    if(this.stopped)return 'retired';
+    if(this.frozen)return 'document-suspended';
+    if(this.screensaver)return 'screensaver';
+    if(!this.view||this.view.closed)return 'window-unavailable';
+    if(this.doc.visibilityState==='hidden')return 'document-hidden';
+    if(!this.focused)return 'window-blurred';
+    if(!this.documentFocused())return 'document-unfocused';
+    return null;
+  }
+  localAllowed(){return this.localVeto()===null;}
+  get nativeAdmitted(){return this.nativeCurrent;}
   allowed(){return this.nativeCurrent&&this.localAllowed();}
+  bindNavigation(route:Element|null){
+    const root=route?.closest('#MainNavMenu-Rest');
+    if(this.stopped||!root||root.ownerDocument!==this.doc||root===this.navigationRoot)return;
+    this.navigationObserver?.disconnect();this.navigationObserver=null;this.navigationRoot=root;
+    // Steam mounts either native saver as a direct sibling of the gamepad UI.
+    // CEF can retain document focus while that full-screen view covers the route.
+    const sync=()=>{
+      if(this.stopped||this.navigationRoot!==root)return;
+      let covered=false;
+      for(let child=root.firstElementChild;child;child=child.nextElementSibling){
+        if((child.id==='ScreensaverPopup'||child.id==='ScreensaverBrowser')&&child.hasAttribute('data-react-nav-root')){covered=true;break;}
+      }
+      if(this.screensaver===covered)return;
+      this.screensaver=covered;this.nativeCurrent=false;
+      if(covered)this.pauseForegroundRecheck();
+      else{
+        // CEF may settle focus after uncovering, even if the original native
+        // hint exhausted its checks before the saver took over.
+        const work=this.recheck;
+        if(work&&!work.saverReset&&work.attempt>focusSettlementDelays.length){work.saverReset=true;work.attempt=0;}
+        if(this.advanceForegroundRecheck())return;
+      }
+      this.publish();
+    };
+    const Observer=(this.view as (Window&typeof globalThis)|null)?.MutationObserver;
+    if(typeof Observer==='function'){
+      this.navigationObserver=new Observer(sync);
+      this.navigationObserver.observe(root,{childList:true});
+    }
+    sync();
+  }
   // The authenticated host alone supplies current native Big Picture admission.
   // Local focus can request proof, but cannot grant playback by itself.
-  confirmNative(current:boolean){if(this.stopped||this.nativeCurrent===current)return;this.nativeCurrent=current;this.publish();}
+  confirmNative(current:boolean){const admitted=current&&!this.screensaver;if(admitted)this.cancelForegroundRecheck();if(this.stopped||this.nativeCurrent===admitted)return;this.nativeCurrent=admitted;this.publish();}
   // CEF may restore the document without another Window focus edge. A real
   // DOM focus event can confirm recovery; synthetic/background navigation cannot.
-  revalidateFocus(event:Event){if(event.isTrusted&&!this.focused&&this.documentFocused()&&this.doc.visibilityState!=='hidden'&&!this.frozen){this.focused=true;this.publish();}}
+  revalidateFocus(event:Event){
+    if(!event.isTrusted||this.stopped||this.screensaver||this.frozen||this.doc.visibilityState==='hidden'||!this.documentFocused())return;
+    // Consume the pending hint through the same fresh-proof path as Window focus.
+    if(this.recheck){this.pauseForegroundRecheck();this.advanceForegroundRecheck();return;}
+    if(!this.focused){this.focused=true;this.publish();}
+  }
+  private pauseForegroundRecheck(){if(this.recheckTimer===null)return;this.view?.clearTimeout(this.recheckTimer);this.recheckTimer=null;}
+  cancelForegroundRecheck(){this.recheck=null;this.pauseForegroundRecheck();}
+  recheckFromNativeHint(receipt:(veto:string|null,settled:boolean)=>void){
+    if(this.stopped)return;
+    // CEF can settle focus or visibility without dispatching a DOM edge.
+    // A new native hint may finish the pending check, but not extend it.
+    if(this.recheck){
+      const exhausted=this.recheck.attempt>focusSettlementDelays.length;
+      if(this.advanceForegroundRecheck(receipt)||!exhausted)return;
+    }
+    this.recheck={receipt,attempt:0};this.advanceForegroundRecheck();
+  }
+  private advanceForegroundRecheck(renewedReceipt?: (veto:string|null,settled:boolean)=>void){
+    const work=this.recheck;if(!work||this.recheckTimer!==null&&!renewedReceipt)return false;
+    const veto=this.localVeto(),settled=work.attempt>0;
+    if(veto===null||veto==='window-blurred'&&this.documentFocused()){
+      this.cancelForegroundRecheck();this.focused=true;this.nativeCurrent=false;
+      (renewedReceipt??work.receipt)(null,settled);this.publish(true);return true;
+    }
+    if(renewedReceipt)return false;
+    if(work.attempt>focusSettlementDelays.length)return false;
+    if(veto==='document-hidden'||veto==='document-suspended'||veto==='screensaver'){
+      // Park one hint without a timer until the covering state is removed.
+      work.receipt(veto,settled);return false;
+    }
+    if(veto!=='window-blurred'&&veto!=='document-unfocused'){
+      this.cancelForegroundRecheck();work.receipt(veto,settled);return false;
+    }
+    work.receipt('document-unfocused',settled);
+    if(this.recheck!==work)return false;
+    const delay=focusSettlementDelays[work.attempt];
+    // CEF can still deliver trusted focus after the timer budget. Keep one
+    // pending hint for that event, without a timer or stale native admission.
+    if(delay===undefined){++work.attempt;this.nativeCurrent=false;return false;}
+    if(!this.view){this.cancelForegroundRecheck();return false;}
+    // No steady-state poll: only this visible hint gets a short settlement budget.
+    const timer=this.view.setTimeout(()=>{
+      if(this.recheck!==work||this.recheckTimer!==timer)return;
+      this.recheckTimer=null;++work.attempt;this.advanceForegroundRecheck();
+    },delay);
+    this.recheckTimer=timer;return false;
+  }
   private publish(force=false){if(!this.stopped)for(const listener of this.listeners)listener(force);}
-  private visibility=()=>{if(this.doc.visibilityState==='hidden')this.nativeCurrent=false;this.publish();};
-  private blur=()=>{this.focused=false;this.nativeCurrent=false;this.publish();};
-  private focus=()=>{this.focused=true;this.publish();};
-  private suspend=()=>{if(this.frozen)return;this.frozen=true;this.nativeCurrent=false;this.publish();};
+  private visibility=(event:Event)=>{
+    if(this.doc.visibilityState==='hidden'){this.pauseForegroundRecheck();this.nativeCurrent=false;}
+    else if(this.advanceForegroundRecheck())return;
+    else if(event.isTrusted&&!this.focused&&this.documentFocused()){this.focused=true;this.publish(true);return;}
+    this.publish();
+  };
+  private blur=()=>{
+    // Hidden, frozen or screensaver-covered CEF can report stale focus with a late blur.
+    if(this.recheck&&!this.screensaver&&!this.frozen&&this.doc.visibilityState!=='hidden'&&
+      (this.focused||this.documentFocused()))this.cancelForegroundRecheck();
+    if(!this.focused&&!this.nativeCurrent)return;
+    this.focused=false;this.nativeCurrent=false;this.publish();
+  };
+  private focus=()=>{
+    this.pauseForegroundRecheck();if(this.advanceForegroundRecheck())return;
+    // A focus event on a parked document does not establish a new visible
+    // interval. Its trailing blur must not revoke a native return hint.
+    if(!this.frozen&&this.doc.visibilityState!=='hidden')this.focused=true;
+    this.publish();
+  };
+  private suspend=()=>{
+    if(this.frozen)return;
+    // CEF can freeze after the native hint arrives. Park it, but revoke playback.
+    this.pauseForegroundRecheck();this.frozen=true;this.nativeCurrent=false;this.publish();
+  };
+  private pagehide=(event:PageTransitionEvent)=>{
+    // A persisted page can consume its pending hint on pageshow, just like resume after freeze.
+    if(!event.persisted)this.cancelForegroundRecheck();
+    try{this.suspend();}finally{
+      if(event.isTrusted&&event.persisted===false){
+        try{this.stop();}finally{this.onRetired?.();}
+      }
+    }
+  };
   private resume=(event:Event)=>{
-    if(event.type==='pageshow'&&!(event as PageTransitionEvent).persisted&&!this.frozen)return;
-    this.frozen=false;this.nativeCurrent=false;this.publish(true);
+    const wasFrozen=this.frozen;
+    if(event.type==='pageshow'&&!(event as PageTransitionEvent).persisted&&!wasFrozen)return;
+    // Resume and persisted pageshow can describe the same thaw. Revoke and
+    // force fresh proof once; the companion event can still observe late focus.
+    this.frozen=false;if(wasFrozen)this.nativeCurrent=false;
+    if(this.advanceForegroundRecheck())return;
+    // A trusted page return can restore document focus without a Window edge.
+    const regainedFocus=!this.recheck&&event.isTrusted&&!this.focused&&this.doc.visibilityState!=='hidden'&&this.documentFocused();
+    if(regainedFocus)this.focused=true;
+    this.publish(wasFrozen||regainedFocus);
   };
   subscribe(listener:(force:boolean)=>void){if(this.stopped)return()=>{};this.listeners.add(listener);return()=>{this.listeners.delete(listener);};}
+  get retired(){return this.stopped;}
+  // A terminal document replacement may precede React unmount. Both routes
+  // release the same effect exactly once; temporary suspension does neither.
+  own(cleanup:(retiring:boolean)=>void){
+    if(this.stopped){cleanup(true);return()=>{};}
+    const retire=()=>{if(this.cleanups.delete(retire))cleanup(true);};
+    this.cleanups.add(retire);
+    return()=>{if(this.cleanups.delete(retire))cleanup(false);};
+  }
   stop(){
     if(this.stopped)return;this.stopped=true;this.listeners.clear();
+    this.cancelForegroundRecheck();
+    this.navigationObserver?.disconnect();this.navigationObserver=null;this.navigationRoot=null;
     this.doc.removeEventListener('visibilitychange',this.visibility);
     this.doc.removeEventListener('freeze',this.suspend);
     this.doc.removeEventListener('resume',this.resume);
     this.view?.removeEventListener('blur',this.blur);
     this.view?.removeEventListener('focus',this.focus);
-    this.view?.removeEventListener('pagehide',this.suspend);
+    this.view?.removeEventListener('pagehide',this.pagehide);
     this.view?.removeEventListener('pageshow',this.resume);
+    let failed=false,firstError:unknown;
+    for(const cleanup of this.cleanups){try{cleanup();}catch(error){if(!failed){failed=true;firstError=error;}}}
+    if(failed)throw firstError;
   }
 }

@@ -18,6 +18,44 @@
 namespace ymcc::tdpdiag {
 using Json = nlohmann::json;
 namespace fs = std::filesystem;
+inline void compactHelperStartContext(const char* event, Json& row) {
+    if (!event || std::string_view(event) != "tdp.helper-start" || !row.is_object()) return;
+    constexpr auto marker = "helperStartContextV1";
+    const auto schema = row.find("schemaVersion"), route = row.find("route");
+    if (row.contains(marker) || schema == row.end() || !schema->is_number_integer() || *schema != 1 ||
+        route == row.end() || (*route != "daemon" && *route != "cli")) return;
+    const auto owner = row.find("owner"), identity = row.find("machineIdentitySource"),
+        started = row.find("processStarted"), returned = row.find("hardwareCommandReturned"),
+        readback = row.find("readbackMatched");
+    if (owner == row.end() || *owner != "YMCC-parent" ||
+        identity == row.end() || *identity != "existing-native-startup-cache" ||
+        started == row.end() || !started->is_boolean() || started->get<bool>() ||
+        returned == row.end() || *returned != "not-observed" ||
+        readback == row.end() || *readback != "not-observed") return;
+    try { row.emplace(marker, 1); }
+    catch (const std::bad_alloc&) { return; }
+    row.erase(owner);
+    row.erase(identity);
+    row.erase(started);
+    row.erase(returned);
+    row.erase(readback);
+}
+inline void compactMsiWmiCallDefaults(const char* event, Json& row) {
+    const std::string_view name(event);
+    if (name != "tdp.oem-call-start" && name != "tdp.oem-call-result") return;
+    const auto route = row.find("route");
+    if (route == row.end() || *route != "msi-g3e-wmi" || row.contains("msiWmiCallDefaultsV1")) return;
+    static const Json defaults = {{"owner", "YMCC-native-MSI-TDP"},
+        {"verificationScope", "existing-WMI-call-boundary-only"},
+        {"machineIdentitySource", "existing-native-startup-cache"},
+        {"runtimeHelperRelevant", false}, {"processStarted", false}, {"physicalPowerVerified", false}};
+    for (auto field = defaults.begin(); field != defaults.end(); ++field) {
+        const auto value = row.find(field.key());
+        if (value == row.end() || value->type() != field->type() || *value != *field) return;
+    }
+    row.emplace("msiWmiCallDefaultsV1", true);
+    for (auto field = defaults.begin(); field != defaults.end(); ++field) row.erase(field.key());
+}
 // Success detail is classified before allocating native row copies. Unknown and
 // failed outcomes retain base evidence even when optional detail is disabled.
 inline bool successfulFloatingDetail(const char* event, const Json& detail) {
@@ -26,11 +64,33 @@ inline bool successfulFloatingDetail(const char* event, const Json& detail) {
     if (source == detail.end() || !source->is_string() || *source != "autofloat") return false;
     const std::string_view name(event);
     if (name == "tdp.failed" || name == "tdp.skipped" || name == "tdp.unverified" || name == "tdp.runtime-identity") return false;
+    for (const auto* key : {"stale", "ignored", "outcomeUnknown"}) {
+        const auto flag = detail.find(key);
+        if (flag != detail.end() && (!flag->is_boolean() || flag->get<bool>())) return false;
+    }
+    const auto error = detail.find("error");
+    if (error != detail.end() && (!error->is_string() || !error->get_ref<const std::string&>().empty())) return false;
     const auto rc = detail.find("rc"), ok = detail.find("ok");
-    return !(rc != detail.end() && rc->is_number_integer() && *rc != 0) &&
-        !(ok != detail.end() && ok->is_boolean() && !ok->get<bool>());
+    return (rc == detail.end() || (rc->is_number_integer() && *rc == 0)) &&
+        (ok == detail.end() || (ok->is_boolean() && ok->get<bool>()));
+}
+inline bool plainAsciiDiagnostic(std::string_view value) {
+    for (unsigned char c : value) if (c >= 0x80) return false;
+    // Each redactor requires one of these literals. Keep the full ordered
+    // redaction path for any possible match and all non-ASCII input.
+    constexpr std::string_view markers[]{"users", "authorization", "bearer", "sessiontoken", "pipesecret", "password", "secret"};
+    const auto equalFolded = [](unsigned char c, char lower) {
+        return c == lower || c == lower - ('a' - 'A');
+    };
+    for (auto marker : markers)
+        if (std::search(value.begin(), value.end(), marker.begin(), marker.end(), equalFolded) != value.end()) return false;
+    return true;
 }
 inline std::string boundedText(std::string value, size_t limit = 4096) {
+    if (plainAsciiDiagnostic(value)) {
+        if (value.size() > limit) value.resize(limit);
+        return value;
+    }
     try {
         // Broken/bootstrap stderr may end in an incomplete UTF-8 sequence.
         // Preserve it with replacement markers rather than losing the entire JSON row.

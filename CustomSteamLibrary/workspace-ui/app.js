@@ -17,6 +17,7 @@ let steamRuntimeLastCheck = 0;
 let steamRuntimeWatchTimer = 0;
 let steamRuntimeWatchClosed = false;
 let steamRuntimeWatchForeground = false;
+let steamRuntimeWatchOpened = false;
 let selectedGameDirectories = null;
 let selectedSteamDirectories = null;
 let selectedCategoryDirectories = { unclassified: new Set(), 'non-game': new Set() };
@@ -61,6 +62,7 @@ let identitySearchCancelled = false;
 let editSaveInFlight = false;
 const editorSaveTasks = new Map();
 const steamCommitTasks = new Map();
+const steamCommitReceipts = new WeakMap();
 function currentRootCardTask(task){return task&&(task.dataRoot===undefined||task.dataRoot===normalizedUiPath(snapshot.dataRoot))?task:null;}
 function activeCardOperation(game) {
   const key=typeof game==='string'?game:keyFor(game||{});
@@ -70,13 +72,31 @@ function activeCardOperation(game) {
   return save||steam;
 }
 function nativeEditorMissingPrimary(game) { return isNativeSteamGame(game) && !game.primaryExecutable; }
+function nativeCoverTarget(game) {
+  const appId=String(game?.nativeSteamAppId||'');
+  return nativeEditorMissingPrimary(game)&&!game.mediaOnly&&!game.nativeScanUnconfirmed&&
+    game.gameDirectory&&/^[1-9]\d*$/.test(appId)&&Number(appId)<=2147483647
+    ? {nativeSteamAppId:appId,gameDirectory:game.gameDirectory}:null;
+}
 function renderEditorOperationState() {
   if(!selectedActionGame)return;
   const key=keyFor(selectedActionGame),saving=currentRootCardTask(editorSaveTasks.get(key))?.phase==='running',steam=currentRootCardTask(steamCommitTasks.get(key));
-  const save=$('#edit-save-content');if(save){save.disabled=saving||nativeEditorMissingPrimary(selectedActionGame)&&editDraft?.bucket===editDraft?.originalBucket;save.textContent=saving?'正在保存…':'保存内容';}
-  const join=$('#edit-add-to-steam');if(join){join.disabled=Boolean(selectedActionGame.mediaOnly)||isNativeSteamGame(selectedActionGame)||!selectedActionGame.primaryExecutable||!key||['queued','running'].includes(steam?.phase);join.textContent=steam?.phase==='queued'?'排队加入中…':steam?.phase==='running'?'正在加入…':'加入 Steam';}
+  const save=$('#edit-save-content');if(save){const coverChanged=nativeCoverTarget(selectedActionGame)&&['cover','long'].some(type=>artworkDraft.dirty[type]||editDraft?.artworkChanged?.[type]);save.disabled=saving||nativeEditorMissingPrimary(selectedActionGame)&&!coverChanged&&editDraft?.bucket===editDraft?.originalBucket;save.textContent=saving?'正在保存…':'保存内容';}
+  const join=$('#edit-add-to-steam');if(join){const status=editorSteamPlanStatus(selectedActionGame),conflict=steamShortcutStatusConflicted(status);join.disabled=Boolean(selectedActionGame.mediaOnly)||isNativeSteamGame(selectedActionGame)||!selectedActionGame.primaryExecutable||!key||saving||conflict||['queued','running'].includes(steam?.phase);join.textContent=steam?.phase==='queued'?'排队处理中…':steam?.phase==='running'?'正在处理…':conflict?'Steam 卡片冲突':canUpdateEditSteamLaunch(selectedActionGame,status)?'更新 Steam 启动':'加入 Steam';}
   decorateLibrarySteamButton(join);
-  const operation=activeCardOperation(key);if(operation){const badge=$('#edit-status');badge.textContent=operation.label;badge.className='badge '+(operation.phase==='failed'?'warning':'');badge.title=operation.label;}
+  const repair=$('#edit-repair-steam-artwork');
+  if(repair){
+    const joined=canUpdateEditSteamLaunch(selectedActionGame),missing=editorMissingSteamArtwork();
+    const label=missing?'补齐 Steam 素材':'同步 Steam 素材';
+    repair.classList.toggle('hidden',!joined);repair.disabled=!canRepairEditorSteamArtwork();
+    if(repair.textContent!==label)repair.textContent=label;
+    repair.title=missing?'当前 Steam 卡片缺少：'+missing:'将已保存的素材写入各账户各自的 Steam 卡片';
+    decorateLibrarySteamButton(repair);
+  }
+  renderEditorSteamMembership();
+  const remove=$('#edit-remove-game');
+  if(remove){remove.classList.toggle('hidden',Boolean(selectedActionGame.mediaOnly));remove.disabled=!canRemoveEditorRecord();}
+  const operation=activeCardOperation(key);if(operation){const badge=$('#edit-status');badge.textContent=operation.label;badge.className='badge '+(operation.phase==='failed'?'warning':'');badge.title=operation.error||operation.label;}
 }
 let cardOperationFrame=0,cardOperationPending=false,cardOperationEditorPending=false;
 function suspendCardOperationState(){
@@ -485,7 +505,7 @@ function isBuiltinExcludedSteamTool(row, depth = 0) {
   }
   return depth < 3 && ['nativeSteam', 'steamNativeRecord', 'steam', 'match', 'resolvedIdentity'].some(key => isBuiltinExcludedSteamTool(row[key], depth + 1));
 }
-function deduplicateWorkspaceExecutables(rows) {
+function deduplicateWorkspaceExecutables(rows, keepDirectoryEvidence) {
   const pathKey = value => typeof value === 'string' ? value.trim().replace(/^"|"$/g, '').replaceAll('/', '\\').replace(/[\\]+$/, '').toLocaleLowerCase() : '';
   const rank = row => row.steamNative === true || row.contentType === 'steam-native' ? 100
     : ['already-in-steam', 'added-to-steam'].includes(row.status) ? 90
@@ -495,6 +515,9 @@ function deduplicateWorkspaceExecutables(rows) {
   const result = [], positions = new Map();
   for (const row of rows) {
     if (isBuiltinExcludedSteamTool(row)) continue;
+    if (keepDirectoryEvidence?.has(normalizedUiPath(row.primaryExecutable))) {
+      result.push(row); continue;
+    }
     const key = pathKey(row.primaryExecutable);
     if (!key || !positions.has(key)) {
       if (key) positions.set(key, result.length);
@@ -515,6 +538,10 @@ function normalizeWorkspaceSnapshot(value, previous = {}) {
   // response without a root field remains in its existing context.
   if(normalizedUiPath(dataRoot)!==normalizedUiPath(previousDataRoot))previous={};
   const next = { ...value, dataRoot };
+  // An artwork/edit refresh can deliver the cached plan after a Steam read
+  // failed or was cancelled. It cannot re-authorize actions on that cache.
+  next.steamPlanReadPending = value.steamRemovalViewStale === true || value.steamPlanCacheOnly === true &&
+    (!normalizedUiPath(previous.dataRoot) || previous.steamPlanReadPending === true || previous.steamPlanError != null);
   const warnings = [];
   const record = (input, fallback, label) => {
     if (isWorkspaceRecord(input)) return { ...input };
@@ -563,7 +590,15 @@ function normalizeWorkspaceSnapshot(value, previous = {}) {
   for (const key of ['unscannedGames', 'missingGames']) {
     if (Array.isArray(next.library[key])) next.library[key] = next.library[key].filter(row => !isBuiltinExcludedSteamTool(row));
   }
-  next.steamPlan.items = deduplicateWorkspaceExecutables(next.steamPlan.items);
+  const aliasExecutables = new Set();
+  for (const game of next.library.games) {
+    if (game.primaryExecutable && Array.isArray(game.alternateGameDirectories) &&
+        game.alternateGameDirectories.some(path => typeof path === 'string' && path.length))
+      aliasExecutables.add(normalizedUiPath(game.primaryExecutable));
+  }
+  // Keep old and current plan rows distinguishable when the scan reports a
+  // directory alias. Ranking by EXE alone can discard a current conflict.
+  next.steamPlan.items = deduplicateWorkspaceExecutables(next.steamPlan.items, aliasExecutables.size ? aliasExecutables : undefined);
   next.steamPlan.summary = record(next.steamPlan.summary, previous.steamPlan?.summary, 'steamPlan.summary');
   next.manualOverrides = record(value.manualOverrides, previous.manualOverrides, 'manualOverrides');
   next.manualOverrides.items = record(next.manualOverrides.items, previous.manualOverrides?.items, 'manualOverrides.items');
@@ -575,22 +610,37 @@ function normalizeWorkspaceSnapshot(value, previous = {}) {
   return preserveNewerEditorMedia(next,previous);
 }
 function workspaceBridgeResult(command, result) {
-  const snapshotCommands = new Set(['state', 'scan', 'prepare', 'openLibrary', 'plan', 'commit', 'saveEditor', 'deleteFromSteam', 'refreshSteamArtwork']);
+  const snapshotCommands = new Set(['state', 'scan', 'prepare', 'openLibrary', 'plan', 'commit', 'saveEditor', 'deleteFromSteam', 'refreshSteamArtwork', 'removeGame']);
+  if (['deleteFromSteam','refreshSteamArtwork','removeGame'].includes(command) && result?.steamWriteViewUnavailable===true && typeof result.dataRoot==='string') {
+    const sameRoot=normalizedUiPath(result.dataRoot)===normalizedUiPath(snapshot.dataRoot);
+    return {...(sameRoot?snapshot:{}),...result,steamPlanReadPending:true};
+  }
   const isSnapshot = isWorkspaceRecord(result) && ('library' in result || 'steamPlan' in result || 'config' in result);
   if (!isSnapshot && snapshotCommands.has(command)) throw new Error('游戏库没有返回有效快照；已保留当前数据。');
-  return isSnapshot ? normalizeWorkspaceSnapshot(result, snapshot) : result;
+  if (!isSnapshot) return result;
+  const next = normalizeWorkspaceSnapshot(result, snapshot);
+  if (command === 'commit') {
+    // Cached and deduplicated plan rows may be useful for display, but are not proof of this write.
+    const receipt = result.steamAddCompletion ?? (result.steamPlanSource === 'verified-steam-add-completion' ? result.steamPlan : null);
+    if (isWorkspaceRecord(receipt)) steamCommitReceipts.set(next, receipt);
+  }
+  return next;
 }
 
-function invoke(command, arguments_ = {}, timeoutMs = 0) {
+function invoke(command, arguments_ = {}, timeoutMs = command === 'steamCommitPreflight' ? 3000 : 0) {
   if (command === 'cancelArtwork') retireArtworkSearchReads();
   else if (command === 'downloadArtworkCandidate' || command === 'mediaSearchVideos') retireArtworkSearchReads(arguments_);
   const id = requestId++;
+  const preflightStartedAt = command === 'steamCommitPreflight' && timeoutMs > 0 ? Date.now() : null;
   return new Promise((resolve, reject) => {
     const timer = timeoutMs > 0 ? window.setTimeout(() => {
       if (!pending.delete(id)) return;
-      reject(new Error(command==='searchIdentity'?"搜索任务暂未响应，请稍后重试。":"下载接口暂未响应，状态会自动复查；请稍后重试。"));
+      const message = command === 'steamCommitPreflight' ? 'Steam 状态检测超时，请重试。'
+        : command === 'searchIdentity' ? '搜索任务暂未响应，请稍后重试。'
+        : '下载接口暂未响应，状态会自动复查；请稍后重试。';
+      reject(new Error(message));
     }, timeoutMs) : 0;
-    pending.set(id, { resolve, reject, command, timer,
+    pending.set(id, { resolve, reject, command, timer, preflightStartedAt, timeoutMs,
       artworkWorkerKey: command === 'searchArtwork' ? artworkWorkerKey(arguments_) : '' });
     try {
       window.chrome.webview.postMessage({ id, command, arguments: arguments_ });
@@ -830,6 +880,8 @@ function presentQueuedConfirmations() {
     confirmationQueue.shift();confirmResolver=next.resolve;confirmReturnFocus=next;
     try{
       $('#confirm-title').textContent=next.title;$('#confirm-message').textContent=next.message;$('#confirm-confirm').textContent=next.confirmLabel;
+      const alternative=$('#confirm-alternative');
+      alternative.textContent=next.alternativeLabel||'';alternative.classList.toggle('hidden',!next.alternativeLabel);
       modal.classList.remove('hidden');focusModalItem(modal);return;
     }catch(error){confirmResolver=null;confirmReturnFocus=null;modal.classList.add('hidden');next.resolve(false);reportUiError('confirm-presentation',error);}
   }
@@ -844,7 +896,7 @@ function askConfirm(title, message, confirmLabel = '确认', options = {}) {
     const prior=confirmationCurrent(confirmReturnFocus)?confirmReturnFocus:confirmationQueue.find(confirmationCurrent);
     let target=prior?.target||(!busy.classList.contains('hidden')?busyReturnFocus:null)||document.activeElement;
     if(!prior&&target?.closest?.('#confirm-modal,#busy,#steam-add-notice-modal,#steam-commit-modal,#steam-delete-modal'))target=$('#edit-modal').classList.contains('hidden')?libraryFocusFallback():$('#edit-back-button');
-    confirmationQueue.push({title,message,confirmLabel,resolve,target,descriptor:prior?.descriptor||libraryFocusDescriptor(target),inLibrary:prior?prior.inLibrary:Boolean(target?.closest?.('#library-view')),context:captureSteamActionContext(),current:options.current});
+    confirmationQueue.push({title,message,confirmLabel,resolve,target,descriptor:prior?.descriptor||libraryFocusDescriptor(target),inLibrary:prior?prior.inLibrary:Boolean(target?.closest?.('#library-view')),context:captureSteamActionContext(),current:options.current,alternativeLabel:options.alternativeLabel});
     presentQueuedConfirmations();
   });
 }
@@ -889,7 +941,7 @@ function selectedCommitDirectories() {
     // in-progress choice. They must still be intersected with the current
     // inventory; otherwise a removed/renamed directory is sent to the native
     // worker as an unmatched selection and the whole commit is rejected.
-    const available = new Set(mergedGames().filter(game => category(game) === activeTab && librarySidebarMatches(game)).map(keyFor));
+    const available = new Set(mergedGames().filter(game => pageSelectable(game) && librarySidebarMatches(game)).map(keyFor));
     return [...(selectedCategoryDirectories[activeTab] || [])].filter(key => available.has(keyFor({ gameDirectory: key })));
   }
   return [];
@@ -897,6 +949,7 @@ function selectedCommitDirectories() {
 function selectedTargetArguments(directories = selectedCommitDirectories()) { return { accountId: '', steamRoot: '', selectionMode: 'all-steam-accounts', selectedGameDirectories: [...directories] }; }
 
 const steamReadyStatuses = new Set(['ready-to-add', 'ready-not-selected']);
+function steamShortcutStatusConflicted(status) { return status === 'shortcut-id-conflict' || status === 'shortcut-id-collision'; }
 const CATEGORY_ORDER = Object.freeze(['not-in-steam', 'in-steam', 'native-steam', 'unclassified', 'non-game']);
 const CATEGORY_DEFINITIONS = Object.freeze({
   'not-in-steam': Object.freeze({ label: '等待加入', tone: 'good' }),
@@ -935,17 +988,21 @@ function isSteamImportReady(game) {
 function isNonGame(game) { return game.contentType === 'non-game' || game.status === 'unrecognized-tool' || game.unrecognizedTool; }
 function keyFor(game) { return game?.mediaOnly ? `media:${game.mediaKey}` : normalizedUiPath(game?.gameDirectory || ''); }
 function planMap() {
-  const result = new Map();
+  const byKey = new Map(), duplicateDirectories = new Set();
   for (const item of snapshot.steamPlan?.items || []) {
     // Directory plans belong to one card even when games share a launcher.
     // Only directory-less legacy plans may supply an EXE fallback. Normalize
     // both keys across historical slash, case and trailing-separator variants.
     const executable = normalizedUiPath(item.primaryExecutable);
     const directory = normalizedUiPath(item.gameDirectory);
-    if (executable && !directory) result.set(executable, item);
-    if (directory) result.set(`dir:${directory}`, item);
+    if (executable && !directory) byKey.set(executable, item);
+    if (directory) {
+      const key = `dir:${directory}`;
+      if (byKey.has(key)) duplicateDirectories.add(directory);
+      byKey.set(key, item);
+    }
   }
-  return result;
+  return { byKey, duplicateDirectories };
 }
 function normalizedUiPath(value) { return String(value || '').replaceAll('/', '\\').replace(/[\\]+$/, '').toLocaleLowerCase(); }
 // These indexes belong to one synchronous merge/render only. Source changes,
@@ -975,6 +1032,20 @@ function manualOverride(executable) {
   const index=libraryPathIndex('overrides',items);
   if(index)return index.get(key)?.value||{};
   const found=Object.entries(items).find(([stored])=>normalizedUiPath(stored)===key);return found?.[1]||{};
+}
+function overlayNativeCoverOverrides(game, base) {
+  if(!isNativeSteamGame(game))return base;
+  const saved=snapshot.manualOverrides?.nativeCovers?.[String(game.nativeSteamAppId||'')];
+  if(!isWorkspaceRecord(saved?.artworkProtection))return base;
+  const merged={...base,artworkProtection:{...base.artworkProtection}};
+  for(const type of ['cover','long']){
+    const policy=saved.artworkProtection[type];
+    if(policy==='manual'&&isWorkspaceRecord(saved[type]))merged[type]=saved[type];
+    else if(policy==='deleted')delete merged[type];
+    else continue;
+    merged.artworkProtection[type]=policy;
+  }
+  return merged;
 }
 function resolvedIdentity(executable) {
   const key=normalizedUiPath(executable);if(!key)return {};
@@ -1010,15 +1081,54 @@ let libraryRenderSnapshot = null;
 function mergedGames() {
   if(libraryRenderGames&&libraryRenderSnapshot===snapshot)return libraryRenderGames;
   return withLibraryPathLookups(()=>{
-  const plans = planMap();
-  const games=(snapshot.library?.games || []).map(game => {
+  const {byKey: plans, duplicateDirectories} = planMap();
+  const scannedGames = snapshot.library?.games || [];
+  let liveDirectories, liveExecutableCounts;
+  const ownedAliasPlan = (game, executable) => {
+    const aliases = game.alternateGameDirectories;
+    if (!executable || isNativeSteamGame(game) || !Array.isArray(aliases) || !aliases.length) return null;
+    if (!liveDirectories) {
+      liveDirectories = new Set();
+      liveExecutableCounts = new Map();
+      for (const current of scannedGames) {
+        liveDirectories.add(keyFor(current));
+        const key = normalizedUiPath(current.primaryExecutable);
+        liveExecutableCounts.set(key, (liveExecutableCounts.get(key) || 0) + 1);
+      }
+    }
+    if (liveExecutableCounts.get(executable) !== 1) return null;
+    let matched = null;
+    for (const path of aliases) {
+      if (typeof path !== 'string') continue;
+      const alias = normalizedUiPath(path);
+      if (!alias || liveDirectories.has(alias)) continue;
+      if (duplicateDirectories.has(alias)) return null;
+      const row = plans.get(`dir:${alias}`);
+      if (!row || isNativeSteamGame(row) || row.steamOwnership === 'native-steam' ||
+          (row.status !== 'already-in-steam' && row.status !== 'added-to-steam') ||
+          normalizedUiPath(row.primaryExecutable) !== executable) continue;
+      // A host-merged plan row no longer proves that a single old card was
+      // observed. Only project it after a fresh, unambiguous Steam plan.
+      if (Array.isArray(row.alternateGameDirectories) && row.alternateGameDirectories.length) return null;
+      if (matched && matched !== row) return null;
+      matched = row;
+    }
+    return matched;
+  };
+  const games=scannedGames.map(game => {
     const key = normalizedUiPath(game.primaryExecutable);
     const directoryPlan=plans.get(`dir:${keyFor(game)}`);
     // Prefer this card's directory, but never lend its old EXE identity after
     // a primary change. Legacy directory rows without an EXE remain valid;
     // EXE-only rows are a fallback, never another directory's identity.
-    const steam=(directoryPlan&&(!directoryPlan.primaryExecutable||normalizedUiPath(directoryPlan.primaryExecutable)===key)?directoryPlan:null)||plans.get(key)||{};
-    const override = manualOverride(game.primaryExecutable);
+    const currentPlan = directoryPlan && (!directoryPlan.primaryExecutable || normalizedUiPath(directoryPlan.primaryExecutable) === key) ? directoryPlan : null;
+    // Only a scan-confirmed alias may reuse cached ownership. A current
+    // directory row (including a conflict) must never be masked by that cache.
+    const steam = currentPlan || plans.get(key) || (!directoryPlan && ownedAliasPlan(game, key)) || {};
+    const storedOverride = overlayNativeCoverOverrides(game,manualOverride(game.primaryExecutable));
+    const configurations = snapshot.launchConfigurations;
+    const configuration = isWorkspaceRecord(configurations) ? configurations[game.primaryExecutable] : storedOverride.launchConfiguration;
+    const override = configuration === storedOverride.launchConfiguration ? storedOverride : { ...storedOverride, launchConfiguration: configuration };
     const resolved = resolvedIdentity(game.primaryExecutable);
     const idCleared = override.idCleared === true;
     // Do not surface local candidates, IGDB-only IDs, or pending manual IDs
@@ -1086,6 +1196,7 @@ function retainedNativeSteamCards(liveGames) {
 function category(game) {
   if (isNativeSteamGame(game)) return 'native-steam';
   if (game.steam?.status === 'already-in-steam' || game.steam?.status === 'added-to-steam') return 'in-steam';
+  if (steamShortcutStatusConflicted(game.steam?.status)) return 'unclassified';
   const bucket = manualBucket(game);
   if (bucket !== 'auto') return bucket;
   if (isNonGame(game)) return 'non-game';
@@ -1316,10 +1427,18 @@ function applyLibrarySnapshot(next, options = {}) {
   const previousVisibleKeys = new Set(previousGames.filter(game => category(game) === previousTab).map(keyFor));
   const previousWaitingKeys = previousGames.filter(game => category(game) === 'not-in-steam').map(keyFor);
   const previousMediaDownloads=snapshot.mediaDownloads;
+  const openEditor=selectedActionGame&&!$('#edit-modal').classList.contains('hidden')?selectedActionGame:null;
+  const priorEditorSteamStatus=openEditor?editorSteamPlanStatus(openEditor):undefined;
+  const priorEditorMembership=openEditor?editorSteamMembership():undefined;
+  const priorEditorMissingArtwork=openEditor?editorMissingSteamArtwork():undefined;
   snapshot = options.normalized === true ? preserveNewerEditorMedia(next) : normalizeWorkspaceSnapshot(next, snapshot);
   snapshot.mediaDownloads=selectMediaDownloadDisplay(snapshot.mediaDownloads,previousMediaDownloads,snapshot.dataRoot,previousDataRoot);
   if(rootChanged)delete snapshot._preservedWaitingKeys;
   syncOpenEditorMedia();
+  if(openEditor&&(priorEditorSteamStatus!==editorSteamPlanStatus(openEditor)||priorEditorMembership!==editorSteamMembership()||priorEditorMissingArtwork!==editorMissingSteamArtwork()||rootChanged)){
+    if(options.deferRender===true||!libraryRenderAllowed()){cardOperationPending=true;cardOperationEditorPending=true;}
+    else renderEditorOperationState();
+  }
   renderMediaDownloads(snapshot.mediaDownloads,{currentSnapshot:true,defer:options.deferRender===true});
   if (preserveWaiting && previousWaitingKeys.length) snapshot._preservedWaitingKeys = previousWaitingKeys;
   const games = mergedGames();
@@ -1341,10 +1460,31 @@ function applyLibrarySnapshot(next, options = {}) {
   }
 }
 function selectedReadyCount() { const selected = new Set(selectedCommitDirectories()); return mergedGames().filter(game => category(game) === activeTab && selected.has(keyFor(game))).length; }
-function selectedSteamCount() { return selectedVisibleSteamDirectories().length; }
+function confirmedBatchSteamCards() {
+  const cards=new Map();
+  if(snapshot.readOnly||snapshot.steamPlanReadPending||snapshot.steamPlanError!=null||
+    snapshot.steamPlan?.ownershipConfirmed===false||snapshot.steamPlanSource==='local-scrape-fallback'||
+    snapshot.steamAccounts?.steamStatus==='error'||snapshot.dataValidationWarnings?.includes('steamPlan.items'))return cards;
+  const scanned=new Map((snapshot.library?.games||[]).map(game=>[keyFor(game),game]));
+  for(const row of snapshot.steamPlan?.items||[]){
+    const key=keyFor(row),game=scanned.get(key),exe=normalizedUiPath(row.primaryExecutable);
+    if(!key||!exe||!game||normalizedUiPath(game.primaryExecutable)!==exe||isNativeSteamGame(game)||
+      isNativeSteamGame(row)||row.steamOwnership==='native-steam'||!['already-in-steam','added-to-steam'].includes(row.status))continue;
+    cards.set(key,JSON.stringify([exe,snapshot.steamPlan.accountId||'',normalizedUiPath(row.gridDirectory),row.shortAppId||'',row.longAppId||'']));
+  }
+  return cards;
+}
+function selectedConfirmedBatchSteamCards() {
+  const confirmed=confirmedBatchSteamCards();
+  return new Map(selectedVisibleSteamDirectories().filter(key=>confirmed.has(key)).map(key=>[key,confirmed.get(key)]));
+}
+function batchSteamCardsCurrent(captured) {
+  const confirmed=confirmedBatchSteamCards();
+  return [...captured].every(([key,identity])=>confirmed.get(key)===identity);
+}
 function formatCount(value) { const count = Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0; return `[${count}个]`; }
 function formatSelectedCount(value) { const count = Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0; return `[已选${count}个]`; }
-function pageSelectable(game, page = activeTab) { if(game?.mediaOnly)return false; const itemCategory = category(game); if (itemCategory !== page || page === 'native-steam') return false; return true; }
+function pageSelectable(game, page = activeTab) { if(game?.mediaOnly||steamShortcutStatusConflicted(game?.steam?.status))return false; const itemCategory = category(game); if (itemCategory !== page || page === 'native-steam') return false; return true; }
 function pageSelectionKeys(page = activeTab) {
   if (page === 'not-in-steam') return new Set(selectedGameDirectories === null ? defaultSelectedDirectories() : selectedGameDirectories);
   if (page === 'in-steam') return new Set(selectedSteamDirectories === null ? defaultSelectedSteamDirectories() : selectedSteamDirectories);
@@ -1363,6 +1503,7 @@ function selectedPageCount(page = activeTab) { const selected = pageSelectionKey
 function isPageSelected(game) { if(!pageSelectable(game))return false;const selected=activeTab==='not-in-steam'?selectedGameDirectories:activeTab==='in-steam'?selectedSteamDirectories:selectedCategoryDirectories[activeTab];return selected===null||selected?.has(keyFor(game))===true; }
 
 function statusLabel(game) {
+  if (steamShortcutStatusConflicted(game.steam?.status)) return ['Steam 卡片冲突', 'warn'];
   const definition = categoryDefinition(game);
   return [definition.label, definition.tone];
 }
@@ -1401,7 +1542,7 @@ function applyScrapeCardState(card, gameOrExecutable) {
   const overlay = card.querySelector('.game-card-scrape-overlay');
   if (overlay) {
     const label = overlay.querySelector('.game-card-scrape-label');
-    const text=operation?.label||(loading?'正在刮削':'等待刮削'),title=operation?.label||'';
+    const text=operation?.label||(loading?'正在刮削':'等待刮削'),title=operation?.error||operation?.label||'';
     if(label&&label.textContent!==text)label.textContent=text;
     if(overlay.title!==title)overlay.title=title;
     const terminal=operation?.phase==='failed'||operation?.phase==='completed';
@@ -1485,10 +1626,33 @@ function renderManualGameDirectories() {
   for (const directory of directories) {
     const row = document.createElement('div'); row.className = 'root-row manual-game-row';
     row.innerHTML = `<code title="${escapeHtml(directory)}">${escapeHtml(directory)}</code><button class="mini-button danger" type="button">删除</button>`;
+    row.querySelector('button').disabled = Boolean(snapshot.readOnly || snapshot.steamWriteViewUnavailable);
     row.querySelector('button').addEventListener('click', async () => {
       const context = captureSteamActionContext();
-      if (!await askConfirm('删除单独添加的游戏', `仅从自定义游戏库移除：\n${directory}\n\n不会删除游戏安装文件。`, '删除') || !steamActionContextCurrent(context)) return;
-      await runBusy('removeGame', '正在删除单独添加的游戏', directory, { gameDirectory: directory }, '单独添加的游戏已移除。');
+      const game = mergedGames().find(item => keyFor(item) === normalizedUiPath(directory));
+      const current = () => steamActionContextCurrent(context) && !snapshot.readOnly && !snapshot.steamWriteViewUnavailable &&
+        Array.isArray(snapshot.config?.manualGameDirectories) && snapshot.config.manualGameDirectories.some(item =>
+          normalizedUiPath(typeof item === 'string' ? item : (item?.path || item?.gameDirectory)) === normalizedUiPath(directory));
+      const canCombine = () => current() && canCombineRecordAndSteamRemoval(game, false);
+      const joined = canCombine();
+      const choice = await askConfirm('删除单独添加的游戏', `${directory}\n\n${joined ? '也可以移除各 Steam 账户里与此游戏匹配的非 Steam 快捷方式。Steam 正在运行时会另行确认退出。\n' : ''}不会删除游戏文件。`,
+        joined ? '仅从游戏库移除' : '删除', { current, alternativeLabel: joined ? '同时从 Steam 移除' : '' });
+      if (!choice || !current()) return;
+      const together = choice === 'alternative';
+      const args = { gameDirectory: directory };
+      if (together) {
+        if (!canCombine()) return;
+        try {
+          const authorization = await confirmCombinedRemovalSteamExit(canCombine);
+          if (!authorization || !canCombine()) return;
+          Object.assign(args, authorization, {removeSteamShortcut:true,expectedPrimaryExecutable:game.primaryExecutable});
+        } catch (error) {
+          if (current()) showSteamRemovalNotice(error?.message || String(error), true, context.dataRoot);
+          return;
+        }
+      }
+      await runBusy('removeGame', together ? '正在移除游戏和 Steam 快捷方式' : '正在删除单独添加的游戏', directory, args,
+        together ? '游戏库记录与对应的 Steam 快捷方式已移除。' : '单独添加的游戏已移除。');
     });
     list.appendChild(row);
   }
@@ -1656,8 +1820,9 @@ function syncSteamRuntimeWatch(refresh = false) {
   // The initial native open pipeline owns the first plan. A later foreground
   // edge rechecks membership through the existing coalesced refresh queue;
   // ordinary runtime timer ticks never enqueue a plan.
-  if (activated && steamRuntimeLastCheck > 0 && typeof snapshot.dataRoot === 'string' && snapshot.dataRoot && snapshot.readOnly !== true) {
-    scheduleSilentRefresh({advisory:true,steamPlan:true});
+  if (active && typeof snapshot.dataRoot === 'string' && snapshot.dataRoot && snapshot.readOnly !== true) {
+    if (activated && steamRuntimeWatchOpened) scheduleSilentRefresh({advisory:true,steamPlan:true});
+    steamRuntimeWatchOpened = true;
   }
   if (!active) { cancelSteamRuntimeWatchTimer(); return; }
   if (steamRuntimeRequest) { cancelSteamRuntimeWatchTimer(); return; }
@@ -2102,6 +2267,9 @@ function editArtworkFocusTarget(key, active, focusItems) {
   const cover = $('#artwork-cover-preview');
   const long = $('#artwork-long-preview');
   const wallpaper = $('#artwork-wallpaper-preview');
+  const repair = $('#edit-repair-steam-artwork');
+  if (active === long && key === 'ArrowDown' && focusItems.includes(repair)) return repair;
+  if (active === repair && key === 'ArrowUp' && focusItems.includes(long)) return long;
   const detailsTarget = () => ['#edit-primary-select', '#edit-bucket-select']
     .map(selector => workspaceDropdownTriggerForSelect($(selector)))
     .find(trigger => focusItems.includes(trigger)) || null;
@@ -2112,17 +2280,18 @@ function editArtworkFocusTarget(key, active, focusItems) {
   }
   const modes = visibleFocusables($('#edit-modal .shared-wallpaper-settings')).filter(item => !item.matches('.workspace-native-select'));
   if (modes.includes(active)) {
-    if (key === 'ArrowDown') return focusItems.includes(wallpaper) ? wallpaper : detailsTarget();
-    if (key === 'ArrowUp') return active;
+    if (key === 'ArrowUp') return focusItems.includes(wallpaper) ? wallpaper : active;
+    if (key === 'ArrowDown') return focusItems.includes(retry) ? retry : detailsTarget();
     if (key === 'ArrowLeft' || key === 'ArrowRight') return spatialNavigationTarget(modes, active, key) || active;
   }
   if (!cover || !long || !wallpaper || ![cover, long, wallpaper].includes(active)) return null;
   if (key === 'ArrowUp') {
     if (active === long) return focusItems.includes(cover) ? cover : null;
-    return spatialNavigationTarget(modes, active, key) || modes[0] || active;
+    return active;
   }
   if (key === 'ArrowDown') {
     if (active === cover && focusItems.includes(long)) return long;
+    if (active === wallpaper && modes.length) return modes[0];
     if (active === wallpaper && focusItems.includes(retry)) return retry;
     return detailsTarget();
   }
@@ -2432,6 +2601,7 @@ function updateLibraryCards(games) {
 }
 function renderLibrary() {
   syncOpenEditorMedia();
+  if(libraryRenderAllowed()&&selectedActionGame&&!$('#edit-modal').classList.contains('hidden'))renderEditorOperationState();
   return withLibraryPathLookups(()=>{
   const previousGames=libraryRenderGames,previousSnapshot=libraryRenderSnapshot;
   libraryRenderGames=mergedGames();libraryRenderSnapshot=snapshot;
@@ -2444,7 +2614,10 @@ function renderLibrary() {
   counts['native-steam'] += retainedNative.length;
   ensureNativeSteamTab();
   $('#count-not-in-steam').textContent = formatCount(counts['not-in-steam']); $('#count-in-steam').textContent = formatCount(counts['in-steam']); $('#count-native-steam').textContent = formatCount(counts['native-steam']); $('#count-unclassified').textContent = formatCount(counts.unclassified); $('#count-non-game').textContent = formatCount(counts['non-game']); $('#library-subtitle').textContent = `${formatCount(games.length)} 项目 · 已确认 ${formatCount(games.filter(game => game.status === 'ready').length)} 主程序`;
-  document.querySelectorAll('.page-tab').forEach(tab => tab.classList.toggle('active', tab.dataset.tab === activeTab)); const inSteam = activeTab === 'in-steam'; const nativeSteam = activeTab === 'native-steam'; const notInSteam = activeTab === 'not-in-steam'; document.querySelector('.steam-target-copy')?.classList.add('hidden'); document.querySelector('.steam-bar')?.classList.remove('hidden'); $('#commit-button').classList.toggle('hidden', inSteam || nativeSteam); $('#delete-button').classList.toggle('hidden', !inSteam); $('#commit-button').innerHTML = `点击加入 <span class="count-label">${formatSelectedCount(selectedPageCount())}</span>`; $('#delete-button').innerHTML = `点击删除 <span class="count-label">${formatSelectedCount(selectedSteamCount())}</span>`; $('#commit-button').disabled = inSteam || nativeSteam || selectedReadyCount() === 0; $('#commit-button').title = nativeSteam ? '原生 Steam 游戏不能通过自定义库重复导入' : '加入当前页中已选中的项目（SteamID、封面和壁纸可为空）'; $('#delete-button').disabled = selectedSteamCount() === 0; $("#in-steam-limitation").classList.add("hidden"); syncPageSelectionControls(); renderRoots(); renderSteamRuntimeState();
+  document.querySelectorAll('.page-tab').forEach(tab => tab.classList.toggle('active', tab.dataset.tab === activeTab)); const inSteam = activeTab === 'in-steam'; const nativeSteam = activeTab === 'native-steam'; const notInSteam = activeTab === 'not-in-steam'; document.querySelector('.steam-target-copy')?.classList.add('hidden'); document.querySelector('.steam-bar')?.classList.remove('hidden'); $('#commit-button').classList.toggle('hidden', inSteam || nativeSteam); $('#delete-button').classList.toggle('hidden', !inSteam); $('#commit-button').innerHTML = `点击加入 <span class="count-label">${formatSelectedCount(selectedPageCount())}</span>`; $('#commit-button').disabled = inSteam || nativeSteam || selectedReadyCount() === 0; $('#commit-button').title = nativeSteam ? '原生 Steam 游戏不能通过自定义库重复导入' : '加入当前页中已选中的项目（SteamID、封面和壁纸可为空）'; $("#in-steam-limitation").classList.add("hidden"); syncPageSelectionControls(); renderRoots(); renderSteamRuntimeState();
+  const deletable=inSteam?selectedConfirmedBatchSteamCards().size:0;
+  $('#delete-button').innerHTML=`点击删除 <span class="count-label">${formatSelectedCount(deletable)}</span>`;
+  $('#delete-button').disabled=deletable===0;
   renderArtworkRefreshControl();syncLibraryScanControl();
   renderSteamTarget();
   if (nativeSteam && snapshot.library?.nativeSteamInstallationUnavailable === true) {
@@ -2533,8 +2706,311 @@ function draftFor(game) {
   cloned.override = { ...(cloned.override || {}) };
   cloned.override.artwork = { ...(cloned.override.artwork || {}) };
   return { game: cloned, mediaDataRoot: normalizedUiPath(snapshot.dataRoot), original: cloneEditGame(game), originalBucket: manualBucket(game), bucket: manualBucket(game), artworkDirty: false, artworkChanged: { cover: false, long: false, wallpaper: false }, identityDirty: false, primaryDirty: false,
-    identityBaseline: {name:editorIdentityName(game).trim(),steamId:String(formalSteamAppId(game)||'')},nameEdits:0,steamIdEdits:0 };
+    identityBaseline: {name:editorIdentityName(game).trim(),steamId:String(formalSteamAppId(game)||'')},nameEdits:0,steamIdEdits:0,launchEdits:0 };
 }
+function canConfigureEditLaunch(game) {
+  return Boolean(game?.gameDirectory&&game?.primaryExecutable&&!game.mediaOnly&&!isNativeSteamGame(game));
+}
+function editorSteamPlanRow(game) {
+  const key=keyFor(game),executable=normalizedUiPath(game?.primaryExecutable);
+  return key&&executable&&snapshot.steamPlan?.items?.find(item=>keyFor(item)===key&&normalizedUiPath(item.primaryExecutable)===executable);
+}
+function editorSteamPlanStatus(game) {
+  return editorSteamPlanRow(game)?.status ?? game?.steam?.status;
+}
+function canUpdateEditSteamLaunch(game, status = editorSteamPlanStatus(game)) {
+  return canConfigureEditLaunch(game)&&['already-in-steam','added-to-steam'].includes(status);
+}
+function editorSteamMembership() {
+  const game=editDraft?.original;
+  if(!game||editDraft.mediaDataRoot!==normalizedUiPath(snapshot.dataRoot))return 'unknown';
+  return steamMembershipForRecord(game);
+}
+function steamMembershipForRecord(game) {
+  if(!game)return 'unknown';
+  if(isNativeSteamGame(game))return 'native';
+  if(game.mediaOnly)return 'not-applicable';
+  // The Host uses an empty string for cancellation and null for success.
+  if(!canConfigureEditLaunch(game)||snapshot.readOnly||snapshot.steamPlanReadPending||snapshot.steamPlanError!=null||
+    snapshot.steamPlan?.ownershipConfirmed===false||snapshot.steamAccounts?.steamStatus==='error'||
+    snapshot.dataValidationWarnings?.includes('steamPlan.items'))return 'unknown';
+  const key=keyFor(game),exe=normalizedUiPath(game.primaryExecutable);
+  const scanned=snapshot.library?.games?.find(item=>keyFor(item)===key);
+  if(!scanned||normalizedUiPath(scanned.primaryExecutable)!==exe)return 'unknown';
+  if(isNativeSteamGame(scanned))return 'native';
+  const row=editorSteamPlanRow(game);
+  if(!row)return 'unknown';
+  if(isNativeSteamGame(row)||row.steamOwnership==='native-steam'||row.status==='steam-native')return 'native';
+  if(steamShortcutStatusConflicted(row.status))return 'conflict';
+  if(canUpdateEditSteamLaunch(game,row.status))return snapshot.steamAccounts?.unavailableAccounts?.length?'joined-account-unavailable':'joined';
+  if(snapshot.steamPlanSource==='local-scrape-fallback'||snapshot.steamAccounts?.unavailableAccounts?.length)return 'unknown';
+  return row.status?'absent':'unknown';
+}
+const editorSteamMembershipLabels={joined:['已加入','steam'],'joined-account-unavailable':['已加入 · 部分 Steam 账户无法读取，暂不能移出','warn'],absent:['未加入','muted-badge'],native:['原生 Steam','native-steam'],
+  conflict:['卡片冲突','warn'],unknown:['未确认','warn'],'not-applicable':['不适用','muted-badge']};
+function renderEditorSteamMembership() {
+  const state=editorSteamMembership(),[text,tone]=editorSteamMembershipLabels[state];
+  const status=$('#edit-steam-membership'),remove=$('#edit-remove-from-steam');
+  if(status.textContent!==text)status.textContent=text;
+  status.className='badge '+tone;
+  const canRemove=state==='joined'&&!['queued','running'].includes(activeCardOperation(editDraft?.original)?.phase);
+  const needsFocus=!canRemove&&(document.activeElement===remove||busyReturnFocus===remove);
+  remove.classList.toggle('hidden',state!=='joined');
+  remove.disabled=!canRemove;
+  if(needsFocus){
+    const target=workspaceDropdownTriggerForSelect($('#edit-bucket-select'))||$('#edit-back-button');
+    if(busyReturnFocus===remove)busyReturnFocus=target;
+    else if(libraryRenderAllowed()&&activeWorkspaceModal()===$('#edit-modal'))focusWorkspaceElement(target);
+  }
+}
+function canRepairEditorSteamArtwork() {
+  const game=selectedActionGame;
+  return Boolean(editDraft&&['joined','joined-account-unavailable'].includes(editorSteamMembership())&&
+    !editDraft.primaryDirty&&!editDraft.artworkDirty&&!Object.values(artworkDraft.dirty).some(Boolean)&&
+    !['queued','running'].includes(activeCardOperation(game)?.phase));
+}
+function editorMissingSteamArtwork() {
+  const game=editDraft?.original;
+  if(!['joined','joined-account-unavailable'].includes(editorSteamMembership())||
+    snapshot.steamPlanCacheOnly||snapshot.steamArtworkViewStale===true||snapshot.steamPlanSource==='local-scrape-fallback'||
+    normalizedUiPath(selectedActionGame?.primaryExecutable)!==normalizedUiPath(game?.primaryExecutable))return '';
+  return missingSteamStaticArtwork(editorSteamPlanRow(game)).map(slot=>steamAddStaticSlots[slot]).join('、');
+}
+function canRemoveEditorRecord() {
+  const game=editDraft?.original;
+  return Boolean(!snapshot.readOnly&&!snapshot.steamWriteViewUnavailable&&game?.gameDirectory&&!game.mediaOnly&&!game.nativeScanUnconfirmed&&
+    editDraft.mediaDataRoot===normalizedUiPath(snapshot.dataRoot)&&
+    !['queued','running'].includes(activeCardOperation(game)?.phase));
+}
+function canCombineEditorRecordAndSteamRemoval() {
+  return canRemoveEditorRecord()&&canCombineRecordAndSteamRemoval(editDraft.original,true);
+}
+function canCombineRecordAndSteamRemoval(game,allowConflict) {
+  if(snapshot.steamRemovalViewStale===true||snapshot.steamPlanCacheOnly||snapshot.steamPlanSource==='local-scrape-fallback'||
+    snapshot.steamAccounts?.unavailableAccounts?.length||['queued','running'].includes(activeCardOperation(game)?.phase))return false;
+  const state=steamMembershipForRecord(game);
+  // A generic conflict may still be removable by exact EXE across accounts.
+  // A malformed same-EXE record is an explicit refusal in the Worker.
+  return state==='joined'||(allowConflict&&state==='conflict'&&editorSteamPlanRow(game)?.reason!=='incomplete-steam-shortcut-record');
+}
+async function confirmCombinedRemovalSteamExit(current) {
+  const preflight=await invoke('steamCommitPreflight');
+  if(!current())return null;
+  const running=preflight?.steamRunning,client=captureSteamClient(preflight);
+  applySteamRuntimeState(preflight);
+  if(running===false)return {};
+  if(running!==true||!client)throw new Error('无法确认 Steam 运行状态或当前实例，本次未删除。');
+  const canClose=()=>current()&&steamClientCurrent(client);
+  const confirmed=await askConfirm('关闭 Steam 并删除',
+    '确认后会先正常退出 Steam，再删除匹配的快捷方式和本地库记录。不会删除游戏文件。',
+    '关闭 Steam 并删除',{current:canClose});
+  return confirmed&&canClose()?{forceCloseSteam:true,steamClient:client}:null;
+}
+async function requestEditorRecordRemoval() {
+  if(!canRemoveEditorRecord())return;
+  const original=editDraft.original,key=keyFor(original),epoch=editPresentationEpoch;
+  const context=captureSteamActionContext();
+  const stillEditing=()=>steamActionContextCurrent(context)&&epoch===editPresentationEpoch&&keyFor(editDraft?.original||{})===key;
+  const current=()=>stillEditing()&&canRemoveEditorRecord();
+  const withSteam=canCombineEditorRecordAndSteamRemoval();
+  const text=`${gameDisplayName(original)}\n${original.gameDirectory}\n\n删除自定义游戏库记录及本地配置，保留恢复备份。不会删除游戏文件或启动脚本。`;
+  const choice=await askConfirm('删除游戏库记录',text+(withSteam?'\n也可同时移除各账户明确匹配的非 Steam 快捷方式。Steam 正在运行时会另行确认退出。':'\n不会修改 Steam。'),
+    '仅删库记录',{current,alternativeLabel:withSteam?'同时从 Steam 移除':''});
+  if(!choice||!current())return;
+  if(choice==='alternative'&&!canCombineEditorRecordAndSteamRemoval()){
+    showNotice('Steam 状态已变化，未删除任何记录。请重新确认。',true,libraryNotice);
+    return;
+  }
+  const args={gameDirectory:original.gameDirectory,expectedPrimaryExecutable:original.primaryExecutable||'',
+    fromLibraryCard:true,removeSteamShortcut:choice==='alternative'};
+  if(args.removeSteamShortcut){
+    const canProceed=()=>current()&&canCombineEditorRecordAndSteamRemoval();
+    try {
+      const authorization=await confirmCombinedRemovalSteamExit(canProceed);
+      if(!authorization||!canProceed())return;
+      Object.assign(args,authorization);
+    }catch(error){if(stillEditing())showSteamRemovalNotice(error?.message||String(error),true,context.dataRoot);return;}
+  }
+  await runBusy('removeGame','正在删除游戏库记录',original.gameDirectory,args,'已删除游戏库记录。',()=>{
+    if(stillEditing())closeEdit();
+  });
+}
+function joinedArtworkCardKey(row) {
+  const grid=normalizedUiPath(row?.gridDirectory),shortId=row?.shortAppId,longId=row?.longAppId;
+  return grid&&typeof shortId==='string'&&/^\d+$/.test(shortId)&&typeof longId==='string'&&/^\d+$/.test(longId)
+    ? JSON.stringify([grid,shortId,longId]) : '';
+}
+function applyJoinedEditorArtworkRepair(result, owner) {
+  if(!owner.current()||!owner.card||result.steamArtworkViewStale!==false)return;
+  const game=selectedActionGame;
+  if(joinedArtworkCardKey(game.steam)!==owner.card)return;
+  const rows=(result.steamPlan?.items||[]).filter(row=>keyFor(row)===owner.key&&normalizedUiPath(row.primaryExecutable)===owner.executable);
+  if(rows.length!==1||!['already-in-steam','added-to-steam'].includes(rows[0].status)||joinedArtworkCardKey(rows[0])!==owner.card)return;
+  const previews={...game.steam.artworkPreview};
+  for(const slot of ['tall','long','hero']){
+    const next=rows[0].artworkPreview?.[slot];
+    if(isWorkspaceRecord(next))previews[slot]=structuredClone(next);
+    else delete previews[slot];
+  }
+  game.steam={...game.steam,artworkPreview:previews};
+  editDraft.original.steam={...editDraft.original.steam,artworkPreview:previews};
+  const inherited=artworkDraftFromGame(game);
+  for(const slot of ['cover','long','wallpaper']){
+    if(artworkDraft.dirty[slot]||editDraft.artworkChanged[slot]||artworkDraft[slot]?.state!=='inherit')continue;
+    artworkDraft[slot]=inherited[slot];
+    artworkPageBase[slot]={...inherited[slot]};
+  }
+  renderArtworkDraft();
+}
+function editorLaunchConfiguration(game) {
+  const item=game?.override?.launchConfiguration;
+  const field=name=>typeof item?.[name]==='string'?item[name]:'';
+  const mode=['direct','auto','manual'].includes(item?.mode)?item.mode:
+    game?.steam?.steamMembershipSource==='game-launch-script'||game?.steam?.launchScript?'auto':'direct';
+  return {mode,source:field('source'),workingDirectory:field('workingDirectory'),command:field('command')};
+}
+function editLaunchArgs(game) {
+  return {gameDirectory:game.gameDirectory,executable:game.primaryExecutable};
+}
+function editLaunchFeedback(message='') {
+  const node=$('#edit-launch-feedback');node.textContent=message;node.classList.toggle('hidden',!message);
+}
+function renderEditLaunch(game) {
+  const supported=canConfigureEditLaunch(game);
+  $('#edit-launch-fields').classList.toggle('hidden',!supported);
+  const config=editorLaunchConfiguration(game),advanced=supported&&config.mode!=='direct';
+  $('#edit-launch-open').classList.toggle('hidden',!advanced);
+  $('#identity-form .edit-actions').classList.toggle('has-launch-file',advanced);
+  if(!supported)return;
+  const select=$('#edit-launch-mode'),manual=config.mode==='manual';
+  select.value=config.mode;refreshWorkspaceDropdown(select);
+  $('#edit-launch-source-fields').classList.toggle('hidden',config.mode!=='auto');
+  $('#edit-launch-manual-fields').classList.toggle('hidden',!manual);
+  const path=config.source||game.primaryExecutable;
+  $('#edit-launch-source').textContent=path;
+  $('#edit-launch-source').title=path;
+  $('#edit-launch-reset').disabled=!config.source&&!config.workingDirectory;
+  const input=$('#edit-launch-command');if(input.value!==config.command)input.value=config.command;
+}
+function changeEditLaunch(change) {
+  if(!editDraft||!canConfigureEditLaunch(editDraft.game))return;
+  const game=editDraft.game;
+  game.override.launchConfiguration={...editorLaunchConfiguration(game),...change};
+  ++editDraft.launchEdits;
+  renderEditLaunch(game);editLaunchFeedback('启动配置尚未保存。');
+}
+let editLaunchMenu=null;
+function closeEditLaunchMenu(restoreFocus=true) {
+  if(!editLaunchMenu)return false;
+  editLaunchMenu=null;
+  $('#edit-launch-modal').classList.add('hidden');$('#edit-modal').inert=false;
+  const opener=$('#edit-launch-open');opener.setAttribute('aria-expanded','false');
+  if(restoreFocus)focusWorkspaceElement(opener);
+  return true;
+}
+function renderEditLaunchMenu(owner,result=null,message='') {
+  if(editLaunchMenu!==owner)return;
+  owner.fileState=result?.fileState||owner.fileState;
+  const present=owner.fileState==='present',missing=owner.fileState==='missing',empty=owner.fileState==='empty';
+  const main=$('#edit-launch-main'),update=$('#edit-launch-update'),remove=$('#edit-launch-delete');
+  main.textContent=present?'编辑':'新建';main.disabled=owner.busy||!(present||missing);
+  update.disabled=owner.busy||!(present||empty);remove.disabled=owner.busy||!present;
+  if(result?.script)$('#edit-launch-script').textContent=result.script;
+  $('#edit-launch-status').textContent=message||(present?'已有启动文件':missing?'尚无启动文件':empty?'启动文件为空':owner.fileState==='unavailable'?'启动文件不可用':'正在读取…');
+}
+function editLaunchSavePending(draft) {
+  return draft.launchEdits||currentRootCardTask(editorSaveTasks.get(keyFor(draft.game)))?.phase==='running';
+}
+function editLaunchMenuCurrent(owner) {
+  return editLaunchMenu===owner&&editDraft===owner.draft&&selectedActionGame===owner.draft.game&&
+    owner.draft.mediaDataRoot===normalizedUiPath(snapshot.dataRoot)&&!owner.draft.primaryDirty&&!editLaunchSavePending(owner.draft);
+}
+async function openEditLaunchMenu() {
+  const game=selectedActionGame,draft=editDraft;
+  if(!canConfigureEditLaunch(game)||draft?.game!==game||editorLaunchConfiguration(game).mode==='direct'||editLaunchMenu)return;
+  if(draft.mediaDataRoot!==normalizedUiPath(snapshot.dataRoot)){editLaunchFeedback('游戏库目录已变化，请重新打开这张卡片。');return;}
+  if(draft.primaryDirty){editLaunchFeedback('请先保存真实游戏主程序，再管理启动文件。');return;}
+  if(editLaunchSavePending(draft)){editLaunchFeedback('请先保存启动配置，再管理启动文件。');return;}
+  const owner={args:editLaunchArgs(game),draft,busy:true,fileState:''};
+  editLaunchMenu=owner;
+  $('#edit-launch-script').textContent='';
+  $('#edit-launch-modal').classList.remove('hidden');$('#edit-modal').inert=true;
+  $('#edit-launch-open').setAttribute('aria-expanded','true');renderEditLaunchMenu(owner);
+  focusWorkspaceElement($('#edit-launch-cancel'));
+  try{
+    const result=await invoke('launchFileState',owner.args);
+    if(!editLaunchMenuCurrent(owner)){if(editLaunchMenu===owner)closeEditLaunchMenu();return;}
+    owner.busy=false;renderEditLaunchMenu(owner,result);
+    if(editLaunchMenu===owner&&document.activeElement===$('#edit-launch-cancel')){
+      const first = $('#edit-launch-main').disabled ? $('#edit-launch-update') : $('#edit-launch-main');
+      if(!first.disabled)focusWorkspaceElement(first);
+    }
+  }catch(error){owner.busy=false;renderEditLaunchMenu(owner,null,error.message);}
+}
+async function performEditLaunchFile(command) {
+  const owner=editLaunchMenu;if(!owner||owner.busy)return;
+  const current=()=>editLaunchMenuCurrent(owner);
+  const ensureCurrent=()=>{
+    if(current())return true;
+    if(editLaunchMenu===owner)closeEditLaunchMenu();
+    return false;
+  };
+  if(!ensureCurrent())return;
+  if(command==='editLaunchFile'&&owner.fileState!=='present')return;
+  if(command==='createLaunchFile'&&owner.fileState!=='missing')return;
+  let confirmed=true;
+  if(command==='deleteLaunchFile'){
+    if(owner.fileState!=='present')return;
+    confirmed=await askConfirm('删除启动文件 VBS','只删除本游戏的 StartGame.vbs。Steam 卡片仍在引用时不会删除。','删除',{current});
+  }else if(command==='updateLaunchFile'){
+    if(!['present','empty'].includes(owner.fileState))return;
+    confirmed=await askConfirm('更新启动文件 VBS','按已保存的配置重新生成 StartGame.vbs，手动编辑过的内容将替换并保留备份。引用此文件的 Steam 卡片下次启动将使用新脚本。','更新',{current});
+  }
+  if(!ensureCurrent())return;
+  if(!confirmed||owner.busy)return;
+  const args={...owner.args};
+  if(command==='createLaunchFile'||command==='updateLaunchFile')args.configuration=editorLaunchConfiguration(owner.draft.game);
+  owner.busy=true;renderEditLaunchMenu(owner,null,'正在处理…');
+  try{
+    const result=await invoke(command,args);
+    if(!ensureCurrent())return;
+    owner.busy=false;renderEditLaunchMenu(owner,result,result?.updated?'已更新启动文件。旧文件备份：'+result.backup:result?.unchanged?'启动文件已是当前配置。':result?.created?'已生成启动文件。':result?.deleted?'已删除启动文件。':command==='editLaunchFile'?'已交给文本编辑器。':'已沿用已有文件，未覆盖。');
+  }catch(error){
+    if(!ensureCurrent())return;
+    let state,message=error?.message||String(error);
+    // The file may have changed after the menu opened. Recheck once without repeating the action.
+    try{state=await invoke('launchFileState',owner.args);}catch{}
+    if(!ensureCurrent())return;
+    if(!['present','missing','empty','unavailable'].includes(state?.fileState)){
+      state={fileState:'unavailable'};message+=' 无法确认当前文件状态，请重新打开此菜单。';
+    }
+    owner.busy=false;renderEditLaunchMenu(owner,state,message);
+  }
+  if(editLaunchMenu===owner&&activeWorkspaceModal()===$('#edit-launch-modal')&&!visibleFocusables($('#edit-launch-modal')).includes(document.activeElement))
+    focusWorkspaceElement($('#edit-launch-main').disabled?$('#edit-launch-cancel'):$('#edit-launch-main'));
+}
+$('#edit-launch-mode').addEventListener('change',event=>changeEditLaunch({mode:event.target.value}));
+$('#edit-launch-command').addEventListener('input',event=>changeEditLaunch({command:event.target.value}));
+$('#edit-launch-reset').addEventListener('click',()=>{changeEditLaunch({source:'',workingDirectory:''});focusWorkspaceElement($('#edit-launch-pick'));});
+$('#edit-launch-pick').addEventListener('click',async()=>{
+  const epoch=editPresentationEpoch,game=selectedActionGame;
+  if(!canConfigureEditLaunch(game))return;
+  try{
+    const chosen=await invoke('pickLaunchFile',editLaunchArgs(game));
+    if(epoch!==editPresentationEpoch||!selectedActionGame||keyFor(selectedActionGame)!==keyFor(game))return;
+    if(!chosen?.cancelled&&chosen?.path){
+      const wrapper=normalizedUiPath(game.gameDirectory)+'\\startgame.vbs';
+      if(normalizedUiPath(chosen.path)===wrapper){editLaunchFeedback('不能将生成的 StartGame.vbs 指向自身。');return;}
+      changeEditLaunch({source:chosen.path,workingDirectory:''});
+    }
+  }catch(error){if(epoch===editPresentationEpoch)editLaunchFeedback(error.message);}
+});
+$('#edit-launch-open').addEventListener('click',openEditLaunchMenu);
+$('#edit-launch-main').addEventListener('click',()=>performEditLaunchFile(editLaunchMenu?.fileState==='present'?'editLaunchFile':'createLaunchFile'));
+$('#edit-launch-update').addEventListener('click',()=>performEditLaunchFile('updateLaunchFile'));
+$('#edit-launch-delete').addEventListener('click',()=>performEditLaunchFile('deleteLaunchFile'));
+for(const id of ['edit-launch-close','edit-launch-cancel'])$('#'+id).addEventListener('click',()=>closeEditLaunchMenu());
+$('#edit-launch-modal').addEventListener('click',event=>{if(event.target===event.currentTarget)closeEditLaunchMenu();});
 function draftName() { return $('#identity-name')?.value.trim() || ''; }
 function draftSteamId() { return $('#identity-steam-id')?.value.trim() || ''; }
 function validSteamAppIdInput(value) { return /^[1-9]\d*$/.test(value) && Number(value) <= 2147483647; }
@@ -2584,6 +3060,7 @@ function renderEditDraft(game = selectedActionGame) {
   $('#edit-title').textContent = gameDisplayName(game); $('#edit-path').textContent = game.primaryExecutable || game.gameDirectory || '';
   $('#edit-status').className = `badge ${tone}`; $('#edit-status').textContent = label;
   setBucketOptions(editDraft?.bucket || manualBucket(game));
+  renderEditLaunch(game);
   renderArtworkDraft();
   renderEditorOperationState();
 }
@@ -2613,9 +3090,11 @@ function restoreEditReturnFocus(directory) {
 function focusEditModal() {
   const modal = $('#edit-modal');
   if (!modal) return false;
-  const preferred = workspaceDropdownTriggerForSelect($('#edit-primary-select')) ||
+  const cover = modal.querySelector('#artwork-cover-preview');
+  const preferred = (nativeCoverTarget(selectedActionGame) && cover) ||
+    workspaceDropdownTriggerForSelect($('#edit-primary-select')) ||
     workspaceDropdownTriggerForSelect($('#edit-bucket-select')) ||
-    modal.querySelector('#artwork-cover-preview');
+    cover;
   return focusModalItem(modal, preferred);
 }
 function refreshNativeArtworkForEdit(game) {
@@ -2658,6 +3137,9 @@ function openEdit(game) {
   const dataRoot=normalizedUiPath(snapshot.dataRoot),rootChanged=typeof editDraft?.mediaDataRoot==='string'&&editDraft.mediaDataRoot!==dataRoot;
   cancelEditReturnFocus();
   if ($('#edit-modal').classList.contains('hidden') || rootChanged || keyFor(selectedActionGame || {}) !== keyFor(game) || normalizedUiPath(selectedActionGame?.primaryExecutable||'')!==normalizedUiPath(game.primaryExecutable||'')) {
+    closeSharedWallpaperPlayback(false);
+    closeEditLaunchMenu(false);
+    editLaunchFeedback();
     cancelEditorBackgroundTasks();
     ++editPresentationEpoch;nativeArtworkRefreshOwner=null;editorArtworkRenderPending=false;sharedWallpaperPreviewChoice=null;
   }
@@ -2712,7 +3194,7 @@ function openEdit(game) {
     refreshWorkspaceDropdown(select);
     refreshWorkspaceDropdown($('#edit-bucket-select'));
     const primaryDropdown = workspaceDropdownForSelect(select);
-    primaryDropdown?.wrapper.classList.toggle('hidden', nativeSteam || candidates.length <= 1);
+    primaryDropdown?.wrapper.classList.toggle('hidden', nativeSteam || !candidates.length);
     renderEditorOperationState();
     $('#identity-steam-id').disabled=Boolean(game.mediaOnly)||nativeSteam;$('#identity-steam-id-clear').disabled=Boolean(game.mediaOnly)||nativeSteam;
     $('#edit-modal').classList.remove('hidden');const focusEpoch=editPresentationEpoch;
@@ -2868,21 +3350,31 @@ function artworkOverride(game) {
 }
 function artworkLabel(type) { return type === 'cover' ? '封面' : type === 'long' ? '横版封面' : '壁纸'; }
 function artworkSearchTypeForSlot(type) { return type; }
+function artworkPlanPreview(game, type) {
+  return game?.steam?.artworkPreview?.[type === 'cover' ? 'tall' : type === 'long' ? 'long' : 'hero'];
+}
+function recoveredManualArtwork(preview, saved) {
+  const choice = preview?.manualRecovery;
+  if (preview?.provider !== 'manual-override' || !choice?.file || !choice?.portableFile || !saved ||
+      choice.file !== saved.file || choice.portableFile !== saved.portableFile || choice.updatedAt !== saved.updatedAt) return null;
+  return artworkPreviewUrl(preview) ? preview : null;
+}
 function artworkEntry(game, type) {
   const override = artworkOverride(game);
   const protection = override.artworkProtection && typeof override.artworkProtection === "object" ? override.artworkProtection : {};
   if (protection[type] === "deleted") return null;
   const entry = override[type];
+  const preview = artworkPlanPreview(game, type);
+  const recovered = recoveredManualArtwork(preview, entry);
+  if (recovered) return { ...recovered, source: "manual", priority: "manual" };
   if (entry?.available !== false && artworkPreviewUrl(entry)) return { ...entry, source: "manual", priority: "manual" };
-  const preview = type === "cover" ? game?.steam?.artworkPreview?.tall
-    : type === "long" ? game?.steam?.artworkPreview?.long
-    : game?.steam?.artworkPreview?.hero;
+  if (preview?.manualRecovery) return null;
   return preview ? { ...preview, source: preview.source === "manual" ? "manual" : "automatic", priority: preview.source === "manual" ? "manual" : "automatic" } : null;
 }
 function artworkPreviewUrl(entry) {
   if (!entry) return '';
   const cacheBust = value => {
-    const updated = Number(entry.updatedAt || entry.updated_at || 0);
+    const updated = entry.previewRevision || Number(entry.updatedAt || entry.updated_at || 0);
     if (!updated || !/^https?:\/\//i.test(value)) return value;
     return `${value}${value.includes('?') ? '&' : '?'}v=${encodeURIComponent(String(updated))}`;
   };
@@ -2920,7 +3412,8 @@ async function downloadIgdbArtworkFallback(target, label, type) {
       candidates.find(candidate => String(candidate?.provider || '').toLocaleLowerCase() === 'baidu-image' && candidate?.url);
     if (!fallback) throw new Error('没有可用的 IGDB 备用图片');
     downloadingCandidateUrl = fallback.url;
-    const downloaded = await invoke('downloadArtworkCandidate', { executable: game.primaryExecutable, type: requestType, url: fallback.url }, ARTWORK_SEARCH_TIMEOUT_MS);
+    const target=requestType==='wallpaper'?null:nativeCoverTarget(game);
+    const downloaded = await invoke('downloadArtworkCandidate', { ...(target||{executable:game.primaryExecutable}), type:requestType, url:fallback.url }, ARTWORK_SEARCH_TIMEOUT_MS);
     if(!current())return;
     if(typeof downloaded?.path!=='string'||!downloaded.path.trim())throw new Error('图片下载没有返回有效文件，请重新搜索或指定图片。');
     artworkDraft[type] = { state: 'set', asset: {
@@ -2980,10 +3473,11 @@ function artworkSlotMarkup(slot, type) {
   const label = artworkLabel(type);
   if (slot?.state === "deleted") return `<span class="artwork-empty artwork-deleted">${label}已删除，保存后不自动补回</span>`;
   if(slot?.previewError)return `<span class="artwork-empty">${escapeHtml(slot.previewError)}</span>`;
-  return artworkDropMarkup(slot?.asset || null, label);
+  return artworkDropMarkup(slot?.previewAsset || slot?.asset || null, label);
 }
 function editorArtworkActionAvailable(type, wallpaperMode = sharedWallpaperMode()) {
-  return !nativeEditorMissingPrimary(selectedActionGame) || type === 'wallpaper' && wallpaperMode === 'dynamic';
+  return !nativeEditorMissingPrimary(selectedActionGame) || type === 'wallpaper' && wallpaperMode === 'dynamic' ||
+    (type==='cover'||type==='long')&&Boolean(nativeCoverTarget(selectedActionGame));
 }
 function setEditorArtworkAccess(target, type, allowed) {
   if (allowed && target.getAttribute('role') !== 'button') {
@@ -3011,6 +3505,7 @@ function renderArtworkDraft() {
     }
   }
   renderSharedWallpaperPreview();
+  if(nativeCoverTarget(selectedActionGame))renderEditorOperationState();
 }
 function resumeEditorArtworkPresentation(){
   if(editorArtworkRenderPending&&selectedActionGame&&!$('#edit-modal').classList.contains('hidden')&&libraryRenderAllowed())presentSharedWallpaperEditor();
@@ -3039,7 +3534,7 @@ function closeArtworkActionMenu(restoreFocus = true) {
 }
 function artworkActionForCurrentType(action) {
   const type = artworkActionType;
-  closeArtworkActionMenu(false);
+  closeArtworkActionMenu(type!=='wallpaper');
   if (!selectedActionGame || !editorArtworkActionAvailable(type)) return false;
   if(type==='wallpaper'&&(sharedWallpaperMode()==='dynamic'||selectedActionGame?.mediaOnly))return actOnSharedWallpaper(action);
   if (action === 'search') return searchArtwork(type);
@@ -3218,9 +3713,14 @@ function artworkDraftFromGame(game) {
   const override = artworkOverride(game);
   const protection = override.artworkProtection && typeof override.artworkProtection === "object" ? override.artworkProtection : {};
   const slotFor = type => {
-    const raw = override[type];
-    if (raw) return { state: "set", asset: { ...raw, path: raw.file || raw.path || raw.portableFile || raw.url || "" } };
     if (protection[type] === "deleted") return { state: "deleted", asset: null };
+    const raw = override[type];
+    if (raw) {
+      const slot = { state: "set", asset: { ...raw, path: raw.file || raw.path || raw.portableFile || raw.url || "" } };
+      const recovered = recoveredManualArtwork(artworkPlanPreview(game, type), raw);
+      if (recovered) slot.previewAsset = recovered;
+      return slot;
+    }
     return { state: "inherit", asset: artworkEntry(game, type) };
   };
   return { cover: slotFor("cover"), long: slotFor("long"), wallpaper: slotFor("wallpaper"), dirty: { cover: false, long: false, wallpaper: false } };
@@ -3393,12 +3893,12 @@ async function applyArtworkCandidate(candidate, card, galleryContext) {
   downloadingCandidateUrl = candidate.url; card?.classList.add("loading"); card?.setAttribute("aria-busy", "true");
   let presentResult=null;
   try {
-    const result = await invoke("downloadArtworkCandidate", { executable: context.executable, type: context.type, url: candidate.url }, ARTWORK_SEARCH_TIMEOUT_MS);
+    const result = await invoke("downloadArtworkCandidate", { ...(nativeCoverTarget(selectedActionGame)||{executable:context.executable}), type:context.type, url:candidate.url }, ARTWORK_SEARCH_TIMEOUT_MS);
     if (!artworkSearchContextCurrent(context)) return false;
     if (typeof result?.path !== 'string' || !result.path.trim()) throw new Error('图片下载没有返回有效文件，请选择其他候选。');
     artworkDraft[context.slot] = { state: "set", asset: { path: result.path, file: result.path, width: result.width, height: result.height, provider: candidate.provider || "baidu-image", source: "search" } };
     artworkDraft.dirty[context.slot] = true;
-    presentResult=()=>{$("#artwork-search-modal").classList.add("hidden");renderArtworkDraft();showNotice(artworkLabel(context.slot)+"已下载，请点击“保存内容”。",false,libraryNotice);};
+    presentResult=()=>{$("#artwork-search-modal").classList.add("hidden");renderArtworkDraft();ownerFocusForCover(context.slot);showNotice(artworkLabel(context.slot)+"已下载，请点击“保存内容”。",false,libraryNotice);};
     return true;
   } catch (error) {
     if (artworkSearchContextCurrent(context) && !String(error?.message || error).includes("CANCELLED")) {
@@ -3411,9 +3911,13 @@ async function applyArtworkCandidate(candidate, card, galleryContext) {
     queueArtworkCandidatePresentation(context,()=>{card?.classList.remove("loading");card?.removeAttribute("aria-busy");const task=presentResult?.();if(task?.catch)task.catch(error=>{if(artworkSearchContextCurrent(context))showError(error,libraryNotice);});});
   }
 }
+function ownerFocusForCover(type) {
+  if(type==='cover'||type==='long')$(`#artwork-${type}-preview`)?.focus({preventScroll:true});
+}
 async function searchArtwork(type) {
   artworkPathRequests.delete(['cover','long','wallpaper'].includes(type)?type:'cover');
   document.getElementById('artwork-video-quality-row')?.classList.add('hidden');
+  $('#artwork-video-title-form').classList.add('hidden');
   if (!selectedActionGame) { showNotice("请先打开一个游戏卡片的编辑页面。", true, libraryNotice); return; }
   const token = ++artworkTaskToken;
   downloadingCandidateUrl = '';
@@ -3428,6 +3932,7 @@ async function searchArtwork(type) {
   $("#artwork-search-empty").classList.add("hidden");
   $("#artwork-search-modal").classList.remove("hidden");
   const game=selectedActionGame,context=artworkSearchContext(),key=artworkSearchCacheKey(game,artworkSearchType),owner=beginArtworkSearchPresentation(()=>artworkSearchContextCurrent(context)&&artworkSearchCacheKey(selectedActionGame,context.type)===key);
+  owner.restoreFocus=()=>ownerFocusForCover(context.slot);
   try { const result = await ensureArtworkSearch(game, artworkSearchType); queueArtworkSearchPresentation(owner,()=>renderArtworkCandidates(result,owner)); }
   catch (error) { if (!String(error?.message || error).includes("CANCELLED")) queueArtworkSearchPresentation(owner,()=>{ $("#artwork-search-list").innerHTML = '<div class="search-loading error">搜索失败，可返回后改用“指定图片”</div>'; showError(error, libraryNotice); }); }
   finally { if (token === artworkTaskToken) artworkTaskInFlight = false; }
@@ -3490,6 +3995,7 @@ function rebaseSavedEditor(submitted,saved,refreshed,fields) {
   syncIdentityDraft();syncArtworkDraftToEdit();
   const primaryLater=normalizedUiPath(submitted.game.primaryExecutable)!==normalizedUiPath(saved.game.primaryExecutable);
   const bucketLater=submitted.bucket!==saved.bucket;
+  const launchLater=submitted.launchEdits!==saved.launchEdits;
   const changed={};
   for(const type of ['cover','long','wallpaper'])changed[type]=
     JSON.stringify(submitted.game.override?.[type])!==JSON.stringify(saved.game.override?.[type])||
@@ -3503,7 +4009,7 @@ function rebaseSavedEditor(submitted,saved,refreshed,fields) {
     snapshot.gameMedia.entries[media.key]=structuredClone(media);
   }
   const base=draftFor(refreshed);
-  if(!nameLater&&!idLater&&!primaryLater&&!bucketLater&&!Object.values(changed).some(Boolean))editDraft=base;
+  if(!nameLater&&!idLater&&!primaryLater&&!bucketLater&&!launchLater&&!Object.values(changed).some(Boolean))editDraft=base;
   else{
     const copy=(target,source,key)=>{if(Object.prototype.hasOwnProperty.call(source||{},key))target[key]=structuredClone(source[key]);else delete target[key];};
     submitted.original=base.original;submitted.originalBucket=base.originalBucket;submitted.identityBaseline=base.identityBaseline;
@@ -3512,6 +4018,7 @@ function rebaseSavedEditor(submitted,saved,refreshed,fields) {
     if(!idLater)for(const field of ['steamId','igdbId','idCleared'])copy(submitted.game.override,refreshed.override,field);
     if(!primaryLater){submitted.game.primaryExecutable=refreshed.primaryExecutable;submitted.game.steam=structuredClone(refreshed.steam||{});}
     if(!bucketLater)submitted.bucket=base.bucket;
+    if(!launchLater){copy(submitted.game.override,refreshed.override,'launchConfiguration');submitted.launchEdits=0;}
     submitted.game.override.artworkProtection||={};
     for(const type of ['cover','long','wallpaper']){
       if(!changed[type]){copy(submitted.game.override,refreshed.override,type);copy(submitted.game.override.artworkProtection,refreshed.override?.artworkProtection,type);}
@@ -3528,7 +4035,7 @@ function rebaseSavedEditor(submitted,saved,refreshed,fields) {
   steamIdClearPending=selectedActionGame.override?.idCleared===true;
   artworkDraft=artworkDraftFromGame(selectedActionGame);
 }
-async function persistEditDraft() {
+async function persistEditDraft(onArtworkSaved) {
   if(!editDraft?.game)return false;
   const submitted=editDraft,key=keyFor(submitted.game),dataRoot=normalizedUiPath(snapshot.dataRoot);
   if(typeof submitted.mediaDataRoot==='string'&&submitted.mediaDataRoot!==dataRoot){showNotice('游戏库目录已变化，请重新打开这张卡片后再保存。',true,libraryNotice);return false;}
@@ -3561,18 +4068,20 @@ async function persistEditDraft() {
     // a missing old source must not block an unrelated primary correction.
     if(deleted||entry?.available!==false&&(entry?.portableFile||entry?.path||entry?.file))artworkChanges[type]=true;
   }
-  if(saved.artworkDirty||Object.values(artworkChanges).some(Boolean)){
-    const args={executable:game.primaryExecutable};
-    for(const type of ['cover','long','wallpaper'])if(artworkChanges[type]){
+  const nativeCover=nativeCoverTarget(game),changedSlots=(missingPrimary?['cover','long']:['cover','long','wallpaper']).filter(type=>artworkChanges[type]);
+  if(changedSlots.length&&(!missingPrimary||nativeCover)){
+    const args=nativeCover||{executable:game.primaryExecutable};
+    for(const type of changedSlots){
       const entry=manualArtwork[type],transferring=primaryChanged&&!saved.artworkChanged[type];
       const value=manualArtwork.artworkProtection?.[type]==='deleted'?'':transferring
         ?entry?.portableFile||entry?.path||entry?.file||''
         :entry?.path||entry?.file||entry?.portableFile||entry?.url||'';
       args[type+'Path']=value;args['clear'+type[0].toUpperCase()+type.slice(1)]=!value;
     }
-    add('saveArtworkOverride',args);
+    operations.push({command:'saveArtworkOverride',arguments:args});
   }
   if(saved.bucket!==saved.originalBucket)add('setBucket',{gameDirectory:game.gameDirectory,bucket:saved.bucket});
+  if(saved.launchEdits&&canConfigureEditLaunch(game))add('saveLaunchConfiguration',{...editLaunchArgs(game),configuration:editorLaunchConfiguration(game)});
   if(!operations.length){
     const failed=editorSaveTasks.get(key);
     // An explicit unchanged save withdraws this draft's failed intent. It
@@ -3594,6 +4103,19 @@ async function persistEditDraft() {
       snapshot=preserveNewerEditorMedia(next);
       const refreshed=mergedGames().find(item=>keyFor(item)===key&&normalizedUiPath(item.primaryExecutable)===normalizedUiPath(game.primaryExecutable));
       if(refreshed)rebaseSavedEditor(submitted,saved,refreshed,submittedFields);
+      if(operations.some(op=>op.command==='saveArtworkOverride')&&canUpdateEditSteamLaunch(refreshed)){
+        showNotice('素材已保存到游戏库，尚未同步到 Steam。',false,libraryNotice);
+        if(operations.some(op=>op.command==='saveArtworkOverride'&&['coverPath','longPath','wallpaperPath'].some(field=>op.arguments[field])))onArtworkSaved?.(refreshed);
+      }
+      if(saved.launchEdits&&refreshed&&keyFor(selectedActionGame||{})===key&&!editDraft?.launchEdits){
+        const sync=next?.launchSave?.scriptSync;
+        const launchSaveMessage={
+          updated:'启动配置已保存，VBS 已更新。',
+          current:'启动配置已保存，VBS 已是当前配置。',
+          preserved:'启动配置已保存，原 VBS 已保留；新配置尚未应用到启动文件。'
+        };
+        editLaunchFeedback((launchSaveMessage[sync]||'启动配置已保存。')+' Steam 卡片未改写。');
+      }
       renderCardOperationLibrary('editor-save-card-presentation');
     }
     return true;
@@ -3610,6 +4132,8 @@ async function persistEditDraft() {
 function setBucketOptions(value) { const select = $('#edit-bucket-select'); if (select) { select.value = value || 'auto'; refreshWorkspaceDropdown(select); } }
 function closeEdit() {
   ++editPresentationEpoch;nativeArtworkRefreshOwner=null;editorArtworkRenderPending=false;
+  closeSharedWallpaperPlayback(false);
+  closeEditLaunchMenu(false);
   stopSharedWallpaperPreview();
   document.querySelectorAll('#edit-modal [data-controller-input]').forEach(finishControllerTextInput);
   cancelEditorBackgroundTasks();
@@ -3628,39 +4152,167 @@ function closeEdit() {
 }
 async function refreshSteamPlan() { try { snapshot = await invoke('plan', selectedTargetArguments()); renderEntry(); renderLibrary(); } catch (error) { showError(error, libraryNotice); } }
 function steamAccountWriteWarning(result){return String(result?.steamAccountWriteWarning||result?.steamPlan?.accountReadWarning||'');}
-async function runBusy(command, title, detail, args = {}, success = '') {
+const steamAddLabels={added:'已加入 Steam',existing:'原已在 Steam',updated:'已更新原 Steam 卡片',current:'原卡启动设置未变',failed:'启动文件未应用',skipped:'本次未加入',partial:'部分完成',unknown:'结果未确认'};
+const steamAddStaticSlots={tall:'竖版封面',long:'横版封面',hero:'详情背景'};
+function missingSteamStaticArtwork(row) {
+  return Object.keys(steamAddStaticSlots).filter(slot=>row?.artwork?.[slot]?.present===false);
+}
+function describeSteamAdd(result, directories) {
+  const receipt=steamCommitReceipts.get(result), keys=new Set(directories.map(normalizedUiPath).filter(Boolean));
+  const accounts=receipt?.mode==='steam-library-add-commit-all-accounts' ? receipt.accountResults : receipt?[receipt]:[];
+  const warning=String(result?.steamAccountWriteWarning||receipt?.accountReadWarning||'');
+  const incomplete=Boolean(warning||receipt?.partialSteamAccounts||receipt?.displayAccountCompletionConfirmed===false);
+  const errors=new Set(),missingExistingArtwork=new Map();
+  const evidence=(Array.isArray(accounts)?accounts:[]).map(account=>{
+    if(account?.mode!=='steam-library-add-commit'||!Array.isArray(account.items)||
+      !(account.committed===true||account.committed===false&&account.reason==='nothing-ready-to-add'))return null;
+    const confirmed=new Map();
+    for(const item of account.items){
+      const key=normalizedUiPath(item?.gameDirectory);
+      if(!keys.has(key))continue;
+      if(!item.launchError&&item.status==='already-in-steam'){
+        const missing=missingSteamStaticArtwork(item);
+        if(missing.length)missingExistingArtwork.set(key,new Set([...(missingExistingArtwork.get(key)||[]),...missing]));
+      }
+      if(item.launchError){confirmed.set(key,'failed');errors.add(String(item.launchError));}
+      else if(account.committed===true&&item.launchUpdated===true)confirmed.set(key,'updated');
+      else if(item.launchAlreadyCurrent===true)confirmed.set(key,'current');
+      else if(account.committed===true&&item.status==='added-to-steam')confirmed.set(key,'added');
+      else if(item.status==='already-in-steam')confirmed.set(key,'existing');
+    }
+    return confirmed;
+  });
+  const outcomes=new Map(),accountStates=new Map();
+  for(const key of keys){
+    const states=evidence.map(account=>account?account.get(key)||'skipped':'unknown');
+    accountStates.set(key,states);
+    const present=states.find(state=>state==='updated')||states.find(state=>state==='added')||states.find(state=>state==='current')||states.find(state=>state==='existing');
+    const uncertain=incomplete||!states.length||states.includes('unknown');
+    outcomes.set(key, present ? uncertain||states.includes('skipped')||states.includes('failed')?'partial':present
+      : uncertain?'unknown':states.includes('failed')?'failed':'skipped');
+  }
+  return {outcomes,accountStates,warning,errors:[...errors],missingExistingArtwork};
+}
+function presentSteamAdd(result, directories, dataRoot, gameName = '', singleTask = null) {
+  const {outcomes,accountStates,warning,errors,missingExistingArtwork}=describeSteamAdd(result,directories);
+  const counts={added:0,existing:0,updated:0,current:0,failed:0,skipped:0,partial:0,unknown:0};
+  for(const [key,outcome] of outcomes){
+    ++counts[outcome];
+    const task=steamCommitTasks.get(key);
+    const settled={phase:outcome==='failed'?'failed':'completed',label:steamAddLabels[outcome],partialAccounts:outcome==='partial',error:outcome==='failed'?errors.join('\n'):''};
+    if(singleTask)Object.assign(singleTask,settled);
+    else if(!task?.awaitingReceipt)steamCommitTasks.set(key,{dataRoot,...settled});
+  }
+  let message;
+  if(gameName){
+    const key=outcomes.keys().next().value,states=accountStates.get(key)||[];
+    message='“'+gameName+'”：'+steamAddLabels[outcomes.get(key)||'unknown']+'。';
+    if(new Set(states).size>1){
+      const details=[['added','新加入'],['updated','已更新'],['current','已是当前启动设置'],['existing','保留原卡']]
+        .map(([state,label])=>[states.filter(value=>value===state).length,label])
+        .filter(([count])=>count>0).map(([count,label])=>label+' '+count+' 个账户');
+      if(details.length)message+='\n'+details.join('，')+'。';
+    }
+  }
+  else{
+    const parts=[['added','新加入'],['existing','原已在 Steam'],['updated','已更新'],['current','无需更新'],['failed','启动文件未应用'],['skipped','未加入'],['partial','部分完成'],['unknown','结果未确认']]
+      .filter(([key])=>counts[key]>0).map(([key,label])=>label+' '+counts[key]+' 项');
+    message=parts.length?'加入 Steam：'+parts.join('，')+'。':'加入 Steam 结果未确认。';
+  }
+  if(counts.unknown||!outcomes.size)message+='请刷新游戏库核对，勿直接重复加入。';
+  if(missingExistingArtwork.size){
+    const missing=missingExistingArtwork.get(outcomes.keys().next().value);
+    const scope=gameName&&missing?`有 Steam 账户的原卡缺少${Object.entries(steamAddStaticSlots)
+      .filter(([slot])=>missing.has(slot)).map(([,label])=>label).join('、')}`:`${missingExistingArtwork.size} 项原卡缺少静态素材`;
+    message+=`\n${scope}。本次未补齐。可在编辑卡片中选择「同步 Steam 素材」。`;
+  }
+  if(warning)message+='\n'+warning;
+  if(errors.length)message+='\n'+errors.join('\n');
+  presentLibraryAction(()=>showSteamAddNotice(message,Boolean(warning||counts.failed||counts.skipped||counts.partial||counts.unknown||!outcomes.size),dataRoot), 'steam-commit-notice-presentation');
+  return {outcomes,accountStates};
+}
+async function runBusy(command, title, detail, args = {}, success = '', onSnapshot) {
   const context = captureSteamActionContext(), owner = { kind: 'command', context };
+  const combinedSteamRemoval = command==='removeGame'&&args.removeSteamShortcut===true;
   const current = () => busyOwner === owner && steamActionContextCurrent(context);
   const matches = result => typeof result?.dataRoot !== 'string' || normalizedUiPath(result.dataRoot) === context.dataRoot;
   const present = action => { try { action(); } catch (error) { silentRenderPending = true; reportUiError('busy-command-presentation', error, { command }); } };
   clearNotice();setBusy(true, title, detail, owner);
   try {
     const result = await invoke(command, args);
+    if (command === 'commit' && current() && matches(result)) present(() => {
+      presentSteamAdd(result, args.selectedGameDirectories || [], context.dataRoot);
+      refreshCardOperationState();
+    });
     if (current() && matches(result)) present(() => {
+      const removalNeedsReadback=combinedSteamRemoval&&(result.readOnly===true||result.steamWriteViewUnavailable===true||
+        result.steamRemovalViewStale===true||result.steamPlanCacheOnly===true||result.steamPlanError!=null);
       if (command === 'closeSteam') applySteamRuntimeState(result);
       else {
-        snapshot = preserveNewerEditorMedia(result);
-        if (libraryRenderAllowed()) { renderEntry();if (!$('#library-view').classList.contains('hidden')) renderLibrary(); }
-        else silentRenderPending = true;
+        if(command==='deleteFromSteam'||command==='refreshSteamArtwork'||combinedSteamRemoval){
+          // A read sent before the write can arrive after its receipt.
+          ++silentSteamReconcileRevision;
+          const deferRender=!libraryRenderAllowed();
+          applyLibrarySnapshot(removalNeedsReadback?{...result,steamPlanReadPending:true}:result,{deferRender,normalized:true});
+          if(deferRender)silentRenderPending=true;
+          if(onSnapshot)onSnapshot(result);
+        } else {
+          snapshot = preserveNewerEditorMedia(result);
+          if (onSnapshot) onSnapshot(result);
+          if (libraryRenderAllowed()) { renderEntry();if (!$('#library-view').classList.contains('hidden')) renderLibrary(); }
+          else silentRenderPending = true;
+        }
       }
-      if (success) {
-        const warning = ['commit','deleteFromSteam','refreshSteamArtwork'].includes(command) ? steamAccountWriteWarning(result) : '';
-        const message = warning ? (command === 'commit' ? '加入 Steam 部分完成。' : success) + '\n' + warning : success;
-        if (command === 'commit') showSteamAddNotice(message, Boolean(warning), context.dataRoot);
-        else showNotice(message, Boolean(warning), $('#library-view').classList.contains('hidden') ? notice : libraryNotice);
+      if (success && command !== 'commit') {
+        const warning = ['deleteFromSteam','refreshSteamArtwork'].includes(command) ? steamAccountWriteWarning(result) : '';
+        const repaired = result?.steamArtworkFilesRepaired;
+        const partial = result?.steamArtworkPartial === true;
+        if (command === 'refreshSteamArtwork') {
+          const incomplete = Boolean(warning || partial || result?.steamArtworkCoverageIncomplete === true || result?.steamArtworkViewStale === true);
+          const alreadyCurrent = repaired === 0 && result?.steamArtworkAlreadyCurrent === true && !incomplete;
+          const headline = repaired > 0 ? incomplete
+            ? `已写入并校验 ${repaired} 个素材文件${partial ? '，部分账户未完成' : ''}。`
+            : success : alreadyCurrent ? 'Steam 卡片素材已是当前状态，无需写入。' : '';
+          showSteamArtworkNotice([headline, warning].filter(Boolean).join('\n') || '没有确认写入新的 Steam 素材。', incomplete || !(repaired > 0 || alreadyCurrent), context.dataRoot);
+          if(result.steamArtworkViewStale===true||result.steamWriteViewUnavailable===true)scheduleSilentRefresh({advisory:true,steamPlan:true});
+        } else {
+          const headline=command==='deleteFromSteam'&&result.steamRemovalPartial===true?'仅已读取的 Steam 账户完成处理，本地记录保留。':
+            command==='deleteFromSteam'&&result.steamRemovalViewStale?'Steam 删卡回执已确认，本地记录保留。':success;
+          const message=[headline, warning].filter(Boolean).join('\n');
+          if(removalNeedsReadback){
+            showSteamRemovalNotice('Steam 快捷方式和本地记录已删除，列表暂未更新。请刷新核对，无需再次删除。',true,context.dataRoot);
+            scheduleSilentRefresh({advisory:true,steamPlan:true});
+          }else if(command==='deleteFromSteam'){
+            const stale=result.steamRemovalViewStale===true;
+            showSteamRemovalNotice(message,Boolean(warning)||stale,context.dataRoot);
+            if(stale)scheduleSilentRefresh({advisory:true,steamPlan:true});
+          }else showNotice(message,Boolean(warning),$('#library-view').classList.contains('hidden')?notice:libraryNotice);
+        }
       }
     });
     return true;
   } catch (error) {
     if (!current()) return false;
     const text = error?.message || String(error), cancelled = text.includes('TASK_CANCELLED') || text.includes('ERROR_CANCELLED');
+    const steamRemoval=command==='deleteFromSteam'||combinedSteamRemoval;
+    if(steamRemoval||command==='refreshSteamArtwork') present(()=>{
+      // A failed or cancelled response may follow a completed account write.
+      // A cached `state` reply cannot confirm the resulting membership.
+      ++silentSteamReconcileRevision;
+      const deferRender=!libraryRenderAllowed();
+      applyLibrarySnapshot({...snapshot,steamPlanReadPending:true},{normalized:true,deferRender,preserveWaiting:true});
+      if(deferRender)silentRenderPending=true;
+      scheduleSilentRefresh({advisory:true,steamPlan:true});
+    });
     if (cancelled) present(() => {
       if (command === 'commit') showSteamAddNotice('已取消加入 Steam。', false, context.dataRoot);
+      else if (command === 'refreshSteamArtwork') showSteamArtworkNotice('已取消素材同步。', true, context.dataRoot);
+      else if (steamRemoval) showSteamRemovalNotice('移出操作已取消，请刷新核对 Steam 状态。',true,context.dataRoot);
       else showNotice(/搜索游戏|搜索候选|识别真实游戏/.test(title) ? '已取消搜索，返回当前游戏。' : '已取消当前任务。', false, $('#library-view').classList.contains('hidden') ? notice : libraryNotice);
       if (searchReturnToEdit && selectedActionGame) { searchReturnToEdit = false;$('#identity-search-modal')?.classList.add('hidden');openEdit(selectedActionGame); }
     });
     else {
-      if (['commit','deleteFromSteam','refreshSteamArtwork'].includes(command)) {
+      if (command==='commit') {
         try {
           const next = await invoke('state');
           if (current() && matches(next)) present(() => applyLibrarySnapshot(next, { deferRender: !libraryRenderAllowed() }));
@@ -3668,6 +4320,8 @@ async function runBusy(command, title, detail, args = {}, success = '') {
       }
       if (current()) present(() => {
         if (command === 'commit') showSteamAddNotice(text, true, context.dataRoot);
+        else if (command === 'refreshSteamArtwork') showSteamArtworkNotice(text, true, context.dataRoot);
+        else if (steamRemoval) showSteamRemovalNotice(text,true,context.dataRoot);
         else showError(error, $('#library-view').classList.contains('hidden') ? notice : libraryNotice);
       });
     }
@@ -3680,13 +4334,16 @@ async function startNonBlockingRefresh() {
   if (['starting', 'queued', 'running'].includes(manualRefreshProgress.phase) && (!manualRefreshOwner || steamActionContextCurrent(manualRefreshOwner))) return;
   const context = captureSteamActionContext();manualRefreshOwner = context;
   clearNotice();
-  manualRefreshProgress = { phase: 'starting', current: 0, total: 0, round: 1, roundLabel: '第一轮', roundCurrent: 0, roundTotal: 0 };
+  const starting = { phase: 'starting', current: 0, total: 0, round: 1, roundLabel: '第一轮', roundCurrent: 0, roundTotal: 0 };
+  manualRefreshProgress = starting;
   renderArtworkRefreshControl();
   const owner = { kind: 'scrape', context };
   setBusy(true, '正在启动手动刷新', '识别将在后台合并执行，页面保持可操作。', owner);
   try {
     const next = await invoke('prepare');
-    if (manualRefreshOwner !== context) return;
+    // Progress and completion can arrive while Host is still building the
+    // prepare reply. That reply must not roll back a newer progress event.
+    if (manualRefreshOwner !== context || manualRefreshProgress !== starting) return;
     if (!admitWorkspaceActionReply(context, next)) {
       if (steamActionContextCurrent(context)) throw new Error('刷新结果不属于当前游戏库，已保留当前列表。');
       return;
@@ -3700,7 +4357,7 @@ async function startNonBlockingRefresh() {
       showNotice('手动刷新已启动，完成后自动更新页面。', false, libraryNotice);
     }, 'manual-refresh-presentation');
   } catch (error) {
-    if (manualRefreshOwner !== context || !steamActionContextCurrent(context)) return;
+    if (manualRefreshOwner !== context || manualRefreshProgress !== starting || !steamActionContextCurrent(context)) return;
     manualRefreshProgress = { phase: 'failed', current: 0, total: 0, round: 1, roundLabel: '第一轮', roundCurrent: 0, roundTotal: 0 };
     presentLibraryAction(() => { renderArtworkRefreshControl();showError(error, libraryNotice); }, 'manual-refresh-error-presentation');
   } finally {
@@ -3779,10 +4436,16 @@ $('#pick-root-button').addEventListener('click', () => pickAndAddLibraryPath('pi
 $('#pick-game-button').addEventListener('click', () => pickAndAddLibraryPath('pickExecutable', 'addGame', '正在手动加入游戏', '正在读取所选 EXE 所在的游戏目录。', '游戏已加入，自动规则不会覆盖。'));
 const steamAddNotices = [];
 let steamAddNoticeReturnFocus = null;
-function showSteamAddNotice(message, error = false, dataRoot = normalizedUiPath(snapshot.dataRoot)) {
+function showSteamAddNotice(message, error = false, dataRoot = normalizedUiPath(snapshot.dataRoot), title = error ? '加入 Steam 未完成' : '加入 Steam') {
   if (dataRoot !== normalizedUiPath(snapshot.dataRoot)) return;
-  steamAddNotices.push({ message: String(message), error, dataRoot });
+  steamAddNotices.push({ message: String(message), title, dataRoot });
   presentSteamAddNotice();
+}
+function showSteamArtworkNotice(message, error, dataRoot) {
+  showSteamAddNotice(message, error, dataRoot, error ? 'Steam 素材同步未完成' : 'Steam 素材同步');
+}
+function showSteamRemovalNotice(message, incomplete, dataRoot) {
+  showSteamAddNotice(message,incomplete,dataRoot,incomplete?'移出 Steam：请核对':'已移出 Steam');
 }
 function steamDecisionVisible() {
   return Boolean($('#confirm-modal:not(.hidden),#steam-commit-modal:not(.hidden),#steam-delete-modal:not(.hidden)'));
@@ -3795,7 +4458,7 @@ function presentSteamAddNotice() {
   if (!next) return;
   closeWorkspaceDropdown(false);
   steamAddNoticeReturnFocus = document.activeElement;
-  $('#steam-add-notice-title').textContent = next.error ? '加入 Steam 未完成' : '加入 Steam';
+  $('#steam-add-notice-title').textContent = next.title;
   $('#steam-add-notice-message').textContent = next.message;
   modal.classList.remove('hidden');
   focusWorkspaceElement($('#steam-add-notice-confirm'));
@@ -3814,8 +4477,7 @@ $('#steam-add-notice-close').addEventListener('click', closeSteamAddNotice);
 $('#steam-add-notice-confirm').addEventListener('click', closeSteamAddNotice);
 async function commitSelectedGames(target) {
   await runBusy('commit', '正在事务写入 Steam',
-    '逐账户备份、暂存、写入并重新解析 shortcuts.vdf。', target,
-    '已加入 Steam；快捷方式和图片已校验。需要时请手动启动 Steam。');
+    '逐账户备份、暂存、写入并重新解析 shortcuts.vdf。', target);
 }
 async function closeSteamOnly(expectedClient) {
   const steamClient = captureSteamClient({ steamClient: expectedClient });
@@ -3892,29 +4554,33 @@ async function requestSteamCommit(directories = selectedCommitDirectories()) {
 }
 $('#commit-button').addEventListener('click', () => requestSteamCommit());
 async function joinEditedGameToSteam() {
-  const game=selectedActionGame;
+  const game=selectedActionGame,draft=editDraft;
   if(!game||game.mediaOnly||isNativeSteamGame(game)||!game.primaryExecutable||!keyFor(game))return false;
   const key=keyFor(game),dataRoot=normalizedUiPath(snapshot.dataRoot);
   if(editDraft?.game===game&&typeof editDraft.mediaDataRoot==='string'&&editDraft.mediaDataRoot!==dataRoot){showSteamAddNotice('游戏库目录已变化，请重新打开这张卡片后再加入 Steam。',true);return false;}
+  const status=editorSteamPlanStatus(game);
+  if(steamShortcutStatusConflicted(status)){showSteamAddNotice('Steam 卡片冲突，本次未写入 Steam。',true,dataRoot);return false;}
   const previousTask=steamCommitTasks.get(key);if(['queued','running'].includes(previousTask?.phase)){if(previousTask.dataRoot!==undefined&&previousTask.dataRoot!==dataRoot)showSteamAddNotice('同一路径的 Steam 加入任务仍在处理，请完成后再加入。',true);return false;}
+  if(editDraft?.game===game&&(editDraft.primaryDirty||editDraft.launchEdits)){showSteamAddNotice('请先保存真实主程序和启动配置，再写入 Steam。',true,dataRoot);return false;}
   const target=selectedTargetArguments([key]);
+  if(canUpdateEditSteamLaunch(game,status))target.updateVbsLaunch=true;
   const task={phase:'queued',label:'排队加入 Steam',dataRoot,awaitingReceipt:true};
   steamCommitTasks.set(key,task);refreshCardOperationState();
   try{
     // The native FIFO performs admission again at execution time. A running
     // Steam instance is reported in the shared notice dialog; never silently closed.
     const next=await invoke('commit',target);
-    const accountWarning=steamAccountWriteWarning(next);
-    task.phase='completed';task.label=accountWarning?'部分完成':'已加入 Steam';task.partialAccounts=Boolean(accountWarning);
-    if(dataRoot===normalizedUiPath(snapshot.dataRoot)&&(typeof next?.dataRoot!=='string'||normalizedUiPath(next.dataRoot)===dataRoot)){
+    const matches=typeof next?.dataRoot!=='string'||normalizedUiPath(next.dataRoot)===dataRoot;
+    const {outcomes,accountStates}=presentSteamAdd(matches?next:null,target.selectedGameDirectories,dataRoot,gameDisplayName(game),task);
+    if(dataRoot===normalizedUiPath(snapshot.dataRoot)&&matches){
       snapshot=next;
+      if(target.updateVbsLaunch&&editDraft===draft&&draft?.game===game&&!draft.launchEdits&&
+         editorLaunchConfiguration(game).mode==='direct'&&['updated','current'].includes(outcomes.get(key))&&
+         !accountStates.get(key)?.includes('existing'))editLaunchFeedback();
       // Rebase pending playback before any deferred library paint.
       syncOpenEditorMedia();
       renderCardOperationLibrary('steam-commit-card-presentation');
     }
-    const message=accountWarning?'“'+gameDisplayName(game)+'”的加入操作部分完成。\n'+accountWarning:
-      '“'+gameDisplayName(game)+'”已加入 Steam；快捷方式和图片已校验。';
-    showSteamAddNotice(message,Boolean(accountWarning),dataRoot);
     return true;
   }catch(error){task.phase='failed';task.label='加入失败';task.error=error?.message||String(error);showSteamAddNotice(task.error,true,dataRoot);return false;}
   finally{delete task.awaitingReceipt;refreshCardOperationState();}
@@ -3958,14 +4624,17 @@ function closeSteamDelete() {
   if (!trigger.disabled && isVisuallyPresent(trigger)) focusWorkspaceElement(trigger);
   queueMicrotask(presentQueuedConfirmations);
 }
+let batchSteamRemovalRequest=null;
 function requestSteamDelete() {
-  if (!libraryRenderAllowed()||!busy.classList.contains('hidden')||steamDecisionVisible()||steamActionContextCurrent(steamCommitConfirmationPreflight)||!$('#steam-add-notice-modal').classList.contains('hidden')) return;
+  if (steamActionContextCurrent(batchSteamRemovalRequest)||!libraryRenderAllowed()||!busy.classList.contains('hidden')||steamDecisionVisible()||steamActionContextCurrent(steamCommitConfirmationPreflight)||!$('#steam-add-notice-modal').classList.contains('hidden')) return;
   // Confirm exactly the displayed selection. Background library refreshes
   // may change the visible/default selection while this dialog is open.
-  const target = selectedTargetArguments(selectedVisibleSteamDirectories());
+  const confirmed=selectedConfirmedBatchSteamCards();
+  const target = selectedTargetArguments([...confirmed.keys()]);
+  target.expectedDeletePrimaries = [...confirmed].map(([gameDirectory, identity]) => ({gameDirectory, primaryExecutable:JSON.parse(identity)[0]}));
   const count = target.selectedGameDirectories.length;
   if (!count) return showNotice('当前页面没有已选中的 Steam 快捷方式。', true, libraryNotice);
-  pendingSteamDeleteArguments = { target, dataRoot: normalizedUiPath(snapshot.dataRoot) };
+  pendingSteamDeleteArguments = { target, confirmed, dataRoot: normalizedUiPath(snapshot.dataRoot) };
   $('#delete-summary').textContent = '将从全部 Steam 大屏用户中删除 '+count+' 个明确匹配的快捷方式。';
   $('#steam-delete-modal').classList.remove('hidden');
   focusModalItem($('#steam-delete-modal'));
@@ -3978,7 +4647,33 @@ $('#steam-delete-confirm').addEventListener('click', async () => {
   closeSteamDelete();
   if (!request?.target.selectedGameDirectories.length) return;
   if (request.dataRoot !== normalizedUiPath(snapshot.dataRoot)) return showNotice('游戏库目录已变化，请重新选择要删除的 Steam 快捷方式。', true, libraryNotice);
-  await runBusy('deleteFromSteam', '正在事务删除 Steam 快捷方式', '逐账户备份、暂存、删除并校验 shortcuts.vdf。', request.target);
+  if(!batchSteamCardsCurrent(request.confirmed))
+    return showNotice('Steam 卡片或确认状态已变化，未删除。请刷新后重新选择。',true,libraryNotice);
+  const context=captureSteamActionContext();
+  const owned=()=>batchSteamRemovalRequest===context&&steamActionContextCurrent(context);
+  const cardsCurrent=()=>owned()&&activeTab==='in-steam'&&batchSteamCardsCurrent(request.confirmed);
+  batchSteamRemovalRequest=context;
+  try {
+    steamCommitConfirmationPreflight=context;
+    let preflight;
+    try { preflight=await invoke('steamCommitPreflight'); }
+    finally { if(steamCommitConfirmationPreflight===context)steamCommitConfirmationPreflight=null; }
+    if(!cardsCurrent()||!libraryRenderAllowed())return;
+    const running=preflight?.steamRunning,client=captureSteamClient(preflight);
+    applySteamRuntimeState(preflight);
+    if((running!==true&&running!==false)||(running&&!client))throw new Error('无法确认 Steam 运行状态或当前实例，本次未移出。');
+    const ready=()=>cardsCurrent()&&libraryRenderAllowed()&&busy.classList.contains('hidden')&&(!running||steamClientCurrent(client));
+    if(running){
+      const accepted=await askConfirm('移出 Steam',`将先正常退出 Steam，再移出已确认的 ${request.target.selectedGameDirectories.length} 张快捷方式。本地记录保留，完成后请手动打开 Steam。`,
+        '关闭 Steam 并移出',{current:()=>cardsCurrent()&&steamClientCurrent(client)});
+      if(!accepted)return;
+    }
+    if(!ready())return;
+    const target=running?{...request.target,forceCloseSteam:true,steamClient:client}:request.target;
+    await runBusy('deleteFromSteam', '正在事务删除 Steam 快捷方式',running?'正在退出 Steam，再逐账户备份、删除并校验。':'逐账户备份、暂存、删除并校验 shortcuts.vdf。',
+      target,'Steam 快捷方式删除已处理，本地游戏库记录已保留。');
+  } catch(error) { if(owned())showSteamRemovalNotice(error?.message||String(error),true,context.dataRoot); }
+  finally { if(batchSteamRemovalRequest===context)batchSteamRemovalRequest=null;presentQueuedConfirmations(); }
 });
 document.querySelectorAll('.page-tab').forEach(tab => tab.addEventListener('click', () => { closeLibraryMenuPanels(); activeTab = tab.dataset.tab; renderLibrary(); }));
 $('#edit-back-button').addEventListener('click', closeEdit); $('#edit-folder').addEventListener('click', () => selectedActionGame && invoke('openFolder', { path: selectedActionGame.gameDirectory }).catch(error => showError(error, libraryNotice))); $('#artwork-cancel')?.addEventListener('click', cancelArtworkEditor); $('#artwork-save')?.addEventListener('click', confirmArtworkDraft); document.querySelectorAll('.artwork-pane[data-artwork-editable="true"]').forEach(pane => { const type = pane.dataset.artworkType; const preview = pane.querySelector('.artwork-dropzone'); preview?.addEventListener('click', () => openArtworkActionMenu(type)); preview?.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); openArtworkActionMenu(type); } }); });
@@ -3988,9 +4683,46 @@ $('#edit-primary-select').addEventListener('change', event => { if (!selectedAct
 $('#edit-bucket-select').addEventListener('change', event => { if (!selectedActionGame) return; editDraft.bucket = event.target.value; setBucketOptions(editDraft.bucket); renderEditDraft(selectedActionGame); showNotice('页面归类已暂存；点击“保存内容”才会写入配置。', false, libraryNotice); });
 $('#identity-form').addEventListener('submit', async event => { event.preventDefault(); syncIdentityDraft(); await searchGame(); }); $('#identity-name-candidates').addEventListener('change', event => { const selected = event.target.selectedIndex > 0 ? event.target._nameRows?.[event.target.selectedIndex - 1] : null; if (selected?.name) { $('#identity-name').value = selected.name; if (selected.steamAppId) { $('#identity-steam-id').value = String(selected.steamAppId); ++editDraft.steamIdEdits; } syncIdentityDraft('name'); renderEditDraft(selectedActionGame); $('#identity-name').focus(); } event.target.value = ''; }); $('#identity-steam-id-clear').addEventListener('click', async () => { if (!selectedActionGame?.primaryExecutable) return; if (editDraft) { steamIdClearPending = true; $('#identity-steam-id').value = ''; syncIdentityDraft('steamId'); renderEditDraft(selectedActionGame); showNotice('Steam AppID 已清空并暂存；点击“保存内容”才会写入配置。', false, libraryNotice); return; } steamIdClearPending = true; $('#identity-steam-id').value = ''; try { snapshot = await invoke('clearManualSteamId', { executable: selectedActionGame.primaryExecutable }); const refreshed = mergedGames().find(item => normalizedUiPath(item.primaryExecutable) === normalizedUiPath(selectedActionGame.primaryExecutable)); if (refreshed) { selectedActionGame = refreshed; openEdit(refreshed); } else { renderEntry(); if (!$('#library-view').classList.contains('hidden')) renderLibrary(); } showNotice('Steam AppID 已清空；已锁定为不自动恢复，点击保存内容可继续保存其他修改。', false, libraryNotice); } catch (error) { steamIdClearPending = false; showError(error, libraryNotice); } }); $('#identity-name').addEventListener('input', () => { syncIdentityDraft('name'); renderEditDraft(selectedActionGame); }); $('#identity-steam-id').addEventListener('input', () => { syncIdentityDraft('steamId'); renderEditDraft(selectedActionGame); });
 $('#edit-save-content').addEventListener('click', async () => {
-  if (editDraft && (selectedActionGame?.primaryExecutable || nativeEditorMissingPrimary(selectedActionGame))) await persistEditDraft();
+  if(!editDraft||!(selectedActionGame?.primaryExecutable||nativeEditorMissingPrimary(selectedActionGame)))return;
+  const epoch=editPresentationEpoch,context=captureSteamActionContext();
+  let saved;
+  if(!await persistEditDraft(game=>{saved=game;})||!saved)return;
+  const current=()=>steamActionContextCurrent(context)&&libraryRenderAllowed()&&epoch===editPresentationEpoch&&
+    keyFor(selectedActionGame||{})===keyFor(saved)&&normalizedUiPath(selectedActionGame?.primaryExecutable)===normalizedUiPath(saved.primaryExecutable)&&
+    canRepairEditorSteamArtwork();
+  if(!current())return;
+  await requestEditorSteamArtworkRepair(true);
 });
+$('#edit-remove-game').addEventListener('click',requestEditorRecordRemoval);
+let editorSteamRemovalRequest=null;
+async function requestEditorSteamRemoval() {
+  const draft=editDraft,game=draft?.original,epoch=editPresentationEpoch,context=captureSteamActionContext();
+  const current=()=>steamActionContextCurrent(context)&&editDraft===draft&&epoch===editPresentationEpoch&&
+    !$('#edit-modal').classList.contains('hidden')&&editorSteamMembership()==='joined'&&!$('#edit-remove-from-steam').disabled;
+  if(editorSteamRemovalRequest||!current()||!libraryRenderAllowed()||activeWorkspaceModal()!==$('#edit-modal'))return;
+  editorSteamRemovalRequest=context;
+  try {
+    const preflight=await invoke('steamCommitPreflight');
+    if(!current())return;
+    const running=preflight?.steamRunning,client=captureSteamClient(preflight);
+    applySteamRuntimeState(preflight);
+    if((running!==true&&running!==false)||(running&&!client))throw new Error('无法确认 Steam 运行状态或当前实例，本次未移出。');
+    const canConfirm=()=>current()&&(!running||steamClientCurrent(client));
+    const accepted=await askConfirm('移出 Steam',
+      `将从本机 Steam 各账户删除「${gameDisplayName(game)}」唯一匹配的非 Steam 快捷方式。本地游戏、游戏库记录、素材和启动配置会保留。`+
+      (running?'\n确认后会先正常退出 Steam，完成后请手动打开 Steam。':''),
+      running?'关闭 Steam 并移出':'移出 Steam',{current:canConfirm});
+    if(!accepted||!canConfirm()||!libraryRenderAllowed()||!busy.classList.contains('hidden'))return;
+    const target={...selectedTargetArguments([game.gameDirectory]),expectedPrimaryExecutable:game.primaryExecutable};
+    if(running){target.forceCloseSteam=true;target.steamClient=client;}
+    await runBusy('deleteFromSteam','正在移出 Steam',running?'正在退出 Steam，并备份、删除和校验这张快捷方式。':'正在备份、删除和校验这张快捷方式。',
+      target,'已移出 Steam，本地游戏库记录已保留。');
+  } catch(error) { if(current())showSteamRemovalNotice(error?.message||String(error),true,context.dataRoot); }
+  finally { editorSteamRemovalRequest=null; }
+}
+$('#edit-remove-from-steam').addEventListener('click',requestEditorSteamRemoval);
 $('#confirm-cancel').addEventListener('click', () => closeConfirm(false)); $('#confirm-confirm').addEventListener('click', () => closeConfirm(true)); $('#confirm-close').addEventListener('click', () => closeConfirm(false));
+$('#confirm-alternative').addEventListener('click', () => { if (confirmReturnFocus?.alternativeLabel) closeConfirm('alternative'); });
 function routeWorkspaceKey(event) {
   // Native form controls must keep Enter/Space/arrows for text entry,
   const isBack = event.key === 'Escape' || event.key === 'Esc' || event.code === 'Escape';
@@ -4054,6 +4786,8 @@ function routeWorkspaceKey(event) {
     if (!$('#artwork-search-modal').classList.contains('hidden')) return cancelArtworkTask();
     if (!$('#confirm-modal').classList.contains('hidden')) return closeConfirm(false);
     if (!$('#steam-commit-modal').classList.contains('hidden')) return closeSteamCommit();
+    if (closeSharedWallpaperPlayback()) return;
+    if (closeEditLaunchMenu()) return;
     if (!$('#edit-modal').classList.contains('hidden')) return closeEdit();
     if (!$('#steam-delete-modal').classList.contains('hidden')) return closeSteamDelete();
     const hadLibraryPanel = !$('#directory-settings-panel')?.classList.contains('hidden') || !$('#manual-game-panel')?.classList.contains('hidden');
@@ -4115,6 +4849,7 @@ let silentRefreshInFlight = null;
 let silentRefreshRetryAt = 0;
 let silentRefreshClosed = false;
 let silentRefreshEpoch = 0;
+let silentSteamReconcileRevision = 0;
 let silentRenderPending = false;
 let silentRefreshDeferredRender = false;
 function libraryRenderAllowed(){return !silentRefreshClosed&&!document.hidden&&document.hasFocus();}
@@ -4140,11 +4875,18 @@ function scheduleSilentRefresh(options = {}) {
     refreshAfterScrapeTimer=0;
     if(!libraryRenderAllowed())return;
     silentRefreshPending=false;
-    const epoch=silentRefreshEpoch,dataRoot=normalizedUiPath(snapshot.dataRoot);
+    const epoch=silentRefreshEpoch,dataRoot=normalizedUiPath(snapshot.dataRoot),revision=silentSteamReconcileRevision;
+    const current=()=>!silentRefreshClosed&&epoch===silentRefreshEpoch&&dataRoot===normalizedUiPath(snapshot.dataRoot)&&revision===silentSteamReconcileRevision;
     const refreshSteamPlan=silentRefreshSteamPlan;silentRefreshSteamPlan=false;
-    const request=invoke(refreshSteamPlan?'plan':'state',refreshSteamPlan?selectedTargetArguments():{},refreshSteamPlan?0:5000).then(next=>{
-      if(silentRefreshClosed||epoch!==silentRefreshEpoch||dataRoot!==normalizedUiPath(snapshot.dataRoot))return;
-      silentRefreshRetryAt=0;
+    const retry=()=>{
+      silentRefreshPending=true;
+      if(refreshSteamPlan)silentRefreshSteamPlan=true;
+      silentRefreshRetryAt=performance.now()+20000;
+    };
+    const request=invoke(refreshSteamPlan?'plan':'state',{},refreshSteamPlan?0:5000).then(next=>{
+      if(!current())return;
+      const unconfirmed=refreshSteamPlan&&(next.readOnly===true||next.steamPlanReadPending===true||next.steamPlanError!=null);
+      if(unconfirmed)retry();else silentRefreshRetryAt=0;
       if(silentRefreshAdvisory){
         applyLibrarySnapshot(next,{normalized:true,deferRender:true,preserveWaiting:silentRefreshPreserveWaiting});
         if(!silentRefreshPending){silentRefreshAdvisory=false;silentRefreshPreserveWaiting=false;}
@@ -4153,13 +4895,16 @@ function scheduleSilentRefresh(options = {}) {
       silentRenderPending=true;
       // A change during the read needs one follow-up. Do not render an
       // intermediate tree that would be rebuilt again a moment later.
-      if(!silentRefreshPending||silentRefreshDeferredRender){silentRefreshDeferredRender=false;renderSilentSnapshot();}
+      if(unconfirmed||!silentRefreshPending||silentRefreshDeferredRender){silentRefreshDeferredRender=false;renderSilentSnapshot();}
       else silentRefreshDeferredRender=true;
     }).catch(error=>{
-      if(silentRefreshClosed||epoch!==silentRefreshEpoch||dataRoot!==normalizedUiPath(snapshot.dataRoot))return;
-      silentRefreshPending=true;
-      if(refreshSteamPlan)silentRefreshSteamPlan=true;
-      silentRefreshRetryAt=performance.now()+20000;
+      if(!current())return;
+      retry();
+      if(refreshSteamPlan){
+        // A rejected bridge reply has no snapshot to revoke the cached action.
+        applyLibrarySnapshot({...snapshot,steamPlanReadPending:true},{normalized:true,deferRender:true,preserveWaiting:true});
+        renderSilentSnapshot();
+      }
       if(libraryRenderAllowed())showNotice(error?.message||String(error),true,libraryNotice);
     }).finally(()=>{
       // A previous page lifecycle cannot clear a newer page's request owner.
@@ -4220,6 +4965,27 @@ window.chrome.webview.addEventListener('message', event => {
     if (!item) return;
     pending.delete(message.id);
     if(item.timer) clearTimeout(item.timer);
+    // WebView can dispatch an old response before its timer after a pause.
+    if (item.preflightStartedAt != null) {
+      const elapsed = Date.now() - item.preflightStartedAt;
+      if (elapsed < 0 || elapsed >= item.timeoutMs) {
+        item.reject(new Error('Steam 状态检测超时，请重试。'));
+        return;
+      }
+      if (message.ok) {
+        let current = false;
+        try {
+          const token = message.steamPreflightDelivery;
+          if (typeof token === 'string' && /^[1-9][0-9]{0,19}$/.test(token)) {
+            current = window.chrome.webview.hostObjects.sync.steamPreflightDelivery.consume(token) === true;
+          }
+        } catch (_) {}
+        if (!current) {
+          item.reject(new Error('电源状态已变化，请重新检测 Steam 状态。'));
+          return;
+        }
+      }
+    }
     if (!message.ok) item.reject(new Error(message.error || '操作失败'));
     else {
       try { item.resolve(workspaceBridgeResult(item.command, message.result)); }
@@ -4234,7 +5000,7 @@ window.chrome.webview.addEventListener('message', event => {
     scheduleCardOperationState();
   }
   if(message.event==='steam-commit-progress'){
-    const labels={queued:message.position>1?'排队加入 Steam（第 '+message.position+' 位）':'排队加入 Steam',running:'正在加入 Steam',completed:'已加入 Steam',partial:'部分完成',failed:'加入失败'};
+    const labels={queued:message.position>1?'排队加入 Steam（第 '+message.position+' 位）':'排队加入 Steam',running:'正在加入 Steam',completed:'处理完成',partial:'部分完成',failed:'加入失败'};
     for(const directory of Array.isArray(message.directories)?message.directories:[]){
       if(typeof directory!=='string')continue;
       const key=normalizedUiPath(directory);if(!key)continue;
@@ -4435,49 +5201,75 @@ const updateSteamArtworkButton = (() => {
   button.id = 'update-steam-artwork-button';
   button.type = 'button';
   button.className = 'button ghost hidden';
-  button.innerHTML = `更新Steam图标 <span class="count-label">${formatSelectedCount(0)}</span>`;
+  button.innerHTML = `修复Steam素材 <span class="count-label">${formatSelectedCount(0)}</span>`;
   $('#commit-button')?.before(button);
   return button;
 })();
 function syncUpdateSteamArtworkButton() {
   if (!updateSteamArtworkButton) return;
   const visible = activeTab === 'in-steam';
-  const count = selectedSteamCount();
+  const count = visible ? selectedConfirmedBatchSteamCards().size : 0;
   updateSteamArtworkButton.classList.toggle('hidden', !visible);
   updateSteamArtworkButton.disabled = !visible || count === 0;
-  updateSteamArtworkButton.innerHTML = `更新Steam图标 <span class="count-label">${formatSelectedCount(count)}</span>`;
+  updateSteamArtworkButton.innerHTML = `修复Steam素材 <span class="count-label">${formatSelectedCount(count)}</span>`;
 }
 let steamArtworkRequestInFlight = false;
-updateSteamArtworkButton.addEventListener('click', async () => {
+async function requestSteamArtworkRepair(selected, editorOwner = null, afterSave = false, batchCards = null) {
   if (steamArtworkRequestInFlight && steamActionContextCurrent(steamArtworkRequestInFlight)) return;
-  const selected = selectedVisibleSteamDirectories(), context = captureSteamActionContext();
+  const context = captureSteamActionContext();
+  const current = () => steamActionContextCurrent(context) && (!editorOwner || editorOwner.current() && canRepairEditorSteamArtwork()) &&
+    (!batchCards || batchSteamCardsCurrent(batchCards));
   if (!selected.length) return showNotice('请先选择已加入 Steam 的游戏。', true, libraryNotice);
+  if (!current()) return;
   steamArtworkRequestInFlight = context;
   try {
     const preflight = await invoke('steamCommitPreflight');
-    if (!steamActionContextCurrent(context)) return;
+    if (!current()) {
+      if(batchCards&&steamActionContextCurrent(context))showNotice('Steam 卡片状态已变化，未同步素材。请刷新后重新选择。',true,libraryNotice);
+      return;
+    }
     applySteamRuntimeState(preflight);
     const steamClient = captureSteamClient(preflight);
     let forceCloseSteam = false;
     if (preflight?.steamRunning === true) {
       if (!steamClient) throw new Error('无法确认 Steam 实例身份，未请求关闭或更新，请重新检测。');
-      const accepted = await askConfirm('Steam 正在运行',
-        '更新 Steam 图标需要暂时关闭 Steam，才能让新的封面和壁纸被可靠读取。\n\n确认后只请求 Steam 温和退出，再更新并校验素材文件；完成后由你手动启动 Steam。',
-        '关闭 Steam 并更新', { current: () => steamActionContextCurrent(context) && steamClientCurrent(steamClient) });
-      if (!accepted || !steamActionContextCurrent(context)) return;
+      const accepted = await askConfirm(afterSave ? '素材已保存，尚未同步' : 'Steam 正在运行',
+        '同步素材需要先退出 Steam。确认后会请求 Steam 正常退出，并更新已有卡片的素材；完成后由你手动启动 Steam。',
+        '关闭 Steam 并更新', { current: () => current() && steamClientCurrent(steamClient) });
+      if (!accepted || !current()) return;
       if (!steamClientCurrent(steamClient)) throw new Error('Steam 实例或电源状态已变化，请重新确认更新。');
       forceCloseSteam = true;
+    } else if (afterSave && preflight?.steamRunning === false) {
+      if (!await askConfirm('素材已保存','同步到各账户已有的 Steam 卡片？','同步 Steam 素材',{current}) || !current()) return;
     }
     if (preflight?.steamRunning !== true && preflight?.steamRunning !== false) throw new Error('无法确认 Steam 是否已关闭，未更新，请重新检测。');
     const target = { selectionMode: 'all-steam-accounts', selectedGameDirectories: selected };
+    if (editorOwner) target.expectedPrimaryExecutable = editorOwner.primaryExecutable;
+    if (batchCards) target.expectedArtworkPrimaries = [...batchCards].map(([gameDirectory, identity]) =>
+      ({gameDirectory, primaryExecutable:JSON.parse(identity)[0]}));
     if (forceCloseSteam) { target.forceCloseSteam = true; target.steamClient = steamClient; }
-    await runBusy('refreshSteamArtwork', '正在更新 Steam 图标', forceCloseSteam
+    await runBusy('refreshSteamArtwork', '正在修复 Steam 素材', forceCloseSteam
       ? '正在关闭 Steam、备份并更新封面/壁纸；完成后由你手动启动 Steam。'
       : '正在备份并更新已选择游戏的 Steam 封面/壁纸。', target,
-      forceCloseSteam ? 'Steam 图标已更新并校验；需要时请手动启动 Steam。' : 'Steam 图标已更新并校验。');
-  } catch (error) { if (steamActionContextCurrent(context)) showError(error, libraryNotice); }
+      forceCloseSteam ? 'Steam 素材已写入并校验。请重新打开 Steam 查看。' : 'Steam 素材已写入并校验。',
+      editorOwner ? result => applyJoinedEditorArtworkRepair(result, editorOwner) : undefined);
+  } catch (error) { if (current()) showSteamArtworkNotice(error?.message || String(error), true, context.dataRoot); }
   finally { if (steamArtworkRequestInFlight === context) steamArtworkRequestInFlight = false; }
+}
+updateSteamArtworkButton.addEventListener('click', () => {
+  const cards=selectedConfirmedBatchSteamCards();
+  return requestSteamArtworkRepair([...cards.keys()],null,false,cards);
 });
+function requestEditorSteamArtworkRepair(afterSave = false) {
+  if (!canRepairEditorSteamArtwork()) return;
+  const game=selectedActionGame,epoch=editPresentationEpoch;
+  const key=keyFor(game),executable=normalizedUiPath(game.primaryExecutable),dataRoot=normalizedUiPath(snapshot.dataRoot);
+  const current=()=>epoch===editPresentationEpoch&&dataRoot===normalizedUiPath(snapshot.dataRoot)&&!$('#edit-modal').classList.contains('hidden')&&
+    editDraft?.game===selectedActionGame&&keyFor(selectedActionGame||{})===key&&normalizedUiPath(selectedActionGame?.primaryExecutable)===executable&&
+    (!afterSave||libraryRenderAllowed());
+  return requestSteamArtworkRepair([game.gameDirectory],{key,executable,current,primaryExecutable:game.primaryExecutable,card:joinedArtworkCardKey(game.steam)},afterSave);
+}
+$('#edit-repair-steam-artwork').addEventListener('click', () => requestEditorSteamArtworkRepair());
 
 // Build the visible editor dropdowns before the first startup snapshot so a
 // fast controller A/方向键 press cannot land on a native select during the
@@ -4599,13 +5391,19 @@ function applySharedWallpaperWrite(owner,entry,previewOnly=false){
 function wallpaperEffectiveRange(video,playback){
   const duration=Number(video.duration);if(!Number.isFinite(duration)||duration<=0)return {start:0,end:0};
   const requested=Math.max(0,Number(playback?.start)||0),length=Number(playback?.end)>requested?Number(playback.end)-requested:0;
-  const start=requested<duration-1?requested:0;return {start,end:length?Math.min(duration,start+length):duration};
+  const start=playback?.startMode!=='from-start'&&requested<duration-1?requested:0;return {start,end:length?Math.min(duration,start+length):duration};
 }
 function applyWallpaperPreviewRange(video){
   if(!selectedActionGame||!video.isConnected||document.querySelector('#artwork-wallpaper-preview video')!==video)return;
   if(!libraryRenderAllowed()){editorArtworkRenderPending=true;return;}
   const requested=pendingSharedWallpaperPlayback()||selectedActionGame?.gameMedia?.playback||WALLPAPER_DEFAULT_PLAYBACK;
-  const range=wallpaperEffectiveRange(video,requested);if(video.readyState>=1&&(video.currentTime<range.start||range.end>range.start&&video.currentTime>=range.end))video.currentTime=range.start;
+  const range=wallpaperEffectiveRange(video,requested);
+  if(video.readyState>=1){
+    const mode=requested.startMode==='from-start'?'from-start':'random';
+    const changed=video.dataset.wallpaperStartMode!==mode;
+    if(changed)video.dataset.wallpaperStartMode=mode;
+    if((changed&&mode==='from-start'&&video.currentTime!==0)||video.currentTime<range.start||range.end>range.start&&video.currentTime>=range.end)video.currentTime=range.start;
+  }
   const hint=document.getElementById('shared-wallpaper-duration-hint');if(hint&&Number.isFinite(video.duration)){const text='本片播放约 '+Math.max(1,Math.round(range.end-range.start))+' 秒';if(hint.textContent!==text)hint.textContent=text;const trigger=workspaceDropdownForSelect(document.getElementById('shared-wallpaper-length'))?.trigger;const title='播放时长 · '+text;if(trigger&&trigger.title!==title)trigger.title=title;}
 }
 function setWallpaperSelect(select,value,label){
@@ -4630,12 +5428,21 @@ function renderSharedWallpaperPreview(){
   const videoUrl=mode==='dynamic'?sharedWallpaperPreviewUrl(entry,'dynamic'):'';
   const title=videoUrl&&actualHeight>0?'当前动态壁纸：'+actualHeight+'p':'';if(target.title!==title)target.title=title;
   for(const button of document.querySelectorAll('[data-shared-wallpaper-mode]')){const pressed=String(button.dataset.sharedWallpaperMode===mode);if(button.getAttribute('aria-pressed')!==pressed)button.setAttribute('aria-pressed',pressed);}
-  const playback=document.getElementById('shared-wallpaper-playback'),dynamic=document.querySelector('.shared-wallpaper-dynamic');
-  if(playback&&playback.classList.contains('hidden')!==(mode!=='dynamic'))playback.classList.toggle('hidden',mode!=='dynamic');
-  if(dynamic&&dynamic.classList.contains('is-selected')!==(mode==='dynamic'))dynamic.classList.toggle('is-selected',mode==='dynamic');
+  const playbackButton=$('#shared-wallpaper-playback-open');
+  if(playbackButton){
+    if(mode!=='dynamic')closeSharedWallpaperPlayback(false);
+    playbackButton.classList.toggle('hidden',mode!=='dynamic');
+  }
   const requested=pendingSharedWallpaperPlayback()||entry.playback||WALLPAPER_DEFAULT_PLAYBACK;
   const start=Number(requested.start)||0,length=Number(requested.end)>start?Number(requested.end)-start:0;
-  setWallpaperSelect(document.getElementById('shared-wallpaper-skip'),start,start+' 秒');
+  const startMode=requested.startMode==='from-start'?'from-start':'random';
+  setWallpaperSelect(document.getElementById('shared-wallpaper-start-mode'),startMode,startMode==='random'?'随机播放':'从头播放');
+  const skip=document.getElementById('shared-wallpaper-skip');
+  if(skip){
+    const fromStart=startMode==='from-start';
+    if(skip.disabled!==fromStart){skip.disabled=fromStart;refreshWorkspaceDropdown(skip);}
+    setWallpaperSelect(skip,fromStart?0:start,fromStart?'不跳过':start+' 秒');
+  }
   setWallpaperSelect(document.getElementById('shared-wallpaper-length'),length,length?length+' 秒':'完整播放');
   if(mode==='dynamic'){
     const url=videoUrl;
@@ -4663,16 +5470,29 @@ function renderSharedWallpaperPreview(){
 }
 function queueSharedWallpaperPlayback(){
   const owner=captureSharedWallpaperWrite();if(!owner)return;
-  const start=Number(document.getElementById('shared-wallpaper-skip').value),length=Number(document.getElementById('shared-wallpaper-length').value);
-  sharedWallpaperPendingPlayback.set(owner.key,{owner,playback:{start,end:length?start+length:0,fit:'cover'}});
+  showSharedWallpaperPlaybackFeedback('');
+  const previous=pendingSharedWallpaperPlayback()||owner.entry?.playback||WALLPAPER_DEFAULT_PLAYBACK;
+  const skip=document.getElementById('shared-wallpaper-skip');
+  const start=skip.disabled?Number(previous.start)||0:Number(skip.value),length=Number(document.getElementById('shared-wallpaper-length').value);
+  const startMode=document.getElementById('shared-wallpaper-start-mode').value;
+  sharedWallpaperPendingPlayback.set(owner.key,{owner,playback:{start,end:length?start+length:0,fit:previous.fit||'cover',startMode}});
+  presentSharedWallpaperEditor();
   void flushSharedWallpaperPlayback();
 }
 async function flushSharedWallpaperPlayback(){
-  if(sharedWallpaperBusy||!sharedWallpaperPendingPlayback.size)return;
+  if(sharedWallpaperBusy||sharedWallpaperActivePlayback||!sharedWallpaperPendingPlayback.size)return;
   const [key,pending]=sharedWallpaperPendingPlayback.entries().next().value;sharedWallpaperPendingPlayback.delete(key);
   sharedWallpaperActivePlayback=pending;
-  try{await updateSharedWallpaper('playback',pending.playback,pending.owner);}
-  finally{if(sharedWallpaperActivePlayback===pending)sharedWallpaperActivePlayback=null;}
+  let saved=false;
+  try{saved=await updateSharedWallpaper('playback',pending.playback,pending.owner);}
+  finally{
+    sharedWallpaperActivePlayback=null;
+    if(!saved&&!sharedWallpaperPendingPlayback.has(key)&&selectedActionGame&&keyFor(selectedActionGame)===key&&normalizedUiPath(selectedActionGame.primaryExecutable||'')===pending.owner.executable&&normalizedUiPath(snapshot.dataRoot)===pending.owner.dataRoot){
+      showSharedWallpaperPlaybackFeedback('播放设置未保存，已恢复原设置。');
+      presentSharedWallpaperEditor(true);
+    }
+    void flushSharedWallpaperPlayback();
+  }
 }
 async function updateSharedWallpaper(action,extra={},owner=captureSharedWallpaperWrite()){
   if(sharedWallpaperBusy||!owner)return false;sharedWallpaperBusy=true;
@@ -4802,20 +5622,26 @@ function paintSharedWallpaperDownloadStatus(){
   retry.classList.toggle('hidden',!feedback.canSearch);
   if(!feedback.canSearch&&retryFocused)restoreWallpaperRetryFocus(retry);
 }
-async function searchSharedWallpaperVideos(owner,retryOrigin=null){
+async function searchSharedWallpaperVideos(owner,retryOrigin=null,manualQuery=null){
   const searchAppId=sharedWallpaperSearchAppId();
-  if(!validSteamAppIdInput(searchAppId)){
+  const consoleSearch=!searchAppId&&!isNativeSteamGame(selectedActionGame)&&!selectedActionGame?.mediaOnly&&!!owner.executable;
+  if(!consoleSearch&&!validSteamAppIdInput(searchAppId)){
     showNotice('请在当前编辑页填写有效的 Steam AppID 后搜索动态壁纸，无需先保存。',true,libraryNotice);
     focusWorkspaceElement($('#identity-steam-id'));return false;
   }
-  const anchor=owner.entry,detached=!anchor?.key||Number(anchor.appId||0)!==Number(searchAppId);
+  const anchor=owner.entry,detached=!consoleSearch&&(!anchor?.key||Number(anchor.appId||0)!==Number(searchAppId));
+  const searchTitle=consoleSearch?(manualQuery??(editDraft?.game===selectedActionGame?draftName()||gameDisplayName(selectedActionGame):gameDisplayName(selectedActionGame))).trim():'';
+  const localExecutable=consoleSearch?selectedActionGame.primaryExecutable:'';
   // A draft ID authorizes an AppID-only media choice. Never pass the local
   // EXE here: searching/selecting media must not save or verify its identity.
   if(detached)owner={...owner,target:{appId:Number(searchAppId),name:gameDisplayName(selectedActionGame),verified:true},entry:null};
-  const qualitySelect=document.getElementById('artwork-video-quality');qualitySelect.value=String([480,720,1080].includes(owner.entry?.selectedVideo?.preferredHeight)?owner.entry.selectedVideo.preferredHeight:720);document.getElementById('artwork-video-quality-row').classList.remove('hidden');const qualityDropdown=workspaceDropdownForSelect(qualitySelect);refreshWorkspaceDropdown(qualitySelect);qualitySelect.onchange=()=>{for(const item of document.querySelectorAll('[data-video-candidate] .artwork-candidate-meta'))item.textContent=qualitySelect.value+'p 优先';};
+  const qualitySelect=document.getElementById('artwork-video-quality');qualitySelect.value=String([480,720,1080].includes(owner.entry?.selectedVideo?.preferredHeight)?owner.entry.selectedVideo.preferredHeight:720);document.getElementById('artwork-video-quality-row').classList.toggle('hidden',consoleSearch);workspaceDropdownForSelect(qualitySelect);refreshWorkspaceDropdown(qualitySelect);qualitySelect.onchange=()=>{if(!consoleSearch)for(const item of document.querySelectorAll('[data-video-candidate] .artwork-candidate-meta'))item.textContent=qualitySelect.value+'p 优先';};
   const token=++artworkTaskToken,epoch=silentRefreshEpoch;downloadingCandidateUrl='';artworkTaskInFlight=true;artworkSearchSlot='wallpaper';artworkSearchType='dynamic';stopSharedWallpaperPreview();document.querySelector('#artwork-search-modal .eyebrow').textContent='视频候选';
   const modal=document.getElementById('artwork-search-modal'),list=document.getElementById('artwork-search-list');
-  document.getElementById('artwork-search-title').textContent='选择动态壁纸';document.getElementById('artwork-search-summary').textContent='正在读取 Steam 官方预告片…';
+  const titleForm=$('#artwork-video-title-form'),titleInput=$('#artwork-video-title-query');
+  titleForm.classList.toggle('hidden',!consoleSearch);
+  if(consoleSearch){titleInput.value=searchTitle;finishControllerTextInput(titleInput);}
+  document.getElementById('artwork-search-title').textContent='选择动态壁纸';document.getElementById('artwork-search-summary').textContent=consoleSearch?'正在查询非 Steam 素材…':'正在读取 Steam 官方预告片…';
   list.replaceChildren();list.dataset.artworkType='wallpaper';document.getElementById('artwork-search-empty').classList.add('hidden');modal.classList.remove('hidden');
   // Presentation stays owned by this gallery after a media revision advances;
   // native search/selection authorization still requires the captured revision.
@@ -4829,12 +5655,18 @@ async function searchSharedWallpaperVideos(owner,retryOrigin=null){
   const presenting=()=>modal.isConnected&&!silentRefreshClosed&&epoch===silentRefreshEpoch&&token===artworkTaskToken&&!modal.classList.contains('hidden')&&ownerPresent();
   const current=()=>presenting()&&ownerCurrent();
   const lease=beginArtworkSearchPresentation(presenting);
-  if(retryOrigin){
+  if(retryOrigin||consoleSearch){
     const editEpoch=editPresentationEpoch;
     lease.restoreFocus=()=>{if(editPresentationEpoch===editEpoch&&ownerPresent())restoreWallpaperRetryFocus(retryOrigin);};
-    requestArtworkSearchFocus($('#artwork-search-close'),lease);
+    requestArtworkSearchFocus(consoleSearch?titleInput:$('#artwork-search-close'),lease);
   }
-  const searchRetry=()=>{const retry=document.createElement('button');retry.type='button';retry.className='button';retry.dataset.videoSearchRetry='true';retry.textContent='重新搜索';retry.addEventListener('click',()=>{if(presenting()&&!sharedWallpaperBusy)void searchSharedWallpaperVideos(captureSharedWallpaperWrite(),retryOrigin);});return retry;};
+  const restartSearch=query=>{if(presenting()&&!sharedWallpaperBusy&&!artworkTaskInFlight)void searchSharedWallpaperVideos(captureSharedWallpaperWrite(),retryOrigin,query);};
+  titleForm.onsubmit=consoleSearch?event=>{
+    event.preventDefault();
+    const query=titleInput.value.trim();
+    if(query)restartSearch(query);
+  }:null;
+  const searchRetry=()=>{const retry=document.createElement('button');retry.type='button';retry.className='button';retry.dataset.videoSearchRetry='true';retry.textContent='重新搜索';retry.addEventListener('click',()=>restartSearch(consoleSearch?searchTitle:null));return retry;};
   const staleSearch=()=>queueArtworkSearchPresentation(lease,()=>{if(!presenting())return;document.getElementById('artwork-search-summary').textContent='壁纸设置已更新，请重新搜索后选择；当前壁纸保留。';document.getElementById('artwork-search-empty').classList.add('hidden');const retry=searchRetry();list.replaceChildren(retry);requestArtworkSearchFocus(retry,lease);});
   const searchError=error=>{if(!current()){staleSearch();return;}queueArtworkSearchPresentation(lease,()=>{if(!current()){staleSearch();return;}document.getElementById('artwork-search-summary').textContent='动态壁纸搜索未完成：'+String(error?.message||error);document.getElementById('artwork-search-empty').classList.add('hidden');const retry=searchRetry();retry.textContent='重试搜索';list.replaceChildren(retry);requestArtworkSearchFocus(retry,lease);});};
   const selectionError=error=>queueArtworkSearchPresentation(lease,()=>{
@@ -4852,8 +5684,17 @@ async function searchSharedWallpaperVideos(owner,retryOrigin=null){
       snapshot.gameMedia={...snapshot.gameMedia,entries:{...snapshot.gameMedia?.entries,[entry.key]:entry}};
       owner.entry=entry;
     }
-    const result=await invoke('mediaSearchVideos',owner.entry||owner.target);if(!current()){staleSearch();return false;}
+    const result=consoleSearch?await invoke('mediaSearchConsoleVideos',{executable:localExecutable,query:searchTitle}):await invoke('mediaSearchVideos',owner.entry||owner.target);
+    if(!current()){staleSearch();return false;}
     if(Number(result?.appId||0)!==Number(searchAppId))throw new Error('动态壁纸搜索返回了其他 Steam AppID，请重新搜索');
+    if(consoleSearch&&result?.candidates?.length){
+      const entry=result.entry,known=snapshot.gameMedia?.entries?.[entry?.key];
+      if(!entry?.key?.startsWith('exe-')||entry.key!==result.entryKey||Number(entry.appId||0)!==0||entry.deleted||
+          normalizedUiPath(entry.executable||'')!==owner.executable||Number(entry.bindingRevision)!==Number(result.bindingRevision)||
+          anchor?.key&&anchor.key!==entry.key||known&&(known.deleted||Number(known.bindingRevision)>Number(result.bindingRevision)))throw new Error('本地游戏的壁纸绑定已变化，请重新搜索');
+      snapshot.gameMedia={...snapshot.gameMedia,entries:{...snapshot.gameMedia?.entries,[entry.key]:entry}};
+      owner.target={...entry};applySharedWallpaperWrite(owner,entry);
+    }
     const entryKey=owner.entry?.key||selectedActionGame.gameMedia?.key;
     if(result?.entryKey&&entryKey&&result.entryKey!==entryKey)throw new Error('动态壁纸游戏绑定已变化，请重新搜索');
     const selectionCanSettle=revision=>{
@@ -4864,13 +5705,26 @@ async function searchSharedWallpaperVideos(owner,retryOrigin=null){
     if(!current()){staleSearch();return;}
     const candidates=Array.isArray(result?.candidates)?result.candidates:[];
     document.getElementById('artwork-search-summary').textContent=(result.query||'当前游戏')+' · '+candidates.length+' 个动态壁纸候选 · 选择后后台下载';
-    document.getElementById('artwork-search-empty').textContent=candidates.length?'':'该游戏暂无可用的官方预告片，可返回后指定本地视频。';document.getElementById('artwork-search-empty').classList.toggle('hidden',candidates.length!==0);
+    document.getElementById('artwork-search-empty').textContent=candidates.length?'':consoleSearch?'非 Steam 素材目录暂无匹配，可指定本地视频。':'该游戏暂无可用的官方预告片，可返回后指定本地视频。';document.getElementById('artwork-search-empty').classList.toggle('hidden',candidates.length!==0);
     for(const candidate of candidates){const card=document.createElement('button');card.type='button';card.className='artwork-candidate';card.dataset.videoCandidate=candidate.id;
       const preview=document.createElement('span');preview.className='artwork-candidate-preview';
-      if(candidate.previewUrl){const img=document.createElement('img');img.src=candidate.previewUrl;img.alt=candidate.title||'动态壁纸';img.loading='lazy';img.addEventListener('error',()=>{preview.textContent='Steam 官方预告片';},{once:true});preview.appendChild(img);}else preview.textContent='Steam 官方预告片';
-      const title=document.createElement('strong');title.className='artwork-candidate-title';title.textContent=candidate.title||'Steam 预告片';const meta=document.createElement('span');meta.className='artwork-candidate-meta';meta.textContent=qualitySelect.value+'p 优先';card.append(preview,title,meta);
+      const sourceLabel=consoleSearch?({'playstation-store':'PlayStation 官方预告片',nintendo:'任天堂官方视频',atlus:'Atlus 官网循环视频',nookipedia:'Nookipedia 岛屿宣传片',motionbgs:'MotionBGS'}[candidate.provider]||'视频候选'):'Steam 官方预告片';
+      if(candidate.previewUrl){const img=document.createElement('img');img.src=candidate.previewUrl;img.alt=candidate.title||'动态壁纸';img.loading='lazy';img.addEventListener('error',()=>{preview.textContent=sourceLabel;},{once:true});preview.appendChild(img);}else preview.textContent=sourceLabel;
+      const qualityLabel=()=>consoleSearch?sourceLabel+' · '+candidate.quality:qualitySelect.value+'p 优先';
+      const title=document.createElement('strong');title.className='artwork-candidate-title';title.textContent=candidate.title||sourceLabel;const meta=document.createElement('span');meta.className='artwork-candidate-meta';meta.textContent=qualityLabel();card.append(preview,title,meta);
       card.addEventListener('click',async()=>{if(!current()){staleSearch();return;}if(sharedWallpaperBusy)return;sharedWallpaperBusy=true;card.disabled=true;setSharedWallpaperDownloadRequest(owner,{phase:'submitting',token,assetId:owner.entry?.assets?.dynamic?.id});meta.textContent='正在加入下载队列…';
-        try{const target=owner.entry||owner.target;const received=await invoke('mediaSelectVideo',{...target,bindingRevision:result.bindingRevision,searchToken:result.searchToken,candidateId:candidate.id,preferredHeight:Number(qualitySelect.value)||720});const next=retainSharedWallpaperPreviews(owner,received);
+        try{const target=owner.entry||owner.target;
+          if(consoleSearch){
+            const progress=document.createElement('progress');progress.setAttribute('aria-label','动态壁纸下载');meta.textContent='正在下载 MP4…';card.appendChild(progress);
+            try{
+              const received=await invoke('mediaDownloadConsoleVideo',{executable:localExecutable,bindingRevision:result.bindingRevision,searchToken:result.searchToken,candidateId:candidate.id});
+              const canPresent=current();
+              if(settleSharedWallpaperWrite(owner,received,target))renderCardOperationLibrary('console-video-download-presentation');
+              if(canPresent){modal.classList.add('hidden');lease.restoreFocus?.();showNotice('动态壁纸已下载。',false,libraryNotice);}
+            }finally{progress.remove();}
+            return;
+          }
+          const received=await invoke('mediaSelectVideo',{...target,bindingRevision:result.bindingRevision,searchToken:result.searchToken,candidateId:candidate.id,preferredHeight:Number(qualitySelect.value)||720});const next=retainSharedWallpaperPreviews(owner,received);
           if(!next?.key||entryKey&&next.key!==entryKey||Number(next.appId||0)!==Number(target.appId||0)||!Number.isFinite(Number(next.bindingRevision))||Number(next.bindingRevision)<Number(result.bindingRevision||0))throw new Error('选择或下载请求未返回有效的游戏回执，请重试');
           // Back retires this gallery, not a submitted native write. Settle only
           // the captured media record; later bindings and removals take precedence.
@@ -4894,10 +5748,12 @@ async function searchSharedWallpaperVideos(owner,retryOrigin=null){
             if(refreshed)applySharedWallpaperWrite(owner,refreshed);renderCardOperationLibrary('video-selection-state-presentation');
           }
           catch(error){if(token===artworkTaskToken&&ownerCurrent())showNotice('动态壁纸选择请求已完成，下载状态刷新未完成：'+String(error?.message||error)+'；完成前保留当前壁纸。',true,libraryNotice);}
-        }catch(error){if(sharedWallpaperDownloadRequests.get(owner.key)?.token===token&&selectionCanSettle(result.bindingRevision))setSharedWallpaperDownloadRequest(owner,{phase:'error',token,error:String(error?.message||error)});selectionError(error);}finally{sharedWallpaperBusy=false;card.disabled=false;meta.textContent=qualitySelect.value+'p 优先';if(sharedWallpaperDownloadRequests.get(owner.key)?.phase==='submitting'&&sharedWallpaperDownloadRequests.get(owner.key)?.token===token)sharedWallpaperDownloadRequests.delete(owner.key);if(current()&&libraryRenderAllowed())card.focus();renderSharedWallpaperDownloadStatus();void flushSharedWallpaperPlayback();}
+        }catch(error){if(sharedWallpaperDownloadRequests.get(owner.key)?.token===token&&selectionCanSettle(result.bindingRevision))setSharedWallpaperDownloadRequest(owner,{phase:'error',token,error:String(error?.message||error)});selectionError(error);}finally{sharedWallpaperBusy=false;card.disabled=false;meta.textContent=qualityLabel();if(sharedWallpaperDownloadRequests.get(owner.key)?.phase==='submitting'&&sharedWallpaperDownloadRequests.get(owner.key)?.token===token)sharedWallpaperDownloadRequests.delete(owner.key);if(current()&&libraryRenderAllowed())card.focus();renderSharedWallpaperDownloadStatus();void flushSharedWallpaperPlayback();}
       });list.appendChild(card);
     }
-    requestArtworkSearchFocus(list.querySelector('button'),lease);});
+    const focusTarget=list.querySelector('button');
+    if(!consoleSearch||document.activeElement!==titleInput||titleInput.readOnly)requestArtworkSearchFocus(focusTarget,lease);
+    });
   }catch(error){searchError(error);return false;}
   finally{if(token===artworkTaskToken)artworkTaskInFlight=false;}
 }
@@ -4916,20 +5772,47 @@ async function actOnSharedWallpaper(action,retryOrigin=null){
   }catch(error){showError(error,libraryNotice);return false;}
   finally{sharedWallpaperBusy=false;void flushSharedWallpaperPlayback();}
 }
+function showSharedWallpaperPlaybackFeedback(message){
+  const feedback=$('#shared-wallpaper-playback-feedback');
+  feedback.textContent=message;feedback.classList.toggle('hidden',!message);
+}
+function closeSharedWallpaperPlayback(restoreFocus=true){
+  const modal=$('#shared-wallpaper-playback-modal');
+  if(!modal||modal.classList.contains('hidden'))return false;
+  closeWorkspaceDropdown(false);
+  modal.classList.add('hidden');
+  $('#edit-modal').inert=false;
+  const button=$('#shared-wallpaper-playback-open');
+  button.setAttribute('aria-expanded','false');
+  if(restoreFocus)focusWorkspaceElement(button);
+  return true;
+}
 (function installSharedWallpaperPreview(){
   const preview=document.getElementById('artwork-wallpaper-preview'),pane=preview?.closest('.artwork-pane');if(!preview||!pane)return;
   const status=document.createElement('div');status.id='shared-wallpaper-download-status';status.className='shared-wallpaper-download-status hidden';status.setAttribute('role','status');status.setAttribute('aria-live','polite');status.innerHTML='<span data-wallpaper-download-label></span><progress max="1" value="0" aria-label="当前动态壁纸下载进度"></progress><button type="button" class="button hidden" data-edit-row="wallpaper-download-retry">重新选择视频</button>';
   status.querySelector('button').addEventListener('click',event=>{if(sharedWallpaperBusy)return;const owner=captureSharedWallpaperWrite();if(owner)void searchSharedWallpaperVideos(owner,event.currentTarget);});preview.after(status);
   const aside=document.createElement('aside');aside.className='shared-wallpaper-settings';aside.setAttribute('aria-label','壁纸设置');
   const choice=document.createElement('div');choice.className='shared-wallpaper-modes';choice.setAttribute('aria-label','壁纸类型');
-  const dynamicGroup=document.createElement('div');dynamicGroup.className='shared-wallpaper-dynamic';dynamicGroup.setAttribute('role','group');dynamicGroup.setAttribute('aria-label','动态壁纸与播放设置');choice.appendChild(dynamicGroup);
-  for(const mode of ['dynamic','static']){const button=document.createElement('button');button.type='button';button.className='button';button.dataset.sharedWallpaperMode=mode;button.textContent=mode==='static'?'静态壁纸':'动态壁纸';button.addEventListener('click',()=>{if(sharedWallpaperBusy||!selectedActionGame)return;sharedWallpaperPreviewChoice={key:keyFor(selectedActionGame),mode};presentSharedWallpaperEditor();void updateSharedWallpaper('mode',{mode});});(mode==='dynamic'?dynamicGroup:choice).appendChild(button);}aside.appendChild(choice);
-  const tools=document.createElement('div');tools.id='shared-wallpaper-playback';tools.className='shared-wallpaper-playback';
-  tools.innerHTML='<label><span class="wallpaper-control-label">跳过片头</span><select id="shared-wallpaper-skip" aria-label="跳过片头" data-edit-row="wallpaper-skip"></select></label><label><span class="wallpaper-control-label">播放时长</span><select id="shared-wallpaper-length" aria-label="播放时长" data-edit-row="wallpaper-length"></select></label><p id="shared-wallpaper-duration-hint" class="form-help">选择后自动保存</p>';
-  const skips=tools.querySelector('#shared-wallpaper-skip'),lengths=tools.querySelector('#shared-wallpaper-length');
+  for(const mode of ['static','dynamic']){const button=document.createElement('button');button.type='button';button.className='button';button.dataset.sharedWallpaperMode=mode;button.textContent=mode==='static'?'静态壁纸':'动态壁纸';button.addEventListener('click',()=>{if(sharedWallpaperBusy||!selectedActionGame)return;sharedWallpaperPreviewChoice={key:keyFor(selectedActionGame),mode};presentSharedWallpaperEditor();void updateSharedWallpaper('mode',{mode});});choice.appendChild(button);}
+  const playbackButton=document.createElement('button');playbackButton.type='button';playbackButton.className='button hidden';playbackButton.id='shared-wallpaper-playback-open';playbackButton.textContent='播放设置';playbackButton.setAttribute('aria-haspopup','dialog');playbackButton.setAttribute('aria-controls','shared-wallpaper-playback-modal');playbackButton.setAttribute('aria-expanded','false');choice.appendChild(playbackButton);
+  aside.appendChild(choice);pane.appendChild(aside);
+  const modal=$('#shared-wallpaper-playback-modal'),tools=$('#shared-wallpaper-playback');
+  const startMode=tools.querySelector('#shared-wallpaper-start-mode'),skips=tools.querySelector('#shared-wallpaper-skip'),lengths=tools.querySelector('#shared-wallpaper-length');
   for(const value of [0,3,5,8,10,15,20,30]){const option=document.createElement('option');option.value=String(value);option.textContent=value===0?'不跳过':value===8?'8 秒（推荐）':value+' 秒';skips.appendChild(option);}
   for(const value of [30,60,90,120,0]){const option=document.createElement('option');option.value=String(value);option.textContent=value?value+' 秒':'完整播放';lengths.appendChild(option);}
-  skips.value='8';lengths.value='30';skips.addEventListener('change',queueSharedWallpaperPlayback);lengths.addEventListener('change',queueSharedWallpaperPlayback);dynamicGroup.appendChild(tools);const heading=document.querySelector('#edit-modal .edit-heading-status');heading.insertBefore(aside,heading.firstChild);for(const select of [skips,lengths]){const dropdown=upgradeWorkspaceSelect(select);const caption=document.createElement('span');caption.className='wallpaper-control-caption';caption.textContent=select.getAttribute('aria-label');caption.setAttribute('aria-hidden','true');dropdown.trigger.prepend(caption);if(select===lengths)dropdown.trigger.setAttribute('aria-describedby','shared-wallpaper-duration-hint');}
+  skips.value='8';lengths.value='30';
+  for(const select of [startMode,skips,lengths]){select.addEventListener('change',queueSharedWallpaperPlayback);const dropdown=upgradeWorkspaceSelect(select);if(select===lengths)dropdown.trigger.setAttribute('aria-describedby','shared-wallpaper-duration-hint');}
+  playbackButton.addEventListener('click',()=>{
+    if(!selectedActionGame||sharedWallpaperMode()!=='dynamic'||activeWorkspaceModal()?.id!=='edit-modal')return;
+    showSharedWallpaperPlaybackFeedback('');
+    closeWorkspaceDropdown(false);
+    modal.classList.remove('hidden');
+    playbackButton.setAttribute('aria-expanded','true');
+    focusWorkspaceElement(workspaceDropdownTriggerForSelect(startMode),false);
+    $('#edit-modal').inert=true;
+  });
+  for(const id of ['shared-wallpaper-playback-close','shared-wallpaper-playback-back'])$('#'+id).addEventListener('click',()=>closeSharedWallpaperPlayback());
+  modal.addEventListener('click',event=>{if(event.target===modal)closeSharedWallpaperPlayback();});
 })();
 
 // Left library presentation reuses the existing snapshot, native IPC and write owners.

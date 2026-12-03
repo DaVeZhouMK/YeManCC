@@ -21,7 +21,7 @@ struct CompletedWake {
     std::uint64_t latestEntry=0,now=0,limitMs=0;int eventId=0;
     bool ownerAllowed=false,retrying=true,ready=false;
 };
-enum class CompletedWakeResult {Context,Window,Kind,Gap,Allowed};
+enum class CompletedWakeResult {Context,Window,Kind,Gap,Expired,Allowed};
 inline bool followsWakeBoundary(std::uint64_t observed,std::uint64_t generation,std::uint64_t boundaryGeneration) noexcept {
     return observed==generation||(observed&&observed!=(std::numeric_limits<std::uint64_t>::max)()&&
         observed+1==generation&&boundaryGeneration==observed);
@@ -35,10 +35,10 @@ inline CompletedWakeResult completedWake(const CompletedWake& v) noexcept {
        v.interactiveBoundary!=v.boundary||v.completedBoundary!=v.boundary)return CompletedWakeResult::Context;
     const auto limit=v.limitMs*10000ULL;
     if(v.interactiveAt<=v.boundary||v.interactiveAt<=v.latestEntry||v.completedAt<=v.boundary||v.completedAt<=v.latestEntry||
-       v.interactiveAt>v.now||v.completedAt>v.now||v.now-v.interactiveAt>=limit)return CompletedWakeResult::Window;
-    if(v.eventId==107)return CompletedWakeResult::Allowed;
-    if(v.eventId!=507||v.now-v.completedAt>=limit)return CompletedWakeResult::Kind;
-    if(v.interactiveAt<v.completedAt&&v.completedAt-v.interactiveAt>5000ULL*10000ULL)return CompletedWakeResult::Gap;
+       v.interactiveAt>v.now||v.completedAt>v.now)return CompletedWakeResult::Window;
+    if(v.eventId!=107&&v.eventId!=507)return CompletedWakeResult::Kind;
+    if(v.eventId==507&&v.interactiveAt<v.completedAt&&v.completedAt-v.interactiveAt>5000ULL*10000ULL)return CompletedWakeResult::Gap;
+    if(v.now-v.interactiveAt>=limit||(v.eventId==507&&v.now-v.completedAt>=limit))return CompletedWakeResult::Expired;
     return CompletedWakeResult::Allowed;
 }
 struct WakeIdentity {

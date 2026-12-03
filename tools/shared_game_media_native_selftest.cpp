@@ -18,7 +18,29 @@ static unsigned long long threadCpu(){FILETIME c{},e{},k{},u{};constantCheck(Get
 static Json constantEntry(int id){return {{"key","steam-"+std::to_string(id)},{"appId",id},{"bindingRevision",4},{"status","missing"},{"name","Fixture "+std::to_string(id)},{"assets",Json::object()},{"manualSlots",Json::object()},{"deletedSlots",Json::object()},{"invalidSlots",Json::object()},{"playback",{{"start",8},{"end",38},{"fit","cover"}}},{"playbackExplicit",false},{"modeExplicit",false},{"wallpaperMode","static"},{"unknownField",{{"preserved",true}}}};}
 static std::string constantReadBytes(const fs::path& p){std::ifstream f(p,std::ios::binary);return {std::istreambuf_iterator<char>(f),{}};}
 int wmain(int argc,wchar_t** argv){try{
- constantCheck(argc==2||(argc==3&&std::wstring_view(argv[2])==L"--default-ownership-only"),"fresh owned root and known selection required");const fs::path root=fs::absolute(argv[1]);constantCheck(!fs::exists(root),"owned root must be fresh");fs::create_directories(root);Store store(root);const auto index=root/L"config"/L"game-media.json";Json costs=Json::array(),semantics=Json::array();
+ const auto selection=argc==3?std::wstring_view(argv[2]):std::wstring_view{};
+ constantCheck(argc==2||selection==L"--default-ownership-only"||selection==L"--playback-start-mode-only","fresh owned root and known selection required");const fs::path root=fs::absolute(argv[1]);constantCheck(!fs::exists(root),"owned root must be fresh");fs::create_directories(root);Store store(root);const auto index=root/L"config"/L"game-media.json";Json costs=Json::array(),semantics=Json::array();
+
+ if(selection==L"--playback-start-mode-only"){
+  auto source=constantEntry(570);const auto control=constantEntry(571);
+  atomicWrite(index,{{"schemaVersion",1},{"entries",{{"steam-570",source},{"steam-571",control}}}});
+  const auto identity=Json{{"appId",570}};
+  constantCheck(store.resolve(identity)["playback"]==source["playback"],"legacy playback reads unchanged");
+  auto request=Json{{"action","playback"},{"key","steam-570"},{"bindingRevision",source["bindingRevision"]},{"start",8},{"end",38},{"fit","contain"},{"startMode","from-start"}};
+  const auto fromStart=store.edit(request);
+  constantCheck(fromStart["playback"]==Json{{"start",8},{"end",38},{"fit","contain"},{"startMode","from-start"}},"from-start changes only mode and requested fit");
+  constantCheck(Store(root).resolve(identity)["playback"]==fromStart["playback"],"fresh native reader gets saved mode from disk");
+  request.erase("startMode");request["end"]=68;request["bindingRevision"]=fromStart["bindingRevision"];
+  const auto oldEdit=store.edit(request);
+  constantCheck(oldEdit["playback"]==Json{{"start",8},{"end",68},{"fit","contain"},{"startMode","from-start"}},"old editor request preserves start mode");
+  const auto saved=constantReadBytes(index);bool rejected=false;request["startMode"]="invalid-mode";request["bindingRevision"]=oldEdit["bindingRevision"];
+  try{store.edit(request);}catch(const std::exception& ex){rejected=std::string_view(ex.what())=="media-playback-start-mode-invalid";}
+  constantCheck(rejected&&constantReadBytes(index)==saved,"invalid mode is rejected without disk mutation");
+  request["startMode"]="random";const auto random=store.edit(request);
+  constantCheck(random["playback"]==Json{{"start",8},{"end",68},{"fit","contain"}},"restoring random yields the legacy representation");
+  constantCheck(store.resolve({{"appId",571}})["playback"]==control["playback"],"no change to another game");
+  std::cout<<Json({{"status","PASS_PLAYBACK_START_MODE_ONLY"},{"checks",constantChecks},{"networkOrAppControl",false}}).dump()<<'\n';return 0;
+ }
 
  if(argc==3){
   auto entry=constantEntry(570);entry.erase("playback");entry.erase("playbackExplicit");auto second=entry;second["key"]="steam-571";second["appId"]=571;atomicWrite(index,{{"schemaVersion",1},{"entries",{{"steam-570",entry},{"steam-571",second}}}});const auto disk=constantReadBytes(index);
@@ -366,7 +388,57 @@ static void playbackRedownloadProbe(const fs::path& root,const fs::path& mp4,con
  check(restored.value("dynamicReady",false)&&restored["assets"]["dynamic"]==replaced["assets"]["dynamic"]&&restored["invalidSlots"]["static"]==image["id"]&&pendingMediaRefresh(restored,"static")&&pendingMediaRefresh(restored,"dynamic")&&httpGet(restoredUrl).starts_with("HTTP/1.1 200"),"exact explicit recovery still restores only the verified video and preserves refresh intent");
 }
 
+static int videoSleep(const fs::path& root){
+ namespace power=ymcc::sleeppower;
+ int checks=0;const auto check=[&](bool ok,const char* what){++checks;if(!ok)throw std::runtime_error(what);};
+ static std::atomic<unsigned> stage{0};
+ stage=0;
+ Server server(+[](power::SharedPowerV1* output,uint32_t bytes)->int{
+  if(bytes!=sizeof(*output))return 0;
+  const auto s=stage.load();if(s==3)return 0;
+  *output={};output->generation=s<2?1:2;output->suspendSerial=s<2?1:2;
+  output->observedNotificationSequence=output->suspendSerial;
+  output->publicationRevision=s+1;output->phase=s==1?2:0;
+  output->flags=power::kKnown|(s==1?0:power::kHardwareAllowed);return 1;
+ });
+ check(!fs::exists(root),"video sleep fixture uses a fresh root");fs::create_directories(root);Store store(root);
+ const auto input=root/L"stream.mp4";
+ {std::ofstream out(input,std::ios::binary);out.write("\0\0\0\x18" "ftypisom-fixture",20);std::array<char,65536> zeros{};for(int i=0;i<256;++i)out.write(zeros.data(),zeros.size());}
+ auto entry=store.publish(store.begin({{"appId",38801},{"name","Stream sleep fixture"}}),input,true);store.finish(entry);
+ const auto url=server.expose(store,entry);
+ check(httpGet(url,"HEAD").starts_with("HTTP/1.1 200"),"Ready allows a cached video request");
+ const auto slash=url.find('/',17);const auto port=std::stoi(url.substr(17,slash-17));
+ auto hold=[&]{
+  struct Peer{SOCKET socket=::socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);~Peer(){if(socket!=INVALID_SOCKET)closesocket(socket);}};
+  auto peer=std::make_unique<Peer>();const auto socket=peer->socket;
+  sockaddr_in address{};address.sin_family=AF_INET;address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);address.sin_port=htons(static_cast<unsigned short>(port));
+  const int receiveBuffer=8192;setsockopt(socket,SOL_SOCKET,SO_RCVBUF,reinterpret_cast<const char*>(&receiveBuffer),sizeof receiveBuffer);
+  const DWORD timeout=2000;setsockopt(socket,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<const char*>(&timeout),sizeof timeout);
+  check(connect(socket,reinterpret_cast<sockaddr*>(&address),sizeof address)==0,"slow reader connects");
+  const auto request="GET "+url.substr(slash)+" HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+  check(send(socket,request.data(),static_cast<int>(request.size()),0)==static_cast<int>(request.size()),"slow reader sends request");
+  char first[1];check(recv(socket,first,sizeof first,0)==1&&first[0]=='H',"slow reader starts the real video response");
+  return peer;
+ };
+ {
+  const auto first=hold(),second=hold();
+  server.sleepChanged();
+  char byte;check(recv(first->socket,&byte,1,0)==1&&byte=='T',"same-scope publication preserves the running transfer");
+  stage=2;server.sleepChanged();
+  const auto start=GetTickCount64();
+  check(httpGet(url,"HEAD").starts_with("HTTP/1.1 200"),"coalesced Ready releases the two old worker slots and serves a new request");
+  check(GetTickCount64()-start<2500,"old slow readers do not hold workers until the five-second send timeout");
+ }
+ stage=1;
+ check(httpGet(url,"HEAD").starts_with("HTTP/1.1 403"),"shared suspend must deny a cached video request even with AC available");
+ stage=3;
+ check(httpGet(url,"HEAD").starts_with("HTTP/1.1 403"),"unknown shared state must deny video");
+ stage=2;
+ check(httpGet(url,"HEAD").starts_with("HTTP/1.1 200"),"new Ready reuses the cached URL without an edit or another resolve");
+ std::cout<<Json({{"ok",true},{"checks",checks}}).dump()<<std::endl;return 0;
+}
 int main(int argc,char** argv){try{
+ if(argc==3&&std::string(argv[1])=="--video-sleep")return videoSleep(fs::absolute(fs::path(wide(argv[2]))));
  if(argc==4&&std::string(argv[1])=="--storage-io")return storageIoProbe(fs::absolute(fs::path(wide(argv[2]))),argv[3]);
  if(argc>1&&(std::string(argv[1])=="--recover-playback"||std::string(argv[1])=="--recover-playback-check"))return recoverDecodedPlayback(argc,argv);
  if(argc==3&&std::string(argv[1])=="--normalize-cost")return normalizationCost(fs::path(wide(argv[2])));

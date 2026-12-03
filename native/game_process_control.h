@@ -83,13 +83,12 @@ static json waitExit(const json& args) {
     if(observed==WAIT_TIMEOUT)return result(true,false,"still-running");
     return result(false,false,"wait-cancelled-or-failed");
 }
-static void focusResumed(const json& requested,const json& result,const ymcc::sleeppower::SharedPowerV1& power) {
+static bool resumedIdentity(const json& requested,const json& result,DWORD& matched,ULONGLONG& birth) {
     if(!requested.is_array()||!result.contains("resumedPids")||!result["resumedPids"].is_array()||
-        result["resumedPids"].size()!=1||!result["resumedPids"][0].is_number_integer()||
-        !sharedPowerLifecycleCurrent(power))return;
+        result["resumedPids"].size()!=1||!result["resumedPids"][0].is_number_integer())return false;
     const auto raw=result["resumedPids"][0].get<long long>();
-    if(raw<=4||raw>0xffffffffLL)return;
-    const DWORD resumed=static_cast<DWORD>(raw);DWORD matched=0;ULONGLONG birth=0;unsigned matches=0;
+    if(raw<=4||raw>0xffffffffLL)return false;
+    const DWORD resumed=static_cast<DWORD>(raw);unsigned matches=0;
     const auto& identities=result.contains("resumedProcesses")&&result["resumedProcesses"].is_array()
         ? result["resumedProcesses"] : requested;
     for(const auto& value:identities){
@@ -98,6 +97,11 @@ static void focusResumed(const json& requested,const json& result,const ymcc::sl
     }
     // Unknown old records may still be resumed by their native markers. They
     // cannot authorize focus by taking a new birth from a reused PID.
-    if(matches==1)focusSingleResumedGame(std::vector<DWORD>{matched},birth,power);
+    return matches==1;
+}
+static void focusResumed(const json& requested,const json& result,const ymcc::sleeppower::SharedPowerV1& power) {
+    DWORD pid=0;ULONGLONG birth=0;
+    if(sharedPowerLifecycleCurrent(power)&&resumedIdentity(requested,result,pid,birth))
+        focusSingleResumedGame(std::vector<DWORD>{pid},birth,power);
 }
 }

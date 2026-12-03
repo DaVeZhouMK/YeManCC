@@ -34,7 +34,9 @@ assert(!virtualRearOnly || cases === 'native-oem-click-actions',
 const keyboardWorkerCases=['native-oem-keyboard-worker-owner','native-oem-keyboard-worker-revision','native-oem-keyboard-worker'].includes(cases);
 const desktopCase=['native-recorded-mouse-only-hooks','native-recorded-mouse-only-retry','native-recorded-mouse-only-cold','native-recorded-mouse-independent-owner','native-recorded-mouse-publication','native-recorded-mouse-prior-owner','native-recorded-mouse-partial-hook','native-recorded-mouse-pulses','native-recorded-mouse-guards','native-recorded-mouse-replay','native-recorded-mouse-oem-compat','native-recorded-keyboard-diagnostics','native-recorded-keyboard-definitions','native-recorded-keyboard-preheld','native-recorded-keyboard-fallback-control','native-recorded-keyboard-guards-tail','native-recorded-keyboard-guards','native-recorded-keyboard-consume','native-recorded-keyboard-chord','native-rog-held-return','native-rog-source-owner','native-rog-held-boundaries','native-rog-held-source','native-rog-ll-fallback-transition','native-rog-ll-fallback','native-desktop-chord-shape','native-desktop-chord-admission','native-desktop-chord-guards','native-desktop-function-teardown-gate','native-desktop-function-teardown','native-desktop-function','native-desktop-function-boundaries','native-desktop-function-final','native-desktop-function-final-tail','native-desktop-function-proof','native-desktop-function-proof-tail','native-desktop-function-proof-final'].includes(cases);
 const gateCases=desktopCase||['native-oem-gate-transitions','native-oem-gate-transitions-tail'].includes(cases);
-const nativeGateDependencies=gateCases||cases==='native-oem-queued-owner'||cases==='native-oem-click-actions';
+const wmiMaintenance=cases==='wmi-maintenance';
+const nativeGateTestMode=gateCases||cases==='native-oem-queued-owner'||cases==='native-oem-click-actions';
+const nativeGateDependencies=nativeGateTestMode||wmiMaintenance;
 assert(['native-recorded-mouse-only-hooks','native-recorded-mouse-only-retry','native-recorded-mouse-only-cold','native-recorded-mouse-independent-owner','native-recorded-mouse-publication','native-recorded-mouse-prior-owner','native-recorded-mouse-partial-hook','native-recorded-mouse-pulses','native-recorded-mouse-guards','native-recorded-mouse-replay','native-recorded-mouse-oem-compat','native-recorded-keyboard-diagnostics','native-recorded-keyboard-definitions','native-recorded-keyboard-preheld','native-recorded-keyboard-fallback-control','native-recorded-keyboard-guards-tail','native-recorded-keyboard-guards','native-recorded-keyboard-consume','native-recorded-keyboard-chord','native-rog-held-return','native-rog-source-owner','native-rog-held-boundaries','native-rog-held-source','native-rog-ll-fallback-transition','native-rog-ll-fallback','native-desktop-chord-shape','native-desktop-chord-admission','native-desktop-chord-guards','native-desktop-function-teardown-gate','native-desktop-function-teardown','all','frontend-buttons','retired-start-f7','baseline-without-retirement','summon-action-shield','summon-action-shield-custom','summon-action-shield-ordinary-key','onex-consumption','wmi-maintenance','native-oem-click-actions','native-oem-owner-boundary','native-oem-queued-owner','native-oem-ui-mailbox','native-oem-keyboard-worker-owner','native-oem-keyboard-worker-revision','native-oem-keyboard-worker','native-oem-keyboard-suppression','native-desktop-function','native-desktop-function-boundaries','native-desktop-function-final','native-desktop-function-final-tail','native-desktop-function-proof','native-desktop-function-proof-tail','native-desktop-function-proof-final','native-oem-aya-consumption','native-oem-aya-extensions','native-oem-gate-transitions','native-oem-gate-transitions-tail','joyxoff-session-cleanup'].includes(cases), 'Unknown shortcut case selection');
 function shortcutEvidenceDirectory(explicitOut) {
   if (!explicitOut) {
@@ -67,7 +69,8 @@ const inlineHeaders=['oem_vendor_stack.h','shortcut_feedback_native.h','shortcut
 const compileHeaders=['keyboard_shortcut_sequence.h','input_shortcut_toggle.h','shortcut_window_toggle.h','shortcut_frontend_button.h','shortcut_action_protocol.h',
   'keyboard_modifier_event_evidence.h','screen_special_actions.h','steam_qam_followup.h','virtual_target_policy.h','controller_persona.h',
   'boot_mode_shortcuts.h','radial_release.h','virtual_start_protection.h','msi_qs_keyboard_mirror.h','msi_rear_protocol.h','legion_motion_activation.h',
-  'input_frame_submission.h','desktop_function_shortcut.h','keyboard_shortcut_sequence_runtime.h'];
+  'input_frame_submission.h','desktop_function_shortcut.h','keyboard_shortcut_sequence_runtime.h','sleep_power_state.h',
+  'win5_menu_shortcut_policy.h','msi_key_event_class.h','log_snapshot_state.h'];
 const pendingHeaders=[...inlineHeaders,...compileHeaders].map(file=>path.join(root,'native',file));
 pendingHeaders.push(path.join(root,'capabilities/HcOemInputCapabilityBinding.h'));
 const visitedHeaders=new Set();
@@ -167,8 +170,8 @@ if(nativeGateDependencies){
 if(cases==='onex-consumption')assert(hasOneXBindingConsumer,'Selected OneX group requires the actual OneX capability/publication consumer; unsupported sources are not a pass');
 for (const name of ['nativeKeyboardShortcutAllInputs','nativeKeyboardShortcutClickMatches',
   'oemVendorTaskNamesForFamily','oemVendorProcessNamesForFamily','onexX2HomeDisplayMask','nativeOnexX2HomeDispatch',
-  'nativeShortcutFeedback','nativeShortcutUnixMs','nativeShortcutUiDispatch','nativeShortcutTdpEvent',
-  'nativeSteamMenuButton','nativeFrontendButtonNoVirtual','nativeFrontendButtonSendCtrl1','nativeSteamShortcutEmit']) {
+  'nativeShortcutFeedback','nativeShortcutUnixMs','nativeShortcutUiDispatch','nativeShortcutTdpEvent','nativeShortcutTdpJob',
+  'deckySidebarSteamMenuCompleted','nativeSteamMenuButton','nativeFrontendButtonNoVirtual','nativeFrontendButtonSendCtrl1','nativeSteamShortcutEmit']) {
   if (new RegExp('^static [^\\n]*\\b' + name + '\\(', 'm').test(source)) functions.push(name);
 }
 // Exact production types and final output expressions, consumed by this original fixture.
@@ -234,7 +237,7 @@ for(const match of extract('oemChordProfileIdFor').matchAll(/"(HandheldCompanion
 const prelude = `${capabilityPreamble}${hasReadSlots ? "#define YMCC_HID_READ_SLOT_SOURCE\n" : ""}${hasRogClick ? "#define YMCC_ROG_CLICK_SOURCE\n" : ""}${hasProducer ? "#define YMCC_PRODUCER_EDGE_SOURCE\n" : ""}${hasWmi ? "#define YMCC_WMI_CLICK_SOURCE\n" : ""}${source.includes("static void nativeKeyboardShortcutHandleOemEdge(") ? "#define YMCC_SHORTCUT_EDGE_SOURCE\n" : ""}${source.includes("bool controllerAllowed = true") ? "#define YMCC_SHORTCUT_SOURCE_SCOPES\n" : ""}${source.includes("g_msiQsKeyboardMirrorPolicy")?"#define YMCC_MSI_QS_MIRROR_SOURCE":""}
 #define YMCC_SHORTCUT_FIXTURE
 ${source.includes('static bool nativeDesktopChordCapture(')?'#define YMCC_RECORDED_CHORD_SOURCE':''}
-${nativeGateDependencies ? '#define YMCC_SHORTCUT_GATE_CASE_MODE' : ''}
+${nativeGateTestMode ? '#define YMCC_SHORTCUT_GATE_CASE_MODE' : ''}
 ${cases === 'frontend-buttons' ? '#define YMCC_SHORTCUT_FRONTEND_CASE_MODE' : ''}
 ${['native-oem-keyboard-suppression','native-desktop-function','native-desktop-function-boundaries','native-desktop-function-final','native-desktop-function-final-tail','native-desktop-function-proof','native-desktop-function-proof-tail','native-desktop-function-proof-final','native-oem-aya-consumption','native-oem-aya-extensions','native-oem-gate-transitions','native-oem-gate-transitions-tail'].includes(cases) ? '#define YMCC_SHORTCUT_NATIVE_OEM_CASE_MODE' : ''}
 ${source.includes('static json nativeSteamMenuButton(') ? '#define YMCC_STEAM_MENU_DIRECT_SOURCE' : ''}
@@ -269,6 +272,9 @@ ${cases==='native-recorded-keyboard-chord'&&source.includes('nativeDesktopChordP
 #include "shortcut_window_toggle.h"
 #include "shortcut_frontend_button.h"
 #include "shortcut_action_protocol.h"
+#include "win5_menu_shortcut_policy.h"
+#include "msi_key_event_class.h"
+#include "log_snapshot_state.h"
 #include "keyboard_shortcut_sequence.h"
 #include "keyboard_modifier_event_evidence.h"
 #include "screen_special_actions.h"
@@ -341,7 +347,9 @@ static UINT fixtureSendCount = UINT_MAX;
 static std::vector<std::vector<INPUT>> fixtureSendInputs;
 static unsigned long long g_summonGeneration = 0;
 ${hasWmi ? 'static ULONGLONG fixtureTick = 10000;\n'+(keyboardWorkerCases?'':'static ULONGLONG fixtureTickCount64() { return fixtureTick; }\n#define GetTickCount64 fixtureTickCount64') : ''}
-struct FocusTargetSnapshot { bool valid = true; unsigned long long token = 0; };
+struct FocusTargetSnapshot { bool valid = true; unsigned long long token = 0; DWORD pid = 0; };
+static std::atomic<uint64_t> g_quickGamePresentation{1};
+static bool focusTargetHasPauseMarker(DWORD) { return false; }
 static FocusTargetSnapshot g_pendingSummonTarget, fixtureCapturedTarget;
 static std::vector<FocusTargetSnapshot> fixturePreparedTargets;
 static FocusTargetSnapshot focusCaptureForegroundTarget() { return fixtureCapturedTarget; }
@@ -356,6 +364,7 @@ static void focusEndIsolationOnUi(){}
 ${source.includes('static HWND mainUiPresentationWindow()')?'static HWND mainUiPresentationWindow(){return g_hwnd;} // ordinary-window memory boundary; no overlay runtime':''}
 enum class GameOverlayAttempt { Ordinary, Begun, Refused };
 template<class Target>static GameOverlayAttempt gameOverlayTryBegin(const Target&,bool){return GameOverlayAttempt::Ordinary;}
+static bool gameOverlaySurfacePrepareMainShow(){return true;} // This fixture has no independent overlay surface.
 static ymcc::ShortcutWindowVisibility readShortcutWindowVisibility(HWND h){return {IsWindowVisible(h)!=FALSE,IsIconic(h)!=FALSE};}
 static bool shortcutSummonRenderBusy(){return false;}
 template<class Target>static bool shortcutSummonWaitForRender(const Target&,bool){return false;}
@@ -470,14 +479,20 @@ static unsigned long long currentPowerGeneration() { return fixturePowerGenerati
 static std::atomic<bool> g_inputReleaseRequired{false};
 static std::atomic<bool> fixtureCustomLibraryOwner{false};
 static bool customSteamLibraryInputSuppressed() { return fixtureCustomLibraryOwner; }
+// Win5 Menu's physical source and recording diagnostic have their own fixture.
+static std::atomic<bool> g_win5MenuRuleDemand{false};
+static bool win5MenuBoard() noexcept { return false; }
+static bool win5MenuActionSourceCurrent(const ymcc::win5Menu::Source&,uint64_t,uint64_t,uintptr_t) noexcept { return false; }
+static void win5MenuRecordingDiagnostic(const char*,const char*) noexcept {}
 #include "sleep_power_state.h"
 // Existing memory power facts feed the shared ABI and its actual pure guards.
 // No product observer, publication or sleep operation is started by this fixture.
-static uint64_t fixtureNotificationSequence=0;
+static uint64_t fixtureNotificationSequence=0,fixtureSuspendSerial=0;
 static int __cdecl fixtureSharedPowerRead(ymcc::sleeppower::SharedPowerV1* output, uint32_t bytes) {
     if (!output || bytes != sizeof(*output)) return 0;
     ymcc::sleeppower::SharedPowerV1 value;
     value.generation = fixturePowerGeneration;value.publicationRevision=fixturePublicationRevision;value.observedNotificationSequence=fixtureNotificationSequence;
+    value.suspendSerial=fixtureSuspendSerial;
     value.phase = static_cast<uint32_t>(g_powerLifecycle.load(std::memory_order_acquire));
     value.flags = ymcc::sleeppower::kKnown;
     if (value.phase == 0 && !g_exitRequested.load(std::memory_order_acquire)) value.flags |= ymcc::sleeppower::kHardwareAllowed;
@@ -496,12 +511,12 @@ template<class... A>static void modelAdaptationOnexReport(A&&...){}
 template<class... A>static void modelAdaptationRogReport(A&&...){}
 template<class... A>static void modelAdaptationProducer(A&&...){}
 static void modelAdaptationFlush(){}
-static void nativeOneXOemObserve(uint64_t,const char*){}
+static void nativeOneXOemObserve(uint64_t,const char*,const ymcc::sleeppower::SharedPowerV1* = nullptr){}
 static void nativeShortcutRecordingStop(bool=true){throw std::runtime_error("RECORDING_LIFECYCLE_NOT_EXECUTED_IN_SHORTCUT_FIXTURE");}
 static const char* inputHostMachineTargetRejectionReason(const std::string& persona) noexcept {
     return ymcc::input::virtualTargetPolicy::rejectionReason(false, persona);
 }
-static void focusShortcutInputEvidence(const char*, unsigned long long, bool) noexcept {}
+static void focusShortcutInputEvidence(const char*, unsigned long long, bool = false) noexcept {}
 // Recording notifications end at the same memory-only UI event boundary.
 static std::vector<uint64_t> fixtureRecordedShortcutClicks;
 static std::vector<uint64_t> fixtureRecordedShortcutChords;
@@ -529,6 +544,10 @@ static json ymSettingsFields(const char* section, std::initializer_list<const ch
     }
     return selected;
 }
+static std::shared_ptr<const json> ymSettingsSectionView(const char* section, bool* primaryRead=nullptr) {
+    if (primaryRead) *primaryRead = fixtureSettingsPrimaryRead;
+    return std::make_shared<const json>(ymSettingsSection(section));
+}
 static bool inputCaptureAssetsPresent() { return fixtureAssets; }
 static void inputCaptureRefreshRealStickSettings(bool) { ++fixtureRefreshes; }
 static void closeJoyXoffAsync(const char*) { ++fixtureJoyxoffCloses; }
@@ -539,7 +558,7 @@ static void appendNativeLifecycleLog(const char* event, const json& payload) {
 static std::vector<json> fixtureShortcutActionRequests;
 static void ipc_emit(const char* name, const json& data) { if (std::string(name)=="input.shortcutAction") fixtureShortcutActionRequests.push_back(data); }
 static void nativeKeyboardShortcutSend(WORD key, bool shift, bool = false) { fixtureInjections.emplace_back(key, shift); }
-${hasWmi ? "static bool msiWmiShortcutAuthoritative();\nstatic uint64_t nativeOemKeyMask(bool forActions = false);" + (hasProducer ? "\nstatic uint64_t nativeOemKeyboardActionMask();\nstatic uint64_t oemProducerAuthorityMask();" : "") : "static uint64_t nativeOemKeyMask();"}
+${hasWmi ? "static bool msiWmiShortcutAuthoritative();\nstatic uint64_t nativeOemKeyMask(bool forActions = false" + (source.includes('nativeOemKeyMask(bool forActions, const ymcc::sleeppower::SharedPowerV1* previewPower)') ? ", const ymcc::sleeppower::SharedPowerV1* = nullptr" : "") + ");" + (hasProducer ? "\nstatic uint64_t nativeOemKeyboardActionMask();\nstatic uint64_t oemProducerAuthorityMask();" : "") : "static uint64_t nativeOemKeyMask();"}
 ${source.includes("static bool msiQsKeyboardMirrorSourceCurrent(")?"static bool msiQsKeyboardMirrorSourceCurrent(uint64_t);":""}
 static constexpr uint64_t kOemShortcutUnboundEpoch = UINT64_MAX;
 ${source.includes("struct OemKeyboardConsumeState {") ? `#define YMCC_OEM_CONSUME_SOURCE
@@ -641,7 +660,7 @@ static BOOL fixtureCancelIoEx(HANDLE, LPOVERLAPPED) { ++fixtureCancelCalls; if(!
 #define CancelIoEx fixtureCancelIoEx
 static std::atomic<int> g_oemBackState{0}, g_msiDinputBackBits{0};
 static std::atomic<uint64_t> g_oemRearMapToL5{0}, g_oemRearMapToR5{0};
-static uint64_t fixtureRealOemBackMergedKeyMask();
+static uint64_t fixtureRealOemBackMergedKeyMask(${source.includes('const uint64_t* scopedMsi = nullptr')?'const ymcc::sleeppower::SharedPowerV1*, const uint64_t*':source.includes('oemBackMergedKeyMask(const ymcc::sleeppower::SharedPowerV1* previewPower')?'const ymcc::sleeppower::SharedPowerV1*':''}${source.includes('const uint64_t* scopedKeyboard = nullptr')?', const uint64_t*':''});
 static void nativeOemProducerDrain();
 ` + source.slice(source.indexOf("struct LegionBackSession "), source.indexOf("static bool legionBackIsPid(")) +
 source.slice(source.indexOf("struct LegionSBackSession "), source.indexOf("static bool legionSBackIsPid(")) +
@@ -767,7 +786,7 @@ static LRESULT fixtureCallNextHook(HHOOK, int, WPARAM, LPARAM) { return 0; }
 // real profile/evaluator/recompute/hook/receipt/shortcut functions run below.
 static std::atomic<uint32_t> g_oemKbDownRaw{0}, g_gpdChordSnapBaseKey{0}, g_gpdChordSnapPrefix{0}, g_gpdChordPubGen{0};
 static std::atomic<int> g_oemBackStateKb{0}, g_gpdChordSnapPhysical{0};
-${hasProducer ? "static uint64_t oemBackMergedKeyMask() { return fixtureOemMask | fixtureRealOemBackMergedKeyMask(); }" : hasWmi ? "static uint64_t oemBackMergedKeyMask() { return fixtureOemMask | (g_oemKeyMask.load() & ~static_cast<uint64_t>(fixtureMsiAuthority)) | g_oemKeyMaskMsiDinput.load(); }" : "static uint64_t nativeOemKeyMask() { return fixtureOemMask | g_oemKeyMask.load(); }"}
+${hasProducer ? (source.includes('const uint64_t* scopedKeyboard = nullptr') ? "static uint64_t oemBackMergedKeyMask(const ymcc::sleeppower::SharedPowerV1* power = nullptr, const uint64_t* msi = nullptr, const uint64_t* keyboard = nullptr) { return fixtureOemMask | fixtureRealOemBackMergedKeyMask(power, msi, keyboard); }" : source.includes('const uint64_t* scopedMsi = nullptr') ? "static uint64_t oemBackMergedKeyMask(const ymcc::sleeppower::SharedPowerV1* power = nullptr, const uint64_t* msi = nullptr) { return fixtureOemMask | fixtureRealOemBackMergedKeyMask(power, msi); }" : source.includes('oemBackMergedKeyMask(const ymcc::sleeppower::SharedPowerV1* previewPower') ? "static uint64_t oemBackMergedKeyMask(const ymcc::sleeppower::SharedPowerV1* power = nullptr) { return fixtureOemMask | fixtureRealOemBackMergedKeyMask(power); }" : "static uint64_t oemBackMergedKeyMask() { return fixtureOemMask | fixtureRealOemBackMergedKeyMask(); }") : hasWmi ? "static uint64_t oemBackMergedKeyMask() { return fixtureOemMask | (g_oemKeyMask.load() & ~static_cast<uint64_t>(fixtureMsiAuthority)) | g_oemKeyMaskMsiDinput.load(); }" : "static uint64_t nativeOemKeyMask() { return fixtureOemMask | g_oemKeyMask.load(); }"}
  enum class SerialJobKind { YmccOwn, ExternalInjection };
 ${serialRevisionPrelude}
 static std::vector<std::pair<std::function<void()>, SerialJobKind>> fixtureJobs;
@@ -803,13 +822,45 @@ static bool fixtureSteamThrows=false;
 static std::vector<json> fixtureSteamRequests;
 static json fixtureSteamResult;
 static std::function<void()> fixtureSteamBeforeSend;
+static std::function<void()> fixtureSteamAfterSend;
+namespace ymcc::steamsession {
+struct Session {
+    std::wstring root;
+    DWORD pid=0,account=0;
+    ULONGLONG created=0;
+    bool operator==(const Session&) const = default;
+};
+}
+static ymcc::steamsession::Session fixtureSteamSession;
+static bool fixtureDeckyEnabled=true,fixtureDeckyFenced=false,fixtureDeckyModeDemand=true;
+static unsigned fixtureDeckyRefreshes=0,fixtureDeckyChecks=0;
+static json fixtureDeckyMenuDiagnostic;
+static struct { bool isolated=false; } g_aiFanMockSession;
+#include <source_location>
+#include "steam_ui_mode_cache_miss.h"
+static struct {
+    bool requestConnectionRefresh(const ymcc::steamsession::Session&,std::source_location,ymcc::steamui::ConnectionRefreshQueue* out,
+                                  bool,bool confirmedQamClose) {
+        if(!fixtureDeckyModeDemand)return false;
+        ++fixtureDeckyRefreshes;*out=confirmedQamClose?ymcc::steamui::ConnectionRefreshQueue{0,false,false,true}:
+            ymcc::steamui::ConnectionRefreshQueue{600,false,false};return true;
+    }
+} g_steamModeObserver;
+static struct {
+    bool exitFenced() const { return fixtureDeckyFenced; }
+    struct State { bool enabled; };
+    State snapshot() const { return {fixtureDeckyEnabled}; }
+    bool requestConnectionCheck() { ++fixtureDeckyChecks;return false; } // No attached plugin required.
+} g_deckySidebarRuntime;
+static void deckySidebarDiagnostic(const char*,const json& detail,bool) { fixtureDeckyMenuDiagnostic=detail; }
 static bool sofRegDWORD(HKEY,const wchar_t*,const wchar_t*,DWORD* value) {*value=0;return false;}
 struct FixtureSteamIdentity {
-    struct { DWORD account=0; } session;
+    ymcc::steamsession::Session session;
     bool currentRegistryAccountKnown() const { return false; }
 };
 static struct {
-    std::shared_ptr<const FixtureSteamIdentity> identitySnapshot() const { return {}; }
+    std::shared_ptr<const FixtureSteamIdentity> identitySnapshot() const { return std::make_shared<FixtureSteamIdentity>(FixtureSteamIdentity{fixtureSteamSession}); }
+    ymcc::steamsession::Session sessionSnapshot() const { return fixtureSteamSession; }
 } g_steamSettingsObserver;
 static json steamLiveRequest(DWORD,const json& request,const std::function<bool()>& allowed) {
     ++fixtureSteamAttempts;
@@ -817,15 +868,18 @@ static json steamLiveRequest(DWORD,const json& request,const std::function<bool(
     if(!allowed())return {{"ok",false},{"mutated",false},{"reason","request-cancelled"}};
     fixtureSteamRequests.push_back(request);
     if(fixtureSteamThrows)throw std::runtime_error("uncertain-transport");
+    if(fixtureSteamAfterSend)fixtureSteamAfterSend();
     return fixtureSteamResult;
 }
 // Game/overlay identity is outside this shortcut consumer. Keep the shared
 // sender's new routing dependency inert and forward its original admission
 // callback through the same counted transport port.
-static json nativeSteamMenuGameRequest(DWORD account,json request,const std::function<bool()>& allowed,ULONGLONG=0,unsigned long long=0) {
+#include "steam_qam_origin.h"
+static NativeSteamQamOrigin nativeSteamQamOrigin() noexcept { return {}; } // No foreground access in this fixture.
+static json nativeSteamMenuGameRequest(DWORD account,json request,const std::function<bool()>& allowed,ULONGLONG=0,unsigned long long=0,const NativeSteamQamOrigin* =nullptr) {
     return steamLiveRequest(account,request,allowed);
 }
-${(desktopCase||cases.startsWith('native-oem-')||cases==='onex-consumption')?'static ULONGLONG nativeSteamMenuColdDeadline(ULONGLONG){throw std::runtime_error("STEAM_ROUTE_NOT_SELECTED_BY_NATIVE_OEM_CLICK_TEST");}':''}
+${(desktopCase||cases.startsWith('native-oem-')||cases==='onex-consumption'||wmiMaintenance)?'static ULONGLONG nativeSteamMenuColdDeadline(ULONGLONG){throw std::runtime_error("STEAM_ROUTE_NOT_SELECTED_BY_NATIVE_OEM_CLICK_TEST");}':'static ULONGLONG nativeSteamMenuColdDeadline(ULONGLONG started) noexcept {return started;}'}
 // Cursor-policy wake is outside this input consumer's inert OS boundary.
 static void steamControllerCursorSignal() noexcept {}
 #include "steam_qam_followup.h"
@@ -841,16 +895,19 @@ static bool nativeKeyboardSequenceDispatch(const NativeKeyboardShortcutRule&,uin
 static bool nativeKeyboardSequenceOwnsKey(WORD){return false;}
 static bool nativeKeyboardSequenceDispatch(const NativeKeyboardShortcutRule&,uint64_t,uint64_t,uint64_t,bool,OemProducerTokens){throw std::runtime_error("KEYBOARD_SEQUENCE_FORBIDDEN_IN_TOGGLE_FIXTURE");}
 `}
-static json nativeShortcutTdpEvent(int);
+static std::function<void()> nativeShortcutTdpJob(int);
 `;
 const hasDefaultOwner = source.includes('static int nativeShortcutLegacyDefaultSlot(');
-const legacyStart = source.indexOf('    const bool shoulderDown = ', source.indexOf('static void gamepadEval() {'));
+const legacyStart = source.indexOf('    const bool shoulderDown = ', source.search(/^static void gamepadEval(?:Impl)?\([^;\r\n]*\)\s*\{/m));
 let legacyEnd = source.indexOf('    gamepadProcessUiInput(w, now', legacyStart);
 // The UI-input cost scope belongs to the following excluded consumer, not the
 // retained shoulder shortcut. Do not leave its opening brace in this slice.
 const legacyUiCostScope = source.slice(legacyStart,legacyEnd).match(/[ \t]*\{\r?\n\s*UiCostGamepadSpan uiInputCost\(kUiCostGamepadUiInput,uiStageCostOn\);\s*$/);
 if(legacyUiCostScope)legacyEnd=legacyStart+legacyUiCostScope.index;
 assert(legacyStart > 0 && legacyEnd > legacyStart);
+const tdpMailboxRoute=cases==='native-oem-ui-mailbox';
+const tdpWindowCase=tdpMailboxRoute?source.match(/^    case WM_GAMEPAD_TDP_DELTA: \{\r?\n[\s\S]*?^    \}/m)?.[0]:'';
+assert(!tdpMailboxRoute||tdpWindowCase,'Missing actual TDP window route');
 // Copy the complete production legacy dispatch region. Only boundary calls and
 // the physical snapshot are mocked; none of its guards or branches are rewritten.
 const legacyFixture = hasDefaultOwner ? `
@@ -863,7 +920,16 @@ static struct { ULONGLONG readContinuityGeneration=1; } g_inputCaptureGamepadSna
 static bool nativeDefaultSummonTry(const FocusTargetSnapshot& target) { return nativeYmccShortcutSummon(target); }
 static WORD g_prevW=0;
 
-static void nativeAdjustTdp(int delta) { fixtureOwnActions.push_back("legacy.tdp"); fixtureDeltas.push_back(delta); }
+${tdpMailboxRoute?`#define YMCC_NATIVE_TDP_ROUTES
+${extract('nativeAdjustTdp')}
+static int fixtureWindowTdp(WPARAM w) {
+  constexpr int WM_GAMEPAD_TDP_DELTA=1;
+  switch(WM_GAMEPAD_TDP_DELTA) {
+${tdpWindowCase}
+  }
+  return -1;
+}
+`:'static void nativeAdjustTdp(int delta) { fixtureOwnActions.push_back("legacy.tdp"); fixtureDeltas.push_back(delta); }'}
 static void nativeAdjustBrightness(int delta) { fixtureOwnActions.push_back("legacy.brightness"); fixtureDeltas.push_back(delta); }
 static void fixtureLegacyReset() {
  g_defaultSummonHold.release();gpKbArmed=gpKxArmed=gpKyArmed=true;gpPrevB=g_bClosePending=false;
@@ -989,6 +1055,7 @@ if (cases === 'retired-start-f7') {
   const mainStart=regressionSource.indexOf('int main() {');assert(mainStart>=0);
   regressionSource=regressionSource.slice(0,mainStart)+`int main() { try {
     nativeOemQueuedOwnerCases();
+    nativeOemQueuedPowerCases();
     sampledTokenWindowCases();
     freshRetainedAfterRejectedSample();
     sampledTokenIndependentFenceCases();
@@ -1015,7 +1082,7 @@ if (cases === 'retired-start-f7') {
     return 0;
   } catch(const std::exception& error) { std::cerr << error.what(); return 1; } }
 `;
-} else if (cases === 'wmi-maintenance') {
+} else if (wmiMaintenance) {
   assert(hasWmi, 'WMI maintenance requires the real WMI consumer');
   const mainStart = regressionSource.indexOf('int main() {');
   assert(mainStart >= 0, 'Missing original shortcut main');
@@ -1050,7 +1117,15 @@ static bool deviceInterfaceContainerId(const wchar_t*,GUID*){return fixtureRogRe
 static bool deviceInterfaceUsbInstance(const wchar_t*,std::wstring&){return false;}
 static int oemBoundChordProfileIdFor(YmccFamily,const std::string&);
 static uint64_t rogOemKeyboardFallbackMask();
-`:'';
+`:`
+// The shortcut action fixture does not start or refresh physical raw capture.
+static bool g_oemGateTargetEnabled=false,g_oemGateBackMapping=false;
+static std::string g_oemGatePersona="disabled";
+static bool g_oemRawVkAllowed[256]{};
+static HANDLE g_oemRawAdmitDev=nullptr;
+static uint64_t rogOemKeyboardFallbackMask(){return 0;}
+static void oemBackMappingRefreshGate(bool,const std::string&,bool){}
+`;
 const gateMutation=!desktopCase&&gateCases&&process.env.YMCC_OEM_NATIVE_BEFORE_CONTROL==='1';
 const generatedFunctions=functions.map(extract).sort((a,b)=>source.indexOf(a)-source.indexOf(b)).map(text=>{
   if(virtualRearUiFirstMixedKind===5&&text.startsWith('static void msiWmiHandleEvent(')){
@@ -1073,8 +1148,8 @@ const generatedFunctions=functions.map(extract).sort((a,b)=>source.indexOf(a)-so
     text='#define YMCC_SHORTCUT_TOKEN_INTERLEAVE 1\nstatic std::function<void()> fixtureTokenCaptureInterleave;\n'+text.replace(opening,
       opening+'\n    if(fixtureTokenCaptureInterleave){auto action=std::move(fixtureTokenCaptureInterleave);fixtureTokenCaptureInterleave={};action();}');
   }
-  if(cases==='native-oem-queued-owner'&&text.startsWith('static uint64_t nativeOemKeyMask(')) {
-    const opening='static uint64_t nativeOemKeyMask(bool forActions) {';
+  if(cases==='native-oem-queued-owner'&&text.startsWith('static uint64_t nativeOemVirtualActionObservation(')) {
+    const opening='static uint64_t nativeOemVirtualActionObservation(OemProducerTokens& tokens){';
     assert(text.startsWith(opening),'OEM demand read boundary changed');
     text='#define YMCC_SHORTCUT_OEM_DEMAND 1\nstatic unsigned fixtureDemandOemReads=0;\n'+text.replace(opening,opening+'\n    ++fixtureDemandOemReads;');
   }
@@ -1094,7 +1169,11 @@ const sequenceWitness = hasMixedWitness && !keyboardWorkerCases ? (()=>{
 const mixedContext = hasMixedWitness ? 'static std::atomic<unsigned> g_xinputTopologyEpoch{1},g_xinputSlotIdentityEpoch{1};\nstatic std::atomic<uint64_t> g_msiMainSourceRevision{1},g_msiFeedbackModeGeneration{1};\n' : '';
 const msiMixedContext=hasMixedWitness?shieldStruct('MsiClawCapabilityDescriptor')+'\n'+source.match(/^static constexpr MsiClawCapabilityDescriptor kMsiClawCapability\{[\s\S]*?^\};/m)[0]+'\nstatic std::atomic<bool>g_msiDinputSourceValid{true},g_msiDinputRouteConfirmed{true},g_msiDinputRouteDinputArmed{true};\nstatic std::function<void()>fixtureVirtualCaptureInterleave,fixtureVirtualCommitInterleave;\n':'';
 const generated = path.join(out, 'input-shortcut-real-route.fixture.cpp');
-const rearExpression = virtualRearOnly ? extract('inputHostSubmitPad').match(/frameContent\.backButtons\s*=[\s\S]*?;/)?.[0] : '';
+if (source.includes('readObservationPower, pulsePower;')) regressionSource = '#define YMCC_ROG_CLICK_POWER_SOURCE 1\n' + regressionSource;
+const rearSource = virtualRearOnly ? extract('inputHostSubmitPad') : '';
+const rearExpression = rearSource.includes('std::optional<unsigned long long> frameBuildBackBits;')
+  ? rearSource.match(/std::optional<unsigned long long> frameBuildBackBits;[\s\S]*?else \{\s*frameContent\.backButtons = 0;\s*\}/)?.[0]
+  : rearSource.match(/frameContent\.backButtons\s*=[\s\S]*?;/)?.[0];
 assert(!virtualRearOnly || rearExpression, 'Missing actual final virtual rear expression');
 const rearConsumer = virtualRearOnly ? `
 #define YMCC_SHORTCUT_VIRTUAL_REAR_CASE 1

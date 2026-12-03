@@ -12,6 +12,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 namespace ymcc::http {
 inline DWORD timeoutBudget(long long value) { return static_cast<DWORD>((std::max)(250LL, (std::min)(120000LL, value))); }
 inline void requireDeadline(ULONGLONG deadline, const char* phase) {
@@ -19,14 +20,17 @@ inline void requireDeadline(ULONGLONG deadline, const char* phase) {
         throw std::runtime_error(std::string("HTTP request deadline exceeded (phase=") + phase + ")");
 }
 class AsyncRequest {
+public:
+    static constexpr size_t readCapacity = 32768;
+private:
     struct State {
         std::mutex mutex;
         std::condition_variable cv;
         DWORD completed = 0;
         DWORD error = 0;
         DWORD available = 0;
-        std::array<char, 32768> buffer{};
-        std::string chunk;
+        std::array<char, readCapacity> buffer{};
+        DWORD readBytes = 0;
         std::string body;
     };
     // Establish handle ownership before allocating callback state, so a failed
@@ -55,7 +59,7 @@ class AsyncRequest {
             state->available = *static_cast<DWORD*>(info);
             state->completed = status;
         } else if (status == WINHTTP_CALLBACK_STATUS_READ_COMPLETE) {
-            state->chunk.assign(static_cast<const char*>(info), length);
+            state->readBytes = length;
             state->completed = status;
         } else if (status == WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE || status == WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE) {
             state->completed = status;
@@ -66,7 +70,7 @@ class AsyncRequest {
         requireDeadline(deadline_, phase);
         if (cancelled_ && cancelled_()) throw std::runtime_error("HTTP request cancelled during shutdown");
         std::lock_guard<std::mutex> lock(state_->mutex);
-        state_->completed = 0; state_->error = 0; state_->available = 0; state_->chunk.clear();
+        state_->completed = 0; state_->error = 0; state_->available = 0; state_->readBytes = 0;
     }
     void started(BOOL ok, const char* phase) {
         if (!ok && GetLastError() != ERROR_IO_PENDING)
@@ -124,14 +128,16 @@ public:
         wait(WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE, "body");
         return state_->available;
     }
-    std::string readChunk(size_t maximum = 32768) {
+    // Valid until the next read on this request; the callback owns the buffer lifetime.
+    std::string_view readChunkView(size_t maximum = readCapacity) {
         if (!maximum) throw std::runtime_error("HTTP read size must be positive");
         prepare("body");
         const auto bytes = static_cast<DWORD>((std::min)(maximum, state_->buffer.size()));
         started(WinHttpReadData(handles_.request, state_->buffer.data(), bytes, nullptr), "body");
         wait(WINHTTP_CALLBACK_STATUS_READ_COMPLETE, "body");
-        return state_->chunk;
+        return std::string_view(state_->buffer.data(), state_->readBytes);
     }
+    std::string readChunk(size_t maximum = readCapacity) { return std::string(readChunkView(maximum)); }
     std::string readAll(size_t limit) {
         std::string result;
         for (;;) {

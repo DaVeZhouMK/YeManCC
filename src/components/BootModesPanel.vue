@@ -27,7 +27,7 @@ const dialog = ref<HTMLElement | null>(null);
 const modalOpen = computed(() => !!connections.value || appDialog.value);
 const snapshot = computed(() => documentState.value ? resolveBootMode(documentState.value, selected.value) : null);
 const personaLabels: Record<string, string> = { disabled: '关闭', elite: 'Xbox', steamdeck: 'SteamDeck', 'dualsense-edge': 'PS5' };
-const mouseLabels: Record<string, string> = { off: '关闭', microsoft: '微软鼠标', joyxoff: 'JoyXoff', steamdeck: 'SteamDeck 鼠标' };
+const mouseLabels: Record<string, string> = { off: '关闭', ymcc: 'YMCC 鼠标', joyxoff: 'JoyXoff', steamdeck: 'SteamDeck 鼠标' };
 let disposed = false, returnFocus: HTMLElement | null = null;
 let editorSupportEpoch = 0;
 const editorSupportReads = new Map<BootModeCategory, Promise<BootDeviceCapabilities>>();

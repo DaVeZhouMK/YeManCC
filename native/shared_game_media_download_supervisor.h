@@ -5,7 +5,9 @@
 #include "shared_game_media_identity_worker.h"
 #include "steam_source_lease.h"
 #include "shared_game_media_source_job.h"
+#include "shared_game_media_playback30_deadline.h"
 #include <atomic>
+#include <deque>
 
 namespace ymcc::media::downloads {
 class Supervisor {
@@ -28,6 +30,49 @@ class Supervisor {
   uint64_t nextLaunchAt_ = 0;
   unsigned launchFailures_ = 0;
   bool identityRecheckPending_ = true; // owner thread only; notifications coalesce
+  struct PlaybackSource {
+    std::string key,identity;
+    uint64_t bindingRevision=0;
+    bool olderThan(const PlaybackSource& other) const {
+      return bindingRevision&&bindingRevision<other.bindingRevision&&key==other.key&&identity!=other.identity;
+    }
+  };
+  struct PlaybackAttempt {
+    int code=24;const char* stage="exception";DWORD error=0;const char* veto=nullptr;
+    sleeppower::SharedPowerV1 power{};
+  };
+  struct PlaybackRetryLog {
+    uint64_t policy=0,binding=0;
+    sleeppower::SharedPowerV1 power{};
+    unsigned vetoKind=0,streak=0;
+    bool observe(const PlaybackAttempt& attempt,bool requeued,uint64_t nextPolicy,uint64_t nextBinding) noexcept {
+      const std::string_view veto=attempt.veto?attempt.veto:"";
+      const unsigned kind=veto=="cpu-busy"?1u:veto=="cpu-recovering"?2u:0u;
+      if(!requeued||attempt.code!=17||attempt.error||!attempt.stage||std::string_view(attempt.stage)!="admission-withdrawn"||
+         !kind||!sleeppower::powerAdmitted(attempt.power)){
+        streak=0;return false;
+      }
+      const bool same=streak&&vetoKind==kind&&policy==nextPolicy&&binding==nextBinding&&
+        sleeppower::samePowerRevocation(power,attempt.power);
+      streak=same?streak+1:1;
+      policy=nextPolicy;binding=nextBinding;power=attempt.power;vetoKind=kind;
+      // Keep a progress witness even if the pending task expires without another attempt.
+      return same&&streak%8!=0;
+    }
+  };
+  struct PlaybackTask {Json claim;PlaybackSource source;uint64_t due=0,expires=0;bool failureRetried=false;PlaybackRetryLog retryLog{};};
+  std::mutex playbackMutex_;
+  std::deque<PlaybackTask> playbackPending_;
+  std::map<std::string,uint64_t> playbackDone_;
+  PlaybackSource playbackActive_;
+  // Low byte is the threshold (zero means unknown/blocked); high bits fence
+  // a job across a busy -> idle transition even if the owner wakes late.
+  // The retired Job ledger can outlive the Supervisor after a failed drain.
+  std::shared_ptr<std::atomic<uint64_t>> playbackPolicy_=std::make_shared<std::atomic<uint64_t>>(0);
+  CpuReader playbackCpu_;
+  CpuGate playbackCpuGate_;
+  uint64_t playbackCpuAt_=0;
+  std::optional<double> playbackCpuSample_;
   DWORD waitOwner(DWORD count,const HANDLE* events,BOOL all,DWORD timeout) {
     const auto result=WaitForMultipleObjects(count,events,all,timeout);
     if(result<WAIT_OBJECT_0+count&&events[result-WAIT_OBJECT_0]==wake_)identityRecheckPending_=true;
@@ -53,6 +98,142 @@ class Supervisor {
     }
     result.append(slashes * 2, L'\\');
     return result + L'\"';
+  }
+  const char* playbackResourceVeto(uint64_t tick,uint64_t policy,int64_t* retry=nullptr) {
+    if(retry)*retry=20000;
+    if(tick-processStartedTick<limits_.startup)return "startup-protection";
+    if(!sleeppower::task::allowed())return "shared-power-blocked";
+    const auto ac=resources_.ac();
+    if(ac!=1)return ac==0?"on-battery":"power-unknown";
+    const auto threshold=static_cast<int>(policy&0xff);
+    if(!threshold||playbackPolicy_->load(std::memory_order_acquire)!=policy)return "idle-policy-changed";
+    if(powerPolicy::blocked())return "native-power-policy-blocked";
+    SYSTEM_POWER_STATUS status{};
+    if(!ymcc::powerSource::read(status))return "power-unknown";
+    if(status.ACLineStatus!=1)return status.ACLineStatus==0?"on-battery":"power-unknown";
+    if(status.SystemStatusFlag==1)return "battery-saver";
+    if(!playbackCpuAt_||tick-playbackCpuAt_>=limits_.monitor){
+      playbackCpuAt_=tick;
+      playbackCpuSample_=resources_.cpu?resources_.cpu(tick):playbackCpu_.read(tick);
+    }
+    const auto* reason=playbackCpuGate_.observe(playbackCpuSample_,threshold,tick);
+    if(retry){
+      if(std::string_view(reason)=="cpu-recovering")*retry=CpuGate::calmWindowMs;
+      else if(!playbackCpuSample_)*retry=limits_.monitor;
+    }
+    return *reason?reason:nullptr;
+  }
+  PlaybackAttempt runPlayback30(const Json& claim,uint64_t policy) {
+    if(SourceJob::reap())return {17,"cleanup-pending"};
+    const auto manifest=read(executable_.parent_path()/L"package-manifest.json");
+    if(manifest.value("backgroundPlayback30Protocol",0)!=1)return {23,"package-protocol"};
+    const auto token=randomId();
+    const auto stage=custom_steam_library::ioPath(Store(queue_.root()).playback30Staging(token));
+    const auto permit=sleeppower::task::Scope::capture();
+    auto* transport=sleeppower::task::transport();
+    if(!permit||!transport)return {17,"power-not-ready"};
+    SourceJob job(nullptr,stage.native());
+    if(!job.transfer().prepare(token))return {24,"prepare-transfer"};
+    const auto parent=GetCurrentProcessId();const auto birth=processBirthToken(parent);
+    if(birth.empty())return {24,"parent-identity"};
+    const auto command=quote(executable_.wstring())+L" --media-playback30 "+std::to_wstring(parent)+L" "+quote(wide(birth))+
+      L" "+quote(wide(token))+L" "+quote(wide(stringField(claim,"key")))+L" "+quote(wide(stringField(claim,"id")))+
+      L" "+quote(wide(stringField(claim,"revision")))+job.transfer().arguments();
+    std::vector<wchar_t> line(command.begin(),command.end());line.push_back(0);
+    sleeppower::task::HandleList inherited({job.transfer().handle()});
+    if(!permit->current())return {17,"admission-withdrawn",0,"shared-power-permit-revoked"};
+    if(const auto* veto=playbackResourceVeto(GetTickCount64(),policy))return {17,"admission-withdrawn",0,veto};
+    PROCESS_INFORMATION child{};
+    if(!ymcc::processEfficiency::createProcess(executable_.c_str(),line.data(),nullptr,nullptr,TRUE,
+        CREATE_NO_WINDOW|CREATE_SUSPENDED|IDLE_PRIORITY_CLASS|EXTENDED_STARTUPINFO_PRESENT,
+        nullptr,executable_.parent_path().c_str(),inherited.startup(),&child))return {24,"create-process",GetLastError()};
+    if(!job.assign(child))return {24,"assign-job",GetLastError()};
+    sleeppower::remote::Key128 request;sleeppower::remote::RemoteOfferV1 offer;
+    if(!sleeppower::task::requestKey(token,request)||!transport->captureOwnedTask(job.power(),child.hProcess,job.get(),request,
+        [state=playbackPolicy_,permit,policy](auto purpose){return purpose==sleeppower::remote::Purpose::Observation&&
+            state->load(std::memory_order_acquire)==policy&&permit->current();},offer)||
+       !job.transfer().seal(offer))return {17,"grant-withdrawn",0,"worker-grant-unavailable"};
+    if(!permit->current())return {17,"grant-withdrawn",0,"shared-power-permit-revoked"};
+    if(const auto* veto=playbackResourceVeto(GetTickCount64(),policy))return {17,"grant-withdrawn",0,veto};
+    if(ResumeThread(child.hThread)==DWORD(-1))return {24,"resume-process",GetLastError()};
+    const auto started=GetTickCount64();
+    playback30::Deadline budget;
+    for(;;){
+      const auto elapsed=GetTickCount64()-started;
+      if(elapsed>=budget.expires())return {24,"process-deadline"};
+      if(budget.shouldObserve(elapsed)){
+        std::error_code error;const auto bytes=fs::file_size(stage,error);
+        budget.observeFileSize(elapsed,bytes,error);
+        if(elapsed>=budget.expires())return {24,"process-deadline"};
+      }
+      HANDLE events[]={stop_,child.hProcess,job.power().cancellationEvent(),wake_};
+      const auto until=static_cast<DWORD>((std::min)(uint64_t{1000},budget.expires()-elapsed));
+      const auto result=waitOwner(static_cast<DWORD>(std::size(events)),events,FALSE,until);
+      if(result==WAIT_OBJECT_0+1){DWORD code=0;if(!GetExitCodeProcess(child.hProcess,&code))return {24,"exit-status",GetLastError()};return {static_cast<int>(code),"child-exit"};}
+      if(result==WAIT_OBJECT_0)return {17,"cancelled",0,"owner-shutdown"};
+      if(result==WAIT_OBJECT_0+2)return {17,"cancelled",0,"shared-power-cancel"};
+      if(result==WAIT_FAILED)return {24,"wait-process",GetLastError()};
+      if(!permit->current())return {17,"admission-withdrawn",0,"shared-power-permit-revoked"};
+      if(!job.power().current(child.hProcess))return {17,"admission-withdrawn",0,"worker-grant-not-current"};
+      if(const auto* veto=playbackResourceVeto(GetTickCount64(),policy))return {17,"admission-withdrawn",0,veto,permit->capturedPower()};
+    }
+  }
+  int64_t servicePlayback30() {
+    const auto tick=GetTickCount64();PlaybackTask task;
+    const auto policy=playbackPolicy_->load(std::memory_order_acquire);
+    {
+      std::lock_guard lock(playbackMutex_);
+      if(playbackPending_.empty())return -1;
+      std::erase_if(playbackPending_,[&](const auto& pending){return tick>=pending.expires;});
+      if(playbackPending_.empty())return -1;
+      if(!(policy&0xff)){
+        // A missing idle grant can only change on a policy wake. Keep the
+        // expiry, but don't periodically probe power/CPU until granted.
+        const auto expires=std::min_element(playbackPending_.begin(),playbackPending_.end(),[](const auto& a,const auto& b){return a.expires<b.expires;})->expires;
+        return static_cast<int64_t>(expires-tick);
+      }
+      const auto due=std::min_element(playbackPending_.begin(),playbackPending_.end(),[](const auto& a,const auto& b){return a.due<b.due;})->due;
+      if(tick<due)return static_cast<int64_t>(due-tick);
+    }
+    int64_t retry=0;
+    if(playbackResourceVeto(tick,policy,&retry))return retry;
+    {
+      std::lock_guard lock(playbackMutex_);
+      const auto next=std::find_if(playbackPending_.rbegin(),playbackPending_.rend(),[&](const auto& pending){return tick>=pending.due;});
+      if(next==playbackPending_.rend())return 20000;
+      task=std::move(*next);playbackPending_.erase(std::next(next).base());playbackActive_=task.source;
+    }
+    PlaybackAttempt attempt;
+    try{attempt=runPlayback30(task.claim,policy);}catch(...){ }
+    const auto completed=GetTickCount64();
+    const auto code=attempt.code;
+    std::string observedId;
+    if(resources_.playbackAttempt)observedId=stringField(task.claim,"id");
+    bool requeued=false,hasPending=false,repeatLog=false;
+    unsigned retryStreak=0;
+    {
+      std::lock_guard lock(playbackMutex_);
+      playbackActive_={};
+      // Policy revocation retains its normal slow retry. A generic transient
+      // failure gets one retry, without repeatedly generating a bad asset.
+      // Do not requeue an old worker after a newer source has taken its place.
+      const bool retryable=(code==17&&completed<task.expires)||(code==24&&!task.failureRetried&&completed+retryMs<task.expires);
+      if(retryable&&playbackPending_.size()<8&&std::none_of(playbackPending_.begin(),playbackPending_.end(),
+          [&](const auto& pending){return task.source.olderThan(pending.source);})){
+        if(code==24)task.failureRetried=true;
+        if(resources_.playbackAttempt){
+          repeatLog=task.retryLog.observe(attempt,true,policy,task.source.bindingRevision);
+          retryStreak=task.retryLog.streak;
+        }
+        task.due=completed+retryMs;playbackPending_.push_front(std::move(task));requeued=true;
+      }else{
+        if(playbackDone_.size()>=64){const auto earliest=std::min_element(playbackDone_.begin(),playbackDone_.end(),[](const auto& a,const auto& b){return a.second<b.second;});playbackDone_.erase(earliest);}
+        playbackDone_[task.source.identity]=completed+((code>=20&&code<=22)?60000:3600000);
+      }
+      hasPending=!playbackPending_.empty();
+    }
+    if(resources_.playbackAttempt)try{resources_.playbackAttempt(observedId,code,attempt.stage,attempt.error,completed-tick,requeued,attempt.veto,retryStreak,repeatLog);}catch(...){ }
+    return hasPending?1000:-1;
   }
   std::string resourceReason(const std::string &token = {}) {
     const auto state = queue_.snapshot();
@@ -173,9 +354,13 @@ class Supervisor {
     bool terminalAccepted = false;
     const auto childExit = [&] {
       DWORD code = 0;
-      if (!GetExitCodeProcess(child.hProcess, &code))
+      const bool read = GetExitCodeProcess(child.hProcess, &code) != FALSE;
+      // Process exit can win the wait even when the same permit was revoked.
+      if (!sharedPower->current())
+        failure = sleeppower::task::paused;
+      else if (!read)
         failure = "download-worker-exit-unavailable";
-      else if(code==17)failure=sharedPower->current()?"media-shared-power-unavailable":sleeppower::task::paused;
+      else if(code==17)failure="media-shared-power-unavailable";
       else if (code)
         failure = "download-worker-exited-" + std::to_string(code);
     };
@@ -274,7 +459,9 @@ class Supervisor {
         break;
     }
     if (!failure.empty()) {
-      if(failure==sleeppower::task::paused)try{queue_.markSharedSleep(token);}catch(...){/* Original terminal write still owns the same queue;always stop exact Job. */}
+      if(failure==sleeppower::task::paused&&!terminalAccepted)try{
+        if(!Queue::terminalReceipt(queue_.snapshot(),token))queue_.markSharedSleep(token);
+      }catch(...){/* Original terminal write still owns the same queue;always stop exact Job. */}
       TerminateJobObject(job, 16);
       WaitForSingleObject(child.hProcess, 2000);
       if (WaitForSingleObject(child.hProcess, 0) == WAIT_OBJECT_0&&!powerPolicy::blocked()&&failure!=sleeppower::task::paused)
@@ -312,13 +499,34 @@ class Supervisor {
       });
     }
   }
+  static bool hasRetainedQueueWork(const Json& state) {
+    return downloadsEnabled(state)&&!policyBlocked(state)&&
+        (state.value("remaining",size_t{0})>0||state.value("catalogPending",false));
+  }
+  bool hasRetainedPlaybackWork() {
+    if(!(playbackPolicy_->load(std::memory_order_acquire)&0xff))return false;
+    std::lock_guard lock(playbackMutex_);
+    const auto tick=GetTickCount64();
+    return std::any_of(playbackPending_.begin(),playbackPending_.end(),
+        [tick](const auto& task){return tick<task.expires;});
+  }
   void loop() {
     for (;;) {
       if (WaitForSingleObject(stop_, 0) == WAIT_OBJECT_0)
         return;
       int64_t delay = -1;
       try {
-        if(armed_.load()&&!sleeppower::task::allowed()){queue_.resource("system-sleep");const auto debt=SourceJob::reap();HANDLE events[]={stop_,wake_};if(waitOwner(2,events,FALSE,debt?limits_.recheck:INFINITE)==WAIT_OBJECT_0)return;continue;}
+        if(armed_.load()&&!sleeppower::task::allowed()){
+          const auto state=queue_.snapshot();
+          if(state.value("resourcePauseReason",std::string{})!="system-sleep")queue_.resource("system-sleep");
+          const auto debt=SourceJob::reap();
+          // A missed owner wake must not strand retained work. The next pass
+          // reads the public permit before it can touch any worker.
+          const bool recheck=debt||hasRetainedQueueWork(state)||hasRetainedPlaybackWork();
+          HANDLE events[]={stop_,wake_};
+          if(waitOwner(2,events,FALSE,recheck?(std::max)(limits_.recheck,DWORD{250}):INFINITE)==WAIT_OBJECT_0)return;
+          continue;
+        }
         if(armed_.load()&&queue_.snapshot().value("resourcePauseReason",std::string{})=="system-sleep")queue_.resource("");
         if (armed_.load()) {
           const auto elapsed = GetTickCount64() - processStartedTick;
@@ -339,8 +547,9 @@ class Supervisor {
         if(armed_.load()&&identityRecheckPending_){
           identityRecheckPending_=false;
           const auto source=ymcc::steaminfo::acquireSourceV2();
-          queue_.recoverIdentityPrerequisites(executable_.parent_path()/L"SteamArtworkLab.exe",[&](const Json& target){return readShortcutCurrentSource(target,source);},true);
+          queue_.recoverIdentityPrerequisites(executable_.parent_path()/L"SteamArtworkLab.exe",[&](const Json& target){return readShortcutCurrentSource(target,source,nullptr,queue_.root());},true);
         }
+        const auto playback=servicePlayback30();
         delay = armed_.load() ? queue_.delay() : -1;
         if (delay == 0 && GetTickCount64() < nextLaunchAt_)
           delay = static_cast<int64_t>(nextLaunchAt_ - GetTickCount64());
@@ -352,7 +561,7 @@ class Supervisor {
             const auto interval =
                 (blocked == "cpu-unknown" || blocked == "cpu-recovering" ||
                  (blocked == "cpu-busy"&&sampledBefore==sampledAt_)) ? limits_.monitor : limits_.recheck;
-            if (waitOwner(2, events, FALSE, interval) ==
+            if (waitOwner(2, events, FALSE, playback<0?interval:(std::min)(interval,static_cast<DWORD>(playback))) ==
                 WAIT_OBJECT_0)
               return;
             continue;
@@ -376,6 +585,7 @@ class Supervisor {
           if (delay == 0)
             delay = 3000;
         }
+        if(playback>=0)delay=delay<0?playback:(std::min)(delay,playback);
       } catch (...) {
         delay = retryMs;
       }
@@ -386,8 +596,7 @@ class Supervisor {
       try{const auto retained=armed_.load()?queue_.snapshot():Json::object();
         // Queue repair cannot lift an explicit policy pause. The policy owner
         // publishes a wake when it changes; only eligible stranded work polls.
-        slowRecovery=armed_.load()&&downloadsEnabled(retained)&&!policyBlocked(retained)&&
-            (retained.value("remaining",size_t{0})>0||retained.value("catalogPending",false))&&delay<0;
+        slowRecovery=armed_.load()&&hasRetainedQueueWork(retained)&&delay<0;
         if(slowRecovery)delay=limits_.recheck;
       }catch(...){delay=limits_.recheck;}
       HANDLE events[] = {stop_, wake_};
@@ -423,6 +632,7 @@ private:
     try{std::unique_lock lifecycle(lifecycleMutex_,std::defer_lock);
       if(waitForThread)lifecycle.lock();else if(!lifecycle.try_lock())return false;
       stopping_=true;
+      playbackPolicy_->store(0,std::memory_order_release);
       if(stop_&&!SetEvent(stop_))return false;
       if(thread_.joinable()){
         if(!waitForThread&&WaitForSingleObject(thread_.native_handle(),0)!=WAIT_OBJECT_0)return false;
@@ -437,6 +647,38 @@ public:
   bool finishForExit() noexcept {return finish(false);}
   ~Supervisor(){(void)finish(true);}
   Queue &queue() { return queue_; }
+  void configurePlayback30(bool idle,int threshold) {
+    const auto limit=idle?static_cast<uint64_t>((std::clamp)(threshold,5,90)):0;
+    auto policy=playbackPolicy_->load(std::memory_order_relaxed);
+    while((policy&0xff)!=limit){
+      if(playbackPolicy_->compare_exchange_weak(policy,((policy&~uint64_t{0xff})+0x100)|limit,std::memory_order_release,std::memory_order_relaxed)){wake();break;}
+    }
+  }
+  void requestPlayback30(Json claim) {
+    auto key=stringField(claim,"key");
+    const auto id=stringField(claim,"id"),revision=stringField(claim,"revision");
+    if(!safeKey(key)||!safeKey(id)||!safeKey(revision))return;
+    PlaybackSource source{std::move(key),id+":"+revision,claim.value("bindingRevision",uint64_t{0})};
+    const auto tick=GetTickCount64();
+    {
+      std::lock_guard lock(playbackMutex_);
+      const auto done=playbackDone_.find(source.identity);
+      if(playbackActive_.identity==source.identity||source.olderThan(playbackActive_)||
+         (done!=playbackDone_.end()&&tick<done->second))return;
+      for(auto& pending:playbackPending_){
+        if(source.olderThan(pending.source))return;
+        if(pending.source.identity==source.identity){
+          if(pending.source.key==source.key)
+            pending.source.bindingRevision=(std::max)(pending.source.bindingRevision,source.bindingRevision);
+          return;
+        }
+      }
+      std::erase_if(playbackPending_,[&](const auto& pending){return pending.source.olderThan(source);});
+      if(playbackPending_.size()>=8)playbackPending_.pop_front();
+      playbackPending_.push_back({std::move(claim),std::move(source),tick+3000,tick+20*60000});
+    }
+    wake();
+  }
   void wake(bool activate = false) {
     std::lock_guard lifecycle(lifecycleMutex_);if(stopping_)return;
     if (activate)
@@ -460,7 +702,8 @@ public:
       : owner_(root, std::move(executable), limits, std::move(resources)),
         watcher_(root, L"main",
                  [root, changed] { changed(Queue(root).snapshot()); }) {}
-  Json background(const Json &request) {
+  void requestPlayback30(Json claim) {if(!stopping_.load(std::memory_order_acquire))owner_.requestPlayback30(std::move(claim));}
+  Json background(const Json &request, const std::function<bool()> &policyCurrent = {}) {
     if (!request.is_object())
       throw std::runtime_error("media-download-command-invalid");
     if(stopping_.load(std::memory_order_acquire))throw std::runtime_error("media-download-owner-stopped");
@@ -468,20 +711,34 @@ public:
     std::lock_guard lock(commandMutex_);
     if(stopping_.load(std::memory_order_acquire))throw std::runtime_error("media-download-owner-stopped");
     if(!steamDemand::allowed(request))return steamDemand::inactive();
+    if(policyCurrent&&!policyCurrent())throw std::runtime_error("media-download-policy-superseded");
     if(request.value("recheck",false))owner_.queue().recheck();
+    const bool hasPlaybackPolicy=request.contains("playback30Idle");
+    const bool playbackIdle=hasPlaybackPolicy&&request.value("playback30Idle",false)&&request.contains("pauseReason")&&stringField(request,"pauseReason").empty();
+    if(hasPlaybackPolicy&&!playbackIdle)owner_.configurePlayback30(false,0);
     if (request.contains("enabled"))
       owner_.queue().configure(request.value("enabled", true),
                                request.value("pauseReason", std::string{}),
                                request.value("cpuThreshold", 15));
+    if(playbackIdle)owner_.configurePlayback30(true,request.value("cpuThreshold",15));
     if(request.value("catalog",false)&&request.value("enabled",false)) owner_.queue().requestCatalog();
     if(request.value("manual",false))owner_.queue().requestSupplement(true);
     if(request.value("cancelManual",false))owner_.queue().cancelManual();
+    const bool wake=request.contains("enabled")||request.value("manual",false)||request.value("cancelManual",false)||request.value("recheck",false);
+    const auto status=request.find("replyStatus");
+    // A target submission may also confirm inventory without consuming status.
+    const bool admissionOnly=request.contains("targets")&&!wake&&!hasPlaybackPolicy&&
+        !request.contains("catalog");
+    const bool needsStatus=!admissionOnly||status==request.end()||!status->is_boolean()||status->get<bool>();
+    Json unchangedSnapshot;
     if (request.contains("targets"))
-      owner_.queue().enqueue(request["targets"],{},request);
+      owner_.queue().enqueue(request["targets"],{},request,{},
+          needsStatus&&!wake&&!request.contains("inventoryRequestId")?&unchangedSnapshot:nullptr);
     if(request.contains("inventoryRequestId"))owner_.queue().inventoryReady(request.value("inventoryRequestId",std::string{}));
-    if (request.contains("enabled")||request.value("manual",false)||request.value("cancelManual",false)||request.value("recheck",false))
-      owner_.wake(true);
+    if(wake)owner_.wake(true);
     if(!steamDemand::allowed(request))return steamDemand::inactive();
+    if(!needsStatus)return nullptr;
+    if(!unchangedSnapshot.is_null())return unchangedSnapshot;
     return owner_.queue().snapshot();
   }
   bool finishForExit() noexcept {

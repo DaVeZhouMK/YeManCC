@@ -44,6 +44,7 @@ if(process.argv.includes('--exact-path-contention-native-only')||process.argv.in
   process.exit(process.exitCode??0);
 }
 const options=parseOptions(process.argv.slice(2));
+const defaultLinkedLaunch=!options.processStatusOnly&&!options.rtssProcessIoOnly;
 const rawSha256=bytes=>createHash('sha256').update(bytes).digest('hex');
 const repoRoot=fs.realpathSync(process.cwd());
 const repoBridgeFile=path.resolve(repoRoot,'src/bridge/yeman.ts');
@@ -101,8 +102,36 @@ function evaluate(file,imports={},rtssIoState=null) {
   const globals={console,setTimeout:options.rtssProcessIoOnly&&rtssIoState?((fn,ms)=>{(rtssIoState.waits??=[]).push(ms);fn();return 0;}):setTimeout,clearTimeout,performance:{now:()=>Date.now()},window:windowPort,document:documentPort,CustomEvent:customEvent};
   Object.assign(windowPort,{setTimeout:globals.setTimeout,clearTimeout:globals.clearTimeout});
   const actualModules=new Map(),actualPaths={'./uiLifecycle':'src/bridge/uiLifecycle.ts','./bridge/uiLifecycle':'src/bridge/uiLifecycle.ts','../scheduler':'src/scheduler.ts','../robust/repairModel':'src/robust/repairModel.ts','@/robust/repairModel':'src/robust/repairModel.ts','./tdpCircuitBreaker':'src/bridge/tdpCircuitBreaker.ts','./powerSource':'src/bridge/powerSource.ts'};
-  const loadActual=relative=>{if(actualModules.has(relative))return actualModules.get(relative);const input=selectedInput(path.join(repoRoot,relative)),key=input.file+'#production-pure-dependency';if(!selectedCode.has(key))selectedCode.set(key,transformSync(input.text,{loader:'ts',format:'cjs'}).code);const loaded={exports:{}};actualModules.set(relative,loaded.exports);vm.runInNewContext(selectedCode.get(key),{...globals,module:loaded,exports:loaded.exports,require:requireActual});actualModules.set(relative,loaded.exports);if(relative==='src/scheduler.ts')fixtureCleanups.add(()=>{for(const name of loaded.exports.getScheduledTaskNames())loaded.exports.unregisterScheduledTask(name);});return loaded.exports;};
-  function requireActual(name){if(Object.hasOwn(actualPaths,name))return loadActual(actualPaths[name]);if(Object.hasOwn(imports,name))return imports[name];if(name==='vue')return vue;throw Error('Unexpected import '+name);}
+  if(options.rtssProcessIoOnly||defaultLinkedLaunch)Object.assign(actualPaths,{
+    './steamInstallationFacts':'src/bridge/steamInstallationFacts.ts','./bootModeGlobalPreferences':'src/bridge/bootModeGlobalPreferences.ts',
+    './inputConfigHash':'src/bridge/inputConfigHash.ts','./settingsBaseline':'src/bridge/settingsBaseline.ts',
+  });
+  if(defaultLinkedLaunch){
+    Object.assign(globals,{queueMicrotask,AbortController});
+    actualPaths['./powerLifecycleState']=actualPaths['./bridge/powerLifecycleState']='src/bridge/powerLifecycleState.ts';
+  }
+  const loadActual=relative=>{
+    if(actualModules.has(relative))return actualModules.get(relative);
+    const input=selectedInput(path.join(repoRoot,relative)),key=input.file+'#production-pure-dependency';
+    if(!selectedCode.has(key))selectedCode.set(key,transformSync(input.text,{loader:'ts',format:'cjs'}).code);
+    const loaded={exports:{}};actualModules.set(relative,loaded.exports);
+    vm.runInNewContext(selectedCode.get(key),{...globals,module:loaded,exports:loaded.exports,require:requireActual});
+    if(defaultLinkedLaunch&&relative==='src/bridge/powerLifecycleState.ts'){
+      const subscribe=loaded.exports.onSharedPowerLifecycle;
+      loaded.exports={...loaded.exports,onSharedPowerLifecycle(...args){const release=subscribe(...args);fixtureCleanups.add(release);return release;}};
+    }
+    actualModules.set(relative,loaded.exports);
+    if(relative==='src/scheduler.ts')fixtureCleanups.add(()=>{for(const name of loaded.exports.getScheduledTaskNames())loaded.exports.unregisterScheduledTask(name);});
+    return loaded.exports;
+  };
+  function requireActual(name){
+    // This launch fixture has no telemetry transport. Fail if the disabled port is used.
+    if(name==='../bug-report/availability')return {BUG_REPORTING_AVAILABLE:false};
+    if(name==='../bug-report/client')return {captureBug(){throw Error('Unexpected bug capture in launch fixture');},observeTdpCapability(){throw Error('Unexpected TDP diagnostic in launch fixture');}};
+    if((options.rtssProcessIoOnly||defaultLinkedLaunch)&&name==='../../PowerControl/settings-baseline.json')return JSON.parse(selectedInput(path.join(repoRoot,'PowerControl/settings-baseline.json')).text);
+    if(options.rtssProcessIoOnly && (name==='./powerLifecycleState'||name==='./bridge/powerLifecycleState'))return {onSharedPowerLifecycle:()=>()=>{}};
+    if(Object.hasOwn(actualPaths,name))return loadActual(actualPaths[name]);if(Object.hasOwn(imports,name))return imports[name];if(name==='vue')return vue;throw Error('Unexpected import '+name);
+  }
   vm.runInNewContext(code,{...globals,module,exports:module.exports,require:requireActual});
   return module.exports;
 }
@@ -118,23 +147,62 @@ function rtssProcessIoPort(state,cmd,args) {
     if(reply instanceof Error)throw reply;return reply;
   }
   if(cmd==='fs.exists')return take(state.existsReplies,false);
+  if(cmd==='fs.stat')return {...(state.fileFacts?.[args.path]??{isFile:false})};
+  if(cmd==='env.get')return state.envRoots?.[args.name]??null;
+  if(cmd==='fs.readTextFile')return 'Limit=60';
   if(cmd==='proc.running') {
     const family=args.names.includes('RTSSHooksLoader*');
     return take(family?state.familyReplies:state.runningReplies,Object.fromEntries(args.names.map(name=>[name,!family])));
   }
   if(cmd==='shell.hidden')return {ok:true,pid:701};
-  if(cmd==='shell.run') {
-    if(args.program==='cmd')return {exitCode:0,stdout:'',stderr:''};
-    const script=args.args?.at(-1);
-    if(/^powershell(?:\.exe)?$/i.test(args.program)&&typeof script==='string'&&script.includes('$c=@(')) {
-      (state.directoryScripts??=[]).push(script);
-      const reply=take(state.directoryReplies,'');if(reply instanceof Error)throw reply;
-      return {exitCode:0,stdout:reply,stderr:''};
-    }
+  if(cmd==='shell.run'&&args.program==='cmd')return {exitCode:0,stdout:'',stderr:''};
+  if(cmd==='rtss.findRegisteredInstall') {
+    state.onDirectory?.();
+    const reply=take(state.directoryReplies,'');if(reply instanceof Error)throw reply;
+    const receipt=directory=>typeof directory==='string'?{known:true,directory}:directory;
+    return reply instanceof Promise ? reply.then(receipt) : receipt(reply);
   }
   throw Error('Unexpected RTSS process I/O IPC '+cmd);
 }
-function fixture(){const state={subscriptions:new Map(),calls:[],running:false,result:{ok:true},startup:{known:true,enabled:false,conflict:false},service:{ok:true,known:true,installed:true,automatic:true,running:true},error:null};const invoke=async(cmd,args)=>{state.calls.push({cmd,args:JSON.parse(JSON.stringify(args))});if(options.rtssProcessIoOnly)return rtssProcessIoPort(state,cmd,args);if(cmd==='power.lifecycle')return {generation:1,phase:'ready',hardwareWritesAllowed:true};if(cmd==='proc.running'){if(options.processStatusOnly){if(Object.hasOwn(state,'processError'))throw state.processError;if(Object.hasOwn(state,'processReply'))return state.processReply;}return{steam:state.running};}if(cmd==='fs.readDir')return [];if(cmd==='steam.ui.launch'){if(state.error)throw Error(state.error);return state.running?{...state.result,alreadyRunning:true,dispatched:false}:state.result;}if(cmd==='steam.startup.get')return state.startup;if(cmd==='steam.startup.set'){state.startup.enabled=args.enabled;return{ok:true,enabled:args.enabled,...(state.service?{service:state.service}:{})}}throw Error('Unexpected IPC '+cmd)};const on=(event,listener)=>{assert.equal(typeof listener,'function');let set=state.subscriptions.get(event);if(!set)state.subscriptions.set(event,set=new Set());set.add(listener);return()=>{set.delete(listener);if(!set.size)state.subscriptions.delete(event);};};const api=evaluate('src/bridge/api.ts',{'./ipc':{invoke,on}});const bridge=evaluate('src/bridge/yeman.ts',{'./api':api,'./ipc':{invoke,on},'./frameRateModel':evaluate('src/bridge/frameRateModel.ts'),'./tdpRuntimeState':evaluate('src/bridge/tdpRuntimeState.ts'),'./gamingHomePolicy':evaluate('src/bridge/gamingHomePolicy.ts'),'./tdpStaticDiagnostics':{},'./rtssOverlay':{},'./settingsRepository':{setSettingsDirectory(){}},'./tdpCircuitBreaker':{},'./controllerShortcutRules':{OEM_EMPTY_SNAPSHOT:{}}},options.rtssProcessIoOnly?state:null);return {state,bridge};}
+function fixture(){
+  const state={subscriptions:new Map(),calls:[],powerReads:[],running:false,result:{ok:true},startup:{known:true,enabled:false,conflict:false},service:{ok:true,known:true,installed:true,automatic:true,running:true},error:null};
+  const invoke=async(cmd,args,ipcOptions)=>{
+    if(defaultLinkedLaunch&&cmd==='power.lifecycle'){
+      assert.deepEqual(Object.keys(args),[]);
+      assert.equal(ipcOptions.timeoutMs,3000);
+      assert(ipcOptions.signal instanceof AbortSignal);
+      state.powerReads.push(cmd);
+      // This hidden fixture exercises Steam routing, not TDP hardware admission.
+      return {generation:1,phase:'suspended',known:true,hardwareWritesAllowed:false,inputReady:false};
+    }
+    state.calls.push({cmd,args:JSON.parse(JSON.stringify(args))});
+    if(options.rtssProcessIoOnly)return rtssProcessIoPort(state,cmd,args);
+    if(cmd==='power.lifecycle')return {generation:1,phase:'ready',hardwareWritesAllowed:true};
+    if(cmd==='proc.running'){
+      if(options.processStatusOnly){if(Object.hasOwn(state,'processError'))throw state.processError;if(Object.hasOwn(state,'processReply'))return state.processReply;}
+      return {steam:state.running};
+    }
+    if(cmd==='fs.readDir')return [];
+    if(cmd==='steam.ui.launch'){if(state.error)throw Error(state.error);return state.running?{...state.result,alreadyRunning:true,dispatched:false}:state.result;}
+    if(cmd==='steam.startup.get')return state.startup;
+    if(cmd==='steam.startup.set'){state.startup.enabled=args.enabled;return {ok:true,enabled:args.enabled,...(state.service?{service:state.service}:{})};}
+    throw Error('Unexpected IPC '+cmd);
+  };
+  const on=(event,listener)=>{
+    assert.equal(typeof listener,'function');let set=state.subscriptions.get(event);
+    if(!set)state.subscriptions.set(event,set=new Set());set.add(listener);
+    const release=()=>{set.delete(listener);if(!set.size&&state.subscriptions.get(event)===set)state.subscriptions.delete(event);};
+    if(defaultLinkedLaunch)fixtureCleanups.add(release);
+    return release;
+  };
+  const api=evaluate('src/bridge/api.ts',{'./ipc':{invoke,on}});
+  const bridge=evaluate('src/bridge/yeman.ts',{'./api':api,'./ipc':{invoke,on},'./frameRateModel':evaluate('src/bridge/frameRateModel.ts'),
+    './tdpRuntimeState':evaluate('src/bridge/tdpRuntimeState.ts'),'./gamingHomePolicy':evaluate('src/bridge/gamingHomePolicy.ts'),
+    './tdpStaticDiagnostics':{},'./rtssOverlay':{},'./settingsRepository':{setSettingsDirectory(){}},'./tdpCircuitBreaker':{},
+    './controllerShortcutRules':{OEM_EMPTY_SNAPSHOT:{}}},options.rtssProcessIoOnly?state:null);
+  if(defaultLinkedLaunch)fixtureCleanups.add(()=>assert.equal(state.subscriptions.size,0,'owned IPC listeners must be released'));
+  return {state,bridge};
+}
 async function runProcessStatusCases() {
   // This is the real full bridge; only its IPC ports are deterministic fakes.
   const source=selectedInput(processBridgeFile);
@@ -234,32 +302,46 @@ async function runRtssProcessIoCases() {
     const row={name,status:'FAIL',failures:[]};let state;
     try {const f=fixture();state=f.state;await run(f.bridge,state);}
     catch(error){row.failures.push({assertion:'actual private consumer',error:errorText(error)});}
-    row.calls=state?.calls??[];row.directoryScripts=state?.directoryScripts??[];
+    row.calls=state?.calls??[];
     row.affinityResults=state?.affinityResults??[];row.waits=state?.waits??[];
     try {
       assert(calls({calls:row.calls},'proc.identities').length>0,'consumer must request native identities');
       for(const call of row.calls) {
-        assert(['proc.identities','rtss.setAffinityExact','fs.exists','proc.running','shell.run','shell.hidden'].includes(call.cmd),'unexpected IPC '+call.cmd);
-        if(call.cmd==='shell.run')for(const arg of call.args.args??[])assert(!/Get-Process|ProcessorAffinity/i.test(String(arg)),'no PowerShell process discovery or affinity fallback');
+        assert(['proc.identities','rtss.setAffinityExact','rtss.findRegisteredInstall','fs.exists','fs.stat','env.get','fs.readTextFile','proc.running','shell.run','shell.hidden'].includes(call.cmd),'unexpected IPC '+call.cmd);
+        if(call.cmd==='shell.run')assert.equal(call.args.program,'cmd','no PowerShell discovery or affinity fallback');
       }
     } catch(error){row.failures.push({assertion:'native identities and no process scripts',error:errorText(error)});}
     row.status=row.failures.length?'FAIL':'PASS';rows.push(row);
   }
   const seed=(state,affinity=known([]))=>{state.identityReplies=[known([identity()]),affinity];state.directoryReplies=[firstDir];};
+  await checkIo('verified running installation skips PowerShell and environment reads',async(bridge,state)=>{
+    seed(state);
+    state.fileFacts={[firstDir+'\\RTSS.exe']:{isFile:true},[firstDir+'\\RTSSHooks64.dll']:{isFile:true}};
+    assert.equal(await resolve(bridge),firstDir);
+    assert.equal(calls(state,'shell.run').length,0);assert.equal(calls(state,'env.get').length,0);noWrites(state);
+  });
+  await checkIo('a directory at the running hook path does not mask the standard installation',async(bridge,state)=>{
+    seed(state);
+    const standard='C:\\Program Files (x86)\\RivaTuner Statistics Server';
+    state.envRoots={'ProgramFiles(x86)':'C:\\Program Files (x86)'};
+    state.fileFacts={[firstDir+'\\RTSS.exe']:{isFile:true},[firstDir+'\\RTSSHooks64.dll']:{isDir:true,isFile:false},
+      [standard+'\\RTSS.exe']:{isFile:true},[standard+'\\RTSSHooks64.dll']:{isFile:true}};
+    assert.equal(await resolve(bridge),standard);
+    assert.equal(calls(state,'shell.run').length,0);noWrites(state);
+  });
   await checkIo('native running path precedes environment and registry candidates',async(bridge,state)=>{
-    seed(state);state.directoryReplies=['noise\n\\\\server\\share\n'+firstDir+'\n'];
+    seed(state);state.directoryReplies=[secondDir];
+    state.fileFacts={[firstDir+'\\RTSS.exe']:{isFile:true},[firstDir+'\\RTSSHooks64.dll']:{isFile:true}};
     assert.equal(await resolve(bridge),firstDir);
     assert.deepEqual(calls(state,'proc.identities').map(call=>call.args),[{names:['RTSS']}]);
-    const script=state.directoryScripts[0];
-    assert(script.startsWith("$c=@('D:\\Running RTSS\\RTSS.exe')"));
-    assert(script.indexOf("'D:\\Running RTSS\\RTSS.exe'")<script.indexOf('$env:ProgramFiles'));
-    assert(script.includes('RTSSHooks64.dll')&&script.includes('Test-Path -LiteralPath'));noWrites(state);
+    assert.equal(calls(state,'rtss.findRegisteredInstall').length,0);noWrites(state);
   });
-  await checkIo('apostrophe dollar and backtick paths remain single-quoted PS literals',async(bridge,state)=>{
+  await checkIo('apostrophe dollar and backtick paths remain literal file paths',async(bridge,state)=>{
     const hostile="D:\\O'Brien\\$cache\\\u0060tick\\RTSS.exe",directory="D:\\O'Brien\\$cache\\\u0060tick";
-    state.identityReplies=[known([identity('RTSS',701,birth,hostile)])];state.directoryReplies=[directory];
+    state.identityReplies=[known([identity('RTSS',701,birth,hostile)])];
+    state.fileFacts={[hostile]:{isFile:true},[directory+'\\RTSSHooks64.dll']:{isFile:true}};
     assert.equal(await resolve(bridge),directory);
-    assert(state.directoryScripts[0].startsWith("$c=@('D:\\O''Brien\\$cache\\\u0060tick\\RTSS.exe')"));noWrites(state);
+    assert.equal(calls(state,'rtss.findRegisteredInstall').length,0);noWrites(state);
   });
   await checkIo('live cache hit avoids second identity and directory queries',async(bridge,state)=>{
     seed(state);state.existsReplies=[true];assert.equal(await resolve(bridge),firstDir);
@@ -270,7 +352,24 @@ async function runRtssProcessIoCases() {
     state.identityReplies=[known([identity()]),known([identity('RTSS',702,birth,secondDir+'\\RTSS.exe')])];
     state.directoryReplies=[firstDir,secondDir];state.existsReplies=[false];
     assert.equal(await resolve(bridge),firstDir);assert.equal(await resolve(bridge),secondDir);
-    assert.equal(calls(state,'proc.identities').length,2);assert.equal(state.directoryScripts.length,2);
+    assert.equal(calls(state,'proc.identities').length,2);assert.equal(calls(state,'rtss.findRegisteredInstall').length,2);
+  });
+  await checkIo('retired RTSS discovery cannot replace the later current directory',async(bridge,state)=>{
+    let release,enter,current=true;
+    const entered=new Promise(resolve=>enter=resolve),held=new Promise(resolve=>release=resolve);
+    state.onDirectory=enter;
+    state.directoryReplies=[held,secondDir];state.existsReplies=[true,true,true];
+    const old=capture(()=>bridge.readRtssLimit(()=>current));
+    try{
+      let timer;
+      try{await Promise.race([entered,new Promise((_,reject)=>timer=setTimeout(()=>reject(Error('Old read did not start directory discovery')),1200))]);}finally{clearTimeout(timer);}
+      current=false;
+      assert.equal(await bridge.readRtssLimit(()=>true),60);
+      release(firstDir);
+      assert.deepEqual(await old,{rejected:true,kind:'Error',message:'RTSS_LIMIT_READ_RETIRED'});
+      assert.equal(await resolve(bridge),secondDir);
+      assert.deepEqual(calls(state,'fs.readTextFile').map(call=>call.args.path),[path.win32.join(secondDir,'Profiles','Global')]);noWrites(state);
+    }finally{release(firstDir);await old;}
   });
   await checkIo('known empty with no file candidates preserves NotInstalled',async(bridge,state)=>{
     state.identityReplies=[known([])];const result=await capture(()=>resolve(bridge));
@@ -278,7 +377,11 @@ async function runRtssProcessIoCases() {
   });
   await checkIo('native unknown can still use a valid environment or registry file',async(bridge,state)=>{
     state.identityReplies=[{known:false,processes:[],reason:'query-failed'}];state.directoryReplies=[secondDir];
-    assert.equal(await resolve(bridge),secondDir);assert(state.directoryScripts[0].startsWith('$c=@()'));noWrites(state);
+    assert.equal(await resolve(bridge),secondDir);assert.deepEqual(calls(state,'rtss.findRegisteredInstall').map(call=>call.args),[{}]);noWrites(state);
+  });
+  await checkIo('incomplete registry read is distinct from a confirmed absent install',async(bridge,state)=>{
+    state.directoryReplies=[{known:false,directory:''}];const result=await capture(()=>resolve(bridge));
+    assert(result.rejected);assert.equal(result.kind,'Error');assert.match(result.message,/待确认/);noWrites(state);
   });
   const unknownReplies=[
     ['native-reject',new Error('identity query failed')],['unknown',{known:false,processes:[]}],
@@ -289,14 +392,14 @@ async function runRtssProcessIoCases() {
   for(const [label,reply] of unknownReplies)await checkIo('unknown directory is not NotInstalled / '+label,async(bridge,state)=>{
     state.identityReplies=[reply];const result=await capture(()=>resolve(bridge));
     assert(result.rejected);assert.equal(result.kind,'Error');assert.match(result.message,/待确认/);
-    assert.equal(state.directoryScripts.length,1);assert(state.directoryScripts[0].startsWith('$c=@()'));noWrites(state);
+    assert.equal(calls(state,'rtss.findRegisteredInstall').length,1);noWrites(state);
   });
   await checkIo('restart forwards exact native PID birth string and path only',async(bridge,state)=>{
     const identities=[identity(),identity('EncoderServer64',702,'133413576000000003'),identity('RTSSHooksLoader64',703,'000133413576000000005')];
     seed(state,known(identities));await restart(bridge);
     assert.deepEqual(calls(state,'proc.identities').map(call=>call.args),[{names:['RTSS']},{names:['RTSS','EncoderServer64','RTSSHooksLoader64']}]);
     assert.deepEqual(calls(state,'rtss.setAffinityExact').map(call=>call.args),identities.map(row=>({pid:row.pid,processCreated:row.processCreated,path:row.path})));
-    assert.equal(calls(state,'shell.hidden').length,1);assert.equal(state.directoryScripts.length,1);
+    assert.equal(calls(state,'shell.hidden').length,1);assert.equal(calls(state,'rtss.findRegisteredInstall').length,1);
   });
   const malformedRows=[
     ['pid-zero',identity('RTSS',0)],['pid-negative',identity('RTSS',-1)],['pid-fraction',identity('RTSS',1.5)],
@@ -310,7 +413,7 @@ async function runRtssProcessIoCases() {
   ];
   for(const [label,bad] of malformedRows)await checkIo('malformed identity rejects whole affinity receipt without writes / '+label,async(bridge,state)=>{
     seed(state,known([identity('EncoderServer64',702),bad]));await restart(bridge);
-    noWrites(state);assert.equal(calls(state,'shell.hidden').length,1);assert.equal(state.directoryScripts.length,1);
+    noWrites(state);assert.equal(calls(state,'shell.hidden').length,1);assert.equal(calls(state,'rtss.findRegisteredInstall').length,1);
   });
   const affinityUnknown=[['known-empty',known([])],['native-reject',new Error('inventory unavailable')],['unknown',{known:false,processes:[]}],['null',null],['empty-object',{}],['array',[]],['known-error',{known:true,processes:[identity()],error:5}]];
   for(const [label,reply] of affinityUnknown)await checkIo('optional affinity unknown never retries launch / '+label,async(bridge,state)=>{
@@ -351,8 +454,22 @@ if(options.rtssProcessIoOnly) {
 } else if(options.processStatusOnly) {
   await runProcessStatusCases();
 } else {
-await check('actual bridge initialization is observation-free',()=>assert.equal(fixture().state.calls.length,0));
-await check('actual power lifecycle subscriptions do not launch or observe Steam',async()=>{const {state}=fixture();assert.deepEqual([...state.subscriptions.keys()],['window.focus','power.suspending','power.resuming','power.resumed']);for(const [event,set]of state.subscriptions)if(event.startsWith('power.'))for(const listener of set)listener({generation:1});await Promise.resolve();assert.deepEqual(state.calls.map(call=>call.cmd),['power.lifecycle']);});
+await check('actual bridge initialization is observation-free',()=>{
+  const {state}=fixture();assert.deepEqual(state.calls,[]);assert.deepEqual(state.powerReads,[]);
+});
+await check('actual power lifecycle subscriptions do not launch or observe Steam',async()=>{
+  const {state}=fixture();
+  assert.deepEqual([...state.subscriptions.keys()],['window.focus','power.lifecycleChanged','power.suspending','power.resuming','power.resumed',
+    'power.pending','power.ready','power.resume-ready','fan.resume-ready','fan.suspending',
+    'window.shown','window.restored','window.maximized','window.summoned','webview.recovering','gameMedia.resume-ready']);
+  for(const [event,set]of state.subscriptions)if(event.startsWith('power.')||event.startsWith('fan.')){
+    assert.equal(set.size,1,'one native listener for '+event);
+    for(const listener of set)listener({generation:1});
+  }
+  await Promise.resolve();
+  assert.deepEqual(state.powerReads,['power.lifecycle']);
+  assert.deepEqual(state.calls,[]);
+});
 await check('actual bridge rejects implicit startup',async()=>{const {state,bridge}=fixture();await assert.rejects(bridge.launchSteam(),/手动启动/);assert.equal(state.calls.length,0)});
 await check('actual bridge uses native launch exclusively without VBS dependency',async()=>{const {state,bridge}=fixture();await bridge.launchSteam({userInitiated:true});assert.deepEqual(state.calls.map(x=>x.cmd),['steam.ui.launch']);assert.deepEqual(state.calls[0].args,{userInitiated:true});});
 await check('existing Steam cannot get startup flags or mode switch',async()=>{const {state,bridge}=fixture();state.running=true;await bridge.launchSteam({userInitiated:true});assert.deepEqual(state.calls,[{cmd:'steam.ui.launch',args:{userInitiated:true}}])});
@@ -362,7 +479,29 @@ await check('startup enable and disable never start Steam',async()=>{const {stat
 await check('startup enable requires current native EarlyStart confirmation and never falls back to launch',async()=>{for(const service of [null,{ok:false,known:false,installed:false,automatic:false,running:false,reason:'service-missing'}]){const {state,bridge}=fixture();state.service=service;await assert.rejects(bridge.steamMasterSet(true),/EarlyStart Service/);assert.deepEqual(state.calls,[{cmd:'steam.startup.set',args:{enabled:true}}])}});
 await check('unknown startup cannot be displayed as confirmed off',async()=>{const {state,bridge}=fixture();state.startup.known=false;await assert.rejects(bridge.steamMasterOn(),/读取失败/)});
 await check('unrelated earlystart entry produces conflict without overwrite',async()=>{const {state,bridge}=fixture();state.startup.conflict=true;await assert.rejects(bridge.steamMasterOn(),/其他自定义命令/);assert.equal(state.calls.length,1)});
-await check('standalone VBS and BAT remain available but outside product calls',()=>{const bridge=fs.readFileSync('src/bridge/yeman.ts','utf8'),view=fs.readFileSync('src/views/SteamView.vue','utf8');assert(!bridge.includes('YeManSteam.vbs'));assert(!bridge.includes('YeManSteam.bat'));assert(!view.includes('shell.hidden'));for(const file of ['PowerControl/YeManSteam.vbs','PowerControl/YeManSteam.bat','PowerControl/YeManSteam2.bat'])assert(fs.existsSync(file));const native=fs.readFileSync('native/steam_native_launch_windows.h','utf8');assert(!/wscript|cscript|powershell|cmd.exe|CreateJobObject|AssignProcessToJobObject|Sleep\(|SetTimer/.test(native));const core=fs.readFileSync('native/steam_native_launch.h','utf8');assert(core.includes('origin==Origin::Manual\n        ? io.spawnManualSteam(executable,startupArguments)'));assert(core.indexOf('io.spawnManualSteam(executable,startupArguments)')<core.indexOf('const auto addons=io.addons()'));assert.equal((native.match(/ShellExecuteExW\(&request\)/g)||[]).length,1);const manualShell=native.slice(native.indexOf('bool spawnSteamShell('),native.indexOf('bool spawnManualSteam('));assert(manualShell.includes('!manualSteamFallbackAllowed(executable)'));assert(manualShell.includes('request.lpVerb=L"open"'));assert(manualShell.includes('request.lpFile=executable.c_str();request.lpParameters=arguments.c_str()'));assert(native.includes('CloseHandle(child.hThread);CloseHandle(child.hProcess)'));assert(native.includes('absentExcept(child.dwProcessId)'));});
+await check('standalone VBS and BAT remain available but outside product calls',()=>{
+  const bridge=fs.readFileSync('src/bridge/yeman.ts','utf8'),view=fs.readFileSync('src/views/SteamView.vue','utf8');
+  assert(!bridge.includes('YeManSteam.vbs'));assert(!bridge.includes('YeManSteam.bat'));assert(!view.includes('shell.hidden'));
+  for(const file of ['PowerControl/YeManSteam.vbs','PowerControl/YeManSteam.bat','PowerControl/YeManSteam2.bat'])assert(fs.existsSync(file));
+  const native=fs.readFileSync('native/steam_native_launch_windows.h','utf8');
+  assert(!/wscript|cscript|powershell|cmd.exe|CreateJobObject|AssignProcessToJobObject|Sleep\(|SetTimer/.test(native));
+  const core=fs.readFileSync('native/steam_native_launch.h','utf8');
+  const begin=core.indexOf('Result runWithReceipt('),end=core.indexOf('} // namespace detail',begin);
+  assert(begin>=0&&end>begin);
+  const receiptBody=core.slice(begin,end);
+  const manual=/origin\s*==\s*Origin::Manual\s*\?\s*io\.spawnManualSteam\(executable,\s*selectedExecutable\.empty\(\)\s*\?\s*startupArguments\s*:\s*L""\)/.exec(receiptBody);
+  assert(manual,'manual launch keeps defaults only when no executable was explicitly selected');
+  const skipLinks=receiptBody.indexOf('if(advanced||origin==Origin::BootSelected||!selectedExecutable.empty())return result;');
+  const addons=receiptBody.indexOf('const auto addons=io.addons()');
+  assert(manual.index<skipLinks&&skipLinks<addons,'launch and explicit-selection early return precede addon discovery');
+  assert.equal((native.match(/ShellExecuteExW\(&request\)/g)||[]).length,1);
+  const shellStart=native.indexOf('bool spawnSteamShell('),shellEnd=native.indexOf('bool spawnManualSteam(',shellStart);
+  assert(shellStart>=0&&shellEnd>shellStart);
+  const manualShell=native.slice(shellStart,shellEnd);
+  assert(manualShell.includes('!manualSteamFallbackAllowed(executable)'));assert(manualShell.includes('request.lpVerb=L"open"'));
+  assert(manualShell.includes('request.lpFile=executable.c_str();request.lpParameters=arguments.c_str()'));
+  assert(native.includes('CloseHandle(child.hThread);CloseHandle(child.hProcess)'));assert(native.includes('absentExcept(child.dwProcessId)'));
+});
 await check('portable linked configuration follows the same PowerControl root as native',async()=>{const {state,bridge}=fixture();bridge.setPowerControlDir('D:\\Portable YMCC\\PowerControl');await bridge.steamCustomAddons();assert.deepEqual(state.calls,[{cmd:'fs.readDir',args:{path:'D:\\Portable YMCC\\PowerControl\\YeManSteam'}}])});
 const result={ok:true,passed:cases.length,cases,realSteamOperations:0,realInstallationWrites:0};if(options.out)fs.writeFileSync(options.out,JSON.stringify(result,null,2));console.log(JSON.stringify(result,null,2));
 }

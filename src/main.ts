@@ -7,10 +7,14 @@
 import { createApp, nextTick } from 'vue';
 import { createPinia } from 'pinia';
 import App from './App.vue';
-import { router, preloadStartupRoutes } from './router';
+import { router } from './router';
 import { initialPageWork, settleStartup } from './robust/startupReadiness';
 import { useDebugStore } from './stores/debug';
-import { invoke, isNativeRuntime } from './bridge/ipc';
+import { bindGyroTelemetryDocument, invoke, isNativeRuntime, on } from './bridge/ipc';
+import { getSettingsRecoveryState, readSettingsSection, saveSettingsSection } from './bridge/settingsRepository';
+import { captureBug, startBugReports } from './bug-report/client';
+import { BUG_REPORTING_AVAILABLE } from './bug-report/availability';
+import { fields, runtimeRule, virtualRule, webViewRecoveryRule } from './bug-report/classify';
 import { reportFrontendError } from './robust/frontendDiagnostics';
 import { clearRouteFallback, showRouteFallback } from './robust/routeFallback';
 import { APP_VERSION } from './version';
@@ -22,6 +26,19 @@ import './styles/integratedConsole.css';
 const app = createApp(App);
 app.use(createPinia());
 app.use(router);
+
+// Standalone editors share the profile but are not the scheduled upload owner.
+if (BUG_REPORTING_AVAILABLE && isNativeRuntime && !/^#\/(?:button-mapping\/shortcuts|monitor\/hud-preview)(?:[?#/]|$)/.test(window.location.hash)) {
+  startBugReports(() => router.currentRoute.value.name, {
+    async read() {
+      const ui = await readSettingsSection('ui');
+      if (getSettingsRecoveryState().status !== 'ready') throw new Error('bug-report-settings-unconfirmed');
+      return ui.bugReports;
+    },
+    write: bugReports => saveSettingsSection('ui', { bugReports }),
+  });
+  on<unknown>('gamepad.state', data => captureBug(virtualRule(fields(data).virtualOutput)));
+}
 
 let routeEpoch = 0;
 let initialRouteSettled = false;
@@ -44,6 +61,7 @@ useDebugStore().installLogSink();
 // （WebView2 DevTools 可见）并写入调试总线，便于将来定位"静默坏状态"。
 let lastSettingsStartupError = '';
 function reportError(where: string, err: unknown) {
+  if (BUG_REPORTING_AVAILABLE) captureBug(runtimeRule(where), { runtimeRoute: true });
   const msg = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
   if (/配置|settings|schema|JSON|目录/i.test(msg)) lastSettingsStartupError = msg;
   // eslint-disable-next-line no-console
@@ -128,6 +146,7 @@ router.afterEach((to, _from, failure) => {
   });
 });
 window.addEventListener('error', (e) => {
+  if (BUG_REPORTING_AVAILABLE && e instanceof ErrorEvent) captureBug('runtime.window-error', { runtimeRoute: true });
   reportError('window.error', e.error ?? e.message);
 });
 window.addEventListener('unhandledrejection', (e) => {
@@ -146,9 +165,6 @@ async function signalInitialRenderReady(): Promise<void> {
       const [routeReady, appReady] = await Promise.all([
         initialRouteReady,
         appStartupReady,
-        // Editor popups are not a second main application.
-        router.isReady().then(() => ['button-mapping-shortcuts', 'monitor-hud-preview'].includes(String(router.currentRoute.value.name))
-          ? undefined : preloadStartupRoutes()),
       ]);
       await nextTick();
       const pageReady = await initialPageWork.settle();
@@ -170,13 +186,15 @@ async function signalInitialRenderReady(): Promise<void> {
       await nextTick();
       await waitForRenderFrame();
     }
-    const context = await invoke<{ generation?: string; navigationId?: string }>(
+    const context = await invoke<{ generation?: string; navigationId?: string; gyroTelemetryDocument?: string; documentNavigationId?: string; bugReportWebViewFailure?: boolean }>(
       'window.renderContext', {}, { timeoutMs: 1500 },
     );
+    if (BUG_REPORTING_AVAILABLE) captureBug(webViewRecoveryRule(context));
     if (!context?.generation || !context?.navigationId || context.navigationId === '0') return;
     const receipt = {
       generation: context.generation,
       navigationId: context.navigationId,
+      documentNavigationId: context.documentNavigationId,
       routeReady: contentReady,
       routeStatus: contentReady ? 'route-ready' : 'route-degraded',
       fallbackVisible: !!document.getElementById('yemancc-route-fallback'),
@@ -184,6 +202,7 @@ async function signalInitialRenderReady(): Promise<void> {
     };
     (window as Window & { __YMCC_STARTUP_READY__?: typeof receipt }).__YMCC_STARTUP_READY__ = receipt;
     await invoke('window.renderReady', receipt, { timeoutMs: 1500 });
+    bindGyroTelemetryDocument(context.generation, context.gyroTelemetryDocument);
   } catch (error) {
     console.warn('[YeManCC] initial render-ready handshake failed', error);
     reportError('startup.handshake', error);

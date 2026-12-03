@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {run,sha,unique,LIMIT,REAL_MONITOR_RUNTIME_LIMIT} from '../../../fixtures/radial_private/scope.mjs';
+import {run,sha,unique,LIMIT,REAL_MONITOR_RUNTIME_LIMIT,freshReviewedOutput} from '../../../fixtures/radial_private/scope.mjs';
 import {MODULE,REAL_WEBVIEW_ID,ORIGINAL_ENTRIES,FIXED_NODE,WEBVIEW_INPUTS,WEBVIEW_COMPONENT} from './real-webview-adapter.mjs';
 import {validateBrowserOwnership} from './real-browser-ownership.mjs';
 
@@ -18,7 +19,13 @@ function absolute(value,message){need(typeof value==='string'&&path.isAbsolute(v
 function noReparse(file){need(key(fs.realpathSync(file))===key(file),'FORWARDED_OR_REPARSE_PATH:'+file);}
 function freshRoot(value){const root=absolute(value,'EXPLICIT_EVIDENCE_ROOT_REQUIRED');need(!inside(REPO,root)&&!inside(root,REPO),'EVIDENCE_OUTSIDE_PRODUCT_ROOT_REQUIRED');need(!fs.existsSync(root),'FRESH_COMPONENT_EVIDENCE_REQUIRED');fs.mkdirSync(root,{recursive:true});noReparse(root);return root;}
 function repoPins(){return Object.fromEntries(WEBVIEW_INPUTS.map(rel=>[rel,sha(path.join(REPO,rel))]));}
-function verifyRepo(pins){for(const [rel,digest]of Object.entries(pins))need(sha(path.join(REPO,rel))===digest,'COMPONENT_SOURCE_CHANGED:'+rel);}
+export function verifyWebViewSourcePins(pins,{readHash=rel=>sha(path.join(REPO,rel))}={}){
+ need(pins&&typeof pins==='object'&&!Array.isArray(pins)&&Object.keys(pins).length===WEBVIEW_INPUTS.length&&
+  WEBVIEW_INPUTS.every(rel=>Object.hasOwn(pins,rel)&&typeof pins[rel]==='string'&&/^[a-f0-9]{64}$/.test(pins[rel])),
+  'EXACT_WEBVIEW_COMPONENT_SOURCE_PINS_REQUIRED');
+ for(const rel of WEBVIEW_INPUTS)need(readHash(rel)===pins[rel],'COMPONENT_SOURCE_CHANGED:'+rel);
+}
+const verifyRepo=verifyWebViewSourcePins;
 function verifyRuntime(manifest){
  const root=absolute(manifest.runtimeRoot,'EXPLICIT_RUNTIME_ROOT_REQUIRED');noReparse(root);
  need(/^\d+\.\d+\.\d+\.\d+$/.test(manifest.runtimeVersion),'EXPLICIT_RUNTIME_VERSION_REQUIRED');
@@ -44,13 +51,22 @@ function verifyOriginalPrepared(state,dir){
  need(unique([...state.scopeReceipt.toolArtifacts,...state.scopeReceipt.compiledArtifacts]).length<=REAL_MONITOR_RUNTIME_LIMIT,'ORIGINAL_COMBINED_LIMIT');
  const graph=read(path.join(dir,'native-build-graph.json'));need(graph.pass===true&&key(graph.executable)===key(state.exe.path)&&graph.executableSha256===state.exe.sha256,'ORIGINAL_BUILD_GRAPH_MISMATCH');
 }
+export async function runOriginalCommand(executable,args,options){
+ try{
+  const {stdout,stderr}=await run(executable,args,options);
+  return {stdout,stderr,exitCode:0,signal:null,killed:false,processErrorCode:null,completed:true};
+ }catch(error){
+  return {stdout:error.stdout??'',stderr:error.stderr??'',exitCode:Number.isInteger(error.code)?error.code:null,
+   signal:error.signal??null,killed:error.killed===true,processErrorCode:typeof error.code==='string'?error.code:null,completed:false};
+ }
+}
 async function original(root,label,entry,args){
  const command={executable:FIXED_NODE,args:[path.join(REPO,entry),...args],cwd:REPO,wrapperTimeoutMs:180000,originalCompileTimeoutMs:120000,originalReviewedLaunchTimeoutMs:150000,originalWorkerTimeoutMs:120000,startedAt:new Date().toISOString()};
- save(path.join(root,label+'.command.json'),command);let job;
- try{job=await run(FIXED_NODE,command.args,{cwd:REPO,env:{...process.env},windowsHide:true,timeout:180000,maxBuffer:4e6});}catch(error){job=error;}
- fs.writeFileSync(path.join(root,label+'.stdout.log'),job.stdout??'');fs.writeFileSync(path.join(root,label+'.stderr.log'),job.stderr??'');
- const outcome={...command,finishedAt:new Date().toISOString(),exitCode:Number.isInteger(job.code)?job.code:0,signal:job.signal??null,killed:job.killed??false};save(path.join(root,label+'.command-result.json'),outcome);
- need(outcome.exitCode===0&&!outcome.signal&&!outcome.killed,'ORIGINAL_SELFTEST_FAILED:'+label);return outcome;
+ save(path.join(root,label+'.command.json'),command);
+ const {stdout,stderr,...processResult}=await runOriginalCommand(FIXED_NODE,command.args,{cwd:REPO,env:{...process.env},windowsHide:true,timeout:180000,maxBuffer:4e6});
+ fs.writeFileSync(path.join(root,label+'.stdout.log'),stdout);fs.writeFileSync(path.join(root,label+'.stderr.log'),stderr);
+ const outcome={...command,finishedAt:new Date().toISOString(),...processResult};save(path.join(root,label+'.command-result.json'),outcome);
+ need(outcome.completed,'ORIGINAL_SELFTEST_FAILED:'+label);return outcome;
 }
 
 export const ORIGINAL_CHECK_NAMES=Object.freeze([
@@ -72,6 +88,44 @@ export const ORIGINAL_CHECK_NAMES=Object.freeze([
  'all production native event hooks and owners released',
  'own explicit browser exits naturally before owned Job cleanup',
 ]);
+export function describeFailedBrowserExit(raw){
+ const last=ORIGINAL_CHECK_NAMES.at(-1);
+ if(raw?.status!=='FAIL'||raw.error!==last||raw.checks!==19||!Array.isArray(raw.cases)||raw.cases.length!==19||
+  !raw.cases.every((row,i)=>row?.name===ORIGINAL_CHECK_NAMES[i]&&row.passed===(i<18)))return null;
+ const o=raw.browserExitObservation;
+ if(!o||['afterFailedWait','beforeComUninitialize','afterComUninitialize'].every(phase=>!Object.hasOwn(o,phase)))return {status:'SAMPLES_NOT_RECORDED'};
+ const phases=['afterFailedWait','beforeComUninitialize','afterComUninitialize'];
+ const ids=Array.isArray(raw.browserOwnership)?raw.browserOwnership.map(row=>row?.pid):[];
+ const validInt=value=>Number.isSafeInteger(value)&&value>=0;
+ const ticks=[o.releaseBeginTickMs,o.waitBeginTickMs,o.waitEndTickMs,...phases.map(phase=>o[phase]?.tickMs)];
+ const invalid={status:'SAMPLES_INCOMPLETE_OR_INVALID'};
+ if(!ticks.every((value,i)=>validInt(value)&&(!i||value>=ticks[i-1]))||!Array.isArray(ids)||!ids.length||ids.length!==o.boundBrowserCount||
+  new Set(ids).size!==ids.length||!ids.every(pid=>validInt(pid)&&pid>0))return invalid;
+ const snapshots=[];
+ for(const phase of phases){
+  const {tickMs,handles}=o[phase];
+  if(!Array.isArray(handles)||handles.length!==ids.length||new Set(handles.map(row=>row?.pid)).size!==ids.length||
+    !handles.every(row=>ids.includes(row?.pid)&&([0,258].includes(row.waitResult)?row.waitError===0:
+      row.waitResult===4294967295&&validInt(row.waitError)&&row.waitError>0)))return invalid;
+  snapshots.push({phase,elapsedSinceFailedWaitMs:tickMs-o.waitEndTickMs,handles});
+ }
+ return {status:'FAILED_WAIT_SAMPLES_RECORDED',waitElapsedMs:o.waitEndTickMs-o.waitBeginTickMs,snapshots};
+}
+export function readFailedBrowserExit(root){
+ const file=path.join(root,'p','real-webview-result.json');
+ try{
+  noReparse(file);const stat=fs.lstatSync(file);
+  if(!stat.isFile()||stat.size<=0||stat.size>1024*1024)return null;
+  const fd=fs.openSync(file,'r');let bytes;
+  try{
+   const b=Buffer.allocUnsafe(stat.size+1),read=fs.readSync(fd,b,0,b.length,0);
+   if(read!==stat.size)return null;
+   bytes=b.subarray(0,read);
+  }finally{fs.closeSync(fd);}
+  const diagnostic=describeFailedBrowserExit(JSON.parse(bytes.toString('utf8')));
+  return diagnostic&&{...diagnostic,originalReceipt:{path:file,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')}};
+ }catch{return null;}
+}
 /** Complete original sequence/failure mask, never a target-error substring test. */
 export function validateRealWebViewResult(raw,launcher,{negative=false,runtimeVersion,runtimeRoot}={}){
  const count=negative?8:19,expected=ORIGINAL_CHECK_NAMES.slice(0,count);
@@ -136,20 +190,21 @@ function reviewedPrepared(options){
  return {root,file,prepared,runtime,reviewFile,reviewPin};
 }
 export async function runRealWebViewComponent(options){
- need(key(process.execPath)===key(FIXED_NODE),'PINNED_NODE_REQUIRED');const root=freshRoot(options.evidenceDir),sources=repoPins();let attempted=false;
+ need(key(process.execPath)===key(FIXED_NODE),'PINNED_NODE_REQUIRED');const root=freshReviewedOutput(options.evidenceDir,[REPO,options.preparedRoot??process.env.YMCC_MONITOR_WEBVIEW_PREPARED_ROOT,process.env.YMCC_RADIAL_EXECUTION_REVIEW]),sources=repoPins();let attempted=false;
  const base={schemaVersion:1,id:REAL_WEBVIEW_ID,lifecycleComponent:WEBVIEW_COMPONENT,sourceHashes:sources,fullPersistentAcceptance:false,fullPersistentRecoveryAcceptance:false,fullProductAcceptance:false,normalYmccStarted:false,operatingSystemSleep:false};
  try{
-  const input=reviewedPrepared(options),{prepared,runtime}=input,p=prepared.builds[0].preparedOut,r=prepared.builds[1].preparedOut;
-  attempted=true;await original(root,'p-execute',ORIGINAL_ENTRIES[0],['--out',p,'--runtime',runtime.runtimeRoot,'--runtime-version',runtime.runtimeVersion]);
+  const input=reviewedPrepared(options),{prepared,runtime}=input;
+  const [preparedP,preparedR]=prepared.builds.map(build=>build.preparedOut),p=path.join(root,'p'),r=path.join(root,'r');
+  attempted=true;await original(root,'p-execute',ORIGINAL_ENTRIES[0],['--out',preparedP,'--execution-out',p,'--runtime',runtime.runtimeRoot,'--runtime-version',runtime.runtimeVersion]);
   const positiveState=read(path.join(p,'REAL-WEBVIEW-EXECUTE-PROCESS.json'));need(positiveState.status==='ACTUAL_REAL_WEBVIEW_NINE_CONTROLLERS_RETIRED_LATE_CALLBACKS_AND_NATURAL_BROWSER_EXIT_VERIFIED','ORIGINAL_POSITIVE_EXECUTION_NOT_ACCEPTED');
   const positive=validateRealWebViewResult(read(path.join(p,'real-webview-result.json')),read(path.join(p,'real-webview-private-launch.json')),{runtimeVersion:runtime.runtimeVersion,runtimeRoot:runtime.runtimeRoot});
-  await original(root,'r-execute',ORIGINAL_ENTRIES[1],['--out',r,'--positive-root',p]);
+  await original(root,'r-execute',ORIGINAL_ENTRIES[1],['--out',preparedR,'--execution-out',r,'--positive-root',preparedP]);
   const negativeState=read(path.join(r,'REAL-WEBVIEW-NEGATIVE-EXECUTE.json'));need(negativeState.status==='EXACT_STRONG_STATE_CAPTURE_NEGATIVE_FAILS_AT_REAL_LATE_COMPLETION_OWNER_RELEASE','ORIGINAL_NEGATIVE_EXECUTION_NOT_ACCEPTED');assert.equal(negativeState.execution.code,2);assert.equal(negativeState.execution.signal,null);assert.equal(negativeState.execution.killed,false);
   const negative=validateRealWebViewResult(read(path.join(r,'real-webview-result.json')),read(path.join(r,'real-webview-private-launch.json')),{negative:true,runtimeVersion:runtime.runtimeVersion,runtimeRoot:runtime.runtimeRoot});
-  verifyRepo(prepared.sourceHashes);verifyRuntime(runtime);need(sha(input.reviewFile)===input.reviewPin,'PARENT_REVIEW_CHANGED_DURING_EXECUTION');for(const build of prepared.builds)verifyOriginalPrepared(read(build.prepareRecord),build.preparedOut);
+  verifyRepo(prepared.sourceHashes);verifyRuntime(runtime);need(sha(input.reviewFile)===input.reviewPin,'PARENT_REVIEW_CHANGED_DURING_EXECUTION');for(const build of prepared.builds){need(sha(build.prepareRecord)===build.prepareRecordSha256,'PREPARED_RECORD_CHANGED_DURING_EXECUTION');verifyOriginalPrepared(read(build.prepareRecord),build.preparedOut);}
   const evidence=[];for(const [label,dir,processFile]of [['p',p,'REAL-WEBVIEW-EXECUTE-PROCESS.json'],['r',r,'REAL-WEBVIEW-NEGATIVE-EXECUTE.json']])for(const name of ['real-webview-result.json','real-webview-private-launch.json','run.log',processFile]){const target=path.join(root,label+'-'+name);fs.copyFileSync(path.join(dir,name),target,fs.constants.COPYFILE_EXCL);need(sha(target)===sha(path.join(dir,name)),'RAW_RECEIPT_COPY_CHANGED');evidence.push(pin(target));}
   const result={...base,status:'PASS',positive,negative,originalNegativeRawStatusPreserved:'FAIL',nativeLaunchAttempted:attempted,preparedManifest:pin(input.file),parentReview:{path:input.reviewFile,sha256:input.reviewPin},originalEvidence:evidence,runtimeIdentity:{root:runtime.runtimeRoot,version:runtime.runtimeVersion,fileCount:runtime.runtimeFiles.length},parentFeatureAcceptance:'INCOMPLETE_REQUIRES_SEPARATE_FULL_EXIT_AND_RECOVERY_EVIDENCE'};save(path.join(root,'result.json'),result);return result;
- }catch(error){const result={...base,status:error.blocked?'BLOCKED':'FAIL',error:String(error.stack??error),nativeLaunchAttempted:attempted,independentParentReviewRequired:true};save(path.join(root,'result.json'),result);error.componentResult=result;throw error;}
+ }catch(error){const browserExitFailure=attempted?readFailedBrowserExit(root):null;const result={...base,status:error.blocked?'BLOCKED':'FAIL',error:String(error.stack??error),nativeLaunchAttempted:attempted,independentParentReviewRequired:true,...(browserExitFailure?{browserExitFailure}:{})};save(path.join(root,'result.json'),result);error.componentResult=result;throw error;}
 }
 function parse(args){const options={mode:'run'},allowed=new Set(['mode','evidence-dir','runtime','runtime-version','prepared-root']);for(let i=0;i<args.length;i+=2){const name=args[i]?.slice(2);need(args[i]?.startsWith('--')&&allowed.has(name)&&args[i+1]&&!args[i+1].startsWith('--'),'INVALID_COMPONENT_ARGUMENT');const field=name.replace(/-([a-z])/g,(_,c)=>c.toUpperCase());need(!Object.hasOwn(options,field)||field==='mode'&&i===0,'DUPLICATE_COMPONENT_ARGUMENT');options[field]=args[i+1];}need(['prepare','run'].includes(options.mode),'INVALID_COMPONENT_MODE');return options;}
 if(process.argv[1]&&key(process.argv[1])===key(fileURLToPath(import.meta.url))){try{const options=parse(process.argv.slice(2));const result=await(options.mode==='prepare'?prepareRealWebViewComponent(options):runRealWebViewComponent(options));console.log(JSON.stringify({id:REAL_WEBVIEW_ID,status:result.status,evidenceDir:options.evidenceDir,nativeLaunchAttempted:result.nativeLaunchAttempted}));}catch(error){console.error(error.stack);process.exitCode=error.blocked?10:2;}}

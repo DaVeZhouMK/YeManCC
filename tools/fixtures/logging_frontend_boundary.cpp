@@ -12,6 +12,7 @@
 #include <vector>
 #include "json.hpp"
 #include "log_frequency_policy.h"
+#include "log_snapshot_state.h"
 #include "log_jsonl_boundary.h"
 #include "monitor_notice_log.h"
 #include "tdp_static_observation.h"
@@ -47,12 +48,16 @@ static ULONGLONG fixtureTick=1000;
 namespace ymcc::logging {
 static unsigned frontendBoundaryOpens=0;
 [[maybe_unused]] static bool countedFrontendBoundaryOpen(std::ofstream& out,const fspath::path& path){++frontendBoundaryOpens;return openJsonLineAppend(out,path);}
+[[maybe_unused]] static bool countedFrontendBoundaryAppend(const fspath::path& path,std::string_view line){++frontendBoundaryOpens;return appendJsonLine(path,line);}
 }
 // ACTUAL_ROTATE
 // ACTUAL_BOUNDED
 #define GetTickCount64() fixtureTick
 #define openJsonLineAppend countedFrontendBoundaryOpen
+#define appendJsonLine countedFrontendBoundaryAppend
+// ACTUAL_TRACE_HELPERS
 // ACTUAL_TRACE
+#undef appendJsonLine
 // ACTUAL_ERROR
 // ACTUAL_WEBVIEW
 #undef openJsonLineAppend
@@ -64,8 +69,11 @@ static void seed(const wchar_t* name,const std::string& data){
     out.write(data.data(),data.size());out.close();if(!out)throw std::runtime_error("private seed failed");
 }
 static std::string bytes(const wchar_t* name){std::ifstream in(fspath::path(fixtureRoot)/name,std::ios::binary);return {std::istreambuf_iterator<char>(in),{}};}
-static std::vector<json> rows(const wchar_t* name){std::vector<json> result;std::ifstream in(fspath::path(fixtureRoot)/name,std::ios::binary);
-    for(std::string line;std::getline(in,line);){auto value=json::parse(line,nullptr,false);if(value.is_object())result.push_back(value);}return result;}
+static std::vector<json> rows(const wchar_t* name,bool restore=true){std::vector<json> result;std::ifstream in(fspath::path(fixtureRoot)/name,std::ios::binary);
+    for(std::string line;std::getline(in,line);){auto value=json::parse(line,nullptr,false);if(!value.is_object())continue;
+        if(restore&&value.value("frontendTraceFromMessageV1",false)&&!value.contains("trace"))
+            value["trace"]=json::parse(value.at("message").get_ref<const std::string&>());
+        result.push_back(std::move(value));}return result;}
 static HANDLE denyTail(const wchar_t* name){const auto path=fspath::path(fixtureRoot)/name;HANDLE h=CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(h==INVALID_HANDLE_VALUE)throw std::runtime_error("private write-only handle failed");return h;}
 static bool giveBack(HANDLE h){return CloseHandle(h)!=FALSE;}
@@ -78,12 +86,15 @@ static void traceCases(bool control){
     check("frontend-state-fragment-is-preserved-before-parseable-current-row",first&&current.size()==1&&bytes(L"frontend-trace.log").rfind(std::string(fragment)+"\n",0)==0&&current[0]["trace"]["epoch"]==1);
     if(control)return;
     check("frontend-state-original-message-route-and-input-preserved",input==original&&current[0]["trace"]["qSeq"]==1&&current[0]["route"]=="#/fixture"&&current[0]["lane"]=="event");
+    check("frontend-first-fingerprint-carries-event-decision",current[0].at("fingerprintLaneV2")==1&&!current[0].contains("fingerprintLaneV1"));
     const auto base=bytes(L"frontend-trace.log");const auto opens=ymcc::logging::frontendBoundaryOpens;
     check("frontend-repeated-state-detail-off-does-not-open-or-append",appendFrontendTrace(trace(1,2))&&g_frontendTraceDetailSuppressed==1&&bytes(L"frontend-trace.log")==base&&ymcc::logging::frontendBoundaryOpens==opens);
     seed(L"frontend-trace-detail.log",fragment);g_domainLogEnabled[1]=true;
     check("frontend-repeat-detail-on-repairs-only-detail-stream",appendFrontendTrace(trace(1,2))&&rows(L"frontend-trace-detail.log").size()==1&&rows(L"frontend-trace-detail.log")[0]["trace"]["qSeq"]==2&&bytes(L"frontend-trace.log")==base);
+    check("frontend-unchanged-fingerprint-carries-detail-decision",rows(L"frontend-trace-detail.log")[0].at("fingerprintLaneV2")==4);
     g_domainLogEnabled[1]=false;
     check("frontend-new-owner-state-remains-resident",appendFrontendTrace(trace(2))&&rows(L"frontend-trace.log").size()==2);
+    check("frontend-same-generation-signature-change-recorded",rows(L"frontend-trace.log").back().at("fingerprintLaneV2")==3);
     auto h=denyTail(L"frontend-trace.log");const auto failures=g_frontendDiagnosticsFailures.load();const auto size=base.size();(void)size;
     const bool failed=!appendFrontendTrace(trace(3));const bool returned=giveBack(h);
     check("frontend-base-tail-denial-is-false-and-counted-once",failed&&returned&&g_frontendDiagnosticsFailures==failures+1&&rows(L"frontend-trace.log").size()==2);
@@ -204,6 +215,9 @@ static void ownerPhaseCases(bool control){
     check("owner-phase-failed-sink-does-not-consume-returned-state",refused&&returned&&g_frontendDiagnosticsFailures==failures+1&&appendFrontendTrace(denied)&&rows(L"frontend-trace.log").size()==afterDenied+1);
     const auto beforePower=rows(L"frontend-trace.log").size();++g_powerGeneration;
     check("owner-phase-original-power-generation-invalidates-both-fixed-slots",appendFrontendTrace(before)&&appendFrontendTrace(denied)&&rows(L"frontend-trace.log").size()==beforePower+2);
+    const auto powerRows=rows(L"frontend-trace.log");
+    check("owner-phase-both-slots-report-power-generation-change",powerRows.size()==beforePower+2&&
+        powerRows[beforePower].at("fingerprintLaneV2")==2&&powerRows[beforePower+1].at("fingerprintLaneV2")==2);
     auto unrecognized=before;auto raw=json::parse(before["message"].get<std::string>());raw["ownerTransitionSchema"]=true;unrecognized["message"]=raw.dump();const auto priorFailure=g_frontendDiagnosticsFailures.load();
     check("owner-phase-invalid-schema-keeps-original-generic-trace-path",appendFrontendTrace(unrecognized)&&g_frontendDiagnosticsFailures==priorFailure&&rows(L"frontend-trace.log").back()["trace"]["ownerTransitionSchema"]==true);
     check("owner-phase-real-error-stays-in-original-error-lane",appendFrontendDiagnostic(error("owner-phase-original-real-error"))&&rows(L"frontend-errors.log").size()==1&&rows(L"frontend-errors.log")[0]["severity"]=="error");
@@ -230,16 +244,93 @@ static void execGuardCases(const wchar_t* inputPath){
     check("actual compiled export guide explains original short-circuit versus later rereads",ymcc::logexport::aiReadingGuide().contains("frontendExecutionGuard"));
 }
 
+static void tracePayloadCases(){
+    const auto* low=L"frontend-trace.log";const auto* detail=L"frontend-trace-detail.log";
+    const auto submit=[](const std::string& msg){return appendFrontendTrace({{"where","gamepad-admission"},{"message",msg}});};
+    const std::string msg=R"json({"z":true, "stage":"owner-result","epoch":42,"note":"\u4e2d\n","powerReady":false,"a":null})json";
+    const bool first=submit(msg);const auto raw=rows(low,false);
+    check("low keeps exact message and omits only the duplicate trace",first&&raw.size()==1&&raw[0].at("message")==msg&&
+        raw[0].value("frontendTraceFromMessageV1",false)&&!raw[0].contains("trace")&&raw[0].at("lane")=="event");
+    const auto restored=rows(low);
+    check("restored trace equals the original Native parse",restored.size()==1&&restored[0].at("trace")==json::parse(msg));
+    g_domainLogEnabled[1]=true;const bool repeated=submit(msg);const auto detailed=rows(detail,false);
+    check("detail keeps both original fields",repeated&&detailed.size()==1&&detailed[0].at("message")==msg&&
+        detailed[0].at("trace")==json::parse(msg)&&!detailed[0].contains("frontendTraceFromMessageV1"));
+    auto nested=json::parse(msg);nested["note"]={{"id",1}};
+    auto fractional=json::parse(msg);fractional["epoch"]=42.0;
+    auto big=json::parse(msg);big["epoch"]=9007199254740992ULL;
+    const std::vector<std::string> fallbacks={msg.substr(0,msg.size()-1)+",\"note\":\"duplicate\"}",
+        nested.dump(),fractional.dump(),big.dump(),msg+std::string(8192,' '),std::string(" ")+msg};
+    bool writes=true;for(const auto& item:fallbacks){++g_powerGeneration;writes=submit(item)&&writes;}
+    const auto compatible=rows(low,false);bool fallbackHonest=writes&&compatible.size()==fallbacks.size()+1;
+    for(size_t i=1;i<compatible.size();++i)fallbackHonest=fallbackHonest&&compatible[i].contains("trace")&&
+        !compatible[i].contains("frontendTraceFromMessageV1");
+    check("duplicate keys, nested, fractional, unsafe, truncated and unrecognized lexical forms keep trace",fallbackHonest);
+    const auto nav=json{{"stage","nav-done"},{"action","page-next"},{"epoch",42},{"qSeq",3},{"t",4},
+        {"initialFocusApplied",false},{"uiActionLink",{{"schema",1},{"sequence",57},{"session","37:100"}}}};
+    const auto text=nav.dump();
+    const bool navWritten=submit(text);const auto navRow=rows(low,false).back();
+    check("linked navigation retains exact message only",navWritten&&navRow.at("message")==text&&
+        navRow.value("frontendLinkedNavigationFromMessageV1",false)&&!navRow.contains("trace"));
+    const auto duplicate=text.substr(0,text.size()-2)+",\"schema\":1}}";
+    const bool duplicateWritten=submit(duplicate);const auto duplicateRow=rows(low,false).back();
+    check("linked navigation with duplicate nested key stays inline",duplicateWritten&&duplicateRow.at("trace")==nav&&
+        !duplicateRow.contains("frontendLinkedNavigationFromMessageV1"));
+    auto sample=nav;sample["stage"]="exec-run";
+    const bool sampleWritten=submit(sample.dump());const auto sampleRow=rows(detail,false).back();
+    check("linked execution sample stays detailed and inline",sampleWritten&&sampleRow.at("trace")==sample&&
+        !sampleRow.contains("frontendLinkedNavigationFromMessageV1"));
+    check("linked navigation and samples do not claim a fingerprint decision",
+        !navRow.contains("fingerprintLaneV2")&&!sampleRow.contains("fingerprintLaneV2"));
+    const auto lowCount=rows(low).size(), detailCount=rows(detail).size();
+    const auto suppressed=g_frontendTraceDetailSuppressed.load();
+    auto unlinked=json{{"stage","entry-pass"},{"action","page-prev"},{"admissionEpoch",0}};
+    auto run=unlinked;run["stage"]="exec-run";
+    json preview={{"schemaVersion",1},{"stage","window"},{"policy","VC-PREVIEW-TRACE-20261024-R1"},
+        {"endedBy","window-budget"},{"partial",false},{"windowSequence",2},{"finalizationOverrunMs",0},
+        {"gamepadStateDeliveryCount",1},{"presentedCount",1},{"updateCount",1},
+        {"patchStartWithoutCompletionAtEnd",false},{"overwrittenPatchStartCount",0},{"updateWithoutPatchStartCount",0},
+        {"context",{{"changed",0},{"mixed",false}}},
+        {"raf",{{"pendingWhenEnding",false},{"missingCallbackCount",0},{"outsideWindowCallbackCount",0},{"cancelFailedCount",0},{"unavailableCount",0}}},
+        {"timeout",{{"cancelFailed",false}}}};
+    for(const char* metric:{"latestReceiptAgeAtPatch","patchSpan","patchToRafCallback"})
+        preview[metric]={{"count",1},{"saturated",false},{"maxMs",0}};
+    const auto submitPreview=[](const json& trace){return appendFrontendTrace({{"where","controller-preview"},{"message",trace.dump()}});};
+    g_domainLogEnabled[1]=false;
+    check("unlinked page samples and routine preview stay quiet with detail off",
+        submit(unlinked.dump())&&submit(run.dump())&&submitPreview(preview)&&rows(low).size()==lowCount&&
+        rows(detail).size()==detailCount&&g_frontendTraceDetailSuppressed==suppressed+3);
+    g_domainLogEnabled[1]=true;
+    const bool written=submit(unlinked.dump())&&submit(run.dump())&&submitPreview(preview);
+    const auto sampled=rows(detail);
+    check("unlinked page samples and routine preview only reach detail with detail on",
+        written&&rows(low).size()==lowCount&&sampled.size()==detailCount+3&&
+        sampled[detailCount].at("trace")==unlinked&&sampled[detailCount+1].at("trace")==run&&
+        sampled.back().at("trace")==preview);
+    g_domainLogEnabled[1]=false;
+    auto navDone=run;navDone["stage"]="nav-done";
+    auto anomalous=preview;anomalous["partial"]=true;
+    const bool resident=submit(navDone.dump())&&submitPreview(anomalous);
+    const auto retained=rows(low);
+    check("unlinked navigation terminal and partial preview stay resident",
+        resident&&retained.size()==lowCount+2&&retained[lowCount].at("trace")==navDone&&
+        retained.back().value("frontendPreviewTraceFromMessageV1",false)&&!retained.back().contains("trace")&&
+        json::parse(retained.back().at("message").get_ref<const std::string&>())==anomalous&&
+        rows(detail).size()==detailCount+3);
+    check("layout changes create no diagnostic fault",g_frontendDiagnosticsFailures==0);
+}
+
 int wmain(int argc,wchar_t** argv){
     if(argc!=3&&argc!=4)return 2;const std::wstring selection=argv[2];
     if((argc==4&&selection!=L"exec-guard")||(selection==L"exec-guard"&&argc!=4))return 2;
-    if(selection!=L"trace"&&selection!=L"error"&&selection!=L"webview"&&selection!=L"budgets"&&selection!=L"trace-control"&&selection!=L"error-control"&&selection!=L"webview-control"&&selection!=L"identity-known"&&selection!=L"identity-unknown"&&selection!=L"identity-control"&&selection!=L"owner-phase"&&selection!=L"owner-phase-control"&&selection!=L"exec-guard")return 2;
+    if(selection!=L"trace"&&selection!=L"error"&&selection!=L"webview"&&selection!=L"budgets"&&selection!=L"trace-control"&&selection!=L"error-control"&&selection!=L"webview-control"&&selection!=L"identity-known"&&selection!=L"identity-unknown"&&selection!=L"identity-control"&&selection!=L"owner-phase"&&selection!=L"owner-phase-control"&&selection!=L"exec-guard"&&selection!=L"trace-payload")return 2;
     fixtureRoot=argv[1];if(fspath::exists(fixtureRoot))return 2;fspath::create_directories(fixtureRoot);
     if(selection==L"trace"||selection==L"trace-control")traceCases(selection==L"trace-control");
     if(selection==L"error"||selection==L"error-control")errorCases(selection==L"error-control");
     if(selection==L"webview"||selection==L"webview-control")webviewCases(selection==L"webview-control");
     if(selection==L"budgets")budgetCases();
     if(selection==L"exec-guard")execGuardCases(argv[3]);
+    if(selection==L"trace-payload")tracePayloadCases();
     if(selection==L"owner-phase"||selection==L"owner-phase-control")ownerPhaseCases(selection==L"owner-phase-control");
     if(selection==L"identity-known"||selection==L"identity-unknown"||selection==L"identity-control")identityCases(selection);
     unsigned failures=0;for(const auto& value:checks)failures+=!value["pass"].get<bool>();

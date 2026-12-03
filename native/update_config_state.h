@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cctype>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -58,7 +59,7 @@ inline bool ordinaryParents(const std::filesystem::path& path){auto parent=path.
     while(!parent.empty()){if(++count>64)return false;const auto flags=GetFileAttributesW(parent.c_str());if(flags!=INVALID_FILE_ATTRIBUTES){if(!(flags&FILE_ATTRIBUTE_DIRECTORY)||(flags&FILE_ATTRIBUTE_REPARSE_POINT))return false;}
         else{const auto error=GetLastError();if(error!=ERROR_FILE_NOT_FOUND&&error!=ERROR_PATH_NOT_FOUND)return false;}const auto next=parent.parent_path();if(next==parent)break;parent=next;}return true;
 }
-inline Image read(const std::wstring& input,std::size_t maximum) noexcept {
+inline Image readWith(const std::wstring& input,std::size_t maximum,void (*classify)(Image&,bool)) noexcept {
     Image out;try{const std::filesystem::path path(input);if(!path.is_absolute()||!ordinaryParents(path))return out;
         HANDLE file=CreateFileW(input.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
         if(file==INVALID_HANDLE_VALUE){const auto error=GetLastError();if(error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND)out.kind=Kind::missing;return out;}
@@ -67,11 +68,16 @@ inline Image read(const std::wstring& input,std::size_t maximum) noexcept {
         const bool oversized=out.info.nFileSizeHigh||out.info.nFileSizeLow>maximum;out.raw.resize(oversized?maximum:out.info.nFileSizeLow);DWORD got=0;
         if(!ReadFile(file,out.raw.data(),static_cast<DWORD>(out.raw.size()),&got,nullptr)||got!=out.raw.size())return out;
         BY_HANDLE_FILE_INFORMATION after{};if(!GetFileInformationByHandle(file,&after)||!sameInfo(out.info,after))return out;
-        bool future=false;out.value=parse(out.raw,&future);if(future){out.kind=Kind::unsupported;return out;}
-        if(oversized||!out.value.is_object()){out.kind=Kind::damaged;return out;}
-        for(const auto* key:{"schema","schemaVersion"})if(out.value.contains(key)&&(!integer(out.value[key],1)||out.value[key]!=1)){out.kind=Kind::damaged;return out;}
-        out.kind=Kind::ready;return out;
+        classify(out,oversized);return out;
     }catch(...){return out;}
+}
+inline Image read(const std::wstring& input,std::size_t maximum) noexcept {
+    return readWith(input,maximum,[](Image& out,bool oversized){
+        bool future=false;out.value=parse(out.raw,&future);if(future){out.kind=Kind::unsupported;return;}
+        if(oversized||!out.value.is_object()){out.kind=Kind::damaged;return;}
+        for(const auto* key:{"schema","schemaVersion"})if(out.value.contains(key)&&(!integer(out.value[key],1)||out.value[key]!=1)){out.kind=Kind::damaged;return;}
+        out.kind=Kind::ready;
+    });
 }
 inline std::wstring suffix(){static std::atomic<unsigned long long> serial{0};return std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(++serial);}
 inline void archive(const std::wstring& path,std::size_t maximum){const auto before=read(path,maximum);
@@ -231,6 +237,23 @@ inline Json exportInstallTrace(const Image& image,const Json& journal) {
         }
         if (!counts.empty()) out["issues"]=std::move(counts);
     }
+    // Optional diagnostics from the updater that actually handled this package.
+    // An unknown field or reason cannot invalidate the existing trace or add authority.
+    const auto kinds=row.find("deckyIssueKinds");
+    const auto counts=out.find("issues");
+    if (kinds!=row.end()&&kinds->is_object()&&counts!=out.end()) {
+        Json reasons=Json::object();
+        for (const auto* step:{"plan-decky","apply-decky"}) {
+            const auto count=counts->find(step);
+            const auto reason=kinds->find(step);
+            if (count==counts->end()||*count==0||reason==kinds->end()||!text(*reason,32)) continue;
+            for (const auto* allowed:{"backend-unavailable","preparation-lease-invalid","maintenance-busy","package-invalid",
+                    "target-changed","path-refused","write-verification-failed","file-busy","access-denied","unclassified"}) {
+                if (*reason==allowed) { reasons[step]=allowed; break; }
+            }
+        }
+        if (!reasons.empty()) out["deckyIssueKinds"]=std::move(reasons);
+    }
     if (row["outcome"]=="failed") {
         if (!label("errorKind",{"step-failed","startup-launch","startup-exited","handshake-timeout","handshake-check"})||
             !row.contains("immutableRepairPending")||!row["immutableRepairPending"].is_boolean()) return status("damaged");
@@ -265,11 +288,16 @@ inline bool resumeValid(const Json& p,const std::string& url,const std::string& 
 // policy. Their old JSON/schema/annotations or a preimage copy cannot veto a
 // valid replacement; callers still provide the existing atomic writer.
 template<class Validator,class Writer,class Reader=decltype(&read)>
-inline void save(const std::wstring& path,Json next,std::size_t maximum,Validator valid,Writer writer,bool preserveValid=false,Reader readImage=&read){
+inline bool save(const std::wstring& path,Json next,std::size_t maximum,Validator valid,Writer writer,bool preserveValid=false,Reader readImage=&read,
+                 const std::function<bool()>& current={},bool repairReadOnlyCache=false){
     (void)preserveValid;next.erase("configReadError");
     const auto text=next.dump();if(text.size()>maximum||!valid(next))throw std::runtime_error("Invalid updater replacement configuration");
     if(!std::filesystem::path(path).is_absolute()||!ordinaryParents(std::filesystem::path(path)))throw std::runtime_error("Updater configuration path is unsafe");
+    if(current&&!current())return false;
     const auto before=readImage(path,maximum);
+    // Only disposable cache metadata may opt in to read-only repair under a revocable scope.
+    const bool readOnly=(before.info.dwFileAttributes&FILE_ATTRIBUTE_READONLY)!=0;
+    if(current&&(!current()||before.kind==Kind::unavailable||(readOnly&&!repairReadOnlyCache)))return false;
     if(before.kind==Kind::unavailable){
         const auto attributes=GetFileAttributesW(path.c_str());
         if(attributes==INVALID_FILE_ATTRIBUTES)throw std::runtime_error("Updater configuration source is unavailable");
@@ -279,9 +307,17 @@ inline void save(const std::wstring& path,Json next,std::size_t maximum,Validato
         if(!MoveFileExW(path.c_str(),retired.c_str(),MOVEFILE_WRITE_THROUGH))throw std::runtime_error("Updater legacy configuration path is busy");
     }else if(before.kind!=Kind::missing){
         if(!sameImage(before,readImage(path,maximum)))throw std::runtime_error("Updater source changed before publication");
-        if(before.info.dwFileAttributes&FILE_ATTRIBUTE_READONLY)if(!SetFileAttributesW(path.c_str(),before.info.dwFileAttributes&~FILE_ATTRIBUTE_READONLY))throw std::runtime_error("Updater legacy configuration attributes unavailable");
+        if(readOnly){
+            if(current&&!current())return false;
+            if(!SetFileAttributesW(path.c_str(),before.info.dwFileAttributes&~FILE_ATTRIBUTE_READONLY))throw std::runtime_error("Updater legacy configuration attributes unavailable");
+        }
     }
-    if(!writer(path,text))throw std::runtime_error("Cannot persist updater configuration");
+    if(current&&!current())return false;
+    if(!writer(path,text)){
+        if(current&&!current())return false;
+        throw std::runtime_error("Cannot persist updater configuration");
+    }
     const auto actual=readImage(path,maximum);if(actual.kind!=Kind::ready||actual.raw!=text||!valid(actual.value))throw std::runtime_error("Updater configuration readback failed");
+    return !current||current();
 }
 } // namespace ymcc::updateconfig

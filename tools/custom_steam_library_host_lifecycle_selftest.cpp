@@ -231,12 +231,29 @@ static HWND WINAPI presentationFocusWindow(HWND window){if(presentationProbe){++
 #include "../native/steam_information_client.h"
 #undef read
 static bool ownedAddPartialSteamFacts=false;
+static bool ownedDeleteUnknownSteamPresence=false;
 namespace ymcc::steaminfo {
 inline Facts read(std::uint32_t mask) noexcept {
+    if(ownedDeleteUnknownSteamPresence) { Facts facts; facts.available=true; facts.presence=-1; return facts; }
+    if(nativeGridFixture){
+        // Keep the production Host on its public facts port. Under this scope
+        // only the owned snapshots may provide fresh presence to that port.
+        Facts facts;
+        if(mask!=Presence){++nativeGridCalls.unexpected;return facts;}
+        const auto presence=ymcc::steamprocess::presence(L"steam.exe",0);
+        facts.available=true;
+        switch(presence){
+            case ymcc::steamprocess::Presence::Absent: facts.presence=0;break;
+            case ymcc::steamprocess::Presence::Present: facts.presence=1;break;
+            case ymcc::steamprocess::Presence::Unknown: break;
+        }
+        return facts;
+    }
     if(!ownedAddPartialSteamFacts)return originalLifecycleSteamInformationRead(mask);
     Facts facts;facts.available=true;facts.presence=0;
-    facts.root=utf8(activeAccountRoot);facts.rootError=ERROR_SUCCESS;
-    facts.uiAccountKnown=true;facts.uiAccount=activeAccountUser;
+    facts.root=utf8(activeAccountRoot);facts.rootError=activeAccountRoot.empty()?ERROR_FILE_NOT_FOUND:ERROR_SUCCESS;
+    facts.uiAccountKnown=activeAccountUser!=0&&!activeAccountWrongType;
+    facts.uiAccount=facts.uiAccountKnown?activeAccountUser:0;
     return facts;
 }
 }
@@ -745,6 +762,12 @@ static int replyRoutingProbe(const fs::path& root){
   const auto a=fixtureReplyRequest(uint64_t{42}),b=fixtureReplyRequest(uint64_t{43});verify(fixtureReplyResult(b)==std::optional<uint64_t>{43}&&fixtureReplyResult(a)==std::optional<uint64_t>{42},"out-of-order current responses retain exact request identities");
   const auto prior=fixtureReplyRequest(uint64_t{8});retireWorkspaceRefreshProtocol();const auto next=fixtureReplyRequest(uint64_t{8});verify(!fixtureReplyResult(prior)&&fixtureReplyResult(next)==std::optional<uint64_t>{8},"a late failure also cannot settle a replacement request");
   window=CreateWindowExW(0,L"STATIC",L"owned reply fixture",0,0,0,0,0,HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);verify(window!=nullptr,"owned native result window exists");g_window=window;
+  const auto expiredPreflight = fixtureReplyRequest(uint64_t{9});
+  auto expiredResult = std::make_unique<AsyncResult>();
+  expiredResult->message = {{"kind","response"},{"id",expiredPreflight},{"ok",true}};
+  expiredResult->steamPreflightDeadline = GetTickCount64();
+  windowProcedure(window, WM_WORKSPACE_RESULT, 0, reinterpret_cast<LPARAM>(expiredResult.release()));
+  verify(!fixtureReplyResult(expiredPreflight), "discarding an expired preflight retires its reply route");
   ymcc::media::Store store(g_dataRoot);auto entry=store.registerEntry({{"appId",570},{"verified",true}});entry["action"]="rename";entry["name"]="accepted before recovery";uint64_t write=0,current=0;
   {ymcc::media::Lock hold(g_dataRoot);write=fixtureReplyRequest(uint64_t{1});beginCommand(write,"mediaEdit",entry);verify(g_acceptedWrites.load()==1,"original FIFO accepts the retained write before recovery");retireWorkspaceRefreshProtocol();current=fixtureReplyRequest(uint64_t{1});verify(g_acceptedWrites.load()==1&&!g_cancelRequested.load(),"page retirement neither drops nor cancels the accepted write");}
   const auto until=GetTickCount64()+5000;while(g_taskRunning.load()&&GetTickCount64()<until)Sleep(1);verify(!g_taskRunning.load(),"original retained FIFO finishes within fixture bound");joinHostBackgroundTasks();
@@ -950,8 +973,10 @@ int wmain(int argc,wchar_t** argv) {
             const auto response=json::parse(bytes(data/L"account-receipt-worker.json"));
             std::string selectedAccount="1001";for(int i=1;i+1<argc;++i)if(std::wstring(argv[i])==L"--account")selectedAccount=toUtf8(argv[i+1]);
             const bool multi=response.contains("completionsByAccount");
+            const bool ownedSingleProjection=!multi&&selectedAccount=="1001"&&response.value("commitProjectionPort",false)&&
+                samePath(output,data/L"state"/L"steam-add-plan.json");
             check(normalizedPathKey(data).starts_with(normalizedPathKey(evidence)+L"\\")&&
-                ((!multi&&samePath(output,data/L"state"/L"steam-add-plan-1001.json"))||(multi&&(selectedAccount=="1001"||selectedAccount=="1002")&&response["completionsByAccount"].contains(selectedAccount)&&samePath(output,data/L"state"/toWide("steam-add-plan-"+selectedAccount+".json")))),"Account commit port escaped owned evidence");
+                (ownedSingleProjection||(!multi&&samePath(output,data/L"state"/L"steam-add-plan-1001.json"))||(multi&&(selectedAccount=="1001"||selectedAccount=="1002")&&response["completionsByAccount"].contains(selectedAccount)&&samePath(output,data/L"state"/toWide("steam-add-plan-"+selectedAccount+".json")))),"Account commit port escaped owned evidence");
             const auto result=multi?response["completionsByAccount"].at(selectedAccount):response.at("commitResult");
             text(data/(L"account-commit-call-"+std::to_wstring(GetCurrentProcessId())+L".json"),result.dump());
             const auto fault=response.value("faultAccount",std::string{})==selectedAccount?response.value("faultKind",std::string{}):std::string{};
@@ -976,23 +1001,75 @@ int wmain(int argc,wchar_t** argv) {
             fs::path output;std::string account;json args=json::array();for(int i=1;i<argc;++i){args.push_back(toUtf8(argv[i]));if(i+1<argc&&std::wstring(argv[i])==L"--output")output=fs::absolute(argv[i+1]);if(i+1<argc&&std::wstring(argv[i])==L"--account")account=toUtf8(argv[i+1]);}
 
             const auto response=json::parse(bytes(data/L"account-receipt-worker.json"));
+            if(response.contains("refreshResultsByAccount")){
+                check(std::wstring_view(argv[1])==L"--commit-refresh-steam-artwork"&&
+                    (account=="1001"||account=="1002"||account=="1003")&&
+                    samePath(output,data/L"state"/toWide("steam-artwork-refresh-"+account+".json")),"Refresh port escaped owned account");
+                if(response.contains("expectedArtworkPrimaryArgs")){
+                    json captured=json::array();
+                    for(int i=2;i+2<argc;++i)if(std::wstring_view(argv[i])==L"--expected-game-primary"){
+                        captured.push_back(toUtf8(argv[i+1]));captured.push_back(toUtf8(argv[i+2]));i+=2;
+                    }
+                    check(captured==response["expectedArtworkPrimaryArgs"],"Host dropped the captured artwork primary at the Worker boundary");
+                }
+                const auto callsPath=data/L"refresh-ordered-calls.json";
+                auto state=readJson(callsPath,json::object());auto calls=jsonArrayOr(state,"accounts");
+                calls.push_back(account);state["accounts"]=calls;writeJsonWithLocalBackup(callsPath,state,false);
+                const auto& result=response.at("refreshResultsByAccount").at(account);
+                if(jsonStringOr(response,"faultAccount")==account&&jsonStringOr(response,"faultKind")=="nonzero"){
+                    std::cerr<<"owned account repair rejected";return 37;
+                }
+                writeJsonWithLocalBackup(output,result,false);
+                if(jsonStringOr(response,"faultAccount")!=account)
+                    std::cout<<"STEAM_REFRESH_RESULT_RECEIPT: sha256-v1:"<<custom_steam_library::plan_receipt::addCompletionDigest(result)<<"\n";
+                return 0;
+            }
             if(response.value("deleteResumePort",false)){
                 const bool planOnly=std::wstring(argv[1])==L"--plan-delete-library-from-steam";
                 check((account=="1001"||account=="1002")&&samePath(output,data/L"state"/toWide("steam-delete-plan-"+account+".json"))&&std::wstring(argv[1])!=L"--commit-refresh-steam-artwork","Resume delete port escaped owned account");
                 const auto statePath=data/L"delete-resume-state.json";auto state=readJson(statePath,json::object());if(!state.contains("absent"))state["absent"]=json::array();
                 bool absent=false,allow=false;for(const auto& id:state["absent"])if(id==account)absent=true;for(int i=1;i<argc;++i)if(std::wstring(argv[i])==L"--allow-already-absent")allow=true;
                 auto calls=jsonArrayOr(state,"calls");calls.push_back({{"account",account},{"plan",planOnly},{"allowAbsent",allow},{"wasAbsent",absent}});state["calls"]=calls;writeJsonWithLocalBackup(statePath,state,false);
+                if(planOnly&&jsonStringOr(response,"rejectPlanAccount")==account){std::cerr<<"owned account delete plan refused";return 37;}
+                if(!planOnly){
+                    std::string received;
+                    for(int i=1;i+1<argc;++i)if(std::wstring_view(argv[i])==L"--expected-delete-selection")received=toUtf8(argv[i+1]);
+                    check(!received.empty()&&received==custom_steam_library::plan_receipt::deleteSelectionDigest(readJson(output,json::object())),
+                        "Host did not forward the account's pre-exit delete selection receipt");
+                }
+                const auto drift=jsonStringOr(response,"driftAt");
+                if(!drift.empty()){
+                    std::string expected;
+                    for(int i=1;i+1<argc;++i)if(std::wstring(argv[i])==L"--expected-primary")expected=toUtf8(argv[i+1]);
+                    const auto scan=data/L"state"/L"library-scan.json";
+                    auto inventory=readJson(scan,json::object());
+                    if(drift==(planOnly?"plan":"commit")){
+                        inventory["games"][0]["primaryExecutable"]=response.at("replacementExe");
+                        writeJsonWithLocalBackup(scan,inventory,false);
+                    }
+                    state["calls"].back()["expectedPrimary"]=expected;writeJsonWithLocalBackup(statePath,state,false);
+                    const auto current=jsonStringOr(inventory["games"][0],"primaryExecutable");
+                    if(!expected.empty()&&expected!=current){std::cerr<<"owned primary changed; refuses Steam write";return 39;}
+                }
                 if(!planOnly&&response.value("failAccount",std::string{})==account&&!state.value("failureConsumed",false)){state["failureConsumed"]=true;writeJsonWithLocalBackup(statePath,state,false);std::cerr<<"owned second-account commit failure";return 37;}
                 if(!planOnly&&absent&&!allow){std::cerr<<"owned strict not-found refusal";return 38;}
                 json result={{"schemaVersion",1},{"accountId",account},{"shortcutsVdf",toUtf8((data.parent_path()/L"Steam"/L"userdata"/toWide(account)/L"config"/L"shortcuts.vdf").wstring())},{"libraryState",toUtf8((data/L"state"/L"library-scan.json").wstring())},{"items",json::array()},{"summary",json::object()},{"committed",!planOnly},{"mode",planOnly?"steam-library-delete-plan":"steam-library-delete-commit"},{"alreadyAbsentCount",absent?1:0},{"deletedCount",absent?0:1}};
                 if(!planOnly&&!absent){state["absent"].push_back(account);writeJsonWithLocalBackup(statePath,state,false);}
-                writeJsonWithLocalBackup(output,result,false);if(!planOnly)std::cout<<"STEAM_DELETE_RESULT_RECEIPT: sha256-v1:"<<custom_steam_library::plan_receipt::addCompletionDigest(result)<<"\n";return 0;
+                writeJsonWithLocalBackup(output,result,false);
+                if(planOnly){
+                    const auto fault=account=="1002"?jsonStringOr(response,"deleteSelectionFault"):std::string{};
+                    const auto stamp=custom_steam_library::plan_receipt::deleteSelectionDigest(result);
+                    if(fault!="missing")std::cout<<"STEAM_DELETE_SELECTION: "<<(fault=="invalid"?"bad-stamp":stamp)<<"\n";
+                    if(fault=="duplicate")std::cout<<"STEAM_DELETE_SELECTION: "<<stamp<<"\n";
+                }
+                else std::cout<<"STEAM_DELETE_RESULT_RECEIPT: sha256-v1:"<<custom_steam_library::plan_receipt::addCompletionDigest(result)<<"\n";
+                return 0;
             }
             check(account=="1001"&&(samePath(output,data/L"state"/L"steam-artwork-refresh-1001.json")||samePath(output,data/L"state"/L"steam-delete-plan-1001.json")),"Partial operation targeted unreadable account");
             const bool refresh=std::wstring(argv[1])==L"--commit-refresh-steam-artwork",planOnly=std::wstring(argv[1])==L"--plan-delete-library-from-steam";
             json base={{"schemaVersion",1},{"accountId",account},{"shortcutsVdf",toUtf8((data.parent_path()/L"Steam"/L"userdata"/L"1001"/L"config"/L"shortcuts.vdf").wstring())},{"libraryState",toUtf8((data/L"state"/L"library-scan.json").wstring())},{"items",json::array()},{"summary",json::object()},{"committed",!planOnly},{"mode",refresh?"steam-artwork-refresh":planOnly?"steam-library-delete-plan":"steam-library-delete-commit"}};
             const auto result=planOnly?base:response.value("actionResult",base);text(data/(L"account-extra-call-"+std::to_wstring(GetCurrentProcessId())+L".json"),args.dump());
-            if(planOnly){writeJsonWithLocalBackup(output,result,false);return 0;}
+            if(planOnly){writeJsonWithLocalBackup(output,result,false);std::cout<<"STEAM_DELETE_SELECTION: "<<custom_steam_library::plan_receipt::deleteSelectionDigest(result)<<"\n";return 0;}
             text(data/(L"account-action-commit-"+std::to_wstring(GetCurrentProcessId())+L".json"),result.dump());
             if(response.value("publishActionOutput",true))writeJsonWithLocalBackup(output,response.value("actionOutputResult",result),false);
             if(response.value("publishActionGlobal",false))writeJsonWithLocalBackup(data/L"state"/(refresh?L"last-steam-artwork-refresh.json":L"last-steam-delete.json"),response.value("actionGlobalResult",result),false);
@@ -1008,12 +1085,29 @@ int wmain(int argc,wchar_t** argv) {
     if(removalSize&&removalSize<32768&&argc>1&&
         (std::wstring(argv[1])==L"--remove-library-game"||std::wstring(argv[1])==L"--scan-library")){
         try{
-            const auto data=custom_steam_library::configuredDataRoot(),control=fs::absolute(removalRoot);
+            const auto control=fs::absolute(removalRoot);
             const auto evidence=fs::absolute(fs::path(__FILE__).parent_path()/L".."/L".."/L".."/L".."/L"Testing"/L"YMCC"/L"Evidence").lexically_normal();
             check(normalizedPathKey(control).starts_with(normalizedPathKey(evidence)+L"\\"),"Removal port escaped owned evidence");
-            g_dataRoot=data;const auto request=readJson(control/L"remove-request.json",json::object());
+            const auto request=readJson(control/L"remove-request.json",json::object());
+            const auto expectedPrimary=jsonStringOr(request,"expectedPrimary");
+            const auto data=expectedPrimary.empty()?custom_steam_library::configuredDataRoot():control/L"data";
+            g_dataRoot=data;
             if(std::wstring(argv[1])==L"--scan-library"){std::cerr<<"owned rescan failure after confirmed removal";return 36;}
-            check(argc==4&&std::wstring(argv[2])==L"--game-dir"&&samePath(fs::path(argv[3]),fs::path(toWide(request.at("directory").get<std::string>()))),"Unexpected removal request");
+            const bool primaryOk=expectedPrimary.empty()?argc==4:
+                argc==6&&std::wstring_view(argv[4])==L"--expected-primary"&&samePath(fs::path(argv[5]),fs::path(toWide(expectedPrimary)));
+            check(primaryOk&&std::wstring(argv[2])==L"--game-dir"&&samePath(fs::path(argv[3]),fs::path(toWide(request.at("directory").get<std::string>()))),"Unexpected removal request");
+            if(!expectedPrimary.empty()){
+                const auto state=readJson(data/L"delete-resume-state.json",json::object());
+                check(jsonArrayOr(state,"absent")==json::array({"1001","1002"}),"Local removal preceded Steam account commits");
+                if(request.value("reject",false)){std::cerr<<"owned removal rejected before write";return 35;}
+                const auto inventory=data/L"state"/L"library-scan.json";
+                auto games=readJson(inventory,json::object());
+                check(jsonArrayOr(games,"games").size()==1,"Combined removal fixture expected exactly one game");
+                games["games"]=json::array();writeJsonWithLocalBackup(inventory,games,false);
+                const auto config=data/L"config"/L"library-config.json";
+                auto settings=readJson(config,json::object());settings["manualGameDirectories"]=json::array();
+                writeJsonWithLocalBackup(config,settings,false);
+            }
             if(request.value("reject",false)){std::cerr<<"owned removal rejected before write";return 35;}
             const auto file=data/L"config"/L"manual-overrides.json";auto overrides=readJson(file,json::object());
             for(const auto& key:request.at("removedKeys"))overrides["items"].erase(key.get<std::string>());
@@ -1092,7 +1186,9 @@ int wmain(int argc,wchar_t** argv) {
                 queueCase=="manual-image-transient-replace-retries"||
                 queueCase=="native-grid-activation-failure-keeps-all-old-extensions"||
                 queueCase=="native-grid-success-replaces-only-own-slot"||
-                queueCase=="native-modern-horizontal-is-copied-persisted-and-reused-without-steam-read","Unknown lifecycle case selection");
+                queueCase=="native-modern-horizontal-is-copied-persisted-and-reused-without-steam-read"||
+                queueCase=="retired-webview-failure-does-not-restart-recovery"||
+                queueCase=="maximized-workspace-uses-monitor-work-area","Unknown lifecycle case selection");
             manualEnrichmentFixtureWorker=selfExecutable().wstring();
         }
         fs::create_directories(root);g_dataRoot=root/L"data";trustedAdmissionFixtureRoot(g_dataRoot);g_labRoot=root;SetEnvironmentVariableW(L"YEMAN_STEAM_BIG_PICTURE_DATA_ROOT",g_dataRoot.c_str());const bool admission=argc==3&&std::wstring(argv[2])==L"--data-root-admission";const bool identityCaller=argc==3&&std::wstring(argv[2])==L"--identity-caller";const bool discoveryState=argc==3&&std::wstring(argv[2])==L"--discovery-state";admissionFixtureOnly=admission||identityCaller||discoveryState||queueChoicePresent;json cases=json::array();
@@ -1829,16 +1925,20 @@ int wmain(int argc,wchar_t** argv) {
                     auto cancelled=std::make_shared<BackgroundJobControl>();cancelled->cancelRequested=true;
                     const auto value=cancelledRefresh?workspaceSnapshot(true,g_steamTarget,cancelled):workspaceSnapshot(false);bool rowsCorrect=true;
                     const bool invalid=kind=="changed"||kind=="numeric-string"||kind=="cleared"||kind=="native";
+                    const bool promoted=kind=="matching"||kind=="explicit-content"||kind=="name-only";
                     for(size_t i=0;i<4;++i){
                         const auto& row=value["steamPlan"]["items"][i];const bool native=kind=="native"&&i==0;const bool conflict=invalid&&!native;
                         const int expected=conflict?0:jsonIntegerOr(current["items"][i],"steamStoreAppId",0);
-                        const auto expectedStatus=conflict&&i>0?"waiting-steam-verification":jsonStringOr(current["items"][i],"status");
+                        const auto expectedStatus=conflict&&i>0?"waiting-steam-verification":promoted&&i==3?"ready-to-add":jsonStringOr(current["items"][i],"status");
                         const bool identity=jsonIntegerOr(row,"steamStoreAppId",0)==expected&&jsonStringOr(row,"status")==expectedStatus;
                         const bool metadata=!conflict||(!row.contains("identityTrust")&&!row.contains("releaseYear")&&!row.contains("artwork")&&row["steamVerificationStatus"]=="needs-confirmation");
                         const bool preserved=row["customCacheNote"]=="keep"&&(i!=0||(row["shortAppId"]=="2147483648"&&row["storedAppId"]==-2147483648));
-                        const auto previews=jsonObjectOr(row,"artworkPreview");const bool artwork=native||(previews.contains("tall")&&previews.contains("hero"));rowsCorrect=rowsCorrect&&identity&&metadata&&preserved&&artwork;
+                        const auto previews=jsonObjectOr(row,"artworkPreview");const bool artwork=native||(previews.contains("tall")&&previews.contains("hero"));
+                        const bool promotionSafe=!promoted||i!=3||(artworkPreviewIsPublishable(previews,"tall")&&artworkPreviewIsPublishable(previews,"hero")&&jsonBoolOr(jsonObjectOr(row,"artwork"),"minimumComplete"));
+                        rowsCorrect=rowsCorrect&&identity&&metadata&&preserved&&artwork&&promotionSafe;
                     }
-                    const auto summary=value["steamPlan"]["summary"];const bool summaryCorrect=jsonIntegerOr(summary,"readyToAdd",0)==(invalid?0:1)&&jsonIntegerOr(summary,"readyNotSelected",0)==(invalid?0:1)&&jsonIntegerOr(summary,"needsArtwork",0)==(invalid?0:1)&&jsonIntegerOr(summary,"needsIdentity",0)==(invalid?3:0)&&jsonIntegerOr(summary,"needsSteamVerification",0)==(invalid?3:0)&&jsonIntegerOr(summary,"alreadyInSteam",0)==(kind=="native"?0:1);
+                    const auto summary=value["steamPlan"]["summary"];
+                    const bool summaryCorrect=jsonIntegerOr(summary,"readyToAdd",0)==(invalid?0:promoted?2:1)&&jsonIntegerOr(summary,"readyNotSelected",0)==(invalid?0:1)&&jsonIntegerOr(summary,"needsArtwork",0)==(invalid||promoted?0:1)&&(!(invalid||promoted)||jsonIntegerOr(summary,"needsMinimumArtwork",-1)==0)&&jsonIntegerOr(summary,"needsIdentity",0)==(invalid?3:0)&&jsonIntegerOr(summary,"needsSteamVerification",0)==(invalid?3:0)&&jsonIntegerOr(summary,"alreadyInSteam",0)==(kind=="native"?0:1);
                     const bool untouched=bytes(workspacePlanPath())==planBefore&&bytes(overridesPath)==overridesBefore&&bytes(chosen.png)==sourceImage;
                     observations.push_back({{"variant",kind},{"cancelledRefresh",cancelledRefresh},{"rowsCorrect",rowsCorrect},{"summaryCorrect",summaryCorrect},{"filesUntouched",untouched},{"snapshot",value}});safe=safe&&rowsCorrect&&summaryCorrect&&untouched;
                 }
@@ -1906,7 +2006,11 @@ int wmain(int argc,wchar_t** argv) {
         test("discovercfg-account-write-errors-retain-discovery-cause",[&](const fs::path& p){
             wchar_t variant[64]{};const auto size=GetEnvironmentVariableW(L"YMCC_HOST_SNAPSHOT_ACCOUNT_VARIANT",variant,64);
 
-            if(size&&size<64&&std::wstring(variant)==L"add-partial-completion"){
+            const bool blockedProjection=size&&size<64&&std::wstring_view(variant)==L"refresh-blocked-preimage";
+            const bool incompleteProjection=size&&size<64&&std::wstring_view(variant)==L"refresh-incomplete-projection";
+            const bool artworkPrimaryFence=size&&size<64&&std::wstring_view(variant)==L"refresh-primary-fence";
+            const bool refreshProjection=blockedProjection||incompleteProjection||artworkPrimaryFence||(size&&size<64&&std::wstring_view(variant)==L"refresh-projection");
+            if(refreshProjection||(size&&size<64&&std::wstring_view(variant)==L"refresh-partial-completion")){
                 const auto savedTarget=steamTargetSnapshot();const auto savedData=g_dataRoot,savedLab=g_labRoot,savedWorker=g_worker;
                 const auto allowed=manualEnrichmentFixtureWorker;wchar_t env[32768]{};const auto n=GetEnvironmentVariableW(L"YMCC_ACCOUNT_RECEIPT_FIXTURE_ROOT",env,32768);
                 struct Restore{json target;fs::path data,lab,worker;std::wstring allowed,env;~Restore(){
@@ -1915,6 +2019,191 @@ int wmain(int argc,wchar_t** argv) {
                 }} restore{savedTarget,savedData,savedLab,savedWorker,allowed,n&&n<32768?env:L""};
                 g_worker=selfExecutable();manualEnrichmentFixtureWorker=g_worker.wstring();initializeWorkerProcessJob();ownedAddPartialSteamFacts=true;
                 json rows=json::array();bool safe=true;size_t index=0;
+                const std::vector<const char*> labels=blockedProjection
+                    ? std::vector<const char*>{"blocked-portrait-with-hero", "blocked-only"}
+                    : incompleteProjection
+                    ? std::vector<const char*>{"unusable-cover-with-hero", "ambiguous-card-on-active-account"}
+                    : artworkPrimaryFence
+                    ? std::vector<const char*>{"plan-ready"}
+                    : refreshProjection
+                    ? std::vector<const char*>{"plan-ready","plan-failed","plan-failed-partial","nothing-to-repair","already-current","current-but-plan-failed","hero-missing"}
+                    : std::vector<const char*>{"older-account-lost-receipt","older-account-write-failure","first-account-failure","all-confirmed"};
+                for(const auto* label:labels){
+                    const std::string kind=label;const auto f=snapshotCacheFixture(p/std::to_wstring(index++),1);
+                    SetEnvironmentVariableW(L"YMCC_ACCOUNT_RECEIPT_FIXTURE_ROOT",g_dataRoot.c_str());
+                    activeAccountFixture=true;activeAccountUser=1002;activeAccountRoot=(f.root/L"Steam").wstring();
+                    json accounts=json::array(),results=json::object();
+                    for(const auto* id:{"1001","1002","1003"}){
+                        auto result=f.cache;result["accountId"]=id;result["shortcutsVdf"]=toUtf8((fs::path(activeAccountRoot)/L"userdata"/toWide(id)/L"config"/L"shortcuts.vdf").wstring());
+                        accounts.push_back({{"accountId",id},{"shortcutsVdf",result["shortcutsVdf"]},{"steamRoot",toUtf8(activeAccountRoot)},{"readError",nullptr}});
+                        const bool current=kind=="already-current"||kind=="current-but-plan-failed";
+                        result["mode"]="steam-artwork-refresh";result["committed"]=true;result["artworkFilesActivated"]=std::string_view(id)=="1002"&&kind!="nothing-to-repair"&&kind!="blocked-only"&&!current?(blockedProjection?1:2):0;
+                        if(current)result["items"][0]["status"]=std::string_view(id)=="1002"?"no-artwork-change":"not-in-steam";
+                        if(kind=="hero-missing"&&std::string_view(id)=="1002")
+                            result["items"][0]["unresolvedRequiredArtworkSlots"]=json::array({"wallpaper"});
+                        if(blockedProjection&&std::string_view(id)=="1002") {
+                            result["items"][0]["blockedArtworkSlots"]=json::array({"cover"});
+                            result["items"][0]["unresolvedRequiredArtworkSlots"]=json::array({"cover"});
+                            result["items"][0]["status"]=kind=="blocked-only"?"missing-artwork":"ready-to-refresh";
+                        }
+                        if(incompleteProjection) {
+                            const std::string_view account=id;
+                            const bool unusable=kind=="unusable-cover-with-hero";
+                            result["artworkFilesActivated"]=account==(unusable?"1002":"1001")?1:0;
+                            if(account=="1002") {
+                                result["items"][0]["status"]=unusable?"ready-to-refresh":"ambiguous-card";
+                                if(unusable) result["items"][0]["unusableArtworkSlots"]=json::array({"cover"});
+                            }
+                        }
+                        results[id]=result;
+                    }
+                    const json report={{"schemaVersion",1},{"steamStatus","ready"},{"accounts",accounts}};
+                    json port={{"stdout","STEAM_ACCOUNTS_STATUS: current\nACCOUNTS_WRITE_CONFIRMED: true\nSTEAM_ACCOUNTS_JSON: "+report.dump()+"\n"},
+                        {"refreshResultsByAccount",results}};
+                    if(refreshProjection){
+                        auto plan=f.cache;plan["accountId"]="1002";plan["shortcutsVdf"]=results["1002"]["shortcutsVdf"];
+                        port["planResult"]=std::move(plan);
+                        if(kind.starts_with("plan-failed")||kind=="current-but-plan-failed"){port["planExit"]=23;port["skipPlanWrite"]=true;port["planReceiptText"]="owned post-repair read failed\n";}
+                        if(kind=="plan-failed-partial"){port["faultAccount"]="1001";port["faultKind"]="no-receipt";}
+                    }else if(kind!="all-confirmed"){
+                        port["faultAccount"]=kind=="first-account-failure"?"1002":kind=="older-account-write-failure"?"1003":"1001";
+                        port["faultKind"]=kind=="older-account-lost-receipt"?"no-receipt":"nonzero";
+                    }
+                    json request={{"selectionMode","all-steam-accounts"},{"selectedGameDirectories",json::array({f.cache["items"][0]["gameDirectory"]})}};
+                    if(artworkPrimaryFence){
+                        const auto& row=f.cache["items"][0];
+                        port["expectedArtworkPrimaryArgs"]=json::array({row["gameDirectory"],row["primaryExecutable"]});
+                        request["expectedArtworkPrimaries"]=json::array({{{"gameDirectory",row["gameDirectory"]},{"primaryExecutable",row["primaryExecutable"]}}});
+                        auto stale=request;stale["expectedArtworkPrimaries"][0]["primaryExecutable"]=
+                            toUtf8((fs::path(toWide(jsonStringOr(row,"gameDirectory")))/L"Old.exe").wstring());
+                        stale["forceCloseSteam"]=true;
+                        std::string refusal;
+                        try{executeWorkspaceCommand("refreshSteamArtwork",stale);}catch(const std::exception& error){refusal=error.what();}
+                        check(refusal.find("游戏主程序或记录已变化")!=std::string::npos&&!fs::exists(g_dataRoot/L"refresh-ordered-calls.json"),
+                            "Host did not refuse the stale primary before requesting Steam exit or a Worker write");
+                    }
+                    text(g_dataRoot/L"account-receipt-worker.json",port.dump());
+                    const auto all=g_dataRoot/L"state"/L"last-steam-artwork-refresh-all-accounts.json";
+                    json got;std::string error;try{got=refreshProjection?executeWorkspaceCommand("refreshSteamArtwork",request):refreshArtworkForAllSteamAccounts(request);}catch(const std::exception& e){error=e.what();}
+                    const auto calls=jsonArrayOr(readJson(g_dataRoot/L"refresh-ordered-calls.json",json::object()),"accounts");
+                    const auto onDisk=readJson(all,json::object());const auto confirmed=jsonArrayOr(got,"accountResults");
+                    const bool first=(kind=="first-account-failure"), allConfirmed=(kind=="all-confirmed");
+                    const bool lost=(kind=="older-account-lost-receipt");
+                    bool passed;
+                    if(refreshProjection){
+                        const bool stale=kind.starts_with("plan-failed")||kind=="current-but-plan-failed", partial=kind=="plan-failed-partial", zero=kind=="nothing-to-repair"||kind=="current-but-plan-failed";
+                        const bool current=kind=="already-current";
+                        const auto warning=jsonStringOr(got,"steamAccountWriteWarning");
+                        passed=error.empty()&&calls==(partial?json::array({"1002","1001"}):json::array({"1002","1001","1003"}))&&
+                            jsonBoolOr(got,"steamArtworkPartial")==partial&&jsonIntegerOr(got,"steamArtworkFilesRepaired",-1)==(zero||current||kind=="blocked-only"?0:(blockedProjection||incompleteProjection)?1:2)&&
+                            got.contains("steamArtworkAlreadyCurrent")&&jsonBoolOr(got,"steamArtworkAlreadyCurrent")==current&&(!current||warning.empty())&&
+                            jsonBoolOr(got,"steamArtworkViewStale")==stale&&got.contains("steamPlanError")&&
+                            (stale?got["steamPlanError"].is_string()&&warning.find("勿重复修复")!=std::string::npos:got["steamPlanError"].is_null())&&
+                            (partial==(warning.find("另有 1 个账户")!=std::string::npos))&&
+                            (zero==(warning.find("没有可修复")!=std::string::npos))&&
+                            ((kind=="hero-missing"||blockedProjection||incompleteProjection)==jsonBoolOr(got,"steamArtworkCoverageIncomplete"))&&
+                            ((kind=="hero-missing")== (warning.find("未确认有可用详情背景")!=std::string::npos))&&
+                            (blockedProjection==(warning.find("旧素材暂时无法读取")!=std::string::npos))&&
+                            ((kind=="unusable-cover-with-hero")== (warning.find("素材缺失或无法读取")!=std::string::npos))&&
+                            ((kind=="ambiguous-card-on-active-account")== (warning.find("旧卡无法唯一匹配")!=std::string::npos))&&
+                            (!blockedProjection||warning.find("未确认有可用竖版封面")==std::string::npos)&&
+                            jsonArrayOr(onDisk,"accountResults").size()==(partial?1:3);
+                    }else if(first)passed=!error.empty()&&calls==json::array({"1002"})&&!fs::exists(all);
+                    else if(allConfirmed)passed=error.empty()&&calls==json::array({"1002","1001","1003"})&&
+                        confirmed==json::array({results["1002"],results["1001"],results["1003"]})&&onDisk==got;
+                    else passed=error.empty()&&calls==(lost?json::array({"1002","1001"}):json::array({"1002","1001","1003"}))&&
+                        confirmed==(lost?json::array({results["1002"]}):json::array({results["1002"],results["1001"]}))&&onDisk==got&&
+                        !jsonBoolOr(got,"committed",true)&&jsonBoolOr(got,"partialSteamAccounts",false)&&!jsonStringOr(got,"accountCommitWarning").empty()&&
+                        jsonStringOr(jsonObjectOr(got,"unconfirmedAccount"),"accountId")==jsonStringOr(port,"faultAccount")&&
+                        got.value("skippedAccountCount",-1)==(lost?1:0);
+                    rows.push_back({{"variant",kind},{"passed",passed},{"result",got},{"error",error},{"calls",calls}});safe=safe&&passed;
+                }
+                writeJsonWithLocalBackup(p/(refreshProjection?L"refresh-projection-observed.json":L"refresh-partial-completion-observed.json"),{{"rows",rows}},false);
+                check(safe,"Steam artwork repair lost verified account results or advanced after uncertainty");
+                check(admissionProcesses==0&&admissionNetwork==0&&admissionShell==0,"Partial refresh escaped owned ports");return;
+            }
+
+            const bool commitView=size&&size<64&&std::wstring_view(variant)==L"commit-view-projection";
+            if(commitView||(size&&size<64&&std::wstring(variant)==L"add-partial-completion")){
+                const auto savedTarget=steamTargetSnapshot();const auto savedData=g_dataRoot,savedLab=g_labRoot,savedWorker=g_worker;
+                const auto allowed=manualEnrichmentFixtureWorker;wchar_t env[32768]{};const auto n=GetEnvironmentVariableW(L"YMCC_ACCOUNT_RECEIPT_FIXTURE_ROOT",env,32768);
+                struct Restore{json target;fs::path data,lab,worker;std::wstring allowed,env;~Restore(){
+                    ownedAddPartialSteamFacts=false;activeAccountFixture=false;activeAccountRoot.clear();setSteamTarget(target);g_dataRoot=data;g_labRoot=lab;
+                    g_worker=worker;manualEnrichmentFixtureWorker=allowed;SetEnvironmentVariableW(L"YMCC_ACCOUNT_RECEIPT_FIXTURE_ROOT",env.empty()?nullptr:env.c_str());
+                }} restore{savedTarget,savedData,savedLab,savedWorker,allowed,n&&n<32768?env:L""};
+                g_worker=selfExecutable();manualEnrichmentFixtureWorker=g_worker.wstring();initializeWorkerProcessJob();ownedAddPartialSteamFacts=true;
+                json rows=json::array();bool safe=true;size_t index=0;
+                if(commitView){
+                    for(const std::string kind:{"single-account-fallback","all-accounts-confirmed","current-account-unconfirmed"}){
+                        const auto f=snapshotCacheFixture(p/std::to_wstring(index++),1);
+                        const bool single=kind=="single-account-fallback",uncertain=kind=="current-account-unconfirmed";
+                        const auto steam=f.root/L"Steam";
+                        SetEnvironmentVariableW(L"YMCC_ACCOUNT_RECEIPT_FIXTURE_ROOT",g_dataRoot.c_str());
+                        activeAccountFixture=true;activeAccountUser=uncertain?1002:1001;activeAccountRoot=steam.wstring();
+                        const auto libPath=g_dataRoot/L"state"/L"library-scan.json";
+                        auto library=readJson(libPath,json::object());
+                        const auto native=f.root/L"Native";
+                        library["games"].push_back({{"gameDirectory",toUtf8(native.wstring())},{"directoryName","Owned Native"},
+                            {"primaryExecutable",""},{"status","ready"},{"steamNative",true},{"nativeSteamAppId",620}});
+                        writeJsonWithLocalBackup(libPath,library,false);
+                        auto overrides=readJson(g_dataRoot/L"config"/L"manual-overrides.json",json::object());
+                        const auto exe=normalizedPathKey(fs::path(toWide(jsonStringOr(f.cache["items"][0],"primaryExecutable"))));
+                        overrides["items"][toUtf8(exe)]["steamId"]=999;
+                        writeJsonWithLocalBackup(g_dataRoot/L"config"/L"manual-overrides.json",overrides,false);
+                        json accounts=json::array(),plans=json::object(),receipts=json::object();
+                        for(const auto* account:{"1001","1002"}){
+                            auto plan=f.cache;
+                            const auto config=steam/L"userdata"/toWide(account)/L"config",grid=config/L"grid";
+                            const auto shorts=config/L"shortcuts.vdf";
+                            const auto cover=grid/L"4000000000p.png";
+                            text(cover,bytes(f.png));
+                            plan["accountId"]=account;plan["shortcutsVdf"]=toUtf8(shorts.wstring());
+                            accounts.push_back({{"accountId",account},{"steamRoot",toUtf8(steam.wstring())},
+                                {"shortcutsVdf",plan["shortcutsVdf"]},{"readError",nullptr}});
+                            auto& item=plan["items"][0];item.erase("artworkManifest");item["status"]="ready-to-add";
+                            item["shortAppId"]="4000000000";item["steamStoreAppId"]=618;
+                            item["gridDirectory"]=toUtf8(grid.wstring());
+                            plans[account]=plan;plan["mode"]="steam-library-add-commit";plan["committed"]=true;
+                            plan["items"][0]["status"]="added-to-steam";receipts[account]=plan;
+                        }
+                        const json accountReport={{"schemaVersion",1},{"steamStatus","ready"},{"accounts",accounts}};
+                        json port={{"stdout","STEAM_ACCOUNTS_STATUS: current\nACCOUNTS_WRITE_CONFIRMED: true\nSTEAM_ACCOUNTS_JSON: "+accountReport.dump()+"\n"}};
+                        json request={{"selectedGameDirectories",json::array({f.cache["items"][0]["gameDirectory"]})}};
+                        if(single){
+                            port["commitProjectionPort"]=true;port["commitResult"]=receipts["1001"];
+                            request.update({{"accountId","1001"},{"steamRoot",toUtf8(steam.wstring())}});
+                        }else{
+                            request["selectionMode"]="all-steam-accounts";
+                            port["plansByAccount"]=plans;port["completionsByAccount"]=receipts;
+                            if(uncertain){port["faultAccount"]="1002";port["faultKind"]="missing-receipt";}
+                        }
+                        text(g_dataRoot/L"account-receipt-worker.json",port.dump());
+                        json result;std::string error;
+                        try{result=executeWorkspaceCommand("commit",request);}catch(const std::exception& e){error=e.what();}
+                        const auto display=jsonObjectOr(result,"steamPlan");
+                        const auto shown=jsonArrayOr(display,"items");
+                        const auto joined=std::find_if(shown.begin(),shown.end(),[](const auto& row){return jsonStringOr(row,"status")=="added-to-steam";});
+                        const auto raw=jsonObjectOr(result,"steamAddCompletion");
+                        const auto rawRows=jsonArrayOr(raw,"accountResults");
+                        const bool accountSafe=uncertain?jsonStringOr(display,"accountId")!="1001"&&
+                            rawRows==json::array({receipts["1001"]})&&!jsonBoolOr(raw,"displayAccountCompletionConfirmed",true):
+                            jsonStringOr(display,"accountId")=="1001"&&
+                            (single?raw==receipts["1001"]:rawRows==json::array({receipts["1001"],receipts["1002"]}));
+                        const bool nativeVisible=std::any_of(shown.begin(),shown.end(),[](const auto& row){return jsonIntegerOr(row,"nativeSteamAppId",0)==620;});
+                        const auto artwork=joined!=shown.end()?jsonObjectOr(*joined,"artworkPreview"):json::object();
+                        const bool gridVisible=jsonStringOr(jsonObjectOr(artwork,"tall"),"provider")=="steam-grid-existing";
+                        const bool identitySafe=joined!=shown.end()&&jsonStringOr(*joined,"shortAppId")=="4000000000"&&
+                            jsonIntegerOr(*joined,"steamStoreAppId",0)!=618;
+                        const bool passed=error.empty()&&accountSafe&&nativeVisible&&(uncertain?!gridVisible:gridVisible&&identitySafe);
+                        rows.push_back({{"variant",kind},{"passed",passed},{"rawAccountSafe",accountSafe},{"nativeVisible",nativeVisible},
+                            {"gridVisible",gridVisible},{"identitySafe",identitySafe},{"error",error},{"result",result}});
+                        safe=safe&&passed;
+                    }
+                    writeJsonWithLocalBackup(p/L"commit-view-observed.json",{{"rows",rows}},false);
+                    check(safe,"Verified add completion did not preserve current display projection or raw account receipt");
+                    check(admissionProcesses==0&&admissionNetwork==0&&admissionShell==0,"Commit view escaped owned ports");
+                    return;
+                }
                 for(const auto* label:{"single-current-confirmed","batch-current-unconfirmed","readback-unconfirmed","first-commit-failed","preflight-failed","all-confirmed"}){
                     const std::string kind=label;const auto f=snapshotCacheFixture(p/std::to_wstring(index++),2);const auto steam=f.root/L"Steam";
                     SetEnvironmentVariableW(L"YMCC_ACCOUNT_RECEIPT_FIXTURE_ROOT",g_dataRoot.c_str());
@@ -2000,13 +2289,183 @@ int wmain(int argc,wchar_t** argv) {
                 }
                 writeJsonWithLocalBackup(p/L"add-result-binding-observed.json",{{"rows",rows}},false);check(rows.size()==15&&safe,"Completed add accepted malformed/foreign result or used mutable global account");check(admissionProcesses==0&&admissionNetwork==0&&admissionShell==0,"Add result binding escaped owned ports");return;
             }
-            if(size&&size<64&&std::wstring(variant)==L"delete-resume"){
-                const auto f=snapshotCacheFixture(p,1);const auto target=steamTargetSnapshot();const auto worker=g_worker;const auto allowed=manualEnrichmentFixtureWorker;wchar_t env[32768]{};const auto n=GetEnvironmentVariableW(L"YMCC_ACCOUNT_RECEIPT_FIXTURE_ROOT",env,32768);
+            const bool deletePrimaryFence=size&&size<64&&std::wstring_view(variant)==L"delete-captured-primary";
+            const bool deletePlanBeforeClose=size&&size<64&&std::wstring_view(variant)==L"delete-plan-before-close";
+            const bool combinedRemovalFence=size&&size<64&&std::wstring_view(variant)==L"combined-removal-fence";
+            const bool combinedRemovalRescan=size&&size<64&&std::wstring_view(variant)==L"combined-removal-rescan";
+            const bool combinedLocalFailure=size&&size<64&&std::wstring_view(variant)==L"combined-removal-local-failure";
+            const bool deleteBatchReadback=size&&size<64&&std::wstring_view(variant)==L"delete-batch-readback";
+            if(deletePrimaryFence||deletePlanBeforeClose||combinedRemovalFence||combinedRemovalRescan||combinedLocalFailure||deleteBatchReadback||(size&&size<64&&std::wstring(variant)==L"delete-resume")){
+                const auto f=snapshotCacheFixture(p,deleteBatchReadback?2:1);const auto target=steamTargetSnapshot();const auto worker=g_worker;const auto allowed=manualEnrichmentFixtureWorker;wchar_t env[32768]{};const auto n=GetEnvironmentVariableW(L"YMCC_ACCOUNT_RECEIPT_FIXTURE_ROOT",env,32768);
                 struct Restore{json target;fs::path worker;std::wstring allowed,env;~Restore(){setSteamTarget(target);g_worker=worker;manualEnrichmentFixtureWorker=allowed;SetEnvironmentVariableW(L"YMCC_ACCOUNT_RECEIPT_FIXTURE_ROOT",env.empty()?nullptr:env.c_str());}}restore{target,worker,allowed,n&&n<32768?env:L""};
                 SetEnvironmentVariableW(L"YMCC_ACCOUNT_RECEIPT_FIXTURE_ROOT",g_dataRoot.c_str());g_worker=selfExecutable();manualEnrichmentFixtureWorker=g_worker.wstring();initializeWorkerProcessJob();
                 auto second=target;second["accountId"]="1002";second["shortcutsVdf"]=toUtf8((p/L"Steam"/L"userdata"/L"1002"/L"config"/L"shortcuts.vdf").wstring());second["readError"]=nullptr;
                 const json accounts={{"schemaVersion",1},{"steamStatus","ready"},{"accounts",json::array({target,second})}},request={{"selectedGameDirectories",json::array({f.cache["items"][0]["gameDirectory"]})}};
                 const auto control=g_dataRoot/L"account-receipt-worker.json",statePath=g_dataRoot/L"delete-resume-state.json",all=g_dataRoot/L"state"/L"last-steam-delete-all-accounts.json";json rows=json::array();bool safe=true;
+                if(deleteBatchReadback){
+                    struct ResetFacts {~ResetFacts(){ownedAddPartialSteamFacts=false;}} resetFacts;
+                    ownedAddPartialSteamFacts=true;
+                    auto batch=request;
+                    batch["selectionMode"]="all-steam-accounts";
+                    const auto other=jsonStringOr(f.cache["items"][1],"gameDirectory");
+                    batch["selectedGameDirectories"].push_back(other);
+                    batch["expectedDeletePrimaries"]=json::array();
+                    for(const auto& item:f.cache["items"])
+                        batch["expectedDeletePrimaries"].push_back({{"gameDirectory",item["gameDirectory"]},{"primaryExecutable",item["primaryExecutable"]}});
+                    for(const std::string kind:{"clean","missing","joined","conflict","duplicate","read-error","changed-primary","summary-write-blocked","invalid-snapshot-source"}){
+                        auto plan=f.cache;
+                        plan["items"][0]["status"]="ready-not-selected";
+                        auto item=plan["items"][1];item["status"]="ready-not-selected";
+                        plan["items"].erase(1);
+                        if(kind=="joined")item["status"]="already-in-steam";
+                        if(kind=="conflict")item["status"]="shortcut-id-conflict";
+                        if(kind=="changed-primary")item["primaryExecutable"]=toUtf8((p/L"Games"/L"1"/L"replacement.exe").wstring());
+                        if(kind!="missing")plan["items"].push_back(item);
+                        if(kind=="duplicate"){
+                            item["primaryExecutable"]=toUtf8((p/L"Games"/L"1"/L"other.exe").wstring());
+                            plan["items"].push_back(item);
+                        }
+                        text(statePath,R"({"absent":[],"calls":[]})");
+                        text(control,json{{"stdout","STEAM_ACCOUNTS_STATUS: current\nACCOUNTS_WRITE_CONFIRMED: true\nSTEAM_ACCOUNTS_JSON: "+accounts.dump()+"\n"},
+                            {"deleteResumePort",true},{"planResult",plan},{"planExit",kind=="read-error"?23:0}}.dump());
+                        const bool blockSummary=kind=="summary-write-blocked";
+                        const bool breakSnapshot=kind=="invalid-snapshot-source";
+                        bool faultReached=false;
+                        struct ResetMoveFault {~ResetMoveFault(){hostMoveFault={};}} resetMoveFault;
+                        if(blockSummary||breakSnapshot)hostMoveFault=[&](const auto&,const auto& destination)->DWORD{
+                            if(fs::path(destination).filename()!=all.filename()) return ERROR_SUCCESS;
+                            faultReached=true;
+                            if(breakSnapshot){text(g_dataRoot/L"state"/L"library-scan.json","[]");return ERROR_SUCCESS;}
+                            return ERROR_WRITE_FAULT;
+                        };
+                        const auto result=executeWorkspaceCommand("deleteFromSteam",batch);
+                        const auto state=readJson(statePath,json::object());
+                        const auto warning=jsonStringOr(result,"steamAccountWriteWarning");
+                        const bool passed=jsonBoolOr(result,"steamRemovalViewStale")== (kind!="clean"&&!blockSummary)&&
+                            result.contains("steamRemovalPartial")&&!jsonBoolOr(result,"steamRemovalPartial")&&
+                            (blockSummary||breakSnapshot)==faultReached&&(warning.find("单账户回执仍有效")!=std::string::npos)==blockSummary&&
+                            jsonBoolOr(result,"steamWriteViewUnavailable")==breakSnapshot&&
+                            jsonArrayOr(state,"absent").size()==2&&jsonArrayOr(state,"calls").size()==4;
+                        rows.push_back({{"variant",kind},{"passed",passed},{"stale",result.value("steamRemovalViewStale",false)},
+                            {"planError",result.value("steamPlanError",json())},{"writes",state["absent"]},{"warning",warning},{"faultReached",faultReached},
+                            {"viewUnavailable",jsonBoolOr(result,"steamWriteViewUnavailable")}});safe=safe&&passed;
+                    }
+                    writeJsonWithLocalBackup(p/L"delete-batch-readback-observed.json",{{"rows",rows}},false);
+                    check(rows.size()==9&&safe&&admissionProcesses==0&&admissionNetwork==0&&admissionShell==0,"Batch delete readback or summary failure lost the confirmed result");return;
+                }
+                if(combinedRemovalRescan||combinedLocalFailure){
+                    struct RestoreFacts {~RestoreFacts(){ownedAddPartialSteamFacts=false;SetEnvironmentVariableW(L"YMCC_MANUAL_REMOVAL_FIXTURE_ROOT",nullptr);}} restoreFacts;
+                    check(!GetEnvironmentVariableW(L"YMCC_MANUAL_REMOVAL_FIXTURE_ROOT",nullptr,0),"Removal fixture env must be unset");
+                    ownedAddPartialSteamFacts=true;
+                    SetEnvironmentVariableW(L"YMCC_MANUAL_REMOVAL_FIXTURE_ROOT",p.c_str());
+                    const auto directory=f.cache["items"][0]["gameDirectory"],exe=f.cache["items"][0]["primaryExecutable"];
+                    const auto config=g_dataRoot/L"config"/L"library-config.json";
+                    auto settings=readJson(config,json::object());settings["manualGameDirectories"]=json::array({directory});
+                    writeJsonWithLocalBackup(config,settings,false);
+                    text(p/L"remove-request.json",json{{"directory",directory},{"expectedPrimary",exe},{"removedKeys",json::array()},{"reject",combinedLocalFailure}}.dump());
+                    text(statePath,R"({"absent":[],"calls":[]})");
+                    text(control,json{{"stdout","STEAM_ACCOUNTS_STATUS: current\nACCOUNTS_WRITE_CONFIRMED: true\nSTEAM_ACCOUNTS_JSON: "+accounts.dump()+"\n"},
+                        {"deleteResumePort",true},{"pipelineScanPort",true},{"scanExit",36}}.dump());
+                    const json removal={{"gameDirectory",directory},{"expectedPrimaryExecutable",exe},{"removeSteamShortcut",true}};
+                    if(combinedLocalFailure){
+                        const auto inventory=g_dataRoot/L"state"/L"library-scan.json";
+                        const auto priorConfig=bytes(config),priorInventory=bytes(inventory);
+                        std::string error;
+                        try{executeWorkspaceCommand("removeGame",removal);}catch(const std::exception& e){error=e.what();}
+                        const auto state=readJson(statePath,json::object());
+                        const bool scanInvoked=std::any_of(fs::directory_iterator(g_dataRoot),fs::directory_iterator{},[](const auto& entry){return entry.path().filename().wstring().starts_with(L"pipeline-scan-call-");});
+                        writeJsonWithLocalBackup(p/L"combined-removal-local-failure-observed.json",{{"error",error},{"workerState",state},{"scanInvoked",scanInvoked}},false);
+                        check(error.find("Steam 快捷方式已确认移除，但本地记录删除未确认")!=std::string::npos&&error.find("owned removal rejected before write")!=std::string::npos&&
+                            jsonArrayOr(state,"calls").size()==4&&jsonArrayOr(state,"absent")==json::array({"1001","1002"})&&fs::exists(all)&&!scanInvoked&&
+                            bytes(config)==priorConfig&&bytes(inventory)==priorInventory&&admissionProcesses==0&&admissionNetwork==0&&admissionShell==0,
+                            "Local failure concealed completed Steam removal or replayed a write");return;
+                    }
+                    const auto result=executeWorkspaceCommand("removeGame",removal);
+                    const auto state=readJson(statePath,json::object());
+                    writeJsonWithLocalBackup(p/L"combined-removal-rescan-observed.json",{{"result",result},{"workerState",state}},false);
+                    check(jsonBoolOr(result,"steamRemovalViewStale")&&jsonStringOr(result,"steamPlanError").find("owned directory scan failed")!=std::string::npos&&
+                        jsonArrayOr(jsonObjectOr(result,"library"),"games").empty()&&
+                        jsonArrayOr(jsonObjectOr(result,"config"),"manualGameDirectories").empty()&&fs::exists(all)&&
+                        jsonArrayOr(state,"calls").size()==4&&jsonArrayOr(state,"absent")==json::array({"1001","1002"})&&
+                        admissionProcesses==0&&admissionNetwork==0&&admissionShell==0,"Confirmed combined removal did not survive the rescan failure");return;
+                }
+                if(combinedRemovalFence){
+                    struct ResetFacts {~ResetFacts(){ownedDeleteUnknownSteamPresence=false;}} resetFacts;
+                    ownedDeleteUnknownSteamPresence=true;
+                    const auto inventory=g_dataRoot/L"state"/L"library-scan.json";
+                    const auto config=g_dataRoot/L"config"/L"library-config.json";
+                    const auto directory=f.cache["items"][0]["gameDirectory"],exe=f.cache["items"][0]["primaryExecutable"];
+                    auto settings=readJson(config,json::object());settings["manualGameDirectories"]=json::array({directory});
+                    writeJsonWithLocalBackup(config,settings,false);
+                    const auto originalConfig=bytes(config),originalInventory=bytes(inventory);
+                    for(bool fromCard:{false,true})for(const std::string_view fault:{"worker-error","valid-plan","no-exit-authorization"}){
+                        const bool authorized=fault!="no-exit-authorization";
+                        text(statePath,R"({"absent":[],"calls":[]})");
+                        text(control,json{{"stdout","STEAM_ACCOUNTS_STATUS: current\nACCOUNTS_WRITE_CONFIRMED: true\nSTEAM_ACCOUNTS_JSON: "+accounts.dump()+"\n"},
+                            {"deleteResumePort",true},{"rejectPlanAccount",fault=="worker-error"?"1002":""}}.dump());
+                        std::string error;
+                        try{executeWorkspaceCommand("removeGame",{{"gameDirectory",directory},{"expectedPrimaryExecutable",exe},
+                            {"fromLibraryCard",fromCard},{"removeSteamShortcut",true},{"forceCloseSteam",authorized}});}
+                        catch(const std::exception& failure){error=failure.what();}
+                        const auto state=readJson(statePath,json::object()),calls=jsonArrayOr(state,"calls");
+                        const bool passed=error.find(fault=="worker-error"?"owned account delete plan refused":"steam-process-unknown")!=std::string::npos&&
+                            error.find("自定义游戏库记录仍保留")!=std::string::npos&&calls.size()==(authorized?2u:0u)&&
+                            std::all_of(calls.begin(),calls.end(),[](const json& call){return jsonBoolOr(call,"plan");})&&
+                            jsonArrayOr(state,"absent").empty()&&!fs::exists(all)&&bytes(config)==originalConfig&&bytes(inventory)==originalInventory;
+                        rows.push_back({{"fromCard",fromCard},{"fault",fault},{"passed",passed},{"error",error},{"calls",calls}});safe=safe&&passed;
+                    }
+                    writeJsonWithLocalBackup(p/L"combined-removal-fence-observed.json",{{"rows",rows}},false);
+                    check(rows.size()==6&&safe&&admissionProcesses==0&&admissionNetwork==0&&admissionShell==0,"Combined removal crossed an invalid plan or unknown Steam presence");return;
+                }
+                if(deletePlanBeforeClose){
+                    struct ResetFacts {~ResetFacts(){ownedDeleteUnknownSteamPresence=false;}} resetFacts;
+                    ownedDeleteUnknownSteamPresence=true;
+                    for(bool batch:{false,true})for(const std::string_view fault:{"worker-error","missing","invalid","duplicate","none"}){
+                        auto captured=request;
+                        captured["selectionMode"]="all-steam-accounts";
+                        if(batch)captured["expectedDeletePrimaries"]=json::array({{{"gameDirectory",f.cache["items"][0]["gameDirectory"]},{"primaryExecutable",f.cache["items"][0]["primaryExecutable"]}}});
+                        else captured["expectedPrimaryExecutable"]=f.cache["items"][0]["primaryExecutable"];
+                        text(statePath,R"({"absent":[],"calls":[]})");
+                        text(control,json{{"stdout","STEAM_ACCOUNTS_STATUS: current\nACCOUNTS_WRITE_CONFIRMED: true\nSTEAM_ACCOUNTS_JSON: "+accounts.dump()+"\n"},
+                            {"deleteResumePort",true},{"rejectPlanAccount",fault=="worker-error"?"1002":""},{"deleteSelectionFault",fault}}.dump());
+                        std::string error;
+                        try{executeWorkspaceCommand("deleteFromSteam",captured);}catch(const std::exception& failure){error=failure.what();}
+                        const auto state=readJson(statePath,json::object()),calls=jsonArrayOr(state,"calls");
+                        const auto expected=fault=="worker-error"?"owned account delete plan refused":fault=="missing"?"无法确认 Steam 删除计划":
+                            fault=="invalid"?"Steam 删除计划回执无效":fault=="duplicate"?"Steam 删除计划回执重复":"steam-process-unknown";
+                        const bool passed=error.find(expected)!=std::string::npos&&
+                            calls.size()==2&&jsonStringOr(calls[0],"account")=="1001"&&jsonStringOr(calls[1],"account")=="1002"&&
+                            jsonBoolOr(calls[0],"plan")&&jsonBoolOr(calls[1],"plan")&&jsonArrayOr(state,"absent").empty()&&!fs::exists(all);
+                        rows.push_back({{"batch",batch},{"fault",fault},{"passed",passed},{"error",error},{"calls",calls}});safe=safe&&passed;
+                    }
+                    writeJsonWithLocalBackup(p/L"delete-plan-before-close-observed.json",{{"rows",rows}},false);
+                    check(rows.size()==10&&safe&&admissionProcesses==0&&admissionNetwork==0&&admissionShell==0,"Removal did not plan all accounts before the Steam exit gate");return;
+                }
+                if(deletePrimaryFence){
+                    struct ResetFacts {~ResetFacts(){ownedAddPartialSteamFacts=false;}} resetFacts;
+                    ownedAddPartialSteamFacts=true; // Explicit fixture-only public absence.
+                    const auto inventory=g_dataRoot/L"state"/L"library-scan.json";
+                    const auto scan=bytes(inventory),exe=jsonStringOr(f.cache["items"][0],"primaryExecutable");
+                    const auto replacement=p/L"Games"/L"0"/L"replacement.exe";text(replacement,"owned replacement; not executable");
+                    for(const auto* phase:{"plan","commit"}){
+                        text(inventory,scan);text(statePath,R"({"absent":[],"calls":[]})");
+                        text(control,json{{"stdout","STEAM_ACCOUNTS_STATUS: current\nACCOUNTS_WRITE_CONFIRMED: true\nSTEAM_ACCOUNTS_JSON: "+accounts.dump()+"\n"},
+                            {"deleteResumePort",true},{"driftAt",phase},{"replacementExe",toUtf8(replacement.wstring())}}.dump());
+                        std::string error;
+                        try{executeWorkspaceCommand("removeGame",{{"gameDirectory",f.cache["items"][0]["gameDirectory"]},
+                            {"expectedPrimaryExecutable",exe},{"fromLibraryCard",true},{"removeSteamShortcut",true}});}
+                        catch(const std::exception& failure){error=failure.what();}
+                        const auto state=readJson(statePath,json::object());const auto calls=jsonArrayOr(state,"calls");
+                        const auto after=readJson(inventory,json::object());const bool driftDuringPlan=std::string_view(phase)=="plan";
+                        const bool passed=error.find("owned primary changed")!=std::string::npos&&calls.size()==(driftDuringPlan?1:3)&&
+                            std::all_of(calls.begin(),calls.end(),[&](const json& call){return jsonStringOr(call,"expectedPrimary")==exe;})&&
+                            jsonArrayOr(state,"absent").empty()&&!fs::exists(all)&&jsonArrayOr(after,"games").size()==1&&
+                            jsonStringOr(after["games"][0],"primaryExecutable")==toUtf8(replacement.wstring());
+                        rows.push_back({{"phase",phase},{"passed",passed},{"error",error},{"calls",calls},{"simulatedDeleted",state["absent"]}});safe=safe&&passed;
+                    }
+                    writeJsonWithLocalBackup(p/L"delete-captured-primary-observed.json",{{"rows",rows}},false);
+                    check(safe&&admissionProcesses==0&&admissionNetwork==0&&admissionShell==0,"Combined deletion lost the confirmed executable before account write");return;
+                }
                 for(const auto* label:{"partial-then-user-retry","all-already-absent","first-account-failure"}){
                     const std::string kind=label;std::error_code ignored;fs::remove(all,ignored);json state={{"absent",kind=="all-already-absent"?json::array({"1001","1002"}):json::array()},{"calls",json::array()}};writeJsonWithLocalBackup(statePath,state,false);
                     const std::string fail=kind=="partial-then-user-retry"?"1002":kind=="first-account-failure"?"1001":"";text(control,json{{"stdout","STEAM_ACCOUNTS_STATUS: current\nACCOUNTS_WRITE_CONFIRMED: true\nSTEAM_ACCOUNTS_JSON: "+accounts.dump()+"\n"},{"deleteResumePort",true},{"failAccount",fail}}.dump());
@@ -2220,9 +2679,9 @@ int wmain(int argc,wchar_t** argv) {
             if(variantSize&&variantSize<64&&std::wstring(variant)==L"active-account"){
                 const auto f=snapshotCacheFixture(p,3);const auto savedTarget=steamTargetSnapshot();const auto savedWorker=g_worker,savedLab=g_labRoot;
                 const auto allowed=manualEnrichmentFixtureWorker;wchar_t env[32768]{};const auto envSize=GetEnvironmentVariableW(L"YMCC_ACCOUNT_RECEIPT_FIXTURE_ROOT",env,32768);
-                struct Restore {json target;fs::path worker,lab;std::wstring allowed,env;~Restore(){activeAccountFixture=false;activeAccountWrongType=false;activeAccountRoot.clear();setSteamTarget(target);g_worker=worker;g_labRoot=lab;manualEnrichmentFixtureWorker=allowed;SetEnvironmentVariableW(L"YMCC_ACCOUNT_RECEIPT_FIXTURE_ROOT",env.empty()?nullptr:env.c_str());}} restore{savedTarget,savedWorker,savedLab,allowed,envSize&&envSize<32768?env:L""};
+                struct Restore {json target;fs::path worker,lab;std::wstring allowed,env;~Restore(){ownedAddPartialSteamFacts=false;activeAccountFixture=false;activeAccountWrongType=false;activeAccountRoot.clear();setSteamTarget(target);g_worker=worker;g_labRoot=lab;manualEnrichmentFixtureWorker=allowed;SetEnvironmentVariableW(L"YMCC_ACCOUNT_RECEIPT_FIXTURE_ROOT",env.empty()?nullptr:env.c_str());}} restore{savedTarget,savedWorker,savedLab,allowed,envSize&&envSize<32768?env:L""};
                 SetEnvironmentVariableW(L"YMCC_ACCOUNT_RECEIPT_FIXTURE_ROOT",g_dataRoot.c_str());g_worker=selfExecutable();manualEnrichmentFixtureWorker=g_worker.wstring();initializeWorkerProcessJob();
-                const auto steam=p/L"Steam";activeAccountFixture=true;json rows=json::array();bool safe=true;
+                const auto steam=p/L"Steam";ownedAddPartialSteamFacts=true;activeAccountFixture=true;json rows=json::array();bool safe=true;
                 const auto account=[&](const std::string& id,const fs::path& root){return json{{"accountId",id},{"steamRoot",toUtf8(root.wstring())},{"shortcutsVdf",toUtf8((root/L"userdata"/toWide(id)/L"config"/L"shortcuts.vdf").wstring())},{"readError",nullptr}};};
                 const auto history=account("22202",steam),current=account("89250578",steam);
                 const auto plan=[&](const json& acct,bool joined){auto value=f.cache;value["accountId"]=acct["accountId"];value["shortcutsVdf"]=acct["shortcutsVdf"];value["summary"]["alreadyInSteam"]=joined?3:0;for(auto& row:value["items"])row["status"]=joined?"already-in-steam":"ready-to-add";return value;};
@@ -2239,10 +2698,65 @@ int wmain(int argc,wchar_t** argv) {
                     const bool passed=result["steamPlanError"].is_null()&&jsonStringOr(result["steamPlan"],"accountId")==expected&&owned==expectedCurrent;
                     rows.push_back({{"mode",mode},{"expectedAccount",expected},{"actualAccount",jsonStringOr(result["steamPlan"],"accountId")},{"owned",owned},{"passed",passed}});safe=safe&&passed;
                 }
+                const auto ownedCurrent = plan(current, true), removedCurrent = plan(current, false), ownedOther = plan(history, true);
+                auto completed = ownedCurrent;
+                completed["mode"] = "steam-library-add-commit";
+                completed["committed"] = true;
+                auto receipt = completed;
+                receipt["mode"] = "steam-library-add-commit-all-accounts";
+                receipt["allSteamAccounts"] = true;
+                receipt["accountResults"] = json::array({completed});
+                const auto receiptPath = g_dataRoot/L"state"/L"last-steam-add-all-accounts.json";
+                const auto publishPlans = [&](const json& report) {
+                    text(g_dataRoot/L"account-receipt-worker.json",json{{"stdout","STEAM_ACCOUNTS_STATUS: current\nACCOUNTS_WRITE_CONFIRMED: true\nSTEAM_ACCOUNTS_JSON: "+report.dump()+"\n"},
+                        {"planResult",ownedOther},{"plansByAccount",{{"22202",ownedOther},{"89250578",removedCurrent}}}}.dump());
+                };
+                const json report{{"schemaVersion",1},{"steamStatus","ready"},{"accounts",json::array({history,current})}};
+                for (const auto* mode : {"offline-reopen-deleted-current", "offline-reopen-unreadable-current", "live-account-overrides-receipt",
+                        "offline-newer-plan-selects-other-account", "offline-older-plan-does-not-override-receipt", "live-account-overrides-newer-plan"}) {
+                    const std::string label = mode;
+                    const bool unreadable = label == "offline-reopen-unreadable-current";
+                    const bool live = label == "live-account-overrides-receipt";
+                    const bool offlineNewer = label == "offline-newer-plan-selects-other-account";
+                    const bool offlineOlder = label == "offline-older-plan-does-not-override-receipt";
+                    const bool liveOverrides = label == "live-account-overrides-newer-plan";
+                    setSteamTarget(json::object());
+                    rememberSteamPlanReadTarget(json::object(), steamTargetSnapshot());
+                    activeAccountUser = live ? 22202 : liveOverrides ? 89250578 : 0;
+                    activeAccountRoot = steam.wstring();
+                    auto priorPlan = unreadable ? ownedCurrent : offlineNewer ? plan(history, false) : ownedOther;
+                    auto priorReceipt = receipt;
+                    if (offlineNewer || offlineOlder || liveOverrides) {
+                        priorPlan["createdAt"] = offlineOlder ? 1000 : 3000;
+                        priorReceipt["createdAt"] = 2000;
+                    }
+                    text(receiptPath, priorReceipt.dump());
+                    text(workspacePlanPath(), priorPlan.dump());
+                    auto observed = report;
+                    if (unreadable) {
+                        auto unavailable = current; unavailable["readError"] = "sharing violation";
+                        observed["accounts"] = json::array({history});
+                        observed["unavailableAccounts"] = json::array({unavailable});
+                        observed["partialAccounts"] = true;
+                    }
+                    publishPlans(observed);
+                    const auto result = executeWorkspaceCommand("plan", json::object());
+                    const auto cached = workspaceSnapshot(false);
+                    const auto expectedAccount = live || offlineNewer ? "22202" : "89250578";
+                    const bool owned = steamPlanItemAlreadyOwned(result["steamPlan"]["items"][0]);
+                    const bool ownedOnNextRead = steamPlanItemAlreadyOwned(cached["steamPlan"]["items"][0]);
+                    const bool passed = jsonStringOr(result["steamPlan"], "accountId") == expectedAccount &&
+                        jsonStringOr(cached["steamPlan"], "accountId") == expectedAccount && owned == (unreadable || live || offlineNewer) &&
+                        ownedOnNextRead == owned && result["steamPlanError"].is_null() == !unreadable;
+                    rows.push_back({{"mode",mode},{"expectedAccount",expectedAccount},{"actualAccount",jsonStringOr(result["steamPlan"],"accountId")},
+                        {"owned",owned},{"ownedOnNextRead",ownedOnNextRead},{"passed",passed}});
+                    safe = safe && passed;
+                }
                 writeJsonWithLocalBackup(p/L"active-account-observed.json",{{"rows",rows},{"scope","actual Host workspaceSnapshot, registry-read port, original account/plan subprocess/pipe/Job; fake immutable Worker plans, no real Steam or registry writes"}},false);
-                check(rows.size()==9&&safe,"Default plan used historical or foreign Steam account");return;
+                check(rows.size()==15&&safe,"Default plan used historical or foreign Steam account");return;
             }
-            if(variantSize&&variantSize<64&&std::wstring(variant)==L"shipping-plan-worker"){
+            const bool shippingReopen=variantSize&&variantSize<64&&std::wstring(variant)==L"shipping-plan-reopen";
+            if(shippingReopen||(variantSize&&variantSize<64&&std::wstring(variant)==L"shipping-plan-worker")){
                 wchar_t workerValue[32768]{};const auto workerSize=GetEnvironmentVariableW(L"YMCC_SHIPPING_PLAN_WORKER",workerValue,32768);
                 check(workerSize&&workerSize<32768,"Shipping plan Worker must be explicit");
                 const auto shipping=fs::absolute(workerValue);
@@ -2252,13 +2766,56 @@ int wmain(int argc,wchar_t** argv) {
                 std::vector<std::pair<std::wstring,std::wstring>> saved;
                 for(const auto* name:{L"YEMAN_STEAM_BIG_PICTURE_DATA_ROOT",L"YEMAN_GAME_WHITELIST_PATH",L"YEMAN_PLAYER_BLACKLIST_PATH"}){wchar_t value[32768]{};const auto n=GetEnvironmentVariableW(name,value,32768);check(n<32768,"Owned environment too long");saved.push_back({name,n?value:L""});}
                 struct Restore {fs::path worker;json target;std::wstring allowed;std::vector<std::pair<std::wstring,std::wstring>> saved;~Restore(){g_worker=worker;setSteamTarget(target);manualEnrichmentFixtureWorker=allowed;for(const auto& [name,value]:saved)SetEnvironmentVariableW(name.c_str(),value.empty()?nullptr:value.c_str());}} restore{previousWorker,previousTarget,previousAllowed,saved};
-                const auto f=snapshotCacheFixture(p,0);const auto steam=p/L"Steam",vdf=steam/L"userdata"/L"1001"/L"config"/L"shortcuts.vdf";
+                const auto f=snapshotCacheFixture(p,shippingReopen?1:0);const auto steam=p/L"Steam",vdf=steam/L"userdata"/L"1001"/L"config"/L"shortcuts.vdf";
                 text(steam/L"steam.exe","owned inert marker, never executed");const char emptyVdf[]={0,'s','h','o','r','t','c','u','t','s',0,8,8};text(vdf,std::string(emptyVdf,sizeof emptyVdf));const auto beforeVdf=bytes(vdf);
                 const auto dataIdentity=bytes(g_dataRoot/L"data-root.json");const auto scanPath=g_dataRoot/L"state"/L"library-scan.json";
                 const auto scanBytes=bytes(scanPath);const auto white=p/L"owned-whitelist.txt",black=p/L"owned-blacklist.txt";
                 text(white,"manual-whitelist-stays\n");text(black,"manual-blacklist-stays\n");const auto whiteBytes=bytes(white),blackBytes=bytes(black);
                 SetEnvironmentVariableW(L"YEMAN_STEAM_BIG_PICTURE_DATA_ROOT",g_dataRoot.c_str());SetEnvironmentVariableW(L"YEMAN_GAME_WHITELIST_PATH",white.c_str());SetEnvironmentVariableW(L"YEMAN_PLAYER_BLACKLIST_PATH",black.c_str());
                 g_worker=shipping;manualEnrichmentFixtureWorker=shipping.wstring();initializeWorkerProcessJob();json observations=json::array();
+                if(shippingReopen){
+                    const auto makeShortcut=[&](unsigned appId){
+                        auto raw=beforeVdf.substr(0,beforeVdf.size()-2);
+                        const auto key=[&](char kind,const char* name){raw+=kind;raw+=name;raw+='\0';};
+                        const auto field=[&](const char* name,const std::string& value){key(1,name);raw+=value;raw+='\0';};
+                        key(0,"0");key(2,"appid");for(unsigned i=0;i<4;++i)raw+=static_cast<char>((appId>>(i*8))&255);
+                        field("appname","Owned pre-existing card");field("exe","\""+jsonStringOr(f.cache["items"][0],"primaryExecutable")+"\"");
+                        field("StartDir",jsonStringOr(f.cache["items"][0],"gameDirectory"));raw.append(3,8);return raw;
+                    };
+                    const auto current=steamTargetSnapshot();const auto otherVdf=steam/L"userdata"/L"1002"/L"config"/L"shortcuts.vdf";
+                    auto other=current;other["accountId"]="1002";other["shortcutsVdf"]=toUtf8(otherVdf.wstring());
+                    const auto card=makeShortcut(0x80001234),otherCard=makeShortcut(0x80005678);
+                    text(vdf,card);text(otherVdf,otherCard);
+                    const auto overrides=g_dataRoot/L"config"/L"manual-overrides.json";
+                    const auto overridesBytes=bytes(overrides),coverBytes=bytes(f.png);
+                    const auto verify=[&](const char* name,const json& snapshot,const char* account,bool owned,bool cached){
+                        const auto items=jsonArrayOr(snapshot["steamPlan"],"items");
+                        const bool passed=snapshot["steamPlanError"].is_null()&&jsonBoolOr(snapshot,"steamPlanCacheOnly")==cached&&
+                            snapshot["steamPlan"].contains("steamRunning")&&snapshot["steamPlan"]["steamRunning"].is_null()&&
+                            jsonStringOr(snapshot["steamPlan"],"accountId")==account&&items.size()==1&&steamPlanItemAlreadyOwned(items.front())==owned&&
+                            snapshot["library"]["games"].size()==1&&bytes(scanPath)==scanBytes&&bytes(overrides)==overridesBytes&&bytes(f.png)==coverBytes;
+                        observations.push_back({{"name",name},{"expectedAccount",account},{"expectedOwned",owned},{"cacheOnly",cached},{"passed",passed},{"plan",snapshot["steamPlan"]},{"planError",snapshot["steamPlanError"]}});
+                        writeJsonWithLocalBackup(p/L"shipping-reopen-observations.json",{{"observations",observations},{"actualWorker",toUtf8(shipping.wstring())}},false);
+                        check(passed,"Shipping plan reuse/readback changed membership or local records incorrectly");
+                    };
+                    verify("current-card-before-external-delete",executeWorkspaceCommand("startup",json::object()),"1001",true,false);
+                    text(vdf,beforeVdf); // Emulate Steam saving the removed card outside the library.
+                    verify("local-cache-is-not-a-reread",workspaceSnapshot(false),"1001",true,true);
+                    verify("current-account-on-reopen",executeWorkspaceCommand("startup",json::object()),"1001",false,false);
+                    verify("local-state-after-reopen",workspaceSnapshot(false),"1001",false,true);
+                    setSteamTarget(other);
+                    verify("other-account-still-owns-its-card",executeWorkspaceCommand("startup",json::object()),"1002",true,false);
+                    const auto refused=runWorker({L"--commit-add-library-to-steam",L"--steam-root",steam.wstring(),L"--account",L"1001",
+                        L"--confirm-steam-closed",L"--output",(g_dataRoot/L"state"/L"commit-refused.json").wstring()});
+                    check(refused.exitCode!=0&&refused.output.find("[steam-process-unknown]")!=std::string::npos&&
+                        !fs::exists(g_dataRoot/L"state"/L"commit-refused.json"),"Missing public facts authorized a Steam write");
+                    observations.push_back({{"name","unknown-presence-commit-refused"},{"passed",true},{"exitCode",refused.exitCode},{"output",refused.output}});
+                    writeJsonWithLocalBackup(p/L"shipping-reopen-observations.json",{{"observations",observations},{"actualWorker",toUtf8(shipping.wstring())}},false);
+                    check(bytes(vdf)==beforeVdf&&bytes(otherVdf)==otherCard&&bytes(white)==whiteBytes&&bytes(black)==blackBytes&&
+                        bytes(g_dataRoot/L"data-root.json")==dataIdentity&&g_activeProcess==nullptr&&admissionProcesses==0&&admissionNetwork==0&&admissionShell==0,
+                        "Shipping reopen changed fake Steam/manual rules, retained a worker, or attempted an unowned port");
+                    return;
+                }
                 const auto verify=[&](const char* name,bool expected){const auto snapshot=workspaceSnapshot(true);const bool confirmed=snapshot["steamPlanError"].is_null();
                     observations.push_back({{"name",name},{"confirmed",confirmed},{"error",snapshot["steamPlanError"]},{"mode",jsonStringOr(snapshot["steamPlan"],"mode")}});
                     check(confirmed==expected,"Shipping Worker plan result/receipt did not match expected boundary");
@@ -2796,6 +3353,77 @@ int wmain(int argc,wchar_t** argv) {
         test("gpu-utility-frame-failures-do-not-reload-or-close-editor",[](const auto&){for(const auto kind:{COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED})check(!workspaceWebViewFailureNeedsRecovery(kind),"Resource subprocess warning escalated to whole-window recovery");});
         test("actual-browser-renderer-failures-still-recover",[](const auto&){for(const auto kind:{COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE})check(workspaceWebViewFailureNeedsRecovery(kind),"Fatal WebView process failure ignored");});
 
+        test("maximized-workspace-uses-monitor-work-area",[](const auto& p){
+            const auto monitor=MonitorFromPoint(POINT{},MONITOR_DEFAULTTOPRIMARY);
+            MONITORINFO info{sizeof(info)};
+            check(GetMonitorInfoW(monitor,&info)!=FALSE,"Cannot read fixture monitor work area");
+            const auto& screen=info.rcMonitor;
+            const auto& work=info.rcWork;
+            constexpr DWORD style=WS_POPUP|WS_THICKFRAME|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_SYSMENU|WS_CLIPCHILDREN;
+            struct HiddenWindow {HWND value;~HiddenWindow(){if(value)DestroyWindow(value);}} window{CreateWindowExW(
+                WS_EX_APPWINDOW,L"STATIC",L"owned work area fixture",style,work.left+20,work.top+20,640,480,
+                nullptr,nullptr,GetModuleHandleW(nullptr),nullptr)};
+            check(window.value&&!IsWindowVisible(window.value),"Expected a hidden fixture window");
+            const auto position=[&](UINT flags){
+                WINDOWPOS next{window.value,nullptr,screen.left,screen.top,screen.right-screen.left,screen.bottom-screen.top,flags};
+                windowProcedure(window.value,WM_WINDOWPOSCHANGING,0,reinterpret_cast<LPARAM>(&next));
+                return next;
+            };
+            constexpr UINT flags=SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOSENDCHANGING;
+            // DefWindowProc may constrain a thick frame; compare with its own
+            // result rather than assuming the ordinary geometry is unchanged.
+            WINDOWPOS baseline{window.value,nullptr,screen.left,screen.top,screen.right-screen.left,screen.bottom-screen.top,flags};
+            DefWindowProcW(window.value,WM_WINDOWPOSCHANGING,0,reinterpret_cast<LPARAM>(&baseline));
+            const auto ordinary=position(flags);
+            check(!IsZoomed(window.value)&&ordinary.x==baseline.x&&ordinary.y==baseline.y&&
+                ordinary.cx==baseline.cx&&ordinary.cy==baseline.cy,"Restored window was forced to fill the work area");
+            SetWindowLongPtrW(window.value,GWL_STYLE,style|WS_MAXIMIZE);
+            check(IsZoomed(window.value)&&!IsWindowVisible(window.value),"Cannot enter hidden maximized fixture state");
+            const auto maximized=position(flags);
+            check(maximized.x==work.left&&maximized.y==work.top&&maximized.cx==work.right-work.left&&
+                maximized.cy==work.bottom-work.top,"Maximized workspace exceeded the monitor work area");
+            constexpr UINT noGeometry=SWP_NOMOVE|SWP_NOSIZE;
+            check((position(flags|noGeometry).flags&noGeometry)==noGeometry,"Non-geometric update changed maximized bounds");
+            writeJsonWithLocalBackup(p/L"maximize-work-area-observed.json",{{"monitor",{screen.left,screen.top,screen.right,screen.bottom}},
+                {"workArea",{work.left,work.top,work.right,work.bottom}},
+                {"maximizedBounds",{maximized.x,maximized.y,maximized.x+maximized.cx,maximized.y+maximized.cy}},
+                {"visible",IsWindowVisible(window.value)!=FALSE}},false);
+        });
+        test("retired-webview-failure-does-not-restart-recovery",[](const auto& p){
+            const auto window=CreateWindowExW(0,L"STATIC",L"owned WebView recovery fixture",0,0,0,0,0,
+                HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);
+            check(window!=nullptr,"Cannot create isolated message window");
+            const auto savedLab=g_labRoot;
+            const auto savedOptions=g_launchOptions;
+            const auto savedRecoveryCount=g_webviewProcessRecoveries.exchange(0);
+            const auto savedEpoch=g_webviewBindingEpoch.load();
+            const auto savedExitKind=g_hostExitKind;
+            const auto savedExitDetail=g_hostExitDetail;
+            const auto cleanup=[&]{
+                DestroyWindow(window);g_window=nullptr;g_labRoot=savedLab;g_launchOptions=savedOptions;
+                g_webviewProcessRecoveries=savedRecoveryCount;g_webviewBindingEpoch=savedEpoch;
+                g_hostExitKind=savedExitKind;g_hostExitDetail=savedExitDetail;
+            };
+            try{
+                g_window=window;g_labRoot=p/L"no-workspace-ui";
+                g_launchOptions={};g_launchOptions.updateHealthOnly=true;
+                const auto binding=++g_webviewBindingEpoch;
+                const auto failure=[&](uint64_t epoch){
+                    auto* payload=new WorkspaceWebViewFailure{};
+                    payload->binding=epoch;payload->kind=COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+                    payload->exitCode=-1073741819;
+                    windowProcedure(window,WM_WEBVIEW_PROCESS_FAILED,0,reinterpret_cast<LPARAM>(payload));
+                };
+                failure(binding);
+                check(g_webviewProcessRecoveries==1,"First current browser exit did not start recovery");
+                failure(binding);
+                check(g_webviewProcessRecoveries==1,"Retired browser notification restarted recovery before rebind");
+                failure(++g_webviewBindingEpoch);
+                check(g_webviewProcessRecoveries==2,"Newly bound browser exit was not accepted");
+            }catch(...){cleanup();throw;}
+            cleanup();
+        });
+
         test("builtin-steam-tool-direct-id-identify-blocked-before-worker",[](const auto&){
             const json args={{"executable","G:/Fixture/Game.exe"},{"steamId","228980"}};
             mustFail([&]{executeWorkspaceCommand("identifyOne",args);});
@@ -3013,7 +3641,13 @@ int wmain(int argc,wchar_t** argv) {
                 const auto original=tree(data);const json arguments={{"executable",toUtf8(exe.wstring())},{"name","Health must not save"}};
                 bool passed=true;std::string error;json detail=json::object();
                 try{
-                    if(mode=="unknown-root-probe"){std::string failure;check(!probeUpdateHealthDataRoot(failure)&&failure.find("library-data-root-read-only")!=std::string::npos&&tree(data)==original,"Health probe wrote or accepted unknown root");}
+                    if(mode=="unknown-root-probe"){
+                        // Filesystem writability is not authorization to sign a business root.
+                        const auto readiness=hostDataRootReadiness();
+                        const auto view=executeWorkspaceCommand("state",json::object());
+                        detail["rootReason"]=readiness.reason;
+                        check(!readiness.ready&&view.value("readOnly",false)&&tree(data)==original,"Unknown root was accepted or signed");
+                    }
                     else if(mode=="health-views"){
                         for(const auto* command:{"state","startup","openLibrary","mediaState","mediaDownloadStatus","steamAccounts","steamCommitPreflight","uiError"}){
                             const auto result=executeWorkspaceCommand(command,json::object());detail[command]=result;
@@ -3030,7 +3664,10 @@ int wmain(int argc,wchar_t** argv) {
                     }else if(mode=="health-direct-write"){
                         bool denied=false;try{executeWorkspaceCommand("saveManualName",arguments);}catch(const std::exception& e){denied=std::string(e.what()).find("library-update-health-read-only")!=std::string::npos;}check(denied,"Health mode saved ordinary configuration");
                     }else if(mode=="health-root-probe"){
-                        std::string failure;check(probeUpdateHealthDataRoot(failure)&&failure.empty(),"Dedicated writable-root health probe stopped working");
+                        const auto profile=current/L"health.profile";
+                        check(!probeUpdateHealthDataRoot(profile)&&!fs::exists(profile),"Health write check created an unowned profile");
+                        check(fs::create_directory(profile),"Could not create the owned health profile");
+                        check(probeUpdateHealthDataRoot(profile)&&fs::is_empty(profile)&&tree(data)==original,"Isolated health write check failed or left business/profile bytes");
                     }else if(mode=="normal-startup"){
                         try{executeWorkspaceCommand("startup",json::object());}catch(const std::exception& e){detail["inertWorkerError"]=e.what();}check(admissionProcesses>0,"Ordinary startup lost the original Worker/account refresh path");
                     }else if(mode=="normal-save"){

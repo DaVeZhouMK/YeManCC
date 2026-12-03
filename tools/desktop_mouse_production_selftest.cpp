@@ -1,0 +1,503 @@
+#include "../native/mouse_mode_policy.h"
+#include "../native/sleep_power_state.h"
+#include "../native/ymcc_desktop_mouse.h"
+#include "../native/xinput_identity_refresh_policy.h"
+#include <bit>
+#include <cstdlib>
+#include <iostream>
+#include <latch>
+#include <thread>
+
+// Production function bodies are compiled unchanged. These leaves model
+// foreground identity, the shared game's publication and the existing pool.
+using ymcc::sleeppower::SharedPowerV1;
+using ymcc::desktopMouse::Source;
+using ymcc::desktopMouse::Frame;
+struct MsiCanonicalReadProof {
+    std::uint64_t sequence=0,startedTick=0,completedTick=0,power=0,mode=0,sourceRevision=0;
+    unsigned topology=0;
+};
+enum class NativeGameDiscoveryState { Complete, Pending, Unavailable };
+struct NativeGameValveSnapshot {
+    std::uint64_t generation=1,qualificationObservedAt=100,qualificationRulesEpoch=11;
+    std::uint64_t qualificationPower=21,qualificationInventory=31,rulesEpoch=0;
+    NativeGameDiscoveryState discoveryState=NativeGameDiscoveryState::Complete;
+    struct {DWORD pid=0;} game;
+    double lastSeenEpoch=50;
+};
+namespace ymcc::gameInventory {
+    inline constexpr ULONGLONG topologyIntervalMs=5000;
+    inline std::atomic<std::uint64_t> invalidation{31};
+}
+static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveObservation;
+static std::atomic<std::uint64_t> g_desktopMouseBoundary{1},g_desktopMouseSummonUntil{0},g_gameRulesEpoch{11};
+static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
+static std::atomic<bool> g_desktopMouseCursorEvents{true};
+static std::atomic<int> g_mousePolicyMode{2};
+static SharedPowerV1 g_desktopMousePower;
+static ymcc::mousePolicy::Context g_desktopMouseContext;
+static std::atomic<unsigned> g_xinputTopologyEpoch{71},g_xinputSlotIdentityEpoch{81};
+static std::atomic<DWORD> g_xinputSlotReprobeMask{0};
+static std::atomic<std::uint64_t> g_msiFeedbackModeGeneration{91},g_msiMainSourceRevision{92};
+static std::array<ymcc::input::identityRefresh::Slot,4> g_xinputFeedbackIdentity;
+static DWORD g_xinputSlotIdentityResolvedEpoch[4]{};
+static std::array<XINPUT_GAMEPAD,4> g_xinputPads{};
+static std::uint64_t modeledPower=21;
+static std::uint64_t currentPowerGeneration(){return modeledPower;}
+static constexpr ULONGLONG kXInputSlotDiscoveryIntervalMs=100;
+static std::mutex g_inputCaptureGamepadSnapshotMx;
+static struct SharedInputSnapshot {
+    bool live=false;
+    DWORD connectedMask=0;
+    bool readContextStable=false;
+    ULONGLONG readAttemptSequence=0,readStartedTick=0,readPowerGeneration=0,readMsiSourceRevision=0;
+    unsigned readTopologyGeneration=0,readIdentityGeneration=0;
+    SharedPowerV1 sharedPower;
+} g_inputCaptureGamepadSnapshot;
+static std::atomic<bool> g_desktopMouseFeeding{true};
+static std::atomic<int> g_desktopMouseDeadzone{22};
+static std::atomic<std::uint64_t> g_desktopMouseLastHeldSeen{0},g_desktopMouseFeedSession{1};
+static std::mutex g_desktopMouseSampleMx;
+static ymcc::desktopMouse::Inbox g_desktopMouseInbox;
+static ymcc::desktopMouse::SourceFence g_desktopMouseSourceFence;
+static ymcc::desktopMouse::Mapper g_desktopMouseMapper;
+static const auto g_desktopMouseActiveProfile=ymcc::desktopMouse::defaults();
+static bool g_desktopMouseReleaseOwed=false,g_desktopMouseInputActive=false;
+static std::atomic<std::uint64_t> g_desktopMouseArmedAt{100};
+static struct Policy {
+    unsigned samples=0,wakes=0;
+    void desktopSampleReady(){++samples;}
+    void wake(){++wakes;}
+} g_mousePolicy;
+static bool sleepCurrent=true,steam=false,poolReady=true;
+static std::string backend="ymcc";
+static ULONGLONG modeledTick=100;
+static std::uint64_t desktopMouseMotionTime(){return modeledTick*1000;}
+static double wall=50;
+static std::uintptr_t observedWindow=10;
+static DWORD observedPid=20;
+static unsigned offers=0,scans=0;
+static std::function<void()> queued;
+struct Cancellation {
+    explicit operator bool()const{return sleepCurrent;}
+    bool cancelled()const{return !sleepCurrent;}
+    void reset(){}
+};
+static Cancellation g_desktopMousePowerCancellation;
+static Cancellation observeSharedPowerRevocation(const SharedPowerV1&){return {};}
+static bool sharedPowerLifecycleCurrent(const SharedPowerV1& value){return sleepCurrent&&value.generation==21;}
+static bool mouseModeSteamDeckBlocked(){return steam;}
+static std::string mouseModeSelectedBackend(){return backend;}
+static ULONGLONG modelTick(){return modeledTick;}
+static double sgNowEpoch(){return wall;}
+static HWND hwnd(std::uintptr_t n){return reinterpret_cast<HWND>(n);}
+static HWND modelForeground(){return hwnd(observedWindow);}
+static HWND hit=hwnd(30),capture=nullptr,focus=hwnd(30),hitRoot=hwnd(10);
+static HWND menuOwner=nullptr,activePopup=nullptr;
+static DWORD guiFlags=0,cursorFlags=CURSOR_SHOWING;
+static unsigned cursorInfoReads=0;
+static POINT cursor{-100,30},hitPoint{};
+static RECT modeledClip{-500,0,101,101};
+static bool guiReady=true,hasMonitor=true,advancingCursor=false,revokeAtHit=false,remapAtHit=false;
+static unsigned moves=0,cursorReads=0;
+static constexpr DWORD unsafePid=42,shellPid=43;
+static HWND shellWindow=hwnd(50),shellChildRoot=hwnd(51);
+static DWORD modelWindowOwner(HWND window,DWORD* out){
+    const auto pid=window==hwnd(99)||window==hwnd(56)?unsafePid:
+         window>=hwnd(50)&&window<=hwnd(55)?shellPid:observedPid;
+    if(out)*out=pid;
+    return window&&pid?(window==hwnd(61)?2u:1u):0u;
+}
+static HWND modelRoot(HWND window,UINT){return window==hwnd(30)?hitRoot:window==hwnd(55)?shellChildRoot:window;}
+static HWND modelShellWindow(){return shellWindow;}
+static int modelClass(HWND window,wchar_t* out,int capacity){
+    const std::wstring_view name=window==hwnd(60)||window==hwnd(61)?L"#32768":window==hwnd(51)||window==hwnd(56)?L"Shell_TrayWnd":
+        window==hwnd(52)?L"Shell_SecondaryTrayWnd":window==hwnd(53)?L"WorkerW":L"CabinetWClass";
+    if(static_cast<int>(name.size())>=capacity)return 0;
+    name.copy(out,name.size());out[name.size()]=0;return static_cast<int>(name.size());
+}
+static BOOL modelGui(DWORD,GUITHREADINFO* info){
+    info->hwndActive=activePopup?activePopup:modelForeground();info->hwndCapture=capture;info->hwndFocus=focus;
+    info->hwndMenuOwner=menuOwner;info->flags=guiFlags;
+    return guiReady&&info->cbSize==sizeof(*info);
+}
+static BOOL modelCursor(POINT* out){*out=cursor;if(advancingCursor&&++cursorReads>1)++out->x;return TRUE;}
+static BOOL modelCursorInfo(CURSORINFO* out){++cursorInfoReads;out->flags=cursorFlags;return out->cbSize==sizeof(*out);}
+static BOOL modelClip(RECT* out){*out=modeledClip;return TRUE;}
+static HMONITOR modelMonitor(POINT,DWORD){return hasMonitor?reinterpret_cast<HMONITOR>(1):nullptr;}
+static HWND modelHit(POINT point){hitPoint=point;if(revokeAtHit)observedWindow=11;if(remapAtHit)++g_xinputSlotIdentityEpoch;return hit;}
+static BOOL modelSetCursor(int x,int y){cursor={x,y};++moves;return TRUE;}
+static std::vector<ymcc::desktopMouse::Event> injected;
+static int desktopMouseSend(const ymcc::desktopMouse::Event& event){injected.push_back(event);return 1;}
+static bool poolTrySubmitExisting(std::function<void()> work){
+    ++offers;if(!poolReady)return false;queued=std::move(work);return true;
+}
+static struct Detection {
+    void sample(const SharedPowerV1&,std::nullptr_t,const std::function<bool()>& current){if(current())++scans;}
+} detection;
+static Detection& nativeAutomaticGameDetection(){return detection;}
+#define GetTickCount64 modelTick
+#define GetForegroundWindow modelForeground
+#define GetWindowThreadProcessId modelWindowOwner
+#define GetAncestor modelRoot
+#define GetShellWindow modelShellWindow
+#define GetClassNameW modelClass
+#define GetGUIThreadInfo modelGui
+#define GetCursorPos modelCursor
+#define GetCursorInfo modelCursorInfo
+#define GetClipCursor modelClip
+#define MonitorFromPoint modelMonitor
+#define WindowFromPoint modelHit
+#define SetCursorPos modelSetCursor
+#include "desktop_mouse_production.inc"
+
+int main(){
+    unsigned checks=0;
+    auto verify=[&](bool value,const char* what){++checks;if(!value){std::cerr<<what<<'\n';std::exit(1);}};
+    auto deliver=[] {auto work=std::exchange(queued,{});if(work)work();};
+    auto publish=[](const NativeGameValveSnapshot& value){g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(value));};
+    NativeGameValveSnapshot noGame;
+    g_desktopMousePower.generation=21;
+    g_desktopMousePower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+    g_desktopMouseContext.window=observedWindow;g_desktopMouseContext.pid=observedPid;
+    g_desktopMouseContext.desktopBoundary=1;g_desktopMouseContext.desktopInventory=31;
+    g_desktopMouseContext.rulesEpoch=11;
+    g_desktopMouseContext.identityKnown=true;g_desktopMouseContext.classificationKnown=true;
+    verify(!desktopMouseCurrent(),"no snapshot denies ordinary output");
+    g_desktopMouseContext.desktop=true;g_desktopMouseContext.pointerOnly=true;
+    verify(!desktopMouseCurrent(),"no snapshot denies Start11 output");
+    publish(noGame);
+    verify(desktopMouseCurrent(),"empty proof uses qualification rules, not positive target rules");
+    g_desktopMouseContext.desktop=false;
+    verify(!desktopMouseCurrent(),"stable same-process but unclassified new app denied despite fresh proof");
+    g_desktopMouseContext.desktop=true;
+    auto value=noGame;value.discoveryState=NativeGameDiscoveryState::Pending;publish(value);
+    verify(!desktopMouseCurrent(),"pending proof retires active lease");
+    value=noGame;value.game.pid=55;publish(value);
+    verify(!desktopMouseCurrent(),"game in background blocks desktop even if other fields match");
+    publish(noGame);observedWindow=11;verify(!desktopMouseCurrent(),"new foreground cannot receive old output");observedWindow=10;
+    observedPid=21;verify(!desktopMouseCurrent(),"reused window with different owner rejects old output");observedPid=20;
+    sleepCurrent=false;verify(!desktopMouseCurrent(),"sleep cancels output");sleepCurrent=true;
+    steam=true;verify(!desktopMouseCurrent(),"Steam Deck transition cancels output");steam=false;
+    g_desktopMouseSummonUntil=101;verify(!desktopMouseCurrent(),"summon fences output before presentation");g_desktopMouseSummonUntil=0;
+    g_desktopMouseBoundary=2;verify(!desktopMouseCurrent(),"obsolete lease cannot emit");g_desktopMouseBoundary=1;
+    ++g_gameRulesEpoch;verify(!desktopMouseCurrent(),"new rules retire old admission");--g_gameRulesEpoch;
+    ++ymcc::gameInventory::invalidation;value=noGame;++value.qualificationInventory;publish(value);
+    verify(!desktopMouseCurrent(),"new inventory proof cannot revive an old input session");
+    --ymcc::gameInventory::invalidation;publish(noGame);
+    modeledTick=30100;verify(!desktopMouseCurrent(),"old observation expires without another read");modeledTick=100;
+
+    using namespace ymcc::desktopMouse;
+    const Source xbox{71,0,Xbox,81,21,1};
+    const auto xboxSerial=g_desktopMouseSourceFence.publish(xbox,true);
+    const Frame xboxFrame{{},xbox,100,1,true,xboxSerial};
+    const auto dispatch=[&](const Event& event){return desktopMouseDispatch(event,xboxFrame);};
+    const Event move{Event::Move,0,12,1},click{Event::Down,LeftClick},scroll{Event::Wheel,0,0,1},key{Event::Down,Backspace};
+    verify(dispatch(move)==1&&moves==1&&injected.empty()&&cursor.x==-88&&hitPoint.x==cursor.x,
+        "Start11 movement positions cursor at the checked destination without SendInput");
+    verify(!dispatch(key)&&injected.empty(),"Start11 never receives mapped Backspace");
+    verify(dispatch(click)==1&&dispatch(scroll)==1&&injected.size()==2,
+        "Start11 may still receive intentional click and wheel");
+    verify(cursorInfoReads==1,"pointer visibility is sampled once, not for clicks or wheel");
+    cursorFlags=CURSOR_SHOWING|CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+    verify(!dispatch(move)&&!dispatch(move)&&moves==1&&cursorInfoReads==2,"hide event suppresses movement without per-frame reads");
+    cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+    verify(dispatch(move)&&moves==2&&cursorInfoReads==3,"show event restores the next movement");
+    moves=1;
+    guiFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE;menuOwner=hwnd(10);activePopup=capture=hit=hwnd(60);
+    verify(dispatch(move)&&moves==2,"verified same-thread Win32 popup continues receiving movement");
+    activePopup=capture=hit=hwnd(61);
+    verify(!dispatch(move)&&moves==2,"same-process popup in another thread is not trusted");
+    activePopup=capture=hit=hwnd(60);menuOwner=hwnd(99);
+    verify(!dispatch(move)&&moves==2,"foreign menu owner does not override active window validation");
+    activePopup=capture=menuOwner=nullptr;guiFlags=0;moves=1;
+    hit=hwnd(99);
+    verify(!dispatch(move)&&!dispatch(click)&&!dispatch(scroll)&&moves==1&&injected.size()==2,
+        "hovered unclassified game gets no move, click or wheel with shell still foreground");
+    hit=hwnd(30);hitRoot=hwnd(99);
+    verify(!dispatch(click),"shell-owned child embedded in unsafe root cannot be clicked");hitRoot=hwnd(10);
+    focus=hwnd(99);
+    verify(!dispatch(scroll),"wheel denied if alternative focus route is unsafe");focus=hwnd(30);
+    capture=hwnd(99);
+    verify(!dispatch(click)&&!dispatch(move),"foreign capture cannot receive click or drag");capture=hwnd(30);
+    hit=hwnd(99);
+    verify(!dispatch(move),"shell capture does not allow a drag across the game");
+    hit=hwnd(30);capture=nullptr;
+    hasMonitor=false;verify(!dispatch(move),"display gaps do not receive movement");hasMonitor=true;
+    advancingCursor=true;verify(!dispatch(click),"moving physical cursor cancels stale click");advancingCursor=false;
+    guiReady=false;verify(!dispatch(click),"unavailable routing receipt fails closed");guiReady=true;
+    revokeAtHit=true;verify(!dispatch(click),"new foreground between hit test and dispatch fails closed");
+    observedWindow=10;revokeAtHit=false;
+    remapAtHit=true;verify(!dispatch(click),"late remap after the hit test revokes physical-source authorization");
+    remapAtHit=false;--g_xinputSlotIdentityEpoch;
+    const auto outputCount=injected.size();
+    for(const unsigned id:{50u,51u,52u,53u,55u}){
+        cursor={-100,30};hit=hwnd(id);
+        verify(dispatch(move)==1&&cursor.x==-88&&injected.size()==outputCount,
+            "Start menu approach can position the cursor over verified desktop chrome without SendInput");
+        verify(!dispatch(click)&&!dispatch(scroll)&&injected.size()==outputCount,
+            "desktop chrome approach never routes clicks or wheel away from the Start menu");
+    }
+    hit=hwnd(54);verify(!dispatch(move),"Explorer file windows are not Start menu approach surfaces");
+    hit=hwnd(56);verify(!dispatch(move),"a taskbar class owned by another process is not trusted");
+    hit=hwnd(55);shellChildRoot=hwnd(56);verify(!dispatch(move),"foreign root invalidates a shell-owned child");
+    shellChildRoot=hwnd(51);shellWindow=nullptr;verify(!dispatch(move),"no shell owner denies the approach");shellWindow=hwnd(50);
+    capture=hwnd(30);verify(!dispatch(move),"menu capture denies moving across the shell");capture=nullptr;
+    const auto fakeSend=[](const Event&){return 1;};
+    auto heldFrame=xboxFrame;
+    g_desktopMouseMapper.frame(heldFrame,defaults(),true,fakeSend);
+    heldFrame.pad.wButtons=XINPUT_GAMEPAD_A;++heldFrame.tick;
+    g_desktopMouseMapper.frame(heldFrame,defaults(),true,fakeSend);
+    verify(g_desktopMouseMapper.pointerButtonHeld()&&!dispatch(move),"owned button down denies a drag across shell chrome");
+    verify(g_desktopMouseMapper.reset(fakeSend)&&!g_desktopMouseMapper.pointerButtonHeld(),"releasing the owned button restores unheld movement");
+    revokeAtHit=true;verify(!dispatch(move),"approach cannot bypass a changed foreground");revokeAtHit=false;observedWindow=10;
+    value=noGame;value.game.pid=55;publish(value);
+    verify(!dispatch(move),"approach cannot bypass positive game proof");publish(noGame);
+    g_desktopMouseContext.pointerOnly=false;verify(!dispatch(move),"ordinary desktop mode does not inherit the menu approach");
+    g_desktopMouseContext.pointerOnly=true;hit=hwnd(30);
+    --modeledClip.right;cursor.x=98;
+    verify(dispatch(move)==1&&cursor.x==99&&hitPoint.x==99,"clipped coordinates are checked before moving");
+    g_desktopMouseContext.pointerOnly=false;
+    verify(dispatch(key)==1&&injected.back().action==Backspace,"known shell focus receives configured keys");
+    ++g_desktopMouseBoundary;
+    verify(!dispatch(click)&&dispatch({Event::Up,LeftClick})==1&&injected.back().kind==Event::Up,
+        "revocation rejects new input but not owed button release");
+    --g_desktopMouseBoundary;
+    Mapper mapper;
+    Frame frame{{},{1,0,1},100,1,true};const auto profile=defaults();
+    verify(mapper.frame(frame,profile,false,dispatch),"neutral arms the production distributor");
+    frame.pad.wButtons=XINPUT_GAMEPAD_A;frame.tick+=16;
+    verify(mapper.frame(frame,profile,false,dispatch)&&injected.back().kind==Event::Down,"stable shell allows drag start");
+    frame.pad.sThumbLY=-32767;frame.tick+=16;hit=hwnd(99);capture=hwnd(30);
+    const auto beforeBlockedDrag=moves;
+    verify(mapper.frame(frame,profile,false,dispatch)&&moves==beforeBlockedDrag&&mapper.pointerButtonHeld(),
+        "unsafe movement is dropped without disarming a held stick or its button release");
+    frame.pad.wButtons=0;frame.tick+=16;hit=hwnd(30);
+    verify(mapper.frame(frame,profile,false,dispatch)&&moves==beforeBlockedDrag+1&&injected.back().kind==Event::Up,
+        "first safe movement and button release proceed without re-centering");
+
+    using ymcc::input::identityRefresh::Kind;
+    const auto slot=[&](unsigned number,Kind kind,bool pathProvider){
+        auto& entry=g_xinputFeedbackIdentity[number];entry.disconnect();
+        (void)entry.observe({pathProvider,true,false,false,pathProvider?L"known-endpoint":L"",kind,81,81,21,21});
+        g_xinputSlotIdentityResolvedEpoch[number]=81;
+    };
+    const auto read=[&](DWORD mask,bool powerKnown=true,unsigned identity=81){
+        desktopMouseOfferInput(mask,false,{}, {},modeledTick,powerKnown,21,71,identity,g_desktopMouseFeedSession.load());
+    };
+    injected.clear();capture=nullptr;hit=hwnd(30);
+    slot(0,Kind::Physical,false);read(1);desktopMousePump();
+    g_xinputPads[0].wButtons=XINPUT_GAMEPAD_A;read(1);desktopMousePump();
+    verify(injected.empty()&&!g_desktopMouseInputActive,"compatibility-only pathless fallback cannot drive the mapper");
+    slot(0,Kind::Virtual,true);slot(1,Kind::Physical,true);read(3);desktopMousePump();
+    read(3);desktopMousePump();verify(injected.empty(),"held input on a virtual lower slot is never used");
+    g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;read(3);desktopMousePump();
+    verify(injected.size()==1&&injected.back().kind==Event::Down,"positive physical Xbox slot wins over a virtual one");
+    read(0);read(3);desktopMousePump();
+    verify(injected.size()==2&&injected.back().kind==Event::Up,"disconnect and same-slot reconnect release old hold without replay");
+    g_xinputPads[1].wButtons=0;read(3);desktopMousePump();
+    g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;read(3);
+    ++g_xinputSlotIdentityEpoch;desktopMousePump();
+    verify(injected.size()==2,"queued click retired by remap without waiting for the next sample");
+    --g_xinputSlotIdentityEpoch;
+    g_xinputPads[1].wButtons=0;read(3);desktopMousePump();
+    g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;read(3);
+    read(3,false);desktopMousePump();
+    verify(injected.size()==2,"unknown power read retires pending input");
+    read(3,true,80);desktopMousePump();verify(injected.size()==2,"read started on stale mapping is not restamped with new mapping");
+    MsiCanonicalReadProof msi{1,modeledTick,modeledTick,21,91,92,71};
+    const XINPUT_GAMEPAD msiPad{XINPUT_GAMEPAD_A};
+    desktopMouseOfferInput(0,true,{},msi,modeledTick,true,21,71,81,g_desktopMouseFeedSession.load());desktopMousePump();
+    desktopMouseOfferInput(0,true,msiPad,msi,modeledTick,true,21,71,81,g_desktopMouseFeedSession.load());desktopMousePump();
+    verify(injected.size()==3&&injected.back().kind==Event::Down,"existing qualified MSI source can drive desktop without Xbox");
+    ++g_msiMainSourceRevision;
+    desktopMouseOfferInput(0,true,msiPad,msi,modeledTick,true,21,71,81,g_desktopMouseFeedSession.load());desktopMousePump();
+    verify(injected.size()==4&&injected.back().kind==Event::Up,"MSI binding retirement pays owned release without stale down");
+    --g_msiMainSourceRevision;
+    // Stable connected-neutral samples never notify the policy worker repeatedly.
+    g_xinputPads[1].wButtons=0;read(3);desktopMousePump();
+    const auto beforeIdle=g_mousePolicy.samples;
+    for(unsigned i=0;i<10000;++i)read(3);
+    verify(g_mousePolicy.samples==beforeIdle,"qualified neutral sampler adds no wake over 10000 frames");
+
+    g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;
+    read(3);desktopMousePump();
+    verify(injected.size()==5&&injected.back().kind==Event::Down,"armed source owns a button before the power boundary");
+    const auto oldSession=g_desktopMouseFeedSession.load();
+    const auto previousContext=g_desktopMouseContext;
+    sleepCurrent=false;desktopMouseBoundary();desktopMousePump();
+    verify(!g_desktopMouseFeeding&&injected.size()==6&&injected.back().kind==Event::Up,
+        "power cancellation closes the feed and releases an owned button");
+    sleepCurrent=true;
+    g_desktopMouseContext=previousContext;
+    g_desktopMouseContext.desktopBoundary=g_desktopMouseBoundary.load();
+    g_desktopMouseArmedAt=modeledTick;
+    ++g_desktopMouseFeedSession;
+    g_desktopMouseFeeding=true;
+    g_xinputPads[1].wButtons=0;
+    const auto wakeAtResume=g_mousePolicy.samples;
+    desktopMouseOfferInput(3,false,{}, {},modeledTick,true,21,71,81,oldSession);
+    desktopMouseOfferInput(3,false,{}, {},modeledTick,true,21,71,81,0);
+    verify(g_mousePolicy.samples==wakeAtResume,"late reads from the retired or disabled session cannot queue even at the same tick");
+    --modeledTick;read(3);++modeledTick;
+    verify(g_mousePolicy.samples==wakeAtResume,"cached neutral preceding the arm time cannot consume the new session's first edge");
+    read(3);desktopMousePump();
+    verify(g_mousePolicy.samples==wakeAtResume+1,"a fresh identical neutral queues exactly once");
+    g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;read(3);desktopMousePump();
+    verify(injected.size()==7&&injected.back().kind==Event::Down,"first fresh press after neutral survives resume");
+    g_xinputPads[1].wButtons=0;read(3);desktopMousePump();
+    verify(injected.size()==8&&injected.back().kind==Event::Up,"first fresh release settles the press");
+
+    hit=hwnd(99);g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;read(3);
+    g_xinputPads[1].wButtons=0;read(3);desktopMousePump();
+    verify(injected.size()==8,"blocked target receives no queued click");
+    hit=hwnd(30);g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;read(3);desktopMousePump();
+    verify(injected.size()==9&&injected.back().kind==Event::Down,"neutral later in the rejected batch re-arms the next valid press");
+    verify(desktopMouseDeadline()!=std::chrono::steady_clock::time_point::max(),"active source supplies a worker deadline");
+    modeledTick+=399;desktopMousePump();
+    verify(injected.size()==9&&desktopMouseSilenceRemainingMs()==1,"silence cannot release before the deadline");
+    ++modeledTick;desktopMousePump();
+    verify(injected.size()==10&&injected.back().kind==Event::Up&&!g_desktopMouseFeeding,
+        "input silence at 400 ms releases the button and closes the feed");
+    verify(desktopMouseDeadline()==std::chrono::steady_clock::time_point::max(),"inactive feed provides no watchdog deadline");
+    modeledTick=100;
+
+    const auto store=[](const NativeGameValveSnapshot& next){
+        const auto previous=g_gameValveObservation.load();nativeValveStoreObservation(next,previous.get());
+    };
+    publish(noGame);
+    g_desktopMouseContext=previousContext;
+    g_desktopMouseContext.desktopBoundary=g_desktopMouseBoundary.load();
+    g_desktopMouseArmedAt.store(100);
+    ++g_desktopMouseFeedSession;
+    g_desktopMouseFeeding.store(true);
+    g_xinputPads[1]={};read(2);desktopMousePump();
+    g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;read(2);desktopMousePump();
+    verify(injected.size()==11&&injected.back().kind==Event::Down,"held input before pending publication");
+    const auto boundary=g_desktopMouseBoundary.load();
+    const auto samples=g_mousePolicy.samples;
+    value=noGame;++value.generation;store(value);
+    verify(g_desktopMouseBoundary==boundary&&g_mousePolicy.samples==samples,"empty heartbeat keeps desktop admission");
+    value.discoveryState=NativeGameDiscoveryState::Pending;value.qualificationObservedAt=0;store(value);
+    verify(g_desktopMouseBoundary==boundary+1&&g_mousePolicy.samples==samples+1&&!desktopMouseCurrent(),
+        "same-generation pending publication immediately schedules release");
+    store(value);
+    verify(g_desktopMouseBoundary==boundary+1&&g_mousePolicy.samples==samples+1,"repeat pending does not wake again");
+    desktopMousePump();
+    verify(injected.size()==12&&injected.back().kind==Event::Up&&!g_desktopMouseFeeding,
+        "first worker sample after lost shared proof releases the held input");
+    publish(noGame);g_desktopMouseFeeding.store(true);
+    value=noGame;value.game.pid=55;store(value);
+    verify(g_desktopMouseBoundary==boundary+2,"positive game publication retires the feed before disk I/O");
+    publish(noGame);value=noGame;++value.qualificationInventory;store(value);
+    verify(g_desktopMouseBoundary==boundary+3,"changed proof inventory retires the feed");
+    desktopMousePump();publish(noGame);store(value);
+    verify(g_desktopMouseBoundary==boundary+3,"closed feed ignores game publication");
+
+    auto refreshContext=g_desktopMouseContext;
+    refreshContext.desktopOnly=true;refreshContext.desktop=false;
+    const auto refresh=[&](const NativeGameValveSnapshot* snapshot,bool clear){
+        refreshContext.desktopBoundary=g_desktopMouseBoundary.load();
+        desktopMouseRefreshGameProof(refreshContext,snapshot,clear,g_desktopMousePower);
+    };
+    refresh(nullptr,false);
+    verify(offers==0,"non-desktop foreground never submits an inventory refresh");
+    refreshContext.desktop=true;refreshContext.physicalDeck=true;refresh(nullptr,false);
+    refreshContext.physicalDeck=false;refreshContext.powerReady=false;refresh(nullptr,false);
+    verify(offers==0,"Deck and suspended observations never submit an inventory refresh");
+    refreshContext.powerReady=true;
+    refresh(&noGame,true);
+    verify(offers==0,"fresh shared proof never schedules duplicate scan");
+    refresh(nullptr,false);
+    verify(offers==1&&queued,"missing proof offers at most one task to existing pool");
+    modeledTick+=10000;refresh(nullptr,false);
+    verify(offers==1,"in-flight task prevents another offer even after delay");
+    g_mousePolicyMode=0;deliver();verify(scans==0,"disabled while queued does not scan");g_mousePolicyMode=2;
+    refresh(nullptr,false);deliver();verify(scans==1,"pending proof uses existing game owner");
+    refresh(nullptr,false);
+    verify(offers==2,"repeat observations do not bypass offer spacing");
+    modeledTick+=5000;refresh(nullptr,false);steam=true;deliver();steam=false;
+    verify(offers==3&&scans==1,"Steam Deck ownership retires a queued scan");
+    modeledTick+=5000;refresh(nullptr,false);backend="joyxoff";deliver();backend="ymcc";
+    verify(offers==4&&scans==1,"changing to JoyXoff retires a queued scan");
+    modeledTick+=5000;refresh(nullptr,false);sleepCurrent=false;deliver();sleepCurrent=true;
+    verify(offers==5&&scans==1,"sleep retires work before reaching the game owner");
+    modeledTick+=5000;poolReady=false;refresh(nullptr,false);
+    verify(offers==6&&!queued,"busy or absent pool leaves state unconfirmed and starts no thread");
+    modeledTick+=5000;poolReady=true;refresh(nullptr,false);deliver();
+    verify(offers==7&&scans==2,"a dropped offer does not strand in-flight admission");
+    modeledTick+=5000;refresh(nullptr,false);desktopMouseBoundary();deliver();
+    verify(offers==8&&scans==2,"a queued refresh stops when its desktop boundary changes");
+
+    auto& source=g_inputCaptureGamepadSnapshot;
+    const auto recordAbsence=[&]{
+        source={};
+        source.readContextStable=true;
+        source.readAttemptSequence=1;
+        source.readStartedTick=modeledTick;
+        source.readPowerGeneration=currentPowerGeneration();
+        source.readTopologyGeneration=g_xinputTopologyEpoch.load();
+        source.readIdentityGeneration=g_xinputSlotIdentityEpoch.load();
+        source.readMsiSourceRevision=g_msiMainSourceRevision.load();
+        source.sharedPower=g_desktopMousePower;
+    };
+    const auto next=[&]{modeledTick+=ymcc::gameInventory::topologyIntervalMs;recordAbsence();};
+    const auto skip=[&](const char* what){
+        const auto before=offers;
+        refresh(nullptr,false);
+        verify(offers==before&&!queued,what);
+    };
+    for(unsigned i=0;i<4;++i){
+        next();
+        skip("fresh source absence prevents the optional game refresh offer");
+    }
+    modeledTick+=2*kXInputSlotDiscoveryIntervalMs;
+    skip("source absence remains valid at the freshness boundary");
+    const auto expectScan=[&](const char* what){
+        const auto beforeOffers=offers,beforeScans=scans;
+        refresh(nullptr,false);
+        deliver();
+        verify(offers==beforeOffers+1&&scans==beforeScans+1,what);
+    };
+    ++modeledTick;
+    expectScan("stale source absence does not suppress game proof refresh");
+    next();source.live=true;
+    expectScan("live source preserves the refresh path");
+    next();source.connectedMask=1;
+    expectScan("connected source preserves the refresh path even before a live read");
+    next();source.readAttemptSequence=0;
+    expectScan("missing read does not count as absence");
+    next();source.readContextStable=false;
+    expectScan("unstable read does not count as absence");
+    next();++source.readStartedTick;
+    expectScan("a read observed after the caller clock sample takes the existing path");
+    next();++g_desktopMousePower.observedNotificationSequence;
+    expectScan("a new sleep notification retires source absence");
+    next();++modeledPower;
+    expectScan("changed legacy power generation retires source absence");
+    --modeledPower;
+    next();++g_xinputTopologyEpoch;
+    expectScan("changed topology retires source absence");
+    next();++g_xinputSlotIdentityEpoch;
+    expectScan("changed slot identity retires source absence");
+    next();++g_msiMainSourceRevision;
+    expectScan("changed MSI source revision retires source absence");
+    next();
+    std::latch locked(1),unlock(1);
+    std::thread holder([&]{
+        std::lock_guard lock(g_inputCaptureGamepadSnapshotMx);
+        locked.count_down();unlock.wait();
+    });
+    locked.wait();
+    expectScan("contended snapshot takes the original nonblocking refresh path");
+    unlock.count_down();holder.join();
+    next();source.live=true;
+    const auto beforeOffers=offers,beforeScans=scans;
+    refresh(nullptr,false);
+    verify(offers==beforeOffers+1&&queued,"live source can queue a refresh before unplug");
+    recordAbsence();deliver();
+    verify(scans==beforeScans,"fresh absence after queue admission avoids scanning");
+    next();source.live=true;
+    expectScan("reconnecting preserves the original cadence after cancellation");
+    std::cout<<"DESKTOP_MOUSE_PRODUCTION_CHECKS="<<checks<<'\n';
+}

@@ -76,7 +76,7 @@ let build;
 try {
   toolPhase('compile-start');
   build = await esbuild.build(
-{ stdin: { contents: `export {startMonitorNoticeHost} from './src/bridge/monitorNoticeHost'; export {SHORTCUT_FEEDBACK_EVENT} from './src/bridge/shortcutActionFeedback'; export {presentUpdateReady,registerUpdateReadyPresenter} from './src/bridge/updateReadyNotice'; export {setLogSink} from './src/bridge/ipc'; export {getSharedPowerLifecycle,getSharedPowerLifecycleDiagnostics} from './src/bridge/powerLifecycleState';`, resolveDir: root, sourcefile: 'lifecycle-harness-entry.ts', loader: 'ts' },
+{ stdin: { contents: `export {startMonitorNoticeHost} from './src/bridge/monitorNoticeHost'; export {SHORTCUT_FEEDBACK_EVENT} from './src/bridge/shortcutActionFeedback'; export {presentUpdateReady,registerUpdateReadyPresenter} from './src/bridge/updateReadyNotice'; export {setLogSink} from './src/bridge/ipc'; export {getSharedPowerLifecycle,getSharedPowerLifecycleDiagnostics,onSharedPowerLifecycle} from './src/bridge/powerLifecycleState';`, resolveDir: root, sourcefile: 'lifecycle-harness-entry.ts', loader: 'ts' },
   bundle: true, write: false, platform: 'browser', format: 'iife', globalName: 'NoticeLifecycleActual', target: 'es2022', metafile: true,
   plugins: [{ name: 'pinned-original-product-bytes', setup(builder) { builder.onLoad({ filter: /[\\/]src[\\/].*\.ts$/ }, args => {
     const relative = path.relative(root, args.path).replaceAll('\\', '/'), bytes = captured.get(relative);
@@ -105,11 +105,18 @@ async function run(id, name, requirement, exercise) {
   } catch (error) { row.infrastructureFailure = true; row.error = String(error.stack ?? error); }
   // This is fixture teardown after the verdict; it cannot change the observed result.
   if (env) {
-    row.observedBeforeHarnessTeardown = env.snapshot();
-    row.independentHealth = env.trace.filter(t => t.type === 'independent.health');
     row.traceFile = 'traces/' + id + '.json';
-    env.stop(); await env.clock.advance(12000);
-    row.harnessTeardown = { verdictAlreadyCaptured: true, afterStopAndTimeouts: env.snapshot(), nativeForceDestroyExecuted: false };
+    const teardown = row.harnessTeardown = { verdictAlreadyCaptured: true, behaviorPassedBeforeTeardown: row.passed, nativeForceDestroyExecuted: false };
+    try {
+      row.observedBeforeHarnessTeardown = env.snapshot();
+      row.independentHealth = env.trace.filter(t => t.type === 'independent.health');
+      env.stop(); await env.clock.advance(12000);
+      teardown.afterStopAndTimeouts = env.snapshot();
+    } catch (error) {
+      teardown.error = String(error.stack ?? error);
+      row.infrastructureFailure = true;
+      row.passed = false;
+    }
     write(row.traceFile, env.trace);
   }
   row.durationMs = performance.now() - begin; cases.push(row);
@@ -287,7 +294,7 @@ const primaryCases = {
 const observations = [...EXIT_REQUIREMENTS, ...PERSISTENT_REQUIREMENTS].map(requirement => {
   const row = cases.find(item => item.id === primaryCases[requirement]);
   const m = structuredClone(row.measurements);
-  if (requirement === 'explicitOffStaysOff') {
+  if (requirement === 'explicitOffStaysOff' && m.host && m.remainingOwnedResources) {
     m.desiredEnabled = m.host.enabled; m.ownerRevoked = m.host.owner === null;
     m.bounded = m.remainingOwnedResources.windows === 0 && m.remainingOwnedResources.timers === 0 && m.remainingOwnedResources.pendingIpc === 0;
     m.lateCallbacksDelivered = row.measurements.lateCallbacksDelivered;

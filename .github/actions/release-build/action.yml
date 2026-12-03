@@ -182,6 +182,12 @@ runs:
       pnpm install --frozen-lockfile
       if ($LASTEXITCODE -ne 0) { throw 'Locked dependency restore failed.' }
     shell: pwsh
+  - name: Generate version sources before bundling release checks
+    if: ${{ inputs.check-only != 'true' }}
+    shell: pwsh
+    run: |
+      node scripts/write-version.mjs
+      if ($LASTEXITCODE -ne 0) { throw 'Version source generation failed.' }
   - name: Verify that the Fan wake and first-click fixes carried forward
     if: ${{ inputs.check-only != 'true' }}
     shell: pwsh
@@ -229,19 +235,24 @@ runs:
       node tools/fan_manual_wake_ipc_selftest.mjs $wakeIpcEvidence '' '' --native-owner-rearm-only
       if ($LASTEXITCODE -ne 0) { throw 'Fan release check failed: Native wake admission.' }
       $wakeIpc = Get-Content -LiteralPath (Join-Path $wakeIpcEvidence 'result.json') -Raw | ConvertFrom-Json
-      $handoffs = @($wakeIpc.results | Where-Object {
-        $_.ok -eq $true -and $_.name -clike 'native-owner real HTTP committed wake retains a curve across delayed native permission: *'
-      })
-      $unavailable = @($wakeIpc.results | Where-Object {
-        $_.ok -eq $true -and $_.name -clike 'native-owner real HTTP committed wake survives an unavailable Native write fact: *'
-      })
-      $passedNames = @($wakeIpc.results | Where-Object { $_.ok -eq $true } | ForEach-Object { $_.name })
+      $missing = @(
+        foreach ($boundary in @('ready', 'off', 'new-sleep', 'unpublished-physical', 'unpublished-without-pair')) {
+          $name = "native-owner real HTTP committed wake retains a curve across delayed native permission: $boundary"
+          if (@($wakeIpc.results | Where-Object { $_.ok -eq $true -and $_.name -ceq $name -and $_.facts.boundary -ceq $boundary }).Count -ne 1) { $name }
+        }
+        foreach ($boundary in @('ready', 'off', 'new-sleep', 'expired')) {
+          $name = "native-owner real HTTP committed wake survives an unavailable Native write fact: $boundary"
+          if (@($wakeIpc.results | Where-Object { $_.ok -eq $true -and $_.name -ceq $name -and $_.facts.boundary -ceq $boundary }).Count -ne 1) { $name }
+        }
+        foreach ($name in @('native-owner real HTTP delayed native permission preserves the newest explicit curve',
+                            'native-owner real HTTP first manual curve waits during native unavailable',
+                            'native-owner real HTTP first manual curve waits during public pending')) {
+          if (@($wakeIpc.results | Where-Object { $_.ok -eq $true -and $_.name -ceq $name }).Count -ne 1) { $name }
+        }
+      )
       if ($wakeIpc.ok -ne $true -or $wakeIpc.hardwareCalls -ne 0 -or
-          @($handoffs.facts.boundary | Sort-Object -Unique).Count -ne 3 -or
-          @($unavailable.facts.boundary | Sort-Object -Unique).Count -ne 3 -or
-          $passedNames -cnotcontains 'native-owner real HTTP delayed native permission preserves the newest explicit curve' -or
-          $passedNames -cnotcontains 'native-owner real HTTP first manual curve waits for a changing Native write fact') {
-        throw 'Fan release check did not exercise Native permission handoff, OFF, newer sleep and explicit control.'
+          $missing.Count -ne 0) {
+        throw "Fan release check failed Native wake coverage: ok=$($wakeIpc.ok), hardwareCalls=$($wakeIpc.hardwareCalls), missing or invalid cases: $($missing -join '; ')"
       }
       $backgroundWakeEvidence = Join-Path $env:RUNNER_TEMP 'fan-release-background-wake-ipc'
       node tools/fan_manual_wake_ipc_selftest.mjs $backgroundWakeEvidence '' '' --background-ready-only
@@ -259,17 +270,22 @@ runs:
         'background-ready without the private notification: pending',
         'background-ready without the private notification: stale'
       )
+      $requiredColdStartup = @(
+        'background-ready public startup with no prior Host: authorized',
+        'background-ready public startup with no prior Host: off-after-claim'
+      )
       if ($backgroundWake.ok -ne $true -or $backgroundWake.hardwareCalls -ne 0 -or
           @($requiredBoundaries | Where-Object { $boundaryFacts -cnotcontains $_ }).Count -ne 0 -or
           @($requiredProjectedWake | Where-Object { $backgroundPassedNames -cnotcontains $_ }).Count -ne 0) {
         throw 'Fan release check did not cover one-shot wake, coordinator IPC failures and the projection without a private notification.'
       }
-  - name: Generate version sources and type check
+      if (@($requiredColdStartup | Where-Object { $backgroundPassedNames -cnotcontains $_ }).Count -ne 0) {
+        throw 'Fan release check did not cover startup without a Host and cancellation after the claim.'
+      }
+  - name: Type check release sources
     if: ${{ inputs.check-only != 'true' }}
     shell: pwsh
     run: |
-      node scripts/write-version.mjs
-      if ($LASTEXITCODE -ne 0) { throw 'Version source generation failed.' }
       pnpm run type-check
       if ($LASTEXITCODE -ne 0) { throw 'Release type check failed.' }
   - name: Build and assemble Release

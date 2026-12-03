@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
-import {createPerformanceMemoryFixture,models,frames} from './fixtures/performance_memory_fixture.mjs';
+import {createPerformanceMemoryFixture,evaluatePerformanceModule,models,frames} from './fixtures/performance_memory_fixture.mjs';
 import {compileSettingsConsumer,createSettingsFixture} from './fixtures/settings_baseline.mjs';
 const require=createRequire(path.resolve('package.json'));
 const ts=require('typescript');
@@ -73,13 +73,71 @@ for (const dedicated of [false,true]) {
   assert.equal(f.settings.performanceSchedule.suspended,false);assert.ok(f.effects.includes('start-float'));
  });
  await check((dedicated?'专属':'全局')+' 核心分界提交只改核心规则，不重放TDP/CPU/浮动',async()=>{
-  const f=fixture({dedicated,mode:'auto'});await f.schedule.restorePerformanceScheduleIfConfigured('ac',{automaticOnly:true});
-  f.hardwareWrites.length=0;f.effects.length=0;const snap=await f.schedule.getContinuousPerformanceSnapshot();
-  await f.schedule.updateContinuousPerformanceControls(snap.identity,{auto:{coreSplit:60,coreHigh:'littleFirst',coreLow:'bigOnly'}});
-  assert.ok(f.effects.includes('update-core-rules'));assert.ok(!f.effects.includes('stop-float'));assert.ok(!f.effects.includes('start-float'));
-  assert.ok(f.hardwareWrites.every(w=>['core','active-scheme'].includes(w.kind)));assert.ok(f.hardwareWrites.some(w=>w.kind==='core'));
+  const ready={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:4,observedNotificationSequence:6,publicationRevision:1};
+  const scopes=[];
+  const f=fixture({dedicated,mode:'auto',ports:{lifecycle:ready,onScopedCoreWrite:scope=>scopes.push(clone(scope)),onScopedActivation:scope=>scopes.push(clone(scope))}});
+  const stop=f.observePower();
+  try{
+   await new Promise(resolve=>setImmediate(resolve));
+   assert.equal(f.readRuntimePower()?.observedNotificationSequence,ready.observedNotificationSequence);
+   await f.schedule.restorePerformanceScheduleIfConfigured('ac',{automaticOnly:true});
+   f.hardwareWrites.length=0;f.effects.length=0;scopes.length=0;const snap=await f.schedule.getContinuousPerformanceSnapshot();
+   await f.schedule.updateContinuousPerformanceControls(snap.identity,{auto:{coreSplit:60,coreHigh:'littleFirst',coreLow:'bigOnly'}});
+   assert.ok(f.effects.includes('update-core-rules'));assert.ok(!f.effects.includes('stop-float'));assert.ok(!f.effects.includes('start-float'));
+   assert.deepEqual(f.hardwareWrites.map(w=>w.kind),['core','active-scheme']);
+   assert.deepEqual(scopes,[[2,4,6],[2,4,6]],'both writes must carry the current public power receipt');
+  }finally{stop();}
+  assert.equal(f.runtimePowerListenerCount(),0);
  });
 }
+for(const [stage,boundary] of [['Native power receipt','new wake'],['active scheme','new wake'],['active scheme','same scope reopens'],['submitted core write','new wake']])await check('core-only edit retires '+stage+' on '+boundary,async()=>{
+ const turn=()=>new Promise(resolve=>setImmediate(resolve));
+ const ready={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:4,observedNotificationSequence:6,publicationRevision:1};
+ const sameScope=boundary==='same scope reopens',inFlightWrite=stage==='submitted core write';
+ const next=sameScope?{...ready,publicationRevision:3}:
+  {...ready,generation:3,suspendSerial:5,observedNotificationSequence:7,publicationRevision:3};
+ const scopes=[],ports={lifecycle:ready,onScopedCoreWrite:scope=>scopes.push(clone(scope))};
+ const f=fixture({mode:'auto',ports}),stop=f.observePower();
+ let edit,restore,release,aborts=0,restored;
+ try{
+  await turn();assert.equal(f.readRuntimePower()?.generation,2);
+  await f.schedule.restorePerformanceScheduleIfConfigured('ac',{automaticOnly:true});
+  f.hardwareWrites.length=0;scopes.length=0;
+  const snap=await f.schedule.getContinuousPerformanceSnapshot();
+  const hold=signal=>{
+   if(release)return;
+   signal?.addEventListener('abort',()=>{aborts++},{once:true});
+   return new Promise(resolve=>{release=resolve});
+  };
+  if(stage==='Native power receipt')ports.beforeSchedulePowerRead=hold;
+  else if(inFlightWrite){
+   const write=f.powerTerminals.setCoreModeAc;
+   f.powerTerminals.setCoreModeAc=async mode=>{await write(mode);await hold()};
+  }else ports.beforeActiveSchemeRead=hold;
+  edit=f.schedule.updateContinuousPerformanceControls(snap.identity,{auto:{coreSplit:11,coreHigh:'littleFirst',coreLow:'bigOnly'}});
+  await turn();assert.equal(typeof release,'function','core update reached the gated step');
+  assert.equal(f.settings.performanceSchedule.controls.ac.auto.coreSplit,11,'the settings transaction is already committed');
+  f.publishRuntimePower({...next,phase:sameScope?'ready':'suspended',hardwareWritesAllowed:false,publicationRevision:2});
+  await turn();assert.deepEqual(f.hardwareWrites.map(w=>w.kind),inFlightWrite?['core']:[],'retired edit sends no new writes while suspended');
+  f.publishRuntimePower(next);
+  const ownsWake=()=>f.readRuntimePower()?.generation===next.generation&&f.isPowerAdmitted(f.readRuntimePower());
+  restore=f.schedule.restorePerformanceScheduleAfterWake('ac',false,ownsWake).then(value=>{restored=value;return value});
+  await turn();
+  if(inFlightWrite){
+   assert.equal(restored,undefined,'an already submitted write must settle before the new owner');
+   release();await edit;await turn();
+  }
+  assert.equal(restored,'settled','current public Ready must not wait for the retired core read');
+  assert.equal(aborts,inFlightWrite?0:1,'retire only the old read even if the transport still produces a reply');
+  const scope=[next.generation,next.suspendSerial,next.observedNotificationSequence];
+  assert.deepEqual(scopes,inFlightWrite?[[2,4,6],scope]:[scope]);
+  if(inFlightWrite)assert.deepEqual(f.hardwareWrites.map(w=>w.kind).slice(0,2),['core','tdp'],'no activation for the old core submission');
+  assert.equal(f.hardwareWrites.filter(w=>w.kind==='tdp').length,1);
+  const writes=clone(f.hardwareWrites);release();await edit;await turn();
+  assert.deepEqual(f.hardwareWrites,writes,'late read cannot apply the old core rule or replay the bank');
+ }finally{release?.();stop();await Promise.allSettled([edit,restore]);}
+ assert.equal(f.runtimePowerListenerCount(),0);
+});
 await check('平衡切换失败仍保持OFF，重试不重新启用；暂停时核心编辑只保存',async()=>{
  const f=fixture({mode:'auto'});f.setSwitchFailure(true);await assert.rejects(f.schedule.stopPerformanceScheduleAndUseWindowsBalanced(),/overlay rejected/);
  assert.equal(f.settings.performanceSchedule.suspended,true);assert.equal(await f.schedule.getPerformanceScheduleOwnership(),'none');
@@ -137,15 +195,30 @@ await check('dedicatedOnly在无专属时不接管全局',async()=>{
 });
 await check('启动/唤醒/方案变动/ACDC和常驻游戏恢复均显式限制自动模式',async()=>{
   const counts={};
+  const assertAutomaticOnly=(node,ast,file)=>{
+    const options=node.arguments[1];assert(options&&ts.isObjectLiteralExpression(options),file+' missing passive options');
+    assert(options.properties.some(p=>ts.isPropertyAssignment(p)&&p.name.getText(ast)==='automaticOnly'&&p.initializer.kind===ts.SyntaxKind.TrueKeyword),file+' missing automaticOnly:true');
+  };
+  let wakeCalls=0;
   for(const file of ['src/App.vue','src/bridge/gamePolicyRuntime.ts']){
     const text=source(file),body=file.endsWith('.vue')?/<script\b[^>]*>([\s\S]*?)<\/script>/.exec(text)[1]:text;
     const ast=ts.createSourceFile(file+'.ts',body,ts.ScriptTarget.Latest,true);let count=0;
-    function visit(node){if(ts.isCallExpression(node)&&node.expression.getText(ast)==='restorePerformanceScheduleIfConfigured'){
-      count++;const options=node.arguments[1];assert(options&&ts.isObjectLiteralExpression(options),file+' missing passive options');
-      assert(options.properties.some(p=>ts.isPropertyAssignment(p)&&p.name.getText(ast)==='automaticOnly'&&p.initializer.kind===ts.SyntaxKind.TrueKeyword),file+' missing automaticOnly:true');
+    function visit(node){if(ts.isCallExpression(node)){
+      const callee=node.expression.getText(ast);
+      if(callee==='restorePerformanceScheduleIfConfigured'){count++;assertAutomaticOnly(node,ast,file);}
+      if(callee==='restorePerformanceScheduleAfterWake'){assert.equal(file,'src/App.vue');count++;wakeCalls++;}
     }ts.forEachChild(node,visit)}visit(ast);counts[file]=count;
   }
   assert.equal(counts['src/App.vue'],4);assert.equal(counts['src/bridge/gamePolicyRuntime.ts'],1);
+  assert.equal(wakeCalls,1);
+  const file='src/bridge/performanceSchedule.ts',ast=ts.createSourceFile(file,source(file),ts.ScriptTarget.Latest,true);
+  const wake=ast.statements.filter(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='restorePerformanceScheduleAfterWake'&&node.body);
+  assert.equal(wake.length,1);
+  let forwarded=0;
+  function visitWake(node){if(ts.isCallExpression(node)&&node.expression.getText(ast)==='restorePerformanceScheduleUnsafe'){
+    forwarded++;assertAutomaticOnly(node,ast,file);
+  }ts.forEachChild(node,visitWake)}visitWake(wake[0].body);
+  assert.equal(forwarded,1);
 });
 for(const dedicated of [false,true])await check((dedicated?'dedicated':'global')+' resident restores remembered manual policy once per side event; idle retries do not replay',async()=>{
  const f=fixture({dedicated}),flush=async()=>{for(let i=0;i<1500;i++)await Promise.resolve();for(const run of f.tasks.values())await run();for(let i=0;i<1500;i++)await Promise.resolve()};
@@ -156,6 +229,517 @@ for(const dedicated of [false,true])await check((dedicated?'dedicated':'global')
 });
 
 const flushRuntime=async f=>{for(let i=0;i<1000;i++)await Promise.resolve();for(let attempt=0;attempt<2;attempt++){for(const run of f.tasks.values())await run();for(let i=0;i<200;i++)await Promise.resolve()}};
+for(const boundary of ['new ready','new denial','stale receipt','same scope','retired read'])await check('resident direct power receipt: '+boundary,async()=>{
+ const turn=()=>new Promise(resolve=>setImmediate(resolve));
+ const initial={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
+ const next={...initial,generation:3,suspendSerial:3,observedNotificationSequence:3,publicationRevision:3};
+ let busy=true,started=0,release,scheduled;
+ const reply=new Promise(resolve=>{release=resolve});
+ const configScopes=[];
+ const ports={lifecycle:initial,isQuickActionBusy:()=>busy,
+  beforeRuntimePowerRead:()=>{if(++started===1&&boundary==='retired read')return reply},
+  beforeCustomRead:()=>configScopes.push(f.readRuntimePower()?.observedNotificationSequence)};
+ const f=fixture({dedicated:true,ports});const stopObservation=f.observePower();
+ try{
+  f.runtime.startGamePolicyRuntime();await turn();
+  assert.equal(f.readRuntimePower()?.observedNotificationSequence,2);
+  const run=f.tasks.get('game-policy-runtime-retry');assert.equal(typeof run,'function');
+  ports.lifecycle=boundary==='new denial'?{...next,phase:'resuming',hardwareWritesAllowed:false}:
+   boundary==='stale receipt'?{...initial,observedNotificationSequence:1}:boundary==='same scope'?{...initial,publicationRevision:3}:next;
+  busy=false;
+  scheduled=run();await turn();
+  if(boundary==='retired read'){
+   assert.equal(started,1);f.runtime.stopGamePolicyRuntime();release();await scheduled;await turn();
+   assert.equal(f.readRuntimePower()?.observedNotificationSequence,2,'a retired task cannot contribute a receipt');
+   assert.deepEqual(configScopes,[]);assert.deepEqual(f.hardwareWrites,[]);
+  }else{
+   await scheduled;
+   if(boundary==='new denial'||boundary==='stale receipt'){
+    const expected=boundary==='new denial'?3:2;
+    assert.deepEqual({sequence:f.readRuntimePower()?.observedNotificationSequence,configScopes,writes:f.hardwareWrites},
+     {sequence:expected,configScopes:[],writes:[]},'a denied or outdated receipt cannot proceed under cached Ready');
+    if(boundary==='new denial')assert.equal(f.tasks.size,0,'hold the resident until current Ready');
+    f.publishRuntimePower(boundary==='new denial'?{...next,publicationRevision:4}:initial);
+   }
+   await flushRuntime(f);
+   const expected=boundary==='new ready'||boundary==='new denial'?3:2;
+   assert(configScopes.length>0&&configScopes.every(sequence=>sequence===expected),`settings accessed under wrong power scope: ${configScopes}`);
+   assert.equal(f.readRuntimePower()?.observedNotificationSequence,expected);
+   assert.equal(f.hardwareWrites.filter(w=>w.kind==='cpu').length,1,'the current policy applies exactly once');
+  }
+ }finally{release();f.runtime.stopGamePolicyRuntime();stopObservation();await scheduled;await turn();}
+ assert.equal(f.tasks.size,0);assert.equal(f.runtimePowerListenerCount(),0);
+});
+for(const stage of ['power','settings','game config','power source','game identity'])await check('resident TDP direct power receipt: retire held '+stage+' read before successor',async()=>{
+ const turn=()=>new Promise(resolve=>setImmediate(resolve));
+ const initial={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
+ const next={...initial,observedNotificationSequence:3,publicationRevision:3};
+ let entered,release,oldResult,oldSignal;
+ const readEntered=new Promise(resolve=>{entered=resolve;});
+ const held=new Promise(resolve=>{release=resolve;});
+ const hold=signal=>{oldSignal=signal;entered();return held;};
+ const port={'power':'beforeSchedulePowerRead','settings':'beforeSettingsLoad','game config':'beforeCustomRead',
+  'power source':'beforeReliablePowerModeRead','game identity':'beforePolicyGameRead'}[stage];
+ const ports={lifecycle:initial};
+ const f=fixture({mode:'auto',ports}),stopObservation=f.observePower();
+ let old;
+ try{
+  await turn();assert.equal(f.readRuntimePower()?.observedNotificationSequence,2);
+  ports[port]=stage==='game config'?(_path,options)=>hold(options.signal):hold;
+  old=f.schedule.reconcilePerformanceScheduleTdp().then(result=>{oldResult=result;});
+  await Promise.race([readEntered,turn().then(()=>assert.fail('TDP '+stage+' read did not start'))]);
+  f.publishRuntimePower({...initial,publicationRevision:3});await turn();
+  assert.equal(oldResult,undefined,'a publication-only update must preserve the current read');
+  ports.lifecycle={...next,publicationRevision:4};ports[port]=undefined;
+  f.publishRuntimePower(ports.lifecycle);await turn();
+  assert.equal(f.readRuntimePower()?.observedNotificationSequence,3);
+  assert.equal(oldResult,false,'retired TDP attempt must settle while its old reply is still held');
+  if(stage==='power'||stage==='game config')assert.equal(oldSignal?.aborted,true);
+  assert.equal(await f.schedule.reconcilePerformanceScheduleTdp(),true);
+  assert.deepEqual(f.hardwareWrites.map(row=>row.kind),['tdp']);
+  release();await turn();
+  assert.equal(f.readRuntimePower()?.observedNotificationSequence,3);
+  assert.deepEqual(f.hardwareWrites.map(row=>row.kind),['tdp']);
+ }finally{release();await old;stopObservation();}
+ assert.equal(f.runtimePowerListenerCount(),0);
+});
+await check('resident TDP direct power receipt: settle dispatched config migration before successor',async()=>{
+ const turn=()=>new Promise(resolve=>setImmediate(resolve));
+ const initial={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
+ const next={...initial,observedNotificationSequence:3,publicationRevision:3};
+ let enter,release,oldResult;
+ const entered=new Promise(resolve=>{enter=resolve;});
+ const held=new Promise(resolve=>{release=resolve;});
+ let migrations=0;
+ const ports={lifecycle:initial,customDocuments:[],beforeCustomWriteCommit:()=>{migrations++;enter();return held;}};
+ const f=fixture({mode:'auto',ports}),stopObservation=f.observePower();
+ let old;
+ try{
+  await turn();assert.equal(f.readRuntimePower()?.observedNotificationSequence,2);
+  old=f.schedule.reconcilePerformanceScheduleTdp().then(result=>{oldResult=result;});
+  await Promise.race([entered,turn().then(()=>assert.fail('config migration did not dispatch'))]);
+  ports.lifecycle=next;f.publishRuntimePower(next);await turn();
+  assert.equal(f.readRuntimePower()?.observedNotificationSequence,3);
+  assert.equal(oldResult,undefined,'scope retirement cannot drop a dispatched migration');
+  assert.equal(await f.schedule.reconcilePerformanceScheduleTdp(),false,'the successor must not pass an issued migration');
+  assert.deepEqual(f.hardwareWrites,[]);
+  release();await old;
+  assert.equal(oldResult,false);assert.deepEqual(f.hardwareWrites,[]);
+  assert.equal(await f.schedule.reconcilePerformanceScheduleTdp(),true);
+  assert.equal(migrations,1);assert.deepEqual(f.hardwareWrites.map(row=>row.kind),['tdp']);
+ }finally{release();await old;stopObservation();}
+ assert.equal(f.runtimePowerListenerCount(),0);
+});
+for(const boundary of ['new ready','stale receipt','same scope'])await check('resident TDP direct power receipt: '+boundary,async()=>{
+ const turn=()=>new Promise(resolve=>setImmediate(resolve));
+ const initial={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
+ const next={...initial,generation:3,suspendSerial:3,observedNotificationSequence:3,publicationRevision:3};
+ const ports={lifecycle:initial};
+ const f=fixture({mode:'auto',ports});const stopObservation=f.observePower();
+ try{
+  await turn();assert.equal(f.readRuntimePower()?.observedNotificationSequence,2);
+  ports.lifecycle=boundary==='new ready'?next:boundary==='stale receipt'?{...initial,observedNotificationSequence:1}:initial;
+  const attempt=await f.schedule.reconcilePerformanceScheduleTdp(()=>f.readRuntimePower()?.observedNotificationSequence===2);
+  const expected=boundary==='new ready'?3:2;
+  assert.deepEqual({sequence:f.readRuntimePower()?.observedNotificationSequence,attempt,kinds:f.hardwareWrites.map(write=>write.kind)},
+   {sequence:expected,attempt:boundary==='same scope',kinds:boundary==='same scope'?['tdp']:[]});
+  if(boundary==='stale receipt')f.publishRuntimePower(initial);
+  if(boundary!=='same scope')assert.equal(await f.schedule.reconcilePerformanceScheduleTdp(()=>f.readRuntimePower()?.observedNotificationSequence===expected),true);
+  assert.deepEqual(f.hardwareWrites.map(write=>write.kind),['tdp'],'exactly one write from the current TDP attempt');
+ }finally{stopObservation();}
+ assert.equal(f.runtimePowerListenerCount(),0);
+});
+for(const advance of [false,true])await check('wake bank activation scope: '+(advance?'Native advances before dispatch':'current receipt'),async()=>{
+ const ready={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:4,observedNotificationSequence:6,publicationRevision:1};
+ const next={...ready,generation:3,suspendSerial:5,observedNotificationSequence:7,publicationRevision:2};
+ const f=fixture({mode:'auto',ports:{lifecycle:ready,heterogeneous:false}}),stop=f.observePower();
+ let authority=[2,4,6];const attempts=[];
+ const apply=f.powerTerminals.setActiveScheme;
+ const activate=async(guid,scope)=>{
+  attempts.push(clone(scope));
+  if(advance&&attempts.length===1)authority=[3,5,7]; // Native reopens before Renderer receives the publication.
+  if(scope&&JSON.stringify(scope)!==JSON.stringify(authority))throw new Error('power policy write scope expired');
+  return apply(guid);
+ };
+ f.powerTerminals.setActiveScheme=guid=>activate(guid);
+ f.powerTerminals.setActiveSchemeForPowerScope=activate;
+ f.powerTerminals.detectCoreArchitecture=async()=>({heterogeneous:false});
+ try{
+  await new Promise(resolve=>setImmediate(resolve));
+  const restore=state=>f.schedule.restorePerformanceScheduleAfterWake('ac',false,()=>f.readRuntimePower()?.generation===state.generation&&f.isPowerAdmitted(f.readRuntimePower()));
+  const first=await restore(ready);
+  const activationCount=()=>f.hardwareWrites.filter(w=>w.kind==='active-scheme').length;
+  assert.equal(activationCount(),advance?0:1,'a superseded activation must not reach Windows');
+  assert.deepEqual(attempts,[[2,4,6]],'the activation after CPU apply must carry the original public receipt');
+  assert.equal(first,advance?'unconfirmed':'settled');
+  if(advance){
+   f.publishRuntimePower(next);
+   assert.equal(await restore(next),'settled');
+   assert.deepEqual(attempts,[[2,4,6],[3,5,7]]);
+   assert.equal(activationCount(),1);
+  }
+ }finally{stop();}
+ assert.equal(f.runtimePowerListenerCount(),0);
+});
+for(const boundary of ['timer after wake','new receipt','old receipt','wake during core write','same scope'])await check('delayed core refresh power scope: '+boundary,async()=>{
+ const turn=()=>new Promise(resolve=>setImmediate(resolve));
+ const ready={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
+ const next={...ready,generation:3,suspendSerial:3,observedNotificationSequence:3,publicationRevision:3};
+ const scopes=[];
+ const ports={lifecycle:ready,onScopedCoreWrite:scope=>scopes.push(clone(scope)),onScopedActivation:scope=>scopes.push(clone(scope))};
+ const f=fixture({mode:'auto',ports});const stop=f.observePower();
+ try{
+  await turn();assert.equal(f.readRuntimePower()?.generation,2);
+  if(boundary==='timer after wake')f.publishRuntimePower(next);
+  if(boundary==='new receipt')ports.lifecycle=next;
+  if(boundary==='old receipt')ports.lifecycle={...ready,observedNotificationSequence:1};
+  if(boundary==='wake during core write'){
+   const write=f.powerTerminals.setCoreModeAc;
+   f.powerTerminals.setCoreModeAc=async mode=>{await write(mode);f.publishRuntimePower(next)};
+  }
+  const accepted=await f.schedule.refreshPerformanceScheduleCoreMode([2,2,2]);
+  const expected=boundary==='same scope'?['core','active-scheme']:boundary==='wake during core write'?['core']:[];
+  assert.deepEqual({accepted,kinds:f.hardwareWrites.map(row=>row.kind),generation:f.readRuntimePower()?.generation},
+   {accepted:boundary==='same scope',kinds:expected,generation:['same scope','old receipt'].includes(boundary)?2:3});
+  assert.deepEqual(scopes,expected.map(()=>[2,2,2]),'both native requests carry the original power scope');
+ }finally{stop();}
+ assert.equal(f.runtimePowerListenerCount(),0);
+});
+for(const [stage,boundary] of [['snapshot core capability','new wake'],['architecture','new wake'],['Native power receipt','new wake'],['active scheme','same scope reopens'],['activation read','new wake']])await check('delayed core refresh queue retires '+stage+' on '+boundary,async()=>{
+ const turn=()=>new Promise(resolve=>setImmediate(resolve));
+ const ready={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:4,observedNotificationSequence:6,publicationRevision:1};
+ const sameScope=boundary==='same scope reopens',afterWrite=stage==='activation read';
+ const next=sameScope?{...ready,publicationRevision:3}:
+  {...ready,generation:3,suspendSerial:5,observedNotificationSequence:7,publicationRevision:3};
+ const scopes=[],ports={lifecycle:ready,onScopedCoreWrite:scope=>scopes.push(['core',...scope]),onScopedActivation:scope=>scopes.push(['activation',...scope])};
+ const f=fixture({mode:'auto',ports}),stop=f.observePower();
+ let refresh,restore,release,aborts=0,schemeReads=0,restored,refreshed;
+ try{
+  await turn();assert.equal(f.readRuntimePower()?.observedNotificationSequence,6);
+  const hold=signal=>{
+   if(release)return;
+   signal?.addEventListener('abort',()=>{aborts++},{once:true});
+   return new Promise(resolve=>{release=resolve});
+  };
+  if(stage==='snapshot core capability')ports.beforeRestoreCoreRead=hold;
+  else if(stage==='architecture')ports.beforeArchitectureRead=hold;
+  else if(stage==='Native power receipt')ports.beforeSchedulePowerRead=hold;
+  else ports.beforeActiveSchemeRead=signal=>{if(!afterWrite||++schemeReads===2)return hold(signal)};
+  refresh=f.schedule.refreshPerformanceScheduleCoreMode([2,4,6]).then(value=>{refreshed=value;return value});
+  await turn();assert.equal(typeof release,'function','delayed core refresh reached the selected read');
+  assert.deepEqual(f.hardwareWrites.map(w=>w.kind),afterWrite?['core']:[]);
+  f.publishRuntimePower({...next,phase:sameScope?'ready':'suspended',hardwareWritesAllowed:false,publicationRevision:2});
+  await turn();
+  f.publishRuntimePower(next);
+  const ownsWake=()=>f.readRuntimePower()?.publicationRevision===next.publicationRevision&&f.isPowerAdmitted(f.readRuntimePower());
+  restore=f.schedule.restorePerformanceScheduleAfterWake('ac',false,ownsWake).then(value=>{restored=value;return value});
+  await turn();
+  assert.equal(restored,'settled','current public Ready must not wait for the retired core refresh read');
+  assert.equal(refreshed,false);assert.equal(aborts,1);
+  const scope=[next.generation,next.suspendSerial,next.observedNotificationSequence];
+  assert.deepEqual(scopes,[...(afterWrite?[['core',2,4,6]]:[]),['activation',...scope],['core',...scope],['activation',...scope]],'only the new wake activates after CPU and core policy');
+  assert.equal(f.hardwareWrites.filter(w=>w.kind==='tdp').length,1);
+  const writes=clone(f.hardwareWrites);release();await turn();
+  assert.deepEqual(f.hardwareWrites,writes,'late reply cannot send more writes');
+ }finally{release?.();stop();await Promise.allSettled([refresh,restore]);}
+ assert.equal(f.runtimePowerListenerCount(),0);
+});
+for(const boundary of ['new ready before push','old read after suspend','same scope','last power source read retired','last Native receipt retired','four current mismatches','same-scope readmission'])await check('App AC/DC restore direct receipt: '+boundary,async()=>{
+ const turn=()=>new Promise(resolve=>setImmediate(resolve));
+ const ready={known:true,phase:'ready',hardwareWritesAllowed:true,notificationPending:false,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
+ const next={...ready,generation:3,suspendSerial:3,observedNotificationSequence:3,publicationRevision:3};
+ const ports={lifecycle:ready},f=fixture({mode:'auto',ports}),timers=new Map(),restores=[];
+ let id=0,resolveRead,resolveSide,sideReads=0;
+ const lateSide=boundary==='last power source read retired',lateReceipt=boundary==='last Native receipt retired';
+ const inconclusive=boundary==='four current mismatches';
+ const readmission=boundary==='same-scope readmission';
+ const raw=source('src/App.vue'),script=/<script setup[^>]*>([\s\S]*?)<\/script>/.exec(raw)[1];
+ const ast=ts.createSourceFile('App.vue.ts',script,ts.ScriptTarget.Latest,true);
+ const variables=['POWER_CHANGE_RETRY_DELAYS_MS','powerChangeRestore','powerChangeRestoreScope','powerChangeRestoreTimer'];
+ const functions=['clearPowerChangeRestoreTimer','samePowerChangeRestoreScope','continuePowerChangePerformanceRestore','observePowerChangePerformanceRestore','schedulePowerChangePerformanceRestore'];
+ const nodes=ast.statements.filter(node=>ts.isFunctionDeclaration(node)?functions.includes(node.name?.text):
+  ts.isVariableStatement(node)&&node.declarationList.declarations.some(item=>variables.includes(item.name.getText(ast))));
+ assert.equal(nodes.length,variables.length+functions.length);
+ const power=evaluatePerformanceModule(nodes.map(node=>node.getText(ast)).join('\n')+'\nexport {observePowerChangePerformanceRestore,schedulePowerChangePerformanceRestore};',{}, {
+  window:{setTimeout:(run,ms)=>{timers.set(++id,{run,ms});return id},clearTimeout:key=>timers.delete(key)},
+  getSharedPowerLifecycle:f.readRuntimePower,beginSharedPowerLifecycleReadback:f.beginPowerReadback,
+  isSharedPowerLifecycleAdmitted:f.isPowerAdmitted,
+  sharedPowerOperationKey:f.sharedPowerOperationKey,
+  powerLifecycle:{get:async()=>((boundary==='old read after suspend'||lateReceipt)&&!resolveRead)?
+   await new Promise(resolve=>{resolveRead=resolve}):ports.lifecycle},
+  detectPowerModeReliable:async()=>{
+   ++sideReads;
+   if(readmission&&sideReads===1)return await new Promise(resolve=>{resolveSide=resolve});
+   if(inconclusive||(lateSide||lateReceipt)&&sideReads<=3)return 'ac';
+   if(lateSide&&sideReads===4)return await new Promise(resolve=>{resolveSide=resolve});
+   return 'dc';
+  },reconcileRememberedPowerScheme:async current=>{assert(current());return 'auto'},
+  restorePerformanceScheduleIfConfigured:async (side,options)=>{assert(options.ownsPowerRequest());restores.push({side,generation:f.readRuntimePower().generation})},
+ });
+ const stopPrior=readmission?f.observePower(state=>{
+  if(state.notificationPending)f.publishRuntimePower({...ready,publicationRevision:4});
+ }):()=>{};
+ const stop=f.observePower(power.observePowerChangePerformanceRestore,{observeNotificationSequence:true,observeSuspendSerial:true});
+ const tick=async()=>{const entry=timers.entries().next().value;assert(entry,'missing original restore timer');timers.delete(entry[0]);entry[1].run();await turn()};
+ try{
+  await turn();assert.equal(f.readRuntimePower()?.generation,2);
+  power.schedulePowerChangePerformanceRestore('dc');
+  if(boundary==='new ready before push')ports.lifecycle=next;
+  if(lateSide||lateReceipt||inconclusive) {
+   for(const delay of [0,250,750,1500]) {
+    assert.equal([...timers.values()][0]?.ms,delay,'original observation backoff');
+    await tick();
+   }
+   assert.equal(sideReads,4);assert.deepEqual(restores,[]);
+   if(lateSide||lateReceipt) {
+    assert.equal(typeof (lateSide?resolveSide:resolveRead),'function');
+    f.publishRuntimePower({...next,phase:'resuming',hardwareWritesAllowed:false});
+    assert.equal(timers.size,0,'no retry while the public scope is closed');
+   }
+   f.publishRuntimePower({...next,publicationRevision:4});
+   if(inconclusive) {
+    assert.equal(timers.size,0,'four current mismatches exhaust the original budget even across a wake');
+    assert.deepEqual(restores,[]);return;
+   }
+   assert.equal([...timers.values()][0]?.ms,1500,'Ready must recover the last uncommitted observation');
+   await tick();
+   resolveSide?.('dc');resolveRead?.(ready);await turn();
+   assert.equal(sideReads,5,'old completion must not schedule another observation');
+  }else await tick();
+  if(readmission){
+   assert.equal(typeof resolveSide,'function');
+   f.publishRuntimePower({publicationRevision:3,notificationPending:true});
+   assert.equal([...timers.values()][0]?.ms,0,'same-scope readmission must regain the unspent observation');
+   await tick();
+   resolveSide('dc');await turn();
+   assert.equal(sideReads,2,'stale source reply must not spend another slot');
+  }
+  if(boundary==='new ready before push'){
+   assert.deepEqual({generation:f.readRuntimePower()?.generation,restores}, {generation:3,restores:[]});
+   assert.equal(timers.size,1);await tick();
+  }
+  if(boundary==='old read after suspend'){
+   assert.equal(typeof resolveRead,'function');f.publishRuntimePower({...next,phase:'resuming',hardwareWritesAllowed:false});
+   resolveRead(ready);await turn();assert.equal(timers.size,0);assert.deepEqual(restores,[]);
+   f.publishRuntimePower({...next,publicationRevision:4});await tick();
+  }
+  assert.deepEqual(restores,[{side:'dc',generation:boundary==='same scope'||readmission?2:3}]);assert.equal(timers.size,0);
+ }finally{resolveSide?.('dc');resolveRead?.(ready);stop();stopPrior();}
+ assert.equal(f.runtimePowerListenerCount(),0);
+});
+for(const boundary of ['notification','coalesced ready','stop','reentrant ready'])await check('resident policy power read releases scheduler on '+boundary,async()=>{
+ const settle=async()=>{for(let i=0;i<1000;i++)await Promise.resolve()};
+ let busy=true,started=0,aborts=0,done=false,release;
+ const reply=new Promise(resolve=>{release=resolve});
+ const ports={isQuickActionBusy:()=>busy,lifecycle:{known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,notificationPending:false,observedNotificationSequence:1,suspendSerial:1,publicationRevision:1},
+  beforeRuntimePowerRead:signal=>{
+   if(++started!==1)return;
+   return new Promise((resolve,reject)=>{
+    const abort=()=>{
+     aborts++;
+     if(boundary==='reentrant ready')f.publishRuntimePower({phase:'ready',hardwareWritesAllowed:true,notificationPending:false,publicationRevision:4,observedNotificationSequence:3});
+     reject(Error('fixture IPC read retired'));
+    };
+    signal?.addEventListener('abort',abort,{once:true});
+    void reply.then(()=>{signal?.removeEventListener('abort',abort);resolve()});
+   });
+  }};
+ const f=fixture({dedicated:true,ports});let scheduled;
+ try{
+  f.runtime.startGamePolicyRuntime();await settle();
+  assert(f.runtimePowerListenerCount()>0,'fixture delivers through the public subscription');
+  const run=f.tasks.get('game-policy-runtime-retry');assert.equal(typeof run,'function');
+  busy=false;scheduled=run().then(()=>{done=true});await settle();
+  assert.equal(started,1);assert.equal(done,false);assert.equal(f.hardwareWrites.length,0);
+  f.publishRuntimePower({publicationRevision:2});await settle();
+  assert.equal(started,1);assert.equal(aborts,0);assert.equal(done,false);
+  if(boundary==='stop')f.runtime.stopGamePolicyRuntime();
+  else if(boundary==='reentrant ready')f.publishRuntimePower({phase:'suspending',hardwareWritesAllowed:false,notificationPending:true,publicationRevision:3,observedNotificationSequence:2,suspendSerial:2});
+  else f.publishRuntimePower({publicationRevision:3,observedNotificationSequence:2,...(boundary==='coalesced ready'?{generation:2,suspendSerial:2}:{})});
+  await settle();
+  assert.equal(done,true,'scheduled reconcile must settle before old power IPC replies');
+  assert.equal(aborts,1);
+  const writes=clone(f.hardwareWrites);
+  assert.equal(writes.filter(w=>w.kind==='cpu').length,boundary==='stop'?0:1,'the current policy must apply once after Ready');
+  release();await scheduled;await settle();assert.deepEqual(f.hardwareWrites,writes);
+ }finally{release();f.runtime.stopGamePolicyRuntime();await scheduled;await settle();}
+ assert.equal(f.tasks.size,0);assert.equal(f.runtimePowerListenerCount(),0);
+});
+for(const boundary of ['notification','coalesced ready','stop','settings transaction'])await check('resident frame template read releases scheduler on '+boundary,async()=>{
+ const turn=()=>new Promise(resolve=>setImmediate(resolve));
+ let busy=true,reads=0,done=false,release;
+ const oldReply=new Promise(resolve=>{release=resolve});
+ const ports={isQuickActionBusy:()=>busy,lifecycle:{known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,observedNotificationSequence:1,suspendSerial:1,publicationRevision:1},runtimeFrameReads:true,
+  runtimeFrameTemplate:async()=>{if(++reads===1&&boundary!=='settings transaction'){await oldReply;return 'desktop';}return 'portable';},
+  beforeSettingsRead:async key=>{if(key==='rtss'&&boundary==='settings transaction')await oldReply;}};
+ const f=fixture({dedicated:true,ports});let scheduled;
+ f.settings.rtss.templateDefaults=true;
+ try{
+  f.runtime.startGamePolicyRuntime();await turn();
+  const run=f.tasks.get('game-policy-runtime-retry');assert.equal(typeof run,'function');
+  busy=false;scheduled=run().then(()=>{done=true});await turn();
+  const beforeReads=boundary==='settings transaction'?0:1;
+  assert.equal(reads,beforeReads);assert.equal(done,false);assert.equal(f.hardwareWrites.length,0);
+  f.publishRuntimePower({publicationRevision:2});await turn();
+  assert.equal(reads,beforeReads);assert.equal(done,false,'diagnostic publication must not cancel the current read');
+  if(boundary==='stop'||boundary==='settings transaction')f.runtime.stopGamePolicyRuntime();
+  else f.publishRuntimePower({publicationRevision:3,observedNotificationSequence:2,...(boundary==='coalesced ready'?{generation:2,suspendSerial:2}:{})});
+  await turn();
+  if(boundary==='settings transaction'){
+   assert.equal(done,false,'the settings transaction must retain its original wait');
+   release();await scheduled;await turn();
+   assert.equal(reads,0,'retired settings must not enter a new template probe');
+   assert.deepEqual(f.hardwareWrites,[]);return;
+  }
+  assert.equal(done,true,'scheduled reconcile must return before retired frame settings reply');
+  assert.equal(reads,boundary==='stop'?1:2);
+  const writes=clone(f.hardwareWrites),core=clone(f.corePolicyCalls);
+  assert.equal(writes.filter(w=>w.kind==='cpu').length,boundary==='stop'?0:1);
+  release();await scheduled;await turn();
+  assert.deepEqual(f.hardwareWrites,writes);assert.deepEqual(f.corePolicyCalls,core);
+ }finally{release();f.runtime.stopGamePolicyRuntime();await scheduled;await turn();}
+ assert.equal(f.tasks.size,0);assert.equal(f.runtimePowerListenerCount(),0);
+});
+for(const boundary of ['notification','coalesced ready'])await check('resident restore preparation releases schedule on '+boundary,async()=>{
+ const turn=()=>new Promise(resolve=>setImmediate(resolve));
+ let busy=true,probes=0,aborts=0,done=false,release;
+ const reply=new Promise(resolve=>{release=resolve});
+ const ports={isQuickActionBusy:()=>busy,
+  lifecycle:{known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,notificationPending:false,observedNotificationSequence:1,suspendSerial:1,publicationRevision:1},
+  beforeRestoreCoreRead:async signal=>{
+   if(++probes!==1)return;
+   const abort=()=>{aborts++};
+   signal?.addEventListener('abort',abort,{once:true});
+   try { await reply; }
+   finally { signal?.removeEventListener('abort',abort); }
+  }};
+ const f=fixture({dedicated:true,ports});let scheduled;
+ try{
+  f.runtime.startGamePolicyRuntime();await turn();
+  const run=f.tasks.get('game-policy-runtime-retry');assert.equal(typeof run,'function');
+  busy=false;scheduled=run().then(()=>{done=true});await turn();
+  assert.equal(probes,1);assert.equal(done,false);assert(f.schedule.isPerformanceScheduleBusy());assert.equal(f.hardwareWrites.length,0);
+  f.publishRuntimePower({publicationRevision:2});await turn();
+  assert.equal(probes,1);assert.equal(aborts,0);assert.equal(done,false);
+  f.publishRuntimePower({publicationRevision:3,observedNotificationSequence:2,...(boundary==='coalesced ready'?{generation:2,suspendSerial:2}:{})});
+  await turn();
+  assert.equal(done,true,'the original scheduled restore is still waiting on retired topology');
+  assert.equal(aborts,1);assert(!f.schedule.isPerformanceScheduleBusy());assert.equal(f.hardwareWrites.length,0);
+  await flushRuntime(f);
+  const writes=clone(f.hardwareWrites);assert.equal(writes.filter(w=>w.kind==='cpu').length,1);
+  release();await scheduled;await turn();assert.deepEqual(f.hardwareWrites,writes);
+ }finally{release();f.runtime.stopGamePolicyRuntime();await scheduled;await turn();}
+ assert.equal(f.tasks.size,0);assert.equal(f.runtimePowerListenerCount(),0);
+});
+await check('resident policy power read cancellation preserves an already dispatched CPU write',async()=>{
+ const settle=async()=>{for(let i=0;i<1000;i++)await Promise.resolve()};
+ let busy=true,release,done=false;
+ const receipt=new Promise(resolve=>{release=resolve});
+ const ports={isQuickActionBusy:()=>busy,afterCpuWrite:()=>receipt,
+  lifecycle:{known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,notificationPending:false,observedNotificationSequence:1,suspendSerial:1,publicationRevision:1}};
+ const f=fixture({dedicated:true,ports});let scheduled;
+ try{
+  f.runtime.startGamePolicyRuntime();await settle();
+  const run=f.tasks.get('game-policy-runtime-retry');assert.equal(typeof run,'function');
+  busy=false;scheduled=run().then(()=>{done=true});await settle();
+  const writes=clone(f.hardwareWrites);assert.equal(writes.filter(w=>w.kind==='cpu').length,1);
+  f.publishRuntimePower({generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2});
+  await settle();assert.equal(done,false);assert.deepEqual(f.hardwareWrites,writes);
+  release();await scheduled;
+ }finally{release();f.runtime.stopGamePolicyRuntime();await scheduled;await settle();}
+ assert.equal(f.tasks.size,0);assert.equal(f.runtimePowerListenerCount(),0);
+});
+for(const boundary of ['notification','coalesced ready','stop'])await check('resident policy core read releases scheduler on '+boundary,async()=>{
+ const turn=()=>new Promise(resolve=>setImmediate(resolve));
+ let busy=true,probes=0,aborts=0,done=false,release;
+ const reply=new Promise(resolve=>{release=resolve});
+ const ports={smtAvailable:true,isQuickActionBusy:()=>busy,
+  lifecycle:{known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,notificationPending:false,observedNotificationSequence:1,suspendSerial:1,publicationRevision:1},
+  beforeRuntimeCoreRead:signal=>{
+   if(++probes!==1)return;
+   return new Promise((resolve,reject)=>{
+    const abort=()=>{aborts++;reject(Error('fixture IPC core read retired'))};
+    signal?.addEventListener('abort',abort,{once:true});
+    void reply.then(()=>{signal?.removeEventListener('abort',abort);resolve()});
+   });
+  }};
+ const f=fixture({gameActive:true,configured:false,ports});
+ const target={...f.game,source:'whitelist'};
+ f.setGame(target);f.settings.performanceSchedule.hyperThreadPolicy='off';
+ let scheduled;
+ try{
+  f.runtime.startGamePolicyRuntime();await turn();
+  const run=f.tasks.get('game-policy-runtime-retry');assert.equal(typeof run,'function');
+  busy=false;scheduled=run().then(()=>{done=true});await turn();
+  assert.equal(probes,1);assert.equal(done,false);assert.deepEqual(f.corePolicyCalls,[]);
+  f.publishRuntimePower({publicationRevision:2});await turn();
+  assert.equal(probes,1);assert.equal(aborts,0);assert.equal(done,false);
+  if(boundary==='stop')f.runtime.stopGamePolicyRuntime();
+  else f.publishRuntimePower({publicationRevision:3,observedNotificationSequence:2,...(boundary==='coalesced ready'?{generation:2,suspendSerial:2}:{})});
+  await turn();
+  assert.equal(done,true,'scheduled reconcile must settle before old core IPC replies');
+  assert.equal(aborts,1);
+  const expected=boundary==='stop'?[]:[{kind:'apply',args:[target,'default','off',boundary==='coalesced ready'?[2,2,2]:[1,1,2]]}];
+  assert.deepEqual(f.corePolicyCalls,expected);
+  release();await scheduled;await turn();assert.deepEqual(f.corePolicyCalls,expected);
+ }finally{release();f.runtime.stopGamePolicyRuntime();await scheduled;await turn();}
+ assert.equal(f.tasks.size,0);assert.equal(f.runtimePowerListenerCount(),0);
+});
+await check('SMT manual save crossing sleep hands the saved preference to the resident owner',async()=>{
+ const turn=()=>new Promise(resolve=>setImmediate(resolve));
+ const ports={smtAvailable:true,lifecycle:{known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,observedNotificationSequence:1,suspendSerial:1,publicationRevision:1}};
+ const f=fixture({gameActive:true,configured:false,ports});
+ const off=f.observePower();await turn();
+ const shown=await f.schedule.getContinuousPerformanceSnapshot('global');
+ ports.beforeSettingsCommit=()=>{f.publishRuntimePower({phase:'suspending',hardwareWritesAllowed:false,observedNotificationSequence:2,suspendSerial:2,publicationRevision:2});
+   f.publishRuntimePower({phase:'ready',hardwareWritesAllowed:true,generation:2,observedNotificationSequence:3,publicationRevision:3});};
+ try{
+  await assert.rejects(f.schedule.updateContinuousPerformanceControls(shown.identity,{hyperThreadMode:'off'}));
+  assert.equal(f.settings.performanceSchedule.hyperThreadPolicy,'off');assert.deepEqual(f.corePolicyCalls,[]);
+  ports.beforeSettingsCommit=undefined;f.runtime.startGamePolicyRuntime();await flushRuntime(f);
+  assert.equal(f.corePolicyCalls.filter(c=>c.kind==='apply').length,1);
+  assert.deepEqual(f.corePolicyCalls.find(c=>c.kind==='apply').args[3],[2,2,3]);
+ }finally{f.runtime.stopGamePolicyRuntime();off();}
+});
+await check('SMT manual receipt loss is not replayed by the resident owner',async()=>{
+ const turn=()=>new Promise(resolve=>setImmediate(resolve));
+ const ports={smtAvailable:true,onCorePolicyTransport:options=>assert.deepEqual(clone(options),{timeoutMs:10000}),onCorePolicyCall:async()=>{throw Error('manual receipt lost');}};
+ const f=fixture({gameActive:true,configured:false,ports});
+ const off=f.observePower();await turn();
+ try{
+  const shown=await f.schedule.getContinuousPerformanceSnapshot('global');
+  await assert.rejects(f.schedule.updateContinuousPerformanceControls(shown.identity,{hyperThreadMode:'off'}),/manual receipt lost/);
+  assert.equal(f.settings.performanceSchedule.hyperThreadPolicy,'off');assert.equal(f.corePolicyCalls.length,1);
+  ports.onCorePolicyCall=undefined;f.runtime.startGamePolicyRuntime();await flushRuntime(f);
+  assert.equal(f.corePolicyCalls.length,1);
+  f.setGame({...f.game,pid:101,processCreated:'born101'});await flushRuntime(f);
+  assert.equal(f.corePolicyCalls.length,2);assert.equal(f.corePolicyCalls[1].args[0].pid,101);
+ }finally{f.runtime.stopGamePolicyRuntime();off();}
+});
+for(const outcome of ['accepted','refused','receipt lost'])await check('resident affinity write across Ready: '+outcome,async()=>{
+ const turn=()=>new Promise(resolve=>setImmediate(resolve));
+ let settle,attempt=0;
+ const terminal=new Promise(resolve=>{settle=resolve});
+ const ports={smtAvailable:true,lifecycle:{known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,observedNotificationSequence:1,suspendSerial:1,publicationRevision:1},
+  onCorePolicyCall:async()=>{if(++attempt!==1)return true;await terminal;if(outcome==='receipt lost')throw Error('receipt lost');return outcome==='accepted';}};
+ const f=fixture({gameActive:true,configured:false,ports});
+ f.settings.performanceSchedule.hyperThreadPolicy='off';
+ let scheduled;
+ try{
+  f.runtime.startGamePolicyRuntime();await turn();
+  scheduled=f.tasks.get('game-policy-runtime-retry')();await turn();
+  assert.equal(attempt,1);assert.deepEqual(f.corePolicyCalls[0].args[3],[1,1,1]);
+  f.publishRuntimePower({generation:2,suspendSerial:2,observedNotificationSequence:3,publicationRevision:2});await turn();
+  assert.equal(attempt,1,'a submitted write must retain its original receipt');
+  settle();await turn();await flushRuntime(f);
+  assert.equal(attempt,outcome==='refused'?2:1);
+  if(outcome==='refused')assert.deepEqual(f.corePolicyCalls[1].args[3],[2,2,3]);
+  if(outcome==='receipt lost'){
+   f.setGame({...f.game,pid:101,processCreated:'born101'});await flushRuntime(f);
+   assert.equal(attempt,2,'a different process can still be reconciled');
+  }
+ }finally{settle();f.runtime.stopGamePolicyRuntime();await scheduled;}
+});
 await check('TDP invalid slow: bad source flag still restores displayed120 using cached owner without full settings reads',async()=>{
  const controls=models.normalizeContinuousControls(undefined);controls.ac.tdp=120;controls.ac.tdpCeiling=120;controls.ac.tdpValid=false;controls.ac.cpuValid=false;
  const ports={now:100000,initialSettings:{performanceSchedule:{version:2,configured:true,enabled:true,controls},rtss:{frameRates:frames.frameRatePair({})}}},f=fixture({ports});
@@ -236,12 +820,15 @@ await check('TDP fresh: first120W write failure retries only TDP and settles wit
 });
 await check('TDP fresh: startup and wake settle checks keep the desktop120 target without replaying CPU',async()=>{
  const settings=await initialRepositorySettings(),ports={initialSettings:settings,template:'desktop',now:100000},f=fixture({ports});
+ try{
  f.runtime.startGamePolicyRuntime();await flushRuntime(f);ports.now+=4000;await flushRuntime(f);ports.now+=8000;await flushRuntime(f);
  assert.equal(f.tasks.size,0);assert.equal(f.hardwareWrites.filter(w=>w.kind==='cpu').length,1);
  assert.deepEqual(f.hardwareWrites.filter(w=>w.kind==='tdp').map(w=>w.watts),[120,120,120]);
- f.hardwareWrites.length=0;f.runtime.requestGamePolicyTdpReconciliation(2);await flushRuntime(f);ports.now+=4000;await flushRuntime(f);ports.now+=8000;await flushRuntime(f);
+ f.hardwareWrites.length=0;f.publishRuntimePower({known:true,generation:2,suspendSerial:1,observedNotificationSequence:1,publicationRevision:1});
+ await flushRuntime(f);ports.now+=4000;await flushRuntime(f);ports.now+=8000;await flushRuntime(f);
  assert.deepEqual(f.hardwareWrites.filter(w=>w.kind==='tdp').map(w=>w.watts),[120,120,120]);assert.equal(f.hardwareWrites.filter(w=>w.kind==='cpu').length,0);
- assert.equal(f.tasks.size,0);f.runtime.stopGamePolicyRuntime();
+ assert.equal(f.tasks.size,0);
+ }finally{f.runtime.stopGamePolicyRuntime();}
 });
 await check('自动专属的唤醒归属独立于全局手动/未配置状态',async()=>{
  for(const configured of [false,true]){const f=fixture({mode:'auto',dedicated:true,configured});f.settings.performanceSchedule.enabled=false;f.settings.performanceSchedule.controls.ac.mode='manual';assert.equal(await f.schedule.getPerformanceScheduleOwnership(),'auto')}
@@ -308,6 +895,7 @@ for (const mode of ['auto','manual']) await check('SMT '+mode+' 同构ROG/无游
 });
 await check('SMT专属独立于全局，开启恢复默认；主性能页只显示全局偏好',async()=>{
  const f=fixture({mode:'manual',dedicated:true,ports:{smtAvailable:true,heterogeneous:false}});
+ const off=f.observePower();await new Promise(resolve=>setImmediate(resolve));
  let global=await f.schedule.getContinuousPerformanceSnapshot('global');await f.schedule.updateContinuousPerformanceControls(global.identity,{hyperThreadMode:'off'});
  assert.equal(f.corePolicyCalls.length,0,'Global editor cannot override an enabled dedicated profile');
  assert.equal((await f.schedule.getContinuousPerformanceSnapshot('effective')).hyperThreadMode,'off');
@@ -321,7 +909,7 @@ await check('SMT专属独立于全局，开启恢复默认；主性能页只显�
  assert(f.corePolicyCalls.some(c=>c.kind==='apply'&&c.args[2]==='off'));
  f.setGame(null);await flushRuntime(f);assert.equal(f.settings.performanceSchedule.hyperThreadPolicy,'off');
  f.setGame({pid:33,processCreated:'born33',name:'other.exe',path:'C:/other.exe'});await flushRuntime(f);
- assert(f.corePolicyCalls.some(c=>c.kind==='apply'&&c.args[0].pid===33&&c.args[2]==='off'));f.runtime.stopGamePolicyRuntime();
+ assert(f.corePolicyCalls.some(c=>c.kind==='apply'&&c.args[0].pid===33&&c.args[2]==='off'));f.runtime.stopGamePolicyRuntime();off();
 });
 await check('旧EXE独立记录不再反向改变全局开关；默认开启不施加线程限制',async()=>{
  const f=fixture({mode:'manual',configured:false,gameActive:true,ports:{smtAvailable:true}});
@@ -482,14 +1070,18 @@ await check('TDP safety: unknown game readiness with empty dedicated bank still 
  const dedicated=fixture({dedicated:true,mode:'auto',ports:{gameReady:false}});assert.equal(await dedicated.schedule.reconcilePerformanceScheduleTdp(),false);assert.deepEqual(dedicated.hardwareWrites,[]);
 });
 await check('TDP safety: wake and late OEM override recover without FPS/GPU or valid CPU',async()=>{
- const ports={now:100000},f=fixture({mode:'auto',ports});f.settings.performanceSchedule.controls.ac.cpuValid=false;f.runtime.startGamePolicyRuntime();await flushRuntime(f);
+ const ports={now:100000},f=fixture({mode:'auto',ports});f.settings.performanceSchedule.controls.ac.cpuValid=false;
+ try{
+ f.runtime.startGamePolicyRuntime();await flushRuntime(f);
  ports.now+=12000;await flushRuntime(f);ports.now+=4000;await flushRuntime(f);f.hardwareWrites.length=0;
- f.runtime.requestGamePolicyTdpReconciliation(2);await flushRuntime(f);assert.equal(f.hardwareWrites.at(-1)?.watts,55);
+ f.publishRuntimePower({known:true,generation:2,suspendSerial:1,observedNotificationSequence:1,publicationRevision:1});
+ await flushRuntime(f);assert.equal(f.hardwareWrites.at(-1)?.watts,55);
  ports.now+=4000;await flushRuntime(f);ports.now+=8000;await flushRuntime(f);assert.equal(f.hardwareWrites.length,3);
  f.hardwareWrites.length=0;
  for(let n=0;n<5;n++){ports.now+=3000;f.publishMonitor({hwDown:false,top:{tdpW:70,cpuPowerValid:true,ts:ports.now},fps:{hardwareObservedAt:ports.now}});await flushRuntime(f);}
  assert.equal(f.hardwareWrites.length,1);assert.equal(f.hardwareWrites[0].watts,55);assert.equal(f.hardwareWrites[0].kind,'tdp');
- f.runtime.stopGamePolicyRuntime();assert.equal(f.tasks.size,0);ports.now+=30000;f.publishMonitor({top:{tdpW:70,cpuPowerValid:true,ts:ports.now}});assert.equal(f.tasks.size,0);
+ }finally{f.runtime.stopGamePolicyRuntime();}
+ assert.equal(f.tasks.size,0);ports.now+=30000;f.publishMonitor({top:{tdpW:70,cpuPowerValid:true,ts:ports.now}});assert.equal(f.tasks.size,0);
 });
 await check('TDP safety: invalid targets, explicit OFF, unknown source and superseded cached owner cannot dispatch',async()=>{
  for(const state of ['invalid','off','source','power']){const ports={},f=fixture({mode:'auto',ports});if(state==='invalid')f.settings.performanceSchedule.controls.ac.tdpValid=false;if(state==='off')f.settings.performanceSchedule.suspended=true;if(state==='source')f.sourceMode.value=null;if(state==='power')ports.lifecycle={phase:'resuming',hardwareWritesAllowed:false,generation:2};assert.equal(await f.schedule.reconcilePerformanceScheduleTdp(),false);assert.equal(f.hardwareWrites.length,0,state);}
@@ -513,11 +1105,17 @@ await check('TDP safety: partial TDP failure retries only TDP, never replays an 
  ports.beforeTdpWrite=undefined;ports.now+=30000;await flushRuntime(f);assert.equal(f.hardwareWrites.filter(w=>w.kind==='tdp').at(-1)?.watts,55);assert.equal(f.hardwareWrites.filter(w=>w.kind==='cpu').length,1);f.runtime.stopGamePolicyRuntime();
 });
 await check('TDP safety: duplicate wake, OFF and a source change cancel delayed corrections of the previous owner',async()=>{
- const ports={now:100000},f=fixture({mode:'manual',ports});f.runtime.startGamePolicyRuntime();await flushRuntime(f);f.hardwareWrites.length=0;
- f.runtime.requestGamePolicyTdpReconciliation(2);await flushRuntime(f);assert.equal(f.hardwareWrites.length,1);
- for(let n=0;n<10;n++)f.runtime.requestGamePolicyTdpReconciliation(2);await flushRuntime(f);assert.equal(f.hardwareWrites.length,1);
+ const ports={now:100000},f=fixture({mode:'manual',ports});
+ try{
+ f.runtime.startGamePolicyRuntime();await flushRuntime(f);f.hardwareWrites.length=0;
+ assert.equal(f.runtime.requestGamePolicyTdpReconciliation(2),false,'a future generation without public Ready cannot start recovery');
+ f.publishRuntimePower({known:true,generation:2,suspendSerial:1,observedNotificationSequence:1,publicationRevision:1});
+ await flushRuntime(f);assert.equal(f.hardwareWrites.length,1);
+ for(let n=0;n<10;n++)assert.equal(f.runtime.requestGamePolicyTdpReconciliation(2),false);
+ await flushRuntime(f);assert.equal(f.hardwareWrites.length,1);
  f.sourceMode.value='dc';for(const cb of f.powerListeners)cb();await flushRuntime(f);f.hardwareWrites.length=0;ports.now+=4000;await flushRuntime(f);assert.ok(f.hardwareWrites.every(w=>w.kind==='tdp'&&w.side==='dc'&&w.watts===30));
- await f.schedule.stopPerformanceScheduleAndUseWindowsBalanced();await flushRuntime(f);f.hardwareWrites.length=0;ports.now+=30000;await flushRuntime(f);assert.equal(f.hardwareWrites.length,0);f.runtime.stopGamePolicyRuntime();
+ await f.schedule.stopPerformanceScheduleAndUseWindowsBalanced();await flushRuntime(f);f.hardwareWrites.length=0;ports.now+=30000;await flushRuntime(f);assert.equal(f.hardwareWrites.length,0);
+ }finally{f.runtime.stopGamePolicyRuntime();}
 });
 await check('TDP safety: queued manual slider edit has priority over a background correction',async()=>{
  const f=fixture({mode:'manual'}),snapshot=await f.schedule.getContinuousPerformanceSnapshot();
@@ -525,6 +1123,23 @@ await check('TDP safety: queued manual slider edit has priority over a backgroun
  const [edit,recovery]=await Promise.allSettled([editing,f.schedule.reconcilePerformanceScheduleTdp()]);
  assert.equal(recovery.status,'fulfilled');assert.equal(recovery.value,false,'background correction must not supersede an already queued player operation');
  assert.equal(edit.status,'fulfilled');assert.equal(f.hardwareWrites.filter(w=>w.kind==='tdp').at(-1)?.watts,15);
+});
+await check('TDP hidden consumer: registered live lease without progress yields to unique TDP-only correction, display packets do not drive it',async()=>{
+ const ports={now:100000},f=fixture({mode:'auto',ports});
+ const s=await f.schedule.getContinuousPerformanceSnapshot();await f.schedule.updateContinuousPerformanceControls(s.identity,{tdp:30});
+ f.runtime.startGamePolicyRuntime();await flushRuntime(f);ports.now+=4000;await flushRuntime(f);ports.now+=8000;await flushRuntime(f);
+ const owner=f.ownerLease;assert.equal(owner.isCurrent(),true);f.hardwareWrites.length=0;ports.floatObservedAt=ports.now;
+ for(let n=0;n<4;n++){ports.now+=3000;f.publishDisplayMonitor({hwDown:false,top:{tdpW:44,cpuPowerValid:true,ts:ports.now}});await flushRuntime(f);}
+ assert.equal(f.hardwareWrites.length,0,'display-only stream must not own control');
+ for(let n=0;n<4;n++){ports.now+=3000;f.publishMonitor({hwDown:false,top:{tdpW:44,cpuPowerValid:true,ts:ports.now}});await flushRuntime(f);}
+ assert.deepEqual(f.hardwareWrites,[{kind:'tdp',side:'ac',watts:30}]);assert.equal(f.ownerLease,owner,'no restart or second owner');
+ f.runtime.stopGamePolicyRuntime();assert.equal(f.monitorControlListenerCount(),0);
+});
+await check('TDP hidden consumer: actively progressing float suppresses duplicate resident corrections',async()=>{
+ const ports={now:100000},f=fixture({mode:'auto',ports});const s=await f.schedule.getContinuousPerformanceSnapshot();await f.schedule.updateContinuousPerformanceControls(s.identity,{tdp:30});
+ f.runtime.startGamePolicyRuntime();await flushRuntime(f);ports.now+=4000;await flushRuntime(f);ports.now+=8000;await flushRuntime(f);f.hardwareWrites.length=0;
+ for(let n=0;n<60;n++){ports.now+=3000;ports.floatObservedAt=ports.now;f.publishMonitor({hwDown:false,top:{tdpW:44,cpuPowerValid:true,ts:ports.now}});await flushRuntime(f);}
+ assert.equal(f.hardwareWrites.length,0);f.runtime.stopGamePolicyRuntime();assert.equal(f.monitorControlListenerCount(),0);
 });
 await check('TDP recovery: enabled float with expired CPU lease yields only TDP to current saved30 and passive44W correction',async()=>{
  const ports={now:100000},f=fixture({mode:'auto',ports});
@@ -594,7 +1209,7 @@ await check('TDP safety: shell starts its sole resident writer before optional f
  assert(app.includes('requestGamePolicyTdpReconciliation(targetGeneration)'),'committed wake must schedule TDP-only settle checks');
 });
 assert(results.length>0,'No selected performance ownership case');
-const report={pass:results.every(x=>x.pass),count:results.length,failed:results.filter(x=>!x.pass).length,cases:results,selection:filter??'all',notRun,hardwareCalls:0,scope:'Actual performanceSchedule.ts with in-memory external boundaries; AST checks passive callsite wiring. No YMCC process, OS power, service or device execution.',sources:Object.fromEntries(['src/bridge/performanceSchedule.ts','src/bridge/performanceControls.ts','src/bridge/gamePolicyRuntime.ts','src/App.vue','src/bridge/bootModeGlobalPreferences.ts','src/bridge/inputConfigHash.ts','src/bridge/settingsBaseline.ts','PowerControl/settings-baseline.json','tools/fixtures/performance_memory_fixture.mjs','tools/performance_manual_idle_selftest.mjs'].map(file=>[file,crypto.createHash('sha256').update(source(file)).digest('hex')]))};
+const report={pass:results.every(x=>x.pass),count:results.length,failed:results.filter(x=>!x.pass).length,cases:results,selection:filter??'all',notRun,hardwareCalls:0,scope:'Actual performanceSchedule.ts, gamePolicyRuntime.ts, gameCorePolicy.ts and powerLifecycleState.ts with in-memory external boundaries; frame template cases also execute frameRateLimits.ts. AST checks passive callsite wiring. No YMCC process, OS power, service or device execution.',sources:Object.fromEntries(['src/bridge/performanceSchedule.ts','src/bridge/performanceControls.ts','src/bridge/gamePolicyRuntime.ts','src/bridge/gameCorePolicy.ts','src/bridge/powerLifecycleState.ts','src/bridge/frameRateLimits.ts','src/App.vue','src/bridge/bootModeGlobalPreferences.ts','src/bridge/inputConfigHash.ts','src/bridge/settingsBaseline.ts','PowerControl/settings-baseline.json','tools/fixtures/performance_memory_fixture.mjs','tools/performance_manual_idle_selftest.mjs'].map(file=>[file,crypto.createHash('sha256').update(source(file)).digest('hex')]))};
 if(freshSettingsCompilation)report.repositoryCompilation=freshSettingsCompilation;
 const out=process.argv[2]&&!process.argv[2].startsWith('--')?process.argv[2]:null;
 if(out)fs.mkdirSync(out,{recursive:true});

@@ -12,9 +12,13 @@
         for(const auto* command: {"lossless.detect","lossless.getState"}){
             beginRead();std::atomic<bool> first{true};ymcc::losslessUiaFixture::callHook=[&](const char* stage){if(std::string(stage)=="name"&&first.exchange(false)){std::lock_guard<std::mutex> lock(powerMutex);++nativePowerFact.publicationRevision;}};
             const auto r=callRead(command);expect(readableRead(command,r),"diagnostic-publication-keeps-current-read-valid");expectReadResources();
+            if(std::string(command)=="lossless.detect")expect(r.value("powerGeneration",0ULL)==nativePowerFact.generation&&
+                r.value("powerNotificationSequence",0ULL)==nativePowerFact.observedNotificationSequence&&
+                r.contains("powerSuspendSerial")&&r.value("powerSuspendSerial",0ULL)==nativePowerFact.suspendSerial,
+                "detect-positive-reply-carries-original-shared-power-scope");
             bool rejected=false;try{readEntries.at(command)(json{{"unexpected",true}});}catch(const std::runtime_error&){rejected=true;}
             expect(rejected,"read-preserves-original-invalid-schema-rejection");
-            for(unsigned stateIndex=0;stateIndex!=4;++stateIndex){reset();beginRead();{std::lock_guard<std::mutex> lock(powerMutex);if(stateIndex==0)known=false;else if(stateIndex==1)nativePowerFact.phase=1;else if(stateIndex==2)nativePowerFact.flags=1;else g_exitRequested=true;}
+            for(unsigned stateIndex=0;stateIndex!=4;++stateIndex){reset();beginRead();{std::lock_guard<std::mutex> lock(powerMutex);if(stateIndex==0)powerFactKnown=false;else if(stateIndex==1)nativePowerFact.phase=1;else if(stateIndex==2)nativePowerFact.flags=1;else g_exitRequested=true;}
                 expect(unavailableRead(command,callRead(command)),"unknown-nonready-closed-or-exit-refuses-read");expect(ymcc::losslessUiaFixture::factoryCalls==0&&ymcc::losslessUiaFixture::processOpened==0,"refused-read-performs-no-new-process-or-uia-work");expectReadResources();}
             reset();beginRead();
         }
@@ -23,7 +27,7 @@
       ,{"runtime-read-cancel-between-properties",[]{
         for(const auto* command: {"lossless.detect","lossless.getState"})for(unsigned change=0;change!=7;++change){
             reset();beginRead();std::atomic<bool> first{true};ymcc::losslessUiaFixture::callHook=[&](const char* stage){if(std::string(stage)!="name"||!first.exchange(false))return;
-                {std::lock_guard<std::mutex> lock(powerMutex);if(change==0)++nativePowerFact.generation;else if(change==1)++nativePowerFact.suspendSerial;else if(change==2)++nativePowerFact.observedNotificationSequence;else if(change==3)nativePowerFact.phase=1;else if(change==4)nativePowerFact.flags=7;else if(change==5)known=false;else g_exitRequested=true;}
+                {std::lock_guard<std::mutex> lock(powerMutex);if(change==0)++nativePowerFact.generation;else if(change==1)++nativePowerFact.suspendSerial;else if(change==2)++nativePowerFact.observedNotificationSequence;else if(change==3)nativePowerFact.phase=1;else if(change==4)nativePowerFact.flags=7;else if(change==5)powerFactKnown=false;else g_exitRequested=true;}
                 revocations.revoke();};
             const auto r=callRead(command);expect(unavailableRead(command,r),"changed-public-proof-cannot-return-stale-readable-result");
             expect(ymcc::losslessUiaFixture::propertyNameCalls==1&&ymcc::losslessUiaFixture::rootCalls==1,"cancellation-after-first-property-stops-later-uia-query");expectReadResources();

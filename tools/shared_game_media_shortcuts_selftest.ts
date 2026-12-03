@@ -13,13 +13,14 @@ for(const scenario of [
  {name:'inventory-only',installed:[generic],library:[shortcut],full:false,manual:true,send:true,ack:false,ids:[100]},
  {name:'automatic-scan',installed:[],library:[],full:true,manual:false,send:true,ack:false,ids:[]},
 ]){
- const reads={installed:0,library:0};const sent:Array<{targets:Array<{appId:number}>;inventoryRequestId?:string}>=[];
+ const reads={installed:0,library:0};const sent:Array<{targets:Array<{appId:number}>;inventoryRequestId?:string;replyStatus?:boolean}>=[];
  const owner=new SharedGameMedia({workAllowed:()=>true,backgroundEnabled:()=>true,installed:(async()=>{reads.installed++;if(scenario.installed instanceof Error)throw scenario.installed;return scenario.installed;}) as any,
    invoke:(async(command:string,args:any)=>{if(command==='gameMedia.inventory'){reads.library++;if(scenario.library instanceof Error)throw scenario.library;return scenario.library;}if(command==='gameMedia.background'){sent.push(args);return {};}throw Error(command);}) as any});
  try{
   await owner.supplement(scenario.full,scenario.manual,'manual-42');
   check(sent[0]?.inventoryRequestId===(scenario.ack?'manual-42':undefined),scenario.name+': only verified full manual inventory may acknowledge');
   check(sent.length===(scenario.send?1:0),scenario.name+': no pointless IPC or lost successful data');
+  if(scenario.send)check(sent[0]?.replyStatus===false,scenario.name+': supplementation does not consume queue status');
   check(JSON.stringify((sent[0]?.targets||[]).map(x=>x.appId))===JSON.stringify(scenario.ids),scenario.name+': preserve successful targets');
   check(reads.installed===Number(scenario.full)&&reads.library===1,scenario.name+': keep existing bounded reads');
  }finally{owner.stop();}

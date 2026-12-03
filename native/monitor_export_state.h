@@ -15,6 +15,35 @@ inline json selectedScalars(const json& raw,std::initializer_list<const char*> k
         else if(it->is_string()){const auto& text=it->get_ref<const std::string&>();out[key]=text.substr(0,maxString);}}
     return out;
 }
+inline json cpuTemperatureEvidence(const json& cache,long long nowMs) {
+    constexpr std::size_t maxTopBytes=64*1024;
+    const auto it=cache.find("top");
+    if(it==cache.end()||!it->is_string()||it->get_ref<const std::string&>().empty())
+        return {{"topState","not-present"}};
+    const auto& text=it->get_ref<const std::string&>();
+    if(text.size()>maxTopBytes)return {{"topState","byte-limit"}};
+    const auto top=json::parse(text,nullptr,false);
+    if(!top.is_object())return {{"topState","not-a-json-object"}};
+    const auto valid=top.find("cpuTempValid"), value=top.find("tempC"), down=top.find("hwDown");
+    const char* valueState="missing";
+    if(value!=top.end()){
+        if(value->is_null())valueState="null";
+        else if(!value->is_number())valueState="non-numeric";
+        else {const auto temp=value->get<double>();
+            valueState=std::isfinite(temp)&&temp>=0&&temp<=150?"in-display-range":"out-of-display-range";}
+    }
+    json evidence={{"topState","parsed"},{"validity",valid==top.end()?"missing":!valid->is_boolean()?"non-boolean":
+        valid->get<bool>()?"reported-valid":"reported-invalid"},{"valueState",valueState},
+        {"topHwDown",down!=top.end()&&down->is_boolean()?*down:json(nullptr)}};
+    const auto stamp=top.find("ts");
+    constexpr double maxSafeJsTimestamp=9007199254740991.0;
+    const double at=stamp!=top.end()&&stamp->is_number()?stamp->get<double>():0;
+    if(stamp==top.end())evidence["topTimestampState"]="missing";
+    else if(!(at>0&&at<=maxSafeJsTimestamp&&std::floor(at)==at))evidence["topTimestampState"]="invalid";
+    else if(at>nowMs)evidence["topTimestampState"]="future";
+    else {evidence["topTimestampState"]="observed";evidence["topSampleAgeMs"]=nowMs-static_cast<long long>(at);}
+    return evidence;
+}
 inline json snapshot(const json& cache,const json& machine,const json& settings,long long nowMs,const char* settingsStatus) {
     const bool hasRtss=settings.is_object()&&settings.contains("rtss")&&settings["rtss"].is_object();
     const bool hasPrefs=hasRtss&&settings["rtss"].contains("monitorOutput")&&settings["rtss"]["monitorOutput"].is_object();
@@ -36,6 +65,7 @@ inline json snapshot(const json& cache,const json& machine,const json& settings,
     // a way of smuggling a raw snapshot into the small export summary.
     for(auto it=meta.begin();it!=meta.end();)if(it.value().is_string())it=meta.erase(it);else ++it;
     for(const auto* key:{"top","fps"}){const auto it=cache.find(key);const bool present=it!=cache.end()&&it->is_string()&&!it->get_ref<const std::string&>().empty();meta[std::string(key)+"Present"]=present;meta[std::string(key)+"Bytes"]=present?it->get_ref<const std::string&>().size():0;}
+    meta["cpuTemperatureEvidenceV1"]=cpuTemperatureEvidence(cache,nowMs);
     json age=nullptr;
     if(cache.is_object()&&cache.contains("collectedAt")&&cache["collectedAt"].is_number_integer()){const auto at=cache["collectedAt"].get<long long>();if(at>0&&at<=nowMs)age=nowMs-at;}
     return {{"schemaVersion",2},{"observedAtMs",nowMs},{"evidenceScope","bounded-export-metadata-only-raw-snapshots-in-detailed-log"},

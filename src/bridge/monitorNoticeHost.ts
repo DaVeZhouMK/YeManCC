@@ -5,11 +5,11 @@ import { registerUpdateReadyPresenter } from './updateReadyNotice';
 import { onShortcutActionFeedback, type ShortcutActionFeedback } from './shortcutActionFeedback';
 import { createMonitorNoticeState, noticeAppearance } from './monitorShortcutNotice';
 import type { MonitorOutputPreferences } from './monitorHudModel';
-import { onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, isSharedPowerLifecycleAdmitted } from './powerLifecycleState';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, isSharedPowerLifecycleAdmitted } from './powerLifecycleState';
 
 const RECOVERY_POLICY=Object.freeze({
  maxAttempts:3,retryDelaysMs:Object.freeze([250,1000]),readyTimeoutMs:10000,
- resetOn:Object.freeze(['current-owner-ready','explicit-enable','new-committed-power-generation']),
+ resetOn:Object.freeze(['current-owner-ready','explicit-enable','new-committed-power-scope']),
  explicitFeedbackMayAdvanceScheduledAttempt:true,
 });
 let diagnosticHostSerial=0;
@@ -21,13 +21,28 @@ export function startMonitorNoticeHost(){
  let ended=false,ready=false,preferences:MonitorOutputPreferences|null=null,epoch=0,opening=false,prepareAgain=false;
  let own:NoticeOwner|null=null,earlyReady:{id:number;nonce:string}|null=null,sequence=0,pendingFeedbackId:string|null=null;
  let attempts=0,retryTimer:ReturnType<typeof setTimeout>|null=null,retryRevision=0;
- let readyTimer:ReturnType<typeof setTimeout>|null=null,readyRevision=0;
+ let lastStatusFailed=false,statusRecheckUsed=false;
+ let readyTimer:ReturnType<typeof setTimeout>|null=null,readyRevision=0,readyDeadline=0;
  let powerHeld=true,powerGeneration:number|null=null,committedGeneration=-1,probeOwner=false;
+ let powerSuspendSerial:number|undefined,committedSuspendSerial:number|undefined,powerNotificationSequence:number|undefined;
+ let powerAdmissionRevision:number|undefined;
+ let finalReservationContinued=false;
+ let finalReservation:{confirmed:boolean}|null=null,noticeIntent=0;
+ let statusRequest:AbortController|null=null;
  let ambiguousCreate=false,ambiguousLease=0,carrierBlocked=false,lastRetiredLease=0;
+ let committedScope=0,retirementDebt:{owner:NoticeOwner;attemptedScope:number}|null=null;
  const retiring=new Map<number,Promise<boolean>>(),createRequests=new Map<number,AbortController>();
  let retirements=0,retirementFailures=0,fallbackRetirements=0,lastRetirement:Retirement|null=null;
  const theme=()=>document.documentElement.dataset.theme;
- const desired=()=>!ended&&ready&&preferences?.popupEnabled===true&&!powerHeld&&!ambiguousCreate&&!carrierBlocked&&retiring.size===0;
+ const currentPowerAdmitted=()=>{
+  if(powerHeld)return false;
+  // A preceding subscriber can call this host before its own power callback runs.
+  const current=getSharedPowerLifecycle();
+  return current!==null&&isSharedPowerLifecycleAdmitted(current)&&!current.scopeReadbackPending&&
+   current.generation===powerGeneration&&current.suspendSerial===powerSuspendSerial&&
+   current.observedNotificationSequence===powerNotificationSequence&&(current.admissionRevision??0)===powerAdmissionRevision;
+ };
+ const desired=()=>!ended&&ready&&preferences?.popupEnabled===true&&!ambiguousCreate&&!carrierBlocked&&retiring.size===0&&currentPowerAdmitted();
  const diagnosticHostId=++diagnosticHostSerial,diagnosticLast=new Map<string,string>();
  let diagnosticFailures=0,firstFrameLease=0;
  const diagnosticNow=()=>typeof performance!=='undefined'?performance.now():Date.now();
@@ -48,20 +63,29 @@ export function startMonitorNoticeHost(){
  const state=createMonitorNoticeState({now:Date.now,setTimer:(fn,ms)=>setTimeout(fn,ms),clearTimer:id=>clearTimeout(id as ReturnType<typeof setTimeout>),changed:value=>{if(!value){pendingFeedbackId=null;hide();}}});
  function hide(){if(own)void invoke('monitorNotice.hide',{hudId:own.id,nonce:own.nonce,seq:sequence},{timeoutMs:2000}).catch(()=>{});}
  function cancelRecovery(){++retryRevision;if(retryTimer!==null){clearTimeout(retryTimer);note('retry-cancelled');}retryTimer=null;}
- function cancelReadyWait(){++readyRevision;if(readyTimer!==null){clearTimeout(readyTimer);note('ready-wait-cancelled');}readyTimer=null;}
- function closeNative(owner:NoticeOwner|null):Promise<boolean>{
+ function cancelReadyWait(keepDeadline=false){++readyRevision;if(readyTimer!==null){clearTimeout(readyTimer);note('ready-wait-cancelled');}readyTimer=null;if(!keepDeadline)readyDeadline=0;}
+ function resumeRetirement(){
+  const debt=retirementDebt;
+  if(!debt||retiring.size||debt.attemptedScope>=committedScope||ended||!ready||preferences?.popupEnabled!==true||carrierBlocked||!currentPowerAdmitted())return;
+  void closeNative(debt.owner,true);
+ }
+ function closeNative(owner:NoticeOwner|null,resuming=false):Promise<boolean>{
   if(!owner||!Number.isSafeInteger(owner.leaseId)||owner.leaseId<1)return Promise.resolve(owner===null);
+  if(owner.leaseId<=lastRetiredLease)return Promise.resolve(true);
   const existing=retiring.get(owner.leaseId);if(existing)return existing;
+  // A late create completion cannot renew the budget for an uncertain lease.
+  if(!resuming&&retirementDebt?.owner.leaseId===owner.leaseId)return Promise.resolve(false);
+  const attemptedScope=committedScope;
   let finish:(value:boolean)=>void=()=>{};
   const pending=new Promise<boolean>(resolve=>{finish=resolve;});retiring.set(owner.leaseId,pending);
   void (async()=>{
-   let confirmed=false,fallback=owner.id<1;const started=diagnosticNow();note('close-start',owner);
+   let confirmed=false,fallback=resuming||owner.id<1;const started=diagnosticNow();note(resuming?'retire-resumed':'close-start',owner);
    try{
-    if(owner.id>0){let reason='none';const start=diagnosticNow();
+    if(!resuming&&owner.id>0){let reason='none';const start=diagnosticNow();
      const result=await invoke<boolean>('monitorNotice.close',{hudId:owner.id,nonce:owner.nonce},{timeoutMs:2000}).catch(error=>{reason=errorKind(error);return false;});
      fallback=!result;note('close-result',owner,{ok:result===true,reason,elapsedMs:elapsed(start),timeoutMs:2000});}
     if(fallback)fallbackRetirements++;
-    for(let attempt=0;attempt<2&&!confirmed;attempt++){
+    for(let attempt=0;attempt<(resuming?1:2)&&!confirmed;attempt++){
      let reason='none';const start=diagnosticNow();
      const result=await invoke<Retirement & {obsolete?:boolean}>('monitorNotice.retire',{leaseId:owner.leaseId,nonce:owner.nonce},{timeoutMs:2000}).catch(error=>{reason=errorKind(error);return null;});
      note('retire-result',owner,{retireAttempt:attempt+1,fallback,reason,elapsedMs:elapsed(start),timeoutMs:2000,
@@ -72,19 +96,38 @@ export function startMonitorNoticeHost(){
     if(confirmed){
      lastRetiredLease=Math.max(lastRetiredLease,owner.leaseId);
      if(ambiguousLease<=lastRetiredLease){ambiguousCreate=false;ambiguousLease=0;}
+     if(retirementDebt&&retirementDebt.owner.leaseId<=lastRetiredLease)retirementDebt=null;
      createRequests.get(owner.leaseId)?.abort();
-    }else{retirementFailures++;ambiguousCreate=true;ambiguousLease=owner.leaseId;}
+    }else{
+     retirementFailures++;
+     if(owner.leaseId>lastRetiredLease&&owner.leaseId>=ambiguousLease){
+      ambiguousCreate=true;ambiguousLease=owner.leaseId;retirementDebt={owner,attemptedScope};
+     }
+    }
    }finally{
     retiring.delete(owner.leaseId);finish(confirmed);
     note(confirmed?'retire-confirmed':'retire-unconfirmed',owner,{fallback,elapsedMs:elapsed(started)});
     if(confirmed&&!own&&desired())scheduleRecovery();
+    // Ready can commit while this lease still waits for its original IPCs.
+    resumeRetirement();
    }
   })();
   return pending;
  }
+ function retireStatus(){
+  const request=statusRequest;if(!request)return;
+  // Status owns no native lease. Release only the renderer wait and return its unused attempt.
+  statusRequest=null;opening=false;attempts=Math.max(0,attempts-1);request.abort();
+ }
  function close(){
+  ++noticeIntent;finalReservation=null;
   ++epoch;cancelRecovery();cancelReadyWait();prepareAgain=false;probeOwner=false;state.clear();
+  retireStatus();
   const old=own;own=null;earlyReady=null;closeNative(old);
+ }
+ function continueFinalReservation(){
+  if(!finalReservation?.confirmed||!desired()||attempts!==RECOVERY_POLICY.maxAttempts||finalReservationContinued)return;
+  finalReservation=null;finalReservationContinued=true;--attempts;scheduleRecovery();
  }
  function scheduleRecovery(){
   if(!desired()||retryTimer!==null)return;
@@ -103,14 +146,15 @@ export function startMonitorNoticeHost(){
   if(!desired()||!own?.ready||own.id<1)return;
   note('healthy');attempts=0;probeOwner=false;cancelRecovery();cancelReadyWait();flushPendingFeedback();
  }
- function waitForReady(owner:NoticeOwner){
-  cancelReadyWait();const revision=readyRevision;note('ready-wait-start',owner);
-  readyTimer=setTimeout(()=>{
+ function waitForReady(owner:NoticeOwner,deadline=Date.now()+RECOVERY_POLICY.readyTimeoutMs){
+  cancelReadyWait();readyDeadline=deadline;const revision=readyRevision;note('ready-wait-start',owner);
+  const expire=()=>{
    if(revision!==readyRevision)return;
-   readyTimer=null;if(!desired()||own!==owner||owner.ready)return;
+   readyTimer=null;readyDeadline=0;if(!desired()||own!==owner||owner.ready)return;
    note('ready-timeout',owner,{timeoutMs:RECOVERY_POLICY.readyTimeoutMs});
    ++epoch;own=null;earlyReady=null;if(!pendingFeedbackId)state.clear();closeNative(owner);scheduleRecovery();
-  },RECOVERY_POLICY.readyTimeoutMs);
+  };
+  const delay=deadline-Date.now();if(delay>0)readyTimer=setTimeout(expire,delay);else expire();
  }
  async function prepare(advanceScheduled=false){
   if(!desired()||own&&!probeOwner||attempts>=RECOVERY_POLICY.maxAttempts){
@@ -118,11 +162,15 @@ export function startMonitorNoticeHost(){
   }
   if(opening){if(advanceScheduled)prepareAgain=true;return;}
   if(retryTimer!==null&&!advanceScheduled)return;
-  cancelRecovery();opening=true;++attempts;const ticket=++epoch,nonce=crypto.randomUUID();
+  cancelRecovery();opening=true;lastStatusFailed=false;++attempts;const ticket=++epoch,nonce=crypto.randomUUID(),statusAbort=new AbortController();
+  const notificationAtStart=powerNotificationSequence;
+  const reservationScope=committedScope,reservationIntent=noticeIntent;
+  statusRequest=statusAbort;
   let phase:'status'|'close'|'reserve'|'create'='status',retryNeeded=false,leaseId=0;const attemptStarted=diagnosticNow();note('attempt-start');
   try{
-   const status=await invoke<NoticeStatus>('monitorNotice.status',{}, {timeoutMs:3000});
-   if(!desired()||ticket!==epoch)return;
+   const status=await invoke<NoticeStatus>('monitorNotice.status',{}, {timeoutMs:3000,signal:statusAbort.signal});
+   if(statusAbort.signal.aborted||!desired()||ticket!==epoch)return;
+   statusRequest=null;
    if(!status||status.leaseProtocol!==1||typeof status.available!=='boolean'||!Number.isSafeInteger(status.id)||status.id<0)throw Error('Invalid notice status or lease protocol');
    note('status-result',own,{ok:true,statusReady:status.ready===true,available:status.available,recoveryBlocked:status.recoveryBlocked===true});
    if(status.recoveryBlocked===true){carrierBlocked=true;note('prepare-blocked',own,{reason:'carrier-blocked'});return;}
@@ -134,11 +182,26 @@ export function startMonitorNoticeHost(){
     if(!closed){retryNeeded=true;return;}
    }
    if(!desired()||ticket!==epoch)return;
+   if(notificationAtStart!==powerNotificationSequence){retryNeeded=true;return;}
    if(!status.available){retryNeeded=true;return;}
    phase='reserve';const reserved=await invoke<{leaseId:number;nonce:string}>('monitorNotice.reserve',{nonce},{timeoutMs:3000});
    if(!Number.isSafeInteger(reserved.leaseId)||reserved.leaseId<1||reserved.nonce!==nonce)throw Error('Invalid notice reservation');
    leaseId=reserved.leaseId;note('reserve-result',{id:0,leaseId,nonce,ready:false,diagnosticEpoch:ticket},{ok:true});
-   if(!desired()||ticket!==epoch){void closeNative({id:0,leaseId,nonce,ready:false});return;}
+   // A reservation may settle after a new public observation. Retire that
+   // exact lease before retrying instead of creating under the new scope.
+   if(!desired()||ticket!==epoch||notificationAtStart!==powerNotificationSequence){
+    const continuation=!ended&&preferences?.popupEnabled===true&&reservationIntent===noticeIntent&&reservationScope===committedScope&&
+      attempts===RECOVERY_POLICY.maxAttempts&&!finalReservationContinued?{confirmed:false}:null;
+    if(continuation)finalReservation=continuation;
+    const retired=closeNative({id:0,leaseId,nonce,ready:false});
+    if(continuation)void retired.then(confirmed=>{
+     if(finalReservation!==continuation)return;
+     if(!confirmed){finalReservation=null;return;}
+     // Ready and exact retirement can arrive in either order. Create has not run.
+     continuation.confirmed=true;continueFinalReservation();
+    });
+    return;
+   }
    // Register the native lease before ready can race the create response.
    own={id:0,leaseId,nonce,ready:false,diagnosticEpoch:ticket};phase='create';note('create-start');
    const abort=new AbortController();createRequests.set(leaseId,abort);
@@ -148,15 +211,22 @@ export function startMonitorNoticeHost(){
    own={id:created.id,leaseId,nonce,ready:earlyReadyFor(created.id,nonce),diagnosticEpoch:ticket};note('create-result',own,{ok:true});
    if(own.ready)healthy();else waitForReady(own);
   }catch(error){
+   if(statusAbort.signal.aborted)return;
+   if(ticket===epoch&&phase==='status')lastStatusFailed=true;
    note('attempt-error',own,{reason:errorKind(error),phase,elapsedMs:elapsed(attemptStarted)});
    // An IPC timeout does not cancel native create. Keep its uncertainty visible
    // and do not multiply surfaces while that operation lacks a native receipt.
    if(phase==='create'&&!(error instanceof IpcRemoteError)&&leaseId>lastRetiredLease){ambiguousCreate=true;ambiguousLease=leaseId;}
-   if(ticket===epoch){const old=own;own=null;earlyReady=null;cancelReadyWait();closeNative(old);retryNeeded=!ambiguousCreate;}
+   // A power transition retires the request, but the posted create still owns its lease.
+   const ownsCreate=phase==='create'&&own?.leaseId===leaseId&&own.nonce===nonce;
+   if(ticket===epoch||ownsCreate){const old=own;own=null;earlyReady=null;cancelReadyWait();closeNative(old);retryNeeded=!ambiguousCreate;}
   }finally{
-   if(leaseId)createRequests.delete(leaseId);opening=false;const again=prepareAgain;prepareAgain=false;
-   if(retryNeeded&&ticket===epoch)scheduleRecovery();
-   if(again&&desired())void prepare(true);
+   if(!statusAbort.signal.aborted){
+    if(statusRequest===statusAbort)statusRequest=null;
+    if(leaseId)createRequests.delete(leaseId);opening=false;const again=prepareAgain;prepareAgain=false;
+    if(retryNeeded&&ticket===epoch)scheduleRecovery();
+    if(again&&desired())void prepare(true);
+   }
   }
  }
  async function send(value:ShortcutActionFeedback):Promise<boolean>{
@@ -181,7 +251,11 @@ export function startMonitorNoticeHost(){
  });
  const offClosed=on<{id:number;nonce:string}>('monitorNotice.closed',event=>{
   if(!own||own.nonce!==event.nonce||own.id>0&&own.id!==event.id){note('closed-rejected',own,{reason:'stale-owner'});return;}note('owner-lost');
-  ++epoch;own=null;earlyReady=null;cancelReadyWait();if(!pendingFeedbackId)state.clear();scheduleRecovery();
+  const closed=own;
+  ++epoch;retireStatus();own=null;earlyReady=null;cancelReadyWait();if(!pendingFeedbackId)state.clear();
+  // The window can close before Create replies. Only the exact lease receipt can retire that wait.
+  if(createRequests.has(closed.leaseId))void closeNative(closed);
+  scheduleRecovery();
  });
  const offFeedback=onShortcutActionFeedback(value=>{
   if(!desired()){note('feedback-rejected',own,{reason:ended?'ended':!preferences?.popupEnabled?'off':powerHeld?'power-held':carrierBlocked?'carrier-blocked':'ambiguous'});return;}if(!state.accept(value))return;pendingFeedbackId=value.id;flushPendingFeedback();if(pendingFeedbackId)void prepare(true);
@@ -200,28 +274,69 @@ export function startMonitorNoticeHost(){
  function holdPower(generation:number){
   powerGeneration=generation;
   if(powerHeld)return;
-  powerHeld=true;++epoch;note('power-held');cancelRecovery();cancelReadyWait();prepareAgain=false;state.clear();
+  powerHeld=true;++epoch;note('power-held');cancelRecovery();cancelReadyWait(true);prepareAgain=false;state.clear();retireStatus();
  }
- function resumePower(generation:number){
+ function resumePower(generation:number,suspendSerial:number|undefined){
   const newGeneration=generation!==committedGeneration,wasHeld=powerHeld;
+  const newScope=newGeneration||(suspendSerial!==undefined&&committedSuspendSerial!==undefined&&suspendSerial>committedSuspendSerial);
   powerGeneration=generation;committedGeneration=generation;
-  if(!newGeneration&&!wasHeld)return;
+  if(newGeneration||suspendSerial!==undefined)committedSuspendSerial=suspendSerial;
+  if(!newScope&&!wasHeld)return;
+  if(newScope){attempts=0;lastStatusFailed=statusRecheckUsed=false;finalReservationContinued=false;finalReservation=null;++committedScope;}
+  const lastReadyDeadline=!newScope&&attempts>=RECOVERY_POLICY.maxAttempts?readyDeadline:0;
   powerHeld=false;note('power-committed');state.clear();cancelRecovery();cancelReadyWait();
+  // A posted Create may never acknowledge. Retire its exact lease before
+  // releasing that wait; a healthy, acknowledged owner is still probed below.
+  if(own&&createRequests.has(own.leaseId)){
+   const interrupted=own;own=null;earlyReady=null;void closeNative(interrupted);
+  }
+  resumeRetirement();
   if(!desired())return;
-  if(newGeneration)attempts=0;probeOwner=true;if(opening)prepareAgain=true;else void prepare();
+  continueFinalReservation();
+  // The final acknowledged create still owns its deadline when no probe remains.
+  if(lastReadyDeadline&&own&&own.id>0){if(own.ready)healthy();else waitForReady(own,lastReadyDeadline);return;}
+  probeOwner=true;if(opening)prepareAgain=true;else void prepare();
  }
+ let powerDelivery=0;
  const offPower=onSharedPowerLifecycle(snapshot=>{
   if(ended)return;
-  if(isSharedPowerLifecycleAdmitted(snapshot))resumePower(snapshot.generation);else holdPower(snapshot.generation);
- });
+  const delivery=++powerDelivery;
+  const current=()=>!ended&&delivery===powerDelivery;
+  const suspendChanged=snapshot.suspendSerial!==powerSuspendSerial;
+  const notificationChanged=snapshot.observedNotificationSequence!==powerNotificationSequence;
+  const admissionRevision=snapshot.admissionRevision??0;
+  const admissionRevoked=powerAdmissionRevision!==undefined&&admissionRevision!==powerAdmissionRevision;
+  powerSuspendSerial=snapshot.suspendSerial;
+  powerNotificationSequence=snapshot.observedNotificationSequence;
+  powerAdmissionRevision=admissionRevision;
+  // Ready can arrive without a separate hold publication.
+  if(admissionRevoked||suspendChanged||powerGeneration!==null&&snapshot.generation!==powerGeneration)holdPower(snapshot.generation);
+  if(!current())return;
+  if(!isSharedPowerLifecycleAdmitted(snapshot)){holdPower(snapshot.generation);return;}
+  // A new notification makes an in-flight read stale even if admission stayed Ready.
+  const replaceStatus=notificationChanged&&statusRequest!==null;
+  if(replaceStatus)retireStatus();
+  // Aborting the status read can synchronously deliver a newer power state.
+  if(!current())return;
+  resumePower(snapshot.generation,snapshot.suspendSerial);
+  if(replaceStatus&&current())void prepare();
+ },{observeSuspendSerial:true,observeNotificationSequence:true,onReadyRecheck:()=>{
+  // A fresh public confirmation can repair a failed read, never an uncertain lease.
+  if(!desired()||opening||retryTimer!==null||!lastStatusFailed||statusRecheckUsed||attempts!==RECOVERY_POLICY.maxAttempts)return;
+  statusRecheckUsed=true;--attempts;void prepare();
+ }});
  requestSharedPowerLifecycleReconcile('monitor-notice-host');
  const onTheme=()=>{const value=state.inspect().current;if(value)void send(value);};
  window.addEventListener('theme:changed',onTheme);window.addEventListener('ui-settings:changed',onTheme);
+ function enableNotice(){
+  attempts=0;lastStatusFailed=statusRecheckUsed=false;finalReservationContinued=false;carrierBlocked=false;cancelRecovery();note('intent-on');
+  resumeRetirement();
+ }
  return {
   ready(prefs:MonitorOutputPreferences){
    if(ended)return;
    const enable=!preferences?.popupEnabled&&prefs.popupEnabled;ready=true;preferences=prefs;
-   if(enable){attempts=0;carrierBlocked=false;cancelRecovery();note('intent-on');}
+   if(enable)enableNotice();
    void prepare();
   },
   update(prefs:MonitorOutputPreferences){
@@ -230,7 +345,7 @@ export function startMonitorNoticeHost(){
    const lockChanged=previous&&(previous.ymcc.dragLocked===true)!==(prefs.ymcc.dragLocked===true);
    const templateChanged=previous&&(previous.ymccTemplate??'A')!==(prefs.ymccTemplate??'A');
    preferences=prefs;
-   if(!previous?.popupEnabled&&prefs.popupEnabled){attempts=0;carrierBlocked=false;cancelRecovery();note('intent-on');}
+   if(!previous?.popupEnabled&&prefs.popupEnabled)enableNotice();
    if(previous?.popupEnabled&&!prefs.popupEnabled)note('intent-off');
    if(previous&&prefs.popupEnabled&&(lockChanged||templateChanged)){
     const now=Date.now(),locked=prefs.ymcc.dragLocked===true;

@@ -15,9 +15,12 @@ let valvePid = 111;
 let valveGeneration = 0;
 let valveIdentityGeneration = 1;
 let observedValvePid = 111;
+let targetsExited = false;
 
 function dispatch(cmd: string, args: any): any {
   if (blocklistStorm && cmd !== 'game.detect') return blocklistPort(cmd, args);
+  if (cmd === 'power.lifecycle') return { generation: 1, phase: 'ready', known: true, hardwareWritesAllowed: true, notificationPending: false, publicationRevision: 1, observedNotificationSequence: 1 };
+  if (cmd === 'proc.identities' && targetsExited) return { known: true, processes: [] };
   if (cmd === 'game.detect') {
     valveGeneration++;
     if (observedValvePid !== valvePid) { observedValvePid = valvePid; valveIdentityGeneration = valveGeneration; }
@@ -38,7 +41,7 @@ function dispatch(cmd: string, args: any): any {
   }
   if (cmd === 'shell.run') {
     shellScripts.push(String(args?.args?.[2] || ''));
-    return { exitCode: shellStdout.includes('RESULT:failed') ? 2 : 0, stdout: shellStdout, stderr: '' };
+    return { exitCode: shellStdout.includes('SAFE_SKIP:bridge_conflict') ? 12 : shellStdout.includes('RESULT:failed') ? 2 : 0, stdout: shellStdout, stderr: '' };
   }
   throw new Error(`Unhandled mock command: ${cmd}`);
 }
@@ -47,6 +50,7 @@ function dispatch(cmd: string, args: any): any {
   setTimeout(callback: () => void) {
     return setTimeout(callback, 0);
   },
+  clearTimeout,
   addEventListener() {},
   removeEventListener() {},
   dispatchEvent() { return true; },
@@ -109,6 +113,7 @@ async function main() {
   shellStdout = 'ARCH:x64\nSAFE_SKIP:bridge_conflict\nSAFE_FALLBACK:1\n';
   const conflict = await speedhack.applyGameSpeed(222, 2, { pid: 222, name: 'safe-game.exe' });
   assert(conflict.ok && conflict.skipped && conflict.reason === 'bridge_conflict', 'foreign bridge must cause safe skip');
+  assert(speedhack.getGameSpeedState() === null, 'confirmed bridge conflict must return the provisional cleanup lease');
   passed++;
 
   valvePid = 333;
@@ -169,7 +174,7 @@ async function main() {
   valvePid = 333;
   shellStdout = 'ARCH:x64\nRESP:OK\nRESP:OK\nSAFE_FALLBACK:1\nRESULT:ok\n';
   const reset = await speedhack.clearGameSpeed(333, 'user-reset');
-  assert(reset.ok && reset.safeFallback, 'X1 reset should succeed');
+  assert(reset.ok && !reset.skipped && speedhack.getGameSpeedState()?.factor === 1, 'X1 reset should confirm the current session at 1x');
   const resetScript = shellScripts.at(-1) || '';
   assert(resetScript.includes("Send-BridgeCommand 'SETSPEED 1'"), 'X1 must set speed to 1');
   assert(resetScript.includes("Send-BridgeCommand 'GETSPEED'"), 'X1 must verify the reset with GETSPEED');
@@ -198,12 +203,6 @@ async function main() {
   assert(switchedScript.includes("Send-BridgeCommand 'INJECT 444'"), 'switching target must inject the new target');
   passed++;
 
-  valvePid = 555;
-  shellStdout = 'ARCH:x64\nRESP:OK\nRESP:ERROR injection failed\nRESP:OK\nSAFE_FALLBACK:1\nRESULT:failed\n';
-  const failed = await speedhack.applyGameSpeed(555, 8, { pid: 555, name: 'safe-game.exe' });
-  assert(!failed.ok && failed.safeFallback && failed.reason === 'operation_failed', 'failed injection must report 1x fallback');
-  passed++;
-
   const oldLease = { pid: valvePid, processCreated: String(valvePid * 1000 + 7), identityGeneration: valveIdentityGeneration };
   valveIdentityGeneration = ++valveGeneration;
   const scriptsBefore = shellScripts.length;
@@ -212,6 +211,18 @@ async function main() {
   assert(shellScripts.length === scriptsBefore, 'old selection cannot create a PowerShell transaction');
   assert(script.includes('$script:ymccExpectedIdentityGeneration') && script.includes('$snapshot.identityGeneration'), 'external transaction must validate the same selection lease');
   passed++;
+
+  valvePid = 555;
+  shellStdout = 'ARCH:x64\nRESP:OK\nRESP:ERROR injection failed\nRESP:OK\nSAFE_FALLBACK:1\nRESULT:failed\n';
+  const failed = await speedhack.applyGameSpeed(555, 8, { pid: 555, name: 'safe-game.exe' });
+  assert(!failed.ok && failed.safeFallback && failed.reason === 'operation_failed', 'failed injection must report 1x fallback');
+  assert(speedhack.getGameSpeedState()?.cleanupPending, 'failed injection may have acted and must retain cleanup ownership');
+  passed++;
+
+  targetsExited = true;
+  const beforeExit = shellScripts.length;
+  assert((await speedhack.cleanupOwnedSpeedTarget()).ok, 'known process exit must return all cleanup ownership');
+  assert(speedhack.getGameSpeedState() === null && shellScripts.length === beforeExit, 'exit must return ownership without a shell command');
   console.log(`OpenSpeedy safety self-test: ${passed}/10 passed`);
 }
 
@@ -391,34 +402,55 @@ async function mainUncertainOwnership(){
  if(!sleepOnly&&process.argv.some(a=>a.startsWith('--sleep-mode=')))throw Error('Sleep mode requires its exact ownership leaf');
  if(process.argv.some(a=>a.startsWith('--ownership-case=')&&a!=='--ownership-case=reset-after-uncertain'&&a!=='--ownership-case=sleep-pending-cleanup'))throw Error('Unknown exact original ownership leaf');
  const results:any[]=[];
- function load(name:string,deps:any={}){const module={exports:{}};nodeVm.runInNewContext(esbuild.transformSync(nodeFs.readFileSync(nodePath.join(process.cwd(),name),'utf8'),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,structuredClone,console,TextEncoder,TextDecoder,queueMicrotask,require:(name:string)=>{nodeAssert(Object.hasOwn(deps,name),'Unexpected dependency '+name);return deps[name];}});return module.exports as any;}
+ function load(name:string,deps:any={}){const module={exports:{}};nodeVm.runInNewContext(esbuild.transformSync(nodeFs.readFileSync(nodePath.join(process.cwd(),name),'utf8'),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,structuredClone,AbortController,console,TextEncoder,TextDecoder,queueMicrotask,require:(name:string)=>{nodeAssert(Object.hasOwn(deps,name),'Unexpected dependency '+name);return deps[name];}});return module.exports as any;}
  function create(){
-  let generation=1,selected:any={pid:222,name:'safe-game.exe',title:'Fixture',path:'C:/Fixture/safe-game.exe',processCreated:'222007',identityGeneration:1},owned=structuredClone(selected),inventoryKnown=true,inventoryPresent=true,invalidated=false,makeUncertain=true,cleanupFails=false,hooked=false,globalFactor=1,powerAllowed=true,powerKnown=true,inventoryReads=0,publication=1;
+  let generation=1,selected:any={pid:222,name:'safe-game.exe',title:'Fixture',path:'C:/Fixture/safe-game.exe',processCreated:'222007',identityGeneration:1},owned=structuredClone(selected),inventoryKnown=true,inventoryPresent=true,invalidated=false,makeUncertain=true,cleanupFails=false,hooked=false,globalFactor=1,powerAllowed=true,powerKnown=true,inventoryReads=0,publication=1,sequence=1,suspendSerial=0;
+  let nativeNotificationPending=false,powerReplyOverride:any;
+  const powerValue=()=>({generation,phase:'ready',known:powerKnown,hardwareWritesAllowed:powerAllowed,notificationPending:!powerAllowed||nativeNotificationPending,publicationRevision:publication,observedNotificationSequence:sequence,suspendSerial});
   const gameObservers=new Set<any>(),wakeObservers=new Set<any>(),files=new Map<string,string>(),scripts:any[]=[];
-  let heldInventory:Promise<void>|undefined,heldDispatch:Promise<void>|undefined;
-  const holdInventory=()=>{let release!:()=>void;heldInventory=new Promise<void>(resolve=>{release=resolve;});return release;};
+  const readinessObservers=new Set<any>();let gameCurrent=true;
+  const finishGameRead=(reselected=false)=>{if(reselected)selected=structuredClone(owned);gameCurrent=true;for(const fn of [...readinessObservers])fn(true);};
+  let heldInventory:Promise<void>|undefined,heldDispatch:Promise<void>|undefined,heldDetection:Promise<void>|undefined;
+  let heldRead:{command:string;reply:Promise<void>}|undefined,readAborts=0,readEntrances=0;
+  const holdRead=(command:string)=>{let release!:()=>void;heldRead={command,reply:new Promise<void>(resolve=>{release=resolve;})};return release;};
+  const holdInventory=()=>{let release!:(error?:Error)=>void;heldInventory=new Promise<void>((resolve,reject)=>{release=error=>error?reject(error):resolve();});return release;};
   const holdDispatch=()=>{let reject!:(error:Error)=>void;heldDispatch=new Promise<void>((_resolve,fail)=>{reject=fail;});return reject;};
-  const api=load('src/bridge/api.ts',{'./steamInstallationFacts':load('src/bridge/steamInstallationFacts.ts'),'./bootModeGlobalPreferences':{captureBootPreferenceWrite:()=>{throw Error('unused boot preference write forbidden');}},'./ipc':{invoke:async(command:string,args:any)=>{
+  const holdDetection=()=>{let release!:()=>void;heldDetection=new Promise<void>(resolve=>{release=resolve;});return release;};
+  const detectGame=async()=>{const hold=heldDetection;heldDetection=undefined;if(hold)await hold;return selected?structuredClone(selected):null;};
+  const api=load('src/bridge/api.ts',{
+   '../bug-report/client':{captureBug:()=>{throw Error('unexpected diagnostic capture');}},
+   '../bug-report/availability':{BUG_REPORTING_AVAILABLE:false},
+   './steamInstallationFacts':load('src/bridge/steamInstallationFacts.ts'),'./bootModeGlobalPreferences':{captureBootPreferenceWrite:()=>{throw Error('unused boot preference write forbidden');}},'./ipc':{invoke:async(command:string,args:any,options?:{signal?:AbortSignal})=>{
+   if(heldRead?.command===command){
+    const {reply}=heldRead;heldRead=undefined;++readEntrances;
+    await new Promise<void>((resolve,reject)=>{
+     const abort=()=>{++readAborts;reject(Error('fixture IPC read retired'));};
+     options?.signal?.addEventListener('abort',abort,{once:true});
+     void reply.then(()=>{options?.signal?.removeEventListener('abort',abort);resolve();});
+    });
+   }
    if(command==='fs.exists')return files.has(args.path)||args.path.toLowerCase().includes('\\openspeedy\\');
    if(command==='fs.readTextFile'){nodeAssert(files.has(args.path));return files.get(args.path);}
    if(command==='fs.writeTextFile'){nodeAssert(args.path.endsWith('speedhack.log'));files.set(args.path,args.content);return true;}
-   if(command==='power.lifecycle')return {generation,phase:'ready',known:powerKnown,hardwareWritesAllowed:powerAllowed,notificationPending:!powerAllowed,publicationRevision:publication,observedNotificationSequence:publication};
+   if(command==='power.lifecycle')return powerReplyOverride??powerValue();
    if(command==='proc.identities'){inventoryReads++;const hold=heldInventory;heldInventory=undefined;if(hold)await hold;return {known:inventoryKnown,processes:inventoryKnown&&inventoryPresent?[structuredClone(owned)]:[]};}
    nodeAssert.equal(command,'shell.run');const script=args.args[2],cleanup=script.includes('# Owned cleanup'),apply=script.includes('action=apply:')||script.includes('TARGET_MAPPING_BEFORE:');
-   if(cleanup){const tx=script.slice(script.indexOf('# Owned cleanup'),script.indexOf('$pipe.Close()'));nodeAssert(tx.includes("'DISABLE 222'"));nodeAssert(!tx.includes('SETSPEED')&&!tx.includes('INJECT'));scripts.push({kind:'cleanup',globalSet:false,powerSequence:args.expectedPowerNotificationSequence});const hold=heldDispatch;heldDispatch=undefined;if(hold)await hold;if(cleanupFails)return {exitCode:2,stdout:'RESULT:failed',stderr:''};hooked=false;}
-   else if(apply){scripts.push({kind:'apply',factor:2});hooked=true;globalFactor=2;if(makeUncertain&&!invalidated){generation++;invalidated=true;}}
-   else{scripts.push({kind:'reset'});globalFactor=1;}
+   if(cleanup){const tx=script.slice(script.indexOf('# Owned cleanup'),script.indexOf('$pipe.Close()'));nodeAssert(tx.includes("'DISABLE 222'"));nodeAssert(!tx.includes('SETSPEED')&&!tx.includes('INJECT'));scripts.push({kind:'cleanup',globalSet:false,powerSequence:args.expectedPowerNotificationSequence,suspendSerial:args.expectedPowerSuspendSerial});const hold=heldDispatch;heldDispatch=undefined;if(hold)await hold;if(cleanupFails)return {exitCode:2,stdout:'RESULT:failed',stderr:''};hooked=false;}
+   else if(apply){scripts.push({kind:'apply',factor:2,powerSequence:args.expectedPowerNotificationSequence,suspendSerial:args.expectedPowerSuspendSerial});hooked=true;globalFactor=2;if(makeUncertain&&!invalidated){generation++;invalidated=true;}}
+   else{scripts.push({kind:'reset',powerSequence:args.expectedPowerNotificationSequence,suspendSerial:args.expectedPowerSuspendSerial});globalFactor=1;}
    return {exitCode:0,stdout:'RESULT:ok',stderr:''};
   }}});
   const powerEvents=new Map<string,any>(),powerTimers=new Map<number,any>();let timerId=0;
   const sharedModule=load('src/bridge/powerLifecycleState.ts',{'./ipc':{invoke:()=>{throw Error('private native read forbidden');},on:()=>{throw Error('private native listener forbidden');}}});
   const shared=sharedModule.createSharedPowerLifecycleSource({read:()=>api.powerLifecycle.get(),listen:(name:string,fn:any)=>{powerEvents.set(name,fn);return()=>powerEvents.delete(name);},clock:{setTimeout:(fn:any,delay:number)=>{const id=++timerId;powerTimers.set(id,{fn,delay});return id;},clearTimeout:(id:number)=>powerTimers.delete(id)}});
   const sharedPorts={...shared,isSharedPowerLifecycleAdmitted:sharedModule.isSharedPowerLifecycleAdmitted,onSharedPowerLifecycle:(fn:any,options?:any)=>{wakeObservers.add(fn);const stop=shared.onSharedPowerLifecycle(fn,options);return()=>{stop();wakeObservers.delete(fn);};}};
-  const owner=load('src/bridge/speedhack.ts',{'./powerLifecycleState':sharedPorts,'./api':api,'./ipc':{on:(_event:string,fn:any)=>{wakeObservers.add(fn);return()=>wakeObservers.delete(fn);}},'./gamedetect':{detectGame:async()=>selected?structuredClone(selected):null,subscribeGameStatus:(fn:any)=>{gameObservers.add(fn);fn(selected);return()=>gameObservers.delete(fn);}}});
-  const key=load('src/bridge/gamePolicyHysteresis.ts'),game=load('src/bridge/deckyGameActions.ts',{'./gamePolicyHysteresis':key,'./virtualTargetPolicyState':{},'./virtualTargetPolicy':{}}),adapter=load('src/bridge/deckySpeedActions.ts',{'./deckyGameActions':game});let releases=0;
+  const owner=load('src/bridge/speedhack.ts',{'./powerLifecycleState':sharedPorts,'./api':api,'./ipc':{on:(_event:string,fn:any)=>{wakeObservers.add(fn);return()=>wakeObservers.delete(fn);}},'./gamedetect':{detectGame,getCurrentGame:()=>selected,isGameStatusCurrent:()=>gameCurrent,subscribeGameStatus:(fn:any)=>{gameObservers.add(fn);fn(selected);return()=>gameObservers.delete(fn);},subscribeGameTargetReadiness:(fn:any)=>{readinessObservers.add(fn);fn(gameCurrent);return()=>readinessObservers.delete(fn);}}});
+  const key=load('src/bridge/gamePolicyHysteresis.ts'),game=load('src/bridge/deckyGameActions.ts',{'./gamePolicyHysteresis':key,'./virtualTargetPolicyState':{},'./virtualTargetPolicy':{}}),adapter=load('src/bridge/deckySpeedActions.ts',{'./deckyGameActions':game,'./powerLifecycleState':sharedPorts});let releases=0;
   const actions=adapter.createSpeedMirrorActions({featureAllowed:()=>true,game:()=>selected,power:()=>api.powerLifecycle.get(),nativeState:async()=>({active:true,connected:true,connection:'73',runId:'c'.repeat(32),connectionRevision:73,powerGeneration:generation,hardwareWritesAllowed:true}),acquire:()=>()=>releases++,presets:owner.SPEED_PRESETS,blocked:owner.isMinecraftTarget,state:owner.getGameSpeedState,apply:(target:any,factor:number,admission:any)=>owner.applyGameSpeed(target.pid,factor,target,'user-factor',admission),clear:(target:any,admission:any)=>owner.clearGameSpeed(target.pid,'user-reset',admission)});
   const intent=(factor:string)=>actions.execute({field:'speedFactor',value:factor},{generation,revision:1,nativePeer:{connection:'73',runId:'c'.repeat(32),connectionRevision:73},gameIdentity:game.gameMirrorIdentity(selected),gameAdmission:{speed:JSON.stringify(owner.getGameSpeedState())},checkpoint:()=>{}});
-  return {owner,intent,scripts,powerEvents,powerTimers,shared,holdInventory,holdDispatch,get inventoryReads(){return inventoryReads;},emitPower:(ready:boolean,known=true,newGeneration=false,notify=true)=>{if(newGeneration)generation++;powerAllowed=ready;powerKnown=known;publication++;const value={generation,phase:'ready',known,hardwareWritesAllowed:ready,notificationPending:!ready,publicationRevision:publication,observedNotificationSequence:publication};if(notify)powerEvents.get('power.lifecycleChanged')?.(value);return value;},deliverPower:(value:any)=>powerEvents.get('power.lifecycleChanged')?.(value),firePowerRetry:()=>{nodeAssert.equal(powerTimers.size,1);const [id,timer]=powerTimers.entries().next().value;powerTimers.delete(id);timer.fn();},get hooked(){return hooked;},get factor(){return globalFactor;},get releases(){return releases;},gameObservers,wakeObservers,setUncertain:(value:boolean)=>makeUncertain=value,setInventory:(known:boolean,present=true)=>{inventoryKnown=known;inventoryPresent=present;},setCleanupFails:(value:boolean)=>cleanupFails=value,replaceBirth:()=>{owned={...owned,processCreated:'replacement'};},switchTarget:()=>{selected={...selected,pid:333,processCreated:'333007',path:'C:/Fixture/other.exe',identityGeneration:2};for(const fn of [...gameObservers])fn(selected);},exitTarget:()=>{selected=null;for(const fn of [...gameObservers])fn(null);}};
+  const deliverPower=(value:any)=>powerEvents.get('power.lifecycleChanged')?.(value);
+  const overridePowerReply=(value:any)=>{powerReplyOverride=value;};
+  return {owner,intent,scripts,powerEvents,powerTimers,shared,overridePowerReply,holdInventory,holdDispatch,holdDetection,holdRead,get readAborts(){return readAborts;},get readEntrances(){return readEntrances;},finishGameRead,invalidateGameRead:()=>{gameCurrent=false;},readinessObservers,get inventoryReads(){return inventoryReads;},setNotificationPending:(pending:boolean)=>{nativeNotificationPending=pending;},emitPower:(ready:boolean,known=true,newGeneration=false,notify=true)=>{if(newGeneration)generation++;powerAllowed=ready;powerKnown=known;publication++;sequence++;const value=powerValue();if(notify)deliverPower(value);return value;},emitCoalescedReady:()=>{nodeAssert(powerAllowed);publication++;suspendSerial++;const value=powerValue();deliverPower(value);return value;},deliverPower,firePowerRetry:()=>{nodeAssert.equal(powerTimers.size,1);const [id,timer]=powerTimers.entries().next().value;powerTimers.delete(id);timer.fn();},get hooked(){return hooked;},get factor(){return globalFactor;},get releases(){return releases;},gameObservers,wakeObservers,setUncertain:(value:boolean)=>makeUncertain=value,setInventory:(known:boolean,present=true)=>{inventoryKnown=known;inventoryPresent=present;},setCleanupFails:(value:boolean)=>cleanupFails=value,replaceBirth:()=>{owned={...owned,processCreated:'replacement'};},switchTarget:()=>{selected={...selected,pid:333,processCreated:'333007',path:'C:/Fixture/other.exe',identityGeneration:2};for(const fn of [...gameObservers])fn(selected);},exitTarget:()=>{selected=null;for(const fn of [...gameObservers])fn(null);}};
  }
  const flush=async()=>{for(let i=0;i<500;i++)await Promise.resolve();};
  async function pending(f:any){const r=await f.intent('2');nodeAssert.equal(r.applied,false);nodeAssert.equal(r.pending,true);nodeAssert.equal(f.hooked,true);nodeAssert.equal(f.factor,2);nodeAssert.equal(f.owner.getGameSpeedState().cleanupPending,true);nodeAssert.equal(f.owner.getGameSpeedState().enabled,false);nodeAssert.equal(f.releases,1);}
@@ -451,23 +483,280 @@ async function mainUncertainOwnership(){
   const f=create();await pending(f);const before=f.scripts.length;nodeAssert.equal((await f.owner.clearGameSpeed(999,'user-reset')).skipped,true);nodeAssert.equal(f.scripts.length,before);nodeAssert.equal(f.owner.getGameSpeedState().cleanupPending,true);results.push('wrong target reset preserves uncertain ownership and never dispatches');
  }
  if(sleepOnly){
-  const selected=process.argv.find(a=>a.startsWith('--sleep-mode='))?.slice('--sleep-mode='.length),all=['pending-ready','unknown-ready','late-old-ready','missed-ready','duplicate-ready'];
-  const continuation=['same-generation-after-zero-dispatch','same-generation-before-zero-dispatch','same-generation-missing-receipt'];
-  nodeAssert(!selected||all.includes(selected)||continuation.includes(selected),'Unknown exact sleep cleanup boundary');
+  const selected=process.argv.find(a=>a.startsWith('--sleep-mode='))?.slice('--sleep-mode='.length),all=['pending-ready','unknown-ready','late-old-ready','missed-ready','duplicate-ready','manual-power-boundary','mirror-power-boundary'];
+  const confirmed=['confirmed-session-interrupted-inventory','confirmed-session-reselected','confirmed-session-same-generation','confirmed-session-missing-receipt'];
+  const continuation=['same-generation-after-zero-dispatch','same-generation-before-zero-dispatch','same-generation-missing-receipt','same-generation-inventory-unknown','same-generation-inventory-rejected','same-generation-inventory-absent','coalesced-ready-retained-lease','coalesced-ready-zero-dispatch','coalesced-ready-missing-receipt','coalesced-ready-inventory-unconfirmed',...confirmed];
+  const retiredReads=['held-inventory-releases-before-reply','held-power-releases-before-reply','same-scope-readmission','dispatched-cleanup-retains-receipt','target-change-retained-read','target-change-waits-ready'];
+  const directReads=['direct-power-ready-successor','direct-power-fence-recovery'];
+  const manualReads=['manual-direct-fence','manual-delayed-ready'];
+  nodeAssert(!selected||all.includes(selected)||continuation.includes(selected)||retiredReads.includes(selected)||directReads.includes(selected)||manualReads.includes(selected),'Unknown exact sleep cleanup boundary');
   const modes=selected?[selected]:all,measurements:any[]=[];
   for(const mode of modes){
+   if(manualReads.includes(mode)){
+    const f=create();f.setUncertain(false);
+    const apply=(factor:number)=>f.owner.applyGameSpeed(222,factor,undefined,'user-factor');
+    nodeAssert.equal((await apply(2)).ok,true);await flush();
+    const ready=f.emitPower(true);await flush();
+    const release=f.holdDetection(),click=apply(4);await flush();
+    const late=mode==='manual-delayed-ready',suspend=f.emitPower(false,true,true,late);
+    if(late)f.overridePowerReply(ready);
+    release();
+    nodeAssert.equal((await click).ok,false,'a newer suspend must retire the old click before dispatch');
+    f.overridePowerReply(undefined);await flush();
+    nodeAssert.equal(f.scripts.length,1,'the old click never reaches the shell');
+    const observed=f.shared.getSharedPowerLifecycle();
+    nodeAssert.equal(observed?.observedNotificationSequence,suspend.observedNotificationSequence,'a manual preflight must share an unseen native suspend');
+    nodeAssert.equal(observed?.hardwareWritesAllowed,false);
+    const resumed=f.emitPower(true,true,false,false);f.firePowerRetry();await flush();
+    nodeAssert.equal(f.shared.getSharedPowerLifecycle()?.observedNotificationSequence,resumed.observedNotificationSequence);
+    nodeAssert.equal(f.scripts.filter(s=>s.kind==='apply').length,1,'Ready must not replay the old click');
+    nodeAssert.equal((await apply(4)).ok,true,'a fresh click works in the confirmed scope');
+    nodeAssert.equal(f.scripts.filter(s=>s.kind==='apply').at(-1)?.powerSequence,resumed.observedNotificationSequence);
+    nodeAssert.equal((await f.owner.cleanupOwnedSpeedTarget()).ok,true);
+    nodeAssert.equal(f.shared.getSharedPowerLifecycleDiagnostics().subscriberCount,0);
+    nodeAssert.equal(f.powerEvents.size,0);nodeAssert.equal(f.powerTimers.size,0);
+    results.push(mode);continue;
+   }
+   if(directReads.includes(mode)){
+    const f=create();await pending(f);await flush();
+    const release=f.holdRead('power.lifecycle');
+    const prior=f.emitCoalescedReady();await flush();
+    nodeAssert.equal(f.readEntrances,1);
+    nodeAssert.equal(f.scripts.length,1,'no cleanup was submitted before the read');
+    const closed=mode==='direct-power-fence-recovery';
+    let next=f.emitPower(!closed,true,closed,false);
+    release();await flush();
+    if(closed){
+     const observed=f.shared.getSharedPowerLifecycle();
+     nodeAssert.equal(observed?.generation,next.generation,'the direct write check must publish the missed native fence');
+     nodeAssert.equal(observed?.hardwareWritesAllowed,false);
+     nodeAssert.equal(f.scripts.length,1,'a blocked receipt authorizes zero cleanup');
+     nodeAssert.equal(f.owner.getGameSpeedState()?.cleanupPending,true);
+     next=f.emitPower(true,true,false,false);
+     f.firePowerRetry();await flush();
+    }
+    const calls=f.scripts.filter(s=>s.kind==='cleanup');
+    nodeAssert.equal(calls.length,1,'the original cleanup must continue once after the newer direct read');
+    nodeAssert.equal(calls[0].powerSequence,next.observedNotificationSequence);
+    nodeAssert.equal(calls[0].suspendSerial,next.suspendSerial);
+    f.deliverPower(prior);f.deliverPower(next);await flush();
+    nodeAssert.equal(f.scripts.length,2);nodeAssert.equal(f.factor,2);
+    nodeAssert.equal(f.owner.getGameSpeedState(),null);nodeAssert.equal(f.hooked,false);
+    nodeAssert.equal(f.shared.getSharedPowerLifecycleDiagnostics().subscriberCount,0);
+    nodeAssert.equal(f.powerEvents.size+f.powerTimers.size,0);
+    results.push(mode);continue;
+   }
+   if(mode==='target-change-waits-ready'){
+    const f=create();await pending(f);await flush();
+    const reads=f.inventoryReads;
+    f.emitPower(false);f.switchTarget();await flush();
+    nodeAssert.equal(f.inventoryReads,reads,'a changed target cannot start cleanup during a public fence');
+    nodeAssert.equal(f.scripts.filter(s=>s.kind==='cleanup').length,0);
+    const ready=f.emitPower(true);await flush();
+    const calls=f.scripts.filter(s=>s.kind==='cleanup');
+    nodeAssert.equal(calls.length,1);nodeAssert.equal(calls[0].powerSequence,ready.observedNotificationSequence);
+    nodeAssert.equal(f.owner.getGameSpeedState(),null);nodeAssert.equal(f.shared.getSharedPowerLifecycleDiagnostics().subscriberCount,0);
+    results.push(mode);continue;
+   }
+   if(retiredReads.includes(mode)){
+    const f=create();let offEarlier=()=>{};
+    if(mode==='same-scope-readmission')offEarlier=f.shared.onSharedPowerLifecycle((state:any)=>{
+     if(state.notificationPending)f.deliverPower({...state,notificationPending:false,publicationRevision:state.publicationRevision+1});
+    });
+    await pending(f);await flush();
+    const dispatched=mode==='dispatched-cleanup-retains-receipt';
+    const fail=dispatched?f.holdDispatch():undefined;
+    const release=dispatched?undefined:f.holdRead(mode==='held-power-releases-before-reply'?'power.lifecycle':'proc.identities');
+    try{
+     const first=mode==='target-change-retained-read'?f.emitPower(true):f.emitCoalescedReady();
+     if(mode==='target-change-retained-read')f.switchTarget();
+     await flush();
+     nodeAssert.equal(f.readEntrances,dispatched?0:1);
+     nodeAssert.equal(f.scripts.filter(s=>s.kind==='cleanup').length,dispatched?1:0);
+     // Presentation-only publication has no revocation authority.
+     f.deliverPower({...first,publicationRevision:first.publicationRevision+1});await flush();
+     nodeAssert.equal(f.readAborts,0);
+     const next=mode==='same-scope-readmission'?first:f.emitCoalescedReady();
+     if(mode==='same-scope-readmission'){
+      f.deliverPower({...first,notificationPending:true,publicationRevision:first.publicationRevision+2});
+      offEarlier();
+     }
+     await flush();
+     const calls=f.scripts.filter(s=>s.kind==='cleanup');
+     nodeAssert.equal(calls.length,1,'the current cleanup must reach its original owner before the old read replies');
+     nodeAssert.equal(calls[0].suspendSerial,dispatched?first.suspendSerial:next.suspendSerial);
+     nodeAssert.equal(f.readAborts,dispatched?0:1);
+     if(dispatched){
+      fail!(Error('inert lost cleanup receipt'));await flush();
+      nodeAssert.equal(f.scripts.filter(s=>s.kind==='cleanup').length,1);
+      nodeAssert.equal(f.owner.getGameSpeedState()?.cleanupPending,true);
+      f.setInventory(true,false);nodeAssert((await f.owner.cleanupOwnedSpeedTarget()).ok);
+     }else{release!();await flush();nodeAssert.equal(f.scripts.filter(s=>s.kind==='cleanup').length,1);}
+     nodeAssert.equal(f.factor,2);nodeAssert.equal(f.owner.getGameSpeedState(),null);
+     nodeAssert.equal(f.shared.getSharedPowerLifecycleDiagnostics().subscriberCount,0);
+     nodeAssert.equal(f.powerEvents.size,0);nodeAssert.equal(f.powerTimers.size,0);
+     results.push(mode);continue;
+    }finally{offEarlier();release?.();fail?.(Error('inert fixture finished'));await flush();}
+   }
+   if(mode==='mirror-power-boundary'){
+    const f=create();f.setUncertain(false);
+    f.setNotificationPending(true);
+    await nodeAssert.rejects(f.intent('2'),/SPEED_MIRROR_POWER_NOT_READY/);
+    nodeAssert.equal(f.scripts.length,0);
+    f.setNotificationPending(false);
+    const release=f.holdDetection(),applying=f.intent('2');await flush();
+    const ready=f.emitCoalescedReady();release();
+    await nodeAssert.rejects(applying,/SPEED_MIRROR_POWER_NOT_READY/);
+    nodeAssert.equal(f.scripts.length,0);
+    nodeAssert.equal((await f.intent('2')).applied,true);
+    nodeAssert.deepEqual(f.scripts.map(x=>[x.kind,x.powerSequence,x.suspendSerial]),[['apply',ready.observedNotificationSequence,ready.suspendSerial]]);
+    const next=f.emitCoalescedReady();
+    nodeAssert.equal((await f.intent('1')).applied,true);
+    nodeAssert.deepEqual(f.scripts.slice(1).map(x=>[x.kind,x.powerSequence,x.suspendSerial]),[['reset',next.observedNotificationSequence,next.suspendSerial]]);
+    nodeAssert.equal((await f.owner.cleanupOwnedSpeedTarget()).ok,true);
+    nodeAssert.equal(f.wakeObservers.size,0);
+    results.push(mode);continue;
+   }
+   if(mode==='manual-power-boundary'){
+    const f=create();f.setUncertain(false);
+    const apply=()=>f.owner.applyGameSpeed(222,2,{pid:222,processCreated:'222007'},'user-factor');
+    const reset=()=>f.owner.clearGameSpeed(222,'user-reset');
+    f.setNotificationPending(true);
+    nodeAssert.equal((await apply()).ok,false,'pending notification must deny direct apply even with the retained Ready phase');
+    nodeAssert.equal(f.scripts.length,0);
+    f.setNotificationPending(false);
+    const releaseApply=f.holdDetection(),applying=apply();await flush();
+    const afterApply=f.emitCoalescedReady();releaseApply();
+    nodeAssert.equal((await applying).ok,false,'old apply must not execute in a new same-generation suspend scope');
+    nodeAssert.equal(f.scripts.length,0);
+    nodeAssert.equal((await apply()).ok,true);
+    nodeAssert.deepEqual(f.scripts.map(x=>[x.kind,x.powerSequence,x.suspendSerial]),[['apply',afterApply.observedNotificationSequence,afterApply.suspendSerial]]);
+    const unknown=f.emitPower(true,false);await flush();
+    nodeAssert.equal((await reset()).ok,false,'Unknown Ready must not release a manual reset');
+    nodeAssert.equal(f.factor,2);
+    f.emitPower(true);await flush();
+    const releaseReset=f.holdDetection(),resetting=reset();await flush();
+    const afterReset=f.emitCoalescedReady();releaseReset();
+    nodeAssert.equal((await resetting).ok,false,'old reset must not execute in a new same-generation suspend scope');
+    f.deliverPower(unknown);await flush();
+    nodeAssert.equal(f.scripts.length,1,'old clicks must not be replayed by Ready');
+    nodeAssert.equal((await reset()).ok,true);
+    nodeAssert.deepEqual(f.scripts.slice(1).map(x=>[x.kind,x.powerSequence,x.suspendSerial]),[['reset',afterReset.observedNotificationSequence,afterReset.suspendSerial]]);
+    nodeAssert.equal(f.factor,1);
+    nodeAssert.equal((await f.owner.cleanupOwnedSpeedTarget()).ok,true);
+    nodeAssert.equal(f.wakeObservers.size,0);
+    results.push(mode);continue;
+   }
+   if(mode==='coalesced-ready-retained-lease'){
+    const f=create();await pending(f);await flush();
+    const before=f.shared.getSharedPowerLifecycle();nodeAssert(before);
+    const reads=f.inventoryReads;
+    f.deliverPower({...before,publicationRevision:before.publicationRevision+1});await flush();
+    nodeAssert.equal(f.inventoryReads,reads,'metadata-only publication is not a cleanup wake');
+    const next=f.emitCoalescedReady();await flush();
+    nodeAssert.equal(next.generation,before.generation);
+    nodeAssert.equal(next.observedNotificationSequence,before.observedNotificationSequence);
+    nodeAssert(next.suspendSerial>before.suspendSerial);
+    nodeAssert.deepEqual(f.scripts.slice(1).map(s=>[s.kind,s.suspendSerial]),[['cleanup',next.suspendSerial]],'the first coalesced wake must reconcile the retained lease');
+    f.deliverPower(next);await flush();
+    nodeAssert.equal(f.inventoryReads,reads+1);nodeAssert.equal(f.scripts.length,2);
+    nodeAssert.equal(f.factor,2);nodeAssert.equal(f.hooked,false);
+    nodeAssert.equal(f.owner.getGameSpeedState(),null);nodeAssert.equal(f.gameObservers.size,0);
+    nodeAssert.equal(f.shared.getSharedPowerLifecycleDiagnostics().subscriberCount,0);
+    results.push(mode);continue;
+   }
+   if(mode==='coalesced-ready-inventory-unconfirmed'){
+    const f=create();await pending(f);await flush();const reads=f.inventoryReads;
+    f.setInventory(false);
+    const old=f.emitCoalescedReady();await flush();
+    nodeAssert.equal(f.inventoryReads,reads+1);
+    nodeAssert.equal(f.scripts.length,1,'Unknown inventory must not submit cleanup');
+    nodeAssert.equal(f.owner.getGameSpeedState()?.cleanupPending,true);
+    f.setInventory(true);
+    f.deliverPower(old);f.emitPower(true);await flush();
+    nodeAssert.equal(f.inventoryReads,reads+1,'Duplicate Ready and sequence-only changes must not retry an unknown read');
+    const next=f.emitCoalescedReady();await flush();
+    nodeAssert.equal(next.generation,old.generation);
+    nodeAssert.deepEqual(f.scripts.slice(1).map(s=>[s.kind,s.suspendSerial]),[['cleanup',next.suspendSerial]],'A new suspend can reconcile a previous zero-dispatch attempt');
+    nodeAssert.equal(f.inventoryReads,reads+2);nodeAssert.equal(f.factor,2);nodeAssert.equal(f.hooked,false);
+    nodeAssert.equal(f.owner.getGameSpeedState(),null);nodeAssert.equal(f.gameObservers.size,0);
+    nodeAssert.equal(f.shared.getSharedPowerLifecycleDiagnostics().subscriberCount,0);
+    results.push(mode);continue;
+   }
+   if(mode==='coalesced-ready-zero-dispatch'||mode==='coalesced-ready-missing-receipt'){
+    const f=create();await pending(f);await flush();const reads=f.inventoryReads;
+    const dispatched=mode==='coalesced-ready-missing-receipt';
+    const oldRead=dispatched?undefined:f.holdInventory(),oldDispatch=dispatched?f.holdDispatch():undefined;
+    f.emitPower(false,true,true);const old=f.emitPower(true);await flush();
+    nodeAssert.equal(f.inventoryReads,reads+1);
+    nodeAssert.equal(f.scripts.filter(s=>s.kind==='cleanup').length,dispatched?1:0);
+    const next=f.emitCoalescedReady(),currentRead=dispatched?undefined:f.holdInventory();
+    if(dispatched){oldDispatch!(Error('fixture: cleanup reply lost'));}else{f.setInventory(true,false);oldRead!();}
+    await flush();
+    nodeAssert.equal(f.owner.getGameSpeedState()?.cleanupPending,true,'retired cleanup must retain the exact owner');
+    nodeAssert.equal(f.inventoryReads,reads+(dispatched?1:2),'only zero-dispatch work can reconcile on coalesced Ready');
+    if(currentRead){nodeAssert.equal(f.scripts.filter(s=>s.kind==='cleanup').length,0);f.setInventory(true);currentRead();await flush();}
+    f.deliverPower({...old,publicationRevision:next.publicationRevision+1});f.deliverPower(next);await flush();
+    const calls=f.scripts.filter(s=>s.kind==='cleanup');
+    nodeAssert.equal(calls.length,1,'exactly one cleanup dispatch for the retained lease');
+    nodeAssert.equal(calls[0].suspendSerial,dispatched?old.suspendSerial:next.suspendSerial);
+    nodeAssert.equal(f.factor,2);
+    if(dispatched){nodeAssert.equal(f.hooked,true);f.setInventory(true,false);nodeAssert((await f.owner.cleanupOwnedSpeedTarget()).ok);}else{nodeAssert.equal(f.hooked,false);}
+    nodeAssert.equal(f.owner.getGameSpeedState(),null);nodeAssert.equal(f.shared.getSharedPowerLifecycleDiagnostics().subscriberCount,0);
+    results.push(mode);continue;
+   }
+   if(confirmed.includes(mode)){
+    const f=create();f.setUncertain(false);
+    nodeAssert.equal((await f.intent('2')).applied,true);await flush();
+    nodeAssert.equal(f.owner.getGameSpeedState().cleanupPending,undefined);
+    if(mode==='confirmed-session-missing-receipt'){
+     const reject=f.holdDispatch();f.switchTarget();await flush();
+     nodeAssert.equal(f.scripts.filter(s=>s.kind==='cleanup').length,1);
+     f.invalidateGameRead();f.emitPower(false,true,true);await flush();reject(Error('lost cleanup receipt'));await flush();
+     f.emitPower(true);await flush();f.finishGameRead();await flush();
+     nodeAssert.equal(f.scripts.filter(s=>s.kind==='cleanup').length,1,'Submitted confirmed cleanup cannot be replayed on Ready');
+     nodeAssert.equal(f.owner.getGameSpeedState().factor,2);
+     f.setInventory(true,false);nodeAssert.equal((await f.owner.cleanupOwnedSpeedTarget()).ok,true);
+     nodeAssert.equal(f.readinessObservers.size,0);nodeAssert.equal(f.wakeObservers.size,0);
+     results.push(mode);continue;
+    }
+    const release=f.holdInventory();f.switchTarget();await flush();
+    nodeAssert.equal(f.inventoryReads,1);
+    f.invalidateGameRead();f.emitPower(false,true,mode!=='confirmed-session-same-generation');await flush();
+    f.setInventory(true,false);release();await flush();f.setInventory(true,true);
+    nodeAssert.equal(f.scripts.filter(s=>s.kind==='cleanup').length,0);
+    nodeAssert.equal(f.hooked,true);
+    f.emitPower(true);await flush();
+    nodeAssert.equal(f.scripts.filter(s=>s.kind==='cleanup').length,0,'Ready alone does not prove the old target is no longer selected');
+    const reselected=mode==='confirmed-session-reselected';
+    f.finishGameRead(reselected);await flush();
+    if(reselected){
+     nodeAssert.equal(f.scripts.filter(s=>s.kind==='cleanup').length,0,'Fresh reselection must preserve the confirmed hook');
+     nodeAssert.equal(f.owner.getGameSpeedState().factor,2);
+     f.switchTarget();await flush();
+    }
+    nodeAssert.equal(f.scripts.filter(s=>s.kind==='cleanup').length,1,'Ready must finish the interrupted confirmed speed cleanup');
+    nodeAssert.equal(f.owner.getGameSpeedState(),null);nodeAssert.equal(f.hooked,false);
+    nodeAssert.equal(f.readinessObservers.size,0);nodeAssert.equal(f.wakeObservers.size,0);
+    results.push(mode);continue;
+   }
    if(continuation.includes(mode)){
     const f=create();await pending(f);await flush();const reads=f.inventoryReads;
     const uncertain=mode==='same-generation-missing-receipt';
+    const unknownInventory=mode==='same-generation-inventory-unknown';
+    const rejectedInventory=mode==='same-generation-inventory-rejected';
+    const absentInventory=mode==='same-generation-inventory-absent';
     const released=uncertain?undefined:f.holdInventory(),reject=uncertain?f.holdDispatch():undefined;
     f.emitPower(false,true,true);f.emitPower(true);await flush();
     nodeAssert.equal(f.inventoryReads,reads+1);nodeAssert.equal(f.scripts.length,uncertain?2:1);
     f.emitPower(false);
-    const during=mode==='same-generation-before-zero-dispatch'||uncertain;
+    const during=mode==='same-generation-before-zero-dispatch'||uncertain||rejectedInventory;
     let next=during?f.emitPower(true):null;
-    if(released)released();else reject!(Error('fixture: submitted cleanup receipt lost'));
+    if(unknownInventory)f.setInventory(false);
+    if(absentInventory)f.setInventory(true,false);
+    if(released)released(rejectedInventory?Error('fixture: process identity read interrupted by sleep'):undefined);else reject!(Error('fixture: submitted cleanup receipt lost'));
     await flush();
-    if(!during){nodeAssert.equal(f.scripts.length,1);nodeAssert.equal(f.owner.getGameSpeedState().cleanupPending,true);next=f.emitPower(true);await flush();}
+    if(!during){nodeAssert.equal(f.scripts.length,1);nodeAssert.equal(f.owner.getGameSpeedState()?.cleanupPending,true,'a retired read cannot clear the matching process lease');if(unknownInventory||absentInventory)f.setInventory(true);next=f.emitPower(true);await flush();}
     const calls=f.scripts.filter((s:any)=>s.kind==='cleanup');
     nodeAssert.equal(calls.length,1,'same-generation successor must dispatch exactly one owned cleanup');
     if(uncertain){nodeAssert.equal(f.inventoryReads,reads+1);nodeAssert.equal(f.owner.getGameSpeedState().cleanupPending,true);nodeAssert.equal(f.hooked,true);}

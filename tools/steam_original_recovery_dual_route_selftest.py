@@ -276,18 +276,60 @@ def adapt_native_read_observation_fixture(cpp, interface, purpose, cases, old_co
 
 
 
-def prepare_public_wake_parent(repo,out,prepare_only):
+def prepare_public_wake_parent(repo,out,prepare_only,route_terminal_case=None):
     mapping = [{'token': 'R_Pending', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'Pending', 'kind': 'struct'}, {'token': 'R_StartupFreshRequest', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'StartupFreshRequest', 'kind': 'struct'}, {'token': 'R_StartupFreshPhase', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'StartupFreshPhase', 'kind': 'enum class'}, {'token': 'R_StartupFreshWait', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'StartupFreshWait', 'kind': 'struct'}, {'token': 'R_GroupRequestTarget', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'GroupRequestTarget', 'kind': 'enum class'}, {'token': 'R_ActiveGroupRequest', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'ActiveGroupRequest', 'kind': 'struct'}, {'token': 'R_Control', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'Control', 'kind': 'struct'}, {'token': 'R_cancelGroupRequestLocked', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'cancelGroupRequestLocked', 'kind': 'function'}, {'token': 'R_GroupRequestRegistration', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'GroupRequestRegistration', 'kind': 'struct'}, {'token': 'R_identity', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'identity', 'kind': 'function'}, {'token': 'R_asJson', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'asJson', 'kind': 'function'}, {'token': 'R_sameScopeNow', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'sameScopeNow', 'kind': 'function'}, {'token': 'R_sameObservationScopeNow', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'sameObservationScopeNow', 'kind': 'function'}, {'token': 'R_accountCandidate', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'accountCandidate', 'kind': 'function'}, {'token': 'R_startupFreshRouteIndex', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'startupFreshRouteIndex', 'kind': 'function'}, {'token': 'R_cancelStartupFreshLocked', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'cancelStartupFreshLocked', 'kind': 'function'}, {'token': 'R_RetiredStartupFresh', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'RetiredStartupFresh', 'kind': 'struct'}, {'token': 'R_retireStartupFreshLocked', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'retireStartupFreshLocked', 'kind': 'function'}, {'token': 'R_StartupFreshRunReturn', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'StartupFreshRunReturn', 'kind': 'struct'}, {'token': 'R_beginStartupFreshRequest', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'beginStartupFreshRequest', 'kind': 'function'}, {'token': 'R_retainedRouteTerminal', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'retainedRouteTerminal', 'kind': 'function'}, {'token': 'R_recordRouteTerminal', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'recordRouteTerminal', 'kind': 'function'}, {'token': 'R_enqueue', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'enqueue', 'kind': 'function'}, {'token': 'R_runRoute', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'runRoute', 'kind': 'function'}, {'token': 'R_runOne', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'runOne', 'kind': 'function'}, {'token': 'R_steamOriginalRecoveryWake', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'steamOriginalRecoveryWake', 'kind': 'function'}, {'token': 'R_steamOriginalRecoveryPowerReady', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'steamOriginalRecoveryPowerReady', 'kind': 'function'}, {'token': 'A_State', 'path': 'native/sleep_recovery_auto.h', 'name': 'State', 'kind': 'struct'}, {'token': 'A_sharedWakeFactsLocked', 'path': 'native/sleep_recovery_auto.h', 'name': 'sharedWakeFactsLocked', 'kind': 'function'}, {'token': 'A_followsWakeBoundary', 'path': 'native/sleep_recovery_auto.h', 'name': 'followsWakeBoundary', 'kind': 'function'}, {'token': 'A_WakeOperationObservation', 'path': 'native/sleep_recovery_auto.h', 'name': 'WakeOperationObservation', 'kind': 'struct'}, {'token': 'A_completedInteractiveResumeLocked', 'path': 'native/sleep_recovery_auto.h', 'name': 'completedInteractiveResumeLocked', 'kind': 'function'}, {'token': 'A_recordInteractiveResume', 'path': 'native/sleep_recovery_auto.h', 'name': 'recordInteractiveResume', 'kind': 'function'}, {'token': 'A_recordCompletedResume', 'path': 'native/sleep_recovery_auto.h', 'name': 'recordCompletedResume', 'kind': 'function'}, {'token': 'A_proofSupersededLocked', 'path': 'native/sleep_recovery_auto.h', 'name': 'proofSupersededLocked', 'kind': 'function'}, {'token': 'A_wakeOperationAllowedLocked', 'path': 'native/sleep_recovery_auto.h', 'name': 'wakeOperationAllowedLocked', 'kind': 'function'}, {'token': 'A_wakeOperationAllows', 'path': 'native/sleep_recovery_auto.h', 'name': 'wakeOperationAllows', 'kind': 'function'}, {'token': 'A_wakeReadinessLocked', 'path': 'native/sleep_recovery_auto.h', 'name': 'wakeReadinessLocked', 'kind': 'function'}, {'token': 'A_recordKernelWake', 'path': 'native/sleep_recovery_auto.h', 'name': 'recordKernelWake', 'kind': 'function'}, {'token': 'A_arm', 'path': 'native/sleep_recovery_auto.h', 'name': 'arm', 'kind': 'function'}, {'token': 'A_captureReady', 'path': 'native/sleep_recovery_auto.h', 'name': 'captureReady', 'kind': 'function'}, {'token': 'A_powerReady', 'path': 'native/sleep_recovery_auto.h', 'name': 'powerReady', 'kind': 'function'}, {'token': 'A_tick', 'path': 'native/sleep_recovery_auto.h', 'name': 'tick', 'kind': 'function'}, {'token': 'A_originalWakeIdentity', 'path': 'native/sleep_recovery_auto.h', 'name': 'originalWakeIdentity', 'kind': 'function'}, {'token': 'A_zeroWakeActionsLocked', 'path': 'native/sleep_recovery_auto.h', 'name': 'zeroWakeActionsLocked', 'kind': 'function'}, {'token': 'A_zeroActionOriginalCurrentLocked', 'path': 'native/sleep_recovery_auto.h', 'name': 'zeroActionOriginalCurrentLocked', 'kind': 'function'}, {'token': 'P_wakeProof', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'wakeProof', 'kind': 'function'}, {'token': 'P_legacyWakeProof', 'path': 'native/steam_original_recovery_runtime.h', 'name': 'legacyWakeProof', 'kind': 'function'}, {'token': 'S_originalTargetCurrent', 'path': 'native/sleep_steam_recovery.h', 'name': 'originalTargetCurrent', 'kind': 'function'}, {'token': 'V_gameIdMatches', 'path': 'native/steam_native_app_state_win32.h', 'name': 'gameIdMatches', 'kind': 'function'}]
+    mapping += [dict(token='R_'+token,path='native/steam_original_recovery_runtime.h',name=name,kind=kind)
+                for token,name,kind in [
+                    ('RouteStateLog','RouteStateLog','enum class'),
+                    ('StartupCommandSignal','StartupCommandSignal','struct'),
+                    ('StartupCommandPhase','StartupCommandPhase','enum class'),
+                    ('StartupCommandWait','StartupCommandWait','struct'),
+                    ('CommandRetirement','CommandRetirement','struct'),
+                    ('RunningLossNotice','RunningLossNotice','struct'),
+                    ('notifyStartupCommand','StartupCommandSignal::notify','function'),
+                    ('retireStartupCommandLocked','retireStartupCommandLocked','function'),
+                    ('StartupCommandRunReturn','StartupCommandRunReturn','struct'),
+                    ('startupCommandCurrent','startupCommandCurrent','function'),
+                    ('currentStartupContinuation','currentStartupContinuation','function'),
+                    ('prepareStartupCommand','prepareStartupCommand','function'),
+                    ('runningLossCurrent','runningLossCurrent','function'),
+                    ('retireRunningLossLocked','retireRunningLossLocked','function'),
+                    ('RunningLossRunReturn','RunningLossRunReturn','struct'),
+                    ('startupCommandNotifiedLocked','startupCommandNotifiedLocked','function'),
+                    ('takeNext','takeNext','function'),
+                ]]
+    mapping += [dict(token='A_'+name,path='native/sleep_recovery_auto.h',name=name,kind='function')
+                for name in ('terminalInteractiveReadCurrentLocked','runQueuedObservation')]
     template_path='tools/steam_original_recovery_dual_route_fixture.cpp.in'
     required=list(dict.fromkeys([r['path']for r in mapping]+[template_path,'tools/steam_original_recovery_dual_route_selftest.py','native/sleep_wake_admission.h','tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json','tools/fixtures/recovery_startup_handoff_unsupported.h']))
-    inputs={rel:(repo/rel).read_bytes()for rel in required}
+    terminal_path='tools/steam_original_recovery_dual_route_terminal_cases.inc'
+    expected=None
+    if route_terminal_case is not None:
+        required.append(terminal_path)
+    fixture_root=Path(__file__).resolve().parent.parent
+    fixture_inputs={template_path,terminal_path,'tools/steam_original_recovery_dual_route_selftest.py'}
+    def input_path(rel):
+        return (fixture_root if route_terminal_case is not None and rel in fixture_inputs else repo)/rel
+    inputs={rel:input_path(rel).read_bytes()for rel in required}
+    for header in ('steam_command_availability.h','steam_command_coordinator.h'):
+        rel='native/'+header
+        inputs[rel]=(repo/rel).read_bytes()
     text=inputs[template_path].decode('utf-8-sig').replace('\r\n','\n')
     if text.count('// YMCC_PUBLIC_WAKE_PARENT_BEGIN')!=1 or text.count('// YMCC_PUBLIC_WAKE_PARENT_END')!=1:raise RuntimeError('public parent section missing/ambiguous')
     cpp=text.split('// YMCC_PUBLIC_WAKE_PARENT_BEGIN',1)[1].split('// YMCC_PUBLIC_WAKE_PARENT_END',1)[0].strip()+'\n'
+    if route_terminal_case is not None:
+        expected=re.findall(r'\btest\("([^"]+)"',inputs[terminal_path].decode('utf-8-sig'))
+        if len(expected)!=4 or len(set(expected))!=len(expected):
+            raise RuntimeError('route-terminal case selection changed')
+        cpp='#define YMCC_ROUTE_TERMINAL_PUBLIC_RUNTIME 1\n'+cpp
+        if route_terminal_case=='retained-after-preflight':
+            expected=expected[:1]
+            cpp='#define YMCC_ROUTE_TERMINAL_FIRST_ONLY 1\n'+cpp
+        write_exclusive(out/Path(terminal_path).name,inputs[terminal_path])
     fragments=[]
     for row in mapping:
         source=inputs[row['path']].decode('utf-8-sig').replace('\r\n','\n');clean=masked(source);name=re.escape(row['name'])
-        pattern=r'^\s*(?:static|inline)\s+[^;{}]*?\b'+name+r'\s*\((?:[^;{}]|\{\})*\)\s*(?:noexcept\s*)?\{'if row['kind']=='function'else r'\b'+row['kind']+r'\s+'+name+r'\s*(?:final\s*)?\{'
+        pattern=r'^\s*(?:static|inline)\s+[^;{}]*?\b'+name+r'\s*\((?:[^;{}]|\{\})*\)\s*(?:noexcept\s*)?\{'if row['kind']=='function'else r'\b'+row['kind']+r'\s+'+name+r'\s*(?:final\s*)?(?::[^;{}]+)?\{'
         hits=list(re.finditer(pattern,clean,re.M))
         if len(hits)!=1:raise RuntimeError('public parent definition missing/ambiguous: '+row['name'])
         start=hits[0].start()
@@ -309,13 +351,33 @@ def prepare_public_wake_parent(repo,out,prepare_only):
     write_exclusive(out/'recovery_startup_handoff_unsupported.h',inputs['tools/fixtures/recovery_startup_handoff_unsupported.h'])
     source=out/'Fixture.cpp';write_exclusive(source,cpp)
     receipt={'schema':1,'status':'PREPARED_NOT_RUN','scope':'public-wake-parent','fragments':fragments,'functionFragments':sum(x['kind']=='function'for x in mapping),'typeFragments':sum(x['kind']!='function'for x in mapping),'inputs':[{'path':rel,'bytes':len(b),'sha256':sha(b)}for rel,b in inputs.items()],'fixtureOnlyAnnotations':'[[maybe_unused]] only; remove to reconstruct complete production definitions','runtimeParentComplete':True,'enginePublicationBoundaryPort':True,'nonWakeStartupNotAccepted':True,'processGroupIOAndReadScopePorts':True,'sceneActions':0,'physicalAcceptance':False}
+    receipt_name='PUBLIC-WAKE-PARENT.json'
+    if expected is not None:
+        receipt_name='ROUTE-TERMINAL.json'
+        receipt.update(scope='startup-pair/route-terminal-only',expectedCases=expected,
+                       generatedSourceSha256=sha(source.read_bytes()),
+                       inputRoots={'product':str(repo),'fixture':str(fixture_root)})
     if not prepare_only:
         tools=json.loads(inputs['tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json'].decode('utf-8-sig'))['native'];env={k.upper():v for k,v in os.environ.items()};env['PATH']=';'.join([str(Path(tools['compiler']).parent),'C:/Windows/System32','C:/Windows']);env['INCLUDE']=';'.join(tools['include']);env['LIB']=';'.join(tools['lib'])
         for key in ['CL','_CL_','LINK','_LINK_']:env[key]=''
         exe=out/'Fixture.exe';built=subprocess.run([tools['compiler'],'/nologo','/std:c++20','/utf-8','/EHsc','/MT','/W4','/WX','/I'+str(repo/'native'),'/I'+str(repo/'deps/json'),'/sourceDependencies',str(out/'dependencies.json'),str(source),'/Fo'+str(out/'Fixture.obj'),'/Fe'+str(exe),'/link','/INCREMENTAL:NO','/VERBOSE:LIB','advapi32.lib'],env=env,cwd=out,capture_output=True,timeout=90);write_exclusive(out/'compile.log',built.stdout+built.stderr);receipt['compileExit']=built.returncode
-        if built.returncode:write_exclusive(out/'PUBLIC-WAKE-PARENT.json',json.dumps(receipt,indent=2)+'\n');return 1
+        if built.returncode:
+            if expected is not None:receipt['status']='COMPILE_FAILED'
+            write_exclusive(out/receipt_name,json.dumps(receipt,indent=2)+'\n');return 1
         done=subprocess.run([str(exe)],cwd=out,env=env,capture_output=True,timeout=45);write_exclusive(out/'native.stdout',done.stdout);write_exclusive(out/'native.stderr',done.stderr);receipt['nativeExit']=done.returncode;receipt['status']='PASS'if done.returncode==0 else'FAIL'
-    write_exclusive(out/'PUBLIC-WAKE-PARENT.json',json.dumps(receipt,indent=2)+'\n');print(json.dumps({'status':receipt['status'],'scope':receipt['scope'],'fragments':len(mapping),'functions':receipt['functionFragments'],'types':receipt['typeFragments'],'prepareOnly':prepare_only}));return 0 if prepare_only or receipt.get('nativeExit')==0 else 1
+        if expected is not None:
+            try:
+                actual=json.loads(done.stdout.decode('utf-8'))
+                receipt['actual']=actual
+                if (actual['tests']!=len(expected) or actual['failed']!=0 or
+                    [row['name'] for row in actual['cases']]!=expected or
+                    not all(row['pass'] is True and row['checks']>0 for row in actual['cases'])):
+                    receipt['status']='FAIL'
+            except (ValueError,KeyError,TypeError) as error:
+                receipt['status']='FAIL';receipt['receiptError']=str(error)
+        receipt['sourceDrift']=[name for name,data in inputs.items() if input_path(name).read_bytes()!=data]
+        if receipt['sourceDrift']:receipt['status']='FAIL'
+    write_exclusive(out/receipt_name,json.dumps(receipt,indent=2)+'\n');print(json.dumps({'status':receipt['status'],'scope':receipt['scope'],'fragments':len(mapping),'functions':receipt['functionFragments'],'types':receipt['typeFragments'],'prepareOnly':prepare_only}));return 0 if prepare_only or receipt['status']=='PASS' else 1
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -376,6 +438,10 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     if args.scope == 'public-wake-parent':
         return prepare_public_wake_parent(repo,out,args.prepare_only)
+    if args.route_terminal_only and not args.counterexample_original_root:
+        runtime=(repo/'native/steam_original_recovery_runtime.h').read_text(encoding='utf-8-sig')
+        if 'struct RunningLossRunReturn' in runtime:
+            return prepare_public_wake_parent(repo,out,args.prepare_only,args.route_terminal_case)
     files = ['native/steam_original_recovery_runtime.h', 'native/steam_original_recovery_wake_watch.h',
              'native/steam_original_recovery_policy.h', 'native/sleep_recovery_diagnostics.h',
              'native/sleep_steam_tracking.h', 'native/steam_native_record_identity.h',
@@ -383,7 +449,7 @@ def main():
              'tools/steam_original_recovery_dual_route_fixture.cpp.in',
              'tools/steam_original_recovery_dual_route_selftest.py',
              'tools/ymcc_sim/global/decky-update-recovery/native-launch-noio/native-tools.json']
-    files.extend(['native/sleep_recovery_auto.h', 'native/main.cpp', 'native/sleep_steam_settle.h', 'native/sleep_steam_input_context.h', 'native/steam_session_observer.h', 'native/sleep_resume_classification_native.inc'])
+    files.extend(['native/sleep_recovery_auto.h', 'native/main.cpp', 'native/sleep_steam_settle.h', 'native/sleep_steam_input_context.h', 'native/steam_session_observer.h', 'native/sleep_resume_classification_native.inc', 'native/recovery_resume_commit.h'])
     files.extend(['native/steam_native_read_scope.h', 'native/sleep_power_state.h', 'native/steam_original_recovery_trace.h', 'tools/fixtures/recovery_startup_handoff_unsupported.h'])
     runtime = (repo / files[0]).read_text(encoding='utf-8-sig')
     for match in re.finditer(r'^#include "(steam_original_recovery_[^"/]*(?:route|proof)[^"/]*)"', runtime, re.M):

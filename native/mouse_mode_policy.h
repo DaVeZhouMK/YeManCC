@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -12,8 +13,20 @@
 namespace ymcc::mousePolicy {
 using Json=nlohmann::json;
 enum class Mode { Off, Auto, On };
+enum class ModeChange { Direct, Cycle, Toggle };
 inline constexpr int ForegroundTransientGraceMs=250;
 inline constexpr unsigned ReleaseRetryInitialMs=1000,ReleaseRetryMaxMs=30000;
+inline constexpr std::uint64_t DesktopGameProofMaxAgeMs=30000;
+// Fields from the shared game owner's exhausted-inventory observation, not
+// its positive target identity or publication heartbeat.
+struct EmptyGameProof {
+ std::uint64_t generation=0,observedAt=0,rules=0,power=0,inventory=0;
+ bool complete=false,hasGame=false;
+ bool current(std::uint64_t now,std::uint64_t ruleEpoch,std::uint64_t powerEpoch,std::uint64_t inventoryEpoch)const noexcept{
+  return complete&&!hasGame&&generation&&observedAt&&now>=observedAt&&now-observedAt<DesktopGameProofMaxAgeMs&&
+   rules&&rules==ruleEpoch&&power&&power==powerEpoch&&inventory&&inventory==inventoryEpoch;
+ }
+};
 inline const char* name(Mode m){return m==Mode::Auto?"auto":m==Mode::On?"on":"off";}
 inline Mode mode(const std::string& s){return s=="auto"?Mode::Auto:s=="on"?Mode::On:Mode::Off;}
 struct Context {
@@ -23,6 +36,8 @@ struct Context {
  std::uint64_t rulesEpoch=0;std::uint32_t gameTargetPid=0;
  std::string applicationCategory,gameObservation;
  int customRule=0;bool customRulesKnown=true;std::uint64_t customRulesEpoch=0;
+ bool desktopOnly=false,powerReady=true,physicalDeck=false,gameRunning=false,pointerOnly=false;
+ std::uint64_t desktopBoundary=0,desktopInventory=0;
  bool operator==(const Context&)const=default;
 };
 struct Decision {bool on=false;const char* scene="unknown";const char* reason="foreground_unconfirmed";};
@@ -30,6 +45,16 @@ inline Decision decide(Mode m,const Context& c){
  if(c.steam)return {false,"steam","steamdeck_managed"};
  if(m==Mode::Off)return {false,"off","manual_off"};
  if(c.ymcc)return {false,"ymcc","ymcc_foreground_paused"};
+ if(c.desktopOnly){
+  if(c.physicalDeck)return {false,"steam","physical_steamdeck"};
+  if(!c.powerReady)return {false,"unknown","power_not_ready"};
+  if(c.game||c.gameRunning)return {false,"game","game_foreground"};
+  if(c.emulator)return {false,"emulator","emulator_foreground"};
+  if(c.gameLibrary)return {false,"game-library","game_library_foreground"};
+  if(!c.identityKnown||!c.classificationKnown)return {false,"unknown","game_classification_unconfirmed"};
+  // An empty inventory does not classify a newly launched foreground app.
+  if(!c.desktop)return {false,"non-desktop","desktop_surface_required"};
+ }
  if(!c.window)return {false,"unknown","foreground_unconfirmed"};
  if(!c.customRulesKnown)return {false,"unknown","mouse_rules_unavailable"};
  if(c.customRule<0)return {false,"blacklist","mouse_blacklist_foreground"};
@@ -39,8 +64,7 @@ inline Decision decide(Mode m,const Context& c){
  if(m==Mode::On&&(c.desktop||(c.identityKnown&&!c.foregroundImage.empty())))return {true,"manual","manual_on"};
  if(m==Mode::Auto&&c.game)return {false,"game","game_foreground"};
  if(c.desktop)return {true,"desktop","desktop_foreground"};
- // Ordinary foreground apps use default allow. A pending/missing shared game
- // observation is diagnostic state, not an exclusion rule for mouse input.
+ // Preserve the legacy provider's default allow for ordinary applications.
  if(c.identityKnown&&!c.foregroundImage.empty())return {true,"desktop","non_game_foreground"};
  return {false,"unknown","foreground_classification_unconfirmed"};
 }
@@ -55,6 +79,8 @@ struct Deps {
  std::function<bool(const Json&)> retainConfirmedState;
  // Optional monotonic clock for the existing worker's release backoff.
  std::function<std::chrono::steady_clock::time_point()> now;
+ std::function<void()> desktopSample;
+ std::function<std::chrono::steady_clock::time_point()> desktopDeadline;
 };
 class Runtime {
  struct RequestGuard {
@@ -71,7 +97,7 @@ class Runtime {
  std::shared_ptr<RequestGuard> requestGuard;
  std::atomic<bool> stopping{false};std::atomic<Mode> selected{Mode::Off};std::atomic<std::uint64_t> revision{1};
  std::atomic<std::uint64_t> backendEpoch{1};
- std::atomic<bool> forced{false};bool dirty=true;std::uint64_t settled=0,sequence=0;Json last=Json::object(),history=Json::array();
+ std::atomic<bool> forced{false};bool dirty=true,sample=false;std::uint64_t settled=0,sequence=0,lastPublicationRevision=0;Json last=Json::object(),history=Json::array();
  static std::uint64_t wall(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();}
  static bool confirmedReceipt(const Json& value){
   return value.value("ok",false)&&value.value("stateKnown",false)&&
@@ -87,9 +113,18 @@ class Runtime {
   const auto retryNow=[&]{return deps.now?deps.now():std::chrono::steady_clock::now();};
   const auto clearRelease=[&]{releasePending=false;releaseDelay=ReleaseRetryInitialMs;releaseReceipt=Json::object();};
   std::chrono::steady_clock::time_point unknownSince{};
+  auto nextPeriodic=std::chrono::steady_clock::now()+std::chrono::seconds(1);
   while(!stopping.load()){
-   {std::unique_lock lock(mx);cv.wait_for(lock,std::chrono::seconds(1),[&]{return dirty||stopping.load();});dirty=false;}
+   bool sampleOnly=false;
+   const auto waitDeadline=deps.desktopDeadline?std::min(nextPeriodic,deps.desktopDeadline()):nextPeriodic;
+   {std::unique_lock lock(mx);cv.wait_until(lock,waitDeadline,[&]{return dirty||sample||stopping.load();});
+    const auto now=std::chrono::steady_clock::now();
+    const bool desktopTimedOut=waitDeadline<nextPeriodic&&now>=waitDeadline;
+    sampleOnly=(sample||desktopTimedOut)&&!dirty&&now<nextPeriodic;sample=false;dirty=false;
+    if(!sampleOnly)nextPeriodic=now+std::chrono::seconds(1);}
    if(stopping.load())break;
+   if(deps.desktopSample)deps.desktopSample();
+   if(sampleOnly)continue;
    std::shared_ptr<RequestGuard> guard;
    std::uint64_t rev;Mode m;
    {std::lock_guard lock(mx);guard=requestGuard;rev=revision.load();m=selected.load();
@@ -101,7 +136,7 @@ class Runtime {
    // A foreground HWND can temporarily be NULL during activation. Retain only
    // the last admitted state for a bounded transition; this never enables from
    // an unknown foreground. Real windows, explicit OFF and SD bypass the hold.
-   if(m!=Mode::Off&&!context.window&&!context.steam&&!first){
+   if(m!=Mode::Off&&!context.window&&!context.steam&&!context.desktopOnly&&!first){
     const auto now=std::chrono::steady_clock::now();
     if(unknownSince==std::chrono::steady_clock::time_point{})unknownSince=now;
     const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-unknownSince).count();
@@ -208,7 +243,7 @@ class Runtime {
   std::uint64_t publishedEpoch=0;
   {std::lock_guard lock(mx);if(backendEpoch.load()!=expectedEpoch)return 0;
    if(revision.load()!=rev||selected.load()!=m)return 0;
-   if(fresh)backendEpoch.fetch_add(1);publishedEpoch=backendEpoch.load();result["sequence"]=++sequence;last=result;settled=rev;history.push_back({{"at",result["observedAt"]},{"mode",name(m)},{"scene",d.scene},{"reason",d.reason},{"ok",result.value("ok",false)},{"on",result.value("on",false)},{"sequence",sequence}});if(history.size()>64)history.erase(history.begin());cv.notify_all();}
+   if(fresh)backendEpoch.fetch_add(1);publishedEpoch=backendEpoch.load();result["sequence"]=++sequence;last=result;lastPublicationRevision=rev;settled=rev;history.push_back({{"at",result["observedAt"]},{"mode",name(m)},{"scene",d.scene},{"reason",d.reason},{"ok",result.value("ok",false)},{"on",result.value("on",false)},{"sequence",sequence}});if(history.size()>64)history.erase(history.begin());cv.notify_all();}
   if(deps.publish)deps.publish(result);
   return publishedEpoch;
  }
@@ -216,14 +251,40 @@ public:
  ~Runtime(){stop();}
  void start(Deps value,Mode initial){if(worker.joinable())return;deps=std::move(value);selected.store(initial);stopping.store(false);worker=std::thread([this]{run();});}
  void wake(){revision.fetch_add(1);{std::lock_guard lock(mx);dirty=true;}cv.notify_all();}
+ void desktopSampleReady(){ {std::lock_guard lock(mx);sample=true;}cv.notify_all(); }
  // Admission is short and can share the settings transaction; waiting never
  // holds that external lock or delays a newer mode request.
- std::uint64_t request(Mode m,std::function<bool()> stillValid={}){
+ std::uint64_t request(Mode m,std::function<bool()> stillValid={},Json* before=nullptr){
   std::uint64_t wanted=0;
-  {std::lock_guard lock(mx);requestGuard=stillValid?std::make_shared<RequestGuard>(std::move(stillValid)):nullptr;selected.store(m);forced.store(true);wanted=revision.fetch_add(1)+1;dirty=true;}
+  {std::lock_guard lock(mx);
+   if(before){
+    *before=nullptr;
+    if(settled==revision.load()&&lastPublicationRevision==settled&&confirmedReceipt(last)){
+     try {*before=last;}catch(...){/* Feedback evidence must not prevent admission. */}
+    }
+   }
+   requestGuard=stillValid?std::make_shared<RequestGuard>(std::move(stillValid)):nullptr;selected.store(m);forced.store(true);wanted=revision.fetch_add(1)+1;dirty=true;}
   cv.notify_all();return wanted;
  }
- Json wait(Mode m,std::uint64_t wanted){
+ struct WaitEvidence {std::uint64_t requestedRevision=0,processedRevision=0,snapshotPublicationRevision=0;};
+ // This is a state transition, not an acknowledgement that a setting was saved.
+ static const wchar_t* toggleFeedback(const Json& before,const Json& after,const WaitEvidence& evidence){
+  if(!before.is_object()||!after.is_object()||!evidence.requestedRevision||evidence.requestedRevision!=evidence.processedRevision||
+     evidence.requestedRevision!=evidence.snapshotPublicationRevision||!confirmedReceipt(before)||!confirmedReceipt(after)||
+     after.value("pending",true)||after.value("superseded",false)||!after.value("backendReadbackFresh",false))return nullptr;
+  const auto seq=before.value("sequence",std::uint64_t{});
+  const auto next=after.value("sequence",std::uint64_t{});
+  if(!seq||next<=seq||next-seq!=1)return nullptr;
+  if(before.value("provider",std::string{})!="ymcc"||after.value("provider",std::string{})!="ymcc")return nullptr;
+  for(const auto* field:{"backend","foregroundPid","foregroundCreated","foregroundWindow"}){
+   const auto a=before.find(field),b=after.find(field);
+   if(a==before.end()||b==after.end()||*a!=*b||*a==0||*a=="0"||*a=="")return nullptr;
+  }
+  const bool on=after["on"].get<bool>();
+  if(before["on"]==on||!after.contains("requestedOn")||after["requestedOn"]!=on)return nullptr;
+  return on?L"ToggleOn":L"ToggleOff";
+ }
+ Json wait(Mode m,std::uint64_t wanted,WaitEvidence* evidence=nullptr){
   std::unique_lock lock(mx);
   cv.wait_for(lock,std::chrono::seconds(7),[&]{return settled>=wanted||stopping.load();});
   auto out=last;if(out.empty())out={{"ok",true},{"on",false},{"stateKnown",false}};
@@ -231,6 +292,7 @@ public:
   // relabelled onto a newer backend receipt.
   out["mode"]=name(selected.load());out["pending"]=settled<revision.load();
   if(selected.load()!=m)out["superseded"]=true;
+  if(evidence)*evidence={wanted,settled,lastPublicationRevision};
   return out;
  }
  Json set(Mode m){return wait(m,request(m));}
@@ -251,7 +313,7 @@ public:
   }
   observed["mode"]=name(selected.load());observed["pending"]=settled<revision.load();
   observed["backendReadbackFresh"]=true;observed["backendObservedAt"]=wall();observed["sequence"]=++sequence;
-  backendEpoch.fetch_add(1);last=observed;return observed;
+  backendEpoch.fetch_add(1);last=observed;lastPublicationRevision=0;return observed;
  }
  Json state(){std::lock_guard lock(mx);auto out=last;out["mode"]=name(selected.load());out["pending"]=settled<revision.load();return out;}
  Json records(){std::lock_guard lock(mx);return history;}

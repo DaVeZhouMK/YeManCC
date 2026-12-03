@@ -21,10 +21,10 @@ internal sealed class MemoryScanHost {
     static extern bool GetProcessInformation(IntPtr process,int informationClass,ref CePowerThrottlingState information,uint informationSize);
     [DllImport("kernel32.dll",SetLastError=true)] [return:MarshalAs(UnmanagedType.Bool)]
     static extern bool SetProcessInformation(IntPtr process,int informationClass,ref CePowerThrottlingState information,uint informationSize);
-    static void RestoreCeScheduling(Process child){
-        try{child.PriorityClass=ProcessPriorityClass.Normal;}catch(Exception){}
+    static void RestoreCeScheduling(IntPtr handle){
+        try{SetPriorityClass(handle,0x20);}catch(Exception){}
         try{
-            IntPtr handle=child.Handle;var state=new CePowerThrottlingState{Version=1};
+            var state=new CePowerThrottlingState{Version=1};
             if(GetProcessInformation(handle,4,ref state,12)&&(state.StateMask&1u)!=0){
                 state.ControlMask|=1u;state.StateMask&=~1u;
                 SetProcessInformation(handle,4,ref state,12);
@@ -36,14 +36,32 @@ internal sealed class MemoryScanHost {
     static readonly CultureInfo Inv=CultureInfo.InvariantCulture;
     string root,token,imagePath,created,snapshotPath;int processId,revision;
     IntPtr gameHandle=IntPtr.Zero,ownerHandle=IntPtr.Zero;
-    string ownerBirth,ownerPath;Process ce;Dictionary<string,object> state;
+    string ownerBirth,ownerPath;IntPtr ceHandle,ceDesktop;Dictionary<string,object> state;
     FileStream sessionGate,ceGate;bool ownsSessionOutputs,ownsCeRecord,launchUnconfirmed,reconcileOnly;
     string ceRecordPath,cePriorDirectory;byte[] ceRecordImage;Dictionary<string,object> ceIdentity;
     readonly Stopwatch startup=Stopwatch.StartNew();
-    DateTime lastPublish=DateTime.MinValue,lastCeSeen=DateTime.MinValue;bool closing;long heartbeat;
+    DateTime lastPublish=DateTime.MinValue,lastCeSeen=DateTime.MinValue;bool closing;long heartbeat,lastHeartbeatAt=-1;
     [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,int id);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
-    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h,uint ms);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern uint WaitForSingleObject(IntPtr h,uint ms);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetPriorityClass(IntPtr process,uint priorityClass);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr process,out uint exitCode);
+    [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+    struct CeStartupInfo {
+        public int size;
+        public string reserved,desktop,title;
+        public uint x,y,xSize,ySize,xCountChars,yCountChars,fillAttribute,flags;
+        public ushort showWindow,reservedSize;
+        public IntPtr reservedData,stdin,stdout,stderr;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct CeProcessInfo { public IntPtr process,thread; public int pid,tid; }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
+    static extern bool CreateProcessW(string executable,StringBuilder commandLine,IntPtr processAttributes,IntPtr threadAttributes,
+        bool inheritHandles,uint creationFlags,IntPtr environment,string workingDirectory,ref CeStartupInfo info,out CeProcessInfo child);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
+    static extern IntPtr CreateDesktopW(string name,IntPtr device,IntPtr deviceMode,uint flags,uint desiredAccess,IntPtr attributes);
+    [DllImport("user32.dll",SetLastError=true)] static extern bool CloseDesktop(IntPtr desktop);
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetProcessTimes(IntPtr h,out long birth,out long exit,out long kernel,out long user);
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool QueryFullProcessImageName(IntPtr h,uint flags,StringBuilder image,ref int count);
     [DllImport("kernel32.dll")] static extern bool ProcessIdToSessionId(int pid,out uint session);
@@ -532,9 +550,14 @@ internal sealed class MemoryScanHost {
         // command. It remains valid after the old game or renderer has ended.
         if(reconcileOnly){if(startup.ElapsedMilliseconds>=12000)throw new InvalidOperationException("旧CE退出核验超时，请稍后重新打开");return;}
         if(File.Exists(Path.Combine(root,"stop")))throw new OperationCanceledException("CE会话已结束");
-        var lease=Read(Path.Combine(root,"lease.json"),4096);ValidateLease(lease);long age;
+        var lease=Read(Path.Combine(root,"lease.json"),4096);ValidateLease(lease);
         AssertIdentity(ownerHandle,ownerBirth,ownerPath);AssertIdentity(gameHandle,created,imagePath);
-        var target=Read(snapshotPath,65536);age=Now()-Num(target,"lastSeen");if((!target.ContainsKey("valid")||!(target["valid"] is bool)||!(bool)target["valid"])||age<0||age>10000||Num(target,"generation")<=0||Num(target,"pid")!=processId||Text(target,"processCreated")!=created||Key(Text(target,"path"))!=Key(imagePath))throw new InvalidOperationException("YMCC锁定游戏已改变，CE搜索已取消");
+    }
+    void ValidateInitialTarget(){
+        // Recognition admits a session once. Afterwards the held game process,
+        // its birth time and image path are authoritative until stop or exit.
+        // A foreground/recognition update must never rebind or cancel this CE.
+        var target=Read(snapshotPath,65536);long age=Now()-Num(target,"lastSeen");if((!target.ContainsKey("valid")||!(target["valid"] is bool)||!(bool)target["valid"])||age<0||age>10000||Num(target,"generation")<=0||Num(target,"pid")!=processId||Text(target,"processCreated")!=created||Key(Text(target,"path"))!=Key(imagePath))throw new InvalidOperationException("YMCC锁定游戏已改变，CE搜索已取消");
     }
     void Open(string session){
         root=Path.GetFullPath(session);if(!Hex(Path.GetFileName(root),32))throw new InvalidOperationException("CE会话目录无效");NoLinks(root);
@@ -556,10 +579,18 @@ internal sealed class MemoryScanHost {
         gameHandle=OpenProcess(IdentityAccess,false,processId);ownerHandle=OpenProcess(IdentityAccess,false,ownerId);
         long b,e,k,u;var image=new StringBuilder(32768);int count=image.Capacity;if(ownerHandle==IntPtr.Zero||!GetProcessTimes(ownerHandle,out b,out e,out k,out u)||!QueryFullProcessImageName(ownerHandle,0,image,ref count))throw new InvalidOperationException("无法核验YMCC进程");ownerBirth=b.ToString(Inv);ownerPath=image.ToString();
         if((Text(config,"ownerPath")!=""&&Key(Text(config,"ownerPath"))!=Key(ownerPath))||(Text(config,"ownerCreated")!=""&&Text(config,"ownerCreated")!=ownerBirth)||(Text(config,"ownerDirectory")!=""&&Key(Text(config,"ownerDirectory"))!=Key(Path.GetDirectoryName(ownerPath))))throw new InvalidOperationException("YMCC会话身份已改变");
-        state["startupPhase"]="game-snapshot";Guard();
+        state["startupPhase"]="game-snapshot";Guard();ValidateInitialTarget();
     }
     void Publish(bool force){if(!ownsSessionOutputs||state==null)return;if(!force&&(DateTime.UtcNow-lastPublish).TotalMilliseconds<300)return;var result=new Dictionary<string,object>(state);result["token"]=token;result["at"]=Now();result["engine"]="cheat-engine";result["pid"]=processId;result["processCreated"]=created;result["path"]=imagePath;result["revision"]=revision;result["offset"]=0;result["pageSize"]=40;result["selected"]="";result["selectedValue"]=null;result["frozen"]=false;result["frozenValue"]=null;result["skippedBlocks"]=0;result["bulkLimit"]=32;Save(Path.Combine(root,"status.json"),result);lastPublish=DateTime.UtcNow;}
-    void Heartbeat(){Atomic(Path.Combine(root,"ce-lease.txt"),token+"\n"+(++heartbeat).ToString(Inv));}
+    void Heartbeat(){
+        try{Atomic(Path.Combine(root,"ce-lease.txt"),token+"\n"+(++heartbeat).ToString(Inv));lastHeartbeatAt=startup.ElapsedMilliseconds;}
+        catch(IOException ex){
+            // Only Windows sharing/lock collisions on this heartbeat may retry.
+            // Never soften command/state/identity errors or manufacture a renewal.
+            int code=ex.HResult&0xffff;if((code!=32&&code!=33)||lastHeartbeatAt<0)throw;
+            if(startup.ElapsedMilliseconds-lastHeartbeatAt>=2000)throw new IOException("CE心跳文件持续被占用，后台连接已停止，请稍后重新开始",ex);
+        }
+    }
     void LaunchCE(string executable){
         state["startupPhase"]="ce-create";
         Guard();
@@ -568,12 +599,38 @@ internal sealed class MemoryScanHost {
         string scriptFile=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"CeScanEngine.lua");NoLinks(scriptFile);if(!File.Exists(scriptFile))throw new InvalidOperationException("缺少后台CE连接脚本");
         string lua="YMCC_CE_SESSION={root="+Lua(root)+",token="+Lua(token)+",pid="+processId.ToString(Inv)+"}\n"+File.ReadAllText(scriptFile,Encoding.UTF8);
         string trainer=Path.Combine(root,"YMCC-Session.cetrainer");Atomic(trainer,"<?xml version=\"1.0\" encoding=\"utf-8\"?><CheatTable CheatEngineTableVersion=\"45\"><LuaScript>"+SecurityElement.Escape(lua)+"</LuaScript></CheatTable>");
-        Heartbeat();Guard();var info=new ProcessStartInfo(executable,"NOAUTORUN \""+trainer+"\""){UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden,WorkingDirectory=Path.GetDirectoryName(executable)};
-        launchUnconfirmed=true;try{ce=Process.Start(info);}catch(System.ComponentModel.Win32Exception){launchUnconfirmed=false;throw;}
-        if(ce==null)throw new InvalidOperationException("CE创建结果未确认");launchUnconfirmed=false;RestoreCeScheduling(ce);ceIdentity=Obj("pid",ce.Id,"path",executable,"processCreated",ce.StartTime.ToUniversalTime().ToFileTimeUtc().ToString(Inv));
+        int cePid=StartBackgroundCe(executable,trainer);
+        long birth,exit,kernel,user;
+        if(!GetProcessTimes(ceHandle,out birth,out exit,out kernel,out user))throw new Win32Exception(Marshal.GetLastWin32Error(),"无法核验后台CE启动身份");
+        ceIdentity=Obj("pid",cePid,"path",executable,"processCreated",birth.ToString(Inv));
         var receipt=new Dictionary<string,object>(ceIdentity);receipt["token"]=token;Save(Path.Combine(root,"ce-process.json"),receipt);SaveCeRecord("active");
         state["startupPhase"]="ce-handshake";
-        while(startup.ElapsedMilliseconds<20000){Guard();Heartbeat();if(File.Exists(Path.Combine(root,"ce-state.json"))){try{state=Read(Path.Combine(root,"ce-state.json"),131072);ValidateCeState(state);lastCeSeen=DateTime.UtcNow;if(Text(state,"token")==token){if(Text(state,"stage")=="closed")throw new InvalidOperationException(Text(state,"message"));return;}}catch(FileNotFoundException){}}if(ce.HasExited)throw new InvalidOperationException("已找到CE，但程序启动后退出（退出码："+ce.ExitCode.ToString(Inv)+"），请检查CE能否单独打开");Thread.Sleep(100);}throw new InvalidOperationException("已找到CE，但后台连接未就绪，已取消操作");
+        while(startup.ElapsedMilliseconds<20000){Guard();Heartbeat();if(File.Exists(Path.Combine(root,"ce-state.json"))){try{state=Read(Path.Combine(root,"ce-state.json"),131072);ValidateCeState(state);lastCeSeen=DateTime.UtcNow;if(Text(state,"token")==token){if(Text(state,"stage")=="closed")throw new InvalidOperationException(Text(state,"message"));return;}}catch(FileNotFoundException){}}if(CeHasExited()){uint code;string detail=GetExitCodeProcess(ceHandle,out code)?"（退出码："+unchecked((int)code).ToString(Inv)+"）":"";throw new InvalidOperationException("已找到CE，但程序启动后退出"+detail+"，请检查CE能否单独打开");}Thread.Sleep(100);}throw new InvalidOperationException("已找到CE，但后台连接未就绪，已取消操作");
+    }
+    int StartBackgroundCe(string executable,string trainer){
+        const uint DesktopCreateWindow=0x0002,StartupUseShowWindow=0x0001,CreateNoWindow=0x08000000;
+        // SW_HIDE alone cannot prevent CE startup windows from activating.
+        // Give this child its own desktop from creation, and never switch to it.
+        string desktop="YMCC-CE-"+Guid.NewGuid().ToString("N");
+        ceDesktop=CreateDesktopW(desktop,IntPtr.Zero,IntPtr.Zero,0,DesktopCreateWindow,IntPtr.Zero);
+        if(ceDesktop==IntPtr.Zero)throw new Win32Exception(Marshal.GetLastWin32Error(),"无法创建CE后台桌面，未启动CE");
+        var info=new CeStartupInfo{size=Marshal.SizeOf(typeof(CeStartupInfo)),desktop=desktop,flags=StartupUseShowWindow,showWindow=0};
+        var commandLine=new StringBuilder("\""+executable+"\" NOAUTORUN \""+trainer+"\"");
+        CeProcessInfo child;
+        Heartbeat();Guard();
+        launchUnconfirmed=true;
+        if(!CreateProcessW(executable,commandLine,IntPtr.Zero,IntPtr.Zero,false,CreateNoWindow,IntPtr.Zero,Path.GetDirectoryName(executable),ref info,out child)){
+            int error=Marshal.GetLastWin32Error();launchUnconfirmed=false;
+            throw new Win32Exception(error,"无法在后台桌面启动CE，请检查CE能否单独打开");
+        }
+        // Retain the actual child handle, not a later lookup by name or PID.
+        ceHandle=child.process;launchUnconfirmed=false;CloseHandle(child.thread);RestoreCeScheduling(ceHandle);
+        return child.pid;
+    }
+    bool CeHasExited(){
+        uint wait=WaitForSingleObject(ceHandle,0);
+        if(wait==0)return true;if(wait==258)return false;
+        throw new Win32Exception(Marshal.GetLastWin32Error(),"无法核验后台CE进程状态");
     }
     static string Lua(string value){return "\""+value.Replace("\\","\\\\").Replace("\"","\\\"").Replace("\r","\\r").Replace("\n","\\n")+"\"";}
 
@@ -614,11 +671,11 @@ internal sealed class MemoryScanHost {
         Guard();if(File.Exists(Path.Combine(root,"responses",id+".json")))throw new InvalidDataException("CE请求已存在回执，拒绝重放");claim=ClaimRequest(requestFile);var request=Read(claim,16384);ValidateRequest(request,id);if(Text(request,"id")!=id||Text(request,"token")!=token)throw new InvalidOperationException("CE请求身份无效");string action=Text(request,"action"),value=Text(request,"value");if(action!="first"&&Num(request,"revision")!=revision)throw new InvalidOperationException("搜索结果已更新，请重试");if(action!="first"&&action!="next"&&action!="writeAll")throw new InvalidOperationException("该功能只接受CE搜索和确认修改");int number;if(value.Length>12||!Int32.TryParse(value,NumberStyles.Integer,Inv,out number))throw new InvalidOperationException("请输入4字节整数范围内的数字");
         if(!Refresh())throw new InvalidDataException("CE状态未确认，未派发操作");
         Handoff(Path.Combine(root,"ce-command.txt"),id+"\n"+token+"\n"+action+"\n"+value+"\n");var wait=Stopwatch.StartNew();
-        while(wait.ElapsedMilliseconds<600000){Guard();Heartbeat();if(ce.HasExited)throw new InvalidOperationException("后台CE已退出");Refresh();Publish(false);string stage=Text(state,"stage");if(Text(state,"commandId")==id&&stage!="scanning"&&stage!="writing"){revision++;if(stage=="failed"||stage=="closed")throw new InvalidOperationException(Text(state,"message"));ok=true;break;}Thread.Sleep(100);}
+        while(wait.ElapsedMilliseconds<600000){Guard();Heartbeat();if(CeHasExited())throw new InvalidOperationException("后台CE已退出");Refresh();Publish(false);string stage=Text(state,"stage");if(Text(state,"commandId")==id&&stage!="scanning"&&stage!="writing"){revision++;if(stage=="failed"||stage=="closed")throw new InvalidOperationException(Text(state,"message"));ok=true;break;}Thread.Sleep(100);}
         if(!ok)throw new InvalidOperationException("后台CE长时间未返回，请取消搜索");
     }catch(Exception ex){error=ex.Message;if(claim==null||ex is IOException||ex is FormatException||Text(state,"stage")=="scanning"||ex is OperationCanceledException){Atomic(Path.Combine(root,"ce-stop"),"stop");closing=true;}if(closing)CloseState(error);else{state["message"]=error;state["stage"]="failed";}}
     finally{try{FinishClaim(claim,ok);}catch{}Publish(true);if(!File.Exists(Path.Combine(root,"responses",id+".json")))SaveHandoff(Path.Combine(root,"responses",id+".json"),Obj("id",id,"token",token,"ok",ok,"error",error,"state",Read(Path.Combine(root,"status.json"),131072)));}}
-    void Run(string session){Open(session);state["startupPhase"]="ce-discovery";string executable=ResolveCE(GcmSettings());if(executable=="")throw new InvalidOperationException("未安装CE，简单改数值功能不可用");state["startupPhase"]="ce-ownership";AcquireCeOwnership();LaunchCE(executable);Publish(true);while(!closing){Guard();Heartbeat();if(ce.HasExited)throw new InvalidOperationException("后台CE已退出");Refresh();string[] requests=Directory.GetFiles(Path.Combine(root,"requests"),"*.json");Array.Sort(requests,StringComparer.Ordinal);if(requests.Length>0)Command(requests[0]);Publish(false);Thread.Sleep(100);}}
+    void Run(string session){Open(session);state["startupPhase"]="ce-discovery";string executable=ResolveCE(GcmSettings());if(executable=="")throw new InvalidOperationException("未安装CE，简单改数值功能不可用");state["startupPhase"]="ce-ownership";AcquireCeOwnership();LaunchCE(executable);Publish(true);while(!closing){Guard();Heartbeat();if(CeHasExited())throw new InvalidOperationException("后台CE已退出");Refresh();string[] requests=Directory.GetFiles(Path.Combine(root,"requests"),"*.json");Array.Sort(requests,StringComparer.Ordinal);if(requests.Length>0)Command(requests[0]);Publish(false);Thread.Sleep(100);}}
     bool ExactReleasedReceipt(string path,Dictionary<string,object> owner){
         try{var closed=Read(path,4096);object exited;return Text(closed,"engine")=="cheat-engine"&&Text(closed,"stage")=="closed"&&SameSessionOwner(closed,owner)&&closed.TryGetValue("ceExited",out exited)&&exited is bool&&(bool)exited;}
         catch{return false;}
@@ -656,8 +713,9 @@ internal sealed class MemoryScanHost {
     }
     void Shutdown(){
         if(ownsSessionOutputs){try{Atomic(Path.Combine(root,"ce-stop"),"stop");}catch{}}
-        bool exited=ce==null&&!launchUnconfirmed;
-        if(ce!=null){try{exited=ce.WaitForExit(10000);}catch{}ce.Dispose();}
+        bool exited=ceHandle==IntPtr.Zero&&!launchUnconfirmed;
+        if(ceHandle!=IntPtr.Zero){exited=WaitForSingleObject(ceHandle,10000)==0;CloseHandle(ceHandle);ceHandle=IntPtr.Zero;}
+        if(ceDesktop!=IntPtr.Zero){CloseDesktop(ceDesktop);ceDesktop=IntPtr.Zero;}
         if(gameHandle!=IntPtr.Zero){CloseHandle(gameHandle);gameHandle=IntPtr.Zero;}
         if(ownerHandle!=IntPtr.Zero){CloseHandle(ownerHandle);ownerHandle=IntPtr.Zero;}
         // A closed UI/status is not process release. Publish only after waiting

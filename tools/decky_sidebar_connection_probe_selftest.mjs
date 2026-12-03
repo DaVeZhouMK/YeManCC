@@ -10,6 +10,34 @@ const runId='a'.repeat(32),replies=[],tests=[];let reads=0,writes=0;
 const relay=new ReadOnlyMirrorRelay({read:async()=>({generation:1,ready:true,game:null,provenance:{kind:'ymcc-native',pid:123},fan:{supported:false,enabled:false,preset:'balanced',choices:[]}}),observe:()=>()=>{},reply:async(connection,message)=>{replies.push(message);return true;},execute:async()=>{writes++;throw Error('No writes in connection test');}});
 const read=relay.deps.read;relay.deps.read=()=>{reads++;return read();};
 async function check(name,fn){await fn();tests.push(name);}
+function checkRecoveryExhaustion(){
+ return check('global recovery exhaustion uses the existing manual status without granting repair',()=>{
+  const ui=load(fs.readFileSync(path.join(root,'src/bridge/deckySidebar.ts'),'utf8'),{'./ipc':{invoke:async()=>{},on:()=>()=>{}}});
+  const state={enabled:true,steamKnown:true,steamRunning:true,pid:0,revision:1,phase:'frontend-attached',reason:'retained-frontend-connected'};
+  assert.equal(ui.deckyConnectionSummary(state).label,'正在接续服务');
+  const terminal={...state,recovery:{phase:'manual-required',attempted:true,reason:'global-recovery-exhausted'}};
+  assert.equal(ui.deckyConnectionSummary(terminal).label,'需要手动修复');
+  assert.equal(ui.deckySidebarCanRepair(terminal),ui.deckySidebarCanRepair(state));
+  assert.equal(ui.deckySidebarCanRepair({...terminal,phase:'starting'}),false);
+  assert.equal(ui.deckyConnectionSummary({...terminal,enabled:false}).label,'已关闭');
+  const backend={...terminal,recovery:{...terminal.recovery,reason:'official-backend-unavailable'}};
+  assert.equal(ui.deckyConnectionSummary(backend).detail,'Decky 后台未能恢复');
+  assert.equal(ui.deckyConnectionSummary(backend).tone,'warning');
+  assert.equal(ui.deckySidebarCanRepair(backend),ui.deckySidebarCanRepair(state));
+  assert.equal(ui.deckyConnectionSummary({...backend,enabled:false}).label,'已关闭');
+ });
+}
+if(process.argv.includes('--host-peer-rejection-only')){
+ relay.dispose();
+ await checkHostPeerRejection();
+ fs.writeFileSync(path.join(validation,'CONNECTION-HOST-PEER-REJECTION-SELFTEST.json'),JSON.stringify({passed:tests.length,tests,scope:'Selected actual host request admission and diagnostic only',realHardware:false},null,2),{flag:'wx'});
+ console.log('Connection host peer rejection PASS '+tests.length);
+}else if(process.argv.includes('--exhaustion-only')){
+ relay.dispose();
+ await checkRecoveryExhaustion();
+ fs.writeFileSync(path.join(validation,'CONNECTION-EXHAUSTION-SELFTEST.json'),JSON.stringify({passed:tests.length,tests,scope:'Selected UI projection only; not the full connection probe',realHardware:false},null,2));
+ console.log('Connection exhaustion projection PASS '+tests.length);
+}else{
 const request=extra=>relay.request({connection:'1',runId,request:{command:'snapshot',runId,clientId:'probe-client',...extra}});
 await check('ordinary snapshot may reuse a cache, fresh probe forces a native read and correlated reply',async()=>{await request({});const first=replies.at(-1).snapshot.revision;assert.equal(reads,1);await request({});assert.equal(reads,1);await request({probeId:'probe:probe-client:1'});assert.equal(reads,2);assert.equal(replies.at(-1).probeId,'probe:probe-client:1');assert.ok(replies.at(-1).snapshot.revision>first);assert.equal(replies.at(-1).snapshot.provenance.pid,123);assert.equal(writes,0);});
 await check('a second test has a distinct correlation and does not acknowledge an older request',async()=>{await request({probeId:'probe:probe-client:2'});assert.equal(reads,3);assert.equal(replies.at(-1).probeId,'probe:probe-client:2');assert.equal(writes,0);});
@@ -37,8 +65,51 @@ function runtimeMember(source,signature){
  assert.fail('Native member body incomplete');
 }
 
-const start=main.indexOf('static void deckySidebarInitialize()'),block=main.slice(start,main.indexOf('static bool sofApply',start));
-await check('existing Steam restoration is confined to enabled Decky and validates identity/mode',()=>{assert.match(block,/current.pid!=session.pid\|\|current.created!=session.created\|\|current.root!=session.root/);assert.match(block,/if \(state\.value\("known", false\) && state\.value\("running", false\)\) \{/);assert.match(block,/if \(mode == "bigpicture"\) \{[\s\S]*?if \(!state\.contains\("deckyFrontendLoaded"\) \|\| !state\["deckyFrontendLoaded"\]\.is_boolean\(\)\)\s*return \{false, "decky-context-state-pending", true\};[\s\S]*?if \(state\["deckyFrontendLoaded"\]\.get<bool>\(\)\)\s*return \{false, "decky-context-already-loaded", false\};\s*return \{true\};/);assert.match(block,/if \(mode == "desktop"\) return \{false/);assert.match(runtime,/!state_.enabled/);assert.ok(!block.includes('steam-restart-observation-only'));});
+function assertLaunchAdmissionWiring(source){
+ const code=nativeCodeTokens(source);
+ const has=text=>assert.ok(code.includes(nativeCodeTokens(text)),text);
+ has(`if(current.pid!=session.pid||current.created!=session.created||current.root!=session.root)
+   return {false,"steam-session-changed",true};`);
+ has(`if(state.value("known",false)&&state.value("running",false)&&mode=="desktop"){
+   ymcc::deckysidebar::LaunchAdmission refusal{false,"steam-bigpicture-required",false,"desktop"};
+   refusal.modeSteamPid=session.pid;refusal.modeSteamBirth=session.created;refusal.modePowerGeneration=power;
+   return refusal;
+ }`);
+ // Keep the loaded decision contiguous: neither authorized retention bypasses
+ // the residue check, and neither grants a second Loader on this document.
+ has(`if(state.value("known", false)&&state.value("running", false)){
+   if(mode=="bigpicture"){
+     if(!ymcc::deckysession::bigPicture(session,state))return {false,"steam-ui-state-pending",true};
+     const auto loaded=state.find("deckyFrontendLoaded");
+     if(loaded==state.end()||!loaded->is_boolean())return {false,"decky-context-state-pending",true};
+     if(loaded->get<bool>()){
+       if(!ymcc::deckyupdate::retainedResidueMatchesLoader(state,ymcc::deckyidentity::version))return {false,"decky-context-already-loaded",false};
+       const auto frontend=ymcc::deckymirror::frontendBuildId(POWER_CONTROL_DIR+L"\\\\decky\\\\plugins\\\\ymcc-sidebar\\\\dist\\\\index.js");
+       if(g_deckyUpdateRecovery.allowsRetainedFrontend(session,state,frontend,ymcc::deckyidentity::version))return {true,"retained-frontend-rebind",false,{},true};
+       if(!g_deckyUpdateRecovery.frontendUpdateSource(session,state,frontend,ymcc::deckyidentity::version).empty())return {true,"retained-frontend-update",false,{},true};
+       if(g_deckyUpdateRecovery.waitsForFrontendUpdateBackend(session,state,frontend,ymcc::deckyidentity::version))return {false,"decky-frontend-update-backend-pending",true};
+       return {false,"decky-context-already-loaded",false};
+     }
+     ymcc::deckysidebar::LaunchAdmission ready{true};
+     if(current==session&&power==currentPowerGeneration())ready.bindingScope={session,account.value,power,state.value("modeEpoch",std::string{})};
+     return ready;
+   }
+ }
+ return {false,"steam-ui-state-pending",true,state.value("reason",std::string{})};`);
+ assert.ok(!code.includes('steam-restart-observation-only'));
+}
+await check('existing Steam restoration is confined to enabled Decky and validates identity/mode',()=>{
+ const init=runtimeMember(main,'static void deckySidebarInitialize()');
+ const admission=runtimeMember(init,'[]() -> ymcc::deckysidebar::LaunchAdmission');
+ assertLaunchAdmissionWiring(admission);assert.match(runtime,/!state_.enabled/);
+ for(const [valid,broken] of [['false, "decky-context-state-pending"','true, "decky-context-state-pending"'],
+   ['false,"steam-bigpicture-required"','true,"steam-bigpicture-required"'],
+   ['false, "decky-context-already-loaded"','true, "decky-context-already-loaded"'],
+   ['if(g_deckyUpdateRecovery.allowsRetainedFrontend','if(true || g_deckyUpdateRecovery.allowsRetainedFrontend']]){
+   const edited=admission.replace(valid,broken);assert.notEqual(edited,admission);
+   assert.throws(()=>assertLaunchAdmissionWiring(edited),{name:'AssertionError'});
+ }
+});
 // Strip comments and only outside-string whitespace when checking the exact
 // diagnostic closure. A commented-out repair or a wrong stage must not pass.
 function nativeCodeTokens(source){
@@ -59,7 +130,11 @@ function assertWatchDiagnosticWiring(source){
  const expected='if(detail.value("bootstrapStage",std::string{})=="failed"&&(ymcc::deckysidebar::recoverableWatchFailure(detail.value("reason",std::string{}))||detail.value("reason",std::string{})=="mirror-retained-frontend-changed"))g_deckySidebarRuntime.requestTransportRecovery();';
  assert.ok(nativeCodeTokens(source).includes(expected),'The actual diagnostic closure must gate transport recovery by failed stage and its original nonfatal whitelist');
 }
-await check('watch recovery wakes the owning worker without joining itself or granting Steam startup',()=>{const signature='bool requestTransportRecovery()',safe=method=>{assert.ok(!method.includes('lock(lifecycleMutex_)'));assert.ok(method.includes('transportRecoveryRequested_=true'));assert.ok(!method.includes('startOwned('));};const method=runtimeMember(runtime,signature);safe(method);const diagnostic=runtimeMember(main,'static void deckySidebarOwnedBindingDiagnostic(const json& detail)');assertWatchDiagnosticWiring(diagnostic);for(const broken of [diagnostic.replace('g_deckySidebarRuntime.requestTransportRecovery();','/* g_deckySidebarRuntime.requestTransportRecovery(); */'),diagnostic.replaceAll('=="failed"','=="terminal"')]){assert.notEqual(broken,diagnostic);assert.throws(()=>assertWatchDiagnosticWiring(broken),error=>error instanceof assert.AssertionError);}for(const injected of ['std::lock_guard lock(lifecycleMutex_);','startOwned(0);']){const broken=runtime.replace(signature+' {',signature+' { '+injected);assert.notEqual(broken,runtime);assert.throws(()=>safe(runtimeMember(broken,signature)),error=>error instanceof assert.AssertionError);}assert.throws(()=>runtimeMember(runtime+signature+' {}',signature),/ambiguous/);});
+await check('watch recovery wakes the owning worker without joining itself or granting Steam startup',()=>{const signature='bool requestTransportRecovery()',safe=method=>{assert.ok(!method.includes('lock(lifecycleMutex_)'));assert.ok(method.includes('transportRecoveryRequested_=true'));assert.ok(!method.includes('startOwned('));};const method=runtimeMember(runtime,signature);safe(method);
+ const diagnostic=runtimeMember(main,'static void deckySidebarOwnedBindingDiagnostic(const json& detail,const char* packetKind=nullptr)');
+ const init=runtimeMember(main,'static void deckySidebarInitialize()');
+ assert.ok(nativeCodeTokens(init).includes('config.bindingDiagnosticBorrowed=deckySidebarOwnedBindingDiagnostic;'));
+ assertWatchDiagnosticWiring(diagnostic);for(const broken of [diagnostic.replace('g_deckySidebarRuntime.requestTransportRecovery();','/* g_deckySidebarRuntime.requestTransportRecovery(); */'),diagnostic.replaceAll('=="failed"','=="terminal"')]){assert.notEqual(broken,diagnostic);assert.throws(()=>assertWatchDiagnosticWiring(broken),error=>error instanceof assert.AssertionError);}for(const injected of ['std::lock_guard lock(lifecycleMutex_);','startOwned(0);']){const broken=runtime.replace(signature+' {',signature+' { '+injected);assert.notEqual(broken,runtime);assert.throws(()=>safe(runtimeMember(broken,signature)),error=>error instanceof assert.AssertionError);}assert.throws(()=>runtimeMember(runtime+signature+' {}',signature),/ambiguous/);});
 await check('startup attachment returns initialization without opening business writes and ready reattaches the same peer',async()=>{
  const host=await createMirrorHostFixture({invoke:async(command)=>command==='deckySidebar.mirrorAttach'?{connected:true,connection:'1',runId,owner:'YMCC-native',pid:123}:true});
  try {const flush=async()=>{for(let i=0;i<200;i++)await Promise.resolve();await new Promise(resolve=>setImmediate(resolve));await new Promise(resolve=>setImmediate(resolve));};await flush();assert.equal(host.counts.attaches,1);assert.equal(host.replies.at(-1).message.snapshot.ready,false);assert.match(host.replies.at(-1).message.snapshot.notice,/正在初始化/);assert.deepEqual(host.replies.at(-1).message.snapshot.provenance,{kind:'ymcc-native',pid:123},'initialization preserves the native connection proof while controls stay unready');
@@ -67,9 +142,44 @@ await check('startup attachment returns initialization without opening business 
   host.ready();await flush();assert.equal(host.counts.attaches,2);assert.equal(host.replies.at(-1).message.snapshot.ready,true);assert.deepEqual(host.replies.at(-1).message.snapshot.provenance,{kind:'ymcc-native',pid:123});
  }finally{host.stop();}
 });
+await checkHostPeerRejection();
 await check('proven elevated desktop refusal keeps its specific UI reason ahead of stale recovery status',()=>{
  const ui=load(fs.readFileSync(path.join(root,'src/bridge/deckySidebar.ts'),'utf8'),{'./ipc':{invoke:async()=>{},on:()=>()=>{}}});
  for(const phase of ['recovering','manual-required']){const state={enabled:true,steamKnown:true,steamRunning:true,pid:0,revision:1,phase:'failed',reason:'launch-failed',launchStage:'shell-token-elevated',error:5,recovery:{phase,attempted:true}};
   const summary=ui.deckyConnectionSummary(state);assert.equal(summary.label,'启动权限不满足');assert.match(summary.detail,/Windows 桌面也在以管理员权限运行/);assert.equal(summary.tone,'warning');assert.equal(ui.deckySidebarCanRepair(state),false);}
 });
+await checkRecoveryExhaustion();
 fs.writeFileSync(path.join(validation,'CONNECTION-PROBE-SELFTEST.json'),JSON.stringify({passed:tests.length,tests,realHardware:false,productionRelay:true},null,2));console.log('Connection probe PASS '+tests.length);
+}
+
+function checkHostPeerRejection(){return check('host rejection reports bounded scalar evidence without accepting stale snapshot or write',async()=>{
+ const host=await createMirrorHostFixture({readHooks:{diagnostic:async args=>{if(args.event.endsWith('-host-peer-rejected'))throw Error('Inert IPC failure');}}});
+ const flush=()=>new Promise(resolve=>setImmediate(resolve));
+ const current={connection:'22',runId,connected:true,revision:31,connectionRevision:22};
+ const retired={...current,connection:'21',revision:30,connectionRevision:21};
+ const request=(peer,command='snapshot',extra={})=>host.emit('deckySidebar.mirrorRequest',{...peer,request:{command,runId,probeId:'probe:private:1',secret:'not-for-logs',...extra}});
+ const receipts=()=>host.diagnostics.filter(row=>row.event==='mirror-snapshot-host-peer-rejected');
+ const wallpaper=()=>host.diagnostics.filter(row=>row.event==='mirror-wallpaper-host-peer-rejected');
+ try{
+  host.ready();await flush();host.emit('deckySidebar.mirrorPeer',current);await flush();
+  const before={counts:{...host.counts},replies:host.replies.length,timers:host.controllerTimerCount()};
+  for(let i=0;i<64;i++)request(retired,'fan.setEnabled');
+  request(retired,'wallpaper.context',{visible:false,contextSeq:19});
+  for(const contextSeq of [-1,1.5,'19',undefined,Number.MAX_SAFE_INTEGER+1])request(retired,'wallpaper.context',{visible:true,contextSeq});
+  assert.equal(wallpaper().length,0);
+  for(let i=0;i<64;i++)request(retired,'wallpaper.context',{visible:true,contextSeq:19,appId:'570'});
+  for(const revision of [-1,1.5,NaN,undefined])request({...retired,revision});
+  assert.equal(receipts().length,0);
+  for(let i=0;i<64;i++)request(retired);
+  await flush();
+  assert.deepEqual(receipts(),Array(8).fill({event:'mirror-snapshot-host-peer-rejected',revision:30,connectionRevision:21}));
+  assert.deepEqual(wallpaper(),Array(8).fill({event:'mirror-wallpaper-host-peer-rejected',revision:30,connectionRevision:21,contextSeq:19}));
+  assert.deepEqual({counts:{...host.counts},replies:host.replies.length,timers:host.controllerTimerCount()},before);
+  host.advanceController(299999);request(retired);request(retired,'wallpaper.context',{visible:true,contextSeq:20});assert.equal(receipts().length,8);assert.equal(wallpaper().length,8);
+  host.advanceController(1);request(retired);request(retired,'wallpaper.context',{visible:true,contextSeq:20});assert.equal(receipts().length,9);assert.equal(wallpaper().at(-1)?.contextSeq,20);
+  request(current,'wallpaper.context',{visible:true,contextSeq:1});assert.equal(wallpaper().length,9);
+  request(current);await flush();
+  assert.equal(receipts().length,9);assert.equal(host.replies.at(-1)?.connection,current.connection);
+  assert.equal(host.replies.at(-1)?.message.snapshot.ready,true);
+ }finally{host.stop();}
+});}

@@ -19,7 +19,9 @@ export function getCssAppearanceInputs(repo){
  repo=path.resolve(repo);const manifest=read(path.join(repo,'PowerControl/steam-appearance/manifest.json'));need(Array.isArray(manifest.files)&&manifest.files.length<=512,'APPEARANCE_MANIFEST');
  const pack=manifest.files.map(row=>{need(typeof row.path==='string'&&!row.path.includes('\\')&&!row.path.includes(':')&&!row.path.startsWith('/')&&row.path.split('/').every(p=>p&&p!=='.'&&p!=='..'),'MANIFEST_PATH');return 'PowerControl/steam-appearance/themes/'+row.path;});
  const rows=[...new Set([...seed,...pack,...PACKAGE_FIXTURE_AUTHORITY_SOURCES,...RESOURCE_FIXTURE_AUTHORITY_SOURCES,...BUNDLED_AUTHORITY_SOURCES])],seen=new Set();
- const add=file=>{if(fs.existsSync(file)&&fs.statSync(file).isFile()){need(inRoot(repo,file),'SOURCE_ESCAPE:'+file);const relative=path.relative(repo,file).replaceAll('\\','/');if(!rows.includes(relative))rows.push(relative);}};
+ // The appearance script names a live link, but the fixture supplies its own.
+ const incidental=new Set(['PowerControl/steam-appearance/backend.path','.ymcc-source-snapshot/manifest.json'].map(relative=>key(path.join(repo,relative))));
+ const add=file=>{if(!incidental.has(key(file))&&fs.existsSync(file)&&fs.statSync(file).isFile()){need(inRoot(repo,file),'SOURCE_ESCAPE:'+file);const relative=path.relative(repo,file).replaceAll('\\','/');if(!rows.includes(relative))rows.push(relative);}};
  for(let i=0;i<rows.length;i++){
   const file=path.join(repo,rows[i]);need(fs.existsSync(file)&&key(fs.realpathSync(file))===key(file)&&!fs.lstatSync(file).isSymbolicLink(),'SOURCE_IDENTITY:'+rows[i]);if(seen.has(key(file)))continue;seen.add(key(file));
   if(rows[i]==='tools/ymcc_sim/global/decky-update-recovery/run.mjs'||!/\.(?:mjs|js|ts|tsx|vue|h|hpp|cpp|ps1|psm1)$/.test(file))continue;const text=fs.readFileSync(file,'utf8');
@@ -39,6 +41,18 @@ export function collectCssAppearanceArtifactInputs(paths){
 export function getCssAppearanceTools(repo){
  const owned=ownedToolDeclaration(repo);need(!owned.blockedReason,'OWNED_TOOL_AUTHORITY:'+owned.blockedReason);
  return {artifactInputs:collectCssAppearanceArtifactInputs([...owned.artifactInputs,...verifyPackageFixtureTools().files.map(r=>r.path),...verifyResourceFixtureTools().files.map(r=>r.path)])};
+}
+function readCssLifecyclePositive(dir,stage){
+ const result=read(path.join(dir,'result.json'));
+ need(result?.ok===true&&Number.isSafeInteger(result.checks)&&result.checks>0&&
+  result.physicalSleep===false&&result.realSteamOperations===0&&result.realCssOperations===0,stage+'_POSITIVE');
+ return result;
+}
+function readCssLifecycleNegative(dir,file,expectedAssertion,stage){
+ const result=read(path.join(dir,file));
+ need(result?.detected===true&&result.compiled===true&&result.exitCode===1&&
+  result.expectedAssertion===expectedAssertion&&result.realSteamOperations===0&&result.realCssOperations===0,stage+'_NEGATIVE');
+ return result;
 }
 export function runCssAppearanceSequence({repo,work,powershell,deadlineMs}){
  const root=repo,out=work,report={realSteamActions:0,userSettingsWrites:0,hardwareWrites:0},appearancePack=read(path.join(root,'PowerControl/steam-appearance/manifest.json')),stages=[];
@@ -63,8 +77,17 @@ export function runCssAppearanceSequence({repo,work,powershell,deadlineMs}){
   const negativeReceiptFile=path.join(negativeOut,'observe-only-business-failure.json');if(!fs.existsSync(negativeReceiptFile))throw Error('Observe-only negative missing actual production guard receipt');const negativeReceipt=JSON.parse(fs.readFileSync(negativeReceiptFile,'utf8').replace(/^\uFEFF/,'')),observeProof=validateObserveOnlyFailure(negative,negativeReceipt);
   const observeValidation={schemaVersion:1,status:'PASS',expectedRawStatus:'FAIL',proof:observeProof,sourceHashes:{[negativeReceiptFile]:hash(negativeReceiptFile),[negativeHarness]:hash(negativeHarness),[path.join(mutatedRoot,'steam-appearance.ps1')]:hash(path.join(mutatedRoot,'steam-appearance.ps1'))}};fs.writeFileSync(path.join(out,'appearance-observe-only-validation.json'),JSON.stringify(observeValidation,null,2)+'\n');report.automaticObserveOnlyRegressionDetected=true;report.automaticObserveOnlyRegression={...observeProof,raw:{path:negativeReceiptFile,sha256:hash(negativeReceiptFile)},originalSelftestAssertionsUnchanged:true};
  const nativeOut=path.join(out,'appearance-native'),native=spawnSync(powershell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(root,'tools/steam_startup_observation_selftest.ps1'),'-Out',nativeOut],{encoding:'utf8',windowsHide:true,timeout:45000});fs.writeFileSync(path.join(out,'appearance-native.log'),(native.stdout||'')+(native.stderr||''));if(native.status!==0)throw Error('Production CSS/native callbacks failed');report.nativeAppearanceCases=JSON.parse(fs.readFileSync(path.join(nativeOut,'result.json'),'utf8')).checks;
- const resumeOut=path.join(out,'appearance-resume'),resume=spawnSync(powershell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(root,'tools/steam_cssloader_resume_selftest.ps1'),'-Out',resumeOut],{encoding:'utf8',windowsHide:true,timeout:45000});fs.writeFileSync(path.join(out,'appearance-resume.log'),(resume.stdout||'')+(resume.stderr||''));if(resume.status!==0)throw Error('Production committed CSS resume failed');report.cssResumeCases=JSON.parse(fs.readFileSync(path.join(resumeOut,'result.json'),'utf8').replace(/^\uFEFF/,'')).checks;
- const exitOut=path.join(out,'appearance-exit-recovery'),exitRun=spawnSync(powershell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(root,'tools/steam_cssloader_exit_selftest.ps1'),'-Out',exitOut],{encoding:'utf8',windowsHide:true,timeout:45000});fs.writeFileSync(path.join(out,'appearance-exit-recovery.log'),exitRun.stdout||'');if(exitRun.status!==0)throw Error('CSS abnormal exit recovery failed: '+exitRun.stderr);const exitReport=JSON.parse(fs.readFileSync(path.join(exitOut,'result.json'),'utf8').replace(/^\uFEFF/,'')),exitNegative=JSON.parse(fs.readFileSync(path.join(exitOut,'negative-result.json'),'utf8').replace(/^\uFEFF/,''));if(!exitReport.ok||!exitNegative.detected||exitNegative.exitCode!==1)throw Error('CSS exit recovery semantic gate incomplete');report.nativeAppearanceExit=exitReport;report.nativeAppearanceExitNegative=exitNegative;
+ const resumeOut=path.join(out,'appearance-resume'),resume=spawnSync(powershell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(root,'tools/steam_cssloader_resume_selftest.ps1'),'-Out',resumeOut],{encoding:'utf8',windowsHide:true,timeout:45000});fs.writeFileSync(path.join(out,'appearance-resume.log'),(resume.stdout||'')+(resume.stderr||''));if(resume.status!==0)throw Error('Production committed CSS resume failed');
+ const readyReport=readCssLifecyclePositive(resumeOut,'READY');
+ readCssLifecycleNegative(resumeOut,'negative-result.json','actual committed Ready admits one CSS-only event','READY_DISPATCH');
+ readCssLifecycleNegative(resumeOut,'account-stale-result.json','resume invalidates old shared mode before any CSS ensure can apply','READY_ACCOUNT_STALE');
+ report.cssResumeCases=readyReport.checks;
+ const exitOut=path.join(out,'appearance-exit-recovery'),exitRun=spawnSync(powershell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(root,'tools/steam_cssloader_exit_selftest.ps1'),'-Out',exitOut],{encoding:'utf8',windowsHide:true,timeout:45000});fs.writeFileSync(path.join(out,'appearance-exit-recovery.log'),exitRun.stdout||'');if(exitRun.status!==0)throw Error('CSS abnormal exit recovery failed: '+exitRun.stderr);
+ const exitReport=readCssLifecyclePositive(exitOut,'EXIT');
+ need(exitReport.ownedInertProcesses===true&&Number.isSafeInteger(exitReport.ownedCreated)&&exitReport.ownedCreated>0&&
+  exitReport.ownedClosed===exitReport.ownedCreated&&exitReport.ownedRemaining===0,'EXIT_OWNERSHIP');
+ const exitNegative=readCssLifecycleNegative(exitOut,'negative-result.json','abnormal process HANDLE exit schedules bounded recovery','EXIT_DISPATCH');
+ report.nativeAppearanceExit=exitReport;report.nativeAppearanceExitNegative=exitNegative;
  for(const [label,script] of [['manual-native','steam_cssloader_manual_observation_selftest.ps1'],['manual-read-only','steam_appearance_manual_observation_selftest.ps1']]){
   const destination=path.join(out,'appearance-'+label),execution=spawnSync(powershell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(root,'tools',script),'-Out',destination],{encoding:'utf8',windowsHide:true,timeout:90000});fs.writeFileSync(path.join(out,'appearance-'+label+'.log'),(execution.stdout||'')+(execution.stderr||''));if(execution.status!==0)throw Error('CSS '+label+' regression failed');report['css-'+label]=JSON.parse(fs.readFileSync(path.join(destination,'result.json'),'utf8').replace(/^\uFEFF/,'')).passed;
  }

@@ -60,6 +60,9 @@ static constexpr UINT WM_SG_STATIC_SCAN=WM_APP+826;
 static constexpr UINT_PTR SG_STATIC_SCAN_TIMER_ID=0xA213;
 static ULONGLONG tick=1000,testScheduleGeneration=1,timerDue=0;
 static bool gate=true,queueAvailable=true;
+static bool refuseArmPost=false;
+static bool refuseArmNotify=false,inlineArmNotify=false;
+static unsigned armNotifyCalls=0;
 static unsigned scans=0,scanWrites=0,restores=0,restoreWrites=0;
 static std::deque<std::function<void()>> jobs;
 struct Message{WPARAM cause;LPARAM revision;};
@@ -67,7 +70,7 @@ static std::deque<Message> messages;
 static std::function<void()> duringScan,duringRestore,duringPost,duringGenerationRead,duringClockRead;
 static std::vector<json> receipts;
 using ymcc::sleeppower::SharedPowerV1;
-static std::uint64_t notificationSequence=0,publicationRevision=1;
+static std::uint64_t notificationSequence=0,publicationRevision=1,suspendSerial=0;
 static bool pendingNotification=false,powerKnown=true;
 static ymcc::sleeppower::RevocationMirrors fixtureRevocations;
 #if defined(YMCC_STATIC_WAKE_LEGACY_AUTHORITY_CONTROL)
@@ -79,6 +82,7 @@ static int __cdecl staticWakePowerRead(SharedPowerV1* power,std::uint32_t bytes)
     if(bytes!=sizeof(*power)||g_exitRequested||!powerKnown)return 0;
     *power={};power->generation=testScheduleGeneration;
     power->publicationRevision=publicationRevision;power->observedNotificationSequence=notificationSequence;
+    power->suspendSerial=suspendSerial;
     power->phase=g_powerLifecycle==PowerLifecycle::Ready?0u:2u;
     power->flags=ymcc::sleeppower::kKnown|(gate?ymcc::sleeppower::kHardwareAllowed:0u)|
         (pendingNotification?ymcc::sleeppower::kNotificationPending:0u);
@@ -96,7 +100,13 @@ static int __cdecl staticWakePowerRead(SharedPowerV1* power,std::uint32_t bytes)
 static ULONGLONG clockNow(){const auto callback=duringClockRead;duringClockRead={};if(callback)callback();return tick;}
 static UINT_PTR timerSet(HWND,UINT_PTR id,UINT delay,TIMERPROC){timerDue=tick+delay;return id;}
 static BOOL timerKill(HWND,UINT_PTR){timerDue=0;return TRUE;}
-static BOOL post(HWND,UINT,WPARAM cause,LPARAM revision){messages.push_back({cause,revision});const auto callback=duringPost;duringPost={};if(callback)callback();return TRUE;}
+static BOOL post(HWND,UINT,WPARAM cause,LPARAM revision){if(refuseArmPost&&cause==2)return FALSE;messages.push_back({cause,revision});const auto callback=duringPost;duringPost={};if(callback)callback();return TRUE;}
+static void sgStaticScanMessage(WPARAM cause,LPARAM ticket);
+[[maybe_unused]] static BOOL notifyArm(HWND,UINT,WPARAM cause,LPARAM ticket){
+ ++armNotifyCalls;if(refuseArmNotify)return FALSE;
+ if(inlineArmNotify)sgStaticScanMessage(cause,ticket);else messages.push_back({cause,ticket});
+ return TRUE;
+}
 
 #if defined(YMCC_STATIC_WAKE_ACTUAL_POOL)
 static std::mutex g_poolMx;
@@ -142,7 +152,9 @@ static json swRestore(std::function<bool()> canceled={}){
 #define SetTimer timerSet
 #define KillTimer timerKill
 #define PostMessageW post
+#define SendNotifyMessageW notifyArm
 #include "sleep_static_wake_schedule_native.inc"
+#undef SendNotifyMessageW
 #undef GetTickCount64
 #undef SetTimer
 #undef KillTimer
@@ -164,7 +176,7 @@ static void work(){
 }
 static void reset(){g_sgStaticScanDelay={};g_sgStaticScanPreference=-1;g_sgStaticScanRevision=1;g_sgStaticScanArmedRevision=0;g_sgStaticScanRunning=false;
  g_sgStaticScanQueuedArm={};
- notificationSequence=0;publicationRevision=1;pendingNotification=false;powerKnown=true;statusHints=0;workerTouchedWebView=false;
+ notificationSequence=0;publicationRevision=1;suspendSerial=0;pendingNotification=false;powerKnown=true;statusHints=0;workerTouchedWebView=false;
  tick=1000;testScheduleGeneration=1;timerDue=0;gate=true;queueAvailable=true;scans=scanWrites=restores=restoreWrites=0;jobs.clear();messages.clear();receipts.clear();duringScan={};duringRestore={};duringPost={};duringGenerationRead={};duringClockRead={};g_exitRequested=false;g_powerLifecycle=PowerLifecycle::Ready;}
 static unsigned run(){unsigned checks=0;auto expect=[&](bool ok,const char* name){++checks;if(!ok)throw std::runtime_error(name);};
  expect(sgStaticScanEnabled(json::object()),"new installs preserve enabled automatic scanning default");
@@ -193,6 +205,22 @@ static unsigned run(){unsigned checks=0;auto expect=[&](bool ok,const char* name
  gate=true;g_powerLifecycle=PowerLifecycle::Ready;++testScheduleGeneration;sgStaticScanSchedule(false);pump();
  expect(timerDue==121000,"actual confirmed wake starts a fresh minute");const auto due=timerDue;tick+=2000;sgStaticScanSchedule(false);pump();
  expect(timerDue==due,"actual repeated same wake cannot postpone scan");
+ reset();sgStaticScanPreference(true,true);pump();++testScheduleGeneration;++suspendSerial;
+ sgStaticScanSchedule(false);pump();const auto interruptedDue=timerDue;
+ tick+=5000;gate=false;g_powerLifecycle=PowerLifecycle::Suspended;++suspendSerial;++notificationSequence;
+ sgStaticScanCancel("same-generation-sleep");const auto delayedCancel=messages.front();messages.pop_front();
+ gate=true;g_powerLifecycle=PowerLifecycle::Ready;++notificationSequence;sgStaticScanSchedule(false);pump();
+ const auto resumedDue=tick+60000;
+ expect(resumedDue>interruptedDue&&timerDue==resumedDue&&g_sgStaticScanArmedPower.suspendSerial==suspendSerial,
+     "a later shared suspend serial in the same generation must rearm an interrupted scan");
+ sgStaticScanMessage(delayedCancel.cause,delayedCancel.revision);
+ tick=interruptedDue;sgStaticScanTimer();work();
+ expect(timerDue==resumedDue&&scans==0,"old cancel and timer cannot consume the successor scan");
+ ++publicationRevision;sgStaticScanSchedule(false);pump();
+ expect(timerDue==resumedDue,"another publication for the same suspend episode cannot extend the delay");
+ tick=resumedDue;sgStaticScanTimer();work();pump();
+ expect(scans==1&&scanWrites==2&&!g_sgStaticScanDelay.pending,"successor scan runs exactly once on its shared Ready");
+ sgStaticScanSchedule(false);pump();expect(timerDue==0,"a completed suspend episode cannot rearm");
  reset();sgStaticScanPreference(true,true);pump();sgStaticScanPreference(false);tick=61000;sgStaticScanTimer();work();
  expect(scans==0,"actual OFF veto acts before queued cancel message");pump();expect(!g_sgStaticScanDelay.pending,"actual OFF closes pending delay");
  sgStaticScanPreference(true);pump();expect(timerDue==121000,"actual re-enable in same generation still schedules");
@@ -367,6 +395,49 @@ static int admissionCase(const std::string& selected){unsigned checks=0;
   tick=130000;sgStaticScanTimer();expect(jobs.size()==1&&g_sgStaticScanRunning,"later wake can enter after prior failed or cancelled task");
   work();expect(scans==scansBefore+1&&!g_sgStaticScanRunning&&jobs.empty(),"later original wake completes once without self lock");
   tick=999999;sgStaticScanTimer();work();expect(scans==scansBefore+1&&timerDue==0&&!g_sgStaticScanDelay.pending,"no repeating retry or replay after completion");
+  if(selected=="schedule-admission-off-reenable"){
+   for(const bool revoke:{false,true}){
+    reset();sgStaticScanPreference(true,true);pump();tick=timerDue;sgStaticScanTimer();
+    expect(jobs.size()==1&&g_sgStaticScanRunning,"old scan owns the worker before new sleep");
+    ++testScheduleGeneration;++suspendSerial;sgStaticScanCancel("fixture-new-sleep");
+    sgStaticScanSchedule(false);pump();const auto due=timerDue;expect(due==tick+60000,"successor keeps its own one-minute deadline");
+    tick=due;sgStaticScanTimer();sgStaticScanTimer();
+    expect(scans==0&&jobs.size()==1&&timerDue==0,"due successor cannot overlap the old worker or restart a timer");
+    if(revoke){sgStaticScanPreference(false);pump();}
+    work();pump();
+    expect(scans==(revoke?0u:1u)&&scanWrites==(revoke?0u:2u),"only a still-current successor scans after old worker returns");
+    expect(!g_sgStaticScanRunning&&jobs.empty()&&timerDue==0,"handoff returns without a repeating timer or queued work");
+   }
+   reset();sgStaticScanPreference(true,true);pump();tick=timerDue;sgStaticScanTimer();
+   duringScan=[&]{
+    if(scans!=1)return;
+    for(unsigned i=0;i<2;++i){
+     ++testScheduleGeneration;++suspendSerial;sgStaticScanCancel("fixture-new-sleep");
+     sgStaticScanSchedule(false);pump();tick=timerDue;sgStaticScanTimer();
+    }
+    throw std::runtime_error("old scan interrupted");
+   };
+   bool oldFailureReported=false;
+   try{work();}catch(const std::runtime_error& e){oldFailureReported=std::string_view(e.what())=="old scan interrupted";}
+   expect(oldFailureReported,"the old worker failure remains observable after handoff");
+   expect(scans==2&&scanWrites==3,"only the newest due successor scans after the old worker throws");
+   expect(!g_sgStaticScanRunning&&jobs.empty()&&timerDue==0,"throwing predecessor and superseded successor leave no work slot or timer behind");
+   reset();sgStaticScanPreference(true,true);pump();tick=timerDue;sgStaticScanTimer();work();pump();
+   const auto nextWake=[&]{++testScheduleGeneration;++suspendSerial;sgStaticScanCancel("fixture-new-sleep");pump();};
+   nextWake();
+   refuseArmPost=true;inlineArmNotify=true;sgStaticScanSchedule(false);inlineArmNotify=false;
+   expect(timerDue==tick+60000,"rejected post must still arm the current wake once");
+   const auto inlineDue=timerDue;sgStaticScanSchedule(false);pump();
+   expect(timerDue==inlineDue&&armNotifyCalls==2,"duplicate deliveries cannot move the original deadline");
+   tick=timerDue;sgStaticScanTimer();work();pump();
+   expect(scans==2&&!g_sgStaticScanRunning&&timerDue==0,"rejected post fallback scans once and returns ownership");
+   nextWake();refuseArmNotify=true;sgStaticScanSchedule(false);refuseArmNotify=false;
+   expect(timerDue==0&&messages.empty(),"two refused deliveries leave no timer or queued notification");
+   sgStaticScanSchedule(false);expect(messages.size()==1,"failed delivery releases the same scope for a valid redelivery");
+   sgStaticScanCancel("fixture-new-sleep-before-notify");sgStaticScanPreference(false);pump();
+   expect(timerDue==0&&scans==2,"deferred notify cannot arm after sleep or OFF");
+   refuseArmPost=false;
+  }
   std::cout<<json{{"scenario",selected},{"assertions",checks},{"actualPoolSubmit",true},{"allocationHits",scheduleAllocationHits},{"running",g_sgStaticScanRunning.load()},{"pending",g_sgStaticScanDelay.pending},{"jobs",jobs.size()},{"scans",scans},{"scanWrites",scanWrites},{"realSleep",false},{"hardwareCalls",0}}.dump()<<'\n';return 0;
  }catch(const std::exception& e){scheduleFailNextAllocation=false;std::cout<<json{{"scenario",selected},{"assertions",checks},{"failed",e.what()},{"allocationHits",scheduleAllocationHits},{"running",g_sgStaticScanRunning.load()},{"pending",g_sgStaticScanDelay.pending},{"jobs",jobs.size()},{"scans",scans},{"scanWrites",scanWrites},{"realSleep",false},{"hardwareCalls",0}}.dump()<<'\n';return 1;}
 }

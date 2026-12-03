@@ -107,7 +107,7 @@ export function verdictFor({ results, selectedCount, uncoveredCount = 0, require
   return { status: 'PASS_SELECTED_SCOPE', exitCode: 0 };
 }
 
-export function runProcess(executable, args, { cwd, env, timeoutMs, outputLimit = MAX_OUTPUT, baselineLaunch } = {}) {
+export function runProcess(executable, args, { cwd, env, timeoutMs, outputLimit = MAX_OUTPUT, baselineLaunch, boundTimedOutOutput = false } = {}) {
   return new Promise(resolve => {
     const started = Date.now();
     let stdout = '', stderr = '', outputBytes = 0, truncated = false, timedOut = false, launchError = null;
@@ -170,13 +170,25 @@ export function runProcess(executable, args, { cwd, env, timeoutMs, outputLimit 
     };
     child.stdout.on('data', data => append('stdout', data));
     child.stderr.on('data', data => append('stderr', data));
-    const timer = setTimeout(() => { timedOut = true; child.kill(); }, timeoutMs);
+    let timeoutOutput;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (!boundTimedOutOutput) { child.kill(); return; }
+      const killRequested = child.exitCode === null && child.signalCode === null && child.pid !== undefined;
+      const killAccepted = killRequested ? child.kill() : null;
+      // A descendant can keep these streams open after the direct process exits.
+      // Abandon only output collection here; `close` still observes the direct process.
+      const closedStreams = [child.stdout, child.stderr].filter(stream => !stream.destroyed && !stream.readableEnded);
+      timeoutOutput = {closedEarly:closedStreams.length > 0,killRequested,killAccepted,triggerAfterMs:Date.now()-started};
+      truncated ||= timeoutOutput.closedEarly;
+      for (const stream of closedStreams) stream.destroy();
+    }, timeoutMs);
     child.once('error', error => { launchError = error.code ?? 'SPAWN_FAILED'; });
     child.once('close', (exitCode, signal) => {
       clearTimeout(timer);
       const finished = Date.now();
       finish({pid:child.pid ?? null,exitCode,signal,timedOut,launchError,outputTruncated:truncated,
-        durationMs:finished-started,stdout,stderr},'close-event',finished);
+        durationMs:finished-started,stdout,stderr,...(timeoutOutput?{timeoutOutput}:{})},'close-event',finished);
     });
   });
 }
@@ -184,7 +196,7 @@ export function runProcess(executable, args, { cwd, env, timeoutMs, outputLimit 
 function cleanEnvironment(env, caseDir, payloadRoot) {
   const result = { ...env, YMCC_SIM_GLOBAL_RUN: '1', YMCC_SIM_EVIDENCE_DIR: caseDir };
   // No legacy fixture switch or payload override may silently change this run.
-  for (const key of Object.keys(result)) if (/^YMCC_AC\d|^YEMAN_SIM_PAYLOAD_ROOT$|^YEMAN_SIM_|^YMCC_SIM_CASE_DEADLINE_EPOCH_MS$/i.test(key)) delete result[key];
+  for (const key of Object.keys(result)) if (/^YMCC_AC\d|^YEMAN_SIM_PAYLOAD_ROOT$|^YEMAN_SIM_|^YMCC_SIM_CASE_DEADLINE_EPOCH_MS$|^YMCC_SIM_GLOBAL_DISPATCH_DEADLINE_MS$/i.test(key)) delete result[key];
   if (payloadRoot) result.YEMAN_SIM_PAYLOAD_ROOT = payloadRoot;
   return result;
 }
@@ -243,6 +255,13 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
     startedAt: new Date().toISOString(), source: adapter.path, evidenceDir: caseDir,
     claims: { physicalHardwareValidated: false, operatingSystemSleepPerformed: false, installedApplicationExercised: false },
   };
+  const budgetExhausted=()=>remainingMs&&remainingMs()<=0;
+  const notRunBudget=()=>{
+    Object.assign(result,{status:'NOT_RUN_BUDGET',reason:'PARENT_WALL_BUDGET_EXHAUSTED',executedThisRun:false,actualPassedThisRun:false});
+    fs.writeFileSync(path.join(caseDir,'result.json'),JSON.stringify(result,null,2));
+    return result;
+  };
+  if(budgetExhausted())return notRunBudget();
   if (adapter.blockedReason) {
     result.reason = adapter.blockedReason;
     fs.writeFileSync(path.join(caseDir, 'result.json'), JSON.stringify(result, null, 2));
@@ -260,6 +279,7 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
     fs.writeFileSync(path.join(caseDir, 'result.json'), JSON.stringify(result, null, 2));
     return result;
   }
+  if(budgetExhausted())return notRunBudget();
   if(adapter.artifactInputs?.length){
     result.candidateArtifacts=fingerprintArtifacts(adapter.artifactInputs);
     if(result.candidateArtifacts.some(row=>row.status!=='OK')){
@@ -272,6 +292,7 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
     fs.writeFileSync(path.join(caseDir, 'result.json'), JSON.stringify(result, null, 2));
     return result;
   }
+  if(adapter.artifactInputs?.length&&budgetExhausted())return notRunBudget();
   try {
     const entry = sourcePath(repoRoot, adapter.path);
     let executable = process.execPath, args = [...adapter.args];
@@ -281,6 +302,7 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
       result.bundledToolAuthority = lockBundledNodeTools(repoRoot, {env, limit:MAX_ARTIFACT_INPUTS});
       result.explicitAdapterArtifacts = result.candidateArtifacts ?? [];
       result.candidateArtifacts = bundledArtifacts(result.bundledToolAuthority, result.explicitAdapterArtifacts, [], artifactLimit);
+      if(budgetExhausted())return notRunBudget();
       const require = createRequire(path.join(repoRoot, 'package.json'));
       const esbuild = require('esbuild');
       const outfile = path.join(caseDir, 'entry.mjs');
@@ -314,7 +336,7 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
     args = args.map(arg => arg.replaceAll('{outDir}', caseDir));
     const allocationEpochMs=Date.now();
     const remaining=remainingMs?remainingMs():adapter.timeoutMs;
-    if(remaining<=0){result.status='NOT_RUN_BUDGET';result.reason='PARENT_WALL_BUDGET_EXHAUSTED';fs.writeFileSync(path.join(caseDir,'result.json'),JSON.stringify(result,null,2));return result;}
+    if(remaining<=0)return notRunBudget();
     let timeoutMs=Math.min(adapter.timeoutMs,remaining);result.executionBudget={originalTimeoutMs:adapter.timeoutMs,effectiveTimeoutMs:timeoutMs};
     const childEnv = cleanEnvironment(env, caseDir, payloadRoot);
     if(adapter.inheritExecutionDeadline===true){
@@ -340,10 +362,7 @@ export async function executeAdapter(adapter, { repoRoot, runDir, powershell = '
       };
       // Added selected-only preparation consumes the original shared remainder.
       const launchRemaining = remainingMs ? remainingMs() : adapter.timeoutMs;
-      if (launchRemaining <= 0) {
-        result.status='NOT_RUN_BUDGET';result.reason='PARENT_WALL_BUDGET_EXHAUSTED';
-        fs.writeFileSync(path.join(caseDir,'result.json'),JSON.stringify(result,null,2));return result;
-      }
+      if (launchRemaining <= 0) return notRunBudget();
       timeoutMs=Math.min(adapter.timeoutMs,launchRemaining);
       result.executionBudget.effectiveTimeoutMs=timeoutMs;
     }
@@ -497,10 +516,12 @@ export async function runAdapters(adapters, options = {}) {
 /** Compare equivalent tests only; different profile/source/scope is not a performance regression proof. */
 export function compareRuns(before, after) {
   if (!Array.isArray(before.results) || !Array.isArray(after.results) || before.results.length === 0 || after.results.length === 0) throw new Error('COMPARISON_RUN_EVIDENCE_REQUIRED');
+  const comparableStatuses = ['PASS','FAIL','TIMEOUT'];
+  const nonExecutionStatuses = ['BLOCKED','NOT_RUN','NOT_RUN_BUDGET','SHARED_REFERENCE'];
   for (const run of [before, after]) {
     const ids = new Set();
     for (const item of run.results) {
-      if (!item.id || ids.has(item.id) || !['PASS','FAIL','TIMEOUT','BLOCKED'].includes(item.status)) throw new Error('COMPARISON_RESULT_INVALID');
+      if (!item.id || ids.has(item.id) || ![...comparableStatuses,...nonExecutionStatuses].includes(item.status)) throw new Error('COMPARISON_RESULT_INVALID');
       ids.add(item.id);
     }
   }
@@ -508,10 +529,14 @@ export function compareRuns(before, after) {
   const differences = (after.results ?? []).map(current => {
     const previous = byId.get(current.id);
     byId.delete(current.id);
-    const equivalent = Boolean(previous && previous.scope === current.scope && previous.source === current.source);
+    const equivalent = Boolean(previous && previous.scope === current.scope && previous.source === current.source &&
+      comparableStatuses.includes(previous.status) && comparableStatuses.includes(current.status) &&
+      previous.executedThisRun !== false && current.executedThisRun !== false);
     return {
       id: current.id, previousStatus: previous?.status ?? 'NOT_RUN', currentStatus: current.status,
-      comparableCase: equivalent, regressed: equivalent && previous.status === 'PASS' && current.status !== 'PASS',
+      ...(previous?.status==='BLOCKED'?{previousBlockReason:previous.reason??null}:{}),
+      ...(current.status==='BLOCKED'?{currentBlockReason:current.reason??null}:{}),
+      comparableCase: equivalent, scopeGap: !equivalent, regressed: equivalent && previous.status === 'PASS' && current.status !== 'PASS',
       recovered: equivalent && previous.status !== 'PASS' && current.status === 'PASS',
       sourceChanged: Boolean(previous && JSON.stringify(previous.sourceInputs) !== JSON.stringify(current.sourceInputs)),
       previousEvidence: previous?.evidenceDir ?? null, currentEvidence: current.evidenceDir,
@@ -553,7 +578,9 @@ export function makeCoverageWorkItems(catalog, results = []) {
   }
   const list = [...items.values()].map(item => ({ ...item,
     adapterIds: [...item.adapterIds].sort(), operations: [...item.operations],
-    failedAdapterIds: results.filter(result => item.adapterIds.has(result.id) && result.status !== 'PASS').map(result => result.id),
+    failedAdapterIds: results.filter(result => item.adapterIds.has(result.id) && ['FAIL','TIMEOUT'].includes(result.status)).map(result => result.id),
+    pendingAdapterIds: results.filter(result => item.adapterIds.has(result.id) && !['PASS','FAIL','TIMEOUT','SHARED_REFERENCE'].includes(result.status)).map(result => result.id),
+    referencedAdapterIds: results.filter(result => item.adapterIds.has(result.id) && result.status === 'SHARED_REFERENCE').map(result => result.id),
     reviewPriority: item.domain === 'unclassified' ? 1 : item.dynamic ? 2 : item.uncovered ? 3 : item.sourceContractOnly ? 4 : 5,
     nextAction: item.domain === 'unclassified' ? 'Classify actual capability before claiming coverage.' : item.uncovered ? 'Review existing tests, bind or implement real behavior assertions for the named source.' : item.sourceContractOnly ? 'Add runtime behavior checks; static wiring cannot establish behavior.' : 'Review which operations and branches the associated passing tests actually exercise.',
     nativeBoundaryReviewRequired: /^(capabilities|native|InputHost|FanLab)\//.test(item.path),

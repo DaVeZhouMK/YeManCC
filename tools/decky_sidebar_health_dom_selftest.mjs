@@ -65,12 +65,19 @@ try{
     window.dispatchEvent(new Event('ymcc-decky-connection-result'));await Promise.resolve();const result=window.signals.splice(0);
     window.dispatchEvent(new Event('ymcc-decky-connection-check'));window.dispatchEvent(new Event('ymcc-decky-connection-result'));
     await Promise.resolve();const coalesced=window.signals.splice(0);
-    window.dispatchEvent(new Event('ymcc-decky-connection-result'));mirror.revoked=true;await Promise.resolve();const revokedResult=window.signals.splice(0);delete mirror.revoked;
-    return {one,two,revoked,result,coalesced,revokedResult};
+    window.dispatchEvent(new Event('ymcc-decky-connection-result'));
+    for(let i=0;i<1000;i++)window.dispatchEvent(new Event(i%2?'ymcc-decky-connection-result':'ymcc-decky-connection-check'));
+    await Promise.resolve();const reverse=window.signals.splice(0);
+    window.dispatchEvent(new Event('ymcc-decky-connection-check'));window.dispatchEvent(new Event('ymcc-decky-connection-result'));
+    mirror.revoked=true;await Promise.resolve();const revokedResult=window.signals.splice(0);delete mirror.revoked;
+    window.dispatchEvent(new Event('ymcc-decky-connection-check'));await Promise.resolve();const nextOpening=window.signals.splice(0);
+    return {one,two,revoked,result,coalesced,reverse,revokedResult,nextOpening};
    });
    assert.deepEqual(openings.one,[{runId:run,code:'decky-connection-check'}]);assert.deepEqual(openings.two,openings.one);assert.deepEqual(openings.revoked,[]);
    assert.deepEqual(openings.result,[{runId:run,code:'decky-connection-result'}],'probe completion must remain distinguishable from an opening');
-   assert.deepEqual(openings.coalesced,openings.one);assert.deepEqual(openings.revokedResult,[]);
+   assert.deepEqual(openings.coalesced,openings.result,'completion survives an already queued opening without sending two hints');
+   assert.deepEqual(openings.reverse,openings.result,'opening storms cannot downgrade a pending completion');
+   assert.deepEqual(openings.revokedResult,[]);assert.deepEqual(openings.nextOpening,openings.one);
    await page.evaluate(()=>{document.querySelector('.likely-occured-msg').textContent='This error likely occurred in ExamplePlugin.';});
    await page.waitForFunction(()=>window.boundaryRecords.length===2);
    const plugin=await page.evaluate(()=>window.boundaryRecords.at(-1));assert.equal(plugin.attribution,'plugin');assert.equal(plugin.fault,'network');
@@ -156,6 +163,18 @@ try{
      for(const bad of [null,{},'raw-secret',{stamp:run+':'+('b'.repeat(64)),phase:'failed',probes:1,dispatched:false},{stamp,phase:'credential-raw-text',probes:1,dispatched:false},{stamp,phase:'failed',probes:-1,dispatched:false},{stamp,phase:'failed',probes:4,dispatched:false},{stamp,phase:'failed',probes:1.5,dispatched:false},{stamp,phase:'failed',probes:1,dispatched:'secret'}]){window.__YMCC_DECKY_FRONTEND_BOOT__=bad;api.read();}
      malformedAdded=records().length-beforeBad;window.__YMCC_DECKY_FRONTEND_BOOT__=goodBoot;
      window.__YMCC_DECKY_FRONTEND_UPDATE__={stamp,phase:'pending',attempts:1,pending:true};api.read();const update=records().at(-1);
+     delete window.__YMCC_DECKY_FRONTEND_BOOT__;
+     const beforeSlot=records().length;
+     window.__YMCC_DECKY_FRONTEND_UPDATE__={stamp,phase:'waiting-official-slot',attempts:1,pending:false};
+     for(let n=0;n<128;n++)api.read();
+     const slotRecords=records().slice(beforeSlot);
+     const beforeBadSlot=records().length;
+     for(const next of [{stamp:'other:'+build},{phase:'waiting-secret'},{attempts:4},{pending:'secret'}]){
+      window.__YMCC_DECKY_FRONTEND_UPDATE__={stamp,phase:'waiting-official-slot',attempts:1,pending:false,...next};api.read();
+     }
+     const badSlotAdded=records().length-beforeBadSlot;
+     window.__YMCC_DECKY_FRONTEND_BOOT__=goodBoot;
+     window.__YMCC_DECKY_FRONTEND_UPDATE__={stamp,phase:'pending',attempts:1,pending:true};
      const beforeRevoked=records().length;window.__YMCC_DECKY_MIRROR__.revoked=true;window.__YMCC_DECKY_FRONTEND_BOOT__={stamp,phase:'failed',probes:2,dispatched:false};api.read();const revokedAdded=records().length-beforeRevoked;delete window.__YMCC_DECKY_MIRROR__.revoked;
      const originalInfo=console.info;console.info=()=>{throw Error('controlled diagnostic sink rejection');};let readOnLogFailure;try{readOnLogFailure=api.read();}finally{console.info=originalInfo;}
      const firstApi=api;api.dispose();const afterDisposeBefore=records().length;firstApi.read();const afterDisposeAdded=records().length-afterDisposeBefore;
@@ -168,7 +187,7 @@ try{
       const bad={...value,runId:'d'.repeat(32),frontendBuildId:badBuild};const badApi=install(bad);if(badApi.read()==='')malformedBuildReads++;badApi.dispose();
      }
      const malformedBuildAdded=records().length-malformedBuildStart;
-     return {malformedBuildReads,malformedBuildAdded,healthyLogs,waiting,repeated,reading,update,malformedAdded,revokedAdded,readOnLogFailure,afterDisposeAdded,newRunFirst,cap,privacy,network,timers,sockets,signals:window.signals};
+     return {malformedBuildReads,malformedBuildAdded,healthyLogs,waiting,repeated,reading,update,slotRecords,badSlotAdded,malformedAdded,revokedAdded,readOnLogFailure,afterDisposeAdded,newRunFirst,cap,privacy,network,timers,sockets,signals:window.signals};
     }finally{
      window.__YMCC_DECKY_HEALTH__?.dispose();window.fetch=saved.fetch;window.WebSocket=saved.ws;window.setTimeout=saved.timeout;window.setInterval=saved.interval;window.DeckyBackend=saved.backend;window.__YMCC_DECKY_FRONTEND__=saved.frontend;window.__YMCC_DECKY_FRONTEND_BOOT__=saved.boot;window.__YMCC_DECKY_FRONTEND_UPDATE__=saved.update;
     }
@@ -178,7 +197,8 @@ try{
    assert.equal(loadFacts.healthyLogs,0);assert.deepEqual(loadFacts.waiting,{schema:1,stage:'frontend-load-state',ordinal:1,bootPhase:'waiting-loader',bootProbes:0,bootDispatched:false});
    assert.equal(loadFacts.repeated,1);assert.equal(loadFacts.reading.bootPhase,'reading-enabled-plugin');assert.equal(loadFacts.reading.bootProbes,1);
    assert.deepEqual({phase:loadFacts.update.updatePhase,attempts:loadFacts.update.updateAttempts,pending:loadFacts.update.updatePending},{phase:'pending',attempts:1,pending:true});
-   for(const key of ['malformedAdded','revokedAdded','afterDisposeAdded','network','timers','sockets'])assert.equal(loadFacts[key],0,key);
+   assert.deepEqual(loadFacts.slotRecords,[{schema:1,stage:'frontend-load-state',ordinal:4,updatePhase:'waiting-official-slot',updateAttempts:1,updatePending:false}]);
+   for(const key of ['badSlotAdded','malformedAdded','revokedAdded','afterDisposeAdded','network','timers','sockets'])assert.equal(loadFacts[key],0,key);
    assert.equal(loadFacts.malformedBuildReads,4);assert.equal(loadFacts.malformedBuildAdded,0);assert.equal(loadFacts.readOnLogFailure,'');assert.equal(loadFacts.newRunFirst.ordinal,1);assert.equal(loadFacts.cap,16);assert(loadFacts.privacy);assert.deepEqual(loadFacts.signals,[]);
 
 
@@ -232,6 +252,8 @@ try{
  await check('early execution before the html element exists remains event-driven',async()=>{await setup({hidden:true});await page.evaluate(({source,run,loaderVersion})=>{window.__YMCC_DECKY_HEALTH__.dispose();const html=document.documentElement;html.remove();(0,eval)('('+source+')')({runId:run,loaderVersion});html.querySelector('.deckyErrorBoundary').hidden=false;document.append(html);},{source,run,loaderVersion});await page.waitForFunction(()=>window.signals.length===1);});
  await check('offline browser: current UI proof and bootstrap revocation work with external networking blocked',async()=>{
   const liveSource=fs.readFileSync(path.join(root,'native/steam_live.js'),'utf8');
+  const embedded=fs.readFileSync(path.join(root,'native/steam_live_script.h'),'utf8').split('inline constexpr const char kUiModeScript[] =')[1].split('inline constexpr const char kLightGamepadScript[] =')[0];
+  const compact=[...embedded.matchAll(/R"YMSTEAM\(([\s\S]*?)\)YMSTEAM"/g)].map(match=>match[1]).join('');
   let blocked=0;await page.route('**/*',route=>{blocked++;return route.abort('internetdisconnected');});
   const result=await page.evaluate(async({liveSource,source,run,loaderVersion})=>{
     window.__YMCC_DECKY_HEALTH__?.dispose();document.body.replaceChildren();delete window.__YMCC_DECKY_ACCOUNT_WATCH__;window.__ymccSteamLiveBusy=null;
@@ -270,6 +292,36 @@ try{
   assert.equal(result.socketListenersBefore,2);assert.equal(result.socketListenersAfterRevoke,0,'revoked account must immediately release the two official socket listeners');
   assert.equal(result.revokedDomCallbacks,0);assert.equal(result.revokedRead,'');
   assert.deepEqual(result.signals,[{runId:run,code:'decky-account-changed'}]);assert.equal(blocked,0,'identity and revoke chain never required a network fetch');
+
+  const panelFacts=await page.evaluate(async({liveSource,compact,loaderVersion})=>{
+    const original=window.__YMCC_DECKY_FRONTEND__,loader=window.DeckyPluginLoader,hook=window.__TABS_HOOK_INSTANCE;
+    let raw=4,readCount=0,state;
+    const tabsHook={tabs:[{id:999}],qamBrowserViewPatch:{hasUnpatched:false}};
+    window.DeckyPluginLoader={tabsHook,deckyState:{publicState:()=>({versionInfo:{current:loaderVersion}})}};
+    window.__TABS_HOOK_INSTANCE=tabsHook;
+    window.__YMCC_DECKY_FRONTEND__={active:true,qamReady:true,connectionReady:true,get qamPanelState(){
+      readCount++;if(state==='throw')throw new Error('private');return state;
+    }};
+    window.SteamClient.UI.GetUIMode=async()=>raw;
+    try{
+      const output=[];
+      for(const script of [liveSource,compact])for(const value of ['unobserved','committed','native-ready-commit','private',undefined,'throw','desktop']){
+        state=value;raw=value==='desktop'?7:4;
+        if(value==='desktop')state='native-ready-commit';
+        const before=readCount,result=await(0,eval)(script)({operation:'ui.mode.get'});
+        output.push({value:value??'legacy',mode:result.mode,state:result.deckyQamPanelState??null,readCount:readCount-before,hooks:result.deckyHooksInstalled,client:result.deckyClientConnected,mutated:result.mutated});
+      }
+      return output;
+    }finally{
+      window.SteamClient.UI.GetUIMode=async()=>4;
+      window.__YMCC_DECKY_FRONTEND__=original;window.DeckyPluginLoader=loader;window.__TABS_HOOK_INSTANCE=hook;
+    }
+  },{liveSource,compact,loaderVersion});
+  assert.deepEqual(panelFacts.slice(0,7),panelFacts.slice(7),'Full and embedded mode paths carry only the same diagnostic facts');
+  assert.deepEqual(panelFacts.slice(0,7).map(p=>p.state),['unobserved','committed','native-ready-commit',null,null,null,null]);
+  assert(panelFacts.every(p=>p.hooks===true&&p.client===true&&p.mutated===false));
+  assert(panelFacts.every(p=>p.readCount===(p.value==='desktop'?0:1)));
+  measurements.push({case:'qam-panel-commit-mode-read',panelFacts});
 
   // The existing offline case also covers a page whose native callback hook
   // is absent, throws once, or has not delivered its initial account yet.

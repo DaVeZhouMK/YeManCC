@@ -62,7 +62,13 @@ static bool oemVendorTaskImport(const std::wstring& name) {
     tasks.emplace(name,port.importedTask);++taskMutations;++taskImports;port.imported=true;
     return true;
 }
-static bool oemVendorProcessesStop(const std::vector<std::wstring>& names,unsigned long long epoch){++processCalls;if(processFail)return false;for(const auto& n:names)if(oemVendorStackIntentCurrent(epoch)&&std::find(processes.begin(),processes.end(),n)!=processes.end())stoppedProcesses.push_back(n);return true;}
+static bool oemVendorProcessesStop(const std::vector<std::wstring>& names,unsigned long long epoch,OemVendorWakeReadback* wake){
+ ++processCalls;
+ if(wake)wake->noProcessMatches=!processFail&&!names.empty()&&std::none_of(names.begin(),names.end(),[](const auto& n){return std::find(processes.begin(),processes.end(),n)!=processes.end();});
+ if(processFail)return false;
+ for(const auto& n:names)if(oemVendorStackIntentCurrent(epoch)&&std::find(processes.begin(),processes.end(),n)!=processes.end())stoppedProcesses.push_back(n);
+ return true;
+}
 #endif
 static int cases=0,failed=0;
 static void check(bool ok,const char* text){++cases;std::cout<<(ok?"PASS ":"FAIL ")<<text<<"\n";if(!ok)++failed;}
@@ -387,6 +393,13 @@ static int queueLifecycleCases(const std::string& selected) {
             });
             assertQueue(!returned && invocations==1 && sawIncoming && GetLastError()==ERROR_ACCESS_DENIED,
                 "diagnostics preserve incoming and returned last-error and invoke once");
+            oemVendorStackIoCall("fixture","failure",L"declared-target",[] { return true; });
+            std::vector<unsigned long long> ordinals;
+            for(const auto& row:logs) if(row.value("call","")=="failure")
+                ordinals.push_back(row.at("ioCallOrdinal").get<unsigned long long>());
+            assertQueue(ordinals.size()==4 && ordinals[0]>0 && ordinals[0]==ordinals[1] &&
+                ordinals[2]==ordinals[3] && ordinals[0]!=ordinals[2],
+                "each call keeps its own ordinal through the return record");
             bool caught=false;queueDiagnosticThrows=true;
             try { OemVendorStackIoTraceScope trace(91);
                 oemVendorStackIoCall("fixture","exception",L"declared-target",[&]() -> bool {

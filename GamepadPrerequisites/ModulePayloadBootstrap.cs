@@ -163,27 +163,26 @@ internal static class ModulePayloadBootstrap
     }
     private static bool JournalFailure(Exception ex) => ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException or InvalidOperationException or KeyNotFoundException or OverflowException;
     private static bool HistoricalRoot(string root) => !Exists(Path.Combine(root, "PowerControl", ".ymcc-input-managed.json")) && !HasInterruptedStages(root);
-    internal static bool Current(string root)
+    private static bool PayloadCurrent(string root, JsonElement manifest)
     {
-        try {
-            if (!Exists(Path.Combine(root, "YeManCC", "module-package.json"))) return HistoricalRoot(root);
-            using var doc = ReadManifest(root);
-            ValidateStageRecords(root, doc.RootElement);
-            foreach (var entry in doc.RootElement.GetProperty("files").EnumerateArray()) {
-                string file = Path.Combine(root, "PowerControl", Text(entry, "path").Replace('/', Path.DirectorySeparatorChar));
-                RegularPath(file);
-                using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
-                if (input.Length != Integer(entry, "bytes") || !Convert.ToHexString(SHA256.HashData(input)).Equals(Text(entry, "sha256"), StringComparison.OrdinalIgnoreCase)) return false;
-            }
-            return true;
-        } catch (Exception ex) when (JournalFailure(ex)) { return false; }
+        ValidateStageRecords(root, manifest);
+        foreach (var entry in manifest.GetProperty("files").EnumerateArray()) {
+            string file = Path.Combine(root, "PowerControl", Text(entry, "path").Replace('/', Path.DirectorySeparatorChar));
+            RegularPath(file);
+            using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (input.Length != Integer(entry, "bytes") || !Convert.ToHexString(SHA256.HashData(input)).Equals(Text(entry, "sha256"), StringComparison.OrdinalIgnoreCase)) return false;
+        }
+        return true;
     }
     internal static bool ReceiptCurrent(string root)
     {
         try {
             if (!Exists(Path.Combine(root, "YeManCC", "module-package.json"))) return HistoricalRoot(root);
-            if (!Current(root)) return false;
             using var manifest = ReadManifest(root);
+            if (!PayloadCurrent(root, manifest.RootElement)) return false;
+            // Bind the receipt to the same inventory whose bytes passed verification.
+            using var latest = ReadManifest(root);
+            if (!ManifestIdentityEqual(manifest.RootElement, latest.RootElement)) return false;
             using var receipt = ReadJournal(Path.Combine(root, "PowerControl", ".ymcc-input-managed.json"));
             ValidateManifest(receipt.RootElement);
             return ManifestIdentityEqual(manifest.RootElement, receipt.RootElement);
@@ -231,6 +230,99 @@ internal static class ModulePayloadBootstrap
         var completed=Task.WhenAny(read,Task.Delay(Math.Clamp(waitMilliseconds,1,2000))).GetAwaiter().GetResult();
         return completed==read?read.GetAwaiter().GetResult():"diagnostic pipe remained open";
     }
+    // Only the reviewed file-only script is allowed to be replaced by this
+    // narrower path. Packages with other script bytes keep the full planner.
+    private const string ReceiptOnlyScriptSha = "DFF8E80AF30C9EBAD9DDD9EBD50F19770449F0F23B36C140F79D4E2DA55311A3";
+    private static readonly string[] ReceiptRoots = ["feature-assets/virtual-gamepad", "feature-assets/gyro-motion"];
+
+    private static bool ExactFields(JsonElement value, params string[] fields) =>
+        value.EnumerateObject().Count() == fields.Length && fields.All(field => value.TryGetProperty(field, out _));
+
+    private static bool ExactFlatPayload(string power, IReadOnlyDictionary<string, JsonElement> expected)
+    {
+        int found = 0;
+        foreach (string relative in ReceiptRoots) {
+            string dir = Path.Combine(power, relative.Replace('/', '\\'));
+            RegularPath(dir);
+            foreach (string path in Directory.EnumerateFileSystemEntries(dir)) {
+                if (++found > expected.Count || !expected.ContainsKey(relative + "/" + Path.GetFileName(path)) ||
+                    (File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0) return false;
+            }
+        }
+        return found == expected.Count;
+    }
+
+    private static bool TryCreateInitialReceipt(string root, string script, Func<bool> ownerAlive)
+    {
+        string power = Path.Combine(root, "PowerControl"), receipt = Path.Combine(power, ".ymcc-input-managed.json");
+        try {
+            if (Exists(receipt)) return false;
+            using var gate = YeManCC.ModuleMaintenanceGate.TryEnter();
+            if (gate is null || !ownerAlive() || HasInterruptedStages(root) || Exists(receipt)) return false;
+            string manifestPath = Path.Combine(root, "YeManCC", "module-package.json");
+            using var manifestFile = OpenReceiptInput(manifestPath);
+            if (manifestFile.Length is <= 0 or > 65_536) return false;
+            byte[] bytes = new byte[checked((int)manifestFile.Length)];
+            manifestFile.ReadExactly(bytes);
+            int bom = bytes.AsSpan().StartsWith(new byte[] { 239, 187, 191 }) ? 3 : 0;
+            using var manifest = JsonDocument.Parse(bytes.AsMemory(bom));
+            var declaration = manifest.RootElement;
+            ValidateKeys(declaration);
+            ValidateManifest(declaration);
+            if (!ExactFields(declaration, "schemaVersion", "owner", "packageVersion", "files", "compatibility") ||
+                !Version.TryParse(Text(declaration, "packageVersion"), out var version) || version.Build < 0 ||
+                version.ToString() != Text(declaration, "packageVersion") ||
+                !declaration.TryGetProperty("compatibility", out var compatibility) ||
+                !ExactFields(compatibility, "sourceKind", "payloadHashScope", "payloadSha256", "scriptSha256", "applyAfterYmccCommit") ||
+                !Text(compatibility, "scriptSha256").Equals(ReceiptOnlyScriptSha, StringComparison.OrdinalIgnoreCase)) return false;
+            using var scriptFile = OpenReceiptInput(script);
+            if (scriptFile.Length > 262_144 || !Convert.ToHexString(SHA256.HashData(scriptFile)).Equals(ReceiptOnlyScriptSha, StringComparison.Ordinal)) return false;
+
+            var files = declaration.GetProperty("files");
+            if (files.GetArrayLength() > 64) return false;
+            var expected = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in files.EnumerateArray()) {
+                string relative = Text(entry, "path");
+                if (!ExactFields(entry, "path", "bytes", "sha256") ||
+                    entry.GetProperty("bytes").GetRawText() != Integer(entry, "bytes").ToString(System.Globalization.CultureInfo.InvariantCulture) ||
+                    relative.Count(c => c == '/') != 2 || relative.EndsWith('.') || !expected.TryAdd(relative, entry)) return false;
+            }
+            if (!ExactFlatPayload(power, expected)) return false;
+            // The maintenance planner compares the compact receipt by hash.
+            byte[] receiptBytes = JsonSerializer.SerializeToUtf8Bytes(declaration);
+            var leases = new List<FileStream>(expected.Count);
+            try {
+                foreach (var (relative, entry) in expected) {
+                    var lease = OpenReceiptInput(Path.Combine(power, relative.Replace('/', '\\')));
+                    leases.Add(lease);
+                    if (lease.Length != Integer(entry, "bytes") || !Convert.ToHexString(SHA256.HashData(lease)).Equals(Text(entry, "sha256"), StringComparison.OrdinalIgnoreCase)) return false;
+                }
+                string temporary = Path.Combine(power, ".ymcc-receipt-" + Guid.NewGuid().ToString("N") + ".tmp");
+                bool owned = false;
+                try {
+                    using (var pending = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+                        owned = true;
+                        pending.Write(receiptBytes);
+                        pending.Flush(flushToDisk: true);
+                    }
+                    // The verified files and the manifest remain leased across the
+                    // no-replace publication. No old receipt/files are retired here.
+                    if (!ownerAlive() || HasInterruptedStages(root) || !ExactFlatPayload(power, expected) || Exists(receipt)) return false;
+                    File.Move(temporary, receipt);
+                    owned = false;
+                    return true;
+                } finally { if (owned) File.Delete(temporary); }
+            } finally { foreach (var lease in leases) lease.Dispose(); }
+        } catch (Exception ex) when (JournalFailure(ex) || ex is System.Security.SecurityException) { return false; }
+    }
+
+    private static FileStream OpenReceiptInput(string path)
+    {
+        RegularPath(path);
+        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+    }
+
+
     internal static void Apply(string root, string commitState, int ownerPid, Func<bool> ownerAlive)
     {
         if (!string.IsNullOrEmpty(commitState)) {
@@ -244,9 +336,11 @@ internal static class ModulePayloadBootstrap
             }
         }
         // A confirmed full update also retires superseded HC directories.
-        if (string.IsNullOrEmpty(commitState) && Current(root) && ReceiptCurrent(root) && !HasInterruptedStages(root)) return;
+        if (string.IsNullOrEmpty(commitState) && ReceiptCurrent(root) && !HasInterruptedStages(root)) return;
         if (!ownerAlive()) throw new IOException("YMCC exited before module payload preparation");
         string script = Path.Combine(root, "PowerControl", "redist", "ymcc-input-payload-apply.ps1");
+        if (string.IsNullOrEmpty(commitState) && TryCreateInitialReceipt(root, script, ownerAlive)) return;
+        if (!ownerAlive()) throw new IOException("YMCC exited before module payload preparation");
         using var manifest = ReadManifest(root);
         ValidateStageRecords(root, manifest.RootElement);
         ValidateExistingReceipt(root);
@@ -283,7 +377,7 @@ internal static class ModulePayloadBootstrap
             diagnosticsCancellation.Cancel();
             throw new TimeoutException("Module file preparation exceeded budget; retry on next startup");
         }
-        if (process.ExitCode != 0 || !Current(root) || !ReceiptCurrent(root)) {
+        if (process.ExitCode != 0 || !ReceiptCurrent(root)) {
             // A descendant can retain a redirected pipe after the helper exits.
             // Diagnostics must never outlive the install wait budget indefinitely.
             string detail=FinishDiagnosticRead(errors);

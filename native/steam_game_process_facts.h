@@ -98,24 +98,45 @@ enum class RegistrationFact {
     Exact,
     ShortIdBoundToHeldGame,
     ReportedAliasBoundToHeldGame,
-    CanonicalFullIdReportedShortBoundToHeldGame
+    CanonicalFullIdReportedShortBoundToHeldGame,
+    CanonicalFullIdReportedBaseBoundToHeldGame,
+    NativeTrackerShortcutBrowserBoundToHeldGame,
+    NativeBrowserShortcutHostBoundToHeldGame
 };
+inline bool nativeTrackerIdentity(const TrackerIdentity& tracker) noexcept {
+    return tracker.appid&&tracker.appid<=0xffffffU&&tracker.fullGameId==tracker.appid;
+}
+inline bool fullShortcutIdentity(std::uint64_t id) noexcept {
+    return (id>>32)!=0&&(id&0xffffffffULL)==0x02000000ULL;
+}
 inline RegistrationFact registrationFact(const Arguments& args, DWORD gamePid,
     DWORD steamPid, const TrackerIdentity& tracker,
-    const std::optional<ReportedRegistration>& reported = std::nullopt) noexcept {
+    const std::optional<ReportedRegistration>& reported = std::nullopt,
+    bool lockedForegroundQam = false) noexcept {
     if (!gamePid || !steamPid || gamePid == steamPid ||
         !exactGameId(tracker.appid, tracker.fullGameId) ||
         args.gamePid != gamePid || args.steamPid != steamPid) return RegistrationFact::Unknown;
-    // A canonical Type2 command-line full ID may be reported by the UI as the
-    // tracker's complete short ID. Keep this fact distinct from Exact/Short/
-    // ReportedAlias; the common guard above already binds both held PIDs.
+    // Only QAM may consume these split roles. Neither result maps a shortcut
+    // to a native app for Running, recovery or any other Steam operation.
+    if(lockedForegroundQam&&reported&&nativeTrackerIdentity(tracker)&&fullShortcutIdentity(args.gameId)){
+        if(reported->gameId==args.gameId&&reported->appid==(args.gameId>>32))
+            return RegistrationFact::NativeTrackerShortcutBrowserBoundToHeldGame;
+        if(reported->gameId==tracker.fullGameId&&reported->appid==tracker.appid)
+            return RegistrationFact::NativeBrowserShortcutHostBoundToHeldGame;
+    }
+    // A Type2 host can carry the original full ID while its browser uses the
+    // shortcut AppID or a base app registration. Neither UI ID is the card's
+    // identity. Only the exact host full ID and both held PIDs link these roles.
     if (reported && reported->appid &&
         (tracker.fullGameId >> 32) == tracker.appid &&
         (tracker.fullGameId & 0xffffffffULL) == 0x02000000ULL &&
-        args.gameId == tracker.fullGameId && reported->gameId == tracker.appid &&
-        (reported->appid == tracker.appid ||
-            reported->appid == (tracker.appid & 0xffffffU)))
-        return RegistrationFact::CanonicalFullIdReportedShortBoundToHeldGame;
+        args.gameId == tracker.fullGameId) {
+        if (reported->gameId == tracker.appid &&
+            (reported->appid == tracker.appid || reported->appid == (tracker.appid & 0xffffffU)))
+            return RegistrationFact::CanonicalFullIdReportedShortBoundToHeldGame;
+        if (reported->appid <= 0xffffffU && reported->gameId == reported->appid)
+            return RegistrationFact::CanonicalFullIdReportedBaseBoundToHeldGame;
+    }
     if (reported && (!reported->appid || !reported->gameId ||
         args.gameId != reported->gameId)) return RegistrationFact::Unknown;
     if (argumentsMatch(args, gamePid, steamPid, tracker.appid, tracker.fullGameId)) {
@@ -349,7 +370,8 @@ public:
     // Cache invalidation fact only. No tracker cache or UI/CM account is created.
     std::uint64_t accountEpoch() const noexcept { return request_->expected_->accountEpoch; }
     HostInspection inspectHost(DWORD hostPid, const TrackerIdentity& tracker,
-        const std::optional<ReportedRegistration>& reported = std::nullopt) const;
+        const std::optional<ReportedRegistration>& reported = std::nullopt,
+        bool lockedForegroundQam = false, bool pinOlderInstance = false) const;
 };
 
 class OverlayHostLease final {
@@ -388,10 +410,12 @@ struct HostInspection {
     RegistrationFact fact = RegistrationFact::Unknown;
     HostRejection rejection = HostRejection::RequestNotCurrent;
     std::shared_ptr<OverlayHostLease> hostLease;
+    // Exclusion only: an older process cannot acquire an OverlayHostLease.
+    std::shared_ptr<const detail::Handle> olderInstance;
 };
 
 inline HostInspection ProcessLease::inspectHost(DWORD hostPid, const TrackerIdentity& tracker,
-    const std::optional<ReportedRegistration>& reported) const {
+    const std::optional<ReportedRegistration>& reported, bool lockedForegroundQam, bool pinOlderInstance) const {
     HostInspection out;
     out.tracker = tracker;
     out.reportedRegistration = reported;
@@ -413,7 +437,11 @@ inline HostInspection ProcessLease::inspectHost(DWORD hostPid, const TrackerIden
     if (!detail::alive(host.value)) return reject(HostRejection::HostUnavailable);
     out.hostWitness = { GetProcessId(host.value), detail::birth(host.value), detail::image(host.value) };
     if (out.hostWitness.pid != hostPid || !detail::complete(out.hostWitness)) return reject(HostRejection::HostIdentityMismatch);
-    if (out.hostWitness.created < game.created || out.hostWitness.created < steam.created) return reject(HostRejection::HostBirthMismatch);
+    if (out.hostWitness.created < game.created || out.hostWitness.created < steam.created) {
+        if (pinOlderInstance && out.hostWitness.created >= steam.created && current())
+            out.olderInstance = std::make_shared<const detail::Handle>(std::move(host));
+        return reject(HostRejection::HostBirthMismatch);
+    }
     if (!samePath(out.hostWitness.image, root + L"\\gameoverlayui64.exe") &&
         !samePath(out.hostWitness.image, root + L"\\gameoverlayui.exe")) return reject(HostRejection::HostPathMismatch);
     out.parentPid = detail::parent(host.value);
@@ -425,7 +453,7 @@ inline HostInspection ProcessLease::inspectHost(DWORD hostPid, const TrackerIden
     if (!out.rawCommandLine) return reject(HostRejection::CommandLineUnavailable);
     out.parsedArguments = arguments(*out.rawCommandLine);
     if (!out.parsedArguments) return reject(HostRejection::ArgumentsInvalid);
-    out.fact = registrationFact(*out.parsedArguments, game.pid, steam.pid, tracker, reported);
+    out.fact = registrationFact(*out.parsedArguments, game.pid, steam.pid, tracker, reported, lockedForegroundQam);
     if (out.fact == RegistrationFact::Unknown) return reject(HostRejection::RegistrationUnknown);
     if (!current() || !detail::alive(host.value)) return reject(HostRejection::RequestNotCurrent);
     out.hostLease = std::shared_ptr<OverlayHostLease>(new OverlayHostLease(request_, out.hostWitness, std::move(host)));

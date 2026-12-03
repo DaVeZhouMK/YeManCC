@@ -13,6 +13,1272 @@ from log_lane_audit import module_profile_preparation_evidence, MODULE_PROFILE_P
 from log_lane_audit import export_copy_failure_record, export_copy_failure_evidence, export_operation_record
 from log_lane_audit import buffered_native_sink_evidence, BUFFERED_NATIVE_SINKS, BUFFERED_NATIVE_FAILURE_STAGES
 from log_lane_audit import cost_retention_evidence, InputSourceReadbackEvidence
+from log_lane_audit import restore_controller_boundary_windows
+
+
+class ZipMemberFootprintTests(unittest.TestCase):
+    def test_outer_members_count_duplicate_names_without_claiming_nested_native_lane(self):
+        from log_lane_audit import zip_member_footprint
+        import warnings
+
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, 'w', compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr('native-lifecycle.log', b'a' * 1000, compress_type=zipfile.ZIP_STORED)
+            with warnings.catch_warnings():
+                warnings.filterwarnings('ignore', message='Duplicate name:')
+                z.writestr('native-lifecycle.log', b'b' * 1000)
+            z.writestr('steam/native-lifecycle.log', b'c' * 1024)
+            z.writestr('input-host-cost.log', b'd' * 3000)
+            z.writestr('steam/', b'', compress_type=zipfile.ZIP_STORED)
+        with zipfile.ZipFile(data) as z:
+            infos = z.infolist()
+            report = zip_member_footprint(infos, len(data.getvalue()))
+            self.assertEqual(report['entryCount'], 5)
+            self.assertEqual(report['uncompressedBytes'], 6024)
+            self.assertEqual(report['groups']['native-low']['entryCount'], 2)
+            self.assertEqual(report['groups']['native-low']['uncompressedBytes'], 2000)
+            self.assertEqual(report['groups']['external']['uncompressedBytes'], 1024)
+            self.assertEqual(report['groups']['host-detail']['uncompressedBytes'], 3000)
+            self.assertEqual(report['groups']['directory']['compressedBytes'], 0)
+            self.assertEqual(report['compressedBytes'], sum(i.compress_size for i in infos))
+            self.assertGreater(report['zipBytesMinusDeclaredCompressedBytes'], 0)
+            largest = report['largestCompressedEntries']
+            self.assertEqual((largest[0]['archiveEntryOccurrence'], largest[0]['compressedBytes']), (0, 1000))
+            self.assertEqual([r['archiveEntryOccurrence'] for r in largest if r['file'] == 'native-lifecycle.log'], [0, 1])
+            raw = report['largestUncompressedEntries']
+            self.assertEqual((raw[0]['file'], raw[0]['uncompressedBytes'], raw[0]['compressionMethod']),
+                             ('input-host-cost.log', 3000, zipfile.ZIP_DEFLATED))
+            self.assertEqual([r['archiveEntryOccurrence'] for r in raw if r['file'] == 'native-lifecycle.log'], [0, 1])
+            self.assertEqual(report['compressionMethods'][str(zipfile.ZIP_STORED)],
+                             {'entryCount': 2, 'uncompressedBytes': 1000, 'compressedBytes': 1000})
+            self.assertEqual(report['compressionMethods'][str(zipfile.ZIP_DEFLATED)],
+                             {'entryCount': 3, 'uncompressedBytes': 5024,
+                              'compressedBytes': report['compressedBytes'] - 1000})
+            self.assertIsNone(zip_member_footprint(infos, None)['zipBytesMinusDeclaredCompressedBytes'])
+            self.assertIsNone(zip_member_footprint(infos, 0)['zipBytesMinusDeclaredCompressedBytes'])
+
+    def test_volume_rankings_join_to_audited_member_even_when_first_is_empty(self):
+        import warnings
+
+        event = 'system-xinput-readback'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'duplicate.zip'
+            with zipfile.ZipFile(path, 'w') as archive, warnings.catch_warnings():
+                warnings.filterwarnings('ignore', message='Duplicate name:')
+                archive.writestr('native-lifecycle.log', b'')
+                archive.writestr('native-lifecycle.log', b'{"event":"system-xinput-readback","reason":"buttons-change"}\n')
+            report = audit_zip(path, {'baseEvents': [event]})
+        finding, = report['violations']
+        for ranking in ('largestCompressedEntries', 'largestUncompressedEntries'):
+            volume, = report['zipMemberFootprint'][ranking]
+            self.assertEqual((volume['file'], volume['archiveEntryOccurrence']),
+                             (finding['file'], finding['archiveEntryOccurrence']))
+            self.assertEqual(volume['archiveEntryOccurrence'], 1)
+
+
+class ResidentContentOverlapTests(unittest.TestCase):
+    def test_exact_root_member_overlap_is_separate_by_lane_and_zip_identity(self):
+        from log_lane_audit import cross_archive_resident_content
+
+        raw = b'{"eventName":"oem.power-boundary"}\r\n'
+        with tempfile.TemporaryDirectory() as directory:
+            reports = []
+            for i in range(2):
+                path = Path(directory) / f'{i}.zip'
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr('fan-host-fault.log', raw)
+                    archive.writestr('frontend-trace.log', raw if i == 0 else raw + b'{}\n')
+                    archive.writestr('nested/fan-host-fault.log', raw)
+                    archive.writestr('native-detail.log', raw)
+                    archive.writestr('native-lifecycle.log', b'')
+                reports.append(audit_zip(path, {'baseEvents': []}))
+            summary = cross_archive_resident_content([reports[0], *reports])
+        self.assertEqual(summary['distinctVerifiedZipInputs'], 2)
+        self.assertEqual(summary['memberCopies'], 4)
+        self.assertEqual(summary['distinctMemberContents'], 3)
+        self.assertEqual(summary['extraIdenticalMemberBytes'], len(raw))
+        group, = summary['largestSharedContents']
+        self.assertEqual((group['lane'], group['copies'], group['distinctZipCount']), ('fan-host-fault', 2, 2))
+        self.assertEqual(group['memberSha256'], hashlib.sha256(raw).hexdigest())
+
+
+class WindowsDeadlineCaptureTailTests(unittest.TestCase):
+    def test_only_complete_consistent_intervals_contribute_to_remainder(self):
+        from log_lane_audit import windows_deadline_query_phase_summary
+
+        def sample(job, capture_call):
+            def wrapped(state, **reported):
+                return dict(value=dict(state=state, reported=reported))
+
+            return dict(observation=dict(state='capture-deadline', currentQuery={'elapsedMs': 10020},
+                                         currentQueryPhasesMs=dict(preparation=2, captureCall=capture_call,
+                                                                   setupThroughResume=3, captureLoop=10000)),
+                        currentDeadlineObservations=dict(
+                            deadlineJobAccounting=job,
+                            deadlineRootAccounting=wrapped('reported-query-failure', elapsedMs=0),
+                            commandCaptureFinalization=wrapped('reported-post-capture-api-returns',
+                                                               jobTerminationElapsedMs=2, rootWaitElapsedMs=1)))
+
+        job = dict(value=dict(state='reported-job-accounting', reported={'elapsedMs': 1}))
+        view = windows_deadline_query_phase_summary([sample(job, 10010), sample(None, 10010), sample(job, 10006)])
+        self.assertEqual(view['captureTailTimingCoverage'], {'accounted': 1, 'incomplete-or-conflicting': 1,
+                                                            'sum-exceeds-capture-remainder': 1})
+        self.assertEqual(view['milliseconds']['captureSampleAndFinalizationMs'], dict(observations=1, min=4, max=4))
+        self.assertEqual(view['milliseconds']['captureOutsideMeasuredSegmentsMs'], dict(observations=1, min=3, max=3))
+
+
+class LaneBaselineTests(unittest.TestCase):
+    def test_baseline_compares_per_zip_findings_and_duplicate_inputs(self):
+        from log_lane_audit import compare_lane_audit_baseline
+
+        def archive(letter, violations=(), warnings=()):
+            return dict(zipSha256=letter * 64, violations=[{'line': n} for n in violations],
+                        coverageWarnings=[{'line': n} for n in warnings])
+
+        a, b = archive('a', [1, 2]), archive('b', warnings=[3])
+        baseline = dict(archives=[a, b, a])
+        reordered = dict(archives=[b, a, archive('a', [2, 1])])
+        self.assertEqual(compare_lane_audit_baseline(reordered, baseline)['state'], 'matches')
+        diff = compare_lane_audit_baseline(dict(archives=[archive('a', [1, 3]), archive('c')]), baseline)
+        self.assertEqual((diff['state'], diff['added'], diff['removed']), ('changed', ['c' * 64], ['b' * 64]))
+        change, = diff['changed']
+        self.assertEqual((change['zipSha256'], change['fields']), ('a' * 64, ['violations', 'coverageWarnings']))
+        self.assertEqual(change['inputCopies'], {'baseline': 2, 'current': 1})
+        self.assertEqual(change['findingDeltas']['violations']['added']['examples'], [{'copies': 1, 'line': 3}])
+        self.assertEqual(change['findingDeltas']['violations']['removed']['copies'], 3)
+        paired = compare_lane_audit_baseline(dict(archives=[archive('a', [1], [4]), archive('a', [2], [3])]),
+                                            dict(archives=[archive('a', [1], [3]), archive('a', [2], [4])]))
+        self.assertEqual(paired['state'], 'changed')
+        self.assertTrue(paired['changed'][0]['pairedFindingsChangedWithoutFieldDifferences'])
+        self.assertEqual(paired['changed'][0]['findingDeltas'], {})
+        with self.assertRaisesRegex(ValueError, 'ZIP SHA-256'):
+            compare_lane_audit_baseline(dict(archives=[{}]), baseline)
+
+
+class NativeLaneCoverageCohortTests(unittest.TestCase):
+    def test_native_volume_counts_distinct_zips_and_reports_missing_coverage(self):
+        from log_lane_audit import native_lane_coverage_cohort
+
+        payload = b'{"event":"boot"}\n'
+        with tempfile.TemporaryDirectory() as directory:
+            reports = []
+            for i in range(3):
+                path = Path(directory) / f'capture-{i}.zip'
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.comment = bytes([i])
+                    archive.writestr('native-lifecycle.log', payload)
+                    if i == 1:
+                        archive.writestr('native-detail.log.1', b'invalid\n')
+                reports.append(audit_zip(path, {'baseEvents': ['boot']}))
+        first, second, legacy = reports
+        legacy['zipMemberFootprint'].pop('nativeMemberBytesByAuditCoverage')
+        coverage = native_lane_coverage_cohort([first, first, second, legacy])['nativeMemberBytesByAuditCoverage']
+        self.assertEqual(coverage['zipCountsByAvailability'], {'reported': 2, 'unavailable': 1})
+        self.assertEqual(coverage['lanes'], {
+            'native-low': {'parsed': {'entryCount': 2, 'uncompressedBytes': 2 * len(payload),
+                                      'compressedBytes': 2 * len(payload)}},
+            'native-detail': {'contains-uninterpreted-lines': {
+                'entryCount': 1, 'uncompressedBytes': 8, 'compressedBytes': 8}},
+        })
+        old_first = {**first, 'zipMemberFootprint': {}}
+        field = 'nativeMemberBytesByAuditCoverage'
+        for inputs in ([old_first, first, second, legacy], [first, old_first, second, legacy]):
+            self.assertEqual(native_lane_coverage_cohort(inputs)[field], coverage)
+        conflict = json.loads(json.dumps(first))
+        conflict['zipMemberFootprint'][field]['lanes']['native-low']['parsed']['uncompressedBytes'] += 1
+        for inputs in ([old_first, first, conflict, second], [conflict, first, old_first, second]):
+            view = native_lane_coverage_cohort(inputs)[field]
+            self.assertEqual(view['zipCountsByAvailability'], {'reported': 1, 'conflicting': 1})
+            self.assertEqual(view['lanes'], second['zipMemberFootprint'][field]['lanes'])
+
+    def test_hidhide_writer_coverage_counts_distinct_low_member_contents(self):
+        from log_lane_audit import native_lane_coverage_cohort
+
+        coverage = {'state': 'retained-members-parsed'}
+        unknown = 'reported-owned-settlement-command-unknown'
+        resident = 'reported-resident-receipt'
+        def member(name, digest, state, rows):
+            return dict(file=name, nativeLowMemberSha256=digest,
+                        hidHideWriterLaneCoverage={'states': {state: {'rows': rows, 'bytes': rows * 20}}})
+        def archive(sha, *files):
+            return dict(zipSha256=sha, files=files, coverageWarnings=[], commonEvidence=dict(
+                        nativeLowParseCoverage=coverage, nativeDetailParseCoverage=coverage))
+
+        first = archive('zip1', member('native-lifecycle.log', 'a', unknown, 10))
+        second = archive('zip2', member('native-lifecycle.log.1', 'a', unknown, 10),
+                         member('native-lifecycle.log', 'b', resident, 2),
+                         member('native-lifecycle.log.2', None, unknown, 3),
+                         member('native-detail.log', 'c', resident, 3),
+                         member('nested/native-lifecycle.log', 'd', unknown, 3))
+        view = native_lane_coverage_cohort([first, second, first])['hidHideWriterCoverageByMemberContent']
+        self.assertEqual(view['memberCounts'], {'distinct-content': 2, 'identical-copies': 1,
+                                               'without-content-identity': 1})
+        self.assertEqual(view['rowsByState'], {unknown: 10, resident: 2})
+        self.assertEqual(view['bytesByState'], {unknown: 200, resident: 40})
+
+        def measured(digest, gaps):
+            row = member('native-lifecycle.log.1', digest, unknown, 10)
+            row['hidHideWriterLaneCoverage']['unknownOwnedSettlementCadence'] = dict(pairsByChildBirthGap=gaps)
+            return row
+
+        mixed = [first, second, archive('zip3', measured('a', {'within-250ms': 4}), measured('b', {}),
+                 measured('c', {'over-250ms': 2})), archive('zip4', measured('a', {'within-250ms': 4}),
+                 measured('c', {'over-250ms': 3}), member('native-lifecycle.log', 'd', unknown, 2))]
+        for batch in (mixed, mixed[::-1]):
+            counts = native_lane_coverage_cohort(batch)['hidHideWriterCoverageByMemberContent']['unknownOwnedSettlementCadence']
+            self.assertEqual(counts['memberCounts'], {'with-pairs': 1, 'no-comparable-pairs': 1,
+                                                     'conflicting-reports': 1, 'not-reported': 1})
+            self.assertEqual(counts['pairsByChildBirthGap'], {'within-250ms': 4})
+
+    def test_tdp_parse_coverage_distinguishes_missing_bad_crc_and_malformed_lanes(self):
+        from log_lane_audit import native_lane_coverage_cohort
+
+        readable = b'{"event":"tdp.request"}\n'
+        broken = b'{"uniqueCrcFixture":true}\n'
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'tdp.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('tdp.prev.log', readable)
+                archive.writestr('tdp.log.2', broken)
+                archive.writestr('tdp-detail.log', readable + b'{"short":\n')
+                archive.writestr('steam/tdp-detail.log.3', b'{"short":\n')
+                archive.writestr('tdp-detail.log.pending', b'{"short":\n')
+            raw = path.read_bytes()
+            self.assertEqual(raw.count(broken), 1)
+            path.write_bytes(raw.replace(broken, broken.replace(b'true', b'null'), 1))
+            report = audit_zip(path, {'baseEvents': []})
+            absent = Path(folder) / 'absent.zip'
+            with zipfile.ZipFile(absent, 'w') as archive:
+                archive.writestr('steam/tdp.log', readable)
+            missing = audit_zip(absent, {'baseEvents': []})
+        coverage = report['commonEvidence']['tdpLaneParseCoverage']
+        low, detail = coverage['tdp-low'], coverage['tdp-detail']
+        self.assertEqual((low['state'], low['listedMembers'], low['uninspectedMembers'], low['jsonObjectRows']),
+                         ('root-members-uninspected', 2, 1, 1))
+        self.assertEqual((detail['state'], detail['listedMembers'], detail['uninterpretedPhysicalLines']),
+                         ('uninterpreted-physical-lines', 1, 1))
+        cohort = native_lane_coverage_cohort([report, report, missing])
+        self.assertEqual(cohort['tdpParseStateCountsByLane'], {
+            'tdp-low': {'root-members-uninspected': 1, 'no-root-tdp-member': 1},
+            'tdp-detail': {'uninterpreted-physical-lines': 1, 'no-root-tdp-member': 1}})
+
+    def test_tdp_malformed_witnesses_count_distinct_bytes_and_unlisted_rows(self):
+        from log_lane_audit import native_lane_coverage_cohort
+
+        def archive(sha, name, hashes, unlisted, *, eof=0, **flags):
+            coverage = {'state': 'retained-members-parsed'}
+            warning = dict(file=name, validObjectRows=1, **flags, invalidLineByteEvidence=dict(
+                observations=[{'rawLineSha256': digest} for digest in hashes], rowsNotListed=unlisted))
+            warning['tailBoundary'] = dict(invalidNonTailRows=len(hashes) + unlisted - eof,
+                                           invalidUnterminatedEofRows=eof)
+            return dict(zipSha256=sha, commonEvidence=dict(nativeLowParseCoverage=coverage,
+                        nativeDetailParseCoverage=coverage), coverageWarnings=[warning], files=[])
+
+        first = archive('a', 'tdp-detail.log', ['1', '2'], 3)
+        first['coverageWarnings'][0]['invalidLineByteEvidence']['observations'][0].update(
+            terminatedByLf=True, unterminatedEndOfFile=False)
+        first['commonEvidence']['tdpDetailStagedParseComparison'] = {'state': 'counts-agree'}
+        rotated = archive('b', 'tdp-detail.1.log', ['1'], 0, eof=1)
+        rotated['coverageWarnings'][0]['invalidLineByteEvidence']['observations'][0].update(
+            terminatedByLf=False, unterminatedEndOfFile=True)
+        rotated['commonEvidence']['tdpDetailSourceReadDigest'] = {'state': 'matches'}
+        rotated['commonEvidence']['bufferedNativeSinkEvidence'] = dict(sinks=[dict(file='tdp-detail.log',
+            tailSeparatorEvidence=dict(state='reported-separator-flushed', offsetMatchState='multiple-candidate-matches'))])
+        view = native_lane_coverage_cohort([first, first, rotated,
+                                           archive('c', 'tdp.log', ['3'], 1),
+                                           archive('d', 'tdp-detail.log', ['4'], 1, containerOnly=True)])
+        coverage = view['tdpDetailMalformedWitnessCoverage']
+        self.assertEqual((coverage['listedRows'], coverage['distinctLineContents'], coverage['rowsNotListed']), (3, 2, 3))
+        expected_boundaries = {'lf-delimited': 1, 'unterminated-eof': 1, 'unverified': 1}
+        self.assertEqual(coverage['listedRowsByBoundary'], expected_boundaries)
+        self.assertEqual(coverage['distinctLineContentsByBoundary'], expected_boundaries)
+        self.assertEqual(coverage['distinctContentsSeenInBothKnownBoundaries'], 1)
+        self.assertEqual(coverage['invalidRowsByBoundary'], {'lf-delimited': 5, 'unterminated-eof': 1})
+        self.assertEqual(coverage['affectedZipCountsBySeparatorEvidence'],
+                         {'not-reported': 1, 'multiple-candidate-matches': 1})
+        self.assertEqual(coverage['affectedZipCountsByActiveSourceReadEvidence'],
+                         {'source-read-comparison-not-reported': 1, 'rotated-only-malformed-rows': 1})
+        self.assertEqual(coverage['activeMalformedRowCopiesBySourceReadEvidence'],
+                         {'source-read-comparison-not-reported': 5})
+        self.assertEqual(coverage['activeAffectedZipCountsByStageEvidence'], [dict(
+            sourceRead='source-read-comparison-not-reported', stagedParse='counts-agree',
+            stagedDigest='not-reported', zips=1)])
+        self.assertEqual(view['tdpDetailSeparatorSuffixCoverage']['zipCountsByObservedMalformedRows'], {
+            'with-malformed-rows': {'not-reported': 1, 'legacy-offset-only': 1},
+            'without-observed-malformed-rows': {'not-reported': 2}})
+
+    def test_tdp_separator_candidates_do_not_transfer_receipts_to_identical_lines(self):
+        from log_lane_audit import native_lane_coverage_cohort
+
+        def archive(sha, name, suffix=None, *, receipt=True):
+            coverage = {'state': 'retained-members-parsed'}
+            digest = 'a' * 64
+            key = dict(file=name, line=2, archiveEntryOccurrence=0)
+            warning = dict(file=name, validObjectRows=1, tailBoundary=dict(
+                invalidNonTailRows=1, invalidUnterminatedEofRows=0),
+                invalidLineByteEvidence=dict(observations=[dict(rawLineSha256=digest)]))
+            sinks = []
+            if receipt:
+                separator = dict(state='reported-separator-flushed', offsetMatchState='one-candidate-match',
+                                 offsetMatches=[dict(**key, rawLineSha256=digest)])
+                if suffix is not None:
+                    separator['precedingBytesComparison'] = dict(state='reported', matchState='one-candidate-match',
+                        candidates=[dict(**key, state=suffix)])
+                sinks = [dict(file='tdp-detail.log', tailSeparatorEvidence=separator)]
+            return dict(zipSha256=sha, commonEvidence=dict(nativeLowParseCoverage=coverage,
+                        nativeDetailParseCoverage=coverage, bufferedNativeSinkEvidence=dict(sinks=sinks)),
+                        coverageWarnings=[warning], files=[])
+
+        legacy = archive('1', 'tdp-detail.log')
+        matched = archive('2', 'tdp-detail.log.1', 'matches')
+        copied = archive('3', 'tdp-detail.log.2', receipt=False)
+        view = native_lane_coverage_cohort([legacy, legacy, matched, copied])
+        self.assertEqual(view['tdpDetailSeparatorCandidatesByLineContent']['rows'], [dict(
+            rawLineSha256='a' * 64, listedRowCopies=3,
+            candidateZipCountsBySuffixState={'legacy-offset-only': 1, 'matches': 1})])
+
+    def test_rog_selection_gaps_deduplicate_members_across_distinct_zips(self):
+        from log_lane_audit import native_lane_coverage_cohort
+
+        def archive(sha, digest, state):
+            coverage = {'state': 'retained-members-parsed'}
+            return dict(zipSha256=sha, commonEvidence=dict(nativeLowParseCoverage=coverage,
+                        nativeDetailParseCoverage=coverage), coverageWarnings=[], files=[dict(
+                        nativeLowMemberSha256=digest, rogTreeNoiseLaneEvidence=dict(lane='native-low',
+                        rowsBySelection={state: 2, 'resident': 3}, retainedRawLineBytesBySelection={state: 30}))])
+
+        first = archive('a', '1', 'no-selection-fields')
+        view = native_lane_coverage_cohort([first, first, archive('b', '1', 'no-selection-fields'),
+                                           archive('c', '2', 'invalid-selection-fields'),
+                                           archive('d', None, 'no-selection-fields')])
+        counts = view['rogTreeSelectionCoverageByMemberContent']
+        self.assertEqual(counts['memberCounts'], {'distinct-content': 2, 'identical-copies': 1,
+                                                 'without-content-identity': 1})
+        self.assertEqual(counts['rowsByState'], {'no-selection-fields': 2, 'invalid-selection-fields': 2})
+        self.assertEqual(counts['bytesByState'], {'no-selection-fields': 30, 'invalid-selection-fields': 30})
+
+
+    def test_touchpad_low_volume_excludes_unidentified_members_and_exact_copies(self):
+        from log_lane_audit import native_lane_coverage_cohort
+
+        def member(name, digest, state, rows, size, **metadata):
+            return dict(file=name, nativeLowMemberSha256=digest, **metadata,
+                        screenTouchpadLaneCoverage=dict(states={state: dict(rows=rows, bytes=size)}))
+
+        def archive(sha, *members):
+            coverage = {'state': 'retained-members-parsed'}
+            return dict(zipSha256=sha, commonEvidence=dict(nativeLowParseCoverage=coverage,
+                        nativeDetailParseCoverage=coverage), coverageWarnings=[], files=members)
+
+        low = 'native-lifecycle.log'
+        first = archive('a', member(low, '1', 'unmarked-read', 2, 30))
+        second = archive('b', member(low + '.1', '1', 'unmarked-read', 2, 30),
+                         member(low, '2', 'settings-receipt', 1, 50),
+                         member(low + '.2', None, 'unmarked-read', 8, 60),
+                         member(low, '4', 'unmarked-read', 7, 55, containerOnly=True),
+                         member('nested/' + low, '5', 'unmarked-read', 7, 55),
+                         member('native-detail.log', '6', 'reported-repeat-read', 5, 90))
+        result = native_lane_coverage_cohort([first, first, second])['screenTouchpadLowCoverageByMemberContent']
+        self.assertEqual(result['memberCounts'], {'distinct-content': 2, 'identical-copies': 1,
+                                                  'without-content-identity': 1})
+        self.assertEqual(result['states'], {'unmarked-read': {'rows': 2, 'bytes': 30},
+                                            'settings-receipt': {'rows': 1, 'bytes': 50}})
+
+    def test_rog_line_coverage_distinguishes_copies_and_missing_witnesses(self):
+        from log_lane_audit import native_lane_coverage_cohort
+
+        def warning(file, digests, unlisted=0, **metadata):
+            return dict(file=file, kind='device-tree-lane-selection-unverified', **metadata,
+                        rawLineWitnesses=dict(rows=[dict(rawLineSha256=digest) for digest in digests],
+                                              rowsNotListed=unlisted))
+
+        def archive(sha, *warnings):
+            coverage = {'state': 'retained-members-parsed'}
+            return dict(zipSha256=sha, commonEvidence=dict(nativeLowParseCoverage=coverage,
+                        nativeDetailParseCoverage=coverage), coverageWarnings=warnings, files=[])
+
+        first = archive('a', warning('native-lifecycle.log', ['1', '2'], 3))
+        rotated = archive('b', warning('native-detail.log.1', ['1']),
+                          dict(file='native-lifecycle.log.1', kind='device-tree-lane-selection-unverified',
+                               counts={'no-selection-fields': 4, 'invalid-selection-fields': 1}),
+                          warning('native-detail.log', ['3'], 6, containerOnly=True),
+                          warning('nested/native-detail.log', ['4'], 7))
+        view = native_lane_coverage_cohort([first, first, rotated])['rogTreeSelectionCoverageByLineContent']
+        self.assertEqual({key: value for key, value in view.items() if key not in ('scope', 'byLane')}, dict(
+            listedRows=3, distinctLineContents=2, rowsNotListed=3, warningsWithoutWitnesses=1,
+            knownRowsWithoutWitnesses=5, lineContentsInBothLanes=1))
+        self.assertEqual(view['byLane'], {
+            'root-native-low': dict(listedRows=2, distinctLineContents=2, rowsNotListed=3,
+                                    warningsWithoutWitnesses=1, knownRowsWithoutWitnesses=5),
+            'root-native-detail': dict(listedRows=1, distinctLineContents=1, rowsNotListed=0,
+                                       warningsWithoutWitnesses=0, knownRowsWithoutWitnesses=0)})
+
+
+class InlineExportWallTests(unittest.TestCase):
+    def test_inline_windows_report_is_counted_once_in_export_wall(self):
+        from log_lane_audit import (export_checkpoint_wall_lower_bound,
+                                    export_checkpoint_wall_terminal_comparison,
+                                    windows_sleep_scheduling_record)
+
+        phases = dict(flush=1, steamDiscovery=2, cachedStateAndFileDiscovery=3,
+                      windowsReportAndRemainingState=12, manifestWrite=2)
+        receipt = {'exportPhaseTiming': dict(
+                       completedTickMs='120', evidenceBuildFailures=0,
+                       scope='completed-pre-snapshot-phases;current-export-archive-and-terminal-not-yet-observed'),
+                   'windowsSleepScheduling': dict(schema=1, scope='export-wall-intervals;may-overlap',
+                       mode='inline-launch-fallback', reportAdapterMs=9, remainingStateMs=3,
+                       overlapMs=0, joinMs=0)}
+        phase_timing = dict(state='reported-completed-phases', unrecognisedPhaseCount=0, elapsedMs=phases)
+        transaction = dict(preSnapshotPhaseTiming=phase_timing, operation={'reported': {'startedTickMs': '100'}},
+                           windowsSleepScheduling=windows_sleep_scheduling_record(receipt, phases))
+        boundary = dict(timingState='reported-pre-tar-checkpoint', attempt=1, completedStepElapsedMs={'sourceSnapshot': 4})
+        bound = export_checkpoint_wall_lower_bound(receipt, transaction, boundary)
+        self.assertEqual(bound['lowerBoundMs'], 24)
+        self.assertEqual(bound['windowsReportInline']['otherCompletedWallMs'], 15)
+        self.assertNotIn('windowsReportJoin', bound)
+        view = dict(state='terminal-not-observed', terminal=None, archiveTiming=None)
+        checkpoint = export_checkpoint_wall_terminal_comparison(bound, phases, view, None)
+        self.assertEqual(checkpoint['checkpointOnly'], dict(lowerBoundMs=24, archiveThroughCheckpointMs=4,
+                         reportJoinMs=None, inlineReportMs=9, preSnapshotOutsideReportComponentMs=11))
+        terminal = dict(reported={'exportElapsedMs': 30}, phaseTiming=phase_timing)
+        view = dict(state='reported', terminal=terminal, archiveTiming=None)
+        full = export_checkpoint_wall_terminal_comparison(bound, phases, view, None)
+        self.assertEqual(full['windowsReportInlineShareOfNativeExport']['remainingNativeWallMs'], 21)
+        self.assertNotIn('windowsReportJoinShareOfNativeExport', full)
+        terminal['reported']['exportElapsedMs'] = 23
+        conflict = export_checkpoint_wall_terminal_comparison(bound, phases, view, None)
+        self.assertNotIn('windowsReportInlineShareOfNativeExport', conflict)
+
+    def test_checkpoint_rejects_disagreeing_native_and_carried_elapsed(self):
+        from log_lane_audit import export_checkpoint_wall_terminal_comparison
+
+        phases = {'windowsReportAndRemainingState': 12}
+        phase_timing = dict(state='reported-completed-phases', elapsedMs=phases)
+        bound = dict(state='reported-lower-bound', lowerBoundMs=24, archiveThroughCheckpointMs=4,
+                     attempt=1, firstAttemptTotalIncludingRetryDelayMs=None, windowsReportJoin={'elapsedMs': 9})
+        native = dict(reported=dict(exportElapsedMs=30, archiveElapsedMs=8), phaseTiming=phase_timing)
+        for total, archive in ((30, 8), (31, 8), (30, 9), (31, 9), (30, None)):
+            with self.subTest(total=total, archive=archive):
+                reported = {'exportElapsedMs': total}
+                if archive is not None:
+                    reported['archiveElapsedMs'] = archive
+                carry = dict(reported=reported, phaseTiming=phase_timing)
+                view = dict(state='terminal-in-another-archive', terminal=native, archiveTiming=None,
+                            precedingCarryFromOtherArchive={'core': {'terminal': carry}})
+                comparison = export_checkpoint_wall_terminal_comparison(bound, phases, view, None)
+                expected = []
+                if total != 30:
+                    expected.append('terminal-sources-disagree-on-export-elapsed')
+                if archive == 9:
+                    expected.append('terminal-sources-disagree-on-archive-elapsed')
+                self.assertEqual(comparison['conflicts'], expected)
+                self.assertEqual(comparison['state'], 'conflicting-report' if expected else 'reported-timings-compatible')
+                self.assertEqual('windowsReportJoinShareOfNativeExport' in comparison, not expected)
+                self.assertEqual(len(comparison['terminalElapsedMsBySource']), 2)
+
+
+class AuditInputCountsTests(unittest.TestCase):
+    def test_duplicate_archives_do_not_inflate_distinct_counts_or_hide_unknown_inputs(self):
+        from log_lane_audit import audit_input_counts
+
+        known = dict(zipSha256='a' * 64, violations=[{}], coverageWarnings=[{}, {}])
+        clean = dict(zipSha256='b' * 64, violations=[], coverageWarnings=[])
+        unknown = dict(zipSha256=None, violations=[], coverageWarnings=[{}])
+        self.assertEqual(audit_input_counts([known, clean, dict(known), unknown, dict(unknown)]), {
+            'allInputs': dict(archives=5, violations=2, coverageWarnings=6),
+            'distinctZipInputs': dict(archives=2, violations=1, coverageWarnings=2),
+            'duplicateZipInputs': dict(archives=1, violations=1, coverageWarnings=2),
+            'inputsWithoutZipIdentity': dict(archives=2, violations=0, coverageWarnings=2),
+        })
+
+
+class ForegroundEmptyHelperIdentityTests(unittest.TestCase):
+    def test_only_unambiguous_marker_restores_four_empty_strings(self):
+        from log_lane_audit import (FOREGROUND_HELPER_IDENTITY_FIELDS, native_foreground_helper_record,
+                                    restore_foreground_empty_helper_identity)
+        marker = 'foregroundEmptyHelperIdentityV1'
+        for event in ('native-foreground-isolation', 'msi-native-foreground-isolation'):
+            raw = {'event': event, marker: 1}
+            expanded, state = restore_foreground_empty_helper_identity(raw)
+            self.assertEqual(state, 'restored')
+            self.assertEqual(expanded, {**raw, **dict.fromkeys(FOREGROUND_HELPER_IDENTITY_FIELDS, '')})
+            self.assertEqual(native_foreground_helper_record(raw)['helperEmptyIdentity'], {'state': 'restored'})
+            for key in FOREGROUND_HELPER_IDENTITY_FIELDS:
+                conflict = {**raw, key: None}
+                self.assertEqual(restore_foreground_empty_helper_identity(conflict), (conflict, 'conflicting-fields'))
+        for raw in ({'event': 'native-foreground-isolation', marker: True}, {'event': 'other', marker: 1}):
+            self.assertEqual(restore_foreground_empty_helper_identity(raw), (raw, 'invalid-marker'))
+        legacy = {'event': 'native-foreground-isolation', 'helperExePath': ''}
+        self.assertEqual(restore_foreground_empty_helper_identity(legacy), (legacy, None))
+
+
+class GamepadRawMaskLaneTests(unittest.TestCase):
+    def test_only_consistent_raw_mask_observations_in_root_low_are_flagged(self):
+        event = 'gamepad-mask-transition-decision'
+        waiting = dict(event=event, branch='none', rawMaskChanged=True, lateHideHookRan=False,
+                       prevMask=0, connectedMask=1, admittedMask=0, live=False, wasConnected=False)
+        retained = dict(waiting, prevMask=3, admittedMask=1, live=True, wasConnected=True)
+        fallback = dict(retained, admittedMask=0)
+        unknown = [dict(waiting, connectedMask=0), dict(waiting, live=True),
+                   dict(waiting, admittedMask=1), dict(waiting, lateHideHookRan=True),
+                   dict(waiting, rawMaskChanged=1), dict(waiting, prevMask=0xffffffff),
+                   dict(waiting, connectedMask=True), dict(waiting, branch='wake'),
+                   {key: value for key, value in waiting.items() if key != 'admittedMask'}]
+
+        def wire(rows):
+            return ''.join(json.dumps(row) + '\n' for row in rows)
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'xinput.zip'
+            low = ('native-lifecycle.log.2', 'native-lifecycle.prev.log')
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in low:
+                    archive.writestr(name, wire([waiting, retained, fallback, *unknown]))
+                archive.writestr('native-detail.log.prev', wire([waiting, retained, fallback]))
+                archive.writestr('nested/native-lifecycle.log', wire([waiting]))
+            result = audit_zip(path, {'baseEvents': []})
+        self.assertCountEqual([(v['file'], v['event'], v['kind'], v['exampleLines'])
+                               for v in result['violations']],
+                              [(name, event, 'known-detail-in-native-low', [1, 2, 3]) for name in low])
+
+
+class MsiReturnDebtLaneTests(unittest.TestCase):
+    def test_qualified_repeat_violates_only_root_resident_members(self):
+        retained = dict(event='msi-claw-return-debt', action='retained', basis='release-unproven',
+                        policy='qualified device-side fact only; retained until readback/xinput-readmission',
+                        where='xinput-readmission', readbackVerified=False, xinputReAdmitted=False,
+                        returnDebtRetained=True, returnDebtEpisodeId=1, nativePid=37, pid=37,
+                        writerProcessCreation100ns='123', powerGeneration=7,
+                        producerPowerGeneration=6, observedPowerGeneration=7, connectedMask=1,
+                        physicalSourceMask=0, admittedMask=0, externalPrioritySourceMask=0,
+                        boardAuthorized=True, externalPrioritySuspended=False, routeDisarmed=True)
+        repeat = dict(retained, returnDebtRepeatSample=True)
+        invalid = (dict(repeat, action='discharged'), dict(repeat, basis='xinput-readmitted'),
+                   dict(repeat, returnDebtRepeatSample=1), dict(repeat, returnDebtRepeatSample=False),
+                   dict(repeat, returnDebtEpisodeId=0), dict(repeat, nativePid=38),
+                   dict(repeat, producerPowerGeneration=False), dict(repeat, observedPowerGeneration=6),
+                   dict(repeat, readbackVerified=0), dict(repeat, xinputReAdmitted=True),
+                   dict(repeat, connectedMask=1 << 32), dict(repeat, routeDisarmed=0),
+                   dict(repeat, where=None), dict(repeat, event='unrelated'))
+
+        def wire(row):
+            return (json.dumps(row) + '\r\n').encode('ascii')
+
+        low = ('native-lifecycle.log', 'native-lifecycle.2.log', 'native-lifecycle.log.previous')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'return-debt.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in (*low, 'native-detail.log.1', 'nested/native-lifecycle.log'):
+                    archive.writestr(name, b'{bad\n' + b''.join(map(wire, (retained, repeat, *invalid))))
+            result = audit_zip(path, {'baseEvents': ['msi-claw-return-debt']})
+        self.assertCountEqual([
+            (row['kind'], row['event'], row['file'], row['archiveEntryOccurrence'], row['exampleLines'],
+             sum(part['bytes'] for part in row['nativeLowFindingWriterFootprint']['buckets'].values()))
+            for row in result['violations']], [
+            ('known-detail-in-native-low', 'msi-claw-return-debt', name, 0, [3], len(wire(repeat))) for name in low])
+
+
+class FrontendResidentLaneTests(unittest.TestCase):
+    def test_resident_observations_and_ambiguous_writer_envelopes_are_distinct(self):
+        notice = dict(event='frontend-trace', where='monitor-notice-lifecycle', severity='trace',
+                      origin='renderer-observation', lane='event', traceParseStatus='parsed',
+                      messageTruncated=False, trace={'stage': 'healthy'}, pid=37)
+        writer = dict(writerEnvelopeSchema=1, writerPid=37, writerProcessCreation100ns='123')
+        calibration = dict(notice, **writer, where='controller-calibration', trace={'stage': 'apply'}, lane='detail')
+        cpu = dict(notice, **dict(writer, writerProcessCreation100ns=None), where='cpu-ccd-visibility', trace={'schema': 1})
+        qualified = (notice, calibration, cpu)
+        invalid = (dict(notice, writerEnvelopeSchema=True), dict(notice, **dict(writer, writerPid=38)),
+                   dict(notice, **dict(writer, writerProcessCreation100ns='0123')), dict(notice, origin='native-receipt'),
+                   dict(notice, messageTruncated=0), dict(notice, trace={}), dict(notice, lane='unknown'))
+        other = (dict(notice, event='frontend-error'), dict(notice, where='controller-preview'))
+
+        def wire(row):
+            return (json.dumps(row) + '\r\n').encode()
+
+        low = 'frontend-trace.log'
+        detail = 'frontend-trace-detail.2.log'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frontend-resident.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr(low, b''.join(wire(dict(row, lane='event')) for row in qualified))
+                for name in (detail, 'frontend-trace-detail.log.previous', 'nested/frontend-trace-detail.log'):
+                    archive.writestr(name, b'{partial\n'+b''.join(map(wire, (*qualified, *invalid, *other))))
+            report = audit_zip(path, {'baseEvents': []})
+        field = 'frontendResidentLaneEvidence'
+        views = {member['file']:member[field] for member in report['files'] if field in member}
+        self.assertEqual(set(views), {low, detail, 'frontend-trace-detail.log.previous'})
+        notice_view = views[detail]['sources']['monitor-notice-lifecycle']
+        self.assertEqual((notice_view['qualifiedRows'], notice_view['legacyPidOnlyRows'], notice_view['unverifiedEnvelopeRows'],
+                          notice_view['unverifiedExampleLines']), (1, 1, len(invalid), list(range(5, 5+len(invalid)))))
+        self.assertEqual(notice_view['writerBuckets']['writer-unresolved'], {'rows': 1, 'bytes': len(wire(notice))})
+        self.assertEqual(views[detail]['sources']['controller-calibration']['writerBuckets']['export-writer-unresolved'],
+                         {'rows': 1, 'bytes': len(wire(calibration))})
+        self.assertCountEqual([(item['kind'], item['file'], item['where'], item['archiveEntryOccurrence'],
+                                item['exampleLines'], item['rawRowBytes']) for item in report['violations']],
+                              [('frontend-resident-observation-in-detail', name, row['where'], 0, [line], len(wire(row)))
+                               for name in (detail, 'frontend-trace-detail.log.previous')
+                               for line, row in enumerate(qualified, 2)])
+
+
+class NativeExitFailureLaneTests(unittest.TestCase):
+    def test_typed_repeat_only_in_root_low_is_misplaced(self):
+        cleanup = dict(event='exit-cleanup-wait-failed', exitSessionId='37-4', win32=6,
+                       ownerRetained=True, retryWithMessageWait=True)
+        kernel = dict(event='exit-kernel-wait-failed', exitSessionId='37-0', win32=0)
+        marker = dict(event='session-clean-exit-failed', reason='session-marker-write-failed',
+                      schemaVersion=1, scope='session-marker-file-write-result;not-host-process-or-device-retirement',
+                      sessionMarkerWriteSucceeded=False, nativeProcessExitProven=False,
+                      inputHostRetirementProven=False, deviceReturnProven=False)
+        first = [dict(row, pid=37, writerProcessCreation100ns='123') for row in (cleanup, kernel, marker)]
+        selected = [dict(row, exitFailureRepeatSample=True) for row in first]
+        invalid = (dict(selected[0], ownerRetained=1), dict(selected[0], retryWithMessageWait=False),
+                   dict(selected[1], exitSessionId=True), dict(selected[1], exitSessionId='37-00'),
+                   dict(selected[1], exitSessionId='38-4'), dict(selected[1], exitSessionId='37-18446744073709551616'),
+                   dict(selected[1], win32=1 << 32),
+                   dict(selected[1], exitFailureRepeatSample=1), dict(selected[2], schemaVersion=True),
+                   dict(selected[2], sessionMarkerWriteSucceeded=True),
+                   dict(selected[2], event='session-clean-exit'), dict(selected[2], pid='37'))
+
+        def wire(row):
+            return (json.dumps(row) + '\r\n').encode('ascii')
+
+        names = ('native-lifecycle.log', 'native-lifecycle.2.log', 'native-lifecycle.log.previous')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'exit-failures.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in (*names, 'native-detail.log.1', 'nested/native-lifecycle.log'):
+                    archive.writestr(name, b'{partial\n' + b''.join(map(wire, (*first, *selected, *invalid))))
+            report = audit_zip(path, {'baseEvents': [row['event'] for row in first]})
+        actual = [(item['file'], item['event'], item['kind'], item['archiveEntryOccurrence'],
+                   item['exampleLines'], sum(bucket['bytes'] for bucket in
+                                             item['nativeLowFindingWriterFootprint']['buckets'].values()))
+                  for item in report['violations']]
+        self.assertCountEqual(actual, [(name, row['event'], 'known-detail-in-native-low', 0, [line], len(wire(row)))
+                                       for name in names for line, row in enumerate(selected, 5)])
+
+
+class PlaybackRetryLaneTests(unittest.TestCase):
+    def test_only_marked_cpu_retry_in_root_low_is_a_violation(self):
+        header = b'[2026-11-27 02:53:24.123] [INFO] '
+        legacy = dict(event='game-media.playback30-attempt', code=17, stage='admission-withdrawn', retry=True, win32=0)
+        repeat = dict(legacy, veto='cpu-busy', sameCpuVetoStreak=2, playbackCpuRetryRepeatV1=True)
+        invalid = (dict(repeat, sameCpuVetoStreak=8), dict(repeat, retry=False), dict(repeat, veto='worker-grant-not-current'),
+                   dict(repeat, playbackCpuRetryRepeatV1=1), dict(repeat, win32=1))
+        def wire(row):
+            return (json.dumps(row)+'\r\n').encode()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'playback.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('app.log.1', b'\xef\xbb\xbf'+b''.join(header+wire(row) for row in (legacy, repeat, *invalid)))
+                archive.writestr('nested/app.log', header+wire(repeat))
+                archive.writestr('native-lifecycle.log', b''.join(wire(row) for row in (legacy, repeat, *invalid)))
+                archive.writestr('native-detail.log', wire(repeat))
+                archive.writestr('nested/native-lifecycle.log', wire(repeat))
+            result = audit_zip(path, {'baseEvents':[]})
+        self.assertEqual({f['file']:f['playbackRetryAppEvidence'] for f in result['files'] if 'playbackRetryAppEvidence' in f},
+            {'app.log.1': {'unmarkedAdmissionRequeue':dict(count=1,rawRowBytes=3+len(header)+len(wire(legacy)),firstLine=1,lastLine=1),
+                           'markedDetailInAppLow':dict(count=1,rawRowBytes=len(header)+len(wire(repeat)),firstLine=2,lastLine=2)}})
+        self.assertCountEqual([(v['kind'],v['file'],v.get('exampleLines',[v.get('firstLine')])) for v in result['violations']],
+            [('known-detail-in-app-low','app.log.1',[2]), ('known-detail-in-native-low','native-lifecycle.log',[2])])
+
+
+class RogXboxFaceTextEvidenceTests(unittest.TestCase):
+    def test_classify_legacy_and_fallback_without_writer_attribution(self):
+        header = b'[2026-11-27 02:53:24.123] [INFO] rog.xbox-face-enabled reason=window-hidden wrote='
+        legacy = header+b'false\r\n'
+        no_call = header+b'false fallback=native-face-row-unconfirmed writeOpCalls=0\n'
+        failed = no_call.replace(b'Calls=0', b'Calls=5')
+        succeeded = no_call.replace(b'Calls=0', b'Calls=2').replace(b'false', b'true').rstrip()
+        invalid = [no_call.replace(b'Calls=0',b'Calls=6'), no_call.replace(b'false',b'true'),
+                   no_call.replace(b'[INFO]',b'[WARN]')]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'rog-face.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('app.1.log', b'\xef\xbb\xbf'+legacy+no_call+failed+b''.join(invalid)+succeeded)
+                archive.writestr('nested/app.log', no_call)
+                archive.writestr('native-lifecycle.log', '{"event":"domain-xbox-face-write","wrote":false,"writeOpCalls":0}\n')
+            result = audit_zip(path, {'baseEvents':['domain-xbox-face-write']})
+        self.assertEqual({f['file']:f['rogXboxFaceTextEvidence'] for f in result['files'] if 'rogXboxFaceTextEvidence' in f},
+            {'app.1.log': {'legacyUnmarked':dict(count=1,rawRowBytes=3+len(legacy),firstLine=1,lastLine=1),
+                           'flushUnconfirmedFallback':dict(count=3,rawRowBytes=len(no_call+failed+succeeded),firstLine=2,lastLine=7,
+                             reportedOperation=dict(operationNotInvoked=1, operationInvokedWithoutSuccess=1, operationReportedSuccess=1))}})
+        self.assertEqual(result['violations'], [])
+
+
+class XInputSlotTextEvidenceTests(unittest.TestCase):
+    def test_account_legacy_and_fallback_only_in_root_app_members(self):
+        header = b'[2026-11-27 02:53:24.123] [INFO] '
+        legacy = header + b'gamepad.xinput-slots slots=[0,2] primary=2\r\n'
+        fallback = header + b'gamepad.xinput-slots slots=[] primary=0 fallback=native-slot-row-unconfirmed admittedMask=0'
+        invalid = [legacy.replace(b'[0,2]',b'[2,0]'), legacy.replace(b'[0,2]',b'[0,0]'),
+                   legacy.replace(b'[INFO]',b'[WARN]'), fallback.replace(b'admittedMask=0',b'admittedMask=16')+b'\n']
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'slots.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('app.log.1', b'\xef\xbb\xbf'+legacy+b''.join(invalid)+fallback)
+                archive.writestr('app.log', header+b'another event\n')
+                archive.writestr('nested/app.log', legacy)
+            result = audit_zip(path, {'baseEvents':[]})
+        self.assertEqual({f['file']:f['xinputSlotTextEvidence'] for f in result['files'] if 'xinputSlotTextEvidence' in f},
+                         {'app.log.1': {'legacyUnmarked':dict(count=1,rawRowBytes=len(legacy)+3,firstLine=1,lastLine=1),
+                                        'flushUnconfirmedFallback':dict(count=1,rawRowBytes=len(fallback),firstLine=6,lastLine=6)}})
+        self.assertEqual(result['violations'], [])
+
+
+class DriverSetupProgressLaneTests(unittest.TestCase):
+    def test_active_marked_progress_only(self):
+        progress = dict(event='gamepad-driver-setup', phase='usbip-progress',
+                        state=1, usbipProgressRepeat=True, pid=12)
+        rows = [progress, dict(progress, state=5), dict(progress, state=2),
+                dict(progress, usbipProgressRepeat=1), dict(progress, state=True),
+                dict(progress, phase='result'), dict(progress, usbipProgressRepeat=False)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'usbip.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(row)+'\n' for row in rows))
+                archive.writestr('native-detail.log', json.dumps(progress)+'\n')
+            result = audit_zip(path, {'baseEvents':['gamepad-driver-setup']})
+        self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in result['violations']],
+                         [('known-detail-in-native-low', 'native-lifecycle.log', [1, 2])])
+
+
+class CloseRefreshPollLaneTests(unittest.TestCase):
+    def test_command_result_retains_failures_and_explicit_slow_read_witnesses(self):
+        base = dict(event='input-host-command-result', pid=37, command='SUBMIT_FRAME')
+        failed = dict(base, ok=False, phase='transport', error=109)
+        frame = dict(base, ok=True, phase='accepted')
+        slow = dict(base, command='HIDHIDE_QUERY_STATE', ok=True, phase='slow-read-accepted', sameRequest=True)
+        witness = dict(slow, slowReadReason='interval')
+        detailed = dict(slow, slowReadSample=True)
+        poll = dict(base, command='HIDHIDE_CYCLE_POLL', ok=True, phase='accepted', cyclePollRepeat=True)
+        rows = [failed, dict(failed, phase='rejected'), frame, slow, witness, detailed, poll,
+                dict(failed, ok=0), dict(failed, phase='future'), dict(witness, sameRequest=1),
+                dict(witness, slowReadSample=False), dict(failed, event=None, kind=base['event']),
+                dict(poll, cyclePollRepeat=1)]
+        lines = [json.dumps(row).encode() + b'\r\n' for row in rows]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'command.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for member in ('native-lifecycle.log.1', 'native-detail.2.log', 'nested/native-detail.log'):
+                    archive.writestr(member, b''.join(lines))
+            result = audit_zip(path, {'baseEvents': [base['event']]})
+        self.assertEqual({(r['kind'], r['file']): r['exampleLines'] for r in result['violations']}, {
+            ('successful-frame-in-native-low', 'native-lifecycle.log.1'): [3],
+            ('known-detail-in-native-low', 'native-lifecycle.log.1'): [6, 7],
+            ('input-host-command-resident-in-native-detail', 'native-detail.2.log'): [1, 2, 5],
+        })
+        views = {entry['file']: entry['inputHostCommandResultLaneCoverage']['states'] for entry in result['files']
+                 if 'inputHostCommandResultLaneCoverage' in entry}
+        self.assertEqual(set(views), {'native-lifecycle.log.1', 'native-detail.2.log'})
+        self.assertEqual(views['native-lifecycle.log.1'], views['native-detail.2.log'])
+        self.assertEqual(views['native-detail.2.log']['resident-failure'], dict(rows=2,
+                         bytes=len(lines[0])+len(lines[1]), exampleLines=[1, 2]))
+        self.assertEqual(views['native-detail.2.log']['unmarked-slow-read']['exampleLines'], [4])
+
+    def test_only_explicit_accepted_repeat_in_the_low_lane_is_a_violation(self):
+        row = dict(event='input-host-command-result', command='HIDHIDE_CYCLE_POLL',
+                   phase='accepted', ok=True, pid=100)
+        repeat = dict(row, cyclePollRepeat=True)
+        controls = [row, dict(repeat, cyclePollRepeat=1), dict(repeat, ok=1),
+                    dict(repeat, ok=False, phase='transport'), dict(repeat, phase='rejected'),
+                    dict(repeat, command='HIDHIDE_QUERY')]
+        def encode(rows):
+            return ''.join(json.dumps(record)+'\n' for record in rows)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'poll.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', encode([*controls, repeat]))
+                archive.writestr('native-detail.log', encode([repeat]))
+                archive.writestr('nested/native-lifecycle.log', encode([repeat]))
+            result = audit_zip(path, {'baseEvents':['input-host-command-result']})
+        self.assertEqual([(item['kind'], item['file'], item['exampleLines']) for item in result['violations']],
+                         [('known-detail-in-native-low', 'native-lifecycle.log', [7])])
+
+
+class FocusResumeCompletionEvidenceTests(unittest.TestCase):
+    def test_separate_compatibility_receipt_from_new_operation(self):
+        fields = dict(pid=100, writerProcessCreation100ns='12345', gamePid=200, processCreated=54321, requestId=1,
+                      generation=2, powerGeneration=2, gameStatus='no-game-window', powerLifecycle='ready',
+                      focused=False, attached=False, policy='identity-bound-bounded-worker')
+        health = dict(fields, event='focus-resume-health', stage='complete', probeError=0)
+        activate = dict(fields, event='focus-resume-activate')
+        def encode(*rows):
+            return b''.join((json.dumps(row)+'\r\n').encode() if isinstance(row, dict) else row for row in rows)
+        no_birth = lambda row: {k: v for k, v in row.items() if k != 'writerProcessCreation100ns'}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'focus.zip'
+            with zipfile.ZipFile(path,'w') as archive:
+                archive.writestr('native-lifecycle.log', encode(health, activate, no_birth(health), no_birth(activate),
+                    health, b'{bad\r\n', activate, health, dict(activate, focused=True), health,
+                    dict(activate, writerProcessCreation100ns='12346'), health, dict(activate, gamePid=True)))
+                archive.writestr('native-lifecycle.log.1', encode(activate))
+                archive.writestr('native-detail.log', encode(health, activate))
+                archive.writestr('nested/native-lifecycle.log', encode(health, activate))
+            report = audit_zip(path, {'baseEvents':['focus-resume-health','focus-resume-activate']})
+        views = {entry['file']:entry['focusResumeCompletionEvidence'] for entry in report['files']
+                 if 'focusResumeCompletionEvidence' in entry}
+        self.assertEqual(set(views), {'native-lifecycle.log','native-lifecycle.log.1'})
+        root = views['native-lifecycle.log']
+        self.assertEqual((root['completionRows'],root['activationRows'],root['paired'],root['writerBirthMissingCandidates']), (6,6,1,1))
+        self.assertEqual(root['pairedActivationRawBytes'],len(encode(activate)))
+        self.assertEqual(root['examples'],[dict(completionLine=1,activationLine=2)])
+        self.assertEqual(root['missingBirthExampleLines'],[dict(completionLine=3,activationLine=4)])
+        self.assertEqual(views['native-lifecycle.log.1']['unpairedActivationRows'],1)
+        self.assertEqual(report['violations'],[])
+
+
+class DeckyModePublicationEvidenceTests(unittest.TestCase):
+    def test_mode_signals_keep_reported_missing_and_unverified_separate(self):
+        import warnings
+
+        seed = dict(event='steam-mode-signal', diagnosticSchema=2, reason='shared-verified-mode')
+        labels = ('no-prior-publication', 'mode', 'document', 'update-residue', 'empty-frontend',
+                  'backend-connection', 'hooks', 'client-connection', 'client-checking', 'client-verification')
+        present = [dict(seed, publicationTrigger=label) for label in labels]
+        invalid = [dict(seed, publicationTrigger=value) for value in (None, True, [], 'private-untrusted')]
+        invalid.extend((dict(seed, publicationTrigger='mode', reason='other'),
+                        dict(seed, publicationTrigger='mode', diagnosticSchema=2.0)))
+
+        def encode(rows):
+            return b''.join(json.dumps(row).encode('ascii') + b'\r\n' for row in rows)
+
+        with tempfile.TemporaryDirectory() as directory, warnings.catch_warnings():
+            warnings.simplefilter('ignore', UserWarning)
+            path = Path(directory) / 'mode.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('decky-sidebar.log', encode(present + [seed] * 5 + invalid))
+                archive.writestr('decky-sidebar.previous.log', b'{broken\r\n' + encode([seed]))
+                archive.writestr('decky-sidebar.previous.log', encode(present[:1]))
+                archive.writestr('nested/decky-sidebar.log', encode(present))
+                archive.writestr('native-lifecycle.log', encode(present))
+            original = path.read_bytes()
+            report = audit_zip(path, {'baseEvents': []})
+            self.assertEqual(path.read_bytes(), original)
+        views = {(f['file'], f['archiveEntryOccurrence']): f['deckyModePublicationEvidence']
+                 for f in report['files'] if 'deckyModePublicationEvidence' in f}
+        self.assertEqual(set(views), {('decky-sidebar.log', 0), ('decky-sidebar.previous.log', 0),
+                                      ('decky-sidebar.previous.log', 1)})
+        current = views[('decky-sidebar.log', 0)]
+        self.assertEqual(current['counts'], dict(reported=10, missing=5, unverified=6))
+        self.assertEqual(current['reportedTriggerCounts'], dict.fromkeys(labels, 1))
+        self.assertEqual(current['exampleLines']['missing'], [11, 12, 13, 14])
+        self.assertEqual(current['exampleLines']['unverified'], [16, 17, 18, 19])
+        self.assertFalse(current['laneViolationInferred'])
+        self.assertNotIn('private-untrusted', json.dumps(current))
+        self.assertEqual(views[('decky-sidebar.previous.log', 0)]['exampleLines'], {'missing': [2]})
+        self.assertEqual(views[('decky-sidebar.previous.log', 1)]['reportedTriggerCounts'], {'no-prior-publication': 1})
+        self.assertFalse(any(row.get('event') == 'steam-mode-signal' for row in report['violations']))
+
+
+class HidHideTargetInventoryCopiesTests(unittest.TestCase):
+    def test_root_native_copy_projection(self):
+        from ai_log_reader import hidhide_target_inventory_projection, payload_records
+
+        packed = dict(event='hidhide.visibility-snapshot', targetInventory=[{'instance': 'HID-A'}, {'instance': 'HID-B'}],
+                      targetInventoryCopiesV1={'physicalTargets': [{'instance': 1, 'hidden': False, 'extra': 0},
+                                                                  {'instance': 'USB-ROOT', 'hidden': True}],
+                                               'gameInputTargets': [0, 'other', 0]})
+        expected = dict(physicalTargets=[dict(instance='HID-B', hidden=False, extra=0), dict(instance='USB-ROOT', hidden=True)],
+                        gameInputTargets=['HID-A', 'other', 'HID-A'])
+        conflict = dict(packed, physicalTargets=[])
+        duplicate = dict(packed, targetInventory=packed['targetInventory'] + [{'instance': 'HID-A'}])
+        self.assertEqual(hidhide_target_inventory_projection(packed), dict(state='restorable', restoredFields=expected))
+        self.assertEqual(hidhide_target_inventory_projection(duplicate), dict(state='invalid-index'))
+        self.assertEqual(hidhide_target_inventory_projection(conflict),
+                         dict(state='conflicting-inline-fields', fields=['physicalTargets']))
+        for bad in (True, -1, 2, 1.0, None):
+            broken = dict(packed, targetInventoryCopiesV1=dict(packed['targetInventoryCopiesV1'], gameInputTargets=[bad]))
+            self.assertEqual(hidhide_target_inventory_projection(broken), dict(state='invalid-index'))
+        self.assertIsNone(hidhide_target_inventory_projection(dict(packed, event='different')))
+        for copies in ({'unknown': [0]}, {'gameInputTargets': [0] * 65}, {'physicalTargets': [{'instance': 0, 'hidden': 1}]},
+                       {'gameInputTargets': ['no-reference']}):
+            self.assertNotIn('restoredFields', hidhide_target_inventory_projection(dict(packed, targetInventoryCopiesV1=copies)))
+        sample = ''.join(json.dumps(row) + '\n' for row in (packed, conflict, duplicate)).encode()
+        counts = {'restorable': 1, 'conflicting-inline-fields': 1, 'invalid-index': 1}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'inventory.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in ('native-lifecycle.log.1', 'native-detail.1.log', 'virtual-gamepad.log', 'nested/native-lifecycle.log'):
+                    archive.writestr(name, sample)
+            report = audit_zip(path, {'baseEvents': ['hidhide.visibility-snapshot']})
+        self.assertEqual({item['file']: item['hidHideTargetInventoryCopiesCounts'] for item in report['files']
+                          if 'hidHideTargetInventoryCopiesCounts' in item},
+                         {'native-lifecycle.log.1': counts, 'native-detail.1.log': counts})
+        row = next(payload_records('native-lifecycle.log.1', sample, 'file', 'json-lines'))
+        self.assertEqual(row['value'], packed)
+        self.assertEqual(row['byteOffset'], 0)
+        self.assertEqual(row['hidHideTargetInventoryCopies']['restoredFields'], expected)
+        for name in ('virtual-gamepad.log', 'nested/native-lifecycle.log'):
+            self.assertNotIn('hidHideTargetInventoryCopies', next(payload_records(name, sample, 'file', 'json-lines')))
+
+
+class OemKeyCatalogTests(unittest.TestCase):
+    def test_oem_catalog_projection_is_local_and_all_or_nothing(self):
+        from ai_log_reader import oem_key_catalog_projection, payload_records
+
+        packed = dict(event='oem-key-usage-query', schemaVersion=1, pid=53,
+                      oemKeyCatalogV1=[['r4', 'R4', 2, 'full', 'hid-button', False],
+                                       ['keyboard', 'Keyboard', 0, 'click-only', 'keyboard-vk', True]])
+        expected = [dict(keyId='r4', label='R4', backIndex=2, triggerCapability='full',
+                         physicalForm='hid-button', captureImplemented=False),
+                    dict(keyId='keyboard', label='Keyboard', backIndex=0, triggerCapability='click-only',
+                         physicalForm='keyboard-vk', captureImplemented=True)]
+        conflict = dict(packed, keys=expected)
+        broken = dict(packed, oemKeyCatalogV1=packed['oemKeyCatalogV1'] + [['x', 'X', True, 'full', 'embedded', False]])
+        legacy = {k: v for k, v in conflict.items() if k != 'oemKeyCatalogV1'}
+        self.assertIsNone(oem_key_catalog_projection(legacy))
+        self.assertIsNone(oem_key_catalog_projection(dict(packed, event='unrelated')))
+        for value in (dict(packed, schemaVersion=True), dict(packed, oemKeyCatalogV1=[]),
+                      dict(packed, oemKeyCatalogV1=packed['oemKeyCatalogV1'] * 17)):
+            self.assertEqual(oem_key_catalog_projection(value), dict(state='invalid-envelope'))
+        for entry in (['x', 'X', 256, 'full', 'embedded', False], ['x', 'X', 1, 'full', 'embedded', 1],
+                      ['x', 'X', 1, 'full', 'embedded', False, 'extra'], ['x', 'X', -1, 'full', 'embedded', False]):
+            self.assertEqual(oem_key_catalog_projection(dict(packed, oemKeyCatalogV1=[entry])),
+                             dict(state='invalid-descriptor'))
+        sample = ''.join(json.dumps(row) + '\n' for row in [packed, conflict, broken, legacy]).encode()
+        with tempfile.TemporaryDirectory() as directory:
+            archive_path = Path(directory) / 'catalog.zip'
+            with zipfile.ZipFile(archive_path, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', sample)
+                archive.writestr('native-detail.1.log', sample)
+                archive.writestr('nested/native-detail.log', sample)
+            audit = audit_zip(archive_path, {'baseEvents': ['oem-key-usage-query']})
+        counts = dict(restorable=1, **{'conflicting-inline-fields': 1, 'invalid-descriptor': 1})
+        self.assertEqual({entry['file']: entry['oemKeyCatalogCounts'] for entry in audit['files']
+                          if 'oemKeyCatalogCounts' in entry},
+                         {'native-lifecycle.log.1': counts, 'native-detail.1.log': counts})
+        # The line reader exposes a projection while retaining the physical row and offset.
+        observed = list(payload_records('native-lifecycle.log.1', sample, 'fixture', 'json-lines'))
+        self.assertEqual(observed[0]['oemKeyCatalog'], dict(state='restorable', restoredFields={'keys': expected}))
+        self.assertEqual(observed[0]['value'], packed)
+        self.assertEqual(observed[0]['byteOffset'], 0)
+        self.assertNotIn('restoredFields', observed[1]['oemKeyCatalog'])
+        self.assertNotIn('restoredFields', observed[2]['oemKeyCatalog'])
+        self.assertNotIn('oemKeyCatalog', observed[3])
+        self.assertNotIn('oemKeyCatalog', next(payload_records('nested/native-lifecycle.log', sample, 'nested', 'json-lines')))
+
+
+class GamepadFallbackEdgeEvidenceTests(unittest.TestCase):
+    @staticmethod
+    def anchor(sequence, **changes):
+        return {'event': 'gamepad-controller-wake', 'pid': 7, 'writerProcessCreation100ns': '111',
+                'connectionEdgeSequence': sequence, 'powerGeneration': 73, 'powerLifecycle': 'ready', **changes}
+
+    @staticmethod
+    def fallback(**changes):
+        return {'event': 'gamepad-fallback-tick', 'connected': True, 'pid': 7,
+                'writerProcessCreation100ns': '111', 'powerGeneration': 75, 'powerLifecycle': 'suspended', **changes}
+
+    @staticmethod
+    def ref(sequence, /, **changes):
+        return {'schema': 1, 'sequence': sequence, 'ageMs': 151, 'powerGeneration': 73, 'powerLifecycle': 'ready',
+                'appendConfirmed': True, 'observedPowerGeneration': 73, 'observedPowerLifecycle': 'ready', **changes}
+
+    def test_disconnect_holds_join_only_explicit_current_writer_and_power(self):
+        anchor = lambda seq, **changes: dict(self.anchor(seq), event='gamepad-controller-sleep') | changes
+        hold = dict(event='hidhide.unplugged-unhide-held', reason='xinput-disconnect-during-wake-hold',
+                    pXinput='UNENCLOSED', pid=7, writerProcessCreation100ns='111',
+                    powerGeneration=73, powerLifecycle='ready')
+        rows = [dict(hold, connectionEdgeSequence=seq) for seq in (1, 2, 3, 4, 5, 6, None, True)]
+        rows += [dict(rows[0], powerGeneration=74), dict(rows[0], powerLifecycle='resuming'),
+                 dict(rows[0], writerProcessCreation100ns=None), dict(rows[0], connectionEdgeSequence=0),
+                 dict(rows[0], reason='future'), hold]
+        def wire(items):
+            return ''.join(json.dumps(item) + '\n' for item in items)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'hold.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('native-lifecycle.log.1', wire([anchor(1), anchor(2), anchor(3), self.anchor(4),
+                                                          anchor(5, writerProcessCreation100ns='222')]))
+                z.writestr('native-lifecycle.log', wire([anchor(3), *rows]))
+                z.writestr('native-detail.log', wire([anchor(2), rows[0]]))
+                z.writestr('nested/native-lifecycle.log', wire([anchor(6), *rows]))
+                z.writestr('native-lifecycle.log.pending', wire([anchor(1), *rows]))
+            report = audit_zip(path, {'baseEvents': [hold['event']]})
+        evidence = report['commonEvidence'].get('gamepadFallbackEdgeEvidence', {}).get('disconnectHoldEvidence')
+        self.assertIsNotNone(evidence)
+        self.assertEqual(evidence['linkCountsByLane'], {
+            'low': {'linked': 2, 'ambiguous-anchor': 1, 'anchor-context-mismatch': 3, 'anchor-not-retained': 2,
+                    'current-anchor-unconfirmed': 1, 'invalid-reference': 2, 'writer-unresolved': 1, 'unrecognized-hold': 1},
+            'detail': {'linked': 1}})
+        self.assertEqual(evidence['omittedWitnesses'], 0)
+        first = evidence['witnesses'][0]
+        self.assertEqual((first['file'], first['line'], first['writerProcessCreation100ns']), ('native-lifecycle.log', 2, '111'))
+        self.assertEqual(first['anchor'], {'file': 'native-lifecycle.log.1', 'archiveEntryOccurrence': 0, 'line': 1})
+
+    def test_zip_joins_exact_edges_and_keeps_missing_and_ambiguous_separate(self):
+        row, ref, anchor = self.fallback, self.ref, self.anchor
+        outside = 'edge-outside-recent-window'
+        rows = [row(connectionObservation=outside, connectionEdgeReference=ref(1)),
+                row(connectionObservation=outside, connectionEdgeReference=ref(2)),
+                row(connectionObservation=outside, connectionEdgeReference=ref(3)),
+                row(connectionObservation=outside, connectionEdgeReference=ref(4)),
+                row(writerProcessCreation100ns=None, connectionObservation=outside, connectionEdgeReference=ref(1)),
+                row(connectionObservation=outside), row(connectionObservation='no-matching-edge'), row(),
+                row(duplicateConnectionEdge=True, connectionEdgeSequence=1, connectionEdgeAgeMs=150,
+                    connectionEdgePowerGeneration=73, connectionEdgePowerLifecycle='ready')]
+        roots = [anchor(1), anchor(2, writerProcessCreation100ns='222'), anchor(3), anchor(4, event='gamepad-controller-sleep')]
+        data = lambda rs: ''.join(json.dumps(r) + '\n' for r in rs)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'fallback-edge.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('native-lifecycle.log.1', data(roots))
+                z.writestr('native-lifecycle.log', data([anchor(3), *rows]))
+                z.writestr('native-detail.log', data([rows[-1], anchor(2)]))
+                z.writestr('nested/native-lifecycle.log', data([anchor(2), *rows]))
+                z.writestr('native-lifecycle.log.pending', data([anchor(1), anchor(2)]))
+            report = audit_zip(path, {'baseEvents': ['gamepad-fallback-tick']})
+        evidence = report['commonEvidence']['gamepadFallbackEdgeEvidence']
+        self.assertEqual(evidence['linkCountsByLane'], {'low': {'linked': 2, 'anchor-not-retained': 1,
+            'ambiguous-anchor': 1, 'anchor-context-mismatch': 1, 'writer-unresolved': 1}, 'detail': {'linked': 1}})
+        self.assertEqual(evidence['countsByLaneAndSelection']['low'], {outside: 5, 'retained-without-reference': 1,
+            'no-matching-edge': 1, 'legacy-unmarked': 1, 'explicit-duplicate': 1})
+        self.assertEqual(evidence['witnesses'][0]['anchor'],
+            {'file': 'native-lifecycle.log.1', 'archiveEntryOccurrence': 0, 'line': 1})
+        self.assertEqual(evidence['witnesses'][0]['edgeReference']['observedPowerGeneration'], 73)
+        self.assertTrue(any(v['kind'] == 'known-detail-in-native-low' and v['file'] == 'native-lifecycle.log'
+                            and v['exampleLines'] == [10] for v in report['violations']))
+
+    def test_checks_reason_shape_and_keeps_unknown_values_unresolved(self):
+        from log_lane_audit import _fallback_edge_observation
+        outside = 'edge-outside-recent-window'
+        valid = [(outside, self.ref(1, ageMs=None)),
+                 ('edge-context-changed', self.ref(1, observedPowerGeneration=74, ageMs=0)),
+                 ('edge-write-unconfirmed', self.ref(1, appendConfirmed=False, ageMs=1))]
+        for reason, ref in valid:
+            self.assertEqual(_fallback_edge_observation(self.fallback(connectionObservation=reason, connectionEdgeReference=ref))[0], reason)
+        for changes in ({'ageMs': 150}, {'ageMs': True}, {'schema': True}, {'sequence': 0}, {'sequence': 1.0},
+                        {'appendConfirmed': 1}, {'observedPowerLifecycle': 'resuming'}, {'powerGeneration': 0}):
+            r = self.fallback(connectionObservation=outside, connectionEdgeReference=self.ref(1, **changes))
+            self.assertEqual(_fallback_edge_observation(r), ('invalid-reference', None))
+        self.assertEqual(_fallback_edge_observation(self.fallback(duplicateConnectionEdge=True,
+            connectionObservation=outside, connectionEdgeReference=self.ref(1))), ('conflicting-selection', None))
+
+    def test_limits_do_not_claim_absent_edges_or_drop_counts(self):
+        from unittest.mock import patch
+        from log_lane_audit import gamepad_fallback_edge_evidence
+        rows = [(i, self.fallback(connectionObservation='edge-outside-recent-window', connectionEdgeReference=self.ref(2)))
+                for i in range(3, 23)]
+        with patch('log_lane_audit._FALLBACK_EDGE_MAX_ANCHORS', 1):
+            result = gamepad_fallback_edge_evidence([('native-lifecycle.log',
+                [(1, self.anchor(1)), (2, self.anchor(2)), *rows], {'archiveEntryOccurrence': 0})], ('7', '111'))
+        self.assertEqual(result['linkCountsByLane']['low'], {'anchor-index-limited': 20})
+        self.assertEqual(result['omittedAnchorRows'], 1)
+        self.assertEqual(result['rowsByWriterRelation'], {'export-writer': 20})
+        self.assertEqual(len(result['witnesses']), 16)
+        self.assertEqual(result['omittedWitnesses'], 4)
+
+
+class GameOverlayFrameBoundsTests(unittest.TestCase):
+    @staticmethod
+    def row(mask=7):
+        return {'event':'game-overlay-surface', 'phase':'presented', 'presentation':{
+            'main': {'boundsRead':True,'bounds':[-1,0,1920,1080],'frameHresult':0},
+            'display': {'boundsRead':True,'bounds':[0,0,750,1008],'frameHresult':0},
+            'foreground': {'boundsRead':True,'bounds':[0,0,1920,1080],'frameHresult':1},
+            'frameBoundsCopiesV1':mask, 'crossSourceAtomic':False}}
+
+    def test_restores_each_rect_from_its_own_window(self):
+        from log_lane_audit import restore_game_overlay_frame_bounds
+        row = self.row()
+        restored, state, targets = restore_game_overlay_frame_bounds(row)
+        self.assertEqual((state, targets), ('restored', ('main','display','foreground')))
+        for name in targets:
+            self.assertEqual(restored['presentation'][name]['frameBounds'], row['presentation'][name]['bounds'])
+            self.assertIsNot(restored['presentation'][name]['frameBounds'], row['presentation'][name]['bounds'])
+            self.assertNotIn('frameBounds', row['presentation'][name])
+        self.assertIs(restored['presentation']['crossSourceAtomic'], False)
+        self.assertNotIn('frameBoundsCopiesV1', restored['presentation'])
+
+    def test_invalid_or_conflicting_marker_leaves_whole_receipt_unchanged(self):
+        from log_lane_audit import restore_game_overlay_frame_bounds
+        for value in (True, 1.0, 0, 8, None):
+            row = self.row(value)
+            self.assertEqual(restore_game_overlay_frame_bounds(row), (row,'invalid-marker',()))
+        for change in ({'frameBounds':None}, {'boundsRead':False}, {'frameHresult':-1},
+                       {'frameHresult':1<<31}, {'bounds':[True,0,1920,1080]}, {'bounds':[0,0,1<<31,0]}):
+            row = self.row()
+            row['presentation']['display'].update(change)
+            self.assertEqual(restore_game_overlay_frame_bounds(row), (row,'conflict',()))
+        row = self.row(); row['event'] = 'controller-isolation-boundary'
+        self.assertEqual(restore_game_overlay_frame_bounds(row), (row,None,()))
+
+    def test_audit_retains_copy_evidence_and_ignores_renderer_only_receipts(self):
+        row = self.row(3)
+        bad = self.row(1); bad['presentation']['main']['frameBounds'] = None
+        legacy = self.row(); del legacy['presentation']['frameBoundsCopiesV1']
+        renderer = {'event':'game-overlay-surface','phase':'renderer-replied'}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'surface.zip'
+            with zipfile.ZipFile(path,'w') as archive:
+                archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(r)+'\n' for r in [row,bad,legacy,renderer]))
+            evidence = audit_zip(path, {'baseEvents':['game-overlay-surface']})['commonEvidence']['gameOverlayFrameBoundsCopies']
+        self.assertEqual(evidence['countsByState'], {'restored':1,'conflict':1,'legacy':1})
+        self.assertEqual(evidence['restoredByTarget'], {'main':1,'display':1})
+        self.assertEqual(evidence['firstWitnessByState']['conflict']['line'], 2)
+
+
+class GameOverlayObservationLimitsTests(unittest.TestCase):
+    @staticmethod
+    def row(mask=63):
+        return {'event': 'game-overlay-surface', 'phase': 'surface-return', 'hresult': -1, 'presentation': {
+            'observationLimitsV1': mask,
+            'main': {'hwnd': 11}, 'display': {'hwnd': 12}, 'foreground': {'hwnd': 15},
+            'zOrder': {'captureFailed': True},
+        }}
+
+    def test_restores_only_explicit_paths_and_keeps_other_fields(self):
+        from log_lane_audit import restore_game_overlay_observation_limits
+        row = self.row()
+        restored, status, paths = restore_game_overlay_observation_limits(row)
+        self.assertEqual(status, 'restored')
+        self.assertEqual(len(paths), 6)
+        self.assertEqual(restored['presentation'], {
+            'crossSourceAtomic': False, 'screenVisibleVerified': False,
+            'main': {'hwnd': 11, 'screenVisibleVerified': False},
+            'display': {'hwnd': 12, 'screenVisibleVerified': False},
+            'foreground': {'hwnd': 15, 'screenVisibleVerified': False},
+            'zOrder': {'captureFailed': True, 'pixelOcclusionProven': False},
+        })
+        self.assertEqual(restored['hresult'], -1)
+        self.assertEqual(row, self.row())
+        row = self.row(4)
+        row['presentation']['screenVisibleVerified'] = True
+        row['presentation']['display']['screenVisibleVerified'] = None
+        row['presentation']['frameBoundsCopiesV1'] = 1
+        restored, status, paths = restore_game_overlay_observation_limits(row)
+        self.assertEqual((status, paths), ('restored', ('main.screenVisibleVerified',)))
+        self.assertIs(restored['presentation']['screenVisibleVerified'], True)
+        self.assertIsNone(restored['presentation']['display']['screenVisibleVerified'])
+        self.assertEqual(restored['presentation']['frameBoundsCopiesV1'], 1)
+
+    def test_bad_marker_or_any_conflict_leaves_entire_row_unchanged(self):
+        from log_lane_audit import restore_game_overlay_observation_limits
+        for value in (True, 1.0, '1', None, 0, -1, 64):
+            row = self.row(value)
+            self.assertEqual(restore_game_overlay_observation_limits(row), (row, 'invalid-marker', ()))
+        for zorder in (None, [], {'pixelOcclusionProven': None}, {'pixelOcclusionProven': False}):
+            row = self.row()
+            row['presentation']['zOrder'] = zorder
+            self.assertEqual(restore_game_overlay_observation_limits(row), (row, 'conflict', ()))
+            self.assertNotIn('screenVisibleVerified', row['presentation']['main'])
+        row = self.row()
+        del row['presentation']['observationLimitsV1']
+        self.assertEqual(restore_game_overlay_observation_limits(row), (row, 'legacy', ()))
+
+    def test_archive_counts_only_native_roots_and_keeps_original_line(self):
+        malformed = self.row(64)
+        renderer = {'event': 'game-overlay-surface', 'phase': 'renderer-requested'}
+        payload = ''.join(json.dumps(row) + '\n' for row in (self.row(), malformed, renderer))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'surface.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.1.log', payload)
+                archive.writestr('virtual-gamepad.log', payload)
+            result = audit_zip(path, {'baseEvents': ['game-overlay-surface']})
+        evidence = result['commonEvidence']['gameOverlayObservationLimits']
+        self.assertEqual(evidence['countsByState'], {'restored': 1, 'invalid-marker': 1})
+        self.assertEqual(evidence['firstWitnessByState']['invalid-marker']['line'], 2)
+
+
+class GameOverlayPhysicalZeroTests(unittest.TestCase):
+    def test_only_root_members_restore_explicit_cache_defaults(self):
+        event = 'game-overlay-surface'
+        valid = dict(event=event, phase='presented', physical={'captured': True, 'zeroFieldsV1': 3,
+                     'sampleSequence': 42, 'gameReleaseReceiptProven': False})
+        conflict = {**valid, 'physical': {**valid['physical'], 'lt': 0}}
+        malformed = {**valid, 'physical': {**valid['physical'], 'zeroFieldsV1': True}}
+        from log_lane_audit import restore_game_overlay_physical_zero_fields
+        expanded, state, fields = restore_game_overlay_physical_zero_fields(valid)
+        self.assertEqual(state, 'restored')
+        self.assertEqual(set(fields), {'lx', 'ly', 'rx', 'ry', 'lt', 'rt', 'buttons', 'guide'})
+        self.assertEqual(expanded['physical']['sampleSequence'], 42)
+        self.assertIs(expanded['physical']['gameReleaseReceiptProven'], False)
+        self.assertIs(expanded['physical']['guide'], False)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'overlay.zip'
+            payload = ''.join(json.dumps(row) + '\n' for row in (valid, conflict, malformed))
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.1.log', payload)
+                archive.writestr('nested/native-lifecycle.log', payload)
+            result = audit_zip(path, {'baseEvents': [event]})
+        self.assertEqual(result['commonEvidence']['gameOverlayPhysicalZeroFields']['countsByState'],
+                         {'restored': 1, 'conflicting-destination': 1, 'invalid-mask': 1})
+
+
+class GameOverlayPhysicalClocksTests(unittest.TestCase):
+    def test_overlay_clock_encoding_is_root_scoped_and_keeps_conflicts(self):
+        from log_lane_audit import restore_game_overlay_physical_clocks
+        event = 'game-overlay-surface'
+        physical = dict(captured=True, clockCopiesV1=5, captureBeginTick=2**64-1,
+                        powerGeneration=7, currentTopologyGeneration=9, zeroFieldsV1=3)
+        row = dict(event=event, phase='surface-return', physical=physical)
+        expanded, state, fields = restore_game_overlay_physical_clocks(row)
+        self.assertEqual((state, fields), ('restored', ('captureEndTick', 'currentPowerGeneration')))
+        self.assertEqual(expanded['physical'], dict(captured=True, captureBeginTick=2**64-1,
+            captureEndTick=2**64-1, powerGeneration=7, currentPowerGeneration=7,
+            currentTopologyGeneration=9, zeroFieldsV1=3))
+        conflict = dict(row, physical=dict(physical, currentPowerGeneration=8))
+        malformed = dict(row, physical=dict(physical, captureBeginTick=True))
+        for candidate, failure in ((conflict, 'conflicting-destination'), (malformed, 'invalid-source')):
+            self.assertEqual(restore_game_overlay_physical_clocks(candidate), (candidate, failure, ()))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'overlay.zip'
+            payload = ''.join(json.dumps(item) + '\n' for item in (row, conflict, malformed))
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', payload)
+                archive.writestr('nested/native-lifecycle.log', payload)
+            result = audit_zip(path, {'baseEvents': [event]})
+        self.assertEqual(result['violations'], [])
+        self.assertEqual(result['commonEvidence']['gameOverlayPhysicalClockCopies']['countsByState'],
+                         {'restored': 1, 'conflicting-destination': 1, 'invalid-source': 1})
+
+
+class ControllerBoundaryWindowCopyTests(unittest.TestCase):
+    @staticmethod
+    def row(mask=3, **extra):
+        return {'event': 'controller-isolation-boundary', 'schema': 1, 'pid': 73,
+                'presentation': {'main': {'hwnd': 4197480, 'valid': True, 'bounds': [1, 2, 3, 4]},
+                                 'windowCopiesV1': mask, 'crossSourceAtomic': False, **extra}}
+
+    def test_restore_marked_destinations_only(self):
+        row = self.row(1, foreground={'hwnd': 88, 'valid': False})
+        restored, state, targets = restore_controller_boundary_windows(row)
+        self.assertEqual((state, targets), ('restored', ('display',)))
+        view = restored['presentation']
+        self.assertEqual(view['display'], row['presentation']['main'])
+        self.assertEqual(view['foreground'], row['presentation']['foreground'])
+        self.assertIs(view['crossSourceAtomic'], False)
+        view['display']['bounds'][0] = 44
+        self.assertEqual(row['presentation']['main']['bounds'][0], 1)
+        self.assertIn('windowCopiesV1', row['presentation'])
+
+    def test_conflicts_and_invalid_versions_remain_raw(self):
+        for mask in (0, 4, True, None, 1.0, '1'):
+            with self.subTest(mask=mask):
+                row = self.row(mask)
+                self.assertEqual(restore_controller_boundary_windows(row), (row, 'invalid-marker', ()))
+        for schema in (2, True, 1.0):
+            row = {**self.row(), 'schema': schema}
+            self.assertEqual(restore_controller_boundary_windows(row), (row, 'invalid-marker', ()))
+        for row in (self.row(display=None), self.row(display=self.row()['presentation']['main']), self.row(main={})):
+            self.assertEqual(restore_controller_boundary_windows(row), (row, 'conflict', ()))
+        row = self.row()
+        row['event'] = 'game-overlay-surface'
+        self.assertEqual(restore_controller_boundary_windows(row), (row, None, ()))
+
+    def test_audit_counts_rows_and_preserves_conflict_location(self):
+        legacy = self.row()
+        del legacy['presentation']['windowCopiesV1']
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'receipt.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', '\n'.join(map(json.dumps, (legacy, self.row(), self.row(display=None))))+'\n')
+                archive.writestr('native-lifecycle.log.1', json.dumps(self.row(2))+'\n')
+            result = audit_zip(path, {'baseEvents': []})['commonEvidence']['controllerBoundaryWindowCopies']
+        self.assertEqual(result['countsByState'], {'legacy': 1, 'restored': 2, 'conflict': 1})
+        self.assertEqual(result['restoredByTarget'], {'display': 1, 'foreground': 2})
+        self.assertEqual(result['firstWitnessByState']['conflict']['line'], 3)
 
 
 class InputSourceReadbackEvidenceTests(unittest.TestCase):
@@ -75,6 +1341,109 @@ class NativeBusRateEvidenceTests(unittest.TestCase):
         row.update(changes)
         return row
 
+    def test_bus_terminal_and_msi_feedback_lanes_keep_physical_evidence(self):
+        import warnings
+
+        rate = 'input-capture-bus-rate'
+        interruption = 'input-capture-bus-rate-boundary'
+        feedback = 'msi-dinput-feedback'
+        edge = self.sample(event=rate, previousRateFlags=2, state='recovered')
+        boundary = self.sample(event=interruption, previousRateFlags=2, windowMs=2310,
+                               windowInterruption='window-too-long', startReadyPowerGeneration=1,
+                               endReadyPowerGeneration=1)
+        managed_failure = dict(edge, event=feedback, managed=True, ok=False)
+        managed_success = dict(managed_failure, ok=True)
+        unmanaged = dict(managed_failure, managed=False)
+        malformed = [dict(managed_failure, managed=1), dict(managed_failure, ok=0),
+                     dict(managed_failure, ok=None), {'event': feedback, 'managed': True}]
+        aliases = [{'kind': event, 'managed': True, 'ok': False} for event in (rate, interruption, feedback)]
+
+        def wire(row):
+            return (json.dumps(row) + '\r\n').encode('ascii')
+
+        expected_resident = (edge, boundary, managed_failure)
+        detail_cases = (self.sample(), managed_success, unmanaged, *malformed, *aliases)
+        names = ('native-detail.log', 'native-detail.log.prev', 'native-detail.1.log', 'native-detail.1.log')
+        with tempfile.TemporaryDirectory(prefix='ymcc-bus-feedback-lanes-') as root:
+            path = Path(root) / 'bus-feedback.zip'
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', UserWarning)
+                with zipfile.ZipFile(path, 'w') as archive:
+                    for name in (*names, 'nested/native-detail.log'):
+                        archive.writestr(name, b'{partial\r\n' + b''.join(map(wire, (*expected_resident, *detail_cases))))
+                    archive.writestr('native-lifecycle.log', b''.join(map(wire, (*expected_resident, *detail_cases[:3]))))
+            result = audit_zip(path, {'baseEvents': [rate, interruption, feedback]})
+        kind_by_event = {rate: 'bus-rate-transition-in-native-detail', interruption: 'bus-rate-boundary-in-native-detail',
+                         feedback: 'msi-managed-feedback-failure-in-native-detail'}
+        actual = [(v['file'], v['archiveEntryOccurrence'], v['kind'], v['event'], v['exampleLines'],
+                   sum(bucket['bytes'] for bucket in v['nativeDetailFindingWriterFootprint']['buckets'].values()))
+                  for v in result['violations'] if v['kind'] in kind_by_event.values()]
+        self.assertCountEqual(actual, [(name, int(index == 3), kind_by_event[row['event']], row['event'], [line], len(wire(row)))
+                                       for index, name in enumerate(names)
+                                       for line, row in enumerate(expected_resident, 2)])
+        self.assertCountEqual([(v['event'], v['exampleLines']) for v in result['violations']
+                               if v['kind'] == 'known-detail-in-native-low'],
+                              [('input-capture-bus-rate-sample', [4]), (feedback, [5, 6])])
+
+    def test_only_complete_thread_role_receipts_are_wrong_in_root_detail(self):
+        known = dict(event='thread-role', role='bus-tick', threadId=85,
+                     threadBirthQuerySucceeded=True, threadBirthQueryError=0,
+                     threadBirthFileTime100ns='134405035393021774')
+        failed = dict(known, threadBirthQuerySucceeded=False, threadBirthQueryError=6,
+                      threadBirthFileTime100ns=None)
+        incomplete = dict(failed)
+        del incomplete['threadBirthFileTime100ns']
+        uncertain = [incomplete, dict(known, threadId=True), dict(known, threadId=2**32),
+                     dict(known, role=' '), dict(known, threadBirthQuerySucceeded=1),
+                     dict(known, threadBirthQueryError=False), dict(failed, threadBirthQueryError=0),
+                     dict(failed, threadBirthFileTime100ns='123'),
+                     dict(known, threadBirthFileTime100ns=str(2**64)),
+                     dict(known, threadBirthFileTime100ns='\u0661'),
+                     dict(known, threadBirthFileTime100ns=123), {'tag': 'thread-role'}]
+
+        def wire(rows):
+            return ''.join(json.dumps(row) + '\n' for row in rows)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'thread-role.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', wire([known, failed]))
+                archive.writestr('native-detail.log', wire([known]))
+                archive.writestr('native-detail.log.1', wire([failed] + uncertain))
+                archive.writestr('nested/native-detail.log.1', wire([known, failed]))
+            report = audit_zip(path, {'baseEvents': ['thread-role']})
+        self.assertCountEqual([(v['file'], v['kind'], v['event'], v['exampleLines']) for v in report['violations']],
+                              [(name, 'thread-role-receipt-in-native-detail', 'thread-role', [1])
+                               for name in ('native-detail.log', 'native-detail.log.1')])
+
+    def test_capture_startup_timer_receipts_do_not_follow_callback_samples(self):
+        scheduler = dict(event='input-capture-scheduler', intervalMs=8, highResolutionRequested=True,
+                         kind='multimedia-periodic', dispatch='direct-timer-callback', hcTimerParity=True)
+        timer = dict(event='input-capture-timer-resolution', requestedMs=1, publishIntervalMs=8, enabled=False)
+        resident = [scheduler, dict(scheduler, kind='waitable-periodic', dispatch='worker-fallback', hcTimerParity=False),
+                    dict(scheduler, kind='sleep-fallback', dispatch='worker-fallback', hcTimerParity=False),
+                    timer, dict(timer, enabled=True)]
+        uncertain = [dict(scheduler, intervalMs=8.0), dict(scheduler, hcTimerParity=1),
+                     dict(scheduler, dispatch='worker-fallback'), dict(scheduler, highResolutionRequested=1),
+                     dict(timer, requestedMs=True), dict(timer, enabled=0), dict(timer, publishIntervalMs=0),
+                     self.sample()]
+
+        def wire(rows):
+            return ''.join(json.dumps(row) + '\n' for row in rows)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'capture-startup.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', wire(resident))
+                archive.writestr('native-detail.log.1', wire(resident + uncertain))
+                archive.writestr('nested/native-detail.log.1', wire(resident + uncertain))
+            report = audit_zip(path, {'baseEvents': [scheduler['event'], timer['event']]})
+        self.assertCountEqual([(v['file'], v['kind'], v['event'], v['exampleLines']) for v in report['violations']],
+                              [('native-detail.log.1', 'capture-timer-startup-receipt-in-native-detail',
+                                scheduler['event'], [1, 2, 3]),
+                               ('native-detail.log.1', 'capture-timer-startup-receipt-in-native-detail',
+                                timer['event'], [4, 5])])
+
     def test_samples_and_transitions_are_distinct_across_writer_lifetimes(self):
         from log_lane_audit import native_bus_rate_evidence
         sample = self.sample()
@@ -133,6 +1502,76 @@ class NativeBusRateEvidenceTests(unittest.TestCase):
             value = audit_zip(path, {'baseEvents':[]})['commonEvidence']['nativeBusRateEvidence']
         self.assertEqual((value['observedSamples'],value['observedTransitions'],value['unexpectedLaneRows']), (1,1,0))
         self.assertEqual({v['file'] for v in value['witnesses']}, {'native-detail.log.1','native-lifecycle.log'})
+
+    def test_interrupted_legacy_and_current_windows_do_not_count_as_recovery(self):
+        from log_lane_audit import native_bus_rate_evidence
+        recovery = self.sample(event='input-capture-bus-rate', previousRateFlags=2, state='recovered')
+        boundary = self.sample(event='input-capture-bus-rate-boundary', previousRateFlags=2,
+                               windowInterruption='power-context-changed', startReadyPowerGeneration=1,
+                               endReadyPowerGeneration=0, windowMs=21640747, powerLifecycle='suspended')
+        sample = self.sample(windowInterruption='window-too-long', windowMs=742663)
+        evidence = native_bus_rate_evidence([
+            ('native-lifecycle.log', [(1, dict(recovery, windowMs=742663)),
+                                     (2, dict(recovery, powerLifecycle='resuming')),
+                                     (3, boundary), (4, recovery),
+                                     (5, dict(boundary, endReadyPowerGeneration=1))], {}),
+            ('native-detail.log', [(1, sample)], {}),
+        ])
+        self.assertEqual(evidence['transitionCounts'], [{'previousRateFlags': 2, 'rateFlags': 0, 'kind': 'recovered', 'count': 1}])
+        self.assertEqual(evidence['observedBoundaries'], 2)
+        self.assertEqual(evidence['sampleCounts'], [])
+        self.assertEqual(evidence['unprojectedRows'], {'invalid-window-interruption': 1})
+        self.assertEqual([(row['carrier'], row['reason'], row['count']) for row in evidence['interruptionCounts']], [
+            ('boundary', 'power-context-changed', 1), ('legacy-transition', 'legacy-power-not-ready', 1),
+            ('legacy-transition', 'legacy-window-too-long', 1), ('sample', 'window-too-long', 1)])
+        self.assertEqual([(v['carrier'], v['first']['line']) for v in
+                         evidence['interruptionWriterPowerGroups'][0]['counts']],
+                         [('boundary', 3), ('legacy-transition', 2), ('legacy-transition', 1), ('sample', 1)])
+
+    def test_bus_interruptions_keep_row_context_and_actual_lane(self):
+        from log_lane_audit import native_bus_rate_evidence
+        sample = self.sample(powerGeneration=2, windowInterruption='power-context-changed')
+        boundary = dict(sample, event='input-capture-bus-rate-boundary', previousRateFlags=0,
+                        startReadyPowerGeneration=1, endReadyPowerGeneration=0)
+        value = native_bus_rate_evidence([
+            ('native-lifecycle.log', [(8,boundary), (9,sample)], {'archiveEntryOccurrence':1}),
+            ('native-detail.log', [(21,sample), (22,sample),
+                                   (23,dict(sample, writerProcessCreation100ns='12345678901234568')),
+                                   (24,dict(sample, powerGeneration=3))], {'archiveEntryOccurrence':2}),
+            ('nativeXdetail.log', [(1,sample)], {}),
+            ('native-detailXlog', [(1,sample)], {}),
+        ])
+        groups = value.get('interruptionWriterPowerGroups', [])
+        self.assertEqual([(g['pid'], g['writerProcessCreation100ns'], g['powerGeneration']) for g in groups],
+                         [(37,'12345678901234567',2), (37,'12345678901234568',2), (37,'12345678901234567',3)])
+        self.assertEqual(groups[0]['counts'], [
+            dict(carrier='boundary', physicalLane='lifecycle', reason='power-context-changed', count=1,
+                 first=dict(file='native-lifecycle.log', line=8, archiveEntryOccurrence=1,
+                            startReadyPowerGeneration=1, endReadyPowerGeneration=0)),
+            dict(carrier='sample', physicalLane='detail', reason='power-context-changed', count=2,
+                 first=dict(file='native-detail.log', line=21, archiveEntryOccurrence=2)),
+            dict(carrier='sample', physicalLane='lifecycle', reason='power-context-changed', count=1,
+                 first=dict(file='native-lifecycle.log', line=9, archiveEntryOccurrence=1)),
+        ])
+        self.assertEqual(value['unexpectedLaneRows'], 1)
+        self.assertEqual((value['sampleCounts'], value['transitionCounts'], value['writerPowerGroups']), ([], [], []))
+
+    def test_bus_interruption_budget_and_missing_identity_do_not_hide_totals(self):
+        from log_lane_audit import native_bus_rate_evidence
+        sample = self.sample(windowInterruption='window-too-long', windowMs=2001)
+        rows = [dict(sample, powerGeneration=i) for i in range(34)]
+        rows += [sample, dict(sample, writerProcessCreation100ns='0'), dict(sample, pid=True),
+                 dict(sample, powerGeneration=None), dict(sample, windowMs=2000), self.sample(powerGeneration=34)]
+        value = native_bus_rate_evidence([('native-detail.log', list(enumerate(rows, 1)), {})])
+        self.assertEqual(value['interruptionCounts'], [dict(carrier='sample', reason='window-too-long', count=38)])
+        self.assertEqual(value['interruptionUnboundRows'], 3)
+        self.assertEqual(value['interruptionWriterPowerGroupLimitRows'], 2)
+        self.assertEqual(len(value['interruptionWriterPowerGroups']), value['writerPowerGroupLimit'])
+        self.assertEqual(value['interruptionWriterPowerGroups'][1]['counts'][0]['count'], 2)
+        self.assertEqual(value['unprojectedRows'], {'invalid-window-interruption':1})
+        self.assertEqual(value['unboundRows'], 0)
+        self.assertEqual(value['writerPowerGroupLimitRows'], 0)
+        self.assertEqual([g['powerGeneration'] for g in value['writerPowerGroups']], [34])
 
     def test_compact_samples_restore_scope_without_upgrading_unknown_records(self):
         from log_lane_audit import native_bus_rate_evidence
@@ -386,6 +1825,9 @@ class FrontendOwnerTransitionTests(unittest.TestCase):
             data=b''.join((json.dumps(row)+'\n').encode() for row in [before,after,legacy])
             with zipfile.ZipFile(p,'w') as z:z.writestr('frontend-trace.log.previous',data)
             view=audit_zip(p,{'baseEvents':[]});entry=next(q for q in view['files'] if q['file']=='frontend-trace.log.previous');counts=entry['ownerTransitionEvidence']['counts'];self.assertEqual([counts[q] for q in ['before-call','after-call','legacy-unversioned']],[1,1,1]);self.assertTrue(view['memberReadCoverageComplete'])
+            self.assertEqual(entry['ownerTransitionEvidence']['observationsByTrigger'], {'window-focus': {
+                'before-call': {'rows': 1, 'byReason': {'not-reported': 1}},
+                'after-call': {'rows': 1, 'byReason': {'not-reported': 1}}}})
             with zipfile.ZipFile(p) as z:self.assertEqual(z.read('frontend-trace.log.previous'),data)
 
 
@@ -636,6 +2078,544 @@ class GyroReceiptAgeEvidenceTests(unittest.TestCase):
                                  [('134393820000419716', 2), ('17', 3)])
 
 
+class GyroSampleLaneComparisonTests(unittest.TestCase):
+    BIRTH = '134393820000419716'
+    EVENT = 'gyro-motion.log'
+    SAMPLE = 'gyro-motion-samples.log'
+    KIND = 'gyro-periodic-sample-in-event-carrier'
+
+    def manifest(self, **operation_fields):
+        operation = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns=self.BIRTH,
+                         ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        return 'processId=37\nexportOperation=' + json.dumps({**operation, **operation_fields}) + '\n'
+
+    def row(self, **fields):
+        return dict(event='gyro-status-second', writerPid=37, writerEnvelopeSchema=1,
+                    writerProcessCreation100ns=self.BIRTH, **fields)
+
+    def audit(self, members, manifests=None):
+        import warnings
+        manifests = [self.manifest()] if manifests is None else manifests
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'gyro.zip'
+            with warnings.catch_warnings(), zipfile.ZipFile(path, 'w') as bundle:
+                warnings.filterwarnings('ignore', message='Duplicate name:', category=UserWarning)
+                for manifest in manifests:
+                    bundle.writestr('YeManCC-export-manifest.txt', manifest)
+                for name, rows in members:
+                    bundle.writestr(name, ''.join('\n' if row is None else json.dumps(row) + '\n' for row in rows))
+            before = path.read_bytes()
+            report = audit_zip(path, {'baseEvents': []})
+            self.assertEqual(path.read_bytes(), before)
+        return (report['commonEvidence']['gyroSampleLaneComparison'],
+                [finding for finding in report['violations'] if finding['kind'] == self.KIND], report['files'])
+
+    def test_mixed_event_rotation_only_flags_periodic_rows_by_the_exact_writer(self):
+        old = {**self.row(), 'writerProcessCreation100ns': '134393820000419715'}
+        missing = self.row()
+        del missing['writerProcessCreation100ns']
+        unversioned = self.row()
+        del unversioned['writerEnvelopeSchema']
+        event = self.EVENT + '.1'
+        sample = self.SAMPLE + '.2'
+        view, findings, entries = self.audit([
+            (event, [old, missing, unversioned, None, self.row(ok=True), self.row(ok=False),
+                     self.row(success=False), self.row(ok=0), self.row(success='false'), self.row()]),
+            (self.EVENT, []), (sample, [self.row()]),
+        ])
+        self.assertEqual(view['state'], 'separate-sampling-observed')
+        self.assertEqual(view['dedicatedSampleWitnessMembers'], [sample])
+        self.assertEqual(view['eligibleReadMembers'], [event, self.EVENT, sample])
+        self.assertEqual(view['confirmedEventCarrierSampleRows'], 2)
+        self.assertEqual([(item['file'], item['counts']['byPid'], item['exampleLines']) for item in findings],
+                         [(event, {'37': 2}, [5, 10])])
+        evidence = next(entry['gyroSampleLaneEvidence'] for entry in entries if entry['file'] == event)
+        self.assertEqual(evidence['countsByWriterAndShape'], {
+            'other-writer': {'periodic-sample': 1}, 'writer-unresolved': {'periodic-sample': 2},
+            'export-writer': {'periodic-sample': 2, 'explicit-failure': 2, 'unknown-result-fields': 2}})
+
+    def test_missing_or_inapplicable_dedicated_sample_is_not_a_clean_comparison(self):
+        alternate_writer = {**self.row(), 'writerPid': 38}
+        for samples in ([], [(self.SAMPLE, [alternate_writer])], [(self.SAMPLE, [self.row(ok=False)])],
+                        [(self.SAMPLE, [self.row(success=1)])], [('nested/' + self.SAMPLE, [self.row()])]):
+            with self.subTest(samples=samples):
+                view, findings, _ = self.audit([(self.EVENT, [self.row()]), *samples])
+                self.assertEqual(view['state'], 'separate-sampling-not-observed')
+                self.assertIsNone(view['confirmedEventCarrierSampleRows'])
+                self.assertEqual(findings, [])
+
+    def test_ambiguous_or_incomplete_manifest_does_not_bind_writer(self):
+        valid = self.manifest()
+        for manifests in ([], [valid, valid], [valid + 'processId=37\n'],
+                          [valid + valid.split('\n', 1)[1]],
+                          [valid.replace('"writerPid": 37', '"writerPid": 37, "writerPid": 37')],
+                          [self.manifest(writerProcessCreation100ns=None)], [valid.replace('processId=37', 'processId=38')]):
+            with self.subTest(manifests=manifests):
+                view, findings, _ = self.audit([(self.EVENT, [self.row()]), (self.SAMPLE, [self.row()])], manifests)
+                self.assertEqual(view['state'], 'export-writer-unresolved')
+                self.assertIsNone(view['reportedExportWriter'])
+                self.assertIsNone(view['confirmedEventCarrierSampleRows'])
+                self.assertEqual(findings, [])
+
+    def test_duplicate_member_is_excluded_on_either_side(self):
+        for name in (self.EVENT, self.SAMPLE):
+            with self.subTest(name=name):
+                view, findings, entries = self.audit([
+                    (self.EVENT, [self.row()]), (self.SAMPLE, [self.row()]), (name, [self.row()]),
+                ])
+                self.assertEqual(view['excludedRepeatedMembers'], {name: 2})
+                self.assertEqual([entry['archiveEntryOccurrence'] for entry in entries if entry['file'] == name], [0, 1])
+                self.assertEqual(findings, [])
+                self.assertEqual(view['confirmedEventCarrierSampleRows'], 0 if name == self.EVENT else None)
+
+
+class SleepSteamInspectionLaneTests(unittest.TestCase):
+    def test_game_and_writer_identity_use_only_their_own_fields(self):
+        event = 'sleep-steam-inspected'
+        game_birth, writer_birth = '134404382034175543', '134404353350830621'
+        sample = dict(event=event, snapshotSchemaVersion=2, snapshotPurpose='observation',
+                      snapshotReason='periodic', pid=9884, writerProcessCreation100ns=writer_birth,
+                      gameCreated=game_birth)
+        detail_rows = [sample, {**sample, 'gamePid': 2596}, {**sample, 'gamePid': 2596},
+                       {**sample, 'gamePid': True, 'gameCreated': '0'},
+                       {**sample, 'gamePid': 2596, 'gameCreated': str(int(game_birth) + 1)}]
+        low = dict(event=event, pid=4000, writerPid=9884, writerProcessCreation100ns=writer_birth,
+                   details={**sample, 'pid': 2596, 'gamePid': 5000, 'snapshotReason': 'state-change'})
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'steam-process-identities.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('native-detail.log', '\n'.join(map(json.dumps, detail_rows)))
+                z.writestr('sleep-facts.log', json.dumps(low))
+            result = audit_zip(path, {'baseEvents': []})
+        views = {item['file']: item['sleepSteamInspectionLaneEvidence']['processPairsBySelection']
+                 for item in result['files'] if 'sleepSteamInspectionLaneEvidence' in item}
+        old, current, invalid, later = views['native-detail.log']['periodic']
+        receipt, = views['sleep-facts.log']['state-change']
+        for pair in (old, current, invalid, later, receipt):
+            self.assertEqual(pair['writer'], dict(pid=9884, creation100ns=writer_birth,
+                                                 pidState='reported', creationState='reported'))
+        self.assertEqual(old['game'], dict(pid=None, creation100ns=game_birth,
+                                          pidState='missing', creationState='reported'))
+        self.assertEqual(invalid['game'], dict(pid=None, creation100ns=None,
+                                              pidState='invalid', creationState='invalid'))
+        self.assertEqual(current['game'], dict(pid=2596, creation100ns=game_birth,
+                                              pidState='reported', creationState='reported'))
+        self.assertEqual((current['rows'], current['exampleLines']), (2, [2, 3]))
+        self.assertEqual(current['bytes'], 2 * (len(json.dumps(detail_rows[1])) + 1))
+        self.assertEqual(later['game']['pid'], current['game']['pid'])
+        self.assertNotEqual(later['game']['creation100ns'], current['game']['creation100ns'])
+        self.assertEqual(receipt['game'], current['game'])
+
+    def test_log_read_states_preserve_strict_counters_and_reported_failures(self):
+        from log_lane_audit import steam_inspection_log_read_state
+        complete = dict(available=True, truncated=False, copiedBytes=10, originalBytes=10, limitBytes=64)
+        cases = [
+            ({}, 'read-evidence-unavailable'),
+            ({'nativePrimary': {'log': complete}}, 'reported-complete'),
+        ]
+        for changes, expected in (
+            ({'copiedBytes': 9}, 'reported-short-read'),
+            ({'copiedBytes': 11}, 'read-evidence-incomplete'),
+            ({'copiedBytes': True}, 'read-evidence-incomplete'),
+            ({'originalBytes': 1 << 64}, 'read-evidence-incomplete'),
+            ({'limitBytes': 0}, 'read-evidence-incomplete'),
+            ({'truncated': 0}, 'read-evidence-incomplete'),
+            ({'truncated': True}, 'reported-truncated'),
+            ({'available': False}, 'reported-unavailable'),
+            ({'available': False, 'win32Error': 5}, 'error-fields-present'),
+        ):
+            cases.append(({'nativePrimary': {'log': {**complete, **changes}}}, expected))
+        for value, expected in cases:
+            with self.subTest(value=value):
+                self.assertEqual(steam_inspection_log_read_state(value), expected)
+
+    def test_explicit_periodic_sample_in_root_low_members(self):
+        event = 'sleep-steam-inspected'
+        sample = dict(snapshotSchemaVersion=2, snapshotPurpose='observation', snapshotReason='periodic')
+        def row(detail, wrapped):
+            value = dict(event=event)
+            value.update(dict(details=detail) if wrapped else detail)
+            return json.dumps(value).encode()
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'steam-inspections.zip'
+            data = b'bad row\r\n' + row(sample, True) + b'\r\n' + b'\n'.join(
+                row({**sample, **invalid}, True) for invalid in (
+                    {'snapshotReason': 'state-change'}, {'snapshotPurpose': 'input-preflight'},
+                    {'snapshotSchemaVersion': 2.0}, {'snapshotSchemaVersion': None}))
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('sleep-facts.log.previous', data)
+                z.writestr('old/sleep-facts.log', data)
+                z.writestr('native-lifecycle.log.1', row(sample, False))
+                z.writestr('native-detail.log', b'\n'.join(row(detail, False) for detail in (
+                    sample, {**sample, 'snapshotReason': 'state-change'},
+                    {**sample, 'snapshotPurpose': 'suspend-baseline', 'snapshotReason': 'action-boundary'},
+                    {**sample, 'snapshotPurpose': 'input-preflight'}, {},
+                    {**sample, 'snapshotPurpose': 'input-postflight', 'snapshotReason': 'action-boundary'},
+                    {**sample, 'snapshotPurpose': 'reconcile-postflight', 'snapshotReason': 'action-boundary'},
+                    {**sample, 'snapshotPurpose': 'input-postflight'})))
+                z.writestr('other/native-lifecycle.log', row(sample, False))
+            result = audit_zip(path, {'baseEvents': []})
+        hits = [item for item in result['violations'] if item.get('event') == event]
+        self.assertEqual([(item['file'], item['kind'], item['exampleLines']) for item in hits], [
+            ('sleep-facts.log.previous', 'steam-inspection-periodic-in-sleep-low', [2]),
+            ('native-lifecycle.log.1', 'known-detail-in-native-low', [1]),
+            ('native-detail.log', 'resident-steam-inspection-in-native-detail', [2, 3, 6, 7])])
+        self.assertEqual(hits[0]['rawRowBytes'], len(row(sample, True)) + 2)
+        detail = next(item for item in result['files'] if item['file'] == 'native-detail.log')
+        self.assertEqual({state: item['rows'] for state, item in detail['sleepSteamInspectionLaneEvidence']['states'].items()},
+                         {'periodic': 1, 'state-change': 1, 'action-boundary': 3, 'unverified': 3})
+        reads = detail['sleepSteamInspectionLaneEvidence']['logReadStatesBySelection']
+        self.assertEqual(reads['periodic']['read-evidence-unavailable'],
+                         {'rows': 1, 'bytes': len(row(sample, False)) + 1, 'exampleLines': [1]})
+
+
+class SleepDeviceChangeLaneTests(unittest.TestCase):
+    def test_ordinary_device_tree_samples_in_sleep_facts(self):
+        import warnings
+        birth = '134401550065218553'
+        operation = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns=birth,
+                         ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        sample = dict(code=7, userStandby=False, standbyAgeEligible=False, retryCandidate=True)
+
+        def row(details, **fields):
+            value = dict(event='device-change', writerPid=37, writerProcessCreation100ns=birth, details=details)
+            return json.dumps({**value, **fields}).encode() + b'\r\n'
+
+        misplaced = row(sample)
+        old = row(sample, writerProcessCreation100ns='134401550065218552')
+        unknown = row(sample, writerPid=None, pid=37, hostPid=37)
+        legitimate = (row({**sample, 'userStandby': True}) + row({**sample, 'standbyAgeEligible': True}) +
+                      row({**sample, 'code': 32768}) + row({**sample, 'code': 32772}))
+        uncertain = (row({'code': 7}) + row({**sample, 'code': 7.0}) + row({**sample, 'code': True}) +
+                     row({**sample, 'code': '7'}) + row({**sample, 'userStandby': 0}) +
+                     row({**sample, 'standbyAgeEligible': None}) + row(None))
+        unrelated = row(sample, event='wake-boundary') + row(sample, event=None, kind='device-change')
+        name = 'sleep-facts.log'
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'sleep.zip'
+            with warnings.catch_warnings(), zipfile.ZipFile(path, 'w') as bundle:
+                warnings.filterwarnings('ignore', message='Duplicate name:')
+                bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
+                bundle.writestr(name, b'broken\n\n' + misplaced + legitimate + uncertain + unrelated + unknown)
+                bundle.writestr(name + '.previous', old)
+                bundle.writestr(name + '.previous', row(sample, writerPid=38))
+                bundle.writestr('steam/' + name, misplaced)
+                bundle.writestr('nested/' + name, misplaced)
+                bundle.writestr('unrelated!' + name, misplaced)
+                bundle.writestr('native-detail.log',
+                    row(sample, event='sleep-device-tree-sample', factEvent='device-change', pid=37, writerPid=38) +
+                    row(sample, event='sleep-device-tree-sample', pid=37) +
+                    row({**sample, 'userStandby': True}, event='sleep-device-tree-sample', factEvent='device-change', pid=37) +
+                    row(sample, event=None, kind='sleep-device-tree-sample', factEvent='device-change', pid=37) +
+                    row({**sample, 'code': 32768}, event='sleep-device-tree-sample', factEvent='device-change', pid=37) +
+                    row({'code': 7, 'userStandby': True}, event='sleep-device-tree-sample', factEvent='device-change', pid=37))
+            before = hashlib.sha256(path.read_bytes()).hexdigest()
+            report = audit_zip(path, {'baseEvents': []})
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
+
+        hits = [item for item in report['violations'] if item['kind'] == 'device-tree-sample-in-sleep-low']
+        self.assertEqual([(item['file'], item['archiveEntryOccurrence'], item['exampleLines']) for item in hits],
+                         [(name, 0, [3, 17]), (name + '.previous', 0, [1]), (name + '.previous', 1, [1])])
+        self.assertEqual(hits[0]['writerFootprint']['buckets']['export-writer'], {'rows': 1, 'bytes': len(misplaced)})
+        self.assertEqual(hits[0]['writerFootprint']['buckets']['writer-unresolved'], {'rows': 1, 'bytes': len(unknown)})
+        self.assertEqual(hits[1]['writerFootprint']['buckets']['same-pid-other-birth'], {'rows': 1, 'bytes': len(old)})
+        self.assertEqual(hits[2]['writerFootprint']['buckets']['other-writer']['rows'], 1)
+        view, = [item['sleepDeviceChangeLaneEvidence'] for item in report['files'] if item['file'] == name]
+        self.assertEqual(view['counts'], {'detail-only': 2, 'standby-context': 2, 'other-device-change': 2,
+                                          'unverified-context': 7})
+        self.assertEqual(view['reportedWriterBucketsByClass']['detail-only'], hits[0]['writerFootprint']['buckets'])
+        self.assertEqual(view['reportedWriterBucketsByClass']['unverified-context']['export-writer'],
+                         {'rows': 7, 'bytes': len(uncertain)})
+        self.assertEqual({key: value['exampleLines'] for key, value in view['unverifiedContextIssues'].items()}, {
+            'both-standby-fields-unusable': [8], 'code-invalid': [9, 10, 11], 'user-standby-unusable': [12],
+            'standby-age-unusable': [13], 'details-unavailable': [14]})
+        warning, = [item for item in report['coverageWarnings'] if item.get('kind') == 'sleep-device-change-lane-unverified']
+        self.assertEqual(warning['exampleLines'], list(range(8, 15)))
+        detail, = [item['sleepDeviceTreeDetailEvidence'] for item in report['files']
+                   if 'sleepDeviceTreeDetailEvidence' in item]
+        self.assertEqual(detail['counts'], {'detail-only': 1, 'unverified-context': 2, 'standby-context': 1,
+                                            'other-device-change': 1})
+        self.assertEqual(detail['reportedWriterBucketsByClass']['detail-only']['export-writer']['rows'], 1)
+        self.assertEqual(detail['unverifiedContextIssues']['fact-event-missing']['exampleLines'], [2])
+        reverse, = [item for item in report['violations']
+                    if item['kind'] == 'resident-sleep-device-change-in-native-detail']
+        self.assertEqual((reverse['file'], reverse['exampleLines']), ('native-detail.log', [3, 5]))
+
+
+class NativeLowWriterFootprintTests(unittest.TestCase):
+    BIRTH = '134401550065218553'
+
+    def manifest(self):
+        operation = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns=self.BIRTH,
+                         ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        return 'processId=37\nexportOperation=' + json.dumps(operation) + '\n'
+
+    def test_rog_unverified_selection_keeps_both_lanes_and_writer_relations_separate(self):
+        event = 'rog.controller-remap-noise-ignored'
+        base = dict(event=event, pid=37, writerProcessCreation100ns=self.BIRTH)
+        rows = [base, dict(base, writerProcessCreation100ns='123', terminal=False),
+                dict(base, pid=38), dict(base, writerProcessCreation100ns=None)]
+        lines = [(json.dumps(row) + '\r\n').encode() for row in rows]
+        lines[-1] = lines[-1].removesuffix(b'\r\n')
+        prefix = b'\xef\xbb\xbf{"event":"other"}\r\n\r\n'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'rog-unknown-writers.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', self.manifest())
+                archive.writestr('native-lifecycle.log', prefix + b''.join(lines))
+                archive.writestr('native-detail.log.1', lines[1])
+            report = audit_zip(path, {'baseEvents': [event]})
+        self.assertEqual(report['violations'], [])
+        warnings = {item['file']: item for item in report['coverageWarnings']}
+        witnesses = warnings['native-lifecycle.log']['rawLineWitnesses']
+        self.assertEqual(witnesses['rowsNotListed'], 0)
+        self.assertEqual([item['rawLineSha256'] for item in witnesses['rows']],
+                         [hashlib.sha256(line).hexdigest() for line in lines])
+        self.assertEqual([(item['line'], item['byteOffset'], item['byteLength']) for item in witnesses['rows']],
+                         [(i + 3, len(prefix) + sum(map(len, lines[:i])), len(line)) for i, line in enumerate(lines)])
+        self.assertEqual(warnings['native-detail.log.1']['rawLineWitnesses']['rows'][0]['rawLineSha256'],
+                         witnesses['rows'][1]['rawLineSha256'])
+        self.assertEqual(warnings['native-detail.log.1']['rawLineWitnesses']['rows'][0]['byteOffset'], 0)
+        low, detail = (warnings[name]['reportedWriterFootprintsBySelectionState']
+                       for name in ('native-lifecycle.log', 'native-detail.log.1'))
+        unknown = low['no-selection-fields']
+        for relation, i in (('export-writer', 0), ('other-writer', 2), ('writer-unresolved', 3)):
+            self.assertEqual(unknown['buckets'][relation], dict(rows=1, bytes=len(lines[i])))
+        self.assertEqual(unknown['exportWriterExampleLines'], [3])
+        for view in (low, detail):
+            self.assertEqual(view['invalid-selection-fields']['buckets']['same-pid-other-birth'],
+                             dict(rows=1, bytes=len(lines[1])))
+
+    def test_light_isolation_receipts_require_an_exact_writer_and_unique_retained_ticket(self):
+        from log_lane_audit import light_isolation_ticket_evidence
+        writer = dict(pid=37, writerProcessCreation100ns=self.BIRTH, session=0)
+        sel = dict(writer, event='summon-isolation-selected', mode='light-no-game')
+        ack = dict(writer, event='summon-light-gamepad', scope='steam-gamepad-navigation')
+        selections = [dict(sel, lightTicketSerial=n) for n in (71, 72, 72, 74)]
+        replies = [dict(ack, intentLightTicketSerial=n) for n in (71, 72, 73, 74, 0, True)]
+        replies[3]['writerProcessCreation100ns'] = '123'
+        replies += [ack, dict(ack, intentLightTicketSerial=71, writerProcessCreation100ns=None)]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'light.zip'
+            with zipfile.ZipFile(path, 'w') as bundle:
+                bundle.writestr('YeManCC-export-manifest.txt', self.manifest())
+                bundle.writestr('native-detail.log', ''.join(json.dumps(r)+'\n' for r in replies))
+                bundle.writestr('native-lifecycle.1.log', ''.join(json.dumps(r)+'\n' for r in selections))
+                bundle.writestr('nested/native-lifecycle.log', json.dumps(dict(sel, lightTicketSerial=73))+'\n')
+            view = audit_zip(path, {'baseEvents': []})['commonEvidence']['lightIsolationTicketEvidence']
+        receipts = view['events'][ack['event']]
+        self.assertEqual({key: value['rows'] for key, value in receipts.items()}, {
+            'linked-to-retained-selection': 1, 'ambiguous-retained-selection': 1, 'selection-not-retained': 2,
+            'no-ticket': 1, 'invalid-ticket-fields': 1, 'ticket-unreported': 1, 'writer-unresolved': 1})
+        linked, = receipts['linked-to-retained-selection']['examples']
+        self.assertEqual(linked['selection'], {'file': 'native-lifecycle.1.log', 'archiveEntryOccurrence': 0, 'line': 1})
+        self.assertEqual(linked['writerRelation'], 'export-writer')
+        bounded = light_isolation_ticket_evidence([
+            ('native-lifecycle.log', list(enumerate(selections, 1)), {}),
+            ('native-detail.log', list(enumerate(replies, 1)), {})], ('37', self.BIRTH), max_anchors=1)
+        self.assertEqual(bounded['selectionRowsOutsideIndex'], 3)
+        self.assertEqual(bounded['events'][ack['event']]['selection-index-incomplete']['rows'], 3)
+
+    def test_frame_admission_lane_coverage_is_not_a_verdict_for_unmarked_rows(self):
+        name = 'native-lifecycle.1.log'
+        base = dict(event='input-host-frame-admission', pid=37, writerProcessCreation100ns=self.BIRTH)
+        legacy = {key: val for key, val in base.items() if key != 'writerProcessCreation100ns'}
+        sample = {**base, 'readRepeatSample': True}
+        cause = 'canonical-read-already-consumed'
+        cases = [base, legacy, {**base, 'readRepeatSample': 1},
+                 {**base, 'readRepeatRecord': {}}, {**base, 'readRepeatRecord': 'repeat-summary'},
+                 {**base, 'assemblyCause': cause}, {**base, 'assemblyCause': 'unknown'}, sample]
+        raw = [json.dumps(row).encode('utf-8') + b'\r\n' for row in cases]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'frame.zip'
+            with zipfile.ZipFile(path, 'w') as bundle:
+                bundle.writestr('YeManCC-export-manifest.txt', self.manifest())
+                bundle.writestr(name, b''.join(raw[:2]) + b'bad-json\n' + b''.join(raw[2:]))
+                bundle.writestr('native-detail.log.1', raw[-1])
+                bundle.writestr('nested/' + name, raw[0])
+                bundle.writestr('native-lifecycle.log.pending', raw[0])
+            audit = audit_zip(path, {'baseEvents': [base['event']]})
+        views = {f['file']: f['frameAdmissionLaneCoverage'] for f in audit['files']
+                 if 'frameAdmissionLaneCoverage' in f}
+        self.assertEqual(set(views), {name, 'native-detail.log.1'})
+        low = views[name]
+        self.assertEqual(low['observedRows'], 8)
+        self.assertEqual(low['reportedExportWriter']['writerProcessCreation100ns'], self.BIRTH)
+        self.assertEqual({key: view['exampleLines'] for key, view in low['states'].items()}, {
+            'unmarked': [1, 2], 'unrecognized-marker': [4, 5, 8], 'reported-resident-receipt': [6],
+            'assembly-cause-only': [7], 'reported-detail-sample': [9]})
+        self.assertEqual(low['states']['unmarked']['writerBuckets']['writer-unresolved'],
+                         {'rows': 1, 'bytes': len(raw[1])})
+        self.assertEqual(low['states']['unmarked']['writerBuckets']['export-writer'],
+                         {'rows': 1, 'bytes': len(raw[0])})
+        self.assertEqual(views['native-detail.log.1']['states']['reported-detail-sample']['exampleLines'], [1])
+        self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in audit['violations']],
+                         [('known-detail-in-native-low', name, [9])])
+
+    def test_frame_admission_inverse_lane_and_conflicting_markers(self):
+        base = dict(event='input-host-frame-admission', pid=37, writerProcessCreation100ns=self.BIRTH)
+        labels = ('episode-start', 'first-recovery', 'context-changed', 'repeat-summary')
+        resident = [{**base, 'readRepeatRecord': label} for label in labels]
+        mixed = {**resident[0], 'readRepeatSample': True}
+        malformed = {**resident[1], 'readRepeatSample': 1}
+        alias = {k: v for k, v in resident[2].items() if k != 'event'}
+        alias['eventName'] = base['event']
+        sample = {**base, 'readRepeatSample': True}
+        def wire(rows):
+            return b''.join(json.dumps(row).encode() + b'\r\n' for row in rows)
+        low, detail = 'native-lifecycle.log', 'native-detail.1.log'
+        resident_bytes = wire(resident)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'frame.zip'
+            with zipfile.ZipFile(path, 'w') as bundle:
+                bundle.writestr('YeManCC-export-manifest.txt', self.manifest())
+                bundle.writestr(low, wire([mixed, sample, resident[0]]))
+                bundle.writestr(detail, wire([base, mixed, malformed, alias, sample]) + b'bad-json\n' + resident_bytes)
+                bundle.writestr('nested/' + detail, resident_bytes)
+                bundle.writestr('native-detail.log.pending', resident_bytes)
+            audit = audit_zip(path, {'baseEvents': [base['event']]})
+        violations = {v['kind']: v for v in audit['violations']}
+        self.assertEqual(set(violations), {'known-detail-in-native-low', 'frame-admission-resident-in-native-detail'})
+        self.assertEqual(violations['known-detail-in-native-low']['exampleLines'], [2])
+        misplaced = violations['frame-admission-resident-in-native-detail']
+        self.assertEqual(misplaced['file'], detail)
+        self.assertEqual(misplaced['archiveEntryOccurrence'], 0)
+        self.assertEqual(misplaced['exampleLines'], [7, 8, 9, 10])
+        self.assertEqual(misplaced['counts']['all'], 4)
+        self.assertEqual(misplaced['nativeDetailFindingWriterFootprint']['buckets']['export-writer'],
+                         {'rows': 4, 'bytes': len(resident_bytes)})
+        coverage = {entry['file']: entry['frameAdmissionLaneCoverage'] for entry in audit['files']
+                    if 'frameAdmissionLaneCoverage' in entry}
+        self.assertEqual(set(coverage), {low, detail})
+        self.assertEqual(coverage[low]['states']['conflicting-markers']['exampleLines'], [1])
+        self.assertEqual(coverage[detail]['states']['conflicting-markers']['exampleLines'], [2])
+        self.assertEqual(coverage[detail]['states']['unrecognized-marker']['exampleLines'], [3])
+        self.assertEqual(coverage[detail]['observedRows'], 8)
+
+    def test_root_lifecycle_attributes_original_bytes_by_reported_writer(self):
+        current = {'event': 'short', 'pid': 37, 'writerProcessCreation100ns': self.BIRTH}
+        old = {**current, 'writerProcessCreation100ns': '134401550065218552'}
+        unknown = {**current, 'pid': True, 'writerPid': 37}
+        other = {**current, 'pid': 38, 'writerPid': 37}
+        missing = {key: value for key, value in current.items() if key != 'writerProcessCreation100ns'}
+        larger = {**current, 'event': 'larger', 'text': 'µ' * 70}
+
+        def encode(row, ending=b'\n'):
+            return json.dumps(row, ensure_ascii=False).encode('utf-8') + ending
+
+        exact = b'\xef\xbb\xbf' + encode(current, b'\r\n')
+        other_bytes, old_bytes = encode(other), encode(old)
+        missing_bytes, unknown_bytes = encode(missing), encode(unknown)
+        larger_bytes = encode(larger, b'')
+        unparsed = b'\r\nnot-json\n[]\r\n'
+        payload = exact + missing_bytes + unparsed + old_bytes + unknown_bytes + other_bytes + larger_bytes
+        path_name = 'native-lifecycle.log.1'
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'native.zip'
+            with zipfile.ZipFile(path, 'w') as bundle:
+                bundle.writestr('YeManCC-export-manifest.txt', self.manifest())
+                bundle.writestr(path_name, payload)
+                bundle.writestr('nested/' + path_name, payload)
+                bundle.writestr('native-detail.log', payload)
+            report = audit_zip(path, {'baseEvents': []})
+            with zipfile.ZipFile(path) as bundle:
+                self.assertEqual(bundle.read(path_name), payload)
+
+        scoped = [(item['file'], item['nativeLowWriterFootprint']) for item in report['files']
+                  if 'nativeLowWriterFootprint' in item]
+        self.assertEqual([name for name, _ in scoped], [path_name])
+        view = scoped[0][1]
+        self.assertEqual(view['reportedExportWriter'], {'writerPid': 37, 'writerProcessCreation100ns': self.BIRTH})
+        self.assertEqual(view['buckets'], {
+            'export-writer': {'rows': 2, 'bytes': len(exact + larger_bytes)},
+            'same-pid-other-birth': {'rows': 1, 'bytes': len(old_bytes)},
+            'other-writer': {'rows': 1, 'bytes': len(other_bytes)},
+            'writer-unresolved': {'rows': 2, 'bytes': len(missing_bytes + unknown_bytes)},
+            'export-writer-unresolved': {'rows': 0, 'bytes': 0}})
+        self.assertEqual(view['bytesOutsideParsedObjectRows'], len(unparsed))
+        self.assertEqual(view['topExportWriterEventsByBytes'], [
+            {'event': 'larger', 'rows': 1, 'bytes': len(larger_bytes)}, {'event': 'short', 'rows': 1, 'bytes': len(exact)}])
+
+    def test_ambiguous_manifest_and_repeated_members_keep_bytes_unbound_and_separate(self):
+        import warnings
+        name = 'native-lifecycle.log'
+        row = json.dumps(dict(event='short', pid=37, writerProcessCreation100ns=self.BIRTH)).encode() + b'\n'
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'native.zip'
+            with warnings.catch_warnings(), zipfile.ZipFile(path, 'w') as bundle:
+                warnings.filterwarnings('ignore', message='Duplicate name:', category=UserWarning)
+                bundle.writestr('YeManCC-export-manifest.txt', self.manifest() + 'processId=37\n')
+                bundle.writestr(name, row)
+                bundle.writestr(name, row * 2)
+            report = audit_zip(path, {'baseEvents': []})
+        files = [item for item in report['files'] if item['file'] == name]
+        self.assertEqual([item['archiveEntryOccurrence'] for item in files], [0, 1])
+        for i, item in enumerate(files, 1):
+            view = item['nativeLowWriterFootprint']
+            self.assertIsNone(view['reportedExportWriter'])
+            self.assertEqual(view['buckets']['export-writer-unresolved'], {'rows': i, 'bytes': i * len(row)})
+            self.assertEqual(view['buckets']['export-writer'], {'rows': 0, 'bytes': 0})
+            self.assertEqual(view['topExportWriterEventsByBytes'], [])
+
+
+    def test_native_low_findings_measure_only_matching_physical_rows_by_writer(self):
+        def row(pid=37, birth=self.BIRTH, *, event='system-xinput-readback', reason='buttons-change', ending=b'\n'):
+            return json.dumps(dict(event=event, pid=pid, writerProcessCreation100ns=birth,
+                                   reason=reason), ensure_ascii=False).encode('utf-8') + ending
+
+        current = b'\xef\xbb\xbf' + row(ending=b'\r\n')
+        reused = row(birth='134393820000419717')
+        historical = row(pid=36)
+        unknown = row(birth=None, ending=b'')
+        foreign = row(event='monitor-data-snapshot')
+        normal = row(reason='mask-change')
+        payload = current + normal + b'not-json\n' + historical + foreign + reused + unknown
+        name = 'native-lifecycle.log'
+        with tempfile.TemporaryDirectory() as temp:
+            import warnings
+            path = Path(temp) / 'findings.zip'
+            with warnings.catch_warnings(), zipfile.ZipFile(path, 'w') as bundle:
+                warnings.filterwarnings('ignore', message='Duplicate name:', category=UserWarning)
+                bundle.writestr('YeManCC-export-manifest.txt', self.manifest())
+                bundle.writestr(name, payload)
+                bundle.writestr(name, normal + historical)
+                bundle.writestr('native-detail.log', payload)
+            audit = audit_zip(path, {'baseEvents': []})
+        system = [item for item in audit['violations'] if item['event'] == 'system-xinput-readback']
+        self.assertEqual([(item['archiveEntryOccurrence'], item['exampleLines']) for item in system],
+                         [(0, [1, 4, 6, 7]), (1, [2])])
+        self.assertEqual(system[0]['nativeLowFindingWriterFootprint']['buckets'], {
+            'export-writer': {'rows': 1, 'bytes': len(current)},
+            'same-pid-other-birth': {'rows': 1, 'bytes': len(reused)},
+            'other-writer': {'rows': 1, 'bytes': len(historical)},
+            'writer-unresolved': {'rows': 1, 'bytes': len(unknown)},
+            'export-writer-unresolved': {'rows': 0, 'bytes': 0}})
+        self.assertEqual(system[0]['nativeLowFindingWriterFootprint']['exportWriterExampleLines'], [1])
+        self.assertEqual(system[1]['nativeLowFindingWriterFootprint']['exportWriterExampleLines'], [])
+        monitor, = [item for item in audit['violations'] if item['event'] == 'monitor-data-snapshot']
+        self.assertEqual(monitor['nativeLowFindingWriterFootprint']['exportWriterExampleLines'], [5])
+        self.assertEqual(monitor['nativeLowFindingWriterFootprint']['buckets']['export-writer'],
+                         {'rows': 1, 'bytes': len(foreign)})
+
+    def test_native_low_findings_do_not_attribute_unknown_export_writer_by_filename_or_pid_alone(self):
+        value = lambda birth: json.dumps(dict(event='system-xinput-readback', reason='buttons-change',
+                                             pid=37, writerProcessCreation100ns=birth)).encode() + b'\n'
+        reported, missing = value(self.BIRTH), value(None)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'YeManCC-logs-20261126-150201-37-123-1.zip'
+            with zipfile.ZipFile(path, 'w') as bundle:
+                bundle.writestr('YeManCC-export-manifest.txt', 'processId=37\n')
+                bundle.writestr('native-lifecycle.log', reported + missing)
+            finding, = audit_zip(path, {'baseEvents': []})['violations']
+        self.assertEqual(finding['counts']['currentPidMatch'], 2)
+        footprint = finding['nativeLowFindingWriterFootprint']
+        self.assertIsNone(footprint['reportedExportWriter'])
+        self.assertEqual(footprint['exportWriterExampleLines'], [])
+        self.assertEqual(footprint['buckets']['export-writer-unresolved'], {'rows': 1, 'bytes': len(reported)})
+        self.assertEqual(footprint['buckets']['writer-unresolved'], {'rows': 1, 'bytes': len(missing)})
+
+
 class DomainWriterEnvelopeTests(unittest.TestCase):
     @staticmethod
     def row(pid=37,birth='134393820000419716'):
@@ -784,14 +2764,53 @@ class WindowsQueryFinalizationTests(unittest.TestCase):
         row.update(queryAttempts=0,querySuppressed=True)
         self.assertEqual(read()['state'],'contradictory')
 
+    def test_deadline_wait_count_is_optional_and_requires_current_deadline(self):
+        from log_lane_audit import windows_export_query_record
+        row = self.source()
+        key = 'commandCaptureDeadlineWait'
+        def read():
+            return windows_export_query_record({'windowsSleepDiagnostics': row})[key]
+        self.assertEqual(read()['state'], 'missing')
+        for value in (0, 487):
+            row[key] = {'schema': 1, 'waitTimeoutCount': value}
+            self.assertEqual(read(), {'state': 'reported-wait-timeout-count', 'reported': {'waitTimeoutCount': value}})
+        row[key]['waitTimeoutCount'] = True
+        self.assertEqual(read()['state'], 'invalid-fields')
+        row[key]['waitTimeoutCount'] = 487
+        row['query']['completion'] = 'child-exit'
+        self.assertEqual(read()['state'], 'contradictory')
+
+    def test_deadline_wait_elapsed_requires_bounded_current_loop_timing(self):
+        from log_lane_audit import windows_export_query_record
+        row = self.source()
+        row['query']['elapsedMs'] = 10000
+        key = 'commandCaptureDeadlineWait'
+        row[key] = {'schema': 1, 'waitTimeoutCount': 400, 'waitTimeoutElapsedMs': 8000}
+        def read():
+            return windows_export_query_record({'windowsSleepDiagnostics': row})
+        timing = key + 'Timing'
+        self.assertEqual(read()[timing]['state'], 'capture-loop-timing-unavailable')
+        row['queryPhaseElapsedMs'] = dict(preparation=0, captureCall=10000, setupThroughResume=0, captureLoop=10000)
+        self.assertEqual(read()[timing], dict(state='reported-wait-timeout-elapsed', reported=dict(
+            waitTimeoutElapsedMs=8000, captureLoopOutsideTimedOutWaitsMs=2000)))
+        for elapsed, count, expected in ((True, 400, 'invalid-fields'), (10001, 400, 'contradictory'),
+                                         (1, 0, 'contradictory'), (0, 0, 'reported-wait-timeout-elapsed')):
+            row[key].update(waitTimeoutElapsedMs=elapsed, waitTimeoutCount=count)
+            self.assertEqual(read()[timing]['state'], expected)
+            self.assertEqual(read()[key]['reported']['waitTimeoutCount'], count)
+
     def test_query_phase_timing_separates_missing_from_zero_and_accepts_partial_setup_failure(self):
         from log_lane_audit import windows_export_query_record
         row=self.source();row['query']['elapsedMs']=10020
+        def deadline():return windows_export_query_record({'windowsSleepDiagnostics':row})['currentDeadlineTiming']
         def read():return windows_export_query_record({'windowsSleepDiagnostics':row})['queryPhaseElapsedMs']
         self.assertEqual(read(),{'state':'missing','reported':{}})
+        self.assertEqual(deadline()['state'], 'missing')
         phase={'preparation':0,'captureCall':10019,'setupThroughResume':3,'captureLoop':10016}
         row['queryPhaseElapsedMs']={**phase,'extra':'not retained'}
         self.assertEqual(read(),{'state':'reported-completed-phases','reported':phase})
+        self.assertEqual((deadline()['outsidePreparationAndCaptureMs'], deadline()['captureLoopMs'],
+                          deadline()['captureOutsideSetupAndLoopMs'], deadline()['waitCountState']), (1, 10016, 0, 'missing'))
         row['query'].update(ran=False,completion='setup-create-process')
         row['queryPhaseElapsedMs']={'preparation':0,'captureCall':5}
         self.assertEqual(read(),{'state':'reported-completed-phases','reported':row['queryPhaseElapsedMs']})
@@ -914,6 +2933,117 @@ class WindowsQueryOutputTests(unittest.TestCase):
 
 
 class HidHideWriterObservationTests(unittest.TestCase):
+    def test_normal_command_marker_requires_a_compatible_resident_route(self):
+        from log_lane_audit import hidhide_writer_lane_state, hidhide_writer_normal_command
+
+        row = self.row()
+        self.assertIsNone(hidhide_writer_normal_command(row, hidhide_writer_lane_state(row)))
+        resident = dict(row, writerResidentSettlementV1='normal-nonzero-exit', writerNormalCommandV1='dev-list')
+        self.assertEqual(hidhide_writer_lane_state(resident), 'reported-resident-receipt')
+        self.assertEqual(hidhide_writer_normal_command(resident, hidhide_writer_lane_state(resident)), 'dev-list')
+        invalid = dict(resident, writerResidentSettlementV1='normal-other-command')
+        self.assertEqual(hidhide_writer_lane_state(invalid), 'invalid-normal-command-marker')
+        self.assertEqual(hidhide_writer_normal_command(invalid, hidhide_writer_lane_state(invalid)), 'invalid-marker')
+        self.assertEqual(hidhide_writer_normal_command(dict(resident, writerNormalCommandV1=['dev-list']),
+                         'reported-resident-receipt'), 'invalid-marker')
+
+    def test_failure_writer_links_report_missing_attempt_ids_without_guessing(self):
+        from log_lane_audit import hidhide_failure_writer_links
+
+        failure = dict(event='hidhide.command-failed', operation='--dev-list')
+        settlement = self.row()
+        members = [('native-lifecycle.log.1', [(1, settlement), (2, failure)], {}),
+                   ('native-detail.prev.log', [(1, failure)], {}),
+                   ('nested/native-lifecycle.log', [(1, failure)], {})]
+        links = hidhide_failure_writer_links(members)
+        self.assertEqual(links['failureRowsMissingAttemptIdByLane'], {'native-low': 1, 'native-detail': 1})
+        self.assertEqual(links['markedFailureRows'], 0)
+        self.assertEqual(links['observations'], [])
+        self.assertIsNone(hidhide_failure_writer_links([('native-lifecycle.log', [(1, settlement)], {})]))
+
+    def test_failure_writer_links_compare_exit_classes_without_assuming_cleanup_exit(self):
+        from log_lane_audit import hidhide_failure_writer_links
+
+        row = self.row()
+        failure = dict(event='hidhide.command-failed', pid=row['pid'],
+                       writerProcessCreation100ns=row['writerProcessCreation100ns'],
+                       writerAttemptId=row['attemptId'], stage='child-exit', childExitCode=5)
+        read = dict(row, writerReadSettlementV1='dev-list')
+        nonzero = dict(row, writerResidentSettlementV1='normal-nonzero-exit')
+        other = dict(row, writerResidentSettlementV1='normal-other-command')
+        cleanup = dict(row, writerResidentSettlementV1='cleanup')
+        for settlements, code, state, expected in (
+                ([read], 5, 'conflicting-reported-exit-class', ['zero']),
+                ([nonzero], 5, 'matching-reported-exit-class', ['nonzero']),
+                ([other], 5, 'conflicting-reported-exit-class', ['zero']),
+                ([cleanup, row], 5, 'no-validated-settlement-exit-class', []),
+                ([read, read, nonzero], 5, 'conflicting-settlement-exit-classes', ['nonzero', 'zero']),
+                ([nonzero], True, 'failure-child-exit-unavailable', ['nonzero'])):
+            with self.subTest(state=state, expected=expected):
+                failure_row = dict(failure, childExitCode=code)
+                report = hidhide_failure_writer_links([
+                    ('native-lifecycle.log', [(1, failure_row)], {}),
+                    ('native-detail.log', list(enumerate(settlements, 1)), {})])
+                result, = report['observations']
+                self.assertEqual(result['childExitComparison'], dict(state=state,
+                    failureExitClass='nonzero' if code == 5 else None, settlementExitClasses=expected))
+                self.assertIsNone(result['postSettlementFailure'])
+
+    def test_failure_writer_links_require_same_reported_writer_attempt(self):
+        receipt = self.row()
+        birth = receipt['writerProcessCreation100ns']
+        failure = dict(event='hidhide.command-failed', pid=37, writerProcessCreation100ns=birth,
+                       writerAttemptId='OWN-1', operation='--dev-list', stage='post-settlement-deadline',
+                       error=258, childExitCode=0)
+        packed = {k: v for k, v in receipt.items() if k not in ('scope', 'jobName', 'parentPid', 'parentBirth')}
+        packed['writerReceiptDefaultsV2'] = 2
+        packed['writerReadSettlementV1'] = 'dev-list'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'writer-links.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name, rows in (
+                    ('native-lifecycle.log', [failure, dict(failure, writerProcessCreation100ns='2'),
+                                              dict(failure, pid=True), dict(failure, writerAttemptId='OWN-2', error=True),
+                                              dict(receipt, writerReadSettlementV1='dev-hide'),
+                                              dict(failure, operation='--app-list', stage='post-settlement-request-stale',
+                                                   childExitCode=5),
+                                              dict(failure, writerAttemptId='OWN-3', error=1223, childExitCode=5,
+                                                   stage='post-settlement-request-stale')]),
+                    ('native-detail.log.1', [packed, dict(receipt, parentBirth='2'),
+                                             dict(receipt, reason='exact-native-child-and-job-writer-quiescent')]),
+                    ('nested/native-detail.log', [receipt]),
+                ):
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in rows))
+            links = audit_zip(path, {'baseEvents': []})['commonEvidence']['hidHideFailureWriterLinks']
+        self.assertEqual((links['markedFailureRows'], links['invalidIdentityRows'], links['eligibleFailuresNotChecked']),
+                         (6, 1, 0))
+        first, reused_pid, absent_attempt, conflicting, nonzero = links['observations']
+        self.assertEqual(first['state'], 'reported-owned-settlement-found')
+        self.assertEqual(first['reportedFailure'], dict(operation='--dev-list', stage='post-settlement-deadline',
+                                                       error=258, childExitCode=0))
+        self.assertEqual(first['settlementRows'], 2)
+        self.assertEqual(first['settlementRowsByLane'], {'native-low': 1, 'native-detail': 1})
+        self.assertEqual(first['reportedReadSettlementRowsByLane'], {'native-detail': 1})
+        self.assertEqual(first['readOperationComparison'], dict(state='matching-reported-operation',
+                         operations=['--dev-list'], childOrRequestSuccessProven=False))
+        self.assertEqual(conflicting['readOperationComparison']['state'], 'conflicting-reported-operation')
+        self.assertEqual(reused_pid['readOperationComparison']['state'], 'no-validated-read-marker')
+        self.assertEqual(first['postSettlementFailure'], dict(stage='post-settlement-deadline',
+                         state='reported-stage-and-code-agree', expectedError=258,
+                         childExitState='reported-zero-child-exit', ownedSettlementRetained=True,
+                         requestSuccessProven=False))
+        self.assertEqual(conflicting['postSettlementFailure']['state'], 'failure-code-disagrees-with-stage')
+        self.assertEqual(conflicting['postSettlementFailure']['childExitState'],
+                         'nonzero-child-exit-conflicts-with-read-marker')
+        self.assertEqual(nonzero['postSettlementFailure']['state'], 'reported-stage-and-code-agree')
+        self.assertEqual(nonzero['postSettlementFailure']['childExitState'], 'reported-nonzero-child-exit')
+        self.assertFalse(nonzero['postSettlementFailure']['ownedSettlementRetained'])
+        self.assertEqual(absent_attempt['postSettlementFailure']['state'], 'failure-code-unavailable')
+        self.assertEqual(first['settlementReferences'], [dict(file='native-lifecycle.log', line=5, archiveEntryOccurrence=0),
+                                                        dict(file='native-detail.log.1', line=1, archiveEntryOccurrence=0)])
+        self.assertEqual([v['state'] for v in (reused_pid, absent_attempt)], ['no-match-in-archive'] * 2)
+        self.assertNotIn('error', absent_attempt['reportedFailure'])
+
     @staticmethod
     def row(**values):
         return dict(event='hidhide-cli-writer',scope='CLI writer only; no target/physical-return/game proof',phase='settled',reason='exact-owned-CLI-root-and-subtree-exited',attemptId='OWN-1',jobName='Local\\YMCC.HidHide.Cli.OWN-1',parentPid=37,parentBirth='134393820000419716',childPid=51,childBirth='134393820000419717',pid=37,writerProcessCreation100ns='134393820000419716',**values)
@@ -921,6 +3051,171 @@ class HidHideWriterObservationTests(unittest.TestCase):
     def record(row):
         from log_lane_audit import hidhide_writer_observation_record
         return hidhide_writer_observation_record(row)
+
+    def test_read_settlement_lane_requires_valid_same_row_marker_and_owned_receipt(self):
+        marked = self.row(writerReadSettlementV1='dev-list')
+        packed = {k: v for k, v in marked.items() if k not in ('scope', 'jobName', 'parentPid', 'parentBirth')}
+        packed['writerReceiptDefaultsV2'] = 2
+        alias = {k: v for k, v in {**marked, 'eventName': marked['event']}.items() if k != 'event'}
+        resident = [self.row(), {**marked, 'writerReadSettlementV1': 'dev-hide'},
+                    {**marked, 'writerReadSettlementV1': True}, {**marked, 'phase': 'deferred'},
+                    {**marked, 'reason': 'exact-native-child-and-job-writer-quiescent'}]
+        quiescent = {**self.row(), 'reason': 'exact-native-child-and-job-writer-quiescent'}
+        deferred = {**self.row(), 'phase': 'deferred', 'reason': 'recorded-CLI-child-alive-or-unknown'}
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'lanes.zip'
+            def rows(*values):
+                return ''.join(json.dumps(row) + '\n' for row in values).encode()
+            AuditTests.receipt_selection_write(path, [('native-lifecycle.log.1', rows(packed, *resident, alias)),
+                ('native-detail.log', rows(marked, quiescent, self.row(), deferred,
+                                           dict(quiescent, childPid=True), dict(self.row(), childPid=True))),
+                ('nested/native-lifecycle.log', rows(marked))])
+            report = audit_zip(path, {'baseEvents': ['hidhide-cli-writer']})
+        found = [v for v in report['violations'] if v['kind'] == 'hidhide-read-settlement-in-native-low']
+        self.assertEqual([(v['file'], v['exampleLines']) for v in found], [('native-lifecycle.log.1', [1])])
+        low, detail = (next(f for f in report['files'] if f['file'] == name)['hidHideWriterLaneCoverage']['states']
+                       for name in ('native-lifecycle.log.1', 'native-detail.log'))
+        self.assertEqual({k: v['rows'] for k, v in low.items()}, {'reported-read-settlement': 1,
+            'reported-owned-settlement-command-unknown': 1, 'invalid-read-settlement-marker': 4})
+        self.assertEqual(low['reported-owned-settlement-command-unknown'],
+                         {'rows': 1, 'bytes': len(rows(self.row())), 'exampleLines': [2]})
+        self.assertEqual(detail['reported-read-settlement']['rows'], 1)
+        self.assertEqual(detail['reported-resident-receipt']['exampleLines'], [2, 4])
+        self.assertEqual(detail['reported-owned-settlement-command-unknown']['exampleLines'], [3])
+        self.assertEqual(detail['legacy-or-resident']['exampleLines'], [5, 6])
+        found = [v for v in report['violations'] if v['kind'] == 'hidhide-writer-resident-in-native-detail']
+        self.assertEqual([(v['file'], v['exampleLines']) for v in found], [('native-detail.log', [2, 4])])
+
+    def test_hidhide_resident_route_preserves_legacy_and_reports_reverse_lane(self):
+        routes = ('normal-other-command', 'normal-nonzero-exit', 'cleanup', 'pending-reap')
+        resident = [self.row(writerResidentSettlementV1=route) for route in routes]
+        invalid = [self.row(writerResidentSettlementV1=True),
+                   self.row(writerResidentSettlementV1='cleanup', writerReadSettlementV1='dev-list')]
+        def lines(rows):
+            return ''.join(json.dumps(row) + '\n' for row in rows)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'resident.zip'
+            AuditTests.receipt_selection_write(path, [('native-lifecycle.log', lines(resident + invalid + [self.row()])),
+                                                      ('native-detail.log', lines(resident + invalid))])
+            report = audit_zip(path, {'baseEvents': ['hidhide-cli-writer']})
+        low = next(row for row in report['files'] if row['file'] == 'native-lifecycle.log')['hidHideWriterLaneCoverage']
+        self.assertEqual(low['residentOwnedSettlementRoutes'], dict.fromkeys(routes, 1))
+        self.assertEqual(low['states']['invalid-resident-settlement-marker']['rows'], 2)
+        self.assertEqual(low['states']['reported-owned-settlement-command-unknown']['rows'], 1)
+        self.assertEqual([(row['kind'], row['exampleLines']) for row in report['violations']],
+                         [('hidhide-writer-resident-in-native-detail', [1, 2, 3, 4])])
+
+    def test_hidhide_command_route_conflicts_are_coverage_not_wrong_lane(self):
+        good_read = self.row(writerReadSettlementV1='dev-list')
+        good_failure = self.row(writerResidentSettlementV1='normal-nonzero-exit', writerNormalCommandV1='dev-list')
+        conflicting = [self.row(writerResidentSettlementV1='normal-other-command', writerNormalCommandV1='dev-list'),
+                       dict(good_read, writerNormalCommandV1='dev-list'),
+                       self.row(writerResidentSettlementV1='cleanup', writerReadSettlementV1='app-list')]
+        no_child_read = dict(good_read, childPid=0, childBirth='')
+        no_child_normal = dict(good_failure, childPid=0, childBirth='')
+        cleanup = dict(self.row(writerResidentSettlementV1='cleanup'), childPid=0, childBirth='')
+        other_read = self.row(writerReadSettlementV1='app-list')
+        lines = [json.dumps(row) + '\n' for row in (
+            good_read, good_failure, *conflicting, no_child_read, no_child_normal, cleanup, other_read)]
+        payload = ''.join(lines)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'conflict.zip'
+            AuditTests.receipt_selection_write(path, [('native-lifecycle.log', payload), ('native-detail.log.1', payload)])
+            report = audit_zip(path, {'baseEvents': ['hidhide-cli-writer']})
+        self.assertEqual({v['kind']: v['exampleLines'] for v in report['violations']}, {
+            'hidhide-read-settlement-in-native-low': [1, 9], 'hidhide-writer-resident-in-native-detail': [2, 8]})
+        for finding in report['violations']:
+            witnesses = finding['rawLineWitnesses']
+            self.assertEqual(witnesses['coordinateBasis'], 'original member')
+            self.assertEqual(witnesses['rowsNotListed'], 0)
+            self.assertEqual(witnesses['rows'], [dict(line=line,
+                byteOffset=len(''.join(lines[:line - 1]).encode()), byteLength=len(lines[line - 1].encode()),
+                rawLineSha256=hashlib.sha256(lines[line - 1].encode()).hexdigest())
+                for line in finding['exampleLines']])
+        for member in report['files']:
+            self.assertEqual(member['hidHideWriterLaneCoverage']['readCommandVolume'], {
+                'dev-list': {'rows': 1, 'bytes': len(lines[0].encode()), 'exampleLines': [1]},
+                'app-list': {'rows': 1, 'bytes': len(lines[8].encode()), 'exampleLines': [9]},
+            })
+        warnings = [w for w in report['coverageWarnings'] if w['kind'] == 'hidhide-writer-lane-selection-unverified']
+        self.assertEqual(len(warnings), 2)
+        for warning in warnings:
+            self.assertEqual(warning['exampleLinesByState'], {
+                'invalid-normal-command-marker': [3, 4], 'invalid-resident-settlement-marker': [5, 7],
+                'invalid-read-settlement-marker': [6]})
+
+    def test_hidhide_unknown_settlement_cadence_respects_physical_and_writer_boundaries(self):
+        from log_lane_audit import HidHideOwnedSettlementCadence
+        view = HidHideOwnedSettlementCadence(('37', '100'))
+        def note(line, ticks, attempt, **overrides):
+            row = dict(pid=37, writerProcessCreation100ns='100', powerGeneration=1,
+                       childPid=40, childBirth=str(ticks), attemptId=attempt)
+            view.observe(line, {**row, **overrides})
+        note(1, 1, 'a')
+        note(2, 2_500_001, 'b')
+        note(3, 5_000_002, 'c')
+        note(4, 5_000_003, 'c')
+        note(5, 5_000_001, 'd')
+        note(7, 5_000_004, 'e')  # intervening physical row
+        note(8, 5_000_005, 'f', writerProcessCreation100ns='101')
+        note(9, 5_000_006, 'g', writerProcessCreation100ns='101', powerGeneration=2)
+        note(10, 5_000_007, 'h', writerProcessCreation100ns=None)
+        note(11, 5_000_008, 'i', writerProcessCreation100ns='101', powerGeneration=2)
+        note(12, 5_000_009, 'j', writerProcessCreation100ns='101', powerGeneration=2)
+        evidence = view.evidence()
+        self.assertEqual(evidence['pairsByChildBirthGap'], {'within-250ms': 2, 'over-250ms': 1,
+            'repeated-attempt-or-child-identity': 1, 'non-increasing': 1})
+        self.assertEqual(evidence['exampleRapidLinePairs'], [[1, 2], [11, 12]])
+        self.assertEqual(evidence['byReportedWriter'], {
+            'export-writer': {'pairsByChildBirthGap': {'within-250ms': 1, 'over-250ms': 1,
+                'repeated-attempt-or-child-identity': 1, 'non-increasing': 1}, 'exampleRapidLinePairs': [[1, 2]]},
+            'same-pid-other-birth': {'pairsByChildBirthGap': {'within-250ms': 1}, 'exampleRapidLinePairs': [[11, 12]]}})
+
+    def test_volume_candidate_partitions_writers_only_in_eligible_root_occurrences(self):
+        unidentified = self.row()
+        del unidentified['writerProcessCreation100ns']
+        old = (json.dumps(unidentified) + '\r\n').encode()
+        misplaced = (json.dumps(self.row(writerReadSettlementV1='dev-list')) + '\n').encode()
+        birth = NativeLowWriterFootprintTests.BIRTH
+        same = (json.dumps(dict(self.row(), pid=37, writerProcessCreation100ns=birth)) + '\r\n').encode()
+        prior = (json.dumps(dict(self.row(), pid=37, writerProcessCreation100ns='134401550065218552')) + '\n').encode()
+        different = json.dumps(dict(self.row(), pid=38, writerProcessCreation100ns=birth)).encode()
+        retained = old * 97 + same + prior + different
+        name = 'native-lifecycle.log.1'
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'volume.zip'
+            AuditTests.receipt_selection_write(path, [
+                ('YeManCC-export-manifest.txt', NativeLowWriterFootprintTests().manifest()),
+                (name, old * 99 + misplaced), (name, retained)])
+            report = audit_zip(path, {'baseEvents': ['hidhide-cli-writer']})
+        self.assertEqual([(v['archiveEntryOccurrence'], v['exampleLines']) for v in report['violations']
+                          if v['kind'] == 'hidhide-read-settlement-in-native-low'], [(0, [100])])
+        finding, = report['violations']
+        self.assertEqual(finding['rawLineWitnesses']['rows'], [dict(line=100,
+            byteOffset=99 * len(old), byteLength=len(misplaced), rawLineSha256=hashlib.sha256(misplaced).hexdigest())])
+        self.assertEqual([(c['archiveEntryOccurrence'], c['counts']['all'], c['retainedRawLineBytes'])
+                          for c in report['eventVolumeCandidates']], [(1, 100, len(retained))])
+        mixed, = report['eventVolumeWithLaneViolations']
+        self.assertEqual((mixed['archiveEntryOccurrence'], mixed['counts']['all'], mixed['retainedRawLineBytes']),
+                         (0, 100, len(old) * 99 + len(misplaced)))
+        self.assertEqual(mixed['violationKinds'], ['hidhide-read-settlement-in-native-low'])
+        volume = report['eventVolumeCandidates'][0]['reportedWriterVolume']
+        self.assertEqual(volume['reportedExportWriter'], {'writerPid': 37, 'writerProcessCreation100ns': birth})
+        coverages = [f['hidHideWriterLaneCoverage'] for f in report['files'] if f['file'] == name]
+        self.assertEqual(coverages[1]['reportedExportWriter'], volume['reportedExportWriter'])
+        self.assertEqual(coverages[1]['reportedWriterBucketsByState'], {
+            'reported-owned-settlement-command-unknown': volume['buckets']})
+        self.assertEqual(coverages[0]['reportedWriterBucketsByState']['reported-read-settlement']['same-pid-other-birth'],
+                         {'rows': 1, 'bytes': len(misplaced)})
+        self.assertEqual(coverages[0]['reportedWriterBucketsByState']['reported-owned-settlement-command-unknown']['writer-unresolved'],
+                         {'rows': 99, 'bytes': len(old) * 99})
+        self.assertEqual(volume['buckets'], {
+            'export-writer': {'rows': 1, 'bytes': len(same)},
+            'same-pid-other-birth': {'rows': 1, 'bytes': len(prior)},
+            'other-writer': {'rows': 1, 'bytes': len(different)},
+            'writer-unresolved': {'rows': 97, 'bytes': len(old) * 97},
+            'export-writer-unresolved': {'rows': 0, 'bytes': 0}})
+
     @staticmethod
     def evidence(members,current=37):
         from log_lane_audit import hidhide_writer_observation_evidence
@@ -929,6 +3224,61 @@ class HidHideWriterObservationTests(unittest.TestCase):
         value=self.record(self.row());self.assertEqual(value['state'],'reported-writer-settlement');self.assertTrue(value['writerSettlementReported']);self.assertEqual(value['reported']['childBirth'],'134393820000419717')
         for k in ('physicalReturnProven','virtualTargetRetiredProven','externalGameInputProven','liveProcessOrJobStateProven','errorCodeInferred'):self.assertFalse(value[k])
         self.assertNotIn('error',value['reported'])
+    def test_compact_settlement_round_trips_in_zip_without_inferred_identity(self):
+        from log_lane_audit import restore_hidhide_cli_receipt
+        old=self.row()
+        old.update(parentPid=42,parentBirth='123',childPid=0,childBirth='',
+                   reason='exact-native-child-and-job-writer-quiescent')
+        compact={k:v for k,v in old.items() if k not in ('jobName','scope')}
+        compact['writerReceiptDefaultsV1']=1
+        self.assertEqual(restore_hidhide_cli_receipt(compact),(old,None))
+        self.assertEqual(self.record(compact),self.record(old))
+        malformed={**compact,'scope':None}
+        with tempfile.TemporaryDirectory() as root:
+            path=Path(root)/'writer.zip'
+            payload=''.join(json.dumps(row)+'\n' for row in (compact,malformed)).encode()
+            AuditTests.receipt_selection_write(path,[('native-lifecycle.log',payload)])
+            report=audit_zip(path,{'baseEvents':['hidhide-cli-writer']})
+            records=[item['record'] for item in report['commonEvidence']['hidHideWriterObservationEvidence']['observations']]
+            self.assertEqual(records[0],self.record(old))
+            self.assertEqual(records[1]['fieldIssues'],['invalid-writer-receipt-defaults'])
+            self.assertFalse(records[1]['writerSettlementReported'])
+            with zipfile.ZipFile(path) as z:self.assertEqual(z.read('native-lifecycle.log'),payload)
+    def test_compact_settlement_marker_conflicts_leaves_source_unchanged(self):
+        from log_lane_audit import restore_hidhide_cli_receipt
+        row={k:v for k,v in self.row().items() if k not in ('scope','jobName')}
+        row['writerReceiptDefaultsV1']=1
+        for change in ({'writerReceiptDefaultsV1':True},{'writerReceiptDefaultsV1':1.0},
+                       {'writerReceiptDefaultsV1':2},{'jobName':None},{'phase':'deferred'},
+                       {'reason':'future'},{'attemptId':'../outside'},{'attemptId':'..'}):
+            bad={**row,**change}
+            self.assertEqual(restore_hidhide_cli_receipt(bad),(bad,'invalid-writer-receipt-defaults'))
+            self.assertFalse(self.record(bad)['writerSettlementReported'])
+        unrelated={**row,'event':'other'}
+        self.assertEqual(restore_hidhide_cli_receipt(unrelated),(unrelated,None))
+    def test_owned_parent_copy_restores_only_same_row_identity(self):
+        from log_lane_audit import restore_hidhide_cli_receipt
+        full = self.row()
+        compact = {k: v for k, v in full.items() if k not in ('jobName', 'scope', 'parentPid', 'parentBirth')}
+        compact['writerReceiptDefaultsV2'] = 2
+        self.assertEqual(restore_hidhide_cli_receipt(compact), (full, None))
+        self.assertEqual(self.record(compact), self.record(full))
+        self.assertNotEqual(compact['pid'], compact['childPid'])
+        bad_values = ({'writerReceiptDefaultsV2': True}, {'writerReceiptDefaultsV2': 2.0},
+                      {'writerReceiptDefaultsV2': 1}, {'writerReceiptDefaultsV1': 1},
+                      {'scope': None}, {'jobName': None}, {'parentPid': full['pid']}, {'parentBirth': None},
+                      {'phase': 'deferred'}, {'reason': 'exact-native-child-and-job-writer-quiescent'},
+                      {'attemptId': '..'}, {'pid': True}, {'pid': 1 << 32}, {'pid': 0},
+                      {'writerProcessCreation100ns': '0123'}, {'writerProcessCreation100ns': str(1 << 64)},
+                      {'writerProcessCreation100ns': 123}, {'writerProcessCreation100ns': None})
+        for changes in bad_values:
+            with self.subTest(changes=changes):
+                bad = {**compact, **changes}
+                self.assertEqual(restore_hidhide_cli_receipt(bad), (bad, 'invalid-writer-receipt-defaults'))
+                self.assertFalse(self.record(bad)['writerSettlementReported'])
+        without_birth = {k: v for k, v in compact.items() if k != 'writerProcessCreation100ns'}
+        self.assertEqual(restore_hidhide_cli_receipt(without_birth), (without_birth, 'invalid-writer-receipt-defaults'))
+
     def test_deferred_rejected_and_history_hint_remain_independent(self):
         for phase in ('deferred','launch-rejected'):
             row=self.row();row.update(phase=phase,reason='unrecognised-store-reason',attemptId='',jobName='',parentPid=0,parentBirth='',childPid=0,childBirth='');value=self.record(row);self.assertEqual(value['state'],'reported-'+phase);self.assertFalse(value['writerSettlementReported']);self.assertFalse(value['reported']['reasonKnown']);self.assertNotIn('reason',value['reported'])
@@ -1111,6 +3461,36 @@ class QuarantineObservationTests(unittest.TestCase):
                 self.assertEqual(self.repeats([base, boundary, base]), {})
         self.assertEqual(self.repeats([self.row(owner='future'), self.row(owner='future')]), {})
 
+    def test_quarantine_explicit_lane_markers(self):
+        birth = '134401550065218552'
+        base = self.row(writerProcessCreation100ns=birth)
+        held = self.row('input-host-quarantine-restore-held', writerProcessCreation100ns=birth)
+        marked = lambda row, flag: {**row, 'quarantineRepeatSample': flag}
+        wire = lambda rows: b''.join(json.dumps(row).encode() + b'\r\n' for row in rows)
+        low, detail = 'native-lifecycle.log.1', 'native-detail.1.log'
+        low_error = wire([marked(base, True)])
+        detail_error = wire([marked(held, False)])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'fixture.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('YeManCC-export-manifest.txt', f'processId=37\nwriterProcessCreation100ns={birth}\n')
+                z.writestr(low, wire([base, marked(base, False), marked(base, False), base, marked(base, 1)]) + low_error)
+                z.writestr(detail, wire([marked(held, True), marked(held, 0), held]) + b'bad-json\n' + detail_error)
+                z.writestr('nested/' + detail, detail_error)
+                z.writestr('native-detail.log.pending', detail_error)
+                z.writestr('native-lifecycle.log.pending', low_error)
+            result = audit_zip(path, {'baseEvents': [], 'baseEventCount': 0})
+        self.assertEqual({(v['kind'], v['file'], tuple(v['exampleLines'])) for v in result['violations']},
+                         {('quarantine-repeat-in-native-low', low, (6,)),
+                          ('quarantine-resident-in-native-detail', detail, (5,))})
+        for finding in result['violations']:
+            is_low = finding['file'] == low
+            field = 'nativeLowFindingWriterFootprint' if is_low else 'nativeDetailFindingWriterFootprint'
+            self.assertEqual(sum(item['bytes'] for item in finding[field]['buckets'].values()),
+                             len(low_error if is_low else detail_error))
+        self.assertEqual(self.repeats([base, marked(base, False), base]), {})
+        self.assertEqual(self.repeats([base, marked(base, 1), base]), {})
+
     def test_quarantine_zip_lane_and_duplicate_references_keep_raw_values(self):
         import warnings
         base = self.row()
@@ -1127,9 +3507,20 @@ class QuarantineObservationTests(unittest.TestCase):
                     archive.writestr('native-lifecycle.log', payload)
                     archive.writestr('native-lifecycle-detail.log', payload)
                     archive.writestr('native-lifecycle.log.1', json.dumps(base) + '\n')
+                    archive.writestr('native-lifecycle.1.log', payload)
+                    archive.writestr('native-lifecycle.1.log', json.dumps(base) + '\n')
+                    archive.writestr('native-lifecycle.previous.log', payload)
+                    archive.writestr('native-lifecycle.prev.log', json.dumps(base) + '\n{broken}\n' + json.dumps(base) + '\n')
+                    archive.writestr('steam/native-lifecycle.1.log', payload)
+                    archive.writestr('native-lifecycle.log.pending', payload)
             report = audit_zip(path, {'baseEvents': [], 'baseEventCount': 0})
             findings = report['violations']
-            self.assertEqual(len(findings), 4)
+            self.assertEqual(sorted((f['file'], f['archiveEntryOccurrence'], f['event'], f['exampleLines'])
+                                    for f in findings), sorted(
+                (name, occurrence, row['event'], [line])
+                for name, occurrence in (('native-lifecycle.log', 0), ('native-lifecycle.log', 1),
+                                         ('native-lifecycle.1.log', 0), ('native-lifecycle.previous.log', 0))
+                for row, line in ((base, 2), (held, 4))))
             for finding in findings:
                 self.assertEqual(finding['counts']['all'], 1)
                 self.assertEqual(finding['counts']['currentPidMatch'], 1)
@@ -1316,6 +3707,147 @@ class MenuCompositionTests(unittest.TestCase):
 
 
 class MenuInputTraceTests(unittest.TestCase):
+    def test_windows_overlay_ui_activation_is_read_from_original_mixed_byte_records(self):
+        name = 'steam/logs/gameoverlay_ui.txt'
+        head = b'Fri Nov 27 18:21:47 2026 UTC - '
+        started = head + b'GameOverlay process started: pid: 10556\r\n'
+        connected = head + b'GameOverlay process connecting to: pid: 13744\r\n'
+        localized = b'\xd6\xdc\xce\xe5 11\xd4\xc2 27 18:21:48 2026 UTC - '
+        warning = b'WM_ACTIVATE received before BasePanel() knows about the game ID'
+        record = localized + warning
+        prefix = started + connected + b'\0'*1200
+        data = (prefix + record*66 + b'\r\n'
+                + b'Not a timestamp: ' + record + b'\r\n'
+                + record + b' extra\r\n'
+                + head + b'GameOverlay process connecting to: pid: 4294967296\r\n'
+                + head + warning + b'\r\n')
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)/'windows-overlay-ui-input.zip'
+            with zipfile.ZipFile(path,'w') as bundle:
+                bundle.writestr(name,data)
+                bundle.writestr('steam/logs/gameoverlay_ui.previous.txt',record)
+            evidence = audit_zip(path,{'baseEvents':[]})['commonEvidence'].get('steamWindowsMenuInputEvidence',{})
+        self.assertEqual(len(evidence.get('members',[])),1)
+        member, = evidence['members']
+        self.assertEqual(member['file'],name)
+        self.assertEqual(member['clock'],'utc-as-reported')
+        self.assertEqual(member['countsByKind'],{'overlay-ui-start':1,'overlay-ui-connect':1,
+            'overlay-ui-activation-before-game-id':67})
+        self.assertEqual(len(member['observations']),64)
+        self.assertEqual(member['observationsNotListed'],5)
+        start, connect, first_warning, second_warning = member['observations'][:4]
+        self.assertEqual((start['byteOffset'],start['reportedPid']),(0,10556))
+        self.assertEqual((connect['byteOffset'],connect['reportedPid']),(len(started),13744))
+        self.assertEqual(first_warning['time'],'\u5468\u4e94 11\u6708 27 18:21:48 2026 UTC')
+        self.assertEqual([first_warning['byteOffset'],second_warning['byteOffset']],
+            [len(prefix),len(prefix)+len(record)])
+        self.assertEqual(member['observations'][-1]['byteOffset'],len(data)-len(head+warning+b'\r\n'))
+        self.assertNotIn('reportedPid',first_warning)
+        self.assertNotIn('line',first_warning)
+        self.assertFalse(evidence['crossCarrierPairingPerformed'] or evidence['physicalInputProven'])
+
+    def test_windows_steam_input_signals_stay_in_their_original_carriers(self):
+        render = ('Fri Nov 27 18:21:37 2026 UTC - Process ID: 13744\r\n'
+                  'Fri Nov 27 18:21:40 2026 UTC - Hooking GameInput v2.0\r\n'
+                  'Fri Nov 27 18:21:42 2026 UTC - Unknown interface for IGameInputDevice: 31DD86FB-4C1B-408A-868F-439B3CD47125\r\n'
+                  'Fri Nov 27 18:21:53 2026 UTC - Showing overlay and saving cursor show count: 0\r\n'
+                  'Fri Nov 27 18:21:53 2026 UTC - 3 raw input devices to disable\r\n'
+                  'Fri Nov 27 18:21:54 2026 UTC - Hiding overlay and restoring cursor show count: 0\r\n'
+                  'Fri Nov 27 18:21:54 2026 UTC - Restoring 3 raw input registrations (3aa0)\r\n')
+        for iid in ('b169652a-4a32-40d7-9fa9-905997952516', '39A0C9F2-F055-4089-96E7-25B2756D3077',
+                    '63E2F38B-A399-4275-8AE7-D4C6E524D12A', '4420F01D-8918-49D4-B302-DBEAD986105F',
+                    '31DD86FB-4C1B-408A-868F-439B3CD47126'):
+            render += f'Fri Nov 27 18:21:56 2026 UTC - Unknown interface for IGameInputDevice: {iid}\r\n'
+        controller = ('[2026-11-28 02:21:53] Loaded Config for Last Resort Path for App ID 769, Controller 0: private.log\n'
+                      '[2026-11-28 02:21:59] OnFocusWindowChanged to window type: k_nGameIDControllerConfigs_ClientUI, AppID 769\n'
+                      '[2026-11-28 02:22:03] OnFocusWindowChanged to window type: k_nGameIDControllerConfigs_Desktop, AppID 413080\n'
+                      '[2026-11-28 02:22:04] OnFocusWindowChanged to game window type: AppID 4279376404, private game\n'
+                      '[2026-11-28 02:22:05] OnFocusWindowChanged URL Forcing to window type: k_EWindowTypeGame, 2476007538\n'
+                      '[2026-11-28 02:22:06] OnFocusWindowChanged URL Forcing to window type: k_EWindowTypeGame, 0\n'
+                      '[2026-11-28 02:22:07] OnFocusWindowChanged URL Forcing to window type: k_EWindowTypeGame, 4294967296\n'
+                      '[2026-11-28 02:22:08] OnFocusWindowChanged URL Forcing to window type: k_EWindowTypeGame, 7 private\n'
+                      '[2026-11-28 02:22:09] arbitrary prefix OnFocusWindowChanged URL Forcing to window type: k_EWindowTypeGame, 8\n'
+                      '[2026-11-28 02:22:10] Loaded Config for Local Selection Path for App ID 4279376404, Controller 0: private\\selected.vdf\n'
+                      '[2026-11-28 02:22:11] Loaded Config for Last Resort Path for App ID 769, Controller 0: private/basicui_gamepad.vdf\n'
+                      '[2026-11-28 02:22:12] Loaded Config for Local Override Path for App ID 413080, Controller 15: private/empty.vdf\n'
+                      '[2026-11-28 02:22:13] Loaded Config for Last Resort Path for App ID 0, Controller 0: private/x.vdf\n'
+                      '[2026-11-28 02:22:14] Loaded Config for Last Resort Path for App ID 4294967296, Controller 0: private/x.vdf\n'
+                      '[2026-11-28 02:22:15] Loaded Config for Last Resort Path for App ID 1, Controller 0: \n'
+                      '[2026-11-28 02:22:16] Loaded Config for Local Other Path for App ID 1, Controller 0: private/x.vdf\n')
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)/'windows-menu-input.zip'
+            with zipfile.ZipFile(path,'w') as bundle:
+                bundle.writestr('steam/logs/gameoverlay_renderer.txt',render)
+                bundle.writestr('steam-gameoverlay-renderer.log',render)
+                bundle.writestr('steam/logs/gameoverlay_renderer.previous.txt',render)
+                bundle.writestr('steam/logs/controller_ui.txt',controller)
+            evidence = audit_zip(path,{'baseEvents':[]})['commonEvidence']['steamWindowsMenuInputEvidence']
+        self.assertFalse(evidence['crossCarrierPairingPerformed'] or evidence['physicalInputProven'])
+        renderer, layouts = evidence['members']
+        self.assertEqual(renderer['reportedRendererPid'],13744)
+        self.assertEqual([i['line'] for i in renderer['observations']],list(range(2,13)))
+        self.assertEqual(renderer['observations'][1]['iid'],'31dd86fb-4c1b-408a-868f-439b3cd47125')
+        self.assertEqual(renderer['observations'][1]['kind'],'unknown-gameinput-device-interface')
+        self.assertEqual([i['iidHeaderApiVersion'] for i in renderer['observations']
+                          if i['kind'] == 'unknown-gameinput-device-interface'], [0,1,2,3,4,None])
+        self.assertNotIn('iidHeaderApiVersion',renderer['observations'][0])
+        self.assertEqual(renderer['clock'],'utc-as-reported')
+        self.assertEqual(layouts['clock'],'unspecified-as-reported')
+        self.assertEqual([(i['line'],i['kind'],i['appid']) for i in layouts['observations']],
+            [(2,'client-ui-configuration',769),(3,'desktop-configuration',413080),
+             (4,'game-configuration',4279376404),(5,'url-forced-game-configuration',2476007538)])
+        self.assertEqual(layouts['countsByKind']['url-forced-game-configuration'],1)
+        loads = layouts['controllerLayoutLoads']
+        self.assertEqual([(i['line'], i['kind'], i['appid']) for i in loads['observations']],
+            [(1,'last-resort',769),(10,'local-selection',4279376404),
+             (11,'last-resort',769),(12,'local-override',413080)])
+        self.assertEqual(loads['countsByKind'],{'local-selection':1,'last-resort':2,'local-override':1})
+        self.assertEqual(loads['observationsNotListed'],0)
+        self.assertNotIn('controllerLayoutLoads',renderer)
+        self.assertNotIn('private',json.dumps(evidence))
+
+    def test_windows_steam_input_signals_remain_bounded_and_never_merge_duplicate_entries(self):
+        from warnings import catch_warnings, simplefilter
+        name = 'steam/logs/gameoverlay_renderer.txt'
+        event = 'Fri Nov 27 18:21:53 2026 UTC - Showing overlay and saving cursor show count: 0\n'
+        header = 'Fri Nov 27 18:21:37 2026 UTC - Process ID: 13744\n'
+        controller = 'steam/logs/controller_ui.txt'
+        report = '[2026-11-28 02:22:04] Loaded Config for Last Resort Path for App ID 769, Controller 0: path.vdf\n'
+        changed = '[2026-11-28 02:22:04] OnFocusWindowChanged to game window type: AppID 7\n'
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)/'duplicate-windows-menu-input.zip'
+            with catch_warnings(), zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as bundle:
+                simplefilter('ignore',UserWarning)
+                bundle.writestr(name,header + header.replace('13744','13745') + event*65)
+                bundle.writestr(name,event)
+                bundle.writestr(name,' '*(2*1024*1024+1))
+                bundle.writestr(name,event)
+                bundle.writestr(name,event)
+                bundle.writestr(controller,changed + report*65)
+                bundle.writestr(controller,report.replace('769','7'))
+                bundle.writestr('steam/logs/controller_ui.previous.txt',report)
+                bundle.writestr('steam/logs/console_log.txt',report)
+            evidence = audit_zip(path,{'baseEvents':[]})['commonEvidence']['steamWindowsMenuInputEvidence']
+        self.assertEqual(evidence['membersNotInspected'],1)
+        ambiguous, headerless, oversized, fourth, first_ui, second_ui = evidence['members']
+        self.assertIsNone(ambiguous['reportedRendererPid'])
+        self.assertIsNone(headerless['reportedRendererPid'])
+        self.assertEqual([i['archiveEntryOccurrence'] for i in evidence['members']],[0,1,2,3,0,1])
+        self.assertEqual(ambiguous['countsByKind'],{'renderer-show':65})
+        self.assertEqual(len(ambiguous['observations']),64)
+        self.assertEqual(ambiguous['observations'][-1]['line'],67)
+        self.assertEqual(ambiguous['observationsNotListed'],1)
+        self.assertEqual(oversized['status'],'parse-byte-budget-exceeded')
+        self.assertEqual(fourth['countsByKind'],{'renderer-show':1})
+        loads = first_ui['controllerLayoutLoads']
+        self.assertEqual(first_ui['countsByKind'],{'game-configuration':1})
+        self.assertEqual(loads['countsByKind'],{'last-resort':65})
+        self.assertEqual(loads['maxObservations'],32)
+        self.assertEqual(len(loads['observations']),32)
+        self.assertEqual(loads['observationsNotListed'],33)
+        self.assertEqual([loads['observations'][0]['line'],loads['observations'][-1]['line']],[2,66])
+        self.assertEqual(second_ui['controllerLayoutLoads']['observations'][0]['appid'],7)
+
     def test_native_route_nonobject_call_marks_parent_invalid_without_losing_valid_calls(self):
         for invalid in (None,False,True,1,1.0,'not-object',[],[{'future':True}]):
             with self.subTest(invalid=invalid):
@@ -1568,6 +4100,224 @@ class MenuInputTraceTests(unittest.TestCase):
             mutated=True,menuStateVerified=True)
         return queued,refused,accepted
 
+    def test_qam_activation_receipt_does_not_merge_carrier_and_history(self):
+        event={'ordinal':1,'elapsedMs':62.9,'pid':10604,'appid':4294967295,
+            'appidRole':'registered','active':False}
+        activation={'schema':1,'diagnosticOnly':True,'source':'steam-native-overlay-activation-subscription',
+            'status':'observing','attempted':True,'observedWindowMs':62.9,
+            'matchingCallbackReceived':True,'eventCount':1,'events':[event]}
+        current=dict(self.trace(),nativeRoute=dict(self.native_route([]),activation=activation))
+        history=dict(current,history=True,current=False)
+        leaf={'schema':1,'scope':'held-active-qam-popup-original-activation',
+            'status':'original-popup-tree-activation-submitted','callbackSubmitted':True,
+            'inputCapabilityGranted':False,'physicalInputProven':False,'nativeActivationSettleMs':40,
+            'activationBeforeCallback':{'state':'active','sampleMs':79,'eventMs':74},
+            'ticket':'must-not-project'}
+        row={'event':'screen-standalone-special','pid':37,'phase':'completed','menuTarget':{
+            'inputTrace':current,'previousInputTrace':history,'windowFocus':{'menuTreeActivation':leaf}}}
+        report=menu_input_trace_evidence([('native-lifecycle.log',[(1,row)],{})],'37')
+        now,old=report['snapshots']
+        evidence=now['reported']['nativeRoute']['activation']
+        self.assertIs(evidence['reported']['matchingCallbackReceived'],True)
+        self.assertIs(evidence['events'][0]['active'],False)
+        self.assertFalse(evidence['physicalDeliveryInferred'])
+        self.assertEqual(now['reported']['treeContinuation']['nativeActivationSettleMs'],40)
+        self.assertEqual(now['reported']['treeContinuation']['activationBeforeCallback'],
+                         {'state':'active','sampleMs':79,'eventMs':74})
+        self.assertNotIn('ticket',now['reported']['treeContinuation'])
+        self.assertNotIn('treeContinuation',old['reported'])
+
+    def test_qam_callback_activation_keeps_unknown_distinct_from_observed(self):
+        leaf = {'schema':1,'scope':'held-active-qam-popup-original-activation',
+                'callbackSubmitted':True,'inputCapabilityGranted':False,'physicalInputProven':False}
+        def observed(mark, **overrides):
+            tree = dict(leaf,activationBeforeCallback=mark)
+            tree.update(overrides)
+            row = {'event':'screen-standalone-special','pid':37,'phase':'completed','menuTarget':{
+                'inputTrace':self.trace(),'windowFocus':{'menuTreeActivation':tree}}}
+            result = menu_input_trace_evidence([('native-lifecycle.log',[(1,row)],{})],'37')
+            self.assertFalse(result['lockedQamAttemptEvidence']['physicalInputInferred'])
+            return result['snapshots'][0]['reported']['treeContinuation']
+        for state,sample,event in (('active',79,74),('inactive',9999,9999),('invalid',0,0),('none',0,None)):
+            mark = dict(state=state,sampleMs=sample,eventMs=event)
+            with self.subTest(mark=mark):
+                self.assertEqual(observed(mark)['activationBeforeCallback'],mark)
+        for mark in (None, [], dict(state='active',sampleMs=0,eventMs=None),
+                     dict(state='none',sampleMs=0), dict(state='none',sampleMs=0,eventMs=0),
+                     dict(state='active',sampleMs=79,eventMs=80), dict(state='active',sampleMs=True,eventMs=0),
+                     dict(state='active',sampleMs=0,eventMs=False), dict(state='active',sampleMs=10000,eventMs=1),
+                     dict(state='active',sampleMs=2.0,eventMs=1), dict(state='active',sampleMs=0,eventMs=-1),
+                     dict(state='unknown',sampleMs=0,eventMs=None),
+                     dict(state='active',sampleMs=1,eventMs=1,physicalInputProven=True)):
+            with self.subTest(mark=mark):
+                self.assertNotIn('activationBeforeCallback',observed(mark))
+        for claims in (dict(callbackSubmitted=False),dict(callbackSubmitted=1),
+                       dict(inputCapabilityGranted=True),dict(physicalInputProven=True)):
+            with self.subTest(claims=claims):
+                self.assertNotIn('activationBeforeCallback',
+                                 observed(dict(state='active',sampleMs=79,eventMs=74),**claims))
+
+    def test_qam_activation_audit_bounds_invalid_evidence(self):
+        event={'ordinal':1,'elapsedMs':float('nan'),'pid':True,'appid':4294967295,
+            'appidRole':'other','active':None,'arbitrary':'must-not-project'}
+        activation={'schema':1,'diagnosticOnly':True,'source':'steam-native-overlay-activation-subscription',
+            'status':'observing','attempted':True,'observedWindowMs':float('inf'),
+            'matchingCallbackReceived':True,'eventCount':40,'events':[event]*40}
+        trace=dict(self.trace(),nativeRoute=dict(self.native_route([]),activation=activation))
+        leaf={'schema':1,'scope':'held-active-qam-popup-original-activation','status':'x'*200,
+            'physicalInputProven':True,'callbackSubmitted':None,'nativeActivationSettleMs':4000}
+        row={'event':'screen-standalone-special','pid':37,'phase':'completed','menuTarget':{
+            'inputTrace':trace,'windowFocus':{'menuTreeActivation':leaf}}}
+        report=menu_input_trace_evidence([('native-lifecycle.log',[(1,row)],{})],'37')
+        projected=report['snapshots'][0]['reported']
+        evidence=projected['nativeRoute']['activation']
+        self.assertEqual(evidence['state'],'invalid-fields')
+        self.assertEqual(len(evidence['events']),16)
+        self.assertEqual(evidence['eventsNotListed'],24)
+        self.assertEqual(evidence['events'][0],{'ordinal':1,'appid':4294967295,'active':None})
+        self.assertNotIn('nativeActivationSettleMs',projected['treeContinuation'])
+        self.assertNotIn('physicalInputProven',projected['treeContinuation'])
+        json.dumps(report,allow_nan=False)
+
+    def test_qam_first_publication_receipt_keeps_unknown_distinct_from_running(self):
+        _,refused,_=self.absent_trace_receipts()
+        publication={'overviewState':'partial','displayStatus':None,'runningListed':False,
+            'pending':True,'paused':True,'gameExe':'must-not-project'}
+        def row(sample):
+            return dict(refused,menuGameAction={'schema':1,'publication':sample})
+        null_list=dict(publication,overviewState='complete',displayStatus=4,runningListed=None)
+        unreported_list={k:v for k,v in null_list.items() if k!='runningListed'}
+        for reported in (publication,null_list,dict(publication,displayStatus=4),dict(publication,paused=1),
+                         unreported_list,dict(null_list,pending=False,paused=False),dict(null_list,runningListed=0)):
+            stage=menu_input_trace_evidence([('native-lifecycle.log',[(1,row(reported))],{})],'37')['receiptStageEvidence']
+            witness=stage['absenceWitnesses'][0]
+            if reported is publication or reported is null_list:
+                self.assertEqual(witness['reportedPublication'],{k:v for k,v in reported.items() if k!='gameExe'})
+            else:
+                self.assertNotIn('reportedPublication',witness)
+
+    def test_qam_rare_timing_witnesses_survive_bounded_selection(self):
+        _,refused,_=self.absent_trace_receipts()
+        publication={'overviewState':'missing','displayStatus':None,'runningListed':False,
+            'pending':True,'paused':True}
+        trace=self.trace()
+        plain={'event':'screen-standalone-special','phase':'completed','pid':37,'menuTarget':{'inputTrace':trace}}
+        leaf={'schema':1,'scope':'held-active-qam-popup-original-activation',
+            'status':'followup-unconfirmed','nativeActivationSettleMs':40}
+        waited=dict(plain,menuTarget={'inputTrace':trace,'windowFocus':{'menuTreeActivation':leaf}})
+        rows=[(1,refused),(2,dict(refused,menuGameAction={'schema':1,'publication':publication}))]
+        rows.extend((i,waited if i==150 else plain) for i in range(3,303))
+        m=menu_input_trace_evidence([('native-lifecycle.log',rows,{})],'37')
+        self.assertEqual(len(m['snapshots']),128)
+        self.assertEqual([x['line'] for x in m['receiptStageEvidence']['absenceWitnesses']],[1])
+        self.assertEqual([x['line'] for x in m['receiptStageEvidence']['publicationWitnesses']],[2])
+        self.assertEqual([x['line'] for x in m['snapshots'] if 'treeContinuation' in x['reported']],[150])
+
+    def test_qam_cold_browser_recheck_is_not_a_pending_publication_or_input_receipt(self):
+        _,refused,_=self.absent_trace_receipts()
+        publication=dict(overviewState='complete',displayStatus=4,runningListed=True,
+                         pending=False,paused=True,browserRecheck='attempted')
+        def with_publication(sample, **values):
+            row=dict(refused,menu='quick-access',qamOrigin={'source':'foreground-window'},
+                     menuGameAction={'schema':1,'publication':sample})
+            row.update(values)
+            return row
+        first=with_publication(publication)
+        qualified=with_publication(dict(publication,browserRecheck='qualified'),
+            event='shortcut-frontend-button',button=5,menuTarget={'inputTrace':self.trace()})
+        del qualified['phase']
+        unknown=with_publication(dict(publication,browserRecheck='unrecognized'))
+        rows=[first]*20+[qualified,unknown,with_publication(publication,phase='queued'),
+              with_publication(publication,qamOrigin={'source':'ymcc-selected-game'}),
+              with_publication(publication,menu='main'),
+              with_publication(dict(publication,runningListed=False,displayStatus=11,pending=True)),
+              with_publication(dict(publication,paused=False)),
+              with_publication(publication,event='shortcut-frontend-button',button=True)]
+        report=menu_input_trace_evidence([('native-lifecycle.log',list(enumerate(rows,1)),{})],'37')
+        stage=report['receiptStageEvidence']
+        self.assertEqual(stage['absenceWitnesses'][0]['reportedPublication'],publication)
+        evidence=stage['browserRecheckEvidence']
+        self.assertEqual(evidence['reportedStateCounts'],{'attempted':20,'qualified':1})
+        self.assertEqual([r['line'] for r in evidence['witnesses']],[1,2,3,21])
+        self.assertEqual(evidence['witnesses'][-1]['reportedPublication']['browserRecheck'],'qualified')
+        self.assertFalse(evidence['menuVisibilityInferred'] or evidence['physicalInputInferred'])
+
+    def test_qam_browser_recheck_failure_is_allowlisted_and_bounded_by_class(self):
+        _, refused, _ = self.absent_trace_receipts()
+        publication = dict(overviewState='complete', displayStatus=4, runningListed=True,
+                           pending=False, paused=True, browserRecheck='attempted')
+        def row(value, state='attempted', **overrides):
+            result = dict(refused, menu='quick-access', qamOrigin={'source':'foreground-window'},
+                liveReason='steam-menu-game-browser-recheck-unavailable', menuGameAction={'schema':1,
+                    'publication':dict(publication, browserRecheck=state, browserRecheckFailure=value)})
+            result.update(overrides)
+            return result
+        shortcut = row('account-unconfirmed', event='shortcut-frontend-button', button=5, ok=False)
+        del shortcut['phase']
+        values = [row('busy')]*8 + [row('read-window-closed'), shortcut, row('invalid-reply'), row('read-failed'),
+            row('private/transport/detail'), row('busy', 'qualified'), row('busy', phase='queued'),
+            row('busy', liveReason='steam-menu-game-overlay-not-unique'), row('busy', mutated=True),
+            row('busy', keyDelivered=True), row('busy', menuTarget={'buttonDispatch':'returned'}), row({'bad':'busy'})]
+        evidence = menu_input_trace_evidence([('native-lifecycle.log', list(enumerate(values,1)), {})],'37')['receiptStageEvidence']['browserRecheckEvidence']
+        self.assertEqual(evidence['reportedFailureCounts'], {'busy':8, 'read-window-closed':1,
+            'account-unconfirmed':1, 'invalid-reply':1, 'read-failed':1})
+        self.assertEqual([r['line'] for r in evidence['failureWitnesses']], [1,2,3,9,10,11,12])
+        self.assertNotIn('private/transport/detail', json.dumps(evidence))
+        self.assertFalse(evidence['menuVisibilityInferred'] or evidence['physicalInputInferred'])
+
+    def test_qam_routing_readbacks_use_the_finished_current_carrier(self):
+        _, refused, _ = self.absent_trace_receipts()
+        confirmed = 'same-store-receiver-confirmed'
+        preflight = dict(afterNativeBrowserRead=True, displayStatus=None,
+                         browserRegistration='held-tuple-only', gameExe='not projected')
+        publication = dict(overviewState='partial', displayStatus=None, runningListed=False,
+                           pending=True, paused=True)
+        first = dict(refused, liveStage='menu-game-display-status',
+            menuGameAction=dict(schema=1, publication=publication), menuTarget=dict(
+                buttonDispatch='not-invoked', routing=dict(preflight=preflight)))
+        second = dict(refused, event='shortcut-frontend-button', stage='menu-game-state-before-key',
+            menuTarget=dict(buttonDispatch='not-invoked', inputTrace=self.trace(), routing=dict(
+                overviewReceiverLookup=confirmed, overviewHandoff=confirmed)))
+        del second['phase']
+        mismatch = dict(refused, liveStage='menu-game-full-id', menuTarget=dict(buttonDispatch='not-invoked',
+            routing=dict(preflight=dict(afterNativeBrowserRead=False, overviewFullIdState='other-string',
+                                        browserRegistration='held-tuple-only'))))
+        old = dict(first, menuTarget=dict(buttonDispatch='not-invoked', previousInputTrace=first['menuTarget']))
+        rows = [first, second, mismatch, old, dict(first, phase='queued')]
+        for invalid in (True, 1, 4, -1, 1 << 32, '11', {}):
+            rows.append(dict(first, menuTarget=dict(buttonDispatch='not-invoked',
+                routing=dict(preflight=dict(preflight, displayStatus=invalid), overviewHandoff=True))))
+        rows.extend((dict(first, menuTarget=dict(buttonDispatch='returned', routing=first['menuTarget']['routing'])),
+            dict(second, menuTarget=dict(routing=dict(overviewReceiverLookup=confirmed))),
+            dict(first, menuTarget=dict(buttonDispatch='not-invoked', routing=dict(preflight={
+                'afterNativeBrowserRead':True}))), dict(first, liveReason='some-other-reason')))
+        report = menu_input_trace_evidence([('native-lifecycle.log', list(enumerate(rows, 1)),
+            {'archiveEntryOccurrence':1})], '37')['receiptStageEvidence']['targetRoutingEvidence']
+        self.assertEqual(report['reportedFieldCounts'], {
+            'preflight':2, 'overviewReceiverLookup':1, 'overviewHandoff':1})
+        one, two, three = report['witnesses']
+        self.assertEqual((one['line'], two['line'], three['line']), (1, 2, 3))
+        self.assertEqual(one['archiveEntryOccurrence'], 1)
+        self.assertEqual(one['routing'], {'preflight':dict(afterNativeBrowserRead=True, displayStatus=None,
+                                                         browserRegistration='held-tuple-only')})
+        self.assertEqual(one['reportedPublication'], publication)
+        self.assertEqual(two['routing'], dict(overviewReceiverLookup=confirmed, overviewHandoff=confirmed))
+        self.assertEqual(two['buttonDispatch'], 'not-invoked')
+        self.assertEqual(three['routing'], {'preflight':dict(afterNativeBrowserRead=False,
+                                                           overviewFullIdState='other-string')})
+        self.assertFalse(report['menuVisibilityInferred'] or report['physicalInputInferred'])
+
+    def test_qam_routing_witness_limits_do_not_hide_other_readback_stages(self):
+        confirmed = 'same-store-receiver-confirmed'
+        row = dict(event='screen-standalone-special', phase='completed', menuTarget=dict(
+            buttonDispatch='returned', routing=dict(overviewReceiverLookup=confirmed)))
+        later = dict(row, menuTarget=dict(buttonDispatch='not-invoked', routing=dict(overviewHandoff=confirmed)))
+        report = menu_input_trace_evidence([('native-lifecycle.log', list(enumerate([row]*32+[later], 1)),
+            {})], '37')['receiptStageEvidence']['targetRoutingEvidence']
+        self.assertEqual(report['reportedFieldCounts'], {'overviewReceiverLookup':32,'overviewHandoff':1})
+        cap = report['maxWitnessesPerField']
+        self.assertEqual([w['line'] for w in report['witnesses']], list(range(1, cap+1))+[33])
+
     def test_absence_stage_counters_separate_queue_refusal_and_nonoverlay(self):
         rows=list(self.absent_trace_receipts())+[{'event':'screen-standalone-special','pid':37,'phase':'completed'},
             {'event':'screen-standalone-special','pid':37}]
@@ -1678,6 +4428,34 @@ class MenuInputTraceTests(unittest.TestCase):
         self.assertEqual(item['reported']['hardwareDelivery'],'UNKNOWN')
         self.assertTrue(item['reported']['methodCleanupPending'])
 
+    def test_input_observation_stages_are_snapshot_local_not_unique_attempts(self):
+        opening = dict(self.trace(), reason='passive-window-open')
+        ended = dict(opening, observationState='invalidated', status='invalidated',
+            reason='next-menu-request', observedWindowMs=1253.8)
+        previous = dict(ended, history=True, current=False)
+        other = [dict(opening, observedWindowMs=0.5, eventCount=1),
+            dict(ended, observedWindowMs=0, status='cleanup-pending'),
+            dict(ended, observedWindowMs=True), dict(ended, observedWindowMs=float('nan')),
+            dict(ended, installationComplete=False), dict(opening, eventCount=1)]
+        def row(trace):
+            return {'event':'screen-standalone-special','pid':37,'menuTarget':{'inputTrace':trace}}
+        first = row(opening)
+        first['menuTarget']['previousInputTrace'] = previous
+        second = row(ended)
+        report = menu_input_trace_evidence([('native-lifecycle.log',
+            list(enumerate([first, second, second, *map(row, other)], 1)), {})], '37')
+        snapshots = report['snapshots']
+        self.assertEqual([v['observationStage'] for v in snapshots], ['installed-at-zero',
+            'ended-after-install', 'ended-after-install', 'ended-after-install',
+            'observing-after-install', 'ended-at-zero', 'unknown', 'unknown', 'unknown', 'unknown'])
+        self.assertEqual(report['observationStages']['slotCounts'], {
+            'inputTrace':{'installed-at-zero':1, 'ended-after-install':2,
+                'observing-after-install':1, 'ended-at-zero':1, 'unknown':4},
+            'previousInputTrace':{'ended-after-install':1}})
+        self.assertEqual(snapshots[1]['reported']['reason'], 'next-menu-request')
+        self.assertEqual(snapshots[1]['reported']['hardwareDelivery'], 'UNKNOWN')
+        self.assertFalse(report['physicalDeliveryInferred'])
+
     def test_exact_native_event_and_flat_envelope_only(self):
         row={'event':'screen-standalone-special','pid':37,'menuTarget':{'inputTrace':self.trace()}}
         nested={'event':'screen-standalone-special','pid':37,'data':{'menuTarget':row['menuTarget']}}
@@ -1755,6 +4533,954 @@ class MenuInputTraceTests(unittest.TestCase):
         self.assertEqual(result['unrecognizedTraceSnapshots'],1)
         self.assertEqual(result['snapshots'][0]['reported'],{})
         self.assertFalse(result['manifestSuppliesWriterBirth'] or result['identityCopySuppliesWriterBirth'])
+        self.assertEqual(result['receiptStageEvidence']['buttonDispatchEvidence']['reportedStateCounts'], {})
+
+    def test_qam_dispatch_is_carrier_local_with_or_without_a_trace(self):
+        trace = self.trace()
+        history = dict(trace, history=True, current=False)
+        rows = [
+            {'event':'screen-standalone-special','phase':'completed','pid':37,
+                'menuTarget':{'buttonDispatch':'not-invoked'}},
+            {'event':'shortcut-frontend-button','pid':37,
+                'menuTarget':{'buttonDispatch':'invoked-unconfirmed','previousInputTrace':history}},
+            {'event':'screen-standalone-special','phase':'completed','pid':37,
+                'menuTarget':{'buttonDispatch':'returned','inputTrace':trace,'previousInputTrace':history}},
+        ]
+        for value in (None, True, {'returned':True}, 'future-state'):
+            rows.append(dict(rows[0], menuTarget={'buttonDispatch':value,'inputTrace':trace}))
+        rows.append(dict(rows[0], buttonDispatch='returned', menuTarget={'inputTrace':trace}))
+        report = menu_input_trace_evidence([('native-lifecycle.log',list(enumerate(rows,7)),
+            {'archiveEntryOccurrence':1})], '37')
+        stage = report['receiptStageEvidence']
+        dispatch = stage['buttonDispatchEvidence']
+        self.assertEqual(dispatch['reportedStateCounts'], {'not-invoked':1,'invoked-unconfirmed':1,'returned':1})
+        self.assertEqual([(q['event'],q['line'],q['archiveEntryOccurrence'],q['buttonDispatch'])
+            for q in dispatch['witnesses']], [
+            ('screen-standalone-special',7,1,'not-invoked'),
+            ('shortcut-frontend-button',8,1,'invoked-unconfirmed'),
+            ('screen-standalone-special',9,1,'returned')])
+        self.assertEqual(stage['absenceWitnesses'][0]['buttonDispatch'],'not-invoked')
+        self.assertEqual([(q['line'],q['slot'],q['reported']['buttonDispatch'])
+            for q in report['snapshots'] if 'buttonDispatch' in q['reported']], [(9,'inputTrace','returned')])
+        self.assertFalse(dispatch['menuVisibilityInferred'] or dispatch['physicalInputInferred'])
+
+    def test_qam_native_key_no_toggle_requires_coherent_finished_current_receipt(self):
+        response = 'key-delivered-no-menu-state-change'
+        target = {'buttonDispatch':'returned', 'handler':'OnQuickAccessButtonPressed',
+            'isGameOverlay':True, 'runtimeAccepted':False, 'nativeKeyNoToggle':{
+                'diagnosticOnly':True, 'stamp':'unchanged', 'buttonsEnabled':True}}
+        screen = {'event':'screen-standalone-special', 'phase':'completed', 'menu':'quick-access',
+            'signal':'steam-native-button', 'keyDelivered':True, 'menuStateVerified':False,
+            'steamResponse':response, 'menuBefore':0, 'menuAfter':0, 'menuTarget':target}
+        shortcut = {'event':'shortcut-frontend-button', 'button':5, 'ok':True, 'signal':'steam-native-button',
+            'keyDelivered':True, 'runtimeAccepted':False, 'response':response, 'menuTarget':dict(target,
+                nativeKeyNoToggle={'diagnosticOnly':True, 'stamp':'advanced', 'buttonsEnabled':None, 'private':'omit'})}
+        ignored = [dict(screen, phase='queued'), dict(shortcut, phase=None),
+            dict(screen, menuTarget={'buttonDispatch':'returned','previousInputTrace':target}),
+            dict(screen, menuTarget={})]
+        invalid = [dict(screen, menuAfter=2), dict(screen, menuAfter=False), dict(screen, keyDelivered=False),
+            dict(screen, menuStateVerified=True), dict(screen, steamResponse='menu-state-confirmed'),
+            dict(shortcut, button=1), dict(shortcut, runtimeAccepted=True), dict(shortcut, ok=False)]
+        for fields in ({'buttonDispatch':'invoked-unconfirmed'}, {'isGameOverlay':False}, {'runtimeAccepted':True},
+                {'nativeKeyNoToggle':None}, {'nativeKeyNoToggle':{'stamp':'unchanged'}},
+                {'nativeKeyNoToggle':{'diagnosticOnly':True,'stamp':'changed','buttonsEnabled':False}},
+                {'nativeKeyNoToggle':{'diagnosticOnly':True,'stamp':'unchanged','buttonsEnabled':1}}):
+            invalid.append(dict(screen, menuTarget={**target,**fields}))
+        response_not_enabled = dict(screen, menuBefore=2, menuAfter=2, menuTarget=dict(target,
+            nativeKeyNoToggle=dict(target['nativeKeyNoToggle'], buttonsEnabled=False)))
+        rows = [screen, shortcut, response_not_enabled, *ignored, *invalid, *([screen, shortcut]*5)]
+        report = menu_input_trace_evidence([('native-lifecycle.log', list(enumerate(rows,1)),
+            {'archiveEntryOccurrence':2}), ('controller.txt', [(1,shortcut)], {})], None)
+        evidence = report['receiptStageEvidence']['nativeKeyNoToggleEvidence']
+        self.assertEqual(evidence['reportedStampCounts'],{'unchanged':7,'advanced':6})
+        self.assertEqual(evidence['unclassifiedRows'],len(invalid))
+        self.assertEqual(evidence['reportedRowsNotListed'],7)
+        self.assertEqual([q['line'] for q in evidence['witnesses']],[1,2,3,23,24,26])
+        self.assertEqual([q['buttonsEnabled'] for q in evidence['witnesses']],[True,None,False,True,None,None])
+        self.assertTrue(all(q['archiveEntryOccurrence'] == 2 for q in evidence['witnesses']))
+        self.assertNotIn('private',json.dumps(evidence))
+        for key in ('causeInferred','menuVisibilityInferred','physicalInputInferred'):
+            self.assertIs(evidence[key],False)
+
+    def test_qam_menu_state_conflict_is_carrier_local_and_bounded(self):
+        good = {'event':'screen-standalone-special', 'pid':37, 'phase':'completed',
+            'liveStage':'menu-game-state-before-key', 'liveReason':'steam-qam-menu-state-changed-before-key',
+            'keyDelivered':False, 'menuTarget':{'buttonDispatch':'not-invoked', 'menuStateAtCommit':{'before':0,'observed':2}}}
+        shortcut = dict(good, event='shortcut-frontend-button', stage=good['liveStage'])
+        del shortcut['liveStage'], shortcut['phase']
+        bad = [dict(good, keyDelivered=True), dict(good, phase='queued'), dict(good, liveStage='button'),
+            dict(good, liveReason='steam-qam-menu-store-changed-before-key'),
+            dict(good, menuTarget={'buttonDispatch':'returned','menuStateAtCommit':good['menuTarget']['menuStateAtCommit']}),
+            dict(good, menuTarget={'buttonDispatch':'not-invoked','previousInputTrace':good['menuTarget']}),
+            dict(good, menuTarget={'buttonDispatch':'not-invoked','menuStateAtCommit':{'before':False,'observed':2}}),
+            dict(good, menuTarget={'buttonDispatch':'not-invoked','menuStateAtCommit':{'before':2,'observed':2}})]
+        report = menu_input_trace_evidence([('native-lifecycle.log',list(enumerate([good,shortcut]+bad+[good]*10,7)),
+            {'archiveEntryOccurrence':1})], '37')['receiptStageEvidence']['preDispatchMenuStateEvidence']
+        self.assertEqual(report['reportedRows'],12)
+        self.assertEqual([(row['file'],row['line'],row['archiveEntryOccurrence'],row['before'],row['observed'])
+            for row in report['witnesses']], [('native-lifecycle.log',line,1,0,2) for line in (7,8,17,18,19,20)])
+        self.assertEqual(report['reportedRowsNotListed'],6)
+        self.assertIs(report['menuVisibilityInferred'],False)
+        self.assertIs(report['physicalInputInferred'],False)
+
+    def test_qam_popup_focus_is_current_carrier_only_and_bounded(self):
+        def row(count=None, **fields):
+            proof = {'schema':1,'scope':'committed-current-qam-native-focus','status':'source-unconfirmed',
+                'proofStage':'popup-native-holder','readFault':'accessor-slot','reads':30,
+                'inputCapabilityGranted':False,'physicalInputProven':False,'private':'not projected'}
+            if count is not None:
+                proof = {'schema':1,'scope':'committed-current-qam-native-focus',
+                    'status':'committed-popup-holder-confirmed','registeredCount':1,'registeredIsCurrent':True,
+                    'inputCapabilityGranted':False,'physicalInputProven':False,
+                    'nativeFocus':{'status':'original-native-focus-scope-observed','trueCalls':count,
+                        'calls':count,'falseCalls':0,'returned':count,'threw':0,'foreignCalls':0,'restored':True,
+                        'nativeInputAcceptance':'UNKNOWN','inputCapabilityGranted':False,'physicalInputProven':False}}
+            tree = {'schema':1,'scope':'held-active-qam-popup-original-activation','status':'not-attempted',
+                'activationPhase':'native-followup','callbackSubmitted':count is not None,'inputCapabilityGranted':False,
+                'physicalInputProven':False,'nativeFocusObservation':proof}
+            return {'event':'screen-standalone-special','phase':'completed','pid':37,
+                'menuTarget':{'windowFocus':{'menuTreeActivation':tree}},**fields}
+
+        def proof(carrier):
+            return carrier['menuTarget']['windowFocus']['menuTreeActivation']['nativeFocusObservation']
+
+        shortcut = row(1,event='shortcut-frontend-button')
+        del shortcut['phase']
+        history = row()
+        history['menuTarget'] = {'previousInputTrace':history['menuTarget']}
+        invalid = row()
+        proof(invalid)['physicalInputProven'] = True
+        malformed = row(1)
+        proof(malformed)['nativeFocus']['trueCalls'] = True
+        rows = [row(),shortcut,row(phase='queued'),history,invalid,malformed] + [row()]*9 + [row(0)]*4 + [row(1)]*3
+        report = menu_input_trace_evidence([('native-lifecycle.log',list(enumerate(rows,11)),
+            {'archiveEntryOccurrence':1})], '37')['receiptStageEvidence']['popupNativeFocusEvidence']
+        self.assertEqual(report['reportedClassCounts'],{
+            'focus-true-unknown':11,'focus-true-not-observed':4,'focus-true-observed':4})
+        self.assertEqual([item['line'] for item in report['witnesses']],[11,12,16,26,27,30])
+        fault, call, invalid_nested, *_ = report['witnesses']
+        self.assertEqual(fault['archiveEntryOccurrence'],1)
+        self.assertEqual(fault['proof']['proofStage'],'popup-native-holder')
+        self.assertEqual(fault['proof']['readFault'],'accessor-slot')
+        self.assertIs(fault['callbackSubmitted'],False)
+        self.assertEqual(call['event'],'shortcut-frontend-button')
+        self.assertEqual(call['focus']['trueCalls'],1)
+        self.assertIs(call['focus']['restored'],True)
+        self.assertIs(call['callbackSubmitted'],True)
+        self.assertNotIn('focus',invalid_nested)
+        self.assertNotIn('not projected',json.dumps(report))
+        self.assertEqual(report['reportedRowsNotListed'],13)
+        self.assertFalse(report['nativeInputAcceptanceInferred'] or report['physicalInputInferred'])
+
+    def test_qam_popup_refusal_is_not_missing_native_focus_or_background_delivery(self):
+        def row(**fields):
+            tree = {'schema':1,'scope':'held-active-qam-popup-original-activation',
+                'status':'not-attempted','activationPhase':'native-followup','callbackSubmitted':False,
+                'reason':'popup-tree-owner-changed-before-activation','currentFailure':'active-popup',
+                'inputCapabilityGranted':False,'physicalInputProven':False,**fields}
+            navigation = {'schema':1,'scope':'selected-overlay-cached-navigation','diagnosticOnly':True,'atomic':False,
+                'after':{'navigationWindowIsReceiver':True,'activeWindowIsReceiver':True,
+                    'receiverNavigationActive':None,'focusedOverlayPid':0,'private':'not projected'}}
+            return {'event':'screen-standalone-special','phase':'completed','menuTarget':{
+                'windowFocus':{'menuTreeActivation':tree},'inputContext':navigation}}
+
+        first = row(activeWindowRole='receiver-root')
+        malformed = row(activeWindowRole='opaque-private-name')
+        malformed['menuTarget']['inputContext']['atomic'] = 1
+        queued = row()
+        queued['phase'] = 'queued'
+        history = row()
+        history['menuTarget'] = {'previousInputTrace':history['menuTarget']}
+        rows = [first,malformed,row(),queued,history,row(callbackSubmitted=None),row(physicalInputProven=True),
+            row(currentFailure='tree-mounted'),row(nativeFocusObservation=None),row(activationPhase='native-pending')]
+        report = menu_input_trace_evidence([('native-lifecycle.log',list(enumerate(rows,50)),
+            {'archiveEntryOccurrence':4})], None)['receiptStageEvidence']['popupNativeFocusEvidence']
+        self.assertEqual(report['reportedClassCounts'],{'popup-active-window-refused':3})
+        self.assertEqual(report['reportedRowsNotListed'],1)
+        one,two = report['witnesses']
+        self.assertEqual((one['line'],two['line'],one['archiveEntryOccurrence']),(50,51,4))
+        self.assertEqual(one['currentFailure'],'active-popup')
+        self.assertEqual(one['activeWindowRole'],'receiver-root')
+        self.assertEqual(one['postButtonNavigation'],{'navigationWindowIsReceiver':True,
+            'activeWindowIsReceiver':True,'receiverNavigationActive':None})
+        self.assertNotIn('proof',one)
+        self.assertNotIn('focus',one)
+        self.assertNotIn('postButtonNavigation',two)
+        self.assertNotIn('activeWindowRole',two)
+        self.assertFalse(report['nativeInputAcceptanceInferred'] or report['physicalInputInferred'])
+
+    def test_qam_dispatch_duplicate_archive_occurrences_and_witness_bound(self):
+        from warnings import catch_warnings, simplefilter
+        row = {'event':'shortcut-frontend-button','pid':37,'menuTarget':{'buttonDispatch':'returned'}}
+        body = json.dumps(row)+'\n'
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)/'button-dispatch.zip'
+            with catch_warnings(), zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as archive:
+                simplefilter('ignore',UserWarning)
+                archive.writestr('native-lifecycle.log',body)
+                archive.writestr('native-lifecycle.log',body)
+                archive.writestr('native-lifecycle.log.1',body*32)
+            evidence = audit_zip(path,{'baseEvents':[]})['commonEvidence']['menuInputTraceEvidence']
+        dispatch = evidence['receiptStageEvidence']['buttonDispatchEvidence']
+        self.assertEqual(dispatch['reportedStateCounts'],{'returned':34})
+        refs = [(q['file'],q['line'],q['archiveEntryOccurrence']) for q in dispatch['witnesses']]
+        self.assertEqual(refs,[('native-lifecycle.log',1,0),('native-lifecycle.log',1,1),
+            ('native-lifecycle.log.1',1,0),('native-lifecycle.log.1',2,0)])
+        self.assertEqual(dispatch['reportedRowsNotListed'],30)
+
+    def test_locked_qam_pairs_require_adjacent_receipts_with_the_same_current_identity(self):
+        game = dict(gamePid=13080, gameCreated='200', steamPid=10720, steamCreated='100',
+                    hostPid=2148, hostCreated='300', appid=4279376404, gameid64='18379781702487638016',
+                    browserId=458758, registeredAppid=1186324, registeredGameid64='4279376404')
+
+        def receipt(request, opened=False):
+            return dict(event='screen-standalone-special', phase='completed', actionName='steam-quick-access',
+                menu='quick-access', handler='OnQuickAccessButtonPressed', signal='steam-native-button',
+                sourceCurrent=True, pid=37, writerProcessCreation100ns='99', generation=13, powerGeneration=7,
+                requestId=request, inputSubmitted=0, keyDelivered=opened, mutated=opened, menuStateVerified=opened,
+                status='accepted' if opened else 'steam-menu-unavailable',
+                liveStage='' if opened else 'menu-game-display-status',
+                liveReason='' if opened else 'steam-menu-game-context-changed',
+                time='2026-11-28T02:19:24.' + f'{request:03}',
+                qamOrigin=dict(source='foreground-window', window='460392', windowPid=game['gamePid']),
+                menuGameAction=dict(schema=1, identityState='qualified-request', originalRequestRevision=str(request),
+                    gameScopePowerGeneration='7', configEpoch='1', rulesEpoch='1', qualifiedRequest=dict(game)),
+                **(dict(menuBefore=0, menuAfter=2, menuTarget={'source':'steam-proven-game-overlay',
+                    'buttonDispatch':'returned'}) if opened else dict(menuTarget={})))
+
+        def project(*members):
+            return menu_input_trace_evidence(members, '37')['lockedQamAttemptEvidence']
+
+        def member(*rows, occurrence=0):
+            return ('native-lifecycle.log', list(enumerate(rows, 1)), {'archiveEntryOccurrence':occurrence})
+
+        no, yes = receipt(1), receipt(2, True)
+        view = project(member(no, {'event':no['event'], 'phase':'queued'}, yes))
+        self.assertEqual(view['reportedOutcomeCounts'], {'pre-dispatch-refusal':1,'overlay-open-reported':1})
+        self.assertEqual(view['adjacentRefusalThenOpenCount'],1)
+        witness, = view['pairWitnesses']
+        self.assertEqual((witness['firstLine'], witness['secondLine'], witness['gamePid'], witness['gameCreated']),
+                         (1,3,13080,'200'))
+        self.assertFalse(view['recoveryInferred'] or view['physicalInputInferred'])
+
+        for changed in ('gameCreated','hostCreated','steamCreated','browserId'):
+            restarted = receipt(2, True)
+            held = restarted['menuGameAction']['qualifiedRequest']
+            held[changed] = '999' if type(held[changed]) is str else 999
+            with self.subTest(changed=changed):
+                self.assertEqual(project(member(no,restarted))['adjacentRefusalThenOpenCount'],0)
+        for other in (dict(yes, writerProcessCreation100ns='100'), dict(yes, powerGeneration=8),
+                      dict(yes, generation=14), dict(yes, sourceCurrent=False),
+                      dict(yes, time='2026-11-28T02:19:22'), receipt(3, True),
+                      dict(yes, menuBefore=True), dict(yes, menuTarget={'source':'steam-confirmed-main'})):
+            self.assertEqual(project(member(no,other))['adjacentRefusalThenOpenCount'],0)
+        switched_window = dict(yes, qamOrigin=dict(yes['qamOrigin'], window='22'))
+        barrier = dict(no, phase='exception')
+        self.assertEqual(project(member(no,switched_window),member(no,barrier,yes),
+                                 member(no),member(yes,occurrence=1))['adjacentRefusalThenOpenCount'],0)
+        uncertain = dict(no, menuTarget={'buttonDispatch':'invoked-unconfirmed'})
+        self.assertEqual(project(member(uncertain,yes))['reportedOutcomeCounts'],
+                         {'unknown':1,'overlay-open-reported':1})
+
+        many = [receipt(i, i % 2 == 0) for i in range(1,25)]
+        bounded = project(member(*many))
+        self.assertEqual(bounded['adjacentRefusalThenOpenCount'],12)
+        self.assertEqual(len(bounded['pairWitnesses']),bounded['maxPairWitnesses'])
+        self.assertEqual(bounded['pairWitnessesNotListed'],12-bounded['maxPairWitnesses'])
+
+
+class CommonFrameLaneTests(unittest.TestCase):
+    def test_reverse_check_preserves_periodic_and_unknown_rows(self):
+        birth = '134401550065218552'
+        event = 'input-host-frame-evidence'
+        row = {'event': event, 'pid': 37, 'writerProcessCreation100ns': birth, 'formatVersion': 2,
+               'diagnosticOnly': True, 'snapshotReason': 'state-change', 'diagnosticRecoveryReoffer': False,
+               'source': {'snapshotKnown': True}, 'frameProof': {}}
+        moved = [row, {**row, 'frameTopologyOnlyV1': True}, {**row, 'diagnosticRecoveryReoffer': True},
+                 {**row, 'source': {'snapshotKnown': False}}]
+        periodic = {**row, 'snapshotReason': 'periodic', 'frameScopeSchema': 1}
+        unknown = [{**row, 'formatVersion': 2.0}, {**row, 'diagnosticOnly': 1},
+                   {**row, 'diagnosticRecoveryReoffer': None}, {**row, 'source': {'snapshotKnown': 1}},
+                   {**row, 'source': {'snapshotKnown': True, 'inactiveTopologySample': True}},
+                   {**row, 'frameScopeSchema': 1}, {**row, 'frameProof': None},
+                   {k: v for k, v in {**row, 'type': event}.items() if k != 'event'}]
+
+        def wire(value):
+            return json.dumps(value).encode() + b'\r\n'
+
+        operation = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns=birth,
+                         ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'frame.zip'
+            low, detail = 'native-lifecycle.log.1', 'native-detail.log.1'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation) + '\n')
+                z.writestr(low, wire(row) + wire(periodic))
+                z.writestr(detail, wire(periodic) + b'bad-json\n' + b''.join(wire(r) for r in moved + unknown))
+                z.writestr('nested/' + detail, wire(row))
+                z.writestr('native-detail.log.pending', wire(row))
+            result = audit_zip(path, {'baseEvents': [event], 'baseEventCount': 1})
+        findings = result['violations']
+        self.assertCountEqual([(v['kind'], v['file'], v['exampleLines']) for v in findings],
+                              [('known-detail-in-native-low', low, [2]),
+                               ('common-frame-transition-in-native-detail', detail, [3, 4, 5, 6])])
+        reverse = next(v for v in findings if v['file'] == detail)
+        self.assertEqual(reverse['archiveEntryOccurrence'], 0)
+        self.assertEqual(reverse['nativeDetailFindingWriterFootprint']['buckets']['export-writer'],
+                         {'rows': len(moved), 'bytes': sum(len(wire(r)) for r in moved)})
+
+
+class FocusAndSummonPreflightTests(unittest.TestCase):
+    def test_only_explicit_periodic_focus_sample_in_native_low_is_wrong(self):
+        row = dict(event='focus-foreground-changed', why='1hz', pid=37)
+        controls = [dict(row, why=why) for why in ('resume', 'focus', '1Hz', None, True, ['1hz'])]
+        controls += [dict(row, event='focus-foreground-change'), dict(type=row['event'], why='1hz')]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'focus.zip'
+            wire = ''.join(json.dumps(item) + '\n' for item in [row, *controls])
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in ('native-lifecycle.1.log', 'native-detail.log', 'focus-trace.log.1',
+                             'nested/native-lifecycle.log', 'native-lifecycle.log.pending'):
+                    archive.writestr(name, wire)
+            result = audit_zip(path, {'baseEvents': [row['event']]})
+        found = [r for r in result['violations'] if r['kind'] == 'known-detail-in-native-low']
+        self.assertEqual([(r['file'], r['event'], r['exampleLines']) for r in found],
+                         [('native-lifecycle.1.log', row['event'], [1])])
+
+    def test_preflight_reader_preserves_raw_and_does_not_fill_trigger(self):
+        row = dict(event='summon-isolation-preflight', mode='original-game-latched', gameOpen=True,
+                   observationGeneration=9, summonPreflightDefaultsV1=1)
+        explicit = dict(row, preflightTrigger='game-observed-after-preflight')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'preflight.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', json.dumps(row)+'\n')
+                archive.writestr('native-detail.log.1', json.dumps(explicit)+'\n')
+                for other in ('nested/native-lifecycle.log', 'native-lifecycle.log.pending', 'focus-trace.log'):
+                    archive.writestr(other, json.dumps(row)+'\n')
+            observed = [r for r in iter_ai_records(path) if 'summonPreflightDefaults' in r]
+        self.assertCountEqual([r['value'] for r in observed], [row, explicit])
+        for record in observed:
+            self.assertEqual(record['summonPreflightDefaults']['restoredFields'],
+                dict(authority='unique-game-observation', phase='before-window-show',
+                     foregroundIsGameAuthority=False, deviceWorkIssued=False))
+
+    def test_preflight_projection_leaves_inline_unknown_and_legacy_values_alone(self):
+        from ai_log_reader import summon_preflight_defaults_projection as project
+        row = dict(event='summon-isolation-preflight', summonPreflightDefaultsV1=1)
+        for value in (True, '1', 1.0, 2, None):
+            self.assertEqual(project(dict(row, summonPreflightDefaultsV1=value)), {'state': 'invalid-envelope'})
+        for field in ('authority', 'phase', 'foregroundIsGameAuthority', 'deviceWorkIssued'):
+            self.assertEqual(project(dict(row, **{field: None})),
+                             {'state': 'conflicting-inline-fields', 'fields': [field]})
+        self.assertIsNone(project(dict(row, event='summon-isolation-selected')))
+        self.assertIsNone(project(dict(event=row['event'], gameOpen=True)))
+
+
+class SteamLightLeaseReceiptTests(unittest.TestCase):
+    def test_native_zip_restores_exact_receipts_without_inferring_a_steam_request(self):
+        row = dict(event='summon-light-gamepad', acknowledged=True, reason='no-steam-lease',
+                   session=3, serial=7, lightLeaseReceiptV1=1)
+        rows = [row, dict(row, acknowledged=False, steamRequestReturned=True),
+                dict(row, steamRequestReturned=False)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'lease.zip'
+            wire = ''.join(json.dumps(item) + '\n' for item in rows)
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in ('native-lifecycle.log.1', 'native-detail.log', 'nested/native-lifecycle.log.1',
+                             'native-lifecycle.log.pending', 'virtual-gamepad.log'):
+                    archive.writestr(name, wire)
+            found = [r for r in iter_ai_records(path) if 'steamLightLeaseReceipt' in r]
+        self.assertEqual([r['value'] for r in found], rows * 2)
+        self.assertEqual([r['steamLightLeaseReceipt']['restoredFields'] for r in found], [
+            dict(scope='steam-gamepad-navigation', leaseMs=3000, renewalMs=750, deviceVisibilityChanged=False,
+                 result=result) for result in ('acknowledged', 'unconfirmed', 'acknowledged') * 2])
+
+    def test_invalid_ack_marker_and_conflicting_inline_values_stay_unresolved(self):
+        from ai_log_reader import steam_light_lease_receipt_projection as project
+        row = dict(event='summon-light-gamepad', acknowledged=True, lightLeaseReceiptV1=1)
+        for value in (True, 1.0, '1', None, 2):
+            self.assertEqual(project(dict(row, lightLeaseReceiptV1=value)), {'state': 'invalid-envelope'})
+        for value in (1, 0, None, 'true'):
+            self.assertEqual(project(dict(row, acknowledged=value)), {'state': 'invalid-envelope'})
+        for field in ('scope', 'leaseMs', 'renewalMs', 'deviceVisibilityChanged', 'result'):
+            self.assertEqual(project(dict(row, **{field: None})),
+                             {'state': 'conflicting-inline-fields', 'fields': [field]})
+        self.assertIsNone(project(dict(row, event='steam-light-fallback')))
+        self.assertIsNone(project(dict(event=row['event'], acknowledged=True)))
+
+
+class TargetReturnRecordScopeTests(unittest.TestCase):
+    def test_projection_preserves_original_history_receipt_for_native_root_members_and_mirror(self):
+        row = dict(event='input-host-target-return-record', phase='physical-path-settled',
+                   reason='exact-owned-path-readback-not-hidden', revision=101,
+                   historyBindingMatched=False, originKey='fixture-origin', returnRecordScopeV1=1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'return.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in ('native-lifecycle.log', 'native-detail.log.1', 'virtual-gamepad.log.1',
+                             'nested/native-lifecycle.log', 'native-lifecycle.log.pending',
+                             'nested/virtual-gamepad.log', 'virtual-gamepad.log.pending'):
+                    archive.writestr(name, json.dumps(row) + '\n')
+            rows = [r for r in iter_ai_records(path) if 'targetReturnRecordScope' in r]
+        self.assertEqual([r['value'] for r in rows], [row] * 3)
+        self.assertEqual([r['targetReturnRecordScope']['restoredFields'] for r in rows], [
+            dict(scope='target-and-owned-physical-write-ahead;current-owner-settlement;R3-bounded-cold-return',
+                 historyOnly=True, currentAdmission=False, gameInputVerified=False)] * 3)
+
+    def test_old_rows_bad_versions_and_inline_values_stay_unresolved(self):
+        from ai_log_reader import target_return_record_scope_projection as project
+        row = dict(event='input-host-target-return-record', returnRecordScopeV1=1)
+        for marker in (True, 1.0, '1', None, 2):
+            self.assertEqual(project(dict(row, returnRecordScopeV1=marker)), {'state': 'invalid-envelope'})
+        for field in ('scope', 'historyOnly', 'currentAdmission', 'gameInputVerified'):
+            self.assertEqual(project(dict(row, **{field: None})),
+                             {'state': 'conflicting-inline-fields', 'fields': [field]})
+        self.assertIsNone(project(dict(row, event='input-host-target-return-record-next')))
+        self.assertIsNone(project(dict(event=row['event'], gameInputVerified=False)))
+
+
+class OemHidReadFlagsTests(unittest.TestCase):
+    def test_projection_preserves_read_completion_without_claiming_close(self):
+        drain = dict(event='oem-hid-read-lifecycle', status='drain-complete', success=False, error=995,
+                     hidReadFlagsV1=1)
+        closed = dict(drain, status='closed')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'hid.zip'
+            wire = ''.join(json.dumps(row) + '\n' for row in (drain, closed))
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.prev.log', wire)
+                archive.writestr('nested/native-lifecycle.prev.log', wire)
+                archive.writestr('native-lifecycle.log.pending', wire)
+            rows = [r for r in iter_ai_records(path) if 'oemHidReadFlags' in r]
+        self.assertEqual([r['value'] for r in rows], [drain, closed])
+        self.assertEqual([r['oemHidReadFlags']['restoredFields'] for r in rows],
+                         [{'resourceTerminal': True}, {'readPending': False, 'resourceTerminal': True}])
+
+    def test_unknown_marker_status_and_inline_flags_stay_unresolved(self):
+        from ai_log_reader import oem_hid_read_flags_projection as project
+        row = dict(event='oem-hid-read-lifecycle', status='drain-complete', hidReadFlagsV1=1)
+        for marker in (True, 1.0, '1', None, 2):
+            self.assertEqual(project(dict(row, hidReadFlagsV1=marker)), {'state': 'invalid-envelope'})
+        self.assertEqual(project(dict(row, status=[])), {'state': 'invalid-envelope'})
+        self.assertEqual(project(dict(row, readPending=None)),
+                         {'state': 'conflicting-inline-fields', 'fields': ['readPending']})
+        self.assertIsNone(project(dict(row, event='oem-hid-read-lifecycle-next')))
+        self.assertIsNone(project({k: v for k, v in row.items() if k != 'hidReadFlagsV1'}))
+
+
+class GyroCalibrationStorageTests(unittest.TestCase):
+    row = dict(event='gyro-calibration-result', sourceQualified=True, saved=False, storageReason='not-attempted',
+               gyroStorageDefaultsV1=1, reason='processing-source-unavailable', rolledBack=True)
+
+    def test_reader_projects_native_and_gyro_roots_without_mutating_wire_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'gyro.zip'
+            roots = ('native-lifecycle.log.1', 'native-detail.prev.log', 'gyro-motion.log')
+            members = (*roots, 'gyro-motion-samples.log', 'nested/gyro-motion.log', 'native-lifecycle.log.pending')
+            with zipfile.ZipFile(path, 'w') as archive:
+                for member in members:
+                    archive.writestr(member, json.dumps(self.row) + '\r\n')
+            rows = [r for r in iter_ai_records(path) if 'gyroCalibrationStorage' in r]
+        self.assertEqual(len(rows), len(roots))
+        for record in rows:
+            self.assertEqual(record['value'], self.row)
+            self.assertEqual(record['gyroCalibrationStorage'], {'state': 'restorable', 'restoredFields': {
+                'storageReplaced': False, 'storageReadbackVerified': False, 'storageError': 0, 'recoveryPath': ''}})
+
+    def test_invalid_or_conflicting_storage_evidence_is_not_decoded(self):
+        from ai_log_reader import gyro_calibration_storage_projection as project
+        invalid = [{'gyroStorageDefaultsV1': marker} for marker in (True, 1.0, '1', None, 2)]
+        invalid += [{'sourceQualified': 1}, {'saved': 0}, {'saved': True}, {'storageReason': 'replaced'}]
+        for mutation in invalid:
+            self.assertEqual(project({**self.row, **mutation}), {'state': 'invalid-envelope'})
+        self.assertEqual(project(dict(self.row, storageError=0, recoveryPath=None)), {
+            'state': 'conflicting-inline-fields', 'fields': ['recoveryPath', 'storageError']})
+        self.assertIsNone(project(dict(self.row, event='gyro-auto-calibrate-start')))
+        self.assertIsNone(project({k: v for k, v in self.row.items() if k != 'gyroStorageDefaultsV1'}))
+
+
+class UiOutputScopeTests(unittest.TestCase):
+    def test_rotated_root_projection_preserves_host_and_neutral_evidence(self):
+        passthrough = {'event': 'virtual-ui-output', 'phase': 'passthrough-requested', 'uiOwnsInput': False,
+                       'submitNeutral': True, 'neutralAccepted': True, 'hostSubmission': 'frame-accepted',
+                       'uiOutputScopeV1': 1}
+        dsu = {'event': 'dsu-ui-output', 'phase': 'neutral', 'uiOwnsInput': False,
+               'submitNeutral': True, 'uiOutputScopeV1': 1}
+        raw = ''.join(json.dumps(row) + '\r\n' for row in (passthrough, dsu)).encode()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'fixture.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('native-lifecycle.prev.log', raw)
+                z.writestr('nested/native-lifecycle.prev.log', raw)
+                z.writestr('native-lifecycle.log.pending', raw)
+            projections = [r for r in iter_ai_records(path) if r['record'] == 'json_record' and 'uiOutputScope' in r]
+        self.assertEqual([r['value'] for r in projections], [passthrough, dsu])
+        for projection, scope in zip(projections, ('final-virtual-output-only', 'dsu-feed-only'), strict=True):
+            self.assertEqual(projection['uiOutputScope'], {'state': 'restorable',
+                'restoredFields': {'verificationScope': scope, 'diagnosticRecoveryReoffer': False}})
+
+    def test_unknown_markers_explicit_fields_and_other_events_stay_unresolved(self):
+        from ai_log_reader import ui_output_scope_projection as project
+        row = {'event': 'virtual-ui-output', 'uiOutputScopeV1': 1}
+        for value in (True, 1.0, '1', None, 2):
+            self.assertEqual(project({**row, 'uiOutputScopeV1': value}), {'state': 'invalid-envelope'})
+        self.assertEqual(project({**row, 'verificationScope': None, 'diagnosticRecoveryReoffer': True}),
+                         {'state': 'conflicting-inline-fields', 'fields': ['diagnosticRecoveryReoffer', 'verificationScope']})
+        self.assertIsNone(project({**row, 'event': 'steamdeck-ui-output'}))
+        self.assertIsNone(project({'event': 'virtual-ui-output', 'verificationScope': 'final-virtual-output-only'}))
+
+
+class SummonSelectionDefaultsTests(unittest.TestCase):
+    def test_root_rotation_restores_policy_without_altering_ticket_values(self):
+        light = dict(event='summon-isolation-selected', session=0, mode='light-no-game', lightTicketSerial=87,
+                     entrypoint='foreground-main-window', summonSelectionDefaultsV1=1)
+        original = dict(event='summon-isolation-selected', session=2, mode='original', lightTicketSerial=0,
+                        summonSelectionDefaultsV1=1)
+        raw = ''.join(json.dumps(row) + '\r\n' for row in (light, original)).encode()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'summon.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', raw)
+                archive.writestr('nested/native-lifecycle.log.1', raw)
+            rows = [r for r in iter_ai_records(path) if 'summonSelectionDefaults' in r]
+        self.assertEqual([r['value'] for r in rows], [light, original])
+        for index, policy in enumerate(('keep-device-steam-navigation-lease', 'original-owner')):
+            self.assertEqual(rows[index]['summonSelectionDefaults'], {'state': 'restorable', 'restoredFields': {
+                'authority': 'unique-game-observation', 'nativeBorrowExemptionRequested': index == 0,
+                'physicalIsolationPolicy': policy}})
+
+    def test_legacy_conflicting_and_malformed_selection_is_not_inferred(self):
+        from ai_log_reader import summon_selection_defaults_projection as project
+        row = dict(event='summon-isolation-selected', mode='light-no-game', summonSelectionDefaultsV1=1)
+        for value in (True, 1.0, '1', None, 2):
+            self.assertEqual(project(dict(row, summonSelectionDefaultsV1=value)), {'state': 'invalid-envelope'})
+        self.assertEqual(project(dict(row, mode='future')), {'state': 'invalid-envelope'})
+        self.assertEqual(project(dict(row, physicalIsolationPolicy=None)),
+                         {'state': 'conflicting-inline-fields', 'fields': ['physicalIsolationPolicy']})
+        self.assertIsNone(project(dict(row, event='summon-light-gamepad')))
+        self.assertIsNone(project({'event': 'summon-isolation-selected', 'mode': 'original'}))
+
+
+class ScreenMenuOriginTests(unittest.TestCase):
+    def test_paired_qam_unavailable_stages_preserve_missing_empty_and_conflicting_fields(self):
+        from log_lane_audit import screen_standalone_request_coverage
+
+        base = dict(event='screen-standalone-special', pid=37, writerProcessCreation100ns='123',
+                    generation=4, action=2, virtual=False)
+        evidence = [
+            ({'liveStage': stage, 'liveReason': reason}, stage) for stage, reason in (
+                ('menu-game-target-selection', 'steam-menu-game-target-unavailable'),
+                ('menu-game-tracker-association', 'steam-menu-game-not-tracked'),
+                ('menu-game-existing-receiver-selection', 'steam-menu-game-not-tracked'),
+                ('menu-game-publication-gate', 'steam-menu-game-overlay-not-unique'),
+                ('menu-game-overlay-selection', 'steam-menu-game-overlay-not-unique'))]
+        evidence += [({}, 'missing-stage'), ({'liveStage': ''}, 'empty-stage'),
+            ({'liveStage': None}, 'invalid-stage'), ({'liveStage': 'preflight'}, 'other-reported-stage'),
+            ({'liveStage': 'menu-game-publication-gate', 'liveReason': 'steam-menu-game-not-tracked'},
+             'stage-reason-unverified')]
+        receipts = []
+        for i, (fields, _) in enumerate(evidence, 1):
+            queued = dict(base, requestId=i, phase='queued', queueAccepted=True, signal='none')
+            terminal = dict(base, requestId=i, phase='completed', status='steam-menu-unavailable',
+                            signal='steam-native-button', **fields)
+            receipts.extend(((2*i-1, queued, 'reported-queue-receipt'),
+                             (2*i, terminal, 'reported-completion-receipt')))
+        view = screen_standalone_request_coverage(receipts)
+        self.assertEqual(view['pairedQamUnavailableStageCounts'], {state: 1 for _, state in evidence})
+
+    def test_standalone_request_coverage_pairs_only_unambiguous_same_writer_receipts(self):
+        from log_lane_audit import screen_standalone_request_coverage
+
+        queue = 'reported-queue-receipt'
+        done = 'reported-completion-receipt'
+        base = dict(pid=37, writerProcessCreation100ns='134401866149618551', generation=4, action=2,
+                    status='steam-menu-result-uncertain')
+        receipts = [
+            (1, dict(base, requestId=1), done), (2, dict(base, requestId=1, queueAccepted=True), queue),
+            (3, dict(base, requestId=2, queueAccepted=True), queue), (4, dict(base, requestId=2, generation=5), done),
+            (5, dict(base, requestId=3, queueAccepted=False), queue),
+            (6, dict(base, requestId=4, queueAccepted=True), queue), (7, dict(base, requestId=4, action=1), done),
+            (8, dict(base, requestId=5, queueAccepted=True), queue),
+            (9, dict(base, requestId=5), done), (10, dict(base, requestId=5), done),
+            (11, dict(base, requestId=6, writerProcessCreation100ns=None), done),
+        ]
+        report = screen_standalone_request_coverage(receipts)
+        self.assertEqual(report['requestsByState'], {'paired-receipts': 1, 'accepted-queue-only': 1,
+            'terminal-only': 1, 'rejected-queue-only': 1, 'conflicting-receipts': 1, 'multiple-receipts': 1})
+        self.assertEqual(report['receiptsWithoutWriterIdentity'], 1)
+        self.assertEqual(report['pairedTerminalBeforeQueue'], 1)
+        self.assertEqual(report['pairedReportedOutcomesByAction'], {
+            'steam-quick-access': {'steam-menu-result-uncertain': 1}})
+        self.assertEqual(report['pairedNonAcceptedExamples'], [dict(queueLine=2, terminalLine=1,
+            action='steam-quick-access', reportedOutcome='steam-menu-result-uncertain')])
+        self.assertEqual(report['pairedNonAcceptedExamplesNotListed'], 0)
+
+    def test_standalone_receipts_in_detail_require_consistent_envelope(self):
+        event = 'screen-standalone-special'
+        base = dict(event=event, requestId=7, generation=3, action=2)
+        queued = dict(base, phase='queued', queueAccepted=False, signal='none', virtual=False)
+        packed = dict(base, phase='completed', status='steam-menu-unavailable', signal='steam-native-button',
+                      screenMenuOutputDefaultsV1=1)
+        cancelled = dict(base, phase='completed', status='cancelled', reason='queued-configuration-changed',
+                         signal='none', virtual=False)
+        exception = dict(base, phase='exception', reason='native-action-exception', virtual=False)
+        rows = [queued, packed, cancelled, exception, dict(packed, virtual=False), dict(queued, requestId=True),
+                dict(exception, reason='other')]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'screen-receipts.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in ('native-detail.log.1', 'native-lifecycle.log', 'nested/native-detail.log'):
+                    archive.writestr(name, ''.join(json.dumps(row)+'\n' for row in rows))
+            report = audit_zip(path, {'baseEvents': [event]})
+        self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']], [
+            ('screen-standalone-receipt-in-native-detail', 'native-detail.log.1', [1, 2, 3, 4])])
+        member = next(item for item in report['files'] if item['file'] == 'native-lifecycle.log')
+        self.assertEqual(member['screenStandaloneLaneCoverage']['states'], {
+            'reported-queue-receipt': 1, 'reported-completion-receipt': 2,
+            'reported-exception-receipt': 1, 'unverified-receipt': 3})
+
+    def test_menu_output_defaults_preserve_raw_and_reject_conflicts(self):
+        from ai_log_reader import screen_menu_output_defaults_projection as project
+        packed = dict(event='screen-standalone-special', phase='completed', screenMenuOutputDefaultsV1=1,
+                      keyDelivered=False, menuStateVerified=True)
+        expanded = {'virtual': False, 'inputSubmitted': 0, 'focusChangedByYmcc': False}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'screen-output.zip'
+            raw = (json.dumps(packed) + '\r\n').encode()
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.prev.log', raw)
+                archive.writestr('nested/native-lifecycle.prev.log', raw)
+            records = [r for r in iter_ai_records(path) if 'screenMenuOutputDefaults' in r]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]['value'], packed)
+        self.assertEqual(records[0]['byteLength'], len(raw))
+        self.assertEqual(records[0]['screenMenuOutputDefaults'], {'state': 'restorable', 'restoredFields': expanded})
+        for key in expanded:
+            self.assertEqual(project(dict(packed, **{key: None}))['state'], 'conflicting-inline-fields')
+        for value in (True, 1.0, '1', 2):
+            self.assertEqual(project(dict(packed, screenMenuOutputDefaultsV1=value))['state'], 'invalid-envelope')
+        self.assertEqual(project(dict(packed, phase='queued'))['state'], 'invalid-envelope')
+
+    def test_reader_keeps_pre_queue_power_and_raw_member(self):
+        packed = {'event': 'screen-standalone-special', 'phase': 'completed', 'requestId': 9,
+                  'generation': (1 << 64) - 1, 'screenMenuOriginPowerV1': '18446744073709551615',
+                  'producerPowerGeneration': 15, 'powerGeneration': 18}
+        expected = {'requestId': '9', 'generation': '18446744073709551615', 'channel': 'screen', 'schema': 1,
+                    'powerGeneration': '18446744073709551615', 'powerSource': 'native-before-action-queue'}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'screen-menu.zip'
+            raw = (json.dumps(packed) + '\r\n').encode()
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('native-lifecycle.prev.log', raw)
+                z.writestr('nested/native-lifecycle.prev.log', raw)
+                z.writestr('native-detail.log.pending', raw)
+            decoded = [r for r in iter_ai_records(path) if r['record'] == 'json_record']
+            with zipfile.ZipFile(path) as z:
+                self.assertEqual(z.read('native-lifecycle.prev.log'), raw)
+        projected = [r for r in decoded if 'screenMenuOrigin' in r]
+        self.assertEqual(len(projected), 1)
+        self.assertEqual(projected[0]['value'], packed)
+        self.assertEqual(projected[0]['byteLength'], len(raw))
+        self.assertEqual(projected[0]['screenMenuOrigin'],
+                         {'state': 'restorable', 'restoredFields': {'menuActionOrigin': expected}})
+
+    def test_conflicts_and_invalid_copies_do_not_restore(self):
+        from ai_log_reader import screen_menu_origin_projection as project
+        row = {'event': 'screen-standalone-special', 'phase': 'completed',
+               'requestId': 1, 'generation': 2, 'screenMenuOriginPowerV1': '0'}
+        self.assertEqual(project(row)['restoredFields']['menuActionOrigin']['powerGeneration'], '0')
+        for key, values in {'screenMenuOriginPowerV1': (1, '00', '+1', '1\n', '18446744073709551616', None),
+                            'requestId': (True, 0, -1, 1.0, '1', 1 << 64),
+                            'generation': (False, None), 'phase': ('queued', None)}.items():
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    self.assertEqual(project({**row, key: value}), {'state': 'invalid-envelope'})
+        for inline in ({'schema': 2}, None):
+            self.assertEqual(project({**row, 'menuActionOrigin': inline}),
+                             {'state': 'conflicting-inline-fields', 'fields': ['menuActionOrigin']})
+        self.assertIsNone(project({**row, 'event': 'shortcut-frontend-button'}))
+        self.assertIsNone(project({k: v for k, v in row.items() if k != 'screenMenuOriginPowerV1'}))
+
+
+class PhysicalIdentityLaneTests(unittest.TestCase):
+    event = 'physical-controller-identity'
+    marker = 'physicalIdentityScopeV1'
+    fixed = dict(source='raw-input-pnp-resolution',
+                 observationScope='per-interface-identity;selected-interface-trajectory-in-detail')
+    state = dict(event=event, snapshotReason='state-change', resolved=True, sourcePath='fixture-hid', sourceGeneration=7,
+                 pid=37, writerProcessCreation100ns='123')
+
+    def test_reverse_lane_requires_an_explicit_resolved_producer_shape(self):
+        legacy = dict(self.state, **self.fixed)
+        compact = dict(self.state, **{self.marker: 1})
+        sample = dict(compact, snapshotReason='repeat')
+        unknown = [self.state, dict(compact, **{self.marker: True}), dict(compact, source=None),
+                   dict(legacy, resolved=False), dict(legacy, resolved=1), dict(legacy, sourcePath=''),
+                   dict(legacy, sourceGeneration=True), dict(legacy, sourceGeneration=0),
+                   dict(legacy, sourceGeneration=1 << 64), dict(legacy, source='another-producer'),
+                   dict(legacy, observationScope='future'), dict(legacy, event='physical-controller-identities'),
+                   {**{k: v for k, v in legacy.items() if k != 'event'}, 'eventName': self.event}]
+        def wire(row):
+            return json.dumps(row).encode() + b'\r\n'
+        payload = b'{bad\r\n' + b''.join(map(wire, [legacy, compact, sample, *unknown]))
+        low, detail = 'native-lifecycle.2.log', 'native-detail.log.previous'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'identity.zip'
+            operation = dict(schema=1, id='37-8-1', writerPid=37, writerProcessCreation100ns='123', ordinal='1',
+                             startedTickMs='8', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation) + '\n')
+                for name in (low, detail, 'nested/' + detail, 'native-detail.log.pending'):
+                    archive.writestr(name, payload)
+            findings = [v for v in audit_zip(path, {'baseEvents': [self.event]})['violations'] if v['event'] == self.event]
+        self.assertCountEqual([(v['kind'], v['file'], v['exampleLines']) for v in findings], [
+            ('known-detail-in-native-low', low, [4]), ('physical-identity-resident-in-native-detail', detail, [2, 3])])
+        reverse = next(v for v in findings if v['file'] == detail)
+        self.assertEqual(reverse['archiveEntryOccurrence'], 0)
+        self.assertEqual(reverse['nativeDetailFindingWriterFootprint']['buckets']['export-writer'],
+                         {'rows': 2, 'bytes': len(wire(legacy)) + len(wire(compact))})
+
+    def test_identity_generation_counts_are_local_to_writer_power_and_member(self):
+        first = dict(self.state, **self.fixed, powerGeneration=0, deviceInstanceId='instance',
+                     baseContainerDeviceInstanceId='base', vendorId=1, productId=2, usagePage=1, usage=5)
+        later = dict(first, sourceGeneration=8)
+        rows = [first, dict(later, sourceGenerationNotification='device-tree-change'), first,
+                dict(later, writerProcessCreation100ns='124', sourceGenerationNotification='raw-input-device-change'),
+                dict(later, powerGeneration=1, sourceGenerationNotification=None),
+                dict(later, usage=4), dict(later, usage=True),
+                dict(later, snapshotReason='repeat')]
+        wires = [json.dumps(row).encode() + b'\r\n' for row in rows]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'identity.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', b'{bad\r\n' + b''.join(wires))
+                archive.writestr('native-lifecycle.log.1', wires[1])
+                archive.writestr('native-detail.log', wires[0])
+                archive.writestr('nested/native-lifecycle.log', wires[0])
+            files = {f['file']: f for f in audit_zip(path, {'baseEvents': [self.event]})['files']}
+        key = 'physicalIdentityGenerationEvidence'
+        self.assertEqual(files['native-lifecycle.log'][key]['states'], {
+            'first-reported-identity': {'rows': 4, 'rawRowBytes': sum(len(wires[i]) for i in (0, 3, 4, 5)),
+                                        'exampleLines': [2, 5, 6, 7]},
+            'additional-reported-generation': {'rows': 1, 'rawRowBytes': len(wires[1]), 'exampleLines': [3]},
+            'same-reported-generation': {'rows': 1, 'rawRowBytes': len(wires[2]), 'exampleLines': [4]},
+            'unverified': {'rows': 1, 'rawRowBytes': len(wires[6]), 'exampleLines': [8]}})
+        self.assertEqual(list(files['native-lifecycle.log.1'][key]['states']), ['first-reported-identity'])
+        self.assertEqual(files['native-lifecycle.log'][key]['reportedNotificationsByState'], {
+            'first-reported-identity': {'not-reported': 2, 'raw-input-device-change': 1, 'unrecognized': 1},
+            'additional-reported-generation': {'device-tree-change': 1},
+            'same-reported-generation': {'not-reported': 1}})
+        self.assertNotIn(key, files['native-detail.log'])
+        self.assertNotIn(key, files.get('nested/native-lifecycle.log', {}))
+
+    def test_hid_path_restoration_preserves_lane_and_identity_join(self):
+        packed = dict(self.state, **{self.marker: 1}, deviceInstanceId='HID\\VID_ABCD&PID_1234\\4&AB&0',
+                      baseContainerDeviceInstanceId='base', vendorId=1, productId=2, usagePage=1, usage=5,
+                      powerGeneration=0, hidPathV1=1)
+        packed.pop('sourcePath')
+        path_value = r'\\?\hid#vid_abcd&pid_1234#4&ab&0#{4d1e55b2-f16f-11cf-88cb-001111000030}'
+        inline = dict(packed, sourcePath=path_value, sourceGeneration=6)
+        del inline['hidPathV1']
+        invalid = [dict(packed, hidPathV1=True), dict(packed, sourcePath=path_value),
+                   dict(packed, deviceInstanceId='HID\\unexpected#part')]
+        rows = [inline, packed, *invalid]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'identity.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in ('native-lifecycle.log', 'native-detail.log.1', 'nested/native-lifecycle.log'):
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in rows))
+            report = audit_zip(path, {'baseEvents': [self.event]})
+            projected = [row for row in iter_ai_records(path) if 'physicalIdentityHidPath' in row]
+        self.assertEqual([row['value'] for row in projected], rows[1:] * 2)
+        self.assertEqual([row['physicalIdentityHidPath']['state'] for row in projected],
+                         ['restorable', 'invalid-envelope', 'conflicting-inline-fields', 'invalid-envelope'] * 2)
+        self.assertEqual(projected[0]['physicalIdentityHidPath']['restoredFields'], {'sourcePath': path_value})
+        states = next(f for f in report['files'] if f['file'] == 'native-lifecycle.log')['physicalIdentityGenerationEvidence']['states']
+        self.assertEqual({k: v['rows'] for k, v in states.items()}, {
+            'first-reported-identity': 1, 'additional-reported-generation': 1, 'unverified': 3})
+        findings = [v for v in report['violations'] if v['kind'] == 'physical-identity-resident-in-native-detail']
+        self.assertEqual([(v['file'], v['exampleLines']) for v in findings], [('native-detail.log.1', [1, 2])])
+
+    def test_scope_is_a_root_native_projection_and_keeps_conflicts_raw(self):
+        packed = dict(self.state, **{self.marker: 1})
+        rows = [packed, dict(packed, snapshotReason='repeat'), dict(packed, source=None),
+                dict(packed, **{self.marker: 1.0}), dict(packed, **{self.marker: 2}),
+                dict(packed, snapshotReason='future'), dict(packed, event='physical-controller-identities')]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'projection.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in ('native-lifecycle.log.1', 'native-detail.prev.log', 'nested/native-detail.prev.log',
+                             'native-detail.log.pending', 'virtual-gamepad.log'):
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in rows))
+            found = [row for row in iter_ai_records(path) if 'physicalIdentityScope' in row]
+        expected = [{'state': 'restorable', 'restoredFields': self.fixed}] * 2 + [
+            {'state': 'conflicting-inline-fields', 'fields': ['source']}] + [{'state': 'invalid-envelope'}] * 3
+        self.assertEqual([row['value'] for row in found], rows[:6] * 2)
+        self.assertEqual([row['physicalIdentityScope'] for row in found], expected * 2)
+
+
+class ConnectionRearReverseLaneTests(unittest.TestCase):
+    def test_onex_owner_known_selections_are_checked_in_both_directions(self):
+        event = 'onex-x2-owner'
+        base = dict(event=event, reason='tick')
+        rows = [dict(base, snapshotReason=selection) for selection in
+                ('initial', 'state-change', 'explicit', 'periodic', 'legacy-other')]
+        rows.extend((base, dict(base, snapshotReason='explicit', reason=None)))
+        raw = ''.join(json.dumps(row) + '\n' for row in rows)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'onex.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('native-lifecycle.log', raw)
+                z.writestr('native-detail.log.1', raw)
+                z.writestr('nested/native-detail.log.1', raw)
+            report = audit_zip(path, {'baseEvents': [event]})
+        self.assertEqual({(v['kind'], v['file'], tuple(v['exampleLines'])) for v in report['violations']}, {
+            ('onex-owner-receipt-in-native-detail', 'native-detail.log.1', (1, 2, 3)),
+            ('known-detail-in-native-low', 'native-lifecycle.log', (4,)),
+        })
+        views = {f['file']: f['onexOwnerLaneEvidence'] for f in report['files'] if 'onexOwnerLaneEvidence' in f}
+        self.assertEqual(set(views), {'native-lifecycle.log', 'native-detail.log.1'})
+        counts = views['native-detail.log.1']['countsBySelection']
+        self.assertEqual({key: value['exampleLines'] for key, value in counts.items()}, {
+            'initial': [1], 'state-change': [2], 'explicit': [3], 'periodic': [4],
+            'unrecognized-marker': [5], 'missing-marker': [6], 'missing-receipt-reason': [7],
+        })
+        self.assertEqual(sum(value['bytes'] for value in counts.values()), len(raw.encode()))
+
+    def test_ui_output_reverse_lane_requires_consistent_transition_or_recovery(self):
+        accepted = dict(event='steamdeck-ui-output', phase='neutral-accepted', uiOwnsInput=True,
+                        submitNeutral=True, frameAccepted=True, neutralAccepted=True)
+        request = dict(accepted, event='virtual-ui-output', phase='passthrough-requested', uiOwnsInput=False,
+                       submitNeutral=False, neutralAccepted=False, uiOutputScopeV1=1)
+        recovery = dict(request, event='ps5-ui-output', phase='current-output-after-log-recovery',
+                        diagnosticRecoveryReoffer=True)
+        dsu = dict(event='dsu-ui-output', phase='neutral', uiOwnsInput=False, submitNeutral=True, uiOutputScopeV1=1)
+        rows = [accepted, request, recovery, dsu, dict(accepted, frameAccepted=False),
+                dict(recovery, diagnosticRecoveryReoffer=False), dict(dsu, phase='passthrough'),
+                dict(request, uiOwnsInput=True), dict(accepted, phase='sample')]
+        raw = ''.join(json.dumps(row) + '\n' for row in rows)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'ui-output.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('native-lifecycle.log', raw)
+                z.writestr('native-detail.log.1', raw)
+            report = audit_zip(path, {'baseEvents': sorted({row['event'] for row in rows})})
+        self.assertEqual({v['event']: (v['file'], v['exampleLines']) for v in report['violations']
+                          if v['kind'] == 'ui-output-receipt-in-native-detail'},
+                         {row['event']: ('native-detail.log.1', [i]) for i, row in enumerate(rows[:4], 1)})
+
+    def test_overlay_surface_receipts_are_resident_even_when_they_fail(self):
+        event = 'game-overlay-surface'
+        rows = [{'event': event, 'phase': phase} for phase in
+                ('presented', 'renderer-reply-invalid', 'surface-return-exception', 'future-phase', {'unexpected': True})]
+        raw = ''.join(json.dumps(row) + '\n' for row in rows)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'overlay.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('native-lifecycle.log', raw)
+                z.writestr('native-detail.log.1', raw)
+                z.writestr('nested/native-detail.log.1', raw)
+            report = audit_zip(path, {'baseEvents': [event]})
+        self.assertEqual([(v['file'], v['exampleLines']) for v in report['violations']
+                          if v['kind'] == 'overlay-surface-receipt-in-native-detail'],
+                         [('native-detail.log.1', [1, 2, 3])])
+
+    def test_controller_isolation_boundary_reports_only_verified_root_detail_receipts(self):
+        event = 'controller-isolation-boundary'
+        base = dict(event=event, schema=1, summonGeneration=23, targetCaptured=False, pid=37)
+        rows = [dict(base, phase=phase) for phase in ('before-decision', 'return-requested', 'show-returned')]
+        rows += [dict(rows[0], schema=True), dict(rows[0], summonGeneration=-1),
+                 dict(rows[0], targetCaptured=0), dict(rows[0], phase='future-phase'),
+                 dict(rows[0], event=None, kind=event)]
+        lines = [(json.dumps(row) + '\r\n').encode() for row in rows]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'isolation-boundary.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in ('native-lifecycle.log', 'native-detail.log.1', 'nested/native-detail.log.1'):
+                    archive.writestr(name, b''.join(lines))
+            report = audit_zip(path, {'baseEvents': [event]})
+        finding, = report['violations']
+        self.assertEqual((finding['kind'], finding['file'], finding['exampleLines']),
+                         ('controller-isolation-boundary-in-native-detail', 'native-detail.log.1', [1, 2, 3]))
+        views = {entry['file']: entry['controllerIsolationBoundaryLaneEvidence']['phases']
+                 for entry in report['files'] if 'controllerIsolationBoundaryLaneEvidence' in entry}
+        self.assertEqual(set(views), {'native-lifecycle.log', 'native-detail.log.1'})
+        for view in views.values():
+            self.assertEqual(view['unverified'], dict(rows=4, bytes=sum(map(len, lines[3:7])), exampleLines=[4, 5, 6, 7]))
+            self.assertEqual(view['show-returned'], dict(rows=1, bytes=len(lines[2]), exampleLines=[3]))
+
+    def test_steam_light_lease_receipts_are_resident(self):
+        event = 'summon-light-gamepad'
+        base = dict(event=event, enabled=False, requested=True, current=True, releasing=False,
+                    reason='no-steam-lease', session=3, serial=7, acknowledged=False)
+        legacy = dict(base, scope='steam-gamepad-navigation', deviceVisibilityChanged=False,
+                      leaseMs=3000, renewalMs=750, result='unconfirmed')
+        compact = dict(base, lightLeaseReceiptV1=1)
+        failed = dict(event=event, enabled=False, reason='lease-worker-failed', scope='steam-gamepad-navigation',
+                      deviceVisibilityChanged=False, intentLightTicketSerial=0)
+        rows = [legacy, compact, failed, dict(compact, lightLeaseReceiptV1=True),
+                dict(compact, scope='steam-gamepad-navigation'), dict(legacy, result='acknowledged'),
+                dict(legacy, leaseMs=3000.0), dict(failed, enabled=True), dict(base, serial=True)]
+        raw = ''.join(json.dumps(row) + '\n' for row in rows)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'lease.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                for name in ('native-lifecycle.log', 'native-detail.log.1', 'nested/native-detail.log.1'):
+                    z.writestr(name, raw)
+            report = audit_zip(path, {'baseEvents': [event]})
+        self.assertEqual([(v['file'], v['exampleLines']) for v in report['violations']
+                          if v['kind'] == 'steam-light-lease-receipt-in-native-detail'],
+                         [('native-detail.log.1', [1, 2, 3])])
+
+    def test_root_lanes_preserve_context_receipts_and_detail_samples(self):
+        connection = 'gamepad-fallback-tick'
+        rear = 'msi-rear-source-observation'
+        writer = {'pid': 7, 'writerProcessCreation100ns': '134402000000000000'}
+        fallback = {**writer, 'event': connection, 'connected': False, 'connectionObservation': 'edge-outside-recent-window',
+                    'connectionEdgeReference': {'schema': 1, 'sequence': 8, 'ageMs': 151, 'powerGeneration': 4,
+                                                'observedPowerGeneration': 4, 'powerLifecycle': 'ready',
+                                                'observedPowerLifecycle': 'ready', 'appendConfirmed': True}}
+        duplicate = {**writer, 'event': connection, 'connected': False, 'duplicateConnectionEdge': True,
+                     'connectionEdgeSequence': 8, 'connectionEdgeAgeMs': 150,
+                     'connectionEdgePowerGeneration': 4, 'connectionEdgePowerLifecycle': 'ready'}
+        context = {**writer, 'event': rear, 'schema': 1, 'snapshotReason': 'context-change', 'row': 1, 'rowLimit': 48,
+                   'rearDemand': True, 'virtualTargetEnabled': False, 'keyboardHookHandlePresent': True}
+        current = {**context, 'schema': 2, 'row': 48, 'shortcutRecordingActive': False}
+        raw = {**current, 'snapshotReason': 'raw-input-change'}
+        no_edge = {**writer, 'event': connection, 'connected': True, 'connectionObservation': 'no-matching-edge'}
+        no_reference = {**no_edge, 'connectionObservation': 'edge-write-unconfirmed'}
+        moved = [fallback, no_edge, no_reference, context, current]
+        unknown = [{**no_edge, 'connectionObservation': None}, {**no_edge, 'connected': 1},
+                   {**no_edge, 'duplicateConnectionEdge': True}, {**fallback, 'connectionEdgeReference': None},
+                   {**fallback, 'connectionEdgeReference': {**fallback['connectionEdgeReference'], 'ageMs': 150}},
+                   {**context, 'schema': True}, {**context, 'schema': 3}, {**context, 'row': 49},
+                   {**context, 'rearDemand': 1}, {**context, 'schema': 2}]
+        low, detail = 'native-lifecycle.log.2', 'native-detail.prev.log'
+        def wire(rows):
+            return b''.join((json.dumps(row) + '\n').encode() for row in rows)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'split.zip'
+            operation = dict(schema=1, id='7-400-1', writerPid=7, writerProcessCreation100ns=writer['writerProcessCreation100ns'],
+                             ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('YeManCC-export-manifest.txt', 'processId=7\nexportOperation=' + json.dumps(operation) + '\n')
+                z.writestr(low, wire(moved + [duplicate, raw]))
+                z.writestr(detail, wire([duplicate, raw] + moved + unknown))
+                z.writestr('nested/' + detail, wire(moved))
+                z.writestr('native-detail.log.pending', wire(moved))
+            result = audit_zip(path, {'baseEvents': [connection, rear], 'baseEventCount': 2})
+        findings = result['violations']
+        self.assertCountEqual([(v['kind'], v['file'], v['exampleLines']) for v in findings],
+                              [('known-detail-in-native-low', low, [6]),
+                               ('input-activity-counters-in-native-low', low, [7]),
+                               ('fallback-connection-resident-in-native-detail', detail, [3, 4, 5]),
+                               ('msi-rear-context-in-native-detail', detail, [6, 7])])
+        for event, rows in ((connection, moved[:3]), (rear, moved[3:])):
+            reverse = next(v for v in findings if v['file'] == detail and v['event'] == event)
+            self.assertEqual(reverse['archiveEntryOccurrence'], 0)
+            self.assertEqual(reverse['nativeDetailFindingWriterFootprint']['buckets']['export-writer'],
+                             {'rows': len(rows), 'bytes': len(wire(rows))})
 
 
 class AuditTests(unittest.TestCase):
@@ -2483,10 +6209,16 @@ class AuditTests(unittest.TestCase):
     def test_hidhide_raw_bytes_selection_and_hostile_payload_are_bounded(self):
         regular=self.hidhide_failure_row();unknown=self.hidhide_failure_row(stage='exit-query',outputBytes=self.hidhide_byte_sample(observed=False))
         rows=[(n+1,regular) for n in range(50000)];rows[24999]=(25000,unknown)
+        rare = ('post-settlement-deadline', 'post-settlement-request-stale')
+        for ordinal, stage in enumerate(rare, 25001):
+            rows[ordinal-1] = (ordinal, {**regular, 'stage': stage})
         view=hidhide_output_bytes_evidence([('native-lifecycle.log',rows,{})],None)
         ordinals={q['encounterOrdinal'] for q in view['observations']}
         self.assertTrue(set(range(1,9)).issubset(ordinals));self.assertTrue(set(range(49993,50001)).issubset(ordinals));self.assertIn(25000,ordinals)
-        self.assertEqual(view['receiptRowsObserved'],50000);self.assertLessEqual(len(view['observations']),34)
+        self.assertEqual([q['reported']['stage'] for q in view['observations'] if q['encounterOrdinal'] in (25001,25002)], list(rare))
+        self.assertEqual(view['receiptRowsObserved'],50000)
+        self.assertEqual(view['maxListedObservations'],36)
+        self.assertLessEqual(len(view['observations']),view['maxListedObservations'])
         self.assertEqual(view['rowsNotListed'],50000-len(view['observations']))
         huge=self.hidhide_failure_row(outputBytes=self.hidhide_byte_sample(data='x'*1000000),output='x'*1000000,operation='x'*1000000)
         bounded=hidhide_output_bytes_evidence([('native-lifecycle.log',[(1,huge)],{})],None)
@@ -2697,6 +6429,50 @@ class AuditTests(unittest.TestCase):
         collector.observe(filename,list(enumerate(rows,1)),{'archiveEntryOccurrence':occurrence})
         return collector.evidence()
 
+    def test_virtual_step_producer_copies_preserve_recovery_projection(self):
+        from copy import deepcopy
+        from ai_log_reader import VIRTUAL_PRODUCER_COPY_FIELDS, payload_records, virtual_step_producer_copies
+        from log_lane_audit import virtual_journal_first_sample
+        raw = self.recovery_first_row('input-host-runtime-recovery')
+        compact = deepcopy(raw)
+        names = ('requestId', 'reason', 'stage')
+        compact['producerIdentityCopiesV1'] = sum(1 << VIRTUAL_PRODUCER_COPY_FIELDS.index(name) for name in names)
+        expected = {name: compact['firstSample']['producer'].pop(name) for name in names}
+        self.assertEqual(virtual_step_producer_copies(compact), expected)
+        self.assertEqual(virtual_journal_first_sample(compact), raw['firstSample'])
+        self.assertEqual(self.recovery_first_summary([compact]), self.recovery_first_summary([raw]))
+        data = (json.dumps(compact) + '\n').encode('utf-8')
+        row, = payload_records('virtual-adaptation.log', data, 1, 'json-lines')
+        self.assertEqual(row['value'], compact)
+        self.assertEqual(row['virtualStepProducerCopies'], expected)
+        for name in ('nested/virtual-adaptation.log', 'virtual-adaptation-session.jsonl'):
+            row, = payload_records(name, data, 2, 'json-lines')
+            self.assertNotIn('virtualStepProducerCopies', row)
+
+    def test_virtual_step_producer_copies_reject_corruption(self):
+        from copy import deepcopy
+        from ai_log_reader import VIRTUAL_PRODUCER_COPY_FIELDS, virtual_step_producer_copies
+        from log_lane_audit import virtual_journal_first_sample
+        row = self.recovery_first_row()
+        bit = 1 << VIRTUAL_PRODUCER_COPY_FIELDS.index('requestId')
+        del row['firstSample']['producer']['requestId']
+        row['producerIdentityCopiesV1'] = bit
+        invalid = [dict(row, producerIdentityCopiesV1=mask) for mask in (0, True, -1, 1 << 21, float(bit))]
+        invalid += [dict(row, virtualFrameSampleSchema=1), dict(row, event='first-witness'),
+                    dict(row, uniqueKey=dict(row['uniqueKey'], schema=True))]
+        conflict = deepcopy(row)
+        conflict['firstSample']['producer']['requestId'] = 10
+        invalid.append(conflict)
+        for missing in (None, {}, [], 1.5, 1 << 64):
+            case = deepcopy(row)
+            case['uniqueKey']['identity']['requestId'] = missing
+            invalid.append(case)
+        for case in invalid:
+            with self.subTest(case=case):
+                self.assertIsNone(virtual_step_producer_copies(case))
+                self.assertIsNone(virtual_journal_first_sample(case))
+        self.assertIn('unsupported-producer-identity-copies', json.dumps(self.recovery_first_summary([conflict])))
+
     def test_recovery_first_reader_exact_domains_and_reported_success_boundaries(self):
         rows=[self.recovery_first_row(event) for event in ('input-host-runtime-recovery','input-host-recovery-exhausted','input-host-recovery-fallback')]
         result=self.recovery_first_summary(rows);member=result['members'][0]
@@ -2842,6 +6618,1752 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(sum(row['counts']['all'] for row in violations),7)
             self.assertTrue(all(row['kind']=='known-detail-in-native-low' and row['file']=='native-lifecycle.log' for row in violations))
 
+    def test_msi_backkey_neutral_frame_marker_controls_lane(self):
+        base = {'event': 'msi-backkey-frame-link', 'pid': 37,
+                'effectiveBackButtons': 0, 'frameBackButtons': 0}
+        rows = [base, {**base, 'neutralFrameSample': False}, {**base, 'neutralFrameSample': 1},
+                {**base, 'neutralFrameSample': True}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'backkey.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row)+'\n' for row in rows))
+                archive.writestr('native-detail.log', json.dumps(rows[-1])+'\n')
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+            self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                             [('known-detail-in-native-low', 'native-lifecycle.log.1', [4])])
+
+    def test_msi_backkey_resident_frame_in_detail_requires_valid_receipt(self):
+        base = dict(event='msi-backkey-frame-link', pid=37, site='frame-submit-boundary',
+            receiptScope='submit-boundary', source='msi-dinput', verificationScope='ymcc-native-producer',
+            frameSequence=2, epoch=1, sourceGeneration=3, linkPowerGeneration=4,
+            effectiveBackButtons=0, frameBackButtons=0, submitOutcome='rejected',
+            dropReason='host-rejected', linked=False, neutralFrameSample=False)
+        rows = [base, dict(base, linkPowerGeneration=True), dict(base, neutralFrameSample=0),
+                dict(base, linked=True), {k: v for k, v in base.items() if k != 'neutralFrameSample'}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'backkey.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-detail.previous.log', ''.join(json.dumps(row)+'\n' for row in rows))
+                archive.writestr('native-lifecycle.log', json.dumps(base)+'\n')
+                archive.writestr('nested/native-detail.log', json.dumps(base)+'\n')
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+        self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                         [('msi-backkey-resident-frame-in-native-detail', 'native-detail.previous.log', [1])])
+
+    def test_legacy_msi_neutral_submit_burst_stays_separate_from_violations(self):
+        origin = {'event': 'msi-backkey-frame-link', 'pid': 37, 'writerProcessCreation100ns': '123',
+                  'site': 'frame-submit-boundary', 'receiptScope': 'submit-boundary', 'source': 'msi-dinput',
+                  'verificationScope': 'ymcc-native-producer', 'powerLifecycle': 'ready', 'powerGeneration': 1,
+                  'epoch': 2, 'sourceGeneration': 3, 'effectiveBackButtons': 0, 'frameBackButtons': 0,
+                  'encodedBackButtons': 'UNKNOWN', 'wireBackBits': 'UNKNOWN', 'frameSequence': 8,
+                  'submitOutcome': 'accepted', 'dropReason': '', 'linked': True, 'time': '2026-11-12T15:47:19.000'}
+        neutral = {**origin, 'frameSequence': 9, 'submitOutcome': 'not-submitted',
+                   'dropReason': 'semantic-neutral', 'linked': False, 'time': '2026-11-12T15:47:19.100'}
+        cases = [([], neutral, True),
+                 ([{'pid': 38, 'powerGeneration': 9, 'powerLifecycle': 'sleeping'}], neutral, True),
+                 ([{'pid': 37, 'writerProcessCreation100ns': '456'}], neutral, False),
+                 ([{'pid': 37, 'powerGeneration': 2}], neutral, False),
+                 ([{'pid': 37, 'powerLifecycle': 'sleeping'}], neutral, False),
+                 ([None], neutral, False),
+                 ([{**origin, 'site': 'host-report-consumed'}], neutral, False),
+                 ([{**origin, 'frameBackButtons': 2}], neutral, False),
+                 ([{**origin, 'submitOutcome': 'rejected', 'dropReason': 'host-rejected', 'linked': False}], neutral, False),
+                 ([], {**neutral, 'time': '2026-11-12T15:47:19.101'}, False),
+                 ([], {**neutral, 'time': '2026-11-12T15:47:18.999'}, False),
+                 ([], {**neutral, 'frameSequence': 8}, False),
+                 ([], {**neutral, 'sourceGeneration': 4}, False),
+                 ([], {**neutral, 'epoch': 3}, False),
+                 ([], {**neutral, 'effectiveBackButtons': False}, False),
+                 ([], {**neutral, 'neutralFrameSample': False}, False),
+                 ([], {**neutral, 'linkPowerGeneration': 1}, False)]
+        with tempfile.TemporaryDirectory() as directory:
+            for middle, last, expected in cases:
+                with self.subTest(middle=middle, last=last):
+                    path = Path(directory)/'backkey.zip'
+                    lines = [(json.dumps(row)+'\r\n').encode() for row in (origin, *middle, last)]
+                    with zipfile.ZipFile(path, 'w') as archive:
+                        archive.writestr('native-lifecycle.log', b''.join(lines))
+                        archive.writestr('native-detail.log', b''.join(lines))
+                    report = audit_zip(path, {'baseEvents': [origin['event']]})
+                    self.assertFalse(report['violations'])
+                    field = 'legacyMsiNeutralSubmitRepeatEvidence'
+                    files = {f['file']: f for f in report['files']}
+                    self.assertNotIn(field, files['native-detail.log'])
+                    self.assertEqual(field in files['native-lifecycle.log'], expected)
+                    if expected:
+                        evidence = files['native-lifecycle.log'][field]
+                        self.assertEqual(evidence['exampleLines'], [len(lines)])
+                        buckets = evidence['writerFootprint']['buckets']
+                        self.assertEqual(sum(b['bytes'] for b in buckets.values()), len(lines[-1]))
+
+    def test_unattributed_msi_neutral_rows_are_counted_without_inferred_delivery_or_lanes(self):
+        base = {'event': 'msi-backkey-frame-link', 'pid': 37, 'site': 'frame-submit-boundary',
+                'receiptScope': 'submit-boundary', 'source': 'msi-dinput', 'verificationScope': 'ymcc-native-producer',
+                'powerLifecycle': 'ready', 'powerGeneration': 1, 'epoch': 2, 'sourceGeneration': 3, 'frameSequence': 8,
+                'effectiveBackButtons': 0, 'frameBackButtons': 0, 'encodedBackButtons': 'UNKNOWN', 'wireBackBits': 'UNKNOWN',
+                'submitOutcome': 'accepted', 'dropReason': '', 'linked': True}
+        neutral = {**base, 'writerProcessCreation100ns': None, 'submitOutcome': 'not-submitted',
+                   'dropReason': 'semantic-neutral', 'linked': False}
+        others = [{**base, **change} for change in (
+            {'writerProcessCreation100ns': '134402000000000000'}, {'frameBackButtons': 2}, {'frameBackButtons': False},
+            {'site': 'host-report-consumed'}, {'linked': False}, {'neutralFrameSample': False}, {'linkPowerGeneration': 1},
+            {'powerGeneration': 0}, {'submitOutcome': 'rejected', 'dropReason': 'host-rejected'})]
+        def wire(row):
+            return (json.dumps(row) + '\r\n').encode()
+        low, detail = 'native-lifecycle.prev.log', 'native-detail.log.1'
+        field = 'legacyMsiNeutralUnattributedEvidence'
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'backkey.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr(low, wire(base) + b'invalid-json\n' + wire(neutral) + b''.join(map(wire, others)))
+                z.writestr(detail, wire(base) + wire(neutral))
+                z.writestr('nested/' + low, wire(base))
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+        self.assertFalse(report['violations'])
+        result = {entry['file']: entry[field] for entry in report['files'] if field in entry}
+        self.assertEqual(list(result), [low])
+        self.assertEqual(result[low]['writerIdentity'], 'writer-unresolved')
+        self.assertEqual(result[low]['bySubmitOutcome'], {
+            'accepted': {'rows': 1, 'rawRowBytes': len(wire(base)), 'firstLine': 1, 'lastLine': 1, 'exampleLines': [1]},
+            'not-submitted': {'rows': 1, 'rawRowBytes': len(wire(neutral)), 'firstLine': 3, 'lastLine': 3, 'exampleLines': [3]},
+        })
+
+    def test_msi_trigger_lane_checks_both_explicit_selections(self):
+        base = {'event': 'msi-dinput-trigger-evidence', 'pid': 37}
+        sample = {**base, 'legacyRecordSelected': False, 'sustainedWitness': True}
+        resident = {**base, 'legacyRecordSelected': True, 'formatVersion': 2, 'diagnosticOnly': True}
+        rows = [base, {**sample, 'legacyRecordSelected': 0}, {**sample, 'legacyRecordSelected': None},
+                {**sample, 'legacyRecordSelected': 'false'},
+                {**sample, 'legacyRecordSelected': True, 'outcomeEdge': True, 'getStateHresult': -1}, sample]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'msi-trigger.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row)+'\n' for row in rows))
+                archive.writestr('native-detail.log', ''.join(json.dumps(row)+'\n' for row in (
+                    sample, resident, dict(resident, legacyRecordSelected=1), dict(resident, formatVersion=2.0),
+                    dict(resident, diagnosticOnly=False))))
+                archive.writestr('nested/native-detail.log', json.dumps(resident)+'\n')
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+            self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                             [('known-detail-in-native-low', 'native-lifecycle.log.1', [6]),
+                              ('msi-trigger-resident-in-native-detail', 'native-detail.log', [2])])
+
+    def test_input_frame_repeat_marker_controls_lane(self):
+        base = {'event': 'input-host-frame-admission', 'pid': 37, 'phase': 'before-frame-assembly',
+                'reason': 'canonical-read-context-retired', 'sourceNeutralized': True}
+        rows = [base, {**base, 'readRepeatSample': 1}, {**base, 'readRepeatSample': False},
+                {**base, 'readRepeatRecord': 'episode-start'}, {**base, 'readRepeatRecord': 'repeat-summary'},
+                {**base, 'readRepeatSample': True}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row)+'\n' for row in rows))
+                archive.writestr('native-detail.log', json.dumps(rows[-1])+'\n')
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+            self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                             [('known-detail-in-native-low', 'native-lifecycle.log.1', [6])])
+
+    def test_gamepad_fallback_edge_marker_controls_lane(self):
+        base = {'event': 'gamepad-fallback-tick', 'pid': 37, 'connected': True}
+        duplicate = dict(base, duplicateConnectionEdge=True, connectionEdgeSequence=7,
+                         connectionEdgeAgeMs=150, connectionEdgePowerGeneration=1,
+                         connectionEdgePowerLifecycle='ready')
+        rows = [base, {**base, 'duplicateConnectionEdge': 1}, {**base, 'duplicateConnectionEdge': False},
+                {**base, 'connectionObservation': 'edge-write-unconfirmed'},
+                {**base, 'duplicateConnectionEdge': True, 'connectionEdgeSequence': 7},
+                {**duplicate, 'connectionObservation': 'no-matching-edge'}, duplicate]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'fallback.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(row)+'\n' for row in rows))
+                archive.writestr('native-detail.log', json.dumps(rows[-1])+'\n')
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+            self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                             [('known-detail-in-native-low', 'native-lifecycle.log', [7])])
+            member = next(entry for entry in report['files'] if entry['file'] == 'native-lifecycle.log')
+            counts = member['fallbackConnectionLaneEvidence']['countsBySelection']
+            self.assertEqual(counts['invalid-reference']['exampleLines'], [5])
+            self.assertEqual(counts['conflicting-selection']['exampleLines'], [6])
+
+    def test_wake_rescan_marks_only_explicit_wait_dispatch(self):
+        base = {'event': 'input-host-wake-rescan', 'pid': 37, 'action': 'hot-replace-queued'}
+        repeat = dict(base, repeatPhysicalReturnDispatch=True, afterPhysicalReturnWaits=2,
+                      handshake=False, queueOutcome='enqueued')
+        resident = dict(repeat, repeatPhysicalReturnDispatch=False, afterPhysicalReturnWaits=0)
+        rows = [base, {**base, 'repeatPhysicalReturnDispatch': 1},
+                {**base, 'repeatPhysicalReturnDispatch': False}, {**repeat, 'action': 'other'}, repeat,
+                resident, dict(repeat, handshake=True), dict(repeat, afterPhysicalReturnWaits=0)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'wake.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row)+'\n' for row in rows))
+                payload = ''.join(json.dumps(row)+'\n' for row in rows)
+                archive.writestr('native-detail.log.1', payload)
+                archive.writestr('nested/native-detail.log.1', payload)
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+            self.assertCountEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                                  [('known-detail-in-native-low', 'native-lifecycle.log.1', [5]),
+                                   ('wake-rescan-resident-in-native-detail', 'native-detail.log.1', [6])])
+            for member in report['files']:
+                states = member['wakeRescanLaneEvidence']['states']
+                self.assertEqual({key: value['rows'] for key, value in states.items()},
+                                 {'legacy-no-marker': 1, 'unverified': 5, 'detail-repeat': 1, 'resident-receipt': 1})
+
+    def test_hidhide_no_journal_lane_requires_explicit_no_attempt(self):
+        base = {'event': 'hidhide.unplugged-unhide', 'pid': 37, 'state': 'no-journaled-physical', 'unhideOk': False}
+        sample = {**base, 'unhideAttempted': False, 'repeatNoJournalObservation': True}
+        rows = [base, {**sample, 'unhideAttempted': True}, {**sample, 'unhideAttempted': 0},
+                {**sample, 'repeatNoJournalObservation': 1}, {**sample, 'state': 'active-journal-missing-base-identity'}, sample]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'disconnect.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row)+'\n' for row in rows))
+                archive.writestr('native-detail.log', json.dumps(sample)+'\n')
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+            self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                             [('known-detail-in-native-low', 'native-lifecycle.log.1', [6])])
+
+    def test_hidhide_disconnect_resident_receipts_misplaced_in_detail_rotation(self):
+        base = dict(event='hidhide.unplugged-unhide', reason='xinput-disconnect', unhideOk=False)
+        attempted = dict(base, instance='fixture-device', unhideAttempted=True, readback=False)
+        first = dict(base, instance='', unhideAttempted=False, unhideOutcome='not-attempted',
+                     repeatNoJournalObservation=False, journalActive=False, baseIdentityPresent=False,
+                     instanceIdentityPresent=False, state='no-journaled-physical')
+        active = dict(first, journalActive=True, state='active-journal-missing-base-identity')
+        residual = dict(first, instanceIdentityPresent=True, state='inactive-journal-retains-identity')
+        rows = [attempted, first, active, residual, base, dict(first, repeatNoJournalObservation=True),
+                dict(active, baseIdentityPresent=True), dict(attempted, readback=0)]
+        detail = 'native-detail.log.1'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'disconnect.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                payload = ''.join(json.dumps(row)+'\n' for row in rows)
+                archive.writestr(detail, payload)
+                archive.writestr('nested/' + detail, payload)
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(row)+'\n' for row in rows[:4]))
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+        self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                         [('hidhide-disconnect-receipt-in-native-detail', detail, [1, 2, 3, 4])])
+
+    def test_hidhide_restore_snapshot_lane_requires_a_repeat_witness(self):
+        base = {'event': 'hidhide.visibility-snapshot', 'phase': 'restore', 'readback': False,
+                'restoreSnapshotSequence': 15, 'restoreSnapshotTransactionId': 'fixture-txn'}
+        sample = {**base, 'repeatRestoreSnapshot': True}
+        resident = dict(base, repeatRestoreSnapshot=False, restoreSnapshotPowerGeneration=3,
+                        restoreSnapshotTopologyGeneration=4, pnpDeviceStackEvidence=dict(
+                            contextStableAcrossRead=True, powerAfter=3, topologyAfter=4))
+        unmarked = {key: base[key] for key in ('event', 'phase', 'readback')}
+        rows = [unmarked, {**sample, 'repeatRestoreSnapshot': False}, {**sample, 'repeatRestoreSnapshot': 1},
+                {**sample, 'readback': True}, {**sample, 'restoreSnapshotSequence': True}, sample]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'restore.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(row)+'\n' for row in rows))
+                detail_rows = [sample, resident, dict(resident, restoreSnapshotPowerGeneration=4),
+                               dict(resident, restoreSnapshotTopologyGeneration=True)]
+                archive.writestr('native-detail.log', ''.join(json.dumps(row)+'\n' for row in detail_rows))
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+            self.assertCountEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                             [('hidhide-restore-resident-in-native-detail', 'native-detail.log', [2]),
+                              ('known-detail-in-native-low', 'native-lifecycle.log', [6])])
+        views = {f['file']: f['hidHideRestoreLaneEvidence'] for f in report['files']
+                 if 'hidHideRestoreLaneEvidence' in f}
+        self.assertEqual({key: value['exampleLines'] for key, value in
+                          views['native-lifecycle.log']['countsBySelection'].items()}, {
+            'unmarked-restore': [1], 'incomplete-or-invalid-selection': [2, 3, 4, 5], 'marked-repeat': [6]})
+        detail = views['native-detail.log']['countsBySelection']
+        self.assertEqual({key: value['exampleLines'] for key, value in detail.items()}, {
+            'marked-repeat': [1], 'marked-resident': [2], 'incomplete-or-invalid-selection': [3, 4]})
+        self.assertEqual(sum(value['bytes'] for value in detail.values()),
+                         sum(len((json.dumps(row)+'\n').encode()) for row in detail_rows))
+
+    def test_mouse_cached_window_requires_marked_confirmed_cached_result(self):
+        sample = dict(event='mouse-mode-context', cachedWindowSample=True, backendReadbackFresh=False,
+                      ok=True, stateKnown=True, controlAllowed=True, provider='ymcc', on=False,
+                      foregroundImage='game.exe', backendObservedAt=10, observedAt=20,
+                      foregroundPid=4, sequence=2, foregroundCreated='11', foregroundWindow='30')
+        rows = [dict(sample, cachedWindowSample=1), dict(sample, backendReadbackFresh=True),
+                dict(sample, ok=False), dict(sample, foregroundPid=True), dict(sample, foregroundCreated='0'),
+                dict(sample, foregroundWindow='18446744073709551616'), dict(sample, provider='steam'),
+                {k: v for k, v in sample.items() if k != 'cachedWindowSample'}, sample,
+                {**{k: v for k, v in sample.items() if k != 'event'}, 'kind': sample['event']}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'mouse-context.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(row) + '\n' for row in rows))
+                archive.writestr('native-detail.log', json.dumps(sample) + '\n')
+            report = audit_zip(path, {'baseEvents': ['mouse-mode-context']})
+        self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                         [('known-detail-in-native-low', 'native-lifecycle.log', [9])])
+
+    def test_hidhide_quarantine_results_require_explicit_failed_repeat_witness(self):
+        shared = dict(reason='quarantine-endpoint-absent', repeatQuarantineResult=True)
+        sweep = dict(shared, event='hidhide.sweep-all-devices', listAttempted=True, listOk=False)
+        restore = dict(shared, event='hidhide.p-hid-restore', unhideAttempted=True,
+                       status='release-unproven', commandResult='cli-fallback-failed', configReadback='UNKNOWN')
+        rows = [sweep, restore, dict(sweep, listOk=True), dict(sweep, listOk=0),
+                dict(sweep, reason='app-exit'), dict(restore, status='restored'),
+                dict(restore, repeatQuarantineResult=1), dict(restore, configReadback='not-hidden'),
+                dict(restore, commandResult='cli-fallback-accepted'),
+                {key: value for key, value in restore.items() if key != 'repeatQuarantineResult'}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'quarantine-results.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row) + '\n' for row in rows))
+                archive.writestr('native-detail.log', ''.join(json.dumps(row) + '\n' for row in rows[:2]))
+            report = audit_zip(path, {'baseEvents': [sweep['event'], restore['event']]})
+        self.assertEqual(sorted((v['kind'], v['file'], v['exampleLines']) for v in report['violations']),
+                         [('known-detail-in-native-low', 'native-lifecycle.log.1', [1]),
+                          ('known-detail-in-native-low', 'native-lifecycle.log.1', [2])])
+
+    def test_hidhide_slow_read_lane_requires_a_successful_marked_sample(self):
+        base = dict(event='input-host-command-result', command='HIDHIDE_QUERY_STATE',
+                    phase='slow-read-accepted', ok=True)
+        sample = {**base, 'slowReadSample': True}
+        rows = [base, {**base, 'slowReadReason': 'interval', 'slowReadWindow': {'count': 3}},
+                {**sample, 'slowReadSample': 1}, {**sample, 'ok': 1}, {**sample, 'ok': False},
+                {**sample, 'phase': 'transport'}, {**sample, 'command': 'TUPLE_SUBMIT_STATS'}, sample]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'slow-read.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row) + '\n' for row in rows))
+                archive.writestr('native-detail.log', json.dumps(sample) + '\n')
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+        self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                         [('known-detail-in-native-low', 'native-lifecycle.log.1', [8])])
+
+    def test_switch_wait_samples_use_the_explicit_marker_and_exact_beat(self):
+        rows = [{'event': 'input-host-switch-settle', 'switchWaitSample': True}]
+        rows += [{'event': 'input-host-switch-audit', 'beat': beat, 'switchWaitSample': True}
+                 for beat in ('throttled', 'enqueue', 'dequeue')]
+        rows += [{**rows[0], 'switchWaitSample': val} for val in (None, 1, 'true', False)]
+        rows += [{'event': 'input-host-switch-audit', 'beat': 'enqueue'},
+                 {'event': 'input-host-switch-audit', 'beat': 'request', 'switchWaitSample': True},
+                 {'event': 'input-host-switch-audit', 'beat': 'settled', 'switchWaitSample': True}]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'switch.zip'
+            payload = ''.join(json.dumps(row) + '\n' for row in rows)
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('native-lifecycle.1.log', payload)
+                z.writestr('native-detail.log', payload)
+            found = [entry for entry in audit_zip(path, {'baseEvents': []})['violations']
+                     if entry['event'] in ('input-host-switch-settle', 'input-host-switch-audit')]
+        self.assertEqual(sorted((row['file'], row['event'], row['exampleLines']) for row in found), [
+            ('native-lifecycle.1.log', 'input-host-switch-audit', [2, 3, 4]),
+            ('native-lifecycle.1.log', 'input-host-switch-settle', [1])])
+
+    def test_queued_wait_marker_preserves_rejections_and_terminal_receipts(self):
+        player = {'event': 'input-host-player-start-work', 'action': 'consuming'}
+        merge = {'event': 'late-hide-enqueue', 'outcome': 'coalesced', 'coalesced': True}
+        rows = [player, merge]
+        rows += [{**row, 'switchWaitSample': True} for row in (player, merge)]
+        rows += [{**row, 'switchWaitSample': value} for row in (player, merge) for value in (False, 1, 'true', None)]
+        rows += [{**player, 'action': 'rejected', 'switchWaitSample': True}]
+        rows += [{**merge, 'outcome': outcome, 'switchWaitSample': True}
+                 for outcome in ('accepted', 'refused', 'already-completed')]
+        rows += [{**merge, 'coalesced': value, 'switchWaitSample': True} for value in (False, 1, 'true', None)]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'queued-wait.zip'
+            payload = ''.join(json.dumps(row) + '\n' for row in rows)
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('native-lifecycle.1.log', payload)
+                z.writestr('native-detail.log', payload)
+            findings = audit_zip(path, {'baseEvents': [player['event'], merge['event']]})['violations']
+        self.assertEqual([(row['file'], row['event'], row['exampleLines']) for row in findings],
+                         [('native-lifecycle.1.log', player['event'], [3]),
+                          ('native-lifecycle.1.log', merge['event'], [4])])
+
+    def test_haptic_success_repeat_only_flags_marked_success_in_native_low(self):
+        event = 'gamepad-touch-haptics-summary'
+        success = {'event': event, 'sent': 1, 'failed': 0, 'dropped': 0}
+        repeat = {**success, 'touchHapticSuccessRepeat': True}
+        rows = [success, repeat]
+        rows += [{**repeat, 'touchHapticSuccessRepeat': value} for value in (False, 1, 'true', None)]
+        for key, bad in (('sent', (0, True, 2**64, None)), ('failed', (1, False, 0.0, None)),
+                         ('dropped', (1, False, 0.0, None))):
+            rows += [{**repeat, key: value} for value in bad]
+        rows.append({**repeat, 'event': 'gamepad-vibrate'})
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'haptics.zip'
+            payload = ''.join(json.dumps(row) + '\n' for row in rows)
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('native-lifecycle.prev.log', payload)
+                z.writestr('native-detail.log.1', payload)
+                z.writestr('virtual-gamepad.log', payload)
+            found = [entry for entry in audit_zip(path, {'baseEvents': [event]})['violations']
+                     if entry['kind'] == 'known-detail-in-native-low']
+        self.assertEqual([(row['file'], row['event'], row['exampleLines']) for row in found],
+                         [('native-lifecycle.prev.log', event, [2])])
+
+    def test_screen_read_repeat_only_flags_marked_get_in_native_low(self):
+        get = {'event': 'screen-touchpads-state', 'callSite': 'screenTouchpads.get'}
+        rows = [get, {**get, 'screenReadRepeat': True}]
+        rows += [{**get, 'screenReadRepeat': value} for value in (False, 1, 'true', None)]
+        rows += [{**get, 'callSite': site, 'screenReadRepeat': True}
+                 for site in ('screenTouchpads.set', 'screenTouchpads.saveProfiles', 'wake-recovery', None)]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'screen.zip'
+            payload = ''.join(json.dumps(row) + '\n' for row in rows)
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('native-lifecycle.1.log', payload)
+                z.writestr('native-detail.log', payload)
+            found = [entry for entry in audit_zip(path, {'baseEvents': ['screen-touchpads-state']})['violations']
+                     if entry['event'] == 'screen-touchpads-state']
+        self.assertEqual([(row['file'], row['kind'], row['exampleLines']) for row in found],
+                         [('native-lifecycle.1.log', 'known-detail-in-native-low', [2])])
+
+    def test_native_explicit_input_samples_and_actions_use_wire_fields(self):
+        trajectories = ('input-native-signal-window', 'rog-raw-input-window',
+                        'aya-oem-input-edge', 'aokzoe-oem-input-edge', 'gpd-oem-input-edge')
+        rows = [(dict(event=event), True) for event in trajectories]
+        rows.extend((dict(event='input-host-exit-fence', phase=phase, repeatRefusalSample=marker),
+                     phase == 'refused' and marker is True)
+                    for phase in ('refused', 'raised', 'reset-refused') for marker in (True, False, 1, None))
+        rows.append((dict(event='input-host-exit-fence', phase='refused'), False))
+        for event, reason in (('physical-controller-identity', 'repeat'), ('onex-x2-owner', 'periodic')):
+            rows.extend((dict(event=event, snapshotReason=value), value == reason)
+                        for value in (reason, 'state-change', 'initial', 'explicit', None, True))
+        rows.extend((dict(event='msi-dinput-feedback', managed=managed, ok=ok),
+                     type(managed) is bool and type(ok) is bool and (not managed or ok))
+                    for managed in (True, False, 0, None) for ok in (True, False, 1, None))
+        rows.extend((dict(event='gamepad-vibrate-request', schema=schema, requestSource=source, ok=False),
+                     type(schema) is int and schema == 2 and source == 'unclassified')
+                    for schema in (2, 2.0, None) for source in ('manual-test', 'unclassified', 'future', None))
+        backend = dict(event='gamepad-vibrate', requestSource='unclassified', ok=True, touchFeedback=False, rc=0)
+        rows.append((backend, True))
+        rows.extend(({**backend, key: value}, False) for key, value in (
+            ('requestSource', 'manual-test'), ('requestSource', None), ('ok', False), ('ok', 1),
+            ('touchFeedback', True), ('touchFeedback', 0), ('rc', 5), ('rc', 0.0), ('rc', False)))
+        rows.append(({key: value for key, value in backend.items() if key != 'requestSource'}, False))
+        req = dict(event='shortcut-action-request', status='issued', id='test', actionId='open')
+        result = dict(event='shortcut-action-result', state='applied', schemaVersion=1,
+                      origin='controller-shortcut', id='test', actionId='open')
+        rows += [(req, True), (result, True), ({**result, 'state': 'saved'}, True)]
+        rows.extend(({**base, **change}, False) for base in (req, result)
+                    for change in ({'id': ''}, {'actionId': None}, {'id': 1}))
+        rows.extend(({**req, 'status': status}, False) for status in ('pending', 'refused', 'failed'))
+        rows.extend(({**result, **change}, False) for change in (
+            {'state': 'failed'}, {'state': 'pending'}, {'schemaVersion': True},
+            {'schemaVersion': 1.0}, {'origin': 'future'}))
+        payload = ''.join(json.dumps(row) + '\n' for row, _ in rows)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'explicit-lanes.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', payload)
+                archive.writestr('native-detail.log', payload)
+            report = audit_zip(path, {'baseEvents': []})
+        expected = {}
+        for line, (row, detail) in enumerate(rows, 1):
+            if detail:
+                expected.setdefault(row['event'], []).append(line)
+        reverse = [v for v in report['violations'] if v['kind'] == 'msi-managed-feedback-failure-in-native-detail']
+        forward = [v for v in report['violations'] if v['kind'] != 'msi-managed-feedback-failure-in-native-detail']
+        self.assertEqual([(v['file'], v['kind']) for v in forward],
+                         [('native-lifecycle.log.1', 'known-detail-in-native-low')] * len(expected))
+        self.assertEqual({v['event']: v['exampleLines'] for v in forward}, expected)
+        failure_lines = [line for line, (row, _) in enumerate(rows, 1) if row['event'] == 'msi-dinput-feedback'
+                         and row.get('managed') is True and row.get('ok') is False]
+        self.assertEqual([(v['file'], v['event'], v['exampleLines']) for v in reverse],
+                         [('native-detail.log', 'msi-dinput-feedback', failure_lines)])
+
+    def test_manual_vibration_receipt_in_root_detail_rotation(self):
+        event = 'gamepad-vibrate-request'
+        receipt = dict(event=event, schema=2, requestSource='manual-test',
+                       proofScope='request-and-backend-receipt', physicalEffectVerified=False)
+        rows = [receipt, {**receipt, 'proofScope': 'physical-effect'},
+                {**receipt, 'physicalEffectVerified': 0}, {**receipt, 'physicalEffectVerified': True},
+                {**receipt, 'schema': 2.0}, {**receipt, 'requestSource': 'unclassified'}]
+        payload = ''.join(json.dumps(row) + '\n' for row in rows)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'manual-vibration.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', json.dumps(receipt) + '\n')
+                archive.writestr('native-detail.log.1', payload)
+                archive.writestr('steam/logs/native-detail.log.1', payload)
+            report = audit_zip(path, {'baseEvents': [event]})
+        self.assertEqual([(v['kind'], v['file'], v['event'], v['exampleLines']) for v in report['violations']],
+                         [('manual-vibration-receipt-in-native-detail', 'native-detail.log.1', event, [1])])
+
+    def test_rog_tree_noise_lane_preserves_baseline_and_terminal(self):
+        base = {'event': 'rog.controller-remap-noise-ignored', 'pid': 37, 'devGen': 2}
+        sample = {**base, 'signatureObservation': 'cached-signature-unchanged', 'terminal': False, 'repeatDeviceTreeNoise': True}
+        rows = [base, {**sample, 'repeatDeviceTreeNoise': 1}, {**sample, 'terminal': True},
+                {**sample, 'signatureObservation': 'baseline-established'}, sample,
+                {**sample, 'repeatDeviceTreeNoise': False, 'terminal': True},
+                {**sample, 'repeatDeviceTreeNoise': False, 'signatureObservation': 'baseline-established'},
+                {**sample, 'repeatDeviceTreeNoise': False},
+                {**sample, 'repeatDeviceTreeNoise': False, 'residentRetryReoffer': True},
+                {**sample, 'residentRetryReoffer': True},
+                {**sample, 'repeatDeviceTreeNoise': False, 'residentRetryReoffer': 1}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'rog-noise.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(row)+'\n' for row in rows))
+                archive.writestr('native-detail.log', json.dumps(sample)+'\n')
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+            self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                             [('known-detail-in-native-low', 'native-lifecycle.log', [5])])
+            warning, = [w for w in report['coverageWarnings'] if w.get('kind') == 'device-tree-lane-selection-unverified']
+            self.assertEqual(warning['file'], 'native-lifecycle.log')
+            self.assertEqual(warning['counts'], {'no-selection-fields': 1, 'invalid-selection-fields': 5})
+            self.assertEqual(warning['exampleLines'], [1, 2, 3, 4, 10, 11])
+            member = next(f for f in report['files'] if f['file'] == 'native-lifecycle.log')
+            self.assertEqual(member['rogTreeNoiseLaneEvidence']['residentRetryReoffers']['exampleLines'], [9])
+
+    def test_rog_tree_context_change_conflicts_remain_coverage_in_both_lanes(self):
+        event = 'rog.controller-remap-noise-ignored'
+        resident = dict(event=event, signatureObservation='cached-signature-unchanged', terminal=False,
+                        repeatDeviceTreeNoise=False)
+        rows = [resident, dict(resident, residentContextChanges=['power-phase', 'device-generation']),
+                dict(resident, residentContextChanges=['power-phase', 'power-phase']),
+                dict(resident, residentContextChanges=[{}]),
+                dict(resident, terminal=True, residentContextChanges=['power-phase']),
+                dict(resident, repeatDeviceTreeNoise=True, residentContextChanges=['power-phase']),
+                {'event': event, 'residentContextChanges': ['power-phase']},
+                dict(resident, residentRetryReoffer=True, residentContextChanges=['power-phase']),
+                dict(resident, repeatDeviceTreeNoise=True)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'rog-context.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                payload = ''.join(json.dumps(row)+'\n' for row in rows)
+                archive.writestr('native-lifecycle.log', payload)
+                archive.writestr('native-detail.log', payload)
+            report = audit_zip(path, {'baseEvents': [event]})
+        for member in report['files']:
+            view = member['rogTreeNoiseLaneEvidence']
+            context = view['residentContextChanges']
+            self.assertEqual(context['rowsByState'], {'reported': 1, 'invalid-or-conflicting': 6})
+            self.assertEqual(context['rowsByChange'], {'power-phase': 1, 'device-generation': 1})
+            self.assertEqual(view['rowsBySelection'], {'resident': 2, 'detail': 1, 'invalid-selection-fields': 6})
+        warnings = {w['file']: w['exampleLines'] for w in report['coverageWarnings']
+                    if w.get('kind') == 'device-tree-lane-selection-unverified'}
+        self.assertEqual(warnings, {name: list(range(3, 9)) for name in ('native-lifecycle.log', 'native-detail.log')})
+        for warning in report['coverageWarnings']:
+            reasons = warning['invalidSelectionReasons']
+            self.assertEqual(reasons['counts'], {'resident-context-list-invalid': 2,
+                             'resident-context-conflict': 3, 'required-selection-fields-missing': 1})
+            self.assertEqual(sum(reasons['retainedRawLineBytesByState'].values()),
+                             sum(len((json.dumps(row) + '\n').encode()) for row in rows[2:8]))
+        self.assertEqual({(v['file'], v['kind']): v['exampleLines'] for v in report['violations']}, {
+            ('native-lifecycle.log', 'known-detail-in-native-low'): [9],
+            ('native-detail.log', 'rog-tree-noise-resident-in-native-detail'): [1, 2],
+        })
+
+    def test_rog_tree_noise_resident_in_detail_and_unknown_stay_separate(self):
+        event = 'rog.controller-remap-noise-ignored'
+        sample = dict(event=event, signatureObservation='cached-signature-unchanged', terminal=False,
+                      repeatDeviceTreeNoise=True, pid=37, writerProcessCreation100ns='134401866149618551')
+        resident = dict(sample, repeatDeviceTreeNoise=False)
+        baseline = dict(resident, signatureObservation='baseline-established')
+        terminal = dict(resident, terminal=True)
+        rows = [sample, baseline, resident, terminal, dict(sample, terminal=True),
+                dict(resident, repeatDeviceTreeNoise=0), dict(resident, terminal=0), {'event': event},
+                {'kind': event, 'signatureObservation': 'baseline-established', 'terminal': False,
+                 'repeatDeviceTreeNoise': False}]
+        serialized = [(json.dumps(row)+'\n').encode() for row in rows]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'rog-noise.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-detail.prev.log', b''.join(serialized))
+                archive.writestr('steam/logs/native-detail.prev.log', b''.join(serialized))
+                archive.writestr('gyro-motion.log', b''.join(serialized))
+            report = audit_zip(path, {'baseEvents': [event]})
+        finding, = report['violations']
+        self.assertEqual((finding['kind'], finding['file'], finding['exampleLines']),
+                         ('rog-tree-noise-resident-in-native-detail', 'native-detail.prev.log', [2, 3, 4]))
+        buckets = finding['nativeDetailFindingWriterFootprint']['buckets'].values()
+        self.assertEqual(sum(bucket['rows'] for bucket in buckets), 3)
+        self.assertEqual(sum(bucket['bytes'] for bucket in buckets), sum(map(len, serialized[1:4])))
+        warning, = [w for w in report['coverageWarnings'] if w.get('kind') == 'device-tree-lane-selection-unverified']
+        self.assertEqual((warning['file'], warning['counts'], warning['exampleLines']),
+                         ('native-detail.prev.log', {'invalid-selection-fields': 4, 'no-selection-fields': 1},
+                          [5, 6, 7, 8, 9]))
+        self.assertEqual(sum(warning['retainedRawLineBytesByState'].values()), sum(map(len, serialized[4:9])))
+        self.assertEqual(warning['exampleLinesOmitted'], 0)
+        views = [(entry['file'], entry['rogTreeNoiseLaneEvidence']) for entry in report['files']
+                 if 'rogTreeNoiseLaneEvidence' in entry]
+        self.assertEqual([name for name, _ in views], ['native-detail.prev.log'])
+        view = views[0][1]
+        self.assertEqual(view['rowsBySelection'], {'detail': 1, 'resident': 3,
+                                                  'invalid-selection-fields': 3, 'no-selection-fields': 1})
+        self.assertEqual(sum(view['retainedRawLineBytesBySelection'].values()), sum(map(len, serialized[:8])))
+
+    def test_dinput_reprobe_lane_requires_a_marked_known_miss(self):
+        base = {'event': 'msi-dinput-transition', 'pid': 37, 'phase': 'exhausted-reprobe'}
+        valid = {**base, 'result': 'main-interface-not-found', 'repeatReprobeSample': True}
+        rows = [base, {**valid, 'repeatReprobeSample': 1}, {**valid, 'result': 'unresolved'},
+                {**valid, 'phase': 'input-lost'}, valid]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'dinput.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(row)+'\n' for row in rows))
+                archive.writestr('native-detail.log', json.dumps(valid)+'\n')
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+            self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                             [('known-detail-in-native-low', 'native-lifecycle.log', [5])])
+
+    def test_wmi_identical_absent_retry_marker_controls_lane(self):
+        base = {'event': 'msi-wmi-source-capability', 'pid': 37, 'availability': 'absent'}
+        rows = [base, {**base, 'repeatRetrySample': 1}, {**base, 'repeatRetrySample': False},
+                {**base, 'identicalAbsentRetriesSinceResident': 10},
+                {**base, 'repeatRetrySample': True, 'availability': 'unknown'},
+                {**base, 'repeatRetrySample': True}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'wmi.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(row)+'\n' for row in rows))
+                archive.writestr('native-detail.log', json.dumps(rows[-1])+'\n')
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+            self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                             [('known-detail-in-native-low', 'native-lifecycle.log', [6])])
+
+    def test_calibration_sample_requires_explicit_scoped_fusion_wait(self):
+        row = dict(event='gyro-calibration-awaiting-current-recipe', pid=37, deviceId='device',
+                   matrixId='recipe', matrixSourceSha256='digest', sourceQualified=True, loaded=False, weight=0,
+                   confidence=0.0, restoreContext=dict(schema=1, sourceScope='scoped-frame', bindingGeneration='2',
+                      choiceGeneration='1', sessionStartSteadyTicks='42', recheckReason='fusion-session-changed'))
+        marked = dict(row, calibrationSessionWaitSample=True)
+        rows = [row, dict(marked, calibrationSessionWaitSample=1), dict(marked, loaded=True),
+                dict(marked, restoreContext=None), dict(marked, restoreContext=dict(row['restoreContext'], bindingGeneration=None)),
+                dict(marked, restoreContext=dict(row['restoreContext'], recheckReason='first-recipe')), marked]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'calibration.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for member in ('native-lifecycle.1.log', 'native-detail.log', 'nested/native-lifecycle.log'):
+                    archive.writestr(member, ''.join(json.dumps(record) + '\n' for record in rows))
+            result = audit_zip(path, {'baseEvents': [row['event']]})
+        self.assertEqual([(r['kind'], r['file'], r['exampleLines']) for r in result['violations']],
+                         [('known-detail-in-native-low', 'native-lifecycle.1.log', [7])])
+
+    def test_sensor_power_refusal_sample_requires_supported_admission_shape(self):
+        event = 'gyro-power-command-rejected'
+        base = dict(event=event, pid=37, request='suspend', phase='admission',
+                    reason='sta-owner-or-wake-unavailable', submissionAccepted=False, commandCompleted=False)
+        sample = dict(base, sensorPowerRefusalRepeatSample=True)
+        rows = [base, dict(sample, sensorPowerRefusalRepeatSample=1),
+                dict(sample, sensorPowerRefusalRepeatSample=False), dict(sample, request='restart'),
+                dict(sample, phase='execution'), dict(sample, reason=[]), dict(sample, reason='unknown'),
+                dict(sample, submissionAccepted=0), dict(sample, commandCompleted=True),
+                dict(sample, event='gyro-power-command-queued'), sample,
+                dict(sample, request='resume', reason='resume-scope-not-current')]
+        render = lambda records: ''.join(json.dumps(row) + '\n' for row in records)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'refusal.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.1.log', render(rows))
+                archive.writestr('native-lifecycle.log.2', render([sample]))
+                archive.writestr('native-detail.log', render([sample]))
+                archive.writestr('history/native-lifecycle.log', render([sample]))
+            result = audit_zip(path, {'baseEvents': [event, 'gyro-power-command-queued']})
+        self.assertCountEqual([(row['kind'], row['file'], row['exampleLines']) for row in result['violations']],
+                              [('known-detail-in-native-low', 'native-lifecycle.1.log', [11, 12]),
+                               ('known-detail-in-native-low', 'native-lifecycle.log.2', [1])])
+
+    def test_publication_failure_sample_requires_matching_consumer_and_boolean(self):
+        event = 'power-projection-consumer-failed'
+        base = dict(event=event, pid=37, consumer='lifecycle-publication')
+        marked = dict(base, publicationFailureRepeatSample=True)
+        rows = [base, dict(marked, publicationFailureRepeatSample=1),
+                dict(marked, consumer='overlay'), dict(marked, publicationFailureRepeatSample=False), marked]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'publication.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.1.log', ''.join(json.dumps(row) + '\n' for row in rows))
+                archive.writestr('native-detail.log', json.dumps(marked) + '\n')
+            result = audit_zip(path, {'baseEvents': [event]})
+        self.assertEqual([(row['kind'], row['file'], row['exampleLines']) for row in result['violations']],
+                         [('known-detail-in-native-low', 'native-lifecycle.1.log', [5])])
+
+    def test_late_hide_off_sample_requires_explicit_matching_state_in_low(self):
+        sample = dict(event='input-host-late-hide-decision', pid=37, lateHideOffRepeatSample=True,
+                      outcome='skipped', gate='virtual-target-not-enabled', reason='xinput-connect',
+                      bypass='none', bypassSource='msi-xinput-connect-confirmed', runIdEmpty=True,
+                      virtualTargetEnabled=False, journalActive=False, wakeHold=False, deferredStartHide=False,
+                      msiSourceActive=False, msiGenerationValid=False, powerGen=1, sourceGen=2, hostGen=0,
+                      msiMainSourceGeneration=0, msiReconfirmGeneration=0)
+        legacy = {key: value for key, value in sample.items() if key != 'lateHideOffRepeatSample'}
+        rows = [legacy, dict(sample, lateHideOffRepeatSample=1), dict(sample, journalActive=True),
+                dict(sample, virtualSessionEnabledAtGate=False), dict(sample, hostGen=False),
+                dict(sample, powerGen=-1), dict(sample, gate='already-queued-this-tuple'), sample]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'late-hide.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row) + '\n' for row in rows))
+                archive.writestr('native-detail.log', json.dumps(sample) + '\n')
+                archive.writestr('nested/native-lifecycle.log', json.dumps(sample) + '\n')
+            report = audit_zip(path, {'baseEvents': [sample['event']]})
+        self.assertEqual([(row['kind'], row['file'], row['exampleLines']) for row in report['violations']],
+                         [('known-detail-in-native-low', 'native-lifecycle.log.1', [8])])
+
+    def test_foreground_wait_requires_explicit_matching_sample_in_low(self):
+        wait = dict(event='native-foreground-isolation', pid=37, phase='restore-wait',
+                    reason='same-cycle-helper-still-live')
+        marked = dict(wait, foregroundWaitRepeat=True)
+        deferred = dict(marked, event='msi-native-foreground-isolation', phase='virtual-work-deferred',
+                        reason='same-native-ownership-still-unresolved')
+        rows = [wait, dict(marked, foregroundWaitRepeat=1), dict(marked, foregroundWaitRepeat=False),
+                dict(marked, reason='port-refresh-pending'), dict(marked, phase='refresh-failed'),
+                dict(marked, event='another-event'), marked, deferred]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'foreground.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(row) + '\n' for row in rows))
+                archive.writestr('native-detail.log', json.dumps(deferred) + '\n')
+            report = audit_zip(path, {'baseEvents': [wait['event'], deferred['event']]})
+        self.assertCountEqual([(row['kind'], row['file'], row['exampleLines']) for row in report['violations']],
+                              [('known-detail-in-native-low', 'native-lifecycle.log', [7]),
+                               ('known-detail-in-native-low', 'native-lifecycle.log', [8])])
+
+    def test_oem_key_usage_both_lanes_and_marker_conflicts(self):
+        event = 'oem-key-usage-query'
+        resident = dict(event=event, schemaVersion=1, oemKeyUsageResidentV1=True)
+        repeat = dict(event=event, schemaVersion=1, inputSnapshotRepeatSample=True)
+        conflict = dict(resident, inputSnapshotRepeatSample=True)
+        alias = dict(kind=event, schemaVersion=1, oemKeyUsageResidentV1=True)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'oem-lanes.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name, rows in [('native-detail.1.log', [resident, repeat, conflict, dict(resident, schemaVersion=True), alias]),
+                                   ('native-lifecycle.log', [resident, repeat, conflict]),
+                                   ('nested/native-detail.log', [resident])]:
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in rows))
+            report = audit_zip(path, {'baseEvents': [event]})
+        self.assertCountEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+            [('oem-key-usage-resident-in-native-detail', 'native-detail.1.log', [1]),
+             ('known-detail-in-native-low', 'native-lifecycle.log', [2])])
+        detail = next(f for f in report['files'] if f['file'] == 'native-detail.1.log')
+        self.assertEqual(detail['oemKeyUsageLaneCoverage']['states']['reported-resident']['rows'], 1)
+
+    def test_mouse_fresh_readback_in_detail_requires_unconflicted_boolean(self):
+        fresh = dict(event='mouse-mode-context', backendReadbackFresh=True)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'mouse.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name, rows in [('native-detail.1.log', [fresh, dict(fresh, backendReadbackFresh=1),
+                                      dict(fresh, cachedWindowSample=True),
+                                      dict(eventName=fresh['event'], backendReadbackFresh=True)]),
+                                   ('native-lifecycle.log', [fresh]), ('nested/native-detail.log', [fresh])]:
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in rows))
+            report = audit_zip(path, {'baseEvents': [fresh['event']]})
+        self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+            [('mouse-fresh-readback-in-native-detail', 'native-detail.1.log', [1])])
+        detail = next(file for file in report['files'] if file['file'] == 'native-detail.1.log')
+        self.assertEqual(detail['mouseModeLaneCoverage']['states']['reported-fresh-readback']['rows'], 1)
+
+    def test_input_host_switch_outcomes_and_waits_have_distinct_lanes(self):
+        event = 'input-host-switch-audit'
+        settled = dict(event=event, beat='settled', outcome='started', builtPersona='a',
+                       livePersona='b', personaDrift=True)
+        rejected = dict(event=event, beat='reject', phase='open', terminal=True, policy='explicit-rearm-required')
+        skipped = dict(event=event, beat='skipped', reason='already-effective', policy='hc-idempotent-short-circuit')
+        wait = dict(event=event, beat='enqueue', switchWaitSample=True)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'switch.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name, rows in [('native-detail.1.log', [settled, rejected, skipped, wait,
+                                      dict(settled, personaDrift=False), dict(rejected, switchWaitSample=True)]),
+                                   ('native-lifecycle.log', [settled, wait]), ('nested/native-detail.log', [skipped])]:
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in rows))
+            report = audit_zip(path, {'baseEvents': [event]})
+        self.assertCountEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+            [('input-host-switch-outcome-in-native-detail', 'native-detail.1.log', [1, 2, 3]),
+             ('known-detail-in-native-low', 'native-lifecycle.log', [2])])
+
+    def test_input_host_switch_stage_receipts_are_resident_only_when_consistent(self):
+        event = 'input-host-switch-audit'
+        stages = [
+            dict(event=event, beat='hide-transaction', phase='open', ms=1, skipped=True, admitted=False, skipReason=''),
+            dict(event=event, beat='device-mounted', phase='open', ms=2, plane='hidmaestro-hid', targetLabel='a', vidPid='b'),
+            dict(event=event, beat='virtual-ready', phase='open', policy='single-row-three-condition-assertion',
+                 pad=True, mounted=True, consumerVisible=False, hideSkipped=True, physicalHidden=False,
+                 physicalSourcePending=True, enabled=True),
+            dict(event=event, beat='device-removed', phase='close', ms=4, plane='hidmaestro-hid', quarantined=True,
+                 reason='close', boundPersona='a', disposition='pending'),
+            dict(event=event, beat='toggle-result', phase='close', ms=5, policy='derived-from-live-facts-not-consumer-proof',
+                 ok=False, reason='close', connectedMask=3, sourceMask=1, physicalPresent=True,
+                 hidhideRestored=False, cloakOn=False, physicalVisible=False),
+        ]
+        controls = [dict(stages[0], skipped=1), dict(stages[1], phase='close'), dict(stages[2], physicalHidden=True),
+                    dict(stages[3], ms=-1), dict(stages[4], physicalVisible=True), dict(stages[4], physicalPresent=False),
+                    dict(stages[4], switchWaitSample=True), dict(stages[4], connectedMask=True)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'switch.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in ('native-detail.1.log', 'native-lifecycle.log', 'nested/native-detail.log'):
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in stages + controls))
+            report = audit_zip(path, {'baseEvents': [event]})
+        self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                         [('input-host-switch-stage-in-native-detail', 'native-detail.1.log', [1, 2, 3, 4, 5])])
+        low = next(f for f in report['files'] if f['file'] == 'native-lifecycle.log')
+        self.assertEqual(low['inputHostSwitchLaneCoverage']['events'][event]['reported-resident-stage']['rows'], 5)
+
+    def test_switch_dequeue_comparison_respects_retained_member_boundaries(self):
+        event = 'input-host-switch-audit'
+        row = dict(event=event, beat='dequeue', pid=42, writerProcessCreation100ns='123',
+                   powerGeneration=3, reason='initial', requestedAtDequeue='a', waitedMs=20, deferCount=1)
+        rows = [row, dict(row, waitedMs=30, deferCount=2, switchWaitSample=True),
+                dict(row, requestedAtDequeue='b'), None, row, dict(row, beat='settled'), row,
+                dict(row, writerProcessCreation100ns='124'), dict(row, waitedMs=True), row,
+                dict(row, powerGeneration=4), dict(row, futureField=True)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'switch.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-detail.log', ''.join((json.dumps(r) if r is not None else '{bad') + '\n' for r in rows))
+                archive.writestr('native-detail.log.1', json.dumps(row) + '\n')
+            report = audit_zip(path, {'baseEvents': [event]})
+        files = {item['file']: item for item in report['files']}
+        comparison = files['native-detail.log']['inputHostSwitchLaneCoverage']['dequeueRetainedComparison']
+        self.assertEqual(comparison['sameFieldExamples'], [{'previousLine': 1, 'line': 2}])
+        self.assertEqual(comparison['states'], {'no-prior-in-scope': 6, 'same-retained-fields': 1,
+                                               'different-retained-fields': 2, 'unverified': 1})
+        self.assertEqual(files['native-detail.log.1']['inputHostSwitchLaneCoverage']['dequeueRetainedComparison']['states'],
+                         {'no-prior-in-scope': 1})
+        self.assertEqual(report['violations'], [])
+
+    def test_dequeue_reason_encoding_preserves_comparison_and_lane_marker(self):
+        event = 'input-host-switch-audit'
+        inline = dict(event=event, beat='dequeue', pid=42, writerProcessCreation100ns='123', powerGeneration=3,
+                      reason='initial-target-admission', requestedAtDequeue='a', waitedMs=20, deferCount=1)
+        packed = dict(inline, initialAdmV1=1, switchWaitSample=True, waitedMs=30)
+        del packed['reason']
+        rows = [inline, packed, dict(packed, reason='other'), dict(packed, initialAdmV1=True),
+                dict(packed, switchWaitSample=False)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'switch.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in ('native-detail.log.1', 'native-lifecycle.log', 'nested/native-detail.log'):
+                    archive.writestr(name, ''.join(json.dumps(r) + '\n' for r in rows))
+            report = audit_zip(path, {'baseEvents': [event]})
+            projected = [r for r in iter_ai_records(path) if 'inputHostDequeueReason' in r]
+        self.assertEqual([r['value'] for r in projected], rows[1:] * 2)
+        self.assertEqual([r['inputHostDequeueReason']['state'] for r in projected],
+                         ['restorable', 'conflicting-inline-fields', 'invalid-envelope', 'invalid-envelope'] * 2)
+        detail = next(f for f in report['files'] if f['file'] == 'native-detail.log.1')
+        comparison = detail['inputHostSwitchLaneCoverage']['dequeueRetainedComparison']
+        self.assertEqual(comparison['sameFieldExamples'], [{'previousLine': 1, 'line': 2}])
+        self.assertEqual(comparison['states'], {'no-prior-in-scope': 1, 'same-retained-fields': 1, 'unverified': 3})
+        self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                         [('known-detail-in-native-low', 'native-lifecycle.log', [2, 3, 4])])
+
+    def test_oem_io_grouping_does_not_pair_reused_ticks_or_cross_boundaries(self):
+        begin = dict(event='oem-vendor-stack', state='io-call-begin', pid=42, writerProcessCreation100ns='123',
+                     executionEpoch=2, epochBound=True, powerGeneration=3, callStartedTickMs=100,
+                     phase='journal', call='journal-load', target='return-journal', elapsedMs=0, result=False, win32Error=0)
+        end = dict(begin, state='io-call-return', result=True)
+        rows = [begin, end, begin, end, dict(begin, callStartedTickMs=101),
+                dict(end, callStartedTickMs=101), dict(begin, callStartedTickMs=102), None,
+                dict(end, callStartedTickMs=102), dict(end, callStartedTickMs=103),
+                dict(begin, callStartedTickMs=103), dict(begin, epochBound=False)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'oem.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', ''.join((json.dumps(row) if row else '{bad') + '\n' for row in rows))
+                archive.writestr('native-lifecycle.log.1', json.dumps(end) + '\n')
+                archive.writestr('native-detail.log', json.dumps(begin) + '\n')
+            report = audit_zip(path, {'baseEvents': ['oem-vendor-stack']})
+        files = {f['file']: f for f in report['files']}
+        view = 'oemVendorIoRetainedEvidence'
+        self.assertEqual(files['native-lifecycle.log'][view]['states'], {
+            'ambiguous-key': 1, 'one-ordered-pair': 1, 'no-terminal-retained': 1,
+            'no-begin-retained': 1, 'out-of-order': 1, 'unverified-row': 1})
+        self.assertEqual(files['native-lifecycle.log'][view]['examples'][0], {
+            'state': 'ambiguous-key', 'beginLines': [1, 3], 'terminalLines': [2, 4]})
+        self.assertEqual(files['native-lifecycle.log'][view]['unverifiedRowsByFirstReason'],
+                         {'inconsistent-epoch-binding': 1})
+        self.assertEqual(files['native-lifecycle.log.1'][view]['states'], {'no-begin-retained': 1})
+        self.assertNotIn(view, files['native-detail.log'])
+        self.assertEqual(report['violations'], [])
+
+    def test_oem_io_suffix_does_not_pair_across_bad_line_or_tail(self):
+        from log_lane_audit import _native_low_appended_events
+        begin = dict(event='oem-vendor-stack', state='io-call-begin', pid=42, writerProcessCreation100ns='123',
+                     executionEpoch=2, epochBound=True, powerGeneration=3, callStartedTickMs=100,
+                     phase='journal', call='journal-load', target='return-journal', elapsedMs=0, result=False,
+                     win32Error=0)
+        end = dict(begin, state='io-call-return', result=True)
+        line = lambda row: (json.dumps(row) + '\r\n').encode()
+        raw = line(dict(begin, executionEpoch=0, epochBound=False)) + line(dict(begin, ioCallOrdinal=False)) + (
+            line(begin) + b'bad\n' + line(end) + line(dict(begin, callStartedTickMs=101)) + line(
+            dict(end, callStartedTickMs=101)) + line(dict(begin, callStartedTickMs=102)) + line(
+            dict(end, callStartedTickMs=102))[:-2])
+        view = _native_low_appended_events(raw)['oemVendorIoRetainedEvidence']
+        self.assertEqual(view['coordinateBasis'], 'appended suffix')
+        self.assertEqual(view['states'], {'no-terminal-retained': 2, 'no-begin-retained': 1,
+                                          'one-ordered-pair': 1, 'unverified-row': 2})
+        self.assertEqual(view['unverifiedRowsByFirstReason'], {'legacy-without-bound-epoch': 1, 'invalid-call-ordinal': 1})
+        self.assertEqual(view['unverifiedRowExamples'], [{'line': 1, 'reason': 'legacy-without-bound-epoch'},
+                                                         {'line': 2, 'reason': 'invalid-call-ordinal'}])
+        self.assertIn({'state': 'one-ordered-pair', 'beginLines': [6], 'terminalLines': [7]}, view['examples'])
+
+    def test_oem_io_explicit_ordinals_disambiguate_ticks_without_guessing_conflicts(self):
+        event = 'oem-vendor-stack'
+        begin = dict(event=event, state='io-call-begin', pid=42, writerProcessCreation100ns='123',
+                     executionEpoch=0, epochBound=False, powerGeneration=3, callStartedTickMs=100,
+                     phase='journal', call='journal-load', target='return-journal', elapsedMs=0, result=False, win32Error=0)
+        end = dict(begin, state='io-call-return', result=True)
+        rows = [dict(begin, ioCallOrdinal=1), dict(end, ioCallOrdinal=1), dict(begin, ioCallOrdinal=2),
+                dict(end, ioCallOrdinal=2, powerGeneration=4), dict(begin, ioCallOrdinal=3),
+                dict(end, ioCallOrdinal=3, call='other'), dict(begin, ioCallOrdinal=True)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'oem.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(r) + '\n' for r in rows))
+            report = audit_zip(path, {'baseEvents': [event]})
+        view = next(f['oemVendorIoRetainedEvidence'] for f in report['files'] if 'oemVendorIoRetainedEvidence' in f)
+        self.assertEqual(view['ordinalStates'], {'one-ordered-pair': 2, 'conflicting-call-fields': 1})
+        self.assertEqual(view['states'], {**view['ordinalStates'], 'unverified-row': 1})
+        self.assertEqual(report['violations'], [])
+
+    def test_gyro_power_receipts_in_detail_require_consistent_fields(self):
+        queued = dict(event='gyro-power-command-queued', ticket=1, request=4, completed=False, wakeSignalled=False)
+        done = dict(event='gyro-power-command-completed', ticket=1, request=4, commandSucceeded=False,
+                    subscriptionsStopped=True, powerAllowsSensors=True, suspendRequested=False,
+                    generation=2, physicalSleepVerified=False)
+        rejected = dict(event='gyro-power-command-rejected', request='resume', phase='admission',
+                        reason='mailbox-admission-refused', submissionAccepted=False, commandCompleted=False,
+                        sensorPowerRefusalRepeatSample=True)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'gyro-power.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name, rows in [('native-detail.1.log', [queued, done, dict(done, ticket=True), rejected]),
+                                   ('native-lifecycle.log', [queued, done, rejected]),
+                                   ('nested/native-detail.log', [queued])]:
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in rows))
+            report = audit_zip(path, {'baseEvents': [row['event'] for row in (queued, done, rejected)]})
+        self.assertCountEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+            [('gyro-power-receipt-in-native-detail', 'native-detail.1.log', [1]),
+             ('gyro-power-receipt-in-native-detail', 'native-detail.1.log', [2]),
+             ('known-detail-in-native-low', 'native-lifecycle.log', [3])])
+
+    def test_touch_haptic_failures_and_drops_in_detail_are_reported(self):
+        event = 'gamepad-touch-haptics-summary'
+        success = dict(event=event, sent=1, failed=0, dropped=0, touchHapticSuccessRepeat=True)
+        failed, dropped = dict(success, failed=1), dict(success, dropped=1)
+        resident = dict(event=event, sent=1, failed=0, dropped=0, touchHapticResidentV1=True)
+        conflict = dict(resident, touchHapticSuccessRepeat=True)
+        aliases = [dict(kind=event, sent=1, failed=1, dropped=0),
+                   dict(eventName=event, sent=1, failed=0, dropped=0, touchHapticResidentV1=True),
+                   dict(type=event, sent=1, failed=0, dropped=0, touchHapticSuccessRepeat=True)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'haptic.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name, rows in [('native-detail.1.log', [success, failed, dropped, dict(failed, failed=True),
+                                                             resident, conflict, dict(resident, touchHapticResidentV1=1), *aliases]),
+                                   ('native-lifecycle.log', [success, failed, resident, conflict, *aliases]),
+                                   ('nested/native-detail.log', [failed, resident])]:
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in rows))
+            report = audit_zip(path, {'baseEvents': [event]})
+        self.assertCountEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+            [('touch-haptic-failure-in-native-detail', 'native-detail.1.log', [2, 3]),
+             ('touch-haptic-resident-in-native-detail', 'native-detail.1.log', [5]),
+             ('known-detail-in-native-low', 'native-lifecycle.log', [1])])
+        detail = next(entry for entry in report['files'] if entry['file'] == 'native-detail.1.log')
+        self.assertEqual(detail['touchHapticLaneCoverage']['states']['event-alias-only']['exampleLines'], [8, 9, 10])
+
+    def test_screen_touchpad_settings_receipts_belong_in_low(self):
+        event = 'screen-touchpads-state'
+        setter = dict(event=event, callSite='screenTouchpads.set', state={'ok': False})
+        saver = dict(setter, callSite='screenTouchpads.saveProfiles', state={'ok': True})
+        read = dict(setter, callSite='screenTouchpads.get')
+        repeat = dict(read, screenReadRepeat=True)
+        wake = dict(setter, callSite='wake-recovery')
+        terminal = dict(wake, recovery={'version': 1, 'status': 'failed', 'pending': False, 'timerArmed': False})
+        pending = dict(terminal, recovery={**terminal['recovery'], 'pending': True})
+        alias = {'kind': event, 'callSite': 'screenTouchpads.set'}
+        birth = NativeLowWriterFootprintTests.BIRTH
+        repeat = dict(repeat, pid=37, writerProcessCreation100ns=birth)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'touchpad.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', NativeLowWriterFootprintTests().manifest())
+                for name, rows in (('native-detail.1.log', [setter, saver, read, repeat, wake, dict(saver, screenReadRepeat=True), terminal, pending, alias]),
+                                   ('native-lifecycle.log', [setter, saver, read, repeat, wake, terminal,
+                                       {'kind': event, 'callSite': 'screenTouchpads.get', 'screenReadRepeat': True}]),
+                                   ('nested/native-detail.log', [setter, terminal])):
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in rows))
+            report = audit_zip(path, {'baseEvents': [event]})
+        self.assertCountEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+            [('screen-touchpad-settings-in-native-detail', 'native-detail.1.log', [1, 2]),
+             ('screen-touchpad-wake-recovery-in-native-detail', 'native-detail.1.log', [7]),
+             ('known-detail-in-native-low', 'native-lifecycle.log', [4])])
+        detail = next(f for f in report['files'] if f['file'] == 'native-detail.1.log')
+        self.assertEqual({k: v['rows'] for k, v in detail['screenTouchpadLaneCoverage']['states'].items()},
+            {'settings-receipt': 2, 'unmarked-read': 1, 'reported-repeat-read': 1,
+             'wake-recovery': 3, 'conflicting-repeat-marker': 1, 'event-alias-only': 1})
+        writers = detail['screenTouchpadLaneCoverage']['reportedWriterBucketsByState']
+        self.assertEqual(writers['reported-repeat-read']['export-writer'],
+                         {'rows': 1, 'bytes': len((json.dumps(repeat) + '\n').encode())})
+        self.assertEqual(writers['event-alias-only']['writer-unresolved']['rows'], 1)
+        low = next(f for f in report['files'] if f['file'] == 'native-lifecycle.log')
+        self.assertEqual(low['screenTouchpadLaneCoverage']['states']['event-alias-only']['exampleLines'], [7])
+
+    def test_touchpad_read_lane_markers_distinguish_resident_repeat_and_conflict(self):
+        event = 'screen-touchpads-state'
+        old = dict(event=event, callSite='screenTouchpads.get')
+        resident = dict(old, screenReadResidentV1=True)
+        repeat = dict(old, screenReadRepeat=True)
+        rows = [old, resident, repeat, dict(resident, screenReadRepeat=True),
+                dict(resident, screenReadResidentV1=1), dict(resident, callSite='screenTouchpads.set')]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'touchpad-lanes.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in ('native-lifecycle.log', 'native-detail.log.1', 'nested/native-detail.log.1'):
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in rows))
+            report = audit_zip(path, {'baseEvents': [event]})
+        self.assertCountEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                              [('screen-touchpad-resident-read-in-native-detail', 'native-detail.log.1', [2]),
+                               ('known-detail-in-native-low', 'native-lifecycle.log', [3])])
+        low = next(f for f in report['files'] if f['file'] == 'native-lifecycle.log')
+        self.assertEqual({k: v['rows'] for k, v in low['screenTouchpadLaneCoverage']['states'].items()},
+                         {'unmarked-read': 1, 'reported-resident-read': 1, 'reported-repeat-read': 1,
+                          'conflicting-repeat-marker': 1, 'conflicting-resident-marker': 2})
+
+    def test_native_suffix_retains_wrong_lane_reason_without_counting_first_receipts(self):
+        from log_lane_audit import _native_low_appended_events
+
+        frame = dict(event='input-host-command-result', command='SUBMIT_FRAME', ok=True)
+        ipc = dict(event='ipc-response-delivery-failed', failureLogSelection={'schema': 1, 'reason': 'repeat-type'})
+        wake = dict(event='input-host-wake-rescan', action='hot-replace-queued',
+                    repeatPhysicalReturnDispatch=True, afterPhysicalReturnWaits=2,
+                    handshake=False, queueOutcome='enqueued')
+        rows = [frame, dict(frame, ok=False), ipc, dict(ipc, failureLogSelection={'schema': 1, 'reason': 'first-type'}),
+                wake, dict(wake, repeatPhysicalReturnDispatch=False),
+                dict(kind=frame['event'], command='SUBMIT_FRAME', ok=True)]
+        wire = [(json.dumps(row) + '\n').encode() for row in rows]
+        detail = _native_low_appended_events(b''.join(wire))['explicitDetailInLow']
+        self.assertEqual(detail['byReason'], {
+            'successful-frame-in-native-low': {'rows': 1, 'bytes': len(wire[0])},
+            'ipc-repeated-or-untracked-detail-in-native-low': {'rows': 1, 'bytes': len(wire[2])},
+            'known-detail-in-native-low': {'rows': 1, 'bytes': len(wire[4])}})
+        self.assertEqual([row['line'] for row in detail['rawLineWitnesses']['rows']], [1, 3, 5])
+
+    def test_native_suffix_and_whole_member_agree_on_periodic_and_retry_samples(self):
+        from log_lane_audit import _native_low_appended_events
+
+        focus = dict(event='focus-foreground-changed', why='1hz')
+        steam = dict(event='sleep-steam-inspected', snapshotSchemaVersion=2,
+                     snapshotPurpose='observation', snapshotReason='periodic')
+        retry = dict(event='input-host-recovery-fallback', state='queue-refused', serial=1, requestId=2,
+                     recoveryQueueRefusalRepeatSample=True)
+        slot = dict(event='gamepad-openxinput-slot-guard', inputSnapshotRepeatSample=True)
+        rows = [focus, dict(focus, why='foreground-event'), steam, dict(steam, snapshotReason='state-change'),
+                retry, dict(retry, requestId=True), slot, dict(slot, inputSnapshotRepeatSample=1),
+                dict(kind=focus['event'], why='1hz')]
+        raw = ''.join(json.dumps(row) + '\n' for row in rows).encode()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'native-periodic.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', raw)
+            report = audit_zip(path, {'baseEvents': [row['event'] for row in (focus, steam, retry, slot)]})
+        suffix = _native_low_appended_events(raw)['explicitDetailInLow']
+        expected = [(i + 1, rows[i]['event']) for i in (0, 2, 4, 6)]
+        self.assertEqual([(row['line'], row['event']) for row in suffix['rawLineWitnesses']['rows']], expected)
+        self.assertCountEqual([(line, finding['event']) for finding in report['violations']
+                               if finding['kind'] == 'known-detail-in-native-low'
+                               for line in finding['exampleLines']], expected)
+
+    def test_native_suffix_detects_input_samples_and_back_edges_but_not_gate_changes(self):
+        from log_lane_audit import _native_low_appended_events
+
+        rows = [dict(event='input-capture-bus-rate-sample'),
+                dict(event='gpd-back-chord-state', reason='physical-edge'),
+                dict(event='gpd-back-chord-state', reason='gate-open'),
+                dict(event='gpd-back-chord-match', reason='press'),
+                dict(event='virtual-pad-backbuttons', reason='release'),
+                dict(kind='gpd-back-chord-match', reason='press'),
+                dict(event='desktop-hud-event', hudEvent='desktopHud.painted'),
+                dict(event='desktop-hud-event', hudEvent='desktopHud.closed')]
+        lines = [(json.dumps(row) + '\r\n').encode() for row in rows]
+        raw = b''.join(lines) + lines[1][:-2]
+        detail = _native_low_appended_events(raw)['explicitDetailInLow']
+        matched = (0, 1, 3, 4, 6)
+        self.assertEqual((detail['rows'], detail['bytes']), (len(matched), sum(len(lines[i]) for i in matched)))
+        self.assertEqual(detail['rawLineWitnesses']['rows'], [
+            {'line': i + 1, 'byteOffset': sum(map(len, lines[:i])), 'byteLength': len(lines[i]),
+             'event': rows[i]['event'], 'rawLineSha256': hashlib.sha256(lines[i]).hexdigest()}
+            for i in matched])
+
+    def test_touch_haptic_suffix_locates_repeat_and_conflict(self):
+        from log_lane_audit import _native_low_appended_events
+
+        row = dict(event='gamepad-touch-haptics-summary', sent=1, failed=0, dropped=0)
+        repeat = (json.dumps(dict(row, touchHapticSuccessRepeat=True)) + '\r\n').encode()
+        conflict = (json.dumps(dict(row, touchHapticSuccessRepeat=True, touchHapticResidentV1=True)) + '\n').encode()
+        alias = (json.dumps({'kind': row['event'], 'touchHapticSuccessRepeat': True}) + '\n').encode()
+        failure = (json.dumps(dict(row, failed=1)) + '\n').encode()
+        other = (json.dumps(dict(event='screen-touchpads-state', callSite='screenTouchpads.get',
+                                 screenReadRepeat=True)) + '\n').encode()
+        result = _native_low_appended_events(alias + repeat + conflict + failure + other + repeat[:-2])
+        explicit = result['explicitDetailInLow']
+        self.assertEqual(explicit['coverage'], {
+            'evaluatedRows': 4, 'evaluatedBytes': len(repeat + conflict + failure + other),
+            'unevaluatedCompleteLines': 1, 'unevaluatedCompleteBytes': len(alias),
+            'unterminatedTailBytes': len(repeat) - 2})
+        self.assertEqual((explicit['rows'], explicit['bytes']), (2, len(repeat) + len(other)))
+        self.assertEqual(explicit['byEvent'], {row['event']: {'rows': 1, 'bytes': len(repeat)},
+                          'screen-touchpads-state': {'rows': 1, 'bytes': len(other)}})
+        witnesses = explicit['rawLineWitnesses']
+        self.assertEqual(witnesses['coordinateBasis'], 'appended suffix')
+        self.assertEqual(witnesses['rows'], [
+            {'line': line, 'byteOffset': offset, 'byteLength': len(raw), 'event': event,
+             'rawLineSha256': hashlib.sha256(raw).hexdigest()}
+            for line, offset, raw, event in ((2, len(alias), repeat, row['event']),
+                (5, len(alias + repeat + conflict + failure), other, 'screen-touchpads-state'))])
+        capped = _native_low_appended_events(repeat * 10)['explicitDetailInLow']
+        self.assertEqual((capped['rows'], len(capped['rawLineWitnesses']['rows']),
+                          capped['rawLineWitnesses']['rowsNotListed']), (10, 8, 2))
+        unreadable = _native_low_appended_events(b'\n{broken\n[]\n{}')['explicitDetailInLow']
+        self.assertEqual(unreadable['rows'], 0)
+        self.assertEqual(unreadable['coverage'], {
+            'evaluatedRows': 0, 'evaluatedBytes': 0, 'unevaluatedCompleteLines': 3,
+            'unevaluatedCompleteBytes': len(b'\n{broken\n[]\n'), 'unterminatedTailBytes': 2})
+        self.assertEqual(result['touchHapticRowsByKind'], {
+            'reported-repeat-success': {'rows': 1, 'bytes': len(repeat)},
+            'conflicting-repeat-marker': {'rows': 1, 'bytes': len(conflict)},
+            'reported-failed-or-dropped': {'rows': 1, 'bytes': len(failure)}})
+        view = result['touchHapticSelectionRawLineWitnesses']
+        self.assertEqual(view['coordinateBasis'], 'appended suffix')
+        self.assertEqual(view['rows'], [
+            {'line': line, 'byteOffset': offset, 'byteLength': len(raw),
+             'rawLineSha256': hashlib.sha256(raw).hexdigest(), 'selectionState': state}
+            for line, offset, raw, state in ((2, len(alias), repeat, 'reported-repeat-success'),
+                                            (3, len(alias) + len(repeat), conflict, 'conflicting-repeat-marker'))])
+        self.assertEqual(result['unterminatedTailBytes'], len(repeat) - 2)
+
+    def test_touchpad_suffix_locates_explicit_repeat_and_conflict(self):
+        from log_lane_audit import _native_low_appended_events
+        row = dict(event='screen-touchpads-state', callSite='screenTouchpads.get', screenReadRepeat=True)
+        repeat = (json.dumps(row) + '\r\n').encode()
+        conflict = (json.dumps(dict(row, callSite='screenTouchpads.set')) + '\n').encode()
+        alias = (json.dumps({'kind': row['event'], 'callSite': row['callSite'], 'screenReadRepeat': True}) + '\n').encode()
+        result = _native_low_appended_events(alias + repeat + conflict + repeat[:-2])
+        view = result['screenTouchpadReadMarkerRawLineWitnesses']
+        self.assertEqual(view['coordinateBasis'], 'appended suffix')
+        self.assertEqual(view['rows'], [
+            {'line': 2, 'byteOffset': len(alias), 'byteLength': len(repeat),
+             'rawLineSha256': hashlib.sha256(repeat).hexdigest(), 'markerState': 'reported-repeat-read'},
+            {'line': 3, 'byteOffset': len(alias) + len(repeat), 'byteLength': len(conflict),
+             'rawLineSha256': hashlib.sha256(conflict).hexdigest(), 'markerState': 'conflicting-repeat-marker'},
+        ])
+        self.assertEqual(result['unterminatedTailBytes'], len(repeat) - 2)
+
+    def test_foreground_terminal_in_detail_requires_consistent_same_row_evidence(self):
+        event = 'native-foreground-isolation'
+        good = dict(event=event, pid=37, reason='same-helper-terminal-receipt', phase='refresh-completed',
+                    helperPending=False, helperExitCode=0, helperFailure='')
+        bad = dict(good, phase='refresh-failed', helperExitCode=5, helperFailure='helper-terminal-nonzero-exit')
+        conflict = [dict(good, helperPending=True), dict(good, helperExitCode=False),
+                    dict(good, foregroundWaitRepeat=True), dict(good, helperExitQuery=None)]
+        wait = dict(event=event, phase='restore-wait', reason='same-cycle-helper-still-live', foregroundWaitRepeat=True)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'terminal-lanes.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name, rows in (
+                    ('native-detail.1.log', [good, bad, *conflict, wait]),
+                    ('native-lifecycle.log', [good]),
+                    ('nested/native-detail.log', [good]),
+                ):
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in rows))
+            report = audit_zip(path, {'baseEvents': [event]})
+        self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                         [('foreground-helper-terminal-in-native-detail', 'native-detail.1.log', [1, 2])])
+        f = next(f for f in report['files'] if f['file'] == 'native-detail.1.log')
+        states = f['nativeForegroundHelperLaneCoverage']['events'][event]
+        self.assertEqual({k: v['rows'] for k, v in states.items()}, {'reported-zero-exit': 1,
+                         'reported-nonzero-exit': 1, 'unverified-terminal': 4, 'reported-repeat-wait': 1})
+
+    def test_foreground_launch_failure_in_detail_requires_no_child_and_launch_error(self):
+        event = 'native-foreground-isolation'
+        writer = dict(phase='durably-settled', attemptId='launch-37', jobName='Local\\YMCC.Native.Refresh.launch-37',
+                      parentPid=37, childPid=0, reserved=True, settled=True,
+                      writerFence='inherited-exclusive-owner-file-v1')
+        failure = dict(event=event, pid=37, phase='refresh-failed', reason='same-helper-create-failure-durably-settled',
+                       helperFailure='helper-launch-failed', helperPending=False, cycleAccepted=False,
+                       helperExitCode=1, helperError=5, nativeRefreshWriter=writer,
+                       helperExitQuery=dict(schema=1, api='GetExitCodeProcess', attempted=False,
+                                            succeeded=None, errorDomain=None, error=None))
+        rows = [failure, dict(failure, nativeRefreshWriter=dict(writer, childPid=38)),
+                dict(failure, helperError=True), dict(failure, helperError=0),
+                dict(failure, helperFailure='bounded-cycle-context-ended-before-create'),
+                dict(failure, helperExitQuery=None), dict(failure, foregroundWaitRepeat=True)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'launch-failure.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in ('native-lifecycle.log.1', 'native-detail.log.1'):
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in rows))
+            report = audit_zip(path, {'baseEvents': [event]})
+        self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                         [('foreground-helper-terminal-in-native-detail', 'native-detail.log.1', [1])])
+        for member in report['files']:
+            view = member['nativeForegroundHelperLaneCoverage']
+            self.assertNotIn('refreshTargetProgress', view)
+            self.assertEqual({k: v['rows'] for k, v in view['events'][event].items()},
+                             {'reported-helper-launch-failed': 1, 'unverified-create-failure': 6})
+
+    def test_foreground_refresh_waits_are_separate_from_marked_helper_repeats(self):
+        event = 'native-foreground-isolation'
+        waits = [dict(event=event, phase=phase, reason=reason) for phase, reason in (
+            ('restore-wait', 'port-refresh-pending'), ('hide-wait', 'port-refresh-pending'),
+            ('game-source-refresh-wait', 'current-same-root-game-interface'))]
+        rows = waits + [dict(waits[0], foregroundWaitRepeat=True),
+                        dict(kind=event, phase=waits[0]['phase'], reason=waits[0]['reason']),
+                        dict(waits[2], phase='game-source-refresh-accepted')]
+        birth = NativeLowWriterFootprintTests.BIRTH
+        rows[0].update(pid=37, writerProcessCreation100ns=birth)
+        rows[1].update(pid=37, writerProcessCreation100ns='123')
+        rows[2].update(pid=38, writerProcessCreation100ns=birth)
+        raw = [(json.dumps(row) + ('\r\n' if i == 0 else '\n')).encode() for i, row in enumerate(rows)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'foreground.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', NativeLowWriterFootprintTests().manifest())
+                archive.writestr('native-lifecycle.log.1', b''.join(raw))
+            report = audit_zip(path, {'baseEvents': [event]})
+        self.assertEqual(report['violations'], [])
+        states = report['files'][0]['nativeForegroundHelperLaneCoverage']['events'][event]
+        warnings = report['coverageWarnings']
+        self.assertEqual([(w['kind'], w['exampleLines']) for w in warnings],
+                         [('foreground-wait-repeat-marker-unverified', [4])])
+        self.assertEqual(warnings[0]['reportedWriterFootprint']['buckets']['writer-unresolved'],
+                         dict(rows=1, bytes=len(raw[3])))
+        self.assertEqual({k: v['exampleLines'] for k, v in states.items()}, {
+            'reported-restore-wait-pending-refresh': [1], 'reported-hide-wait-pending-refresh': [2],
+            'reported-game-source-refresh-wait-pending-refresh': [3],
+            'refresh-wait-with-inapplicable-repeat-marker': [4]})
+        volume = report['files'][0]['nativeForegroundHelperLaneCoverage']['writerVolumeByState'][event]
+        expected = [
+            ('reported-restore-wait-pending-refresh', 'export-writer', 0),
+            ('reported-hide-wait-pending-refresh', 'same-pid-other-birth', 1),
+            ('reported-game-source-refresh-wait-pending-refresh', 'other-writer', 2),
+            ('refresh-wait-with-inapplicable-repeat-marker', 'writer-unresolved', 3),
+            ('other-foreground-receipt', 'writer-unresolved', 5)]
+        self.assertEqual(volume, {state: {writer: dict(rows=1, bytes=len(raw[index]))}
+                                  for state, writer, index in expected})
+
+    def test_input_snapshot_repeat_marker_controls_lane(self):
+        oem = dict(event='oem-key-usage-query', pid=37, schemaVersion=1)
+        rog = dict(event='rog.hid-bound', pid=37, matched=False)
+        caps = dict(event='gamepad.feedbackCaps', pid=37, schema=3, ledVerified=False)
+        marked_caps = dict(caps, inputSnapshotRepeatSample=True)
+        marked_oem = dict(oem, inputSnapshotRepeatSample=True)
+        marked_rog = dict(rog, inputSnapshotRepeatSample=True)
+        rows = [oem, rog, dict(oem, inputSnapshotRepeatSample=1),
+                dict(rog, inputSnapshotRepeatSample='true'), dict(rog, inputSnapshotRepeatSample=False),
+                dict(event='rog.hid-bound-other', pid=37, inputSnapshotRepeatSample=True),
+                dict(kind='rog.hid-bound', pid=37, inputSnapshotRepeatSample=True), marked_oem, marked_rog,
+                caps, dict(caps, inputSnapshotRepeatSample=1), dict(caps, inputSnapshotRepeatSample=False),
+                dict(kind=caps['event'], inputSnapshotRepeatSample=True), marked_caps]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'input-snapshots.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row) + '\n' for row in rows))
+                archive.writestr('native-detail.log', ''.join(json.dumps(row) + '\n' for row in (marked_oem, marked_rog, marked_caps)))
+                archive.writestr('nested/native-lifecycle.log', json.dumps(marked_rog) + '\n')
+                archive.writestr('nested/native-lifecycle.log.1', json.dumps(marked_caps) + '\n')
+            report = audit_zip(path, {'baseEvents': [oem['event'], rog['event'], caps['event']]})
+        self.assertCountEqual([(row['kind'], row['file'], row['exampleLines']) for row in report['violations']],
+                              [('known-detail-in-native-low', 'native-lifecycle.log.1', [8]),
+                               ('known-detail-in-native-low', 'native-lifecycle.log.1', [9]),
+                               ('known-detail-in-native-low', 'native-lifecycle.log.1', [14])])
+
+    def test_additional_input_snapshot_markers_are_root_native_low_only(self):
+        events = ('rog.hid-discovery-summary', 'gamepad-openxinput-slot-guard', 'gamepad-openxinput-assign-slot')
+        marked = [dict(event=e, inputSnapshotRepeatSample=True) for e in events]
+        controls = [dict(event=e) for e in events] + [dict(kind=e, inputSnapshotRepeatSample=True) for e in events]
+        controls += [dict(event=e, inputSnapshotRepeatSample=v) for e in events for v in (False, 1, 'true', None)]
+        wire = b'{bad\r\n' + b''.join(json.dumps(row).encode() + b'\r\n' for row in [*marked, *controls])
+        low = 'native-lifecycle.previous.log'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'additional-snapshots.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in (low, 'native-detail.log.1', 'nested/' + low, 'native-lifecycle.log.pending'):
+                    archive.writestr(name, wire)
+            violations = audit_zip(path, {'baseEvents': list(events)})['violations']
+        self.assertCountEqual([(r['file'], r['kind'], r['event'], r['exampleLines']) for r in violations],
+                              [(low, 'known-detail-in-native-low', e, [i]) for i, e in enumerate(events, 2)])
+
+    def test_rog_discovery_scope_projection_preserves_raw_and_requires_known_schema(self):
+        packed = dict(event='rog.hid-discovery-summary', schema=2, rogDiscoveryScopeV1=1,
+                      enumerationComplete=False, enumerationError=5)
+        rows = [packed, dict(packed, rogDiscoveryScopeV1=True), dict(packed, rogDiscoveryScopeV1=2),
+                dict(packed, schema=2.0), dict(packed, physicalAbsenceProven=None),
+                dict(packed, event='rog.hid-bound')]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'discovery.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in ('native-lifecycle.log.1', 'native-detail.previous.log', 'nested/native-detail.log', 'native-detail.log.pending'):
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in rows))
+            seen = [row for row in iter_ai_records(path) if 'rogDiscoveryScope' in row]
+        self.assertEqual([r['value'] for r in seen], rows[:5] * 2)
+        self.assertEqual([r['rogDiscoveryScope']['state'] for r in seen],
+                         ['restorable', *(['invalid-envelope'] * 3), 'conflicting-inline-fields'] * 2)
+        self.assertEqual(seen[0]['rogDiscoveryScope']['restoredFields'],
+                         {'interfaceInspectionCoverage': 'not-measured', 'physicalAbsenceProven': False})
+
+    def test_oem_guard_quiet_marker_controls_lane(self):
+        base = {'event': 'oem-vendor-stack', 'pid': 37, 'state': 'task-absent'}
+        rows = [base, {**base, 'wakeGuardQuietRepeat': 1}, {**base, 'wakeGuardQuietRepeat': False},
+                {**base, 'wakeGuardQuietRepeat': True},
+                {**base, 'state': 'process-stop-observation', 'wakeGuardQuietRepeat': True},
+                {**base, 'state': 'applied', 'wakeGuardQuietRepeat': True},
+                {**base, 'state': 'task-removed', 'wakeGuardQuietRepeat': True}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'guard.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(row)+'\n' for row in rows))
+                archive.writestr('native-detail.log', json.dumps(rows[3])+'\n')
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+            self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                             [('known-detail-in-native-low', 'native-lifecycle.log', [4, 5, 6])])
+
+    def test_frontend_detail_samples_are_checked_in_each_root_lane(self):
+        row = {'event': 'frontend-trace', 'where': 'gamepad-admission', 'lane': 'event',
+               'writerEnvelopeSchema': 1, 'writerPid': 37, 'writerProcessCreation100ns': '123',
+               'pid': 999, 'time': '2026-11-26T17:28:39.000'}
+        link = {'schema': 1, 'sequence': 3, 'session': '37:100'}
+        trace = {'stage': 'entry-pass', 'uiActionLink': link}
+        rows = [
+            {**row, 'lane': 'detail', 'trace': trace},
+            {**row, 'trace': {**trace, 'stage': 'exec-run'}, 'writerProcessCreation100ns': '124'},
+            {**row, 'lane': 'detail', 'writerEnvelopeSchema': True, 'trace': {'stage': 'window'}},
+            {**row, 'trace': {**trace, 'stage': 'nav-done', 'action': 'page-next'}},
+            {**row, 'trace': {**trace, 'stage': 'nav-done', 'action': 'page-next', 'uiActionLink': None}},
+            {**row, 'trace': {'stage': 'entry-pass'}},
+            {**row, 'trace': {**trace, 'uiActionLink': {**link, 'schema': True}}},
+            {**row, 'trace': {**trace, 'uiActionLink': {**link, 'sequence': 1 << 53}}},
+            {**row, 'trace': {**trace, 'uiActionLink': {**link, 'session': '037:100'}}},
+            {**row, 'trace': {**trace, 'uiActionLink': {**link, 'extra': 1}}},
+            {**row, 'event': 'frontend-error', 'lane': 'detail'},
+            {**row, 'lane': None, 'trace': {'stage': 'owner-result'}},
+            {k: v for k, v in row.items() if k != 'lane'},
+        ]
+        lines = [(json.dumps(item)+'\r\n').encode() for item in rows]
+        operation = {'schema': 1, 'id': '37-8-1', 'writerPid': 37, 'writerProcessCreation100ns': '123',
+                     'ordinal': '1', 'startedTickMs': '8', 'scope': 'admitted-ordinary-log-export;diagnostic-correlation-only'}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'frontend.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation='+json.dumps(operation)+'\n')
+                for member in ('frontend-trace.log.1', 'frontend-trace-detail.log', 'nested/frontend-trace.log'):
+                    archive.writestr(member, b''.join(lines))
+            report = audit_zip(path, {'baseEvents': []})
+        field = 'frontendTraceLaneEvidence'
+        files = {member['file']: member for member in report['files']}
+        self.assertNotIn(field, files.get('nested/frontend-trace.log', {}))
+        low = files['frontend-trace.log.1'][field]
+        low_common = dict(low['selectionCoverage'])
+        del low_common['lowRowsWithoutIndependentEvidenceBySourceAndStage']
+        self.assertEqual(files['frontend-trace-detail.log'][field], dict(low, selectionCoverage=low_common))
+        self.assertEqual(low['reportedLaneCounts'], {'detail': 2, 'event': 8, 'missing': 1, 'unrecognized': 1})
+        volume = low['gamepadStageVolume']['stages']
+        self.assertEqual(volume['exec-run']['byReportedWriter'],
+                         {'same-pid-other-birth': {'rows': 1, 'rawRowBytes': len(lines[1])}})
+        self.assertEqual(volume['owner-result']['byReportedWriter'],
+                         {'export-writer': {'rows': 1, 'rawRowBytes': len(lines[11])}})
+        self.assertEqual(volume['other-stage']['byReportedWriter']['writer-unresolved'],
+                         {'rows': 1, 'rawRowBytes': len(lines[2])})
+        self.assertEqual((low['linkedDetailSampleRows'], low['explicitAndLinkedRows']), (2, 1))
+        self.assertEqual(low['detailRowsByBasis'], {
+            'linked-action-sample': dict(rows=2, bytes=len(lines[0]) + len(lines[1]), explicitDetailRows=1, exampleLines=[1, 2]),
+            'explicit-detail-only': dict(rows=1, bytes=len(lines[2]), explicitDetailRows=1, exampleLines=[3]),
+        })
+        self.assertEqual(low['linkedResidentNavigationRows'], 1)
+        coverage = low['selectionCoverage']['states']
+        self.assertEqual(coverage['marker-shape-conflict'],
+                         {'rows': 1, 'bytes': len(lines[1]), 'exampleLines': [2]})
+        self.assertEqual(coverage['unverified'],
+                         {'rows': 2, 'bytes': len(lines[11]) + len(lines[12]), 'exampleLines': [12, 13]})
+        self.assertEqual(sum(item['rows'] for item in coverage.values()), 12)
+        violation, reverse = report['violations']
+        self.assertEqual((reverse['kind'], reverse['file'], reverse['exampleLines']),
+                         ('linked-navigation-in-frontend-detail', 'frontend-trace-detail.log', [4]))
+        self.assertEqual((violation['kind'], violation['file'], violation['exampleLines']),
+                         ('known-detail-in-frontend-low', 'frontend-trace.log.1', [1, 2, 3]))
+        writer = violation['frontendDetailWriterFootprint']
+        self.assertEqual(writer['exportWriterExampleLines'], [1])
+        for i, category in enumerate(('export-writer', 'same-pid-other-birth', 'writer-unresolved')):
+            self.assertEqual(writer['buckets'][category], {'rows': 1, 'bytes': len(lines[i])})
+
+    def test_frontend_fingerprint_receipt_checks_shape_marker_and_carrier(self):
+        row = dict(event='frontend-trace', where='gamepad-admission', lane='event',
+                   trace={'stage': 'owner-start'}, fingerprintLaneV1=1)
+        sample = dict(stage='exec-run', action='page-next', admissionEpoch=1)
+        low = [row, dict(row, fingerprintLaneV1=True), dict(row, fingerprintLaneV1=2),
+               dict(row, trace=sample, traceParseStatus='parsed', messageTruncated=False),
+               {k: v for k, v in row.items() if k != 'fingerprintLaneV1'}]
+        v2 = low[-1]
+        low += [dict(v2, fingerprintLaneV2=code) for code in (1, 2, 3, 4, 5)]
+        low.append(dict(row, fingerprintLaneV2=1))
+        low += [dict(v2, lane='detail', fingerprintLaneV2=4), dict(row, fingerprintLaneV1=2, fingerprintLaneV2=4),
+                dict(v2, where='monitor-hud-startup', fingerprintLaneV2=4)]
+        detail = [dict(row, lane='detail', fingerprintLaneV1=2), row,
+                  dict(v2, lane='detail', fingerprintLaneV2=4),
+                  *(dict(v2, lane='detail', fingerprintLaneV2=code) for code in (1, 2, 3)),
+                  dict(row, fingerprintLaneV2=3), dict(v2, fingerprintLaneV2=5)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'fingerprint.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name, rows in [('frontend-trace.log.1', low), ('frontend-trace-detail.log', detail)]:
+                    archive.writestr(name, ''.join(json.dumps(item) + '\n' for item in rows))
+            report = audit_zip(path, {'baseEvents': []})
+        by_file = {f['file']: f['frontendTraceLaneEvidence']['fingerprintLaneEvidence']['states']
+                   for f in report['files'] if 'frontendTraceLaneEvidence' in f}
+        self.assertEqual({k: v['exampleLines'] for k, v in by_file['frontend-trace.log.1'].items()},
+                         {'changed': [1], 'invalid-receipt': [2, 10, 14], 'lane-mismatch': [3, 9, 12],
+                          'conflicting-trace-shape': [4], 'first-in-slot': [6], 'power-generation-changed': [7],
+                          'signature-changed': [8], 'conflicting-versions': [11, 13]})
+        self.assertEqual({k: v['exampleLines'] for k, v in by_file['frontend-trace-detail.log'].items()},
+                         {'unchanged': [1, 3], 'lane-mismatch': [2, 4, 5, 6],
+                          'conflicting-versions': [7], 'invalid-receipt': [8]})
+        low_warning, detail_warning = [w for w in report['coverageWarnings']
+                                       if w.get('kind') == 'frontend-fingerprint-lane-evidence-conflict']
+        self.assertEqual((low_warning['file'], low_warning['archiveEntryOccurrence']), ('frontend-trace.log.1', 0))
+        self.assertEqual(low_warning['issues']['conflicting-versions']['exampleLines'], [11, 13])
+        self.assertEqual(low_warning['laneMismatchByExpectedLaneAndBasis']['expected-detail:marker-and-carrier']['exampleLines'], [3, 9])
+        self.assertEqual(detail_warning['laneMismatchByExpectedLaneAndBasis']['expected-event:carrier-only']['exampleLines'], [2])
+        self.assertCountEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']], [
+            ('known-detail-in-frontend-low', 'frontend-trace.log.1', [3, 4, 9, 12]),
+            ('frontend-fingerprint-event-in-detail', 'frontend-trace-detail.log', [2, 4, 5, 6]),
+        ])
+        reverse = next(v for v in report['violations'] if v['kind'] == 'frontend-fingerprint-event-in-detail')
+        physical = [(json.dumps(item) + '\n').encode() for item in detail]
+        witness = reverse['rawLineWitnesses']
+        self.assertEqual((witness['coordinateBasis'], witness['rowsNotListed']), ('original member', 0))
+        self.assertEqual(witness['rows'], [
+            dict(line=n, byteOffset=sum(map(len, physical[:n - 1])), byteLength=len(physical[n - 1]),
+                 rawLineSha256=hashlib.sha256(physical[n - 1]).hexdigest()) for n in (2, 4, 5, 6)
+        ])
+        low_view = next(f['frontendTraceLaneEvidence'] for f in report['files'] if f['file'] == 'frontend-trace.log.1')
+        self.assertEqual(low_view['detailRowsByBasis']['unchanged-fingerprint-receipt']['exampleLines'], [3, 9, 12])
+        self.assertEqual(low_view['detailRowsByBasis']['unchanged-fingerprint-receipt']['explicitDetailRows'], 1)
+
+    def test_frontend_unlinked_navigation_only_checks_pass_and_run_samples(self):
+        trace = dict(stage='entry-pass', action='page-prev', admissionEpoch=0)
+        row = dict(event='frontend-trace', where='gamepad-admission', lane='event',
+                   traceParseStatus='parsed', messageTruncated=False, trace=trace)
+        records = [row, dict(row, trace=dict(trace, stage='exec-run', action='page-next', admissionEpoch=(1 << 53) - 1))]
+        records += [dict(row, trace=dict(trace, stage=stage)) for stage in
+                    ('entry-drop', 'exec-drop', 'nav-start', 'nav-done', 'nav-rejected', 'nav-fail')]
+        records += [dict(row, trace=dict(trace, admissionEpoch=value)) for value in (True, -1, 0.0, 1 << 53, None)]
+        records += [dict(row, trace=dict(trace, uiActionLink=None)), dict(row, trace=dict(trace, action='confirm')),
+                    dict(row, messageTruncated=True), dict(row, traceParseStatus='unknown')]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'navigation.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for member in ('frontend-trace.1.log', 'frontend-trace.log.2', 'frontend-trace-detail.log', 'nested/frontend-trace.log'):
+                    archive.writestr(member, ''.join(json.dumps(record) + '\n' for record in records))
+            report = audit_zip(path, {'baseEvents': []})
+        self.assertCountEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                              [('known-detail-in-frontend-low', 'frontend-trace.1.log', [1, 2]),
+                               ('known-detail-in-frontend-low', 'frontend-trace.log.2', [1, 2])])
+        view = next(f['frontendTraceLaneEvidence'] for f in report['files'] if f['file'] == 'frontend-trace-detail.log')
+        self.assertEqual((view['unlinkedNavigationDetailSampleRows'], view['linkedDetailSampleRows']), (2, 0))
+
+    def test_navigation_initial_focus_outcome_does_not_infer_old_missing_value(self):
+        row = dict(event='frontend-trace', where='gamepad-admission', writerEnvelopeSchema=1,
+                   writerPid=37, writerProcessCreation100ns='123')
+        values = [dict(initialFocusApplied=True), dict(initialFocusApplied=False), {}, dict(initialFocusApplied=0)]
+        records = [dict(row, trace=dict(stage='nav-rejected' if i == 1 else 'nav-done', action='page-next',
+                        uiActionLink=dict(schema=1, session='37:123', sequence=i + 1), **value))
+                   for i, value in enumerate(values)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'navigation-focus.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('frontend-trace.log', ''.join(json.dumps(record) + '\n' for record in records))
+                archive.writestr('nested/frontend-trace.log', json.dumps(records[0]) + '\n')
+            result = audit_zip(path, {'baseEvents': []})
+        view = result['commonEvidence']['uiActionLinkEvidence']
+        observed = {key: value for key, value in view['counts'].items() if key.startswith('initialFocus:')}
+        self.assertEqual(observed, {'initialFocus:nav-done:applied': 1, 'initialFocus:nav-rejected:not-applied': 1,
+                                    'initialFocus:nav-done:missing': 1, 'initialFocus:nav-done:invalid': 1})
+        examples = {item['sequence']: item['firstWitnessByStage'] for item in view['examples']}
+        self.assertIs(examples[1]['nav-done']['initialFocusApplied'], True)
+        self.assertIs(examples[2]['nav-rejected']['initialFocusApplied'], False)
+        self.assertNotIn('initialFocusApplied', examples[3]['nav-done'])
+        self.assertNotIn('initialFocusApplied', examples[4]['nav-done'])
+
+    def test_frontend_preview_only_later_healthy_windows_are_detail_samples(self):
+        metric = {'count': 1, 'saturated': False, 'maxMs': 125}
+        trace = dict(schemaVersion=1, stage='window', policy='VC-PREVIEW-TRACE-20261024-R1',
+                     endedBy='window-budget', partial=False, windowSequence=2, finalizationOverrunMs=125.0,
+                     gamepadStateDeliveryCount=1, presentedCount=4, updateCount=2,
+                     patchStartWithoutCompletionAtEnd=False, overwrittenPatchStartCount=0,
+                     updateWithoutPatchStartCount=0, context={'mixed': False, 'changed': 0},
+                     raf=dict(pendingWhenEnding=False, missingCallbackCount=0, outsideWindowCallbackCount=0,
+                              cancelFailedCount=0, unavailableCount=0), timeout={'cancelFailed': False},
+                     latestReceiptAgeAtPatch={**metric, 'maxMs': 250}, patchSpan=metric, patchToRafCallback=metric)
+        row = dict(event='frontend-trace', where='controller-preview', lane='event', trace=trace,
+                   writerEnvelopeSchema=1, writerPid=37, writerProcessCreation100ns='123')
+        negatives = [dict(windowSequence=1), dict(windowSequence=7), dict(windowSequence=2.0), dict(partial=True),
+                     dict(endedBy='visibility-change'), dict(policy='future'), dict(schemaVersion=True),
+                     dict(finalizationOverrunMs=125.01), dict(finalizationOverrunMs=False), dict(presentedCount=0),
+                     dict(context={'mixed': True, 'changed': 0}), dict(raf=dict(trace['raf'], missingCallbackCount=1)),
+                     dict(timeout={'cancelFailed': True}), dict(patchSpan={**metric, 'saturated': True}),
+                     dict(patchToRafCallback={**metric, 'maxMs': 126}), dict(latestReceiptAgeAtPatch=None)]
+        negative_rows = [{**row, 'trace': {**trace, **change}} for change in negatives]
+        low = (b'broken\n' + (json.dumps(row) + '\r\n').encode() +
+               ''.join(json.dumps(value) + '\n' for value in negative_rows + [{**row, 'where': 'gamepad-admission'}]).encode())
+        detail = (json.dumps({**row, 'lane': 'detail'}) + '\n').encode()
+        operation = dict(schema=1, id='37-8-1', writerPid=37, writerProcessCreation100ns='123',
+                         ordinal='1', startedTickMs='8', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'preview.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation))
+                archive.writestr('frontend-trace.log.1', low)
+                archive.writestr('frontend-trace-detail.log', detail)
+                archive.writestr('nested/frontend-trace.log', low)
+            report = audit_zip(path, {'baseEvents': []})
+        hit, = report['violations']
+        self.assertEqual((hit['kind'], hit['file'], hit['exampleLines']),
+                         ('known-detail-in-frontend-low', 'frontend-trace.log.1', [2]))
+        writer = hit['frontendDetailWriterFootprint']
+        self.assertEqual(writer['buckets']['export-writer'], {'rows': 1, 'bytes': len((json.dumps(row) + '\r\n').encode())})
+        views = {entry['file']: entry['frontendTraceLaneEvidence'] for entry in report['files'] if 'frontendTraceLaneEvidence' in entry}
+        self.assertEqual(views['frontend-trace.log.1']['previewDetailSampleRows'], 1)
+        self.assertEqual(views['frontend-trace.log.1']['explicitAndPreviewRows'], 0)
+        self.assertEqual(views['frontend-trace-detail.log']['previewDetailSampleRows'], 1)
+        self.assertEqual(views['frontend-trace-detail.log']['explicitAndPreviewRows'], 1)
+
+    def test_decky_mirror_periodic_samples_in_root_low_members(self):
+        import warnings
+        queued, detail = 'mirror-snapshot-queued', 'decky-mirror-snapshot-detail'
+        change = {'event': queued, 'snapshotReason': 'state-change'}
+        sample = {'event': detail, 'snapshotReason': 'periodic', 'sourceEvent': queued}
+        legacy = {'event': queued}
+        wrong_source = dict(sample, sourceEvent='mirror-snapshot-request')
+        wrong_marker = dict(change, snapshotReason=True)
+        misrouted = dict(change, snapshotReason='periodic')
+        near_match = dict(misrouted, event='mirror-snapshot-request')
+
+        def encode(row):
+            return json.dumps(row).encode('ascii') + b'\r\n'
+
+        with tempfile.TemporaryDirectory() as directory, warnings.catch_warnings():
+            warnings.simplefilter('ignore', UserWarning)
+            path = Path(directory) / 'decky-mirror.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('decky-sidebar.log.1', b'{broken\n' + b''.join(map(encode,
+                    (change, legacy, wrong_source, wrong_marker, near_match, misrouted, sample))))
+                archive.writestr('native-lifecycle.previous.log', encode(sample) * 9)
+                archive.writestr('native-lifecycle.previous.log', encode(sample)[:-2])
+                archive.writestr('native-detail.log.1', encode(sample))
+                archive.writestr('steam/logs/decky-sidebar.log', encode(misrouted))
+            report = audit_zip(path, {'baseEvents': []})
+
+        hits = [(v['file'], v['archiveEntryOccurrence'], v['event'], v['count'], v['rawRowBytes'], v['exampleLines'])
+                for v in report['violations'] if v['kind'] == 'decky-mirror-periodic-in-low']
+        self.assertEqual(hits, [
+            ('decky-sidebar.log.1', 0, queued, 1, len(encode(misrouted)), [7]),
+            ('decky-sidebar.log.1', 0, detail, 1, len(encode(sample)), [8]),
+            ('native-lifecycle.previous.log', 0, detail, 9, 9 * len(encode(sample)), list(range(1, 9))),
+            ('native-lifecycle.previous.log', 1, detail, 1, len(encode(sample)) - 2, [1])])
+        views = {(f['file'], f['archiveEntryOccurrence']): f['deckyMirrorSnapshotLaneEvidence']['counts']
+                 for f in report['files'] if 'deckyMirrorSnapshotLaneEvidence' in f}
+        self.assertEqual(views['decky-sidebar.log.1', 0]['state-change']['exampleLines'], [2])
+        self.assertEqual(views['decky-sidebar.log.1', 0]['unverified']['exampleLines'], [3, 4, 5])
+        self.assertEqual(views['native-detail.log.1', 0]['periodic']['count'], 1)
+        self.assertEqual(len(views), 4)
+        self.assertEqual(len(report['violations']), len(hits))
+
+    def test_decky_admission_runtime_routes_and_member_occurrences(self):
+        import warnings
+        event = 'decky-runtime-admission-detail'
+        base = dict(phase='waiting-manual-steam', reason='steam-ui-state-pending', admissionDetail='shared-mode-pending',
+                    admissionSteamPid=104, admissionSteamBirth='105', admissionPowerGeneration=8)
+        sample = dict(base, event=event, sourceEvent='runtime', runtimeObservation='slow-admission-repeat')
+        checkpoint = dict(base, event='runtime', reason='steam-bigpicture-required', admissionDetail='desktop',
+                          admissionRepeatBatchCount=64)
+        legacy = dict(event='runtime', phase='waiting-manual-steam', reason='steam-ui-state-pending',
+                      admissionDetail='shared-mode-pending', admissionAttempts=2999, admissionRecovery=True)
+        retagged = dict(sample, event='runtime')
+
+        def encode(row):
+            return json.dumps(row).encode('ascii') + b'\r\n'
+
+        with tempfile.TemporaryDirectory() as directory, warnings.catch_warnings():
+            warnings.simplefilter('ignore', UserWarning)
+            path = Path(directory) / 'decky-admission.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('decky-sidebar.log.1', b'{broken\n' + encode(legacy) + encode(checkpoint) + encode(retagged))
+                archive.writestr('native-lifecycle.previous.log', encode(sample) * 9)
+                archive.writestr('native-lifecycle.previous.log', encode(sample)[:-2])
+                archive.writestr('native-detail.log.1', encode(dict(sample, pid=91, powerGeneration=9)) + encode(checkpoint))
+                archive.writestr('nested/decky-sidebar.log', encode(sample))
+                archive.writestr('decky-sidebar.log', encode(legacy) * 4)
+            report = audit_zip(path, {'baseEvents': []})
+        hits = [(v['kind'], v['file'], v['archiveEntryOccurrence'], v['event'], v['count'], v['rawRowBytes'], v['exampleLines'])
+                for v in report['violations'] if v['kind'].startswith('decky-admission-')]
+        self.assertEqual(hits, [
+            ('decky-admission-repeat-in-low', 'decky-sidebar.log.1', 0, 'runtime', 1, len(encode(retagged)), [4]),
+            ('decky-admission-repeat-in-low', 'native-lifecycle.previous.log', 0, event, 9, 9 * len(encode(sample)), list(range(1, 9))),
+            ('decky-admission-repeat-in-low', 'native-lifecycle.previous.log', 1, event, 1, len(encode(sample)) - 2, [1]),
+            ('decky-admission-checkpoint-in-detail', 'native-detail.log.1', 0, 'runtime', 1, len(encode(checkpoint)), [2])])
+        views = {(entry['file'], entry['archiveEntryOccurrence']): entry['deckyAdmissionRuntimeLaneEvidence']['counts']
+                 for entry in report['files'] if 'deckyAdmissionRuntimeLaneEvidence' in entry}
+        self.assertEqual(views['decky-sidebar.log.1', 0]['checkpoint']['exampleLines'], [3])
+        self.assertEqual(views['native-detail.log.1', 0]['slow-repeat']['exampleLines'], [1])
+        self.assertEqual(len(views), 4)
+
+    def test_decky_admission_markers_reject_ambiguous_or_incomplete_records(self):
+        pending = dict(event='decky-runtime-admission-detail', phase='waiting-manual-steam', sourceEvent='runtime',
+                       runtimeObservation='slow-admission-repeat', reason='steam-ui-state-pending',
+                       admissionDetail='shared-mode-pending', admissionSteamPid=104, admissionSteamBirth='105',
+                       admissionPowerGeneration=8)
+        checkpoint = dict(event='runtime', phase='waiting-manual-steam', reason='steam-bigpicture-required',
+                          admissionDetail='desktop', admissionSteamPid=104, admissionSteamBirth='105',
+                          admissionPowerGeneration=8, admissionRepeatBatchCount=64)
+        invalid = [dict(pending, **patch) for patch in (
+            dict(phase='starting'), dict(sourceEvent='steam-mode-read'), dict(runtimeObservation=True),
+            dict(admissionSteamPid=True), dict(admissionSteamPid=1 << 32), dict(admissionSteamBirth=105),
+            dict(admissionSteamBirth='0105'), dict(admissionSteamBirth=str(1 << 64)), dict(admissionPowerGeneration=0),
+            dict(admissionPowerGeneration=8.0), dict(admissionDetail='admission-read-failed'), dict(admissionRepeatBatchCount=64))]
+        invalid += [dict(checkpoint, **patch) for patch in (
+            dict(admissionRepeatBatchCount=64.0), dict(admissionRepeatBatchCount=63), dict(sourceEvent='runtime'),
+            dict(runtimeObservation='future'), dict(admissionSteamBirth=None))]
+        data = ''.join(json.dumps(row) + '\n' for row in invalid).encode('ascii')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'decky-invalid.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', data)
+                archive.writestr('native-detail.log', data)
+            report = audit_zip(path, {'baseEvents': []})
+        self.assertFalse([v for v in report['violations'] if v['kind'].startswith('decky-admission-')])
+        views = [entry['deckyAdmissionRuntimeLaneEvidence']['counts'] for entry in report['files']
+                 if 'deckyAdmissionRuntimeLaneEvidence' in entry]
+        self.assertEqual(views, [{'unverified': {'count': len(invalid), 'rawRowBytes': len(data),
+                                               'exampleLines': list(range(1, 9))}}] * 2)
+
+    def test_fan_resume_lane_uses_explicit_markers_in_both_root_streams(self):
+        event = 'fan-host-resume-observe'
+        edge = {'event': event, 'snapshotReason': 'state-change', 'pid': 37}
+        sample = dict(edge, snapshotReason='periodic')
+        unknown = [{'event': event}, *(dict(edge, snapshotReason=v) for v in (None, True, [], 'future'))]
+        terminal = dict(sample, event='fan-host-resume-result')
+        def payload(rows):
+            return ''.join(json.dumps(row)+'\n' for row in rows).encode('ascii')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'fan-resume.zip'
+            with zipfile.ZipFile(path,'w') as archive:
+                archive.writestr('fan-lifecycle.log.1', b'{broken\n'+payload([edge, sample, *unknown, terminal]))
+                archive.writestr('virtual-gamepad.previous.log', payload([sample, edge]))
+                archive.writestr('steam/logs/fan-lifecycle.log', payload([sample]))
+                archive.writestr('fan-lifecycleXlog', payload([sample]))
+            report = audit_zip(path, {'baseEvents':[]})
+        self.assertEqual([(v['kind'],v['file'],v['exampleLines']) for v in report['violations']], [
+            ('fan-resume-periodic-in-fan-low', 'fan-lifecycle.log.1', [3]),
+            ('fan-resume-state-change-in-gamepad-detail', 'virtual-gamepad.previous.log', [2])])
+        files = {f['file']: f['fanResumeObserveLaneEvidence'] for f in report['files'] if 'fanResumeObserveLaneEvidence' in f}
+        self.assertEqual(set(files), {'fan-lifecycle.log.1', 'virtual-gamepad.previous.log'})
+        evidence = files['fan-lifecycle.log.1']
+        self.assertEqual(evidence['countsByMarker'], {
+            'state-change': {'rows':1, 'bytes':len(payload([edge]))},
+            'periodic': {'rows':1, 'bytes':len(payload([sample]))},
+            'missing': {'rows':1, 'bytes':len(payload(unknown[:1]))},
+            'unrecognized': {'rows':4, 'bytes':len(payload(unknown[1:]))}})
+        warning, = [w for w in report['coverageWarnings'] if w.get('kind')=='fan-resume-observe-lane-unverified']
+        self.assertEqual(warning['exampleLines'], [4,5,6,7,8])
+
+    def test_fan_resume_findings_keep_archive_occurrences_and_example_limits(self):
+        import warnings
+        row = {'event':'fan-host-resume-observe', 'snapshotReason':'periodic', 'pid':37, 'writerPid':99}
+        line = json.dumps(row)+'\n'
+        with tempfile.TemporaryDirectory() as directory, warnings.catch_warnings():
+            warnings.simplefilter('ignore', UserWarning)
+            path = Path(directory)/'duplicate-fan-resume.zip'
+            with zipfile.ZipFile(path,'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=37\n')
+                archive.writestr('fan-lifecycle.log', line*12)
+                archive.writestr('fan-lifecycle.log', line.rstrip('\n'))
+            report = audit_zip(path, {'baseEvents':[]})
+        self.assertEqual([(v['archiveEntryOccurrence'],v['counts']['currentPidMatch'],v['exampleLines'])
+                          for v in report['violations']], [(0,12,list(range(1,9))), (1,1,[1])])
+        self.assertEqual([f['fanResumeObserveLaneEvidence']['countsByMarker']['periodic']['bytes']
+                          for f in report['files'] if 'fanResumeObserveLaneEvidence' in f], [12*len(line),len(line)-1])
+
+    def test_xinput_slot_gate_groups_same_row_mask_changes(self):
+        from log_lane_audit import xinput_slot_gate_evidence
+        base = {'connectedMask':1, 'prevMask':1, 'admittedMask':1, 'prevAdmittedMask':1}
+        observations = [dict(base, prevMask=None), dict(base, prevMask=0, prevAdmittedMask=0),
+                        dict(base, prevMask=0), dict(base, prevMask=0, prevAdmittedMask=-1),
+                        dict(base, prevAdmittedMask=0), dict(base, prevMask=True, prevAdmittedMask=0), base,
+                        dict(base, connectedMask=16), dict(base, prevAdmittedMask=None),
+                        {'connectedMask':1, 'prevMask':1}, {'connectedMask':1}]
+        lines = [(json.dumps(row)+'\n').encode('ascii') for row in observations]
+        groups = xinput_slot_gate_evidence(b''.join(lines), list(enumerate(observations, 1)), None)['groups']
+        self.assertEqual({k:v['exampleLines'] for k,v in groups.items()}, {
+            'raw-baseline':[1], 'both-changed':[2], 'raw-only':[3], 'raw-changed-admission-unresolved':[4],
+            'admission-only':[5], 'admission-changed-raw-unresolved':[6], 'both-reported-unchanged':[7],
+            'insufficient-mask-evidence':[8,9,10,11]})
+        self.assertEqual(sum(v['bytes'] for v in groups.values()), sum(map(len,lines)))
+
+    def test_xinput_slot_delta_requires_same_row_difference(self):
+        from log_lane_audit import xinput_slot_gate_evidence
+        base = dict(connectedMask=5, prevMask=3, addedSlots=[2], removedSlots=[1])
+        rows = [base, dict(base, addedSlots=[1]), dict(base, addedSlots=[True]),
+                dict(base, prevMask=None), dict(base, prevMask=None, addedSlots=[], removedSlots=[]),
+                dict(base, prevMask=True), dict(connectedMask=5, prevMask=3)]
+        raw = [(json.dumps(row) + '\r\n').encode() for row in rows]
+        states = xinput_slot_gate_evidence(b''.join(raw), list(enumerate(rows, 1)), None)['slotDeltaConsistency']
+        self.assertEqual({k: v['exampleLines'] for k,v in states.items()}, {
+            'lists-match-masks': [1], 'lists-disagree-with-masks': [2], 'invalid-lists': [3],
+            'lists-disagree-with-baseline': [4], 'baseline-with-empty-lists': [5],
+            'mask-evidence-unavailable': [6], 'lists-unavailable': [7]})
+        self.assertEqual(sum(v['bytes'] for v in states.values()), sum(map(len, raw)))
+
+    def test_xinput_slot_gate_uses_root_native_lanes_and_exact_reported_writer(self):
+        row = {'event':'xinput-slot-devices', 'connectedMask':1, 'prevMask':1, 'admittedMask':1,
+               'prevAdmittedMask':0, 'pid':37, 'writerProcessCreation100ns':'123'}
+        op = {'schema':1,'id':'37-8-1','writerPid':37,'writerProcessCreation100ns':'123',
+              'ordinal':'1','startedTickMs':'8','scope':'admitted-ordinary-log-export;diagnostic-correlation-only'}
+        rows = [row, dict(row, writerProcessCreation100ns='124'), dict(row, writerProcessCreation100ns=None)]
+        lines = [json.dumps(item).encode('ascii')+b'\r\n' for item in rows]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'slot-gate.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation='+json.dumps(op)+'\n')
+                for name in ('native-lifecycle.1.log', 'native-detail.log', 'nested/native-lifecycle.log'):
+                    archive.writestr(name, b'{bad\n'+b''.join(lines))
+            report = audit_zip(path, {'baseEvents':['xinput-slot-devices']})
+        views = {item['file']:item['xinputSlotGateEvidence'] for item in report['files'] if 'xinputSlotGateEvidence' in item}
+        self.assertEqual(set(views), {'native-lifecycle.1.log', 'native-detail.log'})
+        group = views['native-lifecycle.1.log']['groups']['admission-only']
+        self.assertEqual((group['exampleLines'], group['exportWriterExampleLines']), ([2,3,4], [2]))
+        for i, bucket in enumerate(('export-writer', 'same-pid-other-birth', 'writer-unresolved')):
+            self.assertEqual(group['writerBuckets'][bucket], {'rows':1, 'bytes':len(lines[i])})
+        self.assertEqual(views['native-detail.log']['groups']['admission-only'], group)
+        self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                         [('xinput-slot-gate-receipt-in-native-detail', 'native-detail.log', [2, 3, 4])])
+
+    def test_slot_gate_only_reports_detail_receipts_with_a_reported_baseline_or_edge(self):
+        base = dict(event='xinput-slot-devices', connectedMask=1, prevMask=1, admittedMask=1, prevAdmittedMask=1)
+        rows = [base, dict(base, prevMask=None), dict(base, prevMask=0), dict(base, prevAdmittedMask=0),
+                dict(base, prevMask=True, prevAdmittedMask=None), dict(base, prevMask=0, event=None),
+                dict(base, prevMask=0, prevAdmittedMask=0), dict(base, prevMask=0, prevAdmittedMask='0'),
+                dict(base, prevMask=16, prevAdmittedMask=0),
+                dict(base, prevMask=None, slotGateCauseV1=1),
+                dict(base, prevMask=0, slotGateCauseV1=4),
+                dict(base, prevMask=None, slotGateCauseV1=True),
+                dict(base, prevMask=16, prevAdmittedMask=0, slotGateCauseV1=4),
+                dict(base, prevMask=None, prevAdmittedMask=0, slotGateCauseV1=5),
+                dict(base, prevMask=0, prevAdmittedMask=0, slotGateCauseV1=6)]
+        lines = [json.dumps(row).encode('ascii') + b'\n' for row in rows]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'slot-gate.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for member in ('native-lifecycle.log', 'native-detail.1.log', 'nested/native-detail.1.log'):
+                    archive.writestr(member, b''.join(lines))
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+        self.assertEqual([(v['kind'], v['file'], v['exampleLines']) for v in report['violations']],
+                         [('xinput-slot-gate-receipt-in-native-detail', 'native-detail.1.log', [2, 3, 4, 7, 8, 9, 10, 14])])
+        evidence = next(f for f in report['files'] if f['file'] == 'native-lifecycle.log')['xinputSlotGateEvidence']
+        self.assertEqual({key: value['exampleLines'] for key, value in evidence['reportedGateConsistency'].items()},
+                         {'matches-masks': [10, 14, 15], 'disagrees-with-masks': [11],
+                          'invalid-cause': [12], 'mask-evidence-unavailable': [13]})
+        low = evidence['groups']
+        self.assertEqual(low['both-reported-unchanged']['exampleLines'], [1])
+        self.assertEqual(low['insufficient-mask-evidence']['exampleLines'], [5])
+
     def test_monitor_hud_lanes_distinguish_streaming_paint_from_recovery(self):
         native = [
             {'event':'desktop-hud-event','hudEvent':name,'pid':37}
@@ -2879,6 +8401,20 @@ class AuditTests(unittest.TestCase):
                 archive.writestr('native-lifecycle.log',''.join(json.dumps(row)+'\n' for row in rows))
             report=audit_zip(path,{'baseEvents':['gpd-back-chord-state','gpd-back-chord-match','virtual-pad-backbuttons']})
             self.assertEqual(report['violations'],[])
+
+    def test_gpd_chord_gate_in_root_detail_requires_consistent_gate_fields(self):
+        gate = dict(event='gpd-back-chord-state', reason='gate-iface-lost', gpdBound=False, gpdEnabled=True, pid=37)
+        other = [dict(gate, gpdBound=True), dict(gate, gpdBound=0), dict(gate, reason='gate-edge'),
+                 dict(gate, event='virtual-pad-backbuttons', reason='release')]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'gates.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-detail.previous.log', ''.join(json.dumps(row)+'\n' for row in [gate, *other]))
+                archive.writestr('native-lifecycle.log', json.dumps(gate)+'\n')
+                archive.writestr('nested/native-detail.log', json.dumps(gate)+'\n')
+            report = audit_zip(path, {'baseEvents':['gpd-back-chord-state', 'virtual-pad-backbuttons']})
+        self.assertEqual([(row['kind'], row['file'], row['exampleLines']) for row in report['violations']],
+                         [('gpd-chord-gate-in-native-detail', 'native-detail.previous.log', [1])])
 
     @staticmethod
     def recovery_refusal(**fields):
@@ -2932,13 +8468,38 @@ class AuditTests(unittest.TestCase):
                     archive.writestr('native-lifecycle.log',payload)
                     archive.writestr('native-lifecycle.log.1',json.dumps(base)+'\n')
                     archive.writestr('native-detail.log',payload)
+                    archive.writestr('native-lifecycle.prev.log', payload)
+                    archive.writestr('native-lifecycle.4.log', json.dumps(base)+'\n')
+                    archive.writestr('native-lifecycle.4.log', json.dumps(base)+'\n')
+                    archive.writestr('native-lifecycle.previous.log', json.dumps(base)+'\n{broken}\n'+json.dumps(base)+'\n')
+                    archive.writestr('steam/native-lifecycle.1.log', payload)
+                    archive.writestr('native-lifecycle.log.pending', payload)
             result=audit_zip(path,{'baseEvents':['input-host-recovery-fallback']})
             findings=[row for row in result['violations'] if row['kind']=='unchanged-recovery-queue-refusal-in-native-low']
-            self.assertEqual(len(findings),2)
-            self.assertEqual(len({row['archiveEntryOccurrence'] for row in findings}),2)
+            self.assertEqual(sorted((row['file'], row['archiveEntryOccurrence'], row['exampleLines'])
+                                    for row in findings), [
+                ('native-lifecycle.log', 0, [2]), ('native-lifecycle.log', 1, [2]),
+                ('native-lifecycle.prev.log', 0, [2])])
             for row in findings:
                 self.assertEqual(row['counts']['all'],1)
                 self.assertFalse(row['businessActionDuplicationInferred'] or row['producerEmissionCoverageProven'] or row['processLifetimeProven'])
+
+    def test_marked_recovery_refusal_audits_rotated_root_without_needing_prior_row(self):
+        first = self.recovery_refusal()
+        repeat = dict(first, recoveryQueueRefusalRepeatSample=True)
+        controls = [dict(first, recoveryQueueRefusalRepeatSample=value) for value in (1, 'true', False)]
+        controls += [dict(repeat, state='owned-return-proven'), dict(repeat, serial=True),
+                     dict(repeat, requestId=0), dict(repeat, serial=1 << 64)]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'marked.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                wire = ''.join(json.dumps(row) + '\n' for row in [repeat, repeat, first, *controls])
+                for name in ('native-lifecycle.log.1', 'native-detail.log',
+                             'nested/native-lifecycle.log.1', 'native-lifecycle.log.pending'):
+                    archive.writestr(name, wire)
+            result = audit_zip(path, {'baseEvents': [first['event']]})
+        self.assertEqual([(row['kind'], row['file'], row['exampleLines']) for row in result['violations']],
+                         [('known-detail-in-native-low', 'native-lifecycle.log.1', [1, 2])])
 
     def test_scheduling_delay_known_detail_lane_and_transport_stays_resident(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -4136,6 +9697,62 @@ class AuditTests(unittest.TestCase):
             self.assertFalse(view['frequencyRateComputed'] or view['laneViolationOrFailureInferred'] or view['countsAreUniqueOperations'])
             self.assertEqual(archive.read_bytes(),before)
 
+    def test_resident_byte_volume_finds_sparse_large_rows_and_keeps_caps(self):
+        with tempfile.TemporaryDirectory() as root:
+            archive = Path(root) / 'byte-volume.zip'
+            small = b'{"event":"many"}\n' * 100
+            sparse = json.dumps({'event': 'sparse', 'value': 'x' * 70000}).encode()
+            other = [json.dumps({'event': str(i), 'value': 'x' * 65536}).encode() + b'\r\n' for i in range(9)]
+            with zipfile.ZipFile(archive, 'w') as z:
+                z.writestr('native-lifecycle.log', small + b''.join(other) + sparse)
+                z.writestr('native-detail.log', sparse)
+            report = audit_zip(archive, {'baseEvents': []})
+            self.assertEqual([row['event'] for row in report['residentEventVolumeEvidence']['observations']], ['many'])
+            view = report['residentEventByteVolumeEvidence']
+            self.assertEqual((view['eligibleEventGroupsObserved'], view['perCarrierCapOmissions'], view['globalCapOmissions']), (10, 2, 0))
+            self.assertEqual([row['event'] for row in view['observations']], ['sparse', *map(str, range(7))])
+            self.assertEqual(view['observations'][0]['retainedRowByteEvidence']['physicalLineBytes'], len(sparse))
+            self.assertEqual(view['observations'][1]['retainedRowByteEvidence']['physicalLineBytes'], len(other[0]))
+            self.assertFalse(view['laneViolationOrFailureInferred'])
+            self.assertEqual(report['violations'], [])
+
+    def test_resident_byte_volume_identifies_reported_native_writer_for_sparse_events(self):
+        birth = NativeLowWriterFootprintTests.BIRTH
+        def physical(pid, created, ending):
+            return json.dumps(dict(event='sparse', pid=pid, writerProcessCreation100ns=created,
+                                   detail='x'*18000)).encode() + ending
+        current = b'\xef\xbb\xbf' + physical(37, birth, b'\r\n')
+        recycled = physical(37, '123', b'\n')
+        other = physical(38, birth, b'\n')
+        unresolved = physical(37, None, b'')
+        raw = current + recycled + b'{broken}\n' + other + unresolved
+        with tempfile.TemporaryDirectory() as root:
+            archive = Path(root) / 'resident-writer.zip'
+            AuditTests.receipt_selection_write(archive, [
+                ('YeManCC-export-manifest.txt', NativeLowWriterFootprintTests().manifest()),
+                ('native-lifecycle.log.1', raw), ('frontend-trace.log', raw)])
+            report = audit_zip(archive, {'baseEvents': []})
+            self.assertEqual(report['residentEventVolumeEvidence']['observations'], [])
+            native, frontend = report['residentEventByteVolumeEvidence']['observations']
+            self.assertNotIn('reportedWriterVolume', frontend)
+            volume = native['reportedWriterVolume']
+            self.assertEqual(volume['reportedExportWriter'], {'writerPid': 37, 'writerProcessCreation100ns': birth})
+            self.assertEqual(volume['buckets'], {
+                'export-writer': {'rows': 1, 'bytes': len(current)},
+                'same-pid-other-birth': {'rows': 1, 'bytes': len(recycled)},
+                'other-writer': {'rows': 1, 'bytes': len(other)},
+                'writer-unresolved': {'rows': 1, 'bytes': len(unresolved)},
+                'export-writer-unresolved': {'rows': 0, 'bytes': 0}})
+            self.assertNotIn('_residentNativeWriterVolume', json.dumps(report))
+            self.assertEqual(report['violations'], [])
+            with zipfile.ZipFile(archive, 'w') as z:
+                z.writestr('native-lifecycle.log.1', raw)
+            observation, = audit_zip(archive, {'baseEvents': []})['residentEventByteVolumeEvidence']['observations']
+            volume = observation['reportedWriterVolume']
+            self.assertIsNone(volume['reportedExportWriter'])
+            self.assertEqual(volume['buckets']['export-writer-unresolved'],
+                             {'rows': 3, 'bytes': len(current + recycled + other)})
+
     def test_resident_volume_caps_counts_ties_and_bounded_labels(self):
         from log_lane_audit import resident_event_volume_evidence
         files=[]
@@ -4259,7 +9876,10 @@ class AuditTests(unittest.TestCase):
                     (low_control,snapshot,{**snapshot,'pid':38},snapshot,wrong_name)))
                 z.writestr('native-lifecycle.log.1',json.dumps(snapshot)+'\n')
                 z.writestr('native-detail.log',json.dumps(snapshot)+'\n')
-                z.writestr('monitor-detail.log',json.dumps(snapshot)+'\n')
+                monitor_rows = [(json.dumps(row) + '\r\n').encode() for row in (
+                    dict(snapshot, lane='high-frequency'), dict(snapshot, lane=True),
+                    {'kind': snapshot['event'], 'lane': 'high-frequency'})]
+                z.writestr('monitor-detail.log', b''.join(monitor_rows))
             raw=archive.read_bytes()
             # Advisory base registration never changes an explicit high-frequency event.
             report=audit_zip(archive,{'baseEvents':['monitor-data-snapshot']})
@@ -4271,7 +9891,37 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(issues[0]['counts']['all'],3)
             self.assertEqual(issues[0]['counts']['currentPidMatch'],2)
             self.assertEqual(issues[0]['counts']['otherPid'],1)
+            members = {item['file']: item for item in report['files']}
+            key = 'monitorSnapshotLaneCoverage'
+            self.assertEqual(members['monitor-detail.log'][key]['byReportedMarker'], {
+                'high-frequency': {'rows': 1, 'bytes': len(monitor_rows[0]), 'exampleLines': [1]},
+                'invalid-marker': {'rows': 1, 'bytes': len(monitor_rows[1]), 'exampleLines': [2]},
+            })
+            for name, lane in (('native-lifecycle.log', 'native-low'), ('native-detail.log', 'native-detail')):
+                self.assertEqual(members[name][key]['memberLane'], lane)
+                self.assertEqual(list(members[name][key]['byReportedMarker']), ['not-reported'])
             self.assertEqual(archive.read_bytes(),raw)
+
+    def test_monitor_snapshot_writer_record_in_native_detail_is_distinct_from_low_leak(self):
+        record = dict(event='monitor-data-snapshot', lane='high-frequency', schemaVersion=1,
+                      writerPid=37, observedAtMs=123, snapshot={'seq': 1},
+                      evidenceScope='existing-uniform-cache-not-new-measurements')
+        rows = [record, dict(record, schemaVersion=True), dict(record, writerPid=0),
+                dict(record, observedAtMs=True), dict(record, snapshot=[]), dict(record, evidenceScope=None),
+                dict(record, lane=None), dict(record, kind=record['event'], event=None), dict(record, schemaVersion=2)]
+        lines = [(json.dumps(row) + '\r\n').encode() for row in rows]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'monitor-carrier.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in ('native-detail.log.1', 'nested/native-detail.log.1', 'monitor-detail.log'):
+                    archive.writestr(name, b''.join(lines))
+                archive.writestr('native-lifecycle.log', lines[0])
+            report = audit_zip(path, {'baseEvents': []})
+        self.assertEqual({(v['kind'], v['file']) for v in report['violations']}, {
+            ('monitor-snapshot-in-native-detail', 'native-detail.log.1'),
+            ('known-detail-in-native-low', 'native-lifecycle.log')})
+        finding, = [v for v in report['violations'] if v['kind'] == 'monitor-snapshot-in-native-detail']
+        self.assertEqual((finding['exampleLines'], finding['retainedRawLineBytes']), ([1, 9], len(lines[0]) + len(lines[8])))
 
     @staticmethod
     def buffered_sink_witness(**fields):
@@ -4497,6 +10147,37 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(set(nested), {'state', 'reported', 'fieldIssues', 'fieldsNotProjected'})
         self.assertIsNone(nested['reported']['sourceBytesAtOpen'])
         self.assertEqual(checked['failures'][0]['reported']['win32Error'], 0)
+
+    def test_prior_snapshot_copy_failure_preserves_valid_tdp_digest_status(self):
+        from log_lane_audit import prior_snapshot_copy_failure_record
+
+        limit = 8 * 1024 * 1024
+        cases = [
+            ('tdp-detail.log', 1024, {'state': 'unavailable'}, True),
+            ('tdp-detail.log', limit + 1, {'state': 'size-limit'}, True),
+            ('tdp-detail.log', limit, {'state': 'size-limit'}, False),
+            ('tdp-detail.log', limit + 1, {'state': 'unavailable'}, False),
+            ('tdp-detail.log', 1024, {'state': 'reported', 'sha256': 'a' * 64}, False),
+            ('tdp-detail.log.1', 1024, {'state': 'unavailable'}, False),
+        ]
+        for entry, size, digest, valid in cases:
+            with self.subTest(entry=entry, size=size, digest=digest):
+                observed = self.copy_observation_row(stage='source-read', copyComplete=False,
+                    sourceBytesAtOpen=size, successfulReadBytes=0, successfulWriteBytes=0,
+                    readCalls=1, writeCalls=0)['copyObservation']
+                observed['sourceReadDigest'] = digest
+                if entry == 'tdp-detail.log':
+                    observed['tdpDetailWriterBoundary'] = 'captured-under-writer-lock'
+                detail = self.export_failure_detail(entry=entry, copyObservation=observed)
+                terminal = self.export_failure_terminal(snapshotCopyFailureEvidence=self.export_failure_wrapper(
+                    failureObservations=1, retainedFailures=1, failures=[detail]))
+                view = prior_snapshot_copy_failure_record(terminal)
+                if valid:
+                    self.assertEqual(view['state'], 'reported-complete-observed-failure-coverage')
+                    self.assertEqual(view['value']['failures'][0]['copyObservation']['sourceReadDigest'],
+                        dict(state=digest['state'], sourceBytesAtOpen=size, copyStage='source-read', copyComplete=False))
+                else:
+                    self.assertEqual(view['state'], 'invalid-fields')
 
     def test_export_failure_reader_retry_success_failure_zero_and_build_omission_are_distinct(self):
         two = self.export_failure_wrapper(failureObservations=2, retainedFailures=2,
@@ -4743,7 +10424,7 @@ class AuditTests(unittest.TestCase):
         records = [(1, legacy), (2, known), (3, other), (4, known), (5, known),
                    (6, detail), (7, known), (8, row(inactiveWithoutSource=1)),
                    (9, known), (10, {**detail, 'snapshotReason':'state-change'}), (11, known)]
-        self.assertEqual([line for line,_ in repeated_frame_observations(records, evidence=evidence)], [5, 6])
+        self.assertEqual([line for line,_ in repeated_frame_observations(records, evidence=evidence)], [5])
         self.assertEqual(evidence['reasonCounts'], {'invalid-inactive-source-context':1, 'invalid-inactive-topology-sample':1})
 
     def test_frame_unknown_versions_never_seed_or_bridge_context_history(self):
@@ -4839,11 +10520,11 @@ class AuditTests(unittest.TestCase):
         sampled={**row,'semanticNeutral':True,'observedTick':1000}
         self.assertEqual([line for line,_ in repeated_frame_observations([(1,row),(2,sampled)])],[2])
 
-    def test_frame_periodic_known_version_is_independent_of_missing_source_context(self):
+    def test_frame_periodic_breaks_comparison_even_without_source_context(self):
         row=self.comparable_frame()
         periodic=self.comparable_frame(snapshotReason='periodic',source={})
         evidence={}
-        self.assertEqual([line for line,_ in repeated_frame_observations([(1,row),(2,periodic),(3,row),(4,row)],evidence=evidence)],[2,4])
+        self.assertEqual([line for line,_ in repeated_frame_observations([(1,row),(2,periodic),(3,row),(4,row)],evidence=evidence)],[4])
         self.assertEqual(evidence,{})
         for value in (True,{},[]):
             evidence={}
@@ -4891,7 +10572,7 @@ class AuditTests(unittest.TestCase):
         value={**row,'diagnosticRecoveryReoffer':False}
         self.assertEqual([line for line,_ in repeated_frame_observations([(1,row),(2,value),(3,row)])],[2,3])
         periodic={**value,'snapshotReason':'periodic','source':{}}
-        self.assertEqual([line for line,_ in repeated_frame_observations([(1,row),(2,periodic),(3,row),(4,row)])],[2,4])
+        self.assertEqual([line for line,_ in repeated_frame_observations([(1,row),(2,periodic),(3,row),(4,row)])],[4])
 
     def test_frame_log_recovery_bad_marker_types_reset_comparison(self):
         row=self.comparable_frame()
@@ -4978,6 +10659,28 @@ class AuditTests(unittest.TestCase):
                 both=[(1,row),(2,other),(4,dict(row)),(5,dict(other)),(6,row),(7,other)]
                 self.assertEqual(self.continuity_repeated_lines(detect(both,unknown_lines=[3])),[6,7])
 
+    def test_same_pid_reported_birth_or_generation_boundary_retires_repeat_history(self):
+        from log_lane_audit import repeated_recovery_fallback_observations
+        recovery = ('recovery', repeated_recovery_fallback_observations, self.recovery_refusal(), None)
+        for label, detect, row, _ in (*self.continuity_samples(), recovery):
+            known = {**row, 'writerProcessCreation100ns': '123'}
+            other = {**known, 'pid': 38}
+            unrelated = {'event': 'thread-role', 'pid': known['pid']}
+            for change in ({'writerProcessCreation100ns': '456'}, {'writerProcessCreation100ns': None},
+                           {'writerProcessCreation100ns': '0'}, {'powerGeneration': known['powerGeneration'] + 1},
+                           {'powerGeneration': False}):
+                with self.subTest(classifier=label, change=change):
+                    for boundary in ({**unrelated, **change}, {**known, **change}):
+                        rows = [known, other, boundary, known, other, known]
+                        self.assertEqual(self.continuity_repeated_lines(detect(enumerate(rows, 1))), [5, 6])
+            self.assertEqual(self.continuity_repeated_lines(detect(enumerate([known, unrelated, known], 1))), [3])
+
+    def test_periodic_frame_marker_does_not_bridge_birth_boundary(self):
+        _, detect, row, _ = self.continuity_samples()[-1]
+        known = {**row, 'writerProcessCreation100ns': '123'}
+        marker = {**known, 'writerProcessCreation100ns': '456', 'snapshotReason': 'periodic'}
+        self.assertEqual(self.continuity_repeated_lines(detect(enumerate([known, marker, known, known], 1))), [4])
+
     def test_invalid_rows_and_nonobject_lines_do_not_bridge_zip_repeats(self):
         malformed=(b'{broken}',b'{"event":"boot-single-instance-acquired","event":"x"}',
                    b'{"event":"hidden","v":NaN}',b'{"event":"bad\xff"}',b'null',b'[]',b'false')
@@ -5013,14 +10716,42 @@ class AuditTests(unittest.TestCase):
     def test_unknown_line_does_not_hide_independent_periodic_or_raw_lane_violations(self):
         row=self.continuity_samples()[-1][2]
         periodic={**row,'snapshotReason':'periodic'}
-        self.assertEqual(self.continuity_repeated_lines(repeated_frame_observations([(3,periodic)],unknown_lines=[2])),[3])
+        self.assertEqual(self.continuity_repeated_lines(repeated_frame_observations([(3,periodic)],unknown_lines=[2])),[])
         with tempfile.TemporaryDirectory() as root:
             path=Path(root)/'raw.zip'
             detail={'event':'input-host-command-result','pid':37,'command':'SUBMIT_FRAME','ok':True}
-            self.receipt_selection_write(path,[('native-lifecycle.log',b'{bad}\n'+json.dumps(detail).encode()+b'\n'+json.dumps(periodic).encode()+b'\n')])
+            alias = dict(kind=detail['event'], command='SUBMIT_FRAME', ok=True)
+            poll = dict(alias, command='HIDHIDE_CYCLE_POLL', phase='accepted', cyclePollRepeat=True)
+            self.receipt_selection_write(path,[('native-lifecycle.log', b'{bad}\n' + b''.join(
+                (json.dumps(r) + '\n').encode() for r in (detail, periodic, alias, poll)))])
             report=audit_zip(path,{'baseEvents':[]})
             self.assertEqual({q['kind']:q['exampleLines'] for q in report['violations']},
-                {'successful-frame-in-native-low':[2],'unchanged-frame-observation-in-native-low':[3]})
+                {'successful-frame-in-native-low':[2],'known-detail-in-native-low':[3]})
+
+    def test_frame_periodic_lane_marker_does_not_require_writer_or_comparison_context(self):
+        row={**self.comparable_frame(), 'writerProcessCreation100ns':'123'}
+        periodic={**row, 'snapshotReason':'periodic'}
+        no_identity={'event':row['event'],'snapshotReason':'periodic'}
+        bad_context={**periodic,'formatVersion':999,'writerProcessCreation100ns':'456'}
+        controls=[{**row,'snapshotReason':v} for v in ('Periodic','periodic ',True,None)]
+        rows=[row,periodic,row,row,no_identity,bad_context,*controls]
+        raw=b''.join(json.dumps(r).encode()+b'\n' for r in rows)
+        with tempfile.TemporaryDirectory() as root:
+            path=Path(root)/'frame-lane.zip'
+            self.receipt_selection_write(path,[('native-lifecycle.log.1',raw),
+                ('native-detail.log',b''.join(json.dumps(r).encode()+b'\n' for r in (no_identity,bad_context,periodic)))])
+            report=audit_zip(path,{'baseEvents':[]})
+        findings={v['kind']:v for v in report['violations']}
+        self.assertEqual({kind:v['exampleLines'] for kind,v in findings.items()},
+            {'known-detail-in-native-low':[2,5,6], 'unchanged-frame-observation-in-native-low':[4]})
+        self.assertTrue(all(v['file']=='native-lifecycle.log.1' for v in findings.values()))
+        buckets=findings['known-detail-in-native-low']['nativeLowFindingWriterFootprint']['buckets']
+        self.assertEqual(sum(bucket['rows'] for bucket in buckets.values()),3)
+        self.assertEqual(sum(bucket['bytes'] for bucket in buckets.values()),
+            sum(len(raw.splitlines(keepends=True)[i-1]) for i in (2,5,6)))
+        comparison=next(f['frameComparisonEvidence'] for f in report['files'] if 'frameComparisonEvidence' in f)
+        self.assertEqual(comparison['reasonCounts'],
+            {'writer-unattributed':1,'unsupported-format-version':1,'unsupported-snapshot-reason':4})
 
     def test_continuity_unknowns_are_scoped_to_member_occurrence_and_rotation(self):
         row=self.continuity_samples()[0][2];encoded=json.dumps(row).encode()
@@ -6110,6 +11841,47 @@ class AuditTests(unittest.TestCase):
         return {'schema':1,'api':'GetExitCodeProcess','attempted':True,'succeeded':False,
                 'errorDomain':'win32-last-error','error':5,**updates}
 
+    def test_foreground_idle_exit_query_compaction_preserves_authority(self):
+        from log_lane_audit import native_foreground_helper_record, restore_foreground_idle_exit_query
+        for event in ('native-foreground-isolation', 'msi-native-foreground-isolation'):
+            row = self.foreground_helper_row(event=event, phase='refresh-completed', helperExitCode=0, helperFailure='')
+            packed = dict(row, helperExitQueryIdleV1=1)
+            idle = self.foreground_exit_query(attempted=False, succeeded=None, errorDomain=None, error=None)
+            original = dict(row, helperExitQuery=idle)
+            self.assertEqual(restore_foreground_idle_exit_query(packed), (original, 'restored'))
+            view = native_foreground_helper_record(packed)
+            self.assertEqual(view, native_foreground_helper_record(original))
+            self.assertEqual(view['helperOutcome'], 'unproven-exit-query')
+            self.assertFalse(view['exitQuery']['exitValueValidatedByReportedQuery'])
+            self.assertNotIn('helperExitQuery', packed)
+            for bad in (True, 1.0, '1', 2, None):
+                view = native_foreground_helper_record(dict(packed, helperExitQueryIdleV1=bad))
+                self.assertEqual(view['exitQuery']['state'], 'invalid-idle-query-marker')
+                self.assertEqual(view['helperOutcome'], 'invalid-exit-query-evidence')
+            explicit_success = self.foreground_exit_query(succeeded=True, errorDomain=None, error=None)
+            conflict = native_foreground_helper_record(dict(packed, helperExitQuery=explicit_success))
+            self.assertEqual(conflict['exitQuery']['state'], 'conflicting-idle-query-marker')
+            self.assertFalse(conflict['exitQuery']['exitValueValidatedByReportedQuery'])
+            self.assertEqual(conflict['helperOutcome'], 'invalid-exit-query-evidence')
+
+    def test_foreground_success_query_snapshot_decodes_without_accepting_terminal_or_conflicting_markers(self):
+        from log_lane_audit import restore_foreground_exit_query, native_foreground_exit_query_record
+        row = {'event': 'native-foreground-isolation', 'phase': 'before-return', 'helperExitCode': 0}
+        query = self.foreground_exit_query(succeeded=True, errorDomain=None, error=None)
+        packed = dict(row, helperExitQuerySuccessV1=1)
+        original = dict(row, helperExitQuery=query)
+        self.assertEqual(restore_foreground_exit_query(packed), (original, 'restored'))
+        self.assertEqual(native_foreground_exit_query_record(packed), native_foreground_exit_query_record(original))
+        for update, state in (
+                ({'helperExitQuerySuccessV1': True}, 'invalid-success-query-marker'),
+                ({'helperExitQueryIdleV1': 1}, 'conflicting-success-query-marker'),
+                ({'helperExitQuery': query}, 'conflicting-success-query-marker'),
+                ({'phase': 'refresh-completed'}, 'unsupported-success-query-phase'),
+                ({'reason': 'same-helper-terminal-receipt'}, 'unsupported-success-query-phase')):
+            view = native_foreground_exit_query_record(dict(packed, **update))
+            self.assertEqual(view['state'], state)
+            self.assertFalse(view['exitValueValidatedByReportedQuery'])
+
     def test_foreground_helper_exit_query_failure_is_not_child_nonzero(self):
         from log_lane_audit import native_foreground_helper_record
         for error in (0,5,0xffffffff):
@@ -7189,20 +12961,69 @@ class AuditTests(unittest.TestCase):
         self.assertTrue(all(r['writerProcessCreation100ns'] is None for r in refs))
 
     def test_system_xinput_button_trajectory_is_detail_but_connection_and_errors_resident(self):
+        birth = '134401550065218552'
+        event = 'system-xinput-readback'
+        base = {'event': event, 'pid': 37, 'writerProcessCreation100ns': birth,
+                'source': 'system32-xinput1_4', 'observerScope': 'same-YMCC-process; HidHide exemption may apply; not external Steam proof'}
+        first = {**base, 'reason': 'first', 'connectedMask': 0}
+        changed = {**base, 'reason': 'mask-change', 'connectedMask': 15}
+        unavailable = {**base, 'reason': 'module-or-entrypoint-unavailable', 'available': False}
+        button = {**base, 'reason': 'buttons-change', 'connectedMask': 1}
+        def wire(row):
+            return json.dumps(row).encode() + b'\r\n'
+        misplaced = (first, changed, unavailable)
+        ambiguous = ({**first, 'connectedMask': True}, {**first, 'connectedMask': 16},
+                     {**first, 'observerScope': 'unrelated'}, {**first, 'source': None},
+                     {**first, 'available': False}, {**changed, 'available': True},
+                     {**unavailable, 'available': 0}, {**unavailable, 'connectedMask': 0},
+                     {**changed, 'event': 'different-event'}, {'event': event, 'reason': 'first'})
+        operation = dict(schema=1, id='37-400-1', writerPid=37, writerProcessCreation100ns=birth,
+                         ordinal='1', startedTickMs='400', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
         with tempfile.TemporaryDirectory() as root:
-            archive=Path(root)/'system.zip'
-            rows=[{'event':'system-xinput-readback','reason':reason,'pid':37} for reason in
-                  ['first','mask-change','module-or-entrypoint-unavailable','buttons-change']]
-            with zipfile.ZipFile(archive,'w') as z:
-                z.writestr('native-lifecycle.log',''.join(json.dumps(r)+'\n' for r in rows))
-                z.writestr('native-detail.log',json.dumps(rows[-1])+'\n')
-            report=audit_zip(archive,{'baseEvents':['system-xinput-readback'],'baseEventCount':1})
-            self.assertEqual(len(report['violations']),1)
-            issue=report['violations'][0]
-            self.assertEqual(issue['file'],'native-lifecycle.log')
-            self.assertEqual(issue['event'],'system-xinput-readback')
-            self.assertEqual(issue['counts']['all'],1)
-            self.assertEqual(issue['exampleLines'],[4])
+            archive = Path(root) / 'system.zip'
+            low, detail = 'native-lifecycle.log', 'native-detail.1.log'
+            with zipfile.ZipFile(archive, 'w') as z:
+                z.writestr('YeManCC-export-manifest.txt', 'processId=37\nexportOperation=' + json.dumps(operation) + '\n')
+                z.writestr(low, b''.join(map(wire, (*misplaced, button, {**button, 'writerProcessCreation100ns': None}))))
+                z.writestr(detail, wire(button) + b'bad-json\n' + b''.join(map(wire, (*misplaced, *ambiguous))))
+                z.writestr('nested/' + detail, wire(first))
+                z.writestr('native-detail.log.pending', wire(unavailable))
+            report = audit_zip(archive, {'baseEvents': [event], 'baseEventCount': 1})
+        issues = report['violations']
+        self.assertCountEqual([(v['kind'], v['file'], v['event'], v['exampleLines']) for v in issues],
+                              [('known-detail-in-native-low', low, event, [4, 5]),
+                               ('system-xinput-resident-in-native-detail', detail, event, [3, 4, 5])])
+        reverse = next(v for v in issues if v['file'] == detail)
+        footprint = reverse['nativeDetailFindingWriterFootprint']
+        self.assertEqual(reverse['counts']['all'], 3)
+        self.assertEqual(footprint['buckets']['export-writer'], {'rows': 3, 'bytes': sum(len(wire(row)) for row in misplaced)})
+        views = {f['file']: f['systemXInputLaneEvidence'] for f in report['files'] if 'systemXInputLaneEvidence' in f}
+        self.assertEqual(set(views), {low, detail})
+        low_buttons = views[low]['countsBySelection']['button-trajectory']
+        self.assertEqual(low_buttons['exampleLines'], [4, 5])
+        self.assertEqual(low_buttons['writerBuckets']['export-writer'], {'rows': 1, 'bytes': len(wire(button))})
+        self.assertEqual(low_buttons['writerBuckets']['writer-unresolved'], {
+            'rows': 1, 'bytes': len(wire({**button, 'writerProcessCreation100ns': None}))})
+        self.assertEqual(low_buttons['unresolvedWriterPidRelations'], {
+            'same-reported-pid': {'rows': 1, 'bytes': len(wire({**button, 'writerProcessCreation100ns': None}))}})
+        buckets = views[detail]['countsBySelection']
+        self.assertEqual(buckets['button-trajectory']['exampleLines'], [1])
+        self.assertEqual(buckets['resident-first']['exampleLines'], [3])
+        self.assertEqual(buckets['resident-mask-change']['exampleLines'], [4])
+        self.assertEqual(buckets['resident-module-or-entrypoint-unavailable']['exampleLines'], [5])
+        self.assertEqual(buckets['unverified-receipt']['rows'], 9)
+
+    def test_system_xinput_unresolved_pid_relations_do_not_identify_writer(self):
+        from log_lane_audit import system_xinput_lane_evidence
+        rows = [(1, {'reason': 'buttons-change', 'pid': 42}),
+                (2, {'reason': 'buttons-change', 'pid': True})]
+        data = b'first\r\nsecond'
+        for writer, relation in ((('37', '100'), 'different-reported-pid'),
+                                 (None, 'export-pid-unavailable')):
+            bucket = system_xinput_lane_evidence(data, rows, 'native-low', writer)['countsBySelection']['button-reason-only']
+            self.assertEqual(bucket['writerBuckets']['writer-unresolved'], {'rows': 2, 'bytes': len(data)})
+            self.assertEqual(bucket['unresolvedWriterPidRelations'], {
+                relation: {'rows': 1, 'bytes': 7}, 'row-pid-unavailable': {'rows': 1, 'bytes': 6}})
 
     def test_speedhack_is_external_timestamped_text_including_rotations(self):
         with tempfile.TemporaryDirectory() as root:
@@ -7302,13 +13123,14 @@ class AuditTests(unittest.TestCase):
         row={'writerEnvelopeSchema':1,'writerPid':37,'writerProcessCreation100ns':'123','pid':777,'browserProcessId':888,'hostPid':999}
         names=('frontend-trace.log','frontend-trace-detail.log','frontend-errors.log','webview-failures.log')
         for name in names:
-            for suffix in ('','.1','.prev','.previous'):
-                self.assertEqual(process_identity(row,name+suffix),('37','writerPid'))
+            for member in (name, name+'.1', name+'.prev', name+'.previous',
+                           name[:-4]+'.1.log', name[:-4]+'.prev.log', name[:-4]+'.previous.log'):
+                self.assertEqual(process_identity(row,member),('37','writerPid'))
                 for bad in (True,None,0,-1,1.0,'３７',1<<32):
-                    self.assertEqual(pid({**row,'writerPid':bad},name+suffix),'unknown')
+                    self.assertEqual(pid({**row,'writerPid':bad},member),'unknown')
                 for schema in (True,None,0,1.0,'1',2):
-                    self.assertEqual(pid({**row,'writerEnvelopeSchema':schema},name+suffix),'unknown')
-                self.assertEqual(pid({k:v for k,v in row.items() if k not in ('writerPid','writerEnvelopeSchema')},name+suffix),'unknown')
+                    self.assertEqual(pid({**row,'writerEnvelopeSchema':schema},member),'unknown')
+                self.assertEqual(pid({k:v for k,v in row.items() if k not in ('writerPid','writerEnvelopeSchema')},member),'unknown')
         legacy={'origin':'renderer-observation','where':'controller-calibration','pid':37,'browserProcessId':888}
         self.assertEqual(process_identity(legacy,'frontend-trace.log'),('37','pid'))
         self.assertEqual(process_identity({**legacy,'where':'monitor-notice-lifecycle'},'frontend-trace.log.1'),('37','pid'))
@@ -7620,7 +13442,7 @@ class AuditTests(unittest.TestCase):
                 (6,{**row,'formatVersion':2,'snapshotReason':'state-change'}),
                 (7,{**row,'source':{}}),
                 (8,{'event':'boot-single-instance-acquired','pid':7}), (9,row)]
-        self.assertEqual([i for i,_ in repeated_frame_observations(rows)], [2,5])
+        self.assertEqual([i for i,_ in repeated_frame_observations(rows)], [2])
 
     def test_v2_neutral_activity_is_not_a_resident_transition(self):
         source = dict(snapshotKnown=True, inputSource='xinput', powerGeneration=1,
@@ -7774,6 +13596,40 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(report['identityRejections'], {'writer-birth-unavailable': 4})
         self.assertEqual(report['receiptVolume']['completionOutcomes'], {'skipped': 1})
 
+    def test_late_hide_stage_defaults_keep_transactions_and_original_rows(self):
+        from ai_log_reader import late_hide_stage_defaults_projection as project
+        original = self.late_hide_rows()
+        original[1]['owner'] = 'capture-lifecycle-thread'
+        packed = [dict(row) for row in original]
+        for index, fields in ((1, ('reason', 'owner')), (2, ('reason',))):
+            for key in fields:
+                del packed[index][key]
+            packed[index]['lateHideStageDefaultsV1'] = 1
+        for marker in (True, 1.0, '1', 2, None):
+            self.assertEqual(project(dict(packed[1], lateHideStageDefaultsV1=marker)), {'state': 'invalid-envelope'})
+        conflict = dict(packed[1], owner=None)
+        self.assertEqual(project(conflict), {'state': 'conflicting-inline-fields', 'fields': ['owner']})
+        self.assertIsNone(project(original[1]))
+        self.assertIsNone(project(dict(packed[1], event='late-hide-enqueue')))
+        self.assertIsNone(project(dict(packed[1], event=[])))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'late-hide.zip'
+            encode = lambda rows: ''.join(json.dumps(row) + '\n' for row in rows)
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', encode(original))
+                archive.writestr('native-lifecycle.prev.log', encode(packed))
+                archive.writestr('native-detail.log', encode([conflict]))
+                archive.writestr('nested/native-lifecycle.prev.log', encode(packed))
+            report = audit_zip(path, {'baseEvents': [row['event'] for row in original]})
+            visual = [r for r in iter_ai_records(path) if 'lateHideStageDefaults' in r]
+        by_file = {r['file']: r for r in report['transactionSummaries']}
+        first, second = (by_file[f] for f in ('native-lifecycle.log', 'native-lifecycle.prev.log'))
+        self.assertEqual(first['episodes'], second['episodes'])
+        files = {r['file']: r for r in report['files']}
+        self.assertEqual(files['native-lifecycle.prev.log']['lateHideStageDefaultsCounts'], {'restorable': 2})
+        self.assertEqual(files['native-detail.log']['lateHideStageDefaultsCounts'], {'conflicting-inline-fields': 1})
+        self.assertEqual([r['value'] for r in visual], [packed[1], packed[2], conflict])
+
     def test_late_hide_coalescing_and_unambiguous_order(self):
         admit, dequeue, decision, complete = self.late_hide_rows()
         reuse = dict(admit, outcome='coalesced', coalesced=True)
@@ -7826,6 +13682,124 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(found[0]['selectionScope'],'producer-reported-repeatObservation-true;not-sequential-equality-or-operation-identity')
             self.assertFalse(found[0]['businessActionDuplicationInferred'] or found[0]['producerEmissionCoverageProven'])
             self.assertEqual(path.read_bytes(),original)
+
+    def test_native_lane_rotation_keeps_writer_and_observed_host_separate(self):
+        event = 'system-xinput-readback'
+        row = {'event': event, 'reason': 'buttons-change', 'pid': 37, 'hostPid': 99}
+        no_writer = {key: value for key, value in row.items() if key != 'pid'}
+        names = [f'native-{stream}{rotation}' for stream in ('lifecycle', 'detail')
+                 for rotation in ('.log', '.log.1', '.log.prev', '.log.previous', '.1.log', '.prev.log', '.previous.log')]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'rotations.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('YeManCC-export-manifest.txt', 'processId=37\n')
+                for name in names:
+                    z.writestr(name, ''.join(json.dumps(value) + '\n' for value in (row, no_writer)))
+            report = audit_zip(path, {'baseEvents': [event]})
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual(process_identity(row, name), ('37', 'pid'))
+                self.assertEqual(pid(no_writer, name), 'unknown')
+        self.assertEqual([item['file'] for item in report['violations']], names[:7])
+        for item in report['violations']:
+            self.assertEqual(item['kind'], 'known-detail-in-native-low')
+            self.assertEqual(item['counts']['byPid'], {'37': 1, 'unknown': 1})
+            self.assertEqual(item['exampleLines'], [1, 2])
+
+    def test_native_conditional_rules_require_the_producer_event_field(self):
+        samples = {
+            'system-xinput-readback': {'reason': 'buttons-change'},
+            'gpd-back-chord-state': {'reason': 'physical-edge'},
+            'desktop-hud-event': {'hudEvent': 'desktopHud.painted'},
+            'screen-touchpads-state': {'callSite': 'screenTouchpads.get', 'screenReadRepeat': True},
+            'gamepad-driver-setup': {'phase': 'usbip-progress', 'usbipProgressRepeat': True, 'state': 1},
+        }
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'event-shapes.zip'
+            rows = [dict(fields, **{key: event}) for event, fields in samples.items()
+                    for key in ('event', 'kind', 'eventName', 'type')]
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('native-lifecycle.log.1', ''.join(json.dumps(row) + '\n' for row in rows))
+            report = audit_zip(path, {'baseEvents': list(samples)})
+        self.assertEqual({row['event']: row['exampleLines'] for row in report['violations']},
+                         {event: [4 * i + 1] for i, event in enumerate(samples)})
+
+    def test_fixed_native_detail_events_keep_alias_evidence_separate(self):
+        from log_lane_audit import _native_low_appended_events
+
+        event = 'onex-back-buttons'
+        contents = [(json.dumps({key: event}) + '\r\n').encode()
+                    for key in ('event', 'kind', 'eventName', 'type')]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'aliases.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                z.writestr('native-lifecycle.log.1', b''.join(contents))
+            report = audit_zip(path, {'baseEvents': []})
+        self.assertEqual([v['exampleLines'] for v in report['violations']], [[1]])
+        self.assertEqual(report['files'][0]['nativeDetailAliasEvidence']['events'],
+                         {event: dict(rows=3, bytes=sum(map(len, contents[1:])), exampleLines=[2, 3, 4])})
+        extra = b'{"event":{},"kind":"input-host-session-retained","repeatObservation":true}\n'
+        override = b'{"event":"resident-event","kind":"onex-back-buttons"}\n'
+        suffix = _native_low_appended_events(b''.join(contents) + extra + override + contents[1].rstrip())
+        self.assertEqual(suffix['explicitDetailInLow']['rows'], 1)
+        self.assertEqual(suffix['unclassifiedObjectLines'], 4)
+        aliases = suffix['nativeDetailAliasEvidence']
+        self.assertEqual(aliases['events'], {event: dict(rows=3, bytes=sum(map(len, contents[1:]))),
+                                            'input-host-session-retained': dict(rows=1, bytes=len(extra))})
+        self.assertEqual(aliases['rawLineWitnesses']['rows'][0], dict(event=event, line=2,
+            byteOffset=len(contents[0]), byteLength=len(contents[1]), rawLineSha256=hashlib.sha256(contents[1]).hexdigest()))
+
+    def test_native_explicit_markers_do_not_turn_aliases_into_lane_findings(self):
+        samples = {
+            'input-host-session-retained': {'repeatObservation': True},
+            'input-host-command-result': {'command': 'SUBMIT_FRAME', 'ok': True},
+            'msi-rear-source-observation': {'snapshotReason': 'raw-input-change'},
+        }
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'marker-aliases.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                rows = [dict(fields, **{key: event}) for event, fields in samples.items()
+                        for key in ('event', 'eventName', 'kind', 'type')]
+                z.writestr('native-lifecycle.log', ''.join(json.dumps(row) + '\n' for row in rows))
+            report = audit_zip(path, {'baseEvents': list(samples)})
+        self.assertEqual({row['event']: row['exampleLines'] for row in report['violations']},
+                         {event: [4 * i + 1] for i, event in enumerate(samples)})
+        aliases = report['files'][0]['nativeDetailAliasEvidence']['events']
+        self.assertEqual({event: item['exampleLines'] for event, item in aliases.items()},
+                         {event: list(range(4 * i + 2, 4 * i + 5)) for i, event in enumerate(samples)})
+
+    def test_native_repeat_comparisons_stop_at_target_alias(self):
+        from log_lane_audit import duplicate_snapshots, repeated_recovery_fallback_observations
+        birth = {'writerProcessCreation100ns': '123'}
+        discovery = dict(event='rog.hid-discovery-summary', pid=37, powerGeneration=1, **birth)
+        guard = dict(discovery, event='oem-vendor-stack', state='wake-guard-pass', ok=True)
+        quarantine = QuarantineObservationTests.row(**birth)
+        cases = ((duplicate_snapshots, discovery), (repeated_guard_successes, guard),
+                 (repeated_frame_observations, self.comparable_frame(**birth)),
+                 (repeated_recovery_fallback_observations, self.recovery_refusal()),
+                 (lambda rows: repeated_quarantine_observations(rows).get(quarantine['event'], []), quarantine))
+        for compare, row in cases:
+            alias = {k: v for k, v in row.items() if k != 'event'}
+            alias['eventName'] = row['event']
+            with self.subTest(event=row['event']):
+                self.assertEqual([line for line, _ in compare([(1, row), (2, row)])], [2])
+                self.assertEqual([line for line, _ in compare(list(enumerate([row, alias, alias, row, row], 1)))], [5])
+
+    def test_root_lanes_reject_lookalike_member_names(self):
+        native = {'event': 'system-xinput-readback', 'reason': 'buttons-change', 'pid': 37}
+        frontend = {'event': 'frontend-trace', 'where': 'controller-preview', 'lane': 'detail'}
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'lookalikes.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                for base, row in (('native-lifecycle', native), ('frontend-trace', frontend)):
+                    for name in (f'{base}.log', f'{base}.1.log.2', f'other!{base}.log', f'{base}.log.pending'):
+                        z.writestr(name, json.dumps(row) + '\n')
+            report = audit_zip(path, {'baseEvents': [native['event']]})
+        self.assertEqual({q['file']: q['lane'] for q in report['files']}, {
+            'native-lifecycle.log': 'native-low', 'native-lifecycle.1.log.2': 'unclassified',
+            'other!native-lifecycle.log': 'unclassified', 'frontend-trace.log': 'frontend-low',
+            'frontend-trace.1.log.2': 'unclassified', 'other!frontend-trace.log': 'unclassified'})
+        self.assertEqual({q['file'] for q in report['violations']}, {'native-lifecycle.log', 'frontend-trace.log'})
 
     def test_retained_repeat_lane_native_rotations_detail_and_foreign_streams(self):
         row={'event':'input-host-session-retained','pid':37,'repeatObservation':True}
@@ -8013,14 +13987,37 @@ class AuditTests(unittest.TestCase):
         captured = 'captured-under-writer-lock'
         low_row = row('tdp.log', **{low: captured, detail: captured})
         detail_row = row('tdp-detail.log', **{detail: 'flush-failed'})
+        failed_copy = row('tdp-detail.log', stage='source-open', sourceSizeKnown=False,
+                          sourceBytesAtOpen=None, successfulReadBytes=0, successfulWriteBytes=0,
+                          readCalls=0, writeCalls=0, destinationCreated=False, copyComplete=False,
+                          **{detail: 'flush-failed'})
         rotated = row('tdp-detail.log.1', **{detail: captured})
         old = row('tdp-detail.log')
-        report = self.copy_observation_view([low_row, detail_row, rotated, old])
+        report = self.copy_observation_view([low_row, detail_row, rotated, old, failed_copy])
         self.assertEqual(report['rows'][0][low]['state'], captured)
         self.assertEqual([r[detail]['state'] for r in report['rows']],
-                         ['inconsistent', 'flush-failed', 'inconsistent', 'not-recorded'])
+                         ['inconsistent', 'flush-failed', 'inconsistent', 'not-recorded', 'flush-failed'])
         self.assertEqual(report['rows'][1]['state'], 'reported-complete')
+        self.assertEqual(report[detail]['flushFailureCopyOutcomes'], {
+            'countsByCopyStage': {'copied': 1, 'source-open': 1},
+            'completedCopyBytes': detail_row['copyObservation']['successfulWriteBytes']})
+        self.assertNotIn('flushFailureCopyOutcomes', report[low])
         self.assertEqual(self.copy_observation_view([low_row], steam=True)['rows'][0][low]['state'], 'inconsistent')
+
+    def test_flush_failure_copy_receipt_checks_the_retained_member_size(self):
+        key, member = 'tdpDetailWriterBoundary', 'tdp-detail.log'
+        row = dict(self.copy_observation_row(**{key: 'flush-failed'}), entry=member)
+        size = row['copyObservation']['successfulWriteBytes']
+        cases = (([b' ' * size], 'size-agrees'), ([b' ' * (size + 1)], 'size-disagrees'),
+                 ([], 'not-listed'), ([b' ' * size] * 2, 'duplicate-member'))
+        for payloads, expected in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'copy.zip'
+                entries = [('log-export-snapshot.json', json.dumps({'files': [row]}))]
+                self.receipt_selection_write(path, entries + [(member, data) for data in payloads])
+                view = audit_zip(path, {'baseEvents': []})['commonEvidence']['copyObservationEvidence']
+                self.assertEqual(view['rows'][0][key]['retainedMemberSizeComparison'], expected)
+                self.assertEqual(view[key]['flushFailureCopyOutcomes']['retainedMemberSizeCounts'], {expected: 1})
 
     def test_native_detail_writer_boundary_does_not_apply_to_resident_rotated_or_steam(self):
         key = 'nativeDetailWriterBoundary'
@@ -8150,6 +14147,28 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(report['rows'][-1]['fileRowIndex'],9999)
         self.assertLess(len(json.dumps(report)),60000)
         self.assertEqual(len(rows[5000]['entry']),50000)
+
+    def test_copy_observation_retains_active_tdp_witnesses_outside_head_and_tail(self):
+        rows=[self.copy_observation_row() for _ in range(213)]
+        field='tdpFlushAtSourceOpen'
+        for index, carrier, boundary in ((45, 'tdp.log', 'tdpWriterBoundary'),
+                                          (46, 'tdp-detail.log', 'tdpDetailWriterBoundary'),
+                                          (96, 'tdp-detail.log', 'tdpDetailWriterBoundary')):
+            rows[index]['entry']=carrier
+            rows[index]['copyObservation'][boundary]='captured-under-writer-lock'
+        rows[46]['copyObservation'][field]=dict(schema=1, flushReturned=True, pendingRowsBefore=1,
+                                             failureObservationsBefore=4, failureObservationsAfter=4)
+        rows[96]['copyObservation'][field]=None
+        rows[44]['entry']='tdp-detail.log.1'
+        view=self.copy_observation_view(rows)
+        by_index={row['fileRowIndex']:row for row in view['rows']}
+        self.assertEqual(view['tdpFlushWitnessRows'],3)
+        self.assertEqual([by_index[i][field]['state'] for i in (45,46,96)],
+                         ['not-recorded','reported','invalid-fields'])
+        self.assertEqual(by_index[96]['state'],'reported-complete')
+        self.assertNotIn(44,by_index)
+        self.assertLessEqual(len(view['rows']),64)
+        self.assertEqual(self.copy_observation_view(rows,steam=True)['tdpFlushWitnessRows'],0)
 
     def test_copy_observation_duplicate_and_bad_receipts_never_supply_a_winner(self):
         body=json.dumps({'files':[self.copy_observation_row()]})
@@ -8311,8 +14330,23 @@ class AuditTests(unittest.TestCase):
             return json.dumps(dict(schemaVersion=1, evidenceScope='actual-staged-files', tailBytesRetained=True, files=rows))
         duplicate_key_tail = b'{"fanOwnerState":"unknown","fanOwnerState":"unknown"}'
         valid_tail = b'{"event":"complete"}'
+        invalid_utf8_tail = b'{"note":"\xff\r'
+        digest_row = dict(row, stagedTailSha256=hashlib.sha256(tail).hexdigest())
         cases = [
             ('match', [(member, content), (metadata, receipt([{}, row]))]),
+            ('digest-match', [(member, content), (metadata, receipt([dict(row, stagedTailSha256=hashlib.sha256(tail).hexdigest())]))]),
+            ('digest-conflict', [(member, content), (metadata, receipt([dict(row, stagedTailSha256=hashlib.sha256(tail[:-1] + b'X').hexdigest())]))]),
+            ('digest-invalid', [(member, content), (metadata, receipt([dict(row, stagedTailSha256=None)]))]),
+            ('utf8-digest-match', [(member, invalid_utf8_tail), (metadata, receipt([dict(row,
+                bytes=len(invalid_utf8_tail), stagedTailSha256=hashlib.sha256(invalid_utf8_tail).hexdigest())]))]),
+            ('utf8-legacy', [(member, invalid_utf8_tail), (metadata, receipt([dict(row, bytes=len(invalid_utf8_tail))]))]),
+            ('modern-size', [(member, content + b'X'), (metadata, receipt([digest_row]))]),
+            ('modern-terminated', [(member, content[:-1] + b'\n'), (metadata, receipt([digest_row]))]),
+            ('modern-valid-tail', [(member, valid_tail), (metadata, receipt([dict(digest_row, bytes=len(valid_tail))]))]),
+            ('modern-missing', [(metadata, receipt([digest_row]))]),
+            ('modern-duplicate-row', [(member, content), (metadata, receipt([digest_row, row]))]),
+            ('modern-duplicate-member', [(member, content), (member, content), (metadata, receipt([digest_row]))]),
+            ('modern-invalid-receipt', [(member, content), (metadata, receipt([dict(digest_row, endsWithNewline=True)]))]),
             ('wrong-size', [(member, content), (metadata, receipt([dict(row, bytes=len(content) + 1)]))]),
             ('wrong-shape', [(member, content), (metadata, receipt([dict(row, endsWithNewline=True)]))]),
             ('missing-receipt', [(member, content)]),
@@ -8327,12 +14361,26 @@ class AuditTests(unittest.TestCase):
                 path = Path(folder) / 'tail.zip'
                 self.receipt_selection_write(path, entries)
                 result = audit_zip(path, {'baseEvents': []})
+                digest_states = {'digest-match': 'match', 'digest-conflict': 'conflict', 'digest-invalid': 'invalid',
+                                 'utf8-digest-match': 'match', 'modern-size': 'member-size-disagrees',
+                                 'modern-terminated': 'member-tail-shape-disagrees', 'modern-valid-tail': 'member-tail-shape-disagrees',
+                                 'modern-missing': 'member-missing', 'modern-duplicate-row': 'ambiguous-receipt-entry',
+                                 'modern-duplicate-member': 'ambiguous-member', 'modern-invalid-receipt': 'invalid-receipt-boundary'}
+                coverage = result['commonEvidence'].get('stagedTailDigestCoverage')
+                if label in digest_states:
+                    self.assertEqual(coverage['countsByState'], {digest_states[label]: 1})
+                else:
+                    self.assertIsNone(coverage)
                 warnings = [warning for warning in result['coverageWarnings'] if warning['file'] == member]
                 links = [warning['stagedTailEvidence'] for warning in warnings if 'stagedTailEvidence' in warning]
-                self.assertEqual(len(links), int(label == 'match'))
+                self.assertEqual(len(links), int(label in ('match', 'utf8-digest-match') or label.startswith('digest-')))
                 if label == 'match':
                     self.assertEqual((links[0]['memberLine'], links[0]['fileRowIndex']), (2, 1))
                     self.assertEqual(links[0]['memberLineSha256'], hashlib.sha256(tail).hexdigest())
+                    self.assertFalse(links[0]['stagedBytesComparedToMember'])
+                    self.assertFalse(links[0]['copyCutOrSourceDamageCauseProven'])
+                elif label.startswith('digest-') or label == 'utf8-digest-match':
+                    self.assertEqual(links[0]['stagedTailDigestState'], label.removeprefix('utf8-').removeprefix('digest-'))
                     self.assertFalse(links[0]['stagedBytesComparedToMember'])
                     self.assertFalse(links[0]['copyCutOrSourceDamageCauseProven'])
                 elif label == 'duplicate-key-at-eof':
@@ -8379,6 +14427,117 @@ class AuditTests(unittest.TestCase):
                 self.assertFalse(view['fileIdentityProven'])
                 self.assertEqual(view['offsetMatches'], [dict(file=name, archiveEntryOccurrence=0, line=2,
                     rawLineSha256=hashlib.sha256(partial).hexdigest()) for name in files])
+
+    def test_monitor_tail_separator_matches_invalid_utf8_and_duplicate_members(self):
+        from log_lane_audit import monitor_tail_separator_evidence
+        active = 'monitor-detail.log'
+        rotated = active + '.1'
+        raw = b'{"value":"\xff' + b'\n'
+        _, quality = load_rows(raw)
+        receipt = {'monitorDetail': {'tailSeparatorEvidence': dict(schemaVersion=1, accepted=1,
+                   last=dict(tick=1, offsetBytes=len(raw)-1))}}
+        warning = dict(quality, file=active)
+        match = monitor_tail_separator_evidence(receipt, [active], [warning])
+        self.assertEqual(match['offsetMatchState'], 'one-candidate-match')
+        self.assertEqual(match['offsetMatches'][0]['line'], 1)
+        self.assertFalse(match['fileIdentityProven'])
+        duplicate = monitor_tail_separator_evidence(receipt, [active, active], [warning])
+        self.assertEqual(duplicate['candidateMemberOccurrences'], {active: 2, rotated: 0})
+        self.assertEqual(duplicate['offsetMatchState'], 'no-unique-candidate-member')
+        self.assertEqual(duplicate['offsetMatches'], [])
+
+    def test_separator_suffix_compares_parseable_rows_independently_of_bad_lines(self):
+        import hashlib
+        from log_lane_audit import native_lane_coverage_cohort
+        active, rotated, short = 'tdp-detail.log', 'tdp-detail.log.1', 'tdp-detail.log.2'
+        valid, other = b'{"a":1}', b'{"a":2}'
+        receipt = dict(schemaVersion=1, accepted=1, last=dict(tick=0, offsetBytes=len(valid),
+            precedingBytes=dict(length=len(valid), sha256=hashlib.sha256(valid).hexdigest())))
+        slot = dict(file=active, failureObservations=0, counterSaturated=False, streamOpen=False, streamGood=True,
+                    first=None, last=None, pendingRows=0, tailSeparatorEvidence=receipt)
+        value = dict(bufferedNativeLogEvidence=dict(schemaVersion=1, writerPid=37,
+            counterLimit=9007199254740991, fileWriteProof=False, snapshotAtomicAcrossSinks=False,
+            evidenceScope='current-Native-owned-buffer-slots;not-file-write-or-whole-history-proof', sinks=[slot]))
+        for duplicate, second, expected in ((False, other, 'one-candidate-match'), (False, valid, 'multiple-candidate-matches'),
+                                             (True, other, 'comparison-incomplete')):
+            with self.subTest(duplicate=duplicate, second=second), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'parseable-tail.zip'
+                entries = [(active, valid + b'\n'), (rotated, second + b'\n'), (short, b'{}\n'),
+                           ('tdp.log', valid + b'\n'), ('nested/' + active, valid + b'\n')]
+                if duplicate:
+                    entries.append((rotated, valid + b'\n'))
+                self.receipt_selection_write(path, entries + [('log-export-availability.json', json.dumps(value))])
+                report = audit_zip(path, {'baseEvents': []})
+                sinks = report['commonEvidence']['bufferedNativeSinkEvidence']['sinks']
+                view = next(item['tailSeparatorEvidence'] for item in sinks if item['file'] == active)
+                comparison = view['precedingBytesComparison']
+                self.assertEqual(view['offsetMatches'], [])
+                self.assertEqual(comparison['matchState'], expected)
+                self.assertEqual(comparison['unresolvedMemberNames'], int(duplicate))
+                self.assertEqual({r['file']: (r['line'], r['state']) for r in comparison['candidates']},
+                    {active: (1, 'matches'), short: (None, 'lf-offset-not-confirmed'),
+                     **({} if duplicate else {rotated: (1, 'matches' if valid == second else 'differs')})})
+                self.assertFalse(view['fileIdentityProven'])
+                cohort = native_lane_coverage_cohort([report, report])
+                self.assertEqual(cohort['tdpDetailSeparatorSuffixCoverage']['zipCountsByObservedMalformedRows'], {
+                    'with-malformed-rows': {}, 'without-observed-malformed-rows': {expected: 1}})
+
+    def test_buffered_tail_separator_keeps_scope_and_old_unknown(self):
+        partial = b'{"tdp":'
+        complete = b'{"event":"tdp.request"}\n'
+        content = partial + b'\n' + complete
+        metadata = 'log-export-availability.json'
+        active, rotated = 'tdp-detail.log', 'tdp-detail.log.1'
+        prev, numbered = 'tdp-detail.prev.log', 'tdp-detail.log.2'
+        receipt = {'schemaVersion': 1, 'accepted': 1, 'last': {'tick': 0, 'offsetBytes': len(partial)}}
+        omitted_offset = 15 * (len(partial) + 1) + len(partial)
+        cases = (
+            ('matching-rotation', [(active, partial), (rotated, content), ('steam/logs/' + rotated, content)],
+             receipt, 'reported-separator-flushed', [rotated]),
+            ('same-offset-both', [(active, content), (rotated, content)], receipt, 'reported-separator-flushed', [active, rotated]),
+            ('alternate-rotations', [(prev, content), (numbered, content), ('steam/' + prev, content),
+                                     ('tdp.prev.log', content), ('tdp-detail.log.pending', content)],
+             receipt, 'reported-separator-flushed', [prev, numbered]),
+            ('duplicate-alternate', [(prev, content), (prev, content), (numbered, content)],
+             receipt, 'reported-separator-flushed', [numbered]),
+            ('wrong-lane', [('tdp.log', content)], receipt, 'reported-separator-flushed', []),
+            ('duplicate', [(rotated, content), (rotated, content)], receipt, 'reported-separator-flushed', []),
+            ('bad-offset', [(rotated, content)], dict(receipt, last={'tick': 8, 'offsetBytes': 3}), 'reported-separator-flushed', []),
+            ('unlisted-middle-row', [(active, (partial + b'\n') * 32)],
+             dict(receipt, last={'tick': 8, 'offsetBytes': omitted_offset}), 'reported-separator-flushed', [active]),
+            ('unlisted-non-lf-offset', [(active, (partial + b'\n') * 32)],
+             dict(receipt, last={'tick': 8, 'offsetBytes': omitted_offset - 1}), 'reported-separator-flushed', []),
+            ('bad-count', [(rotated, content)], dict(receipt, accepted=9007199254740992), 'invalid-fields', []),
+            ('none', [(rotated, content)], dict(schemaVersion=1, accepted=0, last=None), 'reported-none-accepted', []),
+            ('legacy', [(rotated, content)], None, None, []),
+        )
+        for label, entries, separator, state, files in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'buffered-tail.zip'
+                slot = {'file': active, 'failureObservations': 0, 'counterSaturated': False,
+                        'streamOpen': False, 'streamGood': True, 'first': None, 'last': None, 'pendingRows': 0}
+                if separator is not None:
+                    slot['tailSeparatorEvidence'] = separator
+                value = {'bufferedNativeLogEvidence': {'schemaVersion': 1, 'writerPid': 37,
+                         'counterLimit': 9007199254740991, 'fileWriteProof': False, 'snapshotAtomicAcrossSinks': False,
+                         'evidenceScope': 'current-Native-owned-buffer-slots;not-file-write-or-whole-history-proof', 'sinks': [slot]}}
+                self.receipt_selection_write(path, entries + [(metadata, json.dumps(value))])
+                sinks = audit_zip(path, {'baseEvents': []})['commonEvidence']['bufferedNativeSinkEvidence']['sinks']
+                view = next(s for s in sinks if s['file'] == active).get('tailSeparatorEvidence')
+                if state is None:
+                    self.assertIsNone(view)
+                    continue
+                self.assertEqual(view['state'], state)
+                self.assertFalse(view['fileIdentityProven'])
+                line = 16 if label == 'unlisted-middle-row' else 1
+                self.assertEqual(view['offsetMatches'], [dict(file=name, archiveEntryOccurrence=0, line=line,
+                    rawLineSha256=hashlib.sha256(partial).hexdigest()) for name in files])
+                if state == 'reported-separator-flushed':
+                    expected = {'unlisted-middle-row': (15, 'matched-unlisted-row'),
+                                'unlisted-non-lf-offset': (16, 'no-eligible-malformed-row-at-offset')}
+                    remaining, direct = expected.get(label, (0, None))
+                    self.assertEqual(view['unlistedMalformedRowsNotChecked'], remaining)
+                    self.assertEqual(view.get('directOffsetChecks'), None if direct is None else [dict(file=active, state=direct)])
 
     def test_buffered_native_sink_evidence_keeps_failed_flush_and_old_unknown(self):
         receipt={'schemaVersion':1,'writerPid':7,'fileWriteProof':False,'snapshotAtomicAcrossSinks':False,
@@ -8745,7 +14904,1035 @@ class AuditTests(unittest.TestCase):
 
 
 
+class FanHostPowerBoundaryLaneTests(unittest.TestCase):
+    def test_fault_ledger_flags_only_explicit_repeat_evidence(self):
+        normal = dict(eventName='oem.power-boundary', schemaVersion=2, diagnosticSchemaVersion=1,
+                      processId=71, hostInstanceId='b'*32,
+                      details=dict(state='entered', repeatCount=1,
+                                   metadata=dict(fanScope='fan:71:3', operationId='fan:71:3', powerObservationScopeSchema=1)))
+        repeated = dict(normal, details=dict(normal['details'], repeatCount=2, state='scope-ended'))
+        sample = dict(repeated, eventName='oem.power-boundary-sample')
+        summary = dict(repeated, eventName='oem.power-boundary-summary')
+        malformed = [dict(repeated, details=dict(repeated['details'], repeatCount=value)) for value in (None, False, 2.0, '2')]
+        malformed += [dict(repeated, details=dict(repeated['details'], state='other')),
+                      dict(repeated, details=dict(repeated['details'], metadata={'powerObservationScopeSchema': 1})),
+                      dict(repeated, schemaVersion=True), dict(repeated, diagnosticSchemaVersion=1.0)]
+        encoded = lambda values: b''.join((json.dumps(row)+'\r\n').encode() for row in values)
+        members = [('fan-host-fault.log', [normal, sample, repeated, summary, *malformed]),
+                   ('fan-host-fault.log.1', [sample]), ('yeman-fan-host-runtime.203.log', [normal, sample, repeated]),
+                   ('nested/fan-host-fault.log', [sample]), ('legacy!fan-host-fault.log', [sample])]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'fan.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name, values in members:
+                    archive.writestr(name, b'bad\n'+encoded(values))
+            report = audit_zip(path, {'baseEvents': []})
+            with zipfile.ZipFile(path) as archive:
+                self.assertEqual(archive.read(members[0][0]), b'bad\n'+encoded(members[0][1]))
+        self.assertEqual([(hit['file'], hit['event'], hit['exampleLines'], hit['rawRowBytes']) for hit in report['violations']], [
+            ('fan-host-fault.log', sample['eventName'], [3], len(encoded([sample]))),
+            ('fan-host-fault.log', normal['eventName'], [4], len(encoded([repeated]))),
+            ('fan-host-fault.log.1', sample['eventName'], [2], len(encoded([sample])))])
+        self.assertTrue(all(hit['kind']=='fan-host-power-boundary-repeat-in-fault' and
+                            hit['archiveEntryOccurrence']==0 for hit in report['violations']))
+        views = {entry['file']: entry['fanHostPowerBoundaryLaneEvidence'] for entry in report['files']
+                 if 'fanHostPowerBoundaryLaneEvidence' in entry}
+        self.assertEqual(views['fan-host-fault.log']['counts'], {'first-boundary': 1, 'explicit-repeat-sample': 1,
+            'repeat-marked-boundary': 1, 'unclassified-summary': 1, 'unverified-boundary': 8})
+        self.assertEqual(views['yeman-fan-host-runtime.203.log']['counts'], {'first-boundary': 1, 'explicit-repeat-sample': 1,
+            'repeat-marked-boundary': 1})
+        self.assertNotIn('legacy!fan-host-fault.log', views)
+
+
+class FanHostRuntimeLaneTests(unittest.TestCase):
+    def test_dispatch_begin_compact_projection_preserves_curves_and_channel_order(self):
+        from ai_log_reader import fan_dispatch_begin_copies_projection as project
+        defaults = dict.fromkeys(('transportResult', 'callbackResult', 'readback', 'readbackMatch',
+                                  'physicalObservation', 'physicalWindow', 'owner'), 'not-observed')
+        details = dict(perFanBeginCopiesV1=1, fanIds=['GPU', 'CPU'], requestedCurve=[-2.5, 120], **defaults)
+        row = dict(schemaVersion=2, diagnosticSchemaVersion=1, eventName='hc.fan-dispatch.begin', details=details)
+        expected = [dict(fanId=fan, requestedCurve=[-2.5, 120], **defaults) for fan in ['GPU', 'CPU']]
+        self.assertEqual(project(row)['restoredFields']['perFan'], expected)
+        normalized = dict(row, details=dict(details, normalizedCurve=[0, 99]))
+        inline = dict(row, details={**{key: value for key, value in details.items() if key != 'perFanBeginCopiesV1'},
+                                    'perFan': expected})
+        conflict = dict(row, details=dict(details, perFan=[]))
+        unsupported = dict(row, details=dict(details, readback=True))
+        body = [(json.dumps(item) + '\r\n').encode() for item in (normalized, inline, conflict, unsupported)]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'fan.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('yeman-fan-host-runtime.log', b''.join(body))
+            record = next(item for item in iter_ai_records(path) if item['record'] == 'json_record')
+            report = audit_zip(path, {'baseEvents': []})
+        counts = report['files'][0]['fanHostRuntimeLaneEvidence']['dispatchBeginStorage']['countsByFormat']
+        self.assertEqual(counts, {state: dict(count=1, rawRowBytes=len(body[i]), exampleLines=[i + 1])
+                                  for i, state in enumerate(('restorable', 'unmarked-inline',
+                                                              'conflicting-inline-fields', 'unsupported-details'))})
+        self.assertEqual(report['violations'], [])
+        self.assertEqual(record['value'], normalized)
+        self.assertEqual(record['fanDispatchBeginCopies']['restoredFields']['perFan'],
+                         [dict(entry, normalizedCurve=[0, 99]) for entry in expected])
+        self.assertEqual(project(dict(row, details=dict(details, perFan=[])))['state'], 'conflicting-inline-fields')
+        self.assertEqual(project(dict(row, details=dict(details, readback=True)))['state'], 'unsupported-details')
+        self.assertEqual(project(dict(row, eventName='hc.fan-dispatch.callback-returned'))['state'], 'invalid-envelope')
+
+    def test_only_qualified_runtime_events_in_root_fault_members_are_violations(self):
+        events = ('api.request-success', 'hc-operation.begin', 'hc-operation.phase', 'hc-operation.return', 'host.runtime-sample',
+                  'hc.fan-dispatch.begin', 'hc.fan-dispatch.callback-returned', 'host.cpu-hot-threads',
+                  'host.runtime-sample-failure', 'host.cpu-warning', 'api.heartbeat-fast-reject',
+                  'hc-operation.admission-busy')
+        env = dict(schemaVersion=2, diagnosticSchemaVersion=1, processId=71, hostInstanceId='b'*32,
+                   runId='fan-host:71:' + 'b'*32)
+        rows = [dict(env, eventName=event) for event in events]
+        unknown = [dict(rows[0], **change) for change in (dict(schemaVersion=2.0), dict(diagnosticSchemaVersion=True),
+                   dict(processId=True), dict(hostInstanceId='wrong'), dict(runId='other'))]
+        controls = [dict(env, eventName=event) for event in ('hc-operation.write-cancelled', 'power.fault-locked',
+            'host.runtime-samples', 'hc.fan-dispatch-failure-retired', 'hc.fan-dispatch-cancelled',
+            'hc.initialization.failure', 'auth.rejected')]
+        controls.append(dict(env, event=events[0]))
+        def wire(row):
+            return json.dumps(row).encode() + b'\r\n'
+        payload = b'bad\n' + b''.join(map(wire, [*rows, *unknown, *controls]))
+        low, detail = 'fan-host-fault.2.log', 'yeman-fan-host-runtime.203.log'
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'runtime-fault.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in (low, detail, 'nested/' + low, 'fan-host-fault.log.pending'):
+                    archive.writestr(name, payload)
+            report = audit_zip(path, {'baseEvents': []})
+        self.assertCountEqual([(v['file'], v['kind'], v['event'], v['count'], v['rawRowBytes'], v['exampleLines'],
+                               v['archiveEntryOccurrence']) for v in report['violations']],
+                              [(low, 'fan-host-runtime-only-in-fault', event, 1, len(wire(row)), [line], 0)
+                               for line, (event, row) in enumerate(zip(events, rows), 2)])
+        views = {f['file']: f['fanHostRuntimeLaneEvidence'] for f in report['files'] if 'fanHostRuntimeLaneEvidence' in f}
+        self.assertEqual(set(views), {low, detail})
+        self.assertEqual(views[low], views[detail])
+        self.assertEqual(views[low]['unverifiedEnvelopes'][events[0]],
+                         dict(count=5, rawRowBytes=sum(len(wire(row)) for row in unknown),
+                              exampleLines=list(range(len(rows) + 2, len(rows) + 2 + len(unknown)))))
+
+
+class TdpHelperStartContextTests(unittest.TestCase):
+    def test_tdp_staged_digest_compares_source_and_member_independently(self):
+        from log_lane_audit import cross_archive_tdp_malformed_content
+
+        name = 'tdp-detail.log'
+        payload = b'{}\n{broken\n'
+        actual = hashlib.sha256(payload).hexdigest()
+        changed = hashlib.sha256(payload.replace(b'broken', b'change')).hexdigest()
+        size = len(payload)
+        copy = dict(schema=1, scope='original-shared-copy-calls-only', stage='copied', copyComplete=True,
+                    sourceSizeKnown=True, sourceBytesAtOpen=size, successfulReadBytes=size,
+                    successfulWriteBytes=size, tdpDetailWriterBoundary='captured-under-writer-lock')
+        row = dict(entry=name, evidenceScope='actual-staged-bytes-not-live-source', originalBytesRetained=True,
+                   format='json-lines', status='inspected', inspectionScope='retained-file-only', bytes=size,
+                   earlierBytesNotInspected=0, validJsonRows=1, invalidJsonRows=1, oversizeRowsNotParsed=0,
+                   endsWithNewline=True)
+        for source, staged, expected, flush_ok in ((actual, actual, ('matches', 'matches'), False),
+                (changed, actual, ('matches', 'differs'), True), (changed, changed, ('differs', 'matches'), None),
+                (actual, 'bad', ('invalid-digest', None), True)):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'stage.zip'
+                receipt = dict(row, stagedMalformedFileSha256=staged,
+                               copyObservation=dict(copy, sourceReadDigest=dict(state='reported', sha256=source)))
+                if flush_ok is not None:
+                    receipt['copyObservation'].update(tdpFlushAtSourceOpen=dict(schema=1, flushReturned=flush_ok,
+                        pendingRowsBefore=1, failureObservationsBefore=0, failureObservationsAfter=int(not flush_ok)))
+                if not flush_ok and flush_ok is not None:
+                    receipt['copyObservation']['tdpDetailWriterBoundary'] = 'flush-failed'
+                if staged == 'bad':
+                    receipt['copyObservation']['tdpFlushAtSourceOpen']['failureObservationsAfter'] = 1
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr(name, payload)
+                    archive.writestr('log-export-snapshot.json', json.dumps(dict(schemaVersion=1,
+                        evidenceScope='actual-staged-files', tailBytesRetained=True, files=[receipt])))
+                result = audit_zip(path, {'baseEvents': []})
+                common = result['commonEvidence']
+                view = common['tdpDetailStagedDigestComparison']
+                self.assertEqual((view['state'], view.get('sourceReadToStaged')), expected)
+                digest = common['tdpDetailSourceReadDigest']
+                self.assertEqual(digest['state'], 'matches' if source == actual else 'differs')
+                self.assertEqual(digest.get('invalidRowsMatchedToSourceRead', 0), int(source == actual))
+                cohort = cross_archive_tdp_malformed_content([result])
+                stages = cohort['contents'][0]['copies'][0]['stageEvidence']
+                self.assertEqual(stages['stagedToRetainedParseCounts'], 'counts-agree')
+                self.assertEqual(stages['stagedToRetainedDigest'], expected[0])
+                self.assertEqual(stages['sameBytesWitnessedAt'],
+                    (['source-read'] if source == actual else []) +
+                    (['staged'] if staged == actual else []) + ['retained-member'])
+                flush = digest['flushAtSourceOpen']
+                if staged == 'bad' or flush_ok is None:
+                    self.assertEqual(flush, {'state': 'inconsistent' if staged == 'bad' else 'not-recorded'})
+                else:
+                    self.assertEqual((flush['state'], flush['reported']['flushReturned'], flush['failureCounterIncreased']),
+                                     ('reported', flush_ok, not flush_ok))
+
+    def test_tdp_staged_parse_comparison_uses_unique_full_member(self):
+        name = 'tdp-detail.log'
+        payload = b'{"event":"tdp.request"}\n{"event":"broken\n'
+        base = dict(entry=name, evidenceScope='actual-staged-bytes-not-live-source', originalBytesRetained=True,
+                    format='json-lines', status='inspected', inspectionScope='retained-file-only',
+                    bytes=len(payload), earlierBytesNotInspected=0, validJsonRows=1, invalidJsonRows=1,
+                    oversizeRowsNotParsed=0, endsWithNewline=True)
+        for changes, duplicate, data, expected in (
+                ({}, False, payload, ('counts-agree', None)),
+                (dict(validJsonRows=2, invalidJsonRows=0), False, payload, ('counts-differ', None)),
+                (dict(bytes=len(payload)+1), False, payload, ('not-comparable', 'member-byte-boundary-differs')),
+                (dict(earlierBytesNotInspected=1), False, payload, ('not-comparable', 'staged-full-parse-not-reported')),
+                (dict(oversizeRowsNotParsed=1), False, payload, ('not-comparable', 'staged-full-parse-not-reported')),
+                ({}, True, payload, ('not-comparable', 'not-unique-on-both-sides')),
+                (dict(bytes=len(b'{}\n[]\n')), False, b'{}\n[]\n',
+                 ('not-comparable', 'row-coverage-or-parser-policy-differs'))):
+            with self.subTest(changes=changes, duplicate=duplicate, data=data), tempfile.TemporaryDirectory() as root:
+                path = Path(root) / 'staged.zip'
+                snapshot = dict(schemaVersion=1, evidenceScope='actual-staged-files', tailBytesRetained=True,
+                                files=[base | changes])
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr(name, data)
+                    archive.writestr(name + '.1', b'{}\n')
+                    archive.writestr('log-export-snapshot.json', json.dumps(snapshot | {'files': [base, base]}
+                                     if duplicate else snapshot))
+                view = audit_zip(path, {'baseEvents': []})['commonEvidence']['tdpDetailStagedParseComparison']
+                self.assertEqual((view['state'], view.get('reason')), expected)
+                if expected[0] == 'counts-agree':
+                    self.assertEqual((view['staged']['invalidRows'], view['retained']['invalidRows']), (1, 1))
+
+    def test_tdp_unavailable_digest_requires_consistent_copy_receipt(self):
+        from log_lane_audit import tdp_detail_source_digest_evidence
+        limit = 8 * 1024 * 1024
+        base = dict(schema=1, scope='original-shared-copy-calls-only', stage='copied', copyComplete=True,
+                    sourceSizeKnown=True, sourceBytesAtOpen=limit, successfulReadBytes=limit,
+                    successfulWriteBytes=limit, tdpDetailWriterBoundary='captured-under-writer-lock')
+        oversized = dict(sourceBytesAtOpen=limit + 1, successfulReadBytes=limit + 1, successfulWriteBytes=limit + 1)
+        for state, updates, expected in (
+                ('unavailable', {}, 'unavailable'),
+                ('unavailable', dict(stage='destination-write', copyComplete=False, successfulWriteBytes=1), 'unavailable'),
+                ('size-limit', oversized, 'size-limit'),
+                ('size-limit', {}, 'invalid-witness'),
+                ('unavailable', oversized, 'invalid-witness'),
+                ('unavailable', dict(stage='destination-open', copyComplete=False), 'invalid-witness'),
+                ('unavailable', dict(successfulWriteBytes=1), 'invalid-witness'),
+                ('unavailable', dict(tdpDetailWriterBoundary='source-open-failed'), 'invalid-witness')):
+            with self.subTest(state=state, updates=updates):
+                copy = dict(base, sourceReadDigest={'state': state}) | updates
+                document = {'files': [{'entry': 'tdp-detail.log', 'copyObservation': copy}]}
+                result = tdp_detail_source_digest_evidence(document, [], None, snapshot_status='selected')
+                self.assertEqual(result['state'], expected)
+                if expected != 'invalid-witness':
+                    self.assertEqual(result['copyStage'], copy['stage'])
+                    self.assertIs(result['copyComplete'], copy['copyComplete'])
+                    self.assertEqual(result['sourceBytesAtOpen'], copy['sourceBytesAtOpen'])
+                self.assertNotIn('invalidRowsMatchedToSourceRead', result)
+
+    def test_tdp_source_read_digest_reports_why_comparison_is_unavailable(self):
+        name = 'tdp-detail.log'
+        cases = ((None, 'snapshot-unavailable'),
+                 ({}, 'snapshot-file-receipts-unavailable'),
+                 ({'files': []}, 'copy-receipt-missing'),
+                 ({'files': [{'entry': name}, {'entry': name}]}, 'copy-receipt-ambiguous'),
+                 ({'files': [{'entry': name}]}, 'copy-observation-unavailable'),
+                 ({'files': [{'entry': name, 'copyObservation': {}}]}, 'source-read-digest-not-reported'))
+        with tempfile.TemporaryDirectory() as root:
+            for index, (document, expected) in enumerate(cases):
+                with self.subTest(expected=expected):
+                    archive = Path(root) / f'{index}.zip'
+                    with zipfile.ZipFile(archive, 'w') as z:
+                        z.writestr(name, b'{"event":"partial\n')
+                        if document is not None:
+                            z.writestr('log-export-snapshot.json', json.dumps(document))
+                    result = audit_zip(archive, {'baseEvents': []})
+                    digest = result['commonEvidence']['tdpDetailSourceReadDigest']
+                    self.assertEqual(digest['state'], expected)
+                    self.assertNotIn('invalidRowsMatchedToSourceRead', digest)
+                    self.assertEqual(len(result['coverageWarnings']), 1)
+
+    def test_tdp_source_read_digest_distinguishes_equal_size_content(self):
+        from unittest.mock import patch
+        original = b'{"event":"original\n{}\n'
+        name = 'tdp-detail.log'
+        size = len(original)
+        copy = dict(schema=1, scope='original-shared-copy-calls-only', stage='copied', copyComplete=True,
+                    sourceSizeKnown=True, sourceBytesAtOpen=size, successfulReadBytes=size,
+                    successfulWriteBytes=size, tdpDetailWriterBoundary='captured-under-writer-lock',
+                    sourceReadDigest=dict(state='reported', sha256=hashlib.sha256(original).hexdigest()))
+        with tempfile.TemporaryDirectory() as root:
+            for index, (retained, expected) in enumerate(((original, 'matches'),
+                    (original.replace(b'original', b'modified'), 'differs'), (b'{}\n', 'retained-size-differs'),
+                    (original, 'member-read-failed'))):
+                archive = Path(root) / f'{index}.zip'
+                with zipfile.ZipFile(archive, 'w') as z:
+                    z.writestr(name, retained)
+                    z.writestr(name + '.1', original * 2)
+                    z.writestr('log-export-snapshot.json', json.dumps(dict(files=[dict(entry=name, copyObservation=copy)])))
+                read_calls = []
+                read = zipfile.ZipFile.read
+
+                def counted(z, member, *args, **kwargs):
+                    if getattr(member, 'filename', member) == name:
+                        read_calls.append(name)
+                        if expected == 'member-read-failed':
+                            raise zipfile.BadZipFile('fixture CRC failure')
+                    return read(z, member, *args, **kwargs)
+
+                with patch.object(zipfile.ZipFile, 'read', counted):
+                    view = audit_zip(archive, {'baseEvents': []})['commonEvidence']['tdpDetailSourceReadDigest']
+                self.assertEqual(view['state'], expected)
+                self.assertEqual(read_calls, [name])
+                self.assertEqual(view.get('invalidRowsMatchedToSourceRead'), 1 if expected == 'matches' else None)
+
+    def test_tdp_detail_malformed_context_uses_the_immediate_physical_row(self):
+        damaged = b'{"event":"tdp.route-selected\n'
+        data = damaged + b'{"event":"tdp.route-selected"}\n{}oops\n\n{}\n' + damaged.replace(b'\n', b'\r\n') + damaged
+        detail = 'tdp-detail.log.1'
+        with tempfile.TemporaryDirectory() as root:
+            archive = Path(root) / 'tdp.zip'
+            with zipfile.ZipFile(archive, 'w') as z:
+                for name in (detail, 'nested/' + detail, 'tdp.log'):
+                    z.writestr(name, data)
+            report = audit_zip(archive, {'baseEvents': []})
+        views = {f['file']: f['tdpDetailMalformedContext'] for f in report['files']
+                 if 'tdpDetailMalformedContext' in f}
+        self.assertEqual(list(views), [detail])
+        observations = views[detail]['observations']
+        self.assertEqual([(row['line'], row['syntaxShape'], row['nextPhysicalRowState']) for row in observations], [
+            (1, 'unterminated-json-string', 'following-row-parsed-as-object'),
+            (3, 'other-json-syntax-error', 'following-row-not-parsed-as-object'),
+            (6, 'other-json-syntax-error', 'following-row-not-parsed-as-object'),
+            (7, 'unterminated-json-string', 'no-following-physical-row')])
+        self.assertEqual(observations[0]['rawLineSha256'], observations[-1]['rawLineSha256'])
+        self.assertEqual(views[detail]['syntaxShapeCounts'], {'unterminated-json-string': 2, 'other-json-syntax-error': 2})
+        self.assertEqual(views[detail]['repeatedRawLineHashes'], {observations[0]['rawLineSha256']: 2})
+        self.assertNotIn('threeLineWindow', observations[0])
+        self.assertNotIn('threeLineWindow', observations[-1])
+        physical = data.splitlines(keepends=True)
+        expected = b''.join(physical[1:4])
+        self.assertEqual(observations[1]['threeLineWindow'], dict(byteOffset=len(physical[0]),
+            byteLength=len(expected), sha256=hashlib.sha256(expected).hexdigest()))
+        self.assertEqual(report['violations'], [])
+
+    def test_tdp_timestamp_parser_offsets_use_original_member_bytes(self):
+        from log_lane_audit import load_rows, tdp_detail_malformed_context
+
+        first = b'\xef\xbb\xbf{"note":"\xe4\xb8\xad","time":"2026-11-'
+        second = b'{"event":"tdp.route-selected","timeWithOffse'
+        third = b'{"event":"tdp.route-selected","message":"timeWithOffse'
+        data = b'\n'.join((first, second, third)) + b'\n'
+        rows, quality = load_rows(data, compact_quality=True)
+        view = tdp_detail_malformed_context(data, rows, quality)
+        one, two, three = view['observations']
+        self.assertEqual(one['parserByteOffset'], first.index(b'"2026'))
+        self.assertEqual(one['timestampToken'], {'state': 'value-after-field-label', 'label': 'time'})
+        self.assertEqual(two['parserByteOffset'], len(first) + 1 + second.index(b'"timeWithOffse'))
+        self.assertEqual(two['timestampToken'], {'state': 'incomplete-field-label-prefix', 'candidate': 'timeWithOffset'})
+        self.assertNotIn('timestampToken', three)
+
+    def test_tdp_crlf_supplement_preserves_raw_error_and_original_offsets(self):
+        from log_lane_audit import load_rows, tdp_detail_malformed_context
+
+        prefix = b'\xef\xbb\xbf{"note":"\xe4\xb8\xad","time":"2026'
+        crlf = prefix + b'\r\n'
+        interior_cr = b'{"time":"2026\rbroken\r\n'
+        lf = b'{"time":"2026\n'
+        data = crlf + interior_cr + lf
+        rows, quality = load_rows(data, compact_quality=True)
+        view = tdp_detail_malformed_context(data, rows, quality)
+        one, two, three = view['observations']
+        self.assertEqual(one['lineEnding'], 'CRLF')
+        self.assertEqual(one['syntaxShape'], 'other-json-syntax-error')
+        self.assertEqual(one['parserByteOffset'], len(prefix))
+        self.assertEqual(one['rawLineSha256'], hashlib.sha256(crlf[:-1]).hexdigest())
+        self.assertEqual(one['syntaxWithoutDelimiterCr'], dict(syntaxShape='unterminated-json-string',
+            parserByteOffset=prefix.index(b'"2026'),
+            timestampToken={'state': 'value-after-field-label', 'label': 'time'}))
+        self.assertEqual(two['parserByteOffset'], len(crlf) + interior_cr.index(b'\r'))
+        self.assertNotIn('syntaxWithoutDelimiterCr', two)
+        self.assertEqual(three['lineEnding'], 'LF')
+        self.assertNotIn('syntaxWithoutDelimiterCr', three)
+        self.assertEqual(view['syntaxShapeCounts'], {'other-json-syntax-error': 2, 'unterminated-json-string': 1})
+
+    def test_tdp_syntax_coverage_excludes_other_invalid_kinds_and_unterminated_tail(self):
+        from log_lane_audit import cross_archive_tdp_malformed_content
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'mixed.zip'
+            for syntax_count in (1, 35):
+                with self.subTest(syntax_count=syntax_count):
+                    payload = (b'\xff\n' * 20 + b'{"time":"cut\n' * syntax_count +
+                               b'{"key":1,"key":2}\n' * 20 + b'{"time":"tail')
+                    with zipfile.ZipFile(path, 'w') as archive:
+                        archive.writestr('tdp-detail.log', payload)
+                    result = audit_zip(path, {'baseEvents': []})
+                    view = result['files'][0]['tdpDetailMalformedContext']
+                    count = len(view['observations'])
+                    self.assertEqual(count, 1)
+                    self.assertEqual(view['syntaxRowCoverage'], dict(observed=syntax_count, listed=count,
+                                                                     notListed=syntax_count - count))
+                    self.assertGreater(view['rowsNotListed'], view['syntaxRowCoverage']['notListed'])
+                    cohort = cross_archive_tdp_malformed_content([result, result])
+                    self.assertEqual(cohort['syntaxRowCoverageAcrossConsistentContents'], view['syntaxRowCoverage'])
+
+    def test_tdp_malformed_cohort_groups_exact_content_but_keeps_member_occurrences(self):
+        import warnings
+        from log_lane_audit import cross_archive_tdp_malformed_content
+
+        bad = b'{"event":"tdp.route-selected'
+        content = bad + b'\n' + bad + b'\n'
+        different = content + b'{}\n'
+        with tempfile.TemporaryDirectory() as root:
+            first, second = Path(root) / 'first.zip', Path(root) / 'second.zip'
+            with zipfile.ZipFile(first, 'w') as archive:
+                archive.writestr('tdp-detail.log.1', content)
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', UserWarning)
+                    archive.writestr('tdp-detail.log.1', content)
+            with zipfile.ZipFile(second, 'w') as archive:
+                archive.writestr('tdp-detail.log', content)
+                archive.writestr('tdp-detail.log.1', different)
+            inputs = [audit_zip(path, {'baseEvents': []}) for path in (first, second)]
+        view = cross_archive_tdp_malformed_content([*inputs, inputs[0]])
+        self.assertEqual((view['memberCopies'], view['unidentifiedCopies'], view['distinctMemberContents'],
+                          view['listedRowsAcrossConsistentContents']), (4, 0, 2, 4))
+        group = next(group for group in view['contents'] if group['memberSha256'] == hashlib.sha256(content).hexdigest())
+        self.assertEqual(len(group['copies']), 3)
+        self.assertEqual(len({(copy['zipSha256'], copy['file'], copy['archiveEntryOccurrence'])
+                              for copy in group['copies']}), 3)
+        for copy in group['copies']:
+            if copy['file'] == 'tdp-detail.log':
+                self.assertEqual(copy['stageEvidence']['sameBytesWitnessedAt'], ['retained-member'])
+            else:
+                self.assertEqual(copy['stageEvidence'], {'state': 'active-member-receipts-not-applicable'})
+        self.assertEqual([(row['byteOffset'], row['byteLength']) for row in group['observations']],
+                         [(0, len(bad)), (len(bad) + 1, len(bad))])
+
+    def test_root_tdp_and_rotated_detail_keep_raw_with_context_projection(self):
+        first = dict(event='tdp.helper-start', schemaVersion=1, route='daemon', source='schedule',
+                     operationId='tdp:123:1', requestPowerGeneration=6, powerGeneration=7, helperStartContextV1=1)
+        second = dict(first, route='cli', operationId='native:58-4')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'helper.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('tdp.log', json.dumps(first)+'\n')
+                archive.writestr('tdp-detail.log.1', json.dumps(second)+'\n')
+                for unrelated in ('others/tdp.log', 'tdp.log.pending', 'native-lifecycle.log'):
+                    archive.writestr(unrelated, json.dumps(first)+'\n')
+            found = [r for r in iter_ai_records(path) if 'tdpHelperStartContext' in r]
+        self.assertCountEqual([r['value'] for r in found], [first, second])
+        for r in found:
+            self.assertEqual(r['tdpHelperStartContext']['restoredFields'], dict(owner='YMCC-parent',
+                machineIdentitySource='existing-native-startup-cache', processStarted=False,
+                hardwareCommandReturned='not-observed', readbackMatched='not-observed'))
+
+    def test_strict_version_route_field_conflicts_and_untagged_rows(self):
+        from ai_log_reader import tdp_helper_start_context_projection as project
+        row = dict(event='tdp.helper-start', schemaVersion=1, route='daemon', helperStartContextV1=1)
+        for extra in (dict(helperStartContextV1=True), dict(helperStartContextV1=1.0), dict(helperStartContextV1='1'),
+                      dict(schemaVersion=True), dict(schemaVersion=2), dict(route='msi-g3e-wmi'), dict(route=[])):
+            self.assertEqual(project({**row, **extra}), {'state': 'invalid-envelope'})
+        for field in ('owner', 'machineIdentitySource', 'processStarted', 'hardwareCommandReturned', 'readbackMatched'):
+            self.assertEqual(project(dict(row, **{field: None})),
+                             {'state': 'conflicting-inline-fields', 'fields': [field]})
+        self.assertIsNone(project(dict(row, event='tdp.helper-result')))
+        self.assertIsNone(project({k: v for k, v in row.items() if k != 'helperStartContextV1'}))
+
+
+class TdpAmdFailureReceiptTests(unittest.TestCase):
+    @staticmethod
+    def sample():
+        scope = 'StrixHalo_PM_table_limit_fields_only'
+        amd = dict(schemaVersion=1, vendor='amd', unit='w', hardwareCommandReturned=True, readbackMatched=False,
+                   physicalPowerVerified=False, verificationScope=scope, readbackState='mismatch', reason='amd_tdp_readback_mismatch',
+                   requestedLimitsW=dict(stapm=120, fast=120, slow=120), observedLimitsW=dict(stapm=100.0, fast=100.0, slow=100.0))
+        result = dict(event='tdp.helper-result', schemaVersion=1, pid=37, runId='ymcc:37:123', operationId='tdp:1795456714627:92',
+                      requestedW=120, source='schedule', route='daemon', powerGeneration=8, requestPowerGeneration=8,
+                      requestId='37-4', responseRequestId='37-4', helperCommandReturned=True, hardwareCommandReturned=True,
+                      readbackMatched=False, verificationScope=scope, helperResult=dict(amdObservation=amd), ok=False, rc=6,
+                      stale=False, ignored=False, error='amd_tdp_readback_mismatch: test', time='result', monotonicTick=1)
+        echo = {key: result[key] for key in ('schemaVersion', 'pid', 'runId', 'operationId', 'requestedW', 'source', 'route', 'powerGeneration', 'error')}
+        echo.update(event='tdp.failed', hardwareCommandReturned='not-observed', readbackMatched='not-observed', processStarted=False)
+        return result, dict(result, event='tdp.failed', time='failed', monotonicTick=2), echo
+
+    def test_pair_and_text_echo_stay_in_member_and_backoff_is_separate(self):
+        result, failed, echo = self.sample()
+        backoff = dict(echo, operationId='tdp:1795456714627:93', source='autofloat', error='TDP hardware write is in backoff')
+        invalid = dict(backoff, hardwareCommandReturned=True)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'tdp.zip'
+            encode = lambda items: ''.join(json.dumps(row) + '\n' for row in items)
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('tdp.log.1', 'bad\n' + encode([result, failed, echo, backoff, invalid]))
+                archive.writestr('tdp.log', encode([result]))
+                archive.writestr('tdp-detail.log', encode([failed]))
+                archive.writestr('nested/tdp.log', encode([result, failed]))
+            report = audit_zip(path, {'baseEvents': []})
+        views = {row['file']: row['tdpAmdFailureReceiptEvidence'] for row in report['files'] if 'tdpAmdFailureReceiptEvidence' in row}
+        view = views['tdp.log.1']
+        self.assertEqual(view['rowsByClass'], {'structured-helper-result': 1, 'structured-failure': 1,
+                         'mismatch-text-no-command-observed': 1, 'backoff-text-no-command-observed': 1,
+                         'backoff-shape-unverified': 1})
+        self.assertEqual((view['requestGroupsByClass'], view['textEchoCandidates'], view['backoffRowsBySource']),
+                         ({'same-request-pair': 1}, 1, {'autofloat': 1}))
+        self.assertEqual((view['requestGroupExamples'][0]['lines'], view['requestGroupExamples'][0]['textEchoCandidateLine']), ([2, 3], 4))
+        self.assertFalse(view['physicalPowerVerified'])
+        self.assertFalse(view['writerLifetimeVerified'])
+        self.assertEqual([views[name]['requestGroupsByClass'] for name in ('tdp.log', 'tdp-detail.log')], [{'single-structured-receipt': 1}] * 2)
+        self.assertNotIn('nested/tdp.log', views)
+        self.assertEqual(report['violations'], [])
+
+    def test_duplicates_conflicts_unknown_context_and_stale_rows_never_make_pair(self):
+        from log_lane_audit import tdp_amd_failure_receipt_evidence
+        result, failed, echo = self.sample()
+        for changed in (dict(failed, responseRequestId='37-5'), dict(failed, stale=True),
+                        dict(failed, powerGeneration=9), dict(failed, requestedW=121)):
+            view = tdp_amd_failure_receipt_evidence(list(enumerate([result, changed, echo], 1)))
+            self.assertEqual(view['requestGroupsByClass'], {'ambiguous-or-conflicting': 1})
+            self.assertEqual(view['textEchoCandidates'], 0)
+        for items in ([result, result, failed], [failed, result]):
+            self.assertEqual(tdp_amd_failure_receipt_evidence(list(enumerate(items, 1)))['requestGroupsByClass'],
+                             {'ambiguous-or-conflicting': 1})
+        view = tdp_amd_failure_receipt_evidence(list(enumerate([result, dict(failed, runId='ymcc:37:456'), echo], 1)))
+        self.assertEqual(view['requestGroupsByClass'], {'single-structured-receipt': 2})
+        self.assertEqual(view['textEchoCandidates'], 0)
+        conflicting = dict(failed, operationId='tdp:1795456714627:93')
+        view = tdp_amd_failure_receipt_evidence(list(enumerate([result, failed, conflicting, echo], 1)))
+        self.assertEqual(view['requestGroupsByClass'], {'ambiguous-or-conflicting': 2})
+        self.assertEqual(view['textEchoCandidates'], 0)
+
+
+class TdpAutofloatLaneTests(unittest.TestCase):
+    def test_tdp_summary_only_member_distinguishes_append_claims(self):
+        base = dict(event='tdp.failure-summary', firstOperationId='tdp:1:1', repeatCount=32,
+                    failureWitnessScope='successful-resident-stream-append;not-storage-durability')
+        first = dict(base, firstRetainedObservation=1, firstRetainedOperationId='tdp:1:1',
+                     rawFirstError='retained-in-first-base-record')
+        second = dict(base, firstRetainedObservation=32, firstRetainedOperationId='tdp:1:32',
+                      rawFirstError='reoffered-base-record')
+        no_append = dict(base, firstRetainedObservation=None, firstRetainedOperationId=None,
+                         rawFirstError='base-record-write-not-confirmed')
+        rows = [first, second, no_append, dict(event=base['event']), dict(first, firstRetainedObservation=True),
+                dict(first, firstRetainedOperationId='tdp:1:2'), dict(second, firstRetainedObservation=33),
+                dict(no_append, repeatCount=31)]
+        payload = ''.join(json.dumps(row) + '\n' for row in rows)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'tdp-summary.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('tdp.log.1', payload)
+                archive.writestr('nested/tdp.log.1', payload)
+            report = audit_zip(path, {'baseEvents': []})
+        self.assertEqual(report['violations'], [])
+        views = [f for f in report['files'] if 'tdpAutofloatLaneEvidence' in f]
+        self.assertEqual([f['file'] for f in views], ['tdp.log.1'])
+        view = views[0]['tdpAutofloatLaneEvidence']['failureSummaryAppendClaims']['byState']
+        self.assertEqual({k: v['exampleLines'] for k, v in view.items()}, {
+            'reported-first-append': [1], 'reported-reoffered-append': [2], 'append-not-confirmed': [3],
+            'legacy-or-unreported': [4], 'unverified': [5, 6, 7, 8]})
+
+    def test_tdp_invalid_result_fields_preserve_failure_and_lane_verdicts(self):
+        row = dict(event='tdp.completed', schemaVersion=1, source='autofloat', pid=37,
+                   runId='ymcc:37:123', operationId='tdp:1:1')
+        rows = [dict(row, rc=None, ok=False), dict(row, ok=1), dict(row, rc=0.0, ok=None),
+                dict(row, rc=True, operationId='bad'), row, dict(row, rc=7, ok=False)]
+        encoded = [(json.dumps(r) + '\n').encode() for r in rows]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'result-fields.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('tdp-detail.log.1', b''.join(encoded))
+            report = audit_zip(path, {'baseEvents': []})
+        self.assertEqual(report['violations'], [])
+        evidence = report['files'][0]['tdpAutofloatLaneEvidence']
+        self.assertEqual(evidence['counts'], {'explicit-failure': 2, 'unverified': 3, 'routine-detail': 1})
+        self.assertEqual(evidence['invalidResultFields']['byFieldCombination'], {
+            field: dict(rows=1, rawRowBytes=len(encoded[index]), exampleLines=[index + 1])
+            for index, field in enumerate(('rc', 'ok', 'rc+ok'))})
+
+    def test_explicit_failure_witness_and_repeat_route_in_both_directions(self):
+        row = dict(event='tdp.failed', schemaVersion=1, source='autofloat', pid=37,
+                   runId='ymcc:37:123', operationId='tdp:1795456714627:92')
+        first = dict(row, repeatCount=1, failureWitness='first-observation')
+        reoffer = dict(row, repeatCount=32, failureWitness='reoffered-after-unconfirmed-append')
+        repeat = dict(row, repeatCount=64, failureRepeatAfterRetainedObservation=32)
+        legacy = dict(row, repeatCount=64)
+        conflict = dict(repeat, failureWitness='first-observation')
+        bad = [dict(repeat, failureRepeatAfterRetainedObservation=value) for value in (True, 0, 32.0, 64, None)]
+        bad += [dict(repeat, repeatCount=True), dict(repeat, runId='ymcc:38:123'), dict(first, repeatCount=2)]
+        helper = dict(repeat, event='tdp.helper-result', rc=7)
+        success = dict(helper, rc=0, ok=True)
+        other = [dict(repeat, source='schedule'), dict(repeat, event=['tdp.failed']), success]
+
+        def encode(rows):
+            return b''.join((json.dumps(item) + '\r\n').encode() for item in rows)
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'tdp.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=37\n')
+                archive.writestr('tdp.log.1', b'bad\n' + encode([repeat, first, reoffer, legacy, conflict, helper, *bad, *other]))
+                archive.writestr('tdp-detail.log.previous', encode([repeat, first, reoffer, legacy, helper, *other]))
+                archive.writestr('tdp.1.log', encode([repeat]))
+                archive.writestr('tdp-detail.prev.log', encode([first]))
+                archive.writestr('nested/tdp-detail.prev.log', encode([first]))
+                archive.writestr('tdp-detail.log.pending', encode([first]))
+                archive.writestr('nested/tdp.log', encode([repeat]))
+            report = audit_zip(path, {'baseEvents': []})
+        hits = {(item['file'], item['event'], item['witnessState']): (item['exampleLines'], item['rawRowBytes'])
+                for item in report['violations'] if item['kind'] in ('tdp-failure-repeat-in-low', 'tdp-failure-witness-in-detail')}
+        self.assertEqual(hits, {('tdp.log.1', 'tdp.failed', 'detail-repeat'): ([2], len(encode([repeat]))),
+                                ('tdp.log.1', 'tdp.helper-result', 'detail-repeat'): ([7], len(encode([helper]))),
+                                ('tdp.1.log', 'tdp.failed', 'detail-repeat'): ([1], len(encode([repeat]))),
+                                ('tdp-detail.prev.log', 'tdp.failed', 'resident-first'): ([1], len(encode([first]))),
+                                ('tdp-detail.log.previous', 'tdp.failed', 'resident-first'): ([2], len(encode([first]))),
+                                ('tdp-detail.log.previous', 'tdp.failed', 'resident-reoffer'): ([3], len(encode([reoffer])))})
+        views = {file['file']: file['tdpAutofloatLaneEvidence']['failureWitnessRouting']['counts']
+                 for file in report['files'] if 'tdpAutofloatLaneEvidence' in file}
+        self.assertEqual(views['tdp.log.1'], {'detail-repeat': 2, 'resident-first': 1, 'resident-reoffer': 1,
+                                             'unmarked': 1, 'unverified': 1 + len(bad)})
+        self.assertEqual(views['tdp-detail.log.previous'], {'detail-repeat': 2, 'resident-first': 1,
+                                                           'resident-reoffer': 1, 'unmarked': 1})
+        self.assertNotIn('nested/tdp.log', views)
+
+    def test_root_rotations_detect_raw_steps_without_relabeling_terminals(self):
+        row = dict(event='tdp.lifecycle', schemaVersion=1, source='autofloat', pid=37,
+                   runId='ymcc:37:123', operationId='tdp:1795456714627:92', phase='ready')
+        helper = dict(row, event='tdp.helper-result', rc=0, ok=True)
+        completed = dict(row, event='tdp.completed')
+        unknown_or_other = [dict(row, source='schedule'), dict(row, schemaVersion=True),
+                            dict(row, runId='ymcc:38:123'), dict(row, operationId=''),
+                            dict(row, event='tdp.unknown'), dict(row, stale=True),
+                            dict(helper, rc=0.0), dict(helper, ok=1), dict(helper, rc=7), dict(helper, ok=False),
+                            dict(row, event='tdp.failed'), dict(row, event='tdp.skipped'),
+                            dict(row, event='tdp.unverified'), dict(row, event='tdp.runtime-identity')]
+        summary = dict(event='tdp.autofloat-summary', pid=37, runId=row['runId'], completedCount=32,
+                       lastOperationId=row['operationId'], verificationScope='software-receipts-only-not-continuous-power-proof')
+        negative_summary = dict(summary, completedCount=33)
+
+        def encode(rows):
+            return b''.join((json.dumps(item)+'\r\n').encode() for item in rows)
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'tdp.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('YeManCC-export-manifest.txt', 'processId=37\n')
+                archive.writestr('tdp.log.1', b'bad\n'+encode([row, *unknown_or_other, helper, completed, summary, negative_summary]))
+                archive.writestr('tdp-detail.log', encode([row, helper, completed]))
+                archive.writestr('nested/tdp.log', encode([row]))
+            report = audit_zip(path, {'baseEvents': []})
+        hits = {item['event']: item for item in report['violations'] if item['kind'] == 'tdp-autofloat-step-in-low'}
+        self.assertEqual({key: value['exampleLines'] for key, value in hits.items()},
+                         {'tdp.lifecycle': [2], 'tdp.helper-result': [17], 'tdp.completed': [18]})
+        for hit in hits.values():
+            self.assertEqual((hit['file'], hit['archiveEntryOccurrence'], hit['counts']['currentPidMatch']), ('tdp.log.1', 0, 1))
+            self.assertFalse(hit['writerLifetimeVerified'])
+        evidence = {file['file']: file['tdpAutofloatLaneEvidence'] for file in report['files'] if 'tdpAutofloatLaneEvidence' in file}
+        self.assertEqual(evidence['tdp.log.1']['counts'], {'routine-detail': 3, 'unverified': 6, 'reported-nonroutine-disposition': 1,
+                         'explicit-failure': 2, 'protected-event': 4, 'completion-summary': 1, 'unverified-summary': 1})
+        self.assertEqual(evidence['tdp-detail.log']['counts'], {'routine-detail': 3})
+        self.assertNotIn('nested/tdp.log', evidence)
+
+    def test_tdp_operation_id_bounds_apply_to_routing_and_receipt_join(self):
+        from log_lane_audit import tdp_autofloat_lane_state, tdp_logged_operation
+        row = dict(event='tdp.lifecycle', schemaVersion=1, source='autofloat', pid=37, runId='ymcc:37:123')
+        for operation, valid in (('tdp:0:1', True), ('tdp:8640000000000000:9007199254740991', True),
+                                 ('tdp:8640000000000001:1', False), ('tdp:1:9007199254740992', False),
+                                 ('tdp:01:1', False), ('tdp:1:01', False), ('tdp:1:0', False)):
+            with self.subTest(operation=operation):
+                candidate = dict(row, operationId=operation)
+                self.assertEqual(tdp_autofloat_lane_state(candidate), 'routine-detail' if valid else 'unverified')
+                self.assertEqual(tdp_logged_operation(candidate), (37, 'ymcc:37:123', operation) if valid else None)
+
+    def test_tdp_nonroutine_disposition_is_visible_without_historical_violation(self):
+        row = dict(event='tdp.completed', schemaVersion=1, source='autofloat', pid=37,
+                   runId='ymcc:37:123', operationId='tdp:1:1')
+        rows = [dict(row, stale=True), dict(row, ignored=True), dict(row, outcomeUnknown=True),
+                dict(row, error='failed without rc'), dict(row, ignored=1), dict(row, outcomeUnknown=None),
+                dict(row, stale=True, operationId='bad'), dict(row, ignored=True, rc=1)]
+        raw = ''.join(json.dumps(item) + '\n' for item in rows)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'disposition.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('tdp.log', raw)
+                archive.writestr('tdp-detail.log.1', raw)
+            report = audit_zip(path, {'baseEvents': []})
+        self.assertEqual(report['violations'], [])
+        for entry in report['files']:
+            evidence = entry['tdpAutofloatLaneEvidence']
+            self.assertEqual(evidence['counts'], {'reported-nonroutine-disposition': 4, 'unverified': 3, 'explicit-failure': 1})
+            self.assertEqual(evidence['exampleLinesByClass']['reported-nonroutine-disposition'], [1, 2, 3, 4])
+
+
+class VirtualJournalWriterCopiesTests(unittest.TestCase):
+    def test_writer_projection_keeps_raw_and_rejects_invalid_or_conflicting_fields(self):
+        from ai_log_reader import payload_records, virtual_journal_writer_copies as project
+
+        row = dict(event='virtual-adaptation-witness', schema='ymcc.model-adaptation/1', writerPid=17,
+                   writerProcessCreation100ns='18446744073709551615', journalWriterCopiesV1=1)
+        restored = {'state': 'restorable', 'restoredFields': {
+            'writerInstanceId': 'native:17:18446744073709551615', 'writerIdentityStatus': 'pid-and-process-creation-known'}}
+        self.assertEqual(project(row), restored)
+        for fields in ({'writerPid': True}, {'writerPid': 0}, {'writerPid': 1 << 32},
+                       {'writerProcessCreation100ns': None}, {'writerProcessCreation100ns': '017'},
+                       {'writerProcessCreation100ns': '18446744073709551616'}, {'writerProcessCreation100ns': '١'},
+                       {'journalWriterCopiesV1': True}, {'journalWriterCopiesV1': 1.0}):
+            self.assertEqual(project({**row, **fields}), {'state': 'invalid-envelope'})
+        self.assertEqual(project({**row, 'writerInstanceId': None}),
+                         {'state': 'conflicting-inline-fields', 'fields': ['writerInstanceId']})
+        self.assertIsNone(project({**row, 'event': 'model-adaptation-unique'}))
+        self.assertIsNone(project({k: v for k, v in row.items() if k != 'journalWriterCopiesV1'}))
+        raw = (json.dumps(row) + '\n').encode()
+        for name in ('virtual-adaptation.log', 'virtual-adaptation-session.jsonl', 'nested/virtual-adaptation.log'):
+            evidence, = payload_records(name, raw, 1, 'json-lines')
+            self.assertEqual(evidence['value'], row)
+            self.assertEqual(evidence.get('virtualJournalWriterCopies'), restored if name == 'virtual-adaptation.log' else None)
+
+
 class AiReaderTests(unittest.TestCase):
+    def test_battery_get_pairs_respect_clock_identity_and_member_boundaries(self):
+        import warnings
+
+        def row(event, stamp, pid=4, build='build-a', **detail):
+            if event == 'request-result':
+                detail = {'ok': False, 'elapsedMs': 1, **detail}
+            return json.dumps(dict(event=event, schema=1, pid=pid, build=build,
+                                   time='2026-11-27T01:13:' + stamp,
+                                   detail={'operation': 'get', **detail})).encode('ascii') + b'\r\n'
+
+        def pair(begin, end, **fields):
+            return row('request-start', begin, **fields) + row('request-result', end, **fields)
+
+        first = pair('01.000', '01.010')
+        boundary = pair('01.260', '01.261')
+        too_late = pair('01.512', '01.513')
+        reversed_clock = pair('01.400', '01.410')
+        too_early_result = pair('01.421', '01.420')
+        mixed_pid = row('request-start', '01.422') + row('request-result', '01.423', pid=5)
+        mixed_build = row('request-start', '01.424') + row('request-result', '01.425', build='build-b')
+        gap = row('request-start', '01.430') + b'{bad\r\n' + row('request-result', '01.431')
+        unsupported = pair('01.432', '01.433', operation='refresh')
+        unknown = row('request-start', '01.440') + row('request-result', '01.441', ok='false').rstrip(b'\r\n')
+
+        with tempfile.TemporaryDirectory() as directory, warnings.catch_warnings():
+            warnings.simplefilter('ignore', UserWarning)
+            path = Path(directory) / 'battery.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('battery-charge-client.log', first + boundary + too_late + reversed_clock +
+                                 too_early_result + mixed_pid + mixed_build + gap + unsupported + unknown)
+                archive.writestr('battery-charge-client.previous.log', row('request-start', '01.450'))
+                archive.writestr('battery-charge-client.previous.log', row('request-result', '01.451'))
+                archive.writestr('nested/battery-charge-client.log', first + boundary)
+                archive.writestr('battery-charge-host.log', first + boundary)
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            report = audit_zip(path, {'baseEvents': []})
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+
+        views = {(item['file'], item['archiveEntryOccurrence']): item['batteryChargeReadCadence']
+                 for item in report['files'] if 'batteryChargeReadCadence' in item}
+        self.assertEqual(set(views), {('battery-charge-client.log', 0), ('battery-charge-client.previous.log', 0),
+                                      ('battery-charge-client.previous.log', 1)})
+        view = views[('battery-charge-client.log', 0)]
+        self.assertEqual((view['startRows'], view['resultRows'], view['adjacentPairs']), (9, 9, 5))
+        self.assertEqual(view['pairedResultOutcomes'], dict(ok=0, failed=4, unknown=1))
+        self.assertEqual((view['closeSuccessorPairs'], view['closeSuccessorRawBytes']), (1, len(boundary)))
+        self.assertEqual(view['examples'], [dict(previousResultLine=2, startLine=3, resultLine=4, localClockGapMs=250)])
+        self.assertEqual([views[('battery-charge-client.previous.log', n)]['adjacentPairs'] for n in range(2)], [0, 0])
+        self.assertFalse(view['callerInferred'] or view['writerLifetimeVerified'] or view['periodicSamplingInferred'])
+        self.assertEqual(report['violations'], [])
+
+    def test_battery_get_sources_require_matching_allowlisted_tags(self):
+        def row(index, result, **extra):
+            detail = dict(operation='get', **extra)
+            if result:
+                detail.update(ok=False, elapsedMs=1)
+            return (json.dumps(dict(event='request-result' if result else 'request-start', schema=1,
+                                    pid=1, build='fixture', time=f'2026-11-27T01:13:10.{index:03}', detail=detail))+'\n')
+
+        pairs = [('settings-edge', 'settings-edge'), ('settings-poll', 'settings-poll'),
+                 ('settings-retry', 'settings-retry'), ('boot-capture', 'boot-capture'),
+                 ('boot-preflight', 'boot-preflight'), ('settings-retry', 'settings-poll'),
+                 ('boot-capture', None), (None, 'boot-preflight'), ('unknown', 'unknown'),
+                 (True, True), (None, None)]
+        data = ''.join(row(i*2+j, j==1, **({'readSource': value} if value is not None else {}))
+                       for i, pair in enumerate(pairs) for j, value in enumerate(pair)).encode()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'charge-sources.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('battery-charge-client.log', data)
+            report = audit_zip(path, {'baseEvents': []})
+        view = report['files'][0]['batteryChargeReadCadence']
+        expected = dict.fromkeys([pair[0] for pair in pairs[:5]], 1)
+        self.assertEqual(view['reportedSources'], dict(adjacentPairs=expected,
+                         closeSuccessorPairs={key: value for key, value in expected.items() if key != 'settings-edge'},
+                         unresolvedTaggedPairs=5, untaggedPairs=1))
+        self.assertEqual(view['adjacentPairs'], len(pairs))
+        self.assertEqual([example.get('readSource') for example in view['examples']],
+                         ['settings-poll', 'settings-retry', 'boot-capture', 'boot-preflight', None, None, None, None])
+        self.assertEqual(report['violations'], [])
+
+    def test_battery_client_identity_is_only_restored_from_its_own_runtime(self):
+        runtime = dict(componentPath='test/component.dll', nativePath='test/ymcc.exe', execution='in-process',
+                       implementation='fixture', sourceId='revision', protocol=2, pollingIntervalMs=60000)
+        host = dict(ok=True, component='YeManBatteryHost', processId=37, version='fixture-module-version')
+        detail = dict(runtime=runtime, hostIdentity=host, hostIdentitySharesRuntimeV1=True, operation='get',
+                      ok=False, reason='unsupported')
+        row = dict(event='request-result', schema=1, detail=detail, pid=37)
+        rows = [row, dict(row, event='request-start'), dict(row, schema=True),
+                dict(row, detail=dict(detail, hostIdentitySharesRuntimeV1=1)),
+                dict(row, detail=dict(detail, hostIdentity=dict(host, protocol=2))),
+                dict(row, detail=dict(detail, runtime=dict(runtime, protocol=True))),
+                dict(row, detail=dict(detail, runtime=dict(runtime, pollingIntervalMs=60000.0))),
+                dict(row, detail=dict(detail, runtime={key: val for key, val in runtime.items() if key != 'nativePath'})),
+                dict(row, detail={key: val for key, val in detail.items() if key != 'hostIdentitySharesRuntimeV1'})]
+        encoded = ''.join(json.dumps(item)+'\r\n' for item in rows).encode()
+        member = 'battery-charge-client.log.1'
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'charge.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                for name in (member, 'battery-charge-host.log', 'nested/'+member):
+                    z.writestr(name, encoded)
+            ids, records = {}, {}
+            for receipt in iter_ai_records(path):
+                if receipt['record'] == 'file_begin':
+                    ids[receipt['fileId']] = receipt['entry']
+                elif receipt['record'] == 'json_record':
+                    records.setdefault(ids[receipt['fileId']], []).append(receipt)
+        field = 'batteryChargeClientIdentity'
+        for name, entries in records.items():
+            self.assertEqual([entry['value'] for entry in entries], rows)
+            if name != member:
+                self.assertTrue(all(field not in entry for entry in entries))
+                continue
+            self.assertEqual(entries[0][field], {'state': 'restorable', 'restoredHostIdentityFields': {
+                'assemblyPath': 'test/component.dll', 'processPath': 'test/ymcc.exe', 'execution': 'in-process',
+                'implementation': 'fixture', 'sourceId': 'revision', 'protocol': 2, 'pollingIntervalMs': 60000}})
+            self.assertEqual([entry[field]['state'] for entry in entries[1:8]],
+                             ['invalid-envelope']*3 + ['conflicting-inline-fields'] + ['unsupported-runtime']*3)
+            self.assertNotIn(field, entries[8])
+
+    def test_frontend_preview_from_message_preserves_nested_window_and_low_lane_detection(self):
+        metric = dict(count=1, saturated=False, maxMs=0.25, buckets=[1, 0, None])
+        trace = dict(schemaVersion=1, stage='window', policy='VC-PREVIEW-TRACE-20261024-R1',
+                     endedBy='window-budget', partial=False, windowSequence=2, finalizationOverrunMs=0.25,
+                     gamepadStateDeliveryCount=1, presentedCount=1, updateCount=1, patchStartWithoutCompletionAtEnd=False,
+                     overwrittenPatchStartCount=0, updateWithoutPatchStartCount=0, context=dict(changed=0, mixed=False),
+                     raf=dict(pendingWhenEnding=False, missingCallbackCount=0, outsideWindowCallbackCount=0,
+                              cancelFailedCount=0, unavailableCount=0), timeout=dict(cancelFailed=False),
+                     latestReceiptAgeAtPatch=metric, patchSpan=metric, patchToRafCallback=metric,
+                     note='\u4e2d\n')
+        def wire(value):
+            return dict(event='frontend-trace', where='controller-preview', lane='event', traceParseStatus='parsed',
+                        messageTruncated=False, frontendPreviewTraceFromMessageV1=True, message=json.dumps(value))
+        row = wire(trace)
+        duplicate = dict(row, message=row['message'].replace('"changed": 0', '"changed": 0, "changed": 1'))
+        depth = wire(dict(trace, unsupported='x'))
+        depth['message'] = depth['message'].replace('"x"', '[' * 12 + 'null' + ']' * 12)
+        records = [row, wire(dict(trace, windowSequence=1)), duplicate, depth,
+                   wire(dict(trace, unsupported=[0] * 512)), wire(dict(trace, windowSequence=1 << 53)),
+                   dict(row, trace=dict(trace, windowSequence=1)), dict(row, frontendTraceFromMessageV1=True),
+                   dict(row, lane='detail'), dict(row, messageTruncated=True)]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'preview.zip'
+            body = ''.join(json.dumps(item) + '\n' for item in records).encode()
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('frontend-trace.log.1', body)
+                archive.writestr('nested/frontend-trace.log', body)
+            report = audit_zip(path, {'baseEvents': []})
+            originals = [entry for entry in iter_ai_records(path) if entry['record'] == 'json_record']
+        self.assertEqual([entry['value'] for entry in originals], records * 2)
+        self.assertEqual([entry['frontendTraceFromMessage']['state'] for entry in originals[:10]],
+                         ['restorable'] * 2 + ['unsupported-message'] * 4 +
+                         ['conflicting-inline-fields'] + ['invalid-envelope'] * 3)
+        self.assertEqual(originals[0]['frontendTraceFromMessage']['restoredFields']['trace'], trace)
+        self.assertTrue(all('frontendTraceFromMessage' not in entry for entry in originals[10:]))
+        # The existing audit also flags the explicit detail lane at line 9,
+        # even though that row is ineligible for payload reconstruction.
+        self.assertEqual([(v['file'], v['exampleLines']) for v in report['violations']],
+                         [('frontend-trace.log.1', [1, 9])])
+
+    def test_linked_navigation_message_roundtrip(self):
+        from ai_log_reader import frontend_trace_message_projection
+        trace = dict(stage='nav-done', action='page-next', epoch=1, qSeq=2, t=3,
+                     initialFocusApplied=False, uiActionLink=dict(schema=1, session='37:100', sequence=57))
+        row = dict(event='frontend-trace', where='gamepad-admission', lane='event', traceParseStatus='parsed',
+                   messageTruncated=False, frontendLinkedNavigationFromMessageV1=True, message=json.dumps(trace))
+        self.assertEqual(frontend_trace_message_projection(row)['restoredFields'], {'trace': trace})
+        for message in (row['message'].replace('"schema": 1', '"schema": 1, "schema": 1'),
+                        json.dumps(dict(trace, extra={})), json.dumps(dict(trace, stage='exec-run'))):
+            self.assertEqual(frontend_trace_message_projection(dict(row, message=message))['state'], 'unsupported-message')
+        self.assertEqual(frontend_trace_message_projection(dict(row, lane='detail'))['state'], 'invalid-envelope')
+        self.assertEqual(frontend_trace_message_projection(dict(row, trace=trace))['state'], 'conflicting-inline-fields')
+
+        row.update(writerEnvelopeSchema=1, writerPid=37, writerProcessCreation100ns='123')
+        native = dict(event='gamepad-ui-input-emitted', target='yemancc', pid=37,
+                      writerProcessCreation100ns='123', action='page-next', uiActionLink=trace['uiActionLink'])
+        inline = {key: value for key, value in row.items() if key != 'frontendLinkedNavigationFromMessageV1'}
+        inline['trace'] = trace
+        with tempfile.TemporaryDirectory() as directory:
+            reports = []
+            for name, payload in (('inline', inline), ('compact', row)):
+                path = Path(directory) / (name + '.zip')
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr('frontend-trace.log.1', json.dumps(payload) + '\n')
+                    archive.writestr('native-detail.log', json.dumps(native) + '\n')
+                report = audit_zip(path, {'baseEvents': []})
+                self.assertFalse(report['violations'])
+                frontend = next(entry for entry in report['files'] if entry['file'] == 'frontend-trace.log.1')
+                storage = frontend['frontendLinkedNavigationStorage']['countsByFormat']
+                self.assertEqual(storage, {('restorable' if name == 'compact' else 'unmarked-inline'):
+                                           {'rows': 1, 'exampleLines': [1]}})
+                reports.append(report['commonEvidence']['uiActionLinkEvidence'])
+                if name == 'compact':
+                    raw = next(record for record in iter_ai_records(path)
+                               if record.get('value', {}).get('frontendLinkedNavigationFromMessageV1') is True)
+                    self.assertEqual(raw['value'], row)
+                    self.assertEqual(raw['frontendTraceFromMessage']['restoredFields'], {'trace': trace})
+            self.assertEqual(reports[0], reports[1])
+            witness, = reports[1]['examples']
+            self.assertEqual(witness['state'], 'matched-reported-stages')
+            self.assertIs(witness['firstWitnessByStage']['nav-done']['initialFocusApplied'], False)
+
+    def test_frontend_visibility_focus_counts_projected_and_legacy_rows(self):
+        row = dict(event='frontend-trace', where='gamepad-admission', lane='event',
+                   traceParseStatus='parsed', messageTruncated=False)
+        trace = dict(stage='ui-visible-change', visible=True, action='', owner='game-consumer', epoch=1, qSeq=1)
+        compact = dict(row, frontendTraceFromMessageV1=True, message=json.dumps(dict(
+            trace, visibilitySource='window', documentHasFocus=False, activeElementFocusedClass=None)))
+        records = [compact, dict(row, trace=trace), dict(row, trace=dict(trace, visible=False)),
+                   dict(row, trace=dict(trace, visibilitySource='document', documentHasFocus=1,
+                                        activeElementFocusedClass=False))]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'visibility.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('frontend-trace.log', '\n'.join(map(json.dumps, records)))
+            report = audit_zip(path, {'baseEvents': []})
+        self.assertFalse(report['violations'])
+        view = report['files'][0]['frontendVisibilityFocusEvidence']
+        self.assertEqual(view['visibilityCounts'], {'true': 3, 'false': 1})
+        self.assertEqual(view['sourceCounts'], {'window': 1, 'missing': 2, 'document': 1})
+        self.assertEqual(view['documentFocusCounts'], {'false': 1, 'missing': 1, 'invalid': 1})
+        self.assertEqual(view['activeElementFocusedClassCounts'], {'no-active-element': 1, 'missing': 1, 'false': 1})
+        self.assertEqual([item['line'] for item in view['lastVisibleWitnesses']], [1, 2, 4])
+
+    def test_frontend_trace_from_message_restores_audit_without_overwriting_raw_value(self):
+        owner = FrontendOwnerTransitionTests.row()['trace']
+        nav = dict(stage='entry-pass', action='page-prev', admissionEpoch=8, engineReady=True,
+                   qSeq=1, note='\u4e2d\n', owner=None)
+        def wire(trace):
+            return dict(event='frontend-trace', where='gamepad-admission', lane='event',
+                        traceParseStatus='parsed', messageTruncated=False, frontendTraceFromMessageV1=True,
+                        message=json.dumps(trace, ensure_ascii=False))
+        a, b = wire(owner), wire(nav)
+        conflict = dict(a, trace=dict(owner, epoch=1))
+        malformed = [dict(b, message=b['message'][:-1] + ', "qSeq": 2}'),
+                     wire(dict(nav, note=[])), wire(dict(nav, qSeq=1.0)), wire(dict(nav, qSeq=1 << 53)),
+                     dict(b, message=b['message'].replace('\u4e2d', '\\ud800')), wire({'small': True}),
+                     dict(b, message=b['message'] + ' ' * 8192)]
+        invalid = [dict(b, messageTruncated=True), dict(a, frontendTraceFromMessageV1=1),
+                   dict(b, frontendMessageFromTraceV1=True)]
+        records = [a, b, conflict, *malformed, *invalid]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'frontend.zip'
+            encoded = ''.join(json.dumps(record) + '\r\n' for record in records).encode()
+            with zipfile.ZipFile(path, 'w') as archive:
+                for member in ('frontend-trace.1.log', 'frontend-trace.log.2', 'nested/frontend-trace.log'):
+                    archive.writestr(member, encoded)
+            report = audit_zip(path, {'baseEvents': []})
+            with zipfile.ZipFile(path) as archive:
+                self.assertEqual(archive.read('frontend-trace.1.log'), encoded)
+            ids, results = {}, {}
+            for record in iter_ai_records(path):
+                if record['record'] == 'file_begin':
+                    ids[record['fileId']] = record['entry']
+                elif record['record'] == 'json_record':
+                    results.setdefault(ids[record['fileId']], []).append(record)
+        field = 'frontendTraceFromMessage'
+        for name, projected in results.items():
+            self.assertEqual([record['value'] for record in projected], records)
+            if name.startswith('nested/'):
+                self.assertTrue(all(field not in record for record in projected))
+                continue
+            self.assertEqual([record[field]['restoredFields']['trace'] for record in projected[:2]], [owner, nav])
+            self.assertEqual([record[field]['state'] for record in projected[2:]],
+                             ['conflicting-inline-fields'] + ['unsupported-message']*7 + ['invalid-envelope']*3)
+        self.assertCountEqual([(v['file'], v['exampleLines']) for v in report['violations']],
+                              [('frontend-trace.1.log', [2]), ('frontend-trace.log.2', [2])])
+        entry = next(item for item in report['files'] if item['file'] == 'frontend-trace.1.log')
+        self.assertEqual(entry['frontendTraceFromMessageCounts'], {'restorable': 2, 'conflicting-inline-fields': 1,
+                                                                  'unsupported-message': 7, 'invalid-envelope': 3})
+        self.assertEqual(entry['ownerTransitionEvidence']['counts']['after-call'], 2)
+
+    def test_frontend_canonical_message_preserves_raw_rows_and_reconstructs_exact_text(self):
+        trace = {'phase': 'a\"\u4e2d\x00\n\x7f\u2028', 'stage': 'restored', 'generation': -(2**53-1),
+                 'z': 2**53-1, 'output': None, 'enabled': False}
+        expected = '{"enabled":false,"generation":-9007199254740991,"output":null,"phase":"a\\\"\u4e2d\\u0000\\n\x7f\u2028","stage":"restored","z":9007199254740991}'
+        row = dict(event='frontend-trace', where='monitor-hud-startup', traceParseStatus='parsed',
+                   messageTruncated=False, frontendMessageFromTraceV1=True, trace=trace)
+        legacy = {key: value for key, value in row.items() if key != 'frontendMessageFromTraceV1'}
+        legacy['message'] = expected
+        rows = [row, dict(row, where='monitor-notice-lifecycle'), legacy,
+                dict(row, message='original'), dict(row, frontendMessageFromTraceV1=1),
+                dict(row, where='gamepad-admission'), dict(row, messageTruncated=True),
+                dict(row, trace={'float': 1.0}), dict(row, trace={'big': 2**53}),
+                dict(row, trace={'nested': {}}), dict(row, trace={'invalidUnicode': '\ud800'})]
+        encoded = ''.join(json.dumps(item)+'\r\n' for item in rows).encode()
+        root = 'frontend-trace.log.previous'
+        accepted = (root, 'frontend-trace-detail.1.log')
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'frontend.zip'
+            with zipfile.ZipFile(path, 'w') as z:
+                for name in (*accepted, 'nested/frontend-trace.log', 'frontend-errors.log', 'native-lifecycle.log'):
+                    z.writestr(name, encoded)
+            ids, records = {}, {}
+            for receipt in iter_ai_records(path):
+                if receipt['record'] == 'file_begin':
+                    ids[receipt['fileId']] = receipt['entry']
+                elif receipt['record'] == 'json_record':
+                    records.setdefault(ids[receipt['fileId']], []).append(receipt)
+        field = 'frontendCanonicalMessage'
+        for name, entries in records.items():
+            self.assertEqual([entry['value'] for entry in entries], rows)
+            if name not in accepted:
+                self.assertTrue(all(field not in entry for entry in entries))
+                continue
+            self.assertEqual([entry[field]['restoredFields']['message'] for entry in entries[:2]], [expected] * 2)
+            self.assertNotIn(field, entries[2])
+            self.assertEqual(entries[3][field], {'state': 'conflicting-inline-fields', 'fields': ['message']})
+            self.assertEqual([entry[field]['state'] for entry in entries[4:]], ['invalid-envelope']*3 + ['unsupported-trace']*4)
+
+    def test_msi_wmi_compact_defaults_preserve_raw_values_and_scope(self):
+        compact = {'schemaVersion': 1, 'event': 'tdp.oem-call-result', 'route': 'msi-g3e-wmi',
+                   'msiWmiCallDefaultsV1': True, 'error': 'return not observed', 'outcomeUnknown': True,
+                   'method': 'Set_Data', 'blockId': 81, 'operationId': 'fixture-282'}
+        legacy = {k: v for k, v in compact.items() if k != 'msiWmiCallDefaultsV1'}
+        rows = [compact, {**compact, 'event': 'tdp.oem-call-start'}, legacy,
+                {**compact, 'msiWmiCallDefaultsV1': 1}, {**compact, 'schemaVersion': True},
+                {**compact, 'route': 'daemon'}, {**compact, 'event': 'tdp.native-result'},
+                {**compact, 'processStarted': False}, {**compact, 'physicalPowerVerified': None}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'tdp.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for member in ('tdp.log.1', 'tdp-detail.log', 'nested/tdp.log', 'native-lifecycle.log'):
+                    archive.writestr(member, ''.join(json.dumps(row)+'\r\n' for row in rows))
+            file_ids, by_entry = {}, {}
+            for frame in iter_ai_records(path):
+                if frame['record'] == 'file_begin':
+                    file_ids[frame['fileId']] = frame['entry']
+                elif frame['record'] == 'json_record':
+                    by_entry.setdefault(file_ids[frame['fileId']], []).append(frame)
+        field = 'msiWmiCallDefaults'
+        for member, records in by_entry.items():
+            self.assertEqual([frame['value'] for frame in records], rows)
+            if member not in ('tdp.log.1', 'tdp-detail.log'):
+                self.assertTrue(all(field not in frame for frame in records))
+                continue
+            self.assertNotIn(field, records[2])
+            for frame in records[:2]:
+                self.assertEqual(frame[field], {'state': 'restorable', 'restoredFields': {
+                    'owner': 'YMCC-native-MSI-TDP', 'verificationScope': 'existing-WMI-call-boundary-only',
+                    'machineIdentitySource': 'existing-native-startup-cache', 'runtimeHelperRelevant': False,
+                    'processStarted': False, 'physicalPowerVerified': False}})
+            for frame in records[3:7]:
+                self.assertEqual(frame[field], {'state': 'invalid-envelope'})
+            self.assertEqual(records[7][field], {'state': 'conflicting-inline-fields', 'fields': ['processStarted']})
+            self.assertEqual(records[8][field], {'state': 'conflicting-inline-fields', 'fields': ['physicalPowerVerified']})
+
     @staticmethod
     def mismatch_rescue_index(entries):
         frames=[{'record':'bundle_begin','schema':'ymcc-ai-log-index/1'}]
@@ -9530,6 +16717,29 @@ class AiReaderTests(unittest.TestCase):
             self.assertTrue(records[-1]['coverageComplete'])
             self.assertFalse(any(item.get('entry')=='folder/' for item in records))
 
+    def test_flush_failure_copy_does_not_match_corrupt_member_with_same_size(self):
+        key, member = 'tdpDetailWriterBoundary', 'tdp-detail.log'
+        row = dict(entry=member, bytes=3, copyObservation={
+            'schema': 1, 'scope': 'original-shared-copy-calls-only', 'stage': 'copied',
+            'sourceBytesAtOpen': 3, 'successfulReadBytes': 3, 'successfulWriteBytes': 3,
+            'readCalls': 1, 'writeCalls': 1, 'sourceSizeKnown': True, 'destinationCreated': True,
+            'copyComplete': True, 'sourceStabilityProven': False, 'durableWriteProven': False,
+            'resourceReturnProven': False, key: 'flush-failed'})
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'copy.zip'
+            with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_STORED) as archive:
+                archive.writestr(member, b'{}\n')
+                archive.writestr('log-export-snapshot.json', json.dumps({'files': [row]}))
+            self.corrupt_member(path, 0)
+            report = audit_zip(path, {'baseEvents': []})
+        view = report['commonEvidence']['copyObservationEvidence']
+        evidence = view['rows'][0][key]
+        self.assertEqual(report['crcFirstBadEntry'], member)
+        self.assertEqual(evidence['retainedMemberSizeComparison'], 'member-not-read')
+        self.assertEqual(evidence['retainedMemberReadFailure'], {
+            'stage': 'outer-member-read', 'errorType': 'BadZipFile', 'zipIntegrityFailure': True})
+        self.assertEqual(view[key]['flushFailureCopyOutcomes']['retainedMemberSizeCounts'], {'member-not-read': 1})
+
     def corrupt_member(self, path, ordinal):
         import struct
         data=bytearray(path.read_bytes())
@@ -9542,6 +16752,211 @@ class AiReaderTests(unittest.TestCase):
             else:
                 data[offset]^=1  # Stored payload changes while the original CRC stays fixed.
         path.write_bytes(data)
+
+    def test_root_native_low_parse_coverage_counts_all_unknown_lines(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'coverage.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', b'{"event":"known"}\n\r\n' + b'bad json\n' * 40 + b'[]')
+                archive.writestr('native-lifecycle.log.1', b'{"event":"old"}\n{"kind":"known"}\n{}\n'
+                                 b'{"event":" ","kind":"known"}\n{"type":"<unnamed>"}\n')
+                archive.writestr('nested/native-lifecycle.log', b'invalid\n')
+                archive.writestr('native-detail.log', b'invalid\n')
+            report = audit_zip(path, {'baseEvents': ['known']})
+            evidence = report['commonEvidence']
+            with zipfile.ZipFile(path) as archive:
+                raw_size = archive.getinfo('native-lifecycle.log').file_size
+        budget = report['zipMemberFootprint']['nativeMemberBytesByAuditCoverage']['lanes']
+        self.assertEqual(budget['native-low']['contains-uninterpreted-lines'],
+                         {'entryCount': 1, 'uncompressedBytes': raw_size, 'compressedBytes': raw_size})
+        self.assertEqual(budget['native-low']['parsed']['entryCount'], 1)
+        self.assertEqual(budget['native-detail']['contains-uninterpreted-lines']['entryCount'], 1)
+        coverage = evidence['nativeLowParseCoverage']
+        self.assertEqual({key: value for key, value in coverage.items() if key != 'scope'},
+                         dict(state='uninterpreted-physical-lines', listedMembers=2, parsedMembers=2,
+                              uninspectedMembers=0, physicalLines=48, jsonObjectRows=6,
+                              uninterpretedPhysicalLines=41, blankPhysicalLines=1,
+                              eventKeyRows={'registered-primary': 1, 'unregistered-primary': 1,
+                                            'fallback-only': 2, 'unusable': 2}))
+        detail = evidence['nativeDetailParseCoverage']
+        self.assertEqual((detail['state'], detail['listedMembers'], detail['parsedMembers'],
+                          detail['uninterpretedPhysicalLines'], detail['jsonObjectRows']),
+                         ('uninterpreted-physical-lines', 1, 1, 1, 0))
+
+    def test_frontend_parse_coverage_distinguishes_absence_bad_rows_and_failed_reads(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'frontend-coverage.zip'
+            with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_STORED) as archive:
+                archive.writestr('frontend-trace.log', b'{"event":"frontend-trace"}\n\nbad-row\n')
+                archive.writestr('frontend-trace.1.log', b'{"event":"frontend-trace"}\n')
+                archive.writestr('nested/frontend-trace-detail.log', b'{"event":"frontend-trace"}\n')
+            read = lambda: audit_zip(path, {'baseEvents': []})['commonEvidence']['frontendTraceParseCoverage']
+            value = read()
+            low, detail = value['frontend-low'], value['frontend-detail']
+            self.assertEqual((low['state'], low['listedMembers'], low['jsonObjectRows'],
+                              low['uninterpretedPhysicalLines'], low['blankPhysicalLines']),
+                             ('uninterpreted-physical-lines', 2, 2, 1, 1))
+            self.assertEqual(detail['state'], 'no-root-frontend-detail-member')
+            self.corrupt_member(path, 0)
+            low = read()['frontend-low']
+            self.assertEqual((low['state'], low['listedMembers'], low['parsedMembers'], low['uninspectedMembers']),
+                             ('root-members-uninspected', 2, 1, 1))
+
+    def test_corrupt_duplicate_native_member_cannot_supply_prefix(self):
+        from log_lane_audit import cross_archive_native_low_prefixes
+        import warnings
+        name = 'native-lifecycle.log'
+        prefix = b'{"event":"first"}\n'
+        with tempfile.TemporaryDirectory() as root:
+            shorter, longer = (Path(root) / filename for filename in ('short.zip', 'long.zip'))
+            with zipfile.ZipFile(shorter, 'w') as archive:
+                archive.writestr(name, prefix)
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', UserWarning)
+                    archive.writestr(name, b'{"event":"duplicate"}\n')
+                archive.writestr('nested/' + name, prefix)
+            coverage = lambda report: report['commonEvidence']['nativeLowParseCoverage']
+            both = coverage(audit_zip(shorter, {'baseEvents': []}))
+            self.assertEqual(both['state'], 'retained-members-parsed')
+            self.assertEqual(both['duplicateRootMembers'], {'distinctNames': 1, 'occurrences': 2})
+            self.corrupt_member(shorter, 1)
+            with zipfile.ZipFile(longer, 'w') as archive:
+                archive.writestr(name, prefix + b'{"event":"second"}\n')
+            reports = [audit_zip(path, {'baseEvents': []}) for path in (shorter, longer)]
+            self.assertEqual(reports[0]['memberReadFailures'][0]['entry'], name)
+            partial = coverage(reports[0])
+            self.assertEqual(partial['state'], 'root-members-uninspected')
+            self.assertEqual(partial['duplicateRootMembers'], both['duplicateRootMembers'])
+            budget = reports[0]['zipMemberFootprint']['nativeMemberBytesByAuditCoverage']['lanes']['native-low']
+            self.assertEqual(budget, {
+                'parsed': {'entryCount': 1, 'uncompressedBytes': len(prefix), 'compressedBytes': len(prefix)},
+                'uninspected': {'entryCount': 1, 'uncompressedBytes': len(b'{"event":"duplicate"}\n'),
+                                'compressedBytes': len(b'{"event":"duplicate"}\n')},
+            })
+            self.assertNotIn('duplicateRootMembers', coverage(reports[1]))
+            self.assertEqual(cross_archive_native_low_prefixes(reports)['strictPrefixContents'], 0)
+
+    def test_fan_host_parse_coverage_keeps_fault_read_gaps_separate_from_runtime(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'fan-coverage.zip'
+            row = b'{"eventName":"oem.power-boundary"}\n'
+            with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_STORED) as archive:
+                archive.writestr('fan-host-fault.log', row)
+                archive.writestr('fan-host-fault.1.log', row + b'bad-row\n')
+                archive.writestr('nested/yeman-fan-host-runtime.log', row)
+            def coverage():
+                return audit_zip(path, {'baseEvents': []})['commonEvidence']['fanHostLaneParseCoverage']
+            view = coverage()
+            fault = view['fan-host-fault']
+            self.assertEqual((fault['state'], fault['parsedMembers'], fault['uninterpretedPhysicalLines']),
+                             ('uninterpreted-physical-lines', 2, 1))
+            self.assertEqual(view['fan-host-mixed']['state'], 'no-root-fan-host-mixed-member')
+            self.corrupt_member(path, 0)
+            fault = coverage()['fan-host-fault']
+            self.assertEqual((fault['state'], fault['listedMembers'], fault['parsedMembers'],
+                              fault['uninspectedMembers'], fault['uninterpretedPhysicalLines']),
+                             ('root-members-uninspected', 2, 1, 1, 1))
+
+    def test_sleep_device_parse_coverage_distinguishes_absent_detail_and_unreadable_low(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'sleep-coverage.zip'
+            with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_STORED) as archive:
+                archive.writestr('sleep-facts.log', b'{"event":"device-change"}\n')
+                archive.writestr('sleep-facts.log.previous', b'bad-row\n')
+                archive.writestr('nested/native-detail.log', b'{"event":"sleep-device-tree-sample"}\n')
+            def coverage():
+                return audit_zip(path, {'baseEvents': []})['commonEvidence']['sleepDeviceChangeParseCoverage']
+            view = coverage()
+            low = view['sleep-low']
+            self.assertEqual((low['state'], low['listedMembers'], low['jsonObjectRows'],
+                              low['uninterpretedPhysicalLines']), ('uninterpreted-physical-lines', 2, 1, 1))
+            self.assertEqual(view['native-detail']['state'], 'no-root-native-detail-member')
+            self.corrupt_member(path, 1)
+            low = coverage()['sleep-low']
+            self.assertEqual((low['state'], low['parsedMembers'], low['uninspectedMembers']),
+                             ('root-members-uninspected', 1, 1))
+
+    def test_frontend_detail_capture_evidence_keeps_gate_counter_and_coverage_separate(self):
+        samples = (
+            ('detailedLogging=off\ndomainLogsVirtual=0\n', {'frontendTraceDetailSuppressed': 10}, 'reported-off', 'reported', 10),
+            ('detailedLogging=on\ndomainLogsVirtual=0\n', {'frontendTraceDetailSuppressed': True}, 'conflicting', 'invalid', None),
+            ('detailedLogging=off\ndetailedLogging=on\ndomainLogsVirtual=1\n', {}, 'unverified', 'missing', None),
+            ('domainLogsVirtual=1\n', {'frontendTraceDetailSuppressed': 0}, 'reported-on', 'reported', 0),
+            ('', None, 'unverified', 'receipt-unavailable', None),
+        )
+        for manifest, availability, gate, state, count in samples:
+            with self.subTest(gate=gate, state=state), tempfile.TemporaryDirectory() as root:
+                path = Path(root) / 'capture.zip'
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr('YeManCC-export-manifest.txt', manifest)
+                    if availability is not None:
+                        archive.writestr('log-export-availability.json', json.dumps(availability))
+                view = audit_zip(path, {'baseEvents': []})['commonEvidence']['frontendDetailCaptureEvidence']
+            self.assertEqual((view['gateState'], view['suppressionCounterState'], view['suppressedRows']), (gate, state, count))
+            self.assertEqual(view['retainedDetailCoverageState'], 'no-root-frontend-detail-member')
+
+    def test_frontend_detail_export_members_separate_discovery_snapshot_and_zip(self):
+        active = 'frontend-trace-detail.log'
+        rotation = active + '.1'
+        ambiguous = active + '.prev'
+        payload = b'{"event":"frontend-trace"}\n'
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'frontend-export.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('log-export-availability.json', json.dumps({'files': [
+                    {'name': active, 'present': True}, {'name': rotation, 'present': True},
+                    {'name': ambiguous, 'present': True}, {'name': ambiguous, 'present': False}]}))
+                archive.writestr('log-export-snapshot.json', json.dumps({'files': [
+                    {'entry': active, 'status': 'inspected', 'originalBytesRetained': True, 'bytes': len(payload)},
+                    {'entry': rotation, 'status': 'rotated-log-disappeared-before-snapshot', 'originalBytesRetained': False}]}))
+                archive.writestr(active, payload)
+                archive.writestr('nested/' + rotation, '{"event":"frontend-trace"}\n')
+            report = audit_zip(path, {'baseEvents': []})
+        members = report['commonEvidence']['frontendDetailCaptureEvidence']['exportMembers']['candidates']
+        self.assertEqual(members[active], dict(discovery='reported-present', snapshot='reported-bytes-retained', listedZipMembers=1,
+                                               reportedStagedBytes=len(payload), readableZipBytes=len(payload),
+                                               stagedZipSizeComparison='same-size'))
+        self.assertEqual(members[rotation], dict(discovery='reported-present', snapshot='reported-rotation-disappeared', listedZipMembers=0))
+        self.assertEqual(members[ambiguous], dict(discovery='ambiguous', snapshot='not-reported', listedZipMembers=0))
+
+    def test_frontend_staged_index_checks_content_and_rejects_ambiguous_index(self):
+        import warnings
+        name = 'frontend-trace-detail.log'
+        payload = b'{"event":"frontend-trace"}\n'
+        claim = dict(entry=name, fileId='f0', archiveEntryOccurrence=0,
+                     bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+        schema = 'ymcc-ai-log-index/1'
+        frames = [dict(record='bundle_begin', schema=schema), dict(record='file_begin', **claim),
+                  dict(record='file_end', **claim), dict(record='bundle_end', schema=schema, indexComplete=True, indexedFiles=1)]
+        index = ''.join(json.dumps(row) + '\n' for row in frames)
+        cases = ((payload, [index], 'validated', 'matches'),
+                 (payload.replace(b'"event"', b'"other"'), [index], 'validated', 'differs'),
+                 (payload, [index, index], 'duplicate-index', 'index-unavailable'),
+                 (payload, [index + '{}\n'], 'invalid', 'index-unavailable'))
+        for content, indexes, index_state, expected in cases:
+            with self.subTest(index_state=index_state, expected=expected), tempfile.TemporaryDirectory() as root:
+                path = Path(root) / 'frontend-index.zip'
+                with zipfile.ZipFile(path, 'w') as archive, warnings.catch_warnings():
+                    warnings.simplefilter('ignore', UserWarning)
+                    archive.writestr(name, content)
+                    for text in indexes:
+                        archive.writestr('ai-log-index.jsonl', text)
+                view = audit_zip(path, {'baseEvents': []})['commonEvidence']['frontendDetailCaptureEvidence']['stagedIndexComparison']
+            self.assertEqual((view['indexState'], view['members'][name]['state']), (index_state, expected))
+            self.assertEqual(view['members'][name]['readableZipBytes'], len(payload))
+
+    def test_frontend_staged_size_requires_a_unique_readable_zip_member(self):
+        from log_lane_audit import frontend_detail_export_members
+        name = 'frontend-trace-detail.log'
+        staged = {'files': [{'entry': name, 'originalBytesRetained': True, 'bytes': 0}]}
+        readable = {'file': name, 'bytes': 1, 'containerOnly': False}
+        for names, files, expected in (([name], [readable], 'different-size'),
+                                       ([name], [], 'zip-member-unreadable'),
+                                       ([name, name], [readable], 'duplicate-zip-members'),
+                                       ([], [], 'zip-member-absent')):
+            with self.subTest(expected=expected):
+                member = frontend_detail_export_members(names, files, {}, staged)['candidates'][name]
+                self.assertEqual(member['stagedZipSizeComparison'], expected)
 
     def test_integrity_bad_payload_salvages_other_logs_and_default_reader_fails_closed(self):
         for compression in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED):
@@ -9557,6 +16972,11 @@ class AiReaderTests(unittest.TestCase):
                 self.assertEqual(len(report['memberReadFailures']),1)
                 self.assertEqual([item['file'] for item in report['files']],['steam-original-recovery.jsonl'])
                 self.assertFalse(report['commonEvidence']['memberReadCoverage']['complete'])
+                coverage = report['commonEvidence']['nativeLowParseCoverage']
+                self.assertEqual((coverage['state'], coverage['listedMembers'], coverage['uninspectedMembers']),
+                                 ('root-members-uninspected', 1, 1))
+                self.assertEqual(report['commonEvidence']['nativeDetailParseCoverage']['state'],
+                                 'no-root-native-detail-member')
                 records=list(iter_ai_records(path))
                 self.assertFalse(records[-1]['coverageComplete'])
                 self.assertTrue(any(item['record']=='coverage_error' for item in records))
@@ -10001,6 +17421,35 @@ class StagedInspectionExceptionTests(unittest.TestCase):
 
 
 class WindowsQueryDomainTests(unittest.TestCase):
+    def test_query_context_gate_requires_an_exact_refusal_receipt(self):
+        from log_lane_audit import windows_export_query_record
+
+        row = {'schema': 'ymcc.sleep-export-diagnostics.v1', 'status': 'UNKNOWN', 'reportAvailable': False,
+               'queryAttempts': 0, 'reason': 'export-context-not-current'}
+        def read(value):
+            return windows_export_query_record({'windowsSleepDiagnostics': value})
+        self.assertNotIn('queryContextGate', read(row))
+        for reason, attempts, checkpoint in (
+                ('export-context-not-current', 0, 'before-query-selection'),
+                ('export-context-changed', 0, 'after-cooldown-selection'),
+                ('export-context-changed', 1, 'after-query-return')):
+            for blocker in ('export-preparation-abandoned', 'native-exit-requested', 'power-not-ready', 'power-generation-changed'):
+                value = {**row, 'reason': reason, 'queryAttempts': attempts,
+                         'queryContextGate': {'schema': 1, 'blocker': blocker, 'private': 'not projected'}}
+                gate = read(value)['queryContextGate']
+                self.assertEqual((gate['state'], gate['blocker'], gate['checkpoint']), ('reported-blocker', blocker, checkpoint))
+                self.assertNotIn('private', gate)
+        good = {**row, 'queryContextGate': {'schema': 1, 'blocker': 'power-not-ready'}}
+        for extra in ({'reportAvailable': True}, {'queryAttempts': False}, {'queryAttempts': 1},
+                      {'query': None}, {'reportFile': None}, {'querySuppressed': False}, {'queryAdmissionTiming': None},
+                      {'reason': 'recent-query-deadline'}):
+            self.assertEqual(read({**good, **extra})['queryContextGate'], {'state': 'contradictory-gate-receipt'})
+        for scalar in (True, 0, 1.0, None):
+            self.assertEqual(read({**row, 'queryContextGate': {'schema': scalar, 'blocker': 'power-not-ready'}})
+                             ['queryContextGate'], {'state': 'invalid-gate-schema'})
+        self.assertEqual(read({**row, 'queryContextGate': {'schema': 1, 'blocker': []}})['queryContextGate'],
+                         {'state': 'invalid-gate-blocker'})
+
     @staticmethod
     def document(**query):
         return {'queryAttempts':1,'timeoutMs':10000,'status':'UNKNOWN','reportAvailable':False,
@@ -10061,7 +17510,157 @@ class WindowsQueryDomainTests(unittest.TestCase):
             view=audit_zip(file,{'baseEvents':[]})['commonEvidence']['windowsExportQueryEvidence']['outcomeAndTiming'];self.assertEqual(view['current']['configuredCaptureTimeoutMs'],10000);self.assertIsNone(view['current']['reportedChildExitCode'])
 
 
+class WindowsPowerReceiptComparisonTests(unittest.TestCase):
+    NAME = 'windows-systempowerreport-{12345678-1234-ABCD-5678-123456789ABC}.json'
+    RECEIPT = {'schema': 'ymcc.sleep-export-diagnostics.v1', 'diagnostic': 'WindowsSystemPowerReport',
+               'status': 'UNKNOWN', 'query': {'ran': True, 'completion': 'deadline', 'elapsedMs': 10000,
+                                              'exitCode': 1460, 'win32Error': 0}}
+
+    def read(self, members, add_availability=True):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'fixture.zip'
+            with zipfile.ZipFile(path, 'w') as bundle:
+                if add_availability:
+                    bundle.writestr('log-export-availability.json', json.dumps({'windowsSleepDiagnostics': self.RECEIPT}))
+                for member, content in members:
+                    bundle.writestr(member, content)
+            return audit_zip(path, {'baseEvents': []})['commonEvidence']
+
+    def test_compare_selected_receipts_without_promoting_outcome(self):
+        from hashlib import sha256
+        raw = json.dumps(self.RECEIPT, indent=2).encode()
+        same = self.read([(self.NAME, raw)])
+        agreement = same['windowsPowerReceiptComparison']
+        self.assertEqual((agreement['state'], agreement['archiveEntryOccurrence'], agreement['sha256']),
+                         ('copies-agree', 0, sha256(raw).hexdigest()))
+        changed = {**self.RECEIPT, 'query': {**self.RECEIPT['query'], 'ran': 1}}
+        result = self.read([(self.NAME, json.dumps(changed))])
+        conflict = result['windowsPowerReceiptComparison']
+        self.assertEqual((conflict['state'], conflict['changedTimingOrOutcomeFields']), ('copies-conflict', ['query']))
+        self.assertEqual(result['windowsExportQueryEvidence'], same['windowsExportQueryEvidence'])
+        for field in ('queryAdmissionTiming', 'queryContextGate'):
+            extra = self.read([(self.NAME, json.dumps({**self.RECEIPT, field: {'schema': 1}}))])
+            self.assertEqual(extra['windowsPowerReceiptComparison']['changedTimingOrOutcomeFields'], [field])
+            self.assertEqual(extra['windowsExportQueryEvidence'], same['windowsExportQueryEvidence'])
+
+    def test_missing_ambiguous_unsupported_and_invalid_members(self):
+        import warnings
+        raw = json.dumps(self.RECEIPT).encode()
+        cases = [([('nested/' + self.NAME, raw)], True, 'member-not-retained'),
+                 ([(self.NAME, raw), (self.NAME, raw)], True, 'ambiguous-members'),
+                 ([(self.NAME, raw), (self.NAME.replace('12345678-', '87654321-'), raw)], True, 'ambiguous-members'),
+                 ([(self.NAME, b'{"x":1,"x":2}')], True, 'invalid-member-json'),
+                 ([(self.NAME, b' ' * (128 * 1024 + 1))], True, 'member-parse-byte-limit'),
+                 ([(self.NAME, b'{}')], True, 'unsupported-member-receipt'),
+                 ([(self.NAME, raw)], False, 'availability-not-selected')]
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', message='Duplicate name:', category=UserWarning)
+            for members, availability, state in cases:
+                with self.subTest(state=state):
+                    view = self.read(members, availability)['windowsPowerReceiptComparison']
+                    self.assertEqual(view['state'], state)
+        self.assertNotIn('windowsPowerReceiptComparison', self.read([], False))
+
+
 class ExportPhaseAndDeadlineTests(unittest.TestCase):
+    def test_windows_report_failure_stage_survives_preceding_terminal_carry(self):
+        from log_lane_audit import ordinary_export_terminal_record, prior_ordinary_export_terminal_evidence
+        def operation(tick, ordinal):
+            return dict(schema=1, scope='admitted-ordinary-log-export;diagnostic-correlation-only',
+                        id=f'37-{tick}-{ordinal}', writerPid=37, writerProcessCreation100ns='100',
+                        ordinal=str(ordinal), startedTickMs=str(tick))
+        terminal = dict(ok=False, bodyReturned=False, attempts=0, exportElapsedMs=44,
+                        phaseTimingBuildFailures=0, terminalStage='body-exception-before-archive',
+                        exportMode='full', exceptionClass='std-exception')
+        target = operation(60, 2)
+        for stage in ('before-join-cancel-requested', 'worker-join', 'inline-report'):
+            row = dict(terminal, windowsReportFailureStage=stage)
+            self.assertEqual(ordinary_export_terminal_record(row)['reported']['windowsReportFailureStage'], stage)
+            carry = prior_ordinary_export_terminal_evidence({'priorOrdinaryExportTerminal': dict(
+                schema=1, exportOperation=operation(10, 1), terminal=row)}, target)
+            self.assertEqual(carry['state'], 'reported-in-memory-preceding-terminal')
+            self.assertEqual(carry['terminal']['reported']['windowsReportFailureStage'], stage)
+        for bad in (dict(terminal, windowsReportFailureStage=True),
+                    dict(terminal, windowsReportFailureStage='worker-join', bodyReturned=True)):
+            self.assertTrue(ordinary_export_terminal_record(bad)['fieldIssues'])
+
+    def test_early_windows_report_counts_only_remaining_interval_in_later_phase(self):
+        from log_lane_audit import windows_sleep_scheduling_record
+        row = dict(schema=1, scope='export-wall-intervals;may-overlap', mode='overlapped-task',
+                   reportAdapterMs=100, reportBeforeRemainingStateMs=40, remainingStateMs=25,
+                   overlapMs=25, joinMs=35)
+        phases = dict(cachedStateAndFileDiscovery=50, windowsReportAndRemainingState=60)
+        def read(**updates):
+            return windows_sleep_scheduling_record({'windowsSleepScheduling': {**row, **updates}}, phases)
+        view = read()
+        self.assertEqual(view['state'], 'reported-overlap-intervals')
+        self.assertEqual(view['reported']['reportBeforeRemainingStateMs'], 40)
+        for bad in ({'reportBeforeRemainingStateMs': 0}, {'reportBeforeRemainingStateMs': 51},
+                    {'reportBeforeRemainingStateMs': True}, {'mode': 'inline-launch-fallback'}):
+            self.assertEqual(read(**bad)['state'], 'invalid-fields')
+        completed = read(reportAdapterMs=40, overlapMs=0, joinMs=0)
+        self.assertEqual(completed['state'], 'reported-overlap-intervals')
+
+    def test_legacy_windows_join_can_begin_during_cached_state_collection(self):
+        from log_lane_audit import windows_sleep_scheduling_record
+        row = dict(schema=1, scope='export-wall-intervals;may-overlap', mode='overlapped-task',
+                   reportAdapterMs=105, remainingStateMs=25, overlapMs=25, joinMs=45)
+        def read(cached):
+            return windows_sleep_scheduling_record({'windowsSleepScheduling': row},
+                {'cachedStateAndFileDiscovery': cached, 'windowsReportAndRemainingState': 70})
+        view = read(40)
+        self.assertEqual(view['state'], 'reported-overlap-intervals')
+        self.assertNotIn('reportBeforeRemainingStateMs', view['reported'])
+        bounds = view['legacyJoinBounds']
+        self.assertEqual(bounds['reportBeforeRemainingStateMs'], {'minimum': 35, 'maximum': 40})
+        self.assertEqual(bounds['adapterDuringJoinMs'], {'minimum': 40, 'maximum': 45})
+        self.assertEqual(bounds['joinOutsideAdapterMs'], {'minimum': 0, 'maximum': 5})
+        self.assertEqual(read(34)['fieldIssues'], ['reportBeforeRemainingStateMs:no-feasible-legacy-interval'])
+
+    def test_combined_phase_remainder_respects_parallel_and_inline_intervals(self):
+        from log_lane_audit import windows_sleep_scheduling_record
+        row = dict(schema=1, scope='export-wall-intervals;may-overlap', mode='overlapped-task',
+                   reportAdapterMs=100, remainingStateMs=25, overlapMs=25, joinMs=75)
+        def read(wall, **updates):
+            return windows_sleep_scheduling_record({'windowsSleepScheduling': {**row, **updates}},
+                {} if wall is None else {'windowsReportAndRemainingState': wall})
+        self.assertEqual(read(107)['combinedPhaseRemainder']['outsideReportedIntervalsMs'], 7)
+        self.assertEqual(read(100)['combinedPhaseRemainder']['outsideReportedIntervalsMs'], 0)
+        self.assertNotIn('combinedPhaseRemainder', read(None))
+        inline = dict(mode='inline-launch-fallback', overlapMs=0, joinMs=2)
+        self.assertEqual(read(130, **inline)['combinedPhaseRemainder']['outsideReportedIntervalsMs'], 3)
+        invalid = read(126, **inline)
+        self.assertEqual(invalid['state'], 'invalid-fields')
+        self.assertNotIn('combinedPhaseRemainder', invalid)
+
+    def test_windows_adapter_stage_partition_preserves_zero_and_rejects_conflicts(self):
+        from log_lane_audit import windows_sleep_scheduling_record
+        base = dict(schema=1, scope='export-wall-intervals;may-overlap', mode='overlapped-task',
+                    reportAdapterMs=100, remainingStateMs=25, overlapMs=25, joinMs=75)
+        phases = dict(windowsReportAndRemainingState=100)
+        def read(**fields):
+            return windows_sleep_scheduling_record(dict(windowsSleepScheduling={**base, **fields}), phases)
+        self.assertNotIn('adapterStages', read()['reported'])
+        split = dict(kernelHistoryMs=0, systemPowerReportMs=100)
+        legacy = read(adapterStages=split)
+        self.assertEqual(legacy['reported']['adapterStages'], split)
+        self.assertEqual(legacy['joinAttribution'], {'state': 'missing-inputs', 'fields': ['reportBeforeRemainingStateMs']})
+        for stages, early, join, expected in (
+                (dict(kernelHistoryMs=60, systemPowerReportMs=40), 20, 60, (15, 40, 5)),
+                (dict(kernelHistoryMs=60, systemPowerReportMs=40), 50, 25, (0, 25, 0)),
+                (split, 75, 5, (0, 0, 5))):
+            view = read(adapterStages=stages, reportBeforeRemainingStateMs=early, joinMs=join)['joinAttribution']
+            self.assertEqual(view['state'], 'accounted')
+            self.assertEqual(tuple(view[k] for k in ('kernelHistoryDuringJoinMs', 'systemPowerReportDuringJoinMs',
+                                                    'joinOutsideReportAdapterMs')), expected)
+        inconsistent = read(adapterStages=split, reportBeforeRemainingStateMs=20, joinMs=54)
+        self.assertEqual(inconsistent['joinAttribution'], {'state': 'inconsistent-join-interval'})
+        for bad in (None, dict(kernelHistoryMs=False, systemPowerReportMs=100),
+                    dict(kernelHistoryMs=1, systemPowerReportMs=100)):
+            result = read(adapterStages=bad)
+            self.assertEqual(result['state'], 'invalid-fields')
+            self.assertNotIn('adapterStages', result['reported'])
+
     def test_phase_zero_and_large_exact_values_keep_missing_unknown(self):
         from log_lane_audit import export_phase_timing_record
         self.assertEqual(export_phase_timing_record({})['state'],'missing')
@@ -10116,6 +17715,60 @@ class ExportPhaseAndDeadlineTests(unittest.TestCase):
             query=dict(ran=True, completion='deadline', elapsedMs=10015, exitCode=1460, win32Error=0)),
             exportPhaseTiming=dict(elapsedMs=dict(flush=0, steamDiscovery=15, cachedStateAndFileDiscovery=78,
                 windowsSystemPowerReport=10031, remainingStateAndManifest=250)))
+
+    def test_wait_timing_cohort_excludes_count_and_elapsed_conflicts_independently(self):
+        from log_lane_audit import cross_archive_windows_query_cohort
+        archive = self.query_cohort_archive
+        count_key = 'commandCaptureDeadlineWait'
+        timing_key = count_key + 'Timing'
+
+        def receipt(label, count, elapsed=None):
+            evidence = self.query_cohort_deadline()
+            row = evidence['windowsSleepDiagnostics']
+            row['queryPhaseElapsedMs'] = dict(preparation=0, captureCall=10000, setupThroughResume=0, captureLoop=10000)
+            row[count_key] = dict(schema=1, waitTimeoutCount=count)
+            if elapsed is not None:
+                row[count_key]['waitTimeoutElapsedMs'] = elapsed
+            return archive(label, evidence)
+
+        timed = receipt('timed', 400, 9000)
+        limited = cross_archive_windows_query_cohort([receipt('old', 400), timed], max_witnesses=1)['operations'][0]
+        self.assertEqual(limited['archiveSha256Witnesses'], ['old'])
+        self.assertEqual(limited['currentDeadlineObservations'][timing_key]['reportedArchiveSha256Witnesses'], ['timed'])
+        conflicting = cross_archive_windows_query_cohort(
+            [receipt('first', 400, 9000), receipt('equal', 400, 9000), receipt('conflict', 400, 9001)],
+            max_witnesses=2)['operations'][0]['currentDeadlineObservations'][timing_key]
+        self.assertIsNone(conflicting['value'])
+        self.assertEqual(conflicting['reportedArchiveSha256Witnesses'], ['first', 'conflict'])
+        for other, state in ((receipt('count-only', 400), 'reported-wait-timeout-elapsed'),
+                             (receipt('different-count', 401), 'wait-count-conflict'),
+                             (receipt('different-time', 400, 9001), 'conflicting-receipts')):
+            with self.subTest(state=state):
+                report = cross_archive_windows_query_cohort([other, timed, timed])
+                self.assertEqual(report['currentDeadlineObservationCounts'][timing_key], {state: 1})
+                fields = report['operations'][0]['currentDeadlineObservations']
+                samples = report['deadlineQueryPhaseSummary']['milliseconds']
+                comparison = report['deadlineQueryPhaseSummary']['captureLoopWaitComparison']['counts']
+                if state == 'reported-wait-timeout-elapsed':
+                    self.assertEqual(samples['waitTimeoutElapsedMs'], dict(observations=1, min=9000, max=9000))
+                    self.assertEqual(comparison, {'wait-longer': 1})
+                else:
+                    self.assertIsNone(fields[timing_key]['value'])
+                    self.assertNotIn('waitTimeoutElapsedMs', samples)
+                    self.assertEqual(comparison, {'wait-timing-conflict': 1})
+                self.assertEqual(fields[count_key]['conflicting'], state == 'wait-count-conflict')
+
+        for elapsed, expected in ((0, 'outside-longer'), (5000, 'equal'), (10000, 'wait-longer')):
+            with self.subTest(elapsed=elapsed):
+                report = cross_archive_windows_query_cohort([receipt('comparison', 400, elapsed)])
+                self.assertEqual(report['deadlineQueryPhaseSummary']['captureLoopWaitComparison']['counts'],
+                                 {expected: 1})
+        for receipt_data, expected in ((receipt('count-only', 400), 'wait-timing-unavailable'),
+                                       (receipt('bad-elapsed', 400, 10001), 'wait-timing-invalid-or-unverifiable')):
+            with self.subTest(expected=expected):
+                summary = cross_archive_windows_query_cohort([receipt_data])['deadlineQueryPhaseSummary']
+                self.assertEqual(summary['captureLoopWaitComparison']['counts'], {expected: 1})
+                self.assertNotIn('waitTimeoutElapsedMs', summary['milliseconds'])
 
     def test_query_cohort_uses_full_operation_and_separate_terminal_categories(self):
         from log_lane_audit import cross_archive_windows_query_cohort
@@ -10201,6 +17854,26 @@ class ExportPhaseAndDeadlineTests(unittest.TestCase):
         self.assertEqual(view['operations'][0]['archiveSha256Witnesses'], ['a'])
         self.assertIsNone(view['operations'][1]['observation']['currentQuery'])
 
+    def test_deadline_finalization_keeps_zero_timing_and_excludes_conflicting_api_returns(self):
+        from log_lane_audit import cross_archive_windows_query_cohort
+        archive, deadline = self.query_cohort_archive, self.query_cohort_deadline
+        def receipt(wait=0):
+            row = deadline()
+            row['windowsSleepDiagnostics']['commandCaptureFinalization'] = dict(
+                schema=1, scope='original-post-capture-job-termination-and-root-wait;not-all-resources-or-subtree-retirement-proof',
+                entered=True, rootWaitAllowanceMs=1000, jobTerminationAccepted=True, jobTerminationError=0,
+                rootWaitResult=wait, rootWaitError=0, jobTerminationElapsedMs=0, rootWaitElapsedMs=0)
+            return row
+        view = cross_archive_windows_query_cohort([archive('a', receipt()), archive('b', receipt(258)),
+            archive('c', receipt(), ordinal=2), archive('d', deadline(), ordinal=3),
+            archive('e', receipt(True), ordinal=4)])
+        self.assertEqual(view['counts'], {'capture-deadline': 4})
+        self.assertEqual(view['currentDeadlineObservationCounts']['commandCaptureFinalization'], {
+            'conflicting-receipts': 1, 'reported-post-capture-api-returns': 1, 'missing': 1, 'invalid-fields': 1})
+        summary = view['deadlineFinalizationSummary']
+        self.assertEqual(summary['outcomes'], [{'terminationAccepted': True, 'rootWait': 'root-signalled', 'operations': 1}])
+        self.assertEqual(summary['milliseconds']['rootWaitElapsedMs'], {'observations': 1, 'min': 0, 'max': 0})
+
     def test_query_cohort_keeps_deadline_details_separate_from_core_conflicts_and_old_gaps(self):
         import copy
         from log_lane_audit import cross_archive_windows_query_cohort
@@ -10247,27 +17920,155 @@ class ExportPhaseAndDeadlineTests(unittest.TestCase):
         self.assertEqual(fields['deadlineRootAccounting']['invalidArchives'],1)
         self.assertEqual(fields['deadlineReportPath']['value']['reported']['state'], 'path-not-found')
         self.assertNotIn('currentDeadlineObservations', cohort['operations'][2])
+        summary = cohort['deadlineOutputSummary']
+        self.assertEqual(summary['pairedCpuOrdering'], {})
+        from log_lane_audit import windows_deadline_output_summary
+        paired = []
+        for job, root, timeouts in ((10, 0, 0), (3, 3, 5), (4, 7, None)):
+            paired.append(dict(observation={'state': 'capture-deadline'}, currentDeadlineObservations={
+                'deadlineJobAccounting': {'value': dict(state='reported-job-accounting', reported=dict(
+                    userTime100ns=job, kernelTime100ns=0, totalProcesses=2, activeProcesses=2))},
+                'deadlineRootAccounting': {'value': dict(state='reported-root-accounting', reported=dict(
+                    userTime100ns=root, kernelTime100ns=0))},
+                'commandCaptureDeadlineWait': {'value': None if timeouts is None else dict(
+                    state='reported-wait-timeout-count', reported={'waitTimeoutCount': timeouts})}}))
+        matched = windows_deadline_output_summary(paired)
+        self.assertEqual({(r['activeJobProcesses'], r['captureWaitTimeouts']): r['operations']
+                          for r in matched['jointObservations']},
+                         {('multiple', 'zero'): 1, ('multiple', 'positive'): 1, ('multiple', 'unavailable'): 1})
+        self.assertEqual(matched['pairedCpuOrdering'], {'job-greater': 1, 'equal': 1, 'root-greater': 1})
+        self.assertEqual(matched['accountingRanges']['jobMinusRootCpu100ns'], dict(observations=3, min=-3, max=10))
+        self.assertEqual(summary['accountingCoverage'], {'root-only': 1, 'job-only': 1, 'unavailable': 2})
+        self.assertEqual(summary['accountingRanges']['rootCpu100ns'], dict(observations=1, min=0, max=0))
+        self.assertEqual(summary['accountingRanges']['jobCpu100ns'], dict(observations=1, min=312500, max=312500))
+        self.assertEqual({(row['pipe'], row['reportPath']): row['operations'] for row in summary['outputShapes']}, {
+            ('empty-observation-without-bytes-read', 'path-not-found'): 1,
+            ('unavailable', 'path-not-found'): 1, ('unavailable', 'unavailable'): 2})
         self.assertEqual(cohort['currentDeadlineObservationCounts'], dict(
             commandCapturePipe={'reported-capture-loop-pipe':1, 'missing':2, 'invalid-fields':1},
+            commandCaptureDeadlineWait={'missing':4},
+            commandCaptureDeadlineWaitTiming={'missing':4},
+            commandCaptureFinalization={'missing':4},
             deadlineJobAccounting={'reported-job-accounting':1, 'reported-query-failure':1, 'missing':1, 'conflicting-receipts':1},
             deadlineRootAccounting={'reported-root-accounting':1, 'reported-query-failure':1, 'missing':1, 'invalid-fields':1},
-            deadlineReportPath={'reported-attribute-lookup':2, 'missing':2}))
+            deadlineReportPath={'reported-attribute-lookup':2, 'missing':2},
+            reportHistoryScope={'missing':4}))
         core = copy.deepcopy(old)
         core['windowsSleepDiagnostics']['query']['elapsedMs'] += 1
         rejected = cross_archive_windows_query_cohort([items[1], archive('changed-core', core)])
         self.assertIsNone(rejected['operations'][0]['observation'])
         self.assertNotIn('currentDeadlineObservations', rejected['operations'][0])
 
+    def test_consecutive_deadlines_compare_export_start_without_inferring_query_admission(self):
+        from log_lane_audit import windows_consecutive_deadline_summary
+
+        def entry(ordinal, start, completed, generation='7', birth='42'):
+            return dict(operation=dict(writerPid=10, writerProcessCreation100ns=birth,
+                        ordinal=str(ordinal), startedTickMs=str(start)), observation=dict(
+                        state='capture-deadline', deadlinePolicy=dict(powerGeneration=generation,
+                        completedTickMs=str(completed), cooldownMs=60000)))
+
+        rows = [entry(1, 10, 10010), entry(2, 70010, 80010), entry(3, 90010, 100010),
+                entry(4, 150010, 160010, generation='8'), entry(6, 230010, 240010, generation='8'),
+                entry(7, 300010, 310010, generation='8', birth='43')]
+        view = windows_consecutive_deadline_summary(rows)
+        self.assertEqual(view['counts'], {'cooldown-expired-before-or-at-export-start': 1,
+            'export-start-inside-cooldown-query-admission-unknown': 1, 'different-power-generation': 1})
+        self.assertEqual(view['nextExportStartGapMs'], dict(observations=2, min=10000, max=60000))
+        self.assertEqual(windows_consecutive_deadline_summary(rows + [entry(2, 70011, 80011)])['counts'],
+                         {'different-power-generation': 1})
+
+    def test_query_context_summary_keeps_optional_conflicts_separate(self):
+        from log_lane_audit import cross_archive_windows_query_cohort
+
+        def archive(sha, ordinal, blocker=None, *, attempts=0):
+            receipt = dict(schema='ymcc.sleep-export-diagnostics.v1', status='UNKNOWN',
+                           reason='export-context-changed' if attempts else 'export-context-not-current',
+                           queryAttempts=attempts, reportAvailable=False)
+            if blocker is not None:
+                receipt['queryContextGate'] = dict(schema=1, blocker=blocker)
+            return self.query_cohort_archive(sha, dict(windowsSleepDiagnostics=receipt), ordinal=ordinal)
+
+        rows = [archive('legacy', 1), archive('new', 1, 'export-preparation-abandoned'),
+                archive('invalid-copy', 1, 'unknown'), archive('missing', 2), archive('invalid', 3, 'unknown'),
+                archive('conflict-a', 4, 'power-not-ready'), archive('conflict-b', 4, 'native-exit-requested'),
+                archive('after-query', 5, 'power-generation-changed', attempts=1)]
+        cohort = cross_archive_windows_query_cohort(rows)
+        self.assertEqual(cohort['counts'], {'context-not-current': 4, 'context-changed': 1})
+        gate = cohort['queryContextGateSummary']
+        self.assertEqual(gate['counts'], {'reported-blocker': 2, 'missing': 1, 'invalid-fields': 1,
+                                         'conflicting-receipts': 1})
+        self.assertEqual(gate['blockersByCheckpoint'], {'before-query-selection': {'export-preparation-abandoned': 1},
+                                                       'after-query-return': {'power-generation-changed': 1}})
+        self.assertEqual(cohort['operations'][0]['queryContextGate']['invalidArchives'], 1)
+        self.assertIsNone(cohort['operations'][3]['queryContextGate']['value'])
+        self.assertEqual(cross_archive_windows_query_cohort(rows[::-1])['queryContextGateSummary'], gate)
+
+    def test_query_admission_timing_keeps_receipt_conflicts_separate(self):
+        import copy
+        from log_lane_audit import cross_archive_windows_query_cohort, windows_export_query_record
+        archive = self.query_cohort_archive
+
+        def deadline(completed):
+            evidence = self.query_cohort_deadline()
+            evidence['windowsSleepDiagnostics']['deadlineRetryPolicy'] = dict(schema=1,
+                deadlineStreak=1, streakWindowMs=300000, cooldownMs=60000, powerGeneration='7',
+                completedTickMs=str(completed))
+            return evidence
+
+        first, legacy = deadline(10123), deadline(80400)
+        current = copy.deepcopy(legacy)
+        timing = dict(schema=1, cooldownReferenceTickMs='70123', queryDispatchTickMs='70130')
+        current['windowsSleepDiagnostics']['queryAdmissionTiming'] = timing
+        invalid = copy.deepcopy(current)
+        invalid['windowsSleepDiagnostics']['queryAdmissionTiming']['queryDispatchTickMs'] = '70122'
+        second = lambda sha, data: archive(sha, data, ordinal=2, extra=dict(id='37-70000-2', startedTickMs='70000'))
+        rows = [archive('first', first), second('legacy', legacy), second('current', current), second('invalid', invalid)]
+        cohort = cross_archive_windows_query_cohort(rows)
+        self.assertEqual(cohort['counts'], {'capture-deadline':2})
+        self.assertEqual(cohort['consecutiveDeadlineSummary']['counts'], {'cooldown-expired-at-query-reference':1})
+        self.assertEqual(cohort['consecutiveDeadlineSummary']['nextQueryReferenceGapMs'],
+                         dict(observations=1, min=60000, max=60000))
+        for gap, state in ((300000, 'within-reported-streak-window'), (300001, 'beyond-reported-streak-window')):
+            adjusted = deadline(10123 + gap)
+            summary = cross_archive_windows_query_cohort([rows[0], second('boundary', adjusted)])['consecutiveDeadlineSummary']
+            self.assertEqual(summary['streakWindowCounts'], {state: 1})
+            self.assertEqual(summary['nextDeadlineCompletionGapMs'], dict(observations=1, min=gap, max=gap))
+        self.assertEqual(cohort['operations'][1]['queryAdmissionTiming']['invalidArchives'], 1)
+        different = copy.deepcopy(current)
+        different['windowsSleepDiagnostics']['queryAdmissionTiming']['cooldownReferenceTickMs'] = '70122'
+        early = cross_archive_windows_query_cohort([rows[0], second('early', different)])
+        self.assertEqual(early['consecutiveDeadlineSummary']['counts'], {'query-reference-inside-cooldown':1})
+        conflict = cross_archive_windows_query_cohort(rows + [second('different', different)])
+        self.assertEqual(conflict['counts'], {'capture-deadline':2})
+        self.assertIsNone(conflict['operations'][1]['queryAdmissionTiming']['value'])
+        self.assertTrue(conflict['operations'][1]['queryAdmissionTiming']['conflicting'])
+        self.assertEqual(conflict['consecutiveDeadlineSummary']['counts'],
+                         {'export-start-inside-cooldown-query-admission-unknown':1})
+        skipped = self.reused()
+        skipped_timing = dict(schema=1, cooldownReferenceTickMs='5826164', queryDispatchTickMs=None)
+        skipped['windowsSleepDiagnostics']['queryAdmissionTiming'] = skipped_timing
+        self.assertEqual(windows_export_query_record(skipped)['queryAdmissionTiming']['state'], 'reported-cooldown-skip')
+        skipped_timing['cooldownReferenceTickMs'] = '5826165'
+        self.assertEqual(windows_export_query_record(skipped)['queryAdmissionTiming']['state'], 'invalid-fields')
+        self.assertEqual(cross_archive_windows_query_cohort([archive('skip', skipped)])['counts'],
+                         {'cooldown-no-current-query':1})
+
     def test_query_cohort_keeps_overlap_and_legacy_wall_in_distinct_fields(self):
         import copy
         from log_lane_audit import cross_archive_windows_query_cohort
         archive, deadline = self.query_cohort_archive, self.query_cohort_deadline
         current = deadline()
+        current['windowsSleepDiagnostics']['queryPhaseElapsedMs'] = dict(
+            preparation=2, captureCall=10010, setupThroughResume=3, captureLoop=10000)
+        current['windowsSleepDiagnostics']['historyDays'] = 1
         current['exportPhaseTiming']['elapsedMs'] = dict(flush=0, steamDiscovery=15, cachedStateAndFileDiscovery=31,
             windowsReportAndRemainingState=10031, manifestWrite=41)
         intervals = dict(mode='overlapped-task', reportAdapterMs=10020, remainingStateMs=210, overlapMs=200, joinMs=9820)
         current['windowsSleepScheduling'] = dict(schema=1, scope='export-wall-intervals;may-overlap', **intervals)
         fallback = copy.deepcopy(current)
+        fallback['windowsSleepDiagnostics']['queryPhaseElapsedMs'] = dict(preparation=2, captureCall=10010)
+        fallback['windowsSleepDiagnostics']['historyDays'] = True
         fallback['exportPhaseTiming']['elapsedMs']['windowsReportAndRemainingState'] = 10231
         fallback['windowsSleepScheduling'].update(mode='inline-launch-fallback', overlapMs=0, joinMs=0)
         mixed = copy.deepcopy(current)
@@ -10277,12 +18078,51 @@ class ExportPhaseAndDeadlineTests(unittest.TestCase):
             archive('fallback', fallback, ordinal=2), archive('legacy', deadline(), ordinal=3),
             archive('mixed', mixed, ordinal=4)])
         self.assertEqual(view['counts'], {'capture-deadline': 4})
+        query_phases = view['deadlineQueryPhaseSummary']
+        self.assertEqual(query_phases['requestedHistoryDays'], {'1': 2, 'unavailable': 2})
+        self.assertEqual(view['currentDeadlineObservationCounts']['reportHistoryScope'],
+                         {'reported-history-days': 2, 'invalid-fields': 1, 'missing': 1})
+        self.assertEqual(query_phases['coverage'], {'capture-breakdown-reported': 2,
+            'capture-breakdown-unavailable': 1, 'phase-timing-unavailable': 1})
+        self.assertEqual(query_phases['milliseconds']['outsidePreparationAndCaptureCallMs'],
+                         dict(observations=3, min=3, max=3))
+        self.assertEqual(query_phases['milliseconds']['captureOutsideSetupAndLoopMs'],
+                         dict(observations=2, min=7, max=7))
         self.assertEqual(view['schedulingCounts'], {'overlapped-task': 1, 'inline-launch-fallback': 1, 'missing': 1,
             'mixed-legacy-and-overlap-phases': 1})
+        summary = view['deadlineWallSummary']
+        self.assertEqual(summary['operations'], 1)
+        self.assertEqual(summary['excluded'], {'inline-launch-fallback': 1, 'missing': 1,
+                                               'mixed-legacy-and-overlap-phases': 1})
+        self.assertEqual(summary['overlapAndJoinEqualAdapterAndCombinedWall'], 0)
+        self.assertEqual(summary['combinedWallNotReported'], 0)
+        self.assertEqual(summary['reportedTimingEqualityNotMet'], 1)
+        self.assertEqual(summary['milliseconds']['joinMs'], dict(observations=1, min=9820, max=9820))
         active, inline, legacy, ambiguous = view['operations']
         self.assertEqual(active['receiptArchives'], 2)
-        self.assertEqual(active['windowsReportScheduling'], dict(state='reported-overlap-intervals', intervals=intervals,
-            combinedWallMs=10031, manifestWriteMs=41))
+        scheduling = active['windowsReportScheduling']
+        self.assertEqual({k: v for k, v in scheduling.items() if k != 'legacyJoinBounds'},
+            dict(state='reported-overlap-intervals', intervals=intervals, combinedWallMs=10031, manifestWriteMs=41))
+        self.assertEqual(scheduling['legacyJoinBounds']['adapterDuringJoinMs'], {'minimum': 9789, 'maximum': 9820})
+        self.assertEqual(active['captureLoopDuringJoin'], dict(state='bounded', minimumMs=9769, maximumMs=9820))
+        self.assertEqual(summary['captureLoopDuringJoin']['coverage'], {'bounded': 1})
+        self.assertEqual(summary['legacyJoinBounds']['joinOutsideAdapterMs'],
+                         dict(operations=1, minimumAcrossOperations=0, maximumAcrossOperations=31))
+        different_bound = copy.deepcopy(current)
+        different_bound['exportPhaseTiming']['elapsedMs']['cachedStateAndFileDiscovery'] = 30
+        different_bound['exportPhaseTiming']['elapsedMs']['steamDiscovery'] = 16
+        conflict = cross_archive_windows_query_cohort([first, archive('different-bound', different_bound)])
+        self.assertEqual(conflict['deadlineWallSummary']['legacyJoinBounds'], {})
+        self.assertEqual(conflict['deadlineWallSummary']['excluded'], {'conflicting-scheduling': 1})
+        self.assertNotIn('captureLoopDuringJoin', conflict['operations'][0])
+        staged = copy.deepcopy(current)
+        staged['windowsSleepScheduling'].update(reportBeforeRemainingStateMs=0,
+            adapterStages=dict(kernelHistoryMs=9, systemPowerReportMs=10011))
+        bounded = cross_archive_windows_query_cohort([archive('staged', staged)])['operations'][0]
+        self.assertEqual(bounded['captureLoopDuringJoin'], dict(state='bounded', minimumMs=9809, maximumMs=9820))
+        staged['windowsSleepScheduling']['adapterStages'] = dict(kernelHistoryMs=21, systemPowerReportMs=9999)
+        invalid = cross_archive_windows_query_cohort([archive('invalid', staged)])['operations'][0]
+        self.assertEqual(invalid['captureLoopDuringJoin'], {'state': 'capture-loop-exceeds-parent'})
         self.assertIsNone(active['observation']['windowsPhaseElapsedMs'])
         self.assertIsNone(active['observation']['postQueryPhaseMs'])
         self.assertEqual(active['observation']['preQueryPhasesMs'], 46)
@@ -10291,11 +18131,29 @@ class ExportPhaseAndDeadlineTests(unittest.TestCase):
         self.assertIsNone(legacy['windowsReportScheduling']['combinedWallMs'])
         self.assertIsNone(ambiguous['windowsReportScheduling']['intervals'])
 
+        no_combined = copy.deepcopy(current)
+        del no_combined['exportPhaseTiming']
+        summary = cross_archive_windows_query_cohort([archive('no-combined', no_combined)])['deadlineWallSummary']
+        self.assertEqual(summary['operations'], 1)
+        self.assertEqual(summary['combinedWallNotReported'], 1)
+        self.assertEqual(summary['reportedTimingEqualityNotMet'], 0)
+        self.assertEqual(summary['milliseconds']['joinMs'], dict(observations=1, min=9820, max=9820))
+
+        early = copy.deepcopy(current)
+        early['windowsSleepScheduling'].update(reportAdapterMs=10040, reportBeforeRemainingStateMs=20)
+        summary = cross_archive_windows_query_cohort([archive('early', early)])['deadlineWallSummary']
+        self.assertEqual(summary['operations'], 1)
+        self.assertEqual(summary['reportStartedBeforeCombinedPhase'], 1)
+        self.assertEqual(summary['reportedTimingEqualityNotMet'], 0)
+        self.assertEqual(summary['milliseconds']['reportAdapterWithinCombinedPhaseMs'],
+                         dict(observations=1, min=10020, max=10020))
+
         duplicate = copy.deepcopy(current)
         duplicate['windowsSleepScheduling']['overlapMs'] += 1
         view = cross_archive_windows_query_cohort([first, archive('mismatched', duplicate)])
         entry = view['operations'][0]
         self.assertEqual(view['schedulingCounts'], {'conflicting-receipts': 1})
+        self.assertEqual(view['deadlineWallSummary']['excluded'], {'conflicting-scheduling': 1})
         self.assertTrue(entry['conflictingScheduling'])
         self.assertIsNone(entry['windowsReportScheduling'])
         self.assertFalse(entry['conflictingReceipts'])
@@ -11056,6 +18914,544 @@ class PreviousAttemptTerminalTests(unittest.TestCase):
                 value=export_copy_failure_evidence([('native-lifecycle.log',[(1,row)],{})],37)['observations'][0]
                 self.assertNotIn(key,value['reported']);self.assertIn(key+':invalid-type-range-or-length',value['fieldIssues'])
 
+class ForegroundRefreshProgressTests(unittest.TestCase):
+    def test_accepted_helper_defaults_restore_without_needing_a_standalone_row(self):
+        from log_lane_audit import (foreground_authority_failure_facts, native_foreground_helper_record,
+                                    restore_foreground_helper_accepted_defaults)
+
+        event = 'native-foreground-isolation'
+        facts = dict(Schema=1, Kind='ymcc.gameAuthority.failure', Stage='first', Result=8,
+                     HidCapabilityState='interface-open-failed', LastHidOpenWin32Error=32)
+        compact = dict(event=event, foregroundHelperAcceptedDefaultsV1=1,
+                       helperDiagnostic=dict(state='record-accepted', reportedFacts=facts, stdoutBytes=660))
+        expanded, state = restore_foreground_helper_accepted_defaults(compact)
+        self.assertEqual(state, 'restored')
+        self.assertEqual(native_foreground_helper_record(compact), native_foreground_helper_record(expanded))
+        self.assertEqual(foreground_authority_failure_facts(compact), ('first', 'interface-open-failed'))
+        for bad in (dict(compact, foregroundHelperAcceptedDefaultsV1=True),
+                    dict(compact, foregroundHelperEmptyStdoutV1=1),
+                    dict(expanded, foregroundHelperAcceptedDefaultsV1=1)):
+            self.assertIs(restore_foreground_helper_accepted_defaults(bad)[0], bad)
+            self.assertIsNone(foreground_authority_failure_facts(bad))
+
+    def test_helper_diagnostic_overlap_requires_adjacent_matching_context_and_facts(self):
+        from log_lane_audit import foreground_helper_diagnostic_overlap
+
+        helper = 'input-host.native-helper-diagnostic'
+        foreground = 'native-foreground-isolation'
+        common = dict(pid=37, writerProcessCreation100ns='134401866149618551', edge=1, powerGeneration=2,
+                      family='rog', sourceRoot='root', helperGameTarget='target', cycleForRestore=False,
+                      helperExitCode=8, helperDiagnostic={'reportedFacts': {'Result': 8}})
+        diagnostic = dict(common, event=helper, deviceResultChanged=False)
+        terminal = dict(common, event=foreground, phase='refresh-failed', reason='same-helper-terminal-receipt',
+                        helperPending=False, helperFailure='helper-terminal-nonzero-exit')
+        rows = [diagnostic, terminal, diagnostic, dict(terminal, edge=True), diagnostic, {}, terminal,
+                diagnostic, dict(terminal, helperDiagnostic={'reportedFacts': {'Result': 8.0}})]
+        wire = [(json.dumps(row) + '\r\n').encode() for row in rows]
+        events = {event: [(line, row) for line, row in enumerate(rows, 1) if row.get('event') == event]
+                  for event in (helper, foreground)}
+        overlap = foreground_helper_diagnostic_overlap(b''.join(wire), events, ('37', common['writerProcessCreation100ns']))
+        self.assertEqual(overlap['examplePairs'], [{'diagnosticLine': 1, 'terminalLine': 2}])
+        self.assertEqual(overlap['byWriter']['export-writer'], {
+            'adjacent-matching-terminal': {'rows': 1, 'bytes': len(wire[0])},
+            'without-verified-adjacent-match': {'rows': 3, 'bytes': 3 * len(wire[0])}})
+
+    def test_wait_sequences_deduplicate_across_different_root_members_in_order(self):
+        from log_lane_audit import native_lane_coverage_cohort
+
+        event = 'native-foreground-isolation'
+        def wire(phase):
+            return (json.dumps(dict(event=event, phase=phase, reason='port-refresh-pending')) + '\r\n').encode()
+
+        first, second = wire('hide-wait'), wire('restore-wait')
+        with tempfile.TemporaryDirectory() as directory:
+            reports = []
+            for index, raw in enumerate((first + second, first + b'{}\n' + second, second + first)):
+                path = Path(directory) / f'wait-{index}.zip'
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr('native-lifecycle.log', raw)
+                    archive.writestr('native-detail.log', raw)
+                reports.append(audit_zip(path, {'baseEvents': [event]}))
+        self.assertEqual(reports[0]['files'][0]['nativeForegroundHelperLaneCoverage']['refreshWaitContent'][event],
+                         dict(sha256=hashlib.sha256(first + second).hexdigest(), rows=2, bytes=len(first + second)))
+        view = native_lane_coverage_cohort([*reports, reports[0]])['foregroundRefreshWaitSequenceCoverage']
+        for field, copies in (('retained', 3), ('distinctSequences', 2), ('identicalSequenceCopies', 1)):
+            self.assertEqual(view[field], dict(sequences=copies, rows=2 * copies, bytes=len(first + second) * copies))
+
+    def test_game_source_followup_keeps_nonseries_waits_separate(self):
+        event = 'native-foreground-isolation'
+        attempt = dict(attemptId='refresh-37-1', jobName='Local\\YMCC.Native.Refresh.refresh-37-1',
+                       parentPid=37, childPid=38, phase='created-in-exact-job', reserved=True,
+                       settled=False, writerFence='inherited-exclusive-owner-file-v1')
+        wait = dict(event=event, phase='game-source-refresh-wait', reason='current-same-root-game-interface',
+                    pid=37, writerProcessCreation100ns='134401866149618551', powerGeneration=4, edge=8,
+                    sourceRoot='source', refreshSeriesActive=False, refreshTargetIndex=2, refreshTargetCount=2,
+                    helperPending=True, nativeRefreshWriter=attempt)
+        terminal = dict(wait, phase='refresh-failed', reason='same-helper-terminal-receipt', helperPending=False,
+                        helperExitCode=1, helperFailure='helper-terminal-nonzero-exit',
+                        nativeRefreshWriter=dict(attempt, phase='durably-settled', settled=True))
+        rows = [wait, dict(wait, phase='before-return'), dict(terminal, edge=9), terminal,
+                dict(wait, helperPending=False), dict(wait, refreshSeriesActive=True)]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'game-source-refresh.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(row) + '\n' for row in rows))
+            report = audit_zip(path, {'baseEvents': [event]})
+        coverage = report['files'][0]['nativeForegroundHelperLaneCoverage']
+        self.assertNotIn('refreshTargetProgress', coverage)
+        view = coverage['gameSourceRefreshFollowup'][event]
+        self.assertEqual(view['qualifiedWaitRows'], 1)
+        self.assertEqual(view['counts'], {'unverified-progress-context': 2})
+        self.assertEqual(view['delayedTerminalFollowup']['failureExamples'], [
+            {'waitLine': 1, 'terminalLine': 4, 'outcome': 'reported-nonzero-exit'}])
+        self.assertEqual(report['violations'], [])
+
+    def test_progress_does_not_cross_terminal_or_unverified_context(self):
+        event = 'native-foreground-isolation'
+        row = dict(event=event, phase='restore-wait', reason='port-refresh-pending', pid=37,
+                   writerProcessCreation100ns='134401866149618551', powerGeneration=4, edge=8,
+                   sourceRoot='source', refreshSeriesActive=True, refreshTargetIndex=0, refreshTargetCount=4)
+        rows = [row, dict(row, refreshTargetIndex=1), dict(row, refreshTargetIndex=1),
+                row, dict(row, reason='same-helper-terminal-receipt'), row,
+                dict(row, writerProcessCreation100ns='134401866149618552'),
+                dict(row, refreshTargetIndex=True), dict(row, refreshTargetIndex=4)]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'progress.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(r)+'\n' for r in rows))
+            report = audit_zip(path, {'baseEvents': [event]})
+        view = report['files'][0]['nativeForegroundHelperLaneCoverage']['refreshTargetProgress'][event]
+        self.assertEqual(view['qualifiedWaitRows'], 7)
+        self.assertEqual(view['counts'], {'target-index-advanced': 1, 'same-target-index': 1,
+                                        'target-index-regressed': 1, 'unverified-progress-context': 1})
+        self.assertEqual([sample['lines'] for sample in view['examples']], [[1, 2], [2, 3], [3, 4]])
+        self.assertEqual(report['violations'], [])
+
+    def test_next_observation_only_counts_terminal_with_matching_context_and_index(self):
+        from log_lane_audit import foreground_refresh_progress
+
+        event = 'native-foreground-isolation'
+        wait = dict(event=event, phase='restore-wait', reason='port-refresh-pending', pid=37,
+                    writerProcessCreation100ns='134401866149618551', powerGeneration=4, edge=8,
+                    sourceRoot='source', refreshSeriesActive=True, refreshTargetIndex=1, refreshTargetCount=4)
+        terminal = dict(wait, phase='refresh-completed', reason='same-helper-terminal-receipt',
+                        helperExitCode=0, helperPending=False, helperFailure='')
+        view = foreground_refresh_progress(event, enumerate([
+            wait, terminal, wait, dict(terminal, refreshTargetIndex=True), wait,
+            dict(terminal, writerProcessCreation100ns='134401866149618552'), wait], 1))
+        self.assertEqual(view['qualifiedWaitRows'], 4)
+        self.assertEqual(view['nextObservationCounts'], {'reported-zero-exit': 1,
+            'other-foreground-observation': 2, 'no-next-observation-in-member': 1})
+        self.assertEqual(view['counts'], {})
+
+    def test_terminal_attempt_evidence_requires_matching_context_and_valid_receipts(self):
+        from log_lane_audit import foreground_refresh_progress
+
+        for event in ('native-foreground-isolation', 'msi-native-foreground-isolation'):
+            writer = dict(attemptId='refresh-37-1', jobName='Local\\YMCC.Native.Refresh.refresh-37-1',
+                          parentPid=37, childPid=38, phase='created-in-exact-job', reserved=True,
+                          settled=False, writerFence='inherited-exclusive-owner-file-v1')
+            wait = dict(event=event, phase='hide-wait', reason='port-refresh-pending', pid=37,
+                        writerProcessCreation100ns='134401866149618551', powerGeneration=4, edge=8,
+                        sourceRoot='source', refreshSeriesActive=True, refreshTargetIndex=1,
+                        refreshTargetCount=4, nativeRefreshWriter=writer)
+            settled = dict(writer, phase='durably-settled', settled=True)
+            terminal = dict(wait, phase='refresh-completed', reason='same-helper-terminal-receipt',
+                            helperExitCode=0, helperPending=False, helperFailure='', nativeRefreshWriter=settled)
+            other_attempt = dict(settled, attemptId='refresh-37-2', jobName='Local\\YMCC.Native.Refresh.refresh-37-2')
+            missing_child = {key: value for key, value in settled.items() if key != 'childPid'}
+            for label, first, last, expected in (
+                    ('same', wait, terminal, 'reported-attempt-agrees'),
+                    ('attempt', wait, dict(terminal, nativeRefreshWriter=other_attempt), 'reported-attempt-conflicts'),
+                    ('child', wait, dict(terminal, nativeRefreshWriter=dict(settled, childPid=39)), 'reported-attempt-conflicts'),
+                    ('missing-child', wait, dict(terminal, nativeRefreshWriter=missing_child), 'attempt-identity-unverified'),
+                    ('wrong-job', wait, dict(terminal, nativeRefreshWriter=dict(settled, jobName='wrong')), 'attempt-identity-unverified'),
+                    ('wrong-parent', wait, dict(terminal, nativeRefreshWriter=dict(settled, parentPid=99)), 'attempt-identity-unverified'),
+                    ('wait-not-created', dict(wait, nativeRefreshWriter=settled), terminal, 'attempt-identity-unverified'),
+                    ('wrong-context', wait, dict(terminal, edge=9), None),
+                    ('wrong-index', wait, dict(terminal, refreshTargetIndex=2), None),
+                    ('unverified-terminal', wait, dict(terminal, helperPending=True), None)):
+                with self.subTest(event=event, evidence=label):
+                    view = foreground_refresh_progress(event, [(1, first), (2, last)])
+                    self.assertEqual(view['terminalAttemptComparisons'], {expected: 1} if expected else {})
+                    self.assertEqual(view['exactTerminalOutcomesByWaitPhase'],
+                                     {'hide-wait': {'reported-zero-exit': 1}}
+                                     if expected == 'reported-attempt-agrees' else {})
+
+    def test_delayed_terminal_requires_attempt_context_and_member_window(self):
+        from log_lane_audit import foreground_refresh_progress
+
+        event = 'native-foreground-isolation'
+        writer = dict(attemptId='refresh-37', jobName='Local\\YMCC.Native.Refresh.refresh-37',
+                      parentPid=37, childPid=38, phase='created-in-exact-job', reserved=True,
+                      settled=False, writerFence='inherited-exclusive-owner-file-v1')
+        wait = dict(event=event, phase='restore-wait', reason='port-refresh-pending', pid=37,
+                    writerProcessCreation100ns='134401866149618551', powerGeneration=4, edge=8,
+                    sourceRoot='source', refreshSeriesActive=True, refreshTargetIndex=1,
+                    refreshTargetCount=4, nativeRefreshWriter=writer)
+        terminal = dict(wait, phase='refresh-failed', reason='same-helper-terminal-receipt',
+                        helperExitCode=5, helperPending=False, helperFailure='helper-terminal-nonzero-exit',
+                        nativeRefreshWriter=dict(writer, phase='durably-settled', settled=True))
+        intervening = dict(event=event, phase='restore-wait', reason='same-cycle-helper-still-live')
+        other_birth = '134401866149618552'
+        other_wait = dict(wait, writerProcessCreation100ns=other_birth)
+        other_terminal = dict(terminal, writerProcessCreation100ns=other_birth)
+        view = foreground_refresh_progress(event, enumerate([
+            wait, intervening, terminal, other_wait, other_terminal, wait,
+            dict(wait, refreshTargetIndex=2), dict(wait, nativeRefreshWriter=None)], 1),
+            export_writer=('37', wait['writerProcessCreation100ns']))
+        legacy_code = [dict(domain='helper-exit-code', exitQueryState='missing', code=5, rows=1)]
+        self.assertEqual(view['waitEvidenceByPhaseAndWriter'], {'restore-wait': {
+            'export-writer': {'qualifiedWaitRows': 4, 'exactTerminalOutcomes': {'reported-nonzero-exit': 1},
+                              'exactTerminalFailureCodes': legacy_code, 'exactTerminalFailureCodeRowsNotListed': 0,
+                              'waitAttemptRows': {'first-in-member': 2, 'repeated-in-member': 1, 'attempt-unverified': 1}},
+            'same-pid-other-birth': {'qualifiedWaitRows': 1, 'exactTerminalOutcomes': {'reported-nonzero-exit': 1},
+                                     'exactTerminalFailureCodes': legacy_code, 'exactTerminalFailureCodeRowsNotListed': 0,
+                                     'waitAttemptRows': {'first-in-member': 1}},
+        }})
+        query_failed = dict(terminal, helperExitQuery=dict(schema=1, api='GetExitCodeProcess', attempted=True,
+                            succeeded=False, errorDomain='win32-last-error', error=5))
+        query_ok = dict(terminal, helperExitQuery=dict(schema=1, api='GetExitCodeProcess', attempted=True,
+                        succeeded=True, errorDomain=None, error=None))
+        query_view = foreground_refresh_progress(event, enumerate([wait, query_failed, wait, query_ok], 1))
+        tally = query_view['waitEvidenceByPhaseAndWriter']['restore-wait']['export-writer-unresolved']
+        self.assertCountEqual(tally['exactTerminalFailureCodes'], [
+            dict(domain='exit-query-win32-error', exitQueryState='reported-query-failed', code=5, rows=1),
+            dict(domain='helper-exit-code', exitQueryState='reported-query-succeeded', code=5, rows=1),
+        ])
+        facts = dict(Schema=1, Kind='ymcc.gameAuthority.failure', Stage='first',
+                     Result=8, HidCapabilityState='interface-open-failed', LastHidOpenWin32Error=32)
+        diagnostic = dict(state='record-accepted', scope='helper-self-reported-existing-call-facts',
+                          hardwareSuccessProven=False, reportedFacts=facts)
+        authority = dict(query_ok, helperExitCode=8, helperDiagnostic=diagnostic)
+        mismatched = dict(authority, helperDiagnostic=dict(diagnostic, reportedFacts=dict(facts, Result=6)))
+        authority_view = foreground_refresh_progress(event, enumerate([
+            wait, authority, wait, mismatched, wait, dict(query_failed, helperExitCode=8),
+        ], 1))
+        self.assertCountEqual(
+            authority_view['waitEvidenceByPhaseAndWriter']['restore-wait']['export-writer-unresolved']
+                          ['reportedAuthorityFailureFacts'],
+            [dict(stage='first', hidCapabilityState='interface-open-failed', rows=1),
+             dict(stage='unverified', hidCapabilityState='unverified', rows=1)])
+        self.assertEqual(authority_view['waitEvidenceByPhaseAndWriter']['restore-wait']['export-writer-unresolved']
+                                       ['reportedLastHidOpenWin32Errors'],
+                         dict(codes=[dict(code=32, rows=1)], rowsWithoutUsableCode=1, rowsNotListed=0))
+        self.assertEqual(view['repeatedWaitAttemptExamples'], [{'firstLine': 1, 'line': 6, 'phase': 'restore-wait'}])
+        for label, rows, found, unresolved in (
+                ('adjacent', [wait, terminal], {}, 0),
+                ('at-window-edge', [wait, intervening, intervening, intervening, terminal], {'reported-nonzero-exit': 1}, 0),
+                ('outside-window', [wait, intervening, intervening, intervening, intervening, terminal], {}, 1),
+                ('wrong-context', [wait, intervening, dict(terminal, edge=9)], {}, 1),
+                ('wrong-index', [wait, intervening, dict(terminal, refreshTargetIndex=2)], {}, 1),
+                ('missing-attempt', [dict(wait, nativeRefreshWriter=None), intervening, terminal], {}, 1),
+                ('wrong-attempt', [wait, intervening, dict(terminal, nativeRefreshWriter=dict(terminal['nativeRefreshWriter'], childPid=39))], {}, 1),
+                ('unverified-terminal', [wait, intervening, dict(terminal, helperPending=True)], {}, 1),
+                ('repeat-terminal', [wait, intervening, terminal, terminal], {'reported-nonzero-exit': 1}, 0),
+                ('member-ends', [wait, intervening], {}, 1)):
+            with self.subTest(label=label):
+                result = foreground_refresh_progress(event, enumerate(rows, 1))
+                view = result['delayedTerminalFollowup']
+                self.assertEqual(view['outcomes'], found)
+                self.assertEqual(view['otherObservationWaitsWithoutMatch'], unresolved)
+                self.assertEqual(result['exactTerminalOutcomesByWaitPhase'],
+                                 {'restore-wait': {'reported-nonzero-exit': 1}}
+                                 if found or label == 'adjacent' else {})
+
+        conflicting = dict(terminal, phase='refresh-completed', helperExitCode=0, helperFailure='',
+                           nativeRefreshWriter=dict(terminal['nativeRefreshWriter'], childPid=39))
+        for adjacent, origin in (
+                (conflicting, 'reported-attempt-conflicts'),
+                (dict(conflicting, nativeRefreshWriter=None), 'attempt-identity-unverified'),
+                (dict(conflicting, helperPending=True), 'unverified-adjacent-terminal')):
+            with self.subTest(adjacent=origin):
+                view = foreground_refresh_progress(event, enumerate([wait, adjacent, terminal], 1))
+                followup = view['delayedTerminalFollowup']
+                self.assertEqual(followup['matchesByAdjacentObservation'], {origin: 1})
+                self.assertEqual(followup['failureExamples'], [dict(waitLine=1, terminalLine=3, outcome='reported-nonzero-exit')])
+                self.assertEqual(followup['otherObservationWaitsWithoutMatch'], 0)
+                self.assertEqual(followup['unmatchedEligibleByAdjacentObservation'], {})
+                late = foreground_refresh_progress(event, enumerate([wait, adjacent, *[intervening]*3, terminal], 1))
+                self.assertEqual(late['delayedTerminalFollowup']['unmatchedEligibleByAdjacentObservation'], {origin: 1})
+
+
+class ForegroundProofLimitsTests(unittest.TestCase):
+    def test_marker_restores_only_explicit_default_contract(self):
+        from log_lane_audit import native_foreground_helper_record
+
+        for event in ('native-foreground-isolation', 'msi-native-foreground-isolation'):
+            row = dict(event=event, foregroundProofLimitsV1=1)
+            view = native_foreground_helper_record(row)['proofLimits']
+            self.assertEqual(view, {'state': 'reported-defaults', 'restored': {
+                'externalSuppressionVerified': False, 'gameReleaseReceiptProven': False,
+                'externalInputBlocked': 'unverified'}})
+            bad = dict(row, externalInputBlocked='verified')
+            self.assertEqual(native_foreground_helper_record(bad)['proofLimits'],
+                             {'state': 'conflicting-marker', 'restored': {}})
+            wrong_type = dict(row, foregroundProofLimitsV1=True)
+            self.assertEqual(native_foreground_helper_record(wrong_type)['proofLimits'],
+                             {'state': 'invalid-marker', 'restored': {}})
+            self.assertNotIn('proofLimits', native_foreground_helper_record({'event': event}))
+
+
+class ForegroundStaticScopeTests(unittest.TestCase):
+    def test_xusb_root_copy_restores_only_a_valid_singleton(self):
+        from log_lane_audit import native_foreground_helper_record, restore_foreground_xusb_targets
+
+        marker = 'foregroundXusbRootCopyV1'
+        for event in ('native-foreground-isolation', 'msi-native-foreground-isolation'):
+            row = {'event': event, 'phase': 'refresh-failed', 'sourceRoot': 'USB\\SOURCE-ABC-12345-67890123',
+                   'helperExitCode': 5}
+            compact = {**row, marker: 1}
+            old = {**row, 'xusbGameTargets': [row['sourceRoot']]}
+            self.assertEqual(restore_foreground_xusb_targets(compact), (old, 'restored'))
+            view = native_foreground_helper_record(compact)
+            self.assertEqual(view.pop('xusbRootCopy'), {'state': 'restored'})
+            self.assertEqual(view, native_foreground_helper_record(old))
+            self.assertNotIn('xusbGameTargets', compact)
+
+        row = {'event': 'native-foreground-isolation', 'sourceRoot': 'X' * 24, marker: 1}
+        for value in (True, False, 1.0, 0, 2, None):
+            bad = {**row, marker: value}
+            self.assertEqual(restore_foreground_xusb_targets(bad), (bad, 'invalid-xusb-root-marker'))
+        for value in (None, 5, '', 'X' * 23, 'X' * 2049, '\x7f' * 24, '\ud800' * 24, '\u00e9' * 24):
+            bad = {**row, 'sourceRoot': value}
+            self.assertEqual(restore_foreground_xusb_targets(bad), (bad, 'invalid-xusb-root-source'))
+        for value in (None, [], ['X' * 24]):
+            conflict = {**row, 'xusbGameTargets': value}
+            self.assertEqual(restore_foreground_xusb_targets(conflict), (conflict, 'conflicting-xusb-root-marker'))
+        unrelated = {**row, 'event': 'msi-foreground-isolation'}
+        self.assertEqual(restore_foreground_xusb_targets(unrelated), (unrelated, None))
+
+    def test_helper_target_copy_is_lossless_and_local_to_the_marker(self):
+        from log_lane_audit import native_foreground_helper_record, restore_foreground_helper_target
+
+        for event in ('native-foreground-isolation', 'msi-native-foreground-isolation'):
+            for marker, key in ((1, 'sourceRoot'), (2, 'gameSourceCandidate')):
+                row = {'event': event, 'phase': 'restore-wait', 'foregroundHelperTargetCopyV1': marker,
+                       'sourceRoot': 'USB\\SOURCE-ABC-12345-67890123',
+                       'gameSourceCandidate': 'HID\\CANDIDATE-ABC-12345-67890123'}
+                old = {k: v for k, v in row.items() if k != 'foregroundHelperTargetCopyV1'}
+                old['helperGameTarget'] = row[key]
+                self.assertEqual(restore_foreground_helper_target(row), (old, key))
+                view = native_foreground_helper_record(row)
+                self.assertEqual(view.pop('helperTargetCopy'), {'state': 'restored', 'sourceField': key})
+                self.assertEqual(view, native_foreground_helper_record(old))
+                self.assertNotIn('helperGameTarget', row)
+
+        row = {'event': 'native-foreground-isolation', 'foregroundHelperTargetCopyV1': 1,
+               'sourceRoot': 'USB\\SOURCE-ABC-12345-67890123'}
+        for extra, reason in [({'foregroundHelperTargetCopyV1': value}, 'invalid-target-copy-marker')
+                              for value in (True, 1.0, 0, 3, None)] + [
+                ({'helperGameTarget': None}, 'conflicting-target-copy-marker'),
+                ({'sourceRoot': 'short'}, 'invalid-target-copy-source'),
+                ({'sourceRoot': 'X' * 2049}, 'invalid-target-copy-source'),
+                ({'sourceRoot': '\ud800' * 24}, 'invalid-target-copy-source'),
+                ({'foregroundHelperTargetCopyV1': 2}, 'invalid-target-copy-source')]:
+            bad = {**row, **extra}
+            self.assertEqual(restore_foreground_helper_target(bad), (bad, reason))
+            self.assertEqual(native_foreground_helper_record(bad)['helperTargetCopy'], {'state': reason})
+        other = {**row, 'event': 'other'}
+        self.assertEqual(restore_foreground_helper_target(other), (other, None))
+
+    def test_static_scope_defaults_keep_old_nested_projection_and_terminal_evidence(self):
+        from log_lane_audit import (FOREGROUND_STATIC_SCOPES, native_foreground_helper_record,
+                                    restore_foreground_static_scopes)
+        row={'event':'native-foreground-isolation','phase':'refresh-failed','helperExitCode':5,
+             'foregroundScopeDefaultsV1':1,'inputBoundary':{'source':'cached'}}
+        compact={**row,'foregroundStaticScopesV1':1}
+        legacy={**row,**FOREGROUND_STATIC_SCOPES}
+        self.assertEqual(restore_foreground_static_scopes(compact),(legacy,'reported-defaults'))
+        view=native_foreground_helper_record(compact)
+        self.assertEqual(view.pop('staticScopeDefaults'),{'state':'reported-defaults','restored':FOREGROUND_STATIC_SCOPES})
+        self.assertEqual(view,native_foreground_helper_record(legacy))
+
+    def test_static_scope_defaults_reject_mixed_or_invalid_markers(self):
+        from log_lane_audit import restore_foreground_static_scopes, native_foreground_helper_record
+        row={'event':'msi-native-foreground-isolation','foregroundStaticScopesV1':1}
+        cases=[({'foregroundStaticScopesV1':v},'invalid-static-scope-marker') for v in (True,1.0,0,2,None)]
+        cases += [({k:None},'conflicting-static-scope-marker') for k in
+                  ('verificationScope','helperIdentityScope','xusbTargetEvidence')]
+        for update,state in cases:
+            bad={**row,**update}
+            original=bad.copy()
+            self.assertEqual(restore_foreground_static_scopes(bad),(original,state))
+            self.assertEqual(native_foreground_helper_record(bad)['staticScopeDefaults'],{'state':state,'restored':{}})
+            self.assertEqual(bad,original)
+        other={**row,'event':'other'}
+        self.assertEqual(restore_foreground_static_scopes(other),(other,None))
+
+
+class ForegroundBoundaryClockCopiesTests(unittest.TestCase):
+    def test_round_trip_and_helper_view(self):
+        from log_lane_audit import restore_foreground_boundary_clocks as restore, native_foreground_helper_record
+        for event in ('native-foreground-isolation', 'msi-native-foreground-isolation'):
+            boundary = {'captured': True, 'clockCopiesV1': 15, 'captureBeginTick': 0, 'readStartedTick': (1 << 64)-1,
+                        'powerGeneration': 17, 'topologyGeneration': 41, 'readContextStable': False}
+            row = {'event': event, 'inputBoundary': boundary, 'foregroundScopeDefaultsV1': 1}
+            expanded, result = restore(row)
+            copies = {'captureEndTick': 0, 'readCompletedTick': (1 << 64)-1,
+                      'currentPowerGeneration': 17, 'currentTopologyGeneration': 41}
+            self.assertEqual(result, {'state': 'restored', 'fields': copies})
+            self.assertEqual(expanded['inputBoundary'], {**{k: v for k, v in boundary.items() if k != 'clockCopiesV1'}, **copies})
+            self.assertEqual(native_foreground_helper_record(row)['inputBoundaryClockCopies'], result)
+            self.assertEqual(native_foreground_helper_record(row)['scopeDefaults']['state'], 'reported-defaults')
+            self.assertNotIn('captureEndTick', boundary)
+
+    def test_reject_conflicts_and_invalid_types_without_partial_restore(self):
+        from log_lane_audit import restore_foreground_boundary_clocks as restore
+        seed = {'captured': True, 'clockCopiesV1': 5, 'captureBeginTick': 0, 'powerGeneration': 7}
+        def check(update, state):
+            row = {'event': 'native-foreground-isolation', 'inputBoundary': {**seed, **update}}
+            expanded, result = restore(row)
+            self.assertIs(expanded, row)
+            self.assertNotIn('captureEndTick', row['inputBoundary'])
+            self.assertEqual(result['state'], state)
+        for invalid in (None, False, 1.0, '1', 0, -1, 16):
+            check({'clockCopiesV1': invalid}, 'invalid-mask')
+        for invalid in (None, True, 7.0, '7', -1, 1 << 64):
+            check({'powerGeneration': invalid}, 'invalid-source')
+        check({'currentPowerGeneration': None}, 'conflicting-destination')
+        check({'captured': 1}, 'capture-not-reported')
+        for row in ({'event': 'native-foreground-isolation', 'inputBoundary': {'captured': True}},
+                    {'event': 'controller-isolation-boundary', 'inputBoundary': seed}):
+            self.assertEqual(restore(row), (row, None))
+
+
+class ForegroundBoundaryZeroFieldsTests(unittest.TestCase):
+    def test_round_trip_both_formats_and_clock_copies(self):
+        from log_lane_audit import native_foreground_helper_record, restore_foreground_boundary_zero_fields as restore
+        for event in ('native-foreground-isolation', 'msi-native-foreground-isolation'):
+            seed = {'captured': True, 'clockCopiesV1': 1, 'captureBeginTick': 7, 'live': False}
+            for value in (1, 3):
+                boundary = {**seed, 'zeroFieldsV1': value}
+                fields = dict.fromkeys(('lx', 'ly', 'rx', 'ry', 'lt', 'rt'), 0)
+                if value == 3:
+                    fields.update(buttons=0, guide=False)
+                else:
+                    boundary.update(buttons=4, guide=True)
+                row = {'event': event, 'inputBoundary': boundary}
+                expanded, result = restore(row)
+                without_marker = {k: v for k, v in boundary.items() if k != 'zeroFieldsV1'}
+                self.assertEqual(expanded['inputBoundary'], {**without_marker, **fields})
+                self.assertEqual(result, {'state': 'restored', 'fields': fields})
+                view = native_foreground_helper_record(row)
+                self.assertEqual(view['inputBoundaryZeroFields'], result)
+                self.assertEqual(view['inputBoundaryClockCopies']['fields'], {'captureEndTick': 7})
+                self.assertIn('zeroFieldsV1', row['inputBoundary'])
+
+    def test_reject_invalid_markers_or_explicit_destinations_atomically(self):
+        from log_lane_audit import restore_foreground_boundary_zero_fields as restore
+        base = {'captured': True, 'zeroFieldsV1': 3}
+        def check(updates, state):
+            row = {'event': 'native-foreground-isolation', 'inputBoundary': {**base, **updates}}
+            expanded, status = restore(row)
+            self.assertIs(expanded, row)
+            self.assertEqual(status['state'], state)
+            self.assertNotIn('ly', row['inputBoundary'])
+        for value in (True, False, None, 1.0, '1', 0, 2, 4, -1):
+            check({'zeroFieldsV1': value}, 'invalid-mask')
+        for value in (0, 1, None, False):
+            check({'captured': value}, 'capture-not-reported')
+        for key, value in (('lx', 0), ('guide', None), ('buttons', 8)):
+            check({key: value}, 'conflicting-destination')
+        for row in ({'event': 'native-foreground-isolation', 'inputBoundary': {'captured': True}},
+                    {'event': 'controller-isolation-boundary', 'inputBoundary': base}):
+            self.assertEqual(restore(row), (row, None))
+
+
+class ForegroundConfigurationLimitsTests(unittest.TestCase):
+    def test_round_trip_and_phase_reader(self):
+        from log_lane_audit import restore_foreground_configuration_limits, native_foreground_helper_record
+        row = {'event': 'native-foreground-isolation', 'foregroundConfigurationLimitsV1': 5,
+               'foregroundScopeDefaultsV1': 4, 'beforeConfigurationEvidence': {'schema': 1, 'snapshotRead': False},
+               'returnConfigurationEvidence': {'schema': 1, 'scope': 'explicit return'}}
+        expanded, result = restore_foreground_configuration_limits(row)
+        self.assertEqual(result['state'], 'reported-defaults')
+        for key in ('beforeConfigurationEvidence', 'returnConfigurationEvidence'):
+            self.assertIs(expanded[key]['externalInputDeliveryProven'], False)
+            self.assertIs(expanded[key]['inheritedEntryOwnershipProven'], False)
+            self.assertNotIn('externalInputDeliveryProven', row[key])
+        self.assertEqual(expanded['returnConfigurationEvidence']['scope'], 'explicit return')
+        self.assertNotIn('foregroundConfigurationLimitsV1', expanded)
+        self.assertEqual(native_foreground_helper_record(row)['configurationLimits'], result)
+        self.assertEqual(native_foreground_helper_record(row)['scopeDefaults']['state'], 'reported-defaults')
+
+    def test_a_conflict_prevents_any_restore(self):
+        from log_lane_audit import restore_foreground_configuration_limits as restore
+        seed = {'event': 'msi-native-foreground-isolation', 'foregroundConfigurationLimitsV1': 3,
+                'beforeConfigurationEvidence': {'schema': 1}}
+        for child in (None, [], {}, {'schema': True}, {'schema': 1.0}, {'schema': 2},
+                      {'schema': 1, 'externalInputDeliveryProven': True},
+                      {'schema': 1, 'inheritedEntryOwnershipProven': None}):
+            with self.subTest(child=child):
+                row = {**seed, 'hiddenConfigurationEvidence': child}
+                expanded, outcome = restore(row)
+                self.assertIs(expanded, row)
+                self.assertEqual(outcome, {'state': 'conflicting-default-mask', 'restored': {},
+                                           'conflicts': ['hiddenConfigurationEvidence']})
+
+    def test_bad_masks_and_legacy_rows(self):
+        from log_lane_audit import restore_foreground_configuration_limits as restore
+        seed = {'event': 'native-foreground-isolation', 'beforeConfigurationEvidence': {'schema': 1}}
+        for mask in (True, 1.0, '1', None, 0, -1, 8):
+            row = {**seed, 'foregroundConfigurationLimitsV1': mask}
+            expanded, state = restore(row)
+            self.assertIs(expanded, row)
+            self.assertEqual(state['state'], 'invalid-default-mask')
+        self.assertEqual(restore(seed), (seed, None))
+        tagged = {**seed, 'event': 'unrelated', 'foregroundConfigurationLimitsV1': 1}
+        self.assertEqual(restore(tagged), (tagged, None))
+
+
+class ForegroundHelperEmptyStdoutTests(unittest.TestCase):
+    def test_valid_marker_is_equivalent_to_explicit_diagnostic(self):
+        from log_lane_audit import restore_foreground_helper_empty_stdout as restore, native_foreground_helper_record
+        diagnostic = {'state': 'record-missing', 'transport': 'delete-on-close-stdout',
+                      'scope': 'helper-self-reported-existing-call-facts', 'stdoutBytes': 0,
+                      'hardwareSuccessProven': False}
+        for event in ('native-foreground-isolation', 'msi-native-foreground-isolation'):
+            seed = {'event': event, 'reason': 'same-helper-terminal-receipt', 'helperExitCode': 6,
+                    'nativeRefreshWriter': {'attemptId': 'unchanged', 'jobName': 'unchanged', 'writerFence': 'unchanged'}}
+            coded = {**seed, 'foregroundHelperEmptyStdoutV1': 1}
+            explicit = {**seed, 'helperDiagnostic': diagnostic}
+            with self.subTest(event=event):
+                self.assertEqual(restore(coded), (explicit, 'restored'))
+                self.assertEqual(native_foreground_helper_record(coded), native_foreground_helper_record(explicit))
+                self.assertNotIn('helperDiagnostic', coded)
+
+    def test_conflicting_or_invalid_markers_keep_explicit_evidence(self):
+        from log_lane_audit import restore_foreground_helper_empty_stdout as restore, native_foreground_helper_record
+        seed = {'event': 'native-foreground-isolation'}
+        flag = 'foregroundHelperEmptyStdoutV1'
+        explicit = {'state': 'record-accepted', 'reportedFacts': {'Stage': 'prepare', 'Result': 6}}
+        for row, state in [({**seed, flag: 1, 'helperDiagnostic': value}, 'conflicting-helper-empty-stdout-marker')
+                           for value in (None, {}, explicit)] + [
+                               ({**seed, flag: marker}, 'invalid-helper-empty-stdout-marker')
+                               for marker in (False, True, 1.0, '1', None, 0, 2)]:
+            with self.subTest(row=row):
+                restored, actual = restore(row)
+                self.assertIs(restored, row)
+                self.assertEqual(actual, state)
+                view = native_foreground_helper_record(row)
+                self.assertEqual(view.pop('helperEmptyStdout'), {'state': state})
+                self.assertEqual(view, native_foreground_helper_record({k: v for k, v in row.items() if k != flag}))
+
+    def test_no_marker_does_not_conflate_missing_null_or_unavailable(self):
+        from log_lane_audit import restore_foreground_helper_empty_stdout as restore, native_foreground_helper_record
+        seed = {'event': 'msi-native-foreground-isolation'}
+        unavailable = {**seed, 'helperDiagnostic': {'state': 'capture-read-unavailable'}}
+        for row, expected in ((seed, 'missing'), ({**seed, 'helperDiagnostic': None}, 'null'),
+                              (unavailable, 'object'),
+                              ({'event': 'input-host.native-helper-diagnostic', 'foregroundHelperEmptyStdoutV1': 1}, 'missing')):
+            with self.subTest(row=row):
+                self.assertEqual(restore(row), (row, None))
+                view = native_foreground_helper_record(row)
+                self.assertNotIn('helperEmptyStdout', view)
+                self.assertEqual(view['helperDiagnostic']['containerState'], expected)
+        self.assertEqual(native_foreground_helper_record(unavailable)['helperDiagnostic']['reported']['state'],
+                         'capture-read-unavailable')
+
+
 class ForegroundPhaseSnapshotTests(unittest.TestCase):
     @staticmethod
     def snapshot(**updates):
@@ -11362,9 +19758,257 @@ class NativeControlWindowReaderTests(unittest.TestCase):
             self.assertIn('nativeForegroundHelperEvidence',view)
 
 
+class InputHostSubmitStatsEvidenceTests(unittest.TestCase):
+    def test_same_row_request_and_stats_keep_different_sequence_scopes(self):
+        from log_lane_audit import input_host_submit_stats_record
+        detail = dict(ok=True, runId='run', epoch=2, persona='steamdeck', frameOk=21, frameFail=1,
+                      neutralOk=2, neutralFail=0, lastSequence=39, lastDetail='report-submitted')
+        request = dict(schema=1, requestId='request', sequence=40, persona='steamdeck', protocolPowerGeneration=11)
+        row = dict(ok=True, runId='run', hostInstanceId='host', epoch=2, persona='elite', phase='wake-recover',
+                   queryPowerGeneration=10, queryCompletedPowerGeneration=12,
+                   submitStatsReceipt=request, detail=json.dumps(detail))
+        record = input_host_submit_stats_record(row)
+        self.assertEqual(record['state'], 'reported-bound-accepted-request')
+        self.assertEqual(record['acceptedRequest']['sequence'], 40)
+        self.assertEqual(record['hostStats']['lastSequence'], 39)
+        self.assertTrue(record['nativePowerChangedDuringQuery'])
+        self.assertEqual(record['nativeScope']['persona'], 'elite')
+        for change, expected in ((dict(submitStatsReceipt=None, persona='steamdeck'), 'accepted-request-identity-unavailable'),
+                                 (dict(ok=False, submitStatsReceipt=None), 'query-failed'),
+                                 (dict(ok=False), 'contradictory-failed-query'),
+                                 (dict(submitStatsReceipt={**request, 'sequence':True}), 'invalid-accepted-request'),
+                                 (dict(detail=json.dumps({**detail, 'runId':'different'})), 'same-row-scope-unresolved'),
+                                 (dict(detail='{"ok":true,'+json.dumps(detail)[1:]), 'invalid-or-missing-host-stats')):
+            self.assertEqual(input_host_submit_stats_record({**row, **change})['state'], expected)
+        legacy = {k:v for k,v in row.items() if k!='submitStatsReceipt'}
+        self.assertEqual(input_host_submit_stats_record({**legacy,'persona':'steamdeck'})['state'], 'legacy-identity-unavailable')
+
+    def test_archive_reports_only_ordered_resident_rows_with_original_locations(self):
+        import warnings
+
+        rows = [dict(event='input-host-submit-stats', ok=False, phase='release-window-close'),
+                dict(event='unrelated'), dict(event='input-host-submit-stats', ok=True, detail='{}')]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'stats.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', ''.join(json.dumps(row)+'\n' for row in rows))
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', UserWarning)
+                    archive.writestr('native-lifecycle.log.1', json.dumps(rows[0])+'\n')
+                archive.writestr('native-lifecycle.1.log', '\n'+json.dumps(rows[0])+'\n')
+                archive.writestr('native-lifecycle.previous.log', json.dumps(rows[0])+'\n')
+                archive.writestr('native-detail.log', json.dumps(rows[0])+'\n')
+                archive.writestr('nested/native-lifecycle.1.log', json.dumps(rows[0])+'\n')
+                archive.writestr('native-lifecycle.log.pending', json.dumps(rows[0])+'\n')
+            evidence = audit_zip(path, {'baseEvents':['input-host-submit-stats']})['commonEvidence']['inputHostSubmitStatsEvidence']
+        self.assertEqual(evidence['rowsByState'], {'query-failed':4, 'invalid-or-missing-host-stats':1})
+        self.assertEqual([(o['file'],o['archiveEntryOccurrence'],o['line']) for o in evidence['observations']],
+                         [('native-lifecycle.log.1',0,1), ('native-lifecycle.log.1',0,3),
+                          ('native-lifecycle.log.1',1,1), ('native-lifecycle.1.log',0,2),
+                          ('native-lifecycle.previous.log',0,1)])
+
+
+class CommandResultSuffixTests(unittest.TestCase):
+    def test_explicit_command_results_only_and_no_unterminated_tail(self):
+        from log_lane_audit import _native_low_appended_events
+        frame = dict(event='input-host-command-result', command='SUBMIT_FRAME', ok=True)
+        failure = dict(frame, ok=False, phase='transport')
+        alias = dict(kind=frame['event'], command=frame['command'], ok=True)
+        raw = [(json.dumps(row) + '\r\n').encode() for row in (alias, frame, failure)]
+        result = _native_low_appended_events(b''.join(raw) + raw[1][:-2])
+        self.assertEqual(result['inputHostCommandResultLaneCoverage']['states'], {
+            'reported-detail-frame-success': {'rows': 1, 'bytes': len(raw[1]), 'exampleLines': [2]},
+            'resident-failure': {'rows': 1, 'bytes': len(raw[2]), 'exampleLines': [3]},
+        })
+
+
+class HttpFailureSuffixTests(unittest.TestCase):
+    def test_suffix_does_not_infer_failure_kind_from_deadline_flag(self):
+        from log_lane_audit import _native_low_appended_events
+        failure = dict(schema=1, scope='exact-existing-error-string;not-independent-api-observation',
+                       kind='power-admission-refused', phase='before-transport', api=None,
+                       code=None, codeDomain=None, codeKnown=False)
+        row = dict(event='http-request-failed', deadlineExpired=True)
+        raw = [(json.dumps(r) + '\r\n').encode() for r in (dict(row, httpFailure=failure), row,
+               dict(row, httpFailure=dict(failure, phase='send')))]
+        view = _native_low_appended_events(b''.join(raw) + raw[0][:-2])['httpFailureCoverage']
+        self.assertEqual(view['states'], {state: {'rows': 1, 'bytes': len(data), 'exampleLines': [line]}
+            for line, (state, data) in enumerate(zip(('power-admission-refused', 'missing', 'contradictory'), raw), 1)})
+
+
+class SwitchVerificationSuffixTests(unittest.TestCase):
+    def test_switch_verification_suffix_keeps_inspection_distinct_from_final(self):
+        from log_lane_audit import _native_low_appended_events
+        event = {'event': 'input-host-switch-verification'}
+        final = dict(event, stage='final', resultScope='local-switch-verification',
+                     outcome='failure', finalReason='candidate-failure', candidateIsFinal=False)
+        inspect = dict(event, stage='inspection', state='evidence-unknown', candidateIsFinal=False, replay=False)
+        rows = [final, inspect, dict(final, resultScope='other'), dict(inspect, outcome='success')]
+        raw = [(json.dumps(row) + '\r\n').encode() for row in rows]
+        view = _native_low_appended_events(b''.join(raw) + raw[0][:-2])['inputHostSwitchVerificationCoverage']
+        self.assertEqual(view['states'], {state: {'rows': 1, 'bytes': len(line), 'exampleLines': [i]}
+            for i, (state, line) in enumerate(zip(('local-final-failure', 'inspection-observation',
+                'unverified-final', 'unverified-inspection'), raw), 1)})
+
+class SteamGameLinkPublicationTests(unittest.TestCase):
+    def test_appended_suffix_retains_cause_coverage_without_counting_tail(self):
+        from log_lane_audit import _native_low_appended_events
+        row = {'event': 'steam-game-link-state', 'logProjection': 'steam-original-target-diagnostic-v1'}
+        raw = [(json.dumps({**row, **fields}) + '\r\n').encode() for fields in (
+            {'publicationCauseV1': 2}, {'publicationCauseV1': 3}, {},
+            {'publicationCauseV1': True}, {'publicationCauseV1': 1, 'logProjection': 'unknown'},
+            {'publicationCauseV1': 1})]
+        result = _native_low_appended_events(b'bad\n' + b''.join(raw[:-1]) + raw[-1][:-2])
+        coverage = result['steamGameLinkPublicationCoverage']
+        self.assertEqual(coverage['states'], {name: {'rows': 1, 'bytes': len(data), 'exampleLines': [line]}
+            for line, (name, data) in enumerate(zip(('startup-capture-only', 'state-and-startup-capture',
+                'unmarked', 'invalid-cause', 'unverified-projection'), raw), 2)})
+        self.assertIn('suffix-relative', coverage['scope'])
+        self.assertEqual(result['unterminatedTailBytes'], len(raw[-1]) - 2)
+        self.assertEqual(result['unresolvedLines'], 1)
+
+    def test_only_marked_projected_receipts_support_lane_findings(self):
+        row = {'event': 'steam-game-link-state', 'logProjection': 'steam-original-target-diagnostic-v1'}
+        raw = [(json.dumps({**row, **values}) + '\r\n').encode() for values in (
+            {'publicationCauseV1': 1}, {'publicationCauseV1': 2}, {'publicationCauseV1': 3}, {},
+            {'publicationCauseV1': True}, {'publicationCauseV1': 2.0}, {'publicationCauseV1': 4},
+            {'publicationCauseV1': 2, 'logProjection': 'unknown'})]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'steam-link.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log', b''.join(raw))
+                archive.writestr('native-detail.log.1', b'bad\n' + b''.join(raw))
+                archive.writestr('nested/native-detail.log', raw[0])
+            result = audit_zip(path, {'baseEvents': ['steam-game-link-state']})
+        low, detail = (next(item for item in result['files'] if item['file'] == name)
+                       ['steamGameLinkPublicationCoverage']['states']
+                       for name in ('native-lifecycle.log', 'native-detail.log.1'))
+        self.assertEqual({key: item['rows'] for key, item in low.items()}, {
+            'state-receipt': 1, 'startup-capture-only': 1, 'state-and-startup-capture': 1,
+            'unmarked': 1, 'invalid-cause': 3, 'unverified-projection': 1})
+        self.assertEqual(detail['startup-capture-only'], {'rows': 1, 'bytes': len(raw[1]), 'exampleLines': [3]})
+        finding, = [item for item in result['violations'] if item['kind'] == 'steam-game-link-receipt-in-native-detail']
+        self.assertEqual((finding['file'], finding['exampleLines']), ('native-detail.log.1', [2, 3, 4]))
+        footprint = finding['nativeDetailFindingWriterFootprint']
+        self.assertEqual(sum(group['bytes'] for group in footprint['buckets'].values()), sum(map(len, raw[:3])))
+
+
+class SummonSelectionLaneTests(unittest.TestCase):
+    def test_inline_and_compact_selection_are_resident_but_conflicting_shapes_are_unknown(self):
+        event = 'summon-isolation-selected'
+        compact = dict(event=event, session=0, mode='light-no-game', lightTicketSerial=3,
+                       entrypoint='foreground-main-window', summonSelectionDefaultsV1=1)
+        inline = dict(event=event, session=1, mode='original', authority='unique-game-observation',
+                      nativeBorrowExemptionRequested=False, physicalIsolationPolicy='original-owner')
+        rows = [compact, inline, dict(compact, authority='unique-game-observation'),
+                dict(compact, summonSelectionDefaultsV1=True), dict(compact, lightTicketSerial=0),
+                dict(inline, nativeBorrowExemptionRequested=0), dict(inline, session=False)]
+        raw = [(json.dumps(row) + '\r\n').encode() for row in rows]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'summon.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in ('native-lifecycle.log', 'native-detail.log.1', 'nested/native-detail.log.1'):
+                    archive.writestr(name, b'\n' + b''.join(raw))
+            result = audit_zip(path, {'baseEvents': [event]})
+        finding, = [row for row in result['violations'] if row['kind'] == 'summon-isolation-selection-in-native-detail']
+        self.assertEqual((finding['file'], finding['exampleLines']), ('native-detail.log.1', [2, 3]))
+        low, = [row for row in result['files'] if row['file'] == 'native-lifecycle.log']
+        groups = low['summonIsolationSelectionLaneEvidence']['encodings']
+        self.assertEqual(groups['compact'], {'rows': 1, 'bytes': len(raw[0]), 'exampleLines': [2]})
+        self.assertEqual(groups['inline'], {'rows': 1, 'bytes': len(raw[1]), 'exampleLines': [3]})
+        self.assertEqual(groups['unverified']['rows'], 5)
+
+
+class PreTargetHideLaneTests(unittest.TestCase):
+    def test_only_proven_phase_receipts_in_root_detail_count_as_misplaced(self):
+        event = 'input-host-hide-not-admitted'
+        base = dict(event=event, sourcePresent=True, retry=True, safeStop=True, physicalHidAdmitted=False)
+        records = [dict(base, phase='initial', runId='test-run'),
+                   dict(base, phase='retry-result', resetOk=True),
+                   dict(base, phase='retry-result', resetOk=True, physicalHidAdmitted=True),
+                   dict(base, phase='retry-result', resetOk=False),
+                   dict(base, phase='refused-pre-target'),
+                   dict(base, phase='retry-result', resetOk=False, physicalHidAdmitted=True),
+                   dict(base, phase='refused-pre-target', retry=1),
+                   dict(base, phase='future'),
+                   dict(base, event='other', kind=event, phase='refused-pre-target')]
+        raw = [(json.dumps(row) + '\r\n').encode() for row in records]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'pre-target.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name in ('native-lifecycle.log', 'native-detail.log.1', 'nested/native-detail.log.1'):
+                    archive.writestr(name, b'\n' + b''.join(raw))
+            result = audit_zip(path, {'baseEvents': [event]})
+        finding, = [row for row in result['violations'] if row['kind'] == 'pre-target-hide-receipt-in-native-detail']
+        self.assertEqual((finding['file'], finding['exampleLines']), ('native-detail.log.1', [2, 3, 4, 5, 6]))
+        footprint = finding['nativeDetailFindingWriterFootprint']
+        self.assertEqual(sum(bucket['bytes'] for bucket in footprint['buckets'].values()), sum(map(len, raw[:5])))
+        low, = [item for item in result['files'] if item['file'] == 'native-lifecycle.log']
+        phases = low['preTargetHideLaneEvidence']['phases']
+        self.assertEqual({key: value['rows'] for key, value in phases.items()}, {
+            'initial': 1, 'retry-not-admitted': 1, 'retry-admitted': 1, 'retry-reset-failed': 1,
+            'refused-pre-target': 1, 'unverified': 3})
+
+
 class ConnectionTruthLogRecoveryTests(unittest.TestCase):
+    def test_retained_selection_comparison_respects_writer_and_member_boundaries(self):
+        normal = {**self.row(), 'diagnosticRecoveryReoffer': False}
+        other_birth = {**normal, 'writerProcessCreation100ns': '2'}
+        legacy = {key: value for key, value in normal.items()
+                  if key not in ('diagnosticRecoveryReoffer', 'observationScope')}
+        rows = [normal, other_birth, {**normal, 'leftTrigger': 90}, self.row(), legacy,
+                {**normal, 'guide': True, 'buttonMask': 1024}, {**normal, 'connectedMask': True}, normal,
+                {**normal, 'writerProcessCreation100ns': None}, normal]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'selection.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for name, items in (('native-lifecycle.log', rows), ('native-lifecycle.log.1', [normal]),
+                                    ('nested/native-lifecycle.log', [normal, normal])):
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in items))
+            result = audit_zip(path, {'baseEvents': ['domain-pad-truth']})
+        evidence = result['commonEvidence']['connectionTruthLogEvidence']['retainedSelectionEvidence']
+        self.assertEqual(evidence['rowsByComparison'], {
+            'first-comparable-retained-row': 5, 'selection-key-changed': 1,
+            'reported-log-recovery-reoffer': 1, 'same-key-reoffer-unconfirmed': 1,
+            'same-key-without-reported-reoffer': 1, 'writer-unresolved': 1, 'fields-unresolved': 1})
+        self.assertEqual(evidence['sameKeyWithoutReportedReofferExamples'], [{
+            'file': 'native-lifecycle.log', 'archiveEntryOccurrence': 0, 'line': 3,
+            'writerPid': 37, 'writerProcessCreation100ns': normal['writerProcessCreation100ns']}])
+        self.assertEqual(result['violations'], [])
+
+    def test_truth_scope_round_trip_and_detail_lane_findings(self):
+        normal = {**self.row(), 'buttonMask': 0, 'diagnosticRecoveryReoffer': False}
+        recovered = {**normal, 'diagnosticRecoveryReoffer': True, 'guide': True, 'buttonMask': 1024}
+        encoded = {key: value for key, value in recovered.items() if key != 'observationScope'}
+        encoded['connectionTruthScopeV1'] = 1
+        self.assertEqual(self.view(encoded), self.view(recovered))
+        conflict = {**encoded, 'observationScope': normal['observationScope']}
+        for bad in (conflict, {**encoded, 'connectionTruthScopeV1': True},
+                    {**encoded, 'diagnosticRecoveryReoffer': 1}):
+            self.assertEqual(self.view(bad)['state'], 'invalid-connection-truth-fields')
+        legacy = {key: value for key, value in normal.items() if key != 'diagnosticRecoveryReoffer'}
+        rows = [normal, encoded, conflict, legacy, {**encoded, 'buttonMask': 0},
+                {**normal, 'connectedMask': True}, {**encoded, 'connectionTruthScopeV1': 1.0}]
+        raw = [(json.dumps(row) + '\r\n').encode() for row in rows]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'connection.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-detail.log.1', b'bad\n' + b''.join(raw))
+                archive.writestr('native-lifecycle.log', raw[1])
+                archive.writestr('nested/native-detail.log.1', raw[0])
+            audit = audit_zip(path, {'baseEvents': ['domain-pad-truth']})
+            payloads = [item for item in iter_ai_records(path) if 'connectionTruthScope' in item]
+        findings = [row for row in audit['violations'] if row['kind'] == 'connection-truth-resident-in-native-detail']
+        self.assertEqual([(r['file'], r['exampleLines']) for r in findings], [('native-detail.log.1', [2, 3])])
+        footprint = findings[0]['nativeDetailFindingWriterFootprint']
+        self.assertEqual(sum(bucket['bytes'] for bucket in footprint['buckets'].values()), sum(map(len, raw[:2])))
+        self.assertCountEqual([r['value'] for r in payloads if r['connectionTruthScope']['state'] == 'restorable'],
+                         [encoded, rows[4], encoded])
+        summary = audit['commonEvidence']['connectionTruthLogEvidence']
+        self.assertEqual(summary['rowsByState'], {'reported-current-truth-after-log-recovery': 1})
+
     @staticmethod
-    def row():return {'event':'domain-pad-truth','pid':37,'writerProcessCreation100ns':'9007199254740993','guide':False,'connected':True,'multipleActive':False,'ymccForeground':False,'hostPrepared':True,'connectedMask':1,'virtualEndpointMask':0,'admittedMask':1,'primarySlot':0,'leftTrigger':0,'rightTrigger':0,'diagnosticRecoveryReoffer':True,'observationScope':'current-connection-truth;not-input-edge-or-device-recovery'}
+    def row():return {'event':'domain-pad-truth','pid':37,'writerProcessCreation100ns':'9007199254740993','guide':False,'buttonMask':0,'connected':True,'multipleActive':False,'ymccForeground':False,'hostPrepared':True,'connectedMask':1,'virtualEndpointMask':0,'admittedMask':1,'primarySlot':0,'leftTrigger':0,'rightTrigger':0,'diagnosticRecoveryReoffer':True,'observationScope':'current-connection-truth;not-input-edge-or-device-recovery'}
     @staticmethod
     def view(row):
         from log_lane_audit import connection_truth_log_record
@@ -11375,9 +20019,70 @@ class ConnectionTruthLogRecoveryTests(unittest.TestCase):
         row=self.row();row.pop('diagnosticRecoveryReoffer');row.pop('observationScope');value=self.view(row);self.assertEqual(value['state'],'legacy-connection-truth;reoffer-unconfirmed');self.assertNotIn('diagnosticRecoveryReoffer',value['reported'])
         for key,bad in [('diagnosticRecoveryReoffer',1),('connectedMask',True),('primarySlot',4),('observationScope','private'*10000)]:
             row=self.row();row[key]=bad;value=self.view(row);self.assertEqual(value['state'],'invalid-connection-truth-fields');self.assertNotIn('private',json.dumps(value))
+    def test_button_mask_is_preserved_and_conflicts_are_unresolved(self):
+        valid = {**self.row(), 'buttonMask': 65535, 'guide': True}
+        conflict = {**valid, 'guide': False}
+        missing = {key: value for key, value in valid.items() if key != 'buttonMask'}
+        self.assertEqual(self.view(valid)['reported']['buttonMask'], 65535)
+        self.assertEqual(self.view(conflict)['fieldIssues'], ['guide:button-mask-conflict'])
+        for row in (missing, {**valid, 'buttonMask': True}, {**valid, 'buttonMask': 65536}):
+            value = self.view(row)
+            self.assertEqual(value['state'], 'invalid-connection-truth-fields')
+            self.assertNotIn('buttonMask', value['reported'])
+        legacy = {key: value for key, value in missing.items()
+                  if key not in ('diagnosticRecoveryReoffer', 'observationScope')}
+        self.assertEqual(self.view(legacy)['state'], 'legacy-connection-truth;reoffer-unconfirmed')
+        self.assertEqual(self.view({**legacy, 'buttonMask': 0})['state'], 'legacy-invalid-connection-truth')
+        from log_lane_audit import connection_truth_log_evidence
+        rows = [(1, valid), (2, conflict)]
+        evidence = connection_truth_log_evidence([('native-lifecycle.log', rows, {})], 37,
+                                                   export_writer=('37', valid['writerProcessCreation100ns']))
+        self.assertEqual(evidence['retainedSelectionEvidence']['rowsByComparison'],
+                         {'reported-log-recovery-reoffer': 1, 'fields-unresolved': 1})
     def test_middle_recovery_witness_and_private_identity_are_bounded(self):
         from log_lane_audit import connection_truth_log_evidence
         normal=self.row();normal['diagnosticRecoveryReoffer']=False;reoffer=self.row();reoffer['pid']={'private':'secret'*10000};reoffer['writerProcessCreation100ns']='9'*10000;rows=[normal]*100+[reoffer]+[normal]*100;value=connection_truth_log_evidence([('native-lifecycle.log',list(enumerate(rows,1)),{})],37);self.assertEqual(value['rowsObserved'],201);self.assertTrue(any(q['record']['state']=='reported-current-truth-after-log-recovery' for q in value['observations']));self.assertLessEqual(len(value['observations']),19);self.assertNotIn('secret',json.dumps(value));self.assertFalse(value['completeHistoryProven'])
+
+
+    def test_archive_writer_birth_and_low_member_occurrence_are_preserved(self):
+        import warnings
+
+        row = self.row()
+        original = {**row, 'diagnosticRecoveryReoffer': False}
+        old_same_pid = {**row, 'writerProcessCreation100ns': '123'}
+        other = {**row, 'pid': 38}
+        unknown = {**row, 'writerProcessCreation100ns': None}
+        operation = dict(schema=1, id='37-8-1', writerPid=37,
+                         writerProcessCreation100ns=row['writerProcessCreation100ns'],
+                         ordinal='1', startedTickMs='8', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        manifest = 'processId=37\nexportOperation=' + json.dumps(operation) + '\n'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'connection.zip'
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', UserWarning)
+                with zipfile.ZipFile(path, 'w') as bundle:
+                    bundle.writestr('YeManCC-export-manifest.txt', manifest)
+                    bundle.writestr('native-lifecycle.log', '\n' + json.dumps(original) + '\n')
+                    bundle.writestr('native-lifecycle.1.log', json.dumps(old_same_pid) + '\n')
+                    bundle.writestr('native-lifecycle.1.log', json.dumps(other) + '\n')
+                    for name in ('native-lifecycle.log.previous', 'native-lifecycle.log.pending',
+                                 'native-detail.log', 'nested/native-lifecycle.1.log'):
+                        bundle.writestr(name, json.dumps(unknown) + '\n')
+            view = audit_zip(path, {'baseEvents': ['domain-pad-truth']})['commonEvidence']['connectionTruthLogEvidence']
+        self.assertEqual(view['rowsObserved'], 4)
+        self.assertEqual(view['rowsByWriterRelation'], {'export-writer': 1, 'same-pid-other-birth': 1,
+                                                       'other-writer': 1, 'writer-unresolved': 1})
+        self.assertEqual(view['reportedExportWriter'], {'writerPid': 37,
+                                                      'writerProcessCreation100ns': row['writerProcessCreation100ns']})
+        self.assertEqual([(o['file'], o['archiveEntryOccurrence'], o['line'], o['writerRelation'])
+                          for o in view['observations']], [
+            ('native-lifecycle.log', 0, 2, 'export-writer'),
+            ('native-lifecycle.1.log', 0, 1, 'same-pid-other-birth'),
+            ('native-lifecycle.1.log', 1, 1, 'other-writer'),
+            ('native-lifecycle.log.previous', 0, 1, 'writer-unresolved')])
+        self.assertEqual(view['observations'][1]['pidRelation'], 'current-pid-match')
+        no_writer = common_evidence_summary({}, [('native-lifecycle.log', [(1, original)], {})], 37)
+        self.assertEqual(no_writer['connectionTruthLogEvidence']['rowsByWriterRelation'], {'export-writer-unresolved': 1})
 
 
 class ControllerLocalVisibilityTests(unittest.TestCase):
@@ -11433,6 +20138,49 @@ class ControllerLocalVisibilityTests(unittest.TestCase):
     def test_slot_reports_are_bounded_typed_and_not_hid_enumeration(self):
         row=self.slots();row['hidGamepads']=[{'path':'private'*100000}];value=self.view(row);self.assertEqual(value['state'],'reported-native-xinput-slot-results');self.assertFalse(value['hidPathOrHidControllerCountInspected']);self.assertNotIn('private',json.dumps(value));row['slots'][1]=dict(row['slots'][0]);self.assertEqual(self.view(row)['state'],'invalid-native-slot-fields')
         row=self.slots();row['slots']*=10000;self.assertEqual(self.view(row)['state'],'invalid-native-slot-fields');row=self.slots();row['connectedMask']=2;self.assertEqual(self.view(row)['state'],'invalid-native-slot-fields')
+    def test_packed_xinput_slots_restore_results_and_hid_evidence(self):
+        from log_lane_audit import restore_xinput_slot_results
+        original = self.slots()
+        original['slots'][0]['paths'] = ['test-path']
+        original['slots'][2]['result'] = 5
+        original['slots'][3]['newField'] = None
+        original['hidGamepads'] = []
+        original['hidEnumeration'] = dict(schema=1, state='partial-device-read', pathLimit=12,
+                                          sizeCount=1, listCount=1, scannedCount=1, deviceReadFailures=1,
+                                          firstFailureStage='device-info', firstWin32Error=5)
+        self.assertEqual(restore_xinput_slot_results(original), (original, None))
+        packed = dict(original)
+        slots = packed.pop('slots')
+        packed['slotResultsV1'] = [slots[0], 1167, slots[2], slots[3]]
+        before = json.dumps(packed, sort_keys=True)
+        self.assertEqual(restore_xinput_slot_results(packed), (original, 'restored'))
+        result = self.view(packed)
+        self.assertEqual(result.pop('slotResultsV1State'), 'restored')
+        self.assertEqual(result, self.view(original))
+        self.assertEqual(result['hidEnumeration']['state'], 'partial-device-read')
+        self.assertEqual(result['reportedConnectedXinputSlots'], [0])
+        inconsistent = self.view(dict(packed, connectedMask=2))
+        self.assertIn('slots:success-results-disagree-with-connected-mask', inconsistent['fieldIssues'])
+        self.assertEqual(json.dumps(packed, sort_keys=True), before)
+
+    def test_packed_xinput_slots_reject_invalid_types_positions_and_conflicts(self):
+        row = self.slots()
+        success = row.pop('slots')[0]
+        for bad in [True, 1167.0, '1167', 5, None, {'slot': 0, 'result': 1167},
+                    {'slot': True, 'result': 1167}, {'slot': 1, 'result': False},
+                    {'slot': 1, 'result': -1}, {'slot': 1, 'result': 1 << 32}]:
+            with self.subTest(entry=bad):
+                result = self.view(dict(row, slotResultsV1=[success, bad, 1167, 1167]))
+                self.assertEqual(result['slotResultsV1State'], 'invalid')
+                self.assertEqual(result['state'], 'invalid-native-slot-fields')
+        for bad in [None, {}, [success, 1167, 1167]]:
+            self.assertEqual(self.view(dict(row, slotResultsV1=bad))['slotResultsV1State'], 'invalid')
+        conflict = self.view(dict(self.slots(), slotResultsV1=[success, 1167, 1167, 1167]))
+        self.assertEqual(conflict['slotResultsV1State'], 'conflict')
+        self.assertEqual(conflict['state'], 'invalid-native-slot-fields')
+        self.assertIn('slots:packed-conflict', conflict['fieldIssues'])
+        self.assertIn('slots:missing-invalid-or-duplicate-entry', conflict['fieldIssues'])
+
     def test_middle_pending_witness_and_current_bank_survive_noise(self):
         rows=[]
         for i in range(100):row=self.readback();row['pid']=38;rows.append(row)
@@ -11632,6 +20380,49 @@ class IpcRecoveryReofferReaderTests(unittest.TestCase):
             result=audit_zip(path,{'baseEvents':[]})
         violations=[v for v in result['violations'] if v['kind']=='ipc-repeated-or-untracked-detail-in-native-low']
         self.assertEqual(len(violations),1);self.assertEqual(violations[0]['counts']['all'],3);self.assertEqual(violations[0]['exampleLines'],[2,4,6])
+
+    def test_resident_ipc_witnesses_are_flagged_only_in_root_detail(self):
+        import warnings
+
+        events = ('ipc-response-delivery-failed', 'ipc-response-delivery-exception', 'ipc-response-serialization-failed')
+        qualified = [dict(self.row(reason), event=event, pid=37, writerProcessCreation100ns='123')
+                     for event in events
+                     for reason in ('first-type', 'capacity-first-witness', 'unclassified-first-witness',
+                                    'type-recovery-witness', 'capacity-recovery-witness', 'unclassified-recovery-witness')]
+        qualified.append(dict(AuditTests.ipc_row(), pid=37, writerProcessCreation100ns='123'))
+        detail = [self.row(reason) for reason in ('repeat-type', 'capacity-detail', 'unclassified-detail')]
+        invalid = [self.row(epoch=0), dict(self.row(), event='unrelated'),
+                   {k: v for k, v in self.row().items() if k != 'failureLogSelection'}]
+        for key, bad in (('recoveryEpoch', False), ('scope', 'future'), ('schema', True), ('typeIndex', None), ('extra', True)):
+            row = self.row()
+            row['failureLogSelection'][key] = bad
+            invalid.append(row)
+
+        def wire(row):
+            return (json.dumps(row) + '\r\n').encode('ascii')
+
+        names = ('native-detail.log', 'native-detail.log.previous', 'native-detail.2.log', 'native-detail.2.log')
+        payload = b'{partial\r\n' + b''.join(map(wire, (*qualified, *detail, *invalid)))
+        with tempfile.TemporaryDirectory(prefix='ymcc-ipc-witness-lanes-') as root:
+            path = Path(root) / 'ipc-witnesses.zip'
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', UserWarning)
+                with zipfile.ZipFile(path, 'w') as z:
+                    for name in (*names, 'nested/native-detail.log'):
+                        z.writestr(name, payload)
+                    z.writestr('native-lifecycle.log', b''.join(map(wire, qualified)))
+            result = audit_zip(path, {'baseEvents': list(events)})
+        findings = [(v['file'], v['archiveEntryOccurrence'], v['event'], v['exampleLines'], v['counts']['all'],
+                     sum(part['bytes'] for part in v['nativeDetailFindingWriterFootprint']['buckets'].values()))
+                    for v in result['violations'] if v['kind'] == 'ipc-failure-witness-in-native-detail']
+        expected = []
+        for idx, name in enumerate(names):
+            for event in events:
+                selected = [(line, row) for line, row in enumerate(qualified, 2) if row['event'] == event]
+                expected.append((name, int(idx == 3), event, [line for line, _ in selected],
+                                 len(selected), sum(len(wire(row)) for _, row in selected)))
+        self.assertCountEqual(findings, expected)
+
     def test_middle_rare_recovery_witness_survives_original_summary_bound(self):
         rows=[self.row('repeat-type') for _ in range(5000)];rows[2500]=self.row('type-recovery-witness',27)
         result=self.summary(rows);self.assertLessEqual(len(result['observations']),result['maxListedObservations']);self.assertIn(2501,[r['line'] for r in result['observations']])
@@ -12335,6 +21126,69 @@ class ArchiveCleanupObservationTests(unittest.TestCase):
 
 
 class ArchiveSnapshotWorkTests(unittest.TestCase):
+    def test_checkpoint_work_comparison_detects_disagreeing_components_at_equal_total(self):
+        from log_lane_audit import export_snapshot_work_comparison
+        field = 'sourceSnapshotWallAccounting'
+        accounting = dict(state='reported-wall-accounting', sourceSnapshotMs=50,
+                          completedIntervalsMs={'rootCopy': 10, 'rootInspectionBatch': 30},
+                          notEntered=['steamCopy', 'manifestCopy'])
+        boundary = dict(timingState='reported-pre-tar-checkpoint', attempt=2, **{field: accounting})
+        changed = dict(accounting, completedIntervalsMs={'rootCopy': 11, 'rootInspectionBatch': 29})
+        completed = {'attempt': 2, field: changed}
+        view = dict(state='terminal-in-another-archive', terminal={'reported': {'attempts': 2}},
+                    archiveSnapshotWork={'attempts': [{'attempt': 1, field: accounting}, completed]})
+        compare = lambda: export_snapshot_work_comparison(boundary, view)
+        self.assertEqual(compare()['state'], 'conflicting-report')
+        self.assertEqual(compare()['differingFields'], ['completedIntervalsMs'])
+        completed[field] = accounting
+        self.assertEqual(compare()['state'], 'reported-accounting-agrees')
+        completed[field] = {'state': 'batch-wall-unavailable'}
+        self.assertEqual(compare()['state'], 'no-comparable-accounting')
+        view['differentArchiveSnapshotWorkProjections'] = True
+        self.assertEqual(compare()['state'], 'conflicting-terminal-evidence')
+
+    def test_terminal_keeps_completed_snapshot_accounting_separate_from_missing_phase(self):
+        from log_lane_audit import cross_archive_terminal_details
+        timing = ArchiveAttemptTimingTests.receipt()
+        first = timing['attempts'][0]
+        work = first['snapshotWork'] = self.work()
+        work['rootInspection'].update(enteredCalls=1, returnedCalls=1, elapsedMs=4,
+                                      maxElapsedMs=4, maxSourceOrdinal=0)
+        work['rootInspectionBatch'] = dict(schema=1, mode='inline-batch', wallMs=5,
+                                           tiePolicy='first-source-ordinal')
+        timing['attemptsObserved'] = 2
+        timing['attempts'].append(dict(attempt=2, attemptBodyReturned=True, totalElapsedMs=2,
+                                      completedStepElapsedMs={'stagingPreparation': 2}))
+        _, _, view = cross_archive_terminal_details({'archiveAttemptTiming': timing})
+        field = 'sourceSnapshotWallAccounting'
+        self.assertEqual(view['attempts'][0][field]['unattributedMs'], 2)
+        self.assertEqual(view['attempts'][1][field], {'state': 'completed-phase-not-recorded'})
+
+    def test_checkpoint_wall_replaces_parallel_call_sum_and_keeps_unknowns(self):
+        from log_lane_audit import export_snapshot_wall_accounting
+        raw = self.work()
+        for name, calls, elapsed, maximum in (('rootCopy', 8, 16, 4), ('rootInspection', 8, 72, 10),
+                                             ('steamCopy', 2, 5, 3)):
+            raw[name].update(enteredCalls=calls, returnedCalls=calls, elapsedMs=elapsed,
+                             maxElapsedMs=maximum, maxSourceOrdinal=0)
+        raw['rootInspectionBatch'] = dict(schema=1, mode='two-workers', wallMs=40, tiePolicy='first-source-ordinal')
+        work = self.view(raw)
+        boundary = dict(timingState='reported-pre-tar-checkpoint',
+                        completedStepElapsedMs={'sourceSnapshot': 65}, snapshotWork=work)
+        view = export_snapshot_wall_accounting(boundary)
+        self.assertEqual(view['accountedMs'], 61)
+        self.assertEqual(view['unattributedMs'], 4)
+        self.assertEqual(view['notEntered'], ['manifestCopy'])
+        boundary['completedStepElapsedMs']['sourceSnapshot'] = 60
+        view = export_snapshot_wall_accounting(boundary)
+        self.assertEqual(view['state'], 'intervals-exceed-phase')
+        self.assertNotIn('unattributedMs', view)
+        del raw['rootInspectionBatch']
+        boundary['snapshotWork'] = self.view(raw)
+        view = export_snapshot_wall_accounting(boundary)
+        self.assertEqual(view['state'], 'batch-wall-unavailable')
+        self.assertNotIn('accountedMs', view)
+
     @staticmethod
     def work():
         group={'enteredCalls':0,'returnedCalls':0,'exceptionalCalls':0,'elapsedMs':None,'maxElapsedMs':None,'maxSourceOrdinal':None}
@@ -12417,6 +21271,25 @@ class ArchiveAttemptTimingTests(unittest.TestCase):
         value=self.view(self.receipt());self.assertEqual(value['state'],'reported-completed-steps')
         self.assertNotIn('retryDelay',value['attempts'][0]['completedStepElapsedMs'])
         for key in ('missingPhaseIsZero','stepsSummedIntoExportTotal','currentOutcomeOrCpuOrDurabilityInferred','sameOperationAcrossReceiptsInferred'):self.assertIs(value[key],False)
+    def test_retry_wall_breakdown_keeps_attempts_separate_in_terminal_and_carry(self):
+        from log_lane_audit import archive_attempt_timing_record, prior_archive_steps_record
+
+        timing = self.receipt()
+        data = [(75, {'sourceSnapshot': 7, 'tarProcess': 11, 'retryDelay': 50}),
+                (30, {'sourceSnapshot': 20, 'tarProcess': 4})]
+        attempts = [dict(attempt=i, totalElapsedMs=total, completedStepElapsedMs=steps)
+                    for i, (total, steps) in enumerate(data, 1)]
+        timing.update(attemptsObserved=2, attempts=[dict(row, attemptBodyReturned=True) for row in attempts])
+        terminal = dict(event='log-export-result', attempts=2, archiveElapsedMs=110, archiveAttemptTiming=timing)
+        current = archive_attempt_timing_record(terminal)['wallBreakdown']
+        history = prior_archive_steps_record(dict(schema=1, attempts=attempts), 2, 110)['wallBreakdown']
+        self.assertEqual(current, history)
+        self.assertEqual(current['outsideAttemptTotalsMs'], 5)
+        self.assertEqual(current['insideAttemptsNotAssignedToReportedStepsMs'], 13)
+        self.assertEqual([(a['attempt'], a['totalElapsedMs'], a['retryDelayMs'],
+                           a['elapsedExcludingReportedRetryDelayMs'], a['unattributedMs']) for a in current['byAttempt']],
+                         [(1, 75, 50, 25, 7), (2, 30, None, None, 6)])
+        self.assertNotIn('wallBreakdown', archive_attempt_timing_record(dict(terminal, archiveElapsedMs=104)))
     def test_zip_compression_request_is_optional_per_attempt(self):
         value=self.receipt();row=value['attempts'][0]
         self.assertNotIn('zipCompressionRequested',self.view(value)['attempts'][0]['reported'])
@@ -12511,6 +21384,86 @@ class ArchiveAttemptTimingTests(unittest.TestCase):
 
 
 class OrdinaryExportSnapshotBoundaryTests(unittest.TestCase):
+    def test_only_legacy_attempt_name_skips_final_size_comparison(self):
+        from log_lane_audit import CrossArchiveExportTerminals
+        index = CrossArchiveExportTerminals()
+        final_name = 'YeManCC-logs-20261116-191115-37-1000-1.zip'
+        operation = self.operation()
+        with tempfile.TemporaryDirectory() as folder:
+            def make(name, terminal=False):
+                path = Path(folder) / name
+                with zipfile.ZipFile(path, 'w') as bundle:
+                    bundle.writestr('log-export-availability.json', json.dumps({'exportOperation': operation,
+                        'exportPhaseTiming': {'elapsedMs': {'windowsSystemPowerReport': 60031, 'flush': 0}}}))
+                    if terminal:
+                        bundle.writestr('native-lifecycle.log', json.dumps(self.terminal()) + '\n')
+                return audit_zip(path, {'baseEvents': []}, cross_archive_exports=index)
+
+            final = make(final_name)
+            attempt = make(final_name + '.attempt-37-1030-0-1.zip', terminal=True)
+            renamed = dict(attempt, zipPath=str(Path(folder) / 'renamed.zip'))
+
+        index.operations[index.key(operation)]['archiveChecks']['reportedFinalOutputAfterMove'] = {
+            'sizeBytes': final['zipSizeBytes'], 'attempt': 1, 'state': 'readable-nonempty'}
+        for inputs in ([attempt, final], [final, attempt]):
+            evidence = index.evidence(inputs)
+            views = {row['receiptArchiveSha256']: row for row in evidence['receipts']}
+            pair = evidence['legacyPublicAttemptPairs']['pairs'][0]
+            self.assertEqual(pair['state'], 'distinct-archive-bytes')
+            self.assertEqual(pair['preSnapshotTiming']['state'], 'reported-completed-phases')
+            self.assertEqual(pair['preSnapshotTiming']['elapsedMs'], {'windowsSystemPowerReport': 60031, 'flush': 0})
+            self.assertIsNone(pair['operationTerminal']['windowsSystemPowerReportMs'])
+            self.assertEqual(views[final['zipSha256']]['outputSizeComparison']['state'], 'same-size')
+            self.assertNotIn('outputSizeComparison', views[attempt['zipSha256']])
+            self.assertEqual(views[attempt['zipSha256']]['outputSizeComparisonSkipped'],
+                             'supplied-only-under-legacy-attempt-name')
+        for inputs in ([attempt, renamed], [renamed, attempt]):
+            view, = index.evidence(inputs)['receipts']
+            self.assertEqual(view['outputSizeComparison']['state'], 'different-size')
+
+    def test_export_terminal_in_alternate_root_rotation(self):
+        from log_lane_audit import CrossArchiveExportTerminals
+        index = CrossArchiveExportTerminals()
+        policy = {'baseEvents': []}
+        operation = self.operation()
+        prefix = b'\xef\xbb\xbf{}\r\n\n'
+        line = json.dumps(self.terminal(exportElapsedMs=50)).encode('utf-8') + b'\r\n'
+        rotation = 'native-lifecycle.1.log'
+        with tempfile.TemporaryDirectory() as folder:
+            def make(name, availability=False, member=None, damaged=False):
+                path = Path(folder) / (name + '.zip')
+                with zipfile.ZipFile(path, 'w') as z:
+                    if availability:
+                        z.writestr('log-export-availability.json', json.dumps({'exportOperation': operation}))
+                    if member:
+                        z.writestr(member, prefix + line)
+                    z.writestr('nested/' + rotation, line)
+                    z.writestr('native-lifecycle.log.pending', line)
+                    if damaged:
+                        z.writestr('damaged.log', b'unique-payload-for-crc-check')
+                if damaged:
+                    raw = path.read_bytes()
+                    path.write_bytes(raw.replace(b'unique-payload-for-crc-check', b'Unique-payload-for-crc-check', 1))
+                return audit_zip(path, policy, cross_archive_exports=index)
+
+            local = make('local', True, rotation)
+            receipt = make('receipt', True)
+            damaged = make('damaged', True, damaged=True)
+        transaction = local['commonEvidence']['ordinaryExportTransaction']
+        self.assertEqual(transaction['eligibleMatchingRows'], 1)
+        self.assertEqual(receipt['commonEvidence']['ordinaryExportTransaction']['eligibleMatchingRows'], 0)
+        views = {view['receiptArchiveSha256']: view for view in index.evidence([local, receipt, damaged])['receipts']}
+        self.assertEqual(views[receipt['zipSha256']]['state'], 'terminal-in-another-archive')
+        self.assertEqual(views[receipt['zipSha256']]['terminalRows'], 1)
+        witness, = views[receipt['zipSha256']]['witnesses']
+        self.assertEqual((witness['archiveSha256'], witness['file'], witness['archiveEntryOccurrence'], witness['line']),
+                         (local['zipSha256'], rotation, 0, 3))
+        self.assertEqual((witness['byteOffset'], witness['byteLength'], witness['rawLineSha256']),
+                         (len(prefix), len(line), hashlib.sha256(line).hexdigest()))
+        reads = [views[item['zipSha256']]['suppliedArchiveRead'] for item in (receipt, damaged)]
+        self.assertEqual([(item['outerReadFailures'], item['outerIntegrityFailures'], item['nestedReadFailures'])
+                          for item in reads], [(0, 0, 0), (1, 1, 0)])
+
     @staticmethod
     def operation(**fields):
         return {'schema': 1, 'id': '37-1000-1', 'writerPid': 37, 'writerProcessCreation100ns': '134393004648269027',
@@ -12749,6 +21702,9 @@ class OrdinaryExportSnapshotBoundaryTests(unittest.TestCase):
         detail = view['previousAttemptDetail']
         self.assertEqual(detail['totalElapsedMs'], 19)
         self.assertEqual(detail['completedStepElapsedMs']['tarProcess'], 11)
+        self.assertEqual(detail['wallAccounting']['unattributedMs'], 0)
+        self.assertIsNone(detail['wallAccounting']['retryDelayMs'])
+        self.assertIsNone(detail['wallAccounting']['elapsedExcludingReportedRetryDelayMs'])
         self.assertEqual(detail['failedCleanupState'], 'reported-and-matches-retry-summary')
         self.assertEqual([site['errorValue'] for site in detail['failedCleanup']], [32, 32])
         self.assertEqual(detail['temporaryAfterFailedCleanup']['reported']['bytes'], 10240)
@@ -12767,6 +21723,25 @@ class OrdinaryExportSnapshotBoundaryTests(unittest.TestCase):
         view, _ = self.views(snapshot)
         self.assertNotIn('previousAttemptDetail', view)
 
+    def test_retry_checkpoint_accounts_first_snapshot_separately(self):
+        snapshot = self.snapshot(2)
+        snapshot['previousArchiveAttempt'] = PreviousArchiveAttemptTests.sample()
+        first, second = snapshot['archiveAttemptTiming']['attempts']
+        first['totalElapsedMs'] += 65
+        first['completedStepElapsedMs']['sourceSnapshot'] = 65
+        work = first['snapshotWork'] = ArchiveSnapshotWorkTests.work()
+        work['rootInspection'].update(enteredCalls=8, returnedCalls=8, elapsedMs=72,
+                                      maxElapsedMs=10, maxSourceOrdinal=0)
+        work['rootInspectionBatch'] = dict(schema=1, mode='two-workers', wallMs=40,
+                                           tiePolicy='first-source-ordinal')
+        view, _ = self.views(snapshot)
+        accounting = view['previousAttemptDetail']['sourceSnapshotWallAccounting']
+        self.assertEqual(accounting['completedIntervalsMs'], {'rootInspectionBatch': 40})
+        self.assertEqual(accounting['unattributedMs'], 25)
+        self.assertEqual(view['sourceSnapshotWallAccounting']['sourceSnapshotMs'],
+                         second['completedStepElapsedMs']['sourceSnapshot'])
+        self.assertEqual(view['sourceSnapshotWallAccounting']['state'], 'batch-wall-unavailable')
+
     def test_future_step_or_attempt_count_disagreement_is_not_projected(self):
         snapshot = self.snapshot()
         snapshot['archiveAttemptTiming']['attempts'][0]['completedStepElapsedMs']['tarProcess'] = 9
@@ -12776,6 +21751,21 @@ class OrdinaryExportSnapshotBoundaryTests(unittest.TestCase):
         snapshot['archiveAttemptContext']['attempt'] = 2
         view, _ = self.views(snapshot)
         self.assertEqual(view['timingState'], 'timing-conflicts-with-attempt-context')
+
+    def test_retry_checkpoint_separates_measured_wait_and_unattributed_time(self):
+        snapshot = self.snapshot(2)
+        snapshot['previousArchiveAttempt'] = PreviousArchiveAttemptTests.sample()
+        first = snapshot['archiveAttemptTiming']['attempts'][0]
+        first['totalElapsedMs'] = 75
+        first['completedStepElapsedMs']['retryDelay'] = 50
+        view, _ = self.views(snapshot)
+        wall = view['previousAttemptDetail']['wallAccounting']
+        self.assertEqual((wall['retryDelayMs'], wall['elapsedExcludingReportedRetryDelayMs'],
+                          wall['unattributedMs']), (50, 25, 6))
+        first['completedStepElapsedMs']['retryDelay'] = 60
+        view, _ = self.views(snapshot)
+        self.assertEqual(view['timingState'], 'invalid-fields')
+        self.assertNotIn('previousAttemptDetail', view)
 
     def test_previous_failure_on_first_attempt_stays_conflicting(self):
         snapshot = self.snapshot()
@@ -12792,6 +21782,920 @@ class OrdinaryExportSnapshotBoundaryTests(unittest.TestCase):
         self.assertEqual(view['nativeTerminalState'], 'multiple-matching-operation-rows')
         self.assertIsNone(view['terminalAttemptCountBelowCheckpoint'])
         self.assertIsNone(transaction['terminal'])
+
+
+class CrossArchiveNativeLowPrefixTests(unittest.TestCase):
+    def test_rog_selection_counts_only_verified_appended_rows(self):
+        from log_lane_audit import cross_archive_native_low_prefixes
+
+        name = 'native-lifecycle.log'
+        base = dict(event='rog.controller-remap-noise-ignored')
+        sample = dict(base, signatureObservation='cached-signature-unchanged', terminal=False,
+                      repeatDeviceTreeNoise=True)
+        def line(row):
+            return (json.dumps(row) + '\r\n').encode()
+        prefix = line(sample)
+        resident = line(dict(sample, repeatDeviceTreeNoise=False, residentRetryReoffer=True))
+        legacy = line(base)
+        invalid = line(dict(sample, repeatDeviceTreeNoise=1))
+        alias = line(dict(sample, event='other'))
+        detail = line(sample)
+        suffix = resident + legacy + invalid + alias + detail
+        with tempfile.TemporaryDirectory() as directory:
+            reports = []
+            for i, payload in enumerate((prefix, prefix + suffix + detail[:-2])):
+                path = Path(directory) / f'{i}.zip'
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr(name, payload)
+                reports.append(audit_zip(path, {'baseEvents': [base['event']]}))
+            delta, = cross_archive_native_low_prefixes(reports)['nearestPrefixDeltas']
+        view = delta['rogTreeNoiseLaneEvidence']
+        self.assertEqual((delta['firstAppendedMemberLine'], delta['appendedByteOffset']), (2, len(prefix)))
+        self.assertEqual((view['detailInLowRows'], view['unverifiedRows']), (1, 2))
+        self.assertEqual(view['retainedRawLineBytesBySelection'], {
+            'resident': len(resident), 'no-selection-fields': len(legacy),
+            'invalid-selection-fields': len(invalid), 'detail': len(detail)})
+        self.assertEqual(view['nonResidentSelectionRawLineWitnesses']['rows'], [
+            dict(line=n, byteOffset=offset, byteLength=len(raw), selectionState=state,
+                 rawLineSha256=hashlib.sha256(raw).hexdigest())
+            for n, offset, raw, state in ((2, len(resident), legacy, 'no-selection-fields'),
+                (3, len(resident + legacy), invalid, 'invalid-selection-fields'),
+                (5, len(resident + legacy + invalid + alias), detail, 'detail'))])
+
+    def test_delta_separates_missing_event_names_from_rejected_rows(self):
+        from log_lane_audit import _native_low_appended_events
+
+        bom = b'\xef\xbb\xbf{"event":"bom"}\r\n'
+        event = b'{"event":"native-event"}\r\n'
+        missing = b'{"type":"no-event"}\n'
+        invalid_name = b'{"event":"bad name"}\n'
+        duplicate = b'{"event":"first","event":"last"}\n'
+        blank = b'\n'
+        delta = _native_low_appended_events(bom + event + missing + invalid_name + duplicate + blank)
+        self.assertEqual(delta['events'], [dict(event='native-event', rows=1, bytes=len(event))])
+        self.assertEqual((delta['unclassifiedObjectLines'], delta['unclassifiedObjectBytes']),
+                         (2, len(missing + invalid_name)))
+        self.assertEqual((delta['unresolvedLines'], delta['unresolvedBytes']),
+                         (5, len(bom + missing + invalid_name + duplicate + blank)))
+        coverage = delta['parseCoverage']
+        self.assertEqual(coverage['blankLines'], 1)
+        self.assertEqual(coverage['rejectedLinesByKind'], {'invalid-json-row': 1, 'invalid-json-evidence': 1})
+        self.assertEqual(coverage['rejectedRawLineWitnesses']['rows'], [
+            dict(line=1, byteOffset=0, byteLength=len(bom), kind='invalid-json-row',
+                 rawLineSha256=hashlib.sha256(bom).hexdigest()),
+            dict(line=5, byteOffset=len(bom + event + missing + invalid_name), byteLength=len(duplicate),
+                 kind='invalid-json-evidence', rawLineSha256=hashlib.sha256(duplicate).hexdigest()),
+        ])
+
+    def test_appended_hidhide_rows_keep_unknown_and_marked_commands_separate(self):
+        from log_lane_audit import _native_low_appended_events
+        unknown = HidHideWriterObservationTests.row()
+        resident = dict(unknown, writerResidentSettlementV1='normal-nonzero-exit', writerNormalCommandV1='dev-list')
+        sample = dict(unknown, writerReadSettlementV1='dev-list')
+        conflict = dict(sample, writerNormalCommandV1='dev-list')
+        lines = [(json.dumps(row) + '\r\n').encode() for row in (unknown, resident, sample, conflict)]
+        result = _native_low_appended_events(b''.join(lines) + lines[1][:-1])['hidHideWriter']
+        self.assertEqual(result['byLaneEvidence'], {
+            'reported-owned-settlement-command-unknown': {'rows': 1, 'bytes': len(lines[0])},
+            'reported-resident-receipt': {'rows': 1, 'bytes': len(lines[1])},
+            'reported-read-settlement': {'rows': 1, 'bytes': len(lines[2])},
+            'invalid-normal-command-marker': {'rows': 1, 'bytes': len(lines[3])}})
+        self.assertEqual(result['byNormalCommandMarker'], {'dev-list': {'rows': 1, 'bytes': len(lines[1])},
+            'invalid-marker': {'rows': 1, 'bytes': len(lines[3])}})
+        self.assertEqual(result['readCommandVolume'], {'dev-list': {'rows': 1, 'bytes': len(lines[2])}})
+        witnesses = result['nonResidentSelectionRawLineWitnesses']
+        self.assertEqual(witnesses['coordinateBasis'], 'appended suffix')
+        self.assertEqual(witnesses['rowsNotListed'], 0)
+        self.assertEqual(witnesses['rows'], [dict(line=i+1, byteOffset=sum(map(len, lines[:i])),
+            byteLength=len(lines[i]), rawLineSha256=hashlib.sha256(lines[i]).hexdigest(), selectionState=state)
+            for i, state in ((2, 'reported-read-settlement'), (3, 'invalid-normal-command-marker'))])
+
+    def test_extended_native_delta_budget_is_bounded_and_opt_in(self):
+        from log_lane_audit import cross_archive_native_low_prefixes
+        name = 'native-lifecycle.log'
+        prefix = b'{"event":"prefix"}\n'
+        row = b'{"event":"sample"}\r\n'
+        middle = prefix + row * 16000
+        with tempfile.TemporaryDirectory() as directory:
+            reports = []
+            for i, payload in enumerate((prefix, middle, middle + row * 60000)):
+                path = Path(directory) / f'{i}.zip'
+                with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr(name, payload)
+                reports.append(dict(zipPath=str(path), zipSha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                    files=[dict(file=name, bytes=len(payload), nativeLowMemberSha256=hashlib.sha256(payload).hexdigest())]))
+            regular = cross_archive_native_low_prefixes(reports)
+            extended = cross_archive_native_low_prefixes(reports, extended_delta_budget=True)
+        self.assertEqual(regular['verifiedNearestDeltaCoverageByState'], {'byte-limit-exceeded': 2})
+        self.assertEqual(extended['verifiedNearestDeltaCoverageByState'], {'measured': 1, 'byte-limit-exceeded': 1})
+        delta = extended['nearestPrefixDeltas'][0]
+        self.assertEqual(delta['appendedByteOffset'], len(prefix))
+        self.assertEqual(delta['events'], [{'event': 'sample', 'rows': 16000, 'bytes': len(row)*16000}])
+
+    def test_delta_uses_nearest_prefix_and_keeps_partial_line_separate(self):
+        from log_lane_audit import cross_archive_native_low_prefixes
+        name = 'native-lifecycle.log'
+        first = b'{"event":"earlier"}\n'
+        middle = first + b'{"event":"middle"}\n'
+        row = b'{"event":"new"}\r\n'
+        suffix = row + b'bad\n{"event":"partial"}'
+        with tempfile.TemporaryDirectory() as directory:
+            reports = []
+            for i, payload in enumerate((first, middle, middle + suffix)):
+                path = Path(directory) / f'{i}.zip'
+                with zipfile.ZipFile(path, 'w') as z:
+                    z.writestr(name, payload)
+                reports.append({'zipPath': str(path), 'zipSha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'files': [{
+                    'file': name, 'bytes': len(payload), 'nativeLowMemberSha256': hashlib.sha256(payload).hexdigest()}]})
+            delta = cross_archive_native_low_prefixes(reports)['nearestPrefixDeltas'][-1]
+        self.assertEqual(delta['prefixMemberSha256'], hashlib.sha256(middle).hexdigest())
+        self.assertEqual(delta['state'], 'measured')
+        self.assertEqual(delta['events'], [{'event': 'new', 'rows': 1, 'bytes': len(row)}])
+        self.assertEqual((delta['completeLines'], delta['unresolvedLines'], delta['unresolvedBytes']), (2, 1, 4))
+        self.assertEqual(delta['unterminatedTailBytes'] + delta['unresolvedBytes'] + len(row), len(suffix))
+
+    def test_prefix_requires_complete_line_and_reverified_active_member(self):
+        from log_lane_audit import cross_archive_native_low_prefixes
+        root = 'native-lifecycle.log'
+        def report(path, payload):
+            return {'zipPath': str(path), 'zipSha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'files': [{
+                'file': root, 'bytes': len(payload), 'nativeLowMemberSha256': hashlib.sha256(payload).hexdigest()}]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            archive_reports = []
+            for tag, payload in (('a', b'a\n'), ('b', b'a\nb'), ('c', b'a\nb\nc\n'), ('d', b'x\ny\n')):
+                path = Path(directory) / (tag + '.zip')
+                with zipfile.ZipFile(path, 'w') as z:
+                    z.writestr(root, payload if tag != 'd' else b'a\ny\n')
+                    z.writestr(root + '.1', b'rotation\n')
+                    z.writestr('nested/' + root, b'nested\n')
+                archive_reports.append(report(path, payload))
+            duplicate = dict(archive_reports[2])
+            result = cross_archive_native_low_prefixes(archive_reports + [duplicate])
+        self.assertEqual(result['distinctNonemptyActiveContents'], 4)
+        self.assertEqual(result['largerCandidatesUnavailable'], 1)
+        self.assertEqual(result['strictPrefixContents'], 1)
+        self.assertEqual(result['strictPrefixContentBytes'], 2)
+        self.assertEqual(result['witnesses'][0]['largerBytes'], 3)
+
+
+class FrontendLowPrefixTests(unittest.TestCase):
+    def test_suffix_does_not_strip_interior_bom_and_locates_parse_gaps(self):
+        from log_lane_audit import _frontend_low_appended_events, load_rows
+
+        prefix = b'{"event":"previous"}\n'
+        bom_line = b'\xef\xbb\xbf{"event":"frontend-trace","lane":"detail"}\r\n'
+        non_object = b'[]\n'
+        blank = b'\r\n'
+        tail = b'{"event":"frontend-trace","lane":"detail"}'
+        complete = bom_line + non_object + blank
+        view = _frontend_low_appended_events(complete + tail)
+        coverage = view['parseCoverage']
+        self.assertEqual((view['detailInLowRows'], view['unresolvedLines'], coverage['blankLines']), (0, 3, 1))
+        self.assertEqual(load_rows(prefix + complete)[1]['invalidRows'][0]['line'], 2)
+        self.assertEqual(coverage['rejectedLinesByKind'], {'invalid-json-row': 1, 'non-object': 1})
+        self.assertEqual(coverage['rejectedRawLineWitnesses']['rows'], [
+            dict(line=1, byteOffset=0, byteLength=len(bom_line), kind='invalid-json-row',
+                 rawLineSha256=hashlib.sha256(bom_line).hexdigest()),
+            dict(line=2, byteOffset=len(bom_line), byteLength=len(non_object), kind='non-object',
+                 rawLineSha256=hashlib.sha256(non_object).hexdigest()),
+        ])
+        self.assertEqual(coverage['unterminatedTailWitness'],
+            dict(line=4, byteOffset=len(complete), byteLength=len(tail),
+                 rawLineSha256=hashlib.sha256(tail).hexdigest(), coordinateBasis='appended suffix'))
+
+    def test_prefix_coverage_distinguishes_exclusions_and_summary_limits(self):
+        from log_lane_audit import cross_archive_frontend_low_prefixes
+
+        name = 'frontend-trace.log'
+        prefix = b'{"event":"frontend-trace","lane":"event"}\n'
+        with tempfile.TemporaryDirectory() as directory:
+            reports = []
+            for n, payload in enumerate([prefix, *(prefix + b'\n' * i for i in range(1, 18)),
+                                         prefix + b'x' * (256 * 1024 + 1)]):
+                path = Path(directory) / f'{n}.zip'
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr(name, payload)
+                reports.append(dict(zipPath=str(path), zipSha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                    files=[dict(file=name, bytes=len(payload), residentMemberSha256=hashlib.sha256(payload).hexdigest())]))
+            coverage = cross_archive_frontend_low_prefixes(reports + [reports[0],
+                dict(zipSha256=None, files=[]), dict(zipSha256='missing', files=[]),
+                dict(zipSha256='failed', files=[], memberReadFailures=[{'entry': name}]),
+                dict(zipSha256='ambiguous', files=reports[0]['files'] * 2),
+                dict(zipSha256='empty', files=[dict(file=name, bytes=0)]),
+                dict(zipSha256='no-digest', files=[dict(file=name, bytes=1)])])
+            oversized = cross_archive_frontend_low_prefixes([reports[0], reports[-1]])
+        self.assertEqual(coverage['inputReportCoverageByState'], {
+            'eligible-locator': 19, 'already-eligible-locator': 1, 'zip-identity-unavailable': 1,
+            'member-not-observed': 1, 'member-read-failed': 1, 'ambiguous-member': 1,
+            'empty-member': 1, 'member-digest-unavailable': 1,
+        })
+        self.assertEqual(coverage['verifiedNearestDeltaCoverageByState'], {
+            'measured': 16, 'list-limit-exceeded': 1, 'byte-limit-exceeded': 1})
+        self.assertEqual(coverage['nearestPrefixDeltasOmitted'], 1)
+        content = coverage['distinctContentComparisonCoverage']
+        self.assertEqual(content['countsByState'], {
+            'no-shorter-eligible-content': 1, 'measured': 16, 'list-limit-exceeded': 1, 'byte-limit-exceeded': 1})
+        self.assertEqual(content['boundedExamplesByState']['measured']['membersNotListed'], 12)
+        self.assertEqual(oversized['verifiedNearestDeltaCoverageByState'], {'byte-limit-exceeded': 1})
+        self.assertEqual(oversized['nearestPrefixDeltas'][0]['state'], 'byte-limit-exceeded')
+        self.assertEqual(oversized['distinctContentComparisonCoverage']['countsByState'], {
+            'no-shorter-eligible-content': 1, 'byte-limit-exceeded': 1})
+
+    def test_oversized_deltas_do_not_hide_a_later_frontend_lane_finding(self):
+        from log_lane_audit import cross_archive_frontend_low_prefixes
+
+        name = 'frontend-trace.log'
+        base = b'{"event":"frontend-trace","lane":"event"}\n'
+        detail = b'{"event":"frontend-trace","lane":"detail"}\n'
+        # Vary the terminal line so none of these oversized members prefix each other.
+        big = [base + b' ' * (256 * 1024 + i) + b'{}\n' for i in range(17)]
+        with tempfile.TemporaryDirectory() as directory:
+            reports = []
+            for n, payload in enumerate([base, *big, big[-1] + detail]):
+                path = Path(directory) / f'{n}.zip'
+                with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr(name, payload)
+                reports.append(dict(zipPath=str(path), zipSha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                    files=[dict(file=name, bytes=len(payload), residentMemberSha256=hashlib.sha256(payload).hexdigest())]))
+            coverage = cross_archive_frontend_low_prefixes(reports)
+        self.assertEqual(coverage['verifiedNearestDeltaCoverageByState'], {'byte-limit-exceeded': 17, 'measured': 1})
+        self.assertEqual(coverage['nearestPrefixDeltasOmitted'], 1)
+        self.assertEqual(len(coverage['nearestPrefixDeltas']), 17)
+        delta = coverage['nearestPrefixDeltas'][-1]
+        self.assertEqual((delta['state'], delta['appendedBytes'], delta['detailInLowRows']),
+                         ('measured', len(detail), 1))
+        self.assertEqual(delta['prefixMemberSha256'], hashlib.sha256(big[-1]).hexdigest())
+
+    def test_no_prefix_requires_original_larger_zip_identity(self):
+        from log_lane_audit import cross_archive_frontend_low_prefixes
+
+        name = 'frontend-trace.log'
+        prefix = b'{"event":"sample"}'
+        larger = prefix + b'\n{"event":"other"}\n'
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / f'{i}.zip' for i in range(2)]
+            for path, data in zip(paths, (prefix, larger)):
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr(name, data)
+            reports = [audit_zip(path, {'baseEvents': []}) for path in paths]
+            unchanged = cross_archive_frontend_low_prefixes(reports)
+            with zipfile.ZipFile(paths[1], 'a') as archive:
+                archive.writestr('changed.txt', 'different outer ZIP')
+            changed = cross_archive_frontend_low_prefixes(reports)
+        for report, state in ((unchanged, 'no-matching-lf-prefix'),
+                              (changed, 'larger-content-reverification-unavailable')):
+            self.assertEqual(report['nearestPrefixDeltas'], [])
+            coverage = report['distinctContentComparisonCoverage']
+            self.assertEqual(coverage['countsByState'], {'no-shorter-eligible-content': 1, state: 1})
+            self.assertEqual(coverage['boundedExamplesByState'][state], {
+                'members': [{'memberBytes': len(larger), 'memberSha256': hashlib.sha256(larger).hexdigest()}],
+                'membersNotListed': 0})
+
+    def test_oversized_suffix_locates_whole_member_lane_findings(self):
+        from log_lane_audit import cross_archive_frontend_low_prefixes
+
+        name = 'frontend-trace.log'
+        detail = b'{"event":"frontend-trace","lane":"detail"}\n'
+        event = b'{"event":"frontend-trace","lane":"event"}\n'
+        # More than eight prefix findings force the join to use the last-line witness.
+        for prefix, tail, expected_total in ((event, b'', 1), (detail * 10, b'', None),
+                                              (event, detail[:-1], None)):
+            with self.subTest(prefix_lines=prefix.count(b'\n'), tail=bool(tail)), tempfile.TemporaryDirectory() as directory:
+                reports = []
+                for n, payload in enumerate((prefix, prefix + event * 7000 + detail + tail)):
+                    path = Path(directory) / f'{n}.zip'
+                    with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                        archive.writestr(name, payload)
+                    reports.append(audit_zip(path, {'baseEvents': []}))
+                report = cross_archive_frontend_low_prefixes(reports)
+            self.assertEqual(report['nearestPrefixDeltas'][0]['state'], 'byte-limit-exceeded')
+            evidence = report['wholeMemberFindingSuffixEvidence']
+            self.assertEqual(evidence['deltasWithConfirmedFindingLinesByState'], {'byte-limit-exceeded': 1})
+            delta, = evidence['deltas']
+            group, = delta['groups']
+            self.assertEqual(group['kind'], 'known-detail-in-frontend-low')
+            self.assertEqual(group['confirmedOriginalMemberLines'], [prefix.count(b'\n') + 7001])
+            self.assertEqual(group.get('wholeGroupRowsInSuffix'), expected_total)
+
+    def test_suffix_requires_original_zip_identity_and_can_use_identical_copy(self):
+        from log_lane_audit import cross_archive_frontend_low_prefixes
+
+        name = 'frontend-trace.log'
+        prefix = b'{"event":"frontend-trace","lane":"event"}\n'
+        suffix = b'{"event":"frontend-trace","lane":"detail"}\n'
+        with tempfile.TemporaryDirectory() as directory:
+            smaller, larger, copy = (Path(directory) / f'{key}.zip' for key in ('small', 'large', 'copy'))
+            for path, payload in ((smaller, prefix), (larger, prefix + suffix)):
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr(name, payload)
+            copy.write_bytes(larger.read_bytes())
+            reports = [audit_zip(path, {'baseEvents': []}) for path in (smaller, larger, copy)]
+            with zipfile.ZipFile(larger, 'a') as archive:
+                archive.writestr('changed.txt', 'different outer ZIP')
+            changed = cross_archive_frontend_low_prefixes(reports[:2])
+            recovered = cross_archive_frontend_low_prefixes(reports)
+        self.assertEqual(changed['nearestPrefixDeltas'], [])
+        self.assertEqual(changed['largerCandidatesUnavailable'], 1)
+        delta, = recovered['nearestPrefixDeltas']
+        self.assertEqual(delta['largerArchiveSha256'], reports[2]['zipSha256'])
+        self.assertEqual(delta['detailInLowRows'], 1)
+        self.assertEqual(recovered['distinctNonemptyActiveContents'], 2)
+
+    def test_suffix_findings_use_verified_same_member_reports_without_double_counting(self):
+        from log_lane_audit import cross_archive_frontend_low_prefixes
+
+        name = 'frontend-trace.log'
+        prefix = b'{"event":"frontend-trace","lane":"event"}\n'
+        detail = b'{"event":"frontend-trace","lane":"detail"}\n'
+        with tempfile.TemporaryDirectory() as directory:
+            reports = []
+            for i, payload in enumerate((prefix, *([prefix + detail] * 4))):
+                path = Path(directory) / f'{i}.zip'
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr(name, payload)
+                    archive.comment = str(i).encode()
+                reports.append(audit_zip(path, {'baseEvents': []}))
+            primary, first, second, stale = sorted(reports[1:], key=lambda report: report['zipSha256'])
+            primary['violations'] = []
+            with zipfile.ZipFile(stale['zipPath'], 'a') as archive:
+                archive.writestr('changed.txt', 'different outer ZIP')
+            report = cross_archive_frontend_low_prefixes([reports[0], stale, second, primary, first, first])
+        delta, = report['nearestPrefixDeltas']
+        self.assertEqual(delta['largerArchiveSha256'], primary['zipSha256'])
+        findings = report['wholeMemberFindingSuffixEvidence']
+        self.assertEqual(findings['deltasWithConfirmedFindingLinesByState'], {'measured': 1})
+        found, = findings['deltas']
+        self.assertEqual(found['largerArchiveSha256'], first['zipSha256'])
+        source, = found['additionalFindingSources']
+        self.assertEqual(source['largerArchiveSha256'], second['zipSha256'])
+        self.assertEqual(source['groups'], found['groups'])
+        self.assertEqual(found['groups'][0]['confirmedOriginalMemberLines'], [2])
+        self.assertEqual(found['findingSourcesNotListed'], 0)
+
+    def test_owner_result_gap_groups_only_validated_triggers(self):
+        from log_lane_audit import _frontend_low_appended_events
+
+        trace = dict(stage='owner-result', ownerTransitionSchema=1, phase='after-call', transition='stop',
+                     trigger='clear-summon-state', owner='none', epoch=1, rearm=False,
+                     sourceAdmission=False, sourcePresent=True)
+        row = dict(event='frontend-trace', where='gamepad-admission', lane='event', trace=trace)
+        rows = [row, dict(row, trace=dict(trace, trigger='unknown')), dict(row, fingerprintLaneV2=3),
+                dict(row, fingerprintLaneV2=4), dict(row, fingerprintLaneV2=2),
+                dict(row, trace=dict(trace, trigger='unknown'), fingerprintLaneV1=1)]
+        raw = [(json.dumps(item) + '\n').encode() for item in rows]
+        result = _frontend_low_appended_events(b''.join(raw))
+        view = result['selectionCoverage']
+        gap = view['lowRowsWithoutIndependentEvidenceBySourceAndStage']['gamepad-admission']['owner-result']
+        self.assertEqual(gap, dict(rows=2, bytes=len(raw[0]) + len(raw[1]), exampleLines=[1, 2],
+                                  byOwnerTransitionTrigger={
+                                      'clear-summon-state': dict(rows=1, bytes=len(raw[0]), exampleLines=[1]),
+                                      'unverified-owner-transition': dict(rows=1, bytes=len(raw[1]), exampleLines=[2]),
+                                  }))
+        by_trigger = result['fingerprintLaneEvidence']['ownerResultReasonsByTrigger']
+        self.assertEqual(by_trigger, {
+            'clear-summon-state': {
+                'signature-changed': dict(rows=1, bytes=len(raw[2]), laneMismatchRows=0, exampleLines=[3]),
+                'unchanged': dict(rows=1, bytes=len(raw[3]), laneMismatchRows=1, exampleLines=[4]),
+                'power-generation-changed': dict(rows=1, bytes=len(raw[4]), laneMismatchRows=0, exampleLines=[5]),
+            },
+            'unverified-owner-transition': {
+                'changed': dict(rows=1, bytes=len(raw[5]), laneMismatchRows=0, exampleLines=[6]),
+            },
+        })
+        self.assertEqual(result['detailInLowSuffixLines'], [4])
+
+    def test_resident_envelope_coverage_agrees_for_members_and_suffixes(self):
+        from log_lane_audit import cross_archive_frontend_low_prefixes
+
+        name = 'frontend-trace.log'
+        notice = dict(event='frontend-trace', where='monitor-notice-lifecycle', origin='renderer-observation',
+                      severity='trace', lane='event', traceParseStatus='parsed', messageTruncated=False,
+                      trace={'stage': 'rendered'}, pid=37, frontendMessageFromTraceV1=True)
+        no_marker = dict(notice, where='controller-calibration')
+        del no_marker['lane']
+        fixtures = [notice, dict(notice, where='cpu-ccd-visibility', lane='detail'), no_marker,
+                    dict(notice, writerEnvelopeSchema=1), dict(notice, where='monitor-hud-startup'),
+                    dict(notice, messageTruncated=True), dict(notice, trace={})]
+        hud_trace = dict(stage='restored', phase='ready', settingsAttempts=0, restoreAttempts=3,
+                         settingsPending=False, powerHeld=False, powerGeneration=-1, enabled=None, output='ymcc')
+        hud = dict(notice, where='monitor-hud-startup', trace=hud_trace)
+        fixtures += [hud, dict(hud, lane='detail'), dict(hud, trace=dict(hud_trace, powerGeneration=True)),
+                     dict(hud, trace=dict(hud_trace, phase='\u754c' * 54)), dict(hud, writerEnvelopeSchema=1)]
+        encoded = [(json.dumps(row) + '\r\n').encode() for row in fixtures]
+        prefix = b'{"event":"other"}\n'
+        with tempfile.TemporaryDirectory() as directory:
+            reports = []
+            for index, data in enumerate((prefix, prefix + b''.join(encoded))):
+                path = Path(directory) / f'{index}.zip'
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr(name, data)
+                reports.append(audit_zip(path, {'baseEvents': []}))
+            delta, = cross_archive_frontend_low_prefixes(reports)['nearestPrefixDeltas']
+        states = delta['selectionCoverage']['states']
+        self.assertEqual(states, {
+            'marker-and-resident-envelope': {'rows': 1, 'bytes': len(encoded[0]), 'exampleLines': [1]},
+            'marker-resident-envelope-conflict': {'rows': 1, 'bytes': len(encoded[1]), 'exampleLines': [2]},
+            'resident-envelope-only': {'rows': 1, 'bytes': len(encoded[2]), 'exampleLines': [3]},
+            'marker-only': {'rows': 7, 'bytes': sum(map(len, encoded[3:7] + encoded[9:])),
+                            'exampleLines': [4, 5, 6, 7, 10, 11, 12]},
+            'marker-and-shape': {'rows': 1, 'bytes': len(encoded[7]), 'exampleLines': [8]},
+            'marker-shape-conflict': {'rows': 1, 'bytes': len(encoded[8]), 'exampleLines': [9]},
+        })
+        entry, = [item for item in reports[1]['files'] if item['file'] == name]
+        self.assertEqual(entry['frontendTraceLaneEvidence']['selectionCoverage']['states'], {
+            key: {**item, 'exampleLines': [line + 1 for line in item['exampleLines']]}
+            for key, item in states.items()
+        })
+        self.assertEqual(entry['frontendResidentLaneEvidence']['sources']['controller-calibration']['qualifiedRows'], 0)
+        self.assertEqual(delta['detailInLowSuffixLines'], [2, 9])
+        gaps = delta['selectionCoverage']['lowRowsWithoutIndependentEvidenceBySourceAndStage']
+        self.assertEqual(gaps, {
+            'monitor-notice-lifecycle': {'not-applicable': {'rows': 3,
+                'bytes': sum(len(encoded[i - 1]) for i in (4, 6, 7)), 'exampleLines': [4, 6, 7]}},
+            'monitor-hud-startup': {'not-applicable': {'rows': 4,
+                'bytes': sum(len(encoded[i - 1]) for i in (5, 10, 11, 12)), 'exampleLines': [5, 10, 11, 12]}},
+        })
+
+    def test_suffix_only_restores_compact_trace_and_isolates_partial_tail(self):
+        from log_lane_audit import cross_archive_frontend_low_prefixes
+
+        name = 'frontend-trace.log'
+        prefix = b'{"event":"frontend-trace","where":"gamepad-admission","lane":"detail","fingerprintLaneV2":1}\r\n\n'
+        message = json.dumps(dict(stage='owner-start', action='', docVis='visible', uiVisible=True,
+                                  engineReady=True, qPending=0))
+        compact = (json.dumps(dict(event='frontend-trace', where='gamepad-admission', lane='event',
+                                   frontendTraceFromMessageV1=True, traceParseStatus='parsed',
+                                   messageTruncated=False, message=message, fingerprintLaneV2=3)) + '\r\n').encode()
+        wrong_file = b'{"event":"frontend-trace","where":"gamepad-admission","lane":"event","fingerprintLaneV2":4}\n'
+        tail = b'{"event":"frontend-trace","lane":"detail"}'
+        with tempfile.TemporaryDirectory() as directory:
+            reports = []
+            for index, data in enumerate((prefix, prefix + compact + wrong_file + b'bad\n' + tail)):
+                path = Path(directory) / f'{index}.zip'
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr(name, data)
+                reports.append(audit_zip(path, {'baseEvents': []}))
+            delta, = cross_archive_frontend_low_prefixes(reports)['nearestPrefixDeltas']
+        self.assertEqual(delta['largerArchiveSha256'], reports[1]['zipSha256'])
+        self.assertEqual(delta['member'], name)
+        self.assertEqual((delta['appendedByteOffset'], delta['firstAppendedMemberLine']), (len(prefix), 3))
+        self.assertEqual(delta['gamepadStageVolume'], {'owner-start': {'rows': 1, 'bytes': len(compact)},
+                                                      'stage-unavailable': {'rows': 1, 'bytes': len(wrong_file)}})
+        fingerprint = delta['fingerprintLaneEvidence']
+        self.assertEqual(fingerprint['states'], {
+            'signature-changed': {'rows': 1, 'bytes': len(compact), 'exampleLines': [1]},
+            'lane-mismatch': {'rows': 1, 'bytes': len(wrong_file), 'exampleLines': [2]}})
+        self.assertEqual(fingerprint['laneMismatchByExpectedLaneAndBasis'], {
+            'expected-detail:marker-and-carrier': {'rows': 1, 'bytes': len(wrong_file), 'exampleLines': [2]}})
+        self.assertEqual(delta['selectionCoverage']['states']['marker-only']['rows'], 2)
+        self.assertEqual(delta['selectionCoverage']['lowRowsWithoutIndependentEvidenceBySourceAndStage'], {})
+        self.assertEqual(delta['detailInLowSuffixLines'], [2])
+        self.assertEqual(delta['detailInLowRows'], 1)
+        witness = delta['detailInLowRawLineWitnesses']
+        self.assertEqual((witness['coordinateBasis'], witness['rowsNotListed']), ('appended suffix', 0))
+        self.assertEqual(witness['rows'], [dict(line=2, byteOffset=len(compact), byteLength=len(wrong_file),
+                                               rawLineSha256=hashlib.sha256(wrong_file).hexdigest())])
+        original = prefix + compact + wrong_file
+        offset = delta['appendedByteOffset'] + witness['rows'][0]['byteOffset']
+        self.assertEqual(original[offset:offset + witness['rows'][0]['byteLength']], wrong_file)
+        self.assertEqual((delta['completeLines'], delta['unresolvedLines'], delta['unterminatedTailBytes']),
+                         (3, 1, len(tail)))
+
+
+class SteamRecoveryTerminalCopyTests(unittest.TestCase):
+    def test_root_rotation_restores_copy_without_overwriting_a_conflict(self):
+        marker = 'steamRecoveryTerminalCopyV1'
+        terminal = dict(status='healthy', diagnosticOnly=True, actionAuthority=False)
+        row = dict(event='state', schema='ymcc.steam-original-recovery.v1', recoveryRoute='legacy-dynamic',
+                   routeTerminals={'legacy-dynamic': terminal}, terminalEvidenceHistorical=True, **{marker: 1})
+        conflict = dict(row, terminalEvidence=None)
+        unknown = dict(row, **{marker: True})
+        missing = dict(row, routeTerminals={})
+        payload = ''.join(json.dumps(r) + '\n' for r in (row, conflict, unknown, missing))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'copy.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('steam-original-recovery.jsonl.1', payload)
+                archive.writestr('nested/steam-original-recovery.jsonl', payload)
+            report = audit_zip(path, {'baseEvents': []})
+            projections = [event['steamRecoveryTerminalCopy'] for event in iter_ai_records(path)
+                           if 'steamRecoveryTerminalCopy' in event]
+        self.assertEqual(projections[0]['restoredFields'], {'terminalEvidence': terminal})
+        self.assertEqual([p['state'] for p in projections], ['restorable', 'conflicting-inline-field',
+                                                           'invalid-envelope', 'missing-source'])
+        members = [f for f in report['files'] if 'steamRecoveryTerminalCopyCounts' in f]
+        self.assertEqual([f['file'] for f in members], ['steam-original-recovery.jsonl.1'])
+
+
+    def test_dual_copy_preserves_order_and_rejects_partial_restoration(self):
+        from ai_log_reader import steam_recovery_dual_terminal_copies_projection
+
+        marker = 'steamRecoveryDualTerminalCopiesV1'
+        saved = {'status': 'healthy'}
+        changed = {'status': 'failed'}
+        routes = [dict(route='semi-static', terminalEvidence=changed),
+                  dict(route='legacy-dynamic', terminalEvidenceHistorical=True)]
+        row = dict(event='state', schema='ymcc.steam-original-recovery.v1', dualRoutes=routes,
+                   routeTerminals={'legacy-dynamic': saved, 'semi-static': saved}, **{marker: 1})
+        projection = steam_recovery_dual_terminal_copies_projection(row)
+        self.assertEqual(projection['restoredFields']['dualRoutes'],
+                         [routes[0], dict(routes[1], terminalEvidence=saved)])
+        self.assertNotIn('terminalEvidence', routes[1])
+        conflict = steam_recovery_dual_terminal_copies_projection(dict(row, **{marker: 3}))
+        self.assertEqual(conflict, {'state': 'conflicting-inline-field'})
+        self.assertEqual(steam_recovery_dual_terminal_copies_projection(dict(row, dualRoutes=[routes[1]] * 2)),
+                         {'state': 'invalid-envelope'})
+        self.assertEqual(steam_recovery_dual_terminal_copies_projection(dict(row, routeTerminals={})),
+                         {'state': 'missing-source'})
+        self.assertEqual(steam_recovery_dual_terminal_copies_projection(dict(row, event='dual-route-finished')),
+                         {'state': 'invalid-envelope'})
+
+
+    def test_result_copy_restores_only_the_unique_selected_route(self):
+        from ai_log_reader import steam_recovery_result_copy_projection as project
+
+        marker = 'steamRecoveryResultCopyV1'
+        result = {'status': 'healthy', 'publisherCalls': 0}
+        routes = [dict(route='semi-static', result={'status': 'failed'}),
+                  dict(route='legacy-dynamic', result=result)]
+        row = dict(event='state', schema='ymcc.steam-original-recovery.v1', recoveryRoute='legacy-dynamic',
+                   dualRoutes=routes, lastResultHistorical=True, **{marker: 1})
+        self.assertEqual(project(row), {'state': 'restorable', 'restoredFields': {'lastResult': result}})
+        self.assertEqual(project(dict(row, lastResult=None)), {'state': 'conflicting-inline-field'})
+        self.assertEqual(project(dict(row, dualRoutes=[routes[1]] * 2)), {'state': 'invalid-envelope'})
+        self.assertEqual(project(dict(row, dualRoutes=[routes[0], dict(routes[1], result=None)])),
+                         {'state': 'missing-source'})
+        self.assertEqual(project(dict(row, **{marker: True})), {'state': 'invalid-envelope'})
+
+
+class SteamRecoveryPrefixTests(unittest.TestCase):
+    def test_suffix_rejects_interior_bom_and_excludes_unterminated_state(self):
+        from log_lane_audit import _steam_recovery_appended_events
+
+        state = b'{"event":"state","schema":"ymcc.steam-original-recovery.v1","phase":"waiting"}'
+        tail = state.replace(b'waiting', b'healthy')
+        bom = b'\xef\xbb\xbf' + tail + b'\r\n'
+        complete = bom + state + b'\n'
+        delta = _steam_recovery_appended_events(complete + tail)
+        self.assertEqual(delta['stateRowsByPhase'], {'waiting': 1})
+        self.assertEqual((delta['completeLines'], delta['unresolvedLines'], delta['unterminatedTailBytes']),
+                         (2, 1, len(tail)))
+        coverage = delta['parseCoverage']
+        self.assertEqual(coverage['rejectedRawLineWitnesses']['rows'], [
+            dict(line=1, byteOffset=0, byteLength=len(bom), kind='invalid-json-row',
+                 rawLineSha256=hashlib.sha256(bom).hexdigest()),
+        ])
+        self.assertEqual(coverage['unterminatedTailWitness'],
+            dict(line=3, byteOffset=len(complete), byteLength=len(tail),
+                 rawLineSha256=hashlib.sha256(tail).hexdigest(), coordinateBasis='appended suffix'))
+
+    def test_suffix_does_not_count_historical_healthy_as_current_result(self):
+        from log_lane_audit import cross_archive_steam_recovery_prefixes
+
+        name = 'steam-original-recovery.jsonl'
+        def line(**row):
+            return (json.dumps(row) + '\n').encode()
+
+        state = line(event='state', schema='ymcc.steam-original-recovery.v1', phase='waiting')
+        historical = dict(route='legacy-dynamic', engineDispatched=False, result=None,
+                          terminalEvidenceHistorical=True,
+                          terminalEvidence=dict(status='healthy', diagnosticOnly=True, actionAuthority=False))
+        other = dict(route='semi-static', engineDispatched=0, terminalEvidenceHistorical=True,
+                     terminalEvidence=dict(status='healthy', diagnosticOnly=True, actionAuthority=True))
+        summary = dict(event='dual-route-finished', schema='ymcc.steam-original-dual-route.v1')
+        suffix = state + line(**summary, routes=[historical, other]) + line(**summary, routes=[historical, historical])
+        with tempfile.TemporaryDirectory() as directory:
+            reports = []
+            for index, data in enumerate((state, state + suffix)):
+                path = Path(directory) / f'{index}.zip'
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr(name, data)
+                reports.append(audit_zip(path, {'baseEvents': []}))
+            delta, = cross_archive_steam_recovery_prefixes(reports)['nearestPrefixDeltas']
+        self.assertEqual(delta['stateRowsByPhase'], {'waiting': 1})
+        self.assertEqual(delta['dualRouteSummaryRows'], 1)
+        self.assertEqual(delta['otherParsedRows'], 1)
+        self.assertEqual(delta['dualRouteEntriesByReportedDispatch'], {'reported-not-dispatched': 1, 'unknown': 1})
+        self.assertEqual(delta['dualRouteEntriesByResultField'], {'explicit-null': 1, 'unknown': 1})
+        self.assertEqual(delta['dualRouteEntriesByReference'], {'historical-diagnostic-reference': 1,
+                                                              'unknown-or-conflicting': 1})
+
+
+class PhysicalSelectionVolumeTests(unittest.TestCase):
+    def test_packed_and_inline_paths_compare_equal_but_conflicts_do_not(self):
+        from log_lane_audit import physical_identity_selection_volume
+        from ai_log_reader import physical_identity_selection_paths_projection
+
+        source = dict(resolved=True, physicalIdentity='test', deviceInstanceId='HID\\TEST')
+        packed = dict(source, hidPathV1=1)
+        inline = dict(source, sourcePath=r'\\?\hid#test#{4d1e55b2-f16f-11cf-88cb-001111000030}')
+        base = dict(event='physical-controller-identities', source='hc-selected-physical-identity', count=1,
+                    pid=7, writerProcessCreation100ns='134393004648269027', powerGeneration=10, powerLifecycle='ready')
+        rows = [dict(base, sources=[s]) for s in (inline, packed, dict(packed, sourcePath='conflict'))]
+        view = physical_identity_selection_paths_projection(rows[1])
+        self.assertEqual(view['restoredFields']['sources'], [inline])
+        self.assertEqual(rows[1]['sources'], [packed])
+        volume = physical_identity_selection_volume(b'x\nx\nx\n', list(enumerate(rows, 1)), None)
+        self.assertEqual({key: group['exampleLines'] for key, group in volume['byState'].items()}, {
+            'first-selection-payload': [1], 'repeated-selection-payload': [2], 'unverified': [3]})
+        alias = dict(rows[0], kind=base['event'])
+        del alias['event']
+        raw = [(json.dumps(row) + '\r\n').encode() for row in (*rows, alias)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'selection-lanes.zip'
+            with zipfile.ZipFile(path, 'w') as bundle:
+                for member in ('native-lifecycle.log', 'native-detail.log.1', 'nested/native-detail.log'):
+                    bundle.writestr(member, b''.join(raw))
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+        finding, = report['violations']
+        self.assertEqual((finding['kind'], finding['file'], finding['exampleLines']),
+                         ('physical-identity-selection-in-native-detail', 'native-detail.log.1', [1, 2]))
+        buckets = finding['nativeDetailFindingWriterFootprint']['buckets']
+        self.assertEqual(sum(v['bytes'] for v in buckets.values()), len(raw[0]) + len(raw[1]))
+
+    def test_selection_payload_recurrence_stays_within_writer_and_power_context(self):
+        entry = 'native-lifecycle.log'
+        row = dict(event='physical-controller-identities', source='hc-selected-physical-identity', count=1,
+                   sources=[dict(resolved=True, physicalIdentity='test')], pid=7,
+                   writerProcessCreation100ns='134393004648269027', powerGeneration=10, powerLifecycle='ready')
+        rows = [row, dict(row, time='later'), dict(row, powerGeneration=11),
+                dict(row, writerProcessCreation100ns='134393004648269028'), dict(row, count=True)]
+        raw = [(json.dumps(item) + '\r\n').encode() for item in rows]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'selection.zip'
+            with zipfile.ZipFile(path, 'w') as bundle:
+                bundle.writestr(entry, b''.join(raw))
+            result = audit_zip(path, {'baseEvents': [row['event']]})
+        member = next(item for item in result['files'] if item['file'] == entry)
+        states = member['physicalIdentitySelectionVolume']['byState']
+        self.assertEqual({k: (v['rows'], v['rawRowBytes'], v['exampleLines']) for k, v in states.items()}, {
+            'first-selection-payload': (3, sum(len(raw[i]) for i in (0, 2, 3)), [1, 3, 4]),
+            'repeated-selection-payload': (1, len(raw[1]), [2]), 'unverified': (1, len(raw[4]), [5])})
+        self.assertFalse(result['violations'])
+
+
+class MonitorTemperatureExportTests(unittest.TestCase):
+    def test_pre_summary_append_matches_retained_rows_independently(self):
+        import hashlib
+
+        key = dict(session=2**53 + 1, generation=3, relayEpoch=4, seq=5, collectedAt=6000)
+        target = dict(key, seq=6, collectedAt=7000)
+        row = (json.dumps(dict(event='monitor-data-snapshot', lane='high-frequency', snapshot=key)) + '\r\n').encode()
+        cases = ((row, 'unique-match', 1), (row * 9, 'multiple-matches', 9),
+                 (b'\r\n', 'no-match', 0), (row + b'{partial', 'coverage-incomplete', 1))
+        for payload, state, count in cases:
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'monitor-append-match.zip'
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr('monitor-detail.log.1', b'\r\n' + payload)
+                    archive.writestr('native-detail.log', row)
+                    archive.writestr('monitor-export-state.json', json.dumps(dict(schemaVersion=2, snapshot=target)))
+                    archive.writestr('log-export-availability.json', json.dumps(dict(monitorDetail=dict(
+                        preSummaryLastAppendSampleV1=key))))
+                link = audit_zip(path, {'baseEvents': []})['commonEvidence']['monitorExportSnapshotLink']
+            self.assertEqual(link['observedMatches'], 0)
+            self.assertEqual(link['preSummaryLastAppend']['summaryRelation'], 'same-reported-stream-different-key')
+            match = link['preSummaryLastAppend']['retainedDetailMatch']
+            self.assertEqual((match['state'], match['observedMatches'], match['examplesOmitted']),
+                             (state, count, max(0, count-8)))
+            if count:
+                self.assertEqual(match['examples'][0], dict(file='monitor-detail.log.1', archiveEntryOccurrence=0,
+                    line=2, byteOffset=2, byteLength=len(row), rawLineSha256=hashlib.sha256(row).hexdigest()))
+
+    def test_pre_summary_last_append_is_not_an_archive_match(self):
+        key = dict(session=2**53 + 1, generation=3, relayEpoch=4, seq=5, collectedAt=6000)
+        cases = ((key, 'reported', 'exact-summary-key'),
+                 (dict(key, seq=4), 'reported', 'same-reported-stream-different-key'),
+                 (dict(key, relayEpoch=5), 'reported', 'different-reported-stream'),
+                 (None, 'sample-key-unavailable', None), (dict(key, seq=True), 'invalid-sample-key', None))
+        for sample, state, relation in cases:
+            with self.subTest(sample=sample), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'monitor-append-key.zip'
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr('monitor-export-state.json', json.dumps(dict(schemaVersion=2, snapshot=key)))
+                    archive.writestr('log-export-availability.json', json.dumps(dict(monitorDetail=dict(
+                        preSummaryFlushOk=False, preSummaryLastAppendSampleV1=sample))))
+                link = audit_zip(path, {'baseEvents': []})['commonEvidence']['monitorExportSnapshotLink']
+            witness = link['preSummaryLastAppend']
+            self.assertEqual((witness['state'], witness.get('summaryRelation')), (state, relation))
+            self.assertEqual((link['state'], link['observedMatches'], link['preSummaryFlush']),
+                             ('coverage-incomplete', 0, 'reported-failed'))
+
+    def test_active_monitor_copy_evidence_stays_separate_from_link_and_early_flush(self):
+        active = 'monitor-detail.log'
+        data = b'{"event":"monitor-data-snapshot","lane":"high-frequency","snapshot":{"available":false}}\n'
+        copy = dict(schema=1, scope='original-shared-copy-calls-only', stage='copied',
+                    sourceBytesAtOpen=len(data), successfulReadBytes=len(data), successfulWriteBytes=len(data),
+                    readCalls=1, writeCalls=1, sourceSizeKnown=True, destinationCreated=True, copyComplete=True,
+                    sourceStabilityProven=False, durableWriteProven=False, resourceReturnProven=False,
+                    monitorWriterBoundary='flush-failed')
+        row = {'entry': active, 'copyObservation': copy}
+        cases = (([row], data, 'flush-failed', 'size-agrees'),
+                 ([row], data + b'\n', 'flush-failed', 'size-disagrees'),
+                 ([row, row], data, 'non-unique-active-copy-receipt', None),
+                 ([dict(row, entry=active + '.1')], data, None, None))
+        for rows, payload, state, size in cases:
+            with self.subTest(state=state, size=size), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'monitor-copy.zip'
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr(active, payload)
+                    archive.writestr('log-export-availability.json', '{"monitorDetail":{"preSummaryFlushOk":true}}')
+                    archive.writestr('log-export-snapshot.json', json.dumps({'files': [{'entry': 'unrelated'}] * 100 + rows}))
+                result = audit_zip(path, {'baseEvents': []})
+            link = result['commonEvidence']['monitorExportSnapshotLink']
+            copy_view = link.get('activeSourceCopy', {})
+            self.assertEqual((copy_view.get('state'), copy_view.get('retainedMemberSizeComparison')), (state, size))
+            self.assertEqual((link['state'], link['preSummaryFlush']), ('summary-unavailable', 'reported-ok'))
+            if size is not None:
+                self.assertEqual((copy_view['fileRowIndex'], copy_view['reportedCopiedBytes']), (100, len(data)))
+            if state == 'non-unique-active-copy-receipt':
+                self.assertEqual(copy_view, {'state': state, 'rows': 2})
+
+    def test_pre_summary_flush_keeps_old_absence_and_distinguishes_boolean_failure(self):
+        for receipt, expected in (({}, None), ({'preSummaryFlushOk': True}, 'reported-ok'),
+                                  ({'preSummaryFlushOk': False}, 'reported-failed'),
+                                  ({'preSummaryFlushOk': 0}, 'invalid')):
+            with self.subTest(receipt=receipt), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'monitor-flush.zip'
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr('log-export-availability.json', json.dumps({'monitorDetail': receipt}))
+                result = audit_zip(path, {'baseEvents': []})
+            link = result['commonEvidence']['monitorExportSnapshotLink']
+            self.assertEqual(link.get('preSummaryFlush'), expected)
+            self.assertEqual(link['state'], 'summary-unavailable')
+
+    def test_snapshot_link_preserves_exact_identity_lane_and_read_coverage(self):
+        import hashlib
+        import struct
+
+        active, rotated, receipt = 'monitor-detail.log', 'monitor-detail.log.1', 'monitor-export-state.json'
+        key = dict(session=2**53 + 1, generation=14, relayEpoch=1, seq=852, collectedAt=1796047866908)
+        summary = json.dumps(dict(schemaVersion=2, snapshot=key))
+
+        def raw(snapshot, lane='high-frequency'):
+            record = dict(event='monitor-data-snapshot', lane=lane, writerPid=9024,
+                          snapshot=dict(snapshot, top='{"cpuTempValid":false,"tempC":0}'))
+            return (json.dumps(record) + '\r\n').encode()
+
+        exact = raw(key)
+        near = raw(dict(key, relayEpoch=2))
+        wrong_type = raw(dict(key, relayEpoch=True))
+        cases = (
+            ('unique-match', [(active, near), (rotated, b'\r\n' + exact), ('native-lifecycle.log', exact)], None, 1),
+            ('multiple-matches', [(active, exact * 9), (rotated, exact)], None, 10),
+            ('no-match', [(active, near)], None, 0),
+            ('coverage-incomplete', [], None, 0),
+            ('coverage-incomplete', [(active, wrong_type)], None, 0),
+            ('coverage-incomplete', [(active, exact + b'{partial')], None, 1),
+            ('coverage-incomplete', [(active, exact), (rotated, exact)], 1, 1),
+            ('summary-unavailable', [(active, exact)], 1, None),
+            ('coverage-incomplete', [(active, raw(key, 'low-frequency'))], None, 0),
+            ('coverage-incomplete', [(active, exact), (rotated, exact.replace(b'"lane": "high-frequency", ', b''))], None, 1),
+            ('unique-match', [(active, exact), ('monitor-detail.1.log.2', raw(key, 'low-frequency'))], None, 1),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for i, (state, members, corrupt, count) in enumerate(cases):
+                with self.subTest(case=i, state=state):
+                    path = Path(directory) / f'link-{i}.zip'
+                    with zipfile.ZipFile(path, 'w') as archive:
+                        for name, data in members:
+                            archive.writestr(name, data)
+                        archive.writestr(receipt, summary)  # Physical ZIP order must not affect the join.
+                    if corrupt is not None:
+                        data = bytearray(path.read_bytes())
+                        with zipfile.ZipFile(path) as archive:
+                            header = archive.infolist()[corrupt].header_offset
+                        name_bytes, extra_bytes = struct.unpack_from('<HH', data, header + 26)
+                        data[header + 30 + name_bytes + extra_bytes] ^= 1
+                        path.write_bytes(data)
+                    report = audit_zip(path, {'baseEvents': []})
+                    link = report['commonEvidence']['monitorExportSnapshotLink']
+                    self.assertEqual((link['state'], link.get('observedMatches')), (state, count))
+                    if i == 0:
+                        self.assertEqual(link['examples'], [dict(file=rotated, archiveEntryOccurrence=0, line=2,
+                            byteOffset=2, byteLength=len(exact), rawLineSha256=hashlib.sha256(exact).hexdigest(),
+                            reportedWriterPid=9024, cpuTemperatureValidity='reported-invalid')])
+                        self.assertEqual([row['kind'] for row in report['violations']], ['known-detail-in-native-low'])
+                    if i == 1:
+                        self.assertEqual((len(link['examples']), link['examplesOmitted']), (8, 2))
+                    if i == 6:
+                        self.assertEqual((link['coverage']['declaredMembers'], link['coverage']['readMembers']), (2, 1))
+                    if i == 7:
+                        self.assertEqual(link['summarySelection'], 'read-failed')
+                    if i in (8, 9):
+                        self.assertEqual((link['coverage']['missingSnapshotLaneMarkers'],
+                                          link['coverage']['invalidSnapshotLaneMarkers']),
+                                         (0, 1) if i == 8 else (1, 0))
+                        self.assertFalse(report['violations'])
+                    if i == 10:
+                        self.assertEqual((link['coverage']['declaredMembers'], link['coverage']['readMembers']), (1, 1))
+
+    def test_snapshot_link_reports_bounded_neighbors_without_promoting_them_to_matches(self):
+        key = dict(session=2**53 + 1, generation=14, relayEpoch=1, seq=852, collectedAt=10000)
+
+        def raw(seq, collected, **stream):
+            snapshot = {**key, 'seq': seq, 'collectedAt': collected, **stream}
+            return json.dumps(dict(event='monitor-data-snapshot', lane='high-frequency', snapshot=snapshot)) + '\n'
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'neighbors.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('monitor-detail.log', raw(850, 8000) + raw(851, 9000) + raw(853, 11000)
+                                 + raw(852, 9999) + raw(854, 9998) + raw(852, 10000, relayEpoch=2))
+                archive.writestr('monitor-detail.log.1', raw(851, 9000) + raw(856, 12000))
+                archive.writestr('monitor-export-state.json', json.dumps(dict(schemaVersion=2, snapshot=key)))
+            report = audit_zip(path, {'baseEvents': []})
+        link = report['commonEvidence']['monitorExportSnapshotLink']
+        self.assertEqual((link['state'], link['observedMatches'], link['examples']), ('no-match', 0, []))
+        context = link['sameKeyStreamContext']
+        self.assertEqual(context['conflictingOrderRows'], 2)
+        self.assertEqual(context['nearestRetainedBySequence'], {
+            'before': dict(file='monitor-detail.log', archiveEntryOccurrence=0, line=2, seq=851,
+                           collectedAt=9000, seqDelta=-1, collectedAtDeltaMs=-1000, tiedOccurrences=2),
+            'after': dict(file='monitor-detail.log', archiveEntryOccurrence=0, line=3, seq=853,
+                          collectedAt=11000, seqDelta=1, collectedAtDeltaMs=1000, tiedOccurrences=1),
+        })
+
+    def test_detail_distinguishes_unreported_omitted_and_validated_candidate_counts(self):
+        row = dict(event='monitor-data-snapshot', lane='high-frequency')
+        field = 'cpuTemperatureCandidateEvidence'
+        evidence = dict(schemaVersion=1, scope='stable-source-rows-before-routing', selectedTemperatureValid=False,
+                        eligible=0, excludedLabel=1, wrongUnit=2, unreadable=0, outOfRange=0)
+        suffixes = ({}, {field: evidence}, {field: dict(evidence, wrongUnit=True)},
+                    {field: dict(schemaVersion=1, omitted=True, reason='source-unreadable')})
+        lines = [(json.dumps({**row, **suffix}) + '\r\n').encode() for suffix in suffixes]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'monitor.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('monitor-detail.log.1', b''.join(lines))
+                archive.writestr('native-lifecycle.log', lines[1])
+            report = audit_zip(path, {'baseEvents': []})
+        members = {member['file']: member for member in report['files']}
+        key = 'monitorCpuTemperatureCandidateCoverage'
+        self.assertNotIn(key, members['native-lifecycle.log'])
+        coverage = members['monitor-detail.log.1'][key]
+        self.assertEqual(coverage['candidateTotalsAcrossReportedSnapshots'], {
+            'eligible': 0, 'excludedLabel': 1, 'wrongUnit': 2, 'unreadable': 0, 'outOfRange': 0})
+        for i, state in enumerate(('not-reported', 'reported-selected-invalid', 'invalid', 'source-unreadable'), 1):
+            self.assertEqual(coverage['byState'][state], dict(rows=1, rawRowBytes=len(lines[i - 1]), exampleLines=[i]))
+        self.assertEqual([item['kind'] for item in report['violations']], ['known-detail-in-native-low'])
+
+    def test_zip_projection_keeps_absence_invalidity_and_reported_values_separate(self):
+        name = 'monitor-export-state.json'
+        snapshot = {'hwDown': False}
+        base = {'schemaVersion': 2, 'cacheAgeMs': 167, 'snapshot': snapshot,
+                'savedMonitorPreferences': {'ymcc': {'fields': {'cpuTemp': True}, 'hideUnavailable': True}}}
+        evidence = {'topState': 'parsed', 'validity': 'reported-invalid',
+                    'valueState': 'in-display-range', 'topHwDown': False}
+        def with_evidence(value):
+            return dict(base, snapshot=dict(snapshot, cpuTemperatureEvidenceV1=value))
+        cases = ((base, 'temperature-evidence-not-reported'), (with_evidence(evidence), 'reported'),
+                 (with_evidence(dict(evidence, topTimestampState='observed', topSampleAgeMs=7000)), 'reported'),
+                 (with_evidence(dict(evidence, topTimestampState='future', topSampleAgeMs=7000)), 'invalid-temperature-evidence'),
+                 (with_evidence(dict(evidence, tempC=35)), 'invalid-temperature-evidence'),
+                 (with_evidence({'topState': 'byte-limit'}), 'top-byte-limit'))
+        with tempfile.TemporaryDirectory() as directory:
+            for i, (summary, expected) in enumerate(cases):
+                with self.subTest(state=expected):
+                    path = Path(directory) / f'{i}.zip'
+                    with zipfile.ZipFile(path, 'w') as archive:
+                        archive.writestr(name, json.dumps(summary))
+                    report = audit_zip(path, {'baseEvents': []})
+                    view = report['commonEvidence']['monitorCpuTemperatureExportEvidence']
+                    self.assertEqual(view['state'], expected)
+                    self.assertEqual((view['cacheAgeMs'], view['savedCpuTemperatureEnabled'],
+                                      view['savedHideUnavailable'], view['cachedHardwareDown']), (167, True, True, False))
+                    self.assertNotIn('tempC', view)
+                    self.assertEqual(view.get('validity'), 'reported-invalid' if expected == 'reported' else None)
+                    self.assertEqual(view.get('topSampleAgeMs'), 7000 if i == 2 else None)
+                    self.assertFalse(report['violations'])
+
+
+class TdpDetailPrefixTests(unittest.TestCase):
+    def test_oversized_delta_locates_only_new_complete_rejected_lines(self):
+        from log_lane_audit import cross_archive_tdp_detail_prefixes
+
+        name = 'tdp-detail.log'
+        prefix = b'{bad}\n'
+        padding = b' ' * (256 * 1024) + b'{}\n'
+        rejected = b'{new-bad}\r'
+        larger = prefix + padding + rejected + b'\n{unfinished'
+        with tempfile.TemporaryDirectory() as directory:
+            reports = []
+            for i, data in enumerate((prefix, larger, larger)):
+                path = Path(directory) / f'{i}.zip'
+                with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr(name, data)
+                    archive.comment = str(i).encode()
+                reports.append(audit_zip(path, {'baseEvents': []}, tdp_detail_prefixes=True))
+            result = cross_archive_tdp_detail_prefixes(reports)
+        self.assertEqual(result['distinctNonemptyActiveContents'], 2)
+        delta, = result['nearestPrefixDeltas']
+        self.assertEqual(delta['state'], 'byte-limit-exceeded')
+        self.assertEqual(delta['tdpDetailParseWitnesses']['rows'], [
+            dict(line=3, kind='invalid-json-row', byteOffset=len(prefix + padding), byteLength=len(rejected),
+                 rawLineSha256=hashlib.sha256(rejected).hexdigest())])
 
 
 class CrossArchiveRendererReplyTests(unittest.TestCase):
@@ -12832,7 +22736,18 @@ class CrossArchiveRendererReplyTests(unittest.TestCase):
                     priorOrdinaryExportTerminal=carrier)))
             if duplicate:
                 archives.append(archives[1])
-        return sources.evidence(archives)['receipts'][0]
+            view = sources.evidence(archives)['receipts'][0]
+            by_sha = {archive['zipSha256']: archive['zipPath'] for archive in archives}
+            for witness in view.get('precedingCarryFromOtherArchive', {}).get('witnesses', ()):
+                member = witness['sourceMember']
+                self.assertEqual((member['file'], member['archiveEntryOccurrence'], member['jsonPointer']),
+                                 ('log-export-availability.json', 0, '/priorOrdinaryExportTerminal'))
+                with zipfile.ZipFile(by_sha[witness['archiveSha256']]) as bundle:
+                    raw = bundle.read(member['file'])
+                self.assertEqual((member['memberBytes'], member['memberSha256']),
+                                 (len(raw), hashlib.sha256(raw).hexdigest()))
+                self.assertEqual(json.loads(raw)[member['jsonPointer'][1:]]['exportOperation'], first)
+        return view
 
     def test_renderer_reply_binds_only_to_exact_preceding_export(self):
         reply = dict(schema=1, replyOk=True, elapsedMs=0)
@@ -12863,6 +22778,27 @@ class CrossArchiveRendererReplyTests(unittest.TestCase):
                 self.assertEqual(carry['core']['terminal']['reported']['exportElapsedMs'], 50)
                 self.assertEqual(carry['details']['rendererReply'], dict(
                     value=None, reportedArchives=2, unusableArchives=0, conflicting=True))
+
+    def test_renderer_cohort_uses_only_independently_matched_native_timing(self):
+        from log_lane_audit import ordinary_export_renderer_reply_cohort
+        a = ('one', dict(schema=1, replyOk=True, elapsedMs=48), 'same')
+        b = ('two', dict(schema=1, replyOk=True, elapsedMs=61), 'same')
+        view = self.paired_view(a)
+        result = ordinary_export_renderer_reply_cohort([view])
+        self.assertEqual(result['rendererReplyMs'], dict(observations=1, min=48, max=48))
+        self.assertEqual(result['nativeComparisonCoverage'], {'native-core-not-confirmed': 1})
+        self.assertEqual(result['comparableNativeExportMs']['observations'], 0)
+        view['precedingCarryFromOtherArchive']['nativeTerminalProjectionComparison'] = 'reported-core-fields-agree'
+        view['completedWallLowerBoundComparison'] = dict(state='reported-timings-compatible',
+            windowsReportJoinShareOfNativeExport=dict(nativeExportMs=50, joinMs=0))
+        result = ordinary_export_renderer_reply_cohort([view])
+        self.assertEqual(result['comparableNativeExportMs']['min'], 50)
+        self.assertEqual(result['comparableWindowsReportJoinMs']['min'], 0)
+        self.assertFalse(result['timingIntervalsAreAdditive'])
+        self.assertEqual(ordinary_export_renderer_reply_cohort([self.paired_view(a, b)])['coverage'],
+                         {'conflicting-renderer-replies': 1})
+        self.assertEqual(ordinary_export_renderer_reply_cohort([view, view])['coverage'],
+                         {'multiple-selected-receipts': 1})
 
 
 class FiniteNativeOutcomeTests(unittest.TestCase):
@@ -12997,6 +22933,65 @@ class FiniteNativeOutcomeTests(unittest.TestCase):
 
 
 class TouchpadRecoveryReaderTests(unittest.TestCase):
+    def test_cursor_policy_requires_exact_version_and_no_conflicting_fields(self):
+        from log_lane_audit import TOUCHPAD_CURSOR_POLICY_DEFAULTS, restore_touchpad_cursor_policy
+        row = dict(event='screen-touchpads-state', callSite='screenTouchpads.get', touchpadCursorPolicyV1=1,
+                   screenReadRepeat=True, state=dict(cursorPolicyVersion=19, ok=False, nativeTransportChanges=12))
+        value, status = restore_touchpad_cursor_policy(row)
+        self.assertEqual(status, 'restored')
+        self.assertEqual(value['state'], dict(row['state'], **TOUCHPAD_CURSOR_POLICY_DEFAULTS))
+        self.assertNotIn('touchpadCursorPolicyV1', value)
+        self.assertTrue(value['screenReadRepeat'])
+        self.assertEqual(len(row['state']), 3)
+        for mark in (0, 2, True, 1.0, '1', None):
+            malformed = {**row, 'touchpadCursorPolicyV1': mark}
+            value, status = restore_touchpad_cursor_policy(malformed)
+            self.assertIs(value, malformed)
+            self.assertEqual(status, 'invalid-cursor-policy-marker')
+        for state in (dict(cursorPolicyVersion=19.0), dict(cursorPolicyVersion=20), None, []):
+            malformed = {**row, 'state': state}
+            self.assertEqual(restore_touchpad_cursor_policy(malformed)[1], 'invalid-cursor-policy-marker')
+        for key, default in TOUCHPAD_CURSOR_POLICY_DEFAULTS.items():
+            malformed = {**row, 'state': {**row['state'], key: default}}
+            value, status = restore_touchpad_cursor_policy(malformed)
+            self.assertIs(value, malformed)
+            self.assertEqual(status, 'conflicting-cursor-policy-marker')
+        unmarked = {k: v for k, v in row.items() if k != 'touchpadCursorPolicyV1'}
+        self.assertEqual(restore_touchpad_cursor_policy(unmarked), (unmarked, None))
+        self.assertEqual(restore_touchpad_cursor_policy({**row, 'callSite': 'screenTouchpads.set'})[1],
+                         'invalid-cursor-policy-marker')
+
+    def test_scope_defaults_restore_only_named_fields_and_reject_conflicts_atomically(self):
+        from log_lane_audit import TOUCHPAD_SCOPE_DEFAULTS, restore_touchpad_scope_defaults
+        row = dict(event='screen-touchpads-state', callSite='screenTouchpads.get', touchpadScopeDefaultsV1=7,
+                   state=dict(ok=False, cursorVisibilityContext={'total': 4},
+                              cursorVisibilityObserver={'eventTrace': {'total': 3}, 'sourceOwnerObservations': {}},
+                              exitInputRelease={'scope': 'custom', 'verified': False}))
+        original = json.dumps(row)
+        restored, status = restore_touchpad_scope_defaults(row)
+        self.assertEqual(status, 'restored')
+        self.assertNotIn('touchpadScopeDefaultsV1', restored)
+        self.assertEqual(restored['state']['cursorVisibilityContext']['total'], 4)
+        self.assertFalse(restored['state']['ok'])
+        for bit, path, text in TOUCHPAD_SCOPE_DEFAULTS:
+            node = restored['state']
+            for key in path:
+                node = node[key]
+            self.assertEqual(node['scope'], text if bit & 7 else 'custom')
+        self.assertEqual(json.dumps(row), original)
+        for mask in (0, 16, -1, True, 1.0, '7', None):
+            malformed = {**row, 'touchpadScopeDefaultsV1': mask}
+            value, reason = restore_touchpad_scope_defaults(malformed)
+            self.assertIs(value, malformed)
+            self.assertEqual(reason, 'invalid-default-mask')
+        for observer in ({'eventTrace': []}, {'eventTrace': {'scope': None}}, None):
+            conflict = {**row, 'state': {**row['state'], 'cursorVisibilityObserver': observer}}
+            value, reason = restore_touchpad_scope_defaults(conflict)
+            self.assertIs(value, conflict)
+            self.assertEqual(reason, 'conflicting-default-mask')
+        self.assertEqual(restore_touchpad_scope_defaults({**row, 'callSite': 'screenTouchpads.set'})[1],
+                         'invalid-default-mask')
+
     @staticmethod
     def sample(status='failed'):
         return {'schemaVersion':1,'state':{'ok':True,'available':True,'enabled':False,'visible':False,'autoHidden':False,'error':0,
@@ -13056,12 +23051,45 @@ class TouchpadRecoveryReaderTests(unittest.TestCase):
         doc=self.sample();failure=doc['resumeRecovery']['nativeInputFailure'];failure.update(stage='attach-owned-command',sequence=(1<<64)-1,error=1460)
         view=self.record(doc);self.assertEqual(view['reported']['failure.stage'],'attach-owned-command');self.assertEqual(view['reported']['failure.sequence'],(1<<64)-1)
         self.assertEqual(view['reported']['failure.error'],1460);self.assertFalse(view['rootCauseProven'])
+    def test_first_recovery_failure_is_independent_of_latest_failure(self):
+        doc = self.sample('release-failed')
+        recovery = doc['resumeRecovery']
+        recovery['timerDeliveryDeferred'] = False
+        recovery['firstInputFailure'] = dict(version=1, sequence=41, surface='custom', index=2,
+                                             error=1460, stage='attach-owned-command')
+        recovery['nativeInputFailure'].update(sequence=42, error=6)
+        view = self.record(doc)
+        self.assertEqual(view['state'], 'reported-fields')
+        self.assertEqual(view['reported']['firstFailure.sequence'], 41)
+        self.assertEqual(view['reported']['firstFailure.surface'], 'custom')
+        self.assertEqual(view['reported']['firstFailure.error'], 1460)
+        self.assertEqual(view['reported']['failure.sequence'], 42)
+        self.assertIn('reported-recovery-release-failed', view['reportedSignals'])
+        recovery['firstInputFailure']['error'] = True
+        view = self.record(doc)
+        self.assertEqual(view['state'], 'invalid-fields')
+        self.assertNotIn('firstFailure.error', view['reported'])
+        self.assertEqual(view['reported']['failure.error'], 6)
+        recovery['pending'] = True
+        self.assertNotIn('reported-recovery-release-failed', self.record(doc)['reportedSignals'])
     def test_first_last_and_rare_failure_witnesses_are_bounded(self):
         from log_lane_audit import touchpad_recovery_evidence
         rows=[(i,self.native(self.sample('healthy'))) for i in range(1,2001)];rows[1000]=(1001,self.native())
         view=touchpad_recovery_evidence([('native-lifecycle.log',rows,{})],12936)
         self.assertEqual(view['rowsObserved'],2000);self.assertLessEqual(len(view['observations']),48)
         self.assertTrue(any(q['line']==1001 for q in view['observations']));self.assertGreater(view['rowsNotListed'],0)
+    def test_first_failure_sequences_keep_middle_witnesses_and_count_all_rows(self):
+        from log_lane_audit import touchpad_recovery_evidence
+
+        rows = [(i, self.native(self.sample('healthy'))) for i in range(1, 101)]
+        for i in range(40, 46):
+            rows[i - 1][1]['recovery']['firstInputFailure'] = dict(
+                version=1, sequence=i, surface='pad', index=0, error=6, stage='attach-context')
+        view = touchpad_recovery_evidence([('native-lifecycle.log', rows, {})], 12936)
+        self.assertEqual(view['firstFailureSequenceRowsObserved'], 6)
+        self.assertEqual([q['line'] for q in view['observations'] if 'firstFailure.sequence' in q['record']['reported']],
+                         [40, 41, 44, 45])
+        self.assertLessEqual(len(view['observations']), view['maxListedObservations'])
     def test_writer_birth_never_backfilled_or_joined_from_snapshot(self):
         from log_lane_audit import touchpad_recovery_evidence
         row=self.native();row.pop('writerProcessCreation100ns');view=touchpad_recovery_evidence([('native-lifecycle.log',[(1,row)],{})],12936,self.sample(),{'status':'selected'})
@@ -13276,6 +23304,183 @@ class UiPresentationReaderTests(unittest.TestCase):
 
 
 
+class RtssConfigExportTests(unittest.TestCase):
+    def test_unique_member_validates_bytes_without_projecting_content(self):
+        name = 'rtss-config-export.json'
+        first = dict(entry='Profiles/Global', encoding='base64-original-bytes', bytesBase64='YQ==',
+                     capturedBytes=1, captureComplete=True, metadataStable=True, status='captured',
+                     sourceBytesBefore=1, sourceBytesAfter=1)
+        second = dict(first, entry='Plugins/Client/OverlayEditor.cfg', capturedBytes=2)
+        value = dict(schemaVersion=1, pathSource='existing-validated-directory-cache', status='observed',
+                     evidenceScope='export-time-file-handle-bytes;not-live-RTSS-readback-or-atomic-session',
+                     discoveryPerformed=False, configurationWrites=False, sdkCalls=False,
+                     activeProcessMatchChecked=False, files=[first, second])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'rtss.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr(name, json.dumps(value))
+            report = audit_zip(path, {'baseEvents': []})
+            with zipfile.ZipFile(path, 'a') as archive:
+                archive.writestr(name, json.dumps(value))
+            ambiguous = audit_zip(path, {'baseEvents': []})
+        rows = report['rtssConfigurationEvidence']['files']
+        self.assertEqual(rows, [dict(entry=first['entry'], state='retained-bytes-verified', bytes=1,
+                                     sha256=hashlib.sha256(b'a').hexdigest(), reportedComplete=True,
+                                     reportedStable=True, captureConsistency='reported-captured'),
+                                dict(entry=second['entry'], state='invalid-byte-receipt')])
+        self.assertNotIn('rtssConfigurationEvidence', ambiguous)
+
+    def test_redacted_shared_visibility_is_not_live_or_raw_byte_evidence(self):
+        from log_lane_audit import rtss_config_export_evidence
+        shared = dict(entry='Profiles/Config', encoding='redacted-shared-visibility-only',
+                      capturedBytes=1, captureComplete=True, metadataStable=True,
+                      status='captured', sourceBytesBefore=1, sourceBytesAfter=1,
+                      sharedOsdVisibility='disabled')
+        value = dict(schemaVersion=2, pathSource='existing-validated-directory-cache', status='observed',
+                     evidenceScope='export-time-file-handle-bytes;not-live-RTSS-readback-or-atomic-session',
+                     discoveryPerformed=False, configurationWrites=False, sdkCalls=False,
+                     activeProcessMatchChecked=False,
+                     files=[dict(entry='Profiles/Global'), dict(entry='Plugins/Client/OverlayEditor.cfg'), shared])
+        def shared_view():
+            return rtss_config_export_evidence(value)['files'][2]
+        self.assertEqual(shared_view(), dict(entry='Profiles/Config', state='reported-redacted',
+                                            sharedOsdVisibility='disabled'))
+        shared['bytesBase64'] = 'YQ=='
+        self.assertEqual(shared_view(), dict(entry='Profiles/Config', state='invalid-shared-visibility-receipt'))
+        del shared['bytesBase64']
+        shared['metadataStable'] = False
+        self.assertEqual(shared_view()['state'], 'invalid-shared-visibility-receipt')
+        shared.update(status='changed-during-read', sharedOsdVisibility='unavailable')
+        self.assertEqual(shared_view()['state'], 'unavailable')
+        value['files'][1] = value['files'][0]
+        self.assertEqual(rtss_config_export_evidence(value)['state'], 'unverified-files')
+
+    def test_latest_native_stage_replies_do_not_expose_paths_or_forge_a_switch_receipt(self):
+        from log_lane_audit import rtss_config_export_evidence
+        scope = 'last-reply-per-stage-this-ymcc-process;not-one-switch'
+        reply = dict(stage='load', ok=False, observedAtMonotonicMs=12, layout='YeManOBS-W-1.ovl',
+                     bridgeCode=5, path='private/path', errorCode='private/path')
+        value = dict(schemaVersion=2, pathSource='existing-validated-directory-cache', status='observed',
+                     evidenceScope='export-time-file-handle-bytes;not-live-RTSS-readback-or-atomic-session',
+                     discoveryPerformed=False, configurationWrites=False, sdkCalls=False,
+                     activeProcessMatchChecked=False, nativeReplyScope=scope, nativeReplies=[reply],
+                     files=[dict(entry=entry) for entry in ('Profiles/Global', 'Plugins/Client/OverlayEditor.cfg', 'Profiles/Config')])
+        evidence = rtss_config_export_evidence(value)
+        self.assertEqual(evidence['nativeReplyScope'], scope)
+        self.assertEqual(evidence['nativeReplies'], [{k: v for k, v in reply.items() if k not in ('path', 'errorCode')}])
+        unregistered = rtss_config_export_evidence(dict(value, files=[], status='directory-unregistered'))
+        self.assertEqual(unregistered['nativeReplies'], evidence['nativeReplies'])
+        value['nativeReplies'].append(reply)
+        self.assertNotIn('nativeReplies', rtss_config_export_evidence(value))
+
+    def test_capture_consistency_keeps_partial_reads_and_contradictions_separate(self):
+        from log_lane_audit import rtss_capture_consistency
+        captured = dict(status='captured', sourceBytesBefore=4, sourceBytesAfter=4,
+                        captureComplete=True, metadataStable=True)
+        self.assertEqual(rtss_capture_consistency(captured, 3), 'contradictory-metadata')
+        self.assertEqual(rtss_capture_consistency(dict(captured, sourceBytesAfter=5), 4), 'contradictory-metadata')
+        self.assertEqual(rtss_capture_consistency(dict(captured, status='partial-read', captureComplete=False), 3),
+                         'reported-partial-read')
+        self.assertEqual(rtss_capture_consistency(dict(captured, sourceBytesBefore=True), 4), 'unverified-metadata')
+
+
+class CrashModuleMirrorTests(unittest.TestCase):
+    def test_cohort_distinguishes_repeated_zip_and_identical_physical_rows(self):
+        from log_lane_audit import native_lane_coverage_cohort
+        payload = b'{"event":"webview-crash-module","module":"fixture.dll"}'
+        lf, crlf = payload + b'\n', payload + b'\r\n'
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = (Path(directory) / name for name in ('first.zip', 'second.zip'))
+            with zipfile.ZipFile(first, 'w') as archive:
+                archive.writestr('native-lifecycle.log', lf + lf + crlf)
+            with zipfile.ZipFile(second, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', lf)
+                archive.writestr('nested/native-lifecycle.log', crlf)
+            a, b = (audit_zip(path, {'baseEvents': []}) for path in (first, second))
+        self.assertEqual(a['files'][0]['crashModuleRawLineCounts'], {
+            hashlib.sha256(lf).hexdigest(): 2, hashlib.sha256(crlf).hexdigest(): 1})
+        view = native_lane_coverage_cohort([a, a, b])['crashModuleRawLineCoverage']
+        self.assertEqual((view['rowOccurrences'], view['distinctLineContents'], view['lineContentsInMultipleZips']),
+                         (4, 2, 1))
+
+    def test_pairs_require_one_row_per_side_and_matching_writer_and_payload(self):
+        fields = dict(module='RTSSHooks64.dll', subCode='0xc0000005', writerProcessCreation100ns='123')
+        web = dict(fields, event='browser-crash-module', writerPid=42, source='crashpad-watson-metadata')
+        native = dict(fields, event='webview-crash-module', pid=42)
+        def marked(row, ordinal, **changes):
+            return dict(row, crashModuleObservationV1=ordinal, **changes)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'crash.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                members = {'webview-failures.log': [marked(web, 1), marked(web, 2), marked(web, 3),
+                                                   marked(web, 4), web, marked(web, True)],
+                           'native-lifecycle.log.1': [marked(native, 1), marked(native, 2, module='other.dll'),
+                                                      marked(native, 3, writerProcessCreation100ns='456'),
+                                                      marked(native, 4), marked(native, 4)],
+                           'nested/native-lifecycle.log': [marked(native, 1)]}
+                for name, rows in members.items():
+                    archive.writestr(name, ''.join(json.dumps(row) + '\n' for row in rows))
+            view = audit_zip(path, {'baseEvents': []})['commonEvidence']['webviewCrashModuleMirrorEvidence']
+        self.assertEqual(view['states'], {'matched-mirror': 1, 'conflicting-payload': 1, 'webview-only': 1,
+                                          'native-only': 1, 'ambiguous-link': 1, 'unmarked-row': 1,
+                                          'invalid-link-row': 1})
+        pair, = [item for item in view['examples'] if item['state'] == 'matched-mirror']
+        self.assertCountEqual([(row['file'], row['line']) for row in pair['rows']],
+                              [('webview-failures.log', 1), ('native-lifecycle.log.1', 1)])
+
+
+class WebViewPostShowNudgeReaderTests(unittest.TestCase):
+    @staticmethod
+    def row(**changes):
+        return {'event': 'post-show-nudge', 'writerEnvelopeSchema': 1, 'writerPid': 37,
+                'writerProcessCreation100ns': '9007199254740993', **changes}
+
+    def test_writer_and_mode_never_fall_back_to_pid_or_truthiness(self):
+        from log_lane_audit import webview_post_show_nudge_evidence
+        rows = [self.row(firstMainReveal=True), self.row(firstMainReveal=False), self.row(),
+                self.row(firstMainReveal=None), self.row(firstMainReveal=1),
+                self.row(firstMainReveal=True, writerProcessCreation100ns='9007199254740992'),
+                self.row(firstMainReveal=False, writerPid=38),
+                self.row(firstMainReveal=False, writerEnvelopeSchema=True, pid=37),
+                self.row(firstMainReveal=False, writerProcessCreation100ns=None, browserProcessId=37)]
+        members = [('webview-failures.log', list(enumerate(rows, 1)), {'archiveEntryOccurrence': 0})]
+        view = webview_post_show_nudge_evidence(members, ('37', '9007199254740993'))
+        self.assertEqual(view['rowCountsByWriterAndMode'], {
+            'export-writer': {'first-main-reveal': 1, 'ordinary-refresh': 1, 'not-reported': 1,
+                              'reported-null': 1, 'invalid-type': 1},
+            'same-pid-other-birth': {'first-main-reveal': 1}, 'other-writer': {'ordinary-refresh': 1},
+            'writer-unresolved': {'ordinary-refresh': 2}})
+        unknown = webview_post_show_nudge_evidence(members, None)
+        self.assertNotIn('export-writer', unknown['rowCountsByWriterAndMode'])
+        self.assertEqual(unknown['rowCountsByWriterAndMode']['export-writer-unresolved']['ordinary-refresh'], 2)
+        self.assertFalse(view['comResultOrVisiblePixelsOrInputRecoveryProven'])
+
+    def test_zip_manifest_rotations_and_duplicate_occurrences(self):
+        op = {'id': '37-12-1', 'schema': 1, 'ordinal': '1', 'startedTickMs': '12', 'writerPid': 37,
+              'writerProcessCreation100ns': '9007199254740993',
+              'scope': 'admitted-ordinary-log-export;diagnostic-correlation-only'}
+        manifest = ('processId=37\nexportOperation=' + json.dumps(op) + '\n').encode()
+        first = (json.dumps(self.row(firstMainReveal=True)) + '\n').encode()
+        normal = (json.dumps(self.row(firstMainReveal=False, extra='private-path')) + '\n').encode()
+        failure = b'{"event":"process-failed","kind":"browser"}\n'
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'nudge.zip'
+            AuditTests.receipt_selection_write(path, [('YeManCC-export-manifest.txt', manifest),
+                ('webview-failures.log', failure + first), ('webview-failures.log', b'\n' + normal),
+                ('webview-failures.log.1', first), ('foreign/webview-failures.log', first),
+                ('webview-failures.log.\uff11', first), ('native-lifecycle.log', first)])
+            common = audit_zip(path, {'baseEvents': []})['commonEvidence']
+            view = common['webviewPostShowNudgeEvidence']
+            self.assertEqual(common['uiPresentationEvidence']['rowCountsByReportedSignal'], {'reported-process-failure': 1})
+            self.assertEqual(view['rowsObserved'], 3)
+            self.assertEqual(view['rowCountsByWriterAndMode'], {'export-writer': {'first-main-reveal': 2, 'ordinary-refresh': 1}})
+            first, second = view['firstWitnessPerWriterRelationAndMode']
+            self.assertEqual([(first['archiveEntryOccurrence'], first['line']),
+                              (second['archiveEntryOccurrence'], second['line'])], [(0, 2), (1, 2)])
+            self.assertNotIn('private-path', json.dumps(view))
+
+
 class OverlayRendererProbeReaderTests(unittest.TestCase):
     def row(self, phase, **fields):
         return {'event':'game-overlay-surface','pid':89,'writerProcessCreation100ns':'9007199254740993',
@@ -13437,6 +23642,71 @@ class LifecycleFiniteOutcomeReaderTests(unittest.TestCase):
                 self.assertEqual(self.view({**self.rows()[index],key:value})['state'],'invalid-fields')
 
 class CalibrationRestoreEvidenceTests(unittest.TestCase):
+    def test_native_fusion_resident_reason_is_bound_to_valid_wait_and_reported_in_detail(self):
+        from log_lane_audit import CALIBRATION_WAIT_RESIDENT_REASONS, calibration_restore_lane_state
+        context = dict(schema=1, sourceScope='scoped-frame', bindingGeneration='7', choiceGeneration='8',
+                       sessionStartSteadyTicks='42', recheckReason='fusion-session-changed')
+        base = self.row(restoreContext=context)
+        witnesses = [dict(base, calibrationWaitResidentReasonV1=reason) for reason in CALIBRATION_WAIT_RESIDENT_REASONS]
+        valid = witnesses[0]
+        for bad in (dict(valid, calibrationSessionWaitSample=True), dict(valid, calibrationWaitResidentReasonV1=True),
+                    dict(valid, calibrationWaitResidentReasonV1=[]), dict(valid, loaded=True),
+                    dict(valid, restoreContext=None), dict(valid, event='gyro-calibration-restored'),
+                    dict(valid, restoreContext=dict(context, extra=1)), dict(valid, deviceId='\u00e9'*257),
+                    dict(valid, deviceId='\ud800')):
+            self.assertEqual(calibration_restore_lane_state(bad), 'unverified-marker')
+        self.assertEqual(calibration_restore_lane_state(dict(valid, deviceId='\u00e9'*256)),
+                         'reported-resident-fusion-wait')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'wait.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for member in ('native-lifecycle.log', 'native-detail.log'):
+                    archive.writestr(member, ''.join(json.dumps(r)+'\n' for r in witnesses))
+            report = audit_zip(path, {'baseEvents': [base['event']]})
+        self.assertEqual([(f['kind'], f['file'], f['exampleLines']) for f in report['violations']],
+                         [('gyro-calibration-resident-in-native-detail', 'native-detail.log', list(range(1, 7)))])
+        for member in report['files']:
+            if member['file'] in ('native-lifecycle.log', 'native-detail.log'):
+                coverage = member['calibrationRestoreLaneCoverage']['events'][base['event']]['reported-resident-fusion-wait']
+                self.assertEqual(coverage['residentReasons'], dict.fromkeys(CALIBRATION_WAIT_RESIDENT_REASONS, 1))
+
+    def test_calibration_lane_coverage_distinguishes_ineligible_receipts_and_unmarked_waits(self):
+        context = dict(schema=1, sourceScope='scoped-frame', bindingGeneration='7', choiceGeneration='8',
+                       sessionStartSteadyTicks='42', recheckReason='fusion-session-changed')
+        wait = self.row(restoreContext=context)
+        first = dict(wait, restoreContext=dict(context, recheckReason='first-recipe'))
+        capture_owner = dict(wait, restoreContext=dict(context, sourceScope='capture-owner-observation', choiceGeneration=None))
+        sample = dict(wait, calibrationSessionWaitSample=True)
+        contradictory = dict(first, calibrationSessionWaitSample=True)
+        source = self.row('gyro-calibration-awaiting-current-source', sourceCurrent=False, calibrationOwner='none')
+        restored = self.row('gyro-calibration-restored', loaded=True, confidence=.99, weight=12)
+        event = wait['event']
+        rows = [wait, first, capture_owner, sample, contradictory, self.row(), source, restored,
+                {'kind': event}, dict(wait, restoreContext=None)]
+        physical = [json.dumps(row).encode() + b'\r\n' for row in rows]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'calibration.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                for member in ('native-lifecycle.log.1', 'native-detail.2.log', 'nested/native-detail.log'):
+                    archive.writestr(member, b''.join(physical))
+            result = audit_zip(path, {'baseEvents': list({row['event'] for row in rows if 'event' in row})})
+        seen = {(r['kind'], r['file'], r['event']): r['exampleLines'] for r in result['violations']}
+        self.assertEqual(seen, {
+            ('known-detail-in-native-low', 'native-lifecycle.log.1', event): [4],
+            ('gyro-calibration-resident-in-native-detail', 'native-detail.2.log', event): [2, 3],
+            ('gyro-calibration-resident-in-native-detail', 'native-detail.2.log', source['event']): [7],
+            ('gyro-calibration-resident-in-native-detail', 'native-detail.2.log', restored['event']): [8],
+        })
+        coverage = [entry['calibrationRestoreLaneCoverage'] for entry in result['files']
+                    if 'calibrationRestoreLaneCoverage' in entry]
+        self.assertEqual(len(coverage), 2)
+        expected = {'unmarked-scoped-fusion-wait': [1], 'resident-receipt': [2, 3],
+                    'reported-detail-sample': [4], 'unverified-marker': [5], 'no-recheck-context': [6],
+                    'unverified-receipt': [10]}
+        for entry in coverage:
+            self.assertEqual(entry['events'][event], {state: dict(rows=len(lines), exampleLines=lines,
+                bytes=sum(len(physical[line - 1]) for line in lines)) for state, lines in expected.items()})
+
     @staticmethod
     def row(event='gyro-calibration-awaiting-current-recipe',**fields):
         row={'event':event,'pid':71,'writerProcessCreation100ns':'134394066260992255','sourceQualified':True,'loaded':False,'weight':0,'confidence':0,'matrixId':'private-matrix','matrixSourceSha256':'private-digest','deviceId':'private-device'}
@@ -13445,6 +23715,46 @@ class CalibrationRestoreEvidenceTests(unittest.TestCase):
     def view(row):
         from log_lane_audit import calibration_restore_record
         return calibration_restore_record(row)
+    def test_restore_context_requires_exact_shape_without_inventing_identity(self):
+        context = {'schema': 1, 'sourceScope': 'scoped-frame', 'bindingGeneration': '18446744073709551615',
+                   'choiceGeneration': None, 'sessionStartSteadyTicks': '-9223372036854775808',
+                   'recheckReason': 'calibration-owner-changed', 'unknown': 'private'}
+        result = self.view(self.row(restoreContext=context))
+        self.assertEqual(result['restoreContext'], {'state': 'reported-fields', 'reported': {
+            key: value for key, value in context.items() if key not in ('schema', 'unknown')}})
+        self.assertEqual(self.view(self.row())['restoreContext'], {'state': 'not-reported'})
+        self.assertEqual(self.view(self.row(restoreContext=None))['restoreContext'], {'state': 'reported-null'})
+        for key, value in [('bindingGeneration', True), ('bindingGeneration', '0'), ('choiceGeneration', '01'),
+                           ('sessionStartSteadyTicks', '-0'), ('sessionStartSteadyTicks', str(1 << 63)),
+                           ('sourceScope', 'future'), ('recheckReason', ['first-recipe'])]:
+            with self.subTest(key=key, value=value):
+                issue = self.view(self.row(restoreContext={**context, key: value}))
+                self.assertEqual(issue['restoreContext'], {'state': 'invalid-fields', 'fieldIssues': [key]})
+                self.assertEqual(issue['state'], 'reported-fields')
+        invalid_scope = {**context, 'sourceScope': 'capture-owner-observation', 'choiceGeneration': '3'}
+        self.assertEqual(self.view(self.row(restoreContext=invalid_scope))['restoreContext']['fieldIssues'], ['choiceGeneration'])
+        self.assertEqual(self.view(self.row(restoreContext={**context, 'schema': True}))['restoreContext']['state'],
+                         'unsupported-schema')
+        legacy = {'event': 'gyro-calibration-restored', 'offset': {'x': 1, 'y': 2, 'z': 3}, 'weight': 4,
+                  'confidence': 0.5, 'restoreContext': context}
+        self.assertEqual(self.view(legacy)['restoreContext'], {'state': 'not-applicable'})
+
+    def test_zip_restore_context_counts_rows_without_merging_equal_receipts(self):
+        context = {'schema': 1, 'sourceScope': 'capture-owner-observation', 'bindingGeneration': '2',
+                   'choiceGeneration': None, 'sessionStartSteadyTicks': '300', 'recheckReason': 'first-recipe'}
+        reported = self.row(restoreContext=context)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'restore.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr('native-lifecycle.log.1', json.dumps(reported) + '\n')
+                archive.writestr('native-lifecycle.log', ''.join(json.dumps(row) + '\n' for row in
+                    (self.row(), reported, {**reported, 'loaded': True})))
+            view = audit_zip(path, {'baseEvents': []})['commonEvidence']['calibrationRestoreEvidence']
+        self.assertEqual(view['countsByRestoreContextState'], {'reported-fields': 3, 'not-reported': 1})
+        self.assertEqual(view['countsByRecheckReason'], {'first-recipe': 2})
+        self.assertEqual(view['rowsObserved'], 4)
+        self.assertFalse(view['operationsPaired'])
+
     def test_source_wait_and_storage_wait_are_distinct(self):
         source=self.row('gyro-calibration-awaiting-current-source',sourceCurrent=False,calibrationOwner='none')
         self.assertEqual(self.view(source)['reportedDisposition'],'reported-awaiting-current-source')
@@ -14138,6 +24448,322 @@ class FanLifecycleFailureReaderTests(unittest.TestCase):
             view=audit_zip(file,{'baseEvents':[]})['commonEvidence']['fanLifecycleLogFailureEvidence'];self.assertEqual(view['state'],'reported');self.assertFalse(view['writerLifetimeVerified'])
             with zipfile.ZipFile(file,'a') as z:z.writestr('log-export-availability.json','{}')
             self.assertEqual(audit_zip(file,{'baseEvents':[]})['commonEvidence']['fanLifecycleLogFailureEvidence']['state'],'receipt-unavailable')
+
+
+class OrdinaryExportWallCohortTests(unittest.TestCase):
+    def test_terminal_successor_reports_only_later_same_lifetime_adjacent_carries(self):
+        from log_lane_audit import export_terminal_successor_coverage
+
+        def receipt(name, ordinal, tick, birth='10', checkpoint=False, carry=None):
+            return dict(operation=dict(id=name, writerPid=2, writerProcessCreation100ns=birth,
+                                      ordinal=str(ordinal), startedTickMs=str(tick)), receiptArchiveSha256=name,
+                        completedWallLowerBoundComparison={'checkpointOnly': {}} if checkpoint else {},
+                        receiptPrecedingCarry=carry)
+
+        first = receipt('first', 1, 7, checkpoint=True)
+        carry = dict(state='reported-in-memory-preceding-terminal', operation=first['operation'])
+        report = export_terminal_successor_coverage([
+            first, receipt('bound', 2, 8, carry=carry),
+            receipt('other', 2, 8, carry=dict(carry, operation=dict(first['operation'], id='different'))),
+            receipt('missing', 2, 9, carry={'state': 'not-observed'}),
+            receipt('rejected', 2, 9, carry={'state': 'invalid-terminal'}),
+            receipt('early', 2, 7, carry=carry), receipt('other-birth', 2, 10, birth='11', carry=carry),
+            receipt('gap', 3, 11, carry=carry),
+        ])
+        self.assertEqual(report['counts'], {'adjacent-successor-receipt-observed': 1})
+        self.assertEqual(report['adjacentReceiptCarryCounts'], {
+            'exact-operation-carried': 1, 'different-operation-carried': 1, 'not-observed': 1, 'invalid-terminal': 1})
+        self.assertEqual([row['archiveSha256'] for row in report['examples'][0]['adjacentReceiptWitnesses']],
+                         ['bound', 'other', 'missing', 'rejected'])
+
+    def test_output_cohort_keeps_native_result_carry_and_size_separate(self):
+        from log_lane_audit import ordinary_export_output_cohort
+
+        def receipt(ordinal, state='terminal-not-observed', ok=None, **fields):
+            return dict(operation=dict(id=str(ordinal), writerPid=2, writerProcessCreation100ns='3',
+                                       ordinal=str(ordinal), startedTickMs='4'),
+                        state=state, terminal=dict(reported=dict(ok=ok)) if ok is not None else None, **fields)
+
+        carry = dict(nativeTerminalProjectionComparison='reported-core-fields-conflict',
+                     core=dict(terminal=dict(reported=dict(ok=True))))
+        report = ordinary_export_output_cohort([
+            receipt(1, 'terminal-in-another-archive', ok=True, outputSizeComparison={'state': 'same-size'}),
+            receipt(2, 'terminal-in-another-archive', ok=False, precedingCarryFromOtherArchive=carry,
+                    outputSizeComparison={'state': 'conflicting-report'}),
+            receipt(3, outputSizeComparisonSkipped='supplied-only-under-legacy-attempt-name'),
+            receipt(4, 'ambiguous-or-conflicting-terminal'),
+            receipt(5), receipt(5, 'terminal-in-another-archive', ok=True),
+        ])
+        self.assertEqual((report['distinctOperations'], report['multipleSelectedReceipts']), (5, 1))
+        self.assertEqual({(row['nativeTerminal'], row['carriedComparison'], row['carriedOutcome'],
+                           row['suppliedZipSizeComparison']): row['operations'] for row in report['patterns']}, {
+            ('reported-ok', 'not-observed', 'outcome-not-established', 'same-size'): 1,
+            ('reported-failure', 'reported-core-fields-conflict', 'reported-ok', 'conflicting-report'): 1,
+            ('terminal-not-observed', 'not-observed', 'outcome-not-established',
+             'supplied-only-under-legacy-attempt-name'): 1,
+            ('ambiguous-or-conflicting-terminal', 'not-observed', 'outcome-not-established', 'not-comparable'): 1,
+        })
+        self.assertFalse(report['desktopZipCountProven'])
+        self.assertFalse(report['originalZipIdentityProven'])
+
+    def test_archive_retry_cohort_separates_move_retries_and_second_tar_returns(self):
+        from log_lane_audit import ordinary_export_archive_retry_cohort
+
+        def receipt(ordinal, attempts=None, retry=None, second_tar=False):
+            row = dict(operation=dict(id=str(ordinal), writerPid=2, writerProcessCreation100ns='3',
+                                      ordinal=str(ordinal), startedTickMs='4'))
+            if attempts is None:
+                return row
+            promotion = dict(state='reported-original-promotion-observations', promotion=dict(accepted=retry))
+            if retry is not None:
+                promotion['sharingRetry'] = dict(firstWin32Error=32, waitElapsedMs=62)
+            return dict(row, terminal=dict(reported=dict(attempts=attempts)),
+                        archiveChecks=dict(attempts=[dict(attempt=i, promotion=promotion) for i in range(1, attempts+1)]),
+                        archiveTiming=dict(attempts=[dict(reported=dict(attempt=i),
+                            completedStepElapsedMs={'tarProcess': 0} if i == 2 and second_tar else {})
+                            for i in range(1, attempts+1)]))
+
+        report = ordinary_export_archive_retry_cohort([receipt(1, 1, True), receipt(2, 2, False, True),
+            receipt(3, 2), receipt(4), receipt(5), receipt(5)])
+        self.assertEqual(report['coverage'], {'native-attempt-count-reported': 3,
+            'native-attempt-count-unavailable': 1, 'multiple-selected-receipts': 1})
+        self.assertEqual(report['archiveAttemptCounts'], {'1': 1, '2': 2})
+        self.assertEqual(report['firstPromotionRetryEvidence'], {'same-candidate-retry-move-accepted': 1,
+            'same-candidate-retry-move-rejected': 1, 'first-promotion-without-retry-evidence': 1})
+        self.assertEqual(report['secondArchiveTarEvidence'], {'second-tar-return-reported': 1,
+            'second-tar-return-unavailable': 1})
+        self.assertEqual(report['firstPromotionMoveRetryWait']['coverage'], {'promotion-phase-unavailable': 2})
+
+        def timed(ordinal, phase):
+            row = receipt(ordinal, 1, True)
+            row['archiveTiming']['state'] = 'reported-completed-steps'
+            row['archiveTiming']['attempts'][0]['completedStepElapsedMs']['archiveValidationAndPromotion'] = phase
+            row['archiveChecks']['attempts'][0]['promotion']['sharingRetry'].update(
+                secondWin32Error=32, secondWaitElapsedMs=75)
+            return row
+
+        waits = ordinary_export_archive_retry_cohort([timed(6, 140), timed(7, 136), receipt(8, 1)])
+        wait = waits['firstPromotionMoveRetryWait']
+        self.assertEqual(wait['coverage'], {'compatible': 1, 'wait-incompatible-with-promotion-phase': 1})
+        self.assertEqual(wait['milliseconds'], {'observations': 1, 'min': 137, 'max': 137})
+
+    def test_archive_retry_cohort_separates_last_move_return_from_retry_receipt(self):
+        from log_lane_audit import archive_promotion_record, ordinary_export_archive_retry_cohort
+
+        def attempt(ordinal, observed, accepted, error, waits=0):
+            raw = dict(schema=1,
+                       scope='original-MoveFileExW-and-post-promotion-validation;not-current-path-or-unique-zip-proof',
+                       replacementRequested=False, currentPathAbsenceProven=False, uniqueFinalZipProven=False,
+                       promotion=dict(observed=observed, accepted=accepted, win32Error=error),
+                       postPromotionValidation=dict(entered=False, returned=None, readableAndNonempty=None))
+            if waits:
+                raw['sharingRetry'] = dict(firstWin32Error=32, waitElapsedMs=50)
+            if waits == 2:
+                raw['sharingRetry'].update(secondWin32Error=32, secondWaitElapsedMs=51)
+            return dict(operation=dict(id=str(ordinal), writerPid=2, writerProcessCreation100ns='3',
+                                       ordinal=str(ordinal), startedTickMs='4'),
+                        terminal=dict(reported=dict(attempts=1)), archiveChecks=dict(attempts=[dict(attempt=1,
+                            promotion=archive_promotion_record(dict(attempt=1, promotionEvidence=raw)))]))
+
+        report = ordinary_export_archive_retry_cohort([
+            attempt(1, False, None, None), attempt(2, True, False, 32),
+            attempt(3, True, True, 0, 1), attempt(4, True, False, 32, 2),
+            attempt(5, True, True, 0), attempt(6, True, False, 5),
+        ])
+        patterns = report['firstPromotionMoveReturns']['patterns']
+        self.assertEqual({(r['lastMoveReturn'], r['lastMoveWin32Error'], r['reportedSharingRetryWaits'],
+                           r['operations']) for r in patterns}, {
+            ('return-not-observed', None, None, 1), ('rejected', 32, None, 1), ('accepted', 0, 1, 1),
+            ('rejected', 32, 2, 1), ('accepted', 0, None, 1), ('rejected', 5, None, 1),
+        })
+
+    def test_counts_zero_join_separately_and_does_not_infer_tar_or_missing_terminal(self):
+        from log_lane_audit import export_wall_query_outcome, ordinary_export_wall_cohort, windows_export_query_record
+
+        def receipt(ordinal, join=None, steps=None, archive_ms=None):
+            result = {'operation': {'id': str(ordinal), 'writerPid': 2, 'writerProcessCreation100ns': '3',
+                                    'ordinal': str(ordinal), 'startedTickMs': '4'}}
+            if join is not None:
+                result['completedWallLowerBoundComparison'] = {'state': 'reported-timings-compatible',
+                    'windowsReportJoinShareOfNativeExport': {'joinMs': join, 'nativeExportMs': 20,
+                                                            'remainingNativeWallMs': 20 - join}}
+            if steps is not None:
+                result['archiveTiming'] = {'wallBreakdown': {'archiveCallMs': archive_ms, 'attemptCount': 2, 'steps': {
+                    'tarProcess': {'attemptsReportingStep': steps, 'elapsedMs': 5},
+                    'sourceSnapshot': {'attemptsReportingStep': 2, 'elapsedMs': 0},
+                    'attemptCleanup': {'attemptsReportingStep': 1, 'elapsedMs': 1},
+                    'retryDelay': {'attemptsReportingStep': 1, 'elapsedMs': 2}}}}
+            return result
+
+        checkpoint = receipt(3)
+        checkpoint['completedWallLowerBoundComparison'] = {'state': 'no-comparable-terminal',
+            'checkpointOnly': {'lowerBoundMs': 15, 'reportJoinMs': None}}
+        inputs = [receipt(1, 10, 2, 8), receipt(2, 0, 2, 21), checkpoint,
+                  receipt(4, 0), receipt(4, 1), receipt(5, 0, 2)]
+        deadline = dict(ran=True, exitCode=1460, win32Error=0, completion='deadline', elapsedMs=10000)
+        cooldown = dict(status='UNKNOWN', reason='recent-query-deadline', reportAvailable=False,
+                        queryAttempts=0, querySuppressed=True, timeoutMs=10000,
+                        recentDeadline=dict(originalExportId='10484-5750671-1', powerGeneration='5013643',
+                            completedTickMs='5811022', ageMs=15142, retryAfterMs=44858, cooldownMs=60000,
+                            query=deadline))
+        for row, observation in ((inputs[0], dict(queryAttempts=1, query=deadline)),
+                                 (inputs[1], cooldown),
+                                 (checkpoint, dict(queryAttempts=1, query={**deadline, 'completion': 'child-exit'}))):
+            row['windowsQueryOutcome'] = export_wall_query_outcome(
+                windows_export_query_record({'windowsSleepDiagnostics': observation}))
+        cohort = ordinary_export_wall_cohort(inputs)
+        self.assertEqual(cohort['currentQueryOutcomesByWallCoverage'], {
+            'nonzero-report-join': {'reported-capture-deadline': 1},
+            'zero-report-join': {'suppressed-recent-deadline': 1, 'not-established': 1},
+            'checkpoint-only': {'reported-child-exit': 1}})
+        self.assertEqual(cohort['distinctOperations'], 5)
+        self.assertEqual(cohort['excluded'], {'no-compatible-join-and-terminal': 1, 'multiple-selected-receipts': 1})
+        self.assertEqual(cohort['noCompatibleJoinAndTerminalReasons'], {'checkpoint-without-retained-terminal': 1})
+        self.assertEqual(cohort['groups']['nonzero-report-join']['milliseconds']['tarProcessMs'],
+                         {'observations': 1, 'min': 5, 'max': 5})
+        self.assertEqual(cohort['groups']['zero-report-join']['milliseconds']['tarProcessMs'],
+                         {'observations': 0, 'min': None, 'max': None})
+        waiting = cohort['groups']['nonzero-report-join']
+        self.assertEqual(waiting['milliseconds']['outsideJoinAndArchiveMs'], {'observations': 1, 'min': 2, 'max': 2})
+        self.assertEqual(waiting['archiveCallCoverage'], {'compatible': 1})
+        self.assertEqual(waiting['repackRetryDelayCoverage'], {'delay-reported': 1})
+        self.assertEqual(waiting['milliseconds']['repackRetryDelayMs'], {'observations': 1, 'min': 2, 'max': 2})
+        self.assertEqual(cohort['groups']['zero-report-join']['repackRetryDelayCoverage'],
+                         {'archive-wall-unavailable': 2})
+        single, missing = receipt(10, 0, 2, 8), receipt(11, 0, 2, 8)
+        single['archiveTiming']['wallBreakdown'].update(attemptCount=1, steps={})
+        del missing['archiveTiming']['wallBreakdown']['steps']['retryDelay']
+        no_delay = ordinary_export_wall_cohort([single, missing])['groups']['zero-report-join']
+        self.assertEqual(no_delay['repackRetryDelayCoverage'], {'single-attempt': 1, 'delay-unavailable': 1})
+        self.assertEqual(no_delay['milliseconds']['repackRetryDelayMs'],
+                         {'observations': 0, 'min': None, 'max': None})
+        complete = waiting['archiveCompletedSteps']['milliseconds']
+        self.assertEqual(complete['sourceSnapshot'], {'observations': 1, 'min': 0, 'max': 0})
+        self.assertEqual(complete['attemptCleanup'], {'observations': 0, 'min': None, 'max': None})
+        self.assertEqual(complete['retryDelay'], {'observations': 0, 'min': None, 'max': None})
+        partial = waiting['archivePartiallyReportedSteps']['milliseconds']
+        self.assertEqual(partial['retryDelay'], {'observations': 1, 'min': 2, 'max': 2})
+        self.assertEqual(partial['attemptCleanup'], {'observations': 1, 'min': 1, 'max': 1})
+        self.assertEqual(partial['sourceSnapshot'], {'observations': 0, 'min': None, 'max': None})
+        self.assertEqual(partial['commandPreparation'], {'observations': 0, 'min': None, 'max': None})
+        no_wait = cohort['groups']['zero-report-join']
+        self.assertEqual(no_wait['archiveCallCoverage'], {'exceeds-wall-after-join': 1, 'missing-or-invalid': 1})
+        self.assertEqual(no_wait['milliseconds']['archiveCallMs'], {'observations': 0, 'min': None, 'max': None})
+        self.assertEqual(no_wait['archivePartiallyReportedSteps']['operations'], 0)
+        self.assertEqual(no_wait['longestWallComponent']['counts'], {'archive-timing-unavailable': 2})
+        self.assertEqual(waiting['longestWallComponent']['counts'], {'reportJoinMs': 1})
+        leaders = ordinary_export_wall_cohort([receipt(6, 0, 2, 12), receipt(7, 0, 2, 8),
+                                               receipt(8, 0, 2, 10)])
+        self.assertEqual(leaders['groups']['zero-report-join']['longestWallComponent']['counts'],
+                         {'archiveCallMs': 1, 'outsideJoinAndArchiveMs': 1, 'tie': 1})
+        self.assertEqual(cohort['checkpointOnly']['operations'], 1)
+        self.assertEqual(cohort['checkpointOnly']['milliseconds'], {
+            'lowerBoundMs': {'observations': 1, 'min': 15, 'max': 15},
+            'reportJoinMs': {'observations': 0, 'min': None, 'max': None}})
+        inline_checkpoint = receipt(9)
+        inline_checkpoint['completedWallLowerBoundComparison'] = {'state': 'no-comparable-terminal',
+            'checkpointOnly': {'lowerBoundMs': 24, 'reportJoinMs': None, 'inlineReportMs': 9,
+                               'archiveThroughCheckpointMs': 4, 'preSnapshotOutsideReportComponentMs': 11}}
+        mixed = ordinary_export_wall_cohort([checkpoint, inline_checkpoint])['checkpointOnly']
+        self.assertEqual(mixed['operations'], 2)
+        self.assertEqual(mixed['milliseconds']['inlineReportMs'], {'observations': 1, 'min': 9, 'max': 9})
+        self.assertEqual(mixed['milliseconds']['archiveThroughCheckpointMs'], {'observations': 1, 'min': 4, 'max': 4})
+
+
+    def test_inline_wall_remains_separate_and_conflicting_modes_are_excluded(self):
+        from log_lane_audit import ordinary_export_wall_cohort
+        inline = {'inlineReportMs': 12, 'nativeExportMs': 20, 'remainingNativeWallMs': 8}
+        comparison = {'state': 'reported-timings-compatible', 'windowsReportInlineShareOfNativeExport': inline}
+        row = {'operation': {'id': 'inline', 'writerPid': 2, 'writerProcessCreation100ns': '3',
+                             'ordinal': '1', 'startedTickMs': '4'},
+               'completedWallLowerBoundComparison': comparison,
+               'archiveTiming': {'wallBreakdown': {'archiveCallMs': 5, 'attemptCount': 1, 'steps': {}}}}
+        conflict = {**row, 'operation': {**row['operation'], 'id': 'conflict', 'ordinal': '2'},
+                    'completedWallLowerBoundComparison': {**comparison,
+                        'windowsReportJoinShareOfNativeExport': {'joinMs': 1}}}
+        summary = ordinary_export_wall_cohort([row, conflict])
+        self.assertEqual(set(summary['groups']), {'inline-report'})
+        group = summary['groups']['inline-report']
+        self.assertEqual(group['milliseconds']['outsideInlineReportAndArchiveMs'],
+                         {'observations': 1, 'min': 3, 'max': 3})
+        self.assertEqual(group['longestWallComponent']['counts'], {'inlineReportMs': 1})
+        self.assertEqual(summary['noCompatibleJoinAndTerminalReasons'], {'conflicting-timing-evidence': 1})
+
+    def test_wall_comparison_exclusions_preserve_terminal_and_timing_gaps(self):
+        from collections import Counter
+        from log_lane_audit import ordinary_export_wall_cohort
+
+        cases = [
+            ('ambiguous-or-conflicting-terminal', None, None, 'conflicting-terminal-evidence'),
+            ('terminal-not-observed', None, 'conflicting-carried-terminals', 'conflicting-terminal-evidence'),
+            ('terminal-not-observed', None, None, 'checkpoint-comparison-unavailable'),
+            ('terminal-in-another-archive', 'conflicting-report', None, 'conflicting-timing-evidence'),
+            ('terminal-in-another-archive', 'reported-timings-compatible', None, 'report-join-not-comparable'),
+            ('index-limit-or-terminal-not-observed', 'no-comparable-terminal', None, 'terminal-index-incomplete'),
+            ('terminal-in-another-archive', 'no-comparable-terminal', None, 'terminal-timing-not-comparable'),
+        ]
+        inputs = []
+        for ordinal, (state, comparison, carry, _) in enumerate(cases, 1):
+            inputs.append(dict(operation=dict(id=str(ordinal), writerPid=2, writerProcessCreation100ns='3',
+                                               ordinal=str(ordinal), startedTickMs='4'),
+                               state=state, completedWallLowerBoundComparison={'state': comparison} if comparison else None,
+                               precedingCarryFromOtherArchive={'state': carry} if carry else None))
+        result = ordinary_export_wall_cohort(inputs)
+        self.assertEqual(result['excluded'], {'no-compatible-join-and-terminal': len(cases)})
+        self.assertEqual(result['noCompatibleJoinAndTerminalReasons'], dict(Counter(
+            reason for _, _, _, reason in cases)))
+
+
+class MsiBackkeySkippedSnapshotTests(unittest.TestCase):
+    key = 'msiBackkeySkippedDetailSnapshot'
+
+    def view(self, snapshot=None, *, pid=42, birth='1234', operation_birth='1234', duplicate=False):
+        operation = dict(schema=1, id='42-10-1', writerPid=42, writerProcessCreation100ns=operation_birth,
+                         ordinal='1', startedTickMs='10', scope='admitted-ordinary-log-export;diagnostic-correlation-only')
+        availability = dict(exportOperation=operation)
+        if snapshot is not None:
+            availability[self.key] = snapshot
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'export.zip'
+            with zipfile.ZipFile(path, 'w') as archive:
+                manifest_operation = dict(operation, writerProcessCreation100ns=birth)
+                archive.writestr('YeManCC-export-manifest.txt',
+                                 f'processId={pid}\nexportOperation={json.dumps(manifest_operation)}\n')
+                archive.writestr('log-export-availability.json', json.dumps(availability))
+                if duplicate:
+                    with self.assertWarns(UserWarning):
+                        archive.writestr('log-export-availability.json', json.dumps(availability))
+            return audit_zip(path, {'baseEvents': []})['commonEvidence'][self.key]
+
+    @staticmethod
+    def snapshot(count, **overrides):
+        return {**dict(schemaVersion=1, writerPid=42, writerProcessCreation100ns='1234',
+                       maskedBackDetailOffSkippedTotal=count), **overrides}
+
+    def test_available_without_submit_rows_including_zero_and_saturation(self):
+        for count in (0, 49998, 0xFFFFFFFF):
+            with self.subTest(count=count):
+                view = self.view(self.snapshot(count))
+                self.assertEqual((view['state'], view['value'], view['saturated']),
+                                 ('reported', count, count == 0xFFFFFFFF))
+
+    def test_missing_duplicate_and_invalid_counter_do_not_become_zero(self):
+        self.assertEqual(self.view()['state'], 'missing')
+        for view, state in ((self.view(self.snapshot(0), duplicate=True), 'receipt-unavailable'),
+                            (self.view(self.snapshot(True)), 'invalid-counter'),
+                            (self.view(self.snapshot(1 << 32)), 'invalid-counter')):
+            self.assertEqual(view['state'], state)
+            self.assertIsNone(view['value'])
+
+    def test_writer_requires_birth_and_rejects_disagreement(self):
+        for view, state in ((self.view(self.snapshot(1, writerProcessCreation100ns=None)), 'snapshot-writer-unavailable'),
+                            (self.view(self.snapshot(1), operation_birth=None), 'export-writer-unavailable'),
+                            (self.view(self.snapshot(1, writerPid=43)), 'writer-conflict'),
+                            (self.view(self.snapshot(1), pid=43), 'writer-conflict'),
+                            (self.view(self.snapshot(1), operation_birth='4321'), 'writer-conflict'),
+                            (self.view(self.snapshot(1), birth='4321'), 'writer-conflict')):
+            self.assertEqual(view['state'], state)
+            self.assertIsNone(view['value'])
 
 
 if __name__ == '__main__':

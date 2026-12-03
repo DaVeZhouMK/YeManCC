@@ -2,19 +2,20 @@
 // never queries Steam. Steam preference is explicit; an unknown close is not a hide.
 import { normalizeMonitorOutput, type MonitorOutputPreferences } from './monitorHudModel';
 import type { OutputAck,MonitorOutputCurrent } from './monitorOutputCoordinator';
-export interface HudCarrierPort {available():Promise<boolean>|boolean;visible():boolean;state?():'shown'|'hidden'|'unknown';setVisible(show:boolean,prefs:MonitorOutputPreferences,current?:MonitorOutputCurrent):Promise<OutputAck>;}
-export function createHudCarrierRouter(steam:HudCarrierPort,desktop:HudCarrierPort,policy:'steam-first'|'desktop-global'='steam-first'){
+export interface HudCarrierPort {available(scope?:AbortSignal):Promise<boolean>|boolean;visible():boolean;state?():'shown'|'hidden'|'unknown';setVisible(show:boolean,prefs:MonitorOutputPreferences,current?:MonitorOutputCurrent):Promise<OutputAck>;}
+export function createHudCarrierRouter(steam:HudCarrierPort&{bindingKey?():string|null},desktop:HudCarrierPort,policy:'steam-first'|'desktop-global'='steam-first'){
   let queue:Promise<unknown>=Promise.resolve(),active:'steam'|'desktop'|null=null,steamTouched=false;
+  let fallbackBinding:string|null=null,fallbackRevision=0;
   let preferences=normalizeMonitorOutput();
   const portState=(port:HudCarrierPort)=>port.state?.()??(port.visible()?'shown':'hidden');
-  async function kind(prefs:MonitorOutputPreferences=preferences){
-    if(policy==='desktop-global'){
-      if(prefs.ymccCarrier==='steam-preferred'){
-        try{if(await steam.available()&&portState(steam)!=='unknown')return 'steam';}catch{/* Unavailable Steam must not veto a usable desktop. */}
-      }
-      return await desktop.available()?'desktop':null;
+  async function kind(prefs:MonitorOutputPreferences=preferences,scope?:AbortSignal){
+    if(scope?.aborted)return null;
+    if(policy==='steam-first'){
+      if(await steam.available(scope))return scope?.aborted?null:'steam';
+    }else if(prefs.ymccCarrier==='steam-preferred'&&!(fallbackBinding&&fallbackBinding===steam.bindingKey?.())){
+      try{if(await steam.available(scope)&&portState(steam)!=='unknown')return scope?.aborted?null:'steam';}catch{/* Unavailable Steam must not veto a usable desktop. */}
     }
-    return await steam.available()?'steam':await desktop.available()?'desktop':null;
+    return !scope?.aborted&&await desktop.available(scope)&&!scope?.aborted?'desktop':null;
   }
   async function apply(show:boolean,raw:MonitorOutputPreferences,current?:MonitorOutputCurrent):Promise<OutputAck>{
     const requireCurrent=async()=>{if(current&&!await current())throw Error('MONITOR_OUTPUT_REQUEST_EXPIRED');};
@@ -53,6 +54,7 @@ export function createHudCarrierRouter(steam:HudCarrierPort,desktop:HudCarrierPo
     // not turn a ready desktop into a game prerequisite. Other changes stay guarded.
     const selected=policy==='desktop-global'&&destination==='steam'&&currentKind==='desktop'?'desktop':destination;
     if(currentKind!==selected)return {confirmed:false,reason:'监控承载在切换中改变；没有开启新窗口。'};
+    const attemptedBinding=selected==='steam'?steam.bindingKey?.():null,attemptedRevision=fallbackRevision;
     if(selected==='steam')steamTouched=true;
     const ack=await owned(()=>(selected==='steam'?steam:desktop).setVisible(true,preferences,current));
     if(ack.confirmed){active=selected;return ack;}
@@ -63,7 +65,11 @@ export function createHudCarrierRouter(steam:HudCarrierPort,desktop:HudCarrierPo
     steamTouched=false;
     if(!await owned(async()=>await desktop.available()))return {confirmed:false,reason:'Steam HUD 未显示，桌面载体也不可用。'};
     const fallback=await owned(()=>desktop.setVisible(true,preferences,current));
-    if(fallback.confirmed){active='desktop';return {confirmed:true,reason:'Steam 内部 HUD 未确认显示，已确认关闭并恢复全局桌面 HUD。'};}
+    if(fallback.confirmed){
+      // ACK/status churn must not close the confirmed desktop fallback to retry the same Steam binding.
+      if(attemptedBinding&&attemptedRevision===fallbackRevision&&attemptedBinding===steam.bindingKey?.())fallbackBinding=attemptedBinding;
+      active='desktop';return {confirmed:true,reason:'Steam 内部 HUD 未确认显示，已确认关闭并恢复全局桌面 HUD。'};
+    }
     return {confirmed:false,reason:fallback.reason??'Steam HUD 未显示，桌面恢复未确认。'};
   }
   function state():'shown'|'hidden'|'unknown'{
@@ -71,7 +77,8 @@ export function createHudCarrierRouter(steam:HudCarrierPort,desktop:HudCarrierPo
     if(values.includes('unknown')||values.filter(v=>v==='shown').length>1)return 'unknown';
     return values.includes('shown')?'shown':'hidden';
   }
-  return {available:async(prefs?:MonitorOutputPreferences)=>!!await kind(prefs),kind,state,
+  return {available:async(prefs?:MonitorOutputPreferences,scope?:AbortSignal)=>!!await kind(prefs,scope),kind,state,
+    resetSteamFallback(){fallbackBinding=null;++fallbackRevision;},
     visible:()=>policy==='desktop-global'&&!steamTouched&&active!=='steam'?desktop.visible():steam.visible()||desktop.visible(),active:()=>active,
     setVisible(show:boolean,prefs:MonitorOutputPreferences,current?:MonitorOutputCurrent){const snapshot=normalizeMonitorOutput(prefs);const result=queue.then(()=>apply(show,snapshot,current));queue=result.catch(()=>{});return result;}};
 }

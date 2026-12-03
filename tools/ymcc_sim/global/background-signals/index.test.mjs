@@ -30,10 +30,13 @@ function backgroundTest(name,run){
 // A validator input only: it has no artifact or execution authority.
 function receiptSample(){
  const modules=['src/bridge/background.ts','src/bridge/backgroundPolicy.ts','src/bridge/dynamicBackground.ts','src/bridge/sharedGameMedia.ts','src/bridge/gameMediaRevisionFence.ts','src/bridge/steamMediaSource.ts'];
- const ids=['policy.hysteresis','policy.invalid-samples','policy.video-reconciliation','bridge.fixed-and-dynamic-requests','bridge.visual-settings-feedback','bridge.settings-io-failure','bridge.native-io-failure','dynamic.cached-media','dynamic.disabled-no-io','dynamic.duplicate-inflight','dynamic.pid-reuse','dynamic.missing-process-identity','dynamic.disabled-during-request','dynamic.read-disabled-during-request','dynamic.deleted-entry','dynamic.invalid-entry','dynamic.revision-invalidated','dynamic.native-io-failure','dynamic.missing-ack','dynamic.pending-without-ack'];
+ const ids=['policy.hysteresis','policy.invalid-samples','policy.video-reconciliation','bridge.fixed-and-dynamic-requests','bridge.visual-settings-feedback','bridge.settings-io-failure','bridge.native-io-failure','dynamic.cached-media','dynamic.disabled-no-io','dynamic.duplicate-inflight','dynamic.coalesced-ready','dynamic.pid-reuse','dynamic.missing-process-identity','dynamic.disabled-during-request','dynamic.read-disabled-during-request','dynamic.deleted-entry','dynamic.invalid-entry','dynamic.revision-invalidated','dynamic.native-io-failure','dynamic.missing-ack','dynamic.pending-without-ack'];
+ const loadedEvent=()=>({name:'dynamic-background:loaded'});
  const sha256='0'.repeat(64);
  return {schemaVersion:1,status:'PASS',compatibility:{schemaVersion:1,status:'PASS',hcRuntimeRequired:false,requiredExports:Array(16).fill('sample')},
-  checks:ids.map(id=>({id,status:'PASS',inputConsumerStateFeedback:{source:'source-derived-fixture',feedback:{events:['dynamic.cached-media','dynamic.duplicate-inflight'].includes(id)?[{name:'dynamic-background:loaded'}]:[]}}})),
+  checks:ids.map(id=>({id,status:'PASS',inputConsumerStateFeedback:{source:'source-derived-fixture',feedback:id==='dynamic.cached-media'?{
+   events:[loadedEvent(),loadedEvent()],calls:['gameMedia.resolve','gameMedia.resolve','game.detect','gameMedia.resolve','game.detect'].map(op=>({op})),
+  }:{events:['dynamic.duplicate-inflight','dynamic.coalesced-ready'].includes(id)?[loadedEvent()]:[]}}})),
   originalDynamic:{status:'PASS'},originalNative:{status:'PASS',checks:12},compiledInputs:modules.map(path=>({path,sha256})),executedProductModules:modules,
   behavior:{exitCode:0,timedOut:false,receipt:{safety:{realNativeCalls:0,userStorageReads:0,wallpaperChanged:false,hostStarted:false,appStarted:false,subscriptions:0,forbiddenCalls:[]}}},
   nativeSourceInputs:[{path:'native/main.cpp',sha256}],nativeArtifacts:[{path:'native/fixture.exe'}],executedNativeRegions:[{},{}]};
@@ -43,6 +46,9 @@ const receiptControls=[
   const missing=structuredClone(worker);
   missing.checks.find(item=>item.id==='dynamic.cached-media').inputConsumerStateFeedback.feedback.events=[];
   assert.ok(validateBackgroundReceipt(missing).issues.includes('EXPECTED_DYNAMIC_EVENT_RECEIPT_MISSING:dynamic.cached-media'));
+  const repeated=structuredClone(worker);
+  repeated.checks.find(item=>item.id==='dynamic.cached-media').inputConsumerStateFeedback.feedback.calls.splice(4,0,{op:'gameMedia.resolve'});
+  assert.ok(validateBackgroundReceipt(repeated).issues.includes('EXPECTED_DYNAMIC_CACHE_REQUESTS_MISSING'));
  }],
  ['bad input falsely publishing success cannot pass evidence validation',worker=>{
   const corrupt=structuredClone(worker);
@@ -84,7 +90,7 @@ backgroundTest('actual original/derived native tests and all formal consumer fee
  const passed=await runBackgroundRegressions({repoRoot,evidenceDir});
  assert.equal(passed.status,'PASS',JSON.stringify(passed.failure));
  const worker=JSON.parse(await fs.readFile(path.join(evidenceDir,'worker-result.json'),'utf8'));
- assert.equal(passed.checks.length,20);assert.equal(passed.originalDynamic.status,'PASS');assert.equal(passed.originalNative.checks,12);assert.deepEqual(validateBackgroundReceipt(worker),{status:'PASS',issues:[]});assert.equal(passed.sourceVerification.status,'PASS');assert.ok(passed.actualCompiledInputs.some(item=>item.path==='src/bridge/sharedGameMedia.ts'));assert.ok(passed.nativeSourceInputs.some(item=>item.path==='native/main.cpp'));
+ assert.equal(passed.checks.length,21);assert.equal(passed.originalDynamic.status,'PASS');assert.equal(passed.originalNative.checks,12);assert.deepEqual(validateBackgroundReceipt(worker),{status:'PASS',issues:[]});assert.equal(passed.sourceVerification.status,'PASS');assert.ok(passed.actualCompiledInputs.some(item=>item.path==='src/bridge/sharedGameMedia.ts'));assert.ok(passed.nativeSourceInputs.some(item=>item.path==='native/main.cpp'));
  // Keep the original mutations against the real receipt when the real producer runs.
  for(const [,check] of receiptControls)check(worker);
 });

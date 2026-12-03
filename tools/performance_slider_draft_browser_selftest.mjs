@@ -288,7 +288,69 @@ try {
         await status.scrollIntoViewIfNeeded();const box=await status.boundingBox();assert(box.x>=0&&box.x+box.width<=1280&&box.y>=0&&box.y+box.height<=height,'Status is fully readable after scroll');
         assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
         await page.screenshot({path:path.join(out,height+'-tdp-consistency.png'),fullPage:true,animations:'disabled'});
-        return {status:await status.innerText(),savedTdp:await value(page),actualWrites:(await writes(page)).length-before};
+        const original = {status:await status.innerText(),savedTdp:await value(page),actualWrites:(await writes(page)).length-before};
+        const dropdownContexts = [];
+        for (const scope of ['global', 'dedicated']) for (const side of ['ac', 'dc']) {
+          await page.goto(candidate + '/?scope=' + scope);
+          await page.waitForSelector(tdpSelector);
+          await settle(page);
+          await page.evaluate(({scope, side}) => {
+            const fixture = window.__fixture;
+            const bank = (scope === 'dedicated' ? fixture.dedicatedControls : fixture.controls)[side];
+            bank.tdp = 30; bank.tdpCeiling = 30;
+            bank.mode = scope === 'dedicated' ? 'manual' : 'auto';
+            (scope === 'dedicated' ? fixture.dedicatedFrames : fixture.frames)[side] = {fps:30, ceiling:30, lastFps:30};
+            window.__refresh();
+          }, {scope, side});
+          await settle(page);
+          if (side === 'dc') {
+            await page.getByRole('button', {name:'电池模式', exact:true}).click();
+            await settle(page);
+          }
+          const untouched = await page.evaluate(({scope, side}) => {
+            const f=window.__fixture, other=side==='ac'?'dc':'ac';
+            const banks=scope==='dedicated'?f.dedicatedControls:f.controls;
+            const frames=scope==='dedicated'?f.dedicatedFrames:f.frames;
+            return JSON.stringify({otherBank:banks[other],otherFrames:frames[other],
+              foreignBanks:scope==='dedicated'?f.controls:f.dedicatedControls,
+              foreignFrames:scope==='dedicated'?f.frames:f.dedicatedFrames,
+              auto:banks[side].auto,manual:banks[side].manual});
+          }, {scope, side});
+          async function select(label, option) {
+            const beforeCount=(await writes(page)).length;
+            const dropdown=page.getByRole('button', {name:label,exact:true});
+            await dropdown.scrollIntoViewIfNeeded(); await dropdown.focus(); await press(page,'confirm');
+            await page.getByRole('option', {name:option,exact:true}).click(); await settle(page);
+            const issued=await writes(page);
+            assert.equal(issued.length,beforeCount+1,'Each dropdown selection commits exactly once');
+            assert.equal(issued.at(-1).scope,scope); assert.equal(issued.at(-1).side,side);
+            return issued.at(-1).patch;
+          }
+          for (const watts of [55,30,45]) {
+            const patch=await select('最大 TDP','最大 '+watts+' W');
+            assert.equal(patch.tdp,watts,'Raising the ceiling must also apply the selected TDP');
+            assert.equal(patch.tdpCeiling,watts);
+            assert.equal(await value(page),watts); assert.equal(Number(await page.locator(tdpSelector).getAttribute('max')),watts);
+          }
+          const fps=page.locator('.continuous-performance input[aria-label="目标帧率"]');
+          for (const limit of [60,30,0,90]) {
+            const patch=await select('帧率上限',limit===0?'关闭锁帧':limit+' FPS');
+            assert.deepEqual(patch.frameRate,{fps:limit,ceiling:limit,lastFps:limit||30});
+            assert.equal(await fps.isDisabled(),limit===0); assert.equal(await value(page,'.continuous-performance input[aria-label="目标帧率"]'),limit);
+          }
+          const after = await page.evaluate(({scope, side}) => {
+            const f=window.__fixture, other=side==='ac'?'dc':'ac';
+            const banks=scope==='dedicated'?f.dedicatedControls:f.controls;
+            const frames=scope==='dedicated'?f.dedicatedFrames:f.frames;
+            return JSON.stringify({otherBank:banks[other],otherFrames:frames[other],
+              foreignBanks:scope==='dedicated'?f.controls:f.dedicatedControls,
+              foreignFrames:scope==='dedicated'?f.frames:f.dedicatedFrames,
+              auto:banks[side].auto,manual:banks[side].manual});
+          }, {scope, side});
+          assert.equal(after,untouched,'Dropdowns must not change CPU controls, the other side or another scope');
+          dropdownContexts.push({scope,side,mode:scope==='dedicated'?'manual':'auto',tdpTargets:[55,30,45],fpsTargets:[60,30,0,90],commits:(await writes(page)).length});
+        }
+        return {...original,dropdownContexts};
       });
       for (const scope of ['global','dedicated']) await test('smt-switch-'+scope+'-default-and-game-transition',async page=>{
         const control=page.getByRole('switch',{name:'超线程',exact:true});

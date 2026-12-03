@@ -17,6 +17,14 @@ let heldWidthReply:(()=>void)|undefined;
 const editorWidthFixture={owner:'',events:[] as {owner:string;enabled:boolean;ok:boolean}[],waiting:false,holdConsumed:false,releaseReply(){heldWidthReply?.();heldWidthReply=undefined;}};
 if(nativeWidthSeed)(window as any).__editorWidthFixture=editorWidthFixture;
 const handlers=new Map<string,Set<Function>>(),files=new Map<string,string>();
+const gyroTelemetryConsumers=new Set<object>();
+export function setGyroTelemetryInterest(consumer:object,interested:boolean):void {
+ const before=gyroTelemetryConsumers.size>0;
+ if(interested)gyroTelemetryConsumers.add(consumer);
+ else gyroTelemetryConsumers.delete(consumer);
+ const after=gyroTelemetryConsumers.size>0;
+ if(before!==after)emitNativeEvent('gyro.telemetry.interest',{interested:after});
+}
 const gyroPresetFixture={armed:false,conflictNext:false,holdNext:false,pending:false,writes:[] as any[],releases:[] as (()=>void)[],last:null as any,release(){this.releases.shift()?.();}};
 (window as any).__gyroPresetFixture=gyroPresetFixture;
 let stamp=1;
@@ -143,6 +151,7 @@ export function on(event:string,cb:Function){
 }
 export function emitNativeEvent(event:string,data:any={}){if(event==='gamepad.state')lastGamepadState=data;if(event==='input.shortcutRuntime'&&virtualStartFixture)virtualStartShortcutRuntime=data;for(const cb of handlers.get(event)||[])cb(data);}
 export class IpcRemoteError extends Error {}
+export class IpcPostError extends Error {}
 const updateCacheFixture={clears:0,hold:false,release:null as null|(()=>void),next:{ok:true,busy:false,bytesFreed:4096,message:'更新缓存已清理'}};
 (window as any).__updateCacheFixture=updateCacheFixture;
 // Explicit charging transport port for the real settings route; no hardware or alternate policy.
@@ -417,7 +426,7 @@ export async function invoke(cmd:string,args:any={}){
  // The production control requires both stateKnown and controlAllowed before it is focusable.
  if(cmd.startsWith('mouseMode.')){
   const f=fixture();const sd=f?.mousePersona==='steamdeck';
-  const base={ok:true,backend:'joyxoff',provider:sd?'steam':'ymcc',mode:'off',scene:'ymcc',on:false,controlAllowed:!sd,stateKnown:!sd,mappingVerified:false,verification:'backend-state',joyxoffOn:false,gamebarOn:false,joyxoffAvailable:true,gamebarAvailable:true,...f?.mouseModeState};
+  const base={ok:true,backend:'joyxoff',provider:sd?'steam':'ymcc',mode:'off',scene:'ymcc',on:false,controlAllowed:!sd,stateKnown:!sd,mappingVerified:false,verification:'backend-state',joyxoffOn:false,ymccOn:false,joyxoffAvailable:true,ymccAvailable:true,...f?.mouseModeState};
   if(sd)Object.assign(base,{provider:'steam',on:false,controlAllowed:false,stateKnown:false,verification:'unobserved'});
   if(cmd==='mouseMode.rules.get')return {ok:true,...(f.mouseRules??{blacklist:[],whitelist:[]})};
   if(cmd==='mouseMode.rules.set'){
@@ -440,8 +449,8 @@ export async function invoke(cmd:string,args:any={}){
   if(cmd==='mouseMode.setBackend'){
    if(args.backend==='steam')return {...base,ok:false,reason:'steam-desktop-mouse-retired'};
    if(f?.mouseBackendThrow)throw new Error('IPC command timed out: mouseMode.setBackend');
-   if(args.backend==='gamebar'&&f?.mouseRogModel)return {...base,ok:false,mutated:false,reason:'gamebar_model_unsupported',error:'ROG 家族机型暂不支持微软鼠标，请使用 JoyXoff。此限制无法通过安装环境组件解除。'};
-   if(args.backend==='gamebar'&&f?.mouseComponentMissing)return {...base,ok:false,mutated:false,reason:'gameinput_redist_missing',error:'未找到微软鼠标组件'};
+   if(args.backend==='ymcc'&&f?.legacyMouseRetirementFailure)return {...base,ok:false,mutated:false,reason:'legacy_mouse_retirement_failed',error:'旧鼠标映射未确认清除，未切换后端。'};
+   if(!['ymcc','joyxoff'].includes(args.backend))return {...base,ok:false,mutated:false,reason:'invalid_backend'};
    const state={...base,backend:args.backend,provider:'ymcc',on:false,mode:'off',scene:'ymcc',controlAllowed:true,stateKnown:true};
    if(f){f.mouseModeState=state;f.mouseWrites=(f.mouseWrites??0)+1;}return state;
   }

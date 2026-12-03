@@ -30,21 +30,29 @@
 #undef GetClassNameW
 #endif
 #include "sleep_power_revocation.h"
+#include "sleep_wake_admission.h"
 #include "json.hpp"
+#if defined(YMCC_LOSSLESS_RUNTIME_WATCH_ORDER)
+#include "log_snapshot_state.h"
+#endif
 namespace ymcc::screenpads {template<class... Args> inline void ownerSharedPowerChanged(const Args&...){}}
 namespace ymcc::http {inline ULONGLONG timeoutBudget(long long){throw std::runtime_error("unselected-http-budget");}}
+#if defined(YMCC_LOSSLESS_RUNTIME_ENTRY_ONLY)
+namespace ymcc::inputHost::msiPowerWork {inline void readyDelivery(const sleeppower::SharedPowerV1&){} }
+#endif
 namespace ymcc::losslessRuntimePowerFixture {
 using json=nlohmann::json;
 inline std::wstring folder;
 inline std::atomic<unsigned> opened{0},closed{0},invalid{0},reads{0};
 inline std::atomic<HANDLE> borrowedCancellation{nullptr};
 inline std::atomic<bool> throttleEntered{false};
+inline std::atomic<unsigned> powerWaits{0};
 inline std::mutex powerMutex;
 inline ymcc::sleeppower::SharedPowerV1 nativePowerFact;
-inline bool known=true;
+inline bool powerFactKnown=true;
 inline ymcc::sleeppower::RevocationMirrors revocations;
 inline int __cdecl reader(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t bytes){
-    ++reads;std::lock_guard<std::mutex> lock(powerMutex);if(!known||bytes<sizeof(nativePowerFact))return 0;*out=nativePowerFact;return 1;
+    ++reads;std::lock_guard<std::mutex> lock(powerMutex);if(!powerFactKnown||bytes<sizeof(nativePowerFact))return 0;*out=nativePowerFact;return 1;
 }
 inline HRESULT WINAPI localFolder(REFKNOWNFOLDERID,DWORD,HANDLE,PWSTR* output){
     const auto bytes=(folder.size()+1)*sizeof(wchar_t);*output=static_cast<PWSTR>(CoTaskMemAlloc(bytes));
@@ -58,11 +66,16 @@ inline DWORD WINAPI waitMany(DWORD count,const HANDLE* handles,BOOL all,DWORD ti
     if(count>=2){borrowedCancellation=handles[1];if(count==2&&timeout&&timeout<500)throttleEntered=true;}
     return ::WaitForMultipleObjects(count,handles,all,timeout);
 }
+inline DWORD WINAPI waitOne(HANDLE handle,DWORD timeout){
+    if(timeout==2000)++powerWaits;
+    return ::WaitForSingleObject(handle,timeout);
+}
 }
 #define SHGetKnownFolderPath ymcc::losslessRuntimePowerFixture::localFolder
 #define FindFirstChangeNotificationW ymcc::losslessRuntimePowerFixture::firstChange
 #define FindCloseChangeNotification ymcc::losslessRuntimePowerFixture::closeChange
 #define WaitForMultipleObjects ymcc::losslessRuntimePowerFixture::waitMany
+#define WaitForSingleObject ymcc::losslessRuntimePowerFixture::waitOne
 #if defined(YMCC_LOSSLESS_RUNTIME_UIA_ONLY)
 #define scaleMainWindow ymcc::losslessUiaFixture::window
 #endif
@@ -76,6 +89,7 @@ inline DWORD WINAPI waitMany(DWORD count,const HANDLE* handles,BOOL all,DWORD ti
 #undef FindFirstChangeNotificationW
 #undef FindCloseChangeNotification
 #undef WaitForMultipleObjects
+#undef WaitForSingleObject
 namespace ymcc::losslessRuntimePowerFixture {
 using namespace ymcc::lossless;
 inline unsigned assertions=0;
@@ -93,8 +107,8 @@ struct Gate {
 };
 inline void reset(){
     std::lock_guard<std::mutex> lock(powerMutex);nativePowerFact={};nativePowerFact.generation=41;nativePowerFact.suspendSerial=1;
-    nativePowerFact.observedNotificationSequence=1;nativePowerFact.publicationRevision=1;nativePowerFact.flags=3;known=true;
-    opened=closed=invalid=reads=0;borrowedCancellation=nullptr;throttleEntered=false;
+    nativePowerFact.observedNotificationSequence=1;nativePowerFact.publicationRevision=1;nativePowerFact.flags=3;powerFactKnown=true;
+    opened=closed=invalid=reads=powerWaits=0;borrowedCancellation=nullptr;throttleEntered=false;
 }
 inline void transition(std::uint32_t phase,std::uint32_t flags,bool newGeneration=false){
     {std::lock_guard<std::mutex> lock(powerMutex);nativePowerFact.phase=phase;nativePowerFact.flags=flags;++nativePowerFact.observedNotificationSequence;
@@ -124,6 +138,7 @@ inline std::function<json(const json&)> watchEntry;
 inline std::atomic<unsigned> endpointDiscoveries{0},endpointEmits{0};
 inline std::atomic<unsigned> commonEmits{0};
 inline std::atomic<bool> endpointReceiptKnown{false};
+inline std::atomic<std::uint64_t> endpointGeneration{0},endpointSequence{0},endpointSuspendSerial{0},endpointPublicationRevision{0};
 inline int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,uint32_t bytes){return reader(out,bytes);}
 inline std::string W2U(const std::wstring& value){
     if(value.empty())return {};if(value.size()>INT_MAX)throw std::length_error("fixture text size");
@@ -134,8 +149,14 @@ inline std::string W2U(const std::wstring& value){
 inline RuntimeMonitor& fixtureMonitor(){return *endpoint;}
 inline void ipc_emit(const char* name,const json& value){
     if(std::string(name)=="power.lifecycleChanged"){++commonEmits;return;}
-    endpointReceiptKnown=std::string(name)=="lossless.runtime"&&value.at("known").get<bool>();++endpointEmits;
+    endpointReceiptKnown=std::string(name)=="lossless.runtime"&&value.at("known").get<bool>();
+    endpointGeneration=value.value("powerGeneration",std::uint64_t{0});
+    endpointSequence=value.value("powerNotificationSequence",std::uint64_t{0});
+    endpointSuspendSerial=value.value("powerSuspendSerial",std::uint64_t{0});
+    endpointPublicationRevision=value.value("powerPublicationRevision",std::uint64_t{0});++endpointEmits;
 }
+inline bool ipc_emit_shared_power_fact(const json& state,bool,bool&,std::vector<int>&){ipc_emit("power.lifecycleChanged",state);return true;}
+[[maybe_unused]] inline bool sleepPowerQueueProjection(HWND){return false;}
 inline std::map<std::string,std::function<json(const json&)>> readEntries;
 template<class F> void ipc_on(const char* name,F value){if(std::string(name)=="lossless.detect"||std::string(name)=="lossless.getState")readEntries[name]=value;else watchEntry=value;}
 #if defined(YMCC_LOSSLESS_RUNTIME_READ_ONLY)
@@ -145,9 +166,18 @@ inline void installWatch(){
 #include "watch-entry.inc"
 }
 inline std::atomic<bool> g_sharedPowerProjectionPending{false},g_sensorSuspendCallbackActive{false};
+inline std::atomic<bool> g_ayaLightingProjectionRecheck{false};
+inline std::atomic<bool> g_powerResumeCommitRedelivery{false},g_powerInputRecoverRedelivery{false},g_sleepPowerRedeliveryArmed{false};
 inline std::atomic<std::uint64_t> g_sharedPowerPublicationRevision{1};
+inline std::atomic<std::uint64_t> g_gameWakeRecoveryRevision{0};
+// The monitor tests drive publication directly; there is no UI retry transport.
+inline struct {
+    bool signalProjectionWake(){return false;}
+} g_sleepPowerDispatch;
 inline bool commonRetryRequested=false;
 inline void sleepPowerArmRedelivery(HWND){commonRetryRequested=true;}
+inline bool sleepPowerArmUnknownRedelivery(HWND,unsigned long long){commonRetryRequested=true;g_sleepPowerRedeliveryArmed=true;return true;}
+inline void sleepPowerRedeliverCommitted(HWND){}
 inline unsigned long long currentPowerGeneration(){std::lock_guard<std::mutex> lock(powerMutex);return nativePowerFact.generation;}
 inline bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& out){return ymcc::sleeppower::capturePower(reader,out);}
 inline bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& out){return ymcc::sleeppower::powerCurrent(reader,out);}
@@ -155,22 +185,57 @@ inline bool sharedSleepWakeClassified(unsigned long long){return true;}
 inline void sharedPowerProjectionConsumerFailed(const char*,
     const ymcc::sleeppower::SharedPowerV1* = nullptr,const std::uint64_t* = nullptr){}
 template<class... Args> inline void monitorSharedPowerChanged(const Args&...){}
-inline void inputCaptureResumeSensorsForPower(){}
+template<class... Args> inline bool nativeAyaLightingPublicReady(const Args&...){return true;}
+template<class... Args> inline bool projectPowerSourceRecovery(const Args&...){return true;}
+template<class... Args> inline bool deckySidebarRecheckPublicReady(const Args&...){return true;}
+template<class... Args> inline bool steamWallpaperForegroundSharedPowerChanged(const Args&...){return true;}
+inline struct { void sharedPowerChanged(const ymcc::sleeppower::SharedPowerV1&){} } g_gameOverlay;
+inline bool sgOfferStartupResume(const ymcc::sleeppower::SharedPowerV1&){return true;}
+inline bool sgSleepRetryActive(){return false;}
+inline unsigned long long currentFanPowerGeneration(){return 0;}
+enum class FanReadyDelivery { Idle, Settled, Deferred };
+inline FanReadyDelivery fanHostScheduleEmergencyResume(unsigned long long){return FanReadyDelivery::Idle;}
+inline bool fanHostPhysicalWakeCurrent(){return false;}
+inline FanReadyDelivery fanHostPublishPhysicalWake(std::uint64_t,bool){return FanReadyDelivery::Idle;}
+// The runtime monitor does not own a Fan Host or a cold startup offer.
+inline std::atomic<ULONGLONG> g_sgLatestSleepEntryFileTime{0};
+inline bool fanStartupWakeCurrent(const ymcc::sleeppower::SharedPowerV1&,std::uint64_t,ULONGLONG){return false;}
+inline bool fanManualActivityRevision(std::uint64_t&){return false;}
+inline bool fanActivityIntentPresent(){return false;}
+inline struct {
+    bool startupClaimCurrent(std::uint64_t,ULONGLONG,ULONGLONG,std::uint64_t,std::uint64_t) const{return false;}
+    bool needsClose(std::uint64_t) const{return false;}
+    bool publishStartup(std::uint64_t,ULONGLONG,ULONGLONG,std::uint64_t,std::uint64_t) const{return false;}
+    bool needsPhysicalDelivery(std::uint64_t,ULONGLONG) const{return false;}
+} g_fanPhysicalWake;
+inline void fanHostQueueSuspend(const char*,std::uint64_t){throw std::logic_error("unselected Fan suspend");}
+inline void fanHostScheduleFanResume(std::uint64_t,bool){throw std::logic_error("unselected Fan resume");}
+inline void publishSharedFanWake(std::uint64_t){throw std::logic_error("unselected Fan publication");}
+inline bool steamAppearancePublicReady(unsigned long long,const ymcc::sleeppower::SharedPowerV1*){return true;}
+inline bool inputCaptureResumeSensorsForPower(){return true;}
+inline void sgNotifyParkedWakeGameRecovery(){}
 inline bool msiNativeForegroundSharedPowerReady(const ymcc::sleeppower::SharedPowerV1&){return true;}
+inline bool msiNativeForegroundSharedPowerBoundary(const ymcc::sleeppower::SharedPowerV1&){return true;}
+inline bool radialOverlaySharedPowerChanged(const ymcc::sleeppower::SharedPowerV1&){return true;}
 inline bool focusIsolationSharedPowerChanged(const ymcc::sleeppower::SharedPowerV1&){return true;}
+inline bool cpuUvTrialPowerChanged(){return false;}
 namespace SleepRecoveryAuto {inline void powerReady(unsigned long long){}}
 inline void steamOriginalRecoveryPowerReady(unsigned long long){}
 namespace SteamControllerCursor {template<class... Args> inline void power(const Args&...){}}
 
-inline json sharedPowerLifecycleSnapshot(){ymcc::sleeppower::SharedPowerV1 value;const auto ok=reader(&value,sizeof(value))==1;return {{"known",ok},{"generation",value.generation},{"notificationPending",(value.flags&4)!=0},{"hardwareWritesAllowed",ymcc::sleeppower::powerAdmitted(value)}};}
+#if !defined(YMCC_LOSSLESS_RUNTIME_READ_ONLY)
+#include "common-power-phase.inc"
+inline std::atomic<bool> g_inputReady{true};
+inline json sharedPowerLifecycleSnapshot(){ymcc::sleeppower::SharedPowerV1 value;const auto ok=reader(&value,sizeof(value))==1;return {{"known",ok},{"generation",value.generation},{"phase",powerLifecycleName(static_cast<PowerLifecycle>(value.phase))},{"observedNotificationSequence",value.observedNotificationSequence},{"suspendSerial",value.suspendSerial},{"notificationPending",(value.flags&4)!=0},{"hardwareWritesAllowed",ymcc::sleeppower::powerAdmitted(value)}};}
 #include "common-projection.inc"
 #if defined(YMCC_LOSSLESS_RUNTIME_WATCH_ORDER)
 #include "fixtures/lossless_runtime_watch_dispatch.inc"
 #endif
-inline void deliverCommon(){
-    {std::lock_guard<std::mutex> lock(powerMutex);g_sharedPowerPublicationRevision=++nativePowerFact.publicationRevision;}
+inline void deliverCommon(bool publish=true){
+    if(publish){std::lock_guard<std::mutex> lock(powerMutex);g_sharedPowerPublicationRevision=++nativePowerFact.publicationRevision;}
     g_sharedPowerProjectionPending=true;projectSharedPowerLifecycle(nullptr);
 }
+#endif
 #endif
 inline std::vector<std::pair<std::string,std::function<void()>>> cases(){
     return {
@@ -184,11 +249,11 @@ inline std::vector<std::pair<std::string,std::function<void()>>> cases(){
         owner->stop();expect(discoveries==1&&receipts==1,"ready-performs-one-fresh-read");
       }},
       {"unknown-power-then-ready",[]{
-        {std::lock_guard<std::mutex> lock(powerMutex);known=false;}
+        {std::lock_guard<std::mutex> lock(powerMutex);powerFactKnown=false;}
         std::atomic<unsigned> discoveries{0},receipts{0};auto owner=monitor([&]{++discoveries;return absent();});
         owner->configure(true,false,[&](const auto&){++receipts;});expect(until([&]{return reads.load()!=0;}),"unknown-reader-observed");
         expect(discoveries==0&&opened==0,"unknown-is-not-ready");
-        {std::lock_guard<std::mutex> lock(powerMutex);known=true;}
+        {std::lock_guard<std::mutex> lock(powerMutex);powerFactKnown=true;}
         notify(*owner);expect(until([&]{return receipts.load()==1;}),"known-ready-resumes-unknown-demand");owner->stop();
       }},
       {"revoke-during-discovery",[]{
@@ -265,12 +330,17 @@ inline std::vector<std::pair<std::string,std::function<void()>>> cases(){
         transition(0,3);endpoint->powerChanged();
         expect(until([]{return endpointEmits.load()==1;}),"actual-watch-public-ready-publishes-without-another-ipc");
         expect(endpointReceiptKnown&&endpointDiscoveries==1,"actual-watch-sends-fresh-original-runtime-receipt");
+        expect(endpointGeneration==41&&endpointSequence==2&&endpointSuspendSerial==1,
+            "actual-watch-receipt-carries-ready-observation-scope");
+        expect(endpointPublicationRevision==nativePowerFact.publicationRevision&&endpointPublicationRevision!=0,
+            "actual-watch-receipt-carries-observed-publication-revision");
         expect(watchEntry(json{{"active",false},{"detailed",false}})==true,"actual-watch-retains-normal-off");endpoint->stop();
         bool stoppedRejected=false;try{watchEntry(json{{"active",true},{"detailed",false}});}catch(const std::runtime_error& e){stoppedRejected=std::string(e.what())=="LOSSLESS_WATCH_UNAVAILABLE";}
         expect(stoppedRejected&&endpointDiscoveries==1,"unavailable-native-watch-propagates-error-and-does-not-restart");
         g_exitRequested=true;expect(watchEntry(json{{"active",true},{"detailed",false}})==false,"actual-watch-exit-check-kept");
         endpoint.reset();watchEntry={};g_exitRequested=false;
       }}
+#if !defined(YMCC_LOSSLESS_RUNTIME_READ_ONLY)
       ,{"actual-common-projection-resumes-native-monitor",[]{
         endpointDiscoveries=endpointEmits=commonEmits=0;endpointReceiptKnown=false;g_exitRequested=false;commonRetryRequested=false;
         endpoint=std::make_unique<RuntimeMonitor>([]{++endpointDiscoveries;return absent();});installWatch();
@@ -284,12 +354,26 @@ inline std::vector<std::pair<std::string,std::function<void()>>> cases(){
         expect(until([]{return closed.load()==1;},700),"nonready-common-fact-and-native-cancel-return-current-watch");
         transition(0,3,true);deliverCommon();
         expect(until([]{return endpointEmits.load()==2;}),"next-common-ready-renews-scope-in-same-desired-monitor");
+        expect(endpointGeneration==42&&endpointSequence==4&&endpointSuspendSerial==2,
+            "actual-watch-receipt-renews-all-scope-fields-after-suspend");
+        const auto waitsBefore=powerWaits.load();
+        transition(1,5);deliverCommon();
+        expect(until([&]{return closed.load()==2&&powerWaits.load()>waitsBefore;}),
+            "new-suspend-returns-watch-and-parks-the-same-runtime-worker");
+        const auto publication=g_sharedPowerPublicationRevision.load();
+        {std::lock_guard<std::mutex> lock(powerMutex);nativePowerFact.phase=0;nativePowerFact.flags=3;
+         ++nativePowerFact.observedNotificationSequence;++nativePowerFact.generation;++nativePowerFact.suspendSerial;}
+        deliverCommon(false);
+        expect(until([]{return endpointEmits.load()==3;}),"same-publication-ready-readback-wakes-runtime-before-watch-timeout");
+        expect(g_sharedPowerPublicationRevision==publication&&endpointGeneration==43&&endpointSequence==6&&endpointSuspendSerial==3,
+            "same-publication-ready-refresh-is-bound-to-current-watch-scope");
         const auto count=endpointDiscoveries.load();deliverCommon();Sleep(40);
         expect(endpointDiscoveries==count&&!commonRetryRequested,"diagnostic-common-publication-keeps-healthy-observer-and-no-retry-timer");
         g_exitRequested=true;const auto emitted=commonEmits.load();deliverCommon();
         expect(commonEmits==emitted,"actual-common-exit-refuses-late-projection");
         endpoint->stop();endpoint.reset();watchEntry={};g_exitRequested=false;g_sharedPowerProjectionPending=false;
       }}
+#endif
 #endif
       ,{"concurrent-stop-waits-for-actual-worker-return",[]{
         Gate gate;std::atomic<unsigned> discoveries{0},returned{0};std::atomic<bool> secondEntered{false};

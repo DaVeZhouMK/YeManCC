@@ -2,7 +2,7 @@ import {createServer} from 'node:http';import {execFile} from 'node:child_proces
 const root=process.argv[2],run=promisify(execFile),rows=[],sockets=new Set();let requestCounts={},receivedFormalHeaders=[];
 const requestLifetimeOnly=process.argv[3]==='--request-lifetime-only',lifetimeCase=requestLifetimeOnly?(process.argv[4]??null):null;
 if(requestLifetimeOnly&&process.argv.length===5&&!process.argv[4])throw Error('empty exact Fan business case');
-const lifetimeCases=['business-terminal','business-awaiting-old-superseded','business-unknown','business-other-request','business-running-global-ready','business-duplicate-key'];
+const lifetimeCases=['business-scheduler-zero-action','business-terminal','business-awaiting-old-superseded','business-unknown','business-other-request','business-running-global-ready','business-duplicate-key'];
 const lifetimeSelection=lifetimeCase?lifetimeCase.split(','):null;
 assert(!lifetimeSelection||requestLifetimeOnly&&lifetimeSelection.length>0&&lifetimeSelection.every(x=>lifetimeCases.includes(x))&&new Set(lifetimeSelection).size===lifetimeSelection.length,'exact F5 request lifetime selector');
 const expectedLifetime=lifetimeSelection?lifetimeCases.filter(x=>lifetimeSelection.includes(x)):lifetimeCases;
@@ -22,7 +22,8 @@ const server=createServer((req,res)=>{const kind=String(req.headers['x-yeman-fan
 }const denied=kind==='denied'||kind==='partial-denied';const status=denied?401:(kind==='legacy404'||kind==='partial404')&&req.url==='/api/suspend'?404:kind==='partial500'||kind==='error500'||kind==='f5-three-shared-slots'?500:200;const payload=denied?{ok:false,error:{code:'API_SESSION_REQUIRED'}}:req.url==='/api/close'||req.url==='/api/suspend'?{...safe,state:{...safe.state,state:req.url==='/api/suspend'?'Suspended':'Stopped'}}:ready;const progress=(kind.startsWith('shared-owner-')||kind==='f5-original-deadline-get'||kind==='f5-three-shared-slots'||kind==='formal-peer-replaced'||kind.startsWith('business-'))&&req.method==='POST'?{...ready,state:{...ready.state,state:'Resuming',resumePhase:'Rebuilding',powerOperationStatus:'pending',powerOperationOutcome:'pending',openCalled:false,openEventsCalled:false,controlAccepting:false},lease:null}:payload;const response=kind==='scheduler-new-generation'?{...progress,generation:2,state:{...progress.state,resumePhaseGeneration:2,powerOperationGeneration:2}}:progress;let wireResponse=response;
  if(req.method==='GET'&&req.url.startsWith('/api/state?')){
   const selected=new URL(req.url,'http://localhost');
-  wireResponse={...response,resumeBusiness:{schemaVersion:1,encoding:'native-f5-deadline-v1',requestLow:selected.searchParams.get('resumeRequestLow'),requestHigh:selected.searchParams.get('resumeRequestHigh'),phase:'Terminal',reason:'restored',fanGeneration:'1',nativeGeneration:'1',accepted:true,currentAttempt:{id:'1',status:'completed',outcome:'restored'},grantBudgetUsed:null,hostGrantsObserved:1,grantPending:false}};
+   const lease=kind==='shared-owner-resume-no-client-lease'?null:response.lease??null;
+   wireResponse={ok:response.ok,state:{...response.state,lease},resumeBusiness:{schemaVersion:1,encoding:'native-f5-deadline-v1',requestLow:selected.searchParams.get('resumeRequestLow'),requestHigh:selected.searchParams.get('resumeRequestHigh'),phase:'Terminal',reason:'restored',fanGeneration:'1',nativeGeneration:'1',accepted:true,currentAttempt:{id:'1',status:'completed',outcome:'restored'},grantBudgetUsed:null,hostGrantsObserved:1,grantPending:false}};
  }
  const b=JSON.stringify(wireResponse);
  if(req.method==='GET'&&kind!=='f5-original-deadline-get'&&kind!=='get-partial'&&kind!=='partial-denied'&&kind!=='denied'&&kind!=='get-slow'&&kind!=='partial'&&kind!=='partial-chunked'){res.end(b);return;}
@@ -84,6 +85,12 @@ try{
   const first=r.captures[0],last=r.captures[1];verify(first.consumerPid===r.providerPid&&last.consumerPid===r.childPid&&first.requestLow!==last.requestLow&&r.manualToken===1,'different real process identities require different Native business');
   verify(r.settlements.length===2&&r.settlements.every(x=>x.accepted)&&r.settlements.at(-1).remaining===0,'empty fixture returns each exact consumer scope without borrowing another process ACK');
  }));
+ await attempt('business-scheduler-zero-action',()=>test('business-scheduler-zero-action','business',r=>{
+  verify(r.constructed===2&&r.created===1&&r.returned===1&&r.gateClosed,'a refused creation continues once and the actual replacement worker returns');
+  const [first,retry]=r.tickets;
+  verify(retry.run!==first.run&&retry.request===first.request&&retry.started===first.started&&retry.deadline===first.deadline&&retry.low===first.low&&retry.high===first.high&&retry.attempts===0,'original business, deadline and unspent Host slots survive the zero-action failure');
+  verify(r.requests['/api/resume']===1&&r.leaseArms===1&&r.captures.length===1&&r.settlements.length===1&&r.settlements[0].accepted&&r.settlements[0].remaining===0,'actual WinHTTP sends a single recovery and the test scope returns');
+ }));
  for(const name of ["business-terminal","business-awaiting-old-superseded","business-unknown","business-other-request","business-running-global-ready","business-duplicate-key"])await attempt(name,()=>test(name,'business',r=>{
   verify(r.created===r.returned&&r.gateClosed,'all original business workers returned');
   const gets=Object.keys(r.requests).filter(x=>x.startsWith('/api/state?'));verify(gets.length===1,'all observations select one complete original Request');
@@ -136,7 +143,9 @@ try{
  }
  if(!sharedPowerOnly){
  for(const kind of ['shared-owner-revoke','shared-owner-pending','shared-owner-serial'])await attempt(kind,()=>test(kind,'resume',r=>{assert.equal(r.lifecycle.some(x=>x.event==='fan-host-resume-native-trigger'&&x.details.terminal==='recovered'),false,'retired shared observation promoted native recovery');assert.equal(r.leaseArms,0);assert.equal(r.requests['/api/resume'],1);}));
- await attempt('shared-owner-publication',()=>test('shared-owner-publication','resume',r=>{assert.equal(r.ok,true);assert.equal(r.requests['/api/resume'],1);}));
+ await attempt('shared-owner-publication',()=>test('shared-owner-publication','resume',r=>{assert.equal(r.ok,true);assert.equal(r.fixtureClaims,1);assert.equal(r.leaseArms,1);assert.equal(r.requests['/api/resume'],1);}));
+ await attempt('shared-owner-resume-unclaimed',()=>test('shared-owner-resume-unclaimed','resume',r=>{assert.equal(r.ok,true);assert.equal(r.fixtureClaims,0);assert.equal(r.requests['/api/resume'],1);assert.equal(r.requests['/api/state'],1);assert.equal(r.leaseArms,0,'Ready with a lease must not retain an unclaimed shared power offer');}));
+ await attempt('shared-owner-resume-no-client-lease',()=>test('shared-owner-resume-no-client-lease','resume',r=>{assert.equal(r.ok,true);assert.equal(r.fixtureClaims,1);assert.equal(r.requests['/api/resume'],1);assert.equal(r.requests['/api/state'],1);assert.equal(r.leaseArms,0,'Host curve recovery must not invent a client lease');}));
  await attempt('shared-owner-retry',()=>test('shared-owner-retry','resume-retry',r=>{assert.equal(r.ok,true);assert.deepEqual(r.lifecycle.filter(x=>x.event==='fan-host-resume-native-trigger').map(x=>x.details.terminal),['superseded','recovered']);assert.equal(r.requests['/api/resume'],2);assert.equal(r.leaseArms,1);}));
  }
 }

@@ -24,9 +24,12 @@ public:
         FailureRecord first,last;
         unsigned pendingRows=0;
         bool streamOpen=false,streamGood=false;
+        std::uint64_t tailSeparators=0,lastTailSeparatorTick=0,lastTailSeparatorOffset=0;
+        JsonLineTailWitness lastTailWitness;
     };
     Evidence evidenceSnapshot() const noexcept {
-        return {failureObservations_,firstFailure_,lastFailure_,pending_,stream_.is_open(),stream_.good()};
+        return {failureObservations_,firstFailure_,lastFailure_,pending_,stream_.is_open(),stream_.good(),
+            tailSeparators_,lastTailSeparatorTick_,lastTailSeparatorOffset_,lastTailWitness_};
     }
     template<class Rotate>
     bool append(const std::wstring& path, std::string_view line, std::uint64_t now,
@@ -35,14 +38,19 @@ public:
         catch (...) { rememberFailure("append-exception",now,true);throw; }
     }
 
-    void flush(std::uint64_t tick=0,bool tickKnown=false) noexcept {
+    bool flush(std::uint64_t tick=0,bool tickKnown=false) noexcept {
         try {
             if (stream_.is_open() && pending_) {
                 stream_.flush();
                 if(!stream_)rememberFailure("stream-flush",tick,tickKnown);
             }
             pending_ = 0;
-        } catch (...) {rememberFailure("stream-flush-exception",tick,tickKnown);}
+            return !stream_.is_open() || stream_.good();
+        } catch (...) {
+            rememberFailure("stream-flush-exception",tick,tickKnown);
+            pending_ = 0;
+            return false;
+        }
     }
     void close() noexcept {
         flush();
@@ -56,6 +64,7 @@ public:
     }
     bool isOpen() const noexcept { return stream_.is_open(); }
     unsigned pendingRows() const noexcept { return pending_; }
+    std::uint64_t failureObservations() const noexcept { return failureObservations_; }
 
 private:
     void rememberFailure(const char* stage,std::uint64_t tick,bool tickKnown,int errorCode=0) noexcept {
@@ -85,23 +94,41 @@ private:
             else rememberFailure("rotation-size-still-at-limit",now,true);
         }
         stream_.write(line.data(), static_cast<std::streamsize>(line.size()));
-        stream_.put('\n');
         if (!stream_) { rememberFailure("stream-write",now,true);close(); return false; }
+        stream_.put('\n');
+        if (!stream_) { rememberFailure("stream-line-delimiter",now,true);close(); return false; }
         bytes_ += line.size() + 1;
         ++pending_;
         // Flush at the next write after 1s (not a periodic wakeup), on a full
         // 16-row batch, or immediately for an explicit failure/error event.
         if (urgent || pending_ >= 16 || now - lastFlushTick_ >= 1000) {
-            flush(now,true);
+            const bool flushed = flush(now,true);
             lastFlushTick_ = now;
+            if (!flushed) { close(); return false; }
         }
         if (!stream_.good()) { close(); return false; }
         return true;
     }
     bool open(std::uint64_t tick) {
-        if (stream_.is_open()) {if(!stream_.good())rememberFailure("stream-not-ready",tick,true);return stream_.good();}
+        if (stream_.is_open()) {
+            if (stream_.good()) return true;
+            // An explicit flush can leave the file open with its error bits set.
+            rememberFailure("stream-not-ready",tick,true);
+            close();
+        }
         stream_.clear();
-        if (!openJsonLineAppend(stream_, std::filesystem::path(path_))) {rememberFailure("stream-open-or-tail",tick,true);close();return false;}
+        std::uint64_t separatorOffset=0;
+        const char* failureStage=nullptr;
+        JsonLineTailWitness witness;
+        if (!openJsonLineAppend(stream_, std::filesystem::path(path_), &separatorOffset, &failureStage, &witness)) {
+            rememberFailure(failureStage,tick,true);close();return false;
+        }
+        if(separatorOffset){
+            if(tailSeparators_<CounterLimit)++tailSeparators_;
+            lastTailSeparatorTick_=tick;
+            lastTailSeparatorOffset_=separatorOffset;
+            lastTailWitness_=witness;
+        }
         std::error_code ec;
         const auto size = std::filesystem::file_size(std::filesystem::path(path_), ec);
         if(ec)rememberFailure("file-size",tick,true,ec.value());
@@ -109,6 +136,8 @@ private:
         return true;
     }
     std::uint64_t failureObservations_=0;
+    std::uint64_t tailSeparators_=0,lastTailSeparatorTick_=0,lastTailSeparatorOffset_=0;
+    JsonLineTailWitness lastTailWitness_;
     FailureRecord firstFailure_,lastFailure_;
     std::ofstream stream_;
     std::wstring path_;

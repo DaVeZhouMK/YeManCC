@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "screen.standalone-actions",
+  "caseFilter": "menu-composition/locked-foreground",
+  "archiveSha256": "3d1efc574c9d2776b105b2446cbdbdb07a417acbecb37fec9f6c422eb0ea07c0",
+  "tracker": { "appid": 287700, "gameid64": "287700", "gamePid": 4944, "gameCreated": "134403203541376888" },
+  "browser": { "appid": 3734608595, "gameid64": "16040021778919063552", "hostPid": 1956, "browserId": 1900550 },
+  "steam": { "pid": 6876, "created": "134403160949221191" },
+  "fieldOutcome": "ui-registration-filtered; no dispatch",
+  "sources": { "native-lifecycle.log": [396, 467], "steam/logs/console_log.txt": [44004, 44007, 44014], "steam/logs/gameoverlay_ui.txt": [1, 2, 5] },
+  "limitations": "Host creation time and live shortcut composition owner are controlled fixture inputs, not conclusions from the field logs.",
+  "nativeBrowserWithShortcutHost": {
+    "archiveSha256": "8473c3e8accd674830b0bec2b4e97cec69398ebe76c8f03e7d81a11f308bf010",
+    "appid": 2638890,
+    "gameid64": "2638890",
+    "gamePid": 4368,
+    "gameCreated": "134403210344993670",
+    "hostPid": 10396,
+    "hostCreated": "134403210421177137",
+    "browserId": 2686982,
+    "hostGameid64": "13634298764071010304",
+    "fieldOutcome": "host-inspected; registration rejected; no dispatch",
+    "source": { "native-lifecycle.log": [1130, 1361], "steam/logs/console_log.txt": [44348, 44351, 44358] }
+  }
+}

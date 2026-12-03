@@ -1,5 +1,5 @@
 import {selectedNativeTools} from './ymcc_sim/global/release-host-environment.mjs';
-import {uniqueAnchor,cppBlock} from './ymcc_sim/global/decky-update-recovery/native-source-admission.mjs';
+import {uniqueAnchor,cppBlock,extractDeckyReady,deckyReadyFixtureDelivery} from './ymcc_sim/global/decky-update-recovery/native-source-admission.mjs';
 import {steamSessionObserverPublication,OBSERVER_PUBLICATION_SOURCE,OBSERVER_PUBLICATION_GENERATOR} from './fixtures/steam_session_observer_publication.mjs';
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';
 const initialPrefix='--initial-update-backend=';
@@ -9,7 +9,7 @@ const reportMemoryRequested=initialRequested&&process.argv[4]===initialPrefix+'b
 if(initialRequested){
  assert.equal(process.argv.length,5,'Initial update probe requires one original selection and parameter');
  assert.equal(process.argv[3],'native.typed-ready-rebind','Initial update probe cannot select other original cases');
- assert(['ready','deadline','off','boundaries','backend-outage','backend-outage-sidebar-only','backend-recovers','backend-off','backend-boundaries','backend-notify','backend-report-memory'].includes(process.argv[4].slice(initialPrefix.length)),'Unknown initial update probe parameter');
+ assert(['ready','deadline','off','boundaries','backend-outage','backend-outage-sidebar-only','backend-recovers','backend-off','backend-boundaries','backend-notify','backend-notify-closed-client','backend-report-memory'].includes(process.argv[4].slice(initialPrefix.length)),'Unknown initial update probe parameter');
 }
 // Parameter of the original typed live-watch case; no default work or new ID.
 const watchEndReportPrefix='--watch-end-report=';
@@ -54,6 +54,10 @@ if(constructorRequested){
  assert(['direct-preserve','runtime-heal','off','admission','serialize-retry','parse-retry','payload-retry','serialize-off','parse-admission','write-attempt-no-replay','written-no-replay','packet-publication-cost','runtime-detail-cost','runtime-phase-state-cost','completion-event-retry','owner-memory-retry','completion-event-off','owner-memory-admission','owner-denied-stops','prepare-changed-retry','prepare-cancel-retry','prepare-job-retry','prepare-port-retry','prepare-changed-off','prepare-job-admission','prepare-cancel-denied','handoff-child-memory','handoff-pipe-memory','handoff-reader-memory','handoff-child-denied','handoff-reader-off','handoff-pipe-admission','handoff-owner-cancelled','worker-start-retry','worker-start-off','worker-start-admission','worker-start-denied','worker-attach-memory','worker-forged-memory','worker-forged-deadline','worker-reply-stall','worker-reply-stall-exhaustion','worker-construction-owner','worker-construction-reserve','worker-construction-reader','worker-construction-owner-off','worker-construction-reader-admission','worker-construction-postwrite','worker-preparation-initial','worker-preparation-request','worker-preparation-serialize','worker-preparation-payload','worker-preparation-payload-off','worker-preparation-request-admission','worker-preparation-write','worker-cleanup-normal','worker-cleanup-diagnostic-ready','worker-cleanup-diagnostic-memory','worker-cleanup-diagnostic-memory-off','worker-cleanup-error-postwrite','worker-cleanup-diagnostic-postwrite','worker-observation-normal','worker-observation-protected','worker-io-send-denied','worker-io-send-invalid','worker-io-wait-invalid'].includes(process.argv[4].slice(constructorPrefix.length)),'Unknown constructor probe parameter');
 }
 const loaderClosePrefix='--loader-native-close=';
+const healingOffFlag='--healing-off',healingOffArgs=process.argv.slice(3);
+if(healingOffArgs.some(value=>value===healingOffFlag||value.startsWith(healingOffFlag+'='))){
+ assert.deepEqual(healingOffArgs,['native.typed-healing-off',healingOffFlag+'=fatal-held'],'Fatal held result requires the original healing-off selection');
+}
 const loaderCloseRequested=process.argv.slice(3).some(value=>value.startsWith(loaderClosePrefix));
 if(loaderCloseRequested){
  assert.equal(process.argv.length,5,'Loader native close probe requires one original selection and parameter');
@@ -70,6 +74,9 @@ if(blockedOwnerRequested){
 // Optional =automatic waits for the original owner cadence without a new wake;
 // =automatic-off proves explicit OFF cannot be revived after native cleanup returns.
  assert([blockedOwnerPrefix,blockedOwnerPrefix+'=automatic',blockedOwnerPrefix+'=automatic-off'].includes(process.argv[4]),'Unknown blocked owner parameter');
+}
+if(process.argv.slice(3).some(value=>value.startsWith('--retained-refresh='))){
+ assert.deepEqual(process.argv.slice(3),['native.typed-offline-current-ui-account-consumers','--retained-refresh=package-mismatch'],'Retained package probe requires exactly the original offline consumer');
 }
 const repo=path.resolve(import.meta.dirname,'..'),out=path.resolve(process.argv[2]??'');assert(process.argv[2]&&!fs.existsSync(out),'Use a fresh evidence directory.');fs.mkdirSync(out,{recursive:true});
 const source=path.join(out,'source'),pins=[],seen=new Set();const sha=b=>crypto.createHash('sha256').update(b).digest('hex');const search=[path.join(repo,'native'),path.join(repo,'deps/json'),repo];
@@ -335,12 +342,15 @@ if(resourceWorkerRequested){
   assert.equal(after.toString('utf8').split(errorAnchor).length-1,1);
   const errorMarker=Buffer.from('ymcc::deckybinding::fixture::constructionprobe::resourceErrorResult(owner.snapshot(),reader.snapshot()); /* Private error result allocation boundary. */');
   let at=after.indexOf(Buffer.from(errorAnchor))+Buffer.byteLength(errorAnchor);after=Buffer.concat([after.subarray(0,at),errorMarker,after.subarray(at)]);markers.push(errorMarker);
+  const cleanupAfterReturn='const auto cleanupElapsedMs=GetTickCount64()-cleanupStartedAt;';
   const cleanupChoices=[
+   cleanupAfterReturn,
    'const auto snapshot=owner.snapshot();const auto resourcesDestroyed=stopped.fullyDestroyed&&readerStopped&&snapshot.handles==0&&snapshot.pendingIo==0&&snapshot.jobActiveProcesses==0;',
    'const auto snapshot=owner.snapshot();resourcesDestroyed=stopped.fullyDestroyed&&readerStopped&&snapshot.handles==0&&snapshot.pendingIo==0&&snapshot.jobActiveProcesses==0;'
   ];
   const cleanupAnchor=cleanupChoices.find(value=>after.includes(Buffer.from(value)));assert(cleanupAnchor);assert.equal(after.toString('utf8').split(cleanupAnchor).length-1,1);
-  const cleanupMarker=Buffer.from('ymcc::deckybinding::fixture::constructionprobe::resourceCleanup(snapshot,reader.snapshot(),child.value,resourcesDestroyed); /* Private original cleanup completion observation. */');
+  const ownerSnapshot=cleanupAnchor===cleanupAfterReturn?'owner.snapshot()':'snapshot';
+  const cleanupMarker=Buffer.from('ymcc::deckybinding::fixture::constructionprobe::resourceCleanup('+ownerSnapshot+',reader.snapshot(),child.value,resourcesDestroyed); /* Private original cleanup completion observation. */');
   at=after.indexOf(Buffer.from(cleanupAnchor))+Buffer.byteLength(cleanupAnchor);after=Buffer.concat([after.subarray(0,at),cleanupMarker,after.subarray(at)]);markers.push(cleanupMarker);
  }
  let inverse=after;for(const marker of markers.toReversed()){assert.equal(inverse.indexOf(marker),inverse.lastIndexOf(marker));const at=inverse.indexOf(marker);inverse=Buffer.concat([inverse.subarray(0,at),inverse.subarray(at+marker.length)]);}
@@ -429,33 +439,47 @@ assert(exitQuery&&!exitQuery[1].includes('requestExitFence'),'A query/cancelled 
 assert(/case WM_ENDSESSION:\s*if \(w\) \{g_deckySidebarRuntime[.]requestExitFence\(\);/.test(mainText),'Confirmed OS session end must fence before serial cleanup');
 // The input owner can seal first on unexpected window destruction. Accept
 // only that explicit prefix; Decky must still fence before lighting cleanup.
-assert(/case WM_DESTROY:\s*(?:\{\s*const bool normalExit=g_exitRequested[.]load\(std::memory_order_acquire\);\s*(?:g_wakeGameRecoveryStatusWindow[.]store\(nullptr, std::memory_order_release\);\s*g_wakeGameRecoveryStatusMailbox[.]retire\(\);\s*)?(?:steamControllerCursorShutdown\(\);\s*)?if\(!normalExit\)inputCaptureBeginExitOwner\(0,"window-destroy"\);[^\r\n]*\s*)?g_deckySidebarRuntime[.]requestExitFence\(\);\s*nativeAyaLightingSessionStop/.test(mainText),'Actual main-window destruction must seal Decky');
+assert(/case WM_DESTROY:\s*(?:\{\s*const bool normalExit=g_exitRequested[.]load\(std::memory_order_acquire\);\s*(?:clearTemporaryNotification\(h\);\s*)?g_wakeGameRecoveryStatusWindow[.]store\(nullptr, std::memory_order_release\);\s*(?:steamControllerCursorShutdown\(\);\s*)?if\(!normalExit\)inputCaptureBeginExitOwner\(0,"window-destroy"\);[^\r\n]*\s*)?g_deckySidebarRuntime[.]requestExitFence\(\);\s*nativeAyaLightingSessionStop/.test(mainText),'Actual main-window destruction must seal Decky');
 assert(/if \(!g_exitRequested[.]compare_exchange_strong\(expected, true\)\) return;\r?\n\s*(?:closeSharedPowerMirrors\(\);\s*)?(?:g_gamepadSerialEventMailbox->retire\(\);\s*)?(?:GameSteamContext::cancelCompletionNotice\(\);\s*g_steamTrackerCompletionDispatcher->retire\(\);\s*)?g_deckySidebarRuntime[.]requestExitFence\(\);/.test(mainText),'Only accepted explicit exit may seal Decky');
+const ready=extractDeckyReady(mainText);
+const override=process.env.YMCC_DECKY_WAKE_READY_OVERRIDE;
+const intentText=override?fs.readFileSync(override,'utf8'):ready.code;
+fs.writeFileSync(path.join(source,'native/decky_wake_ready_consumer.inc'),intentText+'\n');
+let consumer,consumerExcerpt;
+if(ready.publicReady){
+ const generated=deckyReadyFixtureDelivery(ready);
+ consumerExcerpt=ready.delivery;
+ fs.writeFileSync(path.join(source,'native/decky_wake_committed_consumer.inc'),generated);
+ consumer={path:'native/main.cpp',sourceSha256:sha(mainBytes),event:'kSharedPowerStateMessage',call:ready.call,
+  callLine:mainText.slice(0,ready.callIndex).split('\n').length,excerptSha256:sha(Buffer.from(ready.delivery)),
+  verification:'Exact public Decky consumer and leaf executed with typed Runtime and an explicit power port; OS dispatch not executed',
+  publicReady:{sourceSha256:sha(Buffer.from(ready.delivery)),generatedSha256:sha(Buffer.from(generated))}};
+}else{
 const commit=mainText.match(/case WM_POWER_RESUME_COMMIT:[\s\S]*?(?=\n\s*case WM_POWER_INPUT_RECOVER:)/);
 assert(commit,'Missing WM_POWER_RESUME_COMMIT block');
+consumerExcerpt=commit[0];
 const directCall='g_deckySidebarRuntime.requestBindingRefresh(currentPowerGeneration())',sharedCall='deckySidebarResumeAfterIntent(currentPowerGeneration(),"committed-ready")';
 const capturedCall='deckySidebarResumeAfterIntent(generation,"committed-ready")';
 const call=commit[0].includes(capturedCall)?capturedCall:commit[0].includes(sharedCall)?sharedCall:directCall;
 assert.equal(commit[0].split(call).length-1,1,'Committed resume must bind the existing production consumer exactly once');
 assert(commit[0].includes('PowerLifecycle::Ready'),'Committed resume must retain the Ready guard');
-const consumer={path:'native/main.cpp',sourceSha256:sha(mainBytes),event:'WM_POWER_RESUME_COMMIT',call,callLine:mainText.slice(0,commit.index+commit[0].indexOf(call)).split('\n').length,excerptSha256:sha(Buffer.from(commit[0])),verification:'static call binding; OS event dispatch not executed'};
-consumer.terminalExit={confirmedEndSession:true,queryDoesNotFence:true,mainWindowDestroy:true,acceptedNormalExit:true,validation:'Static actual main call binding; original Runtime exit consumer executes separately, no real OS session action'};
+consumer={path:'native/main.cpp',sourceSha256:sha(mainBytes),event:'WM_POWER_RESUME_COMMIT',call,callLine:mainText.slice(0,commit.index+commit[0].indexOf(call)).split('\n').length,excerptSha256:sha(Buffer.from(commit[0])),verification:'static call binding; OS event dispatch not executed'};
 // Execute the exact Decky-only consumer from the alternate S0 Ready path too.
-const intent=mainText.match(/static bool deckySidebarResumeAfterIntent\(unsigned long long generation(?:,const char\* scope="sleep-intent-ready")?\) \{[\s\S]*?\n\}/);
-assert(intent,'Missing alternate S0 Ready consumer');
 const abort=mainText.slice(mainText.indexOf('static void sgAbortSleepIntent(const char* reason, ULONGLONG canceledThroughFileTime) {'),mainText.indexOf('// Idle owns no periodic wakeup.',mainText.indexOf('static void sgAbortSleepIntent(const char* reason, ULONGLONG canceledThroughFileTime) {')));
-assert.equal(abort.split('deckySidebarResumeAfterIntent(generation)').length-1,1,'Actual S0 Ready path must notify Decky once');
-assert(abort.indexOf('g_powerLifecycle.store(PowerLifecycle::Ready')<abort.indexOf('deckySidebarResumeAfterIntent(generation)'),'Decky may only consume committed Ready');
-let intentText=intent[0];const override=process.env.YMCC_DECKY_WAKE_READY_OVERRIDE;
-if(override){intentText=fs.readFileSync(override,'utf8');consumer.intentOverride={path:override,sha256:sha(Buffer.from(intentText)),scope:'explicit negative variant'};}
-fs.writeFileSync(path.join(source,'native/decky_wake_ready_consumer.inc'),intentText+'\n');
+const abortCalls=[...abort.matchAll(/deckySidebarResumeAfterIntent\((?:nativeGeneration|generation)\)/g)];
+assert.equal(abortCalls.length,1,'Actual S0 Ready path must notify Decky once');
+const abortReady=abort.indexOf('g_powerLifecycle.store(PowerLifecycle::Ready');
+assert(abortReady>=0&&abortReady<abortCalls[0].index,'Decky may only consume committed Ready');
 const committedBegin=commit[0].indexOf('// YMCC Decky:'),committedEnd=commit[0].indexOf('ipc_emit("power.resumed"');
 assert(committedBegin>=0&&committedEnd>committedBegin,'Missing Decky-only committed Ready consumer');
 const capturedBegin=commit[0].indexOf(capturedCall),capturedEnd=capturedBegin+capturedCall.length;
 const committedConsumer=call===capturedCall?'const auto generation=currentPowerGeneration();\n'+commit[0].slice(capturedBegin,capturedEnd)+';':commit[0].slice(committedBegin,committedEnd).trim();
 fs.writeFileSync(path.join(source,'native/decky_wake_committed_consumer.inc'),'inline void productionCommittedReady(){\n'+committedConsumer+'\n}\n');
 consumer.committedReady={sourceSha256:sha(Buffer.from(committedConsumer)),execution:call===capturedCall?'Exact captured-generation Decky leaf with current generation supplied by typed fixture; committed fanout not executed':'Exact committed Decky slice compiled and run with real Runtime and typed binding; OS/session boundaries inert'};
-consumer.alternateReady={path:'native/main.cpp',function:'deckySidebarResumeAfterIntent',sourceSha256:sha(Buffer.from(intent[0])),actualCallIn:'sgAbortSleepIntent after real Ready',execution:'Actual extracted function; explicit process/session IO adapters'};
+}
+consumer.terminalExit={confirmedEndSession:true,queryDoesNotFence:true,mainWindowDestroy:true,acceptedNormalExit:true,validation:'Static actual main call binding; original Runtime exit consumer executes separately, no real OS session action'};
+if(override)consumer.intentOverride={path:override,sha256:sha(Buffer.from(intentText)),scope:'explicit negative variant'};
+consumer.alternateReady={path:'native/main.cpp',function:'deckySidebarResumeAfterIntent',sourceSha256:sha(Buffer.from(ready.code)),actualCallIn:ready.publicReady?'public Decky Ready delivery':'sgAbortSleepIntent after real Ready',execution:'Actual extracted function; explicit process/session IO adapters'};
 const takeFunction=(start,end)=>{const begin=mainText.indexOf(start),finish=mainText.indexOf(end,begin);assert(begin>=0&&finish>begin,'Missing offline production consumer '+start);return mainText.slice(begin,finish).trim();};
 const offlinePlan=takeFunction('static ymcc::deckysidebar::BindingPlan deckySidebarOwnedBindingPlan(', 'static void deckySidebarOwnedBindingDiagnostic(');
 const offlineDiagnostic=takeFunction('static void deckySidebarOwnedBindingDiagnostic(', '// Existing high-frequency lane only;');
@@ -532,7 +556,7 @@ fs.writeFileSync(path.join(source,'native/decky_managed_backend_consumer.inc'),b
 fs.writeFileSync(path.join(out,'MANAGED-BACKEND-CONSUMER.json'),JSON.stringify({path:'native/main.cpp',sourceSha256:sha(Buffer.from(backendCurrentSource)),compiledProductSha256:sha(Buffer.from(backendProofSource)),compiledFixtureSha256:sha(Buffer.from(backendText)),actualNativeProcessBirthSha256:sha(Buffer.from(actualProcessBirth)),adaptations:['Runtime reference parameter','exclusive high loopback port'],ownershipAdapter:false,osListenerTableAdapter:false,scope:'Actual production classifier, actual already-owned Runtime Job and actual inert child listeners in existing native.typed-ready-rebind; no production applications or installed port.'},null,2)+'\n');
 
 fs.writeFileSync(path.join(source,'native/main.cpp'),mainBytes);pins.push({path:'native/main.cpp',bytes:mainBytes.length,sha256:sha(mainBytes),role:'static event attribution plus extracted backend proof; complete main not compiled'});
-fs.writeFileSync(path.join(out,'RESUME-CONSUMER.json'),JSON.stringify(consumer,null,2)+'\n');fs.writeFileSync(path.join(out,'RESUME-CONSUMER.cpp.txt'),commit[0]+'\n');
+fs.writeFileSync(path.join(out,'RESUME-CONSUMER.json'),JSON.stringify(consumer,null,2)+'\n');fs.writeFileSync(path.join(out,'RESUME-CONSUMER.cpp.txt'),consumerExcerpt+'\n');
 fs.writeFileSync(path.join(out,'SOURCE-PINS.json'),JSON.stringify({repo,source,files:pins,fixturePorts},null,2));
 const toolDeclaration=selectedNativeTools(),tools=toolDeclaration.native;
 const env=Object.fromEntries(Object.entries(process.env).map(([k,v])=>[k.toUpperCase(),v]));env.PATH=path.dirname(tools.compiler)+';'+process.env.SystemRoot+'/System32';env.INCLUDE=tools.include.join(';');env.LIB=tools.lib.join(';');env.CL='';env._CL_='';env.LINK='';env._LINK_='';env.TEMP=path.join(out,'tmp');env.TMP=env.TEMP;fs.mkdirSync(env.TEMP);
@@ -545,6 +569,10 @@ const backendSdkInputs=sdkPaths.map(p=>{const b=fs.readFileSync(p);return{path:p
 fs.writeFileSync(path.join(out,'BACKEND-SDK-INPUTS.json'),JSON.stringify({files:backendSdkInputs,scope:'Known added header/import inputs pinned before compiler and checked after native completion. Not complete SDK closure.'},null,2)+'\n');
 
 const args=['/nologo',...((constructorRequested||reportMemoryRequested||loaderExitReportRequested||watchEndReportRequested||loaderStartReportRequested||bindingReportRequested)?['/DYMCC_BINDING_CONSTRUCTOR_FIXTURE']:[]),...((reportMemoryRequested||loaderExitReportRequested||watchEndReportRequested||loaderStartReportRequested)?['/DYMCC_DECKY_REPORT_ALLOCATION_FIXTURE']:[]),...(loaderCloseRequested?['/DYMCC_BINDING_LOADER_NATIVE_CLOSE_FIXTURE']:[]),'/Bv','/std:c++20','/utf-8','/EHsc','/MT','/O2','/W4','/WX','/DNOMINMAX','/DUNICODE','/D_UNICODE','/I'+path.join(source,'native'),'/I'+path.join(source,'deps/json'),path.join(source,'tools/decky_binding_runtime_selftest.cpp'),'/sourceDependencies',path.join(out,'dependencies.json'),'/Fo'+object,'/Fe'+exe,'/link','advapi32.lib','ws2_32.lib','bcrypt.lib','winhttp.lib','user32.lib','userenv.lib','shell32.lib','iphlpapi.lib','/verbose:lib'];
+
+// These directed probes exceed the regular COFF section count when compiled
+// with the complete runtime fixture. Keep the rest of the compile flags intact.
+if(resourceWorkerRequested||process.argv[4]===bindingReportPrefix+'borrowed-post-queue')args.splice(1,0,'/bigobj');
 
 // Close the compiler's actual include set against bytes recorded BEFORE it
 // starts. Lexical discovery is a conservative superset, never proof that an

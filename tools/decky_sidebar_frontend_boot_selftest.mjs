@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import vm from 'node:vm';
 export async function frontendBootTests(root,out,onlyCase=null,excludeCase=null){
- const offCase='OFF cancels bounded recovery before import',ownerCase='retired socket or page cannot complete first load',windowCase='Win5 reopen ended before the existing first-load probe',queueCase='official queued load remains official owner',uncertainCase='uncertain import is never replayed';assert(onlyCase===null||[offCase,ownerCase,windowCase,queueCase,uncertainCase].includes(onlyCase),'FRONTEND_BOOT_CASE_UNKNOWN');assert(excludeCase===null||excludeCase===offCase,'FRONTEND_BOOT_EXCLUDE_UNKNOWN');assert(onlyCase===null||excludeCase===null,'FRONTEND_BOOT_SELECTION_CONFLICT');
+ const offCase='OFF cancels bounded recovery before import',ownerCase='retired socket or page cannot complete first load',windowCase='Win5 reopen ended before the existing first-load probe',queueCase='official queued load remains official owner',uncertainCase='uncertain import is never replayed',missingLoaderCase='official loader absent';assert(onlyCase===null||[offCase,ownerCase,windowCase,queueCase,uncertainCase,missingLoaderCase].includes(onlyCase),'FRONTEND_BOOT_CASE_UNKNOWN');assert(excludeCase===null||excludeCase===offCase,'FRONTEND_BOOT_EXCLUDE_UNKNOWN');assert(onlyCase===null||excludeCase===null,'FRONTEND_BOOT_SELECTION_CONFLICT');
  const source=fs.readFileSync(path.join(root,'native/decky_sidebar_frontend_update.js'),'utf8');const results=[],omitted=[],readCancellationObservations=[],readCancellationFacts=[];const flush=async()=>{for(let i=0;i<30;i++)await Promise.resolve();};
  function fixture(options={},script=source){let now=0,id=0;const timers=new Map,listeners=new Map,calls=[];let reads=0,enabled=options.enabled!==false;
  const value={recoverFrontend:options.authorized!==false,loaderVersion:options.expectedVersion||'v3.3.0',runId:'a'.repeat(32),frontendBuildId:'b'.repeat(64)};
@@ -29,11 +29,50 @@ export async function frontendBootTests(root,out,onlyCase=null,excludeCase=null)
  });
  await run('official UI-mode callback never fires; production adapter restores enabled plugin without mode switch',async()=>{const f=fixture();let officialFinished=false;const registration={unregister(){}};const SteamClient={UI:{RegisterForUIModeChanged(){return registration;}}};const waiting=vm.runInNewContext('(async()=>{await new Promise(r=>SteamClient.UI.RegisterForUIModeChanged(r));return true;})()',{SteamClient});waiting.then(()=>officialFinished=true);f.inject();await f.advance(11999);assert.equal(f.calls.length,0);await f.advance(1);assert.equal(officialFinished,false);assert.equal(f.reads(),1);assert.deepEqual(f.calls,[['ymcc-sidebar','0.0.1',1,true,10000]]);assert.equal(f.state().phase,'current');assert.equal(f.timers.size,0);});
  await run('normal official loading during grace avoids duplicate import',async()=>{const f=fixture();f.inject();f.loader.plugins.push({name:'ymcc-sidebar'});f.ready();await f.advance(60000);assert.equal(f.calls.length,0);assert.equal(f.timers.size,0);});
- for(const [name,options] of Object.entries({'no native grant':{authorized:false},'disabled official plugin':{enabled:false},'absent official plugin':{absent:true},'wrong official version':{version:'v3.2.10'},'backend socket closed':{offline:true},'unsupported future load contract':{loadType:6},'bad expected version':{expectedVersion:'x'},'unresponsive backend read':{readPending:true},'failed backend read':{readError:true},'official loader absent':{noLoader:true}}))await run(name,async()=>{const f=fixture(options);f.inject();await f.advance(60000);assert.equal(f.calls.length,0,name);assert.equal(f.timers.size,0,name+' no resident polling');assert(f.reads()<=3);});
+ for(const [name,options] of Object.entries({'no native grant':{authorized:false},'disabled official plugin':{enabled:false},'absent official plugin':{absent:true},'wrong official version':{version:'v3.2.10'},'backend socket closed':{offline:true},'unsupported future load contract':{loadType:6},'bad expected version':{expectedVersion:'x'},'unresponsive backend read':{readPending:true},'failed backend read':{readError:true}}))await run(name,async()=>{const f=fixture(options);f.inject();await f.advance(60000);assert.equal(f.calls.length,0,name);assert.equal(f.timers.size,0,name+' no resident polling');assert(f.reads()<=3);});
+ await run(missingLoaderCase,async()=>{
+  // After a SharedJSContext rebuild, an unavailable official Loader is not
+  // an empty or disabled plugin list. Same-grant bootstrap must stay bounded.
+  const f=fixture({noLoader:true,expectedVersion:'v3.3.1'}),records=[];
+  delete f.host.DeckyBackend;
+  f.host.console={info:line=>records.push(JSON.parse(line.slice('[YMCC:DeckyHealth] '.length)))};
+  f.inject();
+  for(const [delay,nextDue] of [[11999,12000],[1,16000],[4000,24000]]){
+   await f.advance(delay);f.inject();
+   assert.deepEqual([...f.timers.values()].map(t=>t.due),[nextDue]);
+  }
+  await f.advance(8000);
+  for(let i=0;i<30;i++)f.inject();
+  await f.advance(60000);
+  assert.deepEqual(records,[1,2,3].map(probe=>({schema:1,stage:'frontend-fallback-probe',probe,outcome:'official-loader-unavailable'})));
+  assert.deepEqual([f.reads(),f.calls.length,f.timers.size,f.state().phase],[0,0,0,'failed']);
+  assert.equal([...f.listeners.values()].reduce((sum,set)=>sum+set.size,0),0);
+ });
  await run('plugin appears during backend read; no import replay',async()=>{const f=fixture({race:true});f.inject();await f.advance(60000);assert.equal(f.calls.length,0);assert.equal(f.timers.size,0);});
  await run(queueCase,async()=>{
   const official=fixture();official.inject();official.loader.pluginReloadQueue.push({name:'ymcc-sidebar'});
   await official.advance(60000);assert.equal(official.calls.length,0);assert.equal(official.timers.size,0);
+  for(const edge of ['queue-before-read','row-before-read','lock-before-read','transient-lock-before-read','ready-marker-before-read']){
+   const f=fixture({expectedVersion:'v3.3.1',version:'v3.3.1'});f.inject();f.fireNext();
+   const outcomes=[];f.host.console={info:line=>{const entry=JSON.parse(line.slice('[YMCC:DeckyHealth] '.length));if(entry.stage==='frontend-fallback-probe')outcomes.push(entry.outcome);}};
+   if(edge==='queue-before-read')f.loader.pluginReloadQueue.push({name:'ymcc-sidebar'});
+   if(edge==='row-before-read')f.loader.plugins.push({name:'ymcc-sidebar'});
+   if(edge.endsWith('lock-before-read'))f.loader.reloadLock=true;
+   if(edge==='transient-lock-before-read')queueMicrotask(()=>{f.loader.reloadLock=false;});
+   if(edge==='ready-marker-before-read')f.host.__YMCC_DECKY_FRONTEND__={active:true,buildId:f.value.frontendBuildId};
+   await flush();
+   const first={reads:f.reads(),imports:f.calls.length};
+   assert.deepEqual(first,{reads:0,imports:0},edge+' must not send an unnecessary official backend request');
+   f.loader.reloadLock=false;
+   await f.advance(60000);
+   const recovered=edge.endsWith('lock-before-read');
+   assert.equal(f.reads(),recovered?1:0,edge);
+   assert.equal(f.calls.length,recovered?1:0,edge);
+   assert.equal(f.state().phase,edge==='queue-before-read'||edge==='row-before-read'?'official-load-in-progress':'current',edge);
+   assert.equal(f.timers.size,0,edge);
+   assert.deepEqual(outcomes,recovered?['official-slot-busy','reading-enabled-plugin']:[edge==='ready-marker-before-read'?'frontend-already-ready':'official-owns-plugin'],edge);
+   officialLockFacts.push({edge,first,reads:f.reads(),imports:f.calls.length,phase:f.state().phase,timers:f.timers.size,outcomes});
+  }
   for(const edge of ['released-before-retry','locked-after-list','queued-before-retry','ready-before-retry','off-before-retry','pagehide-before-retry','lock-stays-busy']){
    const f=fixture();let complete;
    if(edge==='locked-after-list'){
@@ -74,8 +113,21 @@ export async function frontendBootTests(root,out,onlyCase=null,excludeCase=null)
   // Counterfactual: the original probe can run if the same document stays live.
   await f.advance(2459);assert.equal(f.reads(),1);assert.equal(f.calls.length,1);assert.equal(f.state().phase,'current');
   const expected={schema:1,stage:'frontend-fallback-import-submitted',probe:1};
+  const readProbe={schema:1,stage:'frontend-fallback-probe',probe:1,outcome:'reading-enabled-plugin'};
   win5Window.fallbackImportRecords=records;
-  assert.deepEqual(records,[expected],'One submitted fallback import must have one distinct diagnostic');
+  assert.deepEqual(records.filter(row=>row.stage==='frontend-fallback-import-submitted'),[expected],'One submitted fallback import must have one distinct diagnostic');
+  // 2026-11-27 local v3.3.1: Boot logged before the still-absent plugin;
+  // ready hooks alone do not establish that the official load is idle.
+  const local=fixture({expectedVersion:'v3.3.1',version:'v3.3.1'}),localRecords=[];
+  local.host.console={info:line=>localRecords.push(JSON.parse(line.slice(prefix.length)))};
+  local.inject();await local.advance(11999);
+  assert.deepEqual([local.state().probes,local.reads(),local.calls.length],[0,0,0]);
+  await local.advance(1);
+  assert.deepEqual([local.state().probes,local.reads(),local.calls.length],[1,1,1]);
+  assert.equal(local.state().phase,'current');assert.equal(local.timers.size,0);
+  assert.equal(local.loader.plugins.filter(p=>p.name==='ymcc-sidebar').length,1);
+  assert.deepEqual(localRecords,[readProbe,expected]);
+  win5Window.localV331={beforeProbeMs:11999,probeAtMs:12000,localRecords};
   const official=fixture();const notSubmitted=[];official.host.console={info:line=>notSubmitted.push(line)};
   official.inject();official.loader.plugins.push({name:'ymcc-sidebar'});official.ready();await official.advance(60000);
   const revoked=fixture();revoked.host.console=official.host.console;revoked.inject();revoked.cancel();await revoked.advance(60000);
@@ -83,7 +135,7 @@ export async function frontendBootTests(root,out,onlyCase=null,excludeCase=null)
   const queued=fixture({queued:true});const queuedRecords=[];queued.host.console={info:line=>{queuedRecords.push(JSON.parse(line.slice(prefix.length)));throw Error('diagnostic sink unavailable');}};
   queued.inject();await queued.advance(12000);assert.equal(queued.calls.length,1);assert.equal(queued.state().phase,'waiting-receipt');
   await queued.advance(30000);assert.equal(queued.calls.length,1);assert.equal(queued.state().phase,'failed');assert.equal(queued.timers.size,0);
-  assert.deepEqual(queuedRecords,[expected]);win5Window.noFallbackRecords=notSubmitted.length;win5Window.queuedRecords=queuedRecords;
+  assert.deepEqual(queuedRecords,[readProbe,expected]);win5Window.noFallbackRecords=notSubmitted.length;win5Window.queuedRecords=queuedRecords;
  });
  await run(ownerCase,async()=>{
   const rows=[{name:'ymcc-sidebar',version:'0.0.1',load_type:1,disabled:false}];
@@ -115,8 +167,9 @@ export async function frontendBootTests(root,out,onlyCase=null,excludeCase=null)
     f.loader.plugins=Array(1); // find() visits an array hole as undefined.
     settleList();
     await f.advance(0); // Deliver the reply before advancing to its deadline.
-    assert.equal(f.state().phase,'canceled','a timely reply cannot authorize import against a corrupt registry');
-    assert.equal(f.timers.size,0);
+    assert.equal(f.calls.length,0,'a timely reply cannot authorize import against a corrupt registry');
+    assert.equal(f.state().phase,'waiting-loader','an incomplete registry after the list reply can use a remaining read slot');
+    assert.deepEqual([...f.timers.values()].map(t=>t.due),[16000]);
    }
    await f.advance(48000);
    const phase=retained?f.host.__YMCC_DECKY_FRONTEND_UPDATE__?.phase:f.state()?.phase??null;
@@ -125,9 +178,33 @@ export async function frontendBootTests(root,out,onlyCase=null,excludeCase=null)
    assert.deepEqual([observed.reads,observed.imports,phase],{
     'registry-becomes-array':[1,1,'current'],'registry-stays-invalid':[0,0,'failed'],
     'registry-no-first-load-grant':[0,0,null],'registry-null-then-registered':[0,0,'official-load-in-progress'],
-    'registry-corrupt-during-read':[1,0,'canceled'],'registry-corrupt-before-retained-import':[0,0,'canceled'],
+    'registry-corrupt-during-read':[1,0,'failed'],'registry-corrupt-before-retained-import':[0,0,'canceled'],
    }[edge]);
    assert.equal(observed.timers+observed.listeners,0);
+  }
+  for(const edge of ['registry-restored','version-restored','disabled-before-retry','off-before-retry','loader-replaced','version-mismatch']){
+   const f=fixture();let finishFirstRead;
+   const read=f.loader.getPluginsFromBackend.bind(f.loader),publicState=f.loader.deckyState.publicState;
+   f.loader.getPluginsFromBackend=()=>{const reply=read();return finishFirstRead?reply:new Promise(resolve=>{finishFirstRead=()=>resolve(reply);});};
+   f.inject();await f.advance(12000);
+   assert.equal(f.reads(),1);assert.equal(f.calls.length,0);
+   if(edge==='version-restored'||edge==='version-mismatch')
+    f.loader.deckyState.publicState=()=>({versionInfo:{current:edge==='version-mismatch'?'v9.0.0':undefined}});
+   else f.loader.plugins=[null];
+   finishFirstRead();await f.advance(0);
+   assert.equal(f.calls.length,0,edge+' cannot use the first list');
+   assert.deepEqual([...f.timers.values()].map(t=>t.due),edge==='version-mismatch'?[]:[16000]);
+   f.loader.plugins=[];f.loader.deckyState.publicState=publicState;
+   if(edge==='disabled-before-retry')f.enabled(false);
+   if(edge==='off-before-retry')f.cancel();
+   if(edge==='loader-replaced')f.host.DeckyPluginLoader={...f.loader};
+   await f.advance(3999);assert.equal(f.reads(),1);assert.equal(f.calls.length,0);
+   await f.advance(44001);
+   const result={edge,reads:f.reads(),imports:f.calls.length,probes:f.state().probes,phase:f.state().phase,timers:f.timers.size,listeners:[...f.listeners.values()].reduce((n,set)=>n+set.size,0)};
+   ownerBoundaryFacts.push(result);
+   const recovered=edge==='registry-restored'||edge==='version-restored', reread=recovered||edge==='disabled-before-retry';
+   assert.deepEqual([result.reads,result.imports,result.probes,result.phase,result.timers,result.listeners],
+    [reread?2:1,recovered?1:0,reread?2:1,recovered?'current':reread?'absent-or-disabled':'canceled',0,0],edge);
   }
   for(const edge of ['preflight-throws-once','preflight-throws-through-retry-budget','pagehide-after-preflight-fault','official-ready-after-preflight-fault']){
    const f=fixture({observeProbes:true}),original=f.loader.deckyState.publicState;

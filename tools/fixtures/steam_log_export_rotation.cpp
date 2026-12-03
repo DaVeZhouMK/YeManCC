@@ -92,17 +92,18 @@ int wmain(int argc,wchar_t** argv) {
     const std::string tdpSeed=R"({"event":"tdp.lifecycle"})";
     const std::string tdpResident=R"({"event":"tdp.failed"})";
     const std::string tdpDetail=R"({"event":"tdp.backend-detail"})";
+    const std::string tdpBroken=R"({"event":"tdp.backend-detail)";
     auto& residentStream=g_tdpObservationStreams[0];
     auto& detailStream=g_tdpObservationStreams[1];
     check("both-tdp-streams-start-with-pending-data",
         residentStream.append(tdpLog.wstring(),tdpSeed,2000,false,512000,noRotate)&&
         residentStream.append(tdpLog.wstring(),tdpResident,2001,false,512000,noRotate)&&
-        detailStream.append(tdpDetailLog.wstring(),tdpSeed,2000,false,512000,noRotate)&&
+        detailStream.append(tdpDetailLog.wstring(),tdpSeed+'\n'+tdpBroken,2000,false,512000,noRotate)&&
         detailStream.append(tdpDetailLog.wstring(),tdpDetail,2001,false,512000,noRotate)&&
         residentStream.pendingRows()==1&&detailStream.pendingRows()==1);
     put(tdpHistory,historicalTail);
     unsigned gamepadCalls=0,monitorCalls=0,captureCalls=0;
-    unsigned tdpCalls=0,tdpDetailCalls=0;
+    unsigned tdpDetailCalls=0;
     bool writerUnlocked=false,captureWriterUnlocked=false,tdpOnlyResident=false,tdpWriterUnlocked=false;
     const std::vector<ArchiveWriterSource> writers{
         {monitor.wstring(),[&](const auto& capture){++monitorCalls;capture();return true;},"monitorWriterBoundary"},
@@ -128,16 +129,14 @@ int wmain(int argc,wchar_t** argv) {
             rotate.join();
             return flushed;
         },"inputCaptureWriterBoundary"},
-        {tdpLog.wstring(),[&](const auto& capture){
-            ++tdpCalls;
-            const bool flushed=tdpObservationExportSourceBoundary(false,capture);
-            std::lock_guard<std::mutex> lock(g_tdpObservationMx);
-            tdpOnlyResident=residentStream.pendingRows()==0&&detailStream.pendingRows()==1;
-            return flushed;
-        },"tdpWriterBoundary"},
+        {tdpLog.wstring(),{},"tdpWriterBoundary",[](const auto& capture,auto& witness){
+            return tdpObservationExportSourceBoundary(false,capture,witness);
+        }},
         {tdpDetailLog.wstring(),[&](const auto& capture){
             ++tdpDetailCalls;
-            const bool flushed=tdpObservationExportSourceBoundary(true,capture);
+            tdpOnlyResident=residentStream.pendingRows()==0&&detailStream.pendingRows()==1;
+            SnapshotCopyEvidence::TdpFlushWitness witness;
+            const bool flushed=tdpObservationExportSourceBoundary(true,capture,witness);
             std::thread rotate([&]{
                 std::unique_lock<std::mutex> lock(g_tdpObservationMx,std::try_to_lock);
                 if(!lock)return;
@@ -155,7 +154,7 @@ int wmain(int argc,wchar_t** argv) {
     put(root/L"expected-virtual.log",firstRow+'\n'+pendingRow+'\n');
     put(root/L"expected-capture.jsonl",captureRow);
     put(root/L"expected-tdp.log",tdpSeed+'\n'+tdpResident+'\n');
-    put(root/L"expected-tdp-detail.log",tdpSeed+'\n'+tdpDetail+'\n');
+    put(root/L"expected-tdp-detail.log",tdpSeed+'\n'+tdpBroken+'\n'+tdpDetail+'\n');
     const auto boundaryZip=root/L"writer-boundary.zip";
     const auto boundaryArchive=createTarArchiveWithRetry(boundaryZip.wstring(),
         {gamepad.wstring(),previous.wstring(),monitor.wstring(),captureLog.wstring(),captureHistory.wstring(),
@@ -163,10 +162,34 @@ int wmain(int argc,wchar_t** argv) {
     check("active-callbacks-ran-once-and-virtual-writer-unlocked-before-copy",writerUnlocked&&gamepadCalls==1&&monitorCalls==1);
     check("rotating-virtual-source-and-partial-history-still-produce-one-archive",
         boundaryArchive.ok&&boundaryArchive.attempts==1&&boundaryArchive.cleanupOk&&boundaryArchive.snapshotBoundaryWarnings==3);
-    check("tdp-lanes-flush-separately-and-history-does-not-run-the-local-writer-boundary",
-        tdpOnlyResident&&tdpWriterUnlocked&&tdpCalls==1&&tdpDetailCalls==1);
+    check("tdp-lanes-flush-separately-and-detail-writer-unlocks-before-rotation",
+        tdpOnlyResident&&tdpWriterUnlocked&&tdpDetailCalls==1);
     check("active-capture-alone-runs-the-boundary-and-unlocks-before-rotation",
         captureWriterUnlocked&&captureCalls==1&&fspath::file_size(captureRotated)==captureRow.size());
+    const auto failedTdpDir=root/L"tdp-flush-failure";
+    fspath::create_directory(failedTdpDir);
+    const auto failedTdp=failedTdpDir/L"tdp-detail.log";
+    const auto failedTdpZip=root/L"tdp-flush-failure.zip";
+    const auto oldFailureCount=detailStream.evidenceSnapshot().failureObservations;
+    const bool seeded=detailStream.append(failedTdp.wstring(),tdpSeed,3000,true,512000,noRotate)&&
+        detailStream.append(failedTdp.wstring(),tdpDetail,3001,false,512000,noRotate)&&detailStream.pendingRows()==1;
+    detailStream.stream_.setstate(std::ios::badbit);
+    const std::vector<ArchiveWriterSource> failedTdpWriter{{failedTdp.wstring(),{},"tdpDetailWriterBoundary",
+        [](const auto& capture,auto& witness){return tdpObservationExportSourceBoundary(true,capture,witness);}}};
+    const auto failedTdpArchive=createTarArchiveWithRetry(failedTdpZip.wstring(),{failedTdp.wstring()},
+        {},{},nullptr,nullptr,&failedTdpWriter);
+    const auto failedTdpFacts=detailStream.evidenceSnapshot();
+    check("tdp-detail-flush-failure-still-creates-one-archive-and-records-failure",
+        seeded&&failedTdpArchive.ok&&failedTdpArchive.attempts==1&&
+        failedTdpFacts.failureObservations==oldFailureCount+1&&
+        std::string_view(failedTdpFacts.last.stage)=="stream-flush"&&failedTdpFacts.last.bufferedRows==1);
+    SnapshotCopyEvidence::TdpFlushWitness badStream;
+    bool captured=false;
+    const bool flushAgain=tdpObservationExportSourceBoundary(true,[&]{captured=true;},badStream);
+    check("already-bad-tdp-stream-reports-failure-without-new-counter-increase",
+        !flushAgain&&captured&&badStream.observed&&!badStream.flushed&&badStream.pendingRowsBefore==0&&
+        badStream.failuresBefore==oldFailureCount+1&&badStream.failuresAfter==badStream.failuresBefore);
+    detailStream.close();
     const SnapshotSourceSync failedFlush=inputCaptureExportSourceBoundary;
     g_inputCaptureLog.open(captureLog,std::ios::binary|std::ios::app);
     g_inputCaptureLog.setstate(std::ios::failbit);
@@ -241,6 +264,25 @@ int wmain(int argc,wchar_t** argv) {
     addPriorSnapshotCopyFailure(rejected,{{"ok",false},{"attempts",2},{"snapshotCopyFailureEvidence",wrongFocus}});
     check("previous-copy-failure-rejects-a-focus-boundary-on-rotated-history",rejected.empty());
 
+    const auto missingTdp=missingDir/L"tdp-detail.log";
+    const std::vector<ArchiveWriterSource> missingTdpWriters{{missingTdp.wstring(),{},"tdpDetailWriterBoundary",
+        [](const auto& capture,auto& witness){return tdpObservationExportSourceBoundary(true,capture,witness);}}};
+    const auto missingTdpPack=createTarArchiveWithRetry((root/L"missing-tdp.zip").wstring(),{missingTdp.wstring()},
+        {},{},nullptr,nullptr,&missingTdpWriters);
+    const auto tdpFailures=archiveSnapshotCopyFailureEvidence(missingTdpPack);
+    json tdpCarried=json::object();
+    addPriorSnapshotCopyFailure(tdpCarried,{{"ok",false},{"attempts",2},{"snapshotCopyFailureEvidence",tdpFailures}});
+    check("previous-tdp-copy-failure-retains-the-source-open-flush-witness",
+        !missingTdpPack.ok&&missingTdpPack.attempts==2&&tdpFailures["failures"].size()==2&&
+        tdpFailures["failures"][0]["copyObservation"]["tdpDetailWriterBoundary"]=="source-open-failed"&&
+        tdpFailures["failures"][0]["copyObservation"]["tdpFlushAtSourceOpen"]["flushReturned"]==true&&
+        tdpCarried.contains("snapshotCopyFailureEvidence")&&tdpCarried["snapshotCopyFailureEvidence"]==tdpFailures);
+
+    const auto stemLength=root.wstring().size()<230 ? 230-root.wstring().size() : 1;
+    const auto longName=root/(std::wstring(stemLength,L'x')+L".zip");
+    const auto longNamePack=createTarArchiveWithRetry(longName.wstring(),{active.wstring()});
+    check("long-final-basename-does-not-inflate-the-staging-path",
+        longNamePack.ok&&longNamePack.attempts==1&&longNamePack.cleanupOk&&fspath::exists(longName));
     bool cleanup=true;
     for(const auto& entry:fspath::directory_iterator(root)) {
         const auto name=entry.path().filename().wstring();
@@ -251,7 +293,11 @@ int wmain(int argc,wchar_t** argv) {
     std::cout<<json({{"selection","rotation"},{"checks",checks},{"failures",failures},
         {"realApplicationSteamOrPowerActions",false},{"archive",W2U((root/L"rotation.zip").wstring())},
         {"writerBoundaryArchive",W2U(boundaryZip.wstring())},{"focusBoundaryArchive",W2U(focusZip.wstring())},
-        {"focusCopyFailures",carried}}).dump(2)<<'\n';
+        {"tdpFlushFailureArchive",W2U(failedTdpZip.wstring())},
+        {"focusCopyFailures",carried},
+        {"tdpCopyFailures",tdpCarried},
+        {"initialArchiveOutcome",{{"ok",packed.ok},{"attempts",packed.attempts},{"reason",packed.reason},
+            {"win32Error",packed.win32Error},{"completion",packed.completion}}}}).dump(2)<<'\n';
     return failures?2:0;
 #endif
 }

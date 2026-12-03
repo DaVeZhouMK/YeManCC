@@ -50,10 +50,14 @@ int main() {
     {
         Runtime waiting;
         std::atomic<int> beginnings{0},cancellations{0};
-        waiting.initialize({L"NEVER-LAUNCH.exe",L"NO-WRITE",
-            [&]{SetEvent(entered);const auto canceled=WaitForSingleObject(cancel,2500);return canceled==WAIT_OBJECT_0?std::string("mirror-bootstrap-canceled"):std::string("test-no-launch");},
-            [](const auto&){},[]{return std::string("NO-REBIND");},
-            [&]{++beginnings;ResetEvent(cancel);},[&]{++cancellations;SetEvent(cancel);}});
+        waiting.initialize({.executable=L"NEVER-LAUNCH.exe",.home=L"NO-WRITE",
+
+            .preflight=[&]{SetEvent(entered);const auto canceled=WaitForSingleObject(cancel,2500);return canceled==WAIT_OBJECT_0?std::string("mirror-bootstrap-canceled"):std::string("test-no-launch");},
+
+            .changed=[](const auto&){},.refreshBinding=[]{return std::string("NO-REBIND");},
+
+            .beginPending=[&]{++beginnings;ResetEvent(cancel);},.cancelPending=[&]{++cancellations;SetEvent(cancel);}});
+
         waiting.observeSteam(1);waiting.setEnabled(true);
         check(WaitForSingleObject(entered,1000)==WAIT_OBJECT_0,"preflight actually entered its cancellation wait");
         const auto started=GetTickCount64();waiting.setEnabled(false);
@@ -76,11 +80,16 @@ int main() {
         Runtime handoff;
         std::atomic<int> starts{0},reads{0};
         std::atomic<bool> gate{false},tokenCanceled{false},freshToken{false};
-        handoff.initialize({L"NEVER-LAUNCH.exe",L"NO-WRITE",
-            [&]{if(++reads==1){SetEvent(oldEntered);WaitForSingleObject(oldRelease,2000);}else{freshToken=!tokenCanceled.load();SetEvent(newPreflight);}return std::string("test-no-launch");},
-            [](const auto&){},[]{return std::string("NO-REBIND");},
-            [&]{tokenCanceled=false;if(++starts==2)SetEvent(newBeginning);},
-            [&]{if(gate){SetEvent(cancelEntered);WaitForSingleObject(cancelRelease,2000);}tokenCanceled=true;}});
+        handoff.initialize({.executable=L"NEVER-LAUNCH.exe",.home=L"NO-WRITE",
+
+            .preflight=[&]{if(++reads==1){SetEvent(oldEntered);WaitForSingleObject(oldRelease,2000);}else{freshToken=!tokenCanceled.load();SetEvent(newPreflight);}return std::string("test-no-launch");},
+
+            .changed=[](const auto&){},.refreshBinding=[]{return std::string("NO-REBIND");},
+
+            .beginPending=[&]{tokenCanceled=false;if(++starts==2)SetEvent(newBeginning);},
+
+            .cancelPending=[&]{if(gate){SetEvent(cancelEntered);WaitForSingleObject(cancelRelease,2000);}tokenCanceled=true;}});
+
         handoff.observeSteam(1);handoff.setEnabled(true);
         check(WaitForSingleObject(oldEntered,1000)==WAIT_OBJECT_0,"handoff fixture entered predecessor operation");
         gate=true;

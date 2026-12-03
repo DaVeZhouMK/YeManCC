@@ -1,5 +1,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';
+import fs from 'node:fs';import path from 'node:path';
 import {originalCaseNames,parseArgs,verifyOriginalOutput} from './run.mjs';
+import {CASES,REPO,getControllerPriorityAdapters} from './adapter.mjs';
 const policyFaults=[
  ['ready rejects every missing evidence field and invalid slot','!ep::ready(rejected)'],
  ['no candidate and mixed unknown virtual nonfresh stay idle','!r.available'],
@@ -32,6 +34,16 @@ test('reads unique original scene declarations without a second full scene catal
  assert.deepEqual(originalCaseNames(cpp),['first','second']);
  assert.throws(()=>originalCaseNames(cpp+cpp),/ORIGINAL_CASE_DECLARATIONS_INVALID/);
  assert.throws(()=>originalCaseNames('void run() {}'),/ORIGINAL_CASE_DECLARATIONS_INVALID/);
+});
+test('runtime fault copy and adapter include every direct original local include',()=>{
+ const id='controller.external-priority-runtime',spec=CASES[id],cpp=spec.script.replace(/\.ps1$/,'.cpp');
+ const includes=[...fs.readFileSync(path.join(REPO,cpp),'utf8').matchAll(/^[\t ]*#include\s+"([^"\r\n]+)"/gm)]
+  .map(([,relative])=>path.posix.normalize(path.posix.join(path.posix.dirname(cpp),relative)));
+ const notification='native/monitor_game_rule_notify.h',adapter=getControllerPriorityAdapters().find(row=>row.id===id);
+ assert(includes.includes(notification));
+ assert.deepEqual(includes.filter(file=>!spec.sources.includes(file)||!adapter.evidenceInputs.includes(file)),[]);
+ assert.deepEqual(spec.sources.filter(file=>!spec.receiptSources.includes(file)),[notification]);
+ assert.deepEqual(spec.receiptSources,[spec.script,cpp,spec.fault.path,'native/external_controller_priority_policy.h','native/external_controller_priority_ledger.h','deps/json/json.hpp']);
 });
 for(const kind of ['policy','runtime']){
  test(`${kind}: binds exact original case identity to each configuration`,()=>{

@@ -9,18 +9,66 @@ import {nativeExitChildArgs,nativeExitPythonFlags} from './tool-profile.mjs';
 import {fixedBuildSelection,fixedNativeExitMode,validateFixedBuildGraphs} from './fixed-build-receipts.mjs';
 const need=(x,s)=>assert.ok(x,s),hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const read=p=>JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,'')),norm=p=>path.win32.resolve(p).toLowerCase();
+const nativeExitChildReceiptLimit=8*1024*1024;
+const directReceiptPath=file=>path.isAbsolute(file)&&path.relative(file,fs.realpathSync.native(file))==='';
+// Match descriptor and path observations; Windows may report different volume IDs for them.
+const sameReceiptState=(a,b)=>a.isFile()&&b.isFile()&&(process.platform==='win32'||a.dev===b.dev)&&
+ a.ino===b.ino&&a.size===b.size&&a.mtimeNs===b.mtimeNs&&a.ctimeNs===b.ctimeNs;
+export function readBoundedChildReceipt(file){
+ const initial=fs.lstatSync(file,{bigint:true});
+ need(initial.isFile()&&directReceiptPath(file),'NATIVE_EXIT_ACTUAL_CHILD_RECEIPT_PATH:'+file);
+ need(initial.size<=BigInt(nativeExitChildReceiptLimit),'NATIVE_EXIT_ACTUAL_CHILD_RECEIPT_LIMIT:'+file);
+ const size=Number(initial.size),changed='NATIVE_EXIT_ACTUAL_CHILD_RECEIPT_CHANGED:'+file;
+ const fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0));
+ try{
+  const before=fs.fstatSync(fd,{bigint:true});
+  need(sameReceiptState(initial,before),changed);
+  // Read at most the initial size plus one byte, to detect growth without chasing the writer.
+  const raw=Buffer.allocUnsafe(size+1);
+  let offset=0;
+  while(offset<=size){
+   const count=fs.readSync(fd,raw,offset,raw.length-offset,null);
+   if(count===0)break;
+   offset+=count;
+  }
+  need(offset===size&&sameReceiptState(before,fs.fstatSync(fd,{bigint:true}))&&
+   sameReceiptState(before,fs.lstatSync(file,{bigint:true}))&&directReceiptPath(file),changed);
+  return raw.subarray(0,size);
+ }finally{fs.closeSync(fd);}
+}
+export function readNativeExitChildReceipt(file,expectedSha256,readBytes=readBoundedChildReceipt){
+ const bytes=readBytes(file);
+ need(bytes.length<=nativeExitChildReceiptLimit,'NATIVE_EXIT_ACTUAL_CHILD_RECEIPT_LIMIT:'+file);
+ const sha256=createHash('sha256').update(bytes).digest('hex');
+ need(expectedSha256===undefined||sha256===expectedSha256,'NATIVE_EXIT_ACTUAL_CHILD_COMPLETION');
+ let value;
+ try{value=JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/,''));}
+ catch(error){throw Error('NATIVE_EXIT_ACTUAL_CHILD_RECEIPT_JSON:'+file,{cause:error});}
+ return {value,receipt:{path:file,sha256}};
+}
+export function validateNativeExitChildScope(name,r,ctx){
+ switch(name){
+  case 'helper':
+   need(r?.pass===true&&r.sourceStable&&r.parentStatus==='INCOMPLETE'&&r.realHostOrSdkExecuted===false&&r.productionModified===false,'NATIVE_EXIT_HELPER_SCOPE');break;
+  case 'parent':
+   need(r?.status==='ACTUAL_NATIVE_EXIT_LOCAL_OWNERS_RETIRED_SCOPED_PASS'&&r.localOwnerRegressionVerified===true&&r.sourceStable&&r.productPass===false&&r.parentStatus==='INCOMPLETE'&&r.realHostOrSdkExecuted===false&&r.realMainExecuted===false&&r.productionModified===false&&r.mainSha256===ctx.sources['native/main.cpp'],'NATIVE_EXIT_PARENT_SCOPE');break;
+  case 'gates':
+   need(r?.status==='PASS_ACTUAL_EXIT_COMPLETION_GATES'&&r.pass&&r.runtimeEvidenceComplete&&r.sourceStable&&r.sourceScopeRawUnchanged&&r.wholeMainAcceptance===false&&r.wholeLifecycleAcceptance===false&&r.realProductHostOrCaptureExecuted===false&&r.realWindowsOrModuleCleanupExecuted===false&&r.privateCleanupThreadHandleIsReal&&r.processExitUsedAsCleanup===false,'NATIVE_EXIT_GATES_SCOPE');break;
+  default:throw Error('NATIVE_EXIT_UNKNOWN_CHILD:'+name);
+ }
+}
 function inputs(r,{repo,sources,sourceMode},snapshot){for(const row of r.inputs){const n=path.relative(repo,row.path).replaceAll('\\','/');need(Object.hasOwn(sources,n)&&sources[n]===row.sha256&&(sourceMode==='captured-execution-only'||hash(row.path)===row.sha256),'NATIVE_EXIT_ACTUAL_INPUT:'+n);need(hash(path.join(snapshot,n))===row.sha256,'NATIVE_EXIT_SOURCE_SNAPSHOT:'+n);}}
 function compiler(r,tools){need(norm(r.path)===norm(tools.native.compiler)&&hash(r.path)===r.sha256&&tools.files.some(x=>norm(x.path)===norm(r.path)&&x.sha256===r.sha256),'NATIVE_EXIT_ACTUAL_COMPILER');need(r.vcvarsSha256===hash(tools.vcvars),'NATIVE_EXIT_ACTUAL_VCVARS');if(r.windowsSDKVersion||r.sdkVersion)need((r.windowsSDKVersion??r.sdkVersion).replace(/[\\/]$/,'')===tools.sdkVersion,'NATIVE_EXIT_ACTUAL_SDK');}
 function validateBuild(r,ctx,output,route,expectedLaunches){
  if(!ctx.requireFixedBuild){compiler(r.compiler,ctx.tools);return;}
  return validateFixedBuildGraphs(r,ctx,output,route,fixedBuildSelection(route,contract.gateRoutes),expectedLaunches);
 }
-export function validateHelper(r,ctx,output){need(r.pass===true&&r.sourceStable&&r.parentStatus==='INCOMPLETE'&&r.realHostOrSdkExecuted===false&&r.productionModified===false,'NATIVE_EXIT_HELPER_SCOPE');inputs(r,ctx,path.join(output,'source'));const actualBuilds=validateBuild(r,ctx,output,'helper',2);need(r.profiles?.length===2,'NATIVE_EXIT_HELPER_PROFILES');for(const name of ['Release','Checked']){const p=r.profiles.find(p=>p.name===name);need(p&&(actualBuilds||hash(path.join(output,name,'suite.exe'))===p.binarySha256),'NATIVE_EXIT_HELPER_BINARY');const v=p.result;need(v.failures===0&&v.permanentOsBlockStatus==='UNKNOWN'&&v.realHostSdkOrPipeExecuted===false&&same(v.rows.map(x=>x.name),contract.helperNames)&&v.rows.every(x=>x.pass),'NATIVE_EXIT_HELPER_13_CASES');const first=v.rows[0].evidence;need(first.allPrivateHandlesClosed&&first.processAndThreadJoined&&first.fixtureKillOrNaturalBackstop===false&&first.forceCalls===1&&first.processExitCode===1067&&first.receipt.exitConfirmed&&first.receipt.handleClosed,'NATIVE_EXIT_HELPER_REAL_DESTRUCTION');}return {profiles:2,casesPerProfile:13,pass:true,...(actualBuilds?{actualBuilds}:{})};}
+export function validateHelper(r,ctx,output){validateNativeExitChildScope('helper',r,ctx);inputs(r,ctx,path.join(output,'source'));const actualBuilds=validateBuild(r,ctx,output,'helper',2);need(r.profiles?.length===2,'NATIVE_EXIT_HELPER_PROFILES');for(const name of ['Release','Checked']){const p=r.profiles.find(p=>p.name===name);need(p&&(actualBuilds||hash(path.join(output,name,'suite.exe'))===p.binarySha256),'NATIVE_EXIT_HELPER_BINARY');const v=p.result;need(v.failures===0&&v.permanentOsBlockStatus==='UNKNOWN'&&v.realHostSdkOrPipeExecuted===false&&same(v.rows.map(x=>x.name),contract.helperNames)&&v.rows.every(x=>x.pass),'NATIVE_EXIT_HELPER_13_CASES');const first=v.rows[0].evidence;need(first.allPrivateHandlesClosed&&first.processAndThreadJoined&&first.fixtureKillOrNaturalBackstop===false&&first.forceCalls===1&&first.processExitCode===1067&&first.receipt.exitConfirmed&&first.receipt.handleClosed,'NATIVE_EXIT_HELPER_REAL_DESTRUCTION');}return {profiles:2,casesPerProfile:13,pass:true,...(actualBuilds?{actualBuilds}:{})};}
 export function validateParent(r,ctx,output){
- need(r.status==='ACTUAL_NATIVE_EXIT_LOCAL_OWNERS_RETIRED_SCOPED_PASS'&&r.localOwnerRegressionVerified===true&&r.sourceStable&&r.productPass===false&&r.parentStatus==='INCOMPLETE'&&r.realHostOrSdkExecuted===false&&r.realMainExecuted===false&&r.productionModified===false&&r.mainSha256===ctx.sources['native/main.cpp'],'NATIVE_EXIT_PARENT_SCOPE');
+ validateNativeExitChildScope('parent',r,ctx);
  inputs(r,ctx,path.join(output,'source'));
  const actualBuilds=validateBuild(r,ctx,output,'parent',2*contract.parentScenarios.length);
- return {...validateParentScenarios(r,output),...(actualBuilds?{actualBuilds}:{})};
+ return {...validateParentScenarios(r,output,{requireExecutionMarkers:ctx.requireFixedBuild}),...(actualBuilds?{actualBuilds}:{})};
 }
 function validateRetainedParentCase(name,x){
  const b=x.beforeFixtureFaultRelief,c=x.actualExitCleanup,cleanup=x.fixtureCleanup;
@@ -39,7 +87,19 @@ function validateRetainedParentCase(name,x){
  if(closeDebt)need(b.pipeState?.stopped===false,'NATIVE_EXIT_PARENT_RETAINED_CLOSE_DEBT');
  if(name==='capture-stop-exception')need(b.exceptionLogCount===1,'NATIVE_EXIT_PARENT_RETAINED_EXCEPTION');
 }
-export function validateParentScenarios(r,output,{historical=false}={}){
+export function readNativeExitScenarioReceipt(file,profile,scenario,expected,readBytes=readBoundedChildReceipt){
+ const label=profile+'/'+scenario;
+ let bytes,value;
+ try{
+  bytes=readBytes(file);
+  need(bytes.length<=nativeExitChildReceiptLimit,'NATIVE_EXIT_ACTUAL_CHILD_RECEIPT_LIMIT:'+file);
+  value=JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/,''));
+ }catch(error){throw new Error('NATIVE_EXIT_PARENT_SCENARIO_RAW_UNREADABLE:'+label,{cause:error});}
+ need(value?.scenario===scenario&&same(value,expected),'NATIVE_EXIT_PARENT_SCENARIO_RAW_MISMATCH:'+label);
+ return {profile,scenario,path:file,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};
+}
+
+export function validateParentScenarios(r,output,{historical=false,requireExecutionMarkers=false,readScenarioBytes}={}){
  need(r.profiles?.length===2,'NATIVE_EXIT_PARENT_PROFILES');
  const expected=historical?contract.historicalParentScenarios:contract.parentScenarios;
  const scenarioResults=[];
@@ -48,6 +108,7 @@ export function validateParentScenarios(r,output,{historical=false}={}){
   need(p&&hash(path.join(folder,'fixture.exe'))===p.binarySha256&&exactNames(p.scenarios.map(s=>s.name),expected),'NATIVE_EXIT_PARENT_MATRIX');
   for(const s of p.scenarios){
    const x=s.result;
+   if(requireExecutionMarkers)need(s.executedThisRun===true,'NATIVE_EXIT_PARENT_CASE_NOT_EXECUTED:'+name+'/'+s.name);
    need(s.exitCode===0&&x.scopedLocalOwnerPass===true,'NATIVE_EXIT_PARENT_ACTUAL_CASE');
    need(x.fixtureCleanup?.childKillOrEventBackstop===false&&x.fixtureCleanup.productClosedOriginalOwners&&x.fixtureCleanup.privateHandlesClosed&&x.fixtureCleanup.permanentFaultDestructionAccepted===false&&x.endpointAndPhysicalReleaseProven===false,'NATIVE_EXIT_PARENT_NO_SALVAGE_OR_PHYSICAL_CLAIM');
    if(contract.historicalParentScenarios.includes(s.name)){
@@ -65,11 +126,7 @@ export function validateParentScenarios(r,output,{historical=false}={}){
    }
    }else validateRetainedParentCase(s.name,x);
    const file=path.join(folder,s.name+'-result.json');
-   let bytes,scenario;
-   try{bytes=fs.readFileSync(file);scenario=JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/,''));}
-   catch(error){throw new Error('NATIVE_EXIT_PARENT_SCENARIO_RAW_UNREADABLE:'+name+'/'+s.name,{cause:error});}
-   need(scenario?.scenario===s.name&&same(scenario,x),'NATIVE_EXIT_PARENT_SCENARIO_RAW_MISMATCH:'+name+'/'+s.name);
-   scenarioResults.push({profile:name,scenario:s.name,path:file,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')});
+   scenarioResults.push(readNativeExitScenarioReceipt(file,name,s.name,x,readScenarioBytes));
   }
  }
  return {profiles:2,scenariosPerProfile:expected.length,pass:true,scenarioResults};
@@ -121,7 +178,7 @@ export function validateGateProfiles(r,{sourceMode}={}){
 }
 
 export function validateGates(r,ctx,output){
- need(r.status==='PASS_ACTUAL_EXIT_COMPLETION_GATES'&&r.pass&&r.runtimeEvidenceComplete&&r.sourceStable&&r.sourceScopeRawUnchanged&&r.wholeMainAcceptance===false&&r.wholeLifecycleAcceptance===false&&r.realProductHostOrCaptureExecuted===false&&r.realWindowsOrModuleCleanupExecuted===false&&r.privateCleanupThreadHandleIsReal&&r.processExitUsedAsCleanup===false,'NATIVE_EXIT_GATES_SCOPE');
+ validateNativeExitChildScope('gates',r,ctx);
  need(r.sourceHashes['native/main.cpp']===ctx.sources['native/main.cpp'],'NATIVE_EXIT_GATES_MAIN_FREEZE');
  for(const [n,h] of Object.entries(r.sourceHashes)){
   if(n.startsWith('historical/'))continue;
@@ -158,7 +215,7 @@ if(fixed){
   same(result.historicalArtifactPins,historicalArtifactRows(ctx.repo))&&!result.nestedBefore&&!result.nestedAfter,'NATIVE_EXIT_HISTORICAL_REFERENCE_SCOPE');
 }else validateLegacyNested(result,ctx,owner);
 const values={};for(const [name,row] of Object.entries(result.children)){
- need(row.exitCode===0&&!row.timedOut&&!row.signal&&!row.launchError&&hash(row.receipt.path)===row.receipt.sha256,'NATIVE_EXIT_ACTUAL_CHILD_COMPLETION');
+ need(row.exitCode===0&&!row.timedOut&&!row.signal&&!row.launchError&&/^[a-f0-9]{64}$/.test(row.receipt?.sha256??''),'NATIVE_EXIT_ACTUAL_CHILD_COMPLETION');
  const route=contract.routes[name], mainSha256=name==='parent'?ctx.sources['native/main.cpp']:undefined;
  const validArgs=currentProfile?same(row.args,nativeExitChildArgs(ctx.repo,route,row.ownedWorkspace.buildOutput,mainSha256,{fixedBuild:fixed}))&&
   norm(row.output)===norm(row.ownedWorkspace.buildOutput)&&norm(row.receipt.path)===norm(path.join(row.output,'RESULT.json')):
@@ -172,7 +229,7 @@ const values={};for(const [name,row] of Object.entries(result.children)){
    'NATIVE_EXIT_OWNED_CHILD_PIN');
  }
  if(name==='parent')need(row.args.at(-1)===mainSha256&&row.args.at(-2)==='--expected-main-sha256','NATIVE_EXIT_PARENT_EXPLICIT_FREEZE_ARG');
- values[name]=read(row.receipt.path);
+ values[name]=readNativeExitChildReceipt(row.receipt.path,row.receipt.sha256).value;
 }
 const childCtx={...ctx,requireFixedBuild:fixed};
 return {helper:validateHelper(values.helper,childCtx,result.children.helper.output),parent:validateParent(values.parent,childCtx,result.children.parent.output),gates:validateGates(values.gates,childCtx,result.children.gates.output),fullLifecycleAcceptance:'INCOMPLETE',physicalReturnVerified:false};}

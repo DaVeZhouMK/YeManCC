@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <functional>
+#include <optional>
 namespace ymcc::deckysidebar {
 inline bool recoverableWatchFailure(const std::string& reason) {
     return reason=="mirror-bootstrap-account-changed"||reason=="mirror-bootstrap-async-error"||reason=="mirror-bootstrap-deadline"||
@@ -31,9 +32,12 @@ class LoaderSessionBudget {
     DWORD pid_=0,account_=0;
     ULONGLONG birth_=0;
 public:
+    bool matchesProcess(const std::wstring& root,DWORD pid,ULONGLONG birth) const noexcept {
+        return pid&&birth&&!root.empty()&&root_==root&&pid_==pid&&birth_==birth;
+    }
     bool observe(const std::wstring& root,DWORD pid,ULONGLONG birth,DWORD account) {
         if(root.empty()||!pid||!birth)return false;
-        if(root_!=root||pid_!=pid||birth_!=birth){root_=root;pid_=pid;birth_=birth;account_=account;return true;}
+        if(!matchesProcess(root,pid,birth)){root_=root;pid_=pid;birth_=birth;account_=account;return true;}
         if(!account||account_==account)return false;
         account_=account;return true;
     }
@@ -65,6 +69,12 @@ struct ConnectionHealth { bool required=false,connected=false; std::string reaso
     // proof. A socket peer alone must not skip its original seven-second window.
     ULONGLONG freshBindingStarted=0;
     ULONGLONG pausedReadDue=0; // Next existing shared read for a usable mirror with unconfirmed official state.
+    std::optional<ULONGLONG> authenticatedPeerAgeMs; // Diagnostics only, not Steam UI proof.
+    std::optional<bool> sidebarVerifiedDuringBackendOutage; // Diagnostic only; not a business-ready receipt.
+    std::optional<ULONGLONG> sharedModeObservationAgeMs; // Age of the publication consumed, not of the first positive proof.
+    ULONGLONG healthyReadDue=0; // Existing idle deadline, anchored to a reused shared publication.
+    ULONGLONG powerGeneration=0; // Presentation scope only.
+    ULONGLONG initialBackendReadDue=0; // One faster shared read; never an action deadline.
 };
 // Calibrated from the 2026-11-03 archive review, not 30-second retry counts.
 // 189 completed rebinds <=5128ms, with none in (7s,90s]; retain the native
@@ -79,7 +89,7 @@ struct ConnectionHealth { bool required=false,connected=false; std::string reaso
 // owned startup. Mirror success alone is never overall UI acceptance.
 class ConnectionRecoveryWindow {
     ULONGLONG check_=0,due_=0,opened_=0,rebuildConfirmedAt_=0,commandRetryAt_=0;
-    ULONGLONG rebuildLoaderStartedAt_=0;
+    ULONGLONG rebuildLoaderStartedAt_=0,rebuildIdentityRefusedAt_=0;
     unsigned attempts_=0; unsigned long long episode_=0;
     bool active_=false,paused_=false,failed_=false,started_=false,cold_=false;
     std::string identity_,trigger_;
@@ -91,7 +101,7 @@ private:
     Action waiting_=Action::none;
     DWORD budget()const{return cold_?coldStartGraceMs:waiting_==Action::reconnect?transportGraceMs:settleGraceMs;}
     Action issue(Action action,ULONGLONG now){
-        waiting_=action;failed_=started_=cold_=false;rebuildConfirmedAt_=rebuildLoaderStartedAt_=commandRetryAt_=0;
+        waiting_=action;failed_=started_=cold_=false;rebuildConfirmedAt_=rebuildLoaderStartedAt_=rebuildIdentityRefusedAt_=commandRetryAt_=0;
         if(action==Action::exhausted){due_=0;check_=now+intervalMs;return action;}
         ++attempts_;due_=now+budget();check_=now+evidenceIntervalMs;return action;
     }
@@ -100,14 +110,22 @@ public:
         if(!health.identity.empty()&&identity_!=health.identity){active_=false;waiting_=Action::none;identity_=health.identity;}
         paused_=health.paused;
         if(paused_){
-            const auto next=health.pausedReadDue>now?(std::min)(health.pausedReadDue,now+intervalMs):now+evidenceIntervalMs;
+            // No automatic step remains in this episode. Event-driven checks
+            // still run, but an uncertain read must not speed up the idle timer.
+            const auto next=waiting_==Action::exhausted?now+intervalMs:
+                health.pausedReadDue>now?(std::min)(health.pausedReadDue,now+intervalMs):now+evidenceIntervalMs;
             if(!check_||now>=check_||check_>next)check_=next;
             return Action::none;
         }
         if(!health.required||health.connected){
             const auto action=active_?(health.connected?Action::recovered:Action::stopped):Action::none;
             active_=false;waiting_=Action::none;due_=commandRetryAt_=0;
-            if(action!=Action::none||!check_||now>=check_)check_=now+intervalMs;
+            if(action!=Action::none||!check_||now>=check_){
+                check_=health.required&&health.connected&&health.healthyReadDue>now?
+                    (std::min)(health.healthyReadDue,now+intervalMs):now+intervalMs;
+            }
+            if(health.required&&health.connected&&health.initialBackendReadDue>now)
+                check_=(std::min)(check_,health.initialBackendReadDue);
             return action;
         }
         if(!active_){
@@ -133,6 +151,10 @@ public:
             due_=(std::min)(health.coldLoaderStarted+settleGraceMs,rebuildConfirmedAt_+coldStartGraceMs);
             rebuildConfirmedAt_=0;
         }
+        // The page never changed. Only an actual, still-live replacement Loader
+        // may use the remainder of this rung; do not reset the clock or retry it.
+        if(awaitingRefusedRebuildLoader()&&rebuildLoaderStartedAt_&&health.coldLoaderStarted==rebuildLoaderStartedAt_&&
+           now>=rebuildLoaderStartedAt_&&now<due_)return Action::none;
         // Fresh health may end the episode above, but repeated hints cannot
         // bypass (or postpone) the existing retry of a refused command slot.
         if((!failed_&&now<due_)||now<commandRetryAt_)return Action::none;
@@ -149,7 +171,15 @@ public:
     }
     // Actual operation receipts only; an old stage's late reply cannot spend the
     // new stage or refill its deadline. Successful submission is not health.
-    void failed(Action stage,ULONGLONG now){if(active_&&waiting_==stage&&stage!=Action::exhausted){failed_=true;due_=now;}}
+    void failed(Action stage,ULONGLONG now,bool identityDeferred=false){
+        if(!active_||waiting_!=stage||stage==Action::exhausted)return;
+        if(stage==Action::rebuild&&identityDeferred&&!started_&&now<due_){
+            if(!failed_){failed_=true;rebuildIdentityRefusedAt_=now;}
+            return;
+        }
+        failed_=true;rebuildIdentityRefusedAt_=0;due_=now;
+    }
+    bool awaitingRefusedRebuildLoader()const{return active_&&waiting_==Action::rebuild&&rebuildIdentityRefusedAt_!=0;}
     void parkUnstartedPage(Action stage,ULONGLONG now){
         if(!active_||waiting_!=stage||started_||failed_||(stage!=Action::rebuild&&stage!=Action::reopen))return;
         // No child, durable claim or effect exists. Restore the pending
@@ -164,7 +194,10 @@ public:
         }
     }
     bool serviceStarted(ULONGLONG now){
-        if(!active_||failed_)return false;
+        if(!active_)return false;
+        if(awaitingRefusedRebuildLoader()&&!rebuildLoaderStartedAt_&&now>=rebuildIdentityRefusedAt_&&now<due_)
+            rebuildLoaderStartedAt_=now;
+        if(failed_)return false;
         if(waiting_==Action::rebuild){
             if(rebuildConfirmedAt_&&!rebuildLoaderStartedAt_&&now>=rebuildConfirmedAt_&&now<due_)
                 rebuildLoaderStartedAt_=now;
@@ -184,6 +217,7 @@ public:
         return !next||now>=next?0:static_cast<DWORD>(next-now);
     }
     DWORD remaining(ULONGLONG now)const{return due_&&now<due_?static_cast<DWORD>(due_-now):0;}
+    bool exhausted()const{return waiting_==Action::exhausted;}
     DWORD stageBudget()const{return active_&&waiting_!=Action::exhausted?budget():0;}
     const std::string& trigger()const{return trigger_;}
     unsigned attempts()const{return attempts_;}
@@ -191,60 +225,94 @@ public:
     ULONGLONG elapsed(ULONGLONG now)const{return now>=opened_?now-opened_:0;}
 };
 // This is evidence on the existing Runtime owner, not a second monitor.
-// A verified mirror may survive the official service. Only a definite closed
-// official socket starts its ORIGINAL transport grace; connecting is not a
-// successful reconnect. Exact scope/document changes and real success reset it.
+// A verified mirror may survive the official service. A definite close starts
+// the transport grace; a retained page can also confirm an outage with two
+// fresh connecting observations spanning that same grace. No new read is armed.
 class OfficialBackendRecoveryWindow {
     std::string scope_,document_;
-    ULONGLONG closedAt_=0;
-    std::uint64_t closedPublication_=0;
+    ULONGLONG outageAt_=0;
+    std::uint64_t outagePublication_=0;
+    struct RetainedOpening { std::uint64_t peer=0,publication=0;ULONGLONG since=0; } retainedOpening_;
+    ULONGLONG openingReadDue_=0,openingObservedAt_=0;
+    std::uint64_t openingPublication_=0;
+    void clearDocumentEvidence(){outagePublication_=0;discardRetainedOpening();openingReadDue_=openingObservedAt_=0;openingPublication_=0;}
 public:
     enum class Observation { none,pending,failed,unconfirmed,awaitingPublication };
-    void reset(){scope_.clear();document_.clear();closedAt_=0;closedPublication_=0;}
+    void reset(){scope_.clear();document_.clear();clearDocumentEvidence();}
+    void discardRetainedOpening(){retainedOpening_={};}
+    ULONGLONG initialConnectingRead(ULONGLONG now,std::uint64_t publication,ULONGLONG observedAt){
+        // The caller has current official "connecting" and a verified mirror.
+        // Repeated hints cannot extend this deadline. An independent newer
+        // observation can satisfy it without issuing a duplicate shared read.
+        if(!openingPublication_){
+            openingPublication_=publication;openingObservedAt_=observedAt;
+            openingReadDue_=now+ConnectionRecoveryWindow::evidenceIntervalMs;
+        }else if(publication>openingPublication_&&observedAt>openingObservedAt_)openingReadDue_=0;
+        return openingReadDue_;
+    }
+    void finishInitialConnectingRead(){openingReadDue_=0;}
     Observation observe(const std::string& scope,const std::string& document,ULONGLONG now,
-            bool known,bool connected,bool socketClosed,std::uint64_t publication,ULONGLONG observedAt){
-        if(scope.empty())return closedPublication_?Observation::unconfirmed:Observation::none;
-        if(scope_!=scope){scope_=scope;document_.clear();closedPublication_=0;}
-        if(connected){closedPublication_=0;return Observation::none;}
-        if(!document.empty()&&document_!=document){document_=document;closedPublication_=0;}
-        if(!closedPublication_&&known&&!document.empty()&&socketClosed&&publication){closedPublication_=publication;closedAt_=now;}
-        if(!closedPublication_)return Observation::none;
-        const bool expired=now>=closedAt_&&now-closedAt_>=ConnectionRecoveryWindow::transportGraceMs;
+            bool known,bool connected,bool socketClosed,std::uint64_t publication,ULONGLONG observedAt,std::uint64_t retainedConnectingPeer=0){
+        if(scope.empty()){discardRetainedOpening();return outagePublication_?Observation::unconfirmed:Observation::none;}
+        if(scope_!=scope){scope_=scope;document_.clear();clearDocumentEvidence();}
+        if(!document.empty()&&document_!=document){document_=document;clearDocumentEvidence();}
+        if(connected){outagePublication_=0;discardRetainedOpening();finishInitialConnectingRead();return Observation::none;}
+        if(!outagePublication_){
+            if(known&&!document.empty()&&socketClosed&&publication){outagePublication_=publication;outageAt_=now;discardRetainedOpening();}
+            else if(!retainedConnectingPeer||!known||document.empty()||!publication||!observedAt||observedAt>now)discardRetainedOpening();
+            else if(now-observedAt<ConnectionRecoveryWindow::intervalMs){
+                // An aging cache entry may be seen before the normal read
+                // returns. It neither confirms an outage nor erases the seed.
+                if(retainedOpening_.peer!=retainedConnectingPeer)retainedOpening_={retainedConnectingPeer,publication,now};
+                else if(publication>retainedOpening_.publication&&observedAt>=retainedOpening_.since&&
+                        observedAt-retainedOpening_.since>=ConnectionRecoveryWindow::transportGraceMs){
+                    outagePublication_=retainedOpening_.publication;outageAt_=retainedOpening_.since;discardRetainedOpening();
+                }
+            }
+        }
+        if(!outagePublication_)return Observation::none;
+        finishInitialConnectingRead();
+        const bool expired=now>=outageAt_&&now-outageAt_>=ConnectionRecoveryWindow::transportGraceMs;
         // Unknown proof grants no page operation and never refills this deadline.
         // Past the fast window it parks on the original idle cadence until
         // current proof returns; the old fault is retained, not marked healthy.
         if(!known||document.empty())return expired?Observation::unconfirmed:Observation::pending;
         // A follow-up read completed inside the grace cannot certify failure
-        // after it, even when its publication arrived late or is newer than Closed.
+        // after it, even when its publication arrived late or is newer than the first observation.
         if(!expired)return Observation::pending;
-        const bool observedAfterGrace=observedAt>=closedAt_&&observedAt<=now&&
-            observedAt-closedAt_>=ConnectionRecoveryWindow::transportGraceMs;
-        return publication>closedPublication_&&observedAfterGrace?Observation::failed:Observation::awaitingPublication;
+        const bool observedAfterGrace=observedAt>=outageAt_&&observedAt<=now&&
+            observedAt-outageAt_>=ConnectionRecoveryWindow::transportGraceMs;
+        return publication>outagePublication_&&observedAfterGrace?Observation::failed:Observation::awaitingPublication;
     }
 };
-// A proven elevated desktop source is an environment refusal, not a broken
-// Steam document. Recheck only the original idle cadence; the probe is read-only
-// and clearing this park still grants NO launch authority. Explicit enable or
-// a verified new Steam session resets it through the Runtime's existing epoch.
+// Local launch refusals are not broken Steam documents. Recheck on the same
+// idle cadence; clearing this park does not grant launch authority.
 class LaunchPolicyStop {
-    bool blocked_=false;
+public:
+    enum class Cause { none, elevatedShell, loaderPathUnavailable };
+private:
+    Cause cause_=Cause::none;
     ULONGLONG due_=0;
 public:
     static constexpr DWORD intervalMs=ConnectionRecoveryWindow::intervalMs;
     bool failed(const std::string& stage,DWORD error,ULONGLONG now){
-        if(stage!="shell-token-elevated"||error!=ERROR_ACCESS_DENIED)return false;
-        if(!blocked_){blocked_=true;due_=now+intervalMs;}return true;
+        const auto cause=stage=="shell-token-elevated"&&error==ERROR_ACCESS_DENIED?Cause::elevatedShell:
+            (stage=="create-process"||stage=="create-process-with-token")&&
+            (error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND)?Cause::loaderPathUnavailable:Cause::none;
+        if(cause==Cause::none)return false;
+        if(!blocked()){cause_=cause;due_=now+intervalMs;}return true;
     }
-    template<class Probe> bool recheck(ULONGLONG now,Probe&& ordinarySourceObserved){
-        if(!blocked_||now<due_)return false;
+    template<class Probe> bool recheck(ULONGLONG now,Probe&& probe){
+        if(!blocked()||now<due_)return false;
         due_=now+intervalMs;
-        bool candidate=false;try{candidate=ordinarySourceObserved();}catch(...){return false;}
+        bool candidate=false;try{candidate=probe();}catch(...){return false;}
         if(!candidate)return false;
         reset();return true;
     }
-    bool blocked()const{return blocked_;}
-    DWORD timeout(ULONGLONG now)const{return !blocked_?INFINITE:now>=due_?0:static_cast<DWORD>(due_-now);}
-    void reset(){blocked_=false;due_=0;}
+    Cause cause()const{return cause_;}
+    bool blocked()const{return cause_!=Cause::none;}
+    DWORD timeout(ULONGLONG now)const{return !blocked()?INFINITE:now>=due_?0:static_cast<DWORD>(due_-now);}
+    void reset(){cause_=Cause::none;due_=0;}
 };
 class ConnectionRetryWindow {
     ULONGLONG due_ = 0;

@@ -10,7 +10,8 @@ namespace SleepRecoveryAuto {
 using namespace ymcc::sleeprecovery;
 struct State {
     unsigned long long generation=0,configEpoch=0,seenGeneration=0,seenBeforeAdmission=0;
-    ULONGLONG armed=0,due=0,stageSince=0,wakeCandidateAt=0;
+    ULONGLONG armed=0,due=0,stageSince=0,wakeCandidateAt=0,submitRetryAt=0;
+    std::uint64_t queuedInitialInspection=0;
     ymcc::sleeppower::WakeContinuation wakeContinuation;
     std::string phase="idle",reason;
     json before,last,receipt,steamStatus,inputStatus,wakeAdmission,wakeReadiness,associationHistory,secondaryRejection,timeline=json::array();
@@ -27,6 +28,7 @@ static std::mutex& mx=ymcc::sleeppower::nativeWakeFacts.mutex;
 static std::mutex reportMx;
 static std::timed_mutex setMx;
 static State state;
+static std::uint64_t nextInitialInspection=0; // guarded by mx; not reset with an episode
 static ymcc::sleeppower::WakeProjection sharedWakeFactsLocked(){
     const auto generation=currentPowerGeneration(),epoch=g_sleepRecoveryAutoConfigEpoch.load();
     const auto original=SleepSteamRecovery::capturedFor(generation);
@@ -45,7 +47,7 @@ struct WakeOperationObservation {
     int sharedPhase=0;
     bool interactiveProofEvaluated=false,kernelProofEvaluated=false,sharedPhaseEvaluated=false;
 };
-static bool completedInteractiveResumeLocked(unsigned long long gen,unsigned long long epoch,ULONGLONG boundary,unsigned long long boundaryGeneration,WakeOperationObservation* observation=nullptr) {
+static bool completedInteractiveResumeLocked(unsigned long long gen,unsigned long long epoch,ULONGLONG boundary,unsigned long long boundaryGeneration,WakeOperationObservation* observation=nullptr,ymcc::sleeppower::CompletedWakeResult* verdict=nullptr) {
         const auto native=sharedWakeFactsLocked();
         const auto& kernelWake=native.kernelWake;const auto& kernelSleepEntry=native.kernelSleepEntry;
         const auto& interactiveResume=native.interactiveResume;const auto& completedResume=native.completedResume;const auto& readyCommit=native.readyCommit;
@@ -59,11 +61,12 @@ static bool completedInteractiveResumeLocked(unsigned long long gen,unsigned lon
         kernelSleepEntry.configEpoch==epoch?kernelSleepEntry.eventFileTime:0,utc,ymcc::sleepsteam::kWakeObserveLimitMs,completedResume.eventId,
         sleepSteamRecoveryAllows(gen,epoch),sgSleepRetryActive(),g_powerLifecycle.load()==PowerLifecycle::Ready};
     const auto result=ymcc::sleeppower::completedWake(joinedNative);
+    if(verdict)*verdict=result;
     if(observation&&result!=ymcc::sleeppower::CompletedWakeResult::Context){
         observation->interactiveProofEvaluated=true;observation->proofNowFileTime=utc;
         observation->interactiveFileTime=joinedNative.interactiveAt;observation->exitFileTime=joinedNative.completedAt;
         observation->proofLimitMs=joinedNative.limitMs;
-        observation->rejectedGuard=result==ymcc::sleeppower::CompletedWakeResult::Window?"interactive-proof-window":
+        observation->rejectedGuard=(result==ymcc::sleeppower::CompletedWakeResult::Window||result==ymcc::sleeppower::CompletedWakeResult::Expired)?"interactive-proof-window":
             result==ymcc::sleeppower::CompletedWakeResult::Kind?"completed-exit-kind-or-window":
             result==ymcc::sleeppower::CompletedWakeResult::Gap?"interactive-exit-gap":nullptr;
     }
@@ -234,17 +237,38 @@ static void notify(const std::function<void(const std::function<void()>&)>& with
     if(!withOwner){sgNotifyWork();postSleepRecoveryAutoStatus();return;}
     withOwner([]{});sgNotifyWork();withOwner(postSleepRecoveryAutoStatus);
 }
-static bool current(unsigned long long gen,unsigned long long epoch,const char* phase) {
-    std::lock_guard<std::mutex> lock(mx);
+static bool currentLocked(unsigned long long gen,unsigned long long epoch,const char* phase) {
     return sleepSteamRecoveryAllows(gen,epoch)&&state.generation==gen&&state.configEpoch==epoch&&state.phase==phase&&!proofSupersededLocked()&&wakeOperationAllowedLocked(gen,epoch)&&GetTickCount64()>=state.armed&&GetTickCount64()-state.armed<ymcc::sleepsteam::kWakeObserveLimitMs;
 }
-static void finish(unsigned long long gen,unsigned long long epoch,const std::string& phase,const std::string& reason,json evidence) {
+static bool current(unsigned long long gen,unsigned long long epoch,const char* phase) {
+    std::lock_guard<std::mutex> lock(mx);
+    return currentLocked(gen,epoch,phase);
+}
+static bool terminalInteractiveReadCurrentLocked(unsigned long long gen,unsigned long long epoch) {
+    const auto now=GetTickCount64();
+    if(!g_sleepRecoveryAutoPending.load()||state.generation!=gen||state.configEpoch!=epoch||
+       !sharedSleepWakeClassified(gen)||state.wakeContinuation.retiredEvent()||
+       now<state.armed||now-state.armed<ymcc::sleepsteam::kWakeFinalizeMinimumMs||
+       now-state.armed>=ymcc::sleepsteam::kWakeObserveLimitMs||
+       !state.wakeAdmission.is_object()||state.wakeAdmission.value("source",std::string{})!="interactive-resume-committed-ready")return false;
+    const auto boundary=text(state.wakeAdmission,"boundaryFileTime");std::uint64_t at=0;
+    if(!ymcc::sleepsteam::unsignedDecimal(boundary,at))return false;
+    WakeOperationObservation observed;
+    ymcc::sleeppower::CompletedWakeResult verdict;
+    completedInteractiveResumeLocked(gen,epoch,at,number(state.wakeAdmission,"boundaryGeneration"),&observed,&verdict);
+    return verdict==ymcc::sleeppower::CompletedWakeResult::Expired&&
+        text(state.wakeAdmission,"eventFileTime")==std::to_string(observed.interactiveFileTime)&&
+        text(state.wakeAdmission,"completedEventFileTime")==std::to_string(observed.exitFileTime);
+}
+static void finish(unsigned long long gen,unsigned long long epoch,const std::string& phase,const std::string& reason,json evidence,bool terminalRead=false) {
     {
         std::lock_guard<std::mutex> lock(mx);
         if(state.generation!=gen||state.configEpoch!=epoch||!g_sleepRecoveryAutoPending.load())return;
         // A newer public entry can retire the verification while Ready still matches.
         // Leave the episode pending for the existing cancellation or continuation path.
-        if(phase=="recorded"&&(proofSupersededLocked()||!wakeOperationAllowedLocked(gen,epoch)))return;
+        if(terminalRead){
+            if(state.phase!="terminal-reading"||!terminalInteractiveReadCurrentLocked(gen,epoch))return;
+        }else if(phase=="recorded"&&(proofSupersededLocked()||!wakeOperationAllowedLocked(gen,epoch)))return;
         if(!evidence.contains("before")&&state.before.is_object())evidence["before"]=state.before;
         if(!evidence.contains("after")&&state.last.is_object())evidence["after"]=state.last;
         if(!evidence.contains("receipt")&&state.receipt.is_object())evidence["receipt"]=state.receipt;
@@ -423,9 +447,12 @@ static void arm(unsigned long long gen,bool relayOriginal=false) {
         }
     }
     if(!changed)return;
-    sgRecordFact(deferred?"sleep-steam-wake-await-kernel":"sleep-recovery-automatic-armed",
+    // Arm has already committed. Observation failures must not strand that work.
+    try{sgRecordFact(deferred?"sleep-steam-wake-await-kernel":"sleep-recovery-automatic-armed",
         {{"generation",gen},{"trigger",admission["source"]},{"wakeAdmission",admission},{"repairTriggered",!deferred},{"healthVerified",false}});
-    notify();
+    }catch(...){}
+    sgNotifyWork();
+    try{postSleepRecoveryAutoStatus();}catch(...){}
     if(relayOriginal&&!deferred)steamOriginalRecoveryWake(gen);
 }
 // Record RELIABLE native overview transitions, including while the original
@@ -573,12 +600,53 @@ struct CommandReservation {
     }
 };
 
-static void run(unsigned long long gen,unsigned long long epoch,bool verify) {
+static void finishTerminalInteractiveRead(unsigned long long gen,unsigned long long epoch,json report) {
+    bool stable=false;
+    std::string reason;
+    {
+        std::lock_guard<std::mutex> lock(mx);
+        if(state.phase!="terminal-reading"||!terminalInteractiveReadCurrentLocked(gen,epoch)||
+           number(report,"generation")!=gen)return;
+        stable=state.settling.observe(report,GetTickCount64()-state.armed);
+        reason=state.settling.reason;
+    }
+    finish(gen,epoch,stable?"recorded":"blocked",stable?"steam-original-context-stable-gameplay-unverified":
+        reason.empty()?"steam-wake-stability-not-confirmed":reason,{{"after",std::move(report)},{"terminalObservationOnly",true}},true);
+}
+static void runTerminalInteractiveRead(unsigned long long gen,unsigned long long epoch) {
+    {
+        std::lock_guard<std::mutex> lock(mx);
+        if(state.phase!="terminal-reading"||!terminalInteractiveReadCurrentLocked(gen,epoch))return;
+    }
+    try {
+        finishTerminalInteractiveRead(gen,epoch,SleepSteamRecovery::inspect(gen,"terminal-interactive-read-only"));
+    }catch(...){
+        finish(gen,epoch,"blocked","automatic-check-exception",{{"terminalObservationOnly",true}},true);
+    }
+}
+static void run(unsigned long long gen,unsigned long long epoch,bool verify,std::uint64_t initialInspection,
+    bool finalObservation,ULONGLONG armed,ULONGLONG submitted) {
     const char* expected=verify?"verifying":"inspecting";
-    if(!current(gen,epoch,expected))return;
+    if(initialInspection){
+        std::lock_guard<std::mutex> lock(mx);
+        if(state.queuedInitialInspection!=initialInspection||!currentLocked(gen,epoch,expected))return;
+        state.queuedInitialInspection=0;
+    }else if(!current(gen,epoch,expected))return;
     try {
         auto report=SleepSteamRecovery::inspect(gen);
-        if(!current(gen,epoch,expected)||number(report,"generation")!=gen)return;
+        if(number(report,"generation")!=gen)return;
+        bool terminalRead=false;
+        {
+            std::lock_guard<std::mutex> lock(mx);
+            if(!currentLocked(gen,epoch,expected)){
+                if(!finalObservation||state.phase!=expected||state.armed!=armed||state.stageSince!=submitted||
+                   !terminalInteractiveReadCurrentLocked(gen,epoch))return;
+                // The read began under valid proof. Use its reply only for terminal observation.
+                state.phase="terminal-reading";
+                terminalRead=true;
+            }
+        }
+        if(terminalRead){finishTerminalInteractiveRead(gen,epoch,std::move(report));return;}
         observeAssociation(gen,epoch,report);
         const auto pause=report.value("gamePause",json::object());
         if(!flag(report.value("game",json::object()),"identityMatches")||!flag(report.value("suspendCapture",json::object()),"available")) {
@@ -760,7 +828,16 @@ static void run(unsigned long long gen,unsigned long long epoch,bool verify) {
                 {"controllerCount",report.value("steam",json::object()).value("inputContext",json::object()).value("controllers",json::array()).size()},
                 {"interactive",report.value("steam",json::object()).value("inputContext",json::object()).value("interactive",json::object())},
                 {"foreground",report.value("foreground",json::object())},{"originalGameRecovery",report.value("originalGameRecovery",json::object())}});
-            if(!complete&&!expired){state.phase=inputDeferred?"interaction-wait":receipt.is_object()?"confirm-wait":"settle-wait";state.reason=pendingReason.empty()?(stable?"steam-wake-late-disconnect-observation":"steam-wake-stability-window"):pendingReason;state.stageSince=now;state.due=now+ymcc::sleepsteam::kWakePollMs;}
+            if(!complete&&!expired){
+                state.phase=inputDeferred?"interaction-wait":receipt.is_object()?"confirm-wait":"settle-wait";
+                state.reason=pendingReason.empty()?(stable?"steam-wake-late-disconnect-observation":"steam-wake-stability-window"):pendingReason;
+                state.stageSince=now;
+                auto delay=ULONGLONG{ymcc::sleepsteam::kWakePollMs};
+                // The original interactive proof can expire before the episode budget.
+                if(stable&&elapsed<ymcc::sleepsteam::kWakeFinalizeMinimumMs)
+                    delay=(std::min)(delay,ULONGLONG{ymcc::sleepsteam::kWakeFinalizeMinimumMs}-elapsed);
+                state.due=now+delay;
+            }
         }
         if(initialWindowTransition)sgRecordFact("sleep-steam-post-return-window-readback",{{"generation",gen},
             {"waitingInitialOriginalWindow",initialWindowPendingNow},{"readOnly",true},{"actionReplayAllowed",false},
@@ -783,6 +860,22 @@ static void run(unsigned long long gen,unsigned long long epoch,bool verify) {
         finish(gen,epoch,"blocked","automatic-check-exception",{{"error",std::string(e.what()).substr(0,256)}});
     } catch(...) {finish(gen,epoch,"blocked","automatic-check-exception",json::object());}
 }
+static void runQueuedObservation(unsigned long long gen,unsigned long long epoch,bool verify,
+    std::uint64_t initialInspection,bool terminalRead,bool finalObservation,ULONGLONG armed,ULONGLONG submitted) {
+    if(!terminalRead&&finalObservation){
+        std::lock_guard<std::mutex> lock(mx);
+        if(state.generation!=gen||state.configEpoch!=epoch||state.phase!="verifying"||
+           state.armed!=armed||state.stageSince!=submitted)return;
+        // The interactive proof can expire while the observation is queued.
+        // The terminal reader independently checks the original observation budget.
+        if(terminalInteractiveReadCurrentLocked(gen,epoch)){
+            state.phase="terminal-reading";
+            terminalRead=true;
+        }
+    }
+    if(terminalRead)runTerminalInteractiveRead(gen,epoch);
+    else run(gen,epoch,verify,initialInspection,finalObservation,armed,submitted);
+}
 // Worker completion publishes notify(); only a real next observation or the
 // unchanged watchdog deadline wakes an in-flight operation. No 50ms heartbeat.
 static ULONGLONG waitMs(ULONGLONG now) {
@@ -794,22 +887,28 @@ static ULONGLONG waitMs(ULONGLONG now) {
     if(total>=ymcc::sleepsteam::kWakeObserveLimitMs||stage>45000)return 0;
     auto delay=(std::min)(ULONGLONG{ymcc::sleepsteam::kWakeObserveLimitMs}-total,ULONGLONG{45001}-stage);
     if(state.phase=="waiting") {
-        if(total>=30000||wakeOperationAllowedLocked(state.generation,state.configEpoch))return 0;
+        if(total>=30000)return 0;
+        if(state.submitRetryAt>now)return (std::min)(delay,(std::min)(state.submitRetryAt-now,ULONGLONG{30000}-total));
+        if(wakeOperationAllowedLocked(state.generation,state.configEpoch))return 0;
         delay=(std::min)(delay,(std::min)(ULONGLONG{250},ULONGLONG{30000}-total));
     } else if(state.phase=="game-wait"||state.phase=="command-wait"||state.phase=="confirm-wait"||state.phase=="interaction-wait"||state.phase=="settle-wait"||state.phase=="session-wait") {
         if(state.phase=="game-wait") {
             if(total>=30000)return 0;
             delay=(std::min)(delay,ULONGLONG{30000}-total);
         }
-        if(now>=state.due)return 0;
-        delay=(std::min)(delay,state.due-now);
+        const auto due=(std::max)(state.due,state.submitRetryAt);
+        if(now>=due)return 0;
+        delay=(std::min)(delay,due-now);
     }
     return delay;
 }
 static void tick() {
     if(!g_sleepRecoveryAutoPending.load(std::memory_order_acquire))return;
     const auto original=SleepSteamRecovery::capturedFor(currentPowerGeneration());
-    unsigned long long gen=0,epoch=0;bool verify=false,submit=false,revokedProofOnly=false,continueFromCurrentFacts=false;json readinessNotice;std::string failure;
+    unsigned long long gen=0,epoch=0;bool verify=false,submit=false,terminalRead=false,revokedProofOnly=false,continueFromCurrentFacts=false;json readinessNotice;std::string failure;
+    std::string previousPhase,previousReason;
+    ULONGLONG previousStage=0,submitTick=0,submitArmed=0;
+    std::uint64_t initialInspection=0;
     {
         std::lock_guard<std::mutex> lock(mx);
         const auto native=sharedWakeFactsLocked();
@@ -817,6 +916,17 @@ static void tick() {
         const auto& interactiveResume=native.interactiveResume;const auto& completedResume=native.completedResume;const auto& readyCommit=native.readyCommit;
 gen=state.generation;epoch=state.configEpoch;
         const auto now=GetTickCount64();
+        const auto beginSubmit=[&](bool checking){
+            previousPhase=state.phase;
+            previousStage=state.stageSince;submitTick=now;submitArmed=state.armed;
+            if(previousPhase=="waiting"){
+                if(++nextInitialInspection==0)++nextInitialInspection;
+                initialInspection=state.queuedInitialInspection=nextInitialInspection;
+            }
+            state.phase=checking?"verifying":"inspecting";state.stageSince=now;state.submitRetryAt=0;
+            if(previousPhase=="game-wait")previousReason.swap(state.reason);
+            submit=true;verify=checking;
+        };
         const auto readiness=wakeReadinessLocked(gen,epoch);
         // Compare decision identity, never moving proofNow/age: repeated timers stay quiet.
         if(!state.wakeReadiness.is_object()||state.wakeReadiness.value("basis",std::string())!=readiness.value("basis",std::string())||
@@ -828,11 +938,15 @@ gen=state.generation;epoch=state.configEpoch;
         state.wakeReadiness=readiness;
         const bool steamWakeUsable=flag(readiness,"operationAllowed");
         const bool awaitingWakeCommit=(state.phase=="waiting"||state.phase=="command-wait")&&flag(state.wakeAdmission,"kernelWakeConfirmed");
+        // A queued first inspection has not taken ownership yet. Retiring its
+        // number under mx prevents it from claiming a later same-generation offer.
+        const bool parkablePhase=state.phase=="waiting"||state.phase=="command-wait"||
+            (state.phase=="inspecting"&&state.queuedInitialInspection!=0);
         std::uint64_t retiringEvent=0;
         const auto retiring=state.wakeAdmission.value("eventFileTime",json());
         std::uint64_t admittedCompleted=0;
         const auto completedAtAdmission=state.wakeAdmission.value("completedEventFileTime",json());
-        if((state.phase=="waiting"||state.phase=="command-wait")&&flag(state.wakeAdmission,"interactiveWakeConfirmed")&&
+        if(parkablePhase&&flag(state.wakeAdmission,"interactiveWakeConfirmed")&&
             state.wakeAdmission.value("source",std::string{})=="interactive-resume-committed-ready"&&
             retiring.is_string()&&ymcc::sleepsteam::unsignedDecimal(retiring.get<std::string>(),retiringEvent)&&
             completedAtAdmission.is_string()&&ymcc::sleepsteam::unsignedDecimal(completedAtAdmission.get<std::string>(),admittedCompleted)&&
@@ -844,7 +958,7 @@ gen=state.generation;epoch=state.configEpoch;
             state.wakeAdmission["status"]="waiting-confirmed-kernel-wake";
             state.wakeAdmission["kernelWakeConfirmed"]=false;state.wakeAdmission["interactiveWakeConfirmed"]=false;
             g_sleepRecoveryAutoPending.store(false,std::memory_order_release);revokedProofOnly=true;continueFromCurrentFacts=true;
-        }else if(sgSleepRetryActive()&&(state.phase=="waiting"||state.phase=="command-wait")&&flag(state.wakeAdmission,"kernelWakeConfirmed")&&
+        }else if(sgSleepRetryActive()&&parkablePhase&&flag(state.wakeAdmission,"kernelWakeConfirmed")&&
             state.wakeAdmission.value("source",std::string{})=="kernel-power-107-target-5"&&
             retiring.is_string()&&ymcc::sleepsteam::unsignedDecimal(retiring.get<std::string>(),retiringEvent)&&
             state.wakeContinuation.park(originalWakeIdentity(original),now,sgNowFileTime(),107,retiringEvent,
@@ -857,7 +971,7 @@ gen=state.generation;epoch=state.configEpoch;
         }else if(proofSupersededLocked()&&sleepSteamRecoveryAllows(gen,epoch)){
             // The public owner retains only this exact unused episode. Neither
             // a newer entry nor an uncertain receipt refunds its first clocks.
-            if((state.phase=="waiting"||state.phase=="command-wait")&&retiring.is_string()&&
+            if(parkablePhase&&retiring.is_string()&&
                 ymcc::sleepsteam::unsignedDecimal(retiring.get<std::string>(),retiringEvent)&&
                 state.wakeContinuation.parkSupersededEntry(originalWakeIdentity(original),now,sgNowFileTime(),
                     retiringEvent,kernelSleepEntry.eventFileTime,
@@ -869,29 +983,30 @@ gen=state.generation;epoch=state.configEpoch;
                 g_sleepRecoveryAutoPending.store(false,std::memory_order_release);revokedProofOnly=true;continueFromCurrentFacts=true;
             }else failure="steam-new-entry-after-action-no-replay";
         }
-        if(revokedProofOnly){}else if(!failure.empty()){}else if(!sleepSteamRecoveryAllows(gen,epoch)||sgSleepRetryActive()||(!awaitingWakeCommit&&(g_powerLifecycle.load()==PowerLifecycle::Suspending||g_powerLifecycle.load()==PowerLifecycle::Suspended)))failure="cancelled-new-sleep-or-disabled";
-        else if(now<state.armed||now-state.stageSince>45000)failure="automatic-worker-timeout";
-        else if(now-state.armed>=ymcc::sleepsteam::kWakeObserveLimitMs)failure=state.settling.reason.empty()?"steam-wake-stability-not-confirmed":state.settling.reason;
+        if(revokedProofOnly){state.queuedInitialInspection=0;}else if(!failure.empty()){}else if(!sleepSteamRecoveryAllows(gen,epoch)||sgSleepRetryActive()||(!awaitingWakeCommit&&(g_powerLifecycle.load()==PowerLifecycle::Suspending||g_powerLifecycle.load()==PowerLifecycle::Suspended)))failure="cancelled-new-sleep-or-disabled";
+        else if(now<state.armed||now-state.stageSince>45000)failure=state.submitRetryAt?"automatic-worker-queue-full":"automatic-worker-timeout";
+        else if(now-state.armed>=ymcc::sleepsteam::kWakeObserveLimitMs)failure=state.submitRetryAt?"automatic-worker-queue-full":state.settling.reason.empty()?"steam-wake-stability-not-confirmed":state.settling.reason;
         else if(state.phase=="waiting") {
-            if(now-state.armed>=30000)failure="steam-power-not-ready";
-            else if(steamWakeUsable){
-                state.phase="inspecting";state.stageSince=now;submit=true;
-            }
+            if(now-state.armed>=30000)failure=state.submitRetryAt?"automatic-worker-queue-full":"steam-power-not-ready";
+            else if(steamWakeUsable&&now>=state.submitRetryAt)beginSubmit(false);
         } else if(state.phase=="game-wait") {
-            if(now-state.armed>=30000)failure="steam-original-game-sleep-release-timeout";
-            else if(now>=state.due){
+            if(now-state.armed>=30000)failure=state.submitRetryAt?"automatic-worker-queue-full":"steam-original-game-sleep-release-timeout";
+            else if(now>=state.due&&now>=state.submitRetryAt){
                 const auto pause=SleepSteamRecovery::capturedPauseState(gen);
                 if(!flag(pause,"available")||flag(pause,"manualPauseHeld"))failure="steam-original-game-pause-state-changed";
                 else if(flag(pause,"waitForSleepRelease"))state.due=now+750;
-                else if(steamWakeUsable){
-                    state.phase="inspecting";state.stageSince=now;state.reason.clear();submit=true;
-                } else state.due=now+250; // Short readiness wait, never an overdue busy loop.
+                else if(steamWakeUsable)beginSubmit(false);
+                else state.due=now+250; // Short readiness wait, never an overdue busy loop.
             }
         } else if(state.phase=="settle-wait"&&now-state.armed>=ymcc::sleepsteam::kWakeObserveLimitMs) {
             failure=state.settling.reason.empty()?"steam-wake-stability-not-confirmed":state.settling.reason;
-        } else if((state.phase=="command-wait"||state.phase=="confirm-wait"||state.phase=="interaction-wait"||state.phase=="settle-wait"||state.phase=="session-wait")&&now>=state.due) {
-            if(!steamWakeUsable)failure="steam-power-not-ready";
-            else {state.phase="verifying";state.stageSince=now;submit=true;verify=true;}
+        } else if((state.phase=="command-wait"||state.phase=="confirm-wait"||state.phase=="interaction-wait"||state.phase=="settle-wait"||state.phase=="session-wait")&&now>=state.due&&now>=state.submitRetryAt) {
+            if(!steamWakeUsable){
+                if((state.phase=="settle-wait"||state.phase=="confirm-wait")&&terminalInteractiveReadCurrentLocked(gen,epoch)){
+                    beginSubmit(true);terminalRead=true;state.phase="terminal-reading";
+                }else failure="steam-power-not-ready";
+            }
+            else beginSubmit(true);
         }
     }
     if(readinessNotice.is_object())sgRecordFact("sleep-steam-wake-readiness",{{"generation",gen},{"readiness",readinessNotice},{"repairTriggered",false},{"healthVerified",false}});
@@ -899,16 +1014,42 @@ gen=state.generation;epoch=state.configEpoch;
         {"repairTriggered",false},{"actionReplayAllowed",false},{"awaitingFreshFinalWake",true},{"healthVerified",false}});notify();if(continueFromCurrentFacts)captureReady(gen);return;}
     if(!failure.empty()){finish(gen,epoch,"blocked",failure,json::object());return;}
     if(submit) {
-        if(!poolSubmit([gen,epoch,verify]{run(gen,epoch,verify);}))finish(gen,epoch,"blocked","automatic-worker-queue-full",json::object());
-        else notify();
+        const bool finalObservation=previousPhase=="settle-wait"||previousPhase=="confirm-wait";
+        if(poolSubmit([gen,epoch,verify,terminalRead,initialInspection,finalObservation,submitArmed,submitTick]{
+            runQueuedObservation(gen,epoch,verify,initialInspection,terminalRead,finalObservation,submitArmed,submitTick);
+        })){notify();return;}
+        // A false return means the pool did not take ownership. Restore only
+        // this offer; the same worker can retry on its existing wait deadline.
+        std::lock_guard<std::mutex> lock(mx);
+        if(g_sleepRecoveryAutoPending.load(std::memory_order_acquire)&&state.generation==gen&&state.configEpoch==epoch&&
+           state.armed==submitArmed&&state.stageSince==submitTick&&state.phase==(terminalRead?"terminal-reading":verify?"verifying":"inspecting")&&
+           state.queuedInitialInspection==initialInspection){
+            state.queuedInitialInspection=0;
+            if(previousPhase=="game-wait")state.reason.swap(previousReason);
+            state.phase.swap(previousPhase);state.stageSince=previousStage;
+            const auto now=GetTickCount64();
+            state.submitRetryAt=now+(std::min)(ULLONG_MAX-now,ULONGLONG{ymcc::sleepsteam::kWakePollMs});
+        }
     }
 }
 }
 static bool sleepSteamWakeOperationAllows(unsigned long long generation,unsigned long long configEpoch){return SleepRecoveryAuto::wakeOperationAllows(generation,configEpoch);}
 static void sleepRecoveryAutoCloseSuspendEpisode(){SleepSteamRecovery::closeSuspendEpisode();}
-static void sleepRecoveryAutoPrepareSuspend(){SleepSteamRecovery::prepareSuspend();}
+static void sleepRecoveryAutoPrepareSuspend(ULONGLONG originalBoundary=0){SleepSteamRecovery::prepareSuspend(originalBoundary);}
 static void sleepRecoveryAutoCancelPreparedSuspend(){SleepSteamRecovery::cancelPreparedSuspend();}
-static void sleepRecoveryAutoCaptureSuspend(unsigned long long generation){SleepSteamRecovery::captureSuspend(generation);SleepRecoveryAuto::captureReady(generation);steamOriginalRecoverySuspend(generation);}
+static void sleepRecoveryAutoCaptureSuspend(unsigned long long generation,ULONGLONG originalBoundary=0) noexcept {
+    // Steam capture may already have accepted work when it fails. Let the
+    // remaining consumers and the shared Suspend queue continue without replay.
+    const auto consume=[generation](const char* name,auto&& run) noexcept {
+        try{run();}catch(...){try{
+            sgRecordFact("sleep-suspend-consumer-failed",{{"consumer",name},{"generation",generation},
+                {"businessCompletionProved",false},{"automaticReplay",false}});
+        }catch(...){} }
+    };
+    consume("steam-original-capture",[&]{SleepSteamRecovery::captureSuspend(generation,{},originalBoundary);});
+    consume("steam-wake-fact-join",[&]{SleepRecoveryAuto::captureReady(generation);});
+    consume("steam-original-recovery",[&]{steamOriginalRecoverySuspend(generation);});
+}
 static void sleepRecoveryAutoArm(unsigned long long generation){SleepSteamRecovery::closeSuspendEpisode();SleepRecoveryAuto::arm(generation);steamOriginalRecoveryWake(generation);}
 static void sleepRecoveryAutoRecordKernelWake(unsigned long long generation,int eventId,int reason,int targetState,ULONGLONG eventFileTime){SleepRecoveryAuto::recordKernelWake(generation,eventId,reason,targetState,eventFileTime);SleepRecoveryAuto::captureReady(generation);steamOriginalRecoveryPowerReady(generation);}
 static void sleepRecoveryAutoInteractiveResume(unsigned long long generation,int code,ULONGLONG receiptTick){SleepRecoveryAuto::recordInteractiveResume(generation,code,receiptTick);SleepRecoveryAuto::captureReady(generation);steamOriginalRecoveryPowerReady(generation);}

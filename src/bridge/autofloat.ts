@@ -25,7 +25,7 @@ import { monitorProofFresh, monitorCpuFresh } from './monitorSnapshotSignals';
 // 与展示端需求互不干扰；fps-status.json/fps-monitor.hb 契约仅在兼容（文件）通路存在。
 
 import { invoke } from './ipc';
-import { acquireMonitorDemand, monitorDemandConfirmed, monitorSnapshotEpoch, readMonitorSnapshot, setMonitorDataPowerControlDir, type MonitorSnapshotView } from './monitorData';
+import { acquireMonitorDemand, subscribeMonitorControlSnapshot, monitorDemandConfirmed, monitorSnapshotEpoch, readMonitorSnapshot, setMonitorDataPowerControlDir, type MonitorSnapshotView } from './monitorData';
 import { getSettingsGeneration, assertSettingsGeneration, readSettingsSection, saveSettingsSection } from './settingsRepository';
 import {
   applyFloatPowerParams,
@@ -362,6 +362,7 @@ export type CtlAction = 'down-freq' | 'down-tdp' | 'up-freq' | 'up-tdp' | 'hold'
 export interface FloatInfo {
   enabled: boolean;
   tdpOwnerCurrent: boolean; // cached lease only; enabled timer is not TDP ownership
+  tdpControlObservedAt?: number; // last completed control observation, not timer registration
   target: FpsTarget;
   profile: FloatProfile;
   tdpStrategy: TdpFloatStrategy;
@@ -380,6 +381,9 @@ export interface FloatInfo {
 }
 
 let timer: ReturnType<typeof setInterval> | null = null;
+let stopControlSnapshots: (() => void) | null = null;
+let lastControlPushAt = 0;
+let lastControlObservedAt = 0;
 let ctl: CtlState = { freq: 0, aggr: 100 };
 let snapshot: PowerParams | null = null; // 开启前的面板参数，供锁定/显示使用
 let curTarget: FpsTarget = 0;
@@ -426,6 +430,7 @@ export function getFloatInfo(): FloatInfo {
   return {
     enabled: timer !== null || starting,
     tdpOwnerCurrent: !!continuousOwner && !continuousOwner.revoked && continuousOwner.current.isCurrent?.() !== false,
+    tdpControlObservedAt: lastControlObservedAt,
     target: curTarget,
     profile: curProfile,
     tdpStrategy: curTdpStrategy,
@@ -859,20 +864,39 @@ async function reconcileFloatTdp(owner: ContinuousFloatOwner, view: MonitorSnaps
 }
 
 let tickWork: Promise<void> | null = null;
-function tick(): Promise<void> {
-  if (tickWork) return tickWork;
-  const work = tickOnce(); tickWork = work;
-  void work.finally(() => { if (tickWork === work) tickWork = null; }).catch(() => {});
+let pendingControlSnapshot: { view: MonitorSnapshotView | null; run: number } | null = null;
+function tick(published?: MonitorSnapshotView | null): Promise<void> {
+  // Native notifications must not start a parallel writer while an old read or
+  // hardware request is pending. Retain only the newest admitted observation.
+  if (tickWork) {
+    if (published !== undefined) pendingControlSnapshot = { view: published, run: floatRunId };
+    return tickWork;
+  }
+  const run = floatRunId;
+  pendingControlSnapshot = null;
+  const work = (async () => {
+    await tickOnce(published);
+    while (pendingControlSnapshot) {
+      const next = pendingControlSnapshot; pendingControlSnapshot = null;
+      if (next.run !== run || run !== floatRunId) break;
+      await tickOnce(next.view);
+    }
+  })();
+  tickWork = work;
+  void work.finally(() => {
+    if (tickWork === work) { tickWork = null; pendingControlSnapshot = null; }
+  }).catch(() => {});
   return work;
 }
-async function tickOnce(): Promise<void> {
+async function tickOnce(published?: MonitorSnapshotView | null): Promise<void> {
   if (tickRunning || continuousOwner?.revoked || continuousOwner?.tdpEditPaused) return;
   tickRunning = true;
   try {
     const readRun = floatRunId, readDir = PC_DIR, readEpoch = monitorSnapshotEpoch();
     const readAt = performance.now(), readWallAt = Date.now();
-    const view = await readMonitorSnapshot();
+    const view = published === undefined ? await readMonitorSnapshot() : published;
     if (readRun !== floatRunId || readDir !== PC_DIR) return;
+    lastControlObservedAt = Date.now();
     const st = statusFromSnapshot(view);
     lastStatus = st;
     if (Date.now() - hwinfoPollTs > 2000) {
@@ -1060,7 +1084,18 @@ async function startFloatRuntime(target: FpsTarget, owner: ContinuousFloatOwner,
     if (runId !== floatRunId || continuousOwner !== owner || !await owner.current()) return;
     await activateFloatPolicyOnce();
     if (runId !== floatRunId || continuousOwner !== owner || !await owner.current()) return;
-    timer = setInterval(() => void tick(), 1000);
+    lastControlPushAt = 0; lastControlObservedAt = 0;
+    timer = setInterval(() => {
+      // Legacy/no-push fallback only. Healthy notifications do not cause an
+      // additional IPC read or any extra sampling/power/capability work.
+      const now = Date.now();
+      if (now < lastControlPushAt || now - lastControlPushAt >= 2000) void tick().catch(() => {});
+    }, 1000);
+    stopControlSnapshots = subscribeMonitorControlSnapshot(view => {
+      if (runId !== floatRunId || continuousOwner !== owner || owner.revoked || owner.tdpEditPaused || timer === null) return;
+      lastControlPushAt = Date.now();
+      void tick(view).catch(() => {});
+    });
     notify();
     const init = initializeFloatPeripherals(runId, target);
     peripheralInit = init;
@@ -1108,6 +1143,8 @@ export async function enableFloat(target: FpsTarget, profile: FloatProfile, tdpS
 export async function disableFloat(options: { unlockRtss?: boolean } = {}): Promise<void> {
   continuousOwner = null;
   ++floatRunId; // Invalidate initialization and in-flight observations before any await.
+  stopControlSnapshots?.(); stopControlSnapshots = null;
+  pendingControlSnapshot = null; lastControlPushAt = 0; lastControlObservedAt = 0;
   // enableFloat 正在初始化（starting=true、timer 尚未创建）：标记 stopping，
   // 等 enableFloat 完成后自动执行关闭，避免在此刻强行停止导致守护/daemon/RTSS 状态交叉。
   if (starting) {
@@ -1191,7 +1228,9 @@ export async function setFloatProfile(profile: FloatProfile): Promise<void> {
 
 // 已运行时增量切换目标：UI/内存立即更新，RTSS 采用尾随防抖，避免连续切档反复重载。
 export function isContinuousFloat(): boolean { return continuousOwner !== null; }
-export async function setFloatTarget(target: FpsTarget): Promise<void> {
+export async function setFloatTarget(target: FpsTarget, intent: 'preference' | 'runtime' = 'preference'): Promise<void> {
+  // A closing run can still report enabled while waiting for its last tick.
+  if (intent === 'runtime' && (!continuousOwner || continuousOwner.revoked || continuousOwner.current.isCurrent?.() === false)) return;
   if (continuousOwner) {
     curTarget = clampFpsTarget(target);
     continuousOwner.state.stable = 0;

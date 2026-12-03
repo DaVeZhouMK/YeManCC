@@ -296,14 +296,9 @@ const scaleOptions = [100, 125, 150, 175, 200, 225, 250, 300].map((value) => ({
   label: `${value}%`,
 }));
 const currentDisplayMode = computed(() => displayModes.value.find((m) => m.id === displayCurrent.value) || null);
-const currentDisplayIsLandscape = computed(() => {
-  const current = currentDisplayMode.value;
-  return current ? current.width >= current.height : null;
-});
 const displayModesByDirection = computed(() => {
-  const landscape = currentDisplayIsLandscape.value;
-  if (landscape === null) return displayModes.value;
-  return displayModes.value.filter((mode) => (mode.width >= mode.height) === landscape);
+  const current = currentDisplayMode.value;
+  return current ? displayModes.value.filter((mode) => mode.orientation === current.orientation) : [];
 });
 function displayResolutionKey(mode: Pick<DisplayMode, 'width' | 'height'>): string {
   return `${mode.width}x${mode.height}`;
@@ -340,13 +335,10 @@ const displayRefreshOptions = computed(() => Array.from(new Map(
   .sort((a, b) => Number(a.value) - Number(b.value)));
 const displayRefresh = computed(() => currentDisplayMode.value?.refresh || '');
 
-function chooseDisplayMode(modes: DisplayMode[], preferredRefresh: number, current: DisplayMode | null): DisplayMode | null {
+function chooseDisplayMode(modes: DisplayMode[], preferredRefresh: number): DisplayMode | null {
   if (modes.length === 0) return null;
   return [...modes].sort((a, b) => {
-    const orientationA = current ? Number(a.orientation !== current.orientation) : 0;
-    const orientationB = current ? Number(b.orientation !== current.orientation) : 0;
-    return orientationA - orientationB
-      || Math.abs(a.refresh - preferredRefresh) - Math.abs(b.refresh - preferredRefresh)
+    return Math.abs(a.refresh - preferredRefresh) - Math.abs(b.refresh - preferredRefresh)
       || a.refresh - b.refresh;
   })[0];
 }
@@ -354,13 +346,12 @@ function chooseDisplayMode(modes: DisplayMode[], preferredRefresh: number, curre
 function modeForResolution(key: string): DisplayMode | null {
   const modes = displayModesByResolution.value.get(key) || [];
   const current = currentDisplayMode.value;
-  return chooseDisplayMode(modes, current?.refresh || 60, current);
+  return chooseDisplayMode(modes, current?.refresh || 60);
 }
 
 function modeForRefresh(refresh: number): DisplayMode | null {
-  const current = currentDisplayMode.value;
   const modes = displayRefreshModes.value.filter((mode) => mode.refresh === refresh);
-  return chooseDisplayMode(modes, refresh, current);
+  return chooseDisplayMode(modes, refresh);
 }
 const displayTopology = ref<DisplayTopology | null>(null);
 const displayTopologyOptions: Array<{ value: DisplayTopology; label: string; detail: string }> = [
@@ -417,15 +408,15 @@ async function refreshDisplayModes() {
 async function applyDisplayMode(selected: DisplayMode | null, fields: readonly ('resolution' | 'hz')[] = ['resolution', 'hz']) {
   if (!selected) return;
   const current = currentDisplayMode.value;
-  if (current && (selected.width >= selected.height) !== (current.width >= current.height)) {
-    errMsg.value = '已拦截与当前桌面方向相反的分辨率';
+  if (!current || selected.orientation !== current.orientation) {
+    errMsg.value = '当前屏幕方向未确认或已变化';
     return;
   }
   displayBusy.value = true;
   errMsg.value = '';
   try {
     statusMsg.value = '';
-    const applied = await display.setMode(selected, { fields });
+    const applied = await display.setMode(selected, { fields, keepResolution: !fields.includes('resolution') });
     if (applied.ok !== true || applied.id !== selected.id || applied.width !== selected.width || applied.height !== selected.height || applied.refresh !== selected.refresh || applied.orientation !== selected.orientation)
       throw new Error('当前显示器实际回读尚未确认');
     displayCurrent.value = applied.id;
@@ -657,7 +648,7 @@ async function onOptiScalerCurrent() {
       gameName = basename(gamePath);
     }
     const uninstall = picked === 'uninstall';
-    const action = uninstall ? '卸载' : '安装';
+    const action = uninstall ? '卸载并还原' : '安装';
     const selectedBackend: OptiBackend | 'auto' = uninstall ? 'auto' : picked as OptiBackend;
     const selectedBackendLabel = selectedBackend === 'auto' ? '当前配置' : backendLabel(selectedBackend);
 
@@ -711,7 +702,8 @@ async function onOptiScalerCurrent() {
 
     let detail = uninstall
       ? `已卸载当前游戏的 OptiScaler。${result.restored ? `\n还原 ${result.restored} 个原文件。` : ''}${result.removed ? `\n清理 ${result.removed} 个文件。` : ''}`
-      : `已为当前游戏安装 OptiScaler（${result.backend ? backendLabel(result.backend) : selectedBackendLabel}）。${result.written ? `\n写入 ${result.written} 个文件。` : ''}${result.version ? `\n版本：${result.version}` : ''}${result.warnings?.length ? `\n${result.warnings.join('\n')}` : ''}`;
+      : `已为当前游戏安装 OptiScaler（${result.backend ? backendLabel(result.backend) : selectedBackendLabel}）。${result.written ? `\n写入 ${result.written} 个文件。` : ''}${result.version ? `\n版本：${result.version}` : ''}`;
+    if (result.warnings?.length) detail += `\n${result.warnings.join('\n')}`;
     if (result.clientSyncMessage) detail += `\n${result.clientSyncMessage}`;
     if (antiCheatAcknowledged || result.antiCheat) detail += '\n未自动启动：请自行使用已确认的离线方式；未执行反作弊绕过。';
     statusMsg.value = detail.replace(/\n/g, '');
@@ -1192,7 +1184,7 @@ onUnmounted(() => {
         >
           <InlineIcon name="bolt" />
           <span class="quick-btn-copy opti-copy">
-            <span class="quick-main">FSR4.1/Xess-OPT自动导入</span>
+            <span class="quick-main">FSR4.1.2/XeSS-OPT自动导入</span>
             <span class="quick-sub">FSR4 / XeSS 自动套用 · OPT 客户端</span>
           </span>
         </button>
@@ -1248,16 +1240,13 @@ onUnmounted(() => {
           </div>
           <div class="opti-picker-anticheat-actions" role="group" aria-label="反作弊说明与还原">
             <button type="button" class="opti-option-btn" :class="{ selected: optiPickerChoice === 'help' }" :aria-pressed="optiPickerChoice === 'help'" @click="optiPickerChoice = 'help'">反作弊离线说明</button>
-            <button type="button" class="opti-option-btn" :class="{ selected: optiPickerChoice === 'uninstall' }" :aria-pressed="optiPickerChoice === 'uninstall'" @click="optiPickerChoice = 'uninstall'">还原</button>
-          </div>
-          <div class="opti-picker-maintenance">
             <button
               type="button"
               class="opti-option-btn uninstall"
               :class="{ selected: optiPickerChoice === 'uninstall' }"
               :aria-pressed="optiPickerChoice === 'uninstall'"
               @click="optiPickerChoice = 'uninstall'"
-            >卸载并还原游戏文件</button>
+            >卸载并还原</button>
           </div>
           <div class="rc-actions" data-gp-group="fsr-dialog">
             <button type="button" data-gp-group="fsr-dialog" @click="closeOptiBackendPicker(optiPickerChoice)">确认方案并继续</button>
@@ -1765,8 +1754,6 @@ onUnmounted(() => {
   font-size: 1em;
 }
 .opti-picker-anticheat-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7em; margin-top: .6em; }
-.opti-picker-maintenance { margin-top: .6em; }
-.opti-picker-maintenance .opti-option-btn { width: 100%; }
 .opti-picker-options {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

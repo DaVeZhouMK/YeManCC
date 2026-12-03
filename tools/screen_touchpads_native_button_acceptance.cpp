@@ -11,7 +11,7 @@ int wmain(int argc,wchar_t** argv){if(argc==3&&std::wstring(argv[1])==L"--target
     try{if(!target.start())throw std::runtime_error("owned-target-unavailable");if(!InitializeTouchInjection(1,TOUCH_FEEDBACK_NONE))throw std::runtime_error("touch-unavailable");winrt::init_apartment(winrt::apartment_type::single_threaded);
         WNDCLASSW cls{};cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"YmccOwnButtonSummonSink";cls.lpfnWndProc=summonSink;RegisterClassW(&cls);
         buttonSummonTestOwner=CreateWindowExW(0,cls.lpszClassName,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,cls.hInstance,nullptr);if(!buttonSummonTestOwner)throw std::runtime_error("summon-sink-unavailable");
-        standaloneSubmit=[](StandaloneAction action,UINT_PTR generation){++actionCalls;lastAction=action;standaloneFinish(generation,StandaloneStatus::Accepted);return true;};
+        standaloneSubmit=[](StandaloneAction action,UINT_PTR generation,const ScreenQuickAccessPress*){++actionCalls;lastAction=action;standaloneFinish(generation,StandaloneStatus::Accepted);return true;};
         for(int persona=0;persona<5;++persona)for(int index=0;index<7;++index)for(int stop=0;stop<4;++stop){
             setNativeInputCandidate(true);dryRun=true;setContext(persona==0?"steamdeck":persona==1?"dualsense-edge":persona==2?"elite":"disabled",persona<3);
             Config cfg=profileDefault(activeProfile.load());cfg.enabled=false;cfg.summonPosition=SummonPosition::Right;cfg.specialMask=3;cfg.rearMask=15;cfg.specialEnabled=cfg.rearEnabled=false;

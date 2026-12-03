@@ -22,8 +22,10 @@ inline double toMb(const MonitorFoldedText& unit, double v) {
 }
 inline double toMBps(const MonitorFoldedText& unit, double v, std::string_view rawUnit = {}) {
     if (!std::isfinite(v) || v < 0) return -1;
-    // Mb/s is bits, MB/s is bytes; folding must not erase that distinction.
-    if(rawUnit.size()>=4&&rawUnit[1]=='b'&&(rawUnit[0]=='K'||rawUnit[0]=='M'||rawUnit[0]=='G'))return -1;
+    // Preserve the case of the bit/byte symbol before folding the prefix.
+    if(rawUnit.empty())rawUnit=unit.bytes();
+    const auto slash=rawUnit.find('/');
+    const bool bits=slash!=std::string_view::npos&&slash>0&&rawUnit[slash-1]=='b';
     double result = -1;
     // Match RTSS template: HWiNFO Current DL/UP KB/s divided by 1000.
     if (unit == "kb/s") result = v / 1000;
@@ -32,6 +34,8 @@ inline double toMBps(const MonitorFoldedText& unit, double v, std::string_view r
     else if (unit == "b/s" || unit == "bytes/s") result = v / 1e6;
     else if (unit == "kib/s") result = v * 1024 / 1e6;
     else if (unit == "mib/s") result = v * 1048576 / 1e6;
+    else if (unit == "gib/s") result = v * 1073741824 / 1e6;
+    if(bits)result/=8.;
     return std::isfinite(result) && result >= 0 && result <= 1e6 ? result : -1;
 }
 struct Memory { double used=-1,available=-1,total=-1,load=-1; };

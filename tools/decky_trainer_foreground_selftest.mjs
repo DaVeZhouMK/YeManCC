@@ -12,13 +12,27 @@ function prepareForegroundSources(io){
 export async function trainerForegroundTests(out,{io=fs,producer=spawnSync}={}){
  const prepared=prepareForegroundSources(io);
  io.mkdirSync(out,{recursive:true});const powershell=path.join(process.env.WINDIR||'C:/Windows','System32/WindowsPowerShell/v1.0/powershell.exe');
- const run=producer(powershell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(root,'tools/game_trainer_foreground_selftest.ps1'),'-ValidationRoot',out],{cwd:root,windowsHide:true,encoding:'utf8',timeout:20000});io.writeFileSync(path.join(out,'powershell.log'),(run.stdout||'')+(run.stderr||''));assert.equal(run.status,0,run.stdout+run.stderr);
+ const invoke=(name,args)=>{
+  const timeoutMs=20000,startedAtUtc=new Date().toISOString(),started=performance.now();
+  const run=producer(powershell,args,{cwd:root,windowsHide:true,encoding:'utf8',timeout:timeoutMs});
+  io.writeFileSync(path.join(out,name+'.log'),(run.stdout||'')+(run.stderr||''));
+  io.writeFileSync(path.join(out,name+'-process.json'),JSON.stringify({program:powershell,args,startedAtUtc,endedAtUtc:new Date().toISOString(),elapsedMs:performance.now()-started,timeoutMs,pid:run.pid??null,exitCode:run.status,signal:run.signal??null,error:run.error?.message??null,errorCode:run.error?.code??null},null,2)+'\n');
+  assert.ok(!run.error&&!run.signal,`${name}: ${run.error?.message??run.signal}`);
+  return run;
+ };
+ const run=invoke('powershell',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(root,'tools/game_trainer_foreground_selftest.ps1'),'-ValidationRoot',out]);assert.equal(run.status,0,run.stdout+run.stderr);
  const native=JSON.parse(io.readFileSync(path.join(out,'trainer-foreground-unit.json'),'utf8').replace(/^\uFEFF/,''));assert.equal(native.failed,0);
  const negative=path.join(out,'uncertain-fallback-negative'),pc=path.join(negative,'PowerControl');
  io.mkdirSync(path.join(pc,'Trainer'),{recursive:true});
  for(const file of prepared.files)io.writeFileSync(path.join(pc,file.relative),file.bytes);
  io.writeFileSync(path.join(pc,'Trainer/TrainerLaunch.ps1'),prepared.negativeLaunch);
- const neg=producer(powershell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(root,'tools/game_trainer_foreground_selftest.ps1'),'-ValidationRoot',negative,'-BackendPath',path.join(pc,'Trainer/TrainerBackend.psm1')],{cwd:root,windowsHide:true,encoding:'utf8',timeout:20000});io.writeFileSync(path.join(out,'uncertain-negative.log'),(neg.stdout||'')+(neg.stderr||''));assert.equal(neg.status,1,'uncertain fallback negative must fail');const negReport=JSON.parse(io.readFileSync(path.join(negative,'trainer-foreground-unit.json'),'utf8').replace(/^\uFEFF/,''));assert(negReport.checks.some(c=>c.name==='uncertain Shell reply never falls through to a second Process.Start'&&!c.ok),'original uncertain dispatch assertion must detect replay fallback');
+ const expectedNegative=[{name:'uncertain Shell reply never falls through to a second Process.Start',ok:false,error:'uncertain dispatch replayed'},{name:'missing process acknowledgement has one bounded observation period and no replay',ok:false,error:'bounded missing process receipt'}];
+ const neg=invoke('uncertain-negative',['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.join(root,'tools/game_trainer_foreground_selftest.ps1'),'-ValidationRoot',negative,'-BackendPath',path.join(pc,'Trainer/TrainerBackend.psm1'),'-ReplayMutationOnly']);
+ assert.equal(neg.status,1,'uncertain fallback negative must fail');
+ const negReport=JSON.parse(io.readFileSync(path.join(negative,'trainer-foreground-unit.json'),'utf8').replace(/^\uFEFF/,''));
+ assert.equal(negReport.replayMutationOnly,true);
+ assert.deepEqual(negReport.checks.map(({name,ok,error})=>({name,ok,error})),expectedNegative,'original dispatch and missing-receipt assertions must detect replay fallback');
+ assert.deepEqual(negReport.skipped,native.checks.filter(c=>!expectedNegative.some(n=>n.name===c.name)).map(c=>c.name),'mutation must only exercise its designated cases');
  const report={passed:true,uncertainFallbackNegativeDetected:true,nativeShellCases:native.passedChecks,sourceWiringChecks:2,realProcessLaunches:0,realRegistryWrites:0,realSteamActions:0,physicalFseAcceptance:false};io.writeFileSync(path.join(out,'result.json'),JSON.stringify(report,null,2));return report;
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){const i=process.argv.indexOf('--out');console.log(JSON.stringify(await trainerForegroundTests(i<0?(process.argv[2]?path.resolve(process.argv[2]):path.join(root,'Build/Validation/TrainerForeground')):path.resolve(process.argv[i+1]))));}

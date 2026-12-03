@@ -21,11 +21,11 @@ function fixture(options={}){
  const timers=new Map(),sockets=[];let now=0,next=0;
  let bootstrap={endpoint:'ws://127.0.0.1:23456/mirror',token:'inert-token',runId:'session1',hudProtocol:1};
  class Socket{
-  listeners=new Map();sent=[];closed=false;
+  listeners=new Map();sent=[];closed=false;sendAttempts=0;
   constructor(){sockets.push(this);}
   addEventListener(event,fn){const list=this.listeners.get(event)||[];list.push(fn);this.listeners.set(event,list);}
   emit(event,value){for(const fn of this.listeners.get(event)||[])fn({data:typeof value==='string'?value:JSON.stringify(value)});}
-  send(value){if(this.throwSend)throw Error('inert send failure');if(this.closed)throw Error('closed inert socket');this.sent.push(JSON.parse(value));}
+  send(value){this.sendAttempts++;if(this.throwSend)throw Error('inert send failure');if(this.closed)throw Error('closed inert socket');this.sent.push(JSON.parse(value));}
   close(){if(this.throwClose)throw Error('inert close failure');this.closed=true;this.emit('close');}
  }
  const client=new (options.Client??MirrorClient)({bootstrap:()=>bootstrap,socket:()=>new Socket(),schedule:(action,delay)=>{const id=++next;timers.set(id,{action,delay,due:now+delay});return id;},cancel:id=>timers.delete(id),clientId:'fault-fixture',...(options.platformClock?{}:{now:()=>now})});
@@ -147,7 +147,7 @@ await check('mutation send exceptions reconnect without replaying the unconfirme
 });
 // Passive consumers share the same authenticated transport and original backoff.
 for(const [consumer,command,send] of [
- ['wallpaper','wallpaper.context',(c,d)=>c.sendWallpaper('wallpaper.context',d)],
+ ['wallpaper','wallpaper.context',(c,d)=>c.sendWallpaper('wallpaper.context',{...d,appId:'480',visible:true})],
  ['wallpaper','wallpaper.status',(c,d)=>c.sendWallpaper('wallpaper.status',d)],
  ['hud','hud.status',(c,d)=>c.sendHud('hud.status',d)],
  ['hud','hud.ack',(c,d)=>c.sendHud('hud.ack',d,true)],
@@ -155,11 +155,23 @@ for(const [consumer,command,send] of [
  ['updater','updater.request',(c,d)=>c.sendUpdater('updater.request',d)],
 ])await check(command+' send failure renews one transport without replay under1000 repeated demands',()=>{
  const f=fixture();f.setBootstrap({...f.bootstrap(),wallpaperProtocol:1,updaterProtocol:1});f.client.setPassiveDemand(consumer,true);const old=f.sockets[0];old.emit('open');assert.equal(f.client.snapshot().connected,true);old.throwSend=true;
- try{assert.equal(send(f.client,{contextSeq:1}),false);assert.equal(f.client.snapshot().connected,false,'broken passive transport cannot remain reported connected');assert.equal(old.closed,true);assert.equal(f.timers.size,1);for(let n=0;n<1000;n++)assert.equal(send(f.client,{contextSeq:n+2}),false);assert.equal(f.timers.size,1);assert.equal(f.sockets.length,1);f.advance(249);assert.equal(f.sockets.length,1);f.advance(1);assert.equal(f.sockets.length,2);f.sockets[1].emit('open');assert.equal(f.client.snapshot().connected,true);assert.equal(f.timers.size,0);assert.equal(f.sockets[1].sent.length,0,'uncertain passive request must not replay on the new transport');}finally{f.client.dispose();assert.equal(f.timers.size,0);}
+ try{
+  const originalAttempts=old.sendAttempts;
+  assert.equal(send(f.client,{contextSeq:1}),false);
+  assert.equal(old.sendAttempts,originalAttempts+1,'valid passive request must reach the injected send failure');
+  assert.equal(f.client.snapshot().connected,false,'broken passive transport cannot remain reported connected');
+  assert.equal(old.closed,true);assert.equal(f.timers.size,1);
+  for(let n=0;n<1000;n++)assert.equal(send(f.client,{contextSeq:n+2}),false);
+  assert.equal(old.sendAttempts,originalAttempts+1,'obsolete socket must not receive repeated send attempts');
+  assert.equal(f.timers.size,1);assert.equal(f.sockets.length,1);
+  f.advance(249);assert.equal(f.sockets.length,1);f.advance(1);assert.equal(f.sockets.length,2);
+  f.sockets[1].emit('open');assert.equal(f.client.snapshot().connected,true);assert.equal(f.timers.size,0);
+  assert.equal(f.sockets[1].sent.length,0,'uncertain passive request must not replay on the new transport');
+ }finally{f.client.dispose();assert.equal(f.timers.size,0);}
 });
 await check('a local passive serialization failure retains a healthy socket without a recovery storm',()=>{
  const f=fixture();f.setBootstrap({...f.bootstrap(),wallpaperProtocol:1});f.client.setPassiveDemand('wallpaper',true);const socket=f.sockets[0];socket.emit('open');const cyclic={};cyclic.self=cyclic;
- try{assert.equal(f.client.sendWallpaper('wallpaper.status',cyclic),false);assert.equal(f.client.snapshot().connected,true);assert.equal(socket.closed,false);assert.equal(f.timers.size,0);assert.equal(f.client.sendWallpaper('wallpaper.neighbors',{}),false,'unadvertised prefetch stays disabled');assert.equal(socket.sent.length,0);}finally{f.client.dispose();}
+ try{assert.equal(f.client.sendWallpaper('wallpaper.status',cyclic),false);assert.equal(f.client.sendWallpaper('wallpaper.context',{contextSeq:1,visible:true}),false,'missing appId must be rejected locally');assert.equal(f.client.snapshot().connected,true);assert.equal(socket.closed,false);assert.equal(f.timers.size,0);assert.equal(f.client.sendWallpaper('wallpaper.neighbors',{}),false,'unadvertised prefetch stays disabled');assert.equal(socket.sent.length,0);assert.equal(socket.sendAttempts,0);}finally{f.client.dispose();}
 });
 await check('passive send failure rejects an in-flight business mutation without replay or false acknowledgement',async()=>{
  const f=fixture();f.setBootstrap({...f.bootstrap(),wallpaperProtocol:1});f.client.setPassiveDemand('wallpaper',true);f.connect();const pending=f.client.mutate('fan.setPreset',{preset:'soft'});const rejected=assert.rejects(pending);f.sockets[0].throwSend=true;

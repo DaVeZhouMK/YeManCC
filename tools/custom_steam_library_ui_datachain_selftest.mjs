@@ -63,7 +63,6 @@ run('different-steam-roots-same-account-are-retained', () => { const next = norm
 run('snapshot-normalization-does-not-mutate-prior-or-input', () => { const input = { library: { games: [{ gameDirectory: 'G:\\Games\\Bad', primaryExecutable: 7 }] } }; const before = JSON.stringify(input), prior = JSON.stringify(previous); normalize(input); assert.equal(JSON.stringify(input), before); assert.equal(JSON.stringify(previous), prior); });
 run('raw-download-result-is-not-treated-as-snapshot', () => { const result = { path: 'G:\\Images\\Cover.png' }; assert.equal(context.workspaceBridgeResult('downloadArtwork', result), result); });
 run('state-response-without-snapshot-is-rejected', () => assert.throws(() => context.workspaceBridgeResult('state', { path: 'file.png' })));
-run('steam-write-error-refreshes-durable-state', () => assert(source.includes("['commit', 'deleteFromSteam', 'refreshSteamArtwork'].includes(command)") && source.includes("applyLibrarySnapshot(await invoke('state'))")));
 run('steam-open-does-not-relabel-join-button', () => { assert(source.includes("const label = '点击加入';")); assert(!source.includes("const label = running === true ? '点击关闭Steam'")); assert(html.includes('点击加入 <span class="count-label">[已选0个]</span>')); });
 run('malformed-bridge-message-does-not-access-array-shape', () => {
   assert(source.includes('isWorkspaceRecord(event.data) ? event.data : {}'));
@@ -112,6 +111,9 @@ for (const name of ['normalizedUiPath', 'escapeHtml', 'initials', 'artworkMarkup
 const artworkBegin = source.indexOf('function artworkOverride(');
 const artworkEnd = source.indexOf('function artworkDropMarkup(', artworkBegin);
 vm.runInContext(source.slice(artworkBegin, artworkEnd), artworkContext);
+const artworkDraftStart = source.indexOf('function artworkDraftFromGame(');
+const artworkDraftEnd = source.indexOf('\nfunction ', artworkDraftStart + 1);
+vm.runInContext(source.slice(artworkDraftStart, artworkDraftEnd), artworkContext);
 const autoGame = () => ({ steam: { status: 'waiting-steam-verification', artworkPreview: {
   tall: { url: 'https://fixture.invalid/auto-cover.png', provider: 'playnite-igdb' },
   long: { url: 'https://fixture.invalid/auto-long.png', provider: 'baidu-image' },
@@ -119,12 +121,37 @@ const autoGame = () => ({ steam: { status: 'waiting-steam-verification', artwork
 } } });
 run('no-steamid-igdb-and-baidu-artwork-is-visible', () => { const game = autoGame(); for (const slot of ['cover', 'long', 'wallpaper']) assert.equal(artworkContext.artworkEntry(game, slot).priority, 'automatic'); assert.match(artworkContext.artworkMarkup(game, 'Fixture'), /<img/); });
 run('manual-file-cover-wins-grid-and-editor', () => { const game = autoGame(); game.override = { cover: { portableFile: 'G:\\Fixture\\data\\manual.png', file: 'G:\\OldJob\\gone.png' } }; assert.equal(artworkContext.artworkEntry(game, 'cover').priority, 'manual'); assert.match(artworkContext.artworkMarkup(game, 'Fixture'), /manual.png/); });
+run('verified-same-choice-original-wins-in-list-and-editor-without-changing-the-saved-path', () => {
+  const game = autoGame();
+  const cover = { file: 'G:\\Original\\chosen.png', portableFile: 'G:\\Fixture\\data\\broken.png', updatedAt: 42 };
+  game.override = { cover, artworkProtection: { cover: 'manual' } };
+  game.steam.artworkPreview.tall = { provider: 'manual-override', source: 'manual', portableFile: 'G:\\Fixture\\data\\recovered.png', manualRecovery: { ...cover } };
+  assert.match(artworkContext.artworkMarkup(game, 'Fixture'), /recovered.png/);
+  const slot = artworkContext.artworkDraftFromGame(game).cover;
+  assert.match(artworkContext.artworkPreviewUrl(slot.previewAsset || slot.asset), /recovered.png/);
+  assert.equal(slot.asset.path, cover.file);
+  assert.equal(slot.asset.portableFile, cover.portableFile);
+  game.override.cover.updatedAt++;
+  assert.match(artworkContext.artworkMarkup(game, 'Fixture'), /broken.png/);
+  assert.equal(artworkContext.artworkDraftFromGame(game).cover.previewAsset, undefined);
+  game.override.artworkProtection.cover = 'deleted';
+  assert.equal(artworkContext.artworkEntry(game, 'cover'), null);
+  assert.equal(artworkContext.artworkDraftFromGame(game).cover.state, 'deleted');
+});
 run('manual-cover-does-not-hide-automatic-background', () => { const game = autoGame(); game.override = { cover: { url: 'https://fixture.invalid/manual.png' } }; assert.equal(artworkContext.artworkEntry(game, 'wallpaper').priority, 'automatic'); assert.equal(artworkContext.artworkEntry(game, 'long').priority, 'automatic'); });
 run('manual-wallpaper-does-not-hide-automatic-cover', () => { const game = autoGame(); game.override = { wallpaper: { url: 'https://fixture.invalid/manual.png' } }; assert.equal(artworkContext.artworkEntry(game, 'cover').priority, 'automatic'); assert.equal(artworkContext.artworkEntry(game, 'wallpaper').priority, 'manual'); });
 run('manual-deletion-wins-over-stale-manual-and-auto-assets', () => { const game = autoGame(); game.override = { cover: { url: 'https://fixture.invalid/manual.png' }, artworkProtection: { cover: 'deleted' } }; assert.equal(artworkContext.artworkEntry(game, 'cover'), null); assert.doesNotMatch(artworkContext.artworkMarkup(game, 'Fixture'), /<img/); });
 run('missing-manual-file-falls-back-to-automatic-preview', () => { const game = autoGame(); game.override = { cover: { available: false, portableFile: 'G:\\Fixture\\data\\missing.png' }, artworkProtection: { cover: 'manual' } }; assert.equal(artworkContext.artworkEntry(game, 'cover').priority, 'automatic'); });
 run('automatic-preview-wins-over-initials', () => assert.match(artworkContext.artworkMarkup(autoGame(), 'Fixture'), /auto-cover.png/));
 run('no-image-uses-initials-without-throwing', () => { assert.equal(artworkContext.artworkEntry({}, 'cover'), null); assert.equal(artworkContext.artworkMarkup({}, 'Fixture Game'), 'FG'); });
+run('same-path-steam-grid-artwork-uses-the-current-revision', () => {
+  const copy = { portableFile: String.raw`G:\Fixture\data\cover.png`, provider: 'steam-grid-existing' };
+  const before = artworkContext.artworkPreviewUrl({ ...copy, previewRevision: '7-1-1-2-3' });
+  const after = artworkContext.artworkPreviewUrl({ ...copy, previewRevision: '7-2-1-3-3' });
+  assert.match(before, /[?]v=7-1-1-2-3$/);
+  assert.match(after, /[?]v=7-2-1-3-3$/);
+  assert.match(artworkContext.artworkPreviewUrl({ ...copy, updatedAt: 200 }), /[?]v=200$/);
+});
 run('portable-local-copy-wins-over-dead-download-url', () => assert.match(artworkContext.artworkPreviewUrl({ portableFile: 'G:\\Fixture\\data\\saved.png', url: 'https://fixture.invalid/dead.png' }), /steam-library-data.localhost\/saved.png/));
 run('legacy-manual-artwork-uses-the-same-priority', () => { const game = autoGame(); game.override = { artwork: { cover: { url: 'https://fixture.invalid/legacy.png' } } }; assert.match(artworkContext.artworkMarkup(game, 'Fixture'), /legacy.png/); });
 run('artwork-source-priority-1000-slot-combinations', () => {
@@ -176,6 +203,7 @@ const mergeBegin=source.indexOf('function defaultSelectedDirectories('),mergeEnd
 assert(mergeBegin>=0&&mergeEnd>mergeBegin,'Missing production library merge boundaries');
 vm.runInContext(source.slice(mergeBegin,mergeEnd),mergeContext);
 mergeContext.isBuiltinExcludedSteamTool=context.isBuiltinExcludedSteamTool;
+mergeContext.isWorkspaceRecord=context.isWorkspaceRecord;
 for(const name of ['formalSteamAppId','confirmedMediaAppId','pageSelectable','pageSelectionKeys','isPageSelected']){
  const line=source.split(/\r?\n/).find(value=>value.startsWith('function '+name+'('));assert(line,'Missing production '+name);
  if(name==='pageSelectionKeys'){const begin=source.indexOf('function pageSelectionKeys('),end=source.indexOf('\nfunction defaultPageKeys(',begin);assert(end>begin);vm.runInContext(source.slice(begin,end),mergeContext);}else vm.runInContext(line,mergeContext);
@@ -224,7 +252,7 @@ const legacyLookupMetrics=[];
 const lookupScope=callback=>typeof mergeContext.withLibraryPathLookups==='function'?mergeContext.withLibraryPathLookups(callback):callback();
 run('legacy-path-override-and-identity-lookups-have-linear-batch-work',()=>{
  const state=mergeFixture(400);state.gameMedia.entries={};state.manualOverrides.items={};state.resolvedIdentities={};
- for(let i=0;i<400;i++){const exe=state.library.games[i].primaryExecutable;state.manualOverrides.items[exe.toUpperCase().replaceAll('/','\\')+'\\']={name:'Manual '+i};state.resolvedIdentities['legacy-'+i]={executable:exe,formalName:'Resolved '+i};}
+ for(let i=0;i<400;i++){const exe=state.library.games[i].primaryExecutable;state.manualOverrides.items[exe.toUpperCase().replaceAll('/','\\')+'\\']={name:'Manual '+i};state.resolvedIdentities['legacy-'+i]={executable:exe,steamAppId:state.steamPlan.items[i].appId,formalName:'Resolved '+i};}
  mergeContext.snapshot=state;mergeContext.pathWork=0;const started=performance.now(),games=mergeContext.mergedGames();legacyLookupMetrics.push({games:400,pathNormalizations:mergeContext.pathWork,elapsedMs:performance.now()-started});
  assert(games.every((game,i)=>game.override.name==='Manual '+i&&game.resolvedIdentity.formalName==='Resolved '+i));assert(mergeContext.pathWork<=400*30,'Historical path spelling still makes every lookup scan the inventory');
 });
@@ -266,6 +294,149 @@ run('changed-primary-does-not-inherit-old-directory-plan-or-media',()=>{
 run('directory-plan-without-an-executable-retains-legacy-display-fallback',()=>{
  const state=mergeFixture(1);delete state.steamPlan.items[0].primaryExecutable;mergeContext.snapshot=state;assert.equal(mergeContext.mergedGames()[0].steam.appId,1000);
 });
+function ownedDirectoryAliasFixture(){
+ const state=mergeFixture(1),game=state.library.games[0],row=state.steamPlan.items[0],old=game.gameDirectory;
+ game.gameDirectory=old+'/bin';game.primaryExecutable=old+'/bin/game.exe';
+ game.alternateGameDirectories=[old.toUpperCase().replaceAll('/','\\')+'\\',old];
+ Object.assign(row,{primaryExecutable:game.primaryExecutable,status:'already-in-steam',shortAppId:'3221225473',longAppId:'13835058059610685440'});
+ state.gameMedia.entries={};
+ return {state,game,row,old};
+}
+run('steam-card-conflict-blocks-selection-without-clearing-store-identity',()=>{
+ const state=mergeFixture(2),first=state.library.games[0],row=state.steamPlan.items[0];
+ Object.assign(row,{identityStatus:'verified',steamVerificationStatus:'steam-verified',status:'shortcut-id-conflict'});
+ state.config.manualBuckets={[mergeContext.keyFor(first)]:{bucket:'not-in-steam'}};
+ const matches=mergeContext.librarySidebarMatches;
+ mergeContext.librarySidebarMatches=()=>true;
+ try {
+  mergeContext.snapshot=state;
+  for(const status of ['shortcut-id-conflict','shortcut-id-collision']) {
+   row.status=status;
+   const conflict=mergeContext.mergedGames()[0];
+   assert.equal(mergeContext.confirmedMediaAppId(conflict),'1000');
+   assert.equal(mergeContext.category(conflict),'unclassified');
+   assert.equal(mergeContext.pageSelectable(conflict,'unclassified'),false);
+   mergeContext.activeTab='unclassified';mergeContext.selectedCategoryDirectories.unclassified=new Set([mergeContext.keyFor(first)]);
+   assert.equal(mergeContext.selectedCommitDirectories().length,0);
+  }
+  row.status='ready-to-add';mergeContext.activeTab='not-in-steam';mergeContext.selectedGameDirectories=null;
+  assert(mergeContext.selectedCommitDirectories().includes(mergeContext.keyFor(first)));
+ } finally {
+  mergeContext.activeTab='not-in-steam';mergeContext.selectedCategoryDirectories.unclassified=new Set();
+  mergeContext.librarySidebarMatches=matches;
+ }
+});
+run('confirmed-directory-alias-keeps-owned-card-and-current-selection',()=>{
+ const {state,game,row}=ownedDirectoryAliasFixture();
+ const before=JSON.stringify(state);mergeContext.snapshot=normalize(state,{});const card=mergeContext.mergedGames()[0];
+ assert.equal(card.steam.status,'already-in-steam');assert.equal(mergeContext.category(card),'in-steam');
+ assert.equal(card.steam.shortAppId,row.shortAppId);assert.equal(card.steam.longAppId,row.longAppId);
+ assert.equal(mergeContext.keyFor(card),mergeContext.normalizedUiPath(game.gameDirectory));assert.equal(JSON.stringify(state),before);
+});
+for (const variant of ['no-alias','other-exe','pending','native-source','new-plan','new-conflict','duplicate-source','duplicate-claim','live-source','two-old-cards','host-merged-plan']) {
+ run(`directory-alias-does-not-borrow-${variant}`,()=>{
+  const {state,game,row,old}=ownedDirectoryAliasFixture();
+  if(variant==='no-alias')delete game.alternateGameDirectories;
+  if(variant==='other-exe')row.primaryExecutable=old+'/different.exe';
+  if(variant==='pending')row.status='ready-to-add';
+  if(variant==='native-source')row.steamNative=true;
+  if(variant==='new-plan'||variant==='new-conflict')state.steamPlan.items.push({...row,gameDirectory:game.gameDirectory,shortAppId:undefined,status:variant==='new-plan'?'ready-to-add':'shortcut-id-conflict'});
+  if(variant==='duplicate-source')state.steamPlan.items.push({...row,shortAppId:'3221225474'});
+  if(variant==='duplicate-claim')state.library.games.push({...game,gameDirectory:old+'/runtime',directoryName:'Second claim'});
+  if(variant==='live-source')state.library.games.push({...game,gameDirectory:old,primaryExecutable:old+'/other.exe',directoryName:'Other game'});
+  if(variant==='two-old-cards'){game.alternateGameDirectories.push(old+'/another');state.steamPlan.items.push({...row,gameDirectory:old+'/another',shortAppId:'3221225474'});}
+  if(variant==='host-merged-plan')row.alternateGameDirectories=[game.gameDirectory];
+  mergeContext.snapshot=variant==='duplicate-claim'?state:normalize(state,{});const card=mergeContext.mergedGames().find(item=>item.gameDirectory===game.gameDirectory);
+  assert(!['already-in-steam','added-to-steam'].includes(card.steam.status));assert.equal(card.steam.shortAppId,undefined);
+  if(variant==='new-plan'||variant==='new-conflict')assert.equal(card.steam.status,variant==='new-plan'?'ready-to-add':'shortcut-id-conflict');
+ });
+}
+function manualRefreshFixture() {
+  let listener, invokeCount=0, refreshCount=0;
+  const notices=[], requests=[];
+  const button={disabled:false,classList:{toggle(){}},setAttribute(){}};
+  const labels={'#refresh-artwork-button':button,'#refresh-artwork-label':{}};
+  const fixture=vm.createContext({
+    window:{chrome:{webview:{addEventListener(type,callback){assert.equal(type,'message');listener=callback;}}}},
+    isWorkspaceRecord:context.isWorkspaceRecord,snapshot:{dataRoot:'D:/Fixture'},
+    silentRefreshEpoch:0,silentRefreshClosed:false,manualRefreshProgress:{phase:'idle',current:0,total:0},manualRefreshOwner:null,
+    libraryNotice:{},busyOwner:null,cancelInFlight:false,
+    $(id){return labels[id];},clearNotice(){},
+    setBusy(visible,title,detail,owner){fixture.busyOwner=visible?owner:null;},
+    invoke(command){assert.equal(command,'prepare');++invokeCount;return new Promise((resolve,reject)=>requests.push({resolve,reject}));},
+    preserveNewerEditorMedia(value){return value;},libraryRenderAllowed(){return false;},silentRenderPending:false,
+    scheduleCardOperationState(){},scheduleSilentRefresh(){++refreshCount;},
+    setScrapeProgressToast(){},finishScrapeProgressToast(message){notices.push(message);},
+    showNotice(message){notices.push(message);},showError(error){notices.push(error.message);}
+  });
+  vm.runInContext(normalizedPathSource,fixture);
+  const load=(start,end,includeEnd=false)=>{const a=source.indexOf(start),b=source.indexOf(end,a+start.length);assert(a>=0&&b>a);vm.runInContext(source.slice(a,b+(includeEnd?end.length:0)),fixture);};
+  load('function renderArtworkRefreshControl(', '\nfunction ');
+  load('function scrapeProgressText(', '\nfunction ');
+  load('async function startNonBlockingRefresh(', '\nasync function openLibraryView(');
+  load('function captureSteamActionContext(', '\nfunction closeSteamCommit(');
+  load("window.chrome.webview.addEventListener('message', event => {", '\n});',true);
+  return {
+    start:()=>fixture.startNonBlockingRefresh(),
+    emit(event, fields={}, mode='manual-refresh'){listener({data:{event,scrape:{mode,batchId:'fixture-batch',items:{}},...fields}});},
+    reply(queued=false){requests.shift().resolve({dataRoot:'D:/Fixture',scrape:{batchId:'ack-snapshot'},scrapeRequest:{started:!queued,queued}});},
+    fail(){requests.shift().reject(Error('prepare acknowledgement lost'));},
+    get phase(){return fixture.manualRefreshProgress.phase;},get progress(){return fixture.manualRefreshProgress;},
+    get disabled(){return button.disabled;},get batch(){return fixture.snapshot.scrape.batchId;},
+    get invokes(){return invokeCount;},get refreshes(){return refreshCount;},notices
+  };
+}
+for(const [event,phase,fields] of [
+  ['scrape-queue-started','running',{total:5}],
+  ['scrape-progress','running',{current:2,total:5,round:2,roundCurrent:1,roundTotal:3}],
+  ['scrape-complete','completed',{current:0,total:0}],
+  ['scrape-paused','paused',{current:1,total:4}],
+  ['scrape-error','failed',{error:'fixture early error'}]
+]){
+  const name=`manual-refresh-event-survives-late-prepare-${event}`;
+  try{
+    const f=manualRefreshFixture(),task=f.start();
+    assert.equal(f.phase,'starting');f.emit(event,fields);assert.equal(f.phase,phase);
+    f.reply();await task;
+    assert.equal(f.phase,phase);assert.equal(f.batch,'fixture-batch');assert.equal(f.disabled,phase==='running');
+    if(event==='scrape-progress')assert.equal(f.progress.current,2);
+    if(event==='scrape-complete'){
+      assert.equal(f.refreshes,1);assert.match(f.notices.at(-1),/没有需要处理/);
+      const retry=f.start();assert.equal(f.invokes,2);f.reply(true);await retry;assert.equal(f.phase,'queued');
+    }
+    reports.push({name,passed:true});
+  }catch(error){reports.push({name,passed:false,error:error.message});}
+}
+for(const completed of [false,true]){
+  const name=completed?'manual-refresh-terminal-survives-acknowledgement-failure':'manual-refresh-acknowledgement-failure-reenables-button';
+  try{
+    const f=manualRefreshFixture(),task=f.start();if(completed)f.emit('scrape-complete',{current:0,total:0});
+    f.fail();await task;assert.equal(f.phase,completed?'completed':'failed');assert.equal(f.disabled,false);
+    reports.push({name,passed:true});
+  }catch(error){reports.push({name,passed:false,error:error.message});}
+}
+for(const command of ['commit','deleteFromSteam','refreshSteamArtwork']){
+  const name=`steam-write-error-refreshes-durable-state-${command}`;
+  try{
+    const calls=[],writes=[],errors=[],fixture=vm.createContext({
+      snapshot:{dataRoot:'D:/Fixture'},busyOwner:null,silentRefreshEpoch:0,silentRefreshClosed:false,
+      cancelInFlight:false,libraryNotice:{},notice:{},
+      clearNotice(){},setBusy(visible,title,detail,owner){fixture.busyOwner=visible?owner:null;},
+      async invoke(request){calls.push(request);if(request===command)throw Error('fixture write failure');return {dataRoot:'D:/Fixture',committedAccounts:1};},
+      libraryRenderAllowed(){return false;},applyLibrarySnapshot(state,options){writes.push([state.committedAccounts,options.deferRender]);},
+      $(id){assert.equal(id,'#library-view');return {classList:{contains(){return false;}}};},
+      showSteamAddNotice(text,isError){errors.push([text,isError]);},showError(error){errors.push([error.message,true]);}
+    });
+    vm.runInContext(normalizedPathSource,fixture);
+    for(const [start,end] of [['async function runBusy(', '\nasync function startNonBlockingRefresh('],['function captureSteamActionContext(', '\nfunction admitWorkspaceActionReply(']]){
+      const a=source.indexOf(start),b=source.indexOf(end,a+start.length);assert(a>=0&&b>a);vm.runInContext(source.slice(a,b),fixture);
+    }
+    assert.equal(await fixture.runBusy(command,'Fixture',''),false);
+    assert.deepEqual(calls,[command,'state']);assert.deepEqual(writes,[[1,true]]);
+    assert.deepEqual(errors,[['fixture write failure',true]]);assert.equal(fixture.busyOwner,null);
+    reports.push({name,passed:true});
+  }catch(error){reports.push({name,passed:false,error:error.message});}
+}
 const report = { manualIdentityFeedback, legacyLookupMetrics, mergeMetrics, allPassed: reports.every(test => test.passed), caseCount: reports.length, fuzzCombinationCount: 1000, artworkPriorityCombinationCount: 1000, cases: reports, realSteamFilesModified: false };
 const build = path.resolve(root, '../../Build');
 const output = path.resolve(process.argv[2] || path.join(build, 'CustomSteamLibrary/ui-datachain-summary.json'));

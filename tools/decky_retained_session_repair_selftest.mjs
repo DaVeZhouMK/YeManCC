@@ -357,8 +357,11 @@ static const auto actualMainCleanupDispatch=[](const std::function<bool()>& befo
  return ${compiledCleanupDispatch};
 }(std::function<bool()>{});
 namespace lifecycleServiceFixture {
-struct RuntimeState {bool enabled=true,steamKnown=true,steamRunning=true;DWORD pid=0;std::string phase="frontend-attached",reason="retained-frontend-connected";};
-struct RuntimePort {RuntimeState state;std::atomic<unsigned> connectionWakes{0};std::function<bool()> ownerWake;RuntimeState snapshot()const{return state;}bool ownsLiveProcess(HANDLE process)const{return process&&WaitForSingleObject(process,0)==WAIT_TIMEOUT;}bool requestConnectionCheck(){if(ownerWake&&!ownerWake())return false;++connectionWakes;return true;}bool requestLaunchAdmissionRefresh(bool retainedFrontendVerified=false,ymcc::deckysidebar::AdmissionRefreshReceipt* receipt=nullptr){if(receipt)*receipt={};return !state.pid&&!(retainedFrontendVerified&&state.phase=="frontend-attached"&&state.reason=="retained-frontend-connected");}};
+struct RuntimeState {bool enabled=true,steamKnown=true,steamRunning=true;DWORD pid=0;std::string phase="frontend-attached",reason="retained-frontend-connected";std::optional<ULONGLONG> connectionExhaustedAtPower;};
+struct RuntimePort {RuntimeState state;std::atomic<unsigned> connectionWakes{0};std::function<bool()> ownerWake;RuntimeState snapshot()const{return state;}
+ // This lifecycle consumer does not drive the Runtime exhaustion ladder.
+ bool exhaustedHealthReadsFor(const std::string&,ULONGLONG)const{return false;}
+ bool ownsLiveProcess(HANDLE process)const{return process&&WaitForSingleObject(process,0)==WAIT_TIMEOUT;}bool requestConnectionCheck(bool waitingForPublicationOnly=false){if(waitingForPublicationOnly||(ownerWake&&!ownerWake()))return false;++connectionWakes;return true;}bool requestLaunchAdmissionRefresh(bool retainedFrontendVerified=false,ymcc::deckysidebar::AdmissionRefreshReceipt* receipt=nullptr){if(receipt)*receipt={};return !state.pid&&!(retainedFrontendVerified&&state.phase=="frontend-attached"&&state.reason=="retained-frontend-connected");}};
 struct SessionPort {ymcc::steamsession::Session value;auto sessionSnapshot()const{return value;}auto identitySnapshot()const{return fixtureSteamIdentity(value);}bool requestIdentityRefresh(){return true;}};
 struct ModePort {Json value;ymcc::steamui::ModeObserver* actual=nullptr;mutable ymcc::steamsession::Session lastRequested;mutable std::function<void()> afterSnapshot;Json snapshot(const ymcc::steamsession::Session& session,ymcc::steamui::ModeCacheMiss* miss=nullptr,ymcc::steamui::ModeCacheTiming* timing=nullptr)const{lastRequested=session;if(miss)*miss={};if(timing)*timing={};auto result=actual?actual->snapshot(session,miss,timing):value;auto callback=afterSnapshot;afterSnapshot={};if(callback)callback();return result;}};
 static void deckySidebarAdmissionWakeDiagnostic(ymcc::deckysidebar::AdmissionRefreshReceipt){} // This fixture has no native log writer.
@@ -370,7 +373,8 @@ static std::atomic<bool> g_exitRequested{false};static std::atomic<PowerLifecycl
 static unsigned long long power=1;static auto currentPowerGeneration(){return power;}
 static ymcc::deckyupdate::Recovery g_deckyUpdateRecovery;
 static ymcc::deckyupdate::ManualBaseline g_deckyManualBaseline;
-struct BrokerPort {Json value={{"active",true},{"connected",true},{"runId",std::string(32,'c')},{"connection","1"}};ymcc::deckymirror::Broker* actual=nullptr;Json status()const{return actual?actual->status():value;}bool reply(const std::string& conn,const Json& message,const std::function<bool()>& owner={}){return actual&&actual->reply(conn,message,owner);}};
+struct BrokerPort {Json value={{"active",true},{"connected",true},{"runId",std::string(32,'c')},{"connection","1"}};ymcc::deckymirror::Broker* actual=nullptr;Json status()const{return actual?actual->status():value;}bool reply(const std::string& conn,const Json& message,const std::function<bool()>& owner={}){return actual&&actual->reply(conn,message,owner);}
+ std::optional<ULONGLONG> authenticatedPeerTick(){if(actual)return actual->authenticatedPeerTick();return value.value("active",false)&&value.value("connected",false)?std::optional<ULONGLONG>{1}:std::nullopt;}};
 struct MirrorCostPort{std::atomic<unsigned> replies{0};void reply(const Json&,ULONGLONG){++replies;}};static MirrorCostPort g_deckyCostContext;
 static BrokerPort g_deckyMirrorBroker;
 // Boot HUD ownership is outside this consumer. Refuse scoped writes; ordinary mirror replies have no borrowed boot owner.
@@ -557,7 +561,27 @@ ${exitLeaf}
   });
  }))return workerExit;
  std::set<std::string> selectedCases;for(int i=2;i<argc;++i)selectedCases.insert(argv[i]);
- Json declaredCases=Json::array(),cases=Json::array(),upgradeActions=Json::array(),cleanupActions=Json::array(),workerResults=Json::array();auto check=[&](const char* name,auto run){declaredCases.push_back(name);if(argc>2&&!selectedCases.contains(name))return;const auto caseStarted=std::chrono::steady_clock::now();try{run();cases.push_back({{"name",name},{"pass",true}});}catch(const std::exception& e){cases.push_back({{"name",name},{"pass",false},{"error",e.what()}});}cases.back()["elapsedMs"]=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-caseStarted).count();};
+ Json declaredCases=Json::array(),cases=Json::array(),upgradeActions=Json::array(),cleanupActions=Json::array(),workerResults=Json::array();
+ const auto suiteStarted=std::chrono::steady_clock::now();
+ const auto check=[&](const char* name,auto run){
+  declaredCases.push_back(name);if(argc>2&&!selectedCases.contains(name))return;
+  const std::string_view label{name};
+  const bool trace=label=="production recovery window accepts a real reply after the old 3.2 second cutoff"||
+   label=="native managed receipt continues ordinary same-Steam hosts only after completed backend lifecycle"||
+   label=="actual owned backend confirmation borrows bounded Runtime waits after an early ready receipt";
+  const auto mark=[&](const char* phase,Json details){
+   if(!trace)return;
+   details["case"]=name;details["phase"]=phase;
+   details["suiteElapsedMs"]=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-suiteStarted).count();
+   std::cout<<"RETAINED_NATIVE_TIMING "<<details.dump()<<std::endl;
+  };
+  if(trace)mark("begin",Json::object());
+  const auto caseStarted=std::chrono::steady_clock::now();
+  try{run();cases.push_back({{"name",name},{"pass",true}});}catch(const std::exception& e){cases.push_back({{"name",name},{"pass",false},{"error",e.what()}});}
+  const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-caseStarted).count();
+  cases.back()["elapsedMs"]=elapsed;
+  if(trace)mark("end",{{"elapsedMs",elapsed},{"pass",cases.back().at("pass")}});
+ };
  auto need=[](bool value,const char* reason){if(!value)throw std::runtime_error(reason);};
  const auto initial=Json{{"enabled",true},{"pid",0u},{"steamKnown",true},{"steamRunning",true},{"phase","unavailable"},{"reason","mirror-bootstrap-session-changed"},{"revision",7u}};
  check("field failure preserves manual availability without admitting other failures",[&]{need(repairable(initial),"ROGX session rejection hides manual repair");for(const auto& [key,value]:std::vector<std::pair<std::string,Json>>{{"enabled",false},{"pid",5u},{"steamKnown",false},{"steamRunning",false},{"phase","failed"},{"reason","resource-hash-mismatch"}}){auto bad=initial;bad[key]=value;need(!repairable(bad),"unrelated failure admitted");}});
@@ -833,10 +857,31 @@ ${exitLeaf}
   for(int n=0;n<5;++n){arm();currentSession.account=0;mode["deckyAccountWatchAvailable"]=true;mode["observedAccount"]=9u;
    if(n==0)mode["deckyAccountWatchAvailable"]=false;if(n==1)mode.erase("observedAccount");if(n==2)mode["observedAccount"]=0u;if(n==3)mode["observedAccount"]="9";if(n==4)mode["observedAccount"]=4294967296ull;
    AutomaticRepair a;ManualRepair r;escalate(a,r);need(gentle==0&&cleanupDispatches==0&&reservations==0&&a.nextTimeout(now)==0xfffffffful,"uncorroborated offline identity spent recovery allowance");}});
- check("registry account and verified current UI conflict park instead of accumulating failures",[&]{
-  arm();mode["observedAccount"]=10u;mode["deckyAccountWatchAvailable"]=true;AutomaticRepair a;ManualRepair r;escalate(a,r);
-  need(gentle==0&&cleanupDispatches==0&&reservations==0,"account transition accumulated cleanup failures under stale registry identity");
-  currentSession.account=10;now+=30000;a.observe(r,deps);need(gentle==1&&a.snapshot(now).value("gentleAttempts",0u)==1,"verified converged account did not restart its gentle episode");});
+ check("registry conflict accepts only verified current UI and preserves its own recovery grace",[&]{
+  for(unsigned variant=0;variant<3;++variant){arm();mode["observedAccount"]=10u;
+   if(variant==0)mode["deckyAccountWatchAvailable"]=false;
+   if(variant==1)mode["pid"]=currentSession.pid+1;
+   if(variant==2)mode["birth"]=std::to_string(currentSession.created+1);
+   AutomaticRepair denied;ManualRepair repair;escalate(denied,repair);
+   need(gentle==0&&cleanupDispatches==0&&reservations==0&&denied.nextTimeout(now)==0xfffffffful,
+    "unverified conflicting account started recovery or spent its allowance");}
+  arm();AutomaticRepair a;ManualRepair r;a.observe(r,deps);now+=30000;a.observe(r,deps);
+  need(gentle==2&&cleanupDispatches==0&&reservations==0,"old account debt control did not reach both gentle steps");
+  mode["observedAccount"]=10u;now+=30000;a.observe(r,deps);
+  const auto selected=ymcc::deckysession::resolve(currentSession,mode);
+  need(selected.fromUi&&selected.value==10u&&currentSession.account!=10u,"stale registry displaced exact current UI proof");
+  need(gentle==3&&a.snapshot(now).value("gentleAttempts",0u)==1&&a.nextTimeout(now)==30000&&cleanupDispatches==0&&reservations==0,
+   "verified UI account inherited stale registry debt or lost its first grace");
+  currentSession.account=10;now+=29999;a.observe(r,deps);
+  need(gentle==3&&a.nextTimeout(now)==1&&cleanupDispatches==0&&reservations==0,"registry convergence reset or shortened the same-account grace");
+  ++now;a.observe(r,deps);
+  need(gentle==4&&a.snapshot(now).value("gentleAttempts",0u)==2&&a.nextTimeout(now)==30000&&cleanupDispatches==0&&reservations==0,
+   "converged account did not preserve its second full grace");
+  now+=29999;a.observe(r,deps);need(cleanupDispatches==0&&reservations==0,"final cleanup ran before the verified account's second grace ended");
+  ++now;a.observe(r,deps);
+  need(cleanupDispatches==1&&reservations==1&&cleanupActions.back().at("action").at("expectedAccount")==10u,
+   "final cleanup did not reserve and dispatch once for the verified account");
+  now+=30000;a.observe(r,deps);need(cleanupDispatches==1&&reservations==1,"same-Steam cleanup allowance was reused");});
  check("effective-account switch cannot replenish an already spent same-Steam final fuse",[&]{
   arm();AutomaticRepair a;ManualRepair r;escalate(a,r);need(cleanupDispatches==1&&reservations==1,"same-Steam spent-fuse control missing");
   currentSession.account=0;mode["observedAccount"]=10u;mode["deckyAccountWatchAvailable"]=true;escalate(a,r);
@@ -1042,6 +1087,11 @@ ${exitLeaf}
    const bool stayedSpent=gentle==count;deps.cleanupWorker={};need(stayedSpent,"uncertain cleanup refunded its budget because of an identity hint");}});
  deps.dispatch=oldDispatch;
  check("native managed receipt continues ordinary same-Steam hosts only after completed backend lifecycle",[&]{
+  const auto phaseStart=std::chrono::steady_clock::now();
+  const auto phase=[&](const char* name){
+   const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-phaseStart).count();
+   std::cout<<"RETAINED_MANAGED_PHASE "<<Json{{"phase",name},{"caseElapsedMs",elapsed}}.dump()<<std::endl;
+  };
   using namespace ymcc::deckyupdate;
   const auto oldHost=std::string("501:10001"),newHost=std::string("502:10002"),thirdHost=std::string("503:10003");
   auto observed=initialMode;observed["modeEpoch"]="managed-document-a:1";observed["deckyAccountWatchAvailable"]=true;observed["observedAccount"]=9u;
@@ -1064,7 +1114,7 @@ ${exitLeaf}
   // Automatic/ManualRepair and lifecycle service/actual private child/writer are
   // real. UI rebuild and durable reservation IO remain explicit fixture ports.
   {namespace f=lifecycleServiceFixture;auto live=session;live.pid=GetCurrentProcessId();live.created=cleanupworker::processBirth(GetCurrentProcess());need(live.created!=0,"same-host fixture birth missing");
-   f::BackendControl control;f::startFixtureBackendControl(control,need);
+   f::BackendControl control;f::startFixtureBackendControl(control,need);phase("backend-control-started");
    const auto nativeHost=cleanupworker::nativeHost(),loader=std::string(ymcc::deckyidentity::version);const auto baseline=Json{{"schemaVersion",1},{"extensions",{{"deckySidebar",{{"enabled",true}}}}},{"businessOpaque","preserve"}};
    auto view=initialMode;view["pid"]=live.pid;view["birth"]=std::to_string(live.created);view["modeEpoch"]="samehost-recovery-0:1";view["deckyAccountWatchAvailable"]=true;view["observedAccount"]=live.account;view["deckyUpdateResidue"]["loaderVersion"]=loader;
    // Existing schema operation, two strictly separated inspect shapes. An
@@ -1117,6 +1167,7 @@ ${exitLeaf}
    // Corrupt/partial/foreign history and lost readback results cannot refund
    // the old mutation. Synthetic Steam birth isolates each same original case
    // row; only the backend's PID/birth/path/session proof is actual Windows IO.
+   phase("three-recovery-cycles-complete");
    for(unsigned terminalVariant=0;terminalVariant<3;++terminalVariant){
     const auto beforeDoc="broker-before-recovery-"+std::to_string(terminalVariant),afterDoc="broker-after-recovery-"+std::to_string(terminalVariant);
     const bool expiredOriginal=terminalVariant!=0,lateReadable=terminalVariant!=2;
@@ -1150,6 +1201,11 @@ ${exitLeaf}
       negativeRows.push_back({{"variant",denied},{"wireReplyReceived",true},{"readyUnchanged",true},{"privateDispatches",0}});
       f::g_deckySidebarRuntime.state.enabled=true;f::g_deckySidebarRuntime.state.pid=f::fixtureBackendPid;
     }
+    const auto displayRun=boot.at("runId");
+    const Json displaySnapshot={{"revision",revision},{"runId",displayRun},{"ready",true},{"provenance",{{"kind","ymcc-native"},{"pid",GetCurrentProcessId()}}}};
+    const Json display={{"type","snapshot"},{"runId",displayRun},{"displayOnly",true},{"snapshot",displaySnapshot}};
+    need(f::actualNativeMirrorReply({{"connection",firstConnection},{"message",display}}).get<bool>()&&Json::parse(first.readFrame())==display,"optional display did not cross the actual broker");
+    need(f::deckySidebarSameManagedReady(priorReady,f::g_deckyManagedReady)&&priorReady.finished==f::g_deckyManagedReady.finished&&f::privateResults.empty(),"optional display armed managed ready before any native business receipt");
     scenario=5;first.sendFrame(Json{{"command","snapshot"},{"runId",boot.at("runId")}}.dump());const auto nativeReply=Json::parse(first.readFrame());need(actualBrokerClient::waitUntil([&]{return requests.load()==6;},1000),"native producer did not complete current ready callback");
     need(nativeReply.at("snapshot").value("ready",false)&&f::g_deckyManagedReady.connection==firstConnection&&!f::g_deckyManagedReady.finished,"actual broker/native producer failed to queue current ready");
     const auto readyBeforeStale=f::g_deckyManagedReady;auto stale=Json{{"connection","not-current"},{"message",nativeReply}};need(!f::actualNativeMirrorReply(stale).get<bool>(),"native producer bypassed actual broker connection rejection");
@@ -1190,10 +1246,11 @@ ${exitLeaf}
       f::g_deckySidebarRuntime.state={};cycleDisk=f::privateMain.at("deckyContextCleanup");f::g_deckyAutomaticRepair.observe(sameHostRepair,cycle);need(cycleGentle==gentleAtReceipt,"expired late proof refunded original uncertain write without native inspection");third.close();
     }
     second.close();f::g_deckyMirrorBroker.actual=nullptr;actualBroker.stop();const auto stopped=actualBroker.status();need(!stopped.value("active",true)&&!stopped.value("connected",true),"actual joint broker did not stop");
-    need(queuedAll&&requests==(lateReadable?7u:9u)&&f::g_deckyCostContext.replies==costBefore+(lateReadable?7u:9u),"native producer did not consume declared actual authenticated replies");
+    need(queuedAll&&requests==(lateReadable?7u:9u)&&f::g_deckyCostContext.replies==costBefore+(lateReadable?8u:10u),"native producer did not consume declared actual authenticated replies");
     workerResults.push_back({{"kind","actual-broker-terminal-readback-native-ready"},{"terminalVariant",terminalVariant},{"requests",requests.load()},{"acceptedSnapshots",requests.load()},{"deniedReadyRows",negativeRows},{"staleConnectionAndRunRefused",true},{"realConnectionChanged",true},{"originalObservationExpired",expiredOriginal},{"lateReadonlyInspectionSucceeded",expiredOriginal&&lateReadable},{"lateAllowanceExhaustedWithoutRearming",!lateReadable},{"activeOriginalWindowUnchanged",!expiredOriginal},{"lateOriginalWriteNotRearmed",true},{"nativeReplies",f::privateResults},{"originalConfirmNotReplayed",true},{"nextGentleAllowedOnlyAfterNativeReadback",true},{"brokerStopped",true},{"scope","Actual loopback broker/handshake/native IPC producer/queue/child/selector. Snapshot business provider, Steam/account/mode/time/Runtime ownership are explicit ports; not installed/physical acceptance."}});
    }
 
+   phase("broker-terminal-controls-complete");
    for(unsigned modeVariant=0;modeVariant<2;++modeVariant){
     const bool cancelBeforeSettled=modeVariant==1;
     const auto beforeDoc="mode-joint-before-"+std::to_string(modeVariant),afterDoc="mode-joint-after-"+std::to_string(modeVariant);
@@ -1526,7 +1583,9 @@ ${exitLeaf}
     lostReplyControls.push_back({{"variant",variant},{"inspectExpected",inspectExpected},{"businessBackupOnlyDifferencePositive",variant==12},{"nextGentleAllowed",variant==8||variant==11||variant==12||variant==20||variant==25||variant==30||variant==41||variant==42||variant==59||variant==64||variant==66||variant==76||variant==77||variant==80||variant==81||variant==82||variant==83||variant==87},{"privateReplies",f::privateResults}});
    }
    workerResults.push_back({{"kind","lost-confirm-readback-controls"},{"rows",lostReplyControls},{"scope","Actual private child write+read-only inspect; memory disk corruption/lost replies/native context ports, not real Steam/disk faults. Pending-parent proof and one lost readonly delivery recover within a fixed original window; explicit uncertain/mutating outcomes stay unresolved without mutation replay."}});
+   phase("lost-confirm-controls-complete");
    need(control.stop(),"never-resumed backend control was not terminated by its test Job");
+   phase("backend-control-stopped");
    workerResults.push_back({{"kind","same-host-three-cycles"},{"lostConfirmReplies",1},{"readOnlyReadbacks",1},{"backendControlStopped",true},{"backendControlEverResumed",false},{"backendControlOwnedHandles",0},{"gentleRequests",threeCycleGentle},{"cleanupDispatches",threeCycleDispatch},{"durableReservations",threeCycleReserve},{"actualPrivateReplies",threeCycleReplies},{"finalLedger",threeCycleLedger},{"scope","Actual orchestrators/service/private child/writer; modeled UI rebuild/reservation/files/account/backend proof"}});
    f::useActualPrivateChild=false;f::holdActualPrivateChild=false;f::captureManagedGuard=false;
   }
@@ -1762,6 +1821,19 @@ ${exitLeaf}
  });
  check("actual native lifecycle service rejects late document account OFF and power replies without IO storms",[&]{
   namespace f=lifecycleServiceFixture;using namespace ymcc::deckyupdate;
+  auto parkedSession=session;parkedSession.created+=99;f::g_steamSettingsObserver.value=parkedSession;
+  f::g_steamModeObserver.value=initialMode;
+  f::g_steamModeObserver.value["mode"]="desktop";
+  f::g_deckySidebarRuntime.state={};f::g_deckySidebarRuntime.state.phase="waiting-manual-steam";
+  f::g_deckySidebarRuntime.state.reason="steam-bigpicture-required";
+  f::g_exitRequested=false;f::g_powerLifecycle=f::PowerLifecycle::Ready;f::g_deckyUpdateRecovery.userEnable(parkedSession);
+  f::fileReads=f::dispatches=0;unsigned parkedModeReads=0;
+  for(unsigned i=0;i<64;++i){
+   f::g_steamModeObserver.afterSnapshot=[&]{++parkedModeReads;};
+   f::deckySidebarServiceManagedLifecycle();f::g_steamModeObserver.afterSnapshot={};
+  }
+  workerResults.push_back({{"kind","desktop-managed-inspection-idle"},{"callbacks",64},{"cachedModeReads",parkedModeReads},
+   {"fileReads",f::fileReads},{"dispatches",f::dispatches}});
   for(unsigned n=0;n<6;++n){
    auto selected=session;selected.created+=100+n;f::g_steamSettingsObserver.value=selected;
    f::g_steamModeObserver.value=initialMode;auto& view=f::g_steamModeObserver.value;
@@ -1780,6 +1852,7 @@ ${exitLeaf}
    need(calls==1&&f::dispatches==1&&f::fileReads==reads,"healthy event storm repeated native inspection or disk IO");
   }
   f::beforeReply={};
+  need(parkedModeReads==0,"confirmed desktop repeated managed-inspection cache reads without a repairable state");
  });
  check("actual owned backend confirmation borrows bounded Runtime waits after an early ready receipt",[&]{
   namespace f=lifecycleServiceFixture;
@@ -2302,6 +2375,22 @@ ${exitLeaf}
    if(lateVariant==3){
     need(readyRequests==2&&oldWakes==2&&!f::g_deckyManagedReady.finished,"native-ready publication gap lost its one late proof wake");
    }else need(f::backendReads==6&&f::dispatches==0&&f::g_deckyManagedReady.finished&&f::deckySidebarConnectionRecoveryTimeout()==INFINITE,"probe initial proof did not naturally exhaust the original bounded window");
+   if(lateVariant==0){
+    // Existing owner wakes can continue without a new native-ready revision.
+    unsigned cachedModeReads=0;const auto revision=f::g_deckyManagedReady.expiredRevision;
+    for(unsigned i=0;i<32;++i){
+     f::g_steamModeObserver.afterSnapshot=[&]{++cachedModeReads;};
+     f::deckySidebarServiceManagedLifecycle();
+     f::g_steamModeObserver.afterSnapshot={};
+    }
+    const bool stillEligible=f::g_deckyManagedReady.finished&&f::g_deckyManagedReady.backendExpired&&f::g_deckyManagedReady.expiredRevision==revision;
+    const Json idle{{"kind","expired-initial-proof-idle"},{"ownerCallbacks",32},{"cachedModeReads",cachedModeReads},{"lateEligible",stillEligible},
+     {"nativeRequests",readyRequests.load()},{"backendReads",f::backendReads},{"dispatches",f::dispatches}};
+    workerResults.push_back(idle);std::cout<<"EXPIRED_MANAGED_PROOF "<<idle.dump()<<std::endl;
+    need(cachedModeReads==0&&stillEligible&&readyRequests==1&&f::backendReads==6&&f::dispatches==0&&
+     f::g_deckySidebarRuntime.connectionWakes==oldWakes&&f::deckySidebarConnectionRecoveryTimeout()==INFINITE,
+     "expired initial proof reread mode without a new authenticated native-ready revision");
+   }
    if(lateVariant>=7){
     f::backendReady=true;deliver();f::deckySidebarServiceManagedLifecycle();
     workerResults.push_back({{"kind","unconfirmed-backend-does-not-grant-late"},{"lateVariant",lateVariant},{"nativeRequests",readyRequests.load()},{"nativeWakes",f::g_deckySidebarRuntime.connectionWakes.load()},{"backendReads",f::backendReads},{"dispatches",f::dispatches},{"absenceCertified",f::backendAbsenceCertified}});
@@ -2358,6 +2447,25 @@ ${exitLeaf}
   withdraw.join();need(withdrew.load()&&!revoked.value("ok",true)&&revoked.value("cleanupWorkerDestroyed",false)&&revoked.value("cleanupWorkerHandles",99u)==0&&revoked.value("cleanupWorkerProcesses",99u)==0,"shared publication withdrawal did not cancel and reclaim the actual lifecycle child");
   workerResults.push_back({{"kind","shared-lifecycle-revoked-after-entry"},{"actualPublicationUsed",true},{"result",revoked}});
 
+  for(const auto* row:{&result,static_cast<const Json*>(&inspectResult),&confirmed,&revoked}){
+   const auto logged=ymcc::deckydiag::record("managed-lifecycle",*row);
+   need(row->contains("cleanupWorkerTiming")&&logged.contains("cleanupWorkerTiming"),"actual lifecycle worker timing did not reach its original event");
+   const auto& timing=logged.at("cleanupWorkerTiming");
+   need(timing==row->at("cleanupWorkerTiming")&&timing.size()==3&&
+    timing.at("workMs").is_number_unsigned()&&timing.at("cleanupMs").is_number_unsigned()&&timing.at("childCpuMs").is_number_unsigned(),
+    "owned and reclaimed worker lost its typed elapsed/CPU measurements");
+  }
+  need(!cancelled.contains("cleanupWorkerTiming")&&!stopped.contains("cleanupWorkerTiming"),"pre-child refusal reported worker timing");
+  const Json poisoned={{"cleanupWorkerTiming",{{"workMs",17ull},{"cleanupMs","unknown"},{"childCpuMs",3600001ull},{"payload","private"}}}};
+  const auto filtered=ymcc::deckydiag::record("managed-lifecycle",poisoned);
+  need(!filtered.contains("cleanupWorkerTiming"),"incomplete phase pair passed managed timing filtering");
+  const Json partial={{"cleanupWorkerTiming",{{"workMs",17ull},{"cleanupMs",3ull},{"childCpuMs",3600001ull},{"payload","private"}}}};
+  const auto bounded=ymcc::deckydiag::record("managed-lifecycle",partial);
+  need(bounded.contains("cleanupWorkerTiming")&&bounded.at("cleanupWorkerTiming")==Json({{"workMs",17ull},{"cleanupMs",3ull}}),
+   "optional CPU was fabricated, out-of-range, or leaked a private field");
+  const auto other=ymcc::deckydiag::record("connection",confirmed);
+  need(!other.contains("cleanupWorkerTiming"),"private lifecycle timing escaped its original event");
+
  });
  for(const auto& name:selectedCases)if(std::find(declaredCases.begin(),declaredCases.end(),name)==declaredCases.end())cases.push_back({{"name",name},{"pass",false},{"error","unknown native case selection"}});
  if(cases.empty())cases.push_back({{"name","selection"},{"pass",false},{"error","empty native case selection"}});
@@ -2393,11 +2501,13 @@ ${exitLeaf}
  const env=Object.fromEntries(Object.entries(process.env).map(([k,v])=>[k.toUpperCase(),v]));Object.assign(env,{PATH:path.dirname(tools.compiler)+';'+process.env.SystemRoot+'/System32',INCLUDE:tools.include.join(';'),LIB:tools.lib.join(';'),CL:'',_CL_:'',LINK:'',_LINK_:''});
  const sdkSupplemental=[];for(const name of ['ws2tcpip.h','iphlpapi.h','iphlpapi.lib']){const dirs=name.endsWith('.h')?tools.include:tools.lib;const file=dirs.map(d=>path.join(d,name)).find(p=>fs.existsSync(p));assert(file,'Actual IP Helper SDK input missing '+name);sdkSupplemental.push({path:file,sha256:sha(fs.readFileSync(file)),bytes:fs.statSync(file).size});}
  fs.writeFileSync(path.join(out,'backend-sdk-supplemental-inputs.json'),JSON.stringify({rows:sdkSupplemental,scope:'Known actual added SDK header/import library pinned before/after compile. Original tool declaration remains independently validated; exact whole SDK/include closure is not claimed.'},null,2)+'\n');
- const exe=path.join(out,'steam.exe'),buildStartedAtUtc=new Date().toISOString(),buildStart=performance.now();const build=spawnSync(tools.compiler,['/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O2','/DNOMINMAX','/DUNICODE','/D_UNICODE','/I'+frozen,'/I'+path.join(root,'deps/json'),cpp,'/sourceDependencies',path.join(out,'source-dependencies.json'),'/Fo'+path.join(out,'retained-repair.obj'),'/Fe'+exe,'/link','advapi32.lib','user32.lib','shell32.lib','winhttp.lib','iphlpapi.lib','ws2_32.lib','bcrypt.lib','/verbose:lib'],{cwd:out,env,encoding:'utf8',windowsHide:true,timeout:60000});const buildElapsedMs=performance.now()-buildStart,buildEndedAtUtc=new Date().toISOString();fs.writeFileSync(path.join(out,'compile.log'),(build.stdout||'')+(build.stderr||'')+(build.error?.stack??''));fs.writeFileSync(path.join(out,'compile-process.json'),JSON.stringify({compiler:compilerPin,toolInputCount:declaration.artifactInputs.length,startedAtUtc:buildStartedAtUtc,endedAtUtc:buildEndedAtUtc,elapsedMs:buildElapsedMs,pid:build.pid??null,exitCode:build.status,signal:build.signal,error:build.error?.message??null,timeoutMs:60000},null,2)+'\n');assert.equal(build.status,0,'Native manual recovery compile failed: '+(build.error?.message??'')+(build.stdout??'')+(build.stderr??''));
+ // The generated single translation unit exceeds the standard COFF section limit.
+ const exe=path.join(out,'steam.exe'),buildStartedAtUtc=new Date().toISOString(),buildStart=performance.now();const build=spawnSync(tools.compiler,['/nologo','/std:c++20','/utf-8','/EHsc','/MT','/O2','/bigobj','/DNOMINMAX','/DUNICODE','/D_UNICODE','/I'+frozen,'/I'+path.join(root,'deps/json'),cpp,'/sourceDependencies',path.join(out,'source-dependencies.json'),'/Fo'+path.join(out,'retained-repair.obj'),'/Fe'+exe,'/link','advapi32.lib','user32.lib','shell32.lib','winhttp.lib','iphlpapi.lib','ws2_32.lib','bcrypt.lib','/verbose:lib'],{cwd:out,env,encoding:'utf8',windowsHide:true,timeout:60000});const buildElapsedMs=performance.now()-buildStart,buildEndedAtUtc=new Date().toISOString();fs.writeFileSync(path.join(out,'compile.log'),(build.stdout||'')+(build.stderr||'')+(build.error?.stack??''));fs.writeFileSync(path.join(out,'compile-process.json'),JSON.stringify({compiler:compilerPin,toolInputCount:declaration.artifactInputs.length,startedAtUtc:buildStartedAtUtc,endedAtUtc:buildEndedAtUtc,elapsedMs:buildElapsedMs,pid:build.pid??null,exitCode:build.status,signal:build.signal,error:build.error?.message??null,timeoutMs:60000},null,2)+'\n');assert.equal(build.status,0,'Native manual recovery compile failed: '+(build.error?.message??'')+(build.stdout??'')+(build.stderr??''));
  for(const row of sdkSupplemental)assert.equal(sha(fs.readFileSync(row.path)),row.sha256,'IP Helper SDK input changed during compile');
  // Whole-suite collection envelope: two real4s boundary cases plus backend/cleanup work measured9.992s.
  // Per-case recovery/stop assertions and the outer shared deadline are unchanged.
- const nativeCollectorTimeoutMs=selectedCases===null||selectedCases.length===availableCases.length?15000:10000;
+ // Several selected cases can share real waits; selection does not lower the collector ceiling.
+ const nativeCollectorTimeoutMs=15000;
  const nativeStartedAtUtc=new Date().toISOString(),nativeStart=performance.now();const nativeRun=spawnSync(exe,[path.join(out,'native.json'),...(selectedCases??[])],{encoding:'utf8',windowsHide:true,timeout:nativeCollectorTimeoutMs});const nativeElapsedMs=performance.now()-nativeStart,nativeEndedAtUtc=new Date().toISOString();fs.writeFileSync(path.join(out,'native.log'),(nativeRun.stdout||'')+(nativeRun.stderr||''));fs.writeFileSync(path.join(out,'native-process.json'),JSON.stringify({executable:exe,sha256:sha(fs.readFileSync(exe)),args:[path.join(out,'native.json'),...(selectedCases??[])],startedAtUtc:nativeStartedAtUtc,endedAtUtc:nativeEndedAtUtc,elapsedMs:nativeElapsedMs,pid:nativeRun.pid??null,exitCode:nativeRun.status,signal:nativeRun.signal,error:nativeRun.error?.message??null,timeoutMs:nativeCollectorTimeoutMs,previousCollectorCapMs:10000,budgetScope:'whole-native-suite-process'},null,2)+'\n');assert.equal(nativeRun.status,0,'Actual native manual recovery regression failed');
  const ui=[];if(selectedCases===null){
  const module={exports:{}};vm.runInNewContext(transformSync(fs.readFileSync(path.join(root,'src/bridge/deckySidebar.ts'),'utf8'),{loader:'ts',format:'cjs'}).code,{module,exports:module.exports,require:name=>{assert.equal(name,'./ipc');return {invoke(){throw Error('Unexpected real IPC')},on(){throw Error('Unexpected listener')}}}});const api=module.exports;

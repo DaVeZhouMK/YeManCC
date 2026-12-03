@@ -38,13 +38,18 @@ public:
         return session_.snapshot().phase == Phase::Detached && !read_ && !write_ &&
             device_ == INVALID_HANDLE_VALUE && !readEvent_ && !writeEvent_;
     }
-    void tick(std::uint64_t now, bool (*writePermission)() = nullptr, bool (*bindPermission)(const std::wstring&) = nullptr) {
+    void tick(std::uint64_t now, bool (*writePermission)() = nullptr, bool (*bindPermission)(const std::wstring&) = nullptr,
+              bool (*captureObservation)(sleeppower::SharedPowerV1&) noexcept = nullptr) {
         // Current selection/context retires old operations before their callbacks
         // can publish. CancelIoEx success is never treated as terminal completion.
         cancel();
-        service(read_, readOv_, readEvent_, true, now);
+        service(read_, readOv_, readEvent_, true, now, captureObservation);
         service(write_, writeOv_, writeEvent_, false, now);
-        session_.advance(now); cancel(); finalize();
+        sleeppower::SharedPowerV1 power;
+        if (captureObservation && !captureObservation(power)) power = {};
+        // The overlapped slot remains owned until service observes its terminal result.
+        if (read_ && session_.cancelReadFromOlderScope(power)) CancelIoEx(device_, &readOv_);
+        session_.advance(now, captureObservation ? &power : nullptr); cancel(); finalize();
         const auto state = session_.snapshot();
         if (state.phase == Phase::Detached && stopped() && session_.canBind(now) &&
             (!bindAttempted_ || now >= lastBindAttempt_ + Session::bindRetryMs)) {
@@ -52,8 +57,8 @@ public:
             bind(now, bindPermission);
         }
         if (session_.snapshot().phase != Phase::Live) return;
-        if (!read_) startRead(now);
-        if (session_.snapshot().phase == Phase::Live && !write_) startWrite(now, writePermission);
+        if (!read_) startRead(now, captureObservation);
+        if (session_.snapshot().phase == Phase::Live && !write_) startWrite(now, writePermission, captureObservation);
         cancel(); finalize();
     }
     Snapshot snapshot() const noexcept { return session_.snapshot(); }
@@ -69,7 +74,8 @@ private:
         if (wanted.write && write_ && device_ != INVALID_HANDLE_VALUE) CancelIoEx(device_, &writeOv_);
     }
     void service(std::optional<Operation>& operation, OVERLAPPED& overlap,
-                 HANDLE event, bool reading, std::uint64_t now) noexcept {
+                 HANDLE event, bool reading, std::uint64_t now,
+                 bool (*captureObservation)(sleeppower::SharedPowerV1&) noexcept = nullptr) noexcept {
         if (!operation) return;
         const DWORD waited = event ? WaitForSingleObject(event, 0) : WAIT_FAILED;
         if (waited != WAIT_OBJECT_0 && !HasOverlappedIoCompleted(&overlap)) {
@@ -85,7 +91,7 @@ private:
         }
         const auto completed = *operation; operation.reset();
         if (!success) lastError_ = error;
-        if (reading) (void)session_.completeRead(completed, success, bytes, now);
+        if (reading) (void)session_.completeRead(completed, success, bytes, now, captureObservation, error == ERROR_OPERATION_ABORTED);
         else (void)session_.completeWrite(completed, success, bytes, now);
     }
     void closeQuiescent() noexcept {
@@ -190,22 +196,27 @@ private:
         devicePath_ = std::move(selected);
         lastError_ = ERROR_SUCCESS;
     }
-    void startRead(std::uint64_t now) noexcept {
-        const auto operation = session_.beginRead();
+    void startRead(std::uint64_t now, bool (*captureObservation)(sleeppower::SharedPowerV1&) noexcept) noexcept {
+        sleeppower::SharedPowerV1 observationPower;
+        if (captureObservation && !captureObservation(observationPower)) observationPower = {};
+        const auto operation = session_.beginRead(observationPower);
         if (!operation) return;
         readOv_ = {}; readOv_.hEvent = readEvent_; read_ = operation;
         if (!ResetEvent(readEvent_)) { lastError_ = GetLastError(); const auto failed = *read_; read_.reset(); (void)session_.completeRead(failed, false, 0, now); return; }
         DWORD bytes = 0;
         if (ReadFile(device_, session_.readBuffer(), static_cast<DWORD>(session_.readSize()), &bytes, &readOv_)) {
-            const auto completed = *read_; read_.reset(); (void)session_.completeRead(completed, true, bytes, now);
+            const auto completed = *read_; read_.reset(); (void)session_.completeRead(completed, true, bytes, now, captureObservation);
         } else if (GetLastError() != ERROR_IO_PENDING) {
             lastError_ = GetLastError(); const auto completed = *read_; read_.reset();
             (void)session_.completeRead(completed, false, 0, now);
         }
     }
-    void startWrite(std::uint64_t now, bool (*writePermission)()) noexcept {
+    void startWrite(std::uint64_t now, bool (*writePermission)(),
+                    bool (*captureObservation)(sleeppower::SharedPowerV1&) noexcept) noexcept {
         if (writePermission && !writePermission()) return;
-        const auto operation = session_.beginWrite(now);
+        sleeppower::SharedPowerV1 power;
+        if (captureObservation && !captureObservation(power)) return;
+        const auto operation = session_.beginWrite(now, captureObservation ? &power : nullptr);
         if (!operation) return;
         writeOv_ = {}; writeOv_.hEvent = writeEvent_; write_ = operation;
         if (!ResetEvent(writeEvent_)) { lastError_ = GetLastError(); const auto failed = *write_; write_.reset(); (void)session_.completeWrite(failed, false, 0, now); return; }
@@ -213,6 +224,15 @@ private:
         if (writePermission && !writePermission()) {
             const auto withdrawn = *write_; write_.reset(); (void)session_.discardPreparedWrite(withdrawn); return;
         }
+        if (captureObservation) {
+            sleeppower::SharedPowerV1 current;
+            if (!captureObservation(current) || !sleeppower::samePowerRevocation(power, current)) {
+                write_.reset();
+                (void)session_.discardPreparedWrite(*operation);
+                return;
+            }
+        }
+        if (captureObservation) session_.commitPreparedWrite(power, now);
         if (WriteFile(device_, session_.writeBuffer(), static_cast<DWORD>(session_.writeSize()), &bytes, &writeOv_)) {
             const auto completed = *write_; write_.reset(); (void)session_.completeWrite(completed, true, bytes, now);
         } else if (GetLastError() != ERROR_IO_PENDING) {

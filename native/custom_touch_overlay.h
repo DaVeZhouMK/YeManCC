@@ -3,6 +3,7 @@
 // its existing UI thread; the existing BUS consumes one epoch-bound POD sample.
 #include "custom_touch_config.h"
 #include "custom_touch_glyphs.generated.h"
+#include "custom_touch_stick_artwork.h"
 #include <memory>
 namespace ymcc::customtouch {
 inline constexpr UINT kEditorMessage=WM_APP+194;
@@ -119,14 +120,20 @@ inline bool draw(Item& item){
             const int side=std::min(width,height),left=(width-side)/2,top=(height-side)/2;
             for(int y=0;y<side;++y)for(int x=0;x<side;++x)ink(x+left,y+top,mask[(size_t)std::min(63,y*64/side)*64+std::min(63,x*64/side)]);
         }else if(item.kind<13){
-            const double cx=width*.5,cy=height*.5,radius=std::min(width,height)*73/150.0;
-            for(int y=0;y<height;++y)for(int x=0;x<width;++x){const double distance=std::abs(std::hypot(x+.5-cx,y+.5-cy)-radius);unsigned a=(unsigned)std::lround(std::clamp(1.0-distance,0.0,1.0)*255);
-                const int inset=std::max(1,(int)std::lround(std::min(width,height)*17/150.0));
-                if((x==width/2&&y>=inset&&y<height-inset)||(y==height/2&&x>=inset&&x<width-inset))a=std::max(a,127u);ink(x,y,a);}
+            drawStickArtwork(width,height,ink);
         }else{
             HFONT font=CreateFontW(-std::max(11,MulDiv(16,scale,100)),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe UI");
             if(!font){error=ERROR_NOT_ENOUGH_MEMORY;return false;}HGDIOBJ previous=SelectObject(image.dc,font);SetTextColor(image.dc,RGB(255,255,255));SetBkMode(image.dc,TRANSPARENT);RECT textRect{2,2,width-2,height-2};
-            const int length=MultiByteToWideChar(CP_UTF8,0,item.label.data(),(int)item.label.size(),nullptr,0);std::wstring label(length,L'\0');MultiByteToWideChar(CP_UTF8,0,item.label.data(),(int)item.label.size(),label.data(),length);DrawTextW(image.dc,label.c_str(),length,&textRect,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);SelectObject(image.dc,previous);DeleteObject(font);
+            const int length=MultiByteToWideChar(CP_UTF8,0,item.label.data(),(int)item.label.size(),nullptr,0);std::wstring label(length,L'\0');MultiByteToWideChar(CP_UTF8,0,item.label.data(),(int)item.label.size(),label.data(),length);
+            // The default label needs no formatting if it fits in the same text box.
+            bool drawn=false;SIZE extent{};
+            const int textWidth=textRect.right-textRect.left,textHeight=textRect.bottom-textRect.top;
+            if(item.id=="key-1"&&label==L"Ins"&&GetTextExtentPoint32W(image.dc,label.c_str(),length,&extent)&&extent.cx<=textWidth&&extent.cy<=textHeight){
+                const int x=textRect.left+(textWidth-extent.cx)/2,y=textRect.top+(textHeight-extent.cy)/2;
+                drawn=TextOutW(image.dc,x,y,label.c_str(),length)!=0;
+            }
+            if(!drawn)DrawTextW(image.dc,label.c_str(),length,&textRect,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+            SelectObject(image.dc,previous);DeleteObject(font);
             for(int y=0;y<height;++y)for(int x=0;x<width;++x){const DWORD text=image.pixels[(size_t)y*width+x];const DWORD a=std::max<DWORD>({text&255u,(text>>8)&255u,(text>>16)&255u,outlineBorderPixel(x,y,width,height,0)>>24});ink(x,y,a);}
         }
         item.artworkTemplate=artworkTemplate;item.artworkScale=scale;item.artworkKind=item.kind;item.artworkLabel=item.label;item.padding=padding;item.artworkReady=true;
@@ -285,6 +292,8 @@ inline void refresh(){
     }
     
     for(const auto& item:next){if(refreshEpoch!=epoch||!live.load()||displayTransitionFence.pending)return;const bool show=itemWanted(*item);const auto r=item->rect;
+        // Keep layout metadata for a later reveal or edit without creating a hidden surface.
+        if(!show&&!item->window&&!item->outline)continue;
         if(!item->window)item->window=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_NOREDIRECTIONBITMAP,L"YeManCustomTouch",L"YMCC 自定义触控",WS_POPUP,r.left,r.top,r.right-r.left,r.bottom-r.top,nullptr,nullptr,instance,item.get());
         if(!item->window){error=GetLastError();continue;}if(!item->outline)item->outline=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED|WS_EX_TRANSPARENT,L"YeManScreenTouchpadOutline",L"YMCC 自定义触控图形",WS_POPUP|WS_DISABLED,r.left,r.top,r.right-r.left,r.bottom-r.top,item->window,nullptr,instance,nullptr);
         EnableWindow(item->window,TRUE);SetWindowPos(item->window,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE);

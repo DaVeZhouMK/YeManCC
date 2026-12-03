@@ -1,16 +1,30 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import {createHash} from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {simulationCorePath} from '../release-host-environment.mjs';
 import {auditLifecycleAcceptance,applyLifecycleVerdict,lifecycleContractFingerprint,normalizeLifecycleContract,readLifecycleExecutionReceipts,EXIT_REQUIREMENTS,PERSISTENT_REQUIREMENTS} from './index.mjs';
 const sha = value => createHash('sha256').update(value).digest('hex');
+const prefix='ymcc-lifecycle-gate-controls-';
+function directoryIdentity(dir) {
+ const stat=fs.lstatSync(dir,{bigint:true});
+ assert(stat.isDirectory()&&!stat.isSymbolicLink()&&path.relative(dir,fs.realpathSync.native(dir))==='','Redirected lifecycle control directory: '+dir);
+ return stat;
+}
 
 // Synthetic gate inputs, never product acceptance. Real consumers are separate adapters.
 function fixture(t) {
- const parent=fs.realpathSync(os.tmpdir()),root=fs.mkdtempSync(path.join(parent,'ymcc-lifecycle-gate-controls-'));
- t.after(()=>{const actual=fs.realpathSync(root);assert.equal(path.dirname(actual),parent);assert(path.basename(actual).startsWith('ymcc-lifecycle-gate-controls-'));fs.rmSync(actual,{recursive:true,force:true});});
+ const parent=simulationCorePath('Workspace'),parentIdentity=directoryIdentity(parent);
+ const root=fs.mkdtempSync(path.join(parent,prefix)),rootIdentity=directoryIdentity(root);
+ t.after(()=>{
+   assert.equal(path.dirname(root),parent);assert(path.basename(root).startsWith(prefix));
+   for(const [dir,expected] of [[parent,parentIdentity],[root,rootIdentity]]){
+     const current=directoryIdentity(dir);
+     assert(current.dev===expected.dev&&current.ino===expected.ino,'Lifecycle control directory identity changed: '+dir);
+   }
+   fs.rmSync(root,{recursive:true});
+ });
  const write=(file,value)=>{const target=path.join(root,file);fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,typeof value==='string'?value:JSON.stringify(value));return target;};
  const feature={id:'fixture.resident',persistence:'persistent',rationale:'Synthetic gate control: owns a resident window and retains event subscriptions across power generations.',sourceInputs:['src/resident.ts'],resources:['windows','timers','subscriptions'],evidenceFile:'lifecycle/result.json'};
  const adapter={id:'fixture.resident-lifecycle',path:'tools/fixture.mjs',evidenceInputs:['src/resident.ts','tools/ymcc_sim/global/capability-lifecycle/index.mjs'],resultFiles:[feature.evidenceFile],lifecycleContract:{schemaVersion:1,features:[feature]}};
@@ -91,3 +105,42 @@ test('component parent cannot point to itself or an outside source',t=>{const f=
 test('an adapter cannot be both a standalone feature and its own component',t=>{const f=fixture(t),c=componentFixture(f);c.adapter.lifecycleContract=f.adapter.lifecycleContract;assert.equal(jointAudit(f,c).status,'FAIL');});
 test('a raw UNKNOWN component producer cannot hide behind passed=true',t=>{const f=fixture(t),c=componentFixture(f);requireComponent(f,c);c.raw.status='UNKNOWN';assert.equal(jointAudit(f,c).status,'INCOMPLETE');});
 test('old parent contracts without components keep their original fingerprint shape',t=>{const f=fixture(t),normalized=normalizeLifecycleContract(f.adapter.lifecycleContract);assert(!Object.hasOwn(normalized.features[0],'requiredComponents'));assert.equal(f.audit().status,'PASS');});
+
+const unsuccessfulReceipts={timedOut:true,cancelled:true,skipped:true,executedThisRun:false,actualPassedThisRun:false,exitCode:-1};
+function contradictoryReceiptControls(row,accepted) {
+ const misaccepted=[];
+ for(const [field,value] of Object.entries(unsuccessfulReceipts)){
+   row[field]=value;
+   if(accepted())misaccepted.push(field);
+   delete row[field];
+ }
+ assert.deepEqual(misaccepted,[]);
+}
+test('a passing raw producer cannot contradict its own execution outcome',t=>{
+ const f=fixture(t);assert.equal(f.audit().status,'PASS');
+ contradictoryReceiptControls(f.evidence,()=>{
+   const r=f.audit();
+   return r.status!=='INCOMPLETE'||!r.features[0].diagnostics.some(row=>row.code==='LIFECYCLE_PRODUCER_NOT_PASS');
+ });
+});
+test('a named recovery case cannot pass without a successful execution',t=>{
+ const f=fixture(t),requirement='recoverAfterTransientFailure',row=f.evidence.cases.find(row=>row.id===requirement);
+ assert.equal(f.audit().status,'PASS');
+ contradictoryReceiptControls(row,()=>{
+   const r=f.audit(),check=r.features[0].requirements.find(row=>row.requirement===requirement);
+   return r.status!=='FAIL'||!check?.diagnostics.includes('LIFECYCLE_BUSINESS_CASE_NOT_PASS');
+ });
+});
+test('a required component raw result cannot hide a contradictory execution outcome',t=>{
+ const f=fixture(t),c=componentFixture(f);requireComponent(f,c);assert.equal(jointAudit(f,c).status,'PASS');
+ contradictoryReceiptControls(c.raw,()=>{
+   const r=jointAudit(f,c);
+   return r.status!=='INCOMPLETE'||!r.components[0].diagnostics.some(row=>row.code==='LIFECYCLE_COMPONENT_PRODUCER_NOT_PASS');
+ });
+});
+test('expected child failure during a successful recovery is not the outcome of the named case',t=>{
+ const f=fixture(t),requirement='recoverAfterTransientFailure',row=f.evidence.cases.find(row=>row.id===requirement);
+ Object.assign(row,{exitCode:0,timedOut:false,cancelled:false,skipped:false,executedThisRun:true,actualPassedThisRun:true});
+ f.observation(requirement).measurements.childExecution={exitCode:37,timedOut:true};
+ assert.equal(f.audit().status,'PASS');
+});

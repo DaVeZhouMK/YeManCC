@@ -41,7 +41,16 @@ int wmain(int argc,wchar_t** argv){
     if(argc!=3)return 2;const fs::path root(argv[1]);fs::create_directories(root);const std::wstring_view mode(argv[2]);
     const auto file=root/L"staged.jsonl";const std::string valid=json{{"timestampUtc",std::string(4096,'T')},{"message","valid"}}.dump();
     put(file,valid);(void)ymcc::logexport::stagedFileEvidence(file,"native-lifecycle.log").dump();
-    DWORD handlesBefore=0,handlesAfter=0;const bool known=GetProcessHandleCount(GetCurrentProcess(),&handlesBefore)!=FALSE;
+    DWORD handlesBefore=0,handlesAfter=0;bool known=GetProcessHandleCount(GetCurrentProcess(),&handlesBefore)!=FALSE;
+    if(mode==L"format"){
+        const DWORD coldHandles=handlesBefore;
+        put(file,"{broken");
+        const auto warm=ymcc::logexport::stagedFileEvidence(file,"native-lifecycle.log");
+        check("staged-format-first-digest-present",warm.contains("stagedTailSha256"));
+        known=GetProcessHandleCount(GetCurrentProcess(),&handlesBefore)!=FALSE&&known;
+        reports.push_back({{"scope","process-handle-count-before-and-after-first-digest"},
+            {"known",known},{"before",coldHandles},{"after",handlesBefore}});
+    }
     if(mode==L"control"||mode==L"faults"){
         const unsigned firstPoint=mode==L"control"?2:1;
         for(unsigned point=firstPoint;point<=2;++point)for(unsigned kind=0;kind<(mode==L"control"?1u:3u);++kind){
@@ -83,11 +92,25 @@ int wmain(int argc,wchar_t** argv){
             const auto before=ymcc::logexport::stagedFileEvidenceBefore(file,"native-lifecycle.log");
             const auto actual=ymcc::logexport::stagedFileEvidence(file,"native-lifecycle.log");
             const auto measured=ymcc::logexport::stagedFileEvidenceMeasured(file,"native-lifecycle.log");
-            check("staged-normal-format-is-exact-old-and-probe-neutral",actual==before&&measured==actual&&bytes(file)==entry.second);
+            auto withoutDigest=actual;
+            withoutDigest.erase("stagedTailSha256");
+            const auto digest=actual.value("stagedTailSha256",std::string{});
+            const bool partial=actual.value("partialOrInvalidTrailingRecord",false);
+            check("staged-format-parity-except-malformed-tail-digest",withoutDigest==before&&measured==actual&&bytes(file)==entry.second&&
+                (partial?digest.size()==64&&digest.find_first_not_of("0123456789abcdef")==std::string::npos:!actual.contains("stagedTailSha256")));
             put(caseFile,actual.dump(2));reports.push_back({{"case",entry.first},{"resultFile",caseFile.string()}});
         }
         put(file,std::string("opaque\0text",11));const auto opaque=ymcc::logexport::stagedFileEvidence(file,"steam-app.log");
         check("staged-opaque-format-remains-exact",opaque==ymcc::logexport::stagedFileEvidenceBefore(file,"steam-app.log")&&!opaque.contains("invalidJsonRows"));
+        put(file,"{}\n{broken\n");
+        const auto malformedTdp=ymcc::logexport::stagedFileEvidence(file,"tdp-detail.log");
+        check("staged-malformed-tdp-digests-exact-full-buffer",malformedTdp.value("stagedMalformedFileSha256",std::string{})==
+            "99ac513a8599ac96a687338dd946614bcf72a5f644b47ce518101ea62a273e91"&&!malformedTdp.contains("stagedTailSha256")&&bytes(file)=="{}\n{broken\n");
+        check("staged-other-lanes-omit-full-digest",!ymcc::logexport::stagedFileEvidence(file,"tdp-detail.1.log").contains("stagedMalformedFileSha256"));
+        put(file,"{}\n");
+        check("staged-normal-tdp-omits-full-digest",!ymcc::logexport::stagedFileEvidence(file,"tdp-detail.log").contains("stagedMalformedFileSha256"));
+        put(file,std::string(65537,'x')+"\n{broken\n");
+        check("staged-oversize-row-omits-full-digest",!ymcc::logexport::stagedFileEvidence(file,"tdp-detail.log").contains("stagedMalformedFileSha256"));
         const auto missing=root/L"missing.jsonl";
         check("staged-read-error-remains-exact",ymcc::logexport::stagedFileEvidence(missing,"native-lifecycle.log")==ymcc::logexport::stagedFileEvidenceBefore(missing,"native-lifecycle.log"));
         put(file,"{}\n{}\n");shortReadFile=&file;

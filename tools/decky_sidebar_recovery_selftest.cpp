@@ -316,6 +316,37 @@ static int rebuildChildWindowCase(){
  need(switched.observe(oldReopen+1,successor)==Action::reconnect,"replacement identity must not inherit old page step");
  std::cout<<"REBUILD_CHILD_RECEIPT_OK boundaries=9 modeCommands=0\n";
  std::cout<<"REBUILD_CHILD_WINDOW_OK fieldOffsets=10467,15372,20000 modeCommands=0\n";
+
+ // Identity refusal is not a successful rebuild: the new child can use
+ // only the remainder of the original rung, with no carried-over credit.
+ const auto refuse=[&](Window& w,bool identityDeferred=true){
+  start(w,false);w.failed(Action::rebuild,confirmed,identityDeferred);
+ };
+ const auto refusalDue=oldReopen-1; // start(false) issues rebuild at confirmed-1.
+ Window noChild;refuse(noChild);
+ auto identityPending=missing;identityPending.paused=true;
+ need(noChild.observe(confirmed+1,identityPending)==Action::none&&noChild.observe(child,missing)==Action::reopen,
+      "identity pause alone cannot prevent escalation after a missing child");
+ Window unearned;refuse(unearned);
+ need(unearned.observe(child,owned)==Action::reopen,"health timestamp alone cannot prevent escalation");
+ Window gone;refuse(gone);gone.serviceStarted(child);
+ need(gone.observe(child+1,owned)==Action::none&&gone.observe(child+2,missing)==Action::reopen,"lost child restores escalation");
+ Window replaced;refuse(replaced);replaced.serviceStarted(child);replaced.serviceStarted(child+1000);
+ need(replaced.observe(child+1000,duplicate)==Action::reopen,"replacement child cannot overwrite the first start receipt");
+ Window expires;refuse(expires);expires.serviceStarted(child);expires.failed(Action::rebuild,child+1,true);
+ need(expires.observe(refusalDue-1,owned)==Action::none&&expires.timeout(refusalDue-1)==1&&expires.attempts()==3&&
+      expires.observe(refusalDue,owned)==Action::reopen,"duplicate refusal never refills the original rung");
+ Window expired;refuse(expired);expired.serviceStarted(refusalDue);lateChild.coldLoaderStarted=refusalDue;
+ need(expired.observe(refusalDue+1,lateChild)==Action::reopen,"expired rung grants no new child time");
+ Window ordinaryDenial;refuse(ordinaryDenial,false);ordinaryDenial.serviceStarted(child);
+ need(ordinaryDenial.observe(child+1,owned)==Action::reopen,"ordinary denial still escalates");
+ Window recovered;refuse(recovered);recovered.serviceStarted(child);
+ need(recovered.observe(child+1,healthy)==Action::recovered,"complete health stops the refused rebuild episode");
+ Window disabled;refuse(disabled);disabled.serviceStarted(child);
+ need(disabled.observe(child+1,{false,false,"off"})==Action::stopped,"OFF retires refusal protection");
+ Window changed;refuse(changed);changed.serviceStarted(child);
+ need(changed.observe(child+1,successor)==Action::reconnect,"successor does not inherit a refused rebuild receipt");
+ std::cout<<"REBUILD_REFUSAL_WINDOW_OK boundaries=10 modeCommands=0\n";
  return 0;
 }
 static void busyCommandRecoveryCase(){
@@ -381,6 +412,43 @@ static void busyCommandRecoveryCase(){
     need(resumed.timeout(retryAt)>0,"successful slot selection clears the due retry");
  }
  std::cout<<"BUSY_PAGE_SLOT_OK retryMs="<<interval<<" realSteamActions=0\n";
+ // B10: reopening Big Picture did not recover the backend. QAM can still
+ // request a read, but a temporary gap must not restore the fast timer.
+ Window exhausted;qualifyRebuild(exhausted);
+ unsigned spent=0;
+ const auto claim=[&](Action step){
+    need(step==(spent?Action::reopen:Action::rebuild),"exhaustion control page order");
+    ++spent;return true;
+ };
+ need(exhausted.observe(at,missing,claim)==Action::rebuild,"exhaustion control reaches rebuild");
+ exhausted.failed(Action::rebuild,at+1);
+ need(exhausted.observe(at+1,missing,claim)==Action::reopen,"exhaustion control reaches reopen");
+ exhausted.started(Action::reopen,at+2);
+ const auto quietAt=at+2+Window::settleGraceMs;
+ const auto idle=Window::intervalMs;
+ need(exhausted.observe(quietAt,missing,claim)==Action::exhausted&&spent==2,"unhealthy after reopen uses the existing observation ceiling");
+ auto gap=pending;gap.required=false;gap.identity.clear();
+ gap.pausedReadDue=quietAt+1000;
+ need(exhausted.observe(quietAt+1,gap,claim)==Action::none,"identity gap is read only");
+ const auto firstDue=exhausted.timeout(quietAt+1);
+ std::cout<<"EXHAUSTED_OBSERVATION_BACKSTOP firstRemainingMs="<<firstDue<<" expectedMs="<<idle-1<<std::endl;
+ need(firstDue==idle-1,"paused evidence must not speed up exhausted recovery");
+ for(unsigned i=2;i<1002;++i){
+    const auto& observed=i%2?gap:missing;
+    need(exhausted.observe(quietAt+i,observed,claim)==Action::none&&exhausted.timeout(quietAt+i)==idle-i,
+        "duplicate QAM/publication hints cannot move exhausted backstop or reserve a command");
+ }
+ need(exhausted.observe(quietAt+idle,gap,claim)==Action::none&&exhausted.timeout(quietAt+idle)==idle&&spent==2,
+      "persistent paused proof gets one normal backstop, no page retry");
+ auto newScope=pending;newScope.identity=successor.identity;newScope.pausedReadDue=0;
+ auto superseded=exhausted;
+ need(superseded.observe(quietAt+idle+1,newScope,claim)==Action::none&&superseded.timeout(quietAt+idle+1)==interval&&
+      superseded.observe(quietAt+idle+2,successor,claim)==Action::reconnect,"a new scope is not throttled by an old exhausted episode");
+ auto stopped=exhausted;
+ need(stopped.observe(quietAt+idle+1,{false,false,"off"},claim)==Action::stopped,"OFF terminates the exhausted episode");
+ need(exhausted.observe(quietAt+idle+1,healthy,claim)==Action::recovered&&spent==2,
+      "known healthy delivery still settles immediately without waiting for the backstop");
+ std::cout<<"EXHAUSTED_OBSERVATION_BACKSTOP_PASS storm=1000 pageClaims="<<spent<<" realSteamActions=0\n";
 }
 static void pageAttemptCooldownCase(){
  using namespace ymcc::deckyrepair;
@@ -448,7 +516,9 @@ static void pageAttemptCooldownCase(){
  need(request(Origin::FinalCleanup).value("reason",std::string{})=="decky-repair-wait","unstarted successor does not erase the prior spent cooldown");
  std::cout<<"PAGE_ATTEMPT_COOLDOWN_CONTROLS 9 PASS\n";
 }
+static void bigPictureRecoveryCases();
 int main(int argc,char** argv){
+if(argc==2&&std::string_view(argv[1])=="--bigpicture-recovery"){bigPictureRecoveryCases();return 0;}
 if(argc==3&&std::string_view(argv[1])=="--health-observation-timer"&&std::string_view(argv[2])=="--control-extra-startup-read"){
  try{return healthObservationTimerCase(2);}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
 }
@@ -513,6 +583,34 @@ if(argc==1){
  row=waiting;row["reason"]="decky-repair-wait";traceCheck("different-reason",row,false);
  context.phase=Phase::Started;traceCheck("nonterminal",waiting,false);
  context.phase=Phase::Finished;context.operation=Operation::Binding;traceCheck("different-operation",waiting,false);
+ const Json returnFacts={{"replyReceived",false},{"ownerReturned",false},{"readerReturned",true},
+  {"ownerHandles",3u},{"ownerPendingIo",1u},{"jobActiveProcesses",1u},{"ownerStopError",1460u}};
+ const Json teardown={{"ok",false},{"mutated",false},{"uncertain",true},
+  {"reason","decky-cleanup-worker-cleanup-incomplete"},{"cleanupWorkerReturn",returnFacts}};
+ const auto returnCheck=[&](const char* label,const Json& detail,bool want){
+  const auto logged=ymcc::deckydiag::failureRecord(detail,context);
+  const bool pass=logged.value("cleanupWorkerReturn",Json{})==(want?returnFacts:Json{})&&
+   logged.value("reason",Json{})==detail.at("reason");
+  if(!pass)++failed;
+  std::cout<<"RECOVERY_CLEANUP_RETURN_DIAGNOSTIC "<<label<<" "<<(pass?"PASS":"FAIL")<<"\n";
+ };
+ context.operation=Operation::ReopenBigPicture;
+ returnCheck("big-picture-parent-return",teardown,true);
+ context.operation=Operation::RebuildDocument;
+ row=teardown;row["cleanupWorkerReturn"]["rawPipeData"]="must-not-log";
+ returnCheck("rebuild-parent-allowlist",row,true);
+ row=teardown;row["cleanupWorkerReturn"]["readerReturned"]=1;
+ returnCheck("malformed-boolean",row,false);
+ row=teardown;row["cleanupWorkerReturn"]["ownerPendingIo"]=0x100000000ull;
+ returnCheck("out-of-range-counter",row,false);
+ row=teardown;row["cleanupWorkerReturn"].erase("ownerStopError");
+ returnCheck("no-partial-return-facts",row,false);
+ row=teardown;row["reason"]="decky-cleanup-worker-read-failed";
+ returnCheck("non-return-failure",row,false);
+ row=teardown;row["uncertain"]=false;
+ returnCheck("not-uncertain",row,false);
+ context.phase=Phase::Started;returnCheck("nonterminal-return",teardown,false);
+ context.phase=Phase::Finished;context.operation=Operation::Binding;returnCheck("unrelated-operation",teardown,false);
  if(failed)return 1;
 }
 // Same original cases; the extra memory argument never selects the default parent.
@@ -633,34 +731,118 @@ if(argc==2&&std::string(argv[1])=="--health-observation-timer"){try{return healt
  for(unsigned i=0;i<10000;++i)assert(parked.observe(102+i,{false,false,"launch-policy-blocked"})==Action::none);
  assert(parked.observe(90100,missing)==Action::reconnect); // Environment recovery uses normal authority again.
  std::cout<<"Elevated-shell classification PASS: wrong errors remain recoverable, bounded read-only probes, storms, unknown, restored and explicit reset\n";
+ bigPictureRecoveryCases();
+ healthObservationFaultCase();
+ std::cout<<"Decky outage recovery PASS: capped retry, coalescing, cancel, health reset; no real process IO\n";
+}
+static void rebuildModePreflightCases(){
+ using namespace ymcc::deckyrepair;
+ using Phase=ymcc::steamfailure::Phase;
+ using Operation=ymcc::steamfailure::Operation;
+ const Json good={{"ok",true},{"mode","bigpicture"}};
+ const Json busy={{"ok",false},{"mutated",false},{"reason","live-busy"}};
+ for(unsigned variant=0;variant<12;++variant){
+   auto first=busy,second=good;
+   ULONGLONG now=100;
+   DWORD firstCost=171, extraWait=0;
+   bool live=true, waitReturns=true, retireDuringWait=false, retireBeforeWait=false, retried=false;
+   switch(variant){
+   case 0:first=good;break;
+   case 2:second=busy;break;
+   case 3:first["reason"]="steam-account-changed";break;
+   case 4:first["reason"]="steam-session-changed";break;
+   case 5:first["uncertain"]=true;break;
+   case 6:first["mutated"]=true;break;
+   case 7:firstCost=3500;break;
+   case 8:retireDuringWait=true;break;
+   case 9:retireBeforeWait=true;break;
+   case 10:extraWait=3500;break;
+   case 11:waitReturns=false;break;
+   }
+   unsigned waits=0;std::vector<DWORD> limits;
+   const auto result=readCleanupMode([&](DWORD limit){
+       limits.push_back(limit);
+       if(limits.size()==1){now+=firstCost;live=!retireBeforeWait;return first;}
+       return second;
+   },[&]{return live;},[&]{return now;},[&](DWORD wait){
+       ++waits;assert(wait==500);now+=wait+extraWait;live=!retireDuringWait;return waitReturns;
+   },true,retried);
+   const bool retry=variant==1||variant==2;
+   const bool waited=retry||variant==8||variant==10||variant==11;
+   assert(waits==static_cast<unsigned>(waited)&&retried==retry);
+   assert(limits== (retry?std::vector<DWORD>{4000,3329}:std::vector<DWORD>{4000}));
+   assert(result==(retry?second:first));
+ }
+ auto trace=Json{{"ok",false},{"mutated",false},{"uncertain",false},{"reason","decky-cleanup-account-unconfirmed"},
+   {"sessionCheck","child-mode-read"},{"cleanupModeReadReason","live-busy"},{"cleanupModeReadRetried",true}};
+ ymcc::steamfailure::FailureContext context;context.phase=Phase::Finished;context.operation=Operation::RebuildDocument;
+ auto logged=ymcc::deckydiag::failureRecord(trace,context);
+ assert(logged.at("cleanupModeReadRetried")==true&&logged.at("cleanupModeReadReason")=="live-busy");
+ context.operation=Operation::ReopenBigPicture;
+ logged=ymcc::deckydiag::failureRecord(trace,context);
+ assert(logged.at("cleanupModeReadRetried")==true&&logged.at("cleanupModeReadReason")=="live-busy");
+ context.operation=Operation::Observe;
+ assert(!ymcc::deckydiag::failureRecord(trace,context).contains("cleanupModeReadRetried"));
+ context.operation=Operation::RebuildDocument;context.phase=Phase::Started;
+ logged=ymcc::deckydiag::failureRecord(trace,context);
+ assert(!logged.contains("cleanupModeReadRetried")&&!logged.contains("cleanupModeReadReason"));
+ context.phase=Phase::Finished;trace["cleanupModeReadReason"]="private-payload";trace["cleanupModeReadRetried"]=1;
+ logged=ymcc::deckydiag::failureRecord(trace,context);
+ assert(!logged.contains("cleanupModeReadRetried")&&!logged.contains("cleanupModeReadReason"));
+ for(bool prior:{false,true}){
+   unsigned reads=0,waits=0;bool retried=prior;
+   const auto result=readCleanupMode([&](DWORD limit){assert(limit==4000);++reads;return busy;},
+       []{return true;},[]{return 100ULL;},[&](DWORD){++waits;return true;},false,retried);
+   assert(result==busy&&reads==1&&waits==0&&retried==prior);
+ }
+ std::cout<<"REBUILD_MODE_PREFLIGHT_PASS cases=12 logControls=5 singleReadControls=2 realSteamActions=0\n";
+}
+static void bigPictureRecoveryCases(){
+ rebuildModePreflightCases();
  using Json=nlohmann::json;ymcc::steamsession::Session session;session.pid=77;session.created=88;session.root=L"C:\\inert";session.account=99;
+ const auto ready=[](Json& mode){
+   for(const auto* name:{"deckyBackendConnected","deckyHooksInstalled","deckyClientConnected","deckyClientVerified"})mode[name]=true;
+ };
  unsigned cycles=0;
- for(const std::string scenario:{"success","close-no-transition","close-rejected","open-no-transition","open-rejected","off-after-close","account-after-close","identity-missing","throws"}){
+ for(const std::string scenario:{"success","close-no-transition","close-rejected","open-no-transition","open-rejected","off-after-close","account-after-close","identity-missing","throws",
+      "ready-before-close","ready-after-close","missing-verified-reply","invalid-verified-reply"}){
    ++cycles;std::vector<std::string>sent;unsigned long long tick=100;bool current=true;unsigned reads=0;
+   const bool skip=scenario=="ready-before-close";
+   const bool success=scenario=="success"||scenario=="ready-after-close"||scenario=="missing-verified-reply"||scenario=="invalid-verified-reply";
    const auto read=[&]()->Json{
      ++reads;
      if(scenario=="throws"&&!sent.empty())throw std::runtime_error("inert");
      std::string mode=sent.empty()?"bigpicture":sent.back();
      if(scenario=="close-no-transition"&&!sent.empty())mode="bigpicture";
      if(scenario=="open-no-transition"&&sent.size()==2)mode="desktop";
-     return {{"known",true},{"running",true},{"pid",session.pid},{"birth",std::to_string(session.created)},
+     Json result={{"known",true},{"running",true},{"pid",session.pid},{"birth",std::to_string(session.created)},
        {"mode",mode},{"observedAccount",scenario=="account-after-close"&&!sent.empty()?100:99},
        {"deckyAccountWatchAvailable",scenario!="identity-missing"}};
+     if(skip||(scenario=="ready-after-close"&&!sent.empty())||scenario=="missing-verified-reply"||scenario=="invalid-verified-reply")ready(result);
+     if(scenario=="missing-verified-reply")result.erase("deckyClientVerified");
+     if(scenario=="invalid-verified-reply")result["deckyClientVerified"]=1;
+     result["modeEpoch"]=sent.size()==2&&scenario=="ready-after-close"?"private-document-2:0":
+       sent.size()==2&&scenario=="invalid-verified-reply"?"private-document-1:02":sent.empty()?"private-document-1:1":"private-document-1:2";
+     if(sent.size()==2){
+       result["deckyBackendState"]=scenario=="success"?"socket-closed":scenario=="ready-after-close"?"socket-open":"private-socket";
+       result["deckyFrontendLoaded"]=scenario=="invalid-verified-reply"?Json(1):Json(scenario=="success");
+     }
+     return result;
    };
    const auto result=ymcc::deckyrepair::bigpicture::run(session,[&]{return current;},read,[&](const std::string& mode){
      sent.push_back(mode);if(scenario=="off-after-close")current=false;
      return !(scenario=="close-rejected"||scenario=="open-rejected"&&mode=="bigpicture");
    },[&]{return tick;},[&]{tick+=500;});
-   assert(result.value("ok",false)==(scenario=="success"));
-   const auto expectedStage=scenario=="success"?"complete":scenario=="identity-missing"?"initial-read":
+   assert(result.value("ok",false)==success);
+   const auto expectedStage=success?"complete":skip||scenario=="identity-missing"?"initial-read":
      scenario=="close-rejected"?"close-submit":scenario=="open-rejected"?"open-submit":
      scenario=="open-no-transition"?"open-readback":"close-readback";
-   const auto expectedMode=scenario=="success"?"bigpicture":
+   const auto expectedMode=success?"bigpicture":
      scenario=="identity-missing"||scenario=="account-after-close"||scenario=="throws"?"unknown":
      scenario=="open-rejected"||scenario=="open-no-transition"?"desktop":"bigpicture";
    assert(result.value("launchStage",std::string{})==expectedStage);
    assert(result.value("launchMode",std::string{})==expectedMode);
-   const unsigned expectedReads=scenario=="success"?3:scenario=="close-no-transition"?25:
+   const unsigned expectedReads=success?3:scenario=="close-no-transition"?25:
      scenario=="open-no-transition"?50:scenario=="open-rejected"||scenario=="account-after-close"||scenario=="throws"?2:1;
    assert(reads==expectedReads); // Diagnostics add no mode or identity reads.
    auto detail=result;detail["elapsedMs"]=tick-100;detail["token"]="must-not-log";
@@ -668,9 +850,37 @@ if(argc==2&&std::string(argv[1])=="--health-observation-timer"){try{return healt
    assert(logged.at("launchStage")==result.at("launchStage"));
    assert(logged.at("launchMode")==result.at("launchMode"));
    assert(logged.at("elapsedMs")==tick-100&&!logged.contains("token"));
-   std::cout<<"BigPicture diagnostic "<<scenario<<" "<<expectedStage<<" "<<expectedMode<<" reads="<<reads<<"\n";
-   if(scenario=="identity-missing"){assert(sent.empty()&&!result.value("mutated",true));}
-   else {assert(result.value("mutated",false));assert(result.value("uncertain",false)==(scenario!="success"));}
+   ymcc::steamfailure::FailureContext traceContext;
+   traceContext.phase=ymcc::steamfailure::Phase::Finished;
+   traceContext.operation=ymcc::steamfailure::Operation::ReopenBigPicture;
+   auto trace=ymcc::deckydiag::failureRecord(detail,traceContext);
+   const auto document=scenario=="ready-after-close"?Json("changed"):
+     scenario=="success"||scenario=="missing-verified-reply"?Json("retained"):Json();
+   const auto backend=scenario=="success"?Json("socket-closed"):scenario=="ready-after-close"?Json("socket-open"):Json();
+   const auto loaded=success&&scenario!="invalid-verified-reply"?Json(scenario=="success"):Json();
+   for(const auto* row:{&detail,&trace}){
+     assert(row->value("reopenDocument",Json())==document&&row->value("reopenBackendState",Json())==backend&&
+            row->value("reopenFrontendLoaded",Json())==loaded);
+     assert(row->dump().find("private-")==std::string::npos);
+   }
+   if(scenario=="success"){
+     const auto noReadback=[](const Json& row){return !row.contains("reopenDocument")&&!row.contains("reopenBackendState")&&!row.contains("reopenFrontendLoaded");};
+     auto invalid=detail;invalid["reopenDocument"]="private-document";invalid["reopenBackendState"]="private-socket";invalid["reopenFrontendLoaded"]="false";
+     assert(noReadback(ymcc::deckydiag::failureRecord(invalid,traceContext)));
+     invalid=detail;invalid["uncertain"]=true;
+     assert(noReadback(ymcc::deckydiag::failureRecord(invalid,traceContext)));
+     traceContext.phase=ymcc::steamfailure::Phase::Started;
+     assert(noReadback(ymcc::deckydiag::failureRecord(detail,traceContext)));
+     traceContext.phase=ymcc::steamfailure::Phase::Finished;
+     traceContext.operation=ymcc::steamfailure::Operation::RebuildDocument;
+     assert(noReadback(ymcc::deckydiag::failureRecord(detail,traceContext)));
+   }
+   if(skip)assert(logged.at("reason")=="decky-bigpicture-already-healthy"&&!result.value("uncertain",true));
+   std::cout<<"BigPicture diagnostic "<<scenario<<" "<<expectedStage<<" "<<expectedMode<<" reads="<<reads
+            <<" document="<<document.dump()<<" backend="<<backend.dump()<<" frontendLoaded="<<loaded.dump()<<"\n";
+   if(skip||scenario=="identity-missing"){assert(sent.empty()&&!result.value("mutated",true));}
+   else {assert(result.value("mutated",false));assert(result.value("uncertain",false)==!success);}
+   if(success)assert(sent==std::vector<std::string>({"desktop","bigpicture"}));
    assert(sent.size()<=2);if(!sent.empty())assert(sent[0]=="desktop");
    if(sent.size()==2)assert(sent[1]=="bigpicture");
    if(scenario=="off-after-close"||scenario=="account-after-close"||scenario=="close-no-transition")assert(sent.size()==1);
@@ -689,6 +899,13 @@ if(argc==2&&std::string(argv[1])=="--health-observation-timer"){try{return healt
  deps.preflight=[&]{++preflightCount;return std::string{};};deps.reserveCleanup=[&](const auto&){++reservedCount;return true;};
  deps.reopenBigPicture=[&](const auto& current){++reopenCount;assert(current());return Json{{"ok",true},{"mutated",true}};};
  ymcc::deckyrepair::ManualRepair repair;
+ const auto notReady=mode;
+ ready(mode);
+ const auto healthy=repair.request(args,deps,ymcc::deckyrepair::Origin::ReopenBigPicture);
+ assert(healthy.at("ok")==false&&healthy.at("mutated")==false&&healthy.at("cleanupNotStarted")==true&&healthy.at("reason")=="decky-bigpicture-already-healthy");
+ assert(reservedCount==0&&reopenCount==0&&preflightCount==0);
+ std::cout<<"BigPicture ready-before-reservation PASS: no preflight, reservation or command\n";
+ mode=notReady;
  assert(repair.request(args,deps,ymcc::deckyrepair::Origin::ReopenBigPicture).value("ok",false));
  assert(reservedCount==1&&reopenCount==1&&preflightCount==2); // One admission recheck, no hashing in mode waits.
  assert(!repair.request(args,deps,ymcc::deckyrepair::Origin::ReopenBigPicture).value("ok",false));
@@ -716,7 +933,37 @@ if(argc==2&&std::string(argv[1])=="--health-observation-timer"){try{return healt
    // The lower JS rebuild still needs its original exact plugin target.
    auto page=args;page.erase("reopenBigPicture");page["finalCleanup"]=true;
    ymcc::deckyrepair::ManualRepair lower;
-   assert(lower.request(page,deps,ymcc::deckyrepair::Origin::FinalCleanup).value("reason",std::string{})=="decky-repair-context-changed");
+   const auto blocked=lower.request(page,deps,ymcc::deckyrepair::Origin::FinalCleanup);
+   const auto expected=variant==0?"frontend-proof-missing":variant==1?"frontend-not-loaded":"frontend-proof-invalid";
+   assert(blocked.value("reason",std::string{})=="decky-repair-context-changed"&&blocked.value("cleanupNotStarted",false));
+   ymcc::steamfailure::FailureContext denial;
+   denial.phase=ymcc::steamfailure::Phase::Finished;
+   denial.operation=ymcc::steamfailure::Operation::RebuildDocument;
+   const auto logged=ymcc::deckydiag::failureRecord(blocked,denial);
+   assert(logged.value("cleanupTargetGap",std::string{})==expected);
+   if(variant==0){
+     auto invalid=blocked;invalid["cleanupTargetGap"]="private-untrusted-target";
+     assert(!ymcc::deckydiag::failureRecord(invalid,denial).contains("cleanupTargetGap"));
+     invalid=blocked;invalid["uncertain"]=true;
+     assert(!ymcc::deckydiag::failureRecord(invalid,denial).contains("cleanupTargetGap"));
+     denial.operation=ymcc::steamfailure::Operation::ReopenBigPicture;
+     assert(!ymcc::deckydiag::failureRecord(blocked,denial).contains("cleanupTargetGap"));
+     denial.operation=ymcc::steamfailure::Operation::RebuildDocument;
+     denial.phase=ymcc::steamfailure::Phase::Started;
+     assert(!ymcc::deckydiag::failureRecord(blocked,denial).contains("cleanupTargetGap"));
+     denial.phase=ymcc::steamfailure::Phase::Finished;
+     mode["deckyEmptyFrontend"]=goodMode.at("deckyEmptyFrontend");
+     mode["deckyEmptyFrontend"]["loaderVersion"]="v3.4.0";
+     const auto newer=lower.request(page,deps,ymcc::deckyrepair::Origin::FinalCleanup);
+     assert(ymcc::deckydiag::failureRecord(newer,denial).value("cleanupTargetGap",std::string{})=="loader-version-incompatible");
+     mode["deckyEmptyFrontend"]["loaderVersion"]="v3.3.1";
+     mode["pid"]=session.pid+1;
+     const auto foreign=lower.request(page,deps,ymcc::deckyrepair::Origin::FinalCleanup);
+     assert(ymcc::deckydiag::failureRecord(foreign,denial).value("cleanupTargetGap",std::string{})=="document-unconfirmed");
+     mode=goodMode;mode.erase("deckyFrontendLoaded");
+     const auto unknown=lower.request(page,deps,ymcc::deckyrepair::Origin::FinalCleanup);
+     assert(ymcc::deckydiag::failureRecord(unknown,denial).value("cleanupTargetGap",std::string{})=="frontend-status-unavailable");
+   }
    assert(reservations==1&&commands.size()==2);++missingResidueCycles;
  }
  for(unsigned variant=0;variant<6;++variant){
@@ -751,7 +998,5 @@ if(argc==2&&std::string(argv[1])=="--health-observation-timer"){try{return healt
  Json document={{"deckyBigPictureRecovery",reserved}};
  assert(!ymcc::deckyrepair::cleanupDocumentAvailable(document,session,{},"deckyBigPictureRecovery"));
  assert(ymcc::deckyrepair::cleanupDocumentAvailable(document,session)); // Independent lower-tier fuse.
- std::cout<<"Decky ladder + observed Big Picture cycle PASS: nine bounded scenarios; no Steam/OS mode commands\n";
- healthObservationFaultCase();
- std::cout<<"Decky outage recovery PASS: capped retry, coalescing, cancel, health reset; no real process IO\n";
+ std::cout<<"Observed Big Picture cycle PASS: "<<cycles<<" bounded scenarios; no Steam/OS mode commands\n";
 }

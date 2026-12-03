@@ -4,14 +4,22 @@ $ErrorActionPreference='Stop'
 $repo=Split-Path -Parent $PSScriptRoot
 if(!$ComponentRoot){$ComponentRoot=Join-Path $repo 'PowerControl'}
 $Out=[IO.Path]::GetFullPath($Out);New-Item -ItemType Directory -Path $Out -Force|Out-Null
+$observationTimer=[Diagnostics.Stopwatch]::StartNew()
+function Write-ObservationPhase([string]$Phase){
+ [IO.File]::AppendAllText((Join-Path $Out 'phase-timing.log'),('{0:o} {1} elapsedMs={2}' -f [DateTime]::UtcNow,$Phase,$observationTimer.ElapsedMilliseconds)+[Environment]::NewLine)
+}
+Write-ObservationPhase 'library-begin'
 . (Join-Path $PSScriptRoot 'ymcc_sim\global\decky-update-recovery\appearance-library-fixture.ps1') -ComponentRoot $ComponentRoot -EvidenceRoot $Out
+Write-ObservationPhase 'theme-copy-begin'
 $script:AppearanceObservationOnly=$true;$script:AutomaticResultProtocol=2
 New-Item -ItemType Directory -Path $script:ThemeRoot -Force|Out-Null
 Get-ChildItem -LiteralPath (Join-Path $ComponentRoot 'steam-appearance\themes') -Directory|ForEach-Object{Copy-Item -LiteralPath $_.FullName -Destination $script:ThemeRoot -Recurse -Force}
+Write-ObservationPhase 'theme-copy-end'
 $tokens=$null;$errors=$null;$ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $ComponentRoot 'steam-appearance.ps1'),[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'SOURCE_PARSE_FAILED'}
 $dispatch=@($ast.EndBlock.Statements|Where-Object{$_ -is [Management.Automation.Language.TryStatementAst] -and $_.Body.Extent.Text -match "if\(\`$Action -eq 'Automatic'\)"})
 if($dispatch.Count -ne 1){throw 'EXACT_AUTOMATIC_DISPATCH_REQUIRED'}
+Write-ObservationPhase 'dispatch-extracted'
 $script:RpcReads=New-Object Collections.Generic.List[string]
 $script:Editing=$false;$script:EditAfterRender=$false;$script:Repair=$false;$script:Prepared=$true;$script:Rendered=$true;$script:ChangedSession=$false;$script:SessionReads=0;$script:DomReads=0;$script:HintReads=0
 $SessionPid=123;$SessionBirth='456';$BackendPath=$script:BackendExe;$portOwners=@();$Payload=''
@@ -84,9 +92,16 @@ try{
  $Action='Automatic';$VerifyOnly=$true;$StartBackend=$false;$GateTimeoutMs=0;$script:AutomaticResultMap=$null;$script:ResultJson=$null
  . ([scriptblock]::Create($dispatch[0].Extent.Text))
  Assert ($ownedReady.WaitOne(0) -and $script:ResultJson.ok -and $script:ResultJson.resident) 'The exact Automatic VerifyOnly dispatcher completes through its named events without initialization/reapply'
+ Assert (($script:ResultJson.PSObject.Properties.Name -join ',') -ceq 'ok,resident,message' -and $script:ResultJson.message -ceq $result.message -and $result.snapshot.themes.Count -eq 7) 'Automatic success emits only the terminal summary after validating all seven themes'
+ Assert ($script:SessionReads -eq 4 -and $script:DomReads -eq 1) 'VerifyOnly dispatch uses four fresh scoped identities and one independent DOM read'
  $values=@(0..7|ForEach-Object{$view.ReadInt32($_*4)})
  Assert ($values[0] -eq 0x594D4353 -and $values[1] -eq 2 -and $values[2] -eq 8 -and $values[3] -eq 0 -and $values[4] -eq 31 -and $values[5] -eq 1) 'The actual helper publishes the complete 32-byte resident result after read-only verification'
  Assert ((Get-ThemeRevision @(Get-ThemeRows)) -ceq $baseline) 'Every user-style active flag and parameter survives the complete read-only path byte-for-byte'
 }finally{$view.Dispose();$ownedMap.Dispose();$ownedIdle.Dispose();$ownedReady.Dispose()}
+$script:AutomaticResultMap=$null;$script:ResultJson=$null
+$Action='Status';$VerifyOnly=$false
+. ([scriptblock]::Create($dispatch[0].Extent.Text))
+Assert ($script:ResultJson.ok -and $script:ResultJson.snapshot.themes.Count -eq 7) 'Ordinary Status dispatch still emits its full snapshot'
 [pscustomobject]@{ok=$true;passed=$cases.Count;cases=$cases.ToArray();rpcReads=$script:RpcReads.ToArray();hintReads=$script:HintReads;realSteamOperations=0;realCssOperations=0;productionThemeWrites=0;productionHelpersLaunched=0;sourceFunctions=$script:AppearanceFixtureInitialization.sourceFunctions;scope='Exact production functions and Automatic dispatch; private named events/map and owned copied configs; process/DOM/HTTP endpoints are explicit memory ports'}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $Out 'result.json') -Encoding UTF8
 Write-Output "PASS: $($cases.Count) read-only manual observation checks"
+Write-ObservationPhase 'result-written'

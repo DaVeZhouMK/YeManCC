@@ -66,6 +66,11 @@ inline InputShortcutJson inputShortcutGyroParams(const InputShortcutJson& motion
     params.erase("gyroMode");
     params["motionMode"] = mode == "suppress" ? "on" : mode;
     params["motionTrigger"] = mode == "on" ? InputShortcutJson(nullptr) : InputShortcutJson(trigger.empty() ? "LT" : trigger);
+    if (preset == "steam") {
+        params["motionMode"] = "off";
+        params["motionTrigger"] = nullptr;
+        params["aimingSightsTrigger"] = nullptr;
+    }
     return params;
 }
 // Explicit linked opening shares the gyro page's selected-preset transaction.
@@ -82,6 +87,11 @@ inline InputShortcutJson inputShortcutLinkedGyroMotion(InputShortcutJson motion)
         trigger.find_first_not_of(" \t\r\n") != std::string::npos);
     if ((stored != presets.end() && stored->is_object()) || !configured)
         motion.update(inputShortcutGyroParams(motion, preset));
+    if (preset == "steam") {
+        motion["motionMode"] = "off";
+        motion["motionTrigger"] = nullptr;
+        motion["aimingSightsTrigger"] = nullptr;
+    }
     motion["preset"] = preset; motion["activePreset"] = preset;
     motion["enabled"] = true; motion["outputMode"] = "virtual-stick";
     return motion;
@@ -99,19 +109,31 @@ class InputShortcutRuntime {
     InputShortcutJson context_ = nullptr;
     InputShortcutJson target_ = nullptr;
     InputShortcutJson motion_ = nullptr;
+    bool revalidate(const InputShortcutJson& input, const std::string& session) {
+        if (active() && context_ != inputShortcutContext(input, session)) clear();
+        return active();
+    }
 public:
     bool active() const { return !context_.is_null(); }
     void clear() { context_ = nullptr; target_ = nullptr; motion_ = nullptr; }
     InputShortcutJson effective(const InputShortcutJson& input, const std::string& session) {
         auto result = effectiveGameInput(input, session);
-        if (!context_.is_null()) {
-            if (context_ != inputShortcutContext(input, session)) clear();
-            else {
-                result["outputTarget"] = target_;
-                result["gyroMotion"] = motion_;
-            }
+        if (revalidate(input, session)) {
+            result["outputTarget"] = target_;
+            result["gyroMotion"] = motion_;
         }
         return result;
+    }
+    bool steamDeckTargetEnabled(const InputShortcutJson& input, const std::string& session) {
+        const auto& base = effectiveGameInputView(input, session);
+        const auto saved = base.find("outputTarget");
+        const auto* target = revalidate(input, session) ? &target_ :
+            (saved != base.end() ? &*saved : nullptr);
+        if (!target || !target->is_object()) return false;
+        const auto persona = target->find("persona");
+        return persona != target->end() && persona->is_string() &&
+            persona->get_ref<const std::string&>() == "steamdeck" &&
+            (inputShortcutBool(*target, "buttonMappingEnabled") || inputShortcutBool(*target, "gyroEnabled"));
     }
     InputShortcutToggleResult toggle(const InputShortcutJson& input, const std::string& session,
         const std::string& action, const std::string& preset, const InputShortcutJson& expectedContext = nullptr) {

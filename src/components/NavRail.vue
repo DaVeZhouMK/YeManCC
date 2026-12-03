@@ -23,6 +23,8 @@ const visibleRoutes = computed(() => residentNavigationRoutes(ROUTES, false, rad
 
 const railRoot=ref<HTMLElement|null>(null),railItems=ref<HTMLElement|null>(null);
 let railObserver:ResizeObserver|undefined,railFrame=0,railMounted=false;
+let forceRailFit=false;
+let fittedRailSize:{width:number;height:number;dpr:number}|undefined;
 function setRailDensity(level:number,iconScale=1):void {
   const rail=railRoot.value;if(!rail)return;
   rail.dataset.navDensity=String(level);
@@ -34,9 +36,8 @@ function railContentFits():boolean {
   const footer=rail?.querySelector('.nav-foot');
   if(!rail||!list||!footer)return true;
   // Measure in the same zoomed coordinate space as the rendered controls.
-  const rootRect=rail.getBoundingClientRect(),listRect=list.getBoundingClientRect();
-  return (!last||last.getBoundingClientRect().bottom<=listRect.bottom+.25)&&
-    footer.getBoundingClientRect().bottom<=rootRect.bottom+.25;
+  if(last&&!(last.getBoundingClientRect().bottom<=list.getBoundingClientRect().bottom+.25))return false;
+  return footer.getBoundingClientRect().bottom<=rail.getBoundingClientRect().bottom+.25;
 }
 function balanceRailPadding(level:number):void {
   if(!level)return;
@@ -54,11 +55,18 @@ function balanceRailPadding(level:number):void {
 }
 function fitRail():void {
   if(!railMounted||!railRoot.value?.isConnected)return;
-  // Start from the original spacing every time so a taller sidebar expands.
-  // Remove whitespace in stages before reducing any icon. Labels stay legible.
-  for(let level=0;level<=4;level++){
-    setRailDensity(level);
-    if(railContentFits()){balanceRailPadding(level);return;}
+  // Each step removes space. Search the default density with the rest to
+  // avoid laying out a roomy sidebar before fitting a compact window.
+  let first=0,last=4,density=5,applied=0;
+  while(first<=last){
+    applied=Math.floor((first+last)/2);
+    setRailDensity(applied);
+    if(railContentFits()){density=applied;last=applied-1;}else first=applied+1;
+  }
+  if(density<=4){
+    if(applied!==density)setRailDensity(density);
+    balanceRailPadding(density);
+    return;
   }
   // Only the final stage scales icons; choose the largest fitting 5% step.
   // This bounded work runs on layout/count changes, never on a polling timer.
@@ -69,16 +77,34 @@ function fitRail():void {
   }
   setRailDensity(4,best/20);
 }
-function queueRailFit():void {
-  if(!railMounted||railFrame)return;
-  railFrame=requestAnimationFrame(()=>{railFrame=0;fitRail();});
+function updateRailFit(force:boolean):void {
+  const rail=railRoot.value;
+  if(!railMounted||!rail?.isConnected)return;
+  const dpr=window.devicePixelRatio;
+  if(!force&&fittedRailSize?.dpr===dpr){
+    const {width,height}=rail.getBoundingClientRect();
+    if(width===fittedRailSize.width&&height===fittedRailSize.height)return;
+  }
+  fitRail();
+  const {width,height}=rail.getBoundingClientRect();
+  fittedRailSize={width,height,dpr};
 }
-watch(()=>visibleRoutes.value.length,queueRailFit,{flush:'post'});
+function queueRailFit(force=false):void {
+  if(!railMounted)return;
+  forceRailFit||=force;
+  if(railFrame)return;
+  railFrame=requestAnimationFrame(()=>{
+    railFrame=0;
+    const requested=forceRailFit;forceRailFit=false;
+    updateRailFit(requested);
+  });
+}
+watch(()=>visibleRoutes.value.length,()=>queueRailFit(true),{flush:'post'});
 onMounted(()=>{
-  railMounted=true;fitRail();
-  railObserver=new ResizeObserver(queueRailFit);
+  railMounted=true;updateRailFit(true);
+  railObserver=new ResizeObserver(()=>queueRailFit());
   railObserver.observe(railRoot.value!,{box:'border-box'});
-  void document.fonts.ready.then(queueRailFit);
+  if(document.fonts.status==='loading')void document.fonts.ready.then(()=>queueRailFit(true));
 });
 onBeforeUnmount(()=>{
   railMounted=false;railObserver?.disconnect();
@@ -241,7 +267,6 @@ async function quit() {
   background: transparent;
   color: var(--text-dim);
   cursor: pointer;
-  transition: background 0.12s, color 0.12s;
   white-space: nowrap;
 }
 .nav-item:hover {
@@ -303,10 +328,10 @@ async function quit() {
   box-shadow: var(--focus-ring);
 }
 
-/* Keep navigation ownership unchanged; only the selected item emits light. */
+/* Keep the selected row distinct without gradients or blurred shadows. */
 .nav-items>.nav-item{position:relative;isolation:isolate;border-radius:0}
-.nav-items>.nav-item.active{border-color:transparent;border-radius:0;background-color:color-mix(in srgb,var(--accent) 22%,var(--bg-panel));background-image:linear-gradient(100deg,color-mix(in srgb,var(--accent) 32%,transparent),color-mix(in srgb,var(--accent) 8%,transparent) 65%,transparent);color:var(--text);box-shadow:inset 3px 0 var(--accent),inset 0 1px 0 #b9e8ff1f,0 0 14px color-mix(in srgb,var(--accent) 10%,transparent)}
-.nav-items>.nav-item.active::before{content:"";position:absolute;left:0;top:2px;bottom:2px;width:3px;border-radius:2px;background:linear-gradient(180deg,color-mix(in srgb,var(--accent) 35%,transparent),color-mix(in srgb,var(--accent) 45%,white) 42%,var(--accent) 78%,color-mix(in srgb,var(--accent) 40%,transparent));box-shadow:0 0 7px color-mix(in srgb,var(--accent) 60%,transparent),0 0 2px #d2f3ff80;pointer-events:none;opacity:.82}
+.nav-items>.nav-item.active{border-color:transparent;border-radius:0;background:color-mix(in srgb,var(--accent) 30%,var(--bg-panel));color:var(--text);box-shadow:inset 3px 0 var(--accent),inset 0 1px 0 #b9e8ff1f}
+.nav-items>.nav-item.active::before{content:"";position:absolute;left:0;top:2px;bottom:2px;width:3px;border-radius:2px;background:var(--accent);pointer-events:none;opacity:.82}
 .nav-items>.nav-item.active .nav-icon,.nav-items>.nav-item.active .nav-label{color:var(--text)}
 .nav-items>.nav-item.active:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 

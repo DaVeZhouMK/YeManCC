@@ -3,10 +3,8 @@
 }
 
 .gpfocus .basicpartnereventspage_BasicPartnerEvent_2yuwU {
-  outline: none;
-  border: 2px solid rgba(255, 255, 255, 0.6);
-  border-radius: calc(var(--round-radius-size) + 2px);
-  margin: 54px auto 14px auto;
+  outline: 2px solid rgba(255, 255, 255, 0.6);
+  outline-offset: -2px;
 }
 
 .focusring_FocusRing_1IZrQ {
@@ -52,7 +50,40 @@
   box-shadow: none !important;
 }
 
+/* Keep the gamepad outline inside the scroll clip across DOM focus handoff. */
+.BasicUI .appportrait_LibraryItemBox_WYgDg.gpfocus:not(:focus),
+.BasicUI .appportrait_LibraryItemBox_WYgDg.Focusable.gpfocus:focus {
+  outline: 2px solid rgba(255, 255, 255, 0.6);
+  outline-offset: -2px;
+}
+
+/* Paint inside the control so scroll containers cannot clip the fallback. */
+.BasicUI .gamepaddialog_Field.gpfocus:not(:focus) {
+  outline: 2px solid rgba(255, 255, 255, 0.85);
+  outline-offset: -2px;
+}
+.BasicUI button.gamepaddialog_Button_1kn70.DialogButton.gpfocus:not(:focus) {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+
+.BasicUI .appactionbutton_ButtonChild_2AzIX.Focusable.gpfocus:not(:focus):not(:disabled):not([aria-disabled="true"]) {
+  background: #1a9fff;
+  color: #0e141b;
+}
+.BasicUI .appactionbutton_Green_3cI5T .appactionbutton_ButtonChild_2AzIX.Focusable.gpfocus:not(:focus):not(:disabled):not([aria-disabled="true"]) {
+  background: #59bf40;
+  color: #fff;
+}
+.BasicUI .appactionbutton_ButtonChild_2AzIX.Focusable.gpfocus.appactionbutton_StreamingSelector_2q-gZ:not(:focus):not(:disabled):not([aria-disabled="true"]) {
+  background: #fff;
+  color: #0e141b;
+}
+.BasicUI .appactionbutton_ButtonChild_2AzIX.Focusable.gpfocus:not(:focus):not(:disabled):not([aria-disabled="true"]) .appactionbutton_ButtonText_33cnX {
+  color: inherit;
+}
+
 /* YMCC file receipt: current option presence; no visual rule. */
 :root { --ymcc-file-07e34e96ff7b3743: 1; }
 /* YMCC content receipt: exact bundled file revision. */
-:root { --ymcc-content-01fede0cb344dceb: 1; }
+:root { --ymcc-content-2d1b1fdf989fd8fb: 1; }

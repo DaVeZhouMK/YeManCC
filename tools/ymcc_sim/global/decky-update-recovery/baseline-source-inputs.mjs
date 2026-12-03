@@ -29,6 +29,8 @@ for(const relative of ['tsconfig.json','tsconfig.node.json','package.json']){con
 for(const relative of ['src/bridge/performanceControls.ts','src/bridge/controllerPersona.ts','src/bridge/virtualTargetPolicy.ts','src/bridge/settingsSnapshot.ts','src/bridge/settingsRepository.ts','src/bridge/performanceSchedule.ts','src/bridge/quickActionLock.ts','src/bridge/gamePolicyHysteresis.ts','PowerControl/GameTitlePolicy.json','src/bridge/gamedetect.ts','src/bridge/frameRateModel.ts','PowerControl/decky/PluginLoader_noconsole.exe']){const file=path.join(root,relative);if(!files.includes(file))files.push(file);}
 const appearancePack=JSON.parse(fs.readFileSync(path.join(root,'PowerControl/steam-appearance/manifest.json'),'utf8'));for(const file of appearancePack.files)files.push(path.join(root,'PowerControl/steam-appearance/themes',file.path));
 files.push(path.join(root,'tools/fixtures/steam_session_observer_publication.mjs'),path.join(root,'tools/decky_retained_session_repair_selftest.mjs'),path.join(root,'native/decky_package_maintenance.ps1'),path.join(root,'native/decky_package_maintenance_script.h'),path.join(root,'tools/decky_package_maintenance_embed.mjs'),path.join(root,'tools/decky_package_maintenance_selftest.ps1'));
+// The original Decky package ownership case also executes these ordinary rollback functions.
+files.push(path.join(root,'native/update_install_recovery.ps1'),path.join(root,'native/update_install_recovery_script.h'));
 files.push(...NATIVE_LAUNCH_WORKER_SOURCE_INPUTS.map(relative=>path.join(root,relative)));
 for(const relative of ['tools/ymcc_sim/global/decky-update-recovery/css-required-forwarding.mjs',...CSS_APPEARANCE_WORKER_SOURCE_INPUTS,...getCssAppearanceInputs(root)]){const file=path.join(root,relative);if(!files.includes(file))files.push(file);}
 files.push(path.join(root,'tools/ymcc_sim/global/decky-update-recovery/resource-fixture-tools.json'),path.join(root,'tools/ymcc_sim/global/decky-update-recovery/resource-fixture-tools.mjs'));
@@ -36,6 +38,9 @@ files.push(...['tools/decky_resource_cache_selftest.mjs','tools/decky_resource_c
 // Close repository-local literal reads and static local module imports. This
 // includes source modules bundled by nested consumers; assertions stay unchanged.
 const literalSeen=new Set();
+// These are not source dependencies: the appearance fixtures supply a private
+// runtime link, and the snapshot manifest describes the capture, not Decky.
+const incidentalLiteralPaths=new Set(['PowerControl/steam-appearance/backend.path','.ymcc-source-snapshot/manifest.json'].map(relative=>path.join(root,relative).toLowerCase()));
 const resolveLocalInput=candidate=>[candidate,...['.mjs','.js','.ts','.tsx','.vue','.json','.css','/index.mjs','/index.js','/index.ts'].map(ext=>candidate+ext)].find(file=>fs.existsSync(file)&&fs.statSync(file).isFile());
 for(let index=0;index<files.length;index++){
  const owner=files[index];if(!/\.(?:mjs|js|ts|tsx|vue)$/.test(owner)||literalSeen.has(owner))continue;literalSeen.add(owner);
@@ -47,13 +52,13 @@ for(let index=0;index<files.length;index++){
  for(const match of source.matchAll(/(?:from\s*|import\s*(?:\(\s*)?|require\(\s*|new URL\(\s*)['"]((?:\.|@\/)[^'"\r\n]+)['"]/g)){
   const specifier=match[1].split('?')[0];candidates.push(specifier.startsWith('@/')?path.resolve(root,'src',specifier.slice(2)):path.resolve(path.dirname(owner),specifier));
  }
- for(const candidate of candidates){if(!candidate.toLowerCase().startsWith((root+path.sep).toLowerCase()))throw Error('Local module input escaped repository: '+candidate);const resolved=resolveLocalInput(candidate);if(resolved&&!files.includes(resolved))files.push(resolved);}
+ for(const candidate of candidates){if(!candidate.toLowerCase().startsWith((root+path.sep).toLowerCase()))throw Error('Local module input escaped repository: '+candidate);if(incidentalLiteralPaths.has(candidate.toLowerCase()))continue;const resolved=resolveLocalInput(candidate);if(resolved&&!files.includes(resolved))files.push(resolved);}
 }
 // Nested native consumers compile their own source trees, not only the main
 // recovery fixture. Close every declared native translation unit/header too.
 const nestedNative=new Set();for(const file of [...files])if(/\.(?:cpp|h)$/.test(file)&&file!==path.join(root,'native/main.cpp'))closure(file,nestedNative);
 for(const file of nestedNative)if(!files.includes(file))files.push(file);
 // Existing explicit shared-power variant; no default producer or new ID.
-for(const relative of ["native/sleep_power_observation.h","native/sleep_power_remote_contract.h","native/sleep_power_remote_provider.h","tools/ymcc_sim/global/decky-update-recovery/shared-power-remote-provider.h","native/recovery_power_projection.h","native/recovery_state_publisher.h","native/recovery_power_boundary.h","native/steam_original_recovery_runtime.h","native/steam_original_recovery_policy.h","native/sleep_recovery_auto.h","native/sleep_resume_classification_native.inc","native/sleep_power_revocation.h","native/recovery_service.cpp","native/recovery_ui_progress.h","native/sleep_power_state.h","tools/recovery_ui_progress_win32_selftest.cpp","tools/fixtures/recovery_shared_power.mjs","tools/fixtures/recovery_shared_power_cases.h"]){const file=path.join(root,relative);if(!files.includes(file))files.push(file);}
+for(const relative of ["native/sleep_power_observation.h","native/sleep_power_remote_contract.h","native/sleep_power_remote_provider.h","tools/ymcc_sim/global/decky-update-recovery/shared-power-remote-provider.h","native/recovery_power_projection.h","native/recovery_resume_commit.h","native/recovery_state_publisher.h","native/recovery_power_boundary.h","native/steam_original_recovery_runtime.h","native/steam_original_recovery_policy.h","native/sleep_recovery_auto.h","native/sleep_resume_classification_native.inc","native/sleep_power_revocation.h","native/recovery_service.cpp","native/recovery_ui_progress.h","native/sleep_power_state.h","tools/recovery_ui_progress_win32_selftest.cpp","tools/fixtures/recovery_shared_power.mjs","tools/fixtures/recovery_shared_power_cases.h"]){const file=path.join(root,relative);if(!files.includes(file))files.push(file);}
 return files;
 }

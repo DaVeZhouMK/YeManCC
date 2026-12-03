@@ -2071,6 +2071,8 @@ CSS 唤醒走原 guard 在 Ready 后约10/30/60秒的有限检查，重复电源
 
 `gameMedia.steamForeground` 与 `gameMedia.steamForegroundChanged` 同源于 `steamDemand::foreground()`；主线 main 在 `reg_background` 注册 reader，缺 reader 保守拒绝。`native/steam_wallpaper_foreground.h` 维护进程内 ownerEpoch 与安全整数 revision；稳定读取不改变租约，前台 WinEvent/电源/Steam 会话或模式变化、用户壁纸 OFF 撤销旧请求。复用现有 mousePolicy 前台 hook，回调只失效并合并 PostMessage；不新增常驻线程、轮询或 exe 全扫。设置仅在提交/重置事件读取最新配置，旧 ON 刷新不能覆盖新 OFF。
 
+当壁纸已撤回可见请求时，新的原生大屏前台通知通过现有已认证连接发送 `wallpaper-foreground-hint`，不授播放许可。若通知早于 Web 电源放行，只保留当前那一条，关闭、换连接或更新的否定事实会作废它。CEF 尚隐藏或挂起时不启动计时器；可见或恢复后消费待处理提示。可见页面立即复查焦点，未就绪才在 250、750、2000 ms 三个时间点补查，不常驻轮询。当前卡片重新发出可见请求后，仍须取得新鲜原生证明才读媒体。独立有界日志记录本地阻断、请求、空帧原因与首帧提交，不被普通切卡日志消耗。
+
 准入同时要求已确认的 Big Picture 模式和文档 epoch、实际前台可见非最小化窗口、同 Windows 会话、Steam 安装树内精确 UI image、UI/Steam 根进程存活与出生身份，并在返回前再核一遍。shared observer 的 uiWindow 是候选，不能独立授予权限。当前 SDL_app 的中简/中繁/英语大屏窗口标题是额外保守 surface 门；其它语言/客户端窗口变化 UNKNOWN，不能把任一 steamwebhelper、Menu、Overlay 或假标题当大屏。真实现场只做过无操作窗口清单：本机大屏当时最小化，未切换焦点。
 
 实际精确函数+header 的隔离 Win32/Steam/文件端口定向 84 断言通过（含100稳定读取、同PID新birth、快速blur/refocus、在途OFF/换代、异常句柄归还）；不是安装版播放/暂停或完整产品验收。源/预算/依赖见 `Testing/YMCC/Evidence/BackgroundIdleOptimization-20261101/RuntimeObservation/MethodUpgrade-20261102/SteamForegroundAuthority/`，与库/TS owner 的 demandEpoch+demandRevision 与 commit 后门共同接线；尚待完整主线构建、安装和外部CPU复测。
@@ -32057,6 +32059,8 @@ Win5记录中的CrashLogsGenerator.exe和codCrashHandler.exe曾被识别为高�
 ## 2026-11-11：手柄 Steam／三点快捷动作复用触摸菜单通道
 
 手柄规则中的 Steam 键和三点键由旧虚拟脉冲／Ctrl+1 分支统一为触摸既有 `menu.button` 通道，两入口共同调用 `nativeSteamMenuButton`。虚拟模式独立，来源、规则、OEM/WMI、录制、退出、电源和不确定结果边界保留；新菜单仅终止接纳时已有触摸补发，不误取消后来触摸。普通快捷动作保持单发，触摸原 3 秒补发不改。PS/Xbox/Gamebar 原路径保留，动作说明和失败提示同步。
+
+2026-11-27：两个键收到 Steam 明确的 `keyDelivered:true` 回执后，在 `nativeSteamMenuButton` 共用一次 Decky 完成通知。仅在原输入和电源范围、公共 Steam 会话仍有效且 Decky 开启时，交给公共 `ModeObserver` 原读槽合并，再唤醒现有 Decky 健康检查；无插件页面或 Loader 时也可请求共享读，启动仍由原大屏发布和 Runtime 准入决定。不重发菜单键，不用回执代替可见或可操作证明，不新增轮询、重启权限或恢复次数。诊断用 `connection-check` / `steam-menu-completion` 区分两键来源和读槽状态。
 
 原生定向235、原Steam接收端137、现有映射Vue18项及私有完整来源类型检查通过，旧源通道差异反例复现。环境及闭包初次失败保持原件；完整EXE、打包、部署与实物手柄/游戏画面未验收。见 `docs/screen-standalone-steam-global-keys-20261011.md` 与 `Testing/YMCC/Evidence/ControllerSteamMenuChannel-20261111`。
 

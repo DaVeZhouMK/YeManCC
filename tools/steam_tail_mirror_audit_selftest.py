@@ -8,7 +8,7 @@ import warnings
 import zipfile
 
 from log_lane_audit import SteamTailMirrorAudit, audit_zip
-from steam_tail_alias_reader import RECEIPT, read_steam_tail
+from steam_tail_alias_reader import CONTROLLER_TAIL, RECEIPT, SUFFIX_RECEIPT_KEY, TARGETS, read_steam_tail
 
 
 class SteamTailMirrorTests(unittest.TestCase):
@@ -60,6 +60,28 @@ class SteamTailMirrorTests(unittest.TestCase):
         _, pair = self.check_archive(rows + rows[1:], self.manifest())
         self.assertEqual(pair['state'], 'ambiguous')
 
+    def test_truncated_tail_overlap_requires_exact_suffix_and_consistent_lengths(self):
+        size = SteamTailMirrorAudit.LIMIT
+        data = b'a' * (size - 1) + b'\x00'
+        canonical = b'prefix' + data
+        manifest = self.manifest(truncated=True, copiedBytes=size, originalBytes=len(canonical))
+        rows = [(self.canonical, canonical), (self.tail, data)]
+        expected = dict(canonicalOffsetBytes=6, bytes=size, sha256=hashlib.sha256(data).hexdigest(),
+                        tailCompressedBytes=size)  # The fixture uses ZIP_STORED.
+        for order in (rows, rows[::-1]):
+            view, pair = self.check_archive(order, manifest)
+            self.assertEqual(pair['state'], 'truncated-tail-retained')
+            self.assertEqual(pair['verifiedCanonicalSuffix'], expected)
+            self.assertEqual(view['verifiedSuffixRedundantBytes'], size)
+            self.assertEqual(view['exactMatchRedundantBytes'], 0)
+        cases = (([(self.canonical, data + b'prefix'), (self.tail, data)], manifest),
+                 (rows, self.manifest(truncated=True, copiedBytes=size, originalBytes=len(canonical) + 1)),
+                 (rows + rows[:1], manifest))
+        for test_rows, test_manifest in cases:
+            view, pair = self.check_archive(test_rows, test_manifest)
+            self.assertNotIn('verifiedCanonicalSuffix', pair)
+            self.assertEqual(view['verifiedSuffixTailCompressedBytes'], 0)
+
     def test_missing_wrong_and_repeated_provenance_do_not_supply_a_pair(self):
         rows = [(self.tail, b'abcd'), (self.canonical, b'abcd')]
         _, pair = self.check_archive(rows)
@@ -105,6 +127,35 @@ class SteamTailMirrorTests(unittest.TestCase):
         return json.dumps({'steamTailAliases': {'schema': 1, 'entries': [
             {'tail': self.tail, 'canonical': self.canonical, 'bytes': len(data),
              'sha256': hashlib.sha256(data).hexdigest()}]}})
+
+    def test_controller_suffix_round_trip_and_rejections(self):
+        self.tail = CONTROLLER_TAIL
+        self.canonical = TARGETS[self.tail]
+        data = b'a' * (SteamTailMirrorAudit.LIMIT - 1) + b'\r'
+        canonical = b'prefix' + data
+        claim = dict(schema=1, canonical=self.canonical, canonicalBytes=len(canonical),
+                     canonicalOffsetBytes=6, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+        def snapshot(value, **extra):
+            return (RECEIPT, json.dumps({SUFFIX_RECEIPT_KEY: value, **extra}))
+
+        rows = [(self.canonical, canonical), snapshot(claim)]
+        self.assertEqual(self.resolve(rows), data)
+        self.assertEqual(self.resolve(rows + [(self.tail, b'physical')]), b'physical')
+        report, _ = self.check_archive(rows)
+        pair = next(pair for pair in report['pairs'] if pair['tail'] == self.tail)
+        self.assertEqual(pair['state'], 'verified-suffix-alias')
+        self.assertEqual(report['verifiedSuffixRedundantBytes'], 0)
+        for invalid in (dict(claim, canonicalOffsetBytes=5), dict(claim, sha256='0' * 64),
+                        dict(claim, canonicalBytes=len(canonical) + 1, canonicalOffsetBytes=7),
+                        dict(claim, canonical='steam/logs/unknown.txt')):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.resolve([(self.canonical, canonical), snapshot(invalid)])
+        conflict = json.loads(self.alias_snapshot(b'abcd'))
+        for bad_rows in (rows + rows[:1], rows + rows[-1:],
+                         [(self.canonical, canonical), snapshot(claim, **conflict)]):
+            with self.assertRaises(ValueError):
+                self.resolve(bad_rows)
 
     def resolve(self, rows):
         with tempfile.TemporaryDirectory() as root:

@@ -6,11 +6,11 @@ import { honeycombOutline } from '@/bridge/monitorHoneycombStyle';
 import { createHudFpsVisibilityGate } from '@/bridge/monitorHudFpsVisibility';
 import { packedBarWidth } from '@/bridge/monitorBarPacking';
 import { coreTileLayout, coreTileUsage } from '@/bridge/monitorCoreTiles';
-import { HUD_METRICS, HUD_PERCENT_GRAPHS, hudBaseLayout, isHorizontalHudLayout, isVerticalHudLayout, hudFontFamily, hudPercentValue, hudTemperatureWarning, hudMetricDigitSlots, hudTextScale, HUD_VALUE_SCALE_MAX, hudValue, hudMetricAvailable, hudVisibleFields, sameHudFields, sameHudRenderData, percentBar, type HudMetricId, type HudAppearance, type HudMetricToggles, type HudData } from '@/bridge/monitorHudModel';
+import { HUD_METRICS, HUD_PERCENT_GRAPHS, hudBaseLayout, isVerticalHudLayout, hudFontFamily, hudPercentValue, hudTemperatureWarning, hudMetricDigitSlots, hudTextScale, HUD_VALUE_SCALE_MAX, hudValue, hudMetricAvailable, hudVisibleFields, sameHudFields, sameHudRenderData, percentBar, type HudMetricId, type HudAppearance, type HudMetricToggles, type HudData } from '@/bridge/monitorHudModel';
 import { createFrameTimeCurveCache } from '@/bridge/monitorFrameTime';
 import { HUD_TIFA_UNDERLAY } from '@/bridge/monitorHudUnderlayDemo';
 import { HUD_AC8_UNDERLAY } from '@/bridge/monitorHudUnderlayAc8';
-const props = defineProps<{ appearance: HudAppearance; fields: HudMetricToggles; data: HudData }>();
+const props = defineProps<{ appearance: HudAppearance; fields: HudMetricToggles; data: HudData; fitSingleRow?: boolean }>();
 const emit = defineEmits<{ (event: 'layout'): void }>();
 const fpsReady = ref(false);
 const fpsGate = createHudFpsVisibilityGate({ now: () => Date.now(), emit: ready => { fpsReady.value = ready; },
@@ -45,6 +45,8 @@ const special = new Set<string>(['fps', 'cpuCores', 'frametimeGraph', ...HUD_PER
 // A graph-only source such as cpuPeak must stay graph-only even with old fields.
 const vertical = computed(() => isVerticalHudLayout(props.appearance.layout));
 const baseLayout = computed(() => hudBaseLayout(props.appearance.layout));
+const singleRow = computed(() => baseLayout.value === 'singleRow');
+const transparent = computed(() => props.appearance.layout === 'transparent');
 const honeycomb = computed(() => props.appearance.layout === 'honeycomb');
 const honeycombSegments = computed(() => honeycomb.value && (!props.appearance.fpsFont || props.appearance.fpsFont === 'inherit')); 
 const groupDefinitions = groupNames.map(name => ({ name, key: name, label: name === '内存' ? 'MEM' : name === '读写' ? 'I/O' : name === '电池' ? 'BATT' : name === '附加' ? 'TIME' : name,
@@ -76,15 +78,15 @@ const inlineGraphs = computed(() => Object.fromEntries(
 // Layout depends on selected fields, never on each 1 Hz numeric update.
 const selectedCount = computed(() => HUD_METRICS.filter(metric => props.fields[metric.id]).length);
 const selectedGroups = computed(() => new Set(HUD_METRICS.filter(metric=>props.fields[metric.id]).map(metric=>metric.group)).size);
-const compact = computed(() => selectedGroups.value <= 2 && selectedCount.value <= 5 &&
+const compact = computed(() => !singleRow.value && selectedGroups.value <= 2 && selectedCount.value <= 5 &&
   !props.fields.cpuCores && !props.fields.frametimeGraph && !HUD_PERCENT_GRAPHS.some(graph=>props.fields[graph.id]));
 // Three-item presentation (and its partial/auto-hidden subsets) is display-only.
 const summary = computed(() => compact.value && selectedCount.value > 0 &&
   HUD_METRICS.every(metric => !props.fields[metric.id] || ['fps', 'cpuPower', 'cpuTemp'].includes(metric.id)));
-const horizontal = computed(() => isHorizontalHudLayout(props.appearance.layout));
+const horizontal = computed(() => baseLayout.value === 'cinema');
 const full = computed(() => selectedCount.value > 30);
-const dense = computed(() => groups.value.length > 4 && !horizontal.value && !vertical.value && (full.value || baseLayout.value === 'capsule'));
-const underlaySource = computed(() => props.appearance.underlay === 'tifa' ? HUD_TIFA_UNDERLAY : props.appearance.underlay === 'ac8-pink' ? HUD_AC8_UNDERLAY : props.appearance.underlay === 'custom' ? props.appearance.underlayImage || '' : props.appearance.underlay === 'game-logo' ? renderData.value.gameLogo || '' : '');
+const dense = computed(() => groups.value.length > 4 && !singleRow.value && !horizontal.value && !vertical.value && (full.value || baseLayout.value === 'capsule'));
+const underlaySource = computed(() => transparent.value ? '' : props.appearance.underlay === 'tifa' ? HUD_TIFA_UNDERLAY : props.appearance.underlay === 'ac8-pink' ? HUD_AC8_UNDERLAY : props.appearance.underlay === 'custom' ? props.appearance.underlayImage || '' : props.appearance.underlay === 'game-logo' ? renderData.value.gameLogo || '' : '');
 const fpsEmphasis = computed(() => props.appearance.fpsEmphasis !== false);
 const duetSummary = computed(() => summary.value && baseLayout.value === 'capsule' && !honeycomb.value);
 // Reserve three tabular digit slots. Numeric updates never change the font
@@ -144,6 +146,8 @@ function hasContent(group: typeof groups.value[number]) {
   return group.metrics.length > 0 || group.name !== '帧率';
 }
 const board = ref<HTMLElement | null>(null), barWidth = ref<number | null>(null);
+const singleRowScaleLimit = ref(Infinity);
+const fitSingleRow = computed(() => singleRow.value && props.fitSingleRow);
 const underlayBounds = ref<{width:number;height:number} | null>(null);
 let underlayObserver: ResizeObserver | null = null;
 // Explicit logical pixel bounds avoid a stale percentage-sized image in a
@@ -170,19 +174,31 @@ onUnmounted(() => {underlayObserver?.disconnect();underlayObserver=null;});
 
 let observer: ResizeObserver | null = null, frame: number | null = null, frameWindow: Window | null = null, parent: HTMLElement | null = null, disposed = false;
 function scheduleBarFit() {
-  if (disposed || !horizontal.value || summary.value || frame !== null) return;
+  if (disposed || (!horizontal.value && !fitSingleRow.value) || summary.value || frame !== null) return;
   const win = board.value?.ownerDocument.defaultView; if (!win) return;
   frameWindow = win; frame = win.requestAnimationFrame(() => { frame = null; frameWindow = null; fitBar(); });
 }
 function fitBar() {
   const el = board.value;
-  if (!el || !parent || !horizontal.value || summary.value) return;
+  if (!el || !parent || (!horizontal.value && !fitSingleRow.value) || summary.value) return;
   const win = el.ownerDocument.defaultView; if (!win) return;
   const style = win.getComputedStyle(el), outer = win.getComputedStyle(parent);
   // client/offset widths are CSS-logical units, unlike zoomed DOM rectangles.
   // The parent is outside the HUD zoom; pack in the board's base-size units.
   const scale = props.appearance.scale;
-  const available = (parent.clientWidth - parseFloat(outer.paddingLeft) - parseFloat(outer.paddingRight)) / scale;
+  const viewportWidth = parent.clientWidth - parseFloat(outer.paddingLeft) - parseFloat(outer.paddingRight);
+  if (fitSingleRow.value) {
+    // max-content gives the unzoomed width, including all selected fields.
+    const width = parseFloat(style.width);
+    // Reserve a small gutter for device-pixel rounding across inline tracks.
+    if (width > 0 && viewportWidth > 0) {
+      const next = Math.floor((viewportWidth - 8) / width * 1000) / 1000;
+      const current = singleRowScaleLimit.value;
+      if (next > 0 && (Math.abs(next - current) * width > 8 || (current > next && el.getBoundingClientRect().width > viewportWidth))) singleRowScaleLimit.value = next;
+    }
+    return;
+  }
+  const available = viewportWidth / scale;
   const padding = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
   const children = Array.from(el.querySelectorAll<HTMLElement>(':scope > .hud-column > .hud-group,:scope > .hud-empty'));
   // offsetWidth rounds each group before summation; at 200% that can push
@@ -200,8 +216,17 @@ function reconnectBarFit() {
   observer?.disconnect(); observer = null;
   if (frame !== null) frameWindow?.cancelAnimationFrame(frame); frame = null; frameWindow = null;
   barWidth.value = null; parent = board.value?.parentElement ?? null;
-  if (disposed || !horizontal.value || summary.value || !board.value || !parent) return;
+  if (disposed || (!horizontal.value && !fitSingleRow.value) || summary.value || !board.value || !parent) return;
   const win = board.value.ownerDocument.defaultView;
+  if (fitSingleRow.value) {
+    if (win?.ResizeObserver) {
+      observer = new win.ResizeObserver(scheduleBarFit);
+      observer.observe(parent);
+      observer.observe(board.value);
+    }
+    fitBar();
+    return;
+  }
   if (win?.ResizeObserver) {
     // Event-driven only: no resident loop and no watcher on 1 Hz sensor values.
     let parentWidth = parent.clientWidth;
@@ -218,15 +243,19 @@ function reconnectBarFit() {
   scheduleBarFit();
 }
 onMounted(reconnectBarFit);
+watch(fitSingleRow, () => { singleRowScaleLimit.value = Infinity; });
 // A primitive layout signature: data-only snapshots must not clear width/reconnect
 // observers every second merely because computed group arrays got a new identity.
 watch(() => JSON.stringify([props.appearance.layout, props.appearance.font, props.appearance.fpsFont, props.appearance.scale, props.appearance.textScale, props.appearance.valueScales, props.appearance.showCpuName, props.appearance.showGpuName, props.data.cpuName, props.data.gpuName, props.appearance.gap, fpsEmphasis.value,
-  groups.value.map(group => group.name + ':' + group.metrics.map(metric => metric.id).join(',') + ':' + group.extra + ':' + group.graphs.map(graph=>graph.id).join(',')).join('|'),
+  fitSingleRow.value, groups.value.map(group => group.name + ':' + group.metrics.map(metric => metric.id).join(',') + ':' + group.extra + ':' + group.graphs.map(graph=>graph.id).join(',')).join('|'),
   visibleFields.value.cpuCores, visibleFields.value.frametimeGraph, HUD_PERCENT_GRAPHS.map(graph => visibleFields.value[graph.id]), visibleFields.value.fps]),
   () => { barWidth.value = null; void nextTick(reconnectBarFit); });
 onUnmounted(() => { disposed = true; observer?.disconnect(); if (frame !== null) frameWindow?.cancelAnimationFrame(frame); });
 const textScale = computed(()=>hudTextScale(props.appearance.textScale,1.2));
 function metricScale(id: string) { return hudTextScale(props.appearance.valueScales?.[id as HudMetricId],1,HUD_VALUE_SCALE_MAX); }
+const singleRowLabels: Partial<Record<HudMetricId, string>> = {
+  tdpLimit: 'TDP', vramUsage: 'VRAM', ramUsage: 'RAM', netDown: '下载', netUp: '上传', diskRead: '读取', diskWrite: '写入', batteryPercent: '电池',
+};
 function groupLabel(group: {name:string;label:string}) {
   if(group.name==='CPU' && props.appearance.showCpuName && renderData.value.cpuName)return renderData.value.cpuName;
   if(group.name==='GPU' && props.appearance.showGpuName && renderData.value.gpuName)return renderData.value.gpuName;
@@ -237,9 +266,9 @@ const boardStyle = computed(() => ({
   width: emptyHidden.value ? '1px' : horizontal.value && summary.value ? 'max-content' :
     horizontal.value && barWidth.value !== null ? barWidth.value + 'px' : undefined,
   // Whole-board zoom remains independent from the glyph scale below.
-  fontSize: '13px', '--hud-text-scale':textScale.value, '--hud-type-ratio':textScale.value/1.2, '--hud-fps-value-scale':metricScale('fps'), fontFamily: hudFontFamily(props.appearance.font), '--hud-fps-font': props.appearance.fpsFont === 'inherit' || !props.appearance.fpsFont ? 'inherit' : hudFontFamily(props.appearance.fpsFont), zoom: props.appearance.scale,
+  fontSize: '13px', '--hud-text-scale':textScale.value, '--hud-type-ratio':textScale.value/1.2, '--hud-fps-value-scale':metricScale('fps'), fontFamily: hudFontFamily(props.appearance.font), '--hud-fps-font': props.appearance.fpsFont === 'inherit' || !props.appearance.fpsFont ? 'inherit' : hudFontFamily(props.appearance.fpsFont), zoom: fitSingleRow.value ? Math.min(props.appearance.scale,singleRowScaleLimit.value) : props.appearance.scale,
   '--hud-fps-size': fpsEmphasis.value ? fpsEmphasisSize.value : '1.65em',
-  backgroundColor: emptyHidden.value || honeycomb.value ? 'transparent' : `rgba(16,22,31,${props.appearance.opacity})`, borderRadius: props.appearance.radius + 'px',
+  backgroundColor: emptyHidden.value || honeycomb.value || transparent.value ? 'transparent' : `rgba(16,22,31,${props.appearance.opacity})`, borderRadius: props.appearance.radius + 'px',
   '--hud-opacity': props.appearance.opacity, '--hud-image-opacity': props.appearance.underlayOpacity ?? .28,
   '--hud-gap': props.appearance.gap + 'px', '--hud-honeycomb-text':textScale.value/1.2, '--hud-honeycomb-fps-height':114*(textScale.value/1.2)*metricScale('fps')*(fpsEmphasis.value?1:.55)+'px', '--hud-accent': honeycomb.value ? `hsl(7 ${Math.round(100 * props.appearance.saturation)}% 60%)` : `hsl(195 ${Math.round(62 * props.appearance.saturation)}% 72%)`,
   '--hud-secondary': honeycomb.value ? `hsl(10 ${Math.round(40 * props.appearance.saturation)}% 65%)` : `rgba(225,233,242,${.55 + .35 * props.appearance.saturation})`,
@@ -336,7 +365,7 @@ onUnmounted(()=>{fpsShellObserver?.disconnect();fpsShellObserver=null;});
 
 </script>
 <template>
-  <div v-memo="[sameHudRenderData(renderData,renderData,fields)?renderData:{},renderAppearance,renderFields,fpsValid,visibleFields,framePaths,boardStyle,duetAlignment,fpsShell,underlayBounds]" ref="board" class="ymcc-hud" :class="['ymcc-hud--' + baseLayout, { 'ymcc-hud--honeycomb':honeycomb, 'ymcc-hud--honeycomb-summary':honeycomb && summary, 'ymcc-hud--image-underlay': !!underlaySource && !emptyHidden, 'ymcc-hud--fps-emphasis': fpsEmphasis, 'ymcc-hud--fps-regular': !fpsEmphasis, 'ymcc-hud--dense': dense, 'ymcc-hud--horizontal': horizontal, 'ymcc-hud--vertical': vertical, 'ymcc-hud--full': full, 'ymcc-hud--compact': compact, 'ymcc-hud--summary': summary, 'ymcc-hud--duet-summary': duetSummary, 'ymcc-hud--summary-split': summary && visibleFields.fps && (visibleFields.cpuPower || visibleFields.cpuTemp) }]" :style="boardStyle" data-monitor-hud="ymcc" :data-hud-layout="honeycomb ? 'honeycomb' : baseLayout">
+  <div v-memo="[sameHudRenderData(renderData,renderData,fields)?renderData:{},renderAppearance,renderFields,fpsValid,visibleFields,framePaths,boardStyle,duetAlignment,fpsShell,underlayBounds]" ref="board" class="ymcc-hud" :class="['ymcc-hud--' + baseLayout, { 'ymcc-hud--transparent':transparent, 'ymcc-hud--honeycomb':honeycomb, 'ymcc-hud--honeycomb-summary':honeycomb && summary, 'ymcc-hud--image-underlay': !!underlaySource && !emptyHidden, 'ymcc-hud--fps-emphasis': fpsEmphasis, 'ymcc-hud--fps-regular': !fpsEmphasis, 'ymcc-hud--dense': dense, 'ymcc-hud--horizontal': horizontal, 'ymcc-hud--vertical': vertical, 'ymcc-hud--full': full, 'ymcc-hud--compact': compact, 'ymcc-hud--summary': summary, 'ymcc-hud--duet-summary': duetSummary, 'ymcc-hud--summary-split': summary && visibleFields.fps && (visibleFields.cpuPower || visibleFields.cpuTemp) }]" :style="boardStyle" data-monitor-hud="ymcc" :data-hud-layout="appearance.layout">
     <MonitorHoneycombFrame v-if="honeycomb && !emptyHidden" :width="underlayBounds?.width ?? 560" :height="underlayBounds?.height ?? 267" :opacity="appearance.opacity" />
     <header v-if="honeycomb && !emptyHidden" class="hud-honeycomb-topline"><span class="hud-honeycomb-identity"><i aria-hidden="true"></i><b>运行监控</b><span>HEXA / 01</span></span><span class="hud-honeycomb-status">▪ YMCC</span></header>
     <img v-if="underlaySource && !emptyHidden" class="hud-image-underlay" :src="underlaySource" :style="underlayStyle" @load="refreshUnderlayBounds" alt="" aria-hidden="true" draggable="false" decoding="async" />
@@ -381,10 +410,10 @@ onUnmounted(()=>{fpsShellObserver?.disconnect();fpsShellObserver=null;});
         </div>
       </div>
       <div v-if="hasContent(group)" class="hud-group-content">
-        <div v-if="group.name !== '帧率' && !summary" class="hud-group-label">{{ groupLabel(group) }}</div>
+        <div v-if="group.name !== '帧率' && !summary && (!singleRow || group.name === 'CPU' || group.name === 'GPU')" class="hud-group-label">{{ groupLabel(group) }}</div>
         <div v-if="group.metrics.length" class="hud-values" :class="{ 'hud-values--battery': group.name === '电池', 'hud-values--battery-level': group.name === '电池' && visibleFields.batteryPercent, 'hud-values--battery-pair': group.name === '电池' && visibleFields.batteryPower && visibleFields.batteryTime }">
           <div v-for="metric in group.metrics" :key="metric.id" class="hud-metric" :data-hud-metric="metric.id" :style="{ '--hud-value-scale':metricScale(metric.id), '--hud-battery-factor':textScale * metricScale(metric.id) }" :data-percent-alert="metric.id === 'batteryPercent' ? percentGraphAlert(metric.id) : undefined">
-            <span class="hud-metric-label">{{ summary && group.name === 'CPU' ? groupLabel(group) + ' ' + metric.label : metric.label }}</span>
+            <span class="hud-metric-label">{{ singleRow ? (singleRowLabels[metric.id] ?? metric.label) : summary && group.name === 'CPU' ? groupLabel(group) + ' ' + metric.label : metric.label }}</span>
             <template v-if="metric.id === 'batteryPercent' && inlineGraph(metric.id)">
               <div class="hud-percent-graph hud-percent-graph--inline hud-percent-graph--battery" :data-percent-alert="percentGraphAlert(metric.id)" :data-hud-metric="inlineGraph(metric.id)!.id" :data-percent-state="percentValues[metric.id] === null ? 'unknown' : 'live'">
                 <div class="hud-battery-track" role="meter" aria-label="剩余电量" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="percentValues[metric.id] ?? undefined" :aria-valuetext="percentValues[metric.id] === null ? '未知' : undefined">
@@ -720,6 +749,43 @@ onUnmounted(()=>{fpsShellObserver?.disconnect();fpsShellObserver=null;});
 .hud-honeycomb-bottomline>span:last-child { font-size:18px;line-height:10px; }
 .hud-honeycomb-stripes { display:flex;gap:3px; }
 .hud-honeycomb-stripes i { display:block;width:14px;height:4px;background:var(--hud-accent);transform:skewX(-28deg); }
+
+/* One baseline for text and readings; optional meters sit beside, not below, their readings. */
+.ymcc-hud--singleRow { display:flex;flex-wrap:nowrap;align-items:baseline;gap:0;padding:.52em .8em;white-space:nowrap; }
+.ymcc-hud--singleRow .hud-group { flex:none;align-self:baseline;align-items:baseline;gap:.48em;padding:0; }
+.ymcc-hud--singleRow .hud-group+.hud-group { margin-left:.62em;padding-left:.62em;border-left:1px solid rgb(225 233 242 / 20%); }
+.ymcc-hud--singleRow :is(.hud-group-content,.hud-values,.hud-metric,.hud-fps-stack,.hud-fps,.hud-percent-graphs) { display:flex;flex-direction:row;flex-wrap:nowrap;align-items:baseline;gap:.48em; }
+.ymcc-hud--singleRow :is(.hud-metric,.hud-fps) { gap:.3em; }
+.ymcc-hud--singleRow .hud-values--battery-level.hud-values--battery-pair [data-hud-metric="batteryPercent"] { align-self:baseline; }
+.ymcc-hud--singleRow .hud-group-label { margin:0;max-width:none;color:var(--hud-accent); }
+.ymcc-hud--singleRow [data-hud-group="GPU"] .hud-group-label { color:#b1e5b2; }
+.ymcc-hud--singleRow [data-hud-metric="tdpLimit"] .hud-metric-label { color:#f1c880; }
+.ymcc-hud--singleRow .hud-fps-label { color:#ffbaa8; }
+.ymcc-hud--singleRow :is(.hud-group-label,.hud-metric-label,.hud-fps-label,.hud-percent-label) { font-size:calc(1.22em * var(--hud-text-scale));font-weight:600;letter-spacing:0;white-space:nowrap; }
+.ymcc-hud--singleRow .hud-number { font-size:calc(1.42em * var(--hud-text-scale));font-weight:620; }
+.ymcc-hud--singleRow .hud-number small,.ymcc-hud--singleRow .hud-battery-value small { font-size:.88em; }
+.ymcc-hud--singleRow .hud-value-digits { text-align:center; }
+.ymcc-hud--singleRow .hud-fps strong { height:auto;line-height:1.15;font-weight:650;letter-spacing:0;font-size:calc(1.78em * var(--hud-text-scale) * var(--hud-fps-value-scale)); }
+.ymcc-hud--singleRow.ymcc-hud--fps-regular .hud-fps strong { font-size:calc(1.42em * var(--hud-text-scale) * var(--hud-fps-value-scale)); }
+.ymcc-hud--singleRow .hud-fps-placeholder { font-size:.72em;vertical-align:baseline;letter-spacing:0; }
+.ymcc-hud--singleRow .hud-fps-stack { align-self:baseline; }
+.ymcc-hud--singleRow .hud-fps-stack--graph-only { width:auto; }
+.ymcc-hud--singleRow .hud-chart,.ymcc-hud--singleRow .hud-percent-graphs,.ymcc-hud--singleRow .hud-percent-graph--inline { margin:0;align-self:center; }
+.ymcc-hud--singleRow .hud-fps-stack > .hud-chart--fps { width:4em;min-width:4em; }
+.ymcc-hud--singleRow .hud-fps-stack > .hud-chart--fps svg { height:1.25em; }
+.ymcc-hud--singleRow .hud-core-bars { display:flex;gap:.1em;min-width:0; }
+.ymcc-hud--singleRow .hud-core-track { width:.28em;height:1em;border:0; }
+.ymcc-hud--singleRow .hud-percent-graph { display:inline-flex;gap:.3em;align-items:baseline; }
+.ymcc-hud--singleRow .hud-percent-label { margin:0; }
+.ymcc-hud--singleRow .hud-percent-track { min-width:2.4em;align-self:center; }
+.ymcc-hud--singleRow .hud-percent-graph--battery.hud-percent-graph--inline { align-self:baseline; }
+.ymcc-hud--singleRow .hud-battery-value { font-size:1em; }
+.ymcc-hud--singleRow .hud-battery-track:has(> .hud-battery-value) { font-size:calc(1.36em * var(--hud-text-scale));height:1.35em;width:max(3.2em,calc(3.2em * var(--hud-value-scale,1))); }
+
+/* Preserve capsule geometry while drawing only instrumentation over the game. */
+.ymcc-hud--transparent { outline:0;box-shadow:none;text-shadow:0 1px 3px #000,0 0 2px #000; }
+.ymcc-hud--transparent .hud-group,.ymcc-hud--transparent .hud-group+.hud-group { border-color:transparent; }
+.ymcc-hud--transparent.ymcc-hud--summary-split [data-hud-group="CPU"]::before { background:none; }
 .hud-honeycomb-stripes i:nth-last-child(-n+3) { opacity:.35; }
 .ymcc-hud--honeycomb .hud-image-underlay { border-radius:0; }
 

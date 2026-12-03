@@ -118,4 +118,4 @@ template<class A>bool msiDinputObservePhysicalXinputReturn(const A&,ULONGLONG){+
 template<class A>void msiForegroundIsolationObserveNative(const A&){++memory::msiNotifications;}
 template<class A>void msiNativeForegroundObserveSource(const A&,std::uint64_t){++memory::msiNotifications;}
 
-template<class Identity>static void hidHideLogPhysicalIdentityObservation(const Identity&,std::uint64_t,bool){} // Existing fixture logging effect boundary.
+template<class Identity>static void hidHideLogPhysicalIdentityObservation(const Identity&,std::uint64_t,bool,const char*){} // Existing fixture logging effect boundary.

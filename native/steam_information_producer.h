@@ -245,7 +245,9 @@ inline Facts collect(std::uint32_t mask,steamsession::Observer& observer,const s
 }
 using AcquireRead=std::function<steamsession::SourceOwner::Read()>;
 using Reader=std::function<Facts(std::uint32_t,const std::shared_ptr<const processInventory::Snapshot>&,const steamsession::SourceOwner::Read&)>;
-inline LRESULT serve(HWND providerWindow,HWND sender,const COPYDATASTRUCT* data,const Reader& reader,const AcquireRead& acquireRead)noexcept{
+template<class PowerCurrent>
+inline LRESULT serve(HWND providerWindow,HWND sender,const COPYDATASTRUCT* data,const Reader& reader,const AcquireRead& acquireRead,
+    const PowerCurrent& powerCurrent)noexcept{
     try{
         if(!data||data->dwData!=messageTag||data->cbData!=sizeof(Request)||!data->lpData||!sender)return FALSE;
         Request request;std::memcpy(&request,data->lpData,sizeof(request));
@@ -268,6 +270,7 @@ inline LRESULT serve(HWND providerWindow,HWND sender,const COPYDATASTRUCT* data,
         const auto facts=reader(request.mask,table,reading);const auto body=encode(facts).dump();if(!reading.current()||!facts.available||body.empty()||body.size()>=payloadCapacity||!provider.live()||!caller.live()||!ancestry.live())return FALSE;
         DWORD finalPid=0;GetWindowThreadProcessId(sender,&finalPid);if(!reading.current()||finalPid!=caller.pid||!matches(wire->request,request)||wire->committed)return FALSE;
         std::memcpy(wire->payload,body.data(),body.size());wire->bytes=static_cast<std::uint32_t>(body.size());wire->providerPid=provider.pid;wire->providerBirth=provider.birth;
+        if(!reading.current()||!powerCurrent())return FALSE;
         MemoryBarrier();InterlockedExchange(&wire->committed,1);return protocol;
     }catch(...){return FALSE;}
 }

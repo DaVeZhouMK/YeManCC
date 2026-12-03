@@ -9,7 +9,7 @@ export const MODULE='tools/ymcc_sim/global/battery-ui-native-recovery-consumer';
 export const CASE_ID='battery.ui-native-recovery-consumer';
 export const REPO=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../..');
 export const INPUT_LIMIT=3072;
-const consumers=['tools/ymcc_sim/global/snapshot-node-tools.mjs','tools/ymcc_sim/global/source-snapshot.mjs','package.json','src/styles/tokens.css','src/assets/mouse-classic.png','src/components/BatteryChargeSettings.vue','src/components/Dropdown.vue','src/components/InlineIcon.vue','src/components/AppIcon.vue','src/bridge/batteryCharge.ts','src/bridge/uiLifecycle.ts','src/robust/frontendDiagnostics.ts','src/robust/repairModel.ts','src/version.ts','src/icons.ts','src/icons.json'];
+const consumers=['tools/ymcc_sim/global/snapshot-node-tools.mjs','tools/ymcc_sim/global/source-snapshot.mjs','package.json','src/styles/tokens.css','src/assets/mouse-classic.png','src/components/BatteryChargeSettings.vue','src/components/Dropdown.vue','src/components/InlineIcon.vue','src/components/AppIcon.vue','src/bridge/batteryCharge.ts','src/bridge/uiLifecycle.ts','src/bridge/powerSource.ts','src/bridge/tdpRuntimeState.ts','src/robust/frontendDiagnostics.ts','src/robust/repairModel.ts','src/version.ts','src/icons.ts','src/icons.json'];
 export function sourceFiles(repo=REPO){
  return [...new Set([...originalSources(repo),...consumers,...[FIXTURE,MODULE].flatMap(dir=>walk(path.join(repo,dir)).map(p=>path.relative(repo,p).split(path.sep).join('/')))])].sort();
 }

@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "shared_game_media.h"
 #include "shared_game_media_shortcut.h"
 #include "shared_game_media_diagnostics.h"
 #include "decky_sidebar_diagnostics.h"
@@ -236,7 +237,74 @@ static int retryQueue(const fs::path& root){
  std::cout<<Json{{"ok",true},{"checks",checks}}.dump()<<std::endl;return 0;
 }
 
+static int inventoryProjection(const fs::path& root){
+ const auto scan=root/L"state"/L"library-scan.json",config=root/L"config"/L"library-config.json";
+ const auto game=[&](const wchar_t* name){return utf8((root.parent_path()/L"inert-executables"/name).wstring());};
+ const auto local=game(L"Local.exe"),blocked=game(L"Blocked.exe"),dupe=normalized(local);
+ const auto excluded=game(L"Another.exe"),folder=game(L"Excluded-Folder");
+ const auto row=[](const std::string& exe,const char* name){return Json{{"primaryExecutable",exe},{"directoryName",name}};};
+ auto folderBlocked=row(excluded,"folder blocked");folderBlocked["gameDirectory"]=folder;
+ const Json state={{"games",Json::array({nullptr,row(local,"local"),row(dupe,"duplicate"),row(blocked,"blocked"),folderBlocked,row(game(L"RTSSHooksLoader64.exe"),"excluded by prefix"),row(game(L"Explorer.exe"),"excluded by name"),row(game(L"LibraryOnly.exe"),"library only")})}};
+ const auto slashPath=[](std::string path){std::replace(path.begin(),path.end(),'\\','/');return path;};
+ Json settings={{"manualBuckets",{{normalized(blocked),{{"bucket","game"}}},{slashPath(blocked),{{"bucket","non-game"}}},
+     {slashPath(folder),{{"bucket","non-game"}}},{normalized(local),{{"bucket",7}}},{normalized(game(L"LibraryOnly.exe")),false}}}};
+ for(unsigned i=0;i<64;++i)settings["manualBuckets"]["unrelated/"+std::to_string(i)]={{"bucket","non-game"}};
+ bytes(scan,state.dump());bytes(config,settings.dump());
+ const auto shortcut=[](const std::string& path,const char* name,const char* id){return Json{{"executable",path},{"name",name},{"shortcutAppId",id},{"steamAccount","17"}};};
+ const auto shortcuts=Json::array({shortcut(dupe,"overlap","2147483649"),shortcut(game(L"ShortcutOnly.exe"),"shortcut only","2147483650"),shortcut(blocked,"still blocked","2147483651"),shortcut(game(L"Explorer.exe"),"still excluded","2147483652"),nullptr});
+ Store store(root);const auto result=store.inventory(shortcuts);
+ check(result.size()==3,"exact/prefix blacklist, manual exclusions, and duplicates stay excluded");
+ check(result[0]["executable"]==local&&result[0]["name"]=="local"&&result[0]["catalogSource"]=="steam-shortcut"&&result[0]["steamAccount"]=="17","overlap keeps first confirmed spelling and shortcut provenance");
+ check(result[1]["name"]=="library only"&&result[1]["catalogSource"]=="ymcc-confirmed"&&result[2]["name"]=="shortcut only"&&result[2]["shortcutAppId"]=="2147483650","confirmed rows precede shortcut-only rows in source order");
+ check(std::none_of(result.begin(),result.end(),[](const Json& item){return item.value("verified",true);}),"unverified inputs cannot acquire an identity");
+ check(content(scan)==state.dump()&&content(config)==settings.dump(),"projection leaves all input files unchanged");
+ bytes(scan,Json{{"games",false}}.dump());const auto shortcutOnly=store.inventory(shortcuts);
+ check(shortcutOnly.size()==2&&shortcutOnly[0]["name"]=="overlap","non-array library records still allow admitted shortcut rows");
+ bytes(scan,state.dump());bytes(config,Json{{"manualBuckets",false}}.dump());const auto malformedBuckets=store.inventory(shortcuts);
+ check(malformedBuckets.size()==5&&malformedBuckets[1]["executable"]==blocked&&malformedBuckets[2]["gameDirectory"]==folder,
+       "non-object exclusion rules do not block either executable or directory");
+ const auto dir=game(L"Related"),primary=dir+"\\Game.exe",launcher=dir+"\\Launcher.exe";
+ auto related=row(primary,"related");
+ related.update(Json{{"gameDirectory",dir},{"status","ready"},{"contentType","game"},{"primaryRole","main-game"},
+     {"scanComplete",true},{"uniquePrimaryInvariant",true},{"candidates",Json::array({
+         {{"path",primary},{"role","main-game"},{"selected",true}},{{"path",launcher},{"role","launcher"}}})}});
+ const Json relatedState={{"games",Json::array({related})}};
+ const auto linkedShortcuts=Json::array({shortcut(launcher,"related shortcut","2147483653")});
+ const auto manifest=root/L"verified-manifest.json";
+ atomicWrite(manifest,{{"exe",primary},{"match",{{"appId",555},{"primaryProvider","steam"},
+     {"identityStatus","verified"},{"steamVerificationStatus","steam-verified"},{"resolverVersion","steam-official-fuzzy-global-v4"}}}});
+ check(store.rememberIdentity(primary,manifest,now()).value("verified",false),"owned primary cache setup");
+ bytes(scan,relatedState.dump());
+ bytes(config,"{}");
+ const auto aliasRow=[&]{
+     for(const auto& entry:store.inventory(linkedShortcuts))if(stringField(entry,"executable")==launcher)return entry;
+     throw std::runtime_error("fixture shortcut row missing");
+ };
+ const auto alias=[&]{return aliasRow().value("verified",false);};
+ const auto standalone=[&]{return store.shortcutWallpaperIdentity(launcher).value("verified",false);};
+ const auto linked=aliasRow();
+ check(linked.value("appId",0)==555&&linked["source"]=="library-launcher-wallpaper"&&linked["steamAccount"]=="17"&&standalone(),"alias projects primary identity without changing shortcut provenance");
+ const Json denyPrimary={{"manualBuckets",{{slashPath(primary),{{"bucket","non-game"}}}}}};
+ bytes(config,denyPrimary.dump());
+ check(!alias()&&!standalone(),"next snapshot and standalone respect a new primary exclusion");
+ bytes(config,"{}");
+ check(alias()&&standalone(),"removing the exclusion is visible on the next read");
+ bytes(scan,Json{{"games",Json::array({related,related})}}.dump());
+ check(!alias()&&!standalone(),"duplicate launcher association stays unverified");
+ bytes(scan,relatedState.dump());
+ const auto exact=custom_steam_library::identity_cache::cachePath(root,launcher);
+ for(const std::string record:{"{broken","{\"schemaVersion\":99}"}){
+     bytes(exact,record);
+     check(!alias()&&!standalone()&&content(exact)==record,"an existing invalid exact record blocks fallback without being modified");
+ }
+ const Json receipt={{"ok",true},{"checks",checks},{"rows",result},{"shortcutOnly",shortcutOnly},{"malformedBuckets",malformedBuckets}};
+ atomicWrite(root/L"result.json",receipt);std::cout<<receipt.dump()<<'\n';return 0;
+}
 int wmain(int argc,wchar_t**argv){try{
+ if(argc==3&&std::wstring_view(argv[2])==L"inventory-projection"){
+  const auto root=fs::absolute(argv[1]);if(fs::exists(root))throw std::runtime_error("fresh fixture root required");
+  fs::create_directories(root);return inventoryProjection(root);
+ }
  if(argc==3){const auto mode=std::wstring_view(argv[2]);if(mode!=L"package-identity"&&mode!=L"host-records"&&mode!=L"ui-errors"&&mode!=L"cached-library-state"&&mode!=L"root-records"&&mode!=L"retry-queue")throw std::runtime_error("unknown explicit diagnostics selection");const auto root=fs::absolute(argv[1]);if(fs::exists(root))throw std::runtime_error("fresh fixture root required");fs::create_directories(root);return mode==L"retry-queue"?retryQueue(root):mode==L"package-identity"?packageIdentity(root):mode==L"root-records"?rootRecords(root):mode==L"cached-library-state"?cachedLibraryState(root):mode==L"ui-errors"?uiErrors(root):hostRecords(root);}
  if(argc!=2)throw std::runtime_error("fresh fixture root required");const auto root=fs::absolute(argv[1]);if(fs::exists(root))throw std::runtime_error("fresh fixture root required");fs::create_directories(root);
  auto missing=observeShortcutInventory(root/L"missing.vdf",17,[]{return 17u;});check(!missing.value("available",true)&&missing["reason"]=="shortcut-file-missing","missing VDF is explicit and never promoted to success");check(!fs::exists(root/L"missing.vdf"),"diagnostic does not create a missing Steam file");
@@ -276,6 +344,15 @@ int wmain(int argc,wchar_t**argv){try{
  }
  check(!inventoryDiagnostic("wallpaper-inventory",{{"ok",true},{"origins",allOrigins}}).contains("origins"),"legacy or raw labeled input does not emit origins");
  check(!inventoryDiagnostic("wallpaper-prepare",{{"originMask",1}}).contains("origins"),"only inventory diagnostics accept origin masks");
+ for(const bool ok:{true,false}){
+  const auto row=inventoryDiagnostic("wallpaper-inventory",{{"ok",ok},{"elapsedMs",483454ull},{"awakeElapsedMs",72ull}});
+  check(row["ok"]==ok&&row["elapsedMs"]==483454u&&row["awakeElapsedMs"]==72u,"inventory keeps wall and awake durations separate on both paths");
+ }
+ check(inventoryDiagnostic("wallpaper-inventory",{{"awakeElapsedMs",0ull}})["awakeElapsedMs"]==0u,"measured zero awake time is distinct from an unavailable clock");
+ check(inventoryDiagnostic("wallpaper-inventory",{{"awakeElapsedMs",18446744073709551615ull}})["awakeElapsedMs"]==3600000u,"awake duration uses the existing diagnostic cap");
+ for(const auto& detail:{Json::object(),Json{{"awakeElapsedMs",-1}},Json{{"awakeElapsedMs","72"}}})
+  check(!inventoryDiagnostic("wallpaper-inventory",detail).contains("awakeElapsedMs"),"legacy or invalid awake duration is not synthesized");
+ check(!inventoryDiagnostic("wallpaper-prepare",{{"awakeElapsedMs",72ull}}).contains("awakeElapsedMs"),"the awake clock is only measured for inventory");
  auto wrong=observeShortcutInventory(valid,17,[]{return 18u;});check(!wrong.value("available",true)&&wrong["reason"]=="account-changed"&&wrong["rows"].empty(),"wrong account cannot read or admit rows");check(!wrong["evidence"].contains("filePresent"),"wrong account stops before a file observation");
  int observed=0;auto changed=observeShortcutInventory(valid,17,[&]{return ++observed<4?17u:18u;});check(!changed.value("available",true)&&changed["rows"].empty()&&changed["reason"]=="account-changed","account change after read drops the entire shortcut snapshot");
  bytes(root/L"empty.vdf",shortcuts(true));auto empty=observeShortcutInventory(root/L"empty.vdf",17,[]{return 17u;});check(empty.value("available",false)&&empty["rows"].empty(),"valid empty VDF is distinct from a missing/unreadable file");

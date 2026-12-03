@@ -354,7 +354,10 @@ const DEFAULTS: UnifiedSettings = {
 
 let settingsGeneration = 0;
 let cache: UnifiedSettings | null = null;
-let cacheStamp: string | null = null;
+let verifiedVersion: { document: UnifiedSettings; stamp: string } | null = null;
+function stampFor(document: UnifiedSettings | null): string | null {
+  return verifiedVersion?.document === document ? verifiedVersion.stamp : null;
+}
 
 const SETTINGS_IO_TIMEOUT_MS = 3000;
 const SETTINGS_LOAD_TIMEOUT_MS = 8000;
@@ -739,19 +742,22 @@ async function readSettingsText(path: string, maxBytes: number): Promise<string 
   }
 }
 
+function hasBoundedSettingsDepth(root: object, depth: number): boolean {
+  const pending: Array<{ value: object; depth: number }> = [{ value: root, depth }];
+  while (pending.length) {
+    const { value, depth } = pending.pop()!;
+    if (depth > 64) return false;
+    for (const child of Object.values(value)) {
+      if (child !== null && typeof child === 'object') pending.push({ value: child, depth: depth + 1 });
+    }
+  }
+  return true;
+}
+
 function parseSettingsDocument(raw: string): JsonObject | null {
   try {
     const parsed = JSON.parse(raw.charCodeAt(0) === 0xFEFF ? raw.slice(1) : raw);
-    if (!isObject(parsed)) return null;
-    const pending: Array<{ value: object; depth: number }> = [{ value: parsed, depth: 0 }];
-    while (pending.length) {
-      const { value, depth } = pending.pop()!;
-      if (depth > 64) return null;
-      for (const child of Object.values(value)) {
-        if (child !== null && typeof child === 'object') pending.push({ value: child, depth: depth + 1 });
-      }
-    }
-    return parsed;
+    return isObject(parsed) && hasBoundedSettingsDepth(parsed, 0) ? parsed : null;
   } catch { return null; }
 }
 
@@ -772,8 +778,9 @@ async function readLegacyLaunchApps(dir: string): Promise<JsonObject | null> {
   if (raw === null) return null;
   try {
     const parsed: unknown = JSON.parse(raw.charCodeAt(0) === 0xFEFF ? raw.slice(1) : raw);
-    if (Array.isArray(parsed)) return { apps: parsed };
-    return isObject(parsed) ? parsed : null;
+    // Check depth at the final quickApps location, including the legacy array wrapper.
+    const section = Array.isArray(parsed) ? { apps: parsed } : parsed;
+    return isObject(section) && hasBoundedSettingsDepth(section, 1) ? section : null;
   } catch {
     return null;
   }
@@ -884,8 +891,8 @@ function assertCompatibleSchema(document: JsonObject): void {
 }
 
 /** Validate on explicit reads, not a timer: native checks a 100ns file stamp and
- * returns no JSON for an unchanged document. Coalesced callers own snapshots. */
-export async function loadSettings(): Promise<UnifiedSettings> {
+ * returns no JSON for an unchanged document. Never expose the shared document. */
+async function readSettings<T>(select: (document: UnifiedSettings) => T): Promise<T> {
   if (!loadPromise) {
     const generation = settingsGeneration;
     const cacheAtReadStart = cache;
@@ -907,13 +914,20 @@ export async function loadSettings(): Promise<UnifiedSettings> {
       let stamp: string | null = null;
       let mainExists = false;
       if (settingsStore.read) {
-        const result = await boundedSettingsIO(settingsStore.read(path, cache ? cacheStamp : null), '共享配置读取');
+        const readDocument = cache;
+        const requestedStamp = recoveryState.persisted ? stampFor(readDocument) : null;
+        const result = await boundedSettingsIO(settingsStore.read(path, requestedStamp), '共享配置读取');
         check();
         if (!result || typeof result.stamp !== 'string') throw new Error('共享配置读取回执无效');
         const readFault = (result as { readFault?: unknown }).readFault;
         const recoverable = readFault === 'content-too-large' || readFault === 'invalid-text-encoding' || readFault === 'invalid-document';
         if (readFault !== undefined && !recoverable) throw new Error(`共享配置读取失败：${String(readFault)}`);
-        if (result.unchanged && cache && recoveryState.persisted && cacheStamp !== null) {
+        if (result.unchanged) {
+          if (cache && cache !== readDocument) return cache;
+          if (!cache || !requestedStamp || result.stamp !== requestedStamp ||
+              !recoveryState.persisted || stampFor(cache) !== requestedStamp) {
+            throw new Error('共享配置版本回执已失效');
+          }
           recoveryState = { status: 'ready', reason: null, source: 'main', persisted: true, message: '' };
           return cache;
         }
@@ -990,7 +1004,8 @@ export async function loadSettings(): Promise<UnifiedSettings> {
       check();
       if (cache && cache !== cacheAtReadStart) return cache;
       cache = next;
-      cacheStamp = stamp;
+      if (stamp !== null) verifiedVersion = { document: next, stamp };
+      else if (stampFor(next) === null) verifiedVersion = null;
       recoveryState = { status: 'ready', reason: null, source, persisted: true, message: '' };
       return next;
     })();
@@ -1004,14 +1019,27 @@ export async function loadSettings(): Promise<UnifiedSettings> {
         source: next === trustedCache ? 'cache' : candidate ? source : 'defaults',
         persisted: next === trustedCache, message: String((error as Error)?.message || error) };
       cache = next;
-      cacheStamp = null; // A fallback is never an unchanged native receipt.
+      verifiedVersion = null; // A fallback is never an unchanged native receipt.
       return next;
     });
     loadPromise = task;
   }
   const task = loadPromise;
-  try { return snapshotSettingsData(await task); }
+  try { return select(await task); }
   finally { if (loadPromise === task) loadPromise = null; }
+}
+
+export function loadSettings(): Promise<UnifiedSettings> {
+  return readSettings<UnifiedSettings>(snapshotSettingsData);
+}
+
+/** Prepare a sibling-file read without copying settings. A runtime fallback
+ * after failed location discovery cannot authorize I/O at the default path. */
+export function validateSettingsRead(): Promise<void> {
+  return readSettings(() => {
+    if (!settingsLocationResolved)
+      throw new Error(recoveryState.message || '无法获取有效的原生配置位置');
+  });
 }
 
 export class VirtualStartProtectionActive extends Error {
@@ -1045,6 +1073,9 @@ function settingsDeltaCommitted(baseline: unknown, submitted: unknown, committed
 }
 
 const inputSettingsListeners=new Set<() => void>();
+function notifyInputSettingsChanged(): void {
+  for (const listener of inputSettingsListeners) { try { listener(); } catch {} }
+}
 /** Observe the existing native CAS receipt without issuing a second durable write. */
 export function acceptNativeInputSettingsCommit(value: unknown, revision: number, hash: string): boolean {
   if (!isObject(value) || !Number.isSafeInteger(revision) || revision < 0 || value.revision !== revision ||
@@ -1055,8 +1086,8 @@ export function acceptNativeInputSettingsCommit(value: unknown, revision: number
     if (computeInputConfigHash(next.input) !== hash) return false;
     cache = next;
   }
-  cacheStamp = null;
-  for (const listener of inputSettingsListeners) { try { listener(); } catch {} }
+  verifiedVersion = null;
+  notifyInputSettingsChanged();
   return true;
 }
 
@@ -1071,6 +1102,7 @@ async function writeSettings(
   validatedRead?: () => void,
   guardBootMode = false,
   inputRuntimePower?: InputRuntimePower,
+  notifyInputChange = true,
 ): Promise<UnifiedSettings> {
   assertSettingsGeneration(generation);
   if (!settingsLocationResolved || (!validatedRead && recoveryState.status === 'runtime-fallback' &&
@@ -1105,14 +1137,18 @@ async function writeSettings(
     if (!isObject(committed) || (expectedInputRevision !== undefined && !isObject(committed.input))) {
       throw new Error("输入配置写入回执缺少可验证的实际文档");
     }
-    cacheStamp = null;
+    verifiedVersion = null;
     assertCompatibleSchema(committed);
     if (!initialize && expectedInputRevision === undefined && !settingsDeltaCommitted(baseline, next, committed)) {
       throw new Error('配置写入回执未确认请求的更改');
     }
     const normalized=normalize(committed);
+    const stamp = typeof result === 'object' ? result.stamp : undefined;
+    if (typeof stamp === 'string' && /^\d{1,20}:\d{1,20}:\d{1,12}$/.test(stamp)) {
+      verifiedVersion = { document: normalized, stamp };
+    }
     recoveryState = { status: 'ready', reason: null, source: 'main', persisted: true, message: '' };
-    if(JSON.stringify(normalized.input)!==JSON.stringify(baseline.input))for(const listener of inputSettingsListeners){try{listener();}catch{}}
+    if (notifyInputChange && JSON.stringify(normalized.input) !== JSON.stringify(baseline.input)) notifyInputSettingsChanged();
     return normalized;
   } catch (error) {
     assertSettingsGeneration(generation);
@@ -1121,15 +1157,30 @@ async function writeSettings(
       recoveryState = { status: 'runtime-fallback', reason: 'write-failed',
         source: cache ? 'cache' : 'defaults', persisted: recoveryState.persisted,
         message: String((error as Error)?.message || error) };
-      cacheStamp = null;
+      verifiedVersion = null;
     }
     throw error;
   }
 }
 
-export async function readSettingsSection<T extends JsonObject = JsonObject>(section: SettingsSection): Promise<T> {
-  const settings = await loadSettings();
-  return structuredClone((settings[section] || {}) as T);
+export function readSettingsSection<T extends JsonObject = JsonObject>(section: SettingsSection): Promise<T> {
+  // Keep the same file validation, but detach only the requested section.
+  return readSettings(settings => snapshotSettingsData((settings[section] || {}) as T));
+}
+
+/** Select the schedule and its owner from one validated settings read. */
+export function readPerformanceScheduleSettings(includeStartupSettings = false) {
+  return readSettings(document => {
+    const startupSettings = includeStartupSettings ? snapshotSettingsData(document) : undefined;
+    const source = startupSettings ?? document;
+    const selected = {
+      performanceSchedule: source.performanceSchedule,
+      bootMode: source.extensions?.bootModes?.current ?? null,
+      activeBoot: source.extensions?.bootModesActiveBoot ?? null,
+      startupSettings,
+    };
+    return startupSettings ? selected : snapshotSettingsData(selected);
+  });
 }
 
 /** After the initial settings read, check before each new write without another IPC. */
@@ -1151,7 +1202,7 @@ async function writeBootPreference(next:UnifiedSettings,current:UnifiedSettings,
       return committed;
     } catch(error) {
       if(!(error instanceof InputSettingsCommitConflict))throw error;
-      cache=error.document;cacheStamp=null;
+      cache=error.document;verifiedVersion=null;
       throw Error('开机模式或输入配置已变化，本次未保存，请重试');
     }
   }
@@ -1180,6 +1231,12 @@ export async function saveSettingsSection(section: SettingsSection, value: JsonO
     const next = normalize(current);
     (next as any)[section] = mergeSettings((next as any)[section], snapshot);
     rememberOrdinaryBootPreferences(current, next, submittedOrigin, { section, value: snapshot });
+    // Schedule restoration can save the already persisted TDP limit. Keep
+    // recovery writes and boot-mode transactions on the original commit path.
+    const keys = section === 'tdp' ? Object.keys(snapshot) : [];
+    if (keys.length === 1 && keys[0] === 'tdpMax' && !submittedOrigin.origin && !submittedOrigin.bootContext &&
+        recoveryState.status === 'ready' && recoveryState.source === 'main' && recoveryState.persisted &&
+        stampFor(cache) !== null && equalSettingsDocuments(current, next)) return;
     cache = await writeBootPreference(next, current, generation, path, submittedOrigin);
   });
   writeQueue = run.catch(() => {});
@@ -1253,7 +1310,7 @@ export async function compareAndSwapInputSettings(
       : current;
     try {
       const guardMode = submittedOrigin.origin === 'boot-mode' || guardFirstBootPreferenceWrite(current, next, submittedOrigin);
-      const committed = await writeSettings(next, commitBaseline, generation, path, false, expectedRevision, undefined, guardMode, inputRuntimePower);
+      const committed = await writeSettings(next, commitBaseline, generation, path, false, expectedRevision, undefined, guardMode, inputRuntimePower, false);
       // A native/legacy reply must prove this input transaction was committed.
       // Never report a stale-input drop as a successful shortcut save.
       if (committed.input.revision !== decision.revision ||
@@ -1265,7 +1322,7 @@ export async function compareAndSwapInputSettings(
       if (error instanceof InputRuntimePowerSuperseded) {
         result = { ok: false, reason: 'cancelled', currentRevision: snapshot.revision, value: snapshotSettingsData(snapshot) };
       } else if (error instanceof InputSettingsCommitConflict || error instanceof VirtualStartProtectionActive) {
-        cache = error.document; cacheStamp = null;
+        cache = error.document; verifiedVersion = null;
         isCurrent?.(error.document);
         result = { ok: false, reason: error instanceof VirtualStartProtectionActive ? error.reason : 'revision-conflict',
           currentRevision: error.document.input.revision, value: snapshotSettingsData(error.document.input),
@@ -1275,6 +1332,9 @@ export async function compareAndSwapInputSettings(
       return;
     }
     cache = next;
+    // Listeners may synchronously start an authoritative read. Publish the
+    // accepted CAS document before they capture their cache baseline.
+    notifyInputSettingsChanged();
     result = { ok: true, revision: next.input.revision, value: structuredClone(next.input),
       ...(options.globalShortcuts ? { globalShortcutRules: globalShortcutContainer(next) } : {}) };
   });
@@ -1449,7 +1509,7 @@ export async function updateSettingsForInputReceipt(
       accepted = true;
     } catch (error) {
       if (!(error instanceof InputSettingsCommitConflict)) throw error;
-      cache = error.document; cacheStamp = null;
+      cache = error.document; verifiedVersion = null;
       isCurrent(error.document);
     }
   });
@@ -1474,7 +1534,7 @@ export async function resetApplicationSettings(): Promise<{ backups: string[]; p
 export function clearSettingsCache(): void {
   settingsGeneration++;
   cache = null;
-  cacheStamp = null;
+  verifiedVersion = null;
   loadPromise = null;
   settingsLocationPromise = null;
   recoveryState = { status: 'ready', reason: null, source: 'main', persisted: false, message: '' };

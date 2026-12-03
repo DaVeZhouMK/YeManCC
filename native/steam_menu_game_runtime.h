@@ -99,12 +99,145 @@ static bool registeredPair(std::uint32_t app,std::uint64_t full,std::uint32_t re
     return (reported==app&&(reportedApp==app||reportedApp==(app&0xffffff)))||
         (reportedApp<=0xffffff&&reported==reportedApp);
 }
+static bool menuRegistrationCandidate(const facts::TrackerIdentity& tracker,bool lockedNativeQam,
+    std::uint32_t app,std::uint64_t id) noexcept {
+    return (lockedNativeQam&&facts::fullShortcutIdentity(id)&&(id>>32)==app)||
+        registeredPair(tracker.appid,tracker.fullGameId,app,id);
+}
+static bool sameCardOverlayRegistration(const facts::TrackerIdentity& tracker,
+    std::uint32_t app,std::uint64_t id) noexcept {
+    if(!facts::fullShortcutIdentity(tracker.fullGameId)||(tracker.fullGameId>>32)!=tracker.appid)return false;
+    // A shortcut's stored ID identifies the card; a native/base ID does not.
+    return (app==tracker.appid&&id==tracker.fullGameId)||
+        (tracker.appid>0xffffffu&&id==tracker.appid&&(app==tracker.appid||app==(tracker.appid&0xffffffu)));
+}
+// A validated Steam host's command line can rule out this game's PID. This
+// verdict only enables a read; it never grants admission to either host.
+static bool foreignMenuHost(const facts::HostInspection& host,DWORD gamePid,DWORD steamPid,DWORD hostPid,
+    std::uint64_t reportedId) noexcept {
+    const auto& args=host.parsedArguments;
+    return host.rejection==facts::HostRejection::RegistrationUnknown&&args&&
+        args->steamPid==steamPid&&args->gameId==reportedId&&args->gamePid&&
+        args->gamePid!=gamePid&&args->gamePid!=steamPid&&args->gamePid!=hostPid;
+}
+// An inspected candidate can be excluded from the read-only recheck gate
+// by a different game PID or a verified host instance older than the game.
+// Unknown registrations remain ambiguous.
+using ForeignMenuHosts=std::array<bool,16>;
+static bool onlyUnrelatedMenuBrowsers(const json& rows,const facts::TrackerIdentity& tracker,bool lockedNativeQam,
+    const ForeignMenuHosts& foreignHosts = {}) {
+    if(!rows.is_array()||rows.size()>foreignHosts.size())return false;
+    const auto positiveUint=[](const json& row,const char* key){
+        const auto field=row.find(key);
+        if(field==row.end()||!field->is_number_unsigned())return std::uint32_t{0};
+        const auto value=field->get<std::uint64_t>();
+        return value<=MAXDWORD?static_cast<std::uint32_t>(value):std::uint32_t{0};
+    };
+    for(std::size_t index=0;index<rows.size();++index){
+        const auto& row=rows[index];
+        if(!row.is_object())return false;
+        const auto app=positiveUint(row,"appid");
+        const auto full=row.find("gameid64");
+        std::uint64_t id=0;
+        if(!app||full==row.end()||!full->is_string()||
+           !ymcc::sleepsteam::unsignedDecimal(full->get_ref<const std::string&>(),id))return false;
+        if((!exactGameId(app,id)&&!(foreignHosts[index]&&sameCardOverlayRegistration(tracker,app,id)))||
+           (menuRegistrationCandidate(tracker,lockedNativeQam,app,id)&&!foreignHosts[index]))return false;
+        const auto type=row.find("browserType"),mode=row.find("uiMode");
+        if(type==row.end()||!type->is_number_integer()||*type!=0||mode==row.end()||!mode->is_number_integer()||*mode!=4||
+           !positiveUint(row,"hostPid")||!positiveUint(row,"browserId"))return false;
+    }
+    return true;
+}
+static bool presentationWindow(HWND window,DWORD pid,bool allowIconic) {
+    return isUsableFocusWindow(window,pid,allowIconic)&&!GetWindow(window,GW_OWNER)&&
+        !(GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_NOACTIVATE);
+}
+static HWND uniquePresentationWindow(DWORD pid) {
+    struct Candidate {DWORD pid;HWND window=nullptr;bool ambiguous=false;};
+    Candidate found{pid};
+    const auto complete=EnumWindows([](HWND window,LPARAM value)->BOOL{
+        auto& found=*reinterpret_cast<Candidate*>(value);
+        if(!presentationWindow(window,found.pid,true))return TRUE;
+        if(found.window){found.ambiguous=true;return FALSE;}
+        found.window=window;return TRUE;
+    },reinterpret_cast<LPARAM>(&found));
+    return complete&&!found.ambiguous?found.window:nullptr;
+}
+static bool noTrackedMenuPid(const facts::TrackerSnapshot& observed,DWORD pid) noexcept {
+    const auto source=observed.parsedSource.get();
+    if(observed.status!=facts::TrackerStatus::ParserUnknown||!observed.observation.metadataComplete||
+       !source||!source->sourceRevision||source->sourceRevision!=observed.observation.sourceRevision)return false;
+    const auto absent=[&](const facts::TrackerScopeProjection& scope){
+        return scope.inventory.complete&&scope.binding.status=="unknown"&&
+            std::none_of(scope.inventory.members.begin(),scope.inventory.members.end(),
+                [&](const auto& row){return row.pid==pid;});
+    };
+    return pid&&absent(source->processLifetime)&&absent(source->runningList);
+}
 static json run(DWORD account,json request,const std::function<bool()>& allowed,
-    ULONGLONG coldDeadline,unsigned long long requestRevision) {
-    const auto original=[&]{return steamLiveRequest(account,request,allowed);};
-    if(!enabled.load()||g_aiFanMockSession.isolated||!allowed||!allowed())return original();
-    const auto foreground=foregroundPid();
+    ULONGLONG coldDeadline,unsigned long long requestRevision,const NativeSteamQamOrigin* origin) {
+    const auto earlyRefusal=[](const char* reason,const char* stage=nullptr){
+        json result={{"ok",false},{"mutated",false},{"requestDispatched",false},{"reason",reason}};
+        if(stage)result["stage"]=stage;
+        return result;
+    };
+    const bool mustKeepGame=request.value("nativeQamMustKeepGame",false);
+    request.erase("nativeQamMustKeepGame"); // Native ticket metadata, never sent to Steam.
+    request.erase("menuGameExistingReceiverOnly"); // Only this held foreground route can mint the flag.
+    request.erase("menuGameOlderBrowser"); // Only a current host inspection can mint this exclusion.
+    using Source=NativeSteamQamOrigin::Source;
+    const bool pageQam=origin&&origin->source==Source::YmccGame&&origin->pageQuickAccessTick;
+    constexpr ULONGLONG pageFocusConfirmMs=120;
+    std::optional<ymcc::menupopup::GestureWindow> popupGestureWindow;
+    HWND presentedWindow=nullptr;
+    DWORD presentedThread=0;
+    const auto pageGestureFresh=[&]{
+        const auto now=GetTickCount64();
+        return origin&&origin->pageQuickAccessTick&&now>=origin->pageQuickAccessTick&&
+            now-origin->pageQuickAccessTick<=ymcc::screenpads::kMenuSignalMaxMs;
+    };
+    const auto originCurrent=[&]{
+        if(!origin)return true;
+        const auto now=GetTickCount64();
+        if(!origin->edgeTime||now<origin->edgeTick||now-origin->edgeTick>ymcc::screenpads::kMenuSignalMaxMs)return false;
+        if(presentedWindow){
+            DWORD pid=0;
+            if(!pageGestureFresh()||GetForegroundWindow()!=presentedWindow||
+               GetWindowThreadProcessId(presentedWindow,&pid)!=presentedThread||pid!=origin->gamePid||IsIconic(presentedWindow))return false;
+        }else if(!origin->current())return false;
+        return nativeSteamQamSelectionCurrent(*origin);
+    };
+    const auto actionCurrent=[&]{return allowed&&allowed()&&originCurrent();};
+    const auto original=[&]{
+        if(origin)return earlyRefusal("steam-menu-game-origin-unqualified");
+        if(mustKeepGame)return earlyRefusal("steam-menu-game-original-route-lost");
+        return steamLiveRequest(account,request,allowed);
+    };
+    if(origin){
+        if(mustKeepGame||request.value("operation",std::string())!="menu.button"||
+           request.value("menu",std::string())!="quick-access")return earlyRefusal("steam-qam-origin-no-replay");
+        if(!actionCurrent())return earlyRefusal("steam-menu-game-origin-changed");
+        if(origin->source==Source::SteamMain||origin->source==Source::YmccIdle){
+            const auto identity=g_steamSettingsObserver.identitySnapshot();
+            if(!identity||identity->presence!=1||!identity->session.pid||!identity->session.created||
+               identity->session.created>origin->edgeTime)return earlyRefusal("steam-qam-main-session-unavailable");
+            const auto mainCurrent=[&]{return actionCurrent()&&g_steamSettingsObserver.sameIdentityEpoch(identity)&&
+                (origin->source==Source::YmccIdle||(origin->steamBirth==identity->session.created&&
+                 origin->steamMainProcess&&nativeSteamQamMainSurface(origin->window)&&
+                 WaitForSingleObject(origin->steamMainProcess.get(),0)==WAIT_TIMEOUT));};
+            request["qamRoute"]="steam-main";
+            return steamLiveRequest(account,request,mainCurrent,mainCurrent);
+        }
+        if(origin->source==Source::YmccUnknown)return earlyRefusal("steam-menu-game-ymcc-selection-unconfirmed");
+    }
+    if(!enabled.load()||g_aiFanMockSession.isolated){
+        return origin?earlyRefusal("steam-qam-game-route-disabled"):original();
+    }
+    if(!actionCurrent())return original();
+    const auto foreground=origin?(origin->gamePid?origin->gamePid:origin->windowPid):foregroundPid();
     if(!foreground)return original();
+    const auto targetCurrent=[&]{return origin?originCurrent():foregroundPid()==foreground;};
     NativeDetectedGame selected;
     std::vector<std::wstring> excludes,whitelist,configured;
     unsigned long long rules=0;
@@ -114,23 +247,30 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
         sgReadRecognitionGameRules(excludes,whitelist);
         configured=nativeConfiguredGameExes();
         rules=g_gameRulesEpoch.load(std::memory_order_acquire);
-    }catch(...){return original();}
+    }catch(...){return origin?earlyRefusal("steam-menu-game-rules-unavailable"):original();}
     // Preserve the unique game layer's explicit foreground qualification.
     // Foreground B never borrows global A's selection generation or identity.
-    if(nativeScanGameOnePid(foreground,L"",excludes,whitelist,configured,&selected)!=NativeOnePidResult::Ok||
-       foregroundPid()!=foreground)return original();
+    const auto scan=nativeScanGameOnePid(foreground,L"",excludes,whitelist,configured,&selected);
+    if(!targetCurrent())return origin?earlyRefusal("steam-menu-game-origin-changed"):original();
+    if(scan!=NativeOnePidResult::Ok)
+        return origin?earlyRefusal("steam-menu-game-target-unavailable","menu-game-target-selection"):original();
+    if(scriptMenuTarget(selected.path))return earlyRefusal("steam-menu-game-script-target-excluded");
+    if(origin&&!origin->matchesGameInstance(selected.pid,selected.processCreated))
+        return earlyRefusal("steam-menu-game-origin-instance-changed");
+    const auto noGameRoute=[&](const char* reason){return origin?earlyRefusal(reason):original();};
     ymcc::sleeppower::SharedPowerV1 powerScope;
-    if(!captureSharedPowerLifecycle(powerScope))return original();
+    if(!captureSharedPowerLifecycle(powerScope))return noGameRoute("steam-menu-game-power-unavailable");
     const auto power=powerScope.generation;
     const auto scope=nativeGameFactScope(selected,rules,power);
-    if(!scope)return original();
+    if(!scope)return noGameRoute("steam-menu-game-scope-unavailable");
     const Process game{selected.pid,selected.processCreated,selected.path};
     const auto identity=g_steamSettingsObserver.identitySnapshot();
     if(!identity||identity->presence!=1||!identity->session.pid||!identity->session.created||identity->session.root.empty()){
-        g_steamSettingsObserver.requestIdentityRefresh();return original();
+        g_steamSettingsObserver.requestIdentityRefresh();return noGameRoute("steam-menu-game-steam-unavailable");
     }
+    if(origin&&identity->session.created>origin->edgeTime)return earlyRefusal("steam-qam-steam-instance-changed");
     const DWORD active=identity->currentRegistryAccountKnown()?identity->session.account:0;
-    if(active&&account&&active!=account)return original();
+    if(active&&account&&active!=account)return noGameRoute("steam-menu-game-account-changed");
     const auto epoch=configEpoch.load();
     struct RequestScope {
         const NativeGameFactScope game;
@@ -153,6 +293,9 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
     context.configRevision=owned->config;context.requestRevision=owned->request;
     const auto association=GameSteamContext::observeForConsumer(owned->game,std::move(context),coldDeadline,pureCurrent);
     json qualifiedMenuRequest; // Unknown until this action has one qualified host/browser.
+    json presentation;
+    json publication;
+    bool publicationPaused=false;
     HostSelectionObservation hostSelection; // Fixed-size values; no reads or leases.
     const auto finish=[&](json result){
         if(result.is_object()){
@@ -185,13 +328,19 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
                 {"writerProcessCreated100ns",nullptr}};
             if(hostSelection.uiReadAttempted)
                 result["menuGameAction"]["hostSelection"]=hostSelection.projection();
+            if(publication.is_object()){
+                publication["paused"]=publicationPaused;
+                result["menuGameAction"]["publication"]=publication;
+            }
+            if(presentation.is_object()) result["qamGamePresentation"]=presentation;
         }catch(...){} // Diagnostic failure never changes the original action result.
         return result;
     };
-    const auto refused=[&](const char* reason){return finishWithContext(json{{"ok",false},{"mutated",false},
-        {"requestDispatched",false},{"reason",reason}});};
+    const auto refused=[&](const char* reason,const char* stage=nullptr){
+        return finishWithContext(earlyRefusal(reason,stage));
+    };
     const auto cancelled=[&]{return refused("steam-menu-game-context-changed");};
-    if(!pureCurrent()||!allowed()||foregroundPid()!=game.pid)return cancelled();
+    if(!pureCurrent()||!allowed()||!targetCurrent())return cancelled();
     using Kind=GameSteamContext::ConsumerStatus;
     if(association.kind==Kind::Unavailable||association.kind==Kind::Timeout||association.kind==Kind::Cancelled)
         return refused(association.reason?association.reason:"steam-menu-game-association-unavailable");
@@ -218,60 +367,275 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
     auto process=facts::processOwner().acquire(g_steamSettingsObserver,identity,game);
     if(!process)return refused("steam-menu-game-action-process-unavailable");
     const auto current=[&]{
-        return pureCurrent()&&allowed()&&foregroundPid()==game.pid&&process->current();
+        return pureCurrent()&&allowed()&&targetCurrent()&&process->current();
     };
     if(!current())return cancelled();
     hostSelection.uiReadAttempted=true;
-    const auto read=steamLiveRequest(account,{{"operation","menu.inspect"},{"menu","quick-access"},{"menuGameRead",true}},current);
+    json readRequest={{"operation","menu.inspect"},{"menu","quick-access"},{"menuGameRead",true}};
+    const bool probePublication=origin&&!negative&&
+        (origin->source==Source::Foreground||(pageQam&&pageGestureFresh()));
+    if(probePublication)readRequest["menuGamePublicationHint"]={{"appid",trackedGame->trackerAppId},
+        {"gameid64",std::to_string(trackedGame->fullGameId)}};
+    auto read=[&]{
+        if(!origin)return steamLiveRequest(account,std::move(readRequest),current);
+        constexpr ULONGLONG limit=ymcc::screenpads::kMenuSignalMaxMs;
+        const auto reserve=350+(pageQam?pageFocusConfirmMs+30:0);
+        const auto end=origin->edgeTick+(limit-reserve);
+        // Leave the original dispatch (and page presentation) its own time.
+        // Lend the absolute deadline only to this synchronous, read-only call.
+        ymcc::steamlive::listenersource::Deadline readDeadline(end);
+        const auto readCurrent=[&]{return end>=origin->edgeTick&&
+            GetTickCount64()<ymcc::steamlive::listenersource::operationEnd&&current();};
+        return steamLiveRequest(account,std::move(readRequest),readCurrent,readCurrent);
+    }();
     hostSelection.uiReadReturned=true;
     if(read.contains("menuGameBrowsers")&&read["menuGameBrowsers"].is_array())
         hostSelection.uiRowCount=read["menuGameBrowsers"].size();
     if(!current())return cancelled();
-    const auto observedAccount=read.value("observedAccount",DWORD{0});
-    if(!read.value("ok",false)||read.value("mutated",true)||!observedAccount||
+    if(!read.is_object()||read.value("ok",json())!=true||read.value("mutated",json())!=false)
+        return refused("steam-menu-game-ui-unavailable");
+    const auto accountField=read.find("observedAccount");
+    if(accountField==read.end()||!accountField->is_number_unsigned()||*accountField>MAXDWORD)
+        return refused("steam-menu-game-ui-unavailable");
+    const auto observedAccount=accountField->get<DWORD>();
+    if(!observedAccount||
        (account&&observedAccount!=account)||(active&&observedAccount!=active)||
        !read.contains("menuGameBrowsers")||!read["menuGameBrowsers"].is_array()||read["menuGameBrowsers"].size()>16)return refused("steam-menu-game-ui-unavailable");
     // Fresh UI account stays independent from the candidate registry account
     // and the ProcessOnly historical association. No invented document proof.
     hostSelection.uiReadQualified=true;
     account=observedAccount;
-    // The original user action, a held current game/Steam pair and fresh UI
-    // facts authorize this fallback; negative metadata alone never does.
-    const auto fallback=[&]{if(!current())return cancelled();return finishWithContext(steamLiveRequest(account,request,current));};
-    if(negative)return fallback();
-    const facts::TrackerIdentity tracker{trackedGame->trackerAppId,trackedGame->fullGameId};
+    bool publicationPending=false;
+    if(probePublication)try{
+        const auto found=read.find("menuGamePublication");
+        if(found!=read.end()&&found->is_object()&&found->contains("runningListed")&&found->contains("displayStatus")){
+            const auto status=found->value("displayStatus",json());
+            const auto listed=found->value("runningListed",json());
+            const auto pending=found->value("pending",json());
+            const auto state=found->value("overviewState",json());
+            const bool statusBounded=status.is_null()||(status.is_number_unsigned()&&status.get<std::uint64_t>()<=MAXDWORD);
+            const bool stateBounded=state=="complete"||((state=="missing"||state=="partial")&&status.is_null());
+            if(stateBounded&&statusBounded&&(listed.is_boolean()||listed.is_null())&&pending.is_boolean()&&
+               pending==json(listed!=json(true)||(status!=1&&status!=4))){
+                publicationPending=pending.get<bool>();
+                publication={{"overviewState",state},{"displayStatus",status},{"runningListed",listed},{"pending",pending}};
+                if(status.is_null()&&listed==false&&read["menuGameBrowsers"].empty()&&found->value("runningListEmpty",json(false))==true)
+                    publication["runningListEmpty"]=true;
+                if(status.is_null()&&listed==false&&!read["menuGameBrowsers"].empty()&&found->value("runningListEmptyWithBrowsers",json(false))==true)
+                    publication["runningListEmptyWithBrowsers"]=true;
+            }
+        }
+    }catch(...){} // The initial sample never authorizes dispatch.
+    // A missing log row can only qualify an already registered Type 2 host
+    // for this one foreground gesture. Keep native-ID collisions out of it.
+    const auto fallback=[&]{if(!current())return cancelled();if(mustKeepGame)return refused("steam-menu-game-original-route-lost");return finishWithContext(steamLiveRequest(account,request,current));};
+    const bool existingOnly=negative&&origin&&origin->source==Source::Foreground&&
+        request.value("operation",json())=="menu.button"&&request.value("menu",json())=="quick-access"&&
+        noTrackedMenuPid(*association.observation,game.pid);
+    if(negative&&!existingOnly)return origin?refused("steam-menu-game-not-tracked","menu-game-tracker-association"):fallback();
+    const bool freshAssociation=!negative&&association.kind==Kind::ObservedAssociation&&trackedGame->provenance.sourceReadThisFlight;
+    facts::TrackerIdentity tracker=negative?facts::TrackerIdentity{}:
+        facts::TrackerIdentity{trackedGame->trackerAppId,trackedGame->fullGameId};
+    // A page click can qualify the same host, but cannot dispatch before the
+    // selected game window is presented below. Do not give other YMCC origins this route.
+    const bool lockedNativeQam=origin&&(origin->source==Source::Foreground||(pageQam&&pageGestureFresh()))&&
+        facts::nativeTrackerIdentity(tracker)&&
+        request.value("operation",std::string())=="menu.button"&&request.value("menu",std::string())=="quick-access";
     std::optional<facts::HostInspection> host;json chosen;unsigned matches=0;
-    for(const auto& row:read["menuGameBrowsers"]){
-        auto& hostObservation=hostSelection.rows[hostSelection.used++];
-        if(!row.is_object()||row.value("browserType",-1)!=0||row.value("uiMode",-1)!=4||
-           !row.contains("hostPid")||!row["hostPid"].is_number_unsigned()||!row.contains("browserId")||!row["browserId"].is_number_unsigned()||
-           !row.contains("appid")||!row["appid"].is_number_unsigned()||!row.contains("gameid64")||!row["gameid64"].is_string())continue;
-        const auto pid=row["hostPid"].get<unsigned long long>(),browser=row["browserId"].get<unsigned long long>(),app=row["appid"].get<unsigned long long>();
-        hostObservation.kind=HostRowObservationKind::RegistrationFiltered;
-        if(pid&&pid<=MAXDWORD)hostObservation.requestedHostPid=static_cast<DWORD>(pid);
-        if(browser&&browser<=MAXDWORD)hostObservation.browserId=static_cast<DWORD>(browser);
-        if(app&&app<=MAXDWORD)hostObservation.reportedAppid=static_cast<DWORD>(app);
-        std::uint64_t id=0;if(!pid||pid>MAXDWORD||!browser||browser>MAXDWORD||!app||app>MAXDWORD||
-           !ymcc::sleepsteam::unsignedDecimal(row["gameid64"].get<std::string>(),id)||
-           !registeredPair(tracker.appid,tracker.fullGameId,static_cast<std::uint32_t>(app),id))continue;
-        auto candidate=process->inspectHost(static_cast<DWORD>(pid),tracker,
-            facts::ReportedRegistration{static_cast<std::uint32_t>(app),id});
-        hostObservation.kind=HostRowObservationKind::Inspected;
-        hostObservation.inspection=facts::projectHostInspection(candidate,*process,static_cast<DWORD>(pid));
-        if(candidate.rejection==facts::HostRejection::None&&candidate.fact!=facts::RegistrationFact::Unknown&&
-           candidate.hostLease&&candidate.hostLease->current()){
-            hostObservation.acceptedByOriginal=true;
-            ++matches;host=std::move(candidate);chosen=row;
+    ForeignMenuHosts foreignHosts{};
+    std::size_t foreignHostCount=0;
+    json olderBrowser;
+    const json* olderRow=nullptr;
+    decltype(facts::HostInspection::olderInstance) olderInstance;
+    unsigned olderBrowserCount=0;
+    struct PendingExactHost { DWORD pid,browser; std::uint64_t birth; facts::TrackerIdentity registration; };
+    std::optional<PendingExactHost> pendingExactHost;
+    // An existing receiver does not need Running to recheck its same host.
+    // For tracked games, a Running row can precede the per-client status.
+    const bool trackedHostReady=probePublication&&freshAssociation&&publication.is_object()&&
+        publication["overviewState"]=="complete"&&(publication["displayStatus"]==1||publication["displayStatus"]==4||
+            (publication["displayStatus"].is_null()&&publication["runningListed"]==true));
+    const bool canRecheckExactHost=existingOnly||trackedHostReady;
+    const bool freshUnpublishedUi=probePublication&&freshAssociation&&publication.is_object()&&
+        (publication.contains("runningListEmpty")||
+         ((publication["overviewState"]=="missing"||publication["overviewState"]=="partial")&&publication["runningListed"].is_null()));
+    const auto selectMenuHost=[&]{
+        // Exclusions apply to this inventory only, never to the prior read.
+        olderBrowser=nullptr;
+        olderRow=nullptr;
+        olderInstance.reset();
+        olderBrowserCount=0;
+        const bool pinOlderShortcut=probePublication&&origin->source==Source::Foreground&&
+            facts::fullShortcutIdentity(tracker.fullGameId)&&
+            (read["menuGameBrowsers"].size()>1||freshUnpublishedUi);
+        for(const auto& row:read["menuGameBrowsers"]){
+            const auto index=hostSelection.used++;
+            auto& hostObservation=hostSelection.rows[index];
+            if(!row.is_object())continue;
+            const auto browserType=row.find("browserType"),uiMode=row.find("uiMode");
+            if(browserType==row.end()||!browserType->is_number_integer()||*browserType!=0||
+               uiMode==row.end()||!uiMode->is_number_integer()||*uiMode!=4||
+               !row.contains("hostPid")||!row["hostPid"].is_number_unsigned()||!row.contains("browserId")||!row["browserId"].is_number_unsigned()||
+               !row.contains("appid")||!row["appid"].is_number_unsigned()||!row.contains("gameid64")||!row["gameid64"].is_string())continue;
+            const auto pid=row["hostPid"].get<unsigned long long>(),browser=row["browserId"].get<unsigned long long>(),app=row["appid"].get<unsigned long long>();
+            hostObservation.kind=HostRowObservationKind::RegistrationFiltered;
+            if(pid&&pid<=MAXDWORD)hostObservation.requestedHostPid=static_cast<DWORD>(pid);
+            if(browser&&browser<=MAXDWORD)hostObservation.browserId=static_cast<DWORD>(browser);
+            if(app&&app<=MAXDWORD)hostObservation.reportedAppid=static_cast<DWORD>(app);
+            std::uint64_t id=0;if(!pid||pid>MAXDWORD||!browser||browser>MAXDWORD||!app||app>MAXDWORD||
+               !ymcc::sleepsteam::unsignedDecimal(row["gameid64"].get<std::string>(),id))continue;
+            const facts::TrackerIdentity expected=existingOnly?facts::TrackerIdentity{static_cast<std::uint32_t>(app),id}:tracker;
+            if(existingOnly?(!facts::fullShortcutIdentity(id)||!exactGameId(expected.appid,id)):
+                !menuRegistrationCandidate(tracker,lockedNativeQam,static_cast<std::uint32_t>(app),id))continue;
+            const bool pinOlder=pinOlderShortcut&&sameCardOverlayRegistration(tracker,static_cast<std::uint32_t>(app),id);
+            auto candidate=process->inspectHost(static_cast<DWORD>(pid),expected,
+                facts::ReportedRegistration{static_cast<std::uint32_t>(app),id},lockedNativeQam,pinOlder);
+            hostObservation.kind=HostRowObservationKind::Inspected;
+            hostObservation.inspection=facts::projectHostInspection(candidate,*process,static_cast<DWORD>(pid));
+            // Only this read failed, after the host's process checks. Recheck
+            // the same exact registration; an alias or a replacement cannot use it.
+            if(canRecheckExactHost&&!publicationPaused&&app==expected.appid&&id==expected.fullGameId&&
+               candidate.rejection==facts::HostRejection::CommandLineUnavailable&&
+               candidate.hostWitness.pid==pid&&candidate.hostWitness.created)
+                pendingExactHost=PendingExactHost{static_cast<DWORD>(pid),static_cast<DWORD>(browser),candidate.hostWitness.created,expected};
+            const bool foreign=foreignMenuHost(candidate,game.pid,process->steamWitness().pid,static_cast<DWORD>(pid),id);
+            const bool olderThanGame=candidate.rejection==facts::HostRejection::HostBirthMismatch&&
+                candidate.hostWitness.pid==pid&&candidate.hostWitness.created&&candidate.hostWitness.created<game.created;
+            foreignHosts[index]=foreign||(!existingOnly&&olderThanGame);
+            if(foreign)++foreignHostCount;
+            if(olderThanGame&&candidate.olderInstance&&++olderBrowserCount==1){
+                olderBrowser={{"hostPid",static_cast<DWORD>(pid)},{"browserId",static_cast<DWORD>(browser)},
+                    {"hostCreated",std::to_string(candidate.hostWitness.created)}};
+                olderRow=&row;
+                olderInstance=std::move(candidate.olderInstance);
+            }
+            if(candidate.rejection==facts::HostRejection::None&&candidate.fact!=facts::RegistrationFact::Unknown&&
+               (!existingOnly||candidate.fact==facts::RegistrationFact::Exact)&&
+               candidate.hostLease&&candidate.hostLease->current()){
+                hostObservation.acceptedByOriginal=true;
+                ++matches;host=std::move(candidate);chosen=row;
+                 if(existingOnly)tracker=expected;
+            }
+        }
+    };
+    selectMenuHost();
+    if(!current())return cancelled();
+    // A pending exact host may share the inventory with verified foreign hosts.
+    // Every other row must be accounted for before borrowing the read window.
+    const bool pendingHostBesideForeign=pendingExactHost&&read["menuGameBrowsers"].size()>1;
+    if(pendingHostBesideForeign&&foreignHostCount+1!=read["menuGameBrowsers"].size())
+        pendingExactHost.reset();
+    // A cold foreground game can be in the tracker before Steam publishes any
+    // matching browser. A fresh source binding can justify this same read-only
+    // pause while the overview is incomplete and Running is not published.
+    // An explicit empty list is timing-only. A nonempty inventory must be
+    // entirely attributed to other game PIDs before this one bounded recheck.
+    // A held page gesture can recheck an empty inventory before it presents
+    // the game. Only a game already in the foreground can exclude foreign rows here.
+    // A pinned earlier instance of the same card is also exclusion evidence.
+    const bool coldUiGap=freshUnpublishedUi&&
+        (read["menuGameBrowsers"].empty()||(origin->source==Source::Foreground&&
+            (foreignHostCount||olderBrowserCount==1)));
+    const bool allForeign=foreignHostCount&&foreignHostCount==read["menuGameBrowsers"].size();
+    const bool coldEmptyWithForeign=probePublication&&freshAssociation&&origin->source==Source::Foreground&&
+        publication.contains("runningListEmptyWithBrowsers")&&allForeign;
+    // Without a tracker identity, only verified foreign PIDs (not a mismatched
+    // row or host birth alone) can explain a non-empty inventory.
+    const bool coldExistingForeign=existingOnly&&allForeign;
+    const bool coldExistingGap=existingOnly&&(read["menuGameBrowsers"].empty()||coldExistingForeign);
+    if(!matches&&(pendingExactHost||coldExistingGap||(probePublication&&publication.is_object()&&
+       (coldUiGap||coldEmptyWithForeign||publication["runningListed"]==true||publication["displayStatus"]==1||publication["displayStatus"]==4)&&
+       onlyUnrelatedMenuBrowsers(read["menuGameBrowsers"],tracker,lockedNativeQam,foreignHosts)))){
+        constexpr DWORD recheckMs=250;
+        constexpr ULONGLONG limit=ymcc::screenpads::kMenuSignalMaxMs;
+        // A page click must still present the verified game before it can dispatch.
+        const auto presentationReserve=pageQam?pageFocusConfirmMs+30:0;
+        const auto budget=limit-recheckMs-presentationReserve;
+        if(!awaitMenuPublication(true,GetTickCount64(),origin->edgeTick,budget,current,
+            [&](std::uint32_t ms){publicationPaused=true;Sleep(ms);}))return cancelled();
+        const auto started=GetTickCount64();
+        if(publicationPaused&&started>=origin->edgeTick&&started-origin->edgeTick<=budget-350){
+            publication["browserRecheck"]="attempted";
+            if(pendingExactHost)publication["browserRecheckBasis"]=existingOnly?
+                "existing-exact-host-command-unavailable":"fresh-exact-host-command-unavailable";
+            else if(coldExistingGap)publication["browserRecheckBasis"]=coldExistingForeign?
+                "no-tracked-pid-only-foreign-hosts":"no-tracked-pid-empty-browser-inventory";
+            else if(coldEmptyWithForeign)publication["browserRecheckBasis"]="fresh-tracker-empty-list-only-foreign-hosts";
+            else if(coldUiGap)publication["browserRecheckBasis"]=publication.contains("runningListEmpty")?
+                "fresh-tracker-ui-empty-list":foreignHostCount?
+                "fresh-tracker-ui-only-foreign":olderBrowserCount==1?
+                "fresh-tracker-ui-older-same-card":"fresh-tracker-ui-unpublished";
+            if(pendingExactHost&&pendingHostBesideForeign)
+                publication["browserRecheckExcludedForeignRows"]=foreignHostCount;
+            const auto readCurrent=[&]{
+                const auto now=GetTickCount64();
+                return now>=started&&now-started<recheckMs&&current();
+            };
+            auto next=steamLiveRequest(account,{{"operation","menu.inspect"},{"menu","quick-access"},{"menuGameRead",true}},
+                readCurrent,readCurrent,nullptr,recheckMs);
+            if(!current())return cancelled();
+            const auto rows=next.find("menuGameBrowsers");
+            const auto receiptFailure=[&]() -> const char* {
+                if(!readCurrent())return "read-window-closed";
+                if(!next.is_object())return "invalid-reply";
+                const auto ok=next.value("ok",json()),mutated=next.value("mutated",json());
+                if(mutated!=false||!ok.is_boolean())return "invalid-reply";
+                if(ok==false){
+                    const auto why=next.find("reason");
+                    return why!=next.end()&&*why=="live-busy"?"busy":"read-failed";
+                }
+                const auto recheckedAccount=next.find("observedAccount");
+                if(recheckedAccount==next.end()||!recheckedAccount->is_number_unsigned()||*recheckedAccount!=account)
+                    return "account-unconfirmed";
+                return rows==next.end()||!rows->is_array()||rows->size()>16?"invalid-reply":nullptr;
+            }();
+            if(receiptFailure){
+                // Keep the original refusal; never copy transport text or account data.
+                try{publication["browserRecheckFailure"]=receiptFailure;}catch(...){}
+                return refused("steam-menu-game-browser-recheck-unavailable");
+            }
+            publication["browserRecheck"]="qualified";
+            hostSelection.uiRowCount=rows->size();
+            read=std::move(next);
+            hostSelection.used=0;
+            hostSelection.rows={};
+            foreignHosts={};
+            foreignHostCount=0;
+            selectMenuHost();
         }
     }
     if(!current())return cancelled();
-    if(matches!=1||!host)return fallback();
+    if(existingOnly&&matches==0)return refused("steam-menu-game-not-tracked","menu-game-existing-receiver-selection");
+    // This timing hint does not qualify the overlay-only shortcut route, which
+    // intentionally does not require publication of the original Running row.
+    if((publication.contains("runningListEmpty")||(coldEmptyWithForeign&&publicationPaused))&&
+       host&&host->fact==facts::RegistrationFact::NativeTrackerShortcutBrowserBoundToHeldGame)
+        return refused("steam-menu-game-overlay-not-unique","menu-game-publication-gate");
+    if(pendingExactHost&&host&&(host->fact!=facts::RegistrationFact::Exact||host->hostWitness.pid!=pendingExactHost->pid||
+       host->hostWitness.created!=pendingExactHost->birth||chosen["browserId"]!=pendingExactHost->browser||
+       chosen["appid"]!=pendingExactHost->registration.appid||chosen["gameid64"]!=std::to_string(pendingExactHost->registration.fullGameId)||
+       foreignHostCount+1!=read["menuGameBrowsers"].size()))
+        host.reset();
+    if(matches!=1||!host)return origin?refused("steam-menu-game-overlay-not-unique","menu-game-overlay-selection"):fallback();
     const auto& steam=process->steamWitness();
     const auto& heldHost=host->hostLease->hostWitness();
     request["menuGame"]={{"version",1},{"appid",tracker.appid},{"gameid64",std::to_string(tracker.fullGameId)},
         {"account",account},{"gamePid",game.pid},{"gameCreated",std::to_string(game.created)},{"steamPid",steam.pid},
         {"steamCreated",std::to_string(steam.created)},{"hostPid",heldHost.pid},{"hostCreated",std::to_string(heldHost.created)},
         {"browserId",chosen["browserId"]},{"registeredAppid",chosen["appid"]},{"registeredGameid64",chosen["gameid64"]}};
+    if(origin)request["qamRoute"]="game";
+    // Hold the excluded process object until this action finishes, so its PID
+    // cannot be reused while SteamUI validates the same registration tuple.
+    if(olderInstance&&olderBrowserCount==1&&olderRow&&
+       chosen["gameid64"]==olderRow->at("gameid64")&&chosen["browserId"]!=olderBrowser["browserId"]){
+        // The same short GameID may be registered with either shortcut AppID form.
+        if(chosen["appid"]!=olderRow->at("appid"))olderBrowser["registeredAppid"]=olderRow->at("appid");
+        request["menuGameOlderBrowser"]=std::move(olderBrowser);
+    }else olderInstance.reset();
+    if(existingOnly){
+        request["menuGameExistingReceiverOnly"]=true;
+        request.erase("qamFollowup");
+    }
     // Copy only already-qualified scalar identity, never raw source bytes,
     // paths, a fresh process sample or a new Steam query.
     try {
@@ -281,13 +645,79 @@ static json run(DWORD account,json request,const std::function<bool()>& allowed,
         qualifiedMenuRequest=std::move(projection);
     }catch(...){} // Leave unknown if diagnostic allocation fails.
     const auto admitted=[&]{return current()&&host->hostLease->current();};
-    if(!admitted())return cancelled();
+    if(pageQam){
+        presentation={{"attempted",false},{"foregroundVerified",false}};
+        if(!pageGestureFresh())return refused("steam-menu-game-page-gesture-expired");
+        const HWND window=uniquePresentationWindow(game.pid);
+        if(!window)return refused("steam-menu-game-page-window-not-unique");
+        DWORD windowPid=0;
+        const DWORD thread=GetWindowThreadProcessId(window,&windowPid);
+        if(!thread||windowPid!=game.pid)return refused("steam-menu-game-page-window-changed");
+        // Permit the origin -> exact HWND transition only inside this focus call.
+        // No path/PID replacement, second focus attempt, or desktop fallback.
+        const auto focusScopeCurrent=[&]{
+            DWORD pid=0;
+            return pageGestureFresh()&&nativeSteamQamSelectionCurrent(*origin)&&pureCurrent()&&allowed()&&
+                process->current()&&host->hostLease->current()&&GetWindowThreadProcessId(window,&pid)==thread&&
+                pid==game.pid&&presentationWindow(window,game.pid,true);
+        };
+        const auto canFinishFocus=[&]{
+            return (origin->current()||GetForegroundWindow()==window)&&focusScopeCurrent();
+        };
+        if(!admitted()||!canFinishFocus()||focusResumeTargetPaused(game.pid))return cancelled();
+        presentation["attempted"]=true;
+        const bool accepted=ymcc::requestWindowForegroundAsync(window,canFinishFocus);
+        presentation["apiAccepted"]=accepted;
+        // Cross-queue activation and restore may complete after the API returns.
+        // Only the original action worker waits, and no second focus is sent.
+        const auto focusStarted=GetTickCount64();
+        bool foregroundVerified=false;
+        const char* confirmation="deadline";
+        do {
+            if(GetTickCount64()-focusStarted>pageFocusConfirmMs)break;
+            const HWND foreground=GetForegroundWindow();
+            if(foreground&&foreground!=window&&!origin->current()){confirmation="foreign-foreground";break;}
+            if(!focusScopeCurrent()){confirmation="scope-revoked";break;}
+            if(foreground==window&&presentationWindow(window,game.pid,false)){
+                foregroundVerified=true;confirmation="same-window";break;
+            }
+            if(!accepted){confirmation="api-not-accepted";break;}
+            Sleep(8);
+        } while(true);
+        presentation["confirmMs"]=GetTickCount64()-focusStarted;
+        presentation["confirmation"]=confirmation;
+        if(!foregroundVerified||focusResumeTargetPaused(game.pid))
+            return refused("steam-menu-game-page-foreground-unconfirmed");
+        presentedThread=thread;
+        presentedWindow=window;
+        presentation["foregroundVerified"]=true;
+        if(!admitted())return cancelled();
+    }
+    // Measure the remaining dispatch reserve after any page presentation.
+    if(probePublication){
+        const bool needsPublication=!publicationPaused&&publicationPending&&host->fact!=facts::RegistrationFact::NativeTrackerShortcutBrowserBoundToHeldGame;
+        if(!awaitMenuPublication(needsPublication,GetTickCount64(),origin->edgeTick,
+            ymcc::screenpads::kMenuSignalMaxMs,admitted,[&](std::uint32_t ms){publicationPaused=true;Sleep(ms);}))return cancelled();
+    }else if(!admitted())return cancelled();
     // The existing common transport retains dispatch uncertainty/no replay.
+    if(origin){
+        // Read the same wall clock as the original gesture. A coarser sample can predate a fresh edge.
+        FILETIME wall{};GetSystemTimePreciseAsFileTime(&wall);
+        const auto stamp=(static_cast<std::uint64_t>(wall.dwHighDateTime)<<32)|wall.dwLowDateTime;
+        const auto sampledAt=GetTickCount64();
+        const auto edge=menuGestureWire(origin->edgeTime,origin->edgeTick,stamp,sampledAt,ymcc::screenpads::kMenuSignalMaxMs);
+        if(!edge)return refused("steam-qam-game-edge-expired");
+        request["qamEdge"]={{"issuedAt",edge->issuedAt},{"deadline",edge->deadline}};
+        popupGestureWindow=ymcc::menupopup::GestureWindow{sampledAt,edge->deadline-edge->issuedAt};
+    }
     const auto actionStarted=GetTickCount64();
     auto result=steamLiveRequest(account,request,admitted,admitted);
+    if(existingOnly)return finishWithContext(std::move(result));
     return finishWithContext(ymcc::menupopup::continueAfterButton(request,std::move(result),actionStarted,admitted,
-        [&](const json& continuation,const std::function<bool()>& current){return steamLiveRequest(account,continuation,current,current);},
-        []{return GetTickCount64();}));
+        [&](const json& continuation,const std::function<bool()>& current){
+            return steamLiveRequest(account,continuation,current,current,nullptr,25);
+        },
+        []{return GetTickCount64();},[](std::uint32_t ms){Sleep(ms);},popupGestureWindow));
 }
 }
 static ULONGLONG nativeSteamMenuColdDeadline(ULONGLONG started) noexcept {
@@ -295,8 +725,15 @@ static ULONGLONG nativeSteamMenuColdDeadline(ULONGLONG started) noexcept {
     return started<=(std::numeric_limits<ULONGLONG>::max)()-cap?started+cap:0;
 }
 static json nativeSteamMenuGameRequest(DWORD account,json request,const std::function<bool()>& allowed,
-    ULONGLONG coldDeadline,unsigned long long requestRevision){
-    return SteamMenuGame::run(account,std::move(request),allowed,coldDeadline,requestRevision);
+    ULONGLONG coldDeadline,unsigned long long requestRevision,const NativeSteamQamOrigin* origin){
+    auto result=SteamMenuGame::run(account,std::move(request),allowed,coldDeadline,requestRevision,origin);
+    try{
+        if(origin&&result.is_object())result["qamOrigin"]={{"source",origin->sourceName()},{"capture",origin->capture},
+            {"windowPid",origin->windowPid},{"window",std::to_string(reinterpret_cast<std::uintptr_t>(origin->window))},
+            {"screenButtonHandoff",origin->touchButton!=nullptr},{"gamePid",origin->gamePid},
+            {"gameCreated",std::to_string(origin->gameBirth)},{"selection",std::to_string(origin->selection)}};
+    }catch(...){} // A diagnostic allocation must not alter dispatch or receipt.
+    return result;
 }
 static void steamMenuGameConfigure(const json& document){SteamMenuGame::configure(document);}
 static void steamMenuGameShutdown() noexcept {

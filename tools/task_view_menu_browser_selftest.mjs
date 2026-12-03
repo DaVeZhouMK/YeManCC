@@ -19,6 +19,7 @@ const { chromium } = browserRequire('playwright');
 const evidenceRoot = path.resolve(root, '../../../Build/Validation/TaskView-Api-20261015/menu-browser');
 const baseline = path.join(evidenceRoot, 'baseline-before-focus-fix');
 const args=process.argv.slice(2);const option=name=>args.includes(name)?args[args.indexOf(name)+1]:undefined;
+const quickGameOnly=args.includes('--quick-game-only');
 const height=Number(option('--height')||720);assert([720,800].includes(height));
 const out = path.resolve(option('--out')||path.join(evidenceRoot, 'system-touch-' + height + '-' + new Date().toISOString().replaceAll(':', '-').replaceAll('.', '-')));
 fs.mkdirSync(out, { recursive: true });
@@ -80,19 +81,35 @@ Object.assign(mocks, {
   '@/bridge/gamedetect': `const f=()=>window.__fixture;
     export const detectedGameName=game=>game?.name||'',detectGame=async()=>f().game;export const getCurrentGame=()=>f().game,isCurrentGameTarget=target=>target===f().game,validateGameTarget=async target=>target===f().game;
     export const refreshGameStatus=async()=>f().game,refreshGameStatusStrict=async()=>f().game;
-    export function subscribeGameStatus(cb){f().gameSubscriptions++;cb(f().game);return()=>{f().gameSubscriptions--}};`,
+    export function subscribeGameStatus(cb){f().gameSubscriptions++;cb(f().game);return()=>{f().gameSubscriptions--}};
+    export const isGameStatusCurrent=()=>f().recognitionReady!==false;
+    export function subscribeGameTargetReadiness(cb){f().gameSubscriptions++;cb(isGameStatusCurrent());return()=>{f().gameSubscriptions--}};`,
   '@/bridge/gameQuickSession': `${mocks['@/bridge/gameQuickSession']}
     export const isGameTargetSame=(a,b)=>!!a&&!!b&&a.pid===b.pid&&a.processCreated===b.processCreated;`,
 });
 
+if(quickGameOnly){
+  mocks['@/bridge/gameQuickSession']=`let locked=null;export const getLockedGameTarget=()=>locked;
+    export const captureAndLockGameTarget=async target=>locked={...target,lockGeneration:1};
+    export const unlockGameTarget=()=>{locked=null};export const setGameQuickSessionActive=()=>{};
+    export const isGameTargetSame=(a,b)=>!!a&&!!b&&a.pid===b.pid&&a.processCreated===b.processCreated;`;
+  delete mocks['@/bridge/gameproc'];
+  mocks['@/bridge/api']+=`export const fs={async exists(path){return path.endsWith('quickapp_suspended.json')&&window.__fixture.pauseRecord!==null},
+    async readTextFile(path){if(!await this.exists(path))throw Error('Fixture file not found');return window.__fixture.pauseRecord}};`;
+  mocks['@/bridge/gamedetect']=mocks['@/bridge/gamedetect'].replace('target===f().game','!!target&&target.pid===f().game?.pid&&target.processCreated===f().game?.processCreated');
+  mocks['@/bridge/powerLifecycleState']=`const power={generation:1,suspendSerial:0,observedNotificationSequence:0};
+    export const getSharedPowerLifecycle=()=>power,isSharedPowerLifecycleAdmitted=()=>true,sharedPowerOperationKey=()=>"fixture-power",sharedPowerWriteScope=()=>[1,0],onSharedPowerLifecycle=()=>()=>{};`;
+}
+
 // Runs before any product module: no native bridge, OS input or hardware query.
-function memoryFixture() {
+function memoryFixture(quickGameOnly) {
   const f = window.__fixture = {
-    game: { pid: 101, processCreated: '1001', path: 'R:/memory/a.exe', name: 'Fixture game' },
+    game: { pid: 101, processCreated: '1001', identityGeneration: 1, path: 'R:/memory/a.exe', name: 'Fixture game' },
     side: 'ac', events: {}, global: {}, custom: { version: 1, entries: {}, rtss: {} },
     schedule: { profiles: { ac: {}, dc: {} }, active: {} }, globalWrites: [], customWrites: [],
     performanceWrites: [], applied: [], coreWrites: 0, joyCloses: 0, ruleWrites: 0,
     gameSubscriptions: 0, touchMode:'tap',taskMode: 'hold', minimizeMode: 'hold', requests: [], traceRows: [], hardwareQueries: [],
+    pauseRecord:null, nativePauseOwner:null,
   };
   f.trace = (kind, data = {}) => f.traceRows.push({ kind, at: performance.now(), ...data });
   const receivers = new Set();
@@ -112,6 +129,27 @@ function memoryFixture() {
     addEventListener(type, cb) { if (type !== 'message') throw Error('Unexpected event'); receivers.add(cb); },
     postMessage(message) {
       const r = structuredClone(message); r.at = performance.now(); f.requests.push(r); f.trace('ipc-request', r);
+      if(quickGameOnly&&r.cmd==='game.suspend'){
+        const {pid,processCreated}=r.args;
+        const state={root:pid,pids:[pid],processes:[{pid,processCreated}]};
+        f.pauseRecord=JSON.stringify(state);
+        queueMicrotask(()=>f.replyId(r.id,{...state,paused:true,okCount:1,failCount:0}));return;
+      }
+      if(quickGameOnly&&r.cmd==='game.resume'){
+        const state=JSON.parse(f.pauseRecord);
+        const markerOnly=!state&&r.args.pids.length===0&&!!f.nativePauseOwner;
+        const matches=markerOnly||(state&&JSON.stringify(r.args.pids)===JSON.stringify(state.processes));
+        if(markerOnly)f.nativePauseOwner=null;
+        queueMicrotask(()=>f.replyId(r.id,{resumed:Number(!!matches),failedPids:matches?[]:[101],stalePids:[]}));return;
+      }
+      if(quickGameOnly&&r.cmd==='game.pauseRecord.active'){
+        queueMicrotask(()=>f.replyId(r.id,!!f.nativePauseOwner));return;
+      }
+      if(quickGameOnly&&r.cmd==='game.pauseRecord.settle'){
+        const matches=f.pauseRecord===r.args.expected||f.pauseRecord===r.args.raw;
+        if(matches)f.pauseRecord=r.args.raw;
+        queueMicrotask(()=>f.replyId(r.id,matches?'committed':'changed'));return;
+      }
       if (!['window.touchTaskViewButton','shell.taskView', 'window.minimize'].includes(r.cmd)) throw Error('Unexpected native IPC: ' + r.cmd);
       if(r.cmd==='window.touchTaskViewButton'){
         if(r.args.prepareTouch)queueMicrotask(()=>f.replyId(r.id,{touchTicket:r.id+1,requestedAtUnixMs:r.args.requestedAtUnixMs+3506}));
@@ -138,7 +176,11 @@ const entry = `import {createApp} from 'vue';import Menu from './src/components/
 const result = await build({ stdin: { contents: entry, resolveDir: root, loader: 'ts' }, bundle: true,
   loader:{'.svg':'dataurl','.png':'dataurl'},write: false, format: 'iife', platform: 'browser', metafile: true, alias: { '@': path.join(root, 'src') },
   define: { 'process.env.NODE_ENV': '"production"' }, plugins: [{ name: 'task-view-memory-fixture', setup(builder) {
-    builder.onResolve({ filter: /.*/ }, args => args.path in mocks ? { path: args.path, namespace: 'fixture' } : undefined);
+    builder.onResolve({ filter: /.*/ }, args => {
+      const key=quickGameOnly&&/[\\/]gameproc\.ts$/.test(args.importer)&&['./api','./gamedetect','./powerLifecycleState'].includes(args.path)
+        ? '@/bridge/'+args.path.slice(2):args.path;
+      return key in mocks ? { path: key, namespace: 'fixture' } : undefined;
+    });
     builder.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: mocks[args.path], loader: 'ts', resolveDir: root }));
     builder.onLoad({ filter: /\.vue$/ }, args => {
       const { descriptor, errors } = parse(read(args.path), { filename: args.path }); assert.deepEqual(errors, []);
@@ -155,7 +197,7 @@ const html = '<!doctype html><meta charset="utf-8"><title>TaskView isolated sema
   read('src/styles/tokens.css') + '\n' + styles.join('\n') +
   '\nbody{margin:0;padding:20px;background:var(--bg-solid);color:var(--text);font-family:system-ui}#app{max-width:700px}</style>' +
   '<button id="outside">Fixture background sentinel</button><main id="app"></main><script>(' + memoryFixture.toString() +
-  ')()</script><script src="/fixture.js"></script>';
+  ')('+JSON.stringify(quickGameOnly)+')</script><script src="/fixture.js"></script>';
 fs.writeFileSync(path.join(out, 'fixture.js'), result.outputFiles[0].text);
 fs.writeFileSync(path.join(out, 'fixture.html'), html);
 const server = createServer((req, res) => {
@@ -219,6 +261,50 @@ try {
   assert.equal(await button.count(), 0); await page.locator('#outside').focus();
   await freshMenu(); assert.equal((await button.innerText()).trim(),'切换程序'); assert.deepEqual(await counts(),{task:0,min:0});
   const move=async(dx,dy)=>{await page.evaluate(({dx,dy})=>window.__move(dx,dy),{dx,dy});const state=await page.evaluate(()=>{const n=document.activeElement,r=n?.getBoundingClientRect();return {text:n?.textContent?.trim(),control:n?.dataset.gpGameControl,row:n?.closest('[data-gp-game-row]')?.dataset.gpGameRow,visible:!!r&&r.x>=0&&r.y>=0&&r.right<=innerWidth&&r.bottom<=innerHeight}});assert(state.visible,'Navigation target must remain fully visible');navigation.push({dx,dy,...state});return state};
+  if(quickGameOnly){
+    const pause=page.locator('.quick-game-controls button[data-gp-col="2"]');
+    const activatePause=async label=>{
+      await page.waitForFunction(()=>document.querySelector('.quick-game-controls button[data-gp-col="2"]')?.disabled===false);
+      assert.equal((await move(1,0)).control,'return-desktop');assert.equal((await move(1,0)).text,label);
+      await semanticA();await frames();
+    };
+    await activatePause('暂停游戏');
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.requests.filter(r=>r.cmd==='game.suspend').map(r=>r.args)),
+      [{pid:101,processCreated:'1001',path:'R:/memory/a.exe',identityGeneration:1,quickMenu:true}]);
+    check('Y then right/right/A reaches pause and sends the exact game identity');
+    for(const next of [null,
+      {pid:202,processCreated:'2002',identityGeneration:2,path:'R:/memory/b.exe',name:'Different game'},
+      {pid:101,processCreated:'3003',identityGeneration:3,path:'R:/memory/c.exe',name:'Reused PID'}]){
+      await page.evaluate(next=>{const f=window.__fixture;f.game=next;f.pauseRecord=JSON.stringify({root:101,pids:[101],processes:[{pid:101,processCreated:'1001'}]});},next);
+      await freshMenu();assert.equal((await pause.innerText()).trim(),'继续游戏');
+      await screenshot(!next?'resume-on-desktop':next.pid===101?'resume-with-reused-pid':'resume-with-other-game');
+      await activatePause('继续游戏');
+      await page.waitForFunction(()=>window.__fixture.pauseRecord===null);
+      const {pids,quickMenu,requestId}=await page.evaluate(()=>window.__fixture.requests.findLast(r=>r.cmd==='game.resume').args);
+      assert.deepEqual(pids,[{pid:101,processCreated:'1001'}]);assert.equal(quickMenu,true);assert.ok(requestId);
+      check(!next?'Desktop can reach and resume the paused owner':next.pid===101
+        ?'Reused PID cannot replace the recorded creation time':'Different foreground game cannot change the paused owner');
+    }
+    await page.evaluate(()=>{const f=window.__fixture;f.recognitionReady=false;f.game=null;
+      f.pauseRecord=JSON.stringify({root:101,pids:[101],processes:[{pid:101,processCreated:'1001'}]});});
+    await freshMenu();
+    await activatePause('继续游戏');
+    await page.waitForFunction(()=>window.__fixture.pauseRecord===null);
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.requests.findLast(r=>r.cmd==='game.resume').args.pids),
+      [{pid:101,processCreated:'1001'}]);
+    check('Recovery remains reachable while foreground recognition is unready');
+    await freshMenu();
+    assert.equal(await pause.isDisabled(),true);
+    check('Unready recognition without a pause record cannot start a new pause');
+    await page.evaluate(()=>{window.__fixture.nativePauseOwner={pid:101,processCreated:'1001'};});
+    await freshMenu();
+    await activatePause('继续游戏');
+    await page.waitForFunction(()=>window.__fixture.nativePauseOwner===null);
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.requests.findLast(r=>r.cmd==='game.resume').args.pids),[]);
+    check('Missing menu record can recover from native markers without borrowing a foreground PID');
+    assert.deepEqual(await counts(),{task:0,min:0});
+    assert.deepEqual(blockedRequests,[]);assert.deepEqual(errors,[]);
+  }else{
   assert.equal((await move(-1,0)).control,'switch-program');assert.equal((await move(1,0)).control,'return-desktop');assert.equal((await move(-1,0)).control,'switch-program');
   assert.equal((await move(0,1)).row,'custom-entry');assert.equal((await move(1,0)).text,'手动添加');assert.equal((await move(1,0)).text,'手动添加');await move(-1,0);
   assert.equal((await move(0,-1)).row,'controls');await move(-1,0);assert.equal((await move(-1,0)).control,'switch-program');
@@ -336,6 +422,7 @@ try {
   assert.deepEqual(blockedRequests, []); assert.deepEqual(errors, []);
   check('Correlation IDs are unique across requests; unmount removes menu subscription and Y listener');
   check('No browser errors, hardware queries, unexpected native IPC or external network requests');
+  }
 } catch (error) {
   failure = error.stack || String(error); if (page) { try { await page.screenshot({ path: path.join(out, 'failure.png'), fullPage: true }); } catch {} }
 } finally {

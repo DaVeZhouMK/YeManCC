@@ -14,7 +14,7 @@ const duplicateOnly=process.env.YMCC_FAN_WAKE_DUPLICATE_UI_ONLY==='1';
 const appSource=duplicateOnly?fs.readFileSync(path.join(root,'src/App.vue'),'utf8').replaceAll('\r\n','\n'):null;
 const appFanBinding=appSource ? [
  appSource.match(/type FanWakeRequest = \{[\s\S]*?\n\};\nconst fanWakeRequests = [^\n]+/)?.[0],
- ...['rememberFanWakeRequest','onFanPhysicalSuspending','requestFanCommittedResume','onFanResumeReady']
+ ...['rememberFanWakeRequest','onFanPhysicalSuspending','requestFanCommittedResume','onFanResumeReady','onSharedFanWake']
   .map(name=>appSource.match(new RegExp(`function ${name}\\([^\\n]+\\n[\\s\\S]*?\\n\\}`))?.[0]),
 ] : [];
 if(duplicateOnly)assert(appFanBinding.every(Boolean),'actual App Fan wake/suspend source missing');
@@ -27,15 +27,23 @@ const mocks={
 const styles=[];
 const appSuspendBinding=duplicateOnly ? `import {fanHostLifecycle} from '@/bridge/fanHost';
 import {setFanControlActive} from '@/bridge/fanFeature';
-import {getSharedPowerLifecycle,isSharedPowerLifecycleAdmitted} from '@/bridge/powerLifecycleState';
+import {getSharedPowerLifecycle,isSharedFanSuspendSuperseded,isSharedPowerLifecycleAdmitted,onSharedPowerLifecycle} from '@/bridge/powerLifecycleState';
 import {on} from '@/bridge/ipc';
 let resumeLifecycleActive=true,latestResumeGeneration=0;
 const fanDiagnosticLog=()=>{},ensureFanAutoStart=()=>{window.__chain.note('app-fan-auto-start');};
 ${appFanBinding.join('\n')}
-window.addEventListener('ipc:fan.suspending',onFanPhysicalSuspending);
 on('fan.resume-ready',({generation})=>onFanResumeReady(Number(generation)||0));
+onSharedPowerLifecycle(onSharedFanWake,{observeFanWakeGeneration:true,onFanSuspending:onFanPhysicalSuspending});
 window.__chain.committedWake=(generation)=>{latestResumeGeneration=generation;fanHostLifecycle.observePowerBoundary('resumed',generation);requestFanCommittedResume(generation);};` : '';
-const result=await build({stdin:{resolveDir:root,loader:'ts',contents:"import {createApp} from 'vue';import Page from './src/views/FanView.vue';createApp(Page).mount('#app');\n"+appSuspendBinding},bundle:true,write:false,format:'iife',platform:'browser',alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'real-fan-chain-with-platform-boundaries',setup(b){
+const mergedReadyOnly=process.env.YMCC_FAN_WAKE_MERGED_READY_ONLY==='1';
+const mergedReadyBinding=mergedReadyOnly?`import {onSharedPowerLifecycle as subscribeBeforePage} from '@/bridge/powerLifecycleState';
+subscribeBeforePage(power=>{
+ const f=window.__chain;
+ if(!f.reenterReady||power.phase!=='resuming')return;
+ f.reenterReady=false;f.reentryRevision=power.admissionRevision;
+ f.publishSharedReady(power.suspendSerial,power.publicationRevision+1);
+});`:'';
+const result=await build({stdin:{resolveDir:root,loader:'ts',contents:"import {createApp} from 'vue';import Page from './src/views/FanView.vue';\n"+mergedReadyBinding+"\ncreateApp(Page).mount('#app');\n"+appSuspendBinding},bundle:true,write:false,format:'iife',platform:'browser',alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'real-fan-chain-with-platform-boundaries',setup(b){
  if(process.env.YMCC_FAN_BRIDGE_SOURCE_BEFORE)b.onLoad({filter:/src[\\/]bridge[\\/]fanHost\.ts$/},a=>({contents:fs.readFileSync(process.env.YMCC_FAN_BRIDGE_SOURCE_BEFORE,'utf8'),loader:'ts',resolveDir:path.dirname(a.path)}));
 
   b.onResolve({filter:/.*/},a=>a.path in mocks?{path:a.path,namespace:'ui-boundary'}:undefined);
@@ -60,7 +68,90 @@ try{
  };
  const enabled=()=>page.waitForFunction(()=>!document.querySelector('.fan-toggle').disabled,null,{timeout:18000});
  const crossGenerationOnly=process.env.YMCC_FAN_WAKE_CROSS_GENERATION_ONLY==='1';
- if(crossGenerationOnly){
+ if(mergedReadyOnly){
+  const matrices=[];
+  for(const boundary of ['same-scope','new-serial','readmission']){
+   const nextSerial=boundary==='new-serial',reentry=boundary==='readmission';
+   await page.goto(url('GPDWin5'));await enabled();
+   await page.evaluate(()=>{
+    const f=window.__chain;
+    f.setNative(2,'ready');
+    f.lifecycle.setPowerGeneration(2);
+    f.lifecycle.observePowerBoundary('resumed',2);
+    f.publishSharedReady=(suspendSerial,publicationRevision)=>window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{
+     detail:{generation:2,phase:'ready',known:true,inputReady:true,resumeReady:true,notificationPending:false,
+      hardwareWritesAllowed:true,suspendSerial,publicationRevision,observedNotificationSequence:1},
+    }));
+    f.publishSharedReady(7,1);
+    const getState=f.boundary.getState.bind(f.boundary);
+    const currentReads=new Promise(resolve=>{f.releaseCurrentReads=resolve;});
+    f.confirmations=0;
+    f.boundary.getState=async(...args)=>{
+     if(!f.trace.some(t=>t.op==='enable'))return getState(...args);
+     const captured=await getState(...args);
+     if(++f.confirmations===1){
+      await new Promise(resolve=>{f.releasePageConfirmation=resolve;});
+      return captured;
+     }
+     await currentReads;
+     return captured;
+    };
+   });
+   await page.locator('.fan-toggle').click();
+   await page.waitForFunction(()=>!!window.__chain.releasePageConfirmation);
+   const evidence=await page.evaluate(async ({nextSerial,reentry})=>{
+    const f=window.__chain,button=document.querySelector('.fan-toggle');
+    const held={pressed:button.getAttribute('aria-pressed'),writes:f.boundary.writes};
+    if(nextSerial||reentry)f.boundary.closed('AwaitingControl');
+    // Only a Native public Ready arrives: same generation, phase, and notification sequence.
+    // No Fan wake evidence or private suspend reaches the renderer here.
+    if(reentry){
+     f.reenterReady=true;
+     window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{generation:2,phase:'resuming',known:true,
+      inputReady:false,hardwareWritesAllowed:false,notificationPending:false,suspendSerial:7,publicationRevision:2,observedNotificationSequence:1}}));
+    }else f.publishSharedReady(nextSerial?8:7,2);
+    f.releasePageConfirmation();
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    return {held,pressed:button.getAttribute('aria-pressed'),writes:f.boundary.writes,
+     active:f.lastControlActive,disabled:button.disabled,notice:document.querySelector('.fan-status-banner').textContent,
+     enables:f.trace.filter(t=>t.op==='enable').length,reentryRevision:f.reentryRevision??null};
+   },{nextSerial,reentry});
+   assert.deepEqual(evidence.held,{pressed:'false',writes:true},'first write has returned but page confirmation is in flight');
+   assert.equal(evidence.enables,1,'a public readback is not a second control request');
+   let nextClick=null;
+   if((nextSerial||reentry) && evidence.pressed==='false'){
+    assert.equal(evidence.disabled,false,'the old click guard must not outlive its suspend scope');
+    await page.evaluate(()=>window.__chain.releaseCurrentReads());
+    await page.locator('.fan-toggle').click();await success();
+    assert.equal((await ops()).filter(op=>op==='enable').length,2,'the next explicit ON writes exactly once');
+    await enabled();
+    await page.evaluate(()=>{
+     const f=window.__chain,restore=f.boundary.restoreOem.bind(f.boundary);
+     f.holdAt='off-restore';
+     f.boundary.restoreOem=async(...args)=>{await f.waitAt('off-restore');return restore(...args);};
+    });
+    await page.locator('.fan-toggle').click();
+    await page.waitForFunction(()=>window.__chain.gateReached==='off-restore');
+    await page.evaluate(()=>{const f=window.__chain;f.publishSharedReady(9,4);f.releaseGate();});
+    await page.waitForFunction(()=>!window.__chain.boundary.writes&&!window.__chain.lifecycle.hasControlIntent);
+    await page.waitForFunction(()=>document.querySelector('.fan-status-banner').textContent.includes('控制已关闭'));
+    nextClick=await page.evaluate(()=>({writes:window.__chain.boundary.writes,
+     enables:window.__chain.trace.filter(t=>t.op==='enable').length,
+     intent:window.__chain.lifecycle.hasControlIntent}));
+    assert.deepEqual(nextClick,{writes:false,enables:2,intent:false},'OFF must not replay the retired curve');
+   }
+   matrices.push({boundary,...evidence,nextClick});
+  }
+  fs.writeFileSync(path.join(out,'merged-ready-results.json'),JSON.stringify(matrices,null,2));
+  assert.equal(matrices[0].pressed,'true','same-scope confirmation remains valid');
+  assert.equal(matrices[1].pressed,'false','a previous suspend serial cannot confirm current fan control');
+  assert.equal(matrices[1].active,false,'a stale confirmation cannot light the navigation indicator');
+  assert(matrices[2].reentryRevision>0,'the public source must observe same-scope revocation');
+  assert.equal(matrices[2].pressed,'false','same-scope readmission cannot accept the previous control confirmation');
+  assert.equal(matrices[2].active,false,'readmission must not light the indicator from the old read');
+  assert.deepEqual(matrices[2].nextClick,{writes:false,enables:2,intent:false});
+  cases.push('same-scope confirmation remains valid; coalesced Ready retires the old confirmation; next ON and OFF work');
+ }else if(crossGenerationOnly){
   const crossCases=[];
   for(const family of ['ClawCG3EM','ROGAlly','GPDWin5']){
    await page.goto(url(family));await enabled();await page.locator('.fan-toggle').click();await success();await enabled();let error=null,evidence=null;
@@ -87,7 +178,7 @@ try{
      window.dispatchEvent(new CustomEvent('ipc:fan.resume-ready',{detail:{generation:2}}));});await success();await enabled();
    const before=await snapshot();assert.equal(before.pressed,'true');assert.equal(before.disabled,false);
    await page.evaluate(()=>{const f=window.__chain,original=f.boundary.getState.bind(f.boundary);let resolve;const held=new Promise(r=>resolve=r);f.duplicateUiReads=0;f.releaseDuplicateUiRead=()=>{f.boundary.getState=original;resolve();};f.boundary.getState=async(...args)=>{f.duplicateUiReads++;await held;return original(...args);};});
-   let error=null,after,afterSuspend,afterUnconfirmedWake,reads,clickBoundary,nextSleep,pendingWake,nextWake,compensatedWake,offDuringRead;
+   let error=null,after,afterSuspend,afterUnconfirmedWake,reads,clickBoundary,nextSleep,pendingWake,nextWake,compensatedWake,offDuringRead,scopedCatchup;
    try{
     await page.evaluate(()=>{for(const name of ['ipc:fan.resume-ready','ipc:power.resume-ready','ipc:power.resumed'])window.dispatchEvent(new CustomEvent(name,{detail:{generation:2}}));});
     after=await snapshot();reads=await page.evaluate(()=>window.__chain.duplicateUiReads);
@@ -127,7 +218,7 @@ try{
     assert.equal(pendingWake.coordinator.wakeReadyGeneration,null,'public pending and a private hint cannot admit a wake');
     assert.equal(pendingWake.notice,nextSleep.notice,'pending Ready must leave the sleep message in place');
     await page.evaluate(()=>{const f=window.__chain;f.native.notificationPending=false;
-      window.dispatchEvent(new CustomEvent('ipc:fan.resume-ready',{detail:{generation:3}}));});
+      window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{generation:3,phase:'ready',known:true,notificationPending:false,hardwareWritesAllowed:true,fanWakeGeneration:3,publicationRevision:101}}));});
     await success();await enabled();
     nextWake=await snapshot();
     assert.equal(nextWake.trace.filter(t=>t.op==='enable'&&t.generation===3).length,1,'the real next Fan sleep still resumes the retained curve once');
@@ -147,8 +238,22 @@ try{
       window.dispatchEvent(new CustomEvent('ipc:fan.resume-ready',{detail:{generation:5}}));f.committedWake(5);});
     offDuringRead=await snapshot();
     assert.equal(offDuringRead.trace.filter(t=>t.generation===5&&['enable','app-fan-auto-start'].includes(t.op)).length,0,'OFF supersedes both wake entries for the same generation');
+    scopedCatchup=[];
+    for(const hintFirst of [false,true]){
+     await page.goto(url(family));await enabled();await page.locator('.fan-toggle').click();await success();
+     await page.evaluate(hintFirst=>{const f=window.__chain;f.setNative(6,'suspended');f.boundary.closed('Suspended');f.boundary.resumeGeneration=6;
+       window.dispatchEvent(new CustomEvent('ipc:fan.suspending',{detail:{generation:6,scope:'fan-only'}}));
+       window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{generation:3,phase:'suspended',known:true,notificationPending:false,hardwareWritesAllowed:false,publicationRevision:102,observedNotificationSequence:1,suspendSerial:2}}));
+       f.setNative(6,'ready');f.native.physicalWakeObserved=true;f.unavailablePowerReads=hintFirst?4:2;
+       if(hintFirst)window.dispatchEvent(new CustomEvent('ipc:fan.resume-ready',{detail:{generation:6}}));
+       window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{generation:3,phase:'suspended',known:true,notificationPending:false,hardwareWritesAllowed:false,publicationRevision:103,observedNotificationSequence:2,suspendSerial:2,fanWakeOnly:true,fanWakeGeneration:6}}));},hintFirst);
+     await page.waitForFunction(misses=>window.__chain.trace.filter(t=>t.op==='power-read-unavailable'&&t.generation===6).length===misses,hintFirst?4:2);
+     await success();const caughtUp=await snapshot();scopedCatchup.push({hintFirst,...caughtUp});
+     assert.equal(caughtUp.trace.filter(t=>t.op==='enable'&&t.generation===6).length,1,'one public Fan receipt survives missed reads without a second wake or click');
+     assert.equal(caughtUp.trace.filter(t=>t.op==='launch').length,1,'scoped catchup reuses the live Host');
+    }
    }
-   duplicateResults.push({family,ok:error===null,error,before,after,reads,clickBoundary,afterSuspend,afterUnconfirmedWake,nextSleep,pendingWake,nextWake,compensatedWake,offDuringRead});fs.writeFileSync(path.join(out,'duplicate-results.json'),JSON.stringify({ok:duplicateResults.every(x=>x.ok),checks:duplicateResults.length,cases:duplicateResults},null,2));
+   duplicateResults.push({family,ok:error===null,error,before,after,reads,clickBoundary,afterSuspend,afterUnconfirmedWake,nextSleep,pendingWake,nextWake,compensatedWake,offDuringRead,scopedCatchup});fs.writeFileSync(path.join(out,'duplicate-results.json'),JSON.stringify({ok:duplicateResults.every(x=>x.ok),checks:duplicateResults.length,cases:duplicateResults},null,2));
    cases.push(family+': confirmed wake + late fan/shared aliases retains ON, no new query/replay, next click is OFF');
   }
   assert.deepEqual(duplicateResults.filter(x=>!x.ok).map(x=>({family:x.family,error:x.error})),[]);

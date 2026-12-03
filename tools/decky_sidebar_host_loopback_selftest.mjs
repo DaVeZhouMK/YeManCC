@@ -4,7 +4,9 @@ import { task } from './fixtures/decky_task_paths.mjs';
 import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import {spawn} from 'node:child_process';
 import {root,load,main,seed} from './fixtures/decky_game_memory_store.mjs';import {createMirrorHostFixture} from './fixtures/decky_mirror_host_fixture.mjs';import {SocketAdapter,awaitState,deferred,bounded} from './fixtures/decky_native_transport.mjs';
 const steam=load(fs.readFileSync(path.join(root,'decky-plugin/src/steamRunningContext.ts'),'utf8'));
-const {MirrorClient}=load(fs.readFileSync(path.join(root,'decky-plugin/src/mirrorClient.ts'),'utf8'),{'./steamRunningContext':steam});
+const performanceModel=load(fs.readFileSync(path.join(root,'decky-plugin/src/performanceModel.ts'),'utf8'));
+const gameContext=load(fs.readFileSync(path.join(root,'src/bridge/gameSteamContextModel.ts'),'utf8'));
+const {MirrorClient}=load(fs.readFileSync(path.join(root,'decky-plugin/src/mirrorClient.ts'),'utf8'),{'./steamRunningContext':steam,'./performanceModel':performanceModel,'../../src/bridge/gameSteamContextModel':gameContext});
 // Real audio is explicit opt-in; the ordinary fixture remains memory-only.
 const fxArg=process.argv.indexOf('--fxsound-native');
 const fxExecutable=fxArg>=0?path.resolve(process.argv[fxArg+1]??''):null;
@@ -19,13 +21,18 @@ async function fxCall(command){
  return JSON.parse(output);
 }
 const restartStorm=process.argv.includes('--restart-storm');if(restartStorm&&fxExecutable)throw Error('Restart storm is memory-only; live audio cannot be combined');
+const wallpaperLocal=process.argv.includes('--wallpaper-local-retry');
+const wallpaperOnly=process.argv.includes('--wallpaper-timeout-only');
+if(wallpaperLocal&&!wallpaperOnly)throw Error('Wallpaper local retry requires wallpaper-only mode');
+if(wallpaperOnly&&(restartStorm||fxExecutable))throw Error('Select only one recovery mode');
+const wallpaperRequests=[],wallpaperTimers=new Map();let wallpaperRequest=null,wallpaperPeerClose=null,wallpaperResult=null;
 const restartRows=[];let rotationWait=null,heldReply=null,holdReply=false,holdWait=null,deliveryWait=null;
 let holdNextAttach=false,attachCaptured=null,releaseCapturedAttach=null;
 const liveAudio={};
 const file=path.resolve(task,'Build/decky-sidebar-broker-test.exe');
 const child=spawn(file,['--serve-relay-fixture'],{windowsHide:true,stdio:['pipe','pipe','pipe']});let stderr='',buffer='',host,client,attachWait=null,requested=0;const sockets=[],cases=[];
 child.stderr.on('data',data=>stderr+=String(data));const terminal=new Promise((resolve,reject)=>{child.once('error',reject);child.once('exit',(code,signal)=>resolve({code,signal}));});const boot=deferred(),summary=deferred();
-child.stdout.on('data',data=>{buffer+=data;for(;;){const end=buffer.indexOf('\n');if(end<0)break;const line=buffer.slice(0,end).trim();buffer=buffer.slice(end+1);if(!line)continue;try{const event=JSON.parse(line);if(event.endpoint){if(rotationWait)rotationWait.resolve(event);else boot.resolve(event);}else if(event.type==='peer')host?.emit('deckySidebar.mirrorPeer',event);else if(event.type==='request'){requested++;host?.emit('deckySidebar.mirrorRequest',event);}else if(event.type==='attach')attachWait?.resolve(event);else if(event.type==='deliveryProbe')deliveryWait?.resolve(event);else if(event.endpointReleased)summary.resolve(event);}catch(error){summary.reject(error);}}});
+child.stdout.on('data',data=>{buffer+=data;for(;;){const end=buffer.indexOf('\n');if(end<0)break;const line=buffer.slice(0,end).trim();buffer=buffer.slice(end+1);if(!line)continue;try{const event=JSON.parse(line);if(event.endpoint){if(rotationWait)rotationWait.resolve(event);else boot.resolve(event);}else if(event.type==='peer'){host?.emit('deckySidebar.mirrorPeer',event);if(event.connected===false)wallpaperPeerClose?.resolve(event);}else if(event.type==='request'){requested++;host?.emit('deckySidebar.mirrorRequest',event);}else if(event.type==='attach')attachWait?.resolve(event);else if(event.type==='deliveryProbe')deliveryWait?.resolve(event);else if(event.endpointReleased)summary.resolve(event);}catch(error){summary.reject(error);}}});
 const flush=async()=>{for(let i=0;i<80;i++)await Promise.resolve();};
 async function waitObserverGone(){const until=Date.now()+1500;while(Date.now()<until){if(host.observerStats().watchers===0)return;await new Promise(resolve=>setTimeout(resolve,15));}throw new Error('Host observer detach deadline');}
 try{
@@ -33,9 +40,65 @@ try{
  if(fxExecutable){liveAudio.before=await fxCall('status');assert.equal(liveAudio.before.running,false,'Live audio case starts with FxSound stopped');}
  host=await createMirrorHostFixture({initial:seed(),fxSoundNative:fxExecutable?{read:async()=>fxPublic(await fxCall('status')),set:async enabled=>{const result=await fxCall(enabled?'on':'off');return {...result,state:fxPublic(result.state)};}}:null,invoke:async(command,args)=>{if(command==='deckySidebar.mirrorReply'){if(holdReply&&args.message?.type==='reply'){holdReply=false;heldReply=structuredClone(args);holdWait?.resolve(args);return true;}child.stdin.write(JSON.stringify(args)+'\n');return true;}if(command==='deckySidebar.mirrorAttach'){attachWait=deferred();child.stdin.write('attach\n');const task=attachWait;return bounded(task.promise,'native host attach').finally(()=>{if(attachWait===task)attachWait=null;}).then(async peer=>{if(holdNextAttach){holdNextAttach=false;const retired=deferred();releaseCapturedAttach=retired.resolve;attachCaptured.resolve(peer);await bounded(retired.promise,'held native attach released');}return peer;});}throw new Error('Unexpected native operation '+command);}});
  host.ready();await flush();
- client=new MirrorClient({bootstrap:()=>bootstrap,socket:url=>{const socket=new SocketAdapter(url);sockets.push(socket);return socket;},schedule:(fn,delay)=>setTimeout(fn,delay),cancel:clearTimeout,clientId:'actual-host-pipeline',steam:()=>({availability:'observed',appId:'480',runningCount:1})});
+ client=new MirrorClient({bootstrap:()=>bootstrap,socket:url=>{const socket=new SocketAdapter(url);sockets.push(socket);return socket;},schedule:(fn,delay)=>{
+  if(wallpaperOnly){const key={};wallpaperTimers.set(key,{fn,delay});return key;}
+  return setTimeout(fn,delay);
+ },cancel:timer=>{if(wallpaperOnly)wallpaperTimers.delete(timer);else clearTimeout(timer);},clientId:'actual-host-pipeline',steam:()=>({availability:'observed',appId:'480',runningCount:1})});
  client.setVisible(true);const first=await awaitState(client,state=>state.connected&&state.snapshot?.ready);
- if(fxExecutable){
+ if(wallpaperOnly){
+  const off=host.registerExtension({prefix:'wallpaper.',connected(){},request(event){wallpaperRequests.push(event);wallpaperRequest?.resolve(event);}});
+  const fire=delay=>{
+   const matches=[...wallpaperTimers].filter(([,entry])=>entry.delay===delay);assert.equal(matches.length,1,'exactly one '+delay+'ms timer');
+   const [[key,{fn}]]=matches;wallpaperTimers.delete(key);fn();
+  };
+  try{
+   const writes=JSON.stringify(host.memory.raw()),firstRun=first.snapshot.runId;
+   client.setPassiveDemand('wallpaper',true);wallpaperRequest=deferred();
+   assert.equal(client.sendWallpaper('wallpaper.context',{visible:true,appId:'480',contextSeq:1}),true);
+   const withheld=await bounded(wallpaperRequest.promise,'wallpaper reached host extension');
+   assert.equal(withheld.request.contextSeq,1);
+   const live=await client.testConnection();assert.equal(live.pid,child.pid);
+   assert.equal(client.snapshot().connected,true);assert.equal(sockets.length,1);
+   assert.deepEqual([...wallpaperTimers.values()].map(t=>t.delay),[10000]);
+   let seq=1,localRetries=0;
+   const stopLocal=wallpaperLocal?client.subscribeWallpaperRetry(expired=>{
+    assert.equal(expired,seq);localRetries++;
+    client.sendWallpaper('wallpaper.context',{visible:true,appId:'480',contextSeq:++seq});
+   }):()=>{};
+   const acknowledge=async event=>{
+    child.stdin.write(JSON.stringify({connection:event.connection,message:{type:'wallpaper-context-accepted',runId:firstRun,contextSeq:event.request.contextSeq,appId:'480'}})+'\n');
+    const until=Date.now()+2000;while(wallpaperTimers.size&&Date.now()<until)await new Promise(resolve=>setTimeout(resolve,10));
+    assert.equal(wallpaperTimers.size,0);
+   };
+   if(wallpaperLocal){
+    wallpaperRequest=deferred();fire(10000);
+    const local=await bounded(wallpaperRequest.promise,'local wallpaper retry');
+    assert.equal(local.connection,withheld.connection);assert.equal(local.request.contextSeq,2);
+    assert.equal(client.snapshot().connected,true);assert.equal(sockets.length,1);
+    await acknowledge(local);
+    wallpaperRequest=deferred();assert(client.sendWallpaper('wallpaper.context',{visible:true,appId:'480',contextSeq:++seq}));
+    await bounded(wallpaperRequest.promise,'second outage context');await client.testConnection();
+    wallpaperRequest=deferred();fire(10000);await bounded(wallpaperRequest.promise,'sole second-outage local retry');
+    await client.testConnection();assert.equal(localRetries,2);
+   }
+   wallpaperPeerClose=deferred();fire(10000);
+   const closed=await bounded(wallpaperPeerClose.promise,'native close edge');
+   assert.equal(closed.peerClose?.websocketCloseCode,4002);assert.equal(closed.runId,firstRun);
+   assert.equal(client.snapshot().connected,false);
+   fire(250);
+   const fresh=await awaitState(client,state=>state.connected&&state.snapshot?.ready);
+   assert.equal(fresh.snapshot.runId,firstRun);assert.equal(sockets.length,2);
+   assert.equal(wallpaperRequests.length,wallpaperLocal?4:1,'old wallpaper context is not replayed');
+   assert.equal(localRetries,wallpaperLocal?2:0);stopLocal();
+   wallpaperRequest=deferred();
+   assert.equal(client.sendWallpaper('wallpaper.context',{visible:true,appId:'480',contextSeq:++seq}),true);
+   const current=await bounded(wallpaperRequest.promise,'fresh wallpaper context');assert.notEqual(current.connection,withheld.connection);
+   await acknowledge(current);assert.equal(JSON.stringify(host.memory.raw()),writes);
+   assert.equal(sockets.flatMap(s=>s.sent).some(r=>!['snapshot','wallpaper.context'].includes(r.command)),false);
+   wallpaperResult={snapshotProbePassedBeforeTimeout:true,localRetries,firstOutagePreservedPeer:wallpaperLocal,closeCode:4002,sameRun:true,changedPeer:true,freshContextAcknowledged:true,replayedContext:false,timers:wallpaperTimers.size};
+   cases.push(wallpaperLocal?'fresh probe preserves the peer for one wallpaper retry; persistent failure falls back to 4002':'isolated wallpaper reply loss without an installed retry owner recovers on the same Broker');
+  }finally{off();client.setPassiveDemand('wallpaper',false);}
+ }else if(fxExecutable){
   assert.equal(first.snapshot.actions.audioOptimization,true);assert.equal(first.snapshot.audioOptimization.enabled,false);
   const originalStore=JSON.stringify(host.memory.raw());
   cases.push('authenticated Windows broker and exact production client/host/owner read real FxSound OFF state');
@@ -107,5 +170,5 @@ try{
   cases.push('ten actual Broker renewals recover committed state without replaying lost-ACK intents or accepting retired replies');
  }
  client.setVisible(false);await waitObserverGone();client.dispose();host.stop();child.stdin.end('stop\n');const native=await bounded(summary.promise,'native stop summary'),exit=await bounded(terminal,'native broker exit');assert.equal(exit.code,0);assert.equal(native.activeAfterStop,false);assert.equal(native.endpointReleased,true);assert.deepEqual(host.observerStats(),{ipc:0,game:0,schedule:0,fan:0,watchers:0});cases.push('all original host observers, client sockets and native broker handles released on shutdown');
- assert.equal(host.memory.stats().pendingDeadlineTimers,0);const report={restartStorm:restartRows,project:'YMCC Decky 侧边栏',stage:process.argv.includes('--stage14')?'Implementation14':process.argv.includes('--stage13')?'Implementation13':process.argv.includes('--stage12')?'Implementation12':process.argv.includes('--stage11')?'Implementation11':'Implementation10',dateHongKong:fxExecutable?'2026-10-24':'2026-10-09',cases:cases.length,results:cases,platform:process.platform,status:'passed',actualNativeBroker:true,productionClient:true,exactProductionHost:true,productionRelayAndAdapters:true,originalStoreAndLock:true,hostCounts:host.counts,memoryStoreStats:host.memory.stats(),nativeSummary:native,requested,actualWebView:false,actualSteam:false,physicalHardwareWrites:fxExecutable?null:0,realBusinessConfigWrites:fxExecutable?'FxSound settings and Windows audio defaults':0,actualJoyxoffOperations:0,realFxSoundController:!!fxExecutable,liveAudio,fxObservationTimersAfterStop:host.fxTimerCount()};assert.equal(host.fxTimerCount(),0);fs.writeFileSync(path.resolve(task,fxExecutable?'validation/FXSOUND-NATIVE-PIPELINE.json':process.argv.includes('--stage14')?'validation/MIRROR-HOST-NATIVE-PIPELINE-IMPLEMENTATION14.json':process.argv.includes('--stage13')?'validation/MIRROR-HOST-NATIVE-PIPELINE-IMPLEMENTATION13.json':process.argv.includes('--stage12')?'validation/MIRROR-HOST-NATIVE-PIPELINE-IMPLEMENTATION12.json':process.argv.includes('--stage11')?'validation/MIRROR-HOST-NATIVE-PIPELINE-IMPLEMENTATION11.json':'validation/MIRROR-HOST-NATIVE-PIPELINE-IMPLEMENTATION10.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));
+ assert.equal(host.memory.stats().pendingDeadlineTimers,0);assert.equal(wallpaperTimers.size,0);const report={restartStorm:restartRows,...(wallpaperOnly?{selection:'wallpaper-timeout-only',wallpaperResult}:{}),project:'YMCC Decky 侧边栏',stage:process.argv.includes('--stage14')?'Implementation14':process.argv.includes('--stage13')?'Implementation13':process.argv.includes('--stage12')?'Implementation12':process.argv.includes('--stage11')?'Implementation11':'Implementation10',dateHongKong:fxExecutable?'2026-10-24':'2026-10-09',cases:cases.length,results:cases,platform:process.platform,status:'passed',actualNativeBroker:true,productionClient:true,exactProductionHost:true,productionRelayAndAdapters:true,originalStoreAndLock:true,hostCounts:host.counts,memoryStoreStats:host.memory.stats(),nativeSummary:native,requested,actualWebView:false,actualSteam:false,physicalHardwareWrites:fxExecutable?null:0,realBusinessConfigWrites:fxExecutable?'FxSound settings and Windows audio defaults':0,actualJoyxoffOperations:0,realFxSoundController:!!fxExecutable,liveAudio,fxObservationTimersAfterStop:host.fxTimerCount()};assert.equal(host.fxTimerCount(),0);fs.writeFileSync(path.resolve(task,wallpaperOnly?'validation/MIRROR-HOST-WALLPAPER-TIMEOUT.json':fxExecutable?'validation/FXSOUND-NATIVE-PIPELINE.json':process.argv.includes('--stage14')?'validation/MIRROR-HOST-NATIVE-PIPELINE-IMPLEMENTATION14.json':process.argv.includes('--stage13')?'validation/MIRROR-HOST-NATIVE-PIPELINE-IMPLEMENTATION13.json':process.argv.includes('--stage12')?'validation/MIRROR-HOST-NATIVE-PIPELINE-IMPLEMENTATION12.json':process.argv.includes('--stage11')?'validation/MIRROR-HOST-NATIVE-PIPELINE-IMPLEMENTATION11.json':'validation/MIRROR-HOST-NATIVE-PIPELINE-IMPLEMENTATION10.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));
 }catch(error){releaseCapturedAttach?.();if(fxExecutable)await fxCall('off').catch(()=>{});client?.dispose();host?.stop();for(const socket of sockets)socket.close();if(!child.stdin.destroyed)child.stdin.end('stop\n');await bounded(terminal,'failure broker cleanup').catch(()=>child.kill());throw new Error(`${error.stack}; stderr=${stderr}; counts=${JSON.stringify(host?.counts)}`);}

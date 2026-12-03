@@ -61,11 +61,16 @@
 #include "custom_steam_library_identity_cache.h"
 #include "custom_steam_library_plan_receipt.h"
 #include "custom_steam_library_video_catalog.h"
+#include "custom_steam_library_console_video.h"
+#include "custom_steam_library_launch_file.h"
+#include "custom_steam_library_script_shortcut_index.h"
 #include "../shared_game_media_video_request.h"
 #include "custom_steam_library_opti_catalog.h"
 #include "../opti_catalog_startup.h"
+#include "../process_inventory.h"
 #include "../steamdeck_mouse_vdf.h"
 #include "../shared_game_media.h"
+#include "../shared_game_media_shortcut.h"
 #include "../power_source_channel.h"
 #include "../shared_game_media_download_worker.h"
 
@@ -85,6 +90,7 @@ using Microsoft::WRL::ComPtr;
 namespace fs = std::filesystem;
 
 static constexpr UINT WM_WORKSPACE_RESULT = WM_APP + 0x41;
+static constexpr ULONGLONG kSteamPreflightBudgetMs = 3000;
 static constexpr UINT WM_WORKSPACE_DIRECTORY_DIRTY = WM_APP + 0x42;
 static constexpr UINT WM_WORKSPACE_NETWORK_RESTORED = WM_APP + 0x43;
 static constexpr UINT WM_WORKSPACE_WRITES_DRAINED = WM_APP + 0x46;
@@ -138,6 +144,12 @@ static std::mutex g_replyRoutesMutex;
 static uint64_t g_replySequence=0;
 struct WorkspaceReplyRoute {uint64_t browserId,document;};
 static std::unordered_map<uint64_t,WorkspaceReplyRoute> g_replyRoutes;
+struct SteamPreflightDelivery {
+    ULONGLONG deadline;
+    std::shared_ptr<const ymcc::steaminfo::DeliveryWitness> witness;
+};
+// Window thread only. Each proof is consumed once by the current document.
+static std::map<std::wstring, SteamPreflightDelivery> g_steamPreflightDeliveries;
 static std::atomic<bool> g_webviewMainDocumentReady{false};
 static std::atomic<int> g_webviewNavigationRetries{0};
 static std::atomic<int> g_webviewProcessRecoveries{0};
@@ -594,14 +606,20 @@ static bool hostConfigDocumentValid(const fs::path& path, const json& value) {
     return custom_steam_library::config::structurallyValid(value, custom_steam_library::config::library(path));
 }
 
-static std::string readText(const fs::path& path, size_t maximum = 64u << 20) {
-    std::error_code error;
+static std::string readText(const fs::path& path, size_t maximum = 64u << 20, bool requirePlainFile = false) {
     const auto ioPath = custom_steam_library::ioPath(path);
-    if (!hostRegularFile(path)) return {};
+    if (!requirePlainFile && !hostRegularFile(path)) return {};
     HostIoHandle input{CreateFileW(ioPath.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
+        FILE_SHARE_READ | FILE_SHARE_DELETE | (requirePlainFile ? 0 : FILE_SHARE_WRITE), nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN |
+            (requirePlainFile ? FILE_FLAG_OPEN_REPARSE_POINT : 0), nullptr)};
     if (input.value == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot read JSON file");
+    if (requirePlainFile) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (GetFileType(input.value) != FILE_TYPE_DISK || !GetFileInformationByHandle(input.value, &info) ||
+            info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+            throw std::runtime_error("启动文件或备份不是普通文件");
+    }
     LARGE_INTEGER length{};
     if (!GetFileSizeEx(input.value, &length) || length.QuadPart < 0 ||
         static_cast<uint64_t>(length.QuadPart) > maximum) throw std::runtime_error("JSON file is too large");
@@ -908,7 +926,7 @@ static json hostReadOnlyDataRootSnapshot() {
 static std::optional<json> admitHostDataRootCommand(const std::string& command) {
     // Pure window/dialog/cancellation control remains available; no storage or
     // worker/network entry may pass on an unknown root. New commands fail closed.
-    static const std::set<std::string> controls={"closeWorkspace","cancelTask","cancelArtwork","cancelIdentitySearch","activateWorkspace","keyboard","pickArtwork","pickVideo","pickExecutable","pickDirectory"};
+    static const std::set<std::string> controls={"closeWorkspace","cancelTask","cancelArtwork","cancelIdentitySearch","activateWorkspace","keyboard","pickArtwork","pickVideo","pickExecutable","pickDirectory","pickLaunchFile"};
     static const std::set<std::string> views={"state","startup","openLibrary","mediaState","mediaDownloadStatus","steamAccounts","steamCommitPreflight","uiError"};
     // The hidden upgrade probe loads the same real page, whose startup/open
     // requests must never begin business work or publish Steam ownership.
@@ -1092,12 +1110,25 @@ static std::string mappedDataUrl(const fs::path& path) {
 static std::string jsonStringOr(const json& value, const char* key, const std::string& fallback = {});
 static json refreshArtworkForAllSteamAccounts(const json& requestedTarget);
 
+[[noreturn]] static void throwUnknownSteamPresence() {
+    // Diagnose an orphaned workspace only after the public Steam read fails.
+    // Parent liveness is never used to authorize a Steam operation.
+    if (parentInputModeEnabled()) {
+        const HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, g_launchOptions.parentPid);
+        const bool absent = !parent && GetLastError() == ERROR_INVALID_PARAMETER;
+        const bool exited = parent && WaitForSingleObject(parent, 0) == WAIT_OBJECT_0;
+        if (parent) CloseHandle(parent);
+        if (absent || exited)
+            throw std::runtime_error("[steam-process-unknown] 此游戏库窗口所属的 YMCC 已退出，未写入 Steam。请关闭此窗口，再从当前 YMCC 打开自定义游戏库后重试。");
+    }
+    throw std::runtime_error("[steam-process-unknown] 无法从 YMCC Steam 层确认运行状态，未授权写入 Steam 文件或确认关闭成功");
+}
+
 static bool hostSteamRunning(std::wstring* firstPath = nullptr) {
     // Fresh facts are produced only by the YMCC Steam owner. Unknown is
     // never proof that offline Steam writes or shutdown have succeeded.
     const auto facts = ymcc::steaminfo::read(ymcc::steaminfo::Presence);
-    if (!facts.available || facts.presence < 0)
-        throw std::runtime_error("[steam-process-unknown] 无法从 YMCC Steam 层确认运行状态，未授权写入 Steam 文件或确认关闭成功");
+    if (!facts.available || facts.presence < 0) throwUnknownSteamPresence();
     if (firstPath) *firstPath = toWide(facts.processPath);
     return facts.presence == 1;
 }
@@ -1120,8 +1151,7 @@ static void closeSteamForShortcutCommit(const json& arguments, bool* initialRunn
     // One fresh observation both decides whether shutdown is needed and
     // binds the confirmed client. The action owner still revalidates at dispatch.
     const auto facts = ymcc::steaminfo::read(ymcc::steaminfo::Presence);
-    if(!facts.available||facts.presence<0)
-        throw std::runtime_error("[steam-process-unknown] 无法从 YMCC Steam 层确认运行状态，未授权写入 Steam 文件或确认关闭成功");
+    if(!facts.available||facts.presence<0)throwUnknownSteamPresence();
     if(initialRunning)*initialRunning=facts.presence==1;
     if(initialPath)*initialPath=facts.processPath;
     if(facts.presence==0)return;
@@ -1177,6 +1207,7 @@ static bool workspaceRefreshEvent(const std::string& event) {
     return events.contains(event);
 }
 static void retireWorkspaceRefreshProtocol() noexcept {
+    g_steamPreflightDeliveries.clear();
     std::lock_guard lock(g_replyRoutesMutex);
     g_refreshProtocolEpoch = 0;
     g_mediaProgressProtocolEpoch = 0;
@@ -2195,8 +2226,12 @@ static void attachResolvedIdentityCache(json& snapshot) {
     const auto manual = snapshot.find("manualOverrides");
     if (manual != snapshot.end() && manual->is_object()) {
         const auto items = manual->find("items");
-        if (items != manual->end() && items->is_object()) for (auto it=items->cbegin();it!=items->cend();++it)
-            if (it->is_object()) manualIdentities.emplace(normalizedPathKey(fs::path(toWide(it.key()))), &it.value());
+        if (items != manual->end() && items->is_object()) for (auto it=items->cbegin();it!=items->cend();++it) {
+            if (!it->is_object()) continue;
+            const auto key = normalizedPathKey(fs::path(toWide(it.key())));
+            if (it.key() == toUtf8(key)) manualIdentities.insert_or_assign(key, &it.value());
+            else manualIdentities.try_emplace(key, &it.value());
+        }
     }
     const auto identityCacheRoot = g_dataRoot / L"cache" / L"identity";
     std::vector<fs::path> roots{identityCacheRoot};
@@ -2332,9 +2367,13 @@ static void attachFailureCandidates(json& snapshot) {
     }
     snapshot["identityCandidates"] = std::move(byExecutable);
 }
+static json readArtworkOverrides() {
+    return custom_steam_library::config::projectLegacyArtworkSlots(
+        readJson(g_dataRoot / L"config" / L"manual-overrides.json", json{{"items", json::object()}}), toWide, toUtf8);
+}
+
 // A single operation can visit the same manual configuration many times.
-// Resume its ordered lookup and remember only normalized keys and value pointers;
-// the first object for an equivalent path keeps the legacy alias precedence.
+// Check the saved key first; lazily index legacy aliases as a fallback.
 class ManualArtworkOverrideLookup {
 public:
     explicit ManualArtworkOverrideLookup(const json& overrides) : overrides_(overrides) {}
@@ -2348,6 +2387,10 @@ public:
                 items_ = &*items;
                 next_ = items_->cbegin();
             }
+        }
+        if (items_) {
+            const auto exact = items_->find(toUtf8(wanted));
+            if (exact != items_->end() && exact->is_object()) return *exact;
         }
         const auto cached = byPath_.find(wanted);
         if (cached != byPath_.end()) return *cached->second;
@@ -2369,10 +2412,100 @@ private:
 };
 
 static json manualArtworkOverrideForExecutable(const json& overrides, const std::string& executable);
+
+struct GridPreviewStamp {
+    uint64_t volume, fileId, size;
+    int64_t writeTime, changeTime;
+    bool operator==(const GridPreviewStamp&) const = default;
+};
+
+static std::optional<GridPreviewStamp> gridPreviewStamp(const fs::path& path) {
+    const HANDLE handle = CreateFileW(custom_steam_library::ioPath(path).c_str(), 0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return std::nullopt;
+    BY_HANDLE_FILE_INFORMATION file{};
+    FILE_BASIC_INFO times{};
+    const bool ok = GetFileInformationByHandle(handle, &file) &&
+        GetFileInformationByHandleEx(handle, FileBasicInfo, &times, sizeof(times));
+    CloseHandle(handle);
+    const uint64_t size = (uint64_t{file.nFileSizeHigh} << 32) | file.nFileSizeLow;
+    if (!ok || !size || (file.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        return std::nullopt;
+    return GridPreviewStamp{file.dwVolumeSerialNumber, (uint64_t{file.nFileIndexHigh} << 32) | file.nFileIndexLow,
+        size, times.LastWriteTime.QuadPart, times.ChangeTime.QuadPart};
+}
+
+static std::optional<std::pair<fs::path, GridPreviewStamp>> findJoinedGridArtwork(
+    const fs::path& grid, uint32_t shortId, std::string_view type) {
+    const auto stem = std::to_wstring(shortId) + (type == "tall" ? L"p" : type == "hero" ? L"_hero" :
+        type == "logo" ? L"_logo" : type == "icon" ? L"_icon" : L"");
+    const auto find = [&](const std::wstring& prefix) -> std::optional<std::pair<fs::path, GridPreviewStamp>> {
+        for (const auto* extension : {L".png", L".jpg", L".jpeg", L".webp", L".bmp", L".ico"}) {
+            auto path = grid / (prefix + extension);
+            if (const auto stamp = gridPreviewStamp(path)) return std::pair{std::move(path), *stamp};
+        }
+        return std::nullopt;
+    };
+    if (auto source = find(stem)) return source;
+    if (type == "long") return find(std::to_wstring((uint64_t{shortId} << 32) | 0x02000000ull));
+    return std::nullopt;
+}
+
+static uint32_t joinedGridShortId(const json& item) {
+    const auto id = jsonStringOr(item, "shortAppId");
+    uint32_t parsed{};
+    const auto end = id.data() + id.size();
+    const auto result = std::from_chars(id.data(), end, parsed);
+    return result.ec == std::errc{} && result.ptr == end ? parsed : 0;
+}
+
+static json joinedGridArtworkPreview(const fs::path& source, const GridPreviewStamp& sourceStamp,
+    const fs::path& destination) {
+    struct VerifiedCopy { fs::path source; GridPreviewStamp original, local; };
+    static std::mutex mutex;
+    static std::unordered_map<std::wstring, VerifiedCopy> copies;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto local = gridPreviewStamp(destination);
+    const auto key = destination.native();
+    const auto found = copies.find(key);
+    if (found == copies.end() || found->second.source != source || found->second.original != sourceStamp ||
+        !local || found->second.local != *local) {
+        // Only cache a stable original. A disposable preview must not wait on
+        // Steam's file lock or publish the bytes from a previous source.
+        try {
+            requireHostDataRootWrite(destination);
+            std::error_code error;
+            fs::create_directories(custom_steam_library::ioPath(destination.parent_path()), error);
+            if (error) return {};
+            HostStagedFile staged{hostTemporaryPath(destination)};
+            const auto stagePath = custom_steam_library::ioPath(staged.path);
+            if (!CopyFileW(custom_steam_library::ioPath(source).c_str(), stagePath.c_str(), TRUE)) return {};
+            // Do not let a read-only original make our disposable copy immutable.
+            const auto attributes = GetFileAttributesW(stagePath.c_str());
+            if (attributes == INVALID_FILE_ATTRIBUTES || ((attributes & FILE_ATTRIBUTE_READONLY) &&
+                !SetFileAttributesW(stagePath.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY))) return {};
+            if (gridPreviewStamp(source) != sourceStamp || !MoveFileExW(stagePath.c_str(),
+                custom_steam_library::ioPath(destination).c_str(), MOVEFILE_REPLACE_EXISTING)) return {};
+        } catch (...) { return {}; }
+        local = gridPreviewStamp(destination);
+        if (!local || local->size != sourceStamp.size) return {};
+        if (copies.size() >= 32768) copies.clear();
+        copies.insert_or_assign(key, VerifiedCopy{source, sourceStamp, *local});
+    }
+    const auto url = mappedDataUrl(destination);
+    if (url.empty()) return {};
+    const auto revision = std::to_string(local->volume) + "-" + std::to_string(local->fileId) + "-" +
+        std::to_string(local->writeTime) + "-" + std::to_string(local->changeTime) + "-" + std::to_string(local->size);
+    return {{"url", url}, {"provider", "steam-grid-existing"}, {"previewRevision", revision},
+        {"file", toUtf8(source.wstring())}, {"portableFile", toUtf8(destination.wstring())},
+        {"source", "automatic"}, {"priority", "automatic"}};
+}
+
 static void attachExistingSteamArtwork(json& plan) {
     if(!hostDataRootReadiness().ready)return;
     if (!plan.contains("items") || !plan["items"].is_array()) return;
-    const auto overrides = readJson(g_dataRoot / L"config" / L"manual-overrides.json", json::object());
+    const auto overrides = readArtworkOverrides();
     ManualArtworkOverrideLookup manualLookup(overrides);
     for (auto& item : plan["items"]) {
         const auto status = jsonStringOr(item, "status");
@@ -2380,54 +2513,29 @@ static void attachExistingSteamArtwork(json& plan) {
         const auto gridText = jsonStringOr(item, "gridDirectory");
         if (gridText.empty()) continue;
         const auto grid = fs::path(toWide(gridText));
-        const auto shortId = jsonStringOr(item, "shortAppId");
-        if (shortId.empty()) continue;
+        const auto shortId = joinedGridShortId(item);
+        const auto executable = jsonStringOr(item, "primaryExecutable");
+        if (!shortId || executable.empty() || !grid.is_absolute()) continue;
         std::string accountId = jsonStringOr(item, "accountId");
         if (accountId.empty()) {
             const auto parent = grid.parent_path().parent_path().filename().wstring();
             accountId = toUtf8(parent);
         }
-        const auto cacheKey = safeArtworkSegment(accountId.empty() ? "steam" : accountId) + "_" + safeArtworkSegment(shortId);
-        const auto cacheDirectory = g_dataRoot / L"cache" / L"existing-steam-artwork" / toWide(cacheKey);
-        std::error_code cacheError;
-        fs::create_directories(cacheDirectory, cacheError);
+        const auto cacheKey = ymcc::media::digestKey(toUtf8(normalizedPathKey(grid)) + "\n" + accountId + "\n" +
+            std::to_string(shortId) + "\n" + toUtf8(normalizedPathKey(fs::path(toWide(executable)))));
+        const auto cacheDirectory = g_dataRoot / L"cache" / L"existing-steam-artwork" / L"shortcut" / toWide(cacheKey);
         json previews = jsonObjectOr(item, "artworkPreview");
-        const auto protection = jsonObjectOr(manualLookup.find(jsonStringOr(item, "primaryExecutable")), "artworkProtection");
-        const std::array<std::pair<std::string, std::string>, 5> types = {{
-            {"tall", shortId + "p"}, {"long", shortId}, {"hero", shortId + "_hero"},
-            {"logo", shortId + "_logo"}, {"icon", shortId + "_icon"}
-        }};
-        for (const auto& [type, stem] : types) {
+        const auto protection = jsonObjectOr(manualLookup.find(executable), "artworkProtection");
+        for (const std::string type : {"tall", "long", "hero", "logo", "icon"}) {
             const auto slot = type == "tall" ? "cover" : type == "hero" ? "wallpaper" : type.c_str();
             if (jsonStringOr(protection, slot) == "deleted") { previews.erase(type); continue; }
-            if (previews.contains(type) && previews[type].is_object() && !jsonStringOr(previews[type], "url").empty()) continue;
-            std::error_code error;
-            // Steam can hold its original grid files during a read-only scan.
-            // Keep the verified local cache if recopying fails or is unavailable.
-            if (fs::is_directory(cacheDirectory, error)) for (const auto& cached : fs::directory_iterator(cacheDirectory, error)) {
-                if (error) break;
-                if (cached.path().stem().wstring() != toWide(type) || !supportedArtworkFile(cached.path())) continue;
-                const auto url = mappedDataUrl(cached.path());
-                if (!url.empty()) previews[type] = {{"url", url}, {"provider", "steam-grid-existing"},
-                    {"portableFile", toUtf8(cached.path().wstring())}, {"source", "automatic"}, {"priority", "automatic"}};
-                break;
-            }
-            error.clear();
-            if (!fs::is_directory(grid, error)) continue;
-            for (const auto& entry : fs::directory_iterator(grid, error)) {
-                if (error) { error.clear(); break; }
-                if (!entry.is_regular_file(error)) { error.clear(); continue; }
-                const auto stemName = toUtf8(entry.path().stem().wstring());
-                if (stemName != stem) { error.clear(); continue; }
-                if (!supportedArtworkFile(entry.path())) { error.clear(); continue; }
-                const auto destination = cacheDirectory / (toWide(type) + entry.path().extension().wstring());
-                try { copyHostFileAtomic(entry.path(), destination); }
-                catch (...) { continue; }
-                const auto url = mappedDataUrl(destination);
-                if (url.empty()) continue;
-                previews[type] = {{"url", url}, {"provider", "steam-grid-existing"},
-                    {"file", toUtf8(entry.path().wstring())}, {"portableFile", toUtf8(destination.wstring())}, {"source", "automatic"}, {"priority", "automatic"}};
-                break;
+            const auto prior = jsonObjectOr(previews, type.c_str());
+            if (jsonStringOr(prior, "provider") == "steam-grid-existing") previews.erase(type);
+            else if (!jsonStringOr(prior, "url").empty()) continue;
+            if (const auto source = findJoinedGridArtwork(grid, shortId, type)) {
+                const auto& [path, stamp] = *source;
+                auto projected = joinedGridArtworkPreview(path, stamp, cacheDirectory / (toWide(type) + path.extension().wstring()));
+                if (!projected.empty()) previews[type] = std::move(projected);
             }
         }
         if (!previews.empty()) item["artworkPreview"] = std::move(previews);
@@ -2746,7 +2854,7 @@ private:
 
 static void attachArtworkPreviews(json& plan) {
     if (!plan.contains("items") || !plan["items"].is_array()) return;
-    const auto overrides = readJson(g_dataRoot / L"config" / L"manual-overrides.json", json::object());
+    const auto overrides = readArtworkOverrides();
     ManualArtworkOverrideLookup manualLookup(overrides);
     PortableArtworkManifestLookup manifests(plan["items"]);
     for (auto& item : plan["items"]) {
@@ -2766,10 +2874,27 @@ static void attachArtworkPreviews(json& plan) {
         }
         const auto protection = jsonObjectOr(manual, "artworkProtection");
         json previews = json::object();
+        using custom_steam_library::config::manualArtworkRecoveryMatchesSelection;
+        using custom_steam_library::config::staticArtworkSlot;
+        json invalidated;
+        const auto priorPreviews = item.find("artworkPreview");
+        if (priorPreviews != item.end() && priorPreviews->is_object()) {
+            for (const auto& [type, prior] : priorPreviews->items()) {
+                if (staticArtworkSlot(type) && prior.contains("manualRecovery") &&
+                    !manualArtworkRecoveryMatchesSelection(prior, manual, type, true)) invalidated[type] = true;
+            }
+        }
         for (const auto& artwork : jsonArrayOr(manifest, "artwork")) {
             if (!jsonBoolOr(artwork, "ok", false)) continue;
             const auto type = jsonStringOr(artwork, "type");
             if (type.empty()) continue;
+            const bool previewOnly = jsonBoolOr(artwork, "previewOnlyManualFallback", false);
+            if (previewOnly && !custom_steam_library::config::hasManualArtworkPreviewSource(manual, type)) continue;
+            const auto recovery = artwork.find("manualRecovery");
+            if (recovery != artwork.end() && !manualArtworkRecoveryMatchesSelection(artwork, manual, type)) {
+                if (staticArtworkSlot(type)) invalidated[type] = true;
+                continue;
+            }
             const auto source = hostManifestArtworkSource(artwork);
             const auto url = mappedDataUrl(source);
             if (url.empty()) continue;
@@ -2783,9 +2908,16 @@ static void attachArtworkPreviews(json& plan) {
                 {"portableFile", toUtf8(source.wstring())},
                 {"quality", jsonObjectOr(artwork, "quality")}
             };
+            if (previewOnly) previews[type]["previewOnlyManualFallback"] = true;
+            if (recovery != artwork.end()) {
+                previews[type]["manualRecovery"] = *recovery;
+                const auto revision = jsonStringOr(artwork, "sha256");
+                if (!revision.empty()) previews[type]["previewRevision"] = revision;
+            }
         }
         for (const auto& [slot, type] : {std::pair<const char*, const char*>{"cover", "tall"}, {"long", "long"}, {"wallpaper", "hero"}}) {
             if (jsonStringOr(protection, slot) == "deleted") { previews.erase(type); continue; }
+            if (const auto recovered = previews.find(type); recovered != previews.end() && recovered->contains("manualRecovery")) continue;
             const auto asset = jsonObjectOr(manual, slot);
             const auto source = hostManifestArtworkSource(asset);
             const auto url = mappedDataUrl(source);
@@ -2794,6 +2926,8 @@ static void attachArtworkPreviews(json& plan) {
         }
         if (!previews.empty()) item["artworkPreview"] = std::move(previews);
         else if (!jsonBoolOr(item, "steamNative", false)) item.erase("artworkPreview");
+        if (!invalidated.empty()) item["invalidatedManualArtworkRecovery"] = std::move(invalidated);
+        else item.erase("invalidatedManualArtworkRecovery");
     }
 }
 
@@ -2883,6 +3017,7 @@ static json hostArtworkReadiness(const json& manifest, const json& manualOverrid
     bool tall = false;
     bool longArtwork = false;
     bool hero = false;
+    std::set<std::string> previewOnly;
     const auto manual = manualOverride.is_object() ? manualOverride : json::object();
     const auto cover = manual.find("cover");
     const auto longCover = manual.find("long");
@@ -2897,8 +3032,15 @@ static json hostArtworkReadiness(const json& manifest, const json& manualOverrid
         fs::is_regular_file(fs::path(toWide(jsonStringOr(*wallpaper, "portableFile")))) ||
         fs::is_regular_file(fs::path(toWide(jsonStringOr(*wallpaper, "file"))));
     for (const auto& artwork : jsonArrayOr(manifest, "artwork")) {
-        if (!jsonBoolOr(artwork, "ok", false) || hostManifestArtworkSource(artwork).empty()) continue;
+        if (!jsonBoolOr(artwork, "ok", false)) continue;
         const auto type = jsonStringOr(artwork, "type");
+        if (artwork.contains("manualRecovery") &&
+            !custom_steam_library::config::manualArtworkRecoveryMatchesSelection(artwork, manual, type)) continue;
+        if (hostManifestArtworkSource(artwork).empty()) continue;
+        if (jsonBoolOr(artwork, "previewOnlyManualFallback", false)) {
+            if (custom_steam_library::config::hasManualArtworkPreviewSource(manual, type)) previewOnly.insert(type);
+            continue;
+        }
         if (type == "tall") tall = true;
         if (type == "long") longArtwork = true;
         if (type == "hero") hero = true;
@@ -2910,7 +3052,9 @@ static json hostArtworkReadiness(const json& manifest, const json& manualOverrid
     if (tallDeleted) tall = false;
     if (longDeleted) longArtwork = false;
     if (heroDeleted) hero = false;
-    return {{"automaticSlotsComplete", (tall || tallDeleted) && (longArtwork || longDeleted) && (hero || heroDeleted)}, {"minimumComplete", tall && hero}, {"tall", tall}, {"long", longArtwork}, {"hero", hero}};
+    return {{"automaticSlotsComplete", (tall || tallDeleted || previewOnly.contains("tall")) &&
+        (longArtwork || longDeleted || previewOnly.contains("long")) && (hero || heroDeleted || previewOnly.contains("hero"))},
+        {"minimumComplete", tall && hero}, {"tall", tall}, {"long", longArtwork}, {"hero", hero}};
 }
 
 static void discardSteamPlanIdentity(json& item, const std::string& fallbackName) {
@@ -2924,6 +3068,11 @@ static bool steamPlanItemAlreadyOwned(const json& item) {
     const auto status = jsonStringOr(item, "status");
     return status == "already-in-steam" || status == "added-to-steam" ||
         status == "steam-native" || jsonBoolOr(item, "steamNative", false);
+}
+
+static bool steamPlanItemShortcutConflict(const json& item) {
+    const auto status = jsonStringOr(item, "status");
+    return status == "shortcut-id-conflict" || status == "shortcut-id-collision";
 }
 
 static json libraryPlanRow(const json& game) {
@@ -3065,12 +3214,12 @@ static json buildLocalSteamPlanSnapshot(const json& snapshot, const json& owners
     const auto ownedItems = !ownershipLibrary.empty() && samePath(
         fs::path(toWide(ownershipLibrary)), g_dataRoot / L"state" / L"library-scan.json")
         ? jsonArrayOr(ownershipPlan, "items") : json::array();
-    // Resume the original source order, indexing only already-owned records.
+    // Resume the original source order, indexing observed membership and conflicts.
     // Later games can reuse candidates for their EXE without rescanning other
     // games' directories. This index lives only for the current local plan.
-    auto nextOwned = ownedItems.cbegin();
-    std::unordered_map<std::wstring, std::vector<const json*>> ownedByExecutable;
-    auto findOwned = [&](const json& game, const std::string& executable) -> const json* {
+    auto nextObserved = ownedItems.cbegin();
+    std::unordered_map<std::wstring, std::vector<const json*>> observedByExecutable;
+    auto findObserved = [&](const json& game, const std::string& executable) -> const json* {
         const auto directory = jsonStringOr(game, "gameDirectory");
         if (ownedItems.empty() || executable.empty() || directory.empty()) return nullptr;
         const auto wanted = normalizedPathKey(fs::path(toWide(executable)));
@@ -3079,21 +3228,22 @@ static json buildLocalSteamPlanSnapshot(const json& snapshot, const json& owners
             // before reusing any shortcut metadata.
             if (!samePath(fs::path(toWide(executable)), fs::path(toWide(jsonStringOr(previous, "primaryExecutable"))))) return false;
             const auto previousDirectory = jsonStringOr(previous, "gameDirectory");
-            bool match = samePath(fs::path(toWide(directory)), fs::path(toWide(previousDirectory)));
+            if (samePath(fs::path(toWide(directory)), fs::path(toWide(previousDirectory)))) return true;
+            if (steamPlanItemShortcutConflict(previous)) return false;
             for (const auto& alias : jsonArrayOr(game, "alternateGameDirectories"))
-                if (alias.is_string() && samePath(fs::path(toWide(alias.get<std::string>())), fs::path(toWide(previousDirectory)))) match = true;
-            return match;
+                if (alias.is_string() && samePath(fs::path(toWide(alias.get<std::string>())), fs::path(toWide(previousDirectory)))) return true;
+            return false;
         };
-        const auto cached = ownedByExecutable.find(wanted);
-        if (cached != ownedByExecutable.end()) for (const auto* previous : cached->second)
+        const auto cached = observedByExecutable.find(wanted);
+        if (cached != observedByExecutable.end()) for (const auto* previous : cached->second)
             if (directoryMatches(*previous)) return previous;
-        while (nextOwned != ownedItems.cend()) {
-            const auto& previous = *nextOwned++;
-            if (!steamPlanItemAlreadyOwned(previous)) continue;
+        while (nextObserved != ownedItems.cend()) {
+            const auto& previous = *nextObserved++;
+            if (!steamPlanItemAlreadyOwned(previous) && !steamPlanItemShortcutConflict(previous)) continue;
             const auto previousExe = jsonStringOr(previous, "primaryExecutable");
             if (previousExe.empty() || jsonStringOr(previous, "gameDirectory").empty()) continue;
             const auto key = normalizedPathKey(fs::path(toWide(previousExe)));
-            ownedByExecutable[key].push_back(&previous);
+            observedByExecutable[key].push_back(&previous);
             if (key == wanted && directoryMatches(previous)) return &previous;
         }
         return nullptr;
@@ -3106,6 +3256,7 @@ static json buildLocalSteamPlanSnapshot(const json& snapshot, const json& owners
     size_t needsArtwork = 0;
     size_t steamNativeGames = 0;
     size_t nonGames = 0;
+    size_t shortcutConflicts = 0;
 
     auto cachedIdentityFor = [&](const std::string& executable) {
         const auto wanted = toUtf8(normalizedPathKey(fs::path(toWide(executable))));
@@ -3128,11 +3279,12 @@ static json buildLocalSteamPlanSnapshot(const json& snapshot, const json& owners
             items.push_back(std::move(item));
             continue;
         }
-        const auto* owned = findOwned(game, executable);
-        if (owned) {
+        const auto* observed = findObserved(game, executable);
+        const bool conflict = observed && steamPlanItemShortcutConflict(*observed);
+        if (observed && !conflict) {
             // Preserve shortcut IDs, grid paths and existing previews as well as
             // the category. Artwork/online identity is not ownership evidence.
-            auto retained = *owned;
+            auto retained = *observed;
             auto ownedMatch = retained;
             ownedMatch["appId"] = jsonIntegerOr(retained, "steamStoreAppId", jsonIntegerOr(retained, "storefrontAppId", 0));
             const auto manual = manualLookup.find(executable);
@@ -3140,20 +3292,20 @@ static json buildLocalSteamPlanSnapshot(const json& snapshot, const json& owners
                 discardSteamPlanIdentity(retained, jsonStringOr(retained, "steamShortcutName", jsonStringOr(game, "directoryName")));
             }
             items.push_back(std::move(retained));
-            if (jsonBoolOr(*owned, "steamNative", false)) ++steamNativeGames;
+            if (jsonBoolOr(*observed, "steamNative", false)) ++steamNativeGames;
             else ++alreadyInSteam;
             continue;
         }
-        if (jsonStringOr(game, "contentType") == "non-game" ||
+        if (!conflict && (jsonStringOr(game, "contentType") == "non-game" ||
             jsonBoolOr(game, "unrecognizedTool", false) ||
-            jsonStringOr(game, "status") == "unrecognized-tool") {
+            jsonStringOr(game, "status") == "unrecognized-tool")) {
             item["status"] = "non-game";
             ++nonGames;
             items.push_back(std::move(item));
             continue;
         }
-        if (executable.empty() || jsonStringOr(game, "status") != "ready" ||
-            !fs::is_regular_file(fs::path(toWide(executable)))) {
+        if (!conflict && (executable.empty() || jsonStringOr(game, "status") != "ready" ||
+            !fs::is_regular_file(fs::path(toWide(executable))))) {
             item["status"] = "needs-primary-confirmation";
             ++needsPrimary;
             items.push_back(std::move(item));
@@ -3196,7 +3348,12 @@ static json buildLocalSteamPlanSnapshot(const json& snapshot, const json& owners
         const auto artwork = hostArtworkReadiness(manifest, manualIdentity);
         item["artwork"] = artwork;
         item["artworkFallbackComplete"] = artwork.value("minimumComplete", false);
-        if (!steamReady) {
+        if (conflict) {
+            item["status"] = jsonStringOr(*observed, "status");
+            item["reason"] = jsonStringOr(*observed, "reason", "shortcut-id-conflict");
+            item["selectedForAdd"] = false;
+            ++shortcutConflicts;
+        } else if (!steamReady) {
             item["status"] = artwork.value("minimumComplete", false)
                 ? "waiting-steam-verification"
                 : (metadataReady ? "needs-steam-verification" : "needs-identity-confirmation");
@@ -3228,7 +3385,7 @@ static json buildLocalSteamPlanSnapshot(const json& snapshot, const json& owners
             {"needsSteamVerification", needsSteamVerification},
             {"needsMinimumArtwork", needsArtwork}, {"nonGames", nonGames},
             {"steamNativeGames", steamNativeGames},
-            {"shortcutIdConflicts", 0}
+            {"shortcutIdConflicts", shortcutConflicts}
         }},
         {"items", items}
     };
@@ -3614,7 +3771,7 @@ static std::vector<std::wstring> steamTargetArguments(const json& target) {
     return arguments;
 }
 
-static json defaultSteamPlanAccount(const json& report);
+static json defaultSteamPlanAccount(const json& report, bool useReadHistory = false);
 
 static const char* steamRefreshWorkerFailure(const ProcessResult& result) noexcept {
     if (result.exitCode == ERROR_CANCELLED) return nullptr;
@@ -3756,7 +3913,7 @@ static json readSteamAccounts(
 // Read only at an explicit plan refresh. Historical userdata folders are not
 // evidence of the currently signed-in user's library. Bind ActiveUser to the
 // same registry installation before preferring its freshly discovered row.
-static json defaultSteamPlanAccount(const json& report) {
+static json defaultSteamPlanAccount(const json& report, bool useReadHistory) {
     const auto accounts = jsonArrayOr(report, "accounts");
     if (accounts.empty()) return json::object();
     const auto facts = ymcc::steaminfo::read(ymcc::steaminfo::Session);
@@ -3770,6 +3927,49 @@ static json defaultSteamPlanAccount(const json& report) {
                 const auto root = jsonStringOr(account, "steamRoot");
                 if (jsonStringOr(account, "accountId") == wanted && !root.empty() &&
                     samePath(fs::path(toWide(root)), fs::path(toWide(facts.root)))) return account;
+            }
+        }
+    } else if (useReadHistory && (accounts.size() > 1 || !jsonArrayOr(report, "unavailableAccounts").empty())) {
+        // When Steam is closed, a different userdata folder can still contain
+        // the deleted card. Use history only to select which account to re-read.
+        const auto matchDiscovered = [&](const json& previous) -> json {
+            if (jsonStringOr(previous, "accountId").empty() ||
+                (jsonStringOr(previous, "steamRoot").empty() && jsonStringOr(previous, "shortcutsVdf").empty()))
+                return json::object();
+            for (const auto* section : {"accounts", "unavailableAccounts"}) {
+                for (const auto& account : jsonArrayOr(report, section)) {
+                    if (steamPlanMatchesTarget(account, previous)) return account;
+                }
+            }
+            return json::object();
+        };
+        auto remembered = matchDiscovered(steamPlanReadTargetSnapshot());
+        if (!remembered.empty()) return remembered;
+        const auto receipt = readJson(g_dataRoot / L"state" / L"last-steam-add-all-accounts.json", json::object());
+        const bool validReceipt = jsonStringOr(receipt, "mode") == "steam-library-add-commit-all-accounts" &&
+            jsonBoolOr(receipt, "allSteamAccounts", false) && isPlanForCurrentLibrary(receipt, json::object());
+        const auto priorPlan = readHostDiscoveryState(workspacePlanPath(), json::object());
+        const auto planAt = jsonIntegerOr(priorPlan, "createdAt");
+        const auto receiptAt = validReceipt ? (std::max)(jsonIntegerOr(receipt, "createdAt"), jsonIntegerOr(receipt, "committedAt")) : 0;
+        // Preserve the newer account selection across a Host restart, but
+        // re-read that account to determine current shortcut membership.
+        if (planAt > receiptAt && jsonStringOr(priorPlan, "mode") == "steam-library-add-plan" &&
+            isPlanForCurrentLibrary(priorPlan, json::object())) {
+            auto displayed = matchDiscovered(json{{"accountId", jsonStringOr(priorPlan, "accountId")},
+                {"shortcutsVdf", jsonStringOr(priorPlan, "shortcutsVdf")}});
+            if (!displayed.empty()) return displayed;
+        }
+        if (validReceipt) {
+            const json displayTarget{{"accountId", jsonStringOr(receipt, "accountId")},
+                {"shortcutsVdf", jsonStringOr(receipt, "shortcutsVdf")}};
+            if (!jsonStringOr(displayTarget, "accountId").empty() && !jsonStringOr(displayTarget, "shortcutsVdf").empty()) {
+                for (const auto& completed : jsonArrayOr(receipt, "accountResults")) {
+                    if (jsonStringOr(completed, "mode") != "steam-library-add-commit" ||
+                        !isPlanForCurrentLibrary(completed, displayTarget)) continue;
+                    auto displayed = matchDiscovered(displayTarget);
+                    if (!displayed.empty()) return displayed;
+                    break;
+                }
             }
         }
     }
@@ -3967,11 +4167,33 @@ static std::optional<json> nativeSteamRecordForExecutable(const fs::path& execut
     return std::nullopt;
 }
 
-static NativeSteamArtworkTarget locateNativeSteamArtworkTarget(const fs::path& executable) {
+static bool nativeSteamManifestMatches(const json& item, const fs::path& directory, int appId);
+
+// A scan-confirmed native cover is identified by Steam's installation, not by
+// a guessed executable (and never by the editable storefront/search AppID).
+static json requireNativeCoverRecord(const json& arguments) {
+    const auto appId = positiveIntegerTextHost(jsonStringOr(arguments, "nativeSteamAppId"));
+    const auto directory = fs::path(toWide(jsonStringOr(arguments, "gameDirectory")));
+    if (appId <= 0 || appId > INT_MAX || !directory.is_absolute() || !fs::is_directory(directory) ||
+        !jsonStringOr(arguments, "executable").empty())
+        throw std::runtime_error("缺少有效的原生 Steam 封面目标");
+    const auto scan = readJson(g_dataRoot / L"state" / L"library-scan.json", json::object());
+    std::optional<json> matched;
+    for (const auto& row : jsonArrayOr(scan, "games")) {
+        if (!isScannedNativeSteamGame(row) || jsonBoolOr(row, "nativeSteamScanUnconfirmed", false) ||
+            jsonIntegerOr(row, "nativeSteamAppId", 0) != appId ||
+            !samePath(directory, fs::path(toWide(jsonStringOr(row, "gameDirectory"))))) continue;
+        if (matched) throw std::runtime_error("原生 Steam 封面目标存在冲突，请刷新游戏库");
+        matched = row;
+    }
+    if (!matched || !nativeSteamManifestMatches(*matched, directory, static_cast<int>(appId)))
+        throw std::runtime_error("原生 Steam 安装清单已改变或未确认，请刷新游戏库");
+    return *matched;
+}
+
+static NativeSteamArtworkTarget locateNativeSteamArtworkTarget(const json& record) {
     NativeSteamArtworkTarget target;
-    const auto record = nativeSteamRecordForExecutable(executable);
-    if (!record.has_value()) return target;
-    target.record = *record;
+    target.record = record;
     target.appId = nativeSteamAppIdFromRecord(target.record);
     if (target.appId <= 0) return target;
 
@@ -4266,6 +4488,16 @@ static json describeWorkspaceMediaEntry(ymcc::media::Store& store,json entry) {
     return entry;
 }
 
+static void adjustProjectedSteamPlanCount(json& summary, const char* field, int delta) {
+    if (!summary.is_object()) summary = json::object();
+    const bool artwork = std::string_view(field) == "needsMinimumArtwork";
+    const bool legacyArtwork = artwork && summary.contains("needsArtwork");
+    const auto count = jsonIntegerOr(summary, field, legacyArtwork ? jsonIntegerOr(summary, "needsArtwork", 0) : 0);
+    const auto next = (std::max)(int64_t{0}, int64_t{count} + delta);
+    summary[field] = next;
+    if (legacyArtwork) summary["needsArtwork"] = next;
+}
+
 // Cached plans still record Steam membership, but an earlier identity cannot
 // override a newer explicit selection. This changes only the returned snapshot.
 static void applyManualIdentitySelectionToPlan(json& plan, const json& overrides) {
@@ -4296,8 +4528,7 @@ static void applyManualIdentitySelectionToPlan(json& plan, const json& overrides
             item["status"] = "waiting-steam-verification";
             item["reason"] = "manual-steam-id-selection-changed";
             auto& summary = plan["summary"];
-            if (!summary.is_object()) summary = json::object();
-            const auto bump = [&](const char* field, int delta) { summary[field] = (std::max)(int64_t{0}, int64_t{jsonIntegerOr(summary, field, 0)} + delta); };
+            const auto bump = [&](const char* field, int delta) { adjustProjectedSteamPlanCount(summary, field, delta); };
             bump(status == "ready-to-add" ? "readyToAdd" : status == "ready-not-selected" ? "readyNotSelected" : "needsMinimumArtwork", -1);
             bump("needsIdentity", 1);bump("needsSteamVerification", 1);
         }
@@ -4307,6 +4538,21 @@ static void applyManualIdentitySelectionToPlan(json& plan, const json& overrides
 // Advisory pages read current state after identity publication. Project only
 // unresolved current cards from the cache already loaded by this read; do not
 // rebuild the plan, search manifests again or infer Steam membership here.
+static bool artworkPreviewIsTemporary(const json& previews, const char* slot) {
+    const auto preview = previews.find(slot);
+    return preview != previews.end() && jsonBoolOr(*preview, "previewOnlyManualFallback", false);
+}
+
+static bool artworkPreviewIsPublishable(const json& previews, const char* slot) {
+    const auto preview = previews.find(slot);
+    return preview != previews.end() && !jsonBoolOr(*preview, "previewOnlyManualFallback", false) && !jsonStringOr(*preview, "url").empty();
+}
+
+static bool hasTemporaryStaticArtworkPreview(const json& previews) {
+    return artworkPreviewIsTemporary(previews, "tall") || artworkPreviewIsTemporary(previews, "long") ||
+        artworkPreviewIsTemporary(previews, "hero");
+}
+
 static void projectResolvedIdentityIntoPendingPlan(json& snapshot) {
     auto& plan = snapshot["steamPlan"];
     const auto identities = snapshot.find("resolvedIdentities");
@@ -4356,7 +4602,7 @@ static void projectResolvedIdentityIntoPendingPlan(json& snapshot) {
         item["formalName"] = jsonStringOr(*identity, "formalName", jsonStringOr(*identity, "displayName", jsonStringOr(item, "directoryName")));
         item["identitySource"] = "resolved-identity-cache";
         const auto previews = jsonObjectOr(item, "artworkPreview");
-        const auto ready = [&](const char* slot) { return !jsonStringOr(jsonObjectOr(previews, slot), "url").empty(); };
+        const auto ready = [&](const char* slot) { return artworkPreviewIsPublishable(previews, slot); };
         const bool tall = ready("tall"), hero = ready("hero"), minimum = tall && hero;
         auto artwork = jsonObjectOr(item, "artwork");
         artwork["tall"] = tall;artwork["long"] = ready("long");artwork["hero"] = hero;artwork["minimumComplete"] = minimum;
@@ -4365,21 +4611,25 @@ static void projectResolvedIdentityIntoPendingPlan(json& snapshot) {
         const bool selected = jsonBoolOr(item, "selectedForAdd", true);
         item["status"] = !minimum ? "needs-minimum-artwork" : selected ? "ready-to-add" : "ready-not-selected";
         auto& summary = plan["summary"];
-        if (!summary.is_object()) summary = json::object();
-        const auto bump = [&](const char* field, int delta) { summary[field] = (std::max)(int64_t{0}, int64_t{jsonIntegerOr(summary, field, 0)} + delta); };
+        const auto bump = [&](const char* field, int delta) { adjustProjectedSteamPlanCount(summary, field, delta); };
         bump("needsIdentity", -1);bump("needsSteamVerification", -1);
         bump(!minimum ? "needsMinimumArtwork" : selected ? "readyToAdd" : "readyNotSelected", 1);
     }
 }
 
-// A verified card may have been planned before its artwork arrived. The
-// current preview layer already checked files and user deletions; update only
-// that waiting status without reopening identity or Steam membership.
+// Reconcile cached non-owned rows with the current artwork without reopening
+// identity or Steam membership. A temporary portrait/hero is not ready to add.
 static void projectCompletedArtworkIntoPendingPlan(json& snapshot) {
     auto& plan = snapshot["steamPlan"];
     if (!plan.is_object() || !plan.contains("items") || !plan["items"].is_array() ||
         !std::any_of(plan["items"].cbegin(), plan["items"].cend(), [](const json& item) {
-            return !steamPlanItemAlreadyOwned(item) && jsonStringOr(item, "status") == "needs-minimum-artwork";
+            if (steamPlanItemAlreadyOwned(item)) return false;
+            const auto status = jsonStringOr(item, "status");
+            if (status == "needs-minimum-artwork") return true;
+            if (status != "ready-to-add" && status != "ready-not-selected") return false;
+            if (item.contains("invalidatedManualArtworkRecovery")) return true;
+            const auto previews = item.find("artworkPreview");
+            return previews != item.end() && hasTemporaryStaticArtworkPreview(*previews);
         })) return;
     std::unordered_map<std::wstring, std::unordered_set<std::wstring>> currentDirectories;
     for (const auto& game : jsonArrayOr(jsonObjectOr(snapshot, "library"), "games")) {
@@ -4392,8 +4642,19 @@ static void projectCompletedArtworkIntoPendingPlan(json& snapshot) {
     const auto overrides = jsonObjectOr(snapshot, "manualOverrides");
     ManualArtworkOverrideLookup manualLookup(overrides);
     for (auto& item : plan["items"]) {
-        if (steamPlanItemAlreadyOwned(item) || jsonStringOr(item, "status") != "needs-minimum-artwork" ||
+        const auto status = jsonStringOr(item, "status");
+        if (steamPlanItemAlreadyOwned(item) || (status != "needs-minimum-artwork" && status != "ready-to-add" && status != "ready-not-selected") ||
             jsonStringOr(item, "identityStatus") != "verified" || jsonStringOr(item, "steamVerificationStatus") != "steam-verified") continue;
+        const json empty = json::object();
+        const auto objectField = [&](const char* field) -> const json& {
+            const auto it = item.find(field);
+            return it != item.end() && it->is_object() ? *it : empty;
+        };
+        const auto& invalidated = objectField("invalidatedManualArtworkRecovery");
+        const auto& previews = objectField("artworkPreview");
+        if (previews.empty() && invalidated.empty()) continue;
+        const bool temporary = hasTemporaryStaticArtworkPreview(previews);
+        if (status != "needs-minimum-artwork" && !temporary && invalidated.empty()) continue;
         const auto appId = jsonIntegerOr(item, "steamStoreAppId", jsonIntegerOr(item, "storefrontAppId", jsonIntegerOr(item, "appId", 0)));
         if (appId <= 0 || appId > 2147483647) continue;
         const auto exe = jsonStringOr(item, "primaryExecutable"), directory = jsonStringOr(item, "gameDirectory");
@@ -4401,20 +4662,38 @@ static void projectCompletedArtworkIntoPendingPlan(json& snapshot) {
         const auto current = currentDirectories.find(normalizedPathKey(fs::path(toWide(exe))));
         if (current == currentDirectories.end() || !current->second.contains(normalizedPathKey(fs::path(toWide(directory))))) continue;
         auto identity = item;identity["appId"] = appId;
-        if (!custom_steam_library::steamIdentityMatchesManualSelection(identity, manualLookup.find(exe))) continue;
-        const auto previews = jsonObjectOr(item, "artworkPreview");
-        const auto ready = [&](const char* slot) { return !jsonStringOr(jsonObjectOr(previews, slot), "url").empty(); };
-        if (!ready("tall") || !ready("hero")) continue;
+        const auto manual = manualLookup.find(exe);
+        if (!custom_steam_library::steamIdentityMatchesManualSelection(identity, manual)) continue;
         auto artwork = jsonObjectOr(item, "artwork");
-        artwork["tall"] = true;artwork["hero"] = true;artwork["long"] = ready("long");artwork["minimumComplete"] = true;
-        item["artwork"] = std::move(artwork);item["artworkFallbackComplete"] = true;
+        const auto protection = jsonObjectOr(manual, "artworkProtection");
+        const auto ready = [&](const char* type) {
+            if (jsonStringOr(protection, custom_steam_library::config::staticArtworkSlot(type)) == "deleted") return false;
+            if (artworkPreviewIsPublishable(previews, type)) return true;
+            return !invalidated.empty() && !invalidated.contains(type) && !previews.contains(type) && jsonBoolOr(artwork, type, false);
+        };
+        const bool tall = ready("tall"), hero = ready("hero"), longArtwork = ready("long"), minimum = tall && hero;
+        if (!minimum && !temporary && invalidated.empty()) continue;
+        artwork["tall"] = tall;artwork["hero"] = hero;artwork["long"] = longArtwork;artwork["minimumComplete"] = minimum;
+        if (temporary || !invalidated.empty()) {
+            const auto settled = [&](const char* slot, const char* type, bool publishable) {
+                return publishable || artworkPreviewIsTemporary(previews, type) || jsonStringOr(protection, slot) == "deleted";
+            };
+            artwork["automaticSlotsComplete"] = settled("cover", "tall", tall) && settled("long", "long", longArtwork) &&
+                settled("wallpaper", "hero", hero);
+        }
+        item["artwork"] = std::move(artwork);item["artworkFallbackComplete"] = minimum;
         const bool selected = jsonBoolOr(item, "selectedForAdd", true);
-        item["status"] = selected ? "ready-to-add" : "ready-not-selected";
+        const std::string next = !minimum ? "needs-minimum-artwork" : status != "needs-minimum-artwork" ? status :
+            selected ? "ready-to-add" : "ready-not-selected";
+        if (status == next) continue;
+        item["status"] = next;
         auto& summary = plan["summary"];
-        if (!summary.is_object()) summary = json::object();
-        summary["needsMinimumArtwork"] = (std::max)(int64_t{0}, int64_t{jsonIntegerOr(summary, "needsMinimumArtwork", 0)} - 1);
-        const auto counter = selected ? "readyToAdd" : "readyNotSelected";
-        summary[counter] = jsonIntegerOr(summary, counter, 0) + 1;
+        const auto counter = [](const std::string& s) {
+            return s == "needs-minimum-artwork" ? "needsMinimumArtwork" : s == "ready-to-add" ? "readyToAdd" : "readyNotSelected";
+        };
+        const auto oldCounter = counter(status), nextCounter = counter(next);
+        adjustProjectedSteamPlanCount(summary, oldCounter, -1);
+        adjustProjectedSteamPlanCount(summary, nextCounter, 1);
     }
 }
 
@@ -4422,12 +4701,12 @@ static json workspaceSnapshot(
     bool refreshPlan,
     const json& requestedTarget = json::object(),
     const BackgroundJob& backgroundJob = nullptr,
-    bool refreshNativeArtwork = false) {
+    bool refreshNativeArtwork = false,
+    const json* verifiedAddCompletion = nullptr) {
     if(!hostDataRootReadiness().ready)return hostReadOnlyDataRootSnapshot();
     json snapshot;
     snapshot["config"] = readJson(g_dataRoot / L"config" / L"library-config.json", json::object());
-    snapshot["manualOverrides"] = readJson(
-        g_dataRoot / L"config" / L"manual-overrides.json", json{{"items", json::object()}});
+    snapshot["manualOverrides"] = readArtworkOverrides();
     // Availability is UI metadata only; never rewrite user overrides here.
     if (!snapshot["manualOverrides"].is_object()) snapshot["manualOverrides"] = {{"items", json::object()}};
     auto& manualItems = snapshot["manualOverrides"]["items"];
@@ -4445,10 +4724,16 @@ static json workspaceSnapshot(
     try {snapshot["gameMedia"]=ymcc::media::Store(g_dataRoot).snapshot();for(auto& entry:snapshot["gameMedia"]["entries"]){if(entry.contains("asset")&&!entry.value("deleted",false))entry["previewUrl"]=mappedDataUrl(ymcc::media::Store(g_dataRoot).assetPath(entry["asset"]));if(entry.contains("assets"))for(const auto* slot:{"static","dynamic"})if(entry["assets"].contains(slot))entry[std::string(slot)+"PreviewUrl"]=mappedDataUrl(ymcc::media::Store(g_dataRoot).assetPath(entry["assets"][slot]));}}catch(const std::exception& e){snapshot["gameMedia"]={{"entries",json::object()},{"error",e.what()}};}
     snapshot["mediaDownloads"] = ymcc::media::downloads::Queue(g_dataRoot).snapshot();
     snapshot["library"] = readJson(g_dataRoot / L"state" / L"library-scan.json", json{{"games", json::array()}});
+    auto& launchProjection=snapshot["launchConfigurations"]=json::object();
+    const auto launchConfigurations=custom_steam_library::launch_file::indexSavedLaunchConfigurations(snapshot["manualOverrides"],toWide);
     for (const auto* section : {"games", "unscannedGames", "missingGames"}) {
+        const bool projectLaunch=std::string_view(section)=="games" && !launchConfigurations.empty();
         snapshot["library"][section] = custom_steam_library::uniqueExecutableInventory(
-            jsonArrayOr(snapshot["library"], section), [](const std::string& path) {
-                return toUtf8(normalizedPathKey(fs::path(toWide(path))));
+            jsonArrayOr(snapshot["library"], section), [&](const std::string& path) {
+                const auto key=normalizedPathKey(fs::path(toWide(path)));
+                if(projectLaunch)if(const auto saved=launchConfigurations.find(key);saved!=launchConfigurations.end())
+                    launchProjection[path]=saved->second.value;
+                return toUtf8(key);
             });
     }
     // Ordinary state refreshes must stay local and fast. Steam account
@@ -4461,7 +4746,17 @@ static json workspaceSnapshot(
     // A matching cached plan already has direct artwork paths. Build the local
     // fallback only when selected, avoiding a full manifest search per game.
     const auto localFallbackPlan = [&] { return buildLocalSteamPlanSnapshot(snapshot); };
-    if (refreshPlan) {
+    if (verifiedAddCompletion) {
+        // Project the verified current account through the usual display layers.
+        // Detailed account results travel once, in the unchanged command receipt.
+        json display = json::object();
+        for (const auto& [key, value] : verifiedAddCompletion->items()) {
+            if (key != "accountResults") display[key] = value;
+        }
+        snapshot["steamPlan"] = std::move(display);
+        snapshot["steamPlanSource"] = "verified-steam-add-completion";
+        snapshot["steamPlanError"] = nullptr;
+    } else if (refreshPlan) {
         auto target = requestedTarget.empty() ? selectedTarget : requestedTarget;
         const auto cancelled = [&] {
             return g_shuttingDown.load() ||
@@ -4485,6 +4780,21 @@ static json workspaceSnapshot(
             accountDiscoveryFailed = jsonStringOr(discoveredAccounts, "steamStatus") == "error";
             if (accountDiscoveryFailed) recordSteamPlanRefreshFailure("account-discovery", failureReason);
         }
+        if (!accountDiscoveryFailed && (target.empty() || jsonStringOr(target, "selectionMode") == "all-steam-accounts") &&
+            jsonStringOr(target, "accountId").empty() && jsonStringOr(target, "steamRoot").empty() &&
+            jsonStringOr(target, "shortcutsVdf").empty()) {
+            const auto account = defaultSteamPlanAccount(snapshot["steamAccounts"], true);
+            if (!account.empty()) {
+                target["accountId"] = jsonStringOr(account, "accountId");
+                target["steamRoot"] = jsonStringOr(account, "steamRoot");
+                if (!jsonStringOr(account, "readError").empty()) {
+                    accountDiscoveryFailed = true;
+                    snapshot["steamAccounts"]["steamStatus"] = "error";
+                    snapshot["steamAccounts"]["error"] = "上次使用的 Steam 账户暂时无法读取，已保留当前状态，未切换账户。";
+                    rememberSteamPlanReadTarget(target, selectedTarget);
+                }
+            }
+        }
         if (accountDiscoveryFailed) {
             // An unconfirmed account scan cannot select a default account for
             // a new plan or erase the detection error. Keep display data only;
@@ -4496,15 +4806,6 @@ static json workspaceSnapshot(
             snapshot["steamPlanError"] = jsonStringOr(snapshot["steamAccounts"], "error",
                 "Steam 账户检测未完成，请重新检测。");
         } else {
-            if ((target.empty() || jsonStringOr(target, "selectionMode") == "all-steam-accounts") &&
-                jsonStringOr(target, "accountId").empty() && jsonStringOr(target, "steamRoot").empty() &&
-                jsonStringOr(target, "shortcutsVdf").empty()) {
-                const auto account = defaultSteamPlanAccount(snapshot["steamAccounts"]);
-                if (!account.empty()) {
-                    target["accountId"] = jsonStringOr(account, "accountId");
-                    target["steamRoot"] = jsonStringOr(account, "steamRoot");
-                }
-            }
             rememberSteamPlanReadTarget(target,selectedTarget);
             std::vector<std::wstring> arguments = {L"--plan-add-library-to-steam"};
             const auto targetArguments = steamTargetArguments(target);
@@ -4563,6 +4864,8 @@ static json workspaceSnapshot(
         }
     } else {
         const auto cached = newestCachedSteamPlan(selectedTarget.empty());
+        // Local rendering must not count as a successful shortcuts re-read.
+        snapshot["steamPlanCacheOnly"] = true;
         snapshot["steamPlan"] = cached.source.empty() ? localFallbackPlan() : cached.document;
         snapshot["steamPlanSource"] = cached.source.empty()
             ? "local-scrape-fallback" : toUtf8(cached.source.wstring());
@@ -4588,6 +4891,25 @@ static json workspaceSnapshot(
     return snapshot;
 }
 
+static json workspaceSnapshotAfterSteamWrite(const json& target) {
+    try {
+        auto next = workspaceSnapshot(true, target);
+        std::set<std::wstring> directories;
+        for (const auto& row : jsonArrayOr(jsonObjectOr(next, "library"), "games")) {
+            const auto value = jsonStringOr(row, "gameDirectory");
+            if (!value.empty()) directories.insert(normalizedPathKey(fs::path(toWide(value))));
+        }
+        const auto selected = jsonArrayOr(target, "selectedGameDirectories");
+        if (!jsonBoolOr(next, "readOnly") && std::all_of(selected.begin(), selected.end(), [&](const json& directory) {
+            return directory.is_string() && directories.contains(normalizedPathKey(fs::path(toWide(directory.get<std::string>()))));
+        })) return next;
+    } catch (const std::exception&) {
+        // The account receipts have already been verified. A view failure cannot revoke them.
+    }
+    return {{"dataRoot", toUtf8(g_dataRoot.wstring())}, {"steamWriteViewUnavailable", true},
+        {"steamPlanError", "已收到 Steam 写入回执，但游戏库列表暂时无法读取。"}};
+}
+
 static void prepareMissingLibraryData() {
     std::vector<std::wstring> arguments = {
         L"-NoProfile", L"-ExecutionPolicy", L"Bypass", L"-File",
@@ -4601,15 +4923,7 @@ static bool automaticScrapingEnabled() {
     return jsonBoolOr(config, "automaticScrapingEnabled", true);
 }
 static json manualArtworkOverrideForExecutable(const json& overrides, const std::string& executable) {
-    if (!overrides.is_object()) return json::object();
-    const auto found = overrides.find("items");
-    if (found == overrides.end() || !found->is_object()) return json::object();
-    const auto& items = *found;
-    const auto wanted = normalizedPathKey(fs::path(toWide(executable)));
-    for (const auto& [key, value] : items.items()) {
-        if (normalizedPathKey(fs::path(toWide(key))) == wanted && value.is_object()) return value;
-    }
-    return json::object();
+    return ManualArtworkOverrideLookup(overrides).find(executable);
 }
 static bool manualArtworkProtected(const json& overrides, const std::string& executable) {
     const auto item = manualArtworkOverrideForExecutable(overrides, executable);
@@ -4742,7 +5056,8 @@ static void postWorkspaceMediaProgress(const fs::path& root) noexcept;
 static json identitySearchCandidatesFromDirectory(const fs::path& outputDirectory);
 static json identitySearchCachedCandidates(const fs::path& executable, const std::string& query = {});
 static json commitToAllSteamAccounts(const json& requestedTarget);
-static json deleteFromAllSteamAccounts(const json& requestedTarget);
+static json deleteFromAllSteamAccounts(const json& requestedTarget, bool requireAllReadable = false,
+    const std::function<void()>& beforeCommit = {});
 static void collectIdentitySearchCandidates(const json& value, std::vector<json>& output, const std::string& providerHint = {});
 
 static bool firstRunDefaultScanPending() {
@@ -4809,10 +5124,394 @@ static void validateManualIdentityIds(const json& arguments) {
     if(!igdbId.empty()&&!valid(igdbId,9223372036854775807ULL))throw std::runtime_error("IGDB ID 必须是 1 到 9223372036854775807 的整数");
 }
 
+namespace workspaceLaunch = custom_steam_library::launch_file;
+
+static workspaceLaunch::Configuration workspaceLaunchOwner(const json& arguments, json* inventory = nullptr) {
+    workspaceLaunch::Configuration result;
+    result.gameRoot = fs::path(toWide(jsonStringOr(arguments,"gameDirectory")));
+    result.primaryExecutable = fs::path(toWide(jsonStringOr(arguments,"executable")));
+    if (!workspaceLaunch::absolutePath(result.gameRoot) || !workspaceLaunch::absolutePath(result.primaryExecutable) ||
+        !fs::is_directory(result.gameRoot) || !fs::is_regular_file(result.primaryExecutable) ||
+        !workspaceLaunch::equal(result.primaryExecutable.extension().native(),L".exe"))
+        throw std::runtime_error("无法确认游戏目录和真实主程序");
+    auto state = readHostDiscoveryState(g_dataRoot/L"state"/L"library-scan.json",json::object());
+    size_t found = 0;
+    for (const auto& game : jsonArrayOr(state,"games")) {
+        if (!samePath(fs::path(toWide(jsonStringOr(game,"gameDirectory"))),result.gameRoot) ||
+            !samePath(fs::path(toWide(jsonStringOr(game,"primaryExecutable"))),result.primaryExecutable)) continue;
+        if (jsonBoolOr(game,"steamNative",false) || jsonStringOr(game,"contentType")=="steam-native")
+            throw std::runtime_error("原生 Steam 游戏不使用自定义启动文件");
+        ++found;
+    }
+    if (found!=1) throw std::runtime_error("启动配置需要已保存的唯一主程序，请刷新或先保存内容");
+    if (inventory) *inventory = std::move(state);
+    return result;
+}
+
+static workspaceLaunch::Configuration workspaceLaunchSettings(workspaceLaunch::Configuration owner,const json& row) {
+    const auto mode=jsonStringOr(row,"mode");
+    if(mode!="direct"&&mode!="auto"&&mode!="manual")throw std::runtime_error("启动方式无效");
+    owner.manual=mode=="manual";
+    owner.source=fs::path(toWide(jsonStringOr(row,"source")));
+    owner.workingDirectory=fs::path(toWide(jsonStringOr(row,"workingDirectory")));
+    owner.command=toWide(jsonStringOr(row,"command"));
+    return owner;
+}
+
+static bool workspaceShortcutFileAbsent(const fs::path& vdf, DWORD error) {
+    if (error == ERROR_FILE_NOT_FOUND) return true;
+    if (error != ERROR_PATH_NOT_FOUND) return false;
+    // A newly discovered account can exist before Steam creates its config directory.
+    const auto account = vdf.parent_path().parent_path();
+    const auto attributes = GetFileAttributesW(account.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+        !(attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+static fs::path resolveWorkspaceLaunchScript(const workspaceLaunch::Configuration& owner, const json& inventory, const json& accounts) {
+    using Index = workspaceLaunch::SteamScriptShortcutIndex<json, normalizedPathKey, toWide>;
+    const auto fallback = workspaceLaunch::wrapperPath(owner.gameRoot);
+    const auto primaryKey = normalizedPathKey(owner.primaryExecutable);
+    const bool complete = !inventory.contains("libraryScanRecovery");
+    const auto uniqueFallback = [&] {
+        Index ownership;
+        ownership.observeScanAliases(inventory, complete, {}, true);
+        Index::requireUniqueWrapperOwner(std::move(ownership).takeWrapperOwners(), fallback, primaryKey);
+        return fallback;
+    };
+    const auto status = jsonStringOr(accounts,"steamStatus");
+    if (status == "not-installed" || status == "installed-no-account") return uniqueFallback();
+    const auto& sources = jsonArrayOr(accounts,"accounts");
+    if (status != "ready" || sources.empty() || jsonBoolOr(accounts,"partialAccounts",false))
+        throw std::runtime_error("无法确认 Steam 账户中的启动文件，请重新检测账户后再操作。");
+
+    std::map<std::wstring, size_t> references;
+    fs::path original;
+    size_t confirmedReferences = 0;
+    for (const auto& source : sources) {
+        const auto account = jsonStringOr(source,"accountId");
+        const fs::path root(toWide(jsonStringOr(source,"steamRoot"))), vdf(toWide(jsonStringOr(source,"shortcutsVdf")));
+        if (account.empty() || account.find_first_not_of("0123456789") != std::string::npos ||
+            !workspaceLaunch::absolutePath(root) || !workspaceLaunch::absolutePath(vdf) ||
+            !workspaceLaunch::samePath(vdf, root/L"userdata"/toWide(account)/L"config"/L"shortcuts.vdf"))
+            throw std::runtime_error("无法确认 Steam 账户文件路径，未改动启动文件。");
+        const auto attributes = GetFileAttributesW(vdf.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES && workspaceShortcutFileAbsent(vdf, GetLastError())) continue;
+        if (attributes == INVALID_FILE_ATTRIBUTES || attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+            throw std::runtime_error("Steam 快捷方式不可读取，未改动启动文件。");
+        const auto rows = ymcc::media::readShortcutItems(vdf);
+        Index index;
+        std::map<uint32_t, size_t> ids;
+        bool directMatch = false;
+        for (const auto& row : rows) {
+            if (!row.is_object() || (row.contains("exe") && !row["exe"].is_string()) ||
+                (row.contains("launchoptions") && !row["launchoptions"].is_string()) ||
+                (row.contains("startdir") && !row["startdir"].is_string()))
+                throw std::runtime_error("Steam 卡片字段无法核验，未改动启动文件。");
+            const auto app = row.find("appid");
+            const auto id = app!=row.end() && app->is_number_unsigned() && app->get<uint64_t>()<=UINT32_MAX ? app->get<uint32_t>() : 0u;
+            ++ids[id];
+            const auto exe = toWide(jsonStringOr(row,"exe")), options = toWide(jsonStringOr(row,"launchoptions"));
+            if (index.observe(g_dataRoot, vdf, account, id, row, exe, toWide(jsonStringOr(row,"startdir")), options)) {
+                const auto script = workspaceLaunch::steamScriptOperand(exe,options);
+                ++references[normalizedPathKey(script)];
+            } else {
+                const fs::path direct(workspaceLaunch::unquoted(exe));
+                if (workspaceLaunch::absolutePath(direct) && normalizedPathKey(direct) == primaryKey) directMatch = true;
+            }
+        }
+        index.observeScanAliases(inventory,complete);
+        const auto match = index.find(owner.gameRoot,primaryKey);
+        if (match.conflicted() || (match.shortcut && directMatch))
+            throw std::runtime_error("该游戏的 Steam 启动文件归属有冲突，未改动文件。");
+        if (!match.shortcut) continue;
+        const auto& row = *match.shortcut;
+        const auto app = row.find("appid");
+        const auto id = app!=row.end() && app->is_number_unsigned() && app->get<uint64_t>()<=UINT32_MAX ? app->get<uint32_t>() : 0u;
+        const auto script = workspaceLaunch::steamScriptOperand(toWide(jsonStringOr(row,"exe")),toWide(jsonStringOr(row,"launchoptions")));
+        // Verified bindings can recover an old ancestor directory, but must not
+        // authorize editing a script outside this game's directory tree.
+        auto ancestor = normalizedPathKey(script.parent_path());
+        if (!ancestor.empty() && ancestor.back() != L'\\') ancestor.push_back(L'\\');
+        if (id < 0x80000000u || ids.at(id) != 1 || script.empty() ||
+            (!samePath(script,fallback) && (ancestor.empty() || !primaryKey.starts_with(ancestor))) ||
+            (!original.empty() && !workspaceLaunch::samePath(original,script)))
+            throw std::runtime_error("无法唯一确认原 Steam 卡片的启动文件，未改动文件。");
+        original = script;
+        ++confirmedReferences;
+    }
+    const auto result = original.empty() ? fallback : original;
+    if (references[normalizedPathKey(result)] != confirmedReferences)
+        throw std::runtime_error("其他 Steam 卡片也引用此启动文件，未改动文件。");
+    return original.empty() ? uniqueFallback() : original;
+}
+
+static void requireUnreferencedWorkspaceLaunchFile(const json& accounts,const fs::path& script) {
+    const auto rows = accounts.find("accounts");
+    const auto status = jsonStringOr(accounts, "steamStatus");
+    if (jsonBoolOr(accounts,"partialAccounts",false) || accounts.contains("unavailableAccounts") ||
+        rows == accounts.end() || !rows->is_array())
+        throw std::runtime_error("无法确认所有 Steam 账户，未删除启动文件");
+    if (rows->empty()) {
+        // An empty, current report from the account owner is not a failed discovery.
+        const auto installed = accounts.find("steamInstalled");
+        if (installed != accounts.end() && installed->is_boolean()) {
+            if (status == "not-installed" && !installed->get<bool>()) return;
+            if (status == "installed-no-account" && installed->get<bool>() &&
+                workspaceLaunch::absolutePath(fs::path(toWide(jsonStringOr(accounts,"steamPath"))))) return;
+        }
+    }
+    if (status != "ready" || rows->empty())
+        throw std::runtime_error("无法确认所有 Steam 账户，未删除启动文件");
+    for(const auto& account:*rows) {
+        const fs::path vdf(toWide(jsonStringOr(account,"shortcutsVdf")));
+        if(!workspaceLaunch::absolutePath(vdf))throw std::runtime_error("Steam 账户路径不可确认，未删除启动文件");
+        const auto attributes=GetFileAttributesW(vdf.c_str());
+        if(attributes==INVALID_FILE_ATTRIBUTES&&workspaceShortcutFileAbsent(vdf,GetLastError()))continue;
+        if(attributes==INVALID_FILE_ATTRIBUTES||attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))
+            throw std::runtime_error("Steam 快捷方式不可读取，未删除启动文件");
+        for(const auto& row:ymcc::media::readShortcutItems(vdf)) {
+            if(!row.is_object()||!row.contains("exe")||!row["exe"].is_string()||
+                (row.contains("launchoptions")&&!row["launchoptions"].is_string()))
+                throw std::runtime_error("Steam 快捷方式有无法确认的字段，未删除启动文件");
+            const auto target=toWide(jsonStringOr(row,"exe")),opts=toWide(jsonStringOr(row,"launchoptions"));
+            const auto operand=workspaceLaunch::steamScriptOperand(target,opts);
+            if(!operand.empty()) {
+                std::error_code error;
+                if(workspaceLaunch::samePath(script,operand)||fs::equivalent(script,operand,error))
+                    throw std::runtime_error("Steam 卡片仍在使用此启动文件，未删除");
+                if(!error)continue;
+            }
+            // Unknown/relative script syntax is not evidence that deletion is safe.
+            auto text=target+L" "+opts;
+            CharLowerBuffW(text.data(),static_cast<DWORD>(text.size()));
+            if(text.find(L"startgame.vbs")!=std::wstring::npos||text.find(L"startg~")!=std::wstring::npos||
+                (operand.empty()&&(text.find(L"wscript.exe")!=std::wstring::npos||text.find(L"cscript.exe")!=std::wstring::npos)))
+                throw std::runtime_error("Steam 卡片可能仍引用启动文件，未删除");
+        }
+    }
+}
+
+struct WorkspaceLaunchWrite {
+    bool changed = false;
+    fs::path backup;
+};
+
+static constexpr size_t kWorkspaceLaunchScriptLimit=4u*1024*1024;
+
+static bool workspaceLaunchFileEmpty(const fs::path& path) {
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    return GetFileAttributesExW(custom_steam_library::ioPath(path).c_str(),GetFileExInfoStandard,&info) &&
+        !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+        !info.nFileSizeHigh && !info.nFileSizeLow;
+}
+
+static WorkspaceLaunchWrite writeWorkspaceLaunchScript(const fs::path& script,std::string_view text,bool updating,
+    std::optional<std::string_view> expectedOriginal=std::nullopt) {
+    constexpr auto limit=kWorkspaceLaunchScriptLimit;
+    const auto original=updating?readText(script,limit,true):std::string{};
+    if(expectedOriginal&&original!=*expectedOriginal)
+        throw std::runtime_error("启动文件已被其他程序修改，未覆盖，请重新打开后再试");
+    if(updating&&original==text)return {};
+    HostStagedFile staged{hostTemporaryPath(script)};
+    writeHostBytes(staged.path,text);
+    if(readText(staged.path,limit)!=text)throw std::runtime_error("新启动文件校验失败，未覆盖原文件");
+    fs::path backup;
+    if(updating) {
+        // Updating the script does not change shortcuts.vdf or its stored AppID.
+        backup=hostTemporaryPath(script);
+        backup+=L".bak";
+        writeHostBytes(backup,original);
+        if(readText(backup,limit,true)!=original)throw std::runtime_error("旧启动文件备份校验失败，未更新");
+        if(readText(script,limit,true)!=original)
+            throw std::runtime_error("启动文件已被其他程序修改，未覆盖，请重新打开后再试");
+    }
+    const DWORD flags=MOVEFILE_WRITE_THROUGH|(updating?MOVEFILE_REPLACE_EXISTING:0);
+    if(!MoveFileExW(custom_steam_library::ioPath(staged.path).c_str(),custom_steam_library::ioPath(script).c_str(),flags))
+        throw std::runtime_error("启动文件写入失败（系统错误码："+std::to_string(GetLastError())+"），未覆盖原文件");
+    if(!workspaceLaunch::usableWrapper(script)||readText(script,limit)!=text)
+        throw std::runtime_error("启动文件写入后未能确认内容"+(backup.empty()?std::string{}:"；旧文件备份："+toUtf8(backup.wstring())));
+    return {true,std::move(backup)};
+}
+
+static bool workspaceLaunchMatchesPriorAuto(const workspaceLaunch::Configuration& owner,const json& prior,std::string_view original) {
+    if(jsonStringOr(prior,"mode")!="auto")return false;
+    // An old launcher may have moved or changed. Only a full byte match
+    // proves ownership; comments and the wrapper filename do not.
+    try {
+        const auto bytes=workspaceLaunch::scriptBytes(workspaceLaunchSettings(owner,prior));
+        return original==std::string_view(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+    } catch(const std::runtime_error&) {
+        return false;
+    }
+}
+
+static bool isOrdinaryLaunchSave(const std::string& command,const json& arguments) {
+    const auto requested=arguments.find("configuration");
+    return command=="saveLaunchConfiguration" && requested!=arguments.end() && jsonStringOr(*requested,"mode")=="direct";
+}
+
+static json workspaceLaunchFileActionWithAccounts(const std::string& command,const json& arguments,const json& accounts) {
+    HostDataTransaction transaction;
+    json inventory;
+    auto owner=workspaceLaunchOwner(arguments,&inventory);
+    const auto script=isOrdinaryLaunchSave(command,arguments)?workspaceLaunch::wrapperPath(owner.gameRoot):resolveWorkspaceLaunchScript(owner,inventory,accounts);
+    owner.gameRoot=script.parent_path();
+    const auto file=g_dataRoot/L"config"/L"manual-overrides.json";
+    auto document=readJson(file,json{{"schemaVersion",1},{"items",json::object()}});
+    const auto pathKey=workspaceLaunch::launchOverridePathKey(owner.primaryExecutable);
+    if(!document.contains("items")||!document["items"].is_object())throw std::runtime_error("自定义游戏配置不可用");
+    const json defaults={{"mode","direct"},{"source",""},{"workingDirectory",""},{"command",""}};
+    const auto configurations=workspaceLaunch::indexSavedLaunchConfigurations(document,toWide);
+    const auto previous=configurations.find(pathKey);
+    auto saved=previous!=configurations.end()&&previous->second.value.is_object()?previous->second.value:defaults;
+    auto state=[&] {
+        const bool present=workspaceLaunch::usableWrapper(script);
+        return json{{"configuration",saved},{"script",toUtf8(script.wstring())},
+            {"fileState",present?"present":workspaceLaunchFileEmpty(script)?"empty":workspaceLaunch::mayCreateWrapper(script)?"missing":"unavailable"}};
+    };
+    if(command=="launchFileState")return state();
+    if(command=="deleteLaunchFile") {
+        if(!workspaceLaunch::usableWrapper(script))throw std::runtime_error("启动文件不存在或不可用");
+        requireUnreferencedWorkspaceLaunchFile(accounts,script);
+        if(hostSteamRunning())throw std::runtime_error("Steam 已启动，未删除启动文件");
+        if(!DeleteFileW(custom_steam_library::ioPath(script).c_str()))throw std::runtime_error("无法删除启动文件（系统错误码："+std::to_string(GetLastError())+"）");
+        auto result=state();result["deleted"]=true;return result;
+    }
+    if(command=="editLaunchFile") {
+        const auto status=state();
+        if(status.at("fileState")!="present")
+            throw std::runtime_error("启动文件不存在或不可用："+toUtf8(script.native()));
+        fs::path editor;
+        PWSTR programFiles=nullptr;
+        if(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles,0,nullptr,&programFiles))&&programFiles)
+            editor=fs::path(programFiles)/L"Windows NT"/L"Accessories"/L"wordpad.exe";
+        if(programFiles)CoTaskMemFree(programFiles);
+        const auto notepad=workspaceLaunch::systemFile(L"notepad.exe");
+        const auto directory=notepad.parent_path();
+        const auto documentPath=fs::path(script).make_preferred();
+        transaction.release();
+        // Open the original script as a single text-editor argument, never via
+        // its file association or with a game directory as the editor's CWD.
+        const auto openEditor=[&](const fs::path& image)->DWORD {
+            auto line=quoteArgument(image.native())+L" "+quoteArgument(documentPath.native());
+            STARTUPINFOW startup{sizeof(startup)};
+            startup.dwFlags=STARTF_USESHOWWINDOW;
+            startup.wShowWindow=SW_SHOWNORMAL;
+            PROCESS_INFORMATION process{};
+            if(!ymcc::processEfficiency::createProcess(image.c_str(),line.data(),nullptr,nullptr,FALSE,
+                0,nullptr,directory.c_str(),&startup,&process))return GetLastError();
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+            return ERROR_SUCCESS;
+        };
+        std::error_code editorError;
+        if(!editor.empty()&&fs::is_regular_file(editor,editorError)&&openEditor(editor)==ERROR_SUCCESS)return status;
+        const auto error=openEditor(notepad);
+        if(error!=ERROR_SUCCESS) {
+            appendUiError({{"type","launch-file-editor-failed"},{"script",toUtf8(documentPath.native())},{"win32",error}});
+            throw std::runtime_error("无法打开文本编辑器（系统错误码："+std::to_string(error)+"）。启动文件未改动。");
+        }
+        return status;
+    }
+    const auto submitted=arguments.value("configuration",saved);
+    if(!submitted.is_object())throw std::runtime_error("启动配置无效，请重新选择启动方式");
+    const auto settings=workspaceLaunchSettings(owner,submitted);
+    if(command=="saveLaunchConfiguration") {
+        const auto mode=jsonStringOr(submitted,"mode");
+        const auto prior=std::move(saved);
+        // Persist the selected source (blank means follow the current EXE), not the expanded default.
+        saved={{"mode",mode},{"source",jsonStringOr(submitted,"source")},
+            {"workingDirectory",jsonStringOr(submitted,"workingDirectory")},{"command",jsonStringOr(submitted,"command")}};
+        auto& items=document["items"];
+        const auto key=toUtf8(pathKey);
+        auto canonical=items.find(key);
+        const bool createsCanonical=canonical==items.end()||!canonical->is_object();
+        if(createsCanonical) {
+            // A launch-only canonical record would hide the visible legacy
+            // title/artwork when the editor next selects the canonical key.
+            auto original=manualArtworkOverrideForExecutable(document,toUtf8(owner.primaryExecutable.wstring()));
+            items[key]=std::move(original);
+            canonical=items.find(key);
+        }
+        auto& record=*canonical;
+        const bool configChanged=createsCanonical||!record.contains("launchConfiguration")||record["launchConfiguration"]!=saved;
+        if(configChanged)record["launchConfiguration"]=saved;
+        std::vector<unsigned char> bytes;
+        WorkspaceLaunchWrite sync;
+        const char* scriptSync="missing";
+        if(mode=="auto"&&!workspaceLaunch::mayCreateWrapper(script)) {
+            bytes=workspaceLaunch::scriptBytes(settings);
+            const std::string_view generated(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+            const auto original=readText(script,kWorkspaceLaunchScriptLimit,true);
+            if(original==generated)scriptSync="current";
+            else if(workspaceLaunchMatchesPriorAuto(owner,prior,original)) {
+                sync=writeWorkspaceLaunchScript(script,generated,true,original);
+                scriptSync=sync.changed?"updated":"current";
+            } else {
+                scriptSync="preserved";
+            }
+        } else if(mode!="direct") {
+            workspaceLaunch::validated(settings);
+        }
+        bool configActivated=false;
+        try {
+            if(configChanged)writeJsonWithLocalBackup(file,document,false,&configActivated);
+        } catch (...) {
+            if(sync.changed&&!configActivated) {
+                const auto originalError=std::current_exception();
+                try {
+                    const std::string_view generated(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+                    constexpr auto limit=kWorkspaceLaunchScriptLimit;
+                    const auto original=readText(sync.backup,limit);
+                    if(original.empty()||!workspaceLaunch::usableWrapper(script)||readText(script,limit)!=generated)
+                        throw std::runtime_error("启动文件或备份已变化");
+                    writeHostBytesAtomic(script,original);
+                    if(readText(script,limit)!=original)throw std::runtime_error("旧启动文件回读失败");
+                } catch (...) {
+                    throw std::runtime_error("启动配置保存失败，且无法确认旧 VBS 已还原；旧文件备份："+toUtf8(sync.backup.wstring()));
+                }
+                std::rethrow_exception(originalError);
+            }
+            throw;
+        }
+        auto result=state();result["saved"]=true;
+        if(mode=="auto")result["scriptSync"]=scriptSync;
+        return result;
+    }
+    if(command=="createLaunchFile"||command=="updateLaunchFile") {
+        const bool updating=command=="updateLaunchFile";
+        if(jsonStringOr(submitted,"mode")=="direct")throw std::runtime_error("请先选择 VBS 高级启动");
+        const bool present=workspaceLaunch::usableWrapper(script);
+        if(updating&&!present&&!workspaceLaunchFileEmpty(script))throw std::runtime_error("现有启动文件不存在或不可用，未更新");
+        if(!updating&&present)return state();
+        if(!updating&&!workspaceLaunch::mayCreateWrapper(script))throw std::runtime_error("已有启动文件不可用，未覆盖原文件");
+        const auto bytes=workspaceLaunch::scriptBytes(settings);
+        const auto write=writeWorkspaceLaunchScript(script,{reinterpret_cast<const char*>(bytes.data()),bytes.size()},updating);
+        auto result=state();
+        result[!write.changed?"unchanged":updating?"updated":"created"]=true;
+        if(updating&&write.changed)result["backup"]=toUtf8(write.backup.wstring());
+        return result;
+    }
+    throw std::runtime_error("未知启动文件操作");
+}
+
+static json workspaceLaunchFileAction(const std::string& command,const json& arguments,const BackgroundJob& backgroundJob = nullptr) {
+    // Account discovery publishes in the worker, before the data transaction.
+    std::optional<ymcc::steamoffline::Guard> offline;
+    if(command=="deleteLaunchFile") {
+        offline.emplace();
+        if(!*offline||hostSteamRunning())throw std::runtime_error("请先关闭 Steam 并等待写卡任务结束，再删除启动文件");
+    }
+    const auto accounts=isOrdinaryLaunchSave(command,arguments)?json{}:readSteamAccounts(json::array(),backgroundJob);
+    return workspaceLaunchFileActionWithAccounts(command,arguments,accounts);
+}
+
 static json executeWorkspaceCommand(
     const std::string& command,
     const json& arguments,
-    const BackgroundJob& backgroundJob = nullptr) {
+    const BackgroundJob& backgroundJob = nullptr,
+    std::shared_ptr<const ymcc::steaminfo::DeliveryWitness>* steamReadWitness = nullptr) {
     if(auto diagnostic=admitHostDataRootCommand(command))return *diagnostic;
     if (command == "closeWorkspace") {
         // The old entry page used B to return to the first-level menu.  The
@@ -4846,16 +5545,26 @@ static json executeWorkspaceCommand(
     }
     if(command=="mediaCreate"){return ymcc::media::Store(g_dataRoot).registerEntry(workspaceLibraryMediaArguments(arguments));}
     if(command=="mediaEdit"){ymcc::media::Store store(g_dataRoot);return describeWorkspaceMediaEntry(store,store.edit(workspaceLibraryMediaArguments(arguments)));}
+    if(command=="launchFileState"||command=="saveLaunchConfiguration"||command=="createLaunchFile"||command=="editLaunchFile"||command=="updateLaunchFile"||command=="deleteLaunchFile")
+        return workspaceLaunchFileAction(command,arguments,backgroundJob);
     if(command=="saveEditor"){
         const auto operations=jsonArrayOr(arguments,"operations");
         if(operations.size()>8)throw std::runtime_error("编辑保存项目过多");
-        const std::set<std::string> allowed={"setPrimary","saveManualName","clearManualSteamId","identifyOne","saveArtworkOverride","setBucket"};
+        const std::set<std::string> allowed={"setPrimary","saveManualName","clearManualSteamId","identifyOne","saveArtworkOverride","setBucket","saveLaunchConfiguration"};
         // Validate the complete submission before the first durable write.
         for(const auto& operation:operations)if(!operation.is_object()||!allowed.contains(jsonStringOr(operation,"command"))||!operation.contains("arguments")||!operation["arguments"].is_object())throw std::runtime_error("编辑保存项目无效");
         for(size_t i=0;i<operations.size();++i)if(jsonStringOr(operations[i],"command")=="setPrimary"&&i!=0)throw std::runtime_error("请先保存主程序选择，再保存名称和素材");
         for(const auto& operation:operations)if(jsonStringOr(operation,"command")=="identifyOne")validateManualIdentityIds(operation["arguments"]);
-        for(const auto& operation:operations){auto args=operation["arguments"];args["deferSnapshot"]=true;executeWorkspaceCommand(jsonStringOr(operation,"command"),args);}
-        return workspaceSnapshot(false,json::object(),nullptr,jsonBoolOr(arguments,"refreshNativeArtwork",false));
+        json launchSave;
+        for(const auto& operation:operations) {
+            const auto action=jsonStringOr(operation,"command");
+            auto args=operation["arguments"];args["deferSnapshot"]=true;
+            auto receipt=executeWorkspaceCommand(action,args,action=="saveLaunchConfiguration"?backgroundJob:nullptr);
+            if(action=="saveLaunchConfiguration")launchSave=std::move(receipt);
+        }
+        auto result=workspaceSnapshot(false,json::object(),nullptr,jsonBoolOr(arguments,"refreshNativeArtwork",false));
+        if(launchSave.is_object())result["launchSave"]=std::move(launchSave);
+        return result;
     }
     if(command=="mediaImport"){ymcc::media::Store store(g_dataRoot);return describeWorkspaceMediaEntry(store,store.publish(workspaceLibraryMediaArguments(arguments),fs::path(toWide(jsonStringOr(arguments,"source"))),true));}
     if (command == "steamAccounts") {
@@ -4866,7 +5575,8 @@ static json executeWorkspaceCommand(
         return readSteamAccounts(roots);
     }
     if (command == "steamCommitPreflight") {
-        const auto facts=ymcc::steaminfo::read(ymcc::steaminfo::Presence);
+        const auto facts=steamReadWitness ? ymcc::steaminfo::readPresenceForDelivery(*steamReadWitness)
+                                         : ymcc::steaminfo::read(ymcc::steaminfo::Presence);
         if(!facts.available||facts.presence<0)throw std::runtime_error("无法从 YMCC Steam 层确认运行状态，请重新检测");
         const bool running=facts.presence==1;
         return json{{"steamRunning",running},{"steamPath",facts.processPath},{"steamClient",steamActionClient(facts)},
@@ -4913,7 +5623,7 @@ static json executeWorkspaceCommand(
         return workspaceSnapshot(false);
     }
     if (command == "plan") {
-        setSteamTarget(arguments);
+        if (!arguments.empty()) setSteamTarget(arguments);
         return workspaceSnapshot(true, arguments);
     }
     if (command == "prepare") {
@@ -4928,6 +5638,8 @@ static json executeWorkspaceCommand(
     }
     if (command == "commit") {
         std::lock_guard<std::mutex> steamOperationLock(g_steamOperationMutex);
+        if(jsonBoolOr(arguments,"updateVbsLaunch",false)&&jsonArrayOr(arguments,"selectedGameDirectories").size()!=1)
+            throw std::runtime_error("更新启动文件只允许选中一张游戏卡片");
         setSteamTarget(arguments);
         const auto target = arguments;
         const bool forceClose = jsonBoolOr(target, "forceCloseSteam", false);
@@ -4939,50 +5651,212 @@ static json executeWorkspaceCommand(
             completed = commitToAllSteamAccounts(target);
         } else {
             std::vector<std::wstring> workerArguments = {L"--commit-add-library-to-steam", L"--confirm-steam-closed"};
+            if(jsonBoolOr(target,"updateVbsLaunch",false))workerArguments.push_back(L"--update-vbs-launch");
             const auto targetArguments = steamTargetArguments(target);
             workerArguments.insert(workerArguments.end(), targetArguments.begin(), targetArguments.end());
             workerArguments.push_back(L"--output");
             workerArguments.push_back(workspacePlanPath().wstring());
             completed = readSteamAddCompletion(runWorker(workerArguments), workspacePlanPath(), target);
         }
-        // Use this invocation's verified completion even if its requested
-        // output remained stale and an original account receipt was needed.
-        auto snapshot = workspaceSnapshot(false, target);
+        // Use this invocation's verified completion even if the requested
+        // output remained stale. Other accounts must not change this view.
+        const auto* display = jsonBoolOr(completed,"displayAccountCompletionConfirmed",true) ? &completed : nullptr;
+        auto snapshot = workspaceSnapshot(false, target, nullptr, false, display);
         auto warning = jsonStringOr(completed,"accountCommitWarning");
         const auto readWarning = jsonStringOr(completed,"accountReadWarning");
         if (!readWarning.empty()) warning += (warning.empty() ? "" : "\n") + readWarning;
         if (!warning.empty()) snapshot["steamAccountWriteWarning"] = std::move(warning);
-        if (jsonBoolOr(completed,"displayAccountCompletionConfirmed",true)) {
-            attachArtworkPreviews(completed);
-            snapshot["steamPlan"] = std::move(completed);
-            snapshot["steamPlanSource"] = "verified-steam-add-completion";
-            snapshot["steamPlanError"] = nullptr;
-        } else {
-            // Keep receipts for other accounts out of the current account's card projection.
-            snapshot["steamAddCompletion"] = std::move(completed);
-        }
+        // The UI uses the raw receipt to report what was written, not the
+        // projected rows (which can be deduplicated or reclassified).
+        snapshot["steamAddCompletion"] = std::move(completed);
         return snapshot;
     }
     if (command == "refreshSteamArtwork") {
         std::lock_guard<std::mutex> steamOperationLock(g_steamOperationMutex);
+        if (arguments.contains("expectedArtworkPrimaries")) {
+            std::map<std::wstring, fs::path> captured;
+            const auto selected = jsonArrayOr(arguments, "selectedGameDirectories");
+            for (const auto& row : jsonArrayOr(arguments, "expectedArtworkPrimaries")) {
+                const fs::path directory(toWide(jsonStringOr(row, "gameDirectory")));
+                const fs::path executable(toWide(jsonStringOr(row, "primaryExecutable")));
+                if (!directory.is_absolute() || !executable.is_absolute() ||
+                    !captured.emplace(normalizedPathKey(directory), executable).second)
+                    throw std::runtime_error("无法确认批量同步素材的游戏主程序。");
+            }
+            std::set<std::wstring> selectedKeys;
+            for (const auto& row : selected) if (row.is_string())
+                selectedKeys.insert(normalizedPathKey(fs::path(toWide(row.get<std::string>()))));
+            if (arguments.contains("expectedPrimaryExecutable") || captured.empty() || captured.size() != selected.size() ||
+                selectedKeys.size() != selected.size() || !std::all_of(captured.begin(), captured.end(), [&](const auto& item) {
+                    return selectedKeys.contains(item.first);
+                })) throw std::runtime_error("批量同步素材的游戏选择已变化，请刷新后重试。");
+            const auto library = readJson(g_dataRoot / L"state" / L"library-scan.json", json::object());
+            for (const auto& game : jsonArrayOr(library, "games")) {
+                const auto key = normalizedPathKey(fs::path(toWide(jsonStringOr(game, "gameDirectory"))));
+                if (!selectedKeys.contains(key)) continue;
+                const auto expected = captured.find(key);
+                if (expected == captured.end() || isNativeSteamRecord(game) ||
+                    !samePath(expected->second, fs::path(toWide(jsonStringOr(game, "primaryExecutable")))))
+                    throw std::runtime_error("游戏主程序或记录已变化，请刷新卡片后再同步素材。");
+                captured.erase(expected);
+            }
+            if (!captured.empty()) throw std::runtime_error("游戏记录已变化，请刷新卡片后再同步素材。");
+        }
+        if (arguments.contains("expectedPrimaryExecutable")) {
+            const auto selected = jsonArrayOr(arguments, "selectedGameDirectories");
+            const fs::path expected(toWide(jsonStringOr(arguments, "expectedPrimaryExecutable")));
+            const fs::path directory(selected.size() == 1 && selected.front().is_string()
+                ? toWide(selected.front().get<std::string>()) : std::wstring{});
+            if (!expected.is_absolute() || !directory.is_absolute())
+                throw std::runtime_error("无法确认要同步素材的游戏卡片。");
+            const auto library = readJson(g_dataRoot / L"state" / L"library-scan.json", json::object());
+            bool matched = false;
+            for (const auto& game : jsonArrayOr(library, "games")) {
+                if (!samePath(directory, fs::path(toWide(jsonStringOr(game, "gameDirectory"))))) continue;
+                if (matched || isNativeSteamRecord(game) ||
+                    !samePath(expected, fs::path(toWide(jsonStringOr(game, "primaryExecutable")))))
+                    throw std::runtime_error("游戏主程序或记录已变化，请刷新卡片后再同步素材。");
+                matched = true;
+            }
+            if (!matched) throw std::runtime_error("游戏记录已变化，请刷新卡片后再同步素材。");
+        }
         setSteamTarget(arguments);
         const auto target = arguments;
         const bool forceClose = jsonBoolOr(target, "forceCloseSteam", false);
         if (forceClose) closeSteamForShortcutCommit(target);
         // Success and failure both leave Steam closed; the user owns the next launch.
         const auto completed = refreshArtworkForAllSteamAccounts(target);
-        auto snapshot = workspaceSnapshot(true, target);
-        snapshot["steamAccountWriteWarning"] = jsonStringOr(completed,"accountReadWarning");
+        auto snapshot = workspaceSnapshotAfterSteamWrite(target);
+        auto warning = jsonStringOr(completed, "accountReadWarning");
+        const auto commitWarning = jsonStringOr(completed, "accountCommitWarning");
+        if (!commitWarning.empty()) warning += (warning.empty() ? "" : "\n") + commitWarning;
+        size_t files = 0, missing = 0, ambiguous = 0, unconfirmedCovers = 0, unconfirmedHorizontal = 0,
+            unconfirmedWallpapers = 0, blockedCards = 0;
+        std::set<std::wstring> checkedArtwork;
+        bool unrecognizedArtworkResult = false;
+        for (const auto& account : jsonArrayOr(completed, "accountResults")) {
+            files += account.value("artworkFilesActivated", size_t{});
+            for (const auto& item : jsonArrayOr(account, "items")) {
+                const auto status = jsonStringOr(item, "status");
+                if (status == "no-artwork-change") {
+                    const fs::path directory(toWide(jsonStringOr(item, "gameDirectory")));
+                    if (directory.is_absolute()) checkedArtwork.insert(normalizedPathKey(directory));
+                } else if (status != "not-in-steam") unrecognizedArtworkResult = true;
+                if (status == "ambiguous-card") ++ambiguous;
+                const auto required = jsonArrayOr(item, "unresolvedRequiredArtworkSlots");
+                const auto blocked = jsonArrayOr(item, "blockedArtworkSlots");
+                if (!blocked.empty()) ++blockedCards;
+                const auto unresolved = [&](const char* slot) {
+                    return std::find(required.begin(), required.end(), slot) != required.end() &&
+                        std::find(blocked.begin(), blocked.end(), slot) == blocked.end();
+                };
+                if (unresolved("cover")) ++unconfirmedCovers;
+                if (jsonBoolOr(item, "unconfirmedHorizontalArtwork")) ++unconfirmedHorizontal;
+                if (unresolved("wallpaper")) ++unconfirmedWallpapers;
+                if ((status == "missing-artwork" && required.empty() && blocked.empty()) || !jsonArrayOr(item, "unusableArtworkSlots").empty()) ++missing;
+            }
+        }
+        const auto appendWarning = [&](const std::string& message) {
+            if (!warning.empty()) warning += '\n';
+            warning += message;
+        };
+        if (ambiguous) appendWarning("有 " + std::to_string(ambiguous) + " 张旧卡无法唯一匹配，未改动。");
+        if (unconfirmedCovers) appendWarning("仍有 " + std::to_string(unconfirmedCovers) + " 张 Steam 卡片未确认有可用竖版封面。");
+        if (unconfirmedHorizontal) appendWarning("仍有 " + std::to_string(unconfirmedHorizontal) + " 张 Steam 卡片的横版封面未确认完整。");
+        if (unconfirmedWallpapers) appendWarning("仍有 " + std::to_string(unconfirmedWallpapers) + " 张 Steam 卡片未确认有可用详情背景。");
+        if (blockedCards) appendWarning("有 " + std::to_string(blockedCards) + " 张 Steam 卡片的旧素材暂时无法读取，已保留原文件。可读取后可再次修复。");
+        if (missing) appendWarning("有 " + std::to_string(missing) + " 张卡的部分素材缺失或无法读取，未用坏图覆盖。");
+        const bool viewStale = jsonBoolOr(snapshot, "readOnly") ||
+            !snapshot.contains("steamPlanError") || !snapshot["steamPlanError"].is_null();
+        const bool partial = jsonBoolOr(completed, "partialSteamAccounts", false);
+        const auto selected = jsonArrayOr(target, "selectedGameDirectories");
+        const bool alreadyCurrent = !files && warning.empty() && !viewStale && !partial && !unrecognizedArtworkResult && !selected.empty() &&
+            jsonBoolOr(completed, "committed") && std::all_of(selected.begin(), selected.end(), [&](const json& directory) {
+                return directory.is_string() && checkedArtwork.contains(normalizedPathKey(fs::path(toWide(directory.get<std::string>()))));
+            });
+        if (!files && !alreadyCurrent && warning.empty()) appendWarning("在已检查的账户中没有可修复的原卡素材，未修改 Steam 文件。");
+        if (viewStale) appendWarning("游戏库列表刷新未确认，请刷新列表核对，勿重复修复。");
+        snapshot["steamAccountWriteWarning"] = std::move(warning);
+        snapshot["steamArtworkFilesRepaired"] = files;
+        snapshot["steamArtworkAlreadyCurrent"] = alreadyCurrent;
+        snapshot["steamArtworkCoverageIncomplete"] = unconfirmedCovers != 0 || unconfirmedHorizontal != 0 || unconfirmedWallpapers != 0 ||
+            blockedCards != 0 || missing != 0 || ambiguous != 0;
+        snapshot["steamArtworkPartial"] = partial;
+        snapshot["steamArtworkViewStale"] = viewStale;
         return snapshot;
     }
     if (command == "deleteFromSteam") {
         std::lock_guard<std::mutex> steamOperationLock(g_steamOperationMutex);
-        setSteamTarget(arguments);
         const auto target = arguments;
+        const bool fromEditor = target.contains("expectedPrimaryExecutable");
+        const bool confirmedBatch = target.contains("expectedDeletePrimaries");
+        if (confirmedBatch && jsonStringOr(target, "selectionMode") != "all-steam-accounts")
+            throw std::runtime_error("无法确认批量移出范围，请重新选择游戏。");
+        const auto expectedPrimary = fs::path(toWide(jsonStringOr(target, "expectedPrimaryExecutable")));
+        fs::path editorDirectory;
+        if (fromEditor) {
+            const auto selected = jsonArrayOr(target, "selectedGameDirectories");
+            if (jsonStringOr(target, "selectionMode") != "all-steam-accounts" || selected.size() != 1 ||
+                !selected.front().is_string() || !expectedPrimary.is_absolute())
+                throw std::runtime_error("无法确认要移出的 Steam 卡片，请重新打开卡片。");
+            editorDirectory = fs::path(toWide(selected.front().get<std::string>()));
+            const auto inventory = readJson(g_dataRoot / L"state" / L"library-scan.json", json::object());
+            json game;
+            for (const auto& row : jsonArrayOr(inventory, "games")) {
+                if (!samePath(fs::path(toWide(jsonStringOr(row, "gameDirectory"))), editorDirectory)) continue;
+                if (!game.is_null()) throw std::runtime_error("游戏目录存在多条记录，未移出 Steam。");
+                game = row;
+            }
+            if (!editorDirectory.is_absolute() || game.is_null() || isNativeSteamRecord(game) ||
+                !samePath(expectedPrimary, fs::path(toWide(jsonStringOr(game, "primaryExecutable")))))
+                throw std::runtime_error("游戏记录已变化或不支持移出 Steam，请刷新后重试。");
+        } else {
+            setSteamTarget(target);
+        }
         if (target.value("selectionMode", std::string{}) == "all-steam-accounts") {
-            const auto completed = deleteFromAllSteamAccounts(target);
-            auto snapshot = workspaceSnapshot(true, target);
-            snapshot["steamAccountWriteWarning"] = jsonStringOr(completed,"accountReadWarning");
+            const auto completed = deleteFromAllSteamAccounts(target, fromEditor, [&] {
+                // Plan all accounts before asking Steam to exit. The Worker
+                // revalidates each source after Steam has actually exited.
+                if (fromEditor || confirmedBatch) closeSteamForShortcutCommit(
+                    jsonBoolOr(target, "forceCloseSteam", false) ? target : json::object());
+            });
+            auto snapshot = workspaceSnapshotAfterSteamWrite(target);
+            auto warning = jsonStringOr(completed, "accountReadWarning");
+            const auto summaryWarning = jsonStringOr(completed, "accountCommitWarning");
+            if (!summaryWarning.empty()) warning += (warning.empty() ? "" : "\n") + summaryWarning;
+            {
+                const auto plan = jsonObjectOr(snapshot, "steamPlan");
+                const auto rows = jsonArrayOr(plan, "items");
+                const auto selected = jsonArrayOr(target, "selectedGameDirectories");
+                std::map<std::wstring, fs::path> capturedPrimaries;
+                if (fromEditor) capturedPrimaries.emplace(normalizedPathKey(editorDirectory), expectedPrimary);
+                for (const auto& capture : jsonArrayOr(target, "expectedDeletePrimaries")) {
+                    capturedPrimaries.emplace(normalizedPathKey(fs::path(toWide(jsonStringOr(capture, "gameDirectory")))),
+                        fs::path(toWide(jsonStringOr(capture, "primaryExecutable"))));
+                }
+                const bool partial = jsonBoolOr(completed, "partialSteamAccounts");
+                const bool viewStale = partial || jsonBoolOr(snapshot, "readOnly") || jsonBoolOr(snapshot, "steamPlanCacheOnly") ||
+                    jsonStringOr(snapshot, "steamPlanSource") == "local-scrape-fallback" || !snapshot.contains("steamPlanError") ||
+                    !snapshot["steamPlanError"].is_null() || !jsonBoolOr(plan, "ownershipConfirmed", true) ||
+                    std::any_of(selected.begin(), selected.end(), [&](const json& directory) {
+                        if (!directory.is_string()) return true;
+                        const fs::path wanted(toWide(directory.get<std::string>()));
+                        const auto key = normalizedPathKey(wanted);
+                        const auto expected = capturedPrimaries.find(key);
+                        if ((fromEditor || confirmedBatch) && expected == capturedPrimaries.end()) return true;
+                        size_t matches = 0;
+                        for (const auto& row : rows) {
+                            if (normalizedPathKey(fs::path(toWide(jsonStringOr(row, "gameDirectory")))) != key) continue;
+                            if (++matches > 1 || steamPlanItemAlreadyOwned(row) || steamPlanItemShortcutConflict(row) ||
+                                (expected != capturedPrimaries.end() && !samePath(expected->second, fs::path(toWide(jsonStringOr(row, "primaryExecutable")))))) return true;
+                        }
+                        return matches != 1;
+                    });
+                snapshot["steamRemovalPartial"] = partial;
+                snapshot["steamRemovalViewStale"] = viewStale;
+                if (viewStale) warning += (warning.empty() ? "" : "\n") + std::string("游戏库状态尚未确认更新，请重新打开或刷新游戏库核对。");
+            }
+            snapshot["steamAccountWriteWarning"] = std::move(warning);
             return snapshot;
         }
         std::vector<std::wstring> workerArguments = {L"--commit-delete-library-from-steam", L"--confirm-steam-closed"};
@@ -5152,6 +6026,46 @@ static json executeWorkspaceCommand(
     if (command == "removeGame") {
         const auto directory = toWide(jsonStringOr(arguments, "gameDirectory"));
         if (directory.empty()) throw std::runtime_error("游戏目录不能为空");
+        const bool fromCard = jsonBoolOr(arguments, "fromLibraryCard", false);
+        const auto expected = arguments.find("expectedPrimaryExecutable");
+        if (fromCard && (!fs::path(directory).is_absolute() || expected == arguments.end() || !expected->is_string()))
+            throw std::runtime_error("无法确认要删除的游戏库记录，请刷新后重试。");
+        std::lock_guard<std::mutex> steamOperationLock(g_steamOperationMutex);
+        const bool combined = jsonBoolOr(arguments, "removeSteamShortcut", false);
+        if (combined) {
+            const fs::path selectedDirectory(directory);
+            const fs::path expectedPrimary(toWide(jsonStringOr(arguments, "expectedPrimaryExecutable")));
+            const auto config = readJson(g_dataRoot / L"config" / L"library-config.json", json::object());
+            const auto manual = jsonArrayOr(config, "manualGameDirectories");
+            const bool configured = std::any_of(manual.begin(), manual.end(), [&](const json& row) {
+                const auto path = row.is_string() ? row.get<std::string>() :
+                    jsonStringOr(row, "path", jsonStringOr(row, "gameDirectory"));
+                return !path.empty() && samePath(fs::path(toWide(path)), selectedDirectory);
+            });
+            const auto inventory = readJson(g_dataRoot / L"state" / L"library-scan.json", json::object());
+            json game;
+            for (const auto& row : jsonArrayOr(inventory, "games")) {
+                if (!samePath(fs::path(toWide(jsonStringOr(row, "gameDirectory"))), selectedDirectory)) continue;
+                if (!game.is_null()) throw std::runtime_error("游戏目录存在多个记录，未移除；请刷新游戏库。");
+                game = row;
+            }
+            if (!selectedDirectory.is_absolute() || !expectedPrimary.is_absolute() || (!configured && !fromCard) || game.is_null() ||
+                isNativeSteamRecord(game) || !samePath(fs::path(toWide(jsonStringOr(game, "primaryExecutable"))), expectedPrimary))
+                throw std::runtime_error("当前游戏记录已变化或不支持移除 Steam 快捷方式，未移除；请刷新游戏库。");
+            // The existing deletion plan still needs the inventory row. Do
+            // not remove it until every readable account verifies the result.
+            const bool forceClose = jsonBoolOr(arguments, "forceCloseSteam", false);
+            try {
+                if (!forceClose && hostSteamRunning()) throw std::runtime_error("Steam 正在运行，请重新确认同时移除。");
+                deleteFromAllSteamAccounts({{"selectedGameDirectories", json::array({toUtf8(directory)})},
+                    {"expectedPrimaryExecutable", toUtf8(expectedPrimary.wstring())}}, true, [&] {
+                    if (forceClose) closeSteamForShortcutCommit(arguments);
+                    else if (hostSteamRunning()) throw std::runtime_error("Steam 在删除前启动，请重新确认同时移除。");
+                });
+            } catch (const std::exception& error) {
+                throw std::runtime_error(std::string(error.what()) + "\n自定义游戏库记录仍保留，可修复后重试。");
+            }
+        }
         {
             // A confirmed removal owns its deleted choices. Keep late manual
             // results outside that interval, then retire exactly the jobs whose
@@ -5162,7 +6076,17 @@ static json executeWorkspaceCommand(
             const auto before = jsonObjectOr(readJson(overridesPath, json::object()), "items");
             const auto inventoryPath = g_dataRoot / L"state" / L"library-scan.json";
             const auto beforeInventory = readJson(inventoryPath, json::object());
-            requireSuccess(runWorker({L"--remove-library-game", L"--game-dir", directory}));
+            std::vector<std::wstring> remove{L"--remove-library-game", L"--game-dir", directory};
+            if (fromCard || combined) {
+                remove.push_back(L"--expected-primary");
+                remove.push_back(toWide(expected->get<std::string>()));
+            }
+            try {
+                requireSuccess(runWorker(remove));
+            } catch (const std::exception& error) {
+                if (!combined) throw;
+                throw std::runtime_error("Steam 快捷方式已确认移除，但本地记录删除未确认。请刷新核对本地记录，无需再次从 Steam 移除。\n" + std::string(error.what()));
+            }
             const auto after = jsonObjectOr(readJson(overridesPath, json::object()), "items");
             const auto afterInventory = readJson(inventoryPath, json::object());
             std::set<std::string> retainedKeys, candidates;
@@ -5197,8 +6121,25 @@ static json executeWorkspaceCommand(
                 cancelBackgroundJobs(g_scrapeQueueJobs, "library-item|" + executableKey);
             }
         }
-        requireSuccess(runWorker(libraryScanWorkerArguments(true)));
-        return workspaceSnapshot(true);
+        if (!combined) {
+            requireSuccess(runWorker(libraryScanWorkerArguments(true)));
+            return workspaceSnapshot(true);
+        }
+        // Both deletes have completed. A failed rescan must not turn this into
+        // a writable retry; return a local view and reconcile Steam read-only.
+        try {
+            requireSuccess(runWorker(libraryScanWorkerArguments(true)));
+            return workspaceSnapshot(true);
+        } catch (const std::exception& error) {
+            json next;
+            try { next = workspaceSnapshot(false); }
+            catch (const std::exception&) {
+                next = {{"dataRoot", toUtf8(g_dataRoot.wstring())}, {"steamWriteViewUnavailable", true}};
+            }
+            next["steamRemovalViewStale"] = true;
+            next["steamPlanError"] = error.what();
+            return next;
+        }
     }
     if (command == "backup") {
         requireSuccess(runWorker({L"--backup-library-data"}));
@@ -5292,6 +6233,77 @@ static json executeWorkspaceCommand(
         requireSuccess(runWorker({L"--set-library-bucket", L"--game-dir", directory, L"--bucket", bucket}));
         return jsonBoolOr(arguments,"deferSnapshot",false)?json{{"saved",true}}:workspaceSnapshot(false);
     }
+    if (command=="mediaSearchConsoleVideos" || command=="mediaDownloadConsoleVideo") {
+        namespace console=custom_steam_library::console_video;
+        using namespace ymcc::media;
+        const auto exe=jsonStringOr(arguments,"executable");
+        const auto path=fs::path(toWide(exe));
+        const auto libraryTarget=workspaceLibraryMediaArguments({{"executable",exe}});
+        const auto key="exe-"+digestKey(normalized(exe));
+        Store store(g_dataRoot);
+        const auto requireLocal=[&](const json& current,const console::Game& game){
+            std::error_code ec;
+            if(!path.is_absolute()||_wcsicmp(path.extension().c_str(),L".exe")!=0||
+               !console::gameLauncher(game,toUtf8(path.stem().wstring()))||
+               !fs::is_regular_file(custom_steam_library::ioPath(path),ec)||ec||
+               current.value("key",std::string{})!=key||current.value("appId",int64_t{})!=0||
+               current.value("deleted",false)||stringField(current,"status")=="ambiguous"||
+               (!stringField(current,"executable").empty()&&normalized(stringField(current,"executable"))!=normalized(exe)))
+                throw std::runtime_error("该素材需要游戏独立启动程序，不能绑定到通用模拟器或其他游戏");
+        };
+        auto* cancelFlag=backgroundJob?&backgroundJob->cancelRequested:&g_cancelRequested;
+        const auto catalogPath=g_dataRoot/L"cache"/L"jobs"/L"console-video-search"/wide(key+".json");
+        if(command=="mediaSearchConsoleVideos"){
+            const auto query=jsonStringOr(arguments,"query");
+            if(query.size()>256)throw std::runtime_error("游戏名称过长");
+            auto result=console::candidates(query);
+            const auto* game=console::match(query);
+            Lock lock(g_dataRoot);
+            if(cancelFlag->load())throw std::runtime_error("media-download-cancelled");
+            // No-result searches retire the old catalog, not the saved wallpaper.
+            std::error_code removeError;
+            fs::remove(custom_steam_library::ioPath(catalogPath),removeError);
+            if(removeError)throw std::runtime_error("无法更新动态壁纸候选，请重试");
+            if(!game)return result;
+            auto current=store.resolve(libraryTarget);
+            requireLocal(current,*game);
+            if(!current.value("bindingRevision",uint64_t{})){
+                auto seed=libraryTarget;seed["name"]=game->title;
+                current=store.registerEntry(seed);
+                requireLocal(current,*game);
+            }
+            result["source"]="console";result["searchToken"]=randomId();result["entryKey"]=key;
+            result["bindingRevision"]=current["bindingRevision"];result["createdAt"]=now();
+            atomicWrite(catalogPath,result);
+            result["entry"]=describeWorkspaceMediaEntry(store,current);
+            return result;
+        }
+        // Explicit on-demand downloads share the existing artwork worker lane.
+        // Do not queue native/console work on the Steam AppID inventory.
+        static std::mutex consoleTransfer;
+        std::unique_lock transfer(consoleTransfer,std::try_to_lock);
+        if(!transfer)throw std::runtime_error("另一项主机壁纸正在下载，请稍后重试");
+        const auto authorize=[&](){
+            if(cancelFlag->load())throw std::runtime_error("media-download-cancelled");
+            auto current=store.resolve(libraryTarget);
+            const auto& offer=console::select(current,ymcc::media::read(catalogPath),arguments,now());
+            requireLocal(current,offer.game);
+            return std::pair{std::move(current),&offer};
+        };
+        const auto admitted=authorize();
+        struct TemporaryVideo {
+            fs::path path;
+            ~TemporaryVideo(){std::error_code ec;fs::remove(custom_steam_library::ioPath(path),ec);}
+        } staged{catalogPath.parent_path()/wide(randomId()+".mp4")};
+        auto* activeProcess=backgroundJob?&backgroundJob->activeProcess:&g_activeProcess;
+        requireSuccess(runWorkerBounded({L"--download-console-wallpaper",wide(std::string(admitted.second->id)),staged.path.wstring()},
+                                        kArtworkWorkerTimeoutMs,cancelFlag,activeProcess));
+        Lock lock(g_dataRoot);
+        auto latest=authorize();
+        latest.first["demandConsumer"]="library";
+        latest.first["slot"]="dynamic";
+        return describeWorkspaceMediaEntry(store,store.publish(latest.first,staged.path,true));
+    }
     if(command=="mediaSearchVideos"){
         auto store=ymcc::media::Store(g_dataRoot);const auto entry=store.resolve(arguments);const auto app=entry.value("appId",int64_t{0});
         ymcc::media::requireVideoIdentity(store,entry,arguments);
@@ -5342,12 +6354,19 @@ static json executeWorkspaceCommand(
         const auto executableText = jsonStringOr(arguments, "executable");
         const auto url = jsonStringOr(arguments, "url");
         const auto type = jsonStringOr(arguments, "type", "cover");
-        if (executableText.empty() || url.empty()) throw std::runtime_error("缺少素材候选或游戏主程序");
+        if (url.empty()) throw std::runtime_error("缺少素材候选");
         if (type != "cover" && type != "long" && type != "wallpaper") throw std::runtime_error("素材类型不受支持");
-        const fs::path executable = fs::path(toWide(executableText));
-        if (!fs::is_regular_file(executable)) throw std::runtime_error("游戏主程序不存在");
+        std::string cacheKey;
+        if (arguments.contains("nativeSteamAppId")) {
+            if (type == "wallpaper") throw std::runtime_error("此原生 Steam 入口只适用于封面");
+            cacheKey = "native_" + std::to_string(nativeSteamAppIdFromRecord(requireNativeCoverRecord(arguments)));
+        } else {
+            const fs::path executable = fs::path(toWide(executableText));
+            if (!fs::is_regular_file(executable)) throw std::runtime_error("游戏主程序不存在");
+            cacheKey = artworkGameKey(executable);
+        }
         const auto output = g_dataRoot / L"cache" / L"artwork-search" /
-            toWide(artworkGameKey(executable) + "-" + type + "-" + std::to_string(unixTimeMsHost()) + ".jpg");
+            toWide(cacheKey + "-" + type + "-" + std::to_string(unixTimeMsHost()) + ".jpg");
         auto* cancelFlag = backgroundJob ? &backgroundJob->cancelRequested : &g_cancelRequested;
         auto* activeProcess = backgroundJob ? &backgroundJob->activeProcess : &g_activeProcess;
         const auto result = runWorkerBounded({L"--download-artwork", L"--url", toWide(url), L"--type", toWide(type), L"--output", output.wstring()}, kArtworkWorkerTimeoutMs, cancelFlag, activeProcess);
@@ -5373,16 +6392,19 @@ static json executeWorkspaceCommand(
         if (!GetOpenFileNameW(&dialog)) return json{{"cancelled", true}};
         return json{{"cancelled", false}, {"path", toUtf8(fileName)}};
     }
-    if (command == "pickExecutable") {
+    if (command == "pickExecutable" || command == "pickLaunchFile") {
         wchar_t fileName[32768]{};
         OPENFILENAMEW dialog{};
         dialog.lStructSize = sizeof(dialog);
         dialog.hwndOwner = g_window;
         dialog.lpstrFile = fileName;
         dialog.nMaxFile = static_cast<DWORD>(std::size(fileName));
-        dialog.lpstrFilter = L"游戏主程序\0*.exe\0所有文件\0*.*\0";
+        dialog.lpstrFilter = command=="pickLaunchFile"?L"所有文件\0*.*\0可执行程序、脚本和快捷方式\0*.exe;*.com;*.bat;*.cmd;*.vbs;*.vbe;*.lnk\0":L"游戏主程序\0*.exe\0所有文件\0*.*\0";
         dialog.nFilterIndex = 1;
+        const auto initial=fs::path(toWide(jsonStringOr(arguments,"gameDirectory")));
+        if(command=="pickLaunchFile"&&workspaceLaunch::absolutePath(initial))dialog.lpstrInitialDir=initial.c_str();
         dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if(command=="pickLaunchFile")dialog.Flags |= OFN_NODEREFERENCELINKS;
         if (!GetOpenFileNameW(&dialog)) return json{{"cancelled", true}};
         return json{{"cancelled", false}, {"path", toUtf8(fileName)}};
     }
@@ -5427,9 +6449,9 @@ static json executeWorkspaceCommand(
     if (command == "saveArtworkOverride") {
         std::lock_guard<std::mutex> boundaryLock(g_taskBoundaryMutex);
         const auto executableText = jsonStringOr(arguments, "executable");
-        if (executableText.empty()) throw std::runtime_error("缺少游戏主程序路径");
+        const bool nativeCover = arguments.contains("nativeSteamAppId");
         const fs::path executable = fs::path(toWide(executableText));
-        if (!fs::is_regular_file(executable)) throw std::runtime_error("游戏主程序不存在");
+        if (!nativeCover && !fs::is_regular_file(executable)) throw std::runtime_error("游戏主程序不存在");
         const auto coverPath = jsonStringOr(arguments, "coverPath");
         const auto longPath = jsonStringOr(arguments, "longPath");
         const auto wallpaperPath = jsonStringOr(arguments, "wallpaperPath");
@@ -5439,14 +6461,16 @@ static json executeWorkspaceCommand(
         if (coverPath.empty() && longPath.empty() && wallpaperPath.empty() && !clearCover && !clearLong && !clearWallpaper) {
             throw std::runtime_error("没有需要保存的素材变更");
         }
-        const auto nativeRecord = nativeSteamRecordForExecutable(executable);
+        if (nativeCover && (!wallpaperPath.empty() || clearWallpaper))
+            throw std::runtime_error("此原生 Steam 入口只适用于封面");
+        const auto nativeRecord = nativeCover ? std::optional<json>{requireNativeCoverRecord(arguments)} : nativeSteamRecordForExecutable(executable);
         NativeSteamArtworkTarget nativeTarget;
         const bool isNativeSteam = nativeRecord.has_value();
         if (isNativeSteam) {
             if (hostSteamRunning()) {
                 throw std::runtime_error("原生 Steam 素材写入需要先关闭 Steam；请先退出 Steam 后再保存编辑内容");
             }
-            nativeTarget = locateNativeSteamArtworkTarget(executable);
+            nativeTarget = locateNativeSteamArtworkTarget(*nativeRecord);
             if (nativeTarget.appId <= 0 || nativeTarget.grids.empty()) {
                 throw std::runtime_error("未找到原生 Steam 的本地 grid 目录；请先登录 Steam 后重试");
             }
@@ -5463,10 +6487,20 @@ static json executeWorkspaceCommand(
         if (!overrides.is_object()) overrides = json::object();
         overrides["schemaVersion"] = 1;
         if (!overrides.contains("items") || !overrides["items"].is_object()) overrides["items"] = json::object();
-        const auto key = toUtf8(normalizedPathKey(executable));
-        auto& item = overrides["items"][key];
-        if (!item.is_object()) item = json::object();
-        const auto cacheKey = artworkGameKey(executable);
+        const auto nativeKey = std::to_string(nativeTarget.appId);
+        const auto key = nativeCover ? nativeKey : toUtf8(normalizedPathKey(executable));
+        auto& items = overrides[nativeCover ? "nativeCovers" : "items"];
+        if (!items.is_object()) items = json::object();
+        const auto existing = items.find(key);
+        if (existing == items.end() || !existing->is_object()) {
+            // Materialize the previous record before changing only the requested slots.
+            auto prior = nativeCover ? json::object() : manualArtworkOverrideForExecutable(overrides, executableText);
+            // Leave legacy launch values to the conflict-aware launch resolver.
+            prior.erase("launchConfiguration");
+            items[key] = std::move(prior);
+        }
+        auto& item = items[key];
+        const auto cacheKey = nativeCover ? "native_" + nativeKey : artworkGameKey(executable);
         auto& artworkProtection = item["artworkProtection"];
         if (!artworkProtection.is_object()) artworkProtection = json::object();
         // A failed bundle must never overwrite an image referenced by the old
@@ -5532,7 +6566,26 @@ static json executeWorkspaceCommand(
             addNative("wallpaper", wallpaperPath, clearWallpaper);
         }
         if (artworkProtection.empty()) item.erase("artworkProtection");
-        if (item.empty()) overrides["items"].erase(key);
+        if (item.empty()) items.erase(key);
+        // If the same app later gets a primary EXE, an explicit save via the
+        // legacy route supersedes only the affected AppID-based cover slots.
+        if (isNativeSteam && !nativeCover) {
+            const auto byAppId = overrides.find("nativeCovers");
+            if (byAppId != overrides.end() && byAppId->is_object()) {
+                const auto prior = byAppId->find(nativeKey);
+                if (prior != byAppId->end() && prior->is_object()) {
+                    for (const auto& edit : nativeEdits) if (edit.type == "cover" || edit.type == "long") {
+                        prior->erase(edit.type);
+                        auto policy = prior->find("artworkProtection");
+                        if (policy != prior->end() && policy->is_object()) {
+                            policy->erase(edit.type);
+                            if (policy->empty()) prior->erase(policy);
+                        }
+                    }
+                    if (prior->empty()) byAppId->erase(prior);
+                }
+            }
+        }
         const auto persistArtwork = [&] {
             writeJsonWithLocalBackup(overridesPath, overrides, true, &pendingAssets.committed);
         };
@@ -5590,6 +6643,8 @@ static json executeWorkspaceCommand(
 struct AsyncResult {
     json message;
     bool refreshWatchers = false;
+    ULONGLONG steamPreflightDeadline = 0;
+    std::shared_ptr<const ymcc::steaminfo::DeliveryWitness> steamReadWitness;
 };
 
 static bool enqueueWorkspaceResult(std::unique_ptr<AsyncResult> result) noexcept {
@@ -5650,7 +6705,7 @@ static void joinHostBackgroundTasks() {
 
 // One delayed metadata pass per workspace session. No discovery/network worker
 // or OPT installation work is started by this path.
-static bool optiClientRunningForCatalog() {
+static bool optiClientRunningForCatalogToolhelp() {
     HostIoHandle snapshot{CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)};
     if (snapshot.value == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot verify OPT client process state");
     PROCESSENTRY32W entry{sizeof(entry)};
@@ -5663,6 +6718,18 @@ static bool optiClientRunningForCatalog() {
     } while (Process32NextW(snapshot.value, &entry));
     if (GetLastError() != ERROR_NO_MORE_FILES) throw std::runtime_error("Incomplete OPT client process enumeration");
     return false;
+}
+
+static bool optiClientRunningForCatalog() {
+    using namespace ymcc::processInventory;
+    // Every check, including the write barriers, needs a fresh name census.
+    const auto snapshot = read(resolveQuery(), currentTime, 0, false);
+    if (snapshot && snapshot->status == Status::Unavailable) return optiClientRunningForCatalogToolhelp();
+    if (!snapshot || snapshot->status != Status::Complete)
+        throw std::runtime_error("Cannot verify OPT client process state");
+    return std::any_of(snapshot->rows.begin(), snapshot->rows.end(), [](const Entry& row) {
+        return _wcsicmp(row.name.c_str(), L"OptiscalerClient.exe") == 0;
+    });
 }
 
 static std::string optiCatalogNewId() {
@@ -5705,9 +6772,13 @@ class OptiCatalogArtworkIndex {
     }
 public:
     explicit OptiCatalogArtworkIndex(std::function<bool()> cancelled,std::function<void()> checkpoint={}):cancelled_(std::move(cancelled)),checkpoint_(std::move(checkpoint)) {
-        check();const auto overrides=readJson(g_dataRoot/L"config"/L"manual-overrides.json",json::object());
+        check();const auto overrides=readArtworkOverrides();
         const auto overrideItems=jsonObjectOr(overrides,"items");
-        for(const auto& [exe,item]:overrideItems.items()){check();manual_.try_emplace(key(exe),item);}
+        for(const auto& [exe,item]:overrideItems.items()){
+            check();const auto normalized=key(exe);
+            if(exe==normalized)manual_.insert_or_assign(normalized,item);
+            else manual_.try_emplace(normalized,item);
+        }
         native_=jsonObjectOr(readJson(nativeSteamArtworkCachePath(),json::object()),"items");
         for(const auto& item:jsonArrayOr(newestCachedSteamPlan(true).document,"items")){
             check();plan_.try_emplace(key(jsonStringOr(item,"primaryExecutable")),item);}
@@ -5716,6 +6787,10 @@ public:
         check();const auto exe=key(candidate.executablePath);
         const auto manual=manual_.find(exe);const auto override=manual==manual_.end()?json::object():manual->second;
         const auto protection=jsonObjectOr(override,"artworkProtection");
+        const auto isExportable = [&](const json& artwork, const char* type, bool preview) {
+            return !jsonBoolOr(artwork, "previewOnlyManualFallback", false) &&
+                (!artwork.contains("manualRecovery") || custom_steam_library::config::manualArtworkRecoveryMatchesSelection(artwork, override, type, preview));
+        };
         // Preserve deliberate cover deletions; a local horizontal image is the
         // existing fallback and is considered only when its own slot permits it.
         for(const auto& [slot,type]:{std::pair{"cover","tall"},{"long","long"}}) {
@@ -5728,7 +6803,8 @@ public:
             } else {
                 const auto record=plan_.find(exe);
                 if(record!=plan_.end()) {
-                    source=hostManifestArtworkSource(jsonObjectOr(jsonObjectOr(record->second,"artworkPreview"),type));
+                    const auto preview=jsonObjectOr(jsonObjectOr(record->second,"artworkPreview"),type);
+                    if(jsonStringOr(preview,"provider")!="steam-grid-existing" && isExportable(preview, type, true))source=hostManifestArtworkSource(preview);
                     const auto path=jsonStringOr(record->second,"artworkManifest");
                     if(!path.empty()&&!manifests_.contains(exe)) {
                         const auto manifest=readJson(fs::path(toWide(path)),json::object());
@@ -5737,31 +6813,18 @@ public:
                 }
                 if(source.empty()&&record!=plan_.end()) {
                     const auto& item=record->second;
-                    const auto shortId=jsonStringOr(item,"shortAppId"),gridText=jsonStringOr(item,"gridDirectory");
-                    if(!shortId.empty()&&std::all_of(shortId.begin(),shortId.end(),[](char c){return c>='0'&&c<='9';})) {
-                        const auto grid=fs::path(toWide(gridText));
-                        auto account=jsonStringOr(item,"accountId");
-                        if(account.empty()&&!grid.empty())account=toUtf8(grid.parent_path().parent_path().filename().wstring());
-                        const auto cache=g_dataRoot/L"cache"/L"existing-steam-artwork"/
-                            toWide(safeArtworkSegment(account.empty()?"steam":account)+"_"+safeArtworkSegment(shortId));
-                        // Exact known filenames only: retain existing Steam grid
-                        // fallback without copying/scanning all account images.
-                        for(const auto& folder:{cache,grid}) {
-                            if(folder.empty())continue;
-                            const auto stem=folder==cache?std::string(type):shortId+(std::string(type)=="tall"?"p":"");
-                            for(const auto* extension:{L".png",L".jpg",L".jpeg",L".webp",L".bmp",L".ico"}) {
-                                const auto file=folder/(toWide(stem)+extension);
-                                if(fs::is_regular_file(file)){source=file;break;}
-                            }
-                            if(!source.empty())break;
-                        }
+                    const auto shortId=joinedGridShortId(item);
+                    const auto grid=fs::path(toWide(jsonStringOr(item,"gridDirectory")));
+                    if(shortId&&grid.is_absolute()) {
+                        // Use the current original without reading or rebuilding the preview cache.
+                        if(const auto current=findJoinedGridArtwork(grid,shortId,type))source=current->first;
                     }
                 }
                 if(source.empty()) {
                     if(!manifests_.contains(exe))scanManifests();
                     const auto found=manifests_.find(exe);
                     if(found!=manifests_.end())for(const auto& art:jsonArrayOr(found->second,"artwork"))
-                        if(jsonBoolOr(art,"ok",false)&&jsonStringOr(art,"type")==type) {
+                        if(jsonBoolOr(art,"ok",false)&&jsonStringOr(art,"type")==type && isExportable(art, type, false)) {
                             source=hostManifestArtworkSource(art);if(!source.empty())break;
                         }
                 }
@@ -5772,7 +6835,7 @@ public:
     }
 };
 
-static bool optiNativePlanManifestMatches(const json& item, const fs::path& directory, int appId) {
+static bool nativeSteamManifestMatches(const json& item, const fs::path& directory, int appId) {
     using custom_steam_library::opti_catalog::absolutePath;
     using custom_steam_library::opti_catalog::pathKey;
     const auto manifest = jsonStringOr(item, "nativeSteamManifestPath",
@@ -6055,7 +7118,7 @@ static std::vector<custom_steam_library::opti_catalog::Candidate> optiCatalogCan
         auto directory=fs::path(toWide(candidate.installPath)).lexically_normal();
         if(directory.filename().empty())directory=directory.parent_path();
         std::error_code error;
-        if(!fs::is_directory(directory,error)||!optiNativePlanManifestMatches(*item,directory,candidate.steamAppId))continue;
+        if(!fs::is_directory(directory,error)||!nativeSteamManifestMatches(*item,directory,candidate.steamAppId))continue;
         if(!candidate.executablePath.empty()&&!fs::is_regular_file(fs::path(toWide(candidate.executablePath)),error))continue;
         addCover(candidate);
         nativeIds.insert(id);
@@ -6164,7 +7227,8 @@ static json runOptiCatalogSupplement(const std::function<bool()>& cancelled,
     const std::function<fs::path()>& clientRootFor = optiCatalogClientRoot,
     std::function<bool()> running = optiClientRunningForCatalog,
     const std::function<bool()>& installed = optiCatalogClientInstalled,
-    const OptiSteamFactsReader& readFacts = [](std::uint32_t mask){return ymcc::steaminfo::read(mask);}) {
+    const OptiSteamFactsReader& readFacts = [](std::uint32_t mask){return ymcc::steaminfo::read(mask);},
+    const fs::path& selected = {}) {
     const OptiCatalogCostSample cost;
     const bool backgroundMode = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != FALSE;
     if (!backgroundMode) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
@@ -6203,7 +7267,16 @@ static json runOptiCatalogSupplement(const std::function<bool()>& cancelled,
                 using namespace custom_steam_library::opti_catalog;
                 WorkBudget budget(cancelled);
                 bool inventoryAvailable=false;
-                auto candidates=optiCatalogCandidates(cancelled, false, &inventoryAvailable);
+                std::vector<Candidate> candidates;
+                if(selected.empty()) {
+                    candidates=optiCatalogCandidates(cancelled, false, &inventoryAvailable);
+                } else {
+                    Candidate candidate{toUtf8(selected.parent_path().wstring()),toUtf8(selected.wstring()),
+                        toUtf8(selected.stem().wstring()),{},0,true};
+                    if(!valid(candidate)||!fs::is_regular_file(selected,error)||error)
+                        return {{"status","error"},{"reason","invalid-selected-executable"}};
+                    candidates.push_back(std::move(candidate));
+                }
                 bool coldSteam=false;
                 if(trigger=="ymcc-client-open"&&!inventoryAvailable&&candidates.empty()) {
                     const auto scan=g_dataRoot/L"state"/L"library-scan.json";
@@ -6214,13 +7287,15 @@ static json runOptiCatalogSupplement(const std::function<bool()>& cancelled,
                         coldSteam=!candidates.empty();
                     }
                 }
-                const auto previous=readJson(g_dataRoot/L"state"/L"last-opti-client-supplement.json",json::object());
+                const auto previous=selected.empty()?readJson(g_dataRoot/L"state"/L"last-opti-client-supplement.json",json::object()):json::object();
                 // A cursor belongs to this exact client. Removed candidates simply
                 // fall back to normal order; missing covers cannot starve the tail.
                 const bool resumed=jsonStringOr(previous,"clientRoot")==toUtf8(normalizedPathKey(clientRoot)) &&
                     jsonBoolOr(previous,"workLimited",false) && resumeCandidates(candidates,jsonStringOr(previous,"nextCandidate"));
                 receipt = supplementOptiCatalog(clientRoot, candidates,
                     std::move(running), cancelled, permitted, &budget);
+                if(!selected.empty() && receipt.value("skipped",0)>0)
+                    return {{"status","error"},{"reason","selected-catalog-identity-not-admitted"}};
                 if(trigger=="ymcc-client-open"&&!inventoryAvailable&&candidates.empty()&&receipt["status"]=="idle") {
                     receipt["status"]="deferred";
                     receipt["reason"]="library-scan-unavailable";
@@ -6239,6 +7314,7 @@ static json runOptiCatalogSupplement(const std::function<bool()>& cancelled,
     }
     // A skipped attempt must not erase the previous bounded pass's cursor.
     // This preserves queue fairness when OPT was open at the next YMCC start.
+    if (!selected.empty()) return receipt; // Do not replace the automatic pass's resume cursor.
     if(receipt.value("status",std::string{})=="deferred"&&!receipt.contains("nextCandidate")&&!clientRoot.empty()) {
         const auto previous=readJson(g_dataRoot/L"state"/L"last-opti-client-supplement.json",json::object());
         if(jsonStringOr(previous,"clientRoot")==toUtf8(normalizedPathKey(clientRoot))&&jsonBoolOr(previous,"workLimited",false))
@@ -6275,16 +7351,17 @@ static std::optional<int> runLibraryOptiStartupEntrypoint(const fs::path& appRoo
     std::function<bool()> running = optiClientRunningForCatalog,
     const std::function<bool()>& installed = optiCatalogClientInstalled,
     const OptiSteamFactsReader& readFacts = [](std::uint32_t mask){return ymcc::steaminfo::read(mask);}) {
-    bool explicitOpen=false;int preparationCode=0;
+    bool explicitOpen=false;int preparationCode=0;fs::path selected;
     const auto admitted=ymcc::optiStartup::entrypoint(appRoot, [&](const std::function<bool()>& cancelled) {
         g_dataRoot = custom_steam_library::defaultDataRoot(appRoot);
         const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         struct EndCom { bool active; ~EndCom() { if (active) CoUninitialize(); } } endCom{SUCCEEDED(com)};
         const auto result = runOptiCatalogSupplement(cancelled, [&] { return !cancelled(); },
-            explicitOpen?"ymcc-client-open":"ymcc-startup-once", clientRootFor, std::move(running), installed, readFacts);
+            !selected.empty()?"ymcc-selected-game":explicitOpen?"ymcc-client-open":"ymcc-startup-once",
+            clientRootFor, std::move(running), installed, readFacts, selected);
         if (result.value("status", std::string{}) == "error") throw std::runtime_error("OPT startup supplement failed");
         if (explicitOpen) preparationCode = optiCatalogPreparationExitCode(result);
-    }, &explicitOpen);
+    }, &explicitOpen, &selected);
     return admitted&&*admitted==0?std::optional<int>{preparationCode}:admitted;
 }
 
@@ -6593,6 +7670,7 @@ static json commitToAllSteamAccounts(const json& requestedTarget) {
     std::string commitError;
     for (const auto& [common, planPath] : prepared) {
         std::vector<std::wstring> commitArgs = {L"--commit-add-library-to-steam", L"--confirm-steam-closed"};
+        if(jsonBoolOr(requestedTarget,"updateVbsLaunch",false))commitArgs.push_back(L"--update-vbs-launch");
         commitArgs.insert(commitArgs.end(), common.begin(), common.end());
         json target;
         for (size_t i = 0; i + 1 < common.size(); ++i) {
@@ -6643,10 +7721,10 @@ static json commitToAllSteamAccounts(const json& requestedTarget) {
 
 static json refreshArtworkForAllSteamAccounts(const json& requestedTarget) {
     json accountDiscovery;
-    const auto accounts = steamAccountTargetsForWrite(&accountDiscovery);
+    auto accounts = steamAccountTargetsForWrite(&accountDiscovery);
     const auto selected = requestedTarget.value("selectedGameDirectories", json::array());
     if (accounts.empty()) throw std::runtime_error("未发现可更新的 Steam 大屏用户");
-    if (selected.empty()) throw std::runtime_error("请先在“已加入 Steam”页面选择要更新图标的游戏");
+    if (selected.empty()) throw std::runtime_error("请先在“已加入 Steam”页面选择要修复素材的游戏");
     const auto library = readJson(g_dataRoot / L"state" / L"library-scan.json", json::object());
     const auto libraryGames = jsonArrayOr(library, "games");
     std::vector<std::string> eligibleDirectories;
@@ -6664,7 +7742,16 @@ static json refreshArtworkForAllSteamAccounts(const json& requestedTarget) {
     if (eligibleDirectories.empty()) {
         throw std::runtime_error("原生 Steam 游戏不能执行批量 Steam 图标刷新");
     }
+    // A failed historical account must not prevent the current card from
+    // being repaired. Use the same fresh, installation-bound account as UI.
+    const auto displayTarget = defaultSteamPlanAccount(accountDiscovery);
+    const auto active = std::find_if(accounts.begin(),accounts.end(),[&](const auto& account) {
+        return steamPlanMatchesTarget(account, displayTarget);
+    });
+    if (active != accounts.end()) std::rotate(accounts.begin(), active, std::next(active));
     json results = json::array();
+    json unconfirmedAccount;
+    std::string commitError;
     for (const auto& account : accounts) {
         const auto accountId = jsonStringOr(account, "accountId");
         const auto steamRoot = jsonStringOr(account, "steamRoot");
@@ -6676,25 +7763,73 @@ static json refreshArtworkForAllSteamAccounts(const json& requestedTarget) {
         for (const auto& directory : eligibleDirectories) {
             args.push_back(L"--select-game"); args.push_back(toWide(directory));
         }
+        const auto expected = jsonStringOr(requestedTarget, "expectedPrimaryExecutable");
+        if (!expected.empty()) { args.push_back(L"--expected-primary"); args.push_back(toWide(expected)); }
+        for (const auto& row : jsonArrayOr(requestedTarget, "expectedArtworkPrimaries")) {
+            args.insert(args.end(), {L"--expected-game-primary", toWide(jsonStringOr(row, "gameDirectory")),
+                toWide(jsonStringOr(row, "primaryExecutable"))});
+        }
         args.push_back(L"--output"); args.push_back(output.wstring());
-        results.push_back(readSteamActionCompletion(runWorker(args),output,account,true));
+        try {
+            results.push_back(readSteamActionCompletion(runWorker(args),output,account,true));
+        } catch (const std::exception& error) {
+            if (results.empty()) throw;
+            // A damaged receipt can follow a durable write. Do not replay it
+            // or issue the next account's write under uncertain state.
+            unconfirmedAccount = {{"accountId",accountId},{"shortcutsVdf",jsonStringOr(account,"shortcutsVdf")}};
+            commitError = error.what();
+            break;
+        }
     }
     if (results.empty()) throw std::runtime_error("Steam 账户列表没有可用的账户目标");
-    json summary = results.back();
+    json summary = results.front();
     summary["mode"] = "steam-artwork-refresh-all-accounts";
     summary["allSteamAccounts"] = true;
     summary["accountResults"] = results;
     attachSteamAccountReadWarning(summary, accountDiscovery);
-    writeJsonWithLocalBackup(g_dataRoot / L"state" / L"last-steam-artwork-refresh-all-accounts.json", summary);
+    if (!unconfirmedAccount.is_null()) {
+        const auto skipped = accounts.size() - results.size() - 1;
+        summary["committed"] = false;
+        summary["partialSteamAccounts"] = true;
+        summary["unconfirmedAccount"] = std::move(unconfirmedAccount);
+        summary["skippedAccountCount"] = skipped;
+        summary["accountCommitWarning"] = "已确认 " + std::to_string(results.size()) +
+            " 个账户的结果，另有 1 个账户未能确认。" +
+            (skipped ? "后续 " + std::to_string(skipped) + " 个账户未处理。" : "") +
+            "请先刷新游戏库核对，勿直接重复修复。\n" + commitError;
+    }
+    try { writeJsonWithLocalBackup(g_dataRoot / L"state" / L"last-steam-artwork-refresh-all-accounts.json", summary); }
+    catch (const std::exception&) {
+        const auto prior = jsonStringOr(summary, "accountCommitWarning");
+        summary["accountCommitWarning"] = (prior.empty() ? "" : prior + "\n") +
+            "无法保存汇总记录，已确认的单账户回执仍有效。";
+    }
     return summary;
 }
 
-static json deleteFromAllSteamAccounts(const json& requestedTarget) {
+static json deleteFromAllSteamAccounts(const json& requestedTarget, bool requireAllReadable,
+        const std::function<void()>& beforeCommit) {
     json accountDiscovery;
     const auto accounts = steamAccountTargetsForWrite(&accountDiscovery);
+    if (requireAllReadable && !jsonArrayOr(accountDiscovery, "unavailableAccounts").empty())
+        throw std::runtime_error("部分 Steam 账户无法读取，本次未删除 Steam 快捷方式。");
     if (accounts.empty()) throw std::runtime_error("未发现可删除的 Steam 大屏用户");
     const auto selected = requestedTarget.value("selectedGameDirectories", json::array());
     if (selected.empty()) throw std::runtime_error("删除 Steam 快捷方式必须明确选择游戏");
+    const auto expectedPrimary = jsonStringOr(requestedTarget, "expectedPrimaryExecutable");
+    std::vector<std::wstring> batchPrimaryArguments;
+    if (requestedTarget.contains("expectedDeletePrimaries")) {
+        const auto captured = jsonArrayOr(requestedTarget, "expectedDeletePrimaries");
+        if (!expectedPrimary.empty() || captured.size() != selected.size())
+            throw std::runtime_error("无法确认批量移出的游戏主程序，请刷新后重试。");
+        for (const auto& row : captured) {
+            const auto directory = toWide(jsonStringOr(row, "gameDirectory"));
+            const auto executable = toWide(jsonStringOr(row, "primaryExecutable"));
+            if (!fs::path(directory).is_absolute() || !fs::path(executable).is_absolute())
+                throw std::runtime_error("无法确认批量移出的游戏主程序，请刷新后重试。");
+            batchPrimaryArguments.insert(batchPrimaryArguments.end(), {L"--expected-game-primary", directory, executable});
+        }
+    }
     json results = json::array();
     std::vector<std::pair<std::vector<std::wstring>, fs::path>> prepared;
     for (const auto& account : accounts) {
@@ -6708,13 +7843,31 @@ static json deleteFromAllSteamAccounts(const json& requestedTarget) {
         for (const auto& directory : selected) {
             if (directory.is_string()) { common.push_back(L"--select-game"); common.push_back(toWide(directory.get<std::string>())); }
         }
+        if (!expectedPrimary.empty()) { common.push_back(L"--expected-primary"); common.push_back(toWide(expectedPrimary)); }
+        common.insert(common.end(), batchPrimaryArguments.begin(), batchPrimaryArguments.end());
         common.push_back(L"--output"); common.push_back(planPath.wstring());
         std::vector<std::wstring> planArgs = {L"--plan-delete-library-from-steam"};
         planArgs.insert(planArgs.end(), common.begin(), common.end());
-        requireSuccess(runWorker(planArgs));
+        const auto reply = runWorker(planArgs);
+        requireSuccess(reply);
+        constexpr std::string_view prefix = "STEAM_DELETE_SELECTION: ";
+        std::istringstream lines(reply.output);
+        std::string line, selection;
+        while (std::getline(lines, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.starts_with(prefix)) continue;
+            if (!selection.empty()) throw std::runtime_error("Steam 删除计划回执重复，未删除。");
+            selection = line.substr(prefix.size());
+            if (selection.size() != 64 || selection.find_first_not_of("0123456789abcdef") != std::string::npos)
+                throw std::runtime_error("Steam 删除计划回执无效，未删除。");
+        }
+        if (selection.empty() || reply.output.find("WORKER_OUTPUT_TRUNCATED") != std::string::npos)
+            throw std::runtime_error("无法确认 Steam 删除计划，未删除。");
+        common.insert(common.end(), {L"--expected-delete-selection", toWide(selection)});
         prepared.push_back({common, planPath});
     }
     if (prepared.empty()) throw std::runtime_error("Steam 账户列表没有可用的账户目标");
+    if (beforeCommit) beforeCommit();
     try {
     for (const auto& [common, planPath] : prepared) {
         std::vector<std::wstring> commitArgs = {L"--commit-delete-library-from-steam", L"--confirm-steam-closed"};
@@ -6736,7 +7889,10 @@ static json deleteFromAllSteamAccounts(const json& requestedTarget) {
     summary["allSteamAccounts"] = true;
     summary["accountResults"] = results;
     attachSteamAccountReadWarning(summary, accountDiscovery);
-    writeJsonWithLocalBackup(g_dataRoot / L"state" / L"last-steam-delete-all-accounts.json", summary);
+    try { writeJsonWithLocalBackup(g_dataRoot / L"state" / L"last-steam-delete-all-accounts.json", summary); }
+    catch (const std::exception&) {
+        summary["accountCommitWarning"] = "无法保存删卡汇总记录，已确认的单账户回执仍有效。请勿重复移出。";
+    }
     return summary;
 }
 
@@ -6883,6 +8039,16 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
         launchHostBackgroundTask([forceManual, job] {
             fs::path failureHistoryPath;
             try {
+            // Early cancellation or failure can post a terminal event before
+            // the target list is ready. Bind it to this batch, not the last one.
+            const auto batchId = std::string("scrape-") + std::to_string(GetCurrentProcessId()) + "-" +
+                std::to_string(g_scrapeBatchSequence.fetch_add(1) + 1);
+            const char* mode = forceManual ? "manual-refresh" : "automatic-first-pass";
+            {
+                std::lock_guard<std::mutex> lock(g_scrapeStateMutex);
+                g_scrapeState = {{"batchId", batchId}, {"mode", mode}, {"active", false},
+                    {"current", 0}, {"total", 0}, {"items", json::object()}};
+            }
             // The queue is weak-network work.  It must not hold the task
             // boundary while each EXE spends up to its full network timeout in
             // the worker. Individual JSON mutations use only short locks.
@@ -6891,7 +8057,6 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
             const int artworkConcurrency = scrapeArtworkConcurrency();
             std::atomic<int> completed{0};
             size_t total = 0;
-            std::string batchId;
             std::atomic<bool> cancelled{false};
             std::atomic<bool> failed{false};
             const int64_t batchStartedAt = unixTimeMsHost();
@@ -6906,7 +8071,7 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                 {"status", "running"},
                 {"startedAt", batchStartedAt},
                 {"hostProcessId", GetCurrentProcessId()},
-                {"mode", forceManual ? "manual-refresh" : "automatic-first-pass"},
+                {"mode", mode},
                 {"applicationRoot", toUtf8(g_labRoot.wstring())},
                 {"dataRoot", toUtf8(g_dataRoot.wstring())},
                 {"worker", toUtf8(g_worker.wstring())},
@@ -6973,11 +8138,6 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                 // A previous process can leave a status=running document only
                 // when it exits early. Seal it before creating this batch.
                 markInterruptedScrapeHistory();
-                // The sequence is process-local. Include the process ID so a
-                // restart never reuses scrape-1 directories still containing
-                // output from the previous host.
-                batchId = std::string("scrape-") + std::to_string(GetCurrentProcessId()) + "-" +
-                    std::to_string(g_scrapeBatchSequence.fetch_add(1) + 1);
                 historyPath = scrapeHistoryRoot() /
                     (L"round-" + std::to_wstring(batchStartedAt) + L"-" + toWide(batchId) + L".json");
                 failureHistoryPath = historyPath;
@@ -7135,8 +8295,6 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                         identityConcurrency, artworkConcurrency);
                     {
                         std::lock_guard<std::mutex> lock(g_scrapeStateMutex);
-                        g_scrapeState["batchId"] = batchId;
-                        g_scrapeState["mode"] = forceManual ? "manual-refresh" : "automatic-first-pass";
                         g_scrapeState["round"] = 1;
                         g_scrapeState["roundLabel"] = "第一轮";
                         g_scrapeState["roundCurrent"] = 0;
@@ -7531,7 +8689,7 @@ static bool startScrapeQueue(bool forceManual, bool continueAfterBusy) {
                                 // snapshot recursively reads historical jobs,
                                 // which made the second cache-warm startup do
                                 // the same expensive work once per game.
-                                const auto latestOverrides = readJson(
+                                const auto latestOverrides = !metadataOnly ? readArtworkOverrides() : readJson(
                                     g_dataRoot / L"config" / L"manual-overrides.json",
                                     json{{"items", json::object()}});
                                 bool retryingIdentityInCurrentBatch = false;
@@ -8761,6 +9919,44 @@ static void startLibraryPipeline(bool allowFirstRunDefaults) {
     }
 }
 
+class SteamPreflightDeliveryCheck final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IDispatch> {
+    const uint64_t binding_;
+public:
+    explicit SteamPreflightDeliveryCheck(uint64_t binding) : binding_(binding) {}
+    HRESULT STDMETHODCALLTYPE GetTypeInfoCount(UINT* count) override {
+        if (!count) return E_POINTER;
+        *count = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetTypeInfo(UINT, LCID, ITypeInfo**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetIDsOfNames(REFIID, LPOLESTR* names, UINT count, LCID, DISPID* ids) override {
+        if (count != 1 || !names || !names[0] || !ids || wcscmp(names[0], L"consume") != 0)
+            return DISP_E_UNKNOWNNAME;
+        *ids = 1;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(DISPID id, REFIID, LCID, WORD flags, DISPPARAMS* params,
+        VARIANT* result, EXCEPINFO*, UINT*) override {
+        if (id != 1 || !(flags & DISPATCH_METHOD)) return DISP_E_MEMBERNOTFOUND;
+        if (!params || params->cArgs != 1 || params->cNamedArgs) return DISP_E_BADPARAMCOUNT;
+        const auto& arg = params->rgvarg[0];
+        if (arg.vt != VT_BSTR || !arg.bstrVal || SysStringLen(arg.bstrVal) > 20) return DISP_E_TYPEMISMATCH;
+        if (!result) return E_POINTER;
+        VariantInit(result);
+        result->vt = VT_BOOL;
+        result->boolVal = VARIANT_FALSE;
+        if (binding_ != g_webviewBindingEpoch.load() || g_shuttingDown.load()) return S_OK;
+        try {
+            const auto key = std::wstring(arg.bstrVal, SysStringLen(arg.bstrVal));
+            auto delivery = g_steamPreflightDeliveries.extract(key);
+            if (delivery && GetTickCount64() < delivery.mapped().deadline && delivery.mapped().witness->current())
+                result->boolVal = VARIANT_TRUE;
+            return S_OK;
+        } catch (...) { return E_FAIL; }
+    }
+};
+
 static void postWebMessage(const json& message) {
     if (!workspaceRefreshMessageCurrent(message) || !g_webview) return;
     if(jsonStringOr(message,"kind")=="response"&&message.value("id",uint64_t{0})!=0){
@@ -8937,14 +10133,14 @@ static bool requestTaskCancellation() {
     return requested;
 }
 
-struct WorkspaceQueuedCommand { uint64_t id;std::string command;json arguments; };
+struct WorkspaceQueuedCommand { uint64_t id;std::string command;json arguments;ULONGLONG steamPreflightDeadline=0; };
 static std::mutex g_commandQueueMutex;
 static std::queue<WorkspaceQueuedCommand> g_commandQueue;
 static std::map<std::string,std::vector<uint64_t>> g_commitWaiters;
 static std::string steamCommitRequestKey(json arguments){arguments.erase("_nativeSteamDeadlineTick");auto directories=jsonArrayOr(arguments,"selectedGameDirectories");std::sort(directories.begin(),directories.end());arguments["selectedGameDirectories"]=std::move(directories);return arguments.dump();}
 static std::atomic<unsigned> g_acceptedWrites{0};
 static std::atomic<bool> g_closeAfterWrites{false};
-static bool retainedWorkspaceWrite(const std::string& command){return command=="saveEditor"||command=="commit"||command=="mediaEdit"||command=="mediaImport";}
+static bool retainedWorkspaceWrite(const std::string& command){return command=="saveEditor"||command=="commit"||command=="deleteFromSteam"||command=="removeGame"||command=="mediaEdit"||command=="mediaImport"||command=="saveLaunchConfiguration"||command=="createLaunchFile"||command=="updateLaunchFile"||command=="deleteLaunchFile";}
 static void steamCommitProgress(const WorkspaceQueuedCommand& item,const char* phase,const std::string& error={},size_t position=0){
     if(item.command=="commit")postPipelineEvent("steam-commit-progress",{{"directories",jsonArrayOr(item.arguments,"selectedGameDirectories")},{"phase",phase},{"error",error},{"position",position}});
 }
@@ -8972,7 +10168,8 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
         postWebMessageNoThrow({{"kind", "response"}, {"id", id}, {"ok", true}, {"result", {{"cancelled", requested}}}});
         return;
     }
-    if (command == "searchArtwork" || command == "downloadArtworkCandidate" || command == "mediaSearchVideos") {
+    if (command == "searchArtwork" || command == "downloadArtworkCandidate" || command == "mediaSearchVideos" ||
+        command == "mediaSearchConsoleVideos" || command == "mediaDownloadConsoleVideo") {
         startArtworkTask(id, std::move(command), std::move(arguments));
         return;
     }
@@ -9004,8 +10201,9 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
     }
     // This original request budget includes time spent waiting in this FIFO.
     // UI-supplied timestamps cannot extend it, and metadata never grants power.
-    if(command=="closeSteam"||((command=="commit"||command=="refreshSteamArtwork")&&jsonBoolOr(arguments,"forceCloseSteam",false)))
+    if(command=="closeSteam"||((command=="commit"||command=="refreshSteamArtwork"||command=="deleteFromSteam"||command=="removeGame")&&jsonBoolOr(arguments,"forceCloseSteam",false)))
         arguments["_nativeSteamDeadlineTick"]=GetTickCount64()+ymcc::steamaction::requestBudgetMs;
+    const ULONGLONG preflightDeadline=command=="steamCommitPreflight" ? GetTickCount64()+kSteamPreflightBudgetMs : 0;
     // A single native FIFO owns foreground commands. Accepted edits and Steam
     // writes outlive the editor, and cannot race a second shortcuts writer.
     {
@@ -9014,7 +10212,7 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
             postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",false},{"error","正在完成已提交的保存和加入任务，请稍后重新打开"}});return;
         }
         if(command=="commit"){auto [it,inserted]=g_commitWaiters.try_emplace(steamCommitRequestKey(arguments));it->second.push_back(id);if(!inserted)return;}
-        g_commandQueue.push({id,std::move(command),std::move(arguments)});
+        g_commandQueue.push({id,std::move(command),std::move(arguments),preflightDeadline});
         if(retainedWorkspaceWrite(g_commandQueue.back().command))++g_acceptedWrites;
         steamCommitProgress(g_commandQueue.back(),"queued",{},g_commandQueue.size());
         if(g_taskRunning.exchange(true))return;
@@ -9032,11 +10230,17 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
                     }
                     item=std::move(g_commandQueue.front());g_commandQueue.pop();
                 }
+                if (item.steamPreflightDeadline && GetTickCount64() >= item.steamPreflightDeadline) {
+                    (void)consumeWorkspaceReply(item.id);
+                    continue;
+                }
                 g_cancelRequested=false;
                 steamCommitProgress(item,"running");
                 auto result=std::make_unique<AsyncResult>();
+                result->steamPreflightDeadline=item.steamPreflightDeadline;
                 try{
-                    result->message={{"kind","response"},{"id",item.id},{"ok",true},{"result",executeWorkspaceCommand(item.command,item.arguments)}};
+                    result->message={{"kind","response"},{"id",item.id},{"ok",true},{"result",executeWorkspaceCommand(item.command,item.arguments,nullptr,
+                        item.steamPreflightDeadline ? &result->steamReadWitness : nullptr)}};
                     result->refreshWatchers=item.command=="startup"||item.command=="setEnabled"||item.command=="addRoot"||item.command=="removeRoot";
                     const auto writeWarning = item.command == "commit"
                         ? jsonStringOr(result->message["result"],"steamAccountWriteWarning") : std::string{};
@@ -9054,7 +10258,8 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
                     for(const auto waiter:waiters)if(waiter!=item.id){auto reply=std::make_unique<AsyncResult>();reply->message=result->message;reply->message["id"]=waiter;enqueueWorkspaceResult(std::move(reply));}
                 }
                 if(retainedWorkspaceWrite(item.command))--g_acceptedWrites;
-                enqueueWorkspaceResult(std::move(result));
+                if (!enqueueWorkspaceResult(std::move(result)) && item.steamPreflightDeadline)
+                    (void)consumeWorkspaceReply(item.id);
             }
         });
     }catch(const std::exception& error){
@@ -9864,6 +11069,12 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
     controller->get_CoreWebView2(&g_webview);
     if (!g_webview) return false;
     const auto binding=++g_webviewBindingEpoch;
+    if (auto check = Microsoft::WRL::Make<SteamPreflightDeliveryCheck>(binding)) {
+        VARIANT hostObject{};
+        hostObject.vt = VT_DISPATCH;
+        hostObject.pdispVal = check.Get();
+        g_webview->AddHostObjectToScript(L"steamPreflightDelivery", &hostObject);
+    }
     if (parentInputModeEnabled()) {
         g_webview->AddScriptToExecuteOnDocumentCreated(
             L"window.__customSteamLibraryParentMode=true;", nullptr);
@@ -10011,6 +11222,8 @@ static void recoverWorkspaceWebView(COREWEBVIEW2_PROCESS_FAILED_KIND kind, int e
     if (kind != COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED && g_webview) {
         if (SUCCEEDED(g_webview->Reload())) return;
     }
+    // Retire callbacks before Close and the asynchronous controller creation.
+    ++g_webviewBindingEpoch;
     if (g_controller) g_controller->Close();
     g_controller.Reset();
     g_webview.Reset();
@@ -10084,6 +11297,33 @@ static void initializeWebView() {
 
 static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
+        case WM_WINDOWPOSCHANGING: {
+            const auto result = DefWindowProcW(window, message, wParam, lParam);
+            auto& position = *reinterpret_cast<WINDOWPOS*>(lParam);
+            constexpr UINT noGeometryChange = SWP_NOMOVE | SWP_NOSIZE;
+            if (!IsZoomed(window) || IsIconic(window) || (position.flags & SWP_HIDEWINDOW) ||
+                (position.flags & noGeometryChange) == noGeometryChange) return result;
+
+            RECT current{};
+            if (!GetWindowRect(window, &current)) return result;
+            const LONG x = (position.flags & SWP_NOMOVE) ? current.left : position.x;
+            const LONG y = (position.flags & SWP_NOMOVE) ? current.top : position.y;
+            const LONG width = (position.flags & SWP_NOSIZE) ? current.right - current.left : position.cx;
+            const LONG height = (position.flags & SWP_NOSIZE) ? current.bottom - current.top : position.cy;
+            const RECT proposed{x, y, x + width, y + height};
+            const auto monitor = MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO info{sizeof(info)};
+            if (!GetMonitorInfoW(monitor, &info)) return result;
+
+            // This captionless popup can otherwise maximize across the full monitor.
+            // Apply the work area in screen coordinates after Win32 adjusts the position.
+            position.x = info.rcWork.left;
+            position.y = info.rcWork.top;
+            position.cx = info.rcWork.right - info.rcWork.left;
+            position.cy = info.rcWork.bottom - info.rcWork.top;
+            position.flags &= ~noGeometryChange;
+            return result;
+        }
         case WM_COPYDATA: {
             // Parent identity alone does not grant input to a background or
             // retired editor. The main process may have sent just before blur.
@@ -10160,7 +11400,26 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             std::unique_ptr<AsyncResult> result(reinterpret_cast<AsyncResult*>(lParam));
             try {
                 if (result && result->refreshWatchers) refreshDirectoryWatchers();
-                if (result) postWebMessageNoThrow(result->message);
+                if (result) {
+                    if (result->steamPreflightDeadline && GetTickCount64() >= result->steamPreflightDeadline)
+                        (void)consumeWorkspaceReply(result->message.at("id").get<uint64_t>());
+                    else if (result->steamReadWitness && !result->steamReadWitness->current())
+                        postWebMessageNoThrow({{"kind","response"},{"id",result->message.at("id")},{"ok",false},
+                            {"error","电源状态已变化，请重新检测 Steam 状态。"}});
+                    else {
+                        if (result->steamReadWitness && result->message.value("ok", false)) {
+                            const auto now = GetTickCount64();
+                            std::erase_if(g_steamPreflightDeliveries, [now](const auto& item) { return now >= item.second.deadline; });
+                            const auto token = std::to_wstring(result->message.at("id").get<uint64_t>());
+                            if (g_steamPreflightDeliveries.size() < 32) {
+                                g_steamPreflightDeliveries.emplace(token, SteamPreflightDelivery{
+                                    result->steamPreflightDeadline, std::move(result->steamReadWitness)});
+                                result->message["steamPreflightDelivery"] = toUtf8(token);
+                            }
+                        }
+                        postWebMessageNoThrow(result->message);
+                    }
+                }
             } catch (const std::exception& error) {
                 postWebMessageNoThrow({{"kind", "event"}, {"event", "host-error"}, {"error", error.what()}});
             } catch (...) {

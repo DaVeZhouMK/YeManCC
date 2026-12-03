@@ -95,7 +95,14 @@ auto bootstrapRequestRetired(AsyncRequest& request,ULONGLONG deadline,Work&& wor
 inline void bootstrapDiscoveryRejected(const std::exception& error,bool hasSelection,nlohmann::json& discoveryFailure){
     if(const auto* construction=dynamic_cast<const AsyncConstructionFailure*>(&error))throw *construction;
     if(const auto* cleanup=dynamic_cast<const AsyncRetirementFailure*>(&error))throw *cleanup;
-    if(!hasSelection)try{auto fact=bootstrapTransportFailure(error);if(fact.is_object())discoveryFailure=std::move(fact);}catch(...){}
+    if(!hasSelection)try{
+        auto fact=bootstrapTransportFailure(error);
+        if(fact.is_object())discoveryFailure=std::move(fact);
+        // targetPath reached the end of a valid list. Preserve a typed alias failure if one was seen.
+        else if(discoveryFailure.is_null()&&std::string_view(error.what())=="live-context-unavailable")
+            discoveryFailure=ymcc::steamfailure::normalize({{"schema",1},{"sourceStage","discovery"},
+                {"signatures",nlohmann::json::array({"context-missing"})}});
+    }catch(...){}
 }
 class ContextHandleSlot {
     HANDLE handle_=nullptr; // Only the dedicated sidebar worker writes/takes it.

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -39,7 +40,9 @@ namespace fspath{
  struct entry{fspath::path value;bool regular=true;bool is_regular_file()const{if(typeQueryErrors.count(value.wstring())){op("memory-file-type-error",{{"path",narrow(value.wstring())}});throw std::system_error(std::make_error_code(std::errc::permission_denied));}return regular;}fspath::path path()const{return value;}};
  struct directory_range{std::wstring directory;std::vector<entry> values;struct iterator{directory_range* owner;size_t index;entry& operator*()const{return owner->values[index];}bool operator!=(const iterator& other)const{return index!=other.index;}iterator& operator++(){++index;if(index==1&&iteratorIncrementErrors.count(owner->directory)){op("memory-directory-increment-error",{{"path",narrow(owner->directory)}});throw std::system_error(std::make_error_code(std::errc::io_error));}return *this;}};iterator begin(){return{this,0};}iterator end(){return{this,values.size()};}};
  bool exists(const std::wstring& p){if(existsErrors.count(p))throw std::system_error(std::make_error_code(std::errc::permission_denied));return files.count(p)||directories.count(p);}bool exists(const std::wstring& p,std::error_code& ec){if(existsErrors.count(p)){ec=std::make_error_code(std::errc::permission_denied);op("memory-exists-error",{{"path",narrow(p)},{"value",existsErrorValue}});return existsErrorValue;}ec.clear();return exists(p);}bool exists(const path& p){return exists(p.wstring());}
- void remove(const std::wstring& p){op("memory-remove",{{"path",narrow(p)}});files.erase(p);}void remove(const std::wstring& p,std::error_code& ec){ec.clear();remove(p);}void remove(const path& p){remove(p.wstring());}void remove(const path& p,std::error_code& ec){remove(p.wstring(),ec);}
+ bool remove(const std::wstring& p){op("memory-remove",{{"path",narrow(p)}});return files.erase(p)!=0;}
+ bool remove(const std::wstring& p,std::error_code& ec){ec.clear();return remove(p);}
+ void remove(const path& p){remove(p.wstring());}void remove(const path& p,std::error_code& ec){remove(p.wstring(),ec);}
  directory_range directory_iterator(const std::wstring& dir){if(iteratorErrors.count(dir))throw std::system_error(std::make_error_code(std::errc::permission_denied));std::vector<entry> out;for(const auto& item:files){auto p=item.first.find_last_of(L"\\/");if(p!=std::wstring::npos&&item.first.substr(0,p)==dir)out.push_back({path(item.first),!nonRegular.count(item.first)});}return{dir,std::move(out)};}
  directory_range directory_iterator(const std::wstring& dir,std::error_code& ec){if(iteratorErrors.count(dir)){ec=std::make_error_code(std::errc::permission_denied);op("memory-directory-iterator-error",{{"path",narrow(dir)}});return {};}ec.clear();return directory_iterator(dir);}
 }
@@ -61,6 +64,15 @@ template<class...T>void traceLog(const char*,T...){}
 void sgRecordFact(const char* name,const json& facts=json::object()){op(name,facts);}
 void focusSingleResumedGame(const std::vector<DWORD>&,ULONGLONG,const ymcc::sleeppower::SharedPowerV1&){++focusCalls;}
 namespace ymcc::sleepLegacyResume {
+struct File {
+    HANDLE value;
+    explicit File(HANDLE h) : value(h) {}
+    File(const File&) = delete;
+    File& operator=(const File&) = delete;
+    ~File() { if (value) CloseHandle(value); }
+    explicit operator bool() const { return value != 0; }
+    HANDLE get() const { return value; }
+};
 struct Paths {std::wstring dir;DWORD pid;};
 static Paths paths(const std::wstring& dir,DWORD pid){return {dir,pid};}
 enum class Result { None,Cleaned,Pending };
@@ -107,6 +119,14 @@ enum class PowerLifecycle { Ready,Resuming };
 static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static ULONGLONG currentPowerGeneration(){return memoryPower?memoryPower->generation:0;}
 static bool sgSleepRetryActive(){return false;}
+// Startup and exit do not own the strict S4 wake permit.
+static std::atomic<std::uint64_t> g_sharedPowerSuspendSerial{0};
+static struct {
+ std::uint64_t observedSleepBoundarySequence() const { std::abort(); }
+ bool pendingSuspend() const { std::abort(); }
+} g_sleepPowerDispatch;
+namespace ymcc::inputHost::sharedPower { struct Scope; }
+static bool sgConfirmStrictWakeLeaseResume(HANDLE,const SgSleepTarget&,const std::string&,const std::function<bool()>&){std::abort();}
 static int readMemoryPower(Power* output,std::uint32_t size)noexcept{if(!output||size!=sizeof(Power)||!memoryPower)return 0;*output=*memoryPower;return 1;}
 static int __cdecl readSharedSystemPower(Power* output,std::uint32_t size)noexcept{return readMemoryPower(output,size);}
 static bool captureSharedPowerLifecycle(Power& output)noexcept{return Shared::capturePower(&readMemoryPower,output);}
@@ -135,6 +155,7 @@ static bool sgSleepLeaseOwnedByGeneration(unsigned long long);
 static void sgClearSleepTargetIfMatches(const SgSleepTarget&);
 // EXACT_STARTUP_EXIT_CONSTANTS
 // EXACT_STARTUP_EXIT_FUNCTIONS
+// EXACT_STARTUP_RESUME_LEDGER
 static std::vector<json> workerJoinReceipts;
 static void collectStartup(){std::lock_guard<std::mutex> op(g_sgOpMtx);sgCollectStartupResumeScopeUnlocked();}
 static void publishPower(ULONGLONG generation,ULONGLONG revision,bool admitted=true){
@@ -153,7 +174,7 @@ static bool runStartupWork(bool* duplicateHeld=nullptr){
 }
 int groups=0,failedGroups=0;
 void record(const char* label,json expected,json actual,bool passed){++groups;if(!passed)++failedGroups;std::cout<<json({{"case",label},{"passed",passed},{"expected",expected},{"actual",actual},{"resumeReceipts",resumeReceipts},{"trace",operations},{"workerJoinReceipts",workerJoinReceipts}}).dump()<<std::endl;}
-void reset(){g_startupResumeDelivery={};g_startupResumeScope={};memoryPower.reset();g_sgWorkStop=false;g_exitRequested=false;readDenied.clear();readFailsPartway.clear();existsErrors.clear();iteratorErrors.clear();typeQueryErrors.clear();iteratorIncrementErrors.clear();existsErrorValue=false;readHandles.clear();nextFileHandle=200000;files.clear();directories.clear();nonRegular.clear();procs.clear();procs[100]={};procs[101]={5678,1,true,true,true,false,2};handles.clear();nextHandle=10000;operations.clear();resumeReceipts.clear();ntAttempts=ntSuccesses=openCalls=identityCalls=focusCalls=memoryWaits=0;birthRaceOnOpen=false;currentSessionKnown=true;identityAvailability.clear();fnNtResume=countedNtResume;memoryLastError=0;g_sgSleepTarget={};g_manualPausedPid=0;g_sgCleanupDone=false;g_sgInSuspend=false;sessionCleanMarks=wakeCancelCalls=0;workerJoinReceipts.clear();}
+void reset(){g_sgWakeRecovery={};g_sgWakeAcceptedMarkers.clear();g_startupResumeDelivery={};g_startupResumeScope={};memoryPower.reset();g_sgWorkStop=false;g_exitRequested=false;readDenied.clear();readFailsPartway.clear();existsErrors.clear();iteratorErrors.clear();typeQueryErrors.clear();iteratorIncrementErrors.clear();existsErrorValue=false;readHandles.clear();nextFileHandle=200000;files.clear();directories.clear();nonRegular.clear();procs.clear();procs[100]={};procs[101]={5678,1,true,true,true,false,2};handles.clear();nextHandle=10000;operations.clear();resumeReceipts.clear();ntAttempts=ntSuccesses=openCalls=identityCalls=focusCalls=memoryWaits=0;birthRaceOnOpen=false;currentSessionKnown=true;identityAvailability.clear();fnNtResume=countedNtResume;memoryLastError=0;g_sgSleepTarget={};g_manualPausedPid=0;g_sgCleanupDone=false;g_sgInSuspend=false;sessionCleanMarks=wakeCancelCalls=0;workerJoinReceipts.clear();}
 void seed(const std::wstring& dir=SG_SLEEP_LEASE_DIR,DWORD pid=100,ULONGLONG birth=1234,bool suspended=true){directories.insert(dir);files[key(dir,pid)]="pid="+std::to_string(pid)+"|created="+std::to_string(birth)+"|state="+(suspended?"suspended":"pending")+"|generation=7";}
 json snapshot(){return{{"cleanupDone",g_sgCleanupDone.load()},{"sessionCleanMarks",sessionCleanMarks},{"cancelCalls",wakeCancelCalls},{"inSuspend",g_sgInSuspend.load()},{"ntAttempts",ntAttempts},{"ntSuccesses",ntSuccesses},{"filesRemaining",files.size()}};}
 int main(){

@@ -12,6 +12,7 @@ import {
   UPDATE_MANIFEST_URL,
 } from './yeman';
 import { on, invoke, IpcRemoteError } from './ipc';
+import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle } from './powerLifecycleState';
 import { APP_VERSION } from '@/version';
 
 export type UpdatePhase =
@@ -53,7 +54,7 @@ export const updateCacheState = reactive({ busy: false, message: '', error: '', 
 let maintenanceGeneration = 0;
 let retireDownload: (() => Promise<boolean>) | null = null;
 let initialized = false;
-let initialization: Promise<void> | null = null;
+let initialization: { task: Promise<boolean>; controller: AbortController } | null = null;
 let activeOperation = '';
 let downloadTask: Promise<boolean> | null = null;
 let installRequested = false;
@@ -107,17 +108,33 @@ function restoreSavedUpdateInfo(saved: UpdateProgressState): void {
   };
 }
 
-export async function ensureUpdateManager(): Promise<void> {
+export async function ensureUpdateManager(): Promise<boolean> {
   if (!offProgress) {
     offProgress = on<UpdateProgressState>('update.progress', merge);
   }
-  if (initialized) return;
-  if (initialization) return initialization;
+  if (initialized) return true;
+  if (initialization) return initialization.task;
+  let power = getSharedPowerLifecycle();
+  if (power && !isSharedPowerLifecycleAdmitted(power)) return false;
   const generation = maintenanceGeneration;
+  const controller = new AbortController();
+  const currentPower = (state: ReturnType<typeof getSharedPowerLifecycle>) =>
+    !state ? power === null : isSharedPowerLifecycleAdmitted(state) && (!power || (
+      state.generation === power.generation && state.suspendSerial === power.suspendSerial &&
+      state.observedNotificationSequence === power.observedNotificationSequence &&
+      (state.admissionRevision ?? 0) === (power.admissionRevision ?? 0)));
+  const stopPower = onSharedPowerLifecycle(state => {
+    if (controller.signal.aborted) return;
+    if (currentPower(state)) { power ??= state; return; }
+    // Retire only the state read; submitted transfers keep their owner.
+    if (initialization?.controller === controller) initialization = null;
+    controller.abort();
+  }, { observeNotificationSequence: true, observeSuspendSerial: true });
   const task = (async () => {
     try {
-      const saved = await readNativeUpdateState();
-      if (generation !== maintenanceGeneration || updateCacheState.busy) return;
+      const saved = await readNativeUpdateState(controller.signal);
+      if (controller.signal.aborted || !currentPower(getSharedPowerLifecycle()) ||
+          generation !== maintenanceGeneration || updateCacheState.busy) return false;
       restoreSavedUpdateInfo(saved);
       if (saved.downloadActive && saved.activeDownloadOperation === saved.operationId) {
         activeOperation = saved.operationId || '';
@@ -138,18 +155,25 @@ export async function ensureUpdateManager(): Promise<void> {
       }
       if (!updateInfo.value && !saved.downloadActive) Object.assign(updateSnapshot, initial);
       initialized = true;
+      return true;
     } catch {
       /* Native state is optional in preview, but a failed load stays retryable. */
+      return false;
     }
   })();
-  initialization = task;
-  try { await task; }
-  finally { if (initialization === task) initialization = null; }
+  if (!controller.signal.aborted) initialization = { task, controller };
+  try { return await task; }
+  finally {
+    stopPower();
+    if (initialization?.controller === controller) initialization = null;
+  }
 }
 
-export async function checkForUpdate(appVersion: string, background = false, admissionCurrent?: () => boolean): Promise<boolean> {
+export function checkForUpdate(appVersion: string, background?: boolean, admissionCurrent?: () => boolean): Promise<boolean>;
+export function checkForUpdate(appVersion: string, background: true, admissionCurrent: () => boolean, signal: AbortSignal): Promise<boolean | 'busy'>;
+export async function checkForUpdate(appVersion: string, background = false, admissionCurrent?: () => boolean, signal?: AbortSignal): Promise<boolean | 'busy'> {
   const backgroundTicket = backgroundGeneration;
-  const backgroundCurrent = () => !background || (!backgroundGamePaused && backgroundTicket === backgroundGeneration && (admissionCurrent?.() ?? true));
+  const backgroundCurrent = () => !background || (!signal?.aborted && !backgroundGamePaused && backgroundTicket === backgroundGeneration && (admissionCurrent?.() ?? true));
   await ensureUpdateManager();
   if (!backgroundCurrent() || downloadTask || installRequested || updateCacheState.busy || updateSnapshot.installerActive === true ||
       background && updateSnapshot.stage === 'install' && updateSnapshot.repairAuthorized === true) return false;
@@ -169,17 +193,19 @@ export async function checkForUpdate(appVersion: string, background = false, adm
   updateSnapshot.message = '正在连接更新服务器';
   const ownsCheck = () => generation === maintenanceGeneration && !updateCacheState.busy &&
     activeOperation === checkOperation && updateSnapshot.operationId === checkOperation && updateInfo.value === priorInfo;
+  const restoreCheckDisplay = () => {
+    activeOperation = priorOperation;
+    Object.assign(updateSnapshot, priorDisplay);
+  };
   const acceptCheckResult = () => {
     if (!ownsCheck()) return false;
     if (backgroundCurrent()) return true;
-    // Native can return after a new Ready reopens admission. Retire the old
-    // display without treating the late manifest as current or as a failure.
-    activeOperation = priorOperation;
-    Object.assign(updateSnapshot, priorDisplay);
+    // Retire the display without publishing an old manifest or failure.
+    restoreCheckDisplay();
     return false;
   };
   try {
-    const info = await checkUpdate(UPDATE_MANIFEST_URL, background);
+    const info = await checkUpdate(UPDATE_MANIFEST_URL, background, signal);
     if (!acceptCheckResult()) return false;
     if (compareVersions(info.version, appVersion) > 0) {
       updateInfo.value = info;
@@ -206,6 +232,11 @@ export async function checkForUpdate(appVersion: string, background = false, adm
     return true;
   } catch (error) {
     if (!acceptCheckResult()) return false;
+    // The old Native read may still be releasing its mutex after local abort.
+    if (background && signal && error instanceof IpcRemoteError && error.message === 'Update manifest check already running') {
+      restoreCheckDisplay();
+      return 'busy';
+    }
     updateSnapshot.phase = 'failed';
     updateSnapshot.error = `检查失败：${error instanceof Error ? error.message : String(error)}`;
     updateSnapshot.message = updateSnapshot.error;
@@ -309,6 +340,9 @@ export function prepareUpdate(options: { background?: boolean; cacheOnly?: boole
         updateSnapshot.backgroundPaused=true;
         Object.assign(updateSnapshot,{phase:'interrupted',stage:'download',error:'',message:'后台下载已暂停，下载进度已保留'});return false;
       }
+      if (!options.background && String(error).includes('Update download paused for power transition')) {
+        Object.assign(updateSnapshot,{phase:'interrupted',stage:'download',error:'',message:'下载已暂停，进度已保留'});return false;
+      }
       updateSnapshot.phase = 'failed';
       updateSnapshot.error = '下载失败：' + (error instanceof Error ? error.message : String(error));
       updateSnapshot.message = updateSnapshot.error;
@@ -367,19 +401,23 @@ export async function restoreBackgroundTarget(next: UpdateInfo): Promise<void> {
 }
 /** Read-only manifest probing is allowed during a background transfer. It never
  * changes a user-owned install or bypasses the download/cache ownership lease. */
-export function probeBackgroundSuccessor(): Promise<void> {
+export function probeBackgroundSuccessor(
+  power: { generation: number; suspendSerial: number; observedNotificationSequence: number },
+  admissionCurrent?: () => boolean,
+  manifestSignal?: AbortSignal,
+): Promise<void> {
   if (successorProbe) return successorProbe;
-  if (updateCacheState.busy || backgroundGamePaused || installRequested || !backgroundAllowed || !updateInfo.value ||
-      !['downloading', 'validating'].includes(updateSnapshot.phase)) return Promise.resolve();
   const generation = backgroundGeneration;
+  const current = () => !updateCacheState.busy && !backgroundGamePaused && !installRequested &&
+    generation === backgroundGeneration && backgroundAllowed && (admissionCurrent?.() ?? true);
+  if (!current() || !updateInfo.value || !['downloading', 'validating'].includes(updateSnapshot.phase)) return Promise.resolve();
   const task = (async () => {
-    const next = await checkUpdate(UPDATE_MANIFEST_URL, true);
-    if (backgroundGamePaused || installRequested || generation !== backgroundGeneration || !backgroundAllowed ||
-        !updateInfo.value || !isSuccessor(next, updateInfo.value) || (pendingTarget && !isSuccessor(next, pendingTarget))) return;
-    await invoke('app.updatePredownloadTarget', { version: next.version, sha256: next.sha256 }, { timeoutMs: 5000 });
+    const next = await checkUpdate(UPDATE_MANIFEST_URL, true, manifestSignal);
+    if (manifestSignal?.aborted || !current() || !updateInfo.value || !isSuccessor(next, updateInfo.value) || (pendingTarget && !isSuccessor(next, pendingTarget))) return;
+    const saved = await invoke<boolean>('app.updatePredownloadTarget', { version: next.version, sha256: next.sha256, power }, { timeoutMs: 5000 });
     // Saving the hint must precede cancellation: a crash in the handoff may not
     // bring an obsolete package back as a fresh ready notification.
-    if (backgroundGamePaused || installRequested || generation !== backgroundGeneration || !backgroundAllowed) return;
+    if (saved !== true || !current()) return;
     await restoreBackgroundTarget(next);
   })();
   successorProbe = task;
@@ -387,12 +425,19 @@ export function probeBackgroundSuccessor(): Promise<void> {
   return task;
 }
 
-/** Refresh only an adopted native download; do not overwrite a manifest check. */
-export async function refreshAdoptedUpdate(): Promise<void> {
+/** Refresh an adopted native operation while its original observation is current. */
+export async function refreshAdoptedUpdate(admissionCurrent?: () => boolean, signal?: AbortSignal): Promise<void> {
+  const generation = maintenanceGeneration, operation = activeOperation;
+  const { operationId, phase, installerActive } = updateSnapshot;
+  const current = () => generation === maintenanceGeneration && !updateCacheState.busy && !installRequested &&
+    activeOperation === operation && updateSnapshot.operationId === operationId &&
+    updateSnapshot.phase === phase && updateSnapshot.installerActive === installerActive && !signal?.aborted && (admissionCurrent?.() ?? true);
+  if (!current()) return;
   // Reuse the service's bounded refresh opportunity, including while automatic
   // downloads are disabled or paused for a game. This never launches an install.
-  if (!updateCacheState.busy && !installRequested && updateSnapshot.installerActive === true) {
-    const saved = await readNativeUpdateState();
+  if (installerActive === true) {
+    const saved = await readNativeUpdateState(signal);
+    if (!current() || (saved.operationId && saved.operationId !== operationId)) return;
     activeOperation = saved.operationId || '';
     restoreSavedUpdateInfo(saved);
     merge(saved);
@@ -400,9 +445,9 @@ export async function refreshAdoptedUpdate(): Promise<void> {
         ['completed', 'failed', 'interrupted'].includes(saved.phase || '')) selectPendingTarget();
     return;
   }
-  if (updateCacheState.busy || downloadTask || !['downloading', 'validating'].includes(updateSnapshot.phase)) return;
-  const saved = await readNativeUpdateState();
-  if (saved.operationId !== activeOperation) return;
+  if (downloadTask || !['downloading', 'validating'].includes(phase)) return;
+  const saved = await readNativeUpdateState(signal);
+  if (!current() || downloadTask || saved.operationId !== operation) return;
   merge(saved);
   if (saved.downloadActive === false && saved.phase !== 'downloaded' && updateSnapshot.backgroundPaused) { updateSnapshot.phase='interrupted';updateSnapshot.stage='download'; }
   if (saved.downloadActive === false && pendingTarget && !backgroundGamePaused) { selectPendingTarget(); return; }

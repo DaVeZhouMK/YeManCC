@@ -1,17 +1,17 @@
 {
   "schemaVersion": 1,
   "status": "CURRENT_MAINLINE_REBUILT_SOURCE_BOUND_NOT_INSTALLED",
-  "builtAtUtc": "2026-11-05T18:49:27.7163482Z",
-  "helperSha256": "6ea6aa973dc788b325082f02d1f0748224de8df2b3e5a2e1129b0f9236e73ee7",
+  "builtAtUtc": "2026-11-27T20:52:12.5072477Z",
+  "helperSha256": "d6b5c1240dbd1e4c053f911e493c8c9d8937efb61a16c778fe00eb98104f86f8",
   "pythonVersion": "3.13.14",
   "pyinstallerVersion": "6.13.0",
   "source": {
-    "path": "G:\\YeManCC-Work\\Build\\GitRelease\\20261106-024323-formal039\\Workspace\\Mainline\\YeManCC-source\\YeManCC\\PowerControl\\pawnio\\YeManTdpCtl.py",
-    "sha256": "d4d3128e826be07bd2092976662b2bb9dfd9ea449145cacf49f40f1f586c4d05",
-    "bytes": 245085
+    "path": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\PowerControl\\pawnio\\YeManTdpCtl.py",
+    "sha256": "b819ef5d280a5ef5d4f1cb6a433d98f8b3b956928be44c528e81b5341e9fd57c",
+    "bytes": 258814
   },
   "recipe": {
-    "path": "G:\\YeManCC-Work\\Build\\GitRelease\\20261106-024323-formal039\\Workspace\\Mainline\\YeManCC-source\\YeManCC\\PowerControl\\pawnio\\YeManTdpCtl.spec",
+    "path": "G:\\YeManCC-Work\\Mainline\\YeManCC-source\\YeManCC\\PowerControl\\pawnio\\YeManTdpCtl.spec",
     "sha256": "00a502b154896f6f1fc4848f3ff0ee881da66f715107d30da3f2e1539f087e43",
     "bytes": 1018
   },
@@ -21,77 +21,76 @@
     "bytes": 105696
   },
   "command": [
-    "G:\\YeManCC-Work\\Testing\\YMCC\\Workspace\\UXTU-TdpBuild-20261031\\python313\\tools\\python.exe",
+    "G:/YeManCC-Work/Testing/YMCC/Workspace/UXTU-TdpBuild-20261031/python313/tools/python.exe",
     "-m",
     "PyInstaller",
     "--noconfirm",
-    "--clean",
     "--distpath",
-    "G:\\YeManCC-Work\\Build\\GitRelease\\20261106-024323-formal039\\TdpHelperRebuild\\dist",
+    "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\SharedSleepLifecycle-20261112\\all-consumers\\20261128-tdp-retry-suspend-scope\\build\\dist",
     "--workpath",
-    "G:\\YeManCC-Work\\Build\\GitRelease\\20261106-024323-formal039\\TdpHelperRebuild\\work",
-    "G:\\YeManCC-Work\\Build\\GitRelease\\20261106-024323-formal039\\Workspace\\Mainline\\YeManCC-source\\YeManCC\\PowerControl\\pawnio\\YeManTdpCtl.spec"
+    "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\SharedSleepLifecycle-20261112\\all-consumers\\20261128-tdp-retry-suspend-scope\\build\\work",
+    "YeManTdpCtl.spec"
   ],
-  "buildLog": {
-    "path": "G:\\YeManCC-Work\\Build\\GitRelease\\20261106-024323-formal039\\tdp-helper-rebuild.log",
-    "sha256": "b689573b4a4cea36ec5dcefd002a44f7533ad00198544f1ac4710551f3506e6b",
-    "bytes": 5250
-  },
   "analysisToc": {
-    "path": "G:\\YeManCC-Work\\Build\\GitRelease\\20261106-024323-formal039\\TdpHelperRebuild\\work\\YeManTdpCtl\\Analysis-00.toc",
-    "sha256": "fe0e62ddc95d996afd00cd9026d290de4ae644661b60c08dde3e81fdac1e0d2f",
-    "bytes": 32022
+    "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\SharedSleepLifecycle-20261112\\all-consumers\\20261128-tdp-retry-suspend-scope\\build\\work\\YeManTdpCtl\\Analysis-00.toc",
+    "sha256": "5de1bb07504d7e9ff8072e8cd890278d82a005a3b36f9c1da9674ee8da7122ed",
+    "bytes": 34328
   },
   "sourceBinding": {
-    "path": "G:\\YeManCC-Work\\Build\\GitRelease\\20261106-024323-formal039\\TDP-HELPER-EMBEDDED-SOURCE-BINDING.json",
-    "sha256": "7d777bef2e70e019d834e73c927e05e0acb2af074fd93221aee630ae7711954e",
-    "bytes": 870
+    "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\SharedSleepLifecycle-20261112\\all-consumers\\20261128-tdp-retry-suspend-scope\\build\\embedded-source-and-fixture.json",
+    "sha256": "f98cdd221956a6c17335389e58bc0c208511ea70ae86a1be34aa7f23d58266c5",
+    "bytes": 381
+  },
+  "fixtureResults": {
+    "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\SharedSleepLifecycle-20261112\\all-consumers\\20261128-tdp-retry-suspend-scope\\helper-green.log",
+    "sha256": "b9ecd2a4c2e0a0cfa17eca9a034e7af72be9a401f454f24b4e708aeb4da8a9d6",
+    "bytes": 86355
   },
   "files": [
     {
-      "name": "YeManTdpCtl.exe",
-      "path": "G:\\YeManCC-Work\\Build\\GitRelease\\20261106-024323-formal039\\TdpHelperRebuild\\dist\\YeManTdpCtl\\YeManTdpCtl.exe",
-      "sha256": "6ea6aa973dc788b325082f02d1f0748224de8df2b3e5a2e1129b0f9236e73ee7",
-      "bytes": 1922665
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\SharedSleepLifecycle-20261112\\all-consumers\\20261128-tdp-retry-suspend-scope\\build\\dist\\YeManTdpCtl\\YeManTdpCtl.exe",
+      "sha256": "d6b5c1240dbd1e4c053f911e493c8c9d8937efb61a16c778fe00eb98104f86f8",
+      "bytes": 1932228,
+      "name": "YeManTdpCtl.exe"
     },
     {
-      "name": "_internal/base_library.zip",
-      "path": "G:\\YeManCC-Work\\Build\\GitRelease\\20261106-024323-formal039\\TdpHelperRebuild\\dist\\YeManTdpCtl\\_internal\\base_library.zip",
-      "sha256": "e140fea9bcf4a58b066481401c65416fe23708b8c03e81db8cacea60704d96c7",
-      "bytes": 1409329
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\SharedSleepLifecycle-20261112\\all-consumers\\20261128-tdp-retry-suspend-scope\\build\\dist\\YeManTdpCtl\\_internal\\base_library.zip",
+      "sha256": "dd1cdc10f9966d75a3651eb43b3683f5f829aaeea1a81ad5c872ac142cfa44d5",
+      "bytes": 1409329,
+      "name": "_internal/base_library.zip"
     },
     {
-      "name": "_internal/python313.dll",
-      "path": "G:\\YeManCC-Work\\Build\\GitRelease\\20261106-024323-formal039\\TdpHelperRebuild\\dist\\YeManTdpCtl\\_internal\\python313.dll",
+      "path": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\SharedSleepLifecycle-20261112\\all-consumers\\20261128-tdp-retry-suspend-scope\\build\\dist\\YeManTdpCtl\\_internal\\python313.dll",
       "sha256": "3a7a6170ea840bf2a2a76d05b687b946fcdc8d0cfedfe159012b38f1e8959a7c",
-      "bytes": 6132448
+      "bytes": 6132448,
+      "name": "_internal/python313.dll"
     }
   ],
   "changed": [
     {
       "releasePath": "pawnio/YeManTdpCtl.exe",
       "relative": "YeManTdpCtl.exe",
-      "beforeSha256": "9c25f45dab9a1d87d2b7babcdbbc4e52140513607e33790f2f2b607327cd1240",
-      "afterSha256": "6ea6aa973dc788b325082f02d1f0748224de8df2b3e5a2e1129b0f9236e73ee7",
-      "bytes": 1922665,
-      "lockOldSha256": "9C25F45DAB9A1D87D2B7BABCDBBC4E52140513607E33790F2F2B607327CD1240"
+      "beforeSha256": "f5ee44488dfeb34948f90f93b0daa4b41b6b43f38fecb84f5e6eeca844cb2402",
+      "afterSha256": "d6b5c1240dbd1e4c053f911e493c8c9d8937efb61a16c778fe00eb98104f86f8",
+      "bytes": 1932228,
+      "lockOldSha256": "F5EE44488DFEB34948F90F93B0DAA4B41B6B43F38FECB84F5E6EECA844CB2402"
     },
     {
       "releasePath": "pawnio/_internal/base_library.zip",
       "relative": "_internal/base_library.zip",
-      "beforeSha256": "3a5727c1612992dbebff97edbd5c4256677facb3612519188958069a43444310",
-      "afterSha256": "e140fea9bcf4a58b066481401c65416fe23708b8c03e81db8cacea60704d96c7",
+      "beforeSha256": "6b87fb61f62adf00bc36454cc7100c885ebf4732d1d926ef7397dd331c0a80f8",
+      "afterSha256": "dd1cdc10f9966d75a3651eb43b3683f5f829aaeea1a81ad5c872ac142cfa44d5",
       "bytes": 1409329,
-      "lockOldSha256": "3A5727C1612992DBEBFF97EDBD5C4256677FACB3612519188958069A43444310"
+      "lockOldSha256": "6B87FB61F62ADF00BC36454CC7100C885EBF4732D1D926EF7397DD331C0A80F8"
     }
   ],
   "sourceToBuiltCandidateBound": true,
   "driverOrModuleBytesChanged": false,
   "canonicalSourceRelativePath": "PowerControl/pawnio/YeManTdpCtl.py",
-  "canonicalSourceSha256": "d4d3128e826be07bd2092976662b2bb9dfd9ea449145cacf49f40f1f586c4d05",
+  "canonicalSourceSha256": "b819ef5d280a5ef5d4f1cb6a433d98f8b3b956928be44c528e81b5341e9fd57c",
   "originalReleaseFileSetRetained": true,
   "newBinaryDependenciesAdded": false,
   "helperExecuted": false,
   "hardwareAcceptance": false,
-  "fixtureValidation": "NOT_RUN"
+  "fixtureValidation": "COMPILED_DAEMON_RESUME_SCOPE_AND_PIPE_SESSION_PASS"
 }

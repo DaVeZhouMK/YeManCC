@@ -1,0 +1,21 @@
+{
+  "virtual.host-epoch-missing": { "area": "virtual-gamepad", "summary": "An active virtual output receipt has no positive host generation; UI must not mark the output ready.", "fixture": "virtual-host-epoch" },
+  "virtual.start-failed": { "area": "virtual-gamepad", "summary": "Native virtual output start reached its failure terminal state.", "fixture": "virtual-start-failure" },
+  "virtual.transport-fault": { "area": "virtual-gamepad", "summary": "Native confirmed a virtual output backend transport fault.", "fixture": "virtual-transport-fault" },
+  "virtual.return-unconfirmed": { "area": "virtual-gamepad", "summary": "After disabling virtual output, native could not confirm physical input return.", "fixture": "virtual-physical-return" },
+  "virtual.isolation-degraded": { "area": "virtual-gamepad", "summary": "Native readback reported degraded virtual output isolation.", "fixture": "virtual-isolation-degraded" },
+  "fan.adapter-unsupported": { "area": "fan-adaptation", "summary": "The fan host definitively reported that its adapter cannot control this device.", "fixture": "fan-adapter-unsupported", "context": "model" },
+  "fan.adapter-admission-failed": { "area": "fan-adaptation", "summary": "The fan host could not admit the device adapter or its required prerequisite.", "fixture": "fan-adapter-admission", "context": "model" },
+  "fan.protocol-invalid": { "area": "fan-adaptation", "summary": "A fan host response was invalid or protocol-incompatible.", "fixture": "fan-protocol-invalid" },
+  "fan.curve-write-failed": { "area": "fan-adaptation", "summary": "The fan host returned a terminal curve write failure.", "fixture": "fan-curve-write", "context": "model" },
+  "capability.fan-declaration-conflict": { "area": "capability-library", "summary": "The fan capabilities declare control but the actual adapter reports unsupported.", "fixture": "capability-fan-conflict", "context": "model" },
+  "capability.tdp-adapter-unavailable": { "area": "capability-library", "summary": "A TDP catalog model is registered but native reported its execution capability not ready.", "fixture": "capability-tdp-unavailable", "context": "model" },
+  "capability.charge-contract-invalid": { "area": "capability-library", "summary": "The battery charge capability reply failed the typed response contract.", "fixture": "capability-charge-contract" },
+  "capability.charge-adapter-failed": { "area": "capability-library", "summary": "The battery declares charge control support, but its adapter reports a failed operation.", "fixture": "capability-charge-adapter", "context": "model" },
+  "capability.input-contract-invalid": { "area": "capability-library", "summary": "The physical controller feedback capability response did not match the expected wire contract.", "fixture": "capability-input-contract" },
+  "runtime.vue-error": { "area": "runtime", "summary": "A Vue component threw an uncaught runtime error.", "fixture": "runtime-vue-error", "context": "route" },
+  "runtime.window-error": { "area": "runtime", "summary": "The main WebView surfaced an uncaught script error.", "fixture": "runtime-window-error", "context": "route" },
+  "runtime.unhandled-rejection": { "area": "runtime", "summary": "The main WebView surfaced an unhandled promise rejection.", "fixture": "runtime-unhandled-rejection", "context": "route" },
+  "runtime.startup-failed": { "area": "runtime", "summary": "The startup readiness sequence failed or timed out.", "fixture": "runtime-startup" },
+  "runtime.webview-recovering": { "area": "runtime", "summary": "The native shell observed current main WebView browser/renderer failure or renderer unresponsiveness before a document handshake.", "fixture": "runtime-webview-recovery" }
+}

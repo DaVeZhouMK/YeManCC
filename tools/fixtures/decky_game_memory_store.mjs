@@ -51,17 +51,23 @@ function fixture(initial=seed(),ownerContext={}){
   const documents=new Map([[main,JSON.stringify(initial)]]),calls=[];
   let failMain=0,waitMain=null,notifications=0;
   const generation=ownerContext.generation??(()=>1),deadlineTimers=new Set();
-  const deadlines={TextEncoder,setTimeout:(run,delay)=>{assert.ok([2000,8000].includes(delay),"Only original bounded config I/O deadlines belong to this store fixture");const timer=setTimeout(()=>{deadlineTimers.delete(timer);run();},delay);deadlineTimers.add(timer);return timer;},clearTimeout:timer=>{clearTimeout(timer);deadlineTimers.delete(timer);}};
+  const deadlines={TextEncoder,AbortController,setTimeout:(run,delay)=>{assert.ok([2000,8000].includes(delay),"Only original bounded config I/O deadlines belong to this store fixture");const timer=setTimeout(()=>{deadlineTimers.delete(timer);run();},delay);deadlineTimers.add(timer);return timer;},clearTimeout:timer=>{clearTimeout(timer);deadlineTimers.delete(timer);}};
   // The production profile store now rechecks observed game readiness and full identity.
   const sameTarget=load(functions('src/bridge/gamedetect.ts',['sameIdentity'])+'\nmodule.exports={sameIdentity};').sameIdentity;
   const gameCurrent=ownerContext.gameCurrent??(()=>true);
+  let ticket=0,writeState='unknown';
   const fakeFs={
+    gameCustomWriteTicket:async()=>{writeState='reserved';return ++ticket;},
+    gameCustomWriteStatus:async id=>({ticket:id,state:id===ticket?(writeState==='reserved'?writeState='retired':writeState):'unknown'}),
+    gameCustomWriteCurrent:async()=>({ticket,state:writeState,remainingMs:0}),
     exists:async target=>{calls.push(['exists',target]);return documents.has(target);},
     readTextFile:async target=>{calls.push(['read',target]);if(!documents.has(target))throw new Error('Memory document absent');return documents.get(target);},
-    writeTextFileAtomic:async(target,text)=>{calls.push(['write',target]);if(target===main&&failMain>0){failMain--;throw new Error('injected memory-only write failure');}if(target===main&&waitMain){const waiting=waitMain;waitMain=null;await waiting;}documents.set(target,text);if(ownerContext.afterWrite)await ownerContext.afterWrite(target,text);},
+    writeTextFileAtomic:async(target,text)=>{calls.push(['write',target]);writeState='running';if(target===main&&failMain>0){failMain--;writeState='failed';throw new Error('injected memory-only write failure');}if(target===main&&waitMain){const waiting=waitMain;waitMain=null;await waiting;}documents.set(target,text);writeState='committed';if(ownerContext.afterWrite)await ownerContext.afterWrite(target,text);},
   };
   const frameModel=load(fs.readFileSync(path.join(root,'src/bridge/frameRateModel.ts'),'utf8'));
   const modules={'./bootModeGlobalPreferences':blockedModule('bootModeGlobalPreferences'),'./settingsSnapshot':{snapshotSettingsData},'./powerSource':{powerSourceMode:{value:'ac'}},'./performanceControls':performanceControlsModule,'./gameCorePolicy':blockedModule('gameCorePolicy'),'./frameRateLimits':{...frameModel,ensureGlobalFrameRates:async()=>frameModel.frameRatePair({})},'./api':{fs:fakeFs,powerLifecycle:blockedModule('powerLifecycle')},'./settingsRepository':{SETTINGS_FILE:main.replace('game-custom.json','yeman-settings.json'),loadSettings:ownerContext.loadSettings?async()=>{await ownerContext.loadSettings();return {};}:async()=>({}),mergeSettings,readSettingsSection:blocked('legacy settings read'),replaceSettingsSection:blocked('legacy settings replace'),getSettingsGeneration:generation,assertSettingsGeneration:expected=>{if(expected!==generation())throw Error('settings generation changed');},saveSettingsSection:blocked('settings save')},'./gamePolicyTarget':ownerContext.game?{getPolicyGame:ownerContext.game,gamePolicyKey}:blockedModule('policyGame'),'./gamedetect':ownerContext.game?{isGameStatusCurrent:gameCurrent,isCurrentGameTarget:target=>gameCurrent()&&!!ownerContext.game()&&sameTarget(target,ownerContext.game())}:blockedModule('gameDetect'),'./yeman':blockedModule('hardware'),'./cpuProfiles':blockedModule('cpuProfiles'),'./autofloat':blockedModule('autofloat')};
+  modules['./settingsRepository'].validateSettingsRead=async()=>{await ownerContext.loadSettings?.();};
+  modules['./powerLifecycleState']=blockedModule('wake performance outside config store fixture');
   // Test-only access to the ORIGINAL pure normalizer. No production export/edit.
   const store=load(storeSource+'\nexport function normalizeGameMemoryView(value){return normalizeGameCustom(value);}',modules,deadlines);
   store.onGameCustomConfigChanged(()=>{notifications++;});

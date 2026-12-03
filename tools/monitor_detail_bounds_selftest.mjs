@@ -45,7 +45,23 @@ struct Harness{bool enabled=false,reject=false;std::vector<std::function<void()>
  Harness h;h.set(true);h.reject=true;h.send(0);check("pool rejection is bounded and observable",h.queue.stats()["pendingRows"]==1&&h.queue.stats()["submitFailures"]==1&&h.jobs.empty());h.reject=false;h.send(1000);h.run();check("a later allowed sample recovers a failed schedule",h.written.size()==2&&h.queue.stats()["pendingRows"]==0);
 }
 {
- Harness h;h.set(true);h.send(0);check("export drains and flushes on its caller worker",h.written.empty());h.queue.flushForExport();check("export includes the pending partial batch",h.written.size()==1&&h.flushes==1);h.send(1000);check("export cannot duplicate the already queued pool job",h.jobs.size()==1);h.run();check("queued worker after export does not double-write",h.written.size()==2);
+ Harness h;h.set(true);h.send(0);check("export drains and flushes on its caller worker",h.written.empty());const bool flushed=h.queue.flushForExport();check("export includes the pending partial batch",flushed&&h.written.size()==1&&h.flushes==1);h.send(1000);check("export cannot duplicate the already queued pool job",h.jobs.size()==1);h.run();check("queued worker after export does not double-write",h.written.size()==2);
+}
+{
+ int flushes=0,captures=0;
+ Queue q({[]{return true;},[](auto){return false;},[](auto line){return line!="failed";},[&]{return ++flushes==2;},[]{}});
+ const SampleKey sample{9007199254740993ULL,2,3,4,5};
+ const auto first=q.permit(0),second=q.permit(1000);
+ check("both samples admitted",first&&second&&q.offer("written",*first,sample)&&q.offer("failed",*second,SampleKey{1,2,3,8,9}));
+ std::optional<SampleKey> lastWritten;
+ const bool early=q.flushForExport(&lastWritten);
+ const bool source=q.withExportSourceBoundary([&]{++captures;});
+ check("failed initial flush remains distinct from successful source-open flush",!early&&source&&flushes==2&&captures==1);
+ check("failed append does not replace last successful sample",lastWritten&&lastWritten->evidence()==sample.evidence());
+ const auto third=q.permit(2000);
+ check("unkeyed sample admitted",third&&q.offer("unkeyed",*third));
+ q.flushForExport(&lastWritten);
+ check("successful unkeyed append clears the earlier sample",!lastWritten);
 }
 {
  Harness h;h.set(true);h.send(0);h.queue.requestClose();check("idle close drains pending records on the executor",h.written.empty()&&h.closes==0);h.run();check("idle close preserves the detailed gate for later samples",h.written.size()==1&&h.closes==1&&h.send(1000));h.run();check("logging resumes after an idle batch close",h.written.size()==2);

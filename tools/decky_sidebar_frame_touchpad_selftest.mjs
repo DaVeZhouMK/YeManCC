@@ -79,9 +79,10 @@ if (process.argv.includes('--queued-save-only')) {
 } else {
 const {createMirrorHostFixture}=await import('./fixtures/decky_mirror_host_fixture.mjs');
 const runId='d'.repeat(32),peer={connection:'1',runId},cases=[];let sequence=0;
+const requestedCases=new Set();for(let i=2;i<process.argv.length;i+=2){const name=process.argv[i+1];assert(process.argv[i]==='--case'&&name&&!requestedCases.has(name),'Use unique exact --case names');requestedCases.add(name);}const notRun=[];
 const flush=async()=>{for(let i=0;i<200;i++)await Promise.resolve();};const stripLegacyProfile=(value)=>{const copy=JSON.parse(JSON.stringify(value));for(const key of ['acMode','dcMode','corePolicyEnabled','corePolicyMode','hyperThreadPolicyEnabled','hyperThreadPolicy','tdpMax','cpuPreset','coreMode','fpsTarget','cpuTarget','tdpStrategy'])delete copy[key];return copy;};
 async function fixture(initial,options={}){const f=await createMirrorHostFixture({initial,...options});f.ready();f.read=async()=>{f.emit('deckySidebar.mirrorRequest',{...peer,request:{command:'snapshot',runId}});await flush();return f.replies.at(-1).message.snapshot;};f.edit=async(command,field,value,expected)=>{const s=expected??await f.read(),n=++sequence;f.emit('deckySidebar.mirrorRequest',{...peer,request:{command,runId,clientId:'newcontrols',id:'newcontrols:'+n,sequence:n,generation:s.generation,revision:s.revision,identity:command==='frame.setField'?s.game?.identity??'':undefined,args:{field,value}}});await flush();return f.replies.findLast(r=>r.message.id==='newcontrols:'+n)?.message;};return f;}
-async function check(name,fn){await fn();cases.push(name);}
+async function check(name,fn){if(requestedCases.size&&!requestedCases.has(name)){notRun.push(name);return;}await fn();cases.push(name);}
 await check('FPS snapshot reads independent pair rather than performance-combination legacy 60/30',async()=>{const f=await fixture(),s=await f.read();assert.equal(s.frames.pair.ac.fps,120);assert.equal(s.frames.pair.dc.fps,60);assert.equal(s.frames.dedicated,false);assert.equal(s.actions.frames,true);assert.equal(f.counts.frameApplies,0);assert.equal(f.counts.saves,0);assert.ok(!JSON.stringify(s).includes('controlAdmission'));f.stop();});
 await check('first FPS edit in global scope saves original global rates without creating an EXE profile',async()=>{const f=await fixture(),before=structuredClone(f.state.schedule);const r=await f.edit('frame.setField','acFps','90');assert.equal(r.ok,true);assert.equal(r.result.saved,true);assert.equal(r.result.applied,true);assert.equal(f.counts.frameApplies,1);assert.equal(f.counts.globalFrameSaves,1);assert.equal(f.memory.raw().entries['game.exe'],undefined);assert.equal(f.memory.raw().rtss['game.exe'],undefined);assert.equal(f.state.globalFrames.ac.fps,90);assert.equal(f.state.globalFrames.dc.fps,60);assert.deepEqual(f.state.schedule,before);assert.equal((await f.read()).frames.dedicated,false);assert.equal(f.counts.touchpadSaves,0);f.stop();});
 for(const scope of ['global','dedicated'])for(const side of ['ac','dc'])await check(scope+' '+side+' slider minimum15 FPS reaches the original owner and confirmed mirror',async()=>{
@@ -97,7 +98,49 @@ await check('FPS lower-bound repair retains disabled, below-minimum and above-ce
 await check('existing RTSS record and opaque EXE snapshots are preserved when FPS changes',async()=>{const data=seed();data.entries['game.exe']={...profile(),padPersona:'elite',gyroOverride:'racing',gyroPreset:'racing'};data.rtss['game.exe']={enabled:true,acFps:90,dcFps:35,acCeiling:120,dcCeiling:60};const f=await fixture(data),before=stripLegacyProfile(f.memory.view().entries['game.exe']);assert.equal((await f.edit('frame.setField','acFps','100')).ok,true);const raw=f.memory.raw();assert.deepEqual(stripLegacyProfile(raw.entries['game.exe']),before);assert.equal(raw.rtss['game.exe'].dcFps,35);assert.equal(raw.rtss['other.exe'].acFps,50);assert.equal(raw.rtss['other.exe'].dcFps,30);f.stop();});
 await check('AC/DC power source displays one editable side; old side command rejected with zero saves',async()=>{const f=await fixture();f.state.powerSource='dc';f.powerChanged();const s=await f.read();assert.equal((await f.edit('frame.setField','acFps','90',s)).ok,false);assert.equal(f.counts.saves,0);assert.equal((await f.edit('frame.setField','dcFps','45')).ok,true);assert.equal(f.state.globalFrames.dc.fps,45);assert.equal(f.state.globalFrames.ac.fps,120);f.stop();});
 await check('no-game global frame edit keeps DC and all EXE data untouched',async()=>{const f=await fixture();f.state.game=null;f.gameChanged();const s=await f.read();assert.equal(s.actions.game,false);assert.equal(s.actions.frames,true);assert.equal((await f.edit('frame.setField','acFps','95')).ok,true);assert.equal(f.counts.globalFrameSaves,1);assert.equal(f.counts.saves,0);assert.deepEqual(f.memory.raw().entries,{});assert.equal(f.state.globalFrames.dc.fps,60);assert.equal((await f.read()).frames.pair.ac.fps,95);f.stop();});
-await check('unlimited ceiling preserves remembered FPS, and enable ceiling follows the original clamp semantics',async()=>{const f=await fixture();await f.edit('frame.setField','acFps','95');await f.edit('frame.setField','acCeiling','0');let s=await f.read();assert.equal(s.frames.pair.ac.fps,0);assert.equal(s.frames.pair.ac.lastFps,95);assert.equal((await f.edit('frame.setField','acFps','80')).ok,false);await f.edit('frame.setField','acCeiling','60');s=await f.read();assert.equal(s.frames.pair.ac.fps,60);assert.equal(s.frames.pair.ac.ceiling,60);assert.equal(s.frames.pair.dc.fps,60);f.stop();});
+await check('unlimited ceiling preserves remembered FPS, and enable ceiling follows the original clamp semantics',async()=>{const f=await fixture();await f.edit('frame.setField','acFps','95');await f.edit('frame.setField','acCeiling','0');let s=await f.read();assert.equal(s.frames.pair.ac.fps,0);assert.equal(s.frames.pair.ac.lastFps,95);assert.equal((await f.edit('frame.setField','acFps','80')).ok,false);await f.edit('frame.setField','acCeiling','60');s=await f.read();assert.equal(s.frames.pair.ac.fps,60);assert.equal(s.frames.pair.ac.ceiling,60);assert.equal(s.frames.pair.dc.fps,60);f.stop();
+ for(const scope of ['global','dedicated'])for(const side of ['ac','dc']){
+  const initial=scope==='dedicated'?seed():undefined;
+  if(initial){initial.entries['game.exe']=profile();initial.rtss['game.exe']={enabled:true,acFps:30,dcFps:30,acCeiling:30,dcCeiling:30};}
+  const f=await fixture(initial);f.state.powerSource=side;f.powerChanged();
+  try{
+   const opposite=side==='ac'?'dc':'ac',before=await f.read();
+   const entries=JSON.parse(JSON.stringify(f.memory.view().entries)),schedule=structuredClone(f.state.schedule),other=structuredClone(before.frames.pair[opposite]);
+   const writesBefore=f.counts.frameApplies;
+   for(const ceiling of [30,60,0,120,30]){
+    const old=await f.read(),expectedLast=ceiling||old.frames.pair[side].fps||old.frames.pair[side].lastFps;
+    const globalSaves=f.counts.globalFrameSaves,saves=f.counts.saves,applies=f.counts.frameApplies;
+    const changed=ceiling!==old.frames.pair[side].ceiling||ceiling!==old.frames.pair[side].fps;
+    let reply=await f.edit('frame.setField',side+'Ceiling',String(ceiling),old);
+    if(!reply){const id='newcontrols:'+sequence;await new Promise(setImmediate);reply=f.replies.findLast(row=>row.message.id===id)?.message;}
+    assert(reply,'Missing reply for '+scope+' '+side+' ceiling='+ceiling+' '+JSON.stringify({counts:f.counts,recent:f.replies.slice(-3)}));
+    assert.equal(reply.ok,true,JSON.stringify(reply));
+    const current=await f.read();
+    assert.deepEqual(current.frames.pair[side],{fps:ceiling,ceiling,lastFps:expectedLast},scope+' '+side+' selected ceiling becomes actual target');
+    assert.deepEqual(current.frames.pair[opposite],other);
+    assert.equal(f.counts.frameApplies,applies+Number(changed),'Changed ceiling uses the original limiter exactly once');
+    assert.equal(f.counts.globalFrameSaves,globalSaves+Number(changed&&scope==='global'));
+    assert.equal(f.counts.saves,saves+Number(changed&&scope==='dedicated'));
+   }
+   assert.deepEqual(f.memory.raw().entries,entries,'FPS cannot rewrite performance/input profile');
+   assert.deepEqual(f.state.schedule,schedule,'FPS cannot rewrite TDP schedule');
+   const stale=await f.read();await f.edit('frame.setField',side+'Ceiling','60',stale);
+   const count=f.counts.frameApplies;assert.equal((await f.edit('frame.setField',side+'Ceiling','120',stale)).ok,false,'Old source cannot restore another cap');assert.equal(f.counts.frameApplies,count);
+   assert(f.counts.frameApplies>writesBefore);
+  }finally{f.stop();}
+ }
+ const model=load(fs.readFileSync(path.join(root,'src/bridge/frameRateModel.ts'),'utf8'));
+ const identity=load(functions('src/bridge/deckyGameActions.ts',['gameMirrorIdentity']),{}, {gamePolicyKey}).gameMirrorIdentity;
+ const {createFrameMirrorActions}=load(fs.readFileSync(path.join(root,'src/bridge/deckyFrameActions.ts'),'utf8'),{'./frameRateModel':model,'./deckyGameActions':{gameMirrorIdentity:identity}});
+ const game={name:'game.exe',path:'C:/Games/game.exe',pid:10,processCreated:'100',identityGeneration:1};
+ const pair=model.frameRatePair({ac:{fps:30,ceiling:30,lastFps:30},dc:{fps:30,ceiling:30,lastFps:30}}),config=seed();
+ let rejectedSaves=0,applies=0,releases=0;
+ const action=createFrameMirrorActions({allowed:()=>true,game:()=>game,side:()=> 'ac',power:async()=>({generation:9,phase:'ready',hardwareWritesAllowed:true}),
+  acquire:()=>()=>{releases++;},read:async()=>({pair,global:pair,config,schedule:{enabled:true},game,dedicated:true,source:'save-rejection'}),key:gamePolicyKey,label:()=> 'Game',gyro:async()=>{throw Error('Unexpected gyro read');},
+  save:async()=>{rejectedSaves++;throw Error('Injected save-owner rejection');},saveGlobal:async()=>{throw Error('Unexpected global save');},apply:async()=>{applies++;return true;}});
+ await assert.rejects(action.execute({field:'acCeiling',value:'60'},{generation:9,gameIdentity:identity(game),controlAdmission:{frames:'save-rejection'},checkpoint:()=>{}}),/Injected save-owner rejection/);
+ assert.equal(rejectedSaves,1);assert.equal(applies,0,'A rejected original save cannot reach limiter');assert.equal(releases,1,'Save rejection releases the original owner');
+});
 await check('invalid/unsupported frame values fail before save or original RTSS owner',async()=>{const f=await fixture();for(const [field,value]of [['acFps','NaN'],['acFps','14'],['acFps','301'],['acFps','90.1'],['acFps','090'],['acCeiling','46'],['exe','x']])assert.equal((await f.edit('frame.setField',field,value)).ok,false);assert.equal(f.counts.saves,0);assert.equal(f.counts.frameApplies,0);f.stop();});
 await check('FPS save is truthful when original limiter application fails: saved pending, not applied',async()=>{const f=await fixture();f.state.frameApplyResult=false;const r=await f.edit('frame.setField','acFps','90');assert.equal(r.result.saved,true);assert.equal(r.result.applied,false);assert.equal(r.result.pending,true);assert.equal(f.state.globalFrames.ac.fps,90);f.stop();});
 await check('frame private source races reject silent RTSS/global changes after snapshot',async()=>{for(const mode of ['rtss','global']){const f=await fixture(),s=await f.read();if(mode==='rtss'){const raw=f.memory.raw();raw.rtss['game.exe']={enabled:true,acFps:80,dcFps:45};f.memory.documents.set(main,JSON.stringify(raw));}else f.state.globalFrames.ac.fps=100;assert.equal((await f.edit('frame.setField','acFps','90',s)).ok,false);assert.equal(f.counts.saves,0);assert.equal(f.counts.frameApplies,0);f.stop();}});
@@ -133,11 +176,11 @@ await check('pending power still protects global touchpad saves without adding t
   assert.equal((await f.edit('touchpad.setField','summonPosition','same',s)).ok,false);assert.equal(f.counts.touchpadSaves,0);
   assert.equal(f.memory.lock.isQuickActionBusy(),false);f.stop();
 });
-const screenOriginal=load(fs.readFileSync(path.join(root,'src/bridge/screenTouchpads.ts'),'utf8'),{'./ipc':{isNativeRuntime:false}});
+let screenOriginalModule;const screenOriginal=()=>screenOriginalModule??=load(fs.readFileSync(path.join(root,'src/bridge/screenTouchpads.ts'),'utf8'),{'./ipc':{isNativeRuntime:false}});
 await check('an in-flight touchpad save never takes or releases the YMCC cross-view quick-action lock',async()=>{
-  const adapter=load(fs.readFileSync(path.join(root,'src/bridge/deckyTouchpadActions.ts'),'utf8'),{'./screenTouchpads':screenOriginal});
+  const adapter=load(fs.readFileSync(path.join(root,'src/bridge/deckyTouchpadActions.ts'),'utf8'),{'./screenTouchpads':screenOriginal()});
   const lock=load(fs.readFileSync(path.join(root,'src/bridge/quickActionLock.ts'),'utf8'));
-  const state={...screenOriginal.screenTouchpadDefaults('disabled'),ok:true,available:true,persona:'disabled'};
+  const state={...screenOriginal().screenTouchpadDefaults('disabled'),ok:true,available:true,persona:'disabled'};
   const fields=adapter.touchpadMirrorFields('disabled',false,state),source=adapter.touchpadMirrorSource('disabled',false,state);
   let finishSave,entered=false;const pendingSave=new Promise(resolve=>{finishSave=resolve;});
   const actions=adapter.createTouchpadMirrorActions({allowed:()=>true,read:async()=>({persona:'disabled',virtualEnabled:false,state,fields,source}),
@@ -149,7 +192,7 @@ await check('an in-flight touchpad save never takes or releases the YMCC cross-v
   try{finishSave();assert.equal((await saving).saved,true);assert.equal(lock.isQuickActionBusy(),true);}finally{release();}
   assert.equal(lock.isQuickActionBusy(),false);
 });
-async function standaloneFixture(){const f=await fixture();f.state.input.outputTarget={persona:'disabled',buttonMappingEnabled:false};f.state.touchpads={...screenOriginal.screenTouchpadDefaults('disabled'),ok:true,available:true,visible:false,persona:'disabled',steamDeckAvailable:false,ps5Available:false};return f;}
+async function standaloneFixture(){const f=await fixture();f.state.input.outputTarget={persona:'disabled',buttonMappingEnabled:false};f.state.touchpads={...screenOriginal().screenTouchpadDefaults('disabled'),ok:true,available:true,visible:false,persona:'disabled',steamDeckAvailable:false,ps5Available:false};return f;}
 await check('disabled global persona exposes original independent-key modes without enabling virtual touch mapping',async()=>{const f=await standaloneFixture(),s=await f.read();assert.equal(s.touchpads.fields.standaloneSpecialMode.supported,true);assert.deepEqual(s.touchpads.fields.standaloneSpecialMode.choices.map(o=>o.data),['off','steamdeck','ps5']);assert.equal(s.touchpads.fields.specialMask.supported,false);assert.equal(s.touchpads.fields.rearMask.supported,false);for(const key of ['leftMode','rightMode','singleMode'])assert.ok(!s.touchpads.fields[key].choices.some(o=>o.data==='steamdeck'||o.data==='dualsense'));assert.equal(f.counts.touchpadSaves,0);f.stop();});
 await check('independent Steam/PS pairs save only standaloneSpecialMode through original global owner',async()=>{const f=await standaloneFixture();Object.assign(f.state.touchpads,{enabled:true,layout:'dual',leftMode:'wasd',rightMode:'mouse',singleMode:'arrows'});const original=structuredClone(f.state.touchpads),input=structuredClone(f.state.input);for(const value of ['steamdeck','ps5','off']){assert.equal((await f.edit('touchpad.setField','standaloneSpecialMode',value)).ok,true);assert.deepEqual({...f.state.touchpads,standaloneSpecialMode:original.standaloneSpecialMode},original);}assert.equal(f.counts.touchpadSaves,3);assert.deepEqual(f.state.input,input);assert.equal(f.counts.inputSaves,0);assert.equal(f.counts.saves,0);assert.equal(f.counts.frameApplies,0);f.stop();});
 await check('independent functional keys remain global with no confirmed game',async()=>{const f=await standaloneFixture();f.state.game=null;f.gameChanged();assert.equal((await f.edit('touchpad.setField','standaloneSpecialMode','steamdeck')).ok,true);assert.equal(f.counts.saves,0);assert.deepEqual(f.memory.raw().entries,{});f.stop();});
@@ -188,6 +231,7 @@ await check('a committed FPS edit cannot dispatch an old apply across a new powe
  const r=await f.edit('frame.setField','acFps','90');assert.equal(r.ok,true);assert.equal(r.result.saved,true);assert.equal(r.result.applied,false);assert.equal(r.result.pending,true);assert.equal(f.state.globalFrames.ac.fps,90);assert.equal(f.counts.globalFrameSaves,1);assert.equal(f.counts.frameApplies,0);f.stop();
 });
 
-fs.writeFileSync(path.join(task,'validation/MAINLINE23-FRAME-TOUCHPAD.json'),JSON.stringify({cases:cases.length,results:cases,productionHostRelayAdapters:true,originalStore:true,independentFrameModel:true,touchpadsGlobalOnly:true,realConfigWrites:0,hardwareWrites:0},null,2));console.log('Frame/touchpad PASS '+cases.length);
+assert(!requestedCases.size||cases.length===requestedCases.size,'Unknown original frame case selection');
+fs.writeFileSync(path.join(task,'validation/MAINLINE23-FRAME-TOUCHPAD.json'),JSON.stringify({selection:[...requestedCases],notRun,fullOriginalSuiteExecuted:!requestedCases.size,cases:cases.length,results:cases,productionHostRelayAdapters:true,originalStore:true,independentFrameModel:true,touchpadsGlobalOnly:true,realConfigWrites:0,hardwareWrites:0},null,2));console.log('Frame/touchpad '+(requestedCases.size?'SELECTED ':'')+'PASS '+cases.length);
 
 }

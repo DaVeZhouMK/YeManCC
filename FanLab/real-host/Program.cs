@@ -2234,6 +2234,8 @@ internal sealed class HostState
     public long PowerOperationGeneration { get; set; }
     public string? PowerOperationStatus { get; set; }
     public string? PowerOperationOutcome { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ResumeAwaitingPublicGrant { get; set; }
     public int PowerOperationAttempt { get; set; }
     // FAN-943: these are effective software capability evidence, not physical control proof.
     public bool? FanCapabilitySupported { get; set; }
@@ -7939,19 +7941,6 @@ internal sealed partial class RealHcBackend : IDisposable
         // §4.C：命令通道按实际 provider 路线定义（ROG=CPU/GPU/Mid 命令点；MSI=CPU/GPU 表通道；
         // GPD=两路 duty 逻辑通道 Fan1/Fan2；其余=aggregate）。不硬填 CPU/GPU/Mid 以免捏造第三风扇。
         var fanIds = ResolveFanCommandChannels(Route?.RestoreStrategy).ToArray();
-        var perFan = fanIds.Select(fanId => new
-        {
-            fanId,
-            requestedCurve = requested,
-            normalizedCurve = asusNormalization ? normalized : null,
-            transportResult = "not-observed",
-            callbackResult = "not-observed",
-            readback = "not-observed",
-            readbackMatch = "not-observed",
-            physicalObservation = "not-observed",
-            physicalWindow = "not-observed",
-            owner = "not-observed",
-        }).ToArray();
         return new
         {
             phase,
@@ -7973,7 +7962,7 @@ internal sealed partial class RealHcBackend : IDisposable
             physicalObservation = "not-observed",
             physicalWindow = "not-observed",
             owner = "not-observed",
-            perFan,
+            perFanBeginCopiesV1 = 1,
         };
     }
 
@@ -9356,7 +9345,13 @@ internal sealed partial class RealHcBackend : IDisposable
                     deviceType = assembly!.GetType("HandheldCompanion.Devices.IDevice", throwOnError: true), Diagnostic);
             if (device is null)
             {
-                if (string.IsNullOrWhiteSpace(options.HcDeviceType))
+                var board = assembly!.GetType("HandheldCompanion.MotherboardInfo", true)!;
+                object? BoardValue(string name) => board.GetProperty(name, BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+                var manufacturer = BoardValue("Manufacturer") as string;
+                var product = BoardValue("Product") as string;
+                var aliasedFactory = SelectLegacyFanFactoryAlias(manufacturer, product, options.HcDeviceType);
+                var factory = aliasedFactory ?? options.HcDeviceType;
+                if (string.IsNullOrWhiteSpace(factory))
                 {
                     RunHcInitializationStage("device.get-current", () =>
                         device = deviceType!.GetMethod("GetCurrent", BindingFlags.Public | BindingFlags.Static)?.Invoke(null, null)
@@ -9366,17 +9361,29 @@ internal sealed partial class RealHcBackend : IDisposable
                 {
                     RunHcInitializationStage("device.construct", () =>
                     {
-                        // §18 诊断/无硬件联调：开发机不是 ROG 掌机，GetCurrent 不会返回 ROGAlly。
-                        // 按类型名构造候选设备实例，其余初始化步骤与生产一致。
-                        var requestedType = assembly!.GetType(options.HcDeviceType, throwOnError: true)
-                            ?? throw new InvalidOperationException($"HC device type not found: {options.HcDeviceType}");
+                        // Internal DMI aliases and diagnostic overrides use the same type guard.
+                        var requestedType = assembly!.GetType(factory, throwOnError: true)
+                            ?? throw new InvalidOperationException($"HC device type not found: {factory}");
                         // This fixed headless profile admits only the audited HC device class set.
                         if (requestedType.Assembly != assembly || requestedType.IsAbstract ||
                             !deviceType!.IsAssignableFrom(requestedType) ||
                             requestedType.Namespace != "HandheldCompanion.Devices")
-                            throw new InvalidOperationException($"HC diagnostic type is outside the approved device profile: {options.HcDeviceType}");
-                        device = Activator.CreateInstance(requestedType)
-                            ?? throw new InvalidOperationException($"HC device type could not be constructed: {options.HcDeviceType}");
+                            throw new InvalidOperationException($"HC type is outside the approved device profile: {factory}");
+                        var selected = Activator.CreateInstance(requestedType)
+                            ?? throw new InvalidOperationException($"HC device type could not be constructed: {factory}");
+                        if (aliasedFactory is not null)
+                        {
+                            // Mirror GetCurrent's identity population, retaining the actual board SKU.
+                            void Set(string name, object? value) => deviceType!.GetField(name)!.SetValue(selected, value);
+                            Set("ManufacturerName", manufacturer!.ToUpperInvariant());
+                            Set("ProductName", product);
+                            Set("SystemName", BoardValue("SystemName"));
+                            Set("SystemModel", BoardValue("SystemModel"));
+                            Set("Version", BoardValue("Version"));
+                            Set("Processor", BoardValue("ProcessorName"));
+                            Set("NumberOfCores", BoardValue("NumberOfCores"));
+                        }
+                        device = selected;
                     }, Diagnostic);
                 }
             }
@@ -9404,6 +9411,15 @@ internal sealed partial class RealHcBackend : IDisposable
         {
             lock (hardwareGate) hcInitializationInFlight = false;
         }
+    }
+
+    internal static string? SelectLegacyFanFactoryAlias(string? manufacturer, string? product, string? diagnosticFactory)
+    {
+        var factory = YeManFanBackend.Capabilities.FanCapabilityCatalog.MatchLegacyFanFactoryAlias(manufacturer, product)?.FactoryType;
+        if (factory is not null && !string.IsNullOrWhiteSpace(diagnosticFactory) &&
+            !string.Equals(factory, diagnosticFactory, StringComparison.Ordinal))
+            throw new InvalidOperationException("LEGACY_FAN_ALIAS_DIAGNOSTIC_IDENTITY_MISMATCH");
+        return factory;
     }
 
     private void RequireHcInitializationOwner()
@@ -14425,6 +14441,7 @@ internal sealed partial class FanHostEngine : IDisposable
         snapshot.ResumePhaseGeneration = snapshot.PowerOperationGeneration;
         snapshot.ResumeRetryAfterMs = HostState.ResumePollRetryAfterMs;
         snapshot.ControlAccepting = IsControlAccepting(snapshot);
+        snapshot.ResumeAwaitingPublicGrant = ResumeAwaitingPublicGrant(snapshot);
         snapshot.LastControlWriteEvidence = realBackend?.LastControlWriteEvidence ?? "none";
         snapshot.SourceModelClass = realBackend?.SourceModelClass;
         snapshot.SourceCommit = realBackend?.SourceCommit;
@@ -14924,6 +14941,7 @@ internal sealed partial class FanHostEngine : IDisposable
         RejectUserControlDuringTransitionLockFree("acquire-control");
         lock (gate)
         {
+            RequireCurrentControlRequest();
             RetireResumeBusinessForManualLocked("new-manual-device-owner");
             EnsureNotStopped();
             EnsureControlAvailable();
@@ -14966,6 +14984,7 @@ internal sealed partial class FanHostEngine : IDisposable
                 if (state.OpenCalled) RecoverAfterHardwareFailure(ex);
                 throw;
             }
+            RequireCurrentControlRequest();
             var now = MonoMs();
             var prefix = realBackend is null ? "safe" : "real";
             var lease = new FanLease($"{prefix}-{Guid.NewGuid():N}", ++generation, now + 15000, "YeManCC");
@@ -15197,6 +15216,7 @@ internal sealed partial class FanHostEngine : IDisposable
         RejectUserControlDuringTransitionLockFree("enable");
         lock (gate)
         {
+            RequireCurrentControlRequest();
             RetireResumeBusinessForManualLocked("new-manual-curve-owner");
             var admittedGateEpoch = realBackend?.SuspendGateEpochForResume;
             diagnostics.Write("api.enable.begin", new { state = state.State, hasLease = state.Lease is not null });
@@ -15227,6 +15247,7 @@ internal sealed partial class FanHostEngine : IDisposable
                 RecoverAfterHardwareFailure(ex);
                 throw;
             }
+            RequireCurrentControlRequest();
             // A real curve write is the only transition into active software
             // control. Opening HC prepares the device but does not itself
             // prove that a fan command was issued.  Clear a previous OEM
@@ -17194,6 +17215,14 @@ internal sealed partial class FanHostEngine : IDisposable
         if (stopped) throw new FanApiException(409, "HOST_STOPPED", "Fan Host 已停止");
     }
 
+    private void RequireCurrentControlRequest()
+    {
+        // The HTTP import may have waited for gate. Only its own scope can
+        // authorize the request; a newer resident control scope cannot.
+        if (SharedPowerContext.Required && SharedPowerContext.Borrowed?.IsCurrent != true)
+            throw FanRemotePowerContext.Superseded();
+    }
+
     private void EnsureControlAvailable()
     {
         if (Volatile.Read(ref closeWriteBlocked) != 0)
@@ -18084,7 +18113,8 @@ internal sealed partial class FanHostEngine : IDisposable
     {
         "not-applicable-no-write-history" => OemReleaseAction.NotApplicable,
         "proven-by-scope-receipts" or "proven-by-host-hc-acpi-fallback" or "proven-by-msi-structured-release" or
-            "proven-by-source-auto-register-and-terminal-close" or "proven-by-onex-ec-release" => OemReleaseAction.Proven,
+            "proven-by-source-auto-register-and-terminal-close" or "proven-by-source-duty-zero-commands-and-terminal-close" or
+            "proven-by-onex-ec-release" => OemReleaseAction.Proven,
         "failed-release-action" => OemReleaseAction.Failed,
         "compat-route-without-scope" => OemReleaseAction.CompatRouteWithoutScope,
         "unknown-release-action" => OemReleaseAction.Unknown,
@@ -20721,7 +20751,9 @@ internal sealed partial class LocalFanHostServer : IDisposable
             snapshot.OemReleaseActionKind);
         var cleanupEvidence = snapshot.SourceFanMode
             ? !snapshot.SourceFanClosePending && (!snapshot.SourceFanOwnerEntered || snapshot.SourceFanClosed)
-                && (!snapshot.HardwareWritesObserved || snapshot.SourceFanAutomaticReturned)
+                && (!snapshot.HardwareWritesObserved || (snapshot.SourceFanAutomaticReturned
+                    ? snapshot.OemReleaseActionKind == "proven-by-source-auto-register-and-terminal-close"
+                    : snapshot.OemReleaseActionKind == "proven-by-source-duty-zero-commands-and-terminal-close"))
             : hcCloseComplete || !snapshot.HcVirtualCloseReturned;
         return snapshot.State == "Stopped" &&
             !snapshot.UnknownState &&

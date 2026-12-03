@@ -1,6 +1,7 @@
-import {computed,readonly,shallowReactive} from 'vue';
+import {computed,readonly,shallowReactive,inject,onActivated,onDeactivated,onMounted,ref,watch,type InjectionKey,type Ref} from 'vue';
 import {invoke,on} from './ipc';
 import {probeUndervolt,setUndervolt,type UvProbe,type UvSetReceipt,type UvSetResult} from './cpuctl';
+import {getSharedPowerLifecycle,onSharedPowerLifecycle,requestSharedPowerLifecycleReadyConfirmation,sharedPowerOperationKey,sharedPowerWriteScope} from './powerLifecycleState';
 
 export interface UndervoltPreference {schema:1;enabled:boolean;value:number;vendor:string;unit:string;identity:UvProbe['identity']}
 interface NativeTrial {ok:boolean;token:number;pending:boolean;remaining:number;stage:string;error:string;saved:UndervoltPreference|null;candidate?:UndervoltPreference|null;excluded:boolean}
@@ -10,9 +11,19 @@ const state=shallowReactive({capability:null as UvProbe|null,ready:false,busy:fa
 export const undervoltState=readonly(state);
 export const undervoltAvailable=computed(()=>!state.excluded&&state.capability?.supported===true&&state.capability.available===true);
 export const undervoltLabel=computed(()=>!state.ready?'待确认':!undervoltAvailable.value?'不支持':state.enabled?'开启':'关闭');
+export const undervoltPresentationAllowed:InjectionKey<Readonly<Ref<boolean>>>=Symbol('undervoltPresentationAllowed');
 let initialized:Promise<void>|undefined,stopEvents:(()=>void)|undefined,noticeTimer:ReturnType<typeof setTimeout>|undefined;
 let operation=0,closed=false;
-let nativeTrial:NativeTrial|undefined,capabilityProbe:Promise<void>|undefined;
+let nativeTrial:NativeTrial|undefined;
+let capabilityProbe:{controller:AbortController;scope:string;pending:Promise<void>}|undefined;
+let capabilityNeeded=false;
+let stopPower:(()=>void)|undefined,trialRead:AbortController|undefined,startupRead:AbortController|undefined,cancelTrialConfirmation:(()=>void)|undefined;
+let presentationRead:AbortController|undefined;
+function retireTrialRead(){
+ const read=trialRead,confirmation=cancelTrialConfirmation,presentation=presentationRead;
+ trialRead=undefined;cancelTrialConfirmation=undefined;presentationRead=undefined;
+ read?.abort();confirmation?.();presentation?.abort();
+}
 function notice(text:string){if(noticeTimer)clearTimeout(noticeTimer);state.notice=text;noticeTimer=setTimeout(()=>{state.notice='';noticeTimer=undefined;},4000);}
 function accept(snapshot:NativeTrial):boolean{
  if(closed||!snapshot||snapshot.ok!==true||typeof snapshot.pending!=='boolean'||typeof snapshot.excluded!=='boolean'||
@@ -32,17 +43,35 @@ function accept(snapshot:NativeTrial):boolean{
  state.error=snapshot.error||'';return true;
 }
 function retryableProbe(){return !state.excluded&&(!state.capability||state.capability.reason==='probe_failed');}
+function readCapability(signal:AbortSignal):Promise<UvProbe|undefined>{
+ if(signal.aborted)return Promise.resolve(undefined);
+ let retire!:()=>void;
+ const retired=new Promise<undefined>(resolve=>{retire=()=>resolve(undefined);});
+ signal.addEventListener('abort',retire,{once:true});
+ // The helper may still be settling its read after the renderer's scope has ended.
+ return Promise.race([probeUndervolt(),retired]).finally(()=>signal.removeEventListener('abort',retire));
+}
+function retireCapabilityProbe(){
+ const retired=capabilityProbe;capabilityProbe=undefined;retired?.controller.abort();
+}
 async function refreshCapability(){
- if(closed)return;
- if(capabilityProbe)return capabilityProbe;
+ if(closed||state.excluded)return;
+ capabilityNeeded=true;
+ const scope=sharedPowerOperationKey(getSharedPowerLifecycle());
+ if(!scope)return;
+ if(capabilityProbe?.scope===scope)return capabilityProbe.pending;
+ retireCapabilityProbe();
+ const controller=new AbortController();
  const epoch=operation;
+ const current=()=>!closed&&!controller.signal.aborted&&epoch===operation&&sharedPowerOperationKey(getSharedPowerLifecycle())===scope;
  const pending=(async()=>{
-  try{const p=await probeUndervolt();if(closed||epoch!==operation)return;state.capability=p;
+  try{const p=await readCapability(controller.signal);if(!p||!current())return;
+   capabilityNeeded=false;state.capability=p;state.ready=true;
    state.error=p.reason==='probe_failed'?'设备能力探测暂时失败，请再次操作重试。':'';
-  }catch(error){if(!closed&&epoch===operation)state.error=(error as Error).message;}
+  }catch(error){if(current()){capabilityNeeded=false;state.ready=true;state.error=(error as Error).message;}}
  })();
- capabilityProbe=pending;
- try{await pending;}finally{if(capabilityProbe===pending)capabilityProbe=undefined;}
+ capabilityProbe={controller,scope,pending};
+ try{await pending;}finally{if(capabilityProbe?.controller===controller)capabilityProbe=undefined;}
 }
 function validOffset(value:number,p:UvProbe){return Number.isSafeInteger(value)&&value<=0&&value>=p.offset.min&&value<=Math.min(0,p.offset.max)&&p.offset.step>0&&Math.abs((value-p.offset.min)/p.offset.step-Math.round((value-p.offset.min)/p.offset.step))<1e-7;}
 function sameDevice(saved:UndervoltPreference,p:UvProbe){
@@ -50,16 +79,64 @@ function sameDevice(saved:UndervoltPreference,p:UvProbe){
  return saved.vendor===p.vendor&&saved.unit===p.unit&&!!a&&!!b&&a.vendor===b.vendor&&a.family===b.family&&a.familyTag===b.familyTag&&
   a.cpuid?.family===b.cpuid?.family&&a.cpuid?.model===b.cpuid?.model&&validOffset(saved.value,p);
 }
-export function ensureUndervoltRuntime():Promise<void>{
+export function startUndervoltRuntime():Promise<void>{
  if(initialized)return initialized;
  closed=false;
  stopEvents=on<NativeTrial>('cpu.undervolt.state',accept);
+ let seenPower=false,powerScope=sharedPowerOperationKey(getSharedPowerLifecycle());
+ let startupRevision=0,powerDelivery=0,starting=true;
+ // Keep the read pending across a startup transport failure so the next
+ // admitted boundary can reconcile Native's trial even while the UI is hidden.
+ let startupNeedsRead=true;
+ const needsTrialRead=()=>startupNeedsRead||nativeTrial?.pending||nativeTrial?.stage==='applying';
+ const readTrial=(scope:string,canRetry:boolean)=>{
+  const read=trialRead=new AbortController(),epoch=operation;
+  const current=()=>!closed&&trialRead===read&&epoch===operation&&sharedPowerOperationKey(getSharedPowerLifecycle())===scope;
+  return invoke<NativeTrial>('cpu.undervolt.state',{}, {signal:read.signal,timeoutMs:3000}).then(snapshot=>{
+   if(current()&&accept(snapshot))startupNeedsRead=false;
+  },()=>{
+   if(!canRetry||!current()||!needsTrialRead())return;
+   cancelTrialConfirmation=requestSharedPowerLifecycleReadyConfirmation(confirmed=>{
+    cancelTrialConfirmation=undefined;
+    if(closed||epoch!==operation||sharedPowerOperationKey(confirmed)!==scope||
+       sharedPowerOperationKey(getSharedPowerLifecycle())!==scope||!needsTrialRead())return;
+    void readTrial(scope,false);
+   });
+  }).finally(()=>{if(trialRead===read)trialRead=undefined;});
+ };
+ stopPower=onSharedPowerLifecycle(power=>{
+  const next=sharedPowerOperationKey(power);
+  // The first public state can already revoke a startup read begun before any power snapshot.
+  const changed=seenPower||presentationRead?next!==powerScope:!!startupRead&&!next;
+  seenPower=true;powerScope=next;
+  if(!changed){if(next&&capabilityNeeded&&!capabilityProbe)void refreshCapability();return;}
+  const delivery=++powerDelivery;
+  const startup=starting?startupRead:undefined;
+  if(starting){++startupRevision;startupNeedsRead=true;startupRead=undefined;}
+  if(presentationRead)startupNeedsRead=true;
+  if(capabilityProbe&&capabilityProbe.scope!==next)retireCapabilityProbe();
+  retireTrialRead();
+  startup?.abort();
+  if(closed||delivery!==powerDelivery)return;
+  // A merged Ready can hide the Native trial's suspend notification.
+  if(next&&needsTrialRead())void readTrial(next,true);
+  if(next&&capabilityNeeded)void refreshCapability();
+ },{observeSuspendSerial:true,observeNotificationSequence:true});
  initialized=(async()=>{
+  const read=startupRead=new AbortController(),revision=startupRevision;
+  const currentStartup=()=>!closed&&revision===startupRevision;
   try{
-   const snapshot=await invoke<NativeTrial>('cpu.undervolt.state');if(closed)return;
+   const snapshot=await invoke<NativeTrial>('cpu.undervolt.state',{}, {signal:read.signal,timeoutMs:3000});
+   if(!currentStartup())return;
    if(!accept(snapshot)&&!nativeTrial)throw Error('降压试用状态无效，请重试');
+   if(!currentStartup())return;
+   startupNeedsRead=false;
    if(state.excluded){state.ready=true;return;}
-   const p=await probeUndervolt();if(closed)return;state.capability=p;state.ready=true;
+   // WebView failure can interrupt an empty trial. Only actual recovery work
+   // needs a probe before the undervolt controls are presented.
+   if(!nativeTrial?.pending&&!nativeTrial?.saved)return;
+   const p=await readCapability(read.signal);
+   if(!p||!currentStartup())return;state.capability=p;state.ready=true;
    const current=nativeTrial!;const saved=current.saved;
    // A renderer refresh must rejoin the native trial, not reapply an old value
    // or restart its deadline. Page navigation never recreates this owner.
@@ -72,51 +149,83 @@ export function ensureUndervoltRuntime():Promise<void>{
    if(current.stage==='applying'||current.token!==snapshot.token||current.stage!==snapshot.stage)return;
    if(saved&&undervoltAvailable.value&&sameDevice(saved,p)){
     state.value=saved.value;
-    {state.busy=true;const result=await setUndervolt(saved.enabled?saved.value:0,p);if(closed||nativeTrial?.token!==current.token||nativeTrial?.stage!==current.stage)return;state.receipt=result.receipt??null;state.applicationState=result.applicationState;
+    {state.busy=true;const result=await setUndervolt(saved.enabled?saved.value:0,p);if(!currentStartup()||nativeTrial?.token!==current.token||nativeTrial?.stage!==current.stage)return;state.receipt=result.receipt??null;state.applicationState=result.applicationState;
      if(result.accepted&&result.receipt)state.enabled=saved.enabled;else state.error=result.msg||'上次降压参数未取得接受回执';}
    }
-  }catch(error){if(!closed){state.ready=true;state.error=(error as Error).message;}}
-  finally{if(!closed)state.busy=false;}
+  }catch(error){if(currentStartup()){state.ready=true;state.error=(error as Error).message;}}
+  finally{starting=false;if(startupRead===read)startupRead=undefined;if(!closed)state.busy=false;}
  })();return initialized;
+}
+async function ensureUndervoltRuntime():Promise<void>{
+ await startUndervoltRuntime();
+ if(closed||state.ready||state.excluded)return;
+ await refreshCapability();
+}
+export function useUndervoltPresentation(enabled:()=>boolean=()=>true):void{
+ const allowed=inject(undervoltPresentationAllowed,null);
+ const active=ref(false);
+ onMounted(()=>{active.value=true;});
+ onActivated(()=>{active.value=true;});
+ onDeactivated(()=>{active.value=false;});
+ const stop=watch(()=>active.value&&enabled()&&(allowed?.value??true),visible=>{
+  if(!visible)return;
+  stop();
+  void refreshUndervoltRuntime();
+ });
 }
 async function apply(enabled:boolean,value:number){
  if(closed)return;
  if(!Number.isSafeInteger(value)||value>0){notice('仅允许非正整数电压偏移。');return;}
  if(!state.ready){void ensureUndervoltRuntime();notice('正在确认设备支持情况，请稍后重试。');return;}
- await ensureUndervoltRuntime();if(closed||state.busy)return;
+ const power=getSharedPowerLifecycle(),scope=sharedPowerWriteScope(power),key=sharedPowerOperationKey(power);
+ if(!scope||!key){notice('电源状态未就绪，请稍后重试。');return;}
+ const powerCurrent=()=>sharedPowerOperationKey(getSharedPowerLifecycle())===key;
+ await ensureUndervoltRuntime();if(closed||state.busy||!powerCurrent())return;
  // An explicit new action may retry a transient read; it never replays startup writes.
  if(retryableProbe())await refreshCapability();
- if(closed||state.busy)return;
+ if(closed||state.busy||!powerCurrent())return;
  const p=state.capability;
  if(!undervoltAvailable.value||!p){notice(retryableProbe()?'设备能力暂未确认，请稍后重试。':'当前设备不支持降压，不能启用。');return;}
  if(!validOffset(value,p)){notice('电压偏移超出当前设备支持范围。');return;}
- const epoch=++operation;let trialToken=nativeTrial?.token;state.busy=true;state.error='';state.receipt=null;
+ retireTrialRead();const epoch=++operation;let trialToken=nativeTrial?.token;state.busy=true;state.error='';state.receipt=null;
  try{
   // Retire the previous save before starting another potentially slow hardware write.
-  const begun=await invoke<NativeTrial>('cpu.undervolt.begin');if(closed||epoch!==operation)return;
+  const begun=await invoke<NativeTrial>('cpu.undervolt.begin',{powerScope:scope});if(closed||epoch!==operation||!powerCurrent())return;
   if(!accept(begun)||begun.stage!=='applying'){notice('降压试用已被更新，本次不提交。');return;}trialToken=begun.token;
-  const result=await setUndervolt(enabled?value:0,p);if(closed||epoch!==operation||nativeTrial?.token!==begun.token)return;
+  if(!powerCurrent())return;
+  const result=await setUndervolt(enabled?value:0,p,scope);if(closed||epoch!==operation||!powerCurrent()||nativeTrial?.token!==begun.token)return;
   state.receipt=result.receipt??null;state.applicationState=result.applicationState;
   if(!result.accepted||!result.receipt){state.error=result.msg||'电压请求未取得接受回执，本次不保存';state.stage='failed';return;}
   state.enabled=enabled;state.value=value;
   const preference:UndervoltPreference={schema:1,enabled,value,vendor:p.vendor,unit:p.unit,identity:p.identity};
   const armed=await invoke<NativeTrial>('cpu.undervolt.arm',{token:begun.token,preference,receipt:result.receipt});
-  if(closed||epoch!==operation)return;if(!armed.ok)throw Error(armed.error||'降压参数保存倒计时未启动');if(!accept(armed))return;
+  if(closed||epoch!==operation||!powerCurrent())return;if(!armed.ok)throw Error(armed.error||'降压参数保存倒计时未启动');if(!accept(armed))return;
   notice(`${enabled?'降压已开启':'降压已关闭'}。30 秒后自动保存，切换页面或进入后台仍继续计时。`);
+  return {token:armed.token,epoch,key};
  }catch(error){if(!closed&&epoch===operation&&nativeTrial?.token===trialToken){state.error=(error as Error).message;state.stage='failed';}}
  finally{if(!closed&&epoch===operation)state.busy=false;}
 }
-export async function refreshUndervoltRuntime(){await ensureUndervoltRuntime();if(!closed)try{accept(await invoke<NativeTrial>('cpu.undervolt.state'));}catch{}}
+export async function refreshUndervoltRuntime(){
+ await ensureUndervoltRuntime();
+ const scope=sharedPowerOperationKey(getSharedPowerLifecycle());
+ if(closed||!scope||presentationRead)return;
+ const read=presentationRead=new AbortController(),epoch=operation;
+ try{
+  const snapshot=await invoke<NativeTrial>('cpu.undervolt.state',{}, {signal:read.signal,timeoutMs:3000});
+  if(presentationRead===read&&epoch===operation&&sharedPowerOperationKey(getSharedPowerLifecycle())===scope)accept(snapshot);
+ }catch{}finally{if(presentationRead===read)presentationRead=undefined;}
+}
 export function setUndervoltEnabled(enabled:boolean){return apply(enabled,state.value);}
 export function toggleUndervolt(){return setUndervoltEnabled(!state.enabled);}
 export function applyUndervoltOffset(value:number){return apply(state.enabled,value);}
 export async function cancelUndervoltTrial(){
  if(closed||state.busy)return;const saved=state.saved;
- if(saved&&state.capability&&sameDevice(saved,state.capability))await apply(saved.enabled,saved.value);
- else await apply(false,0);
- if(closed||state.stage!=='pending'||!state.receipt?.accepted)return;
- const snapshot=await invoke<NativeTrial>('cpu.undervolt.cancel');if(accept(snapshot))notice('已恢复上次保存的参数。');
+ const restored=saved&&state.capability&&sameDevice(saved,state.capability)?await apply(saved.enabled,saved.value):await apply(false,0);
+ const current=()=>!!restored&&!closed&&operation===restored.epoch&&sharedPowerOperationKey(getSharedPowerLifecycle())===restored.key;
+ if(!restored||!current()||nativeTrial?.token!==restored.token||!nativeTrial.pending)return;
+ const snapshot=await invoke<NativeTrial>('cpu.undervolt.cancel',{token:restored.token});
+ if(current()&&(accept(snapshot)||snapshot.ok&&snapshot.stage==='cancelled'&&nativeTrial?.token===snapshot.token))notice('已恢复上次保存的参数。');
 }
 export function resetUndervoltDefaults(){return apply(false,0);}
 // App lifetime only. Neither settings nor performance page owns/disposes this runtime.
-export function stopUndervoltRuntime(){void invoke('cpu.undervolt.cancel').catch(()=>{});closed=true;++operation;stopEvents?.();stopEvents=undefined;if(noticeTimer)clearTimeout(noticeTimer);noticeTimer=undefined;}
+export function stopUndervoltRuntime(){if(nativeTrial?.pending||nativeTrial?.stage==='applying')void invoke('cpu.undervolt.cancel',{token:nativeTrial.token}).catch(()=>{});closed=true;++operation;capabilityNeeded=false;retireCapabilityProbe();stopEvents?.();stopEvents=undefined;startupRead?.abort();startupRead=undefined;retireTrialRead();stopPower?.();stopPower=undefined;if(noticeTimer)clearTimeout(noticeTimer);noticeTimer=undefined;}

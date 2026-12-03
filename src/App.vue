@@ -4,7 +4,6 @@ import { ymccDesignWidth, ymccStageWidth, YMCC_SHELL_BASE_WIDTH, YMCC_SHELL_BASE
 import { useRouter } from 'vue-router';
 import { resetInnerPageViewport } from '@/bridge/pageViewport';
 import NavRail from '@/components/NavRail.vue';
-import DebugView from '@/components/DebugView.vue';
 import HidHideInstallPrompt from '@/components/HidHideInstallPrompt.vue';
 import { useDebugStore } from '@/stores/debug';
 import { startGamepad } from '@/gamepad/engine';
@@ -12,8 +11,14 @@ import { startControllerShortcutRuntime } from '@/bridge/controllerShortcutRunti
 import { enqueueGamepadTaskDetached } from '@/gamepad/serial';
 import { on, invoke } from '@/bridge/ipc';
 import { createNetworkAccelerationWakeRecovery } from '@/bridge/networkAccelerationWake';
-const networkAccelerationWake = createNetworkAccelerationWakeRecovery(generation => invoke('updateAccel.resume', { generation }, { timeoutMs: 8000 }));
-import { ensureUndervoltRuntime, stopUndervoltRuntime } from '@/bridge/undervoltRuntime';
+const networkAccelerationWake = createNetworkAccelerationWakeRecovery((generation, suspendSerial, notificationSequence) =>
+  invoke('updateAccel.resume', { generation, suspendSerial, notificationSequence }, { timeoutMs: 8000 }),
+undefined, () => requestSharedPowerLifecycleReconcile('network-acceleration-wake'),
+accept => requestSharedPowerLifecycleReadyConfirmation(state => {
+  if (state.suspendSerial !== undefined && state.observedNotificationSequence !== undefined)
+    accept(state.generation, state.suspendSerial, state.observedNotificationSequence);
+}));
+import { startUndervoltRuntime, stopUndervoltRuntime, undervoltPresentationAllowed } from '@/bridge/undervoltRuntime';
 import { applyCpuAutostart } from '@/bridge/autostart';
 import { LEGACY_CCD_UNDERVOLT_ACTIVE } from '@/bridge/legacyCpuFeaturePolicy';
 import { applyTrayResident } from '@/bridge/trayResident';
@@ -24,12 +29,13 @@ import { restoreSelectedBootMode, observeBootModeRuntimeReceipts, migrateBootTra
 import { getFloatInfo, setAutofloatPowerControlDir, invalidateFloatPowerSource } from '@/bridge/autofloat';
 import { app, fs, powerLifecycle, windowApi } from '@/bridge/api';
 import { initMusic } from '@/bridge/music';
-import { toggleTask, taskExists, detectPowerMode, detectPowerModeReliable, detectPowerModeStable, reconcileRememberedPowerScheme, resumeTdpDaemonAfterWake, primeTdpSession, getSleepPowerPlanOptimizationEnabled, optimizeSleepPowerPlans } from '@/bridge/yeman';
+import { toggleTask, taskExists, detectPowerMode, detectPowerModeReliable, detectPowerModeStable, reconcileRememberedPowerScheme, reconcilePowerSchemeAfterWake, resumeTdpDaemonAfterWake, primeTdpSession, getSleepPowerPlanOptimizationEnabled, optimizeSleepPowerPlans, type WakeSchemeResult } from '@/bridge/yeman';
 import TopMonitorBar from '@/components/TopMonitorBar.vue';
 import { applyTheme } from '@/bridge/theme';
-import { adjustContinuousPerformanceTdp, getPerformanceScheduleOwnership, refreshPerformanceScheduleCoreMode, restorePerformanceScheduleIfConfigured, onContinuousPerformanceApplied, SkipApplyError } from '@/bridge/performanceSchedule';
+import { adjustContinuousPerformanceTdp, getPerformanceScheduleOwnership, refreshPerformanceScheduleCoreMode, restorePerformanceScheduleAfterWake, restorePerformanceScheduleIfConfigured, onContinuousPerformanceApplied, SkipApplyError, type WakePerformanceResult } from '@/bridge/performanceSchedule';
 import { getMouseModeState, type MouseModeState } from '@/bridge/gameproc';
 import { acceptMouseModeState } from '@/bridge/mouseModeState';
+import { currentBackgroundHls, loadBackgroundHls, type BackgroundHls } from '@/bridge/backgroundHls';
 import {
   backgroundGet,
   getBackgroundBlur,
@@ -42,9 +48,12 @@ import {
 import {
   cleanGameTitle,
   getDynamicBackgroundConfig,
+  isFailedDynamicVariant,
+  readDynamicBackgroundOriginal,
   refreshDynamicBackground,
+  type DynamicBackgroundFallback,
 } from '@/bridge/dynamicBackground';
-import { detectGame, getCurrentGame, isCurrentGameTarget, subscribeGameStatus, type DetectedGame } from '@/bridge/gamedetect';
+import { detectGame, getCurrentGame, isCurrentGameTarget, isGameStatusCurrent, subscribeGameStatus, subscribeGameTargetReadiness, type DetectedGame } from '@/bridge/gamedetect';
 import { startGamePolicyRuntime, stopGamePolicyRuntime, requestGamePolicyTdpReconciliation } from '@/bridge/gamePolicyRuntime';
 import {startLosslessRuntimeOwner} from '@/bridge/losslessRuntimeState';
 let stopLosslessRuntimeOwner:(()=>void)|null=null;
@@ -52,9 +61,7 @@ import { startGameTrainerAutoPrepare } from '@/bridge/gameTrainerAuto';
 let stopGameTrainerAutoPrepare: (() => void) | null = null;
 import { applyIndependentFrameRates } from '@/bridge/frameRateLimits';
 import { startDeckyMirrorHost } from '@/bridge/deckyMirrorHost';
-import { startDeckySafetyNotifications } from '@/bridge/deckySidebar';
-let stopDeckySafetyNotifications:(()=>void)|null=null;
-import { startUpdatePredownload } from '@/bridge/updatePredownloadService';
+import type { startUpdatePredownload } from '@/bridge/updatePredownloadService';
 import { startMonitorHudHost } from '@/bridge/monitorHudHost';
 import { startRadialTestingHost } from '@/radial/testing';
 import {applyGameMediaRange} from '@/bridge/gameMediaPlayback';
@@ -68,6 +75,14 @@ function dynamicBackgroundAllowed(){return getDynamicBackgroundConfig().enabled&
 let stopSharedGameMedia:(()=>void)|null=null;
 let steamWallpaperHost:ReturnType<typeof startSteamWallpaperHost>|null=null;
 let updatePredownloadHost: ReturnType<typeof startUpdatePredownload> | null = null;
+function startBackgroundUpdate(): void {
+  if (backgroundPresentationDisposed) return;
+  void import('@/bridge/updatePredownloadService').then(({ startUpdatePredownload }) => {
+    if (!backgroundPresentationDisposed) updatePredownloadHost = startUpdatePredownload();
+  }).catch(error => {
+    if (!backgroundPresentationDisposed) console.warn('后台更新服务启动失败：', error);
+  });
+}
 let monitorHudHost: ReturnType<typeof startMonitorHudHost> | null = null;
 let stopBootModeReceipts: (() => void) | null = null;
 let radialHost: ReturnType<typeof startRadialTestingHost> | null = null;
@@ -77,12 +92,13 @@ import { startGameProfileAutoMemory, stopGameProfileAutoMemory } from '@/bridge/
 import { BOOT_CONTROL_CENTER_TASK, bootMirrorExists, ensureRtssOverlayInstalled, setPowerControlDir, toggleBootMirror } from '@/bridge/yeman';
 import { getUiSetting, loadUiSettings } from '@/bridge/uiSettings';
 import { topMonitorData, type TopMonData } from '@/bridge/topmon';
-import { controllerEditorBackgroundHoldKey, nextLowBatteryStatic, shouldSkipVideoReconcile } from '@/bridge/backgroundPolicy';
+import { controllerEditorBackgroundHoldKey, nextLowBatteryStatic, shouldSkipVideoReconcile, videoPreviewBackgroundHoldKey } from '@/bridge/backgroundPolicy';
 import { createPowerResumeQueue, runPowerResumeTransaction } from '@/bridge/powerResume';
 import { readSettingsSection, saveSettingsSection } from '@/bridge/settingsRepository';
 import { isUiVisible, onUiVisibilityChange, setNativeWindowVisible, startUiPowerReconciliation } from '@/bridge/uiLifecycle';
-import { onSharedPowerLifecycle, getSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, isSharedPowerLifecycleAdmitted, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
-import { rememberPowerSourceMode, onPowerSourceNotification, startForegroundPowerSourceRefresh } from '@/bridge/powerSource';
+import { onSharedPowerLifecycle, getSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, isSharedPowerLifecycleAdmitted, beginSharedPowerLifecycleReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+import { isSharedFanSuspendSuperseded } from '@/bridge/powerLifecycleState';
+import { powerSourceMode, rememberPowerSourceMode, onPowerSourceNotification, startForegroundPowerSourceRefresh } from '@/bridge/powerSource';
 import { tdpRuntimeStore } from '@/bridge/tdpRuntimeState';
 import {
   getFanFeatureSettings,
@@ -110,6 +126,7 @@ applyTheme(
 
 // Visibility gates decorative rendering only; native control/renewal remain active.
 const uiVisible = ref(isUiVisible());
+const decorativeWindowForeground = ref<boolean | null>(null);
 let uiPowerReconciliation: ReturnType<typeof startUiPowerReconciliation> | null = null;
 let stopSharedPowerWatch: (() => void) | null = null;
 let stopSharedFanWakeWatch: (() => void) | null = null;
@@ -148,6 +165,13 @@ type FanWakeRequest = {
   nativeReadyInFlight?: boolean;
   nativeReadyConfirmed?: boolean;
   nativeReadyRedelivered?: boolean;
+  committedWake?: boolean;
+  startupSuspendBound?: boolean;
+  startupClaimInFlight?: boolean;
+  startupClaimAttempts?: number;
+  startupClaimAccepted?: boolean;
+  startupClaimRedeliveryUsed?: boolean;
+  startupSuspendSerial?: number;
 };
 const fanWakeRequests = new Map<number, FanWakeRequest>();
 
@@ -172,21 +196,33 @@ function ensureFanAutoStart(reason: 'boot' | 'resume', generation = 0): Promise<
   }
   // Serialize this generation only. A retired read keeps its own completion
   // but cannot delay or acquire authority from a newer Native wake.
-  const transitionGenerationAtRequest = latestResumeGeneration;
+  const transitionGenerationAtRequest = reason === 'resume' ? generation : latestResumeGeneration;
   const predecessor = fanAutoStartTransitionGeneration === transitionGenerationAtRequest ? fanAutoStartChain : Promise.resolve();
   fanAutoStartTransitionGeneration = transitionGenerationAtRequest;
+  // onFanResumeReady checks the Native Fan admission before requesting auto start.
+  // An admitted Fan wake can advance without restarting the public UI transaction.
+  const currentTransition = () => reason === 'resume'
+    ? generation >= latestResumeGeneration && generation === fanHostLifecycle.coordinatorSnapshot.powerGeneration
+    : transitionGenerationAtRequest === latestResumeGeneration;
   // This automatic request cannot inherit authority after a newer explicit OFF/Close.
   const cancellationRevision = fanHostLifecycle.controlCancellationRevision;
   const mayProceed = () => cancellationRevision === fanHostLifecycle.controlCancellationRevision
-    && transitionGenerationAtRequest === latestResumeGeneration
-    && !fanHostLifecycle.hasControlIntent
-    && (reason !== 'resume' || generation === latestResumeGeneration);
+    && currentTransition()
+    && !fanHostLifecycle.hasControlIntent && !fanHostLifecycle.hasDeferredCrashRecovery;
+  const readStartupPreference = () => readSettingsSection<{ fanControl?: boolean }>('startupDesired');
+  const runWakeStep = fanHostLifecycle.publishedStartupWakeAdmission(reason === 'resume' ? generation : undefined,
+    mayProceed, async () => (await readStartupPreference()).fanControl === true);
   const run = predecessor.then(async () => {
     try {
       if (!mayProceed()) return;
-      const startup = await readSettingsSection<{ fanControl?: boolean }>('startupDesired');
+      const startup = await readStartupPreference();
       if (startup.fanControl !== true || !mayProceed()) return;
-      const gate = await fanHostLifecycle.start({ manualRecovery: true, reason: 'authorized-auto-' + reason });
+      const gate = await runWakeStep(async () => {
+        if (!mayProceed()) return;
+        return fanHostLifecycle.start({ manualRecovery: true, reason: 'authorized-auto-' + reason,
+          publishedWakeGeneration: reason === 'resume' ? generation : undefined });
+      });
+      if (!gate) return;
       if (!gate.allowed || !gate.writeReady) {
         fanDiagnosticLog('lifecycle.auto-start-blocked', {
           reason, generation, allowed: gate.allowed, writeReady: gate.writeReady, gate: gate.reason ?? '',
@@ -194,18 +230,23 @@ function ensureFanAutoStart(reason: 'boot' | 'resume', generation = 0): Promise<
         return;
       }
       // apply 前最后一次核对：代次未过期、仍无活动意图、偏好仍开。
-      if (reason === 'resume' && generation !== latestResumeGeneration) {
-        fanDiagnosticLog('lifecycle.auto-start-superseded', { reason, generation, latest: latestResumeGeneration });
+      if (reason === 'resume' && !currentTransition()) {
+        fanDiagnosticLog('lifecycle.auto-start-superseded', { reason, generation, latest: latestResumeGeneration,
+          fanGeneration: fanHostLifecycle.coordinatorSnapshot.powerGeneration });
         return;
       }
       if (!mayProceed()) return;
-      const stillOn = await readSettingsSection<{ fanControl?: boolean }>('startupDesired');
+      const stillOn = await readStartupPreference();
       if (stillOn.fanControl !== true || !mayProceed()) return;
-      const fanSettings = getFanFeatureSettings();
-      if (fanSettings.featureEnabled !== true) return;
-      // 必须使用用户保存的 preset 曲线，不得用写死的默认曲线代替。
-      await fanHostLifecycle.apply(getFanPresetCurve(fanSettings.preset));
-      fanDiagnosticLog('lifecycle.auto-start-applied', { reason, generation, preset: fanSettings.preset });
+      const preset = await runWakeStep(async () => {
+        if (!mayProceed()) return;
+        const fanSettings = getFanFeatureSettings();
+        if (fanSettings.featureEnabled !== true) return;
+        // Keep the saved curve, including when public permission was retried.
+        await fanHostLifecycle.apply(getFanPresetCurve(fanSettings.preset), reason === 'resume' ? generation : undefined);
+        return fanSettings.preset;
+      });
+      if (preset !== undefined) fanDiagnosticLog('lifecycle.auto-start-applied', { reason, generation, preset });
     } catch (error) {
       fanDiagnosticLog('lifecycle.auto-start-failed', {
         reason, generation, error: error instanceof Error ? error.message : String(error),
@@ -245,11 +286,27 @@ let videoPowerProbeGeneration = 0;
 let videoPowerProbeTimer: number | null = null;
 const documentVisible = ref(document.visibilityState === 'visible');
 const nativeWindowVisible = ref(document.visibilityState === 'visible');
+let nativeWindowVisibilityRevision = 0;
+// WebView presents a first frame even when the owning window starts in the tray.
+const undervoltWindowVisible = ref<boolean | undefined>();
+provide(undervoltPresentationAllowed, computed(() => undervoltWindowVisible.value === true));
 const backgroundVideoSuspended = ref(false);
 const backgroundEditorPaused = ref(false);
 const backgroundEditorHolds = new Set<symbol>();
 let backgroundEditorPauseRevision = 0;
 let backgroundPresentationDisposed = false;
+function resumeAfterBackgroundHold(): void {
+  if (backgroundPresentationDisposed) return;
+  const video = backgroundVideo.value;
+  if (backgroundSource.value === 'dynamic' && activeDynamicMediaAsset && video &&
+      backgroundVideoShouldPlay(video) &&
+      (video.error || (!isHlsUrl(backgroundUrl.value) && !video.getAttribute('src')))) {
+    // A covered error or a cancelled local retry is not a new decode failure.
+    onBackgroundVideoError(undefined, video, true);
+    return;
+  }
+  void reconcileBackgroundVideo();
+}
 function acquireControllerEditorBackgroundHold(): () => void {
   const owner = Symbol();
   backgroundEditorHolds.add(owner);
@@ -265,63 +322,114 @@ function acquireControllerEditorBackgroundHold(): () => void {
     if (!backgroundEditorHolds.delete(owner) || backgroundEditorHolds.size) return;
     backgroundEditorPaused.value = false;
     ++backgroundEditorPauseRevision;
-    if (backgroundPresentationDisposed) return;
-    const video = backgroundVideo.value;
-    if (backgroundSource.value === 'dynamic' && activeDynamicMediaAsset && video &&
-        backgroundVideoShouldPlay(video) &&
-        (video.error || (!isHlsUrl(backgroundUrl.value) && !video.getAttribute('src')))) {
-      // A covered error or a cancelled local retry is not a new decode failure.
-      onBackgroundVideoError(undefined, video, true);
-      return;
-    }
-    void reconcileBackgroundVideo();
+    resumeAfterBackgroundHold();
   };
 }
 provide(controllerEditorBackgroundHoldKey, acquireControllerEditorBackgroundHold);
+let playingWallpaperPreviews = 0;
+provide(videoPreviewBackgroundHoldKey, () => {
+  if (++playingWallpaperPreviews === 1) {
+    // Keep the full-window frame visible while the settings preview plays.
+    cancelFactoryVideoStart();
+    if (backgroundSource.value === 'dynamic') clearBackgroundRetry();
+    videoDesired.value = false;
+    backgroundVideo.value?.pause();
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (--playingWallpaperPreviews === 0) resumeAfterBackgroundHold();
+  };
+});
 const lowBatteryStatic = ref(false);
 const videoDesired = ref(false);
 const backgroundVideoGeneration = ref(0);
 const dynamicBackgroundActive = ref(false);
 const backgroundSource = ref<'fixed' | 'dynamic'>('fixed');
+const factoryBackgroundVideo = computed(() =>
+  backgroundSource.value === 'fixed' &&
+  backgroundKind.value === 'video' &&
+  backgroundUrl.value.startsWith('https://default-background.localhost/SteamDeck.mp4?v='),
+);
+// A small copy of the first frame of the shipped SteamDeck.mp4. The optional
+// native asset can be replaced; different advertised sizes use normal preload.
+const factoryBackgroundPoster = computed(() => factoryBackgroundVideo.value &&
+  backgroundUrl.value === 'https://default-background.localhost/SteamDeck.mp4?v=3026151'
+  ? 'data:image/webp;base64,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' : undefined);
+let factoryVideoStartTimer: number | null = null;
+let factoryWindowForeground: boolean | null = null;
+let softwareWebViewRendering = false;
+function cancelFactoryVideoStart(): void {
+  if (factoryVideoStartTimer === null) return;
+  window.clearTimeout(factoryVideoStartTimer);
+  factoryVideoStartTimer = null;
+}
 const backgroundFallbackUrls = ref<string[]>([]);
 const backgroundPlayback=ref<MediaPlayback|null>(null);
 let activeDynamicMediaKey='';
 let sharedMediaDirty=false;
-let activeDynamicMediaAsset:{key:string;assetId:string;bindingRevision:number;kind?:string}|null=null;
-let sharedMediaRefreshQueued=false;
-let sharedMediaPending:ReturnType<typeof refreshDynamicBackground>|null=null;
+let activeDynamicMediaAsset:{key:string;assetId:string;bindingRevision:number;kind?:string;reducedPlayback?:true;pid?:number;processCreated?:string}|null=null;
+let dynamicOriginalFallback:DynamicBackgroundFallback|null=null;
+let sharedMediaRefreshOwner:SharedPowerLifecycleSnapshot|null=null;
+let sharedMediaPending:{notificationSequence:number|undefined;admissionRevision:number}|null=null;
+let waitingDynamicPlayback:{key:string;pid:number;processCreated:string}|null=null;
 function requestSharedBackgroundRefresh(){
   if(!dynamicBackgroundAllowed())return;
   sharedMediaDirty=true;
   queueSharedBackgroundRefresh();
 }
 function queueSharedBackgroundRefresh(){
-  if(!sharedMediaDirty||sharedMediaPending||sharedMediaRefreshQueued||!resumeLifecycleActive||!isUiVisible()||!dynamicBackgroundAllowed())return;
-  sharedMediaRefreshQueued=true;
+  if(!sharedMediaDirty||sharedMediaPending||sharedMediaRefreshOwner||!resumeLifecycleActive||!isUiVisible()||!dynamicBackgroundAllowed())return;
+  const owner=getSharedPowerLifecycle();
+  if(!owner||!isSharedPowerLifecycleAdmitted(owner))return;
+  sharedMediaRefreshOwner=owner;
+  const current=()=>{
+    const power=getSharedPowerLifecycle();
+    return sharedMediaRefreshOwner===owner&&resumeLifecycleActive&&dynamicBackgroundAllowed()&&
+      !!power&&isSharedPowerLifecycleAdmitted(power)&&power.generation===owner.generation&&
+      power.suspendSerial===owner.suspendSerial&&power.observedNotificationSequence===owner.observedNotificationSequence&&
+      (power.admissionRevision??0)===(owner.admissionRevision??0);
+  };
   queueMicrotask(async()=>{
     try{
-      if(sharedMediaPending||!resumeLifecycleActive||!isUiVisible()||!dynamicBackgroundAllowed())return;
+      if(sharedMediaPending||!isUiVisible()||!current())return;
       sharedMediaDirty=false;
       const game=await detectGame();
-      if(!resumeLifecycleActive||!dynamicBackgroundAllowed())return;
+      if(!current())return;
       if(sharedMediaPending||!isUiVisible()){sharedMediaDirty=true;return;}
       if(game&&!isCurrentGameTarget(game))return;
       lastDynamicGameIdentity=null;
       onDynamicGameStatus(game);
     }catch{/* The next actual game/media event can refresh the background. */}
-    finally{sharedMediaRefreshQueued=false;queueSharedBackgroundRefresh();}
+    finally{if(sharedMediaRefreshOwner===owner){sharedMediaRefreshOwner=null;queueSharedBackgroundRefresh();}}
   });
 }
 async function readDynamicGameBackground(game:DetectedGame){
-  const pending=refreshDynamicBackground(game);
+  waitingDynamicPlayback=null;
+  const power=getSharedPowerLifecycle();
+  const pending={notificationSequence:power?.observedNotificationSequence,admissionRevision:power?.admissionRevision??0};
   sharedMediaPending=pending;
-  try{return await pending;}
+  try{const result=await refreshDynamicBackground(game,dynamicOriginalFallback??undefined);return isFailedDynamicVariant(result?.state,dynamicOriginalFallback)?null:result;}
   finally{
     if(sharedMediaPending===pending){sharedMediaPending=null;queueSharedBackgroundRefresh();}
   }
 }
+function onDynamicBackgroundWaiting(event:Event){
+  const detail=(event as CustomEvent<NonNullable<typeof waitingDynamicPlayback>>).detail;
+  const game=getCurrentGame();
+  if(dynamicBackgroundAllowed()&&detail?.key&&game&&detail.pid===game.pid&&detail.processCreated===game.processCreated)
+    waitingDynamicPlayback=detail;
+}
 function onSharedMediaChanged(event:Event){
-  const detail=(event as CustomEvent).detail;sharedMediaRevisions.observe(detail?.key,detail?.revision,detail?.canonicalKey);
+  const detail=(event as CustomEvent).detail;
+  if(detail?.playbackOnly){
+    if(detail.key===activeDynamicMediaKey&&activeDynamicMediaAsset?.kind==='video')return;
+    const game=getCurrentGame(),waiting=waitingDynamicPlayback;
+    if(game&&waiting&&detail.key===waiting.key&&game.pid===waiting.pid&&game.processCreated===waiting.processCreated){requestSharedBackgroundRefresh();return;}
+    // A publication can race the initial read, before the waiting key is known.
+    if(!activeDynamicMediaKey&&sharedMediaPending){requestSharedBackgroundRefresh();return;}
+  }else sharedMediaRevisions.observe(detail?.key,detail?.revision,detail?.canonicalKey);
   if(detail?.key===activeDynamicMediaKey&&activeDynamicMediaKey){requestSharedBackgroundRefresh();return;}
   // A game with no bound media still needs its first successful publication.
   if(activeDynamicMediaKey||detail?.ready!==true||typeof detail.executable!=='string'||!detail.executable)return;
@@ -351,9 +459,10 @@ let sharedBackgroundRetryIdentity = '';
 let sharedBackgroundRetryAttempts = 0;
 let dynamicBackgroundNoGameTimer: number | null = null;
 let resumeVideoTimer: number | null = null;
-let hlsInstance: { destroy: () => void; on: (event: string, callback: (...args: any[]) => void) => void; loadSource: (url: string) => void; attachMedia: (video: HTMLVideoElement) => void } | null = null;
+let hlsInstance: BackgroundHls | null = null;
 function isVideoPlaybackBlockedByPower(): boolean {
-  return wallpaperPowerPaused.value || backgroundVideoAutoPause.value &&
+  return getSharedPowerLifecycle()?.scopeReadbackPending === true ||
+    wallpaperPowerPaused.value || backgroundVideoAutoPause.value &&
     videoPowerState.value !== 'desktop' &&
     videoPowerState.value !== 'charging';
 }
@@ -368,6 +477,8 @@ function destroyHls(): void {
   hlsInstance = null;
 }
 function invalidateBackgroundMedia(): number {
+  cancelFactoryVideoStart();
+  factoryWindowForeground = null;
   backgroundMediaEpoch += 1;
   destroyHls();
   return backgroundMediaEpoch;
@@ -422,7 +533,7 @@ function scheduleBackgroundRetry(message: string): void {
       if (backgroundVideoSuspended.value) return;
       const video = backgroundVideo.value;
       if (!video || backgroundKind.value !== 'video') return;
-      if (!isHlsUrl(backgroundUrl.value)) video.load();
+      if (!factoryBackgroundPoster.value && !isHlsUrl(backgroundUrl.value)) video.load();
       await setupBackgroundVideo();
       await reconcileBackgroundVideo();
     });
@@ -439,8 +550,12 @@ async function setupBackgroundVideo(): Promise<void> {
   }
   destroyHls();
   if (!isHlsUrl(backgroundUrl.value)) return;
+  if (backgroundVideoSuspended.value || shouldSuspendBackgroundVideo() || backgroundPresentationDisposed) return;
   const sourceUrl = backgroundUrl.value;
-  const HlsCtor = (window as any).Hls;
+  const HlsCtor = currentBackgroundHls() ?? await loadBackgroundHls();
+  if (epoch !== backgroundMediaEpoch || backgroundVideo.value !== video || backgroundKind.value !== 'video' ||
+      backgroundUrl.value !== sourceUrl || backgroundVideoSuspended.value || shouldSuspendBackgroundVideo() ||
+      backgroundPresentationDisposed) return;
   if (HlsCtor?.isSupported?.()) {
     const hls = new HlsCtor({
       enableWorker: true,
@@ -466,7 +581,8 @@ async function setupBackgroundVideo(): Promise<void> {
     hls.attachMedia(video);
     return;
   }
-  if (video.canPlayType('application/vnd.apple.mpegurl')) video.src = backgroundUrl.value;
+  if (video.canPlayType('application/vnd.apple.mpegurl')) video.src = sourceUrl;
+  else if (!HlsCtor) onBackgroundVideoError('HLS 播放组件加载失败', video, true);
 }
 const backgroundStyle = computed(() =>
   backgroundUrl.value && backgroundKind.value === 'image'
@@ -480,9 +596,11 @@ const backgroundStyle = computed(() =>
 );
 function applyBackgroundState(state: BackgroundState | null | undefined, source: 'fixed' | 'dynamic' = 'fixed'): void {
   if(source==='dynamic'&&sharedMediaRevisions.outdated(state)){requestSharedBackgroundRefresh();return;}
+  if(source==='dynamic'&&isFailedDynamicVariant(state,dynamicOriginalFallback))return;
+  const previousPlayback=backgroundPlayback.value;
   backgroundPlayback.value=source==='dynamic'?state?.playback||null:null;
   activeDynamicMediaKey=source==='dynamic'?state?.mediaKey||'':'';
-  activeDynamicMediaAsset=source==='dynamic'&&state?.mediaAssetId&&state.mediaBindingRevision!==undefined?{key:state.mediaKey||'',assetId:state.mediaAssetId,bindingRevision:state.mediaBindingRevision,kind:state.kind}:null;
+  activeDynamicMediaAsset=source==='dynamic'&&state?.mediaAssetId&&state.mediaBindingRevision!==undefined?{key:state.mediaKey||'',assetId:state.mediaAssetId,bindingRevision:state.mediaBindingRevision,kind:state.kind,reducedPlayback:state.mediaReducedPlayback,pid:state.pid,processCreated:state.processCreated}:null;
   const kind = state?.kind === 'video' ? 'video' : 'image';
   const urls = Array.isArray(state?.fallbackUrls)
     ? state.fallbackUrls.filter((url): url is string => typeof url === 'string' && url.length > 0)
@@ -496,7 +614,11 @@ function applyBackgroundState(state: BackgroundState | null | undefined, source:
     effectiveUrl,
     urls,
   ]);
-  if (identity === appliedBackgroundIdentity) return;
+  if (identity === appliedBackgroundIdentity) {
+    const video=backgroundVideo.value;
+    if(video&&video.readyState>=1&&backgroundPlayback.value?.startMode==='from-start'&&previousPlayback?.startMode!=='from-start')video.currentTime=0;
+    return;
+  }
   appliedBackgroundIdentity = identity;
   clearBackgroundRetry();
   // Stop the old element before changing source/state. The pause handler is
@@ -516,7 +638,7 @@ function applyBackgroundState(state: BackgroundState | null | undefined, source:
   backgroundUrl.value = effectiveUrl;
   void nextTick(async () => {
     const video = backgroundVideo.value;
-    if (video && backgroundKind.value === 'video' && !isHlsUrl(backgroundUrl.value)) video.load();
+    if (video && backgroundKind.value === 'video' && !factoryBackgroundPoster.value && !isHlsUrl(backgroundUrl.value)) video.load();
     await setupBackgroundVideo();
     await reconcileBackgroundVideo();
   });
@@ -541,20 +663,30 @@ function onBackgroundPositionChanged(e: Event): void {
   if (position && Number.isFinite(position.x) && Number.isFinite(position.y)) backgroundPosition.value = position;
 }
 
-function backgroundVideoShouldPlay(video = backgroundVideo.value): boolean {
+function backgroundVideoPlaybackEligible(video = backgroundVideo.value): boolean {
   return Boolean(
     video &&
     backgroundKind.value === 'video' &&
     backgroundUrl.value &&
+    // Keep the factory poster in software recovery mode without opening the video.
+    !(softwareWebViewRendering && factoryBackgroundPoster.value) &&
     (backgroundSource.value === 'fixed' || dynamicBackgroundAllowed()) &&
     !backgroundVideoSuspended.value &&
     !backgroundEditorPaused.value &&
+    playingWallpaperPreviews === 0 &&
     !backgroundPresentationDisposed &&
     documentVisible.value &&
     nativeWindowVisible.value &&
+    (!factoryBackgroundVideo.value || factoryBackgroundPoster.value || document.hasFocus()) &&
     !lowBatteryStatic.value &&
     !isVideoPlaybackBlockedByPower(),
   );
+}
+
+function backgroundVideoShouldPlay(video = backgroundVideo.value): boolean {
+  return backgroundVideoPlaybackEligible(video) &&
+    (factoryBackgroundPoster.value ? factoryWindowForeground === true :
+      (decorativeWindowForeground.value ?? document.hasFocus()));
 }
 
 async function reconcileBackgroundVideo(): Promise<void> {
@@ -563,12 +695,30 @@ async function reconcileBackgroundVideo(): Promise<void> {
   const video = backgroundVideo.value;
   const epoch = backgroundMediaEpoch;
   const editorRevision = backgroundEditorPauseRevision;
+  const eligible = backgroundVideoPlaybackEligible(video);
+  const factoryPoster = factoryBackgroundPoster.value;
   const shouldPlay = backgroundVideoShouldPlay(video);
+  if (!eligible) cancelFactoryVideoStart();
   if (!video) {
     videoDesired.value = shouldPlay;
     return;
   }
   if (epoch !== backgroundMediaEpoch || video !== backgroundVideo.value) return;
+  if (eligible && factoryPoster && factoryWindowForeground === null && factoryVideoStartTimer === null) {
+    // DOM focus may be assigned even while another app owns the foreground.
+    const timer = window.setTimeout(async () => {
+      const state = await windowApi.getState().catch(() => null);
+      if (factoryVideoStartTimer !== timer) return;
+      factoryVideoStartTimer = null;
+      if (epoch !== backgroundMediaEpoch || video !== backgroundVideo.value ||
+          !factoryBackgroundPoster.value || !backgroundVideoPlaybackEligible(video)) return;
+      // A frontend temporarily paired with an older host keeps its legacy focus check.
+      if (state) factoryWindowForeground = state.visible && !state.minimized && (state.foreground ?? document.hasFocus());
+      if (factoryWindowForeground) void reconcileBackgroundVideo();
+    }, video.hasAttribute('src') ? 0 : 300);
+    factoryVideoStartTimer = timer;
+  }
+  if (shouldPlay && factoryPoster && !video.hasAttribute('src')) video.src = backgroundUrl.value;
   // Autoplay can leave the element playing while the remembered intent is
   // still false; do not skip the pause operation in that state.
   if (shouldSkipVideoReconcile(
@@ -584,7 +734,7 @@ async function reconcileBackgroundVideo(): Promise<void> {
   // The element is intentionally not marked autoplay. Wait for metadata so
   // the explicit play() below cannot turn a newly mounted or HLS-backed video
   // into a false playback failure while its source is still being attached.
-  if (video.readyState < 1) {
+  if (video.readyState < 1 && !factoryBackgroundPoster.value) {
     videoDesired.value = false;
     return;
   }
@@ -596,7 +746,7 @@ async function reconcileBackgroundVideo(): Promise<void> {
     }
   } catch {
     if (epoch !== backgroundMediaEpoch || video !== backgroundVideo.value ||
-        editorRevision !== backgroundEditorPauseRevision || backgroundEditorPaused.value || backgroundPresentationDisposed) return;
+        editorRevision !== backgroundEditorPauseRevision || !backgroundVideoShouldPlay(video)) return;
     videoDesired.value = false;
     onBackgroundVideoError(undefined, video);
   }
@@ -604,12 +754,36 @@ async function reconcileBackgroundVideo(): Promise<void> {
 
 function onBackgroundVideoLoaded(): void {
   onBackgroundVideoTimeUpdate();
-  videoDesired.value = false;
   void reconcileBackgroundVideo();
 }
 
 function onBackgroundVideoCanPlay(): void {
-  videoDesired.value = false;
+  // Readiness can fire again after a seek while the same play is in flight.
+  void reconcileBackgroundVideo();
+}
+
+function onBackgroundFocusChanged(): void {
+  if (!factoryBackgroundVideo.value && decorativeWindowForeground.value !== null) return;
+  // A DOM focus edge is a hint to recheck, never a foreground grant.
+  if (factoryBackgroundPoster.value && factoryWindowForeground !== true) {
+    // Preserve any in-flight confirmation. Native foreground loss revokes it.
+    factoryWindowForeground = null;
+  } else if (factoryBackgroundPoster.value && !document.hasFocus()) {
+    cancelFactoryVideoStart();
+    factoryWindowForeground = null;
+  }
+  void reconcileBackgroundVideo();
+}
+
+function onBackgroundWindowActivation(event: Event): void {
+  const active = (event as CustomEvent<{ active: boolean }>).detail?.active;
+  if (typeof active !== 'boolean') return;
+  decorativeWindowForeground.value = active;
+  if (factoryBackgroundPoster.value) {
+    cancelFactoryVideoStart();
+    factoryWindowForeground = active ? null : false;
+  }
+  if (backgroundKind.value !== 'video') return;
   void reconcileBackgroundVideo();
 }
 
@@ -661,6 +835,7 @@ function reconcileBackgroundLifecycle(): void {
 
 function suspendBackgroundVideo(): void {
   if (backgroundKind.value !== 'video') return;
+  if (dynamicOriginalFallback) { dynamicOriginalFallback = null; sharedMediaDirty = true; }
   clearBackgroundRetry();
   videoDesired.value = false;
   // Mark suspended and revoke HLS callbacks before aborting the media load.
@@ -672,6 +847,12 @@ function suspendBackgroundVideo(): void {
 
 function pauseBackgroundVideoForWindow(): void {
   if (backgroundKind.value !== 'video') return;
+  if (backgroundSource.value === 'dynamic') {
+    if (!backgroundVideoSuspended.value) suspendBackgroundVideo();
+    return;
+  }
+  cancelFactoryVideoStart();
+  factoryWindowForeground = null;
   clearBackgroundRetry();
   videoDesired.value = false;
   backgroundVideo.value?.pause();
@@ -685,10 +866,10 @@ function resumeBackgroundVideo(): void {
   }
   backgroundVideoSuspended.value = false;
   void nextTick(async () => {
-    if (backgroundVideoSuspended.value || !documentVisible.value || !nativeWindowVisible.value) return;
+    if (backgroundVideoSuspended.value || shouldSuspendBackgroundVideo()) return;
     const video = backgroundVideo.value;
     if (!video || backgroundKind.value !== 'video' || !backgroundUrl.value) return;
-    if (!isHlsUrl(backgroundUrl.value)) video.load();
+    if (!factoryBackgroundPoster.value && !isHlsUrl(backgroundUrl.value)) video.load();
     await setupBackgroundVideo();
     // Media recovery is independent from the power transaction. A decoder
     // that does not resolve play() after S3 must never hold input/hardware
@@ -771,7 +952,9 @@ watch([backgroundUrl, backgroundKind], () => {
 // one selected, foreground-only retry; visibility/source/OFF cleanup reuses the
 // existing retry owner, so inactive windows own neither a decoder nor a timer.
 function scheduleSharedBackgroundRetry(message: string): void {
-  if (backgroundRetryTimer !== null || !activeDynamicMediaAsset || !backgroundVideoShouldPlay()) return;
+  // Recovery may reattach a selected source while the window is visible. The
+  // separate playback gate keeps it paused until the window is active again.
+  if (backgroundRetryTimer !== null || !activeDynamicMediaAsset || !backgroundVideoPlaybackEligible()) return;
   const epoch = backgroundMediaEpoch;
   const editorRevision = backgroundEditorPauseRevision;
   const identity = JSON.stringify(activeDynamicMediaAsset);
@@ -785,7 +968,7 @@ function scheduleSharedBackgroundRetry(message: string): void {
   sharedBackgroundRetryAttempts = Math.min(2, sharedBackgroundRetryAttempts + 1);
   const canRetry = () => epoch === backgroundMediaEpoch && editorRevision === backgroundEditorPauseRevision &&
     source === backgroundUrl.value && identity === JSON.stringify(activeDynamicMediaAsset) &&
-    backgroundSource.value === 'dynamic' && backgroundVideoShouldPlay();
+    backgroundSource.value === 'dynamic' && backgroundVideoPlaybackEligible();
   const timer = window.setTimeout(() => {
     if (backgroundRetryTimer !== timer) return;
     backgroundRetryTimer = null;
@@ -809,10 +992,41 @@ function onBackgroundVideoMediaError(event: Event): void {
   onBackgroundVideoError(undefined, video);
 }
 
+function recoverDynamicBackgroundOriginal(video: HTMLVideoElement, message: string): boolean {
+  const failed = activeDynamicMediaAsset;
+  const game = getCurrentGame();
+  if (!failed?.key || !game?.processCreated || failed.pid !== game.pid || failed.processCreated !== game.processCreated ||
+      !isCurrentGameTarget(game) || !backgroundVideoShouldPlay(video)) return false;
+  const previous = dynamicOriginalFallback;
+  if (previous?.pid === game.pid && previous.processCreated === game.processCreated && previous.key === failed.key &&
+      previous.assetId === failed.assetId && previous.bindingRevision === failed.bindingRevision) return true;
+  const fallback: DynamicBackgroundFallback = {key: failed.key, assetId: failed.assetId, bindingRevision: failed.bindingRevision,
+    pid: game.pid, processCreated: game.processCreated};
+  dynamicOriginalFallback = fallback;
+  clearBackgroundRetry();
+  const epoch = invalidateBackgroundMedia();
+  const generation = dynamicBackgroundGeneration;
+  const editorRevision = backgroundEditorPauseRevision;
+  video.pause();
+  void readDynamicBackgroundOriginal(game, fallback).catch(() => null).then(state => {
+    if (dynamicOriginalFallback !== fallback) return;
+    if (epoch !== backgroundMediaEpoch || generation !== dynamicBackgroundGeneration || editorRevision !== backgroundEditorPauseRevision ||
+        video !== backgroundVideo.value || failed !== activeDynamicMediaAsset || !isCurrentGameTarget(game) || !backgroundVideoShouldPlay(video)) {
+      // A concurrent ordinary refresh already carries the same selection override.
+      if (failed === activeDynamicMediaAsset) dynamicOriginalFallback = null;
+      return;
+    }
+    if (state && !sharedMediaRevisions.outdated(state)) { applyBackgroundState(state, 'dynamic'); return; }
+    dynamicOriginalFallback = null;
+    onBackgroundVideoError(message, video, true);
+  });
+  return true;
+}
+
 function onBackgroundVideoError(message = 'Steam 在线视频播放失败', failedVideo?: HTMLVideoElement, localRecoveryOnly = false): void {
   if (failedVideo && failedVideo !== backgroundVideo.value) return;
   if (backgroundSource.value === 'dynamic' &&
-      (backgroundEditorPaused.value || backgroundPresentationDisposed || !dynamicBackgroundAllowed())) return;
+      (backgroundEditorPaused.value || playingWallpaperPreviews > 0 || backgroundPresentationDisposed || !dynamicBackgroundAllowed())) return;
   if (backgroundVideoSuspended.value || !documentVisible.value || !nativeWindowVisible.value ||
       lowBatteryStatic.value || isVideoPlaybackBlockedByPower() || backgroundKind.value !== 'video') return;
   videoDesired.value = false;
@@ -820,8 +1034,10 @@ function onBackgroundVideoError(message = 'Steam 在线视频播放失败', fail
     if (!activeDynamicMediaAsset) return;
     const video = failedVideo || backgroundVideo.value;
     const code = video?.error?.code;
-    // SRC_NOT_SUPPORTED also covers failed loads before any bytes reach the decoder.
-    if (code === 3 && !localRecoveryOnly) {
+    if (!localRecoveryOnly && (code === 2 || code === 4) && video && activeDynamicMediaAsset.reducedPlayback === true &&
+        recoverDynamicBackgroundOriginal(video, message)) return;
+    // A read/source error cannot establish that the shared bytes are corrupt.
+    if (!localRecoveryOnly && code === 3) {
       invalidateBackgroundMedia();
       clearBackgroundRetry();
       const failed = activeDynamicMediaAsset;
@@ -854,7 +1070,7 @@ function onBackgroundVideoError(message = 'Steam 在线视频播放失败', fail
       if (backgroundVideoSuspended.value) return;
       const video = backgroundVideo.value;
     if (!video || backgroundKind.value !== 'video') return;
-    if (!isHlsUrl(backgroundUrl.value)) video.load();
+    if (!factoryBackgroundPoster.value && !isHlsUrl(backgroundUrl.value)) video.load();
     await setupBackgroundVideo();
     await reconcileBackgroundVideo();
   });
@@ -872,7 +1088,6 @@ function onBackgroundVideoPlaying(event?: Event): void {
 // 启动耗时采样：模块加载起点
 const APP_START = performance.now();
 (window as any).__appStart = APP_START;
-const showDebug = ref(false);
 
 // ── 全局刷新触发器：支持页刷新按钮触发所有已挂载页面 refresh() ──
 const globalRefreshKey = ref(0);
@@ -904,13 +1119,18 @@ function onBackgroundVisibilityChange(): void {
   resumeBackgroundVideo();
 }
 function onBackgroundWindowHidden(): void {
+  ++nativeWindowVisibilityRevision;
   nativeWindowVisible.value = false;
+  undervoltWindowVisible.value = false;
   setNativeWindowVisible(false);
   stopDynamicBackgroundWatch();
   pauseBackgroundVideoForWindow();
 }
 function onBackgroundWindowShown(): void {
+  ++nativeWindowVisibilityRevision;
   nativeWindowVisible.value = true;
+  undervoltWindowVisible.value = true;
+  if (factoryWindowForeground === false) factoryWindowForeground = null;
   setNativeWindowVisible(true);
   queueSharedBackgroundRefresh();
   resumeBackgroundVideo();
@@ -935,10 +1155,12 @@ function notePowerTransitionGeneration(e: Event): number {
   return generation;
 }
 function onPowerSuspending(e: Event): void {
-  networkAccelerationWake.cancel();
   tdpRuntimeStore.invalidatePower();
   const generation = notePowerTransitionGeneration(e);
-  if (generation > 0 && generation >= fanHostLifecycle.coordinatorSnapshot.powerGeneration) {
+  if (Number.isSafeInteger(generation) && generation > 0 && generation >= fanHostLifecycle.coordinatorSnapshot.powerGeneration) {
+    // Retain the cancellation scope even if the Fan-specific suspend notice
+    // never arrives. A delayed wake must not recapture it after explicit OFF.
+    rememberFanWakeRequest(generation).startupSuspendBound = true;
     fanHostLifecycle.setPowerGeneration(generation);
     fanHostLifecycle.observePowerBoundary('suspending', generation);
     setFanControlActive(false);
@@ -957,8 +1179,7 @@ function onPowerSuspending(e: Event): void {
   // pipeline can leave WebView2 visible while its page input is unavailable.
   suspendBackgroundVideo();
 }
-function onFanPhysicalSuspending(e: Event): void {
-  const detail = (e as CustomEvent<{ generation?: number; scope?: string; resumeCatchup?: boolean }>).detail;
+function onFanPhysicalSuspending(detail: { generation?: number; scope?: string; resumeCatchup?: boolean }): void {
   const generation = Number(detail?.generation) || 0;
   const coordinator = fanHostLifecycle.coordinatorSnapshot;
   if (!Number.isSafeInteger(generation) || generation <= 0 || generation < coordinator.powerGeneration) return;
@@ -966,18 +1187,125 @@ function onFanPhysicalSuspending(e: Event): void {
   // the current request. A genuine sleep notification always supersedes it.
   const fanOnly = detail?.scope === 'fan-only';
   const resumeCatchup = fanOnly && detail?.resumeCatchup === true;
-  // Native gives a subsequent physical sleep a new Fan generation. A delayed
-  // Close notice for the live session must not revoke its wake admission.
-  if (fanOnly && !resumeCatchup && coordinator.phase === 'ready'
+  if (fanOnly && isSharedFanSuspendSuperseded(generation)) return;
+  // Native gives a subsequent physical sleep a new Fan generation. Once this
+  // generation is Ready, even a delayed wake Close catchup belongs to the old lease.
+  if (fanOnly && coordinator.phase === 'ready'
       && generation === coordinator.wakeReadyGeneration) return;
   fanHostLifecycle.setPowerGeneration(generation);
   fanHostLifecycle.observePowerBoundary(resumeCatchup ? 'manual-resume-start' : 'suspending', generation);
-  if (fanOnly && !resumeCatchup) rememberFanWakeRequest(generation);
+  if (fanOnly && !resumeCatchup) rememberFanWakeRequest(generation).startupSuspendBound = true;
   setFanControlActive(false);
 }
 function onSharedFanWake(state: SharedPowerLifecycleSnapshot): void {
-  if (state.known === true && state.notificationPending !== true && state.fanWakeGeneration)
-    onFanResumeReady(state.fanWakeGeneration);
+  if (state.known !== true || state.notificationPending === true) return;
+  if (state.fanWakeGeneration) onFanResumeReady(state.fanWakeGeneration, true);
+  else if (resumeLifecycleActive && !aiFanMockActive && isSharedPowerLifecycleAdmitted(state))
+    void fanHostLifecycle.retryCrashRecoveryAfterOrdinaryReady().catch((error) => {
+      fanDiagnosticLog('lifecycle.crash-recovery-public-readback-failed', { error: String(error) });
+    });
+  const generation = state.fanStartupWakeGeneration;
+  if (!resumeLifecycleActive || aiFanMockActive || !generation || state.phase === 'suspending' ||
+      generation < fanHostLifecycle.coordinatorSnapshot.powerGeneration ||
+      state.suspendSerial === undefined || state.observedNotificationSequence === undefined) return;
+  // The Fan generation may differ from the shared gen. Only an earlier
+  // suspend receipt can authorize an automatic request after a delayed hint.
+  const fanBoundary = fanWakeRequests.get(generation);
+  const observedBoundary = fanBoundary?.startupSuspendBound ? fanBoundary : fanWakeRequests.get(state.generation);
+  const localBoundary = observedBoundary?.startupSuspendBound ? observedBoundary : undefined;
+  const startupBoundary = typeof state.fanStartupWakeBoundary === 'string' && state.fanStartupWakeBoundary || undefined;
+  if (!localBoundary && !startupBoundary) return;
+  // A coalesced notice can be redeemed only against the original Native boundary.
+  // For this path the Native OFF receipt, not the captured local revision, orders past actions.
+  const cancellationRevision = fanHostLifecycle.controlCancellationRevision;
+  if (localBoundary && localBoundary.cancellationRevision !== cancellationRevision) return;
+  const request = fanBoundary ?? { generation, cancellationRevision, startupSuspendBound: !!localBoundary };
+  if (request.cancellationRevision !== cancellationRevision) return;
+  fanWakeRequests.set(generation, request);
+  if (request.startupClaimInFlight || request.startupClaimAccepted || (request.startupClaimAttempts ?? 0) >= 2 ||
+      fanHostLifecycle.hasControlIntent || fanHostLifecycle.hasDeferredCrashRecovery || (request.startupSuspendSerial !== undefined &&
+        request.startupSuspendSerial !== state.suspendSerial)) return;
+  request.startupSuspendSerial = state.suspendSerial;
+  const matchesOffer = (power: SharedPowerLifecycleSnapshot | null): power is SharedPowerLifecycleSnapshot & { observedNotificationSequence: number } =>
+    power?.known === true && power.notificationPending !== true && power.phase !== 'suspending' &&
+    power.generation === state.generation && power.suspendSerial === state.suspendSerial &&
+    power.fanStartupWakeGeneration === generation && power.observedNotificationSequence !== undefined &&
+    (!startupBoundary || power.fanStartupWakeBoundary === startupBoundary);
+  const stillCurrent = () => resumeLifecycleActive && !fanHostLifecycle.hasControlIntent && !fanHostLifecycle.hasDeferredCrashRecovery &&
+    request.cancellationRevision === fanHostLifecycle.controlCancellationRevision &&
+    generation >= fanHostLifecycle.coordinatorSnapshot.powerGeneration && fanWakeRequests.get(generation) === request;
+  request.startupClaimInFlight = true;
+  let preferenceReadFailed = false;
+  let offReadDenied = false;
+  void (async () => {
+    const optIn = async () => (await readSettingsSection<{ fanControl?: boolean }>('startupDesired')).fanControl === true;
+    if (!await optIn() || !stillCurrent()) return;
+    if (!matchesOffer(getSharedPowerLifecycle())) return;
+    const off = startupBoundary ? await fanHostLifecycle.confirmStartupWakeCancellation() : true;
+    if (!stillCurrent()) return;
+    if (!off) { offReadDenied = true; return; }
+    const current = getSharedPowerLifecycle();
+    if (!matchesOffer(current)) return;
+    const claim = async (power: SharedPowerLifecycleSnapshot) => {
+      request.startupClaimAttempts = (request.startupClaimAttempts ?? 0) + 1;
+      const reply = await invoke<{ ok: boolean }>('power.fanClaimStartupWake', {
+        generation, sharedGeneration: power.generation, suspendSerial: power.suspendSerial,
+        notificationSequence: power.observedNotificationSequence,
+        ...(startupBoundary ? { boundary: startupBoundary } : {}),
+        ...(off === true ? {} : off),
+      }, { timeoutMs: 3000 }).catch(() => null);
+      if (reply?.ok) request.startupClaimAccepted = true;
+    };
+    await claim(current);
+    if (request.startupClaimAccepted || !stillCurrent() || (request.startupClaimAttempts ?? 0) >= 2) return;
+    if (!await optIn() || !stillCurrent()) return;
+    // A lost reply is not permission to repeat work. The Native candidate is
+    // absent once claimed. Read after settings so the retry uses the current receipt.
+    const beforeRead = getSharedPowerLifecycle();
+    if (beforeRead?.scopeReadbackPending) return;
+    const readback = new AbortController();
+    const stopReadback = onSharedPowerLifecycle(power => {
+      // Ready can be committed in the same notification scope.
+      const admissionOpened = matchesOffer(power) && isSharedPowerLifecycleAdmitted(power) &&
+        !isSharedPowerLifecycleAdmitted(beforeRead);
+      if (!stillCurrent() || power.scopeReadbackPending || (beforeRead && (
+          power.generation !== beforeRead.generation || power.suspendSerial !== beforeRead.suspendSerial ||
+          power.observedNotificationSequence !== beforeRead.observedNotificationSequence)) || admissionOpened) readback.abort();
+    }, { observeSuspendSerial: true, observeNotificationSequence: true });
+    let latest: SharedPowerLifecycleSnapshot | null;
+    try {
+      latest = await invoke<SharedPowerLifecycleSnapshot>('power.lifecycle', {}, {
+        timeoutMs: 3000, signal: readback.signal,
+      }).catch(() => null);
+    } finally { stopReadback(); }
+    if (!matchesOffer(latest) || !stillCurrent()) return;
+    // A newer publication can arrive before the older read reply. It may
+    // replace the offer or fence it; neither should spend the last claim on the old receipt.
+    const published = getSharedPowerLifecycle();
+    if (published?.scopeReadbackPending) return;
+    const receipt = published && (
+      (published.observedNotificationSequence ?? -1) > latest.observedNotificationSequence ||
+      (latest.publicationRevision !== undefined && (published.publicationRevision ?? -1) > latest.publicationRevision)
+    ) ? published : latest;
+    if (matchesOffer(receipt)) await claim(receipt);
+  })().catch(error => {
+    preferenceReadFailed = true;
+    fanDiagnosticLog('lifecycle.startup-wake-claim-failed', { generation, error: String(error) });
+  }).finally(() => {
+    request.startupClaimInFlight = false;
+    // A newer offer may have arrived while the preference read was still
+    // in flight. Drain it once even if the failed read never reached IPC.
+    const attempts = request.startupClaimAttempts ?? 0;
+    const current = getSharedPowerLifecycle();
+    // Native can commit Ready without another ingress notification.
+    const admissionOpened = !isSharedPowerLifecycleAdmitted(state) && isSharedPowerLifecycleAdmitted(current);
+    if (!request.startupClaimAccepted && !request.startupClaimRedeliveryUsed &&
+        (attempts === 1 || (attempts === 0 && (preferenceReadFailed || offReadDenied))) && stillCurrent() &&
+        matchesOffer(current) && (current.observedNotificationSequence !== state.observedNotificationSequence || admissionOpened)) {
+      request.startupClaimRedeliveryUsed = true;
+      onSharedFanWake(current);
+    }
+  });
 }
 function onPowerResuming(e: Event): void {
   tdpRuntimeStore.invalidatePower();
@@ -1004,34 +1332,12 @@ function onPowerResumeReady(generation: number | undefined): void {
   scheduleResumeTransaction(resumeGeneration);
 }
 
-/**
- * FAN-938 R6.4: `power.resumed` is the durable native commit edge.  It is a
- * valid Fan wake boundary even when the optional one-shot `fan.resume-ready`
- * event was lost during WebView2/renderer recreation.  FanHost owns the
- * idempotent resume promise and the HC/Open/OpenEvents chain; App only starts
- * that Fan-local compensation and never treats it as an OEM acknowledgement.
- */
+// Public Ready can replace a lost notification, but not the Fan readiness read.
 function requestFanCommittedResume(generation: number): void {
-  if (!Number.isSafeInteger(generation) || generation <= 0 || generation < fanHostLifecycle.coordinatorSnapshot.powerGeneration) return;
-  // A durable public Ready can replace a lost Fan-only event. Keep that
-  // request's original OFF receipt before the asynchronous continuation.
-  const request = rememberFanWakeRequest(generation);
-  if (request.cancellationRevision !== fanHostLifecycle.controlCancellationRevision) return;
-  void fanHostLifecycle.resumeAfterCommittedPowerWake(generation).then(() => {
-    if (!resumeLifecycleActive || fanWakeRequests.get(generation) !== request || generation !== latestResumeGeneration ||
-        request.cancellationRevision !== fanHostLifecycle.controlCancellationRevision || fanHostLifecycle.hasControlIntent) return;
-    // The retained curve already won when present. Otherwise use the same
-    // Native-checked Fan entry to consume the configured automatic preference.
-    onFanResumeReady(generation);
-  }).catch((error) => {
-    fanDiagnosticLog('lifecycle.resume-committed-wake-failed', {
-      generation,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  });
+  onFanResumeReady(generation, true);
 }
 // FAN-938 R4: a Fan-only Ready notification must not restart the shared input/UI transaction.
-function onFanResumeReady(resumeGeneration: number): void {
+function onFanResumeReady(resumeGeneration: number, fromPublicReady = false): void {
   if (!resumeLifecycleActive || !Number.isSafeInteger(resumeGeneration) || resumeGeneration <= 0) return;
   if (resumeGeneration < fanHostLifecycle.coordinatorSnapshot.powerGeneration) return;
   const cancellationRevision = fanHostLifecycle.controlCancellationRevision;
@@ -1039,11 +1345,22 @@ function onFanResumeReady(resumeGeneration: number): void {
   // another generation's cancellation receipt or suppress its confirmed wake.
   const request = rememberFanWakeRequest(resumeGeneration);
   if (cancellationRevision !== request.cancellationRevision) return;
+  // Public Ready can join a read begun by the Fan notification. Keep its
+  // bounded continuation on the same request even if the first read fails.
+  if (fromPublicReady) request.committedWake = true;
   if (request.nativeReadyInFlight) {
     request.nativeReadyRedelivered = true;
     return;
   }
-  if (request.nativeReadyConfirmed && fanHostLifecycle.coordinatorSnapshot.wakeReadyGeneration === resumeGeneration) return;
+  if (request.nativeReadyConfirmed && fanHostLifecycle.coordinatorSnapshot.wakeReadyGeneration === resumeGeneration) {
+    if (fromPublicReady) void fanHostLifecycle.retryCrashRecoveryAfterPublicWake(resumeGeneration).catch((error) => {
+      fanDiagnosticLog('lifecycle.crash-recovery-public-wake-failed', {
+        generation: resumeGeneration,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+    return;
+  }
   request.nativeReadyConfirmed = false;
   request.nativeReadyRedelivered = false;
   // F5 remains a device-session hint. The lifecycle reads the shared Native
@@ -1061,7 +1378,8 @@ function onFanResumeReady(resumeGeneration: number): void {
     resumeGeneration >= fanHostLifecycle.coordinatorSnapshot.powerGeneration;
   const attempt = (mayWaitForPublic = true) => {
     request.nativeReadyInFlight = true;
-    void fanHostLifecycle.resumeAfterNativeReady(resumeGeneration).then((resumeOk) => {
+    const committedWake = request.committedWake === true;
+    void fanHostLifecycle.resumeAfterNativeReady(resumeGeneration, committedWake).then((resumeOk) => {
       request.nativeReadyInFlight = false;
       if (!stillCurrent()) return;
       if (resumeOk) {
@@ -1072,6 +1390,14 @@ function onFanResumeReady(resumeGeneration: number): void {
         return ensureFanAutoStart('resume', resumeGeneration);
       }
       if (!mayWaitForPublic || request.publicRetryUsed) return;
+      // A scoped receipt can join an in-flight hint while the shared phase
+      // remains Suspended. Hand it off once to the bounded Fan readback.
+      if (!committedWake && request.committedWake) {
+        request.retryAfterPublicReady = undefined;
+        request.publicRetryUsed = true;
+        attempt(false);
+        return;
+      }
       if (request.retryAfterPublicReady) {
         request.retryAfterPublicReady(getSharedPowerLifecycle());
         return;
@@ -1085,6 +1411,7 @@ function onFanResumeReady(resumeGeneration: number): void {
         if (request.nativeReadyInFlight) return;
         if (!request.nativeReadyRedelivered && startedAt && isSharedPowerLifecycleAdmitted(startedAt) && power.generation === startedAt.generation &&
             power.observedNotificationSequence === startedAt.observedNotificationSequence &&
+            power.suspendSerial === startedAt.suspendSerial &&
             power.publicationRevision === startedAt.publicationRevision) return;
         request.retryAfterPublicReady = undefined;
         request.publicRetryUsed = true;
@@ -1120,14 +1447,17 @@ function onPowerResumed(e: Event): void {
   // The shared native Ready fact also compensates a lost resume-ready event.
   // This queue coalesces the existing task; Fan recovery remains independent.
   scheduleResumeTransaction(generation);
-  networkAccelerationWake.schedule(generation);
   scheduleSleepPowerPlanOptimization();
+  scheduleBackgroundVideoResume();
+  requestVideoPowerCheck();
+}
+function scheduleBackgroundVideoResume(): void {
   if (resumeVideoTimer !== null) window.clearTimeout(resumeVideoTimer);
   resumeVideoTimer = window.setTimeout(() => {
     resumeVideoTimer = null;
-    if (documentVisible.value && nativeWindowVisible.value) resumeBackgroundVideo();
+    if (documentVisible.value && nativeWindowVisible.value &&
+        getSharedPowerLifecycle()?.scopeReadbackPending !== true) resumeBackgroundVideo();
   }, 250);
-  requestVideoPowerCheck();
 }
 function onBackgroundVideoPauseChanged(e: Event): void {
   backgroundVideoAutoPause.value = Boolean(
@@ -1150,9 +1480,10 @@ function onUiSettingsLoaded(): void {
 const layoutBaseWidth = computed(() => ymccDesignWidth(router.currentRoute.value.path));
 const BASE_H = YMCC_SHELL_BASE_HEIGHT;
 const SCALE_BOOST = YMCC_SHELL_SCALE_BOOST; // "再放大 30%"
-const uiScale = ref(1);
 const viewportWidth = ref(window.innerWidth);
 const viewportHeight = ref(window.innerHeight);
+const uiScale = ref(scaleForViewport(viewportWidth.value, viewportHeight.value));
+setUiScale(uiScale.value);
 // KeepAlive preserves page data, while the shared scroll viewport must start
 // at the new page title. Do this before the controller's first-focus pass.
 watch(() => router.currentRoute.value.path, async () => {
@@ -1206,18 +1537,13 @@ function updateScale() {
   if (w !== viewportWidth.value || h !== viewportHeight.value) resetViewportScrollTail();
   viewportWidth.value = w;
   viewportHeight.value = h;
-  if (h <= 0 || w <= 0) {
-    setUiScale(1);
-    return changed;
-  }
-  // 用户视觉目标：在原本 innerHeight/BASE_H 的基础上再乘 1.3
-  const boosted = (h / BASE_H) * SCALE_BOOST;
-  // 宽度兜底：原始壳宽 * scale 不能超过视口（避免焦点跑到屏幕外）
-  // The shared shell scale is route-independent. A wider monitor workbench
-  // must adapt its own width, never shrink the sidebar, toolbar or other UI.
-  const widthCapped = w / YMCC_SHELL_BASE_WIDTH;
-  setUiScale(Math.min(boosted, widthCapped));
+  setUiScale(scaleForViewport(w, h));
   return changed;
+}
+// One scale for the initial shell and later viewport corrections.
+function scaleForViewport(w: number, h: number): number {
+  if (h <= 0 || w <= 0) return 1;
+  return Math.min((h / BASE_H) * SCALE_BOOST, w / YMCC_SHELL_BASE_WIDTH);
 }
 // 呼出/尺寸变化后视口读数可能分多帧才稳定（WebView2 隐藏→恢复、DWM 合成延迟）。
 // 按「帧数」而非墙钟时间收尾：窗口隐藏时 rAF 会被暂停，墙钟计时会提前结束。
@@ -1297,33 +1623,126 @@ function onGamepadRefresh() {
   globalRefreshKey.value++;
 }
 // ── 手柄后台（Start+上/下）：自动/手动都调节当前侧的连续 TDP 保存值 ──
-function onGamepadTdpDelta(e: Event) {
-  const detail = (e as CustomEvent<{ delta?: number; feedbackId?: string }>).detail;
-  const d = Number(detail?.delta) || 0;
-  if (d !== 0) {
-    enqueueGamepadTaskDetached(() => applyGamepadTdp(d, detail?.feedbackId));
-  }
+const gamepadTdpTickets = {
+  waiting: null as { scope: SharedPowerWriteScope; entries: Map<string, { delta: number; until: number }> } | null,
+  seen: new Map<string, number>(),
+  lifetime: 0,
+  active: null as AbortController | null,
+};
+function gamepadTdpScope(state: SharedPowerLifecycleSnapshot | null): SharedPowerWriteScope {
+  return [state?.generation ?? 0, state?.suspendSerial ?? -1, state?.observedNotificationSequence ?? -1];
 }
-async function applyGamepadTdp(delta: number, feedbackId?: string) {
-  const complete = async (outcome: Record<string, unknown>) => { if (feedbackId) await invoke('input.shortcutAction.complete', {id: feedbackId, outcome}).catch(() => {}); };
+function dispatchGamepadTdp(delta: number, id: string, scope: SharedPowerWriteScope, admission: number, until: number) {
+  const lifetime = gamepadTdpTickets.lifetime;
+  enqueueGamepadTaskDetached(async () => {
+    if (lifetime === gamepadTdpTickets.lifetime && Date.now() < until) await applyGamepadTdp(delta, id, scope, admission);
+  });
+}
+function continueGamepadTdp(state: SharedPowerLifecycleSnapshot) {
+  const batch = gamepadTdpTickets.waiting;
+  if (!batch) return;
+  const current = gamepadTdpScope(state);
+  if (current.some((value, i) => value > batch.scope[i])) { gamepadTdpTickets.waiting = null; return; }
+  const now = Date.now();
+  for (const [id, ticket] of batch.entries) if (ticket.until <= now) batch.entries.delete(id);
+  if (!batch.entries.size) { gamepadTdpTickets.waiting = null; return; }
+  if (state.scopeReadbackPending || !sharedPowerWriteScope(state)?.every((value, i) => value === batch.scope[i])) return;
+  gamepadTdpTickets.waiting = null;
+  for (const [id, {delta, until}] of batch.entries) dispatchGamepadTdp(delta, id, batch.scope, state.admissionRevision ?? 0, until);
+}
+function clearGamepadTdpTickets() {
+  ++gamepadTdpTickets.lifetime;
+  gamepadTdpTickets.waiting = null;
+  gamepadTdpTickets.seen.clear();
+  const active = gamepadTdpTickets.active;
+  gamepadTdpTickets.active = null;
+  active?.abort();
+}
+function onGamepadTdpDelta(e: Event) {
+  const detail = (e as CustomEvent<{ delta?: number; feedbackId?: string; powerScope?: unknown }>).detail;
+  const d = Number(detail?.delta) || 0;
+  const scope = detail?.powerScope, id = detail?.feedbackId;
+  if (!d || typeof id !== 'string' || !id || !Array.isArray(scope) || scope.length !== 3 ||
+      !scope.every(value => Number.isSafeInteger(value) && value >= 0) || scope[0] <= 0) return;
+  const origin: SharedPowerWriteScope = [scope[0], scope[1], scope[2]];
+  const state = getSharedPowerLifecycle(), current = gamepadTdpScope(state), now = Date.now();
+  if (origin.some((value, i) => value < current[i])) return;
+  for (const [seen, until] of gamepadTdpTickets.seen) if (until <= now) gamepadTdpTickets.seen.delete(seen);
+  if (gamepadTdpTickets.seen.has(id)) return;
+  // Native still enforces the original mailbox deadline and ticket ownership.
+  const until = now + 30000;
+  const remember = () => {
+    gamepadTdpTickets.seen.set(id, until);
+    if (gamepadTdpTickets.seen.size > 128) gamepadTdpTickets.seen.delete(gamepadTdpTickets.seen.keys().next().value!);
+  };
+  if (!state?.scopeReadbackPending && sharedPowerWriteScope(state)?.every((value, i) => value === origin[i])) {
+    remember();dispatchGamepadTdp(d, id, origin, state?.admissionRevision ?? 0, until);return;
+  }
+  if (!origin.some((value, i) => value > current[i]) && state?.phase !== 'resuming' && !state?.scopeReadbackPending) return;
+  let batch = gamepadTdpTickets.waiting;
+  if (batch && origin.some((value, i) => value < batch!.scope[i])) return;
+  const newer = !batch || origin.some((value, i) => value > batch!.scope[i]);
+  if (newer) batch = gamepadTdpTickets.waiting = {scope:origin,entries:new Map()};
+  for (const [pending, ticket] of batch!.entries) if (ticket.until <= now) batch!.entries.delete(pending);
+  if (batch!.entries.size >= 16) return;
+  remember();batch!.entries.set(id,{delta:d,until});
+  if (newer) requestSharedPowerLifecycleScopedReadback(origin);
+}
+async function applyGamepadTdp(delta: number, feedbackId: string, origin: SharedPowerWriteScope, admission: number) {
+  const sameAdmission = (state: SharedPowerLifecycleSnapshot | null) => (state?.admissionRevision ?? 0) === admission;
+  if (!sameAdmission(getSharedPowerLifecycle())) return;
+  const controller = new AbortController(), { signal } = controller;
+  gamepadTdpTickets.active = controller;
+  let confirmed = false;
+  const matches = (state: SharedPowerLifecycleSnapshot | null) => !state?.scopeReadbackPending &&
+    sharedPowerWriteScope(state)?.every((value, index) => value === origin[index]) === true;
+  const admit = () => {
+    const state = getSharedPowerLifecycle();
+    return !signal.aborted && sameAdmission(state) && matches(state);
+  };
+  const off = onSharedPowerLifecycle(state => {
+    if (!sameAdmission(state) || (confirmed ? !admit() : state.generation > origin[0] || (state.suspendSerial ?? -1) > origin[1] ||
+        (state.observedNotificationSequence ?? -1) > origin[2])) controller.abort();
+  }, { observeSuspendSerial: true, observeNotificationSequence: true });
+  const read = async <T>(work: () => Promise<T>): Promise<T> => {
+    if (signal.aborted) throw new SkipApplyError();
+    let retire!: () => void;
+    const retired = new Promise<never>((_, reject) => { retire = () => reject(new SkipApplyError()); });
+    signal.addEventListener('abort', retire, { once: true });
+    try { return await Promise.race([work(), retired]); }
+    finally { signal.removeEventListener('abort', retire); }
+  };
+  const confirm = async () => {
+    const accept = beginSharedPowerLifecycleReadback();
+    const state = await read(() => invoke<SharedPowerLifecycleSnapshot>('power.lifecycle', {}, { signal, timeoutMs: 3000 }));
+    accept(state);
+    if (!matches(state) || !admit()) throw new SkipApplyError();
+    confirmed = true;
+  };
+  const complete = async (outcome: Record<string, unknown>) => admit() &&
+    (await invoke<{ok:boolean}>('input.shortcutAction.complete', {id: feedbackId, outcome}, {timeoutMs: 3000}).catch(() => null))?.ok === true;
   try {
-    if (feedbackId && !(await invoke<{ok:boolean}>('input.shortcutAction.claim', {id:feedbackId})).ok) return;
-    // Both automatic and manual modes use the same continuous bank transaction.
-    // The old manual branch wrote the hardware TDP directly, leaving the saved
-    // slider value and the active bank out of sync after a controller adjustment.
-    const result = await adjustContinuousPerformanceTdp(delta);
+    if (!admit()) return;
+    if (!(await read(() => invoke<{ok:boolean}>('input.shortcutAction.claim', {id:feedbackId}, {signal, timeoutMs: 3000}))).ok) return;
+    await confirm();
+    const result = await adjustContinuousPerformanceTdp(delta, { admit, read, confirm });
+    if (!admit()) return;
     if (result.applied) {
+      if (!await complete({state:'applied',title:'TDP',message:Number.isFinite(result.tdp)?'TDP 已调整为 '+result.tdp+' W。':'TDP 已调整。',...(Number.isFinite(result.tdp)?{value:{text:result.tdp+' W',number:result.tdp,unit:'W'}}:{})}) || !admit()) return;
       globalRefreshKey.value++;
       window.dispatchEvent(new CustomEvent('gamepad:performance-mode-changed', {
         detail: { side: result.side },
       }));
-      await complete({state:'applied',title:'TDP',message:Number.isFinite(result.tdp)?'TDP 已调整为 '+result.tdp+' W。':'TDP 已调整。',...(Number.isFinite(result.tdp)?{value:{text:result.tdp+' W',number:result.tdp,unit:'W'}}:{})});
     } else {
       await complete({state:'failed',title:'TDP',message:result.blocked==='boundary'?'已到 TDP 调节边界，本次未更改。':'TDP 本次未调整，请稍后重试。',silent:result.blocked==='cooldown'});
     }
   } catch (e) {
+    if (signal.aborted || e instanceof SkipApplyError) return;
     await complete({state:'failed',title:'TDP',message:'TDP 调整未确认完成，请检查当前性能状态。'});
     console.error('[gamepad tdp-delta]', e);
+  } finally {
+    off();
+    if (gamepadTdpTickets.active === controller) gamepadTdpTickets.active = null;
   }
 }
 // 手柄后台（Start+左/右）：native 直接按当前野蛮系统电源 AC/DC 侧调节亮度。
@@ -1348,11 +1767,11 @@ function onFanGuardState(e: Event): void {
   setFanControlActive(detail.active === true);
 }
 
-async function applyProgramControls() {
+async function applyProgramControls(isCurrent: () => boolean) {
   // Hardware performance ownership is restored only by the continuous
   // performance schedule. Keep this boot hook for the independent FPS owner;
   // it must not reapply a legacy TDP/CPU setting when no schedule exists.
-  void applyIndependentFrameRates().catch(() => {});
+  void applyIndependentFrameRates(isCurrent).catch(() => {});
 }
 
 
@@ -1365,8 +1784,6 @@ let stopGyroTelemetry: (() => void) | null = null;
 let stopAcWatch: (() => void) | null = null;
 let stopPowerSourceWatch: (() => void) | null = null;
 let stopForegroundPowerSource: (() => void) | null = null;
-let stopResumeWatch: (() => void) | null = null;
-let stopFanResumeWatch: (() => void) | null = null;
 let stopSchemeWatch: (() => void) | null = null;
 let stopStartupPerformanceWatch: (() => void) | null = null;
 let stopDynamicBackground: (() => void) | null = null;
@@ -1374,12 +1791,20 @@ let stopUiVisibility: (() => void) | null = null;
 let sleepPlanOptimizationTimer: number | null = null;
 const sleepPlanOptimizationQueue = createPowerResumeQueue();
 let sleepPlanOptimizationRequest: object | null = null;
+let sleepPlanOptimizationRead: { current: () => boolean; retire: () => void } | null = null;
+let sleepPlanOptimizationWrite: { generation: number; ownsQueue: () => boolean } | null = null;
 let sleepPlanOptimizationConfirmation: {
   request: object; captured: SharedPowerLifecycleSnapshot; denied: boolean; stop: () => void;
 } | null = null;
 
 function sameSleepPowerPlanScope(a: SharedPowerLifecycleSnapshot, b: SharedPowerLifecycleSnapshot): boolean {
-  return a.generation === b.generation && a.observedNotificationSequence === b.observedNotificationSequence;
+  return a.generation === b.generation && a.suspendSerial === b.suspendSerial &&
+    a.observedNotificationSequence === b.observedNotificationSequence &&
+    (a.admissionRevision ?? 0) === (b.admissionRevision ?? 0);
+}
+function retireSleepPowerPlanRead(): void {
+  const read = sleepPlanOptimizationRead;
+  if (read && !read.current()) read.retire();
 }
 function confirmSleepPowerPlanOptimization(request: object, captured: SharedPowerLifecycleSnapshot, ownsQueue: () => boolean): void {
   if (!resumeLifecycleActive || !ownsQueue() || !sleepPlanOptimizationRequest || sleepPlanOptimizationConfirmation) return;
@@ -1412,6 +1837,8 @@ function scheduleSleepPowerPlanOptimization(): void {
 function continueSleepPowerPlanOptimization(): void {
   const state = getSharedPowerLifecycle();
   if (!resumeLifecycleActive || !sleepPlanOptimizationRequest || !isSharedPowerLifecycleAdmitted(state)) return;
+  const pendingWrite = sleepPlanOptimizationWrite;
+  if (pendingWrite && (!pendingWrite.ownsQueue() || pendingWrite.generation !== state!.generation)) return;
   const confirmation = sleepPlanOptimizationConfirmation;
   if (confirmation) {
     if (!confirmation.denied && sameSleepPowerPlanScope(state!, confirmation.captured)) return;
@@ -1425,30 +1852,55 @@ function continueSleepPowerPlanOptimization(): void {
     const captured = getSharedPowerLifecycle();
     const isCurrent = () => {
       const current = getSharedPowerLifecycle();
-      return ownsQueue() && resumeLifecycleActive && isSharedPowerLifecycleAdmitted(current) &&
-        current!.generation === generation && current!.observedNotificationSequence === captured?.observedNotificationSequence;
+      return ownsQueue() && resumeLifecycleActive && !!captured && !!current &&
+        isSharedPowerLifecycleAdmitted(current) && current.generation === generation && sameSleepPowerPlanScope(current, captured);
     };
     if (!request || !isCurrent()) return;
+    let resumeAfterWrite = false;
+    const write = async <T>(work: () => Promise<T>): Promise<T> => {
+      if (!isCurrent() || sleepPlanOptimizationWrite) throw new Error('Sleep power plan write is no longer current');
+      const pending = { generation, ownsQueue };
+      sleepPlanOptimizationWrite = pending;
+      try { return await work(); }
+      finally {
+        sleepPlanOptimizationWrite = null;
+        // Sleep can retire admission while the Native write is settling.
+        resumeAfterWrite = !ownsQueue();
+      }
+    };
+    const read = async <T>(work: () => Promise<T>): Promise<T> => {
+      const expired = () => new Error('睡眠电源计划优化的公共准入已失效');
+      if (!isCurrent()) throw expired();
+      const pending = { current: isCurrent, retire: () => {} };
+      const retired = new Promise<never>((_, reject) => { pending.retire = () => reject(expired()); });
+      sleepPlanOptimizationRead = pending;
+      try { return await Promise.race([work(), retired]); }
+      finally { if (sleepPlanOptimizationRead === pending) sleepPlanOptimizationRead = null; }
+    };
     try {
-      const enabled = await getSleepPowerPlanOptimizationEnabled();
+      const enabled = await read(getSleepPowerPlanOptimizationEnabled);
       if (!isCurrent()) return;
       if (enabled) {
         const sequence = captured?.observedNotificationSequence;
+        const suspendSerial = captured?.suspendSerial;
         if (sequence === undefined) throw new Error('睡眠电源计划优化缺少公共通知序号');
-        const result = await optimizeSleepPowerPlans({ expectedPowerGeneration: generation, expectedPowerNotificationSequence: sequence, isCurrent });
+        if (suspendSerial === undefined) throw new Error('睡眠电源计划优化缺少公共挂起序号');
+        const result = await optimizeSleepPowerPlans({ expectedPowerGeneration: generation, expectedPowerNotificationSequence: sequence,
+          expectedPowerSuspendSerial: suspendSerial, isCurrent, read, write });
         if (!isCurrent()) return;
         if (!result.ok && (!result.stopped || result.failed.length)) console.error('[sleep power plan optimization]', result.failed[0]);
       }
       if (sleepPlanOptimizationRequest === request) sleepPlanOptimizationRequest = null;
     } catch (error) {
       if (!ownsQueue() || !resumeLifecycleActive) return;
-      console.error('[sleep power plan optimization]', error);
+      if (isCurrent()) console.error('[sleep power plan optimization]', error);
       if (captured) confirmSleepPowerPlanOptimization(request, captured, ownsQueue);
     } finally {
       // Metadata-only ingress updates do not fan out business callbacks. A
       // retired read still owns demand and uses the same fresh-read channel.
       if (captured && ownsQueue() && resumeLifecycleActive && sleepPlanOptimizationRequest && !isCurrent())
         confirmSleepPowerPlanOptimization(request, captured, ownsQueue);
+      if (resumeAfterWrite) continueSleepPowerPlanOptimization();
     }
   }, () => resumeLifecycleActive && sleepPlanOptimizationRequest !== null &&
     isSharedPowerLifecycleAdmitted(getSharedPowerLifecycle())).catch(error => {
@@ -1461,10 +1913,16 @@ let committedResumeGeneration = 0;
 // Shared Native admission and the original queue still own every continuation.
 let resumeFollowup: {
   generation: number; mode: 'ac' | 'dc'; completed: boolean;
-  scheme?: Promise<'yeman' | 'auto' | 'manual'>;
-  performance?: Promise<unknown>;
+  transaction?: ReturnType<typeof runPowerResumeTransaction>;
+  scheme?: Promise<WakeSchemeResult>;
+  performance?: Promise<WakePerformanceResult>;
+  gameAttemptReadinessRevision?: number;
+  waitingForGame?: boolean;
   legacy?: Promise<void>;
 } | null = null;
+let resumePreparation: { notificationSequence?: number; admissionRevision: number; admitted: boolean; abort: AbortController } | null = null;
+let stopResumeGameReadinessWatch: (() => void) | null = null;
+let resumeGameReady = false, resumeGameReadinessRevision = 0;
 let resumeLifecycleActive = true;
 let resumeWorkAllowed = false;
 // Recovery notifications are normally delivered as events. WebView2 can be
@@ -1493,9 +1951,35 @@ function scheduleResumeRetry(generation: number, reason: string): void {
   }));
 }
 
-async function powerLifecycleReadyForWrites(): Promise<boolean> {
-  const state: SharedPowerLifecycleSnapshot | null = await powerLifecycle.get().catch(() => null);
-  return state?.known !== false && state?.phase === 'ready' && state.hardwareWritesAllowed === true;
+function matchesOrdinaryPowerScope(scope: SharedPowerWriteScope, state = getSharedPowerLifecycle()): boolean {
+  return !state?.scopeReadbackPending && sharedPowerWriteScope(state)?.every((value, index) => value === scope[index]) === true;
+}
+
+async function powerLifecycleReadyForWrites(scope = sharedPowerWriteScope(getSharedPowerLifecycle()), signal?: AbortSignal): Promise<boolean> {
+  const power = getSharedPowerLifecycle();
+  const operation = sharedPowerOperationKey(power);
+  if (!scope || !operation || !matchesOrdinaryPowerScope(scope, power)) return false;
+  const current = () => resumeLifecycleActive && !signal?.aborted && sharedPowerOperationKey(getSharedPowerLifecycle()) === operation;
+  if (!current()) return false;
+  const accept = beginSharedPowerLifecycleReadback();
+  const state = await powerLifecycle.get(undefined, signal).catch(() => null);
+  if (!current()) return false;
+  accept(state);
+  return matchesOrdinaryPowerScope(scope, state) && current();
+}
+
+async function runOrdinaryPowerRestore(work: (scope: SharedPowerWriteScope, current: () => boolean, signal: AbortSignal) => Promise<void>): Promise<void> {
+  const power = getSharedPowerLifecycle();
+  const scope = sharedPowerWriteScope(power);
+  const operation = sharedPowerOperationKey(power);
+  if (!scope || !operation) return;
+  const controller = new AbortController(), { signal } = controller;
+  const current = () => !signal.aborted && resumeLifecycleActive && sharedPowerOperationKey(getSharedPowerLifecycle()) === operation;
+  const off = onSharedPowerLifecycle(() => { if (!current()) controller.abort(); },
+    { observeSuspendSerial: true, observeNotificationSequence: true });
+  try {
+    if (await powerLifecycleReadyForWrites(scope, signal) && current()) await work(scope, current, signal);
+  } finally { off(); }
 }
 
 // AC/DC broadcasts can arrive while Windows/native are still settling the
@@ -1504,54 +1988,87 @@ async function powerLifecycleReadyForWrites(): Promise<boolean> {
 // events and only commit after the reported side is observed steadily enough;
 // a newer event invalidates every older attempt.
 const POWER_CHANGE_RETRY_DELAYS_MS = [0, 250, 750, 1500] as const;
-let powerChangeRestoreGeneration = 0;
+let powerChangeRestore: { side: 'ac' | 'dc'; nextAttempt: number } | null = null;
+let powerChangeRestoreScope: SharedPowerLifecycleSnapshot | null = null;
 let powerChangeRestoreTimer: ReturnType<typeof setTimeout> | null = null;
 
-function schedulePowerChangePerformanceRestore(expectedSide: 'ac' | 'dc'): void {
-  const generation = ++powerChangeRestoreGeneration;
+function clearPowerChangeRestoreTimer(): void {
   if (powerChangeRestoreTimer !== null) {
     window.clearTimeout(powerChangeRestoreTimer);
     powerChangeRestoreTimer = null;
   }
+}
 
-  const retry = (attempt: number): void => {
-    if (generation !== powerChangeRestoreGeneration) return;
-    const delay = POWER_CHANGE_RETRY_DELAYS_MS[attempt];
-    if (delay === undefined) return;
-    powerChangeRestoreTimer = window.setTimeout(() => {
-      powerChangeRestoreTimer = null;
-      void run(attempt);
-    }, delay);
-  };
+function samePowerChangeRestoreScope(state: SharedPowerLifecycleSnapshot | null, expected: SharedPowerLifecycleSnapshot): boolean {
+  return state !== null && isSharedPowerLifecycleAdmitted(state) && state.generation === expected.generation &&
+    state.suspendSerial === expected.suspendSerial && state.observedNotificationSequence === expected.observedNotificationSequence;
+}
 
-  const run = async (attempt: number): Promise<void> => {
-    if (generation !== powerChangeRestoreGeneration) return;
-    const actualSide = await detectPowerMode().catch(() => null);
-    if (actualSide !== expectedSide || !(await powerLifecycleReadyForWrites())) {
-      retry(attempt + 1);
-      return;
+function continuePowerChangePerformanceRestore(): void {
+  const request = powerChangeRestore, scope = powerChangeRestoreScope;
+  if (!request || !scope || powerChangeRestoreTimer !== null) return;
+  const operation = sharedPowerOperationKey(scope);
+  if (!operation) return;
+  const delay = POWER_CHANGE_RETRY_DELAYS_MS[request.nextAttempt];
+  if (delay === undefined) { powerChangeRestore = null; return; }
+  const current = () => powerChangeRestore === request && powerChangeRestoreScope === scope &&
+    sharedPowerOperationKey(getSharedPowerLifecycle()) === operation;
+  const run = async (): Promise<void> => {
+    if (!current()) return;
+    const actualSide = await detectPowerModeReliable().catch(() => null);
+    if (!current()) return;
+    let ready: SharedPowerLifecycleSnapshot | null = null;
+    if (actualSide === request.side) {
+      const acceptReadback = beginSharedPowerLifecycleReadback();
+      ready = await powerLifecycle.get().catch(() => null);
+      if (!current()) return;
+      acceptReadback(ready);
+      if (!current()) return;
     }
+    // Only the current scope spends the observation slot. If suspended during a
+    // read, the next admitted scope can use the same slot before any action was sent.
+    ++request.nextAttempt;
+    if (!samePowerChangeRestoreScope(ready, scope)) { continuePowerChangePerformanceRestore(); return; }
 
     try {
-      const schemeOwner = await reconcileRememberedPowerScheme();
-      if (generation !== powerChangeRestoreGeneration) return;
+      const schemeOwner = await reconcileRememberedPowerScheme(current);
+      if (!current()) return;
       // In manual Windows-scheme mode, inspect/apply only a game-exclusive
       // entry. Do not let the ordinary global scheduler take ownership back.
-      const owner = await restorePerformanceScheduleIfConfigured(expectedSide, {
+      await restorePerformanceScheduleIfConfigured(request.side, {
         dedicatedOnly: schemeOwner !== 'auto',
-        automaticOnly: true, restoreRemembered: true,
+        automaticOnly: true, restoreRemembered: true, ownsPowerRequest: current,
       });
-      if (generation !== powerChangeRestoreGeneration) return;
+      if (current()) powerChangeRestore = null;
     } catch (error) {
-      // A stale power-side read or an in-flight game/power transition is a
-      // retryable condition, not permission to leave the old AC/DC profile.
-      if (error instanceof SkipApplyError || attempt + 1 < POWER_CHANGE_RETRY_DELAYS_MS.length) {
-        retry(attempt + 1);
+      if (current()) {
+        if (error instanceof SkipApplyError || request.nextAttempt < POWER_CHANGE_RETRY_DELAYS_MS.length)
+          continuePowerChangePerformanceRestore();
+        else powerChangeRestore = null;
       }
     }
   };
 
-  retry(0);
+  const timer = window.setTimeout(() => {
+    if (powerChangeRestoreTimer !== timer) return;
+    powerChangeRestoreTimer = null;
+    void run();
+  }, delay);
+  powerChangeRestoreTimer = timer;
+}
+
+function observePowerChangePerformanceRestore(state: SharedPowerLifecycleSnapshot): void {
+  const operation = sharedPowerOperationKey(state);
+  if (operation && operation === sharedPowerOperationKey(powerChangeRestoreScope)) return;
+  clearPowerChangeRestoreTimer();
+  powerChangeRestoreScope = operation ? state : null;
+  continuePowerChangePerformanceRestore();
+}
+
+function schedulePowerChangePerformanceRestore(side: 'ac' | 'dc'): void {
+  clearPowerChangeRestoreTimer();
+  powerChangeRestore = { side, nextAttempt: 0 };
+  continuePowerChangePerformanceRestore();
 }
 
 function scheduleResumeTransaction(generation: number): void {
@@ -1568,24 +2085,61 @@ function scheduleResumeTransaction(generation: number): void {
     let needsConfirmedFollowup = targetGeneration === committedResumeGeneration;
     const ownsCurrent = () => ownsQueue() && resumeLifecycleActive && resumeWorkAllowed && latestResumeGeneration === targetGeneration
       && (!needsConfirmedFollowup || isSharedPowerLifecycleAdmitted(getSharedPowerLifecycle()));
-    const isCurrent = () => ownsCurrent() && committedResumeGeneration < targetGeneration;
     let followup = resumeFollowup;
+    const isCurrent = () => ownsCurrent() && (committedResumeGeneration < targetGeneration ||
+      followup?.generation === targetGeneration && resumeFollowup === followup);
 
     if (targetGeneration > committedResumeGeneration) {
-      const mode = await detectPowerModeStable().catch(() => 'ac' as const);
-      if (!isCurrent()) return;
-      onAcPower.value = mode === 'ac';
-      // Do not let a stalled media decoder delay the native wake commit.
-      void reconcileBackgroundVideo();
+      const power = getSharedPowerLifecycle();
+      const preparation = {
+        notificationSequence: power?.observedNotificationSequence,
+        admissionRevision: power?.admissionRevision ?? 0,
+        admitted: isSharedPowerLifecycleAdmitted(power),
+        abort: new AbortController(),
+      };
+      resumePreparation = preparation;
+      let mode: 'ac' | 'dc', daemonRequired: boolean;
+      try {
+        mode = await detectPowerModeStable().catch(() => 'ac' as const);
+        if (!isCurrent()) return;
+        onAcPower.value = mode === 'ac';
+        // Do not let a stalled media decoder delay the native wake commit.
+        void reconcileBackgroundVideo();
 
-      const daemonRequired = getFloatInfo().enabled ||
-        (await getPerformanceScheduleOwnership().catch(() => 'none' as const)) === 'auto';
-      if (!isCurrent()) return;
-      const result = await runPowerResumeTransaction(targetGeneration, daemonRequired, {
+        daemonRequired = getFloatInfo().enabled;
+        if (!daemonRequired) {
+          // The profile operation's own deadline starts after its queue wait.
+          // Bound this observation from submission so it cannot hold Ready.
+          const signal = preparation.abort.signal;
+          let stopWaiting!: () => void;
+          const retired = new Promise<'none'>(resolve => { stopWaiting = () => resolve('none'); });
+          signal.addEventListener('abort', stopWaiting, { once: true });
+          const deadline = window.setTimeout(() => preparation.abort.abort(), 8000);
+          try {
+            const owner = await Promise.race([getPerformanceScheduleOwnership(signal).catch(() => 'none' as const), retired]);
+            daemonRequired = !signal.aborted && owner === 'auto';
+          } finally {
+            window.clearTimeout(deadline);
+            signal.removeEventListener('abort', stopWaiting);
+          }
+        }
+        if (!isCurrent()) return;
+      } finally {
+        if (resumePreparation === preparation) resumePreparation = null;
+      }
+      const transaction: ReturnType<typeof runPowerResumeTransaction> = runPowerResumeTransaction(targetGeneration, daemonRequired, {
         // Fan F5 remains independent; the native Ready commit never waits for it.
         resumeDaemon: resumeTdpDaemonAfterWake,
         completeResume: (resumeGeneration, meta) => powerLifecycle.completeResume(resumeGeneration, meta).then((result) => {
-          if (result.ok && isCurrent()) uiPowerReconciliation?.reconcile();
+          if (result.ok && isCurrent()) {
+            // The daemon phase can cross a revocation. Save the Native receipt
+            // now so the next queue owner can await that phase without recommitting.
+            committedResumeGeneration = targetGeneration;
+            followup = { generation: targetGeneration, mode, completed: false, transaction };
+            resumeFollowup = followup;
+            resumeRetryCounts.delete(targetGeneration);
+            uiPowerReconciliation?.reconcile();
+          }
           return result;
         }),
         isGenerationCurrent: isCurrent,
@@ -1594,35 +2148,66 @@ function scheduleResumeTransaction(generation: number): void {
         daemonRetryDelayMs: 350,
         commitRetryDelayMs: 250,
       });
+      const result = await transaction;
       if (!isCurrent()) return;
       if (!result.committed) {
         scheduleResumeRetry(targetGeneration, result.reason ?? 'resume_commit_failed');
         return;
       }
 
-      // Keep the confirmed commit separate from the remaining owned stages.
-      // A same-generation shared Ready can continue them without another commit.
-      committedResumeGeneration = targetGeneration;
-      followup = { generation: targetGeneration, mode, completed: false };
-      resumeFollowup = followup;
       needsConfirmedFollowup = true;
-      networkAccelerationWake.schedule(targetGeneration);
-      resumeRetryCounts.delete(targetGeneration);
+    }
+    if (!followup || followup.generation !== targetGeneration || !ownsCurrent()) return;
+    if (followup.transaction) {
+      await followup.transaction;
+      if (!ownsCurrent()) return;
+      followup.transaction = undefined;
       // The resident owner can keep healing even if a later scheme read fails.
       requestGamePolicyTdpReconciliation(targetGeneration);
     }
-    if (!followup || followup.generation !== targetGeneration || !ownsCurrent()) return;
     // Keep each exact in-flight operation and its result across revocation.
     // A successor consumes it only while the original shared queue is current.
-    followup.scheme ??= reconcileRememberedPowerScheme().catch(() => 'yeman' as const);
+    followup.scheme ??= reconcilePowerSchemeAfterWake(ownsCurrent);
     const schemeOwner = await followup.scheme;
     if (!ownsCurrent()) return;
-    followup.performance ??= restorePerformanceScheduleIfConfigured(followup.mode, {
-      dedicatedOnly: schemeOwner !== 'auto',
-      automaticOnly: true, restoreRemembered: true, forceRemembered: true,
-    }).catch(() => null);
-    await followup.performance;
+    if (schemeOwner === 'retry-on-ready') {
+      followup.scheme = undefined;
+      // A merged Ready can retire only this read while leaving the App owner current.
+      scheduleResumeTransaction(targetGeneration);
+      return;
+    }
+    if (followup.performance) {
+      const previous = await followup.performance;
+      if (!ownsCurrent()) return;
+      if (previous === 'retry-on-ready') followup.performance = undefined;
+      if (previous === 'retry-on-game-ready') {
+        followup.performance = undefined;
+        followup.waitingForGame = true;
+      }
+    }
+    if (followup.waitingForGame && (!isGameStatusCurrent() ||
+        resumeGameReadinessRevision <= (followup.gameAttemptReadinessRevision ?? 0))) return;
+    if (!followup.performance) {
+      followup.waitingForGame = false;
+      followup.gameAttemptReadinessRevision = resumeGameReadinessRevision;
+      followup.performance = restorePerformanceScheduleAfterWake(followup.mode, schemeOwner !== 'auto', ownsCurrent);
+    }
+    const performance = await followup.performance;
     if (!ownsCurrent()) return;
+    if (performance === 'retry-on-ready') {
+      followup.performance = undefined;
+      scheduleResumeTransaction(targetGeneration);
+      return;
+    }
+    if (performance === 'retry-on-game-ready') {
+      // The old attempt sent no writes. Recognition may already have advanced
+      // while its result was resolving, so check the same authority now.
+      followup.performance = undefined;
+      followup.waitingForGame = true;
+      if (isGameStatusCurrent() && resumeGameReadinessRevision > (followup.gameAttemptReadinessRevision ?? 0))
+        scheduleResumeTransaction(targetGeneration);
+      return;
+    }
     // Retained legacy controls stay inactive even when old settings opted in.
     if (LEGACY_CCD_UNDERVOLT_ACTIVE) {
       followup.legacy ??= applyCpuAutostart().catch(() => {});
@@ -1637,6 +2222,15 @@ function scheduleResumeTransaction(generation: number): void {
   });
 }
 
+function onResumeGameTargetReadiness(current: boolean): void {
+  if (current === resumeGameReady) return;
+  resumeGameReady = current;
+  if (current) ++resumeGameReadinessRevision;
+  if (!current || !resumeFollowup?.waitingForGame) return;
+  if (!isSharedPowerLifecycleAdmitted(getSharedPowerLifecycle())) return;
+  scheduleResumeTransaction(resumeFollowup.generation);
+}
+
 function onDynamicBackgroundSettingChanged(): void {
   const generation = ++dynamicBackgroundGeneration;
   if (dynamicBackgroundNoGameTimer !== null) {
@@ -1644,6 +2238,7 @@ function onDynamicBackgroundSettingChanged(): void {
     dynamicBackgroundNoGameTimer = null;
   }
   if (!dynamicBackgroundAllowed()) {
+    dynamicOriginalFallback = null;
     stopDynamicBackgroundWatch();
     lastDynamicGameIdentity = null;
     dynamicBackgroundActive.value = false;
@@ -1665,7 +2260,7 @@ function onDynamicBackgroundSettingChanged(): void {
   }
   if (!isUiVisible()) return;
   startDynamicBackgroundWatch();
-  void detectGame(true).then(async (game) => {
+  void detectGame().then(async (game) => {
     if (generation !== dynamicBackgroundGeneration || !dynamicBackgroundAllowed()) return;
     if (!game) {
       window.dispatchEvent(new CustomEvent('dynamic-background:progress', { detail: '未识别到当前游戏' }));
@@ -1761,6 +2356,8 @@ function onDynamicGameStatus(game: DetectedGame | null): void {
       dynamicBackgroundNoGameTimer = null;
     }
     if (!game.processCreated) return;
+    if (dynamicOriginalFallback && (dynamicOriginalFallback.pid !== game.pid ||
+        dynamicOriginalFallback.processCreated !== game.processCreated)) dynamicOriginalFallback = null;
     const gameIdentity = `${game.pid}:${game.processCreated}:${game.path || game.name}`;
     if (gameIdentity === lastDynamicGameIdentity) return;
     // The old media belongs to a different valve target. Do not display it
@@ -1783,9 +2380,9 @@ function onDynamicGameStatus(game: DetectedGame | null): void {
     }
   })();
 }
-function startDynamicBackgroundWatch(): void {
+function startDynamicBackgroundWatch(hasInitialFixedBackground = false): void {
   if (stopDynamicBackground || !dynamicBackgroundAllowed() || !isUiVisible()) return;
-  stopDynamicBackground = subscribeGameStatus(onDynamicGameStatus);
+  stopDynamicBackground = subscribeGameStatus(onDynamicGameStatus, { skipEmptyReplay: hasInitialFixedBackground });
 }
 function stopDynamicBackgroundWatch(): void {
   stopDynamicBackground?.();
@@ -1793,15 +2390,24 @@ function stopDynamicBackgroundWatch(): void {
 }
 function onDynamicBackgroundLoaded(e: Event): void {
   const state = (e as CustomEvent<BackgroundState>).detail;
-  if (!state?.url || !dynamicBackgroundAllowed()) return;
-  const generation = ++dynamicBackgroundGeneration;
-  void detectGame(true).then((game) => {
-    if (generation !== dynamicBackgroundGeneration || !game ||
-        !game.processCreated || Number(state.pid) !== game.pid ||
-        String(state.processCreated || '') !== String(game.processCreated)) return;
+  if (!state?.url || !dynamicBackgroundAllowed() || isFailedDynamicVariant(state,dynamicOriginalFallback)) return;
+  const accept = (game: DetectedGame | null) => {
+    if (!game?.processCreated || Number(state.pid) !== game.pid ||
+        String(state.processCreated || '') !== game.processCreated || !isCurrentGameTarget(game)) return;
+    ++dynamicBackgroundGeneration;
     lastDynamicGameIdentity = `${game.pid}:${game.processCreated}:${game.path || game.name}`;
     dynamicBackgroundActive.value = true;
     applyBackgroundState(state, 'dynamic');
+  };
+  // The media producer already validated the native target. Reuse its
+  // observation while current, including a confirmed switch or game exit.
+  if (isGameStatusCurrent()) {
+    accept(getCurrentGame());
+    return;
+  }
+  const generation = ++dynamicBackgroundGeneration;
+  void detectGame().then((game) => {
+    if (generation === dynamicBackgroundGeneration && dynamicBackgroundAllowed()) accept(game);
   }).catch(() => {});
 }
 // Only the main renderer owns placement listeners; unrelated UI settings do not move it.
@@ -1834,7 +2440,6 @@ onMounted(async () => {
     return;
   }
   controllerShortcutRuntime = startControllerShortcutRuntime();
-  stopDeckySafetyNotifications = startDeckySafetyNotifications();
   deckyMirrorHost = startDeckyMirrorHost();
   deckyMirrorHost.startupPhase('native-context');
   monitorHudHost = startMonitorHudHost();
@@ -1850,6 +2455,7 @@ onMounted(async () => {
   wallpaperPowerPaused.value=wallpaperPowerBlocked();
   stopSharedGameMedia = startSharedGameMedia();
   window.addEventListener('game-media:changed',onSharedMediaChanged);
+  window.addEventListener('dynamic-background:waiting-for-playback',onDynamicBackgroundWaiting);
   steamWallpaperHost = startSteamWallpaperHost();
   try {
     aiFanMockActive = parseAiFanMockSession(await app.aiFanMockSession()) !== null;
@@ -1874,28 +2480,98 @@ onMounted(async () => {
   // Register the one-shot native wake events before the first awaited startup
   // operation. A controller recreated during S3 recovery can otherwise miss
   // resume-ready while settings/background initialization is still running.
-  window.addEventListener('ipc:fan.suspending', onFanPhysicalSuspending as EventListener);
-  let sharedPowerKey = '', sharedPowerSeen = false, sharedPowerAdmitted = false;
+  let sharedPowerKey = '', sharedPowerSeen = false, sharedPowerAdmitted = false, sharedF5Confirmed = false, sharedVideoScopePending = false;
+  let sharedSuspendScope: string | null = null;
+  let backgroundRefreshOnReady = false;
   stopSharedPowerWatch = onSharedPowerLifecycle(state => {
     if (!resumeLifecycleActive) return;
+    continueGamepadTdp(state);
+    observePowerChangePerformanceRestore(state);
+    const scopePending = state.scopeReadbackPending === true;
+    const videoScopeRestored = sharedVideoScopePending && !scopePending;
+    sharedVideoScopePending = scopePending;
+    const confirmedF5 = !scopePending && state.known === true && state.notificationPending !== true && state.resumeReady === true;
+    const f5Restored = confirmedF5 && !sharedF5Confirmed;
+    sharedF5Confirmed = confirmedF5;
+    const wasWorkAllowed = resumeWorkAllowed;
     resumeWorkAllowed = state.known !== false && state.notificationPending !== true &&
-      (state.phase === 'ready' || state.phase === 'resuming');
+      state.scopeReadbackPending !== true &&
+      (state.phase === 'ready' || (state.phase === 'resuming' && state.resumeReady !== false));
     const admitted = isSharedPowerLifecycleAdmitted(state);
+    const suspendScope = JSON.stringify([state.generation, state.suspendSerial]);
+    const suspendScopeChanged = sharedSuspendScope !== null && sharedSuspendScope !== suspendScope;
+    sharedSuspendScope = suspendScope;
     if (admitted) for (const request of fanWakeRequests.values()) request.retryAfterPublicReady?.(state);
-    if (!admitted) {
-      sleepPlanOptimizationQueue.invalidate();
-      if (sleepPlanOptimizationConfirmation) sleepPlanOptimizationConfirmation.denied = true;
-    }
-    else if (sleepPlanOptimizationRequest) continueSleepPowerPlanOptimization();
+    if (!admitted || suspendScopeChanged) sleepPlanOptimizationQueue.invalidate();
+    retireSleepPowerPlanRead();
+    if (!admitted && sleepPlanOptimizationConfirmation) sleepPlanOptimizationConfirmation.denied = true;
+    if (admitted && sleepPlanOptimizationRequest) continueSleepPowerPlanOptimization();
     const admissionRestored = admitted && !sharedPowerAdmitted;
     const admissionLost = !admitted && sharedPowerAdmitted;
     sharedPowerAdmitted = admitted;
+    const admissionRevision = state.admissionRevision ?? 0;
+    const backgroundScopeChanged = (sharedMediaPending !== null &&
+      (sharedMediaPending.notificationSequence !== state.observedNotificationSequence ||
+        sharedMediaPending.admissionRevision !== admissionRevision)) ||
+      (sharedMediaRefreshOwner !== null &&
+        (sharedMediaRefreshOwner.observedNotificationSequence !== state.observedNotificationSequence ||
+          (sharedMediaRefreshOwner.admissionRevision ?? 0) !== admissionRevision));
+    if (admissionLost || suspendScopeChanged || backgroundScopeChanged) {
+      backgroundRefreshOnReady ||= suspendScopeChanged || sharedMediaPending !== null || sharedMediaRefreshOwner !== null;
+      sharedMediaRefreshOwner = null;
+      ++dynamicBackgroundGeneration;
+      sharedMediaPending = null;
+      lastDynamicGameIdentity = null;
+      if (dynamicBackgroundNoGameTimer !== null) {
+        window.clearTimeout(dynamicBackgroundNoGameTimer);
+        dynamicBackgroundNoGameTimer = null;
+      }
+    }
+    if (admitted && backgroundRefreshOnReady) {
+      backgroundRefreshOnReady = false;
+      requestSharedBackgroundRefresh();
+    } else if (admissionRestored) queueSharedBackgroundRefresh();
     const key = `${state.generation}:${state.phase}:${state.known}:${state.notificationPending}`;
+    // The network check follows hardware admission, which can change without a phase change.
+    if (!admitted) networkAccelerationWake.cancel(state.generation, state.suspendSerial);
+    else if ((sharedPowerSeen || confirmedF5) && (admissionRestored || f5Restored || key !== sharedPowerKey || suspendScopeChanged))
+      networkAccelerationWake.schedule(state.generation, state.suspendSerial, state.observedNotificationSequence);
+    else networkAccelerationWake.observe(state.generation, state.suspendSerial, state.observedNotificationSequence);
+    // The local revision exposes revocation even when a nested Ready overtakes its delivery.
+    // Only replace speculative reads: preparation ends before the acknowledgement is sent.
+    const preparationRetired = resumePreparation !== null &&
+      (resumePreparation.notificationSequence !== state.observedNotificationSequence ||
+        resumePreparation.admissionRevision !== (state.admissionRevision ?? 0) ||
+        (!resumePreparation.admitted && admitted));
+    // A scoped hint can retire the old owner before Native confirms the new suspend serial.
+    if (suspendScopeChanged || preparationRetired || (wasWorkAllowed && !resumeWorkAllowed)) {
+      const prepared = resumePreparation;
+      resumePreparation = null;
+      resumeQueue.invalidate();
+      prepared?.abort.abort();
+      if (resumeRetryTimer) { clearTimeout(resumeRetryTimer); resumeRetryTimer = null; }
+    }
+    // A scope hint can revoke Ready without changing the public phase or generation.
+    if (scopePending) {
+      if (resumeVideoTimer !== null) window.clearTimeout(resumeVideoTimer);
+      resumeVideoTimer = null;
+      suspendBackgroundVideo();
+      return;
+    }
     if (key === sharedPowerKey) {
       if (admissionLost) resumeQueue.invalidate();
-      // Admission alone wakes only this retained task, not the whole wake broadcast.
-      if (admissionRestored && resumeFollowup?.generation === state.generation && !resumeFollowup.completed)
+      if (f5Restored && state.phase === 'resuming') onPowerResumeReady(state.generation);
+      else if (f5Restored && state.phase === 'ready' && state.generation > latestResumeGeneration) {
+        onPowerResumed(new CustomEvent('shared:power-lifecycle', { detail: state }));
+      }
+      // Admission alone can resume unfinished work even if the phase and generation did not change.
+      else if (state.generation === latestResumeGeneration && (admissionRestored ||
+          (preparationRetired && resumeWorkAllowed) ||
+          (suspendScopeChanged && (admitted || (confirmedF5 && state.phase === 'resuming'))))) {
         scheduleResumeTransaction(state.generation);
+      }
+      if (videoScopeRestored && state.phase === 'ready' && state.known === true && state.notificationPending !== true &&
+          resumeVideoTimer === null) scheduleBackgroundVideoResume();
       return;
     }
     const first = !sharedPowerSeen;
@@ -1904,32 +2580,20 @@ onMounted(async () => {
     if (state.known === false || state.notificationPending === true) {
       resumeQueue.invalidate();
       if (resumeRetryTimer) { clearTimeout(resumeRetryTimer); resumeRetryTimer = null; }
-      networkAccelerationWake.cancel(); tdpRuntimeStore.invalidatePower();
+      tdpRuntimeStore.invalidatePower();
       if (resumeVideoTimer !== null) window.clearTimeout(resumeVideoTimer);
       resumeVideoTimer = null; suspendBackgroundVideo();
       // Unknown shared context is not evidence that the Fan device lost F5.
-    } else if (state.phase === 'resuming') onPowerResuming(event);
-    else if (state.phase !== 'ready') onPowerSuspending(event);
-    else if (!first) onPowerResumed(event);
-    else {
-      // A resume-ready edge may precede this source's first known snapshot.
-      // Retain that request; ordinary cold Ready still performs no wake task.
-      if (latestResumeGeneration > 0 && state.generation === latestResumeGeneration)
-        scheduleResumeTransaction(state.generation);
-      if (backgroundVideoSuspended.value) resumeBackgroundVideo();
-    }
-    // Cold Ready is not a new wake. Existing mount/device receipts below keep
-    // their own recovery; subsequent same-gen Ready corrects any private hold.
-  });
-  stopSharedFanWakeWatch = onSharedPowerLifecycle(onSharedFanWake, { observeFanWakeGeneration: true });
+    } else if (state.phase === 'resuming') {
+      onPowerResuming(event);
+      if (confirmedF5) onPowerResumeReady(state.generation);
+    } else if (state.phase !== 'ready') onPowerSuspending(event);
+    else if (!first || confirmedF5) onPowerResumed(event);
+    else if (backgroundVideoSuspended.value) resumeBackgroundVideo();
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, onFanWakeRepublished: state => state.fanWakeGeneration && fanWakeRequests.get(state.fanWakeGeneration)?.retryAfterPublicReady?.(state) });
+  stopSharedFanWakeWatch = onSharedPowerLifecycle(onSharedFanWake, { observeFanWakeGeneration: true, observeSuspendSerial: true, observeNotificationSequence: true, onFanSuspending: onFanPhysicalSuspending });
+  stopResumeGameReadinessWatch = subscribeGameTargetReadiness(onResumeGameTargetReadiness);
   window.addEventListener('fan:guard-state', onFanGuardState as EventListener);
-  stopResumeWatch = on<{ generation?: number }>('power.resume-ready', ({ generation }) => {
-    onPowerResumeReady(generation);
-  });
-  stopFanResumeWatch = on<{ generation?: number }>('fan.resume-ready', ({ generation }) => {
-    onFanResumeReady(Number(generation) || 0);
-  });
-  const lifecycleAtMountPromise = powerLifecycle.get().catch(() => null);
   uiPowerReconciliation = startUiPowerReconciliation();
   const fanLifecycleAtMountPromise = powerLifecycle.getForFan().catch(() => null);
   try {
@@ -1955,9 +2619,8 @@ onMounted(async () => {
       setGyroVirtualFeatureAssetsRoot(dir);
     }
   } catch { /* fixed formal path remains the compatibility fallback */ }
-  // Validate and warm the shared TDP session once at shell startup. No polling
-  // or hardware set is performed here; high-frequency callers reuse its handles.
-  if (!aiCpuIsolated) void primeTdpSession().catch((error) => {
+  // Prepare TDP state at shell startup. Start the helper on the first operation that needs it.
+  if (!aiCpuIsolated) void primeTdpSession(undefined, { startHelper: false }).catch((error) => {
     store.pushLog({ cmd: 'tdp.startup-session', args: {}, ok: false, error: String(error) });
   });
   // Restore performance ownership before optional Fan/media initialization can
@@ -2026,16 +2689,28 @@ onMounted(async () => {
   // 唤起（托盘呼出）时按设置项对齐主窗口位置。
   window.addEventListener('ipc:window.summoned', onWindowPlacementSummoned);
   document.addEventListener('visibilitychange', onBackgroundVisibilityChange);
+  window.addEventListener('focus', onBackgroundFocusChanged);
+  window.addEventListener('blur', onBackgroundFocusChanged);
+  window.addEventListener('ipc:window.activationChanged', onBackgroundWindowActivation);
   deckyMirrorHost?.startupPhase('background-state');
+  const initialVisibilityRevision = nativeWindowVisibilityRevision;
   const initialWindowState = await windowApi.getState().catch(() => null);
   if (initialWindowState) {
-    nativeWindowVisible.value = Boolean(initialWindowState.visible && !initialWindowState.minimized);
-    setNativeWindowVisible(nativeWindowVisible.value);
+    if (decorativeWindowForeground.value === null && typeof initialWindowState.foreground === 'boolean') {
+      decorativeWindowForeground.value = initialWindowState.foreground;
+    }
+    softwareWebViewRendering = initialWindowState.softwareRendering === true;
+    // A summon or hide delivered during this read is newer than the startup seed.
+    if (initialVisibilityRevision === nativeWindowVisibilityRevision) {
+      nativeWindowVisible.value = Boolean(initialWindowState.visible && !initialWindowState.minimized);
+      undervoltWindowVisible.value ??= nativeWindowVisible.value;
+      setNativeWindowVisible(nativeWindowVisible.value);
+    }
   }
   const initialBackgroundState = await backgroundGet().catch(() => null);
   lastFixedBackgroundState = initialBackgroundState;
   applyBackgroundState(initialBackgroundState, 'fixed');
-  startDynamicBackgroundWatch();
+  startDynamicBackgroundWatch(initialBackgroundState != null);
   startGameProfileAutoMemory();
   stopLosslessRuntimeOwner=startLosslessRuntimeOwner();
   if (!aiFanMockActive && !aiCpuIsolated) stopGameTrainerAutoPrepare = startGameTrainerAutoPrepare();
@@ -2116,16 +2791,18 @@ onMounted(async () => {
     onVideoPowerSourceChanged(mode === 'ac');
     globalRefreshKey.value++;
     scheduleSleepPowerPlanOptimization();
-    // Resume commit will perform one authoritative re-apply after AC/DC is
-    // stable. Ignore intermediate broadcasts while native writes are gated.
-    if (!await powerLifecycleReadyForWrites()) return;
+    // Register the intent in delivery order. Its own public Ready gate handles writes.
+    schedulePowerChangePerformanceRestore(mode);
+    const power = getSharedPowerLifecycle();
+    const scope = sharedPowerWriteScope(power);
+    const operation = sharedPowerOperationKey(power);
+    if (!scope || !operation) return;
+    const current = () => resumeLifecycleActive && powerSourceMode.value === mode && sharedPowerOperationKey(getSharedPowerLifecycle()) === operation;
+    if (!await powerLifecycleReadyForWrites(scope) || !current()) return;
     // FAN-929（2026-09-27 用户裁决）：风扇控制的 AC/DC 电源档重放。原来由 Host 侧 1 Hz
     // watchdog 轮询发现电源线变化（稳态恒定 CPU 成本），现改为事件驱动：由这里触发一次
     // 曲线重放，Host 在写入点按当前电源档重新捕获模板并做 route 就绪校验。
-    void fanHostLifecycle.reapplyActiveCurve('ac-changed');
-    // 事件侧只负责发起一次有界、可取消的恢复；实际 AC/DC 侧确认和
-    // 专属优先级由 schedulePowerChangePerformanceRestore 串行完成。
-    schedulePowerChangePerformanceRestore(mode);
+    void fanHostLifecycle.reapplyActiveCurve('ac-changed', current);
   });
   stopForegroundPowerSource = startForegroundPowerSourceRefresh((mode) => {
     const changed = onAcPower.value !== (mode === 'ac');
@@ -2135,36 +2812,7 @@ onMounted(async () => {
     // merely showing the same AC/DC side never replays fan/CPU/TDP settings.
     if (changed) { invalidateFloatPowerSource(mode); schedulePowerChangePerformanceRestore(mode); }
   });
-  // Compensate for a one-shot resume event that was emitted while WebView2
-  // was being recreated.  The native lifecycle remains `resuming` until the
-  // same commit path succeeds, so querying it is safe and idempotent.
-  deckyMirrorHost?.startupPhase('wake-state');
-  const lifecycleAtMount = await lifecycleAtMountPromise;
-  const lifecycleAtMountKnown = (lifecycleAtMount as { known?: boolean } | null)?.known !== false;
-  if (lifecycleAtMountKnown && lifecycleAtMount?.phase === 'resuming' && lifecycleAtMount.resumeReady === true) {
-    onPowerResumeReady(Number(lifecycleAtMount.generation));
-  } else if (lifecycleAtMountKnown && lifecycleAtMount?.phase === 'ready' && lifecycleAtMount.resumeReady === true) {
-    // The durable native state can outlive the one-shot resume-ready event
-    // when the renderer is recreated after the native commit.  Rebind the
-    // Fan-local generation and let the idempotent committed-wake path restore
-    // any remembered curve; no shared sleep strategy or OEM proof is changed.
-    const committedGeneration = Number(lifecycleAtMount.generation) || 0;
-    if (committedGeneration > 0) {
-      latestResumeGeneration = Math.max(latestResumeGeneration, committedGeneration);
-      fanHostLifecycle.setPowerGeneration(committedGeneration);
-      fanHostLifecycle.observePowerBoundary('resumed', committedGeneration);
-      requestFanCommittedResume(committedGeneration);
-      scheduleResumeTransaction(committedGeneration);
-      networkAccelerationWake.schedule(committedGeneration);
-    }
-  } else if (lifecycleAtMount?.phase === 'resuming') {
-    // Native has not delivered F5 yet. Wait for its durable resume-ready
-    // event instead of letting a remounted renderer fabricate that boundary.
-    latestResumeGeneration = Math.max(latestResumeGeneration, Number(lifecycleAtMount.generation) || 0);
-  } else if (lifecycleAtMount && lifecycleAtMount.phase !== 'ready') {
-    latestResumeGeneration = Math.max(latestResumeGeneration, Number(lifecycleAtMount.generation) || 0);
-  }
-  // FAN-927 §5（2026-09-27 用户批准）：渲染器重建 / 主程序非正常退出后重开的**唯一**事件入口。
+  deckyMirrorHost?.startupPhase('wake-state');  // FAN-927 §5（2026-09-27 用户批准）：渲染器重建 / 主程序非正常退出后重开的**唯一**事件入口。
   // 依据完全来自 native 活动记录：本 run 已确认的意图只接上已有会话（不重开 HC、不重发曲线）；
   // 崩溃前仍有效的记录才做一次有界恢复；无依据时零动作（不启动 Host、不发 HTTP）。
   deckyMirrorHost?.startupPhase('fan-owner');
@@ -2199,41 +2847,42 @@ onMounted(async () => {
     scheduleSleepPowerPlanOptimization();
     // Intermediate broadcasts are expected while Windows restores a scheme.
     // The serialized resume transaction reconciles once after the gate opens.
-    if (!await powerLifecycleReadyForWrites()) return;
-    await reconcileRememberedPowerScheme()
-      .then(async (schemeOwner) => {
-        // Refresh the active page after reconciliation without changing ownership.
-        globalRefreshKey.value++;
-        const performanceOwner = await restorePerformanceScheduleIfConfigured(undefined, {
-          dedicatedOnly: schemeOwner !== 'auto',
-          automaticOnly: true, restoreRemembered: true,
-        }).catch(() => null);
-      })
-      .catch(() => {});
+    await runOrdinaryPowerRestore(async (scope, current, signal) => {
+      const schemeOwner = await reconcileRememberedPowerScheme(current, scope);
+      if (!current()) return;
+      // Refresh the active page after reconciliation without changing ownership.
+      globalRefreshKey.value++;
+      await restorePerformanceScheduleIfConfigured(undefined, {
+        dedicatedOnly: schemeOwner !== 'auto',
+        automaticOnly: true, restoreRemembered: true, ownsPowerRequest: current, powerReadSignal: signal,
+      });
+    }).catch(() => {});
   });
   // A freshly recreated page can mount while native is still Resuming. Do not
   // let normal boot restoration race the gated wake transaction; the latter
   // restores the current saved bank after commit, including remembered manual limits.
   deckyMirrorHost?.startupPhase('performance');
   try {
-    if (!aiCpuIsolated && await powerLifecycleReadyForWrites()) {
-      const schemeOwnerAtBoot = await reconcileRememberedPowerScheme().catch(() => 'yeman' as const);
+    if (!aiCpuIsolated) await runOrdinaryPowerRestore(async (bootCoreScope, current, signal) => {
+      const schemeOwnerAtBoot = await reconcileRememberedPowerScheme(current, bootCoreScope).catch(() => 'yeman' as const);
+      if (!current()) return;
       const performanceOwnerAtBoot = await restorePerformanceScheduleIfConfigured(undefined, {
         dedicatedOnly: schemeOwnerAtBoot !== 'auto',
-        automaticOnly: true, restoreRemembered: true,
+        automaticOnly: true, restoreRemembered: true, ownsPowerRequest: current, powerReadSignal: signal,
         completedStartupIntent: () => startupPerformanceResumeGeneration === latestResumeGeneration ? startupPerformanceIntent : '',
       }).catch(() => null);
+      if (!current()) return;
       if (performanceOwnerAtBoot === 'auto' && schemeOwnerAtBoot === 'auto') {
         // Some boot tasks/OEM services rewrite the three hybrid-core values
         // after the first restore.  Reapply only the saved core mode after the
         // system settles; manual mode never enters this path.
         window.setTimeout(() => {
-          void refreshPerformanceScheduleCoreMode().catch(() => {});
+          if (current()) void refreshPerformanceScheduleCoreMode(bootCoreScope).catch(() => {});
         }, 3000);
       } else if (performanceOwnerAtBoot === 'none') {
-        await applyProgramControls().catch(() => {});
+        await applyProgramControls(current).catch(() => {});
       }
-    }
+    });
   } finally {
     stopStartupPerformanceWatch?.();
     stopStartupPerformanceWatch = null;
@@ -2253,19 +2902,19 @@ onMounted(async () => {
     sleepPlanOptimizationTimer = null;
     scheduleSleepPowerPlanOptimization();
   }, 30000);
-  if (!aiCpuIsolated) void ensureUndervoltRuntime();
+  if (!aiCpuIsolated) void startUndervoltRuntime();
   // No legacy CCD/undervolt startup timer is armed while the feature is inactive.
   if (!aiCpuIsolated && LEGACY_CCD_UNDERVOLT_ACTIVE) window.setTimeout(() => {
     applyCpuAutostart().catch(() => {});
   }, 30000);
 
-  if (!aiFanMockActive && !aiCpuIsolated) { deckyMirrorHost?.ready(); monitorHudHost?.ready(); updatePredownloadHost = startUpdatePredownload(); }
+  if (!aiFanMockActive && !aiCpuIsolated) { deckyMirrorHost?.ready(); monitorHudHost?.ready(); startBackgroundUpdate(); }
 });
 onUnmounted(() => {
   backgroundPresentationDisposed = true;
+  clearGamepadTdpTickets();
   stopUndervoltRuntime();
   cancelBootModeLaunches();
-  fanWakeRequests.clear();
   cancelBootModeDeferredMouse();
   stopBootModeReceipts?.(); stopBootModeReceipts = null;
   uiPowerReconciliation?.stop();
@@ -2275,10 +2924,10 @@ onUnmounted(() => {
   updatePredownloadHost?.stop(); updatePredownloadHost = null;
   controllerShortcutRuntime?.stop(); controllerShortcutRuntime = null;
   window.removeEventListener('game-media:changed',onSharedMediaChanged);
+  window.removeEventListener('dynamic-background:waiting-for-playback',onDynamicBackgroundWaiting);
   stopWallpaperPower?.();stopWallpaperPower=null;steamWallpaperHost?.stop(); steamWallpaperHost=null;stopSharedGameMedia?.();stopSharedGameMedia=null;
   radialHost?.stop(); radialHost = null;
   monitorHudHost?.stop(); monitorHudHost = null;
-  stopDeckySafetyNotifications?.();stopDeckySafetyNotifications=null;
   deckyMirrorHost?.stop(); deckyMirrorHost = null;
   stopAiFanService?.();
   stopAiFanService = null;
@@ -2295,9 +2944,14 @@ onUnmounted(() => {
     dynamicBackgroundNoGameTimer = null;
   }
   resumeLifecycleActive = false;
+  resumePreparation?.abort.abort();
+  resumePreparation = null;
+  stopResumeGameReadinessWatch?.(); stopResumeGameReadinessWatch = null;
+  fanWakeRequests.clear();
   resumeQueue.invalidate();
   sleepPlanOptimizationQueue.invalidate();
   sleepPlanOptimizationRequest = null;
+  retireSleepPowerPlanRead();
   sleepPlanOptimizationConfirmation?.stop();
   sleepPlanOptimizationConfirmation = null;
   networkAccelerationWake.dispose();
@@ -2305,11 +2959,9 @@ onUnmounted(() => {
     clearTimeout(resumeRetryTimer);
     resumeRetryTimer = null;
   }
-  powerChangeRestoreGeneration++;
-  if (powerChangeRestoreTimer !== null) {
-    window.clearTimeout(powerChangeRestoreTimer);
-    powerChangeRestoreTimer = null;
-  }
+  powerChangeRestore = null;
+  powerChangeRestoreScope = null;
+  clearPowerChangeRestoreTimer();
   if (sleepPlanOptimizationTimer !== null) {
     window.clearTimeout(sleepPlanOptimizationTimer);
     sleepPlanOptimizationTimer = null;
@@ -2344,7 +2996,6 @@ onUnmounted(() => {
   window.removeEventListener('ipc:window.maximized', onBackgroundWindowShown as EventListener);
   window.removeEventListener('ipc:window.summoned', onBackgroundWindowShown as EventListener);
   window.removeEventListener('background:video-battery-pause-changed', onBackgroundVideoPauseChanged as EventListener);
-  window.removeEventListener('ipc:fan.suspending', onFanPhysicalSuspending as EventListener);
   window.removeEventListener('fan:guard-state', onFanGuardState as EventListener);
   window.removeEventListener('ui-settings:loaded', onUiSettingsLoaded as EventListener);
   window.removeEventListener('ui-settings:changed', onUiSettingsLoaded as EventListener);
@@ -2352,14 +3003,15 @@ onUnmounted(() => {
   window.removeEventListener('dynamic-background:loaded', onDynamicBackgroundLoaded as EventListener);
   window.removeEventListener('ipc:game.rules.changed', onGameRulesChanged as EventListener);
   document.removeEventListener('visibilitychange', onBackgroundVisibilityChange);
+  window.removeEventListener('focus', onBackgroundFocusChanged);
+  window.removeEventListener('blur', onBackgroundFocusChanged);
+  window.removeEventListener('ipc:window.activationChanged', onBackgroundWindowActivation);
   stopGamepad?.();
   stopGyroTelemetry?.();
   stopAcWatch?.();
   stopPowerSourceWatch?.();
   stopForegroundPowerSource?.();
   stopForegroundPowerSource = null;
-  stopResumeWatch?.();
-  stopFanResumeWatch?.();
   stopSchemeWatch?.();
   stopStartupPerformanceWatch?.();
   stopStartupPerformanceWatch = null;
@@ -2418,12 +3070,13 @@ onUnmounted(() => {
       :key="backgroundVideoGeneration"
       ref="backgroundVideo"
       class="user-background-video"
-      :src="isHlsUrl(backgroundUrl) ? undefined : backgroundUrl"
+      :src="factoryBackgroundPoster || isHlsUrl(backgroundUrl) ? undefined : backgroundUrl"
       :style="{ opacity: String(backgroundOpacity), filter: `blur(${backgroundBlur}px) saturate(1.12) contrast(1.08)`, objectFit: backgroundPlayback?.fit || 'cover', objectPosition: backgroundObjectPosition }"
       muted
       loop
       playsinline
-      preload="metadata"
+      :poster="factoryBackgroundPoster"
+      :preload="factoryBackgroundPoster ? 'none' : factoryBackgroundVideo ? 'auto' : 'metadata'"
       disablepictureinpicture
       tabindex="-1"
       aria-hidden="true"
@@ -2441,7 +3094,7 @@ onUnmounted(() => {
       aria-hidden="true"
     />
     <div class="app-backdrop" aria-hidden="true" />
-    <div class="app-stage" :data-ui-visible="uiVisible" :style="scalerStyle">
+    <div class="app-stage" :data-ui-visible="uiVisible" :data-ui-foreground="decorativeWindowForeground" :style="scalerStyle">
       <div v-if="!hasVisibleBackgroundMedia" class="empty-background" aria-hidden="true" />
       <div v-if="!isStandaloneEditor" class="app-body" :class="{ 'app-body--nav-right': windowPlacement === 'left' }">
         <NavRail />
@@ -2465,17 +3118,24 @@ onUnmounted(() => {
     </div>
 
     <HidHideInstallPrompt v-if="!isStandaloneEditor" />
-    <DebugView v-if="showDebug && !isStandaloneEditor" @close="showDebug = false" />
   </div>
 </template>
 
 <style scoped>
-/* Native hiding/minimizing need not change document.visibilityState in WebView2.
- * Pause decorative CSS clocks without removing animations or altering control.
- * Resume preserves their phase; visible UI visuals and timing remain unchanged. */
-.app-stage[data-ui-visible="false"] :deep(*),
-.app-stage[data-ui-visible="false"] :deep(*::before),
-.app-stage[data-ui-visible="false"] :deep(*::after) {
+/* Pause the decorative animations owned by the main UI while it is hidden.
+ * Keep this list in sync with CSS animations rendered inside .app-stage so
+ * a visibility change only restyles animation targets and nearby elements.
+ * A visible sidebar can be displayed without taking focus; only the music
+ * disc uses the foreground gate. */
+.app-stage[data-ui-foreground="false"] :deep(:where(.cd-shape)),
+.app-stage[data-ui-visible="false"] :deep(:where(
+  .nav-icon .spinning, .cd-shape, .wallpaper-preview-ambient span,
+  .device-blink-layer.blinking, .keyboard-blink-layer.blinking,
+  .pad-shoulder.mapped path, .pad-trigger.mapped path, .pad-btn.mapped circle,
+  .dpad.mapped path, .dpad.mapped rect, .stick-dot.mapped circle,
+  .oem-capsule.mapped:not(.live), .handheld-key-bubbles span:not(.live), .creation-dot
+)),
+.app-stage[data-ui-visible="false"] :deep(:where(.rule-row.creating)::before) {
   animation-play-state: paused !important;
 }
 /* 顶层居中容器：viewport 内 grid place-items: center，整体应用壳视觉居中 */

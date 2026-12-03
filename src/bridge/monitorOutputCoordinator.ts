@@ -12,7 +12,8 @@ export interface MonitorOutputDeps {
   setYmcc(show: boolean, preferences: MonitorOutputPreferences, current?: MonitorOutputCurrent): Promise<OutputAck>;
 }
 export interface MonitorOutputApplyResult { ok: boolean; applied: AppliedMonitorOutput; reason: string; phase: string; }
-// Game-output switching retains strict break-before-make acknowledgements.
+// Switching managed outputs retains break-before-make acknowledgements.
+// RTSS owns its OSD and does not read or change native Steam settings.
 // Global desktop scope owns only its native desktop window: it has no Steam
 // prerequisite and does not forge hidden/application ACKs for game overlays.
 // RTSS is still requested as a background backend, but cannot veto desktop visibility.
@@ -35,20 +36,41 @@ export function createMonitorOutputCoordinator(deps: MonitorOutputDeps) {
       phase='preflight';
       const caps = await owned(()=>deps.capabilities(prefs));
       const globalScope=prefs.output==='ymcc'&&caps.ymccGlobal===true;
+      const usesSteam=prefs.output!=='rtss'&&!globalScope;
       if (prefs.enabled && prefs.output === 'ymcc' && !caps.ymcc) return { ok: false, applied: 'unknown', phase,
         reason: 'YMCC 模板已保存；原生 YMCC 输出承载尚未就绪，未改变当前显示。' };
       if(globalScope){
         // Desktop visibility is the primary operation. Neither Steam nor RTSS
         // startup/OSD acknowledgement may prevent this local window appearing.
         const ack=(result:OutputAck)=>{if(!result.confirmed)throw Error(result.reason||'原生桌面 HUD 未确认');};
-        phase='hide-ymcc';changed=true;ack(ymccClose??await owned(()=>deps.setYmcc(false,prefs,current)));
-        if(!prefs.enabled)return {ok:true,applied:'off',phase:'done',reason:'YMCC 全局监控已关闭；不修改 Steam，不停止 RTSS 后台。'};
-        phase='show-ymcc';ack(await owned(()=>deps.setYmcc(true,prefs,current)));
-        let warning='';
-        try{await owned(()=>deps.ensureRtss(current));const background=await owned(()=>deps.setRtss(false,prefs,current));if(!background.confirmed)warning=background.reason||'RTSS 游戏 OSD 关闭未确认。';}
-        catch(error){warning=String(error instanceof Error?error.message:error);}
+        phase='hide-ymcc';changed=true;
+        let hudCloseFailure='';
+        try { ack(ymccClose??await owned(()=>deps.setYmcc(false,prefs,current))); }
+        catch(error){
+          if(prefs.enabled)throw error;
+          if(current)await requireCurrent();
+          hudCloseFailure=String(error instanceof Error ? error.message : error);
+        }
+        if(prefs.enabled){phase='show-ymcc';ack(await owned(()=>deps.setYmcc(true,prefs,current)));}
+        const warnings = new Set<string>();
+        // Save OFF before a cold launch, so the lock backend cannot start by
+        // displaying the last RTSS template. OSD errors do not stop lock startup.
+        phase='hide-rtss';
+        try {
+          const hidden = await owned(()=>deps.setRtss(false,prefs,current));
+          if (!hidden.confirmed) warnings.add(hidden.reason || 'RTSS 游戏 OSD 关闭未确认。');
+        } catch (error) { warnings.add(String(error instanceof Error ? error.message : error)); }
         if(current)await requireCurrent();
-        return {ok:true,applied:'ymcc',phase:'done',reason:(prefs.ymcc.visibility==='game-running'?'自定义监控已启用，游戏开启时显示。':prefs.ymcc.visibility==='game-focused'?'自定义监控已启用，游戏对焦时显示。':'自定义监控已开启，常驻显示。')+(warning?' RTSS 后台尚未就绪：'+warning:' RTSS 后台保留，游戏 OSD 已关闭。')};
+        if(!prefs.enabled){
+          if(hudCloseFailure || warnings.size)return {ok:false,applied:'unknown',phase:hudCloseFailure?'hide-ymcc':phase,
+            reason:[hudCloseFailure?'YMCC 全局监控关闭未确认：'+hudCloseFailure:'YMCC 全局监控已关闭',
+              warnings.size?'RTSS 游戏 OSD 关闭未确认：'+[...warnings].join('；'):'RTSS 游戏 OSD 已关闭'].join('；')};
+          return {ok:true,applied:'off',phase:'done',reason:'YMCC 全局监控和 RTSS 游戏 OSD 已关闭；不修改 Steam，不启停 RTSS 后台。'};
+        }
+        try { await owned(()=>deps.ensureRtss(current)); }
+        catch (error) { warnings.add(String(error instanceof Error ? error.message : error)); }
+        if(current)await requireCurrent();
+        return {ok:true,applied:'ymcc',phase:'done',reason:(prefs.ymcc.visibility==='game-running'?'自定义监控已启用，游戏开启时显示。':prefs.ymcc.visibility==='game-focused'?'自定义监控已启用，游戏对焦时显示。':'自定义监控已开启，常驻显示。')+(warnings.size?' RTSS 状态未全部确认：'+[...warnings].join('；'):' RTSS 后台保留，游戏 OSD 已关闭。')};
       }
       if(!prefs.enabled){
         // OFF has no target to enable. Release owned windows even when another
@@ -60,7 +82,7 @@ export function createMonitorOutputCoordinator(deps: MonitorOutputDeps) {
           catch(error){if(!failedPhase)failedPhase=nextPhase;failures.push(String(error instanceof Error?error.message:error));}
         };
         if(ymccClose||caps.ymcc||caps.ymccOwned)await hide('hide-ymcc',async()=>ymccClose??await deps.setYmcc(false,prefs,current));
-        if(!caps.steamAbsent){
+        if(usesSteam&&!caps.steamAbsent){
           if(caps.steam)await hide('hide-steam',()=>deps.setSteam(0,current));
           else{failedPhase=failedPhase||'hide-steam';failures.push('Steam 实时状态不可确认');}
         }
@@ -68,22 +90,22 @@ export function createMonitorOutputCoordinator(deps: MonitorOutputDeps) {
         return failures.length?{ok:false,applied:'unknown',phase:failedPhase,reason:'已尝试关闭可用输出；仍有关闭状态未确认：'+failures.join('；')}:
           {ok:true,applied:'off',phase:'done',reason:'监控显示已关闭；不启动或停止 RTSS 后台，不改变锁帧。'};
       }
-      if (!globalScope&&((!caps.steam&&!caps.steamAbsent)||(prefs.enabled&&prefs.output==='steam'&&!caps.steam))) return { ok: false, applied: 'unknown', phase, reason: 'Steam 实时设置不可确认；为避免多路重叠，未切换输出。' };
+      if (usesSteam&&!caps.steam&&(!caps.steamAbsent||prefs.output==='steam')) return { ok: false, applied: 'unknown', phase, reason: 'Steam 实时设置不可确认；为避免多路重叠，未切换输出。' };
       phase = 'rtss-backend'; await owned(()=>deps.ensureRtss(current));
       const ack = (result: OutputAck, label: string) => { if (!result.confirmed) throw Error(result.reason || label + '未确认'); };
-      phase = 'hide-steam'; changed = true; if(!globalScope&&!caps.steamAbsent)ack(await owned(()=>deps.setSteam(0,current)), 'Steam 隐藏');
+      if(usesSteam&&!caps.steamAbsent){phase='hide-steam';changed=true;ack(await owned(()=>deps.setSteam(0,current)), 'Steam 隐藏');}
       // Load RTSS targets directly after the other outputs acknowledge hiding.
       // Pre-clearing to Empty would strand RTSS if a later close/load fails.
       if (prefs.output !== 'rtss') {
-        phase = 'hide-rtss'; ack(await owned(()=>deps.setRtss(false, prefs,current)), 'RTSS 隐藏');
+        phase = 'hide-rtss'; changed = true; ack(await owned(()=>deps.setRtss(false, prefs,current)), 'RTSS 隐藏');
       }
-      if (caps.ymcc || caps.ymccOwned) { phase = 'hide-ymcc'; ack(await owned(()=>deps.setYmcc(false, prefs,current)), 'YMCC 隐藏'); }
-      phase = 'show-' + prefs.output;
+      if (caps.ymcc || caps.ymccOwned) { phase = 'hide-ymcc'; changed = true; ack(await owned(()=>deps.setYmcc(false, prefs,current)), 'YMCC 隐藏'); }
+      phase = 'show-' + prefs.output; changed = true;
       let carrierReason='';
       if (prefs.output === 'steam') ack(await owned(()=>deps.setSteam(prefs.steamPosition,current)), 'Steam 显示');
       else if (prefs.output === 'rtss') ack(await owned(()=>deps.setRtss(true, prefs,current)), 'RTSS 显示');
       else {const result=await owned(()=>deps.setYmcc(true,prefs,current));ack(result,'YMCC 显示');carrierReason=result.reason??'';}
-      return { ok: true, applied: prefs.output, phase: 'done', reason: globalScope?'YMCC 全局监控已开启：桌面也显示，不依赖游戏或 Steam；RTSS 后台保留。':'已确认单路输出；RTSS 后台保留。'+(carrierReason?' '+carrierReason:'') };
+      return { ok: true, applied: prefs.output, phase: 'done', reason: prefs.output==='rtss'?'RTSS 监控模板已确认；不修改 Steam 设置。':'已确认单路输出；RTSS 后台保留。'+(carrierReason?' '+carrierReason:'') };
     } catch (error) {
       return { ok: false, applied: 'unknown', phase, reason: (!prefs.enabled?'关闭未全部确认；':changed ? '切换中断，当前显示状态待核对；未继续启用目标。' : '未切换输出。') + String(error instanceof Error ? error.message : error) };
     }

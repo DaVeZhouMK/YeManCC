@@ -1,4 +1,6 @@
 import { invoke } from './ipc';
+import { captureBug } from '../bug-report/client';
+import { BUG_REPORTING_AVAILABLE } from '../bug-report/availability';
 import { reportFrontendError } from '@/robust/frontendDiagnostics';
 import type { DropdownOption } from '@/components/Dropdown.vue';
 import { captureBootPreferenceWrite, type BootPreferenceWrite } from './bootModeGlobalPreferences';
@@ -38,13 +40,23 @@ export function batteryChargeStatus(state: BatteryChargeState): string {
     ? `当前目标：${state.requestedLimit}%` : '当前：100%';
   if (state.verification === 'acknowledged') return `当前设置：${state.requestedLimit}%（已接受）`;
   if (state.currentLimit !== null) return `当前：${state.currentLimit}%`;
+  if (state.verification === 'unknown' && state.managed && state.requestedLimit !== null) return '当前：未确认';
   return '当前上限未知';
 }
-const request = async (operation: string, args: Record<string, unknown> = {}) => {
-  try { return parseBatteryChargeState(await invoke<unknown>(`battery.charge.${operation}`, args, { timeoutMs: 35000 })); }
+const request = async (operation: string, args: Record<string, unknown> = {}, signal?: AbortSignal) => {
+  try {
+    const raw = await invoke<unknown>(`battery.charge.${operation}`, args, { timeoutMs: 35000, signal });
+    let parsed: BatteryChargeState;
+    try { parsed = parseBatteryChargeState(raw); }
+    catch (error) { if (BUG_REPORTING_AVAILABLE && !signal?.aborted) captureBug('capability.charge-contract-invalid'); throw error; }
+    if (BUG_REPORTING_AVAILABLE && !signal?.aborted && operation !== 'get' && parsed.supported && !parsed.ok && parsed.verification === 'failed') captureBug('capability.charge-adapter-failed', { model: parsed.model });
+    return parsed;
+  }
   catch (error) {
     // Retain evidence even when an old/missing native command never reaches BatteryHost.
-    try { reportFrontendError(`battery-charge.${operation}`, error); } catch { /* Logging cannot mask the request failure. */ }
+    if (!signal?.aborted) {
+      try { reportFrontendError(`battery-charge.${operation}`, error); } catch { /* Logging cannot mask the request failure. */ }
+    }
     throw error;
   }
 };
@@ -53,8 +65,9 @@ const preferenceArgs = (options: BootPreferenceWrite) => {
   return { ...(submitted.origin ? { origin: submitted.origin } : {}),
     ...(submitted.bootContext === undefined ? {} : { bootContext: submitted.bootContext }) };
 };
+export type BatteryChargeReadSource = 'settings-edge' | 'settings-poll' | 'settings-retry' | 'boot-capture' | 'boot-preflight';
 export const batteryCharge = {
-  get: () => request('get'), refresh: () => request('refresh'),
+  get: (signal?: AbortSignal, readSource?: BatteryChargeReadSource) => request('get', readSource ? { readSource } : {}, signal), refresh: () => request('refresh'),
   set: (fence: string, target: number, options: BootPreferenceWrite = {}) => request('set', { fence, target, ...preferenceArgs(options) }),
   release: (options: BootPreferenceWrite = {}) => request('release', preferenceArgs(options)),
 };

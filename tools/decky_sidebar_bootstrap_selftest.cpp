@@ -8,7 +8,7 @@
 // failed status query, never callbacks, socket IO, or cancellation completion.
 static std::atomic<bool> closeQueryRefuse{false};
 static std::atomic<unsigned> closeQueryCalls{0};
-static DWORD WINAPI fixtureCloseQuery(HINTERNET handle,USHORT* status,void* reason,DWORD capacity,DWORD* received){
+[[maybe_unused]] static DWORD WINAPI fixtureCloseQuery(HINTERNET handle,USHORT* status,void* reason,DWORD capacity,DWORD* received){
     ++closeQueryCalls;
     if(closeQueryRefuse.load()){if(status)*status=4999;if(received)*received=0;return ERROR_INVALID_OPERATION;}
     return ::WinHttpWebSocketQueryCloseStatus(handle,status,reason,capacity,received);
@@ -59,7 +59,7 @@ public:
             const std::string response="HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: "+ymcc::deckymirror::websocketAccept(key)+"\r\n\r\n";
             send(peer,response.data(),static_cast<int>(response.size()),0);
             if(mode_.rfind("ws-close-",0)==0){
-                std::string frame;frame.push_back(char(0x88));
+                std::string frame;frame.push_back('\x88');
                 if(mode_=="ws-close-empty")frame.push_back(0);
                 else{const unsigned code=mode_=="ws-close-restart"?1012:mode_=="ws-close-server-error"?1011:1000;const auto reason=mode_=="ws-close-max"?std::string(123,'x'):std::string("close-private-token");frame.push_back(char(2+reason.size()));frame.push_back(char(code>>8));frame.push_back(char(code&255));frame+=reason;}
                 send(peer,frame.data(),static_cast<int>(frame.size()),0);WaitForSingleObject(done_,3000);closesocket(peer);return;
@@ -72,7 +72,7 @@ public:
     }
     ~LocalHttpFixture(){SetEvent(done_);closesocket(listener_);if(worker_.joinable())worker_.join();CloseHandle(done_);CloseHandle(accepted);}
 };
-static unsigned asyncDiagnosticChecks(){
+[[maybe_unused]] static unsigned asyncDiagnosticChecks(){
     unsigned checks=0;const auto check=[&](bool condition,const char* name){if(!condition)throw std::runtime_error(name);++checks;};
     using namespace ymcc::deckymirror;
     {
@@ -101,7 +101,7 @@ static unsigned asyncDiagnosticChecks(){
         check(bootstrapTransportFailure(std::runtime_error(reason)).is_null(),"unknown code stays unknown without attaching a previous failure");
     return checks;
 }
-static unsigned asyncCloseChecks(){
+[[maybe_unused]] static unsigned asyncCloseChecks(){
     using namespace ymcc::deckymirror;unsigned checks=0;
     const auto check=[&](bool condition,const char* message){if(!condition)throw std::runtime_error(message);++checks;};
     for(const auto& mode:{std::string("ws-close-normal"),std::string("ws-close-server-error"),std::string("ws-close-restart"),std::string("ws-close-empty"),std::string("ws-close-max"),std::string("ws-close-query-failed")}){

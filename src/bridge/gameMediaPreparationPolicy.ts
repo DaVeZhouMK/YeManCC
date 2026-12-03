@@ -15,8 +15,8 @@ export function subscribeGameMediaResume(handler:(event:MediaResumeEvent)=>void,
 }
 export interface MediaPreparationSnapshot {blockedReason?:string;batterySaver?:boolean;lowBattery?:boolean;}
 interface Ports {
-  read:()=>Promise<MediaPreparationSnapshot>;
-  apply:(state:{backgroundBlocked:boolean;storageBlocked:boolean;reason:string})=>void;
+  read:(signal:AbortSignal)=>Promise<MediaPreparationSnapshot>;
+  apply:(state:{backgroundBlocked:boolean;storageBlocked:boolean;reason:string;playback30Idle:boolean})=>void;
   queued:()=>number;
   enabled?:()=>boolean;
   recheck?:()=>Promise<void>;
@@ -27,20 +27,43 @@ interface Ports {
 // it repairs lost game/power/progress notifications without polling an idle owner.
 export class GameMediaPreparationPolicy {
   private port:Ports;
-  private stopped=false;private suspended=false;private gameRunning=false;private snapshot:MediaPreparationSnapshot={};
-  private epoch=0;private known=false;private reading:number|null=null;private recovering:number|null=null;private again=false;
+  private stopped=false;private suspended=false;private gameRunning:boolean|null=null;private snapshot:MediaPreparationSnapshot={};
+  private epoch=0;private known=false;private reading:AbortController|null=null;private recovering:number|null=null;private again=false;
+  private retryResumeRead=false;
+  private capacityReadFailed=false;private readyRepairUsed=false;
   private timer:ReturnType<typeof setTimeout>|null=null;private retry:ReturnType<typeof setTimeout>|null=null;
   constructor(port:Omit<Ports,'schedule'|'cancel'>&Partial<Pick<Ports,'schedule'|'cancel'>>){this.port={schedule:(...args)=>globalThis.setTimeout(...args),cancel:(timer)=>globalThis.clearTimeout(timer),...port};this.apply();}
-  private apply(){if(!this.stopped)this.port.apply({backgroundBlocked:this.gameRunning||this.snapshot.batterySaver===true||this.snapshot.lowBattery===true,storageBlocked:this.suspended||!this.known||!!this.snapshot.blockedReason,reason:this.suspended?'media-power-transition':!this.known?'capacity-unavailable':this.snapshot.blockedReason|| (this.snapshot.batterySaver?'battery-saver':this.snapshot.lowBattery?'low-battery':this.gameRunning?'game-running':'')});}
+  private apply(){if(!this.stopped){
+    const reason=this.suspended?'media-power-transition':!this.known?'capacity-unavailable':this.snapshot.blockedReason|| (this.snapshot.batterySaver?'battery-saver':this.snapshot.lowBattery?'low-battery':this.gameRunning?'game-running':'');
+    this.port.apply({backgroundBlocked:this.gameRunning===true||this.snapshot.batterySaver===true||this.snapshot.lowBattery===true,
+      storageBlocked:this.suspended||!this.known||!!this.snapshot.blockedReason,reason,playback30Idle:!reason&&this.gameRunning===false});
+  }}
   game(running:boolean){if(this.stopped||this.gameRunning===running)return;this.gameRunning=running;this.apply();}
   private current(epoch:number){return !this.stopped&&!this.suspended&&epoch===this.epoch;}
-  private retirePending(){
-    ++this.epoch;this.reading=this.recovering=null;this.again=false;
+  private retirePending(cancel=abortPolicyRead){
+    const read=this.reading;
+    ++this.epoch;this.reading=null;this.recovering=null;this.again=this.retryResumeRead=false;
+    this.capacityReadFailed=this.readyRepairUsed=false;
     if(this.timer!==null)this.port.cancel(this.timer);if(this.retry!==null)this.port.cancel(this.retry);
     this.timer=this.retry=null;
+    if(read)cancel(read);
   }
-  suspend(){if(this.stopped)return;this.suspended=true;this.retirePending();this.apply();}
-  resume(){if(this.stopped)return;this.suspended=false;this.retirePending();this.known=false;this.apply();this.request();}
+  suspend(cancel=abortPolicyRead){if(this.stopped)return;this.suspended=true;this.retirePending(cancel);this.apply();}
+  resume(cancel=abortPolicyRead){if(this.stopped)return;this.suspended=false;this.retirePending(cancel);this.retryResumeRead=true;this.known=false;this.apply();this.request();}
+  notificationAdvanced(cancel=abortPolicyRead){
+    if(this.stopped||this.suspended)return;
+    const read=this.reading;
+    if(!read){
+      if(this.capacityReadFailed)this.request();
+      return;
+    }
+    // Replace the in-flight read without renewing the wake or health budgets.
+    this.reading=null;this.again=false;this.request();cancel(read);
+  }
+  readyRechecked(){
+    if(this.stopped||this.suspended||!this.capacityReadFailed||this.readyRepairUsed||this.reading||this.timer!==null)return;
+    this.readyRepairUsed=true;this.request();
+  }
   request(){
     if(this.stopped||this.suspended)return;
     if(this.reading!==null){this.again=true;return;}if(this.timer!==null)return;
@@ -51,11 +74,20 @@ export class GameMediaPreparationPolicy {
     },250);this.timer=timer;
   }
   private async read(epoch:number){
-    if(!this.current(epoch))return;this.reading=epoch;
-    try{const value=await this.port.read();if(this.current(epoch)){this.snapshot=value;this.known=true;}}
-    catch{if(this.current(epoch))this.known=false;}
-    finally{if(this.current(epoch)&&this.reading===epoch){
-      this.reading=null;this.apply();this.demand();if(this.again){this.again=false;this.request();}
+    if(!this.current(epoch))return;const read=this.reading=new AbortController();
+    const current=()=>this.current(epoch)&&this.reading===read;
+    let failed=false;
+    try{const value=await this.port.read(read.signal);if(current()){this.snapshot=value;this.known=true;}}
+    catch{if(current()){this.known=false;failed=true;}}
+    finally{if(current()){
+      const retryResumeRead=this.retryResumeRead;this.retryResumeRead=false;
+      this.capacityReadFailed=failed;
+      this.reading=null;this.apply();
+      if(this.current(epoch)){
+        this.demand();
+        // A lost wake read can leave admission closed before any work queues.
+        if(this.again||failed&&retryResumeRead){this.again=false;this.request();}
+      }
     }}
   }
   demand(){if(this.stopped||this.suspended)return;const retry=(this.port.enabled?.()??true)&&this.port.queued()>0;
@@ -76,3 +108,4 @@ export class GameMediaPreparationPolicy {
   }
   stop(){if(this.stopped)return;this.stopped=true;this.retirePending();}
 }
+function abortPolicyRead(read:AbortController){read.abort();}

@@ -58,6 +58,13 @@ const check=(ok,label)=>{checks++;if(!ok)throw Error(label);};
 
 async function reset(){await page.goto('http://127.0.0.1:13139/library/');await page.waitForFunction(()=>selectedActionGame?.gameMedia?.key==='steam-570');await page.evaluate(()=>{
 
+ window.fixtureSteamCommitResult=(state,keys)=>{
+  const result=structuredClone(state);
+  const plan={...result.steamPlan,mode:'steam-library-add-commit',schemaVersion:1,committed:true,accountId:'fixture'};
+  for(const item of plan.items)if(keys.includes(normalizedUiPath(item.gameDirectory)))item.status='added-to-steam';
+  result.steamPlan={...plan,mode:'steam-library-add-commit-all-accounts',allSteamAccounts:true,accountResults:[plan]};
+  result.steamPlanSource='verified-steam-add-completion';return result;
+ };
  const base=invoke;window.reverseIO={calls:[],finishPick:null};invoke=async(command,args={},timeoutMs=0)=>{
 
   reverseIO.calls.push({command,args:structuredClone(args)});
@@ -234,7 +241,7 @@ async function holdNativeSnapshotLane(){
 
   else for(const plan of state.steamPlan.items)if((args.selectedGameDirectories||[]).includes(normalizedUiPath(plan.gameDirectory)))plan.status='added-to-steam';
 
-  respond(item,structuredClone(state));
+  respond(item,item.message.command==='commit'?fixtureSteamCommitResult(state,args.selectedGameDirectories):structuredClone(state));
 
  };
 
@@ -1067,7 +1074,7 @@ try{
  async function beginCommitPresentationProbe(){
   await page.evaluate(()=>{steamAddNotices.length=0;closeSteamAddNotice();clearNotice();});
   await beginSavePresentationProbe();
-  await page.evaluate(()=>{const base=invoke;savePresentationProbe.commits=[];invoke=async(command,args={},timeoutMs=0)=>{if(command!=='commit')return base(command,args,timeoutMs);savePresentationProbe.commits.push(structuredClone(args));return new Promise(resolve=>savePresentationProbe.acceptCommit=()=>resolve(structuredClone(__LIBRARY_H5_FIXTURE__.snapshot)));};});
+  await page.evaluate(()=>{const base=invoke;savePresentationProbe.commits=[];invoke=async(command,args={},timeoutMs=0)=>{if(command!=='commit')return base(command,args,timeoutMs);savePresentationProbe.commits.push(structuredClone(args));return new Promise(resolve=>savePresentationProbe.acceptCommit=()=>resolve(workspaceBridgeResult('commit',fixtureSteamCommitResult(__LIBRARY_H5_FIXTURE__.snapshot,args.selectedGameDirectories))));};});
  }
  await run('inline Steam join is submitted despite its initial editor display failure',async()=>{
   await beginCommitPresentationProbe();
@@ -1084,10 +1091,10 @@ try{
   const partial=await page.evaluate(async()=>{const warning='另有 1 个 Steam 账户暂时无法读取，本次未处理这些账户，原始数据已保留。';__LIBRARY_H5_FIXTURE__.snapshot.steamPlan.accountReadWarning=warning;const joined=joinEditedGameToSteam();savePresentationProbe.acceptCommit();const ok=await joined;const task=steamCommitTasks.get(savePresentationProbe.key);return {ok,calls:savePresentationProbe.commits.length,phase:task?.phase,label:task?.label,partial:task?.partialAccounts,message:document.getElementById('steam-add-notice-message').textContent,title:document.getElementById('steam-add-notice-title').textContent};});saveMetrics.push({case:'partial-account-warning',partial});
   const batch=await page.evaluate(async()=>{const rows=[];for(const command of ['commit','refreshSteamArtwork','deleteFromSteam']){
    steamAddNotices.length=0;closeSteamAddNotice();clearNotice();const result=structuredClone(__LIBRARY_H5_FIXTURE__.snapshot);delete result.steamPlan.accountReadWarning;
-   const warning='另有 1 个 Steam 账户暂时无法读取';if(command==='commit')result.steamPlan.accountReadWarning=warning;else result.steamAccountWriteWarning=warning;
+   const warning='另有 1 个 Steam 账户暂时无法读取';result.steamAccountWriteWarning=warning;
    let calls=0;invoke=async()=>{calls++;return result;};const ok=await runBusy(command,'owned partial operation','',{},'处理完成');
-   const message=command==='commit'?document.getElementById('steam-add-notice-message').textContent:toastNotice.textContent;
-   const error=command==='commit'?document.getElementById('steam-add-notice-title').textContent.includes('未完成'):toastNotice.classList.contains('error');
+   const message=$('#steam-add-notice-message').textContent;
+   const error=!$('#steam-add-notice-modal').classList.contains('hidden')&&['加入 Steam 未完成','Steam 素材同步未完成','移出 Steam：请核对'].includes($('#steam-add-notice-title').textContent);
    rows.push({command,ok,calls,message,error,passed:ok&&calls===1&&message.includes(warning)&&error});
   }return rows;});saveMetrics.push({case:'partial-account-batch-warning',batch});
   check(partial.ok&&partial.calls===1&&partial.phase==='completed'&&partial.partial&&partial.label==='部分完成'&&partial.message.includes('另有 1 个')&&partial.title.includes('未完成'),'partial Steam account success was presented as complete success');
@@ -1095,10 +1102,12 @@ try{
   const uncertain=await page.evaluate(async()=>{
    steamAddNotices.length=0;closeSteamAddNotice();clearNotice();
    const warning='当前账户结果未确认。请先刷新游戏库核对，勿直接重复加入。';
-   const result=structuredClone(__LIBRARY_H5_FIXTURE__.snapshot);delete result.steamPlan.accountReadWarning;
-   result.steamAccountWriteWarning=warning;result.steamAddCompletion={displayAccountCompletionConfirmed:false,accountResults:[{accountId:'history'}]};
-   let calls=0;invoke=async()=>{calls++;return result;};
    const key=savePresentationProbe.key;
+   const result=fixtureSteamCommitResult(__LIBRARY_H5_FIXTURE__.snapshot,[key]);
+   result.steamAddCompletion={...result.steamPlan,displayAccountCompletionConfirmed:false,partialSteamAccounts:true};
+   result.steamPlan=structuredClone(__LIBRARY_H5_FIXTURE__.snapshot.steamPlan);delete result.steamPlanSource;
+   result.steamAccountWriteWarning=warning;
+   let calls=0;invoke=async()=>{calls++;return workspaceBridgeResult('commit',result);};
    steamCommitTasks.set(key,{phase:'running',awaitingReceipt:true});
    reverseEmit({event:'steam-commit-progress',directories:[key],phase:'partial',error:warning});
    const keptWaiting=steamCommitTasks.get(key)?.phase==='running';
@@ -1122,8 +1131,8 @@ try{
    const setup=()=>{steamAddNotices.length=0;$('#steam-add-notice-modal').classList.add('hidden');clearNotice();closeEdit();snapshot={...structuredClone(__LIBRARY_H5_FIXTURE__.snapshot),dataRoot:'G:/OwnedBusyRoot',busyMarker:'original'};requests=[];cancelInFlight=false;};
    const replacement=()=>{snapshot={...snapshot,dataRoot:'G:/ReplacementBusyRoot',busyMarker:'replacement'};};
    const reply=(index,marker='accepted',foreign=false)=>{const request=requests[index],result={...structuredClone(snapshot),dataRoot:foreign?'G:/ForeignBusyRoot':'G:/OwnedBusyRoot',busyMarker:marker};request.resolve(workspaceBridgeResult(request.command,result));};
-   const observe=(mode,command,ok)=>rows.push({mode,command,ok,root:snapshot.dataRoot,marker:snapshot.busyMarker,commands:requests.filter(r=>command==='closeSteam'||r.command!=='steamCommitPreflight').map(r=>r.command),busy:!busy.classList.contains('hidden'),title:$('#busy-title').textContent,cancelled:cancelInFlight,notice:toastNotice.textContent,noticeModal:!$('#steam-add-notice-modal').classList.contains('hidden')});
-   for(const command of ['commit','deleteFromSteam','refreshSteamArtwork'])for(const mode of ['current success','old root success','retired page success','foreign receipt','old root failure','late failure reread','current failure','same root alias','drawing failure']){
+   const observe=(mode,command,ok)=>rows.push({mode,command,ok,root:snapshot.dataRoot,marker:snapshot.busyMarker,readPending:snapshot.steamPlanReadPending,commands:requests.filter(r=>command==='closeSteam'||r.command!=='steamCommitPreflight').map(r=>r.command),busy:!busy.classList.contains('hidden'),title:$('#busy-title').textContent,cancelled:cancelInFlight,notice:toastNotice.textContent,noticeModal:!$('#steam-add-notice-modal').classList.contains('hidden')});
+   for(const command of ['commit','deleteFromSteam','refreshSteamArtwork'])for(const mode of ['current success','old root success','retired page success','foreign receipt','old root failure',...(command==='deleteFromSteam'?[]:['late failure reread']),'current failure','same root alias','drawing failure']){
     console.debug('BUSY_BOUNDARY '+command+' '+mode);    setup();const task=runBusy(command,'Owned batch','',{},'Owned completed');
     if(mode==='old root success'||mode==='old root failure')replacement();
     if(mode==='retired page success'){window.dispatchEvent(new PageTransitionEvent('pagehide'));window.dispatchEvent(new PageTransitionEvent('pageshow'));snapshot={...snapshot,busyMarker:'new-page'};}
@@ -1163,7 +1172,7 @@ try{
    setup();const pushed={...structuredClone(snapshot),busyMarker:'legacy-zero-snapshot'};reverseEmit({kind:'response',id:0,ok:true,result:pushed});await flush();zeroReplies.push({positive:true,marker:snapshot.busyMarker,mediaCount:Object.keys(snapshot.gameMedia?.entries||{}).length});window.busyZeroReplies=zeroReplies;
    invoke=actual;renderLibrary=realLibrary;renderEntry=realEntry;return rows;
   });saveMetrics.push({case:'busy-write-context',rows:busyRows});
-  check(busyRows.every(row=>row.mode==='old root success'?row.ok&&row.root==='G:/ReplacementBusyRoot'&&row.marker==='replacement'&&!row.noticeModal:row.mode==='retired page success'?row.ok&&row.marker==='new-page':row.mode==='foreign receipt'?row.ok&&row.root==='G:/OwnedBusyRoot'&&row.marker==='original':row.mode==='old root failure'? !row.ok&&row.root==='G:/ReplacementBusyRoot'&&row.marker==='replacement'&&row.commands.length===1&&!row.noticeModal:row.mode==='late failure reread'?!row.ok&&row.root==='G:/ReplacementBusyRoot'&&row.marker==='replacement'&&!row.noticeModal:row.mode==='current failure'?!row.ok&&row.marker==='recovered'&&row.commands.join()===[row.command,'state'].join():row.mode==='cancel then native cancellation'?!row.ok&&!row.busy&&!row.cancelled:row.command==='overlap'?row.ok&&row.before.busy&&row.before.title==='Newer batch'&&!row.before.cancelled&&row.before.marker==='original'&&row.marker==='newer'&&!row.busy:row.mode==='old close has no foreign followup'?row.commands.join()==='closeSteam'&&row.root==='G:/ReplacementBusyRoot':row.ok&&row.marker==='accepted'),'bulk result or busy cleanup affected a different root page or operation');
+  check(busyRows.every(row=>row.mode==='old root success'?row.ok&&row.root==='G:/ReplacementBusyRoot'&&row.marker==='replacement'&&!row.noticeModal:row.mode==='retired page success'?row.ok&&row.marker==='new-page':row.mode==='foreign receipt'?row.ok&&row.root==='G:/OwnedBusyRoot'&&row.marker==='original':row.mode==='old root failure'? !row.ok&&row.root==='G:/ReplacementBusyRoot'&&row.marker==='replacement'&&row.commands.length===1&&!row.noticeModal:row.mode==='late failure reread'?!row.ok&&row.root==='G:/ReplacementBusyRoot'&&row.marker==='replacement'&&!row.noticeModal:row.mode==='current failure'?!row.ok&&(row.command==='deleteFromSteam'?row.marker==='original'&&row.readPending===true&&row.noticeModal&&row.commands.join()==='deleteFromSteam':row.marker==='recovered'&&row.commands.join()===[row.command,'state'].join()):row.mode==='cancel then native cancellation'?!row.ok&&!row.busy&&!row.cancelled:row.command==='overlap'?row.ok&&row.before.busy&&row.before.title==='Newer batch'&&!row.before.cancelled&&row.before.marker==='original'&&row.marker==='newer'&&!row.busy:row.mode==='old close has no foreign followup'?row.commands.join()==='closeSteam'&&row.root==='G:/ReplacementBusyRoot':row.ok&&row.marker==='accepted'),'bulk result or busy cleanup affected a different root page or operation');
   const zeroReplies=await page.evaluate(()=>busyZeroReplies);saveMetrics.push({case:'busy-zero-reply-shape',rows:zeroReplies});
   check(zeroReplies.every(row=>row.positive?row.marker==='legacy-zero-snapshot'&&row.mediaCount>0:row.unchanged&&!row.error),'metadata-only zero-ID acknowledgement replaced the library snapshot');
 
@@ -1174,9 +1183,9 @@ try{
  await run('rejected inline Steam request keeps its business failure through a drawing error',async()=>{
   await beginCommitPresentationProbe();
   const result=await page.evaluate(async()=>{const actual=invoke;invoke=async(command,args={},timeoutMs=0)=>{if(command!=='commit')return actual(command,args,timeoutMs);savePresentationProbe.commits.push(structuredClone(args));savePresentationProbe.throwEditor=true;throw Error('owned Steam admission rejected');};const ok=await joinEditedGameToSteam();const task=steamCommitTasks.get(savePresentationProbe.key);return {ok,calls:savePresentationProbe.commits.length,task:structuredClone(task),throws:savePresentationProbe.editorThrows,pending:cardOperationEditorPending,diagnostics:savePresentationProbe.diagnostics};});saveMetrics.push({case:'commit-business-rejection-display-failure',result});
-  check(!result.ok&&result.calls===1&&result.task?.phase==='failed'&&result.task.label.includes('owned Steam admission rejected')&&result.throws===1&&result.pending&&result.diagnostics.some(x=>x.message==='owned editor presentation unavailable'),'a drawing error concealed a real Steam rejection, replaced its failure reason or retried its write');
-  const recovered=await page.evaluate(()=>{refreshCardOperationState();return {calls:savePresentationProbe.commits.length,status:document.getElementById('edit-status').textContent,task:steamCommitTasks.get(savePresentationProbe.key)?.phase,pending:cardOperationEditorPending};});saveMetrics.at(-1).recovered=recovered;
-  check(recovered.calls===1&&recovered.task==='failed'&&recovered.status.includes('owned Steam admission rejected')&&!recovered.pending,'normal display recovery lost the rejected Steam reason or resubmitted its request');
+  check(!result.ok&&result.calls===1&&result.task?.phase==='failed'&&result.task.error.includes('owned Steam admission rejected')&&result.throws===1&&result.pending&&result.diagnostics.some(x=>x.message==='owned editor presentation unavailable'),'a drawing error concealed a real Steam rejection, replaced its failure reason or retried its write');
+  const recovered=await page.evaluate(()=>{refreshCardOperationState();const status=$('#edit-status');return {calls:savePresentationProbe.commits.length,status:status.textContent,detail:status.title,notice:$('#steam-add-notice-message').textContent,task:steamCommitTasks.get(savePresentationProbe.key)?.phase,pending:cardOperationEditorPending};});saveMetrics.at(-1).recovered=recovered;
+  check(recovered.calls===1&&recovered.task==='failed'&&recovered.status==='加入失败'&&[recovered.detail,recovered.notice].every(text=>text.includes('owned Steam admission rejected'))&&!recovered.pending,'normal display recovery lost the rejected Steam reason or resubmitted its request');
  });
 
 
@@ -2128,7 +2137,7 @@ try{
    const after=await page.evaluate(async()=>{
     const p=joinReceiptProbe,completed=p.phase==='completed',modal=$('#steam-add-notice-modal');
     if(completed)routeWorkspaceAction('back');
-    for(const {id} of p.requests)reverseEmit(completed?{kind:'response',id,ok:true,result:structuredClone(__LIBRARY_H5_FIXTURE__.snapshot)}:{kind:'response',id,ok:false,error:p.error});
+    for(const {id} of p.requests)reverseEmit(completed?{kind:'response',id,ok:true,result:fixtureSteamCommitResult(__LIBRARY_H5_FIXTURE__.snapshot,[p.key])}:{kind:'response',id,ok:false,error:p.error});
     const ok=await p.join,direct=await p.direct;
     await new Promise(requestAnimationFrame);
     const view={ok,direct,phase:steamCommitTasks.get(p.key)?.phase,editorClosed:$('#edit-modal').classList.contains('hidden'),notice:!modal.classList.contains('hidden'),message:$('#steam-add-notice-message').textContent,legacyToastUnchanged:toastNotice.textContent===p.toast,canRetry:!$('#edit-add-to-steam').disabled};
@@ -2184,6 +2193,39 @@ try{
   check(rows.every(r=>r.result.top==='steam-add-notice-modal'&&!r.result.confirm&&r.result.message.includes('已加入 Steam')&&r.result.queued===0&&r.next.top==='confirm-modal'&&r.next.title==='第二项确认'),'Steam result was lost, duplicated or covered the next confirmation');
  });
 
+ await run('manual game removal asks whether to delete its Steam shortcut',async()=>{
+  const rows=await page.evaluate(async()=>{
+   closeEdit();if(silentRefreshInFlight)await silentRefreshInFlight;
+   const saved=structuredClone(snapshot),actual=invoke,results=[];
+   const directory='G:/ManualRemoval/Example',primary=directory+'/game.exe';
+   const flush=async()=>{for(let i=0;i<10;i++)await Promise.resolve();};
+   for(const variant of ['both','library','cancel','back','root changed','not joined','native']){
+    const game={gameDirectory:directory,directoryName:'Example',primaryExecutable:primary,contentType:'game',steamNative:variant==='native'};
+    snapshot={...structuredClone(saved),library:{games:[game]},config:{...saved.config,manualGameDirectories:[directory]},
+      steamPlan:{items:[{gameDirectory:directory,primaryExecutable:primary,status:variant==='not joined'?'ready-to-add':'already-in-steam'}]}};
+    const calls=[];
+    invoke=(command,args={},timeout=0)=>command==='removeGame'?(calls.push(structuredClone(args)),Promise.resolve(structuredClone(snapshot))):actual(command,args,timeout);
+    librarySidebarPage('manual',false);renderManualGameDirectories();
+    const trigger=$('#manual-game-list button');focusWorkspaceElement(trigger);trigger.click();
+    const shown=!$('#confirm-modal').classList.contains('hidden'),alternative=$('#confirm-alternative');
+    const offered=visibleFocusables($('#confirm-modal')).includes(alternative);
+    if(variant==='root changed')snapshot={...snapshot,dataRoot:'G:/ReplacementRemovalRoot'};
+    if(variant==='back'){controllerBackLastAt=0;routeWorkspaceAction('back');}
+    else if(variant==='cancel')$('#confirm-cancel').click();
+    else if(variant==='both'||variant==='root changed')alternative.click();
+    else $('#confirm-confirm').click();
+    await flush();results.push({variant,shown,offered,calls,focusReturned:document.activeElement===trigger});
+   }
+   invoke=actual;snapshot=saved;librarySidebarPage('library',false);return results;
+  });
+  saveMetrics.push({case:'manual-game-steam-removal',rows});
+  check(rows.every(({variant,shown,offered,calls,focusReturned})=>shown&&offered===!['not joined','native'].includes(variant)&&
+    (['cancel','back','root changed'].includes(variant)?calls.length===0&&(variant==='root changed'||focusReturned):
+      calls.length===1&&calls[0].gameDirectory==='G:/ManualRemoval/Example'&&(variant==='both'?
+        calls[0].removeSteamShortcut===true&&calls[0].expectedPrimaryExecutable==='G:/ManualRemoval/Example/game.exe':
+        Object.keys(calls[0]).length===1))),JSON.stringify(rows));
+ });
+
  await run('Steam result and dedicated confirmation dialogs keep one focus owner',async()=>{
   const rows=[];
   for(const mode of ['batch first','delete first','result first','batch accepted']){
@@ -2226,6 +2268,47 @@ try{
   check(accepted.ports===2&&accepted.pendingAdmission.waiting===1&&!accepted.pendingAdmission.notice&&accepted.working.busy&&!accepted.working.notice&&accepted.writes.length===2&&accepted.writes[1].join()===accepted.key&&accepted.afterFirst.notice&&accepted.afterSecond.notice,'accepted batch preflight let a result steal the busy surface or lost either completion');
  });
 
+ await run('Steam add replies report only verified results for the requested cards',async()=>{
+  const rows=await page.evaluate(async()=>{
+   document.hasFocus=()=>true;
+   const a=selectedActionGame;reverseOpenOther();const b=selectedActionGame,keys=[a,b].map(keyFor),original=structuredClone(snapshot);
+   const bridge=window.chrome.webview,post=bridge.postMessage,rows=[];
+   const account=(accountId,committed,statuses)=>({schemaVersion:1,mode:'steam-library-add-commit',accountId,committed,
+    ...(committed?{}:{reason:'nothing-ready-to-add'}),...(statuses?{items:statuses.map((status,i)=>({gameDirectory:[a,b][i].gameDirectory,primaryExecutable:[a,b][i].primaryExecutable,status}))}:{})});
+   for(const [label,committed,statuses] of [
+    ['not ready',false,['requires-review','already-in-steam']],['already present',false,['already-in-steam']],
+    ['added',true,['added-to-steam']],['mixed batch',true,['added-to-steam','requires-review']],
+    ['another account missing',true,['added-to-steam']],['current account unknown',true,['added-to-steam']],
+    ['cache only',true,['added-to-steam']],['malformed receipt',true,null],
+   ]){
+    steamAddNotices.length=0;closeSteamAddNotice();steamCommitTasks.clear();snapshot=structuredClone(original);openEdit(a);
+    const batch=label==='mixed batch',unknown=label==='current account unknown';
+    const receipt=account(unknown?'other':'current',committed,statuses);
+    const completion={...receipt,mode:'steam-library-add-commit-all-accounts',allSteamAccounts:true,
+     accountResults:label==='another account missing'?[receipt,account('other',false,['requires-review'])]:[receipt]};
+    const next={...structuredClone(original),steamPlan:completion,steamPlanSource:'verified-steam-add-completion'};
+    if(unknown){next.steamPlan=original.steamPlan;next.steamPlanSource='cached';next.steamAddCompletion={...completion,displayAccountCompletionConfirmed:false,partialSteamAccounts:true};next.steamAccountWriteWarning='当前账户结果未确认。';}
+    if(label==='cache only')next.steamPlanSource='cached';
+    if(!statuses)snapshot.steamPlan=account('current',true,['added-to-steam']);
+    let request,count=0;const target=keys.slice(0,batch?2:1);
+    bridge.postMessage=function(message){if(message.command==='commit'){request=message;++count;}else post.call(bridge,message);};
+    try{
+     const work=batch?commitSelectedGames(selectedTargetArguments(target)):joinEditedGameToSteam();
+     for(const phase of ['running','completed'])reverseEmit({event:'steam-commit-progress',directories:target,phase});
+     const early=target.map(key=>steamCommitTasks.get(key)?.label);
+     if(!batch)closeEdit();
+     reverseEmit({kind:'response',id:request.id,ok:true,result:next});await work;
+     rows.push({label,early,badges:target.map(key=>steamCommitTasks.get(key)?.label),message:$('#steam-add-notice-message').textContent,
+      count,target:request.arguments.selectedGameDirectories,expectedTarget:target,closed:$('#edit-modal').classList.contains('hidden'),
+      keptPlan:!unknown||snapshot.steamPlan.items[0]?.status===original.steamPlan.items[0]?.status});
+    }finally{bridge.postMessage=post;}
+   }return rows;
+  });progressMetrics.push({case:'verified-steam-add-presentation',rows});
+  const expected=[['本次未加入'],['原已在 Steam'],['已加入 Steam'],['已加入 Steam','本次未加入'],['部分完成'],['部分完成'],['结果未确认'],['结果未确认']];
+  check(rows.every((r,i)=>r.badges.join('|')===expected[i].join('|')&&r.count===1&&r.target.join()===r.expectedTarget.join()&&r.early.every(label=>label!=='已加入 Steam')&&r.keptPlan),'Steam progress or receipt claimed an unproven write, lost its target or projected another account');
+  check(rows.every(r=>r.label==='mixed batch'||r.closed)&&rows[0].message.includes('本次未加入')&&rows[1].message.includes('原已在 Steam')&&rows[2].message.includes('已加入 Steam')&&rows[3].message.includes('新加入 1')&&rows[3].message.includes('未加入 1')&&rows[4].message.includes('部分完成')&&rows[5].message.includes('当前账户结果未确认')&&rows.slice(6).every(r=>r.message.includes('结果未确认')&&!r.message.includes('已加入 Steam')),'Steam add dialog did not distinguish confirmed, unchanged, partial and unknown results through Back');
+ });
+
  await run('different editor cards submit distinct Steam requests while the first is pending',async()=>{
 
   await page.evaluate(()=>{
@@ -2248,6 +2331,7 @@ try{
   const deletion=await page.evaluate(async()=>{
    const actual=invoke,rows=[];let calls=[];
    invoke=async(command,args={},timeout=0)=>{
+    if(command==='steamCommitPreflight')return {steamRunning:false};
     if(command==='deleteFromSteam'){calls.push(structuredClone(args));return structuredClone(snapshot);}
     return actual(command,args,timeout);
    };
@@ -2257,15 +2341,22 @@ try{
     reverseLargeLibrary(2);activeTab='in-steam';for(const item of snapshot.steamPlan.items)item.status='already-in-steam';
     const [a,b]=snapshot.library.games.map(keyFor);selectedSteamDirectories=new Set([a]);calls=[];renderLibrary();$('#delete-button').focus();return {a,b};
    };
-   for(const mode of ['unchanged','selection changed','default selection expanded','confirmed card removed','different root','same root alias','cancel and reopen','Back and reopen','duplicate confirm','empty selection']){
+   for(const mode of ['unchanged','selection changed','default selection expanded','confirmed card removed','replacement shortcut','unconfirmed read','manual bucket only','different root','same root alias','cancel and reopen','Back and reopen','duplicate confirm','empty selection']){
     const {a,b}=setup();let expected=[a];
     if(mode==='default selection expanded'){selectedSteamDirectories=null;snapshot.steamPlan.items[1].status='ready-to-add';}
     if(mode==='empty selection')selectedSteamDirectories=new Set();
+    if(mode==='manual bucket only'){
+     snapshot.steamPlan.items[0].status='ready-to-add';
+     snapshot.config.manualBuckets={[a]:{bucket:'in-steam'}};
+     renderLibrary();expected=[];
+    }
     $('#delete-button').click();const opened=!$('#steam-delete-modal').classList.contains('hidden'),summary=$('#delete-summary').textContent;
     const focused=Boolean(document.activeElement?.closest('#steam-delete-modal'));
     if(mode==='selection changed')selectedSteamDirectories=new Set([b]);
     if(mode==='default selection expanded'){const next=structuredClone(snapshot);next.steamPlan.items[1].status='already-in-steam';applyLibrarySnapshot(next,{deferRender:true});}
-    if(mode==='confirmed card removed'){const next=structuredClone(snapshot);next.library.games=next.library.games.slice(1);next.steamPlan.items=next.steamPlan.items.slice(1);selectedSteamDirectories=null;applyLibrarySnapshot(next,{deferRender:true});}
+    if(mode==='confirmed card removed'){const next=structuredClone(snapshot);next.library.games=next.library.games.slice(1);next.steamPlan.items=next.steamPlan.items.slice(1);selectedSteamDirectories=null;applyLibrarySnapshot(next,{deferRender:true});expected=[];}
+    if(mode==='replacement shortcut'){const next=structuredClone(snapshot);next.steamPlan.items[0].shortAppId='3139388963';applyLibrarySnapshot(next,{deferRender:true});expected=[];}
+    if(mode==='unconfirmed read'){applyLibrarySnapshot({...snapshot,steamRemovalViewStale:true},{deferRender:true});expected=[];}
     if(mode==='different root'){const next=structuredClone(snapshot);next.dataRoot='G:/ReplacedDeleteRoot';applyLibrarySnapshot(next,{deferRender:true});expected=[];}
     if(mode==='same root alias')snapshot={...snapshot,dataRoot:snapshot.dataRoot.replaceAll('/','\\').toUpperCase()};
     if(mode==='cancel and reopen'||mode==='Back and reopen'){
@@ -2279,8 +2370,9 @@ try{
    }
    invoke=actual;return rows;
   });saveMetrics.push({case:'steam-delete-confirmed-selection',rows:deletion});
-  check(deletion.every(row=>row.expected.length?row.calls.length===1&&row.calls[0].selectionMode==='all-steam-accounts'&&JSON.stringify(row.calls[0].selectedGameDirectories)===JSON.stringify(row.expected):row.calls.length===0),'Steam deletion used changed or broadened selection after confirmation opened');
-  check(deletion.every(row=>row.closed&&(row.mode==='empty selection'?!row.opened:row.opened&&row.focused&&row.summary.includes('1 个'))),'Steam deletion confirmation lost focus count or close state');
+  check(deletion.every(row=>row.expected.length?row.calls.length===1&&row.calls[0].selectionMode==='all-steam-accounts'&&JSON.stringify(row.calls[0].selectedGameDirectories)===JSON.stringify(row.expected)&&
+    JSON.stringify(row.calls[0].expectedDeletePrimaries)===JSON.stringify(row.expected.map(gameDirectory=>({gameDirectory,primaryExecutable:gameDirectory+'\\game.exe'}))):row.calls.length===0),'Steam deletion used changed or broadened selection after confirmation opened');
+  check(deletion.every(row=>row.closed&&(['empty selection','manual bucket only'].includes(row.mode)?!row.opened:row.opened&&row.focused&&row.summary.includes('1 个'))),'Steam deletion confirmation lost focus count or close state');
   const preflights=await page.evaluate(async()=>{
    const actual=invoke,actualBusy=runBusy,actualClose=closeSteamOnly,rows=[];let pending=[],writes=[],closes=0,closeClients=[];
    const flush=async()=>{for(let i=0;i<12;i++)await Promise.resolve();};
