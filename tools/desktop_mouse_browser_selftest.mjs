@@ -69,9 +69,9 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
   });
 }}]});
 await bound(fileURLToPath(import.meta.url));
-const tokens=(await bound(path.join(root,'src/styles/tokens.css'))).toString('utf8');
+const appStyles=(await Promise.all(['tokens.css','gamepad.css','integratedConsole.css'].map(file=>bound(path.join(root,'src/styles',file))))).join('\n');
 const js=result.outputFiles[0].text;
-const html=`<!doctype html><meta charset="utf-8"><style>${tokens}\n${styles.join('\n')}\nbody{margin:0;background:var(--bg-solid);color:var(--text);font:14px system-ui}#app{width:370px;margin:25px}button:focus-visible,button.gp-focused{outline:2px solid #57b1e6}</style><main id=app></main><script src=/fixture.js></script>`;
+const html=`<!doctype html><meta charset="utf-8"><style>${appStyles}\n${styles.join('\n')}\nbody{background:var(--bg-solid)}#app{width:370px;margin:25px}</style><main class="app-root"><div class="integrated-page-body" id="app"></div></main><script src=/fixture.js></script>`;
 const server=createServer(async(req,res)=>{
   try{
     if(/^\/(?:desktop-mouse-glyphs\/[a-z_]+\.png|controller-diagrams\/xbox\.svg)$/.test(req.url)){
@@ -90,7 +90,35 @@ try{
     const errors=[];page.on('pageerror',e=>errors.push(e.message));
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     const trigger=page.getByRole('button',{name:'编辑配置',exact:true});
-    await trigger.waitFor();await trigger.focus();
+    const presetControl=page.getByRole('button',{name:'鼠标配置',exact:true});
+    const colors=el=>{const s=getComputedStyle(el);return {background:s.backgroundColor,text:s.color};};
+    await page.waitForFunction(()=>document.querySelector('[data-desktop-mouse-profile] > button:enabled'));
+    const defaultColors=await trigger.evaluate(colors);
+    assert.deepEqual(defaultColors,await presetControl.evaluate(colors),'edit button uses the preset control palette');
+    const setTheme=theme=>presetControl.evaluate(async(el,theme)=>{
+      if(theme)document.documentElement.dataset.theme=theme;
+      else delete document.documentElement.dataset.theme;
+      void getComputedStyle(el).backgroundColor;
+      await Promise.all(el.getAnimations().map(animation=>animation.finished));
+    },theme);
+    for(const theme of ['red-black','cyberpunk']){
+      await setTheme(theme);
+      const themedColors=await trigger.evaluate(colors);
+      assert.notDeepEqual(themedColors,defaultColors,`${theme} changes the edit button palette`);
+      assert.deepEqual(themedColors,await presetControl.evaluate(colors),`edit button follows ${theme}`);
+    }
+    await setTheme(null);
+    await trigger.hover();
+    assert.notEqual((await trigger.evaluate(colors)).background,defaultColors.background,'hover uses the accent surface');
+    await page.mouse.move(0,0);
+    await page.keyboard.press('Tab');
+    await trigger.focus();
+    assert.deepEqual(await trigger.evaluate(colors),defaultColors,'focus keeps the themed fill');
+    assert(await trigger.evaluate(el=>el.matches(':focus-visible')&&getComputedStyle(el).boxShadow!=='none'),'keyboard focus keeps the theme ring');
+    if(height===800){
+      const controlPng=await page.locator('.backend-bubble').screenshot({path:path.join(out,'mouse-profile-action.png')});
+      screenshotHashes.profileAction=hash(controlPng);
+    }
     const pad=async action=>{await page.evaluate(action=>window.pad(action),action);await page.waitForTimeout(85);};
     await pad('confirm');
     const modal=page.getByRole('dialog',{name:'编辑 YMCC 鼠标配置'});await modal.waitFor();
