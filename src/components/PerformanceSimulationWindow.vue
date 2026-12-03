@@ -13,12 +13,16 @@ import {windowApi} from '@/bridge/api';
 import {isNativeRuntime} from '@/bridge/ipc';
 import {isUiVisible,onUiVisibilityChange} from '@/bridge/uiLifecycle';
 import {focusGamepadElement} from '@/gamepad/focus';
+import {captureKeyFeedbackActivationPower,captureKeyFeedbackGamepadPower,captureKeyFeedbackPopupActivation,createPopupKeyFeedback,feedbackOnChange,sendKeyFeedback,type KeyFeedbackScope} from '@/bridge/keyFeedback';
 import {powerSourceMode} from '@/bridge/powerSource';
 import {subscribePolicyGameStatus} from '@/bridge/gamePolicyTarget';
 import {onPerformanceScheduleChanged,onGameCustomConfigChanged} from '@/bridge/performanceSchedule';
 import {onFrameRatesChanged} from '@/bridge/frameRateLimits';
 const emit=defineEmits<{(e:'close'):void}>();
+const props=defineProps<{feedbackOrigin:KeyFeedbackScope|null}>();
 const session=createPerformanceSimulationSession(),source=ref<ContinuousPerformanceSnapshot|null>(null),draftBank=ref<ContinuousSideControls|null>(null),profile=ref('z2e'),viewWatts=ref(20),playing=ref(false),busy=ref(false),error=ref(''),saved=ref(false),confirmation=ref<'save'|'reset'|null>(null),details=ref(false),root=ref<HTMLElement|null>(null),editor=ref<HTMLElement|null>(null),cancelButton=ref<HTMLButtonElement|null>(null);
+const confirmationPanel=ref<HTMLElement|null>(null),detailsPanel=ref<HTMLElement|null>(null),detailsBack=ref<HTMLButtonElement|null>(null);
+const workbenchFeedback=createPopupKeyFeedback(),nestedFeedback=createPopupKeyFeedback();
 const copy=<T>(value:T):T=>JSON.parse(JSON.stringify(value));
 const profiles=calibration.profileOptions(),entry=computed(()=>calibration.GPU_CAPABILITIES.entry(profile.value));
 const fallback=()=>({mode:'auto',tdp:30,tdpCeiling:45,auto:{bias:50,saving:'none',coreSplit:15,coreLow:'littleOnly',coreHigh:'bigFirst'},manual:{frequencyMHz:3000,unlimited:false,aggressiveness:60,turbo:true,coreMode:'bigFirst'}});
@@ -47,12 +51,23 @@ const opener=document.activeElement as HTMLElement|null,widthOwner=`ts-preview-$
 function stopSweep(){if(timer!==undefined)clearInterval(timer);timer=undefined;playing.value=false;}
 function selectWatts(value:number){stopSweep();if(Number.isFinite(value))viewWatts.value=Math.max(entry.value.minWatts,Math.min(entry.value.maxWatts,Math.round(value)));}
 function toggleSweep(){if(playing.value){stopSweep();return;}if(viewWatts.value>=maxWatts.value)viewWatts.value=entry.value.minWatts;playing.value=true;timer=setInterval(()=>{viewWatts.value=Math.min(maxWatts.value,viewWatts.value+1);if(viewWatts.value>=maxWatts.value)stopSweep();},400);}
+function toggleSweepWithFeedback(event:MouseEvent){return feedbackOnChange(event,'switch',!playing.value,()=>playing.value,toggleSweep);}
+function selectCheckpoint(event:MouseEvent,watts:number){
+ const power=captureKeyFeedbackPopupActivation(event),before=viewWatts.value,wasPlaying=playing.value;
+ selectWatts(watts);
+ if(power&&(viewWatts.value!==before||wasPlaying))sendKeyFeedback('DefaultOk',event.currentTarget as Element,power);
+}
 function scrub(event:Event){selectWatts(Number((event.target as HTMLInputElement).value));}
 function beginViewEdit(){stopSweep();viewEditStart=viewWatts.value;}
 function cancelViewEdit(){viewWatts.value=viewEditStart;}
 function commitViewEdit(){viewEditStart=viewWatts.value;}
 function capture(){baseline.value={profile:profile.value,watts:viewWatts.value,label:'固定基准',kind:'captured',bank:copy(bank.value),smt:smt.value};}
 function original(){baseline.value={profile:profile.value,watts:viewWatts.value,label:'原版基准',kind:'stock',bank:null,smt:true};}
+function selectBaseline(event:MouseEvent,stock:boolean){
+ const power=captureKeyFeedbackPopupActivation(event);
+ if(stock)original();else capture();
+ if(power)sendKeyFeedback('DefaultOk',event.currentTarget as Element,power);
+}
 function selectProfile(id:string){profile.value=id;selectWatts(viewWatts.value);original();}
 function acceptSource(value:ContinuousPerformanceSnapshot){source.value=copy(value);draftBank.value=null;}
 const panelSource:PerformancePanelSource={sideLocked:true,nativeLayout:true,sharedNavigation:true,
@@ -61,16 +76,70 @@ const panelSource:PerformancePanelSource={sideLocked:true,nativeLayout:true,shar
  subscribe:session.subscribe,
  preview(value,identity){if(source.value&&identity.side===source.value.side){draftBank.value=copy(value);if(JSON.stringify(value)!==JSON.stringify(source.value.bank))saved.value=false;}},
 };
-async function restore(){if(busy.value)return;busy.value=true;error.value='';try{acceptSource(await session.restore());saved.value=false;}catch(e){if(alive)error.value=(e as Error).message;}finally{busy.value=false;}}
-async function confirmAction(){if(busy.value)return;busy.value=true;error.value='';try{if(confirmation.value==='save'){acceptSource(await session.save());saved.value=true;}else{acceptSource(await session.reset());saved.value=false;}confirmation.value=null;await nextTick();focusEditor();}catch(e){if(alive)error.value=(e as Error).message;}finally{busy.value=false;}}
-function ask(action:'save'|'reset'){stopSweep();confirmation.value=action;void nextTick(()=>focusGamepadElement(cancelButton.value));}
-function focusEditor(){return focusGamepadElement(editor.value?.querySelector<HTMLElement>('[data-gp-initial-focus="true"]')||null);}
-function closeConfirmation(){if(busy.value)return;confirmation.value=null;void nextTick(focusEditor);}
-function back(event:Event){if(event.defaultPrevented)return;event.preventDefault();if(busy.value)return;if(details.value){details.value=false;void nextTick(focusEditor);}else if(confirmation.value)closeConfirmation();else emit('close');}
+function ownsDialog(panel:HTMLElement|null):boolean {
+ if(!alive||!panel?.isConnected)return false;
+ const modals=document.querySelectorAll<HTMLElement>('[data-gp-modal]');
+ for(let i=modals.length-1;i>=0;i--){
+  const modal=modals[i];
+  if(modal.getClientRects().length&&getComputedStyle(modal).visibility==='visible')return modal===panel;
+ }
+ return false;
+}
+async function restore(event:MouseEvent){
+ if(busy.value||!ownsDialog(root.value))return;
+ const power=captureKeyFeedbackPopupActivation(event);
+ busy.value=true;error.value='';
+ try{
+  const value=await session.restore();if(!alive)return;
+  acceptSource(value);saved.value=false;
+  if(power&&ownsDialog(root.value))sendKeyFeedback('DefaultOk',root.value,power);
+ }catch(e){if(alive)error.value=(e as Error).message;}finally{busy.value=false;}
+}
+async function confirmAction(event:MouseEvent){
+ const action=confirmation.value,panel=confirmationPanel.value;
+ if(busy.value||!action||!ownsDialog(panel))return;
+ const power=captureKeyFeedbackPopupActivation(event);
+ busy.value=true;error.value='';
+ try{
+  const value=await (action==='save'?session.save():session.reset());if(!alive)return;
+  acceptSource(value);saved.value=action==='save';
+  if(power&&ownsDialog(panel))sendKeyFeedback('DefaultOk',panel,power);
+  nestedFeedback.close(false);confirmation.value=null;
+  await nextTick();if(alive)focusEditor();
+ }catch(e){if(alive)error.value=(e as Error).message;}finally{busy.value=false;}
+}
+function ask(event:MouseEvent,action:'save'|'reset'|'details'){
+ if(busy.value||confirmation.value||details.value||!ownsDialog(root.value))return;
+ const power=captureKeyFeedbackPopupActivation(event);
+ if(action==='details')details.value=true;
+ else{stopSweep();confirmation.value=action;}
+ void nextTick(()=>{
+  const panel=action==='details'?detailsPanel.value:confirmationPanel.value;
+  if(!ownsDialog(panel))return;
+  nestedFeedback.show(panel,power);
+  focusGamepadElement(action==='details'?detailsBack.value:cancelButton.value);
+ });
+}
+function focusEditor(){return ownsDialog(root.value)&&focusGamepadElement(editor.value?.querySelector<HTMLElement>('[data-gp-initial-focus="true"]')||null);}
+function activeDialog(){return details.value?detailsPanel.value:confirmation.value?confirmationPanel.value:root.value;}
+function dismiss(power:KeyFeedbackScope|null){
+ if(busy.value)return;
+ if(details.value||confirmation.value){
+  nestedFeedback.close(true,power);details.value=false;confirmation.value=null;
+  void nextTick(focusEditor);
+ }else{workbenchFeedback.close(true,power);emit('close');}
+}
+function dismissFromClick(event:MouseEvent){if(ownsDialog(activeDialog()))dismiss(captureKeyFeedbackPopupActivation(event));}
+function canBack(){const panel=activeDialog();return ownsDialog(panel)&&!panel?.querySelector('[aria-expanded="true"][aria-haspopup="listbox"]');}
+function pageCommand(event:Event){
+ if((event as CustomEvent<{action:string}>).detail?.action!=='back'||event.defaultPrevented||!canBack())return;
+ event.preventDefault();dismiss(captureKeyFeedbackGamepadPower());
+}
 function visibility(){if(document.hidden||!isUiVisible())stopSweep();}
-function key(event:KeyboardEvent){if(event.key==='Escape'&&!event.defaultPrevented){back(event);}}
+function key(event:KeyboardEvent){if(event.key==='Escape'&&!event.defaultPrevented&&canBack()){event.preventDefault();dismiss(event.repeat?null:captureKeyFeedbackActivationPower(event));}}
 onMounted(async()=>{
- window.addEventListener('resize',resize);scaleObserver.observe(document.documentElement,{attributes:true,attributeFilter:['style']});resize();window.addEventListener('ipc:gamepad-back',back);window.addEventListener('keydown',key);document.addEventListener('visibilitychange',visibility);
+ window.addEventListener('resize',resize);scaleObserver.observe(document.documentElement,{attributes:true,attributeFilter:['style']});resize();window.addEventListener('gp:page-command',pageCommand);window.addEventListener('keydown',key);document.addEventListener('visibilitychange',visibility);
+ workbenchFeedback.show(root.value,props.feedbackOrigin);
  if(isNativeRuntime&&!/[?&]__ymccChild=\d+/.test(location.hash))try{const result=await windowApi.controllerEditorWidth(widthOwner,true,2);if(!alive){if(result.ok)void windowApi.controllerEditorWidth(widthOwner,false);}else widthOwned=result.ok;}catch{}
  try{const ticket=++sourceTicket,value=await session.read();if(alive&&ticket===sourceTicket){acceptSource(value);await nextTick();focusEditor();}}catch(e){if(alive)error.value=(e as Error).message;}
 });
@@ -79,18 +148,18 @@ watch(editor,value=>{if(value){if(value.querySelector('[data-gp-initial-focus="t
 function sourceChanged(){if(alive&&!busy.value&&source.value){saved.value=false;error.value='正式供电、游戏或设置已变化，请恢复当前设置后再保存';}}
 const contextStops=[watch(powerSourceMode,sourceChanged),subscribePolicyGameStatus(sourceChanged),onPerformanceScheduleChanged(sourceChanged),onGameCustomConfigChanged(sourceChanged),onFrameRatesChanged(sourceChanged)];
 const stopVisibility=onUiVisibilityChange(visibility);
-onBeforeUnmount(()=>{focusObserver.disconnect();scaleObserver.disconnect();window.removeEventListener('resize',resize);alive=false;sourceTicket++;stopSweep();session.dispose();stopVisibility();for(const stop of contextStops)stop();window.removeEventListener('ipc:gamepad-back',back);window.removeEventListener('keydown',key);document.removeEventListener('visibilitychange',visibility);if(widthOwned)void windowApi.controllerEditorWidth(widthOwner,false).catch(()=>undefined);opener?.focus({preventScroll:true});});
+onBeforeUnmount(()=>{focusObserver.disconnect();scaleObserver.disconnect();window.removeEventListener('resize',resize);alive=false;sourceTicket++;stopSweep();session.dispose();stopVisibility();for(const stop of contextStops)stop();window.removeEventListener('gp:page-command',pageCommand);window.removeEventListener('keydown',key);document.removeEventListener('visibilitychange',visibility);if(widthOwned)void windowApi.controllerEditorWidth(widthOwner,false).catch(()=>undefined);opener?.focus({preventScroll:true});});
 </script>
 <template>
 <Teleport to="body"><div class="performance-simulation-window app-root" ref="root" role="dialog" aria-modal="true" aria-label="模拟测试/重置" data-gp-modal="performance-simulation" data-gp-page-lock>
  <main class="ts-native-window" :style="nativeStyle" data-gp-performance-workbench data-gp-scope="ts-workbench" data-gp-spatial="nearest">
-  <header class="workbench-header"><div class="page-title"><h1>模拟测试 / 重置</h1><span>TS 能力估算 · 非实跑</span></div><div class="header-actions"><button :disabled="busy" @click="restore">恢复当前</button><button :disabled="busy" @click="ask('reset')">重置预设</button><button :disabled="busy" class="save-current" @click="ask('save')">{{saved?'配置已保存':'保存当前设置'}}</button><button @click="details=true" aria-label="查看估算依据">i</button><button :disabled="busy" @click="emit('close')"><span class="controller-key" data-controller-key="B">B</span> 关闭页面</button></div></header>
+  <header class="workbench-header"><div class="page-title"><h1>模拟测试 / 重置</h1><span>TS 能力估算 · 非实跑</span></div><div class="header-actions"><button :disabled="busy" data-key-feedback-own-cue @click="restore">恢复当前</button><button :disabled="busy" data-key-feedback-own-cue @click="ask($event,'reset')">重置预设</button><button :disabled="busy" class="save-current" data-key-feedback-own-cue @click="ask($event,'save')">{{saved?'配置已保存':'保存当前设置'}}</button><button :disabled="busy" data-key-feedback-own-cue @click="ask($event,'details')" aria-label="查看估算依据">i</button><button :disabled="busy" data-key-feedback-own-cue @click="dismissFromClick"><span class="controller-key" data-controller-key="B">B</span> 关闭页面</button></div></header>
   <div class="workbench-body">
    <section class="results-pane" data-gp-vertical-lane="ts-results" aria-label="TS 数据与曲线">
     <div class="machine-bar"><label class="machine-picker"><span>参考机型</span><Dropdown :model-value="profile" :options="profiles.map(p=>({value:p.id,label:p.label}))" @update:model-value="selectProfile(String($event))" aria-label="参考机型" :gp-row="0" :gp-col="0"/></label><span class="range-badge">{{entry.minWatts}}–{{entry.maxWatts}} W<span v-if="profile==='g3e'"> · 35 W 以上待标定</span></span></div>
     <div class="comparison-label"><h2>同瓦数提升 <span>相对基准 A</span></h2><div class="ab-legend"><span class="legend-a"><i/>A 基准</span><span class="legend-b"><i/>B 当前</span></div></div>
     <div class="watt-timeline" aria-label="独立瓦数轴">
-     <div class="watt-timeline-heading"><label for="view-watts">查看瓦数 <strong data-view-watts>{{viewWatts}}<small> W</small></strong></label><span>独立查看 · 不随 TDP 设定</span><button @click="toggleSweep" :aria-pressed="playing" class="sweep-button" aria-label="逐瓦播放" data-gp-row="1" data-gp-col="0"><span aria-hidden="true">{{playing?'Ⅱ':'▷'}}</span>{{playing?'暂停查看':'逐瓦播放'}}</button></div>
+     <div class="watt-timeline-heading"><label for="view-watts">查看瓦数 <strong data-view-watts>{{viewWatts}}<small> W</small></strong></label><span>独立查看 · 不随 TDP 设定</span><button data-key-feedback-own-cue @click="toggleSweepWithFeedback" :aria-pressed="playing" class="sweep-button" aria-label="逐瓦播放" data-gp-row="1" data-gp-col="0"><span aria-hidden="true">{{playing?'Ⅱ':'▷'}}</span>{{playing?'暂停查看':'逐瓦播放'}}</button></div>
      <div class="watt-scrubber" data-gp-slider-draft @gp:slider-edit-start="beginViewEdit" @gp:slider-edit-cancel="cancelViewEdit"><input id="view-watts" type="range" aria-label="查看瓦数" data-gp-row="2" data-gp-col="0" @change="commitViewEdit" :min="entry.minWatts" :max="maxWatts" step="1" :value="viewWatts" @input="scrub" @focus="stopSweep" @pointerdown="stopSweep" @gp:slider-edit-start="stopSweep" :style="{'--watt-position':wattPosition(viewWatts)+'%'}"/><div class="watt-ticks" aria-hidden="true"><span v-for="(tick,index) in wattTicks" :key="tick" :style="{left:wattPosition(tick)+'%'}" :class="{'tick-first':index===0,'tick-last':index===wattTicks.length-1}">{{tick}} W</span></div></div>
     </div>
     <div class="score-charts">
@@ -108,8 +177,8 @@ onBeforeUnmount(()=>{focusObserver.disconnect();scaleObserver.disconnect();windo
     </div>
     <div v-if="b.smt.graphicsEfficiency==='possible-small-saving'&&!b.coreGpuGain" class="smt-impact-note" data-smt-efficiency>关超线程单项：CPU {{pct(1,b.smt.cpuFactor)}} · GPU TS 不加分 · 轻载可能略省电<span>（未标定）</span></div>
     <div v-if="b.coreGpuGain" class="core-gain-note" data-core-gpu-note>{{b.coreGpuGain.disabledGroup==='little'?'关小核':'关大核'}}单项：GPU <b :class="deltaClass(b.coreGpuGain.allCoreGpu,b.gpu)">{{pct(b.coreGpuGain.allCoreGpu,b.gpu)}}</b> · {{b.coreGpuGain.positiveGain>0?(profile==='z2e'?'AMD 簇调度校准':'正收益保留 20%'):'无额外正收益'}}<span v-if="b.smt.graphicsEfficiency==='possible-small-saving'"> · 关 SMT CPU {{pct(1,b.smt.cpuFactor)}}</span><span v-else>（同频全核对照）</span></div>
-    <div class="table-heading"><h2>同瓦数对照</h2><div><button class="baseline-button" data-gp-row="3" data-gp-col="0" @click="capture">固定当前为 A</button><button v-if="pinned" class="baseline-button original-button" data-gp-row="3" data-gp-col="1" @click="original">原版 A</button></div></div>
-    <div class="score-table-wrap"><table class="score-table"><colgroup><col style="width:15%"/><col style="width:28%"/><col style="width:28%"/><col style="width:29%"/></colgroup><thead><tr><th>瓦数</th><th>GPU <span>A → B</span></th><th>CPU <span>A → B</span></th><th>GPU 分 / W</th></tr></thead><tbody><tr v-for="(r,rowIndex) in rows" :key="r.watts" :class="{current:r.watts===viewWatts}"><th><button class="row-watt" :data-gp-row="4+rowIndex" data-gp-col="0" @click="selectWatts(r.watts)" :aria-label="'查看 '+r.watts+' W 对照'" :aria-pressed="r.watts===viewWatts">{{r.watts}}<small> W</small><i v-if="r.watts===viewWatts"/></button></th><td><span class="reference-number">{{fmt(r.a.gpu)}}</span><span class="table-arrow">→</span><b>{{fmt(r.b.gpu)}}</b><span class="table-percent" :class="deltaClass(r.a.gpu,r.b.gpu)" data-percent="gpu">{{pct(r.a.gpu,r.b.gpu)}}</span></td><td><span class="reference-number">{{fmt(r.a.cpu)}}</span><span class="table-arrow">→</span><b>{{fmt(r.b.cpu)}}</b><span class="table-percent" :class="deltaClass(r.a.cpu,r.b.cpu)" data-percent="cpu">{{pct(r.a.cpu,r.b.cpu)}}</span></td><td><b>{{(r.b.gpu/r.watts).toFixed(1)}}</b><span :class="deltaClass(r.a.gpu,r.b.gpu)">{{pct(r.a.gpu,r.b.gpu)}}</span></td></tr></tbody></table></div>
+    <div class="table-heading"><h2>同瓦数对照</h2><div><button class="baseline-button" data-gp-row="3" data-gp-col="0" data-key-feedback-own-cue @click="selectBaseline($event,false)">固定当前为 A</button><button v-if="pinned" class="baseline-button original-button" data-gp-row="3" data-gp-col="1" data-key-feedback-own-cue @click="selectBaseline($event,true)">原版 A</button></div></div>
+    <div class="score-table-wrap"><table class="score-table"><colgroup><col style="width:15%"/><col style="width:28%"/><col style="width:28%"/><col style="width:29%"/></colgroup><thead><tr><th>瓦数</th><th>GPU <span>A → B</span></th><th>CPU <span>A → B</span></th><th>GPU 分 / W</th></tr></thead><tbody><tr v-for="(r,rowIndex) in rows" :key="r.watts" :class="{current:r.watts===viewWatts}"><th><button class="row-watt" :data-gp-row="4+rowIndex" data-gp-col="0" data-key-feedback-own-cue @click="selectCheckpoint($event,r.watts)" :aria-label="'查看 '+r.watts+' W 对照'" :aria-pressed="r.watts===viewWatts">{{r.watts}}<small> W</small><i v-if="r.watts===viewWatts"/></button></th><td><span class="reference-number">{{fmt(r.a.gpu)}}</span><span class="table-arrow">→</span><b>{{fmt(r.b.gpu)}}</b><span class="table-percent" :class="deltaClass(r.a.gpu,r.b.gpu)" data-percent="gpu">{{pct(r.a.gpu,r.b.gpu)}}</span></td><td><span class="reference-number">{{fmt(r.a.cpu)}}</span><span class="table-arrow">→</span><b>{{fmt(r.b.cpu)}}</b><span class="table-percent" :class="deltaClass(r.a.cpu,r.b.cpu)" data-percent="cpu">{{pct(r.a.cpu,r.b.cpu)}}</span></td><td><b>{{(r.b.gpu/r.watts).toFixed(1)}}</b><span :class="deltaClass(r.a.gpu,r.b.gpu)">{{pct(r.a.gpu,r.b.gpu)}}</span></td></tr></tbody></table></div>
 
    </section>
 
@@ -117,7 +186,7 @@ onBeforeUnmount(()=>{focusObserver.disconnect();scaleObserver.disconnect();windo
   </div>
   <footer class="workbench-footer"><span>{{error||'左侧查看瓦数独立于 TDP · 调节暂存，确认保存后应用'}}</span><span>{{saved?'配置已保存':'临时草稿'}}</span></footer>
  </main>
- <div v-if="confirmation" class="ts-dialog-shade"><section role="dialog" aria-modal="true" :aria-label="confirmation==='save'?'保存当前设置':'重置预设'" data-gp-modal data-gp-page-lock class="ts-confirm-dialog"><h2>{{confirmation==='save'?'保存当前设置':'重置当前供电侧预设'}}</h2><p>{{confirmation==='save'?'将临时调节保存到当前公用或游戏专属配置，并由原性能调度接口应用。':'只重置本窗口草稿，确认保存后才会写入正式设置。'}}</p><p v-if="source?.identity.scope==='dedicated'" class="ts-game-name">{{source.gameName||source.identity.exe}}</p><p v-if="error" role="alert">{{error}}</p><div><button ref="cancelButton" :disabled="busy" @click="closeConfirmation"><span class="controller-key" data-controller-key="B">B</span> 取消</button><button :disabled="busy" @click="confirmAction">{{busy?'正在处理…':'确认'}}</button></div></section></div>
- <div v-if="details" class="ts-dialog-shade"><section role="dialog" aria-modal="true" aria-label="TS 估算依据" data-gp-modal data-gp-page-lock class="ts-confirm-dialog"><h2>TS 估算依据</h2><p>GPU 沿用机型 TS 瓦数曲线，CPU 为独立子测试估算。不是硬件实跑，不执行小游戏、FPS 场景或第二套浮动 TDP 调度。</p><p>5–10W 共享曲线已按两端平缓衔接。258V/G3E 关核额外 GPU 正收益保留 20%；Z2E 按 Zen 5/Zen 5c 核心簇模型保留 GPU 优化幅度，CPU 调度恢复不超过 10%。这些系数属于模拟校准，关核仍损失多线程吞吐。</p><p>超线程仅修正支持 SMT 的核心容量，不直接提高 GPU 分数；无功耗配对标定时不填写实际节能百分比。395 从 13W 起，Deck 到 16W，G3E 35W 以上待标定。</p><button @click="details=false;focusEditor()"><span class="controller-key" data-controller-key="B">B</span> 返回</button></section></div>
+ <div v-if="confirmation" class="ts-dialog-shade"><section ref="confirmationPanel" role="dialog" aria-modal="true" :aria-label="confirmation==='save'?'保存当前设置':'重置预设'" data-gp-modal data-gp-page-lock class="ts-confirm-dialog"><h2>{{confirmation==='save'?'保存当前设置':'重置当前供电侧预设'}}</h2><p>{{confirmation==='save'?'将临时调节保存到当前公用或游戏专属配置，并由原性能调度接口应用。':'只重置本窗口草稿，确认保存后才会写入正式设置。'}}</p><p v-if="source?.identity.scope==='dedicated'" class="ts-game-name">{{source.gameName||source.identity.exe}}</p><p v-if="error" role="alert">{{error}}</p><div><button ref="cancelButton" :disabled="busy" data-key-feedback-own-cue @click="dismissFromClick"><span class="controller-key" data-controller-key="B">B</span> 取消</button><button :disabled="busy" data-key-feedback-own-cue @click="confirmAction">{{busy?'正在处理…':'确认'}}</button></div></section></div>
+ <div v-if="details" class="ts-dialog-shade"><section ref="detailsPanel" role="dialog" aria-modal="true" aria-label="TS 估算依据" data-gp-modal data-gp-page-lock class="ts-confirm-dialog"><h2>TS 估算依据</h2><p>GPU 沿用机型 TS 瓦数曲线，CPU 为独立子测试估算。不是硬件实跑，不执行小游戏、FPS 场景或第二套浮动 TDP 调度。</p><p>5–10W 共享曲线已按两端平缓衔接。258V/G3E 关核额外 GPU 正收益保留 20%；Z2E 按 Zen 5/Zen 5c 核心簇模型保留 GPU 优化幅度，CPU 调度恢复不超过 10%。这些系数属于模拟校准，关核仍损失多线程吞吐。</p><p>超线程仅修正支持 SMT 的核心容量，不直接提高 GPU 分数；无功耗配对标定时不填写实际节能百分比。395 从 13W 起，Deck 到 16W，G3E 35W 以上待标定。</p><button ref="detailsBack" data-key-feedback-own-cue @click="dismissFromClick"><span class="controller-key" data-controller-key="B">B</span> 返回</button></section></div>
 </div></Teleport>
 </template>

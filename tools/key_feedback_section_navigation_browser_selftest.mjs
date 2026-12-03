@@ -99,6 +99,96 @@ async function gyroFeedback(page,input,expected){
   assert.deepEqual(await input('back'),[],'A programmatic modal open cannot create a late closing cue');
   assert.equal(await modal.count(),0);
 }
+async function performanceSimulationFeedback(page,input,expected){
+  const entry=page.locator('[data-performance-simulation-entry]');
+  const workbench=page.getByRole('dialog',{name:'模拟测试/重置',exact:true});
+  const reset=workbench.getByRole('button',{name:'重置预设',exact:true});
+  const save=workbench.getByRole('button',{name:'保存当前设置',exact:true});
+  const detail=workbench.getByRole('button',{name:'查看估算依据'});
+  const writes=()=>page.evaluate(()=>window.__fixture.writes.length);
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const tdp=workbench.getByRole('slider',{name:'TDP',exact:true});
+  const before=await writes();
+  const confirmThrough=async(control,cues)=>{
+    await control.focus();
+    assert.deepEqual(await input('confirm'),cues);
+  };
+  await confirmThrough(entry,expected('ShowModal'));
+  await tdp.waitFor();
+  await confirmThrough(tdp,expected('DefaultOk'));
+  assert.deepEqual(await input('back'),[],'First B exits slider editing');
+  assert.equal(await workbench.count(),1);
+  const drop=workbench.locator('.dd-trigger:enabled').first();
+  await confirmThrough(drop,expected('DefaultOk'));
+  await page.getByRole('listbox').waitFor();
+  assert.deepEqual(await input('back'),expected('DefaultOk'),'Dropdown B cannot close the workbench');
+  assert.equal(await workbench.count(),1);
+  await confirmThrough(detail,expected('ShowModal'));
+  const details=workbench.getByRole('dialog',{name:'TS 估算依据'});
+  await details.waitFor();
+  assert.equal(await details.getByRole('button',{name:/返回/}).evaluate(el=>el===document.activeElement),true);
+  assert.deepEqual(await input('back'),expected('HideModal'));
+  assert.equal(await details.count(),0);
+  const sweep=workbench.getByRole('button',{name:'逐瓦播放'});
+  await confirmThrough(sweep,expected('ToggleOn'));
+  assert.equal(await sweep.getAttribute('aria-pressed'),'true');
+  await confirmThrough(sweep,expected('ToggleOff'));
+  await confirmThrough(workbench.locator('.row-watt:visible:not([aria-pressed="true"])').first(),expected('DefaultOk'));
+  await confirmThrough(workbench.locator('.row-watt[aria-pressed="true"]'),[]);
+  await confirmThrough(workbench.getByRole('button',{name:'固定当前为 A',exact:true}),expected('DefaultOk'));
+  const original=workbench.getByRole('button',{name:'原版 A',exact:true});
+  await confirmThrough(original,expected('DefaultOk'));
+  assert.equal(await original.count(),0);
+  await confirmThrough(reset,expected('ShowModal'));
+  const resetDialog=workbench.getByRole('dialog',{name:'重置预设'});
+  await resetDialog.waitFor();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await resetDialog.getByRole('button',{name:'确认',exact:true}).evaluate(el=>el===document.activeElement),true);
+  await input('confirm');
+  await resetDialog.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.equal(await writes(),before,'Reset and preview only change the draft');
+  await confirmThrough(save,expected('ShowModal'));
+  const saveDialog=workbench.getByRole('dialog',{name:'保存当前设置'});
+  await page.evaluate(()=>{window.__fixture.controls.ac.tdp+=1;});
+  await saveDialog.getByRole('button',{name:'确认',exact:true}).focus();
+  await input('confirm');
+  await saveDialog.getByRole('alert').filter({hasText:/正式供电、游戏或设置已变化/}).waitFor();
+  assert.deepEqual(await sounds(),[],'A refused save must not sound successful');
+  assert.equal(await writes(),before);
+  assert.deepEqual(await input('back',[2,2,9]),[]);
+  assert.equal(await saveDialog.count(),0);
+  const restore=workbench.getByRole('button',{name:'恢复当前',exact:true});
+  await restore.focus();
+  await input('confirm');
+  await page.waitForFunction(()=>window.__sectionFeedback.sounds.length===1);
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await confirmThrough(save,expected('ShowModal'));
+  await page.evaluate(()=>{window.__fixture.holdPerformanceWrite=true;});
+  await saveDialog.getByRole('button',{name:'确认',exact:true}).focus();
+  await input('confirm');
+  await page.waitForFunction(()=>typeof window.__fixture.resumePerformanceWrite==='function');
+  assert.equal(await writes(),before);
+  assert.deepEqual(await sounds(),[],'A pending save is not a success');
+  assert.deepEqual(await input('back'),[],'Busy B does not close either layer');
+  assert.equal(await saveDialog.count(),1);
+  await page.evaluate(()=>window.__fixture.resumePerformanceWrite());
+  await saveDialog.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.equal(await writes(),before+1);
+  assert.deepEqual(await input('back'),expected('HideModal'));
+  assert.equal(await workbench.count(),0);
+  assert.equal(await entry.evaluate(el=>el===document.activeElement),true);
+  await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  await entry.tap();
+  await workbench.waitFor();
+  assert.deepEqual(await sounds(),expected('ShowModal'));
+  const close=workbench.getByRole('button',{name:/关闭页面/});
+  await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  await close.tap();
+  assert.equal(await workbench.count(),0);
+  assert.deepEqual(await sounds(),expected('HideModal'));
+}
 async function profileRemovalFeedback(page,input,expected,trigger){
   const dialog=page.getByRole('dialog',{name:'解除专属游戏模式'});
   const cancel=dialog.getByRole('button',{name:/取消/});
@@ -260,7 +350,7 @@ async function customTouchSwitches(page,input,expected,power){
 let browser;
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/button-mapping'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top']]){
+  for(const height of [720,800])for(const [route,mode] of [['/button-mapping'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','simulation']]){
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];
@@ -268,7 +358,7 @@ try{
     page.setDefaultTimeout(8000);
     try{
       const controller=route==='/button-mapping';
-      const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:mode?'dedicated':'global'});
+      const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:mode&&mode!=='simulation'?'dedicated':'global'});
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
       await page.goto(`http://127.0.0.1:${server.address().port}/product.html?${params}`);
       await page.waitForFunction(()=>window.__previewReady);
@@ -297,7 +387,8 @@ try{
           await page.locator('[data-gp-game-quick-menu]').waitFor();
         }
         const trigger=mode==='top'?page.getByRole('button',{name:'删除当前游戏专属配置'}):page.locator('[data-performance-remove]');
-        await profileRemovalFeedback(page,input,expected,trigger);
+        if(mode==='simulation')await performanceSimulationFeedback(page,input,expected);
+        else await profileRemovalFeedback(page,input,expected,trigger);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
         cases.push(name);

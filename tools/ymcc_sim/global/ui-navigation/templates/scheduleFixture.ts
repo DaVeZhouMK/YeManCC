@@ -16,6 +16,7 @@ export async function getContinuousPerformanceSnapshot(scope='global', editSide)
  return {side,actualSide:f.side,gameName:entry?.displayName,bank,controls:copy(controls),frameRates:copy(frames),coreGroups:f.hybrid?[{label:'大核',physical:3,logical:6},{label:'小核',physical:5,logical:10}]:[],hybrid:f.hybrid,smtAvailable:true,hyperThreadMode:f.smt,configured:true,hardwareMinimum:2,hardwareMaximum:150,identity:{scope:owner,followEffective:scope==='effective',side,actualSide:f.side,exe:key(f.game),pid:f.game?.pid||0,processCreated:f.game?.processCreated||'',generation:1,revision:JSON.stringify([bank,frames[side],f.smt,owner==='dedicated'?entry?.enabled:true])}};
 }
 export async function updateContinuousPerformanceControls(identity,patch) {
+ if(fixture().holdPerformanceWrite)await new Promise<void>(resolve=>{fixture().resumePerformanceWrite=resolve;});
  const f=fixture(),current=await getContinuousPerformanceSnapshot(identity.followEffective?'effective':identity.scope,identity.side);
  if(identity.revision!==current.identity.revision||identity.scope!==current.identity.scope)throw Error('当前编辑对象已变化');
  const controls=identity.scope==='dedicated'?f.dedicatedControls:f.controls,frames=identity.scope==='dedicated'?f.dedicatedFrames:f.frames;
