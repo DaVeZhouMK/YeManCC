@@ -4,7 +4,7 @@
 import { performancePanelTarget } from './performanceNavigation';
 import { EDIT_REPEAT_BASE_MS, editRepeatInterval } from './sliderRepeat';
 import { emitNativeEvent } from '@/bridge/ipc';
-import { acceptKeyFeedbackConfirm, captureKeyFeedbackPower, sendKeyFeedback, withKeyFeedbackInputPower } from '@/bridge/keyFeedback';
+import { acceptKeyFeedbackConfirm, captureKeyFeedbackInputPresentation, captureKeyFeedbackPower, sendKeyFeedback, withKeyFeedbackInputPower } from '@/bridge/keyFeedback';
 import { watchMouseModeState } from '@/bridge/mouseModeState';
 import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle,
   requestSharedPowerLifecycleReconcile, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
@@ -340,6 +340,7 @@ if (typeof window !== 'undefined') {
     // re-check it at execution time so a stale semantic action cannot run
     // after ownership has been revoked.
     const admission = inputOwnerRuntime.semanticAction();
+    const feedbackPresentation = captureKeyFeedbackInputPresentation();
     publishOwnerTrace();
     if (traceable) traceNativeGamepadAction('entry-pass', action, uiSeq, prov, { admissionEpoch: admission.epoch });
     enqueueGamepadTaskDetached(() => {
@@ -382,7 +383,7 @@ if (typeof window !== 'undefined') {
         ? {repeat:e.detail.repeat,heldMs:typeof e.detail.heldMs==='number'?e.detail.heldMs:0} : undefined,
         action === 'page-prev' || action === 'page-next' ? nativeUiActionLink(uiSeq, prov) : undefined,
         action === 'confirm' && e.detail.repeat === false && prov.keyFeedbackConfirm === true
-          ? () => acceptKeyFeedbackConfirm(uiSeq, prov) : undefined));
+          ? () => acceptKeyFeedbackConfirm(uiSeq, prov) : undefined), feedbackPresentation);
     });
   }) as EventListener);
   window.addEventListener('ipc:gamepad.input-owner', ((e: CustomEvent<{ owner?: string }>) => {

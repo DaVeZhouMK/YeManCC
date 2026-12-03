@@ -45,7 +45,10 @@ let windowEpoch = '';
 
 function observeWindowEpoch(epoch: unknown): void {
   if (typeof epoch !== 'string' || !/^[1-9]\d{0,19}$/.test(epoch)) return;
-  if (epoch.length > windowEpoch.length || (epoch.length === windowEpoch.length && epoch > windowEpoch)) windowEpoch = epoch;
+  if (epoch.length > windowEpoch.length || (epoch.length === windowEpoch.length && epoch > windowEpoch)) {
+    windowEpoch = epoch;
+    if (!overlaySession) ++presentation;
+  }
 }
 
 if (typeof window !== 'undefined') {
@@ -92,9 +95,14 @@ export function sameKeyFeedbackScope(a: KeyFeedbackScope | null, b: KeyFeedbackS
 // Semantic gamepad tasks may run after the Native press that queued them.
 // A stale feedback stamp must not stop the business action from navigating.
 let inputPower: KeyFeedbackScope | null | undefined;
-export function withKeyFeedbackInputPower(stamp: unknown, inputOverlay: unknown, action: () => void): void {
+export function captureKeyFeedbackInputPresentation(): number | null {
+  return soundAllowed ? presentation : null;
+}
+
+export function withKeyFeedbackInputPower(stamp: unknown, inputOverlay: unknown, action: () => void,
+  received = captureKeyFeedbackInputPresentation()): void {
   const previous = inputPower;
-  const current = soundAllowed ? feedbackPower() : null;
+  const current = soundAllowed && received === presentation ? feedbackPower() : null;
   inputPower = current && Array.isArray(stamp) && stamp.length === 3 &&
     current[0] === stamp[0] && current[1] === stamp[1] && current[2] === stamp[2] &&
     (current[3] ? current[3] === inputOverlay : inputOverlay === undefined) ? current : null;
@@ -130,14 +138,18 @@ export function feedbackOnChange<T>(event: MouseEvent, cue: 'ChangeTabs' | 'Inne
   const power = captureKeyFeedbackActivationPower(event);
   if (!power || read() === expected) return apply();
   const target = event.currentTarget as HTMLElement;
-  const finish = () => {
-    if (target.isConnected && read() === expected) {
+  const finish = (delayed = false) => {
+    if (target.isConnected && read() === expected && (!delayed || visibleFeedbackTarget(target))) {
       sendKeyFeedback(cue === 'switch' ? expected ? 'ToggleOn' : 'ToggleOff' : cue, target, power);
     }
   };
   const pending = apply();
-  if (pending) return pending.then(finish);
+  if (pending) return pending.then(() => finish(true));
   finish();
+}
+
+function visibleFeedbackTarget(target: HTMLElement): boolean {
+  return target.getClientRects().length > 0 && getComputedStyle(target).visibility === 'visible';
 }
 
 export function feedbackOnSwitch(event: MouseEvent, expected: boolean, read: () => boolean,
@@ -149,7 +161,7 @@ export function feedbackOnSwitch(event: MouseEvent, expected: boolean, read: () 
     if (!pending) return;
     pending = false;
     void nextTick(() => {
-      if (target.isConnected && !target.closest('[hidden], [inert], [aria-hidden="true"]') && read() === expected)
+      if (target.isConnected && read() === expected && visibleFeedbackTarget(target))
         sendKeyFeedback(expected ? 'ToggleOn' : 'ToggleOff', target, power);
     });
   });

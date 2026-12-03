@@ -131,27 +131,28 @@ let feedbackOpenGeneration = 0;
 function openMenu(fromGamepad = false, power: FeedbackPower = null) {
   if (props.disabled || open.value) return;
   computePosition();
-  // modelValue 不在选项中时（selectedIndex=-1）不高亮任何项，避免误导
-  highlight.value = Math.max(0, selectedIndex.value);
+  const selected = selectedIndex.value;
+  highlight.value = selected >= 0 && !props.options[selected].disabled
+    ? selected : props.options.findIndex(option => !option.disabled);
   open.value = true;
   const generation = ++feedbackOpenGeneration;
   nextTick(() => {
-    const el = menuEl.value?.querySelector<HTMLElement>('[data-hl="true"]');
+    const menu = menuEl.value;
+    const el = menu?.querySelector<HTMLElement>('[data-hl="true"]:not(:disabled)');
     // 焦点落到高亮项：手柄 A 打开菜单后可直接 A 确认 / B 取消 / 上下移动（与鼠标菜单一致）
-    if (!open.value || !el || generation !== feedbackOpenGeneration) return;
+    if (!open.value || !menu || generation !== feedbackOpenGeneration) return;
     feedbackOpenPower = power;
     if (power) sendKeyFeedback('DefaultOk', triggerEl.value, power);
+    // With no enabled option, keep the trigger as the A/B anchor.
+    if (!el) return;
     if (fromGamepad) focusGamepadElement(el);
     else {
       // Reveal the selected option inside its popup only. Native
       // scrollIntoView also scrolls clipped shell/underlying page ancestors.
-      const menu = menuEl.value;
-      if (menu) {
-        const r = el.getBoundingClientRect(), box = menu.getBoundingClientRect();
-        const scale = box.height / menu.offsetHeight || 1;
-        if (r.top < box.top) menu.scrollTop += (r.top - box.top) / scale;
-        else if (r.bottom > box.bottom) menu.scrollTop += (r.bottom - box.bottom) / scale;
-      }
+      const r = el.getBoundingClientRect(), box = menu.getBoundingClientRect();
+      const scale = box.height / menu.offsetHeight || 1;
+      if (r.top < box.top) menu.scrollTop += (r.top - box.top) / scale;
+      else if (r.bottom > box.bottom) menu.scrollTop += (r.bottom - box.bottom) / scale;
       el.focus({ preventScroll: true });
     }
   });
@@ -246,11 +247,12 @@ function move(dir: 1 | -1, gamepad = false) {
   const n = props.options.length;
   if (n === 0) return; // 选项为空：不导航，避免除零/越界（2026-08-05 修复）
   // 选项列表在打开期间可能被父组件改短：先钳到合法范围再取模，避免指向陈旧下标
-  let i = Math.max(0, Math.min(n - 1, highlight.value));
+  let i = highlight.value < 0 ? (dir === 1 ? n - 1 : 0) : Math.min(n - 1, highlight.value);
   for (let k = 0; k < n; k++) {
     i = (i + dir + n) % n;
     if (!props.options[i].disabled) break;
   }
+  if (props.options[i].disabled) return;
   highlight.value = i;
   const el = menuEl.value?.querySelectorAll<HTMLElement>('.dd-option')[i];
   if (el) {
@@ -298,7 +300,7 @@ function onMenuKey(e: KeyboardEvent) {
 
 // ── 手柄 B 键：菜单打开时拦截返回，关闭菜单并把焦点交还触发器 ──
 function onGpBack(e: Event) {
-  if (open.value) {
+  if (open.value && !e.defaultPrevented) {
     e.preventDefault();
     closeMenuFromInput(captureKeyFeedbackGamepadPower());
     restoreTriggerFocus();
@@ -416,7 +418,7 @@ function onGpNav(e: Event) {
             :aria-selected="o.value === modelValue"
             :disabled="o.disabled"
             :aria-disabled="o.disabled || undefined"
-            @mouseenter="highlight = i"
+            @mouseenter="!o.disabled && (highlight = i)"
             @click="select(i, captureKeyFeedbackActivationPower($event))"
           >
             <span class="dd-opt-label">
