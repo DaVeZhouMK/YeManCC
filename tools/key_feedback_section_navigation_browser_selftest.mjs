@@ -28,6 +28,109 @@ const server=createServer((request,response)=>{
 });
 await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
 const cases=[],failures=[];
+async function customTouchSwitches(page,input,expected,power){
+  const master=page.getByRole('switch',{name:'自定义触摸按键',exact:true});
+  const pad=page.getByRole('switch',{name:'触摸手柄按键',exact:true});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const reads=()=>page.evaluate(()=>structuredClone(window.__customTouchMemory.config));
+  const writes=()=>page.evaluate(()=>window.__customTouchMemory.writes.length);
+  const ready=()=>page.waitForFunction(()=>document.querySelector('[role="switch"][aria-label="触摸手柄按键"]:enabled'));
+  const holdReply=()=>page.evaluate(()=>{
+    window.__customTouchMemory.nextSet=commit=>new Promise(resolve=>{
+      const reply=commit();
+      window.__releaseCustomTouchReply=()=>{delete window.__releaseCustomTouchReply;resolve(reply);};
+    });
+  });
+  const release=()=>page.evaluate(()=>window.__releaseCustomTouchReply());
+  const before=await writes();
+  await master.focus();
+  await input('confirm');
+  await ready();
+  assert.equal((await reads()).enabled,false);
+  assert.equal(await writes(),before+1);
+  assert.deepEqual(await sounds(),expected('ToggleOff'),'Gamepad saved the switch but did not send one ToggleOff');
+
+  await clear();
+  await holdReply();
+  await master.tap();
+  await page.waitForFunction(()=>typeof window.__releaseCustomTouchReply==='function');
+  assert.equal(await master.getAttribute('aria-checked'),'true');
+  assert.deepEqual(await sounds(),[],'A broadcast is not a write acknowledgement');
+  await release();
+  await ready();
+  assert.deepEqual(await sounds(),expected('ToggleOn'));
+
+  await clear();
+  await page.evaluate(()=>{window.__customTouchMemory.config.template='xbox';});
+  await pad.tap();
+  await ready();
+  assert.match(await page.getByRole('alert').textContent(),/配置已变化/);
+  assert.equal(await page.getByRole('button',{name:'Xbox 按键模板'}).getAttribute('aria-pressed'),'true');
+  assert.equal(await writes(),before+2);
+  assert.deepEqual(await sounds(),[]);
+
+  for(const ok of [true,false]){
+    await clear();
+    await page.evaluate(ok=>{
+      const memory=window.__customTouchMemory;
+      memory.nextSet=async commit=>{
+        if(!ok)return commit({ok:false,reason:'native-custom-touch-failed'});
+        return {ok:true,scope:'global',settingsSaved:true,config:structuredClone(memory.config)};
+      };
+    },ok);
+    await pad.tap();
+    await ready();
+    assert.deepEqual(await sounds(),[],ok?'A mismatched acknowledgement must not play':'A failed application must not play');
+    if(!ok)assert.match(await page.getByRole('alert').textContent(),/窗口未能应用/);
+  }
+  assert.equal((await reads()).gamepad,true);
+  assert.equal(await writes(),before+3);
+
+  await clear();
+  await holdReply();
+  await pad.tap();
+  await page.waitForFunction(()=>typeof window.__releaseCustomTouchReply==='function');
+  await page.evaluate(()=>{
+    const memory=window.__customTouchMemory;
+    memory.config.gamepad=true;
+    memory.config.template='ps5';
+    window.__emitNativeEvent('customTouch.updated',{ok:true,scope:'global',config:structuredClone(memory.config)});
+  });
+  await release();
+  await ready();
+  assert.equal(await pad.getAttribute('aria-checked'),'true');
+  assert.equal(await page.getByRole('button',{name:'PS 按键模板'}).getAttribute('aria-pressed'),'true');
+  assert.deepEqual(await sounds(),[],'A superseded value must not be restored or confirmed');
+
+  await clear();
+  await holdReply();
+  await pad.tap();
+  await page.waitForFunction(()=>typeof window.__releaseCustomTouchReply==='function');
+  await page.evaluate(()=>{
+    const state={...window.__uiPowerFixture.state,generation:4,suspendSerial:3,
+      observedNotificationSequence:12,publicationRevision:12};
+    window.__uiPowerFixture.state=state;
+    window.__emitNativeEvent('power.lifecycleChanged',state);
+  });
+  await page.waitForFunction(()=>window.__sectionFeedback.scope()?.[0]===4);
+  await release();
+  await ready();
+  assert.equal((await reads()).gamepad,false);
+  assert.deepEqual(await sounds(),[],'An acknowledgement in a later power generation must not play');
+  await page.evaluate(()=>{window.__customTouchMemory.nextSet=async commit=>{
+    const reply=commit(undefined,false);
+    await new Promise(requestAnimationFrame);
+    return reply;
+  };});
+  await pad.tap();
+  await ready();
+  assert.equal(await writes(),before+6);
+  assert.deepEqual(await sounds(),[{cue:'ToggleOn',document:'section-feedback',power:[4,3,12]}],
+    'A successful acknowledgement without a broadcast must still play');
+  // Use the fresh generation for the caller's remaining navigation checks.
+  power.splice(0,power.length,4,3,12);
+}
 let browser;
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
@@ -121,6 +224,7 @@ try{
         await page.waitForFunction(()=>window.__customTouchMemory.writes.length===1);
         assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds),expected('DefaultOk'));
         assert.equal(await page.evaluate(()=>window.__customTouchMemory.config.keys.at(-1).keys[0].code),'KeyF');
+        await customTouchSwitches(page,input,expected,power);
         await within.focus();
       }
       assert.equal(await active(within),true);

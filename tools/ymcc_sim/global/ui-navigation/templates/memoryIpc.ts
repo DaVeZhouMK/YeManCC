@@ -4,10 +4,12 @@ export class IpcTimeoutError extends Error {
   constructor(readonly command:string) { super(`IPC command timed out: ${command}`); }
 }
 import {screenTouchpadDefaults,validateScreenTouchpadPatch,screenTouchpadProfile} from '@/bridge/screenTouchpads';
-import {customTouchDefaults,validCustomTouch} from '@/bridge/customTouch';
+import {customTouchDefaults,validCustomTouch,type CustomTouchState} from '@/bridge/customTouch';
+type CommitCustomTouch=(result?:Pick<CustomTouchState,'ok'|'reason'>,publish?:boolean)=>CustomTouchState;
 const customTouchMemory={config:customTouchDefaults(),editing:false,writes:[] as any[],failNext:false,
+ nextSet:undefined as ((commit:CommitCustomTouch)=>Promise<CustomTouchState>)|undefined,
  finish(positions:Record<string,Record<string,{x:number;y:number}>>={},save=true){if(save){this.config.positions=structuredClone(positions);this.writes.push(structuredClone(this.config));}this.editing=false;emitNativeEvent('customTouch.updated',customTouchRead());}};
-function customTouchRead(){return {ok:true,scope:'global',config:structuredClone(customTouchMemory.config),editing:customTouchMemory.editing,outputReady:true,settingsSaved:false};}
+function customTouchRead():CustomTouchState{return {ok:true,scope:'global',config:structuredClone(customTouchMemory.config),editing:customTouchMemory.editing,outputReady:true,settingsSaved:false};}
 (window as any).__customTouchMemory=customTouchMemory;
 // Opt-in single-owner window-width boundary; all other scenes retain browser mode.
 const nativeWidthSeed=new URLSearchParams(location.search).get('nativeWidth')==='1';
@@ -177,7 +179,11 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='customTouch.set'){
   if(customTouchMemory.failNext){customTouchMemory.failNext=false;return {...customTouchRead(),ok:false,settingsSaved:false,reason:'settings-write-failed'};}
   if(customTouchMemory.editing||!validCustomTouch(args.config)||JSON.stringify(args.expected)!==JSON.stringify(customTouchMemory.config))return {...customTouchRead(),ok:false,reason:'custom-touch-settings-conflict'};
-  customTouchMemory.config=structuredClone(args.config);customTouchMemory.writes.push(structuredClone(args.config));const value={...customTouchRead(),settingsSaved:true};emitNativeEvent('customTouch.updated',value);return value;
+  const commit:CommitCustomTouch=(result,publish=true)=>{
+   customTouchMemory.config=structuredClone(args.config);customTouchMemory.writes.push(structuredClone(args.config));const value={...customTouchRead(),...result,settingsSaved:true};if(publish)emitNativeEvent('customTouch.updated',value);return value;
+  };
+  const nextSet=customTouchMemory.nextSet;customTouchMemory.nextSet=undefined;
+  return nextSet?nextSet(commit):commit();
  }
  if(cmd==='customTouch.edit'){customTouchMemory.editing=args.action==='begin';const value=customTouchRead();emitNativeEvent('customTouch.updated',value);return value;}
  if(cmd==='lossless.watch')return true;
