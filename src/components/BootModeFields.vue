@@ -26,7 +26,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
     (event: 'change', value: BootConfig): void;
-    (event: 'shared-apps'): void;
+    (event: 'shared-apps', activation: MouseEvent): void;
 }>();
 const data = computed<any>(() => {
     if (props.module === 'performance') return { ...props.value, controls: normalizeContinuousControls(props.value.controls) };
@@ -225,7 +225,7 @@ onBeforeUnmount(() => {
  </div>
  <p v-if="module==='gyro'&&isSteamControlledGyro(data.motion)" class="boot-field-note">触发与输出交由 Steam 设置，本地映射已关闭。</p>
  <p v-if="module==='display'&&data.brightness==null" class="boot-field-note">当前亮度尚未读取；调整目标值后才会写入草稿。</p>
- <template v-if="module==='softwareLaunch'"><div class="boot-app-list"><Toggle v-for="app in apps" :key="app.path" :model-value="Array.isArray(data.paths)&&data.paths.includes(app.path)" :label="app.name" :disabled="disabled" @update:model-value="toggleApp(app.path)"/></div><button class="boot-action" :disabled="disabled" @click="emit('shared-apps')">管理全局快捷应用</button></template>
+ <template v-if="module==='softwareLaunch'"><div class="boot-app-list"><Toggle v-for="app in apps" :key="app.path" :model-value="Array.isArray(data.paths)&&data.paths.includes(app.path)" :label="app.name" :disabled="disabled" @update:model-value="toggleApp(app.path)"/></div><button class="boot-action" :disabled="disabled" data-key-feedback-own-cue @click="emit('shared-apps', $event)">管理全局快捷应用</button></template>
  </div>
 </template>
 <style scoped>

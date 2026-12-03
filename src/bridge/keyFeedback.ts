@@ -134,9 +134,9 @@ export function sendKeyFeedback(cue: KeyFeedbackCue, target?: Element | null, or
 }
 
 /** Explicit B return only; callers resolve the section and defer to modal owners. */
-export function feedbackOnGamepadReturn(target: HTMLElement | null, focus: (target: HTMLElement) => boolean): void {
+export function feedbackOnGamepadReturn(target: HTMLElement | null, focus: (target: HTMLElement) => boolean,
+  power = captureKeyFeedbackGamepadPower()): void {
   if (!target || target === document.activeElement) return;
-  const power = captureKeyFeedbackGamepadPower();
   if (focus(target) && power && !target.closest('[aria-disabled="true"], [data-gp-disable-nav-sounds]')) {
     sendKeyFeedback('BasicNav', target, power);
   }

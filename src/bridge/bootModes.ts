@@ -2087,7 +2087,8 @@ export async function addBootSharedApplication(name: string, path: string): Prom
         throw Error('请选择有效的本地应用路径');
     await updateSettings(settings => {
         const apps = Array.isArray(settings.quickApps.apps) ? settings.quickApps.apps : [];
-        if (!apps.some((item: any) => applicationKey(String(item.path)) === applicationKey(cleanPath)))
-            settings.quickApps = { ...settings.quickApps, apps: [...apps, { id: crypto.randomUUID(), name: cleanName, path: cleanPath }] };
+        if (apps.some((item: any) => applicationKey(String(item.path)) === applicationKey(cleanPath)))
+            throw Error('该应用已在全局快捷应用库中，请直接选择联动。');
+        settings.quickApps = { ...settings.quickApps, apps: [...apps, { id: crypto.randomUUID(), name: cleanName, path: cleanPath }] };
     });
 }

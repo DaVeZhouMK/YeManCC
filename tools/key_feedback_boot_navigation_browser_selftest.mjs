@@ -27,7 +27,7 @@ let browser;
 try {
   browser = await chromium.launch({ channel:'msedge', headless:true });
   for (const height of [720,800]) {
-    const page = await browser.newPage({ viewport:{ width:1280,height } });
+    const page = await browser.newPage({ viewport:{ width:1280,height },hasTouch:true });
     page.setDefaultTimeout(5000);
     page.on('pageerror', error => errors.push(error.message));
     await page.route('**/*', route => route.request().url().startsWith(origin+'/') || route.request().url().startsWith('data:') ? route.continue() : route.abort());
@@ -42,15 +42,14 @@ try {
     const track = () => page.evaluate(() => window.__bootMemory.nativeCalls.filter(call=>call.op==='event.keyFeedback.sound').map(call=>call.value));
     const focus = control => control.evaluate(el => window.__bootGamepad.focus(el));
     const active = control => control.evaluate(el => document.activeElement===el);
-    async function action(key, expected) {
+    async function expects(run, expected, label) {
       const before = (await track()).length;
-      await page.evaluate(async key => {
-        window.__bootFeedback.command(key);
-        await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-      },key);
+      await run();
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
       const requests = (await track()).slice(before);
-      assert.deepEqual(requests, expected ? [{cue:expected,document:'boot-feedback',power:[2,0,0]}] : [], `${height} ${key}`);
+      assert.deepEqual(requests, expected ? [{cue:expected,document:'boot-feedback',power:[2,0,0]}] : [], `${height} ${label}`);
     }
+    const action=(key,expected)=>expects(()=>page.evaluate(key=>window.__bootFeedback.command(key),key),expected,key);
 
     const category = name => workbench.locator(`[data-boot-category="${name}"]`);
     await category('input').click();
@@ -75,9 +74,86 @@ try {
     await action('confirm','InnerTabs'); assert.equal(await ac.getAttribute('aria-pressed'),'true');
     assert.deepEqual(await page.evaluate(()=>window.__bootMemory.document),baseline);
     cases.push({height, path:'AC/DC forward and reverse; A switches only the draft view'});
+
+    await category('optimization').tap();
+    const libraryEntry=workbench.getByRole('button',{name:'管理全局快捷应用',exact:true});
+    const library=page.getByRole('dialog',{name:'全局快捷应用库',exact:true});
+    await focus(libraryEntry);
+    await action('confirm','ShowModal');
+    await library.waitFor();
+    await action('back','HideModal');
+    assert.equal(await library.count(),0);
+    assert.equal(await active(libraryEntry),true);
+    await expects(()=>libraryEntry.tap(),'ShowModal','touch opens application library');
+    await expects(()=>library.getByRole('button',{name:'返回',exact:true}).tap(),'HideModal','touch cancels application library');
+    assert.equal(await active(libraryEntry),true);
+    await expects(()=>libraryEntry.evaluate(el=>el.click()),null,'programmatic opens stay silent');
+    await action('back',null);
+    assert.equal(await library.count(),0);
+
+    await action('confirm','ShowModal');
+    const name=library.getByRole('textbox',{name:'应用名称'}), appPath=library.getByRole('textbox',{name:'应用路径'});
+    const add=library.getByRole('button',{name:'添加到全局应用库',exact:true});
+    await name.fill('Fixture App');
+    await appPath.fill('C:\\Fixture\\App.exe');
+    await page.evaluate(()=>window.__bootMemory.apps.push({name:'External Winner',path:'c:/fixture/app.exe'}));
+    await focus(add);
+    await action('confirm',null);
+    assert.match(await library.getByRole('alert').textContent(),/已在全局快捷应用库/);
+    assert.equal(await page.evaluate(()=>window.__bootMemory.apps.filter(app=>app.name==='Fixture App').length),0);
+    await appPath.fill('C:\\Fixture\\Other.exe');
+    await focus(add);
+    await action('confirm','DefaultOk');
+    assert.equal(await library.count(),0);
+    assert.equal(await page.evaluate(()=>window.__bootMemory.apps.filter(app=>app.name==='Fixture App').length),1);
+    assert.deepEqual(await page.evaluate(()=>window.__bootMemory.document),baseline,'Adding to the app library must not select a boot mode');
+    cases.push({height,path:'shared app modal: trusted A and touch, silent programmatic path, conflict, matching success'});
+
+    await workbench.locator('[data-boot-close]').tap();
+    await workbench.waitFor({state:'detached'});
+    const boot=page.getByRole('button',{name:'设为开机模式',exact:true});
+    const writes=()=>page.evaluate(()=>window.__bootMemory.calls.filter(call=>call.op==='choose').length);
+    const count=await writes();
+    await focus(boot);
+    await action('confirm','DefaultOk');
+    assert.equal(await writes(),count+1);
+    assert.equal(await page.evaluate(()=>window.__bootMemory.document.bootEnabled),true);
+    cases.push({height,path:'production no-notice branch: next-boot choice confirms one successful save'});
+
+    // The current product probe returns no rows. Exercise the retained UI branch with a memory-only disconnected response.
+    await page.evaluate(()=>{window.__bootMemory.connections=[{label:'Steam',connected:false}];});
+    await focus(boot);
+    await action('confirm','ShowModal');
+    const notice=page.getByRole('dialog',{name:'连接状态',exact:true});
+    const mute=notice.getByRole('checkbox',{name:'本次不再提示'});
+    await focus(mute);
+    await action('confirm','ToggleOn');
+    assert.equal(await mute.isChecked(),true);
+    await expects(()=>mute.tap(),'ToggleOff','touch disables mute');
+    await action('back','HideModal');
+    assert.equal(await writes(),count+1);
+    assert.equal(await active(boot),true);
+    await action('confirm','ShowModal');
+    await focus(notice.getByRole('button',{name:'仍保存开机模式'}));
+    await action('confirm','DefaultOk');
+    assert.equal(await notice.count(),0);
+    assert.equal(await writes(),count+2);
+    cases.push({height,path:'fixture-only disconnected branch: no save on close, switch sounds, one save cue without close cue'});
     await page.close();
   }
   assert.deepEqual(errors,[]);
+  const settingsBefore=structuredClone(runtime.ports.settings);
+  let storedWrites=0;
+  runtime.ports.hooks.settingsWrite=()=>{storedWrites++;};
+  await assert.rejects(runtime.boot.addBootSharedApplication('Conflicting App','C:\\FIXTURE\\App.exe'),/已在全局快捷应用库/);
+  assert.equal(storedWrites,0);
+  assert.deepEqual(runtime.ports.settings,settingsBefore);
+  await runtime.boot.addBootSharedApplication('New App','C:\\Fixture\\New.exe');
+  assert.equal(storedWrites,1);
+  assert.deepEqual(runtime.ports.settings.quickApps.apps.slice(0,-1),settingsBefore.quickApps.apps);
+  assert.equal(runtime.ports.settings.quickApps.apps.at(-1).path,'C:\\Fixture\\New.exe');
+  assert.deepEqual({...runtime.ports.settings,quickApps:settingsBefore.quickApps},settingsBefore);
+  cases.push({path:'actual boot bridge rejects a normalized duplicate inside the transaction; unique add touches only quickApps'});
   console.log(JSON.stringify({passed:cases.length}));
 } finally {
   await browser?.close();

@@ -19,8 +19,12 @@ export async function loadBootModes(options:any={}){const captured=options.overv
 export async function saveBootModes(draft:any,expected=draft.revision,_initialSource?:unknown,origin?:BootModeDocument){memory.calls.push({op:'save',expected,revision:document.revision});if(memory.holdNextSave){memory.holdNextSave=false;await new Promise<void>(resolve=>memory.releaseSave=resolve);memory.releaseSave=null;}if(memory.failNextSave){memory.failNextSave=false;throw new Error('fixture save failure');}if(!origin||origin.revision!==expected||expected!==document.revision||!sameBootModeEditableContent(origin,document))throw new Error('fixture revision conflict');document={...copy(draft),current:document.current,boot:document.boot,bootEnabled:document.bootEnabled,activeSnapshot:copy(document.activeSnapshot),revision:document.revision+1};return copy(document);}
 export async function chooseBootMode(id:any,draft:any,enabled=true){if(draft.revision!==document.revision)throw new Error('fixture revision conflict');memory.calls.push({op:'choose',id,enabled});document={...copy(draft),current:document.current,activeSnapshot:copy(document.activeSnapshot),boot:id,bootEnabled:enabled,revision:document.revision+1};delete document.bootNotice;if(memory.nextBootNotice){document.bootNotice=memory.nextBootNotice;memory.nextBootNotice='';}return copy(document);}
 export async function applyBootMode(id:any,draft:any,options:any={}){memory.applyAttempts.push({id,startup:options?.startup});if(options?.startup!==true)throw new Error('模式仅在重启后的下次开机应用');if(draft.revision!==document.revision)throw new Error('fixture revision conflict');memory.calls.push({op:'apply',id});document={...copy(draft),current:id,revision:document.revision+1};return {document:copy(document),receipt:{mode:id,applied:[],skipped:[],pending:[]}};}
-export async function bootModeConnections(_id:string){return [];}
-export async function addBootSharedApplication(name:string,path:string){apps.push({name,path});}
+export async function bootModeConnections(_id:string){memory.connectionQueries++;return copy(memory.connections);}
+export async function addBootSharedApplication(name:string,path:string){
+ const key=(value:string)=>value.trim().replace(/\//g,'\\').toLowerCase();
+ if(apps.some(app=>key(app.path)===key(path)))throw Error('该应用已在全局快捷应用库中，请直接选择联动。');
+ apps.push({name,path});
+}
 
 export async function readBootModeSupport(category?:string){
  memory.supportReads.push(category||'all');

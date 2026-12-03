@@ -143,6 +143,7 @@ try{
     try{
       const controller=route==='/button-mapping';
       const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:'global'});
+      if(!controller)params.set('steamMouseSeed','standard');
       await page.goto(`http://127.0.0.1:${server.address().port}/product.html?${params}`);
       await page.waitForFunction(()=>window.__previewReady);
       await page.evaluate(()=>{
@@ -234,6 +235,29 @@ try{
       await second.tap();
       assert.equal(await second.getAttribute('aria-pressed'),'true');
       assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds),expected('InnerTabs'));
+      if(!controller){
+        await first.tap();
+        const add=page.locator('[data-mouse-add="blacklist"]');
+        const editor=page.locator('.mouse-rule-editor');
+        await page.waitForFunction(()=>document.querySelector('[data-mouse-add="blacklist"]:enabled')).catch(async error=>{
+          const state=await page.evaluate(()=>({panel:document.querySelector('.touch-mouse-page')?.dataset.touchMousePanel,
+            persona:document.querySelector('.touch-mouse-persona')?.textContent,hints:[...document.querySelectorAll('.mouse-settings-hint')].map(el=>el.textContent),power:window.__uiPowerState()}));
+          throw new Error(`Mouse editor unavailable: ${JSON.stringify(state)}`,{cause:error});
+        });
+        const rules=()=>page.evaluate(()=>window.__fixture.mouseRules??{blacklist:[],whitelist:[]});
+        const before=await rules();
+        await add.focus();
+        assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+        await editor.locator('input').fill('uncommitted.exe');
+        assert.deepEqual(await input('back'),expected('BasicNav'),'Inline editor B owns exactly one return cue');
+        assert.equal(await editor.count(),0);
+        assert.equal(await active(add),true);
+        assert.deepEqual(await rules(),before);
+        assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+        assert.deepEqual(await input('back',[2,2,9]),[],'Old B may collapse the editor, but must not play');
+        assert.equal(await editor.count(),0);
+        assert.equal(await active(add),true);
+      }
       assert.deepEqual(errors,[]);
       assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
       cases.push(name);

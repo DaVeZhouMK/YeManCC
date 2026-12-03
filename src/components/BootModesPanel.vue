@@ -3,7 +3,7 @@
 let mutedThisSession = false;
 </script>
 <script setup lang="ts">
-import { feedbackOnChange } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, feedbackOnSwitch, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import BootModePreview from './BootModePreview.vue';
 import '@/styles/bootModeGlow.css';
 import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue';
@@ -26,6 +26,9 @@ const mute = ref(false), pendingMode = ref<BootModeId>('global');
 const appDialog = ref(false), appName = ref(''), appPath = ref(''), dialogError = ref('');
 const dialog = ref<HTMLElement | null>(null);
 const modalOpen = computed(() => !!connections.value || appDialog.value);
+const noticeFeedback = createPopupKeyFeedback();
+let noticeOrigin: KeyFeedbackScope | null = null;
+let noticeOpener: HTMLElement | null = null;
 const snapshot = computed(() => documentState.value ? resolveBootMode(documentState.value, selected.value) : null);
 const personaLabels: Record<string, string> = { disabled: '关闭', elite: 'Xbox', steamdeck: 'SteamDeck', 'dualsense-edge': 'PS5' };
 const mouseLabels: Record<string, string> = { off: '关闭', ymcc: 'YMCC 鼠标', joyxoff: 'JoyXoff', steamdeck: 'SteamDeck 鼠标' };
@@ -134,7 +137,7 @@ function bootModeChanged(event: Event) {
   void refreshStartupDocument();
 }
 watch(busy, value => { if (!value && refreshPending) void refreshStartupDocument(); });
-async function execute(id: BootModeId) {
+async function execute(id: BootModeId, origin: KeyFeedbackScope | null) {
   if (!documentState.value) return;
   busy.value = true; reloadAvailable.value = false;
   try {
@@ -150,29 +153,44 @@ async function execute(id: BootModeId) {
     const saved = await chooseBootMode(id, documentState.value, true, documentInitialSource);
     if (disposed) return;
     documentState.value = saved; documentInitialSource = undefined;
+    const target = panel.value;
+    if (saved.bootEnabled && saved.boot === id && target?.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
+      sendKeyFeedback('DefaultOk', target, origin);
+    }
   } catch (e) { overviewError('保存开机模式未完成', e); }
   finally { if (!disposed) busy.value = false; }
 }
-async function requestBoot() {
+async function requestBoot(event: MouseEvent) {
   if (busy.value || !documentState.value) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const opener = event.currentTarget as HTMLElement;
   pendingMode.value = selected.value;
-  if (mutedThisSession) { await execute(pendingMode.value); return; }
+  if (mutedThisSession) { await execute(pendingMode.value, origin); return; }
   busy.value = true; reloadAvailable.value = false;
   let rows: Array<{ label: string; connected: boolean; detail?: string }> = [];
   try { rows = await bootModeConnections(pendingMode.value); }
   catch (e) { overviewError('检查连接未完成', e); return; }
   finally { if (!disposed) busy.value = false; }
   if (disposed) return;
-  if (rows.some(row => !row.connected)) { mute.value = false; connections.value = rows; }
-  else await execute(pendingMode.value);
+  if (rows.some(row => !row.connected)) {
+    noticeOrigin = origin; noticeOpener = opener;
+    mute.value = false; connections.value = rows;
+  } else await execute(pendingMode.value, origin);
 }
-async function continueConnection() {
+async function continueConnection(event: MouseEvent) {
   if (busy.value) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  noticeFeedback.close(false);
   mutedThisSession ||= mute.value; connections.value = null;
-  await execute(pendingMode.value);
+  await execute(pendingMode.value, origin);
 }
-async function addApp() {
+function toggleMute(event: MouseEvent) {
+  const next = (event.currentTarget as HTMLInputElement).checked;
+  return feedbackOnSwitch(event, next, () => mute.value, (value, accepted) => { mute.value = value; accepted(); });
+}
+async function addApp(event: MouseEvent) {
   if (busy.value || !appName.value.trim() || !appPath.value.trim()) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
   const pathKey = (path: string) => path.trim().replace(/\//g, '\\').toLowerCase();
   if (apps.value.some(app => pathKey(app.path) === pathKey(appPath.value))) {
     dialogError.value = '该应用已在全局快捷应用库中，请直接选择联动。';
@@ -180,26 +198,44 @@ async function addApp() {
   }
   busy.value = true; dialogError.value = '';
   try {
-    await addBootSharedApplication(appName.value.trim(), appPath.value.trim());
-    if (disposed) return;
     const app = { name: appName.value.trim(), path: appPath.value.trim() };
+    await addBootSharedApplication(app.name, app.path);
+    if (disposed) return;
     const samePath = (path: string) => path.toLocaleLowerCase() === app.path.toLocaleLowerCase();
     apps.value = [...apps.value.filter(item => !samePath(item.path)), app];
+    if (dialog.value?.getClientRects().length) sendKeyFeedback('DefaultOk', dialog.value, origin);
+    noticeFeedback.close(false);
     appDialog.value = false; appName.value = ''; appPath.value = '';
   } catch (e) { if (!disposed) dialogError.value = message(e); }
   finally { if (!disposed) busy.value = false; }
 }
-function sharedApps() { dialogError.value = ''; appDialog.value = true; }
+function sharedApps(event: MouseEvent) {
+  noticeOrigin = captureKeyFeedbackPopupActivation(event);
+  noticeOpener = event.currentTarget as HTMLElement;
+  dialogError.value = ''; appDialog.value = true;
+}
 const focusable = 'button:not(:disabled), input:not(:disabled), [tabindex="0"]';
 watch(modalOpen, async value => {
-  if (value) { returnFocus = document.activeElement as HTMLElement; await nextTick(); focusGamepadElement(dialog.value?.querySelector(focusable) || null); }
+  if (value) {
+    const origin = noticeOrigin;
+    returnFocus = noticeOpener ?? document.activeElement as HTMLElement;
+    await nextTick();
+    if (disposed || !modalOpen.value) return;
+    noticeFeedback.show(dialog.value, origin);
+    focusGamepadElement(dialog.value?.querySelector(focusable) || null);
+  }
   else { await nextTick(); if (returnFocus?.isConnected && !returnFocus.closest('[inert]')) focusGamepadElement(returnFocus); }
 });
+function dismissNotice(origin: KeyFeedbackScope | null) {
+  if (busy.value || !modalOpen.value) return;
+  noticeFeedback.close(true, origin);
+  connections.value = null; appDialog.value = false;
+}
+function cancelNotice(event: MouseEvent) { dismissNotice(captureKeyFeedbackActivationPower(event)); }
 function back(event: Event) {
   if (!modalOpen.value || event.defaultPrevented) return;
   event.preventDefault();
-  if (busy.value) return;
-  connections.value = null; appDialog.value = false;
+  dismissNotice(event instanceof KeyboardEvent ? captureKeyFeedbackActivationPower(event) : captureKeyFeedbackGamepadPower());
 }
 function keydown(event: KeyboardEvent) {
   if (!modalOpen.value || event.defaultPrevented) return;
@@ -212,7 +248,7 @@ function keydown(event: KeyboardEvent) {
   }
 }
 onMounted(() => { window.addEventListener('boot-mode:changed', bootModeChanged); void load(); window.addEventListener('ipc:gamepad-back', back); window.addEventListener('keydown', keydown); });
-onBeforeUnmount(() => { disposed = true; editorSupportEpoch++; editorSupportReads.clear(); window.removeEventListener('boot-mode:changed', bootModeChanged); window.removeEventListener('ipc:gamepad-back', back); window.removeEventListener('keydown', keydown); });
+onBeforeUnmount(() => { disposed = true; noticeFeedback.close(false); editorSupportEpoch++; editorSupportReads.clear(); window.removeEventListener('boot-mode:changed', bootModeChanged); window.removeEventListener('ipc:gamepad-back', back); window.removeEventListener('keydown', keydown); });
 // The shared app-content may still carry the previous page's scroll offset.
 // Restore only on route activation, never while a user is editing or scrolling.
 onActivated(() => { const content = panel.value?.closest<HTMLElement>('.app-content'); if (content) content.scrollTop = 0; });
@@ -238,7 +274,7 @@ function revealOverviewTop() {
         <div class="boot-main-image"><BootModePreview :mode="selected" :active="!editor && !modalOpen"/><header class="boot-mode-caption"><strong>{{selected==='steam'?'Steam 大屏':selected==='xbox-steam'?'Steam 大屏 · Xbox全屏':BOOT_MODE_LABELS[selected]}}</strong></header></div>
         <div class="boot-panel-actions">
           <button :disabled="busy || !documentState" @click="openEditor">{{ retainedDirty ? '继续编辑' : '编辑配置' }}</button>
-          <button class="primary" :disabled="busy || !documentState" @click="requestBoot">设为开机模式</button>
+          <button class="primary" :disabled="busy || !documentState" data-key-feedback-own-cue @click="requestBoot">设为开机模式</button>
           
         </div>
         <div class="boot-summary">
@@ -250,8 +286,8 @@ function revealOverviewTop() {
     <BootModeWorkbench v-if="editorMounted && documentState" :document="documentState" :baseline="baseline" :active="editor" :initial-mode="selected" :return-focus="editorOpener" :support="support" :apps="apps" :saving="busy" :save-receipt="saveReceipt" :error="editorError" :external-modal="appDialog" @category-change="readEditorCategory" @save="save" @close="closeEditor" @minimize="minimize" @shared-apps="sharedApps"/>
     <Teleport to="body">
       <div v-if="modalOpen" ref="dialog" class="boot-notice-overlay" :data-gp-modal="appDialog ? 'boot-mode-apps' : 'boot-mode-connection'" data-gp-scope="boot-mode-notice" data-gp-spatial="nearest" role="dialog" aria-modal="true" :aria-label="appDialog ? '全局快捷应用库' : '连接状态'">
-        <div v-if="connections"><h2>连接状态</h2><p>Steam 连接尚未确认；仍可保存为开机模式。</p><div v-for="row in connections" :key="row.label" class="boot-connection"><strong>{{ row.label }}</strong><span>{{ row.detail || (row.connected ? '已连接' : '未连接或尚未确认') }}</span></div><label class="boot-mute"><input v-model="mute" type="checkbox">本次不再提示</label><div class="boot-dialog-actions"><button :disabled="busy" @click="connections = null">返回</button><button class="primary" :disabled="busy" @click="continueConnection">仍保存开机模式</button></div></div>
-        <div v-else><h2>全局快捷应用库</h2><p>添加后全部模式可见，各模式分别选择是否联动启动。</p><p v-if="dialogError" class="boot-error" role="alert">{{ dialogError }}</p><div class="boot-library"><div v-for="app in apps" :key="app.path"><b>{{ app.name }}</b><small>{{ app.path }}</small></div><p v-if="!apps.length">尚未添加快捷应用</p></div><label>应用名称<input v-model="appName" :disabled="busy" aria-label="应用名称"></label><label>应用路径<input v-model="appPath" :disabled="busy" aria-label="应用路径"></label><div class="boot-dialog-actions"><button :disabled="busy" @click="appDialog = false">返回</button><button class="primary" :disabled="busy || !appName.trim() || !appPath.trim()" @click="addApp">添加到全局应用库</button></div></div>
+        <div v-if="connections"><h2>连接状态</h2><p>Steam 连接尚未确认；仍可保存为开机模式。</p><div v-for="row in connections" :key="row.label" class="boot-connection"><strong>{{ row.label }}</strong><span>{{ row.detail || (row.connected ? '已连接' : '未连接或尚未确认') }}</span></div><label class="boot-mute"><input :checked="mute" type="checkbox" data-key-feedback-own-cue @click="toggleMute">本次不再提示</label><div class="boot-dialog-actions"><button :disabled="busy" data-key-feedback-own-cue @click="cancelNotice">返回</button><button class="primary" :disabled="busy" data-key-feedback-own-cue @click="continueConnection">仍保存开机模式</button></div></div>
+        <div v-else><h2>全局快捷应用库</h2><p>添加后全部模式可见，各模式分别选择是否联动启动。</p><p v-if="dialogError" class="boot-error" role="alert">{{ dialogError }}</p><div class="boot-library"><div v-for="app in apps" :key="app.path"><b>{{ app.name }}</b><small>{{ app.path }}</small></div><p v-if="!apps.length">尚未添加快捷应用</p></div><label>应用名称<input v-model="appName" :disabled="busy" aria-label="应用名称"></label><label>应用路径<input v-model="appPath" :disabled="busy" aria-label="应用路径"></label><div class="boot-dialog-actions"><button :disabled="busy" data-key-feedback-own-cue @click="cancelNotice">返回</button><button class="primary" :disabled="busy || !appName.trim() || !appPath.trim()" data-key-feedback-own-cue @click="addApp">添加到全局应用库</button></div></div>
       </div>
     </Teleport>
   </section>

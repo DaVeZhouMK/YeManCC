@@ -7,6 +7,7 @@ import {mouseModeState,acceptMouseModeState} from '@/bridge/mouseModeState';
 import {mouseModeText,type MousePolicyMode} from '@/bridge/mouseModePresentation';
 import {getMouseAutoRules,setMouseAutoRuleList,type MouseAutoRules,type MouseRuleKind} from '@/bridge/mouseAutoRules';
 import {focusGamepadElement} from '@/gamepad/focus';
+import {captureKeyFeedbackGamepadPower,feedbackOnGamepadReturn,type KeyFeedbackScope} from '@/bridge/keyFeedback';
 const props=defineProps<{steamDeckActive?:boolean;disabled?:boolean}>();
 const modes=[{value:'off',label:'关闭'},{value:'auto',label:'自动'},{value:'on',label:'开启'}] as const;
 const lists=[{kind:'blacklist',label:'鼠标黑名单',hint:'对焦这些程序时关闭鼠标'},{kind:'whitelist',label:'鼠标白名单',hint:'对焦这些程序时开启鼠标'}] as const;
@@ -29,8 +30,12 @@ async function selectMode(mode:MousePolicyMode){
   try{const state=await setMouseModePolicy(mode);if(acceptMouseModeState(state))window.dispatchEvent(new CustomEvent('gp:mouse-mode',{detail:state}));if(!state.ok)throw Error(state.error||'鼠标挡位切换失败');}
   catch(e){if(alive)error.value=(e as Error).message;}finally{busy.value=false;}
 }
-function focusAdd(kind:MouseRuleKind){void nextTick(()=>focusGamepadElement(root.value?.querySelector<HTMLElement>(`[data-mouse-add="${kind}"]`)??null));}
-function closeEditor(){const kind=editor.value;editor.value=null;draft.value='';if(kind)focusAdd(kind);}
+function focusAdd(kind:MouseRuleKind,backPower?:KeyFeedbackScope|null){void nextTick(()=>{
+  const target=root.value?.querySelector<HTMLElement>(`[data-mouse-add="${kind}"]`)??null;
+  if(backPower===undefined)focusGamepadElement(target);
+  else feedbackOnGamepadReturn(target,focusGamepadElement,backPower);
+});}
+function closeEditor(backPower?:KeyFeedbackScope|null){const kind=editor.value;editor.value=null;draft.value='';if(kind)focusAdd(kind,backPower);}
 function openEditor(kind:MouseRuleKind){editor.value=kind;draft.value='';void nextTick(()=>focusGamepadElement(root.value?.querySelector<HTMLElement>('.mouse-rule-editor input')??null));}
 async function save(kind:MouseRuleKind,values:string[]){
   if(blocked.value||!loaded.value)return false;busy.value=true;error.value='';
@@ -50,7 +55,7 @@ async function choose(){
   catch(e){if(alive)error.value=(e as Error).message;}
 }
 function pageCommand(event:Event){if((event as CustomEvent<{action:string}>).detail?.action==='back')back(event);}
-function back(event:Event){if(!editor.value||event.defaultPrevented||!root.value?.isConnected||!root.value.getClientRects().length||document.querySelector('.dd-open,[data-gp-modal]'))return;event.preventDefault();closeEditor();}
+function back(event:Event){if(!editor.value||event.defaultPrevented||!root.value?.isConnected||!root.value.getClientRects().length||document.querySelector('.dd-open,[data-gp-modal]'))return;event.preventDefault();closeEditor(captureKeyFeedbackGamepadPower());}
 onMounted(()=>{void refresh();window.addEventListener('ipc:gamepad-back',back);window.addEventListener('gp:page-command',pageCommand);});
 onBeforeUnmount(()=>{alive=false;window.removeEventListener('ipc:gamepad-back',back);window.removeEventListener('gp:page-command',pageCommand);});
 </script>
@@ -68,7 +73,7 @@ onBeforeUnmount(()=>{alive=false;window.removeEventListener('ipc:gamepad-back',b
       <p class="mouse-settings-hint">{{list.hint}}，覆盖系统判断。</p>
       <ul v-if="rules[list.kind].length"><li v-for="file in rules[list.kind]" :key="file"><span>{{file}}</span><button type="button" :disabled="blocked" :aria-label="'移除 '+file" @click="remove(list.kind,file)">移除</button></li></ul>
       <p v-else class="mouse-rule-empty">{{loaded?'未添加程序，沿用系统规则':'名单尚未读取'}}</p>
-      <form v-if="editor===list.kind" class="mouse-rule-editor" @submit.prevent="add()" @keydown.esc.prevent="closeEditor">
+      <form v-if="editor===list.kind" class="mouse-rule-editor" @submit.prevent="add()" @keydown.esc.prevent="closeEditor()">
         <label :for="'mouse-rule-'+list.kind">进程名</label><input :id="'mouse-rule-'+list.kind" v-model="draft" :disabled="blocked" placeholder="program.exe" autocomplete="off" spellcheck="false"/>
         <div class="mouse-rule-actions"><button type="button" :disabled="blocked" @click="choose">选择 EXE</button><button type="button" :disabled="blocked" @click="keyboard.open().catch(()=>{})">键盘</button><button type="submit" :disabled="blocked||!draft.trim()">保存</button></div>
       </form>

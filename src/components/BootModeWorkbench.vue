@@ -22,7 +22,7 @@ const emit = defineEmits<{
   (event: 'category-change', category: BootModeCategory): void;
   (event: 'close'): void;
   (event: 'minimize', draft: BootModeDocument): void;
-  (event: 'shared-apps'): void;
+  (event: 'shared-apps', activation: MouseEvent): void;
 }>();
 const draft = ref(cloneBootValue(props.document));
 const selected = ref(props.initialMode), category = ref<BootModeCategory>('performance');
@@ -329,7 +329,7 @@ onBeforeUnmount(() => {
                   <span>{{ selected === 'global' ? '旧配置缺少此栏目的全局数据。当前显示值仅供参考，尚未保存为全局。' : '全局数据待确认；单独设置以当前显示值为起点，不会改写全局。' }}</span>
                   <button v-if="selected === 'global'" type="button" :data-boot-adopt-global="module" :disabled="blocked" @click="adoptGlobal(module)">采用当前显示值</button>
                 </div>
-                <BootModeFields :module="module" :value="snapshot[module]" :disabled="readOnly(module) || blocked" :persona="String(snapshot.input.persona)" :support="support" :apps="apps" @change="update(module, $event)" @shared-apps="emit('shared-apps')"/>
+                <BootModeFields :module="module" :value="snapshot[module]" :disabled="readOnly(module) || blocked" :persona="String(snapshot.input.persona)" :support="support" :apps="apps" @change="update(module, $event)" @shared-apps="emit('shared-apps', $event)"/>
               </article>
             </div>
           </main>
