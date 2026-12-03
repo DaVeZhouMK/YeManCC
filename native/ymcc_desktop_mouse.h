@@ -101,11 +101,14 @@ public:
 struct SampleCadence {
     static constexpr std::uint64_t analogIntervalUs=15000;
     struct Admission {bool edge=false,queue=false,active=false;};
-    Admission inspect(const Frame& f,std::uint64_t session,int deadzone) const noexcept {
+    template<class MotionClock>
+    Admission inspect(Frame& f,std::uint64_t session,int deadzone,MotionClock readMotion) const noexcept {
         const auto buttons=f.live?digital(f.pad):0;
         const bool stick=f.live&&analog(f.pad,deadzone);
         const bool edge=session!=session_||f.lease!=lease_||f.live!=live_||f.source!=source_||
             f.sourceSerial!=sourceSerial_||buttons!=buttons_||stick!=stick_;
+        // Every delivered live frame shares the same clock; unchanged neutral/buttons need no timestamp.
+        f.motionUs=f.live&&(edge||stick)?readMotion():0;
         const auto time=f.motionTime();
         return {edge,edge||(stick&&time>=tick_&&time-tick_>=analogIntervalUs),buttons!=0||stick};
     }

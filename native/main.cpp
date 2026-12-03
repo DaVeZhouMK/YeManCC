@@ -69551,9 +69551,8 @@ static void desktopMousePhysicalFrame(const XINPUT_GAMEPAD& pad,ymcc::desktopMou
        now<g_desktopMouseArmedAt.load(std::memory_order_relaxed))return;
     const auto lease=g_desktopMouseBoundary.load(std::memory_order_acquire);
     const auto dz=g_desktopMouseDeadzone.load(std::memory_order_relaxed);
-    const auto motionUs=live?desktopMouseMotionTime():0;
-    const Frame frame{pad,source,now,lease,live,g_desktopMouseSourceFence.publish(source,live),motionUs};
-    const auto admission=cadence.inspect(frame,session,dz);
+    Frame frame{pad,source,now,lease,live,g_desktopMouseSourceFence.publish(source,live)};
+    const auto admission=cadence.inspect(frame,session,dz,desktopMouseMotionTime);
     if(admission.active)g_desktopMouseLastHeldSeen.store(now,std::memory_order_relaxed);
     if(!admission.queue)return;
     bool wake=false;
