@@ -12,7 +12,7 @@ const functions=['inputHostBeginBuildPersona','inputHostEndBuildPersona','inputH
   'desktopMouseRetireExcludedXbox','desktopMouseObserveXboxIdentity','desktopMouseOfferInput','desktopMouseDisarm',
   'desktopMousePauseForFocus','desktopMouseFocusCanResume','desktopMouseResumePointer',
   'desktopMouseGameClear','desktopMouseBeforeExecutableLaunch','desktopMouseFinishExecutableLaunch','desktopMouseWithExecutableLaunch',
-  'desktopMouseWantsStartupWindowFact','desktopMouseGameStartupHint','desktopMouseSourceKnownAbsent','desktopMouseReadDeckState','desktopMouseRefreshDeckProof','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseCurrent','desktopMouseFocusGap','desktopMouseRebindFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot',
+  'desktopMouseWantsStartupWindowFact','desktopMouseGameStartupHint','desktopMouseOfferAutomaticGame','desktopMouseSourceKnownAbsent','desktopMouseReadDeckState','desktopMouseRefreshDeckProof','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseCurrent','desktopMouseFocusGap','desktopMouseRebindFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot',
   'desktopMouseSourceCurrent','desktopMouseCursorVisibility','desktopMouseWakeCursor','desktopMousePopup','desktopMouseDispatch',
   'desktopMouseSilenceRemainingMs','desktopMouseActiveRemainingMs','desktopMouseDeadline','desktopMousePump'];
 const definitions=functions.map(name=>extract(text,name));

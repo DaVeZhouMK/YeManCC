@@ -7,6 +7,7 @@
 #include "../native/desktop_mouse_deck_proof.h"
 #include "../native/input_shortcut_toggle.h"
 #include "../native/xinput_identity_refresh_policy.h"
+#include "../native/steam_window_event_budget.h"
 #include <bit>
 #include <cstdlib>
 #include <filesystem>
@@ -202,6 +203,20 @@ static struct Detection {
     void sample(const SharedPowerV1&,std::nullptr_t,const std::function<bool()>& current){if(current())++scans;}
 } detection;
 static Detection& nativeAutomaticGameDetection(){return detection;}
+static std::atomic<bool> g_exitRequested{false};
+struct NativeDetectedGame { std::wstring path; std::uint64_t processCreated=0; };
+enum class NativeOnePidResult { Ok, Rejected, NameUnavailable, Unavailable };
+static NativeDetectedGame automaticCandidate;
+static NativeOnePidResult automaticResult=NativeOnePidResult::Rejected;
+static unsigned automaticQueries=0;
+static std::function<void()> onceAtGameQuery;
+static NativeOnePidResult nativeScanGameOnePid(DWORD,const std::wstring&,const std::vector<std::wstring>&,
+    const std::vector<std::wstring>&,const std::vector<std::wstring>&,NativeDetectedGame* out) {
+    ++automaticQueries;
+    if(auto callback=std::exchange(onceAtGameQuery,{}))callback();
+    *out=automaticCandidate;
+    return automaticResult;
+}
 #define GetTickCount64 modelTick
 #define GetForegroundWindow modelForeground
 #define GetWindowThreadProcessId modelWindowOwner
@@ -1187,6 +1202,67 @@ int main(){
     desktopMouseDisarm();
     ymcc::gameInventory::invalidation=noGame.qualificationInventory;publish(noGame);
     g_mousePolicyMode=2;
+
+    {
+        using ymcc::steamsession::WindowProcessCache;
+        const auto originalTick=modeledTick;
+        const DWORD pid=GetCurrentProcessId(); // Real cache witness; only the GameValve result is modeled.
+        auto rules=std::make_shared<NativeGameRulesSnapshot>();rules->known=true;
+        WindowProcessCache cache;
+        const auto seed=[&]{
+            cache.clear();cache.classify(pid,modeledTick,[](const auto&){return 0u;});
+            verify(!cache.offerDesktopGameCreate(pid,modeledTick,[&](auto birth,const auto& image){
+                automaticCandidate={image,birth};return false;
+            })&&automaticCandidate.processCreated&&!automaticCandidate.path.empty(),"a declined offer does not spend the live process witness");
+        };
+        const auto offer=[&]{desktopMouseOfferAutomaticGame(cache,pid,rules,11);};
+        auto proof=noGame;proof.qualificationObservedAt=modeledTick;publish(proof);
+        armFocusCase(true);g_xinputPads[1]={};read(2);desktopMousePump();
+        g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;read(2);desktopMousePump();
+        const auto before=injected.size();
+        const auto gameOffers=offers;
+        const auto inv=ymcc::gameInventory::invalidation.load();
+        const auto gameWakes=g_mousePolicy.wakes;
+        seed();g_mousePolicyMode=0;offer();g_mousePolicyMode=2;
+        g_desktopMouseBackendSelected=false;offer();g_desktopMouseBackendSelected=true;
+        verify(offers==gameOffers&&!queued,"Off and standalone JoyXoff do not queue automatic probes");
+        poolReady=false;offer();poolReady=true;
+        verify(offers==gameOffers+1&&!queued&&desktopMouseCurrent(),"pool rejection neither spends the witness nor pauses input");
+        modeledTick+=250;offer();offer();
+        verify(offers==gameOffers+2&&queued&&!automaticQueries&&desktopMouseCurrent(),"ordinary CREATE only queues one asynchronous check");
+        deliver();desktopMousePump();
+        verify(automaticQueries==1&&injected.size()==before&&desktopMouseCurrent(),"below-threshold process preserves the held right click");
+        modeledTick+=749;offer();
+        verify(!queued,"same live process is throttled independently of the global limit");
+        ++modeledTick;offer();deliver();
+        verify(automaticQueries==2&&desktopMouseCurrent(),"later CREATE can recheck the same loading process once");
+        modeledTick+=750;offer();verify(!queued,"third CREATE does not start a third probe");
+        for(const auto rejection:{0,1,2,3,4,5}){
+            // Keep the neutral watchdog alive while the held button is exercised.
+            seed();modeledTick+=250;read(2);
+            verify(deckProof(DeckState::Clear,modeledTick),"renew the unrelated Deck proof while advancing the probe clock");
+            offer();
+            verify(queued!=nullptr,"fresh candidate entered existing worker queue");
+            automaticResult=rejection==0?NativeOnePidResult::Unavailable:NativeOnePidResult::Ok;
+            if(rejection==1)++automaticCandidate.processCreated;
+            if(rejection==2)automaticCandidate.path+=L".different";
+            if(rejection==3)onceAtGameQuery=[] {sleepCurrent=false;};
+            if(rejection==4)++g_gameRulesEpoch;
+            if(rejection==5)g_desktopMouseBackendSelected=false;
+            deliver();sleepCurrent=true;g_gameRulesEpoch=11;g_desktopMouseBackendSelected=true;
+            verify(ymcc::gameInventory::invalidation==inv&&g_mousePolicy.wakes==gameWakes&&desktopMouseCurrent(),
+                "unavailable, reused PID, different image, revoked power, stale rules or a switched backend cannot retire desktop proof");
+        }
+        seed();modeledTick+=250;offer();
+        verify(queued!=nullptr&&desktopMouseCurrent(),"confirmed process still needs the asynchronous completion");
+        read(2);deliver();desktopMousePump();desktopMousePump();
+        verify(ymcc::gameInventory::invalidation==inv+1&&g_mousePolicy.wakes==gameWakes+1&&injected.size()==before+1&&
+            injected.back().kind==Event::Up&&injected.back().action==RightClick&&!g_desktopMouseFeeding,
+            "confirmed same-instance game retires proof and releases the held right click exactly once");
+        ymcc::gameInventory::invalidation=inv;modeledTick=originalTick;publish(noGame);
+        offers=gameOffers;
+        verify(deckProof(DeckState::Clear,modeledTick),"restore the Deck proof for subsequent cases");
+    }
 
     auto launchRules=std::make_shared<NativeGameRulesSnapshot>();
     launchRules->known=true;

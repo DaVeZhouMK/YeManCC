@@ -87,13 +87,20 @@ int wmain(int argc,wchar_t** argv) {
         check(startup.value&&received.value&&rootPublished.value,"fixture synchronization");
         std::atomic<bool> demand{false},forwardedWithoutSteam{false};
         std::atomic<unsigned> demandReads{0};std::atomic<DWORD> forwardedPid{0};
+        std::atomic<ULONGLONG> forwardedBirth{0};
+        std::atomic<bool> duplicateOffer{false};
         Observer observer(registry.path);ConsumerRelay relay;
         check(relay.attach([](bool){},[]{return false;},[]{},[&](std::shared_ptr<const IdentitySnapshot> identity){
             if(identity)SetEvent(identity->session.root.empty()?startup.value:rootPublished.value);
         }),"production relay attachment");
-        check(relay.start(observer,[&](WindowProcessCache&,DWORD pid,DWORD event,const std::wstring& observed,
+        check(relay.start(observer,[&](WindowProcessCache& cache,DWORD pid,DWORD event,const std::wstring& observed,
                                       std::shared_ptr<const IdentitySnapshot> identity){
             if(event==EVENT_OBJECT_CREATE&&_wcsicmp(observed.c_str(),image.c_str())==0){
+                const auto now=GetTickCount64();
+                if(cache.offerDesktopGameCreate(pid,now,[&](ULONGLONG birth,const std::wstring& proven){
+                    if(proven!=observed)return false;
+                    forwardedBirth=birth;return true;
+                }))duplicateOffer=cache.offerDesktopGameCreate(pid,now,[](auto,const auto&){return true;});
                 forwardedPid.store(pid);forwardedWithoutSteam.store(!identity);SetEvent(received.value);
             }
         },[&]{++demandReads;return demand.load();}),"observer starts on a unique missing Steam key");
@@ -111,6 +118,10 @@ int wmain(int argc,wchar_t** argv) {
             Child enabled(image,signal+L".enabled");
             check(WaitForSingleObject(enabled.ready.value,3000)==WAIT_OBJECT_0&&WaitForSingleObject(received.value,3000)==WAIT_OBJECT_0&&
                 forwardedPid==enabled.pid&&forwardedWithoutSteam,"real CREATE forwards exact child identity without granting Steam authority");
+            FILETIME birth{},exit{},kernel{},user{};
+            check(GetProcessTimes(enabled.process.value,&birth,&exit,&kernel,&user)&&
+                forwardedBirth==((static_cast<ULONGLONG>(birth.dwHighDateTime)<<32)|birth.dwLowDateTime)&&!duplicateOffer,
+                "an automatic hint borrows the exact child's birth and suppresses duplicate work");
             check(enabled.finish(),"enabled child exited naturally");
         }
         demand=false;

@@ -69751,16 +69751,60 @@ static INT_PTR desktopMouseWithExecutableLaunch(const std::wstring& path,const s
     return result;
 }
 
-static void desktopMouseGameStartupHint(std::uint64_t rules,bool recognized) {
+static void desktopMouseGameStartupHint(std::uint64_t rules,bool recognized,
+                                        std::optional<std::uint64_t> expectedInventory={},
+                                        std::optional<std::uint64_t> expectedPower={}) {
     if(!recognized||!desktopMouseWantsStartupWindowFact())return;
     const auto snapshot=g_gameValveObservation.load(std::memory_order_acquire);
     auto inventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
-    if(!desktopMouseGameClear(snapshot.get(),GetTickCount64(),rules,currentPowerGeneration(),inventory)||
+    const auto power=currentPowerGeneration();
+    if((expectedInventory&&*expectedInventory!=inventory)||(expectedPower&&*expectedPower!=power)||
+       !desktopMouseGameClear(snapshot.get(),GetTickCount64(),rules,power,inventory)||
        rules!=g_gameRulesEpoch.load(std::memory_order_acquire))return;
     // Retire the old receipt before waking the existing policy worker.
     // Multiple window notifications cannot retire the same inventory twice.
     if(!ymcc::gameInventory::invalidateIfCurrent(inventory))return;
     desktopMouseBoundary();g_mousePolicy.wake();
+}
+
+static void desktopMouseOfferAutomaticGame(ymcc::steamsession::WindowProcessCache& cache,DWORD pid,
+    std::shared_ptr<const NativeGameRulesSnapshot> rules,std::uint64_t ruleEpoch) {
+    if(!g_desktopMouseFeeding.load(std::memory_order_acquire)||!desktopMouseWantsStartupWindowFact())return;
+    const auto now=GetTickCount64();
+    static ULONGLONG nextOffer=0; // Steam window observer thread only
+    static std::atomic<bool> inFlight{false};
+    if(now<nextOffer||inFlight.load(std::memory_order_acquire))return;
+    const auto inventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
+    const auto power=currentPowerGeneration();
+    const auto safety=g_desktopMouseSafety.load(std::memory_order_acquire);
+    const auto snapshot=g_gameValveObservation.load(std::memory_order_acquire);
+    if(!desktopMouseGameClear(snapshot.get(),now,ruleEpoch,power,inventory))return;
+    cache.offerDesktopGameCreate(pid,now,[&](std::uint64_t birth,const std::wstring& image){
+        std::function<void()> work=[pid,birth,image,rules,ruleEpoch,inventory,power,safety]{
+            struct Done{~Done(){inFlight.store(false,std::memory_order_release);}} done;
+            const auto current=[&]{return !g_exitRequested.load(std::memory_order_acquire)&&desktopMouseWantsStartupWindowFact()&&
+                g_desktopMouseFeeding.load(std::memory_order_acquire)&&safety==g_desktopMouseSafety.load(std::memory_order_acquire)&&
+                ruleEpoch==g_gameRulesEpoch.load(std::memory_order_acquire)&&power==currentPowerGeneration()&&
+                inventory==ymcc::gameInventory::invalidation.load(std::memory_order_acquire);};
+            ymcc::sleeppower::SharedPowerV1 shared;
+            if(!current()||!captureSharedPowerLifecycle(shared)||shared.generation!=power)return;
+            auto cancellation=observeSharedPowerRevocation(shared);
+            if(!cancellation||cancellation.cancelled())return;
+            NativeDetectedGame candidate;
+            if(nativeScanGameOnePid(pid,sgBaseName(image),rules->excludes,rules->whitelist,rules->configured,&candidate)
+                !=NativeOnePidResult::Ok||candidate.processCreated!=birth||candidate.path.empty()||
+                _wcsicmp(candidate.path.c_str(),image.c_str())!=0)return;
+            // A qualified hint only retires the negative proof. The existing
+            // GameValve still owns positive selection and its shared publication.
+            if(!cancellation.cancelled()&&sharedPowerLifecycleCurrent(shared)&&current())
+                desktopMouseGameStartupHint(ruleEpoch,true,inventory,power);
+        };
+        nextOffer=now+250;
+        inFlight.store(true,std::memory_order_release);
+        if(poolTrySubmitExisting(std::move(work)))return true;
+        inFlight.store(false,std::memory_order_release);
+        return false;
+    });
 }
 
 static bool desktopMouseSourceKnownAbsent(const ymcc::sleeppower::SharedPowerV1& power,ULONGLONG now) {
@@ -74284,7 +74328,10 @@ static void steamStartupLaunchWindowFact(ymcc::steamsession::WindowProcessCache&
     trace.reached("main-name-unavailable");const auto name=sgBaseName(image);if(name.empty())return;
     const bool white=sgNameExcludedBy(name,rules->whitelist);
     trace.reached("main-name-excluded");if(!white&&(nativeMonitorExcluded(name)||sgNameExcludedBy(name,rules->excludes)))return;
-    if(mouse)desktopMouseGameStartupHint(ruleEpoch,white||nativeIsConfiguredGameExe(name,rules->configured));
+    if(mouse){
+        if(white||nativeIsConfiguredGameExe(name,rules->configured))desktopMouseGameStartupHint(ruleEpoch,true);
+        else desktopMouseOfferAutomaticGame(cache,pid,rules,ruleEpoch);
+    }
     if(!recovery||!expected)return;
     // Same name prefilter as nativeScanGameOnePid: ordinary automatic candidates
     // are factual hints too. Only the original GameValve may qualify/select one.
