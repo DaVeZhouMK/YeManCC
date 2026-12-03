@@ -110,6 +110,33 @@ async function settingsControlsFeedback(page,input,expected){
   assert.equal(await accel.isDisabled(),true);
   assert.equal(await page.evaluate(()=>window.__settingsFeedback.accelWrites),7);
   assert.deepEqual(await sounds(),[]);
+
+  const device=page.locator('[data-settings-section="device"]');
+  await device.focus();
+  assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  const sound=page.getByRole('button',{name:'声音强度',exact:true});
+  const vibration=page.getByRole('button',{name:'震动强度',exact:true});
+  await page.locator('.key-feedback-settings .dd-trigger:enabled').first().waitFor();
+  await sound.focus();
+  assert.deepEqual(await input('nav-down'),[],'Policy controls deliberately make no preview sound');
+  assert.equal(await active(vibration),true);
+  assert.deepEqual(await input('confirm'),[]);
+  await page.getByRole('listbox').waitFor();
+  assert.deepEqual(await input('back'),[]);
+  assert.equal(await active(vibration),true);
+  const nextPolicy=async n=>{
+    await page.waitForFunction(n=>window.__sectionFeedback.policies.length===n,n);
+    return page.evaluate(()=>window.__sectionFeedback.policies.at(-1));
+  };
+  await fixture({latePolicyDelta:{vibration:true,intensity:0,volume:33,future:{keep:42}}});
+  await clear();await sound.tap();await page.getByRole('option',{name:'重',exact:true}).tap();
+  assert.deepEqual(await nextPolicy(1),{sound:true,volume:43,vibration:true,intensity:0,document:'section-feedback'});
+  assert.match(await vibration.textContent(),/轻/);
+  assert.deepEqual(await sounds(),[]);
+  await vibration.tap();await page.getByRole('option',{name:'重',exact:true}).tap();
+  assert.deepEqual(await nextPolicy(2),{sound:true,volume:43,vibration:true,intensity:2,document:'section-feedback'});
+  assert.deepEqual(await page.evaluate(()=>window.__settingsFeedback.policyFields),[['sound','soundIntensity'],['intensity']]);
+  assert.deepEqual(await sounds(),[]);
 }
 async function gyroFeedback(page,input,expected){
   const open=page.getByRole('button',{name:'模拟陀螺仪',exact:true});

@@ -21,9 +21,11 @@ import { loadRadialSettings, saveRadialSettings } from '@/radial/settings';
 if (new URLSearchParams(location.search).get('sectionFeedback') === '1') {
  const preview=window as any;
  const sounds:unknown[]=[];
- const off=on('keyFeedback.sound',value=>sounds.push(value));
- window.addEventListener('pagehide',off,{once:true});
- preview.__sectionFeedback={sounds,pending:gamepadSerialPending,
+ const policies:unknown[]=[];
+ const offSound=on('keyFeedback.sound',value=>sounds.push(value));
+ const offPolicy=on('keyFeedback.settings',value=>policies.push(value));
+ window.addEventListener('pagehide',()=>{offSound();offPolicy();},{once:true});
+ preview.__sectionFeedback={sounds,policies,pending:gamepadSerialPending,
   radialSettings:loadRadialSettings,
   concurrentRadialEdit:async()=>{const saved=await loadRadialSettings();return saveRadialSettings(saved.revision,{...saved,feedback:!saved.feedback});},
   scope:()=>sharedPowerWriteScope(getSharedPowerLifecycle()),

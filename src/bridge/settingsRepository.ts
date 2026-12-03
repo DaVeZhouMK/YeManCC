@@ -1493,7 +1493,7 @@ export async function replaceSettingsSection(section: SettingsSection, value: Js
   await run;
 }
 
-export async function updateSettings(mutator: (settings: UnifiedSettings) => void, options: BootPreferenceWrite = {}): Promise<void> {
+function queueSettingsUpdate(mutator: (settings: UnifiedSettings) => void, options: BootPreferenceWrite): Promise<UnifiedSettings> {
   const submittedOrigin = captureBootPreferenceWrite(options);
   const generation = settingsGeneration;
   const run = writeQueue.then(async () => {
@@ -1505,10 +1505,22 @@ export async function updateSettings(mutator: (settings: UnifiedSettings) => voi
     mutator(next);
     rememberOrdinaryBootPreferences(current, next, submittedOrigin);
     const snapshot = normalize(next);
-    cache = await writeBootPreference(snapshot, current, generation, path, submittedOrigin);
+    const committed = await writeBootPreference(snapshot, current, generation, path, submittedOrigin);
+    cache = committed;
+    return committed;
   });
-  writeQueue = run.catch(() => {});
-  await run;
+  writeQueue = run.then(() => {}, () => {});
+  return run;
+}
+
+export async function updateSettings(mutator: (settings: UnifiedSettings) => void, options: BootPreferenceWrite = {}): Promise<void> {
+  await queueSettingsUpdate(mutator, options);
+}
+
+/** Select only the needed fields from this write's actual receipt, without reading disk again. */
+export async function updateSettingsWithReceipt<T>(mutator: (settings: UnifiedSettings) => void,
+  select: (committed: UnifiedSettings) => T): Promise<T> {
+  return snapshotSettingsData(select(await queueSettingsUpdate(mutator, {})));
 }
 
 /** Commit application observations with the durable input revision checked under

@@ -152,6 +152,7 @@ const mocks = {
   '@/bridge/settingsRepository': `export const readSettingsSection=async()=>({...window.fixture.settings});
     export const getSettingsRecoveryState=()=>({status:'ready'});
     export async function updateSettings(update){await window.fixture.effect('settings');update({ui:window.fixture.settings});}
+    export async function updateSettingsWithReceipt(update,select){await updateSettings(update);return structuredClone(select({ui:window.fixture.settings}));}
     export async function saveSettingsSection(_name,patch){await window.fixture.effect('settings');Object.assign(window.fixture.settings,patch)}`,
   '@/bridge/api': `export const shell={hidden:async()=>{throw Error('unexpected shell')}};`,
   '@/bridge/desktopModeStartup': `export const DESKTOP_MODE_BOOT_TASK='desktop',DESKTOP_MODE_BOOT_CHANGED_EVENT='fixture:desktop';export const setDesktopModeStartup=async()=>{};`,
@@ -201,7 +202,7 @@ f.hibernateEnabled=true; f.sleepChanges=[];
 f.listen=(event,fn)=>{window.addEventListener(event,fn);return()=>window.removeEventListener(event,fn);};
 f.sleepPower=(ready,gen,sequence)=>{f.power={ready,gen,serial:2,sequence};window.dispatchEvent(new Event('fixture:power'));};
 f.monitorSaved=normalizeMonitorOutput({enabled:true,output:'ymcc',ymccTemplate:'A'});
-if(query.has('base')) f.settings.keyFeedback={sound:true,volume:Number(query.get('base')),vibration:false,intensity:1};
+if(query.has('base')) f.settings.keyFeedback={sound:true,volume:Number(query.get('base')),vibration:query.has('both'),intensity:1,futureField:{keep:42}};
 f.effect=async port=>{f.calls.push(port);if(f.hold===port)await new Promise(resolve=>f.release=resolve);if(f.fail===port)throw Error('fixture rejected '+port);};
 const status=enabled=>({enabled,phase:'idle'});
 let stop;
@@ -249,8 +250,11 @@ const Dropdowns=()=>h('div', ['missing','blocked','none'].map(kind=>h(Dropdown,{
 const MonitorPage=()=>h(Monitor,{previewOnly:true,overviewOnly:query.has('overview')});
 const sleepMounted=ref(true);
 f.leaveSleep=async()=>{sleepMounted.value=false;await nextTick();};
+const feedbackMounted=ref(true);
+f.remountFeedback=async()=>{feedbackMounted.value=false;await nextTick();feedbackMounted.value=true;await nextTick();};
+const FeedbackPage=()=>feedbackMounted.value?h(Feedback):null;
 const SleepPage=()=>h('div',{style:'width:480px'},[h('button',{id:'above-sleep'},'Previous'),sleepMounted.value?h(SleepRecovery):null]);
-const Page={power:Power,rtss:Rtss,settings:Settings,feedback:Feedback,fan:Fan,steam:Steam,gesture:Gesture,nav:Nav,keyboard:KeyboardPage,output:OutputPage,wallpaper:Wallpaper,name:LongName,form:Form,dropdown:Dropdowns,monitor:MonitorPage,sleep:SleepPage,'sleep-guard':SleepGuard}[query.get('page')];
+const Page={power:Power,rtss:Rtss,settings:Settings,feedback:FeedbackPage,fan:Fan,steam:Steam,gesture:Gesture,nav:Nav,keyboard:KeyboardPage,output:OutputPage,wallpaper:Wallpaper,name:LongName,form:Form,dropdown:Dropdowns,monitor:MonitorPage,sleep:SleepPage,'sleep-guard':SleepGuard}[query.get('page')];
 f.fanPress=(el,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>withGamepadActivation(el,()=>el.click()));
 f.gamepadEvent=(el,kind,detail,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>el.dispatchEvent(new CustomEvent(kind,{detail,bubbles:true,cancelable:true})));
 let uiSeq=0;
@@ -635,6 +639,7 @@ try {
     assert.equal(await control.getAttribute('aria-checked'),'true'); assert.deepEqual(await sounds(),[]);
   });
   const level = name => page.getByRole('button', { name, exact:true });
+  const readyLevel=name=>page.locator('.key-feedback-settings .dd-trigger:enabled').and(level(name)).waitFor();
   async function choose(name, option) {
     await page.getByRole('listbox').waitFor({state:'detached'});
     const control=level(name); await control.click();
@@ -642,6 +647,28 @@ try {
     await page.getByRole('option',{name:option,exact:true}).click();
   }
   async function policy(num) { await page.waitForFunction(n=>window.fixture.policies.length===n,num); return page.evaluate(()=>window.fixture.policies.at(-1)); }
+  for (const first of ['sound','vibration']) {
+    const firstLabel=first==='sound'?'声音强度':'震动强度';
+    const otherLabel=first==='sound'?'震动强度':'声音强度';
+    await check('Failed '+first+' off stays restricted across remount and sibling save', 'feedback&base=40&both', async () => {
+      await set({hold:'settings',fail:'settings'});
+      await choose(firstLabel,'关闭');await waitHeld();
+      assert.equal((await policy(1))[first],false);
+      await page.evaluate(()=>window.fixture.remountFeedback());
+      assert.equal(await level(otherLabel).isDisabled(),true);
+      await release();await readyLevel(otherLabel);
+      assert.match(await level(firstLabel).textContent(),/关闭/);
+      assert.equal(await page.evaluate(key=>window.fixture.settings.keyFeedback[key],first),true);
+      await page.evaluate(()=>window.fixture.remountFeedback());await readyLevel(firstLabel);
+      assert.match(await level(firstLabel).textContent(),/关闭/);
+      await set({hold:null,fail:null});
+      await choose(otherLabel,'重');assert.equal((await policy(2))[first],false);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.settings.keyFeedback.futureField),{keep:42});
+      assert.match(await level(firstLabel).textContent(),/关闭/);
+      await choose(firstLabel,'普通');assert.equal((await policy(3))[first],true);
+      assert.deepEqual(await sounds(),[]);
+    });
+  }
   await check('Two menus offer the same three tiers and off, without preview sounds', 'feedback', async () => {
     await level('声音强度').waitFor();
     assert.equal(await page.locator('.key-feedback-settings .dd-trigger').count(),2);

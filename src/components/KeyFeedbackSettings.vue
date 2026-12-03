@@ -1,81 +1,105 @@
-<script setup lang="ts">
-import { onMounted, ref } from 'vue';
-import Dropdown from './Dropdown.vue';
-import { getSettingsRecoveryState, readSettingsSection, updateSettings } from '@/bridge/settingsRepository';
-import { publishKeyFeedbackSettings, readKeyFeedback, type KeyFeedbackSettings } from '@/bridge/keyFeedback';
+<script lang="ts">
+import { ref } from 'vue';
+import { readKeyFeedback, type KeyFeedbackSettings } from '@/bridge/keyFeedback';
 
-const levels = [{value:-1,label:'关闭'}, {value:0,label:'轻'}, {value:1,label:'普通'}, {value:2,label:'重'}];
 const saved = ref(readKeyFeedback(undefined));
 const effective = ref({ ...saved.value });
-const busy = ref(true);
-const error = ref('');
+const saving = ref(false);
+const saveError = ref('');
+let editEpoch = 0;
+// A remounted panel must not clear an unpersisted runtime mute.
+const mute = { sound: false, vibration: false };
+function restricted(policy: KeyFeedbackSettings): KeyFeedbackSettings {
+  return { ...policy, sound: policy.sound && !mute.sound, vibration: policy.vibration && !mute.vibration };
+}
+</script>
+
+<script setup lang="ts">
+import { onBeforeUnmount, onMounted } from 'vue';
+import Dropdown from './Dropdown.vue';
+import { getSettingsRecoveryState, readSettingsSection, updateSettingsWithReceipt } from '@/bridge/settingsRepository';
+import { publishKeyFeedbackSettings } from '@/bridge/keyFeedback';
+
+const levels = [{value:-1,label:'关闭'}, {value:0,label:'轻'}, {value:1,label:'普通'}, {value:2,label:'重'}];
+const ready = ref(false);
+const readError = ref('');
+let disposed = false;
+onBeforeUnmount(() => { disposed = true; });
 
 onMounted(async () => {
+  if (saving.value) { ready.value = true; return; }
+  const epoch = editEpoch;
   try {
     const ui = await readSettingsSection('ui');
+    if (disposed) return;
     if (getSettingsRecoveryState().status !== 'ready') throw new Error('settings-not-ready');
-    saved.value = readKeyFeedback(ui.keyFeedback);
-    effective.value = { ...saved.value };
-    busy.value = false;
+    if (epoch === editEpoch) {
+      saved.value = readKeyFeedback(ui.keyFeedback);
+      effective.value = restricted(saved.value);
+    }
+    ready.value = true;
   } catch {
-    error.value = '无法读取按键反馈设置';
+    if (!disposed) readError.value = '无法读取按键反馈设置';
   }
 });
 
-async function commit(patch: Partial<KeyFeedbackSettings>) {
-  if (busy.value) return;
+async function commit(channel: 'sound' | 'vibration', patch: Partial<KeyFeedbackSettings>) {
+  if (!ready.value || saving.value || disposed) return;
   const prior = saved.value;
-  const desired = { ...prior, ...patch };
+  const entries = Object.entries(patch) as [keyof KeyFeedbackSettings, boolean | number][];
   const wasMutedByGain = patch.sound === true && (prior.volume === 0 || effective.value.volume === 0);
-  if (!wasMutedByGain && Object.entries(patch).every(([key, value]) => prior[key as keyof KeyFeedbackSettings] === value &&
-      effective.value[key as keyof KeyFeedbackSettings] === value)) return;
-  busy.value = true;
-  error.value = '';
+  if (!mute[channel] && !wasMutedByGain && entries.every(([key, value]) => prior[key] === value && effective.value[key] === value)) return;
+  saving.value = true;
+  ++editEpoch;
+  saveError.value = '';
   const active = effective.value;
-  const safe = { ...active, sound: active.sound && desired.sound,
-    volume: desired.volume === 0 ? 0 : active.volume, vibration: active.vibration && desired.vibration };
-  if (safe.sound !== active.sound || safe.volume !== active.volume || safe.vibration !== active.vibration) {
+  if (patch[channel] === false) mute[channel] = true;
+  const safe = restricted(active);
+  if (safe.sound !== active.sound || safe.vibration !== active.vibration) {
     effective.value = safe;
     publishKeyFeedbackSettings(safe);
   }
-  let committed = desired;
   try {
-    await updateSettings(settings => {
-      committed = { ...readKeyFeedback(settings.ui.keyFeedback), ...patch };
-      // Only re-enable a zero gain in the current transaction, not a stale panel snapshot.
-      if (patch.sound === true && committed.volume === 0) committed.volume = 100;
-      settings.ui.keyFeedback = committed;
-    });
+    const committed = await updateSettingsWithReceipt(settings => {
+      const raw = settings.ui.keyFeedback;
+      const next = { ...(raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}), ...patch };
+      if (patch.sound === true && readKeyFeedback(raw).volume === 0) next.volume = 100;
+      settings.ui.keyFeedback = next;
+    }, settings => readKeyFeedback(settings.ui.keyFeedback));
     saved.value = committed;
-    effective.value = committed;
-    publishKeyFeedbackSettings(committed);
+    const matched = entries.every(([key, value]) => committed[key] === value);
+    if (matched) mute[channel] = false;
+    else saveError.value = '按键反馈设置已在别处更改，请重试';
+    effective.value = restricted(committed);
+    publishKeyFeedbackSettings(effective.value);
   } catch {
-    error.value = '未能保存按键反馈设置，请重试';
+    saveError.value = '未能保存按键反馈设置，请重试';
   } finally {
-    busy.value = false;
+    saving.value = false;
   }
 }
 
 function setSound(value: string | number) {
-  if (value === -1) void commit({ sound: false });
+  if (value === -1) void commit('sound', { sound: false });
   else if (value === 0 || value === 1 || value === 2)
-    void commit({ sound: true, soundIntensity: value });
+    void commit('sound', { sound: true, soundIntensity: value });
 }
 
 function setVibration(value: string | number) {
-  if (value === -1) void commit({ vibration: false });
-  else if (value === 0 || value === 1 || value === 2) void commit({ vibration: true, intensity: value });
+  if (value === -1) void commit('vibration', { vibration: false });
+  else if (value === 0 || value === 1 || value === 2)
+    void commit('vibration', { vibration: true, intensity: value });
 }
 </script>
 
 <template>
   <section class="card key-feedback-settings" aria-label="按键反馈" data-key-feedback-silent>
     <h3 class="card-title">按键反馈</h3>
-    <div class="feedback-level"><span>声音强度</span><Dropdown aria-label="声音强度" :options="levels" :disabled="busy"
+    <div class="feedback-level"><span>声音强度</span><Dropdown aria-label="声音强度" :options="levels" :disabled="!ready || saving"
       :model-value="effective.sound && effective.volume > 0 ? effective.soundIntensity ?? 1 : -1" @update:model-value="setSound" /></div>
-    <div class="feedback-level"><span>震动强度</span><Dropdown aria-label="震动强度" :options="levels" :disabled="busy"
+    <div class="feedback-level"><span>震动强度</span><Dropdown aria-label="震动强度" :options="levels" :disabled="!ready || saving"
       :model-value="effective.vibration ? effective.intensity : -1" @update:model-value="setVibration" /></div>
-    <p v-if="error" role="status" class="key-feedback-error">{{ error }}</p>
+    <p v-if="readError || saveError" role="status" class="key-feedback-error">{{ readError || saveError }}</p>
   </section>
 </template>
 

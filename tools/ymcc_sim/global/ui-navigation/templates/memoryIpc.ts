@@ -53,6 +53,7 @@ const shortcutNativeState:Record<string,boolean>={enabled:true,bDoubleMinimize:t
 const shortcutFeedback = new URLSearchParams(location.search).get('shortcutFeedback') === '1';
 const settingsFeedback = new URLSearchParams(location.search).get('settingsFeedback') === '1'
  ? { placementWrites: [] as string[], accelWrites: 0, running: false,
+     policyFields: [] as string[][], latePolicyDelta: null as Record<string, unknown> | null,
      placementReply: 'match', accelReply: 'match', hold: false, release: null as (() => void) | null }
  : null;
 if(settingsFeedback) (window as any).__settingsFeedback = settingsFeedback;
@@ -316,7 +317,22 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='settings.read')return {stamp:String(stamp),unchanged:false,content:files.get(args.path)||JSON.stringify({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:fixture().navigationShortcuts||[]}},outputTarget:{persona:'steamdeck',buttonMappingEnabled:true,gyroEnabled:true},gyroMotion:{enabled:true}},rtss:{monitorOutput:{enabled:true,output:'ymcc'}}})};
  if(cmd==='settings.write'){
   if(settingsFeedback){
-   const placement=JSON.parse(args.content).ui?.windowPlacement;
+   const submitted=JSON.parse(args.content);
+   const placement=submitted.ui?.windowPlacement;
+   const desiredPolicy=submitted.ui?.keyFeedback;
+   if(desiredPolicy&&JSON.stringify(desiredPolicy)!==JSON.stringify(args.baseline?.ui?.keyFeedback)){
+    const prior=args.baseline?.ui?.keyFeedback||{};
+    const keys=[...new Set([...Object.keys(prior),...Object.keys(desiredPolicy)])]
+     .filter(key=>JSON.stringify(prior[key])!==JSON.stringify(desiredPolicy[key]));
+    settingsFeedback.policyFields.push(keys.sort());
+    const document=JSON.parse(files.get(args.path)||args.content);
+    const diskPolicy=document.ui.keyFeedback||={};
+    Object.assign(diskPolicy,settingsFeedback.latePolicyDelta);
+    settingsFeedback.latePolicyDelta=null;
+    for(const key of keys){if(Object.hasOwn(desiredPolicy,key))diskPolicy[key]=desiredPolicy[key];else delete diskPolicy[key];}
+    const content=JSON.stringify(document);files.set(args.path,content);stamp++;
+    return {ok:true,content};
+   }
    if((placement==='left'||placement==='right')&&placement!==args.baseline?.ui?.windowPlacement){
     settingsFeedback.placementWrites.push(placement);
     await holdSettingsFeedback();
