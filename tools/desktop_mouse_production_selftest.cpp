@@ -431,6 +431,13 @@ int main(){
     heldFrame.pad.wButtons=XINPUT_GAMEPAD_A;++heldFrame.tick;
     g_desktopMouseMapper.frame(heldFrame,defaults(),true,fakeSend);
     verify(g_desktopMouseMapper.pointerButtonHeld()&&!dispatch(move),"owned button down denies a drag across shell chrome");
+    activeMissing=true;hit=hwnd(30);cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+    const auto heldGapMoves=moves,heldGapWake=cursorWakeAttempts;
+    verify(dispatch(move)&&moves==heldGapMoves+1&&cursorWakeAttempts==heldGapWake&&cursorInfoReads==0,
+        "Start menu keeps positioning within its own root with an owed button during an activation gap");
+    hit=hwnd(55);
+    verify(!dispatch(move)&&!dispatch(click)&&!dispatch(scroll),"held Start activation gap cannot route into the taskbar or inject new actions");
+    activeMissing=false;cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
     verify(g_desktopMouseMapper.reset(fakeSend)&&!g_desktopMouseMapper.pointerButtonHeld(),"releasing the owned button restores unheld movement");
     revokeAtHit=true;verify(!dispatch(move),"approach cannot bypass a changed foreground");revokeAtHit=false;observedWindow=10;
     value=noGame;value.game.pid=55;publish(value);
@@ -445,6 +452,14 @@ int main(){
         "Explorer moves on its own surface during an active-window gap without a cursor wake packet");
     verify(!dispatch(click)&&!dispatch(scroll)&&!dispatch(key),"missing active window does not authorize actions");
     capture=hwnd(99);verify(!dispatch(move),"unknown activation never admits foreign capture");capture=nullptr;
+    capture=hwnd(30);
+    verify(dispatch(move)&&cursorWakeAttempts==transitionWakeAttempts,
+        "same-root Explorer capture can move inside the confirmed foreground without waking the cursor");
+    hitAtStart=hwnd(51);
+    verify(!dispatch(move),"captured Explorer cannot pull the pointer in from another root during an activation gap");
+    hitAtStart.reset();onceAtHit=[]{capture=hwnd(99);};
+    verify(!dispatch(move),"Explorer activation gap rejects a changed capture during hit testing");
+    capture=nullptr;
     hit=hwnd(99);verify(!dispatch(move),"unknown activation still denies a foreign destination");
     hit=hwnd(30);revokeAtHit=true;verify(!dispatch(move),"active-window gap cannot hide a real foreground change");
     observedWindow=10;revokeAtHit=false;
@@ -488,10 +503,23 @@ int main(){
         verify(step()&&moves==beforeMoves+3,"capture exception is not inherited by the desktop host");
         hit=hwnd(55);
         hitAtStart=hwnd(51);
+        const auto beforeCapturedGap=moves, beforeCapturedGapWake=cursorWakeAttempts;
+        const auto beforeCapturedCursor=cursor;
+        capture=hwnd(55);activeMissing=true;
+        verify(step()&&moves==beforeCapturedGap+1&&cursorWakeAttempts==beforeCapturedGapWake&&injected.size()==beforeActions+1,
+            "held A or X keeps moving inside the captured taskbar when the exact foreground has no active GUI window");
+        onceAtHit=[]{capture=hwnd(99);};
+        verify(step()&&moves==beforeCapturedGap+1,"captured taskbar activation gap stops when capture moves to a foreign window");
+        capture=hwnd(55);hit=hwnd(52);
+        verify(step()&&moves==beforeCapturedGap+1,"captured taskbar activation gap cannot cross taskbar roots");
+        hit=hwnd(55);
+        verify(!desktopMouseDispatch(click,frame)&&!desktopMouseDispatch(scroll,frame)&&injected.size()==beforeActions+1,
+            "captured taskbar activation gap does not authorize a new click or wheel");
+        cursor=beforeCapturedCursor; // Keep the remaining trace away from the clip edge.
         capture=nullptr;activeMissing=true;
-        verify(step()&&moves==beforeMoves+4,"same taskbar can move through a transient active-window gap");
+        verify(step()&&moves==beforeCapturedGap+2,"same taskbar can move through a transient active-window gap");
         frame.pad.wButtons=0;
-        verify(step()&&moves==beforeMoves+5&&injected.size()==beforeActions+2&&
+        verify(step()&&moves==beforeCapturedGap+3&&injected.size()==beforeActions+2&&
             injected.back().kind==Event::Up&&injected.back().action==action,
             "taskbar release settles exactly once without forcing the stick to center");
         activeMissing=false;capture=hwnd(55);menuOwner=hwnd(51);guiFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE;
@@ -536,6 +564,14 @@ int main(){
         hitAtStart=hwnd(63);revokeAtHit=true;
         verify(step()&&moves==popupMoveCount+3,"tracked popup does not survive a foreground change during hit testing");
         observedWindow=10;revokeAtHit=false;
+        const auto trackedGapMoves=moves,trackedGapPackets=cursorWakeAttempts;
+        const auto trackedGapCursor=cursor;
+        activeMissing=true;
+        verify(step()&&moves==trackedGapMoves+1&&cursorWakeAttempts==trackedGapPackets,
+            "the tracked taskbar popup keeps moving through an activation gap after the click is released");
+        onceAtHit=[]{menuOwner=hwnd(99);};
+        verify(step()&&moves==trackedGapMoves+1,"the captured popup activation gap stops when the menu owner changes");
+        menuOwner=hwnd(51);activeMissing=false;cursor=trackedGapCursor;
         const auto ownerMoves=moves,ownerPackets=cursorWakeAttempts;
         activePopup=hwnd(51);
         verify(step()&&moves==ownerMoves+1&&cursorWakeAttempts==ownerPackets,

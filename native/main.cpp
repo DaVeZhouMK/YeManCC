@@ -70129,16 +70129,19 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         (gui.hwndActive==menuTaskbar||isTaskbarPopup(gui.hwndActive));
     // The GUI observation can lack an active window even though our exact
     // foreground lease still holds. This is positioning only, not input.
-    const bool activeGap=move&&!gui.hwndActive&&!gui.hwndCapture;
-    const bool startMenuGap=activeGap&&c.pointerOnly&&!g_desktopMouseMapper.pointerButtonHeld();
-    if(!activeMatches&&!taskbarMenuActive&&!(activeGap&&c.explorer&&!c.pointerOnly)&&!startMenuGap)return 0;
+    const bool activeGap=move&&!gui.hwndActive;
+    const bool startMenuGap=activeGap&&c.pointerOnly&&!gui.hwndCapture;
+    const bool explorerGap=activeGap&&c.explorer&&!c.pointerOnly;
+    if(!activeMatches&&!taskbarMenuActive&&!explorerGap&&!startMenuGap)return 0;
     // The active taskbar menu is not a general capture grant, even if
     // Explorer owns the capture or one of our mouse buttons is still down.
     if(taskbarMenuActive&&gui.hwndCapture&&!isTaskbarPopup(gui.hwndCapture)&&
        (desktopMouseShellChromeRoot(gui.hwndCapture,true)!=menuTaskbar||
         GetWindowThreadProcessId(gui.hwndCapture,nullptr)!=menuThread))return 0;
+    const bool capturedExplorerGap=explorerGap&&gui.hwndCapture;
     HWND shellCapture=nullptr;
-    if(gui.hwndCapture&&!desktopMouseWindowPermitted(gui.hwndCapture,c.pid)&&!isPopup(gui.hwndCapture)){
+    if(gui.hwndCapture&&((!desktopMouseWindowPermitted(gui.hwndCapture,c.pid)&&!isPopup(gui.hwndCapture))||
+       (capturedExplorerGap&&GetAncestor(gui.hwndCapture,GA_ROOT)!=foreground))){
         if(!(move&&c.explorer&&!c.pointerOnly))return 0;
         const bool held=g_desktopMouseMapper.pointerButtonHeld();
         if(!held&&!menuTaskbar)return 0;
@@ -70169,7 +70172,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         pointerWindow=WindowFromPoint(target);
         HWND pointerRoot=nullptr;
         const bool ownedHit=desktopMouseWindowPermitted(pointerWindow,c.pid,&pointerRoot)||isPopup(pointerWindow);
-        if(startMenuGap){
+        if(startMenuGap||(capturedExplorerGap&&!shellCapture)){
             HWND startRoot=nullptr;
             if(!ownedHit||pointerRoot!=foreground||!desktopMouseWindowPermitted(atStart(),c.pid,&startRoot)||startRoot!=foreground)return 0;
         }
@@ -70211,11 +70214,12 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         POINT last{};
         if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return 0;
     }
-    if(startMenuGap||returnToFolder){
+    if(startMenuGap||returnToFolder||capturedExplorerGap){
         // Hit testing can overlap a fresh capture without a foreground event.
+        const bool trackedTaskbar=returnToFolder||(capturedExplorerGap&&shellCapture&&menuTaskbar==shellCapture);
         GUITHREADINFO current{};current.cbSize=sizeof(current);
-        if(!GetGUIThreadInfo(0,&current)||current.hwndCapture||current.hwndActive!=gui.hwndActive||
-           (returnToFolder&&(current.hwndMenuOwner!=gui.hwndMenuOwner||
+        if(!GetGUIThreadInfo(0,&current)||current.hwndCapture!=gui.hwndCapture||current.hwndActive!=gui.hwndActive||
+           (trackedTaskbar&&(current.hwndMenuOwner!=gui.hwndMenuOwner||
              !(current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE)))))return 0;
     }
     if(!desktopMouseCurrent()||!frame.fresh(GetTickCount64())||!desktopMouseSourceCurrent(frame))return 0;
