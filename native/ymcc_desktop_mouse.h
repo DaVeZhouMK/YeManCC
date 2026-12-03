@@ -68,7 +68,16 @@ inline bool outside(SHORT x,SHORT y,int deadzone){
     const int d=32767*deadzone/100;
     return static_cast<std::int64_t>(x)*x+static_cast<std::int64_t>(y)*y>static_cast<std::int64_t>(d)*d;
 }
-inline bool analog(const XINPUT_GAMEPAD& p,int deadzone){return outside(p.sThumbLX,p.sThumbLY,deadzone)||outside(p.sThumbRX,p.sThumbRY,deadzone);}
+struct StickInterest {
+    std::uint8_t deadzone=22,enabled=3;
+    unsigned activeMask(const XINPUT_GAMEPAD& p) const noexcept {
+        return ((enabled&1u)&&outside(p.sThumbLX,p.sThumbLY,deadzone)?1u:0u)|
+            ((enabled&2u)&&outside(p.sThumbRX,p.sThumbRY,deadzone)?2u:0u);
+    }
+};
+inline constexpr StickInterest stickInterest(const Profile& p) noexcept {
+    return {static_cast<std::uint8_t>(p.deadzone),static_cast<std::uint8_t>((p.left!=Disabled?1u:0u)|(p.right!=Disabled?2u:0u))};
+}
 enum SourceKind : unsigned { Xbox=1, MsiDinput=2 };
 struct Source {
     std::uint64_t topology=0;unsigned slot=0,kind=0;
@@ -111,9 +120,9 @@ struct SampleCadence {
     static constexpr std::uint64_t analogIntervalUs=15000;
     struct Admission {bool edge=false,queue=false,active=false;};
     template<class MotionClock>
-    Admission inspect(Frame& f,std::uint64_t session,int deadzone,MotionClock readMotion) const noexcept {
+    Admission inspect(Frame& f,std::uint64_t session,StickInterest interest,MotionClock readMotion) const noexcept {
         const auto buttons=f.live?digital(f.pad):0;
-        const auto sticks=stickMask(f,deadzone);
+        const auto sticks=f.live?interest.activeMask(f.pad):0;
         const bool edge=session!=session_||f.lease!=lease_||f.live!=live_||f.source!=source_||
             f.sourceSerial!=sourceSerial_||buttons!=buttons_||sticks!=sticks_;
         // Every delivered live frame shares the same clock; unchanged neutral/buttons need no timestamp.
@@ -121,16 +130,11 @@ struct SampleCadence {
         const auto time=f.motionTime();
         return {edge,edge||(sticks&&time>=tick_&&time-tick_>=analogIntervalUs),buttons!=0||sticks!=0};
     }
-    void accepted(const Frame& f,std::uint64_t session,int deadzone) noexcept {
+    void accepted(const Frame& f,std::uint64_t session,StickInterest interest) noexcept {
         session_=session;lease_=f.lease;tick_=f.motionTime();source_=f.source;sourceSerial_=f.sourceSerial;live_=f.live;
-        buttons_=f.live?digital(f.pad):0;sticks_=stickMask(f,deadzone);
+        buttons_=f.live?digital(f.pad):0;sticks_=f.live?interest.activeMask(f.pad):0;
     }
 private:
-    // Each stick has its own neutral gate when resuming an interrupted gesture.
-    static unsigned stickMask(const Frame& f,int deadzone) noexcept {
-        return f.live?static_cast<unsigned>(outside(f.pad.sThumbLX,f.pad.sThumbLY,deadzone))|
-            (static_cast<unsigned>(outside(f.pad.sThumbRX,f.pad.sThumbRY,deadzone))<<1):0;
-    }
     std::uint64_t session_=0,lease_=0,tick_=0,sourceSerial_=0;
     Source source_{};
     std::uint32_t buttons_=0;
@@ -203,7 +207,7 @@ public:
         if(!raw)awaitDigitalNeutral_=false;
         const auto d=awaitDigitalNeutral_?0:raw;
         const auto time=f.motionTime();
-        if(!armed_){armed_=d==0&&!analog(f.pad,p.deadzone);tick_=time;return true;}
+        if(!armed_){armed_=d==0&&!stickInterest(p).activeMask(f.pad);tick_=time;return true;}
         const auto dt=static_cast<double>(std::min<std::uint64_t>(tick_&&time>tick_?time-tick_:0,32000))*.001;tick_=time;
         std::bitset<ActionCount> desired;
         auto pressed=[&](unsigned k){return (d&(k==LT?0x10000u:k==RT?0x20000u:buttonMasks[k]))!=0;};

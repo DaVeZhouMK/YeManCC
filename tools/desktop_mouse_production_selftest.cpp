@@ -90,13 +90,13 @@ static struct SharedInputSnapshot {
     SharedPowerV1 sharedPower;
 } g_inputCaptureGamepadSnapshot;
 static std::atomic<bool> g_desktopMouseFeeding{true};
-static std::atomic<int> g_desktopMouseDeadzone{22};
+static std::atomic<ymcc::desktopMouse::StickInterest> g_desktopMouseStickInterest{};
 static std::atomic<std::uint64_t> g_desktopMouseLastHeldSeen{0},g_desktopMouseFeedSession{1};
 static std::mutex g_desktopMouseSampleMx;
 static ymcc::desktopMouse::Inbox g_desktopMouseInbox;
 static ymcc::desktopMouse::SourceFence g_desktopMouseSourceFence;
 static ymcc::desktopMouse::Mapper g_desktopMouseMapper;
-static const auto g_desktopMouseActiveProfile=ymcc::desktopMouse::defaults();
+static auto g_desktopMouseActiveProfile=ymcc::desktopMouse::defaults();
 static bool g_desktopMouseReleaseOwed=false,g_desktopMouseInputActive=false;
 static std::atomic<std::uint64_t> g_desktopMouseArmedAt{100};
 static struct Policy {
@@ -1156,6 +1156,45 @@ int main(){
         ++g_desktopMouseFeedSession;
         g_desktopMouseFeeding.store(true);
     };
+    {
+        const auto normal=g_desktopMouseActiveProfile;
+        const auto setRight=[&](int mode){
+            g_desktopMouseActiveProfile.right=mode;
+            g_desktopMouseStickInterest.store(stickInterest(g_desktopMouseActiveProfile));
+        };
+        setRight(Disabled);
+        g_xinputPads[1]={};g_xinputPads[1].sThumbRX=32767;
+        armFocusCase(false);read(2);desktopMousePump();
+        const auto idleWake=g_mousePolicy.samples,idleClock=motionClockReads;
+        const auto idleOutput=injected.size();
+        verify(!g_desktopMouseInputActive,"a disabled deflected stick is idle on the production worker");
+        for(unsigned i=0;i<10000;++i){
+            g_xinputPads[1].sThumbRX=i&1?32767:0;
+            read(2);
+        }
+        verify(g_mousePolicy.samples==idleWake&&motionClockReads==idleClock&&injected.size()==idleOutput,
+            "10000 disabled stick changes do not queue, wake or consult the motion clock");
+        g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;read(2);desktopMousePump();
+        verify(injected.size()==idleOutput+1&&injected.back().kind==Event::Down&&injected.back().action==LeftClick,
+            "a configured click works while the unconfigured stick stays deflected");
+        g_xinputPads[1].wButtons=0;read(2);desktopMousePump();
+        verify(injected.size()==idleOutput+2&&injected.back().kind==Event::Up&&!g_desktopMouseInputActive,
+            "the last configured release returns the worker to idle");
+        const auto beforeMove=moves;
+        g_xinputPads[1].sThumbLX=32767;cursor={-300,30};
+        modeledTick+=16;read(2);desktopMousePump();
+        verify(moves==beforeMove+1&&g_desktopMouseInputActive,"the enabled stick still moves the cursor");
+        desktopMouseDisarm();
+        setRight(Pointer);
+        g_xinputPads[1].sThumbLX=0;
+        armFocusCase(false);read(2);desktopMousePump();
+        g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;read(2);desktopMousePump();
+        verify(moves==beforeMove+1&&injected.size()==idleOutput+2,
+            "a newly enabled held stick and button cannot replay on admission");
+        desktopMouseDisarm();g_xinputPads[1]={};
+        g_desktopMouseActiveProfile=normal;
+        g_desktopMouseStickInterest.store(stickInterest(g_desktopMouseActiveProfile));
+    }
     for(const unsigned reason:{0u,1u,2u,3u}){
         // Unknown, a different physical path, virtual reclassification, or an
         // excluded slot. Keep the global epochs unchanged for these transitions.

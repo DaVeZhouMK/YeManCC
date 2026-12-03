@@ -22,12 +22,29 @@ int main(int argc,char** argv){
     bad=encode(joy);bad["alternate"][A]=Layer;verify(!decode(bad,decoded),"no nested layer");
     bad=encode(joy);bad["buttons"][A]=1.5;verify(!decode(bad,decoded),"integer wire actions");
 
+    for(const auto disableLeft:{false,true}){
+        auto p=joy;
+        (disableLeft?p.left:p.right)=Disabled;
+        Frame drift{{},{12,1,Xbox},90,1,true};
+        (disableLeft?drift.pad.sThumbLX:drift.pad.sThumbRX)=26000;
+        Mapper m;
+        std::vector<Event::Kind> clicks;
+        const auto step=[&](WORD buttons){
+            drift.pad.wButtons=buttons;drift.tick+=16;
+            return m.frame(drift,p,false,[&](const Event& event){clicks.push_back(event.kind);return 1;});
+        };
+        verify(step(XINPUT_GAMEPAD_A)&&clicks.empty(),"a physical button held on admission still requires release");
+        verify(step(0)&&step(XINPUT_GAMEPAD_A)&&step(0)&&clicks==std::vector<E::Kind>{E::Down,E::Up},
+            "a disabled deflected stick cannot prevent a new click after digital neutral");
+    }
+
     SampleCadence cadence;
+    const auto joySticks=stickInterest(joy);
     Frame input{{},{12,1,1},100,1,true};
     unsigned motionReads=0;
     const auto readMotion=[&]{++motionReads;return input.tick*1000;};
-    auto accept=[&](std::uint64_t session){const auto a=cadence.inspect(input,session,joy.deadzone,readMotion);
-        if(a.queue)cadence.accepted(input,session,joy.deadzone);
+    auto accept=[&](std::uint64_t session){const auto a=cadence.inspect(input,session,joySticks,readMotion);
+        if(a.queue)cadence.accepted(input,session,joySticks);
         return a;
     };
     verify(accept(1).edge&&motionReads==1,"first neutral sampled and timestamped for arm");
@@ -38,7 +55,7 @@ int main(int argc,char** argv){
     verify(accept(1).edge&&motionReads==2,"button down timestamps and queues immediately");
     unsigned heldSamples=0;
     for(unsigned i=0;i<125;++i){input.tick+=8;const auto a=accept(1);if(a.queue)++heldSamples;}
-    verify(heldSamples==0&&cadence.inspect(input,1,joy.deadzone,readMotion).active&&motionReads==2,
+    verify(heldSamples==0&&cadence.inspect(input,1,joySticks,readMotion).active&&motionReads==2,
         "held digital stays live without waking worker or reading motion clock");
     input.pad.wButtons=0;
     verify(accept(1).edge&&motionReads==3,"button release timestamps and queues even in same tick");
@@ -49,26 +66,26 @@ int main(int argc,char** argv){
     verify(moves==62&&motionReads==129,"steady analog still reads the clock and is paced to 16 ms per sample");
     SampleCadence precise;
     auto sameTick=input;sameTick.motionUs=300000;
-    precise.accepted(sameTick,1,joy.deadzone);
+    precise.accepted(sameTick,1,joySticks);
     std::uint64_t preciseTime=308000;
     const auto readPrecise=[&]{return preciseTime;};
-    verify(!precise.inspect(sameTick,1,joy.deadzone,readPrecise).queue,"8 ms within the analog budget does not wake the worker");
+    verify(!precise.inspect(sameTick,1,joySticks,readPrecise).queue,"8 ms within the analog budget does not wake the worker");
     preciseTime+=8000;
-    verify(precise.inspect(sameTick,1,joy.deadzone,readPrecise).queue&&sameTick.motionUs==preciseTime,
+    verify(precise.inspect(sameTick,1,joySticks,readPrecise).queue&&sameTick.motionUs==preciseTime,
         "analog step arrives in 16 ms on the same clock even if the coarse tick does not advance");
     for(const auto centering:{&XINPUT_GAMEPAD::sThumbLX,&XINPUT_GAMEPAD::sThumbRX}){
         SampleCadence dual;
         Frame sample{{},{12,1,Xbox},200,1,true};
         sample.pad.sThumbLX=sample.pad.sThumbRX=25000;
         const auto clock=[&]{return sample.tick*1000;};
-        verify(dual.inspect(sample,1,joy.deadzone,clock).edge,"two deflected sticks establish the initial edges");
-        dual.accepted(sample,1,joy.deadzone);
+        verify(dual.inspect(sample,1,joySticks,clock).edge,"two deflected sticks establish the initial edges");
+        dual.accepted(sample,1,joySticks);
         sample.tick+=4;sample.pad.*centering=0;
-        const auto neutral=dual.inspect(sample,1,joy.deadzone,clock);
+        const auto neutral=dual.inspect(sample,1,joySticks,clock);
         verify(neutral.edge&&neutral.queue&&neutral.active,"a single stick centers even while the other stays active");
-        dual.accepted(sample,1,joy.deadzone);
+        dual.accepted(sample,1,joySticks);
         sample.tick+=4;sample.pad.*centering=25000;
-        verify(dual.inspect(sample,1,joy.deadzone,clock).edge,"the same stick reactivates within the pacing interval");
+        verify(dual.inspect(sample,1,joySticks,clock).edge,"the same stick reactivates within the pacing interval");
     }
     input.pad.sThumbLX=0;
     verify(accept(1).edge&&accept(2).edge,"analog neutral and renewed session both queue");

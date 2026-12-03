@@ -69561,7 +69561,8 @@ static ymcc::mousePolicy::ProviderOperationLock g_mouseModeMx([]{g_mousePolicy.d
 static ymcc::desktopMouse::Mapper g_desktopMouseMapper;
 static ymcc::desktopMouse::SourceFence g_desktopMouseSourceFence;
 static std::atomic<std::uint64_t> g_desktopMouseBoundary{1};
-static std::atomic<int> g_desktopMouseDeadzone{22};
+static_assert(std::atomic<ymcc::desktopMouse::StickInterest>::is_always_lock_free);
+static std::atomic<ymcc::desktopMouse::StickInterest> g_desktopMouseStickInterest{};
 static std::mutex g_desktopMouseSampleMx;
 static ymcc::desktopMouse::Inbox g_desktopMouseInbox;
 static ymcc::desktopMouse::Profile g_desktopMouseProfile=ymcc::desktopMouse::defaults();
@@ -69633,9 +69634,9 @@ static void desktopMousePhysicalFrame(const XINPUT_GAMEPAD& pad,ymcc::desktopMou
        session!=g_desktopMouseFeedSession.load(std::memory_order_acquire)||
        now<g_desktopMouseArmedAt.load(std::memory_order_relaxed))return;
     const auto lease=g_desktopMouseBoundary.load(std::memory_order_acquire);
-    const auto dz=g_desktopMouseDeadzone.load(std::memory_order_relaxed);
+    const auto interest=g_desktopMouseStickInterest.load(std::memory_order_relaxed);
     Frame frame{pad,source,now,lease,live,g_desktopMouseSourceFence.publish(source,live)};
-    const auto admission=cadence.inspect(frame,session,dz,desktopMouseMotionTime);
+    const auto admission=cadence.inspect(frame,session,interest,desktopMouseMotionTime);
     if(admission.active)g_desktopMouseLastHeldSeen.store(now,std::memory_order_relaxed);
     if(!admission.queue)return;
     bool wake=false;
@@ -69645,7 +69646,7 @@ static void desktopMousePhysicalFrame(const XINPUT_GAMEPAD& pad,ymcc::desktopMou
            g_desktopMouseFeedSession.load(std::memory_order_relaxed)!=session)return;
         wake=g_desktopMouseInbox.push(frame,admission.edge);
     }
-    cadence.accepted(frame,session,dz);
+    cadence.accepted(frame,session,interest);
     if(wake)g_mousePolicy.desktopSampleReady();
 }
 
@@ -70418,6 +70419,7 @@ static void desktopMousePump() {
     }
     const auto& c=g_desktopMouseContext;
     const auto& p=g_desktopMouseActiveProfile;
+    const auto interest=stickInterest(p);
     for(size_t i=0;i<batch.size;++i){
         const auto& frame=batch.frames[i];
         if(frame.lease!=c.desktopBoundary||frame.tick<g_desktopMouseArmedAt.load(std::memory_order_relaxed))continue;
@@ -70440,7 +70442,7 @@ static void desktopMousePump() {
             if(resume)g_desktopMouseMapper.resumePointer(*pointer,started);
             continue;
         }
-        g_desktopMouseInputActive=frame.live&&(digital(frame.pad)||analog(frame.pad,p.deadzone));
+        g_desktopMouseInputActive=frame.live&&(digital(frame.pad)||interest.activeMask(frame.pad));
         if(!g_desktopMouseInputActive)desktopMouseSetCursorDemand(false);
         if(!g_desktopMouseMapper.frame(frame,p,c.pointerOnly,[&](const Event& e){return desktopMouseDispatch(e,frame);})){
             desktopMouseRecordRouteFact(RouteFact::MapperReset);
@@ -70830,7 +70832,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
             if(!desktopMouseDisarm())return failure("ymcc_release_pending","YMCC 鼠标按键正在释放。");
             desktopMouseLoadProfileLocked();
             g_desktopMouseActiveProfile=g_desktopMouseProfile;
-            g_desktopMouseDeadzone.store(g_desktopMouseProfile.deadzone,std::memory_order_relaxed);
+            g_desktopMouseStickInterest.store(ymcc::desktopMouse::stickInterest(g_desktopMouseActiveProfile),std::memory_order_relaxed);
             g_desktopMouseContext=std::move(context);
             g_desktopMousePower=power;g_desktopMousePowerCancellation=std::move(cancellation);
             if(!desktopMouseCurrent()){desktopMouseDisarm();return requestRetired();}
