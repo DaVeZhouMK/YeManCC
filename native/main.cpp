@@ -1539,7 +1539,7 @@ static void gamepadSerialRetireKeyFeedbackEpoch(bool powerGateClosed = false) {
     }
 }
 
-static void gamepadSerialRetryKeyFeedbackReturnOnWake(unsigned long long generation) {
+static void gamepadSerialExpediteKeyFeedbackReturn(unsigned long long generation) {
     if(!generation)return;
     std::lock_guard<std::mutex> lock(g_gamepadSerialMx);
     if(!g_gamepadSerialStarted||g_gamepadSerialStopping||g_exitRequested.load(std::memory_order_acquire)||
@@ -1549,6 +1549,10 @@ static void gamepadSerialRetryKeyFeedbackReturnOnWake(unsigned long long generat
         stop=FeedbackStopDeadline{generation,0,0};
         g_gamepadSerialCv.notify_one();
     }
+}
+
+static void gamepadSerialRetryKeyFeedbackReturnOnWake(unsigned long long generation) {
+    gamepadSerialExpediteKeyFeedbackReturn(generation);
 }
 
 // B1 前置声明（定义在本文件后段的聚焦隔离模块；此处只用于队列任务归属校验）。
@@ -96496,6 +96500,14 @@ static ymcc::touchhaptic::SourceToken nativePhysicalFeedbackReady() {
         token.identity=target.identityEpoch;token.generation=target.sourceGeneration;token.topology=g_xinputTopologyEpoch.load();}
     return token;
 }
+static void keyFeedbackPublishAttemptedReturn(unsigned long long generation, unsigned long long epoch) {
+    // With the physical owner installed, cover a sleep fence that crossed the
+    // driver call before the power coordinator could see this return owner.
+    g_keyFeedbackReturnGeneration.store(generation,std::memory_order_release);
+    if(!hardwareWriteAllowed() || epoch!=g_keyFeedbackConfirmEpoch.load(std::memory_order_acquire))
+        gamepadSerialExpediteKeyFeedbackReturn(generation);
+}
+
 static bool keyFeedbackConfirmCurrent(const KeyFeedbackConfirm& ticket) {
     const auto now=GetTickCount64();
     return now>=ticket.issued && now-ticket.issued<=200 && ticket.strength>0 &&
@@ -96696,7 +96708,7 @@ static ymcc::touchhaptic::Receipt nativePhysicalFeedbackStart(int strength,int d
     target.keyPulse=keyConfirm!=nullptr;
     g_feedbackPulseTarget=target;g_feedbackPulseActive=!(game&&receipt.ok&&(*gameMotors)[0]==0&&(*gameMotors)[1]==0);g_feedbackPulseTouch=touch;
     receipt.pulseGeneration=keyConfirm?reservedKeyStop:++g_rogVibratePulseGen;
-    if(keyConfirm)g_keyFeedbackReturnGeneration.store(reservedKeyStop,std::memory_order_release);
+    if(keyConfirm)keyFeedbackPublishAttemptedReturn(reservedKeyStop,keyConfirm->epoch);
     if(!game&&!touch)gamepadSerialGameManualStarted(receipt.pulseGeneration);
     return receipt;
 }
@@ -97165,12 +97177,13 @@ static void nativeScreenTouchpadHapticPulse(unsigned contacts,bool pulse,int str
 static json* g_touchFeedbackTestWrites=nullptr;
 static HANDLE g_touchFeedbackTestStopEvent=nullptr;
 static bool g_touchFeedbackTestRejectZero=false;
+static bool g_touchFeedbackTestRejectNonzero=false;
 static DWORD touchFeedbackTestSetState(DWORD slot,XINPUT_VIBRATION* vibration) {
     g_touchFeedbackTestWrites->push_back({{"slot",slot},{"left",vibration->wLeftMotorSpeed},{"right",vibration->wRightMotorSpeed}});
     if(g_touchFeedbackTestStopEvent){if(!vibration->wLeftMotorSpeed&&!vibration->wRightMotorSpeed)SetEvent(g_touchFeedbackTestStopEvent);
         else ResetEvent(g_touchFeedbackTestStopEvent);}
-    return g_touchFeedbackTestRejectZero&&!vibration->wLeftMotorSpeed&&!vibration->wRightMotorSpeed
-        ? ERROR_NOT_READY : ERROR_SUCCESS;
+    const bool nonzero=vibration->wLeftMotorSpeed||vibration->wRightMotorSpeed;
+    return (nonzero?g_touchFeedbackTestRejectNonzero:g_touchFeedbackTestRejectZero)?ERROR_NOT_READY:ERROR_SUCCESS;
 }
 #include "touch_dinput_fixture.h"
 static json nativeTouchFeedbackOutputSelfTest() {
@@ -97257,6 +97270,33 @@ static json nativeTouchFeedbackOutputSelfTest() {
         g_gamepadSerialFeedbackStop->generation==freshReturn&&g_gamepadSerialFeedbackStop->due==1234&&
         g_gamepadSerialFeedbackStop->keyEpoch==freshEpoch&&writes.size()==2);
     g_gamepadSerialFeedbackStop.reset();g_gamepadSerialStarted=false;g_keyFeedbackReturnGeneration=0;
+    // Driver and both power boundaries are controlled by this output-only fixture.
+    for(const int scenario : {0,1,2}) {
+        const bool closing=scenario!=0, rejectWrite=scenario==2;
+        writes.clear();
+        g_gamepadSerialStarted=true;
+        const auto owner=++g_rogVibratePulseGen, epoch=g_keyFeedbackConfirmEpoch.load();
+        const bool reserved=gamepadSerialScheduleFeedbackStop(owner,18,epoch);
+        const auto due=g_gamepadSerialFeedbackStop ? g_gamepadSerialFeedbackStop->due : 0;
+        XINPUT_VIBRATION nonzero{500,500};
+        g_touchFeedbackTestRejectNonzero=rejectWrite;
+        const auto rc=g_feedbackSetState(g_feedbackPulseTarget.slot,&nonzero);
+        g_touchFeedbackTestRejectNonzero=false;
+        if(closing)g_hardwareWriteGate=false; // The gate closes before the coordinator retires the key epoch.
+        g_feedbackPulseActive=true;
+        keyFeedbackPublishAttemptedReturn(owner,epoch);
+        const auto pending=std::exchange(g_gamepadSerialFeedbackStop,std::nullopt);
+        const bool rightDeadline=pending&&pending->generation==owner&&pending->due==(closing?0:due);
+        const bool rightOwner=g_keyFeedbackReturnGeneration==owner;
+        if(pending)physicalFeedbackFinish(pending->generation);
+        const char* name=!closing?"key-live-driver-write-keeps-normal-zero-deadline":
+            rejectWrite?"key-sleep-failed-nonzero-still-returns-original-source":"key-sleep-late-driver-write-advances-only-its-own-zero";
+        check(name,reserved&&due&&rc==(rejectWrite?ERROR_NOT_READY:ERROR_SUCCESS)&&rightDeadline&&rightOwner&&writes.size()==2&&
+            writes[0]["slot"]==0&&writes[0]["left"]==500&&writes[0]["right"]==500&&
+            writes[1]["slot"]==0&&writes[1]["left"]==0&&writes[1]["right"]==0&&
+            !g_feedbackPulseActive&&!g_keyFeedbackReturnGeneration);
+        g_hardwareWriteGate=true;g_gamepadSerialStarted=false;
+    }
     ymcc::sleeppower::SharedPowerV1 beforeSleep;
     beforeSleep.generation=feedbackFixturePower;
     beforeSleep.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
