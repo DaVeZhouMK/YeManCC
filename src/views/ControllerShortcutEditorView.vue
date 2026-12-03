@@ -755,8 +755,10 @@ function cancelRecording(reason = '已取消录制。'): void {
   clearDesktopRecording();
   void stopNativeRecording();
 }
-async function startRecording(): Promise<void> {
+async function startRecording(event: MouseEvent): Promise<void> {
   if (!activeRule.value || inputMethod.value !== 'record' || busy.value || recording.value || recordingBusy.value || editorDisposed) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const target = event.currentTarget as HTMLElement;
   pendingCombination.value = null;
   clearDesktopRecording();
   const generation = ++recordingGeneration;
@@ -771,6 +773,9 @@ async function startRecording(): Promise<void> {
     }
     recording.value = true;
     recordingStatus.value = '按下组合后全部松开；正在尝试屏蔽专用键原动作，屏蔽失败仍可录制，最多 4 键。';
+    if (origin && target.isConnected && target.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
+      confirmFeedback(overlayEl.value, origin);
+    }
     if (isNativeRuntime) recordingSuppressionTimer = window.setTimeout(() => { void refreshRecordingSuppression(generation); }, 250);
   } catch (error) { recordingStatus.value = `录制启动失败：${(error as Error).message}`; }
   finally { recordingBusy.value = false; }
@@ -1124,7 +1129,7 @@ onBeforeUnmount(() => {
           <section class="edit-column" data-gp-pane="shortcut-settings">
             <section v-if="activeRule" class="card rule-editor-card" :class="{'rule-editor-card--creating':creating}">
               <nav class="io-flow" aria-label="输入到输出的编辑流程"><template v-for="(step,index) in creationSteps.slice(0,3)" :key="step.id"><span v-if="index" class="flow-arrow" aria-hidden="true">→</span><span :class="{current:creating && newStep===step.id}">{{step.label}}</span></template></nav>
-              <div v-if="creating" class="creation-guide" aria-live="polite"><div class="creation-guide-row"><b>新建动作 · {{creationSteps.findIndex(step=>step.id===newStep)+1}} / 4</b><button v-if="newStep==='input' && inputMethod==='record'" class="creation-record-entry" type="button" :disabled="busy||recording||recordingBusy" @click="startRecording">开始录制</button></div><p>{{creationHelp}}</p></div>
+              <div v-if="creating" class="creation-guide" aria-live="polite"><div class="creation-guide-row"><b>新建动作 · {{creationSteps.findIndex(step=>step.id===newStep)+1}} / 4</b><button v-if="newStep==='input' && inputMethod==='record'" class="creation-record-entry" type="button" :disabled="busy||recording||recordingBusy" data-key-feedback-own-cue @click="startRecording">开始录制</button></div><p>{{creationHelp}}</p></div>
               <p v-if="inputIssue" class="input-issue" role="alert" data-input-issue><InlineIcon name="warning"/>{{inputIssue}}</p>
 
               <div v-show="(!creating || newStep==='input') && (!outputPickerOpen || outputActionVariant === 'library')" class="editor-bubble recorder-bubble"><ControllerComboInput :method="inputMethod" :variant="inputFlowVariant" :mode="recordMode" :persona="diagramPersona" :inputs="activeRule.inputs" :captured="recordingInputs" :candidate="pendingCombination" :catalog="oemKeys" :recording="recording" :busy="busy" :recording-busy="recordingBusy" :status="recordingStatus" @mode="onRecordingMode" @method="changeInputMethod" @oem-key="bindOemKey" @confirm-oem="confirmOemCombination" @cancel-oem="pendingCombination=null" @record="startRecording" @cancel-recording="cancelRecording" @clear="clearCombination" @oem="bindOemKey" @toggle-button="toggleManualButton" @accept="acceptCombination" @discard-candidate="pendingCombination = null" /></div>

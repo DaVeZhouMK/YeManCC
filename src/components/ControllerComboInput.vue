@@ -4,7 +4,7 @@ import { controllerOemDisplayCatalog, controllerShortcutInputLabel, controllerSh
 import { CONTROLLER_BUTTONS, CONTROLLER_SHORTCUT_MAX_INPUTS, formatControllerShortcutInputs, isHandheldExtendedKey, type ControllerShortcutInput, type ControllerShortcutRecordMode, type OemKeysSnapshot } from '@/bridge/controllerShortcutRules';
 import { CONTROLLER_DIAGRAMS, controllerDiagramPersona } from '@/bridge/controllerDeviceDiagram';
 const props = defineProps<{ method?: 'record' | 'oem'; variant?: 'quick' | 'confirm' | 'picker'; mode?: ControllerShortcutRecordMode; persona: string; inputs: readonly ControllerShortcutInput[]; captured: readonly ControllerShortcutInput[]; candidate?: readonly ControllerShortcutInput[] | null; catalog: OemKeysSnapshot; recording: boolean; busy: boolean; recordingBusy: boolean; status: string }>();
-const emit = defineEmits<{ (event: 'method', value: 'record' | 'oem'): void; (event: 'oem-key', value: string): void; (event: 'confirm-oem'): void; (event: 'cancel-oem'): void; (event: 'record'): void; (event: 'cancel-recording'): void; (event: 'clear'): void }>();
+const emit = defineEmits<{ (event: 'method', value: 'record' | 'oem'): void; (event: 'oem-key', value: string): void; (event: 'confirm-oem'): void; (event: 'cancel-oem'): void; (event: 'record', activation: MouseEvent): void; (event: 'cancel-recording'): void; (event: 'clear'): void }>();
 const visibleInputs = computed(() => props.recording ? props.captured : props.method === 'oem' && props.candidate ? props.candidate : props.inputs);
 const displayCatalog = computed(() => controllerOemDisplayCatalog(props.persona, props.catalog));
 const dedicatedKeys = computed(() => displayCatalog.value.keys.filter(key => key.backIndex === null));
@@ -31,7 +31,7 @@ const mixed=computed(()=>traditionalKeys.value.length>0&&visibleInputs.value.som
    <p v-else class="capture-status oem-input-empty">当前设备没有可选择的专用键或背键，请使用录制输入。</p>
    <div class="oem-input-actions"><button class="confirm-oem-input" type="button" :disabled="busy||recordingBusy||!candidate?.length" @click="emit('confirm-oem')">使用所选按键</button><button type="button" :disabled="busy||recordingBusy||!visibleInputs.length" @click="emit('clear')">清空</button><button v-if="candidate" type="button" :disabled="busy||recordingBusy" @click="emit('cancel-oem')">取消选择</button></div>
   </div>
-  <div v-else class="record-actions"><button type="button" class="record-action" :class="{recording}" :disabled="busy||recordingBusy" @click="recording?emit('cancel-recording'):emit('record')">{{recording?'取消录制':inputs.length?'重新录制输入':'录制输入'}}</button><button type="button" class="clear-combination" :disabled="busy||recording||recordingBusy||!inputs.length" @click="emit('clear')">清空</button></div>
+  <div v-else class="record-actions"><button type="button" class="record-action" :class="{recording}" :disabled="busy||recordingBusy" :data-key-feedback-own-cue="recording?undefined:''" @click="recording?emit('cancel-recording'):emit('record',$event)">{{recording?'取消录制':inputs.length?'重新录制输入':'录制输入'}}</button><button type="button" class="clear-combination" :disabled="busy||recording||recordingBusy||!inputs.length" @click="emit('clear')">清空</button></div>
   <p v-if="mixed" class="mixed-notice" role="status">混合输入 · 含键盘：{{traditionalKeys.map(label).join(' + ')}}。可能来自掌机键盘映射，可保留使用。</p>
   <p class="capture-status" aria-live="polite">{{status || (manual ? '选择专用键或背键，无需按下实体键。' : '手柄、背键、专用键与键鼠均可录制和组合。')}}</p>
  </section>
