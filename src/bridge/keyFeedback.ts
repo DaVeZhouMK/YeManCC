@@ -6,7 +6,7 @@ import { isGamepadActivation } from '@/gamepad/activationEvidence';
 export type KeyFeedbackCue = 'ShowModal' | 'HideModal' | 'PagedNavigation' | 'ToggleOn' | 'ToggleOff' |
   'SliderUp' | 'SliderDown' | 'ChangeTabs' | 'InnerTabs' | 'DefaultOk' | 'OpenSideMenu' | 'CloseSideMenu' | 'BasicNav' | 'FailedNav';
 
-export type KeyFeedbackSwitchCommit = (value: boolean, accepted: () => void) => void | Promise<void>;
+export type KeyFeedbackSwitchCommit = (value: boolean, accepted: () => void, origin: KeyFeedbackScope | null) => void | Promise<void>;
 export type KeyFeedbackTier = 0 | 1 | 2;
 
 export interface KeyFeedbackSettings {
@@ -209,8 +209,8 @@ export function captureKeyFeedbackPopupActivation(event: MouseEvent): KeyFeedbac
 
 export function feedbackOnSwitch(event: MouseEvent, expected: boolean, read: () => boolean,
   commit: KeyFeedbackSwitchCommit): void | Promise<void> {
-  const power = captureKeyFeedbackActivationPower(event);
   const target = event.currentTarget as HTMLElement;
+  const power = target?.closest(silentFeedbackTarget) ? null : captureKeyFeedbackActivationPower(event);
   let pending = !!power && read() !== expected;
   return commit(expected, () => {
     if (!pending) return;
@@ -219,7 +219,7 @@ export function feedbackOnSwitch(event: MouseEvent, expected: boolean, read: () 
       if (target.isConnected && read() === expected && visibleFeedbackTarget(target))
         sendKeyFeedback(expected ? 'ToggleOn' : 'ToggleOff', target, power);
     });
-  });
+  }, power);
 }
 
 // Popup owners call these at presentation and at the decision to dismiss.

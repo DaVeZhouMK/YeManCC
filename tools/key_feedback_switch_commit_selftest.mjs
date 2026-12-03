@@ -18,6 +18,8 @@ const staticWakeFeedbackOnly = process.argv.includes('--static-wake-feedback-onl
 const fanFeedbackOnly = process.argv.includes('--fan-feedback-only');
 const outputFeedbackOnly = process.argv.includes('--output-feedback-only');
 const dropdownOwnerCase = process.argv.find(arg => arg.startsWith('--dropdown-owner='))?.slice('--dropdown-owner='.length);
+const hibernateBoundary = process.argv.find(arg => arg.startsWith('--hibernate-boundary='))?.slice('--hibernate-boundary='.length);
+if (hibernateBoundary !== undefined) assert(['synthetic','covered','late'].includes(hibernateBoundary));
 const out = path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 
@@ -389,6 +391,7 @@ try {
     if (fanFeedbackOnly && !/^fan(?:&|$)/.test(pageName)) return;
     if (outputFeedbackOnly && !/^output(?:&|$)/.test(pageName)) return;
     if (dropdownOwnerCase && pageName !== 'dropdown-owner&case='+dropdownOwnerCase) return;
+    if (hibernateBoundary && pageName !== 'sleep-guard&hibernateBoundary='+hibernateBoundary) return;
     await page.goto(`http://127.0.0.1:${server.address().port}/?page=${pageName}`);
     await run();
     assert.deepEqual(errors, []);
@@ -597,6 +600,53 @@ try {
       assert.equal(await hibernate.getAttribute('aria-checked'),'false');
       assert.equal(await active(hibernate),true,'A after an accepted close also returns to the originating switch');
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['hibernate']);
+    });
+  }
+  for (const height of [720,800]) for (const kind of ['synthetic','covered','late']) {
+    await check(`Hibernate confirmation rejects ${kind} feedback at 1280x${height}`, 'sleep-guard&hibernateBoundary='+kind, async () => {
+      await page.setViewportSize({width:1280,height});
+      await page.evaluate(()=>window.fixture.startGamepad());
+      await page.locator('[data-settings-section="power"]').tap();
+      const toggle=button('系统休眠开关');await enabled(toggle);
+      const dialog=page.getByRole('alertdialog',{name:'关闭系统休眠确认'});
+      const confirm=dialog.getByRole('button',{name:'确认关闭'}), cancel=dialog.getByRole('button',{name:'取消'});
+      const calls=()=>page.evaluate(()=>window.fixture.calls);
+      const cover=()=>page.evaluate(()=>{
+        const el=document.createElement('section');el.id='hibernate-test-cover';el.dataset.gpModal='';
+        el.style.cssText='position:fixed;inset:0';document.body.append(el);
+        const action=document.createElement('button');action.textContent='Cover owner';el.append(action);action.focus();
+      });
+      const removeCover=()=>page.locator('#hibernate-test-cover').evaluate(el=>el.remove());
+      if(kind==='synthetic'){
+        await clearCues();await toggle.evaluate(el=>el.click());await dialog.waitFor();
+        assert.deepEqual(await sounds(),[],'A programmatic opener cannot present a cue');
+        await pad('back');await dialog.waitFor({state:'detached'});assert.deepEqual(await sounds(),[]);
+        await toggle.focus();await pad('confirm',[6,2,9]);await dialog.waitFor();assert.deepEqual(await sounds(),[]);
+        await pad('back');assert.deepEqual(await sounds(),[]);
+        await clearCues();await toggle.tap();await expected('ShowModal');
+        await clearCues();await cancel.evaluate(el=>el.click());await dialog.waitFor({state:'detached'});
+        assert.deepEqual(await sounds(),[],'A programmatic cancel cannot emit HideModal');
+        await clearCues();await toggle.tap();await expected('ShowModal');
+        await clearCues();await cancel.tap();await expected('HideModal');
+        assert.deepEqual(await calls(),[]);
+      }else{
+        await toggle.focus();await pad('confirm');await expected('ShowModal');
+        await set({hold:'hibernate'});
+        if(kind==='covered'){
+          await cover();await clearCues();await confirm.evaluate(el=>el.click());
+          assert.deepEqual(await calls(),[],'A covered modal must not submit a hibernate write');
+          await cancel.evaluate(el=>el.click());assert(await dialog.isVisible());
+          await pad('back');assert(await dialog.isVisible());assert.deepEqual(await sounds(),[]);
+          await removeCover();await pad('back');await expected('HideModal');
+        }else{
+          await confirm.focus();await pad('confirm');await waitHeld();assert.deepEqual(await sounds(),[]);
+          await cover();await release();await dialog.waitFor({state:'detached'});
+          assert.equal(await toggle.getAttribute('aria-checked'),'false');
+          assert.deepEqual(await sounds(),[],'A completed write cannot emit behind another modal');
+          assert.equal(await active(page.getByRole('button',{name:'Cover owner'})),true);
+          assert.deepEqual(await calls(),['hibernate']);await removeCover();
+        }
+      }
     });
   }
   await check('Sleep protection changes confirm once and never replay the setting', 'sleep-guard', async () => {

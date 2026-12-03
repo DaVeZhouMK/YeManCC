@@ -5,13 +5,14 @@
 import IntegratedPage from '@/components/IntegratedPage.vue';
 import SettingsSections from '@/components/SettingsSections.vue';
 import { ref, reactive, computed, inject, watch, nextTick, onMounted, onBeforeUnmount, onDeactivated, type Ref } from 'vue';
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower, createPopupKeyFeedback, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import Toggle from '@/components/Toggle.vue';
 import Slider from '@/components/Slider.vue';
 import SegButton from '@/components/SegButton.vue';
 import Dropdown from '@/components/Dropdown.vue';
 import InlineIcon from '@/components/InlineIcon.vue';
 import { focusGamepadElement, getGamepadPopupPlacement } from '@/gamepad/focus';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { wakePassword } from '@/bridge/api';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import {
@@ -212,14 +213,14 @@ function onSleepSectionChange(id: string): void {
   if (id !== 'protection') staticWakeFeedbackEpoch++;
 }
 function onHibernateConfirmBack(event: Event): void {
-  if (event.defaultPrevented || !confirmOff.value || document.querySelector('.dd-open')) return;
-  const layers = [...document.querySelectorAll<HTMLElement>('[data-gp-modal]')].filter(el => {
-    const rect=el.getBoundingClientRect(), style=getComputedStyle(el);
-    return rect.width>0 && rect.height>0 && style.display!=='none' && style.visibility!=='hidden';
-  });
-  if (layers[layers.length - 1] !== hibernateConfirmPanel.value) return;
+  const panel = hibernateConfirmPanel.value;
+  if (event.defaultPrevented || !ownsHibernateConfirm(panel)) return;
   event.preventDefault();
-  cancelHibernateOff();
+  dismissHibernateOff(panel, captureKeyFeedbackGamepadPower());
+}
+function ownsHibernateConfirm(panel: HTMLElement | null): panel is HTMLElement {
+  return !!panel && confirmOff.value && panel === hibernateConfirmPanel.value &&
+    panel.isConnected && topGamepadModal(document) === panel && isControlAvailable(panel);
 }
 
 
@@ -623,7 +624,7 @@ function schedulePwrActivate(submitted: SleepPowerWrite) {
 }
 
 // ── 系统休眠 ──
-async function onHibernate(v: boolean, accepted: () => void) {
+async function onHibernate(v: boolean, accepted: () => void, origin: KeyFeedbackScope | null = null) {
   if (busy.value) return;
   if (hibernateSupported.value === false) {
     msg.value = '此设备的 Windows 电源能力明确不支持 S4 休眠。';
@@ -651,18 +652,17 @@ async function onHibernate(v: boolean, accepted: () => void) {
     return;
   }
   if (confirmOff.value) return;
-  const power = captureKeyFeedbackPower();
   confirmOff.value = true;
   await nextTick();
-  if (!confirmOff.value || !hibernateConfirmPanel.value) return;
-  focusGamepadElement(hibernateConfirmPanel.value.querySelector<HTMLElement>('[data-sleep-hibernate-cancel]'));
-  hibernateConfirmFeedback.show(hibernateConfirmPanel.value, power);
+  const panel = hibernateConfirmPanel.value;
+  if (!ownsHibernateConfirm(panel)) return;
+  focusGamepadElement(panel.querySelector<HTMLElement>('[data-sleep-hibernate-cancel]'));
+  hibernateConfirmFeedback.show(panel, origin);
 }
 async function confirmHibernateOff(event: MouseEvent) {
   const panel = hibernateConfirmPanel.value;
-  if (!panel || !confirmOff.value || busy.value) return;
-  const power = captureKeyFeedbackActivationPower(event);
-  const target = event.currentTarget as HTMLElement;
+  if (busy.value || !ownsHibernateConfirm(panel)) return;
+  const power = captureKeyFeedbackPopupActivation(event);
   let committed = false;
   msg.value = '';
   busy.value = true;
@@ -671,15 +671,15 @@ async function confirmHibernateOff(event: MouseEvent) {
     const enabled = await refreshHibernateState();
     if (enabled !== false) throw new Error('Windows 回读仍显示休眠未关闭');
     committed = true;
-    if (target.isConnected && panel === hibernateConfirmPanel.value && confirmOff.value) {
-      sendKeyFeedback('ToggleOff', target, power);
+    if (power && ownsHibernateConfirm(panel)) {
+      sendKeyFeedback('ToggleOff', panel, power);
     }
   } catch (e) {
     await refreshHibernateState();
     msg.value = '休眠关闭失败：' + (e as Error).message + '（可能需要管理员权限）';
   } finally {
     const ownsConfirmation = panel === hibernateConfirmPanel.value && confirmOff.value;
-    hibernateConfirmFeedback.close(!committed && ownsConfirmation, power);
+    hibernateConfirmFeedback.close(!committed && !!power && ownsHibernateConfirm(panel), power);
     confirmOff.value = false;
     busy.value = false;
     if (ownsConfirmation) restoreHibernateFocus(panel);
@@ -691,13 +691,18 @@ function restoreHibernateFocus(panel: HTMLElement) {
     const active = document.activeElement;
     if (confirmOff.value || document.visibilityState === 'hidden' ||
         (active !== document.body && !panel.contains(active))) return;
-    if (opener?.getClientRects().length) focusGamepadElement(opener, { scroll: 'preserve' });
+    if (!opener || !isControlAvailable(opener)) return;
+    const modal = topGamepadModal(document);
+    if (!modal || modal.contains(opener)) focusGamepadElement(opener, { scroll: 'preserve' });
   });
 }
-function cancelHibernateOff() {
+function cancelHibernateOff(event: MouseEvent) {
   const panel = hibernateConfirmPanel.value;
-  if (busy.value || !confirmOff.value || !panel) return;
-  hibernateConfirmFeedback.close(true);
+  if (ownsHibernateConfirm(panel)) dismissHibernateOff(panel, captureKeyFeedbackPopupActivation(event));
+}
+function dismissHibernateOff(panel: HTMLElement, origin: KeyFeedbackScope | null) {
+  if (busy.value) return;
+  hibernateConfirmFeedback.close(!!origin, origin);
   confirmOff.value = false;
   restoreHibernateFocus(panel);
 }
