@@ -166,11 +166,11 @@ static constexpr DWORD unsafePid=42,shellPid=43;
 static HWND shellWindow=hwnd(50),shellChildRoot=hwnd(51);
 static DWORD modelWindowOwner(HWND window,DWORD* out){
     const auto pid=window==hwnd(99)||window==hwnd(56)?unsafePid:
-         window>=hwnd(50)&&window<=hwnd(55)?shellPid:observedPid;
+         (window>=hwnd(50)&&window<=hwnd(55))||window==hwnd(62)?shellPid:observedPid;
     if(out)*out=pid;
-    return window&&pid?(window==hwnd(61)?2u:1u):0u;
+    return window&&pid?(window==hwnd(61)||window==hwnd(62)?2u:1u):0u;
 }
-static HWND modelRoot(HWND window,UINT){return window==hwnd(30)?hitRoot:window==hwnd(55)?shellChildRoot:window;}
+static HWND modelRoot(HWND window,UINT){return window==hwnd(30)?hitRoot:window==hwnd(55)||window==hwnd(62)?shellChildRoot:window;}
 static HWND modelShellWindow(){return shellWindow;}
 static int modelClass(HWND window,wchar_t* out,int capacity){
     const std::wstring_view name=window==hwnd(60)||window==hwnd(61)?L"#32768":window==hwnd(51)||window==hwnd(56)?L"Shell_TrayWnd":
@@ -471,7 +471,30 @@ int main(){
         verify(step()&&moves==beforeMoves+5&&injected.size()==beforeActions+2&&
             injected.back().kind==Event::Up&&injected.back().action==action,
             "taskbar release settles exactly once without forcing the stick to center");
-        activeMissing=false;hitAtStart.reset();
+        activeMissing=false;capture=hwnd(55);menuOwner=hwnd(51);guiFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE;
+        const auto afterRelease=moves,afterReleasePackets=cursorWakeAttempts;
+        cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+        verify(step()&&moves==afterRelease+1&&injected.size()==beforeActions+2&&cursorWakeAttempts==afterReleasePackets,
+            "released click keeps the stick moving inside the same captured taskbar menu without injecting input");
+        verify(!desktopMouseDispatch(click,frame)&&!desktopMouseDispatch(scroll,frame)&&injected.size()==beforeActions+2,
+            "unheld taskbar menu capture cannot authorize clicks or wheel events");
+        menuOwner=hwnd(52);
+        verify(step()&&moves==afterRelease+1,"a different taskbar cannot authorize unheld capture");
+        menuOwner=hwnd(30);
+        verify(step()&&moves==afterRelease+1,"Explorer cannot authorize a separate taskbar capture");
+        menuOwner=hwnd(62);
+        verify(step()&&moves==afterRelease+1,"another thread in the same taskbar cannot authorize capture");
+        menuOwner=hwnd(51);guiFlags=0;
+        verify(step()&&moves==afterRelease+1,"unheld taskbar capture without menu mode remains blocked");
+        guiFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE;hitAtStart=hwnd(30);
+        verify(step()&&moves==afterRelease+1,"unheld capture cannot pull the pointer in from Explorer");
+        hitAtStart=hwnd(51);hit=hwnd(52);
+        verify(step()&&moves==afterRelease+1,"unheld capture cannot move across taskbars");
+        hit=hwnd(55);revokeAtHit=true;
+        verify(step()&&moves==afterRelease+1,"unheld capture cannot outrun a foreground change");
+        observedWindow=10;revokeAtHit=false;
+        capture=menuOwner=nullptr;guiFlags=0;cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+        hitAtStart.reset();
         verify(g_desktopMouseMapper.reset(desktopMouseSend),"no taskbar input remains held");
         modeledTick=xboxFrame.tick;
     }

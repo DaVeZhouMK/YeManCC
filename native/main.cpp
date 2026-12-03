@@ -70088,9 +70088,17 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     if(!activeMatches&&!(move&&c.explorer&&!gui.hwndActive&&!gui.hwndCapture))return 0;
     HWND shellCapture=nullptr;
     if(gui.hwndCapture&&!desktopMouseWindowPermitted(gui.hwndCapture,c.pid)&&!isPopup(gui.hwndCapture)){
-        if(!(move&&c.explorer&&!c.pointerOnly&&g_desktopMouseMapper.pointerButtonHeld()))return 0;
+        if(!(move&&c.explorer&&!c.pointerOnly))return 0;
+        const bool held=g_desktopMouseMapper.pointerButtonHeld();
+        if(!held&&(!(gui.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE))||!gui.hwndMenuOwner))return 0;
         shellCapture=desktopMouseShellChromeRoot(gui.hwndCapture,true);
         if(!shellCapture)return 0;
+        if(!held){
+            // A taskbar menu can keep capture after our button goes up.
+            if(desktopMouseShellChromeRoot(gui.hwndMenuOwner,true)!=shellCapture)return 0;
+            const auto captureThread=GetWindowThreadProcessId(gui.hwndCapture,nullptr);
+            if(!captureThread||GetWindowThreadProcessId(gui.hwndMenuOwner,nullptr)!=captureThread)return 0;
+        }
     }
     // Wheel may follow hover or keyboard focus. Keyboard actions require known focus.
     if((!pointer||(wheel&&gui.hwndFocus))&&!desktopMouseWindowPermitted(gui.hwndFocus,c.pid))return 0;
@@ -70111,8 +70119,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         pointerWindow=WindowFromPoint(target);
         ownedHit=desktopMouseWindowPermitted(pointerWindow,c.pid)||isPopup(pointerWindow);
         if(shellCapture){
-            // Taskbar capture can continue our held drag inside the same
-            // verified taskbar, but must not route across windows.
+            // Keep a captured drag or menu move within the verified taskbar.
             if(desktopMouseShellChromeRoot(pointerWindow,true)!=shellCapture||
                desktopMouseShellChromeRoot(WindowFromPoint(start),true)!=shellCapture)return 0;
         }else if(!ownedHit){
