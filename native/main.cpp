@@ -69196,8 +69196,7 @@ static json nativeTouchTaskViewButton(const json& args) {
 }
 
 // ── 模拟鼠标统一后端 ─────────────────────────────────────────────
-// JoyXoff 由 YMCC 直接管理进程；微软方案调用本地 COM 服务并读回组件状态。
-// 微软鼠标会在系统上层接管手柄输入，此时野蛮收到“无按键”属于正常状态，不记录为程序错误。
+// JoyXoff 由 YMCC 管理进程；旧 Game Bar COM 接口仅用于确认遗留映射已关闭。
 struct __declspec(uuid("BF2915CE-D079-4CDB-A65C-4AD4C56C6D76")) IYeManMouseModeManager : IUnknown {};
 struct __declspec(uuid("4020A3D1-EF53-451B-A207-4F1549B5A6FF")) IYeManGameInputServiceClient : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE SetEnabled(unsigned char enabled) = 0;
@@ -69362,6 +69361,20 @@ static bool desktopMouseGameClear(const NativeGameValveSnapshot* snapshot,ULONGL
     return proof.current(now,rules,power,inventory);
 }
 
+static bool desktopMouseSourceKnownAbsent(const ymcc::sleeppower::SharedPowerV1& power,ULONGLONG now) {
+    std::unique_lock lock(g_inputCaptureGamepadSnapshotMx,std::try_to_lock);
+    if(!lock.owns_lock())return false;
+    const auto& source=g_inputCaptureGamepadSnapshot;
+    // Only suppress optional work. Unknown or stale input never replaces the game proof.
+    return !source.live&&!source.connectedMask&&source.readContextStable&&source.readAttemptSequence&&
+        source.readStartedTick&&now>=source.readStartedTick&&now-source.readStartedTick<=2*kXInputSlotDiscoveryIntervalMs&&
+        ymcc::sleeppower::samePowerRevocation(source.sharedPower,power)&&
+        source.readPowerGeneration==currentPowerGeneration()&&
+        source.readTopologyGeneration==g_xinputTopologyEpoch.load(std::memory_order_acquire)&&
+        source.readIdentityGeneration==g_xinputSlotIdentityEpoch.load(std::memory_order_acquire)&&
+        source.readMsiSourceRevision==g_msiMainSourceRevision.load(std::memory_order_acquire);
+}
+
 static void desktopMouseRefreshGameProof(const ymcc::mousePolicy::Context& context,
                                         const NativeGameValveSnapshot* snapshot,bool clear,
                                         const ymcc::sleeppower::SharedPowerV1& power) {
@@ -69375,9 +69388,11 @@ static void desktopMouseRefreshGameProof(const ymcc::mousePolicy::Context& conte
         const auto age=sgNowEpoch()-snapshot->lastSeenEpoch;
         if(age>=0&&age<static_cast<double>(refreshAgeMs)/1000.0)return;
     }
-    static ULONGLONG nextOffer=0; // existing mouse policy worker
+    if(desktopMouseSourceKnownAbsent(power,now))return;
+    static ULONGLONG nextOffer=0; // serialized by inFlight
     static std::atomic<bool> inFlight{false};
-    if(now<nextOffer||inFlight.exchange(true,std::memory_order_acq_rel))return;
+    if(inFlight.exchange(true,std::memory_order_acq_rel))return;
+    if(now<nextOffer){inFlight.store(false,std::memory_order_release);return;}
     nextOffer=now+ymcc::gameInventory::topologyIntervalMs;
     if(!poolTrySubmitExisting([power,boundary=context.desktopBoundary]{
         struct Done{~Done(){inFlight.store(false,std::memory_order_release);}} done;
@@ -69385,7 +69400,8 @@ static void desktopMouseRefreshGameProof(const ymcc::mousePolicy::Context& conte
         auto cancellation=observeSharedPowerRevocation(power);
         const auto current=[&]{return cancellation&&!cancellation.cancelled()&&sharedPowerLifecycleCurrent(power)&&
             g_mousePolicyMode.load(std::memory_order_acquire)!=0&&mouseModeSelectedBackend()=="ymcc";};
-        if(current()&&!mouseModeSteamDeckBlocked())nativeAutomaticGameDetection().sample(power,nullptr,current);
+        if(current()&&!desktopMouseSourceKnownAbsent(power,GetTickCount64())&&!mouseModeSteamDeckBlocked())
+            nativeAutomaticGameDetection().sample(power,nullptr,current);
     }))inFlight.store(false,std::memory_order_release);
 }
 

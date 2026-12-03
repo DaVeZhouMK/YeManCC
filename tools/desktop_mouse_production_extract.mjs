@@ -7,7 +7,7 @@ const [out,source=path.join(import.meta.dirname,'../native/main.cpp')]=process.a
 assert.ok(out,'Expected generated include path');
 const text=fs.readFileSync(source,'utf8');
 const functions=['desktopMouseBoundary','nativeValveStoreObservation','desktopMousePhysicalFrame','desktopMouseOfferInput','desktopMouseDisarm',
-  'desktopMouseGameClear','desktopMouseRefreshGameProof','desktopMouseCurrent','desktopMouseWindowPermitted','desktopMouseMenuApproach',
+  'desktopMouseGameClear','desktopMouseSourceKnownAbsent','desktopMouseRefreshGameProof','desktopMouseCurrent','desktopMouseWindowPermitted','desktopMouseMenuApproach',
   'desktopMouseSourceCurrent','desktopMouseDispatch','desktopMouseSilenceRemainingMs','desktopMouseDeadline','desktopMousePump'];
 const definitions=functions.map(name=>extract(text,name));
 fs.writeFileSync(out,definitions.map(fn=>fn.code).join('\n'),{flag:'wx'});

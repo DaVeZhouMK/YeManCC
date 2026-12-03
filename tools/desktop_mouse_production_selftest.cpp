@@ -5,6 +5,8 @@
 #include <bit>
 #include <cstdlib>
 #include <iostream>
+#include <latch>
+#include <thread>
 
 // Production function bodies are compiled unchanged. These leaves model
 // foreground identity, the shared game's publication and the existing pool.
@@ -40,6 +42,16 @@ static DWORD g_xinputSlotIdentityResolvedEpoch[4]{};
 static std::array<XINPUT_GAMEPAD,4> g_xinputPads{};
 static std::uint64_t modeledPower=21;
 static std::uint64_t currentPowerGeneration(){return modeledPower;}
+static constexpr ULONGLONG kXInputSlotDiscoveryIntervalMs=100;
+static std::mutex g_inputCaptureGamepadSnapshotMx;
+static struct SharedInputSnapshot {
+    bool live=false;
+    DWORD connectedMask=0;
+    bool readContextStable=false;
+    ULONGLONG readAttemptSequence=0,readStartedTick=0,readPowerGeneration=0,readMsiSourceRevision=0;
+    unsigned readTopologyGeneration=0,readIdentityGeneration=0;
+    SharedPowerV1 sharedPower;
+} g_inputCaptureGamepadSnapshot;
 static std::atomic<bool> g_desktopMouseFeeding{true};
 static std::atomic<int> g_desktopMouseDeadzone{22};
 static std::atomic<std::uint64_t> g_desktopMouseLastHeldSeen{0},g_desktopMouseFeedSession{1};
@@ -135,6 +147,7 @@ int main(){
     auto publish=[](const NativeGameValveSnapshot& value){g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(value));};
     NativeGameValveSnapshot noGame;
     g_desktopMousePower.generation=21;
+    g_desktopMousePower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
     g_desktopMouseContext.window=observedWindow;g_desktopMouseContext.pid=observedPid;
     g_desktopMouseContext.desktopBoundary=1;g_desktopMouseContext.desktopInventory=31;
     g_desktopMouseContext.rulesEpoch=11;
@@ -387,5 +400,76 @@ int main(){
     verify(offers==7&&scans==2,"a dropped offer does not strand in-flight admission");
     modeledTick+=5000;refresh(nullptr,false);desktopMouseBoundary();deliver();
     verify(offers==8&&scans==2,"a queued refresh stops when its desktop boundary changes");
+
+    auto& source=g_inputCaptureGamepadSnapshot;
+    const auto recordAbsence=[&]{
+        source={};
+        source.readContextStable=true;
+        source.readAttemptSequence=1;
+        source.readStartedTick=modeledTick;
+        source.readPowerGeneration=currentPowerGeneration();
+        source.readTopologyGeneration=g_xinputTopologyEpoch.load();
+        source.readIdentityGeneration=g_xinputSlotIdentityEpoch.load();
+        source.readMsiSourceRevision=g_msiMainSourceRevision.load();
+        source.sharedPower=g_desktopMousePower;
+    };
+    const auto next=[&]{modeledTick+=ymcc::gameInventory::topologyIntervalMs;recordAbsence();};
+    const auto skip=[&](const char* what){
+        const auto before=offers;
+        refresh(nullptr,false);
+        verify(offers==before&&!queued,what);
+    };
+    for(unsigned i=0;i<4;++i){
+        next();
+        skip("fresh source absence prevents the optional game refresh offer");
+    }
+    modeledTick+=2*kXInputSlotDiscoveryIntervalMs;
+    skip("source absence remains valid at the freshness boundary");
+    const auto expectScan=[&](const char* what){
+        const auto beforeOffers=offers,beforeScans=scans;
+        refresh(nullptr,false);
+        deliver();
+        verify(offers==beforeOffers+1&&scans==beforeScans+1,what);
+    };
+    ++modeledTick;
+    expectScan("stale source absence does not suppress game proof refresh");
+    next();source.live=true;
+    expectScan("live source preserves the refresh path");
+    next();source.connectedMask=1;
+    expectScan("connected source preserves the refresh path even before a live read");
+    next();source.readAttemptSequence=0;
+    expectScan("missing read does not count as absence");
+    next();source.readContextStable=false;
+    expectScan("unstable read does not count as absence");
+    next();++source.readStartedTick;
+    expectScan("a read observed after the caller clock sample takes the existing path");
+    next();++g_desktopMousePower.observedNotificationSequence;
+    expectScan("a new sleep notification retires source absence");
+    next();++modeledPower;
+    expectScan("changed legacy power generation retires source absence");
+    --modeledPower;
+    next();++g_xinputTopologyEpoch;
+    expectScan("changed topology retires source absence");
+    next();++g_xinputSlotIdentityEpoch;
+    expectScan("changed slot identity retires source absence");
+    next();++g_msiMainSourceRevision;
+    expectScan("changed MSI source revision retires source absence");
+    next();
+    std::latch locked(1),unlock(1);
+    std::thread holder([&]{
+        std::lock_guard lock(g_inputCaptureGamepadSnapshotMx);
+        locked.count_down();unlock.wait();
+    });
+    locked.wait();
+    expectScan("contended snapshot takes the original nonblocking refresh path");
+    unlock.count_down();holder.join();
+    next();source.live=true;
+    const auto beforeOffers=offers,beforeScans=scans;
+    refresh(nullptr,false);
+    verify(offers==beforeOffers+1&&queued,"live source can queue a refresh before unplug");
+    recordAbsence();deliver();
+    verify(scans==beforeScans,"fresh absence after queue admission avoids scanning");
+    next();source.live=true;
+    expectScan("reconnecting preserves the original cadence after cancellation");
     std::cout<<"DESKTOP_MOUSE_PRODUCTION_CHECKS="<<checks<<'\n';
 }
