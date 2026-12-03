@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -20,6 +21,7 @@ static std::mutex g_gamepadSettingsMx,g_inputHostPersonaMx,g_mouseModeMx;
 static std::string g_mouseBackend="joyxoff",g_inputHostBuildPersona,g_inputHostBoundPersona="xbox",requestedPersona="xbox";
 static bool requestedEnabled=true,joyRunning=false,joyKnown=true,joyAvailable=true,gamebarOn=false;
 static bool joyStartFails=false,joyStopFails=false,gamebarSetFails=false,switchToSdOnStart=false;
+static bool settingsWriteFails=false;
 static HRESULT gamebarHr=S_OK;
 enum class YmccFamily { Unknown,AsusRogAllyX,AsusRogAlly,AsusRogAllyClassic,AsusRogAllyXClassic,AsusGeneric,ValveSteamDeck };
 static struct {YmccFamily family=YmccFamily::Unknown;} g_machineIdentity;
@@ -30,7 +32,11 @@ static unsigned reads=0,writes=0,joyStarts=0,joyStops=0,gamebarStarts=0,gamebarS
 static unsigned readbackAdmissions=0,joyReadCount=0,joyUnknownAt=0;
 static json lastEvent,lastFeedback;
 static const std::wstring JOYXOFF_EXE=L"isolated-fixture/Joyxoff.exe";
-namespace fspath {static bool exists(const std::wstring&){++reads;return joyAvailable;}}
+namespace fspath {
+using std::filesystem::path;
+static bool exists(const std::wstring&){++reads;return joyAvailable;}
+static bool create_directories(const path&,std::error_code&){return true;}
+}
 namespace ymcc::processEfficiency {static void createProcess(){}}
 namespace ymcc::mouseProcess {
 struct Result {bool ok=false,running=false,known=false;DWORD error=0;const char* reason="fixture";};
@@ -66,7 +72,11 @@ static void desktopMouseBoundary(){}
 static bool desktopMouseDisarm(){g_desktopMouseFeeding=false;return true;}
 static bool desktopMouseCurrent(){return true;}
 static void desktopMouseLoadProfileLocked(){}
-static bool ymSettingsPatchSection(const char*,const json& patch){savedGamepad.update(patch);return true;}
+static bool ymSettingsPatchSection(const char*,const json& patch){
+ ++saves;
+ if(settingsWriteFails)return false;
+ savedGamepad.update(patch);return true;
+}
 static json mouseModeApplyState(bool,const std::function<bool()>& = {});
 static json mouseModeRequestExpired();
 static std::wstring summonPath(){return L"private-memory/summon.json";}
@@ -79,7 +89,6 @@ static json ymSettingsSection(const char* section){
 static std::shared_ptr<const json> ymSettingsSectionView(const char* section) {
     return std::make_shared<const json>(ymSettingsSection(section));
 }
-static void summonSave(){++saves;savedGamepad["mouseBackend"]=g_legacyGamebarMouseRetirement?"gamebar":g_mouseBackend;savedGamepad["mouseMode"]=g_mousePolicyMode.load()==2?"on":g_mousePolicyMode.load()==1?"auto":"off";}
 static void gamepadSerialPostEvent(const std::string&,const json& value){lastEvent=value;}
 static void ipc_emit(const std::string&,const json& value){lastFeedback=value;}
 static unsigned long long currentPowerGeneration(){return 4;}
@@ -113,7 +122,7 @@ static void reset(){
  g_legacyGamebarMouseRetirement=false;g_desktopMouseFeeding=false;g_desktopMouseOwnsJoyHandoff=false;
  g_mouseBackend="joyxoff";g_inputHostBuildPersona.clear();g_inputHostBoundPersona="xbox";requestedPersona="xbox";
  requestedEnabled=true;joyRunning=false;joyKnown=true;joyAvailable=true;gamebarOn=false;g_machineIdentity.family=YmccFamily::Unknown;
- joyStartFails=joyStopFails=gamebarSetFails=switchToSdOnStart=false;gamebarHr=S_OK;
+ joyStartFails=joyStopFails=gamebarSetFails=switchToSdOnStart=settingsWriteFails=false;gamebarHr=S_OK;
  readbackAdmissions=joyReadCount=joyUnknownAt=0; reads=writes=joyStarts=joyStops=gamebarStarts=gamebarStops=saves=0;lastEvent=lastFeedback=json::object();
 }
 int main(){try{
@@ -125,6 +134,25 @@ int main(){try{
  reset();model=mouseModeSetBackend("gamebar");need(!model.value("ok",true)&&reads==0&&writes==0&&saves==0,"retired-microsoft-selection-rejected-before-io");
  reset();g_mouseBackend="ymcc";g_legacyGamebarMouseRetirement=true;gamebarOn=true;model=mouseModeApplyState(false);
  need(model.value("ok",false)&&!gamebarOn&&gamebarStops==1&&!g_legacyGamebarMouseRetirement&&savedGamepad["mouseBackend"]=="ymcc","legacy-off-retires-and-saves-only-ymcc");
+ reset();savedGamepad={{"mouseBackend","gamebar"},{"mouseMode","on"},{"otherUserSetting",71}};
+ gamebarOn=true;summonLoad();
+ need(savedGamepad["mouseBackend"]=="gamebar"&&g_mouseBackend=="ymcc"&&g_legacyGamebarMouseRetirement,"load-backfill-preserves-retirement-marker");
+ auto pending=handlers.at("summon.set")({{"mouseBackend","joyxoff"},{"mouseToggle",false}});
+ need(pending["mouseBackend"]=="ymcc"&&savedGamepad["mouseBackend"]=="gamebar"&&savedGamepad["mouseToggle"]==false,"ordinary-save-keeps-retirement-marker");
+ gamebarSetFails=true;pending=mouseModeSetBackend("joyxoff");
+ need(!pending.value("ok",true)&&pending["reason"]=="legacy_mouse_retirement_failed"&&savedGamepad["mouseBackend"]=="gamebar"&&gamebarOn&&joyStarts==0,"failed-disable-retains-retirement-marker");
+ gamebarSetFails=false;settingsWriteFails=true;pending=mouseModeApplyState(true);
+ need(!pending.value("ok",true)&&!gamebarOn&&g_legacyGamebarMouseRetirement&&!g_desktopMouseFeeding&&savedGamepad["mouseBackend"]=="gamebar","failed-save-keeps-debt-after-confirmed-disable");
+ settingsWriteFails=false;g_legacyGamebarMouseRetirement=false;g_mouseBackend="joyxoff";summonLoad();
+ need(g_legacyGamebarMouseRetirement&&g_mouseBackend=="ymcc","restart-recovers-retirement-debt-from-disk");
+ const auto oldStops=gamebarStops;pending=mouseModeApplyState(true);
+ need(pending.value("ok",false)&&g_desktopMouseFeeding&&!g_legacyGamebarMouseRetirement&&savedGamepad["mouseBackend"]=="ymcc"&&savedGamepad["mouseMode"]=="on"&&savedGamepad["mouseToggle"]==false&&savedGamepad["otherUserSetting"]==71&&gamebarStops==oldStops,"retry-persists-ymcc-without-touching-unrelated-settings-or-disabling-again");
+ reset();g_mouseBackend="ymcc";g_legacyGamebarMouseRetirement=gamebarOn=true;
+ pending=mouseModeApplyState(true,[]{return reads==0;});
+ need(!pending.value("ok",true)&&pending["reason"]=="foreground_changed"&&gamebarOn&&!g_desktopMouseFeeding&&writes==0&&saves==0,"expired-state-request-does-not-disable-or-commit-legacy-mapping");
+ reset();g_mouseBackend="ymcc";g_legacyGamebarMouseRetirement=gamebarOn=true;
+ pending=mouseModeApplyState(true,[]{return writes==0;});
+ need(!pending.value("ok",true)&&pending["reason"]=="foreground_changed"&&!gamebarOn&&g_legacyGamebarMouseRetirement&&!g_desktopMouseFeeding&&gamebarStops==1&&saves==0,"expiry-during-disable-keeps-marker-without-saving-or-starting-ymcc");
  reset();g_machineIdentity.family=YmccFamily::AsusRogAlly;model=mouseModeApplyState(true);
  need(model.value("ok",false)&&joyRunning&&joyStarts==1,"rog-joyxoff-remains-available");
 

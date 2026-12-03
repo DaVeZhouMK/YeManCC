@@ -69583,11 +69583,13 @@ static json desktopMouseDeckRejection() {
         {"ymccAvailable",false},{"reason","physical_steamdeck"},{"error","Steam Deck 真机不使用 YMCC 鼠标。"}};
 }
 
-static bool retireLegacyGamebarMouse() {
+static bool retireLegacyGamebarMouse(const std::function<bool()>& stillValid={}) {
     if(!g_legacyGamebarMouseRetirement.load(std::memory_order_acquire))return true;
     bool on=false;const auto get=gamebarMouseGet(on);
+    if(stillValid&&!stillValid())return false;
     if(!mouseModeGamebarAbsent(get)&&(FAILED(get)||(on&&(FAILED(gamebarMouseDisable(on))||on))))return false;
     std::lock_guard lock(g_gamepadSettingsMx);
+    if(stillValid&&!stillValid())return false;
     if(ymSettingsExists()&&!ymSettingsPatchSection("gamepad",json{{"mouseBackend",g_mouseBackend}}))return false;
     g_legacyGamebarMouseRetirement.store(false,std::memory_order_release);
     return true;
@@ -69837,8 +69839,11 @@ static json mouseModeSetBackend(const std::string& requestedBackend,const std::f
     if (backend == "ymcc" && desktopMousePhysicalDeck()) return desktopMouseDeckRejection();
     if (backend == "joyxoff" && !fspath::exists(JOYXOFF_EXE))
         return {{"ok", false}, {"backend", mouseModeSelectedBackend()}, {"error", "未找到 C:\\SOFT\\Joyxoff\\Joyxoff.exe"}};
-    if(!retireLegacyGamebarMouse())return {{"ok",false},{"backend",mouseModeSelectedBackend()},
-        {"reason","legacy_mouse_retirement_failed"},{"error","旧鼠标映射未确认清除，未切换后端。"}};
+    if(!retireLegacyGamebarMouse(stillValid)){
+        if(stillValid&&!stillValid())return mouseModeRequestExpired();
+        return {{"ok",false},{"backend",mouseModeSelectedBackend()},
+            {"reason","legacy_mouse_retirement_failed"},{"error","旧鼠标映射未确认清除，未切换后端。"}};
+    }
     if (mouseModeSteamDeckBlocked()) return mouseModeSteamDeckState(true);
     {
         std::lock_guard<std::mutex> lock(g_gamepadSettingsMx);
@@ -69872,7 +69877,10 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
         state["ok"] = false; state["reason"] = reason; state["error"] = message;
         return state;
     };
-    if(!retireLegacyGamebarMouse())return failure("legacy_mouse_retirement_failed","旧鼠标映射未确认清除，未启动其他鼠标方案。");
+    if(!retireLegacyGamebarMouse(stillValid)){
+        if(!requestCurrent())return requestRetired();
+        return failure("legacy_mouse_retirement_failed","旧鼠标映射未确认清除，未启动其他鼠标方案。");
+    }
     if(!enabled||backend!="ymcc"){
         if(!desktopMouseDisarm())return failure("ymcc_release_pending","YMCC 鼠标按键正在释放。");
     }
