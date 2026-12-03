@@ -55,20 +55,20 @@ export async function refreshCcdRuntime(): Promise<void> {
   probe = pending;
   try { await pending; } finally { if (probe === pending) probe = null; }
 }
-export async function selectCcdMode(value: number | string): Promise<void> {
-  if (ccdState.busy) return;
+export async function selectCcdMode(value: number | string, admit = () => true): Promise<boolean> {
+  if (ccdState.busy) return false;
   // Wait for an in-flight read before writing so its old lease cannot replace the ACK.
   if (probe) await probe;
-  if (ccdState.busy || !ccdAvailable.value || typeof value !== 'number' ||
+  if (ccdState.busy || !admit() || !ccdAvailable.value || typeof value !== 'number' ||
       !ccdOptions.value.some(o => o.value === value) ||
-      (value === ccdState.mode && (!ccdState.receipt || ccdState.receipt.applicationState === 'applied'))) return;
+      (value === ccdState.mode && (!ccdState.receipt || ccdState.receipt.applicationState === 'applied'))) return false;
   ccdState.busy = true;
   ccdState.notice = '';
   try {
     const result = await setCcdMode(value);
     if (!result.ok || !result.receipt) {
       notify(result.msg || 'CCD 调度未应用');
-      return;
+      return false;
     }
     ccdState.mode = value;
     ccdState.receipt = result.receipt;
@@ -77,8 +77,10 @@ export async function selectCcdMode(value: number | string): Promise<void> {
       : result.receipt.applicationState === 'failed'
         ? 'CCD 请求已接受，首轮目标未应用成功'
         : 'CCD 请求已接受，部分目标尚未确认');
+    return result.receipt.applicationState === 'applied';
   } catch {
     notify('CCD 调度请求失败，请重试');
+    return false;
   } finally {
     ccdState.busy = false;
   }

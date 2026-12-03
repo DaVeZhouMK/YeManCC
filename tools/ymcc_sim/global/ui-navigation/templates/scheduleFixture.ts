@@ -13,18 +13,24 @@ const profile=()=>fixture().profileDeleted?undefined:{...copy(fixture().profileI
 export async function getContinuousPerformanceSnapshot(scope='global', editSide) {
  const f=fixture(),side=editSide||f.side,entry=profile(),owner=scope==='effective'?(entry&&entry.enabled!==false?'dedicated':'global'):scope;
  const controls=owner==='dedicated'?f.dedicatedControls:f.controls,frames=owner==='dedicated'?f.dedicatedFrames:f.frames,bank=copy(controls[side]);
- return {side,actualSide:f.side,gameName:entry?.displayName,bank,controls:copy(controls),frameRates:copy(frames),coreGroups:f.hybrid?[{label:'大核',physical:3,logical:6},{label:'小核',physical:5,logical:10}]:[],hybrid:f.hybrid,smtAvailable:true,hyperThreadMode:f.smt,configured:true,hardwareMinimum:2,hardwareMaximum:150,identity:{scope:owner,followEffective:scope==='effective',side,actualSide:f.side,exe:key(f.game),pid:f.game?.pid||0,processCreated:f.game?.processCreated||'',generation:1,revision:JSON.stringify([bank,frames[side],f.smt,owner==='dedicated'?entry?.enabled:true])}};
+ const powerScheme=f.powerSchemes?.[side]??'yeman';
+ return {side,actualSide:f.side,gameName:entry?.displayName,bank,powerScheme,controls:copy(controls),frameRates:copy(frames),coreGroups:f.hybrid?[{label:'大核',physical:3,logical:6},{label:'小核',physical:5,logical:10}]:[],hybrid:f.hybrid,smtAvailable:true,hyperThreadMode:f.smt,configured:true,hardwareMinimum:2,hardwareMaximum:150,identity:{scope:owner,followEffective:scope==='effective',side,actualSide:f.side,exe:key(f.game),pid:f.game?.pid||0,processCreated:f.game?.processCreated||'',generation:f.performanceGeneration??1,revision:JSON.stringify([bank,frames[side],f.smt,owner==='dedicated'?entry?.enabled:true,powerScheme])}};
 }
-export async function updateContinuousPerformanceControls(identity,patch) {
+export async function updateContinuousPerformanceControls(identity,patch,admit) {
  if(fixture().holdPerformanceWrite)await new Promise<void>(resolve=>{fixture().resumePerformanceWrite=resolve;});
  const f=fixture(),current=await getContinuousPerformanceSnapshot(identity.followEffective?'effective':identity.scope,identity.side);
- if(identity.revision!==current.identity.revision||identity.scope!==current.identity.scope)throw Error('当前编辑对象已变化');
+ if((admit&&!admit())||JSON.stringify(identity)!==JSON.stringify(current.identity))throw Error('当前编辑对象已变化');
+ if(f.performanceWriteReply==='reject')throw Error('性能设置写入失败');
+ if(f.performanceWriteReply==='mismatch')return current;
  const controls=identity.scope==='dedicated'?f.dedicatedControls:f.controls,frames=identity.scope==='dedicated'?f.dedicatedFrames:f.frames;
- controls[identity.side]=patchContinuousBank(controls[identity.side],patch,identity.side);
+ controls[identity.side]=patchContinuousBank(controls[identity.side],patch,identity.side,current.powerScheme);
+ if(patch.powerScheme)(f.powerSchemes??={})[identity.side]=patch.powerScheme;
  if(patch.frameRate)frames[identity.side]=frameRateSetting(patch.frameRate);if(patch.hyperThreadMode)f.smt=patch.hyperThreadMode;
  f.writes.push(copy({scope:identity.scope,side:identity.side,patch}));
  if(identity.scope==='dedicated')await publish();else for(const cb of f.listeners)cb();
- return getContinuousPerformanceSnapshot(identity.followEffective?'effective':identity.scope,identity.side);
+ const receipt=await getContinuousPerformanceSnapshot(identity.followEffective?'effective':identity.scope,identity.side);
+ if(f.holdPerformanceReceipt)await new Promise<void>(resolve=>{f.resumePerformanceReceipt=resolve;});
+ return receipt;
 }
 export const onPerformanceScheduleChanged=cb=>{fixture().listeners.add(cb);return()=>fixture().listeners.delete(cb)};
 export const getGameCustomConfig=()=>({version:1,autoMemory:fixture().customAutoMemory===true,entries:profile()?{[key(fixture().game)]:profile()}:{},rtss:fixture().profileDeleted?{}:{[key(fixture().game)]:copy(fixture().customRtss||{})}});

@@ -755,6 +755,199 @@ async function gyroSwitchFeedback(page,input,expected){
   assert.deepEqual(await trace(),[...Array(7).fill('committed'),'conflict']);
   assert.deepEqual(await sounds(),[],'Write conflict must not become a successful retry or play a cue');
 }
+async function performanceChoicesFeedback(page,input,expected){
+  const menu=page.locator('[role=listbox]:not([inert])');
+  const manual=page.getByRole('button',{name:'手动模式',exact:true});
+  const auto=page.getByRole('button',{name:'自动模式',exact:true});
+  const dc=page.getByRole('button',{name:'电池模式',exact:false});
+  const tdp=page.getByRole('slider',{name:'TDP',exact:true});
+  const ceiling=page.getByRole('button',{name:'最大 TDP',exact:true});
+  const fps=page.getByRole('button',{name:'帧率上限',exact:true});
+  const core=page.getByRole('button',{name:'低于分界的核心方案',exact:true});
+  const lowPower=page.locator('.power-schemes').getByRole('button',{name:'节能',exact:true});
+  const read=()=>page.evaluate(()=>({controls:window.__fixture.controls,frames:window.__fixture.frames,writes:window.__fixture.writes}));
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const hold=async(reply='ok')=>page.evaluate(reply=>{
+    window.__fixture.holdPerformanceWrite=true;window.__fixture.performanceWriteReply=reply;
+    delete window.__fixture.resumePerformanceWrite;
+  },reply);
+  const held=()=>page.waitForFunction(()=>typeof window.__fixture.resumePerformanceWrite==='function');
+  const release=()=>page.evaluate(()=>{window.__fixture.holdPerformanceWrite=false;window.__fixture.resumePerformanceWrite();});
+  const focus=el=>el.evaluate(node=>node===document.activeElement);
+  const open=async el=>{
+    await el.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));await menu.waitFor();
+  };
+  await tdp.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await focus(ceiling),true);
+  await open(ceiling);
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  const changed=Number((await menu.locator('[data-hl=true]').textContent()).match(/\d+/)[0]);
+  const initial=await read(), before=await ceiling.innerText();
+  await hold();
+  const sent=await input('confirm');await held();
+  assert.deepEqual(sent,[],'TDP selection cannot play before the matching setting receipt');
+  assert.equal(await ceiling.innerText(),before);
+  assert.equal(await tdp.isEnabled(),false,'Slider cannot enter a discrete selection write');
+  assert.deepEqual(await read(),initial);
+  await release();
+  await ceiling.filter({hasText:`最大 ${changed} W`}).waitFor();
+  await page.waitForFunction(()=>window.__sectionFeedback.sounds.length===1);
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  const saved=await read();
+  assert.equal(saved.controls.ac.tdp,changed);
+  assert.deepEqual(saved.controls.dc,initial.controls.dc,'AC write cannot reach the DC bank');
+  assert.equal(saved.writes.length,initial.writes.length+1);
+  await open(ceiling);assert.deepEqual(await input('confirm'),[],'Selecting the current option is silent');
+  assert.deepEqual(await read(),saved);
+  await open(ceiling);assert.deepEqual(await input('back'),expected('DefaultOk'));
+  assert.equal(await focus(ceiling),true);
+  assert.deepEqual(await read(),saved);
+
+  for(const reply of ['reject','mismatch']){
+    await open(fps);
+    await hold(reply);await clear();
+    await menu.locator('[role=option][aria-selected=false]').first().tap();
+    await held();assert.deepEqual(await sounds(),[]);
+    await release();
+    await page.locator('[data-performance-status]').filter({hasText:/写入失败|回读不一致/}).waitFor();
+    assert.deepEqual(await read(),saved);
+    assert.deepEqual(await sounds(),[]);
+  }
+  await page.evaluate(()=>{window.__fixture.performanceWriteReply='ok';});
+  await open(fps);await hold();await clear();
+  await menu.getByRole('option',{name:'关闭锁帧',exact:true}).tap();
+  await held();assert.deepEqual(await sounds(),[]);
+  await release();await fps.filter({hasText:'关闭锁帧'}).waitFor();
+  await page.waitForFunction(()=>window.__sectionFeedback.sounds.length===1);
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  const unlocked=await read();
+  assert.deepEqual(unlocked.frames.ac,{fps:0,ceiling:0,lastFps:saved.frames.ac.fps});
+  assert.deepEqual(unlocked.frames.dc,saved.frames.dc);
+  assert.equal(unlocked.writes.length,saved.writes.length+1);
+
+  await dc.focus();assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  assert.equal(await dc.getAttribute('aria-pressed'),'true');
+  assert.deepEqual(await input('confirm'),[]);
+
+  await open(core);
+  await clear();await menu.locator('[role=option][aria-selected=false]').first().tap();
+  await page.waitForFunction(()=>window.__sectionFeedback.sounds.length===1);
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  const afterCore=await read();
+  assert.notEqual(afterCore.controls.dc.auto.coreLow,saved.controls.dc.auto.coreLow);
+  assert.deepEqual(afterCore.controls.ac,saved.controls.ac);
+  assert.deepEqual(afterCore.frames,unlocked.frames,'A core write cannot overwrite the confirmed frame rates');
+  await manual.focus();await hold();assert.deepEqual(await input('confirm'),[]);await held();
+  assert.equal((await read()).controls.dc.mode,'auto');
+  await release();await lowPower.waitFor();
+  await page.waitForFunction(()=>window.__sectionFeedback.sounds.length===1);
+  assert.deepEqual(await sounds(),expected('InnerTabs'));
+  const manualCore=page.getByRole('button',{name:'大小核心',exact:true});
+  await open(manualCore);await hold();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.deepEqual(await input('confirm'),[]);await held();
+  await release();await page.waitForFunction(()=>window.__sectionFeedback.sounds.length===1);
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.notEqual((await read()).controls.dc.manual.coreMode,afterCore.controls.dc.manual.coreMode);
+
+  await lowPower.focus();await hold();assert.deepEqual(await input('confirm'),[]);await held();
+  assert.equal(await lowPower.getAttribute('aria-pressed'),'false');
+  await release();await page.waitForFunction(()=>window.__fixture.powerSchemes?.dc==='besteff');
+  await page.waitForFunction(()=>document.querySelector('.power-schemes button[aria-pressed=true]:enabled')?.textContent.trim()==='节能');
+  await page.waitForFunction(()=>window.__sectionFeedback.sounds.length===1);
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await lowPower.focus();assert.deepEqual(await input('confirm'),[]);
+  await auto.focus();assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+}
+async function performanceChoiceConflicts(page,input,expected){
+  const menu=page.locator('[role=listbox]:not([inert])');
+  const fps=page.getByRole('button',{name:'帧率上限',exact:true});
+  const read=()=>page.evaluate(()=>structuredClone({frames:window.__fixture.frames,writes:window.__fixture.writes}));
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const openAndSelect=async (hold, label)=>{
+    await fps.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+    await page.evaluate(hold=>{const f=window.__fixture;f[`holdPerformance${hold}`]=true;delete f[`resumePerformance${hold}`];window.__sectionFeedback.sounds.length=0;},hold);
+    await menu.getByRole('option',{name:label,exact:true}).tap();
+    await page.waitForFunction(hold=>typeof window.__fixture[`resumePerformance${hold}`]==='function',hold);
+    assert.deepEqual(await sounds(),[]);
+  };
+  const release=hold=>page.evaluate(hold=>{
+    const f=window.__fixture;f[`holdPerformance${hold}`]=false;f[`resumePerformance${hold}`]();
+  },hold);
+  const mutate=change=>page.evaluate(change=>{
+    const f=window.__fixture;
+    if(change==='game')f.game={...f.game,pid:f.game.pid+1,processCreated:'100078'};
+    if(change==='supply')f.side=f.side==='ac'?'dc':'ac';
+    if(change==='config')f.performanceGeneration=(f.performanceGeneration??1)+1;
+    for(const notify of f.listeners)notify();
+  },change);
+  const initial=await read();
+  for(const change of ['game','supply','config']){
+    await openAndSelect('Write','15 FPS');
+    await mutate(change);
+    await release('Write');
+    await fps.locator('visible=true').waitFor();
+    await page.waitForFunction(()=>document.querySelector('button[aria-label="帧率上限"]:enabled'));
+    assert.deepEqual(await read(),initial,`A ${change} change prevents a queued selection from writing`);
+    assert.deepEqual(await sounds(),[]);
+  }
+  for(const [condition,label,watts] of [['cover','15 FPS',15],['mute','30 FPS',30],['leave','45 FPS',45]]){
+    await openAndSelect('Receipt',label);
+    assert.equal((await read()).frames.dc.fps,watts,'The accepted write precedes the delayed reply');
+    if(condition==='cover')await page.evaluate(()=>{
+      const cover=document.createElement('div');cover.id='performance-choice-cover';cover.dataset.gpModal='covered';
+      cover.style.cssText='position:fixed;inset:0;z-index:9999';document.body.append(cover);
+    });
+    if(condition==='mute')await page.evaluate(()=>{window.__sectionFeedback.setSound(false);window.__sectionFeedback.setSound(true);});
+    if(condition==='leave')await page.evaluate(()=>window.__unmount());
+    await release('Receipt');
+    if(condition==='leave')await fps.waitFor({state:'detached'});
+    else await fps.filter({hasText:label}).waitFor();
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.deepEqual(await sounds(),[],`A choice cannot replay after ${condition}`);
+    if(condition==='cover')await page.evaluate(()=>document.getElementById('performance-choice-cover').remove());
+  }
+  const final=await read();
+  assert.deepEqual(final.frames.ac,initial.frames.ac);
+  assert.equal(final.writes.length,initial.writes.length+3);
+}
+async function performanceCcdFeedback(page,input,expected){
+  const ccd=page.getByRole('button',{name:'CCD 调度',exact:true});
+  const menu=page.locator('[role=listbox]:not([inert])');
+  const calls=()=>page.evaluate(()=>window.__fixture.ccdFeedback.writes.slice());
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const open=async()=>{
+    await ccd.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));await menu.waitFor();
+  };
+  const hold=reply=>page.evaluate(reply=>{
+    const f=window.__fixture.ccdFeedback;f.hold=true;f.reply=reply;delete f.release;
+  },reply);
+  const release=async label=>{
+    await page.waitForFunction(()=>typeof window.__fixture.ccdFeedback.release==='function');
+    assert.deepEqual(await sounds(),[],'CCD must not play before its application receipt');
+    await page.evaluate(()=>{window.__fixture.ccdFeedback.hold=false;window.__fixture.ccdFeedback.release();});
+    await page.locator('[data-performance-status]').filter({hasText:label}).waitFor();
+  };
+  const smt=page.getByRole('button',{name:'超线程',exact:true});
+  await ccd.waitFor();await ccd.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await smt.evaluate(el=>el===document.activeElement),true);
+  assert.deepEqual(await input('nav-left'),expected('BasicNav'));
+  assert.equal(await ccd.evaluate(el=>el===document.activeElement),true);
+  await open();assert.deepEqual(await input('confirm'),[]);assert.deepEqual(await calls(),[]);
+  await open();assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  await hold('pending');assert.deepEqual(await input('confirm'),[]);
+  await release(/部分目标尚未确认/);assert.deepEqual(await sounds(),[]);assert.deepEqual(await calls(),[1]);
+  await open();await hold('applied');assert.deepEqual(await input('confirm'),[]);
+  await release(/首轮目标亲和性已回读/);assert.deepEqual(await sounds(),expected('DefaultOk'));assert.deepEqual(await calls(),[1,1]);
+  await open();assert.deepEqual(await input('confirm'),[]);assert.deepEqual(await calls(),[1,1]);
+  await open();await hold('reject');
+  await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  await menu.getByRole('option',{name:'CCD · 全部',exact:true}).tap();
+  await release(/fixture CCD rejection/);assert.deepEqual(await sounds(),[]);assert.deepEqual(await calls(),[1,1,0]);
+}
 async function performanceSimulationFeedback(page,input,expected){
   const entry=page.locator('[data-performance-simulation-entry]');
   const workbench=page.getByRole('dialog',{name:'模拟测试/重置',exact:true});
@@ -1915,7 +2108,7 @@ async function musicVolumeFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music'],['/quick','music-volume']]){
+  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music'],['/quick','music-volume']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -1931,6 +2124,16 @@ try{
       if(mode==='shortcuts'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
       if(mode==='opti')params.set('controllerScope','global');
+      if(mode?.startsWith('choices'))params.set('controllerScope','global');
+      if(mode==='choices-ccd'){
+        params.set('device','uniform');
+        await page.addInitScript(()=>{
+          let fixture;
+          Object.defineProperty(window,'__fixture',{configurable:true,get:()=>fixture,set:value=>{
+            fixture=value;fixture.ccdFeedback={mode:0,writes:[],reply:'applied'};
+          }});
+        });
+      }
       if(mode==='music'){params.set('controllerScope','global');params.set('keepAlive','1');}
       await page.goto(`http://127.0.0.1:${server.address().port}/product.html?${params}`);
       await page.waitForFunction(()=>window.__previewReady);
@@ -1974,6 +2177,9 @@ try{
         else if(mode==='music')await musicControlsFeedback(page,input,expected);
         else if(mode==='music-volume')await musicVolumeFeedback(page,input,expected);
         else if(mode==='simulation')await performanceSimulationFeedback(page,input,expected);
+        else if(mode==='choices')await performanceChoicesFeedback(page,input,expected);
+        else if(mode==='choices-conflicts')await performanceChoiceConflicts(page,input,expected);
+        else if(mode==='choices-ccd')await performanceCcdFeedback(page,input,expected);
         else await profileRemovalFeedback(page,input,expected,trigger);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);

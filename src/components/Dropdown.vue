@@ -19,6 +19,8 @@ const props = defineProps<{
   disabled?: boolean;
   /** A persisted selection owns its confirmation, independently of menu dismissal. */
   commit?: (value: string | number, accepted: () => void) => void | Promise<void>;
+  /** The current value may own an explicit retry after failed application. */
+  retryCurrent?: boolean;
   /** Settings that must not test their own sound or vibration on activation. */
   navigationFeedbackOnly?: boolean;
   color?: 'ac' | 'dc' | 'accent';
@@ -258,7 +260,7 @@ function select(i: number, power: FeedbackPower, menu: HTMLElement | null | unde
     const origin = sameKeyFeedbackScope(power, feedbackOpenPower) ? power : null;
     closeMenu();
     restoreTriggerFocus();
-    if (o.value === props.modelValue) return;
+    if (o.value === props.modelValue && !props.retryCurrent) return;
     const generation = feedbackOpenGeneration;
     let unacknowledged = !!origin;
     void props.commit(o.value, () => {

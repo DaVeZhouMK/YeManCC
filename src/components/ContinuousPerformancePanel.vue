@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { captureKeyFeedbackPopupActivation, feedbackOnChange, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackPopupActivation, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope, type KeyFeedbackCue } from '@/bridge/keyFeedback';
 // [AI:USER:PERFORMANCE] 调整参数→作用于当前编辑的AC/DC与公用/游戏专属范围；供电和游戏切换沿各自配置。
 // 切自动/手动→使用对应设置；保存成功、已下发上限与实测功耗分别呈现，不能互当成功证明。
 // 滑块先聚焦、按A再编辑；取消不误提交。UI最低1280×720/1280×800，具体执行读 bridge/performanceSchedule.ts。
 import GameProfileRemoveDialog from './GameProfileRemoveDialog.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import GameProfileModeBanner from '@/components/GameProfileModeBanner.vue';
 import { computed, nextTick, onMounted, onBeforeUnmount, onDeactivated, ref, watch } from 'vue';
@@ -14,7 +15,19 @@ import {undervoltState as uv,undervoltLabel,undervoltAvailable,useUndervoltPrese
 import {ccdState as ccd,ccdAvailable,ccdOptions,refreshCcdRuntime,selectCcdMode,recordCcdVisibility} from '@/bridge/ccdRuntime';
 const uvRouter=useRouter();
 const quickAction=ref<'uv'|'ccd'>('uv');
-async function changeCcd(value:number|string){quickAction.value='ccd';await selectCcdMode(value);nextTick(()=>panelElement.value?.querySelector('.save-note')?.scrollIntoView({block:'nearest'}));}
+const retryCcd = computed(() => !!ccd.receipt && ccd.receipt.mode === ccd.mode && ccd.receipt.applicationState !== 'applied');
+async function changeCcd(value: number | string, accepted: () => void) {
+  const ticket = epoch;
+  const current = () => alive && ticket === epoch && showCcd.value && !props.readonlyPreview;
+  if (!current() || contextInvalidated || saving.value || editingInput || removalBusy.value) return;
+  quickAction.value = 'ccd';
+  saving.value = savingChoice.value = true;
+  let applied: boolean;
+  try { applied = await selectCcdMode(value, current); }
+  finally { finishSave(); }
+  if (applied && current()) accepted();
+  if (current()) void nextTick(() => panelElement.value?.querySelector('.save-note')?.scrollIntoView({block:'nearest'}));
+}
 function openUvSettings(){void uvRouter.push('/settings?section=device');}
 function toggleUv(event: MouseEvent) {
   return feedbackOnChange(event, 'switch', !uv.enabled, () => uv.enabled, async () => {
@@ -38,7 +51,7 @@ import { getContinuousPerformanceSnapshot, updateContinuousPerformanceControls,
 import { onFrameRatesChanged, frameRateSetting, FRAME_RATE_CEILINGS,
   type FrameRatePair, type FrameRateSetting } from '@/bridge/frameRateLimits';
 import { CONTROL_CORE_OPTIONS, CONTROL_POWER_SCHEMES, SAVING_LEVELS, SAVING_RULES, automaticCpuControls, manualCpuMinimum, patchContinuousBank, continuousPerformanceSaveNotice, continuousPerformanceDataNotice,
-  type ControlSide, type ContinuousSideControls, type ContinuousSidePatch } from '@/bridge/performanceControls';
+  type ControlSide, type ManualPowerScheme, type ContinuousSideControls, type ContinuousSidePatch } from '@/bridge/performanceControls';
 const props = withDefaults(defineProps<{ scope?: 'global' | 'dedicated' | 'effective'; summaryOnly?: boolean; showSimulation?: boolean; panelSource?: PerformancePanelSource; readonlyPreview?: boolean }>(), { scope: 'global', summaryOnly: false, showSimulation: false });
 const emit = defineEmits<{ (e: 'simulation', origin: KeyFeedbackScope | null): void; (e: 'changed'): void }>();
 const showUv=computed(()=>!props.summaryOnly&&!props.panelSource&&props.scope!=='dedicated');
@@ -92,13 +105,14 @@ async function confirmRemoval(accepted: () => void) {
     if(deleted && alive){await load(true);await nextTick();focusGamepadElement(panelElement.value?.querySelector<HTMLElement>('.control-modes button') || null);emit('changed');}
   }
 }
-const note = ref(''), saving = ref(false), editSide = ref<ControlSide | null>(null);
+const note = ref(''), saving = ref(false), savingChoice = ref(false), editSide = ref<ControlSide | null>(null);
 // Reads, saves and the local edit have separate revisions. A late read/ACK
 // may update the saved identity, but must not replace a newer slider draft.
 let epoch = 0, readEpoch = 0, draftRevision = 0, alive = true;
 let pending: ContinuousSidePatch | null = null;
+let writingScheme: ManualPowerScheme | undefined;
 let editingInput: HTMLInputElement | null = null, refreshPending = false, contextInvalidated = false;
-const performanceSliderRepeat = { accelerate: true, repeatIntervalMs: EDIT_REPEAT_BASE_MS };
+const performanceSliderRepeat = computed(() => ({ accelerate: true, repeatIntervalMs: EDIT_REPEAT_BASE_MS, disabled: savingChoice.value }));
 const stops: (() => void)[] = [];
 const side = computed(() => snapshot.value?.side || null);
 const actualSide = computed(() => snapshot.value?.actualSide ?? powerSourceMode.value ?? snapshot.value?.side);
@@ -136,6 +150,11 @@ function invalidateDraft() {
 function flushRefresh() {
   if (alive && refreshPending && !editingInput && !saving.value) void load();
 }
+function finishSave() {
+  writingScheme = undefined;
+  savingChoice.value = saving.value = false;
+  flushRefresh();
+}
 function cancelActiveDraft() {
   if (editingInput) void load(true);
 }
@@ -152,7 +171,7 @@ function endSliderEdit(event: Event) {
   void nextTick(flushRefresh);
 }
 function sameEditContext(a: ContinuousPerformanceSnapshot['identity'], b: ContinuousPerformanceSnapshot['identity']) {
-  return a.scope === b.scope && a.side === b.side && a.actualSide === b.actualSide &&
+  return a.scope === b.scope && a.followEffective === b.followEffective && a.side === b.side && a.actualSide === b.actualSide &&
     a.exe === b.exe && a.pid === b.pid && a.processCreated === b.processCreated &&
     a.path === b.path && a.identityGeneration === b.identityGeneration && a.generation === b.generation;
 }
@@ -167,7 +186,11 @@ async function load(force = false, checkContext = false) {
     const value = await (props.panelSource ? props.panelSource.read(side)
       : getContinuousPerformanceSnapshot(props.scope, side, undefined, 'ensure', undefined, undefined, 'observe'));
     if (!alive || ticket !== readEpoch || context !== epoch) return;
-    if (snapshot.value && (!sameEditContext(snapshot.value.identity, value.identity) || (snapshot.value.powerScheme ?? 'yeman') !== (value.powerScheme ?? 'yeman'))) {
+    // The writer publishes before returning its receipt. Its own scheme
+    // notification is not an external context switch.
+    const schemeChanged = snapshot.value && (snapshot.value.powerScheme ?? 'yeman') !== (value.powerScheme ?? 'yeman');
+    if (snapshot.value && (!sameEditContext(snapshot.value.identity, value.identity) ||
+        (schemeChanged && (!saving.value || writingScheme !== value.powerScheme)))) {
       invalidateDraft();
       if (saving.value) { refreshPending = true; return; }
     } else if (editingInput || saving.value || revision !== draftRevision) { refreshPending = true; return; }
@@ -178,30 +201,36 @@ async function load(force = false, checkContext = false) {
   } catch (error) { if (alive && ticket === readEpoch && context === epoch) note.value = (error as Error).message; }
 }
 function change(patch: ContinuousSidePatch) {
-  if (props.summaryOnly || props.readonlyPreview || contextInvalidated || (!cpuManaged.value && (patch.manual || patch.auto))) return;
+  if (props.summaryOnly || props.readonlyPreview || contextInvalidated || savingChoice.value || (!cpuManaged.value && (patch.manual || patch.auto))) return;
   if (!snapshot.value?.side || !draft.value) return;
   draftRevision++;
   draft.value = patchContinuousBank(draft.value, patch, snapshot.value.side, powerScheme.value);
 }
 function changeFrame(value: number) {
-  if (props.summaryOnly || props.readonlyPreview || contextInvalidated || !frame.value) return;
+  if (props.summaryOnly || props.readonlyPreview || contextInvalidated || savingChoice.value || !frame.value) return;
   draftRevision++; frame.value.fps = value;
 }
-async function commit(patch: ContinuousSidePatch) {
-  if (props.summaryOnly || props.readonlyPreview || contextInvalidated || (!cpuManaged.value && (patch.manual || patch.auto))) return;
-  if (removalBusy.value || !snapshot.value?.side || !draft.value) return;
-  const { powerScheme: scheme, ...bankPatch } = patch;
-  if (scheme) snapshot.value = { ...snapshot.value, powerScheme: scheme };
-  if (Object.keys(bankPatch).length) change(bankPatch);
+type ChoiceMatch = (value: ContinuousPerformanceSnapshot) => boolean;
+async function commit(patch: ContinuousSidePatch, matches?: ChoiceMatch): Promise<boolean> {
+  if (props.summaryOnly || props.readonlyPreview || contextInvalidated || (!cpuManaged.value && (patch.manual || patch.auto))) return false;
+  if (removalBusy.value || savingChoice.value || !snapshot.value?.side || !draft.value || (matches && (saving.value || editingInput))) return false;
+  // A discrete selection belongs to one write, never to a merged slider edit.
+  // Leave the selection alone until its own receipt arrives.
+  if (!matches) change(patch);
   pending = merge(pending, patch);
-  if (saving.value) return;
-  saving.value = true; const ticket = epoch; note.value = ''; let savedNotice = '';
+  if (saving.value) return false;
+  saving.value = true; savingChoice.value = !!matches;
+  const ticket = epoch; note.value = ''; let savedNotice = '';
+  let confirmed = false;
   try {
     while (pending && alive && ticket === epoch) {
       const submitted: ContinuousSidePatch = pending, revision = draftRevision, identity = snapshot.value!.identity; pending = null;
-      const next = await (props.panelSource ? props.panelSource.commit(identity, submitted) : updateContinuousPerformanceControls(identity, submitted));
-      if (!alive || ticket !== epoch) return;
-      if (!sameEditContext(identity, next.identity)) { await load(true); return; }
+      writingScheme = submitted.powerScheme;
+      const next = await (props.panelSource ? props.panelSource.commit(identity, submitted) :
+        updateContinuousPerformanceControls(identity, submitted, () => alive && ticket === epoch));
+      if (!alive || ticket !== epoch) return false;
+      if (!sameEditContext(identity, next.identity)) { await load(true); return false; }
+      if (writingScheme !== undefined) { ++readEpoch; refreshPending = true; }
       snapshot.value = next;
       savedNotice = continuousPerformanceSaveNotice(next);
       // Keep the next edit exactly where the user moved it, while retaining
@@ -212,27 +241,75 @@ async function commit(patch: ContinuousSidePatch) {
         frame.value = next.side ? { ...frames.value[next.side] } : null;
       }
       emit('changed');
+      if (matches && !confirmed) {
+        if (!matches(next)) {
+          note.value = '性能设置保存回读不一致';
+          await load(true);
+          return false;
+        }
+        confirmed = true;
+      }
     }
     note.value = props.panelSource ? '' : savedNotice || '设置已保存';
+    return confirmed && alive && ticket === epoch && !!snapshot.value && !!matches?.(snapshot.value);
   } catch (error) {
     if (alive && ticket === epoch) { note.value = (error as Error).message; await load(true); }
+    return false;
   } finally {
-    saving.value = false;
-    flushRefresh();
+    finishSave();
   }
 }
 function saveFrame(value: FrameRateSetting) { return commit({frameRate:{...value}}); }
-function frameCeiling(value: string | number) {
-  if (props.summaryOnly || props.readonlyPreview || !frame.value) return;
+async function commitChoice(patch: ContinuousSidePatch, matches: ChoiceMatch, accepted: () => void) {
+  const ticket = epoch;
+  if (await commit(patch, matches) && alive && epoch === ticket) accepted();
+}
+function tdpCeiling(value: string | number, accepted: () => void) {
+  if (!ceilingOptions.value.some(option => option.value === value)) return;
+  const watts = Number(value);
+  return commitChoice({tdpCeiling:watts, tdp:watts}, next => next.bank?.tdpCeiling === watts && next.bank.tdp === watts, accepted);
+}
+function frameCeiling(value: string | number, accepted: () => void) {
+  if (!frame.value || !frameOptions.some(option => option.value === value)) return;
   const max = Number(value), prior = frame.value;
-  const next = max === 0 ? { fps: 0, ceiling: 0, lastFps: prior.fps || prior.lastFps } : {
-    fps: max, ceiling: max, lastFps: max };
-  frame.value = frameRateSetting(next); void saveFrame(frame.value);
+  const requested = frameRateSetting(max === 0 ? { fps: 0, ceiling: 0, lastFps: prior.fps || prior.lastFps } :
+    { fps: max, ceiling: max, lastFps: max });
+  return commitChoice({frameRate:requested}, next => {
+    const saved = next.side && next.frameRates[next.side];
+    return !!saved && saved.ceiling === requested.ceiling && saved.fps === requested.fps && saved.lastFps === requested.lastFps;
+  }, accepted);
+}
+function coreChoice(field: 'coreLow' | 'coreHigh' | 'coreMode', value: string | number, accepted: () => void) {
+  const choice = CONTROL_CORE_OPTIONS.find(option => option.value === value)?.value;
+  if (!choice || !snapshot.value?.hybrid) return;
+  return field === 'coreMode'
+    ? commitChoice({manual:{coreMode:choice}}, next => next.bank?.manual.coreMode === choice, accepted)
+    : commitChoice({auto:{[field]:choice}}, next => next.bank?.auto[field] === choice, accepted);
 }
 function savingLevel(value: number) { void commit({ auto: { saving: SAVING_LEVELS[Math.max(0, Math.min(4, value))] } }); }
 function selectSide(value: ControlSide) { if (props.summaryOnly || props.readonlyPreview || saving.value) return; editSide.value = value; note.value = ''; return load(true); }
+function buttonChoice(event: MouseEvent, cue: KeyFeedbackCue, patch: ContinuousSidePatch, matches: ChoiceMatch) {
+  const target = event.currentTarget as HTMLElement;
+  const power = captureKeyFeedbackPopupActivation(event);
+  const ticket = epoch;
+  if (snapshot.value && matches(snapshot.value)) return;
+  return commitChoice(patch, matches, () => {
+    if (!power) return;
+    void nextTick(() => {
+      if (!alive || ticket !== epoch || !target.isConnected || !isControlAvailable(target) || !snapshot.value || !matches(snapshot.value)) return;
+      const modal = topGamepadModal(document);
+      if (!modal || modal.contains(target)) sendKeyFeedback(cue, target, power);
+    });
+  });
+}
 function selectMode(value: 'auto' | 'manual', event: MouseEvent) {
-  return feedbackOnChange(event, 'InnerTabs', value, () => draft.value?.mode, () => commit({ mode: value }));
+  // The existing same-mode action may resume a suspended schedule, but a
+  // resume is not an inner-tab change.
+  if (snapshot.value?.bank?.mode === value) return saving.value ? undefined : commit({mode:value});
+  return buttonChoice(event, 'InnerTabs', {mode:value}, next => next.bank?.mode === value);
+}
+function selectPowerScheme(value: ManualPowerScheme, event: MouseEvent) {
+  return buttonChoice(event, 'DefaultOk', {powerScheme:value}, next => next.powerScheme === value);
 }
 function selectPowerSide(value: ControlSide, event: MouseEvent) {
   return feedbackOnChange(event, 'InnerTabs', value, () => side.value, () => selectSide(value));
@@ -240,8 +317,7 @@ function selectPowerSide(value: ControlSide, event: MouseEvent) {
 function toggleManualControl(field: 'unlimited' | 'turbo', event: MouseEvent) {
   if (!draft.value) return;
   const next = !draft.value.manual[field];
-  return feedbackOnChange(event, 'switch', next, () => snapshot.value?.bank?.manual[field],
-    () => commit({ manual: { [field]: next } }));
+  return buttonChoice(event, next ? 'ToggleOn' : 'ToggleOff', {manual:{[field]:next}}, value => value.bank?.manual[field] === next);
 }
 const savingText = computed(() => !draft.value || draft.value.auto.saving === 'none' ? '无浮动' : `${SAVING_RULES[draft.value.auto.saving].label} · 允许下探 ${SAVING_RULES[draft.value.auto.saving].ratio*100}%`);
 const targetTdp = computed(() => Math.max(minimum.value, cpu.value?.targetTdp ?? 0));
@@ -250,7 +326,8 @@ function toggleSmt(event: MouseEvent) {
   if (!snapshot.value?.smtAvailable) return;
   const enabled = () => !!snapshot.value?.smtAvailable && snapshot.value.hyperThreadMode !== 'off';
   const next = !enabled();
-  return feedbackOnChange(event, 'switch', next, enabled, () => commit({ hyperThreadMode: next ? 'default' : 'off' }));
+  return buttonChoice(event, next ? 'ToggleOn' : 'ToggleOff', {hyperThreadMode:next?'default':'off'},
+    value => value.smtAvailable && (value.hyperThreadMode !== 'off') === next);
 }
 watch(() => props.scope, () => void load(true));
 watch(powerSourceMode, () => { if (!props.readonlyPreview && !props.panelSource) { note.value = ''; void load(true); } });
@@ -293,8 +370,8 @@ defineExpose({ reload: () => load(true) });
     <template v-if="draft && snapshot && frame">
       <div v-if="!summaryOnly" class="integrated-switchboard" :class="{'simulation-switchboard':panelSource && !nativeLayout}">
       <div class="control-modes control-bubble" :class="{ three: showSimulation && !!panelSource }" data-gp-group="continuous-modes">
-        <button :class="{ active: draft.mode === 'auto' }" data-gp-row="0" data-gp-col="0" data-key-feedback-own-cue @click="selectMode('auto', $event)">自动模式</button>
-        <button :class="{ active: draft.mode === 'manual' }" data-gp-row="0" data-gp-col="1" data-key-feedback-own-cue @click="selectMode('manual', $event)">手动模式</button>
+        <button :class="{ active: draft.mode === 'auto' }" :aria-pressed="draft.mode === 'auto'" :disabled="saving || readonlyPreview || removalBusy" data-gp-row="0" data-gp-col="0" data-key-feedback-own-cue @click="selectMode('auto', $event)">自动模式</button>
+        <button :class="{ active: draft.mode === 'manual' }" :aria-pressed="draft.mode === 'manual'" :disabled="saving || readonlyPreview || removalBusy" data-gp-row="0" data-gp-col="1" data-key-feedback-own-cue @click="selectMode('manual', $event)">手动模式</button>
         <button v-if="showSimulation && panelSource" data-performance-simulation-entry data-gp-row="0" data-gp-col="2" data-key-feedback-own-cue @click="emit('simulation', captureKeyFeedbackPopupActivation($event))">模拟测试/重置</button>
       </div>
       <div class="power-modes control-bubble" role="group" aria-label="编辑供电配置">
@@ -303,7 +380,7 @@ defineExpose({ reload: () => load(true) });
       </div>
       </div>
       <div v-if="!summaryOnly && !panelSource && draft.mode === 'manual'" class="power-schemes control-bubble" role="group" aria-label="电源方案" :aria-busy="saving" data-gp-game-row="continuous-schemes">
-        <button v-for="(option,index) in CONTROL_POWER_SCHEMES" :key="option.value" :class="{active:powerScheme===option.value}" :aria-pressed="powerScheme===option.value" :data-gp-row="1.5" :data-gp-col="index" @click="!saving && commit({powerScheme:option.value})">{{option.value==='yeman'?'野蛮系统电源':option.label}}</button>
+        <button v-for="(option,index) in CONTROL_POWER_SCHEMES" :key="option.value" :class="{active:powerScheme===option.value}" :aria-pressed="powerScheme===option.value" :data-gp-row="1.5" :data-gp-col="index" data-key-feedback-own-cue :disabled="saving || readonlyPreview || removalBusy" @click="selectPowerScheme(option.value, $event)">{{option.value==='yeman'?'野蛮系统电源':option.label}}</button>
       </div>
       <div class="parameter-summary control-bubble" :class="{'system-managed-summary':!cpuManaged}" aria-label="当前参数概览">
         <div v-if="nativeLayout" class="tdp-summary range-summary"><span>{{draft.mode==='auto'?'浮动 TDP 区间':'手动 TDP'}}</span><b>{{draft.mode==='auto'?`${Math.min(targetTdp,draft.tdp)}–${draft.tdp}`:draft.tdp}}<small> W</small></b></div>
@@ -317,12 +394,12 @@ defineExpose({ reload: () => load(true) });
         <div class="slider-dropdown-row" data-gp-game-row="continuous-tdp">
           <div class="metric-label"><span>TDP</span><strong>{{draft.tdp}}<small> W</small></strong></div>
           <div class="range-body"><Slider :key="'tdp-'+powerScheme" class="bare-slider" :model-value="draft.tdp" :min="minimum" :max="Math.min(draft.tdpCeiling,maximum)" :step="1" v-bind="performanceSliderRepeat" label="TDP" :color="color" :gp-initial-focus="scope === 'effective' && nativeLayout" :gp-row="2" :gp-col="0" @update:model-value="v => change({tdp:v})" @commit="v => commit({tdp:v})" /><div class="range-ends" aria-hidden="true"><span>{{minimum}} W</span><span>{{Math.min(draft.tdpCeiling,maximum)}} W</span></div></div>
-          <Dropdown :model-value="draft.tdpCeiling" :options="ceilingOptions" :color="color" aria-label="最大 TDP" :gp-row="2" :gp-col="1" @update:model-value="v => commit({tdpCeiling:Number(v),tdp:Number(v)})" />
+          <Dropdown :model-value="draft.tdpCeiling" :options="ceilingOptions" :color="color" aria-label="最大 TDP" :gp-row="2" :gp-col="1" :disabled="saving || readonlyPreview || removalBusy" :commit="tdpCeiling" />
         </div>
         <div class="slider-dropdown-row" data-gp-game-row="continuous-frame">
           <div class="metric-label"><span>目标帧率</span><strong>{{frame.fps===0?'关闭':frame.fps}}<small v-if="frame.fps"> FPS</small></strong></div>
-          <div class="range-body"><Slider :key="'fps-'+powerScheme" class="bare-slider" :model-value="frame.fps" :min="frame.fps === 0 ? 0 : 15" :max="frame.ceiling || 15" :step="5" v-bind="performanceSliderRepeat" :disabled="frame.fps===0" label="目标帧率" :color="color" :gp-row="3" :gp-col="0" @update:model-value="changeFrame" @commit="() => frame && saveFrame(frame)" /><div class="range-ends" aria-hidden="true"><span>15 FPS</span><span>{{frame.ceiling || 15}} FPS</span></div></div>
-          <Dropdown :model-value="frame.ceiling" :options="frameOptions" :color="color" aria-label="帧率上限" :gp-row="3" :gp-col="1" @update:model-value="frameCeiling" />
+          <div class="range-body"><Slider :key="'fps-'+powerScheme" class="bare-slider" :model-value="frame.fps" :min="frame.fps === 0 ? 0 : 15" :max="frame.ceiling || 15" :step="5" v-bind="performanceSliderRepeat" :disabled="savingChoice || frame.fps===0" label="目标帧率" :color="color" :gp-row="3" :gp-col="0" @update:model-value="changeFrame" @commit="() => frame && saveFrame(frame)" /><div class="range-ends" aria-hidden="true"><span>15 FPS</span><span>{{frame.ceiling || 15}} FPS</span></div></div>
+          <Dropdown :model-value="frame.ceiling" :options="frameOptions" :color="color" aria-label="帧率上限" :gp-row="3" :gp-col="1" :disabled="saving || readonlyPreview || removalBusy" :commit="frameCeiling" />
         </div>
       </div>
       <div v-if="draft.mode === 'auto'" class="control-bubble auto-bubble">
@@ -338,11 +415,11 @@ defineExpose({ reload: () => load(true) });
         <div class="core-section" :class="{unavailable:!snapshot.hybrid}">
           <div class="core-heading"><span>核心调度<small v-if="coreRuntime !== null"> · 已下发 {{coreRuntime}} W</small></span><b>{{draft.auto.coreSplit}}<small> W<span v-if="draft.auto.coreSplit > coreSliderMaximum">（范围外）</span></small></b></div>
           <div class="core-topology"><span v-if="!snapshot.hybrid">全核心 · 无混合核心</span><template v-else-if="topology.length"><span v-for="group in topology" :key="group">{{group}}</span></template><template v-else><span>大核 · 数量待读取</span><span>小核 · 数量待读取</span></template></div>
-          <Slider class="bare-slider core-slider" :style="{'--core-split':`${(coreSliderMaximum ? coreSliderDisplay/coreSliderMaximum*100 : 0)}%`}" :model-value="coreSliderDisplay" :min="0" :max="coreSliderMaximum" :step="1" v-bind="performanceSliderRepeat" :disabled="!snapshot.hybrid" label="大小核心分界" :color="color" :gp-row="6" :gp-col="0" @update:model-value="v => change({auto:{coreSplit:v}})" @commit="v => commit({auto:{coreSplit:v}})" />
+          <Slider class="bare-slider core-slider" :style="{'--core-split':`${(coreSliderMaximum ? coreSliderDisplay/coreSliderMaximum*100 : 0)}%`}" :model-value="coreSliderDisplay" :min="0" :max="coreSliderMaximum" :step="1" v-bind="performanceSliderRepeat" :disabled="saving || readonlyPreview || removalBusy" label="大小核心分界" :color="color" :gp-row="6" :gp-col="0" @update:model-value="v => change({auto:{coreSplit:v}})" @commit="v => commit({auto:{coreSplit:v}})" />
           <div class="auto-core-row">
-            <Dropdown v-if="showCcd" class="ccd-control" :model-value="ccd.mode" :options="ccdOptions" :disabled="ccd.busy || saving || readonlyPreview" :color="color" aria-label="CCD 调度" title="按 L3 缓存域调整进程调度；游戏专属 CPU 策略优先" :gp-row="7" :gp-col="0" @update:model-value="changeCcd" />
-            <div v-if="snapshot.hybrid" class="core-choice"><small>0–{{coreDisplay}} W</small><Dropdown class="core-active" :model-value="draft.auto.coreLow" :options="CONTROL_CORE_OPTIONS" :disabled="!snapshot.hybrid" :color="color" aria-label="低于分界的核心方案" :gp-row="7" :gp-col="0" @update:model-value="v => commit({auto:{coreLow:v as any}})" /></div>
-            <div v-if="snapshot.hybrid" class="core-choice"><small>{{draft.auto.coreSplit >= coreMaximum ? '当前无高功耗区间' : coreDisplay+'–'+coreMaximum+' W'}}</small><Dropdown class="core-active" :model-value="draft.auto.coreHigh" :options="CONTROL_CORE_OPTIONS" :disabled="!snapshot.hybrid" :color="color" aria-label="高于分界的核心方案" :gp-row="7" :gp-col="1" @update:model-value="v => commit({auto:{coreHigh:v as any}})" /></div>
+            <Dropdown v-if="showCcd" class="ccd-control" :model-value="ccd.mode" :options="ccdOptions" :disabled="ccd.busy || saving || readonlyPreview" :color="color" aria-label="CCD 调度" title="按 L3 缓存域调整进程调度；游戏专属 CPU 策略优先" :gp-row="7" :gp-col="0" :commit="changeCcd" :retry-current="retryCcd" />
+            <div v-if="snapshot.hybrid" class="core-choice"><small>0–{{coreDisplay}} W</small><Dropdown class="core-active" :model-value="draft.auto.coreLow" :options="CONTROL_CORE_OPTIONS" :disabled="saving || readonlyPreview || removalBusy" :color="color" aria-label="低于分界的核心方案" :gp-row="7" :gp-col="0" :commit="(value, accepted) => coreChoice('coreLow', value, accepted)" /></div>
+            <div v-if="snapshot.hybrid" class="core-choice"><small>{{draft.auto.coreSplit >= coreMaximum ? '当前无高功耗区间' : coreDisplay+'–'+coreMaximum+' W'}}</small><Dropdown class="core-active" :model-value="draft.auto.coreHigh" :options="CONTROL_CORE_OPTIONS" :disabled="saving || readonlyPreview || removalBusy" :color="color" aria-label="高于分界的核心方案" :gp-row="7" :gp-col="1" :commit="(value, accepted) => coreChoice('coreHigh', value, accepted)" /></div>
             <button type="button" class="toggle smt-control smt-button" :class="{active:snapshot.smtAvailable && snapshot.hyperThreadMode!=='off'}" :aria-pressed="snapshot.smtAvailable && snapshot.hyperThreadMode!=='off'" :disabled="!snapshot.smtAvailable || saving" aria-label="超线程" :title="snapshot.hyperThreadMode==='off'?'只对当前游戏关闭超线程':'开启：沿用系统默认，不限制游戏线程'" data-gp-row="7" :data-gp-col="snapshot.hybrid ? 2 : showCcd ? 1 : 0" data-key-feedback-own-cue @click="toggleSmt"><span>超线程</span><b>{{!snapshot.smtAvailable?'不支持':snapshot.hyperThreadMode==='off'?'关闭':'开启'}}</b></button>
             <button v-if="showUv" type="button" class="toggle uv-quick-button" :class="{active:uv.enabled,unavailable:!undervoltAvailable}" :disabled="uv.busy" :aria-pressed="uv.enabled" aria-label="降压" data-gp-row="7" :data-gp-col="snapshot.hybrid?3:showCcd?2:1" data-key-feedback-own-cue @click="toggleUv"><span>降压</span><b>{{undervoltLabel}}</b></button>
           </div>
@@ -350,15 +427,15 @@ defineExpose({ reload: () => load(true) });
       </div>
       <div v-else class="control-bubble manual-bubble">
         <div v-if="cpuManaged" class="manual-sliders">
-          <div><div class="manual-frequency-heading"><span>CPU 频率</span><span>CPU 最小 <b>{{minimumState}}%</b></span></div><Slider :model-value="draft.manual.frequencyMHz" :min="800" :max="7200" :step="100" v-bind="performanceSliderRepeat" :disabled="draft.manual.unlimited" label="CPU 频率上限" :value-text="draft.manual.unlimited?'不限':`${(draft.manual.frequencyMHz/1000).toFixed(1)} GHz`" :color="color" :gp-row="4" :gp-col="0" @update:model-value="v => change({manual:{frequencyMHz:v}})" @commit="v => commit({manual:{frequencyMHz:v}})" /></div>
+          <div><div class="manual-frequency-heading"><span>CPU 频率</span><span>CPU 最小 <b>{{minimumState}}%</b></span></div><Slider :model-value="draft.manual.frequencyMHz" :min="800" :max="7200" :step="100" v-bind="performanceSliderRepeat" :disabled="savingChoice || draft.manual.unlimited" label="CPU 频率上限" :value-text="draft.manual.unlimited?'不限':`${(draft.manual.frequencyMHz/1000).toFixed(1)} GHz`" :color="color" :gp-row="4" :gp-col="0" @update:model-value="v => change({manual:{frequencyMHz:v}})" @commit="v => commit({manual:{frequencyMHz:v}})" /></div>
           <Slider :model-value="draft.manual.aggressiveness" :min="0" :max="100" :step="1" v-bind="performanceSliderRepeat" label="CPU 积极性" unit="%" :color="color" :gp-row="4" :gp-col="1" @update:model-value="v => change({manual:{aggressiveness:v}})" @commit="v => commit({manual:{aggressiveness:v}})" />
         </div>
         <div class="manual-actions-grid">
-          <button v-if="cpuManaged" class="toggle" :class="{active:draft.manual.unlimited}" :aria-pressed="draft.manual.unlimited" data-gp-row="5" data-gp-col="0" data-key-feedback-own-cue @click="toggleManualControl('unlimited',$event)"><span>不限频率</span><b>{{draft.manual.unlimited?'开启':'关闭'}}</b></button>
-          <button v-if="cpuManaged" class="toggle" :class="{active:draft.manual.turbo}" :aria-pressed="draft.manual.turbo" data-gp-row="5" data-gp-col="1" data-key-feedback-own-cue @click="toggleManualControl('turbo',$event)"><span>睿频</span><b>{{draft.manual.turbo?'开启':'关闭'}}</b></button>
+          <button v-if="cpuManaged" class="toggle" :class="{active:draft.manual.unlimited}" :aria-pressed="draft.manual.unlimited" data-gp-row="5" data-gp-col="0" data-key-feedback-own-cue :disabled="saving || readonlyPreview || removalBusy" @click="toggleManualControl('unlimited',$event)"><span>不限频率</span><b>{{draft.manual.unlimited?'开启':'关闭'}}</b></button>
+          <button v-if="cpuManaged" class="toggle" :class="{active:draft.manual.turbo}" :aria-pressed="draft.manual.turbo" data-gp-row="5" data-gp-col="1" data-key-feedback-own-cue :disabled="saving || readonlyPreview || removalBusy" @click="toggleManualControl('turbo',$event)"><span>睿频</span><b>{{draft.manual.turbo?'开启':'关闭'}}</b></button>
           <div class="uv-manual-bottom-row">
-          <Dropdown v-if="showCcd" class="ccd-control" :model-value="ccd.mode" :options="ccdOptions" :disabled="ccd.busy || saving || readonlyPreview" :color="color" aria-label="CCD 调度" title="按 L3 缓存域调整进程调度；游戏专属 CPU 策略优先" :gp-row="6" :gp-col="0" @update:model-value="changeCcd" />
-          <Dropdown v-if="cpuManaged && snapshot.hybrid" class="core-active" :model-value="draft.manual.coreMode" :options="CONTROL_CORE_OPTIONS" :disabled="!snapshot.hybrid" :color="color" aria-label="大小核心" :gp-row="6" :gp-col="0" @update:model-value="v => commit({manual:{coreMode:v as any}})" />
+          <Dropdown v-if="showCcd" class="ccd-control" :model-value="ccd.mode" :options="ccdOptions" :disabled="ccd.busy || saving || readonlyPreview" :color="color" aria-label="CCD 调度" title="按 L3 缓存域调整进程调度；游戏专属 CPU 策略优先" :gp-row="6" :gp-col="0" :commit="changeCcd" :retry-current="retryCcd" />
+          <Dropdown v-if="cpuManaged && snapshot.hybrid" class="core-active" :model-value="draft.manual.coreMode" :options="CONTROL_CORE_OPTIONS" :disabled="saving || readonlyPreview || removalBusy" :color="color" aria-label="大小核心" :gp-row="6" :gp-col="0" :commit="(value, accepted) => coreChoice('coreMode', value, accepted)" />
           <button type="button" class="toggle smt-control smt-button" :class="{active:snapshot.smtAvailable && snapshot.hyperThreadMode!=='off'}" :aria-pressed="snapshot.smtAvailable && snapshot.hyperThreadMode!=='off'" :disabled="!snapshot.smtAvailable || saving" aria-label="超线程" :title="snapshot.hyperThreadMode==='off'?'只对当前游戏关闭超线程':'开启：沿用系统默认，不限制游戏线程'" data-gp-row="6" :data-gp-col="cpuManaged && snapshot.hybrid ? 1 : showCcd ? 1 : 0" data-key-feedback-own-cue @click="toggleSmt"><span>超线程</span><b>{{!snapshot.smtAvailable?'不支持':snapshot.hyperThreadMode==='off'?'关闭':'开启'}}</b></button>
           <button v-if="showUv" type="button" class="toggle uv-quick-button" :class="{active:uv.enabled,unavailable:!undervoltAvailable}" :disabled="uv.busy" :aria-pressed="uv.enabled" aria-label="降压" data-gp-row="6" :data-gp-col="cpuManaged && snapshot.hybrid?2:showCcd?2:1" data-key-feedback-own-cue @click="toggleUv"><span>降压</span><b>{{undervoltLabel}}</b></button>
           </div>
