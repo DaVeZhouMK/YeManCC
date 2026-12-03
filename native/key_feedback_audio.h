@@ -10,6 +10,7 @@
 #include <wrl/implements.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -362,8 +363,41 @@ IdleSample sampleIdle(DWORD ms, bool noAudioState) {
 #endif
 
 class Owner {
+#ifdef YMCC_KEY_FEEDBACK_QUEUE_TEST
+    friend struct QueueFixture;
+    Time queueTestNow_{};
+#endif
+
+    Time now() const {
+#ifdef YMCC_KEY_FEEDBACK_QUEUE_TEST
+        return queueTestNow_;
+#else
+        return Clock::now();
+#endif
+    }
+
     struct Asset { bool tried{}; std::vector<int16_t> pcm; };
-    struct CueRequest { size_t index; sleeppower::SharedPowerV1 power; bool presentation; };
+    struct CueRequest {
+        size_t index;
+        sleeppower::SharedPowerV1 power;
+        bool presentation;
+        unsigned alternatives = 0;
+    };
+    static_assert(cues.size() <= 32);
+
+    static bool nextAlternative(CueRequest& request, unsigned unavailable) {
+        request.alternatives &= ~unavailable;
+        auto remaining = request.alternatives;
+        if (!remaining) return false;
+        auto best = static_cast<size_t>(std::countr_zero(remaining));
+        for (remaining &= remaining - 1; remaining; remaining &= remaining - 1) {
+            const auto index = static_cast<size_t>(std::countr_zero(remaining));
+            if (cues[index].priority < cues[best].priority) best = index;
+        }
+        request.index = best;
+        request.alternatives &= ~(1u << best);
+        return true;
+    }
     std::mutex mutex_;
     std::array<Asset, cues.size()> cache_{};
     std::filesystem::path root_;
@@ -390,6 +424,32 @@ class Owner {
         }
     }
 
+    const std::vector<int16_t>& pcm(size_t index) {
+        auto& asset = cache_[index];
+        if (asset.tried) return asset.pcm;
+#ifdef YMCC_KEY_FEEDBACK_TEST
+        ++testReads;
+#endif
+        auto failure = PcmReadFailure::None;
+        try { asset.pcm = readPcm(root_ / cues[index].file, failure); }
+        catch (...) { failure = PcmReadFailure::Exception; }
+        asset.tried = true;
+        if (asset.pcm.empty()) {
+            unavailable_.fetch_or(1u << index, std::memory_order_relaxed);
+#ifdef YMCC_KEY_FEEDBACK_TEST
+            ++testMisses;
+#endif
+            if (missing_) {
+                try { missing_(cues[index].file, failure); } catch (...) {}
+            } else {
+                OutputDebugStringW(L"YMCC key feedback unavailable: ");
+                OutputDebugStringW(cues[index].file);
+                OutputDebugStringW(L"\n");
+            }
+        }
+        return asset.pcm;
+    }
+
     void worker() {
 #ifdef YMCC_KEY_FEEDBACK_TEST
         auto& receipt = testReceipt;
@@ -397,6 +457,11 @@ class Owner {
         Receipt receipt;
 #endif
         Endpoint output(receipt);
+        drain(output);
+    }
+
+    template<class Output>
+    void drain(Output& output) {
         unsigned activeEpoch = 0;
         sleeppower::SharedPowerV1 activePower;
         bool activePresentation = false;
@@ -419,6 +484,7 @@ class Owner {
             }
             auto next = Time::max();
             std::optional<CueRequest> cue;
+            Time dequeuedAt;
             int volume = 0;
             unsigned generation = 0;
             {
@@ -429,10 +495,9 @@ class Owner {
                     output.close();
                     continue;
                 }
-                const auto now = Clock::now();
-                if (pending_ && due_ <= now) {
+                dequeuedAt = now();
+                if (pending_ && due_ <= dequeuedAt) {
                     cue = std::exchange(pending_, std::nullopt);
-                    blocked_ = now + 50ms;
                     volume = volume_;
                 } else if (pending_) next = due_;
                 else if (!output.event()) {
@@ -451,30 +516,20 @@ class Owner {
                     observedPower = cue->power;
                 }
                 if (!current(cue->power, generation)) continue;
-                auto& asset = cache_[cue->index];
-                if (!asset.tried) {
-#ifdef YMCC_KEY_FEEDBACK_TEST
-                    ++testReads;
-#endif
-                    auto failure = PcmReadFailure::None;
-                    try { asset.pcm = readPcm(root_ / cues[cue->index].file, failure); }
-                    catch (...) { failure = PcmReadFailure::Exception; }
-                    asset.tried = true;
-                    if (asset.pcm.empty()) {
-                        unavailable_.fetch_or(1u << cue->index, std::memory_order_relaxed);
-#ifdef YMCC_KEY_FEEDBACK_TEST
-                        ++testMisses;
-#endif
-                        if (missing_) {
-                            try { missing_(cues[cue->index].file, failure); } catch (...) {}
-                        } else {
-                            OutputDebugStringW(L"YMCC key feedback unavailable: ");
-                            OutputDebugStringW(cues[cue->index].file);
-                            OutputDebugStringW(L"\n");
-                        }
+                auto clip = &pcm(cue->index);
+                // Probe alternatives only after a miss, only within this admitted batch.
+                while (clip->empty() && nextAlternative(*cue, unavailable_.load(std::memory_order_relaxed)) &&
+                       current(cue->power, generation)) clip = &pcm(cue->index);
+                if (!clip->empty() && current(cue->power, generation)) {
+                    {
+                        std::lock_guard lock(mutex_);
+                        if (epoch_.load(std::memory_order_relaxed) != generation ||
+                            !sleeppower::samePowerRevocation(throttlePower_, cue->power)) continue;
+                        // Only a playable clip consumes the debounce; ordinary work admitted
+                        // during this cold read still belongs to the same burst.
+                        blocked_ = dequeuedAt + 50ms;
+                        if (pending_ && !pending_->presentation && due_ - 1ms < blocked_) pending_.reset();
                     }
-                }
-                if (!asset.pcm.empty() && current(cue->power, generation)) {
                     if (output.event() && !sleeppower::samePowerRevocation(activePower, cue->power)) output.close();
                     activeEpoch = generation;
                     activePower = cue->power;
@@ -483,7 +538,7 @@ class Owner {
                     std::optional<OutputFault> fault;
                     bool playbackBegan = false;
                     const auto submit = [&]{
-                        return output.submit(asset.pcm, volume, cues[cue->index].protectAttack, stillCurrent, fault, playbackBegan);
+                        return output.submit(*clip, volume, cues[cue->index].protectAttack, stillCurrent, fault, playbackBegan);
                     };
                     bool submitted = submit();
                     bool routeChanged = output.routeChanged();
@@ -626,12 +681,22 @@ private:
             pending_.reset();
             blocked_ = retry_ = presentationRetry_ = {};
         }
-        const auto now = Clock::now();
+        const auto tick = now();
+        unsigned alternatives = 0;
         if (presentation) {
             // Coalesce into an already admitted edge without scheduling another attempt.
-            if (now < presentationRetry_ && !(pending_ && pending_->presentation)) return;
-        } else if (now < retry_ || now < blocked_ ||
-            (pending_ && (pending_->presentation || cues[pending_->index].priority <= cue->priority))) return;
+            if (tick < presentationRetry_ && !(pending_ && pending_->presentation)) return;
+        } else {
+            if (tick < retry_ || tick < blocked_) return;
+            if (pending_) {
+                if (pending_->presentation || pending_->index == index) return;
+                if (cues[pending_->index].priority <= cue->priority) {
+                    pending_->alternatives |= 1u << index;
+                    return;
+                }
+                alternatives = pending_->alternatives | (1u << pending_->index);
+            }
+        }
         if (!wake_) {
             wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
             if (!wake_) return;
@@ -646,8 +711,8 @@ private:
         // Use the same worker to retire the preceding voice before this edge.
         if (presentation) epoch_.fetch_add(1,std::memory_order_release);
         // A higher priority only moves the deadline later; the worker is already armed.
-        pending_ = CueRequest{index, power, presentation};
-        due_ = now + 1ms;
+        pending_ = CueRequest{index, power, presentation, alternatives};
+        due_ = tick + 1ms;
     }
 };
 }
