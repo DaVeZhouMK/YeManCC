@@ -1413,9 +1413,48 @@ async function steamWallpaperManualFeedback(page,input,expected){
     assert.equal((await calls()).length,i+1,mode);
   }
 }
+async function valueScannerFeedback(page,input,expected){
+  const trainer=page.locator('[data-gp-game-control="trainer-menu"]');
+  const menu=page.locator('[data-trainer-menu]'), entry=menu.locator('[data-trainer-value-scan]');
+  const scanner=page.locator('[data-value-scan]');
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  await input('edit-game');
+  await trainer.focus();
+  await input('confirm');
+  await entry.waitFor();
+  await entry.focus();
+  assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(entry),true);
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  for(const close of ['back','stale','confirm','touch']){
+    await input('confirm');
+    await scanner.waitFor();
+    assert.deepEqual(await sounds(),expected('ShowModal'),'Only the mounted scanner owns the opening cue');
+    if(close==='back'){
+      await page.evaluate(()=>{const modal=document.createElement('div');modal.setAttribute('data-gp-modal','scanner-test');modal.style.height='10px';document.body.append(modal);});
+      assert.deepEqual(await input('back'),[],'A covered scanner must not close or sound');
+      assert.equal(await scanner.count(),1);
+      await page.locator('[data-gp-modal="scanner-test"]').evaluate(el=>el.remove());
+    }
+    if(close==='confirm')await scanner.locator('.value-close').focus();
+    if(close==='touch'){
+      await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+      await scanner.locator('.value-close').tap();
+    } else {
+      const cues=await input(close==='confirm'?'confirm':'back',close==='stale'?[2,2,9]:undefined);
+      assert.deepEqual(cues,close==='stale'?[]:expected('HideModal'),`close=${close}; scanner DOM count=${await scanner.count()}`);
+    }
+    await scanner.waitFor({state:'detached'});
+    await menu.waitFor();
+    assert.equal(await active(entry),true,'Only the inner scanner closes; return focus does not add a cue');
+    assert.deepEqual(await sounds(),close==='stale'?[]:expected('HideModal'));
+  }
+  assert.deepEqual(await page.evaluate(()=>window.__trainerScanUi.launches),[]);
+}
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper']]){
+  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -1429,6 +1468,7 @@ try{
       if(route==='/settings')params.set('settingsFeedback','1');
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
       if(mode==='shortcuts'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
+      if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
       await page.goto(`http://127.0.0.1:${server.address().port}/product.html?${params}`);
       await page.waitForFunction(()=>window.__previewReady);
       await page.evaluate(()=>{
@@ -1466,6 +1506,7 @@ try{
         }
         const trigger=mode==='top'?page.getByRole('button',{name:'删除当前游戏专属配置'}):page.locator('[data-performance-remove]');
         if(mode==='rules')await gameRulesBackFeedback(page,input,expected);
+        else if(mode==='scanner')await valueScannerFeedback(page,input,expected);
         else if(mode==='simulation')await performanceSimulationFeedback(page,input,expected);
         else await profileRemovalFeedback(page,input,expected,trigger);
         assert.deepEqual(errors,[]);
