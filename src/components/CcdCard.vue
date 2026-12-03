@@ -2,6 +2,8 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
 import Dropdown from './Dropdown.vue';
 import { probeCcd, setCcdMode, type CcdProbe, type CcdSetReceipt } from '@/bridge/cpuctl';
+import { feedbackOnGamepadReturn } from '@/bridge/keyFeedback';
+import { focusGamepadElement } from '@/gamepad/focus';
 
 const root = ref<HTMLElement | null>(null);
 const capability = ref<CcdProbe | null>(null);
@@ -58,7 +60,12 @@ function back(event: Event) {
   if (!active || busy.value || event.defaultPrevented || !dirty.value || !root.value?.contains(document.activeElement) ||
       document.querySelector('.dd-open,[data-gp-modal]')) return;
   if (event instanceof KeyboardEvent && event.key !== 'Escape') return;
-  event.preventDefault(); cancel();
+  event.preventDefault();
+  cancel();
+  if (event.type === 'ipc:gamepad-back') {
+    const range = root.value.querySelector<HTMLButtonElement>('button[data-gp-dropdown]');
+    feedbackOnGamepadReturn(range, target => focusGamepadElement(target, { scroll: 'preserve' }));
+  }
 }
 async function apply() {
   if (!canApply.value) return;

@@ -1,6 +1,78 @@
-import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import {createRequire} from 'node:module';import {createPerformancePreviewServer} from './lib/continuousPerformancePreview.mjs';
+import assert from 'node:assert/strict';import fs from 'node:fs';import path from 'node:path';import {createRequire} from 'node:module';
 const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_continuous_ui.cjs')('playwright');
+const require=createRequire(import.meta.url),esbuildPath=require.resolve('esbuild'),esbuild=require(esbuildPath);
+let buildCcdFeedback=false;
+const feedbackPower=[7,2,11],feedbackDocument='ccd-draft-back';
+// Add feedback to the CCD preview without changing the shared preview builder.
+// Keep the real scope validation and replace only the existing memory IPC port.
+const feedbackPort={name:'ccd-feedback-port',setup(builder){
+ builder.onResolve({filter:/^\.\/ipc$/},args=>/[\\/](?:keyFeedback|powerLifecycleState)\.ts$/.test(args.importer)?{path:'ipc',namespace:'fixture'}:undefined);
+ builder.onLoad({namespace:'fixture',filter:/^ipc$/},()=>({loader:'js',contents:`
+  export const isNativeRuntime=true;
+  export class IpcTimeoutError extends Error {}
+  export const on=()=>()=>{};
+  export const emitNativeEvent=async (type,payload)=>{if(type==='keyFeedback.sound')window.__ccdFeedback.sounds.push(structuredClone(payload));};
+  export const invoke=async (command,args)=>{
+   if(command==='power.lifecycle')return {phase:'ready',known:true,hardwareWritesAllowed:true,generation:${feedbackPower[0]},suspendSerial:${feedbackPower[1]},observedNotificationSequence:${feedbackPower[2]},publicationRevision:1};
+   if(command==='diagnostics.frontendTrace'&&window.__ccdPorts){window.__ccdPorts.traces.push(args);return {ok:true};}
+   return null;
+  };`}));
+}};
+let createPerformancePreviewServer;
+require.cache[esbuildPath].exports={...esbuild,build:options=>!buildCcdFeedback?esbuild.build(options):esbuild.build({
+ ...options,plugins:[feedbackPort,...options.plugins],stdin:{...options.stdin,contents:options.stdin.contents+`
+ import {bindKeyFeedbackDocument,captureKeyFeedbackGamepadPower,readKeyFeedback,withKeyFeedbackInputPower} from './src/bridge/keyFeedback';
+ import {onSharedPowerLifecycle} from './src/bridge/powerLifecycleState';
+ const feedback=window.__ccdFeedback={sounds:[],async input(action,stamp){
+  feedback.sounds.length=0;
+  let scoped=false;
+  withKeyFeedbackInputPower(stamp,undefined,()=>{
+   scoped=!!captureKeyFeedbackGamepadPower();
+   if(action)window.__press(action);
+  });
+  await nextTick();
+  return {scoped,sounds:feedback.sounds.slice()};
+ }};
+ bindKeyFeedbackDocument(${JSON.stringify(feedbackDocument)},readKeyFeedback({sound:true}));
+ const unsubscribe=onSharedPowerLifecycle(()=>{});
+ window.addEventListener('pagehide',unsubscribe,{once:true});
+ `}
+})};
+try{({createPerformancePreviewServer}=await import('./lib/continuousPerformancePreview.mjs'));}
+finally{require.cache[esbuildPath].exports=esbuild;}
 const out=process.argv[2]||JSON.parse(fs.readFileSync('G:/YeManCC-Work/Build/Tasks/ContinuousPerformance-20261017/SPLIT-CURRENT.json')).taskRoot,report={pass:false,layouts:[],cases:[],errors:[]};
+async function verifyCcdDraftBack(page,evidence){
+ const card=page.locator('[data-cpu-setting="ccd"]'),trigger=card.getByRole('button',{name:'CCD 调度范围'});
+ const cancel=card.getByRole('button',{name:'取消',exact:true});
+ const draft=async()=>{
+  await trigger.click();await page.getByRole('option',{name:/CCD · 1/}).click();
+  await page.getByRole('listbox').waitFor({state:'hidden'});
+  assert.match(await trigger.innerText(),/CCD · 1/);assert.equal(await cancel.isEnabled(),true);
+ };
+ const press=(action,stamp=feedbackPower)=>page.evaluate(({action,stamp})=>window.__ccdFeedback.input(action,stamp),{action,stamp});
+ const expected=cue=>({scoped:true,sounds:[{cue,document:feedbackDocument,power:feedbackPower}]});
+ await page.waitForFunction(async stamp=>(await window.__ccdFeedback.input(null,stamp)).scoped,feedbackPower);
+ const snapshot=async row=>({...row,focusOnRange:await trigger.evaluate(el=>document.activeElement===el),
+  range:(await trigger.innerText()).trim(),cancelDisabled:await cancel.isDisabled(),writes:await page.evaluate(()=>window.__ccdPorts.writes.slice())});
+
+ await draft();await trigger.focus();assert.deepEqual(await press('confirm'),expected('DefaultOk'));
+ await page.getByRole('listbox').waitFor();
+ const dropdown=await press('back');await page.getByRole('listbox').waitFor({state:'hidden'});
+ evidence.dropdown=await snapshot(dropdown);
+ assert.deepEqual(evidence.dropdown,{...expected('DefaultOk'),focusOnRange:true,range:'CCD · 1',cancelDisabled:false,writes:[2]},'Dropdown owns B and leaves the dirty draft intact');
+
+ await cancel.focus();assert.equal(await cancel.evaluate(el=>document.activeElement===el),true);
+ evidence.live=await snapshot(await press('back'));
+ assert.deepEqual(evidence.live,{...expected('BasicNav'),focusOnRange:true,range:'CCD · 2',cancelDisabled:true,writes:[2]},'Dirty CCD B returns from Cancel to the range and emits exactly one cue');
+
+ await draft();await cancel.focus();
+ evidence.stale=await snapshot(await press('back',[6,2,11]));
+ assert.deepEqual(evidence.stale,{scoped:false,sounds:[],focusOnRange:true,range:'CCD · 2',cancelDisabled:true,writes:[2]},'Stale B still cancels and returns focus silently');
+
+ await draft();await trigger.focus();
+ evidence.alreadyFocused=await snapshot(await press('back'));
+ assert.deepEqual(evidence.alreadyFocused,{scoped:true,sounds:[],focusOnRange:true,range:'CCD · 2',cancelDisabled:true,writes:[2]},'B cancels silently if the range already owns focus');
+}
 const server=await createPerformancePreviewServer();report.preview=server.previewEvidence;let browser;
 try{
  browser=await chromium.launch({channel:'msedge',headless:true});const page=await browser.newPage({viewport:{width:1280,height:720}});page.on('pageerror',e=>report.errors.push(e.message));
@@ -31,7 +103,8 @@ try{
  }
 
  // CCD uses the actual bridge/runtime/cards with only native IO replaced.
- const ccdServer=await createPerformancePreviewServer(0,{realNavigation:true,ccdRuntime:true,ccdSettings:true});
+ buildCcdFeedback=true;
+ const ccdServer=await createPerformancePreviewServer(0,{realNavigation:true,ccdRuntime:true,ccdSettings:true}).finally(()=>{buildCcdFeedback=false;});
  report.ccd={gates:[],layouts:[],sharedNativeEntry:false,visibilityDiagnostics:[],preview:ccdServer.previewEvidence};
  try{
   const ccdPage=await browser.newPage({viewport:{width:1280,height:720}});ccdPage.setDefaultTimeout(5000);ccdPage.on('pageerror',e=>report.errors.push(e.message));
@@ -81,6 +154,7 @@ try{
   const choose=async label=>{await ccdPage.locator('.ccd-control .dd-trigger').click();await ccdPage.getByRole('option',{name:new RegExp(label)}).click();await ccdPage.waitForFunction(()=>document.querySelectorAll('[role=option]').length===0);};
   await choose('CCD · 2');await ccdPage.waitForFunction(()=>window.__ccdPorts.mode===2);assert.deepEqual(await ccdPage.evaluate(()=>window.__ccdPorts.writes),[2]);
   await ccdPage.locator('#test-ccd-settings').click();await ccdPage.locator('[data-cpu-setting="ccd"]').waitFor();assert((await ccdPage.locator('[data-cpu-setting="ccd"] .dd-trigger').textContent()).includes('CCD · 2'));
+  report.ccd.draftBack={};await verifyCcdDraftBack(ccdPage,report.ccd.draftBack);
   await ccdPage.locator('[data-cpu-setting="ccd"] .dd-trigger').click();await ccdPage.getByRole('option',{name:/CCD · 1/}).click();await ccdPage.waitForFunction(()=>document.querySelectorAll('[role=option]').length===0);assert.deepEqual(await ccdPage.evaluate(()=>window.__ccdPorts.writes),[2]);await ccdPage.locator('[data-cpu-apply="ccd"]').click();await ccdPage.waitForFunction(()=>window.__ccdPorts.mode===1);
   await ccdPage.locator('#test-performance').click();await ccdPage.waitForFunction(()=>document.querySelector('.ccd-control')?.textContent.includes('CCD · 1'));
   await choose('CCD · 全部');await ccdPage.waitForFunction(()=>window.__ccdPorts.mode===0);
