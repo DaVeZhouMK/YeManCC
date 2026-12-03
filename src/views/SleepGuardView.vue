@@ -5,7 +5,7 @@
 import IntegratedPage from '@/components/IntegratedPage.vue';
 import SettingsSections from '@/components/SettingsSections.vue';
 import { ref, reactive, computed, inject, watch, nextTick, onMounted, onBeforeUnmount, onDeactivated, type Ref } from 'vue';
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackPower, createPopupKeyFeedback, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower, createPopupKeyFeedback, sendKeyFeedback } from '@/bridge/keyFeedback';
 import Toggle from '@/components/Toggle.vue';
 import Slider from '@/components/Slider.vue';
 import SegButton from '@/components/SegButton.vue';
@@ -13,7 +13,7 @@ import Dropdown from '@/components/Dropdown.vue';
 import InlineIcon from '@/components/InlineIcon.vue';
 import { focusGamepadElement, getGamepadPopupPlacement } from '@/gamepad/focus';
 import { wakePassword } from '@/bridge/api';
-import { onUiVisibilityChange } from '@/bridge/uiLifecycle';
+import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import {
   sleepGuardGet,
   sleepGuardSetConfig,
@@ -47,6 +47,7 @@ import {
 } from '@/bridge/yeman';
 
 const sleepSections=[{id:'protection',title:'睡眠保护',description:'',icon:'sleep'},{id:'power',title:'按键与休眠',description:'',icon:'power'},{id:'timeouts',title:'空闲超时',description:'',icon:'monitor'}];
+let staticWakeFeedbackEpoch = 0;
 const powerButtonOptions=[{value:0,label:'睡眠'},{value:1,label:'休眠'},{value:2,label:'不操作'},{value:3,label:'关闭屏幕'}];
 const timeoutRows=[{key:'screen',label:'关闭屏幕',icon:'monitor'},{key:'sleep',label:'进入睡眠',icon:'sleep'},{key:'hibernate',label:'进入休眠',icon:'power'}] as const;
 const timeoutValue=(key:string,side:'ac'|'dc')=>sleepTimeouts[`${side}${key[0].toUpperCase()}${key.slice(1)}` as keyof SleepTimeoutSettings] ?? -1;
@@ -204,6 +205,11 @@ function retireHibernateConfirmation(): void {
   confirmOff.value = false;
 }
 onDeactivated(retireHibernateConfirmation);
+onDeactivated(() => { staticWakeFeedbackEpoch++; });
+function onSleepSectionChange(id: string): void {
+  if (id !== 'power') retireHibernateConfirmation();
+  if (id !== 'protection') staticWakeFeedbackEpoch++;
+}
 function onHibernateConfirmBack(event: Event): void {
   if (event.defaultPrevented || !confirmOff.value || document.querySelector('.dd-open')) return;
   const layers = [...document.querySelectorAll<HTMLElement>('[data-gp-modal]')].filter(el => {
@@ -254,6 +260,7 @@ onMounted(() => {
   window.addEventListener('ipc:sleep.staticWake.updated', onStaticWakeUpdated);
   let previousVisibility: boolean | undefined;
   stopStaticWakeVisibility = onUiVisibilityChange(({ visible }) => {
+    if (!visible && previousVisibility !== false) staticWakeFeedbackEpoch++;
     if (visible && previousVisibility === false) void refreshStaticWakeStatus();
     previousVisibility = visible;
   });
@@ -460,7 +467,7 @@ function staticWakeFailure(action: 'scan' | 'restore', status: StaticWakeStatus)
     ' · 设备 ' + status.devices + ' · 软件 ' + status.software + ' · 定时器 ' + status.timers;
 }
 
-async function applyStaticWake(action: 'scan' | 'restore', admission: StaticWakeAdmission | null) {
+async function applyStaticWake(action: 'scan' | 'restore', admission: StaticWakeAdmission | null, onAccepted?: () => void) {
   if (!admission) {
     if (staticWakeViewActive) staticWakeError.value = '电源状态未确认，请在唤醒后重试';
     return;
@@ -477,6 +484,8 @@ async function applyStaticWake(action: 'scan' | 'restore', admission: StaticWake
   try {
     const result = await (action === 'scan' ? scanStaticWakeSources(requestId, admission) : restoreStaticWakeSources(requestId, admission));
     if (!staticWakeViewActive) return;
+    // The exact direct receipt can retire the retry button. Later journal reads only reconcile state.
+    if (result.ok) onAccepted?.();
     staticWakeStatus.value = result.status;
     staticWakePendingRequest.value = null;
     if (!result.ok) staticWakeError.value = staticWakeFailure(action, result.status);
@@ -498,10 +507,20 @@ async function applyStaticWake(action: 'scan' | 'restore', admission: StaticWake
   }
 }
 
-async function onStaticWakeRestore() {
+async function onStaticWakeRestore(event: MouseEvent) {
   if (!staticWakeViewActive || busy.value || staticWakeLoading.value || staticWakePendingRequest.value || !staticWakeNeedsRestore.value) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const target = event.currentTarget as HTMLElement;
+  const epoch = staticWakeFeedbackEpoch;
   busy.value = true;
-  try { await applyStaticWake('restore', captureStaticWakeAdmission()); }
+  try {
+    await applyStaticWake('restore', captureStaticWakeAdmission(), origin ? () => {
+      if (epoch === staticWakeFeedbackEpoch && isUiVisible() && target.isConnected &&
+          target.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
+        sendKeyFeedback('DefaultOk', target, origin);
+      }
+    } : undefined);
+  }
   finally { if (staticWakeViewActive) busy.value = false; }
 }
 
@@ -709,7 +728,7 @@ refresh();
  <IntegratedPage title="睡眠优化">
   <div class="sleep-console">
    <Transition name="notice-fade"><div v-if="msg" class="sleep-notice" :class="{'is-ok':/已启用|已关闭|已恢复|已暂停|完成/.test(msg)}" role="status">{{msg}}</div></Transition>
-   <SettingsSections :sections="sleepSections" label="睡眠优化" @section-change="id => { if (id !== 'power') retireHibernateConfirmation(); }">
+   <SettingsSections :sections="sleepSections" label="睡眠优化" @section-change="onSleepSectionChange">
     <template #protection>
      <div class="sleep-group">
       <div class="sleep-group-head"><h3><InlineIcon name="gamepad"/>游戏恢复</h3><span>入睡暂停，唤醒恢复</span></div>
@@ -721,7 +740,7 @@ refresh();
       <Toggle :model-value="sleepPowerPlanOptimizationEnabled" label="睡眠电源修复" description="启动及电源变动时修正睡眠设置" :disabled="busy||!!staticWakePendingRequest" :commit="onSleepPowerPlanOptimization" />
       <div class="sleep-static-wake">
        <Toggle :model-value="staticWakeAutoScanEnabled" label="自动扫描并屏蔽" description="开启后及开机、唤醒1分钟后单次扫描" :disabled="busy||staticWakePreferenceLoading||!!staticWakePendingRequest" aria-describedby="sleep-static-wake-status" :commit="onStaticWakeAutoScan" />
-       <div v-if="staticWakeNeedsRestore||staticWakePendingRequest?.action==='restore'" class="sleep-static-action"><button :disabled="busy||staticWakeLoading||!!staticWakePendingRequest" @click="onStaticWakeRestore">{{staticWakeAction==='restore'?'恢复中…':'重试恢复'}}</button></div>
+       <div v-if="staticWakeNeedsRestore||staticWakePendingRequest?.action==='restore'" class="sleep-static-action"><button :disabled="busy||staticWakeLoading||!!staticWakePendingRequest" data-key-feedback-own-cue @click="onStaticWakeRestore">{{staticWakeAction==='restore'?'恢复中…':'重试恢复'}}</button></div>
        <p id="sleep-static-wake-status" role="status" aria-label="静态唤醒屏蔽状态" :title="staticWakeSummary">{{staticWakeSummary}}</p>
       </div>
       <Toggle :model-value="cfg.retryOnEntryFailure" label="入睡失败重试" description="明确入睡失败时重试，电源键唤醒优先" :disabled="busy" :commit="(value,accepted)=>setSleepGuardOption('retryOnEntryFailure', value,accepted)" />

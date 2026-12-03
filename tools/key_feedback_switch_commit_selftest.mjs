@@ -14,6 +14,7 @@ const ts = require('typescript');
 const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 const { chromium } = createRequire(path.join(runtime, '_feedback-switch.cjs'))('playwright');
 assert(process.argv[2], 'Supply a fresh evidence path');
+const staticWakeFeedbackOnly = process.argv.includes('--static-wake-feedback-only');
 const out = path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 
@@ -44,6 +45,10 @@ const steamRows = [n=>n.tag==='SteamWallpaperPlaybackToggle', ...['pause-on-batt
   ...['controller-cursor-hide','menu-game-id-repair'].map(key=>n=>attr(n,'data-steam-setting',key)),
   n=>n.tag==='Toggle'&&attr(n,'label','Steam 插件商店'), n=>n.tag==='Toggle'&&n.props.some(p=>p.exp?.content==='states[l.key]'),
   n=>n.tag==='Toggle'&&n.props.some(p=>p.exp?.content==='addon.enabled')].map(test=>find(steamSource.template.ast,test).loc.source);
+// Use the production static-wake request and receipt checks with a memory-only IPC port.
+const yemanSource=fs.readFileSync(path.join(root,'src/bridge/yeman.ts'),'utf8');
+const staticWakeBridge=yemanSource.slice(yemanSource.indexOf('export interface StaticWakeOperation'),yemanSource.indexOf('export interface SleepPowerPlanOptimizationResult'));
+assert(staticWakeBridge.includes('checkedStaticWakeStatus'));
 const components = new Set(['@/components/BootModesPanel.vue', '@/components/SteamMonitorSettings.vue']);
 const mocks = {
   '@/bridge/monitorOutput': `const f=()=>window.fixture;
@@ -110,8 +115,12 @@ const mocks = {
     export const sharedPowerOperationKey=p=>p?.ready?[p.gen,p.serial,p.sequence].join(':'):undefined;
     export function onSharedPowerLifecycle(fn){fn(getSharedPowerLifecycle());return window.fixture.listen('fixture:power',()=>fn(getSharedPowerLifecycle()));}
     export const requestSharedPowerLifecycleReadyConfirmation=()=>()=>{};`,
-  'sleep-settings': `const f=()=>window.fixture;
-    export const PW={YEMAN:'fixture'},captureSleepPowerWrite=()=>({}),captureStaticWakeAdmission=()=>({});
+  'sleep-settings': `import {invoke} from 'sleep-ipc';
+    const f=()=>window.fixture;
+    const getSharedPowerLifecycle=()=>({...f().power,generation:f().power.gen,observedNotificationSequence:f().power.sequence});
+    const isSharedPowerLifecycleAdmitted=state=>state.ready;
+    ${staticWakeBridge}
+    export const PW={YEMAN:'fixture'},captureSleepPowerWrite=()=>({});
     export const sleepGuardGet=async()=>({mode:'custom',pauseGameOnSleep:true,retryOnEntryFailure:true,retryOnSleepTimeout:true,retryOnNonUserWake:false,wakePasswordEnabled:false});
     export async function sleepGuardSetConfig(patch){await f().effect('sleep-guard');f().sleepChanges.push(patch);}
     export const getPowerBtnIdx=async ac=>{const value=f().sleepButtons[ac?'ac':'dc'];if(f().buttonReadHold)await new Promise(resolve=>f().buttonReadReady.push(resolve));return value;};
@@ -123,14 +132,28 @@ const mocks = {
     export const readSleepTimeouts=async()=>({...f().sleepTimeouts});
     export async function setSleepTimeout(field,ac,value){await f().effect('sleep-timeout');if(f().mismatch)return {saved:false};const key=(ac?'ac':'dc')+field[0].toUpperCase()+field.slice(1);f().sleepTimeouts[key]=value;return {saved:true,applied:!f().inactiveSave};}
     export const getSleepPowerPlanOptimizationEnabled=async()=>true,setSleepPowerPlanOptimizationEnabled=async()=>f().effect('sleep-plan');
-    export const getStaticWakeAutoScanEnabled=async()=>true,setStaticWakeAutoScanEnabled=async()=>f().effect('scan-preference');
-    export const getStaticWakeStatus=async()=>({enabled:false,phase:'idle',lastScanEpoch:0,devices:0,software:0,timers:0,protectedDevices:0,failed:0,restorePending:0,lastError:''});
-    export const scanStaticWakeSources=async()=>{throw Error('Unexpected scan')};
-    export async function restoreStaticWakeSources(){await f().effect('scan-restore');return {ok:true,status:await getStaticWakeStatus()};}`,
+    export const getStaticWakeAutoScanEnabled=async()=>f().staticWakeAutoScan;
+    export async function setStaticWakeAutoScanEnabled(enabled){await f().effect('scan-preference');f().staticWakeAutoScan=enabled;}`,
   'sleep-api': `export const wakePassword={async set(enabled){await window.fixture.effect('wake-password');return {ok:true,known:true,enabled,ac:Number(enabled),dc:Number(enabled)};}};`,
   'sleep-ipc': `export const isNativeRuntime=true;
     export const on=(event,fn)=>window.fixture.listen('ipc:'+event,e=>fn(e.detail));
     export async function invoke(cmd,args){const f=window.fixture;
+      if(cmd==='sleep.staticWake.get'){
+        const {requestId}=args;
+        if(!requestId)return {...f.staticWakeStatus};
+        f.staticWakeReadId=requestId;
+        const operation=f.staticWakeOperation?.requestId===requestId?f.staticWakeOperation:{requestId,action:'',state:'unknown'};
+        return {...f.staticWakeStatus,operation};
+      }
+      if(cmd==='sleep.staticWake.restore'){
+        f.staticWakeWrites.push(args);
+        f.staticWakeOperation={requestId:args.requestId,action:'restore',state:'running'};
+        await f.effect('scan-restore');
+        if(f.staticWakeOutcome==='timeout')throw Error('fixture local timeout; operation still running');
+        if(f.staticWakeOutcome==='wrong-request')return {ok:true,status:{...f.staticWakeRestored,
+          operation:{requestId:'unrelated-request',action:'restore',state:'completed',ok:true}}};
+        return f.completeStaticWake(f.staticWakeOutcome);
+      }
       const status=ok=>({ok,enabled:f.sleepAuto,phase:f.sleepAuto?'idle':'off',generation:f.power.gen,healthVerified:false});
       if(cmd==='sleepRecovery.autoGet')return status(true);
       if(cmd!=='sleepRecovery.autoSet')throw Error('Unplanned sleep IPC '+cmd);
@@ -203,6 +226,20 @@ import {registerUpdatePredownloadProvider,setUpdatePredownloadEnabled} from '@/b
 const query=new URLSearchParams(location.search);
 const f=window.fixture={sounds:[],policies:[],calls:[],settings:{},task:false,taskReads:0,rtss:true,monitor:true,floating:false,visible:true,game:null,power:{ready:true,gen:7,serial:2,sequence:10}};
 f.sleepAuto=false; f.sleepWrites=[];
+const staticWakeSeed=query.get('staticWake');
+const staticWakeIdle={enabled:false,phase:'idle',lastScanEpoch:0,devices:0,software:0,timers:0,protectedDevices:0,failed:0,restorePending:0,diagnosticSourceReady:true,lastError:''};
+f.staticWakeAutoScan=staticWakeSeed!=='off';
+f.staticWakeStatus=staticWakeSeed==='off'?{...staticWakeIdle,phase:'restore-pending',lastScanEpoch:1,devices:1,restorePending:1}:
+  staticWakeSeed==='on'?{...staticWakeIdle,enabled:true,phase:'applied',lastScanEpoch:1,devices:1}:staticWakeIdle;
+f.staticWakeWrites=[];
+f.staticWakeRestored={...staticWakeIdle,lastScanEpoch:1};
+f.completeStaticWake=(outcome='accepted')=>{
+  const ok=outcome==='accepted';
+  f.staticWakeStatus=ok?f.staticWakeRestored:{...f.staticWakeStatus,failed:Number(outcome==='partial'),
+    lastError:outcome==='partial'?'fixture restore item still pending':'power-admission-retired'};
+  f.staticWakeOperation={...f.staticWakeOperation,state:'completed',ok};
+  return {ok,status:{...f.staticWakeStatus,operation:f.staticWakeOperation}};
+};
 f.hibernateEnabled=true; f.sleepChanges=[];
 f.sleepButtons={ac:2,dc:2};f.buttonReadReady=[];
 f.sleepTimeouts={acScreen:0,dcScreen:0,acSleep:0,dcSleep:0,acHibernate:0,dcHibernate:0};
@@ -261,11 +298,12 @@ const feedbackMounted=ref(true);
 f.remountFeedback=async()=>{feedbackMounted.value=false;await nextTick();feedbackMounted.value=true;await nextTick();};
 const FeedbackPage=()=>feedbackMounted.value?h(Feedback):null;
 const SleepPage=()=>h('div',{style:'width:480px'},[h('button',{id:'above-sleep'},'Previous'),sleepMounted.value?h(SleepRecovery):null]);
-const Page={power:Power,rtss:Rtss,settings:Settings,feedback:FeedbackPage,fan:Fan,steam:Steam,gesture:Gesture,nav:Nav,keyboard:KeyboardPage,output:OutputPage,wallpaper:Wallpaper,name:LongName,form:Form,dropdown:Dropdowns,monitor:MonitorPage,sleep:SleepPage,'sleep-guard':SleepGuard}[query.get('page')];
+const SleepGuardPage=()=>sleepMounted.value?h(SleepGuard):null;
+const Page={power:Power,rtss:Rtss,settings:Settings,feedback:FeedbackPage,fan:Fan,steam:Steam,gesture:Gesture,nav:Nav,keyboard:KeyboardPage,output:OutputPage,wallpaper:Wallpaper,name:LongName,form:Form,dropdown:Dropdowns,monitor:MonitorPage,sleep:SleepPage,'sleep-guard':SleepGuardPage}[query.get('page')];
 f.fanPress=(el,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>withGamepadActivation(el,()=>el.click()));
 f.gamepadEvent=(el,kind,detail,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>el.dispatchEvent(new CustomEvent(kind,{detail,bubbles:true,cancelable:true})));
 let uiSeq=0;
-f.startGamepad=()=>startGamepad({router:{currentRoute:{value:{path:Page===SleepGuard?'/sleep':Page===Power?'/power':'/fan'}}}});
+f.startGamepad=()=>startGamepad({router:{currentRoute:{value:{path:Page===SleepGuardPage?'/sleep':Page===Power?'/power':'/fan'}}}});
 f.nativeAction=async(action,overlay,power=[f.power.gen,f.power.serial,f.power.sequence])=>{
   window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action,uiSeq:++uiSeq,repeat:false,
     provenance:{session:'fan-engine-fixture',keyFeedbackPower:power,...(overlay?{overlaySession:overlay}:{})}}}));
@@ -327,6 +365,7 @@ try {
   const button = name => page.getByRole('switch', { name, exact:true });
   const sounds = () => page.evaluate(() => window.fixture.sounds);
   async function check(name, pageName, run) {
+    if (staticWakeFeedbackOnly && !pageName.startsWith('sleep-guard&staticWake=')) return;
     await page.goto(`http://127.0.0.1:${server.address().port}/?page=${pageName}`);
     await run();
     assert.deepEqual(errors, []);
@@ -526,6 +565,122 @@ try {
       assert.equal(await page.evaluate(()=>window.fixture.calls.length),count);
     });
   }
+  const autoScan=()=>button('自动扫描并屏蔽');
+  const retryRestore=()=>page.getByRole('button',{name:'重试恢复',exact:true});
+  const staticWakeSummary=()=>page.getByRole('status',{name:'静态唤醒屏蔽状态'});
+  const staticRestorePort='scan-restore';
+  async function assertOneStaticRestore(expectedCalls=[staticRestorePort]) {
+    const {writes,calls}=await page.evaluate(()=>({writes:window.fixture.staticWakeWrites,calls:window.fixture.calls}));
+    assert.deepEqual(calls,expectedCalls);
+    assert.equal(writes.length,1);
+    const {requestId}=writes[0];
+    assert.match(requestId,/^[A-Za-z0-9_-]{1,96}$/);
+    assert.deepEqual(writes[0],{requestId,expectedPowerGeneration:7,expectedPowerNotificationSequence:10});
+    return requestId;
+  }
+  async function beginManualRestore(input='gamepad', outcome='accepted') {
+    const auto=autoScan(), retry=retryRestore();
+    await enabled(auto); await retry.waitFor();
+    assert.equal(await auto.getAttribute('aria-checked'),'false');
+    assert.equal(await retry.isEnabled(),true);
+    assert.ok(await retry.getAttribute('data-key-feedback-own-cue')!==null);
+    await page.evaluate(()=>window.fixture.startGamepad());
+    await auto.focus(); await pad('nav-down');
+    assert.equal(await active(retry),true,'direction reaches retry from the autoscan switch');
+    await expected('BasicNav');
+    await set({hold:staticRestorePort,staticWakeOutcome:outcome});
+    if(input==='touch'){
+      await clearCues();
+      await retry.evaluate(el=>el.addEventListener('pointerup',e=>{
+        window.fixture.staticWakeTrustedTouch=e.isTrusted&&e.pointerType==='touch';
+      },{once:true}));
+      await retry.tap();
+      assert.equal(await page.evaluate(()=>window.fixture.staticWakeTrustedTouch),true);
+    } else await pad('confirm');
+    await waitHeld();
+    assert.equal(await auto.isDisabled(),true);
+    assert.deepEqual(await sounds(),[],'no generic A or early restore acknowledgement');
+    return assertOneStaticRestore();
+  }
+  async function waitStaticRestored() {
+    await staticWakeSummary().filter({hasText:'本功能修改项已恢复'}).waitFor();
+    await retryRestore().waitFor({state:'detached'});
+    await enabled(autoScan());
+  }
+  async function settledStaticSounds() {
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    return sounds();
+  }
+  for (const input of ['gamepad','touch']) {
+    await check('Manual static-wake '+input+' confirms only after the exact direct restore reply','sleep-guard&staticWake=off',async()=>{
+      await beginManualRestore(input);
+      await release(); await waitStaticRestored(); await expected('DefaultOk');
+      assert.deepEqual(await settledStaticSounds(),[{cue:'DefaultOk',document:'switch-commit-fixture',power:[7,2,10]}]);
+      await assertOneStaticRestore();
+    });
+  }
+  for (const outcome of ['rejected','partial','wrong-request','timeout']) {
+    await check('Manual static-wake '+outcome+' stays silent without replay','sleep-guard&staticWake=off',async()=>{
+      const requestId=await beginManualRestore('gamepad',outcome);
+      await release();
+      if(outcome==='timeout'||outcome==='wrong-request'){
+        await staticWakeSummary().filter({hasText:'恢复结果未确认'}).waitFor();
+        await page.waitForFunction(id=>window.fixture.staticWakeReadId===id,requestId);
+        assert.equal(await autoScan().isDisabled(),true);
+        assert.deepEqual(await sounds(),[]);
+        // A later journal read can settle the UI but cannot confirm the original click.
+        await page.evaluate(()=>{
+          window.fixture.completeStaticWake();
+          window.dispatchEvent(new Event('ipc:sleep.staticWake.updated'));
+        });
+        await waitStaticRestored();
+      } else {
+        await enabled(autoScan());
+        assert.equal(await retryRestore().isEnabled(),true);
+        assert.match(await staticWakeSummary().innerText(),outcome==='rejected'?/电源状态已变化/:/恢复未完成/);
+      }
+      assert.deepEqual(await settledStaticSounds(),[]);
+      await assertOneStaticRestore();
+    });
+  }
+  for (const boundary of ['power','presentation','section','page']) {
+    await check('Exact manual static-wake restore after leaving '+boundary+' scope stays silent','sleep-guard&staticWake=off',async()=>{
+      const requestId=await beginManualRestore();
+      if(boundary==='power') await page.evaluate(()=>window.fixture.sleepPower(true,8,11));
+      if(boundary==='presentation') await page.evaluate(()=>window.dispatchEvent(new CustomEvent('ipc:window.keyFeedbackEpoch',{detail:{epoch:'8'}})));
+      if(boundary==='section'){
+        const tab=page.locator('[data-settings-section="power"]');
+        await tab.focus(); await pad('confirm'); await expected('InnerTabs');
+        assert.equal(await tab.getAttribute('aria-pressed'),'true');
+        await clearCues();
+      }
+      if(boundary==='page'){
+        await page.evaluate(()=>window.fixture.leaveSleep());
+        await page.locator('.sleep-console').waitFor({state:'detached'});
+      }
+      await release();
+      if(boundary==='section') await page.locator('#sleep-static-wake-status').filter({hasText:'本功能修改项已恢复'}).waitFor({state:'attached'});
+      else if(boundary!=='page') await waitStaticRestored();
+      assert.deepEqual(await page.evaluate(()=>window.fixture.staticWakeOperation),{requestId,action:'restore',state:'completed',ok:true});
+      assert.deepEqual(await settledStaticSounds(),[]);
+      await assertOneStaticRestore();
+    });
+  }
+  await check('Autoscan OFF emits only ToggleOff even when its restore succeeds','sleep-guard&staticWake=on',async()=>{
+    const auto=autoScan();
+    await enabled(auto);
+    await staticWakeSummary().filter({hasText:'已应用支持项'}).waitFor();
+    assert.equal(await auto.getAttribute('aria-checked'),'true');
+    assert.equal(await retryRestore().count(),0);
+    await page.evaluate(()=>window.fixture.startGamepad());
+    await set({hold:staticRestorePort});
+    await auto.focus(); await pad('confirm'); await waitHeld();
+    await expected('ToggleOff');
+    assert.equal(await auto.getAttribute('aria-checked'),'false');
+    await release(); await waitStaticRestored();
+    assert.deepEqual(await settledStaticSounds(),[{cue:'ToggleOff',document:'switch-commit-fixture',power:[7,2,10]}]);
+    await assertOneStaticRestore(['scan-preference',staticRestorePort]);
+  });
   const sleepReady=()=>page.waitForFunction(()=>{
     const control=document.querySelector('.sleep-recovery-auto [role="switch"]');
     return control&&!control.disabled&&control.getAttribute('aria-checked')==='false';
