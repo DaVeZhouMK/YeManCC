@@ -5,15 +5,19 @@
 import IntegratedPage from '@/components/IntegratedPage.vue';
 import SettingsSections from '@/components/SettingsSections.vue';
 const steamSections=[{id:'library',title:'大屏与游戏',description:'',icon:'gamepad'},{id:'wallpaper',title:'动态壁纸',description:'',icon:'layers'},{id:'integration',title:'联动与状态',description:'',icon:'tools'}];
-import { computed, ref, onMounted, onBeforeUnmount, onActivated, onDeactivated, inject, watch, type Ref } from 'vue';
+let steamSectionFeedbackEpoch=0;
+function retireSteamSectionFeedback(){++steamSectionFeedbackEpoch;}
+import { computed, ref, nextTick, onMounted, onBeforeUnmount, onActivated, onDeactivated, inject, watch, type Ref } from 'vue';
 import Toggle from '@/components/Toggle.vue';
 import SteamWallpaperPlaybackToggle from '@/components/SteamWallpaperPlaybackToggle.vue';
 import Dropdown from '@/components/Dropdown.vue';
 import { captureKeyFeedbackPopupActivation, sendKeyFeedback } from '@/bridge/keyFeedback';
 import {getUiSetting,setUiSettings} from '@/bridge/uiSettings';
+import {getSettingsRecoveryState} from '@/bridge/settingsRepository';
 import {sharedGameMedia,steamWallpaperEnabled,setSteamWallpaperEnabled} from '@/bridge/sharedGameMedia';
 import {gameMediaDownloads,backgroundDownloadEnabled,setBackgroundDownloadEnabled,downloadDescription,setDownloadCpuThreshold} from '@/bridge/gameMediaDownloads';
 const downloadCpuThreshold=ref(getUiSetting('steamWallpaperDownloadCpuThreshold'));
+const downloadCpuBusy=ref(false),downloadCpuError=ref(false);
 const controllerCursorHide=ref(getUiSetting('steamControllerCursorHide'));
 const controllerCursorBusy=ref(false),controllerCursorError=ref('');
 const menuGameIdRepair=ref(getUiSetting('steamMenuGameIdRepair'));
@@ -31,7 +35,29 @@ async function changeControllerCursorHide(enabled:boolean, accepted:()=>void){
   finally{controllerCursorBusy.value=false;}
 }
 const downloadCpuOptions=[10,15,20,30,50].map(value=>({value,label:value+'%'}));
-async function changeDownloadCpuThreshold(value:string|number){await setDownloadCpuThreshold(Number(value));downloadCpuThreshold.value=getUiSetting('steamWallpaperDownloadCpuThreshold');}
+async function changeDownloadCpuThreshold(value:string|number, accepted:()=>void){
+  if(downloadCpuBusy.value)return;
+  const threshold=Number(value);
+  const sectionEpoch=steamSectionFeedbackEpoch;
+  downloadCpuBusy.value=true;downloadCpuError.value=false;
+  let confirmed=false;
+  try{
+    await setDownloadCpuThreshold(threshold);
+    downloadCpuThreshold.value=getUiSetting('steamWallpaperDownloadCpuThreshold');
+    const readback=getSettingsRecoveryState();
+    confirmed=readback.status==='ready'&&readback.persisted&&downloadCpuThreshold.value===threshold;
+  }catch{/* A failed write is not a committed selection. */}
+  finally{
+    downloadCpuBusy.value=false;
+    downloadCpuError.value=!confirmed;
+  }
+  if(confirmed){
+    // Dropdown checks its rendered disabled state before playing the cue.
+    await nextTick();
+    if(sectionEpoch===steamSectionFeedbackEpoch&&steamActive&&isUiVisible()&&
+       !downloadCpuBusy.value&&downloadCpuThreshold.value===threshold)accepted();
+  }
+}
 const wallpaperDownloadEnabled=ref(backgroundDownloadEnabled());
 const wallpaperDownloadSettingBusy=ref(false),wallpaperDownloadSettingError=ref('');
 const wallpaperDownloads=ref(gameMediaDownloads.state);const wallpaperDownloadBusy=ref(false),wallpaperDownloadError=ref('');
@@ -141,6 +167,7 @@ async function repairDeckyConnection(event: MouseEvent) {
   if(deckyBusy.value||!state||state.powerReady===false||!deckySidebarCanRepair(state)||!steam?.known||!steam.running||steam.mode!=='bigpicture')return;
   const feedback = captureKeyFeedbackPopupActivation(event);
   const feedbackEpoch = deckyRepairFeedbackEpoch;
+  const sectionEpoch = steamSectionFeedbackEpoch;
   const surface = feedback && (event.currentTarget as HTMLElement).closest('.decky-connection');
   deckyBusy.value=true;const epoch=deckyViewEpoch;
   deckyRepairMessage.value={text:'正在修复连接…',revision:state.revision,connectionRevision:state.connectionRevision??0,pid:steam.pid,birth:steam.birth};
@@ -155,7 +182,7 @@ async function repairDeckyConnection(event: MouseEvent) {
     const result=await deckySidebar.repairConnection(steam.pid,steam.birth,state.revision);
     const dispatched=result.ok===true&&result.requestDispatched===true&&result.uncertain!==true;
     settle(dispatched?'已请求恢复，等待连接':result.ok||result.mutated?'正在确认恢复结果，请稍候':result.reason==='decky-repair-wait'||result.reason==='decky-repair-already-requested'?'已有恢复请求，请稍候':'暂时无法修复，请检查连接状态');
-    if (dispatched && feedback && surface?.isConnected && feedbackEpoch === deckyRepairFeedbackEpoch &&
+    if (dispatched && feedback && surface?.isConnected && feedbackEpoch === deckyRepairFeedbackEpoch && sectionEpoch === steamSectionFeedbackEpoch &&
         epoch === deckyViewEpoch && steamActive && isUiVisible() && surface.getClientRects().length &&
         getComputedStyle(surface).visibility === 'visible') sendKeyFeedback('DefaultOk', surface, feedback);
   } catch { settle('正在确认恢复结果，请稍候'); }
@@ -866,7 +893,7 @@ onActivated(() => {
 });
 onDeactivated(() => {
   steamActive = false;
-  retireDeckyRepairFeedback();
+  retireSteamSectionFeedback();
   retireAddonRefresh();
   cancelSteamPowerWait();
 });
@@ -890,7 +917,7 @@ onBeforeUnmount(() => {
  <IntegratedPage title="Steam 大屏">
   <div class="page steam-console" data-gp-scope="steam-page" data-gp-spatial="nearest">
    <div v-if="errMsg" class="err-bar" role="alert">{{errMsg}}</div>
-   <SettingsSections :sections="steamSections" label="Steam 大屏" @section-change="retireDeckyRepairFeedback">
+   <SettingsSections :sections="steamSections" label="Steam 大屏" @section-change="retireSteamSectionFeedback">
     <template #top>
      <div class="steam-session-bar" aria-label="Steam 运行与大屏操作">
       <div class="states-row steam-session-actions" data-gp-row="0">
@@ -963,10 +990,11 @@ onBeforeUnmount(() => {
       <p v-if="wallpaperError" class="steam-section-note" role="alert">动态壁纸设置失败：{{wallpaperError}}</p>
       <Toggle class="steam-option-row" data-steam-wallpaper-setting="download" :model-value="wallpaperDownloadEnabled" :aria-busy="wallpaperDownloadSettingBusy || undefined" label="后台下载" description="电池模式暂停，接通电源后继续" :commit="changeWallpaperDownloads" />
       <p v-if="wallpaperDownloadSettingError" class="steam-section-note" role="alert">后台下载设置失败：{{wallpaperDownloadSettingError}}</p>
-      <div class="steam-option-row steam-option-choice" data-steam-wallpaper-setting="cpu">
+      <div class="steam-option-row steam-option-choice" data-steam-wallpaper-setting="cpu" :aria-busy="downloadCpuBusy || undefined">
        <div class="steam-option-copy"><label id="steam-download-cpu-label">CPU 暂停阈值</label><span id="steam-download-cpu-help">占用超过此值时，暂停后台下载</span></div>
-       <Dropdown :model-value="downloadCpuThreshold" :options="downloadCpuOptions" width="112px" aria-label="自动下载 CPU 暂停阈值" aria-describedby="steam-download-cpu-help" @update:model-value="changeDownloadCpuThreshold" />
+       <Dropdown :model-value="downloadCpuThreshold" :options="downloadCpuOptions" :disabled="downloadCpuBusy" width="112px" aria-label="自动下载 CPU 暂停阈值" aria-describedby="steam-download-cpu-help" :commit="changeDownloadCpuThreshold" />
       </div>
+      <p v-if="downloadCpuError" class="steam-section-note" data-steam-wallpaper-error="cpu" role="alert">CPU 暂停阈值保存未确认，请重试。</p>
       <div class="steam-wallpaper-status" role="status" aria-live="polite">
        <div class="steam-download-status-head"><span><InlineIcon name="download"/>下载状态</span><span>{{wallpaperDownloadEnabled?'后台下载已开启':'后台下载已关闭'}}</span></div>
        <p>{{downloadDescription(wallpaperDownloads)}}</p>
