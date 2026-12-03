@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onDeactivated } from 'vue';
 import InlineIcon from './InlineIcon.vue';
 import { editRepeatInterval } from '@/gamepad/sliderRepeat';
+import { captureKeyFeedbackPower, sendKeyFeedback } from '@/bridge/keyFeedback';
 
 const props = withDefaults(
   defineProps<{
@@ -66,18 +67,26 @@ function inputValue(e: Event): number {
 }
 let editing=false, editStartValue=props.modelValue;
 let pointerCommit: number | null = null;
-function beginEdit(e: Event) {
+let feedbackEdit: {source: number | 'key'; power: NonNullable<ReturnType<typeof captureKeyFeedbackPower>>} | null = null;
+function beginEdit(e: Event, source?: number | 'key') {
   if(props.disabled || editing)return;
   editing=true; editStartValue=props.modelValue; pointerCommit=null;
+  // A delayed release can commit the value but cannot borrow the new power scope.
+  const power = source !== undefined && e.isTrusted ? captureKeyFeedbackPower() : null;
+  feedbackEdit = source !== undefined && power ? {source, power} : null;
   (e.target as HTMLElement).dispatchEvent(new CustomEvent('gp:slider-edit-start',{bubbles:true}));
 }
-function resumeEdit() { if(!editing)editStartValue=props.modelValue; editing=true; pointerCommit=null; }
+function beginPointerEdit(e: PointerEvent) { beginEdit(e, e.pointerId); }
+function resumeEdit() {
+  if(!editing){editStartValue=props.modelValue;feedbackEdit=null;}
+  editing=true; pointerCommit=null;
+}
 function endEdit(e: Event) {
   if(!editing)return;
-  editing=false;stopKeyRepeat();
+  editing=false;feedbackEdit=null;stopKeyRepeat();
   (e.target as HTMLElement).dispatchEvent(new CustomEvent('gp:slider-edit-end',{bubbles:true}));
 }
-function resetEdit(_e: Event) { editing=false;pointerCommit=null;keyAccelStart=0;stopKeyRepeat(); }
+function resetEdit(_e: Event) { editing=false;feedbackEdit=null;pointerCommit=null;keyAccelStart=0;stopKeyRepeat(); }
 function cancelEdit(e: Event) {
   if(!editing)return;
   resetEdit(e);
@@ -87,13 +96,17 @@ function onInput(e: Event) {
   beginEdit(e);
   emit('update:modelValue', inputValue(e));
 }
-function onPointerup(e: Event) {
+function onPointerup(e: PointerEvent) {
   if(!editing)return;
-  const value=inputValue(e), changed=value!==editStartValue;
+  const value=inputValue(e), start=editStartValue;
+  const feedback=e.isTrusted && feedbackEdit?.source === e.pointerId ? feedbackEdit : null;
   endEdit(e);
   // Complete before a parent's deferred refresh. A controlled range can lose
   // the browser's later change event when Vue updates its value during drag.
-  if(changed) { pointerCommit=value; emit('commit',value); }
+  if(value !== start) {
+    pointerCommit=value; emit('commit',value);
+    if(feedback)sendKeyFeedback(value > start ? 'SliderUp' : 'SliderDown', e.target as HTMLElement, feedback.power);
+  }
 }
 function onChange(e: Event) {
   const value=inputValue(e);
@@ -139,7 +152,7 @@ function onKeydown(e: KeyboardEvent) {
   if (!dir) return;
   e.preventDefault();
   if (props.disabled || (props.repeatIntervalMs && e.repeat)) return;
-  beginEdit(e);
+  beginEdit(e, 'key');
   if (props.repeatIntervalMs) {
     const input = e.target as HTMLInputElement;
     if (keyInput === input && keyDirection === dir) return;
@@ -160,14 +173,17 @@ function onKeyup(e: KeyboardEvent) {
   const dir = keyDirectionFor(e.key);
   if (!dir || (props.repeatIntervalMs && keyDirection !== dir)) return;
   const value = props.repeatIntervalMs && keyInput ? keyValue : props.modelValue;
+  const start=editStartValue;
+  const feedback=e.isTrusted && feedbackEdit?.source === 'key' ? feedbackEdit : null;
   keyAccelStart = 0;
   endEdit(e);
   emit('commit', value);
+  if(feedback && value !== start) sendKeyFeedback(value > start ? 'SliderUp' : 'SliderDown', e.target as HTMLElement, feedback.power);
 }
 function stopHiddenKeyRepeat() { if (document.visibilityState === 'hidden') stopKeyRepeat(); }
 // No timer remains when the page/slider loses its input session.
 if (props.repeatIntervalMs) document.addEventListener('visibilitychange', stopHiddenKeyRepeat);
-onDeactivated(stopKeyRepeat);
+onDeactivated(() => { feedbackEdit=null;stopKeyRepeat(); });
 onBeforeUnmount(() => {
   stopKeyRepeat();
   document.removeEventListener('visibilitychange', stopHiddenKeyRepeat);
@@ -203,7 +219,7 @@ onBeforeUnmount(() => {
         :data-gp-step-base="stepBase"
         :data-gp-accelerate="accelerate ? undefined : 'false'"
         :data-gp-repeat-interval-ms="repeatIntervalMs"
-        @pointerdown="beginEdit"
+        @pointerdown="beginPointerEdit"
         @pointerup="onPointerup"
         @pointercancel="cancelEdit"
         @blur="cancelEdit"

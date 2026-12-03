@@ -9,6 +9,7 @@ import { captureGameCustomProfileTarget } from '@/bridge/gameCustomProfileTarget
 import { detectedGameName, type DetectedGame } from '@/bridge/gamedetect';
 import { gamePolicyKey } from '@/bridge/gamePolicyHysteresis';
 import { getSettingsGeneration } from '@/bridge/settingsRepository';
+import { feedbackOnSwitch } from '@/bridge/keyFeedback';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import {
   createGameCustomProfile, loadGameCustomConfig, onGameCustomConfigChanged,
@@ -66,13 +67,17 @@ async function addProfile() {
     announce('', `${saved ? '专属配置已保存，应用尚未完成' : '添加专属失败'}：${(error as Error).message}`);
   } finally { busy.value = false; release(); focusEntry(); }
 }
-async function toggleAutoMemory() {
+function toggleAutoMemory(event: MouseEvent) {
+  return feedbackOnSwitch(event, !autoMemory.value, () => autoMemory.value, setAutoMemory);
+}
+async function setAutoMemory(enabled: boolean, accepted: () => void) {
   if (busy.value) return;
-  const generation = getSettingsGeneration(), enabled = !autoMemory.value;
+  const generation = getSettingsGeneration();
   busy.value = true;
   try {
     await setGameCustomAutoMemory(enabled, generation);
     config.value = await loadGameCustomConfig();
+    if (alive && props.open && autoMemory.value === enabled) accepted();
     announce(enabled ? '已切换为自动加入，新识别的游戏将自动创建专属' : '已切换为手动添加，由你手动添加专属');
     if (alive) emit('changed');
   } catch (error) { await reload(); announce('', `保存添加方式失败：${(error as Error).message}`); }
@@ -131,7 +136,7 @@ onUnmounted(() => { alive = false; ++loadRevision; stopConfigListener?.(); });
         :aria-label="entry ? '删除当前游戏专属配置' : '添加当前游戏专属配置'"
         @click.stop="entry ? requestRemoval() : addProfile()">{{ entry ? '删除专属' : '添加专属' }}</button>
       <button type="button" class="custom-auto-memory" :class="{ active: autoMemory }"
-        :disabled="busy" :aria-pressed="autoMemory" data-gp-custom-auto-memory data-gp-game-row="custom-entry"
+        :disabled="busy" :aria-pressed="autoMemory" data-gp-custom-auto-memory data-gp-game-row="custom-entry" data-key-feedback-own-cue
         @click.stop="toggleAutoMemory">{{ autoMemory ? '自动加入' : '手动添加' }}</button>
     </div>
     <GameProfileRemoveDialog v-if="removal" :game-name="removal.gameName" :busy="busy" :error="removalError"

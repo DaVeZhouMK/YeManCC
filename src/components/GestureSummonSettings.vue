@@ -2,6 +2,7 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
 import Toggle from './Toggle.vue';
 import { invoke, on } from '@/bridge/ipc';
+import { feedbackOnSwitch } from '@/bridge/keyFeedback';
 import { getUiSetting, loadUiSettings, setUiSettings } from '@/bridge/uiSettings';
 
 const props=withDefaults(defineProps<{compact?:boolean}>(),{compact:false});
@@ -47,13 +48,14 @@ function unsubscribe(): void {
   stopStatus?.();
   stopStatus = undefined;
 }
-async function change(value: boolean): Promise<void> {
+async function change(value: boolean, accepted: () => void): Promise<void> {
   if (busy.value) return;
   busy.value = true;
   error.value = '';
   try {
     await setUiSettings({ gestureSummonEnabled: value });
     sync();
+    if (enabled.value === value) accepted();
     await refreshStatus();
   } catch (cause) {
     sync();
@@ -71,11 +73,11 @@ onBeforeUnmount(unsubscribe);
 
 <template>
   <div class="gesture-summon-settings" :class="{compact:props.compact}">
-    <button v-if="props.compact" type="button" class="gesture-compact-button" :class="{active:enabled}" :aria-pressed="enabled" :disabled="busy" @click="change(!enabled)">手势呼出 <span>{{enabled?'开启':'关闭'}}</span></button>
+    <button v-if="props.compact" type="button" class="gesture-compact-button" :class="{active:enabled}" :aria-pressed="enabled" :disabled="busy" data-key-feedback-own-cue @click="feedbackOnSwitch($event, !enabled, () => enabled, change)">手势呼出 <span>{{enabled?'开启':'关闭'}}</span></button>
     <template v-else>
     <div class="card-header-row">
       <h4 class="gesture-title">手势呼出</h4>
-      <Toggle :model-value="enabled" aria-label="手势呼出" compact color="accent" :disabled="busy" @update:model-value="change" />
+      <Toggle :model-value="enabled" aria-label="手势呼出" compact color="accent" :disabled="busy" :commit="change" />
     </div>
     <p class="muted body">开启后，从触摸屏{{ direction }}滑动（从外向内）即可呼出 YMCC，默认关闭。</p>
     <p class="muted body">仅使用所选边缘居中 80% 的区域，上下各留空 10%；单指向内滑动一小段后松手。</p>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { feedbackOnChange } from '@/bridge/keyFeedback';
 // [AI:USER:PERFORMANCE] 调整参数→作用于当前编辑的AC/DC与公用/游戏专属范围；供电和游戏切换沿各自配置。
 // 切自动/手动→使用对应设置；保存成功、已下发上限与实测功耗分别呈现，不能互当成功证明。
 // 滑块先聚焦、按A再编辑；取消不误提交。UI最低1280×720/1280×800，具体执行读 bridge/performanceSchedule.ts。
@@ -15,7 +16,13 @@ const uvRouter=useRouter();
 const quickAction=ref<'uv'|'ccd'>('uv');
 async function changeCcd(value:number|string){quickAction.value='ccd';await selectCcdMode(value);nextTick(()=>panelElement.value?.querySelector('.save-note')?.scrollIntoView({block:'nearest'}));}
 function openUvSettings(){void uvRouter.push('/settings?section=device');}
-async function toggleUv(){quickAction.value='uv';await toggleUndervolt();nextTick(()=>panelElement.value?.querySelector('.save-note')?.scrollIntoView({block:'nearest'}));}
+function toggleUv(event: MouseEvent) {
+  return feedbackOnChange(event, 'switch', !uv.enabled, () => uv.enabled, async () => {
+    quickAction.value = 'uv';
+    await toggleUndervolt();
+    nextTick(() => panelElement.value?.querySelector('.save-note')?.scrollIntoView({ block: 'nearest' }));
+  });
+}
 
 
 import { EDIT_REPEAT_BASE_MS } from '@/gamepad/sliderRepeat';
@@ -221,11 +228,28 @@ function frameCeiling(value: string | number) {
   frame.value = frameRateSetting(next); void saveFrame(frame.value);
 }
 function savingLevel(value: number) { void commit({ auto: { saving: SAVING_LEVELS[Math.max(0, Math.min(4, value))] } }); }
-function selectSide(value: ControlSide) { if (props.summaryOnly || props.readonlyPreview || saving.value) return; editSide.value = value; note.value = ''; void load(true); }
+function selectSide(value: ControlSide) { if (props.summaryOnly || props.readonlyPreview || saving.value) return; editSide.value = value; note.value = ''; return load(true); }
+function selectMode(value: 'auto' | 'manual', event: MouseEvent) {
+  return feedbackOnChange(event, 'InnerTabs', value, () => draft.value?.mode, () => commit({ mode: value }));
+}
+function selectPowerSide(value: ControlSide, event: MouseEvent) {
+  return feedbackOnChange(event, 'InnerTabs', value, () => side.value, () => selectSide(value));
+}
+function toggleManualControl(field: 'unlimited' | 'turbo', event: MouseEvent) {
+  if (!draft.value) return;
+  const next = !draft.value.manual[field];
+  return feedbackOnChange(event, 'switch', next, () => snapshot.value?.bank?.manual[field],
+    () => commit({ manual: { [field]: next } }));
+}
 const savingText = computed(() => !draft.value || draft.value.auto.saving === 'none' ? '无浮动' : `${SAVING_RULES[draft.value.auto.saving].label} · 允许下探 ${SAVING_RULES[draft.value.auto.saving].ratio*100}%`);
 const targetTdp = computed(() => Math.max(minimum.value, cpu.value?.targetTdp ?? 0));
 const topology = computed(() => snapshot.value?.coreGroups?.map(g => `${g.label} ${g.physical}核/${snapshot.value?.hyperThreadMode==='off'?g.physical:g.logical}线程`) ?? []);
-function toggleSmt() { if (snapshot.value?.smtAvailable) void commit({ hyperThreadMode: snapshot.value.hyperThreadMode === 'off' ? 'default' : 'off' }); }
+function toggleSmt(event: MouseEvent) {
+  if (!snapshot.value?.smtAvailable) return;
+  const enabled = () => !!snapshot.value?.smtAvailable && snapshot.value.hyperThreadMode !== 'off';
+  const next = !enabled();
+  return feedbackOnChange(event, 'switch', next, enabled, () => commit({ hyperThreadMode: next ? 'default' : 'off' }));
+}
 watch(() => props.scope, () => void load(true));
 watch(powerSourceMode, () => { if (!props.readonlyPreview && !props.panelSource) { note.value = ''; void load(true); } });
 onDeactivated(cancelActiveDraft);
@@ -267,13 +291,13 @@ defineExpose({ reload: () => load(true) });
     <template v-if="draft && snapshot && frame">
       <div v-if="!summaryOnly" class="integrated-switchboard" :class="{'simulation-switchboard':panelSource && !nativeLayout}">
       <div class="control-modes control-bubble" :class="{ three: showSimulation && !!panelSource }" data-gp-group="continuous-modes">
-        <button :class="{ active: draft.mode === 'auto' }" data-gp-row="0" data-gp-col="0" @click="commit({mode:'auto'})">自动模式</button>
-        <button :class="{ active: draft.mode === 'manual' }" data-gp-row="0" data-gp-col="1" @click="commit({mode:'manual'})">手动模式</button>
+        <button :class="{ active: draft.mode === 'auto' }" data-gp-row="0" data-gp-col="0" data-key-feedback-own-cue @click="selectMode('auto', $event)">自动模式</button>
+        <button :class="{ active: draft.mode === 'manual' }" data-gp-row="0" data-gp-col="1" data-key-feedback-own-cue @click="selectMode('manual', $event)">手动模式</button>
         <button v-if="showSimulation && panelSource" data-performance-simulation-entry data-gp-row="0" data-gp-col="2" @click="emit('simulation')">模拟测试/重置</button>
       </div>
       <div class="power-modes control-bubble" role="group" aria-label="编辑供电配置">
-        <button :class="{active:side==='ac'}" :aria-pressed="side==='ac'" :disabled="saving || (panelSource?.sideLocked && side!=='ac')" :data-gp-row="nativeLayout?0:1" :data-gp-col="nativeLayout?2:0" @click="selectSide('ac')"><AppIcon name="plug" />交流电模式</button>
-        <button :class="{active:side==='dc'}" :aria-pressed="side==='dc'" :disabled="saving || (panelSource?.sideLocked && side!=='dc')" :data-gp-row="nativeLayout?0:1" :data-gp-col="nativeLayout?3:1" @click="selectSide('dc')"><AppIcon name="battery" />电池模式</button>
+        <button :class="{active:side==='ac'}" :aria-pressed="side==='ac'" :disabled="saving || (panelSource?.sideLocked && side!=='ac')" :data-gp-row="nativeLayout?0:1" :data-gp-col="nativeLayout?2:0" data-key-feedback-own-cue @click="selectPowerSide('ac', $event)"><AppIcon name="plug" />交流电模式</button>
+        <button :class="{active:side==='dc'}" :aria-pressed="side==='dc'" :disabled="saving || (panelSource?.sideLocked && side!=='dc')" :data-gp-row="nativeLayout?0:1" :data-gp-col="nativeLayout?3:1" data-key-feedback-own-cue @click="selectPowerSide('dc', $event)"><AppIcon name="battery" />电池模式</button>
       </div>
       </div>
       <div v-if="!summaryOnly && !panelSource && draft.mode === 'manual'" class="power-schemes control-bubble" role="group" aria-label="电源方案" :aria-busy="saving" data-gp-game-row="continuous-schemes">
@@ -317,8 +341,8 @@ defineExpose({ reload: () => load(true) });
             <Dropdown v-if="showCcd" class="ccd-control" :model-value="ccd.mode" :options="ccdOptions" :disabled="ccd.busy || saving || readonlyPreview" :color="color" aria-label="CCD 调度" title="按 L3 缓存域调整进程调度；游戏专属 CPU 策略优先" :gp-row="7" :gp-col="0" @update:model-value="changeCcd" />
             <div v-if="snapshot.hybrid" class="core-choice"><small>0–{{coreDisplay}} W</small><Dropdown class="core-active" :model-value="draft.auto.coreLow" :options="CONTROL_CORE_OPTIONS" :disabled="!snapshot.hybrid" :color="color" aria-label="低于分界的核心方案" :gp-row="7" :gp-col="0" @update:model-value="v => commit({auto:{coreLow:v as any}})" /></div>
             <div v-if="snapshot.hybrid" class="core-choice"><small>{{draft.auto.coreSplit >= coreMaximum ? '当前无高功耗区间' : coreDisplay+'–'+coreMaximum+' W'}}</small><Dropdown class="core-active" :model-value="draft.auto.coreHigh" :options="CONTROL_CORE_OPTIONS" :disabled="!snapshot.hybrid" :color="color" aria-label="高于分界的核心方案" :gp-row="7" :gp-col="1" @update:model-value="v => commit({auto:{coreHigh:v as any}})" /></div>
-            <button type="button" class="toggle smt-control smt-button" :class="{active:snapshot.smtAvailable && snapshot.hyperThreadMode!=='off'}" :aria-pressed="snapshot.smtAvailable && snapshot.hyperThreadMode!=='off'" :disabled="!snapshot.smtAvailable || saving" aria-label="超线程" :title="snapshot.hyperThreadMode==='off'?'只对当前游戏关闭超线程':'开启：沿用系统默认，不限制游戏线程'" data-gp-row="7" :data-gp-col="snapshot.hybrid ? 2 : showCcd ? 1 : 0" @click="toggleSmt"><span>超线程</span><b>{{!snapshot.smtAvailable?'不支持':snapshot.hyperThreadMode==='off'?'关闭':'开启'}}</b></button>
-            <button v-if="showUv" type="button" class="toggle uv-quick-button" :class="{active:uv.enabled,unavailable:!undervoltAvailable}" :disabled="uv.busy" :aria-pressed="uv.enabled" aria-label="降压" data-gp-row="7" :data-gp-col="snapshot.hybrid?3:showCcd?2:1" @click="toggleUv"><span>降压</span><b>{{undervoltLabel}}</b></button>
+            <button type="button" class="toggle smt-control smt-button" :class="{active:snapshot.smtAvailable && snapshot.hyperThreadMode!=='off'}" :aria-pressed="snapshot.smtAvailable && snapshot.hyperThreadMode!=='off'" :disabled="!snapshot.smtAvailable || saving" aria-label="超线程" :title="snapshot.hyperThreadMode==='off'?'只对当前游戏关闭超线程':'开启：沿用系统默认，不限制游戏线程'" data-gp-row="7" :data-gp-col="snapshot.hybrid ? 2 : showCcd ? 1 : 0" data-key-feedback-own-cue @click="toggleSmt"><span>超线程</span><b>{{!snapshot.smtAvailable?'不支持':snapshot.hyperThreadMode==='off'?'关闭':'开启'}}</b></button>
+            <button v-if="showUv" type="button" class="toggle uv-quick-button" :class="{active:uv.enabled,unavailable:!undervoltAvailable}" :disabled="uv.busy" :aria-pressed="uv.enabled" aria-label="降压" data-gp-row="7" :data-gp-col="snapshot.hybrid?3:showCcd?2:1" data-key-feedback-own-cue @click="toggleUv"><span>降压</span><b>{{undervoltLabel}}</b></button>
           </div>
         </div>
       </div>
@@ -328,13 +352,13 @@ defineExpose({ reload: () => load(true) });
           <Slider :model-value="draft.manual.aggressiveness" :min="0" :max="100" :step="1" v-bind="performanceSliderRepeat" label="CPU 积极性" unit="%" :color="color" :gp-row="4" :gp-col="1" @update:model-value="v => change({manual:{aggressiveness:v}})" @commit="v => commit({manual:{aggressiveness:v}})" />
         </div>
         <div class="manual-actions-grid">
-          <button v-if="cpuManaged" class="toggle" :class="{active:draft.manual.unlimited}" :aria-pressed="draft.manual.unlimited" data-gp-row="5" data-gp-col="0" @click="commit({manual:{unlimited:!draft.manual.unlimited}})"><span>不限频率</span><b>{{draft.manual.unlimited?'开启':'关闭'}}</b></button>
-          <button v-if="cpuManaged" class="toggle" :class="{active:draft.manual.turbo}" :aria-pressed="draft.manual.turbo" data-gp-row="5" data-gp-col="1" @click="commit({manual:{turbo:!draft.manual.turbo}})"><span>睿频</span><b>{{draft.manual.turbo?'开启':'关闭'}}</b></button>
+          <button v-if="cpuManaged" class="toggle" :class="{active:draft.manual.unlimited}" :aria-pressed="draft.manual.unlimited" data-gp-row="5" data-gp-col="0" data-key-feedback-own-cue @click="toggleManualControl('unlimited',$event)"><span>不限频率</span><b>{{draft.manual.unlimited?'开启':'关闭'}}</b></button>
+          <button v-if="cpuManaged" class="toggle" :class="{active:draft.manual.turbo}" :aria-pressed="draft.manual.turbo" data-gp-row="5" data-gp-col="1" data-key-feedback-own-cue @click="toggleManualControl('turbo',$event)"><span>睿频</span><b>{{draft.manual.turbo?'开启':'关闭'}}</b></button>
           <div class="uv-manual-bottom-row">
           <Dropdown v-if="showCcd" class="ccd-control" :model-value="ccd.mode" :options="ccdOptions" :disabled="ccd.busy || saving || readonlyPreview" :color="color" aria-label="CCD 调度" title="按 L3 缓存域调整进程调度；游戏专属 CPU 策略优先" :gp-row="6" :gp-col="0" @update:model-value="changeCcd" />
           <Dropdown v-if="cpuManaged && snapshot.hybrid" class="core-active" :model-value="draft.manual.coreMode" :options="CONTROL_CORE_OPTIONS" :disabled="!snapshot.hybrid" :color="color" aria-label="大小核心" :gp-row="6" :gp-col="0" @update:model-value="v => commit({manual:{coreMode:v as any}})" />
-          <button type="button" class="toggle smt-control smt-button" :class="{active:snapshot.smtAvailable && snapshot.hyperThreadMode!=='off'}" :aria-pressed="snapshot.smtAvailable && snapshot.hyperThreadMode!=='off'" :disabled="!snapshot.smtAvailable || saving" aria-label="超线程" :title="snapshot.hyperThreadMode==='off'?'只对当前游戏关闭超线程':'开启：沿用系统默认，不限制游戏线程'" data-gp-row="6" :data-gp-col="cpuManaged && snapshot.hybrid ? 1 : showCcd ? 1 : 0" @click="toggleSmt"><span>超线程</span><b>{{!snapshot.smtAvailable?'不支持':snapshot.hyperThreadMode==='off'?'关闭':'开启'}}</b></button>
-          <button v-if="showUv" type="button" class="toggle uv-quick-button" :class="{active:uv.enabled,unavailable:!undervoltAvailable}" :disabled="uv.busy" :aria-pressed="uv.enabled" aria-label="降压" data-gp-row="6" :data-gp-col="cpuManaged && snapshot.hybrid?2:showCcd?2:1" @click="toggleUv"><span>降压</span><b>{{undervoltLabel}}</b></button>
+          <button type="button" class="toggle smt-control smt-button" :class="{active:snapshot.smtAvailable && snapshot.hyperThreadMode!=='off'}" :aria-pressed="snapshot.smtAvailable && snapshot.hyperThreadMode!=='off'" :disabled="!snapshot.smtAvailable || saving" aria-label="超线程" :title="snapshot.hyperThreadMode==='off'?'只对当前游戏关闭超线程':'开启：沿用系统默认，不限制游戏线程'" data-gp-row="6" :data-gp-col="cpuManaged && snapshot.hybrid ? 1 : showCcd ? 1 : 0" data-key-feedback-own-cue @click="toggleSmt"><span>超线程</span><b>{{!snapshot.smtAvailable?'不支持':snapshot.hyperThreadMode==='off'?'关闭':'开启'}}</b></button>
+          <button v-if="showUv" type="button" class="toggle uv-quick-button" :class="{active:uv.enabled,unavailable:!undervoltAvailable}" :disabled="uv.busy" :aria-pressed="uv.enabled" aria-label="降压" data-gp-row="6" :data-gp-col="cpuManaged && snapshot.hybrid?2:showCcd?2:1" data-key-feedback-own-cue @click="toggleUv"><span>降压</span><b>{{undervoltLabel}}</b></button>
           </div>
         </div>
       </div>

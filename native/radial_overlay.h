@@ -6,6 +6,7 @@
 #include "radial_haptics.h"
 #include <Xinput.h>
 #include <atomic>
+#include <string_view>
 namespace ymcc::radial {
 using Json=nlohmann::json;
 using Microsoft::WRL::ComPtr;using Microsoft::WRL::Callback;
@@ -17,6 +18,7 @@ struct Config {
  std::function<void(bool,bool)> haptic;
  screeninput::Runtime* inputRuntime=nullptr;HWND anchor=nullptr;std::function<void(bool)> visibility;
  std::function<int()> hapticStrength;
+ std::function<void(std::wstring_view)> keyFeedback;
 };
 class Overlay {
 #ifdef YMCC_RADIAL_NATIVE_TEST
@@ -27,6 +29,7 @@ class Overlay {
  struct State {
   Overlay* owner=nullptr;HWND window=nullptr,inputWindow=nullptr;int id=0;std::string nonce,url;
   bool ready=false,closed=false,closing=false,neutral=false;ULONGLONG deadline=0,lastPad=0;WORD previous=0;
+  bool feedbackPresented=false,feedbackRegions=false,feedbackOpened=false;unsigned feedbackPage=0;
   TouchFeedback touchFeedback;WORD direction=0;ULONGLONG directionStarted=0;
   enum class Control {Stick,Navigation,Pointer};Control control=Control::Stick;
   float previousX=0,previousY=0,claimX=0,claimY=0;bool stickWasNeutral=true;Json payload;RECT rect{};double scale=1;
@@ -37,6 +40,12 @@ class Overlay {
  Config config;ComPtr<ICoreWebView2Environment> environment;std::shared_ptr<State> current;int nextId=1;
  bool owns(const std::shared_ptr<State>& s)const{return current==s&&!s->closed;}
  void send(const std::shared_ptr<State>& s,const std::string& event,const Json& data){if(owns(s)&&s->view)s->view->PostWebMessageAsJson(wide(Json{{"event",event},{"data",data}}.dump()).c_str());}
+ void feedbackOpen(const std::shared_ptr<State>& s){
+  if(!s->feedbackOpened&&s->ready&&s->feedbackPresented&&s->feedbackRegions&&!s->closing&&
+     IsWindowVisible(s->window)&&IsWindowVisible(s->inputWindow)){
+   s->feedbackOpened=true;if(config.keyFeedback)config.keyFeedback(L"OpenSideMenu");
+  }
+ }
  static LRESULT CALLBACK inputProc(HWND h,UINT m,WPARAM w,LPARAM l){
   if(m==WM_MOUSEACTIVATE)return MA_NOACTIVATE;if(m==WM_POINTERACTIVATE)return PA_NOACTIVATE;
   if(m==WM_POINTERDOWN||m==WM_POINTERUPDATE||m==WM_POINTERUP)return 0;
@@ -66,12 +75,29 @@ class Overlay {
   if(!SetWindowRgn(s->inputWindow,joined,FALSE)){DeleteObject(joined);throw std::runtime_error("Wheel input region failed");}
   if(!s->input.hasContacts()&&!s->input.sync())throw std::runtime_error("Wheel input sync failed");
   ShowWindow(s->inputWindow,SW_SHOWNOACTIVATE);
+  s->feedbackRegions=true;feedbackOpen(s);
  }
  void receive(const std::shared_ptr<State>& s,ICoreWebView2WebMessageReceivedEventArgs* args){
   if(!owns(s))return;LPWSTR source=nullptr,raw=nullptr;if(FAILED(args->get_Source(&source))||!source)return;
   bool valid=std::wstring(source)==wide(s->url);CoTaskMemFree(source);if(!valid)return;
   if(FAILED(args->get_WebMessageAsJson(&raw))||!raw)return;std::wstring text(raw);CoTaskMemFree(raw);if(text.size()>65536)return;
-  Json response;try{const auto request=Json::parse(utf8(text));response["id"]=request.value("id",-1);const auto a=request.value("args",Json::object());const auto cmd=request.value("cmd",std::string{});
+  Json response;try{const auto request=Json::parse(utf8(text));
+   if(const auto event=request.find("event");event!=request.end()&&(*event=="keyFeedback.radialShown"||*event=="keyFeedback.radialPage"||*event=="keyFeedback.radialAction")){
+    const auto d=request.find("data");if(d==request.end()||!d->is_object()||!s->ready||s->closing||
+      d->value("wheelId",0)!=s->id||d->value("nonce",std::string{})!=s->nonce)return;
+    if(*event=="keyFeedback.radialShown"){s->feedbackPresented=true;feedbackOpen(s);}
+    else if(s->feedbackOpened&&*event=="keyFeedback.radialPage"){const auto page=d->value("page",32u);if(page<32&&page!=s->feedbackPage){s->feedbackPage=page;if(config.keyFeedback)config.keyFeedback(L"PagedNavigation");}}
+    else if(s->feedbackOpened&&config.keyFeedback){
+     const auto cue=d->find("cue");
+     if(cue!=d->end()){
+      if(*cue=="ShowModal")config.keyFeedback(L"ShowModal");
+      else if(*cue=="HideModal")config.keyFeedback(L"HideModal");
+      else if(*cue=="DefaultOk")config.keyFeedback(L"DefaultOk");
+     }
+    }
+    return;
+   }
+   response["id"]=request.value("id",-1);const auto a=request.value("args",Json::object());const auto cmd=request.value("cmd",std::string{});
    if(a.value("wheelId",0)!=s->id||a.value("nonce",std::string{})!=s->nonce)throw std::runtime_error("Wheel owner mismatch");
    if(s->closing&&cmd!="radial.close"&&cmd!="radial.transition.complete")throw std::runtime_error("Wheel is closing");
    if(cmd=="radial.ready"){s->ready=true;response["result"]={{"id",s->id},{"nonce",s->nonce}};send(s,"radial.frame",s->payload);if(config.visibility)config.visibility(true);ShowWindow(s->window,SW_SHOWNOACTIVATE);}
@@ -80,7 +106,7 @@ class Overlay {
     const auto intent=a.value("intent",Json::object());if(!intent.is_object()||intent.dump().size()>2048)throw std::runtime_error("Invalid wheel intent");
     if(config.notify)config.notify("radial.intent",{{"wheelId",s->id},{"nonce",s->nonce},{"intent",intent}});response["result"]=true;
    }else if(cmd=="radial.feedback"){if(config.haptic&&s->payload.value("feedback",false)&&!s->touchFeedback.contacting())config.haptic(true,true);response["result"]=true;}
-   else if(cmd=="radial.close"){response["result"]=dismiss(s->id,s->nonce);}
+   else if(cmd=="radial.close"){response["result"]=dismiss(s->id,s->nonce,a.value("userInitiated",false));}
    else if(cmd=="radial.transition.complete"){
     if(!s->closing||a.value("phase",std::string{})!="closed")throw std::runtime_error("Invalid wheel transition");
     response["result"]=true;if(s->view)s->view->PostWebMessageAsJson(wide(response.dump()).c_str());close(s->id,s->nonce,"animated-close");return;
@@ -180,10 +206,11 @@ public:
   if(pressed&XINPUT_GAMEPAD_A){cancelDirection();action("accept");}
  }
 
- bool dismiss(int id,const std::string& nonce){
+ bool dismiss(int id,const std::string& nonce,bool userInitiated=false){
   auto s=current;if(!s)return true;if(s->id!=id||s->nonce!=nonce)return false;
   if(s->closing)return true;if(!s->ready)return close(id,nonce,"close-before-ready");
   s->closing=true;s->touchFeedback.cancel();s->input.cancel();if(s->inputWindow)ShowWindow(s->inputWindow,SW_HIDE);
+  if(userInitiated&&s->feedbackOpened&&config.keyFeedback)config.keyFeedback(L"CloseSideMenu");
   if(config.haptic)config.haptic(false,false);
   // Retain ownership and renderer until its exit animation acknowledges completion.
   send(s,"radial.closing",{{"wheelId",id},{"nonce",nonce},{"durationMs",exitMs}});

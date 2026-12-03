@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, onBeforeUnmount, onMounted } from 'vue';
 import { focusGamepadElement, getGamepadPopupPlacement } from '@/gamepad/focus';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, sameKeyFeedbackScope, sendKeyFeedback } from '@/bridge/keyFeedback';
 
 export interface DropdownOption {
   value: string | number;
@@ -124,16 +125,22 @@ function getMenuWidth(triggerWidth: number, scale: number): number {
   ));
 }
 
-function openMenu(fromGamepad = false) {
+type FeedbackPower = ReturnType<typeof captureKeyFeedbackActivationPower>;
+let feedbackOpenPower: FeedbackPower = null;
+let feedbackOpenGeneration = 0;
+function openMenu(fromGamepad = false, power: FeedbackPower = null) {
   if (props.disabled || open.value) return;
   computePosition();
   // modelValue 不在选项中时（selectedIndex=-1）不高亮任何项，避免误导
   highlight.value = Math.max(0, selectedIndex.value);
   open.value = true;
+  const generation = ++feedbackOpenGeneration;
   nextTick(() => {
     const el = menuEl.value?.querySelector<HTMLElement>('[data-hl="true"]');
     // 焦点落到高亮项：手柄 A 打开菜单后可直接 A 确认 / B 取消 / 上下移动（与鼠标菜单一致）
-    if (!el) return;
+    if (!open.value || !el || generation !== feedbackOpenGeneration) return;
+    feedbackOpenPower = power;
+    if (power) sendKeyFeedback('DefaultOk', triggerEl.value, power);
     if (fromGamepad) focusGamepadElement(el);
     else {
       // Reveal the selected option inside its popup only. Native
@@ -151,7 +158,15 @@ function openMenu(fromGamepad = false) {
 }
 
 function closeMenu() {
+  ++feedbackOpenGeneration;
+  feedbackOpenPower = null;
   open.value = false;
+}
+function closeMenuFromInput(power: FeedbackPower) {
+  if (open.value && menuEl.value && sameKeyFeedbackScope(power, feedbackOpenPower)) {
+    sendKeyFeedback('DefaultOk', triggerEl.value, power);
+  }
+  closeMenu();
 }
 
 function restoreTriggerFocus() {
@@ -209,23 +224,24 @@ function computePosition() {
     // 向上：bottom = 视口底 - trigger顶 + 6
 }
 
-function toggle() {
-  if (open.value) closeMenu();
-  else openMenu();
+function toggle(event?: MouseEvent) {
+  const power = captureKeyFeedbackActivationPower(event);
+  if (open.value) closeMenuFromInput(power);
+  else openMenu(false, power);
 }
 
 defineExpose({ openMenu, closeMenu, toggle });
 
-function select(i: number) {
+function select(i: number, power: FeedbackPower) {
   const o = props.options[i];
   if (!o || o.disabled) return;
   emit('update:modelValue', o.value);
   emit('change', o.value);
-  closeMenu();
+  closeMenuFromInput(power);
   restoreTriggerFocus();
 }
 
-function move(dir: 1 | -1) {
+function move(dir: 1 | -1, gamepad = false) {
   if (!open.value || !menuEl.value) return;
   const n = props.options.length;
   if (n === 0) return; // 选项为空：不导航，避免除零/越界（2026-08-05 修复）
@@ -237,20 +253,27 @@ function move(dir: 1 | -1) {
   }
   highlight.value = i;
   const el = menuEl.value?.querySelectorAll<HTMLElement>('.dd-option')[i];
-  if (el) focusGamepadElement(el);
+  if (el) {
+    const before = document.activeElement;
+    focusGamepadElement(el);
+    if (gamepad && before !== el && document.activeElement === el) {
+      const power = captureKeyFeedbackGamepadPower();
+      if (power) sendKeyFeedback('BasicNav', triggerEl.value, power);
+    }
+  }
 }
 
 function onTriggerKey(e: KeyboardEvent) {
   if (props.disabled) return;
   if (e.key === 'Escape' && open.value) {
     e.preventDefault();
-    closeMenu();
+    closeMenuFromInput(captureKeyFeedbackActivationPower(e));
     restoreTriggerFocus();
     return;
   }
   if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault();
-    openMenu(true);
+    openMenu(true, captureKeyFeedbackActivationPower(e));
     if (e.key === 'ArrowDown') nextTick(() => move(1));
     else if (e.key === 'ArrowUp') nextTick(() => move(-1));
   }
@@ -259,7 +282,7 @@ function onTriggerKey(e: KeyboardEvent) {
 function onMenuKey(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     e.preventDefault();
-    closeMenu();
+    closeMenuFromInput(captureKeyFeedbackActivationPower(e));
     restoreTriggerFocus();
   } else if (e.key === 'ArrowDown') {
     e.preventDefault();
@@ -269,7 +292,7 @@ function onMenuKey(e: KeyboardEvent) {
     move(-1);
   } else if (e.key === 'Enter' || e.key === ' ') {
     e.preventDefault();
-    select(highlight.value);
+    select(highlight.value, captureKeyFeedbackActivationPower(e));
   }
 }
 
@@ -277,7 +300,7 @@ function onMenuKey(e: KeyboardEvent) {
 function onGpBack(e: Event) {
   if (open.value) {
     e.preventDefault();
-    closeMenu();
+    closeMenuFromInput(captureKeyFeedbackGamepadPower());
     restoreTriggerFocus();
   }
 }
@@ -325,14 +348,15 @@ onBeforeUnmount(() => {
 
 // ── 手柄 A：打开菜单（与鼠标点击一致），不再顺序轮转档位 ──
 function onGpOpen(e: Event) {
+  if (props.disabled || open.value) return;
   e.preventDefault();
-  openMenu(true);
+  openMenu(true, captureKeyFeedbackGamepadPower());
 }
 // ── 手柄上下导航（来自引擎 gp:dropdown-nav）：在菜单项内移动高亮并聚焦 ──
 function onGpNav(e: Event) {
   const dir = (e as CustomEvent<{ dir: number }>).detail?.dir;
   if (dir !== 1 && dir !== -1) return;
-  move(dir);
+  move(dir, true);
 }
 </script>
 
@@ -393,7 +417,7 @@ function onGpNav(e: Event) {
             :disabled="o.disabled"
             :aria-disabled="o.disabled || undefined"
             @mouseenter="highlight = i"
-            @click="select(i)"
+            @click="select(i, captureKeyFeedbackActivationPower($event))"
           >
             <span class="dd-opt-label">
               {{ o.label }}

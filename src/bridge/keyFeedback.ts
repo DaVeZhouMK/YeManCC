@@ -1,0 +1,186 @@
+import { nextTick } from 'vue';
+import { emitNativeEvent } from './ipc';
+import { getSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
+import { isGamepadActivation } from '@/gamepad/activationEvidence';
+
+export type KeyFeedbackCue = 'ShowModal' | 'HideModal' | 'PagedNavigation' | 'ToggleOn' | 'ToggleOff' |
+  'SliderUp' | 'SliderDown' | 'ChangeTabs' | 'InnerTabs' | 'DefaultOk' | 'OpenSideMenu' | 'CloseSideMenu' | 'BasicNav' | 'FailedNav';
+
+export type KeyFeedbackSwitchCommit = (value: boolean, accepted: () => void) => void | Promise<void>;
+export type KeyFeedbackTier = 0 | 1 | 2;
+
+export interface KeyFeedbackSettings {
+  sound: boolean;
+  volume: number;
+  soundIntensity?: KeyFeedbackTier;
+  vibration: boolean;
+  intensity: KeyFeedbackTier;
+}
+
+export function readKeyFeedback(value: unknown): KeyFeedbackSettings {
+  const data = value && typeof value === 'object' ? value as Partial<KeyFeedbackSettings> : {};
+  return {
+    sound: data.sound === undefined ? true : data.sound === true,
+    volume: typeof data.volume === 'number' && Number.isInteger(data.volume) && data.volume >= 0 && data.volume <= 100
+      ? data.volume : data.volume === undefined ? 100 : 0,
+    soundIntensity: data.soundIntensity === 0 || data.soundIntensity === 2 ? data.soundIntensity : 1,
+    vibration: data.vibration === true,
+    intensity: data.intensity === 0 || data.intensity === 2 ? data.intensity : 1,
+  };
+}
+
+export function keyFeedbackOutputSettings(settings: KeyFeedbackSettings) {
+  const scale = 70 + 30 * (settings.soundIntensity ?? 1);
+  return { sound: settings.sound, volume: Math.round(settings.volume * scale / 100),
+    vibration: settings.vibration, intensity: settings.intensity };
+}
+
+let feedbackDocument = '';
+let soundAllowed = false;
+let vibrationAllowed = false;
+type KeyFeedbackScope = readonly [...SharedPowerWriteScope, overlay: string, presentation: number, windowEpoch: string];
+let overlaySession = '';
+let presentation = 0;
+let windowEpoch = '';
+
+function observeWindowEpoch(epoch: unknown): void {
+  if (typeof epoch !== 'string' || !/^[1-9]\d{0,19}$/.test(epoch)) return;
+  if (epoch.length > windowEpoch.length || (epoch.length === windowEpoch.length && epoch > windowEpoch)) windowEpoch = epoch;
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('ipc:window.keyFeedbackEpoch', ((event: CustomEvent<{epoch?: string}>) => {
+    observeWindowEpoch(event.detail?.epoch);
+  }) as EventListener);
+  window.addEventListener('ipc:window.overlayPresentation', ((event: CustomEvent<{active?: boolean; session?: string}>) => {
+    const session = event.detail?.session;
+    const next = event.detail?.active === true && typeof session === 'string' && /^[1-9]\d{0,19}$/.test(session) ? session : '';
+    if (overlaySession !== next) { overlaySession = next; ++presentation; }
+  }) as EventListener);
+  for (const name of ['ipc:window.hidden', 'ipc:window.minimized']) {
+    window.addEventListener(name, () => { ++presentation; });
+  }
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') ++presentation; });
+}
+
+export function bindKeyFeedbackDocument(documentId: string, settings: KeyFeedbackSettings, ordinaryWindowEpoch?: string): void {
+  if (feedbackDocument !== documentId) ++presentation;
+  feedbackDocument = documentId;
+  observeWindowEpoch(ordinaryWindowEpoch);
+  publishKeyFeedbackSettings(settings, false);
+}
+
+export function publishKeyFeedbackSettings(settings: KeyFeedbackSettings, notifyNative = true): void {
+  soundAllowed = !!feedbackDocument && settings.sound && settings.volume > 0;
+  vibrationAllowed = !!feedbackDocument && settings.vibration;
+  if (notifyNative && feedbackDocument) emitNativeEvent('keyFeedback.settings', { ...keyFeedbackOutputSettings(settings), document: feedbackDocument });
+}
+
+function feedbackPower(): KeyFeedbackScope | null {
+  const power = getSharedPowerLifecycle();
+  const scope = power?.scopeReadbackPending ? null : sharedPowerWriteScope(power);
+  return scope ? [...scope, overlaySession, presentation, overlaySession ? '' : windowEpoch] : null;
+}
+
+export function sameKeyFeedbackScope(a: KeyFeedbackScope | null, b: KeyFeedbackScope | null): boolean {
+  return !!a && !!b && a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5];
+}
+
+// Semantic gamepad tasks may run after the Native press that queued them.
+// A stale feedback stamp must not stop the business action from navigating.
+let inputPower: KeyFeedbackScope | null | undefined;
+export function withKeyFeedbackInputPower(stamp: unknown, inputOverlay: unknown, action: () => void): void {
+  const previous = inputPower;
+  const current = soundAllowed ? feedbackPower() : null;
+  inputPower = current && Array.isArray(stamp) && stamp.length === 3 &&
+    current[0] === stamp[0] && current[1] === stamp[1] && current[2] === stamp[2] &&
+    (current[3] ? current[3] === inputOverlay : inputOverlay === undefined) ? current : null;
+  try { action(); } finally { inputPower = previous; }
+}
+
+export function captureKeyFeedbackPower(): KeyFeedbackScope | null {
+  if (!soundAllowed || document.visibilityState === 'hidden') return null;
+  return inputPower === undefined ? feedbackPower() : inputPower;
+}
+
+export function captureKeyFeedbackGamepadPower(): KeyFeedbackScope | null {
+  return inputPower ?? null;
+}
+
+export function captureKeyFeedbackActivationPower(event?: MouseEvent | KeyboardEvent): KeyFeedbackScope | null {
+  if (event?.isTrusted) return captureKeyFeedbackPower();
+  return event?.type === 'click' && isGamepadActivation(event) ? captureKeyFeedbackGamepadPower() : null;
+}
+
+export function sendKeyFeedback(cue: KeyFeedbackCue, target?: Element | null, origin?: KeyFeedbackScope | null): void {
+  if (!soundAllowed || document.visibilityState === 'hidden' || target?.closest('[data-key-feedback-silent]')) return;
+  const scope = origin === undefined ? captureKeyFeedbackPower() : origin;
+  if (!scope || ((origin !== undefined || inputPower !== undefined) && !sameKeyFeedbackScope(scope, feedbackPower()))) return;
+  const [generation, suspendSerial, notificationSequence, overlay, , epoch] = scope;
+  emitNativeEvent('keyFeedback.sound', { cue, document: feedbackDocument,
+    power: [generation, suspendSerial, notificationSequence], ...(overlay ? { overlay } : epoch ? { windowEpoch: epoch } : {}) });
+}
+
+export function feedbackOnChange<T>(event: MouseEvent, cue: 'ChangeTabs' | 'InnerTabs' | 'switch', expected: T,
+  read: () => T, apply: () => void | Promise<void>): void | Promise<void> {
+  const power = captureKeyFeedbackActivationPower(event);
+  if (!power || read() === expected) return apply();
+  const target = event.currentTarget as HTMLElement;
+  const finish = () => {
+    if (target.isConnected && read() === expected) {
+      sendKeyFeedback(cue === 'switch' ? expected ? 'ToggleOn' : 'ToggleOff' : cue, target, power);
+    }
+  };
+  const pending = apply();
+  if (pending) return pending.then(finish);
+  finish();
+}
+
+export function feedbackOnSwitch(event: MouseEvent, expected: boolean, read: () => boolean,
+  commit: KeyFeedbackSwitchCommit): void | Promise<void> {
+  const power = captureKeyFeedbackActivationPower(event);
+  const target = event.currentTarget as HTMLElement;
+  let pending = !!power && read() !== expected;
+  return commit(expected, () => {
+    if (!pending) return;
+    pending = false;
+    void nextTick(() => {
+      if (target.isConnected && !target.closest('[hidden], [inert], [aria-hidden="true"]') && read() === expected)
+        sendKeyFeedback(expected ? 'ToggleOn' : 'ToggleOff', target, power);
+    });
+  });
+}
+
+// Popup owners call these at presentation and at the decision to dismiss.
+// No observer, timer, or teardown event can manufacture a cue.
+export function createPopupKeyFeedback(kind: 'modal' | 'menu' = 'modal') {
+  let presented: { panel: HTMLElement; power: KeyFeedbackScope } | null = null;
+  function visible(panel: HTMLElement): boolean {
+    if (!soundAllowed || document.visibilityState === 'hidden' || !panel.isConnected ||
+        panel.closest('[inert], [aria-hidden="true"], [data-key-feedback-silent]')) return false;
+    const rect = panel.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && getComputedStyle(panel).visibility === 'visible';
+  }
+  return {
+    show(panel: HTMLElement | null, power = captureKeyFeedbackPower()) {
+      if (!panel || !power || !sameKeyFeedbackScope(power, feedbackPower()) || presented?.panel === panel || !visible(panel)) return;
+      presented = { panel, power };
+      sendKeyFeedback(kind === 'modal' ? 'ShowModal' : 'OpenSideMenu', panel, power);
+    },
+    close(userDismissed: boolean, power?: KeyFeedbackScope | null) {
+      const entry = presented;
+      presented = null;
+      if (userDismissed && entry &&
+          sameKeyFeedbackScope(entry.power, power === undefined ? captureKeyFeedbackPower() : power) && visible(entry.panel)) {
+        sendKeyFeedback(kind === 'modal' ? 'HideModal' : 'CloseSideMenu', entry.panel, entry.power);
+      }
+    },
+  };
+}
+
+export function acceptKeyFeedbackConfirm(uiSeq: number, provenance: Record<string, unknown>): void {
+  if (!vibrationAllowed || provenance.keyFeedbackConfirm !== true || typeof provenance.session !== 'string' ||
+      !Number.isSafeInteger(uiSeq) || uiSeq < 1 || document.visibilityState === 'hidden') return;
+  if (!feedbackPower()) return;
+  emitNativeEvent('keyFeedback.confirm', { uiSeq, session: provenance.session, document: feedbackDocument });
+}

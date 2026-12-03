@@ -13,6 +13,11 @@ export function withGamepadActivation<T>(target: EventTarget, activate: () => T)
   }
 }
 
+export function isGamepadActivation(event: Event): boolean {
+  return gamepadActivationTarget !== null && event.target === gamepadActivationTarget &&
+    event.currentTarget === gamepadActivationTarget;
+}
+
 // Snapshot currentTarget before an await clears the event dispatch context.
 // isTrusted and the scope marker are diagnostics, never authorization or proof
 // of a human gesture. Pointerless trusted clicks keep their source unspecified.

@@ -147,6 +147,7 @@ static void invalidate() {lane.clear();devices.clear();boundDevice=nullptr;cache
 class BackgroundControllerUiScope {
     XINPUT_GAMEPAD originalPad_=g_curPad;
     WORD originalButtons_=g_curW;
+    bool substituted_=false;
 public:
     explicit BackgroundControllerUiScope(bool allow=true) {
         using namespace ymccBackgroundUi;
@@ -154,6 +155,7 @@ public:
         const bool current=allow && lane.hasSample() && context(e);
         const bool routeAllowed=current && eligible();
         const bool used=lane.apply(e,routeAllowed,g_curPad,ui);
+        substituted_=used;
         if(used){g_curPad=inputCanonicalizeGamepad(ui);g_curW=g_curPad.wButtons;}
         static bool previous=false;static WORD previousButtons=0;
         if(previous!=used || (used && previousButtons!=g_curW)) {
@@ -171,6 +173,7 @@ public:
         previous=used;previousButtons=g_curW;
     }
     ~BackgroundControllerUiScope(){g_curPad=originalPad_;g_curW=originalButtons_;}
+    bool substituted() const { return substituted_; }
     BackgroundControllerUiScope(const BackgroundControllerUiScope&)=delete;
     BackgroundControllerUiScope& operator=(const BackgroundControllerUiScope&)=delete;
 };

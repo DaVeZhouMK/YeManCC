@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { feedbackOnChange } from '@/bridge/keyFeedback';
 import {computed,ref,watch,nextTick} from 'vue';
 import Slider from './Slider.vue';
 import {undervoltState as uv,undervoltAvailable,useUndervoltPresentation,setUndervoltEnabled,applyUndervoltOffset,cancelUndervoltTrial,resetUndervoltDefaults} from '@/bridge/undervoltRuntime';
@@ -10,7 +11,10 @@ const unit=computed(()=>capability.value?.unit==='mv'?'mV':'CO 步进');
 const supported=computed(()=>undervoltAvailable.value);
 const status=computed(()=>uv.pending?'正在试用 · 尚未保存':uv.stage==='saved'?'参数已自动保存':uv.stage==='interrupted'||uv.stage==='suspended'?'本次试用未保存':'即时试用 · 延后保存');
 function format(value:number){return `${value} ${unit.value}`;}
-function toggle(){void setUndervoltEnabled(!uv.enabled);}
+function toggle(event: MouseEvent) {
+  const next = !uv.enabled;
+  return feedbackOnChange(event, 'switch', next, () => uv.enabled, async () => { await setUndervoltEnabled(next); });
+}
 function commit(value:number){void applyUndervoltOffset(value);}
 </script>
 <template>
@@ -18,7 +22,7 @@ function commit(value:number){void applyUndervoltOffset(value);}
   <div class="cpu-setting-heading"><h3 class="card-title">电压偏移</h3><span>{{!uv.ready?'支持情况待确认':supported?'通道可用':'不支持'}}</span></div>
   <p class="cpu-setting-hint">{{capability?.vendor==='intel'?'Intel 核心／缓存电压域':'全核 Curve Optimizer'}} · {{unit}}</p>
   <p v-if="uv.ready&&!supported" class="cpu-setting-hint">此设备不支持电压偏移，不能启用。</p>
-  <button type="button" class="uv-setting-toggle" aria-label="降压" :class="{active:uv.enabled&&supported}" :disabled="uv.busy" :aria-pressed="uv.enabled&&supported" @click="toggle"><span>降压</span><b>{{!uv.ready?'待确认':!supported?'不支持':uv.enabled?'开启':'关闭'}}</b></button>
+  <button type="button" class="uv-setting-toggle" aria-label="降压" :class="{active:uv.enabled&&supported}" :disabled="uv.busy" :aria-pressed="uv.enabled&&supported" data-key-feedback-own-cue @click="toggle"><span>降压</span><b>{{!uv.ready?'待确认':!supported?'不支持':uv.enabled?'开启':'关闭'}}</b></button>
   <Slider v-model="draft" :min="capability?.offset.min ?? 0" :max="Math.min(0,capability?.offset.max ?? 0)" :step="capability?.offset.step || 1" :disabled="!supported||!uv.enabled||uv.busy" :accelerate="false" label="电压偏移" :value-text="format(draft)" @commit="commit" @gp:slider-edit-cancel="draft=uv.value" />
   <p class="cpu-setting-hint">调整即刻提交，性能调度与这里共用同一开关。</p>
   <div class="uv-trial" role="status" aria-live="polite"><div><strong>{{status}}</strong><b>{{uv.pending?uv.remaining+' 秒':'30 秒'}}</b></div><div v-if="uv.pending" class="uv-progress"><i :style="{width:(30-uv.remaining)/30*100+'%'}" /></div><p>运行满 30 秒后自动保存；切换页面、隐藏到后台仍继续。期间死机或退出，本次设置不保存；再次调整会重新计时。</p></div>

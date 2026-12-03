@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { ROUTES } from '@/router';
 import { radialTestingEnabled } from '@/radial/testingState';
-import { useRouter, useRoute } from 'vue-router';
+import { isNavigationFailure, useRouter, useRoute } from 'vue-router';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {useInputShortcutRuntime} from '@/bridge/inputShortcutRuntimeState';
 import MouseStatusIcon from '@/components/MouseStatusIcon.vue';
 const inputRuntime=useInputShortcutRuntime();
 const controllerGlyph=computed(()=>!inputRuntime.value?'gamepad':!inputRuntime.value.virtualEnabled?'controller-native':({'elite':'controller-xbox','steamdeck':'controller-sd','dualsense-edge':'controller-ps5'}[inputRuntime.value.persona]??'gamepad'));
 import { app, shell, windowApi } from '@/bridge/api';
+import { captureKeyFeedbackActivationPower, sendKeyFeedback } from '@/bridge/keyFeedback';
 import AppIcon from '@/components/AppIcon.vue';
 import { fanHostLifecycle } from '@/bridge/fanHost';
 import { residentNavigationRoutes } from '@/bridge/residentNavigation';
@@ -112,8 +113,13 @@ onBeforeUnmount(()=>{
 });
 
 
-function go(path: string) {
-  router.push(path);
+async function go(path: string, event: MouseEvent) {
+  const target = event.currentTarget as HTMLButtonElement;
+  const power = route.path !== path ? captureKeyFeedbackActivationPower(event) : null;
+  const result = await router.push(path);
+  if (power && target.isConnected && !isNavigationFailure(result) && route.path === path) {
+    sendKeyFeedback('ChangeTabs', target, power);
+  }
 }
 async function openHome() {
   try {
@@ -156,7 +162,7 @@ async function quit() {
         class="nav-item"
         data-gp-ignore
         :class="{ active: route.path === r.path }"
-        @click="go(r.path)"
+        @click="go(r.path, $event)"
       >
         <template v-if="r.path === '/touch-mouse'">
           <span class="nav-icon nav-touch-mouse"><MouseStatusIcon /></span>

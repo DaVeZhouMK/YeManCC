@@ -7,6 +7,7 @@ struct ShortcutWindowVisibility {
     bool cloakKnown = false;
     unsigned cloak = 0;
     bool restoreMaximized = false;
+    bool foreground = false;
 
     bool presentable() const noexcept { return visible && !iconic && !(cloakKnown && cloak); }
 };
@@ -14,7 +15,7 @@ struct ShortcutWindowVisibility {
 // Never treat a hidden, minimized or known cloaked window as open. An open
 // maximized/full-height window still toggles off without a foreground requirement.
 inline bool summonPressHides(const ShortcutWindowVisibility& state, bool zoomed, bool fullHeight) {
-    return state.presentable() && (zoomed || fullHeight);
+    return state.presentable() && (state.foreground || zoomed || fullHeight);
 }
 
 inline constexpr std::uint64_t kDefaultSummonHoldMs = 250;

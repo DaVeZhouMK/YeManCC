@@ -88,6 +88,7 @@ static LRESULT CALLBACK gameOverlaySurfaceProc(HWND h,UINT m,WPARAM w,LPARAM l){
     return DefWindowProcW(h,m,w,l);
 }
 static bool gameOverlayMainPresented(HWND window){return IsWindowVisible(window)&&!IsIconic(window);}
+static HWND g_keyFeedbackPresentedOverlay=nullptr; // UI thread only.
 
 static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameoverlay::Binding binding,bool observation,std::function<void()> ended={},bool maximize=false){
   try{
@@ -158,10 +159,23 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
                     LR"((()=>{document.getElementById('ymcc-visibility-probe')?.remove();const b=document.createElement('div');b.id='ymcc-visibility-probe';b.textContent='鼠标 / 触摸验证 · 手柄隔离未就绪 · Ctrl+Alt+F10 收回';b.style.cssText='position:fixed;bottom:10px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#102433;color:#bce2ff;border:1px solid #64b3ee;padding:6px 10px;font-size:12px;white-space:nowrap;pointer-events:none';document.body.appendChild(b)})())":
                     LR"((()=>{document.getElementById('ymcc-visibility-probe')?.remove();const b=document.createElement('div');b.id='ymcc-visibility-probe';b.textContent='鼠标 / 触摸 / 手柄交互验证 · Ctrl+Alt+F10 收回';b.style.cssText='position:fixed;bottom:10px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#102433;color:#bce2ff;border:1px solid #64b3ee;padding:6px 10px;font-size:12px;white-space:nowrap;pointer-events:none';document.body.appendChild(b)})())",nullptr);
             }else{
+                const auto cause = std::string_view(reason ? reason : "");
+                const bool presented = g_keyFeedbackPresentedOverlay == display;
+                if(presented) g_keyFeedbackPresentedOverlay=nullptr;
+                const bool dismissed =
+                    (cause == "summon-toggle" || cause == "original-hide-action" ||
+                     cause == "original-close-action" || cause == "independent-surface-close");
+                // A fresh dismissal belongs to the current notification scope, not the original summon.
+                ymcc::sleeppower::SharedPowerV1 closePower;
+                const bool closeAdmitted = presented && dismissed && captureSharedPowerLifecycle(closePower) &&
+                    ymcc::presentationpower::sameReadyEpisode(returnBinding->sharedPower,closePower);
                 if(!returnBinding->originalUiInput&&!returnBinding->visualProbe){g_gameOverlayReturning.store(returnBinding);g_gameOverlayReturn.begin(returnBinding->power,GetTickCount64());g_gameOverlayReturn.end(returnBinding->power,GetTickCount64());}
                 try{if(ended)ended();}catch(...){gameOverlaySurfaceRecord("end-callback-failed");}
                 try{if(observation&&g_view)g_view->ExecuteScript(L"document.getElementById('ymcc-visibility-probe')?.remove()",nullptr);}catch(...){}
                 try{gameOverlaySurfaceRestore();}catch(...){gameOverlaySurfaceRecord("surface-return-exception");}
+                // Carrier::end has already hidden the HWND before this callback.
+                if (presented && !IsWindowVisible(display))
+                    keyFeedbackPresentation(false,closePower,closeAdmitted && sharedPowerLifecycleCurrent(closePower));
             }
             // Publish semantic ownership without an ordinary main-window focus/show.
             const auto session=g_gameOverlay.snapshot();
@@ -173,13 +187,19 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
         []{return g_gameOverlayPanel.synchronize();},
         []{return gameOverlaySurfacePeerOccluded();}
     });
+    if(begun && !observation && IsWindowVisible(display)) {
+        g_keyFeedbackPresentedOverlay=display;
+        keyFeedbackPresentation(true,returnBinding->sharedPower);
+    }
     if(!begun&&g_gameOverlaySurface&&!g_gameOverlaySurfaceReturnPending)gameOverlaySurfaceRestore();
     const HWND foregroundAfter=GetAncestor(GetForegroundWindow(),GA_ROOT);
     gameOverlaySurfaceRecord(begun?"presented":"begin-rejected",{{"foregroundAtEntry",reinterpret_cast<std::uintptr_t>(foregroundAtEntry)},
         {"foregroundAfter",reinterpret_cast<std::uintptr_t>(foregroundAfter)},{"target",reinterpret_cast<std::uintptr_t>(target.hwnd)},
         {"sameForeground",foregroundAtEntry==foregroundAfter},{"displayInert",begun&&ymcc::hudinput::inert(display)},
         {"panelReady",g_gameOverlayPanel.ready()},{"panelRetired",g_gameOverlayPanel.retired()}});
-    if(begun)controllerIsolationOverlayRendererProbe();
+    if(begun){
+        controllerIsolationOverlayRendererProbe();
+    }
     return begun;
   }catch(...){
     if(g_gameOverlay.active())gameOverlayStop("independent-surface-setup-failed");

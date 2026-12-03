@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { feedbackOnChange } from '@/bridge/keyFeedback';
 // [AI:USER:SETTINGS] 外观、诊断日志、更新各按对应控件作用；导出日志→生成日志包，不代表问题已诊断或功能已验收。
 // 更新进度/安装结果与设置保存分别呈现；修改本项保留其他模块用户配置，具体持久化读 bridge/settingsRepository.ts。
 import DiagnosticLogPauseClearButton from '@/components/DiagnosticLogPauseClearButton.vue';
@@ -11,6 +12,7 @@ import GpuDedicatedMemorySettings from '@/components/GpuDedicatedMemorySettings.
 import UsbipUpgradeStatus from '@/components/UsbipUpgradeStatus.vue';
 import BackgroundEffectPreview from '@/components/BackgroundEffectPreview.vue';
 import Slider from '@/components/Slider.vue';
+import KeyFeedbackSettings from '@/components/KeyFeedbackSettings.vue';
 import { updatePredownloadState, setUpdatePredownloadEnabled } from '@/bridge/updatePredownload';
 import IntegratedPage from '@/components/IntegratedPage.vue';
 import {useRoute} from 'vue-router';
@@ -87,27 +89,34 @@ import {
 const errMsg = ref('');
 const fxSoundAutoRepair = ref(getUiSetting('fxSoundAutoRepair'));
 const fxSoundRepairBusy = ref(false);
-async function onFxSoundRepairChange(enabled: boolean): Promise<void> {
+async function onFxSoundRepairChange(enabled: boolean, accepted: () => void): Promise<void> {
   if (fxSoundRepairBusy.value) return;
   fxSoundRepairBusy.value = true;
   try {
     await setUiSettings({ fxSoundAutoRepair: enabled });
     fxSoundAutoRepair.value = getUiSetting('fxSoundAutoRepair');
+    if (fxSoundAutoRepair.value === enabled) accepted();
   } catch (error) {
     fxSoundAutoRepair.value = getUiSetting('fxSoundAutoRepair');
     errMsg.value = 'FxSound 修复设置保存失败：' + (error as Error).message;
   } finally { fxSoundRepairBusy.value = false; }
 }
 const radialTestingBusy = ref(false);
-async function onRadialTestingChange(enabled: boolean): Promise<void> {
+async function onRadialTestingChange(enabled: boolean, accepted: () => void): Promise<void> {
   if (radialTestingBusy.value) return;
   radialTestingBusy.value = true;
-  try { await setRadialTestingPreference(enabled); }
+  try {
+    await setRadialTestingPreference(enabled);
+    if (radialTestingEnabled.value === enabled) accepted();
+  }
   catch (error) { errMsg.value = (error as Error).message; }
   finally { radialTestingBusy.value = false; }
 }
-const settingsSections=[{id:'appearance',title:'外观',description:'',icon:'layers'},{id:'device',title:'设备',description:'',icon:'battery'},{id:'diagnostics',title:'日志修复',description:'',icon:'signal'},{id:'updates',title:'更新反馈',description:'',icon:'tools'}];
-async function onUpdatePredownloadChange(enabled:boolean){try{await setUpdatePredownloadEnabled(enabled);}catch(error){errMsg.value=(error as Error).message;}}
+const settingsSections=[{id:'appearance',title:'外观',description:'',icon:'layers'},{id:'device',title:'设置',description:'',icon:'battery'},{id:'diagnostics',title:'日志修复',description:'',icon:'signal'},{id:'updates',title:'更新反馈',description:'',icon:'tools'}];
+async function onUpdatePredownloadChange(enabled:boolean,accepted:()=>void){
+  try{if(await setUpdatePredownloadEnabled(enabled))accepted();}
+  catch(error){errMsg.value=(error as Error).message;}
+}
 const backgroundFileLabel=ref('未选择背景文件'),backgroundPreviewUrl=ref('');
 
 const theme = ref<ThemeName>(getTheme());
@@ -118,10 +127,14 @@ const videoBatteryPause = ref(getUiSetting('videoBatteryPause'));
 const windowPlacement = ref(getUiSetting('windowPlacement'));
 const floatingSummonEnabled = ref(getUiSetting('floatingSummonEnabled'));
 const floatingSummonBusy = ref(false);
-async function onFloatingSummonChange(enabled: boolean): Promise<void> {
+async function onFloatingSummonChange(enabled: boolean, accepted: () => void): Promise<void> {
   if (floatingSummonBusy.value) return;
   floatingSummonBusy.value = true;
-  try { await setUiSettings({ floatingSummonEnabled: enabled }); }
+  try {
+    await setUiSettings({ floatingSummonEnabled: enabled });
+    floatingSummonEnabled.value = getUiSetting('floatingSummonEnabled');
+    if (floatingSummonEnabled.value === enabled) accepted();
+  }
   catch (error) { errMsg.value = '悬浮呼出设置保存失败：' + (error as Error).message; }
   finally {
     floatingSummonEnabled.value = getUiSetting('floatingSummonEnabled');
@@ -244,7 +257,7 @@ async function clearBackground() {
   }
 }
 
-async function onDynamicToggle(value: boolean): Promise<void> {
+async function onDynamicToggle(value: boolean, accepted: () => void): Promise<void> {
   const generation = ++dynamicToggleGeneration;
   dynamicEnabled.value = value;
   try {
@@ -257,6 +270,7 @@ async function onDynamicToggle(value: boolean): Promise<void> {
     return;
   }
   if (generation !== dynamicToggleGeneration) return;
+  accepted();
   window.dispatchEvent(new CustomEvent('dynamic-background:settings-changed'));
   dynamicStatus.value = value ? '正在识别当前游戏' : '已关闭';
   if (value) void syncDynamicRecognition(generation);
@@ -274,20 +288,28 @@ async function syncDynamicRecognition(generation = dynamicToggleGeneration): Pro
   const title = cleanGameTitle(game.title || game.name);
   dynamicStatus.value = `已识别当前游戏：${title}`;
   try {
-    const result = await refreshDynamicBackground(game);
-    if (result && generation === dynamicToggleGeneration && getDynamicBackgroundConfig().enabled) {
-      window.dispatchEvent(new CustomEvent('dynamic-background:loaded', { detail: result.state }));
-    }
+    await refreshDynamicBackground(game);
   } catch (error) {
     if (generation !== dynamicToggleGeneration || !getDynamicBackgroundConfig().enabled) return;
     dynamicStatus.value = `失败：${(error as Error).message || 'Steam 连接失败'}`;
   }
 }
 
-function onVideoBatteryPauseChange(value: boolean): void {
-  videoBatteryPause.value = value;
-  void setUiSettings({ videoBatteryPause: value });
-  window.dispatchEvent(new CustomEvent('background:video-battery-pause-changed', { detail: { enabled: value } }));
+let videoBatteryPauseBusy = false;
+async function onVideoBatteryPauseChange(value: boolean, accepted: () => void): Promise<void> {
+  if (videoBatteryPauseBusy) return;
+  videoBatteryPauseBusy = true;
+  errMsg.value = '';
+  try {
+    await setUiSettings({ videoBatteryPause: value });
+    videoBatteryPause.value = getUiSetting('videoBatteryPause');
+    if (videoBatteryPause.value !== value) return;
+    window.dispatchEvent(new CustomEvent('background:video-battery-pause-changed', { detail: { enabled: value } }));
+    accepted();
+  } catch (error) {
+    videoBatteryPause.value = getUiSetting('videoBatteryPause');
+    errMsg.value = '离电暂停视频设置保存失败：' + (error instanceof Error ? error.message : String(error));
+  } finally { videoBatteryPauseBusy = false; }
 }
 
 function onThemeChange(value: string | number): void {
@@ -630,7 +652,7 @@ async function onAcProcInput(idx: number, val: string) {
   await saveAutoClose();
 }
 
-async function onMsiControllerShieldToggle(enabled: boolean): Promise<void> {
+async function onMsiControllerShieldToggle(enabled: boolean, accepted: () => void): Promise<void> {
   if (msiShieldBusy.value) return;
   msiShieldBusy.value = true;
   msiShieldSnapshotCurrent.value = false;
@@ -656,6 +678,7 @@ async function onMsiControllerShieldToggle(enabled: boolean): Promise<void> {
       ? ''
       : '开关未更新，请重新进入设置';
     if (next.enabled !== enabled) msiShieldSnapshotCurrent.value = false;
+    else accepted();
   } catch (e) {
     msiShieldStatus.value = '设置失败，请重新进入设置';
     console.warn('[msi-controller-shield] set failed', e);
@@ -976,7 +999,7 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
 <SettingsSections :sections="settingsSections" :initial-section="settingsRoute.query.section === 'device' ? 'device' : undefined" label="设置" class="settings-layout settings-layout-b settings-console" @section-change="settingsSection = $event">
 <template #appearance="{ active }"><div class="appearance-flow"><div class="setting-position">
 
- <section class="card window-position-settings"><h3 class="card-title"><InlineIcon name="target" />窗口位置</h3><div class="window-placement-options" role="group" aria-label="窗口位置"><button type="button" :class="{active:windowPlacement==='left'}" :aria-pressed="windowPlacement==='left'" @click="onWindowPlacementChange('left')">左侧</button><button type="button" :class="{active:windowPlacement==='right'}" :aria-pressed="windowPlacement==='right'" @click="onWindowPlacementChange('right')">右侧</button></div><Toggle :model-value="floatingSummonEnabled" label="悬浮呼出" description="使用原呼出键；关闭后，下次呼出使用独立窗口。" color="accent" :disabled="floatingSummonBusy" data-floating-summon-toggle @update:model-value="onFloatingSummonChange" /></section></div>
+ <section class="card window-position-settings"><h3 class="card-title"><InlineIcon name="target" />窗口位置</h3><div class="window-placement-options" role="group" aria-label="窗口位置"><button type="button" :class="{active:windowPlacement==='left'}" :aria-pressed="windowPlacement==='left'" @click="onWindowPlacementChange('left')">左侧</button><button type="button" :class="{active:windowPlacement==='right'}" :aria-pressed="windowPlacement==='right'" @click="onWindowPlacementChange('right')">右侧</button></div><Toggle :model-value="floatingSummonEnabled" label="悬浮呼出" description="使用原呼出键；关闭后，下次呼出使用独立窗口。" color="accent" :disabled="floatingSummonBusy" data-floating-summon-toggle :commit="onFloatingSummonChange" /></section></div>
  <div class="setting-color"><section class="card interface-color-settings">
       <h3 class="card-title"><InlineIcon name="star" /> 界面颜色</h3>
       <SegButton
@@ -1000,19 +1023,19 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
    <div class="background-actions"><button type="button" class="bg-icon-btn" :disabled="bgBusy" @click="chooseBackground"><InlineIcon name="edit"/>{{bgBusy?'处理中…':bgEnabled?'更换背景':'选择背景'}}</button><button type="button" class="bg-icon-btn danger" :disabled="bgBusy || !bgEnabled" @click="clearBackground"><InlineIcon name="trash"/>清除背景</button></div>
    <div class="background-tuning"><Slider :model-value="bgOpacity" label="背景可见度" unit="%" :min="bgOpacityMin" :max="bgOpacityMax" :step="1" :accelerate="false" :disabled="!backgroundControlEnabled" @update:model-value="previewOpacity" @commit="saveOpacity"/><Slider :model-value="bgBlur" label="背景模糊" unit="px" :min="bgBlurMin" :max="bgBlurMax" :step="1" :accelerate="false" :disabled="!backgroundControlEnabled" @update:model-value="previewBlur" @commit="saveBlur"/></div>
  </div>
- <div class="settings-option-list wallpaper-footer"><Toggle :model-value="videoBatteryPause" label="离电暂停视频" color="accent" @update:model-value="onVideoBatteryPauseChange"/><Toggle :model-value="dynamicEnabled" label="跟随当前游戏背景" color="accent" @update:model-value="onDynamicToggle"/></div>
+ <div class="settings-option-list wallpaper-footer"><Toggle :model-value="videoBatteryPause" label="离电暂停视频" color="accent" :commit="onVideoBatteryPauseChange"/><Toggle :model-value="dynamicEnabled" label="跟随当前游戏背景" color="accent" :commit="onDynamicToggle"/></div>
  <p v-if="dynamicEnabled" class="background-feedback" role="status">{{dynamicStatus}}</p>
  </div>
 </section></div></div></template>
  <!-- AI-NAV[battery]: keep the actual charge consumer mounted in this route.
       Query only the active device tab; model admission and writes stay in BatteryHost/Controller. -->
- <template #device="{ active }"><div class="device-flow"><BatteryChargeSettings v-if="active" />
+ <template #device="{ active }"><div class="device-flow"><KeyFeedbackSettings v-if="active" /><BatteryChargeSettings v-if="active" />
  <GpuDedicatedMemorySettings v-if="active" />
  <CcdCard v-if="active" />
  <UndervoltCard v-if="active" />
     <section v-if="msiControllerShield.supported" class="card msi-controller-shield-card" aria-label="微星专属修复">
       <h3 class="card-title">微星专属修复</h3>
-      <Toggle :model-value="msiControllerShield.enabled" label="微星前端屏蔽" color="accent" :disabled="msiShieldBusy" data-msi-controller-shield-toggle @update:model-value="onMsiControllerShieldToggle" />
+      <Toggle :model-value="msiControllerShield.enabled" label="微星前端屏蔽" color="accent" :disabled="msiShieldBusy" data-msi-controller-shield-toggle :commit="onMsiControllerShieldToggle" />
       <p class="muted body" role="status">微星屏蔽 {{ msiControllerShield.enabled ? '开启' : '关闭' }} · {{ msiShieldExecutionStatus }}</p>
       <p class="muted body">专用键接管 {{ msiShieldShortcutStatus }} · 基础服务 {{ msiShieldServiceStatus }} · 重启 无需</p>
       <p class="muted body">开启后关闭 MSI Center M 前端并删除 Server/Updater 启动任务；关闭屏蔽后从 XML 恢复任务，保留基础服务。运行期间保持手柄用途：打开 YMCC 时核对，LB＋RB 切换后延迟 3 秒核对并恢复；虚拟手柄启动前先恢复手柄策略，随后保留采集模式。<br />按键效果 待验证<span v-if="msiShieldExecutionStatus === '总体 OK（屏蔽已关闭）'"> · 前端未运行时可手动启动</span></p>
@@ -1026,7 +1049,7 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
  <template #diagnostics="{ active }"><div class="diagnostics-flow"><section class="card fan-log-card" aria-label="诊断日志">
       <h3 class="card-title">诊断日志</h3>
       <div class="fan-log-actions">
-        <button class="fan-log-action" :class="{ enabled: detailLoggingEnabled }" type="button" :disabled="detailLogBusy || detailMaintenanceBusy" :aria-pressed="detailLoggingEnabled" @click="toggleDetailLogging">{{ detailLoggingEnabled ? '高频日志 · 开' : '高频日志 · 关' }}</button>
+        <button class="fan-log-action" :class="{ enabled: detailLoggingEnabled }" type="button" :disabled="detailLogBusy || detailMaintenanceBusy" :aria-pressed="detailLoggingEnabled" data-key-feedback-own-cue @click="feedbackOnChange($event, 'switch', !detailLoggingEnabled, () => detailLoggingEnabled, toggleDetailLogging)">{{ detailLoggingEnabled ? '高频日志 · 开' : '高频日志 · 关' }}</button>
         <DiagnosticLogPauseClearButton :disabled="detailLogBusy" @busy-change="value=>detailMaintenanceBusy=value" @changed="loadDetailLogging" @status="value=>detailLogStatus=value" @error="value=>errMsg=value" />
         <button class="fan-log-action" type="button" :disabled="detailLogBusy || detailMaintenanceBusy" title="包含 Windows 电源报告查询" @click="exportAllLogs">导出日志</button>
       </div>
@@ -1035,12 +1058,12 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
   <component :is="bugReportSettings" v-if="bugReportSettings" />
   <section class="card fxsound-repair-card" aria-label="FxSound 修复">
     <h3 class="card-title">音频修复</h3>
-    <Toggle :model-value="fxSoundAutoRepair" label="FxSound 自动修复" color="accent" :disabled="fxSoundRepairBusy" data-fxsound-repair-toggle @update:model-value="onFxSoundRepairChange" />
+    <Toggle :model-value="fxSoundAutoRepair" label="FxSound 自动修复" color="accent" :disabled="fxSoundRepairBusy" data-fxsound-repair-toggle :commit="onFxSoundRepairChange" />
     <p class="muted body">仅在启动 YMCC 时检查一次。若 FxSound 持续 3 秒未运行且占用默认输出，则恢复此前的系统播放设备；结束后不再干预，正常使用 FxSound 不受影响。</p>
   </section>
     <section class="card radial-testing-card" aria-label="测试功能">
       <h3 class="card-title">测试功能</h3>
-      <Toggle :model-value="radialTestingEnabled" label="轮盘侧边栏" color="accent" :disabled="radialTestingBusy" data-radial-testing-toggle @update:model-value="onRadialTestingChange" />
+      <Toggle :model-value="radialTestingEnabled" label="轮盘侧边栏" color="accent" :disabled="radialTestingBusy" data-radial-testing-toggle :commit="onRadialTestingChange" />
       <p class="muted body">开启后显示“触摸轮盘 · 测试”入口。默认隐藏且不启动；监控长按、全屏长按与反馈需分别开启。</p>
     </section></div></template>
  <template #updates><div class="updates-flow"><section class="card update-card">
@@ -1087,7 +1110,7 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
           <span v-if="(updateSnapshot.resumedBytes || 0) > 0">已复用 {{ formatBytes(updateSnapshot.resumedBytes) }} 缓存</span>
         </div>
       </div>
- <div class="update-background-option"><Toggle :model-value="updatePredownloadState.enabled" label="自动后台预下载" :disabled="updateCacheState.busy || !updatePredownloadState.available || updatePredownloadState.busy" @update:model-value="onUpdatePredownloadChange"/><span class="update-feature-state">{{updatePredownloadState.available?(updatePredownloadState.message || (updatePredownloadState.enabled?'已启用':'未启用')):'待接入'}}</span></div>
+ <div class="update-background-option"><Toggle :model-value="updatePredownloadState.enabled" label="自动后台预下载" :disabled="updateCacheState.busy || !updatePredownloadState.available || updatePredownloadState.busy" :commit="onUpdatePredownloadChange"/><span class="update-feature-state">{{updatePredownloadState.available?(updatePredownloadState.message || (updatePredownloadState.enabled?'已启用':'未启用')):'待接入'}}</span></div>
       <div class="update-cache-maintenance">
         <button class="action-btn outline update-cache-clear-btn" :disabled="updateCacheBlocked" @click="clearUpdateCache">
           {{ updateCacheState.busy ? '正在清理更新缓存…' : '清理更新缓存' }}

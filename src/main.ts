@@ -12,6 +12,7 @@ import { initialPageWork, settleStartup } from './robust/startupReadiness';
 import { useDebugStore } from './stores/debug';
 import { bindGyroTelemetryDocument, invoke, isNativeRuntime, on } from './bridge/ipc';
 import { getSettingsRecoveryState, readSettingsSection, saveSettingsSection } from './bridge/settingsRepository';
+import { bindKeyFeedbackDocument, keyFeedbackOutputSettings, readKeyFeedback } from './bridge/keyFeedback';
 import { captureBug, startBugReports } from './bug-report/client';
 import { BUG_REPORTING_AVAILABLE } from './bug-report/availability';
 import { fields, runtimeRule, virtualRule, webViewRecoveryRule } from './bug-report/classify';
@@ -186,11 +187,16 @@ async function signalInitialRenderReady(): Promise<void> {
       await nextTick();
       await waitForRenderFrame();
     }
-    const context = await invoke<{ generation?: string; navigationId?: string; gyroTelemetryDocument?: string; documentNavigationId?: string; bugReportWebViewFailure?: boolean }>(
+    const context = await invoke<{ generation?: string; navigationId?: string; gyroTelemetryDocument?: string; documentNavigationId?: string; keyFeedbackWindowEpoch?: string; bugReportWebViewFailure?: boolean }>(
       'window.renderContext', {}, { timeoutMs: 1500 },
     );
     if (BUG_REPORTING_AVAILABLE) captureBug(webViewRecoveryRule(context));
     if (!context?.generation || !context?.navigationId || context.navigationId === '0') return;
+    const feedbackUi = contentReady ? await readSettingsSection('ui').catch(() => null) : null;
+    const keyFeedback = feedbackUi && getSettingsRecoveryState().status === 'ready'
+      ? readKeyFeedback(feedbackUi.keyFeedback) : readKeyFeedback({ sound: false });
+    const gamepad = feedbackUi ? await readSettingsSection('gamepad').catch(() => null) : null;
+    const baseVibration = (gamepad?.feedback as { vibrationStrength?: unknown } | undefined)?.vibrationStrength;
     const receipt = {
       generation: context.generation,
       navigationId: context.navigationId,
@@ -199,8 +205,15 @@ async function signalInitialRenderReady(): Promise<void> {
       routeStatus: contentReady ? 'route-ready' : 'route-degraded',
       fallbackVisible: !!document.getElementById('yemancc-route-fallback'),
       routeEpoch,
+      keyFeedback: keyFeedbackOutputSettings(keyFeedback),
+      keyFeedbackBaseVibration: baseVibration,
     };
     (window as Window & { __YMCC_STARTUP_READY__?: typeof receipt }).__YMCC_STARTUP_READY__ = receipt;
+    // Native still checks this document on every feedback request. Keep the
+    // renderer usable when Native accepts readiness but its reply is lost.
+    if (context.documentNavigationId && context.documentNavigationId !== '0') {
+      bindKeyFeedbackDocument(context.documentNavigationId, keyFeedback, context.keyFeedbackWindowEpoch);
+    }
     await invoke('window.renderReady', receipt, { timeoutMs: 1500 });
     bindGyroTelemetryDocument(context.generation, context.gyroTelemetryDocument);
   } catch (error) {

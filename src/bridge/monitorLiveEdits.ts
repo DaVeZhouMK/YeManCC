@@ -1,8 +1,20 @@
 // Event-driven UI edits only. No polling, data collection or idle timer.
-export interface MonitorLiveEditIntent { preferences?: boolean; output?: boolean; steam?: Record<string, number>; rtss?: boolean; immediate?: boolean; }
+export interface MonitorEditConfirmation<P> {
+  key: string;
+  afterOutput?: boolean;
+  accepted(preferences: P): void;
+}
+export interface MonitorLiveEditIntent<P> {
+  preferences?: boolean;
+  output?: boolean;
+  steam?: Record<string, number>;
+  rtss?: boolean;
+  immediate?: boolean;
+  confirmation?: MonitorEditConfirmation<P>;
+}
 export interface MonitorLiveEditDeps<P> {
   snapshot(): P;
-  save(preferences: P): Promise<void>;
+  save(preferences: P): Promise<{ saved: P } | void>;
   apply(preferences: P): Promise<void>;
   steam(patch: Record<string, number>, preferences: P): Promise<void>;
   rtss(preferences: P): Promise<void>;
@@ -12,16 +24,28 @@ export interface MonitorLiveEditDeps<P> {
   clearTimer(handle: unknown): void;
 }
 export function createMonitorLiveEdits<P>(deps: MonitorLiveEditDeps<P>) {
-  type Pending = { snapshot: P; preferences: boolean; output: boolean; steam: Record<string, number>; rtss: boolean };
+  type Pending = { snapshot: P; preferences: boolean; output: boolean; steam: Record<string, number>; rtss: boolean;
+    confirmations?: Map<string, MonitorEditConfirmation<P>> };
   let pending: Pending | null = null, timer: unknown = null, running: Promise<void> | null = null, disposed = false;
   function clear() { if (timer !== null) { deps.clearTimer(timer); timer = null; } }
+  function confirm(edit: Pending, saved: P, afterOutput: boolean) {
+    if (!edit.confirmations) return;
+    for (const [key, confirmation] of edit.confirmations) {
+      if (!!confirmation.afterOutput === afterOutput && !pending?.confirmations?.has(key)) confirmation.accepted(saved);
+    }
+  }
   async function drain() {
     while (pending) {
       clear(); const edit = pending; pending = null;
       deps.busy(edit.output || edit.rtss || Object.keys(edit.steam).length > 0);
       try {
-        if (edit.preferences) await deps.save(edit.snapshot);
-        if (edit.output) await deps.apply(edit.snapshot);
+        const result = edit.preferences ? await deps.save(edit.snapshot) : undefined;
+        const saved = result ? result.saved : edit.snapshot;
+        if (edit.preferences) confirm(edit, saved, false);
+        if (edit.output) {
+          await deps.apply(edit.snapshot);
+          if (edit.preferences) confirm(edit, saved, true);
+        }
         if (Object.keys(edit.steam).length) await deps.steam(edit.steam, edit.snapshot);
         if (edit.rtss) await deps.rtss(edit.snapshot);
       } catch (error) { deps.failure(error); }
@@ -36,11 +60,17 @@ export function createMonitorLiveEdits<P>(deps: MonitorLiveEditDeps<P>) {
     running = Promise.resolve().then(drain).finally(() => { running = null; if (pending) return flush(); });
     return running;
   }
-  function request(intent: MonitorLiveEditIntent = {}) {
+  function request(intent: MonitorLiveEditIntent<P> = {}) {
     if (disposed) return;
     const snapshot = deps.snapshot();
+    let confirmations = pending?.confirmations;
+    if (intent.confirmation) {
+      confirmations ??= new Map();
+      confirmations.set(intent.confirmation.key, intent.confirmation);
+    }
     pending = { snapshot, preferences: !!intent.preferences || !!pending?.preferences,
-      output: !!intent.output || !!pending?.output, steam: { ...pending?.steam, ...intent.steam }, rtss: !!intent.rtss || !!pending?.rtss };
+      output: !!intent.output || !!pending?.output, steam: { ...pending?.steam, ...intent.steam }, rtss: !!intent.rtss || !!pending?.rtss,
+      confirmations };
     clear();
     if (intent.immediate) { void flush(); return; }
     timer = deps.timer(() => { timer = null; void flush(); }, 150);

@@ -4,7 +4,8 @@
 // 插电/电池分别设置；系统睡眠、仅关屏与日志推断不能混写，实际执行继续查 native/main.cpp 与 sleep_recovery_*。
 import IntegratedPage from '@/components/IntegratedPage.vue';
 import SettingsSections from '@/components/SettingsSections.vue';
-import { ref, reactive, computed, inject, watch, nextTick, onMounted, onBeforeUnmount, type Ref } from 'vue';
+import { ref, reactive, computed, inject, watch, nextTick, onMounted, onBeforeUnmount, onDeactivated, type Ref } from 'vue';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackPower, createPopupKeyFeedback, sendKeyFeedback } from '@/bridge/keyFeedback';
 import Toggle from '@/components/Toggle.vue';
 import Slider from '@/components/Slider.vue';
 import SegButton from '@/components/SegButton.vue';
@@ -191,14 +192,24 @@ const hibLoading = ref(true); // 独立加载；失败时结束 loading 并保�
 const hibSize = ref<number | null>(null);
 const memGB = ref<number | null>(null); // 物理内存总量（GB），用于预估休眠文件大小
 const confirmOff = ref(false); // 关闭休眠二次确认（避免整行误触关闭休眠这种销毁性操作）
+const hibernateConfirmPanel = ref<HTMLElement | null>(null);
+const hibernateConfirmFeedback = createPopupKeyFeedback();
+function retireHibernateConfirmation(): void {
+  if (!confirmOff.value) return;
+  hibernateConfirmFeedback.close(false);
+  confirmOff.value = false;
+}
+onDeactivated(retireHibernateConfirmation);
 function onHibernateConfirmBack(event: Event): void {
   if (event.defaultPrevented || !confirmOff.value || document.querySelector('.dd-open')) return;
   const layers = [...document.querySelectorAll<HTMLElement>('[data-gp-modal]')].filter(el => {
     const rect=el.getBoundingClientRect(), style=getComputedStyle(el);
     return rect.width>0 && rect.height>0 && style.display!=='none' && style.visibility!=='hidden';
   });
-  if (!layers[layers.length-1]?.matches('.sleep-confirm')) return;
-  event.preventDefault(); cancelHibernateOff();
+  if (layers[layers.length - 1] !== hibernateConfirmPanel.value) return;
+  event.preventDefault();
+  if (busy.value) return;
+  cancelHibernateOff();
   void nextTick(() => focusGamepadElement(document.querySelector<HTMLElement>('[aria-label="系统休眠开关"]')));
 }
 
@@ -277,7 +288,7 @@ async function refreshSleepTimeouts() {
   }
 }
 
-async function onWakePassword(enabled: boolean) {
+async function onWakePassword(enabled: boolean, accepted: () => void) {
   if (busy.value) return;
   const previous = wakePasswordOn.value;
   ++wakePasswordRevision; // An older sleep-config refresh must not override ACK.
@@ -290,15 +301,17 @@ async function onWakePassword(enabled: boolean) {
       wakePasswordOn.value = state.known ? state.enabled : previous;
       msg.value = '唤醒密码设置失败：错误 ' + state.win32Error +
         (state.stage ? '，' + state.stage : '') +
-        (state.rollbackOk === false ? '；恢复原值失败，请重试' : '') +
-        '；无效可能是组策略锁定了';
+        (state.win32Error === 5 ? '；Windows 拒绝写入电源方案' : '') +
+        (state.rollbackOk === false ? '；恢复原值失败，请重试' : '');
       return;
     }
     wakePasswordOn.value = state.enabled;
-    if (state.preferenceSaved === false) msg.value = '电源计划已设置，但开关状态记忆保存失败；下次打开可能显示默认值。';
+    accepted();
+    if (state.reactivationError) msg.value = '电源方案已保存，但未能重新应用（错误 ' + state.reactivationError + '）。';
+    else if (state.preferenceSaved === false) msg.value = '电源计划已设置，但开关状态记忆保存失败；下次打开可能显示默认值。';
   } catch (e) {
     wakePasswordOn.value = previous;
-    msg.value = '唤醒密码设置失败：' + (e as Error).message + '；无效可能是组策略锁定了';
+    msg.value = '唤醒密码设置失败：' + (e as Error).message;
   } finally {
     ++wakePasswordRevision; // Also invalidate snapshots taken during the write.
     busy.value = false;
@@ -409,12 +422,13 @@ async function onSleepTimeout(field: 'screen' | 'sleep' | 'hibernate', ac: boole
   }
 }
 
-async function setSleepGuardOption(option: SleepGuardOption, value: boolean) {
+async function setSleepGuardOption(option: SleepGuardOption, value: boolean, accepted: () => void) {
   if (busy.value) return;
   busy.value = true;
   try {
     await sleepGuardSetConfig({ mode: 'custom', [option]: value });
     cfg[option] = value;
+    accepted();
   } catch {
     msg.value = '设置保存失败';
     await refresh();
@@ -475,7 +489,7 @@ async function onStaticWakeRestore() {
   finally { if (staticWakeViewActive) busy.value = false; }
 }
 
-async function onStaticWakeAutoScan(v: boolean) {
+async function onStaticWakeAutoScan(v: boolean, accepted: () => void) {
   if (!staticWakeViewActive || busy.value || staticWakePreferenceLoading.value || staticWakePendingRequest.value) return;
   const admission = v ? null : captureStaticWakeAdmission();
   ++staticWakePreferenceRevision;
@@ -485,6 +499,7 @@ async function onStaticWakeAutoScan(v: boolean) {
     ++staticWakePreferenceRevision; // Retire reads begun during the save before a long restore.
     if (staticWakeViewActive) {
       staticWakeAutoScanEnabled.value = v;
+      accepted();
       staticWakeError.value = '';
       msg.value = '';
     }
@@ -502,7 +517,7 @@ async function onStaticWakeAutoScan(v: boolean) {
   }
 }
 
-async function onSleepPowerPlanOptimization(v: boolean) {
+async function onSleepPowerPlanOptimization(v: boolean, accepted: () => void) {
   if (!staticWakeViewActive || busy.value || staticWakePendingRequest.value) return;
   ++sleepPlanRevision;
   busy.value = true;
@@ -510,6 +525,7 @@ async function onSleepPowerPlanOptimization(v: boolean) {
     await setSleepPowerPlanOptimizationEnabled(v);
     if (staticWakeViewActive) {
       sleepPowerPlanOptimizationEnabled.value = v;
+      accepted();
       msg.value = '';
     }
     // Power-plan repair is independent of the automatic wake-source switch.
@@ -563,7 +579,7 @@ function schedulePwrActivate(submitted: SleepPowerWrite) {
 }
 
 // ── 系统休眠 ──
-async function onHibernate(v: boolean) {
+async function onHibernate(v: boolean, accepted: () => void) {
   if (busy.value) return;
   if (hibernateSupported.value === false) {
     msg.value = '此设备的 Windows 电源能力明确不支持 S4 休眠。';
@@ -581,6 +597,7 @@ async function onHibernate(v: boolean) {
       else hibSize.value = await readHibernateSize();
       const enabled = await refreshHibernateState();
       if (enabled !== true) throw new Error('Windows 回读仍显示休眠未开启');
+      accepted();
     } catch (e) {
       await refreshHibernateState();
       msg.value = '休眠开启失败：' + (e as Error).message + '（可能需要管理员权限）';
@@ -589,26 +606,42 @@ async function onHibernate(v: boolean) {
     }
     return;
   }
+  if (confirmOff.value) return;
+  const power = captureKeyFeedbackPower();
   confirmOff.value = true;
   await nextTick();
-  focusGamepadElement(document.querySelector<HTMLElement>('[data-sleep-hibernate-cancel]'));
+  if (!confirmOff.value || !hibernateConfirmPanel.value) return;
+  focusGamepadElement(hibernateConfirmPanel.value.querySelector<HTMLElement>('[data-sleep-hibernate-cancel]'));
+  hibernateConfirmFeedback.show(hibernateConfirmPanel.value, power);
 }
-async function confirmHibernateOff() {
+async function confirmHibernateOff(event: MouseEvent) {
+  const panel = hibernateConfirmPanel.value;
+  if (!panel || !confirmOff.value || busy.value) return;
+  const power = captureKeyFeedbackActivationPower(event);
+  const target = event.currentTarget as HTMLElement;
+  let committed = false;
   msg.value = '';
   busy.value = true;
   try {
     await setHibernate(false);
     const enabled = await refreshHibernateState();
     if (enabled !== false) throw new Error('Windows 回读仍显示休眠未关闭');
+    committed = true;
+    if (target.isConnected && panel === hibernateConfirmPanel.value && confirmOff.value) {
+      sendKeyFeedback('ToggleOff', target, power);
+    }
   } catch (e) {
     await refreshHibernateState();
     msg.value = '休眠关闭失败：' + (e as Error).message + '（可能需要管理员权限）';
   } finally {
+    hibernateConfirmFeedback.close(!committed && panel === hibernateConfirmPanel.value && confirmOff.value, power);
     confirmOff.value = false;
     busy.value = false;
   }
 }
 function cancelHibernateOff() {
+  if (busy.value || !confirmOff.value) return;
+  hibernateConfirmFeedback.close(true);
   confirmOff.value = false;
 }
 async function onHibSize(v: number) {
@@ -650,24 +683,24 @@ refresh();
  <IntegratedPage title="睡眠优化">
   <div class="sleep-console">
    <Transition name="notice-fade"><div v-if="msg" class="sleep-notice" :class="{'is-ok':/已启用|已关闭|已恢复|已暂停|完成/.test(msg)}" role="status">{{msg}}</div></Transition>
-   <SettingsSections :sections="sleepSections" label="睡眠优化">
+   <SettingsSections :sections="sleepSections" label="睡眠优化" @section-change="id => { if (id !== 'power') retireHibernateConfirmation(); }">
     <template #protection>
      <div class="sleep-group">
       <div class="sleep-group-head"><h3><InlineIcon name="gamepad"/>游戏恢复</h3><span>入睡暂停，唤醒恢复</span></div>
-      <Toggle :model-value="cfg.pauseGameOnSleep" label="睡眠暂停游戏" description="唤醒后恢复原游戏" :disabled="busy" @update:model-value="setSleepGuardOption('pauseGameOnSleep', $event)" />
+      <Toggle :model-value="cfg.pauseGameOnSleep" label="睡眠暂停游戏" description="唤醒后恢复原游戏" :disabled="busy" :commit="(value,accepted)=>setSleepGuardOption('pauseGameOnSleep', value,accepted)" />
      </div>
      <div class="sleep-group">
       <div class="sleep-group-head"><h3><InlineIcon name="sleep"/>系统保护</h3><span>按需开启</span></div>
-      <Toggle :model-value="wakePasswordOn" label="唤醒需要密码" description="无效时可能受系统组策略限制" :disabled="busy" @update:model-value="onWakePassword" />
-      <Toggle :model-value="sleepPowerPlanOptimizationEnabled" label="睡眠电源修复" description="启动及电源变动时修正睡眠设置" :disabled="busy||!!staticWakePendingRequest" @update:model-value="onSleepPowerPlanOptimization" />
+      <Toggle :model-value="wakePasswordOn" label="唤醒需要密码" description="仅适用于野蛮系统电源" :disabled="busy" :commit="onWakePassword" />
+      <Toggle :model-value="sleepPowerPlanOptimizationEnabled" label="睡眠电源修复" description="启动及电源变动时修正睡眠设置" :disabled="busy||!!staticWakePendingRequest" :commit="onSleepPowerPlanOptimization" />
       <div class="sleep-static-wake">
-       <Toggle :model-value="staticWakeAutoScanEnabled" label="自动扫描并屏蔽" description="开启后及开机、唤醒1分钟后单次扫描" :disabled="busy||staticWakePreferenceLoading||!!staticWakePendingRequest" aria-describedby="sleep-static-wake-status" @update:model-value="onStaticWakeAutoScan" />
+       <Toggle :model-value="staticWakeAutoScanEnabled" label="自动扫描并屏蔽" description="开启后及开机、唤醒1分钟后单次扫描" :disabled="busy||staticWakePreferenceLoading||!!staticWakePendingRequest" aria-describedby="sleep-static-wake-status" :commit="onStaticWakeAutoScan" />
        <div v-if="staticWakeNeedsRestore||staticWakePendingRequest?.action==='restore'" class="sleep-static-action"><button :disabled="busy||staticWakeLoading||!!staticWakePendingRequest" @click="onStaticWakeRestore">{{staticWakeAction==='restore'?'恢复中…':'重试恢复'}}</button></div>
        <p id="sleep-static-wake-status" role="status" aria-label="静态唤醒屏蔽状态" :title="staticWakeSummary">{{staticWakeSummary}}</p>
       </div>
-      <Toggle :model-value="cfg.retryOnEntryFailure" label="入睡失败重试" description="明确入睡失败时重试，电源键唤醒优先" :disabled="busy" @update:model-value="setSleepGuardOption('retryOnEntryFailure', $event)" />
-      <Toggle :model-value="cfg.retryOnSleepTimeout" label="睡眠超时" description="电源键睡眠满240秒仍在运行时重试，唤醒优先" :disabled="busy" @update:model-value="setSleepGuardOption('retryOnSleepTimeout', $event)" />
-      <Toggle :model-value="cfg.retryOnNonUserWake" label="供电变动唤醒重睡" description="电源变动唤醒后重睡，电源键唤醒优先" :disabled="busy" @update:model-value="setSleepGuardOption('retryOnNonUserWake', $event)" />
+      <Toggle :model-value="cfg.retryOnEntryFailure" label="入睡失败重试" description="明确入睡失败时重试，电源键唤醒优先" :disabled="busy" :commit="(value,accepted)=>setSleepGuardOption('retryOnEntryFailure', value,accepted)" />
+      <Toggle :model-value="cfg.retryOnSleepTimeout" label="睡眠超时" description="电源键睡眠满240秒仍在运行时重试，唤醒优先" :disabled="busy" :commit="(value,accepted)=>setSleepGuardOption('retryOnSleepTimeout', value,accepted)" />
+      <Toggle :model-value="cfg.retryOnNonUserWake" label="供电变动唤醒重睡" description="电源变动唤醒后重睡，电源键唤醒优先" :disabled="busy" :commit="(value,accepted)=>setSleepGuardOption('retryOnNonUserWake', value,accepted)" />
      </div>
     </template>
     <template #power>
@@ -682,10 +715,10 @@ refresh();
      </div>
      <div class="sleep-group">
       <div class="sleep-group-head"><h3><InlineIcon name="sleep"/>系统休眠</h3><span>保存会话到硬盘</span></div>
-      <Toggle :model-value="hibernateOn===true" label="系统休眠开关" :description="hibDesc" :disabled="busy||hibLoading||hibernateSupported===false" @update:model-value="onHibernate"/>
-      <div v-if="confirmOff" class="sleep-confirm" role="alertdialog" aria-modal="true" aria-label="关闭系统休眠确认" data-gp-modal data-gp-page-lock>
+      <Toggle :model-value="hibernateOn===true" label="系统休眠开关" :description="hibDesc" :disabled="busy||hibLoading||hibernateSupported===false" :commit="onHibernate"/>
+      <div v-if="confirmOff" ref="hibernateConfirmPanel" class="sleep-confirm" role="alertdialog" aria-modal="true" aria-label="关闭系统休眠确认" data-gp-modal data-gp-page-lock>
        <strong>关闭系统休眠？</strong><p>删除休眠文件，休眠按键将失效</p>
-       <div><button class="sleep-danger" data-gp-row="0" data-gp-col="0" @click="confirmHibernateOff">确认关闭</button><button data-sleep-hibernate-cancel data-gp-row="0" data-gp-col="1" @click="cancelHibernateOff">取消</button></div>
+       <div><button class="sleep-danger" :disabled="busy" data-gp-row="0" data-gp-col="0" data-key-feedback-own-cue @click="confirmHibernateOff">确认关闭</button><button :disabled="busy" data-sleep-hibernate-cancel data-gp-row="0" data-gp-col="1" data-key-feedback-own-cue @click="cancelHibernateOff">取消</button></div>
       </div>
       <div class="sleep-hibernate-size"><Slider :model-value="hibSize ?? 50" :value-text="hibSize === null ? '未读取' : undefined" :min="30" :max="100" :step="5" label="休眠文件大小" :unit="hibSize === null ? '' : '%'" :disabled="!hibernateOn || busy" @update:model-value="v=>hibSize=v" @commit="onHibSize"/><div class="sleep-scale"><span>30%</span><span v-if="memGB">物理内存 {{memGB.toFixed(0)}} GB</span><span>100%</span></div></div>
      </div>
