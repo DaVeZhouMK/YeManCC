@@ -150,7 +150,7 @@ private:
 class Mapper {
     std::bitset<ActionCount> held_,previous_;
     Source source_{};
-    bool armed_=false,haveSource_=false,failed_=false,moving_=false,awaitDigitalNeutral_=false;
+    bool armed_=false,haveSource_=false,failed_=false,pointerProven_=false,awaitDigitalNeutral_=false;
     std::array<bool,2> awaitStickNeutral_{};
     std::uint64_t tick_=0,sourceSerial_=0;
     std::array<double,3> remainder_{};
@@ -159,7 +159,7 @@ class Mapper {
 public:
     struct PointerContinuation {Source source;std::uint64_t serial;};
     std::optional<PointerContinuation> pointerContinuation() const noexcept {
-        if(!armed_||!moving_||failed_||!haveSource_)return {};
+        if(!armed_||!pointerProven_||failed_||!haveSource_)return {};
         return PointerContinuation{source_,sourceSerial_};
     }
     // Only motion survives focus transfer. A button or non-pointer stick
@@ -172,7 +172,7 @@ public:
     bool hasHeldInputs() const noexcept {return held_.any();}
     bool pointerButtonHeld() const noexcept {return held_[LeftClick]||held_[RightClick]||held_[MiddleClick];}
     template<class Send> bool reset(Send&& send){
-        armed_=haveSource_=moving_=awaitDigitalNeutral_=false;
+        armed_=haveSource_=pointerProven_=awaitDigitalNeutral_=false;
         awaitStickNeutral_={};previous_.reset();tick_=0;remainder_={};
         for(int a=1;a<ActionCount;++a)if(held_[a]&&send({Event::Up,a})!=0)held_.reset(a);
         return held_.none();
@@ -218,11 +218,14 @@ public:
         if(wheel==0)remainder_[2]=0;
         auto accumulate=[&](unsigned i,double amount){remainder_[i]+=amount;const int n=static_cast<int>(remainder_[i]);remainder_[i]-=n;return n;};
         const int mx=accumulate(0,dx),my=accumulate(1,dy),mw=accumulate(2,wheel);
-        // A blocked pointer step must not poison a held stick or lose an owed UP.
+        // A rejected step never reaches an unsafe target. Keep the proof of
+        // earlier motion until this gesture ends so a checked shell handoff
+        // can resume it without requiring the stick to return to center.
+        if(!pointing)pointerProven_=false;
         if(mx||my){
-            moving_=send({Event::Move,0,mx,my})==1;
-            if(!moving_)remainder_[0]=remainder_[1]=0;
-        }else if(!pointing)moving_=false;
+            if(send({Event::Move,0,mx,my})==1)pointerProven_=true;
+            else remainder_[0]=remainder_[1]=0;
+        }
         if(mw&&emit({Event::Wheel,0,0,mw},1)!=1)return false;
         for(int a=1;a<ActionCount&&!failed_;++a)if(desired[a]){
             if(a>=LeftClick&&a<=MiddleClick){
