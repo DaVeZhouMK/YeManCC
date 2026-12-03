@@ -313,10 +313,24 @@ async function onVideoBatteryPauseChange(value: boolean, accepted: () => void): 
   } finally { videoBatteryPauseBusy = false; }
 }
 
-function onThemeChange(value: string | number): void {
-  const next = value as ThemeName;
-  theme.value = next;
-  setTheme(next);
+const themeSaving = ref(false);
+async function onThemeChange(value: string | number, event: MouseEvent): Promise<void> {
+  if (!settingsActive.value || themeSaving.value || value === theme.value ||
+      (value !== 'blue-black' && value !== 'red-black' && value !== 'cyberpunk')) return;
+  const epoch = settingsFeedbackEpoch;
+  themeSaving.value = true;
+  errMsg.value = '';
+  try {
+    await feedbackOnChange(event, 'DefaultOk', value,
+      () => epoch === settingsFeedbackEpoch ? theme.value : null,
+      async () => {
+        await setTheme(value);
+        theme.value = getTheme();
+      });
+  } catch (error) {
+    theme.value = getTheme();
+    errMsg.value = '主题设置保存失败：' + (error as Error).message;
+  } finally { themeSaving.value = false; }
 }
 async function onWindowPlacementChange(event: MouseEvent, value: 'left' | 'right'): Promise<void> {
   if (windowPlacementBusy.value || windowPlacement.value === value) return;
@@ -1040,7 +1054,8 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
         ]"
         color="accent"
         full
-        @update:model-value="onThemeChange"
+        :disabled="themeSaving"
+        :commit="onThemeChange"
       />
     </section></div>
  <div class="setting-wallpaper"><section class="card background-settings-card" aria-label="动态壁纸">

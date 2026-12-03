@@ -2,10 +2,12 @@ import {normalizeMonitorOutput,switchMonitorHudTemplate} from '@/bridge/monitorH
 import {createMonitorOutputCoordinator} from '@/bridge/monitorOutputCoordinator';
 let preferences=normalizeMonitorOutput({enabled:true,output:'ymcc'});let applied='ymcc';const listeners=new Set<(p:any)=>void>();
 export const readMonitorOutputPreferences=async()=>structuredClone(preferences);
-const writeFixture:{nextSave?:()=>Promise<void>}={};
+const writeFixture:{nextSave?:()=>Promise<void>;nextApply?:()=>Promise<void>;mismatch?:boolean;writes:string[];applies:string[]}={writes:[],applies:[]};
 export const saveMonitorOutputPreferences=async(raw:any)=>{
+ writeFixture.writes.push(raw.output+':'+raw.rtssTemplate);
  const next=writeFixture.nextSave;
  if(next){delete writeFixture.nextSave;await next();}
+ if(writeFixture.mismatch){writeFixture.mismatch=false;return structuredClone(preferences);}
  preferences=normalizeMonitorOutput(raw);for(const fn of listeners)fn(structuredClone(preferences));(window as any).__monitorPreview={preferences:structuredClone(preferences),applied};return structuredClone(preferences);
 };
 export const onMonitorOutputPreferencesChanged=(fn:(p:any)=>void)=>{listeners.add(fn);return()=>listeners.delete(fn);};
@@ -15,7 +17,12 @@ export const publishMonitorHudAvailability=()=>{};
 export const onMonitorOutputApplying=(fn:(v:boolean)=>void)=>{fn(false);return()=>{};};
 export const onMonitorOutputApplied=()=>()=>{};
 const memoryCoordinator=createMonitorOutputCoordinator({capabilities:async()=>({steam:true,ymcc:true,ymccGlobal:true,ymccOwned:true}),ensureRtss:async()=>{},setSteam:async()=>({confirmed:true}),setRtss:async()=>({confirmed:true}),setYmcc:async()=>({confirmed:true})});
-export const monitorOutputCoordinator={async apply(raw:any){const result=await memoryCoordinator.apply(raw);applied=result.applied;(window as any).__monitorPreview={preferences:structuredClone(preferences),applied};return result;}};
+export const monitorOutputCoordinator={async apply(raw:any){
+ writeFixture.applies.push(raw.output+':'+raw.rtssTemplate);
+ const next=writeFixture.nextApply;
+ if(next){delete writeFixture.nextApply;await next();}
+ const result=await memoryCoordinator.apply(raw);applied=result.applied;(window as any).__monitorPreview={preferences:structuredClone(preferences),applied};return result;
+}};
 export const registerYmccHudOutputAdapter=()=>()=>{};
 export const updateMonitorOutputEnabled=async(enabled:boolean)=>{await saveMonitorOutputPreferences({...preferences,enabled});return monitorOutputCoordinator.apply(preferences);};
 

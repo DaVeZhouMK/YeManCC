@@ -162,6 +162,7 @@ async function diagnosticControlsFeedback(page,input,expected){
   assert.equal(await active(diagnostics),true);
 }
 async function settingsControlsFeedback(page,input,expected){
+  await themeSelectionFeedback(page,input,expected);
   const appearance=page.locator('[data-settings-section="appearance"]');
   const updates=page.locator('[data-settings-section="updates"]');
   const position=page.getByRole('group',{name:'窗口位置',exact:true});
@@ -1041,6 +1042,19 @@ async function shortcutEditorFeedback(page,input,expected){
   assert.deepEqual(await sounds(),expected('HideModal'));
   await parameter.focus();
   const before=await saved();
+  const trigger=editor.locator('.action-trigger-grid');
+  const press=trigger.getByRole('button',{name:'按下',exact:true});
+  const hold=trigger.getByRole('button',{name:'长按',exact:true});
+  await press.focus();assert.deepEqual(await input('confirm'),[]);
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await hold.evaluate(el=>document.activeElement===el),true);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.equal(await hold.getAttribute('aria-pressed'),'true');
+  await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  await press.tap();assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.equal(await press.getAttribute('aria-pressed'),'true');
+  assert.deepEqual(await saved(),before,'Trigger selection changes only the draft');
+  await parameter.focus();
   assert.deepEqual(await input('confirm'),expected('ToggleOff'));
   assert.equal((await saved()).revision,before.revision,'A draft toggle does not write');
 
@@ -1242,7 +1256,79 @@ async function radialEditorFeedback(page,input,expected){
   assert.deepEqual(await sounds(),expected('DefaultOk'));
   assert.equal((await saved()).holdMs,priorHold+50);
 }
+async function themeSelectionFeedback(page,input,expected){
+  const blue=page.getByRole('button',{name:'蓝黑',exact:true});
+  const red=page.getByRole('button',{name:'红黑',exact:true});
+  const yellow=page.getByRole('button',{name:'黄黑',exact:true});
+  const theme=()=>page.locator('html').getAttribute('data-theme');
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const arm=reply=>page.evaluate(reply=>Object.assign(window.__settingsFeedback,{themeReply:reply,hold:true}),reply);
+  const held=()=>page.waitForFunction(()=>typeof window.__settingsFeedback.release==='function');
+  const release=()=>page.evaluate(()=>window.__settingsFeedback.release());
+  await page.evaluate(()=>{window.__settingsFeedback.themeWrites=[];});
+  await blue.focus();
+  assert.deepEqual(await input('confirm'),[],'The current theme is not another commit');
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await red.evaluate(el=>document.activeElement===el),true);
+  await arm('match');
+  assert.deepEqual(await input('confirm'),[],'Selecting a theme cannot confirm before readback');
+  await held();assert.equal(await theme(),'blue-black');
+  await release();await page.waitForFunction(()=>document.documentElement.dataset.theme==='red-black');
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  for(const mode of ['fail','mismatch','match']){
+    await arm(mode);await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+    await yellow.tap();await held();assert.equal(await theme(),'red-black');assert.deepEqual(await sounds(),[]);
+    await release();await page.waitForFunction(()=>document.querySelector('[data-settings-section="appearance"][aria-pressed=true]')&&[...document.querySelectorAll('.seg-btn')].some(e=>e.textContent.trim()==='黄黑'&&!e.disabled));
+    assert.equal(await theme(),mode==='match'?'cyberpunk':'red-black');
+    assert.deepEqual(await sounds(),mode==='match'?expected('DefaultOk'):[]);
+  }
+  assert.deepEqual(await page.evaluate(()=>window.__settingsFeedback.themeWrites),['red-black','cyberpunk','cyberpunk','cyberpunk']);
+  await blue.tap();await page.waitForFunction(()=>document.documentElement.dataset.theme==='blue-black');
+  await page.evaluate(()=>{window.__settingsFeedback.themeWrites=undefined;});
+}
+async function monitorSelectionFeedback(page,input,expected){
+  const modes=page.locator('.monitor-overview-output-modes');
+  const manual=modes.getByRole('button',{name:'自定义监控',exact:true});
+  const rtss=modes.getByRole('button',{name:'RTSS监控',exact:true});
+  const simple=page.locator('.monitor-overview-rtss').getByRole('button',{name:'极端简单',exact:true});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const read=()=>page.evaluate(()=>({writes:window.__monitorWriteFixture.writes.slice(),applies:window.__monitorWriteFixture.applies.slice(),...window.__monitorPreview}));
+  const hold=ports=>page.evaluate(ports=>{for(const port of ports)window.__monitorWriteFixture['next'+port]=()=>new Promise((resolve,reject)=>{window['__releaseMonitor'+port]=ok=>{delete window['__releaseMonitor'+port];if(ok)resolve();else reject(Error('fixture rejected '+port));};});},ports);
+  const wait=port=>page.waitForFunction(port=>typeof window['__releaseMonitor'+port]==='function',port);
+  const release=(port,ok)=>page.evaluate(([p,ok])=>window['__releaseMonitor'+p](ok),[port,ok]);
+  await manual.focus();assert.deepEqual(await input('confirm'),[],'The current output is not a new operation');
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await rtss.evaluate(el=>document.activeElement===el),true);
+  await hold(['Save','Apply']);assert.deepEqual(await input('confirm'),[]);await wait('Save');
+  assert.equal((await read()).preferences.output,'ymcc');
+  await release('Save',true);await wait('Apply');assert.deepEqual(await sounds(),[]);
+  assert.equal((await read()).preferences.output,'rtss');
+  await release('Apply',true);await page.waitForFunction(()=>document.querySelector('.monitor-overview-rtss .seg-btn:enabled'));
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await clear();await hold(['Save','Apply']);await simple.tap();await wait('Save');assert.deepEqual(await sounds(),[]);
+  await release('Save',true);await wait('Apply');await release('Apply',false);
+  await page.locator('.monitor-overview-error').waitFor();assert.deepEqual(await sounds(),[]);
+  assert.equal((await read()).preferences.rtssTemplate,'J','Keep saved intent even if application failed');
+  assert.deepEqual((await read()).writes,['rtss:W','rtss:J']);
+  await clear();await simple.tap();await page.locator('.monitor-overview-error').waitFor({state:'hidden'});
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Retry applies the same saved intent without a second write');
+  await page.evaluate(()=>{window.__monitorWriteFixture.mismatch=true;});
+  await clear();await manual.tap();await page.locator('.monitor-overview-error').waitFor();
+  assert.deepEqual(await sounds(),[]);assert.deepEqual((await read()).applies,['rtss:W','rtss:J','rtss:J']);
+  assert.equal((await read()).preferences.output,'rtss');
+  await clear();await manual.tap();await page.locator('[data-monitor-edit]').waitFor();
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await hold(['Apply']);await clear();await rtss.tap();await wait('Apply');
+  await page.evaluate(()=>window.dispatchEvent(new Event('ipc:window.hidden')));
+  await release('Apply',true);await page.waitForFunction(()=>document.querySelector('.monitor-overview-rtss .seg-btn:enabled'));
+  assert.equal((await read()).applied,'rtss');
+  assert.deepEqual(await sounds(),[],'A retired presentation cannot announce a successful apply');
+  await page.evaluate(()=>{window.dispatchEvent(new Event('ipc:window.shown'));window.dispatchEvent(new Event('ipc:window.focus'));});
+  await manual.tap();await page.locator('[data-monitor-edit]').waitFor();
+}
 async function monitorEditorFeedback(page,input,expected){
+  await monitorSelectionFeedback(page,input,expected);
   const entry=page.locator('[data-monitor-edit]');
   const modal=page.getByRole('dialog',{name:'编辑自定义监控'});
   const viewport=modal.locator('[data-monitor-editor-viewport]');

@@ -55,7 +55,7 @@ if(steamMouseSeed==='standard'||steamMouseSeed==='legacy-steam')files.set(shortc
 const shortcutNativeState:Record<string,boolean>={enabled:true,bDoubleMinimize:true,tdpShortcut:true,fpsShortcut:true,killGame:true,openKeyboard:true,returnDesktop:true,mouseToggle:true,startDoubleF7:shortcutSeed!=='empty'};
 const shortcutFeedback = new URLSearchParams(location.search).get('shortcutFeedback') === '1';
 const settingsFeedback = new URLSearchParams(location.search).get('settingsFeedback') === '1'
- ? { placementWrites: [] as string[], accelWrites: 0, running: false,
+ ? { placementWrites: [] as string[], themeWrites: undefined as string[]|undefined, themeReply:'match', accelWrites: 0, running: false,
      policyFields: [] as string[][], latePolicyDelta: null as Record<string, unknown> | null,
      placementReply: 'match', accelReply: 'match', hold: false, release: null as (() => void) | null,
      deleteCalls: 0, deleteReply: 'match', exportCalls: 0, exportReply: 'match', logGateReply: 'match' }
@@ -367,6 +367,13 @@ export async function invoke(cmd:string,args:any={}){
   if(settingsFeedback){
    const submitted=JSON.parse(args.content);
    const placement=submitted.ui?.windowPlacement;
+   const theme=submitted.ui?.theme;
+   if(settingsFeedback.themeWrites&&theme!==args.baseline?.ui?.theme){
+    settingsFeedback.themeWrites.push(theme);
+    await holdSettingsFeedback();
+    if(settingsFeedback.themeReply==='fail')return {ok:false,content:''};
+    if(settingsFeedback.themeReply==='mismatch')return {ok:true,content:files.get(args.path)||JSON.stringify(args.baseline)};
+   }
    const desiredPolicy=submitted.ui?.keyFeedback;
    if(desiredPolicy&&JSON.stringify(desiredPolicy)!==JSON.stringify(args.baseline?.ui?.keyFeedback)){
     const prior=args.baseline?.ui?.keyFeedback||{};

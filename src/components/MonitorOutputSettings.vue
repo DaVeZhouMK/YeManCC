@@ -18,6 +18,7 @@ import { prepareHudUnderlayFile } from '@/bridge/monitorHudUnderlayImport';
 import { pickNativeHudUnderlayFile } from '@/bridge/monitorHudUnderlayPicker';
 import { isNativeRuntime } from '@/bridge/ipc';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { HUD_DEFAULT_TEMPLATE_SCALES, HUD_TEXT_SCALE_MAX, HUD_TEMPLATES, switchMonitorHudTemplate, resetMonitorHudTemplate, type HudTemplateId, HUD_CROSSHAIRS, HUD_VISIBILITIES, HUD_UNDERLAY_PRESETS, type HudUnderlayPreset, HUD_DATA_PRESETS, hudDataPresetFields, type HudDataPresetId, hudMetricControlLabel, HUD_METRICS, HUD_LAYOUTS, HUD_FONTS, HUD_FPS_FONTS, isHorizontalHudLayout, isVerticalHudLayout, selectableMonitorOutput, monitorOutputChoice, RTSS_MONITOR_TEMPLATES, MONITOR_OUTPUTS, makeHudFixture, hudFromUniformSnapshot, normalizeMonitorOutput, type HudMetricId, type HudAppearance, type HudLayout, type HudData } from '@/bridge/monitorHudModel';
 import { readMonitorOutputPreferences, saveMonitorOutputPreferences, onMonitorOutputPreferencesChanged, readMonitorOutputRuntime, monitorOutputCoordinator, onMonitorHudAvailability } from '@/bridge/monitorOutput';
 import { setRtssZoom } from '@/bridge/yeman';
@@ -29,7 +30,8 @@ import { createHudAgeLease } from '@/bridge/monitorHudFreshness';
 const emit=defineEmits<{(event:'close',origin:KeyFeedbackScope|null):void;(event:'edit',origin:KeyFeedbackScope|null):void;(event:'ready'):void}>();
 const props = withDefaults(defineProps<{ previewOnly?: boolean; overviewOnly?: boolean; editorVariant?:'a'|'b'|'c' }>(), { previewOnly: false, editorVariant:'a' });
 const prefs = reactive(normalizeMonitorOutput());
-const loading = ref(true), busy = ref(false), status = ref('读取监控配置…'), failed = ref(false);
+const loading = ref(true), editBusy = ref(false), outputChoiceBusy = ref(false), status = ref('读取监控配置…'), failed = ref(false);
+const busy = computed(() => editBusy.value || outputChoiceBusy.value);
 const applied = ref<AppliedMonitorOutput>('unknown'), backend = ref(false), ymccAvailable = ref(false);
 const editorElement=ref<HTMLElement|null>(null),editorHeight=ref(0);
 let editorResize:ResizeObserver|null=null,editorFitFrame:number|null=null;
@@ -141,29 +143,76 @@ function save(snapshot = normalizeMonitorOutput(prefs)) {
   const result = saveQueue.then(() => saveMonitorOutputPreferences(snapshot)); saveQueue = result.catch(() => {});
   return result.catch(error => { const message = '保存失败：' + String(error); if (active) { status.value = message; failed.value = true; } throw Error(message); });
 }
+async function applyMonitorOutput(snapshot: MonitorOutputPreferences) {
+  const result = await monitorOutputCoordinator.apply(snapshot);
+  if (active && (result.ok || result.phase !== 'preflight')) applied.value = result.applied;
+  if (!result.ok) throw Error(result.reason);
+  if (active) { backend.value = true; failed.value = false; status.value = ''; }
+}
 const liveEdits = createMonitorLiveEdits({
   snapshot: () => normalizeMonitorOutput(prefs),
   async save(snapshot) { return { saved: await save(snapshot) }; },
-  async apply(snapshot) {
-    const result = await monitorOutputCoordinator.apply(snapshot);
-    if (active && (result.ok || result.phase !== 'preflight')) applied.value = result.applied;
-    if (!result.ok) throw Error(result.reason);
-    if (active) { backend.value = true; failed.value = false; status.value = ''; }
-  },
+  apply: applyMonitorOutput,
   async steam() { /* Native Steam appearance has no user entry. */ },
   async rtss(snapshot) { if (snapshot.output === 'rtss') await setRtssZoom(Math.round(snapshot.rtssScale / 20)); },
-  busy: value => { if (active) busy.value = value; },
+  busy: value => { editBusy.value = value; },
   failure: error => { if (active) { status.value = String(error instanceof Error ? error.message : error); failed.value = true; } },
   timer: (callback, delay) => window.setTimeout(callback, delay), clearTimer: handle => window.clearTimeout(handle as number),
 });
 function persist(output = false, immediate = false, confirmation?: MonitorEditConfirmation<MonitorOutputPreferences>) {
   ++readEpoch; failed.value = false; liveEdits.request({ preferences: true, output, immediate, confirmation });
 }
-function choose(value: string) {
-  if (value === 'rtss') prefs.output = 'rtss';
-  else if (value === 'desktop') { prefs.output = 'ymcc'; prefs.ymccCarrier = 'desktop'; }
-  else return;
-  persist(true, true);
+let outputChoiceWork: Promise<void> | undefined;
+function commitOutputChoice(event: MouseEvent, matches: (value: MonitorOutputPreferences) => boolean,
+  update: (value: MonitorOutputPreferences) => void) {
+  if (!active || loading.value || busy.value || (matches(prefs) && !failed.value)) return;
+  const work = applyOutputChoice(event, matches, update).finally(() => {
+    if (outputChoiceWork === work) outputChoiceWork = undefined;
+  });
+  outputChoiceWork = work;
+  return work;
+}
+async function applyOutputChoice(event: MouseEvent, matches: (value: MonitorOutputPreferences) => boolean,
+  update: (value: MonitorOutputPreferences) => void) {
+  const epoch = feedbackEpoch;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const target = event.currentTarget as HTMLElement;
+  outputChoiceBusy.value = true;
+  failed.value = false;
+  try {
+    await liveEdits.flush();
+    if (!active || epoch !== feedbackEpoch) return;
+    const requested = normalizeMonitorOutput(prefs);
+    const changed = !matches(requested);
+    update(requested);
+    const saved = changed ? await save(requested) : requested;
+    if (!matches(saved)) throw Error('监控设置保存回读不一致');
+    // A failed apply must keep the acknowledged preference available for retry.
+    if (active && epoch === feedbackEpoch && changed) update(prefs);
+    await applyMonitorOutput(saved);
+  } catch (error) {
+    if (active && epoch === feedbackEpoch) {
+      status.value = String(error instanceof Error ? error.message : error);
+      failed.value = true;
+    }
+    return;
+  } finally { outputChoiceBusy.value = false; }
+  if (!origin) return;
+  await nextTick();
+  if (!active || epoch !== feedbackEpoch || !matches(prefs) || !target.isConnected || !isControlAvailable(target)) return;
+  const modal = topGamepadModal(document);
+  if (!modal || modal.contains(target)) sendKeyFeedback('DefaultOk', target, origin);
+}
+function choose(value: string | number, event: MouseEvent) {
+  if (value !== 'rtss' && value !== 'desktop') return;
+  return commitOutputChoice(event, p => value === 'rtss' ? p.output === 'rtss' : p.output === 'ymcc' && p.ymccCarrier === 'desktop', p => {
+    p.output = value === 'rtss' ? 'rtss' : 'ymcc';
+    if (value === 'desktop') p.ymccCarrier = 'desktop';
+  });
+}
+function chooseRtssTemplate(value: string | number, event: MouseEvent) {
+  if (prefs.output !== 'rtss' || (value !== 'W' && value !== 'L' && value !== 'J')) return;
+  return commitOutputChoice(event, p => p.output === 'rtss' && p.rtssTemplate === value, p => { p.rtssTemplate = value; });
 }
 function chooseVisibility(value: string | number) {
   const mode = HUD_VISIBILITIES.find(item => item.value === value)?.value;
@@ -328,6 +377,7 @@ function field(id: HudMetricId, value: boolean, accepted: () => void) {
 }
 function appearance(key: keyof Omit<HudAppearance, 'layout'>, value: number, immediate = false) { (prefs.ymcc[key] as number) = value; persist(false, immediate); }
 function rtssCommit(value: number, immediate = true) {
+  if (outputChoiceBusy.value) return;
   prefs.rtssScale = value; ++readEpoch; failed.value = false; liveEdits.request({ preferences: true, rtss: true, immediate });
 }
 const offPlacementPreferences=onMonitorOutputPreferencesChanged(value=>{
@@ -358,20 +408,20 @@ onMounted(() => { window.addEventListener('gp:page-command',templatePictureNavig
 onActivated(() => { if (!active) { active = true; observeEditorViewport(); startSnapshotView(); void refresh(); } else void nextTick(scheduleEditorFit); });
 onDeactivated(() => { void liveEdits.flush(); active = false; ++readEpoch; ++feedbackEpoch; stopEditorViewport(); stopSnapshotView(); });
 onUnmounted(() => { window.removeEventListener('gp:page-command',templatePictureNavigation);stopEditorViewport();offPlacementPreferences(); offHudAvailability?.(); offHudAvailability = null; active = false; ++readEpoch; stopSnapshotView(); void liveEdits.dispose(); });
-async function flushEdits(){ await liveEdits.flush(); await saveQueue; if(failed.value)throw Error(status.value); }
+async function flushEdits(){ await outputChoiceWork; await liveEdits.flush(); await saveQueue; if(failed.value)throw Error(status.value); }
 defineExpose({ flushEdits });
 </script>
 <template>
 <div v-if="overviewOnly" ref="editorElement" class="monitor-overview" :style="editorHeight?{height:editorHeight+'px'}:undefined" data-gp-scope="monitor-output" data-gp-spatial="nearest">
  <section class="monitor-overview-output" aria-label="监控输出">
   <h3 class="monitor-overview-heading"><InlineIcon name="monitor"/>监控输出</h3>
-  <SegButton class="monitor-overview-output-modes" :model-value="monitorOutputChoice(prefs)" :options="MONITOR_OUTPUTS" color="accent" full :disabled="loading||busy" :gp-row="0" @update:model-value="v=>choose(String(v))" />
+  <SegButton class="monitor-overview-output-modes" :model-value="monitorOutputChoice(prefs)" :options="MONITOR_OUTPUTS" color="accent" full :disabled="loading||busy" :gp-row="0" :commit="choose" />
   <div class="monitor-overview-controls"><Toggle :model-value="prefs.enabled" label="显示监控" :disabled="loading||busy" :gp-row="1" :gp-col="0" :commit="enabled"/><Toggle :model-value="prefs.popupEnabled" label="弹出提示" :disabled="loading||busy" :gp-row="1" :gp-col="1" :commit="popupEnabled"/><Toggle :model-value="prefs.mouseStatusEnabled" label="鼠标状态" :disabled="loading||busy" :gp-row="1" :gp-col="2" :commit="mouseStatusEnabled"/></div>
   <div v-if="prefs.output==='ymcc'" class="monitor-top-choices monitor-overview-choices">
    <label class="monitor-overview-visibility"><span>监控出现</span><Dropdown :model-value="prefs.ymcc.visibility??'always'" :options="HUD_VISIBILITIES" aria-label="监控出现" color="accent" :disabled="loading||busy" :gp-row="2" :gp-col="0" @update:model-value="chooseVisibility"/></label>
    <label class="monitor-overview-crosshair"><span class="monitor-crosshair-label">屏幕准星<span class="monitor-crosshair-swatch"><MonitorCrosshair :kind="prefs.ymcc.crosshair ?? 'none'" /></span></span><Dropdown :model-value="prefs.ymcc.crosshair ?? 'none'" :options="HUD_CROSSHAIRS" aria-label="屏幕准星" color="accent" :disabled="loading || busy" :gp-row="2" :gp-col="1" @update:model-value="chooseCrosshair" /></label>
   </div>
-  <section v-if="prefs.output==='rtss'" class="monitor-overview-rtss"><h3>RTSS 模板与大小</h3><SegButton :model-value="prefs.rtssTemplate" :options="RTSS_MONITOR_TEMPLATES" color="accent" full :disabled="loading||busy" @update:model-value="v=>{prefs.rtssTemplate=v as any;persist(true,true)}"/><Slider :model-value="prefs.rtssScale" :min="20" :max="240" :step="20" :accelerate="false" label="监控大小" unit="%" :disabled="loading||busy" @update:model-value="v=>rtssCommit(v,false)" @commit="rtssCommit"/></section>
+  <section v-if="prefs.output==='rtss'" class="monitor-overview-rtss"><h3>RTSS 模板与大小</h3><SegButton :model-value="prefs.rtssTemplate" :options="RTSS_MONITOR_TEMPLATES" color="accent" full :disabled="loading||busy" :commit="chooseRtssTemplate"/><Slider :model-value="prefs.rtssScale" :min="20" :max="240" :step="20" :accelerate="false" label="监控大小" unit="%" :disabled="loading||busy" @update:model-value="v=>rtssCommit(v,false)" @commit="rtssCommit"/></section>
   <p v-if="failed" class="monitor-overview-error" role="alert">{{status}}</p>
  </section>
  <template v-if="prefs.output==='ymcc'">
@@ -426,7 +476,7 @@ defineExpose({ flushEdits });
       <p v-if="failed" class="monitor-feedback monitor-feedback--failed" role="alert">{{ status }}</p>
     </section><div v-if="prefs.output==='rtss'"><section class="card rtss-output-card">
       <h3 class="card-title">RTSS 模板与大小</h3>
-      <SegButton :model-value="prefs.rtssTemplate" :options="RTSS_MONITOR_TEMPLATES" color="accent" full :disabled="loading || busy" gp-row="2" @update:model-value="v => { prefs.rtssTemplate = v as any; persist(true, true); }" />
+      <SegButton :model-value="prefs.rtssTemplate" :options="RTSS_MONITOR_TEMPLATES" color="accent" full :disabled="loading || busy" gp-row="2" :commit="chooseRtssTemplate" />
       <div class="monitor-slider-stack"><Slider :model-value="prefs.rtssScale" :min="20" :max="240" :step="20" :accelerate="false" label="监控大小" unit="%" :disabled="loading || busy" :gp-row="4" @update:model-value="v => rtssCommit(v, false)" @commit="rtssCommit" /></div>
     </section></div></template><template #appearance><section class="card appearance-card">
           <h3 class="card-title">{{ editingTemplate }}模板 外观</h3>

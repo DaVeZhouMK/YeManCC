@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { nextTick } from 'vue';
+import { feedbackOnChange } from '@/bridge/keyFeedback';
 interface Opt {
   value: string | number;
   label: string;
@@ -21,7 +23,11 @@ const emit = defineEmits<{ (e: 'update:modelValue', v: string | number): void }>
 function pick(v: string | number, event: MouseEvent) {
   if (props.disabled) return;
   if (props.commit) return props.commit(v, event);
-  emit('update:modelValue', v);
+  if (v === props.modelValue) return;
+  return feedbackOnChange(event, 'DefaultOk', v, () => props.modelValue, async () => {
+    emit('update:modelValue', v);
+    await nextTick();
+  });
 }
 const accentVar = props.color === 'dc' ? 'var(--dc-accent)' : 'var(--accent)';
 </script>
@@ -37,7 +43,8 @@ const accentVar = props.color === 'dc' ? 'var(--dc-accent)' : 'var(--accent)';
       :disabled="disabled"
       :data-gp-row="gpRow"
       :data-gp-col="gpRow == null ? undefined : Number(gpColStart ?? 0) + i"
-      :data-key-feedback-own-cue="commit ? '' : undefined"
+      :aria-pressed="o.value === modelValue"
+      data-key-feedback-own-cue
       @click="pick(o.value, $event)"
     >
       <span class="seg-main">{{ o.label }}</span>

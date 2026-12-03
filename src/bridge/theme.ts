@@ -14,8 +14,9 @@ export function getTheme(): ThemeName {
   return readTheme();
 }
 
-export function setTheme(theme: ThemeName): void {
-  void setUiSettings({ theme });
+export async function setTheme(theme: ThemeName): Promise<void> {
+  await setUiSettings({ theme });
+  if (readTheme() !== theme) throw new Error('主题保存回读不一致');
   applyTheme(theme);
   window.dispatchEvent(new CustomEvent('theme:changed', { detail: { theme } }));
 }
