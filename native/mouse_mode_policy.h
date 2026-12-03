@@ -84,6 +84,7 @@ struct Deps {
  std::function<void()> desktopSample;
  std::function<std::chrono::steady_clock::time_point()> desktopDeadline;
  std::function<bool(const Context&,const std::function<bool()>&)> desktopFocus{};
+ std::function<bool(const Context&)> desktopFocusGap{};
 };
 class Runtime {
  struct RequestGuard {
@@ -136,10 +137,14 @@ class Runtime {
     if(guard&&guard->expired.load()){settled=revision.load();cv.notify_all();continue;}
    }
    const auto context=deps.observe();
-   // A foreground HWND can temporarily be NULL during activation. Retain only
-   // the last admitted state for a bounded transition; this never enables from
-   // an unknown foreground. Real windows, explicit OFF and SD bypass the hold.
-   if(m!=Mode::Off&&!context.window&&!context.steam&&!context.desktopOnly&&!first){
+   // Legacy providers retain their existing activation grace. YMCC can use it
+   // only after retiring output, to avoid clearing the pointer continuation.
+   const bool nullForeground=m!=Mode::Off&&!context.window&&!context.steam&&!first;
+   const bool retiredDesktop=nullForeground&&context.desktopOnly&&!context.ymcc&&context.powerReady&&
+     !context.physicalDeck&&context.desktopDeckKnown&&!context.gameRunning&&!context.game&&
+     !guard&&!forced.load()&&confirmedState.value("on",false)&&confirmedState.value("backend",std::string{})=="ymcc"&&
+     deps.desktopFocusGap&&deps.desktopFocusGap(previous);
+   if(nullForeground&&(!context.desktopOnly||retiredDesktop)){
     const auto now=std::chrono::steady_clock::now();
     if(unknownSince==std::chrono::steady_clock::time_point{})unknownSince=now;
     const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-unknownSince).count();

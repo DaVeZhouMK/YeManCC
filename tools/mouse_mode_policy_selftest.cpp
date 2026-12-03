@@ -3,6 +3,7 @@
 #include "mouse_mode_foreground_rules.h"
 #include "mouse_mode_application_rules.h"
 #include "desktop_mouse_deck_proof.h"
+#include <array>
 #include <iostream>
 #include <future>
 #include <vector>
@@ -422,12 +423,66 @@ static void desktopFocusCases(){
  need(!routing.load()&&rebinds.load()==1&&!runtime.state().value("on",true),"YMCC presentation never invokes desktop rebind");
 }
 
+static void desktopFocusGapCases(){
+ std::mutex mx;
+ Context foreground{1,10,100,true,false,false};
+ foreground.desktopOnly=foreground.identityKnown=foreground.classificationKnown=true;
+ const auto desktop=foreground;
+ Context gap;gap.desktopOnly=true;
+ std::atomic<unsigned> applies{0},offCalls{0},rebinds{0},gapChecks{0};
+ std::atomic<bool> routing{false},retired{false};
+ Runtime runtime;
+ const auto receipt=[](bool on){return Json{{"ok",true},{"on",on},{"stateKnown",true},{"controlAllowed",true},{"backend","ymcc"}};};
+ const auto move=[&](const Context& next,bool hasContinuation){
+  {std::lock_guard lock(mx);foreground=next;routing=false;retired=hasContinuation;}
+  runtime.wake();
+ };
+ runtime.start({[&]{std::lock_guard lock(mx);return foreground;},[&](bool on,const auto& current){
+   if(!current())return Json::object();
+   ++applies;if(!on)++offCalls;
+   retired=false;routing=on;return receipt(on);
+ },[&]{retired=false;routing=false;return receipt(false);},{},
+ [&](const Json& state){return state.value("on",false)==routing.load();},{},{},{},
+ [&](const Context&,const auto& current){
+   if(!current()||!retired.exchange(false))return false;
+   ++rebinds;routing=true;return true;
+ },[&](const Context&){++gapChecks;return retired.load()&&!routing.load();}},Mode::Off);
+ need(runtime.set(Mode::Auto).value("on",false),"desktop before an activation gap");
+ move(gap,true);
+ need(until([&]{return gapChecks.load()||offCalls.load();})&&gapChecks.load()&&!offCalls.load()&&!routing.load(),
+      "temporary null desktop foreground retires output without discarding the continuation");
+ auto next=desktop;++next.window;
+ const auto settledOnNext=[&]{
+  const auto state=runtime.state();
+  return routing.load()&&!state.value("pending",true)&&state.value("on",false)&&
+      state.value("foregroundWindow",std::string{})==std::to_string(next.window);
+ };
+ move(next,true);
+ need(until(settledOnNext)&&rebinds.load()==1&&applies.load()==1,
+      "fresh desktop after the gap resumes without provider restart");
+
+ for(const auto& interruption:std::array<Context,3>{[&]{auto c=gap;c.ymcc=true;return c;}(),
+       [&]{auto c=next;c.gameRunning=true;return c;}(),[&]{auto c=gap;c.powerReady=false;return c;}()}){
+  const auto oldChecks=gapChecks.load(),oldOff=offCalls.load();
+  move(gap,true);need(until([&]{return gapChecks.load()>oldChecks;}),"activation gap enters bounded deferral");
+  move(interruption,true);
+  need(until([&]{return offCalls.load()>oldOff;})&&!routing.load()&&rebinds.load()==1,
+       "overlay, game and sleep decisions preempt a deferred desktop handoff");
+  need(runtime.set(Mode::Auto).value("on",true)==false,"explicit request cannot enable an interrupted handoff");
+  move(next,false);need(until(settledOnNext),"qualified desktop after preemption starts afresh");
+ }
+ const auto oldChecks=gapChecks.load(),oldOff=offCalls.load();
+ move(gap,true);need(until([&]{return gapChecks.load()>oldChecks;}),"long gap starts deferral at a retired feed");
+ need(until([&]{return offCalls.load()>oldOff;})&&!routing.load()&&!retired.load(),"persistent null foreground settles OFF");
+}
+
 int main(int argc,char** argv){try{
  if(argc!=1){
   if(argc!=3||std::string(argv[1])!="--selected")throw std::runtime_error("unknown-mouse-policy-selection");
   const std::string selection=argv[2],prefix="release-retry:";
   if(selection=="desktop-focus"){
    desktopFocusCases();
+   desktopFocusGapCases();
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
   }
   if(selection!="release-retry"&&(selection.rfind(prefix,0)!=0||selection.size()==prefix.size()))throw std::runtime_error("unknown-mouse-policy-selection");

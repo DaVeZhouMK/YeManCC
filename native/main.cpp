@@ -69839,6 +69839,21 @@ static bool desktopMouseCurrent() {
         g_desktopMouseDeckProof.state(now)==ymcc::desktopMouse::DeckState::Clear;
 }
 
+static bool desktopMouseFocusGap(const ymcc::mousePolicy::Context& previous) {
+    if(!g_desktopMouseBackendSelected.load(std::memory_order_acquire)||g_mousePolicyMode.load(std::memory_order_acquire)==0||
+       g_desktopMouseFeeding.load(std::memory_order_acquire)||g_desktopMouseReleaseOwed||GetForegroundWindow())return false;
+    ymcc::sleeppower::SharedPowerV1 power;
+    if(!captureSharedPowerLifecycle(power))return false;
+    const auto now=GetTickCount64();
+    const auto inventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
+    const auto game=g_gameValveObservation.load(std::memory_order_acquire);
+    return desktopMouseFocusCanResume(g_desktopMouseFocusResume,previous,power.generation,now)&&
+        now>=g_desktopMouseSummonUntil.load(std::memory_order_acquire)&&
+        g_desktopMouseDeckProof.state(now)==ymcc::desktopMouse::DeckState::Clear&&
+        previous.rulesEpoch==g_gameRulesEpoch.load(std::memory_order_acquire)&&previous.desktopInventory==inventory&&
+        desktopMouseGameClear(game.get(),now,previous.rulesEpoch,power.generation,inventory);
+}
+
 // A focus-only retirement already settled the old buttons. Rebind movement
 // on the policy worker without the cold provider delay or process discovery.
 static bool desktopMouseRebindFocus(const ymcc::mousePolicy::Context& c,const std::function<bool()>& current) {
@@ -70649,7 +70664,7 @@ static void mousePolicyStart() {
         if(receipt.value("backend",std::string{})!=backend)return false;
         if(backend!="ymcc")return !mouseModeSteamDeckBlocked();
         return !receipt.value("on",false)||(g_desktopMouseFeeding.load(std::memory_order_acquire)&&desktopMouseCurrent());
-      },{},&desktopMousePump,&desktopMouseDeadline,&desktopMouseRebindFocus},g_mousePolicyMode.load()==1?ymcc::mousePolicy::Mode::Auto:g_mousePolicyMode.load()==2?ymcc::mousePolicy::Mode::On:ymcc::mousePolicy::Mode::Off);
+      },{},&desktopMousePump,&desktopMouseDeadline,&desktopMouseRebindFocus,&desktopMouseFocusGap},g_mousePolicyMode.load()==1?ymcc::mousePolicy::Mode::Auto:g_mousePolicyMode.load()==2?ymcc::mousePolicy::Mode::On:ymcc::mousePolicy::Mode::Off);
     g_mouseForegroundHook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,mousePolicyForegroundEvent,0,0,WINEVENT_OUTOFCONTEXT);
     g_mouseCursorHook=SetWinEventHook(EVENT_OBJECT_SHOW,EVENT_OBJECT_HIDE,nullptr,desktopMouseCursorEvent,0,0,WINEVENT_OUTOFCONTEXT);
     g_desktopMouseCursorEvents.store(g_mouseCursorHook!=nullptr,std::memory_order_relaxed);

@@ -665,9 +665,24 @@ int main(){
             g_xinputPads[1].wButtons=button;step();
         }
         const auto beforeFocus=injected.size();
+        verify(!desktopMouseFocusGap(g_desktopMouseContext),"a live desktop feed cannot use activation-gap deferral");
+        const auto beforeGap=g_desktopMouseContext;
+        observedWindow=0;desktopMouseFocusBoundary();desktopMousePump();
+        verify(injected.size()==beforeFocus+1&&injected.back().kind==Event::Up&&!g_desktopMouseFeeding&&desktopMouseFocusGap(beforeGap),
+            "null foreground releases the held button before deferring pointer state");
+        const auto duringGap=injected.size();
+        const auto gapMoves=moves;
+        step();step();
+        verify(desktopMouseFocusGap(beforeGap)&&injected.size()==duringGap&&moves==gapMoves,
+            "the activation gap never sends new motion or downs");
+        sleepCurrent=false;verify(!desktopMouseFocusGap(beforeGap),"revoked power aborts an activation gap");sleepCurrent=true;
+        auto activeGame=noGame;activeGame.game.pid=55;publish(activeGame);
+        verify(!desktopMouseFocusGap(beforeGap),"a positive game aborts an activation gap");publish(noGame);
+        g_desktopMouseSummonUntil=modeledTick+100;
+        verify(!desktopMouseFocusGap(beforeGap),"summon aborts an activation gap");g_desktopMouseSummonUntil=0;
         observedWindow=11;hitRoot=hwnd(11);desktopMouseFocusBoundary();desktopMousePump();
-        verify(injected.size()==beforeFocus+1&&injected.back().kind==Event::Up&&!g_desktopMouseFeeding,
-            "an Explorer foreground change settles the old held click before admitting the new window");
+        verify(injected.size()==duringGap&&!g_desktopMouseFeeding&&!desktopMouseFocusGap(beforeGap),
+            "a real foreground exits deferral without replaying the old click");
         auto next=previousContext;
         next.window=observedWindow;next.pid=observedPid;
         next.desktopBoundary=g_desktopMouseBoundary.load();next.desktopSafety=g_desktopMouseSafety.load();
