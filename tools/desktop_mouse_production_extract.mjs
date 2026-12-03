@@ -7,8 +7,11 @@ const [out,source=path.join(import.meta.dirname,'../native/main.cpp')]=process.a
 assert.ok(out,'Expected generated include path');
 const text=fs.readFileSync(source,'utf8');
 const functions=['desktopMouseBoundary','nativeValveStoreObservation','desktopMousePhysicalFrame','desktopMouseOfferInput','desktopMouseDisarm',
-  'desktopMouseGameClear','desktopMouseSourceKnownAbsent','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseCurrent','desktopMouseWindowPermitted','desktopMouseMenuApproach',
+  'desktopMouseGameClear','desktopMouseGameStartupHint','desktopMouseSourceKnownAbsent','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseCurrent','desktopMouseWindowPermitted','desktopMouseMenuApproach',
   'desktopMouseSourceCurrent','desktopMouseCursorVisible','desktopMousePopup','desktopMouseDispatch','desktopMouseSilenceRemainingMs','desktopMouseDeadline','desktopMousePump'];
 const definitions=functions.map(name=>extract(text,name));
+const inventory=fs.readFileSync(path.join(path.dirname(source),'game_process_inventory.h'),'utf8');
+const revoke=extract(inventory,'invalidateIfCurrent');
+definitions.unshift({...revoke,code:`namespace ymcc::gameInventory {\n${revoke.code}\n}`});
 fs.writeFileSync(out,definitions.map(fn=>fn.code).join('\n'),{flag:'wx'});
 console.log(JSON.stringify(definitions.map(({symbol,sha256})=>({symbol,sha256}))));
