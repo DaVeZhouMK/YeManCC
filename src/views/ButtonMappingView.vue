@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { captureKeyFeedbackPopupActivation, feedbackOnChange, feedbackOnGamepadReturn, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackPopupActivation, feedbackOnChange, feedbackOnGamepadReturn, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 // [AI:USER:CONTROLLER] 选择SteamDeck/PS5/Xbox→请求对应虚拟输出；关闭虚拟手柄→结束虚拟输出、返回本机手柄并停止相关体感联动。
 // 切换、唤醒与退出不能留下旧输出继续响应；未确认恢复时须如实显示，保存选择不等于运行成功。
 // 切页/重新进入不是新的开启动作；公用与当前游戏专属分别编辑，外置优先是独立选择。
@@ -44,8 +44,10 @@ import { acceptVirtualOutputRuntime, externalControllerPriorityPresentation, vir
 const basePersonaOptions = CONTROLLER_PERSONA_OPTIONS;
 type ControllerPage = 'controller' | 'calibration' | 'feedback';
 const controllerPage = ref<ControllerPage>('controller');
+let personaPresentation = 0;
 const controllerPages = [{id:'controller',title:'控制器',icon:'gamepad'}, {id:'calibration',title:'校对',icon:'calibration-steam'}, {id:'feedback',title:'灯光震动',icon:'volume'}] as const;
 function selectControllerPage(page: ControllerPage): void {
+  if (controllerPage.value !== page) ++personaPresentation;
   controllerPage.value = page;
   void nextTick(() => controllerRoot.value?.closest('.app-content')?.scrollTo({top:0}));
 }
@@ -435,7 +437,7 @@ async function saveExternalPriority(): Promise<void> {
     await loadTarget().catch(() => undefined);
   } finally { externalPriorityBusy.value = false; }
 }
-async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona): Promise<void> {   // 批112
+async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, accepted?: () => void): Promise<void> {   // 批112
   refreshTargetWait();
   if (gameLocked.value || !snapshot.value || externalPriorityBusy.value || frontendIsolationBusy.value || profileRemovalBusy.value) return;
   if (targetBusy.value || startProtectionLocked.value) return;
@@ -493,6 +495,10 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona):
     if (cleared?.startProtection) acceptStartProtection(cleared.startProtection);
     if (cleared?.ok === false) return;
     shortcutRuntime.value = null;
+    const matchesSelection = (input: InputSettingsSnapshot) => input.outputTarget?.persona === nextPersona &&
+      (input.outputTarget?.buttonMappingEnabled === true) === nextEnabled;
+    if (accepted && cleared?.ok === true && matchesSelection(result.value) && matchesSelection(committedEditor.input) &&
+      persona.value === nextPersona && targetEnabled.value === nextEnabled) accepted();
     // S4 常驻（2026-09-15 用户定案）：关闭开关 = 停写不拆（虚拟设备保持
     // 存活、身份不变、物理手柄持续隐藏）；仅切回「本机手柄」才真正拆除解隐。
     // 2026-09-27 用户裁决：状态行整行移除，保存结果不再回显文案。
@@ -504,16 +510,30 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona):
 // 用户裁决（2026-09-16）：删除「启用虚拟手柄」开关——「本机手柄」即关闭态，
 // 由输出控制器按钮直接控制（选中即启用，选回本机手柄即关闭/拆塔解隐）。
 // 原 onTargetEnabled 已随之删除。
-function onPersona(value: string | number): void {
+function onPersona(value: string | number, event?: MouseEvent): void {
   refreshTargetWait();
   if (gameLocked.value || externalPriorityBusy.value || frontendIsolationBusy.value || profileRemovalBusy.value) return;
   const next = isControllerPersona(value) ? value : 'disabled';   // 批112
   if (targetBusy.value || startProtectionLocked.value) return;
   if (controllerTargetSelectionError(next)) return;
+  const enabled = next !== 'disabled';
+  // Reselecting can still clear a runtime override. It is not a new selection cue.
+  const changed = (next !== persona.value || enabled !== targetEnabled.value) &&
+    (next !== displayPersona.value || enabled !== displayTargetEnabled.value);
+  const origin = changed && event ? captureKeyFeedbackPopupActivation(event) : null;
+  const button = event?.currentTarget as HTMLButtonElement | undefined;
+  const presentation = personaPresentation;
   // 2026-09-30 用户裁决：切到 SteamDeck 虚拟手柄时鼠标交给 Steam，JoyXoff 若在跑
   // 强行关掉（存在才关）；顶部专属菜单里切同一人格时走同一处理。
   if (next === 'steamdeck') void closeJoyxoffIfRunning().catch(() => undefined);
-  void saveTarget(next !== 'disabled', next);
+  void saveTarget(enabled, next, origin && button ? () => {
+    if (!controllerActive || presentation !== personaPresentation || controllerPage.value !== 'controller' ||
+      editorOpen.value || profileRemoval.value || !controllerRoot.value?.contains(button) ||
+      !button.getClientRects().length || getComputedStyle(button).visibility !== 'visible') return;
+    const covered = Array.from(document.querySelectorAll<HTMLElement>('[data-gp-modal], [role="listbox"]'))
+      .some(layer => !layer.contains(button) && layer.getClientRects().length > 0 && getComputedStyle(layer).visibility === 'visible');
+    if (!covered) sendKeyFeedback('DefaultOk', button, origin);
+  } : undefined);
 }
 onMounted(() => {
   channelStatusMounted = true;
@@ -623,7 +643,7 @@ onBeforeUnmount(() => {
 onActivated(() => { controllerActive=true; observeShortcutRuntime(); setGyroTelemetryInterest(physicalGyroSupported, true); refreshTargetWait(); void loadTarget().catch(() => undefined); if (channelWasInactive) { channelWasInactive=false; void readPhysicalChannelCapabilities(); } });
 // The controller page is cached by KeepAlive. Do not leave a Teleport-ed
 // modal visible after navigating to another page.
-onDeactivated(() => { controllerActive=false; setGyroTelemetryInterest(physicalGyroSupported, false); channelWasInactive=true; retireChannelRead(); releaseShortcutRuntime(); observedOemKeys.value=[]; physicalGyroSupported.value=null; ++profileRemovalEpoch; editorOpen.value=false; profileRemoval.value=null; });
+onDeactivated(() => { controllerActive=false; ++personaPresentation; setGyroTelemetryInterest(physicalGyroSupported, false); channelWasInactive=true; retireChannelRead(); releaseShortcutRuntime(); observedOemKeys.value=[]; physicalGyroSupported.value=null; ++profileRemovalEpoch; editorOpen.value=false; profileRemoval.value=null; });
 let shortcutEditorOrigin: KeyFeedbackScope | null = null;
 function openShortcutEditor(event: MouseEvent): void {
   if (editorOpen.value) return;
@@ -685,7 +705,8 @@ function closeShortcutEditor(): void {
             :data-gp-initial-focus="o.value === 'disabled' ? 'true' : undefined"
             :disabled="gameLocked || (targetBusy || startProtectionLocked) || externalPriorityBusy || frontendIsolationBusy || profileRemovalBusy || !snapshot || !!controllerTargetSelectionError(o.value)"
             :title="controllerTargetSelectionError(o.value)"
-            @click="onPersona(o.value)"
+            data-key-feedback-own-cue
+            @click="onPersona(o.value, $event)"
           >{{ o.label }}</button>
         </div>
 <p v-if="startProtectionLocked || targetProtectionNotice" class="field-hint" role="status" aria-live="polite">{{ targetProtectionNotice || '手柄切换处理中，请稍候。' }}</p>
