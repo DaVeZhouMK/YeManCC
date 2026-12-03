@@ -22,6 +22,9 @@
 #include "decky_sidebar_diagnostics.h"
 #if defined(YMCC_SETTINGS_VIRTUAL_START_WRITE_FAILURE_SCOPE)
 #include "input_shortcut_toggle.h"
+#if defined(YMCC_SETTINGS_VIRTUAL_START_WRITE_FAILURE_SCOPE)
+#include "desktop_mouse_deck_proof.h"
+#endif
 #include "virtual_start_protection.h"
 #endif
 #include <iostream>

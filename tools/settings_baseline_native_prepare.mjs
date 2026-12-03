@@ -234,7 +234,7 @@ if(virtualStartWriteFailure){
  const stateDeclarations=['static ymcc::VirtualStartProtection g_virtualStartProtection;','static std::atomic<std::uint64_t> g_inputHostSwitchVerificationPending{0};',
   'static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;'];
  for(const text of stateDeclarations)if(main.split(text).length!==2)throw Error('Unexpected virtual-start state declaration: '+text);
- const code=['#include "desktop_mouse_deck_proof.h"',...stateDeclarations,...parts.map(row=>row.code),declaration,methods].join('\n');
+ const code=[...stateDeclarations,...parts.map(row=>row.code),declaration,methods].join('\n');
  if(fixtureWithSerialActionSupport.split('// SETTINGS_BASELINE_VIRTUAL_START_GUARD').length!==2)throw Error('Expected one virtual-start guard insertion');
  virtualStartGuard={code,parts:parts.map(({symbol,startLine,endLine,sha256})=>({symbol,startLine,endLine,sha256})),
   declarationSha256:hash(declaration),methodsSha256:hash(methods),compiledSha256:hash(code)};
