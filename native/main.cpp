@@ -69896,21 +69896,27 @@ static bool desktopMouseSourceCurrent(const ymcc::desktopMouse::Frame& frame) {
 }
 
 enum class DesktopCursor { Unknown, Visible, Hidden, Suppressed };
-static DesktopCursor desktopMouseCursorVisibility() {
-    struct Cache {std::uint64_t epoch=0;ULONGLONG checkedAt=0,lastMove=0;DesktopCursor state=DesktopCursor::Unknown;};
+struct DesktopCursorObservation {
+    DesktopCursor state=DesktopCursor::Unknown;
+    bool hiddenWakeAttempted=false;
+};
+static DesktopCursorObservation& desktopMouseCursorVisibility() {
+    struct Cache {std::uint64_t epoch=0;ULONGLONG checkedAt=0,lastMove=0;DesktopCursorObservation observed;};
     static Cache cache; // policy worker only
     const auto epoch=g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
     const auto now=GetTickCount64();
-    const ULONGLONG fallbackMs=cache.state==DesktopCursor::Visible&&g_desktopMouseCursorEvents.load(std::memory_order_relaxed)?500:250;
-    if(cache.epoch!=epoch||now-cache.lastMove>125||now-cache.checkedAt>=fallbackMs){
+    const bool newGesture=now<cache.lastMove||now-cache.lastMove>125;
+    const ULONGLONG fallbackMs=cache.observed.state==DesktopCursor::Visible&&g_desktopMouseCursorEvents.load(std::memory_order_relaxed)?500:250;
+    if(cache.epoch!=epoch||newGesture||now-cache.checkedAt>=fallbackMs){
         CURSORINFO cursorInfo{};cursorInfo.cbSize=sizeof(cursorInfo);
-        cache.state=!GetCursorInfo(&cursorInfo)?DesktopCursor::Unknown:
+        const auto state=!GetCursorInfo(&cursorInfo)?DesktopCursor::Unknown:
             (cursorInfo.flags&CURSOR_SUPPRESSED)?DesktopCursor::Suppressed:
             (cursorInfo.flags&CURSOR_SHOWING)?DesktopCursor::Visible:DesktopCursor::Hidden;
+        if(newGesture||state!=cache.observed.state)cache.observed={state,false};
         cache.epoch=epoch;cache.checkedAt=now;
     }
     cache.lastMove=now;
-    return cache.state;
+    return cache.observed;
 }
 
 static bool desktopMouseWakeCursor(POINT target) {
@@ -69956,8 +69962,8 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     const bool pointer=move||wheel||(e.kind==Event::Down&&e.action>=LeftClick&&e.action<=MiddleClick);
     if(c.pointerOnly&&!pointer)return 0;
     const auto cursorEpoch=move?g_desktopMouseCursorEpoch.load(std::memory_order_acquire):0;
-    const auto visibility=move?desktopMouseCursorVisibility():DesktopCursor::Visible;
-    if(visibility==DesktopCursor::Unknown)return 0;
+    auto* cursorObservation=move?&desktopMouseCursorVisibility():nullptr;
+    if(cursorObservation&&cursorObservation->state==DesktopCursor::Unknown)return 0;
 
     GUITHREADINFO gui{};gui.cbSize=sizeof(gui);
     const HWND foreground=reinterpret_cast<HWND>(c.window);
@@ -69969,6 +69975,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     if((!pointer||(wheel&&gui.hwndFocus))&&!desktopMouseWindowPermitted(gui.hwndFocus,c.pid))return 0;
 
     POINT start{},target{};
+    bool ownedHit=false;
     if(pointer){
         if(!GetCursorPos(&start))return 0;
         target=start;
@@ -69980,7 +69987,8 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
             if(!MonitorFromPoint(target,MONITOR_DEFAULTTONULL))return 0;
         }
         const HWND pointerWindow=WindowFromPoint(target);
-        if(!desktopMouseWindowPermitted(pointerWindow,c.pid)&&!isPopup(pointerWindow)){
+        ownedHit=desktopMouseWindowPermitted(pointerWindow,c.pid)||isPopup(pointerWindow);
+        if(!ownedHit){
             // Explorer folders can run in a different process from the real
             // desktop/taskbar. Start11 keeps its original approach-only rule.
             if(wheel||!(c.explorer||(move&&c.pointerOnly))||gui.hwndCapture||g_desktopMouseMapper.pointerButtonHeld()||
@@ -69992,8 +70000,15 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     if(!desktopMouseCurrent()||!desktopMouseSourceCurrent(frame))return 0;
     if(move){
         if(cursorEpoch!=g_desktopMouseCursorEpoch.load(std::memory_order_acquire))return 0;
-        // A stick can request a wake even when Windows clips it to the same pixel.
-        if(visibility==DesktopCursor::Suppressed)return desktopMouseWakeCursor(target)?1:0;
+        // Ordinary hiding may be intentional. One try per gesture/visibility
+        // episode, never in a menu, in a drag, or over approach-only surfaces.
+        const bool hiddenWake=ownedHit&&cursorObservation->state==DesktopCursor::Hidden&&!cursorObservation->hiddenWakeAttempted&&
+            !c.pointerOnly&&!gui.hwndCapture&&!(gui.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))&&
+            !g_desktopMouseMapper.pointerButtonHeld();
+        if(hiddenWake)cursorObservation->hiddenWakeAttempted=true;
+        // Wake at the checked pixel even at a clip edge. A throttled or failed
+        // wake never throttles the ordinary checked cursor positioning.
+        if(ownedHit&&(hiddenWake||cursorObservation->state==DesktopCursor::Suppressed)&&desktopMouseWakeCursor(target))return 1;
         if(target.x==start.x&&target.y==start.y)return 1;
         return SetCursorPos(target.x,target.y)?1:0;
     }

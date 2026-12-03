@@ -17,10 +17,11 @@ const functions=['inputHostBeginBuildPersona','inputHostEndBuildPersona','inputH
 const definitions=functions.map(name=>extract(text,name));
 const cursor=text.match(/^enum class DesktopCursor \{[^\r\n]+\};/m);
 assert.ok(cursor,'Missing production cursor visibility type');
+const observation=extract(text,'DesktopCursorObservation','struct');
 const launchHandler=text.match(/ipc_on\("shell\.execute",[\s\S]+?\n    \}\);/)?.[0];
 assert.match(launchHandler??'',/desktopMouseWithExecutableLaunch\(executable,\[&\]\(\) -> INT_PTR \{\s*return isDirectSteamShellTarget\(program\)[\s\S]+?shellExecute\(/);
 const inventory=fs.readFileSync(path.join(path.dirname(source),'game_process_inventory.h'),'utf8');
 const revoke=extract(inventory,'invalidateIfCurrent');
 definitions.unshift({...revoke,code:`namespace ymcc::gameInventory {\n${revoke.code}\n}`});
-fs.writeFileSync(out,[cursor[0],...definitions.map(fn=>fn.code)].join('\n'),{flag:'wx'});
-console.log(JSON.stringify(definitions.map(({symbol,sha256})=>({symbol,sha256}))));
+fs.writeFileSync(out,[cursor[0],observation.code,...definitions.map(fn=>fn.code)].join('\n'),{flag:'wx'});
+console.log(JSON.stringify([observation,...definitions].map(({symbol,sha256})=>({symbol,sha256}))));

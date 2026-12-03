@@ -172,11 +172,14 @@ static BOOL modelClip(RECT* out){*out=modeledClip;return TRUE;}
 static HMONITOR modelMonitor(POINT,DWORD){return hasMonitor?reinterpret_cast<HMONITOR>(1):nullptr;}
 static HWND modelHit(POINT point){hitPoint=point;if(revokeAtHit)observedWindow=11;if(remapAtHit)++g_xinputSlotIdentityEpoch;return hit;}
 static BOOL modelSetCursor(int x,int y){cursor={x,y};++moves;return TRUE;}
-static unsigned cursorWakePackets=0;
+static unsigned cursorWakePackets=0,cursorWakeAttempts=0;
+static bool cursorWakeSucceeds=true;
 static int modelMetrics(int field){return field==SM_XVIRTUALSCREEN?-500:field==SM_CXVIRTUALSCREEN?601:field==SM_CYVIRTUALSCREEN?101:0;}
 static UINT modelWake(UINT n,INPUT* input,int size){
     if(n!=1||size!=sizeof(INPUT)||input->type!=INPUT_MOUSE||
        input->mi.dwFlags!=(MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK))return 0;
+    ++cursorWakeAttempts;
+    if(!cursorWakeSucceeds)return 0;
     ++cursorWakePackets;
     cursor={-500+input->mi.dx*601/65536,input->mi.dy*101/65536};
     return 1;
@@ -312,12 +315,12 @@ int main(){
     hit=hwnd(30);
     verify(dispatch(move)&&cursorWakePackets==1&&cursor.x==hitPoint.x&&cursor.y==hitPoint.y,
         "suppressed cursor gets a bounded mouse wake at the exact checked pixel on the left monitor");
-    verify(!dispatch(move)&&!dispatch(move)&&moves==1&&cursorWakePackets==1&&cursorInfoReads==3,
-        "continued suppression neither floods the mouse queue nor reads visibility on every frame");
+    verify(dispatch(move)&&dispatch(move)&&moves==3&&cursorWakePackets==1&&cursorInfoReads==3,
+        "continued suppression still permits movement while wake packets and visibility reads stay bounded");
     cursorFlags=0;++g_desktopMouseCursorEpoch;
-    verify(dispatch(move)&&moves==2&&cursorWakePackets==1,"known hidden cursor can move and let the desktop reveal its cursor");
+    verify(dispatch(move)&&moves==4&&cursorWakePackets==1,"Start11 hidden movement preserves its SetCursorPos path");
     cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
-    verify(dispatch(move)&&moves==3&&cursorInfoReads==5,"show event restores ordinary movement");
+    verify(dispatch(move)&&moves==5&&cursorInfoReads==5,"show event restores ordinary movement");
     moves=1;
     guiFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE;menuOwner=hwnd(10);activePopup=capture=hit=hwnd(60);
     verify(dispatch(move)&&moves==2,"verified same-thread Win32 popup continues receiving movement");
@@ -389,10 +392,39 @@ int main(){
         hit=hwnd(30);
         verify(edge()&&cursorWakePackets==beforeWake+1&&moves==beforeMove&&cursor.x==99&&hitPoint.x==99&&cursor.y==hitPoint.y,
             "a clipped suppressed cursor gets a wake at the checked pixel even with no position change");
-        verify(!edge()&&!edge()&&cursorWakePackets==beforeWake+1,
-            "a held stick against the clip edge shares the existing wake rate limit");
+        verify(edge()&&edge()&&cursorWakePackets==beforeWake+1&&moves==beforeMove,
+            "a held stick against the clip edge shares the existing wake rate limit without redundant positioning");
         cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
         verify(edge()&&cursorWakePackets==beforeWake+1&&moves==beforeMove,"a visible clipped cursor remains an output no-op");
+        modeledTick=xboxFrame.tick;
+    }
+    {
+        auto hiddenFrame=xboxFrame;
+        hiddenFrame.tick=modeledTick=1100;
+        const auto step=[&]{return desktopMouseDispatch(move,hiddenFrame);};
+        const auto before=cursorWakeAttempts;
+        cursor={-100,30};cursorFlags=0;++g_desktopMouseCursorEpoch;
+        hit=hwnd(99);
+        verify(!step()&&cursorWakeAttempts==before,"ordinary hiding does not allow output over another window");
+        hit=hwnd(30);capture=hwnd(30);
+        verify(step()&&cursorWakeAttempts==before,"ordinary hidden drag positions only; it does not emit a wake packet");
+        capture=nullptr;guiFlags=GUI_INMENUMODE;
+        verify(step()&&cursorWakeAttempts==before,"ordinary hidden menu keeps the original positioning path");
+        guiFlags=0;hit=hwnd(51);g_desktopMouseContext.explorer=true;
+        verify(step()&&cursorWakeAttempts==before,"approach-only shell chrome does not receive additional wake packets");
+        g_desktopMouseContext.explorer=false;hit=hwnd(30);
+        verify(step()&&cursorWakeAttempts==before+1&&cursor.x==hitPoint.x&&cursor.y==hitPoint.y,
+            "ordinary hidden cursor sees a single wake at the qualified destination");
+        const auto afterWake=moves;
+        verify(step()&&step()&&cursorWakeAttempts==before+1&&moves==afterWake+2,
+            "a persistently hidden cursor still moves without repeated wake attempts");
+        const auto afterMove=moves;
+        cursorWakeSucceeds=false;hiddenFrame.tick=modeledTick+=126;
+        verify(step()&&step()&&cursorWakeAttempts==before+2&&moves==afterMove+2,
+            "a later gesture may try once and continues positioning if the wake is refused");
+        cursorWakeSucceeds=true;
+        cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+        verify(step()&&cursorWakeAttempts==before+2,"visible gesture never emits the extra input packet");
         modeledTick=xboxFrame.tick;
     }
     verify(dispatch(key)==1&&injected.back().action==Backspace,"known shell focus receives configured keys");
