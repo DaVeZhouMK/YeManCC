@@ -20,6 +20,8 @@ const outputFeedbackOnly = process.argv.includes('--output-feedback-only');
 const dropdownOwnerCase = process.argv.find(arg => arg.startsWith('--dropdown-owner='))?.slice('--dropdown-owner='.length);
 const hibernateBoundary = process.argv.find(arg => arg.startsWith('--hibernate-boundary='))?.slice('--hibernate-boundary='.length);
 if (hibernateBoundary !== undefined) assert(['synthetic','covered','late'].includes(hibernateBoundary));
+const hibernateSizeCase = process.argv.find(arg => arg.startsWith('--hibernate-size='))?.slice('--hibernate-size='.length);
+if (hibernateSizeCase !== undefined) assert(['cancel','unchanged','save','failed','touch','stale','refresh'].includes(hibernateSizeCase));
 const out = path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 
@@ -129,7 +131,7 @@ const mocks = {
     const getSharedPowerLifecycle=()=>({...f().power,generation:f().power.gen,observedNotificationSequence:f().power.sequence});
     const isSharedPowerLifecycleAdmitted=state=>state.ready;
     ${staticWakeBridge}
-    export const PW={YEMAN:'fixture'},captureSleepPowerWrite=()=>({});
+    export const PW={YEMAN:'fixture'},captureSleepPowerWrite=()=>({powerAdmission:captureStaticWakeAdmission()});
     export const sleepGuardGet=async()=>({mode:'custom',pauseGameOnSleep:true,retryOnEntryFailure:true,retryOnSleepTimeout:true,retryOnNonUserWake:false,wakePasswordEnabled:false});
     export async function sleepGuardSetConfig(patch){await f().effect('sleep-guard');f().sleepChanges.push(patch);}
     export const getPowerBtnIdx=async ac=>{const value=f().sleepButtons[ac?'ac':'dc'];if(f().buttonReadHold)await new Promise(resolve=>f().buttonReadReady.push(resolve));return value;};
@@ -137,7 +139,26 @@ const mocks = {
     export const getActiveScheme=async()=>PW.YEMAN,reactivateCurrentScheme=async()=>{};
     export const readHibernateState=async()=>({enabledKnown:true,enabled:f().hibernateEnabled,supportedKnown:true,supported:true});
     export async function setHibernate(on){await f().effect('hibernate');f().hibernateEnabled=on;return {exitCode:0};}
-    export const readHibernateSize=async()=>50,setHibernateSize=async()=>{},readTotalMemoryGB=async()=>16;
+    export const readHibernateSize=async()=>{
+      const value=f().hibernateSize;
+      f().hibernateSizeReads++;
+      if(f().holdNextHibernateSizeRead){
+        f().holdNextHibernateSizeRead=false;
+        await new Promise(resolve=>f().releaseHibernateSizeRead=resolve);
+      }
+      return value;
+    };
+    export async function setHibernateSize(value,options=captureSleepPowerWrite()){
+      const current=captureStaticWakeAdmission();
+      if(!current||current.expectedPowerGeneration!==options.powerAdmission?.expectedPowerGeneration||
+          current.expectedPowerNotificationSequence!==options.powerAdmission?.expectedPowerNotificationSequence) throw Error('retired sleep power write');
+      f().hibernateSizeWrites.push(value);
+      await f().effect('hibernate-size');
+      f().hibernateSize=value;
+      await readHibernateSize();
+      return {saved:true,applied:true};
+    }
+    export const readTotalMemoryGB=async()=>16;
     export const readSleepTimeouts=async()=>({...f().sleepTimeouts});
     export async function setSleepTimeout(field,ac,value){await f().effect('sleep-timeout');if(f().mismatch)return {saved:false};const key=(ac?'ac':'dc')+field[0].toUpperCase()+field.slice(1);f().sleepTimeouts[key]=value;return {saved:true,applied:!f().inactiveSave};}
     export const getSleepPowerPlanOptimizationEnabled=async()=>true,setSleepPowerPlanOptimizationEnabled=async()=>f().effect('sleep-plan');
@@ -254,6 +275,7 @@ f.completeStaticWake=(outcome='accepted')=>{
   return {ok,status:{...f.staticWakeStatus,operation:f.staticWakeOperation}};
 };
 f.hibernateEnabled=true; f.sleepChanges=[];
+f.hibernateSize=50;f.hibernateSizeReads=0;f.hibernateSizeWrites=[];
 f.sleepButtons={ac:2,dc:2};f.buttonReadReady=[];
 f.sleepTimeouts={acScreen:0,dcScreen:0,acSleep:0,dcSleep:0,acHibernate:0,dcHibernate:0};
 f.listen=(event,fn)=>{window.addEventListener(event,fn);return()=>window.removeEventListener(event,fn);};
@@ -392,6 +414,7 @@ try {
     if (outputFeedbackOnly && !/^output(?:&|$)/.test(pageName)) return;
     if (dropdownOwnerCase && pageName !== 'dropdown-owner&case='+dropdownOwnerCase) return;
     if (hibernateBoundary && pageName !== 'sleep-guard&hibernateBoundary='+hibernateBoundary) return;
+    if (hibernateSizeCase && pageName !== 'sleep-guard&hibernateSize='+hibernateSizeCase) return;
     await page.goto(`http://127.0.0.1:${server.address().port}/?page=${pageName}`);
     await run();
     assert.deepEqual(errors, []);
@@ -646,6 +669,70 @@ try {
           assert.equal(await active(page.getByRole('button',{name:'Cover owner'})),true);
           assert.deepEqual(await calls(),['hibernate']);await removeCover();
         }
+      }
+    });
+  }
+  for (const height of [720,800]) for (const kind of ['cancel','unchanged','save','failed','touch','stale','refresh']) {
+    await check(`Hibernate size ${kind} at 1280x${height}`, 'sleep-guard&hibernateSize='+kind, async () => {
+      await page.setViewportSize({width:1280,height});
+      await page.evaluate(()=>window.fixture.startGamepad());
+      const section=page.locator('[data-settings-section="power"]');
+      await section.tap();
+      const range=page.getByRole('slider',{name:'休眠文件大小'});
+      const state=()=>page.evaluate(()=>({value:window.fixture.hibernateSize,reads:window.fixture.hibernateSizeReads,writes:window.fixture.hibernateSizeWrites}));
+      if(kind==='cancel'){
+        const toggle=button('系统休眠开关');
+        await enabled(toggle);await toggle.focus();
+        await pad('nav-down');await expected('BasicNav');assert.equal(await active(range),true);
+        await pad('nav-up');await expected('BasicNav');assert.equal(await active(toggle),true);
+        await pad('nav-down');await expected('BasicNav');assert.equal(await active(range),true);
+      }else await range.focus();
+      await page.waitForFunction(()=>window.fixture.hibernateSizeReads===1);
+      const initial={value:50,reads:1,writes:[]};
+      if(kind==='touch'){
+        await clearCues();
+        const bounds=await range.boundingBox();
+        await range.tap({position:{x:Math.round(bounds.width*0.78),y:Math.round(bounds.height/2)}});
+        await expected('SliderUp');
+        const value=Number(await range.inputValue());assert(value>50);
+        assert.deepEqual(await state(),{value,reads:2,writes:[value]});
+        return;
+      }
+      await pad('confirm');await expected('DefaultOk');
+      if(kind!=='unchanged'){
+        await pad('nav-right');await expected('SliderUp');assert.equal(await range.inputValue(),'55');
+        assert.deepEqual(await state(),initial,'Moving in edit mode only changes the draft');
+      }
+      if(kind==='cancel'){
+        await pad('back');assert.deepEqual(await sounds(),[]);
+        assert.equal(await range.inputValue(),'50');assert.equal(await active(range),true);
+        assert.deepEqual(await state(),initial);
+        await pad('back');await expected('BasicNav');assert.equal(await active(section),true);
+      }else if(kind==='unchanged'){
+        await pad('confirm');await expected('DefaultOk');assert.deepEqual(await state(),initial);
+      }else if(kind==='stale'){
+        await page.evaluate(()=>window.fixture.sleepPower(true,8,11));
+        await pad('confirm');
+        await page.waitForFunction(()=>!document.querySelector('.sleep-hibernate-size input').disabled);
+        assert.equal(await range.inputValue(),'50');
+        const current=await state();assert.equal(current.value,50);assert.deepEqual(current.writes,[]);
+        assert.deepEqual(await sounds(),[{cue:'DefaultOk',document:'switch-commit-fixture',power:[8,2,11]}]);
+      }else{
+        await set({hold:'hibernate-size',...(kind==='failed'?{fail:'hibernate-size'}:{})});
+        await pad('confirm');await waitHeld();await expected('DefaultOk');
+        assert.deepEqual(await state(),{...initial,writes:[55]});
+        assert.equal(await range.inputValue(),'55','Keep the submitted value visible until its receipt');
+        if(kind==='refresh'){
+          await page.evaluate(()=>{window.fixture.holdNextHibernateSizeRead=true;window.fixture.refreshPage();});
+          await page.waitForFunction(()=>typeof window.fixture.releaseHibernateSizeRead==='function');
+        }
+        await clearCues();await release();
+        await page.waitForFunction(()=>!document.querySelector('.sleep-hibernate-size input').disabled);
+        if(kind==='refresh')await page.evaluate(async()=>{window.fixture.releaseHibernateSizeRead();await new Promise(requestAnimationFrame);});
+        const value=kind==='failed'?50:55;
+        assert.equal(await range.inputValue(),String(value));
+        assert.deepEqual(await state(),{value,reads:kind==='refresh'?3:2,writes:[55]});
+        assert.deepEqual(await sounds(),[],'A receipt does not repeat the slider edit cue');
       }
     });
   }

@@ -196,6 +196,12 @@ const hibernateOn = ref<boolean | null>(null); // null=未检测（不强制设�
 const hibernateSupported = ref<boolean | null>(null); // null=能力未知；未知时仍允许安全开启重试
 const hibLoading = ref(true); // 独立加载；失败时结束 loading 并保留“未知但可安全开启”状态
 const hibSize = ref<number | null>(null);
+const hibSizeDraft = ref<number | null>(null);
+const hibSizePending = ref<number | null>(null);
+const displayedHibSize = computed(() => hibSizeDraft.value ?? hibSizePending.value ?? hibSize.value);
+const hibernateSizePanel = ref<HTMLElement | null>(null);
+let hibSizeEdit: SleepPowerWrite | undefined;
+let hibSizeRevision = 0;
 const memGB = ref<number | null>(null); // 物理内存总量（GB），用于预估休眠文件大小
 const confirmOff = ref(false); // 关闭休眠二次确认（避免整行误触关闭休眠这种销毁性操作）
 const hibernateControls = ref<HTMLElement | null>(null);
@@ -206,10 +212,10 @@ function retireHibernateConfirmation(): void {
   hibernateConfirmFeedback.close(false);
   confirmOff.value = false;
 }
-onDeactivated(retireHibernateConfirmation);
+onDeactivated(() => { retireHibernateConfirmation(); retireHibernateSizeDraft(); });
 onDeactivated(() => { staticWakeFeedbackEpoch++; });
 function onSleepSectionChange(id: string): void {
-  if (id !== 'power') retireHibernateConfirmation();
+  if (id !== 'power') { retireHibernateConfirmation(); retireHibernateSizeDraft(); }
   if (id !== 'protection') staticWakeFeedbackEpoch++;
 }
 function onHibernateConfirmBack(event: Event): void {
@@ -260,7 +266,10 @@ onMounted(() => {
   window.addEventListener('ipc:sleep.staticWake.updated', onStaticWakeUpdated);
   let previousVisibility: boolean | undefined;
   stopStaticWakeVisibility = onUiVisibilityChange(({ visible }) => {
-    if (!visible && previousVisibility !== false) staticWakeFeedbackEpoch++;
+    if (!visible && previousVisibility !== false) {
+      staticWakeFeedbackEpoch++;
+      retireHibernateSizeDraft();
+    }
     if (visible && previousVisibility === false) void refreshStaticWakeStatus();
     previousVisibility = visible;
   });
@@ -401,6 +410,7 @@ async function refresh() {
   }
   // 并行加载电源按钮、系统休眠状态
   const buttonsRevision = ++powerButtonReadRevision;
+  const sizeRevision = ++hibSizeRevision;
   const [schemeRes, acBtnRes, dcBtnRes, hibSizeRes, memRes, timeoutRes] = await Promise.allSettled([
     getActiveScheme(),
     getPowerBtnIdx(true),
@@ -414,7 +424,8 @@ async function refresh() {
     acBtnIdx.value = acBtnRes.status === 'fulfilled' ? acBtnRes.value : null;
     dcBtnIdx.value = dcBtnRes.status === 'fulfilled' ? dcBtnRes.value : null;
   }
-  hibSize.value = hibSizeRes.status === 'fulfilled' ? hibSizeRes.value : null;
+  if (sizeRevision === hibSizeRevision && hibSizePending.value === null)
+    hibSize.value = hibSizeRes.status === 'fulfilled' ? hibSizeRes.value : null;
   if (memRes.status === 'fulfilled') memGB.value = memRes.value;
   if (timeoutRes.status === 'rejected') timeoutLoading.value = false;
   await hibernateRefresh;
@@ -706,17 +717,41 @@ function dismissHibernateOff(panel: HTMLElement, origin: KeyFeedbackScope | null
   confirmOff.value = false;
   restoreHibernateFocus(panel);
 }
+function beginHibernateSizeDraft() {
+  if (!hibSizeEdit && hibernateOn.value && !busy.value && !confirmOff.value) hibSizeEdit = captureSleepPowerWrite();
+}
+function updateHibernateSizeDraft(value: number) {
+  if (hibSizeEdit) hibSizeDraft.value = value;
+}
+function cancelHibernateSizeDraft() {
+  hibSizeEdit = undefined;
+  hibSizeDraft.value = null;
+}
+function retireHibernateSizeDraft() {
+  if (!hibSizeEdit) return;
+  cancelHibernateSizeDraft();
+  hibernateSizePanel.value?.dispatchEvent(new CustomEvent('gp:slider-edit-invalidated', { bubbles: true }));
+}
 async function onHibSize(v: number) {
-  if (busy.value) return;
+  const submitted = hibSizeEdit;
+  const draft = hibSizeDraft.value;
+  cancelHibernateSizeDraft();
+  if (!submitted || !hibernateOn.value || busy.value || confirmOff.value || v !== draft || v === hibSize.value) return;
   msg.value = '';
   busy.value = true;
+  hibSizePending.value = v;
+  ++hibSizeRevision;
   try {
-    await setHibernateSize(v);
-    hibSize.value = await readHibernateSize();
+    // The bridge has already checked the saved value against Windows.
+    const receipt = await setHibernateSize(v, submitted);
+    if (receipt?.saved !== true) throw new Error('未确认保存');
+    hibSize.value = v;
   } catch (e) {
     hibSize.value = await readHibernateSize();
     msg.value = '休眠大小设置失败：' + (e as Error).message;
   } finally {
+    ++hibSizeRevision;
+    hibSizePending.value = null;
     busy.value = false;
   }
 }
@@ -782,7 +817,10 @@ refresh();
        <strong>关闭系统休眠？</strong><p>删除休眠文件，休眠按键将失效</p>
        <div><button class="sleep-danger" :disabled="busy" data-gp-row="0" data-gp-col="0" data-key-feedback-own-cue @click="confirmHibernateOff">确认关闭</button><button :disabled="busy" data-sleep-hibernate-cancel data-gp-row="0" data-gp-col="1" data-key-feedback-own-cue @click="cancelHibernateOff">取消</button></div>
       </div>
-      <div class="sleep-hibernate-size"><Slider :model-value="hibSize ?? 50" :value-text="hibSize === null ? '未读取' : undefined" :min="30" :max="100" :step="5" label="休眠文件大小" :unit="hibSize === null ? '' : '%'" :disabled="!hibernateOn || busy" @update:model-value="v=>hibSize=v" @commit="onHibSize"/><div class="sleep-scale"><span>30%</span><span v-if="memGB">物理内存 {{memGB.toFixed(0)}} GB</span><span>100%</span></div></div>
+      <div ref="hibernateSizePanel" class="sleep-hibernate-size" data-gp-slider-draft @gp:slider-edit-start="beginHibernateSizeDraft" @gp:slider-edit-cancel="cancelHibernateSizeDraft">
+        <Slider :model-value="displayedHibSize ?? 50" :value-text="displayedHibSize === null ? '未读取' : undefined" :min="30" :max="100" :step="5" :step-base="30" label="休眠文件大小" unit="%" :disabled="!hibernateOn || busy || confirmOff" @update:model-value="updateHibernateSizeDraft" @commit="onHibSize"/>
+        <div class="sleep-scale"><span>30%</span><span v-if="memGB">物理内存 {{memGB.toFixed(0)}} GB</span><span>100%</span></div>
+      </div>
      </div>
     </template>
     <template #timeouts>
