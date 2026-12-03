@@ -94,8 +94,8 @@ onBeforeUnmount(()=>{
   <div class="profile" data-desktop-mouse-profile>
     <span>配置</span>
     <Dropdown :model-value="current?.preset ?? -1" :options="options" aria-label="鼠标配置" :disabled="disabled || busy || !current" @change="preset" />
-    <button ref="editButton" type="button" :disabled="disabled || busy || !current" @click="open">编辑配置</button>
-    <p v-if="error && !draft" class="error" role="alert">{{error}} <button v-if="!current" type="button" :disabled="disabled || busy" @click="refresh">重试</button></p>
+    <button ref="editButton" class="profile-action control-button" type="button" :disabled="disabled || busy || !current" @click="open">编辑配置</button>
+    <p v-if="error && !draft" class="error" role="alert">{{error}} <button v-if="!current" class="profile-action control-button" type="button" :disabled="disabled || busy" @click="refresh">重试</button></p>
   </div>
   <Teleport to="body">
     <div v-if="draft" class="editor-backdrop">
@@ -138,6 +138,9 @@ onBeforeUnmount(()=>{
 
 <style scoped>
 .profile{display:grid;grid-template-columns:max-content minmax(0,1fr) max-content;align-items:center;gap:7px;margin-top:8px;font-size:12px}
+.profile-action{appearance:none;min-height:var(--btn-min-h);padding:var(--btn-py) var(--btn-px);border:1px solid var(--console-line,var(--border));border-radius:var(--radius-ctrl);background:var(--bg-input);color:var(--text);font:inherit;line-height:var(--btn-line-height);white-space:nowrap;cursor:pointer}
+.profile-action:hover:not(:disabled){border-color:var(--accent-border);background:var(--accent-surface)}
+.profile-action:disabled{opacity:.45;cursor:not-allowed}
 .profile .error{grid-column:1/-1}.error{color:var(--danger);margin:0;font-size:13px;overflow-wrap:anywhere}
 .editor-backdrop{position:fixed;inset:0;z-index:1040;display:grid;place-items:center;background:rgb(0 0 0/.62);padding:14px}
 .editor{width:min(100%,1120px);max-height:calc(100dvh - 28px);display:flex;flex-direction:column;min-width:0;background:var(--bg-card,#181b1f);color:var(--text,#f1f1f1);border:1px solid var(--console-line,#343840);border-radius:8px;overflow:hidden}
