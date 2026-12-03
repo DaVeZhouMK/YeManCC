@@ -42999,9 +42999,13 @@ static json steamAppearanceSharedSteamRead(const json& request,const std::functi
 }
 
 static void steamStartupLaunchWindowFact(ymcc::steamsession::WindowProcessCache&,DWORD,DWORD,const std::wstring&,std::shared_ptr<const ymcc::steamsession::IdentitySnapshot>);
+static bool desktopMouseWantsStartupWindowFact() noexcept {
+    return g_desktopMouseFeeding.load(std::memory_order_acquire)&&g_mousePolicyMode.load(std::memory_order_acquire)!=0&&
+        g_powerLifecycle.load(std::memory_order_acquire)==PowerLifecycle::Ready;
+}
 static bool steamSettingsObserverEarlyStart() {
     if(g_aiFanMockSession.isolated||g_exitRequested.load(std::memory_order_acquire))return false;
-    return g_steamObserverConsumers.start(g_steamSettingsObserver,&steamStartupLaunchWindowFact);
+    return g_steamObserverConsumers.start(g_steamSettingsObserver,&steamStartupLaunchWindowFact,&desktopMouseWantsStartupWindowFact);
 }
 
 static void steamSettingsObserverStart() {
@@ -73974,9 +73978,9 @@ static void steamStartupLaunchWindowFact(ymcc::steamsession::WindowProcessCache&
     const std::wstring& image,std::shared_ptr<const ymcc::steamsession::IdentitySnapshot> expected){
     ymcc::steamgamefacts::startupdiagnostic::Scope trace(pid,ymcc::steamgamefacts::startupdiagnostic::Stage::Main,"main-lifecycle-or-power-unavailable");
     const bool recovery=g_sleepRecoveryAutoEnabled.load(std::memory_order_acquire);
-    const bool mouse=g_desktopMouseFeeding.load(std::memory_order_acquire);
-    if(event!=EVENT_OBJECT_CREATE||!expected||g_aiFanMockSession.isolated||g_exitRequested.load(std::memory_order_acquire)||
-        (!recovery&&!mouse)||g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Ready)return;
+    const bool mouse=desktopMouseWantsStartupWindowFact();
+    if(event!=EVENT_OBJECT_CREATE||g_aiFanMockSession.isolated||g_exitRequested.load(std::memory_order_acquire)||
+        (!mouse&&(!recovery||!expected))||g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Ready)return;
     std::shared_ptr<const NativeGameRulesSnapshot> rules;unsigned long long ruleEpoch=0;
     trace.reached("main-rule-memory-unavailable");
     {std::unique_lock lock(g_gameRulesMx,std::try_to_lock);
@@ -73987,7 +73991,7 @@ static void steamStartupLaunchWindowFact(ymcc::steamsession::WindowProcessCache&
     const bool white=sgNameExcludedBy(name,rules->whitelist);
     trace.reached("main-name-excluded");if(!white&&(nativeMonitorExcluded(name)||sgNameExcludedBy(name,rules->excludes)))return;
     if(mouse)desktopMouseGameStartupHint(ruleEpoch,white||nativeIsConfiguredGameExe(name,rules->configured));
-    if(!recovery)return;
+    if(!recovery||!expected)return;
     // Same name prefilter as nativeScanGameOnePid: ordinary automatic candidates
     // are factual hints too. Only the original GameValve may qualify/select one.
     trace.reached("main-game-link-owner-unavailable");
