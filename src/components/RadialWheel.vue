@@ -3,14 +3,14 @@ import { computed, reactive, ref, watch } from 'vue';
 import AppIcon from '@/components/AppIcon.vue';
 import { radialItemIcon } from '@/radial/presentation';
 import { WHEEL, primarySectors, childSectors, RadialSelection, sliderValue, RADIAL_SLIDER, type Sector } from '@/radial/geometry';
-import type { RadialItem, TdpDraft } from '@/radial/model';
+import type { RadialActionCue, RadialItem, TdpDraft } from '@/radial/model';
 import { performanceControlId, performanceControlText, type RadialPerformanceFrame, type RadialPerformanceIntent } from '@/radial/performance';
 import { RADIAL_FAN_CHOICES, fanControlId, fanChoiceText, type RadialFanFrame, type RadialFanIntent } from '@/radial/fan';
 import { inputChoicesFor, inputControlId, inputChoiceLabel, type RadialInputFrame, type RadialInputIntent } from '@/radial/input';
 import { isUtilityGroup, utilityControlId, type RadialUtilities, type RadialUtilityIntent } from '@/radial/utilities';
 import type { PerformanceControl } from '../../decky-plugin/src/performanceModel';
 const props=withDefaults(defineProps<{items:RadialItem[];edit?:boolean;selectedId?:string;tdp?:TdpDraft;performance?:RadialPerformanceFrame;fan?:RadialFanFrame;input?:RadialInputFrame;utilities?:RadialUtilities;pending?:boolean;status?:string}>(),{edit:false,pending:false,status:''});
-const emit=defineEmits<{select:[id:string,event?:MouseEvent];execute:[id:string,value?:number];control:[parentId:string,intent:RadialPerformanceIntent];fan:[parentId:string,intent:RadialFanIntent];input:[parentId:string,intent:RadialInputIntent];utility:[parentId:string,intent:RadialUtilityIntent];close:[];page:[delta:number];feedback:[];keyFeedback:[cue:'ShowModal'|'HideModal'|'DefaultOk'];regions:[polygons:number[][][]]}>();
+const emit=defineEmits<{select:[id:string,event?:MouseEvent];execute:[id:string,value?:number];control:[parentId:string,intent:RadialPerformanceIntent];fan:[parentId:string,intent:RadialFanIntent];input:[parentId:string,intent:RadialInputIntent];utility:[parentId:string,intent:RadialUtilityIntent];close:[];page:[delta:number];feedback:[];keyFeedback:[cue:RadialActionCue];regions:[polygons:number[][][]]}>();
 const selection=reactive(new RadialSelection()),dial=ref<string|null>(null),draft=ref(0),childMode=ref(false),activePointer=ref<number|null>(null);
 const controlMap=computed(()=>new Map(props.items.flatMap(parent=>parent.action==='performance'?(props.performance?.controls??[]).map(control=>[performanceControlId(parent.id,control.key),{parentId:parent.id,control}] as const):[])));
 const fanMap=computed(()=>new Map(props.items.flatMap(parent=>parent.action==='fan'?RADIAL_FAN_CHOICES.map(choice=>[fanControlId(parent.id,choice.value),{parentId:parent.id,choice:choice.value}] as const):[])));
@@ -90,8 +90,21 @@ function move(x:number,y:number){if(props.pending||props.edit)return;
   if(activePointer.value!==null&&selection.enteredChildren)pointerInChildren=true;if(selection.parent===null)childMode.value=false;if(before!==selection.leaf&&selection.leaf)emit('feedback');
 }
 function pointer(phase:string,x:number,y:number,id=1,cancelled=false){
-  if(phase==='down'){if(activePointer.value!==null)return;cancelDirection();inputSource.value='pointer';pointerInChildren=false;pointerReturnedToRoot=false;activePointer.value=id;sliderContact=!!dial.value&&sliderValue(x,y,0,1)!==null;move(x,y);}
-  else if(activePointer.value===id){if(phase==='move')move(x,y);else{activePointer.value=null;sliderContact=false;const returned=pointerReturnedToRoot;pointerInChildren=false;pointerReturnedToRoot=false;if(cancelled||returned)return;if(dial.value)return;activate(selection.leaf,true);}}
+  if(phase==='down'){
+    if(activePointer.value!==null)return;
+    cancelDirection();inputSource.value='pointer';pointerInChildren=false;pointerReturnedToRoot=false;activePointer.value=id;
+    sliderContact=!!dial.value&&sliderValue(x,y,0,1)!==null;
+    sliderBegin=sliderContact?{dial:dial.value,value:draft.value}:null;
+    move(x,y);
+  }else if(activePointer.value===id){
+    if(phase==='move'){move(x,y);return;}
+    const start=sliderBegin,returned=pointerReturnedToRoot;
+    activePointer.value=null;sliderContact=false;sliderBegin=null;pointerInChildren=false;pointerReturnedToRoot=false;
+    if(cancelled||phase!=='up'||returned)return;
+    if(start){if(start.dial===dial.value&&dialSpec.value?.available&&!props.pending)dialFeedback(start.value);return;}
+    if(dial.value)return;
+    activate(selection.leaf,true);
+  }
 }
 function localPointer(event:PointerEvent,phase:string){if(props.edit)return;const el=event.currentTarget as SVGElement,r=el.getBoundingClientRect();if(phase==='down')el.setPointerCapture(event.pointerId);pointer(phase,(event.clientX-r.left)*496/r.width,(event.clientY-r.top)*496/r.height,event.pointerId,phase==='cancel');}
 function back(){cancelDirection();if(props.pending){emit('close');return;}if(dial.value){dial.value=null;if(!props.edit)emit('keyFeedback','HideModal');return;}if(inSubmenu.value){childMode.value=false;selection.reset();if(!props.edit)emit('keyFeedback','HideModal');return;}emit('close');}
@@ -105,15 +118,24 @@ function confirm(){
     emit('control',runtime.parentId,{key:control.key,value,sourceRevision:props.performance.sourceRevision});
   }else emit('execute',dial.value,draft.value);
 }
+function dialFeedback(previous:number){
+  if(draft.value!==previous)emit('keyFeedback',draft.value>previous?'SliderUp':'SliderDown');
+}
 function setDraft(value:number){const spec=dialSpec.value;if(!spec?.available||props.pending)return;
   const next=Math.max(spec.min,Math.min(spec.max,spec.min+Math.round((value-spec.min)/spec.step)*spec.step));
   const control=activeControl.value?.control;if(control?.kind==='choice'&&control.choices[next]?.disabled)return;
   if(next!==draft.value){draft.value=next;emit('feedback');}
 }
-function adjust(delta:number){if(dial.value&&dialSpec.value)setDraft(draft.value+delta*dialSpec.value.step);} 
+function adjust(delta:number){
+  if(!dial.value||!dialSpec.value)return;
+  const previous=draft.value;
+  setDraft(previous+delta*dialSpec.value.step);
+  dialFeedback(previous);
+}
 // Native timestamps carry held duration; no extra poller or delayed execution.
 const directionHoldMs=600;
 let sliderContact=false;
+let sliderBegin:{dial:string|null;value:number}|null=null;
 let held:{x:number;y:number;parent:number|null;expanded:boolean;cancelled:boolean}|null=null;
 let stickCandidate:string|null=null,stickSince=0,stickPeak=0,stickExpanded=false;
 function cancelDirection(){held=null;stickCandidate=null;stickSince=0;stickPeak=0;stickExpanded=false;}
@@ -160,14 +182,23 @@ function stick(lx:number,ly:number){
     activate(id);stickExpanded=true;
   }
 }
+function navigationFeedback(previous:string|null){
+  if(selection.leaf&&selection.leaf!==previous)emit('keyFeedback','BasicNav');
+}
 function gamepad(input:{lx?:number;ly?:number;action?:string;x?:number;y?:number;phase?:string;heldMs?:number}){
-  if(props.edit||activePointer.value!==null)return;
+  if(props.edit||activePointer.value!==null||(props.pending&&input.action!=='back'))return;
   if(input.action==='direction-cancel'){cancelDirection();return;}
-  if(input.action==='direction'){inputSource.value='gamepad';direction(input);return;}
+  if(input.action==='direction'){
+    const previous=selection.leaf;
+    inputSource.value='gamepad';direction(input);
+    if(input.phase==='down')navigationFeedback(previous);
+    return;
+  }
   if(input.action==='back'){back();return;}if(input.action==='accept'){confirm();return;}
   if(input.action==='page-prev'||input.action==='page-next'){if(!dial.value)emit('page',input.action==='page-prev'?-1:1);return;}
   if(input.action==='value-down'||input.action==='value-up'){adjust(input.action==='value-down'?-1:1);return;}
   if(input.action?.startsWith('nav-')){
+    const previous=selection.leaf;
     inputSource.value='keyboard';cancelDirection();
     const angles:Record<string,number>={'nav-right':0,'nav-down':Math.PI/2,'nav-left':Math.PI,'nav-up':-Math.PI/2};
     if(dial.value){adjust(input.action==='nav-right'||input.action==='nav-up'?1:-1);return;}
@@ -176,12 +207,12 @@ function gamepad(input:{lx?:number;ly?:number;action?:string;x?:number;y?:number
       const from=primary.value.find(s=>s.id===selection.leaf);const a=angles[input.action];
       if(!from){const r=110;move(248+Math.cos(a)*r,248+Math.sin(a)*r);}
       else{const dx=Math.cos(a),dy=Math.sin(a);const candidates=primary.value.filter(s=>s.item.enabled&&s.item.action!=='none'&&s.id!==from.id).map(s=>{const x=s.x-from.x,y=s.y-from.y;return {s,forward:x*dx+y*dy,side:Math.abs(x*dy-y*dx),distance:Math.hypot(x,y)};}).filter(c=>c.forward>2).sort((a,b)=>(a.side*1.4+a.distance)-(b.side*1.4+b.distance));if(candidates[0])setSelected(candidates[0].s);}
-    }return;
+    }navigationFeedback(previous);return;
   }
   if(typeof input.lx==='number'&&typeof input.ly==='number'){
     inputSource.value='gamepad';
     if(dial.value){const delta=Math.abs(input.lx)>.55?Math.sign(input.lx):0;if(delta)adjust(delta);}
-    else stick(input.lx,input.ly);
+    else{const previous=selection.leaf;stick(input.lx,input.ly);navigationFeedback(previous);}
   }
 }
 function key(event:KeyboardEvent){const map:Record<string,string>={ArrowLeft:'nav-left',ArrowRight:'nav-right',ArrowUp:'nav-up',ArrowDown:'nav-down',Enter:'accept',Escape:'back','[':'page-prev',']':'page-next','-':'value-down','+':'value-up'};if(map[event.key]){event.preventDefault();gamepad({action:map[event.key]});}}

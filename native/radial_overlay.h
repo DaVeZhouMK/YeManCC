@@ -4,6 +4,7 @@
 #include "monitor_desktop_hud.h"
 #include "radial_input_region.h"
 #include "radial_haptics.h"
+#include "key_feedback_wire.h"
 #include <Xinput.h>
 #include <atomic>
 #include <string_view>
@@ -88,12 +89,7 @@ class Overlay {
     if(*event=="keyFeedback.radialShown"){s->feedbackPresented=true;feedbackOpen(s);}
     else if(s->feedbackOpened&&*event=="keyFeedback.radialPage"){const auto page=d->value("page",32u);if(page<32&&page!=s->feedbackPage){s->feedbackPage=page;if(config.keyFeedback)config.keyFeedback(L"PagedNavigation");}}
     else if(s->feedbackOpened&&config.keyFeedback){
-     const auto cue=d->find("cue");
-     if(cue!=d->end()){
-      if(*cue=="ShowModal")config.keyFeedback(L"ShowModal");
-      else if(*cue=="HideModal")config.keyFeedback(L"HideModal");
-      else if(*cue=="DefaultOk")config.keyFeedback(L"DefaultOk");
-     }
+     if(const auto cue=keyfeedback::radialActionCue(*d);!cue.empty())config.keyFeedback(cue);
     }
     return;
    }

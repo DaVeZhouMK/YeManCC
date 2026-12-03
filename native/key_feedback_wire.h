@@ -7,6 +7,19 @@
 namespace ymcc::keyfeedback {
 enum class Event { None, Sound, Settings, Confirm };
 
+inline std::wstring_view radialActionCue(const nlohmann::json& payload) {
+    const auto field=payload.find("cue");
+    if(field==payload.end()||!field->is_string()) return {};
+    const auto& cue=field->get_ref<const std::string&>();
+    if(cue=="BasicNav") return L"BasicNav";
+    if(cue=="SliderUp") return L"SliderUp";
+    if(cue=="SliderDown") return L"SliderDown";
+    if(cue=="ShowModal") return L"ShowModal";
+    if(cue=="HideModal") return L"HideModal";
+    if(cue=="DefaultOk") return L"DefaultOk";
+    return {};
+}
+
 // The startup snapshot can fill an unknown baseline, never replace the writer.
 struct VibrationPolicy {
     static constexpr int defaultBase = 70;

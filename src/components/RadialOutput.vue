@@ -5,7 +5,7 @@ import { emptyRadialFan, normalizeRadialFan, type RadialFanIntent } from '@/radi
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import RadialWheel from '@/components/RadialWheel.vue';
 import { emitNativeEvent, invoke, on, isNativeRuntime } from '@/bridge/ipc';
-import { defaultRadialSettings, normalizeRadialSettings, emptyTdp, type TdpDraft } from '@/radial/model';
+import { defaultRadialSettings, normalizeRadialSettings, emptyTdp, type RadialActionCue, type TdpDraft } from '@/radial/model';
 import { emptyRadialPerformance, normalizeRadialPerformance, type RadialPerformanceFrame, type RadialPerformanceIntent } from '@/radial/performance';
 const params=new URLSearchParams(location.search),wheelId=Number(params.get('wheelId')),nonce=params.get('nonce')??'';
 const trusted=isNativeRuntime&&Number.isSafeInteger(wheelId)&&wheelId>0&&/^[a-zA-Z0-9-]{16,80}$/.test(nonce);
@@ -52,7 +52,7 @@ const offClosing=on<{wheelId:number;nonce:string;durationMs:number}>('radial.clo
 function close(userInitiated=true){if(disposed||phase.value==='closing'||phase.value==='closed')return;startClosing();if(trusted)void invoke('radial.close',{...identity,userInitiated},{timeoutMs:1500}).catch(()=>undefined);}
 function animationEnd(event:AnimationEvent){if(event.animationName==='wheel-close')completeClose();}
 function feedback(){if(trusted&&settings.value.feedback&&pointerContact===null&&phase.value==='open')void invoke('radial.feedback',identity,{timeoutMs:1000}).catch(()=>undefined);}
-function keyFeedback(cue:'ShowModal'|'HideModal'|'DefaultOk'){if(trusted&&!disposed&&phase.value==='open')emitNativeEvent('keyFeedback.radialAction',{...identity,cue});}
+function keyFeedback(cue:RadialActionCue){if(trusted&&!disposed&&phase.value==='open')emitNativeEvent('keyFeedback.radialAction',{...identity,cue});}
 function changePage(delta:number){const next=(page.value+delta+settings.value.pages.length)%settings.value.pages.length;if(next===page.value)return;page.value=next;if(trusted&&phase.value==='open')emitNativeEvent('keyFeedback.radialPage',{...identity,page:next});}
 function resize(){scale.value=Math.min(innerWidth/496,innerHeight/584);}
 onMounted(async()=>{resize();window.addEventListener('resize',resize);if(trusted)try{await invoke('radial.ready',identity,{timeoutMs:5000});await nextTick();}catch{phase.value='closing';}else{phase.value='open';status.value='使用端界面预览';tdp.value={available:true,min:5,max:30,value:15,label:'预览 · 接电'};}});

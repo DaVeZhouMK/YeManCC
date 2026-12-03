@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define YMCC_KEY_FEEDBACK_QUEUE_TEST
 #include "key_feedback_audio.h"
+#include "key_feedback_wire.h"
 #include <iostream>
 #include <stdexcept>
 
@@ -90,6 +91,8 @@ int wmain(int argc, wchar_t** argv) {
     if (argc != 2 || !std::filesystem::create_directory(argv[1])) return 2;
     const std::filesystem::path root(argv[1]);
     writeWave(root / L"deck_ui_misc_10.wav", 10);
+    writeWave(root / L"deck_ui_slider_up.wav", 18);
+    writeWave(root / L"deck_ui_slider_down.wav", 19);
     writeWave(root / L"deck_ui_default_activation.wav", 21);
     writeWave(root / L"deck_ui_out_of_game_detail.wav", 14);
     unsigned checks{}, failures{};
@@ -103,6 +106,23 @@ int wmain(int argc, wchar_t** argv) {
     test("normal navigation submits one clip", [](auto& f) {
         f.cue(L"BasicNav"); f.drain();
         return f.played({10}) && f.misses.empty();
+    });
+    test("wheel cues use the same queue as page actions", [](auto& f) {
+        f.cue(radialActionCue({{"cue","SliderDown"}}));
+        f.cue(radialActionCue({{"cue","SliderUp"}}));
+        f.cue(radialActionCue({{"cue","BasicNav"}}));
+        f.drain();
+        return f.played({18}) && f.misses.empty();
+    });
+    test("wheel action ingress cannot claim a page or window cue", [](auto& f) {
+        for (const auto* name : {"IntoGameDetail","OutOfGameDetail","ChangeTabs","InnerTabs","PagedNavigation","ToggleOn"}) {
+            const auto rejected=radialActionCue({{"cue",name}});
+            if (!rejected.empty()) return false;
+            f.cue(rejected);
+        }
+        f.drain();
+        return radialActionCue({{"cue",42}}).empty() && radialActionCue(nlohmann::json::object()).empty() &&
+            f.played({}) && f.misses.empty();
     });
     test("a cold miss does not block a later valid cue", [](auto& f) {
         f.onMiss = [](QueueFixture& g) { g.advance(); g.cue(L"BasicNav"); g.advance(); };

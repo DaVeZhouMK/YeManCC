@@ -40,3 +40,4 @@ export function findRadialItem(settings:RadialSettings,id:string):RadialItem|und
 }
 export interface TdpDraft { available:boolean; min:number; max:number; value:number; label:string; reason?:string }
 export const emptyTdp=():TdpDraft=>({available:false,min:0,max:0,value:0,label:'读取中',reason:'正在读取当前性能策略'});
+export type RadialActionCue = 'BasicNav' | 'SliderUp' | 'SliderDown' | 'ShowModal' | 'HideModal' | 'DefaultOk';
