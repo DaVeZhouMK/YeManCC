@@ -1039,6 +1039,9 @@ static std::atomic<std::uint64_t> g_desktopMouseFeedSession{0};
 static void desktopMouseBoundary() noexcept;
 static void desktopMouseSummonBoundary() noexcept;
 static void desktopMousePhysicalFrame(const XINPUT_GAMEPAD&,ymcc::desktopMouse::Source,bool,ULONGLONG,std::uint64_t) noexcept;
+static void desktopMouseRetireExcludedXbox(DWORD,ULONGLONG,std::uint64_t) noexcept;
+static ymcc::input::identityRefresh::Update desktopMouseObserveXboxIdentity(DWORD,
+    const ymcc::input::identityRefresh::Probe&,ULONGLONG,std::uint64_t) noexcept;
 static std::string mouseModeSelectedBackend();
 // Immutable dedicated mouse lists; loaded/saved at settings boundaries only.
 struct MouseAutoRulesState {
@@ -12518,13 +12521,14 @@ static std::atomic<unsigned long long> g_msiOwnedReturnSourceEvent{0};
 static ymcc::input::identityRefresh::DeferredStop g_xinputDeferredFeedbackStop;
 // Sampling owns g_gamepadReadMx. Never acquire g_feedbackPulseMx here.
 static bool xinputFeedbackIdentityProbe(DWORD slot,bool available,const std::wstring& path,XInputSlotIdentity kind,
- bool edge,bool requested,bool unknownBefore,unsigned long long epoch,unsigned long long power) {
+ bool edge,bool requested,bool unknownBefore,unsigned long long epoch,unsigned long long power,
+ ULONGLONG tick,std::uint64_t desktopSession) {
     using namespace ymcc::input::identityRefresh;
     if(msiClawKnownBoardAuthority())
         g_msiOwnedReturnSlotPaths[slot]=(available&&kind==XInputSlotIdentity::Physical)?path:std::wstring{};
-    const auto result=g_xinputFeedbackIdentity[slot].observe({available,edge,requested,unknownBefore,path,
+    const auto result=desktopMouseObserveXboxIdentity(slot,{available,edge,requested,unknownBefore,path,
         kind==XInputSlotIdentity::Physical?Kind::Physical:kind==XInputSlotIdentity::Virtual?Kind::Virtual:Kind::Unknown,
-        epoch,g_xinputSlotIdentityEpoch.load(std::memory_order_acquire),power,currentPowerGeneration()});
+        epoch,g_xinputSlotIdentityEpoch.load(std::memory_order_acquire),power,currentPowerGeneration()},tick,desktopSession);
     if(available&&kind==XInputSlotIdentity::Physical&&!path.empty()) {
         const auto key=ascii_lower(W2U(path));
         if(!g_axisCalibrationXinputKeys[slot]||*g_axisCalibrationXinputKeys[slot]!=key)
@@ -61312,7 +61316,7 @@ static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = n
                     // 路径暂不可读：保持 Unknown，按有界节拍重查（不逐帧重试）。
                 } else if (!ymccOpenXInputAvailable()) {
                     feedbackIdentityRetry=xinputFeedbackIdentityProbe(i,false,L"",XInputSlotIdentity::Unknown,
-                        edgeProbe,reprobeRequested,unknownBefore,feedbackProbeEpoch,feedbackProbePower);
+                        edgeProbe,reprobeRequested,unknownBefore,feedbackProbeEpoch,feedbackProbePower,probeNow,desktopSession);
                     // OpenXInput 不可用 ⇒ 判为物理（掩码位不置）= 原行为，零回归。
                     g_xinputVirtualEndpointProbed |= slotBit;
                     g_xinputVirtualEndpointMask &= ~slotBit;
@@ -61328,7 +61332,7 @@ static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = n
                         /*virtualIdentity=*/!slotPath.empty() &&
                             hidHideIsVirtualIdentity(W2U(slotPath), {}));
                     feedbackIdentityRetry=xinputFeedbackIdentityProbe(i,true,slotPath,slotIdentity,
-                        edgeProbe,reprobeRequested,unknownBefore,feedbackProbeEpoch,feedbackProbePower);
+                        edgeProbe,reprobeRequested,unknownBefore,feedbackProbeEpoch,feedbackProbePower,probeNow,desktopSession);
                     // R112: an event during the path query retires this result.
                     // Keep feedback observation/stop ownership unchanged, but do
                     // not sign the old identity into the new Physical generation.
@@ -61420,6 +61424,7 @@ static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = n
             // （槽号复用/重枚举必须重新确认，不继承任何旧身份/准入）。
             g_xinputKnownSlotMask &= ~(1u << i);
             xinputSlotsMarkDiscoveryDirty();
+            desktopMouseRetireExcludedXbox(~(1u<<i),probeNow,desktopSession);
             // 批113：槽号复用/重枚举必须重新解析身份（与"不继承旧准入"同一条纪律）。
             g_xinputVirtualEndpointProbed &= ~(1u << i);
             g_xinputVirtualEndpointMask &= ~(1u << i);
@@ -61685,6 +61690,7 @@ static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = n
     const DWORD admittedMask = externalPriority ? (physicalMask & externalMask) :
         (g_xinputPhysicalSourceLocked ? (physicalMask & g_xinputPhysicalSourceMask) : physicalMask);
     g_xinputAdmittedMask = admittedMask;
+    desktopMouseRetireExcludedXbox(admittedMask,probeNow,desktopSession);
     live = admittedMask != 0;
     // R10-R2 M3 修正：**合格 XInput 重新准入**观察点——以"设备重新出现在系统 XInput 物理面"
     // 作为物理归还的合格证据清偿 mode1 归还债务（write receipt 绝不单独清偿）。仅当本地路线已
@@ -69611,6 +69617,26 @@ static void desktopMousePhysicalFrame(const XINPUT_GAMEPAD& pad,ymcc::desktopMou
     if(wake)g_mousePolicy.desktopSampleReady();
 }
 
+// The existing reader mutex serializes both paths. Send the offline edge
+// before finishing the scan, including when the worker already took a batch.
+static void desktopMouseRetireExcludedXbox(DWORD mask,ULONGLONG tick,std::uint64_t session) noexcept {
+    if(session&&g_desktopMouseSourceFence.xboxExcluded(mask))
+        desktopMousePhysicalFrame({}, {},false,tick,session);
+}
+
+static ymcc::input::identityRefresh::Update desktopMouseObserveXboxIdentity(DWORD slot,
+    const ymcc::input::identityRefresh::Probe& probe,ULONGLONG tick,std::uint64_t session) noexcept {
+    auto& identity=g_xinputFeedbackIdentity[slot];
+    const auto result=identity.observe(probe);
+    if(session){
+        const auto proof=identity.capture(probe.currentEpoch,probe.currentPower);
+        const auto binding=proof.valid&&!proof.legacyFallback?proof.episode:0;
+        if(g_desktopMouseSourceFence.xboxBindingLost(slot,binding))
+            desktopMousePhysicalFrame({}, {},false,tick,session);
+    }
+    return result;
+}
+
 static int desktopMouseSend(const ymcc::desktopMouse::Event& e) {
     using namespace ymcc::desktopMouse;
     if(e.kind==Event::Move)return 0; // Movement uses its checked screen point.
@@ -70040,8 +70066,11 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         if(activeMatches&&(hiddenWake||cursorObservation->state==DesktopCursor::Suppressed)&&ownedHit&&!c.pointerOnly&&!gui.hwndCapture&&
            !(gui.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))&&
            !g_desktopMouseMapper.pointerButtonHeld()&&
-           cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire)&&
-           desktopMouseWakeCursor(target,hiddenWake?&cursorObservation->hiddenWakeRemaining:nullptr))return 1;
+           cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire)){
+            if(desktopMouseWakeCursor(target,hiddenWake?&cursorObservation->hiddenWakeRemaining:nullptr))return 1;
+            // A failed wake is not permission for a second output attempt.
+            if(!desktopMouseCurrent()||!frame.fresh(GetTickCount64())||!desktopMouseSourceCurrent(frame))return 0;
+        }
         if(target.x==start.x&&target.y==start.y)return 1;
         return SetCursorPos(target.x,target.y)?1:0;
     }

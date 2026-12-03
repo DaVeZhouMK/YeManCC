@@ -146,6 +146,7 @@ static bool cursorInfoReady=true,cursorEventAtHit=false;
 static POINT cursor{-100,30},hitPoint{};
 static RECT modeledClip{-500,0,101,101};
 static bool guiReady=true,activeMissing=false,hasMonitor=true,advancingCursor=false,revokeAtHit=false,remapAtHit=false;
+static std::function<void()> onceAtHit,onceAtWake;
 static unsigned moves=0,cursorReads=0;
 static constexpr DWORD unsafePid=42,shellPid=43;
 static HWND shellWindow=hwnd(50),shellChildRoot=hwnd(51);
@@ -175,6 +176,7 @@ static HMONITOR modelMonitor(POINT,DWORD){return hasMonitor?reinterpret_cast<HMO
 static HWND modelHit(POINT point){
     hitPoint=point;if(revokeAtHit)observedWindow=11;if(remapAtHit)++g_xinputSlotIdentityEpoch;
     if(cursorEventAtHit)++g_desktopMouseCursorEpoch;
+    if(auto callback=std::exchange(onceAtHit,{}))callback();
     return hitAtStart&&point.x==cursor.x&&point.y==cursor.y?*hitAtStart:hit;
 }
 static BOOL modelSetCursor(int x,int y){cursor={x,y};++moves;return TRUE;}
@@ -185,6 +187,7 @@ static UINT modelWake(UINT n,INPUT* input,int size){
     if(n!=1||size!=sizeof(INPUT)||input->type!=INPUT_MOUSE||
        input->mi.dwFlags!=(MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK))return 0;
     ++cursorWakeAttempts;
+    if(auto callback=std::exchange(onceAtWake,{}))callback();
     if(!cursorWakeSucceeds)return 0;
     ++cursorWakePackets;
     cursor={-500+input->mi.dx*601/65536,input->mi.dy*101/65536};
@@ -572,6 +575,19 @@ int main(){
             "next hidden episode may make two attempts while preserving checked position on failure");
         verify(step(64)&&step(61)&&cursorWakeAttempts==attempts+4&&cursorWakePackets==packets+1&&moves==beforeMove+5,
             "unchanged ordinary hiding stops after two failures even when the cooldown elapses");
+        for(auto boundary:{"game","summon","power"}){
+            cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+            onceAtWake=[&]{
+                if(std::string_view(boundary)=="game"){auto game=noGame;game.game.pid=55;publish(game);}
+                else if(std::string_view(boundary)=="summon")g_desktopMouseSummonUntil=modeledTick+100;
+                else sleepCurrent=false;
+            };
+            const auto beforeFallback=moves,beforeAttempt=cursorWakeAttempts;
+            const auto label=std::string("failed visibility wake cannot position after ")+boundary+" revokes admission";
+            verify(!step(125)&&moves==beforeFallback&&cursorWakeAttempts==beforeAttempt+1,
+                label.c_str());
+            publish(noGame);g_desktopMouseSummonUntil=0;sleepCurrent=true;
+        }
         cursorWakeSucceeds=true;cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
         modeledTick=xboxFrame.tick;
         verify(deckProof(DeckState::Clear,modeledTick),"restore qualification after the visibility retry case");
@@ -727,6 +743,55 @@ int main(){
         ++g_desktopMouseFeedSession;
         g_desktopMouseFeeding.store(true);
     };
+    for(const unsigned reason:{0u,1u,2u,3u}){
+        // Unknown, a different physical path, virtual reclassification, or an
+        // excluded slot. Keep the global epochs unchanged for these transitions.
+        slot(1,Kind::Physical,true);g_xinputPads[1]={};cursor={-300,30};
+        armFocusCase(false);read(2);desktopMousePump();
+        const auto before=injected.size();
+        g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;g_xinputPads[1].sThumbLX=32767;
+        modeledTick+=16;read(2);desktopMousePump();
+        const auto pointer=g_desktopMouseMapper.pointerContinuation();
+        verify(pointer&&injected.size()==before+1&&injected.back().kind==Event::Down,"old Xbox owns A and the pointer");
+        const auto session=g_desktopMouseFeedSession.load();
+        const auto probe=[&](unsigned index,Kind kind,std::wstring_view path){
+            desktopMouseObserveXboxIdentity(index,{true,false,false,false,path,kind,81,81,21,21},modeledTick,session);
+        };
+        const auto samplesBeforeProbes=g_mousePolicy.samples;
+        probe(0,Kind::Virtual,L"unrelated-virtual");
+        for(unsigned i=0;i<10000;++i)probe(1,Kind::Physical,L"KNOWN-ENDPOINT");
+        desktopMouseRetireExcludedXbox(2,modeledTick,session);
+        verify(g_desktopMouseSourceFence.current(pointer->serial)&&g_mousePolicy.samples==samplesBeforeProbes,
+            "stable verified Xbox and changes to another slot cannot retire the selected Xbox");
+        modeledTick+=16;g_xinputPads[1].wButtons|=XINPUT_GAMEPAD_X;read(2);
+        const auto beforeRetireMove=moves;
+        const auto retire=[&]{
+            if(reason==0)probe(1,Kind::Unknown,L"");
+            else if(reason==1)probe(1,Kind::Physical,L"replacement-endpoint");
+            else if(reason==2)probe(1,Kind::Virtual,L"virtual-endpoint");
+            else desktopMouseRetireExcludedXbox(0,modeledTick,session);
+        };
+        // Exercise retirement both before take() and during dispatch, after
+        // the worker already removed the batch from the mailbox.
+        if(reason==1||reason==2)onceAtHit=retire;else retire();
+        desktopMousePump();desktopMousePump();
+        verify(!onceAtHit&&!g_desktopMouseSourceFence.current(pointer->serial)&&moves==beforeRetireMove&&
+            injected.size()==before+2&&injected.back().kind==Event::Up&&injected.back().action==LeftClick,
+            "before the next offer, retire queued or in-flight movement and X; release A exactly once");
+        // Unknown can recover with the SAME per-slot binding episode.
+        // A physical replacement or a recovered source still needs neutral.
+        if(reason==0)probe(1,Kind::Physical,L"known-endpoint");
+        if(reason==2)probe(1,Kind::Physical,L"replacement-endpoint");
+        modeledTick+=16;read(2);desktopMousePump();
+        verify(moves==beforeRetireMove&&injected.size()==before+2,"a recovered or replaced Xbox cannot replay held input");
+        g_xinputPads[1]={};modeledTick+=16;read(2);desktopMousePump();
+        g_xinputPads[1].sThumbLX=32767;g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;
+        modeledTick+=16;read(2);desktopMousePump();
+        verify(moves==beforeRetireMove+1&&injected.size()==before+3&&injected.back().kind==Event::Down&&
+            injected.back().action==RightClick,"fresh neutral restores stick motion and the next X press");
+        desktopMouseDisarm();
+    }
+    slot(1,Kind::Physical,true);g_xinputPads[1]={};
     for(const bool mouse:{true,false}){
         const WORD button=mouse?XINPUT_GAMEPAD_A:XINPUT_GAMEPAD_B;
         const auto action=mouse?LeftClick:Backspace;

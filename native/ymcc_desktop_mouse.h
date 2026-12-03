@@ -91,6 +91,12 @@ class SourceFence {
     bool live_=false;
     std::atomic<std::uint64_t> serial_{1};
 public:
+    bool xboxExcluded(DWORD mask) const noexcept {
+        return live_&&last_.kind==Xbox&&last_.slot<4&&!(mask&(1u<<last_.slot));
+    }
+    bool xboxBindingLost(unsigned slot,std::uint64_t binding) const noexcept {
+        return live_&&last_.kind==Xbox&&last_.slot==slot&&last_.binding!=binding;
+    }
     std::uint64_t publish(const Source& source,bool live) noexcept {
         if(live_==live&&last_==source)return serial_.load(std::memory_order_relaxed);
         last_=source;live_=live;
