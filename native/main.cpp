@@ -69887,17 +69887,17 @@ static bool desktopMouseWindowPermitted(HWND window,DWORD owner) {
     return sameOwner(window)&&(root==window||sameOwner(root));
 }
 
-static bool desktopMouseMenuApproach(HWND window) {
+static HWND desktopMouseShellChromeRoot(HWND window) {
     const HWND shell=GetShellWindow();DWORD owner=0;
-    if(!window||!shell||!GetWindowThreadProcessId(shell,&owner)||!owner)return false;
+    if(!window||!shell||!GetWindowThreadProcessId(shell,&owner)||!owner)return nullptr;
     const HWND root=GetAncestor(window,GA_ROOT);
     const auto sameOwner=[&](HWND h){DWORD pid=0;return h&&GetWindowThreadProcessId(h,&pid)&&pid==owner;};
-    if(!sameOwner(window)||(root!=window&&!sameOwner(root)))return false;
-    if(root==shell)return true;
+    if(!sameOwner(window)||(root!=window&&!sameOwner(root)))return nullptr;
+    if(root==shell)return root;
     wchar_t name[32]{};
-    if(!root||!GetClassNameW(root,name,static_cast<int>(std::size(name))))return false;
+    if(!root||!GetClassNameW(root,name,static_cast<int>(std::size(name))))return nullptr;
     const std::wstring_view type(name);
-    return type==L"WorkerW"||type==L"Shell_TrayWnd"||type==L"Shell_SecondaryTrayWnd";
+    return type==L"WorkerW"||type==L"Shell_TrayWnd"||type==L"Shell_SecondaryTrayWnd"?root:nullptr;
 }
 
 static bool desktopMouseSourceCurrent(const ymcc::desktopMouse::Frame& frame) {
@@ -69991,7 +69991,10 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     const HWND foreground=reinterpret_cast<HWND>(c.window);
     if(!GetGUIThreadInfo(0,&gui))return 0;
     const auto isPopup=[&](HWND window){return pointer&&desktopMousePopup(window,gui,foreground,c.pid);};
-    if(gui.hwndActive!=foreground&&!isPopup(gui.hwndActive))return 0;
+    const bool activeMatches=gui.hwndActive==foreground||isPopup(gui.hwndActive);
+    // Activation can briefly be absent while the Explorer foreground lease
+    // still holds. Allow only checked positioning, never a new input packet.
+    if(!activeMatches&&!(move&&c.explorer&&!gui.hwndActive&&!gui.hwndCapture))return 0;
     if(gui.hwndCapture&&!desktopMouseWindowPermitted(gui.hwndCapture,c.pid)&&!isPopup(gui.hwndCapture))return 0;
     // Wheel may follow hover or keyboard focus. Keyboard actions require known focus.
     if((!pointer||(wheel&&gui.hwndFocus))&&!desktopMouseWindowPermitted(gui.hwndFocus,c.pid))return 0;
@@ -70013,8 +70016,13 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         if(!ownedHit){
             // Explorer folders can run in a different process from the real
             // desktop/taskbar. Start11 keeps its original approach-only rule.
-            if(wheel||!(c.explorer||(move&&c.pointerOnly))||gui.hwndCapture||g_desktopMouseMapper.pointerButtonHeld()||
-               !desktopMouseMenuApproach(pointerWindow))return 0;
+            if(wheel||!(c.explorer||(move&&c.pointerOnly))||gui.hwndCapture)return 0;
+            const HWND shellRoot=desktopMouseShellChromeRoot(pointerWindow);
+            if(!shellRoot)return 0;
+            // A held click can move within the same shell root, but cannot
+            // enter it from a different window or authorize another button.
+            if(g_desktopMouseMapper.pointerButtonHeld()&&
+               !(move&&c.explorer&&!c.pointerOnly&&desktopMouseShellChromeRoot(WindowFromPoint(start))==shellRoot))return 0;
         }
         POINT last{};
         if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return 0;
@@ -70025,7 +70033,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         const bool hiddenWake=cursorObservation->state==DesktopCursor::Hidden&&cursorObservation->hiddenWakeRemaining;
         // Visibility is only needed for the extra wake packet. Positioning
         // still uses the live routing checks. Menus and drags never get a wake.
-        if((hiddenWake||cursorObservation->state==DesktopCursor::Suppressed)&&ownedHit&&!c.pointerOnly&&!gui.hwndCapture&&
+        if(activeMatches&&(hiddenWake||cursorObservation->state==DesktopCursor::Suppressed)&&ownedHit&&!c.pointerOnly&&!gui.hwndCapture&&
            !(gui.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))&&
            !g_desktopMouseMapper.pointerButtonHeld()&&
            cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire)&&

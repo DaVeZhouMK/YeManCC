@@ -139,12 +139,13 @@ static HWND hwnd(std::uintptr_t n){return reinterpret_cast<HWND>(n);}
 static HWND modelForeground(){return hwnd(observedWindow);}
 static HWND hit=hwnd(30),capture=nullptr,focus=hwnd(30),hitRoot=hwnd(10);
 static HWND menuOwner=nullptr,activePopup=nullptr;
+static std::optional<HWND> hitAtStart;
 static DWORD guiFlags=0,cursorFlags=CURSOR_SHOWING;
 static unsigned cursorInfoReads=0;
 static bool cursorInfoReady=true,cursorEventAtHit=false;
 static POINT cursor{-100,30},hitPoint{};
 static RECT modeledClip{-500,0,101,101};
-static bool guiReady=true,hasMonitor=true,advancingCursor=false,revokeAtHit=false,remapAtHit=false;
+static bool guiReady=true,activeMissing=false,hasMonitor=true,advancingCursor=false,revokeAtHit=false,remapAtHit=false;
 static unsigned moves=0,cursorReads=0;
 static constexpr DWORD unsafePid=42,shellPid=43;
 static HWND shellWindow=hwnd(50),shellChildRoot=hwnd(51);
@@ -163,7 +164,7 @@ static int modelClass(HWND window,wchar_t* out,int capacity){
     name.copy(out,name.size());out[name.size()]=0;return static_cast<int>(name.size());
 }
 static BOOL modelGui(DWORD,GUITHREADINFO* info){
-    info->hwndActive=activePopup?activePopup:modelForeground();info->hwndCapture=capture;info->hwndFocus=focus;
+    info->hwndActive=activeMissing?nullptr:activePopup?activePopup:modelForeground();info->hwndCapture=capture;info->hwndFocus=focus;
     info->hwndMenuOwner=menuOwner;info->flags=guiFlags;
     return guiReady&&info->cbSize==sizeof(*info);
 }
@@ -174,7 +175,7 @@ static HMONITOR modelMonitor(POINT,DWORD){return hasMonitor?reinterpret_cast<HMO
 static HWND modelHit(POINT point){
     hitPoint=point;if(revokeAtHit)observedWindow=11;if(remapAtHit)++g_xinputSlotIdentityEpoch;
     if(cursorEventAtHit)++g_desktopMouseCursorEpoch;
-    return hit;
+    return hitAtStart&&point.x==cursor.x&&point.y==cursor.y?*hitAtStart:hit;
 }
 static BOOL modelSetCursor(int x,int y){cursor={x,y};++moves;return TRUE;}
 static unsigned cursorWakePackets=0,cursorWakeAttempts=0;
@@ -380,6 +381,53 @@ int main(){
     g_desktopMouseContext.explorer=true;hit=hwnd(51);
     verify(dispatch(move)&&dispatch(click)&&!dispatch(scroll),"verified Explorer folder can reach and click the taskbar in another process");
     hit=hwnd(54);verify(!dispatch(move)&&!dispatch(click),"Explorer bridge does not authorize other-process file windows");
+    activeMissing=true;hit=hwnd(30);cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+    const auto transitionWakeAttempts=cursorWakeAttempts;
+    verify(dispatch(move)&&cursorWakeAttempts==transitionWakeAttempts,
+        "Explorer moves on its own surface during an active-window gap without a cursor wake packet");
+    verify(!dispatch(click)&&!dispatch(scroll)&&!dispatch(key),"missing active window does not authorize actions");
+    capture=hwnd(99);verify(!dispatch(move),"unknown activation never admits foreign capture");capture=nullptr;
+    hit=hwnd(99);verify(!dispatch(move),"unknown activation still denies a foreign destination");
+    hit=hwnd(30);revokeAtHit=true;verify(!dispatch(move),"active-window gap cannot hide a real foreground change");
+    observedWindow=10;revokeAtHit=false;
+    activeMissing=false;cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+    for(const auto button:{XINPUT_GAMEPAD_A,XINPUT_GAMEPAD_X}){
+        const auto action=button==XINPUT_GAMEPAD_A?LeftClick:RightClick;
+        auto profile=defaults();
+        profile.buttons[A]=LeftClick;profile.buttons[X]=RightClick;
+        auto frame=xboxFrame;frame.pad={};
+        hit=hwnd(55);hitAtStart=hwnd(51);cursor={-100,30};
+        const auto beforeMoves=moves;
+        const auto beforeActions=injected.size();
+        const auto step=[&]{
+            const bool success=g_desktopMouseMapper.frame(frame,profile,false,
+                [&](const Event& e){return desktopMouseDispatch(e,frame);});
+            frame.tick+=16;modeledTick+=16;
+            return success;
+        };
+        verify(step(),"neutral arms the Explorer mouse");
+        frame.pad.sThumbLX=32767;frame.pad.wButtons=static_cast<WORD>(button);
+        verify(step()&&moves==beforeMoves+1&&injected.size()==beforeActions+1&&injected.back().action==action,
+            "a deliberate click on the separate taskbar process is submitted once");
+        verify(step()&&moves==beforeMoves+2&&injected.size()==beforeActions+1,
+            "holding a taskbar button does not freeze movement inside the same taskbar root");
+        hitAtStart=hwnd(30);
+        verify(step()&&moves==beforeMoves+2,"held input cannot enter a different shell root");
+        hit=hwnd(52);hitAtStart=hwnd(51);
+        verify(step()&&moves==beforeMoves+2,"held input cannot cross between taskbars");
+        hit=hwnd(55);capture=hwnd(30);
+        verify(step()&&moves==beforeMoves+2,"Explorer capture cannot move on separate taskbar chrome");
+        capture=nullptr;activeMissing=true;
+        verify(step()&&moves==beforeMoves+3,"same taskbar can move through a transient active-window gap");
+        frame.pad.wButtons=0;
+        verify(step()&&moves==beforeMoves+4&&injected.size()==beforeActions+2&&
+            injected.back().kind==Event::Up&&injected.back().action==action,
+            "taskbar release settles exactly once without forcing the stick to center");
+        activeMissing=false;hitAtStart.reset();
+        verify(g_desktopMouseMapper.reset(desktopMouseSend),"no taskbar input remains held");
+        modeledTick=xboxFrame.tick;
+    }
+    injected.resize(outputCount+1); // Keep subsequent controls independent of the trace actions.
     g_desktopMouseContext.explorer=false;
     g_desktopMouseContext.pointerOnly=true;hit=hwnd(30);
     --modeledClip.right;cursor.x=98;
