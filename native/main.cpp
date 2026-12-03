@@ -69610,6 +69610,19 @@ static bool desktopMouseGameClear(const NativeGameValveSnapshot* snapshot,ULONGL
     return proof.current(now,rules,power,inventory);
 }
 
+static void desktopMouseGameStartupHint(std::uint64_t rules,bool recognized) {
+    if(!recognized||!g_desktopMouseFeeding.load(std::memory_order_acquire)||
+       g_mousePolicyMode.load(std::memory_order_acquire)==0)return;
+    const auto snapshot=g_gameValveObservation.load(std::memory_order_acquire);
+    auto inventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
+    if(!desktopMouseGameClear(snapshot.get(),GetTickCount64(),rules,currentPowerGeneration(),inventory)||
+       rules!=g_gameRulesEpoch.load(std::memory_order_acquire))return;
+    // Retire the old receipt before waking the existing policy worker.
+    // Multiple window notifications cannot retire the same inventory twice.
+    if(!ymcc::gameInventory::invalidateIfCurrent(inventory))return;
+    desktopMouseBoundary();g_mousePolicy.wake();
+}
+
 static bool desktopMouseSourceKnownAbsent(const ymcc::sleeppower::SharedPowerV1& power,ULONGLONG now) {
     std::unique_lock lock(g_inputCaptureGamepadSnapshotMx,std::try_to_lock);
     if(!lock.owns_lock())return false;
@@ -73913,8 +73926,10 @@ static ymcc::steamgamefacts::StartupLaunchCapture nativeSteamCaptureStartupLaunc
 static void steamStartupLaunchWindowFact(ymcc::steamsession::WindowProcessCache& cache,DWORD pid,DWORD event,
     const std::wstring& image,std::shared_ptr<const ymcc::steamsession::IdentitySnapshot> expected){
     ymcc::steamgamefacts::startupdiagnostic::Scope trace(pid,ymcc::steamgamefacts::startupdiagnostic::Stage::Main,"main-lifecycle-or-power-unavailable");
+    const bool recovery=g_sleepRecoveryAutoEnabled.load(std::memory_order_acquire);
+    const bool mouse=g_desktopMouseFeeding.load(std::memory_order_acquire);
     if(event!=EVENT_OBJECT_CREATE||!expected||g_aiFanMockSession.isolated||g_exitRequested.load(std::memory_order_acquire)||
-        !g_sleepRecoveryAutoEnabled.load(std::memory_order_acquire)||g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Ready)return;
+        (!recovery&&!mouse)||g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Ready)return;
     std::shared_ptr<const NativeGameRulesSnapshot> rules;unsigned long long ruleEpoch=0;
     trace.reached("main-rule-memory-unavailable");
     {std::unique_lock lock(g_gameRulesMx,std::try_to_lock);
@@ -73924,6 +73939,8 @@ static void steamStartupLaunchWindowFact(ymcc::steamsession::WindowProcessCache&
     trace.reached("main-name-unavailable");const auto name=sgBaseName(image);if(name.empty())return;
     const bool white=sgNameExcludedBy(name,rules->whitelist);
     trace.reached("main-name-excluded");if(!white&&(nativeMonitorExcluded(name)||sgNameExcludedBy(name,rules->excludes)))return;
+    if(mouse)desktopMouseGameStartupHint(ruleEpoch,white||nativeIsConfiguredGameExe(name,rules->configured));
+    if(!recovery)return;
     // Same name prefilter as nativeScanGameOnePid: ordinary automatic candidates
     // are factual hints too. Only the original GameValve may qualify/select one.
     trace.reached("main-game-link-owner-unavailable");

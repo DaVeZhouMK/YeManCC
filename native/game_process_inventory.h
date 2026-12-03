@@ -201,6 +201,12 @@ inline auto readSharedBasicSnapshot(ULONGLONG maxAge = 250) {
 inline std::atomic<unsigned long long> invalidation{1};
 inline thread_local unsigned manualDepth = 0;
 inline void invalidate() noexcept { invalidation.fetch_add(1, std::memory_order_release); ymcc::processInventory::invalidate(); }
+static inline bool invalidateIfCurrent(unsigned long long ticket) noexcept {
+    if(ticket==(std::numeric_limits<unsigned long long>::max)()||
+       !invalidation.compare_exchange_strong(ticket,ticket+1,std::memory_order_acq_rel))return false;
+    ymcc::processInventory::invalidate();
+    return true;
+}
 class ManualScope {
     bool active_;
 public:

@@ -27,7 +27,11 @@ struct NativeGameValveSnapshot {
 };
 namespace ymcc::gameInventory {
     inline constexpr ULONGLONG topologyIntervalMs=5000;
-    inline std::atomic<std::uint64_t> invalidation{31};
+    inline std::atomic<unsigned long long> invalidation{31};
+}
+namespace ymcc::processInventory {
+    static unsigned processInvalidations=0;
+    static void invalidate(){++processInvalidations;}
 }
 static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveObservation;
 static std::atomic<std::uint64_t> g_desktopMouseBoundary{1},g_desktopMouseSummonUntil{0},g_gameRulesEpoch{11};
@@ -429,6 +433,37 @@ int main(){
             "neutral followed by a new press re-arms desktop input");
         desktopMouseDisarm();
     }
+
+    armFocusCase(true);
+    g_xinputPads[1].wButtons=0;read(2);desktopMousePump();
+    g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;read(2);desktopMousePump();
+    const auto launchOutputs=injected.size();
+    verify(injected.back().kind==Event::Down&&injected.back().action==RightClick,"right button is held before a background launch");
+    const auto launchWakes=g_mousePolicy.wakes;
+    g_mousePolicyMode=0;desktopMouseGameStartupHint(11,true);g_mousePolicyMode=2;
+    desktopMouseGameStartupHint(11,false);
+    desktopMouseGameStartupHint(12,true);
+    verify(desktopMouseCurrent()&&!ymcc::processInventory::processInvalidations&&g_mousePolicy.wakes==launchWakes,
+        "off mode, ordinary windows and retired game rules do not start a new game refresh");
+    desktopMouseGameStartupHint(11,true);
+    desktopMouseGameStartupHint(11,true);
+    verify(!desktopMouseCurrent()&&ymcc::processInventory::processInvalidations==1&&g_mousePolicy.wakes==launchWakes+1,
+        "recognized background launch retires an otherwise valid empty receipt once");
+    desktopMousePump();
+    verify(injected.size()==launchOutputs+1&&injected.back().kind==Event::Up&&injected.back().action==RightClick&&
+        !g_desktopMouseFeeding,"known launch releases held right button without a foreground change");
+    armFocusCase(true);
+    verify(!desktopMouseCurrent(),"new desktop session cannot reuse the pre-launch proof");
+    auto postLaunch=noGame;++postLaunch.qualificationInventory;
+    g_desktopMouseContext.desktopInventory=postLaunch.qualificationInventory;
+    publish(postLaunch);
+    verify(desktopMouseCurrent(),"only a post-launch empty proof can restore desktop eligibility");
+    verify(!ymcc::gameInventory::invalidateIfCurrent(noGame.qualificationInventory)&&
+        !ymcc::gameInventory::invalidateIfCurrent((std::numeric_limits<unsigned long long>::max)())&&
+        ymcc::processInventory::processInvalidations==1,"stale or exhausted ticket cannot re-invalidate the shared inventory");
+    desktopMouseDisarm();
+    ymcc::gameInventory::invalidation=noGame.qualificationInventory;
+    publish(noGame);
 
     auto refreshContext=g_desktopMouseContext;
     refreshContext.desktopOnly=true;refreshContext.desktop=false;
