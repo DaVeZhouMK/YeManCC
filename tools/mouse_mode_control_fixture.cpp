@@ -29,7 +29,7 @@ static void ymccResolveMachineIdentityOnce(){}
 static int g_asyncMode=0;
 static std::atomic<int> g_mousePolicyMode{2};
 static unsigned reads=0,writes=0,joyStarts=0,joyStops=0,gamebarStarts=0,gamebarStops=0,saves=0,cases=0;
-static unsigned readbackAdmissions=0,joyReadCount=0,joyUnknownAt=0;
+static unsigned readbackAdmissions=0,joyReadCount=0,joyUnknownAt=0,policyWakes=0;
 static json lastEvent,lastFeedback;
 static const std::wstring JOYXOFF_EXE=L"isolated-fixture/Joyxoff.exe";
 namespace fspath {
@@ -116,6 +116,7 @@ static json mousePolicyGet();
 static json mousePolicySet(const std::string& mode,bool=false,const std::function<bool()>& valid={},const json* bootContext=nullptr){if(bootContext)throw std::runtime_error("boot scheduling requires actual Runtime fixture");if(valid&&!valid())return mouseModeRequestExpired();return mouseModeApplyState(mode=="on",valid);}
 static json mousePolicyCycle(){return mouseModeApplyState(!joyRunning);}
 struct PolicyScheduleBoundary {json receipt=json::object();int current(){return 0;}json set(int){return mouseModeGetState();}json refresh(const std::function<bool()>& valid={}){if(valid&&!valid())return mouseModeRequestExpired();return mouseModeGetState();}json state(){return receipt;}
+void wake(){++policyWakes;}
 json acceptBackendReadback(json observed){++readbackAdmissions;
  for(const auto* key:{"mode","scene","policyReason","requestedOn","pending","sequence","observedAt","foregroundPid","foregroundCreated","foregroundWindow"})if(receipt.contains(key))observed[key]=receipt[key];
  if(receipt.contains("ok")&&!receipt.value("ok",true)){observed["ok"]=false;for(const auto* key:{"error","reason"})if(receipt.contains(key))observed[key]=receipt[key];}return observed;
@@ -132,7 +133,7 @@ static void reset(){
  g_desktopMouseFocusResume=resumedPointer=0;g_desktopMouseFeedSession=0;
  requestedEnabled=true;joyRunning=false;joyKnown=true;joyAvailable=true;gamebarOn=false;g_machineIdentity.family=YmccFamily::Unknown;
  joyStartFails=joyStopFails=gamebarSetFails=switchToSdOnStart=settingsWriteFails=false;gamebarHr=S_OK;
- readbackAdmissions=joyReadCount=joyUnknownAt=0; reads=writes=joyStarts=joyStops=gamebarStarts=gamebarStops=saves=0;lastEvent=lastFeedback=json::object();
+ readbackAdmissions=joyReadCount=joyUnknownAt=policyWakes=0; reads=writes=joyStarts=joyStops=gamebarStarts=gamebarStops=saves=0;lastEvent=lastFeedback=json::object();
 }
 int main(){try{
  registerMouseHandlers();
@@ -148,6 +149,7 @@ int main(){try{
  need(savedGamepad["mouseBackend"]=="gamebar"&&g_mouseBackend=="ymcc"&&g_legacyGamebarMouseRetirement,"load-backfill-preserves-retirement-marker");
  auto pending=handlers.at("summon.set")({{"mouseBackend","joyxoff"},{"mouseToggle",false}});
  need(pending["mouseBackend"]=="ymcc"&&savedGamepad["mouseBackend"]=="gamebar"&&savedGamepad["mouseToggle"]==false,"ordinary-save-keeps-retirement-marker");
+ need(policyWakes==0,"ordinary-save-cannot-schedule-a-provider-switch-with-migration-pending");
  gamebarSetFails=true;pending=mouseModeSetBackend("joyxoff");
  need(!pending.value("ok",true)&&pending["reason"]=="legacy_mouse_retirement_failed"&&savedGamepad["mouseBackend"]=="gamebar"&&gamebarOn&&joyStarts==0,"failed-disable-retains-retirement-marker");
  gamebarSetFails=false;settingsWriteFails=true;pending=mouseModeApplyState(true);
@@ -231,6 +233,10 @@ int main(){try{
  reset();state=mouseModeSetBackend("bad");need(!state.value("ok",true)&&writes==0&&saves==0,"invalid-provider-rejected");
  reset();joyRunning=true;state=mouseModeSetBackend("steam");need(!state.value("ok",true)&&state.value("reason",std::string{})=="steam-desktop-mouse-retired"&&g_mouseBackend=="joyxoff"&&joyRunning&&reads==0&&writes==0&&saves==0,"retired-steam-backend-cannot-touch-working-provider");
  reset();state=handlers.at("summon.set")({{"mouseBackend","steam"}});need(g_mouseBackend=="joyxoff"&&state["mouseBackend"]=="joyxoff"&&writes==0,"legacy-preference-ipc-cannot-select-steam");
+ reset();state=handlers.at("summon.set")({{"mouseBackend","ymcc"}});
+ need(state["mouseBackend"]=="ymcc"&&savedGamepad["mouseBackend"]=="ymcc"&&policyWakes==1&&writes==0,"valid-provider-change-schedules-reconciliation-without-inline-io");
+ state=handlers.at("summon.set")({{"mouseBackend","ymcc"}});
+ need(policyWakes==1&&writes==0,"same-provider-save-does-not-schedule-reconciliation");
  for(const char* mode:{"on","auto","off"}){
   reset();savedGamepad={{"mouseBackend","steam"},{"mouseMode",mode},{"enabled",true},{"bDoubleMinimize",false},{"startDoubleF7",false},{"tdpShortcut",true},{"fpsShortcut",false},{"killGame",true},{"openKeyboard",true},{"returnDesktop",true},{"mouseToggle",true},{"otherUserSetting",71}};
   summonLoad();need(g_mouseBackend=="joyxoff"&&g_mousePolicyMode.load()==0&&saves==1&&savedGamepad["mouseMode"]=="off"&&savedGamepad["otherUserSetting"]==71&&!g_bDoubleMinimize&&!g_fpsShortcut&&writes==0,"retired-steam-preference-migrates-off-without-input-io");
