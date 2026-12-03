@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue';
+import { feedbackOnChange } from '@/bridge/keyFeedback';
 import Dropdown from './Dropdown.vue';
 import { CONTROL_POWER_SCHEMES, normalizeContinuousControls } from '@/bridge/performanceControls';
 import Slider from './Slider.vue';
@@ -208,7 +209,7 @@ onBeforeUnmount(() => {
 </script>
 <template>
  <div ref="fieldsRoot" class="boot-mode-fields" data-gp-slider-draft @gp:slider-edit-start="beginSliderDraft" @gp:slider-edit-end="finishSliderDraft($event)" @gp:slider-edit-cancel="finishSliderDraft($event,true)">
- <div v-if="module==='performance'" class="boot-power-side"><button v-for="item in ['ac','dc'] as const" :key="item" :aria-pressed="powerSide===item" :disabled="disabled" @click="powerSide=item">{{item==='ac'?'交流电 AC':'电池 DC'}}</button></div>
+ <div v-if="module==='performance'" class="boot-power-side"><button v-for="item in ['ac','dc'] as const" :key="item" :aria-pressed="powerSide===item" :disabled="disabled" data-key-feedback-own-cue @click="feedbackOnChange($event, 'InnerTabs', item, () => powerSide, () => { powerSide = item; })">{{item==='ac'?'交流电 AC':'电池 DC'}}</button></div>
  <ScreenTouchpadsSettings v-if="module==='touch'" :key="touchPersona" :persona="touchPersona" :preset-config="touchConfig" :disabled="disabled" :steam-deck-enabled="persona==='steamdeck'" :ps5-enabled="persona==='dualsense-edge'" @preset-update="updateTouch"/>
  <div v-else class="boot-fields" :class="{'monitor-fields':module==='monitor'}">
   <template v-for="field in fields" :key="field.path">

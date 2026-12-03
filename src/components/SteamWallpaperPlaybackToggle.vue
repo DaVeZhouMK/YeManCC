@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import Toggle from './Toggle.vue';
-defineProps<{modelValue:boolean;disabled?:boolean}>();
+import type { KeyFeedbackSwitchCommit } from '@/bridge/keyFeedback';
+defineProps<{modelValue:boolean;disabled?:boolean;commit?:KeyFeedbackSwitchCommit}>();
 const emit=defineEmits<{(event:'update:modelValue',value:boolean):void}>();
 </script>
 <template>
@@ -11,7 +12,7 @@ const emit=defineEmits<{(event:'update:modelValue',value:boolean):void}>();
     </div>
     <div class="steam-wallpaper-playback-control">
       <span class="steam-wallpaper-playback-state" aria-hidden="true">{{modelValue?'ON':'OFF'}}</span>
-      <Toggle :model-value="modelValue" :disabled="disabled" aria-label="动态壁纸播放" @update:model-value="value=>emit('update:modelValue',value)" />
+      <Toggle :model-value="modelValue" :disabled="disabled" :commit="commit" aria-label="动态壁纸播放" @update:model-value="value=>emit('update:modelValue',value)" />
     </div>
   </div>
 </template>

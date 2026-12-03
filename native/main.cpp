@@ -1359,8 +1359,10 @@ static constexpr size_t GAMEPAD_SERIAL_QUEUE_LIMIT = 64;
 // Haptics have one fixed mailbox and one generation-bound stop deadline.
 // No closure allocation, per-MOVE queue entry, spin or extra resident thread.
 static std::optional<ymcc::touchhaptic::Dispatch::Ticket> g_gamepadSerialHaptic;
-struct FeedbackStopDeadline {unsigned long long generation=0,due=0;};
+struct FeedbackStopDeadline {unsigned long long generation=0,due=0,keyEpoch=0;};
 static std::optional<FeedbackStopDeadline> g_gamepadSerialFeedbackStop;
+static std::atomic<unsigned long long> g_keyFeedbackConfirmEpoch{1};
+static std::atomic<unsigned long long> g_keyFeedbackReturnGeneration{0};
 static ymcc::game_feedback::Dispatch g_gamepadSerialGameFeedback;
 static std::atomic<bool> g_gamepadSerialGameInterested{false};
 static void nativeRunGameFeedbackWork(const ymcc::game_feedback::Dispatch::Work& work);
@@ -1381,9 +1383,11 @@ static bool postSteamTrackerCompletionDispatch(std::function<void()> consume) {
     }catch(...){return false;}
 }
 
-static bool gamepadSerialTryPostEvent(const std::string& event, const json& data) {
+static bool gamepadSerialTryPostEvent(const std::string& event, const json& data,
+    unsigned long long actionPower=g_gamepadSerialActionPower,
+    unsigned long long actionRevision=GamepadSerialEvent::BoundRevision) {
     if (!g_hwnd || g_exitRequested.load(std::memory_order_acquire)) return false;
-    auto payload = std::unique_ptr<GamepadSerialEvent>(new GamepadSerialEvent{event, data, g_gamepadSerialActionPower, GamepadSerialEvent::BoundRevision});
+    auto payload = std::unique_ptr<GamepadSerialEvent>(new GamepadSerialEvent{event, data, actionPower, actionRevision});
     return g_gamepadSerialEventMailbox->post(std::move(payload), [](std::uintptr_t token) {
         if (!g_hwnd || g_exitRequested.load(std::memory_order_acquire)) return false;
         return PostMessageW(g_hwnd, WM_GAMEPAD_SERIAL_EVENT, 0, static_cast<LPARAM>(token)) != FALSE;
@@ -1502,14 +1506,44 @@ static bool gamepadSerialSubmitHaptic(const ymcc::touchhaptic::Dispatch::Ticket&
     if(g_exitRequested.load(std::memory_order_acquire)||g_gamepadSerialStopping||g_gamepadSerialHaptic)return false;
     if(!gamepadSerialStartLocked())return false;g_gamepadSerialHaptic=ticket;g_gamepadSerialCv.notify_one();return true;
 }
-static bool gamepadSerialScheduleFeedbackStop(unsigned long long generation,int durationMs) {
+static bool gamepadSerialScheduleFeedbackStop(unsigned long long generation,int durationMs,unsigned long long keyEpoch=0) {
     std::lock_guard<std::mutex> lock(g_gamepadSerialMx);
     if(g_gamepadSerialStopping||g_exitRequested.load(std::memory_order_acquire))return false;
+    if(keyEpoch&&keyEpoch!=g_keyFeedbackConfirmEpoch.load(std::memory_order_acquire))return false;
     if(!gamepadSerialStartLocked())return false;const auto due=GetTickCount64()+(unsigned)durationMs;
     if(!g_gamepadSerialFeedbackStop||ymcc::input::identityRefresh::replaceDeadline(
         g_gamepadSerialFeedbackStop->generation,g_gamepadSerialFeedbackStop->due,generation,due))
-        g_gamepadSerialFeedbackStop=FeedbackStopDeadline{generation,due};
+        g_gamepadSerialFeedbackStop=FeedbackStopDeadline{generation,due,keyEpoch};
+    if(keyEpoch&&(g_gamepadSerialFeedbackStop->generation!=generation||g_gamepadSerialFeedbackStop->keyEpoch!=keyEpoch))return false;
     g_gamepadSerialCv.notify_one();return true;
+}
+
+static void gamepadSerialRetireKeyFeedbackEpoch(bool powerGateClosed = false) {
+    // A retry carries the physical return generation after its original deadline is consumed.
+    // Capture that ownership before retiring the epoch so a newer pulse cannot inherit it.
+    const auto returning = powerGateClosed ? g_keyFeedbackReturnGeneration.load(std::memory_order_acquire) : 0;
+    const auto retired = g_keyFeedbackConfirmEpoch.fetch_add(1, std::memory_order_acq_rel);
+    std::lock_guard<std::mutex> lock(g_gamepadSerialMx);
+    auto& stop = g_gamepadSerialFeedbackStop;
+    if (!stop || !stop->due) return;
+    const bool retiredDeadline = stop->keyEpoch && stop->keyEpoch <= retired;
+    const bool pendingReturn = !stop->keyEpoch && returning && stop->generation == returning;
+    if (retiredDeadline || pendingReturn) {
+        stop->due = 0;
+        g_gamepadSerialCv.notify_one();
+    }
+}
+
+static void gamepadSerialRetryKeyFeedbackReturnOnWake(unsigned long long generation) {
+    if(!generation)return;
+    std::lock_guard<std::mutex> lock(g_gamepadSerialMx);
+    if(!g_gamepadSerialStarted||g_gamepadSerialStopping||g_exitRequested.load(std::memory_order_acquire)||
+        generation!=g_keyFeedbackReturnGeneration.load(std::memory_order_acquire))return;
+    auto& stop=g_gamepadSerialFeedbackStop;
+    if(!stop||ymcc::input::identityRefresh::replaceDeadline(stop->generation,stop->due,generation,0)){
+        stop=FeedbackStopDeadline{generation,0,0};
+        g_gamepadSerialCv.notify_one();
+    }
 }
 
 // B1 前置声明（定义在本文件后段的聚焦隔离模块；此处只用于队列任务归属校验）。
@@ -2895,19 +2929,22 @@ static PowerResumeReadyReceipt readPowerResumeReady(unsigned long long generatio
     return receipt;
 }
 static bool commitPowerResumeGate(const PowerResumeReadyReceipt& receipt, uint64_t notification,
-                                  bool restartInput, bool fanOnly) {
+                                  bool restartInput, bool fanOnly, unsigned long long& keyFeedbackReturn) {
     // The Kernel 506 ingress also holds this lock while updating its time.
     // Keep callbacks, logging and consumer delivery outside the commit.
     std::lock_guard<std::mutex> lock(g_powerResumeReadyMx);
     if (g_powerResumeReadyReceipt.ticket!=receipt.ticket ||
         !powerResumeBoundaryCurrent(receipt.generation,receipt.boundary) ||
         notification!=g_sleepPowerDispatch.observedSequence()) return false;
+    // Capture before Ready admits a fresh pulse, even when a kept writer already opened the gate.
+    const auto returning=g_keyFeedbackReturnGeneration.load(std::memory_order_acquire);
     auto expected=PowerLifecycle::Resuming;
     if(!g_powerLifecycle.compare_exchange_strong(expected,PowerLifecycle::Ready,std::memory_order_acq_rel))return false;
     if(restartInput)g_inputReady.store(false,std::memory_order_release);
     g_gamepadUiWakeSuspendSerial.store(receipt.boundary.suspendSerial,std::memory_order_release);
     g_gamepadUiWakeGeneration.store(restartInput&&!fanOnly?receipt.generation:0,std::memory_order_release);
     g_hardwareWriteGate.store(true,std::memory_order_release);
+    keyFeedbackReturn=returning;
     return true;
 }
 static void postPowerResumeReady(unsigned long long generation, uint64_t ticket) {
@@ -2949,7 +2986,8 @@ static void redeliverPowerResumeReady(HWND window) {
 }
 
 static void closeHardwareWriteGate(const char* reason) {
-    g_hardwareWriteGate.store(false, std::memory_order_release);
+    const bool wasOpen = g_hardwareWriteGate.exchange(false, std::memory_order_acq_rel);
+    gamepadSerialRetireKeyFeedbackEpoch(wasOpen);
     const auto invalidatedAt = GetTickCount64();
     auto previousCutoff = g_focusLightSuspendProofAfter.load(std::memory_order_acquire);
     while (previousCutoff < invalidatedAt && !g_focusLightSuspendProofAfter.compare_exchange_weak(
@@ -2966,7 +3004,10 @@ static void closeHardwareWriteGate(const char* reason) {
 }
 
 static void openHardwareWriteGate() {
-    g_hardwareWriteGate.store(true, std::memory_order_release);
+    // Capture before Ready can admit a fresh pulse; never borrow its return duty.
+    const auto returning=g_keyFeedbackReturnGeneration.load(std::memory_order_acquire);
+    if(!g_hardwareWriteGate.exchange(true,std::memory_order_acq_rel))
+        gamepadSerialRetryKeyFeedbackReturnOnWake(returning);
     try {
         traceLog("power gate opened generation=%llu", currentPowerGeneration());
     } catch (...) {}
@@ -11415,7 +11456,7 @@ static bool focusLightReturnTick(ULONGLONG now) {
     return GetForegroundWindow() == target.hwnd;
 }
 
-static void focusBeginReturnToPreviousWindow(ULONGLONG now) {
+static void focusBeginReturnToPreviousWindow(ULONGLONG now, bool localShortcutClose = false) {
     g_quickGamePresentation.fetch_add(1, std::memory_order_acq_rel);
     shortcutSummonClearRenderWait();
     if(g_gameOverlay.active()){gameOverlayStop("original-close-action");return;}
@@ -11440,9 +11481,20 @@ static void focusBeginReturnToPreviousWindow(ULONGLONG now) {
         else SetTimer(g_hwnd, RETURN_GAME_FOCUS_TIMER_ID, 50, nullptr);
         return;
     }
-    if (focusLosslessReturnBegin(now)) return;
+    const auto hideWithoutHandoff = [localShortcutClose] {
+        if (localShortcutClose && g_hwnd && IsWindowVisible(g_hwnd) && !IsIconic(g_hwnd))
+            hideWindowAnimated(g_hwnd);
+    };
+    const auto losslessSequence = g_focusSessionSequence;
+    if (focusLosslessReturnBegin(now)) {
+        if (losslessSequence == g_focusSessionSequence) hideWithoutHandoff();
+        return;
+    }
     ymcc::sleeppower::SharedPowerV1 power;
-    if (!focusSessionPowerAllowsAction(&power)) return;
+    if (!focusSessionPowerAllowsAction(&power)) {
+        hideWithoutHandoff();
+        return;
+    }
     g_focusSessionPowerPeriod = {power.generation, power.suspendSerial};
     const auto sequence = g_focusSessionSequence;
     g_focusSession.returning = true;
@@ -50231,7 +50283,19 @@ struct MsiFeedbackLeaseOps {
         // Process teardown only. Deliberately retain the single active IO buffer /
         // OVERLAPPED rather than free memory still owned by a non-responsive driver.
     }
-    static ymcc::touchhaptic::Receipt write(Resource& resource,unsigned smallMotor,unsigned largeMotor) {
+    static ymcc::touchhaptic::Receipt reapHeldZero(Resource& resource) noexcept {
+        using namespace ymcc::touchhaptic;Receipt result;
+        DWORD bytes=0;
+        const bool completed=GetOverlappedResult(resource.handle,&resource.ov,&bytes,FALSE)!=FALSE;
+        const DWORD error=completed?ERROR_SUCCESS:GetLastError();
+        resource.pending=!completed&&error==ERROR_IO_INCOMPLETE;
+        result.written=bytes;
+        result.ok=completed&&bytes==resource.report.size();
+        if(!result.ok){result.reason=resource.pending?Reason::IoPending:Reason::WriteFailed;
+            result.error=completed?ERROR_WRITE_FAULT:error;}
+        return result;
+    }
+    static ymcc::touchhaptic::Receipt write(Resource& resource,unsigned smallMotor,unsigned largeMotor,bool heldZero=false) {
         using namespace ymcc::touchhaptic;Receipt result;result.attempted=true;
         resource.report[4]=(BYTE)smallMotor;resource.report[5]=(BYTE)largeMotor;
         if(resource.fixture){fixtureWrites->push_back({{"small",smallMotor},{"large",largeMotor},{"length",resource.report.size()},
@@ -50258,9 +50322,11 @@ struct MsiFeedbackLeaseOps {
         }
         const DWORD waitError=wait==WAIT_FAILED?GetLastError():ERROR_TIMEOUT;cancel(resource);
         (void)WaitForSingleObject(resource.event,8); // bounded cancellation harvest, never free an unfinished IO
+        if(heldZero){auto zero=reapHeldZero(resource);zero.attempted=true;return zero;}
         if(!reap(resource)){result.reason=Reason::IoPending;result.error=ERROR_IO_INCOMPLETE;}
         else{result.reason=Reason::WriteFailed;result.error=waitError;}return result;
     }
+    static ymcc::touchhaptic::Receipt writeHeldZero(Resource& resource) { return write(resource,0,0,true); }
 };
 static std::mutex g_msiFeedbackLeaseMx;
 static std::atomic<bool> g_msiFeedbackLeaseInvalidated{false};
@@ -50289,11 +50355,14 @@ struct MsiDinputFeedbackResult {
 };
 
 static bool nativeGameFeedbackCommandCurrent(const ymcc::game_feedback::SourceBoundCommand& command) noexcept;
+struct KeyFeedbackConfirm;
+static bool keyFeedbackConfirmCurrent(const KeyFeedbackConfirm& ticket);
 static MsiDinputFeedbackResult msiDinputFeedbackWrite(BYTE smallMotor, BYTE largeMotor,
                                                       bool a1mBinarized, const char* reason,
                                                       const HidHideMsiMainSourceRecord* expected=nullptr,bool quietSuccess=false,
                                                       const ymcc::touchhaptic::SourceToken* expectedToken=nullptr,
-                                                      const ymcc::game_feedback::SourceBoundCommand* gameCommand=nullptr) {
+                                                      const ymcc::game_feedback::SourceBoundCommand* gameCommand=nullptr,
+                                                      const KeyFeedbackConfirm* keyConfirm=nullptr) {
     MsiDinputFeedbackResult result;
     if((smallMotor||largeMotor)&&g_exitRequested.load(std::memory_order_acquire)){
         result.reason=ymcc::touchhaptic::Reason::Cancelled;return result;
@@ -50319,7 +50388,7 @@ static MsiDinputFeedbackResult msiDinputFeedbackWrite(BYTE smallMotor, BYTE larg
     result.managed = true;
     result.generation = record.generation;
     result.a1mBinarized = a1mBinarized;
-    bool logDetail=!quietSuccess,cancelledByExit=false;
+    bool logDetail=!quietSuccess,cancelled=false;
     const auto power=currentPowerGeneration(),mode=g_msiFeedbackModeGeneration.load(std::memory_order_acquire);
     ymcc::touchhaptic::SourceToken key{ymcc::touchhaptic::Backend::Msi,record.generation,mode,power,4,g_xinputTopologyEpoch.load()};
     if(expectedToken&&key!=*expectedToken){result.reason=ymcc::touchhaptic::Reason::SourceChanged;
@@ -50331,16 +50400,17 @@ static MsiDinputFeedbackResult msiDinputFeedbackWrite(BYTE smallMotor, BYTE larg
             if(auto* resource=g_msiFeedbackLease.resource())result.diag=resource->diag;
             // Opening/revalidating the lease can overlap exit. Zero is return
             // work; a nonzero request must recheck the fence at the writer.
-            if((smallMotor||largeMotor)&&g_exitRequested.load(std::memory_order_acquire)){
-                cancelledByExit=true;return false;
+            if((smallMotor||largeMotor)&&(g_exitRequested.load(std::memory_order_acquire)||
+                (keyConfirm&&!keyFeedbackConfirmCurrent(*keyConfirm)))){
+                cancelled=true;return false;
             }
             result.sourceStable=(!gameCommand||nativeGameFeedbackCommandCurrent(*gameCommand))&&
                 hardwareWriteAllowed()&&currentPowerGeneration()==power&&g_msiFeedbackModeGeneration.load()==mode&&
                 g_xinputTopologyEpoch.load()==key.topology&&
                 msiDinputFeedbackSourceCurrent(source);
             return result.sourceStable;
-        });
-        result.reason=cancelledByExit?ymcc::touchhaptic::Reason::Cancelled:write.reason;
+        },keyConfirm!=nullptr);
+        result.reason=cancelled?ymcc::touchhaptic::Reason::Cancelled:write.reason;
         result.attempted=write.attempted;result.ok=write.ok;result.written=write.written;result.lastError=write.error;
         if(auto* resource=g_msiFeedbackLease.resource())result.diag=resource->diag;
         if(write.reason==ymcc::touchhaptic::Reason::OpenFailed)result.diag.lastError=write.error;
@@ -62603,8 +62673,86 @@ struct UiActionSharedHidSample {
     std::uint64_t sequence=0, observedTick=0;
 };
 
+struct KeyFeedbackConfirm {
+    unsigned long long sequence, issued, epoch;
+    int strength;
+    HWND window;
+    ymcc::touchhaptic::SourceToken source;
+    ymcc::sleeppower::SharedPowerV1 power;
+    unsigned long long presentation = 0;
+};
+static std::optional<KeyFeedbackConfirm> g_keyFeedbackConfirm; // Main window thread only.
+static std::atomic<int> g_keyFeedbackStrength{0};
+static std::atomic<bool> g_keyFeedbackSoundEnabled{false};
+static std::atomic<unsigned long long> g_keyFeedbackPresentationRevision{0};
+static std::atomic<unsigned long long> g_keyFeedbackStrengthRevision{0};
+static void keyFeedbackPlayConfirm(KeyFeedbackConfirm ticket);
+
+struct WindowKeySource {
+    ymcc::touchhaptic::SourceToken source{};
+    ymcc::sleeppower::SharedPowerV1 power{};
+    unsigned long long continuity{};
+    unsigned long long strengthRevision{};
+    bool matches(const WindowKeySource& other) const {
+        return source.ready() && source==other.source && continuity==other.continuity && strengthRevision==other.strengthRevision &&
+            ymcc::sleeppower::samePowerRevocation(power,other.power);
+    }
+};
+
+// Only copy the exact canonical sample that drove this recognizer. Alternate
+// UI caches do not currently prove a writable motor identity.
+static WindowKeySource windowKeySource(const InputCaptureGamepadSnapshot* sample) {
+    if(!sample || !g_keyFeedbackStrength.load(std::memory_order_relaxed) ||
+        !sample->feedbackSource.ready() || !sample->readContinuityGeneration) return {};
+    return {sample->feedbackSource,sample->sharedPower,sample->readContinuityGeneration,
+        g_keyFeedbackStrengthRevision.load(std::memory_order_acquire)};
+}
+
+struct WindowKeyIntent {
+    WindowKeySource input;
+    ULONGLONG issued{};
+    int strength{};
+    bool current() const {
+        return strength>0 && GetTickCount64()-issued<=200 &&
+            input.strengthRevision==g_keyFeedbackStrengthRevision.load(std::memory_order_acquire) &&
+            strength==g_keyFeedbackStrength.load(std::memory_order_acquire) &&
+            input.source.power==input.power.generation && sharedPowerLifecycleCurrent(input.power);
+    }
+};
+static WindowKeyIntent windowKeyIntent(const WindowKeySource& input) {
+    if(!input.source.ready()) return {};
+    return {input,GetTickCount64(),g_keyFeedbackStrength.load(std::memory_order_acquire)};
+}
+
+class WindowKeyFeedbackScope {
+    static inline WindowKeyFeedbackScope* current_ = nullptr; // UI thread only.
+    const WindowKeyIntent& intent_;
+    const bool opens_;
+    WindowKeyFeedbackScope* const previous_;
+    unsigned long long edge_{};
+public:
+    WindowKeyFeedbackScope(const WindowKeyIntent& intent, bool opens) : intent_(intent), opens_(opens),
+        previous_(std::exchange(current_,intent.strength>0 ? this : nullptr)) {}
+    ~WindowKeyFeedbackScope() noexcept {
+        current_=previous_;
+        // Take the normal stop epoch AFTER synchronous WM_HIDE/SIZE/ACTIVATE
+        // revocations. Those messages must still retire ordinary A confirms.
+        if(!edge_ || edge_!=g_keyFeedbackPresentationRevision.load(std::memory_order_acquire) || !intent_.current()) return;
+        const KeyFeedbackConfirm ticket{0,intent_.issued,g_keyFeedbackConfirmEpoch.load(std::memory_order_acquire),
+            intent_.strength,nullptr,intent_.input.source,intent_.input.power,edge_};
+        try { (void)gamepadSerialSubmit([ticket]{keyFeedbackPlayConfirm(ticket);}); } catch (...) {}
+    }
+    static void observe(bool opens, bool userEdge, unsigned long long edge,
+                        const ymcc::sleeppower::SharedPowerV1& power) {
+        if(current_ && userEdge && current_->opens_==opens &&
+           ymcc::sleeppower::samePowerRevocation(current_->intent_.input.power,power))
+            current_->edge_=edge;
+    }
+};
+
 static void gamepadEmitUiAction(const char* action, bool repeat = false, ULONGLONG heldMs = 0,
-                               const UiActionSharedHidSample& sample = {}) {
+                               const UiActionSharedHidSample& sample = {},
+                               const ymcc::touchhaptic::SourceToken* confirmSource = nullptr) {
     if (!action || !*action || radialHasInputOwner()) return;
     const bool customSuppressed = customSteamLibraryInputSuppressed();
     const bool customChild = customSuppressed; // Same authoritative decision; no duplicate process probe.
@@ -62653,12 +62801,26 @@ static void gamepadEmitUiAction(const char* action, bool repeat = false, ULONGLO
     json provenance={{"session",session}};
     const auto overlay=g_gameOverlay.snapshot();
     if(overlay)provenance["overlaySession"]=std::to_string(overlay->session);
+    const auto strength=g_keyFeedbackStrength.load(std::memory_order_acquire);
+    const bool mayConfirm=strength&&confirmSource&&!repeat&&foreground&&!overlay&&confirmSource->ready()&&
+        !g_inputHostGameMotorBindingGeneration.load(std::memory_order_acquire);
+    ymcc::sleeppower::SharedPowerV1 power;
+    if ((mayConfirm||g_keyFeedbackSoundEnabled.load(std::memory_order_acquire))&&captureSharedPowerLifecycle(power)) {
+        if(g_keyFeedbackSoundEnabled.load(std::memory_order_relaxed))
+            provenance["keyFeedbackPower"]=json::array({power.generation,power.suspendSerial,power.observedNotificationSequence});
+        if (mayConfirm && confirmSource->power==power.generation) {
+            g_keyFeedbackConfirm=KeyFeedbackConfirm{uiSeq,GetTickCount64(),
+                g_keyFeedbackConfirmEpoch.load(std::memory_order_acquire),strength,g_hwnd,*confirmSource,power};
+            provenance["keyFeedbackConfirm"]=true;
+        }
+    }
     ipc_emit("gamepad.ui-input", {{"action", action}, {"uiSeq", uiSeq}, {"repeat", repeat}, {"heldMs", heldMs},
                                 {"provenance", std::move(provenance)}});
 }
 
 static void gamepadProcessUiInput(WORD w, ULONGLONG now, const UiActionSharedHidSample& sample,
-                                  bool settledOwner = false) {
+                                  bool settledOwner = false,
+                                  const ymcc::touchhaptic::SourceToken* confirmSource = nullptr) {
     if(radialHasInputOwner()){gamepadObserveUiGate(ymcc::logging::UiInputGate::RadialOwner,w);return;}
     // The ordinary lane already checked ownership. A disconnected, neutral
     // sample with no work to finish cannot emit an action or retire UI state.
@@ -62724,7 +62886,7 @@ static void gamepadProcessUiInput(WORD w, ULONGLONG now, const UiActionSharedHid
     // Back combinations own their face buttons globally. Plain face-button
     // edges belong to the foreground page and do not depend on browser input.
     if (!back) {
-        if (pressed(XINPUT_GAMEPAD_A)) gamepadEmitUiAction("confirm", false, 0, sample);
+        if (pressed(XINPUT_GAMEPAD_A)) gamepadEmitUiAction("confirm", false, 0, sample, confirmSource);
         if (pressed(XINPUT_GAMEPAD_B)) gamepadEmitUiAction("back", false, 0, sample);
         // Main YeManCC uses Y to open the top game-recognition menu. The
         // CustomSteamLibrary child has its own X-to-edit convention, so keep
@@ -62878,6 +63040,7 @@ struct NativeKeyboardShortcutRule {
     ULONGLONG holdStartedAt = 0;
     ULONGLONG lastEmitAt = 0;
     ULONGLONG lastPressAt = 0;
+    WindowKeySource windowKeyPress;
     uint64_t rogClickGeneration = 0;
     ymcc::sleeppower::SharedPowerV1 rogClickPower;
     uint32_t rogClickRuleEpoch = 0;
@@ -63785,6 +63948,7 @@ static void gameOverlayOutputReceipt(const std::shared_ptr<const ymcc::gameoverl
     g_gameOverlay.noteOutput(submitted->session,host,currentPowerGeneration(),
         g_msiMainSourceRevision.load(std::memory_order_acquire),accepted);
 }
+static void keyFeedbackPresentation(bool visible, const ymcc::sleeppower::SharedPowerV1& power, bool userEdge = true);
 #include "game_overlay_surface.h"
 
 enum class GameOverlayAttempt { Ordinary, Refused, Begun };
@@ -63860,6 +64024,7 @@ static ymcc::ShortcutWindowVisibility readShortcutWindowVisibility(HWND hwnd) {
         DWORD cloak = 0;
         state.cloakKnown = SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloak, sizeof(cloak)));
         if (state.cloakKnown) state.cloak = cloak;
+        state.foreground = hwnd == g_hwnd && focusMainWindowIsForeground();
     }
     return state;
 }
@@ -63871,6 +64036,7 @@ struct PendingShortcutSummon {
     unsigned long long presentation;
     long long rules;
     bool maximize;
+    WindowKeyIntent keyFeedback;
 };
 static std::optional<PendingShortcutSummon> g_pendingShortcutSummon;
 static bool shortcutSummonRenderBusy() {
@@ -63882,7 +64048,7 @@ static bool shortcutSummonPendingCurrent(const PendingShortcutSummon& pending, U
         !g_exitRequested.load()&&!g_shortcutRecordingActive.load()&&!radialHasInputOwner()&&!customSteamLibraryInputSuppressed()&&
         ymcc::presentationpower::current(&readSharedSystemPower,pending.power)&&GetAncestor(GetForegroundWindow(),GA_ROOT)==pending.target.hwnd;
 }
-static bool shortcutSummonWaitForRender(const FocusTargetSnapshot& target,bool maximize) {
+static bool shortcutSummonWaitForRender(const FocusTargetSnapshot& target,bool maximize,const WindowKeyIntent& keyFeedback) {
     const auto now=GetTickCount64();
     if(g_pendingShortcutSummon&&shortcutSummonPendingCurrent(*g_pendingShortcutSummon,now)&&
             g_pendingShortcutSummon->target.hwnd==target.hwnd){
@@ -63892,7 +64058,7 @@ static bool shortcutSummonWaitForRender(const FocusTargetSnapshot& target,bool m
     ymcc::sleeppower::SharedPowerV1 power;
     if(!target.valid||!target.hwnd||GetAncestor(GetForegroundWindow(),GA_ROOT)!=target.hwnd||
         !ymcc::presentationpower::capture(&readSharedSystemPower,power))return false;
-    g_pendingShortcutSummon=PendingShortcutSummon{target,power,now,g_summonGeneration,g_nativeKeyboardShortcutRevision,maximize};
+    g_pendingShortcutSummon=PendingShortcutSummon{target,power,now,g_summonGeneration,g_nativeKeyboardShortcutRevision,maximize,keyFeedback};
     appendNativeLifecycleLog("gamepad-summon-hold",{{"status","queued-render-not-ready"}});
     return true;
 }
@@ -63900,36 +64066,43 @@ static void shortcutSummonClearRenderWait(){g_pendingShortcutSummon.reset();}
 
 // Shared only by shortcut summon routes, not tray/startup/recovery focus calls.
 static bool nativeYmccShortcutSummon(const FocusTargetSnapshot& captured, bool maximizeWindow = false,
-        const ymcc::ShortcutWindowVisibility* sampled = nullptr) {
+        const ymcc::ShortcutWindowVisibility* sampled = nullptr, const WindowKeyIntent& keyFeedback = {}) {
     if (!g_hwnd || !IsWindow(g_hwnd)) return false;
     const bool overlayActive=g_gameOverlay.active();
     bool hides=false;
+    bool recallsVisibleWindow=false;
     if(!overlayActive){
         const auto state=sampled?*sampled:readShortcutWindowVisibility(g_hwnd);
         const bool zoomed=IsZoomed(g_hwnd)!=FALSE;
         const bool fullHeight=g_fullHeight.load(std::memory_order_acquire);
         hides=ymcc::summonPressHides(state,zoomed,fullHeight);
+        recallsVisibleWindow=!hides && state.presentable() && !state.foreground;
         maximizeWindow=!fullHeight&&(maximizeWindow||state.restoreMaximized||zoomed);
         if(!hides){
             // Revoke the old Y-menu handoff before any render wait or focus preparation.
             g_quickGamePresentation.fetch_add(1,std::memory_order_acq_rel);
-            if(shortcutSummonRenderBusy())return shortcutSummonWaitForRender(captured,maximizeWindow);
+            if(shortcutSummonRenderBusy())return shortcutSummonWaitForRender(captured,maximizeWindow,keyFeedback);
         }
     }
     shortcutSummonClearRenderWait();
+    WindowKeyFeedbackScope feedback(keyFeedback,!overlayActive&&!hides);
     const auto generation = ++g_summonGeneration; // invalidate late registration receipts on hide too
     g_summonRegistrationGeneration.store(generation, std::memory_order_release);
     focusShortcutInputEvidence("before-decision",generation,captured.valid);
     if(g_gameOverlay.active()){
         g_quickGamePresentation.fetch_add(1, std::memory_order_acq_rel);
         gameOverlayStop("summon-toggle");
+        nativeShortcutFeedback("window.summon", "applied", "YMCC", "已收起 YMCC。");
         return true;
     }
     if (hides) {
         g_pendingSummonTarget = {};
-        focusBeginReturnToPreviousWindow(GetTickCount64());
+        focusBeginReturnToPreviousWindow(GetTickCount64(), true);
         appendNativeLifecycleLog("gamepad-summon-hidden", {{"generation", generation}});
         focusShortcutInputEvidence("return-requested",generation,captured.valid);
+        const bool hidden = !readShortcutWindowVisibility(g_hwnd).presentable();
+        nativeShortcutFeedback("window.summon", hidden ? "applied" : "pending", "YMCC",
+            hidden ? "已收起 YMCC。" : "已请求收起 YMCC。");
         return true;
     }
     const FocusTargetSnapshot empty{};
@@ -63945,6 +64118,7 @@ static bool nativeYmccShortcutSummon(const FocusTargetSnapshot& captured, bool m
         if(overlayAttempt==GameOverlayAttempt::Begun){
             auto candidate=nativeSummonCandidateSnapshot(target,generation);candidate["presentationRoute"]="game-overlay-candidate";
             ipc_emit("gamepad.summon",candidate);queueSummonGameRegistration(target,generation);
+            nativeShortcutFeedback("window.summon", "applied", "YMCC", "已呼出 YMCC。");
         }else focusEndIsolationOnUi();
         return overlayAttempt==GameOverlayAttempt::Begun;
     }
@@ -63954,8 +64128,21 @@ static bool nativeYmccShortcutSummon(const FocusTargetSnapshot& captured, bool m
         return false;
     }
     const bool selectedLightNoGame = focusLightNoGameQualified(GetTickCount64());
+    ymcc::sleeppower::SharedPowerV1 recallPower;
+    const bool observeRecall=recallsVisibleWindow &&
+        (keyFeedback.strength>0 || g_keyFeedbackSoundEnabled.load(std::memory_order_relaxed)) &&
+        captureSharedPowerLifecycle(recallPower);
+    const auto priorFeedback=g_keyFeedbackPresentationRevision.load(std::memory_order_relaxed);
     bringToFront(g_hwnd, maximizeWindow);
     if (generation != g_summonGeneration) return true;
+    // Bringing an already-visible background window forward need not change
+    // WS_VISIBLE. Confirm focus here, unless the normal show edge already won.
+    if(observeRecall && priorFeedback==g_keyFeedbackPresentationRevision.load(std::memory_order_relaxed) &&
+       sharedPowerLifecycleCurrent(recallPower)) {
+        const auto recalled=readShortcutWindowVisibility(g_hwnd);
+        if(recalled.presentable() && recalled.foreground)
+            keyFeedbackPresentation(true,recallPower);
+    }
     focusShortcutInputEvidence("show-returned",generation,target.valid);
     const bool lightNoGame = !g_focusIsolationGameOpen.load(std::memory_order_acquire) &&
         focusLightIsolationCurrent() &&
@@ -63971,6 +64158,9 @@ static bool nativeYmccShortcutSummon(const FocusTargetSnapshot& captured, bool m
         {"isolationMode", lightNoGame ? "light-no-game" : "original"}
     });
     if (!lightNoGame) queueSummonGameRegistration(target, generation);
+    const bool shown = readShortcutWindowVisibility(g_hwnd).presentable();
+    nativeShortcutFeedback("window.summon", shown ? "applied" : "pending", "YMCC",
+        shown ? "已呼出 YMCC。" : "已请求呼出 YMCC。");
     return true;
 }
 
@@ -63980,21 +64170,23 @@ static bool replayShortcutSummonAfterRender() {
     const auto now=GetTickCount64();
     const bool current=shortcutSummonPendingCurrent(*pending,now)&&!g_gameOverlay.active()&&
         !gameOverlayMainPresented(g_hwnd)&&focusTargetIdentityMatches(pending->target,pending->target.pid);
-    const bool accepted=current&&nativeYmccShortcutSummon(pending->target,pending->maximize);
+    const bool accepted=current&&nativeYmccShortcutSummon(pending->target,pending->maximize,nullptr,pending->keyFeedback);
+    if(current&&!accepted)
+        nativeShortcutFeedback("window.summon", "failed", "YMCC", "YMCC 当前无法呼出，请重试。");
     appendNativeLifecycleLog("gamepad-summon-hold",{{"status",accepted?"render-ready-accepted":current?"render-ready-refused":"render-request-retired"},
         {"waitMs",now-pending->requestedAt}});
     return accepted;
 }
 
-static bool nativeDefaultSummonTry(const FocusTargetSnapshot& target) {
+static bool nativeDefaultSummonTry(const FocusTargetSnapshot& target,const WindowKeyIntent& keyFeedback) {
     // The built-in chord still requires a continuous hold while waiting.
     if (!g_hwnd || !IsWindow(g_hwnd)) return false;
-    if (g_gameOverlay.active()) return nativeYmccShortcutSummon(target);
+    if (g_gameOverlay.active()) return nativeYmccShortcutSummon(target,false,nullptr,keyFeedback);
     const auto state = readShortcutWindowVisibility(g_hwnd);
     if (!ymcc::summonPressHides(state, IsZoomed(g_hwnd) != FALSE,
             g_fullHeight.load(std::memory_order_acquire)) &&
         (shortcutSummonRenderBusy() || (g_webviewRecoveryInProgress && !state.presentable()))) return false;
-    return nativeYmccShortcutSummon(target, false, &state);
+    return nativeYmccShortcutSummon(target, false, &state,keyFeedback);
 }
 
 // Match the built/live target too, not only the requested settings persona.
@@ -64040,7 +64232,7 @@ static bool nativeFrontendButtonSendGamebar() {
 }
 #include "shortcut_steam_buttons.h"
 
-static bool nativeYmccShortcutEmit(const std::string& action, int delta, uint64_t sourceEpoch = kOemShortcutUnboundEpoch, uint64_t wmiGeneration = 0, uint64_t wmiSequence = 0, bool keyboardWmiFallback = false, OemProducerTokens producerTokens = {}, bool maximizeWindow = false) {
+static bool nativeYmccShortcutEmit(const std::string& action, int delta, uint64_t sourceEpoch = kOemShortcutUnboundEpoch, uint64_t wmiGeneration = 0, uint64_t wmiSequence = 0, bool keyboardWmiFallback = false, OemProducerTokens producerTokens = {}, bool maximizeWindow = false, const WindowKeyIntent& keyFeedback = {}) {
     if (!oemProducerTokensCurrent(producerTokens)) return false;
     if ((wmiGeneration && !msiWmiGenerationCurrent(wmiGeneration)) ||
         (keyboardWmiFallback && msiWmiShortcutAuthoritative())) return false;
@@ -64053,10 +64245,14 @@ static bool nativeYmccShortcutEmit(const std::string& action, int delta, uint64_
         return nativeYmccShortcutSubmit([] {radialSummonRequest("shortcut");},SerialJobKind::YmccOwn,sourceEpoch,wmiGeneration,wmiSequence,keyboardWmiFallback,producerTokens,true);
     }
     if (action == "window.summon") {
-        return nativeYmccShortcutSummon(focusCaptureForegroundTarget(), maximizeWindow);
+        return nativeYmccShortcutSummon(focusCaptureForegroundTarget(), maximizeWindow,nullptr,keyFeedback);
     }
     if (action == "window.hideToTray") {
-        focusBeginReturnToPreviousWindow(GetTickCount64());
+        WindowKeyFeedbackScope feedback(keyFeedback,false);
+        focusBeginReturnToPreviousWindow(GetTickCount64(), true);
+        const bool hidden = !g_gameOverlay.active() && !readShortcutWindowVisibility(g_hwnd).presentable();
+        nativeShortcutFeedback(action, hidden ? "applied" : "pending", "YMCC",
+            hidden ? "已隐藏 YMCC。" : "已请求隐藏 YMCC。");
         return true;
     }
     if (action == "input.frontendButton") {
@@ -64816,7 +65012,7 @@ static void nativeOemKeyboardConsumeMaintain(ULONGLONG now) {
 #include "keyboard_shortcut_sequence_runtime.h"
 #include "shortcut_action_runtime.h"
 
-static bool nativeKeyboardShortcutDispatch(const NativeKeyboardShortcutRule& rule, uint64_t sourceEpoch, uint64_t wmiGeneration = 0, uint64_t wmiSequence = 0, OemProducerTokens producerTokens = {}) {
+static bool nativeKeyboardShortcutDispatch(const NativeKeyboardShortcutRule& rule, uint64_t sourceEpoch, uint64_t wmiGeneration = 0, uint64_t wmiSequence = 0, OemProducerTokens producerTokens = {}, const WindowKeyIntent& keyFeedback = {}) {
     const bool keyboardWmiFallback = !wmiGeneration && (rule.requiredMask & (kOemBitClaw | kOemBitQs));
     const std::string actionId = !rule.uiAction.empty() ? rule.uiAction :
         rule.ownAction.empty() ? rule.inputAction : rule.ownAction;
@@ -64840,17 +65036,23 @@ static bool nativeKeyboardShortcutDispatch(const NativeKeyboardShortcutRule& rul
         return accepted;
     };
 
-            if (!rule.uiAction.empty()) return traceDispatch(nativeShortcutUiDispatch(rule, sourceEpoch, wmiGeneration, wmiSequence, keyboardWmiFallback, producerTokens), "queue-result");
+            const auto reportAdmission = [&](bool accepted, const std::string& action) {
+                // Frontend buttons already emit a receipt through their sender.
+                if (!accepted && action != "input.frontendButton")
+                    nativeShortcutFeedback(action, "failed", "快捷动作", "当前未能执行快捷动作。");
+                return traceDispatch(accepted, "queue-result");
+            };
+            if (!rule.uiAction.empty()) return reportAdmission(nativeShortcutUiDispatch(rule, sourceEpoch, wmiGeneration, wmiSequence, keyboardWmiFallback, producerTokens), rule.uiAction);
             if (!rule.ownAction.empty()) {
-                return traceDispatch(nativeYmccShortcutEmit(rule.ownAction, rule.actionDelta, sourceEpoch, wmiGeneration, wmiSequence, keyboardWmiFallback, producerTokens), "queue-result");
+                return reportAdmission(nativeYmccShortcutEmit(rule.ownAction, rule.actionDelta, sourceEpoch, wmiGeneration, wmiSequence, keyboardWmiFallback, producerTokens,false,keyFeedback), rule.ownAction);
             } else if (!rule.inputAction.empty()) {
                 const auto action = rule.inputAction;
                 const auto preset = rule.preset;
                 const auto context = ymcc::inputShortcutContext(ymSettingsSection("input"), gameInputOwnerSession());
-                return traceDispatch(nativeYmccShortcutSubmit([action, preset, context] { nativeInputShortcutToggle(action, preset, context); },
-                    SerialJobKind::YmccOwn, sourceEpoch, wmiGeneration, wmiSequence, keyboardWmiFallback, producerTokens), "queue-result");
+                return reportAdmission(nativeYmccShortcutSubmit([action, preset, context] { nativeInputShortcutToggle(action, preset, context); },
+                    SerialJobKind::YmccOwn, sourceEpoch, wmiGeneration, wmiSequence, keyboardWmiFallback, producerTokens), action);
             } else {
-                return traceDispatch(nativeKeyboardSequenceDispatch(rule, sourceEpoch, wmiGeneration, wmiSequence, keyboardWmiFallback, producerTokens), "queue-result");
+                return reportAdmission(nativeKeyboardSequenceDispatch(rule, sourceEpoch, wmiGeneration, wmiSequence, keyboardWmiFallback, producerTokens), "keyboard.sequence");
             }
 }
 
@@ -64964,7 +65166,8 @@ static void nativeKeyboardShortcutsEvaluate(WORD buttons, const XINPUT_GAMEPAD& 
                                              uint64_t producerScope = 0, const OemProducerTokens* capturedTokens = nullptr,
                                              const ymcc::input::desktopFunction::Edge* desktopEdge = nullptr,
                                              const OemProducerTokens* virtualWitness = nullptr,
-                                             bool (*controllerEligibility)() = nullptr) {
+                                             bool (*controllerEligibility)() = nullptr,
+                                             const InputCaptureGamepadSnapshot* windowKeySample = nullptr) {
     nativeOemKeyboardConsumeMaintain(GetTickCount64());
     nativeKeyboardShortcutsRefresh(oemEdge ? GetTickCount64() : now);
     if (!producerScope) { nativeMsiWmiShortcutDrain(); nativeOemProducerDrain(); }
@@ -65186,6 +65389,13 @@ static void nativeKeyboardShortcutsEvaluate(WORD buttons, const XINPUT_GAMEPAD& 
             nativeOemVirtualConsumeMatched(rule.requiredMask,epoch,virtualWitness?*virtualWitness:
                 capturedTokens?*capturedTokens:sampledVirtualObservation,0,rule.desktopKeys);
         const bool pressed = matched && !rule.matchedLastTick;
+        WindowKeyIntent keyFeedback;
+        const bool windowRule=(pressed || (rule.matchedLastTick && windowKeySample)) && !desktopRule && !oemRule &&
+            (rule.ownAction=="window.summon" || rule.ownAction=="window.hideToTray");
+        const auto previousWindowPress=windowRule && pressed && rule.trigger=="double" && rule.lastPressAt!=0
+            ? rule.windowKeyPress : WindowKeySource{};
+        // An unproven press still replaces the last press; it cannot borrow its motor identity.
+        if(windowRule && pressed) rule.windowKeyPress=windowKeySource(windowKeySample);
         bool emit = false;
         if (rule.trigger == "press") {
             emit = pressed;
@@ -65242,7 +65452,12 @@ static void nativeKeyboardShortcutsEvaluate(WORD buttons, const XINPUT_GAMEPAD& 
             // An ordinary sampled mask must keep the source observed by this
             // rule. Cancellation cannot turn it into a zero-generation fallback.
             if (!sampledSourceCurrent) emit = false;
-            else emit = nativeKeyboardShortcutDispatch(rule, (oemRule || desktopRule) ? static_cast<uint64_t>(epoch) : kOemShortcutUnboundEpoch, 0, 0, tokens);
+            else {
+                if(windowRule && windowKeySample && rule.windowKeyPress.matches(windowKeySource(windowKeySample)) &&
+                   (rule.trigger!="double" || previousWindowPress.matches(rule.windowKeyPress)))
+                    keyFeedback=windowKeyIntent(rule.windowKeyPress);
+                emit = nativeKeyboardShortcutDispatch(rule, (oemRule || desktopRule) ? static_cast<uint64_t>(epoch) : kOemShortcutUnboundEpoch, 0, 0, tokens,keyFeedback);
+            }
         }
         // 背键/专用键（OEM）规则的边沿与发键取证：仅在按下/松开边沿或发键时落条，
         // 事件型、无周期开销。用于真机判定"动作是否真的触发"（§5 成功标准），
@@ -65707,6 +65922,10 @@ static void gamepadEvalImpl(UINT_PTR fallbackConnectionTimer) {
         ? UiActionSharedHidSample{g_inputCaptureGamepadSnapshot.commonHidReportSequence,
                                    g_inputCaptureGamepadSnapshot.commonHidObservedTick}
         : UiActionSharedHidSample{};
+    const auto& snapshot=g_inputCaptureGamepadSnapshot;
+    const bool externalSourceProven=!externalUi.active() || (snapshot.inputSource=="xinput" &&
+        snapshot.feedbackSource.slot==externalUi.slot() && snapshot.primarySlot==externalUi.slot());
+    const auto* windowKeySample=externalSourceProven && !backgroundUi.substituted() ? &snapshot : nullptr;
     readCost.finish();
     // R3b″：UI 语义实际消费到的最新快照序号（与 BUS 同源同一计数器，供"是否重复
     // 消费同一快照"对账）。
@@ -65766,7 +65985,7 @@ static void gamepadEvalImpl(UINT_PTR fallbackConnectionTimer) {
             nativeKeyboardShortcutsEvaluate(g_curW, g_curPad, GetTickCount64(), true,
                 nullptr, false, 0, nullptr, nullptr, nullptr, [] {
                     return !g_inputReleaseRequired.load(std::memory_order_acquire) && !customSteamLibraryInputSuppressed();
-                });
+                },windowKeySample);
         }
         UiCostGamepadSpan menuCost(kUiCostGamepadWin5Menu,uiStageCostOn);
         win5MenuShortcutConsume();
@@ -65870,7 +66089,8 @@ static void gamepadEvalImpl(UINT_PTR fallbackConnectionTimer) {
         suspendDefaultSummon();
         {
             UiCostGamepadSpan uiInputCost(kUiCostGamepadUiInput,uiStageCostOn);
-        gamepadProcessUiInput(w, now, uiSample);
+        gamepadProcessUiInput(w, now, uiSample, false,
+            externalUi.active() || backgroundUi.substituted() ? nullptr : &g_inputCaptureGamepadSnapshot.feedbackSource);
         }
         gamepadUpdateHoldTimer();
         g_prevW = w;
@@ -65881,6 +66101,8 @@ static void gamepadEvalImpl(UINT_PTR fallbackConnectionTimer) {
 
     const bool shoulderDown = (w & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER)) != 0;
     const bool shoulderWasDown = (g_prevW & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER)) != 0;
+    static WindowKeySource shoulderPress, bFirstPress, bSecondPress;
+    if(shoulderDown && !shoulderWasDown) shoulderPress=windowKeySource(windowKeySample);
     // Capture the return target at the first shoulder edge, before a shell can take focus.
     if (nativeShortcutLegacyDefaultAllowed("enabled", g_summonEnabled) && shoulderDown && !shoulderWasDown && !focusMainWindowIsForeground())
         g_pendingSummonTarget = focusCaptureForegroundTarget();
@@ -65894,15 +66116,18 @@ static void gamepadEvalImpl(UINT_PTR fallbackConnectionTimer) {
 
     // ── 双击 B → 等待第二次B释放后隐藏并回焦，避免B键泄漏到游戏 ──
     if (bPressed && !gpPrevB && !g_bClosePending) {
+        const auto bPress=windowKeySource(windowKeySample);
         const HWND closeWindow = mainUiPresentationWindow();
         const bool canClose = nativeShortcutLegacyDefaultAllowed("bDoubleMinimize", g_bDoubleMinimize) &&
                               closeWindow && IsWindow(closeWindow) && IsWindowVisible(closeWindow);
         if (canClose && gpLastBPress != 0 && (now - gpLastBPress) <= B_DOUBLE_MS) {
+            bSecondPress=bFirstPress.matches(bPress) ? bPress : WindowKeySource{};
             gpLastBPress = 0;
             g_bClosePending = true;
             g_bClosePendingSince = now;
             g_bCloseReadyAt = 0;
         } else if (canClose) {
+            bFirstPress=bPress;
             gpLastBPress = now;
         } else {
             gpLastBPress = 0;
@@ -65911,6 +66136,12 @@ static void gamepadEvalImpl(UINT_PTR fallbackConnectionTimer) {
     gpPrevB = bPressed;
 
     if (g_bClosePending) {
+        const auto hide = [&] {
+            const auto input=std::exchange(bSecondPress,{});
+            const auto feedback=input.matches(windowKeySource(windowKeySample)) ? windowKeyIntent(input) : WindowKeyIntent{};
+            if(!nativeYmccShortcutEmit("window.hideToTray",0,kOemShortcutUnboundEpoch,0,0,false,{},false,feedback))
+                nativeShortcutFeedback("window.hideToTray", "failed", "YMCC", "当前未能隐藏 YMCC。");
+        };
         // This is a global shortcut.  Do not cancel it merely because another
         // window became foreground while the second B is being released.
         // The old foreground gate made the shortcut depend on page/window
@@ -65921,14 +66152,14 @@ static void gamepadEvalImpl(UINT_PTR fallbackConnectionTimer) {
                 g_bClosePending = false;
                 g_bClosePendingSince = 0;
                 g_bCloseReadyAt = 0;
-                focusBeginReturnToPreviousWindow(now);
+                hide();
             }
         } else if (now - g_bClosePendingSince >= 1500) {
             // 坏键/长按保护：不能无限阻塞隐藏动作。
             g_bClosePending = false;
             g_bClosePendingSince = 0;
             g_bCloseReadyAt = 0;
-            focusBeginReturnToPreviousWindow(now);
+            hide();
         }
     }
 
@@ -65938,11 +66169,14 @@ static void gamepadEvalImpl(UINT_PTR fallbackConnectionTimer) {
             g_inputCaptureGamepadSnapshot.readContinuityGeneration,
             GamepadSerialEvent::RulesRequired.load(std::memory_order_acquire),
             g_summonGeneration, g_nativeKeyboardShortcutRevision};
-        const auto result = g_defaultSummonHold.update(now, context, [] {
+        const auto result = g_defaultSummonHold.update(now, context, [&] {
             const FocusTargetSnapshot target = g_pendingSummonTarget;
-            return nativeDefaultSummonTry(target);
+            const auto feedback=shoulderPress.matches(windowKeySource(windowKeySample)) ? windowKeyIntent(shoulderPress) : WindowKeyIntent{};
+            return nativeDefaultSummonTry(target,feedback);
         });
         using Result = ymcc::DefaultSummonHold::Result;
+        if (result == Result::Expired)
+            nativeShortcutFeedback("window.summon", "failed", "YMCC", "YMCC 当前无法呼出，请重试。");
         if (result != Result::None) appendNativeLifecycleLog("gamepad-summon-hold", {
             {"status", result == Result::Waiting ? "waiting-for-window" :
                 result == Result::Resumed ? "window-request-accepted" : "wait-expired"}
@@ -65991,7 +66225,8 @@ static void gamepadEvalImpl(UINT_PTR fallbackConnectionTimer) {
         if (gpKbArmed && nativeShortcutLegacyDefaultAllowed("killGame", g_killGame) && (now - gpKbHoldStart) >= HOLD_MS) {
             gpKbArmed = false;
             const auto expected=nativeCaptureGameCloseTarget();
-            gamepadSerialSubmitCurrentPower([expected] { runKillBat(expected); });
+            if(!gamepadSerialSubmitCurrentPower([expected] { runKillBat(expected); }))
+                nativeShortcutFeedback("game.killCurrent", "failed", "关闭当前游戏", "当前未能提交关闭游戏指令。");
         }
     } else { gpKbHoldStart = 0; gpKbArmed = true; }
 
@@ -68717,6 +68952,7 @@ static const GUID YM_GUID_VIDEO_SUBGROUP =
 static const GUID YM_GUID_VIDEO_BRIGHTNESS =
     { 0xaded5e82, 0xb909, 0x4619, { 0x99, 0x49, 0xf5, 0xd7, 0x1d, 0xac, 0x0b, 0xcb } };
 
+static void keyFeedbackRequest(std::wstring_view cue,const ymcc::sleeppower::SharedPowerV1& power);
 static void nativeApplyBrightness(int dir, bool enabled, int step) {
     if (!enabled || !g_hwnd) return;
     if (!hardwareWriteAllowed()) {
@@ -68730,6 +68966,8 @@ static void nativeApplyBrightness(int dir, bool enabled, int step) {
         gamepadSerialPostEvent("gamepad.brightness", json{{"ok", false}, {"reason", "power-transition"}});
         return;
     }
+    ymcc::sleeppower::SharedPowerV1 feedbackPower;
+    const bool feedbackPowerKnown=captureSharedPowerLifecycle(feedbackPower);
     GUID* active = nullptr;
     const bool yeman = PowerGetActiveScheme(nullptr, &active) == ERROR_SUCCESS && active &&
         IsEqualGUID(*active, YM_GUID_YEMAN_SCHEME);
@@ -68766,6 +69004,8 @@ static void nativeApplyBrightness(int dir, bool enabled, int step) {
         : PowerReadACValueIndex(nullptr,&YM_GUID_YEMAN_SCHEME,&YM_GUID_VIDEO_SUBGROUP,&YM_GUID_VIDEO_BRIGHTNESS,&observed)) : rc;
     const bool planSaved=rc==ERROR_SUCCESS && readback==ERROR_SUCCESS && observed==(ULONG)next;
     const DWORD applied=planSaved?PowerSetActiveScheme(nullptr,&YM_GUID_YEMAN_SCHEME):ERROR_INVALID_DATA;
+    if(feedbackPowerKnown && applied==ERROR_SUCCESS && observed!=current)
+        keyFeedbackRequest(observed>current ? L"SliderUp" : L"SliderDown",feedbackPower);
     const bool preferenceSaved=planSaved && nativeRememberDisplayPreference(json{{"brightness",(int)next}});
     const char* reason=rc!=ERROR_SUCCESS?"write-failed":!planSaved?"plan-readback-unconfirmed":
         applied!=ERROR_SUCCESS?"scheme-apply-unconfirmed":!preferenceSaved?"boot-preference-save-failed":"";
@@ -74939,6 +75179,8 @@ static bool nativeLifecycleEventIsBase(const char* event) {
         // Existing finite sensor/startup/settings action receipts, not read polling.
         "gyro-power-early-pause-completed", "gyro-power-start-current",
         "fxsound-toggle", "settings-upgrade-repaired",
+        "key-feedback-sound-unavailable", // Once per cue from the asset cache, not per playback request.
+        "key-feedback-output-failure", // First observed failure per output stage.
         // Existing calibration owner/session guards already suppress unchanged revisits.
         "gyro-calibration-awaiting-current-source", "gyro-calibration-awaiting-current-recipe",
         // Original finite exit/operation boundaries must survive detail OFF.
@@ -78642,6 +78884,107 @@ static json csRestoreUsb4Emergency() {
 #include "sleep_static_wake_native.inc"
 #include "sleep_static_wake_schedule_native.inc"
 #include "game_resume_receipts.h"
+#include "key_feedback_audio.h"
+#include "key_feedback_wire.h"
+static ymcc::keyfeedback::Owner& keyFeedbackOwner() {
+    // The OS work item can outlive UI teardown on an audio-driver stall.
+    static auto* owner = new ymcc::keyfeedback::Owner(std::filesystem::path(exe_dir()) / L"sounds" / L"key-feedback", &readSharedSystemPower,
+        [](const wchar_t* name, ymcc::keyfeedback::PcmReadFailure failure){appendNativeLifecycleLog(
+            "key-feedback-sound-unavailable",{{"file",W2U(name)},{"assetFailureV1",ymcc::keyfeedback::pcmReadFailureName(failure)}});},
+        &g_sharedPowerRevocations, [](ymcc::keyfeedback::OutputFault fault){
+            appendNativeLifecycleLog("key-feedback-output-failure",{
+                {"outputFailureV1",ymcc::keyfeedback::outputFailureNames[static_cast<unsigned>(fault.stage)]},
+                {"hresult", fault.code == S_OK ? json(nullptr) : json(static_cast<std::uint32_t>(fault.code))}});
+        });
+    return *owner;
+}
+static void keyFeedbackRequest(std::wstring_view cue,const ymcc::sleeppower::SharedPowerV1& power) {
+    if(!g_exitRequested.load(std::memory_order_acquire)) keyFeedbackOwner().request(cue,power);
+}
+static std::uint64_t g_keyFeedbackWindowEpoch=1; // UI thread only; distinct from overlay sessions and window recall.
+static bool keyFeedbackPresentationMatches(const json& data) {
+    // The original WebView is reparented to the carrier; its ordinary HWND stays hidden.
+    const bool mainVisible=g_hwnd && gameOverlayMainPresented(g_hwnd);
+    if(!g_gameOverlaySurfaceAttached) return ymcc::keyfeedback::matchesPresentation(data,mainVisible,0) &&
+        ymcc::keyfeedback::matchesWindowEpoch(data,g_keyFeedbackWindowEpoch);
+    const auto overlay=g_gameOverlay.snapshot();
+    return overlay && overlay->pointerInteractive && !overlay->observationHold && !overlay->visualProbe &&
+        overlay->carrier==g_gameOverlaySurface && overlay->carrier==g_keyFeedbackPresentedOverlay &&
+        ymcc::keyfeedback::matchesPresentation(data,mainVisible,overlay->session) &&
+        IsWindowVisible(overlay->carrier) && !IsIconic(overlay->carrier) && gameOverlayBindingCurrent(*overlay);
+}
+static void keyFeedbackPresentation(bool visible, const ymcc::sleeppower::SharedPowerV1& power, bool userEdge) {
+    const auto edge=g_keyFeedbackPresentationRevision.fetch_add(1,std::memory_order_acq_rel)+1;
+    WindowKeyFeedbackScope::observe(visible,userEdge,edge,power);
+    if(g_exitRequested.load(std::memory_order_acquire) || !g_keyFeedbackSoundEnabled.load(std::memory_order_relaxed)) return;
+    if(userEdge) keyFeedbackOwner().presentation(visible,power);
+    else keyFeedbackOwner().cancel();
+}
+static std::string g_keyFeedbackDocument;
+static std::atomic<int> g_keyFeedbackBaseStrength{70};
+// Zero disables output; 70, 100 and 130 are percentage multipliers.
+static std::atomic<int> g_keyFeedbackVibrationScale{0};
+static void keyFeedbackRefreshStrength() {
+    const int scale=g_keyFeedbackVibrationScale.load(std::memory_order_acquire);
+    const int base=g_keyFeedbackBaseStrength.load(std::memory_order_acquire);
+    const int strength=(std::min)(100,(base*scale+50)/100);
+    if(g_keyFeedbackStrength.exchange(strength,std::memory_order_acq_rel)!=strength) {
+        g_keyFeedbackStrengthRevision.fetch_add(1,std::memory_order_release);
+        gamepadSerialRetireKeyFeedbackEpoch();
+    }
+}
+static void keyFeedbackUpdateBase(const json& value) {
+    if(value.is_number_integer()) {
+        const auto base=value.get<int64_t>();
+        if(base>=0&&base<=100) {
+            g_keyFeedbackBaseStrength.store(static_cast<int>(base),std::memory_order_release);
+            keyFeedbackRefreshStrength();
+        }
+    }
+}
+static void keyFeedbackRevokeConfirm() {
+    gamepadSerialRetireKeyFeedbackEpoch();
+    g_keyFeedbackConfirm.reset();
+}
+static void keyFeedbackApplySettings(const json& value) {
+    if (!value.is_object()) return;
+    const auto sound=value.find("sound"), volume=value.find("volume");
+    if(sound==value.end() || !sound->is_boolean() || volume==value.end() || !volume->is_number_integer()) return;
+    const auto level=volume->get<int64_t>();
+    if(level>=0 && level<=ymcc::keyfeedback::maxPlaybackVolume) {
+        const bool enabled=sound->get<bool>();
+        keyFeedbackOwner().configure(enabled,static_cast<int>(level));
+        g_keyFeedbackSoundEnabled.store(enabled&&level>0,std::memory_order_release);
+    }
+    const auto vibration=value.find("vibration"), intensity=value.find("intensity");
+    int scale=0;
+    if(vibration!=value.end()&&vibration->is_boolean()&&vibration->get<bool>()&&
+       intensity!=value.end()&&intensity->is_number_integer()) {
+        const auto tier=intensity->get<int64_t>();
+        if(tier>=0&&tier<=2) scale=70+30*static_cast<int>(tier);
+    }
+    g_keyFeedbackVibrationScale.store(scale,std::memory_order_release);
+    keyFeedbackRefreshStrength();
+}
+static void keyFeedbackApplyRenderReceipt(const json& receipt) {
+    const auto document = receipt.find("documentNavigationId");
+    if (!g_gyroTelemetryDocument || document == receipt.end() || !document->is_string()) return;
+    const auto& identifier = document->get_ref<const std::string&>();
+    if (identifier == g_keyFeedbackDocument || identifier != std::to_string(g_gyroTelemetryDocument)) return;
+
+    if (const auto base = receipt.find("keyFeedbackBaseVibration"); base != receipt.end()) keyFeedbackUpdateBase(*base);
+    if (const auto policy = receipt.find("keyFeedback"); policy != receipt.end()) keyFeedbackApplySettings(*policy);
+    g_keyFeedbackDocument = identifier;
+}
+static void keyFeedbackAcceptConfirm(const json& data) {
+    if (!g_keyFeedbackConfirm) return;
+    const auto seq=data.find("uiSeq"), session=data.find("session");
+    if(seq==data.end()||!seq->is_number_unsigned()||seq->get<uint64_t>()!=g_keyFeedbackConfirm->sequence||
+       session==data.end()||!session->is_string()||*session!=gamepadUiSessionKey()) return;
+    const auto ticket=*std::exchange(g_keyFeedbackConfirm,std::nullopt);
+    if (!keyFeedbackConfirmCurrent(ticket) || radialHasInputOwner() || customSteamLibraryInputSuppressed()) return;
+    (void)gamepadSerialSubmit([ticket]{keyFeedbackPlayConfirm(ticket);});
+}
 #include "game_custom_write_receipt.h"
 #include "custom_library_mutation_receipt.h"
 
@@ -79381,6 +79724,15 @@ static bool ipc_post_json(int childId, const json& message, const std::string& c
     }
 }
 
+static void keyFeedbackOrdinaryWindowChanged(bool visible, const ymcc::sleeppower::SharedPowerV1& power, bool userEdge) {
+    const auto epoch=++g_keyFeedbackWindowEpoch;
+    if(g_view && !g_exitRequested.load(std::memory_order_acquire)) {
+        try { (void)ipc_post_json(0,{{"event","window.keyFeedbackEpoch"},{"data",{{"epoch",std::to_string(epoch)}}}}); }
+        catch(...) {} // Renderer notice cannot prevent retiring the old playback.
+    }
+    keyFeedbackPresentation(visible,power,userEdge);
+}
+
 // One immutable event owns this wire for this synchronous broadcast only.
 // Resolve and pin every receiver at its original delivery point.
 static void ipc_broadcast_json_event(const json& message) {
@@ -79771,6 +80123,24 @@ static void ipc_dispatch(ICoreWebView2* sourceView, LPCWSTR raw) {
         auto req = json::parse(W2U(raw));
         const int targetChildId = ipc_child_id_for_view(sourceView);
         const bool fromChild = targetChildId != 0;
+        using KeyFeedbackEvent=ymcc::keyfeedback::Event;
+        if(const auto event=ymcc::keyfeedback::eventKind(req);event!=KeyFeedbackEvent::None) {
+            if (!sourceView || sourceView!=g_view.Get()) return;
+            const auto* data=ymcc::keyfeedback::currentPayload(req,g_keyFeedbackDocument);
+            if(!data) return;
+            if(event==KeyFeedbackEvent::Settings) keyFeedbackApplySettings(*data);
+            else if(event==KeyFeedbackEvent::Confirm) keyFeedbackAcceptConfirm(*data);
+            else if(g_keyFeedbackSoundEnabled.load(std::memory_order_acquire) && keyFeedbackPresentationMatches(*data)) {
+                const auto cue=data->find("cue");
+                ymcc::sleeppower::SharedPowerV1 power;
+                if(cue!=data->end() && cue->is_string()) {
+                    const auto name=ymcc::keyfeedback::wireCue(cue->get_ref<const std::string&>());
+                    if(!name.empty()&&captureSharedPowerLifecycle(power)&&ymcc::keyfeedback::matchesPower(*data,power))
+                        keyFeedbackRequest(name,power);
+                }
+            }
+            return;
+        }
         if (req.value("event", std::string{}) == "gyro.telemetry.interest") {
             if (sourceView != g_view.Get() || !sourceView || !g_gyroTelemetryDocument) return;
             const auto data = req.find("data");
@@ -80695,7 +81065,8 @@ static void reg_window() {
             {"generation", std::to_string(g_webviewGeneration.load(std::memory_order_acquire))},
             {"navigationId", std::to_string(g_webviewNavigationId)},
             {"gyroTelemetryDocument", std::to_string(g_gyroTelemetryDocument)},
-            {"documentNavigationId", std::to_string(g_gyroTelemetryDocument)}
+            {"documentNavigationId", std::to_string(g_gyroTelemetryDocument)},
+            {"keyFeedbackWindowEpoch", std::to_string(g_keyFeedbackWindowEpoch)}
         };
         if constexpr (kBugReportingAvailable) {
             if (g_webviewBugReportFailure) context["bugReportWebViewFailure"] = true;
@@ -80737,6 +81108,7 @@ static void reg_window() {
 
         g_webviewRenderReadyGeneration = generation;
         g_webviewRenderReadyNavigationId = navigationId;
+        keyFeedbackApplyRenderReceipt(a);
         const bool fallbackVisible = a.contains("fallbackVisible") && a.at("fallbackVisible").is_boolean()
             && a.at("fallbackVisible").get<bool>();
         g_webviewRouteReady = ymcc::startupFrontendUsable(routeReady && routeStatus == "route-ready",
@@ -82814,6 +83186,14 @@ static void reg_fs() {
         // Refresh is event driven. Each consumer gets its own failure boundary;
         // a warning describes runtime work, while ok/content describe disk commit.
         if (result) {
+            ymcc::settingsBaseline::attemptRefresh(refreshWarnings,"key-feedback-base",[&] {
+                const auto gamepad=committed.find("gamepad");
+                if(gamepad==committed.end()||!gamepad->is_object())return;
+                const auto feedback=gamepad->find("feedback");
+                if(feedback==gamepad->end()||!feedback->is_object())return;
+                const auto strength=feedback->find("vibrationStrength");
+                if(strength!=feedback->end())keyFeedbackUpdateBase(*strength);
+            });
             ymcc::settingsBaseline::attemptRefresh(refreshWarnings,"steam-wallpaper",[&] {
                 steamWallpaperForegroundPreference();
             });
@@ -95700,7 +96080,7 @@ static std::mutex g_feedbackPulseMx;
 static unsigned long long g_rogVibratePulseGen=0;
 struct PhysicalFeedbackTarget {
     ymcc::capabilities::controller::PhysicalFeedbackBinding unifiedBinding;
-    bool msi=false,game=false;
+    bool msi=false,game=false,keyPulse=false;
     DWORD slot=4;
     unsigned identityEpoch=0;
     unsigned long long sourceGeneration=0,powerGeneration=0,msiModeGeneration=0;
@@ -95753,12 +96133,26 @@ static void physicalFeedbackStopTarget(const PhysicalFeedbackTarget& target,bool
                 {"hardwareStopObserved",false}}); } catch(...) {}
         }
     } manualStopEvidence{target,observedAttempted,observedAccepted,observedPending};
-    if(target.powerGeneration!=currentPowerGeneration() || !hardwareWriteAllowed())return;
+    if(!target.keyPulse&&(target.powerGeneration!=currentPowerGeneration() || !hardwareWriteAllowed()))return;
     if(target.msi) {
         if(!target.record)return;
-        if(target.msiModeGeneration!=g_msiFeedbackModeGeneration.load(std::memory_order_acquire))return;
         const ymcc::touchhaptic::SourceToken token{ymcc::touchhaptic::Backend::Msi,target.record->generation,
             target.msiModeGeneration,target.powerGeneration,4,target.sourceTopology};
+        if(target.keyPulse){
+            std::lock_guard leaseLock(g_msiFeedbackLeaseMx);
+            const auto stopped=g_msiFeedbackLease.returnHeld(token);
+            observedAttempted=stopped.attempted;observedAccepted=stopped.attempted&&stopped.ok;
+            if(zeroAttempted)*zeroAttempted=stopped.attempted;
+            if(zeroAccepted)*zeroAccepted=stopped.ok;
+            if(stopError)*stopError=stopped.error;
+            if(!stopped.ok&&stopped.reason!=ymcc::touchhaptic::Reason::SourceChanged){
+                observedPending=true;if(unresolved)*unresolved=true;
+            }
+            if(stopped.ok&&(token.power!=currentPowerGeneration()||!hardwareWriteAllowed()||
+                g_msiFeedbackLeaseInvalidated.load(std::memory_order_acquire))) (void)g_msiFeedbackLease.invalidate();
+            return;
+        }
+        if(target.msiModeGeneration!=g_msiFeedbackModeGeneration.load(std::memory_order_acquire))return;
         const auto stopped=msiDinputFeedbackWrite(0,0,false,"pulse-stop",target.record.get(),touch,&token);
         observedAttempted=stopped.attempted;observedAccepted=stopped.attempted&&stopped.ok;
         if(zeroAttempted)*zeroAttempted=stopped.attempted;
@@ -95770,8 +96164,13 @@ static void physicalFeedbackStopTarget(const PhysicalFeedbackTarget& target,bool
         std::lock_guard<std::mutex> sourceLock(g_gamepadReadMx);
         if(target.slot>=4 || !(g_xinputConnectedMask&(1u<<target.slot)) ||
             (g_xinputPhysicalSourceLocked&&!(g_xinputPhysicalSourceMask&(1u<<target.slot))))return;
+        if(target.keyPulse&&(target.xinputIdentity.legacyFallback||
+            (g_xinputSlotReprobeMask.load(std::memory_order_acquire)&(1u<<target.slot))||
+            target.identityEpoch!=g_xinputSlotIdentityResolvedEpoch[target.slot]||
+            target.sourceGeneration!=g_feedbackSlotGeneration[target.slot]||
+            target.sourceTopology!=g_xinputTopologyEpoch.load(std::memory_order_acquire)))return;
         const auto state=g_xinputFeedbackIdentity[target.slot].stop(target.xinputIdentity,
-            g_xinputSlotIdentityEpoch.load(std::memory_order_acquire),currentPowerGeneration());
+            g_xinputSlotIdentityEpoch.load(std::memory_order_acquire),target.keyPulse?target.powerGeneration:currentPowerGeneration());
         if(state==ymcc::input::identityRefresh::Stop::Wait){observedPending=true;if(unresolved)*unresolved=true;return;}
         if(state==ymcc::input::identityRefresh::Stop::Ready){XINPUT_VIBRATION zero{};
             if(zeroAttempted)*zeroAttempted=true;
@@ -95806,6 +96205,7 @@ static void physicalFeedbackFinish(unsigned long long generation) {
     }
     const bool hadPending=g_xinputDeferredFeedbackStop.pendingFor(g_feedbackPulseTarget.slot)==generation;
     g_xinputDeferredFeedbackStop.clear();g_feedbackPulseActive=false;
+    if(g_feedbackPulseTarget.keyPulse)g_keyFeedbackReturnGeneration.store(0,std::memory_order_release);
     gamepadSerialGameOwnerFinished(generation);
     if(hadPending)try{appendNativeLifecycleLog("gamepad-feedback-stop-pending",{
         {"slot",g_feedbackPulseTarget.slot},{"pulseGeneration",generation},{"phase","settled"},
@@ -95843,7 +96243,10 @@ static void physicalFeedbackExitCleanup(bool stopOwned) {
             row["sourcePowerGeneration"]=g_feedbackPulseTarget.powerGeneration;
             row["sourceModeGeneration"]=g_feedbackPulseTarget.msiModeGeneration;
             physicalFeedbackStopTarget(g_feedbackPulseTarget,g_feedbackPulseTouch,&unresolved,&zeroAccepted,&error,&zeroAttempted);
-            if(!unresolved){g_xinputDeferredFeedbackStop.clear();g_feedbackPulseActive=false;settled=true;}
+            if(!unresolved){
+                g_xinputDeferredFeedbackStop.clear();g_feedbackPulseActive=false;settled=true;
+                if(g_feedbackPulseTarget.keyPulse)g_keyFeedbackReturnGeneration.store(0,std::memory_order_release);
+            }
             row["zeroWriteAttempted"]=zeroAttempted;
             row["zeroApiAccepted"]=zeroAccepted;row["writeError"]=error;
             row["activeOwner"]=g_feedbackPulseActive;
@@ -95880,9 +96283,32 @@ static ymcc::touchhaptic::SourceToken nativePhysicalFeedbackReady() {
         token.identity=target.identityEpoch;token.generation=target.sourceGeneration;token.topology=g_xinputTopologyEpoch.load();}
     return token;
 }
+static bool keyFeedbackConfirmCurrent(const KeyFeedbackConfirm& ticket) {
+    const auto now=GetTickCount64();
+    return now>=ticket.issued && now-ticket.issued<=200 && ticket.strength>0 &&
+        ticket.epoch==g_keyFeedbackConfirmEpoch.load(std::memory_order_acquire) &&
+        ticket.strength==g_keyFeedbackStrength.load(std::memory_order_acquire) &&
+        ticket.source.power==ticket.power.generation && sharedPowerLifecycleCurrent(ticket.power) &&
+        !g_exitRequested.load(std::memory_order_acquire) &&
+        !g_inputHostGameMotorBindingGeneration.load(std::memory_order_acquire) &&
+        !g_gamepadSerialGameInterested.load(std::memory_order_acquire) &&
+        (ticket.presentation ? ticket.presentation==g_keyFeedbackPresentationRevision.load(std::memory_order_acquire) :
+            ticket.window && GetAncestor(GetForegroundWindow(),GA_ROOT)==ticket.window &&
+            IsWindowVisible(ticket.window) && !IsIconic(ticket.window));
+}
+
+struct KeyFeedbackStartThrottle {
+    ymcc::sleeppower::SharedPowerV1 power;
+    ULONGLONG tick=0;
+    bool suppresses(const ymcc::sleeppower::SharedPowerV1& current,ULONGLONG now) const noexcept {
+        return tick && now-tick<150 && ymcc::sleeppower::samePowerRevocation(power,current);
+    }
+};
+
 static ymcc::touchhaptic::Receipt nativePhysicalFeedbackStart(int strength,int durationMs,bool touch,
     const ymcc::touchhaptic::SourceToken* expected=nullptr,const std::array<BYTE,2>* gameMotors=nullptr,
-    const ymcc::game_feedback::SourceBoundCommand* gameCommand=nullptr,const char* requestSource=nullptr) {
+    const ymcc::game_feedback::SourceBoundCommand* gameCommand=nullptr,const char* requestSource=nullptr,
+    const KeyFeedbackConfirm* keyConfirm=nullptr) {
     using namespace ymcc::touchhaptic;Receipt receipt;receipt.strength=std::clamp(strength,0,100);
     receipt.durationMs=std::clamp(durationMs,10,1000);
     std::lock_guard<std::mutex> lock(g_feedbackPulseMx);
@@ -95891,6 +96317,25 @@ static ymcc::touchhaptic::Receipt nativePhysicalFeedbackStart(int strength,int d
     if(!hardwareWriteAllowed()){
         receipt.reason=Reason::PowerTransition;return receipt;}
     const bool game=gameMotors!=nullptr;
+    unsigned long long reservedKeyStop=0;
+    static KeyFeedbackStartThrottle lastKeyFeedbackStart; // Accessed under g_feedbackPulseMx, only on key confirms.
+    if(keyConfirm && (g_feedbackPulseActive || !keyFeedbackConfirmCurrent(*keyConfirm))) return receipt;
+    if(g_feedbackPulseActive&&g_feedbackPulseTarget.keyPulse){receipt.reason=Reason::ManualPulseActive;return receipt;}
+    const auto reserveKeyStop=[&] {
+        if(!keyConfirm)return true;
+        if(!keyFeedbackConfirmCurrent(*keyConfirm)) {receipt.reason=Reason::Cancelled;return false;}
+        const auto now=GetTickCount64();
+        if(lastKeyFeedbackStart.suppresses(keyConfirm->power,now)) return false;
+        // The serial worker holds the reservation until after this callback;
+        // a failed/no-op attempt burns its generation so it cannot stop a later pulse.
+        reservedKeyStop=++g_rogVibratePulseGen;
+        if(gamepadSerialScheduleFeedbackStop(reservedKeyStop,receipt.durationMs,keyConfirm->epoch)) {
+            if(!keyFeedbackConfirmCurrent(*keyConfirm)){receipt.reason=Reason::Cancelled;return false;}
+            lastKeyFeedbackStart={keyConfirm->power,now};
+            return true;
+        }
+        receipt.reason=Reason::StopUnavailable;return false;
+    };
     if(gameCommand&&!nativeGameFeedbackCommandCurrent(*gameCommand)){receipt.reason=Reason::SourceChanged;return receipt;}
     if(game&&(!expected||!expected->ready())){receipt.reason=Reason::SourcePending;return receipt;}
     if(touch&&g_feedbackPulseActive&&!g_feedbackPulseTouch){receipt.reason=Reason::ManualPulseActive;return receipt;}
@@ -95943,7 +96388,8 @@ static ymcc::touchhaptic::Receipt nativePhysicalFeedbackStart(int strength,int d
         const SourceToken token{Backend::Msi,record.generation,target.msiModeGeneration,target.powerGeneration,4,target.sourceTopology};
         const BYTE left=game?(a1m?((*gameMotors)[0]?193:0):(*gameMotors)[0]):(BYTE)receipt.motor;
         const BYTE right=game?(a1m?((*gameMotors)[1]?193:0):(*gameMotors)[1]):(BYTE)receipt.motor;
-        const auto fb=msiDinputFeedbackWrite(right,left,a1m,game?"game-feedback":touch?"touch-feedback":"vibrate",&record,touch||game,&token,gameCommand);
+        if(!reserveKeyStop())return receipt;
+        const auto fb=msiDinputFeedbackWrite(right,left,a1m,keyConfirm?"key-feedback":game?"game-feedback":touch?"touch-feedback":"vibrate",&record,touch||game,&token,gameCommand,keyConfirm);
         receipt.ok=fb.ok;receipt.attempted=fb.attempted;receipt.written=fb.written;receipt.error=fb.lastError;
         if(!fb.ok)receipt.reason=fb.reason;
         if(!fb.attempted)return receipt;
@@ -95956,7 +96402,8 @@ static ymcc::touchhaptic::Receipt nativePhysicalFeedbackStart(int strength,int d
         const auto feedbackBinding=ymcc::capabilities::controller::bindPhysicalFeedback(ymcc::capabilities::controller::PhysicalFeedbackKind::XInput);
         if(!feedbackBinding.known()){receipt.reason=Reason::SourcePending;return receipt;}
         target.unifiedBinding=feedbackBinding;receipt.capabilityToken=feedbackBinding.token(); // XInput provenance
-        if(!physicalFeedbackSlotCurrent(target)||!target.xinputIdentity.valid){receipt.reason=Reason::SourcePending;return receipt;}
+        if(!physicalFeedbackSlotCurrent(target)||!target.xinputIdentity.valid||
+            (keyConfirm&&target.xinputIdentity.legacyFallback)){receipt.reason=Reason::SourcePending;return receipt;}
         if(expected&&(expected->backend!=Backend::XInput||expected->slot!=target.slot||
             expected->generation!=target.sourceGeneration||expected->identity!=target.identityEpoch||expected->topology!=g_xinputTopologyEpoch.load())){
             receipt.reason=Reason::SourceChanged;return receipt;}
@@ -95979,7 +96426,7 @@ static ymcc::touchhaptic::Receipt nativePhysicalFeedbackStart(int strength,int d
         static SourceToken touchOutputBaseline{};
         const SourceToken outputSource{Backend::XInput,target.sourceGeneration,target.identityEpoch,
             target.powerGeneration,target.slot,target.sourceTopology};
-        if(touch&&receipt.strength>0&&touchOutputBaseline!=outputSource){
+        if(touch&&!keyConfirm&&receipt.strength>0&&touchOutputBaseline!=outputSource){
             XINPUT_VIBRATION zero{};receipt.outputBaselineAttempted=true;receipt.attempted=true;
             const DWORD rc=g_feedbackSetState(target.slot,&zero);
             receipt.outputBaselineAccepted=rc==ERROR_SUCCESS;
@@ -96011,9 +96458,10 @@ static ymcc::touchhaptic::Receipt nativePhysicalFeedbackStart(int strength,int d
         if((pulse.wLeftMotorSpeed||pulse.wRightMotorSpeed)&&g_exitRequested.load(std::memory_order_acquire)){
             receipt.reason=Reason::Cancelled;return receipt;
         }
+        if(!reserveKeyStop())return receipt;
         const DWORD rc=g_feedbackSetState(target.slot,&pulse);receipt.ok=rc==ERROR_SUCCESS;receipt.attempted=true;
         receipt.error=rc;receipt.motor=level;if(!receipt.ok)receipt.reason=Reason::WriteFailed;
-        if(touch&&receipt.ok&&receipt.strength>0)touchOutputBaseline=outputSource;
+        if(touch&&!keyConfirm&&receipt.ok&&receipt.strength>0)touchOutputBaseline=outputSource;
         if(!touch&&!game)try{
             json log={{"slot",target.slot},{"connectedMask",g_xinputConnectedMask},
                 {"admittedMask",g_xinputAdmittedMask},{"primarySlot",g_xinputPrimarySlot},{"strength",receipt.strength},
@@ -96032,10 +96480,18 @@ static ymcc::touchhaptic::Receipt nativePhysicalFeedbackStart(int strength,int d
         }catch(...){/* Evidence must not prevent committing the existing pulse owner. */}
     }
     g_xinputDeferredFeedbackStop.clear();
+    target.keyPulse=keyConfirm!=nullptr;
     g_feedbackPulseTarget=target;g_feedbackPulseActive=!(game&&receipt.ok&&(*gameMotors)[0]==0&&(*gameMotors)[1]==0);g_feedbackPulseTouch=touch;
-    receipt.pulseGeneration=++g_rogVibratePulseGen;
+    receipt.pulseGeneration=keyConfirm?reservedKeyStop:++g_rogVibratePulseGen;
+    if(keyConfirm)g_keyFeedbackReturnGeneration.store(reservedKeyStop,std::memory_order_release);
     if(!game&&!touch)gamepadSerialGameManualStarted(receipt.pulseGeneration);
     return receipt;
+}
+
+static void keyFeedbackPlayConfirm(KeyFeedbackConfirm ticket) {
+    if(!keyFeedbackConfirmCurrent(ticket))return;
+    (void)nativePhysicalFeedbackStart(ticket.strength,ymcc::touchhaptic::kDurationMs,true,
+        &ticket.source,nullptr,nullptr,nullptr,&ticket);
 }
 
 // Called only while the existing gamepad-read and snapshot locks are held.
@@ -96495,11 +96951,13 @@ static void nativeScreenTouchpadHapticPulse(unsigned contacts,bool pulse,int str
 // changes power policy or runs the normal application startup.
 static json* g_touchFeedbackTestWrites=nullptr;
 static HANDLE g_touchFeedbackTestStopEvent=nullptr;
+static bool g_touchFeedbackTestRejectZero=false;
 static DWORD touchFeedbackTestSetState(DWORD slot,XINPUT_VIBRATION* vibration) {
     g_touchFeedbackTestWrites->push_back({{"slot",slot},{"left",vibration->wLeftMotorSpeed},{"right",vibration->wRightMotorSpeed}});
     if(g_touchFeedbackTestStopEvent){if(!vibration->wLeftMotorSpeed&&!vibration->wRightMotorSpeed)SetEvent(g_touchFeedbackTestStopEvent);
         else ResetEvent(g_touchFeedbackTestStopEvent);}
-    return ERROR_SUCCESS;
+    return g_touchFeedbackTestRejectZero&&!vibration->wLeftMotorSpeed&&!vibration->wRightMotorSpeed
+        ? ERROR_NOT_READY : ERROR_SUCCESS;
 }
 #include "touch_dinput_fixture.h"
 static json nativeTouchFeedbackOutputSelfTest() {
@@ -96519,6 +96977,91 @@ static json nativeTouchFeedbackOutputSelfTest() {
     g_xinputFeedbackIdentity[0]=ymcc::input::identityRefresh::Slot{};
     (void)g_xinputFeedbackIdentity[0].observe({true,true,false,false,L"YMCC#FEEDBACK-FIXTURE-A",
         ymcc::input::identityRefresh::Kind::Physical,epoch,epoch,feedbackFixturePower,feedbackFixturePower});
+    g_feedbackPulseTarget.slot=0;
+    g_feedbackPulseTarget.identityEpoch=epoch;
+    g_feedbackPulseTarget.xinputIdentity=g_xinputFeedbackIdentity[0].capture(epoch,feedbackFixturePower);
+    g_feedbackPulseTarget.powerGeneration=feedbackFixturePower;
+    g_feedbackPulseTarget.sourceGeneration=g_feedbackSlotGeneration[0];
+    g_feedbackPulseTarget.sourceTopology=g_xinputTopologyEpoch.load();
+    g_feedbackPulseTarget.keyPulse=true;g_feedbackPulseActive=true;writes.clear();g_hardwareWriteGate=false;
+    g_powerGeneration.store(feedbackFixturePower+1,std::memory_order_release);
+    const auto keySleepStop=++g_rogVibratePulseGen;
+    g_keyFeedbackReturnGeneration=keySleepStop;
+    physicalFeedbackFinish(keySleepStop-1);
+    check("key-sleep-old-stop-cannot-truncate-new-pulse",writes.empty()&&g_feedbackPulseActive);
+    physicalFeedbackFinish(keySleepStop);physicalFeedbackFinish(keySleepStop);
+    check("key-sleep-same-xinput-owner-zeroes-once-with-gate-closed",writes.size()==1&&
+        writes[0]["slot"]==0&&writes[0]["left"]==0&&writes[0]["right"]==0&&!g_feedbackPulseActive&&!g_keyFeedbackReturnGeneration);
+    g_feedbackPulseActive=true;writes.clear();g_touchFeedbackTestRejectZero=true;
+    const auto gateReturn=++g_rogVibratePulseGen;
+    g_keyFeedbackReturnGeneration=gateReturn;
+    g_gamepadSerialStarted=true; // Keep the real deadline slot, with no test thread racing it.
+    physicalFeedbackFinish(gateReturn);
+    const auto originalStop = g_gamepadSerialFeedbackStop;
+    gamepadSerialRetireKeyFeedbackEpoch();
+    const bool repeatedClosureKeepsBudget = originalStop && g_gamepadSerialFeedbackStop &&
+        g_gamepadSerialFeedbackStop->due == originalStop->due;
+    gamepadSerialRetireKeyFeedbackEpoch(true);
+    const auto acceleratedStop = std::exchange(g_gamepadSerialFeedbackStop, std::nullopt);
+    g_gamepadSerialStarted=false;
+    g_touchFeedbackTestRejectZero=false;
+    if (acceleratedStop && acceleratedStop->due==0) physicalFeedbackFinish(acceleratedStop->generation);
+    check("key-sleep-advances-pending-zero-retry-of-held-pulse",originalStop && originalStop->generation==gateReturn &&
+        originalStop->due && !originalStop->keyEpoch && repeatedClosureKeepsBudget && acceleratedStop &&
+        acceleratedStop->generation==gateReturn && acceleratedStop->due==0 && writes.size()==2 &&
+        writes[1]["slot"]==0 && writes[1]["left"]==0 && writes[1]["right"]==0 &&
+        !g_feedbackPulseActive && !g_keyFeedbackReturnGeneration);
+    g_feedbackPulseActive=true;writes.clear();g_touchFeedbackTestRejectZero=true;
+    const auto wakeReturn=++g_rogVibratePulseGen;
+    g_keyFeedbackReturnGeneration=wakeReturn;
+    // Model the driver still refusing zero when the bounded retry expires.
+    (void)g_xinputDeferredFeedbackStop.plan(wakeReturn,0,GetTickCount64(),0);
+    physicalFeedbackFinish(wakeReturn);
+    gamepadSerialRetryKeyFeedbackReturnOnWake(wakeReturn);
+    const bool heldWithoutStartingWorker=g_feedbackPulseActive&&g_keyFeedbackReturnGeneration==wakeReturn&&
+        writes.size()==1&&!g_gamepadSerialStarted&&!g_gamepadSerialFeedbackStop;
+    g_touchFeedbackTestRejectZero=false;
+    g_gamepadSerialStarted=true; // Model the existing, idle serial worker.
+    g_gamepadSerialFeedbackStop=FeedbackStopDeadline{wakeReturn+1,1234,0};
+    gamepadSerialRetryKeyFeedbackReturnOnWake(wakeReturn);
+    const bool newerDeadlineKept=g_gamepadSerialFeedbackStop->generation==wakeReturn+1&&g_gamepadSerialFeedbackStop->due==1234;
+    g_gamepadSerialFeedbackStop.reset();
+    openHardwareWriteGate();
+    const auto retriedStop=std::exchange(g_gamepadSerialFeedbackStop,std::nullopt);
+    g_gamepadSerialStarted=false;
+    if(retriedStop)physicalFeedbackFinish(retriedStop->generation);
+    check("key-sleep-failed-zero-retries-only-old-owner-on-wake",heldWithoutStartingWorker&&newerDeadlineKept&&
+        retriedStop&&retriedStop->generation==wakeReturn&&retriedStop->due==0&&writes.size()==2&&
+        writes[1]["slot"]==0&&writes[1]["left"]==0&&writes[1]["right"]==0&&!g_feedbackPulseActive&&!g_keyFeedbackReturnGeneration);
+    const auto freshReturn=++g_rogVibratePulseGen;
+    const auto freshEpoch=g_keyFeedbackConfirmEpoch.load();
+    g_keyFeedbackReturnGeneration=freshReturn;
+    g_gamepadSerialStarted=true; // No real worker or driver write in this ordering fixture.
+    g_gamepadSerialFeedbackStop=FeedbackStopDeadline{freshReturn,1234,freshEpoch};
+    gamepadSerialRetryKeyFeedbackReturnOnWake(0); // Gate opened with no outstanding zero.
+    gamepadSerialRetryKeyFeedbackReturnOnWake(wakeReturn); // Old duty was returned while this delivery waited.
+    check("key-sleep-delayed-wake-cannot-advance-fresh-key-deadline",
+        g_gamepadSerialFeedbackStop->generation==freshReturn&&g_gamepadSerialFeedbackStop->due==1234&&
+        g_gamepadSerialFeedbackStop->keyEpoch==freshEpoch&&writes.size()==2);
+    g_gamepadSerialFeedbackStop.reset();g_gamepadSerialStarted=false;g_keyFeedbackReturnGeneration=0;
+    ymcc::sleeppower::SharedPowerV1 beforeSleep;
+    beforeSleep.generation=feedbackFixturePower;
+    beforeSleep.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+    const KeyFeedbackStartThrottle throttle{beforeSleep,1000};
+    auto projected=beforeSleep;++projected.publicationRevision;
+    auto gateReopened=projected;++gateReopened.suspendSerial;
+    auto notificationChanged=projected;++notificationChanged.observedNotificationSequence;
+    auto nextGeneration=projected;++nextGeneration.generation;
+    check("key-sleep-fresh-key-does-not-inherit-old-throttle",
+        throttle.suppresses(projected,1149)&&!throttle.suppresses(projected,1150)&&
+        !throttle.suppresses(gateReopened,1001)&&!throttle.suppresses(notificationChanged,1001)&&
+        !throttle.suppresses(nextGeneration,1001));
+    g_hardwareWriteGate=false;
+    g_feedbackPulseActive=true;writes.clear();++g_feedbackPulseTarget.sourceTopology;
+    physicalFeedbackFinish(++g_rogVibratePulseGen);
+    check("key-sleep-return-cannot-follow-xinput-topology-change",writes.empty()&&!g_feedbackPulseActive);
+    g_powerGeneration.store(feedbackFixturePower,std::memory_order_release);
+    g_feedbackPulseTarget.keyPulse=false;g_hardwareWriteGate=true;
     // Actual monitor -> shared haptic ingress, with the physical sample
     // authority deliberately occupied. No HID/XInput API is opened or called.
     check("monitor-feedback-lock-fixture-has-physical-source",nativePhysicalFeedbackReady().ready());
@@ -96542,6 +97085,22 @@ static json nativeTouchFeedbackOutputSelfTest() {
     if(monitorReadEntered)CloseHandle(monitorReadEntered);if(monitorReadRelease)CloseHandle(monitorReadRelease);
     check("actual-monitor-haptic-ingress-never-waits-for-physical-sampling",monitorReadOwnerEntered&&monitorIngressReturnedWhileHeld&&writes.empty()&&!g_gamepadSerialStarted);
     check("busy-monitor-haptic-release-keeps-no-contact-or-worker",!ymcc::screenpads::monitorHapticContact.load()&&!g_gamepadSerialStarted&&!g_gamepadSerialHaptic);
+    // Exercise the real deadline slot before the fixture starts its serial worker.
+    const auto initialKeyEpoch=g_keyFeedbackConfirmEpoch.load();
+    gamepadSerialRetireKeyFeedbackEpoch();
+    check("key-revoke-idle-keeps-worker-and-stop-slot-empty",!g_gamepadSerialStarted&&!g_gamepadSerialFeedbackStop);
+    check("old-key-epoch-cannot-reserve-stop-or-start-worker",
+        !gamepadSerialScheduleFeedbackStop(1,18,initialKeyEpoch)&&!g_gamepadSerialStarted&&!g_gamepadSerialFeedbackStop);
+    g_gamepadSerialFeedbackStop=FeedbackStopDeadline{5,1234,0};
+    gamepadSerialRetireKeyFeedbackEpoch();
+    check("key-revoke-keeps-non-key-deadline",g_gamepadSerialFeedbackStop->generation==5&&g_gamepadSerialFeedbackStop->due==1234);
+    g_gamepadSerialFeedbackStop=FeedbackStopDeadline{6,1234,g_keyFeedbackConfirmEpoch.load()};
+    gamepadSerialRetireKeyFeedbackEpoch();
+    check("key-revoke-advances-only-owned-stop",g_gamepadSerialFeedbackStop->generation==6&&g_gamepadSerialFeedbackStop->due==0);
+    g_gamepadSerialFeedbackStop=FeedbackStopDeadline{7,1234,g_keyFeedbackConfirmEpoch.load()+1};
+    gamepadSerialRetireKeyFeedbackEpoch();
+    check("delayed-key-revoke-leaves-new-epoch-deadline",g_gamepadSerialFeedbackStop->generation==7&&g_gamepadSerialFeedbackStop->due==1234);
+    g_gamepadSerialFeedbackStop.reset();
     g_touchHapticDispatch.request(0,false,GetTickCount64(),currentPowerGeneration());
     for(auto& count:g_touchHapticIngressFailures)count.store(0); // This fixture cannot leak counters into the existing output cases.
     auto testPulse=[&]{auto r=nativeGamepadFeedbackPulse(ymcc::touchhaptic::kStrengthPercent,ymcc::touchhaptic::kDurationMs,true);
@@ -96640,6 +97199,20 @@ static json nativeTouchFeedbackOutputSelfTest() {
     check("actual-msi-ten-pulses-build-immutable-identity-once",g_msiFeedbackIdentityBuilds.load()==identityBuildsBefore+1);
     check("actual-msi-medium-report-keeps-strength-length-and-zero-stop",msiWrites[0]["small"]==51&&msiWrites[0]["large"]==51&&msiWrites[0]["length"]==32&&
         msiWrites[0]["reportId"]==5&&msiWrites[0]["command"]==1&&msiWrites[1]["small"]==0&&msiWrites[1]["large"]==0);
+    const auto keyMsiOpens=g_msiFeedbackLease.stats.opens;
+    const auto holdStart=g_msiFeedbackLease.write(source,fixtureRecord,51,51,[]{return true;},true);
+    g_hardwareWriteGate=false;
+    const auto held=g_msiFeedbackLease.resource();
+    const bool retained=!g_msiFeedbackLease.invalidate()&&g_msiFeedbackLease.resource()==held;
+    auto wrongSource=source;++wrongSource.generation;
+    const bool wrongRejected=!g_msiFeedbackLease.returnHeld(wrongSource).attempted;
+    auto keyTarget=g_feedbackPulseTarget;keyTarget.keyPulse=true;
+    bool unresolved=false,acceptedZero=false;
+    physicalFeedbackStopTarget(keyTarget,true,&unresolved,&acceptedZero);
+    check("key-sleep-msi-zero-returns-only-held-resource-after-gate-close",holdStart.ok&&retained&&wrongRejected&&
+        !unresolved&&acceptedZero&&g_msiFeedbackLease.stats.opens==keyMsiOpens&&
+        msiWrites.back()["small"]==0&&msiWrites.back()["large"]==0);
+    g_hardwareWriteGate=true;
     fixtureRecord.generation=2;{std::lock_guard<std::mutex> l(g_msiMainSourceMx);g_msiMainSource=fixtureRecord;}
     g_msiFeedbackSourceGeneration=2;const auto countBefore=msiWrites.size();
     auto stale=nativePhysicalFeedbackStart(20,18,true,&source);
@@ -100934,8 +101507,9 @@ static void reg_desktop_monitor_hud() {
           if(e!="radial.intent"||(captureSharedPowerLifecycle(current)&&current.generation==power.generation&&
              current.suspendSerial==power.suspendSerial))ipc_emit(e,v);
       },
-      [power](bool active){radialInputIsolationOwnership(active,power);},
-      [](bool contact,bool pulse){ymcc::screenpads::radialHaptic(contact,pulse);},&ymcc::screenpads::nativeInputRuntime,g_hwnd,[](bool visible){g_desktopMonitorHud.suspendForRadial(visible);},[]{return ymcc::screenpads::touchFeedbackStrength(ymcc::screenpads::getConfig().touchFeedback);}});};
+      [power](bool active){if(active)keyFeedbackRevokeConfirm();radialInputIsolationOwnership(active,power);},
+      [](bool contact,bool pulse){ymcc::screenpads::radialHaptic(contact,pulse);},&ymcc::screenpads::nativeInputRuntime,g_hwnd,[](bool visible){g_desktopMonitorHud.suspendForRadial(visible);},[]{return ymcc::screenpads::touchFeedbackStrength(ymcc::screenpads::getConfig().touchFeedback);},
+      [power](std::wstring_view cue){keyFeedbackRequest(cue,power);}});};
     ipc_on("radial.configure",[](const json&a)->json{if(!ymcc::radial::userAvailable())return ymcc::radial::unavailableResponse<json>();g_radialEnabled=a.value("enabled",false);g_radialMonitorHold=a.value("monitorHold",false);g_radialHoldMs=std::clamp(a.value("holdMs",650u),400u,1500u);
       const bool requested=g_radialEnabled&&a.value("fullScreenHold",false);g_radialFullScreenRequested=requested;
       const bool rawOk=g_radialRawTouchObserver.configure(requested,g_radialHoldMs,
@@ -100958,7 +101532,7 @@ static void reg_desktop_monitor_hud() {
     ipc_on("radial.frame",[](const json&a)->json{if(!ymcc::radial::userAvailable())return ymcc::radial::unavailableResponse<json>();return g_radialOverlay.update(a.value("wheelId",0),a.value("nonce",std::string{}),a.at("frame"));});
     ipc_on("radial.keepAlive",[](const json&a)->json{if(!ymcc::radial::userAvailable())return ymcc::radial::unavailableResponse<json>();return g_radialOverlay.renew(a.value("wheelId",0),a.value("nonce",std::string{}));});
     ipc_on("radial.result",[](const json&a)->json{if(!ymcc::radial::userAvailable())return ymcc::radial::unavailableResponse<json>();return g_radialOverlay.result(a.value("wheelId",0),a.value("nonce",std::string{}),a.at("result"));});
-    ipc_on("radial.close",[](const json&a)->json{return g_radialOverlay.dismiss(a.value("wheelId",0),a.value("nonce",std::string{}));});
+    ipc_on("radial.close",[](const json&a)->json{return g_radialOverlay.dismiss(a.value("wheelId",0),a.value("nonce",std::string{}),a.value("userInitiated",false));});
     // No observers or overlay are started until diagnostic testing and wheel channels are both enabled.
     const auto initialize = [] {
         g_desktopMonitorHud.initialize(g_env.Get(), {
@@ -103582,6 +104156,7 @@ static void probeWebViewRenderState(unsigned long long generation, UINT64 naviga
                         frontendUsable = ymcc::startupFrontendUsable(
                             receipt.value("routeReady", false) && routeStatus == "route-ready" && state.value("content", false),
                             routeStatus == "route-degraded", state.value("fallback", false));
+                        if (frontendUsable) keyFeedbackApplyRenderReceipt(receipt);
                     }
                 }
             } catch (...) {}
@@ -103809,6 +104384,12 @@ static void setupWebView(ICoreWebView2Controller* ctrl, unsigned long long gener
             if (source == g_view.Get() && args && SUCCEEDED(args->get_NavigationId(&document))) {
                 if (g_controllerEditorWidth.active()) endControllerEditorWidth(g_controllerEditorWidth.owner);
                 resetGyroTelemetryInterest(document);
+                g_keyFeedbackDocument.clear();
+                keyFeedbackRevokeConfirm();
+                g_keyFeedbackVibrationScale.store(0,std::memory_order_release);
+                keyFeedbackRefreshStrength();
+                g_keyFeedbackSoundEnabled.store(false,std::memory_order_release);
+                keyFeedbackOwner().configure(false,100);
             }
             return S_OK;
         }).Get(), &gyroTelemetryDocumentToken);
@@ -106701,7 +107282,8 @@ static bool commitPowerResume(unsigned long long generation, const char* source,
     const bool restartInput=!sgShouldKeepInputDuringStandby();
     const bool fanOnly=source&&std::strcmp(source,"fan.manual-control")==0;
     sleepRecoveryAutoCloseSuspendEpisode();
-    if(!commitPowerResumeGate(receipt,notification,restartInput,fanOnly))return false;
+    unsigned long long keyFeedbackReturn=0;
+    if(!commitPowerResumeGate(receipt,notification,restartInput,fanOnly,keyFeedbackReturn))return false;
     // GP-926R17b：登记真实 resume 提交时刻（显示器恢复宽限 + 唤醒对焦窗口共用同一"这次真的醒了"锚点）。
     const auto committedTick=GetTickCount64();
     g_lastPowerResumeCommitTick.store(committedTick, std::memory_order_release);
@@ -106709,6 +107291,7 @@ static bool commitPowerResume(unsigned long long generation, const char* source,
         g_recoveryResumeCommit.record({generation,suspendSerial,committedTick});
     g_recoveryPowerBoundary.revoke(); // A completed new Ready commit retires earlier Resuming watchdog requests.
     if(!currentCommit()||g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Ready)return false;
+    gamepadSerialRetryKeyFeedbackReturnOnWake(keyFeedbackReturn);
     traceLogTry("power gate opened generation=%llu",generation);
     if(!currentCommit()||g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Ready)return false;
     sgStaticScanSchedule(false);
@@ -107374,7 +107957,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         break;
 
+    case WM_WINDOWPOSCHANGED: {
+        // WM_SHOWWINDOW precedes the visibility commit. WM_SIZE may run inside
+        // DefWindowProc and retire the old playback before the exit cue.
+        static bool presented = false;
+        const bool visible = h == g_hwnd && IsWindowVisible(h) && !IsIconic(h);
+        ymcc::sleeppower::SharedPowerV1 power;
+        const bool edge = h == g_hwnd && std::exchange(presented,visible)!=visible && !g_gameOverlaySurface;
+        const bool admitted = edge && g_webviewReady && !g_webviewRecoveryInProgress && captureSharedPowerLifecycle(power);
+        const auto result = DefWindowProcW(h, m, w, l);
+        if (edge && visible == (IsWindowVisible(h) && !IsIconic(h))) keyFeedbackOrdinaryWindowChanged(visible,power,admitted);
+        return result;
+    }
+
     case WM_SHOWWINDOW:
+        if (!w && h==g_hwnd) keyFeedbackRevokeConfirm();
         if (w && h == g_hwnd) g_quickGamePresentation.fetch_add(1, std::memory_order_acq_rel);
         PostMessageW(h, ymcc::gesturesummon::kRefreshMessage, 0, 0);
         if (w) focusLightRecheckOnUi(true);
@@ -107399,6 +107996,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
     case WM_ACTIVATE:
         PostMessageW(h, ymcc::gesturesummon::kRefreshMessage, 0, 0);
+        if (h==g_hwnd && LOWORD(w)==WA_INACTIVE) keyFeedbackRevokeConfirm();
         if (LOWORD(w) != WA_INACTIVE && g_controllerEditorWidth.active() &&
             !g_gameOverlaySurfaceAttached && !IsIconic(h) && !IsZoomed(h) && !g_resizing)
             applyControllerEditorWidth(g_fullHeight ? focusCurrentTargetMonitor() : nullptr);
@@ -107469,6 +108067,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         break;
 
     case WM_SIZE:
+        if (h==g_hwnd && w==SIZE_MINIMIZED) keyFeedbackRevokeConfirm();
         if (h == g_hwnd) {
             static bool wasMinimized = false;
             if (wasMinimized && w != SIZE_MINIMIZED) g_quickGamePresentation.fetch_add(1, std::memory_order_acq_rel);
@@ -116190,6 +116789,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int ns) {
     }
 
     g_sleepPowerDispatch.closeReceiptWake();
+    keyFeedbackOwner().cancel(true);
     inputCaptureEnsureExitOwner(msg.wParam);
     g_optiCatalogStartup.stop();
     // 兜底：即使通过 WM_QUIT 直接离开消息循环，也确保冻结进程被解除。

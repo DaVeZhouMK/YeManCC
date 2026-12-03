@@ -17,34 +17,62 @@ const controllerCursorHide=ref(getUiSetting('steamControllerCursorHide'));
 const controllerCursorBusy=ref(false),controllerCursorError=ref('');
 const menuGameIdRepair=ref(getUiSetting('steamMenuGameIdRepair'));
 const menuGameIdBusy=ref(false),menuGameIdError=ref('');
-async function changeMenuGameIdRepair(enabled:boolean){
+async function changeMenuGameIdRepair(enabled:boolean, accepted:()=>void){
   if(menuGameIdBusy.value)return;menuGameIdBusy.value=true;menuGameIdError.value='';
-  try{await setUiSettings({steamMenuGameIdRepair:enabled});}
+  try{await setUiSettings({steamMenuGameIdRepair:enabled});menuGameIdRepair.value=getUiSetting('steamMenuGameIdRepair');if(menuGameIdRepair.value===enabled)accepted();}
   catch(error){menuGameIdError.value=String(error instanceof Error?error.message:error);}
   finally{menuGameIdRepair.value=getUiSetting('steamMenuGameIdRepair');menuGameIdBusy.value=false;}
 }
-async function changeControllerCursorHide(enabled:boolean){
+async function changeControllerCursorHide(enabled:boolean, accepted:()=>void){
   if(controllerCursorBusy.value)return;controllerCursorBusy.value=true;controllerCursorError.value='';
-  try{await setUiSettings({steamControllerCursorHide:enabled});controllerCursorHide.value=getUiSetting('steamControllerCursorHide');}
+  try{await setUiSettings({steamControllerCursorHide:enabled});controllerCursorHide.value=getUiSetting('steamControllerCursorHide');if(controllerCursorHide.value===enabled)accepted();}
   catch(error){controllerCursorError.value=String(error instanceof Error?error.message:error);}
   finally{controllerCursorBusy.value=false;}
 }
 const downloadCpuOptions=[10,15,20,30,50].map(value=>({value,label:value+'%'}));
 async function changeDownloadCpuThreshold(value:string|number){await setDownloadCpuThreshold(Number(value));downloadCpuThreshold.value=getUiSetting('steamWallpaperDownloadCpuThreshold');}
 const wallpaperDownloadEnabled=ref(backgroundDownloadEnabled());
+const wallpaperDownloadSettingBusy=ref(false),wallpaperDownloadSettingError=ref('');
 const wallpaperDownloads=ref(gameMediaDownloads.state);const wallpaperDownloadBusy=ref(false),wallpaperDownloadError=ref('');
 const wallpaperInventoryPending=computed(()=>Number(wallpaperDownloads.value.manualUntil||0)>Date.now()&&Number(wallpaperDownloads.value.inventoryAwaitUntil||0)>Date.now()&&wallpaperDownloads.value.inventoryReadyId!==wallpaperDownloads.value.inventoryRequestId);
 async function requestWallpaperDownloads(){if(wallpaperDownloadBusy.value)return;wallpaperDownloadBusy.value=true;wallpaperDownloadError.value='';try{if(Number(wallpaperDownloads.value.manualUntil||0)>Date.now())await gameMediaDownloads.cancelManual();else await gameMediaDownloads.requestNow();}catch(error){wallpaperDownloadError.value=String(error instanceof Error?error.message:error);}finally{wallpaperDownloadBusy.value=false;}}
 let stopWallpaperDownloads:(()=>void)|null=null;
-async function changeWallpaperDownloads(enabled:boolean){await setBackgroundDownloadEnabled(enabled);wallpaperDownloadEnabled.value=enabled;}
+async function changeWallpaperDownloads(enabled:boolean, accepted:()=>void){
+  if(wallpaperDownloadSettingBusy.value)return;
+  wallpaperDownloadSettingBusy.value=true;wallpaperDownloadSettingError.value='';
+  try{
+    await setBackgroundDownloadEnabled(enabled);
+    wallpaperDownloadEnabled.value=backgroundDownloadEnabled();
+    if(wallpaperDownloadEnabled.value===enabled)accepted();
+  }catch(error){wallpaperDownloadSettingError.value=String(error instanceof Error?error.message:error);}
+  finally{wallpaperDownloadSettingBusy.value=false;}
+}
 const wallpaperEnabled=ref(steamWallpaperEnabled());
 const wallpaperBusy=ref(false),wallpaperError=ref('');
 const wallpaperPauseOnBattery=ref(getUiSetting('steamWallpaperPauseOnBattery')===true);
 const wallpaperBatteryBusy=ref(false),wallpaperBatteryError=ref('');
-async function changeWallpaperPauseOnBattery(enabled:boolean){if(wallpaperBatteryBusy.value)return;wallpaperBatteryBusy.value=true;wallpaperBatteryError.value='';try{await setUiSettings({steamWallpaperPauseOnBattery:enabled});}catch(error){wallpaperBatteryError.value=String(error instanceof Error?error.message:error);}finally{wallpaperPauseOnBattery.value=getUiSetting('steamWallpaperPauseOnBattery')===true;wallpaperBatteryBusy.value=false;}}
+async function changeWallpaperPauseOnBattery(enabled:boolean, accepted:()=>void){
+  if(wallpaperBatteryBusy.value)return;
+  wallpaperBatteryBusy.value=true;wallpaperBatteryError.value='';
+  try{
+    await setUiSettings({steamWallpaperPauseOnBattery:enabled});
+    wallpaperPauseOnBattery.value=getUiSetting('steamWallpaperPauseOnBattery')===true;
+    if(wallpaperPauseOnBattery.value===enabled)accepted();
+  }catch(error){wallpaperBatteryError.value=String(error instanceof Error?error.message:error);}
+  finally{wallpaperPauseOnBattery.value=getUiSetting('steamWallpaperPauseOnBattery')===true;wallpaperBatteryBusy.value=false;}
+}
 const wallpaperPreparation=ref(sharedGameMedia.preparationDescription());
 let stopWallpaperPreparation:(()=>void)|null=null;
-async function changeWallpaper(enabled:boolean){if(wallpaperBusy.value)return;wallpaperBusy.value=true;wallpaperError.value='';try{await setSteamWallpaperEnabled(enabled);wallpaperEnabled.value=enabled;}catch(error){wallpaperError.value=String(error instanceof Error?error.message:error);}finally{wallpaperBusy.value=false;}}
+async function changeWallpaper(enabled:boolean, accepted:()=>void){
+  if(wallpaperBusy.value)return;
+  wallpaperBusy.value=true;wallpaperError.value='';
+  try{
+    await setSteamWallpaperEnabled(enabled);
+    wallpaperEnabled.value=steamWallpaperEnabled();
+    if(wallpaperEnabled.value===enabled)accepted();
+  }catch(error){wallpaperError.value=String(error instanceof Error?error.message:error);}
+  finally{wallpaperBusy.value=false;}
+}
 const syncWallpaper=()=>{menuGameIdRepair.value=getUiSetting('steamMenuGameIdRepair');controllerCursorHide.value=getUiSetting('steamControllerCursorHide');wallpaperEnabled.value=steamWallpaperEnabled();wallpaperPauseOnBattery.value=getUiSetting('steamWallpaperPauseOnBattery')===true;wallpaperDownloadEnabled.value=backgroundDownloadEnabled();downloadCpuThreshold.value=getUiSetting('steamWallpaperDownloadCpuThreshold');};
 onMounted(()=>{stopWallpaperDownloads=gameMediaDownloads.subscribe(()=>{wallpaperDownloads.value=gameMediaDownloads.state;});window.addEventListener('ui-settings:changed',syncWallpaper);window.addEventListener('ui-settings:loaded',syncWallpaper);syncWallpaper();stopWallpaperPreparation=sharedGameMedia.subscribe(reason=>{if(reason==='policy')wallpaperPreparation.value=sharedGameMedia.preparationDescription();});});
 onBeforeUnmount(()=>{stopWallpaperDownloads?.();stopWallpaperPreparation?.();window.removeEventListener('ui-settings:changed',syncWallpaper);window.removeEventListener('ui-settings:loaded',syncWallpaper);});
@@ -123,11 +151,17 @@ async function repairDeckyConnection() {
   } catch { settle('正在确认恢复结果，请稍候'); }
   finally {if(epoch===deckyViewEpoch)deckyBusy.value=false;}
 }
-async function setDeckyEnabled(enabled: boolean) {
+async function setDeckyEnabled(enabled: boolean, accepted: () => void) {
   if (deckyBusy.value) return;
   deckyBusy.value = true;
   const epoch = deckyViewEpoch;
-  try { const state = await deckySidebar.setEnabled(enabled); if (epoch === deckyViewEpoch) acceptDeckyState(state); }
+  try {
+    const state = await deckySidebar.setEnabled(enabled);
+    if (epoch === deckyViewEpoch) {
+      acceptDeckyState(state);
+      if (state.enabled === enabled && deckyState.value?.enabled === enabled) accepted();
+    }
+  }
   catch (error) {
     const environment=await deckySidebar.environment().catch(()=>null);
     if(epoch===deckyViewEpoch)showNotice(deckySidebarSetupFailure(error,environment));
@@ -526,7 +560,8 @@ async function launch() {
   }
 }
 
-async function onAddon(key: SteamAddonKey, v: boolean) {
+async function onAddon(key: SteamAddonKey, v: boolean, accepted: () => void) {
+  if (busy.value) return;
   errMsg.value = '';
   busy.value = true;
   try {
@@ -541,6 +576,7 @@ async function onAddon(key: SteamAddonKey, v: boolean) {
     }
     await steamAddonSet(key, v);
     states.value = { ...states.value, [key]: v };
+    accepted();
   } catch (e) {
     states.value = { ...states.value, [key]: !v };
     errMsg.value = '写入失败：' + (e as Error).message;
@@ -588,12 +624,14 @@ async function launchFixedAddon(exe: string) {
   }
 }
 
-async function onCustomAddon(addon: SteamCustomAddon, enabled: boolean) {
+async function onCustomAddon(addon: SteamCustomAddon, enabled: boolean, accepted: () => void) {
+  if (busy.value) return;
   errMsg.value = '';
   busy.value = true;
   try {
     await steamCustomAddonSet(addon, enabled);
     customAddons.value = customAddons.value.map((a) => a.id === addon.id ? { ...a, enabled } : a);
+    if (customAddons.value.some(a => a.id === addon.id && a.enabled === enabled)) accepted();
   } catch (e) {
     errMsg.value = '切换联动项失败：' + (e as Error).message;
   } finally {
@@ -904,11 +942,12 @@ onBeforeUnmount(() => {
     <template #wallpaper>
      <section class="steam-group wallpaper-settings" aria-label="动态壁纸与下载设置">
       <div class="steam-group-head"><h3><InlineIcon name="monitor"/>动态壁纸</h3><span>播放与下载</span></div>
-      <SteamWallpaperPlaybackToggle :model-value="wallpaperEnabled" :disabled="wallpaperBusy" @update:model-value="changeWallpaper" />
-      <Toggle class="steam-option-row" data-steam-wallpaper-setting="pause-on-battery" :model-value="wallpaperPauseOnBattery" :disabled="wallpaperBatteryBusy" :aria-busy="wallpaperBatteryBusy || undefined" label="离电关闭" description="使用真实电池供电时暂停播放、缓存和下载；接通电源后按原开关恢复。" @update:model-value="changeWallpaperPauseOnBattery" />
+      <SteamWallpaperPlaybackToggle :model-value="wallpaperEnabled" :disabled="wallpaperBusy" :commit="changeWallpaper" />
+      <Toggle class="steam-option-row" data-steam-wallpaper-setting="pause-on-battery" :model-value="wallpaperPauseOnBattery" :disabled="wallpaperBatteryBusy" :aria-busy="wallpaperBatteryBusy || undefined" label="离电关闭" description="使用真实电池供电时暂停播放、缓存和下载；接通电源后按原开关恢复。" :commit="changeWallpaperPauseOnBattery" />
       <p v-if="wallpaperBatteryError" class="steam-section-note" data-steam-wallpaper-error="pause-on-battery" role="alert">离电关闭设置失败：{{wallpaperBatteryError}}</p>
       <p v-if="wallpaperError" class="steam-section-note" role="alert">动态壁纸设置失败：{{wallpaperError}}</p>
-      <Toggle class="steam-option-row" data-steam-wallpaper-setting="download" :model-value="wallpaperDownloadEnabled" label="后台下载" description="电池模式暂停，接通电源后继续" @update:model-value="changeWallpaperDownloads" />
+      <Toggle class="steam-option-row" data-steam-wallpaper-setting="download" :model-value="wallpaperDownloadEnabled" :aria-busy="wallpaperDownloadSettingBusy || undefined" label="后台下载" description="电池模式暂停，接通电源后继续" :commit="changeWallpaperDownloads" />
+      <p v-if="wallpaperDownloadSettingError" class="steam-section-note" role="alert">后台下载设置失败：{{wallpaperDownloadSettingError}}</p>
       <div class="steam-option-row steam-option-choice" data-steam-wallpaper-setting="cpu">
        <div class="steam-option-copy"><label id="steam-download-cpu-label">CPU 暂停阈值</label><span id="steam-download-cpu-help">占用超过此值时，暂停后台下载</span></div>
        <Dropdown :model-value="downloadCpuThreshold" :options="downloadCpuOptions" width="112px" aria-label="自动下载 CPU 暂停阈值" aria-describedby="steam-download-cpu-help" @update:model-value="changeDownloadCpuThreshold" />
@@ -934,7 +973,7 @@ onBeforeUnmount(() => {
         :disabled="deckyBusy || !deckyState || busy || steamChecking"
         :gp-row="0"
         :gp-col="2"
-        @update:model-value="setDeckyEnabled"
+        :commit="setDeckyEnabled"
       />
       <div class="decky-connection" :data-tone="deckyConnection.tone">
         <div class="decky-connection-copy" role="status" aria-live="polite">
@@ -948,11 +987,11 @@ onBeforeUnmount(() => {
       </div>
       <Toggle data-steam-setting="controller-cursor-hide" :model-value="controllerCursorHide" :disabled="controllerCursorBusy"
         label="手柄模式隐藏鼠标" description="自动隐藏Steam游戏多余鼠标"
-        :gp-row="2" :gp-col="2" @update:model-value="changeControllerCursorHide" />
+        :gp-row="2" :gp-col="2" :commit="changeControllerCursorHide" />
       <p v-if="controllerCursorError" class="steam-section-note" role="alert">{{controllerCursorError}}</p>
       <Toggle data-steam-setting="menu-game-id-repair" :model-value="menuGameIdRepair" :disabled="menuGameIdBusy"
         label="自动补全游戏 ID" description="修正部分游戏的 Steam 三点菜单呼出位置"
-        :gp-row="3" :gp-col="2" @update:model-value="changeMenuGameIdRepair" />
+        :gp-row="3" :gp-col="2" :commit="changeMenuGameIdRepair" />
       <p v-if="menuGameIdError" class="steam-section-note" role="alert">{{menuGameIdError}}</p>
       <SteamQuickAccessMapping :enabled="deckyState?.enabled ?? true" />
 
@@ -965,13 +1004,13 @@ onBeforeUnmount(() => {
             <InlineIcon name="play" /> 启动
           </button>
           <Toggle
-            v-model="states[l.key]"
+            :model-value="states[l.key]"
             :label="l.name"
             color="accent"
             :gp-row="4 + index"
             :gp-col="0"
             :disabled="busy"
-            @update:model-value="(v: boolean) => onAddon(l.key, v)"
+            :commit="(v, accepted) => onAddon(l.key, v, accepted)"
           />
         </div>
         <div class="custom-addon-divider">自选联动启动项</div>
@@ -987,7 +1026,7 @@ onBeforeUnmount(() => {
             :gp-row="4 + STEAM_ADDONS.length + index"
             :gp-col="0"
             :disabled="busy"
-            @update:model-value="(v: boolean) => onCustomAddon(addon, v)"
+            :commit="(v, accepted) => onCustomAddon(addon, v, accepted)"
           />
           <button
             class="custom-addon-delete"

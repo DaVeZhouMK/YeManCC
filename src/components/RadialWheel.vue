@@ -10,7 +10,7 @@ import { inputChoicesFor, inputControlId, inputChoiceLabel, type RadialInputFram
 import { isUtilityGroup, utilityControlId, type RadialUtilities, type RadialUtilityIntent } from '@/radial/utilities';
 import type { PerformanceControl } from '../../decky-plugin/src/performanceModel';
 const props=withDefaults(defineProps<{items:RadialItem[];edit?:boolean;selectedId?:string;tdp?:TdpDraft;performance?:RadialPerformanceFrame;fan?:RadialFanFrame;input?:RadialInputFrame;utilities?:RadialUtilities;pending?:boolean;status?:string}>(),{edit:false,pending:false,status:''});
-const emit=defineEmits<{select:[id:string];execute:[id:string,value?:number];control:[parentId:string,intent:RadialPerformanceIntent];fan:[parentId:string,intent:RadialFanIntent];input:[parentId:string,intent:RadialInputIntent];utility:[parentId:string,intent:RadialUtilityIntent];close:[];page:[delta:number];feedback:[];regions:[polygons:number[][][]]}>();
+const emit=defineEmits<{select:[id:string];execute:[id:string,value?:number];control:[parentId:string,intent:RadialPerformanceIntent];fan:[parentId:string,intent:RadialFanIntent];input:[parentId:string,intent:RadialInputIntent];utility:[parentId:string,intent:RadialUtilityIntent];close:[];page:[delta:number];feedback:[];keyFeedback:[cue:'ShowModal'|'HideModal'|'DefaultOk'];regions:[polygons:number[][][]]}>();
 const selection=reactive(new RadialSelection()),dial=ref<string|null>(null),draft=ref(0),childMode=ref(false),activePointer=ref<number|null>(null);
 const controlMap=computed(()=>new Map(props.items.flatMap(parent=>parent.action==='performance'?(props.performance?.controls??[]).map(control=>[performanceControlId(parent.id,control.key),{parentId:parent.id,control}] as const):[])));
 const fanMap=computed(()=>new Map(props.items.flatMap(parent=>parent.action==='fan'?RADIAL_FAN_CHOICES.map(choice=>[fanControlId(parent.id,choice.value),{parentId:parent.id,choice:choice.value}] as const):[])));
@@ -55,10 +55,10 @@ watch(()=>[...sectors.value.map(s=>s.path),dial.value],()=>{
   emit('regions',polygons);
 },{immediate:true,flush:'post'});
 function setSelected(s:Sector){if(!s.item.enabled||s.item.action==='none'||props.pending)return;selection.parent=s.parent??s.index;selection.leaf=s.id;emit('feedback');if(props.edit)emit('select',s.id);}
-function activate(id=selection.leaf){
+function activate(id=selection.leaf, confirmed=false){
   if(!id||props.pending)return;const s=sectors.value.find(s=>s.id===id);if(!s||!s.item.enabled)return;
   if(props.edit){emit('select',id);return;}
-  if(s.item.action==='submenu'){selection.parent=s.index;selection.leaf=null;selection.locked=true;selection.enteredChildren=true;childMode.value=true;return;}
+  if(s.item.action==='submenu'){const opened=!childMode.value||selection.parent!==s.index;selection.parent=s.index;selection.leaf=null;selection.locked=true;selection.enteredChildren=true;childMode.value=true;if(confirmed&&opened)emit('keyFeedback','ShowModal');return;}
   const utility=utilityMap.value.get(id);
   if(utility&&utility.state?.available&&!utility.state.busy&&utility.choice.enabled){emit('utility',utility.parentId,{choice:utility.choice.value,sourceRevision:utility.state.sourceRevision});return;}
   const input=inputMap.value.get(id);
@@ -70,12 +70,13 @@ function activate(id=selection.leaf){
     const control=runtime.control;if(!props.performance?.enabled||!control.enabled)return;
     if(control.kind==='toggle'){emit('control',runtime.parentId,{key:control.key,value:!control.value,sourceRevision:props.performance.sourceRevision});return;}
     dial.value=id;selection.parent=s.parent??s.index;
-    draft.value=control.kind==='slider'?control.value:control.choices.findIndex(option=>option.data===control.value);return;
+    draft.value=control.kind==='slider'?control.value:control.choices.findIndex(option=>option.data===control.value);if(confirmed)emit('keyFeedback','ShowModal');return;
   }
   if(s.item.action==='tdp'){
-    if(!props.tdp?.available)return;dial.value=id;draft.value=props.tdp.value;selection.parent=s.index;return;
+    if(!props.tdp?.available)return;dial.value=id;draft.value=props.tdp.value;selection.parent=s.index;if(confirmed)emit('keyFeedback','ShowModal');return;
   }
   emit('execute',id);
+  if(confirmed&&(s.item.action==='ymcc.show'||s.item.action.startsWith('page.')))emit('keyFeedback','DefaultOk');
 }
 function move(x:number,y:number){if(props.pending||props.edit)return;
   if(dial.value&&activeParent.value&&dialSpec.value){const spec=dialSpec.value,v=sliderValue(x,y,spec.min,spec.max,sliderContact);if(v!==null)setDraft(v);return;}
@@ -90,13 +91,13 @@ function move(x:number,y:number){if(props.pending||props.edit)return;
 }
 function pointer(phase:string,x:number,y:number,id=1,cancelled=false){
   if(phase==='down'){if(activePointer.value!==null)return;cancelDirection();inputSource.value='pointer';pointerInChildren=false;pointerReturnedToRoot=false;activePointer.value=id;sliderContact=!!dial.value&&sliderValue(x,y,0,1)!==null;move(x,y);}
-  else if(activePointer.value===id){if(phase==='move')move(x,y);else{activePointer.value=null;sliderContact=false;const returned=pointerReturnedToRoot;pointerInChildren=false;pointerReturnedToRoot=false;if(cancelled||returned)return;if(dial.value)return;activate();}}
+  else if(activePointer.value===id){if(phase==='move')move(x,y);else{activePointer.value=null;sliderContact=false;const returned=pointerReturnedToRoot;pointerInChildren=false;pointerReturnedToRoot=false;if(cancelled||returned)return;if(dial.value)return;activate(selection.leaf,true);}}
 }
 function localPointer(event:PointerEvent,phase:string){if(props.edit)return;const el=event.currentTarget as SVGElement,r=el.getBoundingClientRect();if(phase==='down')el.setPointerCapture(event.pointerId);pointer(phase,(event.clientX-r.left)*496/r.width,(event.clientY-r.top)*496/r.height,event.pointerId,phase==='cancel');}
-function back(){cancelDirection();if(props.pending){emit('close');return;}if(dial.value){dial.value=null;return;}if(inSubmenu.value){childMode.value=false;selection.reset();return;}emit('close');}
+function back(){cancelDirection();if(props.pending){emit('close');return;}if(dial.value){dial.value=null;return;}if(inSubmenu.value){childMode.value=false;selection.reset();if(!props.edit)emit('keyFeedback','HideModal');return;}emit('close');}
 function confirm(){
   cancelDirection();
-  if(!dial.value){activate();return;}
+  if(!dial.value){activate(selection.leaf,true);return;}
   if(!dialSpec.value?.available||props.pending)return;
   const runtime=activeControl.value;
   if(runtime&&props.performance){const control=runtime.control,value=control.kind==='choice'?control.choices[draft.value]?.data:draft.value;

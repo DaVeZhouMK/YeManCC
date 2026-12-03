@@ -1,9 +1,17 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-const props = withDefaults(defineProps<{ modelValue: boolean; label?: string; disabled?: boolean; color?: 'ac'|'dc'|'accent'|'danger'; mixed?: boolean; gpRow?: number|string; gpCol?: number|string }>(), { disabled:false, color:'accent', mixed:false });
+import { feedbackOnSwitch, type KeyFeedbackSwitchCommit } from '@/bridge/keyFeedback';
+const props = withDefaults(defineProps<{ modelValue: boolean; label?: string; disabled?: boolean; color?: 'ac'|'dc'|'accent'|'danger'; mixed?: boolean; gpRow?: number|string; gpCol?: number|string; commit?: KeyFeedbackSwitchCommit }>(), { disabled:false, color:'accent', mixed:false });
 const emit = defineEmits<{ (event:'update:modelValue',value:boolean):void }>();
 const colorValue = computed(() => props.color==='dc'?'var(--dc-accent)':props.color==='danger'?'var(--danger)':'var(--accent)');
-function toggle(event: MouseEvent): void { event.stopPropagation(); if(!props.disabled) emit('update:modelValue', !props.modelValue); }
+function toggle(event: MouseEvent) {
+  event.stopPropagation();
+  if (props.disabled) return;
+  return feedbackOnSwitch(event, !props.modelValue, () => props.modelValue, props.commit ?? ((value, accepted) => {
+    emit('update:modelValue', value);
+    accepted();
+  }));
+}
 </script>
 <template>
   <button type="button" class="ymcc-switch" :class="{on:modelValue,mixed}" role="switch" :aria-checked="modelValue" :aria-label="label" :disabled="disabled" :data-gp-row="gpRow" :data-gp-col="gpCol" :style="{'--switch-color':colorValue}" @click="toggle"><span class="ymcc-switch-track" aria-hidden="true"><span class="ymcc-switch-knob" /></span></button>

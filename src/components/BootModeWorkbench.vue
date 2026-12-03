@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { captureKeyFeedbackGamepadPower, feedbackOnChange, sendKeyFeedback } from '@/bridge/keyFeedback';
 import { equalSettingsDocuments } from '../bridge/settingsBaseline';
 import BootModePreview from './BootModePreview.vue';
 import '@/styles/bootModeGlow.css';
@@ -256,7 +257,9 @@ function categoryNavigation(event: Event) {
       const id = rail.dataset.bootCategory as BootModeCategory;
       if (id === category.value) enterCategoryFields();
       else {
+        const power = captureKeyFeedbackGamepadPower();
         changeCategory(id);
+        if (power && category.value === id) sendKeyFeedback('InnerTabs', rail, power);
         void nextTick(() => { if (!disposed && props.active && !localModal.value && !props.externalModal) enterCategoryFields(); });
       }
     } else if (action === 'nav-up' || action === 'nav-down') {
@@ -300,7 +303,7 @@ onBeforeUnmount(() => {
 <header class="boot-workbench-top preview-editor-header">
     <div class="preview-editor-title"><small>开机模式</small><h2>编辑配置</h2></div>
     <div role="group" class="boot-mode-strip preview-editor-modes preview-modes-inline" aria-label="编辑模式选择">
-  <button v-for="id in BOOT_MODE_IDS" :key="id" :data-preview-mode="id" :aria-label="'编辑' + BOOT_MODE_LABELS[id]" :aria-pressed="selected === id" :disabled="blocked" @click="selected = id">
+  <button v-for="id in BOOT_MODE_IDS" :key="id" :data-preview-mode="id" :aria-label="'编辑' + BOOT_MODE_LABELS[id]" :aria-pressed="selected === id" :disabled="blocked" data-key-feedback-own-cue @click="feedbackOnChange($event, 'InnerTabs', id, () => selected, () => { selected = id; })">
     <span class="preview-mode-icon" aria-hidden="true"><img v-if="id === 'xbox'" class="boot-xbox-icon" src="/boot-modes/xbox.svg" alt=""><span v-else-if="id === 'global'" class="inline-icon boot-windows-icon"><svg viewBox="0 0 24 24" width="1em" height="1em"><path fill="currentColor" d="M2 2h9v9H2zm11 0h9v9h-9zM2 13h9v9H2zm11 0h9v9h-9z"/></svg></span><InlineIcon v-else name="steam"/></span>
     <strong><span>{{ ({global:'全局',xbox:'Xbox',steam:'Steam','xbox-steam':'Steam'})[id] }}</span><em v-if="id === 'steam'">Windows</em><em v-else-if="id === 'xbox-steam'">Xbox全屏</em></strong>
   </button>
@@ -312,7 +315,7 @@ onBeforeUnmount(() => {
           <aside>
             <div class="boot-workbench-image"><BootModePreview :mode="selected" :active="active && !externalModal && !localModal"/></div>
 
-            <nav aria-label="开机模式设置分类"><button v-for="item in BOOT_MODE_CATEGORIES" :key="item.id" :data-boot-category="item.id" :aria-pressed="category === item.id" :disabled="blocked" @click="changeCategory(item.id)"><InlineIcon :name="item.icon"/><span>{{ item.label }}</span><small>{{ item.modules.filter(id => own(id)).length }}/{{ item.modules.length }}</small></button></nav>
+            <nav aria-label="开机模式设置分类"><button v-for="item in BOOT_MODE_CATEGORIES" :key="item.id" :data-boot-category="item.id" :aria-pressed="category === item.id" :disabled="blocked" data-key-feedback-own-cue @click="feedbackOnChange($event, 'InnerTabs', item.id, () => category, () => changeCategory(item.id))"><InlineIcon :name="item.icon"/><span>{{ item.label }}</span><small>{{ item.modules.filter(id => own(id)).length }}/{{ item.modules.length }}</small></button></nav>
           </aside>
           <main class="boot-workbench-main">
             <div class="boot-category-heading"><h3>{{ currentCategory.label }}</h3><p>跟随全局；只有单独设置的栏目在此模式优先。</p></div>

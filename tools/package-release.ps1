@@ -15,6 +15,7 @@ param(
   [switch]$TestExport,
   [switch]$FullAcceptance,
   [switch]$FastRelease,
+  [switch]$LocalKeyFeedbackAudio,
   [string]$ProductRoot='',
   [string]$SteamGuardSuccessorReceipt=''
 )
@@ -32,6 +33,11 @@ if($ProductRoot -or $SteamGuardSuccessorReceipt){
 # Export execution mode: ordinary export never implicitly runs fixtures.
 if ($TestExport -and $FullAcceptance) { throw 'Choose ordinary export or explicit FullAcceptance.' }
 if ($FastRelease -and ($FullAcceptance -or $TestExport)) { throw 'FastRelease is separate from TestExport and FullAcceptance.' }
+if ($LocalKeyFeedbackAudio -and (-not $TestExport -or $FastRelease -or $FullAcceptance)) {
+  throw 'LocalKeyFeedbackAudio requires explicit TestExport and is not a public release option.'
+}
+# Keep local-only media out of implicit and formal release invocations.
+$includeLocalKeyFeedbackAudio = [bool]$TestExport
 $TestExport = -not [bool]$FullAcceptance
 $env:YEMAN_TEST_EXPORT = if ($FullAcceptance) { '0' } else { '1' }
 $fixtureValidation = if ($FullAcceptance) { 'EXPLICIT_FULL_ACCEPTANCE_REQUESTED' } else { 'NOT_RUN' }
@@ -706,6 +712,9 @@ if (Test-Path -LiteralPath $UpdateRoot) { Remove-Item -LiteralPath $UpdateRoot -
 New-Item -ItemType Directory -Force -Path $StagingYeManCC, $StagingPowerControl, $UpdateRoot | Out-Null
 
 Copy-DirectoryContents $BuildWeb $StagingYeManCC
+if ($includeLocalKeyFeedbackAudio) {
+  & (Join-Path $packageProductTools 'stage-local-key-feedback.ps1') -ProgramDirectory $StagingYeManCC
+}
 Copy-Item -LiteralPath (Join-Path $BuildNative 'YeManCC.exe') -Destination (Join-Path $StagingYeManCC 'YeManCC.exe') -Force
 Copy-Item -LiteralPath (Join-Path $BuildNative 'native-build-identity.json') -Destination (Join-Path $StagingYeManCC 'native-build-identity.json') -Force
 Copy-Item -LiteralPath (Join-Path $BuildNative 'YeManRecoveryService.exe') -Destination (Join-Path $StagingYeManCC 'YeManRecoveryService.exe') -Force

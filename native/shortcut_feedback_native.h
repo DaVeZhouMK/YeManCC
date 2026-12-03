@@ -1,15 +1,22 @@
 #pragma once
 // Completion/result notifications only. No monitor preference, output or input mutation.
 static void nativeShortcutFeedback(const std::string& action,const char* state,const char* title,
-    const std::string& message,const json& value=json::object()) {
+    const std::string& message,const json& value=json::object(),
+    unsigned long long power=0,unsigned long long revision=0) noexcept {
+    if(action=="window.summon"||action=="window.hideToTray")return;
+    try {
+    if(!power)power=g_gamepadSerialActionPower?g_gamepadSerialActionPower:currentPowerGeneration();
+    if(!revision)revision=GamepadSerialEvent::captureRevision();
+    if(power!=currentPowerGeneration()||!GamepadSerialEvent::currentRevision(revision))return;
     static std::atomic<unsigned long long> sequence{0};
     const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     json result={{"schemaVersion",1},{"id",std::string("shortcut-native-")+std::to_string(GetCurrentProcessId())+"-"+std::to_string(++sequence)},
         {"actionId",action},{"origin","controller-shortcut"},{"state",state},{"title",title},{"message",message},
         {"occurredAtUnixMs",now},{"expiresAtUnixMs",now+(std::strcmp(state,"failed")==0?5000:2500)},
-        {"powerGeneration",currentPowerGeneration()},{"presentation",{{"fullscreen",true},{"leftMonitor",true}}}};
+        {"powerGeneration",power},{"presentation",{{"fullscreen",true},{"leftMonitor",true}}}};
     if(value.is_object()&&!value.empty())result["value"]=value;
-    ipc_emit("input.shortcutFeedback",result);
+    (void)gamepadSerialTryPostEvent("input.shortcutFeedback",result,power,revision);
+    } catch (...) {} // An unavailable notification must not replay an action.
 }
 static void nativeShortcutFeedbackFromResult(const std::string& event,const json& data) {
     if(!data.is_object()||!data.contains("ok")||!data["ok"].is_boolean())return;

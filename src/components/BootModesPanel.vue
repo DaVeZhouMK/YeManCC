@@ -3,6 +3,7 @@
 let mutedThisSession = false;
 </script>
 <script setup lang="ts">
+import { feedbackOnChange } from '@/bridge/keyFeedback';
 import BootModePreview from './BootModePreview.vue';
 import '@/styles/bootModeGlow.css';
 import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue';
@@ -229,7 +230,7 @@ function revealOverviewTop() {
     <div class="boot-panel-content" :inert="editor || modalOpen || undefined">
       <header class="boot-heading"><h1>开机模式</h1></header>
         <div class="boot-mode-cards" @focusin="revealOverviewTop">
-          <button v-for="id in BOOT_MODE_IDS" :key="id" :aria-pressed="selected === id" :disabled="busy && !!documentState" @click="selectMode(id)">
+          <button v-for="id in BOOT_MODE_IDS" :key="id" :aria-pressed="selected === id" :disabled="busy && !!documentState" data-key-feedback-own-cue @click="feedbackOnChange($event, 'InnerTabs', id, () => selected, () => selectMode(id))">
             <img v-if="id === 'xbox'" class="boot-xbox-icon" src="/boot-modes/xbox.svg" alt=""><span v-else-if="id === 'global'" class="inline-icon boot-windows-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="1em" height="1em" focusable="false"><path fill="currentColor" d="M2 2h9v9H2zm11 0h9v9h-9zM2 13h9v9H2zm11 0h9v9h-9z"/></svg></span><InlineIcon v-else name="steam"/>
             <strong><span>{{ ({global:'全局',xbox:'Xbox',steam:'Steam','xbox-steam':'Steam'})[id] }}</span><em v-if="id==='xbox-steam'">Xbox全屏</em></strong>
           </button>

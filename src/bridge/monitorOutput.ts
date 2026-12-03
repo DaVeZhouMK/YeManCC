@@ -61,7 +61,7 @@ function mergeMonitorPreferences(previous:unknown,next:MonitorOutputPreferences)
   if(next.ymcc.dragX===undefined||next.ymcc.dragY===undefined){delete ymcc.dragX;delete ymcc.dragY;}
   return {...raw,...next,ymcc};
 }
-export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferences, options: BootPreferenceWrite = {}): Promise<void> {
+export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferences, options: BootPreferenceWrite = {}): Promise<MonitorOutputPreferences> {
   const submitted=captureBootPreferenceWrite(options);
   // Existing repository merges this nested display-only section. Frame limits,
   // startup choices, RTSS files and Steam account settings are not overwritten.
@@ -90,6 +90,7 @@ export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferenc
   }, submitted);
   if(submitted.bootContext)assertBootPreferenceOwner(await loadSettings(),submitted);
   for(const listener of preferenceListeners){try{listener(normalized,captureBootPreferenceWrite(submitted));}catch{}}
+  return normalized;
 }
 export async function saveMonitorHudPlacement(raw:HudDragPlacement):Promise<void>{
   const p=admitHudDragPlacement(raw);if(!p||!p.dragRevision)return;

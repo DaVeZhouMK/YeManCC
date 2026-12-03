@@ -75,20 +75,20 @@ async function readRefresh(){
  if(gameBarRevision===gameBarControllerRevision){gameBarControllerKnown.value=gameBar.status==='fulfilled';if(gameBar.status==='fulfilled')gameBarControllerOn.value=gameBar.value;}
  if(results.some(result=>result.status==='rejected'))errMsg.value='部分通用启动状态未能读取，可收回后重新打开。';
 }
-async function onDesktopBootToggle(v:boolean) {
+async function onDesktopBootToggle(v:boolean,accepted:()=>void) {
  errMsg.value='';busy.value=true;++desktopBootSettingRevision;const previous=desktopBootOn.value;
- try{await setDesktopModeStartup(v);desktopBootOn.value=v;}
+ try{await setDesktopModeStartup(v);desktopBootOn.value=v;accepted();}
  catch(error){desktopBootOn.value=previous;errMsg.value='桌面模式开机设置失败：'+(error as Error).message;}
  finally{busy.value=false;}
 }
-async function onBootToggle(v: boolean) {
+async function onBootToggle(v: boolean, accepted: () => void) {
   errMsg.value = '';
   busy.value = true;
   const prev = bootOn.value;
   bootOn.value = v; // 乐观更新
   try {
     await saveSettingsSection('startupDesired', { bootControlCenter: v });
-    await toggleBootMirror(v);
+    if (await toggleBootMirror(v) === v) accepted();
   } catch (e) {
     bootOn.value = (await readSettingsSection<any>('startupDesired').catch(() => ({ bootControlCenter: prev }))).bootControlCenter === true; // Display the durable preference, including saved-but-not-applied intent.
     errMsg.value = '设置失败：' + (e as Error).message + '（创建开机任务需管理员权限，请右键以管理员身份运行 YeManCC）';
@@ -97,18 +97,22 @@ async function onBootToggle(v: boolean) {
   }
 }
 
-async function onSteamOverlayBootToggle(v:boolean):Promise<void>{
+async function onSteamOverlayBootToggle(v:boolean,accepted:()=>void):Promise<void>{
  if(busy.value)return;
  ++steamOverlayBootRevision;errMsg.value='';busy.value=true;
  const previous=steamOverlayOnBoot.value;steamOverlayOnBoot.value=v;
- try{await saveSettingsSection('startupDesired',{steamOverlayOnBoot:v});}
+ try{await saveSettingsSection('startupDesired',{steamOverlayOnBoot:v});accepted();}
  catch(error){steamOverlayOnBoot.value=previous;errMsg.value='Steam 游戏中界面开机设置失败：'+(error as Error).message;}
  finally{busy.value=false;}
 }
-async function onGameBarControllerToggle(v:boolean):Promise<void>{
+async function onGameBarControllerToggle(v:boolean,accepted:()=>void):Promise<void>{
  if(busy.value)return;
  ++gameBarControllerRevision;errMsg.value='';busy.value=true;
- try{await setGameBarControllerEnabled(v);gameBarControllerOn.value=await readGameBarControllerEnabled();gameBarControllerKnown.value=true;}
+ try{
+  await setGameBarControllerEnabled(v);
+  gameBarControllerOn.value=await readGameBarControllerEnabled();gameBarControllerKnown.value=true;
+  if(gameBarControllerOn.value===v)accepted();
+ }
  catch(error){
   errMsg.value='Game Bar 手柄入口设置失败：'+(error as Error).message;
   try{gameBarControllerOn.value=await readGameBarControllerEnabled();gameBarControllerKnown.value=true;}
@@ -120,7 +124,7 @@ function onGameBarControllerChanged(event:Event):void{
  if(typeof enabled!=='boolean')return;
  ++gameBarControllerRevision;gameBarControllerOn.value=enabled;gameBarControllerKnown.value=true;
 }
-async function onFanControlBootToggle(v: boolean): Promise<void> {
+async function onFanControlBootToggle(v: boolean, accepted: () => void): Promise<void> {
   if (busy.value) return;
   fanBootSettingRevision += 1;
   errMsg.value = '';
@@ -129,6 +133,7 @@ async function onFanControlBootToggle(v: boolean): Promise<void> {
   busy.value = true;
   try {
     await saveSettingsSection('startupDesired', { fanControl: v });
+    accepted();
   } catch (e) {
     fanControlOnBoot.value = prev;
     errMsg.value = '风扇控制开机启动设置失败：' + (e as Error).message;
@@ -137,16 +142,20 @@ async function onFanControlBootToggle(v: boolean): Promise<void> {
   }
 }
 
-async function toggleTaskSafe(name: string, on: boolean, key: TaskKey) {
+async function toggleTaskSafe(name: string, on: boolean, key: TaskKey, accepted: () => void) {
   errMsg.value = '';
   busy.value = true;
   try {
-    await toggleTask(name, on);
-    // 参考其他正确操作：切换后重新检测真实状态，而非信任返回值（避免创建失败却显示已开）
-    tasks[key] = await safeExists(name);
-  } catch (e) {
-    tasks[key] = await safeExists(name).catch(() => !on); // 回滚到真实状态
-    errMsg.value = '任务计划操作失败：' + (e as Error).message + '（需管理员权限）';
+    let applied = false;
+    try { applied = await toggleTask(name, on) === on; }
+    catch (e) { errMsg.value = '任务计划操作失败：' + (e as Error).message + '（需管理员权限）'; }
+    // Read once after the attempt. An unavailable read is not an OFF result.
+    try {
+      tasks[key] = await taskExists(name);
+      if (applied && tasks[key] === on) accepted();
+    } catch (e) {
+      if (!errMsg.value) errMsg.value = '任务计划状态读取失败：' + (e as Error).message;
+    }
   } finally {
     busy.value = false;
   }
@@ -194,7 +203,7 @@ async function restoreAllTasks() {
   }
 }
 
-async function onHardwareGpuSchedule(v: boolean) {
+async function onHardwareGpuSchedule(v: boolean, accepted: () => void) {
   if (busy.value || !gpuScheduleKnown.value) return;
   ++refreshRevision;
   busy.value = true;
@@ -205,6 +214,7 @@ async function onHardwareGpuSchedule(v: boolean) {
     const ok = await writeHardwareGpuSchedule(v);
     if (!ok) throw new Error('注册表写入或回读验证失败');
     errMsg.value = '硬件加速GPU计划已更新，重启电脑后生效';
+    accepted();
   } catch (e) {
     hardwareGpuSchedule.value = prev;
     errMsg.value = '硬件加速GPU计划设置失败：' + (e as Error).message;
@@ -214,7 +224,7 @@ async function onHardwareGpuSchedule(v: boolean) {
   }
 }
 
-async function onSteamCommunityBoot(v: boolean) {
+async function onSteamCommunityBoot(v: boolean, accepted: () => void) {
   ++networkBootSettingRevision;
   errMsg.value = '';
   const prev = steamCommunityBoot.value;
@@ -223,6 +233,7 @@ async function onSteamCommunityBoot(v: boolean) {
   try {
     await setNetworkAccelerationStartup(v);
     steamCommunityBoot.value = v;
+    accepted();
   } catch (e) {
     steamCommunityBoot.value = prev;
     errMsg.value = 'Steamcommunity_302 开机启动设置失败：' + (e as Error).message;
@@ -231,12 +242,13 @@ async function onSteamCommunityBoot(v: boolean) {
   }
 }
 
-async function onBootRtssToggle(v: boolean) {
+async function onBootRtssToggle(v: boolean, accepted: () => void) {
   const prev = rtssBootOn.value;
   rtssBootOn.value = v;
   busy.value = true;
   try {
     rtssBootOn.value = await toggleBootRtss(v);
+    if (rtssBootOn.value === v) accepted();
   } catch (e) {
     rtssBootOn.value = prev;
     errMsg.value = '开机启动 RTSS 监控设置失败：' + (e as Error).message;
@@ -270,13 +282,13 @@ onDeactivated(()=>{refreshActive=false;refreshRevision++;refreshDirty=true;});
 
 <template>
 <IntegratedPage class="boot-startup-page" title="开机模式" hide-heading><div class="page startup-sections" data-gp-scope="power-startup"><BootModesPanel/><section class="boot-common-startup"><header class="boot-common-heading"><h2>通用开机启动</h2></header><div v-if="errMsg" class="err-bar">{{errMsg}}</div><div v-if="taskToolsMsg" class="info-bar">{{taskToolsMsg}}</div>
- <section class="settings-section-panel" aria-label="启动服务" data-boot-startup-group="services"><div class="startup-setting-list"><Toggle v-model="bootOn" label="YeManCC野蛮系统控制中心" description="开机启动此程序，推荐开启" :disabled="busy" @update:model-value="onBootToggle"/><Toggle :model-value="desktopBootOn" label="全局桌面模式" description="开启后解决桌面模式显示异常，推荐开启" :disabled="busy" @update:model-value="onDesktopBootToggle"/><Toggle :model-value="steamOverlayOnBoot" label="游戏中启用 Steam 界面" description="三点菜单呼出必备；关闭后不显示 SteamOS 界面，推荐开启" :disabled="busy" @update:model-value="onSteamOverlayBootToggle"/><Toggle :model-value="gameBarControllerOn" label="允许手柄打开 Game Bar" description="开启后可能导致 Steam 右下角弹出 Xbox 控制器错误提示，推荐关闭" :disabled="busy || !gameBarControllerKnown" @update:model-value="onGameBarControllerToggle"/><Toggle
+ <section class="settings-section-panel" aria-label="启动服务" data-boot-startup-group="services"><div class="startup-setting-list"><Toggle :model-value="bootOn" label="YeManCC野蛮系统控制中心" description="开机启动此程序，推荐开启" :disabled="busy" :commit="onBootToggle"/><Toggle :model-value="desktopBootOn" label="全局桌面模式" description="开启后解决桌面模式显示异常，推荐开启" :disabled="busy" :commit="onDesktopBootToggle"/><Toggle :model-value="steamOverlayOnBoot" label="游戏中启用 Steam 界面" description="三点菜单呼出必备；关闭后不显示 SteamOS 界面，推荐开启" :disabled="busy" :commit="onSteamOverlayBootToggle"/><Toggle :model-value="gameBarControllerOn" label="允许手柄打开 Game Bar" description="开启后可能导致 Steam 右下角弹出 Xbox 控制器错误提示，推荐关闭" :disabled="busy || !gameBarControllerKnown" :commit="onGameBarControllerToggle"/><Toggle
         :model-value="fanControlOnBoot"
         label="风扇控制"
         description="开机应用风扇挡位并启动"
         color="accent"
         :disabled="busy"
-        @update:model-value="onFanControlBootToggle"
+        :commit="onFanControlBootToggle"
       />
 <Toggle
         v-model="rtssBootOn"
@@ -284,13 +296,13 @@ onDeactivated(()=>{refreshActive=false;refreshRevision++;refreshDirty=true;});
         description="帧率锁定需要，推荐开启"
         color="accent"
         :disabled="busy"
-        @update:model-value="onBootRtssToggle"
+        :commit="onBootRtssToggle"
       />
-<Toggle v-model="tasks.energyStar" label="能源之星" description="开机为软件启用节能标识，推荐开启" color="accent" :disabled="busy" @update:model-value="(v: boolean) => toggleTaskSafe('节能-能源之星', v, 'energyStar')" />
-<Toggle v-model="tasks.cleanMem" label="清理一次内存" description="开机执行一次内存清理，推荐开启" color="accent" :disabled="busy" @update:model-value="(v: boolean) => toggleTaskSafe('内存-开机自动内存清理并关闭', v, 'cleanMem')" />
+<Toggle :model-value="tasks.energyStar" label="能源之星" description="开机为软件启用节能标识，推荐开启" color="accent" :disabled="busy" :commit="(v,accepted)=>toggleTaskSafe('节能-能源之星',v,'energyStar',accepted)" />
+<Toggle :model-value="tasks.cleanMem" label="清理一次内存" description="开机执行一次内存清理，推荐开启" color="accent" :disabled="busy" :commit="(v,accepted)=>toggleTaskSafe('内存-开机自动内存清理并关闭',v,'cleanMem',accepted)" />
 
-<Toggle :model-value="steamCommunityBoot" label="网络加速" description="后台运行 Steam 网络加速，可能影响其他网络加速软件" color="accent" :disabled="busy" @update:model-value="onSteamCommunityBoot" />
-<Toggle class="gpu-schedule-setting" :model-value="hardwareGpuSchedule" label="硬件加速GPU计划" :description="gpuScheduleDescription" color="accent" :disabled="busy || !gpuScheduleKnown" @update:model-value="onHardwareGpuSchedule" /></div></section>
+<Toggle :model-value="steamCommunityBoot" label="网络加速" description="后台运行 Steam 网络加速，可能影响其他网络加速软件" color="accent" :disabled="busy" :commit="onSteamCommunityBoot" />
+<Toggle class="gpu-schedule-setting" :model-value="hardwareGpuSchedule" label="硬件加速GPU计划" :description="gpuScheduleDescription" color="accent" :disabled="busy || !gpuScheduleKnown" :commit="onHardwareGpuSchedule" /></div></section>
  <section class="settings-section-panel" aria-label="系统工具" data-boot-startup-group="tools"><header class="settings-section-heading"><h3><InlineIcon name="tools"/>系统工具</h3></header><div class="startup-setting-list"><div class="row">
         <span><InlineIcon name="search" /> Windows 任务栏搜索</span>
         <button class="mini-btn" @click="onSearch">{{searchSt==='hidden'?'不可用':searchSt==='trimmed'?'恢复搜索':'精简搜索'}}</button>

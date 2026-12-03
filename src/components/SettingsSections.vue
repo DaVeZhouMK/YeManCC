@@ -2,6 +2,7 @@
 import {ref,watch,onMounted,onActivated,onDeactivated,onBeforeUnmount} from 'vue';
 import SectionIcon from './SettingsSectionIcon.vue';
 import {focusGamepadElement} from '@/gamepad/focus';
+import {captureKeyFeedbackActivationPower,sendKeyFeedback} from '@/bridge/keyFeedback';
 export interface SettingsSection { id:string; title:string; description:string; icon:string }
 const props=defineProps<{sections:SettingsSection[];label:string;layoutVariant?:'a'|'b'|'c';shareNavigationScope?:boolean;initialSection?:string}>();
 const emit=defineEmits<{ 'section-change':[id:string] }>();
@@ -10,6 +11,12 @@ watch(()=>props.sections,items=>{if(!items.some(item=>item.id===selected.value))
 function selectInitial(){if(props.initialSection&&props.sections.some(s=>s.id===props.initialSection))selected.value=props.initialSection;}
 watch(()=>props.initialSection,selectInitial,{immediate:true});onActivated(selectInitial);
 watch(selected,id=>emit('section-change',id),{immediate:true,flush:'sync'});
+function selectSection(id:string,event:MouseEvent){
+ if(id===selected.value)return;
+ const power=captureKeyFeedbackActivationPower(event);
+ selected.value=id;
+ if(power)sendKeyFeedback('InnerTabs',event.currentTarget as HTMLElement,power);
+}
 function backToSection(event:Event){
  if(event.defaultPrevented||[...document.querySelectorAll('.dd-open,[data-gp-modal]')].some(modal=>!modal.contains(root.value)))return;
  const focused=document.activeElement as HTMLElement|null;
@@ -27,7 +34,7 @@ onMounted(listen);onActivated(listen);onDeactivated(stop);onBeforeUnmount(stop);
  <div v-if="$slots.top && layoutVariant!=='a'" class="settings-sections-top"><slot name="top" /></div>
  <div :class="{'settings-section-workspace':$slots.preview}"><div v-if="$slots.preview && layoutVariant==='c'" class="settings-section-basics" data-gp-pane="appearance"><slot name="output"/></div><aside v-if="$slots.preview" class="settings-section-preview" data-gp-pane="preview"><div v-if="layoutVariant==='a' && $slots.top" class="settings-sections-top"><slot name="top"/></div><section v-if="layoutVariant==='a'" class="settings-section-bank-actions" aria-label="当前模板数据操作"><slot name="fields-actions"/></section><section v-if="layoutVariant==='a'" class="settings-section-basics" aria-label="基础设置"><slot name="output"/></section><slot name="preview" /></aside><div :class="{'settings-section-editor':$slots.preview}">
  <nav class="settings-section-tabs" :aria-label="label+'分区'">
-  <button v-for="item in sections.filter(item=>layoutVariant!=='a'||item.id!=='output')" :key="item.id" type="button" :data-settings-section="item.id" :aria-pressed="selected===item.id" @click="selected=item.id"><SectionIcon :name="item.icon"/><span>{{item.title}}</span></button>
+  <button v-for="item in sections.filter(item=>layoutVariant!=='a'||item.id!=='output')" :key="item.id" type="button" :data-settings-section="item.id" :aria-pressed="selected===item.id" data-key-feedback-own-cue @click="selectSection(item.id,$event)"><SectionIcon :name="item.icon"/><span>{{item.title}}</span></button>
  </nav>
  <section v-for="(item,index) in sections.filter(item=>!['a','c'].includes(layoutVariant||'')||item.id!=='output')" :key="item.id" class="settings-section-panel" :hidden="layoutVariant!=='c' && selected!==item.id" :data-gp-pane="item.id==='fields' && layoutVariant==='a'?undefined:item.id==='appearance'?'appearance':item.id==='fields'?'fields':'output'" :aria-label="item.title">
   <header class="settings-section-heading"><div><h3><SectionIcon :name="item.icon"/>{{item.title}}</h3><p v-if="item.description">{{item.description}}</p></div><div v-if="$slots[item.id+'-actions'] && layoutVariant!=='a'" class="settings-section-actions"><slot :name="item.id+'-actions'" /></div><span v-else>{{index+1}} / {{sections.length}}</span></header>

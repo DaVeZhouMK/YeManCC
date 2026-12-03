@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { feedbackOnChange } from '@/bridge/keyFeedback';
 // [AI:USER:CONTROLLER] 选择SteamDeck/PS5/Xbox→请求对应虚拟输出；关闭虚拟手柄→结束虚拟输出、返回本机手柄并停止相关体感联动。
 // 切换、唤醒与退出不能留下旧输出继续响应；未确认恢复时须如实显示，保存选择不等于运行成功。
 // 切页/重新进入不是新的开启动作；公用与当前游戏专属分别编辑，外置优先是独立选择。
@@ -640,12 +641,12 @@ function closeShortcutEditor(): void {
           title="开启时，YMCC 呼出或最大化会隔离后台手柄输入，界面导航仍可用；关闭时允许手柄输入传递到后台。"
           aria-describedby="frontend-isolation-status"
           :disabled="!snapshot || frontendIsolationBusy || targetBusy || startProtectionLocked || externalPriorityBusy || profileRemovalBusy || !!profileRemoval"
-          @update:model-value="saveFrontendIsolation" />
-        <Toggle :model-value="externalControllerPriority" label="外置优先" compact aria-describedby="external-priority-status" :title="externalPriorityDescription" :disabled="!snapshot || externalPriorityBusy || frontendIsolationBusy || targetBusy || profileRemovalBusy" @update:model-value="saveExternalPriority"/>
+          :commit="saveFrontendIsolation" />
+        <Toggle :model-value="externalControllerPriority" label="外置优先" compact aria-describedby="external-priority-status" :title="externalPriorityDescription" :disabled="!snapshot || externalPriorityBusy || frontendIsolationBusy || targetBusy || profileRemovalBusy" :commit="saveExternalPriority"/>
       </div><span v-if="controllerPage==='controller' && mouseModeState?.on && mouseModeState.stateKnown && mouseModeState.provider === 'ymcc'" class="controller-mouse-active" role="status"><InlineIcon name="mouse"/>{{mouseModeState.verification === 'process-liveness' ? '鼠标映射待确认' : '模拟鼠标开启'}}</span><span v-if="controllerPage==='feedback'" class="controller-current-persona"><InlineIcon name="gamepad"/>当前设备</span><span id="external-priority-status" class="policy-accessible-status" role="status" aria-live="polite">{{externalPriorityDescription}}</span></header>
     <GameProfileModeBanner v-if="editingGame" class="controller-profile-banner" :game-name="editingGame"><template #actions><button class="controller-profile-exit" data-controller-profile-exit data-gp-pane="controller-editor" :disabled="targetBusy || externalPriorityBusy || frontendIsolationBusy || profileRemovalBusy" @click="requestProfileRemoval">退出专属</button></template></GameProfileModeBanner>
     <p v-if="profileRemovalNote" class="controller-profile-note" role="status">{{profileRemovalNote}}</p>
-    <nav class="controller-page-tabs" :style="{ gridTemplateColumns: 'repeat(' + controllerPages.length + ', minmax(0, 1fr))' }" data-gp-pane="controller-editor" aria-label="控制器分区"><button v-for="page in controllerPages" :key="page.id" type="button" :data-controller-section="page.id" :aria-pressed="controllerPage===page.id" @click="selectControllerPage(page.id)"><InlineIcon :name="page.icon"/><span>{{page.title}}</span></button></nav>
+    <nav class="controller-page-tabs" :style="{ gridTemplateColumns: 'repeat(' + controllerPages.length + ', minmax(0, 1fr))' }" data-gp-pane="controller-editor" aria-label="控制器分区"><button v-for="page in controllerPages" :key="page.id" type="button" :data-controller-section="page.id" :aria-pressed="controllerPage===page.id" data-key-feedback-own-cue @click="feedbackOnChange($event, 'InnerTabs', page.id, () => controllerPage, () => selectControllerPage(page.id))"><InlineIcon :name="page.icon"/><span>{{page.title}}</span></button></nav>
     <div class="controller-page-content" data-gp-pane="controller-editor">
     <div v-show="controllerPage==='controller'" class="controller-general-panel">
     <!-- 2026-09-27 用户裁决：虚拟手柄卡移到页面顶部（手柄快捷操作之上）。 -->

@@ -48,6 +48,7 @@ interface PendingRtssRequest {
   epoch: number;
   noGameRevision: number | null;
   effectsStarted: boolean;
+  accepted?: () => void;
 }
 const gameRunningWarn = ref<{ game: DetectedGame; pending: PendingRtssAction } | null>(null);
 let gameWatchTimer: number | null = null;
@@ -100,10 +101,10 @@ function cancelGameWatch(): void {
     stopGameWatch();
   }
 }
-function beginRtssRequest(action: PendingRtssAction): PendingRtssRequest {
+function beginRtssRequest(action: PendingRtssAction, accepted?: () => void): PendingRtssRequest {
   cancelGameWatch();
   const request: PendingRtssRequest = {
-    action, epoch: rtssRequestEpoch, noGameRevision: null, effectsStarted: false,
+    action, epoch: rtssRequestEpoch, noGameRevision: null, effectsStarted: false, accepted,
   };
   pendingRtssRequest = request;
   // Invalidation counters only: no independent facts, selector or timer.
@@ -175,18 +176,18 @@ async function refresh() {
   if (zoomRes.status === 'fulfilled') zoomPct.value = zoomRes.value * 20;
 }
 
-async function toggleRtssOn() {
+async function toggleRtssOn(enable: boolean, accepted: () => void) {
   if (busy.value || !rtssPageCurrent(rtssRequestEpoch)) return;
   errMsg.value = '';
-  if (rtssOn.value) {
-    await doToggleRtssOff(beginRtssRequest('stopRtss'));
+  if (!enable) {
+    await doToggleRtssOff(beginRtssRequest('stopRtss', accepted));
   } else {
     cancelGameWatch();
     const epoch = rtssRequestEpoch;
     busy.value = true;
     try {
       await toggleRtss(true, async () => rtssPageCurrent(epoch));
-      if (rtssPageCurrent(epoch)) rtssOn.value = true;
+      if (rtssPageCurrent(epoch)) { rtssOn.value = true; accepted(); }
     } catch (e) {
       if (rtssPageCurrent(epoch)) errMsg.value = 'RTSS 启动失败：' + (e as Error).message;
     } finally {
@@ -204,6 +205,7 @@ async function doToggleRtssOff(request: PendingRtssRequest) {
     await toggleRtss(false, async () => rtssNoGameCurrent(request), true);
     requireRtssNoGame(request);
     rtssOn.value = false;
+    request.accepted?.();
   } catch (e) {
     if (rtssRequestCurrent(request)) errMsg.value = 'RTSS 关闭失败：' + (e as Error).message;
   } finally {
@@ -229,15 +231,15 @@ async function onOverlay(v: 'W' | 'L' | 'J') {
   }
 }
 
-async function toggleMonitor() {
+async function toggleMonitor(enable: boolean, accepted: () => void) {
   if (busy.value) return;
   ++overlayRevision;
   errMsg.value = '';
   busy.value = true;
-  const enable = !monOn.value;
   try {
     const result = await setOverlayLayout(enable ? overlay.value : 'off');
     monOn.value = enable;
+    accepted();
     monitorHint.value = result.mode === 'live'
       ? (enable ? '监控数据已实时开启，无需重启' : '监控数据已实时关闭，无需重启')
       : '监控状态已保存，将在 RTSS 启动后生效';
@@ -392,8 +394,8 @@ onUnmounted(() => {
       <div class="monitor-template-head" data-gp-group="monitor-template">
         <h3 class="card-title"><InlineIcon name="monitor" /> 监控模板</h3>
         <div class="monitor-template-switches">
-          <Toggle :model-value="rtssOn" label="RTSS" compact :disabled="busy" :gp-row="0" :gp-col="0" @update:model-value="toggleRtssOn" />
-          <Toggle :model-value="monOn" label="监控数据" compact :disabled="busy" :gp-row="0" :gp-col="1" @update:model-value="toggleMonitor" />
+          <Toggle :model-value="rtssOn" label="RTSS" compact :disabled="busy" :gp-row="0" :gp-col="0" :commit="toggleRtssOn" />
+          <Toggle :model-value="monOn" label="监控数据" compact :disabled="busy" :gp-row="0" :gp-col="1" :commit="toggleMonitor" />
         </div>
       </div>
       <Slider

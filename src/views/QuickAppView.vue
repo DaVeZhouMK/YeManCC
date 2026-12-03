@@ -5,6 +5,7 @@ import IntegratedPage from '@/components/IntegratedPage.vue';
 import { ref, computed, nextTick, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue';
 import { OPTI_OFFLINE_GUIDE, optiAntiCheatWarning, optiMayOfferLaunch } from '@/bridge/optiImportPolicy';
 import { focusGamepadElement, getGamepadPopupPlacement } from '@/gamepad/focus';
+import { captureKeyFeedbackPower, createPopupKeyFeedback } from '@/bridge/keyFeedback';
 import {
   setLosslessScalingEnabled,
   oneClickOptiScaler,
@@ -88,12 +89,14 @@ interface FsrDialogOptions {
   confirmLabel?: string;
   cancelLabel?: string;
   confirmFirst?: boolean;
+  interactiveHelp?: boolean;
   trigger?: HTMLElement | null;
 }
 
 // 页面操作复用与性能调度“配置重制”一致的确认弹窗；原生 dialog 只保留给文件选择器。
 const fsrDialogOpen = ref(false);
 const fsrDialogKind = ref<FsrDialogKind>('message');
+const fsrDialogInteractiveHelp = ref(false);
 const fsrDialogTone = ref<FsrDialogTone>('info');
 const fsrDialogTitle = ref('');
 const fsrDialogDescription = ref('');
@@ -190,20 +193,31 @@ function resizeOptiDialogs(): void {
   });
 }
 
+const optiPickerFeedback = createPopupKeyFeedback();
+const fsrDialogFeedback = createPopupKeyFeedback();
+let quickPageActive = true;
+
 function showOptiBackendPicker(): Promise<OptiAction | null> {
+  if (!quickPageActive) return Promise.resolve(null);
   if (optiPickerResolve) optiPickerResolve(null);
   optiPickerChoice.value = 'fsr';
   positionOptiPicker();
   optiPickerOpen.value = true;
-  nextTick(() => {
-    positionOptiPicker();
-    focusGamepadElement(document.querySelector<HTMLElement>('.opti-picker .opti-option-btn'));
+  const power = captureKeyFeedbackPower();
+  return new Promise<OptiAction | null>((resolve) => {
+    optiPickerResolve = resolve;
+    void nextTick(() => {
+      if (!quickPageActive || optiPickerResolve !== resolve) return;
+      positionOptiPicker();
+      focusGamepadElement(optiPickerPanelEl.value?.querySelector<HTMLElement>('.opti-option-btn') ?? null);
+      optiPickerFeedback.show(optiPickerPanelEl.value, power);
+    });
   });
-  return new Promise<OptiAction | null>((resolve) => { optiPickerResolve = resolve; });
 }
 
-function closeOptiBackendPicker(value: OptiAction | null) {
+function closeOptiBackendPicker(value: OptiAction | null, userDismissed = true) {
   if (!optiPickerOpen.value && !optiPickerResolve) return;
+  optiPickerFeedback.close(userDismissed && quickPageActive);
   optiPickerOpen.value = false;
   const resolve = optiPickerResolve;
   optiPickerResolve = null;
@@ -212,8 +226,11 @@ function closeOptiBackendPicker(value: OptiAction | null) {
 }
 
 function openFsrDialog(options: FsrDialogOptions): Promise<boolean> {
+  if (!quickPageActive) return Promise.resolve(false);
   if (fsrDialogResolve) fsrDialogResolve(false);
   fsrDialogKind.value = options.kind;
+  fsrDialogInteractiveHelp.value = options.interactiveHelp === true;
+  if (options.kind !== 'confirm' && !fsrDialogInteractiveHelp.value) fsrDialogFeedback.close(false);
   fsrDialogTone.value = options.tone || 'info';
   fsrDialogTitle.value = options.title;
   fsrDialogDescription.value = options.description;
@@ -223,20 +240,25 @@ function openFsrDialog(options: FsrDialogOptions): Promise<boolean> {
   fsrDialogTriggerEl.value = options.trigger || fsrTriggerEl.value;
   positionFsrDialog();
   fsrDialogOpen.value = true;
-  nextTick(() => {
-    positionFsrDialog();
-    const target = fsrDialogKind.value === 'confirm'
-      ? (fsrDialogConfirmFirst.value ? fsrConfirmEl.value : fsrCancelEl.value)
-      : fsrMessageActionEl.value;
-    focusGamepadElement(target);
-  });
+  const power = captureKeyFeedbackPower();
   return new Promise<boolean>((resolve) => {
     fsrDialogResolve = resolve;
+    void nextTick(() => {
+      if (!quickPageActive || fsrDialogResolve !== resolve) return;
+      positionFsrDialog();
+      const target = fsrDialogKind.value === 'confirm'
+        ? (fsrDialogConfirmFirst.value ? fsrConfirmEl.value : fsrCancelEl.value)
+        : fsrMessageActionEl.value;
+      focusGamepadElement(target);
+      // A passive operation result must not produce a new cue.
+      if (options.kind === 'confirm' || options.interactiveHelp) fsrDialogFeedback.show(fsrPanelEl.value, power);
+    });
   });
 }
 
-function closeFsrDialog(result: boolean) {
+function closeFsrDialog(result: boolean, userDismissed = true) {
   if (!fsrDialogOpen.value && !fsrDialogResolve) return;
+  fsrDialogFeedback.close(userDismissed && quickPageActive);
   fsrDialogOpen.value = false;
   const resolve = fsrDialogResolve;
   fsrDialogResolve = null;
@@ -264,8 +286,8 @@ function onFsrDialogPointer(e: PointerEvent) {
   cancelFsrDialog();
 }
 
-function showFsrMessage(title: string, description: string, tone: FsrDialogTone = 'info'): Promise<boolean> {
-  return openFsrDialog({ kind: 'message', title, description, tone });
+function showFsrMessage(title: string, description: string, tone: FsrDialogTone = 'info', interactiveHelp = false): Promise<boolean> {
+  return openFsrDialog({ kind: 'message', title, description, tone, interactiveHelp });
 }
 
 function showFsrConfirm(
@@ -604,7 +626,7 @@ async function onOptiScalerCurrent() {
     const picked = await showOptiBackendPicker();
     if (!picked) { statusMsg.value = '已取消 OptiScaler 操作。'; return; }
     if (picked === 'client') { await onOpenOptiConsole(); return; }
-    if (picked === 'help') { await showFsrMessage('反作弊离线使用说明', OPTI_OFFLINE_GUIDE); return; }
+    if (picked === 'help') { await showFsrMessage('反作弊离线使用说明', OPTI_OFFLINE_GUIDE, 'info', true); return; }
     // A button click must use a fresh detection result. refreshGameStatus may
     // intentionally retain the last shared state after a transient poll error;
     // that is useful for the page, but unsafe for a destructive file operation.
@@ -874,6 +896,10 @@ async function addLaunchApp() {
   }
 }
 
+const launchMenuEl = ref<HTMLElement | null>(null);
+const launchMenuFeedback = createPopupKeyFeedback('menu');
+let launchMenuGeneration = 0;
+
 function openMenu(index: number, event: MouseEvent) {
   menuAppIndex.value = index;
   const target = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
@@ -900,11 +926,17 @@ function openMenu(index: number, event: MouseEvent) {
     8,
   ).style;
   menuOpen.value = true;
-  if (!hasPointerPosition) {
-    nextTick(() => focusGamepadElement(document.querySelector<HTMLElement>('.launch-menu-item')));
-  }
+  const generation = ++launchMenuGeneration;
+  const power = captureKeyFeedbackPower();
+  void nextTick(() => {
+    if (!quickPageActive || !menuOpen.value || generation !== launchMenuGeneration) return;
+    if (!hasPointerPosition) focusGamepadElement(launchMenuEl.value?.querySelector<HTMLElement>('.launch-menu-item') ?? null);
+    launchMenuFeedback.show(launchMenuEl.value, power);
+  });
 }
-function closeMenu(restoreFocus = false, event?: MouseEvent) {
+function closeMenu(restoreFocus = false, event?: MouseEvent, userDismissed = true) {
+  launchMenuFeedback.close(userDismissed && quickPageActive);
+  ++launchMenuGeneration;
   menuOpen.value = false;
   menuAppIndex.value = -1;
   const fromPointer = Boolean(event && (event.clientX !== 0 || event.clientY !== 0));
@@ -915,6 +947,7 @@ function closeMenu(restoreFocus = false, event?: MouseEvent) {
 }
 
 function onGamepadBack(e: Event) {
+  if (!quickPageActive || e.defaultPrevented) return;
   if (optiPickerOpen.value) {
     closeOptiBackendPicker(null);
     e.preventDefault();
@@ -1018,6 +1051,7 @@ onMounted(async () => {
 
 // KeepAlive：每次进入本页订阅全局游戏状态（立即检测 + 3 秒轮询），退出游戏自动更新
 onActivated(() => {
+  quickPageActive = true;
   void refreshDisplayModes();
   void refreshScale();
   if (!unsubGame) {
@@ -1026,17 +1060,19 @@ onActivated(() => {
 });
 
 onDeactivated(() => {
+  quickPageActive = false;
   // 离开本页退订，停止轮询（避免后台空转 PowerShell）
   if (unsubGame) {
     unsubGame();
     unsubGame = null;
   }
-  closeMenu();
-  if (fsrDialogOpen.value) cancelFsrDialog();
-  if (optiPickerOpen.value) closeOptiBackendPicker(null);
+  closeMenu(false, undefined, false);
+  if (fsrDialogOpen.value) closeFsrDialog(false, false);
+  if (optiPickerOpen.value) closeOptiBackendPicker(null, false);
 });
 
 onUnmounted(() => {
+  quickPageActive = false;
   if (unsubGame) {
     unsubGame();
     unsubGame = null;
@@ -1069,6 +1105,7 @@ onUnmounted(() => {
           :key="app.path"
           class="launch-card"
           type="button"
+          data-key-feedback-own-cue
           :disabled="launchBusy || !launchAppsReady"
           @click="openMenu(i, $event)"
           @contextmenu.prevent="openMenu(i, $event)"
@@ -1083,7 +1120,7 @@ onUnmounted(() => {
       <Teleport to="body">
         <div v-if="menuOpen" class="launch-menu-mask" @click="closeMenu()" @contextmenu.prevent="closeMenu()"></div>
         <Transition name="pop">
-          <div v-if="menuOpen" class="launch-menu" :style="menuStyle" data-gp-modal>
+          <div v-if="menuOpen" ref="launchMenuEl" class="launch-menu" :style="menuStyle" data-gp-modal data-key-feedback-own-cue>
             <button class="launch-menu-item" @click="launchApp(menuAppIndex)"><InlineIcon name="play" /> 启动</button>
             <button class="launch-menu-item" @click="renameApp(menuAppIndex)"><InlineIcon name="edit" /> 重命名</button>
             <button class="launch-menu-item launch-menu-danger" @click="deleteApp(menuAppIndex)"><InlineIcon name="close" /> 删除</button>
@@ -1179,6 +1216,7 @@ onUnmounted(() => {
         <button
           ref="fsrTriggerEl"
           class="quick-btn opti-btn opti-any"
+          data-key-feedback-own-cue
           :disabled="busy"
           @click="onOptiScalerCurrent"
         >
@@ -1249,8 +1287,8 @@ onUnmounted(() => {
             >卸载并还原</button>
           </div>
           <div class="rc-actions" data-gp-group="fsr-dialog">
-            <button type="button" data-gp-group="fsr-dialog" @click="closeOptiBackendPicker(optiPickerChoice)">确认方案并继续</button>
-            <button type="button" data-gp-group="fsr-dialog" @click="closeOptiBackendPicker(null)">取消</button>
+            <button type="button" data-gp-group="fsr-dialog" data-key-feedback-own-cue @click="closeOptiBackendPicker(optiPickerChoice)">确认方案并继续</button>
+            <button type="button" data-gp-group="fsr-dialog" data-key-feedback-own-cue @click="closeOptiBackendPicker(null)">取消</button>
           </div>
         </div>
       </Transition>
@@ -1273,7 +1311,7 @@ onUnmounted(() => {
         >
           <div class="rc-title"><InlineIcon :name="fsrDialogIcon" />{{ fsrDialogTitle }}</div>
           <p class="rc-desc">{{ fsrDialogDescription }}</p>
-          <div class="rc-actions" data-gp-group="fsr-dialog">
+          <div class="rc-actions" data-gp-group="fsr-dialog" :data-key-feedback-own-cue="fsrDialogKind === 'confirm' || fsrDialogInteractiveHelp ? '' : undefined">
             <template v-if="fsrDialogKind === 'confirm'">
               <template v-if="fsrDialogConfirmFirst">
                 <button ref="fsrConfirmEl" type="button" data-gp-group="fsr-dialog" :class="{ danger: fsrDialogTone === 'error' }" @click="confirmFsrDialog">{{ fsrDialogConfirmLabel }}</button>

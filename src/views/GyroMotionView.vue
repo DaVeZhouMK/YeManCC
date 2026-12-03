@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { feedbackOnChange } from '@/bridge/keyFeedback';
 // [AI:USER:GYRO] 开启→按当前全局预设使用体感；关闭→停止体感效果；预设修改保存到全局输入设置。
 // 体感开关与“虚拟手柄联动”是不同选择；未识别来源不能当作已开启，校准未确认不能当作已保存。
 // 切页不代表关闭，用户关闭后旧请求不能重新开启；输入来源/输出支持查总库与现有实现，不按设备名称猜测。
@@ -1293,7 +1294,8 @@ async function detectMotionSources(): Promise<void> {
             :disabled="controlsLocked || gyroPowerState === 'unknown'"
             data-gp-row="0"
             data-gp-col="0"
-            @click="toggleGyroPower"
+            data-key-feedback-own-cue
+            @click="feedbackOnChange($event, 'switch', !gyroRequested, () => gyroRequested, toggleGyroPower)"
           >
             <span>陀螺仪</span><small><i v-if="gyroPowerState === 'warning'" aria-hidden="true"/>{{gyroPowerLabel}}</small>
           </button>
@@ -1306,7 +1308,8 @@ async function detectMotionSources(): Promise<void> {
             :class="{ on: virtualPadLink }"
             data-gp-row="0"
             data-gp-col="1"
-            @click="toggleVirtualPadLink"
+            data-key-feedback-own-cue
+            @click="feedbackOnChange($event, 'switch', !virtualPadLink, () => virtualPadLink, toggleVirtualPadLink)"
           >
             <span>虚拟手柄联动</span><small>{{virtualPadLink?'已开启':'已关闭'}}</small>
           </button>
