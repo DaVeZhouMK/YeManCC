@@ -28,6 +28,89 @@ const server=createServer((request,response)=>{
 });
 await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
 const cases=[],failures=[];
+async function settingsControlsFeedback(page,input,expected){
+  const appearance=page.locator('[data-settings-section="appearance"]');
+  const updates=page.locator('[data-settings-section="updates"]');
+  const position=page.getByRole('group',{name:'窗口位置',exact:true});
+  const left=position.getByRole('button',{name:'左侧',exact:true});
+  const right=position.getByRole('button',{name:'右侧',exact:true});
+  const accel=page.locator('.update-accel-btn');
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds);
+  const fixture=patch=>page.evaluate(patch=>Object.assign(window.__settingsFeedback,patch),patch);
+  const waitEnabled=control=>page.locator(control===accel?'.update-accel-btn:enabled':'.window-placement-options button:enabled').first().waitFor();
+  const held=()=>page.waitForFunction(()=>typeof window.__settingsFeedback.release==='function');
+  const release=()=>page.evaluate(()=>window.__settingsFeedback.release());
+  const writes=()=>page.evaluate(()=>window.__settingsFeedback.placementWrites);
+  await right.waitFor();
+  assert.equal(await right.getAttribute('aria-pressed'),'true');
+  await right.focus();
+  assert.deepEqual(await input('confirm'),[],'Current position is a no-op');
+  assert.deepEqual(await writes(),[]);
+  assert.deepEqual(await input('nav-left'),expected('BasicNav'));
+  assert.equal(await active(left),true);
+  await fixture({hold:true});
+  assert.deepEqual(await input('confirm'),[]);
+  await held();
+  assert.deepEqual(await writes(),['left']);
+  assert.equal(await left.isDisabled(),true);
+  await release();
+  await waitEnabled(left);
+  assert.equal(await left.getAttribute('aria-pressed'),'true');
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+
+  for(const mode of ['fail','mismatch']){
+    await fixture({hold:true,placementReply:mode});
+    await clear();await right.tap();await held();
+    assert.deepEqual(await sounds(),[]);
+    await release();await waitEnabled(right);
+    assert.equal(await left.getAttribute('aria-pressed'),'true');
+    assert.deepEqual(await sounds(),[]);
+  }
+  await fixture({hold:true,placementReply:'match'});
+  await clear();await right.tap();await held();
+  assert.deepEqual(await sounds(),[]);
+  await release();await waitEnabled(right);
+  assert.equal(await right.getAttribute('aria-pressed'),'true');
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await right.focus();
+  assert.deepEqual(await input('back'),expected('BasicNav'));
+  assert.equal(await active(appearance),true);
+
+  await updates.focus();
+  assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  await waitEnabled(accel);
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(accel),true);
+  for(const [mode,cue,running] of [['match','ToggleOn',true],['mismatch',null,true],['fail',null,false],['match','ToggleOn',true]]){
+    await fixture({hold:true,accelReply:mode});
+    await accel.focus();assert.deepEqual(await input('confirm'),[]);await held();
+    assert.deepEqual(await sounds(),[]);
+    await release();await waitEnabled(accel);
+    assert.equal(await accel.getAttribute('aria-pressed'),String(running));
+    assert.deepEqual(await sounds(),cue?expected(cue):[]);
+  }
+  await fixture({hold:true,accelReply:'match'});
+  await clear();await accel.tap();await held();assert.deepEqual(await sounds(),[]);
+  await release();await waitEnabled(accel);
+  assert.equal(await accel.getAttribute('aria-pressed'),'false');
+  assert.deepEqual(await sounds(),expected('ToggleOff'));
+
+  // Leaving and returning while the original receipt is held cannot revive it.
+  await fixture({hold:true});
+  await clear();await accel.tap();await held();
+  await appearance.tap();await updates.tap();await clear();
+  await release();await waitEnabled(accel);
+  assert.equal(await accel.getAttribute('aria-pressed'),'true');
+  assert.deepEqual(await sounds(),[]);
+  await fixture({hold:true,accelReply:'unknown'});
+  await clear();await accel.tap();await held();await release();
+  await page.getByRole('button',{name:'状态读取失败',exact:true}).waitFor();
+  assert.equal(await accel.isDisabled(),true);
+  assert.equal(await page.evaluate(()=>window.__settingsFeedback.accelWrites),7);
+  assert.deepEqual(await sounds(),[]);
+}
 async function gyroFeedback(page,input,expected){
   const open=page.getByRole('button',{name:'模拟陀螺仪',exact:true});
   const modal=page.getByRole('dialog',{name:'模拟陀螺仪',exact:true});
@@ -715,7 +798,7 @@ async function monitorEditorFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','simulation'],['/rtss'],['/radial']]){
+  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','simulation'],['/rtss'],['/radial']]){
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];
@@ -724,6 +807,7 @@ try{
     try{
       const controller=route==='/button-mapping';
       const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:mode&&mode!=='simulation'?'dedicated':'global'});
+      if(route==='/settings')params.set('settingsFeedback','1');
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
       if(mode==='shortcuts'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
       await page.goto(`http://127.0.0.1:${server.address().port}/product.html?${params}`);
@@ -747,8 +831,8 @@ try{
         return f.sounds.slice();
       },{action,stamp,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
-      if(route==='/rtss'||route==='/radial'||mode==='shortcuts'){
-        await (mode==='shortcuts'?shortcutEditorFeedback:route==='/rtss'?monitorEditorFeedback:radialEditorFeedback)(page,input,expected);
+      if(route==='/rtss'||route==='/radial'||route==='/settings'||mode==='shortcuts'){
+        await (mode==='shortcuts'?shortcutEditorFeedback:route==='/rtss'?monitorEditorFeedback:route==='/settings'?settingsControlsFeedback:radialEditorFeedback)(page,input,expected);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
         cases.push(name);

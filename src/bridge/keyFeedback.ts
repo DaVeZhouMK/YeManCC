@@ -142,7 +142,7 @@ export function feedbackOnGamepadReturn(target: HTMLElement | null, focus: (targ
   }
 }
 
-export function feedbackOnChange<T>(event: MouseEvent, cue: 'ChangeTabs' | 'InnerTabs' | 'switch', expected: T,
+export function feedbackOnChange<T>(event: MouseEvent, cue: 'ChangeTabs' | 'InnerTabs' | 'DefaultOk' | 'switch', expected: T,
   read: () => T, apply: () => void | Promise<void>): void | Promise<void> {
   const power = captureKeyFeedbackActivationPower(event);
   if (!power || read() === expected) return apply();

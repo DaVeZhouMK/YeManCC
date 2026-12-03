@@ -51,6 +51,17 @@ const steamMouseSeed=new URLSearchParams(location.search).get('steamMouseSeed');
 if(steamMouseSeed==='standard'||steamMouseSeed==='legacy-steam')files.set(shortcutSettingsPath,JSON.stringify({input:{outputTarget:{persona:'disabled',buttonMappingEnabled:false,gyroEnabled:false},gyroMotion:{enabled:false}},rtss:{monitorOutput:{enabled:true,output:'ymcc'}}}));
 const shortcutNativeState:Record<string,boolean>={enabled:true,bDoubleMinimize:true,tdpShortcut:true,fpsShortcut:true,killGame:true,openKeyboard:true,returnDesktop:true,mouseToggle:true,startDoubleF7:shortcutSeed!=='empty'};
 const shortcutFeedback = new URLSearchParams(location.search).get('shortcutFeedback') === '1';
+const settingsFeedback = new URLSearchParams(location.search).get('settingsFeedback') === '1'
+ ? { placementWrites: [] as string[], accelWrites: 0, running: false,
+     placementReply: 'match', accelReply: 'match', hold: false, release: null as (() => void) | null }
+ : null;
+if(settingsFeedback) (window as any).__settingsFeedback = settingsFeedback;
+async function holdSettingsFeedback() {
+ if(!settingsFeedback?.hold) return;
+ settingsFeedback.hold=false;
+ await new Promise<void>(resolve=>{settingsFeedback.release=resolve;});
+ settingsFeedback.release=null;
+}
 if(shortcutSeed){
  if(!['empty','legacy-flag-only','legacy-default','legacy-custom'].includes(shortcutSeed))throw Error('Unknown shortcut memory seed: '+shortcutSeed);
  const retired={id:'native-startDoubleF7',origin:'native-default',defaultKey:'startDoubleF7',enabled:true,actionId:'keyboard.numeric',inputs:[{source:'controller',code:'start'}],trigger:'double',holdMs:500,doubleWindowMs:500,intervalMs:150,params:{key:'F7'}};
@@ -289,6 +300,14 @@ export async function invoke(cmd:string,args:any={}){
   return {protocol:'ymcc.current-diagnostic-logs.v2',ok:true,busy:false,captured:true,pauseAcknowledged:true,deleteAttempted:true,restored:true,originalGates:{gyro:before,virtual:before},restoredGates:{gyro:before,virtual:before},files:fixture().currentLogFiles.map(name=>({name,state:'deleted',error:''})),pauseError:'',deleteError:'',restoreError:''};
  }
  if(cmd==='logs.exportAll')return {ok:true,path:'G:/YMCC-H5-Memory/Logs.zip',count:16};
+ if(settingsFeedback&&cmd==='updateAccel.get')return {exists:true,known:true,running:settingsFeedback.running};
+ if(settingsFeedback&&cmd==='updateAccel.set'){
+  settingsFeedback.accelWrites++;
+  await holdSettingsFeedback();
+  const mode=settingsFeedback.accelReply;
+  if(mode!=='mismatch')settingsFeedback.running=!settingsFeedback.running;
+  return {ok:mode!=='fail',exists:true,known:mode!=='unknown',running:settingsFeedback.running};
+ }
  if(cmd==='background.get')return fixture().backgroundState||{enabled:false,url:''};
  if(cmd==='dialog.openFile')return fixture().selectedBackground||null;
  if(cmd==='background.install'){fixture().backgroundState=fixture().selectedBackgroundState||{enabled:true,kind:'image',file:args.source,url:''};return fixture().backgroundState;}
@@ -296,6 +315,15 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='settings.location')return {directory:'G:\\YMCC-H5-Memory',file:'G:\\YMCC-H5-Memory\\yeman-settings.json',backup:'G:\\YMCC-H5-Memory\\yeman-settings.json.bak'};
  if(cmd==='settings.read')return {stamp:String(stamp),unchanged:false,content:files.get(args.path)||JSON.stringify({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:fixture().navigationShortcuts||[]}},outputTarget:{persona:'steamdeck',buttonMappingEnabled:true,gyroEnabled:true},gyroMotion:{enabled:true}},rtss:{monitorOutput:{enabled:true,output:'ymcc'}}})};
  if(cmd==='settings.write'){
+  if(settingsFeedback){
+   const placement=JSON.parse(args.content).ui?.windowPlacement;
+   if((placement==='left'||placement==='right')&&placement!==args.baseline?.ui?.windowPlacement){
+    settingsFeedback.placementWrites.push(placement);
+    await holdSettingsFeedback();
+    if(settingsFeedback.placementReply==='fail')return {ok:false,content:''};
+    if(settingsFeedback.placementReply==='mismatch')return {ok:true,content:files.get(args.path)||JSON.stringify(args.baseline)};
+   }
+  }
   if(shortcutFeedback&&fixture().shortcutRemoteDelete&&typeof args.expectedInputRevision==='number'){
    fixture().shortcutRemoteDelete=false;
    const current=JSON.parse(files.get(args.path)!);

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { feedbackOnChange } from '@/bridge/keyFeedback';
+import { feedbackOnChange, feedbackOnSwitch } from '@/bridge/keyFeedback';
 // [AI:USER:SETTINGS] 外观、诊断日志、更新各按对应控件作用；导出日志→生成日志包，不代表问题已诊断或功能已验收。
 // 更新进度/安装结果与设置保存分别呈现；修改本项保留其他模块用户配置，具体持久化读 bridge/settingsRepository.ts。
 import DiagnosticLogPauseClearButton from '@/components/DiagnosticLogPauseClearButton.vue';
@@ -125,6 +125,7 @@ const bgBusy = ref(false);
 const bgKind = ref<'image' | 'video'>('image');
 const videoBatteryPause = ref(getUiSetting('videoBatteryPause'));
 const windowPlacement = ref(getUiSetting('windowPlacement'));
+const windowPlacementBusy = ref(false);
 const floatingSummonEnabled = ref(getUiSetting('floatingSummonEnabled'));
 const floatingSummonBusy = ref(false);
 async function onFloatingSummonChange(enabled: boolean, accepted: () => void): Promise<void> {
@@ -317,16 +318,22 @@ function onThemeChange(value: string | number): void {
   theme.value = next;
   setTheme(next);
 }
-async function onWindowPlacementChange(value: string | number): Promise<void> {
-  if (value !== 'left' && value !== 'right') return;
+async function onWindowPlacementChange(event: MouseEvent, value: 'left' | 'right'): Promise<void> {
+  if (windowPlacementBusy.value || windowPlacement.value === value) return;
+  const epoch = settingsFeedbackEpoch;
+  windowPlacementBusy.value = true;
   errMsg.value = '';
   try {
-    await setUiSettings({ windowPlacement: value });
-    windowPlacement.value = getUiSetting('windowPlacement');
+    await feedbackOnChange(event, 'DefaultOk', value,
+      () => epoch === settingsFeedbackEpoch ? windowPlacement.value : null,
+      async () => {
+        await setUiSettings({ windowPlacement: value });
+        windowPlacement.value = getUiSetting('windowPlacement');
+      });
   } catch (error) {
     windowPlacement.value = getUiSetting('windowPlacement');
     errMsg.value = '窗口位置保存失败：' + (error instanceof Error ? error.message : String(error));
-  }
+  } finally { windowPlacementBusy.value = false; }
 }
 
 // ── 识别软件关闭野蛮系统前端：总开关 + 可编辑进程名列表 ──
@@ -408,6 +415,8 @@ const uaBusy = ref(false);
 const uaReading = ref(false);
 const settingsActive = ref(false);
 const settingsSection = ref('');
+let settingsFeedbackEpoch = 0;
+watch([settingsActive, settingsSection], () => { ++settingsFeedbackEpoch; }, { flush: 'sync' });
 
 watch(settingsActive, (active, _, onCleanup) => {
   if (!active) return;
@@ -687,14 +696,21 @@ async function onMsiControllerShieldToggle(enabled: boolean, accepted: () => voi
   }
 }
 
-async function onUpdateAccelToggle() {
-  if (uaBusy.value || uaReading.value) return;
+function onUpdateAccelClick(event: MouseEvent) {
+  if (uaBusy.value || uaReading.value || !updateAccel.value.exists || updateAccel.value.known === false) return;
+  return feedbackOnSwitch(event, !updateAccel.value.running, () => updateAccel.value.running, onUpdateAccelToggle);
+}
+
+async function onUpdateAccelToggle(expected: boolean, accepted: () => void) {
+  const epoch = settingsFeedbackEpoch;
   errMsg.value = '';
   uaBusy.value = true;
   try {
     const next = await updateAccelToggle();
     updateAccel.value = next;
-    if (!next.ok) {
+    if (next.ok && next.known === true && next.running === expected && epoch === settingsFeedbackEpoch) {
+      accepted();
+    } else if (!next.ok) {
       if (next.known === false) { errMsg.value = '加速器状态读取失败，请重新进入页面重试'; return; }
       errMsg.value = next.running
         ? '停止加速失败'
@@ -988,6 +1004,7 @@ onActivated(() => {
 });
 onDeactivated(() => { settingsActive.value = false; });
 onBeforeUnmount(() => {
+  ++settingsFeedbackEpoch;
   window.removeEventListener('dynamic-background:progress', onDynamicProgress);
   window.removeEventListener('ui-settings:changed',syncAppearanceSettings);
 });
@@ -999,7 +1016,7 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
 <SettingsSections :sections="settingsSections" :initial-section="settingsRoute.query.section === 'device' ? 'device' : undefined" label="设置" class="settings-layout settings-layout-b settings-console" @section-change="settingsSection = $event">
 <template #appearance="{ active }"><div class="appearance-flow"><div class="setting-position">
 
- <section class="card window-position-settings"><h3 class="card-title"><InlineIcon name="target" />窗口位置</h3><div class="window-placement-options" role="group" aria-label="窗口位置"><button type="button" :class="{active:windowPlacement==='left'}" :aria-pressed="windowPlacement==='left'" @click="onWindowPlacementChange('left')">左侧</button><button type="button" :class="{active:windowPlacement==='right'}" :aria-pressed="windowPlacement==='right'" @click="onWindowPlacementChange('right')">右侧</button></div><Toggle :model-value="floatingSummonEnabled" label="悬浮呼出" description="使用原呼出键；关闭后，下次呼出使用独立窗口。" color="accent" :disabled="floatingSummonBusy" data-floating-summon-toggle :commit="onFloatingSummonChange" /></section></div>
+ <section class="card window-position-settings"><h3 class="card-title"><InlineIcon name="target" />窗口位置</h3><div class="window-placement-options" role="group" aria-label="窗口位置"><button type="button" :class="{active:windowPlacement==='left'}" :aria-pressed="windowPlacement==='left'" :disabled="windowPlacementBusy" data-key-feedback-own-cue @click="onWindowPlacementChange($event,'left')">左侧</button><button type="button" :class="{active:windowPlacement==='right'}" :aria-pressed="windowPlacement==='right'" :disabled="windowPlacementBusy" data-key-feedback-own-cue @click="onWindowPlacementChange($event,'right')">右侧</button></div><Toggle :model-value="floatingSummonEnabled" label="悬浮呼出" description="使用原呼出键；关闭后，下次呼出使用独立窗口。" color="accent" :disabled="floatingSummonBusy" data-floating-summon-toggle :commit="onFloatingSummonChange" /></section></div>
  <div class="setting-color"><section class="card interface-color-settings">
       <h3 class="card-title"><InlineIcon name="star" /> 界面颜色</h3>
       <SegButton
@@ -1074,8 +1091,10 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
             class="action-btn outline update-accel-btn"
             :class="{ active: updateAccel.running }"
             :disabled="uaReading || uaBusy || !updateAccel.exists || updateAccel.known === false"
+            :aria-pressed="updateAccel.running"
             :title="updateAccel.known === false ? '加速器状态读取失败' : updateAccel.exists ? (updateAccel.running ? '关闭更新加速' : '开启更新加速') : '更新加速文件未找到'"
-            @click="onUpdateAccelToggle"
+            data-key-feedback-own-cue
+            @click="onUpdateAccelClick"
           >
             {{ updateAccel.known === false ? '状态读取失败' : updateAccel.running ? '加速已开启' : '加速未开启' }}
           </button>
