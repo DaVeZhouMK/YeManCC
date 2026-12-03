@@ -517,7 +517,9 @@ class Owner {
                 }
                 if (!current(cue->power, generation)) continue;
                 auto clip = &pcm(cue->index);
-                // Probe alternatives only after a miss, only within this admitted batch.
+                // Window edges keep only post-edge actions as alternatives. If the
+                // edge clip is missing, the fallback is an ordinary action.
+                if (clip->empty()) cue->presentation = false;
                 while (clip->empty() && nextAlternative(*cue, unavailable_.load(std::memory_order_relaxed)) &&
                        current(cue->power, generation)) clip = &pcm(cue->index);
                 if (!clip->empty() && current(cue->power, generation)) {
@@ -653,6 +655,7 @@ public:
     void cancel(bool retire = false) {
         std::lock_guard lock(mutex_);
         retired_ |= retire;
+        blocked_ = {};
         if (!wake_) return;
         pending_.reset();
         epoch_.fetch_add(1, std::memory_order_release);
@@ -673,8 +676,9 @@ private:
         if (cue == cues.end()) return;
         const auto index = static_cast<size_t>(cue - cues.begin());
         std::lock_guard lock(mutex_);
-        if (retired_ || !permitted_ || volume_ <= 0 || volume_ > maxPlaybackVolume ||
-            (unavailable_.load(std::memory_order_relaxed) & (1u << index))) return;
+        if (retired_ || !permitted_ || volume_ <= 0 || volume_ > maxPlaybackVolume) return;
+        const bool unavailable = (unavailable_.load(std::memory_order_relaxed) & (1u << index)) != 0;
+        if (!presentation && unavailable) return;
         if (!sleeppower::powerCurrent(readPower_, power)) return;
         if (!sleeppower::samePowerRevocation(throttlePower_, power)) {
             throttlePower_ = power;
@@ -684,13 +688,21 @@ private:
         const auto tick = now();
         unsigned alternatives = 0;
         if (presentation) {
-            // Coalesce into an already admitted edge without scheduling another attempt.
-            if (tick < presentationRetry_ && !(pending_ && pending_->presentation)) return;
+            const bool duringBackoff = tick < presentationRetry_ && !(pending_ && pending_->presentation);
+            // The window changed even if there is no clip to play. Retire the
+            // previous burst and its debounce without starting an idle worker.
+            epoch_.fetch_add(1, std::memory_order_release);
+            pending_.reset();
+            blocked_ = {};
+            if (unavailable || duringBackoff) {
+                if (wake_) SetEvent(wake_);
+                return;
+            }
         } else {
             if (tick < retry_ || tick < blocked_) return;
             if (pending_) {
-                if (pending_->presentation || pending_->index == index) return;
-                if (cues[pending_->index].priority <= cue->priority) {
+                if (pending_->index == index) return;
+                if (pending_->presentation || cues[pending_->index].priority <= cue->priority) {
                     pending_->alternatives |= 1u << index;
                     return;
                 }
@@ -708,8 +720,6 @@ private:
             ++testWorkStarts;
 #endif
         } else if (presentation || !pending_) SetEvent(wake_);
-        // Use the same worker to retire the preceding voice before this edge.
-        if (presentation) epoch_.fetch_add(1,std::memory_order_release);
         // A higher priority only moves the deadline later; the worker is already armed.
         pending_ = CueRequest{index, power, presentation, alternatives};
         due_ = tick + 1ms;

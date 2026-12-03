@@ -70,6 +70,11 @@ struct QueueFixture {
     void advance(std::chrono::milliseconds delta = 1ms) { owner.queueTestNow_ += delta; }
     void cue(std::wstring_view name) { owner.request(name, power); }
     void drain() { advance(); owner.drain(output); }
+    bool busy() const { return owner.wake_ != nullptr; }
+    void seedDeviceBackoff() {
+        owner.throttlePower_ = power;
+        owner.retry_ = owner.presentationRetry_ = owner.queueTestNow_ + 2s;
+    }
     bool played(std::initializer_list<int16_t> clips) const {
         return output.clips == std::vector<int16_t>(clips) && !owner.wake_;
     }
@@ -180,6 +185,82 @@ int wmain(int argc, wchar_t** argv) {
         f.onMiss = [](QueueFixture& g) { g.advance(); g.cue(L"BasicNav"); g.advance(); };
         f.owner.presentation(true, f.power); f.drain();
         return f.played({10}) && f.misses == std::vector<std::wstring_view>{L"deck_ui_into_game_detail.wav"};
+    });
+    test("a cached missing edge retires the previous window's pending action", [](auto& f) {
+        f.owner.presentation(true, f.power); f.drain();
+        f.advance(70ms); f.cue(L"DefaultOk");
+        f.owner.presentation(true, f.power); f.drain();
+        return f.played({}) && f.misses.size() == 1;
+    });
+    test("a cached missing edge retires the previous window's in-flight fallback", [](auto& f) {
+        f.owner.presentation(true, f.power); f.drain();
+        f.onMiss = [](QueueFixture& g) {
+            g.owner.presentation(true, g.power);
+            g.cue(L"DefaultOk"); g.advance();
+        };
+        f.cue(L"BasicNav"); f.cue(L"ShowModal"); f.drain();
+        return f.played({21}) && f.misses.size() == 2;
+    });
+    for (const bool cached : {false, true}) {
+        test(cached ? "a cached missing edge clears only the old navigation cooldown" :
+                      "a cold missing edge clears only the old navigation cooldown", [=](auto& f) {
+            if (cached) { f.owner.presentation(true, f.power); f.drain(); }
+            f.cue(L"BasicNav"); f.drain();
+            f.owner.presentation(true, f.power);
+            f.cue(L"DefaultOk");
+            if (f.busy()) f.drain();
+            return f.played({10, 21}) && f.misses.size() == 1;
+        });
+    }
+    test("a valid edge coalesces post-edge actions without reading them", [](auto& f) {
+        f.cue(L"DefaultOk");
+        f.owner.presentation(false, f.power);
+        f.cue(L"ShowModal"); f.cue(L"BasicNav"); f.drain();
+        return f.played({14}) && f.misses.empty();
+    });
+    test("a missing edge selects only post-edge actions from its pending batch", [](auto& f) {
+        f.cue(L"SliderUp");
+        f.owner.presentation(true, f.power);
+        f.cue(L"BasicNav"); f.cue(L"DefaultOk"); f.drain();
+        return f.played({21}) && f.misses.size() == 1;
+    });
+    test("a second edge does not inherit actions from the first window", [](auto& f) {
+        f.owner.presentation(false, f.power);
+        f.cue(L"DefaultOk");
+        f.owner.presentation(true, f.power);
+        f.cue(L"BasicNav"); f.drain();
+        return f.played({10}) && f.misses.size() == 1;
+    });
+    test("a stale edge cannot retire an action from the current window", [](auto& f) {
+        auto stale = f.power;
+        ++f.power.generation;
+        f.cue(L"DefaultOk"); f.owner.presentation(false, stale); f.drain();
+        return f.played({21}) && f.misses.empty();
+    });
+    test("a cached missing edge at rest starts no new worker", [](auto& f) {
+        f.owner.presentation(true, f.power); f.drain();
+        f.owner.presentation(true, f.power);
+        return f.played({}) && f.misses.size() == 1;
+    });
+    test("a silent window change clears an idle old cooldown without starting work", [](auto& f) {
+        f.cue(L"BasicNav"); f.drain();
+        f.owner.cancel();
+        if (!f.played({10})) return false;
+        f.cue(L"DefaultOk");
+        if (f.busy()) f.drain();
+        return f.played({10, 21}) && f.misses.empty();
+    });
+    test("a current window edge does not bypass audio device backoff", [](auto& f) {
+        f.seedDeviceBackoff();
+        f.owner.presentation(false, f.power);
+        f.drain();
+        if (!f.played({})) return false;
+        f.owner.cancel();
+        f.cue(L"DefaultOk");
+        if (f.busy()) f.drain();
+        if (!f.played({})) return false;
+        f.advance(2s); f.cue(L"DefaultOk"); f.drain();
+        return f.played({21}) && f.misses.empty();
     });
     std::cout << checks << " checks, " << failures << " failures\n";
     return failures ? 1 : 0;
