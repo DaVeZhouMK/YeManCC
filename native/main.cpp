@@ -69580,8 +69580,17 @@ static std::atomic<unsigned> g_desktopMouseGameLaunches{0};
 static std::atomic<ULONGLONG> g_desktopMouseGameProofAfterLaunch{0};
 static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
 static std::atomic<bool> g_desktopMouseCursorEvents{false};
+static std::atomic<bool> g_desktopMouseCursorDemand{false};
 static std::atomic<std::uint64_t> g_desktopMouseSafety{1};
 static ymcc::desktopMouse::RouteFacts g_desktopMouseRouteFacts;
+
+static bool desktopMouseSetCursorDemand(bool wanted) noexcept {
+    // Only the policy worker writes this, or shutdown after joining it.
+    if(g_desktopMouseCursorDemand.load(std::memory_order_relaxed)==wanted)return false;
+    g_desktopMouseCursorDemand.store(wanted,std::memory_order_release);
+    desktopMouseScheduleCursorHook();
+    return true;
+}
 
 static void desktopMouseRecordRouteFact(ymcc::desktopMouse::RouteFact fact) noexcept {
     if(g_domainLogEnabled[1].load(std::memory_order_relaxed))g_desktopMouseRouteFacts.record(fact);
@@ -69686,6 +69695,7 @@ static int desktopMouseSend(const ymcc::desktopMouse::Event& e) {
 static bool desktopMouseDisarm() {
     g_desktopMouseFocusResume={};
     g_desktopMouseFeeding.store(false,std::memory_order_release);
+    desktopMouseSetCursorDemand(false);
     g_desktopMouseCursorEpoch.fetch_add(1,std::memory_order_release);
     {std::lock_guard lock(g_desktopMouseSampleMx);g_desktopMouseInbox.clear();}
     g_desktopMousePowerCancellation.reset();
@@ -70050,6 +70060,8 @@ static DesktopCursorObservation* desktopMouseCursorVisibility(bool mayRead) {
     cache.newGesture|=now<cache.lastMove||now-cache.lastMove>125;
     cache.lastMove=now;
     if(!mayRead)return nullptr;
+    // First motion reads visibility even if the UI has not installed its hook.
+    cache.newGesture|=desktopMouseSetCursorDemand(true);
     const auto epoch=g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
     const bool confirmHidden=cache.observed.confirmHiddenAt&&now>=cache.observed.confirmHiddenAt;
     const ULONGLONG fallbackMs=cache.observed.state==DesktopCursor::Visible&&g_desktopMouseCursorEvents.load(std::memory_order_relaxed)?500:250;
@@ -70368,14 +70380,17 @@ static void desktopMousePump() {
                 now>=frame.tick&&now-started<InputSilenceLimitMs&&desktopMouseCurrent();
             g_desktopMouseReleaseOwed=!g_desktopMouseMapper.reset(desktopMouseSend);
             g_desktopMouseInputActive=resume&&!g_desktopMouseReleaseOwed;
+            if(!g_desktopMouseInputActive)desktopMouseSetCursorDemand(false);
             if(g_desktopMouseReleaseOwed)break;
             if(resume)g_desktopMouseMapper.resumePointer(*pointer,started);
             continue;
         }
         g_desktopMouseInputActive=frame.live&&(digital(frame.pad)||analog(frame.pad,p.deadzone));
+        if(!g_desktopMouseInputActive)desktopMouseSetCursorDemand(false);
         if(!g_desktopMouseMapper.frame(frame,p,c.pointerOnly,[&](const Event& e){return desktopMouseDispatch(e,frame);})){
             desktopMouseRecordRouteFact(RouteFact::MapperReset);
             g_desktopMouseInputActive=false;
+            desktopMouseSetCursorDemand(false);
             g_desktopMouseReleaseOwed=!g_desktopMouseMapper.reset(desktopMouseSend);
             if(g_desktopMouseReleaseOwed)break;
             // A neutral edge later in this batch may be the last sample offered
@@ -70830,7 +70845,8 @@ static json mousePolicyRelease() {
 static void mousePolicyGameContextChanged(){desktopMouseBoundary();g_mousePolicy.wake();steamControllerCursorSignal();}
 static void CALLBACK desktopMouseCursorEvent(HWINEVENTHOOK hook,DWORD,HWND,LONG object,LONG child,DWORD,DWORD) {
     if(object==OBJID_CURSOR&&child==CHILDID_SELF&&hook==g_mouseCursorHook&&
-       g_desktopMouseCursorEvents.load(std::memory_order_relaxed)&&g_desktopMouseFeeding.load(std::memory_order_relaxed))
+       g_desktopMouseCursorEvents.load(std::memory_order_relaxed)&&g_desktopMouseFeeding.load(std::memory_order_relaxed)&&
+       g_desktopMouseCursorDemand.load(std::memory_order_acquire))
         g_desktopMouseCursorEpoch.fetch_add(1,std::memory_order_release);
 }
 static void desktopMouseScheduleCursorHook() noexcept {
@@ -70842,7 +70858,8 @@ static void desktopMouseScheduleCursorHook() noexcept {
 static void desktopMouseReconcileCursorHook() noexcept {
     const bool wanted=g_desktopMouseCursorHookWindow.load(std::memory_order_acquire)&&
         !g_exitRequested.load(std::memory_order_acquire)&&g_desktopMouseBackendSelected.load(std::memory_order_acquire)&&
-        g_mousePolicyMode.load(std::memory_order_acquire)!=0;
+        g_mousePolicyMode.load(std::memory_order_acquire)!=0&&g_desktopMouseFeeding.load(std::memory_order_acquire)&&
+        g_desktopMouseCursorDemand.load(std::memory_order_acquire);
     if(wanted){
         if(!g_mouseCursorHook)
             g_mouseCursorHook=SetWinEventHook(EVENT_OBJECT_SHOW,EVENT_OBJECT_HIDE,nullptr,desktopMouseCursorEvent,0,0,WINEVENT_OUTOFCONTEXT);

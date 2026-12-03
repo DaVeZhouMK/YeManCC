@@ -7,7 +7,7 @@ assert.ok(out,'Expected output include path');
 const source=fs.readFileSync(new URL('../native/main.cpp',import.meta.url),'utf8');
 const get=name=>extract(source,name);
 const functions=['desktopMouseCursorEvent','desktopMouseScheduleCursorHook',
-  'desktopMouseReconcileCursorHook','selectMouseBackendLocked'].map(get);
+  'desktopMouseSetCursorDemand','desktopMouseReconcileCursorHook','selectMouseBackendLocked'].map(get);
 const message=source.match(/^#define WM_MOUSE_CURSOR_HOOK_RECONCILE \(WM_USER \+ \d+\)/m)?.[0];
 assert.ok(message);
 const ui=source.match(/case WM_MOUSE_CURSOR_HOOK_RECONCILE:[\s\S]+?return 0;/)?.[0];

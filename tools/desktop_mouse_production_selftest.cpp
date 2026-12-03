@@ -53,6 +53,9 @@ static std::shared_ptr<const NativeGameRulesSnapshot> g_gameRulesSnapshot;
 static bool nativeMonitorExcluded(const std::wstring& name){return name==L"system-excluded";}
 static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
 static std::atomic<bool> g_desktopMouseCursorEvents{true};
+static std::atomic<bool> g_desktopMouseCursorDemand{false};
+static unsigned cursorHookReconciles=0;
+static void desktopMouseScheduleCursorHook() noexcept {++cursorHookReconciles;}
 static std::atomic<std::uint64_t> g_desktopMouseSafety{1};
 static std::atomic<bool> g_domainLogEnabled[2]{};
 static ymcc::desktopMouse::RouteFacts g_desktopMouseRouteFacts;
@@ -390,6 +393,7 @@ int main(){
     verify(dispatch(click)==1&&dispatch(scroll)==1&&injected.size()==2,
         "Start11 may still receive intentional click and wheel");
     verify(cursorInfoReads==0,"Start11 positioning, clicks and wheel never query cursor visibility");
+    verify(!g_desktopMouseCursorDemand&&cursorHookReconciles==0,"Start11 never asks for the global cursor subscription");
     cursorFlags=CURSOR_SHOWING|CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
     hit=hwnd(99);
     verify(!dispatch(move)&&cursorWakePackets==0,"touch suppression cannot route a wake packet to a foreign game window");
@@ -677,6 +681,9 @@ int main(){
         const Event towardEdge{Event::Move,0,12,0};
         const auto edge=[&]{return desktopMouseDispatch(towardEdge,edgeFrame);};
         const auto beforeWake=cursorWakePackets,beforeMove=moves;
+        const auto beforeRequests=cursorHookReconciles;
+        desktopMouseSetCursorDemand(false);
+        g_desktopMouseCursorEvents=false; // The UI message may still be pending.
         cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
         hit=hwnd(99);
         verify(!edge()&&cursorWakePackets==beforeWake,"a foreign window at the clip edge still receives no wake");
@@ -685,6 +692,9 @@ int main(){
             "a clipped suppressed cursor gets a wake at the checked pixel even with no position change");
         verify(edge()&&edge()&&cursorWakePackets==beforeWake+1&&moves==beforeMove,
             "a held stick against the clip edge shares the existing wake rate limit without redundant positioning");
+        verify(g_desktopMouseCursorDemand&&cursorHookReconciles==beforeRequests+1,
+            "first eligible movement wakes the cursor without an installed observer and posts only once");
+        g_desktopMouseCursorEvents=true;
         cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
         verify(edge()&&cursorWakePackets==beforeWake+1&&moves==beforeMove,"a visible clipped cursor remains an output no-op");
         modeledTick=xboxFrame.tick;
@@ -965,7 +975,11 @@ int main(){
     verify(injected.size()==4&&injected.back().kind==Event::Up,"MSI binding retirement pays owned release without stale down");
     --g_msiMainSourceRevision;
     // Stable connected-neutral samples never notify the policy worker repeatedly.
+    desktopMouseSetCursorDemand(true);
+    const auto beforeNeutralReconcile=cursorHookReconciles;
     g_xinputPads[1].wButtons=0;read(3);desktopMousePump();
+    verify(!g_desktopMouseCursorDemand&&cursorHookReconciles==beforeNeutralReconcile+1&&g_desktopMouseFeeding,
+        "the existing neutral edge withdraws the visibility observer without retiring desktop routing");
     const auto beforeIdle=g_mousePolicy.samples;
     const auto beforeIdleClock=motionClockReads;
     const auto beforeIdleFacts=routeFacts();
@@ -974,6 +988,7 @@ int main(){
     verify(g_mousePolicy.samples==beforeIdle&&motionClockReads==beforeIdleClock,
         "qualified neutral sampler adds neither a wake nor a high-resolution clock read over 10000 frames");
     verify(routeFacts()==beforeIdleFacts,"detail records nothing for 10000 neutral frames");
+    verify(cursorHookReconciles==beforeNeutralReconcile+1,"10000 neutral frames do not post additional cursor reconciles");
     g_domainLogEnabled[1]=false;
 
     g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;
