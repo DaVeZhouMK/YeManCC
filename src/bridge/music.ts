@@ -244,23 +244,27 @@ function skipBroken(): void {
 
 // ── 音量控制 ──
 // setVolume：实时调音量（拖动 input 事件高频调用，不写盘）。
-export function setVolume(v: number): void {
+export function setVolume(v: number, unmute = true): void {
   const c = Math.max(0, Math.min(1, v));
   volume.value = c;
   audio.volume = c;
   // 调大音量时若处于静音态，自动解除（避免“拉了音量却没声”的困惑）。
-  if (c > 0 && audio.muted) {
+  if (unmute && c > 0 && audio.muted) {
     audio.muted = false;
     muted.value = false;
   }
 }
 
 // persistVolume：拖动结束（change 事件）落盘到 native 配置，避免高频同步写盘。
-export async function persistVolume(): Promise<void> {
+export async function persistVolume(): Promise<boolean> {
+  const requested = volume.value;
   try {
-    await musicApi.setVolume(volume.value);
+    const reply = await musicApi.setVolume(requested);
+    if (reply?.volume !== requested) throw new Error('音量保存回执不匹配');
+    return true;
   } catch (failure) {
     error.value = `音量保存失败：${(failure as Error).message}`;
+    return false;
   }
 }
 

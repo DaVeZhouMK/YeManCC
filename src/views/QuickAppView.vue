@@ -69,6 +69,7 @@ import {
 import InlineIcon from '@/components/InlineIcon.vue';
 import { getOptiDialogPlacement } from '@/components/optiDialogLayout';
 import Dropdown from '@/components/Dropdown.vue';
+import Slider from '@/components/Slider.vue';
 import QuickAppIcon from '@/components/QuickAppIcon.vue';
 import { createDefaultQuickApps } from '@/bridge/quickAppDefaults';
 import { quickAppIconKind, quickAppIconVariant } from '@/bridge/quickAppIcons';
@@ -1123,17 +1124,44 @@ async function toggleMusicMode(event: MouseEvent) {
   if (!modal || modal.contains(target)) sendKeyFeedback('DefaultOk', target, origin);
 }
 
+let musicMuteRevision = 0;
 function onMusicMute(event: MouseEvent) {
-  if (quickPageActive) feedbackOnChange(event, 'switch', !muted.value, () => muted.value, toggleMute);
+  if (!quickPageActive) return;
+  ++musicMuteRevision;
+  feedbackOnChange(event, 'switch', !muted.value, () => muted.value, toggleMute);
 }
 
-// ── 音量：拖动实时调（不落盘），松手落盘 ──
-function onVolumeInput(e: Event) {
-  const el = e.target as HTMLInputElement;
-  setVolume(Number(el.value) / 100);
+const musicVolumeSaving = ref(false);
+let musicVolumeStart: number | undefined;
+function beginMusicVolume() {
+  if (quickPageActive && !musicVolumeSaving.value && musicVolumeStart === undefined) musicVolumeStart = volume.value;
 }
-function onVolumeChange() {
-  persistVolume();
+function previewMusicVolume(value: number) {
+  if (musicVolumeStart !== undefined) setVolume(value / 100, false);
+}
+function cancelMusicVolume() {
+  const start = musicVolumeStart;
+  musicVolumeStart = undefined;
+  if (start !== undefined) setVolume(start, false);
+}
+async function commitMusicVolume(value: number) {
+  const start = musicVolumeStart;
+  if (start === undefined) return;
+  musicVolumeStart = undefined;
+  if (!quickPageActive || value === Math.round(start * 100)) {
+    setVolume(start, false);
+    return;
+  }
+  const muteRevision = musicMuteRevision;
+  const epoch = quickPageEpoch;
+  musicVolumeSaving.value = true;
+  try {
+    setVolume(value / 100, false);
+    if (!await persistVolume()) setVolume(start, false);
+    else if (quickPageActive && epoch === quickPageEpoch && muteRevision === musicMuteRevision) setVolume(value / 100);
+  } finally {
+    musicVolumeSaving.value = false;
+  }
 }
 
 onMounted(async () => {
@@ -1158,6 +1186,7 @@ onActivated(() => {
 onDeactivated(() => {
   quickPageActive = false;
   ++quickPageEpoch;
+  cancelMusicVolume();
   // 离开本页退订，停止轮询（避免后台空转 PowerShell）
   if (unsubGame) {
     unsubGame();
@@ -1171,6 +1200,7 @@ onDeactivated(() => {
 onUnmounted(() => {
   quickPageActive = false;
   ++quickPageEpoch;
+  cancelMusicVolume();
   if (unsubGame) {
     unsubGame();
     unsubGame = null;
@@ -1253,7 +1283,9 @@ onUnmounted(() => {
         </div>
         <div class="music-volume">
           <button class="vol-btn" role="switch" aria-label="音乐静音" :aria-checked="muted" data-key-feedback-own-cue @click="onMusicMute" :title="muted ? '取消静音' : '静音'"><InlineIcon :name="muted || volume === 0 ? 'mute' : 'volume'" /></button>
-          <input class="vol-slider" type="range" min="0" max="100" step="1" :value="Math.round(volume * 100)" @input="onVolumeInput" @change="onVolumeChange" />
+          <div class="vol-slider" data-gp-slider-draft @gp:slider-edit-start="beginMusicVolume" @gp:slider-edit-cancel="cancelMusicVolume">
+            <Slider aria-label="音乐音量" :model-value="Math.round(volume * 100)" :accelerate="false" :disabled="musicVolumeSaving" @update:model-value="previewMusicVolume" @commit="commitMusicVolume"/>
+          </div>
           <span class="vol-num">{{ Math.round(volume * 100) }}%</span>
         </div>
         <div class="music-actions">
@@ -2042,13 +2074,6 @@ onUnmounted(() => {
 .vol-slider {
   flex: 1 1 auto;
   min-width: 0;
-  accent-color: var(--accent);
-  height: 4px;
-  cursor: pointer;
-}
-.vol-slider:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 3px;
 }
 .vol-num {
   flex: 0 0 auto;

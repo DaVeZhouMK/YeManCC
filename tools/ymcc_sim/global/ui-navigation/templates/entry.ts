@@ -14,7 +14,7 @@ import * as updater from '@/bridge/updateManager';
 import * as predownload from '@/bridge/updatePredownload';
 (window as any).__predownload=predownload;
 import {emitNativeEvent,on} from '@/bridge/ipc';
-import { bindKeyFeedbackDocument, readKeyFeedback } from '@/bridge/keyFeedback';
+import { bindKeyFeedbackDocument, publishKeyFeedbackSettings, readKeyFeedback } from '@/bridge/keyFeedback';
 import { getSharedPowerLifecycle, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { gamepadSerialPending } from '@/gamepad/serial';
 import { loadRadialSettings, saveRadialSettings } from '@/radial/settings';
@@ -29,6 +29,7 @@ if (new URLSearchParams(location.search).get('sectionFeedback') === '1') {
  const offConfirm=on('keyFeedback.confirm',value=>confirms.push(value));
  window.addEventListener('pagehide',()=>{offSound();offPolicy();offConfirm();},{once:true});
  preview.__sectionFeedback={sounds,policies,confirms,pending:gamepadSerialPending,
+  setSound:(sound:boolean)=>publishKeyFeedbackSettings(readKeyFeedback({sound})),
   startWallpaperDownloads:()=>window.addEventListener('pagehide',gameMediaDownloads.start(),{once:true}),
   radialSettings:loadRadialSettings,
   concurrentRadialEdit:async()=>{const saved=await loadRadialSettings();return saveRadialSettings(saved.revision,{...saved,feedback:!saved.feedback});},

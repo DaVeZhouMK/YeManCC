@@ -341,6 +341,14 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='dialog.openFile')return fixture().selectedBackground||null;
  if(cmd==='dialog.openFolder'&&fixture().musicFeedback)return 'C:/fixture/music';
  if(cmd==='music.setFolder'&&fixture().musicFeedback)return {enabled:true,folder:args.folder,baseUrl:'https://music-assets.invalid/',reloadRecommended:false,volume:0.8,mode:'sequential'};
+ if(cmd==='music.setVolume'&&fixture().musicFeedback){
+  const m=fixture().musicFeedback;
+  const reply=m.volumeReply;
+  m.volumeWrites?.push(args.volume);
+  if(m.holdVolume) await new Promise<void>(resolve=>{m.releaseVolume=resolve;});
+  if(reply==='denied')throw Error('Fixture rejected music volume');
+  return {volume:reply==='mismatch'?0.8:args.volume};
+ }
  if(cmd==='music.setMode'&&fixture().musicFeedback){
   const m=fixture().musicFeedback,reply=m.reply;
   m.calls.push(args.mode);

@@ -1588,7 +1588,7 @@ async function musicControlsFeedback(page,input,expected){
   const mode=page.locator('.music-btn.mode');
   const next=page.getByTitle('下一首',{exact:true});
   const mute=page.locator('.vol-btn');
-  const slider=page.locator('.vol-slider');
+  const slider=page.locator('input.vol-slider,.vol-slider input[type=range]');
   const calls=()=>page.evaluate(()=>window.__fixture.musicFeedback.calls);
   const held=()=>page.waitForFunction(()=>typeof window.__fixture.musicFeedback.release==='function');
   const release=()=>page.evaluate(()=>window.__fixture.musicFeedback.release());
@@ -1625,7 +1625,9 @@ async function musicControlsFeedback(page,input,expected){
   assert.deepEqual(await calls(),['random','sequential','sequential','sequential','random','sequential']);
 
   // Zero volume is a slider value, not the independent mute flag.
+  await slider.focus();await input('confirm');
   await slider.evaluate(el=>{el.value='0';el.dispatchEvent(new Event('input',{bubbles:true}));});
+  await input('confirm');
   assert.equal(await mute.getAttribute('aria-checked'),'false');
   await slider.focus();assert.deepEqual(await input('nav-left'),expected('BasicNav'));
   assert.equal(await mute.evaluate(el=>document.activeElement===el),true);
@@ -1638,9 +1640,68 @@ async function musicControlsFeedback(page,input,expected){
   assert.equal(await mute.getAttribute('aria-checked'),'true');assert.deepEqual(await sounds(),[],'Synthetic click is silent');
   assert.equal(await page.evaluate(()=>window.__fixture.musicFeedback.saved),'sequential');
 }
+async function musicVolumeFeedback(page,input,expected){
+  await page.evaluate(()=>{window.__fixture.musicFeedback={volumeWrites:[],volumeReply:'accepted'};});
+  await page.locator('.music-folder-btn').tap();
+  const mute=page.getByRole('switch',{name:'音乐静音'});
+  const slider=page.locator('input.vol-slider,.vol-slider input[type=range]');
+  const writes=()=>page.evaluate(()=>window.__fixture.musicFeedback.volumeWrites);
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds);
+  await slider.waitFor();assert.equal(await slider.inputValue(),'80');
+  await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const bounds=await slider.boundingBox();
+  await slider.tap({position:{x:Math.round(bounds.width*0.45),y:Math.floor(bounds.height/2)}});
+  assert.deepEqual(await sounds(),expected('SliderDown'),'A real touch adjustment needs exactly one slider cue');
+  const value=Number(await slider.inputValue());assert(value>0&&value<80);
+  assert.deepEqual(await writes(),[value/100]);
+  await mute.focus();assert.deepEqual(await input('confirm'),expected('ToggleOn'));
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await slider.evaluate(el=>el===document.activeElement),true);
+  await input('confirm');assert.deepEqual(await input('nav-right'),expected('SliderUp'));
+  assert.equal(await slider.inputValue(),String(value+1));
+  assert.equal(await mute.getAttribute('aria-checked'),'true','Preview cannot unmute the music');
+  assert.deepEqual(await input('back'),[]);
+  assert.equal(await slider.inputValue(),String(value));
+  assert.deepEqual(await writes(),[value/100]);
+  assert.equal(await mute.getAttribute('aria-checked'),'true');
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.deepEqual(await writes(),[value/100],'Unchanged confirmation is not a save');
+  for(const reply of ['denied','mismatch','accepted']){
+    await page.evaluate(reply=>{window.__fixture.musicFeedback.volumeReply=reply;},reply);
+    await slider.focus();await input('confirm');
+    assert.deepEqual(await input('nav-right'),expected('SliderUp'));
+    assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+    await page.waitForFunction(()=>!document.querySelector('.vol-slider input').disabled);
+    assert.equal(await slider.inputValue(),String(reply==='accepted'?value+1:value));
+    assert.equal(await mute.getAttribute('aria-checked'),reply==='accepted'?'false':'true');
+    assert.deepEqual(await sounds(),expected('DefaultOk'),'Persistence never adds another cue');
+  }
+  assert.deepEqual(await writes(),[value/100,...Array(3).fill((value+1)/100)]);
+  await page.evaluate(()=>{window.__fixture.musicFeedback.holdVolume=true;});
+  await slider.focus();await input('confirm');await input('nav-right');await input('confirm');
+  await page.waitForFunction(()=>typeof window.__fixture.musicFeedback.releaseVolume==='function');
+  assert.equal(await slider.isEnabled(),false);
+  await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  await mute.tap();assert.deepEqual(await sounds(),expected('ToggleOn'));
+  await page.evaluate(()=>window.__fixture.musicFeedback.releaseVolume());
+  await slider.waitFor();await page.waitForFunction(()=>!document.querySelector('.vol-slider input').disabled);
+  assert.equal(await mute.getAttribute('aria-checked'),'true','A later explicit mute survives the volume receipt');
+  assert.equal(await slider.inputValue(),String(value+2));
+  assert.deepEqual(await sounds(),expected('ToggleOn'));
+  await page.evaluate(()=>{window.__fixture.musicFeedback.holdVolume=false;window.__sectionFeedback.setSound(false);});
+  assert.deepEqual(await input('nav-right'),[]);
+  assert.equal(await slider.evaluate(el=>el===document.activeElement),true);
+  for(const action of ['confirm','nav-right','confirm'])assert.deepEqual(await input(action),[]);
+  await page.waitForFunction(()=>!document.querySelector('.vol-slider input').disabled);
+  assert.equal(await slider.inputValue(),String(value+3),'Disabling feedback does not change the volume operation');
+  assert.deepEqual(await writes(),[value/100,...Array(3).fill((value+1)/100),(value+2)/100,(value+3)/100]);
+  assert.deepEqual(await input('nav-left'),[]);
+  assert.equal(await mute.evaluate(el=>el===document.activeElement),true);
+}
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music']]){
+  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music'],['/quick','music-volume']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -1697,6 +1758,7 @@ try{
         else if(mode==='scanner')await valueScannerFeedback(page,input,expected);
         else if(mode==='opti')await optiPickerFeedback(page,input,expected);
         else if(mode==='music')await musicControlsFeedback(page,input,expected);
+        else if(mode==='music-volume')await musicVolumeFeedback(page,input,expected);
         else if(mode==='simulation')await performanceSimulationFeedback(page,input,expected);
         else await profileRemovalFeedback(page,input,expected,trigger);
         assert.deepEqual(errors,[]);
