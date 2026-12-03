@@ -70,9 +70,11 @@ async function load() {
   finally { if (!disposed) busy.value = false; }
 }
 const editorOpener = ref<HTMLElement | null>(null);
-async function openEditor() {
+const editorFeedback = ref<KeyFeedbackScope | null>(null);
+async function openEditor(event: MouseEvent) {
   if (!documentState.value || busy.value) return;
-  editorOpener.value = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  editorOpener.value = event.currentTarget as HTMLElement;
+  editorFeedback.value = captureKeyFeedbackPopupActivation(event);
   editorError.value = ''; reloadAvailable.value = false;
   if (editorMounted.value) { editor.value = true; return; }
   busy.value = true;
@@ -273,7 +275,7 @@ function revealOverviewTop() {
         </div>
         <div class="boot-main-image"><BootModePreview :mode="selected" :active="!editor && !modalOpen"/><header class="boot-mode-caption"><strong>{{selected==='steam'?'Steam 大屏':selected==='xbox-steam'?'Steam 大屏 · Xbox全屏':BOOT_MODE_LABELS[selected]}}</strong></header></div>
         <div class="boot-panel-actions">
-          <button :disabled="busy || !documentState" @click="openEditor">{{ retainedDirty ? '继续编辑' : '编辑配置' }}</button>
+          <button :disabled="busy || !documentState" data-key-feedback-own-cue @click="openEditor">{{ retainedDirty ? '继续编辑' : '编辑配置' }}</button>
           <button class="primary" :disabled="busy || !documentState" data-key-feedback-own-cue @click="requestBoot">设为开机模式</button>
           
         </div>
@@ -283,7 +285,7 @@ function revealOverviewTop() {
         </div>
         <button v-if="!busy && (!documentState || reloadAvailable)" class="boot-panel-reload" @click="load">重新读取</button>
     </div>
-    <BootModeWorkbench v-if="editorMounted && documentState" :document="documentState" :baseline="baseline" :active="editor" :initial-mode="selected" :return-focus="editorOpener" :support="support" :apps="apps" :saving="busy" :save-receipt="saveReceipt" :error="editorError" :external-modal="appDialog" @category-change="readEditorCategory" @save="save" @close="closeEditor" @minimize="minimize" @shared-apps="sharedApps"/>
+    <BootModeWorkbench v-if="editorMounted && documentState" :document="documentState" :baseline="baseline" :active="editor" :initial-mode="selected" :return-focus="editorOpener" :open-feedback="editorFeedback" :support="support" :apps="apps" :saving="busy" :save-receipt="saveReceipt" :error="editorError" :external-modal="appDialog" @category-change="readEditorCategory" @save="save" @close="closeEditor" @minimize="minimize" @shared-apps="sharedApps"/>
     <Teleport to="body">
       <div v-if="modalOpen" ref="dialog" class="boot-notice-overlay" :data-gp-modal="appDialog ? 'boot-mode-apps' : 'boot-mode-connection'" data-gp-scope="boot-mode-notice" data-gp-spatial="nearest" role="dialog" aria-modal="true" :aria-label="appDialog ? '全局快捷应用库' : '连接状态'">
         <div v-if="connections"><h2>连接状态</h2><p>Steam 连接尚未确认；仍可保存为开机模式。</p><div v-for="row in connections" :key="row.label" class="boot-connection"><strong>{{ row.label }}</strong><span>{{ row.detail || (row.connected ? '已连接' : '未连接或尚未确认') }}</span></div><label class="boot-mute"><input :checked="mute" type="checkbox" data-key-feedback-own-cue @click="toggleMute">本次不再提示</label><div class="boot-dialog-actions"><button :disabled="busy" data-key-feedback-own-cue @click="cancelNotice">返回</button><button class="primary" :disabled="busy" data-key-feedback-own-cue @click="continueConnection">仍保存开机模式</button></div></div>

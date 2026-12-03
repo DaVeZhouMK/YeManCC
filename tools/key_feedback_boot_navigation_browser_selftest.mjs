@@ -32,9 +32,7 @@ try {
     page.on('pageerror', error => errors.push(error.message));
     await page.route('**/*', route => route.request().url().startsWith(origin+'/') || route.request().url().startsWith('data:') ? route.continue() : route.abort());
     await page.goto(origin+'/');
-    await page.getByRole('button',{name:'编辑配置',exact:true}).click();
     const workbench = page.locator('.boot-workbench');
-    await workbench.waitFor();
     await page.evaluate(() => window.__bootFeedback.start());
     await page.waitForFunction(() => window.__bootFeedback.ready());
 
@@ -50,6 +48,105 @@ try {
       assert.deepEqual(requests, expected ? [{cue:expected,document:'boot-feedback',power:[2,0,0]}] : [], `${height} ${label}`);
     }
     const action=(key,expected)=>expects(()=>page.evaluate(key=>window.__bootFeedback.command(key),key),expected,key);
+    const open=page.getByRole('button',{name:'编辑配置',exact:true});
+    const saved=()=>page.evaluate(()=>structuredClone(window.__bootMemory.document));
+    const saves=()=>page.evaluate(()=>window.__bootMemory.calls.filter(call=>call.op==='save').length);
+    const fixture=update=>page.evaluate(update=>Object.assign(window.__bootMemory,update),update);
+    const release=async name=>{
+      await page.waitForFunction(name=>typeof window.__bootMemory[name]==='function',name);
+      await page.evaluate(name=>window.__bootMemory[name](),name);
+    };
+    await fixture({holdNextEditorRead:true});
+    await focus(open);
+    await action('confirm',null);
+    assert.equal(await workbench.count(),0);
+    await expects(()=>release('releaseEditorRead'),'ShowModal','workbench opens only after readback and presentation');
+    await workbench.waitFor();
+
+    const restore=workbench.getByRole('button',{name:'恢复预设',exact:true});
+    const dialog=page.getByRole('dialog',{name:'确认更改',exact:true});
+    const close=workbench.locator('[data-boot-close]');
+    const save=workbench.getByRole('button',{name:'保存预设',exact:true});
+    const tdp=workbench.locator('[data-field="performance.controls.ac.tdp"] input');
+    async function changeDraft() {
+      const before=await tdp.inputValue();
+      await focus(tdp);
+      await action('confirm','DefaultOk');
+      await action('nav-right','SliderUp');
+      await action('confirm','DefaultOk');
+      assert.notEqual(await tdp.inputValue(),before);
+    }
+    await focus(restore);
+    await action('confirm','ShowModal');
+    await action('back','HideModal');
+    assert.equal(await active(restore),true);
+    await changeDraft();
+    await action('back','ShowModal');
+    assert.match(await dialog.textContent(),/放弃未保存/);
+    await expects(()=>dialog.getByRole('button',{name:'继续编辑'}).tap(),'HideModal','touch cancels discard');
+    assert.deepEqual(await saved(),baseline);
+    await focus(restore);
+    await action('confirm','ShowModal');
+    await focus(dialog.getByRole('button',{name:'确认',exact:true}));
+    await action('confirm','DefaultOk');
+    assert.equal(await dialog.count(),0);
+    assert.equal(await save.isDisabled(),true);
+    assert.deepEqual(await saved(),baseline);
+    assert.equal(await saves(),0);
+    cases.push({height,path:'workbench: held entry, restore, canceled discard, focus and draft-only confirmation'});
+
+    await changeDraft();
+    await fixture({holdNextSave:true,failNextSave:true});
+    await focus(save);
+    await action('confirm',null);
+    await expects(()=>release('releaseSave'),null,'failed persistence does not confirm');
+    assert.match(await workbench.getByRole('alert').textContent(),/fixture save failure/);
+    assert.deepEqual(await saved(),baseline);
+    await action('back','ShowModal');
+    await focus(dialog.getByRole('button',{name:'放弃并返回'}));
+    await action('confirm','DefaultOk');
+    assert.equal(await workbench.count(),0);
+    assert.equal(await active(open),true);
+    assert.deepEqual(await saved(),baseline);
+    await action('confirm','ShowModal');
+    const minimize=workbench.getByRole('button',{name:'收回',exact:true});
+    await expects(()=>minimize.tap(),'HideModal','touch minimizes the workbench');
+    assert.equal(await workbench.count(),0);
+    assert.equal(await active(open),true);
+    await action('confirm','ShowModal');
+
+    const gyro=workbench.locator('[data-boot-category="input"]');
+    await gyro.tap();
+    const warning=workbench.locator('[data-boot-module="gyro"] .boot-support');
+    const support=page.getByRole('dialog',{name:'设备兼容性',exact:true});
+    await focus(warning);
+    await action('confirm','ShowModal');
+    await expects(()=>support.getByRole('button',{name:'继续设置'}).tap(),'HideModal','touch closes support notice');
+    assert.equal(await active(warning),true);
+    await workbench.locator('[data-boot-category="performance"]').tap();
+    await changeDraft();
+    await fixture({holdNextSave:true});
+    await focus(save);
+    await action('confirm',null);
+    await expects(()=>release('releaseSave'),'DefaultOk','save receipt confirms exactly once');
+    assert.equal((await saved()).revision,baseline.revision+1);
+    await changeDraft();
+    await fixture({holdNextSave:true});
+    await focus(save);
+    await action('confirm',null);
+    await page.evaluate(()=>{window.__bootFeedback.sound(false);window.__bootFeedback.sound(true);});
+    await expects(()=>release('releaseSave'),null,'mute cycle cannot renew a pending save cue');
+    assert.equal((await saved()).revision,baseline.revision+2);
+    assert.equal(await saves(),3);
+    await focus(close);
+    // Clean close after the mute cycle cannot reuse the earlier presentation.
+    await action('back',null);
+    assert.equal(await active(open),true);
+    await action('confirm','ShowModal');
+    await action('back','HideModal');
+    await action('confirm','ShowModal');
+    cases.push({height,path:'workbench: failure, discard, touch minimize, support, accepted save, muted acknowledgement, clean B'});
+    const edited=await saved();
 
     const category = name => workbench.locator(`[data-boot-category="${name}"]`);
     await category('input').click();
@@ -72,7 +169,7 @@ try {
     await action('confirm','InnerTabs'); assert.equal(await dc.getAttribute('aria-pressed'),'true');
     await action('nav-left','BasicNav'); assert.equal(await active(ac),true);
     await action('confirm','InnerTabs'); assert.equal(await ac.getAttribute('aria-pressed'),'true');
-    assert.deepEqual(await page.evaluate(()=>window.__bootMemory.document),baseline);
+    assert.deepEqual(await saved(),edited);
     cases.push({height, path:'AC/DC forward and reverse; A switches only the draft view'});
 
     await category('optimization').tap();
@@ -106,7 +203,7 @@ try {
     await action('confirm','DefaultOk');
     assert.equal(await library.count(),0);
     assert.equal(await page.evaluate(()=>window.__bootMemory.apps.filter(app=>app.name==='Fixture App').length),1);
-    assert.deepEqual(await page.evaluate(()=>window.__bootMemory.document),baseline,'Adding to the app library must not select a boot mode');
+    assert.deepEqual(await saved(),edited,'Adding to the app library must not select a boot mode');
     cases.push({height,path:'shared app modal: trusted A and touch, silent programmatic path, conflict, matching success'});
 
     await workbench.locator('[data-boot-close]').tap();
@@ -139,6 +236,43 @@ try {
     assert.equal(await notice.count(),0);
     assert.equal(await writes(),count+2);
     cases.push({height,path:'fixture-only disconnected branch: no save on close, switch sounds, one save cue without close cue'});
+
+    await focus(open);
+    await action('confirm','ShowModal');
+    await changeDraft();
+    await fixture({holdNextSave:true});
+    await focus(save);
+    await action('confirm',null);
+    const concurrentBefore=await saved();
+    await page.evaluate(()=>window.__bootMemory.replaceInputAtSameRevision());
+    const concurrentAfter=await saved();
+    assert.equal(concurrentAfter.revision,concurrentBefore.revision);
+    assert.notDeepEqual(concurrentAfter.global.input,concurrentBefore.global.input);
+    const tdpDraft=await tdp.inputValue();
+    await expects(()=>release('releaseSave'),null,'same-revision concurrent change is not a successful save');
+    assert.match(await workbench.getByRole('alert').textContent(),/fixture revision conflict/);
+    assert.equal(await tdp.inputValue(),tdpDraft);
+    assert.deepEqual(await saved(),concurrentAfter);
+    await action('back','ShowModal');
+    await focus(dialog.getByRole('button',{name:'放弃并返回'}));
+    await action('confirm','DefaultOk');
+    assert.deepEqual(await saved(),concurrentAfter);
+    cases.push({height,path:'actual workbench keeps its draft and does not confirm a same-revision external conflict'});
+
+    await focus(open);
+    await action('confirm','ShowModal');
+    await expects(()=>workbench.locator('[data-preview-mode="xbox"]').tap(),'InnerTabs','Xbox editor tab');
+    const row=workbench.locator('[data-boot-module="performance"] .boot-scope');
+    const own=row.getByRole('button',{name:'模式单独设置'}), inherit=row.getByRole('button',{name:'跟随全局'});
+    const wasOwn=(await own.getAttribute('aria-pressed'))==='true';
+    await focus(wasOwn?own:inherit);
+    await action('confirm',null);
+    await action(wasOwn?'nav-left':'nav-right','BasicNav');
+    assert.equal(await active(wasOwn?inherit:own),true);
+    await action('confirm',wasOwn?'ToggleOff':'ToggleOn');
+    await expects(()=>(wasOwn?own:inherit).tap(),wasOwn?'ToggleOn':'ToggleOff','touch uses the same scope cue');
+    assert.deepEqual(await saved(),concurrentAfter,'scope only changes the draft before save');
+    cases.push({height,path:'scope controls: directional reachability, no-op silence, matching A and touch cues, draft only'});
     await page.close();
   }
   assert.deepEqual(errors,[]);
