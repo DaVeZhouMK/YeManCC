@@ -495,6 +495,39 @@ int main(){
         cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
         modeledTick=xboxFrame.tick;
     }
+    {
+        auto retry=xboxFrame;
+        verify(deckProof(DeckState::Clear,2630),"renew qualification for the visibility retry case");
+        retry.tick=modeledTick=2630;
+        cursor={-400,30};cursorFlags=0;++g_desktopMouseCursorEpoch;
+        const auto step=[&](ULONGLONG elapsed=0){retry.tick=modeledTick+=elapsed;return desktopMouseDispatch(move,retry);};
+        const auto attempts=cursorWakeAttempts,packets=cursorWakePackets;
+        auto beforeMove=moves;
+        cursorWakeSucceeds=false;
+        verify(step()&&moves==beforeMove+1&&cursorWakeAttempts==attempts+1&&cursorWakePackets==packets,
+            "failed hidden wake still positions the pointer");
+        cursorWakeSucceeds=true;
+        verify(step(16)&&cursorWakeAttempts==attempts+1,"failed wake does not bypass the shared cooldown");
+        guiFlags=GUI_INMENUMODE;
+        verify(step(109)&&cursorWakeAttempts==attempts+1,"a pending retry cannot emit a packet into a menu");
+        guiFlags=0;
+        beforeMove=moves;
+        verify(step(16)&&moves==beforeMove&&cursorWakeAttempts==attempts+2&&cursorWakePackets==packets+1,
+            "ordinary hidden cursor can retry after a failed request without restarting the gesture");
+        verify(step(64)&&step(64)&&cursorWakeAttempts==attempts+2,"successful retry ends wake requests for this hidden episode");
+
+        cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+        verify(step(16)&&cursorWakeAttempts==attempts+2,"visibility change does not emit a wake packet");
+        cursorFlags=0;++g_desktopMouseCursorEpoch;cursorWakeSucceeds=false;
+        beforeMove=moves;
+        verify(step(16)&&step(64)&&step(61)&&cursorWakeAttempts==attempts+4&&moves==beforeMove+3,
+            "next hidden episode may make two attempts while preserving checked position on failure");
+        verify(step(64)&&step(61)&&cursorWakeAttempts==attempts+4&&cursorWakePackets==packets+1&&moves==beforeMove+5,
+            "unchanged ordinary hiding stops after two failures even when the cooldown elapses");
+        cursorWakeSucceeds=true;cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+        modeledTick=xboxFrame.tick;
+        verify(deckProof(DeckState::Clear,modeledTick),"restore qualification after the visibility retry case");
+    }
     verify(dispatch(key)==1&&injected.back().action==Backspace,"known shell focus receives configured keys");
     ++g_desktopMouseBoundary;
     verify(!dispatch(click)&&dispatch({Event::Up,LeftClick})==1&&injected.back().kind==Event::Up,

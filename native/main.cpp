@@ -69917,7 +69917,7 @@ static bool desktopMouseSourceCurrent(const ymcc::desktopMouse::Frame& frame) {
 enum class DesktopCursor { Unknown, Visible, Hidden, Suppressed };
 struct DesktopCursorObservation {
     DesktopCursor state=DesktopCursor::Unknown;
-    bool hiddenWakeAttempted=false;
+    unsigned hiddenWakeRemaining=2;
 };
 static DesktopCursorObservation& desktopMouseCursorVisibility() {
     struct Cache {std::uint64_t epoch=0;ULONGLONG checkedAt=0,lastMove=0;DesktopCursorObservation observed;};
@@ -69931,20 +69931,21 @@ static DesktopCursorObservation& desktopMouseCursorVisibility() {
         const auto state=!GetCursorInfo(&cursorInfo)?DesktopCursor::Unknown:
             (cursorInfo.flags&CURSOR_SUPPRESSED)?DesktopCursor::Suppressed:
             (cursorInfo.flags&CURSOR_SHOWING)?DesktopCursor::Visible:DesktopCursor::Hidden;
-        if(newGesture||state!=cache.observed.state)cache.observed={state,false};
+        if(newGesture||state!=cache.observed.state)cache.observed={state};
         cache.epoch=epoch;cache.checkedAt=now;
     }
     cache.lastMove=now;
     return cache.observed;
 }
 
-static bool desktopMouseWakeCursor(POINT target,bool* hiddenWakeAttempted) {
+static bool desktopMouseWakeCursor(POINT target,unsigned* hiddenWakeRemaining) {
     static ULONGLONG nextAttempt=0; // active motion only
     const auto now=GetTickCount64();
     if(now<nextAttempt)return false;
     nextAttempt=now+125;
-    // A deferred wake has not used the hidden episode's one attempt.
-    if(hiddenWakeAttempted)*hiddenWakeAttempted=true;
+    // The caller supplies a positive budget only for ordinary hiding.
+    // A cooldown deferral does not consume it; submission ends the episode.
+    if(hiddenWakeRemaining)--*hiddenWakeRemaining;
     // A real mouse-input packet lets Windows leave touch suppression. Use the
     // center of the checked pixel's absolute bucket, including on left monitors.
     const auto normalized=[](LONG point,int origin,int span,LONG& value){
@@ -69958,6 +69959,7 @@ static bool desktopMouseWakeCursor(POINT target,bool* hiddenWakeAttempted) {
        !normalized(target.y,GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN),input.mi.dy))return false;
     input.mi.dwFlags=MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK;
     if(SendInput(1,&input,sizeof(input))!=1)return false;
+    if(hiddenWakeRemaining)*hiddenWakeRemaining=0;
     g_desktopMouseCursorEpoch.fetch_add(1,std::memory_order_release);
     return true;
 }
@@ -70019,15 +70021,15 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     }
     if(!desktopMouseCurrent()||!frame.fresh(GetTickCount64())||!desktopMouseSourceCurrent(frame))return 0;
     if(move){
-        // Ordinary hiding may be intentional. Try once per visibility episode/gesture.
-        const bool hiddenWake=cursorObservation->state==DesktopCursor::Hidden&&!cursorObservation->hiddenWakeAttempted;
+        // After a failed request, allow one more attempt while the gesture lasts.
+        const bool hiddenWake=cursorObservation->state==DesktopCursor::Hidden&&cursorObservation->hiddenWakeRemaining;
         // Visibility is only needed for the extra wake packet. Positioning
         // still uses the live routing checks. Menus and drags never get a wake.
         if((hiddenWake||cursorObservation->state==DesktopCursor::Suppressed)&&ownedHit&&!c.pointerOnly&&!gui.hwndCapture&&
            !(gui.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))&&
            !g_desktopMouseMapper.pointerButtonHeld()&&
            cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire)&&
-           desktopMouseWakeCursor(target,hiddenWake?&cursorObservation->hiddenWakeAttempted:nullptr))return 1;
+           desktopMouseWakeCursor(target,hiddenWake?&cursorObservation->hiddenWakeRemaining:nullptr))return 1;
         if(target.x==start.x&&target.y==start.y)return 1;
         return SetCursorPos(target.x,target.y)?1:0;
     }
