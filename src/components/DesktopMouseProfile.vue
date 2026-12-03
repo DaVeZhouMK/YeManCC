@@ -4,6 +4,7 @@ import Dropdown from './Dropdown.vue';
 import Slider from './Slider.vue';
 import InlineIcon from './InlineIcon.vue';
 import { desktopMouseProfile, mouseActions, mouseButtons, mousePresetNames, mouseSticks, type DesktopMouseProfile } from '@/bridge/desktopMouseProfile';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
@@ -18,6 +19,7 @@ const error = ref('');
 const editButton = ref<HTMLElement>();
 const cancelButton = ref<HTMLElement>();
 const dialog = ref<HTMLElement>();
+const feedback = createPopupKeyFeedback();
 const layer = ref<0|1>(0);
 let sliderDraft: {key:'speed'|'deadzone'; value:number}|undefined;
 const clone = (p:DesktopMouseProfile) => ({...p,buttons:[...p.buttons],alternate:[...p.alternate]});
@@ -64,11 +66,27 @@ async function save(profile:DesktopMouseProfile,closeAfter=false){
   finally{if(alive)busy.value=false;}
 }
 function preset(value:string|number){const p=presets.value[Number(value)];if(p&&p.preset!==current.value?.preset)void save(clone(p));}
-function open(){if(!current.value)return;error.value='';layer.value=0;draft.value=clone(current.value);void nextTick(()=>focusGamepadElement(cancelButton.value));}
-function close(){draft.value=undefined;sliderDraft=undefined;void nextTick(()=>focusGamepadElement(editButton.value));}
+function open(event:MouseEvent){
+  if(!current.value||draft.value||props.disabled||busy.value)return;
+  const origin=captureKeyFeedbackPopupActivation(event);
+  error.value='';layer.value=0;draft.value=clone(current.value);
+  const opened=draft.value;
+  void nextTick(()=>{
+    if(!alive||draft.value!==opened)return;
+    feedback.show(dialog.value??null,origin);
+    focusGamepadElement(cancelButton.value);
+  });
+}
+function close(origin:KeyFeedbackScope|null=null){
+  feedback.close(origin!==null,origin);
+  draft.value=undefined;sliderDraft=undefined;
+  void nextTick(()=>focusGamepadElement(editButton.value));
+}
+function cancel(event:MouseEvent){if(!busy.value)close(captureKeyFeedbackPopupActivation(event));}
 function back(event:Event){
   if(!draft.value||event.defaultPrevented||!dialog.value?.getClientRects().length||document.querySelector('.dd-open'))return;
-  event.preventDefault();if(!busy.value)close();
+  event.preventDefault();
+  if(!busy.value)close(event instanceof KeyboardEvent?captureKeyFeedbackActivationPower(event):captureKeyFeedbackGamepadPower());
 }
 function buttonValue(index:number){return draft.value?.[layer.value?'alternate':'buttons'][index]??0;}
 function changeButton(index:number,value:string|number){if(draft.value)draft.value[layer.value?'alternate':'buttons'][index]=Number(value);}
@@ -84,6 +102,7 @@ watch(()=>!!draft.value,open=>{
 onMounted(()=>{void refresh();window.addEventListener('ipc:gamepad-back',back);});
 onBeforeUnmount(()=>{
   alive=false;
+  feedback.close(false);
   releaseBackgroundHold?.();releaseBackgroundHold=undefined;
   reconcileWidth();
   window.removeEventListener('ipc:gamepad-back',back);
@@ -94,13 +113,13 @@ onBeforeUnmount(()=>{
   <div class="profile" data-desktop-mouse-profile>
     <span>配置</span>
     <Dropdown :model-value="current?.preset ?? -1" :options="options" aria-label="鼠标配置" :disabled="disabled || busy || !current" @change="preset" />
-    <button ref="editButton" class="profile-action control-button" type="button" :disabled="disabled || busy || !current" @click="open">编辑配置</button>
+    <button ref="editButton" class="profile-action control-button" type="button" :disabled="disabled || busy || !current" data-key-feedback-own-cue @click="open">编辑配置</button>
     <p v-if="error && !draft" class="error" role="alert">{{error}} <button v-if="!current" class="profile-action control-button" type="button" :disabled="disabled || busy" @click="refresh">重试</button></p>
   </div>
   <Teleport to="body">
     <div v-if="draft" class="editor-backdrop">
       <section ref="dialog" class="editor" role="dialog" aria-modal="true" aria-label="编辑 YMCC 鼠标配置" data-gp-modal @keydown.esc="back">
-        <header class="editor-bar"><h2>编辑 YMCC 鼠标配置</h2><button ref="cancelButton" type="button" :disabled="busy" @click="close">返回</button></header>
+        <header class="editor-bar"><h2>编辑 YMCC 鼠标配置</h2><button ref="cancelButton" type="button" :disabled="busy" data-key-feedback-own-cue @click="cancel">返回</button></header>
         <div class="editor-body">
           <div class="layers" role="group" aria-label="按键层">
             <button type="button" :aria-pressed="layer===0" :disabled="busy" @click="layer=0">主键层</button>

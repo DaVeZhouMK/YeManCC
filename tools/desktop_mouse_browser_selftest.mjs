@@ -21,7 +21,7 @@ await bound(presetTool);
 const presets=JSON.parse(execFileSync(presetTool,['--presets'],{encoding:'utf8'}));
 const mock={
   '@/router':`export const ROUTES=[];`,
-  '@/bridge/ipc':`export const isNativeRuntime=true;export const getLastGamepadState=()=>null;export const on=()=>()=>{};export const emitNativeEvent=()=>{};export const invoke=async(method,args)=>window.mock(method,args);`,
+  '@/bridge/ipc':`export const isNativeRuntime=true;export const getLastGamepadState=()=>null;export const on=()=>()=>{};export const emitNativeEvent=(name,value)=>{if(name==='keyFeedback.sound')window.sounds.push(value);};export const invoke=async(method,args)=>window.mock(method,args);`,
   '@/bridge/yeman':`export const summonGet=async()=>({mouseBackend:'ymcc'});export const oemKeysGet=async()=>({keys:[]});export const summonSet=async()=>({});`,
   '@/bridge/api':`export const dialog={};export const keyboard={};export const windowApi={controllerEditorWidth:(owner,enabled,scale)=>window.mock('window.controllerEditorWidth',{owner,enabled,scale})};`,
   '@/bridge/gameproc':`export const getMouseModeState=async()=>window.mock('mouseMode.get');export const setMouseModePolicy=async mode=>window.mock('mouseMode.setPolicy',{mode});export const setMouseBackend=async backend=>window.mock('mouseMode.setBackend',{backend});`,
@@ -33,9 +33,13 @@ const mock={
   '@/robust/frontendDiagnostics':`export function reportFrontendTrace(){};export function observeGamepadOverlaySessionEntry(){}`,
 };
 const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
-  import {createApp} from 'vue';import Card from '@/components/ControllerShortcutsCard.vue';import {startGamepad} from '@/gamepad/engine';
-  const presets=${JSON.stringify(presets)};let saved=structuredClone(presets[0]),sequence=0,mode='auto',backend='ymcc';
-  window.writes=[];window.widths=[];window.mock=async(name,args)=>{
+  import {createApp,nextTick} from 'vue';import Card from '@/components/ControllerShortcutsCard.vue';import {startGamepad} from '@/gamepad/engine';
+  import {gamepadSerialPending} from '@/gamepad/serial';import {bindKeyFeedbackDocument} from '@/bridge/keyFeedback';
+  import {getSharedPowerLifecycle,sharedPowerWriteScope} from '@/bridge/powerLifecycleState';
+  const presets=${JSON.stringify(presets)};let saved=structuredClone(presets[0]),sequence=0,inputSequence=0,mode='auto',backend='ymcc';
+  const session='desktop-mouse-fixture';
+  window.sounds=[];window.writes=[];window.widths=[];window.mock=async(name,args)=>{
+    if(name==='power.lifecycle')return {phase:'ready',known:true,generation:3,suspendSerial:2,observedNotificationSequence:10,publicationRevision:1,inputReady:true,hardwareWritesAllowed:true};
     if(name==='window.controllerEditorWidth'){window.widths.push(args);return {ok:true};}
     if(name==='mouseMode.profile.set'){saved=structuredClone(args.profile);window.writes.push(saved);}
     if(name.startsWith('mouseMode.profile'))return {ok:true,profile:structuredClone(saved),presets};
@@ -44,8 +48,16 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
     return {ok:true,mode,backend,on:false,stateKnown:true,controlAllowed:true,ymccAvailable:true,provider:'ymcc',scene:'ymcc',sequence:++sequence};
   };
   const router={currentRoute:{value:{path:'/mouse'}},push:async()=>{window.navigated=true;}};
+  bindKeyFeedbackDocument(session,{sound:true,volume:100,vibration:false,intensity:1});
+  window.feedbackScope=()=>sharedPowerWriteScope(getSharedPowerLifecycle());
   startGamepad({router});createApp(Card,{mouseSettingsOnly:true}).mount('#app');
-  window.pad=(action)=>window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action}}));
+  window.pad=async(action,stamp)=>{
+    window.sounds.length=0;
+    window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action,uiSeq:++inputSequence,repeat:false,provenance:{session,keyFeedbackPower:stamp}}}));
+    while(gamepadSerialPending())await new Promise(requestAnimationFrame);
+    await nextTick();
+    return window.sounds.slice();
+  };
 `},bundle:true,write:false,format:'iife',platform:'browser',alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'desktop-mouse-test',setup(b){
   b.onResolve({filter:/.*/},args=>{
     if(args.path in mock)return {path:args.path,namespace:'mock'};
@@ -93,6 +105,8 @@ try{
     const presetControl=page.getByRole('button',{name:'鼠标配置',exact:true});
     const colors=el=>{const s=getComputedStyle(el);return {background:s.backgroundColor,text:s.color};};
     await page.waitForFunction(()=>document.querySelector('[data-desktop-mouse-profile] > button:enabled'));
+    const power=[3,2,10];
+    await page.waitForFunction(stamp=>JSON.stringify(window.feedbackScope())===JSON.stringify(stamp),power);
     const defaultColors=await trigger.evaluate(colors);
     assert.deepEqual(defaultColors,await presetControl.evaluate(colors),'edit button uses the preset control palette');
     const setTheme=theme=>presetControl.evaluate(async(el,theme)=>{
@@ -119,8 +133,9 @@ try{
       const controlPng=await page.locator('.backend-bubble').screenshot({path:path.join(out,'mouse-profile-action.png')});
       screenshotHashes.profileAction=hash(controlPng);
     }
-    const pad=async action=>{await page.evaluate(action=>window.pad(action),action);await page.waitForTimeout(85);};
-    await pad('confirm');
+    const pad=(action,stamp=power)=>page.evaluate(({action,stamp})=>window.pad(action,stamp),{action,stamp});
+    const sound=cue=>[{cue,document:'desktop-mouse-fixture',power}];
+    const openSound=await pad('confirm');
     const modal=page.getByRole('dialog',{name:'编辑 YMCC 鼠标配置'});await modal.waitFor();
     await page.waitForFunction(()=>window.widths.some(w=>w.enabled&&w.scale===2));
     assert.equal(await page.evaluate(()=>document.activeElement.textContent.trim()),'返回');
@@ -134,18 +149,49 @@ try{
     await page.waitForFunction(()=>[...document.querySelectorAll('[data-gp-modal] img')].every(i=>i.complete&&i.naturalWidth>0));
     const png=await page.screenshot({path:path.join(out,`mouse-editor-1280x${height}.png`)});screenshotHashes[height]=hash(png);
     const a=modal.getByRole('button',{name:'A',exact:true});await a.focus();await pad('confirm');
+    await page.getByRole('listbox').waitFor();
+    assert.deepEqual(await pad('back'),sound('DefaultOk'),'The dropdown, not the editor, owns the first B');
+    await page.getByRole('listbox').waitFor({state:'detached'});
+    assert(await modal.isVisible());assert(await a.evaluate(el=>el===document.activeElement));
+    await pad('confirm');
     await page.getByRole('listbox').waitFor();await pad('nav-down');await pad('confirm');
     await page.getByRole('listbox').waitFor({state:'detached'});
-    await pad('back');await modal.waitFor({state:'detached'});
+    const backSound=await pad('back');await modal.waitFor({state:'detached'});
     await page.waitForFunction(()=>window.widths.length===2&&!window.widths[1].enabled&&window.widths[1].owner===window.widths[0].owner);
     assert(await trigger.evaluate(el=>el===document.activeElement));assert.equal(await page.evaluate(()=>window.writes.length),0);
+    assert.deepEqual(backSound,sound('HideModal'),'B closes the editor and returns focus with exactly one modal cue');
+    assert.deepEqual(openSound,sound('ShowModal'),'A opens the editor with no generic confirmation cue');
+    assert.deepEqual(await pad('confirm'),sound('ShowModal'));
+    assert.deepEqual(await pad('back',[2,2,9]),[],'A stale B still closes, but cannot play the cue');
+    await modal.waitFor({state:'detached'});
+    assert(await trigger.evaluate(el=>el===document.activeElement));
+    assert.equal(await page.evaluate(()=>window.writes.length),0);
+    const returnButton=modal.getByRole('button',{name:'返回',exact:true});
+    for(const dismiss of ['confirm','click','escape']){
+      assert.deepEqual(await pad('confirm'),sound('ShowModal'));
+      await returnButton.focus();
+      if(dismiss==='confirm')assert.deepEqual(await pad('confirm'),sound('HideModal'));
+      else{
+        await page.evaluate(()=>{window.sounds.length=0;});
+        if(dismiss==='click')await returnButton.click();
+        else await page.keyboard.press('Escape');
+        assert.deepEqual(await page.evaluate(()=>window.sounds),sound('HideModal'));
+      }
+      await modal.waitFor({state:'detached'});
+      assert(await trigger.evaluate(el=>el===document.activeElement));
+    }
+    await page.evaluate(()=>{window.sounds.length=0;});
+    await trigger.evaluate(el=>el.click());await modal.waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.sounds),[],'Programmatic opening must be silent');
+    assert.deepEqual(await pad('back'),[],'A programmatically opened editor has no sound pair');
+    await modal.waitFor({state:'detached'});
     await pad('confirm');await modal.waitFor();
     const speed=modal.getByRole('slider',{name:'指针速度'});await speed.focus();await pad('confirm');await pad('slider-increase');
     assert(Number(await speed.inputValue())>100);
-    await pad('back');assert(await modal.isVisible());
+    assert.deepEqual(await pad('back'),[],'The slider consumes B without closing the editor');assert(await modal.isVisible());
     assert.equal(await speed.inputValue(),'100');
     await pad('confirm');await pad('slider-increase');await pad('confirm');assert(Number(await speed.inputValue())>100);
-    await modal.getByRole('button',{name:'保存配置'}).focus();await pad('confirm');await modal.waitFor({state:'detached'});
+    await modal.getByRole('button',{name:'保存配置'}).focus();assert.deepEqual(await pad('confirm'),sound('DefaultOk'));await modal.waitFor({state:'detached'});
     assert.equal(await page.evaluate(()=>window.writes[0].preset),2);
     await page.getByRole('button',{name:'鼠标配置',exact:true}).click();await page.getByRole('option',{name:'Steam Xbox 桌面'}).click();
     await page.waitForFunction(()=>window.writes.length===2&&window.writes[1].right===1);
@@ -156,7 +202,7 @@ try{
     await page.getByRole('button',{name:'关闭',exact:true}).click();await trigger.waitFor({state:'detached'});
     await page.getByRole('button',{name:'自动',exact:true}).click();await trigger.waitFor();
     await page.getByRole('button',{name:'JoyXoff',exact:true}).click();await trigger.waitFor({state:'detached'});
-    assert.deepEqual(errors,[]);cases.push({width:1280,height,passed:true});await page.close();
+    assert.deepEqual(errors,[]);cases.push({width:1280,height,passed:true,editorOpenCue:openSound,editorBackCue:backSound});await page.close();
   }
   for(const [file,digest] of [...sources])assert.equal(hash(await fs.readFile(file)),digest,`source changed: ${file}`);
   await fs.writeFile(path.join(out,'browser-result.json'),JSON.stringify({cases,screenshotHashes,jsSha256:hash(js),sources:Object.fromEntries(sources)},null,2));
