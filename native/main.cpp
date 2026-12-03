@@ -70102,10 +70102,16 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     }
     const auto isTaskbarPopup=[&](HWND window){return desktopMousePopup(window,menuThread,menuTaskbarPid);};
     const bool activeMatches=gui.hwndActive==foreground||isPopup(gui.hwndActive);
-    const bool taskbarPopupActive=!activeMatches&&isTaskbarPopup(gui.hwndActive);
+    const bool taskbarMenuActive=!activeMatches&&menuTaskbar&&
+        (gui.hwndActive==menuTaskbar||isTaskbarPopup(gui.hwndActive));
     // Activation can briefly be absent while the Explorer foreground lease
     // still holds. Allow only checked positioning, never a new input packet.
-    if(!activeMatches&&!taskbarPopupActive&&!(move&&c.explorer&&!gui.hwndActive&&!gui.hwndCapture))return 0;
+    if(!activeMatches&&!taskbarMenuActive&&!(move&&c.explorer&&!gui.hwndActive&&!gui.hwndCapture))return 0;
+    // The active taskbar menu is not a general capture grant, even if
+    // Explorer owns the capture or one of our mouse buttons is still down.
+    if(taskbarMenuActive&&gui.hwndCapture&&!isTaskbarPopup(gui.hwndCapture)&&
+       (desktopMouseShellChromeRoot(gui.hwndCapture,true)!=menuTaskbar||
+        GetWindowThreadProcessId(gui.hwndCapture,nullptr)!=menuThread))return 0;
     HWND shellCapture=nullptr;
     if(gui.hwndCapture&&!desktopMouseWindowPermitted(gui.hwndCapture,c.pid)&&!isPopup(gui.hwndCapture)){
         if(!(move&&c.explorer&&!c.pointerOnly))return 0;
@@ -70134,7 +70140,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         }
         pointerWindow=WindowFromPoint(target);
         ownedHit=desktopMouseWindowPermitted(pointerWindow,c.pid)||isPopup(pointerWindow);
-        const HWND taskbarRoute=shellCapture?shellCapture:taskbarPopupActive?menuTaskbar:nullptr;
+        const HWND taskbarRoute=shellCapture?shellCapture:taskbarMenuActive?menuTaskbar:nullptr;
         if(taskbarRoute){
             // Both endpoints must stay on this taskbar or its tracked popup.
             const auto onTaskbar=[&](HWND window){return desktopMouseShellChromeRoot(window,true)==taskbarRoute||

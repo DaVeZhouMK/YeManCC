@@ -515,6 +515,26 @@ int main(){
         verify(step()&&moves==popupMoveCount+3,"tracked popup cannot pull a pointer from a game window");
         hitAtStart=hwnd(63);revokeAtHit=true;
         verify(step()&&moves==popupMoveCount+3,"tracked popup does not survive a foreground change during hit testing");
+        observedWindow=10;revokeAtHit=false;
+        const auto ownerMoves=moves,ownerPackets=cursorWakeAttempts;
+        activePopup=hwnd(51);
+        verify(step()&&moves==ownerMoves+1&&cursorWakeAttempts==ownerPackets,
+            "the active taskbar owner can position inside its captured popup without waking the cursor");
+        verify(!desktopMouseDispatch(click,frame)&&!desktopMouseDispatch(scroll,frame)&&injected.size()==beforeActions+2,
+            "the active taskbar owner cannot authorize new click or wheel events");
+        capture=nullptr;hit=hwnd(51);
+        verify(step()&&moves==ownerMoves+2&&cursorWakeAttempts==ownerPackets,
+            "the active taskbar owner can position after capture ends while its menu remains active");
+        hit=hwnd(63);capture=hwnd(62);
+        verify(step()&&moves==ownerMoves+2,"the active taskbar owner cannot accept another thread's capture");
+        capture=hwnd(30);
+        verify(step()&&moves==ownerMoves+2,"the active taskbar owner cannot accept capture in the foreground folder");
+        capture=hwnd(63);hit=hwnd(52);
+        verify(step()&&moves==ownerMoves+2,"the active taskbar owner cannot move to a different taskbar");
+        hit=hwnd(63);guiFlags=0;
+        verify(step()&&moves==ownerMoves+2,"the active taskbar owner needs an actual menu binding");
+        guiFlags=GUI_POPUPMENUMODE;revokeAtHit=true;
+        verify(step()&&moves==ownerMoves+2,"the active taskbar owner cannot outlive the foreground lease");
         observedWindow=10;revokeAtHit=false;activePopup=nullptr;
         capture=menuOwner=nullptr;guiFlags=0;cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
         hitAtStart.reset();
