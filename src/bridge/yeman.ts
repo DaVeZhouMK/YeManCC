@@ -655,13 +655,19 @@ export function writeGamingHomeStartup(on: boolean, repairHandheld = on, selecti
 }
 
 // 批量删除任务目录中的全部计划任务；不修改独立的 Windows 全屏启动配置。
-export async function deleteAllYemanTasks(): Promise<void> {
+export async function deleteAllYemanTasks(): Promise<number> {
   const taskPathPrefix = `\\${TASK_FOLDER}\\`;
-  const command = `$p='${taskPathPrefix.replace(/'/g, "''")}'; Get-ScheduledTask -TaskPath $p -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false`;
+  const command = `$p='${taskPathPrefix.replace(/'/g, "''")}'; ` +
+    `try { $tasks=@(Get-ScheduledTask -TaskPath $p -ErrorAction Stop) } ` +
+    `catch { if($_.FullyQualifiedErrorId -ne 'CmdletizationQuery_NotFound_TaskPath,Get-ScheduledTask'){ throw }; $tasks=@() }; ` +
+    `if($tasks.Count){ $tasks | Unregister-ScheduledTask -Confirm:$false -ErrorAction Stop }; $tasks.Count`;
   const r = await shell.run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command]);
   if (r.exitCode !== 0) {
     throw new Error((r.stderr || r.stdout || '删除任务计划失败').trim());
   }
+  const count = r.stdout.trim();
+  if (!/^\d+$/.test(count) || !Number.isSafeInteger(Number(count))) throw new Error('未确认删除任务数');
+  return Number(count);
 }
 
 // 只有当前 TASKS 中明确保留的 XML 才允许批量恢复；旧 AC/DC TDP/锁帧 XML 不再恢复。
@@ -4008,8 +4014,8 @@ export async function searchState(): Promise<'hidden' | 'trimmed' | 'full'> {
   if (!(await fs.exists(`${sysDir}\\SearchHost.exe`))) return 'trimmed';
   return 'full';
 }
-export async function openSearchFolder(): Promise<void> {
-  await shell.execute('explorer.exe', ['C:\\SOFT\\精简掉的系统文件\\SearchHost']);
+export function openSearchFolder(): Promise<boolean> {
+  return shell.execute('explorer.exe', ['C:\\SOFT\\精简掉的系统文件\\SearchHost']);
 }
 
 /* =========================================================================

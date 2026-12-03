@@ -12,6 +12,7 @@ import {DESKTOP_MODE_BOOT_TASK,DESKTOP_MODE_BOOT_CHANGED_EVENT,setDesktopModeSta
 import {NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,readNetworkAccelerationStartup,setNetworkAccelerationStartup} from '@/bridge/networkAccelerationStartup';
 import {readSettingsSection,saveSettingsSection} from '@/bridge/settingsRepository';
 import {readGameBarControllerEnabled,setGameBarControllerEnabled,GAME_BAR_CONTROLLER_CHANGED_EVENT} from '@/bridge/gameBarControllerStartup';
+import {captureKeyFeedbackPopupActivation,sendKeyFeedback} from '@/bridge/keyFeedback';
 const desktopBootOn=ref(false),bootOn=ref(false),fanControlOnBoot=ref(false),rtssBootOn=ref(false),steamCommunityBoot=ref(false);
 const steamOverlayOnBoot=ref(true);
 const gameBarControllerOn=ref(false),gameBarControllerKnown=ref(false);
@@ -22,7 +23,8 @@ const gpuScheduleDescription=computed(()=>{
 });
 const tasks=reactive({energyStar:false,cleanMem:false});type TaskKey=keyof typeof tasks;
 const searchSt=ref<'hidden'|'trimmed'|'full'>('full');
-const busy=ref(false),errMsg=ref(''),taskToolsBusy=ref(false),taskToolsMsg=ref('');
+const busy=ref(false),errMsg=ref(''),taskToolsMsg=ref('');
+let startupToolEpoch=0;
 let fanBootSettingRevision=0,desktopBootSettingRevision=0,networkBootSettingRevision=0,steamOverlayBootRevision=0,gameBarControllerRevision=0,refreshRevision=0;
 async function safeExists(name:string){return taskExists(name).catch(()=>false);}
 // Read-only presentation demand. Writes and their readbacks remain independent.
@@ -161,46 +163,53 @@ async function toggleTaskSafe(name: string, on: boolean, key: TaskKey, accepted:
   }
 }
 
-async function openBootTaskTool() {
+async function runStartupTool(event: MouseEvent, failure: string, perform: () => Promise<boolean>, refreshTasks = false) {
+  if (busy.value) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const target = event.currentTarget as HTMLElement;
+  const epoch = startupToolEpoch;
+  busy.value = true;
+  errMsg.value = '';
+  if (refreshTasks) taskToolsMsg.value = '';
   try {
-    await shell.execute('C:\\SOFT\\开机启动-计划任务.exe', []);
+    if (await perform() && origin && epoch === startupToolEpoch && isUiVisible() && target.isConnected &&
+        target.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
+      sendKeyFeedback('DefaultOk', target, origin);
+    }
   } catch (e) {
-    errMsg.value = '打开开机启动调节程序失败：' + (e as Error).message;
-  }
-}
-
-async function closeAllYemanTasks() {
-  taskToolsBusy.value = true;
-  taskToolsMsg.value = '';
-  try {
-    await deleteAllYemanTasks();
-    taskToolsMsg.value = '已删除「野蛮优化整合系统」任务目录中的全部任务。';
-    await refresh();
-    window.dispatchEvent(new CustomEvent('ipc:gamepad.refresh'));
-  } catch (e) {
-    errMsg.value = '关闭全部任务失败：' + (e as Error).message + '（需管理员权限）';
+    errMsg.value = failure + '：' + (e as Error).message;
   } finally {
-    taskToolsBusy.value = false;
+    if (refreshTasks) void refresh();
+    busy.value = false;
+    if (refreshTasks) window.dispatchEvent(new CustomEvent('ipc:gamepad.refresh'));
   }
 }
 
-async function restoreAllTasks() {
-  taskToolsBusy.value = true;
-  taskToolsMsg.value = '';
-  try {
+function openBootTaskTool(event: MouseEvent) {
+  return runStartupTool(event, '打开开机启动调节程序失败', async () => {
+    if (await shell.execute('C:\\SOFT\\开机启动-计划任务.exe', []) !== true) throw new Error('系统未接受启动请求');
+    return true;
+  });
+}
+
+function closeAllYemanTasks(event: MouseEvent) {
+  return runStartupTool(event, '关闭全部任务失败', async () => {
+    const count = await deleteAllYemanTasks();
+    taskToolsMsg.value = count > 0 ? `已删除「野蛮优化整合系统」目录中的 ${count} 个任务。` : '当前没有任务可关闭。';
+    return count > 0;
+  }, true);
+}
+
+function restoreAllTasks(event: MouseEvent) {
+  return runStartupTool(event, '恢复全部任务失败', async () => {
     const result = await restoreAllYemanTasks();
-    await refresh();
-    window.dispatchEvent(new CustomEvent('ipc:gamepad.refresh'));
     if (result.failed.length) {
       taskToolsMsg.value = `已恢复 ${result.imported} 个任务，${result.failed.length} 个任务失败：${result.failed.join('、')}`;
     } else {
       taskToolsMsg.value = `已从 PowerControl 恢复 ${result.imported} 个任务。`;
     }
-  } catch (e) {
-    errMsg.value = '恢复全部任务失败：' + (e as Error).message + '（需管理员权限）';
-  } finally {
-    taskToolsBusy.value = false;
-  }
+    return result.failed.length === 0 && result.imported > 0;
+  }, true);
 }
 
 async function onHardwareGpuSchedule(v: boolean, accepted: () => void) {
@@ -257,12 +266,12 @@ async function onBootRtssToggle(v: boolean, accepted: () => void) {
   }
 }
 
-async function onSearch() {
-  try {
-    await openSearchFolder();
-  } catch {
-    /* ignore */
-  }
+function onSearch(event: MouseEvent) {
+  if (searchSt.value === 'hidden') return;
+  return runStartupTool(event, '打开搜索维护目录失败', async () => {
+    if (await openSearchFolder() !== true) throw new Error('系统未接受启动请求');
+    return true;
+  });
 }
 const globalRefreshKey=inject<Ref<number>>('globalRefreshKey');if(globalRefreshKey)watch(globalRefreshKey,()=>{void refresh();});
 async function onBootMirrorChanged(){bootOn.value=await readBootMirrorState().catch(()=>bootOn.value);}
@@ -272,12 +281,13 @@ onMounted(()=>{
  stopRefreshVisibility=onUiVisibilityChange(state=>{
   if(refreshVisible===state.visible)return;
   refreshVisible=state.visible;
+  if(!state.visible)startupToolEpoch++;
   void refresh();
  });
  window.addEventListener(BOOT_MIRROR_CHANGED_EVENT,onBootMirrorChanged);window.addEventListener(DESKTOP_MODE_BOOT_CHANGED_EVENT,onDesktopModeBootChanged);window.addEventListener(NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,onNetworkAccelerationBootChanged);window.addEventListener(GAME_BAR_CONTROLLER_CHANGED_EVENT,onGameBarControllerChanged);});
 onUnmounted(()=>{refreshStopped=true;refreshActive=false;refreshDirty=false;refreshRevision++;stopRefreshVisibility?.();window.removeEventListener(BOOT_MIRROR_CHANGED_EVENT,onBootMirrorChanged);window.removeEventListener(DESKTOP_MODE_BOOT_CHANGED_EVENT,onDesktopModeBootChanged);window.removeEventListener(NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,onNetworkAccelerationBootChanged);window.removeEventListener(GAME_BAR_CONTROLLER_CHANGED_EVENT,onGameBarControllerChanged);});
 onActivated(()=>{if(refreshStopped||refreshActive)return;refreshActive=true;void refresh();});
-onDeactivated(()=>{refreshActive=false;refreshRevision++;refreshDirty=true;});
+onDeactivated(()=>{startupToolEpoch++;refreshActive=false;refreshRevision++;refreshDirty=true;});
 </script>
 
 <template>
@@ -305,11 +315,11 @@ onDeactivated(()=>{refreshActive=false;refreshRevision++;refreshDirty=true;});
 <Toggle class="gpu-schedule-setting" :model-value="hardwareGpuSchedule" label="硬件加速GPU计划" :description="gpuScheduleDescription" color="accent" :disabled="busy || !gpuScheduleKnown" :commit="onHardwareGpuSchedule" /></div></section>
  <section class="settings-section-panel" aria-label="系统工具" data-boot-startup-group="tools"><header class="settings-section-heading"><h3><InlineIcon name="tools"/>系统工具</h3></header><div class="startup-setting-list"><div class="row">
         <span><InlineIcon name="search" /> Windows 任务栏搜索</span>
-        <button class="mini-btn" @click="onSearch">{{searchSt==='hidden'?'不可用':searchSt==='trimmed'?'恢复搜索':'精简搜索'}}</button>
+        <button class="mini-btn" :disabled="busy || searchSt==='hidden'" data-key-feedback-own-cue @click="onSearch">{{searchSt==='hidden'?'不可用':searchSt==='trimmed'?'恢复搜索':'精简搜索'}}</button>
       </div></div><h4 class="startup-tools-title">任务计划维护</h4><div class="task-tools" aria-label="任务计划批量管理">
-        <button class="task-tool-btn" :disabled="taskToolsBusy || busy" @click="openBootTaskTool">打开启动管理</button>
-        <button class="task-tool-btn danger" :disabled="taskToolsBusy || busy" @click="closeAllYemanTasks">关闭全部任务</button>
-        <button class="task-tool-btn" :disabled="taskToolsBusy || busy" @click="restoreAllTasks">恢复全部任务</button>
+        <button class="task-tool-btn" :disabled="busy" data-key-feedback-own-cue @click="openBootTaskTool">打开启动管理</button>
+        <button class="task-tool-btn danger" :disabled="busy" data-key-feedback-own-cue @click="closeAllYemanTasks">关闭全部任务</button>
+        <button class="task-tool-btn" :disabled="busy" data-key-feedback-own-cue @click="restoreAllTasks">恢复全部任务</button>
       </div></section>
  </section></div></IntegratedPage>
 </template>

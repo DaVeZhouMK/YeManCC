@@ -82,9 +82,9 @@ export async function toggleTask(name:string,enabled:boolean){record('common.wri
 export async function toggleBootMirror(enabled:boolean){record('common.write.bootMirror',enabled);return enabled;}
 export async function toggleBootRtss(enabled:boolean){record('common.write.rtss',enabled);return enabled;}
 export async function writeHardwareGpuSchedule(enabled:boolean){record('common.write.gpuSchedule',enabled);return true;}
-export async function openSearchFolder(){record('common.write.searchFolder');}
-export async function deleteAllYemanTasks(){record('common.write.deleteTasks');}
-export async function restoreAllYemanTasks(){record('common.write.restoreTasks');}
+export async function openSearchFolder(){record('common.write.searchFolder');return true;}
+export async function deleteAllYemanTasks(){record('common.write.deleteTasks');return 1;}
+export async function restoreAllYemanTasks(){record('common.write.restoreTasks');return {imported:1,failed:[]};}
 
 // Same inert error shape as the production IPC module; browser IO remains isolated.
 export class IpcTimeoutError extends Error {

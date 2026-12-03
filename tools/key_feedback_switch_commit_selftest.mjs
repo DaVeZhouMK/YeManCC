@@ -157,7 +157,7 @@ const mocks = {
     export async function updateSettings(update){await window.fixture.effect('settings');update({ui:window.fixture.settings});}
     export async function updateSettingsWithReceipt(update,select){await updateSettings(update);return structuredClone(select({ui:window.fixture.settings}));}
     export async function saveSettingsSection(_name,patch){await window.fixture.effect('settings');Object.assign(window.fixture.settings,patch)}`,
-  '@/bridge/api': `export const shell={hidden:async()=>{throw Error('unexpected shell')}};`,
+  '@/bridge/api': `export const shell={hidden:async()=>{throw Error('unexpected shell')},async execute(program,args){const f=window.fixture;f.startupLaunch={program,args};await f.effect('open-startup-tool');return f.toolAccepted!==false;}};`,
   '@/bridge/desktopModeStartup': `export const DESKTOP_MODE_BOOT_TASK='desktop',DESKTOP_MODE_BOOT_CHANGED_EVENT='fixture:desktop';export const setDesktopModeStartup=async()=>{};`,
   '@/bridge/networkAccelerationStartup': `export const NETWORK_ACCELERATION_BOOT_CHANGED_EVENT='fixture:network';export const readNetworkAccelerationStartup=async()=>false;export const setNetworkAccelerationStartup=async()=>{};`,
   '@/bridge/gameBarControllerStartup': `export const GAME_BAR_CONTROLLER_CHANGED_EVENT='fixture:gamebar';export const readGameBarControllerEnabled=async()=>false;export const setGameBarControllerEnabled=async()=>{};`,
@@ -166,9 +166,11 @@ const mocks = {
     export const BOOT_RTSS_TASK='rtss',BOOT_MIRROR_CHANGED_EVENT='fixture:boot',RTSS_ZOOM_MIN=1,RTSS_ZOOM_MAX=12;
     export async function taskExists(name){if(name==='节能-能源之星'){++f().taskReads;if(f().taskReadFail)throw Error('fixture task read failed');return f().task}return false;}
     export async function toggleTask(name,on){await f().effect('task');if(!f().mismatch)f().task=on;return on;}
-    export const searchState=async()=>'full',openSearchFolder=async()=>{},readBootMirrorState=async()=>false,toggleBootMirror=async v=>v;
+    export const searchState=async()=>'full',readBootMirrorState=async()=>false,toggleBootMirror=async v=>v;
+    export async function openSearchFolder(){await f().effect('open-search-folder');return f().toolAccepted!==false;}
     export const readHardwareGpuSchedule=async()=>false,writeHardwareGpuSchedule=async()=>{},readBootRtssState=async()=>false,toggleBootRtss=async v=>v;
-    export const deleteAllYemanTasks=async()=>{},restoreAllYemanTasks=async()=>{};
+    export async function deleteAllYemanTasks(){await f().effect('delete-startup-tasks');return f().deletedTasks??2;}
+    export async function restoreAllYemanTasks(){await f().effect('restore-startup-tasks');return f().restoredTasks??{imported:2,failed:[]};}
     export const rtssRunning=async()=>f().rtss,monitorOn=async()=>f().monitor,readOverlayLayout=async()=>'YeManOBS-W-1.ovl';
     export async function toggleRtss(on,current){if(current&&!await current())throw Error('stale fixture RTSS request');await f().effect('rtss');f().rtss=on;}
     export async function setOverlayLayout(v){await f().effect('monitor');f().monitor=v!=='off';return {mode:'live'};}
@@ -263,7 +265,7 @@ const Page={power:Power,rtss:Rtss,settings:Settings,feedback:FeedbackPage,fan:Fa
 f.fanPress=(el,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>withGamepadActivation(el,()=>el.click()));
 f.gamepadEvent=(el,kind,detail,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>el.dispatchEvent(new CustomEvent(kind,{detail,bubbles:true,cancelable:true})));
 let uiSeq=0;
-f.startGamepad=()=>startGamepad({router:{currentRoute:{value:{path:Page===SleepGuard?'/sleep':'/fan'}}}});
+f.startGamepad=()=>startGamepad({router:{currentRoute:{value:{path:Page===SleepGuard?'/sleep':Page===Power?'/power':'/fan'}}}});
 f.nativeAction=async(action,overlay,power=[f.power.gen,f.power.serial,f.power.sequence])=>{
   window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action,uiSeq:++uiSeq,repeat:false,
     provenance:{session:'fan-engine-fixture',keyFeedbackPower:power,...(overlay?{overlaySession:overlay}:{})}}}));
@@ -649,6 +651,52 @@ try {
     assert.equal(await control.getAttribute('aria-checked'), 'true'); assert.deepEqual(await sounds(), []);
     await release(); await expected('ToggleOn');
   });
+  for(const height of [720,800]){
+    await check('Startup tools direction and receipt feedback at 1280×'+height,'power',async()=>{
+      await page.setViewportSize({width:1280,height});
+      await page.evaluate(()=>window.fixture.startGamepad());
+      const control=name=>page.getByRole('button',{name,exact:true});
+      const open=control('打开启动管理'),close=control('关闭全部任务'),restore=control('恢复全部任务'),search=control('精简搜索');
+      const calls=()=>page.evaluate(()=>window.fixture.calls.slice());
+      const ready=()=>page.waitForFunction(()=>!document.querySelector('.task-tool-btn').disabled);
+      async function action(target,port,{touch=false,cue='DefaultOk',fields={},stamp,during}={}){
+        await set({hold:port,release:null,fail:null,toolAccepted:true,deletedTasks:2,restoredTasks:{imported:2,failed:[]},...fields});
+        if(touch){await clearCues();await target.tap();}
+        else {await target.focus();await pad('confirm',stamp);}
+        await waitHeld();assert.deepEqual(await sounds(),[]);
+        assert.equal(await button('能源之星').isEnabled(),false);
+        await button('能源之星').evaluate(el=>el.click());
+        if(during)await during();
+        await release();await ready();
+        if(cue)await expected(cue);else assert.deepEqual(await sounds(),[]);
+      }
+      await search.focus();
+      for(const [direction,target] of [['nav-down',restore],['nav-left',close],['nav-left',open],
+        ['nav-right',close],['nav-right',restore],['nav-up',search]]){
+        await pad(direction);
+        assert.equal(await active(target),true,`${direction} should reach ${await target.textContent()}`);
+        await expected('BasicNav');
+      }
+      await action(open,'open-startup-tool');
+      assert.deepEqual(await page.evaluate(()=>window.fixture.startupLaunch),{program:'C:\\SOFT\\开机启动-计划任务.exe',args:[]});
+      await action(search,'open-search-folder',{touch:true});
+      await action(close,'delete-startup-tasks');
+      await action(restore,'restore-startup-tasks',{touch:true});
+      await action(open,'open-startup-tool',{fields:{toolAccepted:false},cue:null});
+      await action(search,'open-search-folder',{fields:{toolAccepted:false},cue:null});
+      await action(close,'delete-startup-tasks',{fields:{deletedTasks:0},cue:null});
+      await action(close,'delete-startup-tasks',{fields:{fail:'delete-startup-tasks'},cue:null});
+      await action(restore,'restore-startup-tasks',{fields:{restoredTasks:{imported:1,failed:['fixture']}},cue:null});
+      await action(restore,'restore-startup-tasks',{fields:{restoredTasks:{imported:0,failed:[]}},cue:null});
+      await action(restore,'restore-startup-tasks',{stamp:[6,2,9],cue:null});
+      await action(open,'open-startup-tool',{during:()=>set({power:{ready:true,gen:8,serial:3,sequence:15}}),cue:null});
+      await set({hold:'open-startup-tool',release:null});await clearCues();await open.tap();await waitHeld();
+      await page.evaluate(()=>window.fixture.hidePanelCss());await release();await ready();assert.deepEqual(await sounds(),[]);
+      assert.deepEqual(await calls(),['open-startup-tool','open-search-folder','delete-startup-tasks','restore-startup-tasks',
+        'open-startup-tool','open-search-folder','delete-startup-tasks','delete-startup-tasks','restore-startup-tasks','restore-startup-tasks',
+        'restore-startup-tasks','open-startup-tool','open-startup-tool']);
+    });
+  }
   await check('Power rejected save restores state and remains silent in overlay', 'power', async () => {
     const control = button('风扇控制'); await page.evaluate(()=>window.fixture.overlay('23')); await set({fail:'settings'}); await control.click();
     await page.getByText(/风扇控制开机启动设置失败/).waitFor(); assert.equal(await control.getAttribute('aria-checked'), 'false'); assert.deepEqual(await sounds(), []);
