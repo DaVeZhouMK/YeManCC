@@ -191,13 +191,16 @@ const mocks = {
     export async function toggleTask(name,on){await f().effect('task');if(!f().mismatch)f().task=on;return on;}
     export const searchState=async()=>'full',readBootMirrorState=async()=>false,toggleBootMirror=async v=>v;
     export async function openSearchFolder(){await f().effect('open-search-folder');return f().toolAccepted!==false;}
-    export const readHardwareGpuSchedule=async()=>false,writeHardwareGpuSchedule=async()=>{},readBootRtssState=async()=>false,toggleBootRtss=async v=>v;
+    export const readHardwareGpuSchedule=async()=>false,writeHardwareGpuSchedule=async()=>{},readBootRtssState=async()=>false;
+    export async function toggleBootRtss(v){if(f().rtssResetFixture)await f().effect('rtss-boot');return f().bootMismatch?!v:v;}
     export async function deleteAllYemanTasks(){await f().effect('delete-startup-tasks');return f().deletedTasks??2;}
     export async function restoreAllYemanTasks(){await f().effect('restore-startup-tasks');return f().restoredTasks??{imported:2,failed:[]};}
     export const rtssRunning=async()=>f().rtss,monitorOn=async()=>f().monitor,readOverlayLayout=async()=>'YeManOBS-W-1.ovl';
     export async function toggleRtss(on,current){if(current&&!await current())throw Error('stale fixture RTSS request');await f().effect('rtss');f().rtss=on;}
-    export async function setOverlayLayout(v){await f().effect('monitor');f().monitor=v!=='off';return {mode:'live'};}
-    export const setRtssLimit=async()=>{},saveFps=async()=>{},setRtssZoom=async()=>{},readRtssZoom=async()=>5;`,
+    export async function setOverlayLayout(v,zoom,current){if(current&&!await current())throw Error('stale fixture monitor request');await f().effect('monitor');f().monitor=v!=='off';return {mode:'live'};}
+    export async function setRtssLimit(){await f().effect('rtss-limit');return !f().limitMismatch;}
+    export async function saveFps(side){await f().effect('rtss-'+side);}
+    export const setRtssZoom=async()=>{},readRtssZoom=async()=>5;`,
 };
 const entry = `
 import {createApp,h,ref,nextTick} from 'vue';
@@ -303,7 +306,7 @@ const Page={power:Power,rtss:Rtss,settings:Settings,feedback:FeedbackPage,fan:Fa
 f.fanPress=(el,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>withGamepadActivation(el,()=>el.click()));
 f.gamepadEvent=(el,kind,detail,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>el.dispatchEvent(new CustomEvent(kind,{detail,bubbles:true,cancelable:true})));
 let uiSeq=0;
-f.startGamepad=()=>startGamepad({router:{currentRoute:{value:{path:Page===SleepGuardPage?'/sleep':Page===Power?'/power':'/fan'}}}});
+f.startGamepad=()=>startGamepad({router:{currentRoute:{value:{path:Page===SleepGuardPage?'/sleep':Page===Power?'/power':Page===Rtss?'/rtss':'/fan'}}}});
 f.nativeAction=async(action,overlay,power=[f.power.gen,f.power.serial,f.power.sequence])=>{
   window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action,uiSeq:++uiSeq,repeat:false,
     provenance:{session:'fan-engine-fixture',keyFeedbackPower:power,...(overlay?{overlaySession:overlay}:{})}}}));
@@ -883,6 +886,71 @@ try {
     const control=button('监控数据'); await set({fail:'monitor'}); await control.click(); await page.getByText(/监控切换失败/).waitFor(); assert.deepEqual(await sounds(),[]);
     await set({fail:null,hold:'monitor'}); await control.click(); await waitHeld(); await page.evaluate(()=>window.fixture.hide()); await release();
     await enabled(control); assert.equal(await control.getAttribute('aria-checked'),'false'); assert.deepEqual(await sounds(),[]);
+  });
+  const rtssReset=()=>page.getByRole('button',{name:'复位 RTSS 全部设置',exact:true});
+  const rtssLayer=()=>page.getByRole('alertdialog',{name:'复位 RTSS 确认'});
+  const rtssCancel=()=>rtssLayer().getByRole('button',{name:'取消',exact:true});
+  const rtssConfirm=()=>rtssLayer().getByRole('button',{name:'确认复位',exact:true});
+  const rtssCalls=()=>page.evaluate(()=>window.fixture.calls);
+  const resetPorts=['rtss','rtss-limit','rtss-ac','rtss-dc','rtss-boot','monitor'];
+  for(const height of [720,800]){
+    await check('RTSS template direction and one accepted selection at 1280×'+height,'rtss',async()=>{
+      await page.setViewportSize({width:1280,height});
+      await page.evaluate(()=>window.fixture.startGamepad());
+      await page.waitForFunction(()=>document.querySelector('[aria-label="监控数据"]').getAttribute('aria-checked')==='true');
+      const wide=page.getByRole('button',{name:'横版监控',exact:true}),vertical=page.getByRole('button',{name:'竖版监控',exact:true});
+      await wide.focus();await pad('confirm');assert.deepEqual(await sounds(),[]);assert.deepEqual(await rtssCalls(),[]);
+      await pad('nav-right');assert.equal(await active(vertical),true);await expected('BasicNav');
+      await set({hold:'monitor'});await pad('confirm');await waitHeld();assert.deepEqual(await sounds(),[]);
+      await release();await expected('DefaultOk');assert.deepEqual(await rtssCalls(),['monitor']);
+      await set({hold:null,fail:'monitor'});await clearCues();await wide.tap();
+      await page.getByText(/布局切换失败/).waitFor();assert.equal(await vertical.evaluate(el=>el.classList.contains('active')),true);
+      assert.deepEqual(await sounds(),[]);
+    });
+  }
+  await check('RTSS wait for a game only opens reset confirmation; B cancels without effects','rtss',async()=>{
+    await page.evaluate(()=>window.fixture.startGamepad());
+    await set({rtssResetFixture:true,game:{name:'Fixture game',pid:77}});
+    await rtssReset().focus();await pad('confirm');await page.getByText('Fixture game',{exact:true}).waitFor();
+    assert.deepEqual(await sounds(),[]);assert.deepEqual(await rtssCalls(),[]);assert.equal(await rtssLayer().count(),0);
+    await set({game:null});await rtssLayer().waitFor();await expected('ShowModal');
+    assert.deepEqual(await rtssCalls(),[]);assert.equal(await active(rtssCancel()),true);
+    await pad('back');await expected('HideModal');await rtssLayer().waitFor({state:'detached'});
+    assert.equal(await active(rtssReset()),true);assert.deepEqual(await rtssCalls(),[]);
+  });
+  await check('RTSS reset direction, busy B ownership and one complete receipt','rtss',async()=>{
+    await page.evaluate(()=>window.fixture.startGamepad());await set({rtssResetFixture:true,hold:'monitor'});
+    await rtssReset().focus();await pad('confirm');await rtssLayer().waitFor();await expected('ShowModal');
+    assert.equal(await active(rtssCancel()),true);
+    await pad('nav-left');assert.equal(await active(rtssConfirm()),true);await expected('BasicNav');
+    await pad('confirm');await waitHeld();assert.deepEqual(await sounds(),[]);
+    await pad('back');assert.equal(await rtssLayer().isVisible(),true);assert.deepEqual(await sounds(),[]);
+    assert.deepEqual(await rtssCalls(),resetPorts);
+    await release();await expected('DefaultOk');await rtssLayer().waitFor({state:'detached'});
+    assert.equal(await active(rtssReset()),true);assert.deepEqual(await rtssCalls(),resetPorts);
+  });
+  await check('RTSS resumes only the already confirmed reset after a game exits','rtss',async()=>{
+    await set({rtssResetFixture:true});await rtssReset().tap();await expected('ShowModal');await clearCues();
+    await set({game:{name:'Fixture game',pid:77}});await rtssConfirm().tap();
+    await page.getByText('Fixture game',{exact:true}).waitFor();await rtssLayer().waitFor({state:'detached'});
+    assert.deepEqual(await sounds(),[]);assert.deepEqual(await rtssCalls(),[]);
+    await set({game:null});await expected('DefaultOk');
+    assert.deepEqual(await rtssCalls(),resetPorts);assert.equal(await rtssLayer().count(),0);
+  });
+  for(const [mode,settings,count] of [['limit-refused',{limitMismatch:true},2],['boot-mismatch',{bootMismatch:true},5],['layout-failed',{fail:'monitor'},6]]){
+    await check('RTSS reset remains silent when '+mode,'rtss',async()=>{
+      await set({rtssResetFixture:true,...settings});
+      await rtssReset().tap();await expected('ShowModal');await clearCues();
+      await rtssConfirm().tap();await page.getByText(/复位失败/).waitFor();
+      await rtssLayer().waitFor({state:'detached'});assert.deepEqual(await sounds(),[]);
+      assert.deepEqual(await rtssCalls(),resetPorts.slice(0,count));
+    });
+  }
+  await check('Retired RTSS reset cannot announce or dispatch later steps','rtss',async()=>{
+    await set({rtssResetFixture:true,hold:'rtss'});await rtssReset().tap();await expected('ShowModal');await clearCues();
+    await rtssConfirm().tap();await waitHeld();assert.deepEqual(await sounds(),[]);
+    await page.evaluate(()=>window.fixture.hide());await release();await rtssLayer().waitFor({state:'detached'});await enabled(button('RTSS'));
+    assert.deepEqual(await sounds(),[]);assert.deepEqual(await rtssCalls(),['rtss']);
   });
   await check('Settings predownload accepts published success but not an overlapping call', 'settings', async () => {
     await set({hold:'predownload'}); await button('自动后台预下载').click(); await waitHeld(); assert.deepEqual(await sounds(),[]);
