@@ -403,6 +403,35 @@ try {
   };
   const keyboard=()=>page.locator('.keyboard-output-dialog');
   const outputSummary=()=>page.locator('.output-summary');
+  for (const height of [720,800]) {
+    await check('Keyboard symbol switch owns one cue in both input paths at 1280x'+height, 'output', async () => {
+      await page.setViewportSize({width:1280,height});
+      await page.evaluate(()=>window.fixture.startGamepad());
+      await outputSummary().focus(); await pad('confirm'); await expected('ShowModal');
+      const symbols=keyboard().getByRole('button',{name:/^符号层/});
+      const close=keyboard().getByRole('button',{name:/返回/});
+      await close.focus(); await pad('nav-left');
+      assert.equal(await active(symbols),true); await expected('BasicNav');
+      assert.equal(await symbols.textContent(),'符号层 关');
+      await pad('confirm');
+      assert.equal(await symbols.textContent(),'符号层 开');
+      assert.deepEqual((await sounds()).map(record=>record.cue),['ToggleOn']);
+      await clearCues(); await symbols.tap(); await expected('ToggleOff');
+      assert.equal(await symbols.textContent(),'符号层 关');
+      await symbols.focus(); await pad('confirm',[6,2,9]);
+      assert.equal(await symbols.textContent(),'符号层 开');
+      assert.deepEqual(await sounds(),[],'A stale stamp cannot play the switch cue');
+      await symbols.evaluate(el=>el.click());
+      assert.equal(await symbols.textContent(),'符号层 关');
+      assert.deepEqual(await sounds(),[],'A programmatic click cannot play the switch cue');
+      await clearCues(); await symbols.tap(); await expected('ToggleOn');
+      await symbols.focus(); await pad('confirm'); await expected('ToggleOff');
+      assert.equal(await active(symbols),true);
+      await pad('nav-right'); assert.equal(await active(close),true); await expected('BasicNav');
+      await pad('back'); await expected('HideModal'); await keyboard().waitFor({state:'detached'});
+      assert.deepEqual(await page.evaluate(()=>[window.fixture.selectedKeys,window.fixture.actions]),[[],[]]);
+    });
+  }
   await check('Shortcut output keyboard owns open and cancellation but selection sounds once', 'output', async () => {
     await page.evaluate(()=>window.fixture.startGamepad());
     const opener=outputSummary(); await opener.focus();
