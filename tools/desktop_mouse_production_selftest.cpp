@@ -774,12 +774,13 @@ int main(){
             "unavailable visibility keeps a checked move without injecting a wake");
         hit=hwnd(99);
         verify(!step(16)&&moves==beforeMove+1,"unknown visibility never admits a foreign hit");
-        cursorInfoReady=true;cursorFlags=CURSOR_SUPPRESSED;cursorEventAtHit=true;++g_desktopMouseCursorEpoch;
-        hit=hwnd(30);
-        verify(step(125)&&moves==beforeMove+2&&cursorWakeAttempts==before+2,
+        cursorInfoReady=true;cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+        hit=hwnd(30);verify(step(0),"observe a visible cursor before the late event control");
+        cursorFlags=CURSOR_SUPPRESSED;cursorEventAtHit=true;++g_desktopMouseCursorEpoch;
+        verify(step(125)&&moves==beforeMove+3&&cursorWakeAttempts==before+2,
             "late visibility event skips only the wake packet, not the checked move");
         revokeAtHit=true;
-        verify(!step(16)&&moves==beforeMove+2,"foreground revocation still denies the checked move");
+        verify(!step(16)&&moves==beforeMove+3,"foreground revocation still denies the checked move");
         cursorEventAtHit=revokeAtHit=false;observedWindow=10;
         cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
         modeledTick=xboxFrame.tick;
@@ -882,8 +883,13 @@ int main(){
             "next hidden episode may make two attempts while preserving checked position on failure");
         verify(step(64)&&step(61)&&cursorWakeAttempts==attempts+4&&cursorWakePackets==packets+1&&moves==beforeMove+5,
             "unchanged ordinary hiding stops after two failures even when the cooldown elapses");
-        for(auto boundary:{"game","summon","power"}){
+        const auto nextSuppression=[&]{
+            cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+            verify(step(0),"observe visibility to start an independent failure control");
             cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+        };
+        for(auto boundary:{"game","summon","power"}){
+            nextSuppression();
             onceAtWake=[&]{
                 if(std::string_view(boundary)=="game"){auto game=noGame;game.game.pid=55;publish(game);}
                 else if(std::string_view(boundary)=="summon")g_desktopMouseSummonUntil=modeledTick+100;
@@ -896,6 +902,7 @@ int main(){
             publish(noGame);g_desktopMouseSummonUntil=0;sleepCurrent=true;
         }
         for(const auto change:{"hit","root","capture","menu","active","cursor"}){
+            nextSuppression();
             const auto priorCursor=cursor;
             const auto priorHit=hit,priorRoot=hitRoot,priorCapture=capture;
             const auto priorFlags=guiFlags;
@@ -917,6 +924,33 @@ int main(){
         cursorWakeSucceeds=true;cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
         modeledTick=xboxFrame.tick;
         verify(deckProof(DeckState::Clear,modeledTick),"restore qualification after the visibility retry case");
+    }
+    {
+        auto retry=xboxFrame;
+        retry.tick=modeledTick=6000;
+        verify(deckProof(DeckState::Clear,modeledTick),"renew qualification for persistent touch suppression");
+        cursor={-400,30};cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+        const auto step=[&](ULONGLONG elapsed=0){retry.tick=modeledTick+=elapsed;return desktopMouseDispatch(move,retry);};
+        const auto before=cursorWakeAttempts,reads=cursorInfoReads;
+        verify(step()&&cursorWakeAttempts==before+1,"first suppressed wake submits");
+        verify(step(64)&&step(61)&&cursorWakeAttempts==before+2,"suppressed wake gets one confirmed retry");
+        const auto afterRetry=moves;
+        verify(step(64)&&step(61)&&step(16)&&cursorWakeAttempts==before+2&&moves==afterRetry+3,
+            "held stick with persistent touch suppression stops injecting after two wakes but still positions");
+        verify(cursorInfoReads==reads+2,"suppressed attempts read only on first motion and at the retry deadline");
+
+        cursorInfoReady=false;++g_desktopMouseCursorEpoch;
+        verify(step(16)&&cursorWakeAttempts==before+2,"unknown visibility cannot replenish a spent wake budget");
+        cursorInfoReady=true;cursorFlags=0;++g_desktopMouseCursorEpoch;
+        verify(step(16)&&cursorWakeAttempts==before+2,"hidden and suppressed share one wake budget until visible");
+        cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+        verify(step(16)&&cursorWakeAttempts==before+2,"confirmed visibility restores a later episode without waking now");
+        cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+        verify(step(16)&&cursorWakeAttempts==before+3,"later suppression can wake again after seeing visible");
+        cursorFlags=CURSOR_SHOWING;
+        verify(step(64)&&step(61)&&cursorWakeAttempts==before+3,"suppressed retry reads afresh and cancels if visible without a hook event");
+        modeledTick=xboxFrame.tick;
+        verify(deckProof(DeckState::Clear,modeledTick),"restore qualification after persistent touch suppression");
     }
     verify(dispatch(key)==1&&injected.back().action==Backspace,"known shell focus receives configured keys");
     ++g_desktopMouseBoundary;

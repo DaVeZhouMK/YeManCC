@@ -70048,8 +70048,8 @@ enum class DesktopCursor { Unknown, Visible, Hidden, Suppressed };
 struct DesktopCursorObservation {
     enum class WakeResult { NotSubmitted, Failed, Sent };
     DesktopCursor state=DesktopCursor::Unknown;
-    unsigned hiddenWakeRemaining=2;
-    ULONGLONG confirmHiddenAt=0;
+    unsigned wakeRemaining=2;
+    ULONGLONG confirmAt=0;
 };
 static DesktopCursorObservation* desktopMouseCursorVisibility(bool mayRead) {
     struct Cache {std::uint64_t epoch=0;ULONGLONG checkedAt=0,lastMove=0;bool newGesture=true;DesktopCursorObservation observed;};
@@ -70063,9 +70063,9 @@ static DesktopCursorObservation* desktopMouseCursorVisibility(bool mayRead) {
     // First motion reads visibility even if the UI has not installed its hook.
     cache.newGesture|=desktopMouseSetCursorDemand(true);
     const auto epoch=g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
-    const bool confirmHidden=cache.observed.confirmHiddenAt&&now>=cache.observed.confirmHiddenAt;
+    const bool confirm=cache.observed.confirmAt&&now>=cache.observed.confirmAt;
     const ULONGLONG fallbackMs=cache.observed.state==DesktopCursor::Visible&&g_desktopMouseCursorEvents.load(std::memory_order_relaxed)?500:250;
-    if(cache.epoch!=epoch||cache.newGesture||confirmHidden||now-cache.checkedAt>=fallbackMs){
+    if(cache.epoch!=epoch||cache.newGesture||confirm||now-cache.checkedAt>=fallbackMs){
         CURSORINFO cursorInfo{};cursorInfo.cbSize=sizeof(cursorInfo);
         const auto state=!GetCursorInfo(&cursorInfo)?DesktopCursor::Unknown:
             (cursorInfo.flags&CURSOR_SUPPRESSED)?DesktopCursor::Suppressed:
@@ -70074,14 +70074,18 @@ static DesktopCursorObservation* desktopMouseCursorVisibility(bool mayRead) {
         desktopMouseRecordRouteFact(state==DesktopCursor::Unknown?Fact::CursorUnknown:
             state==DesktopCursor::Suppressed?Fact::CursorSuppressed:
             state==DesktopCursor::Visible?Fact::CursorVisible:Fact::CursorHidden);
-        if(cache.newGesture||state!=cache.observed.state)cache.observed={state};
-        else if(confirmHidden)cache.observed.confirmHiddenAt=0;
+        // A failed observation or a change between invisible states is not a new episode.
+        if(cache.newGesture||state==DesktopCursor::Visible)cache.observed={state};
+        else {
+            cache.observed.state=state;
+            if(confirm)cache.observed.confirmAt=0;
+        }
         cache.epoch=epoch;cache.checkedAt=now;cache.newGesture=false;
     }
     return &cache.observed;
 }
 
-static DesktopCursorObservation::WakeResult desktopMouseWakeCursor(POINT target,DesktopCursorObservation* hidden,ULONGLONG& nextAttempt) {
+static DesktopCursorObservation::WakeResult desktopMouseWakeCursor(POINT target,DesktopCursorObservation& observed,ULONGLONG& nextAttempt) {
     using Result=DesktopCursorObservation::WakeResult;
     const auto now=GetTickCount64();
     if(now<nextAttempt)return Result::NotSubmitted;
@@ -70097,14 +70101,11 @@ static DesktopCursorObservation::WakeResult desktopMouseWakeCursor(POINT target,
     INPUT input{};input.type=INPUT_MOUSE;
     if(!normalized(target.x,GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_CXVIRTUALSCREEN),input.mi.dx)||
        !normalized(target.y,GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN),input.mi.dy))return Result::NotSubmitted;
-    if(hidden)--hidden->hiddenWakeRemaining;
     input.mi.dwFlags=MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK;
-    if(SendInput(1,&input,sizeof(input))!=1)return Result::Failed;
-    // Submission is not visibility. Verify once on later motion, after the
-    // cooldown, before spending the remaining ordinary-hidden attempt.
-    if(hidden){if(hidden->hiddenWakeRemaining)hidden->confirmHiddenAt=nextAttempt;}
-    else g_desktopMouseCursorEpoch.fetch_add(1,std::memory_order_release);
-    return Result::Sent;
+    // Even an accepted packet does not prove the cursor is visible. Before
+    // another attempt, read visibility again on motion after the cooldown.
+    if(--observed.wakeRemaining)observed.confirmAt=nextAttempt;
+    return SendInput(1,&input,sizeof(input))==1?Result::Sent:Result::Failed;
 }
 
 static bool desktopMousePopup(HWND window,DWORD thread,DWORD pid) {
@@ -70258,10 +70259,10 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
     if(move){
         static ULONGLONG nextWakeAt=0; // active motion only
-        const bool hiddenWake=cursorObservation&&cursorObservation->state==DesktopCursor::Hidden&&cursorObservation->hiddenWakeRemaining&&
-            !cursorObservation->confirmHiddenAt;
+        const bool needsWake=cursorObservation&&cursorObservation->wakeRemaining&&!cursorObservation->confirmAt&&
+            (cursorObservation->state==DesktopCursor::Hidden||cursorObservation->state==DesktopCursor::Suppressed);
         // A wake in Explorer also needs the starting point in the same folder.
-        if(cursorObservation&&(hiddenWake||cursorObservation->state==DesktopCursor::Suppressed)&&
+        if(needsWake&&
            GetTickCount64()>=nextWakeAt&&(!c.explorer||GetAncestor(atStart(),GA_ROOT)==foreground)&&
            cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire)){
             // Hit testing can overlap a popup opening without a foreground
@@ -70274,7 +70275,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
             if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
             if(cursorEpoch!=g_desktopMouseCursorEpoch.load(std::memory_order_acquire))return deny(RouteFact::WakeRouteChanged);
             using Result=DesktopCursorObservation::WakeResult;
-            const auto wake=desktopMouseWakeCursor(target,hiddenWake?cursorObservation:nullptr,nextWakeAt);
+            const auto wake=desktopMouseWakeCursor(target,*cursorObservation,nextWakeAt);
             if(wake==Result::Sent){desktopMouseRecordRouteFact(RouteFact::WakeSubmitted);return 1;}
             desktopMouseRecordRouteFact(wake==Result::Failed?RouteFact::WakeRejected:RouteFact::WakeNotSubmitted);
             // After a refused SendInput, recheck routing before positioning.
