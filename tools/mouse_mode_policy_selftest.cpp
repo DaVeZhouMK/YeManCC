@@ -3,6 +3,7 @@
 #include "mouse_mode_foreground_rules.h"
 #include "mouse_mode_application_rules.h"
 #include "desktop_mouse_deck_proof.h"
+#include "sleep_power_state.h"
 #include <array>
 #include <iostream>
 #include <future>
@@ -32,19 +33,25 @@ static NativeGameValveSnapshot g_gameValveTarget;
 static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveObservation;
 // This fixture still runs the ordinary JoyXoff foreground path. The desktop
 // proof and its actual native consumers have their own production fixture.
-namespace ymcc::sleeppower {struct SharedPowerV1 {std::uint64_t generation=0;};}
 namespace ymcc::gameInventory {static std::atomic<std::uint64_t> invalidation{0};}
 static std::atomic<std::uint64_t> g_desktopMouseBoundary{0},g_desktopMouseSafety{0},g_desktopMouseSummonUntil{0};
 static std::uint64_t GetTickCount64(){return 0;}
 static std::atomic<bool> g_desktopMouseBackendSelected{false};
 static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
-static void desktopMouseRefreshDeckProof(){}
-static bool desktopMousePhysicalDeck(){return false;}
-static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&){return false;}
+static bool applicationPowerReady=false,applicationPhysicalDeck=false;
+static unsigned applicationPowerReads=0,applicationDeckOffers=0;
+static void desktopMouseRefreshDeckProof(const ymcc::sleeppower::SharedPowerV1&){++applicationDeckOffers;}
+static bool desktopMousePhysicalDeck(){return applicationPhysicalDeck;}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& value){
+ ++applicationPowerReads;
+ if(!applicationPowerReady)return false;
+ value.generation=1;value.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;return true;
+}
 static bool desktopMouseGameClear(const NativeGameValveSnapshot*,std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t){return false;}
 static bool desktopMouseStartMenuSurface(const std::wstring&,bool){return false;}
 static void desktopMouseRefreshGameProof(const ymcc::mousePolicy::Context&,const NativeGameValveSnapshot*,bool,const ymcc::sleeppower::SharedPowerV1&){}
 static void desktopMouseBoundary(){}
+static void desktopMouseScheduleCursorHook() noexcept {}
 static std::mutex g_gameValveMx,g_gameRulesMx;
 static std::atomic<unsigned long long>g_gameRulesEpoch{100};
 static std::atomic<int>g_mousePolicyMode{1};
@@ -248,6 +255,29 @@ static void semiStaticOffCases(){
  need(until([&]{return cached.state().value("scene",std::string{})=="blacklist"&&!backendLive.load();}),"new-blacklist-never-retains-old-on");
  cached.stop();
 }
+static void desktopPowerOfferCases(){
+ const auto prior=g_mousePolicyMode.exchange(2);
+ g_desktopMouseBackendSelected=true;
+ const auto reads=applicationForegroundReads;
+ const auto suspended=mouseModeObserveForeground();
+ need(suspended.desktopOnly&&!suspended.powerReady&&!suspended.desktopDeckKnown&&!decide(Mode::On,suspended).on&&
+      applicationDeckOffers==0&&applicationForegroundReads==reads,"not Ready skips Deck observation and desktop identity lookup");
+ applicationPowerReady=true;applicationPhysicalDeck=true;
+ const auto physical=mouseModeObserveForeground();
+ need(physical.physicalDeck&&!decide(Mode::On,physical).on&&applicationDeckOffers==0,"physical Deck does not queue an ownership read");
+ applicationPhysicalDeck=false;
+ const auto ready=mouseModeObserveForeground();
+ need(ready.powerReady&&!ready.desktopDeckKnown&&applicationDeckOffers==1,"Ready can offer a fresh proof but does not grant input yet");
+ g_mousePolicyMode=0;
+ const auto checks=applicationPowerReads;
+ need(mouseModeObserveForeground().desktopDeckKnown&&applicationDeckOffers==1&&checks==applicationPowerReads,
+      "explicit Off keeps its existing provider path without waiting on the coordinator");
+ g_desktopMouseBackendSelected=false;g_mousePolicyMode=2;applicationPowerReady=false;
+ need(!mouseModeObserveForeground().desktopOnly&&applicationDeckOffers==1&&checks==applicationPowerReads,
+      "standalone JoyXoff does not take the YMCC Deck proof path");
+ g_mousePolicyMode=prior;
+}
+
 static void applicationScopeCases(){
  auto observe=[&](const std::string& image,std::uint32_t pid=10,std::uint64_t created=100){
   g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(g_gameValveTarget));
@@ -499,7 +529,7 @@ int main(int argc,char** argv){try{
  Context desktop{1,10,100,true,false,false},windowed{2,20,200,false,false,false},full{3,20,200,false,false,false},ymcc{4,30,300,false,true,false},unknown{};
  windowed.game=full.game=true;windowed.identityKnown=full.identityKnown=true;windowed.foregroundImage=full.foregroundImage="c:/games/title.exe";
  need(decide(Mode::Auto,desktop).on,"confirmed-desktop-enable");need(!decide(Mode::Auto,windowed).on,"windowed-game-off");need(!decide(Mode::Auto,full).on,"fullscreen-game-off");need(!decide(Mode::Auto,ymcc).on,"ymcc-pauses-auto");need(!decide(Mode::Auto,unknown).on,"null-foreground-never-desktop");need(decide(Mode::On,full).on,"manual-on-ignores-game");need(!decide(Mode::Off,desktop).on,"manual-off-ignores-desktop");auto sd=desktop;sd.steam=true;need(!decide(Mode::On,sd).on,"sd-admission-before-manual-on");
- applicationScopeCases();
+ desktopPowerOfferCases();applicationScopeCases();
  auto custom=desktop;custom.customRule=-1;
  need(!decide(Mode::Auto,custom).on,"custom-blacklist-overrides-desktop");
  need(!decide(Mode::On,custom).on,"manual-on-inherits-custom-blacklist");

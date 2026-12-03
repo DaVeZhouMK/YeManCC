@@ -55,7 +55,8 @@ static std::atomic<bool> g_desktopMouseCursorEvents{true};
 static std::atomic<std::uint64_t> g_desktopMouseSafety{1};
 struct DesktopMouseFocusResume {
     std::optional<ymcc::desktopMouse::Mapper::PointerContinuation> pointer;
-    std::uint64_t safety=0,power=0,inventory=0,rules=0,retiredAt=0;
+    ymcc::desktopMouse::DeckProof::PowerStamp power;
+    std::uint64_t safety=0,inventory=0,rules=0,retiredAt=0;
 };
 static DesktopMouseFocusResume g_desktopMouseFocusResume;
 static std::atomic<int> g_mousePolicyMode{2};
@@ -108,15 +109,21 @@ static std::uintptr_t observedWindow=10;
 static DWORD observedPid=20;
 static unsigned offers=0,scans=0;
 static std::function<void()> queued;
+static std::optional<SharedPowerV1> modeledCoordinatorPower;
+static bool sharedPowerLifecycleCurrent(const SharedPowerV1& value){
+    return sleepCurrent&&ymcc::sleeppower::samePowerRevocation(value,modeledCoordinatorPower.value_or(g_desktopMousePower));
+}
 struct Cancellation {
+    std::optional<SharedPowerV1> captured;
     explicit operator bool()const{return sleepCurrent;}
-    bool cancelled()const{return !sleepCurrent;}
-    void reset(){}
+    bool cancelled()const{return !sleepCurrent||(captured&&!sharedPowerLifecycleCurrent(*captured));}
+    void reset(){captured.reset();}
 };
 static Cancellation g_desktopMousePowerCancellation;
-static Cancellation observeSharedPowerRevocation(const SharedPowerV1&){return {};}
-static bool sharedPowerLifecycleCurrent(const SharedPowerV1& value){return sleepCurrent&&value.generation==21;}
-static bool captureSharedPowerLifecycle(SharedPowerV1& value){value=g_desktopMousePower;return sharedPowerLifecycleCurrent(value);}
+static Cancellation observeSharedPowerRevocation(const SharedPowerV1& value){return {value};}
+static bool captureSharedPowerLifecycle(SharedPowerV1& value){
+    value=modeledCoordinatorPower.value_or(g_desktopMousePower);return sharedPowerLifecycleCurrent(value);
+}
 using ymcc::desktopMouse::DeckState;
 using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
 static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
@@ -128,7 +135,11 @@ static const std::string& gameInputOwnerSession(){static const std::string sessi
 using json=nlohmann::json;
 static auto modeledInput=std::make_shared<json>(json::object());
 static bool modeledPrimary=true;
+static unsigned deckReads=0;
+static std::function<void()> onceAtDeckRead;
 static std::shared_ptr<const json> ymSettingsSectionView(const char*,bool* primary){
+    ++deckReads;
+    if(onceAtDeckRead)std::exchange(onceAtDeckRead,{})();
     std::lock_guard lock(modeledSettingsMx);*primary=modeledPrimary;return modeledInput;
 }
 static DeckState desktopMouseReadDeckState();
@@ -239,7 +250,8 @@ int main(){
     auto verify=[&](bool value,const char* what){++checks;if(!value){std::cerr<<what<<'\n';std::exit(1);}};
     auto deliver=[] {auto work=std::exchange(queued,{});if(work)work();};
     auto publish=[](const NativeGameValveSnapshot& value){g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(value));};
-    const auto deckProof=[](DeckState state,ULONGLONG at){return g_desktopMouseDeckProof.publish(g_desktopMouseDeckProof.readToken(),state,at);};
+    const auto deckProof=[](DeckState state,ULONGLONG at){return g_desktopMouseDeckProof.publish(
+        g_desktopMouseDeckProof.readToken(),state,at,desktopMouseDeckPower(g_desktopMousePower));};
     NativeGameValveSnapshot noGame;
     g_desktopMousePower.generation=21;
     g_desktopMousePower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
@@ -253,9 +265,9 @@ int main(){
     verify(!desktopMouseCurrent(),"no snapshot denies Start11 output");
     publish(noGame);
     verify(!desktopMouseCurrent(),"missing Deck proof denies otherwise qualified desktop");
-    desktopMouseRefreshDeckProof();
+    desktopMouseRefreshDeckProof(g_desktopMousePower);
     verify(offers==1&&queued,"Deck proof queues on the existing pool");
-    desktopMouseRefreshDeckProof();verify(offers==1,"focus wakes share one pending Deck proof");
+    desktopMouseRefreshDeckProof(g_desktopMousePower);verify(offers==1,"focus wakes share one pending Deck proof");
     deliver();offers=0;
     verify(desktopMouseCurrent(),"empty proof uses qualification rules, not positive target rules");
     g_desktopMouseContext.desktop=false;
@@ -304,7 +316,8 @@ int main(){
         const auto old=g_desktopMouseDeckProof.readToken();
         DesktopMouseDeckChange settings(g_desktopMouseDeckProof,true);
         verify(dispatch(click)==0,"an in-flight intent commit denies a new down");
-        verify(!g_desktopMouseDeckProof.publish(old,DeckState::Clear,modeledTick),"an overlapping observation cannot revive a retired receipt");
+        verify(!g_desktopMouseDeckProof.publish(old,DeckState::Clear,modeledTick,desktopMouseDeckPower(g_desktopMousePower)),
+            "an overlapping observation cannot revive a retired receipt");
         verify(dispatch({Event::Up,LeftClick})==1&&!injected.empty()&&injected.back().kind==Event::Up,
             "revoked admission still settles owed ups");
         injected.clear();
@@ -316,13 +329,14 @@ int main(){
         modeledTick+=ymcc::desktopMouse::DeckProof::MaxAgeMs;
         verify(!desktopMouseCurrent(),"Deck proof expires even without a background response");
         modeledPrimary=false;
-        desktopMouseRefreshDeckProof();deliver();
+        desktopMouseRefreshDeckProof(g_desktopMousePower);deliver();
         verify(!desktopMouseCurrent(),"a missing primary settings snapshot does not grant output");
         modeledPrimary=true;
         modeledTick+=1000;
         *modeledInput={{"outputTarget",{{"persona","steamdeck"},{"buttonMappingEnabled",true}}}};
-        desktopMouseRefreshDeckProof();deliver();
-        verify(g_desktopMouseDeckProof.state(modeledTick)==DeckState::Owned&&!desktopMouseCurrent(),"effective stored Deck intent denies before Host build");
+        desktopMouseRefreshDeckProof(g_desktopMousePower);deliver();
+        verify(g_desktopMouseDeckProof.state(modeledTick,desktopMouseDeckPower(g_desktopMousePower))==DeckState::Owned&&!desktopMouseCurrent(),
+            "effective stored Deck intent denies before Host build");
         modeledInput->clear();
         modeledTick=originalTick;offers=0;
         verify(deckProof(DeckState::Clear,modeledTick),"restore independently qualified desktop proof for remaining controls");
@@ -435,10 +449,23 @@ int main(){
         verify(step()&&moves==beforeMoves+2,"held input cannot cross between taskbars");
         hit=hwnd(55);capture=hwnd(30);
         verify(step()&&moves==beforeMoves+2,"Explorer capture cannot move on separate taskbar chrome");
+        capture=hwnd(55);
+        verify(step()&&moves==beforeMoves+3&&injected.size()==beforeActions+1,
+            "own held click keeps moving while the verified taskbar root holds capture");
+        verify(!desktopMouseDispatch(click,frame)&&!desktopMouseDispatch(scroll,frame)&&injected.size()==beforeActions+1,
+            "taskbar capture cannot authorize extra clicks or wheel events");
+        hit=hwnd(52);
+        verify(step()&&moves==beforeMoves+3,"captured taskbar movement cannot enter another root");
+        hit=hwnd(55);hitAtStart=hwnd(30);
+        verify(step()&&moves==beforeMoves+3,"capture is not permission to move in from another window");
+        hit=hwnd(53);capture=hwnd(53);hitAtStart=hwnd(53);
+        verify(step()&&moves==beforeMoves+3,"capture exception is not inherited by the desktop host");
+        hit=hwnd(55);
+        hitAtStart=hwnd(51);
         capture=nullptr;activeMissing=true;
-        verify(step()&&moves==beforeMoves+3,"same taskbar can move through a transient active-window gap");
+        verify(step()&&moves==beforeMoves+4,"same taskbar can move through a transient active-window gap");
         frame.pad.wButtons=0;
-        verify(step()&&moves==beforeMoves+4&&injected.size()==beforeActions+2&&
+        verify(step()&&moves==beforeMoves+5&&injected.size()==beforeActions+2&&
             injected.back().kind==Event::Up&&injected.back().action==action,
             "taskbar release settles exactly once without forcing the stick to center");
         activeMissing=false;hitAtStart.reset();
@@ -885,6 +912,11 @@ int main(){
         sleepCurrent=false;
         verify(!desktopMouseRebindFocus(next,current)&&!g_desktopMouseFeeding,"a revoked power receipt prevents fast focus rebind");
         sleepCurrent=true;
+        modeledCoordinatorPower=g_desktopMousePower;++modeledCoordinatorPower->observedNotificationSequence;
+        verify(!desktopMouseFocusCanResume(g_desktopMouseFocusResume,next,desktopMouseDeckPower(*modeledCoordinatorPower),modeledTick)&&
+            !desktopMouseRebindFocus(next,current)&&!g_desktopMouseFeeding,
+            "a same-generation notification prevents replay of the previous pointer continuation");
+        modeledCoordinatorPower.reset();
         auto changedRules=next;++changedRules.rulesEpoch;
         verify(!desktopMouseRebindFocus(changedRules,current)&&!g_desktopMouseFeeding,"a rule epoch change cannot reuse the old stick proof");
         if(button==XINPUT_GAMEPAD_A){
@@ -1100,7 +1132,7 @@ int main(){
             auto c=sameWindow;
             c.desktopBoundary=g_desktopMouseBoundary.load();
             c.desktopSafety=g_desktopMouseSafety.load();
-            c.desktopDeckKnown=g_desktopMouseDeckProof.state(modeledTick)!=DeckState::Unknown;
+            c.desktopDeckKnown=g_desktopMouseDeckProof.state(modeledTick,desktopMouseDeckPower(g_desktopMousePower))!=DeckState::Unknown;
             ++observations;
             return c;
         };
@@ -1117,11 +1149,10 @@ int main(){
             return !state.value("on",false)||g_desktopMouseFeeding.load();
         },{},[&]{
             if(!loseAndRenew.exchange(false))return;
-            const auto token=g_desktopMouseDeckProof.readToken();
-            verify(g_desktopMouseDeckProof.publish(token,DeckState::Unknown,modeledTick),"Deck read became unknown");
+            verify(deckProof(DeckState::Unknown,modeledTick),"Deck read became unknown");
             desktopMousePump();
             verify(!g_desktopMouseFeeding,"unknown Deck ownership retires output");
-            verify(g_desktopMouseDeckProof.publish(token,DeckState::Clear,modeledTick),"renewal completes before policy observation");
+            verify(deckProof(DeckState::Clear,modeledTick),"renewal completes before policy observation");
             runtime.wake(); // Relay the native fixture's modeled wake to the real worker.
         }},Mode::On);
         const auto initial=runtime.set(Mode::On);
@@ -1424,5 +1455,37 @@ int main(){
     verify(scans==beforeScans,"fresh absence after queue admission avoids scanning");
     next();source.live=true;
     expectScan("reconnecting preserves the original cadence after cancellation");
+
+    const auto oldPower=g_desktopMousePower;
+    verify(deckProof(DeckState::Clear,modeledTick),"seed a still-fresh Deck receipt before suspension");
+    modeledCoordinatorPower=oldPower;
+    const auto stateFor=[&](const SharedPowerV1& power){
+        return g_desktopMouseDeckProof.state(modeledTick,desktopMouseDeckPower(power));
+    };
+    desktopMouseRefreshDeckProof(oldPower);
+    verify(!!queued,"previously Ready Deck observation queued");
+    const auto beforeSleepReads=deckReads;
+    modeledCoordinatorPower->phase=1;
+    deliver();
+    verify(deckReads==beforeSleepReads,"revocation before pool dispatch prevents a settings read");
+
+    modeledCoordinatorPower->phase=0;
+    ++modeledCoordinatorPower->suspendSerial;
+    verify(stateFor(*modeledCoordinatorPower)==DeckState::Unknown,"same-generation Ready cannot reuse the previous suspend serial's proof");
+    const auto duringReadPower=*modeledCoordinatorPower;
+    desktopMouseRefreshDeckProof(duringReadPower);
+    verify(!!queued,"Ready with a changed suspend serial bypasses the old offer throttle");
+    onceAtDeckRead=[] {++modeledCoordinatorPower->observedNotificationSequence;};
+    deliver();
+    verify(deckReads==beforeSleepReads+1&&stateFor(duringReadPower)==DeckState::Unknown&&
+        stateFor(*modeledCoordinatorPower)==DeckState::Unknown,"revocation during the read publishes neither an old nor a new receipt");
+    desktopMouseRefreshDeckProof(*modeledCoordinatorPower);deliver();
+    verify(deckReads==beforeSleepReads+2&&stateFor(*modeledCoordinatorPower)==DeckState::Clear,
+        "new Ready notification gets its own read without waiting on the retired throttle");
+    verify(stateFor(duringReadPower)==DeckState::Unknown,"notification sequence independently binds the new result");
+    const auto wakeBeforeRenewal=g_mousePolicy.wakes;
+    modeledTick+=1000;desktopMouseRefreshDeckProof(*modeledCoordinatorPower);deliver();
+    verify(deckReads==beforeSleepReads+3&&stateFor(*modeledCoordinatorPower)==DeckState::Clear&&
+        g_mousePolicy.wakes==wakeBeforeRenewal,"a stable Deck renewal does not wake or retire input");
     std::cout<<"DESKTOP_MOUSE_PRODUCTION_CHECKS="<<checks<<'\n';
 }

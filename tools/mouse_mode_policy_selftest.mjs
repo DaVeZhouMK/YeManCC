@@ -8,7 +8,7 @@ for(let i=0;i<args.length;++i){
 }
 assert.equal(positional.length,1,'Expected one evidence directory');
 const root=path.resolve(import.meta.dirname,'..'),out=path.resolve(positional[0]);fs.mkdirSync(out,{recursive:true});
-const inputs=['native/main.cpp','native/game_application_catalog.h','native/game_library_blacklist_entries.h','native/mouse_mode_application_rules.h','tools/fixtures/legion_motion_consumer/extract_main.mjs','native/mouse_mode_policy.h','native/mouse_mode_foreground.h','native/mouse_mode_foreground_rules.h','tools/mouse_mode_policy_selftest.cpp','deps/json/json.hpp'];const hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');const hashes=Object.fromEntries(inputs.map(f=>[f,hash(path.join(root,f))]));
+const inputs=['native/main.cpp','native/game_application_catalog.h','native/game_library_blacklist_entries.h','native/mouse_mode_application_rules.h','tools/fixtures/legion_motion_consumer/extract_main.mjs','native/mouse_mode_policy.h','native/mouse_mode_foreground.h','native/mouse_mode_foreground_rules.h','native/desktop_mouse_deck_proof.h','native/sleep_power_state.h','tools/mouse_mode_policy_selftest.cpp','deps/json/json.hpp'];const hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');const hashes=Object.fromEntries(inputs.map(f=>[f,hash(path.join(root,f))]));
 const prefix=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');const results=[];
 const variants=selected==='desktop-focus'?['Checked','Optimized','desktop-focus-disabled','desktop-focus-gap-disabled']:selected?['Checked','Optimized','release-retry-disabled','release-retry-no-backoff','release-retry-no-context-check','stale-off-publication']:['Checked','Optimized','desktop-guard-removed','old-shell-class-filter','stale-off-publication','old-desktop-only','category-guards-removed'];
 for(const variant of variants){
@@ -28,7 +28,7 @@ for(const variant of variants){
  if(variant==='old-shell-class-filter')rules=rules.replace('if(image==windows+L"\\\\explorer.exe")return true;','if(image==windows+L"\\\\explorer.exe")return windowClass==L"Progman"||windowClass==L"Shell_TrayWnd";');
  fs.writeFileSync(path.join(dir,'mouse_mode_foreground_rules.h'),rules);
  const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8');
- fs.writeFileSync(path.join(dir,'mouse_mode_application_consumer.inc'),extract(main,'mouseModeObserveForeground').code);
+ fs.writeFileSync(path.join(dir,'mouse_mode_application_consumer.inc'),['desktopMouseDeckPower','mouseModeObserveForeground'].map(name=>extract(main,name).code).join('\n'));
  fs.writeFileSync(path.join(dir,'mouse_policy_set_consumer.inc'),['mouseModeRequestExpired','mousePolicySet','mousePolicyCycle'].map(name=>extract(main,name).code).join('\n'));
  fs.writeFileSync(path.join(dir,'mouse_auto_rules_consumer.inc'),['mouseAutoRulesParse','mouseAutoRulesSnapshot','mouseAutoRulesSet'].map(name=>extract(main,name).code).join('\n'));
  fs.copyFileSync(path.join(root,'native/mouse_mode_application_rules.h'),path.join(dir,'mouse_mode_application_rules.h'));
