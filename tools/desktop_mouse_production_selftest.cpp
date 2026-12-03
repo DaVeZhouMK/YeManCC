@@ -76,7 +76,8 @@ static struct Policy {
 static bool sleepCurrent=true,steam=false,poolReady=true;
 static std::string backend="ymcc";
 static ULONGLONG modeledTick=100;
-static std::uint64_t desktopMouseMotionTime(){return modeledTick*1000;}
+static unsigned motionClockReads=0;
+static std::uint64_t desktopMouseMotionTime(){++motionClockReads;return modeledTick*1000;}
 static double wall=50;
 static std::uintptr_t observedWindow=10;
 static DWORD observedPid=20;
@@ -321,8 +322,10 @@ int main(){
     // Stable connected-neutral samples never notify the policy worker repeatedly.
     g_xinputPads[1].wButtons=0;read(3);desktopMousePump();
     const auto beforeIdle=g_mousePolicy.samples;
+    const auto beforeIdleClock=motionClockReads;
     for(unsigned i=0;i<10000;++i)read(3);
-    verify(g_mousePolicy.samples==beforeIdle,"qualified neutral sampler adds no wake over 10000 frames");
+    verify(g_mousePolicy.samples==beforeIdle&&motionClockReads==beforeIdleClock,
+        "qualified neutral sampler adds neither a wake nor a high-resolution clock read over 10000 frames");
 
     g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;
     read(3);desktopMousePump();

@@ -24,39 +24,46 @@ int main(int argc,char** argv){
 
     SampleCadence cadence;
     Frame input{{},{12,1,1},100,1,true};
-    auto accept=[&](std::uint64_t session){const auto a=cadence.inspect(input,session,joy.deadzone);
+    unsigned motionReads=0;
+    const auto readMotion=[&]{++motionReads;return input.tick*1000;};
+    auto accept=[&](std::uint64_t session){const auto a=cadence.inspect(input,session,joy.deadzone,readMotion);
         if(a.queue)cadence.accepted(input,session,joy.deadzone);
         return a;
     };
-    verify(accept(1).edge,"first neutral sampled for arm");
+    verify(accept(1).edge&&motionReads==1,"first neutral sampled and timestamped for arm");
     unsigned idleSamples=0;
     for(unsigned i=0;i<10000;++i){input.tick+=8;if(accept(1).queue)++idleSamples;}
-    verify(idleSamples==0,"10000 stable neutral samples request no mailbox writes");
+    verify(idleSamples==0&&motionReads==1,"10000 stable neutral samples use neither mailbox nor motion clock");
     input.pad.wButtons=XINPUT_GAMEPAD_A;
-    verify(accept(1).edge,"button down queues immediately");
+    verify(accept(1).edge&&motionReads==2,"button down timestamps and queues immediately");
     unsigned heldSamples=0;
     for(unsigned i=0;i<125;++i){input.tick+=8;const auto a=accept(1);if(a.queue)++heldSamples;}
-    verify(heldSamples==0&&cadence.inspect(input,1,joy.deadzone).active,"held digital stays live without waking worker");
+    verify(heldSamples==0&&cadence.inspect(input,1,joy.deadzone,readMotion).active&&motionReads==2,
+        "held digital stays live without waking worker or reading motion clock");
     input.pad.wButtons=0;
-    verify(accept(1).edge,"button release queues even in same tick");
+    verify(accept(1).edge&&motionReads==3,"button release timestamps and queues even in same tick");
     input.pad.sThumbLX=26000;
     verify(accept(1).edge,"analog activation queues immediately");
     unsigned moves=0;
     for(unsigned i=0;i<125;++i){input.tick+=8;const auto a=accept(1);if(a.queue&&!a.edge)++moves;}
-    verify(moves==62,"steady analog paced to 16 ms per sample");
+    verify(moves==62&&motionReads==129,"steady analog still reads the clock and is paced to 16 ms per sample");
     SampleCadence precise;
     auto sameTick=input;sameTick.motionUs=300000;
     precise.accepted(sameTick,1,joy.deadzone);
-    sameTick.motionUs+=8000;
-    verify(!precise.inspect(sameTick,1,joy.deadzone).queue,"8 ms within the analog budget does not wake the worker");
-    sameTick.motionUs+=8000;
-    verify(precise.inspect(sameTick,1,joy.deadzone).queue,"analog step arrives in 16 ms even if the coarse clock does not advance");
+    std::uint64_t preciseTime=308000;
+    const auto readPrecise=[&]{return preciseTime;};
+    verify(!precise.inspect(sameTick,1,joy.deadzone,readPrecise).queue,"8 ms within the analog budget does not wake the worker");
+    preciseTime+=8000;
+    verify(precise.inspect(sameTick,1,joy.deadzone,readPrecise).queue&&sameTick.motionUs==preciseTime,
+        "analog step arrives in 16 ms on the same clock even if the coarse tick does not advance");
     input.pad.sThumbLX=0;
     verify(accept(1).edge&&accept(2).edge,"analog neutral and renewed session both queue");
     ++input.lease;
     verify(accept(2).edge,"new boundary cannot use old neutral");
     input.live=false;
-    verify(accept(2).edge&&!accept(2).active,"disconnect queues once and does not report held input");
+    const auto beforeDisconnect=motionReads;
+    verify(accept(2).edge&&!accept(2).active&&motionReads==beforeDisconnect,
+        "disconnect queues once without reporting held input or reading motion clock");
 
     Inbox inbox;
     Frame tap{{},{12,1,1},80,1,true};
