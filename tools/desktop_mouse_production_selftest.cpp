@@ -1779,6 +1779,50 @@ int main(){
         armFocusCase(true);
         verify(!g_desktopMouseGameLaunches&&desktopMouseCurrent(),"throwing dispatch leaves neither an in-flight gate nor a new cutoff");
     }
+    {
+        const auto before=g_desktopMouseBoundary.load();
+        for(const auto target:{L"steam://open/library",L"steam://store/440",L"steam://run/",L"steam://run/0",L"steam://run/test",
+                L"https://example.invalid/steam://rungameid/440",L"steam://rungameid/440extra"})
+            verify(desktopMouseWithSteamGameLaunch(target,launchResult)==33&&g_desktopMouseBoundary==before,
+                "ordinary and malformed protocol requests do not retire desktop routing");
+        for(const char* target:{"https://example.invalid/Test-Game.exe","mailto:Test-Game.exe","file:///C:/Test-Game.exe%00"})
+            verify(desktopMouseShellOpenLaunchPath(target).empty(),"a non-file or embedded NUL cannot acquire executable classification");
+        verify(desktopMouseShellOpenLaunchPath("file:///C:/My%20Games/Test-Game.Exe") == L"///C:/My Games/Test-Game.Exe",
+            "file URL decoding is confined to executable classification");
+        for(const auto provider:{"joyxoff","steamdeck"}){
+            backend=provider;
+            verify(desktopMouseWithSteamGameLaunch(L"steam://rungameid/440",launchResult)==33&&g_desktopMouseBoundary==before,
+                "Steam game dispatch does not alter non-YMCC ownership");
+        }
+        backend="ymcc";
+        for(const auto target:{"C:\\Games\\Test-Game.Exe","file:///C:/My%20Games/Test-Game.Exe"}){
+            const auto cutoff=g_desktopMouseGameProofAfterLaunch.load();
+            verify(desktopMouseWithExecutableLaunch(desktopMouseShellOpenLaunchPath(target),[&]()->INT_PTR{
+                verify(g_desktopMouseGameLaunches==1&&!desktopMouseCurrent(),"shell.open retires a known executable before submission");
+                return 32;
+            })==32&&!g_desktopMouseGameLaunches&&g_desktopMouseGameProofAfterLaunch==cutoff,
+                "failed shell.open leaves no launch hold or proof cutoff");
+        }
+        armFocusCase(true);
+        g_xinputPads[1].wButtons=0;read(2);desktopMousePump();
+        g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;read(2);desktopMousePump();
+        const auto held=injected.size();
+        verify(held&&injected.back().kind==Event::Down&&injected.back().action==RightClick,"right button is owned before Steam launch");
+        verify(desktopMouseWithSteamGameLaunch(L" STEAM://rungameid/18446744073709551615 ",[&]()->INT_PTR{
+            verify(g_desktopMouseGameLaunches==1&&!desktopMouseCurrent(),"explicit Steam game URL retires desktop permission before submission");
+            desktopMousePump();
+            verify(injected.size()==held+1&&injected.back().kind==Event::Up&&injected.back().action==RightClick&&
+                !g_desktopMouseFeeding,"Steam launch settles only the previously owned button");
+            verify(desktopMouseWithSteamGameLaunch(L"steam://run/440//",[&]()->INT_PTR{
+                verify(g_desktopMouseGameLaunches==2,"overlapping Steam game launches share ownership");
+                return 32;
+            })==32&&g_desktopMouseGameLaunches==1,"failed inner URL launch cannot release the outer gate");
+            return 33;
+        })==33&&!g_desktopMouseGameLaunches,"accepted launch retains a proof cutoff, not an in-flight hold");
+        armFocusCase(true);
+        verify(!desktopMouseCurrent()&&g_desktopMouseGameProofAfterLaunch==modeledTick,
+            "post-dispatch routing cannot use the previous empty-game proof");
+    }
     desktopMouseDisarm();
     g_desktopMouseGameProofAfterLaunch=0;
     publish(noGame);

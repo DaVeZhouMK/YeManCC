@@ -69745,11 +69745,38 @@ static bool desktopMouseGameClear(const NativeGameValveSnapshot* snapshot,ULONGL
     return proof.current(now,rules,power,inventory);
 }
 
-static bool desktopMouseBeforeExecutableLaunch(const std::wstring& path) {
-    if(_wcsicmp(fspath::path(path).extension().c_str(),L".exe")!=0||mouseModeSelectedBackend()!="ymcc")return false;
-    const auto name=sgBaseName(path);
-    if(name.empty())return false;
-    {
+static bool desktopMouseSteamGameLaunch(std::wstring_view target) {
+    const auto first=target.find_first_not_of(L" \t\r\n");
+    if(first==std::wstring_view::npos)return false;
+    target=target.substr(first,target.find_last_not_of(L" \t\r\n")-first+1);
+    if(target.size()>=2&&target.front()==L'"'&&target.back()==L'"')target=target.substr(1,target.size()-2);
+    for(const std::wstring_view prefix:{L"steam://run/",L"steam://rungameid/"}){
+        if(target.size()<=prefix.size()||_wcsnicmp(target.data(),prefix.data(),prefix.size())!=0)continue;
+        auto id=target.substr(prefix.size());
+        const auto end=id.find_first_of(L"/?#");
+        id=id.substr(0,end);
+        return !id.empty()&&id.find_first_not_of(L"0123456789")==std::wstring_view::npos&&id.find_first_not_of(L'0')!=std::wstring_view::npos;
+    }
+    return false;
+}
+
+static std::wstring desktopMouseShellOpenLaunchPath(const std::string& target) {
+    // Normalize only for classification. The caller submits the original target.
+    if(ascii_lower(target.substr(0,5))=="file:"){
+        const auto end=target.find_first_of("?#",5);
+        auto path=url_decode_path(target.substr(5,end==std::string::npos?end:end-5));
+        return path.find('\0')==std::string::npos?U2W(path):std::wstring{};
+    }
+    const auto colon=target.find(':');
+    return colon==std::string::npos||colon==1?U2W(target):std::wstring{};
+}
+
+static bool desktopMouseBeforeExecutableLaunch(const std::wstring& path,bool steamGame) {
+    if(!steamGame&&_wcsicmp(fspath::path(path).extension().c_str(),L".exe")!=0)return false;
+    if(mouseModeSelectedBackend()!="ymcc")return false;
+    if(!steamGame){
+        const auto name=sgBaseName(path);
+        if(name.empty())return false;
         std::unique_lock lock(g_gameRulesMx,std::try_to_lock);
         if(lock.owns_lock()&&g_gameRulesSnapshotInitialized&&!g_gameRulesEpochExhausted&&
            g_gameRulesSnapshot&&g_gameRulesSnapshot->known){
@@ -69778,14 +69805,18 @@ static void desktopMouseFinishExecutableLaunch(bool submitted) noexcept {
     g_mousePolicy.wake();
 }
 
-static INT_PTR desktopMouseWithExecutableLaunch(const std::wstring& path,const std::function<INT_PTR()>& dispatch) {
+static INT_PTR desktopMouseWithExecutableLaunch(const std::wstring& path,const std::function<INT_PTR()>& dispatch,bool steamGame=false) {
     struct LaunchExit {
         bool active,submitted=false;
         ~LaunchExit(){if(active)desktopMouseFinishExecutableLaunch(submitted);}
-    } launch{desktopMouseBeforeExecutableLaunch(path)};
+    } launch{desktopMouseBeforeExecutableLaunch(path,steamGame)};
     const auto result=dispatch();
     launch.submitted=result>32;
     return result;
+}
+
+static INT_PTR desktopMouseWithSteamGameLaunch(std::wstring_view target,const std::function<INT_PTR()>& dispatch) {
+    return desktopMouseSteamGameLaunch(target)?desktopMouseWithExecutableLaunch({},dispatch,true):dispatch();
 }
 
 static void desktopMouseGameStartupHint(std::uint64_t rules,bool recognized,
@@ -80183,7 +80214,9 @@ static INT_PTR dispatchGenericSteamShell(HWND window,LPCWSTR verb,LPCWSTR file,
         "STEAM_SHELL_COMMAND_BUSY":"STEAM_SHELL_COMMAND_UNAVAILABLE");
     ymcc::steamcommand::Dispatch dispatch(ymcc::steamcommand::Effect::Mutation);
     if(!dispatch||!current())throw std::runtime_error("STEAM_SHELL_REQUEST_REVOKED");
-    const auto result=reinterpret_cast<INT_PTR>(ymcc::processEfficiency::shellExecute(window,verb,file,parameters,directory,show));
+    const auto result=desktopMouseWithSteamGameLaunch(file?file:L"",[&]{
+        return reinterpret_cast<INT_PTR>(ymcc::processEfficiency::shellExecute(window,verb,file,parameters,directory,show));
+    });
     dispatch.complete(result>32); // Shell acceptance only; no Steam health/effect proof.
     return result;
 }
@@ -87503,9 +87536,12 @@ static void reg_shell_app() {
         auto target = trim_ascii(url);
         if (target.empty()) return false;
         if (!is_allowed_shell_target(target)) throw std::runtime_error("blocked unsafe shell.open target");
+        const auto wideTarget=U2W(target);
         auto ret = isDirectSteamShellTarget(target)
-            ? dispatchGenericSteamShell(nullptr,L"open",U2W(target).c_str(),nullptr,nullptr,SW_SHOWNORMAL)
-            : (INT_PTR)ymcc::processEfficiency::shellExecute(nullptr, L"open", U2W(target).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            ? dispatchGenericSteamShell(nullptr,L"open",wideTarget.c_str(),nullptr,nullptr,SW_SHOWNORMAL)
+            : desktopMouseWithExecutableLaunch(desktopMouseShellOpenLaunchPath(target),[&]{
+                return (INT_PTR)ymcc::processEfficiency::shellExecute(nullptr,L"open",wideTarget.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+            });
         if (ret <= 32) throw std::runtime_error("failed to open shell target");
         return true;
     });

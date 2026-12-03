@@ -8,11 +8,12 @@ assert.ok(out,'Expected generated include path');
 const text=fs.readFileSync(source,'utf8');
 const functions=['inputHostBeginBuildPersona','inputHostEndBuildPersona','inputHostSetBoundPersona','inputHostClearBoundPersona',
   'desktopMouseSetCursorDemand','desktopMouseRecordRouteFact',
-  'sgBaseName','sgNamePatternMatches','sgNameExcludedBy','nativeIsConfiguredGameExe',
+  'U2W','ascii_lower','hex_value','url_decode_path','sgBaseName','sgNamePatternMatches','sgNameExcludedBy','nativeIsConfiguredGameExe',
   'desktopMouseFocusBoundary','desktopMouseBoundary','nativeValveStoreObservation','desktopMousePhysicalFrame',
   'desktopMouseRetireExcludedXbox','desktopMouseObserveXboxIdentity','desktopMouseOfferInput','desktopMouseDisarm',
   'desktopMouseDeckPower','desktopMousePauseForFocus','desktopMouseFocusCanResume','desktopMouseResumePointer',
-  'desktopMouseGameClear','desktopMouseBeforeExecutableLaunch','desktopMouseFinishExecutableLaunch','desktopMouseWithExecutableLaunch',
+  'desktopMouseGameClear','desktopMouseSteamGameLaunch','desktopMouseShellOpenLaunchPath','desktopMouseBeforeExecutableLaunch',
+  'desktopMouseFinishExecutableLaunch','desktopMouseWithExecutableLaunch','desktopMouseWithSteamGameLaunch',
   'desktopMouseWantsStartupWindowFact','desktopMouseGameStartupHint','desktopMouseOfferAutomaticGame','desktopMouseSourceKnownAbsent','desktopMouseReadDeckState','desktopMouseRefreshDeckProof','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseCurrent','desktopMouseFocusGap','desktopMouseRebindFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot',
   'desktopMouseSourceCurrent','desktopMouseCursorVisibility','desktopMouseWakeCursor','desktopMousePopup','desktopMouseDispatch',
   'desktopMouseSilenceRemainingMs','desktopMouseActiveRemainingMs','desktopMouseDeadline','desktopMousePump'];
@@ -22,6 +23,9 @@ assert.ok(cursor,'Missing production cursor visibility type');
 const observation=extract(text,'DesktopCursorObservation','struct');
 const launchHandler=text.match(/ipc_on\("shell\.execute",[\s\S]+?\n    \}\);/)?.[0];
 assert.match(launchHandler??'',/desktopMouseWithExecutableLaunch\(executable,\[&\]\(\) -> INT_PTR \{\s*return isDirectSteamShellTarget\(program\)[\s\S]+?shellExecute\(/);
+const openHandler=text.match(/ipc_on\("shell\.open",[\s\S]+?\n    \}\);/)?.[0];
+assert.match(openHandler??'',/is_allowed_shell_target\(target\)[\s\S]*?dispatchGenericSteamShell\([\s\S]*?desktopMouseWithExecutableLaunch\(desktopMouseShellOpenLaunchPath\(target\),\[&\]\{\s*return [^;]*shellExecute\([^;]*wideTarget\.c_str\(\)/);
+assert.match(extract(text,'dispatchGenericSteamShell').code,/if\(!dispatch\|\|!current\(\)\)throw[^;]*;\s*const auto result=desktopMouseWithSteamGameLaunch\(file\?file:L"",\[&\]\{\s*return [^;]*shellExecute\(window,verb,file,parameters,directory,show\)/);
 const inventory=fs.readFileSync(path.join(path.dirname(source),'game_process_inventory.h'),'utf8');
 const revoke=extract(inventory,'invalidateIfCurrent');
 definitions.unshift({...revoke,code:`namespace ymcc::gameInventory {\n${revoke.code}\n}`});
