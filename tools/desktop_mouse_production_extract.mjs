@@ -8,9 +8,9 @@ assert.ok(out,'Expected generated include path');
 const text=fs.readFileSync(source,'utf8');
 const functions=['sgBaseName','sgNamePatternMatches','sgNameExcludedBy','nativeIsConfiguredGameExe',
   'desktopMouseFocusBoundary','desktopMouseBoundary','nativeValveStoreObservation','desktopMousePhysicalFrame','desktopMouseOfferInput','desktopMouseDisarm',
-  'desktopMousePauseForFocus','desktopMouseResumePointer',
+  'desktopMousePauseForFocus','desktopMouseFocusCanResume','desktopMouseResumePointer',
   'desktopMouseGameClear','desktopMouseBeforeExecutableLaunch','desktopMouseFinishExecutableLaunch','desktopMouseWithExecutableLaunch',
-  'desktopMouseWantsStartupWindowFact','desktopMouseGameStartupHint','desktopMouseSourceKnownAbsent','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseCurrent','desktopMouseWindowPermitted','desktopMouseMenuApproach',
+  'desktopMouseWantsStartupWindowFact','desktopMouseGameStartupHint','desktopMouseSourceKnownAbsent','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseCurrent','desktopMouseRebindFocus','desktopMouseWindowPermitted','desktopMouseMenuApproach',
   'desktopMouseSourceCurrent','desktopMouseCursorVisibility','desktopMouseWakeCursor','desktopMousePopup','desktopMouseDispatch',
   'desktopMouseSilenceRemainingMs','desktopMouseActiveRemainingMs','desktopMouseDeadline','desktopMousePump'];
 const definitions=functions.map(name=>extract(text,name));

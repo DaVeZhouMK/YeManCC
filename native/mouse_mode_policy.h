@@ -81,6 +81,7 @@ struct Deps {
  std::function<std::chrono::steady_clock::time_point()> now;
  std::function<void()> desktopSample;
  std::function<std::chrono::steady_clock::time_point()> desktopDeadline;
+ std::function<bool(const Context&,const std::function<bool()>&)> desktopFocus{};
 };
 class Runtime {
  struct RequestGuard {
@@ -182,9 +183,13 @@ class Runtime {
    if(guard&&!guard->valid()){expired();continue;}
    // Window and diagnostic changes do not require another provider command
    // when the admitted ON/OFF decision and provider are unchanged.
+   const auto focusCurrent=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m&&
+       backendEpoch.load()==confirmedStateEpoch;};
    if(!refresh&&!context.steam&&!confirmedState.empty()&&
       confirmedState.value("on",false)==d.on&&
-      deps.retainConfirmedState&&deps.retainConfirmedState(confirmedState)){
+      ((deps.retainConfirmedState&&deps.retainConfirmedState(confirmedState))||
+       (d.on&&context.desktopOnly&&!guard&&confirmedState.value("backend",std::string{})=="ymcc"&&
+        deps.desktopFocus&&focusCurrent()&&deps.desktopFocus(context,focusCurrent)))){
     if(revision.load()!=rev){first=true;wake();continue;}
     auto retained=confirmedState;retained["backendReadbackFresh"]=false;
     if(!publish(retained,m,context,rev,d,confirmedStateEpoch,false)){first=true;wake();}continue;

@@ -94,6 +94,7 @@ static struct Policy {
     void wake(){++wakes;}
 } g_mousePolicy;
 static bool sleepCurrent=true,steam=false,poolReady=true;
+static std::mutex g_mouseModeMx;
 static std::string backend="ymcc";
 static ULONGLONG modeledTick=100;
 static unsigned motionClockReads=0;
@@ -111,6 +112,7 @@ struct Cancellation {
 static Cancellation g_desktopMousePowerCancellation;
 static Cancellation observeSharedPowerRevocation(const SharedPowerV1&){return {};}
 static bool sharedPowerLifecycleCurrent(const SharedPowerV1& value){return sleepCurrent&&value.generation==21;}
+static bool captureSharedPowerLifecycle(SharedPowerV1& value){value=g_desktopMousePower;return sharedPowerLifecycleCurrent(value);}
 static bool mouseModeSteamDeckBlocked(){return steam;}
 static std::string mouseModeSelectedBackend(){return backend;}
 static ULONGLONG modelTick(){return modeledTick;}
@@ -529,8 +531,28 @@ int main(){
         observedWindow=11;hitRoot=hwnd(11);desktopMouseFocusBoundary();desktopMousePump();
         verify(injected.size()==beforeFocus+1&&injected.back().kind==Event::Up&&!g_desktopMouseFeeding,
             "an Explorer foreground change settles the old held click before admitting the new window");
-        const auto resume=g_desktopMouseFocusResume;
-        desktopMouseDisarm();armFocusCase(false);desktopMouseResumePointer(resume,modeledTick);
+        auto next=previousContext;
+        next.window=observedWindow;next.pid=observedPid;
+        next.desktopBoundary=g_desktopMouseBoundary.load();next.desktopSafety=g_desktopMouseSafety.load();
+        const auto previousSession=g_desktopMouseFeedSession.load();
+        const auto current=[] {return true;};
+        verify(!desktopMouseRebindFocus(next,[]{return false;})&&!g_desktopMouseFeeding,
+            "a superseding policy request prevents fast focus rebind");
+        sleepCurrent=false;
+        verify(!desktopMouseRebindFocus(next,current)&&!g_desktopMouseFeeding,"a revoked power receipt prevents fast focus rebind");
+        sleepCurrent=true;
+        auto changedRules=next;++changedRules.rulesEpoch;
+        verify(!desktopMouseRebindFocus(changedRules,current)&&!g_desktopMouseFeeding,"a rule epoch change cannot reuse the old stick proof");
+        if(button==XINPUT_GAMEPAD_A){
+            std::latch acquired(1),release(1);
+            std::jthread owner([&]{std::lock_guard lock(g_mouseModeMx);acquired.count_down();release.wait();});
+            acquired.wait();
+            const auto refused=!desktopMouseRebindFocus(next,current)&&!g_desktopMouseFeeding;
+            release.count_down();owner.join();
+            verify(refused,"fast rebind cannot wait for the provider operation mutex");
+        }
+        verify(desktopMouseRebindFocus(next,current)&&g_desktopMouseFeeding&&g_desktopMouseFeedSession==previousSession+1,
+            "verified Explorer handoff rebinds immediately with a fresh input session");
         const auto afterFocus=moves;
         step();step();
         verify(moves==afterFocus+1&&injected.size()==beforeFocus+1,
@@ -541,6 +563,7 @@ int main(){
             "the next intentional click works without re-centering the stick");
         desktopMouseDisarm();observedWindow=10;hitRoot=hwnd(10);
     }
+
 
     g_xinputPads[1]={};cursor={-200,30};
     armFocusCase(false);read(2);desktopMousePump();

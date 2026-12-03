@@ -378,10 +378,55 @@ namespace requestRegression {
  }
 }
 
+static void desktopFocusCases(){
+ std::mutex mx;
+ Context foreground{1,10,100,true,false,false};
+ foreground.desktopOnly=foreground.identityKnown=foreground.classificationKnown=true;
+ std::atomic<unsigned> applies{0},releases{0},rebinds{0};
+ std::atomic<bool> routing{false};
+ Runtime runtime;
+ const auto receipt=[](bool on){return Json{{"ok",true},{"on",on},{"stateKnown",true},{"controlAllowed",true},{"backend","ymcc"}};};
+ const auto observe=[&]{std::lock_guard lock(mx);return foreground;};
+ runtime.start({observe,[&](bool on,const std::function<bool()>& valid){if(!valid())return Json::object();++applies;routing=on;return receipt(on);},
+     [&]{++releases;routing=false;return receipt(false);},{},
+     [&](const Json& state){return state.value("on",false)==routing.load();},{},{},{},
+     [&](const Context& context,const std::function<bool()>& current){
+      if(!current()||context.window!=2)return false;
+      ++rebinds;routing=true;return true;
+     }},Mode::Off);
+ need(runtime.set(Mode::Auto).value("on",false),"cold desktop still enables through the provider");
+ const auto before=applies.load();
+ const auto transition=[&](unsigned window,bool game=false,bool steam=false,bool power=true,bool overlay=false){
+  {std::lock_guard lock(mx);routing=false;foreground.window=window;foreground.pid=window+10;
+   foreground.gameRunning=game;foreground.steam=steam;foreground.powerReady=power;foreground.ymcc=overlay;}
+  runtime.wake();
+  need(until([&]{auto state=runtime.state();return state.value("foregroundWindow",std::string{})==std::to_string(window)&&!state.value("pending",true);}),
+    "new foreground receipt arrives");
+ };
+ transition(2);
+ const auto resumed=runtime.state();
+ need(rebinds.load()==1&&applies.load()==before&&resumed.value("on",false)&&!resumed.value("backendReadbackFresh",true),
+    "approved desktop rebind bypasses provider restart");
+ need(runtime.set(Mode::On).value("on",false)&&applies.load()==before+1&&rebinds.load()==1,
+    "an explicit mode change still uses the provider");
+ transition(3,true);
+ need(!routing.load()&&rebinds.load()==1&&!runtime.state().value("on",true),"a running game never invokes desktop rebind");
+ transition(4,false,true);
+ need(!routing.load()&&rebinds.load()==1&&releases.load()==1,"Steam ownership never invokes desktop rebind");
+ transition(5,false,false,false);
+ need(!routing.load()&&rebinds.load()==1&&!runtime.state().value("on",true),"sleep denial never invokes desktop rebind");
+ transition(6,false,false,true,true);
+ need(!routing.load()&&rebinds.load()==1&&!runtime.state().value("on",true),"YMCC presentation never invokes desktop rebind");
+}
+
 int main(int argc,char** argv){try{
  if(argc!=1){
   if(argc!=3||std::string(argv[1])!="--selected")throw std::runtime_error("unknown-mouse-policy-selection");
   const std::string selection=argv[2],prefix="release-retry:";
+  if(selection=="desktop-focus"){
+   desktopFocusCases();
+   std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
+  }
   if(selection!="release-retry"&&(selection.rfind(prefix,0)!=0||selection.size()==prefix.size()))throw std::runtime_error("unknown-mouse-policy-selection");
   releaseRetryCases(selection=="release-retry"?std::string{}:selection.substr(prefix.size()));
   std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection},{"scenarios",releaseRetryScenarios},{"consumer","production mouse_mode_policy::Runtime"},{"hardware","NOT_TOUCHED"}}.dump();return 0;
@@ -484,7 +529,7 @@ int main(int argc,char** argv){try{
  const auto newer=runtime.set(Mode::Off);const auto late=older.get();
  need(newer.value("mode",std::string{})=="off"&&!on(),"newer-explicit-off-wins-over-auto");
  need(late.value("mode",std::string{})=="off"&&late.value("superseded",false),"old-response-cannot-relabel-newer-mode");need(runtime.records().size()>8,"native-transition-history-recorded");runtime.stop();need(!events.empty(),"native-consumer-publishes-receipts");
- semiStaticOffCases();requestRegression::run();
+ semiStaticOffCases();requestRegression::run();desktopFocusCases();
  releaseRetryCases();
  std::cout<<Json{{"status","PASS"},{"cases",cases},{"scenarios",releaseRetryScenarios},{"consumer","production mouse_mode_policy::Runtime"},{"hardware","NOT_TOUCHED"}}.dump();return 0;
 }catch(const std::exception& e){std::cout<<Json{{"status","FAIL"},{"error",e.what()},{"cases",cases}}.dump();return 1;}}
