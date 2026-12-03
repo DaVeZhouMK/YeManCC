@@ -107,8 +107,30 @@ try {
     await page.waitForFunction(()=>window.__chain.trace.filter(x=>x.op==='save-balanced').length===2);
     await page.evaluate(()=>window.__chain.releaseGate());
     await page.waitForFunction(()=>document.querySelector('.fan-toggle').textContent==='点击关闭');await waitIdle();
-    const writes=(await snap()).trace.filter(x=>x.op==='enable');assert.equal(writes.length,1);
-    assert.deepEqual(writes[0].nodes,await page.evaluate(()=>window.__chain.curves.balanced));
+    const trace=(await snap()).trace;
+    const writes=trace.filter(x=>x.op==='enable'),saves=trace.filter(x=>x.op==='save-balanced');
+    assert.equal(writes.length,1);
+    const factory=[[0,0],[40,30],[70,65],[90,100]].map(([tempC,dutyPercent])=>({tempC,dutyPercent}));
+    assert.notDeepEqual(saves[0].nodes,factory,'the in-progress custom edit differs from factory');
+    assert.deepEqual(saves[1].nodes,factory);
+    assert.deepEqual(writes[0].nodes,factory);
+  });
+  await check('soft reset saves and applies the same factory curve as a fresh configuration',async()=>{
+    await fresh('GPDWin5');await finishFirstOn();
+    await preset('轻柔转速');
+    await page.waitForFunction(()=>window.__chain.trace.filter(x=>x.op==='enable').length===2);
+    await waitIdle();
+    await page.getByRole('button',{name:'重置转速',exact:true}).click();
+    await page.waitForFunction(()=>window.__chain.trace.filter(x=>x.op==='enable').length===3);
+    await waitIdle();
+    const trace=(await snap()).trace;
+    const writes=trace.filter(x=>x.op==='enable'),saves=trace.filter(x=>x.op==='save-soft');
+    const factory=[[0,0],[40,15],[69,30],[100,70]].map(([tempC,dutyPercent])=>({tempC,dutyPercent}));
+    assert.equal(saves.length,2);
+    assert.notDeepEqual(writes[1].nodes,factory);
+    assert.deepEqual(saves[1].nodes,factory);
+    assert.deepEqual(writes[2].nodes,factory);
+    assert.equal(trace.filter(x=>x.op==='save-balanced').length,0);
   });
   await check('delayed reset save cannot attach to a later OFF then ON',async()=>{
     await fresh('GPDWin5');await finishFirstOn();

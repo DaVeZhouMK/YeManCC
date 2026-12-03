@@ -18,6 +18,7 @@ let fanControlSwitchProtectionDeadline = 0;
 
 <script setup lang="ts">
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackPower, feedbackOnChange, sameKeyFeedbackScope, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { DEFAULT_FAN_PRESET_CURVES } from '@/bridge/fanPresetDefaults';
 import { isGamepadActivation } from '@/gamepad/activationEvidence';
 // [AI:USER:FAN] 开启→按当前曲线请求风扇控制；关闭→结束自定义控制并交还，未完成须显示未恢复及原因。
 // 切页/隐藏→不代表关闭；重新进页不代表一次新的开启。睡眠/唤醒沿当前有效意图恢复，旧请求不能推翻用户关闭。
@@ -54,20 +55,6 @@ let stopFanWakeAdmission: (() => void) | null = null;
 
 type FanPreset = FanFeatureSettings['preset'];
 
-const PRESETS: Record<FanPreset, FanNode[]> = {
-  soft: [
-    { tempC: 0, dutyPercent: 0 }, { tempC: 40, dutyPercent: 0 },
-    { tempC: 70, dutyPercent: 20 }, { tempC: 100, dutyPercent: 80 },
-  ],
-  balanced: [
-    { tempC: 0, dutyPercent: 0 }, { tempC: 40, dutyPercent: 30 },
-    { tempC: 70, dutyPercent: 65 }, { tempC: 90, dutyPercent: 100 },
-  ],
-  aggressive: [
-    { tempC: 0, dutyPercent: 0 }, { tempC: 40, dutyPercent: 30 },
-    { tempC: 65, dutyPercent: 67 }, { tempC: 80, dutyPercent: 100 },
-  ],
-};
 const PRESET_OPTIONS = [
   { value: 'soft', label: '轻柔转速' },
   { value: 'balanced', label: '均衡转速' },
@@ -415,6 +402,8 @@ function commitCurve(next: FanNode[], savedMessage?: string): void {
 function updateNodeValue(index: number, field: 'tempC' | 'dutyPercent', rawValue: string | number): void {
   const value = Number(rawValue);
   if (!Number.isFinite(value)) return;
+  discardCurveDrag();
+  stopGraphNodeEditing();
   configSelectedNode.value = index;
   commitCurve(normalizeEditedNodes(index, field, value));
 }
@@ -429,9 +418,25 @@ function nodePointStyle(node: FanNode): Record<string, string> {
 const nodePointStyles = computed(() => nodes.value.map(nodePointStyle));
 
 type FeedbackPower = ReturnType<typeof captureKeyFeedbackPower>;
-type CurveDrag = { id: number; x: number; y: number; before: readonly FanNode[]; power: FeedbackPower };
+type CurveDraft = { before: FanNode[]; current: FanNode[]; preset: FanPreset };
+type CurveDrag = CurveDraft & { id: number; x: number; y: number; power: FeedbackPower };
 let pointerCurveDrag: CurveDrag | null = null;
+let armedCurveDraft: CurveDraft | null = null;
 let armedCurveFeedbackPower: FeedbackPower = null;
+
+function beginCurveDraft(): CurveDraft {
+  const before = nodes.value;
+  return { before, current: before, preset: selectedPreset.value };
+}
+
+function ownsCurveDraft(draft: CurveDraft): boolean {
+  return draft.current === nodes.value && draft.preset === selectedPreset.value;
+}
+
+function replaceCurveDraft(draft: CurveDraft, next: FanNode[]): void {
+  nodes.value = next;
+  draft.current = nodes.value;
+}
 
 function curveNodeChange(before: FanNode, after: FanNode): number {
   return after.dutyPercent - before.dutyPercent || after.tempC - before.tempC;
@@ -457,16 +462,17 @@ function updateGraphNode(index: number, event: PointerEvent, drag: CurveDrag): v
   // current reactive array then; pointer-up compares the final curve to the start.
   if (normalized.length !== nodes.value.length || normalized.some((node, i) =>
     node.tempC !== nodes.value[i].tempC || node.dutyPercent !== nodes.value[i].dutyPercent)) {
-    nodes.value = normalized;
+    replaceCurveDraft(drag, normalized);
   }
 }
 
 function onGraphNodePointerDown(index: number, event: PointerEvent): void {
   if (pointerCurveDrag || event.button !== 0) return;
   event.preventDefault();
+  stopGraphNodeEditing();
   selectNode(index);
   draggingNode.value = index;
-  pointerCurveDrag = { before: nodes.value, id: event.pointerId, x: event.clientX, y: event.clientY,
+  pointerCurveDrag = { ...beginCurveDraft(), id: event.pointerId, x: event.clientX, y: event.clientY,
     power: captureKeyFeedbackActivationPower(event) };
   (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
 }
@@ -474,6 +480,7 @@ function onGraphNodePointerDown(index: number, event: PointerEvent): void {
 function onGraphNodePointerMove(index: number, event: PointerEvent): void {
   if (draggingNode.value !== index || pointerCurveDrag?.id !== event.pointerId) return;
   event.preventDefault();
+  if (!ownsCurveDraft(pointerCurveDrag)) { discardCurveDrag(); return; }
   updateGraphNode(index, event, pointerCurveDrag);
 }
 
@@ -482,12 +489,18 @@ function clearCurveDrag(): void {
   draggingNode.value = null;
 }
 
+function discardCurveDrag(): void {
+  const drag = pointerCurveDrag;
+  if (drag && ownsCurveDraft(drag) && drag.before !== drag.current) nodes.value = drag.before;
+  clearCurveDrag();
+}
+
 function onGraphNodePointerUp(index: number, event: PointerEvent): void {
   const drag = pointerCurveDrag;
   if (draggingNode.value !== index || drag?.id !== event.pointerId) return;
   event.preventDefault();
-  const released = event.type === 'pointerup';
-  if (released) updateGraphNode(index, event, drag);
+  if (event.type !== 'pointerup' || !ownsCurveDraft(drag)) { discardCurveDrag(); return; }
+  updateGraphNode(index, event, drag);
   clearCurveDrag();
   const after = nodes.value;
   // Raising an earlier node can change later nodes even when it returns to its start.
@@ -495,13 +508,13 @@ function onGraphNodePointerUp(index: number, event: PointerEvent): void {
   for (let i = index + 1; !change && i < after.length; ++i) change = curveNodeChange(drag.before[i], after[i]);
   if (change) {
     commitCurve(after);
-    if (released && event.isTrusted) playCurveStep(change, event, drag.power);
+    if (event.isTrusted) playCurveStep(change, event, drag.power);
   }
   (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
 }
 
 function onGraphNodeLostCapture(index: number, event: PointerEvent): void {
-  if (draggingNode.value === index && pointerCurveDrag?.id === event.pointerId) clearCurveDrag();
+  if (draggingNode.value === index && pointerCurveDrag?.id === event.pointerId) discardCurveDrag();
 }
 
 function syncGraphNodeEditMarker(index: number, active: boolean, target?: HTMLElement | null): void {
@@ -522,32 +535,28 @@ function syncGraphNodeEditMarker(index: number, active: boolean, target?: HTMLEl
 }
 
 function onGraphNodeClick(index: number, event: MouseEvent): void {
+  if (pointerCurveDrag) return;
   selectNode(index);
   // Native gamepad A and keyboard Enter both invoke HTMLElement.click() with
   // detail=0. A first press arms the shared spatial editor; a second press
   // commits it. A physical mouse click remains a selection only, preserving
   // direct pointer dragging.
   if (event.detail !== 0) {
-    const previous = graphDragArmed.value;
-    if (previous !== null) syncGraphNodeEditMarker(previous, false);
-    graphDragArmed.value = null;
-    armedCurveFeedbackPower = null;
-    syncGraphNodeEditMarker(index, false, event.currentTarget as HTMLElement);
-    emitNativeEvent('gamepad.fan-node-edit', { active: false });
+    stopGraphNodeEditing();
     return;
   }
   if (graphDragArmed.value === index) {
-    armedCurveFeedbackPower = null;
-    graphDragArmed.value = null;
-    syncGraphNodeEditMarker(index, false, event.currentTarget as HTMLElement);
-    emitNativeEvent('gamepad.fan-node-edit', { active: false });
+    const draft = armedCurveDraft;
+    const changed = draft && ownsCurveDraft(draft) && draft.current.some((node, i) => curveNodeChange(draft.before[i], node));
+    stopGraphNodeEditing(!changed, event.currentTarget as HTMLElement);
+    if (!changed) { statusMessage.value = ''; return; }
     statusMessage.value = `正在保存节点 ${index + 1}…`;
     commitCurve(nodes.value.map((node) => ({ ...node })),
       `节点 ${index + 1} 已保存（未写入硬件：风扇控制未开启）`);
   } else {
-    const previous = graphDragArmed.value;
-    if (previous !== null) syncGraphNodeEditMarker(previous, false);
+    stopGraphNodeEditing();
     graphDragArmed.value = index;
+    armedCurveDraft = beginCurveDraft();
     armedCurveFeedbackPower = isGamepadActivation(event) ? captureKeyFeedbackPower() : captureKeyFeedbackActivationPower(event);
     syncGraphNodeEditMarker(index, true, event.currentTarget as HTMLElement);
     emitNativeEvent('gamepad.fan-node-edit', { active: true });
@@ -556,7 +565,9 @@ function onGraphNodeClick(index: number, event: MouseEvent): void {
 }
 
 function onGraphSpatialEdit(index: number, event: Event): void {
-  if (graphDragArmed.value !== index) return;
+  const draft = armedCurveDraft;
+  if (graphDragArmed.value !== index || !draft) return;
+  if (!ownsCurveDraft(draft)) { stopGraphNodeEditing(); return; }
   selectNode(index);
   const detail = (event as CustomEvent<{ dx?: number; dy?: number }>).detail ?? {};
   const dx = Number(detail.dx) || 0;
@@ -568,7 +579,7 @@ function onGraphSpatialEdit(index: number, event: Event): void {
   // its existing cadence.
   const withTemp = normalizeEditedNodes(index, 'tempC', current.tempC + (index === 0 ? 0 : dx));
   const next = normalizeEditedNodes(index, 'dutyPercent', current.dutyPercent - dy, withTemp);
-  nodes.value = next;
+  replaceCurveDraft(draft, next);
   event.preventDefault();
   const change = curveNodeChange(current, next[index]);
   if (change && armedCurveFeedbackPower && sameKeyFeedbackScope(armedCurveFeedbackPower, captureKeyFeedbackPower())) {
@@ -576,16 +587,19 @@ function onGraphSpatialEdit(index: number, event: Event): void {
   }
 }
 
-function stopGraphNodeEditing(): boolean {
+function stopGraphNodeEditing(restoreDraft = true, target?: HTMLElement): boolean {
   if (graphDragArmed.value === null) return false;
-  syncGraphNodeEditMarker(graphDragArmed.value, false);
+  syncGraphNodeEditMarker(graphDragArmed.value, false, target);
+  const draft = armedCurveDraft;
+  if (restoreDraft && draft && ownsCurveDraft(draft) && draft.before !== draft.current) nodes.value = draft.before;
+  armedCurveDraft = null;
   graphDragArmed.value = null;
   armedCurveFeedbackPower = null;
   emitNativeEvent('gamepad.fan-node-edit', { active: false });
   return true;
 }
 function onFanGamepadBack(event: Event): void {
-  if (!stopGraphNodeEditing()) return;
+  if (event.defaultPrevented || !stopGraphNodeEditing()) return;
   statusMessage.value = '已取消节点编辑';
   event.preventDefault();
 }
@@ -749,7 +763,7 @@ function onDocumentVisibilityChange(): void {
   viewVisible = !document.hidden;
   if (viewActive && viewVisible) syncControlSwitchLock();
   if (!viewActive || !viewVisible) {
-    clearCurveDrag();
+    discardCurveDrag();
     stopGraphNodeEditing();
     stopTelemetry();
     stopBusyTicker();
@@ -1350,6 +1364,7 @@ async function saveAndApplySelectedCurve(failureMessage: string, savedMessage?: 
   const preset = selectedPreset.value;
   const isCurrent = () => revision === curveEditRevision && epoch === controlCommitEpoch
     && cancellation === fanHostLifecycle.controlCancellationRevision
+    && preset === selectedPreset.value
     // An unfinished pointer/gamepad edit changes nodes before its commit revision.
     // A late save may submit only its own still-current curve, never that draft.
     && (curve === nodes.value || (curve.length === nodes.value.length && curve.every((node, i) =>
@@ -1376,7 +1391,9 @@ async function saveAndApplySelectedCurve(failureMessage: string, savedMessage?: 
 
 async function choosePreset(rawValue: string | number): Promise<void> {
   const name = String(rawValue) as FanPreset;
-  if (!Object.prototype.hasOwnProperty.call(PRESETS, name)) return;
+  if (!Object.prototype.hasOwnProperty.call(DEFAULT_FAN_PRESET_CURVES, name)) return;
+  discardCurveDrag();
+  stopGraphNodeEditing();
   selectedPreset.value = name;
   fanDiagnosticLog('ui.preset-selected', { preset: name });
   nodes.value = getFanPresetCurve(name);
@@ -1386,7 +1403,9 @@ async function choosePreset(rawValue: string | number): Promise<void> {
 async function resetCurve(): Promise<void> {
   // Reset only the currently selected preset. Other presets retain their
   // independently edited curves and will be restored when selected again.
-  nodes.value = structuredClone(PRESETS[selectedPreset.value]);
+  discardCurveDrag();
+  stopGraphNodeEditing();
+  nodes.value = structuredClone(DEFAULT_FAN_PRESET_CURVES[selectedPreset.value]);
   await saveAndApplySelectedCurve('重置保存失败，硬件控制未改变');
 }
 
@@ -1494,7 +1513,7 @@ onActivated(() => {
 
 onDeactivated(() => {
   viewActive = false;
-  clearCurveDrag();
+  discardCurveDrag();
   stopGraphNodeEditing();
   stopTelemetry();
   stopBusyTicker();
@@ -1558,6 +1577,8 @@ const fanMirrorBlocked = () => controlSwitchLocked.value || busy.value || connec
 const stopFanMirrorBlocker = registerFanMirrorUiBlocker(fanMirrorBlocked);
 watch(() => [fanMirrorBlocked(), statusMessage.value, controlActive.value, hostState.value], notifyFanMirrorUiGate);
 const stopFanMirrorDisplay = onFanMirrorDisplay((value) => {
+  discardCurveDrag();
+  stopGraphNodeEditing();
   curveEditRevision += 1;
   curveSaveFailure.value = null;
   selectedPreset.value = value.preset;

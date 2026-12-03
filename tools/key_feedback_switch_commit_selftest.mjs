@@ -98,7 +98,7 @@ const mocks = {
     export async function setUiSettings(patch){await window.fixture.effect('gesture');if(!window.fixture.mismatch)Object.assign(window.fixture.settings,patch);}`,
   '@/bridge/topmon': `export const topMonitorData={value:{tempC:55}};`,
   '@/bridge/monitorSnapshotSignals': `export const monitorCpuTemperature=s=>s.tempC;`,
-  '@/bridge/deckyFanDisplay': `export const onFanMirrorDisplay=()=>()=>{},registerFanMirrorUiBlocker=()=>()=>{},notifyFanMirrorUiGate=()=>{};`,
+  '@/bridge/deckyFanDisplay': `export function onFanMirrorDisplay(listener){window.fixture.publishFanMirror=listener;return ()=>{delete window.fixture.publishFanMirror;}} export const registerFanMirrorUiBlocker=()=>()=>{},notifyFanMirrorUiGate=()=>{};`,
   '@/bridge/fanDiagnostics': `export function fanDiagnosticLog(){}`,
   '@/bridge/fanHost': `export const fanHostLifecycle={onWakeAdmitted:()=>()=>{},state:'stopped',phase:'idle',controlReady:false,coordinatorSnapshot:{powerGeneration:7}};export const resolveFanEntryAction=()=> 'idle';`,
   '@/bridge/fanFeature': `const curve=[{tempC:0,dutyPercent:0},{tempC:40,dutyPercent:20},{tempC:70,dutyPercent:45},{tempC:100,dutyPercent:90}];
@@ -702,6 +702,7 @@ try {
     await moveCurve(-30,async()=>assert.deepEqual(await sounds(),[])); await expected('SliderUp','23');
     await page.evaluate(()=>window.fixture.sounds=[]);
     await moveCurve(18,async()=>assert.deepEqual(await sounds(),[])); await expected('SliderDown','23');
+    assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['curve','curve']);
   });
   await check('Fan tap and a drag crossing a power epoch stay silent', 'fan', async () => {
     await moveCurve(0); assert.deepEqual(await sounds(),[]);
@@ -710,6 +711,7 @@ try {
   });
   await check('Fan gamepad plays the same up/down cues during edits, not on A', 'fan', async () => {
     const dot=page.locator('.chart-node-hit').nth(1);
+    const before=await dot.getAttribute('aria-label');
     await dot.evaluate(el=>window.fixture.fanPress(el));
     assert.deepEqual(await sounds(),[]);
     const move=dy=>dot.evaluate((el,direction)=>window.fixture.gamepadEvent(el,'gp:spatial-edit',{dx:0,dy:direction}),dy);
@@ -719,6 +721,8 @@ try {
     await page.evaluate(()=>window.fixture.sounds=[]);
     await dot.evaluate(el=>window.fixture.fanPress(el));
     assert.deepEqual(await sounds(),[]);
+    assert.equal(await dot.getAttribute('aria-label'),before);
+    assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[],'Confirming an unchanged curve must not rewrite it');
   });
   await check('Fan mouse release at the starting point still cues a changed successor', 'fan', async () => {
     const dot=page.locator('.chart-node-hit').nth(1), successor=page.locator('.chart-node-hit').nth(2);
@@ -757,6 +761,32 @@ try {
       assert.deepEqual(await sounds(),[]);
     });
   }
+  await check('Fan directions navigate before editing, and B rolls back without saving', 'fan', async () => {
+    await page.evaluate(()=>window.fixture.startGamepad());
+    const first=page.locator('.chart-node-hit').nth(0), dot=page.locator('.chart-node-hit').nth(1);
+    const initial=await page.locator('.chart-node-hit').evaluateAll(nodes=>nodes.map(node=>node.getAttribute('aria-label')));
+    const action=name=>page.evaluate(name=>window.fixture.nativeAction(name),name);
+    await first.focus();
+    await action('nav-right');await expected('BasicNav');assert.equal(await active(dot),true);
+    await clearCues();await action('confirm');await action('nav-up');await expected('SliderUp');
+    assert.notEqual(await dot.getAttribute('aria-label'),initial[1]);
+    await clearCues();await action('back');
+    assert.equal(await dot.getAttribute('aria-pressed'),'false');assert.equal(await active(dot),true);
+    assert.deepEqual(await page.locator('.chart-node-hit').evaluateAll(nodes=>nodes.map(node=>node.getAttribute('aria-label'))),initial);
+    assert.deepEqual(await sounds(),[]);assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+    await action('nav-left');await expected('BasicNav');assert.equal(await active(first),true);
+  });
+  await check('Fan mirror preset supersedes a held pointer without borrowing its write or cue', 'fan', async () => {
+    const dot=page.locator('.chart-node-hit').nth(1);
+    const before=await dot.getAttribute('aria-label');
+    await moveCurve(-30,async()=>{
+      assert.notEqual(await dot.getAttribute('aria-label'),before);
+      await page.evaluate(()=>window.fixture.publishFanMirror({preset:'soft',active:false,pending:false,notice:'fixture'}));
+      assert.equal(await dot.getAttribute('aria-label'),before);
+    });
+    assert.equal(await dot.getAttribute('aria-label'),before);
+    assert.deepEqual(await sounds(),[]);assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+  });
   await check('Feedback dropdowns commit independently via gamepad menu events in overlay', 'feedback&base=40', async () => {
     await page.evaluate(()=>window.fixture.overlay('23'));
     for (const [name, choice, count, selected] of [['声音强度','重',1,52],['震动强度','轻',2,0]]) {
@@ -805,8 +835,13 @@ try {
     await touchCurve('touchEnd',-38);
     await expected('SliderUp','23');
   });
-  await check('Fan trusted touch cancellation never emits a slider cue', 'fan', async () => {
+  await check('Fan trusted touch cancellation restores the full curve without save or sound', 'fan', async () => {
+    const graph=page.locator('.chart-node-hit');
+    const labels=()=>graph.evaluateAll(nodes=>nodes.map(node=>node.getAttribute('aria-label')));
+    const before=await labels();
     await touchCurve('touchCancel',-38);
+    assert.deepEqual(await labels(),before);
+    assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
     assert.deepEqual(await sounds(),[]);
   });
   for (const transition of ['power','overlay']) {

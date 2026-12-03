@@ -2,11 +2,13 @@ import { computed, ref, shallowRef, toRaw } from 'vue';
 import { topMonitorData } from './topmon';
 import { monitorCpuTemperature } from './monitorSnapshotSignals';
 import { readSettingsSection, saveSettingsSection, updateSettings } from './settingsRepository';
-import { createFanApiAdapter, type FanApiAdapter, type FanNode } from './fanApi';
+import { createFanApiAdapter, type FanApiAdapter, type FanNode, type FanPreset } from './fanApi';
 import { validateFanNodes } from './fanCurve';
+import { DEFAULT_FAN_PRESET_CURVES } from './fanPresetDefaults';
 import { adoptFanDiagnosticLoggingState, configureFanDiagnosticLogging, readFanDiagnosticLogging } from './fanDiagnostics';
 
-export type FanPreset = 'soft' | 'balanced' | 'aggressive';
+export type { FanPreset } from './fanApi';
+export { DEFAULT_FAN_PRESET_CURVES } from './fanPresetDefaults';
 
 export interface FanFeatureSettings {
   featureEnabled: boolean;
@@ -28,24 +30,6 @@ export const FAN_IMPORT_ENABLED = true;
 // switch temporarily; keeping it explicit makes the rollback boundary easy to
 // audit without changing the Fan API or deleting any files.
 export const FAN_FORCE_PREVIEW = false;
-
-/** Factory defaults are kept in the feature layer so persisted settings do
- * not depend on the view component. Each preset has its own curve and can be
- * edited independently. */
-export const DEFAULT_FAN_PRESET_CURVES: Record<FanPreset, FanNode[]> = {
-  soft: [
-    { tempC: 0, dutyPercent: 0 }, { tempC: 40, dutyPercent: 15 },
-    { tempC: 69, dutyPercent: 30 }, { tempC: 100, dutyPercent: 70 },
-  ],
-  balanced: [
-    { tempC: 0, dutyPercent: 0 }, { tempC: 40, dutyPercent: 30 },
-    { tempC: 70, dutyPercent: 65 }, { tempC: 90, dutyPercent: 100 },
-  ],
-  aggressive: [
-    { tempC: 0, dutyPercent: 0 }, { tempC: 40, dutyPercent: 30 },
-    { tempC: 65, dutyPercent: 67 }, { tempC: 80, dutyPercent: 100 },
-  ],
-};
 
 const DEFAULT_FAN_SETTINGS: FanFeatureSettings = {
   // New installations are eligible by default. The navigation remains hidden
