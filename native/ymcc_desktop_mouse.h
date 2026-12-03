@@ -1,0 +1,206 @@
+#pragma once
+#include <windows.h>
+#include <xinput.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bitset>
+#include <cmath>
+#include <cstdint>
+#include "json.hpp"
+
+namespace ymcc::desktopMouse {
+using Json = nlohmann::json;
+enum Action { None, LeftClick, RightClick, MiddleClick, WheelUp, WheelDown, Enter, Backspace, Space,
+    PageUp, PageDown, Up, Down, Left, Right, Ctrl, Alt, Shift, Tab, Esc, Win, Keyboard, Layer, ActionCount };
+enum Stick { Disabled, Pointer, Scroll, Arrows, StickCount };
+enum Button { A, B, X, Y, LB, RB, LT, RT, View, Menu, LS, RS, DUp, DDown, DLeft, DRight, ButtonCount };
+inline constexpr std::array<WORD,ButtonCount> buttonMasks{XINPUT_GAMEPAD_A,XINPUT_GAMEPAD_B,
+    XINPUT_GAMEPAD_X,XINPUT_GAMEPAD_Y,XINPUT_GAMEPAD_LEFT_SHOULDER,XINPUT_GAMEPAD_RIGHT_SHOULDER,0,0,
+    XINPUT_GAMEPAD_BACK,XINPUT_GAMEPAD_START,XINPUT_GAMEPAD_LEFT_THUMB,XINPUT_GAMEPAD_RIGHT_THUMB,
+    XINPUT_GAMEPAD_DPAD_UP,XINPUT_GAMEPAD_DPAD_DOWN,XINPUT_GAMEPAD_DPAD_LEFT,XINPUT_GAMEPAD_DPAD_RIGHT};
+inline constexpr std::array<WORD,ActionCount> keys{0,0,0,0,0,0,VK_RETURN,VK_BACK,VK_SPACE,VK_PRIOR,
+    VK_NEXT,VK_UP,VK_DOWN,VK_LEFT,VK_RIGHT,VK_CONTROL,VK_MENU,VK_SHIFT,VK_TAB,VK_ESCAPE,VK_LWIN,0,0};
+struct Profile {
+    std::array<int,ButtonCount> buttons{},alternate{};
+    int left=Pointer,right=Scroll,speed=100,deadzone=22,preset=0;
+};
+inline Profile defaults(int preset=0) {
+    Profile p;
+    p.preset=preset;
+    if(preset==1){
+        p.left=Arrows;p.right=Pointer;
+        p.buttons={Enter,Space,PageUp,PageDown,Ctrl,Alt,RightClick,LeftClick,Tab,Esc,Keyboard,Shift,Up,Down,Left,Right};
+    }else{
+        p.buttons={LeftClick,Backspace,RightClick,Enter,WheelUp,WheelDown,MiddleClick,MiddleClick,Layer,Enter,Keyboard,Win,Up,Down,Left,Right};
+    }
+    p.alternate=p.buttons;
+    if(preset!=1){p.alternate[A]=Enter;p.alternate[B]=Esc;p.alternate[X]=Space;p.alternate[Y]=Tab;}
+    for(auto& a:p.alternate)if(a==Layer)a=None;
+    return p;
+}
+inline Json encode(const Profile& p){return {{"version",1},{"preset",p.preset},{"buttons",p.buttons},
+    {"alternate",p.alternate},{"left",p.left},{"right",p.right},{"speed",p.speed},{"deadzone",p.deadzone}};}
+inline bool decode(const Json& value,Profile& out){
+    if(!value.is_object()||value.size()!=8)return false;
+    auto number=[](const Json& j,int min,int max,int& target){
+        if(!j.is_number_integer()||j<min||j>max)return false;
+        target=j.get<int>();return true;
+    };
+    Profile p;int version=0;
+    auto field=[&](const char* name,int min,int max,int& target){const auto i=value.find(name);return i!=value.end()&&number(*i,min,max,target);};
+    auto bank=[&](const char* name,auto& target,int max){
+        const auto i=value.find(name);if(i==value.end()||!i->is_array()||i->size()!=target.size())return false;
+        for(size_t k=0;k<target.size();++k)if(!number((*i)[k],0,max,target[k]))return false;
+        return true;
+    };
+    if(!field("version",1,1,version)||!field("preset",0,2,p.preset)||!field("left",0,StickCount-1,p.left)||
+       !field("right",0,StickCount-1,p.right)||!field("speed",25,250,p.speed)||!field("deadzone",12,45,p.deadzone)||
+       !bank("buttons",p.buttons,ActionCount-1)||!bank("alternate",p.alternate,Keyboard))return false;
+    out=p;return true;
+}
+inline std::uint32_t digital(const XINPUT_GAMEPAD& p){
+    return (p.wButtons&0xf3ffu)|(p.bLeftTrigger>=XINPUT_GAMEPAD_TRIGGER_THRESHOLD?0x10000u:0u)|
+        (p.bRightTrigger>=XINPUT_GAMEPAD_TRIGGER_THRESHOLD?0x20000u:0u);
+}
+inline bool outside(SHORT x,SHORT y,int deadzone){
+    const int d=32767*deadzone/100;
+    return static_cast<std::int64_t>(x)*x+static_cast<std::int64_t>(y)*y>static_cast<std::int64_t>(d)*d;
+}
+inline bool analog(const XINPUT_GAMEPAD& p,int deadzone){return outside(p.sThumbLX,p.sThumbLY,deadzone)||outside(p.sThumbRX,p.sThumbRY,deadzone);}
+enum SourceKind : unsigned { Xbox=1, MsiDinput=2 };
+struct Source {
+    std::uint64_t topology=0;unsigned slot=0,kind=0;
+    std::uint64_t identity=0,power=0,binding=0,mode=0;
+    bool operator==(const Source&)const=default;
+};
+struct Frame {XINPUT_GAMEPAD pad{};Source source{};std::uint64_t tick=0,lease=0;bool live=false;std::uint64_t sourceSerial=0;};
+struct Event { enum Kind { Down, Up, Move, Wheel, OpenKeyboard, Pulse } kind; int action=0,x=0,y=0; };
+
+// The serialized sampler owns identity; the consumer sees revocation even
+// while its previous batch is already outside the mailbox lock.
+class SourceFence {
+    Source last_{};
+    bool live_=false;
+    std::atomic<std::uint64_t> serial_{1};
+public:
+    std::uint64_t publish(const Source& source,bool live) noexcept {
+        if(live_==live&&last_==source)return serial_.load(std::memory_order_relaxed);
+        last_=source;live_=live;
+        return serial_.fetch_add(1,std::memory_order_release)+1;
+    }
+    bool current(std::uint64_t serial)const noexcept {
+        return serial&&serial==serial_.load(std::memory_order_acquire);
+    }
+};
+
+struct SampleCadence {
+    static constexpr std::uint64_t analogIntervalMs=16;
+    struct Admission {bool edge=false,queue=false,active=false;};
+    Admission inspect(const Frame& f,std::uint64_t session,int deadzone) const noexcept {
+        const auto buttons=f.live?digital(f.pad):0;
+        const bool stick=f.live&&analog(f.pad,deadzone);
+        const bool edge=session!=session_||f.lease!=lease_||f.live!=live_||f.source!=source_||
+            f.sourceSerial!=sourceSerial_||buttons!=buttons_||stick!=stick_;
+        return {edge,edge||(stick&&f.tick-tick_>=analogIntervalMs),buttons!=0||stick};
+    }
+    void accepted(const Frame& f,std::uint64_t session,int deadzone) noexcept {
+        session_=session;lease_=f.lease;tick_=f.tick;source_=f.source;sourceSerial_=f.sourceSerial;live_=f.live;
+        buttons_=f.live?digital(f.pad):0;stick_=f.live&&analog(f.pad,deadzone);
+    }
+private:
+    std::uint64_t session_=0,lease_=0,tick_=0,sourceSerial_=0;
+    Source source_{};
+    std::uint32_t buttons_=0;
+    bool live_=false,stick_=false;
+};
+
+// The sampler and policy worker share the mailbox lock. Preserve digital,
+// source and neutral transitions; coalesce only steady analog motion.
+class Inbox {
+public:
+    struct Batch {std::array<Frame,16> frames{};size_t size=0;bool interrupted=false;};
+    bool push(const Frame& f,bool transition){
+        const bool wake=pending_.size==0;
+        if(!transition&&replaceable_){pending_.frames[pending_.size-1]=f;return false;}
+        if(pending_.size==pending_.frames.size()){
+            pending_.size=0;pending_.interrupted=true;
+        }
+        pending_.frames[pending_.size++]=f;
+        replaceable_=!transition;
+        return wake;
+    }
+    Batch take(){auto batch=pending_;clear();return batch;}
+    void clear(){pending_.size=0;pending_.interrupted=false;replaceable_=false;}
+private:
+    Batch pending_;
+    bool replaceable_=false;
+};
+
+// Retain ownership only of successfully submitted downs, including a partial pulse.
+class Mapper {
+    std::bitset<ActionCount> held_,previous_;
+    Source source_{};
+    bool armed_=false,haveSource_=false,failed_=false;
+    std::uint64_t tick_=0,sourceSerial_=0;
+    std::array<double,3> remainder_{};
+    static bool pointerAction(int a){return a>=LeftClick&&a<=WheelDown;}
+    static bool momentary(int a){return a==Win||a==Keyboard||a==WheelUp||a==WheelDown;}
+public:
+    bool pointerButtonHeld() const noexcept {return held_[LeftClick]||held_[RightClick]||held_[MiddleClick];}
+    template<class Send> bool reset(Send&& send){
+        armed_=false;haveSource_=false;previous_.reset();tick_=0;remainder_={};
+        for(int a=1;a<ActionCount;++a)if(held_[a]&&send({Event::Up,a})!=0)held_.reset(a);
+        return held_.none();
+    }
+    template<class Send> bool frame(const Frame& f,const Profile& p,bool pointerOnly,Send&& send){
+        if(!f.live)return reset(send);
+        if(!haveSource_||f.source!=source_||f.sourceSerial!=sourceSerial_||failed_){
+            if(!reset(send))return false;
+            source_=f.source;sourceSerial_=f.sourceSerial;haveSource_=true;failed_=false;
+        }
+        const auto d=digital(f.pad);
+        if(!armed_){armed_=d==0&&!analog(f.pad,p.deadzone);tick_=f.tick;return true;}
+        const auto dt=static_cast<double>(std::min<std::uint64_t>(f.tick>tick_?f.tick-tick_:0,32));tick_=f.tick;
+        std::bitset<ActionCount> desired;
+        auto pressed=[&](unsigned k){return (d&(k==LT?0x10000u:k==RT?0x20000u:buttonMasks[k]))!=0;};
+        bool alternate=false;
+        for(unsigned k=0;k<ButtonCount;++k)if(p.buttons[k]==Layer&&pressed(k))alternate=true;
+        for(unsigned k=0;k<ButtonCount;++k){
+            const int a=alternate?p.alternate[k]:p.buttons[k];
+            if(p.buttons[k]!=Layer&&a>None&&a<Layer&&pressed(k)&&(!pointerOnly||pointerAction(a)))desired.set(a);
+        }
+        double dx=0,dy=0,wheel=0;
+        auto stick=[&](int mode,SHORT x,SHORT y){
+            if(mode==Disabled||!outside(x,y,p.deadzone))return;
+            const double radius=std::hypot(static_cast<double>(x),static_cast<double>(y));
+            const double dz=p.deadzone*.01;
+            const double strength=std::clamp((radius/32767.0-dz)/(1-dz),0.0,1.0);
+            const double nx=x/radius,ny=y/radius;
+            if(mode==Pointer){const double distance=dt*p.speed*.012*strength*strength;dx+=nx*distance;dy-=ny*distance;}
+            else if(mode==Scroll)wheel+=ny*strength*dt*.010;
+            else if(!pointerOnly){if(nx>.45)desired.set(Right);if(nx<-.45)desired.set(Left);if(ny>.45)desired.set(Up);if(ny<-.45)desired.set(Down);}
+        };
+        stick(p.left,f.pad.sThumbLX,f.pad.sThumbLY);stick(p.right,f.pad.sThumbRX,f.pad.sThumbRY);
+        auto emit=[&](const Event& e,int expected){const int n=send(e);if(n!=expected)failed_=true;return n;};
+        for(int a=1;a<ActionCount;++a)if(held_[a]&&!desired[a]&&emit({Event::Up,a},1)==1)held_.reset(a);
+        if(failed_)return false;
+        if(dx==0&&dy==0){remainder_[0]=0;remainder_[1]=0;}
+        if(wheel==0)remainder_[2]=0;
+        auto accumulate=[&](unsigned i,double amount){remainder_[i]+=amount;const int n=static_cast<int>(remainder_[i]);remainder_[i]-=n;return n;};
+        const int mx=accumulate(0,dx),my=accumulate(1,dy),mw=accumulate(2,wheel);
+        if((mx||my)&&emit({Event::Move,0,mx,my},1)!=1)return false;
+        if(mw&&emit({Event::Wheel,0,0,mw},1)!=1)return false;
+        for(int a=1;a<ActionCount&&!failed_;++a)if(desired[a]){
+            if(!momentary(a)){if(!held_[a]&&emit({Event::Down,a},1)==1)held_.set(a);}
+            else if(!previous_[a]){
+                if(a==Win){if(emit({Event::Pulse,a},2)==1)held_.set(a);}
+                else if(a==Keyboard)emit({Event::OpenKeyboard,a},1);
+                else emit({Event::Wheel,a,0,a==WheelUp?1:-1},1);
+            }
+        }
+        previous_=desired;
+        return !failed_;
+    }
+};
+}

@@ -33,7 +33,7 @@ static void fixtureWriteSubmitted(bool on){
 int main(int argc,char**argv){if(argc!=3)return 2;scenario=argv[1];if(std::find(std::begin(kMouseProviderCurrentnessCases),std::end(kMouseProviderCurrentnessCases),scenario)==std::end(kMouseProviderCurrentnessCases))return 2;ymcc::mousePolicy::Runtime runtime;bool warm=false,barrier=false,joined=false,currentOn=false,validOff=false;std::string error;json receipt;
  try{
   runtime.start({[&]{std::lock_guard lock(foregroundMx);return runtime.current()==ymcc::mousePolicy::Mode::Off?ymcc::mousePolicy::Context{}:foreground;},
-   [&](bool on,const std::function<bool()>& valid){offCall=!on;if(!on&&scenario=="stale-lock"&&armed.exchange(false)){{std::lock_guard lock(barrierMx);entered=true;}barrierCv.notify_all();}return mouseModeApplyState(on,std::string{},valid);},
+   [&](bool on,const std::function<bool()>& valid){offCall=!on;if(!on&&scenario=="stale-lock"&&armed.exchange(false)){{std::lock_guard lock(barrierMx);entered=true;}barrierCv.notify_all();}return mouseModeApplyState(on,valid);},
    []{return mouseModeApplyState(false);},{},[](const json& r){return r.value("backend",std::string{})=="joyxoff";}},ymcc::mousePolicy::Mode::Off);
   warm=runtime.set(ymcc::mousePolicy::Mode::Auto).value("on",false)&&joyRunning;
   if(!warm)throw std::runtime_error("actual Runtime/provider failed desktop warmup");

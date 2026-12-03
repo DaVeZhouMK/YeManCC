@@ -58,13 +58,14 @@ int main(int argc,char** argv){
   expected={{"input",fixtureDocument["input"]},{"extensions",fixtureDocument["extensions"]}};
   registerBootMouseHandlers();g_mousePolicyMode=0;
   g_mousePolicy.start({[]{return ymcc::mousePolicy::Context{1,10,100,true,false,false};},
-   [](bool on,const std::function<bool()>& valid){return mouseModeApplyState(on,std::string{},valid);},
+   [](bool on,const std::function<bool()>& valid){return mouseModeApplyState(on,valid);},
    []{return mouseModeApplyState(false);},{},[](const json& r){return r.value("backend",std::string{})=="joyxoff";}},ymcc::mousePolicy::Mode::Off);
   need(g_mousePolicy.set(ymcc::mousePolicy::Mode::Off).value("ok",false),"original policy warmup failed");
   writesBefore=writes;savesBefore=saves;armed=true;
   if(scenario=="stale-dispatch")changeOwner();
   if(scenario=="backend-read"){
-   scenario="stale-read";receipt=handlers.at("mouseMode.setBackend")({{"backend","gamebar"},{"bootContext",expected}});scenario="backend-read";
+   g_legacyGamebarMouseRetirement=true;
+   scenario="stale-read";receipt=handlers.at("mouseMode.setBackend")({{"backend","ymcc"},{"bootContext",expected}});scenario="backend-read";
   }else receipt=handlers.at("mouseMode.set")({{"on",true},{"bootContext",expected}});
   const bool allowed=change=="ack"||change=="unrelated"||change=="none"||scenario=="current";
   if(scenario=="already-submitted"){

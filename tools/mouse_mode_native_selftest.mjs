@@ -24,7 +24,7 @@ if(providerCurrentnessOnly)inputs.push('tools/mouse_mode_provider_currentness_fi
 inputs.push('native/settings_baseline.h','tools/fixtures/mouse_boot_owner.mjs','tools/mouse_mode_boot_owner_fixture.cpp','PowerControl/settings-defaults-v1.json');
 const sourceHashes=Object.fromEntries(inputs.map(file=>[file,hash(path.join(root,file))]));
 const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8'),feedback=fs.readFileSync(path.join(root,'native/shortcut_feedback_native.h'),'utf8');
-const names=['ymSettingsBootWriteMatches','mouseModeRequestExpired','mouseModeBootOwnerCheck','mouseModeSaveBootIntent','ymccIsRogFamily','mouseAutoRulesParse','summonLoad','ipc_cmd_async','mouseModeSelectedBackend','mouseModeSteamDeckBlocked','mouseModeSteamDeckState','mouseModeGamebarAbsent','mouseModeGamebarModelRejection','mouseModeStateLocked','mouseModeGetState','mouseModeSetBackend','mouseModeApplyState','mouseModeReleaseJoyxoff','mouseModeToggleState','mousePolicyGet','toggleMouseMode'];
+const names=['ymSettingsBootWriteMatches','mouseModeRequestExpired','mouseModeBootOwnerCheck','mouseModeSaveBootIntent','mouseAutoRulesParse','summonLoad','ipc_cmd_async','mouseModeSelectedBackend','mouseModeSteamDeckBlocked','mouseModeSteamDeckState','mouseModeGamebarAbsent','desktopMousePhysicalDeck','desktopMouseDeckRejection','retireLegacyGamebarMouse','mouseModeStateLocked','mouseModeGetState','mouseModeSetBackend','mouseModeApplyState','mouseModeReleaseJoyxoff','mousePolicyGet','toggleMouseMode'];
 // summonLoad consumes the immutable mouse lists. Extract its actual declarations
 // and parser rather than replacing the newer configuration path with a stub.
 const utf8=extract(main,'U2W'),utf8Start=main.indexOf('static std::string W2U(const wchar_t*');
@@ -78,7 +78,7 @@ if(providerCurrentnessOnly){
  const readAnchor='static Result observe(const std::wstring&){',writeAnchor=' ++writes;if(enabled)++joyStarts;else ++joyStops;';
  assert.equal(ports.split(readAnchor).length,2);assert.equal(ports.split(writeAnchor).length,2);
  ports=ports.replace(readAnchor,readAnchor+'fixtureBeforeRead();').replace(writeAnchor,' fixtureWriteSubmitted(enabled);\n'+writeAnchor);
- const symbols=['ymccIsRogFamily','mouseModeSelectedBackend','mouseModeSteamDeckBlocked','mouseModeSteamDeckState','mouseModeGamebarAbsent','mouseModeGamebarModelRejection','mouseModeStateLocked','mouseModeGetState','mouseModeApplyState'];
+ const symbols=['mouseModeRequestExpired','mouseModeSelectedBackend','mouseModeSteamDeckBlocked','mouseModeSteamDeckState','mouseModeGamebarAbsent','desktopMousePhysicalDeck','desktopMouseDeckRejection','retireLegacyGamebarMouse','mouseModeStateLocked','mouseModeGetState','mouseModeApplyState'];
  const selectedFragments=symbols.map(name=>extract(main,name));
  const source=path.join(out,'policy-provider-currentness','probe.cpp'),exe=path.join(out,'policy-provider-currentness','probe.exe');fs.mkdirSync(path.dirname(source),{recursive:true});
  fs.writeFileSync(source,selectedSource.replace('// ORIGINAL_PORTS',ports).replace('// ACTUAL_PROVIDER',selectedFragments.map(row=>row.code).join('\n')));

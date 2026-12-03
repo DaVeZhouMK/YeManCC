@@ -28,6 +28,19 @@ struct NativeGameValveSnapshot{
 };
 static NativeGameValveSnapshot g_gameValveTarget;
 static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveObservation;
+// This fixture still runs the ordinary JoyXoff foreground path. The desktop
+// proof and its actual native consumers have their own production fixture.
+namespace ymcc::sleeppower {struct SharedPowerV1 {std::uint64_t generation=0;};}
+namespace ymcc::gameInventory {static std::atomic<std::uint64_t> invalidation{0};}
+static std::atomic<std::uint64_t> g_desktopMouseBoundary{0},g_desktopMouseSummonUntil{0};
+static std::uint64_t GetTickCount64(){return 0;}
+static std::string mouseModeSelectedBackend(){return "joyxoff";}
+static bool desktopMousePhysicalDeck(){return false;}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&){return false;}
+static bool desktopMouseGameClear(const NativeGameValveSnapshot*,std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t){return false;}
+static bool desktopMouseStartMenuSurface(const std::wstring&,bool){return false;}
+static void desktopMouseRefreshGameProof(const ymcc::mousePolicy::Context&,const NativeGameValveSnapshot*,bool,const ymcc::sleeppower::SharedPowerV1&){}
+static void desktopMouseBoundary(){}
 static std::mutex g_gameValveMx,g_gameRulesMx;
 static std::atomic<unsigned long long>g_gameRulesEpoch{100};
 static std::atomic<int>g_mousePolicyMode{1};

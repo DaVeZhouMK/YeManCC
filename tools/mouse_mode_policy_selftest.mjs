@@ -16,7 +16,7 @@ for(const variant of variants){
  let header=fs.readFileSync(path.join(root,'native/mouse_mode_policy.h'),'utf8');if(variant==='desktop-guard-removed')header=header.replace('if(!c.window)return {false,"unknown","foreground_unconfirmed"};','if(!c.window)return {true,"desktop","foreground_unconfirmed"};');
  if(variant==='stale-off-publication')header=header.replace('if(backendEpoch.load()!=expectedEpoch)return 0;','/* removed readback epoch fence */');
  if(variant==='old-desktop-only')header=header.replace('if(c.identityKnown&&!c.foregroundImage.empty())return {true,"desktop","non_game_foreground"};','/* old desktop-only admission */');
- if(variant==='category-guards-removed')header=header.replace('if(c.emulator)return {false,"emulator","emulator_foreground"};','').replace('if(c.gameLibrary)return {false,"game-library","game_library_foreground"};','');
+ if(variant==='category-guards-removed')header=header.replace(/^( if\(c\.(?:emulator|gameLibrary)\)return [^\n]+)$/gm,'');
  const mutate=(before,after)=>{assert.equal(header.split(before).length,2,'Missing or ambiguous mutation anchor: '+variant);header=header.replace(before,after);};
  if(variant==='release-retry-disabled')mutate('if(!refresh&&!first&&context==previous&&m==priorMode&&!releasePending)','if(!refresh&&!first&&context==previous&&m==priorMode)');
  if(variant==='release-retry-no-backoff')mutate('if(releasePending&&retryNow()<releaseDue)','if(false)');

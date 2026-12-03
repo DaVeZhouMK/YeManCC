@@ -275,7 +275,7 @@ const monitorPanel: BootShape = { position: numeric, scale: numeric };
 const moduleShapes: Record<BootModeModule, BootShape> = {
     performance: { powerSchemes: { ac: choice('yeman', 'besteff', 'bal', 'bestperf'), dc: choice('yeman', 'besteff', 'bal', 'bestperf') }, controls, schedule: { configured: flag, enabled: flag, controls }, frames: { ac: { fps: numeric, lastFps: numeric, ceiling: numeric }, dc: { fps: numeric, lastFps: numeric, ceiling: numeric } } },
     charge: { enabled: flag, limit: numeric },
-    input: { persona: v => typeof v === 'string' && ['disabled', 'elite', 'steamdeck', 'dualsense-edge'].includes(v), mouse: choice('off', 'microsoft', 'joyxoff', 'steamdeck'),
+    input: { persona: v => typeof v === 'string' && ['disabled', 'elite', 'steamdeck', 'dualsense-edge'].includes(v), mouse: choice('off', 'ymcc', 'microsoft', 'joyxoff', 'steamdeck'),
         outputTarget: { persona: choice('disabled', 'elite', 'steamdeck', 'dualsense-edge'), buttonMappingEnabled: flag, gyroEnabled: flag } },
     gyro: { motion }, touch: { profiles: { '*': touchProfile } },
     audioOptimization: { enabled: flag }, frameGeneration: { enabled: flag },

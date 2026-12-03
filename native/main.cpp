@@ -84,6 +84,8 @@
 #include "opti_client_window.h"
 #include "mouse_backend_process.h"
 #include "mouse_mode_com_apartment.h"
+#include "ymcc_desktop_mouse.h"
+#include <bit>
 #include "mouse_mode_foreground.h"
 #include "mouse_mode_application_rules.h"
 #include "process_efficiency_inventory.h"
@@ -1018,7 +1020,14 @@ static bool g_openKeyboard = true;    // 选择(Back) + X 长按 0.5s → 打开
 static bool g_returnDesktop = true;   // 选择(Back) + A 组合按下瞬间 → 返回桌面
 static bool g_mouseToggle = true;     // 选择(Back) + Y 长按 0.5s → 模拟鼠标开/关
 static std::atomic<int> g_mousePolicyMode{0}; // off=0, auto=1, on=2; missing preference remains off.
-static std::string g_mouseBackend = "joyxoff"; // 模拟鼠标方案：joyxoff / gamebar
+static std::string g_mouseBackend = "joyxoff";
+static std::atomic<bool> g_legacyGamebarMouseRetirement{false};
+static std::atomic<bool> g_desktopMouseFeeding{false};
+static std::atomic<std::uint64_t> g_desktopMouseFeedSession{0};
+static void desktopMouseBoundary() noexcept;
+static void desktopMouseSummonBoundary() noexcept;
+static void desktopMousePhysicalFrame(const XINPUT_GAMEPAD&,ymcc::desktopMouse::Source,bool,ULONGLONG,std::uint64_t) noexcept;
+static std::string mouseModeSelectedBackend();
 // Immutable dedicated mouse lists; loaded/saved at settings boundaries only.
 struct MouseAutoRulesState {
  json data={{"blacklist",json::array()},{"whitelist",json::array()}};
@@ -1638,6 +1647,7 @@ static ymcc::sleeppower::remote::NativeRemoteRuntimeGate g_sharedNativeRemotePow
 static void revokeSharedPowerMirrors() noexcept {
     g_recoveryPowerBoundary.revoke();
     g_sharedPowerRevocations.revoke();
+    desktopMouseBoundary();
 }
 static void closeSharedPowerMirrors() noexcept {
     g_sharedNativeRemotePowerRuntimeGate.requestStop();
@@ -6585,6 +6595,17 @@ struct NativeGameValveSnapshot {
 static NativeGameValveSnapshot g_gameValveTarget;
 // Same elected authority, immutable publication for latency-sensitive focus consumers.
 static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveObservation;
+static void nativeValveStoreObservation(const NativeGameValveSnapshot& next,const NativeGameValveSnapshot* previous) {
+    g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(next),std::memory_order_release);
+    if(!g_desktopMouseFeeding.load(std::memory_order_acquire)||!previous||previous->game.pid||
+       previous->discoveryState!=NativeGameDiscoveryState::Complete||!previous->qualificationObservedAt)return;
+    // Release held desktop input as soon as the shared proof is lost, not after its disk publication.
+    if(next.game.pid||next.discoveryState!=NativeGameDiscoveryState::Complete||
+       next.qualificationObservedAt<previous->qualificationObservedAt||
+       next.qualificationRulesEpoch!=previous->qualificationRulesEpoch||
+       next.qualificationPower!=previous->qualificationPower||
+       next.qualificationInventory!=previous->qualificationInventory)desktopMouseBoundary();
+}
 static std::shared_ptr<const NativeGameValveSnapshot> g_focusLightFallbackObservation;
 static bool focusLightNoGameQualified(ULONGLONG now, const ymcc::sleeppower::SharedPowerV1* expectedPower = nullptr,
     ymcc::sleeppower::SharedPowerV1* capturedPower = nullptr) {
@@ -6820,14 +6841,13 @@ static void nativeValvePublish(const NativeGameValveSnapshot& target, bool rules
         // Revoke previous idle proof even for a repeated tombstone generation.
         g_updateGameDetected.store(true,std::memory_order_release);
         g_updateGameObservationTick.store(0,std::memory_order_release);
-        auto unavailable = target;
-        unavailable.qualificationObservedAt = 0;
-        g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(unavailable),std::memory_order_release);
     }
-    if (target.generation == g_gameValveSettledGeneration) return;
+    const bool settled = target.generation == g_gameValveSettledGeneration;
+    if (settled && observationComplete) return;
     auto observation = target;
     if (!observationComplete) observation.qualificationObservedAt = 0;
-    g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(observation),std::memory_order_release);
+    nativeValveStoreObservation(observation, observed.get());
+    if (settled) return;
     if (g_hwnd && g_focusLightIsolationTicket.load(std::memory_order_acquire))
         PostMessageW(g_hwnd, WM_LIGHT_ISOLATION_RECHECK, 0, 0);
     if (observationComplete) {
@@ -10059,7 +10079,10 @@ static void summonLoad() {
             const auto mousePolicy = j.value("mouseMode", std::string("off"));
             g_mousePolicyMode.store(mousePolicy == "auto" ? 1 : mousePolicy == "on" ? 2 : 0);
             const std::string backend = j.value("mouseBackend", std::string("joyxoff"));
-            if (backend == "joyxoff" || backend == "gamebar") g_mouseBackend = backend;
+            if (backend == "joyxoff" || backend == "ymcc" || backend == "gamebar") {
+                g_mouseBackend = backend == "gamebar" ? "ymcc" : backend;
+                if (backend == "gamebar") g_legacyGamebarMouseRetirement.store(true);
+            }
             else {
                 g_mouseBackend = "joyxoff";
                 // Retired Steam desktop imports never auto-enable a second mapper.
@@ -10088,7 +10111,7 @@ static void summonSave() {
         {"openKeyboard", g_openKeyboard},
         {"returnDesktop", g_returnDesktop},
         {"mouseToggle", g_mouseToggle},
-        {"mouseBackend", g_mouseBackend},
+        {"mouseBackend", g_legacyGamebarMouseRetirement.load(std::memory_order_acquire) ? "gamebar" : g_mouseBackend},
         {"mouseMode", g_mousePolicyMode.load() == 1 ? "auto" : g_mousePolicyMode.load() == 2 ? "on" : "off"}
     };
     std::error_code ec;
@@ -10775,6 +10798,7 @@ static bool focusPrepareSummonSession() {
     if (!ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower, power) ||
         !focusIsolationSharedPowerChanged(power) ||
         !focusSessionPowerAllowsAction(&power)) return false;
+    desktopMouseSummonBoundary();
     focusPrepareIsolationBeforeShow();
     if (g_focusSession.lightNoGame && g_focusSession.active && !g_focusSession.returning &&
         focusMainWindowIsForeground() && focusLightIsolationCurrent()) return true;
@@ -11676,7 +11700,7 @@ static void nativeAdjustBrightness(int dir); // Start+左右转发亮度调节
 static json nativeCaptureGameCloseTarget();
 static json nativeCloseGameAction(const json&);
 static void runKillBat(const json& expected);          // 选择 + B → 关闭入队时捕获的实际游戏实例
-static void openTouchKeyboard();   // 选择 + X → 呼出 Windows 触摸键盘
+static bool openTouchKeyboard();   // 选择 + X → 呼出 Windows 触摸键盘
 static bool returnToDesktop();     // 选择 + A → 内部 Win+D 立即返回桌面
 static void toggleMouseMode();     // 选择 + Y → 启停当前选中的模拟鼠标后端
 static void ipc_emit(const std::string& ev, const json& data);
@@ -61038,6 +61062,33 @@ static bool win5MenuDiagnosticEnabled() noexcept {
     return domainLogEnabled("virtual") && win5MenuBoard();
 }
 
+static void desktopMouseOfferInput(DWORD admittedMask,bool msi,const XINPUT_GAMEPAD& pad,
+                                   const MsiCanonicalReadProof& msiProof,ULONGLONG tick,
+                                   bool powerKnown,std::uint64_t power,unsigned topology,unsigned identity,
+                                   std::uint64_t session) {
+    using namespace ymcc::desktopMouse;
+    if(powerKnown&&power==currentPowerGeneration()&&topology==g_xinputTopologyEpoch.load(std::memory_order_acquire)&&
+       identity==g_xinputSlotIdentityEpoch.load(std::memory_order_acquire)){
+        const auto pending=g_xinputSlotReprobeMask.load(std::memory_order_acquire);
+        for(auto usable=admittedMask&~pending&0xFu;usable;usable&=usable-1){
+            const auto slot=static_cast<DWORD>(std::countr_zero(usable));
+            const auto proof=g_xinputFeedbackIdentity[slot].capture(identity,power);
+            if(proof.valid&&!proof.legacyFallback&&g_xinputSlotIdentityResolvedEpoch[slot]==identity){
+                desktopMousePhysicalFrame(g_xinputPads[slot],{topology,slot,Xbox,identity,power,proof.episode},true,tick,session);
+                return;
+            }
+        }
+        if(!admittedMask&&msi&&msiProof.sequence&&msiProof.completedTick&&msiProof.power==power&&
+           msiProof.topology==topology&&msiProof.mode==g_msiFeedbackModeGeneration.load(std::memory_order_acquire)&&
+           msiProof.sourceRevision&&msiProof.sourceRevision==g_msiMainSourceRevision.load(std::memory_order_acquire)){
+            desktopMousePhysicalFrame(pad,{topology,0,MsiDinput,identity,power,msiProof.sourceRevision,msiProof.mode},
+                true,std::min<std::uint64_t>(tick,msiProof.completedTick),session);
+            return;
+        }
+    }
+    desktopMousePhysicalFrame({}, {},false,tick,session);
+}
+
 static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = nullptr) {
     const auto shortcutMsiRevocation=g_oemVirtualMsiRevocation.load(std::memory_order_acquire);
     // R3b″：物理快照计数（来源由调用点 RAII 标注；逐槽 API 计数见下）。
@@ -61045,6 +61096,8 @@ static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = n
     // C（裁决14 §4.2/§4.3）：共享发现轮次 + 真实逐 API 计数。门关时零累加。
     const bool probeCostOn = tickCostEnabled();
     const int probeSrc = t_gpReadSource;
+    const auto desktopSession = g_desktopMouseFeeding.load(std::memory_order_acquire)
+        ? g_desktopMouseFeedSession.load(std::memory_order_acquire) : 0;
     const ULONGLONG probeNow = GetTickCount64();
     ymcc::sleeppower::SharedPowerV1 diagnosticReadSharedPower;
     const bool diagnosticReadPowerKnown=ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower,diagnosticReadSharedPower);
@@ -61918,6 +61971,11 @@ static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = n
             g_xinputPhysicalDropSinceLastLine.store(false, std::memory_order_relaxed);
         }
     }
+    // A single canonical physical Xbox slot wins. Never consume the multi-pad
+    // aggregate or the virtual output back into the desktop mapper.
+    if(desktopSession&&g_desktopMouseFeeding.load(std::memory_order_relaxed))
+        desktopMouseOfferInput(admittedMask,live&&inputSource=="msi-dinput",pad,msiCanonicalReadProof,
+            probeNow,diagnosticReadPowerKnown,diagnosticReadPower,diagnosticReadTopology,diagnosticReadIdentity,desktopSession);
     msiForceGamepadObserveShoulders(live&&!externalPriority,pad.wButtons);
     ymcc::VirtualOutputSourceWindow statusSourceWindow;
     OemVirtualControllerSample shortcutControllerSample;
@@ -68759,9 +68817,9 @@ static void runKillBat(const json& expected) {
 }
 
 // 选择 + X：呼出 Windows 新触摸键盘（TabTip.exe）。后台进程直接启动，键盘自身为 topmost UI。
-static void openTouchKeyboard() {
+static bool openTouchKeyboard() {
     std::wstring exe = L"C:\\Program Files\\Common Files\\microsoft shared\\ink\\TabTip.exe";
-    if (!fspath::exists(exe)) return;
+    if (!fspath::exists(exe)) return false;
     STARTUPINFOW si{sizeof(si)};
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_SHOWNORMAL;
@@ -68772,7 +68830,9 @@ static void openTouchKeyboard() {
     if (ymcc::processEfficiency::createProcess(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+        return true;
     }
+    return false;
 }
 
 // 选择 + A：内部模拟 Win+D 返回桌面；不启动脚本、不等待、不切回游戏窗口。
@@ -69186,32 +69246,303 @@ static HRESULT gamebarMouseGet(bool& enabled) {
     return hr;
 }
 
-static HRESULT gamebarMouseSet(bool enabled, bool& actual) {
-    if(enabled&&ymccIsRogFamily())return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+static HRESULT gamebarMouseDisable(bool& actual) {
     ymcc::mouseMode::ComApartment apartment;
     if (!apartment.ready()) return apartment.status;
     actual = false;
     ComPtr<IYeManGameInputServiceClient> client;
     HRESULT hr = gamebarMouseClient(client);
     if (FAILED(hr)) return hr;
-    hr = client->SetEnabled(enabled ? 1 : 0);
+    hr = client->SetEnabled(0);
     if (FAILED(hr)) return hr;
     unsigned char value = 0;
     hr = client->IsEnabled(&value);
     if (SUCCEEDED(hr)) actual = value != 0;
-    if (SUCCEEDED(hr) && actual != enabled) return E_FAIL;
+    if (SUCCEEDED(hr) && actual) return E_FAIL;
     return hr;
 }
 
-static std::string gamebarMouseError(HRESULT hr) {
-    if (hr == REGDB_E_CLASSNOTREG) return "未找到微软鼠标组件，请安装或更新 Xbox Game Bar";
-    if (hr == E_NOINTERFACE) return "当前系统的 GameInput 版本不支持微软鼠标";
-    char buf[96]{};
-    snprintf(buf, sizeof(buf), "微软鼠标接口调用失败（0x%08X）", static_cast<unsigned>(hr));
-    return buf;
+static std::mutex g_mouseModeMx;
+static ymcc::mousePolicy::Runtime g_mousePolicy;
+static ymcc::desktopMouse::Mapper g_desktopMouseMapper;
+static ymcc::desktopMouse::SourceFence g_desktopMouseSourceFence;
+static std::atomic<std::uint64_t> g_desktopMouseBoundary{1};
+static std::atomic<int> g_desktopMouseDeadzone{22};
+static std::mutex g_desktopMouseSampleMx;
+static ymcc::desktopMouse::Inbox g_desktopMouseInbox;
+static ymcc::desktopMouse::Profile g_desktopMouseProfile=ymcc::desktopMouse::defaults();
+static ymcc::desktopMouse::Profile g_desktopMouseActiveProfile;
+static bool g_desktopMouseProfileLoaded=false;
+static ymcc::mousePolicy::Context g_desktopMouseContext;
+static ymcc::sleeppower::SharedPowerV1 g_desktopMousePower;
+static ymcc::sleeppower::RevocationMirrors::Registration g_desktopMousePowerCancellation;
+static bool g_desktopMouseReleaseOwed=false; // policy worker, then exit after join
+static std::atomic<std::uint64_t> g_desktopMouseArmedAt{0};
+static bool g_desktopMouseInputActive=false; // policy worker
+static bool g_desktopMouseOwnsJoyHandoff=false; // provider operation mutex
+static std::atomic<std::uint64_t> g_desktopMouseLastHeldSeen{0};
+static std::atomic<ULONGLONG> g_desktopMouseSummonUntil{0};
+
+static void desktopMouseBoundary() noexcept {
+    g_desktopMouseBoundary.fetch_add(1,std::memory_order_acq_rel);
+    if(g_desktopMouseFeeding.load(std::memory_order_acquire))g_mousePolicy.desktopSampleReady();
 }
 
-static std::mutex g_mouseModeMx;
+static void desktopMouseSummonBoundary() noexcept {
+    g_desktopMouseSummonUntil.store(GetTickCount64()+1200,std::memory_order_release);
+    desktopMouseBoundary();
+    if(g_desktopMouseFeeding.load(std::memory_order_acquire))g_mousePolicy.wake();
+}
+
+static void desktopMousePhysicalFrame(const XINPUT_GAMEPAD& pad,ymcc::desktopMouse::Source source,bool live,
+                                      ULONGLONG now,std::uint64_t session) noexcept {
+    using namespace ymcc::desktopMouse;
+    static SampleCadence cadence;
+    // Reject old reads before updating the cadence. This also covers an MSI
+    // cache hit whose original sample predates the new feed's arm time.
+    if(!session||!g_desktopMouseFeeding.load(std::memory_order_acquire)||
+       session!=g_desktopMouseFeedSession.load(std::memory_order_acquire)||
+       now<g_desktopMouseArmedAt.load(std::memory_order_relaxed))return;
+    const auto lease=g_desktopMouseBoundary.load(std::memory_order_acquire);
+    const auto dz=g_desktopMouseDeadzone.load(std::memory_order_relaxed);
+    const Frame frame{pad,source,now,lease,live,g_desktopMouseSourceFence.publish(source,live)};
+    const auto admission=cadence.inspect(frame,session,dz);
+    if(admission.active)g_desktopMouseLastHeldSeen.store(now,std::memory_order_relaxed);
+    if(!admission.queue)return;
+    bool wake=false;
+    {
+        std::lock_guard lock(g_desktopMouseSampleMx);
+        if(!g_desktopMouseFeeding.load(std::memory_order_acquire)||
+           g_desktopMouseFeedSession.load(std::memory_order_relaxed)!=session)return;
+        wake=g_desktopMouseInbox.push(frame,admission.edge);
+    }
+    cadence.accepted(frame,session,dz);
+    if(wake)g_mousePolicy.desktopSampleReady();
+}
+
+static int desktopMouseSend(const ymcc::desktopMouse::Event& e) {
+    using namespace ymcc::desktopMouse;
+    if(e.kind==Event::Move)return 0; // Movement uses its checked screen point.
+    if(e.kind==Event::OpenKeyboard)return openTouchKeyboard()?1:0;
+    INPUT input[2]{};
+    UINT count=1;
+    if(e.kind==Event::Wheel||e.action<=MiddleClick){
+        input[0].type=INPUT_MOUSE;
+        auto& m=input[0].mi;
+        if(e.kind==Event::Wheel){m.dwFlags=MOUSEEVENTF_WHEEL;m.mouseData=static_cast<DWORD>(e.y*WHEEL_DELTA);}
+        else if(e.action==LeftClick)m.dwFlags=e.kind==Event::Up?MOUSEEVENTF_LEFTUP:MOUSEEVENTF_LEFTDOWN;
+        else if(e.action==RightClick)m.dwFlags=e.kind==Event::Up?MOUSEEVENTF_RIGHTUP:MOUSEEVENTF_RIGHTDOWN;
+        else m.dwFlags=e.kind==Event::Up?MOUSEEVENTF_MIDDLEUP:MOUSEEVENTF_MIDDLEDOWN;
+    }else{
+        input[0].type=INPUT_KEYBOARD;
+        auto& k=input[0].ki;k.wVk=keys[e.action];
+        if((e.action>=PageUp&&e.action<=Right)||e.action==Win)k.dwFlags=KEYEVENTF_EXTENDEDKEY;
+        if(e.kind==Event::Up)k.dwFlags|=KEYEVENTF_KEYUP;
+        if(e.kind==Event::Pulse){input[1]=input[0];input[1].ki.dwFlags|=KEYEVENTF_KEYUP;count=2;}
+    }
+    return static_cast<int>(SendInput(count,input,sizeof(INPUT)));
+}
+
+static bool desktopMouseDisarm() {
+    g_desktopMouseFeeding.store(false,std::memory_order_release);
+    {std::lock_guard lock(g_desktopMouseSampleMx);g_desktopMouseInbox.clear();}
+    g_desktopMousePowerCancellation.reset();
+    g_desktopMouseContext={};g_desktopMouseInputActive=false;
+    g_desktopMouseReleaseOwed=!g_desktopMouseMapper.reset(desktopMouseSend);
+    return !g_desktopMouseReleaseOwed;
+}
+
+static bool desktopMouseGameClear(const NativeGameValveSnapshot* snapshot,ULONGLONG now,
+                                  std::uint64_t rules,std::uint64_t power,std::uint64_t inventory) noexcept {
+    if(!snapshot)return false;
+    using ymcc::mousePolicy::EmptyGameProof;
+    const EmptyGameProof proof{snapshot->generation,snapshot->qualificationObservedAt,snapshot->qualificationRulesEpoch,
+        snapshot->qualificationPower,snapshot->qualificationInventory,
+        snapshot->discoveryState==NativeGameDiscoveryState::Complete,snapshot->game.pid!=0};
+    return proof.current(now,rules,power,inventory);
+}
+
+static void desktopMouseRefreshGameProof(const ymcc::mousePolicy::Context& context,
+                                        const NativeGameValveSnapshot* snapshot,bool clear,
+                                        const ymcc::sleeppower::SharedPowerV1& power) {
+    if(!context.desktopOnly||!context.desktop||!context.powerReady||context.physicalDeck)return;
+    // The UI may stop its game-status subscription while hidden. Borrow the
+    // same reader and already-running IPC pool, only when its publication ages.
+    constexpr ULONGLONG refreshAgeMs=2*ymcc::gameInventory::topologyIntervalMs;
+    const auto now=GetTickCount64();
+    if(clear&&snapshot&&now>=snapshot->qualificationObservedAt&&now-snapshot->qualificationObservedAt<refreshAgeMs)return;
+    if(snapshot&&snapshot->game.pid){
+        const auto age=sgNowEpoch()-snapshot->lastSeenEpoch;
+        if(age>=0&&age<static_cast<double>(refreshAgeMs)/1000.0)return;
+    }
+    static ULONGLONG nextOffer=0; // existing mouse policy worker
+    static std::atomic<bool> inFlight{false};
+    if(now<nextOffer||inFlight.exchange(true,std::memory_order_acq_rel))return;
+    nextOffer=now+ymcc::gameInventory::topologyIntervalMs;
+    if(!poolTrySubmitExisting([power,boundary=context.desktopBoundary]{
+        struct Done{~Done(){inFlight.store(false,std::memory_order_release);}} done;
+        if(boundary!=g_desktopMouseBoundary.load(std::memory_order_acquire))return;
+        auto cancellation=observeSharedPowerRevocation(power);
+        const auto current=[&]{return cancellation&&!cancellation.cancelled()&&sharedPowerLifecycleCurrent(power)&&
+            g_mousePolicyMode.load(std::memory_order_acquire)!=0&&mouseModeSelectedBackend()=="ymcc";};
+        if(current()&&!mouseModeSteamDeckBlocked())nativeAutomaticGameDetection().sample(power,nullptr,current);
+    }))inFlight.store(false,std::memory_order_release);
+}
+
+static bool desktopMouseCurrent() {
+    const auto& c=g_desktopMouseContext;
+    if(!c.desktop||!c.identityKnown||!c.classificationKnown||!c.pid||
+       c.desktopBoundary!=g_desktopMouseBoundary.load(std::memory_order_acquire)||
+       g_mousePolicyMode.load(std::memory_order_acquire)==0||
+       g_desktopMousePowerCancellation.cancelled()||!sharedPowerLifecycleCurrent(g_desktopMousePower)||
+       mouseModeSteamDeckBlocked())return false;
+    const auto now=GetTickCount64();
+    if(now<g_desktopMouseSummonUntil.load(std::memory_order_acquire))return false;
+    const HWND window=GetForegroundWindow();DWORD pid=0;
+    if(!window||reinterpret_cast<std::uintptr_t>(window)!=c.window||!GetWindowThreadProcessId(window,&pid)||pid!=c.pid)return false;
+    const auto game=g_gameValveObservation.load(std::memory_order_acquire);
+    const auto inventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
+    return c.rulesEpoch==g_gameRulesEpoch.load(std::memory_order_acquire)&&
+        c.desktopInventory==inventory&&desktopMouseGameClear(game.get(),now,c.rulesEpoch,g_desktopMousePower.generation,inventory)&&
+        c.desktopBoundary==g_desktopMouseBoundary.load(std::memory_order_acquire);
+}
+
+static bool desktopMouseWindowPermitted(HWND window,DWORD owner) {
+    if(!window||!owner)return false;
+    const HWND root=GetAncestor(window,GA_ROOT);
+    const auto sameOwner=[&](HWND h){DWORD pid=0;return h&&GetWindowThreadProcessId(h,&pid)&&pid==owner;};
+    return sameOwner(window)&&(root==window||sameOwner(root));
+}
+
+static bool desktopMouseMenuApproach(HWND window) {
+    const HWND shell=GetShellWindow();DWORD owner=0;
+    if(!window||!shell||!GetWindowThreadProcessId(shell,&owner)||!owner)return false;
+    const HWND root=GetAncestor(window,GA_ROOT);
+    const auto sameOwner=[&](HWND h){DWORD pid=0;return h&&GetWindowThreadProcessId(h,&pid)&&pid==owner;};
+    if(!sameOwner(window)||(root!=window&&!sameOwner(root)))return false;
+    if(root==shell)return true;
+    wchar_t name[32]{};
+    if(!root||!GetClassNameW(root,name,static_cast<int>(std::size(name))))return false;
+    const std::wstring_view type(name);
+    return type==L"WorkerW"||type==L"Shell_TrayWnd"||type==L"Shell_SecondaryTrayWnd";
+}
+
+static bool desktopMouseSourceCurrent(const ymcc::desktopMouse::Frame& frame) {
+    using namespace ymcc::desktopMouse;
+    const auto& source=frame.source;
+    const auto now=GetTickCount64();
+    if(!frame.live||now<frame.tick||now-frame.tick>100||!g_desktopMouseSourceFence.current(frame.sourceSerial)||
+       !source.binding||source.power!=g_desktopMousePower.generation||source.power!=currentPowerGeneration()||
+       source.topology!=g_xinputTopologyEpoch.load(std::memory_order_acquire)||
+       source.identity!=g_xinputSlotIdentityEpoch.load(std::memory_order_acquire))return false;
+    const bool current=source.kind==Xbox
+        ? source.slot<4&&!(g_xinputSlotReprobeMask.load(std::memory_order_acquire)&(1u<<source.slot))
+        : source.kind==MsiDinput&&source.mode==g_msiFeedbackModeGeneration.load(std::memory_order_acquire)&&
+            source.binding==g_msiMainSourceRevision.load(std::memory_order_acquire);
+    return current&&g_desktopMouseSourceFence.current(frame.sourceSerial);
+}
+
+static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::desktopMouse::Frame& frame) {
+    using namespace ymcc::desktopMouse;
+    // Always settle downs already submitted by this mapper, even after revocation.
+    if(e.kind==Event::Up)return desktopMouseSend(e);
+    const auto& c=g_desktopMouseContext;
+    if(!c.desktop||!c.pid)return 0;
+    const bool move=e.kind==Event::Move;
+    const bool wheel=e.kind==Event::Wheel;
+    const bool pointer=move||wheel||(e.kind==Event::Down&&e.action>=LeftClick&&e.action<=MiddleClick);
+    if(c.pointerOnly&&!pointer)return 0;
+
+    GUITHREADINFO gui{};gui.cbSize=sizeof(gui);
+    if(!GetGUIThreadInfo(0,&gui)||reinterpret_cast<std::uintptr_t>(gui.hwndActive)!=c.window||
+       (gui.hwndCapture&&!desktopMouseWindowPermitted(gui.hwndCapture,c.pid)))return 0;
+    // Wheel may follow hover or keyboard focus. Keyboard actions require known focus.
+    if((!pointer||(wheel&&gui.hwndFocus))&&!desktopMouseWindowPermitted(gui.hwndFocus,c.pid))return 0;
+
+    POINT start{},target{};
+    if(pointer){
+        if(!GetCursorPos(&start))return 0;
+        target=start;
+        if(move){
+            RECT clip{};
+            if(!GetClipCursor(&clip)||clip.left>=clip.right||clip.top>=clip.bottom)return 0;
+            target.x=std::clamp(start.x+e.x,clip.left,clip.right-1);
+            target.y=std::clamp(start.y+e.y,clip.top,clip.bottom-1);
+            if(!MonitorFromPoint(target,MONITOR_DEFAULTTONULL))return 0;
+        }
+        const HWND pointerWindow=WindowFromPoint(target);
+        if(!desktopMouseWindowPermitted(pointerWindow,c.pid)){
+            // Let an uncaptured pointer reach an open Start menu from desktop chrome, never route buttons there.
+            if(!move||!c.pointerOnly||gui.hwndCapture||g_desktopMouseMapper.pointerButtonHeld()||
+               !desktopMouseMenuApproach(pointerWindow))return 0;
+        }
+        POINT last{};
+        if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return 0;
+    }
+    if(!desktopMouseCurrent()||!desktopMouseSourceCurrent(frame))return 0;
+    if(move)return ((target.x==start.x&&target.y==start.y)||SetCursorPos(target.x,target.y))?1:0;
+    return desktopMouseSend(e);
+}
+
+static std::uint64_t desktopMouseSilenceRemainingMs() {
+    constexpr std::uint64_t inputSilenceLimitMs=400;
+    const auto lastHeld=g_desktopMouseLastHeldSeen.load(std::memory_order_relaxed);
+    const auto now=GetTickCount64();
+    const auto elapsed=now>=lastHeld?now-lastHeld:0;
+    return inputSilenceLimitMs-std::min(elapsed,inputSilenceLimitMs);
+}
+
+static std::chrono::steady_clock::time_point desktopMouseDeadline() {
+    using Clock=std::chrono::steady_clock;
+    if(!g_desktopMouseInputActive||!g_desktopMouseFeeding.load(std::memory_order_acquire))
+        return Clock::time_point::max();
+    return Clock::now()+std::chrono::milliseconds(desktopMouseSilenceRemainingMs());
+}
+
+static void desktopMousePump() {
+    using namespace ymcc::desktopMouse;
+    if(!g_desktopMouseFeeding.load(std::memory_order_acquire)){
+        if(g_desktopMouseReleaseOwed)desktopMouseDisarm();
+        return;
+    }
+    if(g_desktopMouseContext.desktopBoundary!=g_desktopMouseBoundary.load(std::memory_order_acquire)||
+       g_desktopMouseContext.desktopInventory!=ymcc::gameInventory::invalidation.load(std::memory_order_acquire)||
+       g_desktopMousePowerCancellation.cancelled()||g_mousePolicyMode.load(std::memory_order_acquire)==0){
+        desktopMouseDisarm();return;
+    }
+    if(g_desktopMouseReleaseOwed||(g_desktopMouseInputActive&&desktopMouseSilenceRemainingMs()==0)){
+        desktopMouseBoundary();desktopMouseDisarm();g_mousePolicy.wake();
+        return;
+    }
+    const auto batch=[] {
+        std::lock_guard lock(g_desktopMouseSampleMx);
+        return g_desktopMouseInbox.take();
+    }();
+    if(batch.interrupted){
+        desktopMouseBoundary();desktopMouseDisarm();g_mousePolicy.wake();
+        return;
+    }
+    const auto& c=g_desktopMouseContext;
+    const auto& p=g_desktopMouseActiveProfile;
+    for(size_t i=0;i<batch.size;++i){
+        const auto& frame=batch.frames[i];
+        if(frame.lease!=c.desktopBoundary||frame.tick<g_desktopMouseArmedAt.load(std::memory_order_relaxed))continue;
+        if(!desktopMouseSourceCurrent(frame)){
+            g_desktopMouseInputActive=false;
+            g_desktopMouseReleaseOwed=!g_desktopMouseMapper.reset(desktopMouseSend);
+            if(g_desktopMouseReleaseOwed)break;
+            continue;
+        }
+        g_desktopMouseInputActive=frame.live&&(digital(frame.pad)||analog(frame.pad,p.deadzone));
+        if(!g_desktopMouseMapper.frame(frame,p,c.pointerOnly,[&](const Event& e){return desktopMouseDispatch(e,frame);})){
+            g_desktopMouseInputActive=false;
+            g_desktopMouseReleaseOwed=!g_desktopMouseMapper.reset(desktopMouseSend);
+            if(g_desktopMouseReleaseOwed)break;
+            // A neutral edge later in this batch may be the last sample offered
+            // until the next physical press. Let it re-arm the reset mapper.
+        }
+    }
+}
 
 static std::string mouseModeSelectedBackend() {
     std::lock_guard<std::mutex> lock(g_gamepadSettingsMx);
@@ -69238,30 +69569,77 @@ static json mouseModeSteamDeckState(bool operation) {
         {"error", operation ? "SteamDeck 虚拟手柄启用时鼠标由 Steam 管理，不能开启 YMCC 模拟鼠标。" : ""}};
 }
 
-static json mouseModeGamebarModelRejection() {
-    return {{"ok",false},{"backend",mouseModeSelectedBackend()},{"mutated",false},
-        {"reason","gamebar_model_unsupported"},
-        {"error","ROG 家族机型暂不支持微软鼠标，请使用 JoyXoff。此限制无法通过安装环境组件解除。"}};
-}
-
 static bool mouseModeGamebarAbsent(HRESULT hr) {
     return hr == REGDB_E_CLASSNOTREG || hr == E_NOINTERFACE;
 }
 
+static bool desktopMousePhysicalDeck() {
+    ymccResolveMachineIdentityOnce();
+    return g_machineIdentity.family==YmccFamily::ValveSteamDeck;
+}
+
+static json desktopMouseDeckRejection() {
+    return {{"ok",false},{"backend",mouseModeSelectedBackend()},{"mutated",false},
+        {"ymccAvailable",false},{"reason","physical_steamdeck"},{"error","Steam Deck 真机不使用 YMCC 鼠标。"}};
+}
+
+static bool retireLegacyGamebarMouse() {
+    if(!g_legacyGamebarMouseRetirement.load(std::memory_order_acquire))return true;
+    bool on=false;const auto get=gamebarMouseGet(on);
+    if(!mouseModeGamebarAbsent(get)&&(FAILED(get)||(on&&(FAILED(gamebarMouseDisable(on))||on))))return false;
+    std::lock_guard lock(g_gamepadSettingsMx);
+    if(ymSettingsExists()&&!ymSettingsPatchSection("gamepad",json{{"mouseBackend",g_mouseBackend}}))return false;
+    g_legacyGamebarMouseRetirement.store(false,std::memory_order_release);
+    return true;
+}
+
+static void desktopMouseLoadProfileLocked() {
+    if(g_desktopMouseProfileLoaded)return;
+    g_desktopMouseProfileLoaded=true;
+    SettingsFileGuard guard;
+    const auto document=ymcc::settingsBaseline::parseDocument(ymSettingsReadRaw(YM_SETTINGS_FILE));
+    if(document.is_object()&&document.contains("gamepad")&&document["gamepad"].is_object())
+        ymcc::desktopMouse::decode(document["gamepad"].value("desktopMouseProfile",json{}),g_desktopMouseProfile);
+}
+
+static json desktopMouseProfileLocked() {
+    desktopMouseLoadProfileLocked();
+    return {{"ok",true},{"profile",ymcc::desktopMouse::encode(g_desktopMouseProfile)},
+        {"presets",{ymcc::desktopMouse::encode(ymcc::desktopMouse::defaults(0)),ymcc::desktopMouse::encode(ymcc::desktopMouse::defaults(1))}}};
+}
+
+static json desktopMouseProfileIPC(const json& args,bool write) {
+    std::lock_guard lock(g_mouseModeMx);
+    if(mouseModeSteamDeckBlocked())return mouseModeSteamDeckState(true);
+    if(desktopMousePhysicalDeck())return desktopMouseDeckRejection();
+    if(mouseModeSelectedBackend()!="ymcc")return {{"ok",false},{"error","当前未选择 YMCC 鼠标。"}};
+    if(!write)return desktopMouseProfileLocked();
+    ymcc::desktopMouse::Profile next;
+    if(!args.is_object()||!args.contains("profile")||!ymcc::desktopMouse::decode(args["profile"],next))
+        return {{"ok",false},{"error","无效的鼠标配置。"}};
+    if(!ymSettingsPatchSection("gamepad",json{{"desktopMouseProfile",ymcc::desktopMouse::encode(next)}}))
+        return {{"ok",false},{"error","鼠标配置未保存。"}};
+    g_desktopMouseProfile=next;g_desktopMouseProfileLoaded=true;
+    desktopMouseBoundary();g_mousePolicy.wake();
+    return desktopMouseProfileLocked();
+}
+
 static json mouseModeStateLocked() {
     if (mouseModeSteamDeckBlocked()) return mouseModeSteamDeckState(false);
-    const auto joy = ymcc::mouseProcess::observe(JOYXOFF_EXE);
-    bool gamebarOn = false;
-    const HRESULT hr = gamebarMouseGet(gamebarOn);
-    return {{"ok", true}, {"backend", mouseModeSelectedBackend()},
+    const auto backend=mouseModeSelectedBackend();
+    if(backend=="ymcc"&&desktopMousePhysicalDeck()){
+        auto r=desktopMouseDeckRejection();r["ok"]=true;r["provider"]="ymcc";r["on"]=false;r["stateKnown"]=true;r["controlAllowed"]=false;return r;
+    }
+    const bool nativeOn=g_desktopMouseFeeding.load(std::memory_order_acquire);
+    const auto joy=ymcc::mouseProcess::observe(JOYXOFF_EXE);
+    return {{"ok", true}, {"backend", backend},
         {"provider", "ymcc"}, {"controlAllowed", true},
-        {"on", joy.running || gamebarOn}, {"joyxoffOn", joy.running},
-        {"gamebarOn", gamebarOn}, {"joyxoffAvailable", fspath::exists(JOYXOFF_EXE)},
-        {"gamebarAvailable", !ymccIsRogFamily()&&SUCCEEDED(hr)},
-        {"gamebarModelSupported", !ymccIsRogFamily()},
-        {"stateKnown", joy.known && (SUCCEEDED(hr) || mouseModeGamebarAbsent(hr))},
+        {"on", backend=="ymcc"?nativeOn:joy.running}, {"joyxoffOn", joy.running},
+        {"ymccOn",nativeOn},{"ymccAvailable",!desktopMousePhysicalDeck()},
+        {"joyxoffAvailable", fspath::exists(JOYXOFF_EXE)},
+        {"stateKnown", (backend=="ymcc"||joy.known)&&!g_legacyGamebarMouseRetirement.load()},
         {"mappingVerified", false},
-        {"verification", joy.running ? "process-liveness" : gamebarOn ? "component-readback" : "backend-state"}};
+        {"verification", backend=="joyxoff"&&joy.running ? "process-liveness" : "backend-state"}};
 }
 
 static json mouseModeGetState() {
@@ -69447,27 +69825,29 @@ static json mouseModeSaveBootIntent(const json& patch,const json& expected) {
     return {{"ok",false},{"on",false},{"stateKnown",false},{"controlAllowed",true},
         {"reason","mouse_policy_save_failed"},{"error","开机鼠标设置保存未确认，原操作已停止。"}};
 }
-static json mouseModeSetBackend(const std::string& backend,const std::function<bool()>& stillValid=std::function<bool()>(),const json* bootContext=nullptr) {
+static json mouseModeSetBackend(const std::string& requestedBackend,const std::function<bool()>& stillValid=std::function<bool()>(),const json* bootContext=nullptr) {
     std::lock_guard<std::mutex> operationLock(g_mouseModeMx);
+    const auto& backend=requestedBackend;
     if(stillValid&&!stillValid())return mouseModeRequestExpired();
     if (mouseModeSteamDeckBlocked()) return mouseModeSteamDeckState(true);
-    if (backend != "joyxoff" && backend != "gamebar")
+    if (backend != "joyxoff" && backend != "ymcc")
         return {{"ok",false},{"backend",mouseModeSelectedBackend()},
             {"reason",backend == "steam" ? "steam-desktop-mouse-retired" : "invalid_backend"},
             {"error",backend == "steam" ? "Steam 鼠标仅用于 SteamDeck 模式。" : "未知模拟鼠标方案"}};
-    if (backend == "gamebar" && ymccIsRogFamily()) return mouseModeGamebarModelRejection();
+    if (backend == "ymcc" && desktopMousePhysicalDeck()) return desktopMouseDeckRejection();
     if (backend == "joyxoff" && !fspath::exists(JOYXOFF_EXE))
         return {{"ok", false}, {"backend", mouseModeSelectedBackend()}, {"error", "未找到 C:\\SOFT\\Joyxoff\\Joyxoff.exe"}};
-    if (backend == "gamebar") {
-        bool enabled = false;
-        const HRESULT hr = gamebarMouseGet(enabled);
-        if (FAILED(hr)) return {{"ok", false}, {"backend", mouseModeSelectedBackend()}, {"reason",mouseModeGamebarAbsent(hr)?"gameinput_redist_missing":"gamebar_interface_error"}, {"error", gamebarMouseError(hr)}};
-    }
+    if(!retireLegacyGamebarMouse())return {{"ok",false},{"backend",mouseModeSelectedBackend()},
+        {"reason","legacy_mouse_retirement_failed"},{"error","旧鼠标映射未确认清除，未切换后端。"}};
     if (mouseModeSteamDeckBlocked()) return mouseModeSteamDeckState(true);
     {
         std::lock_guard<std::mutex> lock(g_gamepadSettingsMx);
         if(stillValid&&!stillValid())return mouseModeRequestExpired();
         if(bootContext){const auto saved=mouseModeSaveBootIntent({{"mouseBackend",backend}},*bootContext);if(!saved.value("ok",false))return saved;}
+        if(g_mouseBackend!=backend){
+            g_desktopMouseOwnsJoyHandoff=g_mouseBackend=="joyxoff";
+            desktopMouseBoundary();
+        }
         g_mouseBackend = backend;
     }
     if(!bootContext)summonSave();
@@ -69476,10 +69856,10 @@ static json mouseModeSetBackend(const std::string& backend,const std::function<b
 
 // All explicit sets, legacy toggles and physical shortcuts use this owner.
 // Process start/stop is idempotent; no VBS, BAT, taskkill or shell toggle.
-static json mouseModeApplyState(std::optional<bool> requested, const std::string& backendOverride = std::string(), const std::function<bool()>& stillValid = std::function<bool()>()) {
+static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillValid) {
     std::lock_guard<std::mutex> operationLock(g_mouseModeMx);
     if (mouseModeSteamDeckBlocked()) return mouseModeSteamDeckState(true);
-    const std::string backend = backendOverride.empty() ? mouseModeSelectedBackend() : backendOverride;
+    const std::string backend=mouseModeSelectedBackend();
     const auto requestCurrent = [&] { return !stillValid || stillValid(); };
     const auto requestRetired = [&]() -> json {
         return {{"ok",false},{"backend",backend},{"on",false},{"stateKnown",false},
@@ -69487,42 +69867,33 @@ static json mouseModeApplyState(std::optional<bool> requested, const std::string
             {"error","前台或鼠标策略已变化，本次尚未提交的操作已取消。"}};
     };
     if (!requestCurrent()) return requestRetired();
-    if (backend != "joyxoff" && backend != "gamebar")
-        return {{"ok", false}, {"backend", backend}, {"reason", "invalid_backend"}, {"error", "未知模拟鼠标方案"}};
-    if (backend == "gamebar" && requested.value_or(false) && ymccIsRogFamily()) return mouseModeGamebarModelRejection();
     auto failure = [&](const char* reason, const std::string& message) {
         json state = mouseModeStateLocked();
         state["ok"] = false; state["reason"] = reason; state["error"] = message;
         return state;
     };
+    if(!retireLegacyGamebarMouse())return failure("legacy_mouse_retirement_failed","旧鼠标映射未确认清除，未启动其他鼠标方案。");
+    if(!enabled||backend!="ymcc"){
+        if(!desktopMouseDisarm())return failure("ymcc_release_pending","YMCC 鼠标按键正在释放。");
+    }
+    if(!enabled&&backend=="ymcc"&&!g_desktopMouseOwnsJoyHandoff){
+        auto state=mouseModeStateLocked();state["reason"]="backend_stopped";return state;
+    }
     const auto joy = ymcc::mouseProcess::observe(JOYXOFF_EXE);
     if (!joy.known) return failure("joyxoff_query_failed", "无法确认 JoyXoff 的实际进程状态，未执行切换。");
-    bool gamebarOn = false;
-    const HRESULT hr = gamebarMouseGet(gamebarOn);
-    if (FAILED(hr) && !mouseModeGamebarAbsent(hr))
-        return failure("gamebar_query_failed", gamebarMouseError(hr));
-    if (backend == "gamebar" && FAILED(hr) && requested.value_or(true))
-        return failure("gamebar_unavailable", gamebarMouseError(hr));
-    const bool current = backend == "joyxoff" ? joy.running : gamebarOn;
-    const bool enabled = requested.value_or(!current);
-    if (enabled && backend == "gamebar" && ymccIsRogFamily()) return mouseModeGamebarModelRejection();
+    if (enabled && backend == "ymcc" && desktopMousePhysicalDeck()) return desktopMouseDeckRejection();
     if (enabled && backend == "joyxoff" && !fspath::exists(JOYXOFF_EXE))
         return failure("joyxoff_missing", "未找到 C:\\SOFT\\Joyxoff\\Joyxoff.exe");
     if (mouseModeSteamDeckBlocked()) return mouseModeSteamDeckState(true);
     if (!requestCurrent()) return requestRetired();
     // Set off on the other provider before enabling. A failed handoff never
     // starts the new provider, and explicit OFF settles both providers.
-    if ((!enabled || backend == "gamebar") && joy.running) {
+    if ((!enabled || backend == "ymcc") && joy.running) {
         if (!requestCurrent()) return requestRetired();
         const auto stopped = ymcc::mouseProcess::set(JOYXOFF_EXE, false, &ymcc::processEfficiency::createProcess);
         if (!stopped.ok) return failure("joyxoff_stop_failed", "JoyXoff 关闭未确认，已停止本次切换。");
     }
-    if ((!enabled || backend == "joyxoff") && gamebarOn) {
-        if (!requestCurrent()) return requestRetired();
-        bool actual = true;
-        const HRESULT stopped = gamebarMouseSet(false, actual);
-        if (FAILED(stopped) || actual) return failure("gamebar_stop_failed", "微软鼠标关闭未确认，已停止本次切换。");
-    }
+    g_desktopMouseOwnsJoyHandoff=false;
     if (enabled) {
         if (stillValid && !stillValid()) return failure("foreground_changed", "前台已变化，本次开启已取消。");
         if (mouseModeSteamDeckBlocked()) return mouseModeSteamDeckState(true);
@@ -69530,9 +69901,23 @@ static json mouseModeApplyState(std::optional<bool> requested, const std::string
             const auto started = ymcc::mouseProcess::set(JOYXOFF_EXE, true, &ymcc::processEfficiency::createProcess);
             if (!started.ok) return failure(started.reason, "JoyXoff 未能保持运行，启动未确认。");
         } else {
-            bool actual = false;
-            const HRESULT started = gamebarMouseSet(true, actual);
-            if (FAILED(started) || !actual) return failure("gamebar_start_failed", gamebarMouseError(FAILED(started) ? started : E_FAIL));
+            auto context=mouseModeObserveForeground();
+            if(!context.desktopOnly||!ymcc::mousePolicy::decide(ymcc::mousePolicy::mode(g_mousePolicyMode.load()==2?"on":"auto"),context).on)
+                return requestRetired();
+            ymcc::sleeppower::SharedPowerV1 power;
+            if(!captureSharedPowerLifecycle(power))return requestRetired();
+            auto cancellation=observeSharedPowerRevocation(power);
+            if(!cancellation||cancellation.cancelled()||!requestCurrent())return requestRetired();
+            if(!desktopMouseDisarm())return failure("ymcc_release_pending","YMCC 鼠标按键正在释放。");
+            desktopMouseLoadProfileLocked();
+            g_desktopMouseActiveProfile=g_desktopMouseProfile;
+            g_desktopMouseDeadzone.store(g_desktopMouseProfile.deadzone,std::memory_order_relaxed);
+            g_desktopMouseContext=std::move(context);
+            g_desktopMousePower=power;g_desktopMousePowerCancellation=std::move(cancellation);
+            if(!desktopMouseCurrent()){desktopMouseDisarm();return requestRetired();}
+            g_desktopMouseArmedAt.store(GetTickCount64(),std::memory_order_relaxed);
+            g_desktopMouseFeedSession.fetch_add(1,std::memory_order_release);
+            g_desktopMouseFeeding.store(true,std::memory_order_release);
         }
     }
     // A target may change while a bounded process/service operation is in
@@ -69542,7 +69927,7 @@ static json mouseModeApplyState(std::optional<bool> requested, const std::string
     if (enabled && (targetChanged || foregroundChanged)) {
         bool withdrawn = false;
         if (backend == "joyxoff") withdrawn = ymcc::mouseProcess::set(JOYXOFF_EXE, false, &ymcc::processEfficiency::createProcess).ok;
-        else { bool actual = true; withdrawn = SUCCEEDED(gamebarMouseSet(false, actual)) && !actual; }
+        else withdrawn=desktopMouseDisarm();
         auto state = targetChanged ? mouseModeSteamDeckState(true) : mouseModeStateLocked();
         state["ok"] = false;
         state["reason"] = foregroundChanged ? (withdrawn ? "foreground_changed" : "foreground_cleanup_failed") : withdrawn ? "steamdeck_target_changed" : "steamdeck_cleanup_failed";
@@ -69551,7 +69936,7 @@ static json mouseModeApplyState(std::optional<bool> requested, const std::string
         return state;
     }
     auto state = mouseModeStateLocked();
-    const bool actual = backend == "joyxoff" ? state.value("joyxoffOn", false) : state.value("gamebarOn", false);
+    const bool actual = backend == "joyxoff" ? state.value("joyxoffOn", false) : state.value("ymccOn", false);
     if (!state.value("controlAllowed", false) || !state.value("stateKnown", false) ||
         (enabled ? !actual : state.value("on", true))) {
         // Preserve the final observation that failed confirmation, including
@@ -69577,27 +69962,21 @@ static json mouseModeReleaseJoyxoff() {
         {"error",actual.ok ? "" : "JoyXoff 关闭未确认。"}};
 }
 
-static json mouseModeToggleState(const std::string& backendOverride = std::string()) {
-    return mouseModeApplyState(std::nullopt, backendOverride);
-}
-
 // One native policy authority survives renderer hiding/reload. The observer
 // only signals; provider IO is serialized on the policy worker, never the hook.
-static ymcc::mousePolicy::Runtime g_mousePolicy;
 static HWINEVENTHOOK g_mouseForegroundHook=nullptr;
 static bool g_mousePolicyStarted=false;
 static json mousePolicyRelease() {
     std::lock_guard<std::mutex> lock(g_mouseModeMx);
+    const bool nativeStopped=desktopMouseDisarm();
     const auto joy=ymcc::mouseProcess::set(JOYXOFF_EXE,false,&ymcc::processEfficiency::createProcess);
-    bool actual=false;const auto get=gamebarMouseGet(actual);
-    bool gamebarStopped=SUCCEEDED(get)||mouseModeGamebarAbsent(get);
-    if(SUCCEEDED(get)&&actual){bool on=true;gamebarStopped=SUCCEEDED(gamebarMouseSet(false,on))&&!on;}
-    auto state=mouseModeStateLocked();state["ok"]=joy.ok&&gamebarStopped;
+    auto state=mouseModeStateLocked();state["ok"]=joy.ok&&nativeStopped&&retireLegacyGamebarMouse();
     if(!state.value("ok",false)){state["reason"]="policy_release_failed";state["error"]="鼠标后端关闭未确认。";}
     return state;
 }
-static void mousePolicyGameContextChanged(){g_mousePolicy.wake();steamControllerCursorSignal();}
+static void mousePolicyGameContextChanged(){desktopMouseBoundary();g_mousePolicy.wake();steamControllerCursorSignal();}
 static void CALLBACK mousePolicyForegroundEvent(HWINEVENTHOOK,DWORD,HWND,LONG,LONG,DWORD,DWORD) {
+    desktopMouseBoundary();
     static bool publishedUiForeground = false;
     const HWND presentation = mainUiPresentationWindow();
     const bool uiForeground = presentation && GetForegroundWindow() == presentation;
@@ -69625,6 +70004,7 @@ static json mousePolicySet(const std::string& mode,bool cycle=false,const std::f
         const auto current=g_mousePolicy.current();
         selected=cycle?(current==Mode::Off?Mode::Auto:current==Mode::Auto?Mode::On:Mode::Off):ymcc::mousePolicy::mode(mode);
         if(bootContext){const auto saved=mouseModeSaveBootIntent({{"mouseMode",ymcc::mousePolicy::name(selected)}},*bootContext);if(!saved.value("ok",false))return saved;}
+        if(selected==Mode::Off)desktopMouseBoundary();
         g_mousePolicyMode.store(selected==Mode::Auto?1:selected==Mode::On?2:0);
         if(!bootContext)summonSave();wanted=g_mousePolicy.request(selected,stillValid);
     }
@@ -69679,7 +70059,7 @@ static void mousePolicyLogContext(const json& state) noexcept {
 static void mousePolicyStart() {
     if(g_mousePolicyStarted)return;g_mousePolicyStarted=true;
     g_mousePolicy.start({[]{return mouseModeObserveForeground();},
-      [](bool on,const std::function<bool()>& valid){return mouseModeApplyState(on,std::string{},valid);},
+      [](bool on,const std::function<bool()>& valid){return mouseModeApplyState(on,valid);},
       []{return mousePolicyRelease();},
       [](const json& state){
         mousePolicyLogContext(state);
@@ -69687,7 +70067,12 @@ static void mousePolicyStart() {
         static std::string lastPresentation;
         const auto key=state.value("mode",std::string{})+"|"+state.value("scene",std::string{})+"|"+std::to_string(state.value("on",false))+"|"+std::to_string(state.value("ok",false));
         if(key!=lastPresentation){lastPresentation=key;gamepadSerialPostEvent("gamepad.mouse-toggle",state);}
-      },[](const json& receipt){return !mouseModeSteamDeckBlocked()&&receipt.value("backend",std::string{})==mouseModeSelectedBackend();}},g_mousePolicyMode.load()==1?ymcc::mousePolicy::Mode::Auto:g_mousePolicyMode.load()==2?ymcc::mousePolicy::Mode::On:ymcc::mousePolicy::Mode::Off);
+      },[](const json& receipt){
+        const auto backend=mouseModeSelectedBackend();
+        if(mouseModeSteamDeckBlocked()||receipt.value("backend",std::string{})!=backend)return false;
+        return backend!="ymcc"||!receipt.value("on",false)||
+            (g_desktopMouseFeeding.load(std::memory_order_acquire)&&desktopMouseCurrent());
+      },{},&desktopMousePump,&desktopMouseDeadline},g_mousePolicyMode.load()==1?ymcc::mousePolicy::Mode::Auto:g_mousePolicyMode.load()==2?ymcc::mousePolicy::Mode::On:ymcc::mousePolicy::Mode::Off);
     g_mouseForegroundHook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,mousePolicyForegroundEvent,0,0,WINEVENT_OUTOFCONTEXT);
     steamWallpaperForegroundObserver(g_mouseForegroundHook!=nullptr);
 }
@@ -69699,7 +70084,6 @@ static void mousePolicyStop() {
 }
 
 // 选择 + Y：按设置页保存的方案切换。成功/失败都回传结构化状态；
-// 微软鼠标开启后手柄组合键被系统接管，属于预期行为，不额外报错或重试。
 static void toggleMouseMode(const std::string& backend = std::string()) {
     (void)backend;const auto result=mousePolicyCycle();
     if(!result.value("ok",false))gamepadSerialPostEvent("gamepad.mouse-toggle",result);
@@ -70260,9 +70644,34 @@ static bool nativeContinueOriginalGameRulesLocked(NativeOriginalGameRulesLease& 
 }
 
 
+static bool desktopMouseStartMenuSurface(const std::wstring& image,bool windowsShell) {
+    using ymcc::mousePolicy::startMenuPointerSurface;
+    if(startMenuPointerSurface(image,windowsShell))return true;
+    if(!image.ends_with(L"\\stardock\\start11\\start11_64.exe")&&!image.ends_with(L"\\stardock\\start11\\start11.exe"))return false;
+    const auto folder=[](const KNOWNFOLDERID& id){
+        PWSTR path=nullptr;
+        const HRESULT result=SHGetKnownFolderPath(id,KF_FLAG_DONT_VERIFY,nullptr,&path);
+        std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> owned(path,&CoTaskMemFree);
+        return SUCCEEDED(result)&&path?ymcc::mousePolicy::lower(path):std::wstring{};
+    };
+    static const auto programFiles=folder(FOLDERID_ProgramFiles),programFilesX86=folder(FOLDERID_ProgramFilesX86);
+    return startMenuPointerSurface(image,windowsShell,programFiles,programFilesX86);
+}
+
 static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     using namespace ymcc::mousePolicy;
+    const bool desktopOnly=mouseModeSelectedBackend()=="ymcc";
+    const auto epochAtStart=g_desktopMouseBoundary.load(std::memory_order_acquire);
     auto context=observeForeground(mouseModeSteamDeckBlocked(),g_mousePolicy.current()!=Mode::Off);
+    ymcc::sleeppower::SharedPowerV1 desktopPower;
+    if(desktopOnly){
+        context.desktopOnly=true;
+        context.desktopBoundary=epochAtStart;
+        context.desktopInventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
+        context.physicalDeck=desktopMousePhysicalDeck();
+        context.powerReady=g_mousePolicy.current()==Mode::Off||captureSharedPowerLifecycle(desktopPower);
+        if(GetTickCount64()<g_desktopMouseSummonUntil.load(std::memory_order_acquire))context.ymcc=true;
+    }
     if(context.steam||context.ymcc||!context.identityKnown||g_mousePolicy.current()==Mode::Off)return context;
     const auto image=lower(U2W(context.foregroundImage));
     context=applyAutoOverrides(context,image,g_mouseAutoRules.load(std::memory_order_acquire)->overrides);
@@ -70271,7 +70680,6 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     rules.observation=target?nativeGameDiscoveryStateName(target->discoveryState):"unavailable";
     if(target&&target->generation!=0){
         // Positive game identity remains useful while recognition is refreshing.
-        // No complete/no-game receipt is required to allow an ordinary app.
         rules.targetPid=target->game.pid;rules.targetCreated=target->game.processCreated;
         rules.targetPath=lower(target->game.path);
     }
@@ -70296,12 +70704,23 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     if(attempted&&(!ready||attemptedEpoch!=cachedEpoch))rules.observation="rules-unavailable";
     // Disk freshness belongs to the existing game owner. No new polling scan.
     if(ready)rules.rulesEpoch=cachedEpoch;
-    rules.observationKnown=target&&ready&&target->generation!=0&&target->rulesEpoch==cachedEpoch&&
-        g_gameRulesEpoch.load(std::memory_order_acquire)==cachedEpoch&&
-        target->discoveryState==NativeGameDiscoveryState::Complete;
+    const bool rulesCurrent=ready&&g_gameRulesEpoch.load(std::memory_order_acquire)==cachedEpoch;
+    rules.observationKnown=rulesCurrent&&(desktopOnly
+        ? desktopMouseGameClear(target.get(),GetTickCount64(),cachedEpoch,desktopPower.generation,context.desktopInventory)
+        : target&&target->generation!=0&&target->rulesEpoch==cachedEpoch&&target->discoveryState==NativeGameDiscoveryState::Complete);
     auto classified=classifyApplicationsBorrowed(context,image,rules,
         ready?whitelist:rules.whitelist,ready?configured:rules.configured);
-    if(GetForegroundWindow()!=reinterpret_cast<HWND>(context.window))return Context{0,0,0,false,false,context.steam};
+    if(desktopOnly){
+        classified.gameRunning=target&&target->game.pid!=0;
+        classified.pointerOnly=desktopMouseStartMenuSurface(image,classified.desktop);
+        classified.desktop=classified.desktop||classified.pointerOnly;
+    }
+    if(GetForegroundWindow()!=reinterpret_cast<HWND>(context.window)||
+       (desktopOnly&&(epochAtStart!=g_desktopMouseBoundary.load(std::memory_order_acquire)||
+        context.desktopInventory!=ymcc::gameInventory::invalidation.load(std::memory_order_acquire)))){
+        Context unknown;unknown.desktopOnly=desktopOnly;unknown.steam=context.steam;return unknown;
+    }
+    if(rulesCurrent)desktopMouseRefreshGameProof(classified,target.get(),rules.observationKnown,desktopPower);
     return classified;
 }
 
@@ -78497,7 +78916,8 @@ static bool ipc_cmd_async(const std::string& cmd) {
     if (cmd == "mouseMode.get" || cmd == "mouseMode.set" || cmd == "mouseMode.toggle" ||
         cmd == "mouseMode.setBackend" || cmd == "mouseMode.releaseJoyxoff" ||
         cmd == "mouseMode.setPolicy" || cmd == "mouseMode.history" ||
-        cmd == "mouseMode.rules.get" || cmd == "mouseMode.rules.set") return true;
+        cmd == "mouseMode.rules.get" || cmd == "mouseMode.rules.set" ||
+        cmd == "mouseMode.profile.get" || cmd == "mouseMode.profile.set") return true;
     if (cmd.rfind("gameMedia.", 0) == 0) return true;
     // Export drains detailed buffers and packages files; never run it on the UI, even in legacy modes.
     if (cmd == "logs.deleteCurrent") return true;
@@ -100733,7 +101153,10 @@ static void reg_extras() {
         if (a.contains("mouseToggle")) g_mouseToggle = a.value("mouseToggle", g_mouseToggle);
         if (a.contains("mouseBackend")) {
             const std::string backend = a.value("mouseBackend", g_mouseBackend);
-            if (backend == "joyxoff" || backend == "gamebar") g_mouseBackend = backend;
+            if ((backend == "joyxoff" || backend == "ymcc") && !g_legacyGamebarMouseRetirement.load()) {
+                if(g_mouseBackend!=backend)desktopMouseBoundary();
+                g_mouseBackend=backend;
+            }
         }
         summonSave();
         return {
@@ -101005,6 +101428,10 @@ static void reg_extras() {
     });
     ipc_on("mouseMode.rules.get", [](const json&) -> json {return mouseAutoRulesSnapshot();});
     ipc_on("mouseMode.rules.set", [](const json& args) -> json {GamepadSerialEvent::ConfigurationWrite actionConfiguration(true);return mouseAutoRulesSet(args);});
+    ipc_on("mouseMode.profile.get", [](const json& args) -> json {return desktopMouseProfileIPC(args,false);});
+    ipc_on("mouseMode.profile.set", [](const json& args) -> json {
+        GamepadSerialEvent::ConfigurationWrite actionConfiguration(true);return desktopMouseProfileIPC(args,true);
+    });
     ipc_on("mouseMode.setPolicy", [](const json& a) -> json {
         const auto owner=mouseModeBootOwnerCheck(a);
         GamepadSerialEvent::ConfigurationWrite actionConfiguration(true);

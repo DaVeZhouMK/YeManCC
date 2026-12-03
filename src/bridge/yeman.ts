@@ -700,7 +700,7 @@ export interface GamepadSettings {
   openKeyboard: boolean;      // 选择 + X 长按 0.5s → 打开 Windows 触摸键盘
   returnDesktop: boolean;     // 选择 + A 组合按下瞬间 → 返回桌面
   mouseToggle: boolean;       // 选择 + Y 长按 0.5s → 模拟鼠标开/关
-  mouseBackend: 'gamebar' | 'joyxoff'; // 设置页选择的模拟鼠标方案
+  mouseBackend: 'ymcc' | 'joyxoff'; // 设置页选择的模拟鼠标方案
 }
 const DEFAULT_GAMEPAD_SETTINGS: GamepadSettings = {
   enabled: true,

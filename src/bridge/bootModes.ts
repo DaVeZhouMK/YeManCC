@@ -175,9 +175,9 @@ export async function captureBootModeSnapshot(shared?: BootModeSharedReads, obse
     const baseBackend = masked ? settings.gamepad.mouseBackend : mouse?.backend;
     const basePolicy = masked ? settings.gamepad.mouseMode : mouse?.mode;
     const baseMouse = delegated ? 'steamdeck' : masked
-        ? basePolicy === 'off' ? 'off' : basePolicy === 'on' && ['gamebar', 'joyxoff'].includes(baseBackend)
-            ? baseBackend === 'gamebar' ? 'microsoft' : 'joyxoff' : null
-        : mouse?.stateKnown === false ? null : mouse ? mouse.on ? mouse.backend === 'gamebar' ? 'microsoft' : 'joyxoff' : 'off' : null;
+        ? basePolicy === 'off' ? 'off' : basePolicy === 'on' && ['ymcc', 'gamebar', 'joyxoff'].includes(baseBackend)
+            ? baseBackend === 'joyxoff' ? 'joyxoff' : 'ymcc' : null
+        : mouse?.stateKnown === false ? null : mouse ? mouse.on ? mouse.backend : 'off' : null;
     // A failed read stays unknown. It must not become a fabricated OFF value later applied to hardware.
     const chargeLimit = charge?.ok === true ? charge.requestedLimit ?? charge.currentLimit ?? null : null;
     const chargeEnabled = charge?.ok !== true ? null : charge.managed === false ? false : typeof chargeLimit === 'number' ? chargeLimit < 100 : null;
@@ -275,7 +275,7 @@ export function readStoredBootMode(settings: UnifiedSettings, baseline: BootMode
             buttonMappingEnabled: persona !== 'disabled', gyroEnabled: persona !== 'disabled' && startup.gyroPreset !== 'off' };
         if (persona === 'steamdeck') input.mouse = 'steamdeck';
         else if (input.mouse === 'steamdeck') input.mouse = settings.gamepad.mouseMode === 'off' ? 'off'
-            : settings.gamepad.mouseBackend === 'gamebar' ? 'microsoft' : 'joyxoff';
+            : ['gamebar','ymcc'].includes(settings.gamepad.mouseBackend) ? 'ymcc' : 'joyxoff';
     }
     const motion = object(document.global.gyro.motion);
     if (fresh || !Object.prototype.hasOwnProperty.call(motion, 'enabled') && Object.prototype.hasOwnProperty.call(settings.startupDesired ?? {}, 'gyroPreset'))
@@ -298,7 +298,7 @@ function savedOverviewSnapshot(settings: UnifiedSettings, schedule = snapshotPer
     const input = settings.input, gamepad = settings.gamepad;
     const ui = { ...getUiSettings(), ...object(settings.ui) };
     const mouse = input.outputTarget.persona === 'steamdeck' ? 'steamdeck' : gamepad.mouseMode === 'off' ? 'off'
-        : gamepad.mouseMode === 'on' ? gamepad.mouseBackend === 'gamebar' ? 'microsoft' : 'joyxoff' : null;
+        : gamepad.mouseMode === 'on' ? ['gamebar','ymcc'].includes(gamepad.mouseBackend) ? 'ymcc' : 'joyxoff' : null;
     return cloneBootValue({
         performance: { schedule, powerSchemes: normalizeControlPowerSchemes(schedule.powerSchemes), controls: continuousControlsFromSchedule(schedule), frames: frameRatePair(settings.rtss.frameRates) },
         charge: { enabled: null, limit: null },
@@ -579,6 +579,8 @@ function assertSteamStartup(observed: Awaited<ReturnType<typeof readBootSteamSta
 function assertMouseState(state: MouseModeState, enabled: boolean) {
     if (state.controlAllowed === false)
         throw new BootMouseUnavailable(state.error || state.reason || '鼠标提供程序尚未连接');
+    // The YMCC mode can be saved while this UI is foreground; injection must stay paused.
+    if (enabled && state.backend === 'ymcc' && state.ok && state.mode === 'on' && !state.pending) return;
     if (!state.ok || state.stateKnown === false || state.on !== enabled || state.pending)
         throw Error(state.error || state.reason || '模拟鼠标状态未确认');
 }
@@ -605,16 +607,16 @@ async function stopMouse(isCurrent: MouseOwnerCheck = () => true) {
         throw new BootMouseUnavailable(state.reason || '模拟鼠标提供程序尚未连接');
     if (state.stateKnown === false)
         throw Error('原鼠标模拟状态未知，请重新检测');
-    if (!await isCurrent())
+    if (!await isCurrent() || isCurrent.dispatchCurrent?.() === false)
         throw Error('模拟鼠标所属模式已变化');
     if (state.on || state.mode !== 'off')
         assertMouseState(await setMouseModeEnabled(false, isCurrent.bootContext?.()), false);
 }
 async function applyMouse(value: any, isCurrent: MouseOwnerCheck = () => true) {
-    const target = value.mouse;
+    const target = value.mouse === 'microsoft' ? 'ymcc' : value.mouse;
     if (target === null || target === undefined)
         throw Error('目标模拟鼠标配置尚未确认');
-    if (!['off', 'microsoft', 'joyxoff', 'steamdeck'].includes(target))
+    if (!['off', 'ymcc', 'joyxoff', 'steamdeck'].includes(target))
         throw Error('未知模拟鼠标配置');
     if (target === 'steamdeck' && value.persona !== 'steamdeck')
         throw Error('SteamDeck 鼠标需要 SteamDeck 虚拟手柄');
@@ -622,17 +624,17 @@ async function applyMouse(value: any, isCurrent: MouseOwnerCheck = () => true) {
     if (value.persona === 'steamdeck')
         throw new BootMouseUnavailable('由 Steam 管理，桌面鼠标布局状态未确认');
     await stopMouse(isCurrent);
-    if (!await isCurrent())
+    if (!await isCurrent() || isCurrent.dispatchCurrent?.() === false)
         throw Error('模拟鼠标所属模式已变化');
     if (target === 'off')
         return;
-    const backendName = target === 'microsoft' ? 'gamebar' : 'joyxoff';
+    const backendName = target === 'ymcc' ? 'ymcc' : 'joyxoff';
     const backend = await setMouseBackend(backendName, isCurrent.bootContext?.());
     if (backend.controlAllowed === false)
         throw new BootMouseUnavailable(backend.error || backend.reason || '鼠标提供程序尚未连接');
     if (!backend.ok || backend.backend !== backendName)
         throw Error(backend.error || '模拟鼠标软件切换未确认');
-    if (!await isCurrent())
+    if (!await isCurrent() || isCurrent.dispatchCurrent?.() === false)
         throw Error('模拟鼠标所属模式已变化');
     assertMouseState(await setMouseModeEnabled(true, isCurrent.bootContext?.()), true);
 }
@@ -644,11 +646,12 @@ async function restoreMouse(value: any, isCurrent: MouseOwnerCheck = () => true)
         return;
     await stopMouse(isCurrent);
     if (!await isCurrent()) throw Error('模拟鼠标所属模式已变化，未恢复旧状态');
-    if (['gamebar', 'joyxoff'].includes(value.mouseBackend)) {
-        const backend = await setMouseBackend(value.mouseBackend, isCurrent.bootContext?.());
+    if (['gamebar', 'ymcc', 'joyxoff'].includes(value.mouseBackend)) {
+        const name = value.mouseBackend === 'joyxoff' ? 'joyxoff' : 'ymcc';
+        const backend = await setMouseBackend(name, isCurrent.bootContext?.());
         if (backend.controlAllowed === false)
             throw new BootMouseUnavailable(backend.error || backend.reason || '原鼠标提供程序尚未连接');
-        if (!backend.ok || backend.backend !== value.mouseBackend)
+        if (!backend.ok || backend.backend !== name)
             throw Error('原模拟鼠标软件恢复未确认');
     }
     if (!await isCurrent()) throw Error('模拟鼠标所属模式已变化，未恢复旧状态');

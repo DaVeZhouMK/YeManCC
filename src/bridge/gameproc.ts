@@ -670,7 +670,7 @@ export async function closeJoyxoffIfRunning(): Promise<boolean> {
   return result.closed === true;
 }
 
-export type MouseBackend = 'gamebar' | 'joyxoff';
+export type MouseBackend = 'ymcc' | 'joyxoff';
 
 export interface MouseModeState {
   mode?: 'auto' | 'on' | 'off';
@@ -688,27 +688,12 @@ export interface MouseModeState {
   controlAllowed?: boolean;
   stateKnown?: boolean;
   mappingVerified?: boolean;
-  verification?: 'unobserved' | 'process-liveness' | 'component-readback' | 'backend-state';
+  verification?: 'unobserved' | 'process-liveness' | 'backend-state';
   joyxoffOn?: boolean;
-  gamebarOn?: boolean;
+  ymccOn?: boolean;
   joyxoffAvailable?: boolean;
-  gamebarAvailable?: boolean;
-  gamebarModelSupported?: boolean;
-  reason?: 'gameinput_redist_missing' | 'gamebar_interface_error' | string;
-  error?: string;
-}
-
-export interface GameInputRedistState {
-  installed: boolean;
-  mouseInterfaceAvailable: boolean;
-  installerAvailable: boolean;
-  hresult: number;
-}
-
-export interface GameInputRedistInstallResult {
-  ok: boolean;
-  launched?: boolean;
-  alreadyInstalled?: boolean;
+  ymccAvailable?: boolean;
+  reason?: string;
   error?: string;
 }
 
@@ -735,12 +720,4 @@ export async function setMouseModePolicy(mode: 'auto' | 'on' | 'off', bootContex
 
 export async function toggleMouseMode(): Promise<MouseModeState> {
   return invoke<MouseModeState>('mouseMode.toggle', {});
-}
-
-export async function getGameInputRedistState(): Promise<GameInputRedistState> {
-  return invoke<GameInputRedistState>('gameinput.redist.status', {});
-}
-
-export async function installGameInputRedist(): Promise<GameInputRedistInstallResult> {
-  return invoke<GameInputRedistInstallResult>('gameinput.redist.install', {});
 }

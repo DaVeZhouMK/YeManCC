@@ -4,39 +4,33 @@ import path from 'node:path';
 export async function steamDesktopMouseCases({height,open,command,press,actionCase,state,page,task}){
  let f=await open('/touch-mouse',height,{steamMouseSeed:'standard'});
  await f.getByRole('button',{name:'JoyXoff',exact:true}).waitFor();
- await actionCase('Touch/mouse page exposes Microsoft and JoyXoff with SD visibly locked',height,async()=>{
-  assert.deepEqual(await f.locator('.mouse-backend-buttons button').allTextContents(),['微软鼠标','JoyXoff','SteamDeck']);
+ await actionCase('Touch/mouse page exposes YMCC and JoyXoff with SD visibly locked',height,async()=>{
+  assert.deepEqual(await f.locator('.mouse-backend-buttons button').allTextContents(),['YMCC 鼠标','JoyXoff','SteamDeck']);
   assert.equal(await f.getByRole('button',{name:'SteamDeck',exact:true}).isDisabled(),true);assert.equal(await f.locator('.steamdeck-mouse-bubble').count(),0);
   const calls=await f.evaluate(()=>window.__previewCalls.filter(c=>(c.cmd==='mouseMode.setBackend'&&c.args.backend==='steam')||((c.cmd==='steam.settings.get'||c.cmd==='steam.settings.set')&&(c.args.scope==='mouse'||'mousePercent' in c.args))));assert.equal(calls.length,0);
-  await press(f,f.getByRole('button',{name:'微软鼠标',exact:true}));await press(f,f.getByRole('button',{name:'JoyXoff',exact:true}));
+  await press(f,f.getByRole('button',{name:'YMCC 鼠标',exact:true}));await press(f,f.getByRole('button',{name:'JoyXoff',exact:true}));
   assert.equal(await f.getByRole('button',{name:'JoyXoff',exact:true}).evaluate(el=>el.classList.contains('active')),true);
  });
  await state(f,'controller/standard-mouse',height);
  await actionCase('Ordinary backend timeout releases controls and B dismisses the warning',height,async()=>{
-  await f.evaluate(()=>window.__fixture.mouseBackendThrow=true);await press(f,f.getByRole('button',{name:'微软鼠标',exact:true}));
+  await f.evaluate(()=>window.__fixture.mouseBackendThrow=true);await press(f,f.getByRole('button',{name:'YMCC 鼠标',exact:true}));
   await f.waitForFunction(()=>document.querySelector('.mouse-backend-popover')?.textContent.includes('响应超时'));
-  assert.equal(await f.getByRole('button',{name:'微软鼠标',exact:true}).isEnabled(),true);
+  assert.equal(await f.getByRole('button',{name:'YMCC 鼠标',exact:true}).isEnabled(),true);
   await command(f,'back');await f.waitForFunction(()=>!document.querySelector('.mouse-backend-popover'));
-  await f.evaluate(()=>window.__fixture.mouseBackendThrow=false);await press(f,f.getByRole('button',{name:'微软鼠标',exact:true}));
-  assert.equal(await f.getByRole('button',{name:'微软鼠标',exact:true}).evaluate(el=>el.classList.contains('active')),true);
+  await f.evaluate(()=>window.__fixture.mouseBackendThrow=false);await press(f,f.getByRole('button',{name:'YMCC 鼠标',exact:true}));
+  assert.equal(await f.getByRole('button',{name:'YMCC 鼠标',exact:true}).evaluate(el=>el.classList.contains('active')),true);
  });
- await actionCase('ROG Microsoft mouse uses the existing warning without installing or changing backend',height,async()=>{
+ await actionCase('Legacy retirement error leaves JoyXoff selected and offers no component repair',height,async()=>{
   await press(f,f.getByRole('button',{name:'JoyXoff',exact:true}));
   const before=await f.evaluate(()=>window.__fixture.mouseWrites??0);
-  await f.evaluate(()=>window.__fixture.mouseRogModel=true);await press(f,f.getByRole('button',{name:'微软鼠标',exact:true}));
-  const warning=f.getByRole('alertdialog',{name:'微软鼠标不可用',exact:true});await warning.waitFor();
-  assert.match(await warning.innerText(),/ROG 家族/);assert.equal(await warning.getByRole('button',{name:/确认修复/}).count(),0);
+  await f.evaluate(()=>window.__fixture.legacyMouseRetirementFailure=true);await press(f,f.getByRole('button',{name:'YMCC 鼠标',exact:true}));
+  await f.waitForFunction(()=>document.querySelector('.mouse-backend-popover')?.textContent.includes('旧鼠标映射'));
+  assert.equal(await f.getByRole('button',{name:/修复/}).count(),0);
   assert.equal(await f.evaluate(()=>window.__fixture.mouseWrites??0),before);
   assert.equal(await f.getByRole('button',{name:'JoyXoff',exact:true}).evaluate(el=>el.classList.contains('active')),true);
   assert.equal(await f.evaluate(()=>window.__previewCalls.filter(c=>c.cmd==='gameinput.redist.install').length),0);
-  await command(f,'back');await f.waitForFunction(()=>!document.querySelector('.gameinput-repair-confirm'));
-  assert.equal(await f.getByRole('button',{name:'微软鼠标',exact:true}).evaluate(el=>document.activeElement===el),true);
-  await f.evaluate(()=>{window.__fixture.mouseRogModel=false;window.__fixture.mouseComponentMissing=true;});
-  await press(f,f.getByRole('button',{name:'微软鼠标',exact:true}));
-  await f.getByRole('alertdialog',{name:'修复微软鼠标组件',exact:true}).waitFor();
-  assert.equal(await f.getByRole('button',{name:'确认修复',exact:true}).isVisible(),true);
-  await command(f,'back');await f.waitForFunction(()=>!document.querySelector('.gameinput-repair-confirm'));
-  await f.evaluate(()=>window.__fixture.mouseComponentMissing=false);
+  await command(f,'back');await f.waitForFunction(()=>!document.querySelector('.mouse-backend-popover'));
+  await f.evaluate(()=>window.__fixture.legacyMouseRetirementFailure=false);
  });
  await actionCase('ON selection remains ON while YMCC pauses the backend and shares list explanations',height,async()=>{
   await press(f,f.locator('.mouse-policy-modes').getByRole('button',{name:'开启',exact:true}));
@@ -55,7 +49,7 @@ export async function steamDesktopMouseCases({height,open,command,press,actionCa
  await f.getByRole('button',{name:'SteamDeck',exact:true}).waitFor();
  await actionCase('SteamDeck retains managed status and sensitivity with ordinary controls disabled',height,async()=>{
   const steam=f.getByRole('button',{name:'SteamDeck',exact:true});assert.equal(await steam.isDisabled(),true);assert.equal(await steam.getAttribute('aria-pressed'),'true');
-  assert.equal(await f.getByRole('button',{name:'微软鼠标',exact:true}).isDisabled(),true);assert.equal(await f.getByRole('button',{name:'JoyXoff',exact:true}).isDisabled(),true);
+  assert.equal(await f.getByRole('button',{name:'YMCC 鼠标',exact:true}).isDisabled(),true);assert.equal(await f.getByRole('button',{name:'JoyXoff',exact:true}).isDisabled(),true);
   const slider=f.getByRole('slider',{name:'SteamDeck鼠标灵敏度',exact:true});await slider.waitFor();assert.equal(await slider.inputValue(),'100');
   await press(f,slider);await command(f,'nav-right');await command(f,'confirm');await f.waitForFunction(()=>window.__fixture.mouseSensitivityWrites>0);assert.equal(await slider.inputValue(),'105');
   assert.equal(await f.evaluate(()=>window.__previewCalls.filter(c=>c.cmd==='mouseMode.setBackend'&&c.args.backend==='steam').length),0);

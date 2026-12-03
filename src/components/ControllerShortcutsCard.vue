@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref } from 'vue';
 import MouseModeSettings from '@/components/MouseModeSettings.vue';
+import DesktopMouseProfile from '@/components/DesktopMouseProfile.vue';
 import {acceptMouseModeState} from '@/bridge/mouseModeState';
+import {mouseModeState} from '@/bridge/mouseModeState';
 import SteamDeckMouseSensitivity from '@/components/SteamDeckMouseSensitivity.vue';
 import GamepadVisualizer from '@/components/GamepadVisualizer.vue';
 import { useShortcutPreviewFocus } from '@/composables/useShortcutPreviewFocus';
 import InlineIcon from '@/components/InlineIcon.vue';
 import { oemKeysGet, summonGet, summonSet, type GamepadSettings } from '@/bridge/yeman';
-import { getGameInputRedistState, installGameInputRedist, setMouseBackend, type MouseBackend, type MouseModeState } from '@/bridge/gameproc';
-import { focusGamepadElement, getGamepadPopupPlacement } from '@/gamepad/focus';
+import { setMouseBackend, type MouseBackend, type MouseModeState } from '@/bridge/gameproc';
+import { focusGamepadElement } from '@/gamepad/focus';
 import { preserveControllerShortcutRecords } from '@/bridge/controllerShortcutStorage';
 import { globalShortcutContainer, effectiveShortcutContainer, hasModeShortcutOverride, hasStoredGlobalShortcuts } from '@/bridge/bootModeSharedShortcuts';
 import { formatControllerShortcutDisplayInputs } from '@/bridge/controllerOemPresentation';
@@ -68,17 +70,6 @@ const gamepad = ref<GamepadSettings>({
 });
 const mouseBackendBusy = ref(false);
 const mouseBackendNotice = ref('');
-const gameInputRepairOpen = ref(false);
-const gameInputRepairBusy = ref(false);
-const gameInputRepairStatus = ref('');
-const gameInputModelWarning = ref('');
-const gameInputWarningTitle = computed(()=>gameInputModelWarning.value?'微软鼠标不可用':'修复微软鼠标组件');
-const gameInputRepairTriggerEl = ref<HTMLElement | null>(null);
-const gameInputRepairPanelEl = ref<HTMLElement | null>(null);
-const gameInputRepairCancelEl = ref<HTMLElement | null>(null);
-const gameInputRepairStyle = ref<Record<string, string>>({});
-const gameInputRepairAbove = ref(false);
-let gameInputRepairPoll = 0;
 
 function cloneRules(value: readonly ControllerShortcutRule[]): ControllerShortcutRule[] {
   return value.map((rule) => ({ ...rule, inputs: rule.inputs.map((input) => ({ ...input })), params: { ...rule.params } }));
@@ -94,7 +85,7 @@ function clampPage(): void {
 }
 async function load(): Promise<void> {
   const actual = await summonGet().catch(() => gamepad.value);
-  gamepad.value = { ...actual, mouseBackend: actual.mouseBackend === 'gamebar' ? 'gamebar' : 'joyxoff' };
+  gamepad.value = { ...actual, mouseBackend: actual.mouseBackend === 'ymcc' ? 'ymcc' : 'joyxoff' };
   if (props.mouseSettingsOnly) return;
   const settings = await loadSettings();
   independentMode.value = hasModeShortcutOverride(settings);
@@ -191,65 +182,14 @@ function applyMouseBackend(result: MouseModeState): void {
   window.dispatchEvent(new CustomEvent('mouse-mode:backend-changed', { detail: { backend: result.backend } }));
   window.dispatchEvent(new CustomEvent('gp:mouse-mode', { detail: { ...result } }));
 }
-function openGameInputRepair(modelWarning=''): void {
-  gameInputModelWarning.value=modelWarning;
-  const placement = getGamepadPopupPlacement(gameInputRepairTriggerEl.value?.getBoundingClientRect() ?? null, Math.min(420, window.innerWidth - 16), 250, 10);
-  gameInputRepairStyle.value = placement.style;
-  gameInputRepairAbove.value = placement.above;
-  gameInputRepairStatus.value = '';
-  gameInputRepairOpen.value = true;
-  nextTick(() => focusGamepadElement(gameInputRepairCancelEl.value));
-}
-function closeGameInputRepair(): void {
-  if (gameInputRepairBusy.value) return;
-  gameInputRepairOpen.value = false;
-  focusGamepadElement(gameInputRepairTriggerEl.value);
-}
-async function waitForGameInputRepair(): Promise<boolean> {
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    await new Promise((resolve) => { gameInputRepairPoll = window.setTimeout(resolve, 1000); });
-    if ((await getGameInputRedistState()).mouseInterfaceAvailable) return true;
-  }
-  return false;
-}
-async function confirmGameInputRepair(): Promise<void> {
-  if (gameInputRepairBusy.value || gameInputModelWarning.value) return;
-  gameInputRepairBusy.value = true;
-  gameInputRepairStatus.value = '正在请求管理员权限并安装 Microsoft GameInput Redist…';
-  try {
-    const install = await installGameInputRedist();
-    if (!install.ok) { gameInputRepairStatus.value = install.error || '无法启动修复程序'; return; }
-    gameInputRepairStatus.value = install.alreadyInstalled ? '正在验证 Microsoft 鼠标接口…' : '安装程序已启动，正在等待系统完成修复…';
-    if (!await waitForGameInputRepair()) { gameInputRepairStatus.value = '尚未检测到组件。请完成安装窗口中的操作后重试。'; return; }
-    if (props.steamDeckActive) { gameInputRepairStatus.value = 'SteamDeck 模式下鼠标由 Steam 管理；请先关闭 SteamDeck 虚拟手柄再切换后端。'; return; }
-    const state = await setMouseBackend('gamebar');
-    if (!state.ok) { gameInputRepairStatus.value = state.error || '组件已安装，但微软鼠标仍不可用。'; return; }
-    applyMouseBackend(state);
-    gameInputRepairOpen.value = false;
-    mouseBackendNotice.value = 'Microsoft GameInput Redist 已修复，已切换到微软鼠标。';
-  } catch (error) { gameInputRepairStatus.value = `修复失败：${error instanceof Error ? error.message : String(error)}`; }
-  finally { gameInputRepairPoll = 0; gameInputRepairBusy.value = false; }
-}
-function onGameInputRepairPointer(event: PointerEvent): void {
-  if (!gameInputRepairOpen.value || gameInputRepairBusy.value || gameInputRepairPanelEl.value?.contains(event.target as Node)) return;
-  closeGameInputRepair();
-}
-function onGamepadBack(event: Event): void {
-  if (!gameInputRepairOpen.value && mouseBackendNotice.value) { event.preventDefault(); mouseBackendNotice.value = ''; return; }
-  if (!gameInputRepairOpen.value || gameInputRepairBusy.value) return;
-  event.preventDefault();
-  closeGameInputRepair();
-}
 async function onMouseBackend(backend: MouseBackend): Promise<void> {
-  if (props.disabled || props.steamDeckActive || mouseBackendBusy.value || (gamepad.value.mouseBackend === backend && backend !== 'gamebar')) return;
+  if (props.disabled || props.steamDeckActive || mouseBackendBusy.value || gamepad.value.mouseBackend === backend) return;
   mouseBackendBusy.value = true;
   mouseBackendNotice.value = '';
   const before = gamepad.value.mouseBackend;
   try {
     const result = await setMouseBackend(backend);
     if (!result.ok) {
-      if (backend === 'gamebar' && result.reason === 'gamebar_model_unsupported') { openGameInputRepair(result.error || 'ROG 家族机型暂不支持微软鼠标，请使用 JoyXoff。'); return; }
-      if (backend === 'gamebar' && result.reason === 'gameinput_redist_missing') { openGameInputRepair(); return; }
       gamepad.value = { ...gamepad.value, mouseBackend: before };
       const message = result.error || '模拟鼠标方案不可用';
       mouseBackendNotice.value = result.fallbackRestored ? `${message} 已保留原鼠标方案。` : message;
@@ -263,6 +203,10 @@ async function onMouseBackend(backend: MouseBackend): Promise<void> {
   }
   finally { mouseBackendBusy.value = false; }
 }
+function onGamepadBack(event:Event) {
+  if(event.defaultPrevented||!mouseBackendNotice.value||document.querySelector('[data-gp-modal]'))return;
+  event.preventDefault();mouseBackendNotice.value='';
+}
 
 onMounted(() => {
   // Device catalog is immutable within this native session: one read, no polling.
@@ -270,14 +214,11 @@ onMounted(() => {
   void load().catch((error) => { status.value = `读取失败：${(error as Error).message}`; });
   window.addEventListener('ipc:gamepad-back', onGamepadBack);
   window.addEventListener(SYNC_EVENT, onRulesUpdated);
-  document.addEventListener('pointerdown', onGameInputRepairPointer);
 });
 onActivated(() => { void load().catch(() => undefined); });
 onBeforeUnmount(() => {
   window.removeEventListener('ipc:gamepad-back', onGamepadBack);
   window.removeEventListener(SYNC_EVENT, onRulesUpdated);
-  document.removeEventListener('pointerdown', onGameInputRepairPointer);
-  if (gameInputRepairPoll) window.clearTimeout(gameInputRepairPoll);
 });
 </script>
 
@@ -311,7 +252,7 @@ onBeforeUnmount(() => {
       <div class="mouse-mode-backends"><span>鼠标模式后端</span>
       <div class="mouse-backend-control">
         <div class="mouse-backend-buttons">
-          <button ref="gameInputRepairTriggerEl" type="button" :class="{ active: !steamDeckActive && gamepad.mouseBackend === 'gamebar' }" :disabled="disabled || steamDeckActive || mouseBackendBusy || settingsBusy" @click="onMouseBackend('gamebar')">微软鼠标</button>
+          <button type="button" :class="{ active: !steamDeckActive && gamepad.mouseBackend === 'ymcc' }" :disabled="disabled || steamDeckActive || mouseBackendBusy || settingsBusy || mouseModeState?.ymccAvailable === false" @click="onMouseBackend('ymcc')">YMCC 鼠标</button>
           <button type="button" :class="{ active: !steamDeckActive && gamepad.mouseBackend === 'joyxoff' }" :disabled="disabled || steamDeckActive || mouseBackendBusy || settingsBusy" @click="onMouseBackend('joyxoff')">JoyXoff</button>
           <button type="button" class="steamdeck-backend" :class="{active:steamDeckActive}" disabled :aria-pressed="steamDeckActive" :title="steamDeckActive ? '由 Steam 管理' : '仅 SD 虚拟手柄可用'">SteamDeck</button>
         </div>
@@ -319,29 +260,23 @@ onBeforeUnmount(() => {
       </div></div>
       <small v-if="!steamDeckActive" class="sd-backend-hint">SteamDeck：仅 SD 虚拟手柄可用</small>
       <SteamDeckMouseSensitivity v-if="steamDeckActive" class="mouse-mode-sensitivity" :disabled="busy || mouseBackendBusy || settingsBusy" />
+      <DesktopMouseProfile v-else-if="gamepad.mouseBackend === 'ymcc' && mouseModeState?.ymccAvailable !== false && mouseModeState?.mode && mouseModeState.mode !== 'off'" :disabled="disabled || mouseBackendBusy || settingsBusy" />
     </div>
     </template></MouseModeSettings>
     <p v-if="!mouseSettingsOnly && status" class="status-line" role="status"><InlineIcon name="check" /> {{ status }}</p>
     <button v-if="nativeSyncPending" type="button" class="shortcut-editor-open" :disabled="busy" @click="retryNativeSync">重试同步</button>
   </section>
 
-  <Teleport to="body"><Transition name="gameinput-repair-pop"><div v-if="gameInputRepairOpen" ref="gameInputRepairPanelEl" class="gameinput-repair-confirm" :class="{ above: gameInputRepairAbove }" :style="gameInputRepairStyle" role="alertdialog" aria-modal="true" :aria-label="gameInputWarningTitle" data-gp-modal @pointerdown.stop @keydown.esc.prevent="closeGameInputRepair">
-    <div class="gameinput-repair-title"><InlineIcon name="warning" size="20px" />{{gameInputWarningTitle}}</div>
-    <p class="gameinput-repair-desc">{{gameInputModelWarning || '当前系统缺少 Microsoft GameInput Redist。确认后将从微软官方源下载并安装所需组件，完成后自动切换。'}}</p>
-    <p v-if="gameInputRepairStatus" class="gameinput-repair-status">{{ gameInputRepairStatus }}</p>
-    <div class="gameinput-repair-actions" :class="{'model-warning':!!gameInputModelWarning}" data-gp-group="gameinput-repair-confirm"><button ref="gameInputRepairCancelEl" type="button" data-gp-group="gameinput-repair-confirm" :disabled="gameInputRepairBusy" @click="closeGameInputRepair">{{gameInputModelWarning?'知道了':'取消'}} <small>B</small></button><button v-if="!gameInputModelWarning" type="button" data-gp-group="gameinput-repair-confirm" class="danger" :disabled="gameInputRepairBusy" @click="confirmGameInputRepair">{{ gameInputRepairBusy ? '正在修复…' : '确认修复' }}</button></div>
-  </div></Transition></Teleport>
 </template>
 
 <style scoped>
-.gameinput-repair-actions.model-warning{grid-template-columns:1fr!important}
 .mouse-settings-card .backend-bubble{display:block;margin:0;padding:10px}
 .mouse-settings-card .mouse-mode-backends{display:flex;flex-direction:column;align-items:stretch;gap:8px}
 .mouse-settings-card .mouse-backend-control{width:100%}
 .mouse-settings-card .mouse-backend-buttons{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:100%}
 .sd-backend-hint{display:block;margin-top:7px;color:var(--text-dim);font-size:11px}
 
-.card-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }.card-title{margin:0}.shortcut-empty{margin-top:10px;padding:14px 12px;border:1px dashed rgba(255,255,255,.16);border-radius:var(--radius-ctrl);background:color-mix(in srgb,var(--bg-input) 88%,transparent);color:var(--text-dim);font-size:11px;line-height:1.5;text-align:center}.backend-bubble,.shortcut-toggle{border:1px solid rgba(255,255,255,.07);border-radius:var(--radius-ctrl);background:color-mix(in srgb,var(--bg-input) 88%,transparent)}.shortcut-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:8px}.shortcut-toggle{min-height:64px;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 10px;color:var(--text);text-align:left;cursor:pointer;transition:border-color .12s,background .12s,transform .08s}.shortcut-toggle:active{transform:scale(.98)}.shortcut-toggle span{display:grid;gap:3px;min-width:0}.shortcut-toggle b{font-size:12px}.shortcut-toggle small{color:var(--text-dim);font-size:10px;line-height:1.3}.shortcut-toggle i{font-style:normal;flex:0 0 auto;padding:2px 7px;border-radius:999px;background:rgba(255,255,255,.1);color:var(--text-dim);font-size:10px;font-weight:700}.shortcut-toggle.on{border-color:color-mix(in srgb,var(--accent) 55%,transparent);background:color-mix(in srgb,var(--accent) 13%,transparent)}.shortcut-toggle.on i{background:var(--accent);color:#06121d}.shortcut-toggle.sel,.shortcut-toggle:focus-visible{outline:none;border-color:var(--accent);box-shadow:0 0 0 1px var(--accent),0 0 8px color-mix(in srgb,var(--accent) 40%,transparent)}.shortcut-toggle:disabled{opacity:.55;cursor:default}.shortcut-pager{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;padding:6px 9px;border:1px solid rgba(255,255,255,.07);border-radius:var(--radius-ctrl);background:color-mix(in srgb,var(--bg-input) 88%,transparent)}.shortcut-pager button{min-height:28px;padding:0 10px;border:1px solid color-mix(in srgb,var(--accent) 45%,transparent);border-radius:7px;background:transparent;color:var(--accent);font-size:11px;font-weight:700;cursor:pointer}.shortcut-pager button:focus-visible{outline:none;box-shadow:0 0 0 1px var(--accent),0 0 8px color-mix(in srgb,var(--accent) 40%,transparent)}.shortcut-pager button:disabled{opacity:.4;cursor:default;border-color:rgba(255,255,255,.12);color:var(--text-dim)}.shortcut-pager span{color:var(--text-dim);font-size:10px;font-weight:700}.backend-bubble{display:block;margin-top:8px;padding:8px 10px}.mouse-mode-backends>span{color:var(--text-dim);font-size:11px;font-weight:700}.mouse-backend-control{position:relative;min-width:0}.mouse-backend-buttons{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px;padding:3px;border-radius:9px;background:var(--bg-panel)}.mouse-backend-buttons button{min-height:28px;padding:4px 7px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--text-dim);font-size:10px;font-weight:700;cursor:pointer}.mouse-backend-buttons button.active{border-color:color-mix(in srgb,var(--accent) 48%,transparent);background:color-mix(in srgb,var(--accent) 18%,transparent);color:var(--accent)}.mouse-backend-buttons button:disabled{opacity:.55;cursor:default}.mouse-backend-popover{position:absolute;z-index:25;top:calc(100% + 7px);right:0;width:min(360px,calc(100vw - 24px));display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:10px;padding:12px 14px;border:1px solid color-mix(in srgb,#f5b93d 58%,transparent);border-radius:10px;background:color-mix(in srgb,var(--bg-card) 94%,#17120a);color:#ffd47a;box-shadow:0 8px 22px rgba(0,0,0,.42);font-size:12px;line-height:1.45}.mouse-backend-popover>button{width:26px;height:26px;padding:0;border:0;border-radius:6px;background:rgba(255,255,255,.08);color:inherit;cursor:pointer}.shortcut-hint{min-height:36px;margin:8px 2px 4px;color:var(--text-dim);font-size:11px;line-height:1.5}.shortcut-hint b{color:var(--accent)}.shortcut-hint .key{color:#f5b93d;font-size:1.2em;font-weight:700}.status-line{display:flex;align-items:flex-start;gap:5px;margin:9px 2px 0;color:var(--text-dim);font-size:11px;line-height:1.45}.status-line .inline-icon{color:var(--accent);margin-top:1px}.gameinput-repair-confirm{z-index:1200;background:#161d29;border:1px solid #2a3342;border-radius:12px;padding:18px 20px 17px;box-shadow:0 16px 40px rgba(0,0,0,.55);display:flex;flex-direction:column;gap:12px;max-width:calc(100vw - 16px);min-height:0;overflow-y:auto}.gameinput-repair-confirm::before{content:'';position:absolute;width:13px;height:13px;background:#161d29;border-left:1px solid #2a3342;border-top:1px solid #2a3342;transform:rotate(45deg);top:-7px;right:32px}.gameinput-repair-confirm.above::before{top:auto;bottom:-7px;border-left:none;border-top:none;border-right:1px solid #2a3342;border-bottom:1px solid #2a3342}.gameinput-repair-title{display:flex;align-items:center;gap:9px;color:var(--text);font-size:16px;font-weight:700}.gameinput-repair-title .inline-icon{color:var(--danger)}.gameinput-repair-desc,.gameinput-repair-status{margin:0;color:var(--text-dim);font-size:14px;line-height:1.6}.gameinput-repair-status{color:#ffd47a}.gameinput-repair-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:3px}.gameinput-repair-actions button{min-height:44px;border:1px solid rgba(255,255,255,.08);border-radius:9px;background:var(--bg-input);color:var(--text);font-size:14px;font-weight:600;cursor:pointer}.gameinput-repair-actions button small{margin-left:4px;color:var(--text-dim);font-size:11px}.gameinput-repair-actions button.danger{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 46%,transparent);background:color-mix(in srgb,var(--danger) 8%,var(--bg-input))}.gameinput-repair-actions button:disabled{cursor:default;opacity:.6}.gameinput-repair-pop-enter-active,.gameinput-repair-pop-leave-active,.mouse-pop-enter-active,.mouse-pop-leave-active{transition:opacity .14s ease,transform .14s ease}.gameinput-repair-pop-enter-from,.gameinput-repair-pop-leave-to,.mouse-pop-enter-from,.mouse-pop-leave-to{opacity:0;transform:translateY(-5px)}@media(max-width:580px){.shortcut-grid{grid-template-columns:1fr}.backend-bubble{align-items:flex-start;flex-direction:column}.mouse-backend-control{width:100%}.mouse-backend-buttons{width:100%}}
+.card-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }.card-title{margin:0}.shortcut-empty{margin-top:10px;padding:14px 12px;border:1px dashed rgba(255,255,255,.16);border-radius:var(--radius-ctrl);background:color-mix(in srgb,var(--bg-input) 88%,transparent);color:var(--text-dim);font-size:11px;line-height:1.5;text-align:center}.backend-bubble,.shortcut-toggle{border:1px solid rgba(255,255,255,.07);border-radius:var(--radius-ctrl);background:color-mix(in srgb,var(--bg-input) 88%,transparent)}.shortcut-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:8px}.shortcut-toggle{min-height:64px;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 10px;color:var(--text);text-align:left;cursor:pointer;transition:border-color .12s,background .12s,transform .08s}.shortcut-toggle:active{transform:scale(.98)}.shortcut-toggle span{display:grid;gap:3px;min-width:0}.shortcut-toggle b{font-size:12px}.shortcut-toggle small{color:var(--text-dim);font-size:10px;line-height:1.3}.shortcut-toggle i{font-style:normal;flex:0 0 auto;padding:2px 7px;border-radius:999px;background:rgba(255,255,255,.1);color:var(--text-dim);font-size:10px;font-weight:700}.shortcut-toggle.on{border-color:color-mix(in srgb,var(--accent) 55%,transparent);background:color-mix(in srgb,var(--accent) 13%,transparent)}.shortcut-toggle.on i{background:var(--accent);color:#06121d}.shortcut-toggle.sel,.shortcut-toggle:focus-visible{outline:none;border-color:var(--accent);box-shadow:0 0 0 1px var(--accent),0 0 8px color-mix(in srgb,var(--accent) 40%,transparent)}.shortcut-toggle:disabled{opacity:.55;cursor:default}.shortcut-pager{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;padding:6px 9px;border:1px solid rgba(255,255,255,.07);border-radius:var(--radius-ctrl);background:color-mix(in srgb,var(--bg-input) 88%,transparent)}.shortcut-pager button{min-height:28px;padding:0 10px;border:1px solid color-mix(in srgb,var(--accent) 45%,transparent);border-radius:7px;background:transparent;color:var(--accent);font-size:11px;font-weight:700;cursor:pointer}.shortcut-pager button:focus-visible{outline:none;box-shadow:0 0 0 1px var(--accent),0 0 8px color-mix(in srgb,var(--accent) 40%,transparent)}.shortcut-pager button:disabled{opacity:.4;cursor:default;border-color:rgba(255,255,255,.12);color:var(--text-dim)}.shortcut-pager span{color:var(--text-dim);font-size:10px;font-weight:700}.backend-bubble{display:block;margin-top:8px;padding:8px 10px}.mouse-mode-backends>span{color:var(--text-dim);font-size:11px;font-weight:700}.mouse-backend-control{position:relative;min-width:0}.mouse-backend-buttons{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px;padding:3px;border-radius:9px;background:var(--bg-panel)}.mouse-backend-buttons button{min-height:28px;padding:4px 7px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--text-dim);font-size:10px;font-weight:700;cursor:pointer}.mouse-backend-buttons button.active{border-color:color-mix(in srgb,var(--accent) 48%,transparent);background:color-mix(in srgb,var(--accent) 18%,transparent);color:var(--accent)}.mouse-backend-buttons button:disabled{opacity:.55;cursor:default}.mouse-backend-popover{position:absolute;z-index:25;top:calc(100% + 7px);right:0;width:min(360px,calc(100vw - 24px));display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:10px;padding:12px 14px;border:1px solid color-mix(in srgb,#f5b93d 58%,transparent);border-radius:10px;background:color-mix(in srgb,var(--bg-card) 94%,#17120a);color:#ffd47a;box-shadow:0 8px 22px rgba(0,0,0,.42);font-size:12px;line-height:1.45}.mouse-backend-popover>button{width:26px;height:26px;padding:0;border:0;border-radius:6px;background:rgba(255,255,255,.08);color:inherit;cursor:pointer}.shortcut-hint{min-height:36px;margin:8px 2px 4px;color:var(--text-dim);font-size:11px;line-height:1.5}.shortcut-hint b{color:var(--accent)}.shortcut-hint .key{color:#f5b93d;font-size:1.2em;font-weight:700}.status-line{display:flex;align-items:flex-start;gap:5px;margin:9px 2px 0;color:var(--text-dim);font-size:11px;line-height:1.45}.status-line .inline-icon{color:var(--accent);margin-top:1px}.gameinput-repair-confirm{z-index:1200;background:#161d29;border:1px solid #2a3342;border-radius:12px;padding:18px 20px 17px;box-shadow:0 16px 40px rgba(0,0,0,.55);display:flex;flex-direction:column;gap:12px;max-width:calc(100vw - 16px);min-height:0;overflow-y:auto}.gameinput-repair-confirm::before{content:'';position:absolute;width:13px;height:13px;background:#161d29;border-left:1px solid #2a3342;border-top:1px solid #2a3342;transform:rotate(45deg);top:-7px;right:32px}.gameinput-repair-confirm.above::before{top:auto;bottom:-7px;border-left:none;border-top:none;border-right:1px solid #2a3342;border-bottom:1px solid #2a3342}.gameinput-repair-title{display:flex;align-items:center;gap:9px;color:var(--text);font-size:16px;font-weight:700}.gameinput-repair-title .inline-icon{color:var(--danger)}.gameinput-repair-desc,.gameinput-repair-status{margin:0;color:var(--text-dim);font-size:14px;line-height:1.6}.gameinput-repair-status{color:#ffd47a}.gameinput-repair-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:3px}.gameinput-repair-actions button{min-height:44px;border:1px solid rgba(255,255,255,.08);border-radius:9px;background:var(--bg-input);color:var(--text);font-size:14px;font-weight:600;cursor:pointer}.gameinput-repair-actions button small{margin-left:4px;color:var(--text-dim);font-size:11px}.gameinput-repair-actions button.danger{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 46%,transparent);background:color-mix(in srgb,var(--danger) 8%,var(--bg-input))}.gameinput-repair-actions button:disabled{cursor:default;opacity:.6}.gameinput-repair-pop-enter-active,.mouse-pop-enter-active,.mouse-pop-leave-active{transition:opacity .14s ease,transform .14s ease}.gameinput-repair-pop-enter-from,.mouse-pop-enter-from,.mouse-pop-leave-to{opacity:0;transform:translateY(-5px)}@media(max-width:580px){.shortcut-grid{grid-template-columns:1fr}.backend-bubble{align-items:flex-start;flex-direction:column}.mouse-backend-control{width:100%}.mouse-backend-buttons{width:100%}}
 /* Controller page contract: keep the top shortcut controls two-up at the
    supported 1280x720, 1280x800, and high-DPI equivalent layouts.
    2026-09-28：每页固定 8 条（2×4），超出翻页——卡片尺寸不变。 */

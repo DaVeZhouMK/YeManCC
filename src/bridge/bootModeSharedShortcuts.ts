@@ -30,6 +30,7 @@ export function retireBootControllerSnapshots(document: RecordValue): void {
     const strip = (snapshot: RecordValue) => {
         for (const key of ['controller', 'buttonMapping', 'axisCalibration', 'controllerCalibration', 'calibration']) delete snapshot[key];
         const input = object(snapshot.input);
+        if (input.mouse === 'microsoft') input.mouse = 'ymcc';
         // Global input policies must not be restored by mode/preset snapshots.
         delete object(input.ownership).externalControllerPriority;
         delete object(input.ownership).fseWakeReconnect;
