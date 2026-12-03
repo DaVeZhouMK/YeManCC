@@ -18,6 +18,7 @@ import { bindKeyFeedbackDocument, readKeyFeedback } from '@/bridge/keyFeedback';
 import { getSharedPowerLifecycle, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { gamepadSerialPending } from '@/gamepad/serial';
 import { loadRadialSettings, saveRadialSettings } from '@/radial/settings';
+import { gameMediaDownloads } from '@/bridge/gameMediaDownloads';
 if (new URLSearchParams(location.search).get('sectionFeedback') === '1') {
  const preview=window as any;
  const sounds:unknown[]=[];
@@ -26,6 +27,7 @@ if (new URLSearchParams(location.search).get('sectionFeedback') === '1') {
  const offPolicy=on('keyFeedback.settings',value=>policies.push(value));
  window.addEventListener('pagehide',()=>{offSound();offPolicy();},{once:true});
  preview.__sectionFeedback={sounds,policies,pending:gamepadSerialPending,
+  startWallpaperDownloads:()=>window.addEventListener('pagehide',gameMediaDownloads.start(),{once:true}),
   radialSettings:loadRadialSettings,
   concurrentRadialEdit:async()=>{const saved=await loadRadialSettings();return saveRadialSettings(saved.revision,{...saved,feedback:!saved.feedback});},
   scope:()=>sharedPowerWriteScope(getSharedPowerLifecycle()),

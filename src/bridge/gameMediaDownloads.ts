@@ -2,8 +2,9 @@ import {wallpaperPowerBlocked,wallpaperPowerReason,subscribeWallpaperPowerChange
 import {invoke,on} from './ipc';
 import {getSharedPowerLifecycle,onSharedPowerLifecycle,isSharedPowerLifecycleAdmitted} from './powerLifecycleState';
 import {getUiSetting,setUiSettings,uiSettingsLoaded} from './uiSettings';
-export interface MediaDownloadState {checkpointReadable?:boolean;recoveryRequired?:boolean;startupProtectionUntil?:number;autoStopped?:number;pendingReason?:string;nextDueAt?:number;inventoryAwaitUntil?:number;inventoryReadyId?:string;manualTotal?:number;manualCompleted?:number;manualUntil?:number;manualState?:string;inventoryRequestId?:string;catalogPending?:boolean;heartbeatAt?:number;updatedAt?:number;catalogStatus?:string;catalogError?:string;catalogRetryAt?:number;catalogCount?:number;sourceCounts?:{popular:number;steamNative:number;steamShortcuts?:number;identifying?:number;ymccConfirmed:number;other:number};statusRevision?:number;activeCount?:number;parallelSlots?:number;resumedBytes?:number;resourcePauseReason?:string;systemCpuPct?:number;cpuThreshold?:number;enabled?:boolean;phase?:string;pauseReason?:string;reason?:string;current?:{name?:string;appId?:number};bytes?:number;totalBytes?:number;completed?:number;remaining?:number;failed?:number;total?:number;unavailable?:number;workerPid?:number;}
+export interface MediaDownloadState {checkpointReadable?:boolean;recoveryRequired?:boolean;startupProtectionUntil?:number;autoStopped?:number;pendingReason?:string;nextDueAt?:number;inventoryAwaitUntil?:number;inventoryReadyId?:string;manualTotal?:number;manualCompleted?:number;manualUntil?:number;manualState?:string;manualRequestId?:string;inventoryRequestId?:string;catalogPending?:boolean;heartbeatAt?:number;updatedAt?:number;catalogStatus?:string;catalogError?:string;catalogRetryAt?:number;catalogCount?:number;sourceCounts?:{popular:number;steamNative:number;steamShortcuts?:number;identifying?:number;ymccConfirmed:number;other:number};statusRevision?:number;activeCount?:number;parallelSlots?:number;resumedBytes?:number;resourcePauseReason?:string;systemCpuPct?:number;cpuThreshold?:number;enabled?:boolean;phase?:string;pauseReason?:string;reason?:string;current?:{name?:string;appId?:number};bytes?:number;totalBytes?:number;completed?:number;remaining?:number;failed?:number;total?:number;unavailable?:number;workerPid?:number;}
 function downloadReadUnavailable(state:MediaDownloadState){return state.checkpointReadable===false||state.phase==='deferred'&&['queue-unreadable','media-download-checkpoint-upgrade-required','host-unavailable'].includes(state.reason||'');}
+type ManualDownloadReply=MediaDownloadState&{manualReceipt?:{action:'start'|'cancel';requestId:string}};
 export function downloadDescription(state:MediaDownloadState){
   const label=currentDownloadDescription(state);
   return label+(!downloadReadUnavailable(state)&&state.checkpointReadable===true&&state.recoveryRequired===true?' · 部分历史记录待确认':'');
@@ -263,15 +264,20 @@ export class MediaDownloads {
     }).catch(()=>{if(isCurrent()&&observation===this.acceptedNativeStates)this.display({...this.state,phase:'deferred',reason:'host-unavailable'});}).finally(()=>{if(this.checking===pending)this.checking=null;});
     this.checking=pending;return pending;
   }
-  private async manualCommand(args:{manual?:boolean;cancelManual?:boolean}){
+  private async manualCommand(args:{manual?:boolean;cancelManual?:boolean;expectedManualRequestId?:string}){
     if(!this.port.workAllowed()&&!args.cancelManual)throw Error(wallpaperPowerReason()||'wallpaper-power-paused');
     const epoch=this.epoch,generation=this.commandGeneration,observation=this.acceptedNativeStates;
-    const value=await this.port.invoke<MediaDownloadState>('gameMedia.background',args,{timeoutMs:8000});
-    if(this.active&&!this.suspended&&epoch===this.epoch&&generation===this.commandGeneration)this.accept(value,observation);
+    const value=await this.port.invoke<ManualDownloadReply>('gameMedia.background',args,{timeoutMs:8000});
+    if(this.active&&!this.suspended&&epoch===this.epoch&&generation===this.commandGeneration){
+      if(value?.manualReceipt!==undefined){
+        const {manualReceipt:_,...status}=value;
+        this.accept(status,observation);
+      }else this.accept(value,observation);
+    }
     return value;
   }
   requestNow(){return this.manualCommand({manual:true});}
-  cancelManual(){return this.manualCommand({cancelManual:true});}
+  cancelManual(expectedManualRequestId:string){return this.manualCommand({cancelManual:true,expectedManualRequestId});}
   start(){
     if(this.active)return()=>{};
     this.active=true;this.configurationInterrupted=this.configurationDeferredByPower=false;this.suspended=true;const epoch=++this.epoch;this.applied='';this.submitted='';this.failures=0;

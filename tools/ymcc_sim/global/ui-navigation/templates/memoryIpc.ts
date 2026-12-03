@@ -568,6 +568,15 @@ export async function invoke(cmd:string,args:any={}){
   return receipt;
  }
  if(cmd==='steam.ui.launch')return {ok:true,dispatched:true};
+ if(fixture()?.wallpaperManualFeedback){
+  const port=fixture().wallpaperManualFeedback;
+  if(cmd==='gameMedia.downloads')return port.state;
+  if(cmd==='gameMedia.background'){
+   if(args.manual!==true&&args.cancelManual!==true)return port.state;
+   port.calls.push(args);
+   return new Promise(resolve=>{port.release=(result:any)=>{port.release=null;resolve(result);};});
+  }
+ }
  if(cmd==='steam.uiState')return fixture()?.steamUiState||{running:true,mode:'bigpicture',known:true,pid:100,birth:'456',reason:''};
  if(cmd==='steam.ui.showBigPicture')return {ok:true};
  if(cmd==='steamGameLink.get'||cmd==='steam.gameLink'){

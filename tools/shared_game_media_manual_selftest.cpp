@@ -33,6 +33,74 @@ static int catalogSelectionProbe(const fs::path& base,const fs::path& capture={}
  auto retired=request;retired["searchToken"]="retired";bool stale=false;try{custom_steam_library::video_catalog::selection(demoEntry,catalog,retired,now());}catch(...){stale=true;}check(stale,"Demo catalog accepted retired search or stale entry revision");
  Json catalogReport={{"ok",true},{"checks",checks},{"selection",catalogOnly?"catalog-only":"full-manual"},{"demoCases",rows},{"controls",controls},{"selectedVideo",chosen},{"scope",catalogOnly?"original candidate parser/selection/Store/Queue; no Controller child loop, HTTP or installed state":"production Queue/Controller/Supervisor with real isolated owned children; official candidate parser and durable selection, no live cache/Steam/network mutation"}};atomicWrite(base/L"catalog-result.json",catalogReport);std::cout<<catalogReport.dump()<<std::endl;return 0;
 }
+static int manualReceiptProbe(const fs::path& base){
+ Queue q(base);
+ Controller owner(base,base/L"no-worker.exe",[](const Json&){});
+ const auto receipt=[](const Json& reply,const char* action,const std::string& id){
+  return !id.empty()&&reply.value("manualReceipt",Json{})==Json{{"action",action},{"requestId",id}};
+ };
+ const auto stop=[&](const Json& id){return owner.background({{"cancelManual",true},{"expectedManualRequestId",id}});};
+ const auto policy=owner.background({{"enabled",false},{"pauseReason","fixture-hard-pause"}});
+ check(!policy.contains("manualReceipt"),"policy reply has no manual receipt");
+ check(!stop("not-running").contains("manualReceipt"),"idle stop has no receipt");
+
+ const auto first=owner.background({{"manual",true}});
+ const auto id=stringField(first,"manualRequestId");
+ const auto durable=q.document();
+ check(receipt(first,"start",id)&&manualRun(durable)&&stringField(durable,"manualRequestId")==id,
+       "start acknowledges the exact durable manual request exposed by status");
+ const auto duplicate=owner.background({{"manual",true}});
+ check(!duplicate.contains("manualReceipt")&&duplicate.at("manualRequestId")==id&&
+       duplicate.at("manualUntil")==durable.at("manualUntil")&&duplicate.at("inventoryRequestId")==durable.at("inventoryRequestId"),
+       "duplicate start cannot acknowledge or extend the existing request");
+ check(receipt(stop(id),"cancel",id)&&q.document().at("manualState")=="cancelled"&&q.document().at("manualUntil")==0,
+       "matching stop acknowledges a durable cancellation");
+ check(!stop(id).contains("manualReceipt"),"duplicate matched stop has no receipt");
+
+ const auto next=owner.background({{"manual",true}});
+ const auto nextId=stringField(next,"manualRequestId");
+ check(nextId!=id&&receipt(next,"start",nextId),"successor owns a different receipt ID");
+ for(const auto& stale:{Json(id),Json(""),Json(12),Json(nullptr)}){
+  const auto reply=stop(stale);
+  const auto unchanged=q.document();
+  check(!reply.contains("manualReceipt")&&unchanged.at("manualRequestId")==nextId&&
+        unchanged.at("manualUntil")==next.at("manualUntil")&&unchanged.at("manualState")=="requested",
+        "stale or invalid expected ID neither acknowledges nor cancels the successor");
+ }
+ const auto legacy=owner.background({{"cancelManual",true}});
+ check(receipt(legacy,"cancel",nextId)&&q.document().at("manualUntil")==0,
+       "omitting the expected ID retains legacy cancellation");
+
+ // Simulate a separate queue writer at the existing post-operation demand gate.
+ // The status and receipt in one reply must then refer to different requests.
+ int demandReads=0;
+ std::string acceptedId,successorId;
+ steamDemand::setForegroundReader([&]{
+  if(++demandReads==3){
+   acceptedId=stringField(q.document(),"manualRequestId");
+   q.cancelManual();
+   successorId=q.requestSupplement(true);
+  }
+  return Json{{"source","native-steam-bigpicture-foreground"},{"known",true},{"foreground",true},
+              {"current",true},{"mode","bigpicture"},{"pid",1},{"birth","1"},{"window","1"},
+              {"ownerEpoch","fixture"},{"revision",1}};
+ });
+ const auto raced=owner.background({{"manual",true},{"demandConsumer","steam"},{"demandEpoch","fixture"},{"demandRevision",1}});
+ steamDemand::setForegroundReader({});
+ check(demandReads==3&&acceptedId!=successorId&&receipt(raced,"start",acceptedId)&&
+       !successorId.empty()&&raced.at("manualRequestId")==successorId,
+       "reply acknowledges this command even when its status already belongs to a successor");
+ check(receipt(stop(successorId),"cancel",successorId),"successor can be cancelled by its own exact ID");
+ const auto snapshot=owner.snapshot();
+ check(!snapshot.contains("manualReceipt")&&snapshot.at("manualRequestId")==successorId&&
+       !q.document().contains("manualReceipt")&&!read(base/L"config"/L"game-media-download-progress.json").contains("manualReceipt"),
+       "snapshots and both durable files never carry command receipts");
+ check(snapshot.value("workerPid",DWORD{0})==0&&!snapshot.value("enabled",true),
+       "fixture remains paused without a worker or a changed automatic switch");
+ Json result={{"ok",true},{"checks",checks},{"selection","manual-receipt-only"},{"firstRequestId",id},
+              {"retiredRequestId",nextId},{"racedReply",raced.at("manualReceipt")},{"racedStatusRequestId",successorId}};
+ atomicWrite(base/L"manual-receipt-result.json",result);std::cout<<result.dump()<<std::endl;return 0;
+}
 int wmain(int argc,wchar_t**argv){try{
  if(argc==5&&std::wstring_view(argv[1])==L"--media-background"){
   Queue q(custom_steam_library::configuredDataRoot());const auto token=utf8(argv[4]);q.update(token,[](Json& j){j["workerPid"]=GetCurrentProcessId();j["workerBirth"]=processBirthToken(GetCurrentProcessId());});
@@ -40,8 +108,10 @@ int wmain(int argc,wchar_t**argv){try{
   q.result(token,job["key"],true);q.catalogResult(token,true,{},0);q.end(token,"completed");return 0;
  }
  const bool catalogOnly=(argc==3||argc==4)&&std::wstring_view(argv[2])==L"--catalog-only";
- if(argc!=2&&!catalogOnly)throw std::runtime_error("fresh root required");const auto base=fs::absolute(argv[1]);if(fs::exists(base))throw std::runtime_error("exists");fs::create_directories(base);const auto self=fs::absolute(argv[0]);
+ const bool receiptOnly=argc==3&&std::wstring_view(argv[2])==L"--manual-receipt-only";
+ if(argc!=2&&!catalogOnly&&!receiptOnly)throw std::runtime_error("fresh root required");const auto base=fs::absolute(argv[1]);if(fs::exists(base))throw std::runtime_error("exists");fs::create_directories(base);const auto self=fs::absolute(argv[0]);
  if(catalogOnly)return catalogSelectionProbe(base,argc==4?fs::absolute(argv[3]):fs::path{},true);
+ if(receiptOnly)return manualReceiptProbe(base);
  Json target={{"appId",570},{"name","fixture"},{"verified",true}};
  for(const auto* mode:{"manual","battery","startup","cancel","legacy"}){
   const auto root=base/wide(mode);Queue q(root);q.enqueue(Json::array({target}));q.configure(false,"game-running",15);fs::copy_file(self,root/L"CustomSteamLibrary.exe");atomicWrite(root/L"fixture.json",{{"mode",std::string(mode)=="cancel"?"stall":"complete"}});atomicWrite(root/L"package-manifest.json",{{"backgroundMediaProtocol",1},{"backgroundCatalogProtocol",1},{"backgroundIdentityProtocol",1},{"backgroundVideoQualityPolicy",2},{"backgroundManualProtocol",std::string(mode)=="legacy"?0:1}});

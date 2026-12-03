@@ -1232,9 +1232,67 @@ async function steamRepairFeedback(page,input,expected){
     assert.equal((await calls()).length,i+1,mode);
   }
 }
+async function steamWallpaperManualFeedback(page,input,expected){
+  const wallpaper=page.locator('[data-settings-section="wallpaper"]');
+  const library=page.locator('[data-settings-section="library"]');
+  const threshold=page.getByRole('button',{name:'自动下载 CPU 暂停阈值',exact:true});
+  const manual=page.locator('[data-gp-id="steam-wallpaper-download-now"]');
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const calls=()=>page.evaluate(()=>window.__fixture.wallpaperManualFeedback.calls);
+  const seed={enabled:false,statusRevision:1,checkpointReadable:true};
+  await page.evaluate(state=>{
+    window.__fixture.wallpaperManualFeedback={state,calls:[]};
+    window.__sectionFeedback.startWallpaperDownloads();
+  },seed);
+  await wallpaper.focus();assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  await threshold.focus();assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(manual),true);
+  assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+  assert.equal(await active(threshold),true);
+  for(const [i,mode] of ['start','cancel','duplicate','stale-stop','replaced-start','replaced-in-reply','section-roundtrip','touch'].entries()){
+    const rev=10+3*i;
+    const stop=mode==='cancel'||mode==='stale-stop';
+    const previous=stop?'batch-visible':undefined;
+    const batch=stop?previous:'batch-'+mode;
+    const state={...seed,statusRevision:rev,manualRequestId:previous,manualUntil:stop?Date.now()+60000:0};
+    await page.evaluate(state=>{
+      window.__fixture.wallpaperManualFeedback.state=state;
+      window.__emitNativeEvent('gameMedia.downloadsChanged',state);
+    },state);
+    const label=stop?'停止本轮补齐':'立即补齐壁纸';
+    await page.getByRole('button',{name:label,exact:true}).waitFor();
+    await threshold.focus();
+    assert.deepEqual(await input('nav-down'),expected('BasicNav'),mode);
+    assert.equal(await active(manual),true,mode);
+    if(mode==='touch'){await clear();await manual.tap();}
+    else assert.deepEqual(await input('confirm'),[],mode);
+    await page.waitForFunction(()=>typeof window.__fixture.wallpaperManualFeedback.release==='function');
+    assert.equal(await manual.isDisabled(),true,mode);
+    assert.deepEqual(await sounds(),[],mode);
+    assert.deepEqual((await calls()).at(-1),stop?{cancelManual:true,expectedManualRequestId:previous}:{manual:true},mode);
+    const result={...seed,statusRevision:rev+1,manualRequestId:mode==='replaced-in-reply'?'batch-replacement':batch,manualUntil:stop?0:Date.now()+60000,
+      ...(['duplicate','stale-stop'].includes(mode)?{}:{manualReceipt:{action:stop?'cancel':'start',requestId:batch}})};
+    if(mode==='stale-stop'||mode==='replaced-start'){
+      const replacement={...result,statusRevision:rev+2,manualRequestId:'batch-replacement',manualUntil:Date.now()+60000};
+      delete replacement.manualReceipt;
+      await page.evaluate(state=>{
+        window.__fixture.wallpaperManualFeedback.state=state;
+        window.__emitNativeEvent('gameMedia.downloadsChanged',state);
+      },replacement);
+      assert.deepEqual(await sounds(),[],mode);
+    }
+    if(mode==='section-roundtrip'){await library.tap();await wallpaper.tap();await clear();}
+    await page.evaluate(result=>window.__fixture.wallpaperManualFeedback.release(result),result);
+    await page.waitForFunction(()=>document.querySelector('[data-gp-id="steam-wallpaper-download-now"]:enabled'));
+    assert.deepEqual(await sounds(),['start','cancel','touch'].includes(mode)?expected('DefaultOk'):[],mode);
+    assert.equal((await calls()).length,i+1,mode);
+  }
+}
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','simulation'],['/rtss'],['/radial'],['/steam']]){
+  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','simulation'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper']]){
     if(routeFilter&&route!==routeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
@@ -1269,7 +1327,8 @@ try{
       },{action,stamp,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
       if(route==='/rtss'||route==='/radial'||route==='/settings'||route==='/steam'||mode==='shortcuts'){
-        await (mode==='shortcuts'?shortcutEditorFeedback:route==='/rtss'?monitorEditorFeedback:route==='/settings'?settingsControlsFeedback:route==='/steam'?steamRepairFeedback:radialEditorFeedback)(page,input,expected);
+        if(route==='/steam')await (mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
+        else await (mode==='shortcuts'?shortcutEditorFeedback:route==='/rtss'?monitorEditorFeedback:route==='/settings'?settingsControlsFeedback:radialEditorFeedback)(page,input,expected);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
         cases.push(name);

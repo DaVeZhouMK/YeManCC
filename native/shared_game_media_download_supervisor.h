@@ -722,9 +722,16 @@ public:
                                request.value("cpuThreshold", 15));
     if(playbackIdle)owner_.configurePlayback30(true,request.value("cpuThreshold",15));
     if(request.value("catalog",false)&&request.value("enabled",false)) owner_.queue().requestCatalog();
-    if(request.value("manual",false))owner_.queue().requestSupplement(true);
-    if(request.value("cancelManual",false))owner_.queue().cancelManual();
-    const bool wake=request.contains("enabled")||request.value("manual",false)||request.value("cancelManual",false)||request.value("recheck",false);
+    const bool manual=request.value("manual",false);
+    const auto started=manual?owner_.queue().requestSupplement(true):std::string{};
+    const bool cancelManual=request.value("cancelManual",false);
+    std::string cancelled;
+    if(cancelManual){
+      std::optional<std::string> expected;
+      if(request.contains("expectedManualRequestId"))expected=stringField(request,"expectedManualRequestId");
+      cancelled=owner_.queue().cancelManual(expected);
+    }
+    const bool wake=request.contains("enabled")||manual||cancelManual||request.value("recheck",false);
     const auto status=request.find("replyStatus");
     // A target submission may also confirm inventory without consuming status.
     const bool admissionOnly=request.contains("targets")&&!wake&&!hasPlaybackPolicy&&
@@ -739,7 +746,14 @@ public:
     if(!steamDemand::allowed(request))return steamDemand::inactive();
     if(!needsStatus)return nullptr;
     if(!unchangedSnapshot.is_null())return unchangedSnapshot;
-    return owner_.queue().snapshot();
+    auto reply=owner_.queue().snapshot();
+    // The status may already describe another request; acknowledge only the
+    // ID returned by this command's queue write, never infer it from status.
+    if(manual!=cancelManual){
+      const auto& requestId=manual?started:cancelled;
+      if(!requestId.empty())reply["manualReceipt"]={{"action",manual?"start":"cancel"},{"requestId",requestId}};
+    }
+    return reply;
   }
   bool finishForExit() noexcept {
     stopping_.store(true,std::memory_order_release);

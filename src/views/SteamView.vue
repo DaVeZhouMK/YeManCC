@@ -61,8 +61,31 @@ async function changeDownloadCpuThreshold(value:string|number, accepted:()=>void
 const wallpaperDownloadEnabled=ref(backgroundDownloadEnabled());
 const wallpaperDownloadSettingBusy=ref(false),wallpaperDownloadSettingError=ref('');
 const wallpaperDownloads=ref(gameMediaDownloads.state);const wallpaperDownloadBusy=ref(false),wallpaperDownloadError=ref('');
+const wallpaperManualActive=computed(()=>Number(wallpaperDownloads.value.manualUntil||0)>Date.now());
 const wallpaperInventoryPending=computed(()=>Number(wallpaperDownloads.value.manualUntil||0)>Date.now()&&Number(wallpaperDownloads.value.inventoryAwaitUntil||0)>Date.now()&&wallpaperDownloads.value.inventoryReadyId!==wallpaperDownloads.value.inventoryRequestId);
-async function requestWallpaperDownloads(){if(wallpaperDownloadBusy.value)return;wallpaperDownloadBusy.value=true;wallpaperDownloadError.value='';try{if(Number(wallpaperDownloads.value.manualUntil||0)>Date.now())await gameMediaDownloads.cancelManual();else await gameMediaDownloads.requestNow();}catch(error){wallpaperDownloadError.value=String(error instanceof Error?error.message:error);}finally{wallpaperDownloadBusy.value=false;}}
+async function requestWallpaperDownloads(event:MouseEvent){
+  if(wallpaperDownloadBusy.value)return;
+  const cancel=wallpaperManualActive.value, prior=wallpaperDownloads.value.manualRequestId;
+  const feedback=captureKeyFeedbackPopupActivation(event), target=event.currentTarget as HTMLElement;
+  const sectionEpoch=steamSectionFeedbackEpoch;
+  const current=()=>sectionEpoch===steamSectionFeedbackEpoch&&steamActive&&isUiVisible()&&target.isConnected;
+  wallpaperDownloadBusy.value=true;wallpaperDownloadError.value='';
+  try{
+    if(cancel&&!prior){wallpaperDownloadError.value='未确认当前补齐批次';return;}
+    const result=cancel?await gameMediaDownloads.cancelManual(prior!):await gameMediaDownloads.requestNow();
+    if(!current())return;
+    const receipt=result?.manualReceipt;
+    const accepted=receipt?.action===(cancel?'cancel':'start')&&typeof receipt.requestId==='string'&&receipt.requestId!==''&&
+      (cancel?receipt.requestId===prior:receipt.requestId!==prior);
+    if(!accepted){wallpaperDownloadError.value=cancel?'未确认停止本轮补齐':'未确认开始补齐';return;}
+    const state=gameMediaDownloads.state;
+    // Even the snapshot packaged with this reply can already belong to a successor.
+    if((result.manualRequestId&&result.manualRequestId!==receipt.requestId)||
+       (Number(state.statusRevision||0)>Number(result.statusRevision||0)&&state.manualRequestId!==receipt.requestId))return;
+    if(feedback&&target.getClientRects().length&&getComputedStyle(target).visibility==='visible')sendKeyFeedback('DefaultOk',target,feedback);
+  }catch(error){if(current())wallpaperDownloadError.value=String(error instanceof Error?error.message:error);}
+  finally{wallpaperDownloadBusy.value=false;}
+}
 let stopWallpaperDownloads:(()=>void)|null=null;
 async function changeWallpaperDownloads(enabled:boolean, accepted:()=>void){
   if(wallpaperDownloadSettingBusy.value)return;
@@ -998,7 +1021,7 @@ onBeforeUnmount(() => {
       <div class="steam-wallpaper-status" role="status" aria-live="polite">
        <div class="steam-download-status-head"><span><InlineIcon name="download"/>下载状态</span><span>{{wallpaperDownloadEnabled?'后台下载已开启':'后台下载已关闭'}}</span></div>
        <p>{{downloadDescription(wallpaperDownloads)}}</p>
-       <button type="button" class="button steam-wallpaper-download-now" data-gp-id="steam-wallpaper-download-now" :disabled="wallpaperDownloadBusy" @click="requestWallpaperDownloads">{{wallpaperDownloadBusy?'正在提交…':Number(wallpaperDownloads.manualUntil||0)>Date.now()?'停止本轮补齐':'立即补齐壁纸'}}</button>
+       <button type="button" class="button steam-wallpaper-download-now" data-gp-id="steam-wallpaper-download-now" data-key-feedback-own-cue :disabled="wallpaperDownloadBusy" @click="requestWallpaperDownloads">{{wallpaperDownloadBusy?'正在提交…':wallpaperManualActive?'停止本轮补齐':'立即补齐壁纸'}}</button>
        <p v-if="wallpaperDownloadError" role="alert">{{wallpaperDownloadError}}</p>
        <p class="steam-section-note">手动补齐本轮忽略 CPU 与游戏暂停；电池、启动和磁盘保护保留。</p>
        <progress v-if="wallpaperDownloadEnabled && (wallpaperDownloads.total || wallpaperDownloads.workerPid)" :value="wallpaperInventoryPending ? undefined : wallpaperDownloads.totalBytes ? wallpaperDownloads.bytes : wallpaperDownloads.current?.appId ? undefined : wallpaperDownloads.completed" :max="wallpaperDownloads.totalBytes || wallpaperDownloads.total || 1" aria-label="动态壁纸下载进度"></progress>

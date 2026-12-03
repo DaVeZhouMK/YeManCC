@@ -943,27 +943,30 @@ public:
     if(recovered)save(j);
     return recovered;
   }
-  void requestSupplement(bool manual=false,const std::string& onlyKey={}){
+  // Only a newly saved bulk manual request returns a receipt ID.
+  std::string requestSupplement(bool manual=false,const std::string& onlyKey={}){
+    std::string requestId;
     {Lock lock(root_);auto j=load();
       if(!onlyKey.empty()&&(!manual||!j["jobs"].contains(onlyKey)||excludedQueueTool(j["jobs"][onlyKey])))throw std::runtime_error("media-download-target-unavailable");
       if(manual){
         if(manualRun(j)){
-          if(onlyKey.empty())return;
+          if(onlyKey.empty())return {};
           if(scopedManual(j)&&std::find(j["manualTargets"].begin(),j["manualTargets"].end(),onlyKey)==j["manualTargets"].end()){
             if(j["manualTargets"].size()>=24)throw std::runtime_error("media-download-selection-limit");j["manualTargets"].push_back(onlyKey);
           }
           const auto revision=j["jobs"][onlyKey].value("requestBindingRevision",uint64_t{0});
           if(!j.contains("manualTargetRevisions")||!j["manualTargetRevisions"].is_object())j["manualTargetRevisions"]=Json::object();
-          if(j["manualTargetRevisions"].contains(onlyKey)&&j["manualTargetRevisions"][onlyKey]==revision)return;
+          if(j["manualTargetRevisions"].contains(onlyKey)&&j["manualTargetRevisions"][onlyKey]==revision)return {};
           j["manualTargetRevisions"][onlyKey]=revision;j["manualRequestId"]=randomId();
-          j["manualPriorityKey"]=onlyKey;resetAutomaticBudget(j["jobs"][onlyKey]);save(j);return;
+          j["manualPriorityKey"]=onlyKey;resetAutomaticBudget(j["jobs"][onlyKey]);save(j);return {};
         }
         j["manualUntil"]=now()+sessionMs;j["manualRequestId"]=randomId();j["manualState"]="requested";j["reason"]="";
         j.erase("manualTargets");j.erase("manualPriorityKey");j.erase("manualTargetRevisions");
         if(j.value("workerPid",DWORD{0})>0){j["manualSession"]=j.value("session",std::string{});j["manualSessionRequest"]=j["manualRequestId"];}
         if(!onlyKey.empty()){
-          j["manualTargets"]=Json::array({onlyKey});j["manualTargetRevisions"]={{onlyKey,j["jobs"][onlyKey].value("requestBindingRevision",uint64_t{0})}};j["manualPriorityKey"]=onlyKey;j["inventoryAwaitUntil"]=0;resetAutomaticBudget(j["jobs"][onlyKey]);save(j);return;
+          j["manualTargets"]=Json::array({onlyKey});j["manualTargetRevisions"]={{onlyKey,j["jobs"][onlyKey].value("requestBindingRevision",uint64_t{0})}};j["manualPriorityKey"]=onlyKey;j["inventoryAwaitUntil"]=0;resetAutomaticBudget(j["jobs"][onlyKey]);save(j);return {};
         }
+        requestId=stringField(j,"manualRequestId");
         j["inventoryAwaitUntil"]=now()+10000;
         if(j.value("catalogPending",false))j["catalogRetryAt"]=0;
         // One explicit bulk retry; scoped choices never reset unrelated backoff.
@@ -987,9 +990,18 @@ public:
       j["inventoryRequestId"]=randomId();j["inventoryRequestedAt"]=now();save(j);
     }
     signalInventoryChanged(root_);
+    return requestId;
   }
   void inventoryReady(const std::string& id){if(id.empty())return;Lock lock(root_);auto j=load();if(j.value("inventoryRequestId",std::string{})!=id||j.value("inventoryReadyId",std::string{})==id)return;j["inventoryReadyId"]=id;save(j);}
-  void cancelManual(){Lock lock(root_);auto j=load();if(!j.value("manualUntil",int64_t{0}))return;j["manualUntil"]=0;j["manualState"]="cancelled";save(j);}
+  std::string cancelManual(const std::optional<std::string>& expectedRequestId=std::nullopt){
+    Lock lock(root_);auto j=load();
+    const auto until=j.value("manualUntil",int64_t{0});
+    if(!until)return {};
+    const auto requestId=stringField(j,"manualRequestId");
+    if(expectedRequestId&&(until<0||expectedRequestId->empty()||*expectedRequestId!=requestId))return {};
+    j["manualUntil"]=0;j["manualState"]="cancelled";save(j);
+    return until>0?requestId:std::string{};
+  }
   void rejectManualUpgrade(const std::string& token,const std::string& reason="download-manual-worker-upgrade-required"){update(token,[&](Json& j){j["manualUntil"]=0;j["manualState"]="component-upgrade-required";j["reason"]=reason;});}
   // Compatibility entry points for older UIs. Popular discovery is retired.
   void requestCatalog() {}
