@@ -66,6 +66,7 @@ class ForegroundObserver {
   const HWND root=GetAncestor(h,GA_ROOT);wchar_t cls[128]{};GetClassNameW(root?root:h,cls,128);
   c.created=created_;c.identityKnown=true;c.foregroundImage=imageUtf8_;c.foregroundClass=foregroundUtf8(cls);
   c.desktop=desktopSurface(image_,windows_,cls);
+  c.explorer=c.desktop&&image_==windows_+L"\\explorer.exe";
   DWORD finalPid=0;
   if(GetForegroundWindow()!=h||!GetWindowThreadProcessId(h,&finalPid)||finalPid!=pid||!live()){
    reset();return Context{0,0,0,false,false,steam};

@@ -13,10 +13,15 @@ struct Entry {
     ymcc::steamcursor::Budget budget;
     HANDLE process=nullptr,steamProcess=nullptr;
     DWORD pid=0,steamPid=0;ULONGLONG birth=0,steamBirth=0;
-    HANDLE exitWait=nullptr;
+    HANDLE exitWait=nullptr,steamExitWait=nullptr;
     std::shared_ptr<const ymcc::steamsession::IdentitySnapshot> steamIdentity;
     bool confirmed=false,wakePending=false,mouseAwaitingPower=false;
-    ~Entry(){if(exitWait)UnregisterWaitEx(exitWait,INVALID_HANDLE_VALUE);if(process)CloseHandle(process);if(steamProcess)CloseHandle(steamProcess);}
+    void clearSteam() noexcept {
+        confirmed=false;steamIdentity.reset();
+        if(steamExitWait){UnregisterWaitEx(steamExitWait,INVALID_HANDLE_VALUE);steamExitWait=nullptr;}
+        if(steamProcess){CloseHandle(steamProcess);steamProcess=nullptr;}
+    }
+    ~Entry(){clearSteam();if(exitWait)UnregisterWaitEx(exitWait,INVALID_HANDLE_VALUE);if(process)CloseHandle(process);}
 };
 static std::map<std::pair<DWORD,ULONGLONG>,Entry> entries;
 static Entry* current=nullptr;
@@ -35,6 +40,17 @@ static unsigned long long checks=0,associationRequests=0,mouseVetoes=0,hideAttem
 static void signal() noexcept {
     if(!enabled.load(std::memory_order_relaxed)||!g_hwnd||g_exitRequested.load())return;
     if(!signalPending.exchange(true)&&!PostMessageW(g_hwnd,message,0,0))signalPending.store(false);
+}
+static void CALLBACK steamExited(void*,BOOLEAN) {signal();}
+static bool steamAssociationCurrent(const Entry& entry) {
+    if(!entry.confirmed||!entry.steamExitWait||!entry.steamProcess||
+       WaitForSingleObject(entry.steamProcess,0)!=WAIT_TIMEOUT)return false;
+    const auto identity=g_steamSettingsObserver.identitySnapshot();
+    return identity&&identity->presence==1&&identity->session.pid==entry.steamPid&&
+        identity->session.created==entry.steamBirth&&g_steamSettingsObserver.sameIdentityEpoch(entry.steamIdentity);
+}
+static bool steamClientPresent(const std::shared_ptr<const ymcc::steamsession::IdentitySnapshot>& identity) {
+    return identity&&identity->presence==1&&identity->session.pid&&identity->session.created;
 }
 static void retirePadTicket() noexcept {padTicket.store(0,std::memory_order_release);currentTicket+=2;}
 static void stopTimer() noexcept {if(g_hwnd)KillTimer(g_hwnd,timer);retirePadTicket();}
@@ -110,6 +126,10 @@ static void arm(ULONGLONG now) noexcept {
 static void context() {
     const auto now=GetTickCount64();const bool powerChanged=refreshPower(now);
     if(!running||!enabled.load()||!g_mouseForegroundHook||g_exitRequested.load()){withdraw();return;}
+    if(!steamClientPresent(g_steamSettingsObserver.identitySnapshot())){
+        if(current&&current->confirmed){current->clearSteam();current->budget.end();}
+        withdraw();return;
+    }
     if(!ready){stopTimer();visual.restore();if(suspended){withdraw();return;}}
     const auto observation=g_gameValveObservation.load(std::memory_order_acquire);
     const auto window=GetForegroundWindow();DWORD pid=0;
@@ -132,6 +152,9 @@ static void context() {
         }
     }
     auto& entry=found->second;
+    if(entry.confirmed&&!steamAssociationCurrent(entry)){
+        entry.clearSteam();entry.budget.end();withdraw();return;
+    }
     if(entry.budget.mouseStopped||WaitForSingleObject(entry.process,0)!=WAIT_TIMEOUT){withdraw();return;}
     const bool observerUnchanged=g_oemMouseHook?!g_inputEdgeCursorMouseWanted.load(std::memory_order_relaxed):
         g_inputEdgeMouseHook&&g_inputEdgeCursorMouseWanted.load(std::memory_order_relaxed);
@@ -163,11 +186,15 @@ static void tick() {
     // physical sample can satisfy this later without another input reader.
     if(!entry->budget.padSeen){arm(now);return;}
     const auto identity=g_steamSettingsObserver.identitySnapshot();
-    const auto client=identity?identity->session:ymcc::steamsession::Session{};
-    if(entry->confirmed&&(!identity||!g_steamSettingsObserver.sameIdentityEpoch(entry->steamIdentity)||
-        client.pid!=entry->steamPid||client.created!=entry->steamBirth||
-        WaitForSingleObject(entry->steamProcess,0)!=WAIT_TIMEOUT)){entry->confirmed=false;visual.restore();}
-    if(!entry->confirmed&&identity&&identity->presence==1&&client.pid&&client.created&&!client.root.empty()){
+    if(!steamClientPresent(identity)){
+        if(entry->confirmed){entry->clearSteam();entry->budget.end();}
+        withdraw();return;
+    }
+    const auto& client=identity->session;
+    if(entry->confirmed&&!steamAssociationCurrent(*entry)){
+        entry->clearSteam();entry->budget.end();withdraw();return;
+    }
+    if(!entry->confirmed&&!client.root.empty()){
         NativeGameSelectionReceipt selected;
         const bool selectedCurrent=nativeValveReadCachedSelection(&selected)&&selected.target.game.pid==entry->pid&&
             selected.target.game.processCreated==entry->birth&&nativeValveSelectionCurrent(selected);
@@ -198,18 +225,21 @@ static void tick() {
             fact.value("steamPid",DWORD{0})==client.pid&&fact.value("steamCreated",std::string())==std::to_string(client.created)&&
             g_steamSettingsObserver.sameIdentityEpoch(identity)&&nativeValveSelectionCurrent(selected);
         if(confirmed){
-            if(entry->steamProcess)CloseHandle(entry->steamProcess);
+            entry->clearSteam();
             entry->steamProcess=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,client.pid);
-            entry->confirmed=entry->steamProcess&&nativeProcessCreatedFromHandle(entry->steamProcess)==client.created&&WaitForSingleObject(entry->steamProcess,0)==WAIT_TIMEOUT;
+            entry->confirmed=entry->steamProcess&&nativeProcessCreatedFromHandle(entry->steamProcess)==client.created&&
+                WaitForSingleObject(entry->steamProcess,0)==WAIT_TIMEOUT&&
+                RegisterWaitForSingleObject(&entry->steamExitWait,entry->steamProcess,steamExited,nullptr,INFINITE,WT_EXECUTEONLYONCE);
             entry->steamPid=client.pid;entry->steamBirth=client.created;entry->steamIdentity=identity;
+            if(!entry->confirmed)entry->clearSteam();
         }
     }
-    if(entry->budget.mayHide(now,foreground,entry->confirmed,enabled.load(),ready)&&powerCurrent&&powerCurrent(powerScope)){
+    if(entry->budget.mayHide(now,foreground,entry->confirmed,enabled.load(),ready)&&powerCurrent&&powerCurrent(powerScope)&&steamAssociationCurrent(*entry)){
         ++hideAttempts;visual.hide(gameWindow);
         // Guard startup and User32 can run across a foreground/input change.
         // Recheck after the write so no late result owns the desktop cursor.
         if(current!=entry||entry->budget.mouseStopped||GetForegroundWindow()!=gameWindow||
-           !powerCurrent||!powerCurrent(powerScope)||!g_steamSettingsObserver.sameIdentityEpoch(entry->steamIdentity)){
+           !powerCurrent||!powerCurrent(powerScope)||!steamAssociationCurrent(*entry)){
             entry->budget.end();withdraw();return;
         }
     }else visual.restore();

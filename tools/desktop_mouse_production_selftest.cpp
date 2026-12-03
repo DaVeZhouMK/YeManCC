@@ -48,6 +48,12 @@ static std::shared_ptr<const NativeGameRulesSnapshot> g_gameRulesSnapshot;
 static bool nativeMonitorExcluded(const std::wstring& name){return name==L"system-excluded";}
 static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
 static std::atomic<bool> g_desktopMouseCursorEvents{true};
+static std::atomic<std::uint64_t> g_desktopMouseSafety{1};
+struct DesktopMouseFocusResume {
+    std::optional<ymcc::desktopMouse::Mapper::PointerContinuation> pointer;
+    std::uint64_t safety=0,power=0,inventory=0,rules=0,retiredAt=0;
+};
+static DesktopMouseFocusResume g_desktopMouseFocusResume;
 static std::atomic<int> g_mousePolicyMode{2};
 static SharedPowerV1 g_desktopMousePower;
 static ymcc::mousePolicy::Context g_desktopMouseContext;
@@ -143,6 +149,15 @@ static BOOL modelClip(RECT* out){*out=modeledClip;return TRUE;}
 static HMONITOR modelMonitor(POINT,DWORD){return hasMonitor?reinterpret_cast<HMONITOR>(1):nullptr;}
 static HWND modelHit(POINT point){hitPoint=point;if(revokeAtHit)observedWindow=11;if(remapAtHit)++g_xinputSlotIdentityEpoch;return hit;}
 static BOOL modelSetCursor(int x,int y){cursor={x,y};++moves;return TRUE;}
+static unsigned cursorWakePackets=0;
+static int modelMetrics(int field){return field==SM_XVIRTUALSCREEN?-500:field==SM_CXVIRTUALSCREEN?601:field==SM_CYVIRTUALSCREEN?101:0;}
+static UINT modelWake(UINT n,INPUT* input,int size){
+    if(n!=1||size!=sizeof(INPUT)||input->type!=INPUT_MOUSE||
+       input->mi.dwFlags!=(MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK))return 0;
+    ++cursorWakePackets;
+    cursor={-500+input->mi.dx*601/65536,input->mi.dy*101/65536};
+    return 1;
+}
 static std::vector<ymcc::desktopMouse::Event> injected;
 static int desktopMouseSend(const ymcc::desktopMouse::Event& event){injected.push_back(event);return 1;}
 static bool poolTrySubmitExisting(std::function<void()> work){
@@ -165,6 +180,8 @@ static Detection& nativeAutomaticGameDetection(){return detection;}
 #define MonitorFromPoint modelMonitor
 #define WindowFromPoint modelHit
 #define SetCursorPos modelSetCursor
+#define GetSystemMetrics modelMetrics
+#define SendInput modelWake
 #include "desktop_mouse_production.inc"
 
 int main(){
@@ -177,6 +194,7 @@ int main(){
     g_desktopMousePower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
     g_desktopMouseContext.window=observedWindow;g_desktopMouseContext.pid=observedPid;
     g_desktopMouseContext.desktopBoundary=1;g_desktopMouseContext.desktopInventory=31;
+    g_desktopMouseContext.desktopSafety=g_desktopMouseSafety.load();
     g_desktopMouseContext.rulesEpoch=11;
     g_desktopMouseContext.identityKnown=true;g_desktopMouseContext.classificationKnown=true;
     verify(!desktopMouseCurrent(),"no snapshot denies ordinary output");
@@ -216,9 +234,17 @@ int main(){
         "Start11 may still receive intentional click and wheel");
     verify(cursorInfoReads==1,"pointer visibility is sampled once, not for clicks or wheel");
     cursorFlags=CURSOR_SHOWING|CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
-    verify(!dispatch(move)&&!dispatch(move)&&moves==1&&cursorInfoReads==2,"hide event suppresses movement without per-frame reads");
+    hit=hwnd(99);
+    verify(!dispatch(move)&&cursorWakePackets==0,"touch suppression cannot route a wake packet to a foreign game window");
+    hit=hwnd(30);
+    verify(dispatch(move)&&cursorWakePackets==1&&cursor.x==hitPoint.x&&cursor.y==hitPoint.y,
+        "suppressed cursor gets a bounded mouse wake at the exact checked pixel on the left monitor");
+    verify(!dispatch(move)&&!dispatch(move)&&moves==1&&cursorWakePackets==1&&cursorInfoReads==3,
+        "continued suppression neither floods the mouse queue nor reads visibility on every frame");
+    cursorFlags=0;++g_desktopMouseCursorEpoch;
+    verify(dispatch(move)&&moves==2&&cursorWakePackets==1,"known hidden cursor can move and let the desktop reveal its cursor");
     cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
-    verify(dispatch(move)&&moves==2&&cursorInfoReads==3,"show event restores the next movement");
+    verify(dispatch(move)&&moves==3&&cursorInfoReads==5,"show event restores ordinary movement");
     moves=1;
     guiFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE;menuOwner=hwnd(10);activePopup=capture=hit=hwnd(60);
     verify(dispatch(move)&&moves==2,"verified same-thread Win32 popup continues receiving movement");
@@ -270,6 +296,10 @@ int main(){
     value=noGame;value.game.pid=55;publish(value);
     verify(!dispatch(move),"approach cannot bypass positive game proof");publish(noGame);
     g_desktopMouseContext.pointerOnly=false;verify(!dispatch(move),"ordinary desktop mode does not inherit the menu approach");
+    g_desktopMouseContext.explorer=true;hit=hwnd(51);
+    verify(dispatch(move)&&dispatch(click)&&!dispatch(scroll),"verified Explorer folder can reach and click the taskbar in another process");
+    hit=hwnd(54);verify(!dispatch(move)&&!dispatch(click),"Explorer bridge does not authorize other-process file windows");
+    g_desktopMouseContext.explorer=false;
     g_desktopMouseContext.pointerOnly=true;hit=hwnd(30);
     --modeledClip.right;cursor.x=98;
     verify(dispatch(move)==1&&cursor.x==99&&hitPoint.x==99,"clipped coordinates are checked before moving");
@@ -349,6 +379,7 @@ int main(){
     sleepCurrent=true;
     g_desktopMouseContext=previousContext;
     g_desktopMouseContext.desktopBoundary=g_desktopMouseBoundary.load();
+    g_desktopMouseContext.desktopSafety=g_desktopMouseSafety.load();
     g_desktopMouseArmedAt=modeledTick;
     ++g_desktopMouseFeedSession;
     g_desktopMouseFeeding=true;
@@ -386,6 +417,7 @@ int main(){
     publish(noGame);
     g_desktopMouseContext=previousContext;
     g_desktopMouseContext.desktopBoundary=g_desktopMouseBoundary.load();
+    g_desktopMouseContext.desktopSafety=g_desktopMouseSafety.load();
     g_desktopMouseArmedAt.store(100);
     ++g_desktopMouseFeedSession;
     g_desktopMouseFeeding.store(true);
@@ -417,6 +449,8 @@ int main(){
         g_desktopMouseContext=previousContext;
         g_desktopMouseContext.pointerOnly=pointerOnly;
         g_desktopMouseContext.desktopBoundary=g_desktopMouseBoundary.load();
+        g_desktopMouseContext.desktopSafety=g_desktopMouseSafety.load();
+        g_desktopMouseContext.window=observedWindow;g_desktopMouseContext.pid=observedPid;
         g_desktopMouseArmedAt.store(modeledTick);
         ++g_desktopMouseFeedSession;
         g_desktopMouseFeeding.store(true);
@@ -447,6 +481,90 @@ int main(){
             "neutral followed by a new press re-arms desktop input");
         desktopMouseDisarm();
     }
+
+    for(const WORD button:std::array<WORD,2>{XINPUT_GAMEPAD_A,XINPUT_GAMEPAD_X}){
+        const auto action=button==XINPUT_GAMEPAD_A?LeftClick:RightClick;
+        g_xinputPads[1]={};cursor={-200,30};
+        armFocusCase(false);read(2);desktopMousePump();
+        const auto step=[&]{modeledTick+=16;read(2);desktopMousePump();};
+        g_xinputPads[1].sThumbLX=32767;
+        const auto initialMoves=moves;
+        step();verify(moves==initialMoves+1,"JoyXoff starts left-stick motion before the click");
+        const auto outputs=injected.size();
+        g_xinputPads[1].wButtons=button;step();
+        verify(injected.size()==outputs+1&&injected.back().kind==Event::Down&&injected.back().action==action,
+            "the selected click is down while the stick remains pushed");
+        if(button==XINPUT_GAMEPAD_X){
+            // A same-thread context menu becomes active after right-click.
+            g_xinputPads[1].wButtons=0;step();
+            guiFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE;menuOwner=hwnd(10);activePopup=capture=hit=hwnd(60);
+            const auto popupMoves=moves;step();
+            verify(moves==popupMoves+1&&injected.size()==outputs+2&&injected.back().kind==Event::Up&&
+                injected.back().action==RightClick,"right-up settles and an active context menu still accepts the pushed stick");
+            guiFlags=0;menuOwner=activePopup=capture=nullptr;hit=hwnd(30);
+            g_xinputPads[1].wButtons=button;step();
+        }
+        const auto beforeFocus=injected.size();
+        observedWindow=11;hitRoot=hwnd(11);desktopMouseFocusBoundary();desktopMousePump();
+        verify(injected.size()==beforeFocus+1&&injected.back().kind==Event::Up&&!g_desktopMouseFeeding,
+            "an Explorer foreground change settles the old held click before admitting the new window");
+        const auto resume=g_desktopMouseFocusResume;
+        desktopMouseDisarm();armFocusCase(false);desktopMouseResumePointer(resume,modeledTick);
+        const auto afterFocus=moves;
+        step();step();
+        verify(moves==afterFocus+1&&injected.size()==beforeFocus+1,
+            "fresh Explorer context resumes the pushed stick but never replays the held click");
+        g_xinputPads[1].wButtons=0;step();
+        g_xinputPads[1].wButtons=button;step();
+        verify(injected.size()==beforeFocus+2&&injected.back().kind==Event::Down&&injected.back().action==action,
+            "the next intentional click works without re-centering the stick");
+        desktopMouseDisarm();observedWindow=10;hitRoot=hwnd(10);
+    }
+
+    g_xinputPads[1]={};cursor={-200,30};
+    armFocusCase(false);read(2);desktopMousePump();
+    g_xinputPads[1].sThumbLX=32767;modeledTick+=16;read(2);desktopMousePump();
+    const auto beforeDenied=injected.size(),beforeDeniedMove=static_cast<std::size_t>(moves);
+    hit=hwnd(99);g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;modeledTick+=16;read(2);desktopMousePump();
+    hit=hwnd(30);modeledTick+=16;read(2);desktopMousePump();
+    verify(injected.size()==beforeDenied&&moves==beforeDeniedMove+1,
+        "a denied right-click never retries on a different target or latches a pushed stick");
+    observedWindow=11;hitRoot=hwnd(11);desktopMouseFocusBoundary();desktopMousePump();
+    const auto deniedResume=g_desktopMouseFocusResume;
+    desktopMouseBoundary();armFocusCase(false);desktopMouseResumePointer(deniedResume,modeledTick);
+    const auto afterHardBoundary=moves;
+    for(int i=0;i<2;++i){modeledTick+=16;read(2);desktopMousePump();}
+    verify(moves==afterHardBoundary,"a safety boundary prevents motion continuation even after fresh desktop admission");
+    desktopMouseDisarm();g_xinputPads[1]={};observedWindow=10;hitRoot=hwnd(10);
+
+    const auto beforeExpiryTick=modeledTick;
+    const auto expiryTick=noGame.qualificationObservedAt+ymcc::mousePolicy::DesktopGameProofMaxAgeMs;
+    modeledTick=expiryTick-1;
+    armFocusCase(true);
+    g_xinputPads[1].wButtons=0;read(2);desktopMousePump();
+    using DeadlineClock=std::chrono::steady_clock;
+    verify(desktopMouseDeadline()==DeadlineClock::time_point::max(),"an expiring proof alone adds no neutral or idle deadline");
+    const auto beforeExpiry=injected.size();
+    g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;read(2);desktopMousePump();
+    verify(injected.size()==beforeExpiry+1&&injected.back().kind==Event::Down&&injected.back().action==RightClick,
+        "right button is admitted just before proof expiry");
+    const auto expiryDeadline=desktopMouseDeadline();
+    verify(expiryDeadline<=DeadlineClock::now()+std::chrono::milliseconds(1),
+        "a held button caps the existing worker wait at no-game proof expiry");
+    const auto expiryWakes=g_mousePolicy.samples;
+    ++modeledTick;read(2);
+    verify(g_mousePolicy.samples==expiryWakes,"continued physical hold adds no mailbox wake at proof expiry");
+    desktopMousePump();
+    verify(injected.size()==beforeExpiry+2&&injected.back().kind==Event::Up&&injected.back().action==RightClick&&
+        !g_desktopMouseFeeding,"proof expiry releases the right button without a focus change, game event or physical release");
+    auto renewed=noGame;renewed.qualificationObservedAt=modeledTick;publish(renewed);
+    armFocusCase(true);read(2);desktopMousePump();
+    verify(injected.size()==beforeExpiry+2,"fresh proof cannot replay a still-held physical button");
+    g_xinputPads[1].wButtons=0;read(2);desktopMousePump();
+    g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;read(2);desktopMousePump();
+    verify(injected.size()==beforeExpiry+3&&injected.back().kind==Event::Down,"neutral and a new press restore right click");
+    desktopMouseDisarm();
+    modeledTick=beforeExpiryTick;publish(noGame);
 
     armFocusCase(true);
     g_xinputPads[1].wButtons=0;read(2);desktopMousePump();

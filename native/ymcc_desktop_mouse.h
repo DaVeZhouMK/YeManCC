@@ -7,6 +7,7 @@
 #include <bitset>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include "json.hpp"
 
 namespace ymcc::desktopMouse {
@@ -149,16 +150,30 @@ private:
 class Mapper {
     std::bitset<ActionCount> held_,previous_;
     Source source_{};
-    bool armed_=false,haveSource_=false,failed_=false;
+    bool armed_=false,haveSource_=false,failed_=false,moving_=false,awaitDigitalNeutral_=false;
+    std::array<bool,2> awaitStickNeutral_{};
     std::uint64_t tick_=0,sourceSerial_=0;
     std::array<double,3> remainder_{};
     static bool pointerAction(int a){return a>=LeftClick&&a<=WheelDown;}
     static bool momentary(int a){return a==Win||a==Keyboard||a==WheelUp||a==WheelDown;}
 public:
+    struct PointerContinuation {Source source;std::uint64_t serial;};
+    std::optional<PointerContinuation> pointerContinuation() const noexcept {
+        if(!armed_||!moving_||failed_||!haveSource_)return {};
+        return PointerContinuation{source_,sourceSerial_};
+    }
+    // Only motion survives focus transfer. A button or non-pointer stick
+    // already held at the transfer must never act on the new window.
+    void resumePointer(PointerContinuation continuation) noexcept {
+        source_=continuation.source;sourceSerial_=continuation.serial;
+        armed_=haveSource_=awaitDigitalNeutral_=true;failed_=false;
+        awaitStickNeutral_.fill(true);
+    }
     bool hasHeldInputs() const noexcept {return held_.any();}
     bool pointerButtonHeld() const noexcept {return held_[LeftClick]||held_[RightClick]||held_[MiddleClick];}
     template<class Send> bool reset(Send&& send){
-        armed_=false;haveSource_=false;previous_.reset();tick_=0;remainder_={};
+        armed_=haveSource_=moving_=awaitDigitalNeutral_=false;
+        awaitStickNeutral_={};previous_.reset();tick_=0;remainder_={};
         for(int a=1;a<ActionCount;++a)if(held_[a]&&send({Event::Up,a})!=0)held_.reset(a);
         return held_.none();
     }
@@ -168,10 +183,12 @@ public:
             if(!reset(send))return false;
             source_=f.source;sourceSerial_=f.sourceSerial;haveSource_=true;failed_=false;
         }
-        const auto d=digital(f.pad);
+        const auto raw=digital(f.pad);
+        if(!raw)awaitDigitalNeutral_=false;
+        const auto d=awaitDigitalNeutral_?0:raw;
         const auto time=f.motionTime();
         if(!armed_){armed_=d==0&&!analog(f.pad,p.deadzone);tick_=time;return true;}
-        const auto dt=static_cast<double>(std::min<std::uint64_t>(time>tick_?time-tick_:0,32000))*.001;tick_=time;
+        const auto dt=static_cast<double>(std::min<std::uint64_t>(tick_&&time>tick_?time-tick_:0,32000))*.001;tick_=time;
         std::bitset<ActionCount> desired;
         auto pressed=[&](unsigned k){return (d&(k==LT?0x10000u:k==RT?0x20000u:buttonMasks[k]))!=0;};
         bool alternate=false;
@@ -181,17 +198,19 @@ public:
             if(p.buttons[k]!=Layer&&a>None&&a<Layer&&pressed(k)&&(!pointerOnly||pointerAction(a)))desired.set(a);
         }
         double dx=0,dy=0,wheel=0;
-        auto stick=[&](int mode,SHORT x,SHORT y){
-            if(mode==Disabled||!outside(x,y,p.deadzone))return;
+        bool pointing=false;
+        auto stick=[&](unsigned i,int mode,SHORT x,SHORT y){
+            if(!outside(x,y,p.deadzone)){awaitStickNeutral_[i]=false;return;}
+            if(mode==Disabled||(mode!=Pointer&&awaitStickNeutral_[i]))return;
             const double radius=std::hypot(static_cast<double>(x),static_cast<double>(y));
             const double dz=p.deadzone*.01;
             const double strength=std::clamp((radius/32767.0-dz)/(1-dz),0.0,1.0);
             const double nx=x/radius,ny=y/radius;
-            if(mode==Pointer){const double distance=dt*p.speed*.012*strength*strength;dx+=nx*distance;dy-=ny*distance;}
+            if(mode==Pointer){pointing=true;const double distance=dt*p.speed*.012*strength*strength;dx+=nx*distance;dy-=ny*distance;}
             else if(mode==Scroll)wheel+=ny*strength*dt*.010;
             else if(!pointerOnly){if(nx>.45)desired.set(Right);if(nx<-.45)desired.set(Left);if(ny>.45)desired.set(Up);if(ny<-.45)desired.set(Down);}
         };
-        stick(p.left,f.pad.sThumbLX,f.pad.sThumbLY);stick(p.right,f.pad.sThumbRX,f.pad.sThumbRY);
+        stick(0,p.left,f.pad.sThumbLX,f.pad.sThumbLY);stick(1,p.right,f.pad.sThumbRX,f.pad.sThumbRY);
         auto emit=[&](const Event& e,int expected){const int n=send(e);if(n!=expected)failed_=true;return n;};
         for(int a=1;a<ActionCount;++a)if(held_[a]&&!desired[a]&&emit({Event::Up,a},1)==1)held_.reset(a);
         if(failed_)return false;
@@ -200,10 +219,17 @@ public:
         auto accumulate=[&](unsigned i,double amount){remainder_[i]+=amount;const int n=static_cast<int>(remainder_[i]);remainder_[i]-=n;return n;};
         const int mx=accumulate(0,dx),my=accumulate(1,dy),mw=accumulate(2,wheel);
         // A blocked pointer step must not poison a held stick or lose an owed UP.
-        if((mx||my)&&send({Event::Move,0,mx,my})!=1){remainder_[0]=0;remainder_[1]=0;}
+        if(mx||my){
+            moving_=send({Event::Move,0,mx,my})==1;
+            if(!moving_)remainder_[0]=remainder_[1]=0;
+        }else if(!pointing)moving_=false;
         if(mw&&emit({Event::Wheel,0,0,mw},1)!=1)return false;
         for(int a=1;a<ActionCount&&!failed_;++a)if(desired[a]){
-            if(!momentary(a)){if(!held_[a]&&emit({Event::Down,a},1)==1)held_.set(a);}
+            if(a>=LeftClick&&a<=MiddleClick){
+                // A denied click must not latch the stick or replay a down on
+                // a different hit target while the physical button is held.
+                if(!held_[a]&&!previous_[a]&&send({Event::Down,a})==1)held_.set(a);
+            }else if(!momentary(a)){if(!held_[a]&&emit({Event::Down,a},1)==1)held_.set(a);}
             else if(!previous_[a]){
                 if(a==Win){if(emit({Event::Pulse,a},2)==1)held_.set(a);}
                 else if(a==Keyboard)emit({Event::OpenKeyboard,a},1);
