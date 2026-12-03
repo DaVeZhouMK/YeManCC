@@ -69903,8 +69903,7 @@ static bool desktopMouseMenuApproach(HWND window) {
 static bool desktopMouseSourceCurrent(const ymcc::desktopMouse::Frame& frame) {
     using namespace ymcc::desktopMouse;
     const auto& source=frame.source;
-    const auto now=GetTickCount64();
-    if(!frame.live||now<frame.tick||now-frame.tick>100||!g_desktopMouseSourceFence.current(frame.sourceSerial)||
+    if(!frame.live||!g_desktopMouseSourceFence.current(frame.sourceSerial)||
        !source.binding||source.power!=g_desktopMousePower.generation||source.power!=currentPowerGeneration()||
        source.topology!=g_xinputTopologyEpoch.load(std::memory_order_acquire)||
        source.identity!=g_xinputSlotIdentityEpoch.load(std::memory_order_acquire))return false;
@@ -70018,7 +70017,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         POINT last{};
         if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return 0;
     }
-    if(!desktopMouseCurrent()||!desktopMouseSourceCurrent(frame))return 0;
+    if(!desktopMouseCurrent()||!frame.fresh(GetTickCount64())||!desktopMouseSourceCurrent(frame))return 0;
     if(move){
         // Ordinary hiding may be intentional. Try once per visibility episode/gesture.
         const bool hiddenWake=cursorObservation->state==DesktopCursor::Hidden&&!cursorObservation->hiddenWakeAttempted;
@@ -70036,11 +70035,11 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
 }
 
 static std::uint64_t desktopMouseSilenceRemainingMs() {
-    constexpr std::uint64_t inputSilenceLimitMs=400;
+    using ymcc::desktopMouse::InputSilenceLimitMs;
     const auto lastHeld=g_desktopMouseLastHeldSeen.load(std::memory_order_relaxed);
     const auto now=GetTickCount64();
     const auto elapsed=now>=lastHeld?now-lastHeld:0;
-    return inputSilenceLimitMs-std::min(elapsed,inputSilenceLimitMs);
+    return InputSilenceLimitMs-std::min(elapsed,InputSilenceLimitMs);
 }
 
 static std::uint64_t desktopMouseActiveRemainingMs() {
@@ -70102,10 +70101,21 @@ static void desktopMousePump() {
     for(size_t i=0;i<batch.size;++i){
         const auto& frame=batch.frames[i];
         if(frame.lease!=c.desktopBoundary||frame.tick<g_desktopMouseArmedAt.load(std::memory_order_relaxed))continue;
-        if(!desktopMouseSourceCurrent(frame)){
-            g_desktopMouseInputActive=false;
+        const auto now=GetTickCount64();
+        const bool sourceCurrent=desktopMouseSourceCurrent(frame);
+        if(!sourceCurrent||!frame.fresh(now)){
+            // Never replay a late frame. A queue delay is not a disconnect:
+            // carry only proven motion across the same desktop and source.
+            const auto pointer=sourceCurrent?g_desktopMouseMapper.pointerContinuation():std::nullopt;
+            const auto started=pointer?std::min(frame.tick,pointer->handoffStartedAt.value_or(frame.tick)):frame.tick;
+            const bool pointing=(p.left==Pointer&&outside(frame.pad.sThumbLX,frame.pad.sThumbLY,p.deadzone))||
+                (p.right==Pointer&&outside(frame.pad.sThumbRX,frame.pad.sThumbRY,p.deadzone));
+            const bool resume=pointer&&pointer->source==frame.source&&pointer->serial==frame.sourceSerial&&pointing&&
+                now>=frame.tick&&now-started<InputSilenceLimitMs&&desktopMouseCurrent();
             g_desktopMouseReleaseOwed=!g_desktopMouseMapper.reset(desktopMouseSend);
+            g_desktopMouseInputActive=resume&&!g_desktopMouseReleaseOwed;
             if(g_desktopMouseReleaseOwed)break;
+            if(resume)g_desktopMouseMapper.resumePointer(*pointer,started);
             continue;
         }
         g_desktopMouseInputActive=frame.live&&(digital(frame.pad)||analog(frame.pad,p.deadzone));

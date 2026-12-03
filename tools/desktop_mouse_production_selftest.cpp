@@ -789,6 +789,71 @@ int main(){
     verify(moves==afterHardBoundary,"a safety boundary prevents motion continuation even after fresh desktop admission");
     desktopMouseDisarm();g_xinputPads[1]={};observedWindow=10;hitRoot=hwnd(10);
 
+    // Delay the policy consumer, not the sampler or foreground. A queued
+    // edge must not turn a short stall into a mandatory stick recenter.
+    {
+        const auto savedTick=modeledTick;
+        const auto savedProof=*g_gameValveObservation.load();
+        enum Gap { SameSource, Neutral, Remap, Silence, Revoked, Repeated };
+        for(const auto gap:{SameSource,Neutral,Remap,Silence,Revoked,Repeated}){
+            modeledTick=savedTick;
+            auto proof=savedProof;proof.qualificationObservedAt=modeledTick;publish(proof);
+            verify(deckProof(DeckState::Clear,modeledTick),"refresh Deck proof before the sample-gap case");
+            g_xinputPads[1]={};cursor={-300,30};armFocusCase(false);
+            const auto step=[&]{modeledTick+=16;read(2);desktopMousePump();};
+            step();
+            g_xinputPads[1].sThumbLX=32767;step();
+            g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;step();
+            const auto delivered=injected.size();const auto beforeGap=moves;
+            verify(injected.back().kind==Event::Down&&injected.back().action==RightClick&&
+                g_desktopMouseMapper.pointerContinuation().has_value(),"pointer moved and X is owned before the consumer gap");
+
+            // A stale edge requests an additional wheel action. It must
+            // never be dispatched, nor can fresh held actions replay it.
+            modeledTick+=16;
+            g_xinputPads[1].wButtons|=XINPUT_GAMEPAD_LEFT_SHOULDER;
+            g_xinputPads[1].sThumbRY=32767;
+            if(gap==Neutral)g_xinputPads[1]={};
+            read(2);
+            modeledTick+=gap==Silence?400:125;
+            if(gap==Remap){
+                // Simulate loss and republication of the same slot.
+                read(0);++modeledTick;read(2);
+            }
+            if(gap==Revoked)desktopMouseBoundary();
+            desktopMousePump();
+            verify(moves==beforeGap&&injected.size()==delivered+1&&injected.back().kind==Event::Up&&
+                injected.back().action==RightClick,"stale samples emit only the owed X release");
+
+            if(gap==Repeated){
+                // Keep publishing live held input but offer no fresh frame
+                // to the worker. Stale samples cannot renew the allowance.
+                for(int i=0;i<3;++i){modeledTick+=16;read(2);modeledTick+=125;desktopMousePump();}
+            }
+            if(gap==Silence||gap==Revoked){
+                verify(!g_desktopMouseFeeding,"the existing watchdog and safety boundary retire the old feed");
+                armFocusCase(false);
+            }
+            g_xinputPads[1].sThumbLX=32767;
+            g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X|XINPUT_GAMEPAD_LEFT_SHOULDER;
+            g_xinputPads[1].sThumbRY=32767;
+            for(int i=0;i<10;++i)step();
+            verify((gap==SameSource?moves>beforeGap:moves==beforeGap)&&injected.size()==delivered+1,
+                gap==SameSource?"fresh held stick resumes after a stale sample without replaying click or wheel":
+                "a stale neutral, remap, expired allowance or safety revocation cannot carry the gesture");
+            if(gap==SameSource){
+                g_xinputPads[1].wButtons=0;g_xinputPads[1].sThumbRY=0;step();
+                g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;step();
+                verify(injected.size()==delivered+2&&injected.back().kind==Event::Down&&injected.back().action==RightClick,
+                    "a new click works once X has been physically released, without centering the pointer stick");
+            }
+            desktopMouseDisarm();
+        }
+        modeledTick=savedTick;publish(savedProof);
+        verify(deckProof(DeckState::Clear,modeledTick),"restore the modeled Deck proof after the gap cases");
+        g_xinputPads[1]={};
+    }
+
     cursor={-300,30};armFocusCase(false);read(2);desktopMousePump();
     const auto scrollStep=[&]{modeledTick+=16;read(2);desktopMousePump();};
     auto& scrollPad=g_xinputPads[1];

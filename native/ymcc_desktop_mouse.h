@@ -75,10 +75,12 @@ struct Source {
     std::uint64_t identity=0,power=0,binding=0,mode=0;
     bool operator==(const Source&)const=default;
 };
+inline constexpr std::uint64_t InputSilenceLimitMs=400;
 struct Frame {
     XINPUT_GAMEPAD pad{};Source source{};
     std::uint64_t tick=0,lease=0;bool live=false;std::uint64_t sourceSerial=0,motionUs=0;
     std::uint64_t motionTime() const noexcept {return motionUs?motionUs:tick*1000;}
+    bool fresh(std::uint64_t now) const noexcept {return now>=tick&&now-tick<=100;}
 };
 struct Event { enum Kind { Down, Up, Move, Wheel, OpenKeyboard, Pulse } kind; int action=0,x=0,y=0; };
 
@@ -163,8 +165,8 @@ public:
         if(!armed_||!pointerProven_||failed_||!haveSource_)return {};
         return PointerContinuation{source_,sourceSerial_,handoffStartedAt_};
     }
-    // Only motion survives focus transfer. A button or non-pointer stick
-    // already held at the transfer must never act on the new window.
+    // Only motion survives a qualified interruption. Held actions wait for
+    // a fresh neutral observation before they can act again.
     void resumePointer(const PointerContinuation& continuation,std::uint64_t handoffStartedAt) noexcept {
         source_=continuation.source;sourceSerial_=continuation.serial;
         armed_=haveSource_=awaitDigitalNeutral_=true;failed_=false;
