@@ -107,23 +107,29 @@ struct SampleCadence {
     template<class MotionClock>
     Admission inspect(Frame& f,std::uint64_t session,int deadzone,MotionClock readMotion) const noexcept {
         const auto buttons=f.live?digital(f.pad):0;
-        const bool stick=f.live&&analog(f.pad,deadzone);
+        const auto sticks=stickMask(f,deadzone);
         const bool edge=session!=session_||f.lease!=lease_||f.live!=live_||f.source!=source_||
-            f.sourceSerial!=sourceSerial_||buttons!=buttons_||stick!=stick_;
+            f.sourceSerial!=sourceSerial_||buttons!=buttons_||sticks!=sticks_;
         // Every delivered live frame shares the same clock; unchanged neutral/buttons need no timestamp.
-        f.motionUs=f.live&&(edge||stick)?readMotion():0;
+        f.motionUs=f.live&&(edge||sticks)?readMotion():0;
         const auto time=f.motionTime();
-        return {edge,edge||(stick&&time>=tick_&&time-tick_>=analogIntervalUs),buttons!=0||stick};
+        return {edge,edge||(sticks&&time>=tick_&&time-tick_>=analogIntervalUs),buttons!=0||sticks!=0};
     }
     void accepted(const Frame& f,std::uint64_t session,int deadzone) noexcept {
         session_=session;lease_=f.lease;tick_=f.motionTime();source_=f.source;sourceSerial_=f.sourceSerial;live_=f.live;
-        buttons_=f.live?digital(f.pad):0;stick_=f.live&&analog(f.pad,deadzone);
+        buttons_=f.live?digital(f.pad):0;sticks_=stickMask(f,deadzone);
     }
 private:
+    // Each stick has its own neutral gate when resuming an interrupted gesture.
+    static unsigned stickMask(const Frame& f,int deadzone) noexcept {
+        return f.live?static_cast<unsigned>(outside(f.pad.sThumbLX,f.pad.sThumbLY,deadzone))|
+            (static_cast<unsigned>(outside(f.pad.sThumbRX,f.pad.sThumbRY,deadzone))<<1):0;
+    }
     std::uint64_t session_=0,lease_=0,tick_=0,sourceSerial_=0;
     Source source_{};
     std::uint32_t buttons_=0;
-    bool live_=false,stick_=false;
+    unsigned sticks_=0;
+    bool live_=false;
 };
 
 // The sampler and policy worker share the mailbox lock. Preserve digital,

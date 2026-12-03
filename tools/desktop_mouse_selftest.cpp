@@ -56,6 +56,20 @@ int main(int argc,char** argv){
     preciseTime+=8000;
     verify(precise.inspect(sameTick,1,joy.deadzone,readPrecise).queue&&sameTick.motionUs==preciseTime,
         "analog step arrives in 16 ms on the same clock even if the coarse tick does not advance");
+    for(const auto centering:{&XINPUT_GAMEPAD::sThumbLX,&XINPUT_GAMEPAD::sThumbRX}){
+        SampleCadence dual;
+        Frame sample{{},{12,1,Xbox},200,1,true};
+        sample.pad.sThumbLX=sample.pad.sThumbRX=25000;
+        const auto clock=[&]{return sample.tick*1000;};
+        verify(dual.inspect(sample,1,joy.deadzone,clock).edge,"two deflected sticks establish the initial edges");
+        dual.accepted(sample,1,joy.deadzone);
+        sample.tick+=4;sample.pad.*centering=0;
+        const auto neutral=dual.inspect(sample,1,joy.deadzone,clock);
+        verify(neutral.edge&&neutral.queue&&neutral.active,"a single stick centers even while the other stays active");
+        dual.accepted(sample,1,joy.deadzone);
+        sample.tick+=4;sample.pad.*centering=25000;
+        verify(dual.inspect(sample,1,joy.deadzone,clock).edge,"the same stick reactivates within the pacing interval");
+    }
     input.pad.sThumbLX=0;
     verify(accept(1).edge&&accept(2).edge,"analog neutral and renewed session both queue");
     ++input.lease;

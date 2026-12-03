@@ -875,9 +875,19 @@ int main(){
                 gap==SameSource?"fresh held stick resumes after a stale sample without replaying click or wheel":
                 "a stale neutral, remap, expired allowance or safety revocation cannot carry the gesture");
             if(gap==SameSource){
+                // Center the scroll stick while the pointer stick is still
+                // moving. Both edges arrive before the next paced sample.
+                g_xinputPads[1].sThumbRY=0;modeledTick+=4;read(2);
+                g_xinputPads[1].sThumbRY=32767;modeledTick+=4;read(2);
+                desktopMousePump();
+                for(int i=0;i<10;++i)step();
+                verify(injected.size()>delivered+1&&std::all_of(injected.begin()+delivered+1,injected.end(),
+                    [](const Event& e){return e.kind==Event::Wheel&&e.action==0;}),
+                    "a short scroll-stick neutral re-arms scroll without re-centering the pointer stick or replaying buttons");
+                const auto beforeNewClick=injected.size();
                 g_xinputPads[1].wButtons=0;g_xinputPads[1].sThumbRY=0;step();
                 g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;step();
-                verify(injected.size()==delivered+2&&injected.back().kind==Event::Down&&injected.back().action==RightClick,
+                verify(injected.size()==beforeNewClick+1&&injected.back().kind==Event::Down&&injected.back().action==RightClick,
                     "a new click works once X has been physically released, without centering the pointer stick");
             }
             desktopMouseDisarm();
