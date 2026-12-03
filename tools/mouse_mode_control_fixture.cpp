@@ -56,21 +56,26 @@ static HRESULT gamebarMouseGet(bool& value){++reads;value=SUCCEEDED(gamebarHr)&&
 static HRESULT gamebarMouseDisable(bool& actual){++writes;++gamebarStops;if(gamebarSetFails){actual=gamebarOn;return E_FAIL;}gamebarOn=actual=false;return S_OK;}
 static bool g_summonEnabled=true,g_bDoubleMinimize=true,g_startDoubleF7=false,g_tdpShortcut=true,g_fpsShortcut=true,g_killGame=true,g_openKeyboard=true,g_returnDesktop=true,g_mouseToggle=true;
 static json savedGamepad=json::object();
-static std::atomic<bool> g_legacyGamebarMouseRetirement{false},g_desktopMouseFeeding{false};
+static std::atomic<bool> g_legacyGamebarMouseRetirement{false},g_desktopMouseFeeding{false},g_desktopMouseBackendSelected{false};
 static std::atomic<std::uint64_t> g_desktopMouseArmedAt{0},g_desktopMouseFeedSession{0};
 static std::atomic<int> g_desktopMouseDeadzone{22};
 static bool g_desktopMouseOwnsJoyHandoff=false;
 static struct FixtureProfile {int deadzone=22;} g_desktopMouseProfile,g_desktopMouseActiveProfile;
 namespace ymcc::sleeppower {struct SharedPowerV1 {};}
 static ymcc::sleeppower::SharedPowerV1 g_desktopMousePower;
-static struct Cancellation {explicit operator bool()const{return true;}bool cancelled()const{return false;}} g_desktopMousePowerCancellation;
-static ymcc::mousePolicy::Context g_desktopMouseContext;
-static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&){return true;}
-static Cancellation observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1&){return {};}
-static auto mouseModeObserveForeground(){ymcc::mousePolicy::Context c{1,1,1,true,false,false};c.identityKnown=c.classificationKnown=c.desktopOnly=true;return c;}
+static struct Cancellation {bool revoked=false;explicit operator bool()const{return true;}bool cancelled()const{return revoked;}} g_desktopMousePowerCancellation;
+static bool powerAvailable=true,powerRevoked=false,desktopCurrent=true,releaseSucceeds=true;
+static auto qualifiedDesktop(){ymcc::mousePolicy::Context c{1,1,1,true,false,false};c.identityKnown=c.classificationKnown=c.desktopOnly=true;return c;}
+static ymcc::mousePolicy::Context g_desktopMouseContext,observedDesktop=qualifiedDesktop();
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&){return powerAvailable;}
+static Cancellation observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1&){return {powerRevoked};}
+static auto mouseModeObserveForeground(){return observedDesktop;}
+// Focus continuation itself is covered by desktop_mouse_production_selftest.
+static unsigned g_desktopMouseFocusResume=0,resumedPointer=0;
+static void desktopMouseResumePointer(unsigned resume,ULONGLONG){resumedPointer=resume;}
 static void desktopMouseBoundary(){}
-static bool desktopMouseDisarm(){g_desktopMouseFeeding=false;return true;}
-static bool desktopMouseCurrent(){return true;}
+static bool desktopMouseDisarm(){g_desktopMouseFeeding=false;g_desktopMouseFocusResume=0;return releaseSucceeds;}
+static bool desktopMouseCurrent(){return desktopCurrent;}
 static void desktopMouseLoadProfileLocked(){}
 static bool ymSettingsPatchSection(const char*,const json& patch){
  ++saves;
@@ -90,7 +95,8 @@ static std::shared_ptr<const json> ymSettingsSectionView(const char* section) {
     return std::make_shared<const json>(ymSettingsSection(section));
 }
 static void gamepadSerialPostEvent(const std::string&,const json& value){lastEvent=value;}
-static void ipc_emit(const std::string&,const json& value){lastFeedback=value;}
+static bool gamepadSerialTryPostEvent(const std::string&,const json& value,unsigned long long,unsigned long long){lastFeedback=value;return true;}
+static thread_local unsigned long long g_gamepadSerialActionPower=0;
 static unsigned long long currentPowerGeneration(){return 4;}
 static std::map<std::string,std::function<json(const json&)>> handlers;
 template<class F>static void ipc_on(const std::string& name,F callback){handlers[name]=callback;}
@@ -103,7 +109,7 @@ static const std::wstring YM_SETTINGS_FILE=L"owned-memory/yeman-settings.json";
 struct SettingsFileGuard {};
 static std::string ymSettingsReadRaw(const std::wstring&){return "{}";}
 static bool ymSettingsWriteDocumentUnlocked(const std::string&,long long*,const json*,json*,bool,long long,bool*,bool*,bool){throw std::runtime_error("boot storage is outside lower ordinary-provider fixture");}
-struct GamepadSerialEvent {struct ConfigurationWrite {explicit ConfigurationWrite(bool){}};};
+namespace ymcc::gyro_telemetry {struct Record;}
 static json mouseModeGetState();
 static json mousePolicyGet();
 static json mousePolicySet(const std::string& mode,bool=false,const std::function<bool()>& valid={},const json* bootContext=nullptr){if(bootContext)throw std::runtime_error("boot scheduling requires actual Runtime fixture");if(valid&&!valid())return mouseModeRequestExpired();return mouseModeApplyState(mode=="on",valid);}
@@ -120,7 +126,9 @@ static void reset(){
  g_mousePolicy.receipt=json::object();
  savedGamepad=json::object();g_mousePolicyMode=2;
  g_legacyGamebarMouseRetirement=false;g_desktopMouseFeeding=false;g_desktopMouseOwnsJoyHandoff=false;
- g_mouseBackend="joyxoff";g_inputHostBuildPersona.clear();g_inputHostBoundPersona="xbox";requestedPersona="xbox";
+ selectMouseBackendLocked("joyxoff");g_inputHostBuildPersona.clear();g_inputHostBoundPersona="xbox";requestedPersona="xbox";
+ observedDesktop=qualifiedDesktop();powerAvailable=desktopCurrent=releaseSucceeds=true;powerRevoked=false;
+ g_desktopMouseFocusResume=resumedPointer=0;g_desktopMouseFeedSession=0;
  requestedEnabled=true;joyRunning=false;joyKnown=true;joyAvailable=true;gamebarOn=false;g_machineIdentity.family=YmccFamily::Unknown;
  joyStartFails=joyStopFails=gamebarSetFails=switchToSdOnStart=settingsWriteFails=false;gamebarHr=S_OK;
  readbackAdmissions=joyReadCount=joyUnknownAt=0; reads=writes=joyStarts=joyStops=gamebarStarts=gamebarStops=saves=0;lastEvent=lastFeedback=json::object();
@@ -180,6 +188,34 @@ int main(){try{
  reset();gamebarOn=g_legacyGamebarMouseRetirement=true;gamebarSetFails=true;state=mouseModeApplyState(true);need(!state.value("ok",true)&&joyStarts==0&&gamebarOn&&g_legacyGamebarMouseRetirement,"failed-gamebar-stop-prevents-joy-start");
  reset();g_mouseBackend="ymcc";joyRunning=true;joyStopFails=true;state=mouseModeApplyState(true);need(!state.value("ok",true)&&!g_desktopMouseFeeding,"failed-joy-stop-prevents-ymcc-start");
  reset();g_mouseBackend="ymcc";joyRunning=true;state=mouseModeApplyState(true);need(state.value("ok",false)&&!joyRunning&&g_desktopMouseFeeding&&joyStops==1,"confirmed-provider-handoff");
+ enum class Blocker {Game,Overlay,NonDesktop,PowerUnavailable,PowerRevoked,StaleDesktop,ReleasePending};
+ for(const int decisionMode:{1,2}){
+  for(const auto [blocker,reason]:std::initializer_list<std::pair<Blocker,const char*>>{
+      {Blocker::Game,"ymcc-cannot-resume-while-a-game-runs"},
+      {Blocker::Overlay,"ymcc-cannot-resume-over-its-overlay"},
+      {Blocker::NonDesktop,"ymcc-cannot-resume-over-an-unqualified-window"},
+      {Blocker::PowerUnavailable,"ymcc-cannot-resume-without-shared-power"},
+      {Blocker::PowerRevoked,"ymcc-cannot-resume-on-revoked-power"},
+      {Blocker::StaleDesktop,"ymcc-cannot-resume-after-desktop-proof-retires"},
+      {Blocker::ReleasePending,"ymcc-cannot-resume-while-an-old-button-release-is-pending"}}){
+   reset();selectMouseBackendLocked("ymcc");g_mousePolicyMode=decisionMode;
+   switch(blocker){
+    case Blocker::Game: observedDesktop.gameRunning=true;break;
+    case Blocker::Overlay: observedDesktop.ymcc=true;break;
+    case Blocker::NonDesktop: observedDesktop.desktop=false;break;
+    case Blocker::PowerUnavailable: powerAvailable=false;break;
+    case Blocker::PowerRevoked: powerRevoked=true;break;
+    case Blocker::StaleDesktop: desktopCurrent=false;break;
+    case Blocker::ReleasePending: releaseSucceeds=false;break;
+   }
+   g_desktopMouseFocusResume=7;state=mouseModeApplyState(true);
+   need(!state.value("ok",true)&&!g_desktopMouseFeeding&&g_desktopMouseFeedSession==0&&resumedPointer==0,reason);
+  }
+  reset();selectMouseBackendLocked("ymcc");g_mousePolicyMode=decisionMode;g_desktopMouseFocusResume=7;
+  state=mouseModeApplyState(true);
+  need(state.value("ok",false)&&g_desktopMouseFeeding&&g_desktopMouseFeedSession==1&&resumedPointer==7&&g_desktopMouseFocusResume==0,
+      "desktop-provider-hands-the-old-pointer-proof-to-resume-only-after-new-admission");
+ }
  reset();g_legacyGamebarMouseRetirement=true;gamebarHr=E_ACCESSDENIED;state=mouseModeApplyState(true);need(!state.value("ok",true)&&writes==0,"unreadable-provider-no-write");
  reset();g_legacyGamebarMouseRetirement=true;gamebarHr=REGDB_E_CLASSNOTREG;state=mouseModeApplyState(true);need(state.value("ok",false)&&joyRunning,"absent-microsoft-component-allows-joy");
  reset();g_mouseBackend="ymcc";g_legacyGamebarMouseRetirement=true;gamebarHr=REGDB_E_CLASSNOTREG;state=mouseModeApplyState(true);need(state.value("ok",false)&&g_desktopMouseFeeding&&writes==0,"native-mouse-never-requires-the-old-component");
