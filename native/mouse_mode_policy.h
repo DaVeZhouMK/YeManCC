@@ -16,6 +16,7 @@ enum class Mode { Off, Auto, On };
 enum class ModeChange { Direct, Cycle, Toggle };
 inline constexpr int ForegroundTransientGraceMs=250;
 inline constexpr unsigned ReleaseRetryInitialMs=1000,ReleaseRetryMaxMs=30000;
+inline constexpr unsigned LegacyRetirementRetryInitialMs=1000,LegacyRetirementRetryLimit=3;
 inline constexpr std::uint64_t DesktopGameProofMaxAgeMs=30000;
 // Fields from the shared game owner's exhausted-inventory observation, not
 // its positive target identity or publication heartbeat.
@@ -137,8 +138,11 @@ class Runtime {
   bool focusRetry=false;
   bool releasePending=false;unsigned releaseDelay=ReleaseRetryInitialMs;Json releaseReceipt=Json::object();
   std::chrono::steady_clock::time_point releaseDue{};
+   unsigned migrationRetries=0;
+   std::chrono::steady_clock::time_point migrationDue{};
   const auto retryNow=[&]{return deps.now?deps.now():std::chrono::steady_clock::now();};
   const auto clearRelease=[&]{releasePending=false;releaseDelay=ReleaseRetryInitialMs;releaseReceipt=Json::object();};
+   const auto clearMigration=[&]{migrationRetries=0;migrationDue={};};
   std::chrono::steady_clock::time_point unknownSince{};
   auto nextPeriodic=std::chrono::steady_clock::now()+std::chrono::seconds(1);
   while(!stopping.load()){
@@ -196,13 +200,19 @@ class Runtime {
    const bool providerChanged=releasePending&&!context.steam&&!releaseReceipt.value("backend",std::string{}).empty()&&
      deps.retainConfirmedState&&!deps.retainConfirmedState(releaseReceipt);
    if(refresh||first||context!=previous||m!=priorMode||providerChanged){if(providerChanged)first=true;clearRelease();}
+   // Only the unconfirmed legacy cleanup can defer a desktop enable. Reuse
+   // the existing policy cadence; never spin or carry it to another owner.
+   // Switching away from YMCC changes Context::desktopOnly.
+   if(refresh||context!=previous||m!=priorMode)clearMigration();
+   const bool migrationPending=migrationDue!=std::chrono::steady_clock::time_point{};
+   if(migrationPending&&retryNow()<migrationDue){std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;}
    if(releasePending&&retryNow()<releaseDue){std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;}
-   if(!refresh&&!first&&!focusRetry&&context==previous&&m==priorMode&&!releasePending){std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;}
+   if(!refresh&&!first&&!focusRetry&&context==previous&&m==priorMode&&!releasePending&&!migrationPending){std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;}
    first=false;focusRetry=false;previous=context;priorMode=m;
    // Only enable after the same desktop identity remains stable. Off is immediate.
    const auto d=decide(m,context);
    const auto expired=[&](Json result=Json::object()){
-    guard->expired.store(true);clearRelease();confirmedState=Json::object();
+    guard->expired.store(true);clearRelease();clearMigration();confirmedState=Json::object();
     const bool observed=result.contains("verification");
     if(result.empty())result={{"on",false},{"stateKnown",false},{"controlAllowed",true}};
     result["backendReadbackFresh"]=observed;if(!observed)result.erase("backendObservedAt");
@@ -229,6 +239,7 @@ class Runtime {
    }
    if(retain){
     if(revision.load()!=rev){first=true;wake();continue;}
+     clearMigration();
     auto retained=confirmedState;retained["backendReadbackFresh"]=false;
     if(rebound){
      if(!retained.value("on",false))retained.erase("backendObservedAt");
@@ -258,7 +269,10 @@ class Runtime {
    if(!stillCurrent){first=true;wake();continue;}
    // Anchor backoff to the completed IO, before observers can delay delivery.
    const bool retryRelease=!d.on&&!knownOff(result)&&!(context.steam&&result.value("ok",false)&&!result.value("on",false));
-   const auto completedAt=retryRelease?retryNow():std::chrono::steady_clock::time_point{};
+   const bool retryMigration=d.on&&context.desktopOnly&&!result.value("ok",false)&&!result.value("on",true)&&
+     result.value("backend",std::string{})=="ymcc"&&result.value("reason",std::string{})=="legacy_mouse_retirement_failed"&&
+     migrationRetries<LegacyRetirementRetryLimit;
+   const auto completedAt=retryRelease||retryMigration?retryNow():std::chrono::steady_clock::time_point{};
    const auto publishedEpoch=publish(result,m,context,rev,d,readEpoch);
    if(!publishedEpoch){first=true;wake();continue;}
    // An OFF receipt while waiting for desktop ownership is not a completed
@@ -273,8 +287,8 @@ class Runtime {
     releasePending=true;releaseReceipt=result;releaseDue=completedAt+std::chrono::milliseconds(releaseDelay);
     releaseDelay=releaseDelay>=ReleaseRetryMaxMs/2?ReleaseRetryMaxMs:releaseDelay*2;
    }else clearRelease();
-   // Keep the epoch fence and confirmed-state reuse. Only the outstanding
-   // release above may bypass the unchanged-context shortcut after backoff.
+   if(retryMigration)migrationDue=completedAt+std::chrono::milliseconds(LegacyRetirementRetryInitialMs<<migrationRetries++);
+   else migrationDue={};
    {std::lock_guard lock(mx);if(backendEpoch.load()==publishedEpoch){
     confirmedStateEpoch=publishedEpoch;
     confirmedState=!context.steam&&confirmedReceipt(result)?last:Json::object();

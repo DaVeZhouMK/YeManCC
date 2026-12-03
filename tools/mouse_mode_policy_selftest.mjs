@@ -18,7 +18,7 @@ for(const variant of variants){
  if(variant==='old-desktop-only')header=header.replace('if(c.identityKnown&&!c.foregroundImage.empty())return {true,"desktop","non_game_foreground"};','/* old desktop-only admission */');
  if(variant==='category-guards-removed')header=header.replace(/^( if\(c\.(?:emulator|gameLibrary)\)return [^\n]+)$/gm,'');
  const mutate=(before,after)=>{assert.equal(header.split(before).length,2,'Missing or ambiguous mutation anchor: '+variant);header=header.replace(before,after);};
- if(variant==='release-retry-disabled')mutate('if(!refresh&&!first&&!focusRetry&&context==previous&&m==priorMode&&!releasePending)','if(!refresh&&!first&&!focusRetry&&context==previous&&m==priorMode)');
+ if(variant==='release-retry-disabled')mutate('if(!refresh&&!first&&!focusRetry&&context==previous&&m==priorMode&&!releasePending&&!migrationPending)','if(!refresh&&!first&&!focusRetry&&context==previous&&m==priorMode&&!migrationPending)');
  if(variant==='release-retry-no-backoff')mutate('if(releasePending&&retryNow()<releaseDue)','if(false)');
  if(variant==='release-retry-no-context-check')mutate('if(!current()||backendEpoch.load()!=readEpoch)','if(backendEpoch.load()!=readEpoch)');
  if(variant==='desktop-focus-disabled')mutate('deps.desktopFocus(context,focusCurrent)','FocusRebind::Rejected');

@@ -16,6 +16,7 @@
 #include "mouse_mode_policy.h"
 #include "mouse_mode_application_rules.h"
 #include "input_shortcut_toggle.h"
+#include "ymcc_desktop_mouse.h"
 using json=nlohmann::json;
 static std::mutex g_gamepadSettingsMx,g_inputHostPersonaMx,g_mouseModeMx;
 static std::string g_mouseBackend="joyxoff",g_inputHostBuildPersona,g_inputHostBoundPersona="xbox",requestedPersona="xbox";
@@ -59,9 +60,9 @@ static json savedGamepad=json::object();
 static std::atomic<bool> g_legacyGamebarMouseRetirement{false},g_desktopMouseFeeding{false},g_desktopMouseBackendSelected{false};
 static void desktopMouseScheduleCursorHook() noexcept {}
 static std::atomic<std::uint64_t> g_desktopMouseArmedAt{0},g_desktopMouseFeedSession{0};
-static std::atomic<int> g_desktopMouseDeadzone{22};
+static std::atomic<ymcc::desktopMouse::StickInterest> g_desktopMouseStickInterest{};
 static bool g_desktopMouseOwnsJoyHandoff=false;
-static struct FixtureProfile {int deadzone=22;} g_desktopMouseProfile,g_desktopMouseActiveProfile;
+static ymcc::desktopMouse::Profile g_desktopMouseProfile,g_desktopMouseActiveProfile;
 namespace ymcc::sleeppower {struct SharedPowerV1 {};}
 static ymcc::sleeppower::SharedPowerV1 g_desktopMousePower;
 static struct Cancellation {bool revoked=false;explicit operator bool()const{return true;}bool cancelled()const{return revoked;}} g_desktopMousePowerCancellation;
@@ -144,6 +145,12 @@ int main(){try{
  reset();model=mouseModeSetBackend("gamebar");need(!model.value("ok",true)&&reads==0&&writes==0&&saves==0,"retired-microsoft-selection-rejected-before-io");
  reset();g_mouseBackend="ymcc";g_legacyGamebarMouseRetirement=true;gamebarOn=true;model=mouseModeApplyState(false);
  need(model.value("ok",false)&&!gamebarOn&&gamebarStops==1&&!g_legacyGamebarMouseRetirement&&savedGamepad["mouseBackend"]=="ymcc","legacy-off-retires-and-saves-only-ymcc");
+ reset();g_mouseBackend="ymcc";g_legacyGamebarMouseRetirement=gamebarOn=gamebarSetFails=true;model=mousePolicyRelease();
+ need(!model.value("ok",true)&&!model.value("stateKnown",true)&&gamebarOn,"lifecycle-failed-retirement-stays-unknown");
+ gamebarSetFails=false;model=mousePolicyRelease();
+ need(model.value("ok",false)&&model.value("stateKnown",false)&&!model.value("on",true)&&!gamebarOn,"lifecycle-release-reads-off-after-retiring-legacy-mapping");
+ reset();g_mouseBackend="ymcc";g_legacyGamebarMouseRetirement=gamebarOn=true;requestedPersona="steamdeck";model=mousePolicyRelease();
+ need(model.value("ok",false)&&!model.value("stateKnown",true)&&model.value("provider",std::string{})=="steam"&&!gamebarOn,"lifecycle-release-cannot-claim-steam-state-known");
  reset();savedGamepad={{"mouseBackend","gamebar"},{"mouseMode","on"},{"otherUserSetting",71}};
  gamebarOn=true;summonLoad();
  need(savedGamepad["mouseBackend"]=="gamebar"&&g_mouseBackend=="ymcc"&&g_legacyGamebarMouseRetirement,"load-backfill-preserves-retirement-marker");

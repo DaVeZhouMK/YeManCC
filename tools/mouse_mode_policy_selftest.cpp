@@ -83,16 +83,27 @@ struct ReleaseRetryFixture {
  std::mutex mx;Context foreground{1,10,100,true,false,false};
  std::atomic<bool> active{false},fails{false},known{true},closeDespiteFailure{false},failEnable{false},throwsClose{false};
  std::atomic<unsigned> enables{0},closes{0},releases{0},published{0},changeOnObservation{0};
+ std::atomic<unsigned> legacyFailures{0};
+ std::atomic<bool> ymccDesktopOnly{false};
  std::atomic<int> provider{0};std::atomic<std::uint64_t> nowMs{0},injectedSequence{0},publishedSequence{0};
  std::atomic<bool> injectReadback{false},stalePublished{false},changeDuringClose{false},modeDuringClose{false};
  Runtime runtime;
  static Context desktop(){return Context{1,10,100,true,false,false};}
  static Context game(){auto c=Context{2,20,200,false,false,false};c.game=true;c.identityKnown=true;c.foregroundImage="c:/games/title.exe";return c;}
- Json receipt(bool ok){return {{"ok",ok},{"on",known.load()&&active.load()},{"stateKnown",known.load()},{"controlAllowed",true},{"provider","ymcc"},{"backend",provider.load()?"gamebar":"joyxoff"},{"error",ok?"":"close unavailable"}};}
+ const char* backend()const{return ymccDesktopOnly.load()?"ymcc":provider.load()?"gamebar":"joyxoff";}
+ Json receipt(bool ok){return {{"ok",ok},{"on",known.load()&&active.load()},{"stateKnown",known.load()},{"controlAllowed",true},{"provider","ymcc"},{"backend",backend()},{"error",ok?"":"close unavailable"}};}
  ReleaseRetryFixture(){
-  runtime.start({[&]{std::lock_guard lock(mx);if(changeOnObservation.load()&&changeOnObservation.fetch_sub(1)==1)foreground=desktop();return foreground;},
+  runtime.start({[&]{std::lock_guard lock(mx);if(changeOnObservation.load()&&changeOnObservation.fetch_sub(1)==1)foreground=desktop();
+    auto c=foreground;if(ymccDesktopOnly.load()){c.desktopOnly=true;c.identityKnown=c.classificationKnown=true;}return c;},
    [&](bool on,const std::function<bool()>& valid){
-    if(on){++enables;if(!failEnable.load()&&valid&&valid())active=true;return receipt(!failEnable.load());}
+    if(on){
+     ++enables;
+     if(legacyFailures.load()){
+      --legacyFailures;auto result=receipt(false);result["stateKnown"]=false;result["reason"]="legacy_mouse_retirement_failed";return result;
+     }
+     if(!failEnable.load()&&valid&&valid())active=true;
+     return receipt(!failEnable.load());
+    }
     ++closes;if(throwsClose.load())throw std::runtime_error("provider unavailable");if(!fails.load()||closeDespiteFailure.load())active=false;
     auto result=receipt(!fails.load());
     if(injectReadback.exchange(false)){
@@ -104,7 +115,7 @@ struct ReleaseRetryFixture {
     return result;
    },[&]{++releases;if(!fails.load())active=false;return Json{{"ok",!fails.load()},{"on",false},{"stateKnown",false},{"provider","steam"},{"controlAllowed",false}};},
    [&](const Json& result){++published;if(injectedSequence.load()&&result.value("backend",std::string{})=="joyxoff")stalePublished=true;publishedSequence=result.at("sequence").get<std::uint64_t>();},
-   [&](const Json& result){return result.value("backend",std::string{})==(provider.load()?"gamebar":"joyxoff");},
+   [&](const Json& result){return result.value("backend",std::string{})==backend();},
    [&]{return std::chrono::steady_clock::time_point{std::chrono::milliseconds(nowMs.load())};}},Mode::Off);
   need(runtime.set(Mode::Auto).value("on",false),"release-retry-desktop-auto-starts");
   settle();
@@ -200,6 +211,45 @@ static void releaseRetryCases(const std::string& scenario={}){
   f.move(ReleaseRetryFixture::desktop());f.fails=true;f.move(ReleaseRetryFixture::game());const auto beforeRead=f.closes.load();f.active=false;f.runtime.acceptBackendReadback(f.receipt(true));f.tick(2000000);
   need(f.closes.load()==beforeRead&&!f.active.load(),"release-retry-new-physical-off-readback-clears-pending");
   releaseRetryScenarios.push_back("readback-epoch-fence");
+ }
+ if(selected("legacy-retirement-stable-desktop")){
+  ReleaseRetryFixture f;f.runtime.set(Mode::Off);f.ymccDesktopOnly=true;f.legacyFailures=1;
+  const auto first=f.runtime.set(Mode::On);const auto calls=f.enables.load();
+  need(!f.active.load()&&!first.value("stateKnown",true)&&first.value("reason",std::string{})=="legacy_mouse_retirement_failed","legacy-retry-initial-failure-is-closed");
+  for(unsigned i=0;i<8;++i)f.tick(999);
+  need(f.enables.load()==calls&&!f.active.load(),"legacy-retry-events-cannot-accelerate-backoff");
+  f.nowMs=1000;
+  need(until([&]{return f.runtime.state().value("on",false)&&f.active.load();}),"legacy-retry-recovers-without-desktop-change-or-request");
+  const auto seq=f.runtime.state().at("sequence");f.tick(999999);
+  need(f.enables.load()==calls+1&&f.runtime.state().at("sequence")==seq,"legacy-retry-success-is-silent");
+  releaseRetryScenarios.push_back("legacy-retirement-stable-desktop");
+ }
+ if(selected("legacy-retirement-budget-and-authority")){
+  std::atomic<bool> owned{true};
+  ReleaseRetryFixture f;f.runtime.set(Mode::Off);f.ymccDesktopOnly=true;f.legacyFailures=20;
+  f.runtime.set(Mode::On);const auto calls=f.enables.load();
+  for(const auto at:{1000u,3000u,7000u}){
+   const auto before=f.enables.load();f.tick(at-1);
+   need(f.enables.load()==before,"legacy-retry-respects-each-backoff");f.tick(at);
+   need(f.enables.load()==before+1&&!f.active.load(),"legacy-retry-failed-attempt-stays-off");
+  }
+  f.tick(999999);need(f.enables.load()==calls+3,"legacy-retry-stops-after-three-attempts");
+  f.runtime.set(Mode::Auto);
+  f.move(ReleaseRetryFixture::game());const auto afterGame=f.enables.load();
+  f.tick(1499999);
+  need(f.enables.load()==afterGame&&!f.active.load()&&f.runtime.state().value("scene",std::string{})=="game","legacy-retry-cannot-replay-into-game");
+  f.move(ReleaseRetryFixture::desktop());
+  auto steam=ReleaseRetryFixture::desktop();steam.steam=true;f.move(steam);const auto afterSteam=f.enables.load();
+  f.tick(1999999);
+  need(f.enables.load()==afterSteam&&!f.active.load()&&f.runtime.state().value("provider",std::string{})=="steam","legacy-retry-cannot-replay-into-steam");
+  f.move(ReleaseRetryFixture::desktop());
+  const auto guarded=f.runtime.request(Mode::On,[&]{return owned.load();});
+  f.runtime.wait(Mode::On,guarded);const auto afterGuard=f.enables.load();owned=false;
+  f.tick(2000999);f.tick(2999999);
+  need(f.enables.load()==afterGuard&&!f.active.load()&&f.runtime.state().value("reason",std::string{})=="boot_request_expired","legacy-retry-revalidates-boot-owner");
+  f.legacyFailures=0;f.runtime.set(Mode::On);
+  need(f.active.load()&&f.enables.load()==afterGuard+1,"legacy-retry-new-explicit-owner-can-recover");
+  releaseRetryScenarios.push_back("legacy-retirement-budget-and-authority");
  }
  if(releaseRetryScenarios.empty())throw std::runtime_error("unknown-mouse-policy-selection");
 }
