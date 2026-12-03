@@ -69521,6 +69521,8 @@ static bool g_desktopMouseInputActive=false; // policy worker
 static bool g_desktopMouseOwnsJoyHandoff=false; // provider operation mutex
 static std::atomic<std::uint64_t> g_desktopMouseLastHeldSeen{0};
 static std::atomic<ULONGLONG> g_desktopMouseSummonUntil{0};
+static std::atomic<unsigned> g_desktopMouseGameLaunches{0};
+static std::atomic<ULONGLONG> g_desktopMouseGameProofAfterLaunch{0};
 static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
 static std::atomic<bool> g_desktopMouseCursorEvents{false};
 
@@ -69601,12 +69603,57 @@ static bool desktopMouseDisarm() {
 
 static bool desktopMouseGameClear(const NativeGameValveSnapshot* snapshot,ULONGLONG now,
                                   std::uint64_t rules,std::uint64_t power,std::uint64_t inventory) noexcept {
-    if(!snapshot)return false;
+    if(!snapshot||g_desktopMouseGameLaunches.load(std::memory_order_acquire))return false;
+    const auto after=g_desktopMouseGameProofAfterLaunch.load(std::memory_order_acquire);
+    if(after&&snapshot->qualificationObservedAt<=after)return false;
     using ymcc::mousePolicy::EmptyGameProof;
     const EmptyGameProof proof{snapshot->generation,snapshot->qualificationObservedAt,snapshot->qualificationRulesEpoch,
         snapshot->qualificationPower,snapshot->qualificationInventory,
         snapshot->discoveryState==NativeGameDiscoveryState::Complete,snapshot->game.pid!=0};
     return proof.current(now,rules,power,inventory);
+}
+
+static bool desktopMouseBeforeExecutableLaunch(const std::wstring& path) {
+    if(_wcsicmp(fspath::path(path).extension().c_str(),L".exe")!=0||mouseModeSelectedBackend()!="ymcc")return false;
+    const auto name=sgBaseName(path);
+    if(name.empty())return false;
+    {
+        std::unique_lock lock(g_gameRulesMx,std::try_to_lock);
+        if(lock.owns_lock()&&g_gameRulesSnapshotInitialized&&!g_gameRulesEpochExhausted&&
+           g_gameRulesSnapshot&&g_gameRulesSnapshot->known){
+            const auto& rules=*g_gameRulesSnapshot;
+            const bool white=sgNameExcludedBy(name,rules.whitelist);
+            if(!white&&(nativeMonitorExcluded(name)||sgNameExcludedBy(name,rules.excludes)||
+                        !nativeIsConfiguredGameExe(name,rules.configured)))return false;
+        }
+    }
+    // A launch with rules in transition is not proof of an ordinary application.
+    g_desktopMouseGameLaunches.fetch_add(1,std::memory_order_acq_rel);
+    desktopMouseBoundary();
+    g_mousePolicy.wake();
+    return true;
+}
+
+static void desktopMouseFinishExecutableLaunch(bool submitted) noexcept {
+    if(submitted){
+        const auto now=GetTickCount64();
+        auto previous=g_desktopMouseGameProofAfterLaunch.load(std::memory_order_relaxed);
+        while(previous<now&&!g_desktopMouseGameProofAfterLaunch.compare_exchange_weak(
+              previous,now,std::memory_order_release,std::memory_order_relaxed)){}
+    }
+    // Publish the proof cutoff before the last in-flight request releases the gate.
+    g_desktopMouseGameLaunches.fetch_sub(1,std::memory_order_acq_rel);
+    g_mousePolicy.wake();
+}
+
+static INT_PTR desktopMouseWithExecutableLaunch(const std::wstring& path,const std::function<INT_PTR()>& dispatch) {
+    struct LaunchExit {
+        bool active,submitted=false;
+        ~LaunchExit(){if(active)desktopMouseFinishExecutableLaunch(submitted);}
+    } launch{desktopMouseBeforeExecutableLaunch(path)};
+    const auto result=dispatch();
+    launch.submitted=result>32;
+    return result;
 }
 
 static void desktopMouseGameStartupHint(std::uint64_t rules,bool recognized) {
@@ -69639,7 +69686,8 @@ static bool desktopMouseSourceKnownAbsent(const ymcc::sleeppower::SharedPowerV1&
 static void desktopMouseRefreshGameProof(const ymcc::mousePolicy::Context& context,
                                         const NativeGameValveSnapshot* snapshot,bool clear,
                                         const ymcc::sleeppower::SharedPowerV1& power) {
-    if(!context.desktopOnly||!context.desktop||!context.powerReady||context.physicalDeck)return;
+    if(!context.desktopOnly||!context.desktop||!context.powerReady||context.physicalDeck||
+       g_desktopMouseGameLaunches.load(std::memory_order_acquire))return;
     // The UI may stop its game-status subscription while hidden. Borrow the
     // same reader and already-running IPC pool, only when its publication ages.
     constexpr ULONGLONG refreshAgeMs=2*ymcc::gameInventory::topologyIntervalMs;
@@ -86945,11 +86993,13 @@ static void reg_shell_app() {
             return true;
         }
         if(owner&&!owner())throw std::runtime_error("BOOT_STARTUP_REQUEST_EXPIRED");
-        auto ret = isDirectSteamShellTarget(program)
-            ? dispatchGenericSteamShell(nullptr,nullptr,U2W(program).c_str(),args.empty()?nullptr:args.c_str(),nullptr,SW_SHOWNORMAL,owner)
-            : (INT_PTR)ymcc::processEfficiency::shellExecute(nullptr, nullptr, U2W(program).c_str(),
-                                          args.empty() ? nullptr : args.c_str(),
-                                          nullptr, SW_SHOWNORMAL);
+        const auto executable=U2W(program);
+        const auto ret=desktopMouseWithExecutableLaunch(executable,[&]() -> INT_PTR {
+            return isDirectSteamShellTarget(program)
+                ? dispatchGenericSteamShell(nullptr,nullptr,executable.c_str(),args.empty()?nullptr:args.c_str(),nullptr,SW_SHOWNORMAL,owner)
+                : (INT_PTR)ymcc::processEfficiency::shellExecute(nullptr,nullptr,executable.c_str(),
+                                              args.empty()?nullptr:args.c_str(),nullptr,SW_SHOWNORMAL);
+        });
         if (ret <= 32) throw std::runtime_error("failed to execute program");
         return true;
     });

@@ -6,10 +6,14 @@ import { extract } from './fixtures/legion_motion_consumer/extract_main.mjs';
 const [out,source=path.join(import.meta.dirname,'../native/main.cpp')]=process.argv.slice(2);
 assert.ok(out,'Expected generated include path');
 const text=fs.readFileSync(source,'utf8');
-const functions=['desktopMouseBoundary','nativeValveStoreObservation','desktopMousePhysicalFrame','desktopMouseOfferInput','desktopMouseDisarm',
-  'desktopMouseGameClear','desktopMouseGameStartupHint','desktopMouseSourceKnownAbsent','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseCurrent','desktopMouseWindowPermitted','desktopMouseMenuApproach',
+const functions=['sgBaseName','sgNamePatternMatches','sgNameExcludedBy','nativeIsConfiguredGameExe',
+  'desktopMouseBoundary','nativeValveStoreObservation','desktopMousePhysicalFrame','desktopMouseOfferInput','desktopMouseDisarm',
+  'desktopMouseGameClear','desktopMouseBeforeExecutableLaunch','desktopMouseFinishExecutableLaunch','desktopMouseWithExecutableLaunch',
+  'desktopMouseGameStartupHint','desktopMouseSourceKnownAbsent','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseCurrent','desktopMouseWindowPermitted','desktopMouseMenuApproach',
   'desktopMouseSourceCurrent','desktopMouseCursorVisible','desktopMousePopup','desktopMouseDispatch','desktopMouseSilenceRemainingMs','desktopMouseDeadline','desktopMousePump'];
 const definitions=functions.map(name=>extract(text,name));
+const launchHandler=text.match(/ipc_on\("shell\.execute",[\s\S]+?\n    \}\);/)?.[0];
+assert.match(launchHandler??'',/desktopMouseWithExecutableLaunch\(executable,\[&\]\(\) -> INT_PTR \{\s*return isDirectSteamShellTarget\(program\)[\s\S]+?shellExecute\(/);
 const inventory=fs.readFileSync(path.join(path.dirname(source),'game_process_inventory.h'),'utf8');
 const revoke=extract(inventory,'invalidateIfCurrent');
 definitions.unshift({...revoke,code:`namespace ymcc::gameInventory {\n${revoke.code}\n}`});

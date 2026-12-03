@@ -1,9 +1,13 @@
 #include "../native/mouse_mode_policy.h"
+#include "../native/game_original_rules_lease.h"
+#include "../native/game_rule_literal.h"
+#include "../native/monitor_identity.h"
 #include "../native/sleep_power_state.h"
 #include "../native/ymcc_desktop_mouse.h"
 #include "../native/xinput_identity_refresh_policy.h"
 #include <bit>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <latch>
 #include <thread>
@@ -13,6 +17,7 @@
 using ymcc::sleeppower::SharedPowerV1;
 using ymcc::desktopMouse::Source;
 using ymcc::desktopMouse::Frame;
+namespace fspath=std::filesystem;
 struct MsiCanonicalReadProof {
     std::uint64_t sequence=0,startedTick=0,completedTick=0,power=0,mode=0,sourceRevision=0;
     unsigned topology=0;
@@ -35,6 +40,12 @@ namespace ymcc::processInventory {
 }
 static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveObservation;
 static std::atomic<std::uint64_t> g_desktopMouseBoundary{1},g_desktopMouseSummonUntil{0},g_gameRulesEpoch{11};
+static std::atomic<unsigned> g_desktopMouseGameLaunches{0};
+static std::atomic<ULONGLONG> g_desktopMouseGameProofAfterLaunch{0};
+static std::mutex g_gameRulesMx;
+static bool g_gameRulesSnapshotInitialized=true,g_gameRulesEpochExhausted=false;
+static std::shared_ptr<const NativeGameRulesSnapshot> g_gameRulesSnapshot;
+static bool nativeMonitorExcluded(const std::wstring& name){return name==L"system-excluded";}
 static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
 static std::atomic<bool> g_desktopMouseCursorEvents{true};
 static std::atomic<int> g_mousePolicyMode{2};
@@ -466,6 +477,61 @@ int main(){
         ymcc::processInventory::processInvalidations==1,"stale or exhausted ticket cannot re-invalidate the shared inventory");
     desktopMouseDisarm();
     ymcc::gameInventory::invalidation=noGame.qualificationInventory;
+    publish(noGame);
+
+    auto launchRules=std::make_shared<NativeGameRulesSnapshot>();
+    launchRules->known=true;
+    launchRules->configured={L"test-game",L"excluded",L"system-excluded"};
+    launchRules->excludes={L"excluded",L"explicit-game"};
+    launchRules->whitelist={L"explicit-*"};
+    g_gameRulesSnapshot=launchRules;
+    const auto launchBoundary=g_desktopMouseBoundary.load();
+    const auto launchResult=[]() -> INT_PTR {return 33;};
+    for(const auto path:{L"C:\\tools\\ordinary.exe",L"C:\\games\\excluded.exe",L"C:\\games\\system-excluded.exe",L"C:\\games\\test-game.zip"})
+        verify(desktopMouseWithExecutableLaunch(path,launchResult)==33&&g_desktopMouseBoundary==launchBoundary,
+            "ordinary and excluded executable launches and non-executables keep the desktop session");
+    for(const auto provider:{"joyxoff","steamdeck"}){
+        backend=provider;
+        verify(desktopMouseWithExecutableLaunch(L"Test-Game.exe",launchResult)==33&&g_desktopMouseBoundary==launchBoundary,
+            "non-YMCC provider is unaffected by the executable launch guard");
+    }
+    backend="ymcc";
+    armFocusCase(true);
+    g_xinputPads[1].wButtons=0;read(2);desktopMousePump();
+    g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;read(2);desktopMousePump();
+    const auto beforeDirectLaunch=injected.size();
+    verify(beforeDirectLaunch&&injected.back().kind==Event::Down&&injected.back().action==RightClick,
+        "right button is owned before the shell dispatch");
+    verify(desktopMouseWithExecutableLaunch(L"C:\\Games\\Test-Game.Exe",[&]() -> INT_PTR {
+        verify(g_desktopMouseGameLaunches==1&&!desktopMouseCurrent(),"configured game retires desktop permission before shell dispatch");
+        desktopMousePump();
+        verify(!g_desktopMouseFeeding&&injected.size()==beforeDirectLaunch+1&&injected.back().kind==Event::Up&&
+            injected.back().action==RightClick,"pending shell dispatch releases the held right button");
+        const auto captureOffers=offers;
+        auto desktop=g_desktopMouseContext;desktop.desktopOnly=true;desktop.desktop=true;desktop.powerReady=true;
+        desktopMouseRefreshGameProof(desktop,&noGame,false,g_desktopMousePower);
+        verify(offers==captureOffers,"pending launch does not enqueue a game scan");
+        verify(desktopMouseWithExecutableLaunch(L"Explicit-Game.exe",[&]() -> INT_PTR {
+            verify(g_desktopMouseGameLaunches==2,"whitelist takes priority and overlapping launches both count");
+            ++modeledTick;return 33;
+        })==33&&g_desktopMouseGameLaunches==1,"inner completion cannot lift the outer launch hold");
+        ++modeledTick;return 32;
+    })==32&&g_desktopMouseGameLaunches==0,"failed outer dispatch does not leak the gate");
+    armFocusCase(true);
+    verify(!desktopMouseCurrent(),"successful inner dispatch requires proof newer than its return");
+    auto directProof=noGame;directProof.qualificationObservedAt=modeledTick-1;publish(directProof);
+    verify(!desktopMouseCurrent(),"same-tick proof cannot establish post-dispatch absence");
+    directProof.qualificationObservedAt=modeledTick;publish(directProof);
+    verify(desktopMouseCurrent(),"new shared empty proof re-admits the desktop without an arbitrary timeout");
+    try{
+        desktopMouseWithExecutableLaunch(L"Test-Game.exe",[]() -> INT_PTR {throw std::runtime_error("fixture dispatch error");});
+        verify(false,"dispatch exception must propagate");
+    }catch(const std::runtime_error&){
+        armFocusCase(true);
+        verify(!g_desktopMouseGameLaunches&&desktopMouseCurrent(),"throwing dispatch leaves neither an in-flight gate nor a new cutoff");
+    }
+    desktopMouseDisarm();
+    g_desktopMouseGameProofAfterLaunch=0;
     publish(noGame);
 
     auto refreshContext=g_desktopMouseContext;
