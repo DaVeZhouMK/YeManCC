@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { feedbackOnChange } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackPopupActivation, feedbackOnChange, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 // [AI:USER:PERFORMANCE] 调整参数→作用于当前编辑的AC/DC与公用/游戏专属范围；供电和游戏切换沿各自配置。
 // 切自动/手动→使用对应设置；保存成功、已下发上限与实测功耗分别呈现，不能互当成功证明。
 // 滑块先聚焦、按A再编辑；取消不误提交。UI最低1280×720/1280×800，具体执行读 bridge/performanceSchedule.ts。
@@ -54,18 +54,19 @@ watch([showCcd, () => snapshot.value?.hybrid, () => ccd.capability], () => {
 const frames = ref<FrameRatePair | null>(null), frame = ref<FrameRateSetting | null>(null);
 watch(draft, value => { if (value && snapshot.value) props.panelSource?.preview?.(JSON.parse(JSON.stringify(value)), {...snapshot.value.identity}); }, {deep:true,flush:'sync'});
 const panelElement=ref<HTMLElement|null>(null);
-const removal = ref<{target:GameCustomProfileTarget;gameName:string;revision:string}|null>(null);
+const removal = ref<{target:GameCustomProfileTarget;gameName:string;revision:string;feedbackOrigin:KeyFeedbackScope|null}|null>(null);
 const removalError = ref(''), removalBusy = ref(false);
-async function requestRemoval() {
+async function requestRemoval(event: MouseEvent) {
   if (props.summaryOnly || props.readonlyPreview || saving.value || removalBusy.value || snapshot.value?.identity.scope !== 'dedicated') return;
   const identity = {...snapshot.value.identity}, gameName = snapshot.value.gameName || identity.exe;
+  const feedbackOrigin = captureKeyFeedbackPopupActivation(event);
   removalBusy.value = true; note.value = '';
   try {
     const config = await loadGameCustomConfig();
     const current = snapshot.value?.identity, entry = config.entries[identity.exe];
     if (!alive || !current || current.scope !== 'dedicated' || current.exe !== identity.exe || current.pid !== identity.pid || current.processCreated !== identity.processCreated || current.generation !== identity.generation || !entry) throw new Error('当前游戏已变化，请重新打开专属配置');
     removalError.value = '';
-    removal.value = {target:identity,gameName,revision:JSON.stringify([entry,config.rtss[identity.exe]])};
+    removal.value = {target:identity,gameName,revision:JSON.stringify([entry,config.rtss[identity.exe]]),feedbackOrigin};
   } catch(error) { if(alive) note.value = (error as Error).message; }
   finally { removalBusy.value = false; }
 }
@@ -73,14 +74,15 @@ function cancelRemoval() {
   if(removalBusy.value)return; removal.value=null;
   void nextTick(()=>focusGamepadElement(panelElement.value?.querySelector<HTMLElement>('[data-performance-remove]') || panelElement.value?.querySelector<HTMLElement>('.control-modes button') || null));
 }
-async function confirmRemoval() {
+async function confirmRemoval(accepted: () => void) {
   if(props.summaryOnly || props.readonlyPreview)return;
   const request=removal.value;if(!request || removalBusy.value)return;
   const release=tryAcquireQuickAction('performance-profile-remove');
   if(!release){removalError.value='已有其它快捷操作正在执行，请稍候';return;}
   removalBusy.value=true;removalError.value='';let deleted=false;
   try {
-    await removeGameCustomProfile(request.target,request.revision);deleted=true;removal.value=null;
+    await removeGameCustomProfile(request.target,request.revision);
+    accepted();deleted=true;removal.value=null;
     await restorePerformanceScheduleIfConfigured();
     if(alive)note.value=`已删除 ${request.gameName} 专属预设，恢复公用设置`;
   } catch(error) {
@@ -287,7 +289,7 @@ defineExpose({ reload: () => load(true) });
   <section ref="panelElement" class="continuous-performance" :class="[side,{'performance-compact':nativeLayout,'integrated-ui':nativeLayout}]" aria-label="连续性能调度" :inert="readonlyPreview || undefined" :data-gp-scope="panelSource?.sharedNavigation ? undefined : 'performance-controls'" data-gp-performance-panel @gp:performance-edit-cancel="load(true)" @gp:slider-edit-start="beginSliderEdit" @gp:slider-edit-end="endSliderEdit" @gp:slider-edit-cancel="load(true)">
     <header v-if="!summaryOnly && !panelSource" class="integrated-heading"><div class="integrated-title"><AppIcon v-if="scope!=='dedicated'" name="gauge"/><h1 v-if="scope!=='dedicated'">性能调度</h1><span class="integrated-supply" role="status"><i :class="{battery:actualSide==='dc'}"/>{{actualSide==='ac'?'插电 · AC':actualSide==='dc'?'电池 · DC':'确认供电中'}}</span></div><button v-if="showSimulation" class="simulation-entry" data-performance-simulation-entry data-gp-row="-1" data-gp-col="3" @click="emit('simulation')"><AppIcon name="play"/>模拟测试/重置<span>↗</span></button></header>
     <div v-else-if="!summaryOnly && !nativeLayout" class="supply-status" role="status"><AppIcon :name="actualSide === 'dc' ? 'battery' : 'plug'" /><strong>{{ actualSide === 'ac' ? '当前插电 AC 模式' : actualSide === 'dc' ? '当前电池 DC 模式' : '正在确认供电状态' }}</strong></div>
-    <GameProfileModeBanner v-if="!summaryOnly && !panelSource && scope !== 'dedicated' && snapshot?.identity.scope === 'dedicated'" :game-name="snapshot.gameName || snapshot.identity.exe"><template #actions><button class="profile-delete" data-performance-remove data-gp-row="-0.5" data-gp-col="3" :disabled="saving || removalBusy" @click="requestRemoval">删除预设</button></template></GameProfileModeBanner>
+    <GameProfileModeBanner v-if="!summaryOnly && !panelSource && scope !== 'dedicated' && snapshot?.identity.scope === 'dedicated'" :game-name="snapshot.gameName || snapshot.identity.exe"><template #actions><button class="profile-delete" data-performance-remove data-gp-row="-0.5" data-gp-col="3" data-key-feedback-own-cue :disabled="saving || removalBusy" @click="requestRemoval">删除预设</button></template></GameProfileModeBanner>
     <template v-if="draft && snapshot && frame">
       <div v-if="!summaryOnly" class="integrated-switchboard" :class="{'simulation-switchboard':panelSource && !nativeLayout}">
       <div class="control-modes control-bubble" :class="{ three: showSimulation && !!panelSource }" data-gp-group="continuous-modes">
@@ -366,7 +368,7 @@ defineExpose({ reload: () => load(true) });
     </template>
     <div v-if="!summaryOnly && (statusNotice || quickNotice)" class="save-note uv-click-note" role="status" aria-live="polite"><span data-performance-status>{{quickNotice || statusNotice}}</span><button v-if="quickNotice" type="button" @click="openUvSettings">前往设置 ›</button></div>
   </section>
-  <GameProfileRemoveDialog v-if="!summaryOnly && removal" :game-name="removal.gameName" :busy="removalBusy" :error="removalError" @cancel="cancelRemoval" @confirm="confirmRemoval" />
+  <GameProfileRemoveDialog v-if="!summaryOnly && removal" :game-name="removal.gameName" :busy="removalBusy" :error="removalError" :feedback-origin="removal.feedbackOrigin" @cancel="cancelRemoval" @confirm="confirmRemoval" />
 </template>
 <style scoped>
 .continuous-performance{--control-accent:var(--accent);--performance-density:1;--performance-space:calc(1px * var(--performance-density));--performance-control-h:calc((var(--btn-min-h,33px) + 2px) * var(--performance-density));--performance-track-h:calc(32px * var(--performance-density));--control-thumb:var(--control-accent);--control-thumb-ring:var(--control-accent);--surface:var(--bg-panel);--surface-alt:var(--bg-input);--border:color-mix(in srgb,var(--text) 15%,transparent);--text-secondary:var(--text-dim);--text-muted:var(--text-dim);display:grid;gap:calc(10 * var(--performance-space));min-width:0;width:100%;font-size:13px}.performance-compact{--performance-density:.8;line-height:1.1}

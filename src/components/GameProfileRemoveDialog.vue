@@ -2,20 +2,61 @@
 import { nextTick, onMounted, onBeforeUnmount, ref } from 'vue';
 import AppIcon from './AppIcon.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
-defineProps<{ gameName: string; busy: boolean; error?: string }>();
-const emit = defineEmits<{ (e: 'cancel'): void; (e: 'confirm'): void }>();
+import { captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+const props = defineProps<{ gameName: string; busy: boolean; error?: string; feedbackOrigin?: KeyFeedbackScope | null }>();
+const emit = defineEmits<{ (e: 'cancel'): void; (e: 'confirm', accepted: () => void): void }>();
+const panel = ref<HTMLElement | null>(null);
 const cancel = ref<HTMLButtonElement | null>(null);
-function back(event: Event): void { event.preventDefault(); emit('cancel'); }
-onMounted(() => { window.addEventListener('ipc:gamepad-back', back); void nextTick(() => focusGamepadElement(cancel.value)); });
-onBeforeUnmount(() => window.removeEventListener('ipc:gamepad-back', back));
+const feedback = createPopupKeyFeedback();
+function ownsDialog(): boolean {
+  if (!panel.value?.isConnected) return false;
+  const modals = document.querySelectorAll<HTMLElement>('[data-gp-modal]');
+  for (let i = modals.length - 1; i >= 0; i--) {
+    const modal = modals[i];
+    if (modal.getClientRects().length && getComputedStyle(modal).visibility === 'visible') return modal === panel.value;
+  }
+  return false;
+}
+function cancelDialog(power: KeyFeedbackScope | null): void {
+  feedback.close(true, power);
+  emit('cancel');
+}
+function dismiss(event: MouseEvent): void {
+  if (!props.busy && ownsDialog()) cancelDialog(captureKeyFeedbackPopupActivation(event));
+}
+function pageCommand(event: Event): void {
+  if ((event as CustomEvent<{ action: string }>).detail?.action !== 'back' || event.defaultPrevented || !ownsDialog()) return;
+  event.preventDefault();
+  if (!props.busy) cancelDialog(captureKeyFeedbackGamepadPower());
+}
+function confirm(event: MouseEvent): void {
+  if (props.busy || !ownsDialog()) return;
+  let power = captureKeyFeedbackPopupActivation(event);
+  emit('confirm', () => {
+    if (!power) return;
+    const origin = power;
+    power = null;
+    if (ownsDialog()) sendKeyFeedback('DefaultOk', panel.value, origin);
+  });
+}
+onMounted(() => {
+  // Claim B before the fallback event, which the containing game menu reserves.
+  window.addEventListener('gp:page-command', pageCommand);
+  void nextTick(() => {
+    if (!ownsDialog()) return;
+    feedback.show(panel.value, props.feedbackOrigin ?? null);
+    focusGamepadElement(cancel.value);
+  });
+});
+onBeforeUnmount(() => window.removeEventListener('gp:page-command', pageCommand));
 </script>
 <template>
-  <Teleport to="body"><div class="profile-remove-shade" @click.self="!busy && emit('cancel')">
-    <section class="profile-remove-dialog" role="dialog" aria-modal="true" aria-labelledby="profile-remove-title" aria-describedby="profile-remove-description" data-gp-modal data-gp-page-lock data-gp-game-quick-dialog>
+  <Teleport to="body"><div class="profile-remove-shade" @click.self="dismiss">
+    <section ref="panel" class="profile-remove-dialog" role="dialog" aria-modal="true" aria-labelledby="profile-remove-title" aria-describedby="profile-remove-description" data-gp-modal data-gp-page-lock data-gp-game-quick-dialog>
       <h2 id="profile-remove-title"><AppIcon name="warning" />解除专属游戏模式</h2>
       <p id="profile-remove-description">删除 <strong>{{ gameName }}</strong> 的专属配置？性能与帧率将恢复使用公用设置。</p>
       <p v-if="error" class="remove-error" role="alert">{{ error }}</p>
-      <div class="profile-remove-actions"><button ref="cancel" :disabled="busy" data-gp-row="0" data-gp-col="0" @click="emit('cancel')"><span class="controller-key" data-controller-key="B">B</span> 取消</button><button class="confirm" :disabled="busy" data-gp-row="0" data-gp-col="1" @click="emit('confirm')">{{ busy ? '正在解除…' : '确认解除' }}</button></div>
+      <div class="profile-remove-actions"><button ref="cancel" :disabled="busy" data-gp-row="0" data-gp-col="0" data-key-feedback-own-cue @click="dismiss"><span class="controller-key" data-controller-key="B">B</span> 取消</button><button class="confirm" :disabled="busy" data-gp-row="0" data-gp-col="1" data-key-feedback-own-cue @click="confirm">{{ busy ? '正在解除…' : '确认解除' }}</button></div>
     </section>
   </div></Teleport>
 </template>

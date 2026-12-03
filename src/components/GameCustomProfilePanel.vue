@@ -9,7 +9,7 @@ import { captureGameCustomProfileTarget } from '@/bridge/gameCustomProfileTarget
 import { detectedGameName, type DetectedGame } from '@/bridge/gamedetect';
 import { gamePolicyKey } from '@/bridge/gamePolicyHysteresis';
 import { getSettingsGeneration } from '@/bridge/settingsRepository';
-import { feedbackOnSwitch } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackPopupActivation, feedbackOnSwitch, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import {
   createGameCustomProfile, loadGameCustomConfig, onGameCustomConfigChanged,
@@ -25,7 +25,7 @@ const emit = defineEmits<{
 }>();
 const config = ref<GameCustomConfig>({ version: 1, entries: {}, rtss: {}, autoMemory: false });
 const busy = ref(false), removalError = ref('');
-const removal = ref<{ target: GameCustomProfileTarget; gameName: string; revision: string } | null>(null);
+const removal = ref<{ target: GameCustomProfileTarget; gameName: string; revision: string; feedbackOrigin: KeyFeedbackScope | null } | null>(null);
 const key = computed(() => props.game ? gamePolicyKey(props.game) : '');
 const entry = computed(() => config.value.entries[key.value]);
 const gameAvailable = computed(() => !!props.game && !!key.value);
@@ -83,16 +83,17 @@ async function setAutoMemory(enabled: boolean, accepted: () => void) {
   } catch (error) { await reload(); announce('', `保存添加方式失败：${(error as Error).message}`); }
   finally { busy.value = false; }
 }
-function requestRemoval() {
+function requestRemoval(event: MouseEvent) {
   if (busy.value || !entry.value || !props.game) return;
   removalError.value = '';
   removal.value = {
     target: captureGameCustomProfileTarget(props.game, getSettingsGeneration()), gameName: gameName.value,
     revision: JSON.stringify([entry.value, config.value.rtss[key.value]]),
+    feedbackOrigin: captureKeyFeedbackPopupActivation(event),
   };
 }
 function cancelRemoval() { if (!busy.value) { removal.value = null; focusEntry(); } }
-async function confirmRemoval() {
+async function confirmRemoval(accepted: () => void) {
   const request = removal.value;
   if (!request || busy.value) return;
   const release = tryAcquireQuickAction('top-custom-profile-remove');
@@ -101,6 +102,7 @@ async function confirmRemoval() {
   let deleted = false;
   try {
     await removeGameCustomProfile(request.target, request.revision);
+    accepted();
     deleted = true;
     config.value = await loadGameCustomConfig(); removal.value = null;
     const owner = await restorePerformanceScheduleIfConfigured();
@@ -134,12 +136,13 @@ onUnmounted(() => { alive = false; ++loadRevision; stopConfigListener?.(); });
       <button type="button" class="custom-profile-action" :class="{ danger: !!entry }"
         :disabled="busy || !gameAvailable" data-gp-custom-entry data-gp-custom-remove data-gp-game-row="custom-entry"
         :aria-label="entry ? '删除当前游戏专属配置' : '添加当前游戏专属配置'"
-        @click.stop="entry ? requestRemoval() : addProfile()">{{ entry ? '删除专属' : '添加专属' }}</button>
+        :data-key-feedback-own-cue="entry ? '' : undefined"
+        @click.stop="entry ? requestRemoval($event) : addProfile()">{{ entry ? '删除专属' : '添加专属' }}</button>
       <button type="button" class="custom-auto-memory" :class="{ active: autoMemory }"
         :disabled="busy" :aria-pressed="autoMemory" data-gp-custom-auto-memory data-gp-game-row="custom-entry" data-key-feedback-own-cue
         @click.stop="toggleAutoMemory">{{ autoMemory ? '自动加入' : '手动添加' }}</button>
     </div>
-    <GameProfileRemoveDialog v-if="removal" :game-name="removal.gameName" :busy="busy" :error="removalError"
+    <GameProfileRemoveDialog v-if="removal" :game-name="removal.gameName" :busy="busy" :error="removalError" :feedback-origin="removal.feedbackOrigin"
       @cancel="cancelRemoval" @confirm="confirmRemoval" />
   </div>
 </template>

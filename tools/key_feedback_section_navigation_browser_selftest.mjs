@@ -1,4 +1,4 @@
-// Real controller, touch-mouse, and gyro pages in the memory-only navigation preview.
+// Real controller, touch-mouse, gyro and profile controls in the memory-only navigation preview.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -98,6 +98,61 @@ async function gyroFeedback(page,input,expected){
   assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds),[]);
   assert.deepEqual(await input('back'),[],'A programmatic modal open cannot create a late closing cue');
   assert.equal(await modal.count(),0);
+}
+async function profileRemovalFeedback(page,input,expected,trigger){
+  const dialog=page.getByRole('dialog',{name:'解除专属游戏模式'});
+  const cancel=dialog.getByRole('button',{name:/取消/});
+  const confirm=dialog.getByRole('button',{name:'确认解除'});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const writes=()=>page.evaluate(()=>window.__fixture.writes.filter(w=>w.scope==='remove-profile').length);
+  const before=await writes();
+  async function open(){
+    await trigger.focus();
+    await input('confirm');
+    await cancel.waitFor();
+    assert.deepEqual(await sounds(),expected('ShowModal'));
+    assert.equal(await cancel.evaluate(el=>el===document.activeElement),true);
+  }
+  await open();
+  assert.deepEqual(await input('back'),expected('HideModal'));
+  assert.equal(await dialog.count(),0);
+  assert.equal(await trigger.evaluate(el=>el===document.activeElement),true);
+  assert.equal(await writes(),before);
+  await trigger.evaluate(el=>el.click());
+  await cancel.waitFor();
+  assert.deepEqual(await sounds(),expected('HideModal'),'Programmatic open cannot create a cue');
+  assert.deepEqual(await input('back'),[],'A programmatic open cannot create a closing cue');
+  assert.equal(await dialog.count(),0);
+  await open();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await confirm.evaluate(el=>el===document.activeElement),true);
+  // Update the stored document without changing the visible confirmation.
+  await page.evaluate(()=>{window.__fixture.profileInput.displayName='External config update';});
+  await input('confirm');
+  await dialog.getByRole('alert').filter({hasText:/专属配置已变化/}).waitFor();
+  assert.deepEqual(await sounds(),[],'Conflicting revisions must not sound successful');
+  assert.equal(await writes(),before);
+  assert.deepEqual(await input('back',[2,2,9]),[]);
+  assert.equal(await dialog.count(),0);
+  await page.evaluate(()=>window.__profileChanged());
+  await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  await trigger.tap();
+  await cancel.waitFor();
+  assert.deepEqual(await sounds(),expected('ShowModal'));
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  await page.evaluate(()=>{window.__fixture.holdProfileRemoval=true;});
+  await input('confirm');
+  await page.waitForFunction(()=>typeof window.__fixture.resumeProfileRemoval==='function');
+  assert.deepEqual(await sounds(),[],'No success cue before the write returns');
+  assert.equal(await writes(),before);
+  assert.deepEqual(await input('back'),[],'Busy B cannot close either layer or play');
+  assert.equal(await dialog.count(),1);
+  await page.evaluate(()=>window.__fixture.resumeProfileRemoval());
+  await dialog.waitFor({state:'detached'}).catch(async error=>{
+    throw new Error(`Removal did not finish: ${await dialog.textContent()}`,{cause:error});
+  });
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'No close or restore sound on acknowledged removal');
+  assert.equal(await writes(),before+1);
 }
 async function customTouchSwitches(page,input,expected,power){
   const master=page.getByRole('switch',{name:'自定义触摸按键',exact:true});
@@ -205,15 +260,15 @@ async function customTouchSwitches(page,input,expected,power){
 let browser;
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const route of ['/button-mapping','/touch-mouse','/gyro-motion']){
-    const name=`${route} 1280x${height}`;
+  for(const height of [720,800])for(const [route,mode] of [['/button-mapping'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top']]){
+    const name=`${route}${mode?' '+mode:''} 1280x${height}`;
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];
     page.on('pageerror',e=>errors.push(e.message));
     page.setDefaultTimeout(8000);
     try{
       const controller=route==='/button-mapping';
-      const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:'global'});
+      const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:mode?'dedicated':'global'});
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
       await page.goto(`http://127.0.0.1:${server.address().port}/product.html?${params}`);
       await page.waitForFunction(()=>window.__previewReady);
@@ -236,6 +291,19 @@ try{
         return f.sounds.slice();
       },{action,stamp,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
+      if(mode){
+        if(mode==='top'){
+          await input('edit-game');
+          await page.locator('[data-gp-game-quick-menu]').waitFor();
+        }
+        const trigger=mode==='top'?page.getByRole('button',{name:'删除当前游戏专属配置'}):page.locator('[data-performance-remove]');
+        await profileRemovalFeedback(page,input,expected,trigger);
+        assert.deepEqual(errors,[]);
+        assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
+        cases.push(name);
+        console.log('PASS '+name);
+        continue;
+      }
       if(route==='/gyro-motion'){
         const open=page.locator('.gyro-simulation-open');
         await open.waitFor();

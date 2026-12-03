@@ -59,7 +59,13 @@ export async function patchGameCustomProfile(expected,patch,seed,options={}){
  f.profileDeleted=false;Object.assign(f.profileInput,copy(patch));if(seed&&!current){f.dedicatedControls=copy(seed.controls);Object.assign(f.profileInput,seed,patch)}
  f.writes.push(copy({scope:'dedicated-input',patch}));await publish();
 }
-export async function removeGameCustomProfile(expected,revision){verify(expected);const config=await loadGameCustomConfig();if(JSON.stringify([config.entries[expected.exe],config.rtss[expected.exe]])!==revision)throw Error('专属配置已变化，请重新确认');fixture().profileDeleted=true;fixture().writes.push({scope:'remove-profile',exe:expected.exe});await publish();}
+export async function removeGameCustomProfile(expected,revision){
+ verify(expected);const f=fixture();
+ if(f.holdProfileRemoval)await new Promise<void>(resolve=>{f.resumeProfileRemoval=resolve;});
+ verify(expected);const config=await loadGameCustomConfig();
+ if(JSON.stringify([config.entries[expected.exe],config.rtss[expected.exe]])!==revision)throw Error('专属配置已变化，请重新确认');
+ f.profileDeleted=true;f.writes.push({scope:'remove-profile',exe:expected.exe});await publish();
+}
 export const clearGameInputRestoreSnapshot=async()=>{};
 
 // Memory-only ports newly imported by the real boot/simulation UI. Windows power writes remain outside this harness.
