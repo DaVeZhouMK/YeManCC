@@ -425,8 +425,8 @@ static void desktopFocusCases(){
      [&]{++releases;routing=false;return receipt(false);},{},
      [&](const Json& state){return state.value("on",false)==routing.load();},{},{},{},
      [&](const Context& context,const std::function<bool()>& current){
-      if(!current()||context.window!=2)return false;
-      ++rebinds;routing=true;return true;
+      if(!current()||context.window!=2)return FocusRebind::Rejected;
+      ++rebinds;routing=true;return FocusRebind::Rebound;
      }},Mode::Off);
  need(runtime.set(Mode::Auto).value("on",false),"cold desktop still enables through the provider");
  const auto before=applies.load();
@@ -474,8 +474,8 @@ static void desktopFocusGapCases(){
  },[&]{retired=false;routing=false;return receipt(false);},{},
  [&](const Json& state){return state.value("on",false)==routing.load();},{},{},{},
  [&](const Context&,const auto& current){
-   if(!current()||!retired.exchange(false))return false;
-   ++rebinds;routing=true;return true;
+   if(!current()||!retired.exchange(false))return FocusRebind::Rejected;
+   ++rebinds;routing=true;return FocusRebind::Rebound;
  },[&](const Context&){++gapChecks;return retired.load()&&!routing.load();}},Mode::Off);
  need(runtime.set(Mode::Auto).value("on",false),"desktop before an activation gap");
  move(gap,true);
@@ -506,6 +506,72 @@ static void desktopFocusGapCases(){
  need(until([&]{return offCalls.load()>oldOff;})&&!routing.load()&&!retired.load(),"persistent null foreground settles OFF");
 }
 
+static void desktopFocusBusyCases(){
+ std::mutex mx;Context foreground{1,10,100,true,false,false};
+ foreground.desktopOnly=foreground.identityKnown=foreground.classificationKnown=true;
+ std::atomic<unsigned> starts{0},stops{0},stopAttempts{0},blocked{0},rebinds{0},signals{0},gaps{0};
+ std::atomic<bool> routing{false},continuation{false};
+ static Runtime* watched=nullptr;
+ static std::atomic<unsigned>* notifyCount=nullptr;
+ ProviderOperationLock operation([]{++*notifyCount;watched->desktopProviderAvailable();});
+ Runtime runtime;
+ watched=&runtime;notifyCount=&signals;
+ const auto receipt=[](bool on){return Json{{"ok",true},{"on",on},{"ymccOn",on},{"stateKnown",true},
+     {"controlAllowed",true},{"backend","ymcc"},{"provider","ymcc"}};};
+ const auto move=[&](unsigned window,bool game=false){
+  {std::lock_guard lock(mx);foreground.window=window;foreground.gameRunning=game;routing=false;}
+  continuation=true;runtime.wake();
+ };
+ runtime.start({[&]{std::lock_guard lock(mx);return foreground;},[&](bool on,const auto& valid){
+  if(on)++starts;else ++stopAttempts;
+  std::lock_guard lease(operation);
+  if(!valid())return Json::object();
+  if(!on)++stops;
+  routing=on;continuation=false;return receipt(on);
+ },[&]{++stops;routing=false;continuation=false;return receipt(false);},{},
+ [&](const Json& state){return state.value("on",false)==routing.load();},{},{},{},
+ [&](const Context&,const auto& current){
+  if(!continuation.load()||!current())return FocusRebind::Rejected;
+  std::unique_lock lease(operation,std::try_to_lock);
+  if(!lease.owns_lock()){++blocked;return FocusRebind::Busy;}
+  if(!current())return FocusRebind::Rejected;
+  ++rebinds;routing=true;continuation=false;return FocusRebind::Rebound;
+ },[&](const Context&){++gaps;return continuation.load()&&!routing.load();}},Mode::Off);
+ need(runtime.set(Mode::On).value("on",false),"busy handoff starts from a confirmed provider");
+ {
+  std::unique_lock held(operation);move(2);
+  need(until([&]{return blocked.load()==1||starts.load()>1;}),"focus reaches the contended operation lock");
+  std::this_thread::sleep_for(std::chrono::milliseconds(280));
+  need(blocked.load()==1&&starts.load()==1&&!routing.load(),"busy warm handoff does not enter the cold provider path");
+  const auto off=runtime.acceptBackendReadback(receipt(false));
+  need(!off.value("on",true),"concurrent readback does not report routing on a retired window");
+ }
+ need(until([&]{const auto state=runtime.state();return !state.value("pending",true)&&state.value("on",false)&&
+      state.value("ymccOn",false)&&!state.contains("backendObservedAt")&&state.value("foregroundWindow",std::string{})=="2";})&&
+      signals.load()==1&&rebinds.load()==1&&starts.load()==1,
+      "provider unlock rebinds despite a transient OFF readback, without a cold start");
+ {
+  std::unique_lock held(operation);move(3);
+  need(until([&]{return blocked.load()==2;}),"second warm handoff defers");
+  move(0);
+  need(until([&]{return gaps.load()||stopAttempts.load();})&&gaps.load()&&!stopAttempts.load()&&!routing.load(),
+      "busy rebind preserves the temporary null foreground grace");
+ }
+ move(4);
+ need(until([&]{return rebinds.load()==2;})&&starts.load()==1&&!stops.load(),
+      "the next verified desktop resumes after the busy activation gap");
+ {
+  std::unique_lock held(operation);move(5);
+  need(until([&]{return blocked.load()==3;}),"third warm handoff defers");
+  move(6,true);
+  need(until([&]{return stopAttempts.load()==1;})&&!routing.load()&&!stops.load()&&rebinds.load()==2,
+      "game denial retires routing even while cleanup is waiting for the lock");
+ }
+ need(until([&]{return stops.load()==1;})&&!routing.load()&&rebinds.load()==2&&starts.load()==1,
+      "unlock settles game cleanup without replaying the superseded warm handoff");
+ runtime.stop();
+}
+
 int main(int argc,char** argv){try{
  if(argc!=1){
   if(argc!=3||std::string(argv[1])!="--selected")throw std::runtime_error("unknown-mouse-policy-selection");
@@ -513,6 +579,7 @@ int main(int argc,char** argv){try{
   if(selection=="desktop-focus"){
    desktopFocusCases();
    desktopFocusGapCases();
+   desktopFocusBusyCases();
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
   }
   if(selection!="release-retry"&&(selection.rfind(prefix,0)!=0||selection.size()==prefix.size()))throw std::runtime_error("unknown-mouse-policy-selection");
@@ -617,7 +684,7 @@ int main(int argc,char** argv){try{
  const auto newer=runtime.set(Mode::Off);const auto late=older.get();
  need(newer.value("mode",std::string{})=="off"&&!on(),"newer-explicit-off-wins-over-auto");
  need(late.value("mode",std::string{})=="off"&&late.value("superseded",false),"old-response-cannot-relabel-newer-mode");need(runtime.records().size()>8,"native-transition-history-recorded");runtime.stop();need(!events.empty(),"native-consumer-publishes-receipts");
- semiStaticOffCases();requestRegression::run();desktopFocusCases();
+ semiStaticOffCases();requestRegression::run();desktopFocusCases();desktopFocusBusyCases();
  releaseRetryCases();
  std::cout<<Json{{"status","PASS"},{"cases",cases},{"scenarios",releaseRetryScenarios},{"consumer","production mouse_mode_policy::Runtime"},{"hardware","NOT_TOUCHED"}}.dump();return 0;
 }catch(const std::exception& e){std::cout<<Json{{"status","FAIL"},{"error",e.what()},{"cases",cases}}.dump();return 1;}}

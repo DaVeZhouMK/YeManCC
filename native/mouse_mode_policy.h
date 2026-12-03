@@ -70,6 +70,28 @@ inline Decision decide(Mode m,const Context& c){
  if(c.identityKnown&&!c.foregroundImage.empty())return {true,"desktop","non_game_foreground"};
  return {false,"unknown","foreground_classification_unconfirmed"};
 }
+enum class FocusRebind { Rejected, Busy, Rebound };
+
+// One policy worker tries a warm rebind. Subscribe before trying the mutex
+// so an owner finishing concurrently cannot lose the worker's retry wake.
+class ProviderOperationLock {
+ std::mutex mutex;
+ std::atomic<bool> waiting{false};
+ void (*const available)();
+public:
+ explicit ProviderOperationLock(void (*notify)()) noexcept:available(notify){}
+ void lock(){mutex.lock();}
+ bool try_lock(){
+  waiting.store(true);
+  if(!mutex.try_lock())return false;
+  waiting.store(false);return true;
+ }
+ void unlock(){
+  mutex.unlock();
+  if(waiting.exchange(false))available();
+ }
+};
+
 struct Deps {
  std::function<Context()> observe;
  std::function<Json(bool,const std::function<bool()>&)> apply;
@@ -83,7 +105,7 @@ struct Deps {
  std::function<std::chrono::steady_clock::time_point()> now;
  std::function<void()> desktopSample;
  std::function<std::chrono::steady_clock::time_point()> desktopDeadline;
- std::function<bool(const Context&,const std::function<bool()>&)> desktopFocus{};
+ std::function<FocusRebind(const Context&,const std::function<bool()>&)> desktopFocus{};
  std::function<bool(const Context&)> desktopFocusGap{};
 };
 class Runtime {
@@ -112,6 +134,7 @@ class Runtime {
  }
  void run(){
   Context previous{};Mode priorMode=Mode::Off;bool first=true;Json confirmedState=Json::object();std::uint64_t confirmedStateEpoch=0;
+  bool focusRetry=false;
   bool releasePending=false;unsigned releaseDelay=ReleaseRetryInitialMs;Json releaseReceipt=Json::object();
   std::chrono::steady_clock::time_point releaseDue{};
   const auto retryNow=[&]{return deps.now?deps.now():std::chrono::steady_clock::now();};
@@ -139,10 +162,10 @@ class Runtime {
    const auto context=deps.observe();
    // Legacy providers retain their existing activation grace. YMCC can use it
    // only after retiring output, to avoid clearing the pointer continuation.
-   const bool nullForeground=m!=Mode::Off&&!context.window&&!context.steam&&!first;
+   const bool nullForeground=m!=Mode::Off&&!context.window&&!context.steam&&(!first||focusRetry);
    const bool retiredDesktop=nullForeground&&context.desktopOnly&&!context.ymcc&&context.powerReady&&
      !context.physicalDeck&&context.desktopDeckKnown&&!context.gameRunning&&!context.game&&
-     !guard&&!forced.load()&&confirmedState.value("on",false)&&confirmedState.value("backend",std::string{})=="ymcc"&&
+     !guard&&!forced.load()&&(focusRetry||confirmedState.value("on",false))&&confirmedState.value("backend",std::string{})=="ymcc"&&
      deps.desktopFocusGap&&deps.desktopFocusGap(previous);
    if(nullForeground&&(!context.desktopOnly||retiredDesktop)){
     const auto now=std::chrono::steady_clock::now();
@@ -174,8 +197,8 @@ class Runtime {
      deps.retainConfirmedState&&!deps.retainConfirmedState(releaseReceipt);
    if(refresh||first||context!=previous||m!=priorMode||providerChanged){if(providerChanged)first=true;clearRelease();}
    if(releasePending&&retryNow()<releaseDue){std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;}
-   if(!refresh&&!first&&context==previous&&m==priorMode&&!releasePending){std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;}
-   first=false;previous=context;priorMode=m;
+   if(!refresh&&!first&&!focusRetry&&context==previous&&m==priorMode&&!releasePending){std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;}
+   first=false;focusRetry=false;previous=context;priorMode=m;
    // Only enable after the same desktop identity remains stable. Off is immediate.
    const auto d=decide(m,context);
    const auto expired=[&](Json result=Json::object()){
@@ -192,14 +215,28 @@ class Runtime {
    // when the admitted ON/OFF decision and provider are unchanged.
    const auto focusCurrent=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m&&
        backendEpoch.load()==confirmedStateEpoch;};
-   if(!refresh&&!context.steam&&!confirmedState.empty()&&
-      confirmedState.value("on",false)==d.on&&
-      ((deps.retainConfirmedState&&deps.retainConfirmedState(confirmedState))||
-       (d.on&&context.desktopOnly&&!guard&&confirmedState.value("backend",std::string{})=="ymcc"&&
-        deps.desktopFocus&&focusCurrent()&&deps.desktopFocus(context,focusCurrent)))){
+   bool retain=false,rebound=false;
+   if(!refresh&&!context.steam&&!confirmedState.empty()){
+    retain=confirmedState.value("on",false)==d.on&&deps.retainConfirmedState&&deps.retainConfirmedState(confirmedState);
+    // A fresh readback can correctly report OFF after we retire the old
+    // window. Only native continuation proof can authorize a warm rebind.
+    if(!retain&&d.on&&context.desktopOnly&&!guard&&confirmedState.value("backend",std::string{})=="ymcc"&&deps.desktopFocus){
+     const auto rebind=focusCurrent()?deps.desktopFocus(context,focusCurrent):FocusRebind::Rejected;
+     if(rebind==FocusRebind::Busy){focusRetry=true;continue;}
+     if(!focusCurrent()){focusRetry=true;desktopProviderAvailable();continue;}
+     retain=rebound=rebind==FocusRebind::Rebound;
+    }
+   }
+   if(retain){
     if(revision.load()!=rev){first=true;wake();continue;}
     auto retained=confirmedState;retained["backendReadbackFresh"]=false;
-    if(!publish(retained,m,context,rev,d,confirmedStateEpoch,false)){first=true;wake();}continue;
+    if(rebound){
+     if(!retained.value("on",false))retained.erase("backendObservedAt");
+     retained["on"]=true;retained["ymccOn"]=true;retained["reason"]="backend_started";
+    }
+    if(!publish(retained,m,context,rev,d,confirmedStateEpoch,false)){first=true;wake();}
+    else if(rebound)confirmedState=std::move(retained);
+    continue;
    }
    confirmedState=Json::object();
    if(d.on&&m!=Mode::Off){std::unique_lock lock(mx);if(cv.wait_for(lock,std::chrono::milliseconds(180),[&]{return stopping.load()||revision.load()!=rev;})){first=true;continue;}}
@@ -265,6 +302,7 @@ public:
  ~Runtime(){stop();}
  void start(Deps value,Mode initial){if(worker.joinable())return;deps=std::move(value);selected.store(initial);stopping.store(false);worker=std::thread([this]{run();});}
  void wake(){revision.fetch_add(1);{std::lock_guard lock(mx);dirty=true;}cv.notify_all();}
+ void desktopProviderAvailable(){{std::lock_guard lock(mx);dirty=true;}cv.notify_all();}
  void desktopSampleReady(){ {std::lock_guard lock(mx);sample=true;}cv.notify_all(); }
  // Admission is short and can share the settings transaction; waiting never
  // holds that external lock or delays a newer mode request.

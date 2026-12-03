@@ -99,7 +99,9 @@ static struct Policy {
     void wake(){++wakes;}
 } g_mousePolicy;
 static bool sleepCurrent=true,steam=false,poolReady=true;
-static std::mutex g_mouseModeMx;
+using ymcc::mousePolicy::FocusRebind;
+static std::atomic<unsigned> providerAvailable{0};
+static ymcc::mousePolicy::ProviderOperationLock g_mouseModeMx([]{++providerAvailable;});
 static std::string backend="ymcc";
 static ULONGLONG modeledTick=100;
 static unsigned motionClockReads=0;
@@ -907,34 +909,36 @@ int main(){
         next.desktopBoundary=g_desktopMouseBoundary.load();next.desktopSafety=g_desktopMouseSafety.load();
         const auto previousSession=g_desktopMouseFeedSession.load();
         const auto current=[] {return true;};
-        verify(!desktopMouseRebindFocus(next,[]{return false;})&&!g_desktopMouseFeeding,
+        verify(desktopMouseRebindFocus(next,[]{return false;})==FocusRebind::Rejected&&!g_desktopMouseFeeding,
             "a superseding policy request prevents fast focus rebind");
         sleepCurrent=false;
-        verify(!desktopMouseRebindFocus(next,current)&&!g_desktopMouseFeeding,"a revoked power receipt prevents fast focus rebind");
+        verify(desktopMouseRebindFocus(next,current)==FocusRebind::Rejected&&!g_desktopMouseFeeding,"a revoked power receipt prevents fast focus rebind");
         sleepCurrent=true;
         modeledCoordinatorPower=g_desktopMousePower;++modeledCoordinatorPower->observedNotificationSequence;
         verify(!desktopMouseFocusCanResume(g_desktopMouseFocusResume,next,desktopMouseDeckPower(*modeledCoordinatorPower),modeledTick)&&
-            !desktopMouseRebindFocus(next,current)&&!g_desktopMouseFeeding,
+            desktopMouseRebindFocus(next,current)==FocusRebind::Rejected&&!g_desktopMouseFeeding,
             "a same-generation notification prevents replay of the previous pointer continuation");
         modeledCoordinatorPower.reset();
         auto changedRules=next;++changedRules.rulesEpoch;
-        verify(!desktopMouseRebindFocus(changedRules,current)&&!g_desktopMouseFeeding,"a rule epoch change cannot reuse the old stick proof");
+        verify(desktopMouseRebindFocus(changedRules,current)==FocusRebind::Rejected&&!g_desktopMouseFeeding,"a rule epoch change cannot reuse the old stick proof");
         if(button==XINPUT_GAMEPAD_A){
             std::latch acquired(1),release(1);
             std::jthread owner([&]{std::lock_guard lock(g_mouseModeMx);acquired.count_down();release.wait();});
             acquired.wait();
-            const auto refused=!desktopMouseRebindFocus(next,current)&&!g_desktopMouseFeeding;
+            const auto refused=desktopMouseRebindFocus(next,current)==FocusRebind::Busy&&!g_desktopMouseFeeding;
+            const auto refusedUnsafe=desktopMouseRebindFocus(changedRules,current)==FocusRebind::Rejected;
             release.count_down();owner.join();
-            verify(refused,"fast rebind cannot wait for the provider operation mutex");
+            verify(refused&&refusedUnsafe,"only a qualified fast rebind defers on the provider operation mutex");
+            verify(providerAvailable==1,"releasing the mutex signals exactly one interested worker");
         }
-        verify(desktopMouseRebindFocus(next,current)&&g_desktopMouseFeeding&&g_desktopMouseFeedSession==previousSession+1,
+        verify(desktopMouseRebindFocus(next,current)==FocusRebind::Rebound&&g_desktopMouseFeeding&&g_desktopMouseFeedSession==previousSession+1,
             "verified Explorer handoff rebinds immediately with a fresh input session");
         const auto afterFocus=moves;
         step();
         verify(moves==afterFocus,"first rebound sample does not move with stale frame timing");
         observedWindow=10;hitRoot=hwnd(10);desktopMouseFocusBoundary();desktopMousePump();
         next.window=observedWindow;next.desktopBoundary=g_desktopMouseBoundary.load();
-        verify(desktopMouseRebindFocus(next,current)&&g_desktopMouseFeedSession==previousSession+2,
+        verify(desktopMouseRebindFocus(next,current)==FocusRebind::Rebound&&g_desktopMouseFeedSession==previousSession+2,
             "a second confirmed shell handoff before the first new move preserves the pushed stick");
         step();step();
         verify(moves==afterFocus+1&&injected.size()==beforeFocus+1,
@@ -956,13 +960,13 @@ int main(){
     nextShell.desktopSafety=g_desktopMouseSafety.load();
     const auto current=[] {return true;};
     modeledTick=firstRetirement+740;
-    verify(desktopMouseRebindFocus(nextShell,current),"first shell rebind is still within its original handoff allowance");
+    verify(desktopMouseRebindFocus(nextShell,current)==FocusRebind::Rebound,"first shell rebind is still within its original handoff allowance");
     ++modeledTick;read(2);desktopMousePump(); // zero-delta sample, no new delivered motion
     observedWindow=10;hitRoot=hwnd(10);desktopMouseFocusBoundary();desktopMousePump();
     nextShell.window=observedWindow;nextShell.desktopBoundary=g_desktopMouseBoundary.load();
     verify(g_desktopMouseFocusResume.retiredAt==firstRetirement,"rebinding without new movement never extends the handoff age");
     modeledTick=firstRetirement+751;
-    verify(!desktopMouseRebindFocus(nextShell,current)&&!g_desktopMouseFeeding,
+    verify(desktopMouseRebindFocus(nextShell,current)==FocusRebind::Rejected&&!g_desktopMouseFeeding,
         "the second shell rebind cannot renew stale movement from the first window");
     desktopMouseDisarm();
 

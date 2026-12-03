@@ -69539,8 +69539,8 @@ static HRESULT gamebarMouseDisable(bool& actual) {
     return hr;
 }
 
-static std::mutex g_mouseModeMx;
 static ymcc::mousePolicy::Runtime g_mousePolicy;
+static ymcc::mousePolicy::ProviderOperationLock g_mouseModeMx([]{g_mousePolicy.desktopProviderAvailable();});
 static ymcc::desktopMouse::Mapper g_desktopMouseMapper;
 static ymcc::desktopMouse::SourceFence g_desktopMouseSourceFence;
 static std::atomic<std::uint64_t> g_desktopMouseBoundary{1};
@@ -69942,28 +69942,31 @@ static bool desktopMouseFocusGap(const ymcc::mousePolicy::Context& previous) {
 
 // A focus-only retirement already settled the old buttons. Rebind movement
 // on the policy worker without the cold provider delay or process discovery.
-static bool desktopMouseRebindFocus(const ymcc::mousePolicy::Context& c,const std::function<bool()>& current) {
-    std::unique_lock operationLock(g_mouseModeMx,std::try_to_lock);
-    if(!operationLock.owns_lock()||!current()||!g_desktopMouseBackendSelected.load(std::memory_order_acquire)||
+static ymcc::mousePolicy::FocusRebind desktopMouseRebindFocus(const ymcc::mousePolicy::Context& c,const std::function<bool()>& current) {
+    using ymcc::mousePolicy::FocusRebind;
+    if(!current()||!g_desktopMouseBackendSelected.load(std::memory_order_acquire)||
        g_desktopMouseFeeding.load(std::memory_order_acquire)||g_desktopMouseReleaseOwed||
-       !desktopMouseFocusCanResume(g_desktopMouseFocusResume,c,g_desktopMouseFocusResume.power,GetTickCount64()))return false;
+       !desktopMouseFocusCanResume(g_desktopMouseFocusResume,c,g_desktopMouseFocusResume.power,GetTickCount64()))return FocusRebind::Rejected;
+    std::unique_lock operationLock(g_mouseModeMx,std::try_to_lock);
+    if(!operationLock.owns_lock())return FocusRebind::Busy;
+    if(!current())return FocusRebind::Rejected;
     ymcc::sleeppower::SharedPowerV1 power;
-    if(!captureSharedPowerLifecycle(power)||desktopMouseDeckPower(power)!=g_desktopMouseFocusResume.power)return false;
+    if(!captureSharedPowerLifecycle(power)||desktopMouseDeckPower(power)!=g_desktopMouseFocusResume.power)return FocusRebind::Rejected;
     auto cancellation=observeSharedPowerRevocation(power);
-    if(!cancellation||cancellation.cancelled()||!current())return false;
+    if(!cancellation||cancellation.cancelled()||!current())return FocusRebind::Rejected;
     g_desktopMouseContext=c;
     g_desktopMousePower=power;
     g_desktopMousePowerCancellation=std::move(cancellation);
     const auto now=GetTickCount64();
     if(!desktopMouseCurrent()||!desktopMouseFocusCanResume(g_desktopMouseFocusResume,c,desktopMouseDeckPower(power),now)||!current()){
-        desktopMouseDisarm();return false;
+        desktopMouseDisarm();return FocusRebind::Rejected;
     }
     g_desktopMouseMapper.resumePointer(*g_desktopMouseFocusResume.pointer,g_desktopMouseFocusResume.retiredAt);
     g_desktopMouseFocusResume={};
     g_desktopMouseArmedAt.store(now,std::memory_order_relaxed);
     g_desktopMouseFeedSession.fetch_add(1,std::memory_order_release);
     g_desktopMouseFeeding.store(true,std::memory_order_release);
-    return true;
+    return FocusRebind::Rebound;
 }
 
 static bool desktopMouseWindowPermitted(HWND window,DWORD owner) {
@@ -70339,7 +70342,7 @@ static json mouseModeStateLocked() {
 }
 
 static json mouseModeGetState() {
-    std::lock_guard<std::mutex> lock(g_mouseModeMx);
+    std::lock_guard lock(g_mouseModeMx);
     return mouseModeStateLocked();
 }
 
@@ -70522,7 +70525,7 @@ static json mouseModeSaveBootIntent(const json& patch,const json& expected) {
         {"reason","mouse_policy_save_failed"},{"error","开机鼠标设置保存未确认，原操作已停止。"}};
 }
 static json mouseModeSetBackend(const std::string& requestedBackend,const std::function<bool()>& stillValid=std::function<bool()>(),const json* bootContext=nullptr) {
-    std::lock_guard<std::mutex> operationLock(g_mouseModeMx);
+    std::lock_guard operationLock(g_mouseModeMx);
     const auto& backend=requestedBackend;
     if(stillValid&&!stillValid())return mouseModeRequestExpired();
     if (mouseModeSteamDeckBlocked()) return mouseModeSteamDeckState(true);
@@ -70556,7 +70559,7 @@ static json mouseModeSetBackend(const std::string& requestedBackend,const std::f
 // All explicit sets, legacy toggles and physical shortcuts use this owner.
 // Process start/stop is idempotent; no VBS, BAT, taskkill or shell toggle.
 static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillValid) {
-    std::lock_guard<std::mutex> operationLock(g_mouseModeMx);
+    std::lock_guard operationLock(g_mouseModeMx);
     if (mouseModeSteamDeckBlocked()) return mouseModeSteamDeckState(true);
     const std::string backend=mouseModeSelectedBackend();
     const auto requestCurrent = [&] { return !stillValid || stillValid(); };
@@ -70657,7 +70660,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
 // Lifecycle release only: permitted while entering SD, and can never enable
 // a provider. All former frontend script cleanup routes use this receipt.
 static json mouseModeReleaseJoyxoff() {
-    std::lock_guard<std::mutex> operationLock(g_mouseModeMx);
+    std::lock_guard operationLock(g_mouseModeMx);
     const auto before = ymcc::mouseProcess::observe(JOYXOFF_EXE);
     if (!before.known) return {{"ok",false},{"closed",false},{"stateKnown",false},
         {"error","无法确认 JoyXoff 状态，未执行清理。"}};
@@ -70674,7 +70677,7 @@ static HWINEVENTHOOK g_mouseCursorHook=nullptr;
 static std::atomic<HWND> g_desktopMouseCursorHookWindow{nullptr};
 static bool g_mousePolicyStarted=false;
 static json mousePolicyRelease() {
-    std::lock_guard<std::mutex> lock(g_mouseModeMx);
+    std::lock_guard lock(g_mouseModeMx);
     const bool nativeStopped=desktopMouseDisarm();
     const auto joy=ymcc::mouseProcess::set(JOYXOFF_EXE,false,&ymcc::processEfficiency::createProcess);
     auto state=mouseModeStateLocked();state["ok"]=joy.ok&&nativeStopped&&retireLegacyGamebarMouse();
@@ -70719,7 +70722,7 @@ static void CALLBACK mousePolicyForegroundEvent(HWINEVENTHOOK,DWORD,HWND,LONG,LO
     g_mousePolicy.wake();
 }
 static json mousePolicyGet() {
-    std::lock_guard<std::mutex> lock(g_mouseModeMx);
+    std::lock_guard lock(g_mouseModeMx);
     return g_mousePolicy.acceptBackendReadback(mouseModeStateLocked());
 }
 static json mousePolicySet(const std::string& mode,bool cycle=false,const std::function<bool()>& stillValid=std::function<bool()>(),const json* bootContext=nullptr) {
@@ -102246,7 +102249,11 @@ static void reg_extras() {
         if (a.contains("mouseBackend")) {
             const std::string backend = a.value("mouseBackend", g_mouseBackend);
             if ((backend == "joyxoff" || backend == "ymcc") && !g_legacyGamebarMouseRetirement.load()) {
-                if(g_mouseBackend!=backend)desktopMouseBoundary();
+                if(g_mouseBackend!=backend){
+                    desktopMouseBoundary();
+                    // Also retire policy publication while no desktop feed is armed.
+                    g_mousePolicy.wake();
+                }
                 selectMouseBackendLocked(backend);
             }
         }
