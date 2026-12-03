@@ -95,6 +95,9 @@ static BOOL fixtureRuleCloseHandle(HANDLE handle){const auto ok=::CloseHandle(ha
 #include "settings_baseline.h"
 #include "controller_persona_settings.h"
 #include "boot_mode_shortcuts.h"
+#include "desktop_mouse_deck_proof.h"
+using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
+static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
 #endif
 #include <chrono>
 #include <limits>

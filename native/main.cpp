@@ -4251,12 +4251,18 @@ static bool ymSettingsWriteBoundedRecovery(json parsed,const json* baseline,json
 // Ordinary native writers may recover a readable backup, but cannot silently
 // replace existing corrupt/empty files. Initialization may archive and rebuild
 // both damaged sources; ordinary section writes still require a compatible base.
-static bool ymSettingsHasCompatibleWriteBase(const std::string& mainRaw, const json& recovered) {
+static bool ymSettingsHasCompatibleWriteBase(const std::string& mainRaw, const json& recovered,
+                                              bool* restoringBackup = nullptr) {
+    if(restoringBackup)*restoringBackup=false;
     if (!ymcc::settingsBaseline::supported(recovered)) return false;
     try { const auto main=ymcc::settingsBaseline::parseDocument(mainRaw);if(main.is_object())return ymcc::settingsBaseline::supported(main); } catch (...) {}
     const auto backupRaw = ymSettingsReadRaw(YM_SETTINGS_BACKUP_FILE);
     const auto backup=ymcc::settingsBaseline::parseDocument(backupRaw);
-    if(!backup.is_discarded())return ymcc::settingsBaseline::supported(backup);
+    if(!backup.is_discarded()){
+        const bool supported=ymcc::settingsBaseline::supported(backup);
+        if(restoringBackup)*restoringBackup=supported;
+        return supported;
+    }
     return mainRaw.empty() && backupRaw.empty() && !fspath::exists(YM_SETTINGS_FILE) && !fspath::exists(YM_SETTINGS_BACKUP_FILE);
 }
 // Inspect the prior backup before any rotation can erase native recovery
@@ -4548,6 +4554,7 @@ static json ymSettingsResetApplication(const json& defaults) {
         return json();
     };
     json current = objectFrom(mainRaw);
+    const bool replacingUntrustedPrimary=!ymcc::settingsBaseline::supported(current);
     if (!current.is_object()) current = objectFrom(backupRaw);
     json next = current.is_object() ? current : json::object();
     for (const auto* key : owned) next[key] = defaults[key];
@@ -4578,6 +4585,7 @@ static json ymSettingsResetApplication(const json& defaults) {
     };
     archive(YM_SETTINGS_FILE, mainRaw);
     archive(YM_SETTINGS_BACKUP_FILE, backupRaw);
+    const DesktopMouseDeckChange desktopDeckChange(g_desktopMouseDeckProof,replacingUntrustedPrimary);
     if (!sgWriteFileAtomic(YM_SETTINGS_FILE, content))
         throw std::runtime_error("Cannot activate recovered settings; old configuration retained");
     ymSettingsBootOwnerCommitted(current, next);
@@ -4598,7 +4606,8 @@ static bool ymSettingsWriteSection(const char* section, const json& value,
     SettingsFileGuard guard;
     const auto raw = ymSettingsReadRaw(YM_SETTINGS_FILE);
     auto all = ymSettingsReadUnlocked();
-    if (!ymSettingsHasCompatibleWriteBase(raw, all)) return false;
+    bool restoringBackup=false;
+    if (!ymSettingsHasCompatibleWriteBase(raw, all, &restoringBackup)) return false;
     all["schemaVersion"] = (std::max)(1, all.value("schemaVersion", 1));
     if (!all.contains("baselineId")) all["baselineId"] = "2026-08-09-user-default";
     const auto actionRulesBefore=gamepadSerialActionRuleSnapshot(all);
@@ -4614,6 +4623,8 @@ static bool ymSettingsWriteSection(const char* section, const json& value,
     const bool actionRulesChanged=gamepadSerialActionRulesDiffer(actionRulesBefore,all);
     GamepadSerialEvent::ConfigurationWrite actionConfiguration(actionRulesChanged);
     const auto serialized = all.dump(2);
+    // A section write can restore the backup's input target without editing input.
+    const DesktopMouseDeckChange desktopDeckChange(g_desktopMouseDeckProof,restoringBackup);
     if (!(commitCurrent ? sgWriteFileAtomicFlags(YM_SETTINGS_FILE, serialized, true, nullptr, commitCurrent)
                        : sgWriteFileAtomic(YM_SETTINGS_FILE, serialized))) return false;
     ymSettingsBootOwnerCommitted(bootOwnerBefore, all);
@@ -4880,7 +4891,8 @@ static bool ymSettingsPatchSection(const char* section, const json& patch) {
     SettingsFileGuard guard;
     const auto raw = ymSettingsReadRaw(YM_SETTINGS_FILE);
     const auto all = ymSettingsReadUnlocked();
-    if (!ymSettingsHasCompatibleWriteBase(raw, all)) return false;
+    bool restoringBackup=false;
+    if (!ymSettingsHasCompatibleWriteBase(raw, all, &restoringBackup)) return false;
     auto it = all.find(section);
     auto current = it != all.end() && it->is_object() ? *it : json::object();
     if (!current.is_object()) current = json::object();
@@ -4895,7 +4907,9 @@ static bool ymSettingsPatchSection(const char* section, const json& patch) {
     if(!ymSettingsPreserveMainBeforeWrite(raw))return false;
     const bool actionRulesChanged=gamepadSerialActionRulesDiffer(gamepadSerialActionRuleSnapshot(all),next);
     GamepadSerialEvent::ConfigurationWrite actionConfiguration(actionRulesChanged);
-    if(!sgWriteFileAtomic(YM_SETTINGS_FILE,next.dump(2)))return false;
+    const auto serialized=next.dump(2);
+    const DesktopMouseDeckChange desktopDeckChange(g_desktopMouseDeckProof,restoringBackup);
+    if(!sgWriteFileAtomic(YM_SETTINGS_FILE,serialized))return false;
     ymSettingsBootOwnerCommitted(all, next);
     if(actionRulesChanged)GamepadSerialEvent::rulesPublished();
     return true;

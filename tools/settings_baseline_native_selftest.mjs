@@ -75,6 +75,7 @@ const result=JSON.parse(ran.stdout.trim().split(/\r?\n/).at(-1));
 if(virtualStartWriteFailure){
  const rows=result.caseRecords;
  if(result.status!=='PASS'||result.scope!=='virtual-start-write-failure'||result.cases!==1||!Array.isArray(rows)||rows.length!==1||rows[0].name!=='admitted-write-failure-and-explicit-retry'||rows[0].pass!==true||!Number.isInteger(rows[0].assertions)||rows[0].assertions<1||result.installedSettingsWritten!==false||result.hardwareValidated!==false)throw Error('NATIVE_VIRTUAL_START_WRITE_FAILURE_SCOPE_MISMATCH');
+ if(result.observations?.backupPromotionRetiredDeckProof!==true||['application-reset','section-save','section-patch'].some(name=>result.observations.ordinaryRecoveryWriters?.[name]!==true))throw Error('NATIVE_DESKTOP_MOUSE_RECOVERY_COVERAGE_MISMATCH');
 }
 if(upgradeBoundaries){
  const fixture=fs.readFileSync(path.join(root,'tools/fixtures/settings_baseline_native.cpp'),'utf8');

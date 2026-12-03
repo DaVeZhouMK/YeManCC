@@ -14,9 +14,13 @@ export function prepareTouchProfilesNative({out,main,slice,groups}){
    if(!dependency)throw Error('Missing quoted touch dependency '+match[1]+' in '+relative);visit(dependency);
   }
  };
- for(const file of ['native/settings_baseline.h','native/input_startup_policy.h','native/controller_persona_settings.h','native/controller_persona.h','native/boot_mode_shortcuts.h','native/screen_touchpad_profile_store.h','native/boot_mode_preferences.h'])visit(path.join(repo,file));
+ for(const file of ['native/settings_baseline.h','native/input_startup_policy.h','native/controller_persona_settings.h','native/controller_persona.h','native/boot_mode_shortcuts.h','native/screen_touchpad_profile_store.h','native/boot_mode_preferences.h','native/desktop_mouse_deck_proof.h'])visit(path.join(repo,file));
  for(const [file,bytes]of seen){const target=path.join(root,path.relative(repo,file));fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,bytes,{flag:'wx'});}
- const guardBody=slice('class SettingsFileGuard {','// Defined beside the effective input consumer.');
+ const guardBody=slice('class SettingsLockTimeout :','// Defined beside the effective input consumer.');
+ const timeoutType=slice('class SettingsLockTimeout :','class SettingsFileGuard');
+ const group=groups.findIndex(body=>body.includes(timeoutType));
+ if(group<0||groups[group].split(timeoutType).length!==2)throw Error('Touch settings timeout declaration placement changed');
+ groups[group]=groups[group].replace(timeoutType,'');
  const writer=slice('static bool ymSettingsWriteSection(','// Native MSI shield writes');
  const handler=slice('    ipc_on("screenTouchpads.saveProfiles",','    ipc_on("screenTouchpads.set",');
  groups.push(writer);
@@ -100,6 +104,9 @@ static HWND WINAPI fixtureTouchNoWindow(DWORD,LPCWSTR,LPCWSTR,DWORD,int,int,int,
 #define CreateWindowExW fixtureTouchNoWindow
 #include "screen_touchpad_profile_store.h"
 #include "boot_mode_preferences.h"
+#include "desktop_mouse_deck_proof.h"
+using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
+static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
 #undef CreateWindowExW
 `;
  return {guard,ioPorts,touchHeaders,touchHandler,touchDispatch,includeRoot:root,extraInputs:inputs.map(row=>row.path)};

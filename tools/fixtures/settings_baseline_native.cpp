@@ -20,9 +20,9 @@
 #include "boot_mode_preferences.h"
 #include "decky_sidebar_manual_repair.h"
 #include "decky_sidebar_diagnostics.h"
+#include "desktop_mouse_deck_proof.h"
 #if defined(YMCC_SETTINGS_VIRTUAL_START_WRITE_FAILURE_SCOPE)
 #include "input_shortcut_toggle.h"
-#include "desktop_mouse_deck_proof.h"
 #include "virtual_start_protection.h"
 #endif
 #include <iostream>
@@ -36,6 +36,7 @@
 #include <optional>
 #include <stdexcept>
 using json = nlohmann::json;
+using DesktopMouseDeckChange = ymcc::desktopMouse::DeckProof::Change;
 
 // Test release string only. Actual running literal/receipt authority is a declared
 // fixture port below; this macro never asserts installed-image identity.
@@ -240,6 +241,7 @@ static bool read(SYSTEM_POWER_STATUS& value){value={};value.ACLineStatus=fixture
 }
 #endif
 namespace settingsIoFixture {
+static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
 static std::timed_mutex g_settingsFileMtx;
 static bool simulateArchiveTimeout=false;static unsigned long long timeAdvance=0;
 static ULONGLONG GetTickCount64(){if(simulateArchiveTimeout)timeAdvance+=2100;return ::GetTickCount64()+timeAdvance;}
@@ -1426,6 +1428,7 @@ static void inputHostRecordSwitchTimeout(const ymcc::VirtualStartProtection::Vie
 static void appendNativeLifecycleLog(const char*,const json&);
 // SETTINGS_BASELINE_VIRTUAL_START_GUARD
 #else
+static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
 struct InputHostTargetWriteGuard{bool admit(const json&,const json&,bool=false){if(beforeTargetAdmit)beforeTargetAdmit();++admitted;return true;}void commit(){}};
 #endif
 static bool boundedMonitorLarge=false,boundedMonitorArchive=false;
@@ -1564,6 +1567,51 @@ static int runVirtualStartWriteFailureScope(int argc,char** argv){
         !g_desktopMouseDeckProof.publish(token,DeckState::Clear,virtualStartClock,power),
    "successful recovery cannot revive a captured former primary observation");
   observations["backupPromotionRetiredDeckProof"]=true;
+
+  boundedMonitorLarge=boundedMonitorArchive=false;
+  using Writer=std::function<bool()>;
+  const std::pair<const char*,Writer> recoveryWriters[]={
+   {"application-reset",[&]{return ymSettingsResetApplication(before).value("ok",false);}},
+   {"section-save",[]{return ymSettingsWriteSection("music",{{"volume",0.33}});}},
+   {"section-patch",[]{return ymSettingsPatchSection("music",{{"volume",0.33}});}}
+  };
+  auto checkWriter=[&](const Writer& write,bool recovering,bool writeFails){
+   seed(before);
+   if(recovering){files[YM_SETTINGS_FILE]="{broken";files[YM_SETTINGS_BACKUP_FILE]=deckBackup.dump();}
+   const auto priorBytes=files.at(YM_SETTINGS_FILE);
+   const auto oldToken=g_desktopMouseDeckProof.readToken();
+   check(g_desktopMouseDeckProof.publish(oldToken,DeckState::Clear,virtualStartClock,power),"seed a primary receipt for a native writer");
+   bool reached=false;
+   beforeVirtualStartMainWrite=[&]{
+    reached=true;
+    const auto current=g_desktopMouseDeckProof.state(virtualStartClock,power);
+    check(recovering ? !g_desktopMouseDeckProof.readToken()&&current==DeckState::Unknown
+                     : g_desktopMouseDeckProof.readToken()==oldToken&&current==DeckState::Clear,
+          "native primary write must fence only recovery");
+   };
+   failMainWrite=writeFails;
+   bool written=false;
+   try{written=write();}catch(const std::runtime_error& e){
+    if(!writeFails||std::string_view(e.what())!="Cannot activate recovered settings; old configuration retained")throw;
+   }
+   failMainWrite=false;
+   beforeVirtualStartMainWrite={};
+   check(reached&&written!=writeFails,"native writer must reach the intended primary commit outcome");
+   if(writeFails)check(files.at(YM_SETTINGS_FILE)==priorBytes,"failed recovery must preserve the original primary bytes");
+   else check(inputHostTargetKey(disk()["input"])==(recovering?"steamdeck":"disabled"),"native writer must preserve the selected source's input target");
+   const auto state=g_desktopMouseDeckProof.state(virtualStartClock,power);
+   check(recovering ? state==DeckState::Unknown&&!g_desktopMouseDeckProof.publish(oldToken,DeckState::Clear,virtualStartClock,power)
+                    : state==DeckState::Clear&&g_desktopMouseDeckProof.readToken()==oldToken,
+         "settled native writer must not revive stale evidence or retire healthy evidence");
+  };
+  for(const auto& [name,write]:recoveryWriters){
+   observations["activeNativeWriter"]=name;
+   checkWriter(write,false,false);
+   checkWriter(write,true,false);
+   checkWriter(write,true,true);
+   observations["ordinaryRecoveryWriters"][name]=true;
+  }
+  observations.erase("activeNativeWriter");
   std::cout<<result(true).dump()<<'\n';return 0;
  }catch(const std::exception& error){auto report=result(false);report["error"]=error.what();std::cout<<report.dump()<<'\n';return 1;}
 }

@@ -19,6 +19,9 @@
 #include "input_startup_policy.h"
 #include "boot_mode_shortcuts.h"
 #include "boot_mode_preferences.h"
+#include "desktop_mouse_deck_proof.h"
+using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
+static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
 using json=nlohmann::json;
 static void need(bool v,const std::string& why){if(!v)throw std::runtime_error(why);}
 struct ObservedEntryLock {std::unique_lock<std::mutex> lock;explicit ObservedEntryLock(std::mutex& mx):lock(mx){}};
