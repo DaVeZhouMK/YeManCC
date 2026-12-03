@@ -180,6 +180,8 @@ import Feedback from './src/components/KeyFeedbackSettings.vue';
 import Fan from './src/views/FanView.vue';
 import Gesture from './src/components/GestureSummonSettings.vue';
 import Keyboard from './src/components/ControllerOutputKeyboard.vue';
+import OutputAction from './src/components/ControllerOutputAction.vue';
+import {newControllerShortcutRule} from '@/bridge/controllerShortcutRules';
 import BackgroundPreview from './src/components/BackgroundEffectPreview.vue';
 import OverflowGameName from './src/components/OverflowGameName.vue';
 import Dropdown from './src/components/Dropdown.vue';
@@ -221,6 +223,12 @@ const Nav=()=>h('div',{'data-gp-scope':'feedback-test'},[
   ]),h('details',[h('summary',{id:'disclosure'},'Disclosure'),h('p','Details')]),
 ]);
 const KeyboardPage=()=>h(Keyboard,{actionId:'keyboard.letter',code:'KeyA',onSelect:(_id,code)=>f.selectedKeys.push(code)});
+const outputMounted=ref(true);
+f.leaveOutput=async()=>{outputMounted.value=false;await nextTick();};
+const outputRule=newControllerShortcutRule('fixture',query.has('chooser')?'window.summon':'keyboard.letter');
+if(!query.has('chooser')) outputRule.params={key:'KeyA'};
+const OutputPage=()=>outputMounted.value?h(OutputAction,{rule:outputRule,variant:query.has('steps')?'steps':'tiles',disabled:false,
+  onKey:(_id,code)=>f.selectedKeys.push(code),onSequence:value=>f.actions.push(JSON.parse(value))}):null;
 const wallpaperPosition=ref({x:98,y:50});
 const Wallpaper=()=>h('div',{style:'width:200px'},[h(BackgroundPreview,{opacity:.6,blur:0,theme:'dark',position:wallpaperPosition.value,
   mediaUrl:'data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="50" height="50" fill="blue"/></svg>'),
@@ -242,7 +250,7 @@ const MonitorPage=()=>h(Monitor,{previewOnly:true,overviewOnly:query.has('overvi
 const sleepMounted=ref(true);
 f.leaveSleep=async()=>{sleepMounted.value=false;await nextTick();};
 const SleepPage=()=>h('div',{style:'width:480px'},[h('button',{id:'above-sleep'},'Previous'),sleepMounted.value?h(SleepRecovery):null]);
-const Page={power:Power,rtss:Rtss,settings:Settings,feedback:Feedback,fan:Fan,steam:Steam,gesture:Gesture,nav:Nav,keyboard:KeyboardPage,wallpaper:Wallpaper,name:LongName,form:Form,dropdown:Dropdowns,monitor:MonitorPage,sleep:SleepPage,'sleep-guard':SleepGuard}[query.get('page')];
+const Page={power:Power,rtss:Rtss,settings:Settings,feedback:Feedback,fan:Fan,steam:Steam,gesture:Gesture,nav:Nav,keyboard:KeyboardPage,output:OutputPage,wallpaper:Wallpaper,name:LongName,form:Form,dropdown:Dropdowns,monitor:MonitorPage,sleep:SleepPage,'sleep-guard':SleepGuard}[query.get('page')];
 f.fanPress=(el,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>withGamepadActivation(el,()=>el.click()));
 f.gamepadEvent=(el,kind,detail,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>el.dispatchEvent(new CustomEvent(kind,{detail,bubbles:true,cancelable:true})));
 let uiSeq=0;
@@ -329,6 +337,59 @@ try {
     await clearCues();
     await page.evaluate(([action,power])=>window.fixture.nativeAction(action,undefined,power),[action,power]);
   };
+  const keyboard=()=>page.locator('.keyboard-output-dialog');
+  const outputSummary=()=>page.locator('.output-summary');
+  await check('Shortcut output keyboard owns open and cancellation but selection sounds once', 'output', async () => {
+    await page.evaluate(()=>window.fixture.startGamepad());
+    const opener=outputSummary(); await opener.focus();
+    await pad('confirm'); await expected('ShowModal'); await keyboard().waitFor();
+    await pad('back'); await expected('HideModal'); await keyboard().waitFor({state:'detached'});
+    await page.waitForFunction(()=>document.activeElement?.matches('.output-summary'));
+    assert.deepEqual(await page.evaluate(()=>window.fixture.selectedKeys),[]);
+    await clearCues(); await opener.click(); await expected('ShowModal');
+    await keyboard().getByRole('button',{name:'选择 KeyF',exact:true}).focus();
+    await pad('confirm'); await expected('DefaultOk'); await keyboard().waitFor({state:'detached'});
+    assert.deepEqual(await page.evaluate(()=>window.fixture.selectedKeys),['KeyF']);
+  });
+  for(const variant of ['tiles','steps']) {
+    await check('Choosing keyboard output from '+variant+' picker launches the same acknowledged modal', 'output&chooser=1'+(variant==='steps'?'&steps=1':''), async () => {
+      await page.evaluate(()=>window.fixture.startGamepad());
+      await outputSummary().focus(); await pad('confirm'); await expected('DefaultOk');
+      const type=page.getByRole('button',{name:/^键盘按键/}); await type.focus();
+      await pad('confirm'); await expected('ShowModal'); await keyboard().waitFor();
+      await pad('back'); await expected('HideModal'); await keyboard().waitFor({state:'detached'});
+      assert.equal(await type.isVisible(),true);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.selectedKeys),[]);
+    });
+  }
+  await check('A four-key chord rejects a fifth without a cue and applies one confirmed step', 'output', async () => {
+    await page.evaluate(()=>window.fixture.startGamepad());
+    await page.locator('.sequence-add-key').focus(); await pad('confirm'); await expected('ShowModal');
+    for (const code of ['KeyQ','KeyW','KeyE','KeyR','KeyT']) {
+      await keyboard().getByRole('button',{name:'选择 '+code,exact:true}).focus(); await pad('confirm');
+      if(code==='KeyT')assert.deepEqual(await sounds(),[]);
+      else await expected('DefaultOk');
+    }
+    await keyboard().locator('.keyboard-combo-confirm').focus(); await pad('confirm'); await expected('DefaultOk');
+    await keyboard().waitFor({state:'detached'});
+    const changes=await page.evaluate(()=>window.fixture.actions);
+    assert.equal(changes.length,1); assert.deepEqual(changes[0].steps.at(-1).keys.map(key=>key.code),['KeyQ','KeyW','KeyE','KeyR']);
+  });
+  for (const reason of ['programmatic','silent','window-epoch','unmount']) {
+    await check('Keyboard modal keeps feedback scoped: '+reason, 'output', async () => {
+      await page.evaluate(()=>window.fixture.startGamepad());
+      const open=outputSummary();
+      if(reason==='programmatic') await open.evaluate(el=>el.click());
+      else if(reason==='silent') {await open.evaluate(el=>el.setAttribute('data-key-feedback-silent',''));await open.click();}
+      else {await open.focus();await pad('confirm');await expected('ShowModal');}
+      await keyboard().waitFor();
+      if(reason==='window-epoch') await page.evaluate(()=>window.dispatchEvent(new CustomEvent('ipc:window.keyFeedbackEpoch',{detail:{epoch:'8'}})));
+      if(reason==='unmount') {await clearCues();await page.evaluate(()=>window.fixture.leaveOutput());}
+      else await pad('back');
+      await keyboard().waitFor({state:'detached'});assert.deepEqual(await sounds(),[]);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.actions),[]);
+    });
+  }
   await check('B returns from a real sleep setting to the selected header with one cue', 'sleep-guard', async () => {
     const heading=page.locator('[data-settings-section="protection"]'), control=button('睡眠暂停游戏');
     await page.setViewportSize({width:1280,height:720});

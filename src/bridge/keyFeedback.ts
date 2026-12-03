@@ -38,7 +38,7 @@ export function keyFeedbackOutputSettings(settings: KeyFeedbackSettings) {
 let feedbackDocument = '';
 let soundAllowed = false;
 let vibrationAllowed = false;
-type KeyFeedbackScope = readonly [...SharedPowerWriteScope, overlay: string, presentation: number, windowEpoch: string];
+export type KeyFeedbackScope = readonly [...SharedPowerWriteScope, overlay: string, presentation: number, windowEpoch: string];
 let overlaySession = '';
 let presentation = 0;
 let windowEpoch = '';
@@ -159,6 +159,14 @@ export function feedbackOnChange<T>(event: MouseEvent, cue: 'ChangeTabs' | 'Inne
 
 function visibleFeedbackTarget(target: HTMLElement): boolean {
   return target.getClientRects().length > 0 && getComputedStyle(target).visibility === 'visible';
+}
+
+// A teleported popup cannot inherit the opener's DOM feedback exclusions.
+export function captureKeyFeedbackPopupActivation(event: MouseEvent): KeyFeedbackScope | null {
+  const power = captureKeyFeedbackActivationPower(event);
+  const target = event.currentTarget;
+  return power && target instanceof HTMLElement && visibleFeedbackTarget(target) &&
+    !target.closest('[hidden], [inert], [aria-hidden="true"], [data-key-feedback-silent], [aria-disabled="true"], :disabled') ? power : null;
 }
 
 export function feedbackOnSwitch(event: MouseEvent, expected: boolean, read: () => boolean,

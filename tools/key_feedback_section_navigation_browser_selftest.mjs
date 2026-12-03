@@ -89,7 +89,7 @@ try{
       assert.equal(await active(tab),true);
       await tab.evaluate(el=>el.removeAttribute('data-gp-disable-nav-sounds'));
       await within.focus();
-      assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+      assert.deepEqual(await input('confirm'),expected(controller?'DefaultOk':'ShowModal'));
       if(controller){
         assert.equal(await page.evaluate(()=>window.__gamepadAudit.editing()),true);
         assert.deepEqual(await input('back'),[],'The first B only cancels slider editing');
@@ -97,9 +97,31 @@ try{
       }else{
         const keyboard=page.locator('.keyboard-output-dialog');
         await keyboard.waitFor();
-        const closed=await input('back');
+        assert.deepEqual(await input('back'),expected('HideModal'));
         await keyboard.waitFor({state:'detached'});
-        assert.ok(!closed.some(sound=>sound.cue==='BasicNav'),'Closing the keyboard cannot also announce a section return');
+        assert.equal(await page.evaluate(()=>window.__customTouchMemory.writes.length),0);
+        assert.equal(await active(within),true);
+        assert.deepEqual(await input('confirm'),expected('ShowModal'));
+        await keyboard.waitFor();
+        assert.deepEqual(await input('back',[2,2,9]),[],'Stale B can dismiss without producing a cue');
+        await keyboard.waitFor({state:'detached'});
+        await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+        await within.tap();
+        await keyboard.waitFor();
+        assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds),expected('ShowModal'));
+        const close=keyboard.locator('.keyboard-close');
+        await close.focus();
+        assert.deepEqual(await input('confirm'),expected('HideModal'));
+        await keyboard.waitFor({state:'detached'});
+        assert.deepEqual(await input('confirm'),expected('ShowModal'));
+        await keyboard.waitFor();
+        await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+        await keyboard.getByRole('button',{name:'选择 KeyF',exact:true}).tap();
+        await keyboard.waitFor({state:'detached'});
+        await page.waitForFunction(()=>window.__customTouchMemory.writes.length===1);
+        assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds),expected('DefaultOk'));
+        assert.equal(await page.evaluate(()=>window.__customTouchMemory.config.keys.at(-1).keys[0].code),'KeyF');
+        await within.focus();
       }
       assert.equal(await active(within),true);
       assert.deepEqual(await input('back'),expected('BasicNav'));
