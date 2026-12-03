@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { feedbackOnChange, feedbackOnSwitch } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackPopupActivation, feedbackOnChange, feedbackOnSwitch, sendKeyFeedback } from '@/bridge/keyFeedback';
 // [AI:USER:SETTINGS] 外观、诊断日志、更新各按对应控件作用；导出日志→生成日志包，不代表问题已诊断或功能已验收。
 // 更新进度/安装结果与设置保存分别呈现；修改本项保留其他模块用户配置，具体持久化读 bridge/settingsRepository.ts。
 import DiagnosticLogPauseClearButton from '@/components/DiagnosticLogPauseClearButton.vue';
@@ -481,26 +481,35 @@ async function loadDetailLogging(): Promise<void> {
     /* 保持默认 */
   }
 }
-async function toggleDetailLogging(): Promise<void> {
-  if (detailLogBusy.value) return;
+function onDetailLoggingClick(event: MouseEvent): void {
+  const epoch = settingsFeedbackEpoch;
+  void feedbackOnSwitch(event, !detailLoggingEnabled.value, () => detailLoggingEnabled.value,
+    (next, accepted) => toggleDetailLogging(next, () => { if (epoch === settingsFeedbackEpoch) accepted(); }));
+}
+async function toggleDetailLogging(next: boolean, accepted: () => void): Promise<void> {
+  if (detailLogBusy.value || detailMaintenanceBusy.value) return;
   detailLogBusy.value = true;
   errMsg.value = '';
   try {
     const r = await invoke<{ ok?: boolean; virtual?: boolean; reason?: string }>('logs.domainSetEnabled', {
       domain: 'virtual',
-      enabled: !detailLoggingEnabled.value,
+      enabled: next,
     });
     if (r.ok !== true || typeof r.virtual !== 'boolean') throw new Error(r.reason || '日志设置未能确认保存');
     detailLoggingEnabled.value = r.virtual;
+    if (r.virtual === next) accepted();
   } catch (e) {
-    // Failed changes still need to be visible; successful changes have no extra feedback.
+    // Keep failures visible without acknowledging the requested switch change.
     errMsg.value = '日志设置失败：' + (e instanceof Error ? e.message : String(e));
   } finally {
     detailLogBusy.value = false;
   }
 }
-async function exportAllLogs(): Promise<void> {
-  if (detailLogBusy.value) return;
+async function exportAllLogs(event: MouseEvent): Promise<void> {
+  if (detailLogBusy.value || detailMaintenanceBusy.value) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const target = event.currentTarget as HTMLElement;
+  const epoch = settingsFeedbackEpoch;
   detailLogBusy.value = true;
   detailLogStatus.value = '正在打包全部日志…';
   try {
@@ -527,7 +536,7 @@ async function exportAllLogs(): Promise<void> {
       detailLogStatus.value = `导出未完成：${describeLogExportFailure(r)}`;
       return;
     }
-    if (r?.ok !== true || typeof r.path !== 'string' || !r.path) {
+    if (r?.ok !== true || typeof r.path !== 'string' || !r.path.trim()) {
       detailLogStatus.value = '导出结果未确认：未收到有效的 ZIP 路径。';
       return;
     }
@@ -542,6 +551,9 @@ async function exportAllLogs(): Promise<void> {
       else if (steam.status !== 'collected') detailLogStatus.value += `（${steam.status || '状态未知'}）`;
     }
     if (r.cleanupOk === false) detailLogStatus.value += '；临时文件清理未完成';
+    if (settingsActive.value && settingsSection.value === 'diagnostics' && epoch === settingsFeedbackEpoch) {
+      sendKeyFeedback('DefaultOk', target, origin);
+    }
   } catch (e) {
     detailLogStatus.value = '导出结果未确认：' + (e instanceof Error ? e.message : String(e));
   } finally {
@@ -1066,9 +1078,9 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
  <template #diagnostics="{ active }"><div class="diagnostics-flow"><section class="card fan-log-card" aria-label="诊断日志">
       <h3 class="card-title">诊断日志</h3>
       <div class="fan-log-actions">
-        <button class="fan-log-action" :class="{ enabled: detailLoggingEnabled }" type="button" :disabled="detailLogBusy || detailMaintenanceBusy" :aria-pressed="detailLoggingEnabled" data-key-feedback-own-cue @click="feedbackOnChange($event, 'switch', !detailLoggingEnabled, () => detailLoggingEnabled, toggleDetailLogging)">{{ detailLoggingEnabled ? '高频日志 · 开' : '高频日志 · 关' }}</button>
-        <DiagnosticLogPauseClearButton :disabled="detailLogBusy" @busy-change="value=>detailMaintenanceBusy=value" @changed="loadDetailLogging" @status="value=>detailLogStatus=value" @error="value=>errMsg=value" />
-        <button class="fan-log-action" type="button" :disabled="detailLogBusy || detailMaintenanceBusy" title="包含 Windows 电源报告查询" @click="exportAllLogs">导出日志</button>
+        <button class="fan-log-action" :class="{ enabled: detailLoggingEnabled }" type="button" :disabled="detailLogBusy || detailMaintenanceBusy" :aria-pressed="detailLoggingEnabled" data-key-feedback-own-cue @click="onDetailLoggingClick">{{ detailLoggingEnabled ? '高频日志 · 开' : '高频日志 · 关' }}</button>
+        <DiagnosticLogPauseClearButton :active="active && settingsActive" :disabled="detailLogBusy" @busy-change="value=>detailMaintenanceBusy=value" @changed="loadDetailLogging" @status="value=>detailLogStatus=value" @error="value=>errMsg=value" />
+        <button class="fan-log-action" type="button" :disabled="detailLogBusy || detailMaintenanceBusy" title="包含 Windows 电源报告查询" data-key-feedback-own-cue @click="exportAllLogs">导出日志</button>
       </div>
       <p v-if="detailLogStatus" class="muted body fan-log-status" role="status">{{ detailLogStatus }}</p>
     </section>

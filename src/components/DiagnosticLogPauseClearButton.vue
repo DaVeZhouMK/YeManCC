@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import { getCurrentInstance, nextTick, onBeforeUnmount, ref } from 'vue';
+import { getCurrentInstance, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import AppIcon from './AppIcon.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
+import {
+  captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation,
+  createPopupKeyFeedback, sendKeyFeedback, type KeyFeedbackScope,
+} from '@/bridge/keyFeedback';
 import {
   deleteCurrentDiagnosticLogs, isDiagnosticLogMaintenanceBusy,
   DIAGNOSTIC_LOG_DELETE_SCOPE, DIAGNOSTIC_LOG_PRESERVED_SCOPE,
 } from '@/bridge/diagnosticLogMaintenance';
 
-const props = withDefaults(defineProps<{ disabled?: boolean }>(), { disabled: false });
+const props = defineProps<{ active: boolean; disabled?: boolean }>();
 const emit = defineEmits<{
   (event: 'busy-change', busy: boolean): void;
   (event: 'changed'): void;
@@ -18,65 +22,86 @@ const showConfirmation = ref(false);
 const busy = ref(false);
 const trigger = ref<HTMLButtonElement | null>(null);
 const cancelButton = ref<HTMLButtonElement | null>(null);
+const panel = ref<HTMLElement | null>(null);
+const feedback = createPopupKeyFeedback();
 const descriptionId = 'diagnostic-log-delete-description-' + getCurrentInstance()!.uid;
 let mounted = true;
 
 function unlisten(): void {
-  window.removeEventListener('ipc:gamepad-back', back);
+  window.removeEventListener('gp:page-command', pageCommand);
   window.removeEventListener('keydown', keydown, true);
 }
-async function open(): Promise<void> {
-  if (props.disabled || busy.value || isDiagnosticLogMaintenanceBusy()) return;
+function ownsDialog(): boolean {
+  if (!props.active || !showConfirmation.value || !panel.value?.isConnected) return false;
+  const modals = document.querySelectorAll<HTMLElement>('[data-gp-modal]');
+  for (let i = modals.length - 1; i >= 0; i--) {
+    const modal = modals[i];
+    if (modal.getClientRects().length && getComputedStyle(modal).visibility === 'visible') return modal === panel.value;
+  }
+  return false;
+}
+async function open(event: MouseEvent): Promise<void> {
+  if (!props.active || props.disabled || showConfirmation.value || busy.value || isDiagnosticLogMaintenanceBusy()) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
   showConfirmation.value = true;
-  window.addEventListener('ipc:gamepad-back', back);
+  window.addEventListener('gp:page-command', pageCommand);
   window.addEventListener('keydown', keydown, true);
   await nextTick();
-  if (mounted && showConfirmation.value) focusGamepadElement(cancelButton.value);
+  if (!ownsDialog()) return;
+  feedback.show(panel.value, origin);
+  focusGamepadElement(cancelButton.value);
 }
-async function close(): Promise<void> {
-  if (busy.value) return;
+async function close(dismissed: boolean, origin: KeyFeedbackScope | null = null): Promise<void> {
+  const restoreFocus = ownsDialog();
+  feedback.close(dismissed && restoreFocus, origin);
   showConfirmation.value = false;
   unlisten();
   await nextTick();
-  if (mounted) focusGamepadElement(trigger.value);
+  if (restoreFocus && props.active && mounted && !showConfirmation.value) focusGamepadElement(trigger.value);
 }
-function back(event: Event): void {
-  if (!showConfirmation.value) return;
+function dismiss(event: MouseEvent): void {
+  if (!busy.value && ownsDialog()) void close(true, captureKeyFeedbackPopupActivation(event));
+}
+function pageCommand(event: Event): void {
+  if ((event as CustomEvent<{ action: string }>).detail?.action !== 'back' || event.defaultPrevented || !ownsDialog()) return;
   event.preventDefault();
-  void close();
+  if (!busy.value) void close(true, captureKeyFeedbackGamepadPower());
 }
 function keydown(event: KeyboardEvent): void {
-  if (event.key !== 'Escape' || !showConfirmation.value) return;
+  if (event.key !== 'Escape' || event.defaultPrevented || !ownsDialog()) return;
   event.preventDefault();
   event.stopPropagation();
-  void close();
+  if (!busy.value) void close(true, captureKeyFeedbackActivationPower(event));
 }
-async function confirm(): Promise<void> {
-  if (props.disabled || busy.value || isDiagnosticLogMaintenanceBusy()) return;
+async function confirm(event: MouseEvent): Promise<void> {
+  if (!ownsDialog() || props.disabled || busy.value || isDiagnosticLogMaintenanceBusy()) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
   busy.value = true;
   emit('busy-change', true);
   emit('error', '');
   emit('status', '正在临时停写、删除当前日志并恢复原日志开关…');
   try {
     const result = await deleteCurrentDiagnosticLogs();
+    if (result.ok && ownsDialog()) sendKeyFeedback('DefaultOk', panel.value, origin);
     emit('status', result.status);
     emit('error', result.error);
     if (result.changed) emit('changed');
   } finally {
     busy.value = false;
     emit('busy-change', false);
-    if (mounted) await close();
+    if (mounted && showConfirmation.value) await close(false);
   }
 }
-onBeforeUnmount(() => { mounted = false; unlisten(); });
+watch(() => props.active, active => { if (!active && showConfirmation.value) void close(false); });
+onBeforeUnmount(() => { mounted = false; feedback.close(false); unlisten(); });
 </script>
 
 <template>
   <button ref="trigger" type="button" class="diagnostic-log-delete-button" :disabled="disabled || busy"
-    :aria-busy="busy" aria-haspopup="dialog" :aria-expanded="showConfirmation" @click="open">删除日志</button>
+    :aria-busy="busy" aria-haspopup="dialog" :aria-expanded="showConfirmation" data-key-feedback-own-cue @click="open">删除日志</button>
   <Teleport to="body">
-    <div v-if="showConfirmation" class="diagnostic-log-delete-shade" @click.self="close">
-      <section class="diagnostic-log-delete-dialog" role="dialog" aria-modal="true" aria-label="删除当前诊断日志"
+    <div v-if="showConfirmation" class="diagnostic-log-delete-shade" @click.self="dismiss">
+      <section ref="panel" class="diagnostic-log-delete-dialog" role="dialog" aria-modal="true" aria-label="删除当前诊断日志"
         :aria-describedby="descriptionId" :aria-busy="busy" data-gp-modal data-gp-page-lock>
         <h2><AppIcon name="warning" />删除当前诊断日志</h2>
         <div :id="descriptionId" class="diagnostic-log-delete-description">
@@ -87,9 +112,9 @@ onBeforeUnmount(() => { mounted = false; unlisten(); });
         </div>
         <p v-if="busy" role="status" aria-live="polite">正在处理，请稍候…</p>
         <div class="diagnostic-log-delete-actions">
-          <button ref="cancelButton" type="button" :disabled="busy" data-gp-row="0" data-gp-col="0" @click="close"><span class="controller-key" data-controller-key="B">B</span> 取消</button>
+          <button ref="cancelButton" type="button" :disabled="busy" data-gp-row="0" data-gp-col="0" data-key-feedback-own-cue @click="dismiss"><span class="controller-key" data-controller-key="B">B</span> 取消</button>
           <button type="button" class="diagnostic-log-delete-confirm" :disabled="disabled || busy"
-            data-gp-row="0" data-gp-col="1" @click="confirm">确认删除</button>
+            data-gp-row="0" data-gp-col="1" data-key-feedback-own-cue @click="confirm">确认删除</button>
         </div>
       </section>
     </div>

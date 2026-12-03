@@ -28,6 +28,102 @@ const server=createServer((request,response)=>{
 });
 await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
 const cases=[],failures=[];
+async function diagnosticControlsFeedback(page,input,expected){
+  const diagnostics=page.locator('[data-settings-section="diagnostics"]');
+  const appearance=page.locator('[data-settings-section="appearance"]');
+  const gate=page.getByRole('button',{name:/^高频日志 ·/});
+  const remove=page.getByRole('button',{name:'删除日志',exact:true});
+  const exportLogs=page.getByRole('button',{name:'导出日志',exact:true});
+  const modal=page.getByRole('dialog',{name:'删除当前诊断日志'});
+  const cancel=modal.getByRole('button',{name:/取消/});
+  const confirm=modal.getByRole('button',{name:'确认删除',exact:true});
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds);
+  const fixture=patch=>page.evaluate(patch=>Object.assign(window.__settingsFeedback,patch),patch);
+  const held=()=>page.waitForFunction(()=>typeof window.__settingsFeedback.release==='function');
+  const release=()=>page.evaluate(()=>window.__settingsFeedback.release());
+  const deleteCalls=()=>page.evaluate(()=>window.__settingsFeedback.deleteCalls);
+  const ready=()=>page.locator('.fan-log-actions .diagnostic-log-delete-button:enabled').waitFor();
+  const closed=()=>modal.waitFor({state:'detached'});
+  await diagnostics.focus();
+  assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  await gate.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await active(remove),true);
+  assert.deepEqual(await input('confirm'),expected('ShowModal'));
+  await modal.waitFor();
+  assert.equal(await active(cancel),true);
+  assert.deepEqual(await input('back'),expected('HideModal'));
+  await closed();
+  assert.equal(await active(remove),true);
+
+  for(const dismiss of ['touch','Escape','confirm','stale-back']){
+    await clear();await remove.tap();await modal.waitFor();
+    assert.deepEqual(await sounds(),expected('ShowModal'));
+    await clear();
+    if(dismiss==='touch')await cancel.tap();
+    else if(dismiss==='Escape')await page.keyboard.press('Escape');
+    else if(dismiss==='confirm')await input('confirm');
+    else await input('back',[2,2,9]);
+    await closed();
+    assert.deepEqual(await sounds(),dismiss==='stale-back'?[]:expected('HideModal'));
+  }
+  assert.equal(await deleteCalls(),0,'No cancellation can delete logs');
+
+  for(const mode of ['match','malformed','restore-fail','leave','hidden']){
+    await fixture({hold:true,deleteReply:mode});
+    await remove.focus();assert.deepEqual(await input('confirm'),expected('ShowModal'));
+    assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+    assert.equal(await active(confirm),true);
+    await clear();
+    if(mode==='malformed')await confirm.tap();
+    else assert.deepEqual(await input('confirm'),[]);
+    await held();
+    assert.equal(await confirm.isDisabled(),true);
+    assert.deepEqual(await input('back'),[]);
+    await page.keyboard.press('Escape');
+    assert.equal(await modal.isVisible(),true,'Busy B and Esc must not dismiss the dialog');
+    assert.equal(await active(diagnostics),false,'Busy B must not return to the section title');
+    assert.deepEqual(await sounds(),[]);
+    if(mode==='leave'){
+      await appearance.evaluate(el=>el.click());await closed();
+      await diagnostics.tap();await clear();
+    }
+    if(mode==='hidden')await page.evaluate(()=>{
+      window.dispatchEvent(new Event('ipc:window.hidden'));
+      window.dispatchEvent(new Event('ipc:window.shown'));
+    });
+    await release();await closed();await ready();
+    assert.deepEqual(await sounds(),mode==='match'?expected('DefaultOk'):[]);
+  }
+  assert.equal(await deleteCalls(),5,'At most one request per explicit confirmation');
+
+  await remove.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await active(exportLogs),true);
+  for(const mode of ['match','no-path','empty','unverified','reject','leave']){
+    await fixture({hold:true,exportReply:mode});
+    await clear();
+    if(mode==='match')assert.deepEqual(await input('confirm'),[]);
+    else await exportLogs.tap();
+    await held();assert.deepEqual(await sounds(),[]);
+    if(mode==='leave'){await appearance.tap();await diagnostics.tap();await clear();}
+    await release();await ready();
+    assert.deepEqual(await sounds(),mode==='match'?expected('DefaultOk'):[]);
+  }
+  assert.equal(await page.evaluate(()=>window.__settingsFeedback.exportCalls),6);
+
+  for(const [mode,cue,state] of [['mismatch',null,false],['fail',null,false],['match','ToggleOn',true],['match','ToggleOff',false]]){
+    await fixture({hold:true,logGateReply:mode});
+    await gate.focus();assert.deepEqual(await input('confirm'),[]);
+    await held();await release();await ready();
+    assert.equal(await gate.getAttribute('aria-pressed'),String(state));
+    assert.deepEqual(await sounds(),cue?expected(cue):[]);
+  }
+  await gate.focus();assert.deepEqual(await input('back'),expected('BasicNav'));
+  assert.equal(await active(diagnostics),true);
+}
 async function settingsControlsFeedback(page,input,expected){
   const appearance=page.locator('[data-settings-section="appearance"]');
   const updates=page.locator('[data-settings-section="updates"]');
@@ -111,6 +207,7 @@ async function settingsControlsFeedback(page,input,expected){
   assert.equal(await page.evaluate(()=>window.__settingsFeedback.accelWrites),7);
   assert.deepEqual(await sounds(),[]);
 
+  await diagnosticControlsFeedback(page,input,expected);
   const device=page.locator('[data-settings-section="device"]');
   await device.focus();
   assert.deepEqual(await input('confirm'),expected('InnerTabs'));

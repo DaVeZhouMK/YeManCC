@@ -54,7 +54,8 @@ const shortcutFeedback = new URLSearchParams(location.search).get('shortcutFeedb
 const settingsFeedback = new URLSearchParams(location.search).get('settingsFeedback') === '1'
  ? { placementWrites: [] as string[], accelWrites: 0, running: false,
      policyFields: [] as string[][], latePolicyDelta: null as Record<string, unknown> | null,
-     placementReply: 'match', accelReply: 'match', hold: false, release: null as (() => void) | null }
+     placementReply: 'match', accelReply: 'match', hold: false, release: null as (() => void) | null,
+     deleteCalls: 0, deleteReply: 'match', exportCalls: 0, exportReply: 'match', logGateReply: 'match' }
  : null;
 if(settingsFeedback) (window as any).__settingsFeedback = settingsFeedback;
 async function holdSettingsFeedback() {
@@ -293,14 +294,29 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='radial.status')return fixture()?.radialSourceStatus||{fullScreenInstalled:true,rawRegistered:true,rawObservedDevices:0,rawState:'registered-awaiting-touch-report'};
  if(cmd==='window.gestureSummonStatus')return {enabled:true,available:true};
  if(cmd==='logs.domainGetEnabled')return {gyro:!!fixture().loggingEnabled,virtual:!!fixture().loggingEnabled};
- if(cmd==='logs.domainSetEnabled'){fixture().loggingEnabled=args.enabled;return {ok:true,gyro:!!args.enabled,virtual:!!args.enabled};}
+ if(cmd==='logs.domainSetEnabled'){
+  await holdSettingsFeedback();
+  if(settingsFeedback?.logGateReply==='fail')return {ok:false,reason:'fixture-log-gate-denied'};
+  if(settingsFeedback?.logGateReply!=='mismatch')fixture().loggingEnabled=args.enabled;
+  const enabled=!!fixture().loggingEnabled;
+  return {ok:true,gyro:enabled,virtual:enabled};
+ }
  if(cmd==='logs.deleteCurrent'){
   const before=!!fixture().loggingEnabled;fixture().logTrace=['capture','pause','ack'];fixture().loggingEnabled=false;
-  await new Promise(resolve=>setTimeout(resolve,160));
-  fixture().logTrace.push('clear','restore');fixture().loggingEnabled=before;
-  return {protocol:'ymcc.current-diagnostic-logs.v2',ok:true,busy:false,captured:true,pauseAcknowledged:true,deleteAttempted:true,restored:true,originalGates:{gyro:before,virtual:before},restoredGates:{gyro:before,virtual:before},files:fixture().currentLogFiles.map(name=>({name,state:'deleted',error:''})),pauseError:'',deleteError:'',restoreError:''};
+  if(settingsFeedback){settingsFeedback.deleteCalls++;await holdSettingsFeedback();}
+  else await new Promise(resolve=>setTimeout(resolve,160));
+  const restored=settingsFeedback?.deleteReply!=='restore-fail';
+  fixture().logTrace.push('clear','restore');fixture().loggingEnabled=restored&&before;
+  if(settingsFeedback?.deleteReply==='malformed')return {ok:true};
+  return {protocol:'ymcc.current-diagnostic-logs.v2',ok:restored,busy:false,captured:true,pauseAcknowledged:true,deleteAttempted:true,restored,originalGates:{gyro:before,virtual:before},restoredGates:{gyro:restored&&before,virtual:restored&&before},files:fixture().currentLogFiles.map(name=>({name,state:'deleted',error:''})),pauseError:'',deleteError:'',restoreError:restored?'':'fixture-restore-unconfirmed'};
  }
- if(cmd==='logs.exportAll')return {ok:true,path:'G:/YMCC-H5-Memory/Logs.zip',count:16};
+ if(cmd==='logs.exportAll'){
+  if(settingsFeedback){settingsFeedback.exportCalls++;await holdSettingsFeedback();}
+  if(settingsFeedback?.exportReply==='unverified')return {ok:false,reason:'promoted-archive-unreadable',unverifiedPath:'G:/YMCC-H5-Memory/Logs.zip'};
+  if(settingsFeedback?.exportReply==='empty')return {ok:false,reason:'fixture-no-data'};
+  if(settingsFeedback?.exportReply==='reject')throw new Error('fixture-export-denied');
+  return {ok:true,path:settingsFeedback?.exportReply==='no-path'?' ':'G:/YMCC-H5-Memory/Logs.zip',count:16};
+ }
  if(settingsFeedback&&cmd==='updateAccel.get')return {exists:true,known:true,running:settingsFeedback.running};
  if(settingsFeedback&&cmd==='updateAccel.set'){
   settingsFeedback.accelWrites++;
