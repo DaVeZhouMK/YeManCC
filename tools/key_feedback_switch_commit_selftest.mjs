@@ -114,11 +114,14 @@ const mocks = {
     export const PW={YEMAN:'fixture'},captureSleepPowerWrite=()=>({}),captureStaticWakeAdmission=()=>({});
     export const sleepGuardGet=async()=>({mode:'custom',pauseGameOnSleep:true,retryOnEntryFailure:true,retryOnSleepTimeout:true,retryOnNonUserWake:false,wakePasswordEnabled:false});
     export async function sleepGuardSetConfig(patch){await f().effect('sleep-guard');f().sleepChanges.push(patch);}
-    export const getPowerBtnIdx=async()=>2,setPowerBtnIdx=async()=>{},getActiveScheme=async()=>PW.YEMAN,reactivateCurrentScheme=async()=>{};
+    export const getPowerBtnIdx=async ac=>{const value=f().sleepButtons[ac?'ac':'dc'];if(f().buttonReadHold)await new Promise(resolve=>f().buttonReadReady.push(resolve));return value;};
+    export async function setPowerBtnIdx(ac,value){await f().effect('power-button');if(f().mismatch)return {saved:false};f().sleepButtons[ac?'ac':'dc']=value;return {saved:true,applied:false};}
+    export const getActiveScheme=async()=>PW.YEMAN,reactivateCurrentScheme=async()=>{};
     export const readHibernateState=async()=>({enabledKnown:true,enabled:f().hibernateEnabled,supportedKnown:true,supported:true});
     export async function setHibernate(on){await f().effect('hibernate');f().hibernateEnabled=on;return {exitCode:0};}
     export const readHibernateSize=async()=>50,setHibernateSize=async()=>{},readTotalMemoryGB=async()=>16;
-    export const readSleepTimeouts=async()=>({acScreen:0,dcScreen:0,acSleep:0,dcSleep:0,acHibernate:0,dcHibernate:0}),setSleepTimeout=async()=>{};
+    export const readSleepTimeouts=async()=>({...f().sleepTimeouts});
+    export async function setSleepTimeout(field,ac,value){await f().effect('sleep-timeout');if(f().mismatch)return {saved:false};const key=(ac?'ac':'dc')+field[0].toUpperCase()+field.slice(1);f().sleepTimeouts[key]=value;return {saved:true,applied:!f().inactiveSave};}
     export const getSleepPowerPlanOptimizationEnabled=async()=>true,setSleepPowerPlanOptimizationEnabled=async()=>f().effect('sleep-plan');
     export const getStaticWakeAutoScanEnabled=async()=>true,setStaticWakeAutoScanEnabled=async()=>f().effect('scan-preference');
     export const getStaticWakeStatus=async()=>({enabled:false,phase:'idle',lastScanEpoch:0,devices:0,software:0,timers:0,protectedDevices:0,failed:0,restorePending:0,lastError:''});
@@ -199,6 +202,8 @@ const query=new URLSearchParams(location.search);
 const f=window.fixture={sounds:[],policies:[],calls:[],settings:{},task:false,taskReads:0,rtss:true,monitor:true,floating:false,visible:true,game:null,power:{ready:true,gen:7,serial:2,sequence:10}};
 f.sleepAuto=false; f.sleepWrites=[];
 f.hibernateEnabled=true; f.sleepChanges=[];
+f.sleepButtons={ac:2,dc:2};f.buttonReadReady=[];
+f.sleepTimeouts={acScreen:0,dcScreen:0,acSleep:0,dcSleep:0,acHibernate:0,dcHibernate:0};
 f.listen=(event,fn)=>{window.addEventListener(event,fn);return()=>window.removeEventListener(event,fn);};
 f.sleepPower=(ready,gen,sequence)=>{f.power={ready,gen,serial:2,sequence};window.dispatchEvent(new Event('fixture:power'));};
 f.monitorSaved=normalizeMonitorOutput({enabled:true,output:'ymcc',ymccTemplate:'A'});
@@ -268,7 +273,9 @@ f.holdGamepad=async()=>{let signal; const started=new Promise(resolve=>signal=re
 const hidden=ref(false);f.hidePanel=async()=>{hidden.value=true;await nextTick();};
 const cssHidden=ref(false);f.hidePanelCss=async()=>{cssHidden.value=true;await nextTick();};
 f.provider();bindKeyFeedbackDocument('switch-commit-fixture',readKeyFeedback(query.has('mute')?{sound:false}:f.settings.keyFeedback));
-createApp({setup:()=>()=>h('section',{hidden:hidden.value,style:{display:cssHidden.value?'none':undefined}},[h(Page,query.has('compact')?{compact:true}:undefined)])}).mount('#app');`;
+const globalRefreshKey=ref(0);
+f.refreshPage=()=>{globalRefreshKey.value++;};
+createApp({setup:()=>()=>h('section',{hidden:hidden.value,style:{display:cssHidden.value?'none':undefined}},[h(Page,query.has('compact')?{compact:true}:undefined)])}).provide('globalRefreshKey',globalRefreshKey).mount('#app');`;
 const styles = [];
 function compile(source, file) {
   const { descriptor, errors } = parse(source, { filename: file });
@@ -460,6 +467,63 @@ try {
       {mode:'custom',retryOnSleepTimeout:false},{mode:'custom',retryOnNonUserWake:true},
     ]);
   });
+  for (const height of [720,800]) {
+    await check('Eight sleep plan choices use direction and one confirmed write cue at 1280×'+height, 'sleep-guard', async () => {
+      await page.setViewportSize({width:1280,height});
+      await page.evaluate(()=>window.fixture.startGamepad());
+      const tab=id=>page.locator(`[data-settings-section="${id}"]`);
+      const control=name=>page.getByRole('button',{name,exact:true});
+      const openTab=async id=>{await tab(id).focus();await pad('confirm');await expected('InnerTabs');};
+      const open=async opener=>{
+        await page.getByRole('listbox').waitFor({state:'detached'});
+        await opener.focus();await pad('confirm');await expected('DefaultOk');
+      };
+      const select=async (opener,name,port,opts={})=>{
+        await open(opener);
+        const option=page.getByRole('option',{name,exact:true});
+        await set({hold:port,release:null,mismatch:!!opts.mismatch,fail:opts.fail?port:null,inactiveSave:!!opts.inactiveSave});
+        if(opts.direction){
+          await pad(opts.direction);await expected('BasicNav');assert.equal(await active(option),true);
+          await pad('confirm',opts.old?[6,2,9]:undefined);
+        }else{await clearCues();await option.tap();}
+        await waitHeld();assert.deepEqual(await sounds(),[]);
+        await release();
+        await opener.evaluate(el=>{if(!el.isConnected)throw Error('Sleep dropdown detached during same-section save');});
+        await page.waitForFunction(label=>[...document.querySelectorAll('.dd-trigger')].some(el=>el.getAttribute('aria-label')===label&&!el.disabled),await opener.getAttribute('aria-label'));
+        if(opts.mismatch||opts.fail||opts.old)assert.deepEqual(await sounds(),[]);
+        else await expected('DefaultOk');
+      };
+      await openTab('power');
+      const ac=control('插电时电源按钮操作'),dc=control('电池时电源按钮操作');
+      await ac.focus();await pad('nav-right');await expected('BasicNav');assert.equal(await active(dc),true);
+      await page.evaluate(()=>{const f=window.fixture;f.buttonReadHold=true;f.refreshPage();});
+      await page.waitForFunction(()=>window.fixture.buttonReadReady.length===2);
+      await select(ac,'关闭屏幕','power-button',{direction:'nav-down'});
+      await page.evaluate(async()=>{const f=window.fixture;f.buttonReadHold=false;f.buttonReadReady.splice(0).forEach(resolve=>resolve());await new Promise(requestAnimationFrame);});
+      assert.match(await ac.textContent(),/关闭屏幕/,'An older AC read must not overwrite the acknowledged value');
+      await select(dc,'关闭屏幕','power-button');
+      assert.deepEqual(await page.evaluate(()=>window.fixture.sleepButtons),{ac:3,dc:3});
+      await select(ac,'睡眠','power-button',{mismatch:true});
+      assert.deepEqual(await page.evaluate(()=>window.fixture.sleepButtons),{ac:3,dc:3});
+      await openTab('timeouts');
+      const rows=['关闭屏幕','进入睡眠','进入休眠'];
+      const names=rows.flatMap(row=>['已接通电源：','使用电池：'].map(side=>control(side+row+'超时')));
+      const fields=['acScreen','dcScreen','acSleep','dcSleep','acHibernate','dcHibernate'];
+      const values=Object.fromEntries(fields.map(field=>[field,0]));
+      for(let i=0;i<names.length;i++){
+        const opener=names[i];
+        if(i%2){await names[i-1].focus();await pad('nav-right');await expected('BasicNav');assert.equal(await active(opener),true);}
+        await select(opener,'1 分钟','sleep-timeout',{direction:i%2?null:'nav-down',old:i===4,inactiveSave:i===5});
+        values[fields[i]]=1;
+        assert.deepEqual(await page.evaluate(()=>window.fixture.sleepTimeouts),values);
+      }
+      await select(names[0],'2 分钟','sleep-timeout',{direction:'nav-down',fail:true});
+      assert.deepEqual(await page.evaluate(()=>window.fixture.sleepTimeouts),values);
+      const count=await page.evaluate(()=>window.fixture.calls.length);
+      await open(names[0]);await pad('confirm');assert.deepEqual(await sounds(),[]);
+      assert.equal(await page.evaluate(()=>window.fixture.calls.length),count);
+    });
+  }
   const sleepReady=()=>page.waitForFunction(()=>{
     const control=document.querySelector('.sleep-recovery-auto [role="switch"]');
     return control&&!control.disabled&&control.getAttribute('aria-checked')==='false';

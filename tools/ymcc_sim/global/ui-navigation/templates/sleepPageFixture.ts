@@ -19,7 +19,7 @@ export const sleepGuardGet=async()=>({...state});
 export const sleepGuardSet=async(on:boolean)=>{state.enabled=on;trace('guard',on)};
 export const sleepGuardSetConfig=async(patch:any)=>{Object.assign(state,patch);trace('config',patch)};
 export const getPowerBtnIdx=async(ac:boolean)=>ac?state.acButton:state.dcButton;
-export const setPowerBtnIdx=async(ac:boolean,index:number)=>{state[ac?'acButton':'dcButton']=index;trace(ac?'acButton':'dcButton',index)};
+export const setPowerBtnIdx=async(ac:boolean,index:number)=>{state[ac?'acButton':'dcButton']=index;trace(ac?'acButton':'dcButton',index);return {saved:true,applied:false}};
 export const getActiveScheme=async()=>state.scheme;
 export const reactivateCurrentScheme=async()=>{};
 export const captureSleepPowerWrite=()=>({powerAdmission:{expectedPowerGeneration:1,expectedPowerNotificationSequence:0}});
@@ -29,7 +29,7 @@ export const readHibernateSize=async()=>state.size;
 export const setHibernateSize=async(value:number)=>{state.size=value;trace('hibernateSize',value)};
 export const readTotalMemoryGB=async()=>32;
 export const readSleepTimeouts=async()=>({...state.timeouts});
-export const setSleepTimeout=async(field:string,ac:boolean,value:number)=>{const key=(ac?'ac':'dc')+field[0].toUpperCase()+field.slice(1);state.timeouts[key]=value;trace(key,value)};
+export const setSleepTimeout=async(field:string,ac:boolean,value:number)=>{const key=(ac?'ac':'dc')+field[0].toUpperCase()+field.slice(1);state.timeouts[key]=value;trace(key,value);return {saved:true,applied:true}};
 export const getStaticWakeStatus=async()=>{staticWake.calls.push('get');const snapshot={...staticWake.status};if(staticWake.holdRead)await new Promise<void>(resolve=>{staticWake.releaseRead=resolve;staticWake.readReleases.push(resolve)});if(staticWake.throwRead)throw Error('memory status unavailable');return snapshot};
 async function staticWakeAction(action:'scan'|'restore',requestId:string){
   if(!requestId)throw Error('Static wake request ID required');

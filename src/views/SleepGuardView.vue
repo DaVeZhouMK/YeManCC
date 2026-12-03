@@ -61,6 +61,8 @@ const cfg = reactive<Pick<SleepGuardStatus, SleepGuardOption>>({
 // 电源按钮：0=睡眠, 1=休眠, 2=不操作, 3=关闭屏幕
 const acBtnIdx = ref<PowerBtnIdx | null>(null);
 const dcBtnIdx = ref<PowerBtnIdx | null>(null);
+let powerButtonReadRevision = 0;
+let powerButtonWriting = false;
 const sleepPowerPlanOptimizationEnabled = ref(true);
 let sleepPlanRevision = 0;
 const staticWakeAutoScanEnabled = ref(true);
@@ -102,6 +104,8 @@ let wakePasswordRevision = 0;
 // Windows 11“屏幕、睡眠和休眠超时”卡片：数值统一使用分钟，0=从不。
 const timeoutExpanded = ref(false);
 const timeoutLoading = ref(true);
+let timeoutReadRevision = 0;
+let timeoutWriting = false;
 const sleepTimeouts = reactive<SleepTimeoutSettings>({
   acScreen: null,
   dcScreen: null,
@@ -271,10 +275,14 @@ async function refreshHibernateState() {
 }
 
 async function refreshSleepTimeouts() {
+  if (timeoutWriting) return;
+  const revision = ++timeoutReadRevision;
   timeoutLoading.value = true;
   try {
-    Object.assign(sleepTimeouts, await readSleepTimeouts());
+    const observed = await readSleepTimeouts();
+    if (revision === timeoutReadRevision) Object.assign(sleepTimeouts, observed);
   } catch {
+    if (revision !== timeoutReadRevision) return;
     Object.assign(sleepTimeouts, {
       acScreen: null,
       dcScreen: null,
@@ -284,7 +292,7 @@ async function refreshSleepTimeouts() {
       dcHibernate: null,
     });
   } finally {
-    timeoutLoading.value = false;
+    if (revision === timeoutReadRevision) timeoutLoading.value = false;
   }
 }
 
@@ -385,6 +393,7 @@ async function refresh() {
     /* 配置读取失败保持现状，绝不假定关闭 */
   }
   // 并行加载电源按钮、系统休眠状态
+  const buttonsRevision = ++powerButtonReadRevision;
   const [schemeRes, acBtnRes, dcBtnRes, hibSizeRes, memRes, timeoutRes] = await Promise.allSettled([
     getActiveScheme(),
     getPowerBtnIdx(true),
@@ -394,32 +403,39 @@ async function refresh() {
     refreshSleepTimeouts(),
   ]);
   if (schemeRes.status === 'fulfilled') activeSchemeGuid.value = schemeRes.value.toLowerCase();
-  acBtnIdx.value = acBtnRes.status === 'fulfilled' ? acBtnRes.value : null;
-  dcBtnIdx.value = dcBtnRes.status === 'fulfilled' ? dcBtnRes.value : null;
+  if (!powerButtonWriting && buttonsRevision === powerButtonReadRevision) {
+    acBtnIdx.value = acBtnRes.status === 'fulfilled' ? acBtnRes.value : null;
+    dcBtnIdx.value = dcBtnRes.status === 'fulfilled' ? dcBtnRes.value : null;
+  }
   hibSize.value = hibSizeRes.status === 'fulfilled' ? hibSizeRes.value : null;
   if (memRes.status === 'fulfilled') memGB.value = memRes.value;
   if (timeoutRes.status === 'rejected') timeoutLoading.value = false;
   await hibernateRefresh;
 }
 
-async function onSleepTimeout(field: 'screen' | 'sleep' | 'hibernate', ac: boolean, value: string | number) {
-  if (busy.value || timeoutLoading.value) return;
+async function onSleepTimeout(field: 'screen' | 'sleep' | 'hibernate', ac: boolean, value: string | number, accepted?: () => void) {
+  if (busy.value || timeoutLoading.value || !isYemanScheme.value || (field === 'hibernate' && !hibernateOn.value)) return;
   const key = `${ac ? 'ac' : 'dc'}${field[0].toUpperCase()}${field.slice(1)}` as keyof SleepTimeoutSettings;
-  const next = Number(value);
-  if (!Number.isFinite(next)) return;
-  sleepTimeouts[key] = next;
+  if (typeof value !== 'number' || !timeoutOptions.some(option => option.value === value) || sleepTimeouts[key] === value) return;
+  timeoutWriting = true;
   busy.value = true;
   try {
-    await setSleepTimeout(field, ac, next);
-    msg.value = '';
+    const receipt = await setSleepTimeout(field, ac, value);
+    if (receipt?.saved !== true) throw new Error('未确认保存');
+    sleepTimeouts[key] = value;
+    msg.value = receipt.applied ? '' : '超时设置已保存，当前方案尚未应用。';
   } catch (e) {
     // A refresh can fail after the value was saved. Show the real stored
     // indexes instead of rolling the selector back to a value no longer true.
+    timeoutWriting = false;
     await refreshSleepTimeouts();
     msg.value = '屏幕、睡眠和休眠超时设置未完成：' + (e as Error).message;
+    return;
   } finally {
+    timeoutWriting = false;
     busy.value = false;
   }
+  accepted?.();
 }
 
 async function setSleepGuardOption(option: SleepGuardOption, value: boolean, accepted: () => void) {
@@ -538,14 +554,20 @@ async function onSleepPowerPlanOptimization(v: boolean, accepted: () => void) {
 }
 
 // ── 电源按钮按下操作 ──
-async function onPwrBtn(ac: boolean, idx: PowerBtnIdx) {
-  if (busy.value) return;
-  const submitted = captureSleepPowerWrite();
+async function onPwrBtn(ac: boolean, value: string | number, accepted?: () => void) {
+  const target = ac ? acBtnIdx : dcBtnIdx;
+  if (busy.value || !isYemanScheme.value || typeof value !== 'number' ||
+      !powerButtonOptions.some(option => option.value === value) || target.value === value) return;
+  const idx = value as PowerBtnIdx;
   msg.value = '';
+  ++powerButtonReadRevision;
+  powerButtonWriting = true;
   busy.value = true;
   try {
-    await setPowerBtnIdx(ac, idx, submitted);
-    if (ac) acBtnIdx.value = idx; else dcBtnIdx.value = idx;
+    const submitted = captureSleepPowerWrite();
+    const receipt = await setPowerBtnIdx(ac, idx, submitted);
+    if (receipt?.saved !== true) throw new Error('未确认保存');
+    target.value = idx;
     // 联动：电源按钮选「S4 休眠到硬盘」时，若系统休眠当前为关闭，则自动开启休眠——否则 S4 不会生效。
     // 仅"开启"，绝不在选择其它按钮时关闭休眠；检测未知时不乱写。
     if (idx === 1) {
@@ -562,11 +584,15 @@ async function onPwrBtn(ac: boolean, idx: PowerBtnIdx) {
     schedulePwrActivate(submitted);
   } catch (e) {
     const observed = await getPowerBtnIdx(ac).catch(() => null);
-    if (ac) acBtnIdx.value = observed; else dcBtnIdx.value = observed;
+    target.value = observed;
     msg.value = '电源按钮设置失败：' + (e as Error).message + '（需要管理员权限修改电源方案）';
+    return;
   } finally {
+    ++powerButtonReadRevision;
+    powerButtonWriting = false;
     busy.value = false;
   }
+  accepted?.();
 }
 
 let pwrActivateTimer: number | null = null;
@@ -707,8 +733,8 @@ refresh();
      <div class="sleep-group">
       <div class="sleep-group-head"><h3><InlineIcon name="power"/>电源键操作</h3><span>插电与电池分别设置</span></div>
       <div class="sleep-power-grid">
-       <label><span class="supply-label ac"><InlineIcon name="plug"/>插电 · AC</span><Dropdown :model-value="acBtnIdx ?? ''" placeholder="未读取，可选择操作" :options="powerButtonOptions" width="100%" aria-label="插电时电源按钮操作" :disabled="busy||!isYemanScheme" @update:model-value="v=>onPwrBtn(true,Number(v) as PowerBtnIdx)"/></label>
-       <label><span class="supply-label dc"><InlineIcon name="battery"/>电池 · DC</span><Dropdown :model-value="dcBtnIdx ?? ''" placeholder="未读取，可选择操作" :options="powerButtonOptions" width="100%" color="dc" aria-label="电池时电源按钮操作" :disabled="busy||!isYemanScheme" @update:model-value="v=>onPwrBtn(false,Number(v) as PowerBtnIdx)"/></label>
+       <label><span class="supply-label ac"><InlineIcon name="plug"/>插电 · AC</span><Dropdown :model-value="acBtnIdx ?? ''" placeholder="未读取，可选择操作" :options="powerButtonOptions" width="100%" aria-label="插电时电源按钮操作" :disabled="busy||!isYemanScheme" :commit="(v, accepted)=>onPwrBtn(true,v,accepted)"/></label>
+       <label><span class="supply-label dc"><InlineIcon name="battery"/>电池 · DC</span><Dropdown :model-value="dcBtnIdx ?? ''" placeholder="未读取，可选择操作" :options="powerButtonOptions" width="100%" color="dc" aria-label="电池时电源按钮操作" :disabled="busy||!isYemanScheme" :commit="(v, accepted)=>onPwrBtn(false,v,accepted)"/></label>
       </div>
       <p v-if="!isYemanScheme" class="sleep-warning">使用野蛮电源计划后可修改按键</p>
       <p v-if="acBtnIdx===0||dcBtnIdx===0" class="sleep-warning">USB4 电源变动可能触发唤醒</p>
@@ -729,8 +755,8 @@ refresh();
       <div class="sleep-time-head"><span>设置项目</span><span class="ac"><InlineIcon name="plug"/>插电</span><span class="dc"><InlineIcon name="battery"/>电池</span></div>
       <div v-for="row in timeoutRows" :key="row.key" class="sleep-time-row">
        <span class="sleep-time-label"><InlineIcon :name="row.icon"/>{{row.label}}</span>
-       <Dropdown :model-value="timeoutValue(row.key,'ac')" :options="timeoutOptions" width="100%" :aria-label="'已接通电源：'+row.label+'超时'" :disabled="busy||timeoutLoading||!isYemanScheme||(row.key==='hibernate'&&!hibernateOn)" @update:model-value="v=>onSleepTimeout(row.key,true,v)"/>
-       <Dropdown :model-value="timeoutValue(row.key,'dc')" :options="timeoutOptions" width="100%" color="dc" :aria-label="'使用电池：'+row.label+'超时'" :disabled="busy||timeoutLoading||!isYemanScheme||(row.key==='hibernate'&&!hibernateOn)" @update:model-value="v=>onSleepTimeout(row.key,false,v)"/>
+       <Dropdown :model-value="timeoutValue(row.key,'ac')" :options="timeoutOptions" width="100%" :aria-label="'已接通电源：'+row.label+'超时'" :disabled="busy||timeoutLoading||!isYemanScheme||(row.key==='hibernate'&&!hibernateOn)" :commit="(v, accepted)=>onSleepTimeout(row.key,true,v,accepted)"/>
+       <Dropdown :model-value="timeoutValue(row.key,'dc')" :options="timeoutOptions" width="100%" color="dc" :aria-label="'使用电池：'+row.label+'超时'" :disabled="busy||timeoutLoading||!isYemanScheme||(row.key==='hibernate'&&!hibernateOn)" :commit="(v, accepted)=>onSleepTimeout(row.key,false,v,accepted)"/>
       </div>
      </div>
      <div class="sleep-time-help"><InlineIcon name="monitor"/><span>设备空闲时计时，选择“从不”可关闭</span></div>

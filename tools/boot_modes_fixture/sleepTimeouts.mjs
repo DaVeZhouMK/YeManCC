@@ -70,6 +70,7 @@ function fixture(source,preferences={updateSettings:async mutator=>mutator({exte
  const selected=[...names];for(const name of ['rememberSleepTimeoutPreference','rememberSleepPreference'])if(source.includes('function '+name+'('))selected.push(name);
  if(source.includes('function assertPowerWriteOwner('))selected.push('assertPowerWriteOwner');
  if(source.includes('function captureSleepPowerWrite('))selected.push(...publicPowerBodies);
+ if(source.includes('function readSchemeStep<')&&!selected.includes('readSchemeStep'))selected.push('readSchemeStep');
  const api=evaluate(select(source,selected),{registry,shell,invoke,...publicPowerGlobals(state),...ownershipGlobals(),...preferences});state.active=api.PW.YEMAN;
  const other='d18873c2-a73f-4d8a-a174-7cdb56832798';
  for(const guid of [api.PW.YEMAN,other,api.PW.WIN_BAL])for(const spec of Object.values(expectedFields))for(const ac of [true,false])state.values.set(key(guid,spec.subGroup,spec.setting,ac),3600);
@@ -81,8 +82,8 @@ function fixture(source,preferences={updateSettings:async mutator=>mutator({exte
 function ui(f){
  const script=fs.readFileSync(viewFile,'utf8').match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
  const busy={value:false},timeoutLoading={value:false},msg={value:''},sleepTimeouts={acScreen:60,dcScreen:60,acSleep:60,dcSleep:60,acHibernate:60,dcHibernate:60};
- const wanted=['refreshSleepTimeouts','onSleepTimeout'];if(script.includes('function showSleepPreferenceResult('))wanted.push('showSleepPreferenceResult');
- const functions=evaluate(select(script,wanted),{busy,timeoutLoading,msg,sleepTimeouts,sleepPreferenceWarnings:{},readSleepTimeouts:f.api.readSleepTimeouts,setSleepTimeout:f.api.setSleepTimeout});
+ const wanted=['refreshSleepTimeouts','onSleepTimeout','timeoutOptions'];if(script.includes('function showSleepPreferenceResult('))wanted.push('showSleepPreferenceResult');
+ const functions=evaluate(select(script,wanted),{busy,timeoutLoading,msg,sleepTimeouts,sleepPreferenceWarnings:{},isYemanScheme:{value:true},hibernateOn:{value:true},timeoutWriting:false,timeoutReadRevision:0,readSleepTimeouts:f.api.readSleepTimeouts,setSleepTimeout:f.api.setSleepTimeout});
  return {functions,busy,timeoutLoading,msg,sleepTimeouts};
 }
 export {fixture as createSleepTimeoutOwnerFixture,ui as createSleepTimeoutUiFixture};
@@ -122,9 +123,9 @@ export function createSleepPowerUiFixture(owner){
  const script=fs.readFileSync(viewFile,'utf8').match(/<script setup[^>]*>([\s\S]*?)<\/script>/)[1];
  const ref=value=>({value}),busy=ref(false),msg=ref(''),acBtnIdx=ref(2),dcBtnIdx=ref(2),hibSize=ref(null),hibernateOn=ref(owner.state.enabled),hibernateSupported=ref(true),confirmOff=ref(false),sleepPreferenceWarnings={};
  const refreshHibernateState=async()=>{const result=await owner.api.readHibernateState();hibernateOn.value=result.enabledKnown?result.enabled:null;return hibernateOn.value;};
- const wanted=['onPwrBtn','onHibernate','confirmHibernateOff','onHibSize'];
+ const wanted=['onPwrBtn','onHibernate','confirmHibernateOff','onHibSize','powerButtonOptions'];
  if(script.includes('function showSleepPreferenceResult('))wanted.push('showSleepPreferenceResult');
- const functions=evaluate(select(script,wanted),{busy,msg,acBtnIdx,dcBtnIdx,hibSize,hibernateOn,hibernateSupported,confirmOff,sleepPreferenceWarnings,refreshHibernateState,
+ const functions=evaluate(select(script,wanted),{busy,msg,acBtnIdx,dcBtnIdx,hibSize,hibernateOn,hibernateSupported,confirmOff,sleepPreferenceWarnings,refreshHibernateState,isYemanScheme:ref(true),powerButtonReadRevision:0,powerButtonWriting:false,
   setPowerBtnIdx:owner.api.setPowerBtnIdx,getPowerBtnIdx:owner.api.getPowerBtnIdx,setHibernate:owner.api.setHibernate,setHibernateSize:owner.api.setHibernateSize,readHibernateSize:owner.api.readHibernateSize,
   captureSleepPowerWrite:owner.api.captureSleepPowerWrite,schedulePwrActivate:()=>{},nextTick:async()=>{},document:{querySelector:()=>null},focusGamepadElement:()=>{}});
  return {functions,busy,msg,acBtnIdx,dcBtnIdx,hibSize,hibernateOn,sleepPreferenceWarnings};
