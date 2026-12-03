@@ -1103,6 +1103,7 @@ async function writeSettings(
   guardBootMode = false,
   inputRuntimePower?: InputRuntimePower,
   notifyInputChange = true,
+  guardQuickApps = false,
 ): Promise<UnifiedSettings> {
   assertSettingsGeneration(generation);
   if (!settingsLocationResolved || (!validatedRead && recoveryState.status === 'runtime-fallback' &&
@@ -1112,13 +1113,23 @@ async function writeSettings(
   try {
     validatedRead?.();
     const content = JSON.stringify(next, null, 2);
-    const result = await boundedSettingsIO(settingsStore.write(path, content, {
+    const request = guardQuickApps ? settingsStore.writeQuickApps(path, content, baseline) : settingsStore.write(path, content, {
       baseline, initialize, ...(expectedInputRevision === undefined ? {} : { expectedInputRevision }),
       ...(guardBootMode ? { guardBootMode: true } : {}),
       ...(inputRuntimePower === undefined ? {} : { inputRuntimePower: { ...inputRuntimePower } }),
-    }), '统一配置写入');
+    });
+    const result = await boundedSettingsIO(request, '统一配置写入');
     assertSettingsGeneration(generation);
     validatedRead?.();
+    if (guardQuickApps) {
+      if (!isObject(result) || typeof result.ok !== 'boolean' || typeof result.content !== 'string') {
+        throw new Error('应用列表写入回执无效');
+      }
+      if (result.ok === false && result.reason === 'quick-app-list-conflict') {
+        verifiedVersion = null;
+        throw new QuickAppListChanged();
+      }
+    }
     if (typeof result === 'object' && !result.ok && result.reason === 'input-runtime-power-superseded') {
       throw new InputRuntimePowerSuperseded('Game input runtime power retired');
     }
@@ -1139,7 +1150,10 @@ async function writeSettings(
     }
     verifiedVersion = null;
     assertCompatibleSchema(committed);
-    if (!initialize && expectedInputRevision === undefined && !settingsDeltaCommitted(baseline, next, committed)) {
+    const confirmedDelta = guardQuickApps
+      ? isObject(committed.quickApps) && equalSettingsDocuments(next.quickApps.apps, committed.quickApps.apps)
+      : initialize || expectedInputRevision !== undefined || settingsDeltaCommitted(baseline, next, committed);
+    if (!confirmedDelta) {
       throw new Error('配置写入回执未确认请求的更改');
     }
     const normalized=normalize(committed);
@@ -1153,7 +1167,7 @@ async function writeSettings(
   } catch (error) {
     assertSettingsGeneration(generation);
     validatedRead?.();
-    if (!(error instanceof InputSettingsCommitConflict) && !(error instanceof VirtualStartProtectionActive) && !(error instanceof InputRuntimePowerSuperseded)) {
+    if (!(error instanceof QuickAppListChanged) && !(error instanceof InputSettingsCommitConflict) && !(error instanceof VirtualStartProtectionActive) && !(error instanceof InputRuntimePowerSuperseded)) {
       recoveryState = { status: 'runtime-fallback', reason: 'write-failed',
         source: cache ? 'cache' : 'defaults', persisted: recoveryState.persisted,
         message: String((error as Error)?.message || error) };
@@ -1243,7 +1257,6 @@ export async function saveSettingsSection(section: SettingsSection, value: JsonO
   await run;
 }
 
-/** Atomically replace the shared input snapshot if its revision is unchanged. */
 export class QuickAppListChanged extends Error {
   constructor() { super('应用列表已在别处更新，请重新读取后再修改'); }
 }
@@ -1262,13 +1275,14 @@ export async function saveQuickAppList(expected: unknown, apps: unknown[]): Prom
     if (equalSettingsDocuments(baseline, update)) return false;
     const next = normalize(current);
     next.quickApps.apps = update;
-    cache = await writeSettings(next, current, generation);
+    cache = await writeSettings(next, current, generation, SETTINGS_FILE, false, undefined, undefined, false, undefined, false, true);
     return true;
   });
   writeQueue = run.then(() => {}, () => {});
   return run;
 }
 
+/** Atomically replace the shared input snapshot if its revision is unchanged. */
 export async function compareAndSwapInputSettings(
   expectedRevision: number,
   value: JsonObject,

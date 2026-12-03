@@ -65,6 +65,13 @@ inline Json parseReadSnapshotDocument(const std::string& raw) noexcept {
     } catch (...) {}
     return Json(Json::value_t::discarded);
 }
+inline const Json* quickAppList(const Json& document) {
+    if (!document.is_object()) return nullptr;
+    const auto section = document.find("quickApps");
+    if (section == document.end() || !section->is_object()) return nullptr;
+    const auto list = section->find("apps");
+    return list == section->end() ? nullptr : &*list;
+}
 inline bool supported(const Json& document) {
     if (!document.is_object()) return false;
     const auto schema = document.find("schemaVersion");

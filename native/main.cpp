@@ -4313,10 +4313,12 @@ static bool ymSettingsWriteDocumentUnlocked(const std::string& content,
                                              bool* startProtectionBlocked = nullptr,
                                              bool guardBootMode = false,
                                              const std::function<bool()>& inputRuntimeCurrent = {},
-                                             BY_HANDLE_FILE_INFORMATION* installed = nullptr) {
+                                             BY_HANDLE_FILE_INFORMATION* installed = nullptr,
+                                             bool* quickAppListConflict = nullptr) {
     if (installed) *installed = {};
     if (startProtectionBlocked) *startProtectionBlocked = false;
     if (inputRevisionConflict) *inputRevisionConflict = false;
+    if (quickAppListConflict) *quickAppListConflict = false;
     if(guardBootMode&&(!baseline||initialize||expectedInputRevision<0))return false;
     if(inputRuntimeCurrent&&(!baseline||initialize||expectedInputRevision<0||!inputRuntimeCurrent()))return false;
     json parsed;
@@ -4329,7 +4331,7 @@ static bool ymSettingsWriteDocumentUnlocked(const std::string& content,
     bool boundedHandled=false;
     // Runtime overlays cannot initialize/recover storage on a retired wake.
     if(inputRuntimeCurrent&&ymSettingsFileExceedsLimit(YM_SETTINGS_FILE))return false;
-    const bool boundedResult=!inputRuntimeCurrent&&ymSettingsWriteBoundedRecovery(parsed,baseline,committed,initialize,expectedInputRevision,&boundedHandled,startProtectionBlocked);
+    const bool boundedResult=!quickAppListConflict&&!inputRuntimeCurrent&&ymSettingsWriteBoundedRecovery(parsed,baseline,committed,initialize,expectedInputRevision,&boundedHandled,startProtectionBlocked);
     if(boundedHandled)return boundedResult;
     const auto raw = ymSettingsReadRaw(YM_SETTINGS_FILE);
     json old;
@@ -4341,6 +4343,17 @@ static bool ymSettingsWriteDocumentUnlocked(const std::string& content,
         } catch (...) {}
     }
     if (oldValid && !ymcc::settingsBaseline::supported(old)) return false;
+    if (quickAppListConflict) {
+        const auto* expected = baseline ? ymcc::settingsBaseline::quickAppList(*baseline) : nullptr;
+        const auto* proposed = ymcc::settingsBaseline::quickAppList(parsed);
+        if (initialize || expectedInputRevision >= 0 || !expected || !proposed || !proposed->is_array()) return false;
+        if (!expected->is_array() && !(expected->is_object() && expected->contains("apps") && expected->at("apps").is_array())) return false;
+        const auto* actual = oldValid ? ymcc::settingsBaseline::quickAppList(old) : nullptr;
+        if (!actual || *actual != *expected) {
+            *quickAppListConflict = true;
+            return false;
+        }
+    }
     bool initializeDamaged=false;
     std::string damagedBackupRaw;
     if (!oldValid && !ymSettingsHasCompatibleWriteBase(raw, ymSettingsReadUnlocked())) {
@@ -4371,7 +4384,12 @@ static bool ymSettingsWriteDocumentUnlocked(const std::string& content,
             return false; // no backup/write/refresh on rejected transaction
         }
     }
-    if (baseline) {
+    if (quickAppListConflict) {
+        // Do not replay unrelated changes from the caller's snapshot.
+        auto apps = std::move(parsed["quickApps"]["apps"]);
+        parsed = old;
+        parsed["quickApps"]["apps"] = std::move(apps);
+    } else if (baseline) {
         if (!baseline->is_object()) return false;
         json merged = oldValid ? old : ymSettingsReadUnlocked();
         if (!merged.is_object()) merged = json::object();
@@ -4432,8 +4450,10 @@ static bool ymSettingsWriteDocumentUnlocked(const std::string& content,
     if(initializeDamaged)ymcc::settingsBaseline::deactivateRecoveredState(parsed);
     ymcc::settingsBaseline::preserveReceipt(parsed, old);
     if (!ymcc::settingsBaseline::supported(parsed)) return false;
-    ymcc::controllerPersona::migrateSavedDocument(parsed);
-    ymcc::bootModeShortcuts::retireGlobalSnapshot(parsed);
+    if (!quickAppListConflict) {
+        ymcc::controllerPersona::migrateSavedDocument(parsed);
+        ymcc::bootModeShortcuts::retireGlobalSnapshot(parsed);
+    }
     const auto serialized = parsed.dump(2);
     if (serialized.size() > 4 * 1024 * 1024) return false;
     static const json emptyPrevious = json::object();
@@ -4466,10 +4486,11 @@ static bool ymSettingsWriteDocument(const std::string& content,
                                     bool* startProtectionBlocked = nullptr,
                                     bool guardBootMode = false,
                                     const std::function<bool()>& inputRuntimeCurrent = {},
-                                    BY_HANDLE_FILE_INFORMATION* installed = nullptr) {
+                                    BY_HANDLE_FILE_INFORMATION* installed = nullptr,
+                                    bool* quickAppListConflict = nullptr) {
     SettingsFileGuard guard;
     return ymSettingsWriteDocumentUnlocked(content, staleInputDroppedRev, baseline, committed, initialize,
-                                           expectedInputRevision, inputRevisionConflict, startProtectionBlocked, guardBootMode, inputRuntimeCurrent, installed);
+                                           expectedInputRevision, inputRevisionConflict, startProtectionBlocked, guardBootMode, inputRuntimeCurrent, installed, quickAppListConflict);
 }
 // Explicit-read metadata validation; no polling, parsing or disk reads when
 // size/creation/last-write stamp is unchanged. Guard covers stamp + content.
@@ -79475,6 +79496,7 @@ static bool admitLosslessControl(const json& args, ymcc::sleeppower::SharedPower
 
 // ── 异步白名单：只放「无 UI、无全局可变状态、纯本地计算/IO」的命令 ──
 static bool ipc_cmd_async(const std::string& cmd) {
+    if (cmd == "settings.quickApps.write") return true; // File IO must stay off the UI in every mode.
     if(cmd=="gamepad.setLed" && std::string(ymccFamilyName(g_machineIdentity.family))=="ayanero")return true;
     // Memory-only observation/cancel must retain one ordered WebView owner,
     // including timeout cleanup using the client-known exact watch token.
@@ -79664,7 +79686,7 @@ static bool aiIsolatedIpcAllowed(const std::string& cmd, const json& a) {
     static const std::set<std::string> safe = {
         "app.pid", "app.exeDir", "app.dataDir", "app.powerControlDir", "app.exit",
         "app.aiFanMockSession", "app.aiFanMockAcceptRequest", "app.aiCpuIsolatedSession", "app.fanStateDir", "app.fanActivity",
-        "settings.read", "settings.write", "settings.reset", "settings.location", "settings.inputSnapshot",
+        "settings.read", "settings.write", "settings.quickApps.write", "settings.reset", "settings.location", "settings.inputSnapshot",
         "monitor.start", "monitor.stop", "monitor.snapshot", "monitor.takeover", "monitor.releaseRelay",
         "power.lifecycle", "power.fanLifecycle", "power.activeScheme", "power.schemeExists", "power.setActiveScheme", "power.hibernateState", "power.resumeComplete", "power.fanManualWake",
         "proc.running", "proc.findExact", "process.identity", "input.gameOverride.session", "bootMode.startup.identity", "input.shortcutRuntime.clear", "input.shortcutRuntime.get",
@@ -83281,11 +83303,14 @@ static void reg_fs() {
             throw std::runtime_error("Invalid unified settings path");
         return ymSettingsReadSnapshot(a.contains("stamp") && a["stamp"].is_string() ? a["stamp"].get<std::string>() : std::string{},path,nullptr,true);
     });
-    ipc_on("settings.write", [](const json& a) -> json {
+    const auto settingsWrite = [](const json& a, bool guardQuickAppList) -> json {
         if (!sameWindowsPath(U2W(a.value("path", std::string{})), YM_SETTINGS_FILE))
             throw std::runtime_error("Invalid unified settings path");
         long long staleDroppedRev = -1;
         const json* baseline = a.contains("baseline") ? &a["baseline"] : nullptr;
+        if (guardQuickAppList && (!baseline || !baseline->is_object() || a.contains("expectedInputRevision") ||
+            a.contains("guardBootMode") || a.contains("inputRuntimePower") || a.value("initialize",false)))
+            return {{"ok",false},{"reason","invalid-quick-app-list-write"},{"content",""}};
         json committed;
         long long expectedInputRevision = -1;
         if (a.contains("expectedInputRevision")) {
@@ -83319,8 +83344,11 @@ static void reg_fs() {
             if(!inputRuntimeCurrent())return {{"ok",false},{"reason","input-runtime-power-superseded"},{"content",""}};
         }
         BY_HANDLE_FILE_INFORMATION installed{};
+        bool quickAppListConflict = false;
         auto result = ymSettingsWriteDocument(a.value("content", std::string{}), &staleDroppedRev, baseline,
-            &committed, a.value("initialize", false), expectedInputRevision, &inputRevisionConflict, &startProtectionBlocked,a.value("guardBootMode",false),inputRuntimeCurrent,baseline ? &installed : nullptr);
+            &committed, a.value("initialize", false), expectedInputRevision, &inputRevisionConflict, &startProtectionBlocked,a.value("guardBootMode",false),inputRuntimeCurrent,baseline ? &installed : nullptr,
+            guardQuickAppList ? &quickAppListConflict : nullptr);
+        if (quickAppListConflict) return {{"ok",false},{"reason","quick-app-list-conflict"},{"content",""}};
         msiTargetIntentDocumentWrite(a,committed,result,inputRevisionConflict,staleDroppedRev,expectedInputRevision);
         if(!result&&inputRuntimeCurrent&&!inputRuntimeCurrent())
             return {{"ok",false},{"reason","input-runtime-power-superseded"},{"content",""}};
@@ -83391,7 +83419,9 @@ static void reg_fs() {
             return receipt;
         }
         return result;
-    });
+    };
+    ipc_on("settings.write", [settingsWrite](const json& a) { return settingsWrite(a, false); });
+    ipc_on("settings.quickApps.write", [settingsWrite](const json& a) { return settingsWrite(a, true); });
     // FAN-927 §2.2：部署边界只对少量清单文件取摘要；复用本进程已有的 SHA-256 实现，
     // 不再为每个依赖文件起一次 certutil 子进程，也不新增第二条校验体系。
     ipc_on("controller.axisCalibration.get", [](const json& a) -> json {return axisCalibrationRuntime::read(a);});

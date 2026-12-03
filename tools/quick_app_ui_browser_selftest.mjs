@@ -46,7 +46,11 @@ const mocks = {
       const f=window.__fixture;f.iconReads??=[];f.iconReads.push(p);f.activeIcons=(f.activeIcons||0)+1;f.maxActiveIcons=Math.max(f.maxActiveIcons||0,f.activeIcons);
       try{if(f.holdIconPaths?.includes(p))await new Promise(r=>(f.releaseIcons??={})[p]=r);if(f.failIconPaths?.includes(p))throw Error('mock icon read denied');return f.iconResults?.[p]??null;}finally{f.activeIcons--;}
     },exists:async(p)=>Object.hasOwn(window.__fixture.files,p),readTextFile:async(p)=>{if((window.__fixture.failRead&&p===window.__settingsFile)||window.__fixture.readDeniedPaths?.includes(p))throw Error('mock read denied');if(!Object.hasOwn(window.__fixture.files,p))throw Error('ENOENT '+p);return window.__fixture.files[p]},rename:async(a,b)=>{window.__fixture.files[b]=window.__fixture.files[a];delete window.__fixture.files[a];return true}};
-    export const settingsStore={write:async(p,content)=>{const f=window.__fixture;if(f.holdSave)await new Promise(r=>f.releaseSave=r);if(f.failSave)return false;const doc=JSON.parse(content);if(f.files[p]){try{JSON.parse(f.files[p]);f.files[p+'.bak']=f.files[p];}catch{f.files[p+'.corrupt-fixture']=f.files[p];}}f.files[p]=content;sessionStorage.setItem('quick-app-test-disk',JSON.stringify(f.files));f.apps=doc.quickApps.apps;f.writes.push(doc);return true}};
+    function saveFixture(p,content){const f=window.__fixture;const doc=JSON.parse(content);if(f.files[p]){try{JSON.parse(f.files[p]);f.files[p+'.bak']=f.files[p];}catch{f.files[p+'.corrupt-fixture']=f.files[p];}}f.files[p]=content;sessionStorage.setItem('quick-app-test-disk',JSON.stringify(f.files));f.apps=doc.quickApps.apps;f.writes.push(doc);}
+    export const settingsStore={
+      write:async(p,content)=>{const f=window.__fixture;f.ordinaryWrites=(f.ordinaryWrites||0)+1;if(f.holdSave)await new Promise(r=>f.releaseSave=r);if(f.failSave)return false;saveFixture(p,content);return true;},
+      writeQuickApps:async(p,content,baseline)=>{const f=window.__fixture;f.guardedWrites=(f.guardedWrites||0)+1;if(f.holdSave)await new Promise(r=>f.releaseSave=r);if(f.quickAppsUnsupported)throw Error('Unknown command: settings.quickApps.write');if(f.badQuickAppsReceipt)return null;if(f.failSave)return {ok:false,content:''};const current=JSON.parse(f.files[p]);if(JSON.stringify(current.quickApps.apps)!==JSON.stringify(baseline.quickApps.apps))return {ok:false,reason:'quick-app-list-conflict',content:''};current.quickApps.apps=JSON.parse(content).quickApps.apps;const committed=JSON.stringify(current);saveFixture(p,committed);return {ok:true,content:committed};}
+    };
     export const shell={execute:async(p,args)=>{window.__fixture.executions.push({path:p,args});return !window.__fixture.failLaunch},open:async()=>{},run:async()=>({stdout:''})};
     export const dialog={openFile:async()=>window.__fixture.picked};
     export const registry={read:async()=>96,write:async()=>true};
@@ -657,6 +661,52 @@ try {
   assert.deepEqual(await input('back'),['HideModal']);
   await reset.waitFor({state:'hidden'});
   cases.push('Reset rejects a newer app list and stays open without writing or playing success');
+
+  const resetState=()=>page.evaluate(()=>{const f=window.__fixture,p=window.__settingsFile;return {disk:f.files[p],backup:f.files[p+'.bak'],writes:f.writes.length,ordinary:f.ordinaryWrites||0,guarded:f.guardedWrites||0};});
+  await page.reload();
+  await page.getByText('按键反馈改名',{exact:true}).first().waitFor();
+  await resetEntry.focus();
+  assert.deepEqual(await input('confirm'),['ShowModal']);
+  await reset.waitFor();
+  const beforeLate=await resetState();
+  await page.evaluate(()=>{window.__fixture.holdSave=true;window.__fixture.releaseSave=null;});
+  await reset.getByRole('button',{name:'确认恢复',exact:true}).focus();
+  assert.deepEqual(await input('confirm'),[]);
+  await page.waitForFunction(()=>window.__fixture.releaseSave);
+  assert.deepEqual(await input('back'),[]);
+  const replaced=await page.evaluate(()=>{
+    const f=window.__fixture,p=window.__settingsFile,doc=JSON.parse(f.files[p]);
+    doc.quickApps.apps.push({name:'写锁前变更',path:'C:/fixture/late-peer.exe'});
+    const disk=f.files[p]=JSON.stringify(doc);sessionStorage.setItem('quick-app-test-disk',JSON.stringify(f.files));
+    f.holdSave=false;f.releaseSave();return disk;
+  });
+  await reset.getByRole('alert').filter({hasText:'应用列表已在别处更新'}).waitFor();
+  assert.deepEqual(await sounds(),[]);
+  assert.deepEqual(await resetState(),{...beforeLate,disk:replaced,guarded:beforeLate.guarded+1});
+  assert.equal(await reset.getByRole('button',{name:'确认恢复',exact:true}).isDisabled(),true);
+  assert.deepEqual(await input('back'),['HideModal']);
+  await reset.waitFor({state:'hidden'});
+  await page.reload();
+  await page.getByText('写锁前变更',{exact:true}).waitFor();
+  cases.push('Late IPC conflict keeps the new list and backup, stays silent and reads the new list on reload');
+
+  for(const [flag,error] of [['badQuickAppsReceipt','应用列表写入回执无效'],['quickAppsUnsupported','Unknown command']]){
+    await page.reload();
+    await page.getByText('写锁前变更',{exact:true}).waitFor();
+    await resetEntry.focus();
+    assert.deepEqual(await input('confirm'),['ShowModal']);
+    await reset.waitFor();
+    const before=await resetState();
+    await page.evaluate(flag=>window.__fixture[flag]=true,flag);
+    await reset.getByRole('button',{name:'确认恢复',exact:true}).focus();
+    assert.deepEqual(await input('confirm'),[]);
+    await reset.getByRole('alert').filter({hasText:error}).waitFor();
+    assert.deepEqual(await sounds(),[]);
+    assert.deepEqual(await resetState(),{...before,guarded:before.guarded+1});
+    assert.deepEqual(await input('back'),['HideModal']);
+    await reset.waitFor({state:'hidden'});
+  }
+  cases.push('Malformed and unsupported guarded acknowledgments fail silently without falling back to ordinary write');
 
   assert.deepEqual(errors, []);
 

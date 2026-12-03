@@ -310,9 +310,15 @@ static DWORD PowerWriteDCValueIndex(HKEY a,const GUID* b,const GUID* c,const GUI
 static DWORD PowerSetActiveScheme(HKEY,const GUID*){++fixtureBrightnessApplies;return fixtureBrightnessApplyCode;}
 static void gamepadSerialPostEvent(const char* event,const json& value){fixtureBrightnessEvents.push_back({{"event",event},{"value",value}});}
 // SETTINGS_BASELINE_BRIGHTNESS_BODY
+[[maybe_unused]] static void keyFeedbackRequest(std::wstring_view,const ymcc::sleeppower::SharedPowerV1&){}
 static json fixtureShortcutEvents=json::array();
 static unsigned long long currentPowerGeneration(){return 0;}
-static void ipc_emit(const char* event,const json& value){fixtureShortcutEvents.push_back({{"event",event},{"value",value}});}
+[[maybe_unused]] static void ipc_emit(const char* event,const json& value){fixtureShortcutEvents.push_back({{"event",event},{"value",value}});}
+[[maybe_unused]] static thread_local unsigned long long g_gamepadSerialActionPower=0;
+[[maybe_unused]] static bool gamepadSerialTryPostEvent(const std::string& event,const json& value,unsigned long long power,unsigned long long revision){
+ if(power!=currentPowerGeneration()||!GamepadSerialEvent::currentRevision(revision))return false;
+ ipc_emit(event.c_str(),value);return true;
+}
 #include "shortcut_feedback_native.h"
 // The original cases retain their two-argument port. The production reserve
 // still performs the real four-argument document/host admission and pair commit.
@@ -474,6 +480,30 @@ static int runSectionCacheScope(int argc,char** argv) {
 }
 #endif
 #if !defined(YMCC_SETTINGS_SECTION_CACHE_SCOPE)
+static void quickAppsConcurrentWriters(const json& baseline, const fspath::path& owned) {
+ const auto need=[](bool ok,const char* why){if(!ok)throw std::runtime_error(why);};
+ need(fspath::create_directory(owned),"quick-app IO root must not exist");
+ YM_SETTINGS_FILE=(owned/L"yeman-settings.json").wstring();YM_SETTINGS_BACKUP_FILE=YM_SETTINGS_FILE+L".bak";
+ const auto original=baseline.dump();
+ {std::ofstream output(YM_SETTINGS_FILE,std::ios::binary);output<<original;need(output.good(),"quick-app seed failed");}
+ struct Reply{bool saved=false,conflict=false;json document;};
+ const auto write=[&](const char* name){
+  auto next=baseline;next["quickApps"]["apps"][0]["name"]=name;Reply reply;
+  reply.saved=ymSettingsWriteDocument(next.dump(),nullptr,&baseline,&reply.document,false,-1,nullptr,nullptr,false,{},nullptr,&reply.conflict);
+  return reply;
+ };
+ auto one=std::async(std::launch::async,write,"one");auto two=std::async(std::launch::async,write,"two");
+ const auto a=one.get(),b=two.get();
+ need(a.saved!=b.saved&&a.conflict!=b.conflict&&a.saved!=a.conflict&&b.saved!=b.conflict,"two same-baseline writes did not produce one winner and one conflict");
+ need(json::parse(ymSettingsReadRaw(YM_SETTINGS_FILE))==(a.saved?a.document:b.document),"loser disturbed winner bytes");
+ need(ymSettingsReadRaw(YM_SETTINGS_BACKUP_FILE)==original,"loser rotated the backup");
+ for(const auto& entry:fspath::directory_iterator(owned)){
+  need(entry.is_regular_file(),"unexpected child in owned quick-app IO root");
+  need(fspath::remove(entry.path()),"quick-app file cleanup failed");
+ }
+ need(fspath::remove(owned),"quick-app IO root cleanup failed");
+}
+
 // One original consumer block, shared by the default IO route and exact scope.
 static json runCleanupHistory(const json& defaults, const fspath::path& root, const std::string& selected = {}) {
  int assertions=0;json cases=json::array();
@@ -1457,6 +1487,7 @@ static void appendNativeLifecycleLog(const char* name,const json& row){
 }
 static bool sgStaticScanEnabled(const json&){return false;}
 static void sgStaticScanPreference(bool){effect("sleep");}
+[[maybe_unused]] static void keyFeedbackUpdateBase(const json&){effect("key-feedback-base");}
 // External wallpaper owner is an inert port in this settings-only consumer.
 static void steamWallpaperForegroundPreference(bool=false){effect("wallpaper-preference");}
 static void steamControllerCursorConfigure(const json&){effect("steam-controller-cursor");}
@@ -1468,8 +1499,14 @@ static json inputShortcutRuntimeSnapshot(){effect("shortcut-snapshot");return js
 static void ipc_emit(const char*,const json&){effect("shortcut-event");}
 static int g_hwnd=1;
 static BOOL PostMessageW(int,UINT,WPARAM,LPARAM){effect("gesture");return TRUE;}
-static std::function<json(const json&)> writeHandler,resetHandler;
-static void ipc_on(const char* name,std::function<json(const json&)> handler){if(std::string(name)=="settings.reset")resetHandler=std::move(handler);else writeHandler=std::move(handler);}
+static std::function<json(const json&)> writeHandler,resetHandler,quickAppsWriteHandler;
+static void ipc_on(const char* name,std::function<json(const json&)> handler){
+ const std::string command(name);
+ if(command=="settings.reset")resetHandler=std::move(handler);
+ else if(command=="settings.quickApps.write")quickAppsWriteHandler=std::move(handler);
+ else if(command=="settings.write")writeHandler=std::move(handler);
+ else throw std::runtime_error("unexpected settings registration");
+}
 static void registerWriteHandler(){
 // SETTINGS_BASELINE_PRODUCTION_HANDLER
 }
@@ -1477,6 +1514,42 @@ static void registerWriteHandler(){
 static void need(bool condition,const char* message){if(!condition)throw std::runtime_error(message);}
 static void seed(const json& current){files.clear();files[YM_SETTINGS_FILE]=current.dump();writes=0;admitted=0;failMainWrite=false;failWriteOrdinal=corruptWriteOrdinal=writeAttempts=0;}
 static json disk(){return json::parse(files.at(YM_SETTINGS_FILE));}
+
+static int runQuickAppListScope(int argc,char** argv) {
+ if(argc!=4)return 2;
+ try {
+  std::ifstream input(argv[1]);json before;input>>before;need(!input.fail(),"defaults unavailable");
+  const auto first=json{{"name","original"},{"path","C:/fixture/app.exe"},{"extension",42}};
+  before["quickApps"]["apps"]=json::array({first});
+  auto next=before;next["quickApps"]["apps"][0]["name"]="local";
+  auto peer=before;peer["quickApps"]["apps"].push_back({{"name","peer"},{"path","C:/fixture/peer.exe"}});
+  const auto args=[&](const json& baseline,const json& submitted){return json{{"path",W2U(YM_SETTINGS_FILE)},{"baseline",baseline},{"content",submitted.dump()}};};
+  registerWriteHandler();need(static_cast<bool>(quickAppsWriteHandler),"guarded IPC command absent");
+
+  seed(peer);need(writeHandler(args(before,next)).value("ok",false)&&disk()["quickApps"]["apps"]==next["quickApps"]["apps"],"control did not reproduce the old unguarded overwrite");
+  seed(peer);files[YM_SETTINGS_BACKUP_FILE]=before.dump();effectCalls.clear();const auto prior=files;
+  const auto conflict=quickAppsWriteHandler(args(before,next));
+  need(!conflict.value("ok",true)&&conflict.value("reason","")=="quick-app-list-conflict","late conflict not returned");
+  need(files==prior&&writes==0&&admitted==0&&effectCalls.empty(),"conflict changed bytes, archive, Host admission or postcommit effects");
+
+  auto sibling=before;sibling["music"]["volume"]=0.16;sibling["quickApps"]["futureField"]=true;
+  next["music"]["volume"]=0.82;next["quickApps"]["futureField"]=false;
+  seed(sibling);const auto accepted=quickAppsWriteHandler(args(before,next));
+  need(accepted.value("ok",false)&&json::parse(accepted.at("content").get<std::string>())==disk(),"success lacks actual commit receipt");
+  need(disk()["quickApps"]["apps"]==next["quickApps"]["apps"]&&disk()["music"]["volume"]==0.16&&disk()["quickApps"]["futureField"]==true,"guard touched a sibling or lost its app edit");
+
+  auto wrapped=before;wrapped["quickApps"]["apps"]={{"apps",before["quickApps"]["apps"]}};
+  seed(wrapped);need(quickAppsWriteHandler(args(wrapped,next)).value("ok",false)&&disk()["quickApps"]["apps"].is_array(),"valid legacy list failed exact compare and replacement");
+  seed(before);auto invalid=args(before,next);invalid["initialize"]=true;
+  need(!quickAppsWriteHandler(invalid).value("ok",true)&&writes==0,"guarded app edit enabled initialization");
+  files[YM_SETTINGS_FILE]="{damaged";files[YM_SETTINGS_BACKUP_FILE]=before.dump();const auto damaged=files;
+  need(!quickAppsWriteHandler(args(before,next)).value("ok",true)&&files==damaged&&writes==0,"guarded app edit recovered or replaced damaged storage");
+
+  settingsIoFixture::quickAppsConcurrentWriters(before,std::filesystem::absolute(argv[3]));
+  std::cout<<json{{"status","PASS"},{"scope","quick-app-list"},{"memoryHandlerCases",5},{"realIoWriters",2},{"installedSettingsWritten",false}}.dump()<<'\n';
+  return 0;
+ }catch(const std::exception& error){std::cerr<<"FAIL quick-app-list "<<error.what()<<'\n';return 1;}
+}
 
 #if defined(YMCC_SETTINGS_VIRTUAL_START_WRITE_FAILURE_SCOPE)
 static int runVirtualStartWriteFailureScope(int argc,char** argv){
@@ -2031,6 +2104,7 @@ int main(int argc,char** argv){
  if(argc>=3&&std::string(argv[2])=="--section-cache")return settingsIoFixture::runSectionCacheScope(argc,argv);
  return 2;
 #else
+ if(argc>=3&&std::string(argv[2])=="--quick-app-list")return memoryFixture::runQuickAppListScope(argc,argv);
  if(argc>=3&&std::string(argv[2])=="--cleanup-history")return settingsIoFixture::runCleanupHistoryScope(argc,argv);
  if(argc>=3&&std::string(argv[2])=="--upgrade-boundaries")return settingsIoFixture::runUpgradeBoundaries(argc,argv);
  try{SettingsCleanupFrontendFixture frontend;const int code=memoryFixture::run(argc,argv);frontend.close();return code;}

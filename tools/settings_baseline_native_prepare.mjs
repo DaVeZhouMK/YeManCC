@@ -77,7 +77,7 @@ const bodies=[
 ];
 const ioBodies=[
  slice(main.includes('static void ymSettingsReadRawInto(') ? 'static void ymSettingsReadRawInto(' : 'static std::string ymSettingsReadRaw(', '// Merge only actual changes'),
- slice('class SettingsFileGuard {', '// Defined beside the effective input consumer.'),
+ slice(main.includes('class SettingsLockTimeout :')?'class SettingsLockTimeout :':'class SettingsFileGuard {', '// Defined beside the effective input consumer.'),
  slice('static json ymSettingsReadSnapshot(', '// This storage-only recovery endpoint'),
  slice('static json ymSettingsReadUnlocked()', 'class SettingsFileGuard'),
  slice('static json ymSettingsRead() {', 'static json ymSettingsSection(const char* section);'),
@@ -89,6 +89,14 @@ const ioBodies=[
  bodies[4], bodies[5], bodies[6], // Actual reset/section/patch consumers, same owned IO port.
  bodies[7], // Exact Decky pair-commit helper also executes against isolated real Win32 files.
 ];
+// Move the lock exception ahead of its first use in the isolated IO scope.
+if(main.includes('class SettingsLockTimeout :')){
+ for(const [parts,index] of [[bodies,1],[ioBodies,3]]){
+  const at=parts[index].indexOf('class SettingsLockTimeout :');
+  if(at<0)throw Error('Settings lock timeout declaration mismatch');
+  parts[index]=parts[index].slice(0,at);
+ }
+}
 if(!sectionCacheOnly)ioBodies.splice(ioBodies.length-1,0,
  'namespace fspath = std::filesystem;\nstatic void traceLog(const char*) {}\n'+
  extractMainMember(main,'is_legacy_power_control_user_file').code+'\n'+
@@ -144,7 +152,8 @@ if(sectionCacheOnly){
  // guard/raw/writer bodies remain actual shared consumers in this namespace.
  ioBodies[0]=wrapper+ioBodies[0];
 }
-const handler=slice('    ipc_on("settings.write", [](const json& a) -> json {', '    // FAN-927');
+const settingsWriteAnchor='    const auto settingsWrite = [](const json& a, bool guardQuickAppList) -> json {';
+const handler=slice(main.includes(settingsWriteAnchor)?settingsWriteAnchor:'    ipc_on("settings.write", [](const json& a) -> json {', '    // FAN-927');
 const resetHandler=slice('    ipc_on("settings.reset", [](const json& a) -> json {','    ipc_on("settings.read",');
 const chargeRegistration=sectionCacheOnly?'':slice('static void reg_battery_charge() {','static void reg_secondary_display() {');
 const displayMembers=sectionCacheOnly?'':slice('struct DisplayModeInfo {','// Resolution choices must follow')+

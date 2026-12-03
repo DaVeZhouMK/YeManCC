@@ -100,6 +100,8 @@ export const settingsStore = {
   read: (path: string, stamp: string | null) => invoke<{ stamp: string; unchanged: boolean; content?: string; readFault?: string }>('settings.read', { path, stamp }),
   write: (path: string, content: string, transaction?: { baseline: Record<string, any>; initialize?: boolean; expectedInputRevision?: number; guardBootMode?: boolean; inputRuntimePower?: InputRuntimePower }) =>
     invoke<boolean | { ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.write', { path, content, ...transaction }),
+  writeQuickApps: (path: string, content: string, baseline: Record<string, any>) =>
+    invoke<{ ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.quickApps.write', { path, content, baseline }),
 };
 
 export interface WakePasswordState {

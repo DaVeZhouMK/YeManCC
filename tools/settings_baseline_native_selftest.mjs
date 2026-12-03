@@ -7,6 +7,8 @@ import { performance } from 'node:perf_hooks';
 import {pathToFileURL} from 'node:url';
 const root=process.cwd(), evidence=process.env.YMCC_BASELINE_EVIDENCE;
 const virtualStartWriteFailure=process.argv.includes('--virtual-start-write-failure');
+const quickAppList=process.argv.includes('--quick-app-list');
+if(quickAppList&&process.argv.length!==3)throw Error('quick-app-list requires its own exclusive scope');
 if(virtualStartWriteFailure&&process.argv.length!==3)throw Error('virtual-start-write-failure requires its own exclusive scope');
 const inputRuntimePower=process.argv.includes('--input-runtime-power');
 const upgradeBoundaries=process.argv.includes('--upgrade-boundaries');
@@ -28,7 +30,7 @@ const setup=process.env.YMCC_BASELINE_ENV_CMD||'C:\\Program Files (x86)\\Microso
 if(!fs.existsSync(setup)||/["%\r\n]/.test(setup))throw Error('Invalid explicit compiler environment');
 for(const value of [root,out])if(/["%\r\n]/.test(value))throw Error('Unsupported shell path');
 // A referenced raw result is immutable. New attempts require a fresh output.
-if(virtualStartWriteFailure){fs.mkdirSync(out);}
+if(virtualStartWriteFailure||quickAppList){fs.mkdirSync(out);}
 else if((sourceMainCandidate||serialConfigOnly)&&fs.existsSync(out)&&fs.readdirSync(out).length)throw Error('Explicit candidate evidence directory must be empty');
 fs.mkdirSync(out,{recursive:true});
 // Keep future compiler/native temporary files under this explicit Evidence.
@@ -59,19 +61,21 @@ const built=runRecorded('compile',process.env.ComSpec||'cmd.exe',['/d','/c',driv
 fs.writeFileSync(path.join(out,'compile.log'),(built.stdout||'')+(built.stderr||''));
 if(built.status!==0)throw Error('NATIVE_BASELINE_COMPILE_FAILED '+(built.error?.message||built.status));
 const nativeArgs=[path.join(root,'PowerControl/settings-defaults-v1.json')];
+if(quickAppList)nativeArgs.push('--quick-app-list',path.join(out,'quick-app-list-owned'));
 if(virtualStartWriteFailure)nativeArgs.push('--virtual-start-write-failure');
 if(inputRuntimePower)nativeArgs.push('--input-runtime-power',...(selectedCase?[selectedCase]:[]));
 if(upgradeBoundaries)nativeArgs.push('--upgrade-boundaries',path.join(out,'upgrade-boundaries-owned'),...(selectedCase?[selectedCase]:[]));
 if(cleanupOnly)nativeArgs.push('--cleanup-history',path.join(out,'cleanup-history-owned'),...(selectedCase?[selectedCase]:[]));
 if(sectionCacheOnly)nativeArgs.push('--section-cache',path.join(out,'section-cache-owned'));
 if(serialConfigOnly)nativeArgs.push('--serial-config',path.join(out,'serial-config-owned'));
-fs.writeFileSync(path.join(out,'native-execution-identity.json'),JSON.stringify({generatedConsumerSha256:crypto.createHash('sha256').update(before).digest('hex'),executableSha256:crypto.createHash('sha256').update(fs.readFileSync(path.join(out,'settings-baseline-native.exe'))).digest('hex'),args:nativeArgs,scope:virtualStartWriteFailure?'virtual-start-write-failure':inputRuntimePower?'input-runtime-power':upgradeBoundaries?'upgrade-boundaries-real-win32-io':serialConfigOnly?'serial-config-storage':sectionCacheOnly?'section-cache-real-win32-io':cleanupOnly?'cleanup-history-only':'original-default'},null,2)+'\n');
+fs.writeFileSync(path.join(out,'native-execution-identity.json'),JSON.stringify({generatedConsumerSha256:crypto.createHash('sha256').update(before).digest('hex'),executableSha256:crypto.createHash('sha256').update(fs.readFileSync(path.join(out,'settings-baseline-native.exe'))).digest('hex'),args:nativeArgs,scope:quickAppList?'quick-app-list':virtualStartWriteFailure?'virtual-start-write-failure':inputRuntimePower?'input-runtime-power':upgradeBoundaries?'upgrade-boundaries-real-win32-io':serialConfigOnly?'serial-config-storage':sectionCacheOnly?'section-cache-real-win32-io':cleanupOnly?'cleanup-history-only':'original-default'},null,2)+'\n');
 const ran=runRecorded('native',path.join(out,'settings-baseline-native.exe'),nativeArgs,{cwd:out,encoding:'utf8',timeout:60000,windowsHide:true});
 fs.writeFileSync(path.join(out,'result.log'),(ran.stdout||'')+(ran.stderr||''));
 if(sectionCacheOnly||sourceMainCandidate||serialConfigOnly||virtualStartWriteFailure)verifyInputs();
 if(ran.status!==0)throw Error('NATIVE_BASELINE_RUN_FAILED '+(ran.error?.message||ran.status));
 if(!sectionCacheOnly&&!sourceMainCandidate&&!serialConfigOnly&&!virtualStartWriteFailure)verifyInputs();
 const result=JSON.parse(ran.stdout.trim().split(/\r?\n/).at(-1));
+if(quickAppList&&(result.status!=='PASS'||result.scope!=='quick-app-list'||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_QUICK_APP_LIST_SCOPE_MISMATCH');
 if(virtualStartWriteFailure){
  const rows=result.caseRecords;
  if(result.status!=='PASS'||result.scope!=='virtual-start-write-failure'||result.cases!==1||!Array.isArray(rows)||rows.length!==1||rows[0].name!=='admitted-write-failure-and-explicit-retry'||rows[0].pass!==true||!Number.isInteger(rows[0].assertions)||rows[0].assertions<1||result.installedSettingsWritten!==false||result.hardwareValidated!==false)throw Error('NATIVE_VIRTUAL_START_WRITE_FAILURE_SCOPE_MISMATCH');
