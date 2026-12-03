@@ -318,14 +318,14 @@ int main(){
     hit=hwnd(99);
     verify(!dispatch(move)&&cursorWakePackets==0,"touch suppression cannot route a wake packet to a foreign game window");
     hit=hwnd(30);
-    verify(dispatch(move)&&cursorWakePackets==1&&cursor.x==hitPoint.x&&cursor.y==hitPoint.y,
-        "suppressed cursor gets a bounded mouse wake at the exact checked pixel on the left monitor");
-    verify(dispatch(move)&&dispatch(move)&&moves==3&&cursorWakePackets==1&&cursorInfoReads==3,
-        "continued suppression still permits movement while wake packets and visibility reads stay bounded");
+    verify(dispatch(move)&&moves==2&&cursorWakePackets==0&&cursor.x==hitPoint.x&&cursor.y==hitPoint.y,
+        "Start11 suppressed cursor still moves without a synthetic wake packet");
+    verify(dispatch(move)&&dispatch(move)&&moves==4&&cursorWakePackets==0&&cursorInfoReads==2,
+        "continued Start11 suppression keeps positioning without extra visibility reads");
     cursorFlags=0;++g_desktopMouseCursorEpoch;
-    verify(dispatch(move)&&moves==4&&cursorWakePackets==1,"Start11 hidden movement preserves its SetCursorPos path");
+    verify(dispatch(move)&&moves==5&&cursorWakePackets==0,"Start11 hidden movement preserves its SetCursorPos path");
     cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
-    verify(dispatch(move)&&moves==5&&cursorInfoReads==5,"show event restores ordinary movement");
+    verify(dispatch(move)&&moves==6&&cursorInfoReads==4,"show event restores ordinary movement");
     moves=1;
     guiFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE;menuOwner=hwnd(10);activePopup=capture=hit=hwnd(60);
     verify(dispatch(move)&&moves==2,"verified same-thread Win32 popup continues receiving movement");
@@ -461,6 +461,37 @@ int main(){
         revokeAtHit=true;
         verify(!step(16)&&moves==beforeMove+2,"foreground revocation still denies the checked move");
         cursorEventAtHit=revokeAtHit=false;observedWindow=10;
+        cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+        modeledTick=xboxFrame.tick;
+    }
+    {
+        auto suppressed=xboxFrame;
+        suppressed.tick=modeledTick=2500;
+        cursor={-400,30};cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+        const auto moveWithoutWake=[&](const char* detail){
+            const auto beforeMove=moves,beforeWake=cursorWakeAttempts;
+            verify(desktopMouseDispatch(move,suppressed)==1&&moves==beforeMove+1&&cursorWakeAttempts==beforeWake,detail);
+        };
+        for(DWORD flags:{GUI_INMENUMODE,GUI_POPUPMENUMODE,GUI_SYSTEMMENUMODE,GUI_INMOVESIZE}){
+            guiFlags=flags;
+            moveWithoutWake("suppression in a menu or move-size loop permits checked positioning only");
+        }
+        guiFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE;
+        menuOwner=hwnd(10);activePopup=capture=hit=hwnd(60);
+        moveWithoutWake("verified popup moves without a suppression wake");
+        activePopup=menuOwner=nullptr;guiFlags=0;capture=hit=hwnd(30);
+        moveWithoutWake("owned capture moves without a suppression wake");
+        capture=nullptr;
+        auto drag=suppressed;
+        g_desktopMouseMapper.frame(drag,defaults(),false,fakeSend);
+        drag.pad.wButtons=XINPUT_GAMEPAD_X;++drag.tick;
+        g_desktopMouseMapper.frame(drag,defaults(),false,fakeSend);
+        verify(g_desktopMouseMapper.pointerButtonHeld(),"right button is held before Windows publishes capture");
+        moveWithoutWake("held right button moves without a suppression wake before capture");
+        verify(g_desktopMouseMapper.reset(fakeSend),"settle the modeled right button");
+        const auto beforeWake=cursorWakeAttempts;
+        verify(desktopMouseDispatch(move,suppressed)==1&&cursorWakeAttempts==beforeWake+1&&cursor.x==hitPoint.x,
+            "ordinary desktop can wake the cursor immediately after capture and held input end");
         cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
         modeledTick=xboxFrame.tick;
     }

@@ -70020,14 +70020,13 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     }
     if(!desktopMouseCurrent()||!desktopMouseSourceCurrent(frame))return 0;
     if(move){
-        // Ordinary hiding may be intentional. One try per gesture/visibility
-        // episode, never in a menu, in a drag, or over approach-only surfaces.
-        const bool hiddenWake=ownedHit&&cursorObservation->state==DesktopCursor::Hidden&&!cursorObservation->hiddenWakeAttempted&&
-            !c.pointerOnly&&!gui.hwndCapture&&!(gui.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))&&
-            !g_desktopMouseMapper.pointerButtonHeld();
+        // Ordinary hiding may be intentional. Try once per visibility episode/gesture.
+        const bool hiddenWake=cursorObservation->state==DesktopCursor::Hidden&&!cursorObservation->hiddenWakeAttempted;
         // Visibility is only needed for the extra wake packet. Positioning
-        // still uses the live routing checks even if visibility is unknown.
-        if(ownedHit&&(hiddenWake||cursorObservation->state==DesktopCursor::Suppressed)&&
+        // still uses the live routing checks. Menus and drags never get a wake.
+        if((hiddenWake||cursorObservation->state==DesktopCursor::Suppressed)&&ownedHit&&!c.pointerOnly&&!gui.hwndCapture&&
+           !(gui.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))&&
+           !g_desktopMouseMapper.pointerButtonHeld()&&
            cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire)&&
            desktopMouseWakeCursor(target,hiddenWake?&cursorObservation->hiddenWakeAttempted:nullptr))return 1;
         if(target.x==start.x&&target.y==start.y)return 1;
