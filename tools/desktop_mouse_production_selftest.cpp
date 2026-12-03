@@ -166,14 +166,14 @@ static constexpr DWORD unsafePid=42,shellPid=43;
 static HWND shellWindow=hwnd(50),shellChildRoot=hwnd(51);
 static DWORD modelWindowOwner(HWND window,DWORD* out){
     const auto pid=window==hwnd(99)||window==hwnd(56)?unsafePid:
-         (window>=hwnd(50)&&window<=hwnd(55))||window==hwnd(62)?shellPid:observedPid;
+         (window>=hwnd(50)&&window<=hwnd(55))||(window>=hwnd(62)&&window<=hwnd(64))?shellPid:observedPid;
     if(out)*out=pid;
-    return window&&pid?(window==hwnd(61)||window==hwnd(62)?2u:1u):0u;
+    return window&&pid?(window==hwnd(61)||window==hwnd(62)||window==hwnd(64)?2u:1u):0u;
 }
 static HWND modelRoot(HWND window,UINT){return window==hwnd(30)?hitRoot:window==hwnd(55)||window==hwnd(62)?shellChildRoot:window;}
 static HWND modelShellWindow(){return shellWindow;}
 static int modelClass(HWND window,wchar_t* out,int capacity){
-    const std::wstring_view name=window==hwnd(60)||window==hwnd(61)?L"#32768":window==hwnd(51)||window==hwnd(56)?L"Shell_TrayWnd":
+    const std::wstring_view name=window==hwnd(60)||window==hwnd(61)||window==hwnd(63)||window==hwnd(64)?L"#32768":window==hwnd(51)||window==hwnd(56)?L"Shell_TrayWnd":
         window==hwnd(52)?L"Shell_SecondaryTrayWnd":window==hwnd(53)?L"WorkerW":L"CabinetWClass";
     if(static_cast<int>(name.size())>=capacity)return 0;
     name.copy(out,name.size());out[name.size()]=0;return static_cast<int>(name.size());
@@ -366,10 +366,12 @@ int main(){
     moves=1;
     guiFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE;menuOwner=hwnd(10);activePopup=capture=hit=hwnd(60);
     verify(dispatch(move)&&moves==2,"verified same-thread Win32 popup continues receiving movement");
+    guiFlags=GUI_POPUPMENUMODE;
+    verify(dispatch(move)&&moves==3,"a same-thread popup alone can carry menu mode");
     activePopup=capture=hit=hwnd(61);
-    verify(!dispatch(move)&&moves==2,"same-process popup in another thread is not trusted");
+    verify(!dispatch(move)&&moves==3,"same-process popup in another thread is not trusted");
     activePopup=capture=hit=hwnd(60);menuOwner=hwnd(99);
-    verify(!dispatch(move)&&moves==2,"foreign menu owner does not override active window validation");
+    verify(!dispatch(move)&&moves==3,"foreign menu owner does not override active window validation");
     activePopup=capture=menuOwner=nullptr;guiFlags=0;moves=1;
     hit=hwnd(99);
     verify(!dispatch(move)&&!dispatch(click)&&!dispatch(scroll)&&moves==1&&injected.size()==2,
@@ -494,6 +496,26 @@ int main(){
         hit=hwnd(55);revokeAtHit=true;
         verify(step()&&moves==afterRelease+1,"unheld capture cannot outrun a foreground change");
         observedWindow=10;revokeAtHit=false;
+        const auto popupMoveCount=moves;
+        guiFlags=GUI_POPUPMENUMODE;menuOwner=hwnd(51);capture=hit=hwnd(63);
+        verify(step()&&moves==popupMoveCount+1,"unheld stick can move from the taskbar into its actual popup capture");
+        hitAtStart=activePopup=hwnd(63);
+        verify(step()&&moves==popupMoveCount+2,"movement continues when the tracked popup is active and captured");
+        capture=nullptr;
+        verify(step()&&moves==popupMoveCount+3,"movement continues inside the active tracked popup after capture ends");
+        verify(!desktopMouseDispatch(click,frame)&&!desktopMouseDispatch(scroll,frame)&&injected.size()==beforeActions+2,
+            "cross-process popup positioning does not open a click or wheel route");
+        capture=hwnd(63);hit=hwnd(64);
+        verify(step()&&moves==popupMoveCount+3,"another shell thread's popup is not part of this menu");
+        hit=hwnd(52);
+        verify(step()&&moves==popupMoveCount+3,"tracked popup cannot move into a different taskbar");
+        hit=hwnd(63);menuOwner=hwnd(99);
+        verify(step()&&moves==popupMoveCount+3,"foreign menu owner cannot qualify a shell popup");
+        menuOwner=hwnd(51);hitAtStart=hwnd(99);
+        verify(step()&&moves==popupMoveCount+3,"tracked popup cannot pull a pointer from a game window");
+        hitAtStart=hwnd(63);revokeAtHit=true;
+        verify(step()&&moves==popupMoveCount+3,"tracked popup does not survive a foreground change during hit testing");
+        observedWindow=10;revokeAtHit=false;activePopup=nullptr;
         capture=menuOwner=nullptr;guiFlags=0;cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
         hitAtStart.reset();
         verify(g_desktopMouseMapper.reset(desktopMouseSend),"no taskbar input remains held");
@@ -537,6 +559,13 @@ int main(){
         verify(step()&&cursorWakeAttempts==before,"ordinary hidden menu keeps the original positioning path");
         guiFlags=0;hit=hwnd(51);g_desktopMouseContext.explorer=true;
         verify(step()&&cursorWakeAttempts==before,"approach-only shell chrome does not receive additional wake packets");
+        const auto restorePid=observedPid;
+        observedPid=g_desktopMouseContext.pid=shellPid;
+        // Start replacements can surface in Explorer without native menu flags.
+        verify(step()&&cursorWakeAttempts==before,"same-process taskbar chrome positions without waking a hidden cursor");
+        hit=hwnd(30);hitAtStart=hwnd(51);
+        verify(step()&&cursorWakeAttempts==before,"motion leaving shell chrome does not inject a hidden-cursor wake");
+        hitAtStart.reset();observedPid=g_desktopMouseContext.pid=restorePid;
         g_desktopMouseContext.explorer=false;hit=hwnd(30);
         verify(step()&&cursorWakeAttempts==before+1&&cursor.x==hitPoint.x&&cursor.y==hitPoint.y,
             "ordinary hidden cursor sees a single wake at the qualified destination");

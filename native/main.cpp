@@ -70061,12 +70061,10 @@ static DesktopCursorObservation::WakeResult desktopMouseWakeCursor(POINT target,
     return Result::Sent;
 }
 
-static bool desktopMousePopup(HWND window,const GUITHREADINFO& gui,HWND foreground,DWORD pid) {
-    if(!window||!gui.hwndMenuOwner||!(gui.flags&GUI_INMENUMODE)||
-       !desktopMouseWindowPermitted(gui.hwndMenuOwner,pid)||GetAncestor(gui.hwndMenuOwner,GA_ROOT)!=foreground)return false;
+static bool desktopMousePopup(HWND window,DWORD thread,DWORD pid) {
+    if(!window||!thread||!pid)return false;
     DWORD owner=0;
-    const auto thread=GetWindowThreadProcessId(foreground,nullptr);
-    if(!thread||GetWindowThreadProcessId(window,&owner)!=thread||owner!=pid)return false;
+    if(GetWindowThreadProcessId(window,&owner)!=thread||owner!=pid)return false;
     wchar_t type[12]{};
     return GetClassNameW(window,type,static_cast<int>(std::size(type)))&&std::wstring_view(type)==L"#32768";
 }
@@ -70087,24 +70085,36 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     GUITHREADINFO gui{};gui.cbSize=sizeof(gui);
     const HWND foreground=reinterpret_cast<HWND>(c.window);
     if(!GetGUIThreadInfo(0,&gui))return 0;
-    const auto isPopup=[&](HWND window){return pointer&&desktopMousePopup(window,gui,foreground,c.pid);};
+    const bool menuMode=(gui.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE))!=0;
+    const auto menuThread=pointer&&menuMode&&gui.hwndMenuOwner?GetWindowThreadProcessId(gui.hwndMenuOwner,nullptr):0;
+    const bool foregroundMenu=menuThread&&desktopMouseWindowPermitted(gui.hwndMenuOwner,c.pid)&&
+        GetAncestor(gui.hwndMenuOwner,GA_ROOT)==foreground&&GetWindowThreadProcessId(foreground,nullptr)==menuThread;
+    const auto isPopup=[&](HWND window){return foregroundMenu&&desktopMousePopup(window,menuThread,c.pid);};
+    // Explorer's taskbar may run separately from the foreground folder. A
+    // tracked system popup has its own root; tie it back to the taskbar via
+    // the live menu owner and its exact thread, never just the popup class.
+    HWND menuTaskbar=nullptr;DWORD menuTaskbarPid=0;
+    if(move&&c.explorer&&!c.pointerOnly&&menuThread){
+        menuTaskbar=desktopMouseShellChromeRoot(gui.hwndMenuOwner,true);
+        if(menuTaskbar&&GetWindowThreadProcessId(menuTaskbar,&menuTaskbarPid)!=menuThread){
+            menuTaskbar=nullptr;menuTaskbarPid=0;
+        }
+    }
+    const auto isTaskbarPopup=[&](HWND window){return desktopMousePopup(window,menuThread,menuTaskbarPid);};
     const bool activeMatches=gui.hwndActive==foreground||isPopup(gui.hwndActive);
+    const bool taskbarPopupActive=!activeMatches&&isTaskbarPopup(gui.hwndActive);
     // Activation can briefly be absent while the Explorer foreground lease
     // still holds. Allow only checked positioning, never a new input packet.
-    if(!activeMatches&&!(move&&c.explorer&&!gui.hwndActive&&!gui.hwndCapture))return 0;
+    if(!activeMatches&&!taskbarPopupActive&&!(move&&c.explorer&&!gui.hwndActive&&!gui.hwndCapture))return 0;
     HWND shellCapture=nullptr;
     if(gui.hwndCapture&&!desktopMouseWindowPermitted(gui.hwndCapture,c.pid)&&!isPopup(gui.hwndCapture)){
         if(!(move&&c.explorer&&!c.pointerOnly))return 0;
         const bool held=g_desktopMouseMapper.pointerButtonHeld();
-        if(!held&&(!(gui.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE))||!gui.hwndMenuOwner))return 0;
-        shellCapture=desktopMouseShellChromeRoot(gui.hwndCapture,true);
+        if(!held&&!menuTaskbar)return 0;
+        shellCapture=isTaskbarPopup(gui.hwndCapture)?menuTaskbar:desktopMouseShellChromeRoot(gui.hwndCapture,true);
         if(!shellCapture)return 0;
-        if(!held){
-            // A taskbar menu can keep capture after our button goes up.
-            if(desktopMouseShellChromeRoot(gui.hwndMenuOwner,true)!=shellCapture)return 0;
-            const auto captureThread=GetWindowThreadProcessId(gui.hwndCapture,nullptr);
-            if(!captureThread||GetWindowThreadProcessId(gui.hwndMenuOwner,nullptr)!=captureThread)return 0;
-        }
+        // A taskbar menu can keep capture after our button goes up.
+        if(!held&&(menuTaskbar!=shellCapture||GetWindowThreadProcessId(gui.hwndCapture,nullptr)!=menuThread))return 0;
     }
     // Wheel may follow hover or keyboard focus. Keyboard actions require known focus.
     if((!pointer||(wheel&&gui.hwndFocus))&&!desktopMouseWindowPermitted(gui.hwndFocus,c.pid))return 0;
@@ -70124,10 +70134,12 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         }
         pointerWindow=WindowFromPoint(target);
         ownedHit=desktopMouseWindowPermitted(pointerWindow,c.pid)||isPopup(pointerWindow);
-        if(shellCapture){
-            // Keep a captured drag or menu move within the verified taskbar.
-            if(desktopMouseShellChromeRoot(pointerWindow,true)!=shellCapture||
-               desktopMouseShellChromeRoot(WindowFromPoint(start),true)!=shellCapture)return 0;
+        const HWND taskbarRoute=shellCapture?shellCapture:taskbarPopupActive?menuTaskbar:nullptr;
+        if(taskbarRoute){
+            // Both endpoints must stay on this taskbar or its tracked popup.
+            const auto onTaskbar=[&](HWND window){return desktopMouseShellChromeRoot(window,true)==taskbarRoute||
+                (taskbarRoute==menuTaskbar&&isTaskbarPopup(window));};
+            if(!onTaskbar(pointerWindow)||!onTaskbar(WindowFromPoint(start)))return 0;
         }else if(!ownedHit){
             // Explorer folders can run in a different process from the real
             // desktop/taskbar. Start11 keeps its original approach-only rule.
@@ -70149,7 +70161,11 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         // Visibility is only needed for the extra wake packet. Positioning
         // still uses the live routing checks. Menus and drags never get a wake.
         if(activeMatches&&(hiddenWake||cursorObservation->state==DesktopCursor::Suppressed)&&ownedHit&&!c.pointerOnly&&!gui.hwndCapture&&
-           !(gui.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))&&
+           !menuMode&&!(gui.flags&GUI_INMOVESIZE)&&
+           // Start replacements can run in Explorer's shell chrome without
+           // declaring a Win32 menu loop. Do not inject a visibility packet
+           // onto (or out of) that chrome even when Explorer owns the hit.
+           !(c.explorer&&(desktopMouseShellChromeRoot(pointerWindow)||desktopMouseShellChromeRoot(WindowFromPoint(start))))&&
            !g_desktopMouseMapper.pointerButtonHeld()&&
            cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire)){
             using Result=DesktopCursorObservation::WakeResult;
