@@ -228,7 +228,9 @@ public:
             if(send({Event::Move,0,mx,my})==1){pointerProven_=true;handoffStartedAt_.reset();}
             else remainder_[0]=remainder_[1]=0;
         }
-        if(mw&&emit({Event::Wheel,0,0,mw},1)!=1)return false;
+        // Wheel packets own no held input. A rejected wheel route must not
+        // reset otherwise valid cursor motion or release an unrelated button.
+        if(mw&&send({Event::Wheel,0,0,mw})!=1)remainder_[2]=0;
         for(int a=1;a<ActionCount&&!failed_;++a)if(desired[a]){
             if(a>=LeftClick&&a<=MiddleClick){
                 // A denied click must not latch the stick or replay a down on
@@ -238,7 +240,7 @@ public:
             else if(!previous_[a]){
                 if(a==Win){if(emit({Event::Pulse,a},2)==1)held_.set(a);}
                 else if(a==Keyboard)emit({Event::OpenKeyboard,a},1);
-                else emit({Event::Wheel,a,0,a==WheelUp?1:-1},1);
+                else send({Event::Wheel,a,0,a==WheelUp?1:-1});
             }
         }
         previous_=desired;

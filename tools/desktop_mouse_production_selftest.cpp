@@ -706,6 +706,33 @@ int main(){
     verify(moves==afterHardBoundary,"a safety boundary prevents motion continuation even after fresh desktop admission");
     desktopMouseDisarm();g_xinputPads[1]={};observedWindow=10;hitRoot=hwnd(10);
 
+    cursor={-300,30};armFocusCase(false);read(2);desktopMousePump();
+    const auto scrollStep=[&]{modeledTick+=16;read(2);desktopMousePump();};
+    auto& scrollPad=g_xinputPads[1];
+    scrollPad.sThumbLX=32767;scrollStep();
+    const auto scrollStart=injected.size();
+    scrollPad.wButtons=XINPUT_GAMEPAD_X;scrollStep();
+    verify(injected.size()==scrollStart+1&&injected.back().kind==Event::Down&&injected.back().action==RightClick,
+        "right click is held before a temporary denial of the wheel route");
+    auto beforeWheelMoves=moves;
+    focus=hwnd(99);scrollPad.sThumbRY=32767;
+    for(int i=0;i<8;++i)scrollStep();
+    verify(injected.size()==scrollStart+1&&moves==beforeWheelMoves+8&&g_desktopMouseMapper.pointerButtonHeld(),
+        "blocked analog wheel must not release the right button or latch the left stick");
+    scrollPad.sThumbRY=0;
+    beforeWheelMoves=moves;
+    scrollPad.wButtons|=XINPUT_GAMEPAD_LEFT_SHOULDER;scrollStep();
+    focus=hwnd(30);scrollStep();
+    verify(injected.size()==scrollStart+1&&moves==beforeWheelMoves+2&&g_desktopMouseMapper.pointerButtonHeld(),
+        "a denied wheel-button edge does not latch motion or replay when focus returns");
+    scrollPad.wButtons=0;scrollStep();
+    verify(injected.size()==scrollStart+2&&injected.back().kind==Event::Up&&injected.back().action==RightClick,
+        "physical release still settles the original right button after wheel denial");
+    scrollPad.wButtons=XINPUT_GAMEPAD_LEFT_SHOULDER;scrollStep();
+    verify(injected.size()==scrollStart+3&&injected.back().kind==Event::Wheel&&injected.back().action==WheelUp,
+        "a fresh wheel-button edge works once focus is qualified without centering the left stick");
+    desktopMouseDisarm();scrollPad={};
+
     const auto beforeExpiryTick=modeledTick;
     const auto expiryTick=noGame.qualificationObservedAt+ymcc::mousePolicy::DesktopGameProofMaxAgeMs;
     modeledTick=expiryTick-1;
