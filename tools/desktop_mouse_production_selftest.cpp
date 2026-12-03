@@ -394,6 +394,42 @@ int main(){
     desktopMousePump();publish(noGame);store(value);
     verify(g_desktopMouseBoundary==boundary+3,"closed feed ignores game publication");
 
+    publish(noGame);
+    const auto armFocusCase=[&](bool pointerOnly){
+        g_desktopMouseContext=previousContext;
+        g_desktopMouseContext.pointerOnly=pointerOnly;
+        g_desktopMouseContext.desktopBoundary=g_desktopMouseBoundary.load();
+        g_desktopMouseArmedAt.store(modeledTick);
+        ++g_desktopMouseFeedSession;
+        g_desktopMouseFeeding.store(true);
+    };
+    for(const bool mouse:{true,false}){
+        const WORD button=mouse?XINPUT_GAMEPAD_A:XINPUT_GAMEPAD_B;
+        const auto action=mouse?LeftClick:Backspace;
+        armFocusCase(mouse);
+        const auto before=injected.size();
+        g_xinputPads[1].wButtons=0;read(2);desktopMousePump();
+        g_xinputPads[1].wButtons=button;read(2);desktopMousePump();
+        verify(injected.size()==before+1&&injected.back().kind==Event::Down&&injected.back().action==action,
+            "desktop owns a mapped mouse or keyboard hold");
+        const auto oldBoundary=g_desktopMouseBoundary.load();
+        const auto oldWakes=g_mousePolicy.wakes;
+        // The old empty inventory is still valid and no foreground callback has run.
+        if(mouse)observedWindow=11;else observedPid=21;
+        read(2);desktopMousePump();
+        verify(injected.size()==before+2&&injected.back().kind==Event::Up&&injected.back().action==action&&
+            !g_desktopMouseFeeding&&g_desktopMouseBoundary==oldBoundary+1&&g_mousePolicy.wakes==oldWakes+1,
+            "live foreground handoff releases the hold without waiting for an event or game scan");
+        observedWindow=10;observedPid=20;
+        armFocusCase(mouse);read(2);desktopMousePump();
+        verify(injected.size()==before+2,"a still-held physical input cannot replay after returning to desktop");
+        g_xinputPads[1].wButtons=0;read(2);desktopMousePump();
+        g_xinputPads[1].wButtons=button;read(2);desktopMousePump();
+        verify(injected.size()==before+3&&injected.back().kind==Event::Down&&injected.back().action==action,
+            "neutral followed by a new press re-arms desktop input");
+        desktopMouseDisarm();
+    }
+
     auto refreshContext=g_desktopMouseContext;
     refreshContext.desktopOnly=true;refreshContext.desktop=false;
     const auto refresh=[&](const NativeGameValveSnapshot* snapshot,bool clear){
