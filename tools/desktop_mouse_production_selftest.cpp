@@ -350,19 +350,19 @@ int main(){
     verify(!dispatch(key)&&injected.empty(),"Start11 never receives mapped Backspace");
     verify(dispatch(click)==1&&dispatch(scroll)==1&&injected.size()==2,
         "Start11 may still receive intentional click and wheel");
-    verify(cursorInfoReads==1,"pointer visibility is sampled once, not for clicks or wheel");
+    verify(cursorInfoReads==0,"Start11 positioning, clicks and wheel never query cursor visibility");
     cursorFlags=CURSOR_SHOWING|CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
     hit=hwnd(99);
     verify(!dispatch(move)&&cursorWakePackets==0,"touch suppression cannot route a wake packet to a foreign game window");
     hit=hwnd(30);
     verify(dispatch(move)&&moves==2&&cursorWakePackets==0&&cursor.x==hitPoint.x&&cursor.y==hitPoint.y,
         "Start11 suppressed cursor still moves without a synthetic wake packet");
-    verify(dispatch(move)&&dispatch(move)&&moves==4&&cursorWakePackets==0&&cursorInfoReads==2,
-        "continued Start11 suppression keeps positioning without extra visibility reads");
+    verify(dispatch(move)&&dispatch(move)&&moves==4&&cursorWakePackets==0&&cursorInfoReads==0,
+        "continued Start11 suppression keeps positioning without visibility reads");
     cursorFlags=0;++g_desktopMouseCursorEpoch;
     verify(dispatch(move)&&moves==5&&cursorWakePackets==0,"Start11 hidden movement preserves its SetCursorPos path");
     cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
-    verify(dispatch(move)&&moves==6&&cursorInfoReads==4,"show event restores ordinary movement");
+    verify(dispatch(move)&&moves==6&&cursorInfoReads==0,"show event does not add a visibility query to Start11 positioning");
     moves=1;
     guiFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE;menuOwner=hwnd(10);activePopup=capture=hit=hwnd(60);
     verify(dispatch(move)&&moves==2,"verified same-thread Win32 popup continues receiving movement");
@@ -536,6 +536,15 @@ int main(){
         guiFlags=GUI_POPUPMENUMODE;revokeAtHit=true;
         verify(step()&&moves==ownerMoves+2,"the active taskbar owner cannot outlive the foreground lease");
         observedWindow=10;revokeAtHit=false;activePopup=nullptr;
+        capture=nullptr;hitAtStart=hwnd(63);cursor={-100,30};
+        verify(step()&&moves==ownerMoves+3&&cursorWakeAttempts==ownerPackets,
+            "the verified taskbar popup keeps moving after capture ends while the Explorer folder is active");
+        verify(!desktopMouseDispatch(click,frame)&&!desktopMouseDispatch(scroll,frame)&&injected.size()==beforeActions+2,
+            "the Explorer-active popup route authorizes positioning only");
+        hit=hwnd(30);
+        verify(step()&&moves==ownerMoves+3,"the Explorer-active popup cannot send its movement into the folder");
+        hit=hwnd(63);hitAtStart=hwnd(99);
+        verify(step()&&moves==ownerMoves+3,"the Explorer-active popup cannot pull the pointer in from a foreign window");
         capture=menuOwner=nullptr;guiFlags=0;cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
         hitAtStart.reset();
         verify(g_desktopMouseMapper.reset(desktopMouseSend),"no taskbar input remains held");
@@ -569,7 +578,7 @@ int main(){
         auto hiddenFrame=xboxFrame;
         hiddenFrame.tick=modeledTick=1100;
         const auto step=[&]{return desktopMouseDispatch(move,hiddenFrame);};
-        const auto before=cursorWakeAttempts;
+        const auto before=cursorWakeAttempts,beforeReads=cursorInfoReads;
         cursor={-100,30};cursorFlags=0;++g_desktopMouseCursorEpoch;
         hit=hwnd(99);
         verify(!step()&&cursorWakeAttempts==before,"ordinary hiding does not allow output over another window");
@@ -584,9 +593,7 @@ int main(){
         g_desktopMouseContext.foregroundClass="CabinetWClass";
         // Start replacements can surface in Explorer without native menu flags.
         verify(step()&&cursorWakeAttempts==before,"same-process taskbar chrome positions without waking a hidden cursor");
-        hit=hwnd(30);hitAtStart=hwnd(51);
-        verify(step()&&cursorWakeAttempts==before,"motion leaving shell chrome does not inject a hidden-cursor wake");
-        hitAtStart.reset();
+        hit=hwnd(30);
         g_desktopMouseContext.foregroundClass="PrivateShellSurface";
         const auto beforePrivateMove=moves;
         verify(step()&&moves==beforePrivateMove+1&&cursorWakeAttempts==before,
@@ -598,6 +605,9 @@ int main(){
         g_desktopMouseContext.foregroundClass="CabinetWClass";
         hit=hwnd(54);
         verify(step()&&cursorWakeAttempts==before,"same PID cannot wake a different top-level Explorer root");
+        verify(cursorInfoReads==beforeReads,"menus, capture, foreign hits and custom shell surfaces do not sample visibility");
+        hit=hwnd(30);hitAtStart=hwnd(51);
+        verify(step()&&cursorWakeAttempts==before,"motion leaving shell chrome does not inject a hidden-cursor wake");
         hit=hwnd(30);hitAtStart=hwnd(54);
         verify(step()&&cursorWakeAttempts==before,"Explorer folder cannot wake while departing a different root");
         hitAtStart.reset();observedPid=g_desktopMouseContext.pid=restorePid;
@@ -691,7 +701,14 @@ int main(){
         const auto reads=cursorInfoReads;
         verify(step(64)&&step(60)&&cursorWakeAttempts==before+1,"a second hidden wake must wait for the cooldown");
         const auto confirmationReads=cursorInfoReads;
-        verify(step(1)&&cursorWakeAttempts==before+2&&cursorInfoReads==confirmationReads+1,
+        const auto beforeMenu=moves;
+        onceAtHit=[] {guiFlags=GUI_INMENUMODE;};
+        verify(!step(1)&&cursorWakeAttempts==before+1&&moves==beforeMenu,
+            "a menu that opens during hit testing cancels both the pending wake and the stale position");
+        verify(step(16)&&cursorWakeAttempts==before+1&&moves==beforeMenu+1,
+            "the next frame positions normally in the now-observed menu without a wake");
+        guiFlags=0;
+        verify(step(16)&&cursorWakeAttempts==before+2&&cursorInfoReads==confirmationReads+1,
             "a successful send that leaves the cursor hidden gets one bounded retry after a fresh observation");
         verify(confirmationReads==reads,"hidden wake confirmation waits without polling during the gesture");
         verify(step(64)&&step(64)&&step(64)&&cursorWakeAttempts==before+2,"a hidden cursor gets no third wake in the same episode");
@@ -713,7 +730,7 @@ int main(){
         auto beforeMove=moves;
         cursorWakeSucceeds=false;
         auto beforeGui=guiReads;
-        verify(step()&&moves==beforeMove+1&&cursorWakeAttempts==attempts+1&&cursorWakePackets==packets&&guiReads==beforeGui+2,
+        verify(step()&&moves==beforeMove+1&&cursorWakeAttempts==attempts+1&&cursorWakePackets==packets&&guiReads==beforeGui+3,
             "failed hidden wake rechecks routing and still positions on the unchanged hit");
         cursorWakeSucceeds=true;
         beforeGui=guiReads;

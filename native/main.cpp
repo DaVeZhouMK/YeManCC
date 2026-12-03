@@ -69975,9 +69975,10 @@ static ymcc::mousePolicy::FocusRebind desktopMouseRebindFocus(const ymcc::mouseP
     return FocusRebind::Rebound;
 }
 
-static bool desktopMouseWindowPermitted(HWND window,DWORD owner) {
+static bool desktopMouseWindowPermitted(HWND window,DWORD owner,HWND* windowRoot=nullptr) {
     if(!window||!owner)return false;
     const HWND root=GetAncestor(window,GA_ROOT);
+    if(windowRoot)*windowRoot=root;
     const auto sameOwner=[&](HWND h){DWORD pid=0;return h&&GetWindowThreadProcessId(h,&pid)&&pid==owner;};
     return sameOwner(window)&&(root==window||sameOwner(root));
 }
@@ -70016,30 +70017,32 @@ struct DesktopCursorObservation {
     unsigned hiddenWakeRemaining=2;
     ULONGLONG confirmHiddenAt=0;
 };
-static DesktopCursorObservation& desktopMouseCursorVisibility() {
-    struct Cache {std::uint64_t epoch=0;ULONGLONG checkedAt=0,lastMove=0;DesktopCursorObservation observed;};
+static DesktopCursorObservation* desktopMouseCursorVisibility(bool mayRead) {
+    struct Cache {std::uint64_t epoch=0;ULONGLONG checkedAt=0,lastMove=0;bool newGesture=true;DesktopCursorObservation observed;};
     static Cache cache; // policy worker only
-    const auto epoch=g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
     const auto now=GetTickCount64();
-    const bool newGesture=now<cache.lastMove||now-cache.lastMove>125;
+    // Position-only motion can continue an existing gesture, but must not
+    // sample visibility or consume the next eligible gesture's observation.
+    cache.newGesture|=now<cache.lastMove||now-cache.lastMove>125;
+    cache.lastMove=now;
+    if(!mayRead)return nullptr;
+    const auto epoch=g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
     const bool confirmHidden=cache.observed.confirmHiddenAt&&now>=cache.observed.confirmHiddenAt;
     const ULONGLONG fallbackMs=cache.observed.state==DesktopCursor::Visible&&g_desktopMouseCursorEvents.load(std::memory_order_relaxed)?500:250;
-    if(cache.epoch!=epoch||newGesture||confirmHidden||now-cache.checkedAt>=fallbackMs){
+    if(cache.epoch!=epoch||cache.newGesture||confirmHidden||now-cache.checkedAt>=fallbackMs){
         CURSORINFO cursorInfo{};cursorInfo.cbSize=sizeof(cursorInfo);
         const auto state=!GetCursorInfo(&cursorInfo)?DesktopCursor::Unknown:
             (cursorInfo.flags&CURSOR_SUPPRESSED)?DesktopCursor::Suppressed:
             (cursorInfo.flags&CURSOR_SHOWING)?DesktopCursor::Visible:DesktopCursor::Hidden;
-        if(newGesture||state!=cache.observed.state)cache.observed={state};
+        if(cache.newGesture||state!=cache.observed.state)cache.observed={state};
         else if(confirmHidden)cache.observed.confirmHiddenAt=0;
-        cache.epoch=epoch;cache.checkedAt=now;
+        cache.epoch=epoch;cache.checkedAt=now;cache.newGesture=false;
     }
-    cache.lastMove=now;
-    return cache.observed;
+    return &cache.observed;
 }
 
-static DesktopCursorObservation::WakeResult desktopMouseWakeCursor(POINT target,DesktopCursorObservation* hidden) {
+static DesktopCursorObservation::WakeResult desktopMouseWakeCursor(POINT target,DesktopCursorObservation* hidden,ULONGLONG& nextAttempt) {
     using Result=DesktopCursorObservation::WakeResult;
-    static ULONGLONG nextAttempt=0; // active motion only
     const auto now=GetTickCount64();
     if(now<nextAttempt)return Result::NotSubmitted;
     nextAttempt=now+125;
@@ -70083,7 +70086,6 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     const bool pointer=move||wheel||(e.kind==Event::Down&&e.action>=LeftClick&&e.action<=MiddleClick);
     if(c.pointerOnly&&!pointer)return 0;
     const auto cursorEpoch=move?g_desktopMouseCursorEpoch.load(std::memory_order_acquire):0;
-    auto* cursorObservation=move?&desktopMouseCursorVisibility():nullptr;
 
     GUITHREADINFO gui{};gui.cbSize=sizeof(gui);
     const HWND foreground=reinterpret_cast<HWND>(c.window);
@@ -70130,7 +70132,9 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
 
     POINT start{},target{};
     HWND pointerWindow=nullptr;
-    bool ownedHit=false;
+    std::optional<HWND> startWindow;
+    const auto atStart=[&]{if(!startWindow)startWindow=WindowFromPoint(start);return *startWindow;};
+    DesktopCursorObservation* cursorObservation=nullptr;
     if(pointer){
         if(!GetCursorPos(&start))return 0;
         target=start;
@@ -70142,13 +70146,17 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
             if(!MonitorFromPoint(target,MONITOR_DEFAULTTONULL))return 0;
         }
         pointerWindow=WindowFromPoint(target);
-        ownedHit=desktopMouseWindowPermitted(pointerWindow,c.pid)||isPopup(pointerWindow);
-        const HWND taskbarRoute=shellCapture?shellCapture:taskbarMenuActive?menuTaskbar:nullptr;
+        HWND pointerRoot=nullptr;
+        const bool ownedHit=desktopMouseWindowPermitted(pointerWindow,c.pid,&pointerRoot)||isPopup(pointerWindow);
+        // The folder can still be active after capture ends. Limit this
+        // route to the tracked menu and its taskbar, not the whole shell.
+        const bool usingTaskbarMenu=menuTaskbar&&(taskbarMenuActive||isTaskbarPopup(pointerWindow)||isTaskbarPopup(atStart()));
+        const HWND taskbarRoute=shellCapture?shellCapture:usingTaskbarMenu?menuTaskbar:nullptr;
         if(taskbarRoute){
             // Both endpoints must stay on this taskbar or its tracked popup.
             const auto onTaskbar=[&](HWND window){return desktopMouseShellChromeRoot(window,true)==taskbarRoute||
                 (taskbarRoute==menuTaskbar&&isTaskbarPopup(window));};
-            if(!onTaskbar(pointerWindow)||!onTaskbar(WindowFromPoint(start)))return 0;
+            if(!onTaskbar(pointerWindow)||!onTaskbar(atStart()))return 0;
         }else if(!ownedHit){
             // Explorer folders can run in a different process from the real
             // desktop/taskbar. Start11 keeps its original approach-only rule.
@@ -70158,32 +70166,44 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
             // A held click can move within the same shell root, but cannot
             // enter it from a different window or authorize another button.
             if(g_desktopMouseMapper.pointerButtonHeld()&&
-               !(move&&c.explorer&&!c.pointerOnly&&desktopMouseShellChromeRoot(WindowFromPoint(start))==shellRoot))return 0;
+               !(move&&c.explorer&&!c.pointerOnly&&desktopMouseShellChromeRoot(atStart())==shellRoot))return 0;
+        }
+        if(move){
+            // Sample only movement that could need a wake. Start menus and
+            // drags use checked positioning regardless of cursor visibility.
+            const bool mayWake=activeMatches&&ownedHit&&!c.pointerOnly&&!gui.hwndCapture&&
+                !menuMode&&!(gui.flags&GUI_INMOVESIZE)&&!g_desktopMouseMapper.pointerButtonHeld()&&
+                (!c.explorer||(pointerRoot==foreground&&
+                  (c.foregroundClass=="CabinetWClass"||c.foregroundClass=="ExploreWClass")))&&
+                cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
+            cursorObservation=desktopMouseCursorVisibility(mayWake);
         }
         POINT last{};
         if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return 0;
     }
     if(!desktopMouseCurrent()||!frame.fresh(GetTickCount64())||!desktopMouseSourceCurrent(frame))return 0;
     if(move){
-        const bool hiddenWake=cursorObservation->state==DesktopCursor::Hidden&&cursorObservation->hiddenWakeRemaining&&
+        static ULONGLONG nextWakeAt=0; // active motion only
+        const bool hiddenWake=cursorObservation&&cursorObservation->state==DesktopCursor::Hidden&&cursorObservation->hiddenWakeRemaining&&
             !cursorObservation->confirmHiddenAt;
-        // Visibility is only needed for the extra wake packet. Positioning
-        // still uses the live routing checks. Menus and drags never get a wake.
-        if(activeMatches&&(hiddenWake||cursorObservation->state==DesktopCursor::Suppressed)&&ownedHit&&!c.pointerOnly&&!gui.hwndCapture&&
-           !menuMode&&!(gui.flags&GUI_INMOVESIZE)&&
-           // Explorer owns third-party menu surfaces as well as folders. A
-           // visibility packet may only stay inside its verified folder root.
-           (!c.explorer||((c.foregroundClass=="CabinetWClass"||c.foregroundClass=="ExploreWClass")&&
-             GetAncestor(pointerWindow,GA_ROOT)==foreground&&GetAncestor(WindowFromPoint(start),GA_ROOT)==foreground))&&
-           !g_desktopMouseMapper.pointerButtonHeld()&&
+        // A wake in Explorer also needs the starting point in the same folder.
+        if(cursorObservation&&(hiddenWake||cursorObservation->state==DesktopCursor::Suppressed)&&
+           GetTickCount64()>=nextWakeAt&&(!c.explorer||GetAncestor(atStart(),GA_ROOT)==foreground)&&
            cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire)){
+            // Hit testing can overlap a popup opening without a foreground
+            // event. Recheck only a due wake; the next frame routes any menu.
+            GUITHREADINFO current{};current.cbSize=sizeof(current);
+            if(!GetGUIThreadInfo(0,&current)||current.hwndActive!=foreground||current.hwndCapture||
+               (current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))||
+               !desktopMouseCurrent()||!frame.fresh(GetTickCount64())||!desktopMouseSourceCurrent(frame)||
+               cursorEpoch!=g_desktopMouseCursorEpoch.load(std::memory_order_acquire))return 0;
             using Result=DesktopCursorObservation::WakeResult;
-            const auto wake=desktopMouseWakeCursor(target,hiddenWake?cursorObservation:nullptr);
+            const auto wake=desktopMouseWakeCursor(target,hiddenWake?cursorObservation:nullptr,nextWakeAt);
             if(wake==Result::Sent)return 1;
             // After a refused SendInput, recheck routing before positioning.
             // Ordinary movement and cooldown deferrals need no second query.
             if(wake==Result::Failed){
-                GUITHREADINFO current{};current.cbSize=sizeof(current);
+                current={};current.cbSize=sizeof(current);
                 POINT last{};
                 if(!GetGUIThreadInfo(0,&current)||current.hwndActive!=foreground||current.hwndCapture||
                    (current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))||
