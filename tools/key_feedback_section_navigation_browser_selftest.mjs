@@ -28,6 +28,7 @@ const server=createServer((request,response)=>{
 });
 await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
 const cases=[],failures=[];
+const routeFilter=process.env.YMCC_SECTION_FEEDBACK_ROUTE;
 async function diagnosticControlsFeedback(page,input,expected){
   const diagnostics=page.locator('[data-settings-section="diagnostics"]');
   const appearance=page.locator('[data-settings-section="appearance"]');
@@ -305,6 +306,73 @@ async function gyroFeedback(page,input,expected){
   assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds),[]);
   assert.deepEqual(await input('back'),[],'A programmatic modal open cannot create a late closing cue');
   assert.equal(await modal.count(),0);
+}
+async function gyroSwitchFeedback(page,input,expected){
+  const powerButton=page.locator('.gyro-power-btn:not(.link)');
+  const link=page.locator('.gyro-power-btn.link');
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds);
+  const prepare=(extra={})=>page.evaluate(extra=>Object.assign(window.__gyroPresetFixture,{armed:true,holdNext:true},extra),extra);
+  const held=()=>page.waitForFunction(()=>window.__gyroPresetFixture.pending);
+  const release=()=>page.evaluate(()=>window.__gyroPresetFixture.release());
+  const idle=()=>page.locator('.gyro-power-btn.link:enabled').waitFor();
+  const trace=()=>page.evaluate(()=>window.__gyroPresetFixture.writes.map(row=>row.kind));
+  await powerButton.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await link.evaluate(el=>el===document.activeElement),true);
+  await prepare();
+  assert.deepEqual(await input('confirm'),[],'Draft link change must not announce the write');
+  await held();assert.deepEqual(await sounds(),[]);
+  await release();await idle();
+  assert.deepEqual(await sounds(),expected('ToggleOff'));
+  assert.deepEqual(await trace(),['committed']);
+
+  await clear();await prepare();await link.tap();
+  await held();assert.deepEqual(await sounds(),[]);
+  await release();await idle();
+  assert.deepEqual(await sounds(),expected('ToggleOn'));
+
+  const expand=page.locator('.gyro-integrated-page .advanced-head .expand');
+  await expand.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  const startCalibration=page.getByRole('button',{name:'开始校准',exact:true});
+  const auto=page.getByRole('switch',{name:'自动校准',exact:true});
+  await startCalibration.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await auto.evaluate(el=>el===document.activeElement),true);
+  await prepare();assert.deepEqual(await input('confirm'),[]);
+  await held();await release();await idle();
+  assert.deepEqual(await sounds(),expected('ToggleOff'));
+
+  // A queued input from an old power scope may operate, but must not borrow sound eligibility.
+  await auto.focus();await prepare();assert.deepEqual(await input('confirm',[2,2,9]),[]);
+  await held();await release();await idle();
+  assert.deepEqual(await sounds(),[]);
+  assert.equal(await auto.getAttribute('aria-checked'),'true');
+
+  const horizontal=page.getByRole('switch',{name:'水平反转',exact:true});
+  const vertical=page.getByRole('switch',{name:'垂直反转',exact:true});
+  await horizontal.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await vertical.evaluate(el=>el===document.activeElement),true);
+  await prepare();assert.deepEqual(await input('confirm'),[]);
+  await held();assert.deepEqual(await sounds(),[]);await release();await idle();
+  assert.deepEqual(await sounds(),expected('ToggleOn'));
+  await clear();await prepare();await horizontal.tap();
+  await held();assert.deepEqual(await sounds(),[]);await release();await idle();
+  assert.deepEqual(await sounds(),expected('ToggleOn'));
+  assert.equal(await horizontal.getAttribute('aria-checked'),'true');
+  assert.equal(await vertical.getAttribute('aria-checked'),'true');
+
+  await powerButton.focus();await prepare();assert.deepEqual(await input('confirm'),[]);
+  await held();assert.deepEqual(await sounds(),[]);await release();await idle();
+  assert.deepEqual(await sounds(),expected('ToggleOff'));
+  assert.equal(await powerButton.getAttribute('aria-pressed'),'false');
+
+  await link.focus();await prepare({conflictNext:true,conflictSwitch:'virtualPadLink',holdNext:false});
+  assert.deepEqual(await input('confirm'),[]);
+  await page.getByText(/被其他操作更改/).waitFor();
+  assert.deepEqual(await trace(),[...Array(7).fill('committed'),'conflict']);
+  assert.deepEqual(await sounds(),[],'Write conflict must not become a successful retry or play a cue');
 }
 async function performanceSimulationFeedback(page,input,expected){
   const entry=page.locator('[data-performance-simulation-entry]');
@@ -923,6 +991,7 @@ async function monitorEditorFeedback(page,input,expected){
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','simulation'],['/rtss'],['/radial']]){
+    if(routeFilter&&route!==routeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];
@@ -992,6 +1061,7 @@ try{
         assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds),[]);
         await virtualReceipt(power);
         await gyroFeedback(page,input,expected);
+        await gyroSwitchFeedback(page,input,expected);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
         cases.push(name);
@@ -1103,6 +1173,7 @@ try{
 }finally{
   await browser?.close();
   await new Promise(resolve=>server.close(resolve));
-  fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({cases,failures,scope:'Real Vue and gamepad engine, memory IPC, no device or audio output'},null,2));
+  fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({cases,failures,routeFilter:routeFilter||null,scope:'Real Vue and gamepad engine, memory IPC, no device or audio output'},null,2));
 }
 assert.deepEqual(failures,[]);
+if(routeFilter)assert.ok(cases.length>0,'The route filter matched no scenarios');

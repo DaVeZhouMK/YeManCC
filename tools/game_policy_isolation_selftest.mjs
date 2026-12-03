@@ -674,7 +674,7 @@ async function pageFixture(file, initial = base()) {
   const imports = {
     '@/bridge/controllerPersona':personas,'@/bridge/settingsRepository':settingsPort,'@/bridge/ipc':pageIpc,
     '@/bridge/performanceSchedule':perfPort,'@/bridge/gameInputEditor':editor,
-    '@/bridge/gyroPresetSave':load('src/bridge/gyroPresetSave.ts',{'./gameInputEditor':editor}),
+    '@/bridge/gyroPresetSave':load('src/bridge/gyroPresetSave.ts',{'./gameInputEditor':editor,'./settingsBaseline':baseline}),
     '@/bridge/virtualTargetPolicy':virtualTargetPolicy,
     '@/bridge/virtualTargetPolicyState':load('src/bridge/virtualTargetPolicyState.ts',{'./ipc':pageIpc,'./virtualTargetPolicy':virtualTargetPolicy}),
     '@/bridge/virtualOutputStatus':load('src/bridge/virtualOutputStatus.ts',{'./virtualTargetPolicy':virtualTargetPolicy}),

@@ -27,7 +27,7 @@ export function setGyroTelemetryInterest(consumer:object,interested:boolean):voi
  const after=gyroTelemetryConsumers.size>0;
  if(before!==after)emitNativeEvent('gyro.telemetry.interest',{interested:after});
 }
-const gyroPresetFixture={armed:false,conflictNext:false,holdNext:false,pending:false,writes:[] as any[],releases:[] as (()=>void)[],last:null as any,release(){this.releases.shift()?.();}};
+const gyroPresetFixture={armed:false,conflictNext:false,conflictSwitch:null as null|'virtualPadLink',holdNext:false,pending:false,writes:[] as any[],releases:[] as (()=>void)[],last:null as any,release(){this.releases.shift()?.();}};
 (window as any).__gyroPresetFixture=gyroPresetFixture;
 let stamp=1;
 const fixture=()=> (window as any).__fixture;
@@ -365,8 +365,14 @@ export async function invoke(cmd:string,args:any={}){
    return {ok:false,reason:'revision-conflict',content};
   }
   if(gyroPresetFixture.armed&&typeof args.expectedInputRevision==='number'){
-   const next=JSON.parse(args.content),current=JSON.parse(files.get(args.path)||args.content);
-   if(gyroPresetFixture.conflictNext){gyroPresetFixture.conflictNext=false;current.input.revision=args.expectedInputRevision+1;files.set(args.path,JSON.stringify(current));stamp++;gyroPresetFixture.writes.push({kind:'conflict',expected:args.expectedInputRevision,actual:current.input.revision});return {ok:false,reason:'revision-conflict',content:JSON.stringify(current)};}
+   const next=JSON.parse(args.content),current=JSON.parse(files.get(args.path)||JSON.stringify(args.baseline));
+   if(gyroPresetFixture.conflictNext){
+    gyroPresetFixture.conflictNext=false;current.input.revision=args.expectedInputRevision+1;
+    if(gyroPresetFixture.conflictSwitch)current.input.gyroMotion[gyroPresetFixture.conflictSwitch]=next.input.gyroMotion[gyroPresetFixture.conflictSwitch];
+    files.set(args.path,JSON.stringify(current));stamp++;
+    gyroPresetFixture.writes.push({kind:'conflict',expected:args.expectedInputRevision,actual:current.input.revision});
+    return {ok:false,reason:'revision-conflict',content:JSON.stringify(current)};
+   }
    if(gyroPresetFixture.holdNext){gyroPresetFixture.holdNext=false;gyroPresetFixture.pending=true;await new Promise<void>(resolve=>gyroPresetFixture.releases.push(()=>{gyroPresetFixture.pending=false;resolve();}));}
    files.set(args.path,args.content);stamp++;gyroPresetFixture.last=structuredClone(next);gyroPresetFixture.writes.push({kind:'committed',revision:next.input.revision,preset:next.input.gyroMotion?.preset});return {ok:true,content:args.content};
   }
