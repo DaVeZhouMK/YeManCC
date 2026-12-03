@@ -70056,7 +70056,10 @@ static void desktopMousePump() {
         desktopMouseDisarm();return;
     }
     if(g_desktopMouseDeckProof.state(GetTickCount64())!=DeckState::Clear){
-        desktopMouseDisarm();g_mousePolicy.wake();return;
+        desktopMouseDisarm();
+        // The proof can recover before the next observation. Mark the
+        // retired feed even if the same desktop is still qualified then.
+        desktopMouseBoundary();g_mousePolicy.wake();return;
     }
     // Retire the old lease and release its buttons; only a fresh qualified
     // desktop admission can pick up the pointer on the other side.

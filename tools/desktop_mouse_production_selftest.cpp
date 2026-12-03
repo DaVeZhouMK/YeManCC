@@ -764,6 +764,65 @@ int main(){
     modeledTick=beforeExpiryTick;publish(noGame);
     verify(deckProof(DeckState::Clear,modeledTick),"restore the modeled clock and its Deck proof");
 
+    // Renew the Deck receipt between a pump retirement and the next policy
+    // observation. The policy must not keep the now-dead confirmed ON state.
+    {
+        using namespace ymcc::mousePolicy;
+        armFocusCase(false);
+        auto sameWindow=g_desktopMouseContext;
+        sameWindow.desktopOnly=true;
+        desktopMouseDisarm();
+        Runtime runtime;
+        std::atomic<bool> loseAndRenew{false};
+        std::atomic<unsigned> observations{0},enabled{0};
+        const auto receipt=[](bool on){return Json{{"ok",true},{"stateKnown",true},{"controlAllowed",true},
+            {"on",on},{"backend","ymcc"},{"provider","ymcc"}};};
+        const auto observe=[&]{
+            auto c=sameWindow;
+            c.desktopBoundary=g_desktopMouseBoundary.load();
+            c.desktopSafety=g_desktopMouseSafety.load();
+            c.desktopDeckKnown=g_desktopMouseDeckProof.state(modeledTick)!=DeckState::Unknown;
+            ++observations;
+            return c;
+        };
+        runtime.start({observe,[&](bool on,const auto& valid){
+            verify(valid(),"unchanged desktop allows the current provider request");
+            desktopMouseDisarm();
+            if(on){
+                g_desktopMouseContext=observe();
+                g_desktopMouseFeeding=true;
+                ++enabled;
+            }
+            return receipt(on);
+        },[&]{desktopMouseDisarm();return receipt(false);},{},[](const auto& state){
+            return !state.value("on",false)||g_desktopMouseFeeding.load();
+        },{},[&]{
+            if(!loseAndRenew.exchange(false))return;
+            const auto token=g_desktopMouseDeckProof.readToken();
+            verify(g_desktopMouseDeckProof.publish(token,DeckState::Unknown,modeledTick),"Deck read became unknown");
+            desktopMousePump();
+            verify(!g_desktopMouseFeeding,"unknown Deck ownership retires output");
+            verify(g_desktopMouseDeckProof.publish(token,DeckState::Clear,modeledTick),"renewal completes before policy observation");
+            runtime.wake(); // Relay the native fixture's modeled wake to the real worker.
+        }},Mode::On);
+        const auto initial=runtime.set(Mode::On);
+        verify(initial.value("on",false)&&enabled==1,"same-window Deck recovery control starts live");
+        const auto sequence=initial.at("sequence").get<std::uint64_t>();
+        const auto before=observations.load();
+        loseAndRenew=true;
+        runtime.desktopSampleReady();
+        const auto deadline=DeadlineClock::now()+std::chrono::seconds(2);
+        const auto recovered=[&]{
+            const auto state=runtime.state();
+            return state.value("sequence",std::uint64_t{})>sequence&&state.value("on",false);
+        };
+        while(!recovered()&&DeadlineClock::now()<deadline)std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        runtime.stop();
+        verify(observations>before&&enabled==2&&g_desktopMouseFeeding,
+            "same-window Deck renewal re-arms a retired feed without a mode or focus change");
+        desktopMouseDisarm();
+    }
+
     armFocusCase(true);
     g_xinputPads[1].wButtons=0;read(2);desktopMousePump();
     g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;read(2);desktopMousePump();
