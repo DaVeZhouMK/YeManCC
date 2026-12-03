@@ -57,6 +57,7 @@ static HRESULT gamebarMouseDisable(bool& actual){++writes;++gamebarStops;if(game
 static bool g_summonEnabled=true,g_bDoubleMinimize=true,g_startDoubleF7=false,g_tdpShortcut=true,g_fpsShortcut=true,g_killGame=true,g_openKeyboard=true,g_returnDesktop=true,g_mouseToggle=true;
 static json savedGamepad=json::object();
 static std::atomic<bool> g_legacyGamebarMouseRetirement{false},g_desktopMouseFeeding{false},g_desktopMouseBackendSelected{false};
+static void desktopMouseScheduleCursorHook() noexcept {}
 static std::atomic<std::uint64_t> g_desktopMouseArmedAt{0},g_desktopMouseFeedSession{0};
 static std::atomic<int> g_desktopMouseDeadzone{22};
 static bool g_desktopMouseOwnsJoyHandoff=false;

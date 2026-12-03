@@ -1026,9 +1026,12 @@ static bool g_mouseToggle = true;     // 选择(Back) + Y 长按 0.5s → 模拟
 static std::atomic<int> g_mousePolicyMode{0}; // off=0, auto=1, on=2; missing preference remains off.
 static std::string g_mouseBackend = "joyxoff";
 static std::atomic<bool> g_desktopMouseBackendSelected{false};
+static void desktopMouseScheduleCursorHook() noexcept;
 static void selectMouseBackendLocked(const std::string& backend) {
     g_mouseBackend=backend;
-    g_desktopMouseBackendSelected.store(backend=="ymcc",std::memory_order_release);
+    const bool selected=backend=="ymcc";
+    if(g_desktopMouseBackendSelected.exchange(selected,std::memory_order_acq_rel)!=selected)
+        desktopMouseScheduleCursorHook();
 }
 static std::atomic<bool> g_legacyGamebarMouseRetirement{false};
 static std::atomic<bool> g_desktopMouseFeeding{false};
@@ -1733,6 +1736,7 @@ static std::vector<DWORD> g_acSwitchTicks;          // 5 秒滑动窗口内的�
 
 #define WM_POWER_SOURCE_UPDATE (WM_USER + 34)
 #define WM_SLEEP_RECOVERY_AUTO_STATUS (WM_USER + 35)
+#define WM_MOUSE_CURSOR_HOOK_RECONCILE (WM_USER + 36)
 static std::atomic<HWND> g_wakeGameRecoveryStatusWindow{nullptr};
 static void postWakeGameRecoveryStatus() noexcept;
 static std::atomic<bool> g_sleepRecoveryAutoStatusPending{false};
@@ -70572,6 +70576,7 @@ static json mouseModeReleaseJoyxoff() {
 // only signals; provider IO is serialized on the policy worker, never the hook.
 static HWINEVENTHOOK g_mouseForegroundHook=nullptr;
 static HWINEVENTHOOK g_mouseCursorHook=nullptr;
+static std::atomic<HWND> g_desktopMouseCursorHookWindow{nullptr};
 static bool g_mousePolicyStarted=false;
 static json mousePolicyRelease() {
     std::lock_guard<std::mutex> lock(g_mouseModeMx);
@@ -70582,8 +70587,27 @@ static json mousePolicyRelease() {
     return state;
 }
 static void mousePolicyGameContextChanged(){desktopMouseBoundary();g_mousePolicy.wake();steamControllerCursorSignal();}
-static void CALLBACK desktopMouseCursorEvent(HWINEVENTHOOK,DWORD,HWND,LONG object,LONG child,DWORD,DWORD) {
-    if(object==OBJID_CURSOR&&child==CHILDID_SELF&&g_desktopMouseFeeding.load(std::memory_order_relaxed))
+static void CALLBACK desktopMouseCursorEvent(HWINEVENTHOOK hook,DWORD,HWND,LONG object,LONG child,DWORD,DWORD) {
+    if(object==OBJID_CURSOR&&child==CHILDID_SELF&&hook==g_mouseCursorHook&&
+       g_desktopMouseCursorEvents.load(std::memory_order_relaxed)&&g_desktopMouseFeeding.load(std::memory_order_relaxed))
+        g_desktopMouseCursorEpoch.fetch_add(1,std::memory_order_release);
+}
+static void desktopMouseScheduleCursorHook() noexcept {
+    if(const HWND window=g_desktopMouseCursorHookWindow.load(std::memory_order_acquire))
+        PostMessageW(window,WM_MOUSE_CURSOR_HOOK_RECONCILE,0,0);
+}
+// WinEvent registration and retirement stay on the same UI thread. Queued
+// requests carry no old settings; they only prompt a read of current intent.
+static void desktopMouseReconcileCursorHook() noexcept {
+    const bool wanted=g_desktopMouseCursorHookWindow.load(std::memory_order_acquire)&&
+        !g_exitRequested.load(std::memory_order_acquire)&&g_desktopMouseBackendSelected.load(std::memory_order_acquire)&&
+        g_mousePolicyMode.load(std::memory_order_acquire)!=0;
+    if(wanted){
+        if(!g_mouseCursorHook)
+            g_mouseCursorHook=SetWinEventHook(EVENT_OBJECT_SHOW,EVENT_OBJECT_HIDE,nullptr,desktopMouseCursorEvent,0,0,WINEVENT_OUTOFCONTEXT);
+    }else if(g_mouseCursorHook&&UnhookWinEvent(g_mouseCursorHook))g_mouseCursorHook=nullptr;
+    const bool observing=wanted&&g_mouseCursorHook;
+    if(g_desktopMouseCursorEvents.exchange(observing,std::memory_order_relaxed)!=observing)
         g_desktopMouseCursorEpoch.fetch_add(1,std::memory_order_release);
 }
 static void CALLBACK mousePolicyForegroundEvent(HWINEVENTHOOK,DWORD,HWND,LONG,LONG,DWORD,DWORD) {
@@ -70616,7 +70640,9 @@ static json mousePolicySet(const std::string& mode,bool cycle=false,const std::f
         selected=cycle?(current==Mode::Off?Mode::Auto:current==Mode::Auto?Mode::On:Mode::Off):ymcc::mousePolicy::mode(mode);
         if(bootContext){const auto saved=mouseModeSaveBootIntent({{"mouseMode",ymcc::mousePolicy::name(selected)}},*bootContext);if(!saved.value("ok",false))return saved;}
         if(selected==Mode::Off)desktopMouseBoundary();
-        g_mousePolicyMode.store(selected==Mode::Auto?1:selected==Mode::On?2:0);
+        const int nextMode=selected==Mode::Auto?1:selected==Mode::On?2:0;
+        const int oldMode=g_mousePolicyMode.exchange(nextMode,std::memory_order_acq_rel);
+        if((oldMode==0)!=(nextMode==0))desktopMouseScheduleCursorHook();
         if(!bootContext)summonSave();wanted=g_mousePolicy.request(selected,stillValid);
     }
     return g_mousePolicy.wait(selected,wanted);
@@ -70685,14 +70711,14 @@ static void mousePolicyStart() {
         return !receipt.value("on",false)||(g_desktopMouseFeeding.load(std::memory_order_acquire)&&desktopMouseCurrent());
       },{},&desktopMousePump,&desktopMouseDeadline,&desktopMouseRebindFocus,&desktopMouseFocusGap},g_mousePolicyMode.load()==1?ymcc::mousePolicy::Mode::Auto:g_mousePolicyMode.load()==2?ymcc::mousePolicy::Mode::On:ymcc::mousePolicy::Mode::Off);
     g_mouseForegroundHook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,mousePolicyForegroundEvent,0,0,WINEVENT_OUTOFCONTEXT);
-    g_mouseCursorHook=SetWinEventHook(EVENT_OBJECT_SHOW,EVENT_OBJECT_HIDE,nullptr,desktopMouseCursorEvent,0,0,WINEVENT_OUTOFCONTEXT);
-    g_desktopMouseCursorEvents.store(g_mouseCursorHook!=nullptr,std::memory_order_relaxed);
+    g_desktopMouseCursorHookWindow.store(g_hwnd,std::memory_order_release);
+    desktopMouseReconcileCursorHook();
     steamWallpaperForegroundObserver(g_mouseForegroundHook!=nullptr);
 }
 static void mousePolicyStop() {
     steamWallpaperForegroundObserver(false);
-    g_desktopMouseCursorEvents.store(false,std::memory_order_relaxed);
-    if(g_mouseCursorHook){UnhookWinEvent(g_mouseCursorHook);g_mouseCursorHook=nullptr;}
+    g_desktopMouseCursorHookWindow.store(nullptr,std::memory_order_release);
+    desktopMouseReconcileCursorHook();
     if(g_mouseForegroundHook){UnhookWinEvent(g_mouseForegroundHook);g_mouseForegroundHook=nullptr;}
     if(!g_mousePolicyStarted)return;g_mousePolicyStarted=false;g_mousePolicy.stop();
     const auto release=mousePolicyRelease();appendNativeLifecycleLog("mouse-mode-exit-release",release);
@@ -108768,6 +108794,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_INPUT_EVIDENCE_RECONCILE:
         inputEdgeReconcileOnUi(false);
+        return 0;
+    case WM_MOUSE_CURSOR_HOOK_RECONCILE:
+        if(h==g_desktopMouseCursorHookWindow.load(std::memory_order_acquire))desktopMouseReconcileCursorHook();
         return 0;
     case SteamControllerCursor::message:
         try{SteamControllerCursor::deliver(w,l);}catch(...){SteamControllerCursor::withdraw();}
