@@ -562,7 +562,11 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='steam.startup.get')return {known:true,enabled:false,conflict:false};
  if(cmd==='steam.startup.set')return {ok:true,enabled:args.enabled===true};
  if(cmd==='deckySidebar.get')return fixture()?.deckyState||{enabled:false,pid:0,revision:1,phase:'disabled',steamKnown:true,steamRunning:true};
- if(cmd==='deckySidebar.repairConnection')return {ok:true,requestDispatched:true,mutated:true};
+ if(cmd==='deckySidebar.repairConnection'){
+  const f=fixture();const receipt=f?.deckyRepairReceipt??{ok:true,requestDispatched:true,mutated:true};
+  if(f?.deckyRepairHold)await new Promise<void>(resolve=>{f.releaseDeckyRepair=()=>{f.releaseDeckyRepair=null;resolve();};});
+  return receipt;
+ }
  if(cmd==='steam.ui.launch')return {ok:true,dispatched:true};
  if(cmd==='steam.uiState')return fixture()?.steamUiState||{running:true,mode:'bigpicture',known:true,pid:100,birth:'456',reason:''};
  if(cmd==='steam.ui.showBigPicture')return {ok:true};

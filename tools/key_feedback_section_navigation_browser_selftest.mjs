@@ -1168,9 +1168,73 @@ async function monitorEditorFeedback(page,input,expected){
   await modal.waitFor({state:'detached'});
   assert.deepEqual(await sounds(),[],'Unmount never manufactures a closing cue');
 }
+async function steamRepairFeedback(page,input,expected){
+  const integration=page.locator('[data-settings-section="integration"]');
+  const library=page.locator('[data-settings-section="library"]');
+  const from=page.getByRole('switch',{name:'Steam 插件商店',exact:true});
+  const repair=page.locator('[data-gp-id="steam-decky-repair"]');
+  const active=control=>control.evaluate(el=>document.activeElement===el);
+  const state={enabled:true,pid:123,revision:21,connectionRevision:1,phase:'loader-started',steamKnown:true,steamRunning:true,powerReady:true};
+  const update=patch=>page.evaluate(state=>window.__emitNativeEvent('deckySidebar.updated',state),{...state,...patch});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const calls=()=>page.evaluate(()=>window.__previewCalls.filter(row=>row.cmd==='deckySidebar.repairConnection').map(row=>row.args));
+  const success={ok:true,requestDispatched:true,mutated:true};
+  await integration.focus();
+  assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  await update({});
+  await page.waitForFunction(()=>document.querySelector('[data-gp-id="steam-decky-repair"]:enabled'));
+  assert.deepEqual(await calls(),[],'Status updates cannot dispatch repairs');
+  await from.focus();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(repair),true);
+  assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+  assert.equal(await active(from),true);
+
+  const modes=['success','progress','denied','missing-dispatch','uncertain','loader-roundtrip','section-roundtrip','touch','old-input','power'];
+  for(const [i,mode] of modes.entries()){
+    const revision=21+3*i;
+    await update({revision,connectionRevision:1});
+    const receipt=mode==='denied'?{ok:false,reason:'decky-repair-wait'}:mode==='missing-dispatch'?{ok:true}:
+      mode==='uncertain'?{...success,uncertain:true}:success;
+    await page.evaluate(receipt=>Object.assign(window.__fixture,{deckyRepairHold:true,deckyRepairReceipt:receipt}),receipt);
+    await from.focus();
+    assert.deepEqual(await input('nav-down'),expected('BasicNav'),mode);
+    assert.equal(await active(repair),true,mode);
+    if(mode==='touch'){await clear();await repair.tap();}
+    else assert.deepEqual(await input('confirm',mode==='old-input'?[2,2,9]:undefined),[],mode);
+    await page.waitForFunction(()=>typeof window.__fixture.releaseDeckyRepair==='function');
+    assert.deepEqual(await sounds(),[],mode);
+    assert.equal(await repair.isDisabled(),true,mode);
+    assert.deepEqual((await calls()).at(-1),{userInitiated:true,pid:100,birth:'456',revision},mode);
+    if(mode==='progress') await update({revision:revision+1,connectionRevision:2,mirrorConnected:true});
+    if(mode==='loader-roundtrip'){
+      await update({revision:revision+1,pid:999});
+      await update({revision:revision+2});
+    }
+    if(mode==='section-roundtrip'){
+      await library.tap();await integration.tap();await clear();
+    }
+    if(mode==='power'){
+      await page.evaluate(()=>{
+        const old=window.__uiPowerFixture.state;
+        const next={...old,generation:4,suspendSerial:3,observedNotificationSequence:12,publicationRevision:12};
+        window.__uiPowerFixture.state=next;
+        window.__emitNativeEvent('power.lifecycleChanged',next);
+      });
+      await page.waitForFunction(()=>window.__sectionFeedback.scope()?.[0]===4);
+    }
+    await page.evaluate(()=>window.__fixture.releaseDeckyRepair());
+    await page.waitForFunction(()=>document.querySelector('[data-gp-id="steam-decky-repair"]:enabled'));
+    assert.deepEqual(await sounds(),['success','progress','touch'].includes(mode)?expected('DefaultOk'):[],mode);
+    if(mode==='success')assert.match(await page.locator('.decky-connection-detail').innerText(),/已请求恢复，等待连接/);
+    if(mode==='missing-dispatch'||mode==='uncertain')assert.match(await page.locator('.decky-connection-detail').innerText(),/正在确认恢复结果/);
+    assert.equal((await calls()).length,i+1,mode);
+  }
+}
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','simulation'],['/rtss'],['/radial']]){
+  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','simulation'],['/rtss'],['/radial'],['/steam']]){
     if(routeFilter&&route!==routeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
@@ -1204,8 +1268,8 @@ try{
         return f.sounds.slice();
       },{action,stamp,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
-      if(route==='/rtss'||route==='/radial'||route==='/settings'||mode==='shortcuts'){
-        await (mode==='shortcuts'?shortcutEditorFeedback:route==='/rtss'?monitorEditorFeedback:route==='/settings'?settingsControlsFeedback:radialEditorFeedback)(page,input,expected);
+      if(route==='/rtss'||route==='/radial'||route==='/settings'||route==='/steam'||mode==='shortcuts'){
+        await (mode==='shortcuts'?shortcutEditorFeedback:route==='/rtss'?monitorEditorFeedback:route==='/settings'?settingsControlsFeedback:route==='/steam'?steamRepairFeedback:radialEditorFeedback)(page,input,expected);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
         cases.push(name);

@@ -9,6 +9,7 @@ import { computed, ref, onMounted, onBeforeUnmount, onActivated, onDeactivated, 
 import Toggle from '@/components/Toggle.vue';
 import SteamWallpaperPlaybackToggle from '@/components/SteamWallpaperPlaybackToggle.vue';
 import Dropdown from '@/components/Dropdown.vue';
+import { captureKeyFeedbackPopupActivation, sendKeyFeedback } from '@/bridge/keyFeedback';
 import {getUiSetting,setUiSettings} from '@/bridge/uiSettings';
 import {sharedGameMedia,steamWallpaperEnabled,setSteamWallpaperEnabled} from '@/bridge/sharedGameMedia';
 import {gameMediaDownloads,backgroundDownloadEnabled,setBackgroundDownloadEnabled,downloadDescription,setDownloadCpuThreshold} from '@/bridge/gameMediaDownloads';
@@ -109,6 +110,8 @@ const deckyState = ref<DeckySidebarState | null>(null);
 const deckyBusy = ref(false);
 let stopDeckyState: (() => void) | null = null;
 let deckyViewEpoch = 0;
+let deckyRepairFeedbackEpoch = 0;
+function retireDeckyRepairFeedback() { ++deckyRepairFeedbackEpoch; }
 type DeckyRepairNotice = { text: string; revision: number; connectionRevision: number; pid: number; birth: string };
 const deckyRepairMessage = ref<DeckyRepairNotice | null>(null);
 function isCurrentDeckyRepairNotice(notice: DeckyRepairNotice): boolean {
@@ -133,9 +136,12 @@ const deckyRepairDetail = computed(()=>{
   const notice=deckyRepairMessage.value;
   return notice&&isCurrentDeckyRepairNotice(notice)?notice.text:deckyConnection.value.detail;
 });
-async function repairDeckyConnection() {
+async function repairDeckyConnection(event: MouseEvent) {
   const state=deckyState.value,steam=steamUiState.value;
-  if(deckyBusy.value||!state||!deckySidebarCanRepair(state)||!steam?.known||!steam.running||steam.mode!=='bigpicture')return;
+  if(deckyBusy.value||!state||state.powerReady===false||!deckySidebarCanRepair(state)||!steam?.known||!steam.running||steam.mode!=='bigpicture')return;
+  const feedback = captureKeyFeedbackPopupActivation(event);
+  const feedbackEpoch = deckyRepairFeedbackEpoch;
+  const surface = feedback && (event.currentTarget as HTMLElement).closest('.decky-connection');
   deckyBusy.value=true;const epoch=deckyViewEpoch;
   deckyRepairMessage.value={text:'正在修复连接…',revision:state.revision,connectionRevision:state.connectionRevision??0,pid:steam.pid,birth:steam.birth};
   // A command reply describes the requested action, not the current connection.
@@ -147,7 +153,11 @@ async function repairDeckyConnection() {
   };
   try {
     const result=await deckySidebar.repairConnection(steam.pid,steam.birth,state.revision);
-    settle(result.ok?'已请求恢复，等待连接':result.mutated?'正在确认恢复结果，请稍候':result.reason==='decky-repair-wait'||result.reason==='decky-repair-already-requested'?'已有恢复请求，请稍候':'暂时无法修复，请检查连接状态');
+    const dispatched=result.ok===true&&result.requestDispatched===true&&result.uncertain!==true;
+    settle(dispatched?'已请求恢复，等待连接':result.ok||result.mutated?'正在确认恢复结果，请稍候':result.reason==='decky-repair-wait'||result.reason==='decky-repair-already-requested'?'已有恢复请求，请稍候':'暂时无法修复，请检查连接状态');
+    if (dispatched && feedback && surface?.isConnected && feedbackEpoch === deckyRepairFeedbackEpoch &&
+        epoch === deckyViewEpoch && steamActive && isUiVisible() && surface.getClientRects().length &&
+        getComputedStyle(surface).visibility === 'visible') sendKeyFeedback('DefaultOk', surface, feedback);
   } catch { settle('正在确认恢复结果，请稍候'); }
   finally {if(epoch===deckyViewEpoch)deckyBusy.value=false;}
 }
@@ -177,6 +187,10 @@ onBeforeUnmount(() => { ++deckyViewEpoch; stopDeckyState?.(); stopDeckyState = n
 
 const running = ref(false);
 const steamUiState = ref<SteamUiState | null>(null);
+// The repair itself may advance the status or peer revision, but not transfer ownership.
+watch([() => deckyState.value?.enabled, () => deckyState.value?.pid, () => deckyState.value?.powerReady !== false,
+  () => steamUiState.value?.known, () => steamUiState.value?.running, () => steamUiState.value?.mode,
+  () => steamUiState.value?.pid, () => steamUiState.value?.birth], retireDeckyRepairFeedback, { flush: 'sync' });
 const steamPendingTarget = ref<'running' | 'desktop' | 'bigpicture' | null>(null);
 type SteamObservationKind = 'published' | 'passive';
 let steamReadEpoch = 0, steamObservationEpoch = 0, steamStateReadBusy = false;
@@ -852,6 +866,7 @@ onActivated(() => {
 });
 onDeactivated(() => {
   steamActive = false;
+  retireDeckyRepairFeedback();
   retireAddonRefresh();
   cancelSteamPowerWait();
 });
@@ -875,7 +890,7 @@ onBeforeUnmount(() => {
  <IntegratedPage title="Steam 大屏">
   <div class="page steam-console" data-gp-scope="steam-page" data-gp-spatial="nearest">
    <div v-if="errMsg" class="err-bar" role="alert">{{errMsg}}</div>
-   <SettingsSections :sections="steamSections" label="Steam 大屏">
+   <SettingsSections :sections="steamSections" label="Steam 大屏" @section-change="retireDeckyRepairFeedback">
     <template #top>
      <div class="steam-session-bar" aria-label="Steam 运行与大屏操作">
       <div class="states-row steam-session-actions" data-gp-row="0">
@@ -981,7 +996,7 @@ onBeforeUnmount(() => {
           <span class="decky-connection-detail">{{deckyRepairDetail}}</span>
         </div>
         <button v-if="deckySidebarCanRepair(deckyState)" type="button" class="decky-repair-button"
-          data-gp-id="steam-decky-repair" data-gp-row="1" data-gp-col="0"
+          data-gp-id="steam-decky-repair" data-gp-row="1" data-gp-col="0" data-key-feedback-own-cue
           :disabled="deckyBusy || busy || steamChecking || deckyState?.powerReady === false || !steamUiState?.known || !steamUiState.running || steamUiState.mode!=='bigpicture'"
           @click="repairDeckyConnection">{{deckyBusy?'修复中…':'修复连接'}}</button>
       </div>

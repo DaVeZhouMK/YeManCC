@@ -34,7 +34,7 @@ export interface DeckySidebarEnvironment {
 export const deckySidebar = {
   environment: () => invoke<DeckySidebarEnvironment>('deckySidebar.environment', {}, { timeoutMs: 5000 }),
   get: () => invoke<DeckySidebarState>('deckySidebar.get', {}, { timeoutMs: 3000 }),
-  repairConnection: (pid:number,birth:string,revision:number) => invoke<{ok:boolean;reason?:string;mutated?:boolean;requestDispatched?:boolean}>('deckySidebar.repairConnection', {userInitiated:true,pid,birth,revision}, {timeoutMs:20000}),
+  repairConnection: (pid:number,birth:string,revision:number) => invoke<{ok:boolean;reason?:string;mutated?:boolean;requestDispatched?:boolean;uncertain?:boolean}>('deckySidebar.repairConnection', {userInitiated:true,pid,birth,revision}, {timeoutMs:20000}),
   setEnabled: (enabled: boolean, options: import('./bootModeGlobalPreferences').BootPreferenceWrite = {}) => {
     const origin = options.origin, bootContext = options.bootContext === undefined ? undefined : structuredClone(options.bootContext);
     return invoke<DeckySidebarState>('deckySidebar.setEnabled', { enabled, ...(origin ? { origin } : {}), ...(bootContext === undefined ? {} : { bootContext }) }, { timeoutMs: 5000 });
