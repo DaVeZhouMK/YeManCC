@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { captureKeyFeedbackActivationPower, feedbackOnChange, feedbackOnSwitch, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackPopupActivation, feedbackOnChange, feedbackOnSwitch, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 // [AI:USER:MONITOR] “显示监控”控制显示，“弹出提示”独立；切自定义/RTSS→使用选中的输出，切页不等于关闭监控。
 // 编辑→修改当前模板；返回→回到监控页。缺数据如实显示未知/无数据，不能把预览、期望转速或TDP上限当实测。
 // 输出恢复与失败状态按实际结果呈现；具体协调读 bridge/monitorOutputCoordinator.ts，UI/手柄共性见 [AI:UI:*]。
@@ -26,7 +26,7 @@ import type { AppliedMonitorOutput } from '@/bridge/monitorOutputCoordinator';
 import { createMonitorLiveEdits, type MonitorEditConfirmation } from '@/bridge/monitorLiveEdits';
 import type { MonitorOutputPreferences } from '@/bridge/monitorHudModel';
 import { createHudAgeLease } from '@/bridge/monitorHudFreshness';
-const emit=defineEmits<{(event:'close'):void;(event:'edit'):void;(event:'ready'):void}>();
+const emit=defineEmits<{(event:'close',origin:KeyFeedbackScope|null):void;(event:'edit',origin:KeyFeedbackScope|null):void;(event:'ready'):void}>();
 const props = withDefaults(defineProps<{ previewOnly?: boolean; overviewOnly?: boolean; editorVariant?:'a'|'b'|'c' }>(), { previewOnly: false, editorVariant:'a' });
 const prefs = reactive(normalizeMonitorOutput());
 const loading = ref(true), busy = ref(false), status = ref('读取监控配置…'), failed = ref(false);
@@ -61,6 +61,9 @@ function observeEditorViewport(){
 const sample = makeHudFixture();
 const cpuName = ref('');
 const previewOriginal=ref(false);
+function choosePreviewSize(value:boolean,event:MouseEvent){
+  return feedbackOnChange(event,'InnerTabs',value,()=>previewOriginal.value,()=>{previewOriginal.value=value;});
+}
 const liveTdpState = shallowRef<TdpRuntimeSnapshot | null>(null);
 const liveSnapshot = shallowRef<MonitorSnapshotView | null>(null);
 const previewReadings = shallowRef<HudData>(hudFromUniformSnapshot(null));
@@ -294,16 +297,24 @@ function chooseDataPreset(value: string | number) {
   persist(false, true);
 }
 const resetPresetTitle = computed(() => '恢复'+editingTemplate.value+'模板默认配置：'+(editingTemplate.value==='A'?'简约、单行横版监控':'精简、轻量胶囊')+'、整体大小'+Math.round(HUD_DEFAULT_TEMPLATE_SCALES[editingTemplate.value]*100)+'%');
-async function resetTemplate() {
+async function resetTemplate(event:MouseEvent) {
   if(templateControlsDisabled.value)return;
-  const selected=editingTemplate.value;
+  const selected=editingTemplate.value, epoch=feedbackEpoch;
+  const power=captureKeyFeedbackPopupActivation(event), target=event.currentTarget as HTMLElement;
   failed.value=false;
   templateSwitching.value=true;
   try {
     await flushEdits();
     if(!active || editingTemplate.value!==selected)return;
-    Object.assign(prefs,resetMonitorHudTemplate(normalizeMonitorOutput(prefs)));
-    persist(false,true);
+    const reset=resetMonitorHudTemplate(normalizeMonitorOutput(prefs));
+    const revision=reset.ymccTemplateResets?.[selected];
+    Object.assign(prefs,reset);
+    persist(false,true,power ? {key:'ymccTemplateReset',accepted:saved=>{
+      if(active && epoch===feedbackEpoch && revision!==undefined && editingTemplate.value===selected &&
+         prefs.ymccTemplateResets?.[selected]===revision && saved.ymccTemplate===selected &&
+         saved.ymccTemplateResets?.[selected]===revision && target.getClientRects().length &&
+         getComputedStyle(target).visibility==='visible') sendKeyFeedback('DefaultOk',target,power);
+    }} : undefined);
     await flushEdits();
   } catch(error) {
     if(active){status.value='重置失败：'+String(error instanceof Error?error.message:error);failed.value=true;}
@@ -365,7 +376,7 @@ defineExpose({ flushEdits });
  </section>
  <template v-if="prefs.output==='ymcc'">
   <div class="monitor-overview-editor-bar">
-   <button type="button" class="monitor-overview-entry" data-monitor-edit data-gp-row="3" data-gp-col="0" :disabled="loading||busy" @click="emit('edit')"><InlineIcon name="edit"/><span><strong>编辑自定义监控</strong><small>外观与显示数据</small></span></button>
+   <button type="button" class="monitor-overview-entry" data-monitor-edit data-gp-row="3" data-gp-col="0" data-key-feedback-own-cue :disabled="loading||busy" @click="emit('edit',captureKeyFeedbackPopupActivation($event))"><InlineIcon name="edit"/><span><strong>编辑自定义监控</strong><small>外观与显示数据</small></span></button>
    <div class="monitor-overview-template-switch" role="group" aria-label="选择监控模板">
     <button v-for="(option,index) in HUD_TEMPLATES" :key="option.value" type="button" class="monitor-overview-template" :class="{active:editingTemplate===option.value}" :data-monitor-overview-template="option.value" :aria-pressed="editingTemplate===option.value" :disabled="templateControlsDisabled" data-gp-row="3" :data-gp-col="index+1" data-key-feedback-own-cue @click="chooseTemplate(option.value,$event)">{{editingTemplate===option.value?'当前模板':'模板'}}{{option.value}}</button>
    </div>
@@ -380,7 +391,7 @@ defineExpose({ flushEdits });
 <div v-else ref="editorElement" class="monitor-output-settings sectioned-monitor monitor-header-layout monitor-template-workspace" :style="editorHeight?{height:editorHeight+'px'}:undefined"  :data-editor-variant="editorVariant" data-gp-scope="monitor" data-gp-spatial="nearest" :data-preview-only="previewOnly"><input ref="underlayInput" type="file" accept="image/png,image/jpeg,image/webp" hidden @change="importUnderlay"/><SettingsSections :layout-variant="editorVariant" :sections="prefs.output === 'ymcc' ? [{id:'output',title:'基础设置',description:'监控显隐与提示',icon:'monitor'},{id:'appearance',title:(prefs.ymccTemplate??'A')+'模板 外观',description:'位置、字体与背景',icon:'layers'},{id:'fields',title:(prefs.ymccTemplate??'A')+'模板 显示数据',description:'选择需要关注的指标',icon:'grid'}] : [{id:'output',title:'输出设置',description:'选择监控输出方式',icon:'monitor'}]" label="监控"><template #top><header class="monitor-compact-heading">
  <div class="monitor-compact-title"><h1>自定义监控</h1><span aria-live="polite">{{loading?'正在读取':templateSwitching?'正在切换':'正在编辑'}}<strong>{{editingTemplate}}模板</strong></span></div>
  <div class="monitor-compact-templates" role="group" aria-label="选择监控模板"><button v-for="option in HUD_TEMPLATES" :key="option.value" type="button" class="monitor-template-choice" :class="{active:editingTemplate===option.value}" :data-monitor-template="option.value" :aria-label="option.label" :aria-pressed="editingTemplate===option.value" :disabled="templateControlsDisabled" data-key-feedback-own-cue @click="chooseTemplate(option.value,$event)">{{option.label}}<InlineIcon v-if="editingTemplate===option.value" name="check" /></button></div>
- <button type="button" class="monitor-editor-close" aria-label="返回" @click="emit('close')"><span class="controller-key monitor-back-key" data-controller-key="B">B</span>返回</button>
+ <button type="button" class="monitor-editor-close" aria-label="返回" data-key-feedback-own-cue @click="emit('close',captureKeyFeedbackPopupActivation($event))"><span class="controller-key monitor-back-key" data-controller-key="B">B</span>返回</button>
 </header>
  </template><template v-if="prefs.output==='ymcc'" #preview>
   <section class="monitor-live-preview" aria-label="当前模板实时预览">
@@ -390,8 +401,8 @@ defineExpose({ flushEdits });
     <span v-else class="preview-disabled">监控已关闭</span>
    </div>
    <div class="monitor-preview-mode" role="group" aria-label="预览显示比例">
-    <button type="button" :aria-pressed="!previewOriginal" data-preview-fit="fit" @click="previewOriginal=false">完整可见</button>
-    <button type="button" :aria-pressed="previewOriginal" data-preview-fit="original" @click="previewOriginal=true">原始尺寸</button>
+    <button type="button" :aria-pressed="!previewOriginal" data-preview-fit="fit" data-key-feedback-own-cue @click="choosePreviewSize(false,$event)">完整可见</button>
+    <button type="button" :aria-pressed="previewOriginal" data-preview-fit="original" data-key-feedback-own-cue @click="choosePreviewSize(true,$event)">原始尺寸</button>
    </div>
    <div class="monitor-preview-controls"><button type="button" class="action-btn monitor-drag-lock" :class="{'monitor-drag-lock--locked':prefs.ymcc.dragLocked}" :aria-pressed="prefs.ymcc.dragLocked===true" :disabled="loading||busy" data-key-feedback-own-cue @click="toggleDragLock"><InlineIcon :name="prefs.ymcc.dragLocked?'lock':'unlock'"/>{{prefs.ymcc.dragLocked?'拖动已锁定 · 点击解锁':'可拖动 · 点击锁定'}}</button></div>
   </section>
@@ -438,7 +449,7 @@ defineExpose({ flushEdits });
             <component :is="editorVariant==='a'?'section':'details'" class="monitor-refinements" aria-label="细节外观"><h4 v-if="editorVariant==='a'" class="monitor-refinements-title">细节外观</h4><summary v-else tabindex="0" aria-label="细化外观">细化外观</summary><Slider :model-value="prefs.ymcc.radius" :min="0" :max="18" :step="1" label="圆角" unit="px" :gp-row="12" @update:model-value="v => appearance('radius', v)" @commit="v => appearance('radius', v, true)" /><Slider :model-value="prefs.ymcc.gap" :min="4" :max="16" :step="1" label="内容间距" unit="px" :gp-row="13" @update:model-value="v => appearance('gap', v)" @commit="v => appearance('gap', v, true)" /></component>
           </div>
         </section></template><template #fields-actions><div class="monitor-field-header-actions">
-      <button type="button" class="monitor-fields-reset" :disabled="templateControlsDisabled" data-gp-row="13" data-gp-col="0" :aria-label="'重置模板'+editingTemplate" :title="resetPresetTitle" @click="resetTemplate">{{editorVariant==='a'?'重置模板'+editingTemplate:'重置'}}</button>
+      <button type="button" class="monitor-fields-reset" :disabled="templateControlsDisabled" data-gp-row="13" data-gp-col="0" data-key-feedback-own-cue :aria-label="'重置模板'+editingTemplate" :title="resetPresetTitle" @click="resetTemplate">{{editorVariant==='a'?'重置模板'+editingTemplate:'重置'}}</button>
       <button type="button" class="monitor-fields-hide" :class="{active:prefs.ymcc.hideUnavailable === true}" :aria-pressed="prefs.ymcc.hideUnavailable === true" :disabled="loading || busy" data-gp-row="13" data-gp-col="1" data-key-feedback-own-cue aria-label="无数据自动隐藏" @click="toggleHideUnavailable">无数据自动隐藏</button>
       <span class="monitor-field-total" :title="`${selectedMetrics.length} / ${HUD_METRICS.length} 已选`" :aria-label="`${selectedMetrics.length} / ${HUD_METRICS.length} 已选`">{{selectedMetrics.length}} / {{HUD_METRICS.length}}</span>
     </div></template><template #fields><section v-if="prefs.output === 'ymcc'" class="card fields-card">

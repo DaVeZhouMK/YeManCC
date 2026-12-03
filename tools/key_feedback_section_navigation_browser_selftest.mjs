@@ -1,4 +1,4 @@
-// Real controller, touch-mouse, gyro and profile controls in the memory-only navigation preview.
+// Real settings controls in the memory-only navigation preview.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -348,9 +348,135 @@ async function customTouchSwitches(page,input,expected,power){
   power.splice(0,power.length,4,3,12);
 }
 let browser;
+async function monitorEditorFeedback(page,input,expected){
+  const entry=page.locator('[data-monitor-edit]');
+  const modal=page.getByRole('dialog',{name:'编辑自定义监控'});
+  const viewport=modal.locator('[data-monitor-editor-viewport]');
+  const back=modal.getByRole('button',{name:'返回',exact:true});
+  const appearance=modal.locator('[data-settings-section="appearance"]');
+  const radius=modal.getByRole('slider',{name:'圆角',exact:true});
+  const original=modal.getByRole('button',{name:'原始尺寸',exact:true});
+  const fit=modal.getByRole('button',{name:'完整可见',exact:true});
+  const reset=modal.locator('.monitor-fields-reset');
+  const popup=page.getByRole('switch',{name:'弹出提示',exact:true});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const active=el=>el.evaluate(node=>node===document.activeElement);
+  const closed=async()=>{await modal.waitFor({state:'detached'});await page.waitForFunction(()=>document.activeElement?.matches('[data-monitor-edit]'));};
+  const holdSave=()=>page.evaluate(()=>{window.__monitorWriteFixture.nextSave=()=>new Promise((resolve,reject)=>{
+    window.__resumeMonitorSave=ok=>{delete window.__resumeMonitorSave;if(ok)resolve();else reject(Error('monitor-fixture-rejected'));};
+  });});
+  const held=()=>page.waitForFunction(()=>typeof window.__resumeMonitorSave==='function');
+  const release=ok=>page.evaluate(ok=>window.__resumeMonitorSave(ok),ok);
+  const open=async()=>{
+    await entry.focus();
+    assert.deepEqual(await input('confirm'),expected('ShowModal'),'A opens the visible editor with just the modal cue');
+    await page.waitForFunction(()=>document.activeElement?.matches('.monitor-editor-close'));
+  };
+  const tap=async(el,cue)=>{await clear();await el.tap();assert.deepEqual(await sounds(),cue?expected(cue):[]);};
+  await open();
+  await fit.focus();
+  assert.deepEqual(await input('confirm'),[],'The selected preview mode is a no-op');
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await active(original),true);
+  assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  assert.equal(await original.getAttribute('aria-pressed'),'true');
+  await tap(fit,'InnerTabs');
+  const dropdown=modal.locator('.monitor-image-underlay--top .dd-trigger');
+  await dropdown.focus();
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await page.getByRole('listbox').waitFor();
+  assert.deepEqual(await input('back'),expected('DefaultOk'),'Dropdown B must not dismiss the editor');
+  assert.equal(await modal.count(),1);
+  await radius.focus();
+  await input('confirm');
+  assert.deepEqual(await input('back'),[],'B exits slider edit before returning to the section');
+  assert.equal(await active(radius),true);
+  assert.deepEqual(await input('back'),expected('BasicNav'));
+  assert.equal(await active(appearance),true);
+  assert.deepEqual(await input('back'),expected('HideModal'));
+  await closed();
+
+  await tap(entry,'ShowModal');
+  await tap(back,'HideModal');
+  await closed();
+  await open();
+  assert.deepEqual(await input('confirm'),expected('HideModal'),'A on Return owns only the dismiss cue');
+  await closed();
+  await tap(entry,'ShowModal');
+  await clear();
+  await page.keyboard.press('Escape');
+  await closed();
+  assert.deepEqual(await sounds(),expected('HideModal'));
+  await clear();
+  await entry.evaluate(el=>el.click());
+  await page.waitForFunction(()=>document.activeElement?.matches('.monitor-editor-close'));
+  assert.deepEqual(await sounds(),[],'Programmatic open must be silent');
+  assert.deepEqual(await input('back'),[],'Programmatically opened editor has no sound pair');
+  await closed();
+
+  await open();
+  const resetBank=await page.evaluate(()=>window.__monitorPreview.preferences.ymccTemplate);
+  const resetRevision=()=>page.evaluate(bank=>window.__monitorPreview.preferences.ymccTemplateResets?.[bank]??0,resetBank);
+  const resetBefore=await resetRevision();
+  await holdSave();
+  await reset.focus();
+  assert.deepEqual(await input('confirm'),[],'Reset must not play before its write receipt');
+  await held();
+  assert.equal(await resetRevision(),resetBefore);
+  await release(true);
+  await page.waitForFunction(()=>document.querySelector('.monitor-fields-reset:enabled'));
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  const savedReset=await resetRevision();
+  assert.ok(savedReset>resetBefore);
+  await holdSave();
+  await reset.focus();
+  assert.deepEqual(await input('confirm'),[]);
+  await held();
+  await release(false);
+  await page.waitForFunction(()=>document.querySelector('.monitor-fields-reset:enabled'));
+  assert.deepEqual(await sounds(),[],'Failed reset must stay silent');
+  assert.equal(await resetRevision(),savedReset);
+
+  for(const [ok,old] of [[false,false],[true,false],[true,true]]){
+    if(!await modal.count())await open();
+    await holdSave();
+    await popup.focus();
+    assert.deepEqual(await input('confirm'),[]);
+    await held();
+    await back.focus();
+    assert.deepEqual(await input('back'),[],'Closing must wait for edits to settle');
+    assert.notEqual(await viewport.getAttribute('inert'),null);
+    assert.deepEqual(await input('back'),[],'A repeated B during a flush cannot play');
+    if(old)await page.evaluate(()=>window.dispatchEvent(new Event('ipc:window.hidden')));
+    await release(ok);
+    if(ok){
+      await closed();
+      assert.deepEqual(await sounds(),old?[]:expected('HideModal'),old?'Old window presentation must not acquire a closing sound':'Only the accepted close plays after the flush');
+      if(old)await page.evaluate(()=>{
+        window.dispatchEvent(new Event('ipc:window.shown'));
+        window.dispatchEvent(new Event('ipc:window.focus'));
+      });
+    }
+    else{
+      await modal.getByRole('alert').filter({hasText:/监控修改未完成/}).waitFor();
+      assert.equal(await viewport.getAttribute('inert'),null);
+      await page.waitForFunction(()=>document.activeElement?.matches('.monitor-editor-close'));
+      assert.deepEqual(await sounds(),[],'Failed close must restore focus without playing');
+    }
+  }
+  await open();
+  assert.deepEqual(await input('back',[2,2,9]),[],'A stale B may close but must not play');
+  await closed();
+  await open();
+  await clear();
+  await page.evaluate(()=>window.__unmount());
+  await modal.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),[],'Unmount never manufactures a closing cue');
+}
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/button-mapping'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','simulation']]){
+  for(const height of [720,800])for(const [route,mode] of [['/button-mapping'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','simulation'],['/rtss']]){
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];
@@ -381,6 +507,14 @@ try{
         return f.sounds.slice();
       },{action,stamp,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
+      if(route==='/rtss'){
+        await monitorEditorFeedback(page,input,expected);
+        assert.deepEqual(errors,[]);
+        assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
+        cases.push(name);
+        console.log('PASS '+name);
+        continue;
+      }
       if(mode){
         if(mode==='top'){
           await input('edit-game');

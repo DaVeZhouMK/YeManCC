@@ -4,8 +4,11 @@ import MonitorOutputSettings from './MonitorOutputSettings.vue';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, createPopupKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+const props=defineProps<{feedbackOrigin:KeyFeedbackScope|null}>();
 const emit=defineEmits<{(event:'close'):void}>();
 const modal=ref<HTMLElement|null>(null),editor=ref<InstanceType<typeof MonitorOutputSettings>|null>(null);
+const feedback=createPopupKeyFeedback();
 const closing=ref(false),closeError=ref('');
 const owner=`monitor-editor-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 let alive=true,widthOwned=false;
@@ -14,13 +17,20 @@ async function widen(){
  try{const receipt=await windowApi.controllerEditorWidth(owner,true,2);if(!alive){if(receipt.ok)await windowApi.controllerEditorWidth(owner,false);return;}widthOwned=receipt.ok;}catch{/* The local editor remains usable. */}
 }
 async function releaseWidth(){if(widthOwned){widthOwned=false;await windowApi.controllerEditorWidth(owner,false).catch(()=>undefined);}}
-async function close(){
+async function close(power:KeyFeedbackScope|null){
  if(closing.value)return;closing.value=true;closeError.value='';
- try{await editor.value?.flushEdits();await releaseWidth();if(alive)emit('close');}
+ try{
+  await editor.value?.flushEdits();await releaseWidth();
+  if(alive){feedback.close(ownsBack(),power);emit('close');}
+ }
  catch{closeError.value='监控修改未完成，请检查页面提示后重试。';closing.value=false;await nextTick();if(alive)focusGamepadElement(modal.value?.querySelector<HTMLElement>('.monitor-editor-close')??null);}
 }
 function ownsBack(){const layers=[...document.querySelectorAll<HTMLElement>('[data-gp-modal]')].filter(el=>el.getBoundingClientRect().height>0);return layers[layers.length-1]===modal.value&&!modal.value?.querySelector('.dd-open,[aria-expanded="true"][aria-haspopup="listbox"]');}
-function back(event:Event){if(event.defaultPrevented||!ownsBack())return;event.preventDefault();void close();}
+function back(event:Event){
+ if(event.defaultPrevented||!ownsBack())return;
+ event.preventDefault();
+ void close(event instanceof KeyboardEvent?(event.repeat?null:captureKeyFeedbackActivationPower(event)):captureKeyFeedbackGamepadPower());
+}
 // The explicit Return control owns B before the nested section navigator.
 // Other controls keep their existing dropdown/section/modal back ordering.
 function returnControlBack(event:Event){const focused=document.activeElement;if(focused instanceof Element&&modal.value?.contains(focused)&&focused.closest('.monitor-editor-close'))back(event);}
@@ -28,8 +38,13 @@ function keydown(event:KeyboardEvent){if(event.key==='Escape')back(event);}
 // This semantic event targets window itself: register before child mount,
 // rather than relying on capture to outrank its earlier window listeners.
 onBeforeMount(()=>window.addEventListener('ipc:gamepad-back',returnControlBack));
-onMounted(async()=>{window.addEventListener('ipc:gamepad-back',back);window.addEventListener('keydown',keydown);void widen();await nextTick();focusGamepadElement(modal.value?.querySelector<HTMLElement>('.monitor-editor-close')??null);});
-onBeforeUnmount(()=>{alive=false;window.removeEventListener('ipc:gamepad-back',returnControlBack);window.removeEventListener('ipc:gamepad-back',back);window.removeEventListener('keydown',keydown);void releaseWidth();});
+onMounted(async()=>{
+ window.addEventListener('ipc:gamepad-back',back);window.addEventListener('keydown',keydown);void widen();await nextTick();
+ if(!alive)return;
+ feedback.show(modal.value,props.feedbackOrigin);
+ focusGamepadElement(modal.value?.querySelector<HTMLElement>('.monitor-editor-close')??null);
+});
+onBeforeUnmount(()=>{alive=false;feedback.close(false);window.removeEventListener('ipc:gamepad-back',returnControlBack);window.removeEventListener('ipc:gamepad-back',back);window.removeEventListener('keydown',keydown);void releaseWidth();});
 </script>
 <template><Teleport to="body"><div ref="modal" class="monitor-editor-window" data-gp-modal="monitor-editor" data-gp-scope="monitor-editor" data-gp-spatial="nearest" role="dialog" aria-modal="true" aria-label="编辑自定义监控"><div class="monitor-editor-viewport" data-monitor-editor-viewport :inert="closing||undefined" :aria-busy="closing||undefined"><MonitorOutputSettings ref="editor" @close="close"/><p v-if="closeError" class="monitor-editor-error" role="alert">{{closeError}}</p></div></div></Teleport></template>
 <style scoped>
