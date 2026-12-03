@@ -13,7 +13,10 @@ import SwitchControl from '@/components/SwitchControl.vue';
 import {losslessToggleValue,type LosslessProgramState} from '@/bridge/losslessProgramState';
 import {retainLosslessObservation,readLosslessProgram} from '@/bridge/losslessRuntimeState';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { captureKeyFeedbackPower, createPopupKeyFeedback } from '@/bridge/keyFeedback';
+import {
+  captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower,
+  createPopupKeyFeedback, feedbackOnChange, type KeyFeedbackScope,
+} from '@/bridge/keyFeedback';
 import { getOptiDialogPlacement } from './optiDialogLayout';
 import { getCurrentGame, isCurrentGameTarget, isGameStatusCurrent, refreshGameStatusStrict, subscribeGameTargetReadiness, validateGameTarget, detectedGameName, type DetectedGame } from '@/bridge/gamedetect';
 import { GameTrainerCancelledError, openOrSearchGameTrainer, cancelGameTrainerPreparation, getReadyGameTrainer, getGameTrainerState, subscribeGameTrainerState } from '@/bridge/gameTrainer';
@@ -651,9 +654,8 @@ function openDialog(title: string, description: string, confirmLabel = '确认',
   });
 }
 
-function presentDialog(focus: () => HTMLElement | null | undefined): void {
+function presentDialog(focus: () => HTMLElement | null | undefined, power = captureKeyFeedbackPower()): void {
   const owner = fsrResolve;
-  const power = captureKeyFeedbackPower();
   void nextTick(() => {
     if (disposed || !props.open || !fsrDialogOpen.value || fsrResolve !== owner) return;
     positionOptiDialog();
@@ -675,7 +677,7 @@ function resizeOptiDialog(): void {
   if (fsrDialogOpen.value) nextTick(positionOptiDialog);
 }
 
-function openBackendDialog(): Promise<OptiAction | null> {
+function openBackendDialog(origin: KeyFeedbackScope | null): Promise<OptiAction | null> {
   fsrDialogMode.value = 'backend';
   fsrBackendChoice.value = 'fsr';
   fsrDialogTitle.value = '选择 OptiScaler 方案';
@@ -686,30 +688,59 @@ function openBackendDialog(): Promise<OptiAction | null> {
   positionOptiDialog();
   return new Promise<OptiAction | null>((resolve) => {
     fsrResolve = (value) => resolve(value === 'fsr' || value === 'xess' || value === 'client' || value === 'uninstall' || value === 'help' ? value : null);
-    presentDialog(() => fsrDialogPanelEl.value?.querySelector<HTMLElement>('.quick-opti-option-btn'));
+    presentDialog(() => fsrDialogPanelEl.value?.querySelector<HTMLElement>('.quick-opti-option-btn'), origin);
   });
 }
 
-function closeDialog(value: boolean | OptiAction | null, userDismissed = false): void {
+function ownsOptiDialog(): boolean {
+  const panel = fsrDialogPanelEl.value;
+  if (disposed || !props.open || !fsrDialogOpen.value || !panel?.isConnected) return false;
+  const modals = document.querySelectorAll<HTMLElement>('[data-gp-modal]');
+  for (let i = modals.length - 1; i >= 0; --i) {
+    const modal = modals[i];
+    if (modal.getClientRects().length && getComputedStyle(modal).visibility === 'visible') return modal === panel;
+  }
+  return false;
+}
+
+function selectOptiBackend(event: MouseEvent, backend: OptiAction): void {
+  if (!ownsOptiDialog() || fsrDialogMode.value !== 'backend') return;
+  feedbackOnChange(event, 'DefaultOk', backend, () => fsrBackendChoice.value, () => { fsrBackendChoice.value = backend; });
+}
+
+function closeDialog(value: boolean | OptiAction | null, userDismissed = false, origin: KeyFeedbackScope | null = null): void {
   if (!fsrDialogOpen.value && !fsrResolve) return;
-  fsrFeedback.close(userDismissed && props.open && !disposed);
+  const active = document.activeElement;
+  const restoreFocus = active === document.body || !!fsrDialogPanelEl.value?.contains(active);
+  fsrFeedback.close(userDismissed && props.open && !disposed, origin);
   fsrDialogOpen.value = false;
   const resolve = fsrResolve;
   fsrResolve = null;
   resolve?.(value);
-  nextTick(() => {
-    if (disposed || !props.open || fsrDialogOpen.value) return;
-    focusGamepadElement(document.querySelector<HTMLElement>('[data-gp-game-quick-menu] button:not([data-gp-ignore]):not(:disabled)'));
+  void nextTick(async () => {
+    // Resolving the dialog releases busy in its caller, after this render flush.
+    await nextTick();
+    if (!restoreFocus || disposed || !props.open || fsrDialogOpen.value ||
+        (document.activeElement !== document.body && document.activeElement !== active)) return;
+    focusGamepadElement(document.querySelector<HTMLElement>('[data-gp-game-control="fsr-import"]:not(:disabled)'));
   });
 }
 
 function onGamepadBack(e: Event): void {
-  if (e.defaultPrevented || !props.open || !fsrDialogOpen.value || !fsrDialogPanelEl.value?.isConnected) return;
+  if (e.defaultPrevented || !ownsOptiDialog()) return;
   e.preventDefault();
-  closeDialog(false, true);
+  closeDialog(false, true, captureKeyFeedbackGamepadPower());
 }
 
-async function runFsr(): Promise<void> {
+function onOptiPageCommand(event: Event): void {
+  if ((event as CustomEvent<{ action?: string }>).detail?.action === 'back') onGamepadBack(event);
+}
+
+async function runFsr(event?: MouseEvent): Promise<void> {
+function dismissOptiDialog(event: MouseEvent, value: boolean | OptiAction): void {
+  if (ownsOptiDialog()) closeDialog(value, true, captureKeyFeedbackPopupActivation(event));
+}
+
   if (busy.value) return;
   const release = tryAcquireQuickAction('top-fsr');
   if (!release) { status('', '已有其它快捷操作正在执行，请稍候'); return; }
@@ -718,6 +749,7 @@ async function runFsr(): Promise<void> {
   let target: LockedGameTarget | null = null;
   let gamePath = '';
   let selectedGameName = '';
+  const origin = event ? captureKeyFeedbackPopupActivation(event) : null;
   const epoch = targetEpoch;
   const assertFsrContext = () => {
     if (disposed) throw new Error('快捷菜单已关闭，已停止后续步骤');
@@ -735,7 +767,7 @@ async function runFsr(): Promise<void> {
     ? !!fsrTargetGuard && !fsrTargetGuard.invalidated && (!getCurrentGame() || isCurrentGameTarget(target))
     : epoch === targetEpoch);
   try {
-    const picked = await openBackendDialog();
+    const picked = await openBackendDialog(origin);
     if (!picked) { if (epoch === targetEpoch && !disposed) status('已取消 OptiScaler 操作'); return; }
     if (picked === 'client') { await onOpenOptiConsole(); return; }
     if (picked === 'help') { await openDialog('反作弊离线使用说明', OPTI_OFFLINE_GUIDE, '知道了', '关闭'); return; }
@@ -910,6 +942,8 @@ onBeforeUnmount(() => {
   disposed = true;
   menuStateRefreshPending = false;
   ++menuStateEpoch;
+  // Claim the inner dialog before the enclosing recognition menu reserves legacy B.
+  window.addEventListener('gp:page-command', onOptiPageCommand);
   ++taskViewSessionEpoch;
   taskViewTouch.cancel();
   retireControlStateRead();
@@ -936,6 +970,7 @@ onBeforeUnmount(() => {
     <div class="game-quick-header">
       <div class="game-quick-target"><AppIcon name="gamepad" /><OverflowGameName :name="targetName" /></div>
     </div>
+  window.removeEventListener('gp:page-command', onOptiPageCommand);
 
     <!-- 视觉顺序即手柄横向顺序：data-gp-col 必须与按钮的 DOM 顺序一致（0 切换程序、
          1 返回桌面、2 暂停游戏、3 关闭游戏），否则手柄左右与看到的图标对不上。 -->
@@ -1008,24 +1043,26 @@ onBeforeUnmount(() => {
                 class="quick-opti-option-btn"
                 :class="{ selected: fsrBackendChoice === backend }"
                 :aria-pressed="fsrBackendChoice === backend"
-                @click="fsrBackendChoice = backend"
+                data-key-feedback-own-cue
+                @click="selectOptiBackend($event, backend)"
               >{{ backend === 'xess' ? 'XeSS' : 'FSR4' }}</button>
-              <button type="button" class="quick-opti-option-btn" :class="{ selected: fsrBackendChoice === 'client' }" :aria-pressed="fsrBackendChoice === 'client'" @click="fsrBackendChoice = 'client'">OPT 客户端</button>
+              <button type="button" class="quick-opti-option-btn" :class="{ selected: fsrBackendChoice === 'client' }" :aria-pressed="fsrBackendChoice === 'client'" data-key-feedback-own-cue @click="selectOptiBackend($event, 'client')">OPT 客户端</button>
             </div>
             <div class="quick-opti-anticheat-actions" role="group" aria-label="反作弊说明与还原">
-              <button type="button" class="quick-opti-option-btn" :class="{ selected: fsrBackendChoice === 'help' }" :aria-pressed="fsrBackendChoice === 'help'" @click="fsrBackendChoice = 'help'">反作弊离线说明</button>
+              <button type="button" class="quick-opti-option-btn" :class="{ selected: fsrBackendChoice === 'help' }" :aria-pressed="fsrBackendChoice === 'help'" data-key-feedback-own-cue @click="selectOptiBackend($event, 'help')">反作弊离线说明</button>
               <button
                 type="button"
                 class="quick-opti-option-btn uninstall"
                 :class="{ selected: fsrBackendChoice === 'uninstall' }"
                 :aria-pressed="fsrBackendChoice === 'uninstall'"
-                @click="fsrBackendChoice = 'uninstall'"
+                data-key-feedback-own-cue
+                @click="selectOptiBackend($event, 'uninstall')"
               >卸载并还原</button>
             </div>
           </template>
           <div class="quick-dialog-actions">
-            <button ref="fsrDialogConfirmEl" type="button" data-key-feedback-own-cue @click="closeDialog(fsrDialogMode === 'backend' ? fsrBackendChoice : true, true)">{{ fsrDialogConfirmLabel }}</button>
-            <button ref="fsrDialogCancelEl" type="button" data-key-feedback-own-cue @click="closeDialog(false, true)">{{ fsrDialogCancelLabel }}</button>
+            <button ref="fsrDialogConfirmEl" type="button" data-key-feedback-own-cue @click="dismissOptiDialog($event, fsrDialogMode === 'backend' ? fsrBackendChoice : true)">{{ fsrDialogConfirmLabel }}</button>
+            <button ref="fsrDialogCancelEl" type="button" data-key-feedback-own-cue @click="dismissOptiDialog($event, false)">{{ fsrDialogCancelLabel }}</button>
           </div>
         </div>
       </Transition>

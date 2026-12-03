@@ -1413,6 +1413,61 @@ async function steamWallpaperManualFeedback(page,input,expected){
     assert.equal((await calls()).length,i+1,mode);
   }
 }
+async function optiPickerFeedback(page,input,expected){
+  await input('edit-game');
+  const menu=page.locator('[data-gp-game-quick-menu]');
+  const entry=menu.locator('[data-gp-game-control="fsr-import"]');
+  const panel=page.locator('.quick-dialog').filter({hasText:'选择 OptiScaler 方案'});
+  const fsr=panel.getByRole('button',{name:'FSR4',exact:true});
+  const xess=panel.getByRole('button',{name:'XeSS',exact:true});
+  const cancel=panel.getByRole('button',{name:'取消',exact:true});
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  async function open(stamp){
+    await entry.focus();
+    await input('confirm',stamp);
+    await panel.waitFor();
+    assert.equal(await active(fsr),true);
+    assert.deepEqual(await sounds(),stamp?[]:expected('ShowModal'));
+  }
+  await open();
+  await page.evaluate(()=>{const modal=document.createElement('div');modal.setAttribute('data-gp-modal','opti-test');modal.style.height='10px';document.body.append(modal);});
+  assert.deepEqual(await input('back'),[],'Covered Opti dialog does not own B');
+  assert.equal(await panel.count(),1);
+  await page.locator('[data-gp-modal="opti-test"]').evaluate(el=>el.remove());
+  assert.deepEqual(await input('back'),expected('HideModal'),'B owns one closing cue on the currently presented dialog');
+  await panel.waitFor({state:'detached'});
+  await menu.waitFor();
+  assert.equal(await active(entry),true,'B restores the Opti entry rather than the first control of the whole menu');
+
+  await open();
+  assert.deepEqual(await input('confirm'),[],'Confirming the already selected draft is silent');
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await active(xess),true);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.equal(await xess.getAttribute('aria-pressed'),'true');
+  await clear();await xess.tap();assert.deepEqual(await sounds(),[]);
+  await fsr.tap();assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.equal(await fsr.getAttribute('aria-pressed'),'true');
+  await cancel.focus();
+  assert.deepEqual(await input('confirm',[2,2,9]),[],'A stale dismissal must not borrow the current power scope');
+  await panel.waitFor({state:'detached'});
+
+  await open([2,2,9]);
+  assert.deepEqual(await input('back'),[],'A stale presentation cannot acquire a close cue');
+  await panel.waitFor({state:'detached'});
+  await open();
+  await clear();await cancel.evaluate(el=>el.click());
+  await panel.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),[],'A programmatic dismissal cannot borrow live feedback scope');
+  await open();
+  await clear();await cancel.tap();
+  await panel.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),expected('HideModal'));
+  assert.equal(await active(entry),true);
+  assert.deepEqual(await page.evaluate(()=>window.__previewCalls.filter(x=>/optiscaler|gameproc\.close|dialog\.openFile/.test(x.cmd))),[]);
+}
 async function valueScannerFeedback(page,input,expected){
   const trainer=page.locator('[data-gp-game-control="trainer-menu"]');
   const menu=page.locator('[data-trainer-menu]'), entry=menu.locator('[data-trainer-value-scan]');
@@ -1454,7 +1509,7 @@ async function valueScannerFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner']]){
+  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -1469,6 +1524,7 @@ try{
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
       if(mode==='shortcuts'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
+      if(mode==='opti')params.set('controllerScope','global');
       await page.goto(`http://127.0.0.1:${server.address().port}/product.html?${params}`);
       await page.waitForFunction(()=>window.__previewReady);
       await page.evaluate(()=>{
@@ -1507,6 +1563,7 @@ try{
         const trigger=mode==='top'?page.getByRole('button',{name:'删除当前游戏专属配置'}):page.locator('[data-performance-remove]');
         if(mode==='rules')await gameRulesBackFeedback(page,input,expected);
         else if(mode==='scanner')await valueScannerFeedback(page,input,expected);
+        else if(mode==='opti')await optiPickerFeedback(page,input,expected);
         else if(mode==='simulation')await performanceSimulationFeedback(page,input,expected);
         else await profileRemovalFeedback(page,input,expected,trigger);
         assert.deepEqual(errors,[]);
