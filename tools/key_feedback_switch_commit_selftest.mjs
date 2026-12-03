@@ -331,7 +331,18 @@ try {
     assert.deepEqual((await sounds()).map(s=>s.cue),['ToggleOn'],'successful async save must acknowledge the original activation');
     await expected('ToggleOn');
     await set({hold:null}); await clearCues();
-    await page.locator('.sleep-recovery-auto .toggle-label').click(); await expected('ToggleOff');
+    const label=await page.locator('.sleep-recovery-auto .toggle-label').boundingBox();
+    assert.ok(label);
+    await page.evaluate(()=>document.querySelector('.sleep-recovery-auto .toggle-label').addEventListener('pointerup',event=>{
+      window.fixture.sleepTouch=event.isTrusted&&event.pointerType==='touch';
+    },{once:true}));
+    const cdp=await page.context().newCDPSession(page);
+    try {
+      await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:label.x+label.width/2,y:label.y+label.height/2}]});
+      await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+    } finally { await cdp.detach(); }
+    await expected('ToggleOff');
+    assert.equal(await page.evaluate(()=>window.fixture.sleepTouch),true);
     assert.equal(await control.getAttribute('aria-checked'),'false');
     assert.deepEqual(await sleepWrites(),[{enabled:true},{enabled:false}]);
     await clearCues(); await control.focus();
