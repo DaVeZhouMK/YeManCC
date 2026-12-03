@@ -55,6 +55,9 @@ struct DesktopMouseFocusResume {
 };
 static DesktopMouseFocusResume g_desktopMouseFocusResume;
 static std::atomic<int> g_mousePolicyMode{2};
+static std::atomic<bool> g_desktopMouseBackendSelected{true};
+enum class PowerLifecycle {Ready,Suspending};
+static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static SharedPowerV1 g_desktopMousePower;
 static ymcc::mousePolicy::Context g_desktopMouseContext;
 static std::atomic<unsigned> g_xinputTopologyEpoch{71},g_xinputSlotIdentityEpoch{81};
@@ -596,6 +599,36 @@ int main(){
     desktopMouseDisarm();
     ymcc::gameInventory::invalidation=noGame.qualificationInventory;
     publish(noGame);
+
+    const auto pausedInventory=ymcc::gameInventory::invalidation.load();
+    const auto pausedWakes=g_mousePolicy.wakes;
+    const auto pausedBoundary=g_desktopMouseBoundary.load();
+    g_desktopMouseBackendSelected=false;
+    verify(!desktopMouseWantsStartupWindowFact(),"another provider does not request mouse-only startup facts");
+    desktopMouseGameStartupHint(11,true);
+    g_desktopMouseBackendSelected=true;g_powerLifecycle=PowerLifecycle::Suspending;
+    verify(!desktopMouseWantsStartupWindowFact(),"suspending does not request desktop startup facts");
+    desktopMouseGameStartupHint(11,true);
+    g_powerLifecycle=PowerLifecycle::Ready;g_mousePolicyMode=0;
+    verify(!desktopMouseWantsStartupWindowFact(),"off mode does not request desktop startup facts");
+    desktopMouseGameStartupHint(11,true);
+    verify(ymcc::gameInventory::invalidation==pausedInventory&&g_mousePolicy.wakes==pausedWakes,
+        "disabled intake does not invalidate an otherwise valid game proof");
+    g_mousePolicyMode=1;
+    verify(!g_desktopMouseFeeding&&desktopMouseWantsStartupWindowFact(),
+        "paused YMCC mouse still requests startup facts before it can re-arm");
+    desktopMouseGameStartupHint(11,false);
+    verify(ymcc::gameInventory::invalidation==pausedInventory,"ordinary paused-window creation does not retire proof");
+    desktopMouseGameStartupHint(11,true);
+    desktopMouseGameStartupHint(11,true);
+    verify(!g_desktopMouseFeeding&&ymcc::gameInventory::invalidation==pausedInventory+1&&
+        g_mousePolicy.wakes==pausedWakes+1&&g_desktopMouseBoundary==pausedBoundary+1,
+        "recognized game launched during pause retires the old proof exactly once");
+    armFocusCase(true);
+    verify(!desktopMouseCurrent(),"returning from a pause cannot re-arm using the pre-launch proof");
+    desktopMouseDisarm();
+    ymcc::gameInventory::invalidation=noGame.qualificationInventory;publish(noGame);
+    g_mousePolicyMode=2;
 
     auto launchRules=std::make_shared<NativeGameRulesSnapshot>();
     launchRules->known=true;
