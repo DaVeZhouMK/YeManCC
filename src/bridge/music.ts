@@ -27,6 +27,7 @@ export const tracks = ref<string[]>([]);
 export const index = ref<number>(-1);
 export const playing = ref<boolean>(false);
 export const mode = ref<MusicMode>('sequential');
+export const modeSaving = ref(false);
 export const error = ref<string | null>(null);
 export const currentName = computed(() =>
   index.value >= 0 && index.value < tracks.value.length ? tracks.value[index.value] : ''
@@ -207,14 +208,23 @@ export function playPrev(): void {
   playCurrent();
 }
 
-export async function setMode(m: MusicMode): Promise<void> {
-  const previous = mode.value;
-  mode.value = m;
+export async function setMode(m: MusicMode): Promise<boolean> {
+  if (modeSaving.value) return false;
+  modeSaving.value = true;
   try {
-    await musicApi.setMode(m);
+    // An older startup read must finish before a new write is accepted.
+    if (initialization) await initialization;
+    if (mode.value === m) return false;
+    const reply = await musicApi.setMode(m);
+    if (reply?.mode !== m) throw new Error('Music mode receipt mismatch');
+    mode.value = m;
+    if (error.value === '播放顺序保存失败') error.value = null;
+    return true;
   } catch {
-    mode.value = previous;
     error.value = '播放顺序保存失败';
+    return false;
+  } finally {
+    modeSaving.value = false;
   }
 }
 

@@ -28,9 +28,9 @@ for (const style of descriptor.styles) {
 }
 const fixture = `<script setup lang="ts">
   import {ref} from 'vue';import InlineIcon from './src/components/InlineIcon.vue';
-  const folder=ref('C:/Music'),currentName=ref('Song 1.mp3'),hasFolder=ref(true),playing=ref(false),mode=ref('random'),musicError=ref(''),volume=ref(0.35),muted=ref(false),busy=ref(false);
+  const folder=ref('C:/Music'),currentName=ref('Song 1.mp3'),hasFolder=ref(true),playing=ref(false),mode=ref('random'),modeSaving=ref(false),musicError=ref(''),volume=ref(0.35),muted=ref(false),busy=ref(false);
   const chooseFolder=()=>{},scanFolder=()=>{},playPrev=()=>{},playNext=()=>{},onVolumeInput=()=>{},onVolumeChange=()=>{};
-  const togglePlay=()=>playing.value=!playing.value,toggleMute=()=>muted.value=!muted.value,toggleMusicMode=()=>mode.value=mode.value==='random'?'sequential':'random';
+  const togglePlay=()=>playing.value=!playing.value,onMusicMute=()=>muted.value=!muted.value,toggleMusicMode=()=>mode.value=mode.value==='random'?'sequential':'random';
 </script><template>${card}</template>`;
 function compile(contents, filename, resolveDir, id) {
   const { descriptor, errors } = parse(contents, { filename });
@@ -46,6 +46,7 @@ const entry = compile(fixture, 'music-alignment.vue', root, 'data-v-music-alignm
 const bundle = await build({
   stdin: { ...entry, contents: entry.contents.replace('export default _component;', "import {createApp} from 'vue';createApp(_component).mount('#app');") },
   bundle: true, write: false, format: 'iife', platform: 'browser',
+  loader: { '.svg': 'dataurl', '.png': 'dataurl' },
   alias: { '@': path.join(root, 'src') }, define: { 'process.env.NODE_ENV': '"production"' },
   plugins: [{ name: 'music-alignment-components', setup(b) {
     b.onLoad({ filter: /\.vue$/ }, args => compile(fs.readFileSync(args.path, 'utf8'), args.path, path.dirname(args.path), 'data-v-' + createHash('sha256').update(args.path).digest('hex').slice(0, 8)));

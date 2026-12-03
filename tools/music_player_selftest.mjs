@@ -59,7 +59,7 @@ function fixture({ mode = 'random', names = ['Song 3.mp3', 'Song 1.mp3', 'Song 2
     music: {
       get: async () => { calls.get++; return state; },
       setFolder: async () => state,
-      setMode: async value => { calls.modes.push(value); },
+      setMode: async value => { calls.modes.push(value); return { mode: value }; },
       setVolume: async () => {},
     },
     fs: { readDir: async () => names.map(name => ({ isFile: true, name })) },

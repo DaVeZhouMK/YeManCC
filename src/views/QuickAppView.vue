@@ -5,7 +5,8 @@ import IntegratedPage from '@/components/IntegratedPage.vue';
 import { ref, computed, nextTick, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue';
 import { OPTI_OFFLINE_GUIDE, optiAntiCheatWarning, optiMayOfferLaunch } from '@/bridge/optiImportPolicy';
 import { focusGamepadElement, getGamepadPopupPlacement } from '@/gamepad/focus';
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower, createPopupKeyFeedback, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import {
   setLosslessScalingEnabled,
   oneClickOptiScaler,
@@ -49,6 +50,7 @@ import {
   index,
   playing,
   mode,
+  modeSaving,
   error as musicError,
   currentName,
   hasFolder,
@@ -1112,8 +1114,17 @@ function sleep(ms: number): Promise<void> {
 }
 
 // ── 音乐播放：顺序/随机切换 ──
-async function toggleMusicMode() {
-  await setMode(mode.value === 'sequential' ? 'random' : 'sequential');
+async function toggleMusicMode(event: MouseEvent) {
+  if (!quickPageActive || modeSaving.value) return;
+  const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event), target = event.currentTarget as HTMLElement;
+  if (!await setMode(mode.value === 'sequential' ? 'random' : 'sequential')) return;
+  if (!origin || !quickPageActive || epoch !== quickPageEpoch || !target.isConnected || !isControlAvailable(target)) return;
+  const modal = topGamepadModal(document);
+  if (!modal || modal.contains(target)) sendKeyFeedback('DefaultOk', target, origin);
+}
+
+function onMusicMute(event: MouseEvent) {
+  if (quickPageActive) feedbackOnChange(event, 'switch', !muted.value, () => muted.value, toggleMute);
 }
 
 // ── 音量：拖动实时调（不落盘），松手落盘 ──
@@ -1238,10 +1249,10 @@ onUnmounted(() => {
           <button class="music-btn" @click="playPrev" title="上一首"><InlineIcon name="prev" /></button>
           <button class="music-btn play" @click="togglePlay" :title="playing ? '暂停' : '播放'"><InlineIcon :name="playing ? 'pause' : 'play'" /></button>
           <button class="music-btn" @click="playNext" title="下一首"><InlineIcon name="next" /></button>
-          <button class="music-btn mode" :class="{ on: mode === 'random' }" @click="toggleMusicMode" title="播放模式">{{ mode === 'random' ? '随机' : '顺序' }}</button>
+          <button class="music-btn mode" :class="{ on: mode === 'random' }" :aria-busy="modeSaving" data-key-feedback-own-cue @click="toggleMusicMode" title="播放模式">{{ mode === 'random' ? '随机' : '顺序' }}</button>
         </div>
         <div class="music-volume">
-          <button class="vol-btn" @click="toggleMute" :title="muted || volume === 0 ? '取消静音' : '静音'"><InlineIcon :name="muted || volume === 0 ? 'mute' : 'volume'" /></button>
+          <button class="vol-btn" role="switch" aria-label="音乐静音" :aria-checked="muted" data-key-feedback-own-cue @click="onMusicMute" :title="muted ? '取消静音' : '静音'"><InlineIcon :name="muted || volume === 0 ? 'mute' : 'volume'" /></button>
           <input class="vol-slider" type="range" min="0" max="100" step="1" :value="Math.round(volume * 100)" @input="onVolumeInput" @change="onVolumeChange" />
           <span class="vol-num">{{ Math.round(volume * 100) }}%</span>
         </div>

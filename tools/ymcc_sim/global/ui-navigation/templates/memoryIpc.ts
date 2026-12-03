@@ -339,6 +339,18 @@ export async function invoke(cmd:string,args:any={}){
  }
  if(cmd==='background.get')return fixture().backgroundState||{enabled:false,url:''};
  if(cmd==='dialog.openFile')return fixture().selectedBackground||null;
+ if(cmd==='dialog.openFolder'&&fixture().musicFeedback)return 'C:/fixture/music';
+ if(cmd==='music.setFolder'&&fixture().musicFeedback)return {enabled:true,folder:args.folder,baseUrl:'https://music-assets.invalid/',reloadRecommended:false,volume:0.8,mode:'sequential'};
+ if(cmd==='music.setMode'&&fixture().musicFeedback){
+  const m=fixture().musicFeedback,reply=m.reply;
+  m.calls.push(args.mode);
+  await new Promise<void>(resolve=>{m.release=resolve;});
+  m.release=null;
+  if(reply==='denied')throw Error('Fixture rejected music mode write');
+  if(reply==='mismatch')return {mode:m.saved};
+  m.saved=args.mode;
+  return {mode:m.saved};
+ }
  if(cmd==='background.install'){fixture().backgroundState=fixture().selectedBackgroundState||{enabled:true,kind:'image',file:args.source,url:''};return fixture().backgroundState;}
  if(cmd==='background.clear'){fixture().backgroundState={enabled:false,url:''};return fixture().backgroundState;}
  if(cmd==='settings.location')return {directory:'G:\\YMCC-H5-Memory',file:'G:\\YMCC-H5-Memory\\yeman-settings.json',backup:'G:\\YMCC-H5-Memory\\yeman-settings.json.bak'};

@@ -1584,9 +1584,63 @@ async function valueScannerFeedback(page,input,expected){
   }
   assert.deepEqual(await page.evaluate(()=>window.__trainerScanUi.launches),[]);
 }
+async function musicControlsFeedback(page,input,expected){
+  const mode=page.locator('.music-btn.mode');
+  const next=page.getByTitle('下一首',{exact:true});
+  const mute=page.locator('.vol-btn');
+  const slider=page.locator('.vol-slider');
+  const calls=()=>page.evaluate(()=>window.__fixture.musicFeedback.calls);
+  const held=()=>page.waitForFunction(()=>typeof window.__fixture.musicFeedback.release==='function');
+  const release=()=>page.evaluate(()=>window.__fixture.musicFeedback.release());
+  const reply=value=>page.evaluate(value=>{window.__fixture.musicFeedback.reply=value;},value);
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds);
+  const ready=()=>page.waitForFunction(()=>document.querySelector('.music-btn.mode')?.getAttribute('aria-busy')==='false');
+  await page.evaluate(()=>{window.__fixture.musicFeedback={calls:[],saved:'sequential',reply:'accepted'};});
+  await page.locator('.music-folder-btn').tap();
+  await mode.waitFor();
+  await next.focus();assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await mode.evaluate(el=>document.activeElement===el),true);
+  assert.deepEqual(await input('confirm'),[],'A may not announce a mode before the write receipt');
+  await held();assert.equal(await mode.innerText(),'顺序');
+  assert.deepEqual(await input('confirm'),[],'A second press cannot overlap the pending mode write');
+  assert.deepEqual(await calls(),['random']);
+  await release();await ready();
+  assert.equal(await mode.innerText(),'随机');assert.deepEqual(await sounds(),expected('DefaultOk'));
+  for(const result of ['denied','mismatch']){
+    await reply(result);await clear();await mode.tap();await held();assert.deepEqual(await sounds(),[]);
+    await release();await ready();
+    assert.equal(await mode.innerText(),'随机');assert.deepEqual(await sounds(),[],result);
+  }
+  await reply('accepted');await clear();await mode.tap();await held();
+  assert.deepEqual(await sounds(),[]);await release();await ready();
+  assert.equal(await mode.innerText(),'顺序');assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await mode.focus();assert.deepEqual(await input('confirm',[2,2,9]),[]);await held();await release();await ready();
+  assert.equal(await mode.innerText(),'随机');assert.deepEqual(await sounds(),[],'Old input still writes without feedback');
+  await clear();await mode.tap();await held();
+  await page.evaluate(()=>window.__navigate('/settings'));
+  await mode.waitFor({state:'detached'});await clear();await release();
+  await page.evaluate(()=>window.__navigate('/quick'));await ready();
+  assert.equal(await mode.innerText(),'顺序');assert.deepEqual(await sounds(),[],'A late save cannot replay after leaving the page');
+  assert.deepEqual(await calls(),['random','sequential','sequential','sequential','random','sequential']);
+
+  // Zero volume is a slider value, not the independent mute flag.
+  await slider.evaluate(el=>{el.value='0';el.dispatchEvent(new Event('input',{bubbles:true}));});
+  assert.equal(await mute.getAttribute('aria-checked'),'false');
+  await slider.focus();assert.deepEqual(await input('nav-left'),expected('BasicNav'));
+  assert.equal(await mute.evaluate(el=>document.activeElement===el),true);
+  assert.deepEqual(await input('confirm'),expected('ToggleOn'));
+  assert.equal(await mute.getAttribute('aria-checked'),'true');
+  await clear();await mute.tap();assert.deepEqual(await sounds(),expected('ToggleOff'));
+  assert.equal(await mute.getAttribute('aria-checked'),'false');
+  assert.equal(await slider.inputValue(),'0');
+  await clear();await mute.evaluate(el=>el.click());
+  assert.equal(await mute.getAttribute('aria-checked'),'true');assert.deepEqual(await sounds(),[],'Synthetic click is silent');
+  assert.equal(await page.evaluate(()=>window.__fixture.musicFeedback.saved),'sequential');
+}
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti']]){
+  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -1602,6 +1656,7 @@ try{
       if(mode==='shortcuts'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
       if(mode==='opti')params.set('controllerScope','global');
+      if(mode==='music'){params.set('controllerScope','global');params.set('keepAlive','1');}
       await page.goto(`http://127.0.0.1:${server.address().port}/product.html?${params}`);
       await page.waitForFunction(()=>window.__previewReady);
       await page.evaluate(()=>{
@@ -1641,6 +1696,7 @@ try{
         if(mode==='rules')await gameRulesBackFeedback(page,input,expected);
         else if(mode==='scanner')await valueScannerFeedback(page,input,expected);
         else if(mode==='opti')await optiPickerFeedback(page,input,expected);
+        else if(mode==='music')await musicControlsFeedback(page,input,expected);
         else if(mode==='simulation')await performanceSimulationFeedback(page,input,expected);
         else await profileRemovalFeedback(page,input,expected,trigger);
         assert.deepEqual(errors,[]);
