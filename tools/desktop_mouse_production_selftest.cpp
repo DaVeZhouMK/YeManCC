@@ -161,7 +161,7 @@ static POINT cursor{-100,30},hitPoint{};
 static RECT modeledClip{-500,0,101,101};
 static bool guiReady=true,activeMissing=false,hasMonitor=true,advancingCursor=false,revokeAtHit=false,remapAtHit=false;
 static std::function<void()> onceAtHit,onceAtWake;
-static unsigned moves=0,cursorReads=0;
+static unsigned moves=0,cursorReads=0,guiReads=0;
 static constexpr DWORD unsafePid=42,shellPid=43;
 static HWND shellWindow=hwnd(50),shellChildRoot=hwnd(51);
 static DWORD modelWindowOwner(HWND window,DWORD* out){
@@ -179,6 +179,7 @@ static int modelClass(HWND window,wchar_t* out,int capacity){
     name.copy(out,name.size());out[name.size()]=0;return static_cast<int>(name.size());
 }
 static BOOL modelGui(DWORD,GUITHREADINFO* info){
+    ++guiReads;
     info->hwndActive=activeMissing?nullptr:activePopup?activePopup:modelForeground();info->hwndCapture=capture;info->hwndFocus=focus;
     info->hwndMenuOwner=menuOwner;info->flags=guiFlags;
     return guiReady&&info->cbSize==sizeof(*info);
@@ -599,10 +600,13 @@ int main(){
         const auto attempts=cursorWakeAttempts,packets=cursorWakePackets;
         auto beforeMove=moves;
         cursorWakeSucceeds=false;
-        verify(step()&&moves==beforeMove+1&&cursorWakeAttempts==attempts+1&&cursorWakePackets==packets,
-            "failed hidden wake still positions the pointer");
+        auto beforeGui=guiReads;
+        verify(step()&&moves==beforeMove+1&&cursorWakeAttempts==attempts+1&&cursorWakePackets==packets&&guiReads==beforeGui+2,
+            "failed hidden wake rechecks routing and still positions on the unchanged hit");
         cursorWakeSucceeds=true;
-        verify(step(16)&&cursorWakeAttempts==attempts+1,"failed wake does not bypass the shared cooldown");
+        beforeGui=guiReads;
+        verify(step(16)&&cursorWakeAttempts==attempts+1&&guiReads==beforeGui+1,
+            "cooldown does not retry the failed wake or add a routing query");
         guiFlags=GUI_INMENUMODE;
         verify(step(109)&&cursorWakeAttempts==attempts+1,"a pending retry cannot emit a packet into a menu");
         guiFlags=0;
@@ -631,6 +635,25 @@ int main(){
             verify(!step(125)&&moves==beforeFallback&&cursorWakeAttempts==beforeAttempt+1,
                 label.c_str());
             publish(noGame);g_desktopMouseSummonUntil=0;sleepCurrent=true;
+        }
+        for(const auto change:{"hit","root","capture","menu","active","cursor"}){
+            const auto priorCursor=cursor;
+            const auto priorHit=hit,priorRoot=hitRoot,priorCapture=capture;
+            const auto priorFlags=guiFlags;
+            const auto priorActiveMissing=activeMissing;
+            onceAtWake=[&]{
+                if(std::string_view(change)=="hit")hit=hwnd(99);
+                else if(std::string_view(change)=="root")hitRoot=hwnd(99);
+                else if(std::string_view(change)=="capture")capture=hwnd(99);
+                else if(std::string_view(change)=="menu")guiFlags=GUI_INMENUMODE;
+                else if(std::string_view(change)=="active")activeMissing=true;
+                else ++cursor.x;
+            };
+            const auto beforeFallback=moves,beforeAttempt=cursorWakeAttempts;
+            const auto label=std::string("failed visibility wake cannot use old routing after a change to ")+change;
+            verify(!step(125)&&moves==beforeFallback&&cursorWakeAttempts==beforeAttempt+1,label.c_str());
+            hit=priorHit;hitRoot=priorRoot;capture=priorCapture;cursor=priorCursor;
+            guiFlags=priorFlags;activeMissing=priorActiveMissing;
         }
         cursorWakeSucceeds=true;cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
         modeledTick=xboxFrame.tick;

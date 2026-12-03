@@ -70005,6 +70005,7 @@ static bool desktopMouseSourceCurrent(const ymcc::desktopMouse::Frame& frame) {
 
 enum class DesktopCursor { Unknown, Visible, Hidden, Suppressed };
 struct DesktopCursorObservation {
+    enum class WakeResult { NotSubmitted, Failed, Sent };
     DesktopCursor state=DesktopCursor::Unknown;
     unsigned hiddenWakeRemaining=2;
 };
@@ -70027,10 +70028,11 @@ static DesktopCursorObservation& desktopMouseCursorVisibility() {
     return cache.observed;
 }
 
-static bool desktopMouseWakeCursor(POINT target,unsigned* hiddenWakeRemaining) {
+static DesktopCursorObservation::WakeResult desktopMouseWakeCursor(POINT target,unsigned* hiddenWakeRemaining) {
+    using Result=DesktopCursorObservation::WakeResult;
     static ULONGLONG nextAttempt=0; // active motion only
     const auto now=GetTickCount64();
-    if(now<nextAttempt)return false;
+    if(now<nextAttempt)return Result::NotSubmitted;
     nextAttempt=now+125;
     // The caller supplies a positive budget only for ordinary hiding.
     // A cooldown deferral does not consume it; submission ends the episode.
@@ -70045,12 +70047,12 @@ static bool desktopMouseWakeCursor(POINT target,unsigned* hiddenWakeRemaining) {
     };
     INPUT input{};input.type=INPUT_MOUSE;
     if(!normalized(target.x,GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_CXVIRTUALSCREEN),input.mi.dx)||
-       !normalized(target.y,GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN),input.mi.dy))return false;
+       !normalized(target.y,GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN),input.mi.dy))return Result::NotSubmitted;
     input.mi.dwFlags=MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK;
-    if(SendInput(1,&input,sizeof(input))!=1)return false;
+    if(SendInput(1,&input,sizeof(input))!=1)return Result::Failed;
     if(hiddenWakeRemaining)*hiddenWakeRemaining=0;
     g_desktopMouseCursorEpoch.fetch_add(1,std::memory_order_release);
-    return true;
+    return Result::Sent;
 }
 
 static bool desktopMousePopup(HWND window,const GUITHREADINFO& gui,HWND foreground,DWORD pid) {
@@ -70094,6 +70096,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     if((!pointer||(wheel&&gui.hwndFocus))&&!desktopMouseWindowPermitted(gui.hwndFocus,c.pid))return 0;
 
     POINT start{},target{};
+    HWND pointerWindow=nullptr;
     bool ownedHit=false;
     if(pointer){
         if(!GetCursorPos(&start))return 0;
@@ -70105,7 +70108,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
             target.y=std::clamp(start.y+e.y,clip.top,clip.bottom-1);
             if(!MonitorFromPoint(target,MONITOR_DEFAULTTONULL))return 0;
         }
-        const HWND pointerWindow=WindowFromPoint(target);
+        pointerWindow=WindowFromPoint(target);
         ownedHit=desktopMouseWindowPermitted(pointerWindow,c.pid)||isPopup(pointerWindow);
         if(shellCapture){
             // Taskbar capture can continue our held drag inside the same
@@ -70136,8 +70139,19 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
            !(gui.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))&&
            !g_desktopMouseMapper.pointerButtonHeld()&&
            cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire)){
-            if(desktopMouseWakeCursor(target,hiddenWake?&cursorObservation->hiddenWakeRemaining:nullptr))return 1;
-            // A failed wake is not permission for a second output attempt.
+            using Result=DesktopCursorObservation::WakeResult;
+            const auto wake=desktopMouseWakeCursor(target,hiddenWake?&cursorObservation->hiddenWakeRemaining:nullptr);
+            if(wake==Result::Sent)return 1;
+            // After a refused SendInput, recheck routing before positioning.
+            // Ordinary movement and cooldown deferrals need no second query.
+            if(wake==Result::Failed){
+                GUITHREADINFO current{};current.cbSize=sizeof(current);
+                POINT last{};
+                if(!GetGUIThreadInfo(0,&current)||current.hwndActive!=foreground||current.hwndCapture||
+                   (current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))||
+                   WindowFromPoint(target)!=pointerWindow||!desktopMouseWindowPermitted(pointerWindow,c.pid)||
+                   !GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return 0;
+            }
             if(!desktopMouseCurrent()||!frame.fresh(GetTickCount64())||!desktopMouseSourceCurrent(frame))return 0;
         }
         if(target.x==start.x&&target.y==start.y)return 1;
