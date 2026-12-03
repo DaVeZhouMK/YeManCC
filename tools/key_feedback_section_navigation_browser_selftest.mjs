@@ -307,6 +307,70 @@ async function gyroFeedback(page,input,expected){
   assert.deepEqual(await input('back'),[],'A programmatic modal open cannot create a late closing cue');
   assert.equal(await modal.count(),0);
 }
+async function gyroPresetActionFeedback(page,input,expected){
+  const preset=name=>page.locator('.gyro-preset-field').getByRole('button',{name,exact:true});
+  const fps=preset('FPS射击');
+  const racing=preset('赛车');
+  const linear=page.getByRole('button',{name:'线性',exact:true});
+  const velocity=page.getByRole('button',{name:'加速度',exact:true});
+  const left=page.getByRole('button',{name:'左摇杆',exact:true});
+  const right=page.getByRole('button',{name:'右摇杆',exact:true});
+  const expand=page.locator('.gyro-integrated-page .advanced-head .expand');
+  const reset=page.getByRole('button',{name:'重置此预设',exact:true});
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds);
+  const writes=()=>page.evaluate(()=>window.__gyroPresetFixture.writes);
+  const motion=()=>page.evaluate(()=>window.__gyroPresetFixture.last.input.gyroMotion);
+  const prepare=(extra={})=>page.evaluate(extra=>Object.assign(window.__gyroPresetFixture,{armed:true,holdNext:true},extra),extra);
+  const held=()=>page.waitForFunction(()=>window.__gyroPresetFixture.pending);
+  const release=()=>page.evaluate(()=>window.__gyroPresetFixture.release());
+  const idle=()=>page.locator('.gyro-power-btn.link:enabled').waitFor();
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  const finish=async cues=>{
+    await held();assert.deepEqual(await sounds(),[],'Unconfirmed settings must not announce success');
+    await release();await idle();assert.deepEqual(await sounds(),cues);
+  };
+
+  await fps.focus();assert.deepEqual(await input('nav-right'),expected('BasicNav'));assert.equal(await active(racing),true);
+  await prepare({conflictNext:true});assert.deepEqual(await input('confirm'),[]);
+  await finish(expected('DefaultOk'));
+  assert.deepEqual((await writes()).map(row=>row.kind),['conflict','committed']);
+  assert.equal((await motion()).activePreset,'racing');
+  await racing.focus();assert.deepEqual(await input('confirm'),[],'Already saved preset is not a new action');
+
+  await racing.focus();assert.deepEqual(await input('nav-left'),expected('BasicNav'));assert.equal(await active(fps),true);
+  await prepare();assert.deepEqual(await input('confirm'),[]);
+  // Selecting another preset during the held write supersedes its confirmation,
+  // not the write queue. A receipt for the new request is the sole success cue.
+  await held();await racing.focus();assert.deepEqual(await input('confirm'),[]);
+  await release();await idle();
+  await page.waitForFunction(()=>window.__gyroPresetFixture.writes.length===4);
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.equal((await motion()).activePreset,'racing');
+  await clear();await prepare();await fps.tap();await finish(expected('DefaultOk'));
+
+  await linear.focus();assert.deepEqual(await input('nav-right'),expected('BasicNav'));assert.equal(await active(velocity),true);
+  await prepare();assert.deepEqual(await input('confirm'),[]);await finish(expected('DefaultOk'));
+  assert.equal((await motion()).velocityMode,'velocity');
+  await right.focus();assert.deepEqual(await input('nav-left'),expected('BasicNav'));assert.equal(await active(left),true);
+  await prepare();assert.deepEqual(await input('confirm',[2,2,9]),[]);await finish([]);
+  assert.equal((await motion()).outputStick,'left');
+  await clear();await prepare();await right.tap();await finish(expected('DefaultOk'));
+  assert.equal((await motion()).outputStick,'right');
+
+  await expand.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await page.locator('.gyro-integrated-page button[data-gp-row="27"]').focus();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));assert.equal(await active(reset),true);
+  const racingBefore=(await motion()).presets.racing;
+  await prepare();assert.deepEqual(await input('confirm'),[]);await finish(expected('DefaultOk'));
+  assert.equal((await motion()).presets.fps.velocityMode,'default');
+  assert.deepEqual((await motion()).presets.racing,racingBefore,'Reset must preserve the other preset');
+  const count=(await writes()).length;
+  await reset.focus();assert.deepEqual(await input('confirm'),[]);
+  await expand.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.equal((await writes()).length,count);
+  await page.evaluate(()=>{window.__gyroPresetFixture.writes.length=0;});
+}
 async function gyroSwitchFeedback(page,input,expected){
   const powerButton=page.locator('.gyro-power-btn:not(.link)');
   const link=page.locator('.gyro-power-btn.link');
@@ -1061,6 +1125,7 @@ try{
         assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds),[]);
         await virtualReceipt(power);
         await gyroFeedback(page,input,expected);
+        await gyroPresetActionFeedback(page,input,expected);
         await gyroSwitchFeedback(page,input,expected);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);

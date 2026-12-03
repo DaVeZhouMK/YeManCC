@@ -13,12 +13,14 @@ const props = withDefaults(
     disabled?: boolean;
     gpRow?: number | string;
     gpColStart?: number | string;
+    commit?: (value: string | number, event: MouseEvent) => void;
   }>(),
   { color: 'accent', full: false, disabled: false }
 );
 const emit = defineEmits<{ (e: 'update:modelValue', v: string | number): void }>();
-function pick(v: string | number) {
+function pick(v: string | number, event: MouseEvent) {
   if (props.disabled) return;
+  if (props.commit) return props.commit(v, event);
   emit('update:modelValue', v);
 }
 const accentVar = props.color === 'dc' ? 'var(--dc-accent)' : 'var(--accent)';
@@ -35,7 +37,8 @@ const accentVar = props.color === 'dc' ? 'var(--dc-accent)' : 'var(--accent)';
       :disabled="disabled"
       :data-gp-row="gpRow"
       :data-gp-col="gpRow == null ? undefined : Number(gpColStart ?? 0) + i"
-      @click="pick(o.value)"
+      :data-key-feedback-own-cue="commit ? '' : undefined"
+      @click="pick(o.value, $event)"
     >
       <span class="seg-main">{{ o.label }}</span>
       <span v-if="o.detail" class="seg-detail">{{ o.detail }}</span>

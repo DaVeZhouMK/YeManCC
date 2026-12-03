@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { captureKeyFeedbackPopupActivation, feedbackOnSwitch, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackPopupActivation, feedbackOnSwitch, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 // [AI:USER:GYRO] 开启→按当前全局预设使用体感；关闭→停止体感效果；预设修改保存到全局输入设置。
 // 体感开关与“虚拟手柄联动”是不同选择；未识别来源不能当作已开启，校准未确认不能当作已保存。
 // 切页不代表关闭，用户关闭后旧请求不能重新开启；输入来源/输出支持查总库与现有实现，不按设备名称猜测。
@@ -26,6 +26,7 @@ import { useInputShortcutRuntime } from '@/bridge/inputShortcutRuntimeState';
 import { readGameInputEditor, onGameInputEditorChanged, type GameInputEditor } from '@/bridge/gameInputEditor';
 import {saveGyroEditorPatch} from '@/bridge/gyroPresetSave';
 import {gyroMotionParamsForPreset} from '@/bridge/gyroPresetModel';
+import {equalSettingsDocuments} from '@/bridge/settingsBaseline';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { createGyroPresentationGate, gyroStickPreviewSample } from '@/bridge/gyroPresentation';
 import { acceptVirtualOutputRuntime, virtualOutputPresentation, type VirtualOutputRuntimeState } from '@/bridge/virtualOutputStatus';
@@ -638,12 +639,16 @@ function applyPresetParams(p: Record<string, unknown> | null | undefined): void 
   // 2026-10-04 用户裁决：按住触发/按住抑制/切换 必须有触发键（默认 LT 防呆）。
   ensureMotionTrigger();
 }
-function applyPreset(raw: string | number): void {
-  if (gameLocked.value) return;
+function applyPreset(raw: string | number, event: MouseEvent): void {
+  if (!inputEditor.value || !loaded.value || removalBusy.value) return;
   const next = asGyroPreset(raw);
   if (!next) return;
-  if (next !== activePreset.value) retirePresetSwitchFeedback();
-  switchFeedback.delete('enabled');
+  const matches = (input: InputSettingsSnapshot) => input.gyroMotion.activePreset === next &&
+    input.gyroMotion.preset === next && input.gyroMotion.outputMode === 'virtual-stick' && gyroPowerMatches(input, true);
+  if (next === activePreset.value && enabled.value && outputMode.value === 'virtual-stick' && matches(inputEditor.value.input)) return;
+  if (next !== activePreset.value) retirePresetParameterFeedback();
+  saveFeedback.delete('enabled');
+  registerSaveConfirmation('preset', event, matches);
 
   // 用户裁决（2026-09-15）：预设切换不再顺带开启/关闭。先保存当前预设，
   // 再加载目标预设；有独立记忆用记忆，没有则用该预设默认。
@@ -695,11 +700,46 @@ function applyPreset(raw: string | number): void {
   queueSave(true);
 }
 type GyroSwitch = 'enabled' | 'virtualPadLink' | 'autoCalibrate' | 'invertHorizontal' | 'invertVertical';
-const switchFeedback = new Map<GyroSwitch, { accepted: () => void; matches: (input: InputSettingsSnapshot) => boolean }>();
-function retirePresetSwitchFeedback(): void {
-  switchFeedback.delete('autoCalibrate');
-  switchFeedback.delete('invertHorizontal');
-  switchFeedback.delete('invertVertical');
+type GyroPresetChoice = 'velocityMode' | 'outputStick';
+type GyroConfirmation = GyroPresetChoice | 'preset' | 'reset';
+type GyroReceiptMatch = (input: InputSettingsSnapshot) => boolean;
+const saveFeedback = new Map<GyroSwitch | GyroConfirmation, { accepted: () => void; matches: GyroReceiptMatch }>();
+function retirePresetParameterFeedback(): void {
+  saveFeedback.delete('autoCalibrate');
+  saveFeedback.delete('invertHorizontal');
+  saveFeedback.delete('invertVertical');
+  saveFeedback.delete('velocityMode');
+  saveFeedback.delete('outputStick');
+  saveFeedback.delete('reset');
+}
+function registerSaveConfirmation(key: GyroConfirmation, event: MouseEvent, matches: GyroReceiptMatch): void {
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const target = event.currentTarget as HTMLElement;
+  saveFeedback.delete(key);
+  if (!origin) return;
+  saveFeedback.set(key, { matches, accepted: () => {
+    if (isUiVisible() && target.isConnected && target.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
+      sendKeyFeedback('DefaultOk', target, origin);
+    }
+  } });
+}
+function commitPresetChoice(key: GyroPresetChoice, value: string | number, event: MouseEvent): void {
+  const editor = inputEditor.value;
+  if (!editor || !loaded.value || controlsLocked.value) return;
+  const ownerPreset = activePreset.value;
+  const matches = (input: InputSettingsSnapshot) =>
+    input.gyroMotion.activePreset === ownerPreset && input.gyroMotion[key] === value;
+  if (key === 'velocityMode') {
+    if (value !== 'default' && value !== 'velocity') return;
+    if (velocityMode.value === value && matches(editor.input)) return;
+    velocityMode.value = value;
+  } else {
+    if (value !== 'left' && value !== 'right') return;
+    if (outputStick.value === value && matches(editor.input)) return;
+    outputStick.value = value;
+  }
+  registerSaveConfirmation(key, event, matches);
+  markCustom();
 }
 const gyroPowerMatches = (input: InputSettingsSnapshot, value: boolean) =>
   input.gyroMotion.enabled === value && input.outputTarget.gyroEnabled === value;
@@ -709,7 +749,8 @@ function toggleGyroPower(event: MouseEvent): void {
   feedbackOnSwitch(event, !gyroRequested.value, () => gyroRequested.value, (value, accepted) => {
     enabled.value = value;
     if (value) outputMode.value = 'virtual-stick';
-    switchFeedback.set('enabled', { accepted, matches: input => gyroPowerMatches(input, value) });
+    saveFeedback.delete('preset');
+    saveFeedback.set('enabled', { accepted, matches: input => gyroPowerMatches(input, value) });
     queueSave(true);
   });
 }
@@ -720,7 +761,7 @@ function toggleVirtualPadLink(event: MouseEvent): void {
     virtualPadLink.value = value;
     applyVirtualPadLink();
     const linkedPower = enabled.value;
-    switchFeedback.set('virtualPadLink', { accepted, matches: input => input.gyroMotion.virtualPadLink === value &&
+    saveFeedback.set('virtualPadLink', { accepted, matches: input => input.gyroMotion.virtualPadLink === value &&
       (!value || gyroPowerMatches(input, linkedPower)) });
     queueSave(true);
   });
@@ -730,7 +771,7 @@ function commitPresetSwitch(key: 'autoCalibrate' | 'invertHorizontal' | 'invertV
   const state = { autoCalibrate, invertHorizontal, invertVertical }[key];
   state.value = value;
   const ownerPreset = activePreset.value;
-  switchFeedback.set(key, { accepted, matches: input =>
+  saveFeedback.set(key, { accepted, matches: input =>
     input.gyroMotion.activePreset === ownerPreset && input.gyroMotion[key] === value });
   queueSave(key === 'autoCalibrate');
 }
@@ -823,7 +864,7 @@ let loadGeneration = 0;
 // Native initializes power and selected preset from startupDesired once per process.
 async function load(): Promise<void> {
   const generation = ++loadGeneration;
-  switchFeedback.clear();
+  saveFeedback.clear();
   loaded.value = false;
   const editor = await readGameInputEditor();
   if (generation !== loadGeneration) return;
@@ -996,13 +1037,23 @@ function applyDefaultParamsForPreset(kind: 'fps' | 'racing' | 'steam' | 'custom'
 const PRESET_LABELS: Record<'fps' | 'racing' | 'steam' | 'custom', string> = {
   fps: 'FPS射击', racing: '赛车', steam: 'Steam', custom: '自定义',
 };
-function resetGyroDefaults(): void {
-  if (gameLocked.value) return;
-  retirePresetSwitchFeedback();
+function resetGyroDefaults(event: MouseEvent): void {
+  const editor = inputEditor.value;
+  if (!editor || !loaded.value || controlsLocked.value) return;
+  retirePresetParameterFeedback();
   const kind = activePreset.value;
+  const before = capturePresetParams();
   applyDefaultParamsForPreset(kind);
+  const defaults = capturePresetParams();
+  const matches = (input: InputSettingsSnapshot) => {
+    const params = input.gyroMotion.presets?.[kind];
+    return input.gyroMotion.activePreset === kind && params &&
+      Object.keys(defaults).every(key => equalSettingsDocuments(params[key], defaults[key]));
+  };
+  if (matches(editor.input) && equalSettingsDocuments(before, defaults)) return;
+  registerSaveConfirmation('reset', event, matches);
   // 立即把默认收进该预设快照（无需等保存链，避免 3s 防抖窗口内切走丢失）
-  presetStore.value[kind] = capturePresetParams();
+  presetStore.value[kind] = defaults;
   status.value = `已将「${PRESET_LABELS[kind]}」重置为默认，即将保存。`;
   queueSave(true);
 }
@@ -1024,7 +1075,7 @@ async function saveNow(): Promise<void> {
   if (gameLocked.value || !snapshot.value || busy.value) return;
   saveRequested = false;
   busy.value = true;
-  const submittedFeedback = Array.from(switchFeedback);
+  const submittedFeedback = Array.from(saveFeedback);
   try {
     // 用户裁决（2026-09-14）：预设独立记忆——保存前把当前 refs 收进当前预设，
     // 未定义过的预设不落盘（null 跳过），落盘 presets 对象 + activePreset。
@@ -1116,13 +1167,13 @@ async function saveNow(): Promise<void> {
     if (!saveRequested) applyVirtualPad(result.value.outputTarget);
     status.value = editingGame.value ? `已保存 ${editingGame.value} 专属陀螺仪设置` : `已记录（修订 ${result.revision}），等待 InputHost 确认。`;
     for (const [key, feedback] of submittedFeedback) {
-      if (switchFeedback.get(key) === feedback && feedback.matches(result.value) && !feedback.matches(saveOwner.input)) feedback.accepted();
+      if (saveFeedback.get(key) === feedback && feedback.matches(result.value) && !feedback.matches(saveOwner.input)) feedback.accepted();
     }
   } catch (error) {
     status.value = `保存失败：${(error as Error).message}`;
   } finally {
     for (const [key, feedback] of submittedFeedback) {
-      if (switchFeedback.get(key) === feedback) switchFeedback.delete(key);
+      if (saveFeedback.get(key) === feedback) saveFeedback.delete(key);
     }
     busy.value = false;
     if (editorRefreshPending) {
@@ -1233,7 +1284,7 @@ onActivated(() => {
   void load().catch(() => undefined);
 });
 onDeactivated(() => {
-  switchFeedback.clear();
+  saveFeedback.clear();
   setGyroTelemetryInterest(telemetry, false);
   simulationSettings.value=null;simulationOpen.value=false;
   ++sourceProbePollToken;
@@ -1242,7 +1293,7 @@ onDeactivated(() => {
   gyroPresentation.setActive(false);
 });
 onBeforeUnmount(() => {
-  switchFeedback.clear();
+  saveFeedback.clear();
   setGyroTelemetryInterest(telemetry, false);
   ++sourceProbePollToken;
   gyroPresentation.dispose();
@@ -1358,7 +1409,7 @@ async function detectMotionSources(): Promise<void> {
         <UsbipUpgradeStatus errors-only />
         <div class="field gyro-preset-field">
           <span>使用预设</span>
-          <SegButton :model-value="preset" :options="presetOptions" full :disabled="removalBusy || gameLocked" :gp-row="1" @update:model-value="applyPreset" />
+          <SegButton :model-value="preset" :options="presetOptions" full :disabled="!loaded || removalBusy || gameLocked" :gp-row="1" :commit="applyPreset" />
         </div>
       </div>
     </section>
@@ -1399,7 +1450,7 @@ async function detectMotionSources(): Promise<void> {
           </label>
           <div class="field">
             <span>速度模式</span>
-            <SegButton v-model="velocityMode" :options="velocityModeOptions" full :disabled="controlsLocked" :gp-row="5" :gp-col-start="1" @update:model-value="markCustom" />
+            <SegButton :model-value="velocityMode" :options="velocityModeOptions" full :disabled="controlsLocked" :gp-row="5" :gp-col-start="1" :commit="(value, event) => commitPresetChoice('velocityMode', value, event)" />
           </div>
         </div>
         <Slider v-if="velocityMode === 'velocity'" v-model="velocityScale" label="变速倍率" :min="0.1" :max="5" :step="0.1" :value-text="velocityScale.toFixed(1)" :disabled="controlsLocked" :gp-row="6" :gp-col="0" @update:model-value="markCustom" />
@@ -1416,7 +1467,7 @@ async function detectMotionSources(): Promise<void> {
       <div class="gyro-workflow-section gyro-output-section">
         <h4>输出</h4>
         <div class="field-stack">
-          <div v-if="preset !== 'steam'" class="field"><span>输出到</span><SegButton v-model="outputStick" :options="stickOptions" full :disabled="controlsLocked" :gp-row="12" @update:model-value="markCustom" /></div>
+          <div v-if="preset !== 'steam'" class="field"><span>输出到</span><SegButton :model-value="outputStick" :options="stickOptions" full :disabled="controlsLocked" :gp-row="12" :commit="(value, event) => commitPresetChoice('outputStick', value, event)" /></div>
           <p v-else class="gyro-steam-output">Steam 体感输出</p>
         <Slider v-if="preset !== 'steam'" v-model="gyroWeight" label="陀螺仪权重【倍率】" :min="1" :max="3" :step="0.1" :value-text="gyroWeight.toFixed(1)" :disabled="controlsLocked" :gp-row="8" :gp-col="0" @update:model-value="markCustom" />
         </div>
@@ -1501,7 +1552,7 @@ async function detectMotionSources(): Promise<void> {
           <Dropdown v-model="outputShape" :options="outputShapeOptions" width="104px" :disabled="controlsLocked" :gp-row="27" :gp-col="0" @change="markCustom" />
         </div>
         </template>
-        <button type="button" class="reset-preset-btn" :disabled="controlsLocked" data-gp-row="28" data-gp-col="0" @click="resetGyroDefaults">重置此预设</button>
+        <button type="button" class="reset-preset-btn" :disabled="controlsLocked" data-gp-row="28" data-gp-col="0" data-key-feedback-own-cue @click="resetGyroDefaults">重置此预设</button>
       </div>
     </section>
 
