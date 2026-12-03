@@ -53,8 +53,16 @@ const mocks = {
     };
     export const shell={execute:async(p,args)=>{window.__fixture.executions.push({path:p,args});return !window.__fixture.failLaunch},open:async()=>{},run:async()=>({stdout:''})};
     export const dialog={openFile:async()=>window.__fixture.picked};
-    export const registry={read:async()=>96,write:async()=>true};
-    export const display={getModes:async()=>structuredClone(window.__fixture.displayState??{current:'fixture',modes:[{id:'fixture',width:1920,height:1080,refresh:60,orientation:0}]}),setMode:async(m,options)=>{const f=window.__fixture;(f.displayWrites??=[]).push({mode:JSON.parse(JSON.stringify(m)),options:JSON.parse(JSON.stringify(options))});const result=f.displayReply??{...m,ok:true,preferenceSaved:!f.failDisplayPreference,preferenceReason:'开机全局显示偏好未保存'};if(f.displayState)f.displayState.current=result.id;return JSON.parse(JSON.stringify(result));},setTopology:async()=>{}};
+    async function holdDisplay(port){const f=window.__fixture;if(f.displayHold===port)await new Promise(resolve=>{f.releaseDisplay=()=>{f.releaseDisplay=null;resolve();};});}
+    export const registry={read:async()=>window.__fixture.logPixels??96,write:async(root,path,name,value)=>{
+      const f=window.__fixture;(f.scaleWrites??=[]).push({root,path,name,value});await holdDisplay(name);
+      if(f.scaleRefusal===name)return false;if(name==='LogPixels')f.logPixels=value;return true;
+    }};
+    export const display={getModes:async()=>structuredClone(window.__fixture.displayState??{current:'fixture',modes:[{id:'fixture',width:1920,height:1080,refresh:60,orientation:0}]}),setMode:async(m,options)=>{
+      const f=window.__fixture;(f.displayWrites??=[]).push({mode:JSON.parse(JSON.stringify(m)),options:JSON.parse(JSON.stringify(options))});await holdDisplay('mode');
+      const result=f.displayReply??{...m,ok:true,changed:true,preferenceSaved:!f.failDisplayPreference,preferenceReason:'开机全局显示偏好未保存'};
+      if(f.displayState)f.displayState.current=result.id;return JSON.parse(JSON.stringify(result));
+    },setTopology:async topology=>{const f=window.__fixture;(f.topologyCalls??=[]).push(topology);await holdDisplay('topology');return !f.topologyRefused;}};
   `,
   '@/bridge/music': `
     import {ref} from 'vue';export const folder=ref(''),baseUrl=ref(''),tracks=ref([]),index=ref(0),playing=ref(false),mode=ref('order'),error=ref(''),currentName=ref(''),hasFolder=ref(false),volume=ref(1),muted=ref(false);
@@ -68,11 +76,12 @@ export async function summonGet(){return {enabled:true}};`,
 };
 const bundle = await build({
   stdin: { resolveDir: root, loader: 'ts', contents: `
-    import {createApp,h,KeepAlive,reactive} from 'vue';import Page from './src/views/QuickAppView.vue';import * as repository from './src/bridge/settingsRepository';import {getQuickAppFileIcon} from './src/bridge/quickAppFileIcons';window.__getQuickAppFileIcon=getQuickAppFileIcon;import {quickAppIconVariant} from './src/bridge/quickAppIcons';window.__repository=repository;window.__reactive=reactive;window.__quickAppIconVariant=quickAppIconVariant;window.__settingsFile=repository.SETTINGS_FILE;
+    import {createApp,h,KeepAlive,reactive,ref,nextTick} from 'vue';import Page from './src/views/QuickAppView.vue';import * as repository from './src/bridge/settingsRepository';import {getQuickAppFileIcon} from './src/bridge/quickAppFileIcons';window.__getQuickAppFileIcon=getQuickAppFileIcon;import {quickAppIconVariant} from './src/bridge/quickAppIcons';window.__repository=repository;window.__reactive=reactive;window.__quickAppIconVariant=quickAppIconVariant;window.__settingsFile=repository.SETTINGS_FILE;
     // Synthetic six-item fixture only: tests saved-list preservation, never used as product defaults.
     window.__fixture={apps:Array.from({length:6},(_,i)=>({name:'测试应用 '+(i+1),path:'C:/fixture/app'+(i+1)+'.exe',futureField:{keep:i}})),writes:[],executions:[],picked:null,iconResults:JSON.parse(sessionStorage.getItem('quick-app-test-icons')||'{}')};
     const savedDisk=sessionStorage.getItem('quick-app-test-disk');window.__fixture.files=savedDisk?JSON.parse(savedDisk):{[repository.SETTINGS_FILE]:JSON.stringify(repository.normalizeSettings({quickApps:{apps:window.__fixture.apps}}))};
-    let app;window.__mountPage=()=>{app=createApp({render:()=>h(KeepAlive,null,{default:()=>h(Page)})});app.mount('#app')};window.__remountPage=()=>{app.unmount();window.__mountPage()};window.__mountPage();
+    const showPage=ref(true);window.__showQuickPage=async show=>{showPage.value=show;await nextTick();};
+    let app;window.__mountPage=()=>{app=createApp({render:()=>h(KeepAlive,null,{default:()=>showPage.value?h(Page):null})});app.mount('#app')};window.__remountPage=()=>{app.unmount();window.__mountPage()};window.__mountPage();
     import {startGamepad} from './src/gamepad/engine';
     import {gamepadSerialPending} from './src/gamepad/serial';
     import {bindKeyFeedbackDocument} from './src/bridge/keyFeedback';
@@ -566,28 +575,82 @@ try {
   assert.equal(await page.evaluate(()=>window.__fixture.writes.length),0);
   cases.push('F5 reload re-derives source icons without persisting image data or modifying existing apps/unknown fields');
 
+  const displayInput=(action,stamp)=>page.evaluate(([action,stamp])=>window.__feedbackInput(action,stamp),[action,stamp]);
+  const displaySounds=()=>page.evaluate(()=>window.__sounds.map(item=>item.cue));
+  const clearDisplaySounds=()=>page.evaluate(()=>{window.__sounds.length=0;});
+  const heldDisplay=()=>page.waitForFunction(()=>typeof window.__fixture.releaseDisplay==='function');
+  const releaseDisplay=()=>page.evaluate(()=>{window.__fixture.displayHold=null;window.__fixture.releaseDisplay();});
+  const waitEnabled=async control=>{const label=await control.getAttribute('aria-label');await page.waitForFunction(label=>document.querySelector('[aria-label="'+label+'"]')?.disabled===false,label);};
+  const focused=control=>control.evaluate(el=>el===document.activeElement);
   for(const height of [720,800]){
     await page.setViewportSize({width:1280,height});
-    await page.evaluate(()=>{const f=window.__fixture;f.displayWrites=[];f.displayState={current:'1920x1080@60/0',known:true,modes:[{id:'1920x1080@60/0',width:1920,height:1080,refresh:60,orientation:0},{id:'1920x1080@120/0',width:1920,height:1080,refresh:120,orientation:0},{id:'1280x720@60/0',width:1280,height:720,refresh:60,orientation:0},{id:'1280x720@120/0',width:1280,height:720,refresh:120,orientation:0}]};window.__remountPage();});
+    await page.evaluate(()=>{const f=window.__fixture;Object.assign(f,{displayWrites:[],scaleWrites:[],topologyCalls:[],logPixels:96,failDisplayPreference:false,scaleRefusal:null,topologyRefused:false});f.displayState={current:'1920x1080@60/0',known:true,modes:[{id:'1920x1080@60/0',width:1920,height:1080,refresh:60,orientation:0},{id:'1920x1080@120/0',width:1920,height:1080,refresh:120,orientation:0},{id:'1280x720@60/0',width:1280,height:720,refresh:60,orientation:0},{id:'1280x720@120/0',width:1280,height:720,refresh:120,orientation:0}]};window.__remountPage();});
     const resolution=page.getByRole('button',{name:'当前显示器分辨率',exact:true}),refresh=page.getByRole('button',{name:'当前显示器刷新率',exact:true});
+    const scale=page.getByRole('button',{name:'Windows缩放和布局',exact:true});
+    const clone=page.getByRole('button',{name:/^复制/}),extend=page.getByRole('button',{name:/^扩展/});
     await resolution.waitFor();await page.waitForFunction(()=>document.querySelector('[aria-label="当前显示器分辨率"]')?.disabled===false);
-    await resolution.click();await page.getByRole('option',{name:'1280 × 720',exact:true}).click();await page.waitForFunction(()=>window.__fixture.displayWrites.length===1);
+    await refresh.focus();assert.deepEqual(await displayInput('nav-left'),['BasicNav']);assert.equal(await focused(resolution),true);
+    assert.deepEqual(await displayInput('nav-right'),['BasicNav']);assert.equal(await focused(refresh),true);
+    assert.deepEqual(await displayInput('nav-right'),['BasicNav']);assert.equal(await focused(scale),true);
+    assert.deepEqual(await displayInput('nav-left'),['BasicNav']);assert.equal(await focused(refresh),true);
+    assert.deepEqual(await displayInput('nav-left'),['BasicNav']);assert.equal(await focused(resolution),true);
+    assert.deepEqual(await displayInput('confirm'),['DefaultOk']);
+    assert.deepEqual(await displayInput('confirm'),[],'Same display mode neither saves nor confirms');
+    assert.equal(await page.evaluate(()=>window.__fixture.displayWrites.length),0);
+    assert.deepEqual(await displayInput('confirm'),['DefaultOk']);
+    assert.deepEqual(await displayInput('nav-up'),['BasicNav']);
+    assert.equal(await focused(page.getByRole('option',{name:'1280 × 720',exact:true})),true);
+    await page.evaluate(()=>window.__fixture.displayHold='mode');
+    assert.deepEqual(await displayInput('confirm'),[]);await heldDisplay();assert.deepEqual(await displaySounds(),[]);
+    assert.equal(await refresh.isDisabled(),true);assert.equal(await clone.isDisabled(),true);
+    await releaseDisplay();await waitEnabled(resolution);
     await page.waitForFunction(()=>document.querySelector('.ok-bar')?.textContent.includes('1280'));
+    await page.waitForFunction(()=>window.__sounds.length===1);assert.deepEqual(await displaySounds(),['DefaultOk']);
     assert.deepEqual(await page.evaluate(()=>window.__fixture.displayWrites.at(-1).options),{fields:['resolution'],keepResolution:false});
-    await refresh.click();await page.getByRole('option',{name:'120Hz',exact:true}).click();await page.waitForFunction(()=>window.__fixture.displayWrites.length===2);
+    await refresh.click();await clearDisplaySounds();await page.getByRole('option',{name:'120Hz',exact:true}).click();await waitEnabled(refresh);
+    await page.waitForFunction(()=>window.__sounds.length===1);assert.deepEqual(await displaySounds(),['DefaultOk']);
     assert.deepEqual(await page.evaluate(()=>window.__fixture.displayWrites.at(-1).options),{fields:['hz'],keepResolution:true});
-    await page.evaluate(()=>window.__fixture.failDisplayPreference=true);await refresh.click();await page.getByRole('option',{name:'60Hz',exact:true}).click();
+    await page.evaluate(()=>window.__fixture.failDisplayPreference=true);await refresh.click();await clearDisplaySounds();await page.getByRole('option',{name:'60Hz',exact:true}).click();
     await page.waitForFunction(()=>document.querySelector('.err-bar')?.textContent.includes('开机全局显示偏好未保存'));
+    assert.deepEqual(await displaySounds(),[]);
     assert.match(await resolution.textContent(),/1280/);assert.match(await refresh.textContent(),/60Hz/);
     await page.evaluate(()=>{const f=window.__fixture;f.failDisplayPreference=false;f.displayReply={id:'1280x720@120/0',width:1920,height:1080,refresh:120,orientation:0,ok:true};});
-    await refresh.click();await page.getByRole('option',{name:'120Hz',exact:true}).click();
+    await refresh.click();await clearDisplaySounds();await page.getByRole('option',{name:'120Hz',exact:true}).click();
     await page.waitForFunction(()=>document.querySelector('.err-bar')?.textContent.includes('实际回读尚未确认'));
     assert.equal(await page.locator('.ok-bar').count(),0,'old success message survived an unconfirmed display request');
+    assert.deepEqual(await displaySounds(),[]);
+
+    await scale.focus();assert.deepEqual(await displayInput('confirm'),['DefaultOk']);
+    assert.deepEqual(await displayInput('nav-down'),['BasicNav']);
+    await page.evaluate(()=>Object.assign(window.__fixture,{displayHold:'Win8DpiScaling',scaleRefusal:'Win8DpiScaling'}));
+    assert.deepEqual(await displayInput('confirm'),[]);await heldDisplay();await releaseDisplay();await waitEnabled(scale);
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.scaleWrites.map(w=>w.name)),['Win8DpiScaling']);
+    assert.match(await scale.innerText(),/100%/);assert.deepEqual(await displaySounds(),[]);
+    await scale.click();await clearDisplaySounds();
+    await page.evaluate(()=>Object.assign(window.__fixture,{displayHold:'LogPixels',scaleRefusal:null}));
+    await page.getByRole('option',{name:'125%',exact:true}).click();await heldDisplay();assert.deepEqual(await displaySounds(),[]);
+    await releaseDisplay();await waitEnabled(scale);await page.waitForFunction(()=>window.__sounds.length===1);
+    assert.deepEqual(await displaySounds(),['DefaultOk']);
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.scaleWrites.map(w=>[w.name,w.value])),[['Win8DpiScaling',1],['Win8DpiScaling',1],['LogPixels',120]]);
+
+    await clone.focus();assert.deepEqual(await displayInput('nav-right'),['BasicNav']);assert.equal(await focused(extend),true);
+    assert.deepEqual(await displayInput('nav-left'),['BasicNav']);assert.equal(await focused(clone),true);
+    await page.evaluate(()=>Object.assign(window.__fixture,{displayHold:'topology',topologyRefused:true}));
+    assert.deepEqual(await displayInput('confirm'),[]);await heldDisplay();await releaseDisplay();
+    await page.getByText(/系统未确认接收切换请求/).waitFor();assert.deepEqual(await displaySounds(),[]);
+    await clone.focus();await page.evaluate(()=>Object.assign(window.__fixture,{displayHold:'topology',topologyRefused:false}));
+    assert.deepEqual(await displayInput('confirm'),[]);await heldDisplay();await releaseDisplay();
+    await page.getByText(/已请求切换显示器模式：复制/).waitFor();assert.deepEqual(await displaySounds(),['DefaultOk']);
+    await clone.focus();await page.evaluate(()=>window.__fixture.displayHold='topology');
+    assert.deepEqual(await displayInput('confirm'),[]);await heldDisplay();
+    await page.evaluate(async()=>{await window.__showQuickPage(false);await window.__showQuickPage(true);});
+    await releaseDisplay();await page.locator('.topology-btn.on:enabled').waitFor();assert.deepEqual(await displaySounds(),[]);
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.topologyCalls),['clone','clone','clone']);
     await page.evaluate(()=>{const f=window.__fixture;delete f.displayReply;f.displayState.current='';f.displayState.known=false;window.__remountPage();});
     await resolution.waitFor();await page.locator('.launch-card').first().waitFor();
     assert.equal(await resolution.isDisabled(),true);
     assert.doesNotMatch(await resolution.textContent(),/1280|1920/);assert.equal(await refresh.isDisabled(),true);
-    cases.push('Display selectors preserve explicit fields and separate actual/partial/unknown receipts at 1280x'+height);
+    cases.push('Display direction/return, mode readbacks, two registry writes, Shell dispatch and retired feedback at 1280x'+height);
   }
   assert.deepEqual(errors, []);
   const sourceChanges=Object.entries(sourceHashes).filter(([file,before])=>createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')!==before).map(([file])=>file);assert.deepEqual(sourceChanges,[]);

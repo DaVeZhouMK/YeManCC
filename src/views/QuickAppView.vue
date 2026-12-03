@@ -404,7 +404,7 @@ const displayTopologyOptions: Array<{ value: DisplayTopology; label: string; det
   { value: 'extend', label: '扩展', detail: '扩展桌面到两个屏幕' },
 ];
 
-async function refreshScale() {
+async function readScale() {
   try {
     const v = await registry.read('HKCU', 'Control Panel\\Desktop', 'LogPixels');
     const raw = Number(v) || 96;
@@ -416,45 +416,71 @@ async function refreshScale() {
   }
 }
 
-async function applyScale(value: string | number) {
+async function refreshScale() {
+  if (scaleBusy.value) return;
+  scaleBusy.value = true;
+  try { await readScale(); }
+  finally { scaleBusy.value = false; }
+}
+
+async function applyScale(value: string | number, accepted: () => void) {
   const pct = Number(value);
-  if (!scaleOptions.some((option) => option.value === pct)) return;
+  if (scaleBusy.value || pct === scalePct.value || !scaleOptions.some((option) => option.value === pct)) return;
+  const epoch = quickPageEpoch;
+  let saved = false;
   scaleBusy.value = true;
   errMsg.value = '';
+  statusMsg.value = '';
   try {
-    const ok = await registry.write('HKCU', 'Control Panel\\Desktop', 'LogPixels', Math.round(pct * 96 / 100));
-    if (!ok) throw new Error('注册表写入失败');
-    await registry.write('HKCU', 'Control Panel\\Desktop', 'Win8DpiScaling', 1);
+    // Do not change the selected value if the DPI enable flag cannot be saved.
+    const enabled = await registry.write('HKCU', 'Control Panel\\Desktop', 'Win8DpiScaling', 1);
+    if (enabled !== true || await registry.write('HKCU', 'Control Panel\\Desktop', 'LogPixels', Math.round(pct * 96 / 100)) !== true)
+      throw new Error('注册表写入未确认');
     scalePct.value = pct;
+    saved = true;
     statusMsg.value = `Windows缩放已设置为 ${pct}%，注销或重启后完全生效`;
   } catch (e) {
     errMsg.value = 'Windows缩放设置失败：' + (e as Error).message;
-    await refreshScale();
+    await readScale();
   } finally {
     scaleBusy.value = false;
   }
+  if (saved) {
+    await nextTick();
+    if (quickPageActive && epoch === quickPageEpoch && !scaleBusy.value && scalePct.value === pct) accepted();
+  }
 }
 
-async function refreshDisplayModes() {
-  displayBusy.value = true;
+async function readDisplayModes() {
   try {
     const r = await display.getModes();
     displayModes.value = Array.isArray(r.modes) ? r.modes : [];
     displayCurrent.value = r.current || '';
   } catch (e) {
     errMsg.value = '读取当前显示器分辨率失败：' + (e as Error).message;
+  }
+}
+
+async function refreshDisplayModes() {
+  if (displayBusy.value) return;
+  displayBusy.value = true;
+  try {
+    await readDisplayModes();
   } finally {
     displayBusy.value = false;
   }
 }
 
-async function applyDisplayMode(selected: DisplayMode | null, fields: readonly ('resolution' | 'hz')[] = ['resolution', 'hz']) {
-  if (!selected) return;
+async function applyDisplayMode(selected: DisplayMode | null, fields: readonly ('resolution' | 'hz')[], accepted: () => void) {
+  if (!selected || displayBusy.value) return;
   const current = currentDisplayMode.value;
   if (!current || selected.orientation !== current.orientation) {
     errMsg.value = '当前屏幕方向未确认或已变化';
     return;
   }
+  if (selected.id === current.id) return;
+  const epoch = quickPageEpoch;
+  let saved = false;
   displayBusy.value = true;
   errMsg.value = '';
   try {
@@ -464,33 +490,43 @@ async function applyDisplayMode(selected: DisplayMode | null, fields: readonly (
       throw new Error('当前显示器实际回读尚未确认');
     displayCurrent.value = applied.id;
     statusMsg.value = `已切换当前显示器：${applied.width} × ${applied.height} · ${applied.refresh}Hz`;
-    if (applied.preferenceSaved === false) errMsg.value = applied.preferenceReason || '显示模式已生效，但开机全局偏好未保存';
+    if (applied.preferenceSaved !== true) errMsg.value = applied.preferenceReason || '显示模式已生效，但开机全局偏好未保存';
+    saved = applied.changed === true && applied.preferenceSaved === true;
   } catch (e) {
     errMsg.value = '分辨率切换失败：' + (e as Error).message;
-    await refreshDisplayModes();
+    await readDisplayModes();
   } finally {
     displayBusy.value = false;
   }
+  if (saved) {
+    await nextTick();
+    if (quickPageActive && epoch === quickPageEpoch && !displayBusy.value && displayCurrent.value === selected.id) accepted();
+  }
 }
 
-async function applyDisplayResolution(value: string | number) {
-  await applyDisplayMode(modeForResolution(String(value)), ['resolution']);
+function applyDisplayResolution(value: string | number, accepted: () => void) {
+  return applyDisplayMode(modeForResolution(String(value)), ['resolution'], accepted);
 }
 
-async function applyDisplayRefresh(value: string | number) {
+function applyDisplayRefresh(value: string | number, accepted: () => void) {
   const refresh = Number(value);
   if (!Number.isFinite(refresh)) return;
-  await applyDisplayMode(modeForRefresh(refresh), ['hz']);
+  return applyDisplayMode(modeForRefresh(refresh), ['hz'], accepted);
 }
 
-async function applyDisplayTopology(topology: DisplayTopology) {
+async function applyDisplayTopology(topology: DisplayTopology, event: MouseEvent) {
+  if (displayBusy.value) return;
+  const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event), target = event.currentTarget as HTMLElement;
   displayBusy.value = true;
   errMsg.value = '';
+  statusMsg.value = '';
   try {
-    await display.setTopology(topology);
+    if (await display.setTopology(topology) !== true) throw new Error('系统未确认接收切换请求');
     displayTopology.value = topology;
     const label = displayTopologyOptions.find((o) => o.value === topology)?.label || topology;
-    statusMsg.value = `已切换显示器模式：${label}`;
+    statusMsg.value = `已请求切换显示器模式：${label}`;
+    if (quickPageActive && epoch === quickPageEpoch && origin && target.getClientRects().length && getComputedStyle(target).visibility === 'visible')
+      sendKeyFeedback('DefaultOk', target, origin);
   } catch (e) {
     errMsg.value = '显示器切换失败：' + (e as Error).message;
   } finally {
@@ -1227,15 +1263,15 @@ onUnmounted(() => {
         <div class="display-row">
           <div class="display-control display-control-resolution">
             <span class="display-control-label">分辨率</span>
-            <Dropdown :model-value="displayResolution" :options="displayResolutionOptions" :disabled="displayBusy || displayResolutionOptions.length === 0" color="accent" aria-label="当前显示器分辨率" @change="applyDisplayResolution" />
+            <Dropdown :model-value="displayResolution" :options="displayResolutionOptions" :disabled="displayBusy || displayResolutionOptions.length === 0" color="accent" aria-label="当前显示器分辨率" :commit="applyDisplayResolution" />
           </div>
           <div class="display-control display-control-refresh">
             <span class="display-control-label">刷新率 (hz)</span>
-            <Dropdown :model-value="displayRefresh" :options="displayRefreshOptions" :disabled="displayBusy || displayRefreshOptions.length === 0" color="accent" aria-label="当前显示器刷新率" @change="applyDisplayRefresh" />
+            <Dropdown :model-value="displayRefresh" :options="displayRefreshOptions" :disabled="displayBusy || displayRefreshOptions.length === 0" color="accent" aria-label="当前显示器刷新率" :commit="applyDisplayRefresh" />
           </div>
           <div class="display-control display-control-scale">
             <span class="display-control-label">缩放和布局</span>
-            <Dropdown :model-value="scalePct" :options="scaleOptions" :disabled="scaleBusy" color="accent" aria-label="Windows缩放和布局" @change="applyScale" />
+            <Dropdown :model-value="scalePct" :options="scaleOptions" :disabled="scaleBusy" color="accent" aria-label="Windows缩放和布局" :commit="applyScale" />
           </div>
         </div>
         <span class="quick-sub display-tip">只调整本程序所在显示器，支持横屏/竖屏模式</span>
@@ -1246,7 +1282,7 @@ onUnmounted(() => {
           <span class="sub-title"><InlineIcon name="monitor" /> 多显示器切换</span>
         </div>
         <div class="topology-grid">
-          <button v-for="option in displayTopologyOptions" :key="option.value" class="topology-btn" :class="{ on: displayTopology === option.value }" :disabled="displayBusy" @click="applyDisplayTopology(option.value)">
+          <button v-for="option in displayTopologyOptions" :key="option.value" class="topology-btn" :class="{ on: displayTopology === option.value }" :disabled="displayBusy" data-key-feedback-own-cue @click="applyDisplayTopology(option.value, $event)">
             <strong>{{ option.label }}</strong><small>{{ option.detail }}</small>
           </button>
         </div>
