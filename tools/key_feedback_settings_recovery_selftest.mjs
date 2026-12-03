@@ -32,7 +32,10 @@ const native = read('native/main.cpp');
 const asyncRouting = native.slice(native.indexOf('static bool ipc_cmd_async('), native.indexOf('\n}', native.indexOf('static bool ipc_cmd_async(')));
 assert.ok(asyncRouting.includes('lvl2.count(cmd)') && !asyncRouting.includes('window.renderReady'));
 assert.match(native, /if \(identifier == g_keyFeedbackDocument \|\| identifier != std::to_string\(g_gyroTelemetryDocument\)\) return;/);
-assert.match(native, /if\(event==KeyFeedbackEvent::Settings\) keyFeedbackApplySettings\(\*data\);/);
+assert.match(native, /currentPayload\(req, bound \? g_keyFeedbackDocument : std::to_string\(g_gyroTelemetryDocument\)\)/);
+assert.match(native, /g_keyFeedbackSettingsOrder\.offer\(\*policy, bound,/);
+assert.match(native, /g_keyFeedbackSettingsOrder\.bind\(policy != receipt\.end\(\) \? &\*policy : nullptr,/);
+assert.match(native, /g_keyFeedbackDocument\.clear\(\);\s+g_keyFeedbackSettingsOrder\.retire\(\);/);
 
 const documentId = '9007199254741001';
 const policy = { sound: true, volume: 40, soundIntensity: 1, vibration: true, intensity: 1 };
@@ -54,23 +57,27 @@ const renderer = vue.createRenderer({
 });
 const find = (node, label) => node.props['aria-label'] === label ? node : node.children.map(child => find(child, label)).find(Boolean);
 
-function fixture({ boot = 'fallback', degraded = false, dropReady = false, priorCommit, diskBase = 43 } = {}) {
+function fixture({ boot = 'fallback', degraded = false, dropReady = false, holdSettings = false, priorCommit, diskBase = 43 } = {}) {
   const posted = [], errors = [];
   const firstRead = deferred(), panelReads = [];
   const readyPost = deferred();
   let disk = { ...policy }, status = 'ready', writes = 0, failWrite = false;
   const modeConfig = (status, value) => status === 'ready' ? { policy: { ...value }, baseVibration: diskBase } : null;
   let receive, receiptId, boundDocument, nativePolicy, nativeBase = priorCommit;
+  let pendingPolicy, revision = 0;
   let bootReads = 0;
   const document = { addEventListener() {}, querySelector: () => ({ firstElementChild: {} }), getElementById: () => null };
-  const applyPolicy = ({ baseVibration, ...value }) => {
+  const applyPolicy = ({ baseVibration, revision: _, ...value }) => {
     if (!baseline && nativeBase === undefined) nativeBase = baseVibration;
     nativePolicy = value;
   };
   const acceptReceipt = receipt => {
     if (receipt?.documentNavigationId !== documentId || boundDocument === documentId) return;
     if (receipt.keyFeedbackBaseVibration !== undefined) nativeBase = receipt.keyFeedbackBaseVibration;
-    applyPolicy(receipt.keyFeedback);
+    const selected = pendingPolicy && revision > (receipt.keyFeedback.revision ?? 0) ? pendingPolicy : receipt.keyFeedback;
+    revision = selected.revision ?? 0;
+    applyPolicy(selected);
+    pendingPolicy = undefined;
     boundDocument = documentId;
   };
   const reply = (id, result) => receive({ data: { id, result } });
@@ -85,12 +92,20 @@ function fixture({ boot = 'fallback', degraded = false, dropReady = false, prior
         if (!dropReady) acceptReceipt(wire.args);
         readyPost.resolve();
       }
-      if (wire.event === 'keyFeedback.settings' && wire.data.document === boundDocument) {
-        const { document: _, ...value } = wire.data;
-        applyPolicy(value);
-      }
+      if (wire.event === 'keyFeedback.settings' && !holdSettings) receiveSettings(wire.data);
     },
   } } };
+  function receiveSettings({ document, ...value }) {
+    if (baseline) {
+      if (document === boundDocument) applyPolicy(value);
+      return;
+    }
+    if (document !== documentId || !Number.isSafeInteger(value.revision) || value.revision <= revision ||
+      typeof value.sound !== 'boolean' || !Number.isInteger(value.volume) || value.volume < 0 || value.volume > 130) return;
+    revision = value.revision;
+    if (boundDocument) applyPolicy(value);
+    else pendingPolicy = value;
+  }
   const load = (factory, imports = {}) => {
     const module = { exports: {} };
     factory(name => { assert.ok(Object.hasOwn(imports, name), name); return imports[name]; }, module, module.exports, window, document);
@@ -159,6 +174,8 @@ function fixture({ boot = 'fallback', degraded = false, dropReady = false, prior
     },
     ack() { reply(receiptId, { ok: true }); },
     dropAck() { ipc.rejectAllPending('lost render-ready reply'); },
+    sample() { return structuredClone(window.__YMCC_STARTUP_READY__); },
+    receiveSettings,
     probe(receipt = structuredClone(window.__YMCC_STARTUP_READY__)) { acceptReceipt(receipt); },
   };
 }
@@ -173,6 +190,7 @@ for (const mode of ['fallback', 'rejected']) {
     assert.equal(f.posted.find(item => item.cmd === 'window.renderReady').args.keyFeedback.baseVibration, undefined);
   }
   f.mount(); await f.readPanel();
+  f.receiveSettings({ ...f.events[0].data, document: '123', revision: 100, volume: 88 });
   assert.deepEqual(f.posted.map(item => item.cmd ?? item.event), ['window.renderContext', 'window.renderReady', 'keyFeedback.settings'],
     'a verified Settings mount must publish once after the initial muted receipt, even with its reply pending');
   assert.deepEqual(f.current, { sound: true, volume: 40, vibration: true, intensity: 1 });
@@ -206,6 +224,40 @@ for (const mode of ['fallback', 'rejected']) {
   f.probe();
   assert.equal(f.current.sound, true); // A probe sampled after readback sees the recovered policy.
   assert.equal(f.base, 43);
+  f.dropAck(); await f.run;
+}
+
+{
+  const f = fixture({ dropReady: true, holdSettings: true });
+  f.boot(); await f.readyPost;
+  f.mount(); await f.readPanel();
+  f.setFailWrite(true); await f.choose(sound, -1);
+  assert.equal(f.events.length, 2);
+  f.receiveSettings(f.events[0].data);
+  f.probe(); // This time the probe sampled the newer Off before its message was delivered.
+  assert.equal(f.current.sound, false);
+  f.receiveSettings(f.events[0].data);
+  f.receiveSettings(f.events[1].data);
+  assert.equal(f.current.sound, false, 'old and duplicate events cannot undo the policy from a newer probe');
+  assert.equal(f.base, 43);
+  f.dropAck(); await f.run;
+}
+
+for (const turnOff of [false, true]) {
+  const f = fixture({ dropReady: true });
+  f.boot(); await f.readyPost;
+  const staleSample = f.sample(); // ExecuteScript reads the muted receipt before panel recovery.
+  f.mount(); await f.readPanel();
+  if (turnOff) {
+    f.setFailWrite(true);
+    await f.choose(sound, -1);
+    assert.equal(f.disk.sound, true);
+  }
+  assert.equal(f.current, undefined, 'settings must not enable output before document binding');
+  f.probe(staleSample);
+  assert.deepEqual(f.current, { sound: !turnOff, volume: 40, vibration: true, intensity: 1 },
+    'a delayed probe must bind the latest valid settings, including a newer fail-closed Off');
+  assert.equal(f.base, 43, 'later settings without a baseline keep the recovered baseline');
   f.dropAck(); await f.run;
 }
 
@@ -257,4 +309,4 @@ for (const controls of [{ priorCommit: 19 }, { diskBase: 0 }]) {
   f.ack(); await f.run;
 }
 
-console.log('KEY_FEEDBACK_SETTINGS_RECOVERY_PASS (10 cases; real Vue, startup and IPC; in-memory settings and Native guard model)');
+console.log('KEY_FEEDBACK_SETTINGS_RECOVERY_PASS (13 cases; real Vue, startup and IPC; in-memory settings and Native guard model)');

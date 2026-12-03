@@ -1,6 +1,7 @@
 #pragma once
 #include <charconv>
 #include <string_view>
+#include <utility>
 #include <json.hpp>
 #include "sleep_power_state.h"
 
@@ -81,6 +82,48 @@ inline bool matchesNonzeroId(const nlohmann::json& value, std::uint64_t expected
     const auto parsed=std::from_chars(stamp.data(),end,number);
     return parsed.ec==std::errc{} && parsed.ptr==end && number==expected;
 }
+
+// UI-thread only. A settings event may beat the render probe callback, but
+// it must not enable output until the current document is bound.
+class SettingsOrder {
+public:
+    template<class Apply>
+    void offer(const nlohmann::json& policy, bool bound, int maxVolume, Apply apply) {
+        const auto next = revision(policy);
+        if (next <= revision_) return;
+        const auto sound = policy.find("sound"), volume = policy.find("volume");
+        if (sound == policy.end() || !sound->is_boolean() || volume == policy.end() || !volume->is_number_integer()) return;
+        const auto level = volume->get<std::int64_t>();
+        if (level < 0 || level > maxVolume) return;
+        if (bound) apply(policy);
+        else pending_ = policy;
+        revision_ = next;
+    }
+
+    template<class Apply>
+    void bind(const nlohmann::json* receipt, Apply apply) {
+        auto pending = std::exchange(pending_, nlohmann::json());
+        if (!pending.is_null() && (!receipt || revision(*receipt) < revision_)) {
+            apply(pending);
+        } else if (receipt) {
+            apply(*receipt);
+            revision_ = revision(*receipt);
+        }
+    }
+
+    void retire() {
+        pending_ = nullptr;
+        revision_ = 0;
+    }
+
+private:
+    static std::uint64_t revision(const nlohmann::json& policy) {
+        const auto field = policy.find("revision");
+        return field != policy.end() && field->is_number_unsigned() ? field->get<std::uint64_t>() : 0;
+    }
+    nlohmann::json pending_;
+    std::uint64_t revision_ = 0;
+};
 
 inline bool matchesPresentation(const nlohmann::json& payload, bool mainVisible, std::uint64_t overlaySession) {
     const auto overlay=payload.find("overlay");

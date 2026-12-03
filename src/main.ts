@@ -202,7 +202,7 @@ async function signalInitialRenderReady(): Promise<void> {
       routeStatus: contentReady ? 'route-ready' : 'route-degraded',
       fallbackVisible: !!document.getElementById('yemancc-route-fallback'),
       routeEpoch,
-      keyFeedback: keyFeedbackOutputSettings(startupPolicy, feedbackConfig?.baseVibration),
+      keyFeedback: { ...keyFeedbackOutputSettings(startupPolicy, feedbackConfig?.baseVibration), revision: 0 },
     };
     const startupWindow = window as Window & { __YMCC_STARTUP_READY__?: typeof receipt };
     startupWindow.__YMCC_STARTUP_READY__ = receipt;
@@ -213,11 +213,7 @@ async function signalInitialRenderReady(): Promise<void> {
     if (context.documentNavigationId && context.documentNavigationId !== '0') {
       bindKeyFeedbackDocument(context.documentNavigationId, startupPolicy, context.keyFeedbackWindowEpoch, {
         contentReady, recoverable: contentReady && !feedbackConfig, baseVibration: feedbackConfig?.baseVibration,
-        updatePolicy: policy => {
-          const base = policy.baseVibration ?? startupWindow.__YMCC_STARTUP_READY__?.keyFeedback.baseVibration;
-          startupWindow.__YMCC_STARTUP_READY__ = { ...receipt,
-            keyFeedback: base === undefined ? policy : { ...policy, baseVibration: base } };
-        },
+        updatePolicy: policy => { startupWindow.__YMCC_STARTUP_READY__ = { ...receipt, keyFeedback: policy }; },
       });
     }
     await invoke('window.renderReady', startupWindow.__YMCC_STARTUP_READY__, { timeoutMs: 1500 });

@@ -41,8 +41,10 @@ let soundAllowed = false;
 let vibrationAllowed = false;
 let startupReadbackPending = false;
 let unboundPolicy: { settings: KeyFeedbackSettings; edited: boolean; baseVibration?: number } | undefined;
-type FeedbackOutputPolicy = ReturnType<typeof keyFeedbackOutputSettings>;
+type FeedbackOutputPolicy = ReturnType<typeof keyFeedbackOutputSettings> & { revision: number };
 let updateRenderPolicy: ((policy: FeedbackOutputPolicy) => void) | undefined;
+let feedbackRevision = 0;
+let feedbackBaseVibration: number | undefined;
 export type KeyFeedbackScope = readonly [...SharedPowerWriteScope, overlay: string, presentation: number, windowEpoch: string];
 let overlaySession = '';
 let presentation = 0;
@@ -82,7 +84,7 @@ export function recoverKeyFeedbackStartupPolicy(settings: KeyFeedbackSettings, b
 export function bindKeyFeedbackDocument(documentId: string, settings: KeyFeedbackSettings, ordinaryWindowEpoch?: string,
   startup?: { contentReady: boolean; recoverable: boolean; baseVibration?: number;
     updatePolicy: (policy: FeedbackOutputPolicy) => void }): void {
-  if (feedbackDocument !== documentId) ++presentation;
+  if (feedbackDocument !== documentId) { ++presentation; feedbackRevision = 0; }
   feedbackDocument = documentId;
   observeWindowEpoch(ordinaryWindowEpoch);
   updateRenderPolicy = startup?.updatePolicy;
@@ -91,7 +93,8 @@ export function bindKeyFeedbackDocument(documentId: string, settings: KeyFeedbac
   unboundPolicy = undefined;
   const policy = buffered?.settings ?? settings;
   publishKeyFeedbackSettings(policy, false);
-  updateRenderPolicy?.(keyFeedbackOutputSettings(policy, startup?.baseVibration ?? buffered?.baseVibration));
+  feedbackBaseVibration = startup?.baseVibration ?? buffered?.baseVibration;
+  updateRenderPolicy?.({ ...keyFeedbackOutputSettings(policy, feedbackBaseVibration), revision: feedbackRevision });
 }
 
 export function publishKeyFeedbackSettings(settings: KeyFeedbackSettings, notifyNative = true, baseVibration?: number): void {
@@ -107,7 +110,8 @@ export function publishKeyFeedbackSettings(settings: KeyFeedbackSettings, notify
   soundAllowed = allowSound;
   vibrationAllowed = !!feedbackDocument && settings.vibration;
   if (notifyNative && feedbackDocument) {
-    const policy = keyFeedbackOutputSettings(settings, baseVibration);
+    feedbackBaseVibration = baseVibration ?? feedbackBaseVibration;
+    const policy = { ...keyFeedbackOutputSettings(settings, feedbackBaseVibration), revision: ++feedbackRevision };
     updateRenderPolicy?.(policy);
     emitNativeEvent('keyFeedback.settings', { ...policy, document: feedbackDocument });
   }

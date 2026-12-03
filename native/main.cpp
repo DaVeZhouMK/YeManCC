@@ -79122,6 +79122,7 @@ static void keyFeedbackPresentation(bool visible, const ymcc::sleeppower::Shared
     else keyFeedbackOwner().cancel();
 }
 static std::string g_keyFeedbackDocument;
+static ymcc::keyfeedback::SettingsOrder g_keyFeedbackSettingsOrder;
 // Ordered configuration changes only; the controller still reads the atomic strength.
 static std::mutex g_keyFeedbackVibrationMutex;
 static ymcc::keyfeedback::VibrationPolicy g_keyFeedbackVibration;
@@ -79166,7 +79167,8 @@ static void keyFeedbackApplyRenderReceipt(const json& receipt) {
     const auto& identifier = document->get_ref<const std::string&>();
     if (identifier == g_keyFeedbackDocument || identifier != std::to_string(g_gyroTelemetryDocument)) return;
 
-    if (const auto policy = receipt.find("keyFeedback"); policy != receipt.end()) keyFeedbackApplySettings(*policy);
+    const auto policy = receipt.find("keyFeedback");
+    g_keyFeedbackSettingsOrder.bind(policy != receipt.end() ? &*policy : nullptr, keyFeedbackApplySettings);
     g_keyFeedbackDocument = identifier;
 }
 static void keyFeedbackAcceptConfirm(const json& data) {
@@ -80320,10 +80322,16 @@ static void ipc_dispatch(ICoreWebView2* sourceView, LPCWSTR raw) {
         using KeyFeedbackEvent=ymcc::keyfeedback::Event;
         if(const auto event=ymcc::keyfeedback::eventKind(req);event!=KeyFeedbackEvent::None) {
             if (!sourceView || sourceView!=g_view.Get()) return;
+            if (event==KeyFeedbackEvent::Settings) {
+                if (!g_gyroTelemetryDocument) return;
+                const bool bound = !g_keyFeedbackDocument.empty();
+                const auto* policy = ymcc::keyfeedback::currentPayload(req, bound ? g_keyFeedbackDocument : std::to_string(g_gyroTelemetryDocument));
+                if (policy) g_keyFeedbackSettingsOrder.offer(*policy, bound, ymcc::keyfeedback::maxPlaybackVolume, keyFeedbackApplySettings);
+                return;
+            }
             const auto* data=ymcc::keyfeedback::currentPayload(req,g_keyFeedbackDocument);
             if(!data) return;
-            if(event==KeyFeedbackEvent::Settings) keyFeedbackApplySettings(*data);
-            else if(event==KeyFeedbackEvent::Confirm) keyFeedbackAcceptConfirm(*data);
+            if(event==KeyFeedbackEvent::Confirm) keyFeedbackAcceptConfirm(*data);
             else if(g_keyFeedbackSoundEnabled.load(std::memory_order_acquire) && keyFeedbackPresentationMatches(*data)) {
                 const auto cue=data->find("cue");
                 ymcc::sleeppower::SharedPowerV1 power;
@@ -104638,6 +104646,7 @@ static void setupWebView(ICoreWebView2Controller* ctrl, unsigned long long gener
                 if (g_controllerEditorWidth.active()) endControllerEditorWidth(g_controllerEditorWidth.owner);
                 resetGyroTelemetryInterest(document);
                 g_keyFeedbackDocument.clear();
+                g_keyFeedbackSettingsOrder.retire();
                 keyFeedbackRevokeConfirm();
                 keyFeedbackRetireVibrationDocument();
                 g_keyFeedbackSoundEnabled.store(false,std::memory_order_release);
