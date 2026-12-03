@@ -30,6 +30,8 @@ for (const handler of ['onLaunchLs', 'onOptiScalerCurrent', 'onSpeedApply', 'onS
 }
 const styles = [];
 const mocks = {
+  'feedback-output': `export function emitNativeEvent(name,value){if(name==='keyFeedback.sound')window.__sounds.push(value);}`,
+  'feedback-power': `export const getSharedPowerLifecycle=()=>({});export const sharedPowerWriteScope=()=>[3,2,10];`,
   '@/bridge/quickapp': `
     export const LS_PRIMARY='C:/fixture/LS.exe',OPTISCALER_CLIENT_DIR='C:/fixture/OPT',OPTISCALER_CLIENT_EXE='OPT.exe',OPTISCALER_CLIENT_URL='about:blank';
     export const getLosslessGameState=async()=>({enabled:false}),setLosslessScalingEnabled=async()=>({notice:'fixture'}),oneClickOptiScaler=async()=>{},dirnameOf=p=>p.slice(0,p.lastIndexOf('/')),
@@ -45,7 +47,7 @@ const mocks = {
       try{if(f.holdIconPaths?.includes(p))await new Promise(r=>(f.releaseIcons??={})[p]=r);if(f.failIconPaths?.includes(p))throw Error('mock icon read denied');return f.iconResults?.[p]??null;}finally{f.activeIcons--;}
     },exists:async(p)=>Object.hasOwn(window.__fixture.files,p),readTextFile:async(p)=>{if((window.__fixture.failRead&&p===window.__settingsFile)||window.__fixture.readDeniedPaths?.includes(p))throw Error('mock read denied');if(!Object.hasOwn(window.__fixture.files,p))throw Error('ENOENT '+p);return window.__fixture.files[p]},rename:async(a,b)=>{window.__fixture.files[b]=window.__fixture.files[a];delete window.__fixture.files[a];return true}};
     export const settingsStore={write:async(p,content)=>{const f=window.__fixture;if(f.holdSave)await new Promise(r=>f.releaseSave=r);if(f.failSave)return false;const doc=JSON.parse(content);if(f.files[p]){try{JSON.parse(f.files[p]);f.files[p+'.bak']=f.files[p];}catch{f.files[p+'.corrupt-fixture']=f.files[p];}}f.files[p]=content;sessionStorage.setItem('quick-app-test-disk',JSON.stringify(f.files));f.apps=doc.quickApps.apps;f.writes.push(doc);return true}};
-    export const shell={execute:async(p,args)=>{window.__fixture.executions.push({path:p,args})},open:async()=>{},run:async()=>({stdout:''})};
+    export const shell={execute:async(p,args)=>{window.__fixture.executions.push({path:p,args});return !window.__fixture.failLaunch},open:async()=>{},run:async()=>({stdout:''})};
     export const dialog={openFile:async()=>window.__fixture.picked};
     export const registry={read:async()=>96,write:async()=>true};
     export const display={getModes:async()=>structuredClone(window.__fixture.displayState??{current:'fixture',modes:[{id:'fixture',width:1920,height:1080,refresh:60,orientation:0}]}),setMode:async(m,options)=>{const f=window.__fixture;(f.displayWrites??=[]).push({mode:JSON.parse(JSON.stringify(m)),options:JSON.parse(JSON.stringify(options))});const result=f.displayReply??{...m,ok:true,preferenceSaved:!f.failDisplayPreference,preferenceReason:'开机全局显示偏好未保存'};if(f.displayState)f.displayState.current=result.id;return JSON.parse(JSON.stringify(result));},setTopology:async()=>{}};
@@ -57,7 +59,7 @@ const mocks = {
   '@/bridge/performanceSchedule': 'export async function loadPerformanceSchedule(){return {quickMode:false}};',
   '@/bridge/yeman': `import {shell} from '@/bridge/api';const invoke=async()=>{throw Error('Steam native dispatch is outside this generic UI fixture');};${launchBridgeSlice}
 export async function summonGet(){return {enabled:true}};`,
-  '@/robust/frontendDiagnostics': 'export function reportFrontendTrace(){};',
+  '@/robust/frontendDiagnostics': 'export function reportFrontendTrace(){} export function observeGamepadOverlaySessionEntry(){}',
   '@/router': "export const ROUTES=[{path:'/quickapp'}];",
 };
 const bundle = await build({
@@ -68,12 +70,21 @@ const bundle = await build({
     const savedDisk=sessionStorage.getItem('quick-app-test-disk');window.__fixture.files=savedDisk?JSON.parse(savedDisk):{[repository.SETTINGS_FILE]:JSON.stringify(repository.normalizeSettings({quickApps:{apps:window.__fixture.apps}}))};
     let app;window.__mountPage=()=>{app=createApp({render:()=>h(KeepAlive,null,{default:()=>h(Page)})});app.mount('#app')};window.__remountPage=()=>{app.unmount();window.__mountPage()};window.__mountPage();
     import {startGamepad} from './src/gamepad/engine';
+    import {gamepadSerialPending} from './src/gamepad/serial';
+    import {bindKeyFeedbackDocument} from './src/bridge/keyFeedback';
+    window.__sounds=[];bindKeyFeedbackDocument('quick-app-fixture',{sound:true,volume:100,vibration:false,intensity:1});
+    window.__feedbackInput=async(action,stamp=[3,2,10])=>{
+      window.__sounds.length=0;sendAction(action,stamp);while(gamepadSerialPending())await new Promise(requestAnimationFrame);
+      return window.__sounds.map(item=>item.cue);
+    };
     startGamepad({router:{currentRoute:{value:{path:'/quickapp'}},push:async()=>{}},onAction(){}});
-    let inputSequence=0;window.__gamepadAction=action=>window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action,uiSeq:++inputSequence,provenance:{session:'quick-app-fixture'}}}));
+    let inputSequence=0;const sendAction=(action,stamp)=>window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action,uiSeq:++inputSequence,provenance:{session:'quick-app-fixture',keyFeedbackPower:stamp}}}));
+    window.__gamepadAction=action=>sendAction(action,[3,2,10]);
   ` },
   bundle: true, write: false, metafile:true, format: 'iife', platform: 'browser',loader:{'.svg':'dataurl','.png':'dataurl'},
   alias: { '@': path.join(root, 'src') }, define: { 'process.env.NODE_ENV': '"production"' },
   plugins: [{ name: 'quick-app-ui-fixture', setup(b) {
+    b.onResolve({filter:/ipc|powerLifecycleState/},args=>args.importer.endsWith('keyFeedback.ts')?{path:args.path==='./ipc'?'feedback-output':'feedback-power',namespace:'fixture'}:null);
     b.onResolve({ filter: /.*/ }, args => {if(args.path==='./api'&&['settingsRepository.ts','quickAppFileIcons.ts'].some(name=>args.importer.endsWith(name)))return {path:'@/bridge/api',namespace:'fixture'};return args.path in mocks ? { path: args.path, namespace: 'fixture' } : null;});
     b.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: mocks[args.path], loader: 'ts', resolveDir: root }));
     b.onLoad({ filter: /\.vue$/ }, args => {
@@ -397,11 +408,17 @@ try {
   await page.evaluate(()=>window.__gamepadAction('nav-right'));
   await page.waitForFunction(()=>document.activeElement?.textContent?.trim()==='确认恢复');
   assert.deepEqual(await page.evaluate(()=>({disk:window.__fixture.files[window.__settingsFile],writes:window.__fixture.writes.length})),beforeReset);
-  await page.evaluate(()=>window.__gamepadAction('confirm'));
+  await page.evaluate(()=>{window.__fixture.holdSave=true;window.__fixture.releaseSave=null;});
+  assert.deepEqual(await page.evaluate(()=>window.__feedbackInput('confirm')),[]);
+  await page.waitForFunction(()=>window.__fixture.releaseSave);
+  assert.deepEqual(await page.evaluate(()=>window.__feedbackInput('back')),[]);
+  assert.equal(await resetDialog.isVisible(),true);
+  await page.evaluate(()=>{window.__fixture.holdSave=false;window.__fixture.releaseSave();});
   await page.waitForFunction(() => document.querySelectorAll('.launch-card').length === 5);
   await resetDialog.waitFor({state:'hidden'});
   assert.deepEqual(await page.evaluate(() => JSON.parse(window.__fixture.files[window.__settingsFile]).quickApps.apps), expectedUserPresets);
   assert.equal(await page.evaluate(()=>window.__fixture.writes.length),beforeReset.writes+1);
+  assert.deepEqual(await page.evaluate(()=>window.__sounds.map(item=>item.cue)),['DefaultOk']);
   await page.waitForFunction(()=>document.activeElement?.textContent?.trim()==='恢复默认');
   cases.push('Gamepad moves from Cancel to Confirm Restore then A writes exactly once and restores the five defaults');
   await page.reload();
@@ -552,9 +569,9 @@ try {
     await resolution.waitFor();await page.waitForFunction(()=>document.querySelector('[aria-label="当前显示器分辨率"]')?.disabled===false);
     await resolution.click();await page.getByRole('option',{name:'1280 × 720',exact:true}).click();await page.waitForFunction(()=>window.__fixture.displayWrites.length===1);
     await page.waitForFunction(()=>document.querySelector('.ok-bar')?.textContent.includes('1280'));
-    assert.deepEqual(await page.evaluate(()=>window.__fixture.displayWrites.at(-1).options),{fields:['resolution']});
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.displayWrites.at(-1).options),{fields:['resolution'],keepResolution:false});
     await refresh.click();await page.getByRole('option',{name:'120Hz',exact:true}).click();await page.waitForFunction(()=>window.__fixture.displayWrites.length===2);
-    assert.deepEqual(await page.evaluate(()=>window.__fixture.displayWrites.at(-1).options),{fields:['hz']});
+    assert.deepEqual(await page.evaluate(()=>window.__fixture.displayWrites.at(-1).options),{fields:['hz'],keepResolution:true});
     await page.evaluate(()=>window.__fixture.failDisplayPreference=true);await refresh.click();await page.getByRole('option',{name:'60Hz',exact:true}).click();
     await page.waitForFunction(()=>document.querySelector('.err-bar')?.textContent.includes('开机全局显示偏好未保存'));
     assert.match(await resolution.textContent(),/1280/);assert.match(await refresh.textContent(),/60Hz/);
@@ -563,13 +580,87 @@ try {
     await page.waitForFunction(()=>document.querySelector('.err-bar')?.textContent.includes('实际回读尚未确认'));
     assert.equal(await page.locator('.ok-bar').count(),0,'old success message survived an unconfirmed display request');
     await page.evaluate(()=>{const f=window.__fixture;delete f.displayReply;f.displayState.current='';f.displayState.known=false;window.__remountPage();});
-    await resolution.waitFor();await page.waitForFunction(()=>document.querySelector('[aria-label="当前显示器分辨率"]')?.disabled===false);
+    await resolution.waitFor();await page.locator('.launch-card').first().waitFor();
+    assert.equal(await resolution.isDisabled(),true);
     assert.doesNotMatch(await resolution.textContent(),/1280|1920/);assert.equal(await refresh.isDisabled(),true);
     cases.push('Display selectors preserve explicit fields and separate actual/partial/unknown receipts at 1280x'+height);
   }
   assert.deepEqual(errors, []);
   const sourceChanges=Object.entries(sourceHashes).filter(([file,before])=>createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')!==before).map(([file])=>file);assert.deepEqual(sourceChanges,[]);
-  const report = { suite: 'Quick app UI browser', passed: cases.length, cases, screenshots, pageErrors: errors, sourceHashes, sourceChanges, scope: 'Real QuickAppView + real settingsRepository and Vue reactivity; synthetic disk/native-write ACK only mocked; save failures, reload and legacy/backup recovery tested; no installed config changes' };
+  const input = (action, stamp) => page.evaluate(([action,stamp])=>window.__feedbackInput(action,stamp),[action,stamp]);
+  const sounds = () => page.evaluate(()=>window.__sounds.map(item=>item.cue));
+  const menu = page.locator('.launch-menu');
+  const card = page.locator('.launch-card').first();
+  await card.focus();
+  assert.deepEqual(await input('nav-right'), ['BasicNav']);
+  assert.ok(await page.locator('.launch-card').nth(1).evaluate(el=>el===document.activeElement));
+  assert.deepEqual(await input('confirm'), ['OpenSideMenu']);
+  assert.deepEqual(await input('nav-down'), ['BasicNav']);
+  assert.ok(await menu.evaluate(el=>el.contains(document.activeElement)));
+  assert.deepEqual(await input('back'), ['CloseSideMenu']);
+  await menu.waitFor({state:'hidden'});
+  cases.push('Directional reachability, app menu presentation and B each have one distinct cue');
+
+  const openCard = async () => {await card.focus();assert.deepEqual(await input('confirm'),['OpenSideMenu']);await menu.waitFor();};
+  await openCard();
+  await page.evaluate(()=>{window.__fixture.failLaunch=true;});
+  await menu.getByRole('button',{name:'启动',exact:true}).focus();
+  assert.deepEqual(await input('confirm'),[]);
+  await page.getByText(/原生组件未确认启动请求/).waitFor();
+  await menu.waitFor({state:'hidden'});
+  await openCard();
+  await page.evaluate(()=>{window.__fixture.failLaunch=false;});
+  await menu.getByRole('button',{name:'启动',exact:true}).focus();
+  await input('confirm');
+  await page.getByText(/已发送启动请求/).waitFor();
+  assert.deepEqual(await sounds(),['DefaultOk']);
+  await menu.waitFor({state:'hidden'});
+  cases.push('Launch failure is silent; acknowledged dispatch sounds once without a menu close cue');
+
+  await openCard();
+  await page.evaluate(()=>{window.prompt=()=>null;});
+  await menu.getByRole('button',{name:'重命名',exact:true}).focus();
+  assert.deepEqual(await input('confirm'),[]);
+  await menu.waitFor({state:'hidden'});
+  await openCard();
+  await page.evaluate(()=>{window.prompt=()=> '按键反馈改名';window.__fixture.holdSave=true;});
+  await menu.getByRole('button',{name:'重命名',exact:true}).focus();
+  assert.deepEqual(await input('confirm'),[]);
+  await page.waitForFunction(()=>window.__fixture.releaseSave);
+  await page.evaluate(()=>{window.dispatchEvent(new CustomEvent('ipc:window.keyFeedbackEpoch',{detail:{epoch:'2'}}));window.__fixture.holdSave=false;window.__fixture.releaseSave();});
+  await page.getByText('已重命名：按键反馈改名').waitFor();
+  assert.deepEqual(await sounds(),[]);
+  await menu.waitFor({state:'detached'});
+  cases.push('Cancelled rename and a committed rename from the old window presentation are silent');
+
+  const resetEntry=page.getByRole('button',{name:'恢复默认',exact:true});
+  const reset=page.getByRole('alertdialog',{name:'确认恢复默认应用'});
+  await resetEntry.focus();
+  assert.deepEqual(await input('confirm'),['ShowModal']);
+  await reset.waitFor();
+  assert.deepEqual(await input('back'),['HideModal']);
+  await reset.waitFor({state:'hidden'});
+  await resetEntry.focus();
+  assert.deepEqual(await input('confirm'),['ShowModal']);
+  await reset.waitFor();
+  const external=await page.evaluate(()=>{
+    const f=window.__fixture, doc=JSON.parse(f.files[window.__settingsFile]);
+    doc.quickApps.apps.push({name:'外部更新',path:'C:/fixture/external-change.exe'});
+    return {disk:f.files[window.__settingsFile]=JSON.stringify(doc),writes:f.writes.length};
+  });
+  await reset.getByRole('button',{name:'确认恢复',exact:true}).focus();
+  assert.deepEqual(await input('confirm'),[]);
+  await reset.getByRole('alert').filter({hasText:'应用列表已在别处更新'}).waitFor();
+  assert.deepEqual(await sounds(),[]);
+  assert.deepEqual(await page.evaluate(()=>({disk:window.__fixture.files[window.__settingsFile],writes:window.__fixture.writes.length})),external);
+  assert.equal(await reset.getByRole('button',{name:'确认恢复',exact:true}).isDisabled(),true);
+  assert.deepEqual(await input('back'),['HideModal']);
+  await reset.waitFor({state:'hidden'});
+  cases.push('Reset rejects a newer app list and stays open without writing or playing success');
+
+  assert.deepEqual(errors, []);
+
+  const report = { suite: 'Quick app UI browser', passed: cases.length, cases, screenshots, pageErrors: errors, sourceHashes, sourceChanges, scope: 'Real QuickAppView + real settingsRepository and Vue reactivity; synthetic disk/native-write ACK and feedback power/playback only mocked; save failures, reload and legacy/backup recovery tested; no installed config changes' };
   fs.writeFileSync(path.join(out, 'browser-results.json'), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report, null, 2));
 } finally {

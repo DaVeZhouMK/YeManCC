@@ -5,7 +5,7 @@ import IntegratedPage from '@/components/IntegratedPage.vue';
 import { ref, computed, nextTick, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue';
 import { OPTI_OFFLINE_GUIDE, optiAntiCheatWarning, optiMayOfferLaunch } from '@/bridge/optiImportPolicy';
 import { focusGamepadElement, getGamepadPopupPlacement } from '@/gamepad/focus';
-import { captureKeyFeedbackPower, createPopupKeyFeedback } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower, createPopupKeyFeedback, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import {
   setLosslessScalingEnabled,
   oneClickOptiScaler,
@@ -41,7 +41,7 @@ import {
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import { fs, shell, dialog, display, registry, type DisplayMode, type DisplayTopology } from '@/bridge/api';
 import { launchSteamAddon } from '@/bridge/yeman';
-import { readSettingsSection, saveSettingsSection, getSettingsRecoveryState } from '@/bridge/settingsRepository';
+import { readSettingsSection, saveQuickAppList, QuickAppListChanged, getSettingsRecoveryState } from '@/bridge/settingsRepository';
 import {
   folder,
   baseUrl,
@@ -82,6 +82,8 @@ const statusMsg = ref('');
 type FsrDialogKind = 'confirm' | 'message';
 type FsrDialogTone = 'info' | 'error' | 'success';
 interface FsrDialogOptions {
+  feedbackOrigin?: KeyFeedbackScope | null;
+  accept?: (origin: KeyFeedbackScope | null) => Promise<boolean>;
   kind: FsrDialogKind;
   title: string;
   description: string;
@@ -164,7 +166,7 @@ const fsrDialogIcon = computed(() => {
 
 function focusFsrTrigger(trigger = fsrTriggerEl.value) {
   nextTick(() => {
-    if (!trigger || trigger.hasAttribute('disabled')) return;
+    if (!quickPageActive || !trigger || trigger.hasAttribute('disabled')) return;
     focusGamepadElement(trigger);
   });
 }
@@ -196,6 +198,9 @@ function resizeOptiDialogs(): void {
 const optiPickerFeedback = createPopupKeyFeedback();
 const fsrDialogFeedback = createPopupKeyFeedback();
 let quickPageActive = true;
+let quickPageEpoch = 0;
+const fsrDialogSaving = ref(false);
+let fsrDialogAccept: FsrDialogOptions['accept'];
 
 function showOptiBackendPicker(): Promise<OptiAction | null> {
   if (!quickPageActive) return Promise.resolve(null);
@@ -240,7 +245,8 @@ function openFsrDialog(options: FsrDialogOptions): Promise<boolean> {
   fsrDialogTriggerEl.value = options.trigger || fsrTriggerEl.value;
   positionFsrDialog();
   fsrDialogOpen.value = true;
-  const power = captureKeyFeedbackPower();
+  fsrDialogAccept = options.accept;
+  const power = options.feedbackOrigin === undefined ? captureKeyFeedbackPower() : options.feedbackOrigin;
   return new Promise<boolean>((resolve) => {
     fsrDialogResolve = resolve;
     void nextTick(() => {
@@ -256,22 +262,37 @@ function openFsrDialog(options: FsrDialogOptions): Promise<boolean> {
   });
 }
 
-function closeFsrDialog(result: boolean, userDismissed = true) {
+function closeFsrDialog(result: boolean, userDismissed = true, origin?: KeyFeedbackScope | null) {
   if (!fsrDialogOpen.value && !fsrDialogResolve) return;
-  fsrDialogFeedback.close(userDismissed && quickPageActive);
+  fsrDialogFeedback.close(userDismissed && quickPageActive, origin);
   fsrDialogOpen.value = false;
+  fsrDialogAccept = undefined;
+  fsrDialogSaving.value = false;
   const resolve = fsrDialogResolve;
   fsrDialogResolve = null;
   resolve?.(result);
   focusFsrTrigger(fsrDialogTriggerEl.value);
 }
 
-function cancelFsrDialog() {
-  closeFsrDialog(false);
+function cancelFsrDialog(origin: KeyFeedbackScope | null) {
+  if (!fsrDialogSaving.value) closeFsrDialog(false, true, origin);
 }
 
-function confirmFsrDialog() {
-  closeFsrDialog(true);
+async function confirmFsrDialog(event: MouseEvent) {
+  if (fsrDialogSaving.value) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const accept = fsrDialogAccept;
+  if (!accept) { closeFsrDialog(true, true, origin); return; }
+  const owner = fsrDialogResolve;
+  fsrDialogSaving.value = true;
+  try {
+    if (await accept(origin) && fsrDialogResolve === owner) closeFsrDialog(true, false, null);
+  } finally {
+    if (fsrDialogResolve === owner) {
+      fsrDialogSaving.value = false;
+      void nextTick(() => focusGamepadElement(fsrCancelEl.value));
+    }
+  }
 }
 
 function onFsrDialogPointer(e: PointerEvent) {
@@ -283,7 +304,7 @@ function onFsrDialogPointer(e: PointerEvent) {
     closeOptiBackendPicker(null);
     return;
   }
-  cancelFsrDialog();
+  cancelFsrDialog(captureKeyFeedbackActivationPower(e));
 }
 
 function showFsrMessage(title: string, description: string, tone: FsrDialogTone = 'info', interactiveHelp = false): Promise<boolean> {
@@ -767,6 +788,8 @@ interface LaunchApp {
   [key: string]: unknown;
 }
 const launchApps = ref<LaunchApp[]>([]);
+const launchSection = ref<HTMLElement | null>(null);
+let launchAppsBaseline: unknown;
 const launchBusy = ref(false);
 const launchAppsReady = ref(false);
 const menuOpen = ref(false);
@@ -811,6 +834,7 @@ async function loadLaunchApps() {
       : parsed && typeof parsed === 'object' && Array.isArray((parsed as any).apps)
         ? (parsed as any).apps : null;
     if (!items) throw new Error('应用列表格式无效，请保留配置文件并重试');
+    launchAppsBaseline = parsed;
     launchApps.value = items
       .map(normalizeLaunchApp)
       .filter((app): app is LaunchApp => app !== null);
@@ -824,15 +848,17 @@ async function loadLaunchApps() {
   }
 }
 
-async function saveLaunchApps(next: LaunchApp[]): Promise<boolean> {
+async function saveLaunchApps(next: LaunchApp[]): Promise<boolean | null> {
   try {
     // Own a JSON snapshot; neither live Vue proxies nor later edits may enter
     // the durable settings cache. Update the page only after native write ACK.
     const snapshot = JSON.parse(JSON.stringify(next)) as LaunchApp[];
-    await saveSettingsSection('quickApps', { apps: snapshot });
+    if (!await saveQuickAppList(launchAppsBaseline, snapshot)) return null;
+    launchAppsBaseline = snapshot;
     launchApps.value = snapshot;
     return true;
   } catch (e) {
+    if (e instanceof QuickAppListChanged) launchAppsReady.value = false;
     statusMsg.value = '';
     errMsg.value = '保存自定义应用失败，修改未保存：' + (e as Error).message;
     return false;
@@ -842,7 +868,8 @@ async function saveLaunchApps(next: LaunchApp[]): Promise<boolean> {
 async function restoreDefaultLaunchApps(event: MouseEvent) {
   if (launchBusy.value || !launchAppsReady.value || fsrDialogOpen.value || optiPickerOpen.value) return;
   const trigger = event.currentTarget as HTMLElement;
-  const confirmed = await openFsrDialog({
+  const epoch = quickPageEpoch;
+  await openFsrDialog({
     kind: 'confirm',
     title: '确认恢复默认应用',
     description: '将用默认的 5 个应用替换当前自定义应用列表。是否恢复？',
@@ -851,24 +878,34 @@ async function restoreDefaultLaunchApps(event: MouseEvent) {
     cancelLabel: '取消',
     confirmFirst: false,
     trigger,
+    feedbackOrigin: captureKeyFeedbackPopupActivation(event),
+    async accept(origin) {
+      if (launchBusy.value || !launchAppsReady.value) return false;
+      launchBusy.value = true;
+      errMsg.value = '';
+      statusMsg.value = '';
+      try {
+        const defaults = DEFAULT_LAUNCH_APPS.map((app) => ({ ...app }));
+        const saved = await saveLaunchApps(defaults);
+        if (saved === false) return false;
+        if (saved) {
+          statusMsg.value = '已恢复默认应用（5 个）';
+          confirmLaunchAction(epoch, origin, fsrPanelEl.value);
+        }
+        return true;
+      } finally { launchBusy.value = false; }
+    },
   });
-  if (!confirmed || launchBusy.value || !launchAppsReady.value) return;
-  launchBusy.value = true;
-  errMsg.value = '';
-  statusMsg.value = '';
-  try {
-    const defaults = DEFAULT_LAUNCH_APPS.map((app) => ({ ...app }));
-    if (await saveLaunchApps(defaults)) statusMsg.value = '已恢复默认应用（5 个）';
-  } catch (e) {
-    errMsg.value = '恢复默认应用失败：' + (e as Error).message;
-  } finally {
-    launchBusy.value = false;
-    focusFsrTrigger(trigger);
-  }
 }
 
-async function addLaunchApp() {
+function confirmLaunchAction(epoch: number, origin: KeyFeedbackScope | null, target = launchSection.value) {
+  if (quickPageActive && epoch === quickPageEpoch && target?.isConnected && target.getClientRects().length)
+    sendKeyFeedback('DefaultOk', target, origin);
+}
+
+async function addLaunchApp(event: MouseEvent) {
   if (launchBusy.value || !launchAppsReady.value) return;
+  const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event);
   launchBusy.value = true;
   errMsg.value = '';
   statusMsg.value = '';
@@ -880,7 +917,7 @@ async function addLaunchApp() {
       { name: '快捷方式', extensions: ['lnk'] },
       { name: '脚本/批处理', extensions: ['bat', 'cmd', 'ps1'] },
     ]);
-    if (!picked) return;
+    if (!picked || !quickPageActive || epoch !== quickPageEpoch) return;
     const name = basename(picked);
     if (launchApps.value.some(app => app.path === picked)) {
       errMsg.value = '该应用已在列表中。';
@@ -888,6 +925,7 @@ async function addLaunchApp() {
     }
     if (await saveLaunchApps([...launchApps.value, { name, path: picked }])) {
       statusMsg.value = `已添加：${name}`;
+      confirmLaunchAction(epoch, origin);
     }
   } catch (e) {
     errMsg.value = '添加自定义应用失败：' + (e as Error).message;
@@ -901,6 +939,7 @@ const launchMenuFeedback = createPopupKeyFeedback('menu');
 let launchMenuGeneration = 0;
 
 function openMenu(index: number, event: MouseEvent) {
+  if (!quickPageActive || menuOpen.value || launchBusy.value || !launchAppsReady.value || !launchApps.value[index]) return;
   menuAppIndex.value = index;
   const target = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
   menuTriggerEl.value = target;
@@ -927,22 +966,21 @@ function openMenu(index: number, event: MouseEvent) {
   ).style;
   menuOpen.value = true;
   const generation = ++launchMenuGeneration;
-  const power = captureKeyFeedbackPower();
+  const power = captureKeyFeedbackPopupActivation(event);
   void nextTick(() => {
     if (!quickPageActive || !menuOpen.value || generation !== launchMenuGeneration) return;
     if (!hasPointerPosition) focusGamepadElement(launchMenuEl.value?.querySelector<HTMLElement>('.launch-menu-item') ?? null);
     launchMenuFeedback.show(launchMenuEl.value, power);
   });
 }
-function closeMenu(restoreFocus = false, event?: MouseEvent, userDismissed = true) {
-  launchMenuFeedback.close(userDismissed && quickPageActive);
+function closeMenu(restoreFocus = false, origin: KeyFeedbackScope | null = null, userDismissed = true) {
+  launchMenuFeedback.close(userDismissed && quickPageActive, origin);
   ++launchMenuGeneration;
   menuOpen.value = false;
   menuAppIndex.value = -1;
-  const fromPointer = Boolean(event && (event.clientX !== 0 || event.clientY !== 0));
-  if (restoreFocus && !fromPointer) {
+  if (restoreFocus) {
     const trigger = menuTriggerEl.value;
-    nextTick(() => focusGamepadElement(trigger));
+    nextTick(() => { if (quickPageActive && !menuOpen.value) focusGamepadElement(trigger); });
   }
 }
 
@@ -954,27 +992,29 @@ function onGamepadBack(e: Event) {
     return;
   }
   if (fsrDialogOpen.value) {
-    cancelFsrDialog();
+    cancelFsrDialog(captureKeyFeedbackGamepadPower());
     e.preventDefault();
     return;
   }
   if (!menuOpen.value) return;
-  closeMenu(true);
+  closeMenu(true, captureKeyFeedbackGamepadPower());
   // 菜单打开时，B 只做取消，不继续执行全局失焦/返回。
   e.preventDefault();
 }
 
-async function launchApp(index: number) {
-  if (launchBusy.value || !launchAppsReady.value) return;
-  closeMenu();
+async function launchApp(index: number, event: MouseEvent) {
+  if (launchBusy.value || !launchAppsReady.value || !menuOpen.value) return;
+  const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event);
+  closeMenu(false, null, false);
   const app = launchApps.value[index];
   if (!app) return;
   errMsg.value = '';
   statusMsg.value = '';
   launchBusy.value = true;
   try {
-    await launchSteamAddon(app.path, { userInitiated: true });
+    if (!await launchSteamAddon(app.path, { userInitiated: true })) throw new Error('原生组件未确认启动请求');
     statusMsg.value = `已发送启动请求：${app.name}`;
+    confirmLaunchAction(epoch, origin);
   } catch (e) {
     errMsg.value = `启动失败：${(e as Error).message}`;
   } finally {
@@ -982,28 +1022,34 @@ async function launchApp(index: number) {
   }
 }
 
-async function renameApp(index: number) {
-  if (launchBusy.value || !launchAppsReady.value) return;
-  closeMenu();
+async function renameApp(index: number, event: MouseEvent) {
+  if (launchBusy.value || !launchAppsReady.value || !menuOpen.value) return;
+  const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event);
+  closeMenu(false, null, false);
   const app = launchApps.value[index];
   if (!app) return;
   const input = window.prompt('自定义显示名称（留空则使用原文件名）', app.name);
   if (input === null) return;
   const name = input.trim() || basename(app.path);
+  if (name === app.name) return;
   launchBusy.value = true;
   errMsg.value = '';
   statusMsg.value = '';
   try {
     const next = launchApps.value.map((item, i) => i === index ? { ...item, name } : item);
-    if (await saveLaunchApps(next)) statusMsg.value = `已重命名：${name}`;
+    if (await saveLaunchApps(next)) {
+      statusMsg.value = `已重命名：${name}`;
+      confirmLaunchAction(epoch, origin);
+    }
   } finally {
     launchBusy.value = false;
   }
 }
 
-async function deleteApp(index: number) {
-  if (launchBusy.value || !launchAppsReady.value) return;
-  closeMenu();
+async function deleteApp(index: number, event: MouseEvent) {
+  if (launchBusy.value || !launchAppsReady.value || !menuOpen.value) return;
+  const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event);
+  closeMenu(false, null, false);
   const app = launchApps.value[index];
   if (!app) return;
   launchBusy.value = true;
@@ -1011,7 +1057,10 @@ async function deleteApp(index: number) {
   statusMsg.value = '';
   try {
     const next = launchApps.value.filter((_, i) => i !== index);
-    if (await saveLaunchApps(next)) statusMsg.value = `已删除：${app.name}`;
+    if (await saveLaunchApps(next)) {
+      statusMsg.value = `已删除：${app.name}`;
+      confirmLaunchAction(epoch, origin);
+    }
   } finally {
     launchBusy.value = false;
   }
@@ -1061,18 +1110,20 @@ onActivated(() => {
 
 onDeactivated(() => {
   quickPageActive = false;
+  ++quickPageEpoch;
   // 离开本页退订，停止轮询（避免后台空转 PowerShell）
   if (unsubGame) {
     unsubGame();
     unsubGame = null;
   }
-  closeMenu(false, undefined, false);
+  closeMenu(false, null, false);
   if (fsrDialogOpen.value) closeFsrDialog(false, false);
   if (optiPickerOpen.value) closeOptiBackendPicker(null, false);
 });
 
 onUnmounted(() => {
   quickPageActive = false;
+  ++quickPageEpoch;
   if (unsubGame) {
     unsubGame();
     unsubGame = null;
@@ -1090,13 +1141,13 @@ onUnmounted(() => {
     <div v-if="statusMsg" class="ok-bar">{{ statusMsg }}</div>
 
     <!-- 第一排：自定义应用启动与添加 -->
-    <section class="card launch-apps-card">
+    <section ref="launchSection" class="card launch-apps-card">
       <div class="sub-head launch-apps-head">
         <span class="sub-title"><InlineIcon name="rocket" /> 添加自定义应用</span>
         <div class="launch-app-actions">
           <button v-if="!launchAppsReady" class="add-app-btn" :disabled="launchBusy" @click="loadLaunchApps">重试读取</button>
-          <button class="add-app-btn restore-default-btn" :disabled="launchBusy || !launchAppsReady" @click="restoreDefaultLaunchApps">恢复默认</button>
-          <button class="add-app-btn" :disabled="launchBusy || !launchAppsReady" @click="addLaunchApp">+ 添加应用</button>
+          <button class="add-app-btn restore-default-btn" :disabled="launchBusy || !launchAppsReady" data-key-feedback-own-cue @click="restoreDefaultLaunchApps">恢复默认</button>
+          <button class="add-app-btn" :disabled="launchBusy || !launchAppsReady" data-key-feedback-own-cue @click="addLaunchApp">+ 添加应用</button>
         </div>
       </div>
       <div class="launch-grid">
@@ -1118,13 +1169,13 @@ onUnmounted(() => {
       </div>
       <!-- 点击/右键弹出菜单 -->
       <Teleport to="body">
-        <div v-if="menuOpen" class="launch-menu-mask" @click="closeMenu()" @contextmenu.prevent="closeMenu()"></div>
+        <div v-if="menuOpen" class="launch-menu-mask" @click="closeMenu(true, captureKeyFeedbackPopupActivation($event))" @contextmenu.prevent="closeMenu(true, captureKeyFeedbackPopupActivation($event))"></div>
         <Transition name="pop">
-          <div v-if="menuOpen" ref="launchMenuEl" class="launch-menu" :style="menuStyle" data-gp-modal data-key-feedback-own-cue>
-            <button class="launch-menu-item" @click="launchApp(menuAppIndex)"><InlineIcon name="play" /> 启动</button>
-            <button class="launch-menu-item" @click="renameApp(menuAppIndex)"><InlineIcon name="edit" /> 重命名</button>
-            <button class="launch-menu-item launch-menu-danger" @click="deleteApp(menuAppIndex)"><InlineIcon name="close" /> 删除</button>
-            <button class="launch-menu-item launch-menu-cancel" @click="closeMenu(true, $event)"><InlineIcon name="close" /> 取消</button>
+          <div v-if="menuOpen" ref="launchMenuEl" class="launch-menu" :style="menuStyle" data-gp-modal data-key-feedback-own-cue @keydown.esc.prevent.stop="closeMenu(true, captureKeyFeedbackActivationPower($event))">
+            <button class="launch-menu-item" @click="launchApp(menuAppIndex, $event)"><InlineIcon name="play" /> 启动</button>
+            <button class="launch-menu-item" @click="renameApp(menuAppIndex, $event)"><InlineIcon name="edit" /> 重命名</button>
+            <button class="launch-menu-item launch-menu-danger" @click="deleteApp(menuAppIndex, $event)"><InlineIcon name="close" /> 删除</button>
+            <button class="launch-menu-item launch-menu-cancel" @click="closeMenu(true, captureKeyFeedbackPopupActivation($event))"><InlineIcon name="close" /> 取消</button>
           </div>
         </Transition>
       </Teleport>
@@ -1307,22 +1358,23 @@ onUnmounted(() => {
           :aria-label="fsrDialogTitle"
           data-gp-modal
           @pointerdown.stop
-          @keydown.esc.prevent="cancelFsrDialog"
+          @keydown.esc.prevent.stop="cancelFsrDialog(captureKeyFeedbackActivationPower($event))"
         >
           <div class="rc-title"><InlineIcon :name="fsrDialogIcon" />{{ fsrDialogTitle }}</div>
           <p class="rc-desc">{{ fsrDialogDescription }}</p>
+          <p v-if="fsrDialogAccept && errMsg" class="rc-desc" role="alert">{{ errMsg }}</p>
           <div class="rc-actions" data-gp-group="fsr-dialog" :data-key-feedback-own-cue="fsrDialogKind === 'confirm' || fsrDialogInteractiveHelp ? '' : undefined">
             <template v-if="fsrDialogKind === 'confirm'">
               <template v-if="fsrDialogConfirmFirst">
-                <button ref="fsrConfirmEl" type="button" data-gp-group="fsr-dialog" :class="{ danger: fsrDialogTone === 'error' }" @click="confirmFsrDialog">{{ fsrDialogConfirmLabel }}</button>
-                <button ref="fsrCancelEl" type="button" data-gp-group="fsr-dialog" @click="cancelFsrDialog">{{ fsrDialogCancelLabel }}</button>
+                <button ref="fsrConfirmEl" type="button" data-gp-group="fsr-dialog" :class="{ danger: fsrDialogTone === 'error' }" :disabled="fsrDialogSaving || (fsrDialogAccept && !launchAppsReady)" @click="confirmFsrDialog">{{ fsrDialogConfirmLabel }}</button>
+                <button ref="fsrCancelEl" type="button" data-gp-group="fsr-dialog" :disabled="fsrDialogSaving" @click="cancelFsrDialog(captureKeyFeedbackPopupActivation($event))">{{ fsrDialogCancelLabel }}</button>
               </template>
               <template v-else>
-                <button ref="fsrCancelEl" type="button" data-gp-group="fsr-dialog" @click="cancelFsrDialog">{{ fsrDialogCancelLabel }}</button>
-                <button ref="fsrConfirmEl" type="button" data-gp-group="fsr-dialog" :class="{ danger: fsrDialogTone === 'error' }" @click="confirmFsrDialog">{{ fsrDialogConfirmLabel }}</button>
+                <button ref="fsrCancelEl" type="button" data-gp-group="fsr-dialog" :disabled="fsrDialogSaving" @click="cancelFsrDialog(captureKeyFeedbackPopupActivation($event))">{{ fsrDialogCancelLabel }}</button>
+                <button ref="fsrConfirmEl" type="button" data-gp-group="fsr-dialog" :class="{ danger: fsrDialogTone === 'error' }" :disabled="fsrDialogSaving || (fsrDialogAccept && !launchAppsReady)" @click="confirmFsrDialog">{{ fsrDialogConfirmLabel }}</button>
               </template>
             </template>
-            <button v-else ref="fsrMessageActionEl" type="button" data-gp-group="fsr-dialog" @click="confirmFsrDialog">{{ fsrDialogConfirmLabel }}</button>
+            <button v-else ref="fsrMessageActionEl" type="button" data-gp-group="fsr-dialog" :disabled="fsrDialogSaving || (fsrDialogAccept && !launchAppsReady)" @click="confirmFsrDialog">{{ fsrDialogConfirmLabel }}</button>
           </div>
         </div>
       </Transition>

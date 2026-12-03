@@ -1244,6 +1244,31 @@ export async function saveSettingsSection(section: SettingsSection, value: JsonO
 }
 
 /** Atomically replace the shared input snapshot if its revision is unchanged. */
+export class QuickAppListChanged extends Error {
+  constructor() { super('应用列表已在别处更新，请重新读取后再修改'); }
+}
+
+/** The list is one ordered setting. Never replace a list that changed since it was shown. */
+export async function saveQuickAppList(expected: unknown, apps: unknown[]): Promise<boolean> {
+  const generation = settingsGeneration;
+  const baseline = snapshotSettingsData(expected);
+  const update = snapshotSettingsData(apps);
+  const run = writeQueue.then(async () => {
+    assertSettingsGeneration(generation);
+    const current = await loadSettings();
+    assertSettingsGeneration(generation);
+    if (recoveryState.status !== 'ready') throw new Error(recoveryState.message || '尚未读取可写的应用列表');
+    if (!equalSettingsDocuments(current.quickApps.apps, baseline)) throw new QuickAppListChanged();
+    if (equalSettingsDocuments(baseline, update)) return false;
+    const next = normalize(current);
+    next.quickApps.apps = update;
+    cache = await writeSettings(next, current, generation);
+    return true;
+  });
+  writeQueue = run.then(() => {}, () => {});
+  return run;
+}
+
 export async function compareAndSwapInputSettings(
   expectedRevision: number,
   value: JsonObject,
