@@ -307,6 +307,24 @@ int main(){
     --modeledClip.right;cursor.x=98;
     verify(dispatch(move)==1&&cursor.x==99&&hitPoint.x==99,"clipped coordinates are checked before moving");
     g_desktopMouseContext.pointerOnly=false;
+    {
+        auto edgeFrame=xboxFrame;
+        edgeFrame.tick=modeledTick=225;
+        const Event towardEdge{Event::Move,0,12,0};
+        const auto edge=[&]{return desktopMouseDispatch(towardEdge,edgeFrame);};
+        const auto beforeWake=cursorWakePackets,beforeMove=moves;
+        cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+        hit=hwnd(99);
+        verify(!edge()&&cursorWakePackets==beforeWake,"a foreign window at the clip edge still receives no wake");
+        hit=hwnd(30);
+        verify(edge()&&cursorWakePackets==beforeWake+1&&moves==beforeMove&&cursor.x==99&&hitPoint.x==99&&cursor.y==hitPoint.y,
+            "a clipped suppressed cursor gets a wake at the checked pixel even with no position change");
+        verify(!edge()&&!edge()&&cursorWakePackets==beforeWake+1,
+            "a held stick against the clip edge shares the existing wake rate limit");
+        cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+        verify(edge()&&cursorWakePackets==beforeWake+1&&moves==beforeMove,"a visible clipped cursor remains an output no-op");
+        modeledTick=xboxFrame.tick;
+    }
     verify(dispatch(key)==1&&injected.back().action==Backspace,"known shell focus receives configured keys");
     ++g_desktopMouseBoundary;
     verify(!dispatch(click)&&dispatch({Event::Up,LeftClick})==1&&injected.back().kind==Event::Up,

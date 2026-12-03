@@ -69909,8 +69909,9 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     if(!desktopMouseCurrent()||!desktopMouseSourceCurrent(frame))return 0;
     if(move){
         if(cursorEpoch!=g_desktopMouseCursorEpoch.load(std::memory_order_acquire))return 0;
-        if(target.x==start.x&&target.y==start.y)return 1;
+        // A stick can request a wake even when Windows clips it to the same pixel.
         if(visibility==DesktopCursor::Suppressed)return desktopMouseWakeCursor(target)?1:0;
+        if(target.x==start.x&&target.y==start.y)return 1;
         return SetCursorPos(target.x,target.y)?1:0;
     }
     return desktopMouseSend(e);
