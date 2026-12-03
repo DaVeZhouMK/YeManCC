@@ -152,6 +152,7 @@ class Mapper {
     static bool pointerAction(int a){return a>=LeftClick&&a<=WheelDown;}
     static bool momentary(int a){return a==Win||a==Keyboard||a==WheelUp||a==WheelDown;}
 public:
+    bool hasHeldInputs() const noexcept {return held_.any();}
     bool pointerButtonHeld() const noexcept {return held_[LeftClick]||held_[RightClick]||held_[MiddleClick];}
     template<class Send> bool reset(Send&& send){
         armed_=false;haveSource_=false;previous_.reset();tick_=0;remainder_={};

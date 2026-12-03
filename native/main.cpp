@@ -69414,6 +69414,12 @@ static void desktopMouseRefreshGameProof(const ymcc::mousePolicy::Context& conte
     }))inFlight.store(false,std::memory_order_release);
 }
 
+static bool desktopMouseForegroundCurrent(const ymcc::mousePolicy::Context& context) {
+    const HWND window=GetForegroundWindow();DWORD pid=0;
+    return window&&reinterpret_cast<std::uintptr_t>(window)==context.window&&
+        GetWindowThreadProcessId(window,&pid)&&pid==context.pid;
+}
+
 static bool desktopMouseCurrent() {
     const auto& c=g_desktopMouseContext;
     if(!c.desktop||!c.identityKnown||!c.classificationKnown||!c.pid||
@@ -69423,8 +69429,7 @@ static bool desktopMouseCurrent() {
        mouseModeSteamDeckBlocked())return false;
     const auto now=GetTickCount64();
     if(now<g_desktopMouseSummonUntil.load(std::memory_order_acquire))return false;
-    const HWND window=GetForegroundWindow();DWORD pid=0;
-    if(!window||reinterpret_cast<std::uintptr_t>(window)!=c.window||!GetWindowThreadProcessId(window,&pid)||pid!=c.pid)return false;
+    if(!desktopMouseForegroundCurrent(c))return false;
     const auto game=g_gameValveObservation.load(std::memory_order_acquire);
     const auto inventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
     return c.rulesEpoch==g_gameRulesEpoch.load(std::memory_order_acquire)&&
@@ -69565,6 +69570,11 @@ static void desktopMousePump() {
        g_desktopMouseContext.desktopInventory!=ymcc::gameInventory::invalidation.load(std::memory_order_acquire)||
        g_desktopMousePowerCancellation.cancelled()||g_mousePolicyMode.load(std::memory_order_acquire)==0){
         desktopMouseDisarm();return;
+    }
+    // A held input might not emit another event to recheck focus, and WinEvent delivery can lag.
+    if(g_desktopMouseMapper.hasHeldInputs()&&!desktopMouseForegroundCurrent(g_desktopMouseContext)){
+        desktopMouseBoundary();desktopMouseDisarm();g_mousePolicy.wake();
+        return;
     }
     if(g_desktopMouseReleaseOwed||(g_desktopMouseInputActive&&desktopMouseSilenceRemainingMs()==0)){
         desktopMouseBoundary();desktopMouseDisarm();g_mousePolicy.wake();
