@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import Dropdown from './Dropdown.vue';
 import Slider from './Slider.vue';
 import InlineIcon from './InlineIcon.vue';
 import { desktopMouseProfile, mouseActions, mouseButtons, mousePresetNames, mouseSticks, type DesktopMouseProfile } from '@/bridge/desktopMouseProfile';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { windowApi } from '@/bridge/api';
+import { isNativeRuntime } from '@/bridge/ipc';
+import { controllerEditorBackgroundHoldKey } from '@/bridge/backgroundPolicy';
 
 const props = defineProps<{ disabled?: boolean }>();
 const current = ref<DesktopMouseProfile>();
@@ -25,6 +28,28 @@ const groups = [{name:'左摇杆',stick:'left',glyph:'shared_lstick',buttons:[10
   {name:'十字键',buttons:[12,13,14,15]}, {name:'右摇杆',stick:'right',glyph:'shared_rstick',buttons:[11]},
   {name:'正面按键',buttons:[0,1,2,3]}] as const;
 let alive=true;
+const acquireBackgroundHold = inject(controllerEditorBackgroundHoldKey, null);
+let releaseBackgroundHold: (() => void) | undefined;
+const widthOwner = `desktop-mouse-editor-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+const ownsMainWindow = isNativeRuntime && !/[?&]__ymccChild=\d+/.test(window.location.hash);
+let widthRequests: Promise<void> = Promise.resolve();
+let widthSession = false;
+function reconcileWidth() {
+  if (!ownsMainWindow) return;
+  widthRequests = widthRequests.then(async () => {
+    const wanted = alive && !!draft.value;
+    if (wanted === widthSession) return;
+    if (!wanted) {
+      widthSession = false;
+      await windowApi.controllerEditorWidth(widthOwner, false);
+      return;
+    }
+    // Retire even a timed-out request: the original message may already have reached Native.
+    widthSession = true;
+    const receipt = await windowApi.controllerEditorWidth(widthOwner, true, 2);
+    widthSession = receipt.ok;
+  }).catch(() => undefined);
+}
 async function refresh(){
   busy.value=true;error.value='';
   try {const reply=await desktopMouseProfile();if(alive){current.value=reply.profile;presets.value=reply.presets;}}
@@ -51,8 +76,18 @@ function applyDraft(){if(draft.value)void save({...clone(draft.value),preset:2},
 function beginSlider(key:'speed'|'deadzone'){if(draft.value)sliderDraft={key,value:draft.value[key]};}
 function cancelSlider(){if(sliderDraft&&draft.value)draft.value[sliderDraft.key]=sliderDraft.value;sliderDraft=undefined;}
 watch(()=>props.disabled,value=>{if(value&&draft.value&&!busy.value)close();});
+watch(()=>!!draft.value,open=>{
+  if(open)releaseBackgroundHold=acquireBackgroundHold?.();
+  else{releaseBackgroundHold?.();releaseBackgroundHold=undefined;}
+  reconcileWidth();
+},{flush:'sync'});
 onMounted(()=>{void refresh();window.addEventListener('ipc:gamepad-back',back);});
-onBeforeUnmount(()=>{alive=false;window.removeEventListener('ipc:gamepad-back',back);});
+onBeforeUnmount(()=>{
+  alive=false;
+  releaseBackgroundHold?.();releaseBackgroundHold=undefined;
+  reconcileWidth();
+  window.removeEventListener('ipc:gamepad-back',back);
+});
 </script>
 
 <template>
@@ -105,7 +140,7 @@ onBeforeUnmount(()=>{alive=false;window.removeEventListener('ipc:gamepad-back',b
 .profile{display:grid;grid-template-columns:max-content minmax(0,1fr) max-content;align-items:center;gap:7px;margin-top:8px;font-size:12px}
 .profile .error{grid-column:1/-1}.error{color:var(--danger);margin:0;font-size:13px;overflow-wrap:anywhere}
 .editor-backdrop{position:fixed;inset:0;z-index:1040;display:grid;place-items:center;background:rgb(0 0 0/.62);padding:14px}
-.editor{width:min(100%,980px);max-height:calc(100dvh - 28px);display:flex;flex-direction:column;min-width:0;background:var(--bg-card,#181b1f);color:var(--text,#f1f1f1);border:1px solid var(--console-line,#343840);border-radius:8px;overflow:hidden}
+.editor{width:min(100%,1120px);max-height:calc(100dvh - 28px);display:flex;flex-direction:column;min-width:0;background:var(--bg-card,#181b1f);color:var(--text,#f1f1f1);border:1px solid var(--console-line,#343840);border-radius:8px;overflow:hidden}
 .editor-bar{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 14px;border-block-end:1px solid var(--console-line,#343840)}
 footer.editor-bar{justify-content:flex-end;border-block-end:0;border-block-start:1px solid var(--console-line,#343840)}
 .editor h2{font-size:16px;margin:0}.editor h3{font-size:13px;margin:0;color:var(--text-dim,#bdbfc4)}

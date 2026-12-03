@@ -23,7 +23,7 @@ const mock={
   '@/router':`export const ROUTES=[];`,
   '@/bridge/ipc':`export const isNativeRuntime=true;export const getLastGamepadState=()=>null;export const on=()=>()=>{};export const emitNativeEvent=()=>{};export const invoke=async(method,args)=>window.mock(method,args);`,
   '@/bridge/yeman':`export const summonGet=async()=>({mouseBackend:'ymcc'});export const oemKeysGet=async()=>({keys:[]});export const summonSet=async()=>({});`,
-  '@/bridge/api':`export const dialog={};export const keyboard={};`,
+  '@/bridge/api':`export const dialog={};export const keyboard={};export const windowApi={controllerEditorWidth:(owner,enabled,scale)=>window.mock('window.controllerEditorWidth',{owner,enabled,scale})};`,
   '@/bridge/gameproc':`export const getMouseModeState=async()=>window.mock('mouseMode.get');export const setMouseModePolicy=async mode=>window.mock('mouseMode.setPolicy',{mode});export const setMouseBackend=async backend=>window.mock('mouseMode.setBackend',{backend});`,
   '@/bridge/settingsRepository':`export const loadSettings=async()=>({});export const compareAndSwapInputSettings=async()=>({});`,
   '@/bridge/controllerShortcutStorage':`export function preserveControllerShortcutRecords(){}`,
@@ -35,7 +35,8 @@ const mock={
 const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
   import {createApp} from 'vue';import Card from '@/components/ControllerShortcutsCard.vue';import {startGamepad} from '@/gamepad/engine';
   const presets=${JSON.stringify(presets)};let saved=structuredClone(presets[0]),sequence=0,mode='auto',backend='ymcc';
-  window.writes=[];window.mock=async(name,args)=>{
+  window.writes=[];window.widths=[];window.mock=async(name,args)=>{
+    if(name==='window.controllerEditorWidth'){window.widths.push(args);return {ok:true};}
     if(name==='mouseMode.profile.set'){saved=structuredClone(args.profile);window.writes.push(saved);}
     if(name.startsWith('mouseMode.profile'))return {ok:true,profile:structuredClone(saved),presets};
     if(name==='mouseMode.rules.get')return {ok:true,blacklist:[],whitelist:[]};
@@ -93,6 +94,7 @@ try{
     const pad=async action=>{await page.evaluate(action=>window.pad(action),action);await page.waitForTimeout(85);};
     await pad('confirm');
     const modal=page.getByRole('dialog',{name:'编辑 YMCC 鼠标配置'});await modal.waitFor();
+    await page.waitForFunction(()=>window.widths.some(w=>w.enabled&&w.scale===2));
     assert.equal(await page.evaluate(()=>document.activeElement.textContent.trim()),'返回');
     await pad('page-next');assert.equal(await page.evaluate(()=>window.navigated),undefined);
     await pad('nav-down');assert(await modal.evaluate(el=>el.contains(document.activeElement)));
@@ -107,6 +109,7 @@ try{
     await page.getByRole('listbox').waitFor();await pad('nav-down');await pad('confirm');
     await page.getByRole('listbox').waitFor({state:'detached'});
     await pad('back');await modal.waitFor({state:'detached'});
+    await page.waitForFunction(()=>window.widths.length===2&&!window.widths[1].enabled&&window.widths[1].owner===window.widths[0].owner);
     assert(await trigger.evaluate(el=>el===document.activeElement));assert.equal(await page.evaluate(()=>window.writes.length),0);
     await pad('confirm');await modal.waitFor();
     const speed=modal.getByRole('slider',{name:'指针速度'});await speed.focus();await pad('confirm');await pad('slider-increase');

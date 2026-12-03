@@ -74,7 +74,11 @@ struct Source {
     std::uint64_t identity=0,power=0,binding=0,mode=0;
     bool operator==(const Source&)const=default;
 };
-struct Frame {XINPUT_GAMEPAD pad{};Source source{};std::uint64_t tick=0,lease=0;bool live=false;std::uint64_t sourceSerial=0;};
+struct Frame {
+    XINPUT_GAMEPAD pad{};Source source{};
+    std::uint64_t tick=0,lease=0;bool live=false;std::uint64_t sourceSerial=0,motionUs=0;
+    std::uint64_t motionTime() const noexcept {return motionUs?motionUs:tick*1000;}
+};
 struct Event { enum Kind { Down, Up, Move, Wheel, OpenKeyboard, Pulse } kind; int action=0,x=0,y=0; };
 
 // The serialized sampler owns identity; the consumer sees revocation even
@@ -95,17 +99,18 @@ public:
 };
 
 struct SampleCadence {
-    static constexpr std::uint64_t analogIntervalMs=16;
+    static constexpr std::uint64_t analogIntervalUs=15000;
     struct Admission {bool edge=false,queue=false,active=false;};
     Admission inspect(const Frame& f,std::uint64_t session,int deadzone) const noexcept {
         const auto buttons=f.live?digital(f.pad):0;
         const bool stick=f.live&&analog(f.pad,deadzone);
         const bool edge=session!=session_||f.lease!=lease_||f.live!=live_||f.source!=source_||
             f.sourceSerial!=sourceSerial_||buttons!=buttons_||stick!=stick_;
-        return {edge,edge||(stick&&f.tick-tick_>=analogIntervalMs),buttons!=0||stick};
+        const auto time=f.motionTime();
+        return {edge,edge||(stick&&time>=tick_&&time-tick_>=analogIntervalUs),buttons!=0||stick};
     }
     void accepted(const Frame& f,std::uint64_t session,int deadzone) noexcept {
-        session_=session;lease_=f.lease;tick_=f.tick;source_=f.source;sourceSerial_=f.sourceSerial;live_=f.live;
+        session_=session;lease_=f.lease;tick_=f.motionTime();source_=f.source;sourceSerial_=f.sourceSerial;live_=f.live;
         buttons_=f.live?digital(f.pad):0;stick_=f.live&&analog(f.pad,deadzone);
     }
 private:
@@ -160,8 +165,9 @@ public:
             source_=f.source;sourceSerial_=f.sourceSerial;haveSource_=true;failed_=false;
         }
         const auto d=digital(f.pad);
-        if(!armed_){armed_=d==0&&!analog(f.pad,p.deadzone);tick_=f.tick;return true;}
-        const auto dt=static_cast<double>(std::min<std::uint64_t>(f.tick>tick_?f.tick-tick_:0,32));tick_=f.tick;
+        const auto time=f.motionTime();
+        if(!armed_){armed_=d==0&&!analog(f.pad,p.deadzone);tick_=time;return true;}
+        const auto dt=static_cast<double>(std::min<std::uint64_t>(time>tick_?time-tick_:0,32000))*.001;tick_=time;
         std::bitset<ActionCount> desired;
         auto pressed=[&](unsigned k){return (d&(k==LT?0x10000u:k==RT?0x20000u:buttonMasks[k]))!=0;};
         bool alternate=false;
@@ -189,7 +195,8 @@ public:
         if(wheel==0)remainder_[2]=0;
         auto accumulate=[&](unsigned i,double amount){remainder_[i]+=amount;const int n=static_cast<int>(remainder_[i]);remainder_[i]-=n;return n;};
         const int mx=accumulate(0,dx),my=accumulate(1,dy),mw=accumulate(2,wheel);
-        if((mx||my)&&emit({Event::Move,0,mx,my},1)!=1)return false;
+        // A blocked pointer step must not poison a held stick or lose an owed UP.
+        if((mx||my)&&send({Event::Move,0,mx,my})!=1){remainder_[0]=0;remainder_[1]=0;}
         if(mw&&emit({Event::Wheel,0,0,mw},1)!=1)return false;
         for(int a=1;a<ActionCount&&!failed_;++a)if(desired[a]){
             if(!momentary(a)){if(!held_[a]&&emit({Event::Down,a},1)==1)held_.set(a);}

@@ -44,6 +44,13 @@ int main(int argc,char** argv){
     unsigned moves=0;
     for(unsigned i=0;i<125;++i){input.tick+=8;const auto a=accept(1);if(a.queue&&!a.edge)++moves;}
     verify(moves==62,"steady analog paced to 16 ms per sample");
+    SampleCadence precise;
+    auto sameTick=input;sameTick.motionUs=300000;
+    precise.accepted(sameTick,1,joy.deadzone);
+    sameTick.motionUs+=8000;
+    verify(!precise.inspect(sameTick,1,joy.deadzone).queue,"8 ms within the analog budget does not wake the worker");
+    sameTick.motionUs+=8000;
+    verify(precise.inspect(sameTick,1,joy.deadzone).queue,"analog step arrives in 16 ms even if the coarse clock does not advance");
     input.pad.sThumbLX=0;
     verify(accept(1).edge&&accept(2).edge,"analog neutral and renewed session both queue");
     ++input.lease;

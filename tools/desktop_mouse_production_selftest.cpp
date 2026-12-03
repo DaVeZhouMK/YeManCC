@@ -31,6 +31,8 @@ namespace ymcc::gameInventory {
 }
 static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveObservation;
 static std::atomic<std::uint64_t> g_desktopMouseBoundary{1},g_desktopMouseSummonUntil{0},g_gameRulesEpoch{11};
+static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
+static std::atomic<bool> g_desktopMouseCursorEvents{true};
 static std::atomic<int> g_mousePolicyMode{2};
 static SharedPowerV1 g_desktopMousePower;
 static ymcc::mousePolicy::Context g_desktopMouseContext;
@@ -70,6 +72,7 @@ static struct Policy {
 static bool sleepCurrent=true,steam=false,poolReady=true;
 static std::string backend="ymcc";
 static ULONGLONG modeledTick=100;
+static std::uint64_t desktopMouseMotionTime(){return modeledTick*1000;}
 static double wall=50;
 static std::uintptr_t observedWindow=10;
 static DWORD observedPid=20;
@@ -90,6 +93,9 @@ static double sgNowEpoch(){return wall;}
 static HWND hwnd(std::uintptr_t n){return reinterpret_cast<HWND>(n);}
 static HWND modelForeground(){return hwnd(observedWindow);}
 static HWND hit=hwnd(30),capture=nullptr,focus=hwnd(30),hitRoot=hwnd(10);
+static HWND menuOwner=nullptr,activePopup=nullptr;
+static DWORD guiFlags=0,cursorFlags=CURSOR_SHOWING;
+static unsigned cursorInfoReads=0;
 static POINT cursor{-100,30},hitPoint{};
 static RECT modeledClip{-500,0,101,101};
 static bool guiReady=true,hasMonitor=true,advancingCursor=false,revokeAtHit=false,remapAtHit=false;
@@ -97,22 +103,26 @@ static unsigned moves=0,cursorReads=0;
 static constexpr DWORD unsafePid=42,shellPid=43;
 static HWND shellWindow=hwnd(50),shellChildRoot=hwnd(51);
 static DWORD modelWindowOwner(HWND window,DWORD* out){
-    *out=window==hwnd(99)||window==hwnd(56)?unsafePid:
-         window>=hwnd(50)&&window<=hwnd(55)?shellPid:observedPid;return window&&*out?1u:0u;
+    const auto pid=window==hwnd(99)||window==hwnd(56)?unsafePid:
+         window>=hwnd(50)&&window<=hwnd(55)?shellPid:observedPid;
+    if(out)*out=pid;
+    return window&&pid?(window==hwnd(61)?2u:1u):0u;
 }
 static HWND modelRoot(HWND window,UINT){return window==hwnd(30)?hitRoot:window==hwnd(55)?shellChildRoot:window;}
 static HWND modelShellWindow(){return shellWindow;}
 static int modelClass(HWND window,wchar_t* out,int capacity){
-    const std::wstring_view name=window==hwnd(51)||window==hwnd(56)?L"Shell_TrayWnd":
+    const std::wstring_view name=window==hwnd(60)||window==hwnd(61)?L"#32768":window==hwnd(51)||window==hwnd(56)?L"Shell_TrayWnd":
         window==hwnd(52)?L"Shell_SecondaryTrayWnd":window==hwnd(53)?L"WorkerW":L"CabinetWClass";
     if(static_cast<int>(name.size())>=capacity)return 0;
     name.copy(out,name.size());out[name.size()]=0;return static_cast<int>(name.size());
 }
 static BOOL modelGui(DWORD,GUITHREADINFO* info){
-    info->hwndActive=modelForeground();info->hwndCapture=capture;info->hwndFocus=focus;
+    info->hwndActive=activePopup?activePopup:modelForeground();info->hwndCapture=capture;info->hwndFocus=focus;
+    info->hwndMenuOwner=menuOwner;info->flags=guiFlags;
     return guiReady&&info->cbSize==sizeof(*info);
 }
 static BOOL modelCursor(POINT* out){*out=cursor;if(advancingCursor&&++cursorReads>1)++out->x;return TRUE;}
+static BOOL modelCursorInfo(CURSORINFO* out){++cursorInfoReads;out->flags=cursorFlags;return out->cbSize==sizeof(*out);}
 static BOOL modelClip(RECT* out){*out=modeledClip;return TRUE;}
 static HMONITOR modelMonitor(POINT,DWORD){return hasMonitor?reinterpret_cast<HMONITOR>(1):nullptr;}
 static HWND modelHit(POINT point){hitPoint=point;if(revokeAtHit)observedWindow=11;if(remapAtHit)++g_xinputSlotIdentityEpoch;return hit;}
@@ -134,6 +144,7 @@ static Detection& nativeAutomaticGameDetection(){return detection;}
 #define GetClassNameW modelClass
 #define GetGUIThreadInfo modelGui
 #define GetCursorPos modelCursor
+#define GetCursorInfo modelCursorInfo
 #define GetClipCursor modelClip
 #define MonitorFromPoint modelMonitor
 #define WindowFromPoint modelHit
@@ -187,6 +198,19 @@ int main(){
     verify(!dispatch(key)&&injected.empty(),"Start11 never receives mapped Backspace");
     verify(dispatch(click)==1&&dispatch(scroll)==1&&injected.size()==2,
         "Start11 may still receive intentional click and wheel");
+    verify(cursorInfoReads==1,"pointer visibility is sampled once, not for clicks or wheel");
+    cursorFlags=CURSOR_SHOWING|CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+    verify(!dispatch(move)&&!dispatch(move)&&moves==1&&cursorInfoReads==2,"hide event suppresses movement without per-frame reads");
+    cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+    verify(dispatch(move)&&moves==2&&cursorInfoReads==3,"show event restores the next movement");
+    moves=1;
+    guiFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE;menuOwner=hwnd(10);activePopup=capture=hit=hwnd(60);
+    verify(dispatch(move)&&moves==2,"verified same-thread Win32 popup continues receiving movement");
+    activePopup=capture=hit=hwnd(61);
+    verify(!dispatch(move)&&moves==2,"same-process popup in another thread is not trusted");
+    activePopup=capture=hit=hwnd(60);menuOwner=hwnd(99);
+    verify(!dispatch(move)&&moves==2,"foreign menu owner does not override active window validation");
+    activePopup=capture=menuOwner=nullptr;guiFlags=0;moves=1;
     hit=hwnd(99);
     verify(!dispatch(move)&&!dispatch(click)&&!dispatch(scroll)&&moves==1&&injected.size()==2,
         "hovered unclassified game gets no move, click or wheel with shell still foreground");
@@ -245,8 +269,12 @@ int main(){
     frame.pad.wButtons=XINPUT_GAMEPAD_A;frame.tick+=16;
     verify(mapper.frame(frame,profile,false,dispatch)&&injected.back().kind==Event::Down,"stable shell allows drag start");
     frame.pad.sThumbLY=-32767;frame.tick+=16;hit=hwnd(99);capture=hwnd(30);
-    verify(!mapper.frame(frame,profile,false,dispatch),"active drag fails when its next movement hits an unsafe window");
-    verify(mapper.reset(dispatch)&&injected.back().kind==Event::Up,"rejected drag releases its owned button");
+    const auto beforeBlockedDrag=moves;
+    verify(mapper.frame(frame,profile,false,dispatch)&&moves==beforeBlockedDrag&&mapper.pointerButtonHeld(),
+        "unsafe movement is dropped without disarming a held stick or its button release");
+    frame.pad.wButtons=0;frame.tick+=16;hit=hwnd(30);
+    verify(mapper.frame(frame,profile,false,dispatch)&&moves==beforeBlockedDrag+1&&injected.back().kind==Event::Up,
+        "first safe movement and button release proceed without re-centering");
 
     using ymcc::input::identityRefresh::Kind;
     const auto slot=[&](unsigned number,Kind kind,bool pathProvider){

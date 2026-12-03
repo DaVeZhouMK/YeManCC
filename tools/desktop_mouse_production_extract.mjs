@@ -8,7 +8,7 @@ assert.ok(out,'Expected generated include path');
 const text=fs.readFileSync(source,'utf8');
 const functions=['desktopMouseBoundary','nativeValveStoreObservation','desktopMousePhysicalFrame','desktopMouseOfferInput','desktopMouseDisarm',
   'desktopMouseGameClear','desktopMouseSourceKnownAbsent','desktopMouseRefreshGameProof','desktopMouseCurrent','desktopMouseWindowPermitted','desktopMouseMenuApproach',
-  'desktopMouseSourceCurrent','desktopMouseDispatch','desktopMouseSilenceRemainingMs','desktopMouseDeadline','desktopMousePump'];
+  'desktopMouseSourceCurrent','desktopMouseCursorVisible','desktopMousePopup','desktopMouseDispatch','desktopMouseSilenceRemainingMs','desktopMouseDeadline','desktopMousePump'];
 const definitions=functions.map(name=>extract(text,name));
 fs.writeFileSync(out,definitions.map(fn=>fn.code).join('\n'),{flag:'wx'});
 console.log(JSON.stringify(definitions.map(({symbol,sha256})=>({symbol,sha256}))));
