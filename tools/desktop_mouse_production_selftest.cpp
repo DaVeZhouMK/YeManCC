@@ -141,6 +141,7 @@ static HWND hit=hwnd(30),capture=nullptr,focus=hwnd(30),hitRoot=hwnd(10);
 static HWND menuOwner=nullptr,activePopup=nullptr;
 static DWORD guiFlags=0,cursorFlags=CURSOR_SHOWING;
 static unsigned cursorInfoReads=0;
+static bool cursorInfoReady=true,cursorEventAtHit=false;
 static POINT cursor{-100,30},hitPoint{};
 static RECT modeledClip{-500,0,101,101};
 static bool guiReady=true,hasMonitor=true,advancingCursor=false,revokeAtHit=false,remapAtHit=false;
@@ -167,10 +168,14 @@ static BOOL modelGui(DWORD,GUITHREADINFO* info){
     return guiReady&&info->cbSize==sizeof(*info);
 }
 static BOOL modelCursor(POINT* out){*out=cursor;if(advancingCursor&&++cursorReads>1)++out->x;return TRUE;}
-static BOOL modelCursorInfo(CURSORINFO* out){++cursorInfoReads;out->flags=cursorFlags;return out->cbSize==sizeof(*out);}
+static BOOL modelCursorInfo(CURSORINFO* out){++cursorInfoReads;out->flags=cursorFlags;return cursorInfoReady&&out->cbSize==sizeof(*out);}
 static BOOL modelClip(RECT* out){*out=modeledClip;return TRUE;}
 static HMONITOR modelMonitor(POINT,DWORD){return hasMonitor?reinterpret_cast<HMONITOR>(1):nullptr;}
-static HWND modelHit(POINT point){hitPoint=point;if(revokeAtHit)observedWindow=11;if(remapAtHit)++g_xinputSlotIdentityEpoch;return hit;}
+static HWND modelHit(POINT point){
+    hitPoint=point;if(revokeAtHit)observedWindow=11;if(remapAtHit)++g_xinputSlotIdentityEpoch;
+    if(cursorEventAtHit)++g_desktopMouseCursorEpoch;
+    return hit;
+}
 static BOOL modelSetCursor(int x,int y){cursor={x,y};++moves;return TRUE;}
 static unsigned cursorWakePackets=0,cursorWakeAttempts=0;
 static bool cursorWakeSucceeds=true;
@@ -425,6 +430,38 @@ int main(){
         cursorWakeSucceeds=true;
         cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
         verify(step()&&cursorWakeAttempts==before+2,"visible gesture never emits the extra input packet");
+        modeledTick=xboxFrame.tick;
+    }
+    {
+        auto visibilityFrame=xboxFrame;
+        visibilityFrame.tick=modeledTick=2000;
+        cursor={-400,30};hit=hwnd(30);
+        const auto step=[&](ULONGLONG elapsed=0){visibilityFrame.tick=modeledTick+=elapsed;return desktopMouseDispatch(move,visibilityFrame);};
+        const auto before=cursorWakeAttempts;
+        cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+        verify(step()&&cursorWakeAttempts==before+1,"suppression starts the shared wake cooldown");
+        cursorFlags=0;++g_desktopMouseCursorEpoch;
+        const auto whileCooling=moves;
+        verify(step(16)&&step(64)&&cursorWakeAttempts==before+1&&moves==whileCooling+2,
+            "hidden transition during cooldown keeps positioning without spending a packet");
+        verify(step(45)&&cursorWakeAttempts==before+2,
+            "the same hidden gesture can still wake on its first allowed step");
+        verify(step(16)&&cursorWakeAttempts==before+2,"a real attempt still spends the hidden episode");
+        // A failed or invalidated visibility observation is not a routing failure.
+        const auto beforeMove=moves;
+        cursorInfoReady=false;++g_desktopMouseCursorEpoch;
+        verify(step(16)&&moves==beforeMove+1&&cursorWakeAttempts==before+2,
+            "unavailable visibility keeps a checked move without injecting a wake");
+        hit=hwnd(99);
+        verify(!step(16)&&moves==beforeMove+1,"unknown visibility never admits a foreign hit");
+        cursorInfoReady=true;cursorFlags=CURSOR_SUPPRESSED;cursorEventAtHit=true;++g_desktopMouseCursorEpoch;
+        hit=hwnd(30);
+        verify(step(125)&&moves==beforeMove+2&&cursorWakeAttempts==before+2,
+            "late visibility event skips only the wake packet, not the checked move");
+        revokeAtHit=true;
+        verify(!step(16)&&moves==beforeMove+2,"foreground revocation still denies the checked move");
+        cursorEventAtHit=revokeAtHit=false;observedWindow=10;
+        cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
         modeledTick=xboxFrame.tick;
     }
     verify(dispatch(key)==1&&injected.back().action==Backspace,"known shell focus receives configured keys");

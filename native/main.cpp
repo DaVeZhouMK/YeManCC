@@ -69924,11 +69924,13 @@ static DesktopCursorObservation& desktopMouseCursorVisibility() {
     return cache.observed;
 }
 
-static bool desktopMouseWakeCursor(POINT target) {
+static bool desktopMouseWakeCursor(POINT target,bool* hiddenWakeAttempted) {
     static ULONGLONG nextAttempt=0; // active motion only
     const auto now=GetTickCount64();
     if(now<nextAttempt)return false;
     nextAttempt=now+125;
+    // A deferred wake has not used the hidden episode's one attempt.
+    if(hiddenWakeAttempted)*hiddenWakeAttempted=true;
     // A real mouse-input packet lets Windows leave touch suppression. Use the
     // center of the checked pixel's absolute bucket, including on left monitors.
     const auto normalized=[](LONG point,int origin,int span,LONG& value){
@@ -69968,7 +69970,6 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     if(c.pointerOnly&&!pointer)return 0;
     const auto cursorEpoch=move?g_desktopMouseCursorEpoch.load(std::memory_order_acquire):0;
     auto* cursorObservation=move?&desktopMouseCursorVisibility():nullptr;
-    if(cursorObservation&&cursorObservation->state==DesktopCursor::Unknown)return 0;
 
     GUITHREADINFO gui{};gui.cbSize=sizeof(gui);
     const HWND foreground=reinterpret_cast<HWND>(c.window);
@@ -70004,16 +70005,16 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     }
     if(!desktopMouseCurrent()||!desktopMouseSourceCurrent(frame))return 0;
     if(move){
-        if(cursorEpoch!=g_desktopMouseCursorEpoch.load(std::memory_order_acquire))return 0;
         // Ordinary hiding may be intentional. One try per gesture/visibility
         // episode, never in a menu, in a drag, or over approach-only surfaces.
         const bool hiddenWake=ownedHit&&cursorObservation->state==DesktopCursor::Hidden&&!cursorObservation->hiddenWakeAttempted&&
             !c.pointerOnly&&!gui.hwndCapture&&!(gui.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))&&
             !g_desktopMouseMapper.pointerButtonHeld();
-        if(hiddenWake)cursorObservation->hiddenWakeAttempted=true;
-        // Wake at the checked pixel even at a clip edge. A throttled or failed
-        // wake never throttles the ordinary checked cursor positioning.
-        if(ownedHit&&(hiddenWake||cursorObservation->state==DesktopCursor::Suppressed)&&desktopMouseWakeCursor(target))return 1;
+        // Visibility is only needed for the extra wake packet. Positioning
+        // still uses the live routing checks even if visibility is unknown.
+        if(ownedHit&&(hiddenWake||cursorObservation->state==DesktopCursor::Suppressed)&&
+           cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire)&&
+           desktopMouseWakeCursor(target,hiddenWake?&cursorObservation->hiddenWakeAttempted:nullptr))return 1;
         if(target.x==start.x&&target.y==start.y)return 1;
         return SetCursorPos(target.x,target.y)?1:0;
     }
