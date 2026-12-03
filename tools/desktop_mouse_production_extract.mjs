@@ -6,11 +6,12 @@ import { extract } from './fixtures/legion_motion_consumer/extract_main.mjs';
 const [out,source=path.join(import.meta.dirname,'../native/main.cpp')]=process.argv.slice(2);
 assert.ok(out,'Expected generated include path');
 const text=fs.readFileSync(source,'utf8');
-const functions=['sgBaseName','sgNamePatternMatches','sgNameExcludedBy','nativeIsConfiguredGameExe',
+const functions=['inputHostBeginBuildPersona','inputHostEndBuildPersona','inputHostSetBoundPersona','inputHostClearBoundPersona',
+  'sgBaseName','sgNamePatternMatches','sgNameExcludedBy','nativeIsConfiguredGameExe',
   'desktopMouseFocusBoundary','desktopMouseBoundary','nativeValveStoreObservation','desktopMousePhysicalFrame','desktopMouseOfferInput','desktopMouseDisarm',
   'desktopMousePauseForFocus','desktopMouseFocusCanResume','desktopMouseResumePointer',
   'desktopMouseGameClear','desktopMouseBeforeExecutableLaunch','desktopMouseFinishExecutableLaunch','desktopMouseWithExecutableLaunch',
-  'desktopMouseWantsStartupWindowFact','desktopMouseGameStartupHint','desktopMouseSourceKnownAbsent','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseCurrent','desktopMouseRebindFocus','desktopMouseWindowPermitted','desktopMouseMenuApproach',
+  'desktopMouseWantsStartupWindowFact','desktopMouseGameStartupHint','desktopMouseSourceKnownAbsent','desktopMouseReadDeckState','desktopMouseRefreshDeckProof','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseCurrent','desktopMouseRebindFocus','desktopMouseWindowPermitted','desktopMouseMenuApproach',
   'desktopMouseSourceCurrent','desktopMouseCursorVisibility','desktopMouseWakeCursor','desktopMousePopup','desktopMouseDispatch',
   'desktopMouseSilenceRemainingMs','desktopMouseActiveRemainingMs','desktopMouseDeadline','desktopMousePump'];
 const definitions=functions.map(name=>extract(text,name));

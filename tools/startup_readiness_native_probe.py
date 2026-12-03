@@ -3,7 +3,7 @@ import re,sys
 root=Path(__file__).resolve().parent.parent
 out=Path(sys.argv[1]).resolve();out.mkdir(parents=True,exist_ok=True)
 source=(root/'native/main.cpp').read_text(encoding='utf-8-sig')
-names=['effectiveRuntimeInputSettings','publishStartupInputState','skipDisabledStartupInputGate','initializeStartupInputGate','recordStartupInputAttempt','observeStartupInputGate']
+names=['effectiveInputShortcutRuntimeLocked','effectiveRuntimeInputSettings','publishStartupInputState','skipDisabledStartupInputGate','initializeStartupInputGate','recordStartupInputAttempt','observeStartupInputGate']
 parts=[]
 for name in names:
  m=re.search(r'^static (?:void|json) '+name+r'\([^\n]*\) \{\n.*?^\}\n',source,re.M|re.S)
@@ -25,6 +25,9 @@ head=r'''
 #include "@ROOT@/native/virtual_start_protection.h"
 #include "@ROOT@/native/game_input_override.h"
 #include "@ROOT@/native/input_shortcut_toggle.h"
+#include "@ROOT@/native/desktop_mouse_deck_proof.h"
+using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
+static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
 using json = nlohmann::json;
 using ULONGLONG = unsigned long long;
 using S = ymcc::StartupInputState;

@@ -4,10 +4,13 @@
 #include "../native/monitor_identity.h"
 #include "../native/sleep_power_state.h"
 #include "../native/ymcc_desktop_mouse.h"
+#include "../native/desktop_mouse_deck_proof.h"
+#include "../native/input_shortcut_toggle.h"
 #include "../native/xinput_identity_refresh_policy.h"
 #include <bit>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <latch>
 #include <thread>
@@ -113,7 +116,22 @@ static Cancellation g_desktopMousePowerCancellation;
 static Cancellation observeSharedPowerRevocation(const SharedPowerV1&){return {};}
 static bool sharedPowerLifecycleCurrent(const SharedPowerV1& value){return sleepCurrent&&value.generation==21;}
 static bool captureSharedPowerLifecycle(SharedPowerV1& value){value=g_desktopMousePower;return sharedPowerLifecycleCurrent(value);}
-static bool mouseModeSteamDeckBlocked(){return steam;}
+using ymcc::desktopMouse::DeckState;
+using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
+static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
+static std::mutex modeledSettingsMx,g_inputShortcutRuntimeMx,g_inputHostPersonaMx;
+static ymcc::InputShortcutRuntime g_inputShortcutRuntime;
+static std::string g_inputHostBuildPersona,g_inputHostAttemptPersona,g_inputHostBoundPersona;
+static void inputHostRefreshPersonaMatchLocked() noexcept {}
+static const std::string& gameInputOwnerSession(){static const std::string session="fixture";return session;}
+using json=nlohmann::json;
+static auto modeledInput=std::make_shared<json>(json::object());
+static bool modeledPrimary=true;
+static std::shared_ptr<const json> ymSettingsSectionView(const char*,bool* primary){
+    std::lock_guard lock(modeledSettingsMx);*primary=modeledPrimary;return modeledInput;
+}
+static DeckState desktopMouseReadDeckState();
+static bool mouseModeSteamDeckBlocked(){return steam||desktopMouseReadDeckState()==DeckState::Owned;}
 static std::string mouseModeSelectedBackend(){return backend;}
 static ULONGLONG modelTick(){return modeledTick;}
 static double sgNowEpoch(){return wall;}
@@ -194,6 +212,7 @@ int main(){
     auto verify=[&](bool value,const char* what){++checks;if(!value){std::cerr<<what<<'\n';std::exit(1);}};
     auto deliver=[] {auto work=std::exchange(queued,{});if(work)work();};
     auto publish=[](const NativeGameValveSnapshot& value){g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(value));};
+    const auto deckProof=[](DeckState state,ULONGLONG at){return g_desktopMouseDeckProof.publish(g_desktopMouseDeckProof.readToken(),state,at);};
     NativeGameValveSnapshot noGame;
     g_desktopMousePower.generation=21;
     g_desktopMousePower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
@@ -206,6 +225,11 @@ int main(){
     g_desktopMouseContext.desktop=true;g_desktopMouseContext.pointerOnly=true;
     verify(!desktopMouseCurrent(),"no snapshot denies Start11 output");
     publish(noGame);
+    verify(!desktopMouseCurrent(),"missing Deck proof denies otherwise qualified desktop");
+    desktopMouseRefreshDeckProof();
+    verify(offers==1&&queued,"Deck proof queues on the existing pool");
+    desktopMouseRefreshDeckProof();verify(offers==1,"focus wakes share one pending Deck proof");
+    deliver();offers=0;
     verify(desktopMouseCurrent(),"empty proof uses qualification rules, not positive target rules");
     g_desktopMouseContext.desktop=false;
     verify(!desktopMouseCurrent(),"stable same-process but unclassified new app denied despite fresh proof");
@@ -217,7 +241,13 @@ int main(){
     publish(noGame);observedWindow=11;verify(!desktopMouseCurrent(),"new foreground cannot receive old output");observedWindow=10;
     observedPid=21;verify(!desktopMouseCurrent(),"reused window with different owner rejects old output");observedPid=20;
     sleepCurrent=false;verify(!desktopMouseCurrent(),"sleep cancels output");sleepCurrent=true;
-    steam=true;verify(!desktopMouseCurrent(),"Steam Deck transition cancels output");steam=false;
+    inputHostBeginBuildPersona("steamdeck");
+    verify(!desktopMouseCurrent()&&desktopMouseReadDeckState()==DeckState::Owned,"Steam Deck build revokes output immediately");
+    inputHostSetBoundPersona("steamdeck");inputHostEndBuildPersona();
+    verify(!desktopMouseCurrent()&&desktopMouseReadDeckState()==DeckState::Owned,"still-bound Deck denies after build ends");
+    inputHostClearBoundPersona();
+    verify(!desktopMouseCurrent()&&desktopMouseReadDeckState()==DeckState::Clear,"Deck teardown cannot revive a pre-transition proof");
+    verify(deckProof(DeckState::Clear,modeledTick),"fresh Deck clearance can restore the qualified desktop");
     g_desktopMouseSummonUntil=101;verify(!desktopMouseCurrent(),"summon fences output before presentation");g_desktopMouseSummonUntil=0;
     g_desktopMouseBoundary=2;verify(!desktopMouseCurrent(),"obsolete lease cannot emit");g_desktopMouseBoundary=1;
     ++g_gameRulesEpoch;verify(!desktopMouseCurrent(),"new rules retire old admission");--g_gameRulesEpoch;
@@ -232,6 +262,44 @@ int main(){
     const Frame xboxFrame{{},xbox,100,1,true,xboxSerial};
     const auto dispatch=[&](const Event& event){return desktopMouseDispatch(event,xboxFrame);};
     const Event move{Event::Move,0,12,1},click{Event::Down,LeftClick},scroll{Event::Wheel,0,0,1},key{Event::Down,Backspace};
+    {
+        std::unique_lock settings(modeledSettingsMx);
+        std::unique_lock shortcut(g_inputShortcutRuntimeMx);
+        std::unique_lock host(g_inputHostPersonaMx);
+        // A return while the locks are still held, not an elapsed-time guess.
+        auto dispatchWhileLocked=std::async(std::launch::async,[&]{return dispatch(move);});
+        const bool ready=dispatchWhileLocked.wait_for(std::chrono::seconds(2))==std::future_status::ready;
+        host.unlock();shortcut.unlock();settings.unlock();
+        verify(ready&&dispatchWhileLocked.get()==1,"qualified movement must dispatch without waiting for Settings, shortcuts, or Host");
+        cursor.x-=move.x;cursor.y-=move.y;--moves;
+    }
+    {
+        const auto old=g_desktopMouseDeckProof.readToken();
+        DesktopMouseDeckChange settings(g_desktopMouseDeckProof,true);
+        verify(dispatch(click)==0,"an in-flight intent commit denies a new down");
+        verify(!g_desktopMouseDeckProof.publish(old,DeckState::Clear,modeledTick),"an overlapping observation cannot revive a retired receipt");
+        verify(dispatch({Event::Up,LeftClick})==1&&!injected.empty()&&injected.back().kind==Event::Up,
+            "revoked admission still settles owed ups");
+        injected.clear();
+    }
+    verify(!desktopMouseCurrent(),"commit completion does not validate old Deck evidence");
+    verify(deckProof(DeckState::Clear,modeledTick),"fresh receipt restores movement after a settled write");
+    {
+        const auto originalTick=modeledTick;
+        modeledTick+=ymcc::desktopMouse::DeckProof::MaxAgeMs;
+        verify(!desktopMouseCurrent(),"Deck proof expires even without a background response");
+        modeledPrimary=false;
+        desktopMouseRefreshDeckProof();deliver();
+        verify(!desktopMouseCurrent(),"a missing primary settings snapshot does not grant output");
+        modeledPrimary=true;
+        modeledTick+=1000;
+        *modeledInput={{"outputTarget",{{"persona","steamdeck"},{"buttonMappingEnabled",true}}}};
+        desktopMouseRefreshDeckProof();deliver();
+        verify(g_desktopMouseDeckProof.state(modeledTick)==DeckState::Owned&&!desktopMouseCurrent(),"effective stored Deck intent denies before Host build");
+        modeledInput->clear();
+        modeledTick=originalTick;offers=0;
+        verify(deckProof(DeckState::Clear,modeledTick),"restore independently qualified desktop proof for remaining controls");
+    }
     verify(dispatch(move)==1&&moves==1&&injected.empty()&&cursor.x==-88&&hitPoint.x==cursor.x,
         "Start11 movement positions cursor at the checked destination without SendInput");
     verify(!dispatch(key)&&injected.empty(),"Start11 never receives mapped Backspace");
@@ -584,6 +652,7 @@ int main(){
     const auto beforeExpiryTick=modeledTick;
     const auto expiryTick=noGame.qualificationObservedAt+ymcc::mousePolicy::DesktopGameProofMaxAgeMs;
     modeledTick=expiryTick-1;
+    verify(deckProof(DeckState::Clear,modeledTick),"qualify Deck owner independently for the game expiry check");
     armFocusCase(true);
     g_xinputPads[1].wButtons=0;read(2);desktopMousePump();
     using DeadlineClock=std::chrono::steady_clock;
@@ -609,6 +678,7 @@ int main(){
     verify(injected.size()==beforeExpiry+3&&injected.back().kind==Event::Down,"neutral and a new press restore right click");
     desktopMouseDisarm();
     modeledTick=beforeExpiryTick;publish(noGame);
+    verify(deckProof(DeckState::Clear,modeledTick),"restore the modeled clock and its Deck proof");
 
     armFocusCase(true);
     g_xinputPads[1].wButtons=0;read(2);desktopMousePump();

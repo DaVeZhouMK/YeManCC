@@ -53,7 +53,7 @@ export function runStartupObserver(repo,out,compiler){
  const main=fs.readFileSync(path.join(repo,'native/main.cpp'),'utf8').replaceAll('\r\n','\n');
  const head=/head=r'''([\s\S]*?)'''\.replace/.exec(probe)?.[1],foot=/foot=r'''([\s\S]*?)'''/.exec(probe)?.[1];
  if(!head||!foot)throw Error('STARTUP_OBSERVER_FIXTURE_CHANGED');
- const names=['effectiveRuntimeInputSettings','publishStartupInputState','skipDisabledStartupInputGate','initializeStartupInputGate','recordStartupInputAttempt','observeStartupInputGate'];
+ const names=['effectiveInputShortcutRuntimeLocked','effectiveRuntimeInputSettings','publishStartupInputState','skipDisabledStartupInputGate','initializeStartupInputGate','recordStartupInputAttempt','observeStartupInputGate'];
  const parts=names.map(name=>{const match=new RegExp('^static (?:void|json) '+name+'\\([^\\n]*\\) \\{\\n[\\s\\S]*?^\\}\\n','m').exec(main);if(!match)throw Error('STARTUP_OBSERVER_FUNCTION_MISSING:'+name);return match[0];}).join('\n');
  const anchor=/const bool admissionExpired = matchingStartupRequest \?[\s\S]*?VirtualStartProtection::maxMs;/;
  const early=parts.replace(anchor,'const bool admissionExpired = GetTickCount64() - g_startupInputSince >= 15000;');

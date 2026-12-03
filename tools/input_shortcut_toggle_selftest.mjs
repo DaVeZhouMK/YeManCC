@@ -66,7 +66,7 @@ const bindingFiles=new Set([mainPath,fileURLToPath(import.meta.url),
     'tools/fixtures/hc_reviewed_calibration/toolchain.mjs'].map(file=>path.join(root,file))]);
 const inlineHeaders=['oem_vendor_stack.h','shortcut_feedback_native.h','shortcut_steam_buttons.h','shortcut_action_runtime.h',
   'virtual_controller_ui_output_runtime.h','msi_native_foreground_isolation_runtime.h','msi_foreground_isolation_runtime.h','screen_touchpads.h'];
-const compileHeaders=['keyboard_shortcut_sequence.h','input_shortcut_toggle.h','shortcut_window_toggle.h','shortcut_frontend_button.h','shortcut_action_protocol.h',
+const compileHeaders=['keyboard_shortcut_sequence.h','input_shortcut_toggle.h','desktop_mouse_deck_proof.h','shortcut_window_toggle.h','shortcut_frontend_button.h','shortcut_action_protocol.h',
   'keyboard_modifier_event_evidence.h','screen_special_actions.h','steam_qam_followup.h','virtual_target_policy.h','controller_persona.h',
   'boot_mode_shortcuts.h','radial_release.h','virtual_start_protection.h','msi_qs_keyboard_mirror.h','msi_rear_protocol.h','legion_motion_activation.h',
   'input_frame_submission.h','desktop_function_shortcut.h','keyboard_shortcut_sequence_runtime.h','sleep_power_state.h',
@@ -269,6 +269,9 @@ ${cases==='native-recorded-keyboard-chord'&&source.includes('nativeDesktopChordP
 #include <string>
 #include <vector>
 #include "input_shortcut_toggle.h"
+#include "desktop_mouse_deck_proof.h"
+using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
+static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
 #include "shortcut_window_toggle.h"
 #include "shortcut_frontend_button.h"
 #include "shortcut_action_protocol.h"
@@ -527,6 +530,7 @@ static std::atomic<ULONGLONG> g_keyboardModifierHookObservedTick{0}, g_onexX2Hom
 static void keyboardModifierObserveSelfSend(ymcc::keyboardEvents::SourceId,const INPUT*,UINT,UINT) noexcept {}
 static void keyboardModifierObserveLowLevel(const KBDLLHOOKSTRUCT&,WPARAM,ymcc::keyboardEvents::HookObservation) noexcept {}
 static void inputSignalObserveMouse(const MSLLHOOKSTRUCT&,WPARAM,bool) noexcept {}
+static json effectiveInputShortcutRuntimeLocked(const json&);
 static std::mutex g_inputShortcutRuntimeMx;
 static ymcc::InputShortcutRuntime g_inputShortcutRuntime;
 static const std::string& gameInputOwnerSession() { static const std::string s = "memory-session"; return s; }
@@ -1127,7 +1131,7 @@ static uint64_t rogOemKeyboardFallbackMask(){return 0;}
 static void oemBackMappingRefreshGate(bool,const std::string&,bool){}
 `;
 const gateMutation=!desktopCase&&gateCases&&process.env.YMCC_OEM_NATIVE_BEFORE_CONTROL==='1';
-const generatedFunctions=functions.map(extract).sort((a,b)=>source.indexOf(a)-source.indexOf(b)).map(text=>{
+const generatedFunctions=[...functions,'effectiveInputShortcutRuntimeLocked'].map(extract).sort((a,b)=>source.indexOf(a)-source.indexOf(b)).map(text=>{
   if(virtualRearUiFirstMixedKind===5&&text.startsWith('static void msiWmiHandleEvent(')){
     const marker=/\r?\n    \{\r?\n        std::lock_guard<std::mutex> lock\(g_oemProducerMx\);/g;
     assert.equal([...text.matchAll(marker)].length,1,'WMI original admission interleave boundary');

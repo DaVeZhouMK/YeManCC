@@ -38,6 +38,7 @@ struct Context {
  int customRule=0;bool customRulesKnown=true;std::uint64_t customRulesEpoch=0;
  bool desktopOnly=false,powerReady=true,physicalDeck=false,gameRunning=false,pointerOnly=false,explorer=false;
  std::uint64_t desktopBoundary=0,desktopInventory=0,desktopSafety=0;
+ bool desktopDeckKnown=true;
  bool operator==(const Context&)const=default;
 };
 struct Decision {bool on=false;const char* scene="unknown";const char* reason="foreground_unconfirmed";};
@@ -48,6 +49,7 @@ inline Decision decide(Mode m,const Context& c){
  if(c.desktopOnly){
   if(c.physicalDeck)return {false,"steam","physical_steamdeck"};
   if(!c.powerReady)return {false,"unknown","power_not_ready"};
+  if(!c.desktopDeckKnown)return {false,"unknown","desktop_input_owner_unconfirmed"};
   if(c.game||c.gameRunning)return {false,"game","game_foreground"};
   if(c.emulator)return {false,"emulator","emulator_foreground"};
   if(c.gameLibrary)return {false,"game-library","game_library_foreground"};
@@ -217,7 +219,9 @@ class Runtime {
    const auto completedAt=retryRelease?retryNow():std::chrono::steady_clock::time_point{};
    const auto publishedEpoch=publish(result,m,context,rev,d,readEpoch);
    if(!publishedEpoch){first=true;wake();continue;}
-   if(guard&&confirmedReceipt(result)){
+   // An OFF receipt while waiting for desktop ownership is not a completed
+   // guarded enable. Revalidate that request when the async proof arrives.
+   if(guard&&context.desktopDeckKnown&&confirmedReceipt(result)){
     std::lock_guard lock(mx);
     if(requestGuard==guard)requestGuard.reset();
    }

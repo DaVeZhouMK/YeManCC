@@ -9,6 +9,9 @@
 #include "json.hpp"
 #include "virtual_target_policy.h"
 #include "input_shortcut_toggle.h"
+#include "desktop_mouse_deck_proof.h"
+using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
+static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
 using json=nlohmann::json;
 static bool oldDriver=false;
 namespace ymcc::hidHideInstalledVersion { static bool tooOld() noexcept { return oldDriver; } }

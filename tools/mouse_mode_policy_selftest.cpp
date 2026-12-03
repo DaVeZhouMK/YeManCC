@@ -2,6 +2,7 @@
 #include "mouse_mode_policy.h"
 #include "mouse_mode_foreground_rules.h"
 #include "mouse_mode_application_rules.h"
+#include "desktop_mouse_deck_proof.h"
 #include <iostream>
 #include <future>
 #include <vector>
@@ -34,7 +35,9 @@ namespace ymcc::sleeppower {struct SharedPowerV1 {std::uint64_t generation=0;};}
 namespace ymcc::gameInventory {static std::atomic<std::uint64_t> invalidation{0};}
 static std::atomic<std::uint64_t> g_desktopMouseBoundary{0},g_desktopMouseSafety{0},g_desktopMouseSummonUntil{0};
 static std::uint64_t GetTickCount64(){return 0;}
-static std::string mouseModeSelectedBackend(){return "joyxoff";}
+static std::atomic<bool> g_desktopMouseBackendSelected{false};
+static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
+static void desktopMouseRefreshDeckProof(){}
 static bool desktopMousePhysicalDeck(){return false;}
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&){return false;}
 static bool desktopMouseGameClear(const NativeGameValveSnapshot*,std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t){return false;}

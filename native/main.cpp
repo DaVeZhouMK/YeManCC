@@ -85,6 +85,10 @@
 #include "mouse_backend_process.h"
 #include "mouse_mode_com_apartment.h"
 #include "ymcc_desktop_mouse.h"
+#include "desktop_mouse_deck_proof.h"
+
+using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
+static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
 #include <bit>
 #include "mouse_mode_foreground.h"
 #include "mouse_mode_application_rules.h"
@@ -4058,6 +4062,7 @@ static void inputHostSwitchVerificationMaintenanceLocked();
 struct InputHostTargetWriteGuard {
     std::uint64_t ticket = 0;
     bool committed = false, closing = false;
+    ymcc::desktopMouse::DeckProof::Change desktopDeckChange;
     bool admit(const json& before, const json& after);
     void commit() noexcept;
     ~InputHostTargetWriteGuard() noexcept;
@@ -16055,11 +16060,13 @@ static std::string g_inputHostBuildPersona;
 static std::string g_inputHostAttemptPersona;
 static void inputHostBeginBuildPersona(const std::string& persona) {
     std::lock_guard<std::mutex> lock(g_inputHostPersonaMx);
+    const DesktopMouseDeckChange change(g_desktopMouseDeckProof,persona=="steamdeck"||g_inputHostBuildPersona=="steamdeck");
     g_inputHostBuildPersona = persona;
     g_inputHostAttemptPersona = persona;
 }
 static void inputHostEndBuildPersona() {
     std::lock_guard<std::mutex> lock(g_inputHostPersonaMx);
+    const DesktopMouseDeckChange change(g_desktopMouseDeckProof,g_inputHostBuildPersona=="steamdeck");
     g_inputHostBuildPersona.clear();
 }
 static std::string inputHostAttemptPersonaSnapshot() {
@@ -16094,6 +16101,10 @@ static const std::string& bootModeStartupIdentity() {
 // Temporary shortcut switches are native-owned and never enter the settings file.
 static std::mutex g_inputShortcutRuntimeMx;
 static ymcc::InputShortcutRuntime g_inputShortcutRuntime;
+static json effectiveInputShortcutRuntimeLocked(const json& input) {
+    DesktopMouseDeckChange change;
+    return g_inputShortcutRuntime.effective(input,gameInputOwnerSession(),[&]{change.begin(g_desktopMouseDeckProof);});
+}
 static bool msiTargetIntentEvidenceEnabled() noexcept;
 static void msiTargetIntentObserveInput(const json&,const json&,bool,bool) noexcept;
 static void msiTargetIntentDocumentWrite(const json&,const json&,bool,bool,long long,long long) noexcept;
@@ -16101,11 +16112,11 @@ static json effectiveRuntimeInputSettings(const json* suppliedInput = nullptr) {
     const auto input = suppliedInput ? *suppliedInput : ymSettingsSection("input");
     if(!msiTargetIntentEvidenceEnabled()){
         std::lock_guard<std::mutex> lock(g_inputShortcutRuntimeMx);
-        return g_inputShortcutRuntime.effective(input,gameInputOwnerSession());
+        return effectiveInputShortcutRuntimeLocked(input);
     }
     json effective;bool shortcutActive=false;
     {std::lock_guard<std::mutex> lock(g_inputShortcutRuntimeMx);
-        effective=g_inputShortcutRuntime.effective(input,gameInputOwnerSession());
+        effective=effectiveInputShortcutRuntimeLocked(input);
         shortcutActive=g_inputShortcutRuntime.active();}
     msiTargetIntentObserveInput(input,effective,shortcutActive,
         ymcc::gameInputOverrideActive(input,gameInputOwnerSession()));
@@ -16114,7 +16125,7 @@ static json effectiveRuntimeInputSettings(const json* suppliedInput = nullptr) {
 static json inputShortcutRuntimeSnapshot() {
     const auto input = ymSettingsSection("input");
     std::lock_guard<std::mutex> lock(g_inputShortcutRuntimeMx);
-    const auto effective = g_inputShortcutRuntime.effective(input, gameInputOwnerSession());
+    const auto effective = effectiveInputShortcutRuntimeLocked(input);
     const auto target = ymcc::inputShortcutObject(effective, "outputTarget");
     const auto motion = ymcc::inputShortcutObject(effective, "gyroMotion");
     return {{"active", g_inputShortcutRuntime.active()},
@@ -16217,6 +16228,8 @@ bool InputHostTargetWriteGuard::admit(const json& before, const json& after) {
     const auto to = inputHostTargetKey(nextRuntime.effective(ymcc::inputShortcutObject(after,"input"),gameInputOwnerSession()));
     const auto admission = inputHostTargetAdmission(from,to,"settings-commit");
     ticket = admission.requestId; closing = from != to && to == "disabled";
+    if(admission.accepted&&(before.empty()||(from!=to&&(from=="steamdeck"||to=="steamdeck"))))
+        desktopDeckChange.begin(g_desktopMouseDeckProof);
     return admission.accepted;
 }
 void InputHostTargetWriteGuard::commit() noexcept {
@@ -16237,6 +16250,7 @@ static bool clearInputShortcutRuntime() {
     const auto to = inputHostTargetKey(nextRuntime.effective(input,gameInputOwnerSession()));
     const auto admission = inputHostTargetAdmission(from,to,"shortcut-clear");
     if (!admission.accepted) return false;
+    const DesktopMouseDeckChange change(g_desktopMouseDeckProof,g_inputShortcutRuntime.active());
     g_inputShortcutRuntime.clear();
 
     return true;
@@ -31545,11 +31559,13 @@ static void inputHostRefreshPersonaMatchLocked() noexcept {
 }
 static void inputHostSetBoundPersona(const std::string& persona) {
     std::lock_guard<std::mutex> lock(g_inputHostPersonaMx);
+    const DesktopMouseDeckChange change(g_desktopMouseDeckProof,persona=="steamdeck"||g_inputHostBoundPersona=="steamdeck");
     g_inputHostBoundPersona = persona;
     inputHostRefreshPersonaMatchLocked();
 }
 static void inputHostClearBoundPersona() {
     std::lock_guard<std::mutex> lock(g_inputHostPersonaMx);
+    const DesktopMouseDeckChange change(g_desktopMouseDeckProof,g_inputHostBoundPersona=="steamdeck");
     g_inputHostBoundPersona.clear();
     inputHostRefreshPersonaMatchLocked();
 }
@@ -63407,6 +63423,7 @@ static void nativeInputShortcutToggle(const std::string& action, const std::stri
             const auto admission = inputHostTargetAdmission(from,to,"runtime-shortcut");
             if (!admission.accepted) { result.ok = false; result.reason = "virtual-start-protection-active"; }
             else {
+                const DesktopMouseDeckChange change(g_desktopMouseDeckProof,from=="steamdeck"||to=="steamdeck");
                 g_inputShortcutRuntime = std::move(candidate);
 
             }
@@ -69725,6 +69742,42 @@ static bool desktopMouseSourceKnownAbsent(const ymcc::sleeppower::SharedPowerV1&
         source.readMsiSourceRevision==g_msiMainSourceRevision.load(std::memory_order_acquire);
 }
 
+static ymcc::desktopMouse::DeckState desktopMouseReadDeckState() {
+    using ymcc::desktopMouse::DeckState;
+    bool primary=false;
+    const auto input=ymSettingsSectionView("input",&primary);
+    {
+        std::lock_guard lock(g_inputShortcutRuntimeMx);
+        if(g_inputShortcutRuntime.steamDeckTargetEnabled(*input,gameInputOwnerSession()))return DeckState::Owned;
+    }
+    std::lock_guard lock(g_inputHostPersonaMx);
+    if(g_inputHostBuildPersona=="steamdeck"||g_inputHostBoundPersona=="steamdeck")return DeckState::Owned;
+    return primary?DeckState::Clear:DeckState::Unknown;
+}
+
+static void desktopMouseRefreshDeckProof() {
+    using ymcc::desktopMouse::DeckState;
+    static ULONGLONG nextOffer=0; // policy worker only
+    static std::atomic<bool> inFlight{false};
+    const auto now=GetTickCount64();
+    if(now<nextOffer||inFlight.exchange(true,std::memory_order_acq_rel))return;
+    nextOffer=now+1000; // reuse the existing policy observation cadence
+    if(!poolTrySubmitExisting([]{
+        struct Done{~Done(){inFlight.store(false,std::memory_order_release);}} done;
+        if(!g_desktopMouseBackendSelected.load(std::memory_order_acquire)||
+           g_mousePolicyMode.load(std::memory_order_acquire)==0)return;
+        const auto token=g_desktopMouseDeckProof.readToken();
+        if(!token)return;
+        const auto started=GetTickCount64();
+        auto observed=DeckState::Unknown;
+        try{observed=desktopMouseReadDeckState();}catch(...){}
+        const auto now=GetTickCount64();
+        const auto previous=g_desktopMouseDeckProof.state(now);
+        if(g_desktopMouseDeckProof.publish(token,observed,started)&&
+           previous!=g_desktopMouseDeckProof.state(now))g_mousePolicy.wake();
+    }))inFlight.store(false,std::memory_order_release);
+}
+
 static void desktopMouseRefreshGameProof(const ymcc::mousePolicy::Context& context,
                                         const NativeGameValveSnapshot* snapshot,bool clear,
                                         const ymcc::sleeppower::SharedPowerV1& power) {
@@ -69768,8 +69821,7 @@ static bool desktopMouseCurrent() {
        c.desktopBoundary!=g_desktopMouseBoundary.load(std::memory_order_acquire)||
        c.desktopSafety!=g_desktopMouseSafety.load(std::memory_order_acquire)||
        g_mousePolicyMode.load(std::memory_order_acquire)==0||
-       g_desktopMousePowerCancellation.cancelled()||!sharedPowerLifecycleCurrent(g_desktopMousePower)||
-       mouseModeSteamDeckBlocked())return false;
+       g_desktopMousePowerCancellation.cancelled()||!sharedPowerLifecycleCurrent(g_desktopMousePower))return false;
     const auto now=GetTickCount64();
     if(now<g_desktopMouseSummonUntil.load(std::memory_order_acquire))return false;
     if(!desktopMouseForegroundCurrent(c))return false;
@@ -69778,7 +69830,8 @@ static bool desktopMouseCurrent() {
     return c.rulesEpoch==g_gameRulesEpoch.load(std::memory_order_acquire)&&
         c.desktopInventory==inventory&&desktopMouseGameClear(game.get(),now,c.rulesEpoch,g_desktopMousePower.generation,inventory)&&
         c.desktopBoundary==g_desktopMouseBoundary.load(std::memory_order_acquire)&&
-        c.desktopSafety==g_desktopMouseSafety.load(std::memory_order_acquire);
+        c.desktopSafety==g_desktopMouseSafety.load(std::memory_order_acquire)&&
+        g_desktopMouseDeckProof.state(now)==ymcc::desktopMouse::DeckState::Clear;
 }
 
 // A focus-only retirement already settled the old buttons. Rebind movement
@@ -69981,6 +70034,9 @@ static void desktopMousePump() {
        g_desktopMouseContext.desktopInventory!=ymcc::gameInventory::invalidation.load(std::memory_order_acquire)||
        g_desktopMousePowerCancellation.cancelled()||g_mousePolicyMode.load(std::memory_order_acquire)==0){
         desktopMouseDisarm();return;
+    }
+    if(g_desktopMouseDeckProof.state(GetTickCount64())!=DeckState::Clear){
+        desktopMouseDisarm();g_mousePolicy.wake();return;
     }
     // Retire the old lease and release its buttons; only a fresh qualified
     // desktop admission can pick up the pointer on the other side.
@@ -70566,9 +70622,9 @@ static void mousePolicyStart() {
         if(key!=lastPresentation){lastPresentation=key;gamepadSerialPostEvent("gamepad.mouse-toggle",state);}
       },[](const json& receipt){
         const auto backend=mouseModeSelectedBackend();
-        if(mouseModeSteamDeckBlocked()||receipt.value("backend",std::string{})!=backend)return false;
-        return backend!="ymcc"||!receipt.value("on",false)||
-            (g_desktopMouseFeeding.load(std::memory_order_acquire)&&desktopMouseCurrent());
+        if(receipt.value("backend",std::string{})!=backend)return false;
+        if(backend!="ymcc")return !mouseModeSteamDeckBlocked();
+        return !receipt.value("on",false)||(g_desktopMouseFeeding.load(std::memory_order_acquire)&&desktopMouseCurrent());
       },{},&desktopMousePump,&desktopMouseDeadline,&desktopMouseRebindFocus},g_mousePolicyMode.load()==1?ymcc::mousePolicy::Mode::Auto:g_mousePolicyMode.load()==2?ymcc::mousePolicy::Mode::On:ymcc::mousePolicy::Mode::Off);
     g_mouseForegroundHook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,mousePolicyForegroundEvent,0,0,WINEVENT_OUTOFCONTEXT);
     g_mouseCursorHook=SetWinEventHook(EVENT_OBJECT_SHOW,EVENT_OBJECT_HIDE,nullptr,desktopMouseCursorEvent,0,0,WINEVENT_OUTOFCONTEXT);
@@ -71161,17 +71217,25 @@ static bool desktopMouseStartMenuSurface(const std::wstring& image,bool windowsS
 
 static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     using namespace ymcc::mousePolicy;
-    const bool desktopOnly=mouseModeSelectedBackend()=="ymcc";
+    using ymcc::desktopMouse::DeckState;
+    const bool desktopOnly=g_desktopMouseBackendSelected.load(std::memory_order_acquire);
+    const bool enabled=g_mousePolicy.current()!=Mode::Off;
     const auto epochAtStart=g_desktopMouseBoundary.load(std::memory_order_acquire);
     const auto safetyAtStart=g_desktopMouseSafety.load(std::memory_order_acquire);
-    auto context=observeForeground(mouseModeSteamDeckBlocked(),g_mousePolicy.current()!=Mode::Off);
+    const bool physicalDeck=desktopOnly&&desktopMousePhysicalDeck();
+    // OFF keeps its existing explicit provider observation and cleanup.
+    const auto deck=desktopOnly&&enabled?g_desktopMouseDeckProof.state(GetTickCount64()):DeckState::Unknown;
+    if(desktopOnly&&enabled&&!physicalDeck)desktopMouseRefreshDeckProof();
+    auto context=observeForeground(desktopOnly&&enabled?deck==DeckState::Owned:mouseModeSteamDeckBlocked(),
+        enabled&&(!desktopOnly||deck==DeckState::Clear));
     ymcc::sleeppower::SharedPowerV1 desktopPower;
     if(desktopOnly){
         context.desktopOnly=true;
+        context.desktopDeckKnown=!enabled||deck!=DeckState::Unknown;
         context.desktopBoundary=epochAtStart;
         context.desktopSafety=safetyAtStart;
         context.desktopInventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
-        context.physicalDeck=desktopMousePhysicalDeck();
+        context.physicalDeck=physicalDeck;
         context.powerReady=g_mousePolicy.current()==Mode::Off||captureSharedPowerLifecycle(desktopPower);
         if(GetTickCount64()<g_desktopMouseSummonUntil.load(std::memory_order_acquire))context.ymcc=true;
     }

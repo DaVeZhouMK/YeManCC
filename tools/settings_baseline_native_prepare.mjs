@@ -231,9 +231,10 @@ if(virtualStartWriteFailure){
   'inputHostStartProtectionLog','inputHostStartProtectionFinish','inputHostTargetAdmission'].map(name=>extractMainMember(main,name));
  const declaration=slice('struct InputHostTargetWriteGuard {','// Configuration recovery streams');
  const methods=slice('bool InputHostTargetWriteGuard::admit(', 'static std::atomic<std::uint64_t> g_inputHostStartProtectionBoundTicket');
- const stateDeclarations=['static ymcc::VirtualStartProtection g_virtualStartProtection;','static std::atomic<std::uint64_t> g_inputHostSwitchVerificationPending{0};'];
+ const stateDeclarations=['static ymcc::VirtualStartProtection g_virtualStartProtection;','static std::atomic<std::uint64_t> g_inputHostSwitchVerificationPending{0};',
+  'static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;'];
  for(const text of stateDeclarations)if(main.split(text).length!==2)throw Error('Unexpected virtual-start state declaration: '+text);
- const code=[...stateDeclarations,...parts.map(row=>row.code),declaration,methods].join('\n');
+ const code=['#include "desktop_mouse_deck_proof.h"',...stateDeclarations,...parts.map(row=>row.code),declaration,methods].join('\n');
  if(fixtureWithSerialActionSupport.split('// SETTINGS_BASELINE_VIRTUAL_START_GUARD').length!==2)throw Error('Expected one virtual-start guard insertion');
  virtualStartGuard={code,parts:parts.map(({symbol,startLine,endLine,sha256})=>({symbol,startLine,endLine,sha256})),
   declarationSha256:hash(declaration),methodsSha256:hash(methods),compiledSha256:hash(code)};
@@ -258,7 +259,7 @@ fs.writeFileSync(path.join(evidence,'settings-baseline-native.cpp'),(virtualStar
 const inputs=['native/settings_upgrade_recovery.h','native/update_config_state.h','native/main.cpp','native/decky_sidebar_manual_repair.h','native/steam_command_coordinator.h','native/steam_command_disposition.h','native/decky_sidebar_session.h','native/decky_update_recovery.h','native/steam_session_observer.h','native/steam_window_event_budget.h','native/settings_baseline.h','native/boot_mode_shortcuts.h','native/controller_persona_settings.h','native/controller_persona.h','deps/json/json.hpp','tools/settings_baseline_native_prepare.mjs','tools/settings_baseline_native_selftest.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs','tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/fixtures/settings_baseline_native.cpp','PowerControl/settings-baseline.json','PowerControl/settings-defaults-v1.json'];
 inputs.push('native/boot_mode_preferences.h','tools/lib/hc_controller_motion_fixture.mjs','native/decky_running_build_recovery.h','native/decky_build_recovery_contract.h');
 if(serialActionFenceNeeded)inputs.push('native/gyro_telemetry_record.h');
-if(virtualStartWriteFailure)inputs.push('native/input_shortcut_toggle.h','native/game_input_override.h','native/virtual_start_protection.h');
+if(virtualStartWriteFailure)inputs.push('native/input_shortcut_toggle.h','native/game_input_override.h','native/virtual_start_protection.h','native/desktop_mouse_deck_proof.h');
 if(!sectionCacheOnly)inputs.push('native/battery_charge_client.h','native/shortcut_feedback_native.h');
 if(!sectionCacheOnly)inputs.push('native/decky_sidebar_bootstrap.h','native/decky_loader_identity.h');
 if(publishedSpent)inputs.push('native/decky_running_build_store.h');
