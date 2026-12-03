@@ -280,7 +280,7 @@ async function settingsControlsFeedback(page,input,expected){
   };
   await fixture({latePolicyDelta:{vibration:true,intensity:0,volume:33,future:{keep:42}}});
   await clear();await sound.tap();await page.getByRole('option',{name:'重',exact:true}).tap();
-  assert.deepEqual(await nextPolicy(1),{sound:true,volume:43,vibration:true,intensity:0,document:'section-feedback'});
+  assert.deepEqual(await nextPolicy(1),{sound:true,volume:43,vibration:true,intensity:0,document:'section-feedback',revision:1});
   assert.match(await vibration.textContent(),/轻/);
   assert.deepEqual(await sounds(),[]);
   await menuClosed();
@@ -291,7 +291,7 @@ async function settingsControlsFeedback(page,input,expected){
   assert.deepEqual(await input('nav-down'),expected('BasicNav'));
   assert.equal(await active(option('重')),true);
   assert.deepEqual(await input('confirm',undefined,true),[]);
-  assert.deepEqual(await nextPolicy(2),{sound:true,volume:43,vibration:true,intensity:2,document:'section-feedback'});
+  assert.deepEqual(await nextPolicy(2),{sound:true,volume:43,vibration:true,intensity:2,document:'section-feedback',revision:2});
   assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.confirms),[],'Neither the opener nor the teleported option may preview vibration');
   assert.deepEqual(await page.evaluate(()=>window.__settingsFeedback.policyFields),[['sound','soundIntensity'],['intensity']]);
   assert.deepEqual(await sounds(),[]);
@@ -299,8 +299,8 @@ async function settingsControlsFeedback(page,input,expected){
   await sound.tap();await option('关闭').tap();
   const muted={sound:false,volume:43,vibration:true,intensity:2,document:'section-feedback'};
   // The immediate safety mute precedes the policy publication after persistence.
-  assert.deepEqual(await nextPolicy(4),muted);
-  assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.policies[2]),muted);
+  assert.deepEqual(await nextPolicy(4),{...muted,revision:4});
+  assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.policies[2]),{...muted,revision:3});
   await sound.focus();
   assert.deepEqual(await input('nav-down'),[],'Turning sound off must also mute settings navigation');
   assert.equal(await active(vibration),true);

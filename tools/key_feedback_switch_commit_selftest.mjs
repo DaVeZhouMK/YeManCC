@@ -1079,7 +1079,7 @@ try {
     assert.match(await level('震动强度').textContent(),/关闭/);
     await choose('声音强度','轻'); assert.equal((await policy(1)).volume,70);
     await choose('声音强度','重'); assert.equal((await policy(2)).volume,130);
-    await choose('震动强度','重'); assert.deepEqual(await policy(3),{sound:true,volume:130,vibration:true,intensity:2,document:'switch-commit-fixture'});
+    await choose('震动强度','重'); assert.deepEqual(await policy(3),{sound:true,volume:130,vibration:true,intensity:2,document:'switch-commit-fixture',revision:3});
     // Disabling is published immediately, then persisted; neither message is a playback request.
     await choose('震动强度','关闭'); assert.equal((await policy(5)).vibration,false);
     await choose('声音强度','关闭'); assert.equal((await policy(7)).sound,false);
