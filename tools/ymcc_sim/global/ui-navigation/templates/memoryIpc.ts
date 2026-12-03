@@ -29,6 +29,9 @@ export function setGyroTelemetryInterest(consumer:object,interested:boolean):voi
 }
 const gyroPresetFixture={armed:false,conflictNext:false,conflictSwitch:null as null|'virtualPadLink',holdNext:false,pending:false,writes:[] as any[],releases:[] as (()=>void)[],last:null as any,release(){this.releases.shift()?.();}};
 (window as any).__gyroPresetFixture=gyroPresetFixture;
+const gyroCommandFixture={armed:false,holdNext:false,release:null as null|(()=>void),calls:[] as string[],
+  responses:{} as Record<string,any>};
+(window as any).__gyroCommandFixture=gyroCommandFixture;
 let stamp=1;
 const fixture=()=> (window as any).__fixture;
 const screenTouchpadProfiles:Record<string,any>={};
@@ -195,6 +198,15 @@ if(losslessSeed){
  (window as any).__losslessMemory=losslessMemory;
 }
 export async function invoke(cmd:string,args:any={}){
+ if(gyroCommandFixture.armed&&Object.hasOwn(gyroCommandFixture.responses,cmd)){
+  gyroCommandFixture.calls.push(cmd);
+  const response=structuredClone(gyroCommandFixture.responses[cmd]);
+  if(gyroCommandFixture.holdNext){
+   gyroCommandFixture.holdNext=false;
+   await new Promise<void>(resolve=>{gyroCommandFixture.release=()=>{gyroCommandFixture.release=null;resolve();};});
+  }
+  return response;
+ }
  if(cmd==='customTouch.get')return customTouchRead();
  if(cmd==='customTouch.set'){
   if(customTouchMemory.failNext){customTouchMemory.failNext=false;return {...customTouchRead(),ok:false,settingsSaved:false,reason:'settings-write-failed'};}

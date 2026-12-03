@@ -295,6 +295,7 @@ function noteGyroConnected(receivedAt: number): void {
 // Older hosts use the original 10s watchdog; MSI's 15s window uses 20s.
 // A result clears the watchdog; the UI never changes calibration acceptance.
 const calibrating = ref(false);
+const calibrationStarting = ref(false);
 const calibResult = ref<{ confidence: number; weight: number; offsetX: number; offsetY: number; offsetZ: number } | null>(null);
 const calibError = ref('');
 const calibUiStatus = ref<'uncalibrated' | 'waiting-still' | 'calibrating' | 'already-calibrated'>('uncalibrated');
@@ -387,8 +388,10 @@ function handleCalibResult(detail: CalibResultDetail): void {
     calibError.value = '未达到确认可信，未保存';
   }
 }
-async function startCalibration(): Promise<void> {
-  if (gameLocked.value) return;
+async function startCalibration(event: MouseEvent): Promise<void> {
+  if (!loaded.value || controlsLocked.value || calibrating.value || calibrationStarting.value) return;
+  const accepted = captureGyroConfirmation(event);
+  calibrationStarting.value = true;
   calibError.value = '';
   calibResult.value = null;
   const request = { requestId: null as string | null, awaitingAck: true, completed: false, receivedResult: false, earlyEvents: [] as Array<() => void> };
@@ -412,14 +415,16 @@ async function startCalibration(): Promise<void> {
         return;
       }
       clearCalibTimeout();
-      if (resp.ok) {
+      if (resp.ok === true) {
+        accepted?.();
         for (const replay of request.earlyEvents.splice(0)) replay();
         if (request.completed) return;
       }
     } else if (controllerCalibRequest === request) {
       controllerCalibRequest = null;
+      if (resp?.ok === true) accepted?.();
     }
-    if (!resp?.ok) { calibError.value = resp?.reason ?? '校准请求被拒绝'; return; }
+    if (resp?.ok !== true) { calibError.value = resp?.reason ?? '校准请求被拒绝'; return; }
     calibrating.value = true;
     // 保留旧主机 10s 兜底；MSI 的 15s 采样窗口另留 5s 回包余量。
     const pollWindowMs = Number.isFinite(resp.pollWindowMs) ? Math.max(5000, Math.min(15000, resp.pollWindowMs!)) : 5000;
@@ -439,6 +444,8 @@ async function startCalibration(): Promise<void> {
     calibError.value = String(e);
     console.error('[gyro.calibrate] invoke-failed', e, new Date().toISOString());
     void invoke('diagnostics.frontendError', { where: 'gyro-motion', message: 'calibration-invoke-failed:' + String(e) }).catch(() => {});
+  } finally {
+    calibrationStarting.value = false;
   }
 }
 
@@ -703,7 +710,17 @@ type GyroSwitch = 'enabled' | 'virtualPadLink' | 'autoCalibrate' | 'invertHorizo
 type GyroPresetChoice = 'velocityMode' | 'outputStick';
 type GyroConfirmation = GyroPresetChoice | 'preset' | 'reset';
 type GyroReceiptMatch = (input: InputSettingsSnapshot) => boolean;
-const saveFeedback = new Map<GyroSwitch | GyroConfirmation, { accepted: () => void; matches: GyroReceiptMatch }>();
+const gyroDropdowns = {
+  motionMode: { state: motionMode, options: motionModeOptions },
+  motionTrigger: { state: motionTrigger, options: triggerOptions },
+  aimingSightsTrigger: { state: aimingSightsTrigger, options: aimingTriggerOptions },
+  motionInput: { state: motionInput, options: motionInputOptions },
+  steeringAxis: { state: steeringAxis, options: steeringAxisOptions },
+  outputShape: { state: outputShape, options: outputShapeOptions },
+};
+type GyroDropdown = keyof typeof gyroDropdowns;
+const saveFeedback = new Map<GyroSwitch | GyroConfirmation | GyroDropdown, { accepted: () => void; matches: GyroReceiptMatch }>();
+let operationFeedbackEpoch = 0;
 function retirePresetParameterFeedback(): void {
   saveFeedback.delete('autoCalibrate');
   saveFeedback.delete('invertHorizontal');
@@ -711,17 +728,44 @@ function retirePresetParameterFeedback(): void {
   saveFeedback.delete('velocityMode');
   saveFeedback.delete('outputStick');
   saveFeedback.delete('reset');
+  for (const field of Object.keys(gyroDropdowns) as GyroDropdown[]) saveFeedback.delete(field);
 }
-function registerSaveConfirmation(key: GyroConfirmation, event: MouseEvent, matches: GyroReceiptMatch): void {
+function captureGyroConfirmation(event: MouseEvent): (() => void) | undefined {
   const origin = captureKeyFeedbackPopupActivation(event);
-  const target = event.currentTarget as HTMLElement;
-  saveFeedback.delete(key);
   if (!origin) return;
-  saveFeedback.set(key, { matches, accepted: () => {
-    if (isUiVisible() && target.isConnected && target.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
+  const target = event.currentTarget as HTMLElement;
+  const epoch = operationFeedbackEpoch;
+  const generation = loadGeneration;
+  return () => {
+    if (epoch === operationFeedbackEpoch && generation === loadGeneration && isUiVisible() && target.isConnected &&
+        target.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
       sendKeyFeedback('DefaultOk', target, origin);
     }
+  };
+}
+function registerSaveConfirmation(key: GyroConfirmation, event: MouseEvent, matches: GyroReceiptMatch): void {
+  saveFeedback.delete(key);
+  const accepted = captureGyroConfirmation(event);
+  if (accepted) saveFeedback.set(key, { matches, accepted });
+}
+function commitGyroDropdown(key: GyroDropdown, value: string | number, accepted: () => void): void {
+  if (!loaded.value || controlsLocked.value || activePreset.value === 'steam' || typeof value !== 'string') return;
+  const { state, options } = gyroDropdowns[key];
+  if (!options.some(option => option.value === value)) return;
+  // All six controls use string values; the selected field's existing options validate the union.
+  (state as { value: string }).value = value;
+  if (key === 'motionMode') ensureMotionTrigger();
+  const ownerPreset = activePreset.value;
+  saveFeedback.set(key, { accepted, matches: input => {
+    const motion = input.gyroMotion;
+    if (motion.activePreset !== ownerPreset) return false;
+    if (key === 'motionMode') {
+      if (value === 'suppress') return motion.motionMode === 'on' && !!motion.motionTrigger;
+      if (value === 'on') return motion.motionMode === 'on' && !motion.motionTrigger;
+    }
+    return motion[key] === (key === 'aimingSightsTrigger' ? value || null : value);
   } });
+  markCustom();
 }
 function commitPresetChoice(key: GyroPresetChoice, value: string | number, event: MouseEvent): void {
   const editor = inputEditor.value;
@@ -800,10 +844,6 @@ function ensureMotionTrigger(): void {
   if (motionMode.value !== 'on' && motionTrigger.value.trim() === '') {
     motionTrigger.value = 'LT';
   }
-}
-function onMotionModeChange(): void {
-  ensureMotionTrigger();
-  markCustom();
 }
 // 抖动根因 A（2026-09-14）：telemetry 12.5Hz 直写 6 个响应式变量造成页面抖动。
 // 渲染门：最新一帧暂存，requestAnimationFrame 每帧最多应用一次；
@@ -1166,6 +1206,8 @@ async function saveNow(): Promise<void> {
     snapshot.value = result.value;
     if (!saveRequested) applyVirtualPad(result.value.outputTarget);
     status.value = editingGame.value ? `已保存 ${editingGame.value} 专属陀螺仪设置` : `已记录（修订 ${result.revision}），等待 InputHost 确认。`;
+    // Dropdown checks its updated disabled prop before sending the receipt cue.
+    busy.value = false;
     for (const [key, feedback] of submittedFeedback) {
       if (saveFeedback.get(key) === feedback && feedback.matches(result.value) && !feedback.matches(saveOwner.input)) feedback.accepted();
     }
@@ -1284,6 +1326,7 @@ onActivated(() => {
   void load().catch(() => undefined);
 });
 onDeactivated(() => {
+  ++operationFeedbackEpoch;
   saveFeedback.clear();
   setGyroTelemetryInterest(telemetry, false);
   simulationSettings.value=null;simulationOpen.value=false;
@@ -1293,6 +1336,7 @@ onDeactivated(() => {
   gyroPresentation.setActive(false);
 });
 onBeforeUnmount(() => {
+  ++operationFeedbackEpoch;
   saveFeedback.clear();
   setGyroTelemetryInterest(telemetry, false);
   ++sourceProbePollToken;
@@ -1315,8 +1359,9 @@ onBeforeUnmount(() => {
 const sourceProbeRunning = ref(false);
 const sourceProbeMessage = ref('');
 let sourceProbePollToken = 0;
-async function detectMotionSources(): Promise<void> {
-  if (sourceProbeRunning.value || controlsLocked.value || calibrating.value) return;
+async function detectMotionSources(event: MouseEvent): Promise<void> {
+  if (!loaded.value || sourceProbeRunning.value || controlsLocked.value || calibrating.value || calibrationStarting.value) return;
+  const accepted = captureGyroConfirmation(event);
   const token = ++sourceProbePollToken;
   sourceProbeRunning.value = true;
   sourceProbeMessage.value = '正在检测，请轻轻转动设备';
@@ -1332,10 +1377,11 @@ async function detectMotionSources(): Promise<void> {
   try {
     const request = await invoke<{ ok: boolean; reason?: string; requestId?: number; truncated?: boolean }>('gyro.windowsSourceProbe.start', {});
     if (token !== sourceProbePollToken) return;
-    if (!request?.ok || !Number.isSafeInteger(request.requestId)) {
+    if (request?.ok !== true || !Number.isSafeInteger(request.requestId) || Number(request.requestId) <= 0) {
       sourceProbeMessage.value = messages[request?.reason || ''] || '暂时无法检测，请导出日志';
       return;
     }
+    accepted?.();
     for (let i = 0; i < 24 && token === sourceProbePollToken; i++) {
       await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
       if (token !== sourceProbePollToken) return;
@@ -1427,15 +1473,15 @@ async function detectMotionSources(): Promise<void> {
         >
           <label class="field">
             <span>触发方式</span>
-            <Dropdown v-model="motionMode" :options="motionModeOptions" :disabled="controlsLocked" :gp-row="3" :gp-col="0" @change="onMotionModeChange" />
+            <Dropdown :model-value="motionMode" :options="motionModeOptions" :disabled="controlsLocked" :gp-row="3" :gp-col="0" :commit="(value, accepted) => commitGyroDropdown('motionMode', value, accepted)" />
           </label>
           <label v-if="motionMode !== 'on'" class="field">
             <span>触发键</span>
-            <Dropdown v-model="motionTrigger" :options="triggerOptions" :disabled="controlsLocked" :gp-row="3" :gp-col="1" @change="markCustom" />
+            <Dropdown :model-value="motionTrigger" :options="triggerOptions" :disabled="controlsLocked" :gp-row="3" :gp-col="1" :commit="(value, accepted) => commitGyroDropdown('motionTrigger', value, accepted)" />
           </label>
           <label class="field">
             <span>变速触发键</span>
-            <Dropdown v-model="aimingSightsTrigger" :options="aimingTriggerOptions" :disabled="controlsLocked" :gp-row="3" :gp-col="motionMode !== 'on' ? 2 : 1" @change="markCustom" />
+            <Dropdown :model-value="aimingSightsTrigger" :options="aimingTriggerOptions" :disabled="controlsLocked" :gp-row="3" :gp-col="motionMode !== 'on' ? 2 : 1" :commit="(value, accepted) => commitGyroDropdown('aimingSightsTrigger', value, accepted)" />
           </label>
         </div>
         <Slider v-model="aimingSightsMultiplier" label="变速触发键倍率" :min="0" :max="2" :step="0.1" :value-text="aimingSightsMultiplierText" :disabled="controlsLocked || !aimingSightsTrigger" :gp-row="4" :gp-col="0" @update:model-value="markCustom" />
@@ -1446,7 +1492,7 @@ async function detectMotionSources(): Promise<void> {
         <div class="field-grid">
           <label class="field">
             <span>输入方式</span>
-            <Dropdown v-model="motionInput" :options="motionInputOptions" :disabled="controlsLocked" show-selected-sub :gp-row="5" :gp-col="0" @change="markCustom" />
+            <Dropdown :model-value="motionInput" :options="motionInputOptions" :disabled="controlsLocked" show-selected-sub :gp-row="5" :gp-col="0" :commit="(value, accepted) => commitGyroDropdown('motionInput', value, accepted)" />
           </label>
           <div class="field">
             <span>速度模式</span>
@@ -1486,7 +1532,7 @@ async function detectMotionSources(): Promise<void> {
         <div class="inner gyro-advanced-calibration"><div class="modifier-title">校准</div><div class="calib-row integrated-calib-row">
           <div class="calib-static">
             <span class="row-label">静态校准</span>
-            <button type="button" class="calib-btn" :disabled="calibrating || busy" data-gp-row="16" data-gp-col="0" @click="startCalibration">
+            <button type="button" class="calib-btn" :disabled="!loaded || calibrating || calibrationStarting || controlsLocked" data-gp-row="16" data-gp-col="0" data-key-feedback-own-cue @click="startCalibration">
               {{ calibrating ? '校准中' : '开始校准' }}
             </button>
           </div>
@@ -1500,7 +1546,7 @@ async function detectMotionSources(): Promise<void> {
         </div></div>
 
         <div class="inner">
-          <button type="button" class="calib-btn" :disabled="sourceProbeRunning || controlsLocked || calibrating" data-gp-row="17" data-gp-col="0" @click="detectMotionSources">
+          <button type="button" class="calib-btn" :disabled="!loaded || sourceProbeRunning || controlsLocked || calibrating || calibrationStarting" data-gp-row="17" data-gp-col="0" data-key-feedback-own-cue @click="detectMotionSources">
             {{ sourceProbeRunning ? '检测中' : '检测体感来源' }}
           </button>
           <p v-if="sourceProbeMessage" class="calib-result" role="status" aria-live="polite">{{ sourceProbeMessage }}</p>
@@ -1525,7 +1571,7 @@ async function detectMotionSources(): Promise<void> {
           <div class="field-grid" :class="{ 'three-col': motionInput === 'local-space' }">
             <label v-if="motionInput === 'local-space'" class="field">
               <span>转向轴</span>
-              <Dropdown v-model="steeringAxis" :options="steeringAxisOptions" :disabled="controlsLocked" :gp-row="23" :gp-col="0" @change="markCustom" />
+              <Dropdown :model-value="steeringAxis" :options="steeringAxisOptions" :disabled="controlsLocked" :gp-row="23" :gp-col="0" :commit="(value, accepted) => commitGyroDropdown('steeringAxis', value, accepted)" />
             </label>
             <div class="field">
               <span>水平反转</span>
@@ -1549,7 +1595,7 @@ async function detectMotionSources(): Promise<void> {
         </div>
         <div class="inner row-inner">
           <span class="row-label">输出形状</span>
-          <Dropdown v-model="outputShape" :options="outputShapeOptions" width="104px" :disabled="controlsLocked" :gp-row="27" :gp-col="0" @change="markCustom" />
+          <Dropdown :model-value="outputShape" :options="outputShapeOptions" width="104px" :disabled="controlsLocked" :gp-row="27" :gp-col="0" :commit="(value, accepted) => commitGyroDropdown('outputShape', value, accepted)" />
         </div>
         </template>
         <button type="button" class="reset-preset-btn" :disabled="controlsLocked" data-gp-row="28" data-gp-col="0" data-key-feedback-own-cue @click="resetGyroDefaults">重置此预设</button>

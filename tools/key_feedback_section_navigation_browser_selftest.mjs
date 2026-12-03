@@ -371,6 +371,122 @@ async function gyroPresetActionFeedback(page,input,expected){
   assert.equal((await writes()).length,count);
   await page.evaluate(()=>{window.__gyroPresetFixture.writes.length=0;});
 }
+async function gyroDropdownFeedback(page,input,expected){
+  const trigger=(row,col=0)=>page.locator(`.gyro-integrated-page .dd-trigger[data-gp-row="${row}"][data-gp-col="${col}"]`);
+  const option=name=>page.getByRole('listbox').getByRole('option',{name});
+  const expand=page.locator('.gyro-integrated-page .advanced-head .expand');
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds);
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  const writes=()=>page.evaluate(()=>window.__gyroPresetFixture.writes.length);
+  const initialWrites=await writes();
+  const choose=async({control, name, direction, before, verify, stamp})=>{
+    await control.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+    const item=option(name);
+    if(before){
+      assert.equal(await active(option(before)),true);
+      assert.deepEqual(await input(direction),expected('BasicNav'));
+      assert.equal(await active(item),true);
+    }
+    await page.evaluate(()=>{window.__gyroPresetFixture.holdNext=true;});
+    if(before) assert.deepEqual(await input('confirm',stamp),[]);
+    else {await clear();await item.tap();}
+    await page.waitForFunction(()=>window.__gyroPresetFixture.pending);
+    assert.deepEqual(await sounds(),[]);
+    await page.evaluate(()=>window.__gyroPresetFixture.release());
+    await control.waitFor();
+    await page.locator('.gyro-power-btn.link:enabled').waitFor();
+    assert.deepEqual(await sounds(),stamp?[]:expected('DefaultOk'));
+    const motion=await page.evaluate(()=>window.__gyroPresetFixture.last.input.gyroMotion);
+    verify(motion);
+  };
+  const mode=trigger(3);
+  await mode.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.deepEqual(await input('back'),expected('DefaultOk'));
+  assert.equal(await active(mode),true);
+  assert.equal(await writes(),initialWrites);
+  await choose({control:mode,before:'按住触发',name:'按住抑制',direction:'nav-down',verify:motion=>{
+    assert.equal(motion.motionMode,'on');assert.equal(motion.motionTrigger,'LT');assert.equal(motion.presets.fps.motionMode,'suppress');
+  }});
+  await mode.focus();assert.deepEqual(await input('nav-right'),expected('BasicNav'));assert.equal(await active(trigger(3,1)),true);
+  await choose({control:trigger(3,1),before:'LT',name:'RT',direction:'nav-up',verify:motion=>assert.equal(motion.motionTrigger,'RT'),stamp:[2,2,9]});
+  await choose({control:trigger(3,2),name:'RB',verify:motion=>assert.equal(motion.aimingSightsTrigger,'RB')});
+  await choose({control:trigger(3,2),name:'无',verify:motion=>assert.equal(motion.aimingSightsTrigger,null)});
+  const inputMode=trigger(5);
+  await choose({control:inputMode,name:/玩家空间/,verify:motion=>assert.equal(motion.motionInput,'player-space')});
+  await choose({control:inputMode,name:/本地空间/,verify:motion=>assert.equal(motion.motionInput,'local-space')});
+  await expand.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await choose({control:trigger(23),name:/横轴/,verify:motion=>assert.equal(motion.steeringAxis,'yaw')});
+  await choose({control:trigger(27),name:'十字',verify:motion=>assert.equal(motion.outputShape,'cross')});
+  const count=await writes();
+  await trigger(27).focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.deepEqual(await input('confirm'),[],'Selecting the same option closes without a success cue or a write');
+  await expand.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.equal(await writes(),count);
+  await page.evaluate(()=>{window.__gyroPresetFixture.writes.length=0;});
+}
+async function gyroCommandFeedback(page,input,expected){
+  const start=page.locator('.gyro-integrated-page .calib-btn[data-gp-row="16"]');
+  const probe=page.locator('.gyro-integrated-page .calib-btn[data-gp-row="17"]');
+  const expand=page.locator('.gyro-integrated-page .advanced-head .expand');
+  const prepare=(cmd,response)=>page.evaluate(({cmd,response})=>{
+    const fixture=window.__gyroCommandFixture;
+    fixture.armed=true;fixture.holdNext=true;fixture.responses[cmd]=response;
+  },{cmd,response});
+  const release=()=>page.evaluate(()=>window.__gyroCommandFixture.release());
+  const held=()=>page.waitForFunction(()=>typeof window.__gyroCommandFixture.release==='function');
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds);
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const calls=()=>page.evaluate(()=>window.__gyroCommandFixture.calls.slice());
+  const ready=async control=>page.waitForFunction(row=>document.querySelector(`.calib-btn[data-gp-row="${row}"]`)?.disabled===false,await control.getAttribute('data-gp-row'));
+  await page.getByRole('switch',{name:'自动校准',exact:true}).focus();
+  assert.deepEqual(await input('nav-left'),expected('BasicNav'));
+  assert.equal(await start.evaluate(el=>el===document.activeElement),true);
+  await prepare('gyro.calibrate',{ok:true,provider:'controller',requestId:41});
+  assert.deepEqual(await input('confirm'),[]);await held();
+  assert.equal(await start.isEnabled(),false,'Second start is disabled while its original receipt is pending');
+  await start.evaluate(el=>el.click());assert.deepEqual(await calls(),['gyro.calibrate']);
+  await page.evaluate(()=>window.__emitNativeEvent('gyro.calibrate.result',{ok:true,saved:true,provider:'controller',requestId:40}));
+  assert.deepEqual(await sounds(),[]);
+  await release();await page.getByRole('button',{name:'校准中',exact:true}).waitFor();
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await page.evaluate(()=>window.__emitNativeEvent('gyro.calibrate.result',{ok:true,saved:true,provider:'controller',requestId:41,confidence:1}));
+  await page.getByRole('button',{name:'开始校准',exact:true}).waitFor();
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'A completion event must not replay the start cue');
+
+  await prepare('gyro.calibrate',{ok:true,provider:'controller',requestId:0});
+  await clear();await start.tap();await held();await release();await ready(start);
+  assert.deepEqual(await sounds(),[]);
+  await prepare('gyro.calibrate',{ok:false,reason:'in-progress'});
+  await start.focus();assert.deepEqual(await input('confirm'),[]);await held();await release();await ready(start);
+  assert.deepEqual(await sounds(),[]);
+
+  const request={ok:true,requestId:14};
+  await page.evaluate(()=>{window.__gyroCommandFixture.responses['gyro.windowsSourceProbe.get']={busy:false,lastObservation:{requestId:14},currentPairEvidence:[{parts:[{kind:'gyro',rawSourceCurrent:true}]}]};});
+  await start.focus();assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await probe.evaluate(el=>el===document.activeElement),true);
+  await prepare('gyro.windowsSourceProbe.start',request);
+  assert.deepEqual(await input('confirm'),[]);await held();assert.deepEqual(await sounds(),[]);
+  await release();await page.getByText(/已检测到 1 路角速度/).waitFor();
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+
+  await prepare('gyro.windowsSourceProbe.start',{ok:false,reason:'source-not-active'});
+  await clear();await probe.tap();await held();await release();await ready(probe);
+  assert.deepEqual(await sounds(),[]);
+  await prepare('gyro.windowsSourceProbe.start',request);
+  await probe.focus();assert.deepEqual(await input('confirm',[2,2,9]),[]);await held();await release();await ready(probe);
+  assert.deepEqual(await sounds(),[],'A request triggered by an old power receipt cannot borrow a cue');
+  await prepare('gyro.windowsSourceProbe.start',request);
+  await probe.focus();assert.deepEqual(await input('confirm'),[]);await held();
+  const getCount=(await calls()).filter(cmd=>cmd==='gyro.windowsSourceProbe.get').length;
+  await expand.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));await clear();
+  await release();
+  await page.waitForFunction(count=>window.__gyroCommandFixture.calls.filter(cmd=>cmd==='gyro.windowsSourceProbe.get').length===count+1,getCount);
+  assert.deepEqual(await sounds(),[]);
+  await expand.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await ready(probe);
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Only the expand command may sound after closing the diagnostic section');
+}
 async function gyroSwitchFeedback(page,input,expected){
   const powerButton=page.locator('.gyro-power-btn:not(.link)');
   const link=page.locator('.gyro-power-btn.link');
@@ -1126,7 +1242,9 @@ try{
         await virtualReceipt(power);
         await gyroFeedback(page,input,expected);
         await gyroPresetActionFeedback(page,input,expected);
+        await gyroDropdownFeedback(page,input,expected);
         await gyroSwitchFeedback(page,input,expected);
+        await gyroCommandFeedback(page,input,expected);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
         cases.push(name);
