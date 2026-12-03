@@ -70113,9 +70113,11 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     const bool activeMatches=gui.hwndActive==foreground||isPopup(gui.hwndActive);
     const bool taskbarMenuActive=!activeMatches&&menuTaskbar&&
         (gui.hwndActive==menuTaskbar||isTaskbarPopup(gui.hwndActive));
-    // Activation can briefly be absent while the Explorer foreground lease
-    // still holds. Allow only checked positioning, never a new input packet.
-    if(!activeMatches&&!taskbarMenuActive&&!(move&&c.explorer&&!gui.hwndActive&&!gui.hwndCapture))return 0;
+    // The GUI observation can lack an active window even though our exact
+    // foreground lease still holds. This is positioning only, not input.
+    const bool activeGap=move&&!gui.hwndActive&&!gui.hwndCapture;
+    const bool startMenuGap=activeGap&&c.pointerOnly&&!g_desktopMouseMapper.pointerButtonHeld();
+    if(!activeMatches&&!taskbarMenuActive&&!(activeGap&&c.explorer&&!c.pointerOnly)&&!startMenuGap)return 0;
     // The active taskbar menu is not a general capture grant, even if
     // Explorer owns the capture or one of our mouse buttons is still down.
     if(taskbarMenuActive&&gui.hwndCapture&&!isTaskbarPopup(gui.hwndCapture)&&
@@ -70139,6 +70141,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     std::optional<HWND> startWindow;
     const auto atStart=[&]{if(!startWindow)startWindow=WindowFromPoint(start);return *startWindow;};
     DesktopCursorObservation* cursorObservation=nullptr;
+    bool returnToFolder=false;
     if(pointer){
         if(!GetCursorPos(&start))return 0;
         target=start;
@@ -70152,16 +70155,24 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         pointerWindow=WindowFromPoint(target);
         HWND pointerRoot=nullptr;
         const bool ownedHit=desktopMouseWindowPermitted(pointerWindow,c.pid,&pointerRoot)||isPopup(pointerWindow);
-        // The folder can still be active after capture ends. Limit this
-        // route to the tracked menu and its taskbar, not the whole shell.
+        if(startMenuGap){
+            HWND startRoot=nullptr;
+            if(!ownedHit||pointerRoot!=foreground||!desktopMouseWindowPermitted(atStart(),c.pid,&startRoot)||startRoot!=foreground)return 0;
+        }
+        // A released menu may still overlap the active folder.
         const bool usingTaskbarMenu=menuTaskbar&&(taskbarMenuActive||
             (!gui.hwndCapture&&(isTaskbarPopup(pointerWindow)||isTaskbarPopup(atStart()))));
         const HWND taskbarRoute=shellCapture?shellCapture:usingTaskbarMenu?menuTaskbar:nullptr;
         if(taskbarRoute){
-            // Both endpoints must stay on this taskbar or its tracked popup.
+            // Only leave a tracked popup toward the exact active file window
+            // after capture and our own drag have both ended.
+            returnToFolder=!gui.hwndCapture&&gui.hwndActive==foreground&&
+                ownedHit&&pointerRoot==foreground&&
+                (c.foregroundClass=="CabinetWClass"||c.foregroundClass=="ExploreWClass")&&
+                !g_desktopMouseMapper.pointerButtonHeld()&&isTaskbarPopup(atStart());
             const auto onTaskbar=[&](HWND window){return desktopMouseShellChromeRoot(window,true)==taskbarRoute||
                 (taskbarRoute==menuTaskbar&&isTaskbarPopup(window));};
-            if(!onTaskbar(pointerWindow)||!onTaskbar(atStart()))return 0;
+            if(!returnToFolder&&(!onTaskbar(pointerWindow)||!onTaskbar(atStart())))return 0;
         }else if(!ownedHit){
             // Explorer folders can run in a different process from the real
             // desktop/taskbar. Start11 keeps its original approach-only rule.
@@ -70185,6 +70196,13 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         }
         POINT last{};
         if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return 0;
+    }
+    if(startMenuGap||returnToFolder){
+        // Hit testing can overlap a fresh capture without a foreground event.
+        GUITHREADINFO current{};current.cbSize=sizeof(current);
+        if(!GetGUIThreadInfo(0,&current)||current.hwndCapture||current.hwndActive!=gui.hwndActive||
+           (returnToFolder&&(current.hwndMenuOwner!=gui.hwndMenuOwner||
+             !(current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE)))))return 0;
     }
     if(!desktopMouseCurrent()||!frame.fresh(GetTickCount64())||!desktopMouseSourceCurrent(frame))return 0;
     if(move){

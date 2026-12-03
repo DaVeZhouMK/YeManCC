@@ -363,6 +363,26 @@ int main(){
     verify(dispatch(move)&&moves==5&&cursorWakePackets==0,"Start11 hidden movement preserves its SetCursorPos path");
     cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
     verify(dispatch(move)&&moves==6&&cursorInfoReads==0,"show event does not add a visibility query to Start11 positioning");
+    {
+        activeMissing=true;cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+        const auto beforeMoves=moves,beforeActions=static_cast<unsigned>(injected.size()),beforeWake=cursorWakeAttempts;
+        verify(dispatch(move)&&moves==beforeMoves+1&&cursorWakeAttempts==beforeWake&&cursorInfoReads==0,
+            "Start menu with a current foreground keeps positioning when active is temporarily null");
+        verify(!dispatch(click)&&!dispatch(scroll)&&injected.size()==beforeActions,"Start activation gap does not inject a click or wheel");
+        hit=hwnd(51);
+        verify(!dispatch(move),"Start activation gap cannot extend to taskbar chrome");
+        hit=hwnd(30);hitAtStart=hwnd(99);
+        verify(!dispatch(move),"Start activation gap cannot pull movement from another root");
+        hitAtStart.reset();capture=hwnd(30);
+        verify(!dispatch(move),"Start activation gap cannot authorize capture");
+        capture=nullptr;guiReady=false;
+        verify(!dispatch(move),"Start activation gap needs a successful GUI observation");
+        guiReady=true;onceAtHit=[]{capture=hwnd(99);};
+        verify(!dispatch(move),"Start activation gap cannot position after capture changes during hit testing");
+        capture=nullptr;revokeAtHit=true;
+        verify(!dispatch(move),"Start activation gap cannot outlive its foreground lease");
+        observedWindow=10;revokeAtHit=false;activeMissing=false;cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+    }
     moves=1;
     guiFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE;menuOwner=hwnd(10);activePopup=capture=hit=hwnd(60);
     verify(dispatch(move)&&moves==2,"verified same-thread Win32 popup continues receiving movement");
@@ -545,10 +565,27 @@ int main(){
         verify(step()&&moves==ownerMoves+3,"Explorer capture does not authorize motion in a separate taskbar popup");
         capture=nullptr;
         hit=hwnd(30);
-        verify(step()&&moves==ownerMoves+3,"the Explorer-active popup cannot send its movement into the folder");
+        g_desktopMouseContext.foregroundClass="CabinetWClass";
+        hitRoot=hwnd(31);
+        verify(step()&&moves==ownerMoves+3,"leaving a released popup cannot target any other same-process root");
+        hitRoot=hwnd(10);capture=hwnd(63);
+        verify(step()&&moves==ownerMoves+3,"leaving a popup cannot bypass capture");
+        capture=nullptr;activePopup=hwnd(51);
+        verify(step()&&moves==ownerMoves+3,"leaving a popup requires the folder to be active");
+        activePopup=nullptr;hit=hwnd(99);
+        verify(step()&&moves==ownerMoves+3,"leaving a released popup cannot move onto a game");
+        hit=hwnd(30);
+        onceAtHit=[]{capture=hwnd(63);};
+        verify(step()&&moves==ownerMoves+3,"leaving a popup is cancelled if the menu recaptures during hit testing");
+        capture=nullptr;onceAtHit=[]{menuOwner=hwnd(99);};
+        verify(step()&&moves==ownerMoves+3,"leaving a popup is cancelled if the menu owner changes during hit testing");
+        menuOwner=hwnd(51);
+        verify(step()&&moves==ownerMoves+4&&cursorWakeAttempts==ownerPackets&&injected.size()==beforeActions+2,
+            "a released taskbar popup can position back into the exact active Explorer folder without injecting input");
         hit=hwnd(63);hitAtStart=hwnd(99);
-        verify(step()&&moves==ownerMoves+3,"the Explorer-active popup cannot pull the pointer in from a foreign window");
+        verify(step()&&moves==ownerMoves+4,"the Explorer-active popup cannot pull the pointer in from a foreign window");
         capture=menuOwner=nullptr;guiFlags=0;cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+        g_desktopMouseContext.foregroundClass.clear();
         hitAtStart.reset();
         verify(g_desktopMouseMapper.reset(desktopMouseSend),"no taskbar input remains held");
         modeledTick=xboxFrame.tick;
