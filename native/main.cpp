@@ -70162,10 +70162,10 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         // still uses the live routing checks. Menus and drags never get a wake.
         if(activeMatches&&(hiddenWake||cursorObservation->state==DesktopCursor::Suppressed)&&ownedHit&&!c.pointerOnly&&!gui.hwndCapture&&
            !menuMode&&!(gui.flags&GUI_INMOVESIZE)&&
-           // Start replacements can run in Explorer's shell chrome without
-           // declaring a Win32 menu loop. Do not inject a visibility packet
-           // onto (or out of) that chrome even when Explorer owns the hit.
-           !(c.explorer&&(desktopMouseShellChromeRoot(pointerWindow)||desktopMouseShellChromeRoot(WindowFromPoint(start))))&&
+           // Explorer owns third-party menu surfaces as well as folders. A
+           // visibility packet may only stay inside its verified folder root.
+           (!c.explorer||((c.foregroundClass=="CabinetWClass"||c.foregroundClass=="ExploreWClass")&&
+             GetAncestor(pointerWindow,GA_ROOT)==foreground&&GetAncestor(WindowFromPoint(start),GA_ROOT)==foreground))&&
            !g_desktopMouseMapper.pointerButtonHeld()&&
            cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire)){
             using Result=DesktopCursorObservation::WakeResult;

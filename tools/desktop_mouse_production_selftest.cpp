@@ -561,14 +561,30 @@ int main(){
         verify(step()&&cursorWakeAttempts==before,"approach-only shell chrome does not receive additional wake packets");
         const auto restorePid=observedPid;
         observedPid=g_desktopMouseContext.pid=shellPid;
+        g_desktopMouseContext.foregroundClass="CabinetWClass";
         // Start replacements can surface in Explorer without native menu flags.
         verify(step()&&cursorWakeAttempts==before,"same-process taskbar chrome positions without waking a hidden cursor");
         hit=hwnd(30);hitAtStart=hwnd(51);
         verify(step()&&cursorWakeAttempts==before,"motion leaving shell chrome does not inject a hidden-cursor wake");
+        hitAtStart.reset();
+        g_desktopMouseContext.foregroundClass="PrivateShellSurface";
+        const auto beforePrivateMove=moves;
+        verify(step()&&moves==beforePrivateMove+1&&cursorWakeAttempts==before,
+            "Explorer-hosted custom Start surface without menu flags positions only");
+        cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+        verify(step()&&moves==beforePrivateMove+2&&cursorWakeAttempts==before,
+            "Explorer-hosted custom Start surface never wakes touch suppression");
+        cursorFlags=0;++g_desktopMouseCursorEpoch;
+        g_desktopMouseContext.foregroundClass="CabinetWClass";
+        hit=hwnd(54);
+        verify(step()&&cursorWakeAttempts==before,"same PID cannot wake a different top-level Explorer root");
+        hit=hwnd(30);hitAtStart=hwnd(54);
+        verify(step()&&cursorWakeAttempts==before,"Explorer folder cannot wake while departing a different root");
         hitAtStart.reset();observedPid=g_desktopMouseContext.pid=restorePid;
-        g_desktopMouseContext.explorer=false;hit=hwnd(30);
-        verify(step()&&cursorWakeAttempts==before+1&&cursor.x==hitPoint.x&&cursor.y==hitPoint.y,
-            "ordinary hidden cursor sees a single wake at the qualified destination");
+        const POINT expectedWake{cursor.x+move.x,cursor.y+move.y};
+        verify(step()&&cursorWakeAttempts==before+1&&cursor.x==expectedWake.x&&cursor.y==expectedWake.y,
+            "verified Explorer folder can still wake a hidden cursor within the same root");
+        g_desktopMouseContext.explorer=false;g_desktopMouseContext.foregroundClass.clear();
         const auto afterWake=moves;
         verify(step()&&step()&&cursorWakeAttempts==before+1&&moves==afterWake+2,
             "a persistently hidden cursor still moves without repeated wake attempts");
