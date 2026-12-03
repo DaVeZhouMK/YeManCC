@@ -70,10 +70,10 @@ function activate(id=selection.leaf, confirmed=false){
     const control=runtime.control;if(!props.performance?.enabled||!control.enabled)return;
     if(control.kind==='toggle'){emit('control',runtime.parentId,{key:control.key,value:!control.value,sourceRevision:props.performance.sourceRevision});return;}
     dial.value=id;selection.parent=s.parent??s.index;
-    draft.value=control.kind==='slider'?control.value:control.choices.findIndex(option=>option.data===control.value);if(confirmed)emit('keyFeedback','ShowModal');return;
+    draft.value=control.kind==='slider'?control.value:control.choices.findIndex(option=>option.data===control.value);emit('keyFeedback','ShowModal');return;
   }
   if(s.item.action==='tdp'){
-    if(!props.tdp?.available)return;dial.value=id;draft.value=props.tdp.value;selection.parent=s.index;if(confirmed)emit('keyFeedback','ShowModal');return;
+    if(!props.tdp?.available)return;dial.value=id;draft.value=props.tdp.value;selection.parent=s.index;emit('keyFeedback','ShowModal');return;
   }
   emit('execute',id);
   if(confirmed&&(s.item.action==='ymcc.show'||s.item.action.startsWith('page.')))emit('keyFeedback','DefaultOk');
@@ -94,7 +94,7 @@ function pointer(phase:string,x:number,y:number,id=1,cancelled=false){
   else if(activePointer.value===id){if(phase==='move')move(x,y);else{activePointer.value=null;sliderContact=false;const returned=pointerReturnedToRoot;pointerInChildren=false;pointerReturnedToRoot=false;if(cancelled||returned)return;if(dial.value)return;activate(selection.leaf,true);}}
 }
 function localPointer(event:PointerEvent,phase:string){if(props.edit)return;const el=event.currentTarget as SVGElement,r=el.getBoundingClientRect();if(phase==='down')el.setPointerCapture(event.pointerId);pointer(phase,(event.clientX-r.left)*496/r.width,(event.clientY-r.top)*496/r.height,event.pointerId,phase==='cancel');}
-function back(){cancelDirection();if(props.pending){emit('close');return;}if(dial.value){dial.value=null;return;}if(inSubmenu.value){childMode.value=false;selection.reset();if(!props.edit)emit('keyFeedback','HideModal');return;}emit('close');}
+function back(){cancelDirection();if(props.pending){emit('close');return;}if(dial.value){dial.value=null;if(!props.edit)emit('keyFeedback','HideModal');return;}if(inSubmenu.value){childMode.value=false;selection.reset();if(!props.edit)emit('keyFeedback','HideModal');return;}emit('close');}
 function confirm(){
   cancelDirection();
   if(!dial.value){activate(selection.leaf,true);return;}

@@ -5,6 +5,7 @@ export async function radialGestureCases({browser,url,height,actionCase,task}){
  const fresh=async()=>{await page.evaluate(()=>{window.__radialUsage?.unmount();window.__mountRadialWheel();});};
  const pad=async input=>{await page.evaluate(input=>window.__radialUsage.api.gamepad(input),input);};
  const count=()=>page.evaluate(()=>window.__radialUsage.events.length);
+ const cues=()=>page.evaluate(()=>window.__radialUsage.cues);
  const direction=async(x,y,phase='down',heldMs=0)=>pad({action:'direction',x,y,phase,heldMs});
  try{
   await page.goto(new URL('/product.html?route=/radial&height='+height,url).href);await page.waitForFunction(()=>window.__previewReady&&window.__mountRadialWheel);await fresh();
@@ -31,7 +32,8 @@ export async function radialGestureCases({browser,url,height,actionCase,task}){
    await pad({lx:0,ly:0});await pad({action:'accept'});assert.equal(await count(),0);
   });
   await actionCase('Top numeric bubble is 4:3 with a glowing linear track and staged application',height,async()=>{
-   await fresh();await direction(0,-1);await direction(0,-1,'release');
+   await fresh();await direction(0,-1);assert.deepEqual(await cues(),[]);await pad({action:'direction-cancel'});await direction(0,-1,'release');assert.deepEqual(await cues(),[]);
+   await direction(0,-1);await direction(0,-1,'release');assert.deepEqual(await cues(),['ShowModal']);
    const bubble=page.locator('[data-radial-value-bubble]');await bubble.waitFor();
    const r=await bubble.locator('.value-bubble-surface').boundingBox();assert.ok(Math.abs(r.width/r.height-4/3)<.01);
    const thumb=page.locator('[data-radial-dial-thumb]');assert.equal(await thumb.getAttribute('role'),'slider');assert.equal(await thumb.getAttribute('aria-valuenow'),'15');assert.notEqual(await thumb.evaluate(el=>getComputedStyle(el).filter),'none');
@@ -40,8 +42,9 @@ export async function radialGestureCases({browser,url,height,actionCase,task}){
    const value=Number(await thumb.getAttribute('aria-valuenow'));assert.ok(value>15&&value<30);assert.equal(await count(),0);
    await direction(1,0);await direction(1,0,'release');assert.equal(Number(await thumb.getAttribute('aria-valuenow')),value+1);assert.equal(await count(),0);
    await page.locator('[data-radial-wheel]').screenshot({path:path.join(task,'evidence','radial-top-slider-'+height+'.png')});
-   await pad({action:'back'});assert.equal(await count(),0);assert.equal(await bubble.count(),0);
+   await pad({action:'back'});assert.equal(await count(),0);assert.equal(await bubble.count(),0);assert.deepEqual(await cues(),['ShowModal','HideModal']);
    await direction(0,-1);await direction(0,-1,'release');await pad({action:'value-up'});await pad({action:'accept'});assert.deepEqual(await page.evaluate(()=>window.__radialUsage.events),[{id:'tdp',value:16}]);
+   assert.deepEqual(await cues(),['ShowModal','HideModal','ShowModal']);
   });
  }finally{await page.evaluate(()=>window.__radialUsage?.unmount()).catch(()=>{});await context.close();}
 }

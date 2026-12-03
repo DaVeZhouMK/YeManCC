@@ -76,13 +76,13 @@ import RadialWheel from '@/components/RadialWheel.vue';
 import {defaultRadialSettings} from '@/radial/model';
 (window as any).__mountRadialWheel=()=>{
  const node=document.createElement('div');node.style.cssText='position:fixed;inset:0;background:#0b111a;z-index:2000';document.body.append(node);
- const events:any[]=[];const items=defaultRadialSettings().pages[0].items;
+ const events:any[]=[],cues:string[]=[];const items=defaultRadialSettings().pages[0].items;
  // Explicit legacy menu fixture, independent of current runtime utility groups.
  items[2]={id:'monitor',label:'监控',action:'page.monitor',enabled:true};items[7]={id:'taskViewDirect',label:'切换程序',action:'windows.taskView',enabled:true};
  items[3]={id:'fan',label:'风扇',action:'page.fan',enabled:true};items[4]={id:'settings',label:'设置',action:'page.settings',enabled:true};
  items[6]={id:'tdp',label:'TDP',action:'tdp',enabled:true};
- const app=createApp(RadialWheel,{items,tdp:{available:true,min:5,max:30,value:15,label:'模拟 · 接电'},onExecute:(id:string,value?:number)=>events.push({id,value}),onClose:()=>events.push({close:true})});
- const api=app.mount(node);(window as any).__radialUsage={api,events,items,unmount:()=>{app.unmount();node.remove();}};
+ const app=createApp(RadialWheel,{items,tdp:{available:true,min:5,max:30,value:15,label:'模拟 · 接电'},onExecute:(id:string,value?:number)=>events.push({id,value}),onClose:()=>events.push({close:true}),onKeyFeedback:(cue:string)=>cues.push(cue)});
+ const api=app.mount(node);(window as any).__radialUsage={api,events,cues,items,unmount:()=>{app.unmount();node.remove();}};
 };
 
 
