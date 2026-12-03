@@ -336,6 +336,7 @@ class Observer {
     // not consent to write registry state or a recurring process scan.
     inline static thread_local Observer* windowObserver = nullptr;
     inline static thread_local const StartupWindowFact* startupWindowCallback=nullptr;
+    inline static thread_local const std::function<bool()>* standaloneWindowDemand=nullptr;
     struct WindowNameHooks {
         struct Hook { DWORD pid = 0; HWINEVENTHOOK value = nullptr; };
         std::array<Hook, 32> scoped{};
@@ -429,21 +430,28 @@ class Observer {
         // OUTOFCONTEXT callbacks run on the publishing observer thread.
         // Other threads retire this receipt only after joining the observer.
         const auto& identity = self->cachedIdentity;
-        if (!identity) return;
-        const auto& session = identity->session;
+        const Session emptySession{};
+        const auto& session = identity ? identity->session : emptySession;
         const auto& root = session.root;
-        if (root.empty()) return; // Registry subscription initializes root; no per-window registry search.
+        const auto* callback=startupWindowCallback;
+        const bool standalone=root.empty();
+        // No per-window registry lookup. An opted-in desktop consumer can use
+        // CREATE hints without a Steam root, but cannot receive Steam authority.
+        if(standalone&&(event!=EVENT_OBJECT_CREATE||!callback||!*callback||
+            !standaloneWindowDemand||!*standaloneWindowDemand||!(*standaloneWindowDemand)()))return;
         if (root != self->windowRoot) { self->windowRoot = root; self->windowPids.clear(); self->windowPoked = false; }
         DWORD pid = 0; GetWindowThreadProcessId(window, &pid); if (!pid) return;
         const auto now = GetTickCount64();
-        const auto kind = self->classifyWindowPid(pid, session, now);
+        const auto kind = standalone ? self->windowPids.classify(pid,now,[](const std::wstring&){return 0u;})
+            : self->classifyWindowPid(pid, session, now);
         // This cache admits NOTIFICATIONS only. All actions still verify the
         // session/process birth/owner. No token/image query for every name event.
         if (!kind) {
             if (event != EVENT_OBJECT_CREATE) return;
-            const auto* callback=startupWindowCallback;
             ymcc::steamgamefacts::startupdiagnostic::ledger().note(pid,ymcc::steamgamefacts::startupdiagnostic::Stage::Observer,callback&&*callback?"create-callback-present":"create-callback-missing");
-            if(callback&&*callback)self->windowPids.knownCreate(pid,event,[&](const std::wstring& image){(*callback)(self->windowPids,pid,event,image,identity);});
+            if(callback&&*callback)self->windowPids.knownCreate(pid,event,[&](const std::wstring& image){
+                (*callback)(self->windowPids,pid,event,image,standalone?nullptr:identity);
+            });
             return;
         }
         // The lifecycle hint also covers changes queued before a new PID's
@@ -476,14 +484,15 @@ class Observer {
     struct WindowSubscription {
         HWINEVENTHOOK hook = nullptr;
         Observer* owner;
-        explicit WindowSubscription(Observer* value,const StartupWindowFact& fact) : owner(value) {
+        explicit WindowSubscription(Observer* value,const StartupWindowFact& fact,const std::function<bool()>& demand) : owner(value) {
             startupWindowCallback=&fact;
+            standaloneWindowDemand=&demand;
             windowObserver = owner; owner->uiHints.clear(); owner->windowPids.clear(); owner->windowRegistryBacked = false;
             hook = SetWinEventHook(EVENT_OBJECT_CREATE, owner->uiChanged ? EVENT_OBJECT_HIDE : EVENT_OBJECT_SHOW, nullptr, windowEvent,
                 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
             if (owner->uiChanged) owner->windowNames.armGlobal();
         }
-        ~WindowSubscription() { owner->windowNames.close(); if (hook) UnhookWinEvent(hook); owner->uiHints.clear(); owner->windowPids.clear(); owner->windowRegistryBacked = false; windowObserver = nullptr; startupWindowCallback=nullptr; }
+        ~WindowSubscription() { owner->windowNames.close(); if (hook) UnhookWinEvent(hook); owner->uiHints.clear(); owner->windowPids.clear(); owner->windowRegistryBacked = false; windowObserver = nullptr; startupWindowCallback=nullptr; standaloneWindowDemand=nullptr; }
     };
     void dropRunProcess(HANDLE& process) noexcept {
         if (!process) return;
@@ -497,7 +506,8 @@ class Observer {
         return expected.processEpoch == current.processEpoch && expected.accountEpoch == current.accountEpoch &&
             expected.session == current.session && expected.presence == current.presence;
     }
-    void run(const Changed& changed, const std::function<bool()>& needsRetry, const IdentityPublished& onIdentityPublished,const StartupWindowFact& onStartupWindowFact) {
+    void run(const Changed& changed, const std::function<bool()>& needsRetry, const IdentityPublished& onIdentityPublished,
+        const StartupWindowFact& onStartupWindowFact,const std::function<bool()>& standaloneDemand) {
         ymcc::threadRole::describe(L"YMCC.SteamSession");
         RegistryWatch rootWatch(registryPath);
         RegistryWatch rootNames(registryPath, REG_NOTIFY_CHANGE_NAME, true);
@@ -527,7 +537,7 @@ class Observer {
             // Existing inspect events can retry the same immutable cached publication.
             try { onIdentityPublished(receipt); lastSuccessfullyNotified = receipt; } catch (...) {}
         };
-        WindowSubscription windows(this,onStartupWindowFact); // Its callbacks run only on this existing observer thread.
+        WindowSubscription windows(this,onStartupWindowFact,standaloneDemand); // Callbacks run only on this observer thread.
         auto inspect = [&](bool force = false) {
             LSTATUS rootError = ERROR_NOT_READY, accountError = ERROR_NOT_READY, pidError = ERROR_NOT_READY;
             std::wstring registryRoot;
@@ -664,7 +674,8 @@ class Observer {
 public:
     explicit Observer(std::wstring keyPath = L"Software\\Valve\\Steam") : registryPath(std::move(keyPath)) {}
     ~Observer() { finishFactReadsForExit(); }
-    bool start(Changed changed, std::function<bool()> needsRetry, std::function<void()> onUiChanged = {}, IdentityPublished onIdentityPublished = {},StartupWindowFact onStartupWindowFact={}) {
+    bool start(Changed changed, std::function<bool()> needsRetry, std::function<void()> onUiChanged = {},
+        IdentityPublished onIdentityPublished = {},StartupWindowFact onStartupWindowFact={},std::function<bool()> standaloneDemand={}) {
         std::lock_guard<std::mutex> lock(lifecycle);
         if(exitRetired.load(std::memory_order_acquire))return false;
         if (thread.joinable()) {
@@ -689,8 +700,9 @@ public:
         stopRequested.store(false,std::memory_order_release);
         sourceRunning.store(true,std::memory_order_release);
         try { thread = std::thread([this, changed = std::move(changed), needsRetry = std::move(needsRetry),
-            onIdentityPublished = std::move(onIdentityPublished),onStartupWindowFact=std::move(onStartupWindowFact)] {
-            try { run(changed, needsRetry, onIdentityPublished,onStartupWindowFact); } catch (...) {}
+            onIdentityPublished = std::move(onIdentityPublished),onStartupWindowFact=std::move(onStartupWindowFact),
+            standaloneDemand=std::move(standaloneDemand)] {
+            try { run(changed, needsRetry, onIdentityPublished,onStartupWindowFact,standaloneDemand); } catch (...) {}
             sourceOwner.suspendReads();
             sourceRunning.store(false,std::memory_order_release);
             factReads.suspend();

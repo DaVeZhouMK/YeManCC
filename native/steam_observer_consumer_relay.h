@@ -30,7 +30,7 @@ public:
             return true; // Existing first attachment is immutable and idempotent.
         }catch(...){return false;}
     }
-    bool start(Observer& observer,StartupWindowFact onStartupWindowFact={}) {
+    bool start(Observer& observer,StartupWindowFact onStartupWindowFact={},std::function<bool()> standaloneDemand={}) {
         const auto state=state_;
         return observer.start([state](bool changed){
             const auto c=state->callbacks.load(std::memory_order_acquire);if(c)c->changed(changed);
@@ -52,7 +52,7 @@ public:
                 state->seeded.store(true,std::memory_order_release);
             }
             c->identity(std::move(source));
-        },std::move(onStartupWindowFact));
+        },std::move(onStartupWindowFact),std::move(standaloneDemand));
     }
 };
 }
