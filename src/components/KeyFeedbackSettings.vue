@@ -17,7 +17,7 @@ function restricted(policy: KeyFeedbackSettings): KeyFeedbackSettings {
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted } from 'vue';
 import Dropdown from './Dropdown.vue';
-import { getSettingsRecoveryState, readSettingsSection, updateSettingsWithReceipt } from '@/bridge/settingsRepository';
+import { readKeyFeedbackConfig, updateSettingsWithReceipt } from '@/bridge/settingsRepository';
 import { publishKeyFeedbackSettings, recoverKeyFeedbackStartupPolicy } from '@/bridge/keyFeedback';
 
 const levels = [{value:-1,label:'关闭'}, {value:0,label:'轻'}, {value:1,label:'普通'}, {value:2,label:'重'}];
@@ -30,13 +30,13 @@ onMounted(async () => {
   if (saving.value) { ready.value = true; return; }
   const epoch = editEpoch;
   try {
-    const ui = await readSettingsSection('ui');
+    const config = await readKeyFeedbackConfig();
     if (disposed) return;
-    if (getSettingsRecoveryState().status !== 'ready') throw new Error('settings-not-ready');
+    if (!config) throw new Error('settings-not-ready');
     if (epoch === editEpoch) {
-      saved.value = readKeyFeedback(ui.keyFeedback);
+      saved.value = readKeyFeedback(config.policy);
       effective.value = restricted(saved.value);
-      recoverKeyFeedbackStartupPolicy(effective.value);
+      recoverKeyFeedbackStartupPolicy(effective.value, config.baseVibration);
     }
     ready.value = true;
   } catch {

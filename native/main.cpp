@@ -79118,26 +79118,25 @@ static void keyFeedbackPresentation(bool visible, const ymcc::sleeppower::Shared
     else keyFeedbackOwner().cancel();
 }
 static std::string g_keyFeedbackDocument;
-static std::atomic<int> g_keyFeedbackBaseStrength{70};
-// Zero disables output; 70, 100 and 130 are percentage multipliers.
-static std::atomic<int> g_keyFeedbackVibrationScale{0};
-static void keyFeedbackRefreshStrength() {
-    const int scale=g_keyFeedbackVibrationScale.load(std::memory_order_acquire);
-    const int base=g_keyFeedbackBaseStrength.load(std::memory_order_acquire);
-    const int strength=(std::min)(100,(base*scale+50)/100);
+// Ordered configuration changes only; the controller still reads the atomic strength.
+static std::mutex g_keyFeedbackVibrationMutex;
+static ymcc::keyfeedback::VibrationPolicy g_keyFeedbackVibration;
+static void keyFeedbackRefreshStrengthLocked() {
+    const int strength=g_keyFeedbackVibration.strength();
     if(g_keyFeedbackStrength.exchange(strength,std::memory_order_acq_rel)!=strength) {
         g_keyFeedbackStrengthRevision.fetch_add(1,std::memory_order_release);
         gamepadSerialRetireKeyFeedbackEpoch();
     }
 }
 static void keyFeedbackUpdateBase(const json& value) {
-    if(value.is_number_integer()) {
-        const auto base=value.get<int64_t>();
-        if(base>=0&&base<=100) {
-            g_keyFeedbackBaseStrength.store(static_cast<int>(base),std::memory_order_release);
-            keyFeedbackRefreshStrength();
-        }
-    }
+    std::lock_guard lock(g_keyFeedbackVibrationMutex);
+    g_keyFeedbackVibration.committedBase(value);
+    keyFeedbackRefreshStrengthLocked();
+}
+static void keyFeedbackRetireVibrationDocument() {
+    std::lock_guard lock(g_keyFeedbackVibrationMutex);
+    g_keyFeedbackVibration.retireDocument();
+    keyFeedbackRefreshStrengthLocked();
 }
 static void keyFeedbackRevokeConfirm() {
     gamepadSerialRetireKeyFeedbackEpoch();
@@ -79153,15 +79152,9 @@ static void keyFeedbackApplySettings(const json& value) {
         keyFeedbackOwner().configure(enabled,static_cast<int>(level));
         g_keyFeedbackSoundEnabled.store(enabled&&level>0,std::memory_order_release);
     }
-    const auto vibration=value.find("vibration"), intensity=value.find("intensity");
-    int scale=0;
-    if(vibration!=value.end()&&vibration->is_boolean()&&vibration->get<bool>()&&
-       intensity!=value.end()&&intensity->is_number_integer()) {
-        const auto tier=intensity->get<int64_t>();
-        if(tier>=0&&tier<=2) scale=70+30*static_cast<int>(tier);
-    }
-    g_keyFeedbackVibrationScale.store(scale,std::memory_order_release);
-    keyFeedbackRefreshStrength();
+    std::lock_guard lock(g_keyFeedbackVibrationMutex);
+    g_keyFeedbackVibration.settings(value);
+    keyFeedbackRefreshStrengthLocked();
 }
 static void keyFeedbackApplyRenderReceipt(const json& receipt) {
     const auto document = receipt.find("documentNavigationId");
@@ -79169,7 +79162,6 @@ static void keyFeedbackApplyRenderReceipt(const json& receipt) {
     const auto& identifier = document->get_ref<const std::string&>();
     if (identifier == g_keyFeedbackDocument || identifier != std::to_string(g_gyroTelemetryDocument)) return;
 
-    if (const auto base = receipt.find("keyFeedbackBaseVibration"); base != receipt.end()) keyFeedbackUpdateBase(*base);
     if (const auto policy = receipt.find("keyFeedback"); policy != receipt.end()) keyFeedbackApplySettings(*policy);
     g_keyFeedbackDocument = identifier;
 }
@@ -104607,8 +104599,7 @@ static void setupWebView(ICoreWebView2Controller* ctrl, unsigned long long gener
                 resetGyroTelemetryInterest(document);
                 g_keyFeedbackDocument.clear();
                 keyFeedbackRevokeConfirm();
-                g_keyFeedbackVibrationScale.store(0,std::memory_order_release);
-                keyFeedbackRefreshStrength();
+                keyFeedbackRetireVibrationDocument();
                 g_keyFeedbackSoundEnabled.store(false,std::memory_order_release);
                 keyFeedbackOwner().configure(false,100);
             }

@@ -29,17 +29,18 @@ export function readKeyFeedback(value: unknown): KeyFeedbackSettings {
   };
 }
 
-export function keyFeedbackOutputSettings(settings: KeyFeedbackSettings) {
+export function keyFeedbackOutputSettings(settings: KeyFeedbackSettings, baseVibration?: number) {
   const scale = 70 + 30 * (settings.soundIntensity ?? 1);
   return { sound: settings.sound, volume: Math.round(settings.volume * scale / 100),
-    vibration: settings.vibration, intensity: settings.intensity };
+    vibration: settings.vibration, intensity: settings.intensity,
+    ...(baseVibration === undefined ? {} : { baseVibration }) };
 }
 
 let feedbackDocument = '';
 let soundAllowed = false;
 let vibrationAllowed = false;
 let startupReadbackPending = false;
-let unboundPolicy: { settings: KeyFeedbackSettings; edited: boolean } | undefined;
+let unboundPolicy: { settings: KeyFeedbackSettings; edited: boolean; baseVibration?: number } | undefined;
 type FeedbackOutputPolicy = ReturnType<typeof keyFeedbackOutputSettings>;
 let updateRenderPolicy: ((policy: FeedbackOutputPolicy) => void) | undefined;
 export type KeyFeedbackScope = readonly [...SharedPowerWriteScope, overlay: string, presentation: number, windowEpoch: string];
@@ -70,16 +71,17 @@ if (typeof window !== 'undefined') {
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') ++presentation; });
 }
 
-export function recoverKeyFeedbackStartupPolicy(settings: KeyFeedbackSettings): void {
+export function recoverKeyFeedbackStartupPolicy(settings: KeyFeedbackSettings, baseVibration?: number): void {
   if (!feedbackDocument) {
-    if (!unboundPolicy?.edited) unboundPolicy = { settings, edited: false };
+    if (!unboundPolicy?.edited) unboundPolicy = { settings, edited: false, baseVibration };
   } else if (startupReadbackPending) {
-    publishKeyFeedbackSettings(settings);
+    publishKeyFeedbackSettings(settings, true, baseVibration);
   }
 }
 
 export function bindKeyFeedbackDocument(documentId: string, settings: KeyFeedbackSettings, ordinaryWindowEpoch?: string,
-  startup?: { contentReady: boolean; recoverable: boolean; updatePolicy: (policy: FeedbackOutputPolicy) => void }): void {
+  startup?: { contentReady: boolean; recoverable: boolean; baseVibration?: number;
+    updatePolicy: (policy: FeedbackOutputPolicy) => void }): void {
   if (feedbackDocument !== documentId) ++presentation;
   feedbackDocument = documentId;
   observeWindowEpoch(ordinaryWindowEpoch);
@@ -89,14 +91,15 @@ export function bindKeyFeedbackDocument(documentId: string, settings: KeyFeedbac
   unboundPolicy = undefined;
   const policy = buffered?.settings ?? settings;
   publishKeyFeedbackSettings(policy, false);
-  updateRenderPolicy?.(keyFeedbackOutputSettings(policy));
+  updateRenderPolicy?.(keyFeedbackOutputSettings(policy, startup?.baseVibration ?? buffered?.baseVibration));
 }
 
-export function publishKeyFeedbackSettings(settings: KeyFeedbackSettings, notifyNative = true): void {
+export function publishKeyFeedbackSettings(settings: KeyFeedbackSettings, notifyNative = true, baseVibration?: number): void {
   if (notifyNative) {
     // One verified readback can repair a startup fallback, but never supersede a live edit.
     startupReadbackPending = false;
-    if (!feedbackDocument) unboundPolicy = { settings: { ...settings }, edited: true };
+    if (!feedbackDocument) unboundPolicy = { settings: { ...settings }, edited: true,
+      baseVibration: baseVibration ?? unboundPolicy?.baseVibration };
   }
   const allowSound = !!feedbackDocument && settings.sound && settings.volume > 0;
   // A delayed UI acknowledgement must not regain sound after an off/on cycle.
@@ -104,7 +107,7 @@ export function publishKeyFeedbackSettings(settings: KeyFeedbackSettings, notify
   soundAllowed = allowSound;
   vibrationAllowed = !!feedbackDocument && settings.vibration;
   if (notifyNative && feedbackDocument) {
-    const policy = keyFeedbackOutputSettings(settings);
+    const policy = keyFeedbackOutputSettings(settings, baseVibration);
     updateRenderPolicy?.(policy);
     emitNativeEvent('keyFeedback.settings', { ...policy, document: feedbackDocument });
   }

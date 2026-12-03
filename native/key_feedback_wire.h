@@ -7,6 +7,39 @@
 namespace ymcc::keyfeedback {
 enum class Event { None, Sound, Settings, Confirm };
 
+// The startup snapshot can fill an unknown baseline, never replace the writer.
+struct VibrationPolicy {
+    static constexpr int defaultBase = 70;
+    void committedBase(const nlohmann::json& value) {
+        if (const int valid = parseBase(value); valid >= 0) base_ = valid;
+    }
+    void settings(const nlohmann::json& value) {
+        if (base_ < 0) {
+            if (const auto base = value.find("baseVibration"); base != value.end()) base_ = parseBase(*base);
+        }
+        scale_ = 0;
+        const auto vibration = value.find("vibration"), intensity = value.find("intensity");
+        if (vibration != value.end() && vibration->is_boolean() && vibration->get<bool>() &&
+            intensity != value.end() && intensity->is_number_integer()) {
+            const auto tier = intensity->get<std::int64_t>();
+            if (tier >= 0 && tier <= 2) scale_ = 70 + 30 * static_cast<int>(tier);
+        }
+    }
+    void retireDocument() { scale_ = 0; }
+    int strength() const {
+        const int scaled = ((base_ < 0 ? defaultBase : base_) * scale_ + 50) / 100;
+        return scaled > 100 ? 100 : scaled;
+    }
+private:
+    static int parseBase(const nlohmann::json& value) {
+        if (!value.is_number_integer()) return -1;
+        const auto base = value.get<std::int64_t>();
+        return base >= 0 && base <= 100 ? static_cast<int>(base) : -1;
+    }
+    int base_ = -1;
+    int scale_ = 0;
+};
+
 inline Event eventKind(const nlohmann::json& request) {
     const auto event=request.find("event");
     if(event==request.end() || !event->is_string()) return Event::None;

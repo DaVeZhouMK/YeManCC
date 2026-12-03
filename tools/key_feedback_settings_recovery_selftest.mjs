@@ -13,7 +13,7 @@ const baseline = process.argv.includes('--baseline');
 const root = fileURLToPath(new URL('../', import.meta.url));
 const git = args => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
 const prefix = baseline ? git(['rev-parse', '--show-prefix']).trim() : '';
-const readSource = baseline ? path => git(['show', `HEAD:${prefix}${path}`]) : read;
+const readSource = baseline ? path => git(['show', `fae972d6:${prefix}${path}`]) : read;
 const transform = source => transformSync(source, { loader: 'ts', format: 'cjs' }).code;
 const makeModule = source => new Function('require', 'module', 'exports', 'window', 'document', transform(source));
 const filename = 'src/components/KeyFeedbackSettings.vue';
@@ -54,17 +54,23 @@ const renderer = vue.createRenderer({
 });
 const find = (node, label) => node.props['aria-label'] === label ? node : node.children.map(child => find(child, label)).find(Boolean);
 
-function fixture({ boot = 'fallback', degraded = false, dropReady = false } = {}) {
+function fixture({ boot = 'fallback', degraded = false, dropReady = false, priorCommit, diskBase = 43 } = {}) {
   const posted = [], errors = [];
   const firstRead = deferred(), panelReads = [];
   const readyPost = deferred();
   let disk = { ...policy }, status = 'ready', writes = 0, failWrite = false;
-  let receive, receiptId, boundDocument, nativePolicy, nativeBase = 70;
+  const modeConfig = (status, value) => status === 'ready' ? { policy: { ...value }, baseVibration: diskBase } : null;
+  let receive, receiptId, boundDocument, nativePolicy, nativeBase = priorCommit;
+  let bootReads = 0;
   const document = { addEventListener() {}, querySelector: () => ({ firstElementChild: {} }), getElementById: () => null };
+  const applyPolicy = ({ baseVibration, ...value }) => {
+    if (!baseline && nativeBase === undefined) nativeBase = baseVibration;
+    nativePolicy = value;
+  };
   const acceptReceipt = receipt => {
     if (receipt?.documentNavigationId !== documentId || boundDocument === documentId) return;
     if (receipt.keyFeedbackBaseVibration !== undefined) nativeBase = receipt.keyFeedbackBaseVibration;
-    nativePolicy = receipt.keyFeedback;
+    applyPolicy(receipt.keyFeedback);
     boundDocument = documentId;
   };
   const reply = (id, result) => receive({ data: { id, result } });
@@ -81,7 +87,7 @@ function fixture({ boot = 'fallback', degraded = false, dropReady = false } = {}
       }
       if (wire.event === 'keyFeedback.settings' && wire.data.document === boundDocument) {
         const { document: _, ...value } = wire.data;
-        nativePolicy = value;
+        applyPolicy(value);
       }
     },
   } } };
@@ -94,7 +100,7 @@ function fixture({ boot = 'fallback', degraded = false, dropReady = false } = {}
   const feedback = load(feedbackModule, { vue, './ipc': ipc, './powerLifecycleState': {}, '@/gamepad/activationEvidence': {} });
   const repo = {
     getSettingsRecoveryState: () => ({ status }),
-    readSettingsSection: () => {
+    [baseline ? 'readSettingsSection' : 'readKeyFeedbackConfig']: () => {
       const readback = deferred();
       panelReads.push(readback);
       return readback.promise;
@@ -116,6 +122,7 @@ function fixture({ boot = 'fallback', degraded = false, dropReady = false } = {}
     nextTick: vue.nextTick, settleStartup: work => work, showRouteFallback: () => {}, waitForRenderFrame: () => {},
     reportError: where => errors.push(where), BUG_REPORTING_AVAILABLE: false, routeEpoch: 1,
     readSettingsSection: async section => section === 'ui' ? firstRead.promise : { feedback: { vibrationStrength: 43 } },
+    readKeyFeedbackConfig: () => { bootReads++; return firstRead.promise; },
     getSettingsRecoveryState: repo.getSettingsRecoveryState, console: { warn: () => {} },
   })();
 
@@ -124,7 +131,8 @@ function fixture({ boot = 'fallback', degraded = false, dropReady = false } = {}
     run, errors, readyPost: Promise.race([readyPost.promise, run.then(() => { throw new Error('No renderReady post'); })]), posted,
     get events() { return posted.filter(item => item.event === 'keyFeedback.settings'); },
     get current() { return nativePolicy; },
-    get base() { return nativeBase; },
+    get base() { return nativeBase ?? 70; },
+    get bootReads() { return bootReads; },
     get writes() { return writes; },
     get disk() { return disk; },
     setFailWrite: value => { failWrite = value; },
@@ -132,7 +140,7 @@ function fixture({ boot = 'fallback', degraded = false, dropReady = false } = {}
       if (boot === 'rejected') firstRead.reject(new Error('startup read failed'));
       else {
         status = boot === 'fallback' ? 'runtime-fallback' : 'ready';
-        firstRead.resolve({ keyFeedback: { ...disk } });
+        firstRead.resolve(baseline ? { keyFeedback: { ...disk } } : modeConfig(status, disk));
       }
     },
     mount() { root = element('root'); app = renderer.createApp(Component); app.mount(root); },
@@ -140,7 +148,7 @@ function fixture({ boot = 'fallback', degraded = false, dropReady = false } = {}
     async readPanel(value = disk, readStatus = 'ready') {
       status = readStatus;
       assert.ok(panelReads.length);
-      panelReads.shift().resolve({ keyFeedback: { ...value } });
+      panelReads.shift().resolve(baseline ? { keyFeedback: { ...value } } : modeConfig(readStatus, value));
       await tick();
     },
     async choose(label, value) {
@@ -160,12 +168,15 @@ for (const mode of ['fallback', 'rejected']) {
   const f = fixture({ boot: mode });
   f.boot(); await f.readyPost;
   assert.equal(f.current.sound, false);
-  assert.equal(f.posted.find(item => item.cmd === 'window.renderReady').args.keyFeedbackBaseVibration, mode === 'fallback' ? 43 : undefined);
+  if (!baseline) {
+    assert.equal(f.bootReads, 1);
+    assert.equal(f.posted.find(item => item.cmd === 'window.renderReady').args.keyFeedback.baseVibration, undefined);
+  }
   f.mount(); await f.readPanel();
   assert.deepEqual(f.posted.map(item => item.cmd ?? item.event), ['window.renderContext', 'window.renderReady', 'keyFeedback.settings'],
     'a verified Settings mount must publish once after the initial muted receipt, even with its reply pending');
   assert.deepEqual(f.current, { sound: true, volume: 40, vibration: true, intensity: 1 });
-  assert.equal(f.base, mode === 'fallback' ? 43 : 70); // The settings event cannot repair a missing Native base.
+  assert.equal(f.base, 43, 'A verified recovery carries the real baseline even when the startup read threw');
   assert.equal(f.events[0].data.document, documentId);
   f.probe(f.posted[1].args); // A stale probe cannot overwrite an already bound document.
   assert.equal(f.current.sound, true);
@@ -182,6 +193,7 @@ for (const mode of ['fallback', 'rejected']) {
   f.mount(); await f.readPanel(); // Verified panel read arrives before the first startup receipt.
   f.boot(); await f.readyPost;
   assert.equal(f.current.sound, true);
+  assert.equal(f.base, 43);
   assert.equal(f.events.length, 0);
   f.ack(); await f.run;
 }
@@ -193,6 +205,7 @@ for (const mode of ['fallback', 'rejected']) {
   assert.equal(f.current, undefined); // Event is not accepted until Native binds a document.
   f.probe();
   assert.equal(f.current.sound, true); // A probe sampled after readback sees the recovered policy.
+  assert.equal(f.base, 43);
   f.dropAck(); await f.run;
 }
 
@@ -234,4 +247,14 @@ for (const degraded of [false, true]) {
   f.ack(); await f.run;
 }
 
-console.log('KEY_FEEDBACK_SETTINGS_RECOVERY_PASS (8 cases; real Vue, startup and IPC; in-memory settings and Native guard model)');
+for (const controls of [{ priorCommit: 19 }, { diskBase: 0 }]) {
+  const f = fixture({ ...controls, boot: 'rejected' });
+  f.boot(); await f.readyPost;
+  f.mount(); await f.readPanel();
+  assert.equal(f.current.sound, true);
+  assert.equal(f.base, controls.priorCommit ?? controls.diskBase);
+  assert.equal(f.writes, 0);
+  f.ack(); await f.run;
+}
+
+console.log('KEY_FEEDBACK_SETTINGS_RECOVERY_PASS (10 cases; real Vue, startup and IPC; in-memory settings and Native guard model)');

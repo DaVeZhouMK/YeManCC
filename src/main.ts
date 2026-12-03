@@ -11,7 +11,7 @@ import { router } from './router';
 import { initialPageWork, settleStartup } from './robust/startupReadiness';
 import { useDebugStore } from './stores/debug';
 import { bindGyroTelemetryDocument, invoke, isNativeRuntime, on } from './bridge/ipc';
-import { getSettingsRecoveryState, readSettingsSection, saveSettingsSection } from './bridge/settingsRepository';
+import { getSettingsRecoveryState, readKeyFeedbackConfig, readSettingsSection, saveSettingsSection } from './bridge/settingsRepository';
 import { bindKeyFeedbackDocument, keyFeedbackOutputSettings, readKeyFeedback } from './bridge/keyFeedback';
 import { captureBug, startBugReports } from './bug-report/client';
 import { BUG_REPORTING_AVAILABLE } from './bug-report/availability';
@@ -192,12 +192,8 @@ async function signalInitialRenderReady(): Promise<void> {
     );
     if (BUG_REPORTING_AVAILABLE) captureBug(webViewRecoveryRule(context));
     if (!context?.generation || !context?.navigationId || context.navigationId === '0') return;
-    const feedbackUi = contentReady ? await readSettingsSection('ui').catch(() => null) : null;
-    const keyFeedback = feedbackUi && getSettingsRecoveryState().status === 'ready'
-      ? readKeyFeedback(feedbackUi.keyFeedback) : null;
-    const startupPolicy = keyFeedback ?? readKeyFeedback({ sound: false });
-    const gamepad = feedbackUi ? await readSettingsSection('gamepad').catch(() => null) : null;
-    const baseVibration = (gamepad?.feedback as { vibrationStrength?: unknown } | undefined)?.vibrationStrength;
+    const feedbackConfig = contentReady ? await readKeyFeedbackConfig().catch(() => null) : null;
+    const startupPolicy = readKeyFeedback(feedbackConfig ? feedbackConfig.policy : { sound: false });
     const receipt = {
       generation: context.generation,
       navigationId: context.navigationId,
@@ -206,8 +202,7 @@ async function signalInitialRenderReady(): Promise<void> {
       routeStatus: contentReady ? 'route-ready' : 'route-degraded',
       fallbackVisible: !!document.getElementById('yemancc-route-fallback'),
       routeEpoch,
-      keyFeedback: keyFeedbackOutputSettings(startupPolicy),
-      keyFeedbackBaseVibration: baseVibration,
+      keyFeedback: keyFeedbackOutputSettings(startupPolicy, feedbackConfig?.baseVibration),
     };
     const startupWindow = window as Window & { __YMCC_STARTUP_READY__?: typeof receipt };
     startupWindow.__YMCC_STARTUP_READY__ = receipt;
@@ -217,8 +212,12 @@ async function signalInitialRenderReady(): Promise<void> {
     // not the posted payload, so a later probe can see the current policy.
     if (context.documentNavigationId && context.documentNavigationId !== '0') {
       bindKeyFeedbackDocument(context.documentNavigationId, startupPolicy, context.keyFeedbackWindowEpoch, {
-        contentReady, recoverable: contentReady && !keyFeedback,
-        updatePolicy: policy => { startupWindow.__YMCC_STARTUP_READY__ = { ...receipt, keyFeedback: policy }; },
+        contentReady, recoverable: contentReady && !feedbackConfig, baseVibration: feedbackConfig?.baseVibration,
+        updatePolicy: policy => {
+          const base = policy.baseVibration ?? startupWindow.__YMCC_STARTUP_READY__?.keyFeedback.baseVibration;
+          startupWindow.__YMCC_STARTUP_READY__ = { ...receipt,
+            keyFeedback: base === undefined ? policy : { ...policy, baseVibration: base } };
+        },
       });
     }
     await invoke('window.renderReady', startupWindow.__YMCC_STARTUP_READY__, { timeoutMs: 1500 });

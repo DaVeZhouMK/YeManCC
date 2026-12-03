@@ -1196,6 +1196,16 @@ export function readSettingsSection<T extends JsonObject = JsonObject>(section: 
   return readSettings(settings => snapshotSettingsData((settings[section] || {}) as T));
 }
 
+/** Read both feedback settings from the same validated document version. */
+export function readKeyFeedbackConfig(): Promise<{ policy: unknown; baseVibration?: number } | null> {
+  return readSettings(settings => {
+    if (recoveryState.status !== 'ready') return null;
+    const base = settings.gamepad.feedback?.vibrationStrength;
+    return { policy: snapshotSettingsData(settings.ui.keyFeedback),
+      baseVibration: typeof base === 'number' && Number.isInteger(base) && base >= 0 && base <= 100 ? base : undefined };
+  });
+}
+
 /** Select the schedule and its owner from one validated settings read. */
 export function readPerformanceScheduleSettings(includeStartupSettings = false) {
   return readSettings(document => {

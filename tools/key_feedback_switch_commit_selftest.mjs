@@ -182,6 +182,7 @@ const mocks = {
   '@/bridge/gamedetect': `export const detectGame=async()=>window.fixture.game;export const getCurrentGame=()=>window.fixture.game;
     export const isGameStatusCurrent=()=>true;export const subscribeGameStatus=()=>()=>{};export const subscribeGameTargetReadiness=()=>()=>{};`,
   '@/bridge/settingsRepository': `export const readSettingsSection=async()=>({...window.fixture.settings});
+    export const readKeyFeedbackConfig=async()=>({policy:window.fixture.settings.keyFeedback,baseVibration:70});
     export const getSettingsRecoveryState=()=>({status:'ready'});
     export async function updateSettings(update){await window.fixture.effect('settings');update({ui:window.fixture.settings});}
     export async function updateSettingsWithReceipt(update,select){await updateSettings(update);return structuredClone(select({ui:window.fixture.settings}));}
