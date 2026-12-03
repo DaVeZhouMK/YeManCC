@@ -38,6 +38,10 @@ export function keyFeedbackOutputSettings(settings: KeyFeedbackSettings) {
 let feedbackDocument = '';
 let soundAllowed = false;
 let vibrationAllowed = false;
+let startupReadbackPending = false;
+let unboundPolicy: { settings: KeyFeedbackSettings; edited: boolean } | undefined;
+type FeedbackOutputPolicy = ReturnType<typeof keyFeedbackOutputSettings>;
+let updateRenderPolicy: ((policy: FeedbackOutputPolicy) => void) | undefined;
 export type KeyFeedbackScope = readonly [...SharedPowerWriteScope, overlay: string, presentation: number, windowEpoch: string];
 let overlaySession = '';
 let presentation = 0;
@@ -66,20 +70,44 @@ if (typeof window !== 'undefined') {
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') ++presentation; });
 }
 
-export function bindKeyFeedbackDocument(documentId: string, settings: KeyFeedbackSettings, ordinaryWindowEpoch?: string): void {
+export function recoverKeyFeedbackStartupPolicy(settings: KeyFeedbackSettings): void {
+  if (!feedbackDocument) {
+    if (!unboundPolicy?.edited) unboundPolicy = { settings, edited: false };
+  } else if (startupReadbackPending) {
+    publishKeyFeedbackSettings(settings);
+  }
+}
+
+export function bindKeyFeedbackDocument(documentId: string, settings: KeyFeedbackSettings, ordinaryWindowEpoch?: string,
+  startup?: { contentReady: boolean; recoverable: boolean; updatePolicy: (policy: FeedbackOutputPolicy) => void }): void {
   if (feedbackDocument !== documentId) ++presentation;
   feedbackDocument = documentId;
   observeWindowEpoch(ordinaryWindowEpoch);
-  publishKeyFeedbackSettings(settings, false);
+  updateRenderPolicy = startup?.updatePolicy;
+  const buffered = startup?.contentReady && (startup.recoverable || unboundPolicy?.edited) ? unboundPolicy : undefined;
+  startupReadbackPending = !!startup?.recoverable && !buffered;
+  unboundPolicy = undefined;
+  const policy = buffered?.settings ?? settings;
+  publishKeyFeedbackSettings(policy, false);
+  updateRenderPolicy?.(keyFeedbackOutputSettings(policy));
 }
 
 export function publishKeyFeedbackSettings(settings: KeyFeedbackSettings, notifyNative = true): void {
+  if (notifyNative) {
+    // One verified readback can repair a startup fallback, but never supersede a live edit.
+    startupReadbackPending = false;
+    if (!feedbackDocument) unboundPolicy = { settings: { ...settings }, edited: true };
+  }
   const allowSound = !!feedbackDocument && settings.sound && settings.volume > 0;
   // A delayed UI acknowledgement must not regain sound after an off/on cycle.
   if (soundAllowed && !allowSound) ++presentation;
   soundAllowed = allowSound;
   vibrationAllowed = !!feedbackDocument && settings.vibration;
-  if (notifyNative && feedbackDocument) emitNativeEvent('keyFeedback.settings', { ...keyFeedbackOutputSettings(settings), document: feedbackDocument });
+  if (notifyNative && feedbackDocument) {
+    const policy = keyFeedbackOutputSettings(settings);
+    updateRenderPolicy?.(policy);
+    emitNativeEvent('keyFeedback.settings', { ...policy, document: feedbackDocument });
+  }
 }
 
 function feedbackPower(): KeyFeedbackScope | null {

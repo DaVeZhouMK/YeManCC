@@ -194,7 +194,8 @@ async function signalInitialRenderReady(): Promise<void> {
     if (!context?.generation || !context?.navigationId || context.navigationId === '0') return;
     const feedbackUi = contentReady ? await readSettingsSection('ui').catch(() => null) : null;
     const keyFeedback = feedbackUi && getSettingsRecoveryState().status === 'ready'
-      ? readKeyFeedback(feedbackUi.keyFeedback) : readKeyFeedback({ sound: false });
+      ? readKeyFeedback(feedbackUi.keyFeedback) : null;
+    const startupPolicy = keyFeedback ?? readKeyFeedback({ sound: false });
     const gamepad = feedbackUi ? await readSettingsSection('gamepad').catch(() => null) : null;
     const baseVibration = (gamepad?.feedback as { vibrationStrength?: unknown } | undefined)?.vibrationStrength;
     const receipt = {
@@ -205,16 +206,22 @@ async function signalInitialRenderReady(): Promise<void> {
       routeStatus: contentReady ? 'route-ready' : 'route-degraded',
       fallbackVisible: !!document.getElementById('yemancc-route-fallback'),
       routeEpoch,
-      keyFeedback: keyFeedbackOutputSettings(keyFeedback),
+      keyFeedback: keyFeedbackOutputSettings(startupPolicy),
       keyFeedbackBaseVibration: baseVibration,
     };
-    (window as Window & { __YMCC_STARTUP_READY__?: typeof receipt }).__YMCC_STARTUP_READY__ = receipt;
-    // Native still checks this document on every feedback request. Keep the
-    // renderer usable when Native accepts readiness but its reply is lost.
+    const startupWindow = window as Window & { __YMCC_STARTUP_READY__?: typeof receipt };
+    startupWindow.__YMCC_STARTUP_READY__ = receipt;
+    // Fold buffered policy into the first receipt without sending an event.
+    // invoke posts synchronously; later settings events follow renderReady on
+    // the same WebView without waiting for its reply. Replace the probe copy,
+    // not the posted payload, so a later probe can see the current policy.
     if (context.documentNavigationId && context.documentNavigationId !== '0') {
-      bindKeyFeedbackDocument(context.documentNavigationId, keyFeedback, context.keyFeedbackWindowEpoch);
+      bindKeyFeedbackDocument(context.documentNavigationId, startupPolicy, context.keyFeedbackWindowEpoch, {
+        contentReady, recoverable: contentReady && !keyFeedback,
+        updatePolicy: policy => { startupWindow.__YMCC_STARTUP_READY__ = { ...receipt, keyFeedback: policy }; },
+      });
     }
-    await invoke('window.renderReady', receipt, { timeoutMs: 1500 });
+    await invoke('window.renderReady', startupWindow.__YMCC_STARTUP_READY__, { timeoutMs: 1500 });
     bindGyroTelemetryDocument(context.generation, context.gyroTelemetryDocument);
   } catch (error) {
     console.warn('[YeManCC] initial render-ready handshake failed', error);
