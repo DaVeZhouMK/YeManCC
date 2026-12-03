@@ -10,7 +10,7 @@ import { inputChoicesFor, inputControlId, inputChoiceLabel, type RadialInputFram
 import { isUtilityGroup, utilityControlId, type RadialUtilities, type RadialUtilityIntent } from '@/radial/utilities';
 import type { PerformanceControl } from '../../decky-plugin/src/performanceModel';
 const props=withDefaults(defineProps<{items:RadialItem[];edit?:boolean;selectedId?:string;tdp?:TdpDraft;performance?:RadialPerformanceFrame;fan?:RadialFanFrame;input?:RadialInputFrame;utilities?:RadialUtilities;pending?:boolean;status?:string}>(),{edit:false,pending:false,status:''});
-const emit=defineEmits<{select:[id:string];execute:[id:string,value?:number];control:[parentId:string,intent:RadialPerformanceIntent];fan:[parentId:string,intent:RadialFanIntent];input:[parentId:string,intent:RadialInputIntent];utility:[parentId:string,intent:RadialUtilityIntent];close:[];page:[delta:number];feedback:[];keyFeedback:[cue:'ShowModal'|'HideModal'|'DefaultOk'];regions:[polygons:number[][][]]}>();
+const emit=defineEmits<{select:[id:string,event?:MouseEvent];execute:[id:string,value?:number];control:[parentId:string,intent:RadialPerformanceIntent];fan:[parentId:string,intent:RadialFanIntent];input:[parentId:string,intent:RadialInputIntent];utility:[parentId:string,intent:RadialUtilityIntent];close:[];page:[delta:number];feedback:[];keyFeedback:[cue:'ShowModal'|'HideModal'|'DefaultOk'];regions:[polygons:number[][][]]}>();
 const selection=reactive(new RadialSelection()),dial=ref<string|null>(null),draft=ref(0),childMode=ref(false),activePointer=ref<number|null>(null);
 const controlMap=computed(()=>new Map(props.items.flatMap(parent=>parent.action==='performance'?(props.performance?.controls??[]).map(control=>[performanceControlId(parent.id,control.key),{parentId:parent.id,control}] as const):[])));
 const fanMap=computed(()=>new Map(props.items.flatMap(parent=>parent.action==='fan'?RADIAL_FAN_CHOICES.map(choice=>[fanControlId(parent.id,choice.value),{parentId:parent.id,choice:choice.value}] as const):[])));
@@ -228,7 +228,7 @@ defineExpose({pointer,gamepad,back,footer});
       </g>
       <!-- No painted surface, label or button exists in the centre hole. -->
     </svg>
-    <template v-if="edit"><button v-for="s in sectors" :key="`edit-${s.id}`" class="wheel-edit-hit" data-gp-ignore tabindex="-1" :style="{left:(s.x/496*100)+'%',top:(s.y/560*100)+'%'}" :aria-label="`编辑 ${s.item.label}`" :aria-pressed="s.id===selectedId" :data-radial-item="s.id" @click="setSelected(s)">{{s.item.label}}</button></template>
+    <template v-if="edit"><button v-for="s in sectors" :key="`edit-${s.id}`" class="wheel-edit-hit" data-gp-ignore tabindex="-1" :style="{left:(s.x/496*100)+'%',top:(s.y/560*100)+'%'}" :aria-label="`编辑 ${s.item.label}`" :aria-pressed="s.id===selectedId" :data-radial-item="s.id" @click="emit('select',s.id,$event)">{{s.item.label}}</button></template>
     <div v-if="!edit" class="wheel-actions" @touchstart.prevent @pointerdown="footerPointer($event,'down')" @pointerup="footerPointer($event,'up')" @pointercancel="footerPointer($event,'cancel')">
       <button data-radial-footer="0" :aria-label="backLabel" @click="footer(0)"><span class="controller-key key-b" data-controller-key="B">B</span>{{backLabel}}</button>
       <button data-radial-footer="1" :disabled="pending||(!dial&&!selection.leaf)" @click="footer(1)"><span class="controller-key key-a" data-controller-key="A">A</span>{{pending?'提交中…':dial?'应用 '+(dialSpec?.label??'TDP'):'确认'}}</button>

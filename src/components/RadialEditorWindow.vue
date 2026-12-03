@@ -7,10 +7,13 @@ import Dropdown from '@/components/Dropdown.vue';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { ACTIONS, defaultRadialSettings, findRadialItem, type RadialSettings, type RadialItem, type RadialAction } from '@/radial/model';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { ACTIONS, defaultRadialSettings, findRadialItem, type RadialSettings, type RadialAction } from '@/radial/model';
 import { loadRadialSettings, saveRadialSettings } from '@/radial/settings';
+const props=defineProps<{feedbackOrigin:KeyFeedbackScope|null}>();
 const emit=defineEmits<{close:[]}>();
-const modal=ref<HTMLElement|null>(null),draft=ref<RadialSettings>(defaultRadialSettings()),baseline=ref(''),revision=ref(0),busy=ref(false),error=ref(''),recordOpen=ref(false),selected=ref('ymcc'),page=ref(0);
+const modal=ref<HTMLElement|null>(null),draft=ref<RadialSettings>(defaultRadialSettings()),baseline=ref(''),revision=ref(0),busy=ref(false),closing=ref(false),error=ref(''),recordOpen=ref(false),selected=ref('ymcc'),page=ref(0);
+const feedback=createPopupKeyFeedback();
 const dirty=computed(()=>JSON.stringify(draft.value)!==baseline.value),current=computed(()=>findRadialItem(draft.value,selected.value)),items=computed(()=>draft.value.pages[page.value]?.items??[]);
 const owner=`radial-editor-${Date.now()}-${Math.random().toString(36).slice(2)}`;let alive=true,widthOwned=false;
 let widthRequest:Promise<void>|null=null;
@@ -22,20 +25,71 @@ function widen():Promise<void>{
   widthRequest=task;void task.finally(()=>{if(widthRequest===task)widthRequest=null;});return task;
 }
 async function releaseWidth(){await widthRequest;if(widthOwned){widthOwned=false;await windowApi.controllerEditorWidth(owner,false).catch(()=>undefined);}}
-async function load(){busy.value=true;try{const settings=await loadRadialSettings();if(!alive)return;draft.value=settings;revision.value=settings.revision;baseline.value=JSON.stringify(settings);error.value='';}catch(e){error.value=(e as Error).message;}finally{busy.value=false;}}
-async function apply(){if(busy.value)return;busy.value=true;try{const saved=await saveRadialSettings(revision.value,draft.value);if(!alive)return;draft.value=saved;revision.value=saved.revision;baseline.value=JSON.stringify(saved);error.value='已保存轮盘菜单。';}catch(e){error.value=(e as Error).message;}finally{busy.value=false;}}
-function restore(){const settings=defaultRadialSettings();settings.revision=revision.value;draft.value=settings;selected.value='ymcc';page.value=0;}
+function canEdit(){return alive&&!busy.value&&!closing.value&&!recordOpen.value&&!recordingTransition;}
+function acceptSettings(settings:RadialSettings){
+  draft.value=settings;revision.value=settings.revision;baseline.value=JSON.stringify(settings);
+  if(!findRadialItem(settings,selected.value))selected.value=settings.pages[page.value]?.items[0]?.id??'';
+}
+async function load(){
+  busy.value=true;
+  try{const settings=await loadRadialSettings();if(!alive)return false;acceptSettings(settings);error.value='';return true;}
+  catch(e){error.value=(e as Error).message;return false;}finally{busy.value=false;}
+}
+function confirmation(event:MouseEvent){
+  const power=captureKeyFeedbackPopupActivation(event),target=event.currentTarget as HTMLElement;
+  return ()=>{
+    if(alive&&power&&ownsModal()&&target.getClientRects().length&&getComputedStyle(target).visibility==='visible')sendKeyFeedback('DefaultOk',target,power);
+  };
+}
+async function apply(event:MouseEvent){
+  if(!canEdit()||!dirty.value)return;
+  const accepted=confirmation(event);
+  busy.value=true;
+  try{const saved=await saveRadialSettings(revision.value,draft.value);if(!alive)return;acceptSettings(saved);error.value='已保存轮盘菜单。';accepted();}
+  catch(e){error.value=(e as Error).message;}finally{busy.value=false;}
+}
+async function discard(event:MouseEvent){
+  if(!canEdit()||!dirty.value)return;
+  const accepted=confirmation(event);
+  if(await load())accepted();
+}
+function restore(event:MouseEvent){
+  if(!canEdit())return;
+  const defaults=defaultRadialSettings().pages;
+  const changed=JSON.stringify(draft.value.pages)!==JSON.stringify(defaults);
+  // The workbench owns the menu, not the outer enable, hold and haptic options.
+  if(changed){draft.value.pages=defaults;error.value='';confirmation(event)();}
+  selected.value='ymcc';page.value=0;
+}
+function selectItem(id:string,event?:MouseEvent){
+  if(!canEdit()||selected.value===id||!findRadialItem(draft.value,id))return;
+  const power=event?captureKeyFeedbackPopupActivation(event):null;
+  selected.value=id;
+  if(power)sendKeyFeedback('InnerTabs',event?.currentTarget as HTMLElement,power);
+}
+function toggleItem(event:MouseEvent){
+  const item=current.value;
+  if(!canEdit()||!item)return;
+  const value=!item.enabled;
+  feedbackOnChange(event,'switch',value,()=>item.enabled,()=>{item.enabled=value;});
+}
 function changeAction(value:string|number){const entry=current.value;if(!entry)return;entry.action=value as RadialAction;
   if(value==='submenu'&&!entry.children?.length)entry.children=[{id:`leaf-${Date.now()}`,label:'我的电脑',action:'windows.thisPc',enabled:true}];}
 function parentOf(id:string){return items.value.find(i=>i.children?.some(c=>c.id===id));}
 const actionOptions=computed(()=>parentOf(selected.value)?ACTIONS.filter(a=>a.value!=='submenu'&&a.value!=='performance'&&a.value!=='fan'&&a.value!=='input.pad'&&a.value!=='input.gyro'&&a.value!=='monitor.templates'&&a.value!=='steam.controls'):ACTIONS);
-function addChild(){const entry=current.value;if(!entry||entry.action!=='submenu'||(entry.children?.length??0)>=3)return;(entry.children??=[]).push({id:`leaf-${Date.now()}-${entry.children.length}`,label:'新动作',action:'ymcc.show',enabled:true});}
-function removeChild(){const parent=parentOf(selected.value);if(!parent)return;parent.children=parent.children?.filter(c=>c.id!==selected.value);selected.value=parent.id;}
-function swap(delta:number){const at=items.value.findIndex(i=>i.id===selected.value),to=at+delta;if(at<0||to<0||to>=items.value.length)return;const next=[...items.value];[next[at],next[to]]=[next[to],next[at]];draft.value.pages[page.value].items=next;}
-async function close(){if(busy.value)return;await releaseWidth();if(alive)emit('close');}
+function addChild(event:MouseEvent){const entry=current.value;if(!canEdit()||!entry||entry.action!=='submenu'||(entry.children?.length??0)>=3)return;(entry.children??=[]).push({id:`leaf-${Date.now()}-${entry.children.length}`,label:'新动作',action:'ymcc.show',enabled:true});confirmation(event)();}
+function removeChild(event:MouseEvent){const parent=parentOf(selected.value);if(!canEdit()||!parent)return;parent.children=parent.children?.filter(c=>c.id!==selected.value);selected.value=parent.id;confirmation(event)();}
+function swap(delta:number,event:MouseEvent){const at=items.value.findIndex(i=>i.id===selected.value),to=at+delta;if(!canEdit()||at<0||to<0||to>=items.value.length)return;const next=[...items.value];[next[at],next[to]]=[next[to],next[at]];draft.value.pages[page.value].items=next;confirmation(event)();}
+async function close(power:KeyFeedbackScope|null){
+  if(!canEdit())return;
+  closing.value=true;
+  await releaseWidth();
+  if(alive){feedback.close(ownsModal(),power);emit('close');}
+}
+function closeFromClick(event:MouseEvent){if(ownsModal())void close(captureKeyFeedbackPopupActivation(event));}
 let recordingTransition=false;
 async function recording(){
-  if(recordOpen.value||recordingTransition||!alive)return;
+  if(!canEdit())return;
   recordingTransition=true;
   try{await releaseWidth();if(alive)recordOpen.value=true;}finally{recordingTransition=false;}
 }
@@ -54,20 +108,24 @@ async function recordingClosed(){
   await widen();if(!alive)return;
   focusGamepadElement(modal.value?.querySelector<HTMLElement>('[data-radial-record]')??null);
 }
-function ownsBack(){const layers=[...document.querySelectorAll<HTMLElement>('[data-gp-modal]')].filter(el=>el.getClientRects().length);return !recordOpen.value&&layers[layers.length-1]===modal.value&&!document.querySelector('.dd-open,[aria-expanded="true"][aria-haspopup="listbox"]');}
-function back(event:Event){if(event.defaultPrevented||!ownsBack())return;event.preventDefault();void close();}
+function ownsModal(){const layers=[...document.querySelectorAll<HTMLElement>('[data-gp-modal]')].filter(el=>el.getClientRects().length);return !recordOpen.value&&layers[layers.length-1]===modal.value;}
+function back(event:Event){
+  if(event.defaultPrevented||!ownsModal()||document.querySelector('.dd-open,[aria-expanded="true"][aria-haspopup="listbox"]'))return;
+  event.preventDefault();
+  void close(event instanceof KeyboardEvent?(event.repeat?null:captureKeyFeedbackActivationPower(event)):captureKeyFeedbackGamepadPower());
+}
 function key(event:KeyboardEvent){if(event.key==='Escape')back(event);}
-onMounted(async()=>{window.addEventListener('ipc:gamepad-back',back);window.addEventListener('keydown',key);void widen();await load();await nextTick();focusGamepadElement(modal.value?.querySelector<HTMLElement>('[data-radial-select]')??null);});
-onBeforeUnmount(()=>{alive=false;window.removeEventListener('ipc:gamepad-back',back);window.removeEventListener('keydown',key);void releaseWidth();});
+onMounted(async()=>{window.addEventListener('ipc:gamepad-back',back);window.addEventListener('keydown',key);feedback.show(modal.value,props.feedbackOrigin);void widen();await load();await nextTick();if(alive)focusGamepadElement(modal.value?.querySelector<HTMLElement>('[data-radial-select]')??null);});
+onBeforeUnmount(()=>{alive=false;feedback.close(false);window.removeEventListener('ipc:gamepad-back',back);window.removeEventListener('keydown',key);void releaseWidth();});
 </script>
 <template><Teleport to="body"><div ref="modal" class="radial-editor-window" data-gp-modal="radial-editor" data-gp-scope="radial-editor" data-gp-spatial="nearest" role="dialog" aria-modal="true" aria-label="编辑触摸轮盘" :inert="recordOpen||undefined">
-  <header class="radial-editor-header"><div><h2>编辑触摸轮盘</h2><p>选择扇区，添加 YMCC 功能或 Windows 操作</p></div><ControllerEditorGlobalActions :dirty="dirty" :busy="busy" :recording="false" @restore="restore" @discard="load" @apply="apply" @close="close"/></header>
-  <div class="radial-editor-body">
-    <section class="radial-editor-list" aria-label="菜单动作"><h3>常用菜单 <span>8 个扇区</span></h3><button v-for="(entry,index) in items" :data-radial-select="entry.id" :key="entry.id" :class="{selected:entry.id===selected}" @click="selected=entry.id"><b>{{index+1}}</b><span>{{entry.label}}<small>{{ACTIONS.find(a=>a.value===entry.action)?.label}}</small></span><em v-if="entry.action==='submenu'">{{entry.children?.length??0}} 项</em></button><button class="record-entry" data-radial-record @click="recording">录制呼出按键</button></section>
-    <section class="radial-editor-workbench" aria-label="菜单预览"><div class="workbench-label">{{draft.pages[page]?.name}}<span>选择扇区编辑</span></div><div class="wheel-stage"><RadialWheel :items="items" edit :selected-id="selected" @select="selected=$event"/></div><div class="workbench-footer">手柄从列表选择 · 触摸轮盘可直接编辑</div></section>
-    <section class="radial-editor-properties" aria-label="动作设置" v-if="current"><h3>{{parentOf(current.id)?'二级动作':'扇区设置'}}</h3><label>显示名称<input v-model="current.label" maxlength="20" aria-label="显示名称" /></label><label>功能<Dropdown :model-value="current.action" :options="actionOptions" aria-label="扇区功能" @update:model-value="changeAction"/></label><button :aria-pressed="current.enabled" @click="current.enabled=!current.enabled">{{current.enabled?'已启用':'已停用'}}</button>
-      <div v-if="current.action==='submenu'" class="child-list"><h4>二级滑动菜单 <span>{{current.children?.length??0}} / 3</span></h4><button v-for="child in current.children" :data-radial-select="child.id" :key="child.id" @click="selected=child.id">{{child.label}}<span>编辑 ›</span></button><button :disabled="(current.children?.length??0)>=3" @click="addChild">＋ 添加二级动作</button></div>
-      <template v-if="!parentOf(current.id)"><div class="order-buttons"><button :disabled="items[0]?.id===current.id" @click="swap(-1)">向前移动</button><button :disabled="items[7]?.id===current.id" @click="swap(1)">向后移动</button></div></template><button v-else class="remove-child" @click="removeChild">移除二级动作</button>
+  <header class="radial-editor-header"><div><h2>编辑触摸轮盘</h2><p>选择扇区，添加 YMCC 功能或 Windows 操作</p></div><ControllerEditorGlobalActions own-feedback :dirty="dirty" :busy="busy||closing" :recording="false" @restore="restore" @discard="discard" @apply="apply" @close="closeFromClick"/></header>
+  <div class="radial-editor-body" :inert="busy||closing||undefined" :aria-busy="busy||closing||undefined">
+    <section class="radial-editor-list" aria-label="菜单动作"><h3>常用菜单 <span>8 个扇区</span></h3><button v-for="(entry,index) in items" :data-radial-select="entry.id" :key="entry.id" :class="{selected:entry.id===selected}" :aria-pressed="entry.id===selected" data-key-feedback-own-cue @click="selectItem(entry.id,$event)"><b>{{index+1}}</b><span>{{entry.label}}<small>{{ACTIONS.find(a=>a.value===entry.action)?.label}}</small></span><em v-if="entry.action==='submenu'">{{entry.children?.length??0}} 项</em></button><button class="record-entry" data-radial-record @click="recording">录制呼出按键</button></section>
+    <section class="radial-editor-workbench" aria-label="菜单预览"><div class="workbench-label">{{draft.pages[page]?.name}}<span>选择扇区编辑</span></div><div class="wheel-stage"><RadialWheel :items="items" edit :selected-id="selected" @select="selectItem"/></div><div class="workbench-footer">手柄从列表选择 · 触摸轮盘可直接编辑</div></section>
+    <section class="radial-editor-properties" aria-label="动作设置" v-if="current"><h3>{{parentOf(current.id)?'二级动作':'扇区设置'}}</h3><label>显示名称<input v-model="current.label" maxlength="20" aria-label="显示名称" /></label><label>功能<Dropdown :model-value="current.action" :options="actionOptions" aria-label="扇区功能" @update:model-value="changeAction"/></label><button :aria-pressed="current.enabled" data-key-feedback-own-cue @click="toggleItem">{{current.enabled?'已启用':'已停用'}}</button>
+      <div v-if="current.action==='submenu'" class="child-list"><h4>二级滑动菜单 <span>{{current.children?.length??0}} / 3</span></h4><button v-for="child in current.children" :data-radial-select="child.id" :key="child.id" data-key-feedback-own-cue @click="selectItem(child.id,$event)">{{child.label}}<span>编辑 ›</span></button><button :disabled="(current.children?.length??0)>=3" data-key-feedback-own-cue @click="addChild">＋ 添加二级动作</button></div>
+      <template v-if="!parentOf(current.id)"><div class="order-buttons"><button :disabled="items[0]?.id===current.id" data-key-feedback-own-cue @click="swap(-1,$event)">向前移动</button><button :disabled="items[7]?.id===current.id" data-key-feedback-own-cue @click="swap(1,$event)">向后移动</button></div></template><button v-else class="remove-child" data-key-feedback-own-cue @click="removeChild">移除二级动作</button>
       <p class="property-hint">{{current.action==='monitor.templates'?'切换原监控 A/B 外观，保留两套模板和当前监控开关。':current.action==='steam.controls'?'使用现有 Steam 启动与同实例切换、普通退出流程，按实际状态确认。':current.action==='input.pad'||current.action==='input.gyro'?'统一调整全局手柄与陀螺仪设置；沿用原输入流程，不随游戏单独切换。':current.action==='fan'?'从主环向外展开关闭、轻柔、均衡和强劲档位；沿用已保存曲线，等待 YMCC 原风扇控制确认。':current.action==='performance'?'按当前供电与游戏策略显示自动、手动模式及滑块；外延转盘确认后提交，返回丢弃草稿。':current.action==='tdp'?'TDP 在当前电源与游戏策略的限值内调节；确认后应用。':current.action==='submenu'?'从一级扇区向外滑动选择二级动作，向内退回。':'可通过手柄确认或触摸滑动选择。'}}</p>
     </section>
   </div><footer class="radial-editor-footer"><span role="status">{{error || (dirty?'有未应用的修改':'已保存的菜单')}} </span><span><span class="controller-key" data-controller-key="A">A</span> 选择 / 编辑　<span class="controller-key back-key" data-controller-key="B">B</span> 取消并关闭</span></footer>

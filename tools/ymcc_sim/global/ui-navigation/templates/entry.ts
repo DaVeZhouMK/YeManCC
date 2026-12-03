@@ -17,12 +17,15 @@ import {emitNativeEvent,on} from '@/bridge/ipc';
 import { bindKeyFeedbackDocument, readKeyFeedback } from '@/bridge/keyFeedback';
 import { getSharedPowerLifecycle, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { gamepadSerialPending } from '@/gamepad/serial';
+import { loadRadialSettings, saveRadialSettings } from '@/radial/settings';
 if (new URLSearchParams(location.search).get('sectionFeedback') === '1') {
  const preview=window as any;
  const sounds:unknown[]=[];
  const off=on('keyFeedback.sound',value=>sounds.push(value));
  window.addEventListener('pagehide',off,{once:true});
  preview.__sectionFeedback={sounds,pending:gamepadSerialPending,
+  radialSettings:loadRadialSettings,
+  concurrentRadialEdit:async()=>{const saved=await loadRadialSettings();return saveRadialSettings(saved.revision,{...saved,feedback:!saved.feedback});},
   scope:()=>sharedPowerWriteScope(getSharedPowerLifecycle()),
   start:()=>{bindKeyFeedbackDocument('section-feedback',readKeyFeedback({sound:true}));preview.__gamepadAudit.startNative();}};
 }
