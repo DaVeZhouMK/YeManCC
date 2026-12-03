@@ -59,7 +59,7 @@ async function refresh(confirmOnFailure = false): Promise<void> {
   }
   finally { if (read === owner) read = undefined; }
 }
-async function change(value: boolean): Promise<void> {
+async function change(value: boolean, accepted: () => void): Promise<void> {
   const scope = currentScope();
   if (!active || !scope || scope !== powerScope.value || saving.value || props.disabled || value === enabled.value) return;
   retireRead();
@@ -70,6 +70,7 @@ async function change(value: boolean): Promise<void> {
     if (save !== owner || currentScope() !== scope) return;
     if (!result.ok) throw new Error('自动修复开关保存失败，请重试。');
     enabled.value = result.enabled; status.value = result;
+    if (result.enabled === value) accepted();
   } catch (e) { if (save === owner && currentScope() === scope) error.value = `${(e as Error).message}；请刷新确认开关状态。`; }
   finally {
     if (save === owner) {
@@ -127,7 +128,7 @@ onMounted(activate); onActivated(activate); onDeactivated(deactivate); onBeforeU
       label="睡眠唤醒 Steam 自动修复"
       :description="description"
       :disabled="disabled || saving || !powerScope"
-      @update:model-value="change"
+      :commit="change"
     />
   </div>
 </template>

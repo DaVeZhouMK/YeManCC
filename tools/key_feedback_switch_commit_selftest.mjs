@@ -1,4 +1,4 @@
-// Exercise real Power/RTSS pages and the Settings predownload row with fake OS ports.
+// Exercise real setting controls with fake OS ports.
 // The sink records actual feedback IPC; it is not an audio-device test.
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -106,6 +106,23 @@ const mocks = {
     export const recordFanHandshake=async()=>{},saveFanCurve=async()=>{window.fixture.calls.push('curve');},setFanDiagnosticLoggingEnabled=()=>{},setFanControlActive=()=>{},setFanNavigationDuty=()=>{},setFanMotionEnabled=async()=>{};`,
   '@/bridge/powerLifecycleState': `export const onSharedPowerLifecycle=()=>()=>{},isSharedFanSuspendSuperseded=()=>false,
     getSharedPowerLifecycle=()=>window.fixture.power,isSharedPowerLifecycleAdmitted=p=>p?.ready===true,requestSharedPowerLifecycleReconcile=()=>{};`,
+  'sleep-power': `export const getSharedPowerLifecycle=()=>window.fixture.power;
+    export const sharedPowerOperationKey=p=>p?.ready?[p.gen,p.serial,p.sequence].join(':'):undefined;
+    export function onSharedPowerLifecycle(fn){fn(getSharedPowerLifecycle());return window.fixture.listen('fixture:power',()=>fn(getSharedPowerLifecycle()));}
+    export const requestSharedPowerLifecycleReadyConfirmation=()=>()=>{};`,
+  'sleep-ipc': `export const isNativeRuntime=true;
+    export const on=(event,fn)=>window.fixture.listen('ipc:'+event,e=>fn(e.detail));
+    export async function invoke(cmd,args){const f=window.fixture;
+      const status=ok=>({ok,enabled:f.sleepAuto,phase:f.sleepAuto?'idle':'off',generation:f.power.gen,healthVerified:false});
+      if(cmd==='sleepRecovery.autoGet')return status(true);
+      if(cmd!=='sleepRecovery.autoSet')throw Error('Unplanned sleep IPC '+cmd);
+      f.sleepWrites.push(args);
+      await f.effect(cmd);
+      if(f.sleepRejected)return status(false);
+      if(!f.mismatch)f.sleepAuto=args.enabled;
+      window.dispatchEvent(new CustomEvent('ipc:sleep.recovery-auto',{detail:status(true)}));
+      return status(true);
+    }`,
   '@/bridge/mouseModeState': `export const watchMouseModeState=()=>()=>{};`,
   '@/robust/frontendDiagnostics': `export const reportFrontendTrace=()=>{},observeGamepadOverlaySessionEntry=()=>{};`,
   '@/router': `export const ROUTES=['/fan'];`,
@@ -152,6 +169,7 @@ import BackgroundPreview from './src/components/BackgroundEffectPreview.vue';
 import OverflowGameName from './src/components/OverflowGameName.vue';
 import Dropdown from './src/components/Dropdown.vue';
 import Monitor from './src/components/MonitorOutputSettings.vue';
+import SleepRecovery from './src/components/SleepRecoveryPanel.vue';
 import {normalizeMonitorOutput} from '@/bridge/monitorHudModel';
 import {bindKeyFeedbackDocument,publishKeyFeedbackSettings,readKeyFeedback,withKeyFeedbackInputPower} from '@/bridge/keyFeedback';
 import {withGamepadActivation} from '@/gamepad/activationEvidence';
@@ -160,6 +178,9 @@ import {enqueueGamepadTaskDetached,gamepadSerialPending} from '@/gamepad/serial'
 import {registerUpdatePredownloadProvider,setUpdatePredownloadEnabled} from '@/bridge/updatePredownload';
 const query=new URLSearchParams(location.search);
 const f=window.fixture={sounds:[],policies:[],calls:[],settings:{},task:false,taskReads:0,rtss:true,monitor:true,floating:false,visible:true,game:null,power:{ready:true,gen:7,serial:2,sequence:10}};
+f.sleepAuto=false; f.sleepWrites=[];
+f.listen=(event,fn)=>{window.addEventListener(event,fn);return()=>window.removeEventListener(event,fn);};
+f.sleepPower=(ready,gen,sequence)=>{f.power={ready,gen,serial:2,sequence};window.dispatchEvent(new Event('fixture:power'));};
 f.monitorSaved=normalizeMonitorOutput({enabled:true,output:'ymcc',ymccTemplate:'A'});
 if(query.has('base')) f.settings.keyFeedback={sound:true,volume:Number(query.get('base')),vibration:false,intensity:1};
 f.effect=async port=>{f.calls.push(port);if(f.hold===port)await new Promise(resolve=>f.release=resolve);if(f.fail===port)throw Error('fixture rejected '+port);};
@@ -201,7 +222,10 @@ const Dropdowns=()=>h('div', ['missing','blocked','none'].map(kind=>h(Dropdown,{
   'onUpdate:modelValue':value=>f.actions.push(value),
 })));
 const MonitorPage=()=>h(Monitor,{previewOnly:true,overviewOnly:query.has('overview')});
-const Page={power:Power,rtss:Rtss,settings:Settings,feedback:Feedback,fan:Fan,steam:Steam,gesture:Gesture,nav:Nav,keyboard:KeyboardPage,wallpaper:Wallpaper,name:LongName,form:Form,dropdown:Dropdowns,monitor:MonitorPage}[query.get('page')];
+const sleepMounted=ref(true);
+f.leaveSleep=async()=>{sleepMounted.value=false;await nextTick();};
+const SleepPage=()=>h('div',{style:'width:480px'},[h('button',{id:'above-sleep'},'Previous'),sleepMounted.value?h(SleepRecovery):null]);
+const Page={power:Power,rtss:Rtss,settings:Settings,feedback:Feedback,fan:Fan,steam:Steam,gesture:Gesture,nav:Nav,keyboard:KeyboardPage,wallpaper:Wallpaper,name:LongName,form:Form,dropdown:Dropdowns,monitor:MonitorPage,sleep:SleepPage}[query.get('page')];
 f.fanPress=(el,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>withGamepadActivation(el,()=>el.click()));
 f.gamepadEvent=(el,kind,detail,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>el.dispatchEvent(new CustomEvent(kind,{detail,bubbles:true,cancelable:true})));
 let uiSeq=0;
@@ -234,6 +258,9 @@ const bundle = await build({ stdin: { contents: entry, resolveDir: root, loader:
   plugins: [{ name: 'feedback-switch-boundaries', setup(b) {
     b.onResolve({ filter: /.*/ }, a => {
       if (a.importer.endsWith('GestureSummonSettings.vue') && a.path==='@/bridge/uiSettings') return { path: 'gesture-settings', namespace:'fixture' };
+      if (a.importer.endsWith('SleepRecoveryPanel.vue') && a.path==='@/bridge/powerLifecycleState') return { path:'sleep-power',namespace:'fixture' };
+      if ((a.importer.endsWith('SleepRecoveryPanel.vue') && a.path==='@/bridge/ipc') ||
+          (a.importer.endsWith('sleepRecovery.ts') && a.path==='./ipc')) return { path:'sleep-ipc',namespace:'fixture' };
       if (a.importer.endsWith('keyFeedback.ts') && a.path === './ipc') return { path: '@/bridge/ipc', namespace: 'fixture' };
       if (a.importer.endsWith('keyFeedback.ts') && a.path === './powerLifecycleState') return { path: 'feedback-power', namespace: 'fixture' };
       if (a.path in mocks || components.has(a.path)) return { path: a.path, namespace: 'fixture' };
@@ -273,6 +300,68 @@ try {
   async function expected(cue, overlay) {
     await page.waitForFunction(() => window.fixture.sounds.length > 0);
     assert.deepEqual(await sounds(), [{cue,document:'switch-commit-fixture',power:[7,2,10],...(overlay ? {overlay} : {})}]);
+  }
+  const sleepPort='sleepRecovery.autoSet';
+  const sleepSwitch=()=>button('睡眠唤醒 Steam 自动修复');
+  const sleepWrites=()=>page.evaluate(()=>window.fixture.sleepWrites);
+  const clearCues=()=>page.evaluate(()=>{window.fixture.sounds=[];});
+  const sleepReady=()=>page.waitForFunction(()=>{
+    const control=document.querySelector('.sleep-recovery-auto [role="switch"]');
+    return control&&!control.disabled&&control.getAttribute('aria-checked')==='false';
+  });
+  await check('Sleep recovery direction and A use one acknowledged ON cue; touch uses one OFF cue', 'sleep', async () => {
+    await sleepReady();
+    const control=sleepSwitch();
+    await page.evaluate(()=>window.fixture.startGamepad());
+    await page.locator('#above-sleep').focus();
+    await clearCues();
+    await page.evaluate(()=>window.fixture.nativeAction('nav-down'));
+    assert.equal(await control.evaluate(el=>el===document.activeElement),true);
+    await expected('BasicNav');
+    await clearCues();
+    await set({hold:sleepPort});
+    await page.evaluate(()=>window.fixture.nativeAction('confirm'));
+    await waitHeld();
+    assert.equal(await control.isDisabled(),true);
+    await control.evaluate(el=>el.click());
+    assert.deepEqual(await sleepWrites(),[{enabled:true}]);
+    assert.deepEqual(await sounds(),[]);
+    await release(); await enabled(control);
+    assert.equal(await control.getAttribute('aria-checked'),'true');
+    assert.deepEqual((await sounds()).map(s=>s.cue),['ToggleOn'],'successful async save must acknowledge the original activation');
+    await expected('ToggleOn');
+    await set({hold:null}); await clearCues();
+    await page.locator('.sleep-recovery-auto .toggle-label').click(); await expected('ToggleOff');
+    assert.equal(await control.getAttribute('aria-checked'),'false');
+    assert.deepEqual(await sleepWrites(),[{enabled:true},{enabled:false}]);
+    await clearCues(); await control.focus();
+    await page.evaluate(()=>window.fixture.nativeAction('nav-up'));
+    assert.equal(await page.locator('#above-sleep').evaluate(el=>el===document.activeElement),true);
+    await expected('BasicNav');
+  });
+  for (const reason of ['sleepRejected','mismatch','fail']) {
+    await check('Sleep recovery '+reason+' produces no confirmation and no write replay', 'sleep', async () => {
+      await sleepReady();
+      await set({hold:sleepPort,[reason]:reason==='fail'?sleepPort:true});
+      const control=sleepSwitch(); await control.click(); await waitHeld(); await release(); await enabled(control);
+      assert.equal(await control.getAttribute('aria-checked'),'false');
+      assert.deepEqual(await sleepWrites(),[{enabled:true}]);
+      assert.deepEqual(await sounds(),[]);
+    });
+  }
+  for (const boundary of ['mute','leave','wake']) {
+    await check('Sleep recovery acknowledged after '+boundary+' remains silent without losing the setting', 'sleep'+(boundary==='mute'?'&mute=1':''), async () => {
+      await sleepReady();
+      await set({hold:sleepPort});
+      const control=sleepSwitch(); await control.click(); await waitHeld();
+      if(boundary==='leave') await page.evaluate(()=>window.fixture.leaveSleep());
+      if(boundary==='wake') await page.evaluate(()=>{window.fixture.sleepPower(false,8,11);window.fixture.sleepPower(true,8,12);});
+      await release();
+      if(boundary==='leave') await page.waitForFunction(()=>!document.querySelector('.sleep-recovery-auto')&&window.fixture.sleepAuto);
+      else await page.waitForFunction(()=>document.querySelector('.sleep-recovery-auto [role="switch"]')?.getAttribute('aria-checked')==='true');
+      assert.deepEqual(await sleepWrites(),[{enabled:true}]);
+      assert.deepEqual(await sounds(),[]);
+    });
   }
   const steamControls = [['动态壁纸播放','steamDynamicWallpaperEnabled'],['离电关闭','steamWallpaperPauseOnBattery'],
     ['后台下载','steamWallpaperBackgroundDownload'],['手柄模式隐藏鼠标','steamControllerCursorHide'],
