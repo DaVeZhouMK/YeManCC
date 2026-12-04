@@ -3990,7 +3990,14 @@ async function steamLinkedConfigFeedback(page,input,expected,power){
   async function pendingEdit(before,request){
     await held('Edit');
     const now=await observe();
-    assert.deepEqual(now.edits,[...before.edits,{...request,powerScope:power}]);
+    const requestId=now.edits.at(-1)?.requestId;
+    // The settlement protocol adds an ID; a plain edit has no settlement notification.
+    if(requestId!==undefined||process.env.YMCC_STEAM_LINK_REQUEST_IDS==='1'){
+      assert.equal(typeof requestId,'string');
+      assert.match(requestId,/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      assert.ok(before.edits.every(edit=>edit.requestId!==requestId),'A new edit must not reuse a request ID');
+    }
+    assert.deepEqual(now.edits,[...before.edits,{...request,powerScope:power,...(requestId!==undefined?{requestId}:{})}]);
     assert.deepEqual(now.config,before.config,'Memory persistence must not happen before the edit is released');
     assert.deepEqual(await sounds(),[],'No cue while persistence is held');
     return now;
@@ -4036,11 +4043,30 @@ async function steamLinkedConfigFeedback(page,input,expected,power){
     const before=await observe();
     if(!touch)await reach(launch(seed),'nav-left',toggle(seed));
     await press(toggle(seed),touch);
-    await pendingEdit(before,{op:'toggle',id:seedRow.id,enabled:false,expected:seedRow.token});
+    const pending=await pendingEdit(before,{op:'toggle',id:seedRow.id,enabled:false,expected:before.config.custom[0].token});
     assert.equal(await toggle(seed).getAttribute('aria-checked'),'true');
-    await completeEdit(reply,reply==='persist'?'ToggleOff':null);
+    if(reply==='conflict'){
+      // Replace the file identity without changing the enabled value while the old token is held.
+      await page.evaluate(()=>{window.__fixture.steamLinkedConfigFeedback.config.custom[0].token='external-replacement';});
+      const id=afterFixed.edits.at(-1)?.requestId;
+      if(id){
+        await page.evaluate(requestId=>window.__emitNativeEvent('steam.links.config.editCompleted',{requestId}),id);
+        const stillPending=await observe();
+        assert.deepEqual(stillPending.reads,pending.reads,'An older completion cannot recover the currently held edit');
+        assert.deepEqual(stillPending.edits,pending.edits);
+        assert.deepEqual(await sounds(),[]);
+      }
+    }
+    const external=(await observe()).config;
+    // Let the exact CAS check in the memory port produce the conflict; do not inject its outcome.
+    await completeEdit(reply==='conflict'?'persist':reply,reply==='persist'?'ToggleOff':null);
     assert.equal(await toggle(seed).getAttribute('aria-checked'),reply==='persist'?'false':'true');
-    if(reply!=='persist')assert.deepEqual((await observe()).config,before.config);
+    const settled=await observe();
+    assert.deepEqual(settled.edits,pending.edits,'Readback never resubmits the write');
+    if(reply!=='persist'){
+      assert.deepEqual(settled.config,external);
+      assert.deepEqual(settled.reads,[...pending.reads,{}],'A direct refusal only reads the authoritative config once');
+    }
   }
   const disabled=await observe();
   assert.equal(disabled.config.custom[0].enabled,false);
@@ -4115,6 +4141,17 @@ async function steamLinkedConfigFeedback(page,input,expected,power){
   assert.equal(await cheat.getAttribute('aria-checked'),'true');
   assert.deepEqual((await observe()).config,beforeUnavailable.config);
   assert.deepEqual(await sounds(),[],'An unavailable write must be silent even when no recovery read follows');
+  const beforeLate=await observe();
+  await reach(scale,'nav-down',cheat);
+  await press(cheat,false);
+  const late=await pendingEdit(beforeLate,{op:'fixed',key:'steamcheat',enabled:false,expected:beforeLate.config.fixed.steamcheat.token});
+  await library.tap();await list.waitFor({state:'hidden'});
+  await integration.tap();await list.waitFor();await clear();
+  await completeEdit('persist',null);
+  assert.equal(await cheat.getAttribute('aria-checked'),'false','A valid late edit still updates the committed configuration');
+  const settledLate=await observe();
+  assert.deepEqual(settledLate.edits,late.edits,'Navigating away and back cannot replay the held edit');
+  assert.deepEqual(settledLate.config.fixed.steamscale,beforeLate.config.fixed.steamscale);
   assert.deepEqual((await observe()).expired,[]);
 }
 async function steamLinkedLaunchFeedback(page,input,expected){
@@ -4376,9 +4413,10 @@ async function steamWallpaperManualFeedback(page,input,expected){
   assert.equal(await active(manual),true);
   assert.deepEqual(await input('nav-up'),expected('BasicNav'));
   assert.equal(await active(threshold),true);
-  for(const [i,mode] of ['start','cancel','duplicate','stale-stop','replaced-start','replaced-in-reply','section-roundtrip','touch'].entries()){
+  for(const [i,mode] of ['start','cancel','duplicate','stale-stop','replaced-start','replaced-in-reply','section-roundtrip','touch','covered-start','covered-cancel'].entries()){
     const rev=10+3*i;
-    const stop=mode==='cancel'||mode==='stale-stop';
+    const stop=mode==='cancel'||mode==='stale-stop'||mode==='covered-cancel';
+    const covered=mode.startsWith('covered-');
     const previous=stop?'batch-visible':undefined;
     const batch=stop?previous:'batch-'+mode;
     const state={...seed,statusRevision:rev,manualRequestId:previous,manualUntil:stop?Date.now()+60000:0};
@@ -4391,7 +4429,7 @@ async function steamWallpaperManualFeedback(page,input,expected){
     await threshold.focus();
     assert.deepEqual(await input('nav-down'),expected('BasicNav'),mode);
     assert.equal(await active(manual),true,mode);
-    if(mode==='touch'){await clear();await manual.tap();}
+    if(mode==='touch'||mode==='covered-cancel'){await clear();await manual.tap();}
     else assert.deepEqual(await input('confirm'),[],mode);
     await page.waitForFunction(()=>typeof window.__fixture.wallpaperManualFeedback.release==='function');
     assert.equal(await manual.isDisabled(),true,mode);
@@ -4409,10 +4447,25 @@ async function steamWallpaperManualFeedback(page,input,expected){
       assert.deepEqual(await sounds(),[],mode);
     }
     if(mode==='section-roundtrip'){await library.tap();await wallpaper.tap();await clear();}
+    if(covered){
+      await threshold.focus();
+      assert.deepEqual(await input('confirm'),expected('DefaultOk'),'CPU menu opens with its own cue');
+      assert.equal(await threshold.getAttribute('aria-expanded'),'true');
+      await clear();
+    }
     await page.evaluate(result=>window.__fixture.wallpaperManualFeedback.release(result),result);
     await page.waitForFunction(()=>document.querySelector('[data-gp-id="steam-wallpaper-download-now"]:enabled'));
+    if(covered){
+      await page.getByRole('button',{name:stop?'立即补齐壁纸':'停止本轮补齐',exact:true}).waitFor();
+      assert.equal(await threshold.getAttribute('aria-expanded'),'true','The batch update must not close the current menu');
+    }
     assert.deepEqual(await sounds(),['start','cancel','touch'].includes(mode)?expected('DefaultOk'):[],mode);
     assert.equal((await calls()).length,i+1,mode);
+    if(covered){
+      assert.deepEqual(await input('back'),expected('DefaultOk'),'Only the CPU menu acknowledges B');
+      assert.equal(await threshold.getAttribute('aria-expanded'),'false');
+      assert.equal((await calls()).length,i+1,'Closing the menu cannot replay the batch command');
+    }
   }
 }
 async function optiPickerFeedback(page,input,expected){

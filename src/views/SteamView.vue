@@ -11,7 +11,7 @@ import { computed, ref, shallowRef, nextTick, onMounted, onBeforeUnmount, onActi
 import Toggle from '@/components/Toggle.vue';
 import SteamWallpaperPlaybackToggle from '@/components/SteamWallpaperPlaybackToggle.vue';
 import Dropdown from '@/components/Dropdown.vue';
-import { captureKeyFeedbackPopupActivation, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackPopupActivation, sendKeyFeedback } from '@/bridge/keyFeedback';
 import { topGamepadModal } from '@/gamepad/controlScope';
 import { focusGamepadElement } from '@/gamepad/focus';
 import {getUiSetting,setUiSettings} from '@/bridge/uiSettings';
@@ -68,7 +68,7 @@ const wallpaperInventoryPending=computed(()=>Number(wallpaperDownloads.value.man
 async function requestWallpaperDownloads(event:MouseEvent){
   if(wallpaperDownloadBusy.value)return;
   const cancel=wallpaperManualActive.value, prior=wallpaperDownloads.value.manualRequestId;
-  const feedback=captureKeyFeedbackPopupActivation(event), target=event.currentTarget as HTMLElement;
+  const acknowledge=captureKeyFeedbackAction(event), target=event.currentTarget as HTMLElement;
   const sectionEpoch=steamSectionFeedbackEpoch;
   const current=()=>sectionEpoch===steamSectionFeedbackEpoch&&steamActive&&isUiVisible()&&target.isConnected;
   wallpaperDownloadBusy.value=true;wallpaperDownloadError.value='';
@@ -84,7 +84,7 @@ async function requestWallpaperDownloads(event:MouseEvent){
     // Even the snapshot packaged with this reply can already belong to a successor.
     if((result.manualRequestId&&result.manualRequestId!==receipt.requestId)||
        (Number(state.statusRevision||0)>Number(result.statusRevision||0)&&state.manualRequestId!==receipt.requestId))return;
-    if(feedback&&target.getClientRects().length&&getComputedStyle(target).visibility==='visible')sendKeyFeedback('DefaultOk',target,feedback);
+    acknowledge?.();
   }catch(error){if(current())wallpaperDownloadError.value=String(error instanceof Error?error.message:error);}
   finally{wallpaperDownloadBusy.value=false;}
 }
