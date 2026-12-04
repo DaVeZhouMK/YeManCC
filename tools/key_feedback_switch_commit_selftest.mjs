@@ -1429,18 +1429,19 @@ try {
     await moveCurve(-25,()=>set({power:{ready:true,gen:8,serial:3,sequence:15}}));
     assert.deepEqual(await sounds(),[]);
   });
-  await check('Fan gamepad plays the same up/down cues during edits, not on A', 'fan', async () => {
+  await check('Fan gamepad plays the slider edit cue on A and up/down only on a value change', 'fan', async () => {
     const dot=page.locator('.chart-node-hit').nth(1);
     const before=await dot.getAttribute('aria-label');
     await dot.evaluate(el=>window.fixture.fanPress(el));
-    assert.deepEqual(await sounds(),[]);
+    await expected('DefaultOk');
+    await page.evaluate(()=>window.fixture.sounds=[]);
     const move=dy=>dot.evaluate((el,direction)=>window.fixture.gamepadEvent(el,'gp:spatial-edit',{dx:0,dy:direction}),dy);
     await move(-1); await expected('SliderUp');
     await page.evaluate(()=>window.fixture.sounds=[]);
     await move(1); await expected('SliderDown');
     await page.evaluate(()=>window.fixture.sounds=[]);
     await dot.evaluate(el=>window.fixture.fanPress(el));
-    assert.deepEqual(await sounds(),[]);
+    await expected('DefaultOk');
     assert.equal(await dot.getAttribute('aria-label'),before);
     assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[],'Confirming an unchanged curve must not rewrite it');
   });
@@ -1472,13 +1473,14 @@ try {
       await dot.focus();
       await action('confirm');
       assert.equal(await dot.getAttribute('aria-pressed'),'true');
+      await expected('DefaultOk',overlay);await clearCues();
       await action('nav-up',[6,1,9]); // stale stamp must not borrow the live edit's power scope
       assert.deepEqual(await sounds(),[]);
       await action('nav-up'); await expected('SliderUp',overlay);
       await page.evaluate(()=>window.fixture.sounds=[]);
       await action('confirm');
       assert.equal(await dot.getAttribute('aria-pressed'),'false');
-      assert.deepEqual(await sounds(),[]);
+      await expected('DefaultOk',overlay);
     });
   }
   await check('Fan directions navigate before editing, and B rolls back without saving', 'fan', async () => {
@@ -1488,7 +1490,8 @@ try {
     const action=name=>page.evaluate(name=>window.fixture.nativeAction(name),name);
     await first.focus();
     await action('nav-right');await expected('BasicNav');assert.equal(await active(dot),true);
-    await clearCues();await action('confirm');await action('nav-up');await expected('SliderUp');
+    await clearCues();await action('confirm');await expected('DefaultOk');
+    await clearCues();await action('nav-up');await expected('SliderUp');
     assert.notEqual(await dot.getAttribute('aria-label'),initial[1]);
     await clearCues();await action('back');
     assert.equal(await dot.getAttribute('aria-pressed'),'false');assert.equal(await active(dot),true);
@@ -1653,10 +1656,11 @@ try {
       }else{
         await page.evaluate(()=>window.fixture.startGamepad());
         await graph.nth(1).focus();
-        await pad('confirm'); await pad('nav-up'); await expected('SliderUp');
+        await pad('confirm'); await expected('DefaultOk');
+        await pad('nav-up'); await expected('SliderUp');
         assert.notDeepEqual(await labels(),before);
         await transition(boundary,8,3);
-        await pad('confirm');
+        await pad('confirm',[7,2,10]);
       }
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
       assert.deepEqual(await labels(),before);
@@ -1669,7 +1673,8 @@ try {
       await page.evaluate(()=>window.fixture.overlay('23'));
       const press=session=>dot.evaluate((el,scope)=>window.fixture.fanPress(el,scope),session);
       const move=session=>dot.evaluate((el,scope)=>window.fixture.gamepadEvent(el,'gp:spatial-edit',{dx:0,dy:-1},scope),session);
-      await press('23'); await move('23');
+      await press('23'); await expected('DefaultOk','23');await clearCues();
+      await move('23');
       await expected('SliderUp','23');
       await page.evaluate(()=>window.fixture.sounds=[]);
       const session=transition==='overlay'?'42':'23';
@@ -1681,7 +1686,7 @@ try {
       await move(session); await press(session);
       assert.deepEqual(await sounds(),[]);
       await press(session); await move(session); await press(session);
-      assert.deepEqual(await sounds(),[{cue:'SliderUp',document:'switch-commit-fixture',power:[power.gen,power.serial,power.sequence],overlay:session}]);
+      assert.deepEqual(await sounds(),['DefaultOk','SliderUp','DefaultOk'].map(cue=>({cue,document:'switch-commit-fixture',power:[power.gen,power.serial,power.sequence],overlay:session})));
     });
   }
   for (const height of [720,800]) {
