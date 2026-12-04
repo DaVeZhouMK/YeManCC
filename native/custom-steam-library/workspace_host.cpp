@@ -9,6 +9,7 @@
 #include "../steam_information_client.h"
 #include "../steam_offline_mutation_gate.h"
 #include "../steam_client_action_channel.h"
+#include "../library_key_feedback.h"
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -10371,6 +10372,44 @@ static void dispatchWorkspaceAction(const wchar_t* action) {
     g_webview->ExecuteScript(script.c_str(), nullptr);
 }
 
+static std::uint64_t g_libraryFeedbackFocusEpoch=0, g_libraryFeedbackDocument=0;
+
+static bool libraryFeedbackCurrent(HWND window) {
+    return window&&window==g_window.load()&&GetForegroundWindow()==window&&IsWindowVisible(window)&&
+        !IsIconic(window)&&!g_updateHealthOnly&&!g_shuttingDown.load()&&!g_closeAfterWrites.load();
+}
+
+static void dispatchWorkspaceFeedback(HWND window,HWND parent,const ymcc::libraryfeedback::Request& request) {
+    using namespace ymcc::libraryfeedback;
+    const auto actionName=name(request.action);
+    const auto document=g_libraryFeedbackDocument;
+    if(!g_webview||actionName.empty()||!libraryFeedbackCurrent(window))return;
+    if(!document||document!=g_webviewExpectedNavigationId.load()){
+        dispatchWorkspaceAction(actionName.data());
+        return;
+    }
+    const auto binding=g_webviewBindingEpoch.load(), focus=g_libraryFeedbackFocusEpoch, start=GetTickCount64();
+    std::wstring script=L"(()=>{const e=new CustomEvent('workspace-action',{detail:'";
+    script+=actionName;
+    script+=L"'});e.ymccFeedback=0;window.dispatchEvent(e);return e.ymccFeedback;})()";
+    g_webview->ExecuteScript(script.c_str(),Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+        [=](HRESULT status,LPCWSTR value)->HRESULT {
+            if(FAILED(status)||!value||value[0]<L'1'||value[0]>L'5'||value[1]||GetTickCount64()-start>lifetimeMs||
+                binding!=g_webviewBindingEpoch.load()||document!=g_libraryFeedbackDocument||
+                document!=g_webviewExpectedNavigationId.load()||focus!=g_libraryFeedbackFocusEpoch||!libraryFeedbackCurrent(window))return S_OK;
+            const auto result=static_cast<Result>(value[0]-L'0');
+            if(cue(request.action,result).empty())return S_OK;
+            DWORD pid=0;GetWindowThreadProcessId(parent,&pid);
+            if(pid!=g_launchOptions.parentPid)return S_OK;
+            Receipt receipt{request.id,result};
+            COPYDATASTRUCT data{resultTag,sizeof(receipt),&receipt};
+            DWORD_PTR ignored=0;
+            (void)SendMessageTimeoutW(parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),
+                reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ignored);
+            return S_OK;
+        }).Get());
+}
+
 static void resetWorkspaceGamepadInput(){
     g_previousGamepadButtons=0;
     g_gamepadNavigationX=g_gamepadNavigationY=0;g_gamepadNavigationLastTick=0;
@@ -11051,6 +11090,7 @@ static void handleWorkspaceNavigationCompleted(
     }
 
     g_webviewMainDocumentReady = true;
+    g_libraryFeedbackDocument = navigationId;
     g_webviewNavigationRetries = 0;
     g_webviewProcessRecoveries = 0;
     finishWorkspaceNavigationPresentation();
@@ -11140,6 +11180,7 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                 const std::wstring uri = uriRaw ? uriRaw : L"";
                 if (uriRaw) CoTaskMemFree(uriRaw);
                 if (!isWorkspaceUiSource(uri)) { args->put_Cancel(TRUE); return S_OK; }
+                g_libraryFeedbackDocument=0;
                 retireWorkspaceRefreshProtocol();
                 g_webviewExpectedNavigationId = navigationId;
                 return S_OK;
@@ -11335,6 +11376,14 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             GetWindowThreadProcessId(reinterpret_cast<HWND>(wParam), &senderPid);
             if (senderPid != g_launchOptions.parentPid) return FALSE;
             const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lParam);
+            if(data&&data->dwData==ymcc::libraryfeedback::requestTag){
+                ymcc::libraryfeedback::Request request;
+                if(data->cbData!=sizeof(request)||!data->lpData)return FALSE;
+                std::memcpy(&request,data->lpData,sizeof(request));
+                if(!request.id||request.reserved||ymcc::libraryfeedback::name(request.action).empty()||!current())return FALSE;
+                dispatchWorkspaceFeedback(window,reinterpret_cast<HWND>(wParam),request);
+                return TRUE;
+            }
             if (!data || data->dwData != 0x594D4343 || !data->lpData ||
                 data->cbData < sizeof(wchar_t) || data->cbData % sizeof(wchar_t) != 0) return FALSE;
             const auto count = data->cbData / sizeof(wchar_t);
@@ -11352,6 +11401,7 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             else if (wParam == TITLEBAR_ACTION_CLOSE) PostMessageW(window, WM_CLOSE, 0, 0);
             return 0;
         case WM_ACTIVATE:
+            ++g_libraryFeedbackFocusEpoch;
             syncWorkspaceGamepadTimer(LOWORD(wParam)!=WA_INACTIVE);
             break;
         case WM_SETFOCUS:
@@ -11362,11 +11412,13 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             ymcc::media::downloads::notifyOwner(g_dataRoot);
             break;
         case WM_SIZE:
+            if(wParam==SIZE_MINIMIZED)++g_libraryFeedbackFocusEpoch;
             syncWorkspaceGamepadTimer();
             if(g_controller)g_controller->put_IsVisible(IsWindowVisible(window)&&!IsIconic(window));
             resizeWebView();
             return 0;
         case WM_SHOWWINDOW:
+            if(!wParam)++g_libraryFeedbackFocusEpoch;
             // Explicitly showing a hidden retained-write host resumes its session.
             if(wParam && lParam==0 && !g_shuttingDown.load()) g_closeAfterWrites=false;
             syncWorkspaceGamepadTimer(wParam!=FALSE);
@@ -11482,6 +11534,7 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             closeWorkerProcessJob();
             RemovePropW(window, kInputOwnerProperty);
             RemovePropW(window, kParentPidProperty);
+            RemovePropW(window,ymcc::libraryfeedback::capability);
             KillTimer(window, DIRECTORY_DEBOUNCE_TIMER);
             KillTimer(window, GAMEPAD_TIMER);
             g_gamepadTimerRunning=false;resetWorkspaceGamepadInput();
@@ -11670,6 +11723,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SetPropW(g_window, kParentPidProperty,
         reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(parentInputModeEnabled()
             ? g_launchOptions.parentPid : 0)));
+    if(parentInputModeEnabled()&&!g_updateHealthOnly)
+        SetPropW(g_window,ymcc::libraryfeedback::capability,reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(1)));
     registerTitlebarClasses(instance);
     createTitlebar(instance);
     applyWindowChrome();

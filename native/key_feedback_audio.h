@@ -26,6 +26,14 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 using Time = Clock::time_point;
 
+struct PlaybackScope {
+    std::uintptr_t window{};
+    std::uint32_t pid{};
+    bool (*check)(std::uintptr_t,std::uint32_t) noexcept = nullptr;
+    bool current() const noexcept { return !check||check(window,pid); }
+    bool operator==(const PlaybackScope&) const = default;
+};
+
 enum class CueIngress { NativeOnly, Page };
 struct Cue {
     int priority;
@@ -418,6 +426,7 @@ class Owner {
         sleeppower::SharedPowerV1 power;
         bool presentation;
         unsigned alternatives = 0;
+        PlaybackScope scope{};
     };
     static_assert(cues.size() <= 32);
 
@@ -570,6 +579,7 @@ class Owner {
                 }
             }
             if (cue) {
+                if (!cue->scope.current()) continue;
                 if (revocations_ && (!observed || !sleeppower::samePowerRevocation(observedPower,cue->power))) {
                     output.close();
                     observed = revocations_->observe(readPower_,cue->power);
@@ -579,8 +589,8 @@ class Owner {
                 if (!current(cue->power, generation)) continue;
                 auto clip = &pcm(cue->index);
                 while (clip->empty() && nextAlternative(*cue) &&
-                       current(cue->power, generation)) clip = &pcm(cue->index);
-                if (!clip->empty() && current(cue->power, generation)) {
+                       cue->scope.current() && current(cue->power, generation)) clip = &pcm(cue->index);
+                if (!clip->empty() && cue->scope.current() && current(cue->power, generation)) {
                     if (!cue->presentation) {
                         std::lock_guard lock(mutex_);
                         if (epoch_.load(std::memory_order_relaxed) != generation ||
@@ -594,7 +604,7 @@ class Owner {
                     activeEpoch = generation;
                     activePower = cue->power;
                     activePresentation = cue->presentation;
-                    const auto stillCurrent = [&]{ return current(activePower, activeEpoch); };
+                    const auto stillCurrent = [&]{ return cue->scope.current()&&current(activePower, activeEpoch); };
                     std::optional<OutputFault> fault;
                     bool playbackBegan = false;
                     const auto submit = [&]{
@@ -724,8 +734,8 @@ public:
         SetEvent(wake_);
     }
 
-    void request(std::wstring_view name, const sleeppower::SharedPowerV1& power) {
-        enqueue(name,power,false);
+    void request(std::wstring_view name, const sleeppower::SharedPowerV1& power, PlaybackScope scope = {}) {
+        enqueue(name,power,false,scope);
     }
 
     void presentation(bool visible, const sleeppower::SharedPowerV1& power) {
@@ -733,7 +743,7 @@ public:
     }
 
 private:
-    void enqueue(std::wstring_view name, const sleeppower::SharedPowerV1& power, bool presentation) {
+    void enqueue(std::wstring_view name, const sleeppower::SharedPowerV1& power, bool presentation, PlaybackScope scope = {}) {
         const auto cue = std::find_if(cues.begin(), cues.end(), [&](const Cue& entry) { return entry.name == name; });
         if (cue == cues.end()) return;
         const auto index = static_cast<size_t>(cue - cues.begin());
@@ -742,7 +752,7 @@ private:
         const auto tick = now();
         const bool unavailable = tick < assetRetryAfter_[index];
         if (!presentation && unavailable) return;
-        if (!sleeppower::powerCurrent(readPower_, power)) return;
+        if (!scope.current() || !sleeppower::powerCurrent(readPower_, power)) return;
         if (!sleeppower::samePowerRevocation(throttlePower_, power)) {
             throttlePower_ = power;
             clearPending();
@@ -761,7 +771,8 @@ private:
             }
         } else {
             if (tick < retry_ || tick < blocked_) return;
-            if (pending_) {
+            // A fallback clip must never inherit another window's admission.
+            if (pending_ && pending_->scope == scope) {
                 if (pending_->index == index) return;
                 if (cues[pending_->index].priority <= cue->priority) {
                     pending_->alternatives |= 1u << index;
@@ -786,7 +797,7 @@ private:
             edgeDue_ = tick + 1ms;
         } else {
             // A higher priority only moves the deadline later; the worker is already armed.
-            pending_ = CueRequest{index, power, false, alternatives};
+            pending_ = CueRequest{index, power, false, alternatives, scope};
             due_ = tick + 1ms;
         }
     }

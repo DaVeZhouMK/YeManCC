@@ -263,6 +263,53 @@ try {
     check($('#identity-name').readOnly && !$('#identity-name').dataset.controllerEditing,'Direction left text mode unlocked');
     check(document.activeElement===$('#identity-steam-id') && $('#identity-steam-id').readOnly,'Direction did not select locked AppID');
     check(keyboardCalls().length===1,'Navigation reopened keyboard');`);
+  await test('workspace-feedback-reports-actual-navigation-and-editor-outcomes', `
+    if(editorOpen())closeEdit();await frames();controllerBackLastAt=0;
+    activeTab=category(mergedGames()[0]);renderLibrary();focusLibraryCard(libraryCards()[0]);
+    const feedback=action=>{
+      const event=new CustomEvent('workspace-action',{detail:action});
+      event.ymccFeedback=0;window.dispatchEvent(event);return event.ymccFeedback;
+    };
+    check(feedback('edit')===3&&editorOpen(),'Committed editor open receipt missing');
+    focusWorkspaceElement($('#identity-name'));lastDirectionalActionAt=0;
+    check(feedback('navigate-down')===1&&document.activeElement===$('#identity-steam-id'),'Direction did not prove the actual focus movement');
+    check(feedback('navigate-down')===0,'Suppressed repeated direction reported movement');
+    check(feedback('accept')===5&&!$('#identity-steam-id').readOnly,'Actual text entry did not confirm');
+    check(feedback('back')===5&&$('#identity-steam-id').readOnly&&editorOpen(),'Exit text owns only its own state change');
+    check(feedback('back')===4&&!editorOpen(),'Editor close did not produce its own close result');
+    await frames();controllerBackLastAt=0;
+    check(feedback('back')===0,'No-op library B reported an action');
+    check(feedback('other')===0,'Unknown action was awarded a receipt');
+    activeTab=category(mergedGames()[0]);renderLibrary();focusLibraryCard(libraryCards()[0]);
+    window.dispatchEvent(new CustomEvent('workspace-action',{detail:'edit'}));
+    check(editorOpen(),'Legacy event no longer invokes its original action');
+    closeEdit();await frames();`);
+  await test('workspace-feedback-rejects-blocked-navigation-and-uncommitted-confirmation', `
+    if(editorOpen())closeEdit();await frames();
+    activeTab=category(mergedGames()[0]);renderLibrary();focusLibraryCard(libraryCards()[0]);
+    const feedback=action=>{
+      const event=new CustomEvent('workspace-action',{detail:action});
+      event.ymccFeedback=0;window.dispatchEvent(event);return event.ymccFeedback;
+    };
+    const originalTab=activeTab;
+    check(feedback('tab-next')===2&&activeTab!==originalTab,'Next tab did not produce a section result');
+    check(feedback('tab-previous')===2&&activeTab===originalTab,'Previous tab did not produce a section result');
+    focusLibraryCard(libraryCards()[0]);check(feedback('edit')===3&&editorOpen(),'Editor did not open');
+    check(feedback('tab-next')===0&&activeTab===originalTab,'Blocked tab still changed or produced feedback');
+    check(openArtworkActionMenu('cover'),'Artwork action menu could not open');await frames();
+    lastDirectionalActionAt=0;
+    const firstButton=document.activeElement;
+    check(feedback('navigate-up')===0&&document.activeElement===firstButton,'Single-row menu produced movement for an inoperative direction');
+    check(feedback('navigate-right')===1&&document.activeElement!==firstButton,'Horizontal move did not emit its own result');
+    check(feedback('back')===4&&editorOpen()&&activeWorkspaceModal()===$('#edit-modal'),'Closing a nested menu was not distinguished from revealing the underlying editor');
+    const confirmation=askConfirm('Fixture','No saved state yet');
+    await frames();focusWorkspaceElement($('#confirm-confirm'));
+    check(feedback('accept')===0&&$('#confirm-modal').classList.contains('hidden'),'Positive confirmation reported sound before its caller had a committed result');
+    check(await confirmation===true,'Silencing premature feedback changed the accepted operation');await frames();
+    const cancellation=askConfirm('Fixture','Dismiss');
+    await frames();focusWorkspaceElement($('#confirm-cancel'));
+    check(feedback('accept')===4&&$('#confirm-modal').classList.contains('hidden'),'Explicit cancel did not report dismissal');
+    check(await cancellation===false,'Cancel did not preserve its original result');closeEdit();await frames();`);
   await test('A-enters-AppID-input-and-blur-relocks', `
     await resetEditor();focusWorkspaceElement($('#identity-steam-id'));routeWorkspaceAction('accept');
     check(!$('#identity-steam-id').readOnly && keyboardCalls().length===1,'AppID A failed');

@@ -3,6 +3,7 @@
 #define YMCC_KEY_FEEDBACK_QUEUE_TEST
 #include "key_feedback_audio.h"
 #include "key_feedback_wire.h"
+#include "library_key_feedback.h"
 #include <iostream>
 #include <stdexcept>
 
@@ -17,6 +18,11 @@ struct QueueFixture {
     void (*onMiss)(QueueFixture&){};
     void (*onSubmit)(QueueFixture&){};
     void (*onWait)(QueueFixture&){};
+    bool playbackWindowCurrent=true;
+
+    static bool windowCurrent(std::uintptr_t window,std::uint32_t pid) noexcept {
+        return window==1&&pid==235&&running->playbackWindowCurrent;
+    }
 
     static int __cdecl readPower(sleeppower::SharedPowerV1* snapshot, uint32_t bytes) {
         if (bytes != sizeof(*snapshot)) return 0;
@@ -140,6 +146,69 @@ int wmain(int argc, wchar_t** argv) {
     test("normal navigation submits one clip", [](auto& f) {
         f.cue(wireCue("BasicNav")); f.drain();
         return f.played({10}) && f.misses.empty();
+    });
+    test("a library navigation receipt uses the same queue exactly once", [](auto& f) {
+        using namespace ymcc::libraryfeedback;
+        Pending grants;
+        Scope scope{1,235,9,f.power};
+        const auto grant=grants.issue(Action::Right,scope,10);
+        if(!grant.id)return false;
+        auto wrong=scope;++wrong.pid;
+        if(!grants.take({grant.id,Result::Move},wrong,11).cue.empty())return false;
+        const auto result=grants.take({grant.id,Result::Move},scope,12);
+        f.admit([&]{f.owner.request(result.cue,result.power,{1,235,QueueFixture::windowCurrent});});
+        if(!grants.take({grant.id,Result::Move},scope,13).cue.empty())return false;
+        f.drain();
+        return f.played({10})&&f.misses.empty();
+    });
+    test("library refuses mismatched, retired or expired results without a playback request", [](auto& f) {
+        using namespace ymcc::libraryfeedback;
+        Pending grants;
+        const Scope origin{1,235,9,f.power};
+        const auto issue=[&](Action a=Action::Right){return grants.issue(a,origin,10).id;};
+        auto stale=origin;++stale.power.suspendSerial;
+        if(!grants.take({issue(),Result::Move},stale,11).cue.empty())return false;
+        stale=origin;++stale.policy;
+        if(!grants.take({issue(),Result::Move},stale,11).cue.empty())return false;
+        stale=origin;stale.power.flags|=ymcc::sleeppower::kNotificationPending;
+        if(!grants.take({issue(),Result::Move},stale,11).cue.empty())return false;
+        if(!grants.take({issue(),Result::Move},origin,11+lifetimeMs).cue.empty())return false;
+        if(!grants.take({issue(),Result::Open},origin,11).cue.empty())return false;
+        if(!grants.take({issue(),Result::Move,1},origin,11).cue.empty())return false;
+        if(!grants.take({issue(),static_cast<Result>(6)},origin,11).cue.empty())return false;
+        const auto discarded=issue();grants.discard(discarded);
+        if(!grants.take({discarded,Result::Move},origin,11).cue.empty())return false;
+        const auto displaced=issue();for(int i=0;i<8;++i)(void)issue();
+        return grants.take({displaced,Result::Move},origin,11).cue.empty()&&!f.busy();
+    });
+    test("library parent maps results only to their own action family", [](auto&) {
+        using namespace ymcc::libraryfeedback;
+        return cue(Action::Next,Result::Section)==L"InnerTabs"&&cue(Action::Back,Result::Close)==L"HideModal"&&
+            cue(Action::Accept,Result::Confirm)==L"DefaultOk"&&cue(Action::Edit,Result::Open)==L"ShowModal"&&
+            cue(Action::Next,Result::Move).empty()&&cue(Action::Edit,Result::Confirm).empty()&&
+            cue(Action::Back,Result::Open).empty()&&cue(Action::None,Result::Confirm).empty();
+    });
+    test("a queued library cue does not submit after its window loses focus", [](auto& f) {
+        f.admit([&]{f.owner.request(L"BasicNav",f.power,{1,235,QueueFixture::windowCurrent});});
+        f.playbackWindowCurrent=false;
+        f.drain();
+        return f.played({})&&f.misses.empty();
+    });
+    test("loss of library focus during a cold read does not revive a fallback", [](auto& f) {
+        f.onMiss=[](QueueFixture& g){g.playbackWindowCurrent=false;};
+        f.admit([&]{
+            const PlaybackScope scope{1,235,QueueFixture::windowCurrent};
+            f.owner.request(L"ShowModal",f.power,scope);
+            f.owner.request(L"BasicNav",f.power,scope);
+        });
+        f.drain();
+        return f.played({})&&f.misses.size()==1;
+    });
+    test("a scoped library request cannot inherit a fallback from the parent", [](auto& f) {
+        f.cue(L"BasicNav");
+        f.admit([&]{f.owner.request(L"ShowModal",f.power,{1,235,QueueFixture::windowCurrent});});
+        f.drain();
+        return f.played({})&&f.misses.size()==1;
     });
     test("all thirteen page cues are admitted by their exact names", [](auto&) {
         constexpr std::array names{"ShowModal","HideModal","ToggleOn","ToggleOff","SliderUp","SliderDown",

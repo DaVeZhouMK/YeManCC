@@ -4805,11 +4805,62 @@ function routeWorkspaceKey(event) {
   if (handleLibraryGamepadKey(event)) return;
   handleEntryGamepadKey(event);
 }
-function routeWorkspaceAction(action) {
+// These outcomes mirror library_key_feedback.h. A consumed key or a click
+// alone is not proof of movement or a successful configuration operation.
+const workspaceFeedback = Object.freeze({ silent: 0, move: 1, section: 2, open: 3, close: 4, confirm: 5 });
+const workspaceDismissControls = new Set([
+  'confirm-cancel', 'confirm-close', 'steam-add-notice-close', 'steam-add-notice-confirm',
+  'edit-back-button', 'edit-launch-close', 'edit-launch-cancel', 'artwork-action-close',
+  'artwork-search-close', 'artwork-search-cancel', 'shared-wallpaper-playback-close',
+  'identity-search-cancel', 'steam-commit-close', 'steam-commit-cancel', 'steam-delete-close', 'steam-delete-cancel'
+]);
+function workspaceFeedbackTarget(target) {
+  return target && target !== document.body && isVisuallyPresent(target) &&
+    !target.matches(':disabled') && !target.closest('[inert], [aria-disabled="true"], [aria-hidden="true"], [data-key-feedback-silent]');
+}
+function workspaceActionSnapshot(directional) {
+  const focus = document.activeElement;
+  const dropdown = openWorkspaceDropdownState;
+  if (directional) return { focus, dropdown, highlight: dropdown?.highlight };
+  return { focus, dropdown, modal: activeWorkspaceModal(), tab: activeTab, page: librarySidebarState()?.page,
+    actionable: workspaceFeedbackTarget(focus),
+    editing: focus?.dataset.controllerEditing === 'true', details: focus?.matches('summary') ? focus.parentElement : null,
+    expanded: focus?.matches('summary') && focus.parentElement?.open };
+}
+function workspaceActionResult(action, before, directional) {
+  const focus = document.activeElement;
+  const moved = focus !== before.focus && workspaceFeedbackTarget(focus);
+  if (directional) {
+    const movedOption = before.dropdown && before.dropdown === openWorkspaceDropdownState &&
+      before.highlight !== before.dropdown.highlight && workspaceFeedbackTarget(before.dropdown.trigger) &&
+      before.dropdown.trigger.closest('.modal') === activeWorkspaceModal();
+    return moved || movedOption ? workspaceFeedback.move : workspaceFeedback.silent;
+  }
+  if (action === 'accept' && before.focus !== document.body && !before.actionable) return workspaceFeedback.silent;
+  if (activeTab !== before.tab || librarySidebarState()?.page !== before.page) return workspaceFeedback.section;
+  const modal = activeWorkspaceModal();
+  if (before.modal !== modal) {
+    if (before.modal && !isVisuallyPresent(before.modal)) {
+      // An accepted dialog can close before its save/launch has even started.
+      return action === 'back' || (action === 'accept' && before.modal.contains(before.focus) && workspaceDismissControls.has(before.focus.id))
+        ? workspaceFeedback.close : workspaceFeedback.silent;
+    }
+    if (modal) return workspaceFeedback.open;
+  }
+  if (action === 'accept' && !before.dropdown && openWorkspaceDropdownState) return workspaceFeedback.confirm;
+  if (action === 'back' && before.dropdown && !openWorkspaceDropdownState) return workspaceFeedback.confirm;
+  if (action === 'accept' && (!before.editing && focus === before.focus && focus?.dataset.controllerEditing === 'true' ||
+      before.details?.isConnected && before.details.open !== before.expanded)) return workspaceFeedback.confirm;
+  if (action === 'back' && before.editing && before.focus?.dataset.controllerEditing !== 'true') return workspaceFeedback.confirm;
+  if (moved && (action === 'back' || (action === 'edit' && !before.modal))) return workspaceFeedback.move;
+  return workspaceFeedback.silent;
+}
+function routeWorkspaceAction(action, feedback = false) {
   const actionName = String(action || '');
-  if (['navigate-left', 'navigate-right', 'navigate-up', 'navigate-down'].includes(actionName)) {
+  const directional = ['navigate-left', 'navigate-right', 'navigate-up', 'navigate-down'].includes(actionName);
+  if (directional) {
     const now = performance.now();
-    if (actionName === lastDirectionalAction && now - lastDirectionalActionAt < DIRECTIONAL_ACTION_DEDUPE_MS) return true;
+    if (actionName === lastDirectionalAction && now - lastDirectionalActionAt < DIRECTIONAL_ACTION_DEDUPE_MS) return feedback ? workspaceFeedback.silent : true;
     lastDirectionalAction = actionName;
     lastDirectionalActionAt = now;
   }
@@ -4824,11 +4875,13 @@ function routeWorkspaceAction(action) {
   }[actionName];
   if (!key) {
     if (action === 'tab-previous' || action === 'tab-next') {
+      const before = activeTab;
       if (!$('#library-view').classList.contains('hidden') && !libraryModalOpen()) cycleLibraryTab(action === 'tab-next' ? 1 : -1);
-      return true;
+      return feedback ? activeTab === before ? workspaceFeedback.silent : workspaceFeedback.section : true;
     }
-    return false;
+    return feedback ? workspaceFeedback.silent : false;
   }
+  const before = feedback ? workspaceActionSnapshot(directional) : null;
   const event = {
     key,
     code: key === 'Escape' ? 'Escape' : key,
@@ -4837,9 +4890,12 @@ function routeWorkspaceAction(action) {
     stopPropagation() {}
   };
   routeWorkspaceKey(event);
-  return true;
+  return before ? workspaceActionResult(actionName, before, directional) : true;
 }
-window.addEventListener('workspace-action', event => routeWorkspaceAction(event.detail));
+window.addEventListener('workspace-action', event => {
+  if (event.ymccFeedback === 0) event.ymccFeedback = routeWorkspaceAction(event.detail, true);
+  else routeWorkspaceAction(event.detail);
+});
 window.addEventListener('keydown', routeWorkspaceKey);
 let refreshAfterScrapeTimer = 0;
 let silentRefreshPending = false;

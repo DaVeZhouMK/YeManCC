@@ -1,0 +1,87 @@
+#pragma once
+#include <array>
+#include <cstdint>
+#include <mutex>
+#include <string_view>
+#include <type_traits>
+#include "sleep_power_state.h"
+
+namespace ymcc::libraryfeedback {
+inline constexpr wchar_t capability[] = L"YeManCC.LibraryKeyFeedback.V1";
+inline constexpr std::uint32_t requestTag=0x594D4641, resultTag=0x594D4652;
+inline constexpr std::uint64_t lifetimeMs=450;
+enum class Action : std::uint32_t { None, Left, Right, Up, Down, Accept, Back, Previous, Next, Edit };
+enum class Result : std::uint32_t { Silent, Move, Section, Open, Close, Confirm };
+struct Request { std::uint64_t id{}; Action action{}; std::uint32_t reserved{}; };
+struct Receipt { std::uint64_t id{}; Result result{}; std::uint32_t reserved{}; };
+static_assert(sizeof(Request)==16&&sizeof(Receipt)==16&&std::is_trivially_copyable_v<Request>&&std::is_trivially_copyable_v<Receipt>);
+inline constexpr std::array<std::wstring_view,10> names{L"",L"navigate-left",L"navigate-right",L"navigate-up",L"navigate-down",
+    L"accept",L"back",L"tab-previous",L"tab-next",L"edit"};
+inline constexpr std::wstring_view name(Action action) noexcept {
+    const auto index=static_cast<std::size_t>(action);
+    return index<names.size()?names[index]:std::wstring_view{};
+}
+inline constexpr Action action(std::wstring_view text) noexcept {
+    for(std::size_t i=1;i<names.size();++i)if(text==names[i])return static_cast<Action>(i);
+    return Action::None;
+}
+inline constexpr std::wstring_view cue(Action a,Result result) noexcept {
+    if(a>=Action::Left&&a<=Action::Down)return result==Result::Move?L"BasicNav":L"";
+    if(a==Action::Previous||a==Action::Next)return result==Result::Section?L"InnerTabs":L"";
+    if(a==Action::Back){
+        if(result==Result::Move)return L"BasicNav";
+        if(result==Result::Section)return L"InnerTabs";
+        if(result==Result::Close)return L"HideModal";
+        if(result==Result::Confirm)return L"DefaultOk";
+    }
+    if(a==Action::Accept||a==Action::Edit){
+        if(result==Result::Move)return L"BasicNav";
+        if(result==Result::Section)return L"InnerTabs";
+        if(result==Result::Open)return L"ShowModal";
+        if(result==Result::Close)return L"HideModal";
+        if(a==Action::Accept&&result==Result::Confirm)return L"DefaultOk";
+    }
+    return {};
+}
+struct Scope {
+    std::uintptr_t child{};
+    std::uint32_t pid{};
+    std::uint64_t policy{};
+    sleeppower::SharedPowerV1 power;
+};
+struct Accepted { std::wstring_view cue; sleeppower::SharedPowerV1 power; };
+
+// Bounded receipt window; expiration is checked only on input/result, never by a timer.
+class Pending {
+    struct Slot { Request request; Scope scope; std::uint64_t issued{}; };
+    std::mutex lock_;
+    std::array<Slot,8> slots_{};
+    std::uint64_t last_{};
+public:
+    Request issue(Action value, const Scope& scope, std::uint64_t now) {
+        if(name(value).empty()||!scope.child||!scope.pid||!sleeppower::powerAdmitted(scope.power))return {};
+        std::lock_guard guard(lock_);
+        if(++last_==0)++last_;
+        const Request request{last_,value};
+        slots_[last_%slots_.size()]={request,scope,now};
+        return request;
+    }
+    void discard(std::uint64_t id) {
+        std::lock_guard guard(lock_);
+        auto& slot=slots_[id%slots_.size()];
+        if(slot.request.id==id)slot.request={};
+    }
+    Accepted take(const Receipt& receipt,const Scope& live,std::uint64_t now) {
+        if(!receipt.id||receipt.reserved)return {};
+        std::lock_guard guard(lock_);
+        auto& slot=slots_[receipt.id%slots_.size()];
+        if(slot.request.id!=receipt.id||slot.scope.child!=live.child||slot.scope.pid!=live.pid)return {};
+        const auto request=slot.request;
+        slot.request={};
+        if(now<slot.issued||now-slot.issued>lifetimeMs||slot.scope.policy!=live.policy||
+            !sleeppower::samePowerRevocation(slot.scope.power,live.power))return {};
+        const auto selected=cue(request.action,receipt.result);
+        return selected.empty()?Accepted{}:Accepted{selected,slot.scope.power};
+    }
+};
+}

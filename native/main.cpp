@@ -62664,21 +62664,45 @@ static const char* customSteamLibrarySemanticAction(const char* action) {
     return nullptr;
 }
 
-static bool customSteamLibrarySendSemanticAction(const char* action) {
+#include "library_key_feedback.h"
+static ymcc::libraryfeedback::Pending g_libraryKeyFeedback;
+static std::atomic<std::uint64_t> g_libraryFeedbackPolicy{1};
+
+static bool libraryKeyFeedbackWindowCurrent(std::uintptr_t owner,std::uint32_t pid) noexcept {
+    const auto window=reinterpret_cast<HWND>(owner);
+    if(GetForegroundWindow()!=window||!IsWindowVisible(window)||IsIconic(window))return false;
+    DWORD actual=0;GetWindowThreadProcessId(window,&actual);
+    return actual==pid;
+}
+
+static bool customSteamLibrarySendSemanticAction(const char* action, bool trackFeedback = false) {
     const char* semantic = customSteamLibrarySemanticAction(action);
     if (!semantic) return false;
     HWND child = customSteamLibraryParentWindow();
     if (!child || !IsWindow(child)) return false;
     const auto payload = U2W(semantic);
     COPYDATASTRUCT data{};
-    data.dwData = 0x594D4343; // Y M C C: versioned semantic-action channel marker
-    data.cbData = static_cast<DWORD>((payload.size() + 1) * sizeof(wchar_t));
-    data.lpData = const_cast<wchar_t*>(payload.c_str());
+    ymcc::libraryfeedback::Request tracked;
+    if(trackFeedback&&GetForegroundWindow()==child&&GetPropW(child,ymcc::libraryfeedback::capability)){
+        ymcc::sleeppower::SharedPowerV1 power;
+        DWORD pid=0;
+        GetWindowThreadProcessId(child,&pid);
+        if(pid&&captureSharedPowerLifecycle(power))tracked=g_libraryKeyFeedback.issue(ymcc::libraryfeedback::action(payload),
+            {reinterpret_cast<std::uintptr_t>(child),pid,g_libraryFeedbackPolicy.load(std::memory_order_acquire),power},GetTickCount64());
+    }
+    if(tracked.id){
+        data.dwData=ymcc::libraryfeedback::requestTag;data.cbData=sizeof(tracked);data.lpData=&tracked;
+    }else{
+        data.dwData=0x594D4343; // legacy semantic action, including muted and older hosts
+        data.cbData=static_cast<DWORD>((payload.size()+1)*sizeof(wchar_t));data.lpData=const_cast<wchar_t*>(payload.c_str());
+    }
     DWORD_PTR result = 0;
     const auto delivered = SendMessageTimeoutW(
         child, WM_COPYDATA, reinterpret_cast<WPARAM>(g_hwnd),
         reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &result);
-    return delivered != FALSE && result != 0;
+    const bool accepted=delivered!=FALSE&&result!=0;
+    if(!accepted&&tracked.id)g_libraryKeyFeedback.discard(tracked.id);
+    return accepted;
 }
 
 static ymcc::logging::UiInputGateEvidence g_gamepadUiGateEvidence;
@@ -62740,6 +62764,10 @@ struct KeyFeedbackConfirm {
 static std::optional<KeyFeedbackConfirm> g_keyFeedbackConfirm; // Main window thread only.
 static std::atomic<int> g_keyFeedbackStrength{0};
 static std::atomic<bool> g_keyFeedbackSoundEnabled{false};
+static void keyFeedbackSetSoundEnabled(bool enabled) noexcept {
+    if(g_keyFeedbackSoundEnabled.exchange(enabled,std::memory_order_acq_rel)!=enabled)
+        g_libraryFeedbackPolicy.fetch_add(1,std::memory_order_acq_rel);
+}
 static std::atomic<unsigned long long> g_keyFeedbackPresentationRevision{0};
 static std::atomic<unsigned long long> g_keyFeedbackStrengthRevision{0};
 static void keyFeedbackPlayConfirm(KeyFeedbackConfirm ticket);
@@ -62837,7 +62865,7 @@ static void gamepadEmitUiAction(const char* action, bool repeat = false, ULONGLO
         appendNativeLifecycleLog("gamepad-ui-input-emitted", {
             {"action", action}, {"target", "custom-steam-library"}, {"foreground", foreground}
         });
-        (void)customSteamLibrarySendSemanticAction(action);
+        (void)customSteamLibrarySendSemanticAction(action,g_keyFeedbackSoundEnabled.load(std::memory_order_acquire));
         return;
     }
     const auto uiSeq = g_uiActionSeq.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -79166,7 +79194,7 @@ static void keyFeedbackApplySettings(const json& value) {
     if(level>=0 && level<=ymcc::keyfeedback::maxPlaybackVolume) {
         const bool enabled=sound->get<bool>();
         keyFeedbackOwner().configure(enabled,static_cast<int>(level));
-        g_keyFeedbackSoundEnabled.store(enabled&&level>0,std::memory_order_release);
+        keyFeedbackSetSoundEnabled(enabled&&level>0);
     }
     std::lock_guard lock(g_keyFeedbackVibrationMutex);
     g_keyFeedbackVibration.settings(value);
@@ -104848,7 +104876,7 @@ static void setupWebView(ICoreWebView2Controller* ctrl, unsigned long long gener
                 g_keyFeedbackSettingsOrder.retire();
                 keyFeedbackRevokeConfirm();
                 keyFeedbackRetireVibrationDocument();
-                g_keyFeedbackSoundEnabled.store(false,std::memory_order_release);
+                keyFeedbackSetSoundEnabled(false);
                 keyFeedbackOwner().configure(false,100);
             }
             return S_OK;
@@ -108287,6 +108315,25 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
     if (m == WM_COPYDATA) {
         const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(l);
+        if(data&&data->dwData==ymcc::libraryfeedback::resultTag){
+            const HWND child=reinterpret_cast<HWND>(w);
+            if(h!=g_hwnd||!child||data->cbData!=sizeof(ymcc::libraryfeedback::Receipt)||!data->lpData||
+                !g_keyFeedbackSoundEnabled.load(std::memory_order_acquire)||GetForegroundWindow()!=child||
+                !IsWindowVisible(child)||IsIconic(child)||!GetPropW(child,ymcc::libraryfeedback::capability)||
+                customSteamLibraryWindowProperty(child,kCustomSteamLibraryInputOwnerProperty)!=kCustomSteamLibraryParentInputOwnerMarker||
+                customSteamLibraryWindowProperty(child,kCustomSteamLibraryParentPidProperty)!=GetCurrentProcessId())return FALSE;
+            DWORD pid=0;GetWindowThreadProcessId(child,&pid);
+            ymcc::sleeppower::SharedPowerV1 power;
+            if(!pid||!captureSharedPowerLifecycle(power))return FALSE;
+            ymcc::libraryfeedback::Receipt receipt;
+            std::memcpy(&receipt,data->lpData,sizeof(receipt));
+            const auto accepted=g_libraryKeyFeedback.take(receipt,{reinterpret_cast<std::uintptr_t>(child),pid,
+                g_libraryFeedbackPolicy.load(std::memory_order_acquire),power},GetTickCount64());
+            if(accepted.cue.empty()||GetForegroundWindow()!=child)return FALSE;
+            if(!g_exitRequested.load(std::memory_order_acquire))keyFeedbackOwner().request(accepted.cue,accepted.power,
+                {reinterpret_cast<std::uintptr_t>(child),pid,libraryKeyFeedbackWindowCurrent});
+            return TRUE;
+        }
         if(data&&data->dwData==ymcc::steamaction::messageTag)
             return serveLibrarySteamAction(h,reinterpret_cast<HWND>(w),data);
         if (data && data->dwData == ymcc::steaminfo::messageTag) {
