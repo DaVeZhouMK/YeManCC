@@ -139,4 +139,26 @@ export async function sleepControlFeedback(page, input, expected) {
   assert.deepEqual(await input('nav-left'), expected('BasicNav'));
   assert.deepEqual(await input('confirm'), expected('ToggleOff'));
   assert.deepEqual((await writes()).slice(before.length), [{name:'hibernate',value:false}]);
+
+  // The side rail and LB/RB own page changes; title focus and activation are distinct.
+  const protection = page.locator('[data-settings-section="protection"]');
+  await powerTab.focus();
+  assert.deepEqual(await input('nav-left'), expected('BasicNav'));
+  assert.equal(await active(protection), true);
+  assert.deepEqual(await input('confirm'), expected('InnerTabs'));
+  assert.deepEqual(await input('confirm'), []);
+  const rail = page.locator('.navrail');
+  const sleepPage = rail.locator('.nav-item').filter({hasText:'睡眠优化'});
+  const bootPage = rail.locator('.nav-item').filter({hasText:'开机'});
+  await clear(page);
+  await bootPage.tap();
+  await page.waitForFunction(() => document.querySelector('.navrail .nav-item.active')?.textContent.includes('开机'));
+  assert.deepEqual(await output(page), expected('ChangeTabs'));
+  await clear(page);
+  await bootPage.tap();
+  assert.deepEqual(await output(page), [], 'Touching the current page never repeats the page cue');
+  assert.deepEqual(await input('page-next'), expected('ChangeTabs'));
+  assert.match(await sleepPage.getAttribute('class'), /\bactive\b/);
+  assert.deepEqual(await input('page-prev', [2,2,9]), [], 'A stale stamp can navigate but must not play');
+  assert.match(await bootPage.getAttribute('class'), /\bactive\b/);
 }
