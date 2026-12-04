@@ -2,12 +2,13 @@
 // native owns foreground/geometry tracking and a renderer-independent deadman.
 import type {MouseModePresentation} from './mouseModePresentation';
 import { admitHudDragPlacement, type HudDragPlacement } from './monitorHudDrag';
-import { normalizeMonitorOutput, switchMonitorHudTemplate, type HudTemplateId, type HudData, type MonitorOutputPreferences } from './monitorHudModel';
+import { normalizeMonitorOutput, type HudTemplateId, type HudData, type MonitorOutputPreferences } from './monitorHudModel';
+import { equalSettingsDocuments } from './settingsBaseline';
 import type { DesktopHudFrame } from './desktopHudProtocol';
 import { hudWirePreferences, hudWireData } from './monitorHudWire';
 import type { OutputAck, MonitorOutputCurrent } from './monitorOutputCoordinator';
 export interface DesktopHudTarget {pid:number;processCreated:string;}
-export interface DesktopHudEvent {id:number;nonce:string;reason?:string;seq?:number;visible?:boolean;armed?:boolean;visibilityRevision?:number;placement?:unknown;template?:unknown;revision?:unknown;}
+export interface DesktopHudEvent {id:number;nonce:string;reason?:string;seq?:number;visible?:boolean;armed?:boolean;visibilityRevision?:number;placement?:unknown;template?:unknown;revision?:unknown;sourceTemplate?:unknown;sourceRevision?:unknown;}
 export interface DesktopHudOwnerDeps {
   scope?:'global'|'game';target():DesktopHudTarget|null;nonce():string;now():number;sample():HudData;acquire():()=>void;
   // Read the resident YMCC policy owner's protected state; never detect here.
@@ -21,7 +22,7 @@ export interface DesktopHudOwnerDeps {
   observe(listener:(name:string,event:DesktopHudEvent)=>void):()=>void;
   setTimer(fn:()=>void,ms:number):unknown;clearTimer(id:unknown):void;
   placementChanged?(value:HudDragPlacement):void;
-  templateChanged?(template:HudTemplateId,revision:number):void;
+  templateChanged?(template:HudTemplateId,revision:number,admit:(saved:MonitorOutputPreferences)=>boolean):Promise<MonitorOutputPreferences|undefined>;
   changed?():void;
   externalClock?:boolean;
   acquireClock?():()=>void;
@@ -33,6 +34,9 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
   let opening:Opening|null=null,creating:Opening|null=null;
   let timer:unknown=null,uncertain=true,lastSend=-Infinity;
   let frameScope=new AbortController(),frameHeld=false;
+  let templateFirstSeq=1,lastTemplateRequest=0;
+  let templateBusy:object|null=null,templateReceipt:number|undefined,templateRejected:number|undefined;
+  function retireTemplateOrigin(){templateFirstSeq=(owned?.seq??0)+1;templateReceipt=undefined;templateRejected=undefined;}
   const visibilityInterval=10000,maxVisibilityRepairs=3;
   let retirementRevision=0;
   let visibilityExpected=false,nextVisibilityCheck=Infinity,visibilityFailures=0,visibilityRepairs=0,visibilityRecoveryRevision=0;
@@ -134,6 +138,8 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
       const data=deps.sample();if(data.source!=='ymcc-uniform')throw Error('Fixture is forbidden in desktop product HUD');
       const frame:DesktopHudFrame={type:'desktop-hud',protocol:1,hudId:own.id,nonce:own.nonce,seq:++own.seq,
         expiresAt:deps.now()+6000,show:true,preferences:hudWirePreferences(prefs),data:hudWireData(data,prefs)};
+      if(templateReceipt!==undefined){if(deps.visibilityAllowed?.()!==false)frame.templateReceipt=templateReceipt;templateReceipt=undefined;}
+      if(templateRejected!==undefined){frame.templateRejected=templateRejected;templateRejected=undefined;}
       const mouse=deps.mouseMode?.();if(mouse)frame.mouseMode=mouse;
       if(deps.scope==='global'&&prefs.ymcc.visibility!=='always'){
         const game=deps.policyGame?.();
@@ -192,6 +198,26 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
     }catch{if(visibilityCheck===check&&owned===own&&epoch===at)visibilityFailures=0;}
     finally{if(visibilityCheck===check)visibilityCheck=null;}
   }
+  function requestTemplate(event:DesktopHudEvent){
+    const own=owned,at=epoch,scope=frameScope,before=prefs;
+    const change=deps.templateChanged,target=event.template,revision=event.revision;
+    const visible=()=>!ended&&!frameHeld&&scope===frameScope&&owned===own&&epoch===at&&own?.actualVisible===true&&deps.visibilityAllowed?.()!==false;
+    if(!own?.ready||!change||!visible()||typeof event.seq!=='number'||!Number.isSafeInteger(event.seq)||event.seq<templateFirstSeq||event.seq>own.seq||
+       (target!=='A'&&target!=='B')||target===before.ymccTemplate||event.sourceTemplate!==before.ymccTemplate||event.sourceRevision!==(before.ymccTemplateRevision??0)||
+       typeof revision!=='number'||!Number.isSafeInteger(revision)||revision<=(before.ymccTemplateRevision??0)||revision<=lastTemplateRequest)return;
+    if(templateBusy)return;
+    lastTemplateRequest=revision;
+    const request={};templateBusy=request;
+    const reject=()=>{if(visible())templateRejected=revision;};
+    void change(target,revision,saved=>visible()&&before===prefs&&equalSettingsDocuments(saved,before)).then(saved=>{
+      if(!visible())return;
+      if(!saved||saved.ymccTemplate!==target||saved.ymccTemplateRevision!==revision){reject();return;}
+      // The shared preference publication may have installed this exact value already.
+      if(prefs!==before&&!equalSettingsDocuments(prefs,saved)){reject();return;}
+      if(prefs===before){prefs=saved;retireTemplateOrigin();}
+      templateReceipt=revision;
+    }).catch(reject).finally(()=>{if(templateBusy===request)templateBusy=null;});
+  }
   function receive(name:string,event:DesktopHudEvent){
     if(ended)return;
     if(name==='desktopHud.closed'&&!owned){
@@ -208,22 +234,17 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
       if(owned?.id===event.id&&owned.nonce===event.nonce&&!owned.ready){owned.ready=true;if(!owned.offSource)owned.offSource=deps.acquire();void tick();}
     }
     if(!owned||owned.id!==event.id||owned.nonce!==event.nonce)return;
-    if(name==='desktopHud.template'&&owned.ready&&typeof event.seq==='number'&&Number.isSafeInteger(event.seq)&&event.seq>0&&event.seq<=owned.seq){
-      const revision=event.revision;
-      if((event.template==='A'||event.template==='B')&&typeof revision==='number'&&Number.isSafeInteger(revision)&&revision>(prefs.ymccTemplateRevision??0)){
-        prefs=switchMonitorHudTemplate(prefs,event.template,revision);deps.templateChanged?.(event.template,revision);void tick();
-      }
-      return;
-    }
+    if(name==='desktopHud.template'){requestTemplate(event);return;}
     if(name==='desktopHud.placement'&&owned.ready&&typeof event.seq==='number'&&Number.isSafeInteger(event.seq)&&event.seq>0&&event.seq<=owned.seq){
       const p=admitHudDragPlacement(event.placement);
-      if(p&&p.dragRevision>(prefs.ymcc.dragRevision??0)){prefs={...prefs,ymcc:{...prefs.ymcc,...p}};deps.placementChanged?.(p);}
+      if(p&&p.dragRevision>(prefs.ymcc.dragRevision??0)){prefs={...prefs,ymcc:{...prefs.ymcc,...p}};retireTemplateOrigin();deps.placementChanged?.(p);}
       return;
     }
     const visibilityReceipt=owned.ready&&owned.offSource&&typeof event.seq==='number'&&Number.isSafeInteger(event.seq)&&event.seq>0&&event.seq<=owned.seq&&
       typeof event.visibilityRevision==='number'&&Number.isSafeInteger(event.visibilityRevision)&&event.visibilityRevision>owned.visibilityRevision;
     if(name==='desktopHud.prepared'&&visibilityReceipt&&prefs.ymcc.visibility!=='always'&&event.armed===true&&event.visible===false){
       const transition=!owned.prepared||owned.actualVisible||uncertain;owned.prepared=true;owned.actualVisible=false;owned.visibilityRevision=event.visibilityRevision!;uncertain=false;
+      if(transition)retireTemplateOrigin();
       owned.current=undefined;
       settle({confirmed:true,reason:'自定义监控已就绪，等待所选游戏显示条件。'});if(transition)changed();
     }
@@ -271,6 +292,7 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
     },
     reconcileVisibilityAfterPowerChange(woke:boolean,held:boolean){
       const retired=frameScope;frameScope=new AbortController();frameHeld=held;
+      retireTemplateOrigin();
       if(owned)owned.sending=false;
       retired.abort();
       retireVisibilityRead();
@@ -311,6 +333,7 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
       let releaseClock:()=>void;
       try{releaseClock=deps.acquireClock?.()??(()=>{});}catch{return {confirmed:false,reason:'原生 HUD 时钟不可用。'};}
       const at=++epoch;prefs={...normalizeMonitorOutput(value),output:'ymcc',enabled:true};
+      templateFirstSeq=1;lastTemplateRequest=0;templateBusy=null;templateReceipt=undefined;templateRejected=undefined;
       return new Promise(resolve=>{
         const timeout=deps.setTimer(()=>{if(opening?.epoch===at)expireOpening();},12000);
         const attempt:Opening={nonce,id:null,earlyReady:null,epoch:at,timer:timeout,deadline:deps.now()+12000,current,releaseClock,resolve,transport:new AbortController(),closedId:null};
@@ -336,7 +359,10 @@ export function createDesktopHudOwner(deps:DesktopHudOwnerDeps){
       if((prefs.ymccTemplateRevision??0)>(normalized.ymccTemplateRevision??0))return;
       let next=normalized.ymcc;
       if((prefs.ymcc.dragRevision??0)>(next.dragRevision??0)){const p=admitHudDragPlacement(prefs.ymcc);if(p)next={...next,...p};}
-      prefs={...normalized,output:prefs.output,enabled:prefs.enabled,ymcc:next};
+      const updated={...normalized,output:prefs.output,enabled:prefs.enabled,ymcc:next};
+      if(equalSettingsDocuments(updated,prefs))return;
+      prefs=updated;
+      retireTemplateOrigin();
     }},
     async dispose(){if(ended)return;retireVisibilityRead();const ack=await closeOwn('YMCC 输出所有者释放。');ended=true;off();return ack;},
     inspect:()=>({nativeAvailable,recoveryBlocked,retirementRevision,visibilityRecoveryRevision,visibilityHealth:{expected:visibilityExpected,intervalMs:visibilityInterval,checking:!!visibilityCheck,failures:visibilityFailures,repairs:visibilityRepairs,maxRepairs:maxVisibilityRepairs},opening:!!opening,creating:!!creating,owned:owned?{id:owned.id,scope:deps.scope??'game',target:owned.target?{...owned.target}:null,ready:owned.ready,painted:owned.painted,prepared:owned.prepared,actualVisible:owned.actualVisible}:null,uncertain,timer:timer!==null,pendingCalls:calls.size}),

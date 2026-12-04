@@ -188,7 +188,7 @@ export async function saveMonitorHudTemplate(template: HudTemplateId, revision: 
     requested = switchMonitorHudTemplate(saved, template, revision);
     settings.rtss.monitorOutput = mergeMonitorPreferences(settings.rtss.monitorOutput, requested);
   };
-  // Only the wheel supplies a current input owner. Desktop gestures retain their existing path.
+  // Production gestures supply the originating input owner and use the locked editor write.
   let receipt: MonitorOutputPreferences | undefined;
   if (admit) {
     try {

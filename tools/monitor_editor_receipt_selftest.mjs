@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { build } from 'esbuild';
 
 const [bundle] = (await build({ stdin: {
-  contents: `export * as output from './src/bridge/monitorOutput'; export * as model from './src/bridge/monitorHudModel'; export { getSettingsRecoveryState } from './src/bridge/settingsRepository'; export { createRadialUtilityActions } from './src/radial/utilityActions';`,
+  contents: `export * as output from './src/bridge/monitorOutput'; export * as model from './src/bridge/monitorHudModel'; export { getSettingsRecoveryState } from './src/bridge/settingsRepository'; export { createRadialUtilityActions } from './src/radial/utilityActions'; export { createDesktopHudOwner } from './src/bridge/desktopHudOwner';`,
   resolveDir: process.cwd(), loader: 'ts',
 }, bundle: true, write: false, platform: 'browser', format: 'cjs', alias: { '@': './src' },
 define: { 'process.env.NODE_ENV': '"production"', 'import.meta.env.DEV': 'false' } })).outputFiles;
@@ -13,9 +13,9 @@ const path = 'Q:\\fixture\\yeman-settings.json';
 const originalImage = 'data:image/webp;base64,AAA=';
 const newImage = 'data:image/webp;base64,BBB=';
 
-function open() {
+function open(desktop = false) {
   let state = structuredClone(defaults), receiver, writes = 0, reply = 'accept', didWrite;
-  const initial = { output: 'ymcc', ymccCarrier: 'desktop', ymccTemplate: 'B', ymccTemplateRevision: 20,
+  const initial = { output: 'ymcc', ...(desktop ? { enabled: true } : {}), ymccCarrier: 'desktop', ymccTemplate: 'B', ymccTemplateRevision: 20,
     ymcc: { underlayPreset: 'custom', underlay: 'custom', underlayImage: originalImage, radius: 7 },
     ymccTemplates: { A: { radius: 13 } } };
   state.rtss.monitorOutput = structuredClone(initial);
@@ -201,5 +201,104 @@ for (const reply of ['conflict', 'legacy', 'wrong-bank', 'missing-edit']) {
   assert.equal(f.writes(), 0);
   assert.equal(f.publications(), 0);
   results.push('write queue itself refuses unchanged and obsolete wheel template intents without IPC');
+}
+const flush = async () => { for (let i = 0; i < 100; ++i) await Promise.resolve(); };
+async function desktop() {
+  const f = open(true), frames = [];
+  let now = 10000, listener, allowed = true;
+  const identity = { id: 7, nonce: 'desktop-template-fixture' };
+  const emit = (name, value) => listener(name, { ...identity, ...value });
+  const owner = f.createDesktopHudOwner({
+    externalClock: true, scope: 'global', target: () => null, nonce: () => identity.nonce, now: () => now,
+    sample: () => ({ source: 'ymcc-uniform' }), acquire: () => () => {}, visibilityAllowed: () => allowed,
+    setTimer: () => 1, clearTimer() {}, observe(cb) { listener = cb; return () => {}; },
+    async invoke(cmd, args) {
+      if (cmd === 'desktopHud.status') return { available: true, id: 0 };
+      if (cmd === 'desktopHud.create') { emit('desktopHud.ready'); return identity; }
+      if (cmd === 'desktopHud.frame') { frames.push(structuredClone(args.frame)); emit('desktopHud.painted', { seq: args.frame.seq }); return true; }
+      if (cmd === 'desktopHud.close') return true;
+      throw Error('Unexpected command ' + cmd);
+    },
+    templateChanged: f.output.saveMonitorHudTemplate,
+  });
+  f.output.onMonitorOutputPreferencesChanged(value => owner.updateAppearance(value));
+  assert.equal(await owner.available(), true);
+  const preferences = f.model.selectableMonitorOutput(f.initial);
+  assert.equal((await owner.setVisible(true, preferences)).confirmed, true);
+  await flush();
+  return { ...f, owner, frames, preferences, allow(value) { allowed = value; },
+    gesture(patch = {}) { emit('desktopHud.template', { seq: frames.at(-1).seq, sourceTemplate: 'B', sourceRevision: 20, template: 'A', revision: 21, ...patch }); },
+    async pulse() { now += 1000; owner.advance(); await flush(); return frames.at(-1); },
+  };
+}
+{
+  const h = await desktop();
+  h.gesture(); h.gesture();
+  h.owner.updateAppearance(structuredClone(h.preferences));
+  assert.equal(h.frames[0].preferences.ymccTemplate, 'B');
+  await flush();
+  assert.equal(h.writes(), 1);
+  assert.equal(h.frames.length, 1, 'saving must not add an IPC frame');
+  const frame = await h.pulse();
+  assert.equal(frame.templateReceipt, 21);
+  assert.equal(frame.preferences.ymccTemplate, 'A');
+  assert.equal(frame.preferences.ymcc.radius, 13);
+  h.gesture({ seq: 1 });
+  assert.equal((await h.pulse()).templateReceipt, undefined);
+  assert.equal(h.writes(), 1);
+  await h.owner.dispose();
+  results.push('desktop switch waits for one guarded write, tolerates identical publication, and emits one receipt on the existing frame');
+}
+for (const patch of [{ id: 8 }, { nonce: 'another-window-nonce' }, { sourceRevision: 19 }, { seq: 0 }, { template: 'B' }]) {
+  const h = await desktop();
+  h.gesture(patch);
+  assert.equal((await h.pulse()).templateReceipt, undefined);
+  assert.equal(h.writes(), 0);
+  await h.owner.dispose();
+}
+results.push('desktop rejects foreign window, old frame, stale revision and same-target switch');
+{
+  const h = await desktop();
+  h.current().ymccTemplates.A.radius = 16;
+  h.gesture(); await flush();
+  const frame = await h.pulse();
+  assert.equal(h.writes(), 0);
+  assert.equal(frame.templateRejected, 21);
+  assert.equal(frame.templateReceipt, undefined);
+  assert.equal(frame.preferences.ymccTemplate, 'B');
+  h.owner.updateAppearance(h.model.selectableMonitorOutput(h.current())); await h.pulse();
+  h.gesture({ revision: 22 }); await flush();
+  const next = await h.pulse();
+  assert.equal(h.writes(), 1);
+  assert.equal(next.templateReceipt, 22);
+  assert.equal(next.preferences.ymcc.radius, 16);
+  await h.owner.dispose();
+  results.push('desktop same-revision inactive-bank conflict never switches; a fresh gesture uses the new bank');
+}
+for (const reply of ['conflict', 'wrong-bank', 'missing-edit']) {
+  const h = await desktop();
+  h.reply(reply); h.gesture(); await flush();
+  const frame = await h.pulse();
+  assert.equal(h.writes(), 1);
+  assert.equal(frame.templateRejected, 21);
+  assert.equal(frame.templateReceipt, undefined);
+  assert.equal(frame.preferences.ymccTemplate, 'B');
+  await h.owner.dispose();
+  results.push(`desktop ${reply} never yields a feedback receipt`);
+}
+for (const retire of ['power', 'close', 'visibility']) {
+  const h = await desktop();
+  h.afterWrite(() => {
+    if (retire === 'power') h.owner.reconcileVisibilityAfterPowerChange(false, true);
+    else if (retire === 'visibility') h.allow(false);
+    else void h.owner.dispose();
+  });
+  h.gesture(); await flush();
+  assert.equal(h.writes(), 1);
+  if (retire === 'power') h.owner.reconcileVisibilityAfterPowerChange(true, false);
+  if (retire === 'visibility') h.allow(true);
+  assert.equal((await h.pulse()).templateReceipt, undefined);
+  await h.owner.dispose();
+  results.push(`desktop ${retire} withdrawal after the write never replays feedback`);
 }
 console.log(JSON.stringify({ cases: results, storage: 'simulated settings IPC' }, null, 2));

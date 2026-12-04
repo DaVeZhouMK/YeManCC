@@ -103648,7 +103648,15 @@ static void reg_desktop_monitor_hud() {
             g_hwnd,false,&ymcc::screenpads::nativeInputRuntime,
             [](bool contact,bool pulse){ymcc::screenpads::monitorHaptic(contact,pulse);},
             [](int x,int y){radialSummonRequest("monitor",x,y);},
-            []{return ymcc::radial::userAvailable()&&g_radialEnabled&&g_radialMonitorHold;},[]{return g_radialHoldMs;},&monitorSharedPowerReady
+            []{return ymcc::radial::userAvailable()&&g_radialEnabled&&g_radialMonitorHold;},[]{return g_radialHoldMs;},&monitorSharedPowerReady,
+            []()->std::function<void()>{
+                ymcc::sleeppower::SharedPowerV1 power;
+                const auto policy=g_libraryFeedbackPolicy.load(std::memory_order_acquire);
+                if(!g_keyFeedbackSoundEnabled.load(std::memory_order_acquire)||!captureSharedPowerLifecycle(power))return {};
+                return [power,policy]{
+                    if(g_libraryFeedbackPolicy.load(std::memory_order_acquire)==policy)keyFeedbackRequest(L"InnerTabs",power);
+                };
+            }
         });
     };
     ipc_on("monitor.controlFeed.set", monitorControlSet);
