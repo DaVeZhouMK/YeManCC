@@ -55,10 +55,10 @@ watch(()=>[...sectors.value.map(s=>s.path),dial.value],()=>{
   emit('regions',polygons);
 },{immediate:true,flush:'post'});
 function setSelected(s:Sector){if(!s.item.enabled||s.item.action==='none'||props.pending)return;selection.parent=s.parent??s.index;selection.leaf=s.id;emit('feedback');if(props.edit)emit('select',s.id);}
-function activate(id=selection.leaf, confirmed=false){
+function activate(id=selection.leaf){
   if(!id||props.pending)return;const s=sectors.value.find(s=>s.id===id);if(!s||!s.item.enabled)return;
   if(props.edit){emit('select',id);return;}
-  if(s.item.action==='submenu'){const opened=!childMode.value||selection.parent!==s.index;selection.parent=s.index;selection.leaf=null;selection.locked=true;selection.enteredChildren=true;childMode.value=true;if(confirmed&&opened)emit('keyFeedback','ShowModal');return;}
+  if(s.item.action==='submenu'){const opened=!childMode.value||selection.parent!==s.index;selection.parent=s.index;selection.leaf=null;selection.locked=true;selection.enteredChildren=true;childMode.value=true;if(opened)emit('keyFeedback','ShowModal');return;}
   const utility=utilityMap.value.get(id);
   if(utility&&utility.state?.available&&!utility.state.busy&&utility.choice.enabled){emit('utility',utility.parentId,{choice:utility.choice.value,sourceRevision:utility.state.sourceRevision});return;}
   const input=inputMap.value.get(id);
@@ -102,14 +102,14 @@ function pointer(phase:string,x:number,y:number,id=1,cancelled=false){
     if(cancelled||phase!=='up'||returned)return;
     if(start){if(start.dial===dial.value&&dialSpec.value?.available&&!props.pending)dialFeedback(start.value);return;}
     if(dial.value)return;
-    activate(selection.leaf,true);
+    activate(selection.leaf);
   }
 }
 function localPointer(event:PointerEvent,phase:string){if(props.edit)return;const el=event.currentTarget as SVGElement,r=el.getBoundingClientRect();if(phase==='down')el.setPointerCapture(event.pointerId);pointer(phase,(event.clientX-r.left)*496/r.width,(event.clientY-r.top)*496/r.height,event.pointerId,phase==='cancel');}
 function back(){cancelDirection();if(props.pending){emit('close');return;}if(dial.value){dial.value=null;if(!props.edit)emit('keyFeedback','HideModal');return;}if(inSubmenu.value){childMode.value=false;selection.reset();if(!props.edit)emit('keyFeedback','HideModal');return;}emit('close');}
 function confirm(){
   cancelDirection();
-  if(!dial.value){activate(selection.leaf,true);return;}
+  if(!dial.value){activate(selection.leaf);return;}
   if(!dialSpec.value?.available||props.pending)return;
   const runtime=activeControl.value;
   if(runtime&&props.performance){const control=runtime.control,value=control.kind==='choice'?control.choices[draft.value]?.data:draft.value;
@@ -139,7 +139,7 @@ let held:{x:number;y:number;parent:number|null;expanded:boolean;cancelled:boolea
 let stickCandidate:string|null=null,stickSince=0,stickPeak=0,stickExpanded=false;
 function cancelDirection(){held=null;stickCandidate=null;stickSince=0;stickPeak=0;stickExpanded=false;}
 watch(()=>[props.items,props.pending,props.performance?.sourceRevision,props.fan?.sourceRevision,props.input?.sourceRevision,props.utilities?.['monitor.templates']?.sourceRevision,props.utilities?.['steam.controls']?.sourceRevision],()=>cancelDirection());
-function rootLevel(){const parent=selection.parent;selection.reset();selection.parent=parent;selection.leaf=primary.value[parent??-1]?.id??null;childMode.value=false;}
+function rootLevel(){const parent=selection.parent;selection.reset();selection.parent=parent;selection.leaf=primary.value[parent??-1]?.id??null;childMode.value=false;emit('keyFeedback','HideModal');}
 function direction(input:{x?:number;y?:number;phase?:string;heldMs?:number}){
   if(props.pending)return;
   const x=input.x??0,y=input.y??0;if(!Number.isFinite(x)||!Number.isFinite(y))return;
@@ -188,9 +188,9 @@ function gamepad(input:{lx?:number;ly?:number;action?:string;x?:number;y?:number
   if(props.edit||activePointer.value!==null||(props.pending&&input.action!=='back'))return;
   if(input.action==='direction-cancel'){cancelDirection();return;}
   if(input.action==='direction'){
-    const previous=selection.leaf;
+    const previous=selection.leaf,wasChild=childMode.value;
     inputSource.value='gamepad';direction(input);
-    if(input.phase==='down')navigationFeedback(previous);
+    if(input.phase==='down'&&!(wasChild&&!childMode.value))navigationFeedback(previous);
     return;
   }
   if(input.action==='back'){back();return;}if(input.action==='accept'){confirm();return;}
@@ -211,7 +211,7 @@ function gamepad(input:{lx?:number;ly?:number;action?:string;x?:number;y?:number
   if(typeof input.lx==='number'&&typeof input.ly==='number'){
     inputSource.value='gamepad';
     if(dial.value){const delta=Math.abs(input.lx)>.55?Math.sign(input.lx):0;if(delta)adjust(delta);}
-    else{const previous=selection.leaf;stick(input.lx,input.ly);navigationFeedback(previous);}
+    else{const previous=selection.leaf,wasChild=childMode.value;stick(input.lx,input.ly);if(!(wasChild&&!childMode.value))navigationFeedback(previous);}
   }
 }
 function key(event:KeyboardEvent){const map:Record<string,string>={ArrowLeft:'nav-left',ArrowRight:'nav-right',ArrowUp:'nav-up',ArrowDown:'nav-down',Enter:'accept',Escape:'back','[':'page-prev',']':'page-next','-':'value-down','+':'value-up'};if(map[event.key]){event.preventDefault();gamepad({action:map[event.key]});}}

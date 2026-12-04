@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
+import { radialGestureCases } from './ymcc_sim/global/ui-navigation/templates/radialGestureCases.mjs';
 
 const root=path.resolve(import.meta.dirname,'..');
 assert(process.argv[2],'Specify a new evidence directory');
@@ -2626,6 +2627,11 @@ try{
         if(route==='/steam')await (mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
         else if(mode==='calibration')await calibrationFeedback(page,input,expected);
         else await (mode==='shortcuts'?shortcutEditorFeedback:route==='/rtss'?monitorEditorFeedback:route==='/settings'?settingsControlsFeedback:radialEditorFeedback)(page,input,expected);
+        if(route==='/radial'){
+          fs.mkdirSync(path.join(out,'evidence'),{recursive:true});
+          await radialGestureCases({browser,url:`http://127.0.0.1:${server.address().port}`,height,task:out,
+            actionCase:async(label,size,test)=>{await test();cases.push(`${label} 1280x${size}`);}});
+        }
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
         cases.push(name);

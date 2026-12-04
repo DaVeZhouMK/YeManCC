@@ -21,10 +21,10 @@ export async function radialGestureCases({browser,url,height,actionCase,task}){
   });
   await actionCase('Same direction hold opens second level; inward direction returns without committing',height,async()=>{
    await fresh();await direction(1,1);assert.equal(await page.locator('.wheel-child').count(),0);
-   await direction(1,1,'hold',599);assert.equal(await page.locator('.wheel-child').count(),0);
+   await direction(1,1,'hold',599);assert.equal(await page.locator('.wheel-child').count(),0);assert.deepEqual(await cues(),['BasicNav']);
    await direction(1,1,'hold',600);assert.equal(await page.locator('.wheel-child').count(),3);assert.equal(await page.locator('[data-radial-wheel]').getAttribute('data-radial-level'),'child');assert.equal(await count(),0);
-   await direction(1,1,'release');assert.equal(await count(),0);
-   await direction(-1,-1);assert.equal(await page.locator('[data-radial-wheel]').getAttribute('data-radial-level'),'primary');await direction(-1,-1,'release');assert.equal(await count(),0);
+   await direction(1,1,'hold',690);await direction(1,1,'release');assert.equal(await count(),0);assert.deepEqual(await cues(),['BasicNav','ShowModal']);
+   await direction(-1,-1);assert.equal(await page.locator('[data-radial-wheel]').getAttribute('data-radial-level'),'primary');await direction(-1,-1,'release');assert.equal(await count(),0);assert.deepEqual(await cues(),['BasicNav','ShowModal','HideModal']);
    await direction(1,1);await direction(1,1,'hold',600);await direction(1,1,'release');
    await direction(0,1);await direction(0,1,'release');assert.deepEqual(await page.evaluate(()=>window.__radialUsage.events),[{id:'thisPc',value:undefined}]);
   });
@@ -32,7 +32,17 @@ export async function radialGestureCases({browser,url,height,actionCase,task}){
    await fresh();await pad({lx:1,ly:-1});assert.equal(await page.locator('.wheel-child').count(),0);
    await page.waitForTimeout(630);await pad({lx:1,ly:-1});assert.equal(await page.locator('.wheel-child').count(),3);
    await pad({lx:.38,ly:-.38});assert.equal(await page.locator('[data-radial-wheel]').getAttribute('data-radial-level'),'primary');assert.equal(await count(),0);
-   await pad({lx:0,ly:0});await pad({action:'accept'});assert.equal(await count(),0);
+   await pad({lx:0,ly:0});await pad({action:'accept'});assert.equal(await count(),0);assert.deepEqual(await cues(),['BasicNav','ShowModal','HideModal']);
+  });
+  await actionCase('A, release and touch enter a submenu once; neutral cancels silently',height,async()=>{
+   await fresh();await direction(1,1);await pad({action:'accept'});await pad({action:'accept'});
+   assert.deepEqual(await cues(),['BasicNav','ShowModal']);await pad({action:'back'});assert.deepEqual(await cues(),['BasicNav','ShowModal','HideModal']);
+   await fresh();await direction(1,1);await direction(1,1,'release');assert.deepEqual(await cues(),['BasicNav','ShowModal']);
+   await fresh();await page.evaluate(()=>{const api=window.__radialUsage.api;api.pointer('down',326,326,19);api.pointer('up',326,326,19);});
+   assert.deepEqual(await cues(),['ShowModal']);assert.equal(await count(),0);
+   await fresh();await page.evaluate(()=>{const api=window.__radialUsage.api;api.pointer('down',326,326,20);api.pointer('cancel',326,326,20,true);});assert.deepEqual(await cues(),[]);
+   await fresh();await pad({lx:1,ly:-1});await page.waitForTimeout(630);await pad({lx:1,ly:-1});await pad({lx:0,ly:0});
+   assert.deepEqual(await cues(),['BasicNav','ShowModal']);assert.equal(await count(),0);
   });
   await actionCase('Top numeric bubble is 4:3 with a glowing linear track and staged application',height,async()=>{
    await fresh();await direction(0,-1);assert.deepEqual(await cues(),['BasicNav']);await pad({action:'direction-cancel'});await direction(0,-1,'release');assert.deepEqual(await cues(),['BasicNav']);
