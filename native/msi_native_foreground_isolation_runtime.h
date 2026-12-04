@@ -236,7 +236,8 @@ static void msiNativeForegroundScheduleRetryLocked() {
     if(retry.due || retry.attempts>=5 || now<retry.started || now-retry.started>=30000)return;
     retry.due=now+(1000ULL<<retry.attempts);
 }
-static ymcc::msi::NativeForegroundFacts msiNativeForegroundFacts();
+static ymcc::msi::NativeForegroundFacts msiNativeForegroundFacts(
+        std::shared_ptr<const NativeDesktopMouseRequest>* desktop=nullptr);
 static bool msiNativeForegroundRepairReaderLocked(uint64_t power,uint64_t edge,uint64_t suspendSerial) {
     const auto current=[&] {
         const auto facts=msiNativeForegroundFacts();
@@ -836,7 +837,7 @@ static bool msiNativeForegroundExternalPriorityReturnPending() {
 }
 // caller holds Host mutex: native-only cannot race a target build/teardown.
 static ymcc::msi::NativeForegroundFacts msiNativeForegroundFacts(
-        std::shared_ptr<const NativeDesktopMouseRequest>* desktop=nullptr) {
+        std::shared_ptr<const NativeDesktopMouseRequest>* desktop) {
     ymcc::msi::NativeForegroundFacts f;
     f.knownBoard=nativeForegroundFamilyAllowed();
     f.nativeChoice=inputHostConfiguredPersona()=="disabled";
