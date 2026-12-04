@@ -10,10 +10,11 @@ import { loadGameCustomConfig, removeGameCustomProfile, restorePerformanceSchedu
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import GyroSimulationWindow from '@/components/GyroSimulationWindow.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import GameProfileModeBanner from '@/components/GameProfileModeBanner.vue';
 import IntegratedPage from '@/components/IntegratedPage.vue';
 import UsbipUpgradeStatus from '@/components/UsbipUpgradeStatus.vue';
-import { nextTick, computed, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, toRaw, watch } from 'vue';
+import { nextTick, computed, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, shallowRef, toRaw, watch } from 'vue';
 import SegButton from '@/components/SegButton.vue';
 import Slider from '@/components/Slider.vue';
 import Toggle from '@/components/Toggle.vue';
@@ -256,6 +257,77 @@ function toggleAdvanced(event: MouseEvent): void {
   accepted?.();
 }
 const loaded = ref(false);
+const gyroRanges = {
+  aimingSightsMultiplier, velocityScale, steeringMaxAngle, steeringPower, steeringDeadzone, gyroWeight,
+  gyroMultiplier, accelerometerMultiplier, motionSensitivityX, motionSensitivityY,
+  innerDeadzone, outerDeadzone, antiDeadzone,
+};
+type GyroRange = keyof typeof gyroRanges;
+type GyroRangeEdit = {
+  field: GyroRange; input: HTMLInputElement; panel: HTMLElement; from: number; value: number;
+  editor: GameInputEditor; preset: typeof activePreset.value; power: string | undefined;
+};
+const gyroRangeEdit = shallowRef<GyroRangeEdit>();
+function ownsGyroRange(input: HTMLInputElement): boolean {
+  if (!isUiVisible() || !input.isConnected || !isControlAvailable(input)) return false;
+  const modal = topGamepadModal(document);
+  return !modal || modal.contains(input);
+}
+function cancelGyroRange(): void {
+  gyroRangeEdit.value = undefined;
+}
+function retireGyroRange(): void {
+  const edit = gyroRangeEdit.value;
+  if (!edit) return;
+  cancelGyroRange();
+  window.dispatchEvent(new CustomEvent('gp:slider-edit-invalidated', { detail: { panel: edit.panel, input: edit.input } }));
+}
+function beginGyroRange(field: GyroRange, event: Event): void {
+  const { target: input, currentTarget: panel } = event;
+  const editor = inputEditor.value;
+  if (!loaded.value || !editor || controlsLocked.value || !(input instanceof HTMLInputElement) ||
+      !(panel instanceof HTMLElement) || !ownsGyroRange(input)) return;
+  if (gyroRangeEdit.value?.input === input) return;
+  retireGyroRange();
+  const from = gyroRanges[field].value;
+  gyroRangeEdit.value = { field, input, panel, from, value: from, editor, preset: activePreset.value, power: virtualOperation };
+}
+function endGyroRange(event: Event): void {
+  const edit = gyroRangeEdit.value;
+  if (!edit || edit.input !== event.target) return;
+  // Slider emits edit-end before commit, including releases without a change.
+  queueMicrotask(() => { if (gyroRangeEdit.value === edit) cancelGyroRange(); });
+}
+function gyroRangeValue(field: GyroRange): number {
+  const edit = gyroRangeEdit.value;
+  return edit?.field === field ? edit.value : gyroRanges[field].value;
+}
+function gyroRangeBindings(field: GyroRange) {
+  return {
+    requireEditStart: true,
+    'data-gp-slider-draft': '',
+    'onGp:slider-edit-start': (event: Event) => beginGyroRange(field, event),
+    'onGp:slider-edit-end': endGyroRange,
+    'onGp:slider-edit-cancel': cancelGyroRange,
+    'onUpdate:modelValue': (value: number) => {
+      const edit = gyroRangeEdit.value;
+      if (edit?.field === field) gyroRangeEdit.value = { ...edit, value };
+    },
+    onCommit: (value: number) => {
+      const edit = gyroRangeEdit.value;
+      if (edit?.field !== field) return;
+      cancelGyroRange();
+      if (value !== edit.value || value === edit.from || gyroRanges[field].value !== edit.from ||
+          edit.editor !== inputEditor.value || edit.preset !== activePreset.value || edit.power !== virtualOperation ||
+          controlsLocked.value || !ownsGyroRange(edit.input)) return;
+      // The existing preset-scoped save and debounce observe the committed ref only.
+      gyroRanges[field].value = value;
+    },
+  };
+}
+const rangeBindings = Object.fromEntries((Object.keys(gyroRanges) as GyroRange[]).map(field => [field, gyroRangeBindings(field)])) as
+  Record<GyroRange, ReturnType<typeof gyroRangeBindings>>;
+watch([inputEditor, activePreset, controlsLocked, advancedOpen, simulationOpen, motionInput, aimingSightsTrigger, velocityMode], retireGyroRange, { flush: 'sync' });
 const sampleSequence = ref<number | null>(null);
 const sampleTimestamp = ref<string | null>(null);
 const gyroAxes = ref({ x: 0, y: 0, z: 0 });
@@ -827,7 +899,7 @@ function commitPresetSwitch(key: 'autoCalibrate' | 'invertHorizontal' | 'invertV
 // 用户裁决（2026-09-29）：变速触发键倍率说明文字——统一「百分比(注)」格式，
 // 去掉小数（1.0=100% 不变速 → 100%(不变速)）；步进仍 0.1，仅改显示文案。
 const aimingSightsMultiplierText = computed(() => {
-  const v = aimingSightsMultiplier.value;
+  const v = gyroRangeValue('aimingSightsMultiplier');
   const pct = Math.round(v * 100);
   const note = v === 1 ? '不变速' : (v < 1 ? '变慢' : '加速');
   return `${pct}%(${note})`;
@@ -1257,6 +1329,7 @@ function observeVirtualPower(power: SharedPowerLifecycleSnapshot): void {
   virtualScope = isUiPowerReady(power) ? sharedPowerWriteScope(power) : null;
   if (virtualScope) lastReadyVirtualScope = virtualScope;
   const next = virtualScope ? sharedPowerOperationKey(power) : undefined;
+  if (next !== virtualOperation) retireGyroRange();
   if (!next || next !== virtualOperation) {
     virtualOutputRuntime.value = null;
   }
@@ -1301,7 +1374,7 @@ onMounted(() => {
   gyroPresentation.setVisible(isUiVisible());
   gyroPresentation.setActive(true);
   stopGyroVisibility = onUiVisibilityChange(({ visible }) => {
-    if (!visible) previewPointerDown = false;
+    if (!visible) { previewPointerDown = false; retireGyroRange(); }
     gyroPresentation.setVisible(visible);
   });
   stopOverride = onGameInputEditorChanged(() => {
@@ -1331,6 +1404,7 @@ onActivated(() => {
   void load().catch(() => undefined);
 });
 onDeactivated(() => {
+  retireGyroRange();
   ++operationFeedbackEpoch;
   saveFeedback.clear();
   setGyroTelemetryInterest(telemetry, false);
@@ -1341,6 +1415,7 @@ onDeactivated(() => {
   gyroPresentation.setActive(false);
 });
 onBeforeUnmount(() => {
+  retireGyroRange();
   ++operationFeedbackEpoch;
   saveFeedback.clear();
   setGyroTelemetryInterest(telemetry, false);
@@ -1489,7 +1564,7 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
             <Dropdown :model-value="aimingSightsTrigger" :options="aimingTriggerOptions" :disabled="controlsLocked" :gp-row="3" :gp-col="motionMode !== 'on' ? 2 : 1" :commit="(value, accepted) => commitGyroDropdown('aimingSightsTrigger', value, accepted)" />
           </label>
         </div>
-        <Slider v-model="aimingSightsMultiplier" label="变速触发键倍率" :min="0" :max="2" :step="0.1" :value-text="aimingSightsMultiplierText" :disabled="controlsLocked || !aimingSightsTrigger" :gp-row="4" :gp-col="0" @update:model-value="markCustom" />
+        <Slider v-bind="rangeBindings.aimingSightsMultiplier" :model-value="gyroRangeValue('aimingSightsMultiplier')" label="变速触发键倍率" :min="0" :max="2" :step="0.1" :value-text="aimingSightsMultiplierText" :disabled="controlsLocked || !aimingSightsTrigger" :gp-row="4" :gp-col="0" />
       </div>
         </div>
         <p v-else class="steam-preset-hint">请在 Steam 内设置触发方式，支持 SteamDeck 和 PS5 虚拟手柄</p>
@@ -1504,13 +1579,13 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
             <SegButton :model-value="velocityMode" :options="velocityModeOptions" full :disabled="controlsLocked" :gp-row="5" :gp-col-start="1" :commit="(value, event) => commitPresetChoice('velocityMode', value, event)" />
           </div>
         </div>
-        <Slider v-if="velocityMode === 'velocity'" v-model="velocityScale" label="变速倍率" :min="0.1" :max="5" :step="0.1" :value-text="velocityScale.toFixed(1)" :disabled="controlsLocked" :gp-row="6" :gp-col="0" @update:model-value="markCustom" />
+        <Slider v-if="velocityMode === 'velocity'" v-bind="rangeBindings.velocityScale" :model-value="gyroRangeValue('velocityScale')" label="变速倍率" :min="0.1" :max="5" :step="0.1" :value-text="gyroRangeValue('velocityScale').toFixed(1)" :disabled="controlsLocked" :gp-row="6" :gp-col="0" />
 
         <template v-if="motionInput === 'joystick-steering'">
           <div class="modifier-title">赛车倾斜</div>
-          <Slider v-model="steeringMaxAngle" label="最大倾角" unit="°" :min="10" :max="80" :step="1" :disabled="controlsLocked" :gp-row="9" :gp-col="0" @update:model-value="markCustom" />
-          <Slider v-model="steeringPower" label="转向曲线" :min="0.2" :max="5" :step="0.1" :value-text="steeringPower.toFixed(1)" :disabled="controlsLocked" :gp-row="10" :gp-col="0" @update:model-value="markCustom" />
-          <Slider v-model="steeringDeadzone" label="倾斜死区" unit="°" :min="0" :max="5" :step="0.1" :disabled="controlsLocked" :gp-row="11" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-bind="rangeBindings.steeringMaxAngle" :model-value="gyroRangeValue('steeringMaxAngle')" label="最大倾角" unit="°" :min="10" :max="80" :step="1" :disabled="controlsLocked" :gp-row="9" :gp-col="0" />
+          <Slider v-bind="rangeBindings.steeringPower" :model-value="gyroRangeValue('steeringPower')" label="转向曲线" :min="0.2" :max="5" :step="0.1" :value-text="gyroRangeValue('steeringPower').toFixed(1)" :disabled="controlsLocked" :gp-row="10" :gp-col="0" />
+          <Slider v-bind="rangeBindings.steeringDeadzone" :model-value="gyroRangeValue('steeringDeadzone')" label="倾斜死区" unit="°" :min="0" :max="5" :step="0.1" :disabled="controlsLocked" :gp-row="11" :gp-col="0" />
         </template>
 
         </div>
@@ -1520,7 +1595,7 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
         <div class="field-stack">
           <div v-if="preset !== 'steam'" class="field"><span>输出到</span><SegButton :model-value="outputStick" :options="stickOptions" full :disabled="controlsLocked" :gp-row="12" :commit="(value, event) => commitPresetChoice('outputStick', value, event)" /></div>
           <p v-else class="gyro-steam-output">Steam 体感输出</p>
-        <Slider v-if="preset !== 'steam'" v-model="gyroWeight" label="陀螺仪权重【倍率】" :min="1" :max="3" :step="0.1" :value-text="gyroWeight.toFixed(1)" :disabled="controlsLocked" :gp-row="8" :gp-col="0" @update:model-value="markCustom" />
+        <Slider v-if="preset !== 'steam'" v-bind="rangeBindings.gyroWeight" :model-value="gyroRangeValue('gyroWeight')" label="陀螺仪权重【倍率】" :min="1" :max="3" :step="0.1" :value-text="gyroRangeValue('gyroWeight').toFixed(1)" :disabled="controlsLocked" :gp-row="8" :gp-col="0" />
         </div>
       </div>
     </section>
@@ -1561,16 +1636,16 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
           <Slider :model-value="motionSensitivityX" label="灵敏度" :min="0.5" :max="2" :step="0.1" :value-text="motionSensitivityX.toFixed(1)" :disabled="controlsLocked" :gp-row="18" :gp-col="0" @update:model-value="onSensitivityLevel" />
         </div>
         <div class="inner">
-          <Slider v-model="gyroMultiplier" label="速度" :min="0.1" :max="3" :step="0.1" :value-text="gyroMultiplier.toFixed(1)" :disabled="controlsLocked" :gp-row="19" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-bind="rangeBindings.gyroMultiplier" :model-value="gyroRangeValue('gyroMultiplier')" label="速度" :min="0.1" :max="3" :step="0.1" :value-text="gyroRangeValue('gyroMultiplier').toFixed(1)" :disabled="controlsLocked" :gp-row="19" :gp-col="0" />
         </div>
         <div class="inner">
-          <Slider v-model="accelerometerMultiplier" label="加速度倍率" :min="0.1" :max="3" :step="0.1" :value-text="accelerometerMultiplier.toFixed(1)" :disabled="controlsLocked" :gp-row="20" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-bind="rangeBindings.accelerometerMultiplier" :model-value="gyroRangeValue('accelerometerMultiplier')" label="加速度倍率" :min="0.1" :max="3" :step="0.1" :value-text="gyroRangeValue('accelerometerMultiplier').toFixed(1)" :disabled="controlsLocked" :gp-row="20" :gp-col="0" />
         </div>
         <div class="inner">
-          <Slider v-model="motionSensitivityX" label="水平" :min="0.1" :max="3" :step="0.1" :value-text="motionSensitivityX.toFixed(1)" :disabled="controlsLocked" :gp-row="21" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-bind="rangeBindings.motionSensitivityX" :model-value="gyroRangeValue('motionSensitivityX')" label="水平" :min="0.1" :max="3" :step="0.1" :value-text="gyroRangeValue('motionSensitivityX').toFixed(1)" :disabled="controlsLocked" :gp-row="21" :gp-col="0" />
         </div>
         <div class="inner">
-          <Slider v-model="motionSensitivityY" label="垂直" :min="0.1" :max="3" :step="0.1" :value-text="motionSensitivityY.toFixed(1)" :disabled="controlsLocked" :gp-row="22" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-bind="rangeBindings.motionSensitivityY" :model-value="gyroRangeValue('motionSensitivityY')" label="垂直" :min="0.1" :max="3" :step="0.1" :value-text="gyroRangeValue('motionSensitivityY').toFixed(1)" :disabled="controlsLocked" :gp-row="22" :gp-col="0" />
         </div>
         <div class="inner">
           <div class="field-grid" :class="{ 'three-col': motionInput === 'local-space' }">
@@ -1590,13 +1665,13 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
         </div>
         <div class="modifier-title">陀螺输出修饰</div>
         <div class="inner">
-          <Slider v-model="innerDeadzone" label="内死区" unit="%" :min="0" :max="25" :step="0.5" :disabled="controlsLocked" :gp-row="24" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-bind="rangeBindings.innerDeadzone" :model-value="gyroRangeValue('innerDeadzone')" label="内死区" unit="%" :min="0" :max="25" :step="0.5" :disabled="controlsLocked" :gp-row="24" :gp-col="0" />
         </div>
         <div class="inner">
-          <Slider v-model="outerDeadzone" label="外死区" unit="%" :min="0" :max="25" :step="5" :disabled="controlsLocked" :gp-row="25" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-bind="rangeBindings.outerDeadzone" :model-value="gyroRangeValue('outerDeadzone')" label="外死区" unit="%" :min="0" :max="25" :step="5" :disabled="controlsLocked" :gp-row="25" :gp-col="0" />
         </div>
         <div class="inner">
-          <Slider v-model="antiDeadzone" label="反死区" unit="%" :min="0" :max="40" :step="5" :disabled="controlsLocked" :gp-row="26" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-bind="rangeBindings.antiDeadzone" :model-value="gyroRangeValue('antiDeadzone')" label="反死区" unit="%" :min="0" :max="40" :step="5" :disabled="controlsLocked" :gp-row="26" :gp-col="0" />
         </div>
         <div class="inner row-inner">
           <span class="row-label">输出形状</span>

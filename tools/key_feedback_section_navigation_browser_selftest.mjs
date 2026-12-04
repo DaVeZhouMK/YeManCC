@@ -1889,6 +1889,85 @@ async function gyroAdvancedDisclosureFeedback(page,input,expected){
   assert.deepEqual(await sounds(),[],'A programmatic expansion must not play a cue');
   assert.deepEqual(await requests(),before,'Disclosure must not write settings or run a diagnostic');
 }
+async function gyroRangeFeedback(page,input,expected){
+  const expand=page.locator('.gyro-integrated-page .advanced-head .expand');
+  await page.locator('.gyro-power-btn.link:enabled').waitFor();
+  await page.evaluate(()=>{window.__gyroPresetFixture.armed=true;});
+  await expand.tap();
+  const x=page.getByRole('slider',{name:'水平',exact:true});
+  const y=page.getByRole('slider',{name:'垂直',exact:true});
+  const value=async()=>Number(await x.inputValue());
+  const writes=()=>page.evaluate(()=>window.__gyroPresetFixture.writes.map(row=>row.kind));
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const start=async()=>{
+    await y.focus();
+    assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+    assert.equal(await x.evaluate(el=>el===document.activeElement),true);
+    assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+    const before=await value();
+    assert.deepEqual(await input('nav-right'),expected('SliderUp'));
+    assert.ok(await value()>before);
+  };
+  const idle=()=>page.locator('.gyro-power-btn.link:enabled').waitFor();
+  const delayedInput=()=>x.evaluate(el=>{
+    el.value='2.8';el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));
+  });
+
+  const base=await value();
+  await start();
+  assert.deepEqual(await input('back'),[]);
+  assert.equal(await value(),base,'B restores the value instead of saving the direction preview');
+  await delayedInput();assert.equal(await value(),base);
+  // Wait beyond the existing write debounce; an immediate zero is not proof of cancellation.
+  await page.waitForTimeout(3200);
+  assert.deepEqual(await writes(),[]);
+
+  await start();
+  const committed=await value();
+  assert.deepEqual(await writes(),[]);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await page.waitForFunction(()=>window.__gyroPresetFixture.writes.length===1);await idle();
+  assert.deepEqual(await writes(),['committed']);
+  assert.equal(await page.evaluate(()=>window.__gyroPresetFixture.last.input.gyroMotion.motionSensitivityX),committed);
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'The save receipt must not replay the edit confirmation');
+
+  await clear();await x.scrollIntoViewIfNeeded();
+  const bounds=await x.boundingBox();assert.ok(bounds);
+  await page.touchscreen.tap(bounds.x+bounds.width*.25,bounds.y+bounds.height/2);
+  const touched=await value();assert.ok(touched<committed);
+  assert.deepEqual(await sounds(),expected('SliderDown'));
+  await page.waitForFunction(()=>window.__gyroPresetFixture.writes.length===2);await idle();
+  assert.equal(await page.evaluate(()=>window.__gyroPresetFixture.last.input.gyroMotion.motionSensitivityX),touched);
+  assert.deepEqual(await sounds(),expected('SliderDown'));
+
+  await start();await clear();
+  await page.evaluate(()=>{
+    window.dispatchEvent(new Event('ipc:window.hidden'));
+    window.dispatchEvent(new Event('ipc:window.shown'));
+  });
+  assert.equal(await value(),touched);await delayedInput();assert.equal(await value(),touched);
+  assert.deepEqual(await sounds(),[]);
+
+  await start();
+  await page.evaluate(()=>Object.assign(window.__gyroPresetFixture,{conflictNext:true,conflictSwitch:'motionSensitivityX'}));
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await page.getByText(/被其他操作更改/).waitFor();await idle();
+  assert.deepEqual(await writes(),['committed','committed','conflict']);
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Conflict neither retries the changed field nor plays an accepted-write cue');
+
+  const beforePower=await value();
+  await start();await clear();
+  await page.evaluate(()=>{
+    const state={...window.__uiPowerFixture.state,generation:4,observedNotificationSequence:11,publicationRevision:11};
+    window.__uiPowerFixture.state=state;
+    window.__emitNativeEvent('power.lifecycleChanged',state);
+  });
+  assert.equal(await value(),beforePower);await delayedInput();assert.equal(await value(),beforePower);
+  assert.deepEqual(await sounds(),[]);
+  await page.waitForTimeout(3200);
+  assert.deepEqual(await writes(),['committed','committed','conflict']);
+}
 async function gyroSwitchFeedback(page,input,expected){
   const powerButton=page.locator('.gyro-power-btn:not(.link)');
   const link=page.locator('.gyro-power-btn.link');
@@ -5105,7 +5184,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning']];
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     if(mode==='library-handoff'&&modeFilter!==mode)continue;
@@ -5209,6 +5288,14 @@ try{
         return f.sounds.slice();
       },{action,stamp,keyFeedbackConfirm,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
+      if(route==='/gyro-motion'&&mode==='ranges'){
+        await gyroRangeFeedback(page,input,expected);
+        assert.deepEqual(errors,[]);
+        assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
+        cases.push(name);
+        console.log('PASS '+name);
+        continue;
+      }
       if(mode==='manual-vibration'||mode==='lighting-tuning'){
         await (mode==='manual-vibration'?manualVibrationFeedback:lightingTuningFeedback)(page,input,expected);
         assert.deepEqual(errors,[]);
