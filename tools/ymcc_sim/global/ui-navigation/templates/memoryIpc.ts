@@ -249,6 +249,18 @@ function applySteamLinkMemoryEdit(port:SteamLinkMemory,args:any){
  return {status:'applied',...identity,row:structuredClone(row)};
 }
 export async function invoke(cmd:string,args:any={}){
+ const library=fixture()?.steamLibraryHandoffFeedback;
+ if(library){
+  if(cmd==='customSteamLibrary.mutationTicket')return ++library.ticket;
+  if(cmd==='customSteamLibrary.setIntegrationSession'||cmd==='window.minimize'||cmd==='window.show'){
+   library.calls.push({cmd,args:structuredClone(args)});return true;
+  }
+  if(cmd==='customSteamLibrary.status')return {present:true,compatible:true,inputOwner:'parent',pid:431};
+  if(cmd==='shell.hidden'&&String(args.program).endsWith('\\CustomSteamLibrary.exe')){
+   library.calls.push({cmd,args:structuredClone(args)});
+   return await new Promise(resolve=>{library.release=(ok:boolean)=>{delete library.release;resolve(ok?{ok:true,pid:431}:{ok:false});};});
+  }
+ }
  const linkedLaunch=fixture()?.steamLinkedLaunchFeedback;
  const links:SteamLinkMemory|undefined=fixture()?.steamLinkedConfigFeedback;
  if(cmd==='steam.links.config.get'){

@@ -15,7 +15,8 @@ fs.mkdirSync(out);
 const preview=path.join(out,'preview');
 fs.cpSync(path.join(root,'tools/ymcc_sim/global/ui-navigation/templates'),preview,{recursive:true,errorOnExist:true,force:false});
 const build=spawnSync(process.execPath,[path.join(preview,'build.mjs')],{
-  cwd:root,env:{...process.env,YMCC_UI_SOURCE_ROOT:root},stdio:'inherit',
+  cwd:root,env:{...process.env,YMCC_UI_SOURCE_ROOT:root,
+    YMCC_UI_INCLUDE_LIBRARY_ENTRY:process.env.YMCC_SECTION_FEEDBACK_MODE==='library-handoff'?'1':'0'},stdio:'inherit',
 });
 if(build.error)throw build.error;
 assert.equal(build.status,0,'Production preview build');
@@ -2781,6 +2782,56 @@ async function steamSessionFeedback(page,input,expected){
   await release({ok:true,alreadyRunning:false,dispatched:true},desktop);await settle();
   assert.deepEqual(await sounds(),expected('DefaultOk'),'One confirmation for the accepted dispatch, not for later observation');
 }
+async function steamLibraryHandoffFeedback(page,input,expected){
+  const button=page.locator('.custom-library-open-button');
+  const library=page.locator('[data-settings-section="library"]');
+  const calls=()=>page.evaluate(()=>window.__fixture.steamLibraryHandoffFeedback.calls.slice());
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const pending=()=>page.waitForFunction(()=>!!window.__fixture.steamLibraryHandoffFeedback.release);
+  const release=ok=>page.evaluate(ok=>window.__fixture.steamLibraryHandoffFeedback.release(ok),ok);
+  const settle=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  await button.waitFor();
+  await page.evaluate(()=>{window.__fixture.steamLibraryHandoffFeedback={ticket:0,calls:[]};});
+  await library.focus();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await button.evaluate(el=>el===document.activeElement?true:document.activeElement.outerHTML.slice(0,240)),true,
+    'Direction reaches the native library handoff button');
+  assert.deepEqual(await input('confirm'),[],'A must not send a generic confirmation before the handoff');
+  await pending();
+  assert.equal(await button.isEnabled(),false);
+  await button.evaluate(el=>el.click());
+  assert.equal((await calls()).filter(({cmd})=>cmd==='shell.hidden').length,1);
+  await release(false);
+  await page.waitForFunction(()=>document.querySelector('.custom-library-open-button:enabled'));
+  await settle();
+  assert.deepEqual(await sounds(),[],'A refused process creation must be silent');
+  assert.equal((await calls()).filter(({cmd})=>cmd==='window.minimize').length,0);
+
+  await clear();
+  await button.tap();await pending();
+  assert.deepEqual(await sounds(),[],'Touch owns the same handoff, not a frontend cue');
+  await release(true);
+  await page.waitForFunction(()=>window.__fixture.steamLibraryHandoffFeedback.calls.some(({cmd})=>cmd==='window.minimize'));
+  await settle();
+  assert.deepEqual(await sounds(),[],'Only a real Native window edge may confirm the handoff');
+  assert.equal((await calls()).filter(({cmd})=>cmd==='window.minimize').length,1);
+  assert.match(await button.innerText(),/重新打开/);
+
+  await button.focus();
+  assert.deepEqual(await input('confirm'),[],'Reopen uses the same ownership rule');
+  await pending();
+  await page.evaluate(()=>{
+    const next={...window.__uiPowerFixture.state,phase:'suspended',generation:4,publicationRevision:11,hardwareWritesAllowed:false,inputReady:false};
+    window.__uiPowerFixture.state=next;
+    window.__emitNativeEvent('power.lifecycleChanged',next);
+  });
+  await release(true);
+  await page.waitForFunction(()=>document.querySelector('.custom-library-open-button:enabled'));
+  await settle();
+  assert.deepEqual(await sounds(),[],'A late creation receipt after power retirement does not send a cue');
+  assert.equal((await calls()).filter(({cmd})=>cmd==='window.minimize').length,1,'Retired request does not start a new minimize');
+}
 async function steamRepairFeedback(page,input,expected){
   const integration=page.locator('[data-settings-section="integration"]');
   const library=page.locator('[data-settings-section="library"]');
@@ -4168,9 +4219,10 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
+    if(mode==='library-handoff'&&modeFilter!==mode)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];
@@ -4256,6 +4308,7 @@ try{
         if(route==='/fan')await fanCurveFeedback(page,input,expected);
         else if(route==='/sleep')await sleepControlFeedback(page,input,expected);
         else if(route==='/steam'&&mode==='linked-config')await steamLinkedConfigFeedback(page,input,expected,power);
+        else if(route==='/steam'&&mode==='library-handoff')await steamLibraryHandoffFeedback(page,input,expected);
         else if(route==='/steam')await (mode==='linked-launch'?steamLinkedLaunchFeedback:mode==='session-actions'?steamSessionFeedback:mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
         else if(mode==='calibration')await calibrationFeedback(page,input,expected);
         else if(mode==='wallpaper-position')await wallpaperPositionFeedback(page,input,expected);

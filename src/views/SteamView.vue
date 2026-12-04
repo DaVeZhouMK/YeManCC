@@ -1079,7 +1079,7 @@ onBeforeUnmount(() => {
         <div><strong>—</strong><span>需处理</span></div>
         <div><strong>—</strong><span>不加入</span></div>
       </div>
-      <button class="custom-library-open-button" type="button" data-gp-row="3" data-gp-col="0" :disabled="customLibraryBusy" @click="openCustomLibrary">
+      <button class="custom-library-open-button" type="button" data-gp-row="3" data-gp-col="0" data-key-feedback-own-cue :disabled="customLibraryBusy" @click="openCustomLibrary">
         <InlineIcon name="play" />
         {{ customLibraryRunning ? '重新打开自定义游戏库' : '打开自定义游戏库' }}
       </button>
