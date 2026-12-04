@@ -8,9 +8,12 @@ $identitySource=[IO.File]::ReadAllText((Join-Path $root 'native\steam_session_ob
 $identityStart=$identitySource.IndexOf('struct Session {');$identityEnd=$identitySource.IndexOf('using IdentityPublished',$identityStart)
 if($identityStart -lt 0 -or $identityEnd -lt $identityStart){throw 'Original public Steam identity types missing'}
 $identityTypes='namespace ymcc::steamsession {'+"`n"+$identitySource.Substring($identityStart,$identityEnd-$identityStart)+"`n}"
-$identityCurrentStart=$identitySource.IndexOf('    bool sameIdentityEpoch(');$identityCurrentEnd=$identitySource.IndexOf('    // Called while constructing',$identityCurrentStart)
-if($identityCurrentStart -lt 0 -or $identityCurrentEnd -lt $identityCurrentStart){throw 'Original public identity current method missing'}
-$identityCurrent=$identitySource.Substring($identityCurrentStart,$identityCurrentEnd-$identityCurrentStart)
+# Extract the predicate and its comparator, not adjacent process-handle methods.
+$identityCurrent=@(foreach($method in @('matchesEpoch','sameIdentityEpoch')){
+    $definitions=[regex]::Matches($identitySource,"(?ms)^    (?:static )?bool $method\([^\r\n]+\{.*?^    \}")
+    if($definitions.Count -ne 1){throw "Expected one original identity method: $method"}
+    $definitions[0].Value
+}) -join "`n"
 $start=$main.IndexOf('// SteamDeck desktop right-stick sensitivity.')
 $end=$main.IndexOf('#include "steam_settings_runtime.h"',$start)
 if($start -lt 0 -or $end -lt $start){throw 'Production SteamDeck mouse runtime block not found'}
