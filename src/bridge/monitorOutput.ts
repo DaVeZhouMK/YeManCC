@@ -117,17 +117,23 @@ export async function saveMonitorHudChoice(context: string, choice: MonitorHudCh
   for (const listener of preferenceListeners) { try { listener(committed, { origin: 'ordinary' }); } catch {} }
   return committed;
 }
-export async function saveMonitorHudTemplate(template:HudTemplateId,revision:number,admit?:(current:MonitorOutputPreferences)=>boolean):Promise<void>{
+export async function saveMonitorHudTemplate(template:HudTemplateId,revision:number,admit?:(current:MonitorOutputPreferences)=>boolean):Promise<MonitorOutputPreferences|undefined>{
   if((template!=='A'&&template!=='B')||!Number.isSafeInteger(revision)||revision<1)return;
   let normalized:MonitorOutputPreferences|null=null;
-  await updateSettings(settings=>{
+  const mutate=(settings:UnifiedSettings)=>{
     const saved=normalizeMonitorOutput(settings.rtss.monitorOutput);
     if(admit&&!admit(saved))throw Error('MONITOR_TEMPLATE_CONTEXT_CHANGED');
     if(revision<=(saved.ymccTemplateRevision??0))return;
     normalized=switchMonitorHudTemplate(saved,template,revision);
     settings.rtss.monitorOutput=mergeMonitorPreferences(settings.rtss.monitorOutput,normalized);
-  });
+  };
+  // The wheel consumes the projection of this write; the desktop HUD path
+  // retains the original write-only behavior.
+  let receipt:MonitorOutputPreferences|undefined;
+  if(admit)receipt=await updateSettingsWithReceipt(mutate,settings=>selectableMonitorOutput(settings.rtss.monitorOutput));
+  else await updateSettings(mutate);
   if(normalized)for(const listener of preferenceListeners){try{listener(normalized,{origin:'ordinary'});}catch{}}
+  return normalized?receipt:undefined;
 }
 export async function readMonitorOutputRuntime(preferences?: MonitorOutputPreferences): Promise<{ applied: AppliedMonitorOutput; backend: boolean; ymccAvailable: boolean; rtssScale: number; rtssTemplate: RtssMonitorTemplate | null; steam: SteamMonitorState }> {
   const prefs=preferences ? normalizeMonitorOutput(preferences) : await readMonitorOutputPreferences();

@@ -192,7 +192,8 @@ export function startRadialHost(router:Router){
         const group=item.action,observe=<T>(load:(signal?:AbortSignal)=>Promise<T>)=>readPower(signal,load);
         refreshRetiredAction=()=>{if(signal.aborted)void refreshUtility(s,group);};
         try{const outcome=await utilityActions.apply(group,{choice:v.utilityChoice,sourceRevision:v.utilityRevision},{generation:s.powerGeneration,checkpoint:()=>utilityCheckpoint(s,expiresAt),readPower:actionPower,checkAdmission,observe});
-          if(session!==s)return;s.utilities[group]=outcome.frame;await result(true,outcome.notice,{utilities:s.utilities,saved:outcome.saved,applied:outcome.applied,pending:outcome.pending,proof:outcome.proof});return;
+          if(session!==s)return;s.utilities[group]=outcome.frame;await result(true,outcome.notice,{utilities:s.utilities,saved:outcome.saved,applied:outcome.applied,pending:outcome.pending,proof:outcome.proof,
+            ...(outcome.feedbackProof&&actionAdmitted()?{feedbackProof:outcome.feedbackProof}:{})});return;
         }catch(error){if(session===s&&!signal.aborted){const next=await utilityActions.read(group,()=>utilityCheckpoint(s),false,observe).catch(()=>({...emptyRadialUtilities()[group],notice:(error as Error).message}));
           if(session===s&&!signal.aborted)s.utilities[group]=next;}throw error;}
       }

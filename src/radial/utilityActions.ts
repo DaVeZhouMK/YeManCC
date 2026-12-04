@@ -4,7 +4,7 @@ import type { MirrorMutationContext } from '@/bridge/deckyFanActions';
 import type { PowerLifecycleState } from '@/bridge/api';
 import { UTILITY_OPTIONS, emptyRadialUtilities, type RadialUtilityGroup, type RadialUtilityState, type RadialUtilityIntent } from './utilities';
 export interface RadialUtilityDeps {
- monitor:{read:()=>Promise<MonitorOutputPreferences>;save:(template:HudTemplateId,revision:number,admit:(current:MonitorOutputPreferences)=>boolean)=>Promise<void>;busy:()=>boolean};
+ monitor:{read:()=>Promise<MonitorOutputPreferences>;save:(template:HudTemplateId,revision:number,admit:(current:MonitorOutputPreferences)=>boolean)=>Promise<MonitorOutputPreferences|undefined>;busy:()=>boolean};
  steam:{read:(force:boolean,signal?:AbortSignal)=>Promise<SteamUiState>;launch:(admit:()=>boolean)=>Promise<void>;launchPending:()=>boolean;switchMode:(state:SteamUiState)=>Promise<void>;shutdown:(state:SteamUiState)=>Promise<void>};
  power:(signal?:AbortSignal)=>Promise<PowerLifecycleState>;alive:()=>boolean;nextRevision:()=>string;now:()=>number;
 }
@@ -58,9 +58,11 @@ export function createRadialUtilityActions(deps:RadialUtilityDeps){
      const preferences=current.preferences!,template=intent.choice as HudTemplateId;
      if(preferences.ymccTemplate===template)return {saved:false,applied:false,pending:false,notice:`当前已选择模板 ${template}`,frame:current.frame,proof:'unchanged'};
      const revision=Math.max(deps.now(),(preferences.ymccTemplateRevision??0)+1);if(!Number.isSafeInteger(revision)||revision<1)throw Error('监控模板版本无效');
-     await deps.monitor.save(template,revision,saved=>{try{checkpoint(context.checkpoint);context.checkAdmission?.();return !deps.monitor.busy()&&JSON.stringify(normalizeMonitorOutput(saved))===current.source;}catch{return false;}});
-     const refreshed=await read(group,context.checkpoint,false,context.observe);const retained=refreshed.preferences!.ymccTemplate===template&&refreshed.preferences!.ymccTemplateRevision===revision;
-     return {saved:true,applied:false,pending:false,notice:retained?`模板 ${template} 已保存${refreshed.preferences!.enabled?'':'，监控仍关闭'}`:'模板选择已提交；之后的修改由原监控流程保留',frame:refreshed.frame,proof:retained?'settings-commit':'superseded'};
+     const receipt=await deps.monitor.save(template,revision,saved=>{try{checkpoint(context.checkpoint);context.checkAdmission?.();return !deps.monitor.busy()&&JSON.stringify(normalizeMonitorOutput(saved))===current.source;}catch{return false;}});
+     const refreshed=await read(group,context.checkpoint,false,context.observe);
+     const retained=receipt?.ymccTemplate===template&&receipt.ymccTemplateRevision===revision&&JSON.stringify(receipt)===refreshed.source;
+     return {saved:true,applied:false,pending:false,notice:retained?`模板 ${template} 已保存${refreshed.preferences!.enabled?'':'，监控仍关闭'}`:'模板选择已提交；之后的修改由原监控流程保留',frame:refreshed.frame,proof:retained?'settings-commit':'superseded',
+      feedbackProof:retained&&!refreshed.frame.busy?'monitor-template-saved':undefined};
     }
     const state=current.steam!;
     if(intent.choice==='bigpicture'&&state.running&&state.mode==='bigpicture')return {saved:false,applied:true,pending:false,notice:'Steam 当前已为大屏',frame:current.frame,proof:'observed-state'};

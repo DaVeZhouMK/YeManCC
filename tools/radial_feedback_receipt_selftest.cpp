@@ -117,6 +117,8 @@ int main(){
   verify("gyroOn","input-gyro-on-saved",true,false,"settings-commit",L"ToggleOn");
   verify("gyroOff","input-gyro-off-saved",true,false,"settings-commit",L"ToggleOff");
   verify("wrongInputProof","input-gyro-off-saved",true,false,"write-ack",L"");
+  verify("monitorTemplate","monitor-template-saved",true,false,"settings-commit",L"InnerTabs");
+  verify("monitorReplaced","monitor-template-saved",true,false,"superseded",L"");
   check(ymcc::keyfeedback::radialActionCue({{"cue","ToggleOff"}}).empty(),"Renderer cannot send gyro confirmation");
   windowShowFixture::test(check);
   std::cout<<"RADIAL_FEEDBACK_RECEIPT_OK "<<checks<<'\n';
