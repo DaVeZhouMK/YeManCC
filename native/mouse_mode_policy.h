@@ -94,13 +94,18 @@ inline bool hasConfirmedGameRelease(const Context& c){
  return (c.gameRunning||(c.game&&c.identityKnown))&&c.powerReady&&!c.steam&&!c.ymcc&&!c.physicalDeck&&
   !c.virtualController&&!c.virtualStopPending;
 }
-// Both observations must still prove a game, but not the same HWND.
-inline bool sameConfirmedGameRelease(const Context& before,const Context& now){
- return hasConfirmedGameRelease(before)&&hasConfirmedGameRelease(now)&&
-  before.desktopOnly==now.desktopOnly&&before.exclusiveDesktop==now.exclusiveDesktop&&
+inline bool sameForegroundReleaseOwner(const Context& before,const Context& now){
+ return before.desktopOnly==now.desktopOnly&&before.exclusiveDesktop==now.exclusiveDesktop&&
   before.desktopBoundary==now.desktopBoundary&&before.desktopSafety==now.desktopSafety&&
   before.desktopDeckKnown==now.desktopDeckKnown&&before.desktopDeckToken==now.desktopDeckToken&&
   before.desktopInventory==now.desktopInventory&&before.exclusiveInput==now.exclusiveInput&&before.exclusiveSource==now.exclusiveSource;
+}
+// Both observations must still prove a game, but not the same HWND.
+inline bool sameConfirmedGameRelease(const Context& before,const Context& now){
+ return hasConfirmedGameRelease(before)&&hasConfirmedGameRelease(now)&&sameForegroundReleaseOwner(before,now);
+}
+inline bool sameExpiredAutoRelease(const Context& before,const Context& now){
+ return awaitForeground(Mode::Auto,before)&&awaitForeground(Mode::Auto,now)&&sameForegroundReleaseOwner(before,now);
 }
 // Explicit Off addresses the provider, not whichever window currently has focus.
 inline bool sameExplicitOffRoute(const Context& before,const Context& now){
@@ -308,8 +313,10 @@ class Runtime {
    // decides afresh; no deferred OFF is carried into an allowed ON context.
    const bool providerChanged=releasePending&&!context.steam&&!releaseReceipt.value("backend",std::string{}).empty()&&
      deps.retainConfirmedState&&!deps.retainConfirmedState(releaseReceipt);
+   const bool expiredAutoRelease=m==Mode::Auto&&focusExpired&&awaitForeground(m,context);
    const bool sameRelease=releasePending&&m==priorMode&&(m==Mode::Off?
-     sameExplicitOffRoute(previous,context):sameConfirmedGameRelease(previous,context));
+     sameExplicitOffRoute(previous,context):sameConfirmedGameRelease(previous,context)||
+     (expiredAutoRelease&&sameExpiredAutoRelease(previous,context)));
    if(refresh||first||(context!=previous&&!sameRelease)||m!=priorMode||providerChanged){if(providerChanged)first=true;clearRelease();}
    // Only the unconfirmed legacy cleanup can defer a desktop enable. Reuse
    // the existing policy cadence; never spin or carry it to another owner.
@@ -322,7 +329,9 @@ class Runtime {
    first=false;focusRetry=false;previous=context;priorMode=m;
    // Only enable after the same desktop identity remains stable. Off is immediate.
    const auto d=decide(m,context);
-   const auto focusFence=m==Mode::Off||(!d.on&&hasConfirmedGameRelease(context))?0:focusRev;
+   // A new unresolved HWND cannot extend the spent Auto grace. The stop
+   // still re-observes its owner and cancels if an allowed desktop arrives.
+   const auto focusFence=m==Mode::Off||(!d.on&&(hasConfirmedGameRelease(context)||expiredAutoRelease))?0:focusRev;
    const auto focusFresh=[&]{return !focusFence||focusRevision.load()==focusFence;};
    const auto expired=[&](Json result=Json::object()){
     guard->expired.store(true);clearRelease();clearMigration();confirmedState=Json::object();
@@ -377,7 +386,8 @@ class Runtime {
      if(m==Mode::Off){
       if(!sameExplicitOffRoute(context,live))return false;
       explicitOffFocusChanged=true;
-     }else if(d.on||!sameConfirmedGameRelease(context,live))return false;
+     }else if(d.on||(!sameConfirmedGameRelease(context,live)&&
+              !(expiredAutoRelease&&sameExpiredAutoRelease(context,live))))return false;
     }
     if((guard&&!guard->valid())||!revisionCurrent())return false;
     if(latest){

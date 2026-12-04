@@ -578,6 +578,58 @@ static void testConfirmedGameDuringFocusChurn(bool joy,bool sharedGame){
     need(until([&]{return worker.state().value("on",false);})&&starts==2,
         "ordinary desktop resumes after confirmed game release");
 }
+static void testExpiredAutoDuringFocusChurn(bool joy,bool renewAtStop){
+    using namespace std::chrono;
+    Context desktop;desktop.desktopOnly=!joy;desktop.exclusiveDesktop=true;desktop.exclusiveInput=2;
+    desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.classificationKnown=desktop.desktop=true;
+    desktop.desktopBoundary=desktop.desktopSafety=desktop.desktopInventory=1;
+    std::atomic<bool> pending{false},active{false};
+    std::atomic<unsigned> pendingReads{0},stopAttempts{0},stops{0};
+    Runtime worker;
+    Deps deps;
+    deps.observe=[&]{
+        auto context=desktop;
+        if(!pending)return context;
+        const auto read=++pendingReads;
+        context.window=100+read;context.pid=200+read;context.desktopFocusEpoch=read;
+        context.identityKnown=context.classificationKnown=context.desktop=false;
+        context.foregroundPending=true;
+        if(read<=5)worker.foregroundChanged();
+        std::this_thread::sleep_for(milliseconds(1));
+        return context;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        if(!on){
+            ++stopAttempts;
+            if(renewAtStop)pending=false;
+        }
+        const bool ok=valid();
+        if(ok){active=on;if(!on)++stops;}
+        return Json{{"ok",ok},{"on",active.load()},{"stateKnown",true},{"controlAllowed",true},
+            {"provider","ymcc"},{"backend",joy?"joyxoff":"ymcc"}};
+    };
+    deps.retainConfirmedState=[](const Json&){return true;};
+    worker.start(std::move(deps),Mode::Auto);
+    need(until([&]{return worker.state().value("on",false);})&&active,"desktop starts before unresolved focus churn");
+    const auto since=steady_clock::now();
+    pending=true;worker.foregroundChanged();
+    need(until([&]{return pendingReads>=5;})&&active&&!stopAttempts,"pending focus cannot stop output before its original deadline");
+    const auto limit=since+milliseconds(ForegroundTransientGraceMs+500);
+    while(!stopAttempts&&steady_clock::now()<limit)std::this_thread::sleep_for(milliseconds(1));
+    if(!stopAttempts)worker.stop();
+    need(stopAttempts==1&&steady_clock::now()-since>=milliseconds(ForegroundTransientGraceMs),
+        "expired Auto grace dispatches stop even while unresolved window identity changes");
+    if(renewAtStop){
+        need(until([&]{return worker.state().value("foregroundWindow",std::string{})=="1"&&!pending;})&&active&&!stops,
+            "a fresh permitted desktop cancels the expired stop before provider mutation");
+    }else{
+        need(until([&]{return !worker.state().value("on",true);})&&!active&&stops==1,
+            "changing pending HWNDs still lets the same provider settle OFF once");
+        pending=false;worker.foregroundChanged();
+        need(until([&]{return worker.state().value("on",false);})&&active,"a confirmed desktop starts after timeout release");
+    }
+    worker.stop();
+}
 static void testExplicitOffDuringFocusChurn(bool joy){
     Context base;base.desktopOnly=!joy;base.exclusiveDesktop=true;base.exclusiveInput=2;
     base.window=1;base.pid=2;base.created=3;base.identityKnown=base.classificationKnown=base.desktop=true;
@@ -990,6 +1042,7 @@ int main(){try{
     testDesktopProviderGameBoundary();
     testFocusEventStillFencesEnable();
     for(bool joy:{false,true})for(bool tracked:{false,true})testConfirmedGameDuringFocusChurn(joy,tracked);
+    for(bool joy:{false,true})for(bool renew:{false,true})testExpiredAutoDuringFocusChurn(joy,renew);
     testExplicitOffDuringFocusChurn(false);testExplicitOffDuringFocusChurn(true);
     testAutoForeground(false);testAutoForeground(true);testAutoForeground(true,false);
     std::cout<<json{{"status","PASS"},{"checks",checks},{"hardware","NOT_TOUCHED"}}.dump()<<'\n';return 0;
