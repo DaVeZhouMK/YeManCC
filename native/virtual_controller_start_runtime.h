@@ -696,6 +696,7 @@ static bool inputHostStart() {
     } nativeHandoffReturn;
     // The original donor-return guard must exist even when capture was refused.
     if(!startPower || !startPower->current())return false;
+    if(g_desktopMouseTakeover.view().pending())return false;
     // OEM-only collection is not permission to create a virtual target when
     // optional runtime initialization has not succeeded. Owned returns run.
     if (g_oemInputCaptureOnly.load(std::memory_order_acquire)) return false;

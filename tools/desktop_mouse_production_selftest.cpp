@@ -99,7 +99,7 @@ static std::mutex g_inputHostPersonaMx;
 static std::string g_inputHostBuildPersona,g_inputHostAttemptPersona,g_inputHostBoundPersona;
 static struct {std::string virtualTargetPersona;} g_realStickTest;
 static bool g_desktopMouseVirtualRequested=false;
-static std::atomic<bool> g_desktopMouseVirtualOwner{false};
+static ymcc::mousePolicy::VirtualTakeover g_desktopMouseTakeover;
 static void inputHostRefreshPersonaMatchLocked(){}
 static std::string backend="ymcc";
 static ULONGLONG modeledTick=100;
@@ -252,15 +252,15 @@ int main(int argc,char** argv){
             verify(mapper.frame(frame,profile,false,dispatch)&&injected.size()==before+1&&injected.back().action==action,
                    "physical press has one mouse down before handoff");
             inputHostBeginBuildPersona("elite");
-            verify(g_desktopMouseVirtualOwner&&!desktopMouseCurrent(),"Xbox build revokes live desktop lease");
+            verify(g_desktopMouseTakeover.view().owned()&&!desktopMouseCurrent(),"Xbox build revokes live desktop lease");
             verify(!dispatch(click)&&!dispatch(move)&&!dispatch(scroll)&&injected.size()==before+1,
                    "revoked lease emits no additional down, move or wheel");
             verify(mapper.reset(dispatch)&&mapper.reset(dispatch)&&injected.size()==before+2&&
                    injected.back().kind==Event::Up&&injected.back().action==action,"one matching up survives revocation");
             inputHostSetBoundPersona("elite");inputHostEndBuildPersona();
-            verify(g_desktopMouseVirtualOwner&&!desktopMouseCurrent(),"bound Xbox owns stream after build ends");
+            verify(g_desktopMouseTakeover.view().owned()&&!desktopMouseCurrent(),"bound Xbox owns stream after build ends");
             inputHostClearBoundPersona();
-            verify(!g_desktopMouseVirtualOwner&&!desktopMouseCurrent()&&!dispatch(click),"unbinding does not rearm the lease");
+            verify(!g_desktopMouseTakeover.view().owned()&&!desktopMouseCurrent()&&!dispatch(click),"unbinding does not rearm the lease");
         }
         std::cout<<"DESKTOP_MOUSE_VIRTUAL_HANDOFF_CHECKS="<<checks<<'\n';return 0;
     }

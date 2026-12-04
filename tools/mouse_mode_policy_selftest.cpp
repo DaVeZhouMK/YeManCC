@@ -44,7 +44,7 @@ static void desktopMouseBoundary(){}
 static std::mutex g_gameValveMx,g_gameRulesMx;
 static std::atomic<unsigned long long>g_gameRulesEpoch{100};
 static std::atomic<int>g_mousePolicyMode{1};
-static std::atomic<bool>g_desktopMouseVirtualOwner{false};
+static ymcc::mousePolicy::VirtualTakeover g_desktopMouseTakeover;
 static unsigned mouseRuleWakes=0;
 static struct {void wake(){++mouseRuleWakes;}ymcc::mousePolicy::Mode current()const{return g_mousePolicyMode.load()==1?ymcc::mousePolicy::Mode::Auto:g_mousePolicyMode.load()==2?ymcc::mousePolicy::Mode::On:ymcc::mousePolicy::Mode::Off;}} g_mousePolicy;
 static std::vector<std::wstring> applicationWhitelist,applicationConfigured;

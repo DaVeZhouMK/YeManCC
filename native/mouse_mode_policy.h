@@ -16,6 +16,30 @@ enum class Mode { Off, Auto, On };
 enum class ModeChange { Direct, Cycle, Toggle };
 inline constexpr int ForegroundTransientGraceMs=250;
 inline constexpr int ExclusiveInputStopping=-2;
+// A stop receipt covers one uninterrupted period of virtual ownership.
+class VirtualTakeover {
+ std::atomic<std::uint64_t> state{0};
+ static constexpr std::uint64_t Owned=1,Stopped=2;
+public:
+ struct View {
+  std::uint64_t value;
+  bool owned()const noexcept{return (value&Owned)!=0;}
+  bool pending()const noexcept{return owned()&&!(value&Stopped);}
+  std::uint64_t owner()const noexcept{return value&~Stopped;}
+ };
+ View view()const noexcept{return {state.load(std::memory_order_acquire)};}
+ // Persona updates are already serialized by the persona owner.
+ bool setOwned(bool owned)noexcept{
+  const auto before=view();if(before.owned()==owned)return false;
+  state.store(((before.value&~(Owned|Stopped))+4)|(owned?Owned:0),std::memory_order_release);
+  return true;
+ }
+ bool confirm(View pending)noexcept{
+  if(!pending.pending())return false;
+  auto expected=pending.value;
+  return state.compare_exchange_strong(expected,pending.value|Stopped,std::memory_order_acq_rel);
+ }
+};
 inline constexpr unsigned ReleaseRetryInitialMs=1000,ReleaseRetryMaxMs=30000;
 inline constexpr unsigned LegacyRetirementRetryInitialMs=1000,LegacyRetirementRetryLimit=3;
 inline constexpr std::uint64_t DesktopGameProofMaxAgeMs=30000;
@@ -40,6 +64,7 @@ struct Context {
  int customRule=0;bool customRulesKnown=true;std::uint64_t customRulesEpoch=0;
  bool desktopOnly=false,powerReady=true,physicalDeck=false,gameRunning=false,pointerOnly=false,explorer=false;
  bool exclusiveDesktop=false,virtualController=false;
+ std::uint64_t virtualStopPending=0;
  std::uint64_t desktopBoundary=0,desktopInventory=0,desktopSafety=0,desktopDeckToken=0;
  bool desktopDeckKnown=true;
  bool foregroundPending=false;
@@ -181,11 +206,13 @@ class Runtime {
    std::shared_ptr<RequestGuard> guard;
    std::uint64_t rev;Mode m;
    {std::lock_guard lock(mx);guard=requestGuard;rev=revision.load();m=selected.load();
-    // A rejected startup request is terminal until a new explicit request.
-    // Ordinary foreground wakes cannot replay it or poll its settings claim.
-    if(guard&&guard->expired.load()){settled=revision.load();cv.notify_all();continue;}
    }
    const auto context=deps.observe();
+   // Virtual revocation is independent of an expired mouse-enable request.
+   if(guard&&guard->expired.load()&&!context.virtualStopPending){
+    std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;
+   }
+   if(context.virtualStopPending)guard.reset();
     // Keep the current provider while focus is unresolved. Repeated focus
     // events cannot renew the grace, and a provider switch cannot inherit it.
     if(awaitForeground(m,context)){
@@ -295,7 +322,7 @@ class Runtime {
    auto valid=[&]{return current();};
    Json result;const auto readEpoch=backendEpoch.load();
    if(!current()||backendEpoch.load()!=readEpoch){if(guard&&guard->expired.load()){expired();continue;}first=true;wake();continue;}
-   try {result=context.steam?deps.release():deps.apply(d.on,valid);}catch(const std::exception& e){result={{"ok",false},{"on",false},{"stateKnown",false},{"error",e.what()}};}
+   try {result=(context.steam||context.virtualStopPending)?deps.release():deps.apply(d.on,valid);}catch(const std::exception& e){result={{"ok",false},{"on",false},{"stateKnown",false},{"error",e.what()}};}
    const auto unchanged=result.find("joyEnableUnchanged");
    const bool unchangedJoy=m==Mode::Auto&&unchanged!=result.end()&&*unchanged==true;
    if(unchanged!=result.end())result.erase(unchanged);

@@ -16155,7 +16155,7 @@ static std::string inputHostConfiguredPersona() {
 //     （同档不自动重试、换档才抬故障保持；不用于回执/UI）。
 static std::string g_inputHostBuildPersona;
 static std::string g_inputHostAttemptPersona;
-static std::atomic<bool> g_desktopMouseVirtualOwner{false};
+static ymcc::mousePolicy::VirtualTakeover g_desktopMouseTakeover;
 static bool g_desktopMouseVirtualRequested=false; // g_inputHostPersonaMx
 static void desktopMouseUpdateVirtualOwnerLocked();
 static void inputHostBeginBuildPersona(const std::string& persona) {
@@ -31670,7 +31670,7 @@ static void desktopMouseUpdateVirtualOwnerLocked() {
     const bool steam=(g_desktopMouseVirtualRequested&&g_realStickTest.virtualTargetPersona=="steamdeck")||
         g_inputHostBuildPersona=="steamdeck"||g_inputHostBoundPersona=="steamdeck";
     static bool wasSteam=false; // g_inputHostPersonaMx
-    const bool edge=g_desktopMouseVirtualOwner.exchange(owned,std::memory_order_acq_rel)!=owned||wasSteam!=steam;
+    const bool edge=g_desktopMouseTakeover.setOwned(owned)||wasSteam!=steam;
     wasSteam=steam;
     if(edge)desktopMouseVirtualOwnerChanged();
 }
@@ -31996,10 +31996,12 @@ struct InputHostLifecycleWork {
     std::string reason;
     std::shared_ptr<ymcc::inputHost::sharedPower::Scope> sleepRepairPower;
     std::optional<MsiNativeForegroundReadyWork> foregroundReady;
+    std::uint64_t desktopMouseOwner=0;
     bool operator==(const std::string& value) const noexcept { return reason==value; }
     operator std::string_view() const noexcept { return reason; }
 };
 static std::deque<InputHostLifecycleWork> g_inputHostLifecycleWorkQueue;
+static std::deque<InputHostLifecycleWork> g_inputHostMouseDeferred; // same queue mutex
 
 // ── 批129（operator 裁决 2026-09-25）：切换审计「五值同行」────────────────────
 // 只观测，不改切换行为（bind/queue 语义修复等 HC/CT 挖掘结论）。
@@ -32504,6 +32506,50 @@ static bool inputHostLifecycleWorkIsCleanup(const std::string& reason) {
         reason == "quarantine-endpoint-absent" ||
         reason == "frame-receipt-fault" ||
         reason.rfind("fault-stop:", 0) == 0;
+}
+static bool inputHostSleepRepairWork(const std::string& reason) noexcept;
+static bool inputHostDeferForDesktopMouse(const std::string& reason,const std::string& wire) {
+    // Release, native visibility return and independent input-mode work must
+    // remain runnable while the virtual endpoint waits for the mouse owner.
+    if(!g_desktopMouseTakeover.view().pending() || inputHostLifecycleWorkIsCleanup(reason) ||
+       reason=="msi-native-foreground" || reason=="physical-source-reconcile" || reason=="power-suspend-no-write" ||
+       reason.rfind("recovery-exhausted-physical-fallback",0)==0 ||
+       reason.rfind("msi-native-rear-keyboard:",0)==0 || reason.rfind("msi-mode-write:",0)==0 ||
+       reason.rfind("msi-foreground-isolation:",0)==0 || inputHostSleepRepairWork(reason) ||
+       !g_realStickTest.virtualTargetEnabled || inputHostConfiguredPersona()=="disabled")return false;
+    std::uint64_t owner=0;
+    {
+        std::lock_guard lock(g_inputHostLifecycleWorkMx);
+        const auto view=g_desktopMouseTakeover.view();
+        if(!view.pending())return false;
+        owner=view.owner();
+        auto& deferred=g_inputHostMouseDeferred;
+        if(!deferred.empty()&&deferred.front().desktopMouseOwner!=owner)deferred.clear();
+        if(std::find(deferred.begin(),deferred.end(),wire)!=deferred.end())return true;
+        // Typed player/power provenance stays encoded in the original wire.
+        deferred.push_back({wire,{},{},owner});
+    }
+    try{appendNativeLifecycleLog("desktop-mouse-virtual-handoff",{{"action","virtual-work-deferred"},
+        {"reason",reason},{"owner",owner},{"busBlocking",false}});}catch(...){}
+    return true;
+}
+static void inputHostDesktopMouseStopped(ymcc::mousePolicy::VirtualTakeover::View view) {
+    if(!view.pending())return;
+    std::size_t replayed=0;
+    {
+        std::lock_guard lock(g_inputHostLifecycleWorkMx);
+        if(!g_desktopMouseTakeover.confirm(view))return;
+        auto& deferred=g_inputHostMouseDeferred;
+        if(!inputHostExitFenceRaised()&&!g_exitRequested.load(std::memory_order_acquire)){
+            for(auto& work:deferred)if(work.desktopMouseOwner==view.owner()){
+                g_inputHostLifecycleWorkQueue.push_back(std::move(work));++replayed;
+            }
+        }
+        deferred.clear();
+        if(replayed)g_inputHostLifecycleWorkRequested.store(true,std::memory_order_release);
+    }
+    try{appendNativeLifecycleLog("desktop-mouse-virtual-handoff",{{"action","backends-stopped"},
+        {"owner",view.owner()},{"replayed",replayed},{"busBlocking",false}});}catch(...){}
 }
 // 终态闸门判定（**纯函数**，生产路径与离线自测共用同一实现，避免自测断言与生产执行漂移）。
 static bool inputHostExitFenceBlocks(bool fenceRaised, const std::string& reason) {
@@ -51949,6 +51995,7 @@ static bool inputHostRecreatePreparedTarget(bool* ownedNegativeReceipt = nullptr
         const std::function<bool()>& allowNeutralAfterRecreate = {},
         InputHostRecreateWrite* recreateWrite = nullptr) {
     if(ownedNegativeReceipt)*ownedNegativeReceipt=false;
+    if(g_desktopMouseTakeover.view().pending())return false;
     if(g_inputHostSwitchRecoveryStartRequestId &&
         (g_virtualStartProtection.view(inputHostStartProtectionNow()).requestId!=g_inputHostSwitchRecoveryStartRequestId ||
          currentPowerGeneration()!=g_inputHostSwitchRecoveryStartPower ||
@@ -53009,12 +53056,13 @@ static void inputHostRunQueuedLifecycleWork() {
     std::string reason, queuedReason;
     std::shared_ptr<ymcc::inputHost::sharedPower::Scope> sleepRepairPower;
     std::optional<MsiNativeForegroundReadyWork> foregroundReady;
+    std::uint64_t desktopMouseOwner=0;
     bool workDequeued = false, dispatchStarted = false;
     const auto retainUnattemptedWork = [&]() noexcept {
         if (!workDequeued || dispatchStarted || reason.empty()) return;
         try {
             std::lock_guard<std::mutex> lock(g_inputHostLifecycleWorkMx);
-            g_inputHostLifecycleWorkQueue.push_front({queuedReason.empty()?reason:queuedReason,sleepRepairPower,foregroundReady});
+            g_inputHostLifecycleWorkQueue.push_front({queuedReason.empty()?reason:queuedReason,sleepRepairPower,foregroundReady,desktopMouseOwner});
             g_inputHostLifecycleWorkRequested.store(true, std::memory_order_release);
         } catch (...) { /* retained device ownership remains unresolved; never repeat attempted IO */ }
     };
@@ -53064,6 +53112,7 @@ static void inputHostRunQueuedLifecycleWork() {
             reason = std::move(g_inputHostLifecycleWorkQueue.front().reason);
             sleepRepairPower = std::move(g_inputHostLifecycleWorkQueue.front().sleepRepairPower);
             foregroundReady = std::move(g_inputHostLifecycleWorkQueue.front().foregroundReady);
+            desktopMouseOwner = g_inputHostLifecycleWorkQueue.front().desktopMouseOwner;
             g_inputHostLifecycleWorkQueue.pop_front();
             workDequeued = true;
         }
@@ -53100,6 +53149,7 @@ static void inputHostRunQueuedLifecycleWork() {
         reason=powerWork.reason;
     }
     ymcc::inputHost::msiPowerWork::Scope powerWorkScope(powerWork,&dispatchStarted);
+    if(desktopMouseOwner&&desktopMouseOwner!=g_desktopMouseTakeover.view().owner())return;
     // A retired OFF item owns cleanup only; it cannot become the Start of a later ON.
     // Drop it before MSI OFF observers as well, preserving the current target and intent.
     if(reason=="virtual-target-disabled" && g_realStickTest.virtualTargetEnabled &&
@@ -53162,6 +53212,8 @@ static void inputHostRunQueuedLifecycleWork() {
             ymccOpenXInputSlotHandoffStep();
         } else if (exitFenceBlocked) {
             inputHostExitFenceLogRefusal(reason.c_str(), "lifecycle-worker-drain");
+        } else if (!reason.empty() && inputHostDeferForDesktopMouse(reason,queuedReason)) {
+            if(powerWork.bound)powerWorkScope.keepQueued();
         } else if (reason.rfind("fault-stop:frame-receipt-fault:",0)==0 &&
                    (inputHostConsumeRuntimeFaultCleanup(std::strtoull(reason.c_str()+31,nullptr,10)) ||
                     inputHostConsumeSwitchFaultCleanup(std::strtoull(reason.c_str()+31,nullptr,10)))) {
@@ -53196,7 +53248,7 @@ static void inputHostRunQueuedLifecycleWork() {
             }
             {
                 std::lock_guard<std::mutex> lock(g_inputHostLifecycleWorkMx);
-                g_inputHostLifecycleWorkQueue.push_front({queuedReason.empty()?reason:queuedReason,sleepRepairPower,foregroundReady});
+                g_inputHostLifecycleWorkQueue.push_front({queuedReason.empty()?reason:queuedReason,sleepRepairPower,foregroundReady,desktopMouseOwner});
             }
             if(powerWork.bound)powerWorkScope.keepQueued();
             g_inputHostLifecycleWorkRequested.store(true, std::memory_order_release);
@@ -69900,7 +69952,7 @@ static int nativeDesktopMouseState() noexcept {
 // Called at the provider output boundary, with the provider lock held.
 static bool nativeDesktopMouseClaimOutput() noexcept {
     if(!nativeDesktopMouseSupported())return true;
-    if(g_desktopMouseVirtualOwner.load(std::memory_order_acquire))return false;
+    if(g_desktopMouseTakeover.view().owned())return false;
     const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
     if(!request || g_nativeDesktopMouseRefreshed.load(std::memory_order_acquire)!=request ||
        !nativeDesktopMouseRequestMatches(*request) || !nativeDesktopMouseRequestCurrent(*request))return false;
@@ -70373,7 +70425,7 @@ static bool desktopMouseFocusCurrent(const ymcc::mousePolicy::Context& c) {
 }
 
 static bool desktopMouseAuthorityCurrent() {
-    if(g_desktopMouseVirtualOwner.load(std::memory_order_acquire))return false;
+    if(g_desktopMouseTakeover.view().owned())return false;
     const auto& c=g_desktopMouseContext;
     const auto exclusive=nativeDesktopMouseState();
     if((exclusive!=0&&exclusive!=2)||!c.desktop||!c.identityKnown||!c.classificationKnown||!c.pid||
@@ -70600,7 +70652,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     using namespace ymcc::desktopMouse;
     // Always settle downs already submitted by this mapper, even after revocation.
     if(e.kind==Event::Up)return desktopMouseSend(e);
-    if(g_desktopMouseVirtualOwner.load(std::memory_order_acquire))return 0;
+    if(g_desktopMouseTakeover.view().owned())return 0;
     if(g_desktopMousePendingFocusSince)return desktopMouseDispatchPendingFocus(e,frame);
     const bool move=e.kind==Event::Move;
     const auto deny=[move](RouteFact fact){if(move)desktopMouseRecordRouteFact(fact);return 0;};
@@ -70852,7 +70904,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     }
     if(!frame.fresh(GetTickCount64()))return deny(RouteFact::StaleFrame);
     if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
-    if(g_desktopMouseVirtualOwner.load(std::memory_order_acquire))return deny(RouteFact::ContextRevoked);
+    if(g_desktopMouseTakeover.view().owned())return deny(RouteFact::ContextRevoked);
     if(move){
         if(dueWake){
             enum class WakeRoute { Invalid, PositionOnly, Ready };
@@ -71164,7 +71216,8 @@ static json mouseModeStateLocked() {
     if(backend=="ymcc"&&desktopMousePhysicalDeck()){
         auto r=desktopMouseDeckRejection();r["ok"]=true;r["provider"]="ymcc";r["on"]=false;r["stateKnown"]=true;r["controlAllowed"]=false;return r;
     }
-    const bool virtualBlocked=g_desktopMouseVirtualOwner.load(std::memory_order_acquire);
+    const auto takeover=g_desktopMouseTakeover.view();
+    const bool virtualBlocked=takeover.owned();
     const bool nativeOn=g_desktopMouseFeeding.load(std::memory_order_acquire);
     const auto joy=ymcc::mouseProcess::observe(JOYXOFF_EXE);
     return {{"ok", true}, {"backend", backend},
@@ -71172,7 +71225,7 @@ static json mouseModeStateLocked() {
         {"on", backend=="ymcc"?nativeOn&&!virtualBlocked:joy.running}, {"joyxoffOn", joy.running},
         {"ymccOn",nativeOn},{"ymccAvailable",!desktopMousePhysicalDeck()},
         {"joyxoffAvailable", fspath::exists(JOYXOFF_EXE)},
-        {"stateKnown", (backend=="ymcc"||joy.known)&&!g_legacyGamebarMouseRetirement.load()&&!g_desktopMouseReleaseOwed.load()},
+        {"stateKnown", !takeover.pending()&&(backend=="ymcc"||joy.known)&&!g_legacyGamebarMouseRetirement.load()&&!g_desktopMouseReleaseOwed.load()},
         {"mappingVerified", false},
         {"verification", backend=="joyxoff"&&joy.running ? "process-liveness" : "backend-state"}};
 }
@@ -71411,7 +71464,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
         return state;
     };
     const bool exclusive=nativeDesktopMouseSupported();
-    if(enabled&&g_desktopMouseVirtualOwner.load(std::memory_order_acquire))return requestRetired();
+    if(enabled&&g_desktopMouseTakeover.view().owned())return requestRetired();
     const int exclusiveState=exclusive?nativeDesktopMouseState():0;
     const bool prepare=enabled&&exclusive&&exclusiveState!=2;
     if(!retireLegacyGamebarMouse(stillValid)){
@@ -71470,7 +71523,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
     }
     bool joyEnableUnchanged=false;
     if (enabled) {
-        if (g_desktopMouseVirtualOwner.load(std::memory_order_acquire))return requestRetired();
+        if (g_desktopMouseTakeover.view().owned())return requestRetired();
         if (stillValid && !stillValid()) return failure("foreground_changed", "前台已变化，本次开启已取消。");
         if (mouseModeSteamDeckBlocked()) return mouseModeSteamDeckState(true);
         if (backend == "joyxoff") {
@@ -71508,7 +71561,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
     // A target may change while a bounded process/service operation is in
     // flight. Withdraw the just-issued enable before returning its receipt.
     const bool targetChanged = mouseModeSteamDeckBlocked();
-    const bool virtualChanged = g_desktopMouseVirtualOwner.load(std::memory_order_acquire);
+    const bool virtualChanged = g_desktopMouseTakeover.view().owned();
     const bool foregroundChanged = enabled && (virtualChanged || (stillValid && !stillValid()));
     if (enabled && (targetChanged || foregroundChanged)) {
         if(!targetChanged&&!virtualChanged&&joyEnableUnchanged&&g_mousePolicyMode.load(std::memory_order_acquire)==1){
@@ -71569,14 +71622,16 @@ static void mousePolicyJoinForExit() {
 }
 static json mousePolicyRelease() {
     std::lock_guard lock(g_mouseModeMx);
+    const auto takeover=g_desktopMouseTakeover.view();
     const bool nativeStopped=desktopMouseDisarm();
     const auto joy=ymcc::mouseProcess::set(JOYXOFF_EXE,false,&ymcc::processEfficiency::createProcess);
     if(nativeStopped&&joy.ok)nativeDesktopMouseReturn();
     // Exit has no later policy retry. Attempt retirement even if another release failed.
     const bool legacyStopped=retireLegacyGamebarMouse();
     const bool released=joy.ok&&nativeStopped&&legacyStopped;
+    if(released)inputHostDesktopMouseStopped(takeover);
     auto state=mouseModeStateLocked();state["ok"]=released;
-    if(!state.value("ok",false)){state["reason"]="policy_release_failed";state["error"]="鼠标后端关闭未确认。";}
+    if(!released){state["stateKnown"]=false;state["reason"]="policy_release_failed";state["error"]="鼠标后端关闭未确认。";}
     return state;
 }
 static void nativeDesktopMouseReleaseForExit() {
@@ -72397,8 +72452,9 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     const auto mode=g_mousePolicy.current();
     const bool enabled=mode!=Mode::Off,automatic=mode==Mode::Auto;
     const bool exclusiveSupported=nativeDesktopMouseSupported();
-    if(g_desktopMouseVirtualOwner.load(std::memory_order_acquire)){
+    if(const auto takeover=g_desktopMouseTakeover.view();takeover.owned()){
         Context context;context.desktopOnly=desktopOnly;context.virtualController=true;
+        if(takeover.pending())context.virtualStopPending=takeover.owner();
         context.steam=mouseModeSteamDeckBlocked();return context;
     }
     const bool exclusiveDesktop=enabled&&exclusiveSupported;

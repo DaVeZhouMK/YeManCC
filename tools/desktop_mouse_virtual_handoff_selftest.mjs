@@ -1,0 +1,30 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
+import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
+
+const root=path.resolve(import.meta.dirname,'..'),out=path.resolve(process.argv[2]);
+const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8');
+const consumer=['inputHostLifecycleWorkIsCleanup','inputHostDeferForDesktopMouse',
+  'inputHostDesktopMouseStopped','mousePolicyRelease'].map(name=>extract(main,name).code).join('\n');
+const dispatch=extract(main,'inputHostRunQueuedLifecycleWork').code;
+assert.ok(dispatch.indexOf('inputHostDeferForDesktopMouse(reason,queuedReason)')>0);
+assert.ok(dispatch.indexOf('inputHostDeferForDesktopMouse(reason,queuedReason)')<dispatch.indexOf('inputHostStart()'));
+const preamble=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');
+const results={};
+for(const [variant,flags] of [['Checked','/Od /RTC1 /MDd'],['Optimized','/O2 /MD']]){
+  const dir=path.join(out,variant);fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(path.join(dir,'desktop_mouse_virtual_handoff_consumer.inc'),consumer);
+  const cmd=path.join(dir,'compile.cmd'),exe=path.join(dir,'test.exe');
+  fs.writeFileSync(cmd,preamble+`cl /nologo /std:c++20 /utf-8 /EHsc /W4 ${flags} /I"${dir}" /I"${root}/native" /I"${root}/deps/json" "${root}/tools/desktop_mouse_virtual_handoff_selftest.cpp" /Fo"${dir}/test.obj" /Fe"${exe}"\r\nexit /b %errorlevel%\r\n`);
+  const build=spawnSync('cmd.exe',['/d','/c',cmd],{cwd:dir,encoding:'utf8',windowsHide:true,timeout:90000});
+  fs.writeFileSync(path.join(dir,'compile.log'),(build.stdout??'')+(build.stderr??''));
+  assert.equal(build.status,0,(build.stdout??'')+(build.stderr??''));
+  const run=spawnSync(exe,[],{cwd:dir,encoding:'utf8',windowsHide:true,timeout:30000});
+  assert.equal(run.status,0,run.stderr);
+  results[variant]=JSON.parse(run.stdout);
+}
+fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(results,null,2));
+console.log(JSON.stringify(results));

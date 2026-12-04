@@ -70,7 +70,7 @@ static Cancellation observeSharedPowerRevocation(const ymcc::sleeppower::SharedP
 static auto mouseModeObserveForeground(){ymcc::mousePolicy::Context c{1,1,1,true,false,false};c.identityKnown=c.classificationKnown=c.desktopOnly=true;return c;}
 static void desktopMouseBoundary(){}
 static bool desktopMouseDisarm(){g_desktopMouseFeeding=false;return true;}
-static std::atomic<bool> g_desktopMouseVirtualOwner{false};
+static ymcc::mousePolicy::VirtualTakeover g_desktopMouseTakeover;
 static bool desktopMouseCurrent(){return true;}
 static void desktopMouseLoadProfileLocked(){}
 static bool ymSettingsPatchSection(const char*,const json& patch){
