@@ -1421,6 +1421,89 @@ async function customTouchSwitches(page,input,expected,power){
   assert.equal(await writes(),initialWrites+4);
   assert.deepEqual(await sounds(),[],'A recreated panel cannot play the previous panel\'s template cue');
 }
+async function customTouchActions(page,input,expected,power){
+  const add=page.locator('[data-add-touch-key]');
+  const pick=page.locator('[data-touch-key="key-1"]');
+  const remove=page.getByRole('button',{name:'删除按键 1',exact:true});
+  const reset=page.locator('[data-reset-layout]');
+  const keyboard=page.locator('.keyboard-output-dialog');
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const read=()=>page.evaluate(()=>({config:structuredClone(window.__customTouchMemory.config),writes:window.__customTouchMemory.writes.length}));
+  const ready=()=>page.waitForFunction(()=>!document.querySelector('[data-add-touch-key]').disabled);
+  const hold=()=>page.evaluate(()=>{
+    window.__customTouchMemory.nextSet=commit=>new Promise(resolve=>{
+      const result=commit();window.__releaseAction=()=>{delete window.__releaseAction;resolve(result);};
+    });
+  });
+  const pending=()=>page.waitForFunction(()=>typeof window.__releaseAction==='function');
+  const release=()=>page.evaluate(()=>window.__releaseAction());
+  const fail=()=>page.evaluate(()=>{window.__customTouchMemory.failNext=true;});
+  const active=el=>el.evaluate(node=>document.activeElement===node);
+  const publishPositions=positions=>page.evaluate(positions=>{
+    const memory=window.__customTouchMemory;memory.config.positions=positions;
+    window.__emitNativeEvent('customTouch.updated',{ok:true,scope:'global',config:structuredClone(memory.config)});
+  },positions);
+
+  const before=(await read()).writes;
+  await pick.focus();assert.deepEqual(await input('confirm'),expected('ShowModal'));
+  assert.equal(await active(keyboard.locator('button[data-key-code="Insert"]')),true);
+  assert.deepEqual(await input('confirm'),[],'Reselecting the same key closes without saving');
+  await keyboard.waitFor({state:'detached'});assert.equal((await read()).writes,before);
+
+  assert.deepEqual(await input('confirm'),expected('ShowModal'));
+  const start=await page.evaluate(()=>document.activeElement.dataset.keyCode);
+  assert.deepEqual(await input('nav-left'),expected('BasicNav'));
+  const selected=await page.evaluate(()=>document.activeElement.dataset.keyCode);
+  assert.ok(selected&&selected!==start);
+  await hold();assert.deepEqual(await input('confirm'),[],'Keyboard save waits for the direct reply');
+  await pending();await keyboard.waitFor({state:'detached'});assert.deepEqual(await sounds(),[]);
+  assert.equal((await read()).config.keys[0].keys[0].code,selected);
+  await release();await ready();assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.equal((await read()).writes,before+1);
+
+  await clear();await pick.tap();await keyboard.waitFor();assert.deepEqual(await sounds(),expected('ShowModal'));
+  await fail();await clear();await keyboard.locator('button[data-key-code="Insert"]').tap();
+  await ready();assert.equal((await read()).config.keys[0].keys[0].code,selected);
+  assert.deepEqual(await sounds(),[]);assert.equal((await read()).writes,before+1);
+
+  const positions={'1280x720':{'key-1':{x:.2,y:.3},'summon-y':{x:.6,y:.7}},'1280x800':{'key-1':{x:.3,y:.4}}};
+  await publishPositions(positions);
+  await pick.focus();assert.deepEqual(await input('nav-right'),expected('BasicNav'));assert.equal(await active(remove),true);
+  await fail();assert.deepEqual(await input('confirm'),[]);await ready();
+  assert.deepEqual((await read()).config.positions,positions);assert.equal(await active(remove),true);
+  await hold();assert.deepEqual(await input('confirm'),[]);await pending();
+  assert.deepEqual((await read()).config.positions,{'1280x720':{'summon-y':{x:.6,y:.7}},'1280x800':{}});
+  assert.equal((await read()).config.keys.some(key=>key.id==='key-1'),false);
+  await release();await ready();assert.deepEqual(await sounds(),expected('DefaultOk'));assert.equal(await active(add),true);
+
+  await hold();await clear();await reset.tap();await pending();assert.deepEqual(await sounds(),[]);
+  assert.deepEqual((await read()).config.positions,{});
+  await page.evaluate(()=>{
+    const state={...window.__uiPowerFixture.state,generation:5,suspendSerial:4,
+      observedNotificationSequence:13,publicationRevision:13};
+    window.__uiPowerFixture.state=state;window.__emitNativeEvent('power.lifecycleChanged',state);
+  });
+  await page.waitForFunction(()=>window.__sectionFeedback.scope()?.[0]===5);
+  await release();await ready();assert.deepEqual(await sounds(),[],'Reset does not confirm into a new power generation');
+  power.splice(0,power.length,5,4,13);
+  await reset.focus();assert.deepEqual(await input('confirm'),[]);assert.equal((await read()).writes,before+3);
+  await publishPositions({'1280x800':{'summon-y':{x:.2,y:.3}}});
+  await clear();await reset.tap();await ready();assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.deepEqual((await read()).config.positions,{});assert.equal((await read()).writes,before+4);
+
+  await add.focus();assert.deepEqual(await input('confirm'),expected('ShowModal'));
+  const combo=keyboard.getByRole('button',{name:'单个按键',exact:true});
+  await combo.tap();
+  await clear();await keyboard.locator('button[data-key-code="KeyS"]').tap();
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Selecting one chord key is a draft edit');
+  assert.equal((await read()).writes,before+4);
+  const commit=keyboard.getByRole('button',{name:'使用组合按键'});
+  await hold();await commit.focus();assert.deepEqual(await input('confirm'),[]);await pending();
+  assert.deepEqual((await read()).config.keys.at(-1).keys.map(key=>key.code),['Insert','KeyS']);
+  await release();await ready();assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.equal((await read()).writes,before+5);
+}
 let browser;
 async function shortcutEditorFeedback(page,input,expected){
   const opener=page.getByRole('button',{name:'打开编辑器'});
@@ -2624,6 +2707,7 @@ try{
         assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.sounds),expected('DefaultOk'));
         assert.equal(await page.evaluate(()=>window.__customTouchMemory.config.keys.at(-1).keys[0].code),'KeyF');
         await customTouchSwitches(page,input,expected,power);
+        await customTouchActions(page,input,expected,power);
         await within.focus();
       }
       assert.equal(await active(within),true);

@@ -8,8 +8,10 @@ import {focusGamepadElement} from '@/gamepad/focus';
 import {on} from '@/bridge/ipc';
 import {captureKeyFeedbackActivationPower,captureKeyFeedbackPopupActivation,sendKeyFeedback,type KeyFeedbackScope} from '@/bridge/keyFeedback';
 import {isControlAvailable,topGamepadModal} from '@/gamepad/controlScope';
+import {isUiVisible} from '@/bridge/uiLifecycle';
 const root=ref<HTMLElement|null>(null),config=ref(customTouchDefaults()),stored=ref(customTouchDefaults());
-const loaded=ref(false),busy=ref(false),error=ref(''),editing=ref(false),picker=ref<CustomTouchKey|null>(null);
+const loaded=ref(false),busy=ref(false),error=ref(''),editing=ref(false);
+const picker=ref<{key:CustomTouchKey;trigger:HTMLElement;isNew:boolean}|null>(null);
 const disabled=computed(()=>!loaded.value||busy.value||editing.value);
 const templates=[{value:'steamdeck',label:'SD',name:'SD 按键模板'},{value:'ps5',label:'PS',name:'PS 按键模板'},{value:'xbox',label:'Xbox',name:'Xbox 按键模板'}] as const;
 let alive=true,request=0;
@@ -43,22 +45,62 @@ async function commitSwitch(field:'enabled'|'gamepad',value:boolean,accepted:()=
   const state=await update({[field]:value});
   if(alive&&state?.settingsSaved&&state.ok&&state.config?.[field]===value&&stored.value[field]===value&&!editing.value&&!error.value)accepted();
 }
-async function commitTemplate(template:CustomTouchConfig['template'],event:MouseEvent){
-  if(stored.value.template===template)return;
-  const target=event.currentTarget as HTMLButtonElement;
-  const origin=captureKeyFeedbackActivationPower(event);
-  const state=await update({template});
-  if(!origin||state?.scope!=='global'||state.settingsSaved!==true||state.ok!==true||state.config?.template!==template)return;
-  await nextTick();
-  if(!alive||disabled.value||error.value||stored.value.template!==template||!isControlAvailable(target))return;
+function ownsFeedback(target: HTMLElement|null): target is HTMLElement {
+  if(!target?.isConnected||!root.value?.contains(target)||!isUiVisible()||!isControlAvailable(target))return false;
   const modal=topGamepadModal(document);
-  if(!modal||modal.contains(target))sendKeyFeedback('DefaultOk',target,origin);
+  return !modal||modal.contains(target);
 }
-function add(event:MouseEvent){if(disabled.value||!config.value.enabled)return;openFeedback=captureKeyFeedbackPopupActivation(event);picker.value={id:'key-'+crypto.randomUUID(),label:'Ins',keys:[{actionId:'keyboard.rightFunction',code:'Insert'}]};}
-function edit(key:CustomTouchKey,event:MouseEvent){openFeedback=captureKeyFeedbackPopupActivation(event);picker.value=clone(key);}
-async function chooseKeys(keys:KeyboardOutputKey[]){const pending=picker.value;if(!pending)return;const value:CustomTouchKey={id:pending.id,label:keys.map(key=>key.code==='Insert'?'Ins':keyboardOutputKeyLabel(key)).join(' + '),keys:clone(keys)};picker.value=null;const rows=clone(stored.value.keys),index=rows.findIndex(key=>key.id===value.id);if(index<0)rows.push(value);else rows[index]=value;await update({keys:rows});}
-function choose(actionId:string,code:string){void chooseKeys([{actionId,code}]);}
-async function remove(id:string){const positions=clone(stored.value.positions);for(const group of Object.values(positions))delete group[id];await update({keys:stored.value.keys.filter(key=>key.id!==id),positions});await nextTick();focusGamepadElement(root.value?.querySelector<HTMLElement>('[data-add-touch-key]')||null);}
+async function confirmSaved(state: CustomTouchState|undefined, matches: (value:CustomTouchConfig)=>boolean,
+    target: HTMLElement|null, origin: KeyFeedbackScope|null){
+  if(!origin||state?.scope!=='global'||state.settingsSaved!==true||state.ok!==true||!state.config||!matches(state.config))return;
+  await nextTick();
+  if(alive&&!disabled.value&&!error.value&&matches(stored.value)&&ownsFeedback(target))sendKeyFeedback('DefaultOk',target,origin);
+}
+async function commitTemplate(template:CustomTouchConfig['template'],event:MouseEvent){
+  const target=event.currentTarget as HTMLButtonElement;
+  if(!ownsFeedback(target)||stored.value.template===template)return;
+  const origin=captureKeyFeedbackActivationPower(event);
+  await confirmSaved(await update({template}),config=>config.template===template,target,origin);
+}
+function openPicker(key:CustomTouchKey,event:MouseEvent,isNew:boolean){
+  const trigger=event.currentTarget as HTMLElement;
+  if(disabled.value||!config.value.enabled||!ownsFeedback(trigger))return;
+  openFeedback=captureKeyFeedbackPopupActivation(event);
+  picker.value={key,trigger,isNew};
+}
+function add(event:MouseEvent){openPicker({id:'key-'+crypto.randomUUID(),label:'Ins',keys:[{actionId:'keyboard.rightFunction',code:'Insert'}]},event,true);}
+function edit(key:CustomTouchKey,event:MouseEvent){openPicker(clone(key),event,false);}
+const addButton=()=>root.value?.querySelector<HTMLElement>('[data-add-touch-key]')??null;
+function sameKeys(a:KeyboardOutputKey[],b:KeyboardOutputKey[]){return a.length===b.length&&a.every((key,i)=>key.actionId===b[i].actionId&&key.code===b[i].code);}
+async function chooseKeys(keys:KeyboardOutputKey[],origin:KeyFeedbackScope|null){
+  const pending=picker.value;
+  if(!pending||disabled.value||!config.value.enabled||!isUiVisible())return;
+  picker.value=null;
+  const rows=clone(stored.value.keys), index=rows.findIndex(key=>key.id===pending.key.id);
+  if(pending.isNew ? index>=0 : index<0||!sameKeys(rows[index].keys,pending.key.keys)||sameKeys(rows[index].keys,keys))return;
+  const value:CustomTouchKey={id:pending.key.id,label:keys.map(key=>key.code==='Insert'?'Ins':keyboardOutputKeyLabel(key)).join(' + '),keys:clone(keys)};
+  if(index<0)rows.push(value);else rows[index]=value;
+  await confirmSaved(await update({keys:rows}),config=>config.keys.some(row=>row.id===value.id&&row.label===value.label&&sameKeys(row.keys,value.keys)),pending.trigger,origin);
+}
+async function remove(id:string,event:MouseEvent){
+  const target=event.currentTarget as HTMLButtonElement;
+  if(!ownsFeedback(target)||!stored.value.keys.some(key=>key.id===id))return;
+  const origin=captureKeyFeedbackActivationPower(event);
+  const positions=clone(stored.value.positions);
+  for(const group of Object.values(positions))delete group[id];
+  const add=addButton();
+  const result=await update({keys:stored.value.keys.filter(key=>key.id!==id),positions});
+  await confirmSaved(result,config=>!config.keys.some(key=>key.id===id)&&
+    Object.values(config.positions).every(group=>!Object.prototype.hasOwnProperty.call(group,id)),add,origin);
+  await nextTick();
+  if(alive&&!target.isConnected&&document.activeElement===document.body&&ownsFeedback(add))focusGamepadElement(add);
+}
+async function resetPositions(event:MouseEvent){
+  const target=event.currentTarget as HTMLButtonElement;
+  if(!ownsFeedback(target)||!Object.values(stored.value.positions).some(group=>Object.keys(group).length))return;
+  const origin=captureKeyFeedbackActivationPower(event);
+  await confirmSaved(await update({positions:{}}),config=>Object.keys(config.positions).length===0,target,origin);
+}
 async function adjust(){if(disabled.value)return;busy.value=true;error.value='';try{const state=await customTouchEdit('begin');if(!state.ok)error.value='无法进入位置调整，请重试';else accept(state);}catch{error.value='无法进入位置调整，请重试';}finally{busy.value=false;}}
 let unsubscribe:(()=>void)|undefined;
 onMounted(()=>{unsubscribe=on<CustomTouchState>('customTouch.updated',state=>{if(state?.scope==='global'){published=state;accept(state);}});void load();});
@@ -69,12 +111,12 @@ onBeforeUnmount(()=>{alive=false;++request;unsubscribe?.();if(editing.value)void
     <section class="card custom-key-card">
       <div class="custom-card-head"><h3><AppIcon name="keyboard"/>自定义触摸按键</h3><button type="button" class="btn" data-add-touch-key :disabled="disabled||!config.enabled" aria-label="添加触摸按键" data-key-feedback-own-cue @click="add">＋</button><Toggle :model-value="config.enabled" :disabled="disabled" aria-label="自定义触摸按键" :commit="(value,accepted)=>commitSwitch('enabled',value,accepted)"/></div>
       <p class="muted custom-default-anchor">默认显示在【Y】呼出键近侧</p>
-      <div class="custom-key-list"><div v-for="(key,index) in config.keys" :key="key.id" class="custom-key-row"><span>按键 {{index+1}}</span><button type="button" class="btn custom-key-pick" :data-touch-key="key.id" :disabled="disabled||!config.enabled" data-key-feedback-own-cue @click="edit(key,$event)"><span>{{key.label}}</span><AppIcon name="keyboard"/></button><button type="button" class="btn custom-key-remove" :disabled="disabled||!config.enabled" :aria-label="'删除按键 '+(index+1)" @click="remove(key.id)">×</button></div></div>
+      <div class="custom-key-list"><div v-for="(key,index) in config.keys" :key="key.id" class="custom-key-row"><span>按键 {{index+1}}</span><button type="button" class="btn custom-key-pick" :data-touch-key="key.id" :disabled="disabled||!config.enabled" data-key-feedback-own-cue @click="edit(key,$event)"><span>{{key.label}}</span><AppIcon name="keyboard"/></button><button type="button" class="btn custom-key-remove" :disabled="disabled||!config.enabled" :aria-label="'删除按键 '+(index+1)" data-key-feedback-own-cue @click="remove(key.id,$event)">×</button></div></div>
     </section>
     <section class="card custom-gamepad-card"><Toggle :model-value="config.gamepad" :disabled="disabled" label="触摸手柄按键" :commit="(value,accepted)=>commitSwitch('gamepad',value,accepted)"/><div class="custom-template-row"><span id="custom-touch-template-label">按键模板</span><div class="custom-template-tabs" role="group" aria-labelledby="custom-touch-template-label"><button v-for="option in templates" :key="option.value" type="button" :disabled="disabled" :aria-label="option.name" :aria-pressed="config.template===option.value" :data-touch-template="option.value" data-key-feedback-own-cue @click="commitTemplate(option.value,$event)">{{option.label}}</button></div></div><div class="custom-size-sliders"><Slider v-model="config.buttonScale" label="按键大小" :min="50" :max="150" :step="5" :accelerate="false" unit="%" :disabled="disabled" @commit="value=>update({buttonScale:value})"/><Slider v-model="config.stickScale" label="左右摇杆大小" :min="50" :max="150" :step="5" :accelerate="false" unit="%" :disabled="disabled||!config.gamepad" @commit="value=>update({stickScale:value})"/></div></section>
-    <section class="card custom-layout-card"><div class="custom-layout-actions"><button type="button" class="btn custom-layout-open" :disabled="disabled" @click="adjust">调整触控位置</button><button type="button" class="btn" data-reset-layout :disabled="disabled" @click="update({positions:{}})">重置默认位置</button></div></section>
+    <section class="card custom-layout-card"><div class="custom-layout-actions"><button type="button" class="btn custom-layout-open" :disabled="disabled" @click="adjust">调整触控位置</button><button type="button" class="btn" data-reset-layout :disabled="disabled" data-key-feedback-own-cue @click="resetPositions">重置默认位置</button></div></section>
     <p v-if="error" class="custom-touch-error" role="alert">{{error}}</p>
-    <ControllerOutputKeyboard v-if="picker" :action-id="picker.keys[0].actionId" :code="picker.keys[0].code" :initial-keys="picker.keys" :open-feedback="openFeedback" @select="choose" @combo="chooseKeys" @close="picker=null"/>
+    <ControllerOutputKeyboard v-if="picker" :action-id="picker.key.keys[0].actionId" :code="picker.key.keys[0].code" :initial-keys="picker.key.keys" :open-feedback="openFeedback" :commit-selection="chooseKeys" @close="picker=null"/>
   </div>
 </template>
 <style scoped>

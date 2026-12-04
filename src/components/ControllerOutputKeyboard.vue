@@ -4,11 +4,12 @@ import ControllerKeyboardPreview from '@/components/ControllerKeyboardPreview.vu
 import KeyboardKeyGlyph from '@/components/KeyboardKeyGlyph.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { nearestSpatialTarget } from '@/gamepad/spatial';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { KEYBOARD_KEY_LAYOUT } from '@/bridge/keyboardKeyLayout';
 import { type KeyboardOutputKey, keyboardOutputKeyLabel } from '@/bridge/controllerKeyboardSequence';
 import { CONTROLLER_SHORTCUT_ACTIONS } from '@/bridge/controllerShortcutRules';
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
-const props=defineProps<{actionId:string;code:string;fixedAction?:boolean;initialKeys?:KeyboardOutputKey[];chordOnly?:boolean;openFeedback?:KeyFeedbackScope|null}>();
+const props=defineProps<{actionId:string;code:string;fixedAction?:boolean;initialKeys?:KeyboardOutputKey[];chordOnly?:boolean;openFeedback?:KeyFeedbackScope|null;commitSelection?:(keys:KeyboardOutputKey[], power:KeyFeedbackScope|null)=>void|Promise<void>}>();
 const emit=defineEmits<{(event:'select',actionId:string,code:string):void;(event:'combo',keys:KeyboardOutputKey[]):void;(event:'close'):void}>();
 const root=ref<HTMLElement|null>(null),focused=ref(props.code||'KeyA'),symbols=ref(props.actionId==='keyboard.symbol');
 const comboMode=ref(!!props.chordOnly||(props.initialKeys?.length||0)>1), selectedKeys=ref<KeyboardOutputKey[]>(props.initialKeys?.map(k=>({...k}))||[]);
@@ -23,7 +24,14 @@ function confirmChoice(event: MouseEvent){
   const power=captureKeyFeedbackActivationPower(event);
   if(power)sendKeyFeedback('DefaultOk',event.currentTarget as HTMLElement,power);
 }
-function confirmCombo(event: MouseEvent){if(canConfirm.value){confirmChoice(event);emit('combo',selectedKeys.value.map(k=>({...k})));}}
+function finishSelection(keys: KeyboardOutputKey[], event: MouseEvent, legacy: () => void) {
+  if (!props.commitSelection) { confirmChoice(event); legacy(); return; }
+  const target = event.currentTarget;
+  if (!root.value || topGamepadModal(document) !== root.value || !(target instanceof HTMLElement) ||
+      !root.value.contains(target) || !isControlAvailable(target)) return;
+  void props.commitSelection(keys, captureKeyFeedbackActivationPower(event));
+}
+function confirmCombo(event: MouseEvent){if(canConfirm.value){const keys=selectedKeys.value.map(k=>({...k}));finishSelection(keys,event,()=>emit('combo',keys));}}
 const previous=document.activeElement instanceof HTMLElement?document.activeElement:null;
 function outputFor(code:string){const ids=symbols.value?['keyboard.symbol','keyboard.letter','keyboard.numeric','keyboard.leftFunction','keyboard.rightFunction']:['keyboard.letter','keyboard.numeric','keyboard.leftFunction','keyboard.rightFunction'];for(const id of ids){const a=CONTROLLER_SHORTCUT_ACTIONS.find(a=>a.id===id),o=a?.parameters?.find(p=>p.id==='key')?.options?.find(o=>o.value===code);if(o)return{actionId:id,code,label:o.label}}return undefined}
 const enabledCodes=computed<string[]>(()=>KEYBOARD_KEY_LAYOUT.filter(k=>outputFor(k.code)).map(k=>k.code));
@@ -47,7 +55,7 @@ function back(event:Event){if(event.defaultPrevented||!root.value?.getClientRect
 function select(code:string,event:MouseEvent){
   const output=outputFor(code);
   if(!output)return;
-  if(!comboMode.value){confirmChoice(event);emit('select',output.actionId,output.code);return;}
+  if(!comboMode.value){finishSelection([{actionId:output.actionId,code:output.code}],event,()=>emit('select',output.actionId,output.code));return;}
   const index=selectedKeys.value.findIndex(k=>k.code===code);
   if(index<0&&selectedKeys.value.length>=4)return;
   confirmChoice(event);
