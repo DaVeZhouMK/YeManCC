@@ -328,6 +328,40 @@ static void desktopPowerOfferCases(){
  g_mousePolicyMode=prior;
 }
 
+static void desktopOffObserverCases(){
+ const auto prior=g_mousePolicyMode.exchange(0);
+ g_desktopMouseBackendSelected=true;
+ const auto reads=applicationForegroundReads,power=applicationPowerReads,offers=applicationDeckOffers;
+ const auto off=mouseModeObserveForeground();
+ ++g_desktopMouseBoundary;++g_desktopMouseSafety;++ymcc::gameInventory::invalidation;
+ g_desktopMouseSummonUntil=1;applicationPhysicalDeck=true;
+ need(mouseModeObserveForeground()==off,"closed YMCC ignores desktop focus and motion-only epochs");
+ need(off.desktopOnly&&!off.steam&&!decide(Mode::Off,off).on&&reads==applicationForegroundReads&&
+      power==applicationPowerReads&&offers==applicationDeckOffers,"closed YMCC needs no desktop identity or shared power proof");
+ applicationForeground.steam=true;
+ const auto steam=mouseModeObserveForeground();
+ need(steam!=off&&steam.steam&&std::string_view(decide(Mode::Off,steam).scene)=="steam",
+      "closed YMCC still observes a transition to Steam ownership");
+ applicationForeground.steam=false;applicationPhysicalDeck=false;g_desktopMouseSummonUntil=0;
+
+ Runtime runtime;
+ std::atomic<unsigned> publishes{0},applies{0};
+ runtime.start({&mouseModeObserveForeground,[&](bool on,const std::function<bool()>& valid){
+    ++applies;return Json{{"ok",!on&&valid()},{"on",on},{"stateKnown",true},{"controlAllowed",true},{"backend","ymcc"}};
+  },{},[&](const Json&){++publishes;},[](const Json&){return true;}},Mode::Off);
+ need(until([&]{return publishes.load()==1;}),"initial closed state is published once");
+ for(unsigned i=0;i<4;++i){
+  ++g_desktopMouseBoundary;++g_desktopMouseSafety;++ymcc::gameInventory::invalidation;
+  runtime.wake();
+  need(until([&]{return !runtime.state().value("pending",true);}),"closed worker settles an ordinary desktop wake");
+ }
+ need(publishes.load()==1&&applies.load()==1,"closed worker does not republish or repeat cleanup for unrelated desktop changes");
+ runtime.stop();
+ g_desktopMouseBackendSelected=false;
+ need(!mouseModeObserveForeground().desktopOnly,"closed standalone JoyXoff retains its own backend identity");
+ g_mousePolicyMode=prior;
+}
+
 static void applicationScopeCases(){
  auto observe=[&](const std::string& image,std::uint32_t pid=10,std::uint64_t created=100){
   g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(g_gameValveTarget));
@@ -626,6 +660,10 @@ int main(int argc,char** argv){try{
  if(argc!=1){
   if(argc!=3||std::string(argv[1])!="--selected")throw std::runtime_error("unknown-mouse-policy-selection");
   const std::string selection=argv[2],prefix="release-retry:";
+  if(selection=="desktop-off-observer"){
+   desktopOffObserverCases();
+   std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
+  }
   if(selection=="desktop-focus"){
    desktopFocusCases();
    desktopFocusGapCases();
@@ -646,7 +684,7 @@ int main(int argc,char** argv){try{
  Context desktop{1,10,100,true,false,false},windowed{2,20,200,false,false,false},full{3,20,200,false,false,false},ymcc{4,30,300,false,true,false},unknown{};
  windowed.game=full.game=true;windowed.identityKnown=full.identityKnown=true;windowed.foregroundImage=full.foregroundImage="c:/games/title.exe";
  need(decide(Mode::Auto,desktop).on,"confirmed-desktop-enable");need(!decide(Mode::Auto,windowed).on,"windowed-game-off");need(!decide(Mode::Auto,full).on,"fullscreen-game-off");need(!decide(Mode::Auto,ymcc).on,"ymcc-pauses-auto");need(!decide(Mode::Auto,unknown).on,"null-foreground-never-desktop");need(decide(Mode::On,full).on,"manual-on-ignores-game");need(!decide(Mode::Off,desktop).on,"manual-off-ignores-desktop");auto sd=desktop;sd.steam=true;need(!decide(Mode::On,sd).on,"sd-admission-before-manual-on");
- desktopPowerOfferCases();applicationScopeCases();
+ desktopPowerOfferCases();desktopOffObserverCases();applicationScopeCases();
  auto custom=desktop;custom.customRule=-1;
  need(!decide(Mode::Auto,custom).on,"custom-blacklist-overrides-desktop");
  need(!decide(Mode::On,custom).on,"manual-on-inherits-custom-blacklist");

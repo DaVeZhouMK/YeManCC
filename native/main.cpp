@@ -71736,6 +71736,12 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     using ymcc::desktopMouse::DeckState;
     const bool desktopOnly=g_desktopMouseBackendSelected.load(std::memory_order_acquire);
     const bool enabled=g_mousePolicy.current()!=Mode::Off;
+    // OFF needs ownership for cleanup, not the epochs that authorize output.
+    if(desktopOnly&&!enabled){
+        auto context=observeForeground(mouseModeSteamDeckBlocked(),false);
+        context.desktopOnly=true;
+        return context;
+    }
     const auto epochAtStart=g_desktopMouseBoundary.load(std::memory_order_acquire);
     const auto safetyAtStart=g_desktopMouseSafety.load(std::memory_order_acquire);
     const bool physicalDeck=desktopOnly&&desktopMousePhysicalDeck();
