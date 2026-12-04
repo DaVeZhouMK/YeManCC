@@ -97,7 +97,8 @@ try{
  result.nativeArtifacts=['fixture.cpp','fixture.exe'].map(file=>({path:'native/'+file,sha256:sha(fs.readFileSync(path.join(nativeOutput,file)))}));
  const mainSource=fs.readFileSync(path.join(repoRoot,'native/main.cpp'),'utf8');
  const begin=mainSource.indexOf('static const std::wstring DEFAULT_BACKGROUND_VIDEO_DIR ='),end=mainSource.indexOf('// Dynamic Steam media is a consumer');
- const clearStart=mainSource.indexOf('    ipc_on("background.clear", [](const json&) -> json {'),clearEnd=mainSource.indexOf('\n    });',clearStart);
+ const clearStart=mainSource.indexOf('    ipc_on("background.clear",'),clearEnd=mainSource.indexOf('\n    });',clearStart);
+ if(begin<0||end<=begin||clearStart<0||clearEnd<=clearStart)throw Error('BACKGROUND_NATIVE_SOURCE_REGION_MISSING');
  result.executedNativeRegions=[{path:'native/main.cpp',startLine:mainSource.slice(0,begin).split('\n').length,endLine:mainSource.slice(0,end).split('\n').length,sha256:sha(Buffer.from(mainSource.slice(begin,end))),functions:['default_background_state','background_state']},
   {path:'native/main.cpp',startLine:mainSource.slice(0,clearStart).split('\n').length,endLine:mainSource.slice(0,clearEnd).split('\n').length,sha256:sha(Buffer.from(mainSource.slice(clearStart,clearEnd))),functions:['ipc background.clear lambda']}];
  result.originalNative={status:native.exitCode===0&&!native.errorCode&&Number(match?.[1])>=12?'PASS':'FAIL',exitCode:native.exitCode,timedOut:native.timedOut,checks:Number(match?.[1]??0),scope:'behavioral-mock',actualConsumer:'reviewed derived wrapper reuses original default_background_selftest.mjs production C++ extraction and isolated behavior; current UI anchor and explicit SDK compiler environment',sourceContractOnly:['UI path text','optional native virtual-host mapping']};

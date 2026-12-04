@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { captureKeyFeedbackPopupActivation, feedbackOnChange, feedbackOnSwitch, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { topGamepadModal } from '@/gamepad/controlScope';
+import { focusGamepadElement } from '@/gamepad/focus';
+import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 // [AI:USER:SETTINGS] 外观、诊断日志、更新各按对应控件作用；导出日志→生成日志包，不代表问题已诊断或功能已验收。
 // 更新进度/安装结果与设置保存分别呈现；修改本项保留其他模块用户配置，具体持久化读 bridge/settingsRepository.ts。
 import DiagnosticLogPauseClearButton from '@/components/DiagnosticLogPauseClearButton.vue';
@@ -21,7 +24,7 @@ import { tdpDiagnosticDeliveryFailures, tdpDiagnosticDeliveryEvidence } from '@/
 import { frontendDiagnosticDeliveryFailures, frontendDiagnosticDeliveryEvidence } from '@/robust/frontendDiagnostics';
 import { getSharedPowerLifecycleDiagnostics } from '@/bridge/powerLifecycleState';
 import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
-import { ref, onMounted, onActivated, onDeactivated, onBeforeUnmount, computed, watch, defineAsyncComponent } from 'vue';
+import { ref, nextTick, onMounted, onActivated, onDeactivated, onBeforeUnmount, computed, watch, defineAsyncComponent } from 'vue';
 import Toggle from '@/components/Toggle.vue';
 import { radialTestingEnabled } from '@/radial/testingState';
 import { setRadialTestingPreference } from '@/radial/testing';
@@ -38,7 +41,7 @@ import {
   BACKGROUND_OPACITY_MIN,
   BACKGROUND_BLUR_MAX,
   BACKGROUND_BLUR_MIN,
-  backgroundGet,
+  backgroundReadSelection,
   backgroundInstall,
   backgroundClear,
   getBackgroundOpacity,
@@ -51,6 +54,7 @@ import {
   getBackgroundBlur,
   previewBackgroundBlur,
   setBackgroundBlur,
+  type BackgroundState,
 } from '@/bridge/background';
 import type { BackgroundPosition } from '@/bridge/backgroundPosition';
 import {
@@ -122,6 +126,7 @@ const backgroundFileLabel=ref('未选择背景文件'),backgroundPreviewUrl=ref(
 const theme = ref<ThemeName>(getTheme());
 const bgEnabled = ref(false);
 const bgBusy = ref(false);
+let backgroundSelector = '', backgroundReadRevision = 0;
 const bgKind = ref<'image' | 'video'>('image');
 const videoBatteryPause = ref(getUiSetting('videoBatteryPause'));
 const windowPlacement = ref(getUiSetting('windowPlacement'));
@@ -214,53 +219,75 @@ async function saveBlur(): Promise<void> {
   }
 }
 
-async function loadBackgroundState() {
-  const state = await backgroundGet().catch(() => null);
-  bgEnabled.value = Boolean(state?.enabled);
-  bgKind.value = state?.kind === 'video' ? 'video' : 'image';
-  backgroundFileLabel.value=state?.file?.split(/[\\/]/).pop() || '已选择背景';backgroundPreviewUrl.value=state?.enabled ? state.url || '' : '';
+function applyBackgroundSelection(state: BackgroundState) {
+  backgroundSelector = typeof state.selector === 'string' ? state.selector : '';
+  bgEnabled.value = state.enabled === true;
+  bgKind.value = state.kind === 'video' ? 'video' : 'image';
+  backgroundFileLabel.value = bgEnabled.value ? state.file?.split(/[\\/]/).pop() || '已选择背景' : '未选择背景文件';
+  backgroundPreviewUrl.value = bgEnabled.value ? state.url || '' : '';
 }
 
-async function chooseBackground() {
-  if (bgBusy.value) return;
+async function loadBackgroundState() {
+  const read = ++backgroundReadRevision;
+  const state = await backgroundReadSelection().catch(() => null);
+  if (read !== backgroundReadRevision) return;
+  if (state && typeof state.enabled === 'boolean') applyBackgroundSelection(state);
+  else backgroundSelector = '';
+}
+
+async function changeBackground(event: MouseEvent, clearing = false) {
+  if (bgBusy.value || (clearing && !bgEnabled.value)) return;
+  const target = event.currentTarget as HTMLElement;
+  const epoch = settingsFeedbackEpoch;
+  const current = () => settingsActive.value && settingsSection.value === 'appearance' && epoch === settingsFeedbackEpoch;
+  const ownsPresentation = () => {
+    const modal = topGamepadModal(document);
+    return current() && isUiVisible() && target.isConnected && target.getClientRects().length > 0 &&
+      getComputedStyle(target).visibility === 'visible' && (!modal || modal.contains(target));
+  };
+  if (!ownsPresentation()) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const expected = backgroundSelector;
+  ++backgroundReadRevision;
   bgBusy.value = true;
   errMsg.value = '';
   try {
-    const picked = await dialog.openFile([
-      { name: '背景文件', extensions: ['jpg', 'jpeg', 'png', 'mp4'] },
-    ]);
-    if (!picked) return;
-    const state = await backgroundInstall(picked);
-    backgroundFileLabel.value=(state.file || picked).split(/[\\/]/).pop() || '已选择背景';backgroundPreviewUrl.value=state.url || '';
-    bgKind.value = state.kind === 'video' ? 'video' : 'image';
-    bgEnabled.value = Boolean(state.enabled);
+    if (!expected) {
+      await loadBackgroundState();
+      if (current() && !backgroundSelector) errMsg.value = '当前壁纸状态未确认，请重试。';
+      return;
+    }
+    let state: BackgroundState;
+    if (clearing) {
+      state = await backgroundClear(expected);
+    } else {
+      const picked = await dialog.openFile([
+        { name: '背景文件', extensions: ['jpg', 'jpeg', 'png', 'mp4'] },
+      ]);
+      if (!picked || !ownsPresentation()) return;
+      state = await backgroundInstall(picked, expected);
+    }
+    if (typeof state?.selector !== 'string' || !state.selector || state.selector === expected ||
+        (clearing ? state.enabled !== false || state.url !== '' : state.enabled !== true || !state.file || !state.url ||
+          (state.kind !== 'image' && state.kind !== 'video'))) throw new Error('BACKGROUND_RECEIPT_UNKNOWN');
+    const fallback = clearing && document.activeElement === target ? target.parentElement?.querySelector('button') : null;
+    ++backgroundReadRevision;
+    applyBackgroundSelection(state);
     notifyBackgroundChanged(state);
+    if (origin && ownsPresentation()) sendKeyFeedback('DefaultOk', target, origin);
+    if (fallback) void nextTick(() => {
+      if (ownsPresentation() && (document.activeElement === target || document.activeElement === document.body)) {
+        focusGamepadElement(fallback);
+      }
+    });
   } catch (e) {
     const message = (e as Error).message;
-    if (message === 'BACKGROUND_SETTINGS_BUSY_CONFIRM') {
-      await loadBackgroundState();
-      errMsg.value = '壁纸已保存，但设置忙，暂未确认是否生效。';
-    } else {
-      errMsg.value = /^BACKGROUND_SETTINGS_BUSY_(RESERVE|COMMIT)$/.test(message)
-        ? '设置正在忙，原壁纸未更改，请稍后重试。'
-        : '壁纸设置失败：' + message;
-    }
-  } finally {
-    bgBusy.value = false;
-  }
-}
-
-async function clearBackground() {
-  if (bgBusy.value || !bgEnabled.value) return;
-  bgBusy.value = true;
-  errMsg.value = '';
-  try {
-    const state = await backgroundClear();
-    bgEnabled.value = false;
-    bgKind.value = 'image';backgroundPreviewUrl.value='';backgroundFileLabel.value='未选择背景文件';
-    notifyBackgroundChanged(state);
-  } catch (e) {
-    errMsg.value = '清除背景图片失败：' + (e as Error).message;
+    await loadBackgroundState();
+    if (!current()) return;
+    errMsg.value = message === 'BACKGROUND_SELECTION_CONFLICT' ? '壁纸已被其他操作更改，请核对后重试。'
+      : message === 'BACKGROUND_SETTINGS_BUSY_CONFIRM' || message === 'BACKGROUND_RECEIPT_UNKNOWN' ? '壁纸更新未确认，请核对当前壁纸。'
+      : /^BACKGROUND_SETTINGS_BUSY_(RESERVE|COMMIT)$/.test(message) ? '设置正在忙，原壁纸未更改，请稍后重试。'
+      : (clearing ? '清除背景失败：' : '壁纸设置失败：') + message;
   } finally {
     bgBusy.value = false;
   }
@@ -439,6 +466,12 @@ const settingsActive = ref(false);
 const settingsSection = ref('');
 let settingsFeedbackEpoch = 0;
 watch([settingsActive, settingsSection], () => { ++settingsFeedbackEpoch; }, { flush: 'sync' });
+
+watch(settingsActive, (active, _, onCleanup) => {
+  if (active) onCleanup(onUiVisibilityChange((state, source) => {
+    if (source !== 'initial' && !state.visible) ++settingsFeedbackEpoch;
+  }));
+}, { flush: 'sync' });
 
 watch(settingsActive, (active, _, onCleanup) => {
   if (!active) return;
@@ -1072,7 +1105,7 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
   <div class="wallpaper-preview-column"><BackgroundEffectPreview v-if="active" :opacity="bgOpacity / 100" :blur="bgBlur" :theme="theme" :media-url="backgroundPreviewUrl" :media-kind="bgKind" :position="bgPosition" @update:position="previewPosition" @change="savePosition" /></div>
   <div class="wallpaper-controls-column">
    <div class="background-choice-summary"><div class="background-source-line"><div><strong>{{bgEnabled?(bgKind==='video'?'视频背景':'图片背景'):'动态效果'}}</strong><span :title="backgroundFileLabel">{{bgEnabled?backgroundFileLabel:'未选择壁纸'}}</span></div></div></div>
-   <div class="background-actions"><button type="button" class="bg-icon-btn" :disabled="bgBusy" @click="chooseBackground"><InlineIcon name="edit"/>{{bgBusy?'处理中…':bgEnabled?'更换背景':'选择背景'}}</button><button type="button" class="bg-icon-btn danger" :disabled="bgBusy || !bgEnabled" @click="clearBackground"><InlineIcon name="trash"/>清除背景</button></div>
+   <div class="background-actions" :aria-busy="bgBusy"><button type="button" class="bg-icon-btn" data-key-feedback-own-cue @click="changeBackground($event)"><InlineIcon name="edit"/>{{bgBusy?'处理中…':bgEnabled?'更换背景':'选择背景'}}</button><button type="button" class="bg-icon-btn danger" data-key-feedback-own-cue :disabled="!bgEnabled" @click="changeBackground($event,true)"><InlineIcon name="trash"/>清除背景</button></div>
    <div class="background-tuning"><Slider :model-value="bgOpacity" label="背景可见度" unit="%" :min="bgOpacityMin" :max="bgOpacityMax" :step="1" :accelerate="false" :disabled="!backgroundControlEnabled" @update:model-value="previewOpacity" @commit="saveOpacity"/><Slider :model-value="bgBlur" label="背景模糊" unit="px" :min="bgBlurMin" :max="bgBlurMax" :step="1" :accelerate="false" :disabled="!backgroundControlEnabled" @update:model-value="previewBlur" @commit="saveBlur"/></div>
  </div>
  <div class="settings-option-list wallpaper-footer"><Toggle :model-value="videoBatteryPause" label="离电暂停视频" color="accent" :commit="onVideoBatteryPauseChange"/><Toggle :model-value="dynamicEnabled" label="跟随当前游戏背景" color="accent" :commit="onDynamicToggle"/></div>

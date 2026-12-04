@@ -3724,6 +3724,69 @@ async function displayTopologyFeedback(page,input,expected){
   assert.deepEqual({repeated,covered},{repeated:[],covered:[]});
 }
 
+async function wallpaperSelectionFeedback(page,input,expected){
+  const appearance=page.locator('[data-settings-section="appearance"]');
+  const diagnostics=page.locator('[data-settings-section="diagnostics"]');
+  const actions=page.locator('.background-actions');
+  const choose=actions.locator('button').first(), remove=actions.getByRole('button',{name:'清除背景'});
+  const idle=()=>actions.locator('xpath=self::*[@aria-busy="false"]').waitFor();
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const held=which=>page.waitForFunction(which=>!!window.__fixture.backgroundSelectionFeedback['release'+which],which);
+  const release=(which,value)=>page.evaluate(([which,value])=>window.__fixture.backgroundSelectionFeedback['release'+which](value),[which,value]);
+  const writes=()=>page.evaluate(()=>window.__fixture.backgroundSelectionFeedback.writes);
+  await actions.waitFor();await choose.focus();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await remove.evaluate(el=>el===document.activeElement),true);
+  assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+  assert.equal(await choose.evaluate(el=>el===document.activeElement),true);
+  assert.deepEqual(await input('confirm'),[],'Opening the picker is not a saved wallpaper');
+  await held('Pick');await release('Pick',null);await idle();
+  assert.deepEqual(await sounds(),[]);assert.deepEqual(await writes(),[]);
+
+  await choose.tap();await held('Pick');await diagnostics.tap();await appearance.tap();await clear();
+  await release('Pick','C:/fixture/late.png');await idle();
+  assert.deepEqual(await writes(),[],'A picked file from the old tab cannot start an install');
+  assert.deepEqual(await sounds(),[]);
+
+  await choose.tap();await held('Pick');
+  await page.evaluate(()=>{
+    window.dispatchEvent(new Event('ipc:window.minimized'));
+    window.dispatchEvent(new Event('ipc:window.restored'));
+  });
+  await release('Pick','C:/fixture/old-window.png');await idle();
+  assert.deepEqual(await writes(),[],'A picked file from before hide/restore cannot start an install');
+  assert.deepEqual(await sounds(),[]);
+
+  await choose.focus();assert.deepEqual(await input('confirm'),[]);await held('Pick');
+  await release('Pick','C:/fixture/new.png');await held('Write');assert.deepEqual(await sounds(),[]);
+  assert.deepEqual(await writes(),[{cmd:'background.install',source:'C:/fixture/new.png',expectedSelector:'initial'}]);
+  await release('Write','saved');await idle();assert.deepEqual(await sounds(),expected('DefaultOk'));
+
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await remove.evaluate(el=>el===document.activeElement),true);
+  assert.deepEqual(await input('confirm'),[]);await held('Write');
+  await page.evaluate(()=>Object.assign(window.__fixture.backgroundState,{selector:'external',file:'external.png'}));
+  await release('Write','saved');await idle();
+  await page.getByRole('alert').filter({hasText:'壁纸已被其他操作更改'}).waitFor();
+  await page.getByText('external.png',{exact:true}).waitFor();
+  assert.deepEqual(await sounds(),[]);assert.equal((await writes()).length,2);
+
+  await clear();await remove.press('Enter');await held('Write');await release('Write','malformed');await idle();
+  assert.deepEqual(await sounds(),[]);
+  assert.equal(await remove.isEnabled(),true,'Bad reply does not hide the still selected wallpaper');
+  await remove.focus();assert.deepEqual(await input('confirm'),[]);await held('Write');
+  assert.deepEqual((await writes()).at(-1),{cmd:'background.clear',expectedSelector:'external'});
+  await release('Write','saved');await idle();
+  assert.deepEqual(await sounds(),expected('DefaultOk'));assert.equal(await remove.isEnabled(),false);
+  assert.equal(await choose.evaluate(el=>el===document.activeElement),true,'Clearing the last wallpaper silently restores usable focus');
+
+  await choose.focus();assert.deepEqual(await input('confirm'),[]);await held('Pick');
+  await release('Pick','C:/fixture/covered.png');await held('Write');
+  await page.evaluate(()=>{const modal=document.createElement('div');modal.dataset.gpModal='';modal.style='position:fixed;inset:0';document.body.append(modal);});
+  await release('Write','saved');await idle();assert.deepEqual(await sounds(),[]);
+  assert.equal(await remove.isEnabled(),true,'Already submitted work keeps its real result under another modal');
+}
 async function wallpaperPositionFeedback(page,input,expected){
   await page.evaluate(()=>{
     const url='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" fill="#993600"/></svg>');
@@ -3809,7 +3872,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -3821,6 +3884,15 @@ try{
       const controller=route==='/button-mapping';
       const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:mode&&mode!=='simulation'?'dedicated':'global'});
       if(route==='/settings')params.set('settingsFeedback','1');
+      if(mode==='wallpaper-selection')await page.addInitScript(()=>{
+        let fixture;
+        Object.defineProperty(window,'__fixture',{configurable:true,get:()=>fixture,set:value=>{
+          fixture=value;
+          const url='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+          fixture.backgroundState={enabled:true,kind:'image',url,file:'existing.png',selector:'initial'};
+          fixture.backgroundSelectionFeedback={url,picks:0,writes:[]};
+        }});
+      });
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
       if(mode==='shortcuts'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
@@ -3874,6 +3946,7 @@ try{
         else if(route==='/steam')await (mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
         else if(mode==='calibration')await calibrationFeedback(page,input,expected);
         else if(mode==='wallpaper-position')await wallpaperPositionFeedback(page,input,expected);
+        else if(mode==='wallpaper-selection')await wallpaperSelectionFeedback(page,input,expected);
         else if(mode==='theme-covered')await themeSelectionFeedback(page,input,expected,true);
         else await (mode==='shortcuts'?shortcutEditorFeedback:route==='/rtss'?monitorEditorFeedback:route==='/settings'?settingsControlsFeedback:radialEditorFeedback)(page,input,expected);
         if(route==='/radial'){

@@ -24,19 +24,17 @@ if(!nativeOnly){
   // MP4. Keep the source contract tied to the load/choose/clear data flow.
   assert(settings.includes(':title="backgroundFileLabel"'));
   assert(settings.includes("{{bgEnabled?backgroundFileLabel:'未选择壁纸'}}"));
-  const uiFunction=name=>{const start=settings.indexOf('async function '+name+'(');assert(start>=0);const end=settings.indexOf('\n}',start);assert(end>start);return settings.slice(start,end+2);};
-  const load=uiFunction('loadBackgroundState'),choose=uiFunction('chooseBackground'),clear=uiFunction('clearBackground');
-  assert(load.includes('await backgroundGet()'));
-  assert(load.includes(String.raw`backgroundFileLabel.value=state?.file?.split(/[\\/]/).pop()`));
-  assert(choose.includes('const state = await backgroundInstall(picked);'));
-  assert(choose.includes(String.raw`backgroundFileLabel.value=(state.file || picked).split(/[\\/]/).pop()`));
-  assert(choose.includes('notifyBackgroundChanged(state);'));
-  assert(clear.includes('const state = await backgroundClear();'));
-  assert(clear.includes("backgroundFileLabel.value='未选择背景文件'"));
-  assert(clear.includes('notifyBackgroundChanged(state);'));
+  const uiFunction=name=>{const start=settings.indexOf('function '+name+'(');assert(start>=0);const end=settings.indexOf('\n}',start);assert(end>start);return settings.slice(start,end+2);};
+  const load=uiFunction('loadBackgroundState'), change=uiFunction('changeBackground'), apply=uiFunction('applyBackgroundSelection');
+  assert(load.includes('await backgroundReadSelection()')&&load.includes('applyBackgroundSelection(state)'));
+  assert(apply.includes(String.raw`state.file?.split(/[\\/]/).pop()`));
+  assert(apply.includes('未选择背景文件'));
+  assert(change.includes('await backgroundInstall(picked, expected)'));
+  assert(change.includes('await backgroundClear(expected)'));
+  assert(change.includes('notifyBackgroundChanged(state);'));
   assert(bridge.includes("invoke<BackgroundState>('background.get')"));
-  assert(bridge.includes("invoke<BackgroundState>('background.install', { source }"));
-  assert(bridge.includes("invoke<BackgroundState>('background.clear')"));
+  assert(bridge.includes("invoke<BackgroundState>('background.install', { source, expectedSelector }"));
+  assert(bridge.includes("invoke<BackgroundState>('background.clear', { expectedSelector })"));
 }
 assert(settings.includes('overflow-wrap: anywhere;'));
 const mapping = main.slice(main.indexOf('static bool configureUserAssetsHost('), main.indexOf('static std::wstring webViewFallbackMimeType('));
@@ -47,17 +45,26 @@ if(uiSourceOnly){console.log('PASS original background source guards: default pa
 
 function backgroundProductionFunction(name){const hits=[...main.matchAll(new RegExp('^static [^\\n]+ '+name+'\\(', 'gm'))].filter(m=>{const brace=main.indexOf('{',m.index),semi=main.indexOf(';',m.index);return brace>=0&&(semi<0||brace<semi);});if(hits.length!==1)throw Error('Missing/ambiguous background function '+name);const a=hits[0].index,b=main.indexOf('\n}',a);if(b<0)throw Error('Missing function end '+name);return main.slice(a,b+2);}
 
+function backgroundIpcBody(name) {
+  const start = main.indexOf('    ipc_on("' + name + '",');
+  assert(start >= 0, 'Missing background IPC ' + name);
+  const brace = main.indexOf('{', start);
+  const end = main.indexOf('\n    });', start);
+  assert(brace > start && end > brace, 'Missing background IPC body ' + name);
+  return main.slice(brace + 1, end);
+}
+
 let production = main.slice(main.indexOf('static const std::wstring DEFAULT_BACKGROUND_VIDEO_DIR ='), main.indexOf('// Dynamic Steam media is a consumer'));
 assert(production.includes('static json default_background_state()'));
-assert(production.includes('static json background_state()'));
+assert(production.includes('static json background_state('));
 if(main.includes('static bool backgroundAssetValid('))production=['startupParseJson','startupReadJsonFile'].map(backgroundProductionFunction).join('\n\n')+'\n'+production;
 production = production.replace(/static const std::wstring DEFAULT_BACKGROUND_VIDEO_DIR = [^;]+;/,
   'static const std::wstring DEFAULT_BACKGROUND_VIDEO_DIR = (fspath::current_path() / L"demo-mp4").wstring();');
-const clearStart = main.indexOf('    ipc_on("background.clear", [](const json&) -> json {');
-assert(clearStart >= 0);
-const clearEnd = main.indexOf('\n    });', clearStart);
-const clearBody = main.slice(main.indexOf('\n', clearStart) + 1, clearEnd);
-assert(clearBody.includes('json{{"disabled", true}}'));
+const clearBody = backgroundIpcBody('background.clear');
+const selectorStart = main.indexOf('class BackgroundSelectionConflict :');
+const selectorEnd = main.indexOf('template<class Operation>', selectorStart);
+assert(selectorStart >= 0 && selectorEnd > selectorStart, 'Missing background selection transaction');
+production += '\n' + main.slice(selectorStart, selectorEnd);
 const fixture = String.raw`
 #define NOMINMAX
 #include <windows.h>
@@ -65,6 +72,7 @@ const fixture = String.raw`
 #include <set>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -78,7 +86,9 @@ static std::mutex g_backgroundMtx;
 static std::string W2U(const std::wstring& value) { return std::string(value.begin(), value.end()); }
 static std::wstring U2W(const std::string& value) { return std::wstring(value.begin(), value.end()); }
 static json ymSettingsSection(const char*) { return settings; }
-static bool ymSettingsPatchSection(const char*, const json& patch) {
+static bool ymSettingsPatchSection(const char*, const json& patch,
+                                   const std::function<bool(const json&)>& admit = nullptr) {
+    if (admit && !admit(settings)) return false;
     ++writes;
     for (auto it = patch.begin(); it != patch.end(); ++it) settings[it.key()] = it.value();
     return true;
@@ -88,7 +98,7 @@ static std::wstring background_config_path() { return background_assets_dir() + 
 static bool fixtureDeleteFileW(const wchar_t* path) { std::error_code ec; return fspath::remove(path, ec); }
 #define DeleteFileW fixtureDeleteFileW
 //__PRODUCTION__
-static json clear_background() {
+static json clear_background(const json& a = json::object()) {
 //__CLEAR_BODY__
 }
 static int passed = 0;
@@ -157,11 +167,10 @@ console.log(nativeOnly?'PASS original12 native checks; legacy UI label assertion
 // and its setup remain unchanged; an owned runner compiles only this selection.
 function generateConfigStorm(){
 
- const names=['startupParseJson','startupReadJsonFile','backgroundAssetValid','default_background_state','background_state'].filter(n=>new RegExp('^static [^\\n]+ '+n+'\\(','m').test(main));
+ const names=['startupParseJson','startupReadJsonFile','backgroundAssetValid','default_background_state','backgroundReadSelection','backgroundSelectionStamp','background_state'].filter(n=>new RegExp('^static [^\\n]+ '+n+'\\(','m').test(main));
  const txStart=main.indexOf('// BEGIN YMCC_STATIC_BACKGROUND_TRANSACTION'),txEnd=main.indexOf('// END YMCC_STATIC_BACKGROUND_TRANSACTION',txStart);
  const transaction=txStart>=0&&txEnd>txStart?main.slice(txStart,txEnd+'// END YMCC_STATIC_BACKGROUND_TRANSACTION'.length):'';
- const ipcBody=name=>{const a=main.indexOf('    ipc_on("'+name+'",');if(a<0)throw Error('Missing background IPC '+name);const b=main.indexOf('\n    });',a);if(b<0)throw Error('Missing background IPC end');return main.slice(main.indexOf('{',a)+1,b);};
- const installBody=ipcBody('background.install'),clearBody=ipcBody('background.clear');
+ const installBody=backgroundIpcBody('background.install'),clearBody=backgroundIpcBody('background.clear');
  const cpp=String.raw`#define NOMINMAX
 #include <windows.h>
 #include <atomic>
@@ -204,7 +213,7 @@ static json ymSettingsReadSnapshot(const std::string&,const std::wstring& path){
  if(backup&&settingsBackup.is_null())return {{"stamp","missing"},{"content",""}};
  return {{"stamp",backup?"owned-backup":"owned-main"},{"content",(backup?settingsBackup:fixtureRootDocument()).dump()}};
 }
-static bool ymSettingsPatchSection(const char*,const json& patch){SettingsFileGuard lock;++settingsWriteCalls;if(settingsWriteMode==1)return false;if(settingsWriteMode==3)throw std::runtime_error("owned settings IO failure");if(settingsWriteMode==4)return true;settingsBackup=fixtureRootDocument();for(const auto& [key,value]:patch.items())settings[key]=value;return settingsWriteMode!=2;}
+static bool ymSettingsPatchSection(const char*,const json& patch,const std::function<bool(const json&)>& admit=nullptr){SettingsFileGuard lock;if(admit&&!admit(settings))return false;++settingsWriteCalls;if(settingsWriteMode==1)return false;if(settingsWriteMode==3)throw std::runtime_error("owned settings IO failure");if(settingsWriteMode==4)return true;settingsBackup=fixtureRootDocument();for(const auto& [key,value]:patch.items())settings[key]=value;return settingsWriteMode!=2;}
 static std::wstring mediaConflictPath;
 static bool mediaMoveConflict=false,corruptMediaWrite=false,corruptSlotRecord=false;
 static BOOL fixtureBackgroundMove(LPCWSTR source,LPCWSTR target,DWORD flags){
@@ -298,6 +307,9 @@ int wmain(int argc,wchar_t** argv){try{
  check("background install Windows selector aliases retain selected owned media",[&](const auto& dir){const auto source=installSource(dir,newPng);const auto first=installFile(source);const auto original=settings["asset"];auto upper=first["file"].template get<std::string>();std::transform(upper.begin(),upper.end(),upper.begin(),::toupper);const auto file=first["file"].template get<std::string>();settingsBackup=json();settingsWriteMode=1;for(const auto& alias:std::vector<std::string>{upper,file+".",file+" "}){settings["asset"]=original;settings["asset"]["file"]=alias;need(background_state()["enabled"]==true&&assetBytes(background_state())==newPng,"fixture alias did not select the actual Windows media");for(int i=0;i<4;i++)expectRefusal(source);need(assetBytes(first)==newPng&&background_state()["enabled"]==true,"Windows selector alias authorized deletion of selected media");}settings["asset"]=original;settingsWriteMode=0;need(assetBytes(installFile(source))==newPng,"explicit canonical selector retry did not recover");});
  check("background install slot record extensions survive known owner reuse",[&](const auto& dir){const auto source=installSource(dir,newPng);installFile(source);const auto file=fspath::path(assetRoot)/L".ymcc-static-background-slot0.json";auto record=json::parse(bytes(file));record["extension"]={{"keep",17}};put(file,record.dump());settings["asset"]=good;settingsBackup=json();installFile(source);need(json::parse(bytes(file))["extension"]==record["extension"],"slot reuse discarded unknown record extension");});
  check("background clear throwing port preserves media and permits explicit retry",[&](const auto&){settings["asset"]=good;put(fspath::path(assetRoot)/L"background.png",oldPng);settingsWriteMode=3;bool refused=false;try{fixtureClearBackground(json::object());}catch(...){refused=true;}need(refused&&settings["asset"]==good&&bytes(fspath::path(assetRoot)/L"background.png")==oldPng,"throwing clear deleted selected media");settingsWriteMode=0;need(off(fixtureClearBackground(json::object())),"explicit clear retry failed");});
+ check("background clear refuses stale selector and preserves unrelated settings",[&](const auto&){settings["asset"]=good;const json expect={{"expectedSelector",background_state(true).at("selector")}};settings["asset"]["stamp"]=72;settings["blur"]=9;bool refused=false;try{fixtureClearBackground(expect);}catch(const BackgroundSelectionConflict&){refused=true;}need(refused&&settingsWriteCalls==0&&settings["asset"]["stamp"]==72&&settings["blur"]==9,"conflict changed config");const auto result=fixtureClearBackground({{"expectedSelector",background_state(true).at("selector")}});need(off(result)&&result.contains("selector")&&settings["blur"]==9&&settingsWriteCalls==1,"independent preference blocked clear");});
+ check("background clear rejects silent success with wrong selector",[&](const auto&){settings["asset"]=good;const json expect={{"expectedSelector",background_state(true).at("selector")}};settingsWriteMode=4;bool refused=false;try{fixtureClearBackground(expect);}catch(...){refused=true;}need(refused&&settings["asset"]==good,"unconfirmed write claimed success");});
+ check("background install protects a changed legacy selection",[&](const auto& dir){put(background_config_path(),good.dump());const auto expected=background_state(true).at("selector");auto alternate=good;alternate["stamp"]=72;put(background_config_path(),alternate.dump());const auto source=installSource(dir,newPng);bool refused=false;try{fixtureInstallBackground({{"source",W2U(source.wstring())},{"expectedSelector",expected}});}catch(const BackgroundSelectionConflict&){refused=true;}need(refused&&settingsWriteCalls==0&&managedFiles()==0&&background_state(true).at("selector")!=expected,"stale legacy choice changed state or left a candidate");const auto result=fixtureInstallBackground({{"source",W2U(source.wstring())},{"expectedSelector",background_state(true).at("selector")}});need(result["enabled"]==true&&result.contains("selector")&&assetBytes(result)==newPng,"current selection could not install");});
 
 `:'')+String.raw`
  if(cases.empty()||(!selected.empty()&&selected!="@install"&&cases.size()!=1))return 3;unsigned failed=0;for(const auto& c:cases)if(!c["ok"].get<bool>())++failed;std::cout<<json{{"cases",cases},{"passed",cases.size()-failed},{"failed",failed}}.dump(2);return failed?1:0;

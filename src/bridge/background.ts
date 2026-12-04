@@ -8,6 +8,7 @@ export type BackgroundKind = 'image' | 'video';
 
 export interface MediaPlayback {start:number;end:number;fit:'cover'|'contain';startMode?:'random'|'from-start';}
 export interface BackgroundState {
+  selector?: string;
   mediaKey?:string;
   mediaReadEpoch?:number;
   mediaAssetId?:string;
@@ -66,11 +67,12 @@ function normalizeBackgroundBlur(value: number): number {
 }
 
 export const backgroundGet = () => invoke<BackgroundState>('background.get');
+export const backgroundReadSelection = () => invoke<BackgroundState>('background.get', { withSelector: true });
 
-export const backgroundInstall = (source: string) =>
-  invoke<BackgroundState>('background.install', { source }, { timeoutMs: 30000 });
+export const backgroundInstall = (source: string, expectedSelector: string) =>
+  invoke<BackgroundState>('background.install', { source, expectedSelector }, { timeoutMs: 30000 });
 
-export const backgroundClear = () => invoke<BackgroundState>('background.clear');
+export const backgroundClear = (expectedSelector: string) => invoke<BackgroundState>('background.clear', { expectedSelector });
 
 export const dynamicBackgroundGet = () => invoke<DynamicBackgroundState>('dynamicBackground.get');
 

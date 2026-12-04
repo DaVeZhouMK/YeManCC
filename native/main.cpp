@@ -4906,7 +4906,8 @@ static void gestureSummonRefresh(bool force) {
     g_gestureSummon.refresh(g_hwnd, enabled, left, force);
     ipc_emit("window.gestureSummonStatus", gestureSummonStatus());
 }
-static bool ymSettingsPatchSection(const char* section, const json& patch) {
+static bool ymSettingsPatchSection(const char* section, const json& patch,
+                                   const std::function<bool(const json&)>& admit = nullptr) {
     SettingsFileGuard guard;
     const auto raw = ymSettingsReadRaw(YM_SETTINGS_FILE);
     const auto all = ymSettingsReadUnlocked();
@@ -4914,6 +4915,7 @@ static bool ymSettingsPatchSection(const char* section, const json& patch) {
     auto it = all.find(section);
     auto current = it != all.end() && it->is_object() ? *it : json::object();
     if (!current.is_object()) current = json::object();
+    if (admit && !admit(current)) return false;
     if (patch.is_object()) {
         for (auto it = patch.begin(); it != patch.end(); ++it) current[it.key()] = it.value();
     }
@@ -85357,32 +85359,52 @@ static bool backgroundAssetValid(const json& cfg) noexcept {
     } catch (...) { return false; }
 }
 
-static json background_state() {
+static bool backgroundReadSelection(const json& section, json& asset, const char*& owner) {
+    if (!section.is_object()) return false;
+    asset = section.contains("asset") ? section["asset"] : json::object();
+    if (!asset.is_object()) return false;
+    owner = "unified";
+    if (asset.empty()) {
+        bool missing = false;
+        if (!startupReadJsonFile(background_config_path(), asset, missing)) {
+            owner = "factory";
+            asset = json::object();
+            return missing;
+        }
+        owner = "legacy";
+    }
+    return backgroundAssetValid(asset);
+}
+static std::string backgroundSelectionStamp(const char* owner, const json& asset) {
+    auto stamp = json::array({owner, asset}).dump();
+    return stamp.size() <= 8192 ? stamp : std::string{};
+}
+static json background_state(bool withSelector = false) {
     const json disabled{{"enabled", false}, {"kind", "image"}, {"url", ""}};
     try {
         const auto section = ymSettingsSection("background");
-        if (!section.is_object()) return disabled;
-        json cfg = json::object();
-        if (section.contains("asset")) {
-            cfg = section["asset"];
-            if (!cfg.is_object()) return disabled;
-        }
-        if (cfg.empty()) {
-            bool missing = false;
-            if (!startupReadJsonFile(background_config_path(), cfg, missing))
-                return missing ? default_background_state() : disabled;
-        }
-        if (!backgroundAssetValid(cfg) || cfg.value("disabled", false)) return disabled;
+        json cfg;
+        const char* owner = nullptr;
+        if (!backgroundReadSelection(section, cfg, owner)) return disabled;
+        const auto reply = [&](json state) {
+            if (withSelector) {
+                auto stamp = backgroundSelectionStamp(owner, cfg);
+                if (!stamp.empty()) state["selector"] = std::move(stamp);
+            }
+            return state;
+        };
+        if (std::string_view(owner) == "factory") return reply(default_background_state());
+        if (cfg.value("disabled", false)) return reply(disabled);
         const auto file = cfg["file"].get<std::string>();
         const auto path = background_assets_dir() + L"\\" + U2W(file);
         std::error_code ec;
-        if (!fspath::is_regular_file(path, ec) || ec) return disabled;
+        if (!fspath::is_regular_file(path, ec) || ec) return reply(disabled);
         const auto stamp = cfg.value("stamp", uint64_t{0});
         const auto kind = cfg.value("kind", file == "background.mp4" ? std::string{"video"} : std::string{"image"});
-        return {
+        return reply({
             {"enabled", true}, {"kind", kind}, {"file", file},
             {"url", "https://user-assets.localhost/" + file + "?v=" + std::to_string(stamp)}
-        };
+        });
     } catch (...) { return disabled; }
 }
 
@@ -85620,6 +85642,28 @@ static bool backgroundStaticConfirm(const json& expected) {
     const auto& section=document["background"];
     return section.contains("asset")&&section["asset"]==expected;
 }
+class BackgroundSelectionConflict : public std::runtime_error {
+public:
+    BackgroundSelectionConflict() : std::runtime_error("BACKGROUND_SELECTION_CONFLICT") {}
+};
+static const std::string* backgroundExpectedSelection(const json& args) {
+    if (!args.contains("expectedSelector")) return nullptr;
+    if (!args["expectedSelector"].is_string()) throw BackgroundSelectionConflict();
+    const auto& expected = args["expectedSelector"].get_ref<const std::string&>();
+    if (expected.empty() || expected.size() > 8192) throw BackgroundSelectionConflict();
+    return &expected;
+}
+static bool backgroundWriteSelection(const json& asset, const std::string* expected) {
+    const auto patch = json{{"asset", asset}};
+    if (!expected) return ymSettingsPatchSection("background", patch);
+    return ymSettingsPatchSection("background", patch, [&](const json& section) {
+        json current;
+        const char* owner = nullptr;
+        if (!backgroundReadSelection(section, current, owner) || backgroundSelectionStamp(owner, current) != *expected)
+            throw BackgroundSelectionConflict();
+        return true;
+    });
+}
 template<class Operation>
 static decltype(auto) backgroundStaticWithSettingsRetry(const char* busyError, Operation&& operation) {
     // Only a guard acquisition timeout is safe to replay, before any settings IO.
@@ -85630,6 +85674,7 @@ static decltype(auto) backgroundStaticWithSettingsRetry(const char* busyError, O
     }
 }
 static json backgroundInstallStaticAsset(const json& args) {
+    const auto expected = backgroundExpectedSelection(args);
     const auto source=U2W(args.value("source",std::string{}));
     if(source.empty())throw std::runtime_error("Background image not found");
     auto extension=fspath::path(source).extension().wstring();std::transform(extension.begin(),extension.end(),extension.begin(),::towlower);
@@ -85663,14 +85708,21 @@ static json backgroundInstallStaticAsset(const json& args) {
     // Keep the immutable candidate; the next proven-reference GC can reclaim it.
     candidate.preserve=true;
     const json asset={{"file",candidate.record["file"]},{"kind",video?"video":"image"},{"stamp",GetTickCount64()}};
-    if(!backgroundStaticWithSettingsRetry("BACKGROUND_SETTINGS_BUSY_COMMIT", [&] {
-        return ymSettingsPatchSection("background",json{{"asset",asset}});
-    }))throw std::runtime_error("Failed to write background config");
+    try {
+        if(!backgroundStaticWithSettingsRetry("BACKGROUND_SETTINGS_BUSY_COMMIT", [&] {
+            return backgroundWriteSelection(asset, expected);
+        }))throw std::runtime_error("Failed to write background config");
+    } catch (const BackgroundSelectionConflict&) {
+        candidate.preserve=false; // Admission refused before any selector write.
+        throw;
+    }
     if(!backgroundStaticWithSettingsRetry("BACKGROUND_SETTINGS_BUSY_CONFIRM", [&] {
         return backgroundStaticConfirm(asset);
     }))throw std::runtime_error("Background selector was not confirmed after commit");
-    const auto state=background_state();
-    if(!state.value("enabled",false)||state.value("file",std::string{})!=asset["file"].get<std::string>())throw std::runtime_error("Background selection changed after commit");
+    const auto state=background_state(expected != nullptr);
+    if(!state.value("enabled",false)||state.value("file",std::string{})!=asset["file"].get<std::string>()||
+       (expected&&state.value("selector",std::string{})!=backgroundSelectionStamp("unified",asset)))
+        throw std::runtime_error("Background selection changed after commit");
     return state;
 }
 // END YMCC_STATIC_BACKGROUND_TRANSACTION
@@ -85686,21 +85738,26 @@ static void reg_background() {
     ymcc::media::steamDemand::setForegroundReader([]{return steamWallpaperForegroundRead();});
     steamWallpaperForegroundPreference(true);
     ipc_on("gameMedia.steamForeground",[](const json&)->json{return ymcc::media::steamDemand::foreground();});
-    ipc_on("background.get", [](const json&) -> json {
+    ipc_on("background.get", [](const json& a) -> json {
         std::lock_guard<std::mutex> lock(g_backgroundMtx);
-        return background_state();
+        return background_state(a.value("withSelector", false));
     });
     ipc_on("background.install", [](const json& a) -> json {
         std::lock_guard<std::mutex> lock(g_backgroundMtx);
         return backgroundInstallStaticAsset(a);
     });
-    ipc_on("background.clear", [](const json&) -> json {
+    ipc_on("background.clear", [](const json& a) -> json {
         std::lock_guard<std::mutex> lock(g_backgroundMtx);
-        if (!ymSettingsPatchSection("background", json{{"asset", json{{"disabled", true}}}}))
+        const auto expected = backgroundExpectedSelection(a);
+        const json disabled{{"disabled", true}};
+        if (!backgroundWriteSelection(disabled, expected))
             throw std::runtime_error("Failed to clear background config");
         // Backups may still reference any old media. Clearing selects disabled;
         // a later proven slot transaction owns collection, never this handler.
-        return background_state();
+        auto state = background_state(expected != nullptr);
+        if (expected && state.value("selector", std::string{}) != backgroundSelectionStamp("unified", disabled))
+            throw std::runtime_error("Background selection changed after commit");
+        return state;
     });
 
     ipc_on("gameMedia.watch", [](const json& a) -> json {

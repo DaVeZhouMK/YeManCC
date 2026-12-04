@@ -389,7 +389,15 @@ export async function invoke(cmd:string,args:any={}){
   if(mode!=='mismatch')settingsFeedback.running=!settingsFeedback.running;
   return {ok:mode!=='fail',exists:true,known:mode!=='unknown',running:settingsFeedback.running};
  }
- if(cmd==='background.get')return fixture().backgroundState||{enabled:false,url:''};
+ if(cmd==='background.get'){
+  const state=fixture().backgroundState||{enabled:false,url:''};
+  return args?.withSelector?{...state,selector:state.selector||'memory-background-initial'}:state;
+ }
+ if(cmd==='dialog.openFile'&&fixture().backgroundSelectionFeedback){
+  const memory=fixture().backgroundSelectionFeedback;
+  memory.picks++;
+  return new Promise(resolve=>{memory.releasePick=(value:string|null)=>{delete memory.releasePick;resolve(value);};});
+ }
  if(cmd==='dialog.openFile'&&fixture().monitorUnderlayPicker){
   fixture().monitorUnderlayPicker.opens++;
   return fixture().monitorUnderlayPicker.png?'C:/fixture/monitor.png':null;
@@ -424,8 +432,23 @@ export async function invoke(cmd:string,args:any={}){
   m.saved=args.mode;
   return {mode:m.saved};
  }
- if(cmd==='background.install'){fixture().backgroundState=fixture().selectedBackgroundState||{enabled:true,kind:'image',file:args.source,url:''};return fixture().backgroundState;}
- if(cmd==='background.clear'){fixture().backgroundState={enabled:false,url:''};return fixture().backgroundState;}
+ if((cmd==='background.install'||cmd==='background.clear')&&fixture().backgroundSelectionFeedback){
+  const f=fixture(), memory=f.backgroundSelectionFeedback;
+  memory.writes.push({cmd,...structuredClone(args)});
+  const result=await new Promise(resolve=>{memory.releaseWrite=(answer:string)=>{delete memory.releaseWrite;resolve(answer);};});
+  if(args.expectedSelector!==f.backgroundState.selector)throw Error('BACKGROUND_SELECTION_CONFLICT');
+  if(result==='malformed')return {enabled:cmd==='background.install',url:''};
+  const selector='selection-'+memory.writes.length;
+  f.backgroundState=cmd==='background.clear'?{enabled:false,url:'',selector}:{enabled:true,kind:'image',file:'verified.png',url:memory.url,selector};
+  return structuredClone(f.backgroundState);
+ }
+ if(cmd==='background.install'||cmd==='background.clear'){
+  const f=fixture();
+  if(args?.expectedSelector&&args.expectedSelector!==(f.backgroundState?.selector||'memory-background-initial'))throw Error('BACKGROUND_SELECTION_CONFLICT');
+  const state=cmd==='background.install'?{enabled:true,kind:'image',file:args.source,url:'',...f.selectedBackgroundState}:{enabled:false,url:''};
+  f.backgroundSelectionSerial=(f.backgroundSelectionSerial||0)+1;
+  return f.backgroundState={...state,selector:'memory-background-'+f.backgroundSelectionSerial};
+ }
  if(cmd==='settings.location')return {directory:'G:\\YMCC-H5-Memory',file:'G:\\YMCC-H5-Memory\\yeman-settings.json',backup:'G:\\YMCC-H5-Memory\\yeman-settings.json.bak'};
  if(cmd==='settings.read')return {stamp:String(stamp),unchanged:false,content:files.get(args.path)||JSON.stringify({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:fixture().navigationShortcuts||[]}},outputTarget:{persona:'steamdeck',buttonMappingEnabled:true,gyroEnabled:true},gyroMotion:{enabled:true}},rtss:{monitorOutput:{enabled:true,output:'ymcc'}}})};
  if(cmd==='settings.write'){
