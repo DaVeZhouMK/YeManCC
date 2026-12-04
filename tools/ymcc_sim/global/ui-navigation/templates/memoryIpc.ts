@@ -347,7 +347,7 @@ export async function invoke(cmd:string,args:any={}){
   const state=ccd.reply;
   if(state==='reject')return {ok:false,error:'fixture CCD rejection'};
   ccd.mode=args.mode;
-  return {ok:true,mode:args.mode,requestId:'fixture-'+ccd.writes.length,generation:ccd.writes.length,operation:'process_affinity',effectScope:'fixture',mechanism:'SetProcessAffinityMask',physicalCcdPowerOff:false,targetMask:'0xf',accepted:true,applicationState:state,applied:state==='applied',affected:{attempted:1,verified:state==='applied'?1:0,openFailed:0,setFailed:0,verifyFailed:0}};
+  return {ok:true,mode:ccd.receiptMode??args.mode,requestId:'fixture-'+ccd.writes.length,generation:ccd.writes.length,operation:'process_affinity',effectScope:'fixture',mechanism:'SetProcessAffinityMask',physicalCcdPowerOff:false,targetMask:'0xf',accepted:true,applicationState:state,applied:state==='applied',affected:{attempted:1,verified:state==='applied'?1:0,openFailed:0,setFailed:0,verifyFailed:0}};
  }
  if(gyroCommandFixture.armed&&Object.hasOwn(gyroCommandFixture.responses,cmd)){
   gyroCommandFixture.calls.push(cmd);

@@ -2193,6 +2193,86 @@ async function performanceChoiceConflicts(page,input,expected){
   assert.deepEqual(final.frames.ac,initial.frames.ac);
   assert.equal(final.writes.length,initial.writes.length+3);
 }
+async function settingsCcdFeedback(page,input,expected){
+  const device=page.locator('[data-settings-section="device"]'),appearance=page.locator('[data-settings-section="appearance"]');
+  const card=page.locator('[data-cpu-setting="ccd"]'),range=card.getByRole('button',{name:'CCD 调度范围'});
+  const apply=card.locator('[data-cpu-apply="ccd"]'),cancel=card.getByRole('button',{name:'取消',exact:true});
+  const status=card.getByRole('status');
+  const state=patch=>page.evaluate(patch=>Object.assign(window.__fixture.ccdFeedback,patch),patch);
+  const writes=()=>page.evaluate(()=>window.__fixture.ccdFeedback.writes.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const held=()=>page.waitForFunction(()=>typeof window.__fixture.ccdFeedback.release==='function');
+  const release=()=>page.evaluate(()=>{const f=window.__fixture.ccdFeedback;f.hold=false;const done=f.release;delete f.release;done();});
+  const focused=control=>control.evaluate(el=>el===document.activeElement);
+  const choose=async(mode)=>{
+    await range.tap();await clear();await page.getByRole('option',{name:new RegExp('CCD · '+mode)}).tap();
+    await page.getByRole('listbox').waitFor({state:'hidden'});
+  };
+  const reachApply=async()=>{
+    await range.focus();assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+    assert.ok(await focused(apply));
+  };
+  await device.tap();await card.waitFor();
+  await choose(1);await reachApply();await state({hold:true,reply:'pending'});
+  assert.deepEqual(await input('confirm'),[],'A must wait for the CCD receipt');
+  await held();assert.ok(await apply.isDisabled());
+  await apply.evaluate(el=>el.dispatchEvent(new MouseEvent('click',{bubbles:true})));
+  assert.deepEqual(await writes(),[1]);
+  await release();await status.filter({hasText:'首轮目标尚未全部确认'}).waitFor();assert.deepEqual(await sounds(),[]);
+  await state({reply:'applied'});await clear();await apply.tap();
+  await status.filter({hasText:'首轮目标已回读'}).waitFor();assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.ok(await apply.isDisabled());assert.deepEqual(await writes(),[1,1]);
+
+  await choose(1);assert.deepEqual(await sounds(),[]);
+  await choose(2);assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await reachApply();assert.deepEqual(await input('nav-right'),expected('BasicNav'));assert.ok(await focused(cancel));
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));assert.match(await range.innerText(),/CCD · 1/);
+  await choose(2);await clear();await cancel.tap();assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await choose(2);await range.focus();
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await page.getByRole('listbox').waitFor({state:'visible'});
+  assert.deepEqual(await input('back'),expected('DefaultOk'));
+  await page.getByRole('listbox').waitFor({state:'hidden'});
+  assert.match(await range.innerText(),/CCD · 2/,'The first B belongs to the open dropdown');
+  await cancel.focus();assert.ok(await focused(cancel));
+  assert.deepEqual(await input('back'),expected('BasicNav'));
+  assert.ok(await focused(range),'CCD must handle a dirty B before the parent section');
+  assert.match(await range.innerText(),/CCD · 1/);
+  assert.deepEqual(await input('back'),expected('BasicNav'));
+  assert.ok(await focused(device),'The next B returns to the section');
+  assert.ok(await cancel.isDisabled());assert.deepEqual(await writes(),[1,1]);
+
+  for(const [kind,reply] of [['rejected','reject'],['mismatched','applied'],['covered','applied'],['dropdown','applied'],['stale','applied'],['inactive','applied'],['success','applied']]){
+    await appearance.tap();await card.waitFor({state:'detached'});
+    await state({mode:1,hold:true,reply,receiptMode:kind==='mismatched'?1:undefined});
+    await device.tap();await card.waitFor();await choose(2);await reachApply();
+    assert.deepEqual(await input('confirm',kind==='stale'?[2,2,9]:undefined),[]);
+    await held();
+    if(kind==='covered')await page.evaluate(()=>{
+      const overlay=document.createElement('div');overlay.id='ccd-feedback-cover';overlay.dataset.gpModal='';
+      overlay.style.cssText='position:fixed;inset:0;z-index:99999';overlay.append(document.createElement('button'));document.body.append(overlay);
+    });
+    const soundLevel=page.getByRole('button',{name:'声音强度'});
+    if(kind==='dropdown'){
+      await soundLevel.tap();await page.getByRole('listbox').waitFor({state:'visible'});await clear();
+    }
+    if(kind==='inactive'){await appearance.tap();await card.waitFor({state:'detached'});await clear();}
+    await release();
+    if(kind==='rejected'||kind==='mismatched'){
+      await card.getByRole('alert').waitFor();assert.match(await status.innerText(),/上次请求：CCD · 1/);
+      assert.match(await range.innerText(),/CCD · 2/);
+    }else if(kind!=='inactive')await status.filter({hasText:'首轮目标已回读'}).waitFor();
+    else await page.waitForFunction(()=>window.__fixture.ccdFeedback.mode===2);
+    assert.deepEqual(await sounds(),kind==='success'?expected('DefaultOk'):[],kind);
+    if(kind==='covered')await page.locator('#ccd-feedback-cover').evaluate(el=>el.remove());
+    if(kind==='dropdown'){
+      await soundLevel.tap();await page.getByRole('listbox').waitFor({state:'hidden'});
+      assert.deepEqual(await sounds(),[],'Closing another dropdown must not replay a CCD confirmation');
+    }
+  }
+  assert.deepEqual(await writes(),[1,1,2,2,2,2,2,2,2]);
+}
 async function performanceCcdFeedback(page,input,expected){
   const ccd=page.getByRole('button',{name:'CCD 调度',exact:true});
   const menu=page.locator('[role=listbox]:not([inert])');
@@ -5850,7 +5930,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning']];
+  const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning'],['/settings','ccd-settings']];
   for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','shortcut-editor-draft'],['/button-mapping','shortcut-card-sync'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-transport'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
@@ -5943,7 +6023,7 @@ try{
       });
       if(mode?.startsWith('choices'))params.set('controllerScope','global');
       if(mode==='calibration')params.set('controllerScope','global');
-      if(mode==='choices-ccd'){
+      if(mode==='choices-ccd'||mode==='ccd-settings'){
         params.set('device','uniform');
         await page.addInitScript(()=>{
           let fixture;
@@ -6027,6 +6107,7 @@ try{
         else if(mode==='appearance-preferences')await appearancePreferenceFeedback(page,input,expected);
         else if(mode==='appearance-tuning')await appearanceTuningFeedback(page,input,expected,power);
         else if(mode==='device-actions')await deviceActionFeedback(page,input,expected);
+        else if(mode==='ccd-settings')await settingsCcdFeedback(page,input,expected);
         else if(mode==='undervolt-actions')await undervoltActionFeedback(page,input,expected,route==='/settings');
         else if(mode==='wallpaper-position')await wallpaperPositionFeedback(page,input,expected);
         else if(mode==='wallpaper-selection')await wallpaperSelectionFeedback(page,input,expected);
