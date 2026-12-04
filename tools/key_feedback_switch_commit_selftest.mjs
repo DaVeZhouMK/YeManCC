@@ -345,9 +345,16 @@ const Nav=()=>h('div',{'data-gp-scope':'feedback-test'},[
 const KeyboardPage=()=>h(Keyboard,{actionId:'keyboard.letter',code:'KeyA',onSelect:(_id,code)=>f.selectedKeys.push(code)});
 const outputMounted=ref(true);
 f.leaveOutput=async()=>{outputMounted.value=false;await nextTick();};
-const outputRule=newControllerShortcutRule('fixture',query.has('chooser')?'window.summon':'keyboard.letter');
-if(!query.has('chooser')) outputRule.params={key:'KeyA'};
-const OutputPage=()=>outputMounted.value?h(OutputAction,{rule:outputRule,variant:query.has('steps')?'steps':'tiles',disabled:false,
+const outputRule=ref(newControllerShortcutRule('fixture',query.has('chooser')?'window.summon':'keyboard.letter'));
+if(!query.has('chooser')) outputRule.value.params={key:'KeyA'};
+const outputUnselected=ref(query.has('unselected'));
+const outputDisabled=ref(false);
+f.disableOutput=disabled=>outputDisabled.value=disabled;
+const OutputPage=()=>outputMounted.value?h(OutputAction,{rule:outputRule.value,variant:query.has('steps')?'steps':'tiles',disabled:outputDisabled.value,unselected:outputUnselected.value,
+  onAction:(id,accepted)=>{
+    if(f.rejectOutput) return;
+    f.actions.push(id);outputRule.value={...outputRule.value,actionId:id};outputUnselected.value=false;accepted?.();
+  },
   onKey:(_id,code)=>f.selectedKeys.push(code),onSequence:value=>f.actions.push(JSON.parse(value)),onOpen:open=>{if(!open)f.claimOutputReturn?.();}}):null;
 const wallpaperPosition=ref({x:98,y:50});
 const Wallpaper=()=>h('div',{style:'width:200px'},[h(BackgroundPreview,{opacity:.6,blur:0,theme:'dark',position:wallpaperPosition.value,
@@ -560,6 +567,26 @@ try {
         assert.deepEqual((await sounds()).map(record=>record.cue),stamp?[]:['BasicNav'],'B from the type list owns one navigation cue');
       }
       await pad('back'); assert.deepEqual(await sounds(),[],'B on an already closed picker cannot replay a cue');
+      await clearCues();await opener.tap();await expected('DefaultOk');
+      await clearCues();await input.tap();await expected('DefaultOk');
+      const typeBack=picker.getByRole('button',{name:'‹ 类型',exact:true});
+      await picker.locator('.output-categories button[aria-pressed=true]').focus();
+      await pad('nav-left');assert.ok(await active(typeBack));await expected('BasicNav');
+      await pad('confirm');await expected('DefaultOk');assert.ok(await active(input));
+      await clearCues();await input.tap();await expected('DefaultOk');
+      await clearCues();await typeBack.tap();await expected('DefaultOk');assert.ok(await active(input));
+      assert.deepEqual(await page.evaluate(()=>[window.fixture.selectedKeys,window.fixture.actions]),[[],[]]);
+    });
+    await check('Keyboard output can change its type without opening the keyboard at 1280x'+height, 'output', async () => {
+      await page.setViewportSize({width:1280,height});
+      await page.evaluate(()=>window.fixture.startGamepad());
+      const opener=outputSummary(), picker=page.locator('.output-picker'), typeChange=page.locator('.output-type-change');
+      await opener.focus();await pad('nav-up');assert.ok(await active(typeChange));await expected('BasicNav');
+      await pad('confirm');await expected('DefaultOk');await picker.waitFor();
+      assert.equal(await keyboard().count(),0);
+      await pad('back');await expected('BasicNav');await picker.waitFor({state:'detached'});
+      await clearCues();await typeChange.tap();await expected('DefaultOk');await picker.waitFor();
+      assert.equal(await keyboard().count(),0);
       assert.deepEqual(await page.evaluate(()=>[window.fixture.selectedKeys,window.fixture.actions]),[[],[]]);
     });
   }
@@ -574,7 +601,7 @@ try {
       else await pad('back');
       await picker.waitFor({state:'detached'});
       assert.equal(await active(opener),true);
-      assert.deepEqual((await sounds()).map(record=>record.cue),kind==='back'?['BasicNav']:[]);
+      assert.deepEqual((await sounds()).map(record=>record.cue),kind==='back'?['BasicNav']:kind==='pointer-cancel'?['DefaultOk']:[]);
       if(kind==='silent-back')await opener.evaluate(el=>el.removeAttribute('data-gp-disable-nav-sounds'));
     }
     await opener.focus(); await pad('confirm'); await expected('DefaultOk');
@@ -586,6 +613,74 @@ try {
     await pad('back'); await picker.waitFor({state:'detached'});
     assert.equal(await active(page.locator('#replacement-focus')),true,'A newer focus owner wins over delayed return');
     assert.deepEqual(await sounds(),[]);
+  });
+  for (const height of [720,800]) {
+    await check('Ordinary output actions confirm actual draft changes at 1280x'+height, 'output&chooser=1', async () => {
+      await page.setViewportSize({width:1280,height});
+      await page.evaluate(()=>window.fixture.startGamepad());
+      const picker=page.locator('.output-picker'), opener=outputSummary();
+      const group=name=>picker.locator('.output-categories').getByRole('button',{name,exact:true});
+      const cancel=picker.getByRole('button',{name:'取消',exact:true});
+      const first=picker.locator('.output-choice').first();
+      const action=name=>picker.locator('.output-choice').filter({hasText:name});
+      const expectNone=async()=>assert.deepEqual(await sounds(),[]);
+      const tapCue=async (target,cue='DefaultOk')=>{await clearCues();await target.tap();if(cue)await expected(cue);else await expectNone();};
+      const changes=()=>page.evaluate(()=>window.fixture.actions);
+      await tapCue(opener);await picker.waitFor();
+      await tapCue(group('系统动作'),null);
+      await group('键盘按键').focus();await pad('nav-right');await expected('BasicNav');
+      assert.ok(await active(group('输入功能')));
+      await pad('confirm');await expected('DefaultOk');
+      assert.equal(await group('输入功能').getAttribute('aria-pressed'),'true');
+      await tapCue(group('系统动作'));
+      await group('系统动作').focus();await pad('nav-down');await expected('BasicNav');
+      assert.ok(await active(first),'A direction, not a click, reaches the first action');
+      const hideAction=action('隐藏 YMCC');
+      await pad('nav-right');await expected('BasicNav');assert.ok(await active(hideAction));
+      await set({rejectOutput:true});await pad('confirm');await expectNone();
+      await picker.waitFor();assert.deepEqual(await changes(),[]);
+      await set({rejectOutput:false});
+      const initial=picker.locator('.output-choice[aria-pressed=true]');
+      await tapCue(initial,null);await picker.waitFor({state:'detached'});
+      assert.deepEqual(await changes(),[],'Reselecting the current action must not emit a draft write');
+      await tapCue(opener);
+      await first.focus();await pad('nav-right');await expected('BasicNav');assert.ok(await active(hideAction));
+      await pad('confirm');await expected('DefaultOk');await picker.waitFor({state:'detached'});
+      assert.deepEqual(await changes(),['window.hideToTray']);
+      await tapCue(opener);
+      const target=action('调节 TDP');
+      await page.evaluate(()=>{
+        const cover=document.createElement('button');cover.id='output-cover';cover.dataset.gpModal='';
+        cover.style.cssText='position:absolute;top:0;left:0';cover.textContent='Cover';document.body.append(cover);cover.focus();
+      });
+      await pad('back');await expectNone();await picker.waitFor();
+      await target.evaluate(el=>el.click());assert.deepEqual(await changes(),['window.hideToTray']);await expectNone();
+      await page.locator('#output-cover').evaluate(el=>el.remove());
+      await page.evaluate(()=>window.fixture.disableOutput(true));
+      assert.ok(await cancel.isDisabled());await pad('back');await expectNone();await picker.waitFor();
+      await page.evaluate(()=>window.fixture.disableOutput(false));
+      await target.focus();await pad('confirm',[6,2,9]);await expectNone();await picker.waitFor({state:'detached'});
+      assert.deepEqual(await changes(),['window.hideToTray','power.tdpAdjust']);
+      await tapCue(opener);
+      await tapCue(action('锁帧控制'));
+      await picker.waitFor({state:'detached'});
+      assert.deepEqual(await changes(),['window.hideToTray','power.tdpAdjust','display.frameRateControl']);
+      await tapCue(opener);
+      await picker.locator('.output-categories').getByRole('button',{name:'输入功能',exact:true}).focus();
+      await pad('nav-up');await expected('BasicNav');assert.ok(await active(cancel));
+      await pad('confirm');await expected('DefaultOk');await picker.waitFor({state:'detached'});
+      await tapCue(opener);await tapCue(cancel);await picker.waitFor({state:'detached'});
+      await page.evaluate(()=>window.fixture.setSound(false));await tapCue(opener,null);await tapCue(cancel,null);
+    });
+  }
+  await check('The suggested action still needs explicit confirmation on a new draft', 'output&chooser=1&unselected=1', async () => {
+    await page.evaluate(()=>window.fixture.startGamepad());
+    const opener=outputSummary(), picker=page.locator('.output-picker');
+    await opener.focus();await pad('confirm');await expected('DefaultOk');
+    const suggested=picker.getByRole('button',{name:'呼出 YMCC',exact:true});
+    assert.equal(await suggested.getAttribute('aria-pressed'),'false');
+    await clearCues();await suggested.tap();await expected('DefaultOk');await picker.waitFor({state:'detached'});
+    assert.deepEqual(await page.evaluate(()=>window.fixture.actions),['window.summon']);
   });
   await check('A four-key chord rejects a fifth without a cue and applies one confirmed step', 'output', async () => {
     await page.evaluate(()=>window.fixture.startGamepad());

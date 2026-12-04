@@ -2843,8 +2843,8 @@ async function shortcutEditorDraftFeedback(page,input,expected){
     await advance.waitFor();
   };
   const choose=async label=>{
-    await output.tap();
-    await editor.locator('.output-choice').filter({hasText:label}).tap();
+    await tap(output);
+    await tap(editor.locator('.output-choice').filter({hasText:label}));
     await finish.waitFor();
   };
   await opener.focus();assert.deepEqual(await input('confirm'),expected('ShowModal'));
@@ -2935,6 +2935,15 @@ async function shortcutEditorFeedback(page,input,expected){
     await parameter.waitFor();
   };
   await open();
+  const beforeReselect=await saved();
+  const output=editor.locator('.output-summary');
+  await output.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  const picker=editor.locator('.output-picker');
+  await picker.locator('.output-choice[aria-pressed=true]').focus();
+  assert.deepEqual(await input('confirm'),[]);
+  await picker.waitFor({state:'detached'});
+  assert.ok(await action('apply').isDisabled(),'Reselecting a saved action must not dirty the draft');
+  assert.deepEqual(await saved(),beforeReselect);
   await input('back');
   await editor.waitFor({state:'detached'});
   assert.deepEqual(await sounds(),expected('HideModal'));
