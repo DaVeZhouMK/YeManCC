@@ -1029,8 +1029,14 @@ async function readSettings<T>(select: (document: UnifiedSettings) => T): Promis
   finally { if (loadPromise === task) loadPromise = null; }
 }
 
-export function loadSettings(): Promise<UnifiedSettings> {
-  return readSettings<UnifiedSettings>(snapshotSettingsData);
+export function loadSettings(options?: { requireReady?: boolean }): Promise<UnifiedSettings> {
+  if (!options?.requireReady) return readSettings<UnifiedSettings>(snapshotSettingsData);
+  return readSettings<UnifiedSettings>(document => {
+    if (recoveryState.status !== 'ready') {
+      throw new Error(recoveryState.message || '尚未读取有效的配置文档');
+    }
+    return snapshotSettingsData(document);
+  });
 }
 
 /** Prepare a sibling-file read without copying settings. A runtime fallback

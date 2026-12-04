@@ -9,7 +9,8 @@ assert(process.argv[2], 'Specify a fresh output directory');
 const pickerOnly = process.argv.includes('--output-picker');
 const triggerOnly = process.argv.includes('--trigger-timing');
 const parametersOnly = process.argv.includes('--action-parameters');
-assert(process.argv.length === 3 || (process.argv.length === 4 && (pickerOnly || triggerOnly || parametersOnly)), 'Unknown sequence feedback selection');
+const reloadOnly = process.argv.includes('--draft-reload');
+assert(process.argv.length === 3 || (process.argv.length === 4 && (pickerOnly || triggerOnly || parametersOnly || reloadOnly)), 'Unknown sequence feedback selection');
 const out = path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
@@ -44,7 +45,105 @@ try {
   const apply = page.locator('[data-editor-action=apply]');
   const summary = page.locator('.output-summary');
   const key = code => keyboard.locator(`[data-key-code="${code}"]:is(button)`);
-  if (parametersOnly) for (const height of [720, 800]) {
+  if (reloadOnly) for (const height of [720, 800]) {
+    await page.setViewportSize({ width: 1280, height });
+    for (const input of ['A', 'touch']) {
+      await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+      await once.waitFor();
+      const discard = page.locator('[data-editor-action=discard]');
+      const restore = page.locator('[data-editor-action=restore]');
+      const click = async control => {
+        if (input === 'touch') await control.tap();
+        else {
+          await control.scrollIntoViewIfNeeded();
+          await control.focus();
+          await controller('confirm');
+        }
+      };
+      const ports = () => page.evaluate(() => {
+        const p = window.__editorPreview;
+        return [p.settingsReads, p.summonReads, p.catalogReads, p.attempts || 0];
+      });
+      async function check(name, action, ...cues) {
+        scenario = `${height}/${input}: ${name}`;
+        await resetCues();
+        await action();
+        await expectCues(...cues);
+        const state = await snapshot();
+        assert.equal(state.writes, 0);
+        assert.equal(state.syncs, 0);
+        checks.push(scenario);
+      }
+      const cover = () => page.evaluate(() => {
+        const el = document.createElement('div');
+        el.id = 'draft-reload-cover';
+        el.setAttribute('data-gp-modal', 'draft-reload-cover');
+        el.style.cssText = 'position:fixed;inset:0;z-index:2147483647';
+        document.body.append(el);
+      });
+      const uncover = () => page.locator('#draft-reload-cover').evaluate(el => el.remove());
+      const assertLoop = async () => assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
+      await check('make loop draft', () => click(toggle), 'DefaultOk');
+      await check('covered restore, discard and apply do not run', async () => {
+        const before = await ports();
+        await cover();
+        for (const control of [restore, discard, apply]) await control.evaluate(el => el.click());
+        await uncover();
+        await assertLoop();
+        assert(await apply.isEnabled());
+        assert.deepEqual(await ports(), before);
+      });
+      await page.evaluate(() => {
+        const p = window.__editorPreview;
+        p.settingsReadPort = options => {
+          p.requireReady = options?.requireReady;
+          if (p.requireReady) throw Error('simulated read failure with runtime fallback');
+          return structuredClone(p.settings);
+        };
+      });
+      await check('fallback or failure preserves editable draft', async () => {
+        const before = await ports();
+        await click(discard);
+        await page.locator('.status-bubble').filter({ hasText: '重新读取配置失败' }).waitFor();
+        await assertLoop();
+        assert(await apply.isEnabled());
+        assert.equal(await page.evaluate(() => window.__editorPreview.requireReady), true);
+        assert.deepEqual(await ports(), [before[0] + 1, ...before.slice(1)]);
+      });
+      await page.evaluate(() => {
+        const p = window.__editorPreview;
+        p.settingsReadPort = () => new Promise(resolve => {
+          p.releaseRead = () => resolve(structuredClone(p.settings));
+        });
+      });
+      await check('late covered read does not replace the draft', async () => {
+        const before = await ports();
+        await click(discard);
+        await page.waitForFunction(() => window.__editorPreview.releaseRead);
+        await cover();
+        await page.evaluate(() => window.__editorPreview.releaseRead());
+        await page.waitForFunction(() => !document.querySelector('[data-editor-action=discard]')?.disabled);
+        await uncover();
+        await assertLoop();
+        assert.deepEqual(await ports(), [before[0] + 1, ...before.slice(1)]);
+      });
+      await page.evaluate(() => {
+        const p = window.__editorPreview;
+        p.settingsReadPort = undefined;
+        p.settings.input.buttonMapping.rules.shortcutRules[0].holdMs = 750;
+        p.settings.input.revision++;
+      });
+      await check('confirmed reload adopts the newer configuration once', async () => {
+        const before = await ports();
+        await click(discard);
+        await page.locator('.status-bubble').filter({ hasText: '已取消全部未保存修改' }).waitFor();
+        assert.equal(await once.getAttribute('aria-pressed'), 'true');
+        assert.match(await page.locator('.timing-row').innerText(), /750 ms/);
+        assert(await apply.isDisabled());
+        assert.deepEqual(await ports(), [before[0] + 1, before[1] + 1, before[2] + 1, before[3]]);
+      }, 'DefaultOk');
+    }
+  } else if (parametersOnly) for (const height of [720, 800]) {
     await page.setViewportSize({ width: 1280, height });
     const field = label => page.locator('.parameter-grid label').filter({ hasText: label }).locator('.dd-trigger');
     const menu = page.locator('[role=listbox]:not([inert])');

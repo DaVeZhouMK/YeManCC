@@ -17,6 +17,21 @@ async function fixture(dir='G:\\fixture-override\\PowerControl'){
 const selected=new Set();for(let i=2;i<process.argv.length;i+=2){const name=process.argv[i+1];assert(process.argv[i]==='--case'&&name&&!selected.has(name),'Use --case with a unique exact name');selected.add(name);}
 const cases=[];async function check(name,fn){if(selected.size&&!selected.has(name))return;try{await fn();cases.push({name,ok:true});console.log('PASS '+name)}catch(e){cases.push({name,ok:false,error:e.message});console.log('FAIL '+name+': '+e.message)}}
 const ticks=async()=>{for(let i=0;i<15;i++)await Promise.resolve()};
+await check('explicit settings reload rejects runtime fallback without another read',async()=>{
+ const {fx,repo,initial}=await fixture();
+ assert.equal((await repo.loadSettings({requireReady:true})).input.revision,12);
+ fx.readFailure=true;
+ const start=fx.calls.length;
+ const [runtime,strict]=await Promise.allSettled([repo.loadSettings(),repo.loadSettings({requireReady:true})]);
+ assert.equal(runtime.status,'fulfilled');assert.equal(runtime.value.input.revision,12);
+ assert.equal(strict.status,'rejected');assert(strict.reason.message.includes('fixture read I/O failure'));
+ assert.equal(repo.getSettingsRecoveryState().status,'runtime-fallback');
+ assert.equal(fx.calls.slice(start).filter(call=>call.cmd==='settings.read').length,1);
+ fx.readFailure=false;
+ fx.files.set(key(fx.file),JSON.stringify({...initial,input:{...initial.input,revision:13}}));
+ assert.equal((await repo.loadSettings({requireReady:true})).input.revision,13);
+ assert.equal(repo.getSettingsRecoveryState().status,'ready');assert.equal(fx.writes.length,0);
+});
 await check('native override startup resolves real wire location before schedule readiness',async()=>{const f=await fixture();const barrier=new f.Barrier();await barrier.track(()=>f.repo.readSettingsSection('performanceSchedule'));assert.equal(await barrier.settle(),true);assert.equal(key(f.repo.SETTINGS_FILE),key(f.fx.file));assert.equal(f.fx.calls[0].cmd,'settings.location');assert.equal(f.fx.writes.length,0);assert(!f.fx.calls.some(c=>c.args.path?.startsWith('C:\\SOFT')))});
 await check('default installed directory still loads without rewriting healthy settings',async()=>{const f=await fixture('C:\\SOFT\\YeMan\\PowerControl');assert.equal((await f.repo.loadSettings()).tdp.tdpMax,37);assert.equal(f.fx.calls[0].cmd,'settings.location');assert.equal(f.fx.writes.length,0)});
 await check('first queued save uses discovered directory, not submission-time default alias',async()=>{const f=await fixture();await f.repo.saveSettingsSection('ui',{theme:'red-black'});assert.equal(key(f.fx.writes[0].path),key(f.fx.file));assert.equal(JSON.parse(f.fx.files.get(key(f.fx.file))).tdp.tdpMax,37);assert.equal(JSON.parse(f.fx.files.get(key(f.fx.file))).future.preserve,true)});

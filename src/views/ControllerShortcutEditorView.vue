@@ -749,7 +749,7 @@ function removeRule(id: string, event: MouseEvent): void {
   });
 }
 function restoreNativeDefaults(event: MouseEvent): void {
-  if (busy.value || closing.value || recording.value || recordingBusy.value) return;
+  if (!canEditDraft()) return;
   const origin = captureKeyFeedbackPopupActivation(event);
   newDraft.value=null;creationProblem.value='';
   explicitFields.clear();
@@ -776,20 +776,28 @@ function restoreNativeDefaults(event: MouseEvent): void {
   status.value = '已恢复原版默认设置；点击“应用保存”后写入。';
   confirmFeedback(overlayEl.value, origin);
 }
-async function load(): Promise<void> {
-  if(props.presetDraft){
-    rules.value=cloneRules(props.presetDraft.rules);quickAppChoices.value=(props.presetDraft.apps||[]).map(app=>({value:app.path,label:app.name}));
+async function load(canAdopt = () => !editorDisposed, requireReady = false): Promise<boolean> {
+  const preset = props.presetDraft;
+  if (preset) {
+    const catalog = await oemKeysGet().catch(() => OEM_EMPTY_SNAPSHOT);
+    if (!canAdopt() || props.presetDraft !== preset) return false;
+    rules.value=cloneRules(preset.rules);quickAppChoices.value=(preset.apps||[]).map(app=>({value:app.path,label:app.name}));
     gamepad.value={...gamepad.value,...Object.fromEntries(NATIVE_DEFAULT_SHORTCUTS.map(definition=>[definition.defaultKey,rules.value.some(rule=>rule.origin==='native-default'&&rule.defaultKey===definition.defaultKey&&rule.enabled)]))};
-    oemKeys.value=await oemKeysGet().catch(()=>OEM_EMPTY_SNAPSHOT);previewFocus.reset();newDraft.value=null;creationProblem.value='';rulePage.value=0;
-    selectRule(visibleRules.value.find(rule=>rule.enabled)?.id||visibleRules.value[0]?.id||'');explicitFields.clear();dirty.value=false;status.value='正在编辑 '+props.presetDraft.name+' 的手柄预设，应用保存后由外层保存。';return;
+    oemKeys.value=catalog;previewFocus.reset();newDraft.value=null;creationProblem.value='';rulePage.value=0;
+    selectRule(visibleRules.value.find(rule=>rule.enabled)?.id||visibleRules.value[0]?.id||'');explicitFields.clear();dirty.value=false;status.value='正在编辑 '+preset.name+' 的手柄预设，应用保存后由外层保存。';return true;
   }
-  const settings = await loadSettings();
+  const settings = await loadSettings(requireReady ? { requireReady: true } : undefined);
+  if (!canAdopt()) return false;
+  const currentGamepad = await summonGet().catch(() => gamepad.value);
+  if (!canAdopt()) return false;
+  const catalog = await oemKeysGet().catch(() => OEM_EMPTY_SNAPSHOT);
+  if (!canAdopt() || props.presetDraft !== preset) return false;
   const sharedRules = globalShortcutContainer(settings);
   snapshot.value = { ...settings.input, buttonMapping: { ...settings.input.buttonMapping, rules: sharedRules } };
   const apps = settings.quickApps?.apps;
   quickAppChoices.value = Array.isArray(apps) ? apps.filter(app=>app && typeof app.path === 'string' && app.path && typeof app.name === 'string').map(app=>({value:app.path,label:app.name})) : [];
-  gamepad.value = await summonGet().catch(() => gamepad.value);
-  oemKeys.value = await oemKeysGet().catch(() => OEM_EMPTY_SNAPSHOT);
+  gamepad.value = currentGamepad;
+  oemKeys.value = catalog;
   const persisted = readControllerShortcutRules(sharedRules);
   // A current mode may own different native flags. Its applied output must not
   // replace saved global defaults while editing the shared rule list.
@@ -807,13 +815,22 @@ async function load(): Promise<void> {
     : reconciled.seeded > 0
     ? `已按默认模板生成 ${reconciled.seeded} 条默认快捷；修改后点击“应用保存”才会写入配置。`
     : visibleRules.value.length ? '已读取规则草稿。修改后需点击“应用保存”才会写入配置。' : '尚无快捷规则。可在左侧新建动作，或在顶部恢复默认。';
+  return true;
 }
 async function discardChanges(event: MouseEvent): Promise<void> {
-  if (busy.value || closing.value || recording.value || recordingBusy.value) return;
+  if (!canEditDraft() || !hasUnsavedChanges.value) return;
   const origin = captureKeyFeedbackPopupActivation(event);
+  const panel = overlayEl.value;
+  const canAdopt = () => !closing.value && overlayEl.value === panel && ownsFeedbackLayer(panel);
   busy.value = true;
-  try { await load(); status.value = '已取消全部未保存修改。'; confirmFeedback(overlayEl.value, origin); }
-  catch { status.value = '重新读取配置失败，未应用的修改已保留。'; }
+  try {
+    if (await load(canAdopt, true)) {
+      status.value = '已取消全部未保存修改。';
+      confirmFeedback(panel, origin);
+    }
+  } catch {
+    if (canAdopt()) status.value = '重新读取配置失败，未应用的修改已保留。';
+  }
   finally { busy.value = false; }
 }
 async function apply(): Promise<boolean> {
@@ -890,9 +907,10 @@ async function apply(): Promise<boolean> {
 }
 
 async function applyFromClick(event: MouseEvent): Promise<void> {
-  if (closing.value || closeConfirm.value || recordingBusy.value) return;
+  if (!canEditDraft() || closeConfirm.value || !dirty.value) return;
+  const panel = overlayEl.value;
   const origin = captureKeyFeedbackPopupActivation(event);
-  if (await apply()) confirmFeedback(overlayEl.value, origin);
+  if (await apply() && overlayEl.value === panel) confirmFeedback(panel, origin);
 }
 
 function clearDesktopRecording(): void {
@@ -1235,7 +1253,7 @@ onMounted(() => {
   observePreviewStage();
   void setEditorWindowWidth();
   void load()
-    .then(() => { if (props.initialActionId) { const existing = rules.value.find(rule => rule.actionId === props.initialActionId); if (existing) selectRule(existing.id); else addRule(); } })
+    .then(loaded => { if (loaded && props.initialActionId) { const existing = rules.value.find(rule => rule.actionId === props.initialActionId); if (existing) selectRule(existing.id); else addRule(); } })
     .catch((error) => { status.value = `读取失败：${(error as Error).message}`; })
     .finally(() => { firstLoadPending = false; void nextTick(() => focusEditorControl()); });
   document.addEventListener('keydown', onKeydown);
