@@ -1272,28 +1272,39 @@ function isRangeInput(el: HTMLElement | null): el is HTMLInputElement {
 
 // ── 激活当前焦点 ──
 function activate(opts: GamepadEngineOptions, acceptPhysicalConfirm?: () => void) {
-  keepFanNodeEditorIn(); // Retire a covered edit even if the top layer has no focusable target.
-  // A focused dropdown option either owns this press or is stale. Neither
-  // case should redirect the same press to a parent page command.
-  if (!document.activeElement?.closest(GAMEPAD_DROPDOWN_MENU) && offerPageCommand('confirm')) return;
+  const modal = topGamepadModal(document);
+  const dropdown = openGamepadDropdown(modal);
+  keepFanNodeEditorIn(modal, !!dropdown);
+  keepSliderEditIn(modal, !!dropdown);
+  if (!dropdown && (!modal || modal.contains(document.activeElement)) &&
+      !document.activeElement?.closest(GAMEPAD_DROPDOWN_MENU) && offerPageCommand('confirm')) return;
   const el = document.activeElement as HTMLElement | null;
-  if (!el) return;
-  // Vue 的离场动画会短暂保留已经折叠的二级菜单 DOM。即使组件已经
-  // 把焦点恢复到入口，WebView2 仍可能在同一帧报告旧 activeElement。
-  // A 只能激活“当前焦点列表”中的节点，禁止程序化 click 穿透到已折叠
-  // 的黑白名单按钮或专属配置 AC/DC 下拉。
-  const candidates = focusables(undefined, el);
-  if (!candidates.includes(el)) {
-    const gameMenu = document.querySelector<HTMLElement>('[data-gp-game-quick-menu]');
-    const recovery = el.closest('[data-gp-timeout-body]')
-      ? document.querySelector<HTMLElement>('[data-gp-timeout-entry]')
-      : el.closest('[data-gp-custom-body]')
-      ? gameMenu?.querySelector<HTMLElement>('[data-gp-custom-entry]')
-      : el.closest('[data-gp-game-rules-body]')
-        ? gameMenu?.querySelector<HTMLElement>('[data-gp-game-rules-entry]')
-        : null;
-    if (!recovery || !candidates.includes(recovery) || !focusGamepadElement(recovery)) recoverGamepadFocus(candidates);
+  if (dropdown && (!el || !dropdown.menu.contains(el) || !el.matches(FOCUSABLE) || !isGamepadFocusCandidate(el))) {
+    // The press cannot activate either the underlay or the recovered option.
+    if (el !== dropdown.trigger) {
+      const highlighted = dropdown.menu.querySelector<HTMLElement>('[role="option"][data-hl="true"]');
+      const target = highlighted && isGamepadFocusCandidate(highlighted) ? highlighted :
+        Array.from(dropdown.menu.querySelectorAll<HTMLElement>('[role="option"]')).find(option => isGamepadFocusCandidate(option));
+      focusGamepadElement(target ?? dropdown.trigger);
+    }
     return;
+  }
+  if (!el) return;
+  if (!dropdown) {
+    // Keep A out of nodes left behind by a closing submenu or layer.
+    const candidates = focusables(undefined, el);
+    if (!candidates.includes(el)) {
+      const gameMenu = document.querySelector<HTMLElement>('[data-gp-game-quick-menu]');
+      const recovery = el.closest('[data-gp-timeout-body]')
+        ? document.querySelector<HTMLElement>('[data-gp-timeout-entry]')
+        : el.closest('[data-gp-custom-body]')
+        ? gameMenu?.querySelector<HTMLElement>('[data-gp-custom-entry]')
+        : el.closest('[data-gp-game-rules-body]')
+          ? gameMenu?.querySelector<HTMLElement>('[data-gp-game-rules-entry]')
+          : null;
+      if (!recovery || !candidates.includes(recovery) || !focusGamepadElement(recovery)) recoverGamepadFocus(candidates);
+      return;
+    }
   }
   // 滑块：A 进入/退出编辑模式
   if (isRangeInput(el)) {
@@ -1444,10 +1455,11 @@ function cancelPerformanceSliderEdit(): boolean {
 }
 
 /** A retained DOM focus cannot keep editing after a higher layer takes over. */
-function keepSliderEditIn(modal: HTMLElement | null): HTMLInputElement | null {
+function keepSliderEditIn(modal: HTMLElement | null, hasDropdown: boolean): HTMLInputElement | null {
   const input = sliderEditMode;
   if (!input) return null;
-  if (document.activeElement === input && isRangeInput(input) && (!modal || modal.contains(input)) && isGamepadFocusCandidate(input)) return input;
+  if (!hasDropdown && document.activeElement === input && isRangeInput(input) &&
+      (!modal || modal.contains(input)) && isGamepadFocusCandidate(input)) return input;
   cancelPerformanceSliderEdit();
   return null;
 }
@@ -1489,13 +1501,13 @@ function microAdjustSlider(now: number, heldL: boolean, heldR: boolean, lt: bool
 // even while simulated-mouse mode intentionally suppresses page controls.
 function handleGamepadBack(opts: GamepadEngineOptions): void {
   const modal = topGamepadModal(document);
+  const trigger = openGamepadDropdown(modal)?.trigger;
   // The first B exits an active slider before its enclosing modal handles B.
   // Otherwise a simulation/settings modal could close while leaving edit mode armed.
-  if (keepSliderEditIn(modal)) {
+  if (keepSliderEditIn(modal, !!trigger)) {
     log(opts, cancelPerformanceSliderEdit() ? 'B · 取消性能参数编辑' : 'B · 退出滑块编辑');
     return;
   }
-  const trigger = openGamepadDropdown(modal)?.trigger;
   keepFanNodeEditorIn(modal, !!trigger);
   if (trigger && !trigger.dispatchEvent(new CustomEvent('gp:dropdown-back', { bubbles: true, cancelable: true }))) return;
   if (offerPageCommand('back')) return;
@@ -1551,15 +1563,15 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
     return;
   }
   if (action === 'confirm') {
-    if (sliderEditMode) keepSliderEditIn(topGamepadModal(document));
     activate(opts, acceptPhysicalConfirm);
     log(opts, 'A -> confirm');
     return;
   }
   if (action === 'slider-decrease' || action === 'slider-increase') {
     const modal = topGamepadModal(document);
-    const editing = keepSliderEditIn(modal);
-    if (modal && !modal.contains(document.activeElement)) return;
+    const hasDropdown = !!openGamepadDropdown(modal);
+    const editing = keepSliderEditIn(modal, hasDropdown);
+    if (hasDropdown || (modal && !modal.contains(document.activeElement))) return;
     if (offerPageCommand(action)) return;
     if (editing && editing === sliderEditMode && editing === document.activeElement) {
       adjustSlider(action === 'slider-increase' ? 1 : -1);
@@ -1585,7 +1597,7 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
     }));
     return;
   }
-  if (keepSliderEditIn(modal)) {
+  if (keepSliderEditIn(modal, !!ddTrigger)) {
     if (dx !== 0) adjustSlider(dx);
     else if (dy !== 0) cancelPerformanceSliderEdit();
     return;

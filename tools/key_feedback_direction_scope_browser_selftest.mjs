@@ -85,6 +85,47 @@ try {
     assert.equal(await active(picture), true);
     cases.push({ height, path: 'monitor template and picture navigation; stale stamp and owned dropdown' });
 
+    const originalSize = modal.locator('[data-preview-fit="original"]');
+    assert.equal(await originalSize.getAttribute('aria-pressed'), 'false');
+    await picture.focus();
+    assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    await list.waitFor();
+    await originalSize.evaluate(el => el.focus({ preventScroll: true }));
+    assert.equal(await active(originalSize), true);
+    const highlight = list.locator('[role="option"][data-hl="true"][aria-selected="true"]');
+    assert.deepEqual(await input('confirm'), [], 'A outside an open dropdown repairs focus without activating either control');
+    assert.equal(await originalSize.getAttribute('aria-pressed'), 'false');
+    assert.equal(await active(highlight), true);
+    assert.deepEqual(await input('confirm'), [], 'Confirming the unchanged highlighted option does not write or sound');
+    await list.waitFor({ state: 'hidden' });
+    assert.equal(await active(picture), true);
+    assert.equal(await writes(), priorWrites);
+    cases.push({ height, path: 'A outside a real open dropdown only restores focus to its highlighted option' });
+
+    const retainedRange = modal.locator('[data-dropdown-scope-range]');
+    await picture.evaluate(el => {
+      const range = document.createElement('input');
+      range.type = 'range'; range.value = '50'; range.dataset.dropdownScopeRange = '';
+      el.after(range);
+      for (const name of ['input', 'change']) range.addEventListener(name, () => { range.dataset[name] = 'true'; });
+    });
+    for (const action of ['nav-right', 'slider-increase', 'back']) {
+      await retainedRange.focus();
+      assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+      await picture.tap();
+      await list.waitFor();
+      await retainedRange.evaluate(el => el.focus({ preventScroll: true }));
+      assert.deepEqual(await input(action), action === 'back' ? cue('DefaultOk') : [], `${action} belongs to the dropdown`);
+      assert.equal(await retainedRange.inputValue(), '50');
+      assert.equal(await retainedRange.getAttribute('data-input'), null);
+      assert.equal(await retainedRange.getAttribute('data-change'), null);
+      if (action !== 'back') assert.deepEqual(await input('back'), cue('DefaultOk'));
+      await list.waitFor({ state: 'hidden' });
+      assert.equal(await active(picture), true);
+    }
+    await retainedRange.evaluate(el => el.remove());
+    cases.push({ height, path: 'an armed range cannot bypass an open dropdown or consume its first B' });
+
     const cover = page.locator('#direction-cover button');
     async function addCover(onFocusSelector) {
       await page.evaluate(onFocusSelector => {
