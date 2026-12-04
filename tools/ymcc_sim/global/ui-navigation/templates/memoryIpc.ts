@@ -586,6 +586,11 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='fs.getFileIcon')return null;
  if(cmd==='fs.stat')return {exists:true,size:1024,isFile:true,isDirectory:false};
  if(cmd==='http.get'||cmd==='http.request')return {status:200,body:'{}'};
+ if(cmd==='shell.execute'&&args.program==='DisplaySwitch.exe'&&fixture().displayTopologyFeedback){
+  const port=fixture().displayTopologyFeedback;
+  port.calls.push(args.args);
+  return await new Promise<boolean>(resolve=>{port.release=(result:boolean)=>{delete port.release;resolve(result);};});
+ }
  if(cmd==='shell.execute'&&fixture().launchMenuFeedback){
   const feedback=fixture().launchMenuFeedback;
   feedback.calls.push(args.program);

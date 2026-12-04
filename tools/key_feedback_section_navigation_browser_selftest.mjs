@@ -2725,6 +2725,68 @@ async function launchMenuFeedback(page,input,expected){
   assert.deepEqual(await page.locator('.launch-card').allTextContents(),before);
   assert.equal(await page.evaluate(()=>window.__fixture.launchMenuFeedback.conflicts),1);
 }
+async function displayTopologyFeedback(page,input,expected){
+  await page.evaluate(()=>{window.__fixture.displayTopologyFeedback={calls:[]};});
+  const buttons=page.locator('.topology-grid button');
+  const [internal,external,clone,extend]=[0,1,2,3].map(index=>buttons.nth(index));
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const held=()=>page.waitForFunction(()=>window.__fixture.displayTopologyFeedback.release);
+  const settle=async(result)=>{
+    await page.evaluate(result=>window.__fixture.displayTopologyFeedback.release(result),result);
+    await page.waitForFunction(()=>document.querySelector('.topology-grid button:enabled'));
+  };
+  await internal.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await external.evaluate(el=>el===document.activeElement),true);
+  assert.deepEqual(await input('confirm'),[],'Wait for the Shell receipt');
+  await held();await settle(true);
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+
+  // The same Shell request remains available even when Windows changed externally.
+  await clear();await external.tap();await held();await settle(true);
+  const repeated=await sounds();
+
+  await clear();await clone.tap();await held();await settle(true);
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Touch shares the single cue');
+
+  await clear();await extend.tap();await held();await settle(false);
+  assert.deepEqual(await sounds(),[],'Rejected Shell requests cannot confirm');
+  assert.equal(await clone.evaluate(el=>el.classList.contains('on')),true);
+
+  await clear();await extend.tap();await held();
+  await page.evaluate(()=>{
+    const cover=document.createElement('div');cover.id='fixture-topology-cover';cover.dataset.gpModal='';
+    cover.style.cssText='position:fixed;inset:0;z-index:99999';document.body.append(cover);
+  });
+  await settle(true);
+  const covered=await sounds();
+  await page.locator('#fixture-topology-cover').evaluate(el=>el.remove());
+  assert.equal(await extend.evaluate(el=>el.classList.contains('on')),true,'Feedback cannot gate the original request');
+
+  await clear();await internal.tap();await held();
+  await page.evaluate(()=>{
+    const state={...window.__uiPowerFixture.state,generation:4,suspendSerial:3,observedNotificationSequence:11,publicationRevision:11};
+    window.__uiPowerFixture.state=state;window.__emitNativeEvent('power.lifecycleChanged',state);
+  });
+  await page.waitForFunction(()=>JSON.stringify(window.__sectionFeedback.scope())==='[4,3,11]');
+  await settle(true);
+  assert.deepEqual(await sounds(),[],'A receipt from before the power generation change cannot confirm');
+  assert.equal(await internal.evaluate(el=>el.classList.contains('on')),true);
+
+  await page.evaluate(()=>window.__sectionFeedback.setSound(false));
+  await internal.focus();
+  assert.deepEqual(await input('nav-right',[4,3,11]),[]);
+  assert.equal(await external.evaluate(el=>el===document.activeElement),true,'Muting sound does not change reachability');
+  assert.deepEqual(await input('confirm',[4,3,11]),[]);
+  await held();await settle(true);
+  assert.deepEqual(await sounds(),[]);
+  assert.equal(await external.evaluate(el=>el.classList.contains('on')),true,'Muting sound does not gate Shell');
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.displayTopologyFeedback.calls),
+    [['/external'],['/external'],['/clone'],['/extend'],['/extend'],['/internal'],['/external']]);
+  assert.deepEqual({repeated,covered},{repeated:[],covered:[]});
+}
+
 async function wallpaperPositionFeedback(page,input,expected){
   await page.evaluate(()=>{
     const url='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" fill="#993600"/></svg>');
@@ -2810,7 +2872,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -2825,7 +2887,7 @@ try{
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
       if(mode==='shortcuts'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
-      if(mode==='opti'||mode==='launch-menu')params.set('controllerScope','global');
+      if(mode==='opti'||mode==='launch-menu'||mode==='display-topology')params.set('controllerScope','global');
       if(mode?.startsWith('choices'))params.set('controllerScope','global');
       if(mode==='calibration')params.set('controllerScope','global');
       if(mode==='choices-ccd'){
@@ -2889,6 +2951,7 @@ try{
         else if(mode==='music')await musicControlsFeedback(page,input,expected);
         else if(mode==='music-volume')await musicVolumeFeedback(page,input,expected);
         else if(mode==='launch-menu')await launchMenuFeedback(page,input,expected);
+        else if(mode==='display-topology')await displayTopologyFeedback(page,input,expected);
         else if(mode==='simulation')await performanceSimulationFeedback(page,input,expected);
         else if(mode==='choices')await performanceChoicesFeedback(page,input,expected);
         else if(mode==='choices-conflicts')await performanceChoiceConflicts(page,input,expected);

@@ -520,6 +520,7 @@ function applyDisplayRefresh(value: string | number, accepted: () => void) {
 async function applyDisplayTopology(topology: DisplayTopology, event: MouseEvent) {
   if (displayBusy.value) return;
   const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event), target = event.currentTarget as HTMLElement;
+  const changed = displayTopology.value !== topology;
   displayBusy.value = true;
   errMsg.value = '';
   statusMsg.value = '';
@@ -528,13 +529,18 @@ async function applyDisplayTopology(topology: DisplayTopology, event: MouseEvent
     displayTopology.value = topology;
     const label = displayTopologyOptions.find((o) => o.value === topology)?.label || topology;
     statusMsg.value = `已请求切换显示器模式：${label}`;
-    if (quickPageActive && epoch === quickPageEpoch && origin && target.getClientRects().length && getComputedStyle(target).visibility === 'visible')
-      sendKeyFeedback('DefaultOk', target, origin);
   } catch (e) {
     errMsg.value = '显示器切换失败：' + (e as Error).message;
+    return;
   } finally {
     displayBusy.value = false;
   }
+  if (!changed || !origin) return;
+  await nextTick();
+  if (!quickPageActive || epoch !== quickPageEpoch || displayBusy.value || displayTopology.value !== topology ||
+      !target.isConnected || !isControlAvailable(target)) return;
+  const modal = topGamepadModal(document);
+  if (!modal || modal.contains(target)) sendKeyFeedback('DefaultOk', target, origin);
 }
 
 const game = ref<DetectedGame | null>(null);
