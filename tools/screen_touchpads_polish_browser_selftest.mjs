@@ -14,15 +14,18 @@ const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/code
 const {chromium}=createRequire(path.join(runtime,'_screen-touchpads-polish.cjs'))('playwright');
 const out=process.env.YEMAN_SCREEN_TOUCHPADS_POLISH_VALIDATION?path.resolve(process.env.YEMAN_SCREEN_TOUCHPADS_POLISH_VALIDATION):path.resolve(root,'../../Build/Validation/ScreenTouchpads-Polish');fs.mkdirSync(out,{recursive:true});
 const selected=process.argv.includes('--auto-hide-relative-only'),steamAllOnly=process.argv.includes('--steam-all-only'),presetOnly=process.argv.includes('--preset-defaults-only');
-if([selected,steamAllOnly,presetOnly].filter(Boolean).length>1)throw Error('Select exactly one screen scope');
-if(process.argv.slice(2).some(arg=>arg!=='--auto-hide-relative-only'&&arg!=='--steam-all-only'&&arg!=='--preset-defaults-only'))throw Error('Unknown screen touchpad case selection');
+const choicesOnly=process.argv.includes('--choice-feedback-only');
+const feedbackOnly=choicesOnly||process.argv.includes('--master-feedback-only');
+if([selected,steamAllOnly,presetOnly,feedbackOnly].filter(Boolean).length>1)throw Error('Select exactly one screen scope');
+if(process.argv.slice(2).some(arg=>!['--auto-hide-relative-only','--steam-all-only','--preset-defaults-only','--master-feedback-only','--choice-feedback-only'].includes(arg)))throw Error('Unknown screen touchpad case selection');
 const css=[fs.readFileSync(path.join(root,'src/styles/tokens.css'),'utf8')],cases=[],errors=[];
 const mocks={
+ 'feedback-power':`export const getSharedPowerLifecycle=()=>({});export const sharedPowerWriteScope=()=>[7,2,11];`,
  '@/router':`export const ROUTES=[];`,
  '@/bridge/uiSettings':`export function getUiSetting(key){return key==='windowPlacement'?(window.__windowPlacement||'right'):undefined} export async function loadUiSettings(){}` ,
  '@/bridge/performanceSchedule':`export async function loadPerformanceSchedule(){return {enabled:false}}`,
  '@/bridge/yeman':`export async function summonGet(){return {enabled:true}}`,
- '@/robust/frontendDiagnostics':`export function reportFrontendError(){} export function reportFrontendTrace(){}`,
+ '@/robust/frontendDiagnostics':`export function reportFrontendError(){} export function reportFrontendTrace(){} export function observeGamepadOverlaySessionEntry(){}`,
  '@/bridge/ipc':`export const isNativeRuntime=true;
  export function emitNativeEvent(type,detail){window.dispatchEvent(new CustomEvent('native:'+type,{detail}))}
  export function on(type,fn){const cb=e=>fn(e.detail);window.addEventListener('ipc:'+type,cb);return ()=>window.removeEventListener('ipc:'+type,cb)}
@@ -33,8 +36,20 @@ const mocks={
  export async function invoke(type,args){const f=window.__fixture;
  if(type==='steam.settings.get'&&args.scope==='mouse')return structuredClone(f.steam);
  if(type==='steam.settings.set'&&Number.isInteger(args.mousePercent)){f.savedSteam.push(args.mousePercent);f.steam={...f.steam,percent:args.mousePercent,appliedLive:true};return structuredClone(f.steam)}
- if(type==='screenTouchpads.get')return padState(args.persona);
- if(type==='screenTouchpads.set'){f.savedPads.push(structuredClone(args));Object.assign(f.padProfiles[args.persona],args.config);if(args.config.layout!==undefined)f.padProfiles[args.persona].enabled=args.config.layout!=='off';return padState(args.persona)}
+ if(type==='screenTouchpads.get'){f.padReads=(f.padReads||0)+1;if(f.padReadUnavailable)throw Error('fixture read unavailable');return padState(args.persona);}
+ if(type==='screenTouchpads.set'){
+  f.savedPads.push(structuredClone(args));
+  const outcome=f.holdMaster ? await new Promise(resolve=>f.finishMaster=resolve) : 'ok';
+  if(outcome==='failed')return {ok:false,settingsSaved:false,reason:'settings-write-failed'};
+  if(outcome==='wrong-value')return {...padState(args.persona),settingsSaved:true};
+  if(outcome==='wrong-profile')return {...padState('elite'),settingsSaved:true};
+  if(outcome==='not-saved')return {...padState(args.persona),...args.config,settingsSaved:false};
+  Object.assign(f.padProfiles[args.persona],args.config);
+  if(args.config.layout!==undefined)f.padProfiles[args.persona].enabled=args.config.layout!=='off';
+  const value={...padState(args.persona),settingsSaved:true};
+  if(outcome==='apply-failed')return {...value,ok:false,reason:'native-apply-failed'};
+  return value;
+ }
  throw new Error('Unexpected production IPC: '+type);}`,
 };
 const fixture=`<script setup lang="ts">
@@ -46,9 +61,16 @@ function compile(source,filename,resolveDir){const {descriptor,errors}=parse(sou
 const entry=compile(fixture,'screen-touchpads-polish.vue',root);
 const bundle=await build({stdin:{...entry,contents:entry.contents.replace('export default _component;',`
 import {createApp} from 'vue';import {startGamepad} from './src/gamepad/engine.ts';import {screenTouchpadDefaults} from './src/bridge/screenTouchpads.ts';
+import {bindKeyFeedbackDocument,readKeyFeedback,withKeyFeedbackInputPower} from './src/bridge/keyFeedback';
+import {withGamepadActivation} from './src/gamepad/activationEvidence';
 window.__fixture={steam:{ok:true,available:true,percent:100,pending:false,steamRunning:true,liveAvailable:true},pads:{...screenTouchpadDefaults('steamdeck'),ok:true,available:true,visible:true},savedSteam:[],savedPads:[],presetUpdates:[],currentPersona:'steamdeck',targetEnabled:true};
 window.__fixture.padProfiles=Object.fromEntries(['disabled','steamdeck','dualsense-edge','elite'].map(p=>[p,screenTouchpadDefaults(p)]));
-createApp(_component).mount('#app');startGamepad({router:{currentRoute:{value:{path:'/button-mapping'}},push:async()=>{}}});`)},bundle:true,write:false,format:'iife',platform:'browser',loader:{'.svg':'dataurl','.png':'dataurl'},alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'actual-screen-touchpads-controls',setup(b){b.onResolve({filter:/.*/},args=>{const key=args.path==='./ipc' && /src[/\\]bridge[/\\]/.test(args.importer)?'@/bridge/ipc':args.path;return mocks[key]?{path:key,namespace:'mock'}:undefined});b.onLoad({filter:/.*/,namespace:'mock'},args=>({contents:mocks[args.path],loader:'ts',resolveDir:root}));b.onLoad({filter:/\.vue$/},args=>compile(fs.readFileSync(args.path===path.join(root,'src/components/ScreenTouchpadsSettings.vue')&&process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE?process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE:args.path,'utf8'),args.path,path.dirname(args.path)));}}]});
+${feedbackOnly ? `
+const f=window.__fixture;f.sounds=[];f.holdMaster=true;
+f.pressMaster=element=>withKeyFeedbackInputPower([7,2,11],undefined,()=>withGamepadActivation(element,()=>element.click()));
+window.addEventListener('native:keyFeedback.sound',event=>f.sounds.push(event.detail));
+bindKeyFeedbackDocument('pad-master',readKeyFeedback(undefined));` : ''}
+createApp(_component).mount('#app');startGamepad({router:{currentRoute:{value:{path:'/button-mapping'}},push:async()=>{}}});`)},bundle:true,write:false,format:'iife',platform:'browser',loader:{'.svg':'dataurl','.png':'dataurl'},alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'actual-screen-touchpads-controls',setup(b){b.onResolve({filter:/.*/},args=>{if(feedbackOnly&&args.path==='./powerLifecycleState'&&args.importer.endsWith('keyFeedback.ts'))return {path:'feedback-power',namespace:'mock'};const key=args.path==='./ipc' && /src[/\\]bridge[/\\]/.test(args.importer)?'@/bridge/ipc':args.path;return mocks[key]?{path:key,namespace:'mock'}:undefined});b.onLoad({filter:/.*/,namespace:'mock'},args=>({contents:mocks[args.path],loader:'ts',resolveDir:root}));b.onLoad({filter:/\.vue$/},args=>compile(fs.readFileSync(path.normalize(args.path)===path.join(root,'src/components/ScreenTouchpadsSettings.vue')&&process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE?process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE:args.path,'utf8'),args.path,path.dirname(args.path)));}}]});
 const html=`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><style>${css.join('\n')}body{margin:0;padding:20px;background:var(--bg-solid);color:var(--text);font-family:system-ui}section{max-width:520px}button.focused,input.focused{outline:2px solid var(--accent)}</style><div id="app"></div><script src="/fixture.js"></script></html>`;
 const server=createServer((r,res)=>{res.setHeader('Content-Type',r.url==='/fixture.js'?'text/javascript':'text/html;charset=utf-8');res.end(r.url==='/fixture.js'?bundle.outputFiles[0].text:html)});await new Promise(r=>server.listen(0,'127.0.0.1',r));
 let browser;
@@ -87,7 +109,139 @@ try{browser=await chromium.launch({headless:true,executablePath:process.env.YMCC
   cases.push({name:'auto-hide-'+seconds+'-seconds-persists-across-persona-switch',ok:true});
  }
  }
- if(presetOnly){
+ if(choicesOnly){
+  const reads=()=>page.evaluate(()=>window.__fixture.padReads);
+  const writes=()=>page.evaluate(()=>structuredClone(window.__fixture.savedPads));
+  const sounds=()=>page.evaluate(()=>window.__fixture.sounds);
+  const clear=()=>page.evaluate(()=>{window.__fixture.sounds.length=0;});
+  const expected=(...cues)=>cues.map(cue=>({cue,document:'pad-master',power:[7,2,11]}));
+  const trigger=label=>page.getByRole('button',{name:label,exact:true});
+  page.setDefaultTimeout(6000);
+  const menu=()=>page.locator('[role="listbox"][data-gp-dropdown-menu]:not([inert])');
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  const pad=async action=>{
+   await clear();
+   await page.evaluate(action=>window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action,repeat:false,provenance:{keyFeedbackPower:[7,2,11]}}})),action);
+   await page.evaluate(()=>new Promise(requestAnimationFrame));
+   return sounds();
+  };
+  const held=()=>page.waitForFunction(()=>typeof window.__fixture.finishMaster==='function');
+  async function finish(result){await page.evaluate(result=>{const f=window.__fixture;const done=f.finishMaster;delete f.finishMaster;done(result);},result);}
+  async function openTouch(control){await clear();await control.tap();await menu().waitFor();assert.deepEqual(await sounds(),expected('DefaultOk'));await clear();}
+  async function selectTouch(control,label){await openTouch(control);await menu().getByRole('option',{name:label,exact:true}).tap();await held();assert.deepEqual(await sounds(),[],'Closing a selection does not acknowledge a pending write');}
+  async function ready(control){await control.locator('xpath=self::button[not(@disabled)]').waitFor();}
+  async function reachableFrom(start,labels){
+   const locate=label=>page.locator('.touchpad-page-settings').getByLabel(label,{exact:true});
+   const seen=new Set([start]), remaining=[start];
+   while(remaining.length&&labels.some(label=>!seen.has(label))){
+    const from=remaining.shift();
+    for(const direction of ['nav-up','nav-down','nav-left','nav-right']){
+     await locate(from).focus();
+     const cues=await pad(direction);
+     const to=await page.evaluate(()=>document.activeElement?.closest('.touchpad-page-settings')?document.activeElement.getAttribute('aria-label'):null);
+     if(!to||to===from)continue;
+     assert.deepEqual(cues,expected('BasicNav'),from+' → '+to);
+     if(!seen.has(to)){seen.add(to);remaining.push(to);}
+    }
+   }
+   for(const label of labels)assert(seen.has(label),`${label} is not directionally reachable from ${start}: ${[...seen]}`);
+   return [...seen];
+  }
+  for(const height of [720,800]){
+   await page.setViewportSize({width:1280,height});
+   await switchPersona('elite');await switchPersona('steamdeck');
+   const layout=trigger('屏幕触摸板布局');
+   // Explicitly start a fresh known dual-layout profile in each arm.
+   const start=await writes();
+   const common=['触摸板和专用按键自动隐藏','呼出YeManCC控制中心位置','专用按键组合','背部按键组合','触摸板触摸反馈'];
+   const dual=await reachableFrom('触控板总开关',['屏幕触摸板布局','左触摸板映射模式','右触摸板映射模式',...common]);
+   await layout.focus();assert.deepEqual(await pad('confirm'),expected('DefaultOk'));
+   const selected=menu().getByRole('option',{name:'双触摸板',exact:true});
+   assert.equal(await active(selected),true);
+   assert.deepEqual(await pad('confirm'),[],'Same option must not play a save cue');
+   await menu().waitFor({state:'detached'});assert.equal(await active(layout),true);assert.equal((await writes()).length,start.length);
+   await layout.focus();assert.deepEqual(await pad('confirm'),expected('DefaultOk'));
+   assert.deepEqual(await pad('nav-down'),expected('BasicNav'));
+   assert.equal(await active(menu().getByRole('option',{name:'单触摸板',exact:true})),true);
+   assert.deepEqual(await pad('confirm'),[],'Only the original accepted layout may play a confirmation');
+   await held();assert.equal(await layout.innerText(),'双触摸板');
+   await finish('ok');await ready(layout);
+   assert.deepEqual(await sounds(),expected('DefaultOk'));assert.equal(await layout.innerText(),'单触摸板');
+   assert.deepEqual((await writes()).at(-1),{persona:'steamdeck',config:{layout:'single',enabled:true}});
+   const single=await reachableFrom('触控板总开关',['屏幕触摸板布局','单触摸板映射模式',...common]);
+   await openTouch(layout);assert.deepEqual(await pad('back'),expected('DefaultOk'));
+   await menu().waitFor({state:'detached'});assert.equal(await active(layout),true);assert.equal((await writes()).length,start.length+1);
+
+   for(const [label,option,value,config] of [
+   ['单触摸板映射模式','键盘 ↑ / ← / ↓ / →','键盘 ↑ / ← / ↓ / →',{singleMode:'arrows'}],
+    ['触摸板和专用按键自动隐藏','30秒','30秒',{autoHideSeconds:30}],
+    ['呼出YeManCC控制中心位置','同侧【右侧】呼出','同侧【右侧】呼出',{summonPosition:'same',summonEnabled:true,summonPlacementVersion:1}],
+    ['专用按键组合','只开启 Steam','只开启 Steam',{standaloneSpecialMode:'off',specialMask:1,specialEnabled:true}],
+    ['背部按键组合','L4+R4','L4+R4',{rearMask:5,rearEnabled:true}],
+    ['触摸板触摸反馈','强震动反馈','强震动反馈',{touchFeedback:'strong'}],
+    ['屏幕触摸板布局','双触摸板','双触摸板',{layout:'dual',enabled:true}],
+    ['左触摸板映射模式','键盘 ↑ / ← / ↓ / →','键盘 ↑ / ← / ↓ / →',{leftMode:'arrows'}],
+    ['右触摸板映射模式','关闭右侧区域','关闭右侧区域',{rightMode:'off'}],
+   ]){
+    const control=trigger(label),beforeReads=await reads(),beforeWrites=(await writes()).length;
+    await selectTouch(control,option);await finish('ok');await ready(control);
+    assert.equal(await control.innerText(),value,label);assert.deepEqual(await sounds(),expected('DefaultOk'),label);
+    const saved=await writes();assert.equal(saved.length,beforeWrites+1);assert.deepEqual(saved.at(-1),{persona:'steamdeck',config});
+    assert.equal(await reads(),beforeReads,label+' success does not request another read');
+   }
+   const hide=trigger('触摸板和专用按键自动隐藏');
+   for(const outcome of ['failed','wrong-value','wrong-profile','not-saved','apply-failed']){
+    const beforeReads=await reads(),beforeWrites=(await writes()).length;
+    await selectTouch(hide,'45秒');await finish(outcome);await ready(hide);
+    assert.deepEqual(await sounds(),[],outcome);
+    assert.equal(await hide.innerText(),outcome==='apply-failed'?'45秒':'30秒',outcome);
+    assert.equal((await writes()).length,beforeWrites+1);
+    assert.equal(await reads(),beforeReads+(['failed','wrong-profile','not-saved'].includes(outcome)?1:0),outcome);
+   }
+   await selectTouch(hide,'60秒');await switchPersona('elite');await clear();await finish('ok');await page.evaluate(()=>new Promise(requestAnimationFrame));
+   assert.equal(await hide.innerText(),'15秒');assert.deepEqual(await sounds(),[],'An inactive editor cannot announce a saved choice');
+   await selectTouch(hide,'30秒');
+   const beforeReadFailure=await reads(), beforeWriteFailure=(await writes()).length;
+   await page.evaluate(()=>{window.__fixture.padReadUnavailable=true;});
+   await finish('failed');
+   await page.waitForFunction(n=>window.__fixture.padReads===n+1,beforeReadFailure);
+   assert.equal(await hide.isDisabled(),true);assert.deepEqual(await sounds(),[]);
+   assert.equal((await writes()).length,beforeWriteFailure);
+   await page.evaluate(()=>{window.__fixture.padReadUnavailable=false;});
+   // Restore only the fixture memory between sizes, not via a product write.
+   await page.evaluate(()=>{const f=window.__fixture;Object.assign(f.padProfiles.steamdeck,f.pads);});
+   cases.push({name:'each live dropdown owns one confirmed cue, with rejected and retired controls at 1280x'+height,ok:true,directionalReachability:{dual,single}});
+  }
+  assert.deepEqual(errors,[]);
+  fs.writeFileSync(path.join(out,'browser-verification.json'),JSON.stringify({ok:true,selection:'choice-feedback-only',cases,errors,realGamepadEngine:true,realVueComponents:true,realDeviceWrites:false},null,2));
+  console.log(`SCREEN_CHOICE_FEEDBACK_OK ${cases.length}`);
+ }else if(feedbackOnly){
+  const master=page.getByRole('switch',{name:'触控板总开关',exact:true});
+  const sounds=()=>page.evaluate(()=>window.__fixture.sounds);
+  async function held(){await page.waitForFunction(()=>typeof window.__fixture.finishMaster==='function');assert.deepEqual(await sounds(),[]);}
+  async function finish(result){await page.evaluate(result=>{const f=window.__fixture;const done=f.finishMaster;delete f.finishMaster;done(result);},result);}
+  assert.equal(await master.getAttribute('aria-checked'),'true');
+  await master.tap();await held();await finish('failed');
+  await page.getByText('设置保存失败，未应用。',{exact:true}).waitFor();
+  assert.equal(await master.getAttribute('aria-checked'),'true');assert.deepEqual(await sounds(),[]);
+  cases.push({name:'failed save restores master without a cue',ok:true});
+  await master.tap();await held();await finish('ok');
+  await page.waitForFunction(()=>window.__fixture.sounds.length===1);
+  assert.deepEqual(await sounds(),[{cue:'ToggleOff',document:'pad-master',power:[7,2,11]}]);
+  cases.push({name:'trusted touch confirms OFF only after save',ok:true});
+  await page.evaluate(()=>window.__fixture.sounds=[]);
+  await master.evaluate(el=>window.__fixture.pressMaster(el));await held();await finish('ok');
+  await page.waitForFunction(()=>window.__fixture.sounds.length===1);
+  assert.deepEqual(await sounds(),[{cue:'ToggleOn',document:'pad-master',power:[7,2,11]}]);
+  cases.push({name:'gamepad confirms ON only after save',ok:true});
+  await page.evaluate(()=>window.__fixture.sounds=[]);
+  await master.tap();await held();await switchPersona('elite');await finish('ok');
+  assert.equal(await master.getAttribute('aria-checked'),'true');assert.deepEqual(await sounds(),[]);
+  cases.push({name:'late receipt from the removed persona stays silent',ok:true});
+  assert.deepEqual(errors,[]);
+  fs.writeFileSync(path.join(out,'browser-verification.json'),JSON.stringify({ok:true,selection:'master-feedback-only',cases,errors},null,2));
+  console.log(`SCREEN_MASTER_FEEDBACK_OK ${cases.length}`);
+ }else if(presetOnly){
   for(const height of [720,800]){
    await page.setViewportSize({width:1280,height});await page.addStyleTag({content:'section{margin-left:auto;width:520px}'});
    for(const persona of ['disabled','steamdeck','dualsense-edge','elite']){

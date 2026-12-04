@@ -6,7 +6,7 @@ import Toggle from '@/components/Toggle.vue';
 import Dropdown from '@/components/Dropdown.vue';
 import Slider from '@/components/Slider.vue';
 import { getUiSetting, loadUiSettings } from '@/bridge/uiSettings';
-import { on } from '@/bridge/ipc';
+import { isNativeRuntime, on } from '@/bridge/ipc';
 import { resolveScreenTouchpadPreset } from '@/bridge/screenTouchpadDefaults';
 import { LEFT_TOUCHPAD_MODES, RIGHT_TOUCHPAD_MODES, SINGLE_TOUCHPAD_MODES, SCREEN_TOUCHPAD_LAYOUTS,
   screenSummonPositions, STANDALONE_SPECIAL_MODES, TOUCH_FEEDBACK_MODES, SCREEN_AUTO_HIDE_OPTIONS, screenTouchpadsGet, screenTouchpadsSet, screenTouchpadProfile, screenTouchpadDefaults,
@@ -22,8 +22,10 @@ const summonOptions=computed(()=>screenSummonPositions(placement.value));
 function syncPlacement(){placement.value=getUiSetting('windowPlacement');}
 const state = ref<ScreenTouchpadState>({ ...screenTouchpadDefaults(profile), persona: profile, ok: true, available: true, visible: false });
 const loading = ref(true), saving = ref(false);
+const committingChoice = ref(false);
 const error = ref('');
 let disposed = false, generation = 0;
+let feedbackEpoch = 0;
 let unsubscribe: (() => void) | undefined;
 let queued: Partial<ScreenTouchpadConfig> = {};
 let debounce: ReturnType<typeof setTimeout> | undefined;
@@ -31,6 +33,7 @@ let inFlight: Promise<ScreenTouchpadState> | undefined;
 const baseLocked = computed(() => props.disabled || loading.value);
 const masterEnabled = computed(() => state.value.masterEnabled !== false);
 const locked = computed(() => baseLocked.value || !masterEnabled.value);
+const choicesLocked = computed(() => locked.value || saving.value);
 const psAllowed = computed(() => profile === 'dualsense-edge' && props.ps5Enabled &&
   (props.presetConfig !== undefined || state.value.ps5Available === true));
 const deckAllowed = computed(() => profile === 'steamdeck' && props.steamDeckEnabled && (props.presetConfig !== undefined || state.value.steamDeckAvailable === true));
@@ -84,11 +87,14 @@ async function refresh(): Promise<void> {
   if (disposed || saving.value || Object.keys(queued).length) return;
   if(props.presetConfig){state.value={...resolveScreenTouchpadPreset(profile,props.presetConfig),persona:profile,ok:true,available:true,visible:false,reason:'boot-mode-preset'};loading.value=false;return;}
   const ticket = ++generation;
-  try { const next = await screenTouchpadsGet(profile); if (!disposed && ticket === generation) { state.value = next; error.value = ''; } }
+  try {
+    const next = await screenTouchpadsGet(profile);
+    if (next?.persona !== profile) throw new Error('触摸板档位未确认');
+    if (!disposed && ticket === generation) { state.value = next; loading.value = false; error.value = ''; }
+  }
   catch (e) { if (!disposed && ticket === generation) error.value = e instanceof Error ? e.message : String(e); }
-  finally { if (!disposed && ticket === generation) loading.value = false; }
 }
-async function flush(): Promise<void> {
+async function flush(): Promise<ScreenTouchpadState | undefined> {
   if (debounce !== undefined) { clearTimeout(debounce); debounce = undefined; }
   if (disposed || baseLocked.value || saving.value || !Object.keys(queued).length) return;
   const patch = queued; queued = {}; ++generation; saving.value = true;
@@ -96,40 +102,77 @@ async function flush(): Promise<void> {
     inFlight = screenTouchpadsSet(patch, profile);
     const next = await inFlight;
     if (!disposed) {
-      if (!next.ok && !next.settingsSaved) {
-        error.value = next.reason === 'settings-write-failed' ? '设置保存失败，未应用。' : '设置未成功应用，请重试。';
+      if (next?.persona !== profile || (isNativeRuntime ? next.settingsSaved !== true : next.ok !== true)) {
+        error.value = next?.reason === 'settings-write-failed' ? '设置保存失败，未应用。' : '设置未成功应用，请重试。';
         await refreshAfterFailure();
       } else {
         state.value = { ...next, ...queued };
         // A committed config with a native error is rendered from actual state;
         // do not label it unsaved or freeze a stale runtime message in error.value.
         error.value = !next.ok && !next.error ? '设置已保存，但触摸板暂未就绪，请重新开启后重试。' : '';
+        return next;
       }
     }
   } catch (e) { if (!disposed) { error.value = e instanceof Error ? e.message : String(e); await refreshAfterFailure(); } }
   finally { inFlight = undefined; if (!disposed) { saving.value = false; if (Object.keys(queued).length) void flush(); } }
 }
 async function refreshAfterFailure(): Promise<void> {
-  try { const actual = await screenTouchpadsGet(profile); if (!disposed) state.value = { ...actual, ...queued }; } catch { /* retain failure */ }
+  try {
+    const actual = await screenTouchpadsGet(profile);
+    if (actual?.persona === profile) {
+      if (!disposed) state.value = { ...actual, ...queued };
+      return;
+    }
+  } catch { /* retain failure */ }
+  if (!disposed) { queued = {}; loading.value = true; }
 }
-function change(patch: Partial<ScreenTouchpadConfig>, delayed = false): void {
-  if (baseLocked.value || disposed || (!masterEnabled.value && patch.masterEnabled === undefined)) return;
+function editPreset(preset: ScreenTouchpadConfig, patch: Partial<ScreenTouchpadConfig>): void {
   state.value = { ...state.value, ...patch };
-  if(props.presetConfig){const config={...props.presetConfig,...patch};if(patch.layout!==undefined)config.enabled=patch.layout!=='off';emit('preset-update',config);return;}
+  emit('preset-update', { ...preset, ...patch });
+}
+function changeSlider(patch: Partial<ScreenTouchpadConfig>): void {
+  if (locked.value || committingChoice.value || disposed) return;
+  if (props.presetConfig) { editPreset(props.presetConfig, patch); return; }
+  state.value = { ...state.value, ...patch };
   queued = { ...queued, ...patch };
   if (debounce !== undefined) clearTimeout(debounce);
-  if (delayed) debounce = setTimeout(() => { debounce = undefined; void flush(); }, 180);
-  else { debounce = undefined; void flush(); }
+  debounce = setTimeout(() => { debounce = undefined; void flush(); }, 180);
 }
-function changeSpecial(value: string | number): void {
+function matchesPatch(config: ScreenTouchpadConfig, patch: Partial<ScreenTouchpadConfig>): boolean {
+  return (Object.keys(patch) as (keyof ScreenTouchpadConfig)[]).every(key => config[key] === patch[key]);
+}
+async function commitChoice(patch: Partial<ScreenTouchpadConfig>, accepted: () => void): Promise<void> {
+  if (disposed || baseLocked.value || saving.value || committingChoice.value ||
+      (!masterEnabled.value && patch.masterEnabled === undefined) || matchesPatch(state.value, patch)) return;
+  const epoch = feedbackEpoch;
+  if (props.presetConfig) {
+    editPreset(props.presetConfig, patch);
+    accepted();
+    return;
+  }
+  committingChoice.value = true;
+  queued = { ...queued, ...patch };
+  try {
+    const result = await flush();
+    if (!disposed && !props.presetConfig && epoch === feedbackEpoch && result?.ok === true &&
+        matchesPatch(result, patch) && matchesPatch(state.value, patch)) accepted();
+  } finally {
+    committingChoice.value = false;
+  }
+}
+function commitMaster(value: boolean, accepted: () => void): Promise<void> {
+  if (value === masterEnabled.value) return Promise.resolve();
+  return commitChoice({ masterEnabled: value }, accepted);
+}
+function commitSpecial(value: string | number, accepted: () => void): void | Promise<void> {
   if (standaloneSpecial) {
     // Persist only the disabled overlay slot; never mutate outputTarget or a PS/Deck slot.
     if (STANDALONE_SPECIAL_MODES.some(mode => mode.value === value))
-      change({ standaloneSpecialMode: value as ScreenTouchpadConfig['standaloneSpecialMode'] });
-  } else if (value === 'steamdeck') change({ standaloneSpecialMode: 'steamdeck' });
-  else change({ standaloneSpecialMode: 'off', specialMask: Number(value), specialEnabled: Number(value) !== 0 });
+      return commitChoice({ standaloneSpecialMode: value as ScreenTouchpadConfig['standaloneSpecialMode'] }, accepted);
+  } else if (value === 'steamdeck') return commitChoice({ standaloneSpecialMode: 'steamdeck' }, accepted);
+  else return commitChoice({ standaloneSpecialMode: 'off', specialMask: Number(value), specialEnabled: Number(value) !== 0 }, accepted);
 }
-function changeLayout(layout: ScreenTouchpadConfig['layout']): void {
+function commitLayout(layout: ScreenTouchpadConfig['layout'], accepted: () => void): Promise<void> {
   const patch: Partial<ScreenTouchpadConfig> = { layout, enabled: layout !== 'off' };
   // New PS profiles seed native halves in defaults; changing layout must not
   // replace independently saved keyboard/mouse/native mappings.
@@ -138,7 +181,7 @@ function changeLayout(layout: ScreenTouchpadConfig['layout']): void {
     if (state.value.rightMode === 'dualsense') patch.rightMode = 'mouse';
   }
   if (layout === 'single' && state.value.singleMode === 'dualsense' && !psAllowed.value) patch.singleMode = 'mouse';
-  change(patch);
+  return commitChoice(patch, accepted);
 }
 watch(()=>props.presetConfig,()=>{if(props.presetConfig)void refresh();});
 onMounted(() => {
@@ -148,7 +191,7 @@ onMounted(() => {
   if (!disposed && next.persona === profile && !saving.value && !Object.keys(queued).length) { ++generation; state.value = next; loading.value = false; }
 }); });
 onActivated(() => { syncPlacement();void refresh(); });
-onDeactivated(() => { void flush(); });
+onDeactivated(() => { ++feedbackEpoch; void flush(); });
 onBeforeUnmount(() => {
   window.removeEventListener('ui-settings:loaded',syncPlacement);
   window.removeEventListener('ui-settings:changed',syncPlacement);
@@ -165,58 +208,58 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="touchpad-page-settings">
-    <div class="touchpad-master"><div class="touchpad-master-copy"><strong>触控板总开关</strong><span>{{masterEnabled?'当前手柄的设置已启用':'已关闭，保留当前手柄的设置'}}</span></div><Toggle :model-value="masterEnabled" aria-label="触控板总开关" :disabled="baseLocked || saving" @update:model-value="change({masterEnabled:$event})"/></div>
+    <div class="touchpad-master"><div class="touchpad-master-copy"><strong>触控板总开关</strong><span>{{masterEnabled?'当前手柄的设置已启用':'已关闭，保留当前手柄的设置'}}</span></div><Toggle :model-value="masterEnabled" aria-label="触控板总开关" :disabled="baseLocked || saving" :commit="commitMaster"/></div>
     <div class="screen-touchpads-bubble" :class="{'touchpad-disabled':!masterEnabled}">
     <div class="screen-touchpad-layout screen-touchpad-field"><label>屏幕触摸板</label>
-      <Dropdown :model-value="state.layout" :options="SCREEN_TOUCHPAD_LAYOUTS" :disabled="locked"
-        aria-label="屏幕触摸板布局" @update:model-value="changeLayout($event as ScreenTouchpadConfig['layout'])" />
+      <Dropdown :model-value="state.layout" :options="SCREEN_TOUCHPAD_LAYOUTS" :disabled="choicesLocked"
+        aria-label="屏幕触摸板布局" :commit="(value, accepted) => commitLayout(value as ScreenTouchpadConfig['layout'], accepted)" />
     </div>
     <div class="screen-touchpad-auto-hide screen-touchpad-field" title="触摸板、控制中心呼出键和专用按键闲置后完全不可见，触摸原区域即可恢复；保持按住时不会隐藏。">
       <label>自动隐藏</label>
-      <Dropdown :model-value="state.autoHideSeconds ?? 15" :options="SCREEN_AUTO_HIDE_OPTIONS" :disabled="locked"
-        aria-label="触摸板和专用按键自动隐藏" @update:model-value="change({ autoHideSeconds: $event as ScreenTouchpadConfig['autoHideSeconds'] })" />
+      <Dropdown :model-value="state.autoHideSeconds ?? 15" :options="SCREEN_AUTO_HIDE_OPTIONS" :disabled="choicesLocked"
+        aria-label="触摸板和专用按键自动隐藏" :commit="(value, accepted) => commitChoice({ autoHideSeconds: value as ScreenTouchpadConfig['autoHideSeconds'] }, accepted)" />
     </div>
     <template v-if="state.layout !== 'off'">
       <div v-if="state.layout === 'single'" class="screen-touchpad-single-mode screen-touchpad-field"><label>触摸板映射</label>
-        <Dropdown :model-value="state.singleMode" :options="singleModes" :disabled="locked"
-          aria-label="单触摸板映射模式" @update:model-value="change({ singleMode: $event as ScreenTouchpadConfig['singleMode'] })" />
+        <Dropdown :model-value="state.singleMode" :options="singleModes" :disabled="choicesLocked"
+          aria-label="单触摸板映射模式" :commit="(value, accepted) => commitChoice({ singleMode: value as ScreenTouchpadConfig['singleMode'] }, accepted)" />
       </div>
       <template v-else>
         <div class="screen-touchpad-mode screen-touchpad-field"><label>左侧映射</label>
-          <Dropdown :model-value="state.leftMode" :options="leftModes" :disabled="locked"
-            aria-label="左触摸板映射模式" @update:model-value="change({ leftMode: $event as ScreenTouchpadConfig['leftMode'] })" />
+          <Dropdown :model-value="state.leftMode" :options="leftModes" :disabled="choicesLocked"
+            aria-label="左触摸板映射模式" :commit="(value, accepted) => commitChoice({ leftMode: value as ScreenTouchpadConfig['leftMode'] }, accepted)" />
         </div>
         <div class="screen-touchpad-mode screen-touchpad-field"><label>右侧映射</label>
-          <Dropdown :model-value="state.rightMode" :options="rightModes" :disabled="locked"
-            aria-label="右触摸板映射模式" @update:model-value="change({ rightMode: $event as ScreenTouchpadConfig['rightMode'] })" />
+          <Dropdown :model-value="state.rightMode" :options="rightModes" :disabled="choicesLocked"
+            aria-label="右触摸板映射模式" :commit="(value, accepted) => commitChoice({ rightMode: value as ScreenTouchpadConfig['rightMode'] }, accepted)" />
         </div>
       </template>
     </template>
     <div class="screen-control-selects" data-gp-group="screen-control-selects">
       <div class="screen-control-select screen-touchpad-field"><label>呼出YeManCC控制中心</label>
-        <Dropdown :model-value="state.summonPosition" :options="summonOptions" :disabled="locked"
-          aria-label="呼出YeManCC控制中心位置" @update:model-value="change({ summonPosition: $event as ScreenTouchpadConfig['summonPosition'], summonEnabled: $event !== 'off' })" />
+        <Dropdown :model-value="state.summonPosition" :options="summonOptions" :disabled="choicesLocked"
+          aria-label="呼出YeManCC控制中心位置" :commit="(value, accepted) => commitChoice({ summonPosition: value as ScreenTouchpadConfig['summonPosition'], summonEnabled: value !== 'off' }, accepted)" />
       </div>
       <div class="screen-control-select screen-touchpad-field"><label>{{presetConfig?'屏幕专用按键 · 触摸':'专用按键'}}</label>
-        <Dropdown :model-value="specialSelection" :options="specialOptions" :disabled="locked"
-          aria-label="专用按键组合" @update:model-value="changeSpecial($event)" />
+        <Dropdown :model-value="specialSelection" :options="specialOptions" :disabled="choicesLocked"
+          aria-label="专用按键组合" :commit="commitSpecial" />
       </div>
       <div class="screen-control-select screen-touchpad-field"><label>{{presetConfig?'屏幕背部按键 · 触摸':'背部按键'}}</label>
-        <Dropdown :model-value="state.rearMask" :options="rearOptions" :disabled="locked || !rearSupported"
-          aria-label="背部按键组合" placeholder="选择组合" @update:model-value="change({ rearMask: Number($event), rearEnabled: Number($event) !== 0 })" />
+        <Dropdown :model-value="state.rearMask" :options="rearOptions" :disabled="choicesLocked || !rearSupported"
+          aria-label="背部按键组合" placeholder="选择组合" :commit="(value, accepted) => commitChoice({ rearMask: Number(value), rearEnabled: Number(value) !== 0 }, accepted)" />
       </div>
       <div v-if="overlaysEnabled" class="screen-touchpad-feedback screen-touchpad-field" title="触摸板和屏幕按键共用掌机内置手柄马达：按下轻震，触摸板滑动一段距离后再轻震。无需开启虚拟手柄；实际手感依机型而定。"><label>触摸反馈</label>
-        <Dropdown :model-value="state.touchFeedback ?? 'medium'" :options="TOUCH_FEEDBACK_MODES" :disabled="locked"
-          aria-label="触摸板触摸反馈" @update:model-value="change({ touchFeedback: $event as ScreenTouchpadConfig['touchFeedback'] })" />
+        <Dropdown :model-value="state.touchFeedback ?? 'medium'" :options="TOUCH_FEEDBACK_MODES" :disabled="choicesLocked"
+          aria-label="触摸板触摸反馈" :commit="(value, accepted) => commitChoice({ touchFeedback: value as ScreenTouchpadConfig['touchFeedback'] }, accepted)" />
       </div>
     </div>
     <div v-if="overlaysEnabled" class="screen-touchpad-sliders">
       <Slider :model-value="state.scale" label="触摸板缩放" unit="%" :min="50" :max="200" :step="5"
-        :accelerate="false" :disabled="locked" @update:model-value="change({ scale: $event }, true)" />
+        :accelerate="false" :disabled="locked || committingChoice" @update:model-value="changeSlider({ scale: $event })" />
       <Slider :model-value="state.transparency" label="触摸板显示透明度" unit="%" :min="0" :max="100" :step="5" title="触摸板和屏幕按键按住时可见度提升 50%（最高 100%）并显示外发光，松开恢复。"
-        :disabled="locked" @update:model-value="change({ transparency: $event }, true)" />
+        :disabled="locked || committingChoice" @update:model-value="changeSlider({ transparency: $event })" />
       <Slider v-if="state.layout !== 'off' && mouseEnabled" class="screen-touchpad-mouse-sensitivity" :model-value="state.mouseSensitivity" label="触摸板鼠标灵敏度" unit="%"
-        :min="10" :max="300" :step="5" :disabled="locked" @update:model-value="change({ mouseSensitivity: $event }, true)" />
+        :min="10" :max="300" :step="5" :disabled="locked || committingChoice" @update:model-value="changeSlider({ mouseSensitivity: $event })" />
     </div>
     <p v-if="status" class="muted screen-touchpad-status" role="status">{{ status }}</p>
     </div>
