@@ -224,8 +224,22 @@ function workspaceDropdownOptionText(option) {
 }
 function workspaceDropdownTrigger(state) { return state?.trigger || null; }
 function workspaceDropdownOpen(state) { return Boolean(state?.open); }
+function workspaceInputTarget(target) {
+  return target && target !== document.body && isVisuallyPresent(target) &&
+    !target.matches(':disabled') && !target.closest('[inert], [aria-disabled="true"], [aria-hidden="true"]');
+}
+function workspaceDropdownOptionAvailable(option) {
+  return option && !option.hidden && !option.disabled && !option.parentElement?.matches('optgroup:disabled, optgroup[hidden]');
+}
 function workspaceDropdownVisibleOptions(state) {
-  return [...(state?.select?.options || [])].filter(option => !option.disabled);
+  return [...(state?.select?.options || [])].filter(workspaceDropdownOptionAvailable);
+}
+function workspaceDropdownOwnerCurrent(state) {
+  return state?.select?.isConnected && !state.select.matches(':disabled') && workspaceInputTarget(state.trigger) &&
+    state.trigger.closest('.modal') === activeWorkspaceModal();
+}
+function workspaceDropdownCurrent(state) {
+  return state?.open && openWorkspaceDropdownState === state && workspaceDropdownOwnerCurrent(state);
 }
 function workspaceDropdownSetPosition(state) {
   if (!state?.menu || !state.open || !state.trigger) return;
@@ -279,13 +293,18 @@ function closeWorkspaceDropdownAtBoundary(target) {
   if (element && (state.wrapper?.contains(element) || state.menu?.contains(element))) return false;
   return closeWorkspaceDropdown(false);
 }
-function workspaceDropdownSelect(state, index) {
-  if (!state?.select) return;
+function workspaceDropdownSelect(state, index, item) {
+  if (item && item.parentElement !== state.menu) return;
+  if (!workspaceDropdownCurrent(state)) {
+    if (state === openWorkspaceDropdownState) closeWorkspaceDropdown(false);
+    return;
+  }
   const option = state.select.options[index];
-  if (!option || option.disabled) return;
+  if (!workspaceDropdownOptionAvailable(option)) return;
+  const changed = state.select.selectedIndex !== index;
   state.select.selectedIndex = index;
-  state.select.dispatchEvent(new Event('change', { bubbles: true }));
   closeWorkspaceDropdown(true);
+  if (changed) state.select.dispatchEvent(new Event('change', { bubbles: true }));
 }
 function workspaceDropdownMove(state, direction) {
   if (!state?.open) return false;
@@ -312,36 +331,24 @@ function refreshWorkspaceDropdown(select) {
   state.trigger.disabled = select.disabled;
   state.trigger.setAttribute('aria-disabled', String(select.disabled));
   state.menu.replaceChildren();
+  if (!state.open) return;
   [...select.options].forEach((option, index) => {
+    if (option.hidden || option.parentElement?.matches('optgroup[hidden]')) return;
     const item = document.createElement('button');
     item.type = 'button';
     item.className = 'workspace-dropdown-option';
     item.dataset.optionIndex = String(index);
     item.setAttribute('role', 'option');
     item.setAttribute('aria-selected', String(index === select.selectedIndex));
-    item.disabled = option.disabled;
+    item.disabled = !workspaceDropdownOptionAvailable(option);
     item.innerHTML = `<span>${escapeHtml(workspaceDropdownOptionText(option))}</span>${index === select.selectedIndex ? '<b aria-hidden="true">✓</b>' : ''}`;
     item.addEventListener('mouseenter', () => {
+      if (item.disabled || item.parentElement !== state.menu || !workspaceDropdownCurrent(state)) return;
       state.highlight = index;
       state.menu.querySelectorAll('.workspace-dropdown-option').forEach(node => node.classList.remove('highlighted'));
       item.classList.add('highlighted');
     });
-    item.addEventListener('click', () => workspaceDropdownSelect(state, index));
-    item.addEventListener('keydown', event => {
-      if (['ArrowUp', 'ArrowDown'].includes(event.key)) {
-        event.preventDefault();
-        event.stopPropagation();
-        workspaceDropdownMove(state, event.key === 'ArrowDown' ? 1 : -1);
-      } else if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        event.stopPropagation();
-        workspaceDropdownSelect(state, index);
-      } else if (event.key === 'Escape' || event.key === 'Esc') {
-        event.preventDefault();
-        event.stopPropagation();
-        closeWorkspaceDropdown(true);
-      }
-    });
+    item.addEventListener('click', () => workspaceDropdownSelect(state, index, item));
     state.menu.appendChild(item);
   });
   if (state.open) {
@@ -350,19 +357,19 @@ function refreshWorkspaceDropdown(select) {
   }
 }
 function openWorkspaceDropdown(state, fromGamepad = false, initialDirection = 0) {
-  if (!state || state.select.disabled) return false;
+  if (!workspaceDropdownOwnerCurrent(state)) return false;
   if (openWorkspaceDropdownState && openWorkspaceDropdownState !== state) closeWorkspaceDropdown(false);
   if (state.open) return true;
   state.open = true;
+  const revision = state.openRevision = (state.openRevision || 0) + 1;
   openWorkspaceDropdownState = state;
-  state.highlight = state.select.selectedIndex >= 0 ? state.select.selectedIndex : 0;
   state.wrapper.classList.add('is-open');
   state.menu.classList.add('is-open');
   state.trigger.setAttribute('aria-expanded', 'true');
   document.body.appendChild(state.menu);
-  workspaceDropdownSetPosition(state);
+  refreshWorkspaceDropdown(state.select);
   requestAnimationFrame(() => {
-    if (!state.open) return;
+    if (revision !== state.openRevision || !workspaceDropdownCurrent(state)) return;
     if (initialDirection) workspaceDropdownMove(state, initialDirection);
     else if (fromGamepad) state.menu.querySelector(`[data-option-index="${state.highlight}"]`)?.focus({ preventScroll: true });
   });
@@ -371,26 +378,34 @@ function openWorkspaceDropdown(state, fromGamepad = false, initialDirection = 0)
 function workspaceDropdownKey(event) {
   const state = openWorkspaceDropdownState;
   const eventTarget = event.target instanceof Element ? event.target : document.activeElement;
-  if (state?.open && state.menu?.contains(eventTarget)) {
-    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+  const accept = event.key === 'Enter' || event.key === ' ';
+  const back = event.key === 'Escape' || event.key === 'Esc' || event.code === 'Escape';
+  if (state) {
+    if (!workspaceDropdownCurrent(state)) {
+      const fromOldMenu = state.menu.contains(eventTarget) || eventTarget === state.trigger;
+      closeWorkspaceDropdown(false);
+      if (!accept || !fromOldMenu) return false;
       event.preventDefault();
       event.stopPropagation();
-      return workspaceDropdownMove(state, event.key === 'ArrowDown' ? 1 : -1);
-    }
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      event.stopPropagation();
-      workspaceDropdownSelect(state, state.highlight);
       return true;
     }
-    return false;
+    if (!accept && !back && !event.key.startsWith('Arrow') && !(event.workspaceAction && event.key === 'x')) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    if (back) closeWorkspaceDropdown(true);
+    else if (accept) {
+      const focusedOption = !event.workspaceAction && state.menu.contains(eventTarget) ? eventTarget.closest('[data-option-index]') : null;
+      workspaceDropdownSelect(state, focusedOption ? Number(focusedOption.dataset.optionIndex) : state.highlight, focusedOption);
+    }
+    else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') workspaceDropdownMove(state, event.key === 'ArrowDown' ? 1 : -1);
+    return true;
   }
   const trigger = eventTarget?.closest?.('.workspace-dropdown-trigger') || null;
   const triggerState = trigger ? workspaceDropdownStates.get(trigger.closest('.workspace-dropdown')?.querySelector('select')) : null;
   if (!triggerState) return false;
   // Direction keys only move the focused control. Opening is an explicit
   // accept action, matching the YeManCC main-program interaction contract.
-  if (event.key === 'Enter' || event.key === ' ') {
+  if (accept) {
     event.preventDefault();
     event.stopPropagation();
     return openWorkspaceDropdown(triggerState, true);
@@ -424,7 +439,6 @@ function upgradeWorkspaceSelect(select) {
   select.parentElement?.insertBefore(wrapper, select);
   wrapper.append(select, trigger, menu);
   trigger.addEventListener('click', () => state.open ? closeWorkspaceDropdown(true) : openWorkspaceDropdown(state));
-  trigger.addEventListener('keydown', event => workspaceDropdownKey(event));
   select.addEventListener('change', () => refreshWorkspaceDropdown(select));
   refreshWorkspaceDropdown(select);
   return state;
@@ -2416,7 +2430,6 @@ function handleIdentitySearchGamepadKey(event) {
 function handleModalGamepadKey(event) {
   const modal = activeWorkspaceModal();
   if (!modal) return false;
-  if (workspaceDropdownKey(event)) return true;
   if (modal.id === 'artwork-action-modal' && handleArtworkActionGamepadKey(event)) return true;
   if (modal.id === 'identity-search-modal' && handleIdentitySearchGamepadKey(event)) return true;
   const key = event.key;
@@ -4755,6 +4768,7 @@ function routeWorkspaceKey(event) {
   if (semanticWorkspaceAction && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) {
     finishControllerTextInput(document.activeElement);
   }
+  if (workspaceDropdownKey(event)) return;
   if(isBack&&librarySidebarState()?.page!=='library'&&librarySidebarState()&&!activeWorkspaceModal()){event.preventDefault();controllerBackLastAt=0;if(controllerBackResetTimer)window.clearTimeout(controllerBackResetTimer);controllerBackResetTimer=0;librarySidebarPage();return;}
   if (isBack) {
     event.preventDefault();
@@ -4779,7 +4793,6 @@ function routeWorkspaceKey(event) {
       }, CONTROLLER_B_DOUBLE_MS + 40);
     }
     if (!$('#steam-add-notice-modal').classList.contains('hidden')) return closeSteamAddNotice();
-    if (closeWorkspaceDropdown(true)) return;
     if (closeArtworkActionMenu(true)) return;
     if (!busy.classList.contains('hidden')) return cancelActiveTask();
     if (!$('#identity-search-modal').classList.contains('hidden')) return cancelIdentitySearch();
@@ -4811,18 +4824,25 @@ const workspaceFeedback = Object.freeze({ silent: 0, move: 1, section: 2, open: 
 const workspaceDismissControls = new Set([
   'confirm-cancel', 'confirm-close', 'steam-add-notice-close', 'steam-add-notice-confirm',
   'edit-back-button', 'edit-launch-close', 'edit-launch-cancel', 'artwork-action-close',
-  'artwork-search-close', 'artwork-search-cancel', 'shared-wallpaper-playback-close',
+  'artwork-search-close', 'artwork-search-cancel', 'shared-wallpaper-playback-close', 'shared-wallpaper-playback-back',
   'identity-search-cancel', 'steam-commit-close', 'steam-commit-cancel', 'steam-delete-close', 'steam-delete-cancel'
 ]);
 function workspaceFeedbackTarget(target) {
-  return target && target !== document.body && isVisuallyPresent(target) &&
-    !target.matches(':disabled') && !target.closest('[inert], [aria-disabled="true"], [aria-hidden="true"], [data-key-feedback-silent]');
+  return workspaceInputTarget(target) && !target.closest('[data-key-feedback-silent]');
+}
+function workspaceDraftDropdownValue(select) {
+  if (!editDraft || !selectedActionGame) return undefined;
+  if (select?.id === 'edit-primary-select') return selectedActionGame.primaryExecutable;
+  if (select?.id === 'edit-bucket-select') return editDraft.bucket;
+  if (select?.id === 'edit-launch-mode') return editorLaunchConfiguration(editDraft.game).mode;
+  return undefined;
 }
 function workspaceActionSnapshot(directional) {
   const focus = document.activeElement;
-  const dropdown = openWorkspaceDropdownState;
+  const dropdown = workspaceDropdownCurrent(openWorkspaceDropdownState) ? openWorkspaceDropdownState : null;
   if (directional) return { focus, dropdown, highlight: dropdown?.highlight };
   return { focus, dropdown, modal: activeWorkspaceModal(), tab: activeTab, page: librarySidebarState()?.page,
+    draft: dropdown && workspaceDraftDropdownValue(dropdown.select), editor: editDraft,
     actionable: workspaceFeedbackTarget(focus),
     editing: focus?.dataset.controllerEditing === 'true', details: focus?.matches('summary') ? focus.parentElement : null,
     expanded: focus?.matches('summary') && focus.parentElement?.open };
@@ -4830,11 +4850,10 @@ function workspaceActionSnapshot(directional) {
 function workspaceActionResult(action, before, directional) {
   const focus = document.activeElement;
   const moved = focus !== before.focus && workspaceFeedbackTarget(focus);
+  if (before.dropdown && !workspaceFeedbackTarget(before.dropdown.trigger)) return workspaceFeedback.silent;
   if (directional) {
-    const movedOption = before.dropdown && before.dropdown === openWorkspaceDropdownState &&
-      before.highlight !== before.dropdown.highlight && workspaceFeedbackTarget(before.dropdown.trigger) &&
-      before.dropdown.trigger.closest('.modal') === activeWorkspaceModal();
-    return moved || movedOption ? workspaceFeedback.move : workspaceFeedback.silent;
+    const movedOption = workspaceDropdownCurrent(before.dropdown) && before.highlight !== before.dropdown.highlight;
+    return (before.dropdown ? movedOption : moved) ? workspaceFeedback.move : workspaceFeedback.silent;
   }
   if (action === 'accept' && before.focus !== document.body && !before.actionable) return workspaceFeedback.silent;
   if (activeTab !== before.tab || librarySidebarState()?.page !== before.page) return workspaceFeedback.section;
@@ -4847,7 +4866,12 @@ function workspaceActionResult(action, before, directional) {
     }
     if (modal) return workspaceFeedback.open;
   }
-  if (action === 'accept' && !before.dropdown && openWorkspaceDropdownState) return workspaceFeedback.confirm;
+  if (action === 'accept' && !before.dropdown && workspaceFeedbackTarget(openWorkspaceDropdownState?.trigger)) return workspaceFeedback.confirm;
+  if (action === 'accept' && before.dropdown && !openWorkspaceDropdownState && before.draft !== undefined && before.editor === editDraft) {
+    const select = before.dropdown.select;
+    const value = workspaceDraftDropdownValue(select);
+    if (value !== before.draft && value === select.value) return workspaceFeedback.confirm;
+  }
   if (action === 'back' && before.dropdown && !openWorkspaceDropdownState) return workspaceFeedback.confirm;
   if (action === 'accept' && (!before.editing && focus === before.focus && focus?.dataset.controllerEditing === 'true' ||
       before.details?.isConnected && before.details.open !== before.expanded)) return workspaceFeedback.confirm;
