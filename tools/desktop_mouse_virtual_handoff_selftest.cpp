@@ -221,9 +221,9 @@ static void testRenewalRouting(bool joy){
     need(!canRetainDuringDesktopProofRenewal(Mode::Auto,next,boundary),"sleep cancels age grace");
     need(!canRetainDuringDesktopProofRenewal(Mode::On,next,waiting(next)),"manual-on does not borrow Auto grace");
 }
-static void testAutoForeground(bool joy){
+static void testAutoForeground(bool joy,bool exclusive=true){
     Runtime worker;
-    Context base;base.desktopOnly=!joy;base.exclusiveDesktop=true;base.exclusiveInput=2;
+    Context base;base.desktopOnly=!joy;base.exclusiveDesktop=exclusive;base.exclusiveInput=exclusive?2:0;
     base.window=1;base.pid=2;base.created=3;base.desktopFocusEpoch=1;
     base.identityKnown=base.classificationKnown=base.desktop=true;
     auto pending=base;pending.window=2;pending.desktopFocusEpoch=2;pending.foregroundPending=true;
@@ -252,11 +252,35 @@ static void testAutoForeground(bool joy){
         starts==1&&stops==0&&rebinds==(joy?0u:1u),"ordinary async focus retains either backend without new provider IO");
     const auto next=pendingReads.load()+1;
     set(pending);need(until([&]{return pendingReads.load()>=next;}),"second unresolved candidate was observed");
-    auto game=ordinary;game.foregroundPending=true;game.gameRunning=true;
+    auto game=ordinary;game.foregroundPending=true;game.gameRunning=true;game.customRule=1;
     set(game);
     need(until([&]{return worker.state().value("scene",std::string{})=="game";})&&starts==1&&stops==1,
         "confirmed game overrides pending foreground immediately for either backend");
     worker.stop();
+}
+static void testDesktopProviderGameBoundary(){
+    for(const bool desktopOnly:{false,true})for(const bool exclusive:{false,true}){
+        Context desktop;desktop.window=1;desktop.pid=2;desktop.created=3;
+        desktop.identityKnown=desktop.classificationKnown=desktop.desktop=true;
+        desktop.desktopOnly=desktopOnly;desktop.exclusiveDesktop=exclusive;desktop.exclusiveInput=exclusive?2:0;
+        desktop.customRule=1;
+        for(const auto mode:{Mode::Auto,Mode::On}){
+            need(decide(mode,desktop).on,"ordinary whitelisted desktop still starts");
+            auto blocked=desktop;blocked.game=true;
+            need(!decide(mode,blocked).on&&std::string_view(decide(mode,blocked).scene)=="game",
+                "a confirmed game cannot be overridden by mouse whitelist or manual On");
+            blocked=desktop;blocked.emulator=true;
+            need(!decide(mode,blocked).on,"an emulator cannot be overridden by mouse whitelist or manual On");
+            blocked=desktop;blocked.gameLibrary=true;
+            need(!decide(mode,blocked).on,"a game library cannot be overridden by mouse whitelist or manual On");
+            blocked=desktop;blocked.physicalDeck=true;
+            need(!decide(mode,blocked).on,"physical Steam Deck cannot fall through to the compatibility provider");
+            blocked=desktop;blocked.powerReady=false;
+            need(!decide(mode,blocked).on,"sleep cannot fall through to the compatibility provider");
+            blocked=desktop;blocked.ymcc=true;
+            need(!decide(mode,blocked).on,"YMCC summon takes precedence over a mouse whitelist");
+        }
+    }
 }
 static Context observation(bool steam){
     Context value;
@@ -386,6 +410,7 @@ int main(){try{
     testRelease(false,false);testRelease(true,true);testRefreshReadback();testLightChoice();
     testLiveFilterReadback();
     testDesktopProofDeadline();testRenewalRouting(false);testRenewalRouting(true);
-    testAutoForeground(false);testAutoForeground(true);
+    testDesktopProviderGameBoundary();
+    testAutoForeground(false);testAutoForeground(true);testAutoForeground(true,false);
     std::cout<<json{{"status","PASS"},{"checks",checks},{"hardware","NOT_TOUCHED"}}.dump()<<'\n';return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

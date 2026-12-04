@@ -106,33 +106,26 @@ inline Decision decide(Mode m,const Context& c){
  if(m==Mode::Off)return {false,"off","manual_off"};
  if(c.virtualController)return {false,"virtual-controller","desktop_virtual_controller_active"};
  if(c.ymcc)return {false,"ymcc","ymcc_foreground_paused"};
- if(m==Mode::Auto&&!c.powerReady)return {false,"unknown","power_not_ready"};
+ if(c.physicalDeck)return {false,"steam","physical_steamdeck"};
+ if(!c.powerReady)return {false,"unknown","power_not_ready"};
+ // A compatible provider can lack an isolation lease, but is still a desktop
+ // mouse. Neither a manual enable nor a mouse whitelist can override a game.
+ if(c.game||c.gameRunning)return {false,"game","game_foreground"};
+ if(c.emulator)return {false,"emulator","emulator_foreground"};
+ if(c.gameLibrary)return {false,"game-library","game_library_foreground"};
  if(c.desktopOnly||c.exclusiveDesktop){
-  if(c.physicalDeck)return {false,"steam","physical_steamdeck"};
-  if(!c.powerReady)return {false,"unknown","power_not_ready"};
   if(!c.desktopDeckKnown)return {false,"unknown","desktop_input_owner_unconfirmed"};
-  if(c.game||c.gameRunning)return {false,"game","game_foreground"};
-  if(c.emulator)return {false,"emulator","emulator_foreground"};
-  if(c.gameLibrary)return {false,"game-library","game_library_foreground"};
   if(!c.identityKnown||!c.classificationKnown)return {false,"unknown","game_classification_unconfirmed"};
   // An empty inventory does not classify a newly launched foreground app.
   if(!c.desktop)return {false,"non-desktop","desktop_surface_required"};
  }
- if(c.foregroundPending){
-  if(c.game||c.gameRunning)return {false,"game","game_foreground"};
-  if(c.emulator)return {false,"emulator","emulator_foreground"};
-  if(c.gameLibrary)return {false,"game-library","game_library_foreground"};
-  return {false,"unknown","foreground_unconfirmed"};
- }
+ if(c.foregroundPending)return {false,"unknown","foreground_unconfirmed"};
  if(!c.window)return {false,"unknown","foreground_unconfirmed"};
  if(!c.customRulesKnown)return {false,"unknown","mouse_rules_unavailable"};
  if(c.customRule<0)return {false,"blacklist","mouse_blacklist_foreground"};
  if(c.exclusiveInput<0)return {false,"unknown","desktop_exclusive_input_lost"};
  if(c.customRule>0)return {true,"desktop","mouse_whitelist_foreground"};
- if(c.emulator)return {false,"emulator","emulator_foreground"};
- if(c.gameLibrary)return {false,"game-library","game_library_foreground"};
  if(m==Mode::On&&(c.desktop||(c.identityKnown&&!c.foregroundImage.empty())))return {true,"manual","manual_on"};
- if(m==Mode::Auto&&c.game)return {false,"game","game_foreground"};
  if(c.desktop)return {true,"desktop","desktop_foreground"};
  // Preserve the legacy provider's default allow for ordinary applications.
  if(c.identityKnown&&!c.foregroundImage.empty())return {true,"desktop","non_game_foreground"};

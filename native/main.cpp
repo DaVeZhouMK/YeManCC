@@ -72510,20 +72510,21 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     const auto epochAtStart=g_desktopMouseBoundary.load(std::memory_order_acquire);
     const auto safetyAtStart=g_desktopMouseSafety.load(std::memory_order_acquire);
     const auto focusAtStart=g_desktopMouseFocusEpoch.load(std::memory_order_acquire);
-    const bool physicalDeck=desktopScoped&&desktopMousePhysicalDeck();
+    const bool physicalDeck=enabled&&desktopMousePhysicalDeck();
     ymcc::sleeppower::SharedPowerV1 desktopPower;
-    const bool powerReady=!(desktopScoped||automatic)||!enabled||captureSharedPowerLifecycle(desktopPower);
+    const bool powerReady=!enabled||captureSharedPowerLifecycle(desktopPower);
     // OFF keeps its existing explicit provider observation and cleanup.
     std::uint64_t deckToken=0;
     const auto deck=desktopOnly&&enabled&&powerReady?
         g_desktopMouseDeckProof.state(GetTickCount64(),desktopMouseDeckPower(desktopPower),&deckToken):DeckState::Unknown;
     if(desktopOnly&&enabled&&!physicalDeck&&powerReady)desktopMouseRefreshDeckProof(desktopPower);
-    const bool summon=(desktopScoped||automatic)&&GetTickCount64()<g_desktopMouseSummonUntil.load(std::memory_order_acquire);
+    const bool summon=enabled&&GetTickCount64()<g_desktopMouseSummonUntil.load(std::memory_order_acquire);
     const bool steam=desktopOnly&&enabled?deck==DeckState::Owned:mouseModeSteamDeckBlocked();
     const bool async=(desktopScoped||automatic)&&enabled&&!physicalDeck&&!summon&&powerReady&&!steam&&(!desktopOnly||deck==DeckState::Clear);
     auto context=async?desktopMouseObserveIdentity(focusAtStart,epochAtStart,desktopOnly,mode):
-        observeForeground(steam,enabled&&!desktopScoped&&!automatic);
+        observeForeground(steam,enabled&&!desktopScoped&&!automatic&&!physicalDeck&&!summon&&powerReady);
     context.powerReady=powerReady;
+    context.physicalDeck=physicalDeck;
     if(summon)context.ymcc=true;
     if(async){context.desktopBoundary=epochAtStart;context.desktopFocusEpoch=focusAtStart;}
     const auto target=g_gameValveObservation.load(std::memory_order_acquire);
@@ -72536,7 +72537,6 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
         context.desktopFocusEpoch=focusAtStart;
         context.desktopSafety=safetyAtStart;
         context.desktopInventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
-        context.physicalDeck=physicalDeck;
         context.gameRunning=target&&target->game.pid!=0;
     }
     if(exclusiveDesktop){
