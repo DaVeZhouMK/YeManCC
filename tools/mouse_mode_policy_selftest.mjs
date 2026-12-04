@@ -26,7 +26,7 @@ for(const variant of variants){
  if(variant==='old-shell-class-filter')rules=rules.replace('if(image==windows+L"\\\\explorer.exe")return true;','if(image==windows+L"\\\\explorer.exe")return windowClass==L"Progman"||windowClass==L"Shell_TrayWnd";');
  fs.writeFileSync(path.join(dir,'mouse_mode_foreground_rules.h'),rules);
  const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8');
- fs.writeFileSync(path.join(dir,'mouse_mode_application_consumer.inc'),extract(main,'mouseModeObserveForeground').code);
+ fs.writeFileSync(path.join(dir,'mouse_mode_application_consumer.inc'),['mousePolicyWakeConfirmedGame','mouseModeObserveForeground'].map(name=>extract(main,name).code).join('\n'));
  fs.writeFileSync(path.join(dir,'mouse_policy_set_consumer.inc'),['mouseModeRequestExpired','mousePolicySet','mousePolicySetDirect','mousePolicyCycle'].map(name=>extract(main,name).code).join('\n'));
  fs.writeFileSync(path.join(dir,'mouse_auto_rules_consumer.inc'),['mouseAutoRulesParse','mouseAutoRulesSnapshot','mouseAutoRulesSet'].map(name=>extract(main,name).code).join('\n'));
  fs.copyFileSync(path.join(root,'native/mouse_mode_application_rules.h'),path.join(dir,'mouse_mode_application_rules.h'));

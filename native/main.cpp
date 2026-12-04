@@ -71691,8 +71691,7 @@ static void nativeDesktopMouseReleaseForExit() {
     appendNativeLifecycleLog("desktop-mouse-exclusive-exit-release",{{"backend","ymcc"},{"ok",released}});
 }
 static void mousePolicyWakeConfirmedGame(){
-    const auto mode=g_mousePolicyMode.load(std::memory_order_relaxed);
-    if(mode==1||(mode==2&&nativeDesktopMouseSupported()))g_mousePolicy.wake();
+    if(g_mousePolicyMode.load(std::memory_order_relaxed)!=0)g_mousePolicy.wake();
 }
 static void mousePolicyGameContextChanged(){desktopMouseBoundary();g_mousePolicy.wake();steamControllerCursorSignal();}
 static void CALLBACK desktopMouseCursorEvent(HWINEVENTHOOK hook,DWORD,HWND,LONG object,LONG child,DWORD,DWORD) {
@@ -72552,6 +72551,14 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     if(summon)context.ymcc=true;
     if(async){context.desktopBoundary=epochAtStart;context.desktopFocusEpoch=focusAtStart;}
     const auto target=g_gameValveObservation.load(std::memory_order_acquire);
+    // Compatibility JoyXoff can keep operating during a pending window read,
+    // but a qualified positive verdict is independent of the window identity.
+    const auto gameOwns=[&](const NativeGameValveSnapshot* game){
+        return enabled&&game&&game->game.pid!=0&&(desktopScoped||
+            (game->generation&&game->game.processCreated&&game->qualificationObservedAt&&
+             game->discoveryState==NativeGameDiscoveryState::Complete));
+    };
+    context.gameRunning=gameOwns(target.get());
     if(desktopScoped){
         context.desktopOnly=desktopOnly;
         context.exclusiveDesktop=exclusiveDesktop;
@@ -72561,7 +72568,6 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
         context.desktopFocusEpoch=focusAtStart;
         context.desktopSafety=safetyAtStart;
         context.desktopInventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
-        context.gameRunning=target&&target->game.pid!=0;
     }
     if(exclusiveDesktop){
         const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
@@ -72645,10 +72651,8 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
         Context unknown;unknown.desktopOnly=desktopOnly;unknown.steam=context.steam;
         unknown.exclusiveDesktop=exclusiveDesktop;unknown.exclusiveInput=context.exclusiveInput;
         // Losing the foreground identity does not revoke the game owner's verdict.
-        if(desktopScoped){
-            const auto currentGame=g_gameValveObservation.load(std::memory_order_acquire);
-            unknown.gameRunning=currentGame&&currentGame->game.pid!=0;
-        }
+        const auto currentGame=g_gameValveObservation.load(std::memory_order_acquire);
+        unknown.gameRunning=gameOwns(currentGame.get());
         // Retry an observation that lost only its foreground identity. A hard
         // boundary still disarms in the pump before any further output.
         unknown.foregroundPending=async&&!context.steam&&

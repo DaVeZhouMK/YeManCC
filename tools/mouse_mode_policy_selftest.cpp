@@ -25,6 +25,7 @@ struct NativeGameValveSnapshot{
  struct {std::uint32_t pid=0;std::uint64_t processCreated=0;std::wstring path;}game;
  NativeGameDiscoveryState discoveryState=NativeGameDiscoveryState::Complete;
  unsigned long long generation=1,rulesEpoch=100;
+ std::uint64_t qualificationObservedAt=0;
 };
 static NativeGameValveSnapshot g_gameValveTarget;
 static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveObservation;
@@ -284,6 +285,31 @@ static void applicationScopeCases(){
  };
  g_gameValveTarget={};g_gameValveTarget.rulesEpoch=g_gameRulesEpoch.load();
  auto browser=observe("c:\\apps\\chrome.exe");need(decide(Mode::Auto,browser).on,"ordinary-browser-with-no-game-enables");
+ const auto confirmedGameCases=[&]{
+ for(int mode:{0,1,2}){
+  g_mousePolicyMode=mode;const auto wakes=mouseRuleWakes;mousePolicyWakeConfirmedGame();
+  need(mouseRuleWakes==wakes+static_cast<unsigned>(mode!=0),"confirmed-game-wakes-both-modes-but-not-off");
+ }
+ g_gameValveTarget.game={20,200,L"C:\\games\\title.exe"};
+ g_gameValveTarget.qualificationObservedAt=1;
+ for(int mode:{1,2}){
+  g_mousePolicyMode=mode;
+  const auto selected=mode==1?Mode::Auto:Mode::On;
+  const auto confirmed=observe("c:\\apps\\chrome.exe");
+  need(confirmed.gameRunning&&!decide(selected,confirmed).on,"compatibility-provider-yields-to-confirmed-game");
+  applicationForeground.foregroundPending=true;applicationForeground.identityKnown=false;
+  const auto pending=mouseModeObserveForeground();
+  need(!awaitForeground(selected,pending)&&!decide(selected,pending).on,"game-proof-bypasses-pending-focus-grace");
+  applicationForeground=confirmed;applicationWindow=901;
+  const auto replaced=mouseModeObserveForeground();
+  need(replaced.gameRunning&&!decide(selected,replaced).on,"foreground-replacement-does-not-discard-game-proof");
+  g_gameValveTarget.discoveryState=NativeGameDiscoveryState::Pending;
+  need(decide(selected,observe("c:\\apps\\chrome.exe")).on,"pending-game-discovery-does-not-block-ordinary-foreground");
+  g_gameValveTarget.discoveryState=NativeGameDiscoveryState::Complete;
+ }
+ g_gameValveTarget={};g_gameValveTarget.rulesEpoch=g_gameRulesEpoch.load();
+ g_mousePolicyMode=1;
+ };
  const auto skippedReads=applicationRuleReads,skippedIdentityReads=applicationForegroundReads;
  g_mousePolicyMode=0;observe("c:\\apps\\ordinary.exe");
  need(applicationRuleReads==skippedReads&&applicationForegroundReads==skippedIdentityReads,"manual-off-does-not-query-foreground-or-load-categories");
@@ -300,6 +326,7 @@ static void applicationScopeCases(){
  need(std::string_view(decide(Mode::On,observe("c:\\apps\\ordinary.exe")).reason)=="ymcc_foreground_paused","compatibility-manual-on-honors-ymcc-summon");
  g_desktopMouseSummonUntil=0;
  g_mousePolicyMode=1;
+ confirmedGameCases();
  {
   std::promise<void> locked,release;auto ready=locked.get_future();auto done=release.get_future();
   std::thread owner([&]{std::lock_guard lock(g_gameRulesMx);locked.set_value();done.wait_for(std::chrono::milliseconds(500));});ready.wait();
