@@ -18,7 +18,7 @@ import { createLocalRadialInputActions } from './inputHost';
 import { emptyRadialFan, isRadialFanChoice, type RadialFanFrame } from './fan';
 import { createLocalRadialFanActions } from './fanHost';
 import { onFanMirrorDisplay, onFanMirrorUiGate } from '@/bridge/deckyFanDisplay';
-import { emptyRadialPerformance, radialPerformanceFrame, applyRadialPerformance, type RadialPerformanceFrame, type RadialPerformanceIntent } from './performance';
+import { emptyRadialPerformance, radialPerformanceFrame, applyRadialPerformance, radialTdpWriteConfirmed, sameRadialPerformanceOwner, type RadialPerformanceFrame, type RadialPerformanceIntent } from './performance';
 interface Identity {wheelId:number;nonce:string}
 interface PowerPeriod {powerGeneration:number;powerSuspendSerial:number}
 interface PowerAdmission extends PowerPeriod {admissionRevision:number}
@@ -220,14 +220,22 @@ export function startRadialHost(router:Router){
         });
         if(session!==s)return;s.snapshot=outcome.snapshot;s.performance=outcome.frame;
         const tdp=outcome.frame.controls.find(control=>control.key==='tdp');if(tdp?.kind==='slider')s.tdp={...s.tdp,min:tdp.min,max:tdp.max,value:tdp.value};
-        await result(outcome.ok,outcome.message,{performance:s.performance,tdp:s.tdp,saved:outcome.saved,applied:outcome.applied,proof:outcome.proof});return;
+        await result(outcome.ok,outcome.message,{performance:s.performance,tdp:s.tdp,saved:outcome.saved,applied:outcome.applied,proof:outcome.proof,
+          ...(outcome.feedbackProof&&actionAdmitted()?{feedbackProof:outcome.feedbackProof}:{})});return;
       }
       if(item.action==='tdp'){
         if(!s.snapshot||!s.tdp.available||typeof v.value!=='number'||!Number.isInteger(v.value)||v.value<s.tdp.min||v.value>s.tdp.max)throw new Error('当前 TDP 值超出设备或策略限值。');
         const capability=await readPower(signal,()=>getTdpExecutionCapability(true));if(!capability.ready||v.value<capability.minPL1||v.value>capability.maxPL1)throw new Error('TDP 通道或限值已变化。');
-        await checkpoint(s,signal);const receipt=await updateContinuousPerformanceControls(s.snapshot.identity,{tdp:v.value},actionAdmitted);
-        if(session!==s)return;s.snapshot=receipt;s.tdp.value=receipt.bank?.tdp??v.value;
-        const proof=receipt.tdpWriteReceipt;await result(!!proof?.ok,proof?.ok?`TDP 已确认写入 ${proof.accepted} W`:'目标已保存；本次硬件写入尚未确认。',{tdp:s.tdp,proof:proof?.proof??'unconfirmed'});return;
+        const before=s.snapshot;
+        await checkpoint(s,signal);const receipt=await updateContinuousPerformanceControls(before.identity,{tdp:v.value},actionAdmitted);
+        if(session!==s)return;s.snapshot=receipt;s.tdp.value=receipt.bank?.tdp??s.tdp.value;
+        s.performance=radialPerformanceFrame(receipt,capability,crypto.randomUUID());
+        const retained=sameRadialPerformanceOwner(before,receipt)&&receipt.bank?.tdp===v.value;
+        const saved=retained&&before.identity.revision!==receipt.identity.revision;
+        const confirmed=radialTdpWriteConfirmed(before,receipt,v.value);
+        await result(confirmed,confirmed?`TDP 已确认写入 ${v.value} W`:saved?'目标已保存；本次硬件写入尚未确认。':retained?'TDP 目标未改变。':'TDP 设置回读不匹配。',
+          {tdp:s.tdp,performance:s.performance,saved,applied:confirmed,proof:confirmed?'write-ack':'unconfirmed',
+           ...(confirmed&&actionAdmitted()?{feedbackProof:'tdp-write-ack'}:{})});return;
       }
       if(item.action==='ymcc.show'||targetRoute){
         if(await result(true,'正在打开 YMCC')!==true||!actionAdmitted())return;

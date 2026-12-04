@@ -51,7 +51,7 @@ const modules={
  'radial-preference-repository':`const s=globalThis.__radialHostFixture;export const getSettingsGeneration=()=>s.generation;export const assertSettingsGeneration=value=>{if(value!==s.generation)throw Error('settings generation changed')};export const readSettingsSection=async key=>structuredClone(s.sections[key]);export const saveSettingsSection=async(key,patch,generation=s.generation)=>{assertSettingsGeneration(generation);s.sections[key]={...s.sections[key],...structuredClone(patch)}};`,
  '@/bridge/settingsRepository':`export const getSettingsGeneration=()=>globalThis.__radialHostFixture.generation;`,
  '@/bridge/yeman':`const s=globalThis.__radialHostFixture;export const getTdpExecutionCapability=async()=>{const value={ready:s.capable,minPL1:5,maxPL1:30},held=s.capabilityRead;if(held){s.capabilityRead=null;held.entered=true;await held.promise;}return value};`,
- '@/bridge/performanceSchedule':`const s=globalThis.__radialHostFixture;export const getContinuousPerformanceSnapshot=async()=>{const value=s.snapshot(),held=s.performanceRead;if(held){s.performanceRead=null;held.entered=true;await held.promise;}return value};export const updateContinuousPerformanceControls=async(identity,patch,admit)=>{if(admit&&!admit())throw Error('fixture scheduler admission refused');s.writes.push({identity,patch});s.bank=s.patch(s.bank,patch,'ac');s.bankRevision++;const held=s.performanceAck;if(held){held.entered=true;await held.promise;}return {...s.snapshot(),tdpWriteReceipt:{requested:s.bank.tdp,accepted:s.ack?s.bank.tdp:null,ok:s.ack,proof:s.ack?'write-ack':'unconfirmed'}};};`,
+ '@/bridge/performanceSchedule':`const s=globalThis.__radialHostFixture;export const getContinuousPerformanceSnapshot=async()=>{const value=s.snapshot(),held=s.performanceRead;if(held){s.performanceRead=null;held.entered=true;await held.promise;}return value};export const updateContinuousPerformanceControls=async(identity,patch,admit)=>{if(admit&&!admit())throw Error('fixture scheduler admission refused');s.writes.push({identity,patch});s.bank=s.patch(s.bank,patch,'ac');s.bankRevision++;const held=s.performanceAck;if(held){held.entered=true;await held.promise;}return {...s.snapshot(),tdpWriteReceipt:{requested:s.bank.tdp,accepted:s.ack?(s.acceptedWatts??s.bank.tdp):null,ok:s.ack,proof:s.ack?'write-ack':'unconfirmed'}};};`,
  'radial-settings':`export const loadRadialSettings=async()=>{const s=globalThis.__radialHostFixture,held=s.settingsRead;if(held&&!(held.skip>0&&held.skip--)){if(!held.shared)s.settingsRead=null;held.entered=true;held.reads=(held.reads??0)+1;const value=await held.promise;if(value?.pages)return value;}return structuredClone(s.model);};`,
 };
 const compiled=await build({stdin:{contents:`export {bindKeyFeedbackDocument,publishKeyFeedbackSettings} from './src/bridge/keyFeedback';export {getSharedPowerLifecycle,getSharedPowerLifecycleDiagnostics,onSharedPowerLifecycle} from './src/bridge/powerLifecycleState';export {startForegroundPowerSourceRefresh} from './src/bridge/powerSource';export {startRadialHost} from './src/radial/host';export {defaultRadialSettings} from './src/radial/model';export {isRadialTestingEnabled} from './src/radial/testingState';export {RADIAL_USER_AVAILABLE} from './src/radial/availability';export {setRadialTestingPreference,syncRadialTestingPreference} from './src/radial/testing';export {loadUiSettings,getUiSetting} from './src/bridge/uiSettings';export {defaultContinuousBank,patchContinuousBank} from './src/bridge/performanceControls';`,resolveDir:root,loader:'ts'},bundle:true,write:false,metafile:true,platform:'node',format:'cjs',alias:{'@':path.join(root,'src')},plugins:[radialHostInputPlugin(toolScope),{name:'radial-memory-contract',setup(b){b.onResolve({filter:/.*/},a=>{const owner=a.importer.replaceAll('\\','/').endsWith('/radial/host.ts');const key=/\/bridge\/(powerLifecycleState|powerSource|keyFeedback)\.ts$/.test(a.importer.replaceAll('\\','/'))&&a.path==='./ipc'?'@/bridge/ipc':a.importer.replaceAll('\\','/').endsWith('/bridge/uiSettings.ts')&&a.path==='./settingsRepository'?'radial-preference-repository':owner&&a.path==='./settings'?'radial-settings':owner&&a.path==='./fanHost'?'radial-fan-host':owner&&a.path==='./inputHost'?'radial-input-host':owner&&a.path==='./utilitiesHost'?'radial-utilities-host':a.path;if(key in modules)return{path:key,namespace:'fixture'};});b.onLoad({filter:/.*/,namespace:'fixture'},a=>({contents:modules[a.path],loader:'ts'}));}}]});
@@ -486,7 +486,7 @@ try{
  emit('radial.summon-request',{source:'shortcut'});await until(()=>state.closed.length>activeBefore);check(state.closed.at(-1).wheelId===owner.wheelId);owner=await summon();
  let result=await intent('tdp',{value:16});check(!result.outcome.ok&&result.outcome.proof==='unconfirmed');check(state.writes.length===1);check(state.writes[0].identity.revision==='captured-0');
  emit('radial.intent',{...owner,intent:result.body});await new Promise(r=>setTimeout(r,5));check(state.writes.length===1);
- state.ack=true;result=await intent('tdp',{value:16});check(result.outcome.ok&&result.outcome.proof==='write-ack');check(state.writes.length===2);
+ state.ack=true;result=await intent('tdp',{value:16});check(result.outcome.ok&&result.outcome.proof==='write-ack'&&result.outcome.feedbackProof==='tdp-write-ack');check(state.writes.length===2);
  result=await intent('tdp',{value:100});check(!result.outcome.ok&&state.writes.length===2);
  result=await intent('tdp',{value:16,issuedAt:Date.now()-8000,expiresAt:Date.now()-3000});check(!result.outcome.ok&&state.writes.length===2);
  state.capable=false;result=await intent('tdp',{value:16});check(!result.outcome.ok&&state.writes.length===2);state.capable=true;
@@ -516,18 +516,6 @@ try{
  }
  result=await intent('ymcc');check(result.outcome.ok&&!result.outcome.feedbackProof);await until(()=>state.windows.includes('ymcc'));
  owner=await summon();result=await intent('settings');check(result.outcome.ok&&!result.outcome.feedbackProof);await until(()=>state.windows.includes('/settings'));
- owner=await summon();
- const performanceFrame=()=>state.results.filter(r=>r.wheelId===owner.wheelId&&r.result.performance).at(-1)?.result.performance??state.calls.filter(c=>c.cmd==='radial.frame'&&c.args.wheelId===owner.wheelId).at(-1)?.args.frame.performance;
- const beforeControls=state.writes.length;
- result=await intent('pages',{control:'tdp',value:16,controlRevision:'stale'});check(!result.outcome.ok&&state.writes.length===beforeControls);
- let source=performanceFrame();check(source.enabled&&source.controls.some(c=>c.key==='bias'));
- result=await intent('pages',{control:'mode',value:'manual',controlRevision:source.sourceRevision});check(result.outcome.ok&&result.outcome.saved&&!result.outcome.applied&&!result.outcome.feedbackProof);check(result.outcome.performance.mode==='manual'&&state.writes.at(-1).patch.mode==='manual');
- source=performanceFrame();result=await intent('pages',{control:'frequencyMHz',value:2300,controlRevision:source.sourceRevision});check(result.outcome.ok&&state.writes.at(-1).patch.manual.frequencyMHz===2300);
- const confirmedCount=state.writes.length;emit('radial.intent',{...owner,intent:result.body});await new Promise(r=>setTimeout(r,5));check(state.writes.length===confirmedCount);
- source=performanceFrame();result=await intent('pages',{control:'coreMode',value:'bigOnly',controlRevision:source.sourceRevision});check(!result.outcome.ok&&state.writes.length===confirmedCount);
- const fanFrame=()=>state.results.filter(r=>r.wheelId===owner.wheelId&&r.result.fan).at(-1)?.result.fan??state.calls.filter(c=>c.cmd==='radial.frame'&&c.args.wheelId===owner.wheelId).at(-1)?.args.frame.fan;
- result=await intent('fanControls',{fanChoice:'soft',fanRevision:'stale'});check(!result.outcome.ok&&state.fan.calls.length===0);
- let fanSource=fanFrame();check(fanSource.available&&fanSource.choice==='off');
  phase='page-handoff-feedback';
  const policy={sound:true,volume:100,vibration:false,intensity:1};
  const {bindKeyFeedbackDocument,publishKeyFeedbackSettings}=module.exports;
@@ -577,7 +565,24 @@ try{
  }
  document.visibilityState='hidden';
  phase='original-host-business-scenarios';
- result=await intent('fanControls',{fanChoice:'soft',fanRevision:fanSource.sourceRevision});check(result.outcome.ok&&result.outcome.saved&&result.outcome.pending&&!result.outcome.applied);await until(()=>state.fan.active);check(state.fan.calls.includes('save:soft')&&state.fan.calls.filter(c=>c==='start').length===1);
+ owner=await summon();
+ state.acceptedWatts=17;result=await intent('tdp',{value:18});check(!result.outcome.ok&&result.outcome.saved&&!result.outcome.applied&&!result.outcome.feedbackProof);
+ delete state.acceptedWatts;
+ const performanceFrame=()=>state.results.filter(r=>r.wheelId===owner.wheelId&&r.result.performance).at(-1)?.result.performance??state.calls.filter(c=>c.cmd==='radial.frame'&&c.args.wheelId===owner.wheelId).at(-1)?.args.frame.performance;
+ const beforeControls=state.writes.length;
+ result=await intent('pages',{control:'tdp',value:16,controlRevision:'stale'});check(!result.outcome.ok&&state.writes.length===beforeControls);
+ let source=performanceFrame();check(source.enabled&&source.controls.some(c=>c.key==='bias'));
+ result=await intent('pages',{control:'mode',value:'manual',controlRevision:source.sourceRevision});check(result.outcome.ok&&result.outcome.saved&&!result.outcome.applied&&result.outcome.feedbackProof==='performance-mode-saved');check(result.outcome.performance.mode==='manual'&&state.writes.at(-1).patch.mode==='manual');
+ source=performanceFrame();result=await intent('pages',{control:'mode',value:'manual',controlRevision:source.sourceRevision});check(!result.outcome.feedbackProof);
+ source=performanceFrame();const turbo=source.controls.find(control=>control.key==='turbo').value;
+ result=await intent('pages',{control:'turbo',value:!turbo,controlRevision:source.sourceRevision});check(result.outcome.feedbackProof===(turbo?'performance-switch-off-saved':'performance-switch-on-saved')&&!result.outcome.applied);
+ source=performanceFrame();result=await intent('pages',{control:'frequencyMHz',value:2300,controlRevision:source.sourceRevision});check(result.outcome.ok&&!result.outcome.feedbackProof&&state.writes.at(-1).patch.manual.frequencyMHz===2300);
+ const confirmedCount=state.writes.length;emit('radial.intent',{...owner,intent:result.body});await new Promise(r=>setTimeout(r,5));check(state.writes.length===confirmedCount);
+ source=performanceFrame();result=await intent('pages',{control:'coreMode',value:'bigOnly',controlRevision:source.sourceRevision});check(!result.outcome.ok&&state.writes.length===confirmedCount);
+ const fanFrame=()=>state.results.filter(r=>r.wheelId===owner.wheelId&&r.result.fan).at(-1)?.result.fan??state.calls.filter(c=>c.cmd==='radial.frame'&&c.args.wheelId===owner.wheelId).at(-1)?.args.frame.fan;
+ result=await intent('fanControls',{fanChoice:'soft',fanRevision:'stale'});check(!result.outcome.ok&&state.fan.calls.length===0);
+ let fanSource=fanFrame();check(fanSource.available&&fanSource.choice==='off');
+ result=await intent('fanControls',{fanChoice:'soft',fanRevision:fanSource.sourceRevision});check(result.outcome.ok&&result.outcome.saved&&result.outcome.pending&&!result.outcome.applied&&!result.outcome.feedbackProof);await until(()=>state.fan.active);check(state.fan.calls.includes('save:soft')&&state.fan.calls.filter(c=>c==='start').length===1);
  const fanCalls=state.fan.calls.length;emit('radial.intent',{...owner,intent:result.body});await new Promise(r=>setTimeout(r,5));check(state.fan.calls.length===fanCalls);
  result=await intent('fanControls',{fanChoice:'invalid',fanRevision:fanFrame().sourceRevision});check(!result.outcome.ok&&state.fan.calls.length===fanCalls);
  state.fan.source.presetCurves.soft[0].dutyPercent++;result=await intent('fanControls',{fanChoice:'aggressive',fanRevision:fanFrame().sourceRevision});check(!result.outcome.ok&&state.fan.calls.length===fanCalls);
@@ -586,7 +591,7 @@ try{
  result=await intent('virtualPad',{inputField:'padPersona',inputValue:'elite',inputRevision:'stale'});check(!result.outcome.ok&&state.input.calls.length===0);
  let inputSource=inputFrame();check(inputSource.available&&inputSource.scope==='global');
  result=await intent('virtualPad',{inputField:'gyroEnabled',inputValue:'on',inputRevision:inputSource.sourceRevision});check(!result.outcome.ok&&state.input.calls.length===0);
- result=await intent('virtualPad',{inputField:'padPersona',inputValue:'elite',inputRevision:inputFrame().sourceRevision});check(result.outcome.ok&&result.outcome.saved&&result.outcome.pending&&!result.outcome.applied);check(state.input.raw.outputTarget.persona==='elite'&&state.input.raw.gyroMotion.enabled);
+ result=await intent('virtualPad',{inputField:'padPersona',inputValue:'elite',inputRevision:inputFrame().sourceRevision});check(result.outcome.ok&&result.outcome.saved&&result.outcome.pending&&!result.outcome.applied&&!result.outcome.feedbackProof);check(state.input.raw.outputTarget.persona==='elite'&&state.input.raw.gyroMotion.enabled);
  const inputCalls=state.input.calls.length;emit('radial.intent',{...owner,intent:result.body});await new Promise(r=>setTimeout(r,5));check(state.input.calls.length===inputCalls);
  result=await intent('gyro',{inputField:'gyroPreset',inputValue:'racing',inputRevision:inputFrame().sourceRevision});check(result.outcome.ok&&state.input.raw.gyroMotion.preset==='racing');
  result=await intent('gyro',{inputField:'gyroEnabled',inputValue:'off',inputRevision:inputFrame().sourceRevision});check(result.outcome.ok&&!state.input.raw.gyroMotion.enabled);

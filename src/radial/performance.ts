@@ -43,6 +43,14 @@ export function performanceControlText(control:PerformanceControl,value:Performa
   return String(value)+(control.suffix??'');
 }
 export function performanceControlId(parentId:string,key:string):string {return '@performance/'+encodeURIComponent(parentId)+'/'+key;}
+export function sameRadialPerformanceOwner(before:ContinuousPerformanceSnapshot,after:ContinuousPerformanceSnapshot):boolean {
+  return JSON.stringify({...before.identity,revision:''})===JSON.stringify({...after.identity,revision:''});
+}
+export function radialTdpWriteConfirmed(before:ContinuousPerformanceSnapshot,after:ContinuousPerformanceSnapshot,watts:number):boolean {
+  const proof=after.tdpWriteReceipt;
+  return sameRadialPerformanceOwner(before,after)&&after.bank?.tdp===watts&&after.bank.tdpValid!==false&&
+    proof?.ok===true&&proof.proof==='write-ack'&&proof.requested===watts&&proof.accepted===watts;
+}
 /** Executes one explicit confirmed control against the captured effective owner.
  * The original scheduler still owns queues, AC/DC, game/PID and write admission. */
 export async function applyRadialPerformance(snapshot:ContinuousPerformanceSnapshot,frame:RadialPerformanceFrame,intent:RadialPerformanceIntent,deps:{
@@ -61,10 +69,17 @@ export async function applyRadialPerformance(snapshot:ContinuousPerformanceSnaps
   const updated=await deps.update(snapshot.identity,patch,deps.admit);
   // The scheduler owns the receipt once dispatched, even across a power edge.
   const refreshed=radialPerformanceFrame(updated,capability,deps.nextRevision());
-  const proof=updated.tdpWriteReceipt;
-  const confirmed=intent.key==='tdp'&&proof?.ok===true&&proof.proof==='write-ack'&&proof.requested===intent.value&&proof.accepted===intent.value;
-  const title=frame.controls.find(control=>control.key===intent.key)?.label??'性能参数';
-  return {snapshot:updated,frame:refreshed,saved:true,ok:intent.key==='tdp'?confirmed:true,applied:confirmed,
-    proof:confirmed?'write-ack':'unconfirmed',
-    message:intent.key==='tdp'?(confirmed?`TDP 已确认写入 ${intent.value} W`:'TDP 目标已保存；本次硬件写入尚未确认。'):`${title}已保存并提交现有调度；实际效果待设备确认。`};
+  const control=frame.controls.find(control=>control.key===intent.key);
+  const retained=sameRadialPerformanceOwner(fresh,updated)&&(intent.key==='tdp'?updated.bank?.tdp===intent.value:
+    refreshed.controls.some(control=>control.key===intent.key&&control.value===intent.value));
+  const saved=retained&&updated.identity.revision!==fresh.identity.revision;
+  const changed=saved&&control?.value!==intent.value;
+  const confirmed=intent.key==='tdp'&&typeof intent.value==='number'&&radialTdpWriteConfirmed(fresh,updated,intent.value);
+  const feedbackProof=confirmed?'tdp-write-ack':changed&&intent.key==='mode'?'performance-mode-saved':
+    changed&&control?.kind==='toggle'?(intent.value===true?'performance-switch-on-saved':'performance-switch-off-saved'):undefined;
+  const title=control?.label??'性能参数';
+  return {snapshot:updated,frame:refreshed,saved,ok:intent.key==='tdp'?confirmed:retained,applied:confirmed,feedbackProof,
+    proof:confirmed?'write-ack':saved&&intent.key!=='tdp'?'settings-commit':'unconfirmed',
+    message:confirmed?`TDP 已确认写入 ${intent.value} W`:!retained?'性能设置回读不匹配，请按当前状态重新选择。':
+      !saved?`${title}未改变。`:intent.key==='tdp'?'TDP 目标已保存；本次硬件写入尚未确认。':`${title}已保存并提交现有调度；实际效果待设备确认。`};
 }

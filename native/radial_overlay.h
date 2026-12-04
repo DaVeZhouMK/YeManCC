@@ -184,10 +184,17 @@ public:
   const auto request=result.find("requestId");
   if(!s->feedbackRequest.empty()&&request!=result.end()&&*request==s->feedbackRequest){
    s->feedbackRequest.clear();
-   // Only the main Host can report acceptance. Pending/saved/display-only results consume the ticket silently.
+   // Explicit receipts from the main Host, never a generic OK or a renderer cue.
    const auto proof=result.find("feedbackProof"),ok=result.find("ok");
-   if(ok!=result.end()&&*ok==true&&proof!=result.end()&&*proof=="windows-accepted"&&
-      unixMilliseconds()<s->feedbackExpiresAt&&config.keyFeedback)config.keyFeedback(L"DefaultOk");
+   if(ok!=result.end()&&*ok==true&&proof!=result.end()&&unixMilliseconds()<s->feedbackExpiresAt&&config.keyFeedback){
+    const auto fieldIs=[&](const char* key,const auto& expected){const auto value=result.find(key);return value!=result.end()&&*value==expected;};
+    if(*proof=="windows-accepted"||(*proof=="tdp-write-ack"&&fieldIs("applied",true)&&fieldIs("proof","write-ack")))config.keyFeedback(L"DefaultOk");
+    else if(fieldIs("saved",true)&&fieldIs("proof","settings-commit")){
+     if(*proof=="performance-mode-saved")config.keyFeedback(L"InnerTabs");
+     else if(*proof=="performance-switch-on-saved")config.keyFeedback(L"ToggleOn");
+     else if(*proof=="performance-switch-off-saved")config.keyFeedback(L"ToggleOff");
+    }
+   }
   }
   send(s,"radial.result",result);return true;
  }

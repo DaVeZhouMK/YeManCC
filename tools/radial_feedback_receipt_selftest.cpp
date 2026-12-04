@@ -66,7 +66,8 @@ template<class Check> void test(Check check){
 int main(){
  using namespace ymcc::radial;
  Overlay o;Config cfg;int cues=0,checks=0;
- cfg.keyFeedback=[&](std::wstring_view cue){if(cue!=L"DefaultOk")throw std::runtime_error("unexpected cue");++cues;};
+ std::wstring lastCue;
+ cfg.keyFeedback=[&](std::wstring_view cue){lastCue=cue;++cues;};
  o.initialize(nullptr,std::move(cfg));
  const auto check=[&](bool ok,const char* label){if(!ok)throw std::runtime_error(label);++checks;};
  const auto result=[](std::string id,Json ok=true){return Json{{"requestId",std::move(id)},{"ok",std::move(ok)},{"feedbackProof","windows-accepted"}};};
@@ -79,7 +80,7 @@ int main(){
   OverlayTestAccess::arm(o,"current");
   check(!o.result(2,"first",result("current"))&&!o.result(1,"other",result("current"))&&cues==0,"Wrong owner");
   check(o.result(1,"first",result("wrong"))&&cues==0,"Wrong request");
-  check(o.result(1,"first",result("current"))&&cues==1,"One accepted cue");
+  check(o.result(1,"first",result("current"))&&cues==1&&lastCue==L"DefaultOk","One accepted cue");
   check(o.result(1,"first",result("current"))&&cues==1,"Duplicate receipt");
   OverlayTestAccess::arm(o,"refused");
   check(o.result(1,"first",result("refused",false))&&o.result(1,"first",result("refused"))&&cues==1,"Refusal consumes request");
@@ -96,6 +97,20 @@ int main(){
   o.shutdown();OverlayTestAccess::start(o,2,"second");
   check(!o.result(1,"first",result("closing"))&&o.result(2,"second",result("closing"))&&cues==1,"New owner cannot inherit a request");
   check(ymcc::keyfeedback::radialActionCue({{"cue","DefaultOk"}}).empty(),"Renderer cannot send confirmation");
+  check(ymcc::keyfeedback::radialActionCue({{"cue","InnerTabs"}}).empty()&&ymcc::keyfeedback::radialActionCue({{"cue","ToggleOn"}}).empty(),"Renderer cannot send performance confirmation");
+  const auto verify=[&](const char* id,const char* marker,bool saved,bool applied,const char* proof,std::wstring_view wanted){
+   const int before=cues;
+   OverlayTestAccess::arm(o,id);
+   const Json data={{"requestId",id},{"ok",true},{"feedbackProof",marker},{"saved",saved},{"applied",applied},{"proof",proof}};
+   check(o.result(2,"second",data)&&o.result(2,"second",data)&&cues==before+(wanted.empty()?0:1)&&(wanted.empty()||lastCue==wanted),id);
+  };
+  verify("mode","performance-mode-saved",true,false,"settings-commit",L"InnerTabs");
+  verify("notSaved","performance-mode-saved",false,false,"unconfirmed",L"");
+  verify("on","performance-switch-on-saved",true,false,"settings-commit",L"ToggleOn");
+  verify("off","performance-switch-off-saved",true,false,"settings-commit",L"ToggleOff");
+  verify("tdp","tdp-write-ack",true,true,"write-ack",L"DefaultOk");
+  verify("notApplied","tdp-write-ack",true,false,"write-ack",L"");
+  verify("wrongProof","tdp-write-ack",true,true,"settings-commit",L"");
   windowShowFixture::test(check);
   std::cout<<"RADIAL_FEEDBACK_RECEIPT_OK "<<checks<<'\n';
  }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
