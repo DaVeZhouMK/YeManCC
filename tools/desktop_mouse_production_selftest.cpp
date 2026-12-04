@@ -875,7 +875,9 @@ int main(){
             verify(step()&&moves==beforeMove+1&&cursorWakeAttempts==beforeWake,detail);
         };
         guiFlags=GUI_POPUPMENUMODE;positionOnly("a menu on the exact shell desktop still never wakes the cursor");
-        guiFlags=0;capture=hwnd(50);positionOnly("desktop capture keeps its position-only path");
+        guiFlags=0;menuOwner=hwnd(51);
+        positionOnly("a desktop menu owner without menu flags prevents cursor wake without stopping movement");
+        menuOwner=nullptr;capture=hwnd(50);positionOnly("desktop capture keeps its position-only path");
         capture=nullptr;hit=hwnd(51);positionOnly("a different taskbar root cannot inherit the desktop wake grant");
         context.pointerOnly=true;hit=hwnd(50);positionOnly("a pointer-only surface never inherits the shell desktop wake grant");
         context.pointerOnly=false;
@@ -1129,8 +1131,16 @@ int main(){
         onceAtMetrics=[]{++g_desktopMouseCursorEpoch;};
         verify(desktopMouseDispatch(move,frame)==1&&!onceAtMetrics&&cursorWakeAttempts==wakes&&moves==positions+1,
             "a visibility-only race cancels wake injection without dropping checked pointer movement");
+        onceAtMetrics=[]{menuOwner=hwnd(10);};
+        verify(desktopMouseDispatch(move,frame)==1&&!onceAtMetrics&&cursorWakeAttempts==wakes&&moves==positions+2,
+            "late menu ownership without menu flags cancels wake injection but preserves positioning");
+        menuOwner=nullptr;
+        onceAtMetrics=[]{menuOwner=hwnd(10);sleepCurrent=false;};
+        verify(!desktopMouseDispatch(move,frame)&&!onceAtMetrics&&cursorWakeAttempts==wakes&&moves==positions+2,
+            "late menu ownership does not authorize positioning after shared sleep revokes the route");
+        menuOwner=nullptr;sleepCurrent=true;
         verify(desktopMouseDispatch(move,frame)==1&&cursorWakeAttempts==wakes+1,
-            "revocations and a visibility-only race do not spend the next valid wake attempt");
+            "revocations and menu or visibility guards do not spend the next valid wake attempt");
         cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;modeledTick=xboxFrame.tick;
         verify(deckProof(DeckState::Clear,modeledTick),"restore qualification after late wake routing cases");
     }

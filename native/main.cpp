@@ -70345,7 +70345,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         if(move){
             // Sample only movement that could need a wake. Start menus and
             // drags use checked positioning regardless of cursor visibility.
-            bool mayWake=activeMatches&&ownedHit&&!c.pointerOnly&&!e.positionOnly&&!gui.hwndCapture&&
+            bool mayWake=activeMatches&&ownedHit&&!c.pointerOnly&&!e.positionOnly&&!gui.hwndCapture&&!gui.hwndMenuOwner&&
                 !menuMode&&!(gui.flags&GUI_INMOVESIZE)&&!g_desktopMouseMapper.pointerButtonHeld()&&
                 cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
             if(mayWake&&c.explorer){
@@ -70404,27 +70404,30 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
     if(move){
         if(dueWake){
+            enum class WakeRoute { Invalid, PositionOnly, Ready };
             auto input=desktopMousePrepareCursorWake(target);
-            const auto wakeRouteCurrent=[&]{
+            const auto wakeRoute=[&]{
                 HWND root=nullptr;
-                if(WindowFromPoint(target)!=pointerWindow||!desktopMouseWindowPermitted(pointerWindow,c.pid,&root))return false;
+                if(WindowFromPoint(target)!=pointerWindow||!desktopMouseWindowPermitted(pointerWindow,c.pid,&root))return WakeRoute::Invalid;
                 if(c.explorer&&(root!=foreground||!desktopMouseWindowPermitted(WindowFromPoint(start),c.pid,&root)||
-                   root!=foreground||(shellDesktopWake&&GetShellWindow()!=foreground)))return false;
+                   root!=foreground||(shellDesktopWake&&GetShellWindow()!=foreground)))return WakeRoute::Invalid;
                 GUITHREADINFO current{};current.cbSize=sizeof(current);
                 POINT last{};
-                return GetGUIThreadInfo(0,&current)&&current.hwndActive==foreground&&!current.hwndCapture&&
-                    !(current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))&&
-                    GetCursorPos(&last)&&last.x==start.x&&last.y==start.y;
+                if(!GetGUIThreadInfo(0,&current)||current.hwndActive!=foreground||current.hwndCapture||
+                   (current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))||
+                   !GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return WakeRoute::Invalid;
+                return current.hwndMenuOwner?WakeRoute::PositionOnly:WakeRoute::Ready;
             };
             // Desktop and menu authority may change during coordinate preparation.
-            if(!wakeRouteCurrent())return deny(RouteFact::WakeRouteChanged);
+            const auto route=wakeRoute();
+            if(route==WakeRoute::Invalid)return deny(RouteFact::WakeRouteChanged);
             if(!desktopMouseCurrent())return deny(RouteFact::ContextRevoked);
             const auto submitAt=GetTickCount64();
             if(!frame.fresh(submitAt))return deny(RouteFact::StaleFrame);
             if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
-            // A visibility event invalidates the injection only. The live
-            // hit, GUI, desktop and source checks above still authorize positioning.
-            if(cursorEpoch!=g_desktopMouseCursorEpoch.load(std::memory_order_acquire)){
+            // Menu ownership can arrive ahead of its mode flags. Like a
+            // visibility event, that alone blocks injection, not checked positioning.
+            if(route==WakeRoute::PositionOnly||cursorEpoch!=g_desktopMouseCursorEpoch.load(std::memory_order_acquire)){
                 desktopMouseRecordRouteFact(RouteFact::WakeNotSubmitted);
             }else if(input){
                 nextWakeAt=submitAt+125;
@@ -70432,7 +70435,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
                 if(--cursorObservation->wakeRemaining)cursorObservation->confirmAt=nextWakeAt;
                 if(SendInput(1,&*input,sizeof(INPUT))==1){desktopMouseRecordRouteFact(RouteFact::WakeSubmitted);return 1;}
                 desktopMouseRecordRouteFact(RouteFact::WakeRejected);
-                if(!wakeRouteCurrent())return deny(RouteFact::WakeRouteChanged);
+                if(wakeRoute()==WakeRoute::Invalid)return deny(RouteFact::WakeRouteChanged);
                 if(!desktopMouseCurrent())return deny(RouteFact::ContextRevoked);
                 if(!frame.fresh(GetTickCount64()))return deny(RouteFact::StaleFrame);
                 if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
