@@ -2152,6 +2152,7 @@ int main(){
             "non-YMCC provider is unaffected by the executable launch guard");
     }
     backend="ymcc";
+    const auto launchTestTick=modeledTick;
     armFocusCase(true);
     g_xinputPads[1].wButtons=0;read(2);desktopMousePump();
     g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;read(2);desktopMousePump();
@@ -2178,7 +2179,31 @@ int main(){
     auto directProof=noGame;directProof.qualificationObservedAt=modeledTick-1;publish(directProof);
     verify(!desktopMouseCurrent(),"same-tick proof cannot establish post-dispatch absence");
     directProof.qualificationObservedAt=modeledTick;publish(directProof);
-    verify(desktopMouseCurrent(),"new shared empty proof re-admits the desktop without an arbitrary timeout");
+    verify(!desktopMouseCurrent(),"game launch does not rearm on an immediate empty snapshot before the process appears");
+    const auto duringStartupOffers=offers;
+    auto desktop=g_desktopMouseContext;
+    desktop.desktopOnly=true;desktop.desktop=true;desktop.powerReady=true;
+    desktopMouseRefreshGameProof(desktop,&directProof,false,g_desktopMousePower);
+    verify(offers==duringStartupOffers,"the optional reader does not scan for an empty proof that is too early to use");
+    const auto launchInterval=ymcc::gameInventory::topologyIntervalMs;
+    const auto afterLaunch=[&](NativeGameValveSnapshot& proof){
+        modeledTick=g_desktopMouseGameProofAfterLaunch.load()+1;
+        proof.qualificationObservedAt=modeledTick;publish(proof);
+        verify(deckProof(DeckState::Clear,modeledTick),"Deck proof may refresh independently while the desktop defers");
+        armFocusCase(true);
+    };
+    const auto firstCutoff=g_desktopMouseGameProofAfterLaunch.load();
+    verify(firstCutoff==modeledTick-1+launchInterval,"successful inner dispatch requires a full inventory interval after its submission");
+    verify(!desktopMouseGameClear(&directProof,firstCutoff+1,g_gameRulesEpoch,g_desktopMousePower.generation,ymcc::gameInventory::invalidation),
+        "the early empty proof stays invalid even after the startup interval expires");
+    auto exactCutoff=directProof;exactCutoff.qualificationObservedAt=firstCutoff;
+    verify(!desktopMouseGameClear(&exactCutoff,firstCutoff+1,g_gameRulesEpoch,g_desktopMousePower.generation,ymcc::gameInventory::invalidation),
+        "an observation at the deadline itself cannot rearm the desktop");
+    auto positive=directProof;positive.game.pid=88;
+    afterLaunch(positive);
+    verify(!desktopMouseCurrent(),"a game seen after the interval still blocks desktop input");
+    afterLaunch(directProof);
+    verify(desktopMouseCurrent(),"only a fresh empty proof made after the startup interval can restore the desktop");
     try{
         desktopMouseWithExecutableLaunch(L"Test-Game.exe",[]() -> INT_PTR {throw std::runtime_error("fixture dispatch error");});
         verify(false,"dispatch exception must propagate");
@@ -2209,11 +2234,10 @@ int main(){
         armFocusCase(true);
         verify(desktopMouseCurrent(),"refused game launch can recover on the prior empty proof");
         verify(desktopMouseWithExecutableLaunch(picked,launchResult,explicitGame)==33&&!g_desktopMouseGameLaunches&&
-            g_desktopMouseGameProofAfterLaunch==modeledTick,"accepted explicit game launch requires a new shared empty proof");
+            g_desktopMouseGameProofAfterLaunch==modeledTick+launchInterval,"accepted explicit game launch requires a later shared empty proof");
         armFocusCase(true);
         verify(!desktopMouseCurrent(),"the pre-dispatch observation cannot re-arm after an explicit game launch");
-        ++modeledTick;
-        directProof.qualificationObservedAt=modeledTick;publish(directProof);
+        afterLaunch(directProof);
         verify(desktopMouseCurrent(),"a fresh empty proof can re-arm after the explicit game launch");
     }
     {
@@ -2284,30 +2308,31 @@ int main(){
             return 33;
         })==33&&!g_desktopMouseGameLaunches,"accepted launch retains a proof cutoff, not an in-flight hold");
         armFocusCase(true);
-        verify(!desktopMouseCurrent()&&g_desktopMouseGameProofAfterLaunch==modeledTick,
+        verify(!desktopMouseCurrent()&&g_desktopMouseGameProofAfterLaunch==modeledTick+launchInterval,
             "post-dispatch routing cannot use the previous empty-game proof");
-        ++modeledTick;
-        auto afterUri=noGame;afterUri.qualificationObservedAt=modeledTick;publish(afterUri);
+        auto afterUri=noGame;afterLaunch(afterUri);
         verify(desktopMouseCurrent(),"new empty proof retires the earlier URI launch cutoff");
         verify(desktopMouseWithSteamGameLaunch(L"steam://launch/440/Dialog",[&]()->INT_PTR{
             verify(g_desktopMouseGameLaunches==1&&!desktopMouseCurrent(),"launch dialog is already protected before shell submission");
             return 33;
-        })==33&&!g_desktopMouseGameLaunches&&g_desktopMouseGameProofAfterLaunch==modeledTick,
+        })==33&&!g_desktopMouseGameLaunches&&g_desktopMouseGameProofAfterLaunch==modeledTick+launchInterval,
             "accepted launch dialog retires old proofs even when its UI has not appeared yet");
         armFocusCase(true);
         verify(!desktopMouseCurrent(),"old proof cannot rearm input while Steam resolves the launch dialog");
-        ++modeledTick;afterUri.qualificationObservedAt=modeledTick;publish(afterUri);
+        afterLaunch(afterUri);
         verify(desktopMouseCurrent(),"a later empty proof clears the launch dialog cutoff");
         verify(desktopMouseWithSteamGameLaunch(L"Steam.exe",[&]()->INT_PTR{
             verify(g_desktopMouseGameLaunches==1&&!desktopMouseCurrent(),"accepted CLI launch has the same in-flight fence as a URI");
             ++modeledTick;return 33;
-        },L"-applaunch 440")==33&&!g_desktopMouseGameLaunches&&g_desktopMouseGameProofAfterLaunch==modeledTick,
+        },L"-applaunch 440")==33&&!g_desktopMouseGameLaunches&&g_desktopMouseGameProofAfterLaunch==modeledTick+launchInterval,
             "accepted CLI launch retires pre-launch observations after Shell returns");
         armFocusCase(true);
         verify(!desktopMouseCurrent(),"a previously fresh empty proof cannot re-arm after the CLI launch");
     }
     desktopMouseDisarm();
     g_desktopMouseGameProofAfterLaunch=0;
+    modeledTick=launchTestTick;
+    verify(deckProof(DeckState::Clear,modeledTick),"restore the independent refresh fixtures' initial epoch");
     publish(noGame);
 
     auto refreshContext=g_desktopMouseContext;
@@ -2446,9 +2471,21 @@ int main(){
     refreshedWhileQueued("wrong inventory cannot cancel the queued refresh",[](auto& next,const auto&){++next.qualificationInventory;},true);
     refreshedWhileQueued("pending discovery cannot cancel the queued refresh",[](auto& next,const auto&){next.discoveryState=NativeGameDiscoveryState::Pending;},true);
     refreshedWhileQueued("a positive game preserves the original queued observation path",[](auto& next,const auto&){next.game.pid=88;},true);
+    const auto beforeStaleLaunchInventory=ymcc::gameInventory::invalidation.load();
+    const auto beforeStaleLaunchInvalidations=ymcc::processInventory::processInvalidations;
     refreshedWhileQueued("a pre-launch proof does not cancel the queued refresh",[](auto& next,const auto&){
+        --next.qualificationObservedAt;
         g_desktopMouseGameProofAfterLaunch=next.qualificationObservedAt;
     },true);
+    verify(ymcc::gameInventory::invalidation==beforeStaleLaunchInventory+1&&
+        ymcc::processInventory::processInvalidations==beforeStaleLaunchInvalidations+1,
+        "an expired launch interval with a cached empty result requests one fresh inventory");
+    refreshedWhileQueued("the same cutoff still uses the ordinary reader when a fresh proof was not produced",[](auto& next,const auto&){
+        next.qualificationObservedAt=g_desktopMouseGameProofAfterLaunch.load();
+    },true);
+    verify(ymcc::gameInventory::invalidation==beforeStaleLaunchInventory+1&&
+        ymcc::processInventory::processInvalidations==beforeStaleLaunchInvalidations+1,
+        "the same launch cutoff cannot repeatedly invalidate the shared inventory");
     g_desktopMouseGameProofAfterLaunch=0;
 
     const auto oldPower=g_desktopMousePower;

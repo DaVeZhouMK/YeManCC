@@ -69825,10 +69825,12 @@ static bool desktopMouseBeforeExecutableLaunch(const std::wstring& path,DesktopM
 
 static void desktopMouseFinishExecutableLaunch(bool submitted) noexcept {
     if(submitted){
-        const auto now=GetTickCount64();
+        // Shell acceptance does not mean the game process is visible yet.
+        // Require an empty proof from after one shared inventory interval.
+        const auto cutoff=GetTickCount64()+ymcc::gameInventory::topologyIntervalMs;
         auto previous=g_desktopMouseGameProofAfterLaunch.load(std::memory_order_relaxed);
-        while(previous<now&&!g_desktopMouseGameProofAfterLaunch.compare_exchange_weak(
-              previous,now,std::memory_order_release,std::memory_order_relaxed)){}
+        while(previous<cutoff&&!g_desktopMouseGameProofAfterLaunch.compare_exchange_weak(
+              previous,cutoff,std::memory_order_release,std::memory_order_relaxed)){}
     }
     // Publish the proof cutoff before the last in-flight request releases the gate.
     g_desktopMouseGameLaunches.fetch_sub(1,std::memory_order_acq_rel);
@@ -69996,6 +69998,7 @@ static void desktopMouseRefreshGameProof(const ymcc::mousePolicy::Context& conte
     // same reader and already-running IPC pool, only when its publication ages.
     constexpr ULONGLONG refreshAgeMs=2*ymcc::gameInventory::topologyIntervalMs;
     const auto now=GetTickCount64();
+    if(now<=g_desktopMouseGameProofAfterLaunch.load(std::memory_order_acquire))return;
     if(clear&&snapshot&&now>=snapshot->qualificationObservedAt&&now-snapshot->qualificationObservedAt<refreshAgeMs)return;
     if(snapshot&&snapshot->game.pid){
         const auto age=sgNowEpoch()-snapshot->lastSeenEpoch;
@@ -70012,15 +70015,32 @@ static void desktopMouseRefreshGameProof(const ymcc::mousePolicy::Context& conte
         if(boundary!=g_desktopMouseBoundary.load(std::memory_order_acquire))return;
         auto cancellation=observeSharedPowerRevocation(power);
         const auto current=[&]{return cancellation&&!cancellation.cancelled()&&sharedPowerLifecycleCurrent(power)&&
+            boundary==g_desktopMouseBoundary.load(std::memory_order_acquire)&&
+            !g_desktopMouseGameLaunches.load(std::memory_order_acquire)&&
             g_mousePolicyMode.load(std::memory_order_acquire)!=0&&mouseModeSelectedBackend()=="ymcc";};
         if(!current()||desktopMouseSourceKnownAbsent(power,GetTickCount64()))return;
         // Another consumer may have refreshed the shared proof while this job waited.
         const auto latest=g_gameValveObservation.load(std::memory_order_acquire);
         const auto now=GetTickCount64();
+        const auto cutoff=g_desktopMouseGameProofAfterLaunch.load(std::memory_order_acquire);
+        if(g_desktopMouseGameLaunches.load(std::memory_order_acquire)||now<=cutoff)return;
+        const auto rules=g_gameRulesEpoch.load(std::memory_order_acquire);
+        const auto inventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
         if(latest&&now>=latest->qualificationObservedAt&&now-latest->qualificationObservedAt<refreshAgeMs&&
-           desktopMouseGameClear(latest.get(),now,g_gameRulesEpoch.load(std::memory_order_acquire),power.generation,
-               ymcc::gameInventory::invalidation.load(std::memory_order_acquire)))return;
-        if(!mouseModeSteamDeckBlocked())nativeAutomaticGameDetection().sample(power,nullptr,current);
+           desktopMouseGameClear(latest.get(),now,rules,power.generation,inventory))return;
+        if(mouseModeSteamDeckBlocked()||!current()||
+           cutoff!=g_desktopMouseGameProofAfterLaunch.load(std::memory_order_acquire))return;
+        // An unchanged background inventory can retain its old proof for 30s.
+        // Request one fresh read from the same owner, not a new polling loop.
+        static ULONGLONG refreshedAfter=0; // serialized by inFlight
+        if(cutoff>refreshedAfter&&latest&&!latest->game.pid&&latest->discoveryState==NativeGameDiscoveryState::Complete&&
+           latest->qualificationObservedAt&&latest->qualificationObservedAt<=cutoff&&latest->qualificationRulesEpoch==rules&&
+           latest->qualificationPower==power.generation&&latest->qualificationInventory==inventory&&
+           g_gameValveObservation.load(std::memory_order_acquire)==latest){
+            refreshedAfter=cutoff;
+            (void)ymcc::gameInventory::invalidateIfCurrent(inventory);
+        }
+        nativeAutomaticGameDetection().sample(power,nullptr,current);
     }))inFlight.store(false,std::memory_order_release);
 }
 
