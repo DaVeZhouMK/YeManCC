@@ -7682,7 +7682,7 @@ def ui_presentation_record(row,filename):
                 'carrierVisible','originalMainVisible','panelRetired'):take(key,'bool')
         take('hresult','i32')
         take('reason','enum',choices=('preparing','focus-session-cleared','original-hide-action','original-close-action',
-            'summon-toggle','webview-controller-close','explicit-native-dialog-handoff','native-lifecycle','unexpected-native-activation'))
+            'summon-toggle','quick-game-dismiss','webview-controller-close','explicit-native-dialog-handoff','native-lifecycle','unexpected-native-activation'))
         take('entrypoint','enum',choices=('ipc.window.hide','ipc.window.minimize','ipc.window.close','hideWindowAnimated'))
         signal={'preparing':'reported-preparing','presented':'reported-presentation',
             'surface-return':'reported-surface-return','hidden':'reported-hidden','hide-request':'reported-hide-request'}.get(phase)

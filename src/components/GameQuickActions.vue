@@ -370,8 +370,13 @@ async function togglePause(): Promise<void> {
   }
 }
 
-async function closeCurrentGame(): Promise<void> {
+let closeFeedbackTarget: { target: LockedGameTarget; replaced: boolean } | null = null;
+
+async function closeCurrentGame(event: MouseEvent): Promise<void> {
   if (closeBusy.value) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const button = event.currentTarget;
+  const menuEpoch = menuStateEpoch;
   const epoch = targetEpoch;
   const scope = sharedPowerOperationKey(getSharedPowerLifecycle());
   let target: LockedGameTarget | null = null;
@@ -382,8 +387,17 @@ async function closeCurrentGame(): Promise<void> {
     assertActionTarget(target);
     if (sharedPowerOperationKey(getSharedPowerLifecycle()) !== scope)
       throw new Error('电源状态已变化，请重新操作');
+    const feedback = origin ? { target, replaced: false } : null;
+    closeFeedbackTarget = feedback;
     const result = await closeGame(target.pid, target.name, target.processCreated, target);
     if (!result.ok) throw new Error(result.msgs.join('；') || '关闭失败');
+    // The terminal receipt may arrive after recognition published no game.
+    // A replacement, unlike that expected exit, retires this button's cue.
+    if (origin && feedback && !feedback.replaced && props.open && !disposed && menuEpoch === menuStateEpoch &&
+        button instanceof HTMLElement && button.getClientRects().length && getComputedStyle(button).visibility === 'visible') {
+      const modal = topGamepadModal(document);
+      if (!modal || modal.contains(button)) sendKeyFeedback('DefaultOk', button, origin);
+    }
     if (isActionTargetCurrent(target)) status('已关闭 ' + target.name);
     releaseTarget(target);
     // Exit is published by the sole owner; never publish a local null target.
@@ -391,6 +405,7 @@ async function closeCurrentGame(): Promise<void> {
   } catch (error) {
     if (epoch === targetEpoch && !disposed && (!target || isTargetCurrent(target))) status('', '关闭游戏失败：' + (error as Error).message);
   } finally {
+    closeFeedbackTarget = null;
     closeBusy.value = false;
   }
 }
@@ -527,6 +542,7 @@ function syncCurrentTarget(next: DetectedGame | null): void {
   const session = getLockedGameTarget();
   if (session && !sameTarget(session, next)) releaseTarget(session);
   locked.value = getLockedGameTarget();
+  if (closeFeedbackTarget && next && !sameTarget(closeFeedbackTarget.target, next)) closeFeedbackTarget.replaced = true;
   if (fsrTargetGuard && !sameTarget(fsrTargetGuard.target, next) && !(fsrTargetGuard.allowExit && !next)) {
     fsrTargetGuard.invalidated = true;
   }
@@ -1041,10 +1057,10 @@ onBeforeUnmount(() => {
       <button type="button" data-gp-row="0" data-gp-col="1" data-gp-game-control="return-desktop" :disabled="disabledForAction" title="Win+D" @click="returnDesktop">
         <AppIcon name="return-desktop" />返回桌面
       </button>
-      <button ref="pauseButtonEl" type="button" data-gp-row="0" data-gp-col="2" :disabled="disabledForAction || !pauseStateKnown || (!paused && !targetGame)" @click="togglePause">
+      <button ref="pauseButtonEl" type="button" data-gp-row="0" data-gp-col="2" data-key-feedback-own-cue :disabled="disabledForAction || !pauseStateKnown || (!paused && !targetGame)" @click="togglePause">
         <AppIcon :name="paused ? 'play' : 'pause'" />{{ paused ? '继续游戏' : '暂停游戏' }}
       </button>
-      <button type="button" class="danger" data-gp-row="0" data-gp-col="3" :disabled="disabledForAction || !targetGame" @click="closeCurrentGame">
+      <button type="button" class="danger" data-gp-row="0" data-gp-col="3" data-key-feedback-own-cue :disabled="disabledForAction || !targetGame" @click="closeCurrentGame">
         <AppIcon name="close" />关闭游戏
       </button>
     </div>

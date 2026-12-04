@@ -542,6 +542,32 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='app.pid')return 123;
  if(cmd==='app.version')return '2026.10';
  if(cmd.startsWith('dialog.'))return null;
+ if(fixture()?.gameControlsFeedback){
+  const controls=fixture().gameControlsFeedback;
+  const pauseRecord=/quickapp_suspended\.json$/i.test(String(args.path));
+  if(cmd==='game.pauseRecord.active')return controls.pauseRecord!=null;
+  if(cmd==='fs.exists'&&pauseRecord)return controls.pauseRecord!=null;
+  if(cmd==='fs.exists'&&/[\\/]manual-suspended[\\/]/i.test(String(args.path)))return false;
+  if(cmd==='fs.readTextFile'&&pauseRecord)return controls.pauseRecord;
+  if(cmd==='game.pauseRecord.settle'){
+   if((controls.pauseRecord??null)!==args.expected)return 'mismatch';
+   controls.pauseRecord=args.raw;
+   return 'committed';
+  }
+  if(['game.suspend','game.resume','game.close'].includes(cmd)){
+   if(controls.release)throw Error('Overlapping game controls');
+   controls.calls.push({cmd,...structuredClone(args)});
+   return new Promise(resolve=>{controls.release=(reply:{paused?:boolean;pids?:number[];processes?:unknown[]})=>{
+    delete controls.release;
+    if(cmd==='game.suspend'&&reply.paused)controls.pauseRecord=JSON.stringify({root:args.pid,pids:reply.pids,processes:reply.processes});
+    resolve(reply);
+   };});
+  }
+  if(cmd==='game.detect'&&!args.automatic&&controls.rejectNextRecognition){
+   controls.rejectNextRecognition=false;
+   throw Error('Fixture post-close recognition rejected');
+  }
+ }
  if(cmd==='fs.readTextFile'){
   if(new URLSearchParams(location.search).get('trainerMenu')?.startsWith('launch-')&&String(args.path).endsWith('\\trainer-cache\\trainers.json')){
    const g=fixture().game;

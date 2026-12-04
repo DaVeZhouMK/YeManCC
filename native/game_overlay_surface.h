@@ -164,7 +164,8 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
                 if(presented) g_keyFeedbackPresentedOverlay=nullptr;
                 const bool dismissed =
                     (cause == "summon-toggle" || cause == "original-hide-action" ||
-                     cause == "original-close-action" || cause == "independent-surface-close");
+                     cause == "original-close-action" || cause == "independent-surface-close" ||
+                     cause == "quick-game-dismiss");
                 // A fresh dismissal belongs to the current notification scope, not the original summon.
                 ymcc::sleeppower::SharedPowerV1 closePower;
                 const bool closeAdmitted = presented && dismissed && captureSharedPowerLifecycle(closePower) &&

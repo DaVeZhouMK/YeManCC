@@ -2815,6 +2815,119 @@ async function gameRefreshFeedback(page,input,expected){
   assert.deepEqual(await sounds(),expected('DefaultOk'),'An authoritative no-game result still completes the refresh');
 }
 
+async function gameControlsFeedback(page,input,expected){
+  await input('edit-game');
+  const quick=page.locator('[data-gp-game-quick-menu]');
+  const desktop=quick.locator('[data-gp-game-control="return-desktop"]');
+  const pause=quick.getByRole('button',{name:/暂停游戏/});
+  const resume=quick.getByRole('button',{name:/继续游戏/});
+  const close=quick.getByRole('button',{name:/关闭游戏/});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const calls=()=>page.evaluate(()=>window.__fixture.gameControlsFeedback.calls);
+  const held=()=>page.waitForFunction(()=>window.__fixture.gameControlsFeedback.release);
+  const release=async reply=>{
+    await page.evaluate(reply=>window.__fixture.gameControlsFeedback.release(reply),reply);
+    await page.waitForFunction(()=>document.querySelector('[data-gp-game-control="return-desktop"]:enabled'));
+  };
+  const active=button=>button.evaluate(el=>el===document.activeElement);
+  const reachPause=async (button=pause)=>{
+    await button.and(page.locator(':enabled')).waitFor();
+    await desktop.focus();
+    assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+    assert.equal(await active(button),true);
+  };
+  const startClose=async (touch=false)=>{
+    await reachPause();
+    assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+    assert.equal(await active(close),true);
+    if(touch){await clear();await close.tap();assert.deepEqual(await sounds(),[]);}
+    else assert.deepEqual(await input('confirm'),[],'A cannot confirm a process exit before the receipt');
+    await held();
+  };
+  const publishGame=async replacement=>{
+    await page.evaluate(replacement=>{
+      const f=window.__fixture,g=f.game;
+      f.game=replacement?{...g,valid:true,title:'Replacement game',processCreated:'100078',generation:2,identityGeneration:2}:
+        {valid:false,pid:0,generation:3,identityGeneration:3};
+      window.dispatchEvent(new CustomEvent('ipc:game.target.changed',{detail:{generation:f.game.generation}}));
+    },replacement);
+  };
+  const exited={ok:true,attempted:true,exited:true};
+
+  await startClose();
+  assert.equal(await close.isEnabled(),false);
+  assert.deepEqual(await input('confirm'),[]);
+  assert.equal((await calls()).length,1);
+  await release({ok:true,attempted:true,exited:false});
+  assert.deepEqual(await sounds(),[],'Accepted termination is not confirmed exit');
+
+  await reachPause();
+  assert.deepEqual(await input('confirm'),[],'Pause does not emit an eager generic A cue');
+  await held();await release({paused:false,okCount:0,failCount:1});
+  assert.deepEqual(await sounds(),[]);
+  await clear();await pause.tap();await held();
+  const owner={pid:77,processCreated:'100077'};
+  const companion={pid:78,processCreated:'100079'};
+  await release({paused:true,okCount:2,failCount:0,pids:[77,78],processes:[owner,companion]});
+  assert.deepEqual(await sounds(),[],'Quick pause success leaves confirmation to the native window exit');
+  await reachPause(resume);
+  assert.deepEqual(await input('confirm'),[],'Resume also delegates feedback to the native handoff');
+  await held();await release({resumed:1,failedPids:[77],stalePids:[]});
+  assert.deepEqual(await sounds(),[],'Partial resume does not produce a renderer success cue');
+  await clear();await resume.tap();await held();
+  await release({resumed:1,failedPids:[],stalePids:[]});
+  assert.deepEqual(await sounds(),[],'Full resume cannot duplicate the native exit cue');
+
+  await startClose(true);
+  await page.evaluate(()=>{window.__fixture.gameControlsFeedback.rejectNextRecognition=true;});
+  await release(exited);
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'A proven exit is independent of the later recognition refresh');
+  await input('edit-game');
+  await page.locator('.game-recognition-message').filter({hasText:'已刷新游戏识别'}).waitFor();
+
+  await startClose();
+  await page.evaluate(()=>{
+    const panel=document.createElement('div');panel.dataset.gpModal='game-controls-cover';panel.style.height='10px';document.body.append(panel);
+  });
+  await release(exited);
+  assert.deepEqual(await sounds(),[],'A covered result cannot talk over another modal');
+  await page.locator('[data-gp-modal="game-controls-cover"]').evaluate(el=>el.remove());
+
+  await startClose();
+  await page.evaluate(()=>{const f=window.__sectionFeedback;f.setSound(false);f.setSound(true);});
+  await release(exited);
+  assert.deepEqual(await sounds(),[],'Turning sound back on does not resurrect an old action');
+
+  await startClose();
+  await publishGame(true);
+  await page.getByRole('button',{name:/Replacement game/}).waitFor();
+  await quick.waitFor({state:'detached'});
+  await input('edit-game');
+  await pause.waitFor();
+  await clear();
+  await release(exited);
+  assert.deepEqual(await sounds(),[],'A different creation time on the same PID cannot inherit the receipt');
+
+  await startClose();
+  await publishGame(false);
+  await page.getByRole('button',{name:/未识别游戏/}).waitFor();
+  await release(exited);
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'An exit published before its own receipt still confirms the original request');
+
+  const all=await calls();
+  const resumes=all.filter(call=>call.cmd==='game.resume');
+  assert.deepEqual(resumes.map(call=>call.pids),[[owner,companion],[owner]]);
+  assert.ok(resumes.every(call=>call.quickMenu===true));
+  const dispatched=all.filter(call=>call.cmd!=='game.resume');
+  assert.deepEqual(dispatched.map(({cmd,processCreated,identityGeneration})=>[cmd,processCreated,identityGeneration]),[
+    ['game.close','100077',1],['game.suspend','100077',1],['game.suspend','100077',1],
+    ['game.close','100077',1],['game.close','100077',1],['game.close','100077',1],['game.close','100077',1],['game.close','100078',2],
+  ]);
+  assert.ok(dispatched.every(call=>call.pid===77&&call.path==='C:/Games/Cyberpunk2077.exe'));
+  assert.ok(dispatched.filter(call=>call.cmd==='game.suspend').every(call=>call.quickMenu===true));
+}
+
 async function gameSpeedFeedback(page,input,expected){
   await page.evaluate(()=>{window.__fixture.gameSpeedFeedback={calls:[]};});
   await input('edit-game');
@@ -3454,7 +3567,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -3471,7 +3584,15 @@ try{
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
       if(mode==='trainer-feedback'){params.set('trainerMenu','launch-uncertain');params.set('controllerScope','global');}
       if(mode==='lossless'){params.set('trainerMenu','lossless-xbox');params.set('controllerScope','global');}
-      if(mode==='opti'||mode==='launch-menu'||mode==='display-topology'||mode==='game-speed'||mode==='game-refresh'||mode==='game-menu')params.set('controllerScope','global');
+      if(mode==='opti'||mode==='launch-menu'||mode==='display-topology'||mode==='game-speed'||mode==='game-refresh'||mode==='game-menu'||mode==='game-controls')params.set('controllerScope','global');
+      if(mode==='game-controls')await page.addInitScript(()=>{
+        let fixture;
+        Object.defineProperty(window,'__fixture',{configurable:true,get:()=>fixture,set:value=>{
+          fixture=value;
+          Object.assign(fixture.game,{valid:true,generation:1,identityGeneration:1});
+          fixture.gameControlsFeedback={calls:[]};
+        }});
+      });
       if(mode?.startsWith('choices'))params.set('controllerScope','global');
       if(mode==='calibration')params.set('controllerScope','global');
       if(mode==='choices-ccd'){
@@ -3536,6 +3657,7 @@ try{
         else if(mode==='game-speed')await gameSpeedFeedback(page,input,expected);
         else if(mode==='game-refresh')await gameRefreshFeedback(page,input,expected);
         else if(mode==='game-menu')await gameMenuFeedback(page,input,expected);
+        else if(mode==='game-controls')await gameControlsFeedback(page,input,expected);
         else if(mode==='opti')await optiPickerFeedback(page,input,expected);
         else if(mode==='lossless')await losslessFeedback(page,input,expected);
         else if(mode==='music')await musicControlsFeedback(page,input,expected);

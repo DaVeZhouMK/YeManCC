@@ -79281,7 +79281,8 @@ static bool sgQuickGameMinimizeStillRunning() {
 
 static bool sgHideQuickGameUi(const QuickGameHandoff& action, const char* gameWindowStatus) {
     if (!sgQuickGamePresentationCurrent(action)) return false;
-    focusClearSession(); // Stop the carrier and retire the ordinary return-focus target.
+    if (g_gameOverlay.active()) gameOverlayStop("quick-game-dismiss");
+    focusClearSession(); // Retire the ordinary return-focus target.
     if (!sgQuickGamePresentationCurrent(action)) return false;
     if (gameOverlayMainPresented(g_hwnd)) SendMessageW(g_hwnd,WM_SYSCOMMAND,SC_MINIMIZE,0);
     const bool hidden=!g_gameOverlay.active() && !gameOverlayMainPresented(g_hwnd);
@@ -81346,6 +81347,8 @@ static void reg_window() {
         if(!g_gameOverlay.active()&&!gameOverlaySurfacePrepareMainShow())return false;
         showWindowAnimated(g_hwnd, IsIconic(g_hwnd) ? SW_RESTORE : SW_SHOW);
         refocusWebView();
+        if(report)return {{"accepted",true},{"stableOrdinaryEpoch",
+            epoch&&epoch==g_keyFeedbackWindowEpoch&&ordinaryPresented()?json(std::to_string(epoch)):json(nullptr)}};
         return true;
     });
     ipc_on("window.hide", [](const json&) -> json {
@@ -82011,8 +82014,6 @@ static void appendTdpObservation(const char* event, json detail, bool raw = fals
         static std::array<FailureSummary,4> failures{};static size_t replacement=0;
         FailureSummary* failure=nullptr;
         if(floating && explicitFailure){
-        if(report)return {{"accepted",true},{"stableOrdinaryEpoch",
-            epoch&&epoch==g_keyFeedbackWindowEpoch&&ordinaryPresented()?json(std::to_string(epoch)):json(nullptr)}};
             const auto key=detail.value("error",detail.value("reason",detail.value("bootstrapFailureKind",std::string(event))))+
                 ":"+std::to_string(detail["powerGeneration"].get<unsigned long long>());
             auto found=std::find_if(failures.begin(),failures.end(),[&](const auto& f){return f.count && f.key==key;});
