@@ -69778,7 +69778,7 @@ static bool desktopMouseSteamGameLaunch(std::wstring_view target) {
     if(first==std::wstring_view::npos)return false;
     target=target.substr(first,target.find_last_not_of(L" \t\r\n")-first+1);
     if(target.size()>=2&&target.front()==L'"'&&target.back()==L'"')target=target.substr(1,target.size()-2);
-    for(const std::wstring_view prefix:{L"steam://run/",L"steam://rungameid/"}){
+    for(const std::wstring_view prefix:{L"steam://run/",L"steam://rungameid/",L"steam://launch/"}){
         if(target.size()<=prefix.size()||_wcsnicmp(target.data(),prefix.data(),prefix.size())!=0)continue;
         auto id=target.substr(prefix.size());
         const auto end=id.find_first_of(L"/?#");

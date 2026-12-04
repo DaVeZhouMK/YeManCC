@@ -2190,7 +2190,8 @@ int main(){
     {
         const auto before=g_desktopMouseBoundary.load();
         for(const auto target:{L"steam://open/library",L"steam://store/440",L"steam://run/",L"steam://run/0",L"steam://run/test",
-                L"https://example.invalid/steam://rungameid/440",L"steam://rungameid/440extra"})
+                L"https://example.invalid/steam://rungameid/440",L"steam://rungameid/440extra",
+                L"steam://launch/",L"steam://launch/0/Dialog",L"steam://launch/440extra/Dialog",L"steam://launchoptions/440/Dialog"})
             verify(desktopMouseWithSteamGameLaunch(target,launchResult)==33&&g_desktopMouseBoundary==before,
                 "ordinary and malformed protocol requests do not retire desktop routing");
         for(const char* target:{"https://example.invalid/Test-Game.exe","mailto:Test-Game.exe","file:///C:/Test-Game.exe%00"})
@@ -2199,8 +2200,9 @@ int main(){
             "file URL decoding is confined to executable classification");
         for(const auto provider:{"joyxoff","steamdeck"}){
             backend=provider;
-            verify(desktopMouseWithSteamGameLaunch(L"steam://rungameid/440",launchResult)==33&&g_desktopMouseBoundary==before,
-                "Steam game dispatch does not alter non-YMCC ownership");
+            for(const auto target:{L"steam://rungameid/440",L"steam://launch/440/Dialog"})
+                verify(desktopMouseWithSteamGameLaunch(target,launchResult)==33&&g_desktopMouseBoundary==before,
+                    "Steam game dispatch does not alter non-YMCC ownership");
         }
         backend="ymcc";
         for(const auto parameters:{L"-silent",L"-applaunch",L"-applaunch 0",L"-applaunch 440x",L"-applaunch \"440 next\"",
@@ -2245,6 +2247,11 @@ int main(){
                 verify(g_desktopMouseGameLaunches==2,"overlapping Steam game launches share ownership");
                 return 32;
             })==32&&g_desktopMouseGameLaunches==1,"failed inner URL launch cannot release the outer gate");
+            verify(desktopMouseWithSteamGameLaunch(L"\"STEAM://launch/440/Dialog\"",[&]()->INT_PTR{
+                verify(g_desktopMouseGameLaunches==2&&!desktopMouseCurrent(),
+                    "Steam launch dialog URL fences desktop input before shell dispatch");
+                return 32;
+            })==32&&g_desktopMouseGameLaunches==1,"failed launch dialog cannot release the outer gate");
             return 33;
         })==33&&!g_desktopMouseGameLaunches,"accepted launch retains a proof cutoff, not an in-flight hold");
         armFocusCase(true);
@@ -2253,6 +2260,15 @@ int main(){
         ++modeledTick;
         auto afterUri=noGame;afterUri.qualificationObservedAt=modeledTick;publish(afterUri);
         verify(desktopMouseCurrent(),"new empty proof retires the earlier URI launch cutoff");
+        verify(desktopMouseWithSteamGameLaunch(L"steam://launch/440/Dialog",[&]()->INT_PTR{
+            verify(g_desktopMouseGameLaunches==1&&!desktopMouseCurrent(),"launch dialog is already protected before shell submission");
+            return 33;
+        })==33&&!g_desktopMouseGameLaunches&&g_desktopMouseGameProofAfterLaunch==modeledTick,
+            "accepted launch dialog retires old proofs even when its UI has not appeared yet");
+        armFocusCase(true);
+        verify(!desktopMouseCurrent(),"old proof cannot rearm input while Steam resolves the launch dialog");
+        ++modeledTick;afterUri.qualificationObservedAt=modeledTick;publish(afterUri);
+        verify(desktopMouseCurrent(),"a later empty proof clears the launch dialog cutoff");
         verify(desktopMouseWithSteamGameLaunch(L"Steam.exe",[&]()->INT_PTR{
             verify(g_desktopMouseGameLaunches==1&&!desktopMouseCurrent(),"accepted CLI launch has the same in-flight fence as a URI");
             ++modeledTick;return 33;
