@@ -122,6 +122,16 @@ static void msiNativeForegroundQueue(){++queued;}
 
 static int checks=0;
 static void need(bool value,const char* label){if(!value)throw std::runtime_error(label);++checks;}
+static void testExactXusbRoot(){
+    const std::string root=R"(USB\VID_045E&PID_028E\7&2EA17D0F&0&1)";
+    const std::string child=R"(USB\VID_045E&PID_028E&MI_00\8&0&0000)";
+    need(nativeDesktopMouseExactXusbRoot(root,{root}),"exact Win5 XUSB root uses the physical port cycle");
+    need(nativeDesktopMouseExactXusbRoot(root,{R"(usb\vid_045e&pid_028e\7&2ea17d0f&0&1)"}),"PNP instance case does not change identity");
+    need(!nativeDesktopMouseExactXusbRoot(root,{child}),"a lone same-root XUSB child cannot acquire desktop mouse isolation");
+    need(!nativeDesktopMouseExactXusbRoot(root,{root,child}),"ambiguous XUSB inventory cannot acquire desktop mouse isolation");
+    need(!nativeDesktopMouseExactXusbRoot(root,{})&&!nativeDesktopMouseExactXusbRoot("",{""}),"missing XUSB or root is not an exact route");
+    need(!nativeDesktopMouseExactXusbRoot(root,{root+"0"}),"a different instance of the same model is not the selected root");
+}
 static void testLightChoice(){
     g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
     const auto proof=std::make_shared<const NativeGameValveSnapshot>();
@@ -490,6 +500,7 @@ static void testRelease(bool joy,bool steam){
     g_desktopMouseTakeover.setOwned(false);g_inputHostLifecycleWorkQueue.clear();g_inputHostLifecycleWorkRequested=false;
 }
 int main(){try{
+    testExactXusbRoot();
     testRelease(false,false);testRelease(true,true);testRefreshReadback();testLightChoice();
     testClaimOutput();
     testLiveFilterReadback();

@@ -11,11 +11,17 @@ const isolation=fs.readFileSync(path.join(root,'native/msi_native_foreground_iso
 const consumer=['inputHostLifecycleWorkIsCleanup','inputHostDeferForDesktopMouse',
   'inputHostDesktopMouseStopped','mousePolicyRelease','focusLightFallbackMatches',
   'desktopMouseGameProofRemaining','desktopMouseGameClear','nativeDesktopMouseClaimOutput'].map(name=>extract(main,name).code)
-  .concat(['nativeDesktopMouseVisibilityFailureLocked','nativeDesktopMouseCompleteRefreshLocked',
+  .concat(['nativeDesktopMouseExactXusbRoot','nativeDesktopMouseVisibilityFailureLocked','nativeDesktopMouseCompleteRefreshLocked',
     'nativeDesktopMouseRecheckTopologyLocked','msiNativeForegroundLightOwnsFirstChoice',
     'msiNativeForegroundWaitForLightDecision','msiNativeForegroundResumeAfterLightDecision']
     .map(name=>extract(isolation,name).code)).join('\n');
 const refreshDispatch=extract(isolation,'msiNativeForegroundHandleWork').code;
+const refresh=extract(isolation,'nativeForegroundRefreshLocked').code;
+const exactRootAdmission=refreshDispatch.indexOf('if(s.desktopMouse && !nativeDesktopMouseExactXusbRoot(s.root,s.xusbTargets))');
+assert.ok(exactRootAdmission>0 && exactRootAdmission<refreshDispatch.indexOf('msiNativeForegroundDurableHide('));
+const exactRootRefresh=refresh.indexOf('if(xusbCount!=1 || !nativeDesktopMouseExactXusbRoot(lease.root,lease.xusbTargets))return 2;');
+assert.ok(exactRootRefresh>refresh.indexOf('if(lease.desktopMouse && !restoring)') &&
+  exactRootRefresh<refresh.indexOf('lease.refreshSeriesActive=true;lease.cycleForRestore=restoring;'));
 assert.equal(refreshDispatch.match(/!nativeDesktopMouseCompleteRefreshLocked\(\)/g)?.length,2);
 assert.ok(refreshDispatch.includes('!s.active && !desktop && facts.uiOwned && msiNativeForegroundWaitForLightDecision()'));
 const lastAdmission=refreshDispatch.indexOf('!s.desktopMouse && msiNativeForegroundWaitForLightDecision()');

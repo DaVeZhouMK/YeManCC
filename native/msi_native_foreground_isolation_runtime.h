@@ -1423,6 +1423,9 @@ static bool nativeDesktopMousePlanContains(const MsiNativeForegroundLease& lease
     const auto& planned=target.xusb?lease.xusbTargets:lease.desktopHiddenTargets;
     return std::any_of(planned.begin(),planned.end(),sameInstance);
 }
+static bool nativeDesktopMouseExactXusbRoot(const std::string& root,const std::vector<std::string>& targets) noexcept {
+    return !root.empty() && targets.size()==1 && _stricmp(root.c_str(),targets.front().c_str())==0;
+}
 static int nativeForegroundRefreshLocked(bool restoring) {
     auto& lease=g_msiNativeForegroundLease;
     if(lease.nativeRootPortCycle){
@@ -1458,7 +1461,7 @@ static int nativeForegroundRefreshLocked(bool restoring) {
                     return ascii_lower(target.source.deviceInstanceId)==wanted;
                 }))return 2;
             }
-            if(xusbCount!=1 || lease.xusbTargets.size()!=1)return 2;
+            if(xusbCount!=1 || !nativeDesktopMouseExactXusbRoot(lease.root,lease.xusbTargets))return 2;
             const auto xusbTarget=ascii_lower(lease.xusbTargets.front());
             if(std::none_of(lease.refreshTargets.begin(),lease.refreshTargets.end(),[&](const auto& target){
                 return target.xusb && ascii_lower(target.source.deviceInstanceId)==xusbTarget;
@@ -2621,6 +2624,10 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
         // an ambiguous complete inventory cannot spend that retry.
         if(s.xusbTargets.empty())g_msiNativeForegroundSourceRetryNeeded=true;
         msiNativeForegroundReceipt("deferred","desktop-xusb-target-not-unique");return;
+    }
+    // A child-only restart does not take the helper's GPD USB port-cycle path.
+    if(s.desktopMouse && !nativeDesktopMouseExactXusbRoot(s.root,s.xusbTargets)){
+        msiNativeForegroundReceipt("deferred","desktop-xusb-target-not-exact-root");return;
     }
     if(s.desktopMouse)s.desktopHiddenTargets=targets;
     if(s.profile!=ymcc::nativeForeground::Profile::Msi && s.xusbTargets.empty()){
