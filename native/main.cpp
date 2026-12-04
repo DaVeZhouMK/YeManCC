@@ -70180,7 +70180,19 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     const bool activeGap=move&&!gui.hwndActive;
     const bool startMenuGap=activeGap&&c.pointerOnly&&!gui.hwndCapture;
     const bool explorerGap=activeGap&&c.explorer&&!c.pointerOnly;
-    if(!activeMatches&&!taskbarMenuActive&&!explorerGap&&!startMenuGap)return deny(RouteFact::ActiveWindow);
+    const auto activeCapturedTaskbar=[](const GUITHREADINFO& state){
+        const HWND root=desktopMouseShellChromeRoot(state.hwndCapture,true);
+        if(!root||GetAncestor(state.hwndActive,GA_ROOT)!=root)return static_cast<HWND>(nullptr);
+        DWORD activeOwner=0,captureOwner=0;
+        const auto thread=GetWindowThreadProcessId(state.hwndCapture,&captureOwner);
+        return thread&&captureOwner&&GetWindowThreadProcessId(state.hwndActive,&activeOwner)==thread&&
+            activeOwner==captureOwner?root:nullptr;
+    };
+    // GUI activation can reach the taskbar before the foreground HWND changes.
+    // Continue only a button we already own, inside that exact captured root.
+    const HWND activeTaskbarCapture=move&&c.explorer&&!c.pointerOnly&&!activeMatches&&gui.hwndActive&&
+        gui.hwndCapture&&!menuMode&&g_desktopMouseMapper.pointerButtonHeld()?activeCapturedTaskbar(gui):nullptr;
+    if(!activeMatches&&!taskbarMenuActive&&!explorerGap&&!startMenuGap&&!activeTaskbarCapture)return deny(RouteFact::ActiveWindow);
     // The active taskbar menu is not a general capture grant, even if
     // Explorer owns the capture or one of our mouse buttons is still down.
     if(taskbarMenuActive&&gui.hwndCapture&&!isTaskbarPopup(gui.hwndCapture)&&
@@ -70188,8 +70200,8 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         GetWindowThreadProcessId(gui.hwndCapture,nullptr)!=menuThread))return deny(RouteFact::Capture);
     const bool capturedExplorerGap=explorerGap&&gui.hwndCapture;
     const bool foregroundPopupGap=capturedExplorerGap&&isPopup(gui.hwndCapture);
-    HWND shellCapture=nullptr;
-    if(gui.hwndCapture&&((!desktopMouseWindowPermitted(gui.hwndCapture,c.pid)&&!isPopup(gui.hwndCapture))||
+    HWND shellCapture=activeTaskbarCapture;
+    if(!shellCapture&&gui.hwndCapture&&((!desktopMouseWindowPermitted(gui.hwndCapture,c.pid)&&!isPopup(gui.hwndCapture))||
        (capturedExplorerGap&&!foregroundPopupGap&&GetAncestor(gui.hwndCapture,GA_ROOT)!=foreground))){
         if(!(move&&c.explorer&&!c.pointerOnly))return deny(RouteFact::Capture);
         const bool held=g_desktopMouseMapper.pointerButtonHeld();
@@ -70276,13 +70288,16 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         POINT last{};
         if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return deny(RouteFact::CursorPositionChanged);
     }
-    if(startMenuGap||returnToFolder||capturedExplorerGap){
+    if(startMenuGap||returnToFolder||capturedExplorerGap||activeTaskbarCapture){
         // Hit testing can overlap a fresh capture without a foreground event.
         const bool trackedMenu=foregroundPopupGap||returnToFolder||(capturedExplorerGap&&shellCapture&&menuTaskbar==shellCapture);
         GUITHREADINFO current{};current.cbSize=sizeof(current);
+        constexpr DWORD menuFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE;
         if(!GetGUIThreadInfo(0,&current)||current.hwndCapture!=gui.hwndCapture||current.hwndActive!=gui.hwndActive||
            (trackedMenu&&(current.hwndMenuOwner!=gui.hwndMenuOwner||
-             !(current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE)))))return deny(RouteFact::GuiChangedAtHit);
+             !(current.flags&menuFlags)))||
+           (activeTaskbarCapture&&((current.flags&menuFlags)||activeCapturedTaskbar(current)!=activeTaskbarCapture)))
+            return deny(RouteFact::GuiChangedAtHit);
         if(foregroundPopupGap&&(!desktopMousePopup(current.hwndCapture,menuThread,c.pid)||
            GetWindowThreadProcessId(current.hwndMenuOwner,nullptr)!=menuThread||
            GetAncestor(current.hwndMenuOwner,GA_ROOT)!=foreground))return deny(RouteFact::GuiChangedAtHit);

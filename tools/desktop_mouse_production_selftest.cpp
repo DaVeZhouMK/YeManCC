@@ -552,6 +552,32 @@ int main(){
         verify(step()&&moves==beforeMoves+3,"capture exception is not inherited by the desktop host");
         hit=hwnd(55);
         hitAtStart=hwnd(51);
+        {
+            const auto priorMoves=moves,priorWake=cursorWakeAttempts,priorInfo=cursorInfoReads;
+            const auto priorCursor=cursor;
+            const auto onlyPositioning=[&]{return cursorWakeAttempts==priorWake&&cursorInfoReads==priorInfo&&
+                injected.size()==beforeActions+1;};
+            capture=hwnd(55);activePopup=hwnd(51);
+            verify(step()&&moves==priorMoves+1&&onlyPositioning(),
+                "held A or X keeps positioning when the captured taskbar becomes active before foreground changes");
+            verify(!desktopMouseDispatch(click,frame)&&!desktopMouseDispatch(scroll,frame)&&onlyPositioning(),
+                "active captured taskbar does not authorize another click or wheel");
+            activePopup=hwnd(52);
+            verify(step()&&moves==priorMoves+1,"an active secondary taskbar cannot borrow the primary taskbar's capture");
+            activePopup=hwnd(51);capture=hwnd(62);
+            verify(step()&&moves==priorMoves+1,"active taskbar must be on the same thread as its capture");
+            capture=hwnd(55);hit=hwnd(52);
+            verify(step()&&moves==priorMoves+1,"active capture cannot cross into another taskbar");
+            hit=hwnd(55);hitAtStart=hwnd(30);
+            verify(step()&&moves==priorMoves+1,"active capture cannot pull the pointer from a folder");
+            hitAtStart=hwnd(51);onceAtHit=[]{activePopup=hwnd(52);};
+            verify(step()&&moves==priorMoves+1,"active taskbar handoff rejects a change of active window during hit testing");
+            activePopup=hwnd(51);onceAtHit=[]{capture=hwnd(99);};
+            verify(step()&&moves==priorMoves+1,"active taskbar handoff rejects a change of capture during hit testing");
+            capture=hwnd(55);revokeAtHit=true;
+            verify(step()&&moves==priorMoves+1&&onlyPositioning(),"active capture cannot outlive the exact foreground proof");
+            observedWindow=10;revokeAtHit=false;activePopup=nullptr;cursor=priorCursor;
+        }
         const auto beforeCapturedGap=moves, beforeCapturedGapWake=cursorWakeAttempts;
         const auto beforeCapturedCursor=cursor;
         capture=hwnd(55);activeMissing=true;
