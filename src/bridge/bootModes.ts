@@ -425,6 +425,9 @@ export function chooseBootMode(id: BootModeId, document: BootModeDocument, enabl
         await readOnce(loadSettings, '开机模式设置'); assertSettingsGeneration(generation); assertBootSettingsReady();
         const requested = normalizeBootGyroSnapshots(normalizeBootModeDocument(document, document.global));
         const boot = await optional(() => invoke<string>('bootMode.startup.identity', {}, { timeoutMs: 3000 }), 'Windows 启动标识');
+        const readFrameStartup = () => invoke<{ ok: boolean; row?: { enabled: boolean; token: string | null }; powerScope?: readonly [number, number, number] }>(
+            'steam.links.config.get', { key: 'steamscale' }, { timeoutMs: 3000 });
+        const frameBaseline = id === 'global' ? undefined : await optional(readFrameStartup, '小黄鸭开机入口原始配置');
         assertSettingsGeneration(generation);
         let copy!: BootModeDocument;
         await updateSettings(settings => {
@@ -490,8 +493,12 @@ export function chooseBootMode(id: BootModeId, document: BootModeDocument, enabl
             return assertSteamStartup(observed, steam);
         };
         const retireLegacyStartup = async (step: 'legacyMouse' | 'audioStartup' | 'frameStartup') => {
+            const bootContext = mouseBootContext(await currentPreparation());
+            const linkedExpected = frameBaseline?.ok === true ? frameBaseline.row?.token : null;
+            const framePowerScope = frameBaseline?.powerScope;
+            if (step === 'frameStartup' && (!linkedExpected || !framePowerScope)) throw Error('小黄鸭开机入口原始配置未确认');
             const result = await invoke<BootConfig | null>('bootMode.legacyStartup.retire', {
-                step, bootContext: mouseBootContext(await currentPreparation()),
+                step, bootContext, ...(step === 'frameStartup' ? { linkedExpected, powerScope: framePowerScope } : {}),
             });
             if (result?.removed !== true && result?.removed !== false) throw Error('旧开机入口清理未确认');
             return result.removed;
@@ -526,7 +533,9 @@ export function chooseBootMode(id: BootModeId, document: BootModeDocument, enabl
                 return { enabled: false, verification: 'startup-shortcut-readback' };
             }],
             ['frameStartup', '小黄鸭开机联动', async () => { await retireLegacyStartup('frameStartup'); }, async () => {
-                if (await readOnce(() => steamAddonExists('steamscale'), '小黄鸭开机入口')) throw Error('小黄鸭开机入口仍存在');
+                const observed = await readOnce(readFrameStartup, '小黄鸭开机入口');
+                if (observed?.ok !== true || observed.row?.enabled !== false || observed.row?.token !== 'steamscale:absent')
+                    throw Error('小黄鸭开机入口缺失未确认');
                 return { enabled: false, verification: 'startup-file-readback' };
             }],
         ];

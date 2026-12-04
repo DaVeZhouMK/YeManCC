@@ -46,12 +46,12 @@ const personalVideo = find(settingsTemplate, n => n.tag === 'Toggle' && attr(n, 
 const steamSource = parse(fs.readFileSync(path.join(root, 'src/views/SteamView.vue'), 'utf8')).descriptor;
 const steamScript = ts.createSourceFile('steam.ts', steamSource.scriptSetup.content, ts.ScriptTarget.Latest, true);
 const steamNames = new Set(['changeWallpaper','changeWallpaperDownloads','changeWallpaperPauseOnBattery',
-  'changeControllerCursorHide','changeMenuGameIdRepair','setDeckyEnabled','onAddon','onCustomAddon']);
+  'changeControllerCursorHide','changeMenuGameIdRepair','setDeckyEnabled','recoverAddonConfig','runAddonEdit','onAddon','onCustomAddon']);
 const steamHandlers = steamScript.statements.filter(n => ts.isFunctionDeclaration(n) && steamNames.has(n.name?.text));
 assert.equal(steamHandlers.length,steamNames.size);
 const steamRows = [n=>n.tag==='SteamWallpaperPlaybackToggle', ...['pause-on-battery','download'].map(key=>n=>attr(n,'data-steam-wallpaper-setting',key)),
   ...['controller-cursor-hide','menu-game-id-repair'].map(key=>n=>attr(n,'data-steam-setting',key)),
-  n=>n.tag==='Toggle'&&attr(n,'label','Steam 插件商店'), n=>n.tag==='Toggle'&&n.props.some(p=>p.exp?.content==='states[l.key]'),
+  n=>n.tag==='Toggle'&&attr(n,'label','Steam 插件商店'), n=>n.tag==='Toggle'&&n.props.some(p=>p.exp?.content==='addonConfig?.fixed[l.key].enabled ?? false'),
   n=>n.tag==='Toggle'&&n.props.some(p=>p.exp?.content==='addon.enabled')].map(test=>find(steamSource.template.ast,test).loc.source);
 // Use the production static-wake request and receipt checks with a memory-only IPC port.
 const yemanSource=fs.readFileSync(path.join(root,'src/bridge/yeman.ts'),'utf8');
@@ -83,7 +83,7 @@ const mocks = {
     ${handlers.map(n=>n.getText(settingsScript)).join('\n')}
     </script><template><div><p role="status">{{errMsg}}</p>${floating}${update}${personalVideo}</div></template>`,
   'steam-rows': `<script setup lang="ts">
-    import { ref,computed } from 'vue';
+    import { ref,shallowRef,computed } from 'vue';
     import Toggle from '@/components/Toggle.vue';
     import SteamWallpaperPlaybackToggle from '@/components/SteamWallpaperPlaybackToggle.vue';
     const f=window.fixture, errMsg=ref(''), errors=ref([]), busy=ref(false), steamChecking=false;
@@ -93,17 +93,29 @@ const mocks = {
     const controllerCursorHide=ref(false),controllerCursorBusy=ref(false),controllerCursorError=ref('');
     const menuGameIdRepair=ref(false),menuGameIdBusy=ref(false),menuGameIdError=ref('');
     const deckyState=ref({enabled:false,revision:0}),deckyBusy=ref(false);let deckyViewEpoch=1;
-    const l={key:'fixed',name:'联动固定项'},index=0,states=ref({fixed:false}), STEAM_ADDONS=[l];
-    const customAddons=ref([{id:'custom',name:'联动自选项',enabled:false}]),addon=computed(()=>customAddons.value[0]);
+    const l={key:'steamscale',name:'联动固定项'},index=0,STEAM_ADDONS=[l];
+    const addonConfig=shallowRef({fixed:{steamscale:{enabled:false,token:'fixed-0'}},custom:[{id:'custom',name:'联动自选项',enabled:false,token:'custom-0'}]});
+    const customAddons=computed(()=>addonConfig.value.custom),addon=computed(()=>customAddons.value[0]);
+    const addonList=ref({}),addonConfirmed=ref(true),addonConfigError=ref(''),addonControlsReady=ref(true),addonLaunchBusy=ref(false),addonEditBusy=ref(false);
+    let steamSectionFeedbackEpoch=0,addonViewEpoch=0,addonRecoveryPending=false;
+    const getSharedPowerLifecycle=()=>({}),linkedPowerKey=()=>'fixture-power',sharedPowerWriteScope=()=>[1,0,0];
+    const ownsSteamButtonPresentation=()=>true,retireAddonRead=()=>{},flushAddonRefresh=()=>{};
+    async function editSteamLinkedConfig(config,edit){
+      const next=structuredClone(config),fixed=edit.op==='fixed';
+      await f.effect(fixed?'fixed':'custom');
+      const row=fixed?next.fixed[edit.key]:next.custom.find(item=>item.id===edit.id);
+      if(!row||row.token!==edit.expected)return {status:'conflict'};
+      row.enabled=edit.enabled;row.token+='-next';
+      return {status:'applied',config:next};
+    }
     const showNotice=text=>{errors.value.push(text);},deckySidebarSetupFailure=e=>String(e.message);
     function acceptDeckyState(state){if(state.revision>=deckyState.value.revision)deckyState.value=state;}
     const deckySidebar={environment:async()=>null,async setEnabled(enabled){await f.effect('decky');return {enabled:f.mismatch?!enabled:enabled,revision:deckyState.value.revision+1};}};
-    const steamExeExists=async()=>!f.noExe,steamAddonSet=()=>f.effect('fixed'),steamCustomAddonSet=()=>f.effect('custom');
     const getUiSetting=key=>f.settings[key]===true;
     async function setUiSettings(patch){await f.effect(Object.keys(patch)[0]);if(!f.mismatch)Object.assign(f.settings,patch);}
     const steamWallpaperEnabled=()=>getUiSetting('steamDynamicWallpaperEnabled'),setSteamWallpaperEnabled=enabled=>setUiSettings({steamDynamicWallpaperEnabled:enabled});
     const backgroundDownloadEnabled=()=>getUiSetting('steamWallpaperBackgroundDownload'),setBackgroundDownloadEnabled=enabled=>setUiSettings({steamWallpaperBackgroundDownload:enabled});
-    const failure=computed(()=>[errMsg.value, ...errors.value,wallpaperError.value,wallpaperBatteryError.value,wallpaperDownloadSettingError.value,controllerCursorError.value,menuGameIdError.value].filter(Boolean).join(' '));
+    const failure=computed(()=>[errMsg.value, ...errors.value,wallpaperError.value,wallpaperBatteryError.value,wallpaperDownloadSettingError.value,controllerCursorError.value,menuGameIdError.value,addonConfigError.value].filter(Boolean).join(' '));
     ${steamHandlers.map(n=>n.getText(steamScript)).join('\n')}
     </script><template><div><p role="status">{{failure}}</p>${steamRows.join('')}</div></template>`,
   '@/bridge/ipc': `export const isNativeRuntime=false;export function emitNativeEvent(name,data){if(name==='keyFeedback.sound')window.fixture.sounds.push(data);if(name==='keyFeedback.settings')window.fixture.policies.push(data);}
@@ -1141,7 +1153,7 @@ try {
     });
     await check(label+' rejects failed write silently','steam',async()=>{
       const control=button(label); await set({fail:port}); await control.click();
-      await page.waitForFunction(()=>document.querySelector('[role=status]')?.textContent.includes('fixture rejected'));
+      await page.waitForFunction(linked=>document.querySelector('[role=status]')?.textContent.includes(linked?'联动配置修改未确认':'fixture rejected'),port==='fixed'||port==='custom');
       assert.equal(await control.getAttribute('aria-checked'),'false'); assert.deepEqual(await sounds(),[]);
     });
   }

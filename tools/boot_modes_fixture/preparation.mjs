@@ -5,6 +5,23 @@ import vm from 'node:vm';
 import {createRequire} from 'node:module';
 const req=createRequire(path.resolve('package.json'));
 export async function runPreparationCases({test,out,runtimeBundle}) {
+ await test('platform preparation preserves a concurrent linked file replacement or power change',async()=>{
+  const a=await runtimeBundle(out);
+  for(const change of ['replacement','power']){
+   a.ports.reset();const document=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
+   a.ports.settings.extensions.bootModes=structuredClone(document);
+   a.ports.state.addon=true;a.ports.state.linkedToken='before';
+   a.ports.hooks.steamStartupWrite=()=>{
+    if(change==='replacement')a.ports.state.linkedToken='replacement';
+    else a.ports.state.powerLifecycle={...a.ports.defaultReceiptPower,generation:3};
+   };
+   const selected=await a.boot.chooseBootMode('steam',document);
+   assert.equal(selected.preparation.status,'partial');assert.equal(selected.preparation.steps.frameStartup.state,'failed');
+   assert.equal(a.ports.state.addon,true);assert(!a.ports.calls.some(call=>call.op==='addon.set'));
+   const retire=a.ports.calls.find(call=>call.op==='ipc.bootMode.legacyStartup.retire'&&call.value.step==='frameStartup');
+   assert.equal(retire.value.linkedExpected,'before');assert.deepEqual(retire.value.powerScope,[2,0,0]);
+  }
+ });
  await test('platform preparation records explicit readbacks for all four modes enabled and disabled without runtime writes',async()=>{
   const a=await runtimeBundle(out),rows=[];
   for(const mode of a.model.BOOT_MODE_IDS)for(const enabled of [false,true]){

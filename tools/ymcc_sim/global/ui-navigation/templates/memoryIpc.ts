@@ -200,8 +200,75 @@ if(losslessSeed){
  files.set(losslessFile,'<Settings><Unknown>retained</Unknown>\n  <GameProfiles>\n    <Profile><Title>Other</Title><Path>C:/Games/Other.exe</Path><AutoScale>true</AutoScale></Profile>\n  </GameProfiles>\n</Settings>');
  (window as any).__losslessMemory=losslessMemory;
 }
+type SteamLinkMemoryRow={enabled:boolean;token:string};
+type SteamLinkMemoryCustom=SteamLinkMemoryRow&{id:string;name:string;exe:string};
+type SteamLinkMemoryHold='Pick'|'Edit';
+function steamLinkMemorySnapshot(custom:SteamLinkMemoryCustom[]=[]){
+ return {ok:true,fixed:{steamscale:{enabled:true,token:'scale-0'},steamcheat:{enabled:true,token:'cheat-0'}},custom};
+}
+type SteamLinkMemory={config:ReturnType<typeof steamLinkMemorySnapshot>;serial:number;reads:unknown[];picks:unknown[];edits:unknown[];
+ expired:SteamLinkMemoryHold[];releasePick?:(value:string|null)=>void;releaseEdit?:(value:string|null)=>void};
+function holdSteamLinkReply(port:SteamLinkMemory,kind:SteamLinkMemoryHold){
+ const key=`release${kind}` as const;
+ if(port[key])throw Error(`Overlapping Steam link ${kind}`);
+ return new Promise<string|null>((resolve,reject)=>{
+  const timeout=setTimeout(()=>{delete port[key];port.expired.push(kind);reject(Error(`Steam link ${kind} fixture hold expired`));},6000);
+  port[key]=value=>{clearTimeout(timeout);delete port[key];resolve(value);};
+ });
+}
+function applySteamLinkMemoryEdit(port:SteamLinkMemory,args:any){
+ const {op,key,id,enabled,expected,exe}=args;
+ const config=port.config;
+ if(op==='add'){
+  if(typeof exe!=='string'||!exe)return {status:'unavailable'};
+  const pathKey=(path:string)=>path.replaceAll('/','\\').toLowerCase();
+  const found=config.custom.find(row=>pathKey(row.exe)===pathKey(exe));
+  if(found){
+   if(found.enabled)return {status:'unchanged',id:found.id,row:structuredClone(found)};
+   found.enabled=true;found.token=`edit-${++port.serial}`;
+   return {status:'applied',id:found.id,row:structuredClone(found)};
+  }
+  const serial=++port.serial;
+  const row={id:`fixture-link-${serial}`,name:exe.split(/[\\/]/).at(-1)!,exe,enabled:true,token:`edit-${serial}`};
+  config.custom.push(row);
+  return {status:'applied',id:row.id,row:structuredClone(row)};
+ }
+ const isFixed=op==='fixed';
+ if(!isFixed&&op!=='toggle'&&op!=='delete')return {status:'unavailable'};
+ const row=isFixed?(key==='steamscale'||key==='steamcheat'?config.fixed[key as keyof typeof config.fixed]:undefined):config.custom.find(row=>row.id===id);
+ if(!row||row.token!==expected)return {status:'conflict'};
+ if(op==='delete'){
+  config.custom=config.custom.filter(item=>item.id!==id);
+  return {status:'applied',id,row:null};
+ }
+ if(typeof enabled!=='boolean')return {status:'unavailable'};
+ const identity=isFixed?{key}:{id};
+ if(row.enabled===enabled)return {status:'unchanged',...identity,row:structuredClone(row)};
+ row.enabled=enabled;
+ row.token=`edit-${++port.serial}`;
+ return {status:'applied',...identity,row:structuredClone(row)};
+}
 export async function invoke(cmd:string,args:any={}){
  const linkedLaunch=fixture()?.steamLinkedLaunchFeedback;
+ const links:SteamLinkMemory|undefined=fixture()?.steamLinkedConfigFeedback;
+ if(cmd==='steam.links.config.get'){
+  if(links){links.reads.push(structuredClone(args));return structuredClone(links.config);}
+  return steamLinkMemorySnapshot(linkedLaunch?[{id:'steam',name:'Steam.exe',exe:linkedLaunch.exe,enabled:true,token:'steam-0'}]:[]);
+ }
+ if(links&&cmd==='dialog.openFile'){
+  links.picks.push(structuredClone(args));
+  return await holdSteamLinkReply(links,'Pick');
+ }
+ if(cmd==='steam.links.config.edit'){
+  if(!links)return {status:'unavailable'};
+  links.edits.push(structuredClone(args));
+  const reply=await holdSteamLinkReply(links,'Edit');
+  const power=uiPowerFixture.state as typeof uiPowerFixture.state&{suspendSerial?:number;observedNotificationSequence?:number};
+  if(!power.hardwareWritesAllowed||JSON.stringify(args.powerScope)!==JSON.stringify([power.generation,power.suspendSerial,power.observedNotificationSequence]))return {status:'unavailable'};
+  if(reply==='persist')return applySteamLinkMemoryEdit(links,args);
+  if(reply==='conflict'||reply==='unavailable'||reply==='unconfirmed')return {status:reply};
+  throw Error(`Unexpected Steam link fixture reply: ${reply}`);
+ }
  if(linkedLaunch){
   const p=String(args.path??'');
   if(cmd==='fs.readDir'&&p.endsWith('\\YeManSteam'))return [{name:'custom-steam.txt',isFile:true}];

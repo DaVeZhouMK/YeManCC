@@ -502,6 +502,18 @@ await check('standalone VBS and BAT remain available but outside product calls',
   assert(manualShell.includes('request.lpFile=executable.c_str();request.lpParameters=arguments.c_str()'));
   assert(native.includes('CloseHandle(child.hThread);CloseHandle(child.hProcess)'));assert(native.includes('absentExcept(child.dwProcessId)'));
 });
-await check('portable linked configuration follows the same PowerControl root as native',async()=>{const {state,bridge}=fixture();bridge.setPowerControlDir('D:\\Portable YMCC\\PowerControl');await bridge.steamCustomAddons();assert.deepEqual(state.calls,[{cmd:'fs.readDir',args:{path:'D:\\Portable YMCC\\PowerControl\\YeManSteam'}}])});
+await check('portable linked configuration follows the same PowerControl root as native',async()=>{
+ const calls=[];
+ const link=evaluate('src/bridge/steamLinkedConfig.ts',{'./ipc':{invoke:async(cmd,args)=>{
+  calls.push({cmd,...JSON.parse(JSON.stringify(args))});
+  return {ok:true,fixed:{steamscale:{enabled:false,token:'steamscale:absent'},steamcheat:{enabled:false,token:'steamcheat:absent'}},custom:[]};
+ }}});
+ assert(await link.readSteamLinkedConfig(new AbortController().signal));
+ assert.deepEqual(calls,[{cmd:'steam.links.config.get'}]);
+ const main=fs.readFileSync('native/main.cpp','utf8'),store=fs.readFileSync('native/steam_linked_config.h','utf8');
+ assert(main.includes('ymcc::steamlinks::Store(POWER_CONTROL_DIR).get()'));
+ assert(main.includes('ymcc::steamlinks::Store(POWER_CONTROL_DIR).edit(a,'));
+ assert(store.includes('directory(root / L"YeManSteam")'));
+});
 const result={ok:true,passed:cases.length,cases,realSteamOperations:0,realInstallationWrites:0};if(options.out)fs.writeFileSync(options.out,JSON.stringify(result,null,2));console.log(JSON.stringify(result,null,2));
 }

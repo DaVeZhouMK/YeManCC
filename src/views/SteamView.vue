@@ -7,12 +7,13 @@ import SettingsSections from '@/components/SettingsSections.vue';
 const steamSections=[{id:'library',title:'大屏与游戏',description:'',icon:'gamepad'},{id:'wallpaper',title:'动态壁纸',description:'',icon:'layers'},{id:'integration',title:'联动与状态',description:'',icon:'tools'}];
 let steamSectionFeedbackEpoch=0;
 function retireSteamSectionFeedback(){++steamSectionFeedbackEpoch;}
-import { computed, ref, nextTick, onMounted, onBeforeUnmount, onActivated, onDeactivated, inject, watch, type Ref } from 'vue';
+import { computed, ref, shallowRef, nextTick, onMounted, onBeforeUnmount, onActivated, onDeactivated, inject, watch, type Ref } from 'vue';
 import Toggle from '@/components/Toggle.vue';
 import SteamWallpaperPlaybackToggle from '@/components/SteamWallpaperPlaybackToggle.vue';
 import Dropdown from '@/components/Dropdown.vue';
 import { captureKeyFeedbackPopupActivation, sendKeyFeedback } from '@/bridge/keyFeedback';
 import { topGamepadModal } from '@/gamepad/controlScope';
+import { focusGamepadElement } from '@/gamepad/focus';
 import {getUiSetting,setUiSettings} from '@/bridge/uiSettings';
 import {getSettingsRecoveryState} from '@/bridge/settingsRepository';
 import {sharedGameMedia,steamWallpaperEnabled,setSteamWallpaperEnabled} from '@/bridge/sharedGameMedia';
@@ -133,23 +134,18 @@ import { deckySidebar, deckySidebarCanRepair, deckyConnectionSummary, deckySideb
 import InlineIcon from '@/components/InlineIcon.vue';
 import { dialog, shell } from '@/bridge/api';
 import { isUiVisible, onUiVisibilityChange, getUiVisibilityState } from '@/bridge/uiLifecycle';
-import { isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
+import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerOperationKey,
+  sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 import { steamUi, type SteamUiState } from '@/bridge/steamUi';
 import { createSteamReadBudget, STEAM_AUTOMATIC_READ_GAP_MS } from '@/bridge/steamReadBudget';
 import {
   STEAM_ADDONS,
   type SteamAddonKey,
-  type SteamCustomAddon,
-  steamAddonExists,
-  steamAddonSet,
-  steamCustomAddonAdd,
-  steamCustomAddonRemove,
-  steamCustomAddonSet,
-  steamCustomAddons,
-  steamExeExists,
   launchSteam,
   launchSteamAddon,
 } from '@/bridge/yeman';
+import { editSteamLinkedConfig, readSteamLinkedConfig, type SteamLinkedConfig, type SteamLinkedCustomRow,
+  type SteamLinkedEdit, type SteamLinkedFixedRow } from '@/bridge/steamLinkedConfig';
 import {
   type CustomSteamLibrarySummary,
   launchCustomSteamLibrary,
@@ -253,12 +249,8 @@ let steamEventTimer: ReturnType<typeof setTimeout> | null = null;
 const steamReadBudget = createSteamReadBudget();
 let steamLastStatusRead = -Infinity;
 let steamForceObservation = false;
-const addonStates: Record<string, boolean> = {};
-const states = ref({ ...addonStates });
-
 const busy = ref(false);
 const errMsg = ref('');
-const customAddons = ref<SteamCustomAddon[]>([]);
 const steamRunKnown = ref(false);
 const steamStateStale = ref(false);
 const steamChecking = ref(false);
@@ -561,40 +553,63 @@ function confirmSteamState(
   if (hinted) owner.notify();
 }
 
-let addonRefreshPending = false, addonRefreshRunning = false, addonViewEpoch = 0;
+const addonList = ref<HTMLElement | null>(null);
+const addonConfig = shallowRef<SteamLinkedConfig | null>(null);
+const addonConfirmed = ref(false);
+const addonConfigError = ref('');
+const customAddons = computed(() => [...(addonConfig.value?.custom ?? [])].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')));
+const addonPowerKey = ref<string>();
+const addonControlsReady = computed(() => !busy.value && addonConfirmed.value && !!addonPowerKey.value);
+const addonEditBusy = ref(false);
 const addonLaunchBusy = ref(false);
+let addonRefreshPending = false, addonRecoveryPending = false, addonViewEpoch = 0;
+let addonRead: AbortController | null = null;
+
+function retireAddonRead(requeue: boolean) {
+  const previous = addonRead;
+  addonRead = null;
+  if (!previous) return;
+  if (requeue) addonRefreshPending = true;
+  previous.abort();
+}
 function retireAddonRefresh() {
   ++addonViewEpoch;
-  if (addonRefreshRunning) addonRefreshPending = true;
+  retireAddonRead(true);
+}
+const addonPresentationEvents = ['ipc:window.keyFeedbackEpoch', 'ipc:window.overlayPresentation'];
+function retireAddonPresentation() { ++addonViewEpoch; }
+function linkedPowerKey(power: SharedPowerLifecycleSnapshot | null) {
+  return power?.scopeReadbackPending ? undefined : sharedPowerOperationKey(power);
+}
+function updateAddonPower(power: SharedPowerLifecycleSnapshot) {
+  const next = linkedPowerKey(power);
+  if (next === addonPowerKey.value) return;
+  if (addonPowerKey.value !== undefined) retireAddonRefresh();
+  addonPowerKey.value = next;
+  if (next) void flushAddonRefresh();
 }
 async function flushAddonRefresh() {
-  if (!addonRefreshPending || addonRefreshRunning || !steamActive || !isUiVisible()) return;
+  if ((!addonRefreshPending && !addonRecoveryPending) || addonRead || addonEditBusy.value ||
+      !steamActive || !isUiVisible() || (addonRecoveryPending && !addonPowerKey.value)) return;
   addonRefreshPending = false;
-  addonRefreshRunning = true;
-  const epoch = addonViewEpoch;
+  const owner = addonRead = new AbortController();
   try {
-    const [customRes, ...addonRes] = await Promise.allSettled([
-      steamCustomAddons(),
-      ...STEAM_ADDONS.map((a) => steamAddonExists(a.key)),
-    ]);
-    if (epoch !== addonViewEpoch || !steamActive || !isUiVisible()) {
-      addonRefreshPending = true;
-      return;
-    }
-    if (customRes.status === 'fulfilled') customAddons.value = customRes.value;
-    const next: Record<string, boolean> = {};
-    STEAM_ADDONS.forEach((a, i) => {
-      next[a.key] = addonRes[i]?.status === 'fulfilled' ? addonRes[i].value : false;
-    });
-    states.value = next;
+    const config = await readSteamLinkedConfig(owner.signal).catch(() => null);
+    if (addonRead !== owner || !steamActive || !isUiVisible()) return;
+    addonRecoveryPending = false;
+    addonConfirmed.value = config !== null;
+    if (config) addonConfig.value = config;
+    addonConfigError.value = config ? '' : '联动配置未确认。';
   } finally {
-    addonRefreshRunning = false;
-    void flushAddonRefresh();
+    if (addonRead === owner) {
+      addonRead = null;
+      void flushAddonRefresh();
+    }
   }
 }
 function refresh() {
   void refreshSteamState({ automatic: true });
-  // Addon files are presentation data. Keep one pending read while hidden or busy.
+  // Use the existing page refresh occasion, including its deferred hidden read.
   addonRefreshPending = true;
   void flushAddonRefresh();
 }
@@ -644,60 +659,93 @@ async function launch(accepted?: () => void) {
   }
 }
 
-async function onAddon(key: SteamAddonKey, v: boolean, accepted: () => void) {
-  if (busy.value) return;
-  errMsg.value = '';
-  busy.value = true;
-  try {
-    if (v) {
-      const exeOk = await steamExeExists(key);
-      if (!exeOk) {
-        const cfg = STEAM_ADDONS.find((a) => a.key === key);
-        errMsg.value = '未检测到：' + (cfg?.name ?? key) + '\n请先安装对应程序。';
-        states.value = { ...states.value, [key]: false };
-        return;
-      }
-    }
-    await steamAddonSet(key, v);
-    states.value = { ...states.value, [key]: v };
-    accepted();
-  } catch (e) {
-    states.value = { ...states.value, [key]: !v };
-    errMsg.value = '写入失败：' + (e as Error).message;
-  } finally {
-    busy.value = false;
+function recoverAddonConfig(status: 'conflict' | 'unavailable' | 'unconfirmed') {
+  addonConfigError.value = status === 'conflict' ? '联动配置已变化，操作未提交。' :
+    status === 'unavailable' ? '联动配置暂不可用。' : '联动配置修改未确认。';
+  if (status !== 'unavailable') {
+    addonConfirmed.value = false;
+    addonRecoveryPending = true;
   }
 }
 
-async function addCustomAddon() {
-  errMsg.value = '';
+async function runAddonEdit(
+  prepare: () => SteamLinkedEdit | Promise<SteamLinkedEdit | null>,
+  accepted?: (current: () => boolean) => void,
+) {
+  const list = addonList.value;
+  const key = linkedPowerKey(getSharedPowerLifecycle());
+  if (!list || !key || !addonControlsReady.value || addonEditBusy.value || addonLaunchBusy.value ||
+      !ownsSteamButtonPresentation(list)) return;
+  const section = steamSectionFeedbackEpoch, view = addonViewEpoch;
+  const current = () => section === steamSectionFeedbackEpoch && view === addonViewEpoch &&
+    key === linkedPowerKey(getSharedPowerLifecycle()) && ownsSteamButtonPresentation(list);
+  addonEditBusy.value = true;
+  let submitted = false;
   try {
+    const pending = prepare();
+    const edit = pending instanceof Promise ? await pending : pending;
+    if (!edit || !current() || busy.value || !addonConfirmed.value) return;
+    const config = addonConfig.value;
+    const powerScope = sharedPowerWriteScope(getSharedPowerLifecycle());
+    if (!config || !powerScope) return;
+
+    // Only an actual edit supersedes the old read. The picker alone does not.
+    retireAddonRead(false);
+    submitted = true;
+    const result = await editSteamLinkedConfig(config, edit, powerScope);
+    if (key !== linkedPowerKey(getSharedPowerLifecycle())) {
+      recoverAddonConfig('unconfirmed');
+    } else if ('config' in result) {
+      // Reconcile a verified write even if the user navigated away. Presentation
+      // belongs only to the section and window that initiated it.
+      addonConfig.value = result.config;
+      addonConfigError.value = '';
+      if (result.status === 'applied' && current()) accepted?.(current);
+    } else {
+      recoverAddonConfig(result.status);
+    }
+  } catch {
+    if (submitted) recoverAddonConfig('unconfirmed');
+    else if (current()) addonConfigError.value = '无法打开程序选择窗口。';
+  } finally {
+    addonEditBusy.value = false;
+    void flushAddonRefresh();
+  }
+}
+
+function onAddon(key: SteamAddonKey, row: SteamLinkedFixedRow | undefined, enabled: boolean, accepted: () => void) {
+  if (!row?.token || addonConfig.value?.fixed[key] !== row || row.enabled === enabled) return;
+  const expected = row.token;
+  return runAddonEdit(() => ({ op: 'fixed', key, enabled, expected }), accepted);
+}
+
+function addCustomAddon(event: MouseEvent) {
+  const accepted = captureSteamButtonFeedback(event);
+  return runAddonEdit(async () => {
     const picked = await dialog.openFile([
       { name: '所有程序文件', extensions: ['*'] },
       { name: '可执行程序', extensions: ['exe'] },
       { name: '快捷方式', extensions: ['lnk'] },
       { name: '脚本/批处理', extensions: ['bat', 'cmd', 'ps1'] },
     ]);
-    if (!picked) return;
-    let added = await steamCustomAddonAdd(picked);
-    if (!added.enabled) {
-      await steamCustomAddonSet(added, true);
-      added = { ...added, enabled: true };
-    }
-    customAddons.value = [...customAddons.value.filter((a) => a.id !== added.id), added];
-  } catch (e) {
-    errMsg.value = '添加联动项失败：' + (e as Error).message;
-  }
+    const exe = typeof picked === 'string' ? picked.trim() : '';
+    return exe ? { op: 'add', exe } : null;
+  }, accepted);
 }
 
-async function launchLinkedAddon(event: MouseEvent, exe: string) {
-  if (busy.value || addonLaunchBusy.value) return;
+async function launchLinkedAddon(event: MouseEvent, exe: string, source: SteamAddonKey | SteamLinkedCustomRow) {
+  if (!addonControlsReady.value || addonLaunchBusy.value || addonEditBusy.value) return;
+  const readRow = () => typeof source === 'string' ? addonConfig.value?.fixed[source] :
+    addonConfig.value?.custom.find(row => row.id === source.id && row.exe === exe);
+  const row = readRow(), power = linkedPowerKey(getSharedPowerLifecycle());
+  if (!row?.token || !power || (typeof source !== 'string' && row !== source)) return;
   const target = event.currentTarget as HTMLElement;
   if (!ownsSteamButtonPresentation(target)) return;
   const accepted = captureSteamButtonFeedback(event);
   const section = steamSectionFeedbackEpoch, view = addonViewEpoch;
   const current = () => section === steamSectionFeedbackEpoch && view === addonViewEpoch &&
-    steamActive && isUiVisible() && target.isConnected;
+    power === linkedPowerKey(getSharedPowerLifecycle()) && addonConfirmed.value &&
+    readRow()?.token === row.token && ownsSteamButtonPresentation(target);
   errMsg.value = '';
   addonLaunchBusy.value = true;
   try {
@@ -711,32 +759,34 @@ async function launchLinkedAddon(event: MouseEvent, exe: string) {
   }
 }
 
-async function onCustomAddon(addon: SteamCustomAddon, enabled: boolean, accepted: () => void) {
-  if (busy.value) return;
-  errMsg.value = '';
-  busy.value = true;
-  try {
-    await steamCustomAddonSet(addon, enabled);
-    customAddons.value = customAddons.value.map((a) => a.id === addon.id ? { ...a, enabled } : a);
-    if (customAddons.value.some(a => a.id === addon.id && a.enabled === enabled)) accepted();
-  } catch (e) {
-    errMsg.value = '切换联动项失败：' + (e as Error).message;
-  } finally {
-    busy.value = false;
-  }
+function onCustomAddon(addon: SteamLinkedCustomRow, enabled: boolean, accepted: () => void) {
+  if (!addon.token || !customAddons.value.includes(addon) || addon.enabled === enabled) return;
+  const expected = addon.token;
+  return runAddonEdit(() => ({ op: 'toggle', id: addon.id, enabled, expected }), accepted);
 }
 
-async function removeCustomAddon(addon: SteamCustomAddon) {
-  errMsg.value = '';
-  busy.value = true;
-  try {
-    await steamCustomAddonRemove(addon);
-    customAddons.value = customAddons.value.filter((a) => a.id !== addon.id);
-  } catch (e) {
-    errMsg.value = '删除联动项失败：' + (e as Error).message;
-  } finally {
-    busy.value = false;
-  }
+function removeCustomAddon(event: MouseEvent, addon: SteamLinkedCustomRow) {
+  const index = customAddons.value.indexOf(addon);
+  if (!addon.token || index < 0) return;
+  const expected = addon.token;
+  const target = event.currentTarget as HTMLButtonElement;
+  const accepted = captureSteamButtonFeedback(event);
+  return runAddonEdit(() => ({ op: 'delete', id: addon.id, expected }), current => {
+    // The verified edit queued DOM removal; the initiating control still owns the cue.
+    accepted?.();
+    if (document.activeElement !== target) return;
+    void nextTick(() => {
+      const list = addonList.value;
+      if (!list || !current() || document.activeElement !== document.body) return;
+      const buttons = [...list.querySelectorAll<HTMLButtonElement>('.custom-addon-delete')];
+      const candidates = [...buttons.slice(index), ...buttons.slice(0, index).reverse(),
+        list.querySelector<HTMLButtonElement>('.add-addon-btn'),
+        list.closest('.settings-sections')?.querySelector<HTMLButtonElement>('[data-settings-section="integration"]')];
+      for (const button of candidates) {
+        if (button && ownsSteamButtonPresentation(button) && focusGamepadElement(button)) break;
+      }
+    });
+  });
 }
 
 async function switchSteamMode(accepted?: () => void) {
@@ -881,6 +931,7 @@ onMounted(() => {
   let sawPower = false, wakeGeneration = 0, wakeSuspendSerial = 0, wakeStage = 0;
   let wakeNotificationSequence: number | undefined, wakeAdmissionRevision = 0;
   stopSteamPowerObservation = onSharedPowerLifecycle(power => {
+    updateAddonPower(power);
     const first = !sawPower;
     sawPower = true;
     if (power.generation <= 0 || power.generation < wakeGeneration) return;
@@ -916,6 +967,7 @@ onMounted(() => {
   // The aggregate lifecycle suppresses that unchanged false state; read-only Steam
   // detection must not miss the document's own visibility edge.
   document.addEventListener('visibilitychange', queueSteamResumeRefresh);
+  for (const event of addonPresentationEvents) window.addEventListener(event, retireAddonPresentation);
   window.addEventListener('customSteamLibrary:closed', onCustomLibraryClosed);
   window.addEventListener('customSteamLibrary:conflict', onCustomLibraryConflict);
   let subscribing = true;
@@ -954,6 +1006,7 @@ onBeforeUnmount(() => {
   stopSteamPowerObservation?.(); stopSteamPowerObservation = null;
   for (const event of steamReadonlyEvents) window.removeEventListener(event, queueSteamResumeRefresh);
   document.removeEventListener('visibilitychange', queueSteamResumeRefresh);
+  for (const event of addonPresentationEvents) window.removeEventListener(event, retireAddonPresentation);
   window.removeEventListener('customSteamLibrary:closed', onCustomLibraryClosed);
   window.removeEventListener('customSteamLibrary:conflict', onCustomLibraryConflict);
   steamActive = false;
@@ -1095,25 +1148,26 @@ onBeforeUnmount(() => {
      </section>
     <section class="card addon-card">
       <h3 class="card-title addon-card-title"><InlineIcon name="link" /> 联动启动项</h3>
-      <div id="steam-addon-list" class="addon-list" :aria-busy="addonLaunchBusy">
+      <p v-if="addonConfigError" class="steam-section-note" role="alert">{{ addonConfigError }}</p>
+      <div id="steam-addon-list" ref="addonList" class="addon-list" :aria-busy="addonLaunchBusy || addonEditBusy">
         <div v-for="(l, index) in STEAM_ADDONS" :key="l.key" class="addon-row" :data-gp-row="4 + index">
-          <button class="addon-launch-btn" data-key-feedback-own-cue :data-gp-row="4 + index" data-gp-col="1" :disabled="busy" title="启动程序" @click="launchLinkedAddon($event, l.exe)">
+          <button class="addon-launch-btn" data-key-feedback-own-cue :data-gp-row="4 + index" data-gp-col="1" :disabled="!addonControlsReady || !addonConfig?.fixed[l.key].token" title="启动程序" @click="launchLinkedAddon($event, l.exe, l.key)">
             <InlineIcon name="play" /> 启动
           </button>
           <Toggle
-            :model-value="states[l.key]"
+            :model-value="addonConfig?.fixed[l.key].enabled ?? false"
             :label="l.name"
             color="accent"
             :gp-row="4 + index"
             :gp-col="0"
-            :disabled="busy"
-            :commit="(v, accepted) => onAddon(l.key, v, accepted)"
+            :disabled="!addonControlsReady || !addonConfig?.fixed[l.key].token"
+            :commit="(v, accepted) => onAddon(l.key, addonConfig?.fixed[l.key], v, accepted)"
           />
         </div>
         <div class="custom-addon-divider">自选联动启动项</div>
-        <div v-if="customAddons.length === 0" class="empty-addon">暂无自选程序</div>
+        <div v-if="addonConfirmed && customAddons.length === 0" class="empty-addon">暂无自选程序</div>
         <div v-for="(addon, index) in customAddons" :key="addon.id" class="custom-addon-row" :data-gp-row="4 + STEAM_ADDONS.length + index">
-          <button class="addon-launch-btn" data-key-feedback-own-cue :data-gp-row="4 + STEAM_ADDONS.length + index" data-gp-col="1" :disabled="busy" title="启动程序" @click="launchLinkedAddon($event, addon.exe)">
+          <button class="addon-launch-btn" data-key-feedback-own-cue :data-gp-row="4 + STEAM_ADDONS.length + index" data-gp-col="1" :disabled="!addonControlsReady || !addon.token" title="启动程序" @click="launchLinkedAddon($event, addon.exe, addon)">
             <InlineIcon name="play" /> 启动
           </button>
           <Toggle
@@ -1122,21 +1176,22 @@ onBeforeUnmount(() => {
             color="accent"
             :gp-row="4 + STEAM_ADDONS.length + index"
             :gp-col="0"
-            :disabled="busy"
+            :disabled="!addonControlsReady || !addon.token"
             :commit="(v, accepted) => onCustomAddon(addon, v, accepted)"
           />
           <button
             class="custom-addon-delete"
+            data-key-feedback-own-cue
             :data-gp-row="4 + STEAM_ADDONS.length + index"
             data-gp-col="2"
-            :disabled="busy"
+            :disabled="!addonControlsReady || !addon.token"
             title="删除联动启动项"
-            @click="removeCustomAddon(addon)"
+            @click="removeCustomAddon($event, addon)"
           >
             <InlineIcon name="trash" />
           </button>
         </div>
-        <button class="add-addon-btn" :data-gp-row="4 + STEAM_ADDONS.length + customAddons.length" data-gp-col="0" :disabled="busy" @click="addCustomAddon">
+        <button class="add-addon-btn" data-key-feedback-own-cue :data-gp-row="4 + STEAM_ADDONS.length + customAddons.length" data-gp-col="0" :disabled="!addonControlsReady" @click="addCustomAddon">
           <span class="add-addon-plus">+</span> 添加程序
         </button>
       </div>

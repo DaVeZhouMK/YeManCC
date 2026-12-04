@@ -4035,7 +4035,6 @@ export const STEAM_ADDONS = [
   { key: 'steamcheat', name: '游戏修改器合集（Game-Cheats-Manager）', exe: 'C:\\SOFT\\Game Cheats Manager\\Game Cheats Manager.exe', url: 'https://github.com/dyang886/Game-Cheats-Manager' },
 ] as const;
 export type SteamAddonKey = (typeof STEAM_ADDONS)[number]['key'];
-function isAppearanceBackend(exe: string): boolean { return /(?:^|[\\/])CssLoader-Standalone-Headless\.exe$/i.test(exe.trim()); }
 function addonTxtName(exe: string): string {
   const base = exe.replace(/^.*[\\/]/, '').replace(/\.[^.]+$/, '');
   return `${base}.txt`;
@@ -4048,83 +4047,14 @@ function addonTxtPath(key: SteamAddonKey): string {
 export async function steamAddonExists(key: SteamAddonKey): Promise<boolean> {
   return fs.exists(addonTxtPath(key));
 }
-export async function steamAddonSet(key: SteamAddonKey, on: boolean): Promise<void> {
-  const cfg = STEAM_ADDONS.find((a) => a.key === key);
-  const p = addonTxtPath(key);
-  if (on) {
-    if (!cfg) throw new Error('未知联动项');
-    await fs.writeTextFileAtomic(p, cfg.exe);
-  } else {
-    // 用 PowerShell Remove-Item 可靠删除：cmd del 在含空格路径/WebView2 的 shell 调用下容易解析失败，
-    // 导致"反选关不掉"——用户手动删可以，但程序取消勾选删不掉对应 txt。
-    await shell.run('powershell', ['-NoProfile', '-Command', `Remove-Item -LiteralPath '${p.replace(/'/g, "''")}' -Force -ErrorAction SilentlyContinue`]);
-  }
-}
 export async function steamExeExists(key: SteamAddonKey): Promise<boolean> {
   const cfg = STEAM_ADDONS.find((a) => a.key === key);
   return cfg ? fs.exists(cfg.exe) : false;
 }
 
-export interface SteamCustomAddon {
-  id: string;
-  name: string;
-  exe: string;
-  enabled: boolean;
-}
-
-const STEAM_CUSTOM_DISABLED_SUFFIX = '.disabled';
-function customAddonTxtPath(id: string, enabled: boolean): string {
-  const safe = id.replace(/[^a-zA-Z0-9_-]/g, '_');
-  return `${steamAddonDirectory()}\\custom-${safe}.txt${enabled ? '' : STEAM_CUSTOM_DISABLED_SUFFIX}`;
-}
-function customAddonId(exe: string): string {
-  let h = 2166136261;
-  for (let i = 0; i < exe.length; i++) h = Math.imul(h ^ exe.charCodeAt(i), 16777619);
-  return (h >>> 0).toString(16);
-}
-export async function steamCustomAddons(): Promise<SteamCustomAddon[]> {
-  const entries = await fs.readDir(steamAddonDirectory()).catch(() => [] as any[]);
-  const result: SteamCustomAddon[] = [];
-  for (const entry of entries) {
-    const fileName = String(entry?.name ?? '');
-    if (!entry?.isFile || !/^custom-[a-zA-Z0-9_-]+\.txt(?:\.disabled)?$/i.test(fileName)) continue;
-    const enabled = !fileName.endsWith(STEAM_CUSTOM_DISABLED_SUFFIX);
-    try {
-      const raw = (await fs.readTextFile(`${steamAddonDirectory()}\\${fileName}`, 8192)).trim();
-      if (!raw) continue;
-      const exe = raw.split(/\r?\n/, 1)[0].trim();
-      if (!exe || isAppearanceBackend(exe)) continue;
-      result.push({ id: fileName.replace(/^custom-/, '').replace(/\.txt(?:\.disabled)?$/i, ''), name: basenamePath(exe), exe, enabled });
-    } catch { /* ignore malformed custom entry */ }
-  }
-  return result.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
-}
 function basenamePath(p: string): string {
   const m = p.match(/[^\\/]+$/);
   return m ? m[0] : p;
-}
-export async function steamCustomAddonAdd(exe: string): Promise<SteamCustomAddon> {
-  const path = exe.trim();
-  if (!path) throw new Error('未选择程序');
-  if (isAppearanceBackend(path)) throw new Error('CSSLoader 已由 Steam 自定义外观统一管理，无需添加联动');
-  const id = customAddonId(path);
-  const existing = (await steamCustomAddons()).find((a) => a.exe.toLowerCase() === path.toLowerCase());
-  if (existing) return existing;
-  await fs.mkdir(steamAddonDirectory());
-  await fs.writeTextFileAtomic(customAddonTxtPath(id, true), path + '\r\n');
-  return { id, name: basenamePath(path), exe: path, enabled: true };
-}
-export async function steamCustomAddonSet(addon: SteamCustomAddon, enabled: boolean): Promise<void> {
-  if (enabled && isAppearanceBackend(addon.exe)) throw new Error('CSSLoader 已由 Steam 自定义外观统一管理');
-  const from = customAddonTxtPath(addon.id, !enabled);
-  const to = customAddonTxtPath(addon.id, enabled);
-  if (from !== to && await fs.exists(from)) await fs.rename(from, to);
-}
-export async function steamCustomAddonRemove(addon: SteamCustomAddon): Promise<void> {
-  for (const enabled of [true, false]) {
-    const path = customAddonTxtPath(addon.id, enabled);
-    if (await fs.exists(path)) await fs.remove(path);
-  }
 }
 
 // The native owner preserves the user-selected advanced logon command.

@@ -39,6 +39,7 @@
 #include "sleep_wake_admission.h"
 #include "sleep_recovery_record_name.h"
 #include "sleep_legacy_resume_journal.h"
+#include "steam_linked_config.h"
 #include "startup_resume_delivery.h"
 #include "startup_resume_scope.h"
 #include "sleep_power_revocation.h"
@@ -79567,6 +79568,7 @@ static bool ipc_cmd_async(const std::string& cmd) {
     if (cmd == "battery.charge.get" || cmd == "battery.charge.refresh" || cmd == "battery.charge.set" || cmd == "battery.charge.release") return true;
     if (cmd == "tdpMsi.set" || cmd == "tdp.capability" || cmd == "tdpMsi.capability") return true;
     if (cmd == "bootMode.platform.read" || cmd == "bootMode.platform.set" || cmd == "steam.uiState" || cmd == "steam.uiMode.set" || cmd == "steam.ui.stop" || cmd == "steam.ui.showBigPicture" || cmd == "steam.ui.launch" || cmd == "steam.startup.get" || cmd == "steam.startup.set") return true;
+    if (cmd == "steam.links.config.get" || cmd == "steam.links.config.edit" || cmd == "bootMode.legacyStartup.retire") return true;
     // Game recognition performs process enumeration, identity validation and
     // working-set queries. It is latency-sensitive for summon, but it is also
     // never safe to run on the WebView2 owner thread. Keep it off the UI even
@@ -92696,9 +92698,27 @@ static void reg_registry() {
                 return nullptr;
         }
     });
+    ipc_on("steam.links.config.get", [](const json& a) -> json {
+        const auto key = a.value("key", std::string{});
+        if (key.empty()) return ymcc::steamlinks::Store(POWER_CONTROL_DIR).get();
+        ymcc::sleeppower::SharedPowerV1 power;
+        const bool admitted = captureSharedPowerLifecycle(power);
+        auto result = ymcc::steamlinks::Store(POWER_CONTROL_DIR).get(key);
+        if (admitted && sharedPowerLifecycleCurrent(power))
+            result["powerScope"] = {power.generation, power.suspendSerial, power.observedNotificationSequence};
+        return result;
+    });
+    ipc_on("steam.links.config.edit", [](const json& a) -> json {
+        if (!a.contains("powerScope")) return ymcc::steamlinks::status("unavailable");
+        const PowerPolicyWriteScope power(a);
+        return ymcc::steamlinks::Store(POWER_CONTROL_DIR).edit(a, [&] {
+            return !g_exitRequested.load(std::memory_order_acquire) && power.current();
+        });
+    });
     ipc_on("bootMode.legacyStartup.retire", [](const json& a) -> json {
         const auto step = a.value("step", std::string{});
-        if (a.size()!=2 || (step!="legacyMouse"&&step!="audioStartup"&&step!="frameStartup"))
+        if ((step == "frameStartup" ? (a.size() != 4 || !a.contains("powerScope") || !a.contains("linkedExpected")) : a.size() != 2) ||
+            (step!="legacyMouse"&&step!="audioStartup"&&step!="frameStartup"))
             throw std::runtime_error("INVALID_BOOT_LEGACY_STARTUP_TARGET");
         const auto& expected = a.at("bootContext");
         const auto& input = expected.at("input");
@@ -92720,7 +92740,7 @@ static void reg_registry() {
             auto dir=std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)>(raw,CoTaskMemFree);
             if (FAILED(hr)||!dir||!*dir) throw std::runtime_error("BOOT_FXSOUND_STARTUP_PATH_UNCONFIRMED");
             file=fspath::path(dir.get())/L"FxSound.lnk";
-        } else if (step=="frameStartup") file=fspath::path(POWER_CONTROL_DIR)/L"YeManSteam"/L"LosslessScaling.txt";
+        }
 
         // Hold settings ownership through the synchronous registry/file operation.
         SettingsFileGuard guard;
@@ -92728,6 +92748,16 @@ static void reg_registry() {
         if (g_exitRequested.load(std::memory_order_acquire)||!ymcc::settingsBaseline::supported(current)||
             !ymSettingsBootWriteMatches(current,&expected,expected,false,true))
             throw std::runtime_error("BOOT_LEGACY_STARTUP_REQUEST_EXPIRED");
+        if (step == "frameStartup") {
+            const PowerPolicyWriteScope power(a);
+            const auto result = ymcc::steamlinks::Store(POWER_CONTROL_DIR).edit(
+                {{"op", "fixed"}, {"key", "steamscale"}, {"enabled", false}, {"expected", a.at("linkedExpected")}}, [&] {
+                    return !g_exitRequested.load(std::memory_order_acquire) && power.current();
+                });
+            if (result["status"] != "applied" && result["status"] != "unchanged")
+                throw std::runtime_error("BOOT_FRAME_STARTUP_RETIRE_NOT_CONFIRMED");
+            return {{"removed", result["status"] == "applied"}};
+        }
         if (step!="legacyMouse") {
             if (DeleteFileW(file.c_str())) return {{"removed",true}};
             const auto error=GetLastError();

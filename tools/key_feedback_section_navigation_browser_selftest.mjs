@@ -2485,6 +2485,176 @@ async function monitorEditorFeedback(page,input,expected){
   await modal.waitFor({state:'detached'});
   assert.deepEqual(await sounds(),[],'Unmount never manufactures a closing cue');
 }
+async function steamLinkedConfigFeedback(page,input,expected,power){
+  const integration=page.locator('[data-settings-section="integration"]');
+  const library=page.locator('[data-settings-section="library"]');
+  const list=page.locator('#steam-addon-list');
+  const scale=list.getByRole('switch',{name:/Lossless Scaling/});
+  const cheat=list.getByRole('switch',{name:/Game-Cheats-Manager/});
+  const custom=list.locator('.custom-addon-row');
+  const row=name=>custom.filter({has:page.getByRole('switch',{name,exact:true})});
+  const toggle=name=>row(name).getByRole('switch');
+  const launch=name=>row(name).getByRole('button',{name:'启动',exact:true});
+  const remove=name=>row(name).locator('.custom-addon-delete');
+  const add=list.locator('.add-addon-btn');
+  const seed='Fixture Existing.exe', added='Fixture Added.exe';
+  const exe=`C:\\Fixture\\${added}`;
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const observe=()=>page.evaluate(()=>{
+    const f=window.__fixture.steamLinkedConfigFeedback;
+    return structuredClone({config:f.config,reads:f.reads,picks:f.picks.length,edits:f.edits,expired:f.expired});
+  });
+  const held=kind=>page.waitForFunction(kind=>typeof window.__fixture.steamLinkedConfigFeedback[`release${kind}`]==='function',kind,{timeout:4000});
+  const release=(kind,value)=>page.evaluate(({kind,value})=>window.__fixture.steamLinkedConfigFeedback[`release${kind}`](value),{kind,value});
+  const settle=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  const idle=()=>page.locator('#steam-addon-list[aria-busy="false"]').waitFor();
+  const ready=async()=>{await idle();await list.locator('.add-addon-btn:enabled').waitFor();await settle();};
+  const reach=async(from,direction,to)=>{
+    await from.focus();
+    assert.deepEqual(await input(direction),expected('BasicNav'));
+    assert.equal(await to.evaluate(node=>node===document.activeElement),true,'Direction must land on the intended link control');
+  };
+  const press=async(control,touch)=>{
+    if(touch){await clear();await control.tap();}
+    else assert.deepEqual(await input('confirm'),[],'A must not acknowledge the intent');
+  };
+  const repeatTap=async control=>{
+    const box=await control.boundingBox();
+    assert.ok(box,'The pending control stays visible');
+    await page.touchscreen.tap(box.x+box.width/2,box.y+box.height/2);
+    await settle();
+  };
+  async function pendingEdit(before,request){
+    await held('Edit');
+    const now=await observe();
+    assert.deepEqual(now.edits,[...before.edits,{...request,powerScope:power}]);
+    assert.deepEqual(now.config,before.config,'Memory persistence must not happen before the edit is released');
+    assert.deepEqual(await sounds(),[],'No cue while persistence is held');
+    return now;
+  }
+  async function completeEdit(reply,cue){
+    await release('Edit',reply);
+    await ready();
+    assert.deepEqual(await sounds(),cue?expected(cue):[]);
+  }
+  async function pendingPicker(before){
+    await held('Pick');
+    const now=await observe();
+    assert.equal(now.picks,before.picks+1);
+    assert.deepEqual(now.edits,before.edits,'Opening the picker must not submit a write');
+    assert.deepEqual(await sounds(),[],'No persistence cue for opening a picker');
+  }
+
+  await integration.focus();assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  await page.waitForFunction(()=>window.__fixture.steamLinkedConfigFeedback.reads.length>0,null,{timeout:4000});
+  await toggle(seed).waitFor();await ready();
+  const initial=await observe();
+  assert.ok(initial.reads.every(args=>JSON.stringify(args)==='{}'),'Read uses the Native empty-argument contract');
+  assert.equal(await scale.getAttribute('aria-checked'),'false');
+  assert.equal(await cheat.getAttribute('aria-checked'),'true');
+  assert.equal(await toggle(seed).getAttribute('aria-checked'),'true');
+
+  await reach(cheat,'nav-up',scale);
+  await press(scale,false);
+  const fixedRequest={op:'fixed',key:'steamscale',enabled:true,expected:initial.config.fixed.steamscale.token};
+  const fixed=await pendingEdit(initial,fixedRequest);
+  assert.equal(await scale.getAttribute('aria-checked'),'false');
+  await repeatTap(scale);
+  assert.deepEqual((await observe()).edits,fixed.edits,'No second fixed edit while the first is held');
+  await completeEdit('persist','ToggleOn');
+  assert.equal(await scale.getAttribute('aria-checked'),'true');
+  const afterFixed=await observe();
+  assert.equal(afterFixed.config.fixed.steamscale.enabled,true);
+  assert.notEqual(afterFixed.config.fixed.steamscale.token,initial.config.fixed.steamscale.token);
+  assert.deepEqual(afterFixed.config.fixed.steamcheat,initial.config.fixed.steamcheat);
+
+  const seedRow=initial.config.custom[0];
+  for(const [reply,touch] of [['conflict',true],['unconfirmed',true],['persist',false]]){
+    const before=await observe();
+    if(!touch)await reach(launch(seed),'nav-left',toggle(seed));
+    await press(toggle(seed),touch);
+    await pendingEdit(before,{op:'toggle',id:seedRow.id,enabled:false,expected:seedRow.token});
+    assert.equal(await toggle(seed).getAttribute('aria-checked'),'true');
+    await completeEdit(reply,reply==='persist'?'ToggleOff':null);
+    assert.equal(await toggle(seed).getAttribute('aria-checked'),reply==='persist'?'false':'true');
+    if(reply!=='persist')assert.deepEqual((await observe()).config,before.config);
+  }
+  const disabled=await observe();
+  assert.equal(disabled.config.custom[0].enabled,false);
+  assert.notEqual(disabled.config.custom[0].token,seedRow.token);
+  await press(toggle(seed),true);
+  await pendingEdit(disabled,{op:'toggle',id:seedRow.id,enabled:true,expected:disabled.config.custom[0].token});
+  assert.equal(await toggle(seed).getAttribute('aria-checked'),'false');
+  await completeEdit('persist','ToggleOn');
+  assert.equal(await toggle(seed).getAttribute('aria-checked'),'true');
+  assert.equal((await observe()).config.custom[0].enabled,true);
+
+  const beforeAdd=await observe();
+  await reach(toggle(seed),'nav-down',add);
+  await press(add,false);await pendingPicker(beforeAdd);
+  await repeatTap(add);
+  assert.equal((await observe()).picks,beforeAdd.picks+1,'No duplicate picker while the first is held');
+  await release('Pick',exe);
+  const adding=await pendingEdit(beforeAdd,{op:'add',exe});
+  assert.equal(await row(added).count(),0);
+  await repeatTap(add);
+  assert.deepEqual((await observe()).edits,adding.edits,'No duplicate add during persistence');
+  assert.equal((await observe()).picks,beforeAdd.picks+1);
+  await completeEdit('persist','DefaultOk');
+  assert.equal(await toggle(added).getAttribute('aria-checked'),'true');
+  const afterAdd=await observe();
+  assert.deepEqual(afterAdd.config.custom.map(row=>row.exe),[seedRow.exe,exe]);
+  assert.deepEqual(afterAdd.edits,adding.edits,'Held activation cannot replay after release');
+
+  await press(add,true);await pendingPicker(afterAdd);await release('Pick',exe);
+  await pendingEdit(afterAdd,{op:'add',exe});
+  await completeEdit('persist',null);
+  assert.deepEqual((await observe()).config,afterAdd.config,'A previously added path is an unchanged receipt, not another row');
+  assert.equal(await row(added).count(),1);
+
+  const beforeCancel=await observe();
+  await press(add,true);await pendingPicker(beforeCancel);await release('Pick',null);await ready();
+  assert.deepEqual(await sounds(),[],'Cancel does not own a persistence cue');
+  assert.deepEqual((await observe()).edits,beforeCancel.edits);
+
+  const beforeRetire=await observe();
+  await press(add,true);await pendingPicker(beforeRetire);
+  await library.tap();await list.waitFor({state:'hidden'});
+  await integration.tap();await list.waitFor();await clear();
+  await release('Pick','C:\\Fixture\\Retired.exe');await ready();
+  assert.deepEqual(await sounds(),[],'Picker result from a replaced section is silent');
+  assert.deepEqual((await observe()).edits,beforeRetire.edits,'A retired picker must not submit an edit');
+  assert.deepEqual((await observe()).config,beforeRetire.config);
+
+  // Touch removes the added row; A then removes the final row and must leave usable focus.
+  for(const [name,touch] of [[added,true],[seed,false]]){
+    const before=await observe();
+    const target=remove(name);
+    if(!touch)await reach(launch(name),'nav-right',target);
+    await press(target,touch);
+    const {id,token}=before.config.custom.find(row=>row.name===name);
+    const deleting=await pendingEdit(before,{op:'delete',id,expected:token});
+    assert.equal(await row(name).count(),1);
+    await repeatTap(target);
+    assert.deepEqual((await observe()).edits,deleting.edits,'Held delete has exactly one edit');
+    await completeEdit('persist','DefaultOk');
+    await row(name).waitFor({state:'detached'});
+    assert.deepEqual((await observe()).config.custom,before.config.custom.filter(row=>row.id!==id));
+    assert.deepEqual((await observe()).edits,deleting.edits,'No replay after deleting a focused row');
+  }
+  assert.equal(await add.evaluate(node=>node===document.activeElement),true,'Deleting the last row silently restores focus to Add');
+
+  const beforeUnavailable=await observe();
+  await reach(scale,'nav-down',cheat);
+  await press(cheat,false);
+  await pendingEdit(beforeUnavailable,{op:'fixed',key:'steamcheat',enabled:false,expected:beforeUnavailable.config.fixed.steamcheat.token});
+  await release('Edit','unavailable');await idle();await settle();
+  assert.equal(await cheat.getAttribute('aria-checked'),'true');
+  assert.deepEqual((await observe()).config,beforeUnavailable.config);
+  assert.deepEqual(await sounds(),[],'An unavailable write must be silent even when no recovery read follows');
+  assert.deepEqual((await observe()).expired,[]);
+}
 async function steamLinkedLaunchFeedback(page,input,expected){
   const integration=page.locator('[data-settings-section="integration"]');
   const library=page.locator('[data-settings-section="library"]');
@@ -3998,7 +4168,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','linked-launch'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -4023,6 +4193,16 @@ try{
         let fixture;
         Object.defineProperty(window,'__fixture',{configurable:true,get:()=>fixture,set:value=>{
           fixture=value;fixture.steamLinkedLaunchFeedback={calls:[],exe:'C:\\Fixture\\Steam.exe'};
+        }});
+      });
+      if(mode==='linked-config')await page.addInitScript(()=>{
+        let fixture;
+        Object.defineProperty(window,'__fixture',{configurable:true,get:()=>fixture,set:value=>{
+          fixture=value;
+          fixture.steamLinkedConfigFeedback={reads:[],picks:[],edits:[],expired:[],serial:0,config:{ok:true,
+            fixed:{steamscale:{enabled:false,token:'scale-0'},steamcheat:{enabled:true,token:'cheat-0'}},
+            custom:[{id:'fixture-existing',name:'Fixture Existing.exe',exe:'C:\\Fixture\\Fixture Existing.exe',enabled:true,token:'existing-0'}],
+          }};
         }});
       });
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
@@ -4075,6 +4255,7 @@ try{
       if(route==='/fan'||route==='/sleep'||route==='/rtss'||route==='/radial'||route==='/settings'||route==='/steam'||mode==='shortcuts'||mode==='calibration'){
         if(route==='/fan')await fanCurveFeedback(page,input,expected);
         else if(route==='/sleep')await sleepControlFeedback(page,input,expected);
+        else if(route==='/steam'&&mode==='linked-config')await steamLinkedConfigFeedback(page,input,expected,power);
         else if(route==='/steam')await (mode==='linked-launch'?steamLinkedLaunchFeedback:mode==='session-actions'?steamSessionFeedback:mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
         else if(mode==='calibration')await calibrationFeedback(page,input,expected);
         else if(mode==='wallpaper-position')await wallpaperPositionFeedback(page,input,expected);

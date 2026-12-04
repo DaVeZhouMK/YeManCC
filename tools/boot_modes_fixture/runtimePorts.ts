@@ -204,7 +204,12 @@ async function retireLegacyStartup(args:any){
  await hooks.legacyStartupMutation?.(step);
  if(!bootContext||bootMouseExpired(bootContext))throw Error('BOOT_LEGACY_STARTUP_REQUEST_EXPIRED');
  if(step==='audioStartup'){const removed=state.fx;record('fx.set',false);state.fx=false;return {removed};}
- if(step==='frameStartup'){const removed=state.addon;record('addon.set',{id:'steamscale',enabled:false});state.addon=false;return {removed};}
+ if(step==='frameStartup'){
+  const current=readFrameSlot();
+  if(!current.powerScope||!equalSettingsDocuments(current.powerScope,args.powerScope)||current.row.token!==args.linkedExpected)
+   throw Error('BOOT_FRAME_STARTUP_RETIRE_NOT_CONFIRMED');
+  const removed=state.addon;record('addon.set',{id:'steamscale',enabled:false});state.addon=false;state.linkedVerifyPending=true;return {removed};
+ }
  if(step==='legacyMouse'){
   const value=state.joyStartup;
   if(typeof value!=='string'||!/(?:^|[\\/])joyxoff\.exe(?:["\s]|$)/i.test(value.replace(/^"/,'')))return {removed:false};
@@ -213,7 +218,17 @@ async function retireLegacyStartup(args:any){
  throw Error('INVALID_BOOT_LEGACY_STARTUP_TARGET');
 }
 export const defaultReceiptPower={known:true,phase:'ready',generation:2,suspendSerial:0,observedNotificationSequence:0,publicationRevision:1,hardwareWritesAllowed:true,notificationPending:false};
-export async function invoke(op:string,args:any){record('ipc.'+op,args);if(op==='power.lifecycle')return copy(state.powerLifecycle??defaultReceiptPower);if(op==='bootMode.legacyStartup.retire')return retireLegacyStartup(args);if(op==='steam.startup.get')return 'nativeStartupReply' in state?copy(state.nativeStartupReply):readBootSteamStartup();if(op==='input.shortcutRuntime.get'){const target=settings.input.outputTarget,motion=settings.input.gyroMotion;const reply=copy(state.shortcutRuntime??{active:false,persona:target.persona,virtualEnabled:target.persona!=='disabled'&&(target.buttonMappingEnabled===true||target.gyroEnabled===true),gyroEnabled:target.gyroEnabled===true&&motion.enabled===true});await hooks.shortcutRead?.();return reply;}if(op==='display.setMode')return {...copy(args),ok:true};if(op==='display.getModes')return copy(state.displayModes??{current:'',modes:[]});if(op==='fxsound.setEnabled'){if(args?.enabled!==true)throw Error('boot must only request FxSound ON');await hooks.fxSet?.(copy(args.bootContext));if(bootMouseExpired(args.bootContext))return {ok:false,reason:'boot_request_expired',state:{known:false}};(state.softwareEffects??=[]).push({op:'fx'});await hooks.fxCompleted?.();return {ok:true,copied:false,reused:true,repaired:false,reason:'静默启动',state:{known:true,installed:true,running:true,enabled:true,selected:true,preset:'移动端通用音频优化',output:'fixture FxSound',reason:''}};}if(op==='input.gameOverride.session')return hooks.nativeSession?.() ?? 'fixture-native-session-1';if(op==='bootMode.startup.identity')return hooks.bootIdentity ? hooks.bootIdentity() : 'fixture-windows-boot-1';throw new Error('Unexpected native operation: '+op);}
+function readFrameSlot(){
+ const power=state.powerLifecycle??defaultReceiptPower;
+ return {ok:true,row:{enabled:state.addon,token:state.addon?(state.linkedToken??'fixture-active'):'steamscale:absent'},
+  powerScope:power.hardwareWritesAllowed&&!power.notificationPending&&power.phase==='ready'?[power.generation,power.suspendSerial,power.observedNotificationSequence]:undefined};
+}
+export async function invoke(op:string,args:any){record('ipc.'+op,args);if(op==='power.lifecycle')return copy(state.powerLifecycle??defaultReceiptPower);
+ if(op==='steam.links.config.get'&&args?.key==='steamscale'){
+  if(state.linkedVerifyPending){state.linkedVerifyPending=false;await hooks.frameStartupRead?.();}
+  return readFrameSlot();
+ }
+ if(op==='bootMode.legacyStartup.retire')return retireLegacyStartup(args);if(op==='steam.startup.get')return 'nativeStartupReply' in state?copy(state.nativeStartupReply):readBootSteamStartup();if(op==='input.shortcutRuntime.get'){const target=settings.input.outputTarget,motion=settings.input.gyroMotion;const reply=copy(state.shortcutRuntime??{active:false,persona:target.persona,virtualEnabled:target.persona!=='disabled'&&(target.buttonMappingEnabled===true||target.gyroEnabled===true),gyroEnabled:target.gyroEnabled===true&&motion.enabled===true});await hooks.shortcutRead?.();return reply;}if(op==='display.setMode')return {...copy(args),ok:true};if(op==='display.getModes')return copy(state.displayModes??{current:'',modes:[]});if(op==='fxsound.setEnabled'){if(args?.enabled!==true)throw Error('boot must only request FxSound ON');await hooks.fxSet?.(copy(args.bootContext));if(bootMouseExpired(args.bootContext))return {ok:false,reason:'boot_request_expired',state:{known:false}};(state.softwareEffects??=[]).push({op:'fx'});await hooks.fxCompleted?.();return {ok:true,copied:false,reused:true,repaired:false,reason:'静默启动',state:{known:true,installed:true,running:true,enabled:true,selected:true,preset:'移动端通用音频优化',output:'fixture FxSound',reason:''}};}if(op==='input.gameOverride.session')return hooks.nativeSession?.() ?? 'fixture-native-session-1';if(op==='bootMode.startup.identity')return hooks.bootIdentity ? hooks.bootIdentity() : 'fixture-windows-boot-1';throw new Error('Unexpected native operation: '+op);}
 export const bootPlatform={async read(){return state.platform?copy(state.platform):{known:true,supported:true,active:state.xbox};},async set(_before:any,active:boolean){record('platform.set',active);state.xbox=active;return {ok:true,known:true,supported:true,active};}};
 export async function readBootDisplay(){return hooks.bootDisplaySnapshot?.() ?? {brightness:50,resolution:'1280x800',hz:'60'};}
 export async function applyBootBrightness(percent:number){record('brightness.set',percent);return hooks.brightnessResult?hooks.brightnessResult():{saved:true,applied:true};}
