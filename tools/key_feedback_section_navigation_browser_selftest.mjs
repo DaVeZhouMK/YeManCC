@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import { radialGestureCases } from './ymcc_sim/global/ui-navigation/templates/radialGestureCases.mjs';
+import { fanCurveFeedback, sleepControlFeedback } from './key_feedback_fan_sleep_cases.mjs';
 
 const root=path.resolve(import.meta.dirname,'..');
 assert(process.argv[2],'Specify a new evidence directory');
@@ -2574,7 +2575,7 @@ async function musicVolumeFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music'],['/quick','music-volume']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music'],['/quick','music-volume']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -2623,8 +2624,10 @@ try{
         return f.sounds.slice();
       },{action,stamp,keyFeedbackConfirm,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
-      if(route==='/rtss'||route==='/radial'||route==='/settings'||route==='/steam'||mode==='shortcuts'||mode==='calibration'){
-        if(route==='/steam')await (mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
+      if(route==='/fan'||route==='/sleep'||route==='/rtss'||route==='/radial'||route==='/settings'||route==='/steam'||mode==='shortcuts'||mode==='calibration'){
+        if(route==='/fan')await fanCurveFeedback(page,input,expected);
+        else if(route==='/sleep')await sleepControlFeedback(page,input,expected);
+        else if(route==='/steam')await (mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
         else if(mode==='calibration')await calibrationFeedback(page,input,expected);
         else await (mode==='shortcuts'?shortcutEditorFeedback:route==='/rtss'?monitorEditorFeedback:route==='/settings'?settingsControlsFeedback:radialEditorFeedback)(page,input,expected);
         if(route==='/radial'){

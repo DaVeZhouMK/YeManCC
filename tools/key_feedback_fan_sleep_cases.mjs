@@ -1,0 +1,142 @@
+import assert from 'node:assert/strict';
+
+const active = node => node.evaluate(el => el === document.activeElement);
+const output = page => page.evaluate(() => window.__sectionFeedback.sounds.slice());
+const clear = page => page.evaluate(() => { window.__sectionFeedback.sounds.length = 0; });
+
+export async function fanCurveFeedback(page, input, expected) {
+  const graph = page.locator('.chart-node-hit-layer');
+  const nodes = graph.getByRole('button');
+  const first = nodes.nth(0), second = nodes.nth(1);
+  const label = node => node.getAttribute('aria-label');
+  const tap = async (action, cue) => assert.deepEqual(await input(action), cue ? expected(cue) : [], action);
+  const curve = () => page.evaluate(() => window.__fanCurveFixture.snapshot());
+  const original = await curve();
+  await first.focus();
+  await tap('nav-right', 'BasicNav');
+  assert.equal(await active(second), true);
+  const initial = await label(second);
+  await tap('confirm', 'DefaultOk');
+  await tap('nav-up', 'SliderUp');
+  await tap('nav-down', 'SliderDown');
+  assert.equal(await label(second), initial);
+  await tap('confirm', 'DefaultOk');
+  assert.deepEqual(await curve(), original, 'Returning to the starting value must not save');
+
+  await tap('confirm', 'DefaultOk');
+  await tap('nav-right', 'SliderUp');
+  await tap('back');
+  assert.equal(await label(second), initial);
+  assert.deepEqual(await curve(), original);
+  await tap('confirm', 'DefaultOk');
+  await tap('nav-up', 'SliderUp');
+  await first.focus();
+  assert.equal(await label(second), initial, 'Losing focus discards the uncommitted curve');
+  await tap('nav-right', 'BasicNav');
+  assert.equal(await active(second), true);
+  assert.deepEqual(await curve(), original);
+
+  await tap('confirm', 'DefaultOk');
+  await tap('nav-up', 'SliderUp');
+  await tap('confirm', 'DefaultOk');
+  const settled = await curve();
+  assert.equal(settled.nodes[1].dutyPercent, original.nodes[1].dutyPercent + 1);
+  for (const preset of Object.keys(original.presetCurves)) {
+    if (preset !== original.preset) assert.deepEqual(settled.presetCurves[preset], original.presetCurves[preset]);
+  }
+
+  const touch = await page.context().newCDPSession(page);
+  async function drag(delta, cancel = false, beforeRelease = async () => {}) {
+    await second.scrollIntoViewIfNeeded();
+    const box = await second.boundingBox();
+    const x = Math.round(box.x + box.width / 2), y = Math.round(box.y + box.height / 2);
+    const dispatch = (type, touchPoints) => touch.send('Input.dispatchTouchEvent', { type, touchPoints });
+    await clear(page);
+    await dispatch('touchStart', [{ x, y }]);
+    if (delta) await dispatch('touchMove', [{ x, y: y + delta }]);
+    assert.deepEqual(await output(page), [], 'Drag is silent before release');
+    await beforeRelease();
+    await dispatch(cancel ? 'touchCancel' : 'touchEnd', []);
+  }
+  await drag(0);
+  assert.deepEqual(await output(page), []);
+  assert.deepEqual(await curve(), settled);
+  await drag(18, true);
+  assert.deepEqual(await output(page), []);
+  assert.deepEqual(await curve(), settled);
+  await drag(18);
+  assert.deepEqual(await output(page), expected('SliderDown'));
+  assert.ok((await curve()).nodes[1].dutyPercent < settled.nodes[1].dutyPercent);
+
+  // Sound is an output policy, not permission to edit the curve.
+  await page.evaluate(() => window.__sectionFeedback.setSound(false));
+  const muted = await curve();
+  await second.focus();
+  await tap('confirm');
+  await tap('nav-up');
+  await tap('confirm');
+  assert.equal((await curve()).nodes[1].dutyPercent, muted.nodes[1].dutyPercent + 1);
+
+  await page.evaluate(() => window.__sectionFeedback.setSound(true));
+  const beforeWake = await curve(), beforeWakeLabel = await label(second);
+  await drag(18, false, async () => {
+    assert.notEqual(await label(second), beforeWakeLabel, 'The retired pointer really moved a draft');
+    await page.evaluate(() => {
+      const state = { ...window.__uiPowerFixture.state, generation:4, suspendSerial:3,
+        observedNotificationSequence:12, publicationRevision:12 };
+      window.__uiPowerFixture.state = state;
+      window.__emitNativeEvent('power.lifecycleChanged', state);
+    });
+    await page.waitForFunction(() => window.__sectionFeedback.scope()?.[0] === 4);
+  });
+  assert.deepEqual(await output(page), [], 'Releasing a drag from before wake is silent');
+  assert.deepEqual(await curve(), beforeWake);
+  assert.equal(await label(second), beforeWakeLabel);
+  await touch.detach();
+}
+
+export async function sleepControlFeedback(page, input, expected) {
+  const names = ['睡眠暂停游戏', '唤醒需要密码', '睡眠电源修复', '自动扫描并屏蔽', '入睡失败重试', '睡眠超时', '供电变动唤醒重睡'];
+  const options = ['pauseGameOnSleep', null, null, null, 'retryOnEntryFailure', 'retryOnSleepTimeout', 'retryOnNonUserWake'];
+  const control = name => page.getByRole('switch', { name, exact: true });
+  const writes = () => page.evaluate(() => window.__sleepWrites?.slice() ?? []);
+  const passwordWrites = () => page.evaluate(() => (window.__previewCalls ?? []).filter(call => call.cmd === 'power.wakePassword.set'));
+  let before = await writes();
+  await control(names[0]).focus();
+  for (const [index, name] of names.entries()) {
+    const toggle = control(name);
+    await toggle.waitFor();
+    if (index) assert.deepEqual(await input('nav-down'), expected('BasicNav'), name);
+    assert.equal(await active(toggle), true, name);
+    assert.deepEqual(await writes(), before, 'Directions never save sleep preferences');
+    const passwordBefore = (await passwordWrites()).length;
+    const old = await toggle.getAttribute('aria-checked');
+    const value = old !== 'true';
+    assert.deepEqual(await input('confirm'), expected(value ? 'ToggleOn' : 'ToggleOff'), name);
+    assert.notEqual(await toggle.getAttribute('aria-checked'), old, name);
+    const delta = (await writes()).slice(before.length), option = options[index];
+    if (option) assert.deepEqual(delta, [{name:'config',value:{mode:'custom',[option]:value}}]);
+    else if (index === 1) assert.deepEqual(delta, []);
+    else if (index === 2) assert.deepEqual(delta, [{name:'plan',value}]);
+    else assert.deepEqual(delta, [{name:'staticWakeAutoScanEnabled',value}, ...(!value ? [{name:'staticWake',value:'restore'}] : [])]);
+    const passwordDelta = (await passwordWrites()).slice(passwordBefore);
+    assert.deepEqual(passwordDelta.map(call => call.args.enabled), index === 1 ? [value] : [], name);
+    before = await writes();
+    assert.equal(await active(toggle), true, name);
+  }
+  const powerTab = page.getByRole('button', { name:'按键与休眠', exact:true });
+  await powerTab.focus();
+  assert.deepEqual(await input('confirm'), expected('InnerTabs'));
+  const hibernate = control('系统休眠开关');
+  const cancel = page.locator('[data-sleep-hibernate-cancel]');
+  await hibernate.focus();
+  assert.deepEqual(await input('confirm'), expected('ShowModal'));
+  assert.equal(await active(cancel), true);
+  assert.deepEqual(await input('back'), expected('HideModal'));
+  assert.equal(await active(hibernate), true);
+  assert.deepEqual(await writes(), before);
+  assert.deepEqual(await input('confirm'), expected('ShowModal'));
+  assert.deepEqual(await input('nav-left'), expected('BasicNav'));
+  assert.deepEqual(await input('confirm'), expected('ToggleOff'));
+  assert.deepEqual((await writes()).slice(before.length), [{name:'hibernate',value:false}]);
+}

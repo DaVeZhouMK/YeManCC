@@ -14,18 +14,25 @@ const ast=ts.createSourceFile('engine.ts',engine,ts.ScriptTarget.Latest,true);
 const functions=ast.statements.filter(n=>ts.isFunctionDeclaration(n)&&['resetInlineEditCadence','fanNodeEditRepeatInterval','adjustSlider'].includes(n.name?.text)).map(n=>n.getText(ast)).join('\n');
 assert.equal(ast.statements.filter(n=>ts.isFunctionDeclaration(n)&&['resetInlineEditCadence','fanNodeEditRepeatInterval','adjustSlider'].includes(n.name?.text)).length,3);
 const fanSource='let inlineEditElement=null,inlineEditDirectionKey="",inlineEditStartedAt=0,inlineEditLastRepeatAt=0; const FAN_NODE_EDIT_REPEAT=55;'+functions;
-const context=vm.createContext({editRepeatInterval:interval,document:{activeElement:null},Event:class{constructor(type){this.type=type}},calls:[]});
+const sliderCues=[];
+const context=vm.createContext({editRepeatInterval:interval,document:{activeElement:null},Event:class{constructor(type){this.type=type}},
+ sendKeyFeedback(cue){sliderCues.push(cue)}});
 vm.runInContext(transformSync(fanSource,{loader:'ts',target:'es2020'}).code,context);
 const fanFile=fs.readFileSync(path.join(root,'src/views/FanView.vue'),'utf8');
 const fanScript=/<script setup[^>]*>([\s\S]*?)<\/script>/.exec(fanFile)[1];
 const fanAst=ts.createSourceFile('FanView.ts',fanScript,ts.ScriptTarget.Latest,true);
-const fanMethods=fanAst.statements.filter(n=>ts.isFunctionDeclaration(n)&&['normalizeEditedNodes','onGraphSpatialEdit','stopGraphNodeEditing','onDocumentVisibilityChange'].includes(n.name?.text)).map(n=>n.getText(fanAst)).join('\n');
+const fanMethodNames=['normalizeEditedNodes','beginCurveDraft','ownsCurveDraft','replaceCurveDraft','curveNodeChange',
+ 'onGraphSpatialEdit','stopGraphNodeEditing','clearCurveDrag','discardCurveDrag','onDocumentVisibilityChange'];
+const fanFunctions=fanAst.statements.filter(n=>ts.isFunctionDeclaration(n)&&fanMethodNames.includes(n.name?.text));
+assert.equal(fanFunctions.length,fanMethodNames.length);
+const fanMethods=fanFunctions.map(n=>n.getText(fanAst)).join('\n');
 const fanDeactivate=fanAst.statements.find(n=>ts.isExpressionStatement(n)&&ts.isCallExpression(n.expression)&&n.expression.expression.getText(fanAst)==='onDeactivated');
 assert(fanDeactivate,'Actual fan deactivation hook is required');
 const fanCurveModule={exports:{}};
 vm.runInNewContext(buildSync({entryPoints:[path.join(root,'src/bridge/fanCurve.ts')],bundle:true,write:false,platform:'node',format:'cjs'}).outputFiles[0].text,{module:fanCurveModule,exports:fanCurveModule.exports});
 const fanContext=vm.createContext({
  normalizeFanNodes:fanCurveModule.exports.normalizeFanNodes,graphDragArmed:{value:1},
+ selectedPreset:{value:'balanced'},armedCurveFeedbackPower:null,pointerCurveDrag:null,curveFeedbackEpoch:0,
  nodes:{value:[{tempC:0,dutyPercent:0},{tempC:40,dutyPercent:25},{tempC:70,dutyPercent:50},{tempC:100,dutyPercent:100}]},
  selectNode(){},syncGraphNodeEditMarker(){},emitNativeEvent(event,data){thisFanEvents.push({event,data})},
  document:{hidden:false},viewVisible:true,viewActive:true,stopTelemetry(){},stopBusyTicker(){},
@@ -33,6 +40,7 @@ const fanContext=vm.createContext({
 });
 const thisFanEvents=[];
 vm.runInContext(transformSync(fanMethods+'\nvar deactivateFan='+fanDeactivate.expression.arguments[0].getText(fanAst)+';',{loader:'ts',target:'es2020'}).code,fanContext);
+function armFan(){fanContext.graphDragArmed.value=1;fanContext.armedCurveDraft=fanContext.beginCurveDraft();}
 const cases=[];
 function check(name,run){try{run();cases.push({name,pass:true})}catch(error){cases.push({name,pass:false,error:String(error.stack||error)})}}
 check('Edit cadence starts at the actual fan reference: 55ms',()=>{
@@ -73,9 +81,11 @@ check('Releasing fan editing or leaving the node resets the hold clock',()=>{
 check('Actual slider consumer advances exactly one grid step even on arbitrarily many held events',()=>{
  const input={tagName:'INPUT',type:'range',dataset:{gpRepeatIntervalMs:'55'},min:'0',max:'10000',step:'1',value:'0',events:[],dispatchEvent(e){this.events.push({type:e.type,value:Number(this.value)})}};
  context.document.activeElement=input;
+ sliderCues.length=0;
  for(let i=0;i<1000;i++){const before=Number(input.value);context.adjustSlider(1);assert.equal(Number(input.value),before+1);}
  for(let i=0;i<1000;i++){const before=Number(input.value);context.adjustSlider(-1);assert.equal(Number(input.value),before-1);}
  assert(input.events.every(e=>e.type==='input'));assert.equal(input.events.length,2000);
+ assert.deepEqual(sliderCues,Array(1000).fill('SliderUp').concat(Array(1000).fill('SliderDown')));
 });
 check('Actual off-grid control still reaches the adjacent grid point without skipping',()=>{
  const input={tagName:'INPUT',type:'range',dataset:{gpStep:'5',gpStepBase:'0',gpRepeatIntervalMs:'55'},min:'1',max:'100',step:'any',value:'13',dispatchEvent(){}};
@@ -83,17 +93,18 @@ check('Actual off-grid control still reaches the adjacent grid point without ski
  input.value='13';context.adjustSlider(-1);assert.equal(Number(input.value),10);
 });
 check('Actual fan node consumer changes one degree/percent at a time without hardware commits',()=>{
+ armFan();
  const edits=[{dx:1,dy:0,temp:41,duty:25},{dx:-1,dy:0,temp:40,duty:25},{dx:0,dy:-1,temp:40,duty:26},{dx:0,dy:1,temp:40,duty:25}];
  for(const {dx,dy,temp,duty} of edits){let prevented=false;fanContext.onGraphSpatialEdit(1,{detail:{dx,dy},preventDefault(){prevented=true}});assert(prevented);assert.equal(fanContext.nodes.value[1].tempC,temp);assert.equal(fanContext.nodes.value[1].dutyPercent,duty);}
  assert.equal(thisFanEvents.length,0);
 });
 check('Actual fan deactivation ends edit cadence but does not change the fan control intent',()=>{
- fanContext.graphDragArmed.value=1;const before=JSON.stringify(fanContext.nodes.value);fanContext.deactivateFan();
+ armFan();const before=JSON.stringify(fanContext.nodes.value);fanContext.deactivateFan();
  assert.equal(fanContext.graphDragArmed.value,null);assert.equal(fanContext.viewActive,false);assert.equal(JSON.stringify(fanContext.nodes.value),before);
  assert.equal(thisFanEvents.at(-1).event,'gamepad.fan-node-edit');assert.equal(thisFanEvents.at(-1).data.active,false);
 });
 check('Actual hidden fan page ends editing, then ignores stale direction events',()=>{
- fanContext.viewActive=true;fanContext.document.hidden=true;fanContext.graphDragArmed.value=1;
+ fanContext.viewActive=true;fanContext.document.hidden=true;armFan();
  const before=JSON.stringify(fanContext.nodes.value);fanContext.onDocumentVisibilityChange();assert.equal(fanContext.graphDragArmed.value,null);
  fanContext.onGraphSpatialEdit(1,{detail:{dx:1,dy:0},preventDefault(){throw Error('A cancelled edit must not consume direction input')}});
  assert.equal(JSON.stringify(fanContext.nodes.value),before);assert.equal(thisFanEvents.at(-1).data.active,false);

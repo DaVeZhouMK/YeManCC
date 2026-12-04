@@ -552,10 +552,16 @@ function onGraphNodeClick(index: number, event: MouseEvent): void {
     stopGraphNodeEditing();
     return;
   }
+  if (!event.isTrusted && !isGamepadActivation(event)) return;
+  const target = event.currentTarget as HTMLElement;
+  const power = captureKeyFeedbackActivationPower(event);
   if (graphDragArmed.value === index) {
     const draft = armedCurveDraft;
-    const changed = draft && ownsCurveDraft(draft) && draft.current.some((node, i) => curveNodeChange(draft.before[i], node));
-    stopGraphNodeEditing(!changed, event.currentTarget as HTMLElement);
+    const ownsDraft = draft && ownsCurveDraft(draft);
+    const changed = ownsDraft && draft.current.some((node, i) => curveNodeChange(draft.before[i], node));
+    const canSound = ownsDraft && sameKeyFeedbackScope(armedCurveFeedbackPower, power);
+    stopGraphNodeEditing(!changed, target);
+    if (canSound) sendKeyFeedback('DefaultOk', target, power);
     if (!draft || !changed) { statusMessage.value = ''; return; }
     statusMessage.value = `正在保存节点 ${index + 1}…`;
     void commitCurve(nodes.value.map((node) => ({ ...node })), draft.before,
@@ -564,11 +570,18 @@ function onGraphNodeClick(index: number, event: MouseEvent): void {
     stopGraphNodeEditing();
     graphDragArmed.value = index;
     armedCurveDraft = beginCurveDraft();
-    armedCurveFeedbackPower = isGamepadActivation(event) ? captureKeyFeedbackPower() : captureKeyFeedbackActivationPower(event);
-    syncGraphNodeEditMarker(index, true, event.currentTarget as HTMLElement);
+    armedCurveFeedbackPower = power;
+    syncGraphNodeEditMarker(index, true, target);
     emitNativeEvent('gamepad.fan-node-edit', { active: true });
     statusMessage.value = `节点 ${index + 1} 编辑中：方向键调整，A 确认`;
+    sendKeyFeedback('DefaultOk', target, power);
   }
+}
+
+function onGraphNodeBlur(index: number, event: FocusEvent): void {
+  if (graphDragArmed.value !== index) return;
+  stopGraphNodeEditing(true, event.currentTarget as HTMLElement);
+  statusMessage.value = '';
 }
 
 function onGraphSpatialEdit(index: number, event: Event): void {
@@ -1664,7 +1677,7 @@ onUnmounted(() => { stopFanMirrorBlocker(); stopFanMirrorDisplay(); });
         <div class="chart-node-hit-layer" aria-label="曲线节点">
           <button v-for="(node, index) in nodes" :key="`hit-${index}`" class="chart-node-hit" :class="{ active: graphSelectedNode === index, 'edit-armed': graphDragArmed === index }" :style="nodePointStyles[index]" type="button"
             :data-gp-row="3" :data-gp-col="index" data-key-feedback-own-cue data-gp-inline-edit data-gp-inline-edit-scope="fan-curve-node" data-gp-inline-edit-repeat-ms="55" :data-gp-inline-edit-active="graphDragArmed === index ? 'true' : undefined" :aria-pressed="graphDragArmed === index"
-            :aria-label="`节点 ${index + 1} ${node.tempC}°C ${node.dutyPercent}%`" @focus="selectNode(index)" @click="onGraphNodeClick(index, $event)" @gp:spatial-edit="onGraphSpatialEdit(index, $event)"
+            :aria-label="`节点 ${index + 1} ${node.tempC}°C ${node.dutyPercent}%`" @focus="selectNode(index)" @blur="onGraphNodeBlur(index, $event)" @click="onGraphNodeClick(index, $event)" @gp:spatial-edit="onGraphSpatialEdit(index, $event)"
             @pointerdown="onGraphNodePointerDown(index, $event)" @pointermove="onGraphNodePointerMove(index, $event)" @pointerup="onGraphNodePointerUp(index, $event)" @pointercancel="onGraphNodePointerUp(index, $event)" @lostpointercapture="onGraphNodeLostCapture(index, $event)"><span>节点 {{ index + 1 }}</span></button>
         </div>
       </div>

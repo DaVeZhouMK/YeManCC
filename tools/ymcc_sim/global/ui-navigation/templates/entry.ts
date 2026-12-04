@@ -19,8 +19,10 @@ import { getSharedPowerLifecycle, sharedPowerWriteScope } from '@/bridge/powerLi
 import { gamepadSerialPending } from '@/gamepad/serial';
 import { loadRadialSettings, saveRadialSettings } from '@/radial/settings';
 import { gameMediaDownloads } from '@/bridge/gameMediaDownloads';
+import { getFanFeatureSettings } from '@/bridge/fanFeature';
 if (new URLSearchParams(location.search).get('sectionFeedback') === '1') {
  const preview=window as any;
+ preview.__fanCurveFixture={snapshot:getFanFeatureSettings};
  const sounds:unknown[]=[];
  const policies:unknown[]=[];
  const confirms:unknown[]=[];
