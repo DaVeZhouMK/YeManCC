@@ -1780,6 +1780,16 @@ static int runMonitorEditorScope(int argc, char** argv) {
   peer=before;both(peer,[](json& p){p["underlayImage"]="data:image/webp;base64,BBB=";});reject("background changed under mode choice",peer,request(before,mode));
   auto selection=switched;monitor(selection)["ymcc"]["radius"]=13;
   peer=before;monitor(peer)["ymccTemplates"]["A"]["gap"]=13;reject("template selection reads target bank",peer,request(before,selection));
+  peer=before;monitor(peer)["enabled"]=true;reject("wheel selection must retain the current enable mode",peer,request(before,selection));
+  peer=before;both(peer,[](json& p){p["dragRevision"]=38;p["dragX"]=.4;p["dragY"]=.6;});
+  reject("wheel selection must retain a newer desktop gesture",peer,request(before,selection));
+  peer=before;peer["music"]["volume"]=0.25;
+  seed(peer);effectCalls.clear();
+  const auto wheelReceipt=monitorEditorWriteHandler(request(before,selection));
+  monitor(peer)=monitor(selection);
+  need(wheelReceipt.value("ok",false)&&disk()==peer&&json::parse(wheelReceipt.at("content").get<std::string>())==peer,
+    "wheel selection lost an unrelated setting or its committed receipt");
+  cases.push_back("wheel selection preserves unrelated settings and returns its committed template");
   auto flat=before;monitor(flat).erase("ymccTemplates");
   peer=flat;monitor(peer)["ymcc"]["underlayImage"]="data:image/webp;base64,BBB=";
   reject("legacy mirror cannot copy old source image",peer,request(flat,next));

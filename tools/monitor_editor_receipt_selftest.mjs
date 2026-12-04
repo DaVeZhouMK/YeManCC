@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { build } from 'esbuild';
 
 const [bundle] = (await build({ stdin: {
-  contents: `export * as output from './src/bridge/monitorOutput'; export * as model from './src/bridge/monitorHudModel'; export { getSettingsRecoveryState } from './src/bridge/settingsRepository';`,
+  contents: `export * as output from './src/bridge/monitorOutput'; export * as model from './src/bridge/monitorHudModel'; export { getSettingsRecoveryState } from './src/bridge/settingsRepository'; export { createRadialUtilityActions } from './src/radial/utilityActions';`,
   resolveDir: process.cwd(), loader: 'ts',
 }, bundle: true, write: false, platform: 'browser', format: 'cjs', alias: { '@': './src' },
 define: { 'process.env.NODE_ENV': '"production"', 'import.meta.env.DEV': 'false' } })).outputFiles;
@@ -14,7 +14,7 @@ const originalImage = 'data:image/webp;base64,AAA=';
 const newImage = 'data:image/webp;base64,BBB=';
 
 function open() {
-  let state = structuredClone(defaults), receiver, writes = 0, reply = 'accept';
+  let state = structuredClone(defaults), receiver, writes = 0, reply = 'accept', didWrite;
   const initial = { output: 'ymcc', ymccCarrier: 'desktop', ymccTemplate: 'B', ymccTemplateRevision: 20,
     ymcc: { underlayPreset: 'custom', underlay: 'custom', underlayImage: originalImage, radius: 7 },
     ymccTemplates: { A: { radius: 13 } } };
@@ -41,7 +41,9 @@ function open() {
             } else {
               if (reply !== 'missing-edit') state = JSON.parse(args.content);
               if (reply === 'wrong-context') state.rtss.monitorOutput.ymccTemplateRevision++;
+              if (reply === 'wrong-bank') state.rtss.monitorOutput.ymccTemplates.B.radius = 22;
               result = { ok: true, stamp: '1:1:999', content: JSON.stringify(state) };
+              didWrite?.();
             }
           } else throw Error('unexpected command: ' + cmd);
           receiver({ data: { id, result } });
@@ -58,7 +60,7 @@ function open() {
     CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
   });
   return { ...module.exports, initial, current: () => state.rtss.monitorOutput,
-    writes: () => writes, reply: value => { reply = value; } };
+    writes: () => writes, reply: value => { reply = value; }, afterWrite: fn => { didWrite = fn; } };
 }
 
 const results = [];
@@ -147,5 +149,57 @@ for (const mode of ['conflict', 'legacy', 'wrong-context']) {
   assert.equal(f.writes(), 1);
   assert.equal(published, false);
   results.push('discrete dropdown rejects the same late lock conflict');
+}
+function radial() {
+  const f = open();
+  let revision = 0, admitted = true, publications = 0;
+  f.output.onMonitorOutputPreferencesChanged(() => { ++publications; });
+  const actions = f.createRadialUtilityActions({ alive: () => true, now: () => 21, nextRevision: () => String(++revision),
+    power: async () => ({ generation: 8, phase: 'ready', inputReady: true }),
+    monitor: { read: f.output.readMonitorOutputPreferences, save: f.output.saveMonitorHudTemplate, busy: () => false } });
+  const choose = async choice => actions.apply('monitor.templates', {
+    choice, sourceRevision: (await actions.read('monitor.templates')).sourceRevision,
+  }, { generation: 8, checkpoint() {}, checkAdmission() { if (!admitted) throw Error('POWER_RETIRED'); } });
+  return { ...f, choose, publications: () => publications, retire: () => { admitted = false; } };
+}
+{
+  const f = radial();
+  assert.equal((await f.choose('B')).feedbackProof, undefined);
+  assert.equal(f.writes(), 0);
+  const result = await f.choose('A');
+  assert.equal(result.saved, true);
+  assert.equal(result.applied, false);
+  assert.equal(result.feedbackProof, 'monitor-template-saved');
+  assert.equal(f.current().ymcc.radius, 13);
+  assert.equal(f.current().ymccTemplates.B.radius, 7);
+  assert.equal(f.writes(), 1);
+  assert.equal(f.publications(), 1);
+  assert.equal((await f.choose('A')).feedbackProof, undefined);
+  assert.equal(f.writes(), 1);
+  results.push('wheel confirms once only after a real template change and matching IPC receipt');
+}
+for (const reply of ['conflict', 'legacy', 'wrong-bank', 'missing-edit']) {
+  const f = radial();
+  f.reply(reply);
+  await assert.rejects(f.choose('A'), reply === 'conflict' ? /已在别处更改/ : reply === 'legacy' ? /unknown command/ : /回读不一致/);
+  assert.equal(f.writes(), 1);
+  assert.equal(f.publications(), 0);
+  results.push(`wheel ${reply} produces no preference publication, confirmation or fallback write`);
+}
+{
+  const f = radial();
+  f.afterWrite(f.retire);
+  await assert.rejects(f.choose('A'), /POWER_RETIRED/);
+  assert.equal(f.writes(), 1);
+  assert.equal(f.current().ymccTemplate, 'A');
+  results.push('wheel suppresses the confirmation after an actual commit if the original input is retired');
+}
+{
+  const f = radial();
+  assert.equal(await f.output.saveMonitorHudTemplate('B', 21, () => true), undefined);
+  assert.equal(await f.output.saveMonitorHudTemplate('A', 20, () => true), undefined);
+  assert.equal(f.writes(), 0);
+  assert.equal(f.publications(), 0);
+  results.push('write queue itself refuses unchanged and obsolete wheel template intents without IPC');
 }
 console.log(JSON.stringify({ cases: results, storage: 'simulated settings IPC' }, null, 2));

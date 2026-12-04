@@ -1,6 +1,6 @@
 import { admitHudDragPlacement, type HudDragPlacement } from './monitorHudDrag';
 import { deckySidebar } from './deckySidebar';
-import { readSettingsSection, saveSettingsSection, updateSettings, updateSettingsWithReceipt, updateMonitorEditorWithReceipt, updateMonitorUnderlayWithReceipt, MonitorUnderlayWriteConflict, loadSettings, cachedBootStartupReceiptOwner, type UnifiedSettings } from './settingsRepository';
+import { readSettingsSection, saveSettingsSection, updateSettings, updateMonitorEditorWithReceipt, updateMonitorUnderlayWithReceipt, MonitorUnderlayWriteConflict, loadSettings, cachedBootStartupReceiptOwner, type UnifiedSettings } from './settingsRepository';
 import { captureBootPreferenceWrite, assertBootPreferenceOwner, bootStartupReceiptOwner, projectBootPreferenceExtensions, type BootStartupReceiptOwner, type BootPreferenceWrite } from './bootModeGlobalPreferences';
 import { normalizeBootStartupResult } from './bootModeModel';
 import { equalSettingsDocuments } from './settingsBaseline';
@@ -172,23 +172,36 @@ export async function saveMonitorHudChoice(context: string, choice: MonitorHudCh
   for (const listener of preferenceListeners) { try { listener(committed, { origin: 'ordinary' }); } catch {} }
   return committed;
 }
-export async function saveMonitorHudTemplate(template:HudTemplateId,revision:number,admit?:(current:MonitorOutputPreferences)=>boolean):Promise<MonitorOutputPreferences|undefined>{
-  if((template!=='A'&&template!=='B')||!Number.isSafeInteger(revision)||revision<1)return;
-  let normalized:MonitorOutputPreferences|null=null;
-  const mutate=(settings:UnifiedSettings)=>{
-    const saved=normalizeMonitorOutput(settings.rtss.monitorOutput);
-    if(admit&&!admit(saved))throw Error('MONITOR_TEMPLATE_CONTEXT_CHANGED');
-    if(revision<=(saved.ymccTemplateRevision??0))return;
-    normalized=switchMonitorHudTemplate(saved,template,revision);
-    settings.rtss.monitorOutput=mergeMonitorPreferences(settings.rtss.monitorOutput,normalized);
+export async function saveMonitorHudTemplate(template: HudTemplateId, revision: number,
+  admit?: (current: MonitorOutputPreferences) => boolean): Promise<MonitorOutputPreferences | undefined> {
+  if ((template !== 'A' && template !== 'B') || !Number.isSafeInteger(revision) || revision < 1) return;
+  let requested: MonitorOutputPreferences | undefined;
+  const select = (settings: UnifiedSettings) => normalizeMonitorOutput(settings.rtss.monitorOutput);
+  class Unchanged extends Error {}
+  const mutate = (settings: UnifiedSettings) => {
+    const saved = normalizeMonitorOutput(settings.rtss.monitorOutput);
+    if (admit && !admit(saved)) throw Error('MONITOR_TEMPLATE_CONTEXT_CHANGED');
+    if (revision <= (saved.ymccTemplateRevision ?? 0) || (admit && template === saved.ymccTemplate)) {
+      if (admit) throw new Unchanged();
+      return;
+    }
+    requested = switchMonitorHudTemplate(saved, template, revision);
+    settings.rtss.monitorOutput = mergeMonitorPreferences(settings.rtss.monitorOutput, requested);
   };
-  // The wheel consumes the projection of this write; the desktop HUD path
-  // retains the original write-only behavior.
-  let receipt:MonitorOutputPreferences|undefined;
-  if(admit)receipt=await updateSettingsWithReceipt(mutate,settings=>selectableMonitorOutput(settings.rtss.monitorOutput));
-  else await updateSettings(mutate);
-  if(normalized)for(const listener of preferenceListeners){try{listener(normalized,{origin:'ordinary'});}catch{}}
-  return normalized?receipt:undefined;
+  // Only the wheel supplies a current input owner. Desktop gestures retain their existing path.
+  let receipt: MonitorOutputPreferences | undefined;
+  if (admit) {
+    try {
+      receipt = await updateMonitorEditorWithReceipt(mutate, select,
+        (saved) => !!requested && equalSettingsDocuments(saved, requested));
+    } catch (error) {
+      if (error instanceof Unchanged) return;
+      throw error;
+    }
+  } else await updateSettings(mutate);
+  const published = receipt ?? requested;
+  if (published) for (const listener of preferenceListeners) { try { listener(published, { origin: 'ordinary' }); } catch {} }
+  return receipt ? selectableMonitorOutput(receipt) : undefined;
 }
 export async function readMonitorOutputRuntime(preferences?: MonitorOutputPreferences): Promise<{ applied: AppliedMonitorOutput; backend: boolean; ymccAvailable: boolean; rtssScale: number; rtssTemplate: RtssMonitorTemplate | null; steam: SteamMonitorState }> {
   const prefs=preferences ? normalizeMonitorOutput(preferences) : await readMonitorOutputPreferences();

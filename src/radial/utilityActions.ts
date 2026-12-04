@@ -60,7 +60,9 @@ export function createRadialUtilityActions(deps:RadialUtilityDeps){
      const revision=Math.max(deps.now(),(preferences.ymccTemplateRevision??0)+1);if(!Number.isSafeInteger(revision)||revision<1)throw Error('监控模板版本无效');
      const receipt=await deps.monitor.save(template,revision,saved=>{try{checkpoint(context.checkpoint);context.checkAdmission?.();return !deps.monitor.busy()&&JSON.stringify(normalizeMonitorOutput(saved))===current.source;}catch{return false;}});
      const refreshed=await read(group,context.checkpoint,false,context.observe);
-     const retained=receipt?.ymccTemplate===template&&receipt.ymccTemplateRevision===revision&&JSON.stringify(receipt)===refreshed.source;
+     context.checkAdmission?.();
+     if(!receipt)return {saved:false,applied:false,pending:false,notice:'本次未更改模板',frame:refreshed.frame,proof:'unchanged'};
+     const retained=receipt.ymccTemplate===template&&receipt.ymccTemplateRevision===revision&&JSON.stringify(receipt)===refreshed.source;
      return {saved:true,applied:false,pending:false,notice:retained?`模板 ${template} 已保存${refreshed.preferences!.enabled?'':'，监控仍关闭'}`:'模板选择已提交；之后的修改由原监控流程保留',frame:refreshed.frame,proof:retained?'settings-commit':'superseded',
       feedbackProof:retained&&!refreshed.frame.busy?'monitor-template-saved':undefined};
     }

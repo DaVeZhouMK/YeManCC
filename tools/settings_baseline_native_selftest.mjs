@@ -91,7 +91,7 @@ if(quickAppList&&(result.status!=='PASS'||result.scope!=='quick-app-list'||resul
 if(fanPreset&&(result.status!=='PASS'||result.scope!=='fan-preset'||result.fanHandlerCases!==5||result.fanRealIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_FAN_PRESET_SCOPE_MISMATCH');
 if(controllerLighting&&(result.status!=='PASS'||result.scope!=='controller-lighting'||result.handlerCases!==10||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_CONTROLLER_LIGHTING_SCOPE_MISMATCH');
 if(monitorUnderlay&&(result.status!=='PASS'||result.scope!=='monitor-underlay'||result.handlerCases!==17||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_MONITOR_UNDERLAY_SCOPE_MISMATCH');
-if(monitorEditor&&(result.status!=='PASS'||result.scope!=='monitor-editor'||result.oldHandlerCrossedTemplate!==true||result.cases?.length!==15||result.installedSettingsWritten!==false))throw Error('NATIVE_MONITOR_EDITOR_SCOPE_MISMATCH');
+if(monitorEditor&&(result.status!=='PASS'||result.scope!=='monitor-editor'||result.oldHandlerCrossedTemplate!==true||result.cases?.length!==18||result.installedSettingsWritten!==false))throw Error('NATIVE_MONITOR_EDITOR_SCOPE_MISMATCH');
 if(monitorEditor){
  const owned=path.join(out,'owned');fs.mkdirSync(owned);
  const initial=JSON.parse(fs.readFileSync(nativeArgs[0],'utf8'));
