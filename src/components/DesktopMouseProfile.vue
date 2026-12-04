@@ -33,21 +33,33 @@ let releaseBackgroundHold: (() => void) | undefined;
 const widthOwner = `desktop-mouse-editor-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const ownsMainWindow = isNativeRuntime && !/[?&]__ymccChild=\d+/.test(window.location.hash);
 let widthRequests: Promise<void> = Promise.resolve();
-let widthSession = false;
+let widthSession: 'closed' | 'open' | 'unknown' = 'closed';
+const wantsWidth = () => alive && !!draft.value;
 function reconcileWidth() {
   if (!ownsMainWindow) return;
   widthRequests = widthRequests.then(async () => {
-    const wanted = alive && !!draft.value;
-    if (wanted === widthSession) return;
-    if (!wanted) {
-      widthSession = false;
-      await windowApi.controllerEditorWidth(widthOwner, false);
+    if (!wantsWidth()) {
+      if (widthSession === 'closed') return;
+      // Release is owner-scoped. Retry a missing reply once, unless we reopened.
+      widthSession = 'unknown';
+      for (let attempt = 0; attempt < 2 && !wantsWidth(); attempt++) {
+        try {
+          const receipt = await windowApi.controllerEditorWidth(widthOwner, false);
+          if (receipt.ok || typeof receipt.active === 'boolean') {
+            widthSession = 'closed';
+            return;
+          }
+        } catch { /* Native may not have received the release. */ }
+      }
       return;
     }
+    if (widthSession === 'open') return;
     // Retire even a timed-out request: the original message may already have reached Native.
-    widthSession = true;
+    const wasClosed = widthSession === 'closed';
+    widthSession = 'unknown';
     const receipt = await windowApi.controllerEditorWidth(widthOwner, true, 2);
-    widthSession = receipt.ok;
+    if (receipt.ok) widthSession = 'open';
+    else if (wasClosed) widthSession = 'closed';
   }).catch(() => undefined);
 }
 async function refresh(){

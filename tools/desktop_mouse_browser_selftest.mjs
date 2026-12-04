@@ -42,7 +42,18 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
   window.setProvider=next=>{provider=next;acceptMouseModeState(state());};
   window.writes=[];window.widths=[];window.calls=[];window.mock=async(name,args)=>{
     window.calls.push(name);
-    if(name==='window.controllerEditorWidth'){window.widths.push(args);return {ok:true};}
+    if(name==='window.controllerEditorWidth'){
+      window.widths.push(args);
+      if(args.enabled){window.activeWidthOwner=args.owner;return {ok:true,active:true};}
+      if(window.dropWidthReleases>0){--window.dropWidthReleases;throw Error('simulated width IPC timeout');}
+      const ok=window.activeWidthOwner===args.owner;
+      if(ok)window.activeWidthOwner=null;
+      if(window.holdWidthRelease){
+        window.holdWidthRelease=false;
+        await new Promise((_,reject)=>{window.rejectWidthRelease=()=>reject(Error('simulated lost width reply'));});
+      }
+      return {ok,active:!!window.activeWidthOwner};
+    }
     if(name==='mouseMode.profile.set'){saved=structuredClone(args.profile);window.writes.push(saved);}
     if(name.startsWith('mouseMode.profile'))return {ok:true,profile:structuredClone(saved),presets};
     if(name==='mouseMode.rules.get')return {ok:true,blacklist:[],whitelist:[]};
@@ -113,6 +124,45 @@ try{
       assert.equal(await steam.getAttribute('aria-pressed'),'false');assert(await backend.isDisabled());
     }
     assert.deepEqual(errors,[]);cases.push({variant,passed:true});await page.close();
+  }
+  for(const closeWith of ['back','provider']){
+    const page=await browser.newPage();
+    const errors=[];page.on('pageerror',e=>errors.push(e.message));
+    await page.goto(url);
+    const trigger=page.getByRole('button',{name:'编辑配置',exact:true});
+    const modal=page.getByRole('dialog',{name:'编辑 YMCC 鼠标配置'});
+    await trigger.click();await modal.waitFor();
+    await page.waitForFunction(()=>window.activeWidthOwner);
+    await page.evaluate(()=>{window.dropWidthReleases=1;});
+    if(closeWith==='back')await modal.getByRole('button',{name:'返回'}).click();
+    else await page.evaluate(()=>window.setProvider('steam'));
+    await modal.waitFor({state:'detached'});
+    await page.waitForFunction(()=>window.activeWidthOwner===null,null,{timeout:2500});
+    const requests=await page.evaluate(()=>window.widths);
+    assert.deepEqual(requests.map(w=>w.enabled),[true,false,false]);
+    assert(requests.every(w=>w.owner===requests[0].owner));
+    assert.deepEqual(errors,[]);cases.push({variant:`width-release-${closeWith}`,passed:true});await page.close();
+  }
+  {
+    const page=await browser.newPage();
+    const errors=[];page.on('pageerror',e=>errors.push(e.message));
+    await page.goto(url);
+    const trigger=page.getByRole('button',{name:'编辑配置',exact:true});
+    const modal=page.getByRole('dialog',{name:'编辑 YMCC 鼠标配置'});
+    const close=modal.getByRole('button',{name:'返回'});
+    await trigger.click();await page.waitForFunction(()=>window.activeWidthOwner);
+    await page.evaluate(()=>{window.holdWidthRelease=true;});
+    await close.click();await modal.waitFor({state:'detached'});
+    await page.waitForFunction(()=>window.rejectWidthRelease&&window.activeWidthOwner===null);
+    await trigger.click();await modal.waitFor();
+    await page.evaluate(()=>window.rejectWidthRelease());
+    await page.waitForFunction(()=>window.activeWidthOwner);
+    await close.click();await modal.waitFor({state:'detached'});
+    await page.waitForFunction(()=>window.activeWidthOwner===null);
+    const requests=await page.evaluate(()=>window.widths);
+    assert.deepEqual(requests.map(w=>w.enabled),[true,false,true,false]);
+    assert(requests.every(w=>w.owner===requests[0].owner));
+    assert.deepEqual(errors,[]);cases.push({variant:'width-release-reopen',passed:true});await page.close();
   }
   for(const width of [320,480]){
     const height=560,page=await browser.newPage({viewport:{width,height}});
