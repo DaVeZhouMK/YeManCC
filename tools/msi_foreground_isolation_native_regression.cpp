@@ -565,7 +565,11 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
         nativeDesktopMouseObserveXinput({{1,start,GetTickCount64(),power,g_xinputTopologyEpoch.load(),true},mask,identity},mask);};
     auto poll=[&]{std::lock_guard hostLock(g_inputHostMx);std::lock_guard leaseLock(g_msiNativeForegroundMx);
         return msiNativeForegroundPollCycleLocked();};
-    auto observeAfterRefresh=[&](const auto& mouse,DWORD mask){observe(mask,mouse->refreshedAt.load()+1);};
+    auto observeAfterRefresh=[&](const auto& mouse,DWORD mask){
+        const auto start=mouse->refreshedAt.load()+1;
+        g_gpdPreHostFixtureTick=std::max(g_gpdPreHostFixtureTick,start);
+        observe(mask,start);
+    };
     auto hasNoTransfer=[&]{return !lease.virtualHandoffHeld && !lease.virtualHandoffRequest &&
         !g_hidHideVisibilityJournal.active && !g_inputHostProcess;};
 
