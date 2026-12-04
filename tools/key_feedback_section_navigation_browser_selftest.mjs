@@ -4244,6 +4244,20 @@ async function steamSessionFeedback(page,input,expected){
   await release({ok:true,requestedMode:'bigpicture'});await settle();
   assert.deepEqual(await sounds(),expected('DefaultOk'));
 
+  await page.locator('[data-settings-section="wallpaper"]').tap();
+  const threshold=page.getByRole('button',{name:'自动下载 CPU 暂停阈值',exact:true});
+  await hold('steam.ui.showBigPicture');await status.focus();assert.deepEqual(await input('confirm'),[]);await held();
+  const submitted=await calls();
+  assert.deepEqual(submitted.at(-1),{cmd:'steam.ui.showBigPicture',pid:100,birth:'456',userInitiated:true});
+  await threshold.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.equal(await threshold.getAttribute('aria-expanded'),'true');await clear();
+  await release({ok:true,requestedMode:'bigpicture'});await settle();
+  assert.equal(await status.isEnabled(),true);
+  assert.equal(await threshold.getAttribute('aria-expanded'),'true');
+  assert.deepEqual(await sounds(),[],'An already dispatched top-bar action cannot sound through the current dropdown');
+  assert.deepEqual(await input('back'),expected('DefaultOk'));
+  assert.deepEqual(await calls(),submitted,'Dismissing the dropdown cannot replay the Steam command');
+
   await hold('steam.ui.showBigPicture');await status.focus();assert.deepEqual(await input('confirm'),[]);await held();
   await page.locator('[data-settings-section="integration"]').tap();
   await page.locator('[data-settings-section="library"]').tap();await clear();

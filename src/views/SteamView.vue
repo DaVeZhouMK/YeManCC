@@ -622,12 +622,11 @@ function ownsSteamButtonPresentation(target: HTMLElement) {
 }
 
 function captureSteamButtonFeedback(event: MouseEvent) {
-  const origin = captureKeyFeedbackPopupActivation(event);
-  if (!origin) return;
-  const target = event.currentTarget as HTMLElement;
+  const acknowledge = captureKeyFeedbackAction(event);
+  if (!acknowledge) return;
   const epoch = steamSectionFeedbackEpoch;
   return () => {
-    if (epoch === steamSectionFeedbackEpoch && ownsSteamButtonPresentation(target)) sendKeyFeedback('DefaultOk', target, origin);
+    if (epoch === steamSectionFeedbackEpoch && steamActive && isUiVisible()) acknowledge();
   };
 }
 
