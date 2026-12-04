@@ -229,6 +229,11 @@ inline bool monitorEditorWriteMatches(const Json& disk, const Json& baseline, co
                 (!current("fields") || !current("dataPresetFields"))) return false;
         }
         if ((changed("underlayPreset") || changed("underlay")) && !current("underlayImage")) return false;
+        if (changed("dragX") || changed("dragY") || changed("dragLocked") || changed("dragRevision")) {
+            if (field(live, "enabled") != field(before, "enabled")) return false;
+            for (const auto* key : {"dragX", "dragY", "dragLocked", "dragRevision", "position"})
+                if (!current(key)) return false;
+        }
         return true;
     };
     const auto& priorFlat = field(before, "ymcc");

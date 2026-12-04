@@ -1,5 +1,12 @@
 // Strict display placement contract; no input hooks, clocks or device access.
 export interface HudDragPlacement {dragLocked:boolean;dragRevision:number;dragX?:number;dragY?:number;}
+export function sameHudDragCoordinates(a:HudDragPlacement,b:HudDragPlacement):boolean {
+ return a.dragLocked===b.dragLocked&&a.dragX===b.dragX&&a.dragY===b.dragY;
+}
+export function matchesHudDragPlacement(value:Partial<HudDragPlacement>, prior:Partial<HudDragPlacement>):boolean {
+ return (value.dragRevision??0)===(prior.dragRevision??0)&&(value.dragLocked===true)===(prior.dragLocked===true)&&
+   value.dragX===prior.dragX&&value.dragY===prior.dragY;
+}
 export function admitHudDragPlacement(raw:unknown):HudDragPlacement|null {
  if(!raw||typeof raw!=='object')return null;const p=raw as Record<string,unknown>;
  if(typeof p.dragLocked!=='boolean'||typeof p.dragRevision!=='number'||!Number.isSafeInteger(p.dragRevision)||p.dragRevision<0)return null;

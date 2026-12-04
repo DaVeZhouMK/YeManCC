@@ -17,18 +17,27 @@ inline std::uint64_t nextRevision(std::uint64_t previous,std::uint64_t now){
  return previous<maxSafeRevision?std::max(previous+1,current):current;
 }
 struct Position {double x=0,y=0;bool placed=false,locked=false;std::uint64_t revision=0;};
-struct Result {bool moved=false,started=false,ended=false,switchTemplate=false;};
+inline bool samePlacement(const Position& a,const Position& b){
+ return a.locked==b.locked&&a.placed==b.placed&&(!a.placed||(a.x==b.x&&a.y==b.y));
+}
+struct Result {bool moved=false,started=false,ended=false,switchTemplate=false,commit=false;};
 class Gesture {
- bool down_=false,moving_=false,touch_=false,tapped_=false,tapTouch_=false;unsigned id_=0;
+ bool down_=false,moving_=false,touch_=false,tapped_=false,tapTouch_=false,preview_=false;unsigned id_=0;
+ Position before_;
  double downX_=0,downY_=0,offsetX_=0,offsetY_=0,tapX_=0,tapY_=0;
  std::uint64_t downAt_=0,tapAt_=0;
 public:
  Position position;
  bool dragging()const{return moving_;}bool contact()const{return down_;}
- void cancel(){down_=moving_=tapped_=false;}
- bool adopt(Position p){if(p.revision>maxSafeRevision||p.revision<position.revision||down_)return false;position=p;return true;}
+ const Position& source()const{return down_||preview_?before_:position;}
+ bool unsettled()const{return down_||preview_;}
+ bool changedBy(const Position& p)const{return p.revision<=maxSafeRevision&&p.revision>=source().revision&&
+    (p.revision!=source().revision||!samePlacement(p,source()));}
+ void cancel(){if(unsettled())position=before_;down_=moving_=tapped_=preview_=false;}
+ bool adopt(Position p){if(p.revision>maxSafeRevision||p.revision<source().revision||down_)return false;position=p;preview_=false;return true;}
  bool begin(unsigned id,bool touch,double x,double y,int left,int top,std::uint64_t at){
-  if(position.locked||down_)return false;
+  if(position.locked||down_||preview_)return false;
+  before_=position;
   if(tapped_&&touch!=tapTouch_)tapped_=false;
   down_=true;moving_=false;id_=id;touch_=touch;downX_=x;downY_=y;offsetX_=x-left;offsetY_=y-top;downAt_=at;return true;
  }
@@ -47,8 +56,10 @@ public:
   const bool tap=!cancelled&&!moving_&&at>=downAt_&&at-downAt_<=350&&std::hypot(x-downX_,y-downY_)<7;
   if(tap&&tapped_&&touch_==tapTouch_&&at>=tapAt_&&at-tapAt_<=std::clamp(doubleMs,200u,900u)&&std::hypot(x-tapX_,y-tapY_)<=24){r.switchTemplate=true;tapped_=false;}
   else {tapped_=tap;tapAt_=at;tapX_=x;tapY_=y;tapTouch_=touch_;}
+  r.commit=r.ended&&!cancelled&&!samePlacement(before_,position)&&before_.revision<maxSafeRevision;
+  preview_=r.commit;
   down_=moving_=false;
-  if(r.ended)position.revision=std::max(position.revision+1,at);
+  if(r.ended&&!r.commit)position=before_;
   return r;
  }
 };

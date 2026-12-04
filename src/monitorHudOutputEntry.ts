@@ -1,6 +1,6 @@
 // Dedicated multi-page entry: no App, router, store, startup/hardware/gamepad
 // imports. Native accepts ONLY ready/layout/close from this renderer.
-import { admitHudDragPlacement, type HudDragPlacement } from './bridge/monitorHudDrag';
+import { admitHudDragPlacement, matchesHudDragPlacement, type HudDragPlacement } from './bridge/monitorHudDrag';
 import { nextTick } from 'vue';
 import { invoke, on, isNativeRuntime } from './bridge/ipc';
 import { mountMonitorHud } from './bridge/monitorHudRenderer';
@@ -11,7 +11,9 @@ import { createHudTransportLease } from './bridge/monitorHudTransportLease';
 import { sameHudLayoutAppearance, type HudDisplayAppearance } from './bridge/monitorHudModel';
 import './styles/monitorHudOutput.css';
 const params=new URLSearchParams(location.search),nonce=params.get('nonce')??'',hudId=Number(params.get('hudId'));
-let seq=0,position=1,disposed=false;let dragPlacement:HudDragPlacement|null=null;
+let seq=0,position=1,disposed=false;
+let activeTemplate:string|undefined,templateRevision=0,committedPlacement:Partial<HudDragPlacement>|null=null;
+let dragPreview:{value:HudDragPlacement;dragging:boolean;automatic:boolean}|null=null;
 let layoutAppearance: HudDisplayAppearance | null = null;
 const container=document.getElementById('hud')!;
 const trusted=isNativeRuntime&&Number.isSafeInteger(hudId)&&hudId>0&&/^[a-zA-Z0-9-]{16,80}$/.test(nonce);
@@ -29,21 +31,31 @@ const layoutLane=createHudLayoutLane({sequence:()=>seq,
   send:layout=>invoke<boolean>('desktopHud.layout',{...identity,...layout},{timeoutMs:2000}),
   failure:()=>{container.style.visibility='hidden';close();},
 });
-const offInteraction=on<{id:number;nonce:string;seq:number;dragging:boolean;toast:boolean;placement:unknown}>('desktopHud.interaction',event=>{
- if(!trusted||disposed||event.id!==hudId||event.nonce!==nonce||!Number.isSafeInteger(event.seq)||event.seq<1||event.seq>seq||typeof event.dragging!=='boolean')return;
+const offInteraction=on<{id:number;nonce:string;seq:number;dragging:boolean;automatic?:boolean;placement:unknown}>('desktopHud.interaction',event=>{
+ if(!trusted||disposed||event.id!==hudId||event.nonce!==nonce||!seq||event.seq!==seq||typeof event.dragging!=='boolean')return;
  // Identity/sequence validates the end independently of persisted placement.
  // A malformed native version must never keep a released gesture glowing.
- if(!event.dragging)clearInteractionFeedback();
+ if(!event.dragging){dragPreview=null;clearInteractionFeedback();}
  const p=admitHudDragPlacement(event.placement);if(!p)return;
  if(p.dragLocked)clearInteractionFeedback();
- if(dragPlacement&&p.dragRevision<dragPlacement.dragRevision)return;
- dragPlacement=p;if(crosshairEnabled)renderer?.setPlacement(p);if(event.dragging&&!p.dragLocked){container.classList.remove('radial-holding','radial-hold-ready','radial-monitor-return');document.documentElement.dataset.hudDragging='true';}
+ dragPreview={value:p,dragging:event.dragging,automatic:event.automatic===true};
+ if(crosshairEnabled)renderer?.setPlacement(p);if(event.dragging&&!p.dragLocked){container.classList.remove('radial-holding','radial-hold-ready','radial-monitor-return');document.documentElement.dataset.hudDragging='true';}
 });
 function dispose(){if(disposed)return;disposed=true;offInteraction();clearInteractionFeedback();window.removeEventListener('blur',clearInteractionFeedback);document.removeEventListener('visibilitychange',onVisibility);container.removeEventListener('animationend',onFeedbackAnimationEnd);layoutLane.dispose();off();offViewport();expiryLease.dispose();layoutAppearance=null;renderer?.dispose();renderer=null;}
 const off=on<unknown>('desktopHud.frame',raw=>{
   if(!trusted||disposed)return;
   const frame=admitDesktopHudFrame(raw,hudId,nonce,Date.now(),seq);if(!frame)return;
-  if(dragPlacement&&(frame.preferences.ymcc.dragRevision??0)<=dragPlacement.dragRevision)frame.preferences.ymcc={...frame.preferences.ymcc,...dragPlacement};
+  const appearance=frame.preferences.ymcc,revision=frame.preferences.ymccTemplateRevision??0;
+  if(dragPreview){
+    const {value,dragging,automatic}=dragPreview;
+    if(frame.show&&activeTemplate===frame.preferences.ymccTemplate&&templateRevision===revision&&position===appearance.position&&
+       committedPlacement&&matchesHudDragPlacement(appearance,committedPlacement)&&
+       (dragging||automatic&&appearance.dragX===undefined)){
+      frame.preferences.ymcc={...appearance,dragX:value.dragX,dragY:value.dragY,...value};
+    }else{dragPreview=null;clearInteractionFeedback();}
+  }
+  committedPlacement=appearance;
+  activeTemplate=frame.preferences.ymccTemplate;templateRevision=revision;
   document.documentElement.style.setProperty('--hud-drag-opacity',String(frame.preferences.ymcc.opacity));
   seq=frame.seq;position=frame.preferences.ymcc.position;crosshairEnabled=!!frame.preferences.ymcc.crosshair&&frame.preferences.ymcc.crosshair!=='none';syncContainerWidth();
   // Identity/sequence/data admission already succeeded; renew transport only.
@@ -56,11 +68,11 @@ const off=on<unknown>('desktopHud.frame',raw=>{
     layoutLane.request({width,height,position});
   },onError:()=>{container.style.visibility='hidden';close();}});
   else {renderer.setMouseMode(frame.mouseMode??null);renderer.update(frame.preferences,frame.data);}
-  const appearance=frame.preferences.ymcc;
+  const presentedAppearance=frame.preferences.ymcc;
   // Position changes can leave dimensions unchanged. Compare owned normalized
   // placement/field values directly; avoid JSON/DOM signatures on every frame.
-  if(!layoutAppearance||!sameHudLayoutAppearance(layoutAppearance,appearance)){
-    layoutAppearance=appearance;layoutLane.invalidate();void nextTick(()=>renderer?.measure());
+  if(!layoutAppearance||!sameHudLayoutAppearance(layoutAppearance,presentedAppearance)){
+    layoutAppearance=presentedAppearance;layoutLane.invalidate();void nextTick(()=>renderer?.measure());
   }
 });
 function onVisibility(){if(document.hidden)clearInteractionFeedback();}

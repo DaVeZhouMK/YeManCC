@@ -220,6 +220,7 @@ async function desktop() {
       throw Error('Unexpected command ' + cmd);
     },
     templateChanged: f.output.saveMonitorHudTemplate,
+    placementChanged: f.output.saveMonitorHudPlacement,
   });
   f.output.onMonitorOutputPreferencesChanged(value => owner.updateAppearance(value));
   assert.equal(await owner.available(), true);
@@ -228,6 +229,8 @@ async function desktop() {
   await flush();
   return { ...f, owner, frames, preferences, allow(value) { allowed = value; },
     gesture(patch = {}) { emit('desktopHud.template', { seq: frames.at(-1).seq, sourceTemplate: 'B', sourceRevision: 20, template: 'A', revision: 21, ...patch }); },
+    drag(patch = {}) { emit('desktopHud.placement', { seq: frames.at(-1).seq, sourceTemplate: 'B', sourceRevision: 20, sourcePosition: 1,
+      sourcePlacement: { dragLocked: false, dragRevision: 0 }, placement: { dragLocked: false, dragRevision: 11000, dragX: .1, dragY: .2 }, ...patch }); },
     async pulse() { now += 1000; owner.advance(); await flush(); return frames.at(-1); },
   };
 }
@@ -300,5 +303,55 @@ for (const retire of ['power', 'close', 'visibility']) {
   assert.equal((await h.pulse()).templateReceipt, undefined);
   await h.owner.dispose();
   results.push(`desktop ${retire} withdrawal after the write never replays feedback`);
+}
+{
+  const h = await desktop();
+  h.current().ymcc.opacity = .35; // Independent, not part of the positional preimage.
+  h.drag();h.drag();
+  assert.equal(h.frames[0].preferences.ymcc.dragX, undefined);
+  await flush();
+  assert.equal(h.writes(), 1);
+  assert.equal(h.frames.length, 1);
+  const placed = await h.pulse();
+  assert.equal(placed.preferences.ymcc.dragX, .1);
+  assert.equal(placed.preferences.ymcc.opacity, .35);
+  assert.equal(placed.templateReceipt, undefined);
+  h.gesture();await flush();
+  const switched = await h.pulse();
+  assert.equal(switched.templateReceipt, 21);
+  assert.equal(switched.preferences.ymccTemplate, 'A');
+  assert.equal(switched.preferences.ymcc.dragX, undefined);
+  assert.equal(h.current().ymccTemplates.B.dragX, .1);
+  assert.equal(h.writes(), 2);
+  await h.owner.dispose();
+  results.push('one placed receipt preserves unrelated edits, without a cue; later double tap still confirms and uses its own bank');
+}
+for(const field of ['dragX', 'dragLocked', 'position', 'output', 'reset', 'bank']) {
+  const h = await desktop();
+  if(field==='dragX') Object.assign(h.current().ymcc, {dragX:.6,dragY:.2});
+  if(field==='dragLocked') h.current().ymcc.dragLocked=true;
+  if(field==='position') h.current().ymcc.position=2;
+  if(field==='output') h.current().enabled=false;
+  if(field==='reset') h.current().ymccTemplateResets={B:23};
+  if(field==='bank') Object.assign(h.current(), {ymccTemplate:'A',ymccTemplateRevision:23});
+  h.drag();await flush();
+  assert.equal(h.writes(), 0);
+  assert.equal((await h.pulse()).preferences.ymcc.dragX, undefined);
+  await h.owner.dispose();
+  results.push(`desktop placement rejects competing ${field} without advancing the presented revision`);
+}
+for(const scenario of ['conflict', 'missing-edit', 'foreign', 'power']) {
+  const h = await desktop();
+  if(scenario==='power'){
+    h.drag();h.owner.reconcileVisibilityAfterPowerChange(false,true);h.owner.reconcileVisibilityAfterPowerChange(true,false);
+  }else if(scenario==='foreign') h.drag({id:8});
+  else {h.reply(scenario);h.drag();}
+  await flush();
+  assert.equal(h.writes(), scenario==='power'||scenario==='foreign'?0:1);
+  const packet=await h.pulse();
+  assert.equal(packet.preferences.ymcc.dragX, undefined);
+  assert.equal(packet.templateReceipt, undefined);
+  await h.owner.dispose();
+  results.push(`desktop placement ${scenario} never installs an optimistic frame or cue`);
 }
 console.log(JSON.stringify({ cases: results, storage: 'simulated settings IPC' }, null, 2));

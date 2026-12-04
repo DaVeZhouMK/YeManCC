@@ -74,7 +74,7 @@ export function mountMonitorHud(container:HTMLElement, options:{preferences:HudD
     },
     setMouseMode(value:MouseModePresentation|null){if(!disposed)mouseMode.value=value;},
     setPlacement(p:HudDragPlacement){
-      if(disposed)return;preferences.value={...preferences.value,ymcc:{...preferences.value.ymcc,...p}};
+      if(disposed)return;preferences.value={...preferences.value,ymcc:{...preferences.value.ymcc,dragX:p.dragX,dragY:p.dragY,...p}};
     },
     setViewport(next:HudViewport){
       if(disposed||!validHudViewport(next))return;

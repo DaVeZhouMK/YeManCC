@@ -8,6 +8,8 @@ using namespace ymcc::desktophud;
 namespace ymcc::desktophud {
 struct CarrierTestAccess {
  static TemplateGesture& gesture(Carrier& c) { return c.current->templateGesture; }
+ static huddrag::Gesture& drag(Carrier& c) { return c.current->drag; }
+ static void proposePlacement(Carrier& c) { c.proposePlacement(c.current); }
 };
 }
 
@@ -69,13 +71,17 @@ static void frameCases(const std::filesystem::path& fixture) {
  check(waitFor([&]{return ready != E_PENDING;}, 12000) && SUCCEEDED(ready) && env, "private WebView2 environment available");
  Carrier c;
  bool rendererReady = false;
+ std::vector<Json> placements;
  Config config{};
  const auto content = fixture / "html";
  config.serve = [&](ICoreWebView2* v) {
   ComPtr<ICoreWebView2_3> mappings;
   return SUCCEEDED(v->QueryInterface(IID_PPV_ARGS(&mappings))) && SUCCEEDED(mappings->SetVirtualHostNameToFolderMapping(L"app.localhost", content.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS));
  };
- config.notify = [&](const std::string& name, const Json&) { if(name == "desktopHud.ready") rendererReady = true; };
+ config.notify = [&](const std::string& name, const Json& value) {
+  if(name == "desktopHud.ready") rendererReady = true;
+  if(name == "desktopHud.placement") placements.push_back(value);
+ };
  c.initialize(env.Get(), std::move(config));
  const std::string nonce = "kf-template-native-fixture";
  const auto id = c.create(0, 0, nonce, true).at("id").get<int>();
@@ -108,6 +114,19 @@ static void frameCases(const std::filesystem::path& fixture) {
  auto [third, wrong] = proposal(true,second);
  wrong["templateReceipt"] = third+1;
  check(third && c.frame(id,nonce,wrong) && heard == 1, "wrong proof cannot confirm a valid data frame");
+ check(waitFor(visible), "surface ready for placement tests");
+ auto& drag=CarrierTestAccess::drag(c);
+ auto move=[&]{return drag.begin(1,false,15,15,0,0,100)&&drag.move(1,45,55,0,0,100,100).moved;};
+ check(move()&&drag.end(1,45,55,110,false).commit,"release prepares a placement preview on the real carrier");
+ CarrierTestAccess::proposePlacement(c);
+ check(placements.size()==1&&placements.back()["sourceTemplate"]=="B"&&placements.back()["sourceRevision"]==third&&
+   placements.back()["sourcePlacement"]["dragRevision"]==0&&placements.back()["placement"]["dragX"]==.3,
+   "only the released placement carries the originating template and preimage");
+ check(c.frame(id,nonce,frame(true,third))&&!drag.position.placed&&!drag.unsettled(),"no placement receipt rolls back the preview on the next original frame");
+ check(move(),"a fresh placement can begin after rejection");
+ auto competing=frame(true,third);competing["preferences"]["ymcc"].update(Json{{"dragRevision",0},{"dragLocked",true},{"dragX",.6},{"dragY",.7}});
+ check(c.frame(id,nonce,competing)&&!drag.end(1,45,55,120,false).commit&&drag.position.locked&&drag.position.x==.6&&placements.size()==1,
+   "same-revision authoritative change cancels in-flight drag without write");
  check(c.close(id,nonce), "exact fixture carrier closes");
 }
 

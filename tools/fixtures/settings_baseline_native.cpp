@@ -1604,6 +1604,7 @@ static void ipc_on(const char* name,std::function<json(const json&)> handler){
  else if(command=="settings.controllerLighting.write")lightingWriteHandler=std::move(handler);
  else if(command=="settings.monitorUnderlay.write")monitorUnderlayWriteHandler=std::move(handler);
  else if(command=="settings.monitorEditor.write")monitorEditorWriteHandler=std::move(handler);
+ else if(command=="settings.fanBoot.write")return; // Separate real-file fixture owns this endpoint.
  else if(command=="settings.write")writeHandler=std::move(handler);
  else throw std::runtime_error("unexpected settings registration");
 }
@@ -1818,6 +1819,24 @@ static int runMonitorEditorScope(int argc, char** argv) {
   both(peer,[](json& p){p["radius"]=12;});
   need(receipt.value("ok",false)&&disk()==peer&&json::parse(receipt.at("content").get<std::string>())==peer&&effectCalls.contains("input-refresh"),"independent edit did not preserve the current document");
   cases.push_back("independent fields merged with real receipt");
+  auto prior=before;
+  monitor(prior)["enabled"]=true;
+  both(prior,[](json& p){p["dragRevision"]=40;p["dragLocked"]=false;p["dragX"]=.1;p["dragY"]=.2;p["position"]=1;});
+  auto dragged=prior;both(dragged,[](json& p){p["dragRevision"]=41;p["dragX"]=.3;});
+  peer=prior;both(peer,[](json& p){p["dragY"]=.5;});
+  reject("same-revision other coordinate changed",peer,request(prior,dragged));
+  peer=prior;monitor(peer)["ymccTemplates"]["B"]["dragLocked"]=true;
+  reject("same-revision active mirror lock changed",peer,request(prior,dragged));
+  peer=prior;both(peer,[](json& p){p["position"]=2;});
+  reject("placement anchor changed under release",peer,request(prior,dragged));
+  peer=prior;monitor(peer)["enabled"]=false;
+  reject("output disabled under placement release",peer,request(prior,dragged));
+  peer=prior;both(peer,[](json& p){p["gap"]=19;});seed(peer);effectCalls.clear();
+  const auto moveReceipt=monitorEditorWriteHandler(request(prior,dragged));
+  both(peer,[](json& p){p["dragRevision"]=41;p["dragX"]=.3;});
+  need(moveReceipt.value("ok",false)&&disk()==peer&&json::parse(moveReceipt.at("content").get<std::string>())==peer,
+    "position update did not preserve independent appearance");
+  cases.push_back("position updates both copies and preserves an independent appearance edit");
   std::cout<<json{{"status","PASS"},{"scope","monitor-editor"},{"oldHandlerCrossedTemplate",true},{"cases",cases},{"installedSettingsWritten",false}}.dump()<<'\n';
   return 0;
  }catch(const std::exception& error){std::cerr<<"FAIL monitor-editor "<<error.what()<<'\n';return 1;}

@@ -89,6 +89,8 @@ class Carrier {
    HWND inputWindow=nullptr;hudinput::PanelInput input;huddrag::Gesture drag;touchhaptic::Motion dragHaptic;bool inputSuspended=false,mouseContact=false,touchContact=false;UINT32 mousePointerId=0,touchPointerId=0;POINTER_INPUT_TYPE touchType=PT_TOUCH;hudrecovery::Budget inputRecovery;std::string inputError;RECT panel{},placementArea{};
    bool radialContact=false,radialArmed=false;unsigned radialContactId=0;ULONGLONG radialDownAt=0;POINT radialDown{};
    std::string activeTemplate="A";unsigned long long templateRevision=0;
+   unsigned long long lastPlacementProposal=0;
+   int configuredPosition=1;
    TemplateGesture templateGesture;
    int width=0,height=0,position=1;unsigned long long seq=0,expires=0;
    DWORD policyGamePid=0;hudvisibility::Mode visibility=hudvisibility::Mode::Always;bool policyWaiting=false;unsigned long long visibilityRevision=0;
@@ -242,12 +244,13 @@ class Carrier {
    DWORD focused=0;if(game&&s.visibility==hudvisibility::Mode::GameFocused&&foreground)GetWindowThreadProcessId(foreground,&focused);
    return hudvisibility::permits(s.visibility,game,focused);
  }
- Json placement(const State& s)const {
-   const auto& p=s.drag.position;Json j={{"dragLocked",p.locked},{"dragRevision",p.revision}};
+ static Json placement(const huddrag::Position& p) {
+   Json j={{"dragLocked",p.locked},{"dragRevision",p.revision}};
    if(p.placed){j["dragX"]=p.x;j["dragY"]=p.y;}return j;
  }
+ static Json placement(const State& s){return placement(s.drag.position);}
  // Rendering may need an automatic offset on the full-screen crosshair canvas.
- // Keep it transient: only placement(s), never this hint, is saved to settings.
+ // This automatic offset is renderer-only; it is never written to settings.
  Json renderPlacement(const State& s)const{
    Json value=placement(s);const auto& a=s.placementArea;
    if(s.crosshair&&!s.notice&&!s.drag.position.placed&&a.right>a.left&&a.bottom>a.top){
@@ -256,11 +259,20 @@ class Carrier {
    }
    return value;
  }
- void interaction(const std::shared_ptr<State>& s,bool toast=false,bool commit=false){
-   if(commit)s->drag.position.revision=huddrag::nextRevision(s->drag.position.revision,wallNow());
-   Json value={{"id",s->id},{"nonce",s->nonce},{"seq",s->seq},{"dragging",s->drag.dragging()},{"toast",toast},{"placement",renderPlacement(*s)}};
+ void interaction(const std::shared_ptr<State>& s,bool toast=false){
+   Json value={{"id",s->id},{"nonce",s->nonce},{"seq",s->seq},{"dragging",s->drag.dragging()},{"toast",toast},
+     {"automatic",s->crosshair&&!s->drag.position.placed},{"placement",renderPlacement(*s)}};
    send(s,{{"event","desktopHud.interaction"},{"data",value}});
-   if(commit&&config.notify){value["placement"]=placement(*s);config.notify("desktopHud.placement",value);}
+ }
+ void proposePlacement(const std::shared_ptr<State>& s){
+   if(!config.notify||!owns(s)||!s->armed||radialSuspended||!IsWindowVisible(s->hwnd)||!policyPermits(*s,GetForegroundWindow()))return;
+   const auto& previous=s->drag.source();auto next=s->drag.position;
+   const auto floor=(std::max)(s->lastPlacementProposal,static_cast<unsigned long long>(previous.revision));
+   if(floor>=huddrag::maxSafeRevision)return;
+   next.revision=s->lastPlacementProposal=huddrag::nextRevision(floor,wallNow());
+   config.notify("desktopHud.placement",{{"id",s->id},{"nonce",s->nonce},{"seq",s->seq},
+     {"sourceTemplate",s->activeTemplate},{"sourceRevision",s->templateRevision},{"sourcePosition",s->configuredPosition},
+     {"sourcePlacement",placement(previous)},{"placement",placement(next)}});
  }
  void stopInteraction(const std::shared_ptr<State>& s,bool destroy=false){
    s->templateGesture.cancel();
@@ -277,7 +289,7 @@ class Carrier {
    // Input cancellation/hide may never deliver an UP. Revoke visual hold state too.
    if(active&&!s->closed)send(s,{{"event","desktopHud.radialHold"},{"data",{{"active",false}}}});
    if(destroy){s->input.close();if(s->inputWindow)DestroyWindow(s->inputWindow);if(s->inputWindow&&!IsWindow(s->inputWindow))s->inputWindow=nullptr;}
-   s->inputSuspended=false;if(moving&&!s->closed)interaction(s,false,true);
+   s->inputSuspended=false;if(moving&&!s->closed)interaction(s);
  }
  static bool windowMouse(State* raw,HWND hwnd,UINT message,WPARAM buttons,LPARAM coordinates,UINT32 pointerId=0){
    if(message!=WM_CAPTURECHANGED&&message!=WM_LBUTTONDOWN&&message!=WM_LBUTTONDBLCLK&&message!=WM_LBUTTONUP&&message!=WM_MOUSEMOVE)return false;
@@ -464,7 +476,8 @@ class Carrier {
      }
    }
 
-   if(r.ended){owner->interaction(s,false,true);owner->refresh(s);}
+   if(r.commit)owner->proposePlacement(s);
+   if(r.ended){owner->interaction(s);owner->refresh(s);}
    if(!s->drag.contact()){s->dragHaptic={};if(owner->config.haptic)owner->config.haptic(false,false);}
  }
  void failInteraction(const std::shared_ptr<State>& s,const std::string& reason){
@@ -899,25 +912,30 @@ public:
      drag.x=(*appearance)["dragX"].get<double>();drag.y=(*appearance)["dragY"].get<double>();drag.placed=std::isfinite(drag.x)&&std::isfinite(drag.y)&&drag.x>=0&&drag.x<=1&&drag.y>=0&&drag.y<=1;
    }
    std::optional<Json> reentryPreferences;
-   if(drag.locked&&drag.revision>s->drag.position.revision){
+   const auto templateRevision=preferences->value("ymccTemplateRevision",0ULL);
+   const auto selected=preferences->value("ymccTemplate",std::string{"A"})=="B";
+   const auto configuredPosition=appearance->value("position",1);
+   const bool changedDragOrigin=s->drag.contact()&&(s->drag.changedBy(drag)||configuredPosition!=s->configuredPosition||
+      (templateRevision>=s->templateRevision&&(templateRevision!=s->templateRevision||selected!=(s->activeTemplate=="B"))));
+   if(changedDragOrigin||(drag.locked&&drag.revision>s->drag.position.revision)){
      // Input cancellation can synchronously reenter the caller. Keep the
      // pre-callback preferences for the rest of this frame.
      reentryPreferences.emplace(*preferences);
      preferences=&*reentryPreferences;appearance=&appearanceOf(*preferences);
      stopInteraction(s);
+     if(!pendingCurrent(s)||!requestCurrent(owner)||seq<=s->seq)return false;
    }
    s->drag.adopt(drag);
+   s->configuredPosition=configuredPosition;
    const auto rejection=payload.find("templateRejected");
    if(s->templateGesture.pending&&rejection!=payload.end()&&rejection->is_number_unsigned())
      s->templateGesture.reject(rejection->get<unsigned long long>());
-   const auto templateRevision=preferences->value("ymccTemplateRevision",0ULL);
    std::function<void()> templateCue;
    struct Confirmation {
      TemplateGesture& gesture; unsigned long long revision=0;
      ~Confirmation(){if(revision&&gesture.confirming==revision)gesture.confirming=0;}
    } confirmation{s->templateGesture};
    if(templateRevision>=s->templateRevision){
-     const auto selected=preferences->value("ymccTemplate",std::string{"A"})=="B";
      if(s->templateGesture.pending&&s->armed&&payload.value("show",false)&&!s->inputSuspended&&!radialSuspended&&
         IsWindowVisible(s->hwnd)&&policyPermits(*s,GetForegroundWindow())){
        const auto proof=payload.find("templateReceipt");

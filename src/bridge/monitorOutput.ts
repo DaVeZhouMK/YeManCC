@@ -1,4 +1,4 @@
-import { admitHudDragPlacement, type HudDragPlacement } from './monitorHudDrag';
+import { admitHudDragPlacement, matchesHudDragPlacement, sameHudDragCoordinates, type HudDragPlacement } from './monitorHudDrag';
 import { deckySidebar } from './deckySidebar';
 import { readSettingsSection, saveSettingsSection, updateSettings, updateMonitorEditorWithReceipt, updateMonitorUnderlayWithReceipt, MonitorUnderlayWriteConflict, loadSettings, cachedBootStartupReceiptOwner, type UnifiedSettings } from './settingsRepository';
 import { captureBootPreferenceWrite, assertBootPreferenceOwner, bootStartupReceiptOwner, projectBootPreferenceExtensions, type BootStartupReceiptOwner, type BootPreferenceWrite } from './bootModeGlobalPreferences';
@@ -134,15 +134,21 @@ export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferenc
   for(const listener of preferenceListeners){try{listener(normalized,captureBootPreferenceWrite(submitted));}catch{}}
   return normalized;
 }
-export async function saveMonitorHudPlacement(raw:HudDragPlacement):Promise<void>{
-  const p=admitHudDragPlacement(raw);if(!p||!p.dragRevision)return;
-  let normalized:MonitorOutputPreferences|null=null;
-  await updateSettings(settings=>{
-    const saved=normalizeMonitorOutput(settings.rtss.monitorOutput);
-    if(p.dragRevision<=(saved.ymcc.dragRevision??0))return;
-    normalized={...saved,ymcc:{...saved.ymcc,...p}};settings.rtss.monitorOutput=mergeMonitorPreferences(settings.rtss.monitorOutput,normalized);
-  });
-  if(normalized)for(const listener of preferenceListeners){try{listener(normalized,{origin:'ordinary'});}catch{}}
+export async function saveMonitorHudPlacement(raw:HudDragPlacement, prior:HudDragPlacement,
+  admit:(saved:MonitorOutputPreferences)=>boolean):Promise<void>{
+  const p=admitHudDragPlacement(raw);
+  if(!p||p.dragLocked||p.dragX===undefined||p.dragRevision<=prior.dragRevision||sameHudDragCoordinates(p,prior))return;
+  let context:string|undefined, anchor:number|undefined;
+  const select=(settings:UnifiedSettings)=>normalizeMonitorOutput(settings.rtss.monitorOutput);
+  const committed=await updateMonitorEditorWithReceipt(settings=>{
+    const saved=select(settings);
+    if(!saved.enabled||saved.output!=='ymcc'||!admit(saved)||!matchesHudDragPlacement(saved.ymcc,prior))
+      throw Error('MONITOR_PLACEMENT_CONTEXT_CHANGED');
+    context=monitorEditorContext(saved);anchor=saved.ymcc.position;
+    const updated=normalizeMonitorOutput({...saved,ymcc:{...saved.ymcc,...p}});
+    settings.rtss.monitorOutput=mergeMonitorPreferences(settings.rtss.monitorOutput,updated);
+  },select,saved=>saved.enabled&&monitorEditorContext(saved)===context&&saved.ymcc.position===anchor&&matchesHudDragPlacement(saved.ymcc,p));
+  for(const listener of preferenceListeners){try{listener(committed,{origin:'ordinary'});}catch{}}
 }
 // A discrete edit may only update its own fields in the current template.
 export async function saveMonitorHudChoice(context: string, choice: MonitorHudChoice,
