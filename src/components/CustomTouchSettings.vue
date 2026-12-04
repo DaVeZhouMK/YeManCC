@@ -1,14 +1,15 @@
 <script setup lang="ts">
-import {computed,nextTick,onBeforeUnmount,onMounted,ref} from 'vue';
+import {computed,nextTick,onBeforeUnmount,onDeactivated,onMounted,ref,shallowRef,watch} from 'vue';
 import AppIcon from './AppIcon.vue';import Toggle from './Toggle.vue';import Slider from './Slider.vue';
 import ControllerOutputKeyboard from './ControllerOutputKeyboard.vue';
 import {customTouchDefaults,customTouchGet,customTouchSet,customTouchEdit,type CustomTouchConfig,type CustomTouchKey,type CustomTouchState} from '@/bridge/customTouch';
 import {keyboardOutputKeyLabel,type KeyboardOutputKey} from '@/bridge/controllerKeyboardSequence';
 import {focusGamepadElement} from '@/gamepad/focus';
-import {on} from '@/bridge/ipc';
+import {isNativeRuntime,on} from '@/bridge/ipc';
 import {captureKeyFeedbackActivationPower,captureKeyFeedbackPopupActivation,keyFeedbackNativeActivation,sendKeyFeedback,type KeyFeedbackScope} from '@/bridge/keyFeedback';
 import {isControlAvailable,topGamepadModal} from '@/gamepad/controlScope';
-import {isUiVisible} from '@/bridge/uiLifecycle';
+import {isUiVisible,onUiVisibilityChange} from '@/bridge/uiLifecycle';
+import {getSharedPowerLifecycle,isUiPowerReady,onSharedPowerLifecycle,sharedPowerOperationKey} from '@/bridge/powerLifecycleState';
 const root=ref<HTMLElement|null>(null),config=ref(customTouchDefaults()),stored=ref(customTouchDefaults());
 const loaded=ref(false),busy=ref(false),error=ref(''),editing=ref(false);
 const picker=ref<{key:CustomTouchKey;trigger:HTMLElement;isNew:boolean}|null>(null);
@@ -50,6 +51,76 @@ function ownsFeedback(target: HTMLElement|null): target is HTMLElement {
   const modal=topGamepadModal(document);
   return !modal||modal.contains(target);
 }
+type ScaleField='buttonScale'|'stickScale';
+type ScaleDraft={field:ScaleField;input:HTMLInputElement;panel:HTMLElement;from:number;value:number;power:string};
+const scaleDraft=shallowRef<ScaleDraft>();
+let stopScalePower:(()=>void)|undefined;
+let stopScaleVisibility:(()=>void)|undefined;
+function scalePower(power=getSharedPowerLifecycle()){
+  if(!power&&!isNativeRuntime)return 'browser';
+  return isUiPowerReady(power)?sharedPowerOperationKey(power):undefined;
+}
+function scaleAvailable(field:ScaleField){return !disabled.value&&(field==='buttonScale'||stored.value.gamepad);}
+function cancelScale(){
+  scaleDraft.value=undefined;
+  stopScaleVisibility?.();stopScaleVisibility=undefined;
+  stopScalePower?.();stopScalePower=undefined;
+}
+function cancelScaleEvent(event:Event){
+  const draft=scaleDraft.value;
+  if(draft&&(draft.input===event.target||draft.panel===event.target))cancelScale();
+}
+function retireScale(){
+  const draft=scaleDraft.value;
+  if(!draft)return;
+  cancelScale();
+  window.dispatchEvent(new CustomEvent('gp:slider-edit-invalidated',{detail:{panel:draft.panel,input:draft.input}}));
+}
+function beginScale(field:ScaleField,event:Event){
+  const {target:input,currentTarget:panel}=event;
+  const power=scalePower();
+  if(!power||!scaleAvailable(field)||!(input instanceof HTMLInputElement)||!(panel instanceof HTMLElement)||!ownsFeedback(input))return;
+  if(scaleDraft.value?.input===input)return;
+  retireScale();
+  const from=stored.value[field];
+  const draft={field,input,panel,from,value:from,power};
+  scaleDraft.value=draft;
+  const stopVisibility=onUiVisibilityChange(({visible})=>{if(!visible)retireScale();});
+  if(scaleDraft.value!==draft){stopVisibility();return;}
+  stopScaleVisibility=stopVisibility;
+  if(!isNativeRuntime)return;
+  const stopPower=onSharedPowerLifecycle(state=>{
+    if(scaleDraft.value&&scaleDraft.value.power!==scalePower(state))retireScale();
+  },{observeNotificationSequence:true,observeSuspendSerial:true});
+  if(scaleDraft.value===draft)stopScalePower=stopPower;
+  else stopPower();
+}
+function endScale(event:Event){
+  const draft=scaleDraft.value;
+  if(draft?.input!==event.target)return;
+  // Slider emits edit end before commit, including releases without a change.
+  queueMicrotask(()=>{if(scaleDraft.value===draft)cancelScale();});
+}
+function scaleValue(field:ScaleField){
+  const draft=scaleDraft.value;
+  return draft?.field===field?draft.value:stored.value[field];
+}
+function previewScale(field:ScaleField,value:number){
+  const draft=scaleDraft.value;
+  if(draft?.field===field)scaleDraft.value={...draft,value};
+}
+function commitScale(field:ScaleField,value:number){
+  const draft=scaleDraft.value;
+  if(draft?.field!==field)return;
+  cancelScale();
+  if(value!==draft.value||value===draft.from||stored.value[field]!==draft.from||draft.power!==scalePower()||
+     !scaleAvailable(field)||!ownsFeedback(draft.input))return;
+  void update({[field]:value});
+}
+watch([stored,disabled],()=>{
+  const draft=scaleDraft.value;
+  if(draft&&(!scaleAvailable(draft.field)||stored.value[draft.field]!==draft.from))retireScale();
+},{flush:'sync'});
 async function confirmSaved(state: CustomTouchState|undefined, matches: (value:CustomTouchConfig)=>boolean,
     target: HTMLElement|null, origin: KeyFeedbackScope|null){
   if(!origin||state?.scope!=='global'||state.settingsSaved!==true||state.ok!==true||!state.config||!matches(state.config))return;
@@ -104,16 +175,24 @@ async function resetPositions(event:MouseEvent){
 async function adjust(event:MouseEvent){if(disabled.value||!ownsFeedback(event.currentTarget as HTMLElement))return;const activation=keyFeedbackNativeActivation(event);busy.value=true;error.value='';try{const state=await customTouchEdit('begin',activation);if(!state.ok)error.value='无法进入位置调整，请重试';else accept(state);}catch{error.value='无法进入位置调整，请重试';}finally{busy.value=false;}}
 let unsubscribe:(()=>void)|undefined;
 onMounted(()=>{unsubscribe=on<CustomTouchState>('customTouch.updated',state=>{if(state?.scope==='global'){published=state;accept(state);}});void load();});
-onBeforeUnmount(()=>{alive=false;++request;unsubscribe?.();if(editing.value)void customTouchEdit('cancel').catch(()=>{});});
+onDeactivated(retireScale);
+onBeforeUnmount(()=>{alive=false;++request;retireScale();unsubscribe?.();if(editing.value)void customTouchEdit('cancel').catch(()=>{});});
 </script>
 <template>
-  <div ref="root" class="custom-touch-content" aria-label="全局自定义触控" data-gp-spatial="nearest" data-gp-slider-draft @gp:slider-edit-cancel="config.buttonScale=stored.buttonScale;config.stickScale=stored.stickScale">
+  <div ref="root" class="custom-touch-content" aria-label="全局自定义触控" data-gp-spatial="nearest">
     <section class="card custom-key-card">
       <div class="custom-card-head"><h3><AppIcon name="keyboard"/>自定义触摸按键</h3><button type="button" class="btn" data-add-touch-key :disabled="disabled||!config.enabled" aria-label="添加触摸按键" data-key-feedback-own-cue @click="add">＋</button><Toggle :model-value="config.enabled" :disabled="disabled" aria-label="自定义触摸按键" :commit="(value,accepted)=>commitSwitch('enabled',value,accepted)"/></div>
       <p class="muted custom-default-anchor">默认显示在【Y】呼出键近侧</p>
       <div class="custom-key-list"><div v-for="(key,index) in config.keys" :key="key.id" class="custom-key-row"><span>按键 {{index+1}}</span><button type="button" class="btn custom-key-pick" :data-touch-key="key.id" :disabled="disabled||!config.enabled" data-key-feedback-own-cue @click="edit(key,$event)"><span>{{key.label}}</span><AppIcon name="keyboard"/></button><button type="button" class="btn custom-key-remove" :disabled="disabled||!config.enabled" :aria-label="'删除按键 '+(index+1)" data-key-feedback-own-cue @click="remove(key.id,$event)">×</button></div></div>
     </section>
-    <section class="card custom-gamepad-card"><Toggle :model-value="config.gamepad" :disabled="disabled" label="触摸手柄按键" :commit="(value,accepted)=>commitSwitch('gamepad',value,accepted)"/><div class="custom-template-row"><span id="custom-touch-template-label">按键模板</span><div class="custom-template-tabs" role="group" aria-labelledby="custom-touch-template-label"><button v-for="option in templates" :key="option.value" type="button" :disabled="disabled" :aria-label="option.name" :aria-pressed="config.template===option.value" :data-touch-template="option.value" data-key-feedback-own-cue @click="commitTemplate(option.value,$event)">{{option.label}}</button></div></div><div class="custom-size-sliders"><Slider v-model="config.buttonScale" label="按键大小" :min="50" :max="150" :step="5" :accelerate="false" unit="%" :disabled="disabled" @commit="value=>update({buttonScale:value})"/><Slider v-model="config.stickScale" label="左右摇杆大小" :min="50" :max="150" :step="5" :accelerate="false" unit="%" :disabled="disabled||!config.gamepad" @commit="value=>update({stickScale:value})"/></div></section>
+    <section class="card custom-gamepad-card"><Toggle :model-value="config.gamepad" :disabled="disabled" label="触摸手柄按键" :commit="(value,accepted)=>commitSwitch('gamepad',value,accepted)"/><div class="custom-template-row"><span id="custom-touch-template-label">按键模板</span><div class="custom-template-tabs" role="group" aria-labelledby="custom-touch-template-label"><button v-for="option in templates" :key="option.value" type="button" :disabled="disabled" :aria-label="option.name" :aria-pressed="config.template===option.value" :data-touch-template="option.value" data-key-feedback-own-cue @click="commitTemplate(option.value,$event)">{{option.label}}</button></div></div>
+      <div class="custom-size-sliders" @gp:slider-edit-end="endScale">
+        <Slider :model-value="scaleValue('buttonScale')" require-edit-start data-gp-slider-draft label="按键大小" :min="50" :max="150" :step="5" :accelerate="false" unit="%" :disabled="!scaleAvailable('buttonScale')"
+          @gp:slider-edit-start="beginScale('buttonScale',$event)" @gp:slider-edit-cancel="cancelScaleEvent" @update:model-value="previewScale('buttonScale',$event)" @commit="commitScale('buttonScale',$event)"/>
+        <Slider :model-value="scaleValue('stickScale')" require-edit-start data-gp-slider-draft label="左右摇杆大小" :min="50" :max="150" :step="5" :accelerate="false" unit="%" :disabled="!scaleAvailable('stickScale')"
+          @gp:slider-edit-start="beginScale('stickScale',$event)" @gp:slider-edit-cancel="cancelScaleEvent" @update:model-value="previewScale('stickScale',$event)" @commit="commitScale('stickScale',$event)"/>
+      </div>
+    </section>
     <section class="card custom-layout-card"><div class="custom-layout-actions"><button type="button" class="btn custom-layout-open" :disabled="disabled" data-key-feedback-own-cue @click="adjust">调整触控位置</button><button type="button" class="btn" data-reset-layout :disabled="disabled" data-key-feedback-own-cue @click="resetPositions">重置默认位置</button></div></section>
     <p v-if="error" class="custom-touch-error" role="alert">{{error}}</p>
     <ControllerOutputKeyboard v-if="picker" :action-id="picker.key.keys[0].actionId" :code="picker.key.keys[0].code" :initial-keys="picker.key.keys" :open-feedback="openFeedback" :commit-selection="chooseKeys" @close="picker=null"/>

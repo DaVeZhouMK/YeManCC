@@ -2419,6 +2419,109 @@ async function profileRemovalFeedback(page,input,expected,trigger){
   assert.deepEqual(await sounds(),expected('DefaultOk'),'No close or restore sound on acknowledged removal');
   assert.equal(await writes(),before+1);
 }
+async function customTouchRanges(page,input,expected){
+  await page.evaluate(()=>{window.__customTouchMemory.config.gamepad=true;});
+  await page.locator('[data-touch-mouse-section="custom"]').tap();
+  const button=page.getByRole('slider',{name:'按键大小',exact:true});
+  const stick=page.getByRole('slider',{name:'左右摇杆大小',exact:true});
+  const snapshot=()=>page.evaluate(()=>{
+    const {config,writes}=window.__customTouchMemory;
+    return {button:config.buttonScale,stick:config.stickScale,template:config.template,writes:writes.length};
+  });
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const publish=patch=>page.evaluate(patch=>{
+    const {config}=window.__customTouchMemory;
+    Object.assign(config,patch);
+    window.__emitNativeEvent('customTouch.updated',{ok:true,scope:'global',config:structuredClone(config)});
+  },patch);
+  const late=slider=>slider.evaluate(el=>{
+    el.value='140';el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));
+  });
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  const begin=async control=>{
+    const other=control===stick?button:stick;
+    await other.focus();
+    assert.deepEqual(await input(control===stick?'nav-right':'nav-left'),expected('BasicNav'));
+    assert.ok(await active(control));
+    assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+    assert.deepEqual(await input('nav-right'),expected('SliderUp'));
+  };
+  const idle=()=>page.locator('[data-touch-template="steamdeck"]:enabled').waitFor();
+  await idle();
+
+  await begin(button);
+  assert.equal(await button.inputValue(),'105');
+  assert.deepEqual(await input('back'),[]);
+  assert.equal(await button.inputValue(),'100');
+  await late(button);await idle();
+  assert.deepEqual(await snapshot(),{button:100,stick:100,template:'steamdeck',writes:0},'A late event after B must not save');
+  assert.equal(await button.inputValue(),'100');
+  assert.deepEqual(await sounds(),[]);
+
+  await begin(stick);
+  await clear();await publish({stickScale:80});
+  assert.equal(await stick.inputValue(),'80');
+  await late(stick);await idle();
+  assert.deepEqual(await snapshot(),{button:100,stick:80,template:'steamdeck',writes:0},'A newer field publication must not become the baseline for an old gesture');
+  assert.deepEqual(await sounds(),[]);
+
+  await begin(stick);
+  await publish({template:'ps5'});
+  assert.equal(await stick.inputValue(),'85','Unrelated changes must not erase an admissible draft');
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));await idle();
+  assert.deepEqual(await snapshot(),{button:100,stick:85,template:'ps5',writes:1});
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'A save receipt must not replay the edit cue');
+
+  await clear();await button.scrollIntoViewIfNeeded();
+  const bounds=await button.boundingBox();assert.ok(bounds);
+  await page.touchscreen.tap(bounds.x+bounds.width*.3,bounds.y+bounds.height/2);await idle();
+  const touched=Number(await button.inputValue());assert.ok(touched<100);
+  assert.deepEqual(await snapshot(),{button:touched,stick:85,template:'ps5',writes:2});
+  assert.deepEqual(await sounds(),expected('SliderDown'));
+
+  await begin(stick);
+  await page.evaluate(()=>{
+    const memory=window.__customTouchMemory;
+    window.__customTouchScaleAttempts=0;
+    memory.nextSet=()=>{
+      window.__customTouchScaleAttempts++;
+      memory.config.stickScale=75;
+      return {ok:false,scope:'global',settingsSaved:false,reason:'custom-touch-settings-conflict'};
+    };
+  });
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));await idle();
+  await page.getByRole('alert').filter({hasText:'配置已变化'}).waitFor();
+  assert.equal(await stick.inputValue(),'75');
+  assert.equal(await page.evaluate(()=>window.__customTouchScaleAttempts),1);
+  assert.deepEqual(await snapshot(),{button:touched,stick:75,template:'ps5',writes:2});
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'The refused write must not add an acceptance cue');
+
+  await begin(button);await clear();
+  await page.evaluate(()=>{
+    window.dispatchEvent(new Event('ipc:window.hidden'));
+    window.dispatchEvent(new Event('ipc:window.shown'));
+  });
+  assert.equal(await button.inputValue(),String(touched));await late(button);await idle();
+  assert.deepEqual(await snapshot(),{button:touched,stick:75,template:'ps5',writes:2});
+  assert.deepEqual(await sounds(),[]);
+
+  await begin(stick);await clear();await publish({gamepad:false});
+  assert.ok(await stick.isDisabled());await late(stick);await idle();
+  assert.equal(await stick.inputValue(),'75');
+  assert.deepEqual(await snapshot(),{button:touched,stick:75,template:'ps5',writes:2});
+  assert.deepEqual(await sounds(),[]);
+
+  await publish({gamepad:true});await begin(button);await clear();
+  await page.evaluate(()=>{
+    const state={...window.__uiPowerFixture.state,generation:4,observedNotificationSequence:11,publicationRevision:11};
+    window.__uiPowerFixture.state=state;
+    window.__emitNativeEvent('power.lifecycleChanged',state);
+  });
+  assert.equal(await button.inputValue(),String(touched));await late(button);await idle();
+  assert.deepEqual(await snapshot(),{button:touched,stick:75,template:'ps5',writes:2});
+  assert.deepEqual(await sounds(),[]);
+}
 async function customTouchSwitches(page,input,expected,power){
   const master=page.getByRole('switch',{name:'自定义触摸按键',exact:true});
   const pad=page.getByRole('switch',{name:'触摸手柄按键',exact:true});
@@ -5184,7 +5287,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning']];
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     if(mode==='library-handoff'&&modeFilter!==mode)continue;
@@ -5288,6 +5391,14 @@ try{
         return f.sounds.slice();
       },{action,stamp,keyFeedbackConfirm,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
+      if(route==='/touch-mouse'&&mode==='custom-touch-ranges'){
+        await customTouchRanges(page,input,expected);
+        assert.deepEqual(errors,[]);
+        assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
+        cases.push(name);
+        console.log('PASS '+name);
+        continue;
+      }
       if(route==='/gyro-motion'&&mode==='ranges'){
         await gyroRangeFeedback(page,input,expected);
         assert.deepEqual(errors,[]);
