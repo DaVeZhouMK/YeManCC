@@ -21,7 +21,7 @@ fs.writeFileSync(path.join(dir, 'fixture.cpp'), `
 #include <cstdio>
 namespace ymcc::nativeForeground { enum class Profile { Gpd, Unsupported }; }
 static auto profile = ymcc::nativeForeground::Profile::Gpd;
-static auto nativeForegroundProfile() { return profile; }
+[[maybe_unused]] static auto nativeForegroundProfile() { return profile; }
 static struct { std::string deviceClass; } g_machineIdentity;
 static ymcc::mousePolicy::VirtualTakeover g_desktopMouseTakeover;
 struct NativeDesktopMouseRequest {
@@ -43,6 +43,12 @@ int main() {
         std::fputs("Win5 permits desktop mouse output without a lease\\n", stderr);
         return 1;
     }
+    profile = ymcc::nativeForeground::Profile::Unsupported;
+    if (!nativeDesktopMouseSupported() || nativeDesktopMouseState() != 1 || nativeDesktopMouseClaimOutput()) {
+        std::fputs("Win5 falls back to unisolated output without a physical profile\\n", stderr);
+        return 8;
+    }
+    profile = ymcc::nativeForeground::Profile::Gpd;
     const auto request = std::make_shared<NativeDesktopMouseRequest>();
     request->input = NativeDesktopMouseRequest::kFresh;
     g_nativeDesktopMouseRequest = request;

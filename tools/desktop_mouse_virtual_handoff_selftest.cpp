@@ -97,6 +97,23 @@ static unsigned configReads=0,restoreCalls=0;
 static unsigned desktopProofWakes=0;
 static void nativeDesktopMouseInputChanged(){++desktopProofWakes;}
 static void noteTopology(const NativeDesktopMouseRequest& request){++request.topologyNotice;request.topologyDirty=true;}
+namespace ymcc::controller::deviceStack {
+enum class HidHidePresence {Unknown, NotListed, Listed};
+struct RawBudget {};
+static std::string missingStack,unknownStack;
+static unsigned stackReads=0;
+static bool settleStackOnRead=false;
+[[maybe_unused]] static HidHidePresence readHidHidePresence(const std::string& id,RawBudget&){
+    ++stackReads;
+    if(id==unknownStack)return HidHidePresence::Unknown;
+    if(id!=missingStack)return HidHidePresence::Listed;
+    if(settleStackOnRead){
+        settleStackOnRead=false;missingStack.clear();
+        noteTopology(*g_msiNativeForegroundLease.desktopMouse);
+    }
+    return HidHidePresence::NotListed;
+}
+}
 static std::string restoreReason,newLeaf;
 static std::string secondLeaf;
 static bool alternateXusb=false;
@@ -773,6 +790,48 @@ static void testLiveFilterReadback(){
         lateNotices=0;
     }
 }
+static void testLiveDeviceStack(){
+    using namespace ymcc::controller::deviceStack;
+    const auto setup=[](bool joy,int input){
+        auto request=std::make_shared<NativeDesktopMouseRequest>();
+        if(joy)request->reader=L"JoyXoff.exe";
+        request->input=input;
+        g_msiNativeForegroundLease={request,{"HID","XUSB"},{}};
+        g_nativeDesktopMouseRefreshed.store({});
+        missingStack.clear();unknownStack.clear();stackReads=0;settleStackOnRead=false;
+        observedConfig={};snapshotOk=ownerCurrent=topologyComplete=true;
+        sourceFailed=retireDuringSnapshot=false;restoreCalls=0;restoreReason.clear();
+        return request;
+    };
+    for(bool joy:{false,true}){
+        auto request=setup(joy,0);missingStack="XUSB";
+        need(!nativeDesktopMouseCompleteRefreshLocked()&&!g_nativeDesktopMouseRefreshed.load()&&
+            restoreCalls==1&&restoreReason=="desktop-filter-stack-missing",
+            "hidden list plus refresh cannot admit a root whose stack lacks HidHide");
+        request=setup(joy,0);unknownStack="HID";
+        need(!nativeDesktopMouseCompleteRefreshLocked()&&!g_nativeDesktopMouseRefreshed.load()&&
+            restoreCalls==1&&restoreReason=="desktop-filter-stack-unverified",
+            "an unreadable current HID stack cannot admit desktop output");
+        request=setup(joy,0);missingStack="XUSB";settleStackOnRead=true;
+        need(nativeDesktopMouseCompleteRefreshLocked()&&g_nativeDesktopMouseRefreshed.load()==request&&
+            stackReads==3&&!restoreCalls&&request->startupTopologyReady(),
+            "a device event superseding the stack snapshot permits one startup reread");
+        request=setup(joy,NativeDesktopMouseRequest::kOutputClaimed);
+        nativeDesktopMouseRecheckTopologyLocked(false);
+        need(!stackReads&&!restoreCalls,"no stack read without a device event");
+        noteTopology(*request);missingStack="HID";settleStackOnRead=true;
+        nativeDesktopMouseRecheckTopologyLocked(true);
+        need(!stackReads&&!restoreCalls&&request->topologyDirty,"suspend leaves stack proof to the existing lifecycle");
+        nativeDesktopMouseRecheckTopologyLocked(false);
+        need(stackReads==4&&!restoreCalls&&request->startupTopologyReady(),
+            "a superseded negative stack read does not interrupt either running provider");
+        noteTopology(*request);missingStack="HID";
+        nativeDesktopMouseRecheckTopologyLocked(false);
+        need(restoreCalls==1&&sourceFailed&&restoreReason=="desktop-filter-stack-missing",
+            "a stable live stack failure requests provider stop and existing return");
+    }
+    (void)setup(false,0);
+}
 static void testClaimOutput(){
     for(const bool joy:{false,true}){
         auto request=std::make_shared<NativeDesktopMouseRequest>();
@@ -862,6 +921,7 @@ int main(){try{
     testRelease(false,false);testRelease(true,true);testRefreshReadback();testLightChoice();
     testClaimOutput();
     testLiveFilterReadback();
+    testLiveDeviceStack();
     testDesktopProofDeadline();testRenewalRouting(false);testRenewalRouting(true);
     testDesktopProviderGameBoundary();
     testFocusEventStillFencesEnable();

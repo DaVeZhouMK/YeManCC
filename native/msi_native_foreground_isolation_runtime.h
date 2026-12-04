@@ -10,6 +10,7 @@
 #include <memory>
 #include "msi_focus_visibility_evidence_20261012_fa1322.h"
 #include "controller_isolation_hid_permit.h"
+#include "controller_device_stack_evidence.h"
 
 // All physical work uses the EXISTING serialized lifecycle owner. Window,
 // source and power events only enqueue; no steady-state discovery/poller.
@@ -628,10 +629,9 @@ static void msiNativeForegroundResumeAfterLightDecision() {
         msiNativeForegroundQueue();
 }
 static bool nativeDesktopMouseSupported() noexcept {
-    // Win5 desktop providers must acquire the physical isolation lease; a
-    // stale trial environment variable must not enable unisolated output.
-    if(g_machineIdentity.deviceClass!="HandheldCompanion.Devices.GPDWin5")return false;
-    return nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd;
+    // A known Win5 always requires a lease. The profile is checked when
+    // acquiring it; an unavailable profile must never allow ordinary output.
+    return g_machineIdentity.deviceClass=="HandheldCompanion.Devices.GPDWin5";
 }
 static void nativeDesktopMouseSetRequest(std::shared_ptr<const NativeDesktopMouseRequest> request) noexcept {
     const auto previous=g_nativeDesktopMouseRequest.exchange(request,std::memory_order_acq_rel);
@@ -940,7 +940,7 @@ static ymcc::msi::NativeForegroundFacts msiNativeForegroundFacts(
         const auto input=mouse?mouse->input.load(std::memory_order_acquire):-1;
         // Source loss revokes output immediately, but an ordinary return must
         // wait for the provider to release it. Suspend/exit still force return.
-        f.uiOwned=!f.uiOwned && mouse && nativeDesktopMouseSupported() &&
+        f.uiOwned=!f.uiOwned && mouse && nativeDesktopMouseSupported() && nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd &&
             (!lease.active || lease.desktopMouse==mouse) && nativeDesktopMouseRequestCurrent(*mouse) &&
             ((lease.active && (input>0 || ymcc::mousePolicy::exclusiveProviderStopping(input))) ||
              (input==0 && nativeDesktopMouseRequestMatches(*mouse)));
@@ -2393,9 +2393,9 @@ static bool msiNativeForegroundReadyWorkAdmitted(const MsiNativeForegroundReadyW
 }
 // Reuse the refresh inventory without changing its plan. An incomplete
 // inventory is not proof that the planned paths still cover the source.
-static std::optional<std::string> nativeDesktopMouseNewLeafLocked(std::optional<NativeForegroundRefreshTarget>* late=nullptr) {
+static std::optional<std::string> nativeDesktopMouseNewLeafLocked(std::vector<NativeForegroundRefreshTarget>& targets,
+        std::optional<NativeForegroundRefreshTarget>* late=nullptr) {
     const auto& lease=g_msiNativeForegroundLease;
-    std::vector<NativeForegroundRefreshTarget> targets;
     unsigned xusbCount=0;
     if(!nativeForegroundBuildLeafPlan(lease.root,targets,xusbCount))return std::nullopt;
     if(late)late->reset();
@@ -2412,6 +2412,19 @@ static std::optional<std::string> nativeDesktopMouseNewLeafLocked(std::optional<
             *late=target;
     }
     return firstNew;
+}
+// A hidden-list entry does not attach HidHide to a refreshed node. Read only
+// the current game targets, never obsolete HID IDs left in the return journal.
+// A listed stack is necessary here, not proof of external input suppression.
+static const char* nativeDesktopMouseFilterStackFailure(const std::vector<NativeForegroundRefreshTarget>& targets) {
+    using namespace ymcc::controller::deviceStack;
+    RawBudget budget;
+    for(const auto& target:targets){
+        const auto presence=readHidHidePresence(target.source.deviceInstanceId,budget);
+        if(presence==HidHidePresence::NotListed)return "desktop-filter-stack-missing";
+        if(presence!=HidHidePresence::Listed)return "desktop-filter-stack-unverified";
+    }
+    return nullptr;
 }
 static const char* nativeDesktopMouseVisibilityFailureLocked(const NativeDesktopMouseRequest& request,bool afterRefresh,
         HidHideVisibilitySnapshot* verified=nullptr) {
@@ -2485,8 +2498,10 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
         HidHideVisibilitySnapshot verified;
         failure=nativeDesktopMouseVisibilityFailureLocked(*request,true,&verified);
         std::optional<NativeForegroundRefreshTarget> late;
-        auto leaf=failure?std::nullopt:nativeDesktopMouseNewLeafLocked(&late);
+        std::vector<NativeForegroundRefreshTarget> targets;
+        auto leaf=failure?std::nullopt:nativeDesktopMouseNewLeafLocked(targets,&late);
         if(!failure && !leaf)failure="desktop-refresh-topology-unverified";
+        if(leaf && leaf->empty())failure=nativeDesktopMouseFilterStackFailure(targets);
         // A newer notice supersedes both positive and negative observations.
         if(notice!=request->topologyNotice.load(std::memory_order_acquire) ||
            request->topologyDirty.load(std::memory_order_acquire)){
@@ -2522,10 +2537,17 @@ static void nativeDesktopMouseRecheckTopologyLocked(bool suspendPending) {
        !request->topologyDirty.exchange(false,std::memory_order_acq_rel))return;
     for(unsigned pass=0;pass<2;++pass){
         const auto notice=request->topologyNotice.load(std::memory_order_acquire);
-        auto leaf=nativeDesktopMouseNewLeafLocked();
+        std::vector<NativeForegroundRefreshTarget> targets;
+        auto leaf=nativeDesktopMouseNewLeafLocked(targets);
         if(!msiNativeForegroundLeaseCurrent())return;
         const char* reason=!leaf?"desktop-topology-unverified":!leaf->empty()?"desktop-new-game-interface":
             nativeDesktopMouseVisibilityFailureLocked(*request,false);
+        if(!reason && msiNativeForegroundLeaseCurrent() && !g_sleepPowerDispatch.pendingSuspend())
+            reason=nativeDesktopMouseFilterStackFailure(targets);
+        if(g_sleepPowerDispatch.pendingSuspend()){
+            request->topologyDirty.store(true,std::memory_order_release);
+            return;
+        }
         if(!msiNativeForegroundLeaseCurrent())return;
         if(!reason){
             const auto previous=request->topologyChecked.exchange(notice,std::memory_order_acq_rel);
