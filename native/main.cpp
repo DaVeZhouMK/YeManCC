@@ -69642,7 +69642,7 @@ static bool g_desktopMouseProfileLoaded=false;
 static ymcc::mousePolicy::Context g_desktopMouseContext;
 static ymcc::sleeppower::SharedPowerV1 g_desktopMousePower;
 static ymcc::sleeppower::RevocationMirrors::Registration g_desktopMousePowerCancellation;
-static bool g_desktopMouseReleaseOwed=false; // policy worker, then exit after join
+static std::atomic<bool> g_desktopMouseReleaseOwed{false}; // written by the provider owner
 static std::atomic<std::uint64_t> g_desktopMouseArmedAt{0};
 static bool g_desktopMouseInputActive=false; // policy worker
 static bool g_desktopMouseOwnsJoyHandoff=false; // provider operation mutex
@@ -70234,7 +70234,7 @@ static json mouseModeStateLocked() {
     if(backend=="ymcc"&&desktopMousePhysicalDeck()){
         auto r=desktopMouseDeckRejection();r["ok"]=true;r["provider"]="ymcc";r["on"]=false;r["stateKnown"]=true;r["controlAllowed"]=false;return r;
     }
-    const bool virtualBlocked=backend=="ymcc"&&g_desktopMouseVirtualOwner.load(std::memory_order_acquire);
+    const bool virtualBlocked=g_desktopMouseVirtualOwner.load(std::memory_order_acquire);
     const bool nativeOn=g_desktopMouseFeeding.load(std::memory_order_acquire);
     const auto joy=ymcc::mouseProcess::observe(JOYXOFF_EXE);
     return {{"ok", true}, {"backend", backend},
@@ -70242,7 +70242,7 @@ static json mouseModeStateLocked() {
         {"on", backend=="ymcc"?nativeOn&&!virtualBlocked:joy.running}, {"joyxoffOn", joy.running},
         {"ymccOn",nativeOn},{"ymccAvailable",!desktopMousePhysicalDeck()},
         {"joyxoffAvailable", fspath::exists(JOYXOFF_EXE)},
-        {"stateKnown", (backend=="ymcc"||joy.known)&&!g_legacyGamebarMouseRetirement.load()},
+        {"stateKnown", (backend=="ymcc"||joy.known)&&!g_legacyGamebarMouseRetirement.load()&&!g_desktopMouseReleaseOwed.load()},
         {"mappingVerified", false},
         {"verification", backend=="joyxoff"&&joy.running ? "process-liveness" : "backend-state"}};
 }
@@ -70474,7 +70474,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
             {"controlAllowed",true},{"mutated",false},{"reason","foreground_changed"},
             {"error","前台或鼠标策略已变化，本次尚未提交的操作已取消。"}};
     };
-    if (!requestCurrent()||(enabled&&backend=="ymcc"&&g_desktopMouseVirtualOwner.load(std::memory_order_acquire)))return requestRetired();
+    if (!requestCurrent()||(enabled&&g_desktopMouseVirtualOwner.load(std::memory_order_acquire)))return requestRetired();
     auto failure = [&](const char* reason, const std::string& message) {
         json state = mouseModeStateLocked();
         state["ok"] = false; state["reason"] = reason; state["error"] = message;
@@ -70506,6 +70506,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
     }
     g_desktopMouseOwnsJoyHandoff=false;
     if (enabled) {
+        if (g_desktopMouseVirtualOwner.load(std::memory_order_acquire))return requestRetired();
         if (stillValid && !stillValid()) return failure("foreground_changed", "前台已变化，本次开启已取消。");
         if (mouseModeSteamDeckBlocked()) return mouseModeSteamDeckState(true);
         if (backend == "joyxoff") {
@@ -70537,7 +70538,8 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
     // A target may change while a bounded process/service operation is in
     // flight. Withdraw the just-issued enable before returning its receipt.
     const bool targetChanged = mouseModeSteamDeckBlocked();
-    const bool foregroundChanged = enabled && stillValid && !stillValid();
+    const bool foregroundChanged = enabled && (g_desktopMouseVirtualOwner.load(std::memory_order_acquire) ||
+        (stillValid && !stillValid()));
     if (enabled && (targetChanged || foregroundChanged)) {
         bool withdrawn = false;
         if (backend == "joyxoff") withdrawn = ymcc::mouseProcess::set(JOYXOFF_EXE, false, &ymcc::processEfficiency::createProcess).ok;
@@ -70546,12 +70548,12 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
         state["ok"] = false;
         state["reason"] = foregroundChanged ? (withdrawn ? "foreground_changed" : "foreground_cleanup_failed") : withdrawn ? "steamdeck_target_changed" : "steamdeck_cleanup_failed";
         state["on"] = !withdrawn;
-        if (!withdrawn) state["error"] = "目标已切换为 SteamDeck，但原鼠标后端关闭未确认。";
+        if (!withdrawn) state["error"] = "输入归属已变化，但原鼠标后端关闭未确认。";
         return state;
     }
     auto state = mouseModeStateLocked();
     const bool actual = backend == "joyxoff" ? state.value("joyxoffOn", false) : state.value("ymccOn", false);
-    if (!state.value("controlAllowed", false) || !state.value("stateKnown", false) ||
+    if ((enabled && !state.value("controlAllowed", false)) || !state.value("stateKnown", false) ||
         (enabled ? !actual : state.value("on", true))) {
         // Preserve the final observation that failed confirmation, including
         // UNKNOWN. A second read could both rescan and conceal that evidence.
@@ -71295,8 +71297,8 @@ static bool desktopMouseStartMenuSurface(const std::wstring& image,bool windowsS
 static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     using namespace ymcc::mousePolicy;
     const bool desktopOnly=mouseModeSelectedBackend()=="ymcc";
-    if(desktopOnly&&g_desktopMouseVirtualOwner.load(std::memory_order_acquire)){
-        Context context;context.desktopOnly=true;context.virtualController=true;
+    if(g_desktopMouseVirtualOwner.load(std::memory_order_acquire)){
+        Context context;context.desktopOnly=desktopOnly;context.virtualController=true;
         context.steam=mouseModeSteamDeckBlocked();return context;
     }
     const auto epochAtStart=g_desktopMouseBoundary.load(std::memory_order_acquire);

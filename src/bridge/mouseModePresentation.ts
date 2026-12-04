@@ -15,6 +15,7 @@ export function mouseModeText(s:MouseModePresentation|null):{title:string;detail
  if(s.backend==='ymcc'&&s.ymccAvailable===false)return {title:'YMCC 鼠标不可用',detail:'Steam Deck 真机',icon:'gamepad'};
  if(s.pending)return {title:'正在切换',detail:{auto:'自动',on:'开启',off:'关闭'}[s.mode],icon:'mouse'};
  if(!s.ok||!s.stateKnown)return {title:'状态待确认',detail:s.error||'模拟鼠标',icon:'warning'};
+ if(s.desktopVirtualBlocked&&s.on)return {title:'等待鼠标停止',detail:'虚拟手柄占用输入',icon:'warning'};
  if(s.desktopVirtualBlocked)return s.mode==='off'?{title:'已关闭',detail:'虚拟手柄占用输入',icon:'gamepad'}:{title:'手柄模式',detail:'虚拟手柄占用输入 · 已暂停',icon:'gamepad'};
  if(s.on)return {title:'鼠标模式',detail:(s.mode==='on'?'手动开启':'自动 · 桌面')+(s.verification==='process-liveness'?' · 映射待确认':''),icon:'mouse'};
  if(s.mode!=='off'&&s.scene==='ymcc')return {title:'手柄模式',detail:(s.mode==='on'?'开启挡暂停':'自动暂停')+' · YMCC',icon:'gamepad'};
