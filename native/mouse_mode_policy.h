@@ -40,15 +40,20 @@ struct Context {
  bool desktopOnly=false,powerReady=true,physicalDeck=false,gameRunning=false,pointerOnly=false,explorer=false;
  std::uint64_t desktopBoundary=0,desktopInventory=0,desktopSafety=0,desktopDeckToken=0;
  bool desktopDeckKnown=true;
- bool desktopFocusPending=false;
+ bool foregroundPending=false;
  std::uint64_t desktopFocusEpoch=0;
  bool operator==(const Context&)const=default;
 };
 struct Decision {bool on=false;const char* scene="unknown";const char* reason="foreground_unconfirmed";};
+inline bool awaitForeground(Mode m,const Context& c){
+ return m!=Mode::Off&&c.foregroundPending&&!c.steam&&!c.ymcc&&c.powerReady&&
+  !c.physicalDeck&&c.desktopDeckKnown&&!c.game&&!c.gameRunning&&!c.emulator&&!c.gameLibrary;
+}
 inline Decision decide(Mode m,const Context& c){
  if(c.steam)return {false,"steam","steamdeck_managed"};
  if(m==Mode::Off)return {false,"off","manual_off"};
  if(c.ymcc)return {false,"ymcc","ymcc_foreground_paused"};
+ if(m==Mode::Auto&&!c.powerReady)return {false,"unknown","power_not_ready"};
  if(c.desktopOnly){
   if(c.physicalDeck)return {false,"steam","physical_steamdeck"};
   if(!c.powerReady)return {false,"unknown","power_not_ready"};
@@ -59,6 +64,12 @@ inline Decision decide(Mode m,const Context& c){
   if(!c.identityKnown||!c.classificationKnown)return {false,"unknown","game_classification_unconfirmed"};
   // An empty inventory does not classify a newly launched foreground app.
   if(!c.desktop)return {false,"non-desktop","desktop_surface_required"};
+ }
+ if(c.foregroundPending){
+  if(c.game||c.gameRunning)return {false,"game","game_foreground"};
+  if(c.emulator)return {false,"emulator","emulator_foreground"};
+  if(c.gameLibrary)return {false,"game-library","game_library_foreground"};
+  return {false,"unknown","foreground_unconfirmed"};
  }
  if(!c.window)return {false,"unknown","foreground_unconfirmed"};
  if(!c.customRulesKnown)return {false,"unknown","mouse_rules_unavailable"};
@@ -146,14 +157,17 @@ class Runtime {
   const auto clearRelease=[&]{releasePending=false;releaseDelay=ReleaseRetryInitialMs;releaseReceipt=Json::object();};
    const auto clearMigration=[&]{migrationRetries=0;migrationDue={};};
   std::chrono::steady_clock::time_point unknownSince{};
+   auto focusDue=std::chrono::steady_clock::time_point::max();bool focusExpired=false;
   auto nextPeriodic=std::chrono::steady_clock::now()+std::chrono::seconds(1);
   while(!stopping.load()){
    bool sampleOnly=false;
-   const auto waitDeadline=deps.desktopDeadline?std::min(nextPeriodic,deps.desktopDeadline()):nextPeriodic;
+    const auto pendingDeadline=focusExpired?nextPeriodic:std::min(nextPeriodic,focusDue);
+    const auto waitDeadline=deps.desktopDeadline?std::min(pendingDeadline,deps.desktopDeadline()):pendingDeadline;
    {std::unique_lock lock(mx);cv.wait_until(lock,waitDeadline,[&]{return dirty||sample||stopping.load();});
     const auto now=std::chrono::steady_clock::now();
-    const bool desktopTimedOut=waitDeadline<nextPeriodic&&now>=waitDeadline;
-    sampleOnly=(sample||desktopTimedOut)&&!dirty&&now<nextPeriodic;sample=false;dirty=false;
+     const bool desktopTimedOut=waitDeadline<pendingDeadline&&now>=waitDeadline;
+     const bool focusTimedOut=!focusExpired&&now>=focusDue;
+     sampleOnly=(sample||desktopTimedOut)&&!dirty&&!focusTimedOut&&now<nextPeriodic;sample=false;dirty=false;
     if(!sampleOnly)nextPeriodic=now+std::chrono::seconds(1);}
    if(stopping.load())break;
    if(deps.desktopSample)deps.desktopSample();
@@ -166,12 +180,21 @@ class Runtime {
     if(guard&&guard->expired.load()){settled=revision.load();cv.notify_all();continue;}
    }
    const auto context=deps.observe();
-   // Let input sampling and its deadline run while the foreground observer
-   // is pending. A force/boot request is still evaluated on the next verdict.
-   if(m!=Mode::Off&&context.desktopOnly&&context.desktopFocusPending)continue;
+    // Keep the current provider while focus is unresolved. Repeated focus
+    // events cannot renew the grace, and a provider switch cannot inherit it.
+    if(awaitForeground(m,context)){
+     unknownSince={};
+     const auto now=std::chrono::steady_clock::now();
+     if(focusDue==std::chrono::steady_clock::time_point::max())focusDue=now+std::chrono::milliseconds(ForegroundTransientGraceMs);
+     const auto backend=confirmedState.value("backend",std::string{});
+     const bool handoff=!backend.empty()&&((backend=="ymcc")!=context.desktopOnly);
+     focusExpired=now>=focusDue;
+     if(!handoff&&!focusExpired)continue;
+    }else {focusDue=std::chrono::steady_clock::time_point::max();focusExpired=false;}
    // Legacy providers retain their existing activation grace. YMCC can use it
    // only after retiring output, to avoid clearing the pointer continuation.
-   const bool nullForeground=m!=Mode::Off&&!context.window&&!context.steam&&(!first||focusRetry);
+    const bool nullForeground=m!=Mode::Off&&!context.foregroundPending&&!context.window&&!context.steam&&!context.ymcc&&
+      context.powerReady&&(!first||focusRetry);
    const bool retiredDesktop=nullForeground&&context.desktopOnly&&!context.ymcc&&context.powerReady&&
      !context.physicalDeck&&context.desktopDeckKnown&&!context.gameRunning&&!context.game&&
      !guard&&!forced.load()&&(focusRetry||confirmedState.value("on",false))&&confirmedState.value("backend",std::string{})=="ymcc"&&
@@ -282,7 +305,7 @@ class Runtime {
    if(!publishedEpoch){first=true;wake();continue;}
    // An OFF receipt while waiting for desktop ownership is not a completed
    // guarded enable. Revalidate that request when the async proof arrives.
-   if(guard&&context.desktopDeckKnown&&confirmedReceipt(result)){
+    if(guard&&context.desktopDeckKnown&&!context.foregroundPending&&confirmedReceipt(result)){
     std::lock_guard lock(mx);
     if(requestGuard==guard)requestGuard.reset();
    }

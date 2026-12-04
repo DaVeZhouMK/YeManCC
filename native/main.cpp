@@ -69581,9 +69581,13 @@ struct DesktopMouseFocusIdentity {
     std::uint64_t epoch=0,boundary=0;
     HWND window=nullptr;
     DWORD pid=0;
+    bool desktopOnly=false;
+    ymcc::mousePolicy::Mode mode=ymcc::mousePolicy::Mode::Off;
     ymcc::mousePolicy::Context context;
 };
 static std::atomic<std::shared_ptr<const DesktopMouseFocusIdentity>> g_desktopMouseFocusIdentity;
+// Independent of the IPC pool: an IPC worker can be waiting for this result.
+static ymcc::steamsession::ListenerExecutor g_mouseFocusReads;
 static std::optional<ULONGLONG> g_desktopMousePendingFocusSince; // policy worker
 static_assert(std::atomic<ymcc::desktopMouse::StickInterest>::is_always_lock_free);
 static std::atomic<ymcc::desktopMouse::StickInterest> g_desktopMouseStickInterest{};
@@ -69633,8 +69637,8 @@ static void desktopMouseFocusBoundary() noexcept {
 }
 
 static void desktopMouseNoteForeground() noexcept {
-    if(!g_desktopMouseBackendSelected.load(std::memory_order_relaxed)||
-       g_mousePolicyMode.load(std::memory_order_relaxed)==0)return;
+    const auto mode=g_mousePolicyMode.load(std::memory_order_relaxed);
+    if(mode!=1&&(mode!=2||!g_desktopMouseBackendSelected.load(std::memory_order_relaxed)))return;
     g_desktopMouseFocusEpoch.fetch_add(1,std::memory_order_release);
 }
 
@@ -69646,7 +69650,7 @@ static void desktopMouseBoundary() noexcept {
 static void desktopMouseSummonBoundary() noexcept {
     g_desktopMouseSummonUntil.store(GetTickCount64()+1200,std::memory_order_release);
     desktopMouseBoundary();
-    if(g_desktopMouseFeeding.load(std::memory_order_acquire))g_mousePolicy.wake();
+    if(g_desktopMouseFeeding.load(std::memory_order_acquire)||g_mousePolicyMode.load(std::memory_order_acquire)==1)g_mousePolicy.wake();
 }
 
 static std::uint64_t desktopMouseMotionTime() noexcept {
@@ -70108,9 +70112,10 @@ static bool desktopMouseCanBridgeFocus(ULONGLONG now) {
 // Runs only on the policy worker, including readbacks during provider apply.
 // Retire output on a settled negative verdict before provider IO or cleanup.
 static void desktopMouseObserveFocusVerdict(const ymcc::mousePolicy::Context& c) {
-    if(!c.desktopFocusEpoch||c.desktopFocusPending||!g_desktopMouseFeeding.load(std::memory_order_acquire)||
+    const auto mode=g_mousePolicy.current();
+    if(!c.desktopFocusEpoch||ymcc::mousePolicy::awaitForeground(mode,c)||!g_desktopMouseFeeding.load(std::memory_order_acquire)||
        !desktopMouseFocusCurrent(c)||c.desktopBoundary!=g_desktopMouseBoundary.load(std::memory_order_acquire))return;
-    if(!ymcc::mousePolicy::decide(g_mousePolicy.current(),c).on)desktopMouseDisarm();
+    if(!ymcc::mousePolicy::decide(mode,c).on)desktopMouseDisarm();
 }
 
 static bool desktopMouseFocusGap(const ymcc::mousePolicy::Context& previous) {
@@ -71235,6 +71240,7 @@ static json mousePolicySet(const std::string& mode,bool cycle=false,const std::f
         if(selected==Mode::Off)desktopMouseBoundary();
         const int nextMode=selected==Mode::Auto?1:selected==Mode::On?2:0;
         const int oldMode=g_mousePolicyMode.exchange(nextMode,std::memory_order_acq_rel);
+        if(oldMode!=nextMode)g_desktopMouseFocusEpoch.fetch_add(1,std::memory_order_release);
         if((oldMode==0)!=(nextMode==0))desktopMouseScheduleCursorHook();
         if(!bootContext)summonSave();wanted=g_mousePolicy.request(selected,stillValid);
     }
@@ -71288,6 +71294,7 @@ static void mousePolicyLogContext(const json& state) noexcept {
 }
 static void mousePolicyStart() {
     if(g_mousePolicyStarted)return;g_mousePolicyStarted=true;
+    g_mouseFocusReads.resume();
     g_mousePolicy.start({[]{return mouseModeObserveForeground();},
       [](bool on,const std::function<bool()>& valid){return mouseModeApplyState(on,valid);},
       []{return mousePolicyRelease();},
@@ -71313,7 +71320,9 @@ static void mousePolicyStop() {
     g_desktopMouseCursorHookWindow.store(nullptr,std::memory_order_release);
     desktopMouseReconcileCursorHook();
     if(g_mouseForegroundHook){UnhookWinEvent(g_mouseForegroundHook);g_mouseForegroundHook=nullptr;}
-    if(!g_mousePolicyStarted)return;g_mousePolicyStarted=false;g_mousePolicy.stop();
+    if(!g_mousePolicyStarted)return;g_mousePolicyStarted=false;
+    g_desktopMouseFocusEpoch.fetch_add(1,std::memory_order_release);
+    g_mouseFocusReads.suspend();g_mousePolicy.stop();
     const auto release=mousePolicyRelease();appendNativeLifecycleLog("mouse-mode-exit-release",release);
 }
 
@@ -71892,53 +71901,46 @@ static bool desktopMouseStartMenuSurface(const std::wstring& image,bool windowsS
     return startMenuPointerSurface(image,windowsShell,programFiles,programFilesX86);
 }
 
-static ymcc::mousePolicy::Context desktopMouseObserveIdentity(std::uint64_t epoch,std::uint64_t boundary) {
-    using ymcc::mousePolicy::Context;
+static ymcc::mousePolicy::Context desktopMouseObserveIdentity(std::uint64_t epoch,std::uint64_t boundary,
+    bool desktopOnly,ymcc::mousePolicy::Mode mode) {
+    using namespace ymcc::mousePolicy;
     const HWND window=GetForegroundWindow();
     Context pending;
-    pending.desktopFocusPending=true;
+    pending.foregroundPending=true;
     pending.window=reinterpret_cast<std::uintptr_t>(window);
     if(!window){
-        pending.desktopFocusPending=g_desktopMouseFeeding.load(std::memory_order_acquire);
+        pending.foregroundPending=mode==Mode::Auto||g_desktopMouseFeeding.load(std::memory_order_acquire);
         return pending;
     }
     DWORD pid=0;
     if(!GetWindowThreadProcessId(window,&pid)||!pid)return pending;
     pending.pid=pid;
     if(pid==GetCurrentProcessId()){
-        pending.ymcc=true;pending.desktopFocusPending=false;return pending;
+        pending.ymcc=true;pending.foregroundPending=false;return pending;
     }
     const auto cached=g_desktopMouseFocusIdentity.load(std::memory_order_acquire);
-    if(cached&&cached->epoch==epoch&&cached->boundary==boundary&&cached->window==window&&cached->pid==pid){
-        if(!cached->context.identityKnown&&!cached->context.ymcc&&g_desktopMouseFeeding.load(std::memory_order_acquire))return pending;
+    if(cached&&cached->epoch==epoch&&cached->boundary==boundary&&cached->window==window&&cached->pid==pid&&
+        cached->desktopOnly==desktopOnly&&cached->mode==mode){
+        if(!cached->context.identityKnown&&!cached->context.ymcc&&
+            (mode==Mode::Auto||g_desktopMouseFeeding.load(std::memory_order_acquire)))return pending;
         return cached->context;
     }
-    static std::atomic<bool> inFlight{false};
-    if(!inFlight.exchange(true,std::memory_order_acq_rel)){
-        if(!poolTrySubmitExisting([epoch,boundary,window,pid]{
-            const auto current=[&]{
-                DWORD livePid=0;
-                return g_desktopMouseFocusEpoch.load(std::memory_order_acquire)==epoch&&
+    g_mouseFocusReads.post([epoch,boundary,window,pid,desktopOnly,mode]{
+        const auto current=[&]{
+            DWORD livePid=0;
+            return g_desktopMouseFocusEpoch.load(std::memory_order_acquire)==epoch&&
                 g_desktopMouseBoundary.load(std::memory_order_acquire)==boundary&&
-                g_desktopMouseBackendSelected.load(std::memory_order_acquire)&&
-                g_mousePolicyMode.load(std::memory_order_acquire)!=0&&GetForegroundWindow()==window&&
+                g_desktopMouseBackendSelected.load(std::memory_order_acquire)==desktopOnly&&
+                g_mousePolicy.current()==mode&&GetForegroundWindow()==window&&
                 GetWindowThreadProcessId(window,&livePid)&&livePid==pid;
-            };
-            bool notify=false;
-            try {
-                if(current()){
-                    ymcc::mousePolicy::ForegroundObserver observer;
-                    auto context=observer.observe(false);
-                    if(current()&&(!context.window||(context.window==reinterpret_cast<std::uintptr_t>(window)&&context.pid==pid)))
-                        g_desktopMouseFocusIdentity.store(std::make_shared<const DesktopMouseFocusIdentity>(
-                            DesktopMouseFocusIdentity{epoch,boundary,window,pid,std::move(context)}),std::memory_order_release);
-                }
-                notify=true;
-            }catch(...){ /* The existing policy tick can retry a failed observation. */ }
-            inFlight.store(false,std::memory_order_release);
-            if(notify)g_mousePolicy.wake();
-        }))inFlight.store(false,std::memory_order_release);
-    }
+        };
+        if(!current())return;
+        ForegroundObserver observer;
+        auto context=observer.observe(false);
+        if(current()&&(!context.window||(context.window==reinterpret_cast<std::uintptr_t>(window)&&context.pid==pid)))
+            g_desktopMouseFocusIdentity.store(std::make_shared<const DesktopMouseFocusIdentity>(
+                DesktopMouseFocusIdentity{epoch,boundary,window,pid,desktopOnly,mode,std::move(context)}),std::memory_order_release);
+    },[]{g_mousePolicy.wake();});
     return pending;
 }
 
@@ -71946,7 +71948,8 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     using namespace ymcc::mousePolicy;
     using ymcc::desktopMouse::DeckState;
     const bool desktopOnly=g_desktopMouseBackendSelected.load(std::memory_order_acquire);
-    const bool enabled=g_mousePolicy.current()!=Mode::Off;
+    const auto mode=g_mousePolicy.current();
+    const bool enabled=mode!=Mode::Off,automatic=mode==Mode::Auto;
     // OFF needs ownership for cleanup, not the epochs that authorize output.
     if(desktopOnly&&!enabled){
         auto context=observeForeground(mouseModeSteamDeckBlocked(),false);
@@ -71958,16 +71961,31 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     const auto focusAtStart=g_desktopMouseFocusEpoch.load(std::memory_order_acquire);
     const bool physicalDeck=desktopOnly&&desktopMousePhysicalDeck();
     ymcc::sleeppower::SharedPowerV1 desktopPower;
-    const bool powerReady=!desktopOnly||!enabled||captureSharedPowerLifecycle(desktopPower);
+    const bool powerReady=!(desktopOnly||automatic)||!enabled||captureSharedPowerLifecycle(desktopPower);
     // OFF keeps its existing explicit provider observation and cleanup.
     std::uint64_t deckToken=0;
     const auto deck=desktopOnly&&enabled&&powerReady?
         g_desktopMouseDeckProof.state(GetTickCount64(),desktopMouseDeckPower(desktopPower),&deckToken):DeckState::Unknown;
     if(desktopOnly&&enabled&&!physicalDeck&&powerReady)desktopMouseRefreshDeckProof(desktopPower);
-    const bool summon=desktopOnly&&GetTickCount64()<g_desktopMouseSummonUntil.load(std::memory_order_acquire);
-    auto context=desktopOnly&&enabled&&!physicalDeck&&!summon&&powerReady&&deck==DeckState::Clear?
-        desktopMouseObserveIdentity(focusAtStart,epochAtStart):
-        observeForeground(desktopOnly&&enabled?deck==DeckState::Owned:mouseModeSteamDeckBlocked(),enabled&&!desktopOnly);
+    const bool summon=(desktopOnly||automatic)&&GetTickCount64()<g_desktopMouseSummonUntil.load(std::memory_order_acquire);
+    const bool steam=desktopOnly&&enabled?deck==DeckState::Owned:mouseModeSteamDeckBlocked();
+    const bool async=(desktopOnly||automatic)&&enabled&&!physicalDeck&&!summon&&powerReady&&!steam&&(!desktopOnly||deck==DeckState::Clear);
+    auto context=async?desktopMouseObserveIdentity(focusAtStart,epochAtStart,desktopOnly,mode):
+        observeForeground(steam,enabled&&!desktopOnly&&!automatic);
+    context.powerReady=powerReady;
+    if(summon)context.ymcc=true;
+    if(async){context.desktopBoundary=epochAtStart;context.desktopFocusEpoch=focusAtStart;}
+    const auto target=g_gameValveObservation.load(std::memory_order_acquire);
+    if(automatic&&!desktopOnly&&context.foregroundPending&&context.pid&&target&&target->game.pid==context.pid){
+        const auto now=GetTickCount64();
+        // A matching fresh selected game can only revoke the grace. Admission
+        // still needs the normal PID/birth/path and mouse rule classification.
+        context.game=target->generation&&target->game.processCreated&&
+            target->discoveryState==NativeGameDiscoveryState::Complete&&target->qualificationObservedAt&&
+            now>=target->qualificationObservedAt&&now-target->qualificationObservedAt<DesktopGameProofMaxAgeMs&&
+            target->rulesEpoch==g_gameRulesEpoch.load(std::memory_order_acquire)&&
+            desktopMouseForegroundCurrent(context);
+    }
     if(desktopOnly){
         context.desktopOnly=true;
         context.desktopDeckKnown=!enabled||deck!=DeckState::Unknown;
@@ -71977,8 +71995,7 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
         context.desktopSafety=safetyAtStart;
         context.desktopInventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
         context.physicalDeck=physicalDeck;
-        context.powerReady=powerReady;
-        if(summon)context.ymcc=true;
+        context.gameRunning=target&&target->game.pid!=0;
     }
     if(context.steam||context.ymcc||!context.identityKnown||g_mousePolicy.current()==Mode::Off){
         if(desktopOnly)desktopMouseObserveFocusVerdict(context);
@@ -71987,19 +72004,29 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     const auto image=lower(U2W(context.foregroundImage));
     context=applyAutoOverrides(context,image,g_mouseAutoRules.load(std::memory_order_acquire)->overrides);
     GameContextRules rules;
-    const auto target=g_gameValveObservation.load(std::memory_order_acquire);
     rules.observation=target?nativeGameDiscoveryStateName(target->discoveryState):"unavailable";
     if(target&&target->generation!=0){
         // Positive game identity remains useful while recognition is refreshing.
         rules.targetPid=target->game.pid;rules.targetCreated=target->game.processCreated;
         rules.targetPath=lower(target->game.path);
     }
-    // Only this existing policy worker uses the parsing cache. Keep its last
-    // rules while the shared owner is busy; do not infer an app exclusion.
+    // Auto uses the shared owner's memory snapshot; focus must not trigger disk
+    // IO on the mouse policy worker. Manual On keeps its established reader.
+    static std::shared_ptr<const NativeGameRulesSnapshot> autoRules;
+    static unsigned long long autoRulesEpoch=0;
     static unsigned long long cachedEpoch=0,attemptedEpoch=0;static bool ready=false,attempted=false;
     static std::vector<std::wstring> whitelist,configured;
     const auto epoch=g_gameRulesEpoch.load(std::memory_order_acquire);
-    if(!attempted||attemptedEpoch!=epoch){
+    if(automatic){
+        if(!autoRules||!autoRules->known||autoRulesEpoch!=epoch){
+            std::unique_lock lock(g_gameRulesMx,std::try_to_lock);
+            if(lock.owns_lock()){
+                autoRulesEpoch=g_gameRulesEpoch.load(std::memory_order_acquire);
+                autoRules=g_gameRulesSnapshot;
+            }
+        }
+        if(autoRules&&autoRules->known)rules.rulesEpoch=autoRulesEpoch;
+    }else if(!attempted||attemptedEpoch!=epoch){
         std::unique_lock lock(g_gameRulesMx,std::try_to_lock);
         if(lock.owns_lock()){
             // One IO attempt per shared epoch, including faults. Keep old rules
@@ -72012,22 +72039,26 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
             }catch(...){rules.observation="rules-unavailable";}
         }
     }
-    if(attempted&&(!ready||attemptedEpoch!=cachedEpoch))rules.observation="rules-unavailable";
+    if(automatic?!rules.rulesEpoch:attempted&&(!ready||attemptedEpoch!=cachedEpoch))rules.observation="rules-unavailable";
     // Disk freshness belongs to the existing game owner. No new polling scan.
-    if(ready)rules.rulesEpoch=cachedEpoch;
-    const bool rulesCurrent=ready&&g_gameRulesEpoch.load(std::memory_order_acquire)==cachedEpoch;
+    if(!automatic&&ready)rules.rulesEpoch=cachedEpoch;
+    const bool rulesCurrent=rules.rulesEpoch&&g_gameRulesEpoch.load(std::memory_order_acquire)==rules.rulesEpoch;
     rules.observationKnown=rulesCurrent&&(desktopOnly
-        ? desktopMouseGameClear(target.get(),GetTickCount64(),cachedEpoch,desktopPower.generation,context.desktopInventory)
-        : target&&target->generation!=0&&target->rulesEpoch==cachedEpoch&&target->discoveryState==NativeGameDiscoveryState::Complete);
+        ? desktopMouseGameClear(target.get(),GetTickCount64(),rules.rulesEpoch,desktopPower.generation,context.desktopInventory)
+        : target&&target->generation!=0&&target->rulesEpoch==rules.rulesEpoch&&target->discoveryState==NativeGameDiscoveryState::Complete);
+    const auto* knownAutoRules=autoRules&&autoRules->known?autoRules.get():nullptr;
     auto classified=classifyApplicationsBorrowed(context,image,rules,
-        ready?whitelist:rules.whitelist,ready?configured:rules.configured);
+        automatic?(knownAutoRules?knownAutoRules->whitelist:rules.whitelist):(ready?whitelist:rules.whitelist),
+        automatic?(knownAutoRules?knownAutoRules->configured:rules.configured):(ready?configured:rules.configured));
     if(desktopOnly){
-        classified.gameRunning=target&&target->game.pid!=0;
         classified.pointerOnly=desktopMouseStartMenuSurface(image,classified.desktop);
         classified.desktop=classified.desktop||classified.pointerOnly||
             (classified.classificationKnown&&!classified.game&&!classified.emulator&&!classified.gameLibrary);
     }
     if(GetForegroundWindow()!=reinterpret_cast<HWND>(context.window)||
+        (async&&(focusAtStart!=g_desktopMouseFocusEpoch.load(std::memory_order_acquire)||
+         epochAtStart!=g_desktopMouseBoundary.load(std::memory_order_acquire)||
+         desktopOnly!=g_desktopMouseBackendSelected.load(std::memory_order_acquire)||mode!=g_mousePolicy.current()))||
        (desktopOnly&&(epochAtStart!=g_desktopMouseBoundary.load(std::memory_order_acquire)||
         focusAtStart!=g_desktopMouseFocusEpoch.load(std::memory_order_acquire)||
         safetyAtStart!=g_desktopMouseSafety.load(std::memory_order_acquire)||
@@ -72035,7 +72066,7 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
         Context unknown;unknown.desktopOnly=desktopOnly;unknown.steam=context.steam;
         // Retry an observation that lost only its foreground identity. A hard
         // boundary still disarms in the pump before any further output.
-        unknown.desktopFocusPending=desktopOnly&&!context.steam&&
+        unknown.foregroundPending=async&&!context.steam&&
             epochAtStart==g_desktopMouseBoundary.load(std::memory_order_acquire);
         return unknown;
     }

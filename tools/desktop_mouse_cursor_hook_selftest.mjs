@@ -15,7 +15,7 @@ assert.match(ui??'',/if\(h==g_desktopMouseCursorHookWindow\.load\(std::memory_or
 const start=get('mousePolicyStart'),stop=get('mousePolicyStop'),setMode=get('mousePolicySet');
 assert.match(start.code,/g_desktopMouseCursorHookWindow\.store\(g_hwnd,std::memory_order_release\);\s*desktopMouseReconcileCursorHook\(\);/);
 assert.match(stop.code,/g_desktopMouseCursorHookWindow\.store\(nullptr,std::memory_order_release\);\s*desktopMouseReconcileCursorHook\(\);/);
-assert.match(setMode.code,/const int oldMode=g_mousePolicyMode\.exchange\(nextMode,std::memory_order_acq_rel\);\s*if\(\(oldMode==0\)!=\(nextMode==0\)\)desktopMouseScheduleCursorHook\(\);/);
+assert.match(setMode.code,/const int oldMode=g_mousePolicyMode\.exchange\(nextMode,std::memory_order_acq_rel\);\s*if\(oldMode!=nextMode\)g_desktopMouseFocusEpoch\.fetch_add\(1,std::memory_order_release\);\s*if\(\(oldMode==0\)!=\(nextMode==0\)\)desktopMouseScheduleCursorHook\(\);/);
 fs.writeFileSync(out,[message,...functions.map(row=>row.code),
   `static bool route(HWND h, UINT message) { switch(message) { ${ui.replace('return 0;','return true;')} default:return false; } }`
 ].join('\n'),{flag:'wx'});

@@ -33,7 +33,7 @@ for(const variant of variants){
  assert.ok(focusReceipt,'Missing foreground identity publication');
  fs.writeFileSync(path.join(dir,'mouse_mode_application_consumer.inc'),[
   extract(main,'DesktopMouseFocusIdentity','struct').code,focusReceipt[0],
-  ...['desktopMouseDeckPower','desktopMouseObserveIdentity','mouseModeObserveForeground'].map(name=>extract(main,name).code)
+  ...['desktopMouseDeckPower','desktopMouseForegroundCurrent','desktopMouseObserveIdentity','mouseModeObserveForeground'].map(name=>extract(main,name).code)
  ].join('\n'));
  fs.writeFileSync(path.join(dir,'mouse_policy_set_consumer.inc'),['mouseModeRequestExpired','mousePolicySet','mousePolicyCycle'].map(name=>extract(main,name).code).join('\n'));
  fs.writeFileSync(path.join(dir,'mouse_auto_rules_consumer.inc'),['mouseAutoRulesParse','mouseAutoRulesSnapshot','mouseAutoRulesSet'].map(name=>extract(main,name).code).join('\n'));
