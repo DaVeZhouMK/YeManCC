@@ -63123,11 +63123,12 @@ static WindowKeySource windowKeySource(const InputCaptureGamepadSnapshot* sample
 }
 
 struct WindowKeyIntent {
+    static constexpr ULONGLONG kFreshMs=200;
     WindowKeySource input;
     ULONGLONG issued{};
     int strength{};
     bool current() const {
-        return strength>0 && GetTickCount64()-issued<=200 &&
+        return strength>0 && GetTickCount64()-issued<=kFreshMs &&
             input.strengthRevision==g_keyFeedbackStrengthRevision.load(std::memory_order_acquire) &&
             strength==g_keyFeedbackStrength.load(std::memory_order_acquire) &&
             input.source.power==input.power.generation && sharedPowerLifecycleCurrent(input.power);
@@ -63136,6 +63137,22 @@ struct WindowKeyIntent {
 static WindowKeyIntent windowKeyIntent(const WindowKeySource& input) {
     if(!input.source.ready()) return {};
     return {input,GetTickCount64(),g_keyFeedbackStrength.load(std::memory_order_acquire)};
+}
+
+// Render recovery already publishes a controller sample. Reuse it without
+// querying a replacement device or holding a lock through the window transition.
+static WindowKeyIntent windowKeyIntentAfterRender(WindowKeyIntent intent) {
+    if(!intent.strength) return {};
+    {
+        std::lock_guard lock(g_inputCaptureGamepadSnapshotMx);
+        const auto& sample=g_inputCaptureGamepadSnapshot;
+        const auto now=GetTickCount64();
+        if(!sample.live || !sample.readContextStable || !sample.readCompletedTick ||
+           sample.readCompletedTick>now || now-sample.readCompletedTick>WindowKeyIntent::kFreshMs ||
+           !intent.input.matches(windowKeySource(&sample))) return {};
+        intent.issued=now;
+    }
+    return intent.current() ? intent : WindowKeyIntent{};
 }
 
 class WindowKeyFeedbackScope {
@@ -64473,7 +64490,8 @@ static bool shortcutSummonWaitForRender(const FocusTargetSnapshot& target,bool m
     ymcc::sleeppower::SharedPowerV1 power;
     if(!target.valid||!target.hwnd||GetAncestor(GetForegroundWindow(),GA_ROOT)!=target.hwnd||
         !ymcc::presentationpower::capture(&readSharedSystemPower,power))return false;
-    g_pendingShortcutSummon=PendingShortcutSummon{target,power,now,g_summonGeneration,g_nativeKeyboardShortcutRevision,maximize,keyFeedback};
+    g_pendingShortcutSummon=PendingShortcutSummon{target,power,now,g_summonGeneration,g_nativeKeyboardShortcutRevision,maximize,
+        keyFeedback.current() ? keyFeedback : WindowKeyIntent{}};
     appendNativeLifecycleLog("gamepad-summon-hold",{{"status","queued-render-not-ready"}});
     return true;
 }
@@ -64585,7 +64603,8 @@ static bool replayShortcutSummonAfterRender() {
     const auto now=GetTickCount64();
     const bool current=shortcutSummonPendingCurrent(*pending,now)&&!g_gameOverlay.active()&&
         !gameOverlayMainPresented(g_hwnd)&&focusTargetIdentityMatches(pending->target,pending->target.pid);
-    const bool accepted=current&&nativeYmccShortcutSummon(pending->target,pending->maximize,nullptr,pending->keyFeedback);
+    const bool accepted=current&&nativeYmccShortcutSummon(pending->target,pending->maximize,nullptr,
+        windowKeyIntentAfterRender(pending->keyFeedback));
     if(current&&!accepted)
         nativeShortcutFeedback("window.summon", "failed", "YMCC", "YMCC 当前无法呼出，请重试。");
     appendNativeLifecycleLog("gamepad-summon-hold",{{"status",accepted?"render-ready-accepted":current?"render-ready-refused":"render-request-retired"},

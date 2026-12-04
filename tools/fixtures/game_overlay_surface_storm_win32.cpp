@@ -25,6 +25,7 @@ static HWND fixtureCarrierForeground(){return fakeCarrierForeground?summonForegr
 #include "controller_editor_width.h"
 #include "sleep_power_dispatch.h"
 #include "sleep_power_observation.h"
+#include "touch_haptic_dispatch.h"
 #include "fan_physical_wake.h"
 #undef RemoveWindowSubclass
 using json=nlohmann::json;
@@ -77,6 +78,8 @@ static struct {std::uint64_t hostEpoch=0;int verdict=0;} g_virtualOutputSuppress
 #include "overlay-input-consumer.inc"
 #undef GetForegroundWindow
 static void closeSplash(){}static void controllerIsolationOverlayRendererProbe(){}[[maybe_unused]] static void ipc_emit(const char*,const json&){}
+static bool focusMainWindowIsForeground(){return g_hwnd&&summonForeground==g_hwnd;}
+static void nativeShortcutFeedback(const std::string&,const char*,const char*,const std::string&){}
 [[maybe_unused]] static bool ipc_emit_shared_power_fact(const json&,bool,bool&,std::vector<int>&){return true;}
 [[maybe_unused]] static bool sleepPowerQueueProjection(HWND){throw std::logic_error("unselected WebView transport fallback");}
 static void gameOverlayStop(const char* reason){g_gameOverlay.end(reason);}
@@ -86,6 +89,32 @@ static LRESULT windowOverlayPrelude(HWND h,UINT m,WPARAM w,LPARAM l){
  return -1;
 }
 static bool gameOverlayOwnPresentationPeer(HWND){return false;}
+static HWND g_keyFeedbackPresentedOverlay=nullptr;
+static std::atomic<unsigned long long> g_keyFeedbackConfirmEpoch{1},g_keyFeedbackPresentationRevision{0},g_keyFeedbackStrengthRevision{1};
+static std::atomic<int> g_keyFeedbackStrength{35};
+static std::atomic<bool> g_keyFeedbackSoundEnabled{true};
+struct KeyFeedbackConfirm {
+ unsigned long long sequence,issued,epoch;int strength;HWND window;ymcc::touchhaptic::SourceToken source;
+ ymcc::sleeppower::SharedPowerV1 power;unsigned long long presentation;
+};
+struct InputCaptureGamepadSnapshot {
+ bool live=false,readContextStable=false;
+ unsigned long long readContinuityGeneration=0;
+ ULONGLONG readCompletedTick=0;
+ ymcc::sleeppower::SharedPowerV1 sharedPower;
+ ymcc::touchhaptic::SourceToken feedbackSource;
+};
+static std::mutex g_inputCaptureGamepadSnapshotMx;
+static InputCaptureGamepadSnapshot g_inputCaptureGamepadSnapshot;
+static std::vector<KeyFeedbackConfirm> feedbackTickets;
+static void keyFeedbackPlayConfirm(KeyFeedbackConfirm ticket){feedbackTickets.push_back(ticket);}
+static bool gamepadSerialSubmit(std::function<void()> job){job();return true;}
+#define GetTickCount64() summonTick
+#include "window-feedback-consumer.inc"
+#undef GetTickCount64
+static void keyFeedbackPresentation(bool visible,const ymcc::sleeppower::SharedPowerV1& power,bool userEdge=true){
+ WindowKeyFeedbackScope::observe(visible,userEdge,++g_keyFeedbackPresentationRevision,power);
+}
 #define DestroyWindow fixtureDestroy
 #include "surface-consumers.inc"
 #undef DestroyWindow
@@ -109,7 +138,7 @@ static void focusEndIsolationOnUi(){g_focusIsolationPrepared=false;}
 static void focusClearSession(){++focusPowerReturns;g_focusSession={};g_focusSessionPowerPeriod={};g_gameOverlay.end("controller-focus-return");}
 static bool focusLosslessSharedPowerChanged(const ymcc::sleeppower::SharedPowerV1&){return true;}
 static bool taskViewSharedPowerChanged(const ymcc::sleeppower::SharedPowerV1&){return true;}
-static void focusBeginReturnToPreviousWindow(ULONGLONG){ShowWindow(g_hwnd,SW_HIDE);}
+static void focusBeginReturnToPreviousWindow(ULONGLONG,bool=false){ShowWindow(g_hwnd,SW_HIDE);}
 static bool focusLightNoGameQualified(ULONGLONG){return false;}static bool focusLightIsolationCurrent(){return true;}
 static json nativeSummonCandidateSnapshot(const FocusTargetSnapshot&,std::uint64_t generation){return{{"generation",generation}};}
 static void queueSummonGameRegistration(const FocusTargetSnapshot&,std::uint64_t){++registrationCalls;}

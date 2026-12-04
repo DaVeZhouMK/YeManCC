@@ -38,7 +38,68 @@ static void ready(){finalizeWebViewRenderReady(7,11,"fixture-render-ready");}
 static bool ownsVisibleController(){return g_gameOverlay.active()&&g_gameOverlay.inputReady()&&g_gameOverlaySurface&&IsWindowVisible(g_gameOverlaySurface)&&GetParent(child)==g_gameOverlaySurface&&controller.visible;}
 static bool occupiesWorkArea(){RECT actual{},wanted{};return g_gameOverlaySurface&&GetWindowRect(g_gameOverlaySurface,&actual)&&ymcc::windowlayout::safeMonitorArea(MonitorFromWindow(g_gameOverlaySurface,MONITOR_DEFAULTTONEAREST),wanted)&&EqualRect(&actual,&wanted);}
 
+static WindowKeyIntent prepareFeedbackRecovery(){
+    prepareRecovery(false);
+    feedbackTickets.clear();
+    sharedPower.flags|=ymcc::sleeppower::kHardwareAllowed;
+    auto& sample=g_inputCaptureGamepadSnapshot;
+    sample={true,true,10,summonTick,sharedPower,{ymcc::touchhaptic::Backend::XInput,7,8,sharedPower.generation,0,9}};
+    const auto key=WindowKeyIntent{windowKeySource(&sample),summonTick,35};
+    need(key.current(),"fixture starts with a valid physical haptic intent");
+    return key;
+}
+
 template<class Test>static void runReadinessCases(Test test){
+    test("deferred summon haptic belongs to actual render-ready presentation",[]{
+        const auto key=prepareFeedbackRecovery();
+        auto& sample=g_inputCaptureGamepadSnapshot;
+        need(nativeYmccShortcutSummon(currentTarget(),false,nullptr,key)&&g_pendingShortcutSummon&&feedbackTickets.empty(),"wait does not pulse");
+        summonTick+=2300;sample.readCompletedTick=summonTick;ready();ready();
+        need(ownsVisibleController()&&feedbackTickets.size()==1,"one haptic on the actual delayed presentation");
+        const auto& ticket=feedbackTickets.front();
+        need(ticket.issued==summonTick&&ticket.source==key.input.source&&ticket.presentation==g_keyFeedbackPresentationRevision,"fresh time only, no replacement of source or edge");
+    });
+    for(const char* cause:{"replacement device","stale sample","unstable sample","input discontinuity","strength change","suspend serial"}){
+        test(cause,[cause]{
+            const auto key=prepareFeedbackRecovery();
+            auto& sample=g_inputCaptureGamepadSnapshot;
+            need(nativeYmccShortcutSummon(currentTarget(),false,nullptr,key)&&g_pendingShortcutSummon,"input queued");
+            summonTick+=2300;
+            const std::string_view reason=cause;
+            if(reason!="stale sample")sample.readCompletedTick=summonTick;
+            if(reason=="replacement device")++sample.feedbackSource.identity;
+            if(reason=="unstable sample")sample.readContextStable=false;
+            if(reason=="input discontinuity")++sample.readContinuityGeneration;
+            if(reason=="strength change")++g_keyFeedbackStrengthRevision;
+            if(reason=="suspend serial"){++sharedPower.suspendSerial;sample.sharedPower=sharedPower;}
+            ready();
+            need(feedbackTickets.empty(),"retired physical scope cannot pulse");
+            need(ownsVisibleController()==(reason!="suspend serial"),"only sleep also retires the pending window operation");
+        });
+    }
+    test("expired input at admission cannot borrow a later sample",[]{
+        const auto key=prepareFeedbackRecovery();
+        auto& sample=g_inputCaptureGamepadSnapshot;
+        summonTick+=201;sample.readCompletedTick=summonTick;
+        need(!key.current(),"only the original input intent is stale");
+        need(nativeYmccShortcutSummon(currentTarget(),false,nullptr,key)&&g_pendingShortcutSummon,"stale haptic does not veto the window");
+        ready();
+        need(ownsVisibleController()&&feedbackTickets.empty(),"presentation cannot revive an intent already stale at queue time");
+    });
+    test("failed delayed surface attachment cannot pulse",[]{
+        const auto key=prepareFeedbackRecovery();
+        need(nativeYmccShortcutSummon(currentTarget(),false,nullptr,key)&&g_pendingShortcutSummon,"valid input queued");
+        summonTick+=2300;g_inputCaptureGamepadSnapshot.readCompletedTick=summonTick;
+        attachFailures=1;ready();
+        need(!ownsVisibleController()&&feedbackTickets.empty(),"failed presentation owns no haptic");
+    });
+    test("explicit floating summon and minimize each own one ticket",[]{
+        const auto key=prepareFeedbackRecovery();
+        g_webviewReady=true;
+        need(nativeYmccShortcutSummon(currentTarget(),false,nullptr,key)&&ownsVisibleController()&&feedbackTickets.size()==1,"open owns one ticket");
+        need(nativeYmccShortcutSummon(currentTarget(),false,nullptr,key)&&!g_gameOverlay.active()&&feedbackTickets.size()==2,"hide owns one distinct ticket");
+        need(feedbackTickets[1].presentation>feedbackTickets[0].presentation,"hide invalidates the open ticket");
+    });
     test("hidden-main-does-not-hide-controller-after-replay",[]{
         prepareRecovery(false);
         need(nativeYmccShortcutSummon(currentTarget(),true)&&g_pendingShortcutSummon,"accepted while renderer blocked");
