@@ -37,6 +37,7 @@ struct Context {
  std::string applicationCategory,gameObservation;
  int customRule=0;bool customRulesKnown=true;std::uint64_t customRulesEpoch=0;
  bool desktopOnly=false,powerReady=true,physicalDeck=false,gameRunning=false,pointerOnly=false,explorer=false;
+ bool virtualController=false;
  std::uint64_t desktopBoundary=0,desktopInventory=0,desktopSafety=0;
  bool operator==(const Context&)const=default;
 };
@@ -44,6 +45,7 @@ struct Decision {bool on=false;const char* scene="unknown";const char* reason="f
 inline Decision decide(Mode m,const Context& c){
  if(c.steam)return {false,"steam","steamdeck_managed"};
  if(m==Mode::Off)return {false,"off","manual_off"};
+ if(c.virtualController)return {false,"virtual-controller","desktop_virtual_controller_active"};
  if(c.ymcc)return {false,"ymcc","ymcc_foreground_paused"};
  if(c.desktopOnly){
   if(c.physicalDeck)return {false,"steam","physical_steamdeck"};
@@ -183,6 +185,7 @@ class Runtime {
    // Window and diagnostic changes do not require another provider command
    // when the admitted ON/OFF decision and provider are unchanged.
    if(!refresh&&!context.steam&&!confirmedState.empty()&&
+      confirmedState.value("desktopVirtualBlocked",false)==context.virtualController&&
       confirmedState.value("on",false)==d.on&&
       deps.retainConfirmedState&&deps.retainConfirmedState(confirmedState)){
     if(revision.load()!=rev){first=true;wake();continue;}
@@ -312,10 +315,14 @@ public:
  // a queued old event keeps a lower sequence than this foreground read.
  Json acceptBackendReadback(Json observed){
   std::lock_guard lock(mx);
-  for(const auto* key:{"mode","scene","policyReason","requestedOn","pending","observedAt","foregroundPid","foregroundCreated","foregroundWindow","foregroundImage","foregroundClass","foregroundTransientGraceMs","foregroundCategory","gameObservation","classificationRulesEpoch","gameTargetPid"})
-   if(last.contains(key))observed[key]=last[key];
-  if(last.contains("ok")&&!last.value("ok",true)){
-   observed["ok"]=false;for(const auto* key:{"error","reason"})if(last.contains(key))observed[key]=last[key];
+  const bool sameOwner=observed.value("provider",std::string{})==last.value("provider",std::string{})&&
+      observed.value("desktopVirtualBlocked",false)==last.value("desktopVirtualBlocked",false);
+  if(sameOwner){
+   for(const auto* key:{"scene","policyReason","requestedOn","observedAt","foregroundPid","foregroundCreated","foregroundWindow","foregroundImage","foregroundClass","foregroundTransientGraceMs","foregroundCategory","gameObservation","classificationRulesEpoch","gameTargetPid"})
+    if(last.contains(key))observed[key]=last[key];
+   if(last.contains("ok")&&!last.value("ok",true)){
+    observed["ok"]=false;for(const auto* key:{"error","reason"})if(last.contains(key))observed[key]=last[key];
+   }
   }
   observed["mode"]=name(selected.load());observed["pending"]=settled<revision.load();
   observed["backendReadbackFresh"]=true;observed["backendObservedAt"]=wall();observed["sequence"]=++sequence;

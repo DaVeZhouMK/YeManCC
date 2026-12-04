@@ -694,12 +694,13 @@ export interface MouseModeState {
   ymccOn?: boolean;
   joyxoffAvailable?: boolean;
   ymccAvailable?: boolean;
+  desktopVirtualBlocked?: boolean;
   reason?: string;
   error?: string;
 }
 
-export async function getMouseModeState(): Promise<MouseModeState> {
-  return invoke<MouseModeState>('mouseMode.get', {});
+export async function getMouseModeState(signal?: AbortSignal): Promise<MouseModeState> {
+  return invoke<MouseModeState>('mouseMode.get', {}, { signal });
 }
 
 export interface MouseBootContext {
@@ -707,16 +708,16 @@ export interface MouseBootContext {
   extensions: Record<string, unknown>;
 }
 
-export async function setMouseBackend(backend: MouseBackend, bootContext?: MouseBootContext): Promise<MouseModeState> {
-  return invoke<MouseModeState>('mouseMode.setBackend', { backend, ...(bootContext ? { bootContext } : {}) }, { timeoutMs: 30000 });
+export async function setMouseBackend(backend: MouseBackend, bootContext?: MouseBootContext, signal?: AbortSignal): Promise<MouseModeState> {
+  return invoke<MouseModeState>('mouseMode.setBackend', { backend, ...(bootContext ? { bootContext } : {}) }, { timeoutMs: 30000, signal });
 }
 
 export async function setMouseModeEnabled(on: boolean, bootContext?: MouseBootContext): Promise<MouseModeState> {
   return invoke<MouseModeState>('mouseMode.set', { on, ...(bootContext ? { bootContext } : {}) });
 }
 
-export async function setMouseModePolicy(mode: 'auto' | 'on' | 'off', bootContext?: MouseBootContext): Promise<MouseModeState> {
-  return invoke<MouseModeState>('mouseMode.setPolicy', { mode, ...(bootContext ? { bootContext } : {}) });
+export async function setMouseModePolicy(mode: 'auto' | 'on' | 'off', bootContext?: MouseBootContext, signal?: AbortSignal): Promise<MouseModeState> {
+  return invoke<MouseModeState>('mouseMode.setPolicy', { mode, ...(bootContext ? { bootContext } : {}) }, { signal });
 }
 
 export async function toggleMouseMode(): Promise<MouseModeState> {

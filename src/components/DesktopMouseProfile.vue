@@ -1,17 +1,17 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue';
 import Dropdown from './Dropdown.vue';
 import Slider from './Slider.vue';
 import InlineIcon from './InlineIcon.vue';
 import { desktopMouseProfile, DesktopMouseProfileConflict, mouseActions, mouseButtons, mousePresetNames, mouseSticks, writeDesktopMouseProfile, type DesktopMouseProfile } from '@/bridge/desktopMouseProfile';
-import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
 import { controllerEditorBackgroundHoldKey } from '@/bridge/backgroundPolicy';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
-import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
+import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 
 const props = defineProps<{ disabled?: boolean }>();
 const current = ref<DesktopMouseProfile>();
@@ -45,6 +45,14 @@ const groups = [{name:'左摇杆',stick:'left',glyph:'shared_lstick',buttons:[10
   {name:'十字键',buttons:[12,13,14,15]}, {name:'右摇杆',stick:'right',glyph:'shared_rstick',buttons:[11]},
   {name:'正面按键',buttons:[0,1,2,3]}] as const;
 let alive=true;
+let active=false;
+let scope:string|undefined;
+let operation:AbortController|undefined;
+let stopPower:(()=>void)|undefined;
+const powerKey=(state:SharedPowerLifecycleSnapshot|null=getSharedPowerLifecycle())=>
+  !isNativeRuntime?'browser':state?.scopeReadbackPending?undefined:sharedPowerOperationKey(state);
+const scopeCurrent=()=>alive&&active&&scope!==undefined&&scope===powerKey();
+const operationCurrent=(task:AbortController)=>operation===task&&scopeCurrent();
 const acquireBackgroundHold = inject(controllerEditorBackgroundHoldKey, null);
 let releaseBackgroundHold: (() => void) | undefined;
 const widthOwner = `desktop-mouse-editor-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -67,53 +75,49 @@ function reconcileWidth() {
     widthSession = receipt.ok;
   }).catch(() => undefined);
 }
-async function refresh(confirm?:()=>void){
-  if(!alive||busy.value)return;
+async function refresh(){
+  if(!scopeCurrent()||operation)return;
+  const task=operation=new AbortController();
   busy.value=true;
   try {
-    const reply=await desktopMouseProfile();
-    if(!alive)return;
+    const reply=await desktopMouseProfile(task.signal);
+    if(!operationCurrent(task))return;
     current.value=reply.profile;presets.value=reply.presets;
-    // Complete in the same tick as the state update, before Vue removes the retry button.
-    if(!props.disabled)confirm?.();
     error.value='';
   }
-  catch(e){if(alive)error.value=(e as Error).message;}
-  finally{if(alive)busy.value=false;}
-}
-function retry(event:MouseEvent){
-  if(props.disabled||busy.value||current.value)return;
-  void refresh(captureKeyFeedbackAction(event));
+  catch(e){if(operationCurrent(task))error.value=(e as Error).message;}
+  finally{if(operation===task){operation=undefined;if(scopeCurrent())busy.value=false;}}
 }
 async function save(profile:DesktopMouseProfile,expected:DesktopMouseProfile){
-  if(props.disabled||busy.value||!alive)return false;
+  if(props.disabled||busy.value||!scopeCurrent())return false;
+  const task=operation=new AbortController();
   busy.value=true;error.value='';
   try {
-    const reply=await writeDesktopMouseProfile(profile,clone(expected));
+    const reply=await writeDesktopMouseProfile(profile,clone(expected),task.signal);
+    if(!operationCurrent(task))return false;
     if(!sameProfile(profile,reply.profile))throw Error('鼠标配置回读与本次保存不一致');
-    if(!alive)return false;
     current.value=reply.profile;
     return true;
   }
   catch(e){
-    if(alive){
+    if(operationCurrent(task)){
       if(e instanceof DesktopMouseProfileConflict){current.value=e.profile;if(draft.value)close();}
       error.value=(e as Error).message;
     }
     return false;
   }
-  finally{if(alive)busy.value=false;}
+  finally{if(operation===task){operation=undefined;if(scopeCurrent())busy.value=false;}}
 }
 async function preset(value:string|number,accepted:()=>void){
   const p=presets.value[Number(value)],expected=current.value;
-  if(!p||!expected||p.preset===expected.preset||!await save(clone(p),expected)||props.disabled)return;
+  if(!p||!expected||p.preset===expected.preset||!await save(clone(p),expected)||props.disabled||!scopeCurrent())return;
   const root=profileRoot.value;
   if(!root?.isConnected)return;
   const modal=topGamepadModal(document);
   if(!modal||modal.contains(root))accepted();
 }
 function open(event:MouseEvent){
-  if(!current.value||draft.value||props.disabled||busy.value)return;
+  if(!current.value||draft.value||props.disabled||busy.value||!scopeCurrent())return;
   const origin=captureKeyFeedbackPopupActivation(event);
   draftBase=current.value;
   error.value='';layer.value=0;draft.value=clone(draftBase);
@@ -219,15 +223,39 @@ function commitSlider(field:SliderField,value:number){
   cancelSlider();
   if(value===edit.value&&edit.profile===draft.value&&edit.power===sliderPower()&&ownsSlider(edit.input))edit.profile[field]=value;
 }
-watch(()=>props.disabled,value=>{if(value&&draft.value&&!busy.value)close();});
+watch(()=>props.disabled,value=>{if(value&&draft.value)close();});
 watch(()=>!!draft.value,open=>{
   if(open)releaseBackgroundHold=acquireBackgroundHold?.();
   else{releaseBackgroundHold?.();releaseBackgroundHold=undefined;}
   reconcileWidth();
 },{flush:'sync'});
-onMounted(()=>{void refresh();window.addEventListener('ipc:gamepad-back',back);});
+function retireScope(){
+  operation?.abort();operation=undefined;
+  current.value=undefined;presets.value=[];busy.value=false;error.value='';
+  retireSlider();
+  if(draft.value){feedback.close(false);draft.value=undefined;draftBase=undefined;}
+}
+function updatePower(state:SharedPowerLifecycleSnapshot|null){
+  const next=powerKey(state);
+  if(next===scope)return;
+  scope=next;
+  retireScope();
+  if(active&&scope)void refresh();
+}
+function activate(){if(!active){active=true;scope=powerKey();void refresh();}}
+onMounted(()=>{
+  if(isNativeRuntime)stopPower=onSharedPowerLifecycle(updatePower,{
+    observeNotificationSequence:true,observeSuspendSerial:true,
+    onReadyRecheck:state=>{if(active&&!current.value&&powerKey(state)===scope)void refresh();},
+  });
+  activate();
+  window.addEventListener('ipc:gamepad-back',back);
+});
+onActivated(activate);
+onDeactivated(()=>{active=false;retireScope();});
 onBeforeUnmount(()=>{
   alive=false;
+  stopPower?.();operation?.abort();operation=undefined;
   retireSlider();
   feedback.close(false);
   releaseBackgroundHold?.();releaseBackgroundHold=undefined;
@@ -241,7 +269,7 @@ onBeforeUnmount(()=>{
     <span>配置</span>
     <Dropdown :model-value="current?.preset ?? -1" :options="options" aria-label="鼠标配置" :disabled="disabled || busy || !current" :commit="preset" />
     <button ref="editButton" class="profile-action control-button" type="button" :disabled="disabled || busy || !current" data-key-feedback-own-cue @click="open">编辑配置</button>
-    <p v-if="error && !draft" class="error" role="alert">{{error}} <button v-if="!current" class="profile-action control-button" type="button" :disabled="disabled || busy" data-key-feedback-own-cue @click="retry">重试</button></p>
+    <p v-if="error && !draft" class="error" role="alert">{{error}}</p>
   </div>
   <Teleport to="body">
     <div v-if="draft" class="editor-backdrop">

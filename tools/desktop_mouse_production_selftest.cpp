@@ -5,6 +5,7 @@
 #include "../native/sleep_power_state.h"
 #include "../native/ymcc_desktop_mouse.h"
 #include "../native/xinput_identity_refresh_policy.h"
+#include "../native/controller_persona.h"
 #include <bit>
 #include <cstdlib>
 #include <filesystem>
@@ -94,6 +95,12 @@ static struct Policy {
     void wake(){++wakes;}
 } g_mousePolicy;
 static bool sleepCurrent=true,steam=false,poolReady=true;
+static std::mutex g_inputHostPersonaMx;
+static std::string g_inputHostBuildPersona,g_inputHostAttemptPersona,g_inputHostBoundPersona;
+static struct {std::string virtualTargetPersona;} g_realStickTest;
+static bool g_desktopMouseVirtualRequested=false;
+static std::atomic<bool> g_desktopMouseVirtualOwner{false};
+static void inputHostRefreshPersonaMatchLocked(){}
 static std::string backend="ymcc";
 static ULONGLONG modeledTick=100;
 static unsigned motionClockReads=0;
@@ -187,7 +194,7 @@ static Detection& nativeAutomaticGameDetection(){return detection;}
 #define SendInput modelWake
 #include "desktop_mouse_production.inc"
 
-int main(){
+int main(int argc,char** argv){
     unsigned checks=0;
     auto verify=[&](bool value,const char* what){++checks;if(!value){std::cerr<<what<<'\n';std::exit(1);}};
     auto deliver=[] {auto work=std::exchange(queued,{});if(work)work();};
@@ -230,6 +237,33 @@ int main(){
     const Frame xboxFrame{{},xbox,100,1,true,xboxSerial};
     const auto dispatch=[&](const Event& event){return desktopMouseDispatch(event,xboxFrame);};
     const Event move{Event::Move,0,12,1},click{Event::Down,LeftClick},scroll{Event::Wheel,0,0,1},key{Event::Down,Backspace};
+    if(argc>1){
+        verify(argc==2&&std::string_view(argv[1])=="--virtual-handoff","known fixture selection");
+        for(const auto action:{LeftClick,RightClick}){
+            g_desktopMouseContext.desktopBoundary=g_desktopMouseBoundary.load();
+            g_desktopMouseContext.desktopSafety=g_desktopMouseSafety.load();
+            g_desktopMouseFeeding.store(true);
+            Mapper mapper;
+            auto profile=ymcc::desktopMouse::defaults();profile.buttons[0]=action;
+            auto frame=xboxFrame;
+            const auto before=injected.size();
+            verify(mapper.frame(frame,profile,false,dispatch),"neutral physical source arms desktop mapper");
+            frame.pad.wButtons=XINPUT_GAMEPAD_A;
+            verify(mapper.frame(frame,profile,false,dispatch)&&injected.size()==before+1&&injected.back().action==action,
+                   "physical press has one mouse down before handoff");
+            inputHostBeginBuildPersona("elite");
+            verify(g_desktopMouseVirtualOwner&&!desktopMouseCurrent(),"Xbox build revokes live desktop lease");
+            verify(!dispatch(click)&&!dispatch(move)&&!dispatch(scroll)&&injected.size()==before+1,
+                   "revoked lease emits no additional down, move or wheel");
+            verify(mapper.reset(dispatch)&&mapper.reset(dispatch)&&injected.size()==before+2&&
+                   injected.back().kind==Event::Up&&injected.back().action==action,"one matching up survives revocation");
+            inputHostSetBoundPersona("elite");inputHostEndBuildPersona();
+            verify(g_desktopMouseVirtualOwner&&!desktopMouseCurrent(),"bound Xbox owns stream after build ends");
+            inputHostClearBoundPersona();
+            verify(!g_desktopMouseVirtualOwner&&!desktopMouseCurrent()&&!dispatch(click),"unbinding does not rearm the lease");
+        }
+        std::cout<<"DESKTOP_MOUSE_VIRTUAL_HANDOFF_CHECKS="<<checks<<'\n';return 0;
+    }
     verify(dispatch(move)==1&&moves==1&&injected.empty()&&cursor.x==-88&&hitPoint.x==cursor.x,
         "Start11 movement positions cursor at the checked destination without SendInput");
     verify(!dispatch(key)&&injected.empty(),"Start11 never receives mapped Backspace");

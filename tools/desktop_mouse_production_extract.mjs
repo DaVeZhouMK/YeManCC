@@ -7,7 +7,9 @@ const [out,source=path.join(import.meta.dirname,'../native/main.cpp')]=process.a
 assert.ok(out,'Expected generated include path');
 const text=fs.readFileSync(source,'utf8');
 const functions=['sgBaseName','sgNamePatternMatches','sgNameExcludedBy','nativeIsConfiguredGameExe',
-  'desktopMouseFocusBoundary','desktopMouseBoundary','nativeValveStoreObservation','desktopMousePhysicalFrame','desktopMouseOfferInput','desktopMouseDisarm',
+  'desktopMouseFocusBoundary','desktopMouseBoundary','desktopMouseVirtualOwnerChanged','desktopMouseUpdateVirtualOwnerLocked',
+  'inputHostBeginBuildPersona','inputHostEndBuildPersona','inputHostSetBoundPersona','inputHostClearBoundPersona',
+  'nativeValveStoreObservation','desktopMousePhysicalFrame','desktopMouseOfferInput','desktopMouseDisarm',
   'desktopMousePauseForFocus','desktopMouseResumePointer',
   'desktopMouseGameClear','desktopMouseBeforeExecutableLaunch','desktopMouseFinishExecutableLaunch','desktopMouseWithExecutableLaunch',
   'desktopMouseWantsStartupWindowFact','desktopMouseGameStartupHint','desktopMouseSourceKnownAbsent','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseCurrent','desktopMouseWindowPermitted','desktopMouseMenuApproach',

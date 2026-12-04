@@ -13,7 +13,7 @@ const req=createRequire(path.join(root,'package.json'));
 const {build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compiler-sfc');
 const rt=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 const {chromium}=createRequire(path.join(rt,'fixture.cjs'))('playwright');
-const styles=[],sources=new Map(),cases=[],retryCases=[],rangeCases=[],conflictCases=[],screenshotHashes={};
+const styles=[],sources=new Map(),cases=[],availabilityCases=[],rangeCases=[],conflictCases=[],screenshotHashes={};
 const hash=value=>createHash('sha256').update(value).digest('hex');
 async function bound(file){const buf=await fs.readFile(file);const h=hash(buf);assert(!sources.has(file)||sources.get(file)===h,`changed: ${file}`);sources.set(file,h);return buf;}
 const presetTool=path.resolve(process.argv[3]);
@@ -33,29 +33,31 @@ const mock={
   '@/robust/frontendDiagnostics':`export function reportFrontendTrace(){};export function observeGamepadOverlaySessionEntry(){}`,
 };
 const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
-  import {createApp,nextTick} from 'vue';import Card from '@/components/ControllerShortcutsCard.vue';import {startGamepad} from '@/gamepad/engine';
+  import {createApp,h,KeepAlive,nextTick,ref} from 'vue';import Card from '@/components/ControllerShortcutsCard.vue';import {startGamepad} from '@/gamepad/engine';
   import {gamepadSerialPending} from '@/gamepad/serial';import {bindKeyFeedbackDocument} from '@/bridge/keyFeedback';
   import {getSharedPowerLifecycle,sharedPowerWriteScope} from '@/bridge/powerLifecycleState';
   import {acceptMouseModeState} from '@/bridge/mouseModeState';
   const presets=${JSON.stringify(presets)};let saved=structuredClone(presets[0]),sequence=0,inputSequence=0,mode='auto',backend='ymcc';
   const session='desktop-mouse-fixture';
-  const state=()=>({ok:true,mode,backend,on:false,stateKnown:true,controlAllowed:true,ymccAvailable:true,provider:'ymcc',scene:'ymcc',sequence:++sequence});
+  const persona=ref('disabled'),visible=ref(true);
+  const state=()=>({ok:true,mode,backend,on:false,stateKnown:persona.value!=='steamdeck',controlAllowed:persona.value==='disabled',desktopVirtualBlocked:persona.value==='elite'||persona.value==='dualsense-edge',ymccAvailable:true,provider:persona.value==='steamdeck'?'steam':'ymcc',scene:'ymcc',sequence:++sequence});
+  const MousePage={render:()=>h(KeepAlive,null,{default:()=>visible.value?h(Card,{mouseSettingsOnly:true,persona:persona.value,steamDeckActive:persona.value==='steamdeck'}):null})};
+  window.setPersona=next=>{persona.value=next;};window.setVisible=next=>{visible.value=next;};
   window.publishBackendFixture=()=>acceptMouseModeState(state());
   let power={phase:'ready',known:true,generation:3,suspendSerial:2,observedNotificationSequence:10,publicationRevision:1,inputReady:true,hardwareWritesAllowed:true};
   window.advancePower=()=>{
     power={...power,generation:4,suspendSerial:3,observedNotificationSequence:11,publicationRevision:11};
     window.dispatchEvent(new CustomEvent('fixture:power.lifecycleChanged',{detail:power}));
   };
-  window.sounds=[];window.writes=[];window.widths=[];window.backendCalls=[];window.retryReads=[];window.mock=async(name,args)=>{
+  window.sounds=[];window.writes=[];window.widths=[];window.backendCalls=[];window.availabilityReads=0;window.mock=async(name,args)=>{
     if(name==='power.lifecycle')return power;
     if(name==='window.controllerEditorWidth'){window.widths.push(args);return {ok:true};}
-    if(window.retryProbe&&['mouseMode.get','mouseMode.profile.get','mouseMode.rules.get'].includes(name)){
-      window.retryReads.push(name);
-      if(name===window.retryProbe.method){
-        if(window.retryReads.filter(method=>method===name).length===1)return {ok:false,error:'Fixture initial read failed'};
-        const result=await new Promise(resolve=>{window.releaseRetry=value=>{window.releaseRetry=null;resolve(value);};});
-        if(result==='refused')return {ok:false,error:'Fixture retry failed'};
-        if(result==='timeout')throw Error('IPC command timed out: '+name);
+    if(name==='mouseMode.get'){
+      window.availabilityReads++;
+      if(window.holdModeRead){
+        const snapshot=state();window.holdModeRead=false;
+        await new Promise(resolve=>{window.releaseModeRead=()=>{window.releaseModeRead=null;resolve();};});
+        return snapshot;
       }
     }
     if(name==='mouseMode.profile.set'){
@@ -87,9 +89,9 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
     return state();
   };
   const router={currentRoute:{value:{path:'/mouse'}},push:async()=>{window.navigated=true;}};
-  bindKeyFeedbackDocument(session,{sound:!window.retryProbe?.muted,volume:100,vibration:false,intensity:1});
+  bindKeyFeedbackDocument(session,{sound:true,volume:100,vibration:false,intensity:1});
   window.feedbackScope=()=>sharedPowerWriteScope(getSharedPowerLifecycle());
-  startGamepad({router});createApp(Card,{mouseSettingsOnly:true}).mount('#app');
+  startGamepad({router});createApp(MousePage).mount('#app');
   window.pad=async(action,stamp)=>{
     window.sounds.length=0;
     window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action,uiSeq:++inputSequence,repeat:false,provenance:{session,keyFeedbackPower:stamp}}}));
@@ -346,54 +348,37 @@ try{
     assert.deepEqual(errors,[]);cases.push({width:1280,height,passed:true,editorOpenCue:openSound,editorBackCue:backSound});await page.close();
   }
   const power=[3,2,10],sound=cue=>[{cue,document:'desktop-mouse-fixture',power}];
-  if(!rangesOnly)for(const height of [720,800])for(const [kind,method,label] of [
-    ['profile','mouseMode.profile.get','重试'],['rules','mouseMode.rules.get','重新读取'],
-  ])for(const scenario of ['A','touch','refused','timeout','stale','hidden','covered','programmatic','muted']){
-    const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
+  if(!rangesOnly){
+    const page=await browser.newPage({viewport:{width:1280,height:720}});
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
-    await page.addInitScript(probe=>{window.retryProbe=probe;},{method,muted:scenario==='muted'});
     await page.goto(`http://127.0.0.1:${server.address().port}`);
-    await page.waitForFunction(stamp=>JSON.stringify(window.feedbackScope())===JSON.stringify(stamp),power);
-    const retry=page.getByRole('button',{name:label,exact:true});await retry.waitFor();
-    const active=el=>el===document.activeElement;
-    const sounds=()=>page.evaluate(()=>window.sounds);
-    const pad=(action,stamp=power)=>page.evaluate(({action,stamp})=>window.pad(action,stamp),{action,stamp});
-    const navigation=[];
-    assert.deepEqual(await sounds(),[],'Automatic startup reads are silent');
-    const before=await page.evaluate(()=>window.retryReads);
-    assert.equal(before.filter(name=>name===method).length,1);
-    if(scenario!=='touch'&&scenario!=='programmatic'){
-      await page.getByRole('button',{name:'YMCC 鼠标',exact:true}).focus();
-      for(let step=0;step<8&&!await retry.evaluate(active);step++){
-        const heard=await pad('nav-down');
-        navigation.push({target:await page.evaluate(()=>document.activeElement.textContent.trim()),heard});
-        assert.deepEqual(heard,scenario==='muted'?[]:sound('BasicNav'),JSON.stringify(navigation));
-      }
-      assert.ok(await retry.evaluate(active),`D-pad could not reach ${label}: ${JSON.stringify(navigation)}`);
-      await pad('confirm',scenario==='stale'?[2,2,9]:power);
-    }else if(scenario==='touch')await retry.tap();
-    else await retry.evaluate(el=>el.click());
-    await page.waitForFunction(()=>typeof window.releaseRetry==='function');
-    const pending=await sounds();
-    await retry.evaluateAll(buttons=>buttons.forEach(button=>button.click()));
-    if(scenario==='hidden')await page.evaluate(()=>{
-      window.dispatchEvent(new Event('ipc:window.hidden'));
-      window.dispatchEvent(new Event('ipc:window.shown'));
-    });
-    if(scenario==='covered')await page.evaluate(()=>{
-      const modal=document.createElement('div');modal.setAttribute('data-gp-modal','');modal.textContent='Fixture covering modal';
-      document.body.append(modal);
-    });
-    const result=['refused','timeout'].includes(scenario)?scenario:'accepted';
-    await page.evaluate(result=>window.releaseRetry(result),result);
-    if(result==='accepted')await retry.waitFor({state:'detached'});
-    else await page.getByRole('alert').filter({hasText:result==='refused'?'Fixture retry failed':'IPC command timed out:'}).waitFor();
-    const settled=await sounds();
-    const delta=await page.evaluate(count=>window.retryReads.slice(count),before.length);
-    assert.deepEqual(delta,kind==='profile'?[method]:['mouseMode.get',method]);
-    assert.deepEqual(await page.evaluate(()=>({writes:window.writes,backend:window.backendCalls})),{writes:[],backend:[]});
+    const on=page.locator('[data-mouse-policy="on"]');
+    await page.waitForFunction(()=>document.querySelector('[data-mouse-policy="on"]:enabled'));
+    const reads=()=>page.evaluate(()=>window.availabilityReads);
+    const first=await reads();
+    await page.evaluate(()=>{window.holdModeRead=true;window.setPersona('steamdeck');});
+    await page.getByRole('status').filter({hasText:'由 Steam 管理'}).waitFor();
+    await page.waitForFunction(()=>typeof window.releaseModeRead==='function');
+    assert.ok(await on.isDisabled());
+    await page.evaluate(()=>{window.setPersona('elite');window.releaseModeRead();});
+    await page.getByRole('status').filter({hasText:'虚拟手柄占用输入 · 已暂停'}).waitFor();
+    assert.equal(await reads(),first+2);
+    assert.ok(await on.isDisabled());
+    await page.evaluate(()=>window.setPersona('dualsense-edge'));
+    await page.waitForFunction(count=>window.availabilityReads===count,first+3);
+    await page.getByRole('status').filter({hasText:'虚拟手柄占用输入 · 已暂停'}).waitFor();
+    await page.evaluate(()=>window.setVisible(false));
+    await on.waitFor({state:'detached'});
+    await page.evaluate(()=>window.setPersona('disabled'));
+    assert.equal(await reads(),first+3);
+    await page.evaluate(()=>window.setVisible(true));
+    await page.waitForFunction(()=>document.querySelector('[data-mouse-policy="on"]:enabled'));
+    assert.equal(await reads(),first+4);
+    for(const label of ['重试','重新读取'])assert.equal(await page.getByRole('button',{name:label,exact:true}).count(),0);
+    assert.deepEqual(await page.evaluate(()=>[window.writes,window.backendCalls,window.sounds]),[[],[],[]]);
     assert.deepEqual(errors,[]);
-    retryCases.push({height,kind,scenario,navigation,pending,settled,readCommands:delta});
+    await page.screenshot({path:path.join(out,'mouse-availability-return.png')});
+    availabilityCases.push({personaSequence:['disabled','steamdeck','elite','dualsense-edge','disabled'],reads:first+4,noWrites:true,staleSteamRejected:true});
     await page.close();
   }
   if(!retryOnly)for(const height of [720,800])for(const retirement of ['back','hidden','power','blur','unconfirmed-save']){
@@ -439,6 +424,15 @@ try{
     if(retirement==='power'){
       await page.evaluate(()=>window.advancePower());stamp=[4,3,11];
       await page.waitForFunction(stamp=>JSON.stringify(window.feedbackScope())===JSON.stringify(stamp),stamp);
+      await modal.waitFor({state:'detached'});
+      assert.deepEqual(await page.evaluate(()=>window.writes),[],'Power change retires the draft without a write');
+      await page.waitForFunction(()=>document.querySelector('[data-desktop-mouse-profile] .profile-action:enabled'));
+      await trigger.focus();assert.deepEqual(await pad('confirm'),[{cue:'ShowModal',document:'desktop-mouse-fixture',power:stamp}]);
+      assert.equal(Number(await speed.inputValue()),startSpeed);
+      assert.equal(Number(await deadzone.inputValue()),startDeadzone);
+      assert.deepEqual(errors,[]);
+      rangeCases.push({height,retirement,retiredDraft:true,writes:0});
+      await page.close();continue;
     }
     if(retirement==='blur')await save.focus();
     if(retirement!=='unconfirmed-save')await deadzone.evaluate(el=>{
@@ -481,16 +475,13 @@ try{
     await page.close();
   }
   for(const [file,digest] of [...sources])assert.equal(hash(await fs.readFile(file)),digest,`source changed: ${file}`);
-  await fs.writeFile(path.join(out,'browser-result.json'),JSON.stringify({cases,retryCases,rangeCases,conflictCases,screenshotHashes,jsSha256:hash(js),sources:Object.fromEntries(sources)},null,2));
-  for(const {kind,height,scenario,pending,settled} of retryCases){
-    assert.deepEqual(pending,[],`${kind} ${height} ${scenario}: a pending read cannot confirm`);
-    assert.deepEqual(settled,['A','touch'].includes(scenario)?sound('DefaultOk'):[],`${kind} ${height} ${scenario}: only an eligible explicit read may confirm`);
-  }
+  await fs.writeFile(path.join(out,'browser-result.json'),JSON.stringify({cases,availabilityCases,rangeCases,conflictCases,screenshotHashes,jsSha256:hash(js),sources:Object.fromEntries(sources)},null,2));
   for(const {height,retirement,confirmedSpeed,confirmedDeadzone,visual,savedSpeed,savedDeadzone} of rangeCases){
+    if(retirement==='power')continue;
     if(retirement!=='unconfirmed-save')assert.equal(visual,confirmedDeadzone,`${height} ${retirement}: late input must not change a retired draft`);
     assert.deepEqual([savedSpeed,savedDeadzone],[confirmedSpeed,confirmedDeadzone],`${height} ${retirement}: save only confirmed values`);
   }
-  console.log(`DESKTOP_MOUSE_BROWSER=${cases.length} VIEWPORTS; RETRY_CASES=${retryCases.length}; RANGE_CASES=${rangeCases.length}; CONFLICT_CASES=${conflictCases.length}`);
+  console.log(`DESKTOP_MOUSE_BROWSER=${cases.length} VIEWPORTS; AVAILABILITY_CASES=${availabilityCases.length}; RANGE_CASES=${rangeCases.length}; CONFLICT_CASES=${conflictCases.length}`);
 }finally{
   await browser?.close();
   await new Promise(resolve=>server.close(resolve));

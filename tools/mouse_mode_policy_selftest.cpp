@@ -44,6 +44,7 @@ static void desktopMouseBoundary(){}
 static std::mutex g_gameValveMx,g_gameRulesMx;
 static std::atomic<unsigned long long>g_gameRulesEpoch{100};
 static std::atomic<int>g_mousePolicyMode{1};
+static std::atomic<bool>g_desktopMouseVirtualOwner{false};
 static unsigned mouseRuleWakes=0;
 static struct {void wake(){++mouseRuleWakes;}ymcc::mousePolicy::Mode current()const{return g_mousePolicyMode.load()==1?ymcc::mousePolicy::Mode::Auto:g_mousePolicyMode.load()==2?ymcc::mousePolicy::Mode::On:ymcc::mousePolicy::Mode::Off;}} g_mousePolicy;
 static std::vector<std::wstring> applicationWhitelist,applicationConfigured;
@@ -417,6 +418,13 @@ int main(int argc,char** argv){try{
  windowed.game=full.game=true;windowed.identityKnown=full.identityKnown=true;windowed.foregroundImage=full.foregroundImage="c:/games/title.exe";
  need(decide(Mode::Auto,desktop).on,"confirmed-desktop-enable");need(!decide(Mode::Auto,windowed).on,"windowed-game-off");need(!decide(Mode::Auto,full).on,"fullscreen-game-off");need(!decide(Mode::Auto,ymcc).on,"ymcc-pauses-auto");need(!decide(Mode::Auto,unknown).on,"null-foreground-never-desktop");need(decide(Mode::On,full).on,"manual-on-ignores-game");need(!decide(Mode::Off,desktop).on,"manual-off-ignores-desktop");auto sd=desktop;sd.steam=true;need(!decide(Mode::On,sd).on,"sd-admission-before-manual-on");
  applicationScopeCases();
+ auto virtualDesktop=desktop;virtualDesktop.desktopOnly=true;virtualDesktop.virtualController=true;
+ for(const auto mode:{Mode::On,Mode::Auto}){
+  const auto decision=decide(mode,virtualDesktop);
+  need(!decision.on&&std::string(decision.reason)=="desktop_virtual_controller_active","virtual target blocks desktop output");
+ }
+ virtualDesktop.steam=true;
+ need(std::string(decide(Mode::On,virtualDesktop).reason)=="steamdeck_managed","steam retains priority over desktop virtual owner");
  auto custom=desktop;custom.customRule=-1;
  need(!decide(Mode::Auto,custom).on,"custom-blacklist-overrides-desktop");
  need(!decide(Mode::On,custom).on,"manual-on-inherits-custom-blacklist");
