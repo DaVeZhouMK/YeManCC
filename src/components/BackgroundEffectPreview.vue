@@ -1,18 +1,21 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { isGamepadFocusCandidate, topGamepadModal } from '@/gamepad/controlScope';
+import { gamepadTargetInCurrentLayer, isGamepadFocusCandidate } from '@/gamepad/controlScope';
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { videoPreviewBackgroundHoldKey } from '@/bridge/backgroundPolicy';
 import { dragBackgroundPosition, normalizeBackgroundPosition, type BackgroundPosition } from '@/bridge/backgroundPosition';
 
 const props = defineProps<{ opacity: number; blur: number; theme: string; mediaUrl?: string; mediaKind?: string; position?: BackgroundPosition }>();
-const emit = defineEmits<{ 'update:position': [value: BackgroundPosition]; change: [value: BackgroundPosition, accepted?: () => void] }>();
+const emit = defineEmits<{ 'update:position': [value: BackgroundPosition]; change: [value: BackgroundPosition, accepted?: () => void]; 'cancel-edit': [baseline: BackgroundPosition] }>();
 const entry = ref<HTMLButtonElement | null>(null), editing = ref(false), editDraft = ref<BackgroundPosition | null>(null);
 const centerButton = ref<HTMLButtonElement | null>(null);
 let editOrigin: BackgroundPosition | null = null;
 let editRevision = 0;
+let editPowerScope: string | undefined;
+let stopEditPower: (() => void) | undefined;
 const root = ref<HTMLElement | null>(null), video = ref<HTMLVideoElement | null>(null), image = ref<HTMLImageElement | null>(null);
 const onScreen = ref(false), active = ref(true), uiVisible = ref(isUiVisible()), mediaError = ref(false), dragging = ref(false);
 const reduced = window.matchMedia('(prefers-reduced-motion:reduce)'), reduceMotion = ref(reduced.matches);
@@ -106,13 +109,15 @@ function commitKeyboard(event?: KeyboardEvent) {
   keyboardDraft = false; emit('change', { ...position.value });
 }
 function positionConfirmation(target: HTMLElement | null, power: KeyFeedbackScope | null) {
-  if (!target || !power) return;
+  if (!target || !power || !gamepadTargetInCurrentLayer(target)) return;
   const revision = editRevision;
+  let pending = true;
   return () => {
+    if (!pending) return;
+    pending = false;
     if (revision !== editRevision || !active.value || !uiVisible.value || !hasMedia.value ||
-        !target.isConnected || !target.getClientRects().length || getComputedStyle(target).visibility !== 'visible') return;
-    const modal = topGamepadModal(document);
-    if (!modal || modal.contains(target)) sendKeyFeedback('DefaultOk', target, power);
+        !gamepadTargetInCurrentLayer(target) || !target.getClientRects().length || getComputedStyle(target).visibility !== 'visible') return;
+    sendKeyFeedback('DefaultOk', target, power);
   };
 }
 function center(event: MouseEvent) {
@@ -125,19 +130,34 @@ function center(event: MouseEvent) {
 }
 function beginEdit() {
   if (!hasMedia.value || !running.value || !entry.value || entry.value.disabled) return false;
+  const scope = sharedPowerOperationKey(getSharedPowerLifecycle());
+  if (!scope) return false;
   cancelDrag(); commitKeyboard();
   ++editRevision;
-  editOrigin = { ...position.value }; editDraft.value = { ...position.value }; editing.value = true;
+  editOrigin = { ...position.value }; editDraft.value = { ...position.value }; editing.value = true; editPowerScope = scope;
   focusGamepadElement(entry.value);
-  return true;
+  if (!editing.value || !gamepadTargetInCurrentLayer(entry.value)) { finishEdit(false); return false; }
+  // Subscribe only while a draft exists. A power change never commits it.
+  const stop = onSharedPowerLifecycle(state => {
+    if (sharedPowerOperationKey(state) !== scope) finishEdit(false);
+  }, { observeNotificationSequence: true, observeSuspendSerial: true });
+  if (editing.value) stopEditPower = stop;
+  else stop();
+  return editing.value;
 }
 function finishEdit(commit: boolean, accepted?: () => void) {
   if (!editing.value) return;
-  const value = commit ? { ...position.value } : editOrigin;
+  const value = { ...position.value }, origin = editOrigin;
+  const canCommit = commit && editPowerScope === sharedPowerOperationKey(getSharedPowerLifecycle()) &&
+    !!origin && (value.x !== origin.x || value.y !== origin.y);
   editing.value = false; editDraft.value = null; editOrigin = null;
-  if (value) { update(value); if (commit) emit('change', value, accepted); }
+  editPowerScope = undefined;
+  stopEditPower?.(); stopEditPower = undefined;
+  if (canCommit) { update(value); emit('change', value, accepted); }
+  else if (origin) emit('cancel-edit', origin);
 }
 function toggleEdit(event?: MouseEvent) {
+  if (!entry.value || !gamepadTargetInCurrentLayer(entry.value)) { finishEdit(false); return; }
   const power = event ? captureKeyFeedbackActivationPower(event) : captureKeyFeedbackGamepadPower();
   if (editing.value) finishEdit(true, positionConfirmation(entry.value, power));
   else if (beginEdit()) sendKeyFeedback('DefaultOk', entry.value, power);
@@ -145,13 +165,10 @@ function toggleEdit(event?: MouseEvent) {
 function pageCommand(event: Event) {
   const command = event as CustomEvent<{ action: string }>, action = command.detail?.action;
   if (command.defaultPrevented || !active.value || !uiVisible.value || !hasMedia.value || !root.value) return;
-  const foreignModal = [...document.querySelectorAll<HTMLElement>('[data-gp-modal]')].some(modal => {
-    const rect = modal.getBoundingClientRect(), style = getComputedStyle(modal);
-    return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none' && !modal.contains(root.value);
-  });
-  if (foreignModal) { finishEdit(false); return; }
+  const focused = document.activeElement;
+  if (!editing.value && focused !== entry.value && focused !== centerButton.value) return;
+  if (!entry.value || !gamepadTargetInCurrentLayer(entry.value)) { finishEdit(false); return; }
   if (!editing.value) {
-    const focused = document.activeElement;
     if (action === 'confirm' && focused === entry.value) { command.preventDefault(); toggleEdit(); return; }
     const target = action === 'nav-down' && focused === entry.value ? centerButton.value :
       action === 'nav-up' && focused === centerButton.value ? entry.value : null;
@@ -159,6 +176,7 @@ function pageCommand(event: Event) {
     return;
   }
   if (!root.value.contains(document.activeElement)) { finishEdit(false); return; }
+  if (editPowerScope !== sharedPowerOperationKey(getSharedPowerLifecycle())) { finishEdit(false); return; }
   command.preventDefault();
   if (action === 'confirm') toggleEdit();
   else if (action === 'back') finishEdit(false);

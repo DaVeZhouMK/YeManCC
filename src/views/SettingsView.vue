@@ -159,6 +159,11 @@ function previewPosition(value: BackgroundPosition) {
   ++bgPositionRevision; bgPositionEditing = true;
   bgPosition.value = previewBackgroundPosition(value);
 }
+function cancelPositionEdit() {
+  ++bgPositionRevision;
+  bgPositionEditing = false;
+  bgPosition.value = previewBackgroundPosition(getBackgroundPosition());
+}
 async function savePosition(value: BackgroundPosition, accepted?: () => void) {
   const revision = bgPositionRevision, epoch = settingsFeedbackEpoch;
   try {
@@ -1176,7 +1181,7 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
  <div class="setting-wallpaper"><section class="card background-settings-card" aria-label="动态壁纸">
  <h3 class="card-title"><InlineIcon name="monitor" />动态壁纸</h3>
  <div class="wallpaper-editor-layout">
-  <div class="wallpaper-preview-column"><BackgroundEffectPreview v-if="active" :opacity="bgOpacity / 100" :blur="bgBlur" :theme="theme" :media-url="backgroundPreviewUrl" :media-kind="bgKind" :position="bgPosition" @update:position="previewPosition" @change="savePosition" /></div>
+  <div class="wallpaper-preview-column"><BackgroundEffectPreview v-if="active" :opacity="bgOpacity / 100" :blur="bgBlur" :theme="theme" :media-url="backgroundPreviewUrl" :media-kind="bgKind" :position="bgPosition" @update:position="previewPosition" @change="savePosition" @cancel-edit="cancelPositionEdit" /></div>
   <div class="wallpaper-controls-column">
    <div class="background-choice-summary"><div class="background-source-line"><div><strong>{{bgEnabled?(bgKind==='video'?'视频背景':'图片背景'):'动态效果'}}</strong><span :title="backgroundFileLabel">{{bgEnabled?backgroundFileLabel:'未选择壁纸'}}</span></div></div></div>
    <div class="background-actions" :aria-busy="bgBusy"><button type="button" class="bg-icon-btn" data-key-feedback-own-cue @click="changeBackground($event)"><InlineIcon name="edit"/>{{bgBusy?'处理中…':bgEnabled?'更换背景':'选择背景'}}</button><button type="button" class="bg-icon-btn danger" data-key-feedback-own-cue :disabled="!bgEnabled" @click="changeBackground($event,true)"><InlineIcon name="trash"/>清除背景</button></div>

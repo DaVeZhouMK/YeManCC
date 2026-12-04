@@ -6127,6 +6127,8 @@ async function wallpaperPositionFeedback(page,input,expected){
   const held=()=>page.waitForFunction(()=>window.__settingsFeedback.release);
   const release=()=>page.evaluate(()=>{window.__settingsFeedback.release();});
   const writes=()=>page.evaluate(()=>window.__fixture.wallpaperPositionFeedback.writes);
+  const settingsWrites=()=>page.evaluate(()=>window.__previewCalls.filter(call=>call.cmd==='settings.write').length);
+  const settle=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   const waitPosition=expectedPosition=>page.waitForFunction(expectedPosition=>document.querySelector('.wallpaper-preview-media')?.style.objectPosition===expectedPosition,expectedPosition);
   const startDraft=async()=>{
     await trigger.focus();
@@ -6135,6 +6137,21 @@ async function wallpaperPositionFeedback(page,input,expected){
   };
   await trigger.scrollIntoViewIfNeeded();
   await position.evaluate(el=>el.decode());
+  const untouchedWrites=await settingsWrites();
+  await trigger.focus();
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'),'A acknowledges entry into position editing');
+  assert.deepEqual(await input('confirm'),[]);
+  await settle();
+  assert.equal(await trigger.getAttribute('aria-pressed'),'false');
+  assert.deepEqual({writes:await settingsWrites(),sounds:await sounds()},{writes:untouchedWrites,sounds:[]},
+    'An untouched draft cannot save or sound like a successful write');
+  await startDraft();
+  assert.deepEqual(await input('nav-left'),expected('SliderDown'));
+  assert.equal(await current(),'50% 50%');
+  assert.deepEqual(await input('confirm'),[]);
+  await settle();
+  assert.deepEqual({writes:await settingsWrites(),sounds:await sounds()},{writes:untouchedWrites,sounds:[]},
+    'A draft restored to its original coordinates also exits without a save');
   await startDraft();
   assert.deepEqual(await input('nav-up'),expected('SliderDown'));
   assert.equal(await current(),'52% 48%');
@@ -6192,6 +6209,35 @@ async function wallpaperPositionFeedback(page,input,expected){
   await page.waitForFunction(()=>window.__fixture.wallpaperConfirmationObserved);
   assert.deepEqual(await sounds(),[],'Returning a successful write after departing does not replay the cue');
   assert.deepEqual(await writes(),[[52,50],[52,50],[52,50],[50,50],[52,50],[50,50],[52,50]]);
+
+  await page.locator('[data-settings-section="appearance"]').tap();
+  await trigger.scrollIntoViewIfNeeded();
+  const saved=await current();
+  await startDraft();
+  assert.notEqual(await current(),saved);
+  const preSleepWrites=await settingsWrites();
+  await clear();
+  const ready=[4,3,12];
+  await page.evaluate(()=>{
+    const prior=window.__uiPowerFixture.state;
+    for(const state of [
+      {...prior,phase:'suspended',generation:4,suspendSerial:3,observedNotificationSequence:11,publicationRevision:11,hardwareWritesAllowed:false,inputReady:false},
+      {...prior,generation:4,suspendSerial:3,observedNotificationSequence:12,publicationRevision:12},
+    ]){
+      window.__uiPowerFixture.state=state;
+      window.__emitNativeEvent('power.lifecycleChanged',state);
+    }
+  });
+  await page.waitForFunction(stamp=>JSON.stringify(window.__sectionFeedback.scope())===JSON.stringify(stamp),ready);
+  await settle();
+  assert.deepEqual({editing:await trigger.getAttribute('aria-pressed'),value:await current(),sounds:await sounds()},
+    {editing:'false',value:saved,sounds:[]},'The old draft must retire silently across suspend and wake');
+  await trigger.focus();
+  const wakeCue=cue=>[{...expected(cue)[0],power:ready}];
+  assert.deepEqual(await input('confirm',ready),wakeCue('DefaultOk'),'A in the new scope starts a new draft');
+  assert.equal(await current(),saved);
+  assert.deepEqual(await input('back',ready),[]);
+  assert.equal(await settingsWrites(),preSleepWrites,'Retiring the old and new drafts never writes settings');
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});

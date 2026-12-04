@@ -20,6 +20,7 @@ const fanFeedbackOnly = process.argv.includes('--fan-feedback-only');
 const outputFeedbackOnly = process.argv.includes('--output-feedback-only');
 const receiptLayerOnly = process.argv.includes('--receipt-layer-only');
 const rtssFeedbackOnly = process.argv.includes('--rtss-feedback-only');
+const wallpaperPositionOnly = process.argv.includes('--wallpaper-position-only');
 const dropdownOwnerCase = process.argv.find(arg => arg.startsWith('--dropdown-owner='))?.slice('--dropdown-owner='.length);
 const hibernateBoundary = process.argv.find(arg => arg.startsWith('--hibernate-boundary='))?.slice('--hibernate-boundary='.length);
 if (hibernateBoundary !== undefined) assert(['synthetic','covered','late'].includes(hibernateBoundary));
@@ -371,7 +372,7 @@ const OutputPage=()=>outputMounted.value?h(OutputAction,{rule:outputRule.value,v
 const wallpaperPosition=ref({x:98,y:50});
 const Wallpaper=()=>h('div',{style:'width:200px'},[h(BackgroundPreview,{opacity:.6,blur:0,theme:'dark',position:wallpaperPosition.value,
   mediaUrl:'data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="50" height="50" fill="blue"/></svg>'),
-  'onUpdate:position':value=>wallpaperPosition.value=value,onChange:(value,accepted)=>{
+  'onUpdate:position':value=>wallpaperPosition.value=value,onCancelEdit:baseline=>wallpaperPosition.value=baseline,onChange:(value,accepted)=>{
     f.actions.push(value);accepted?.();
   }})]);
 const LongName=()=>h('div',{style:'width:140px'},[h(OverflowGameName,{name:'A very long game name '.repeat(9)})]);
@@ -493,6 +494,7 @@ try {
     if (outputFeedbackOnly && !/^output(?:&|$)/.test(pageName)) return;
     if (receiptLayerOnly && pageName !== 'receipt-layer') return;
     if (rtssFeedbackOnly && pageName !== 'rtss') return;
+    if (wallpaperPositionOnly && pageName !== 'wallpaper') return;
     if (dropdownOwnerCase && pageName !== 'dropdown-owner&case='+dropdownOwnerCase) return;
     if (hibernateBoundary && pageName !== 'sleep-guard&hibernateBoundary='+hibernateBoundary) return;
     if (hibernateSizeCase && pageName !== 'sleep-guard&hibernateSize='+hibernateSizeCase) return;
