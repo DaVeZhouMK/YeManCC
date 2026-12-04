@@ -100,6 +100,11 @@ inline bool sameConfirmedGameRelease(const Context& before,const Context& now){
   before.desktopDeckKnown==now.desktopDeckKnown&&before.desktopDeckToken==now.desktopDeckToken&&
   before.desktopInventory==now.desktopInventory&&before.exclusiveInput==now.exclusiveInput&&before.exclusiveSource==now.exclusiveSource;
 }
+// Explicit Off addresses the provider, not whichever window currently has focus.
+inline bool sameExplicitOffRoute(const Context& before,const Context& now){
+ return before.desktopOnly==now.desktopOnly&&before.steam==now.steam&&
+  before.virtualController==now.virtualController&&before.virtualStopPending==now.virtualStopPending;
+}
 inline bool canRetainDuringDesktopProofRenewal(Mode m,const Context& before,const Context& now){
  return m==Mode::Auto&&now.desktopProofWaitUntil&&(now.desktopOnly||now.exclusiveDesktop)&&
   before.desktopOnly==now.desktopOnly&&before.exclusiveDesktop==now.exclusiveDesktop&&
@@ -300,8 +305,9 @@ class Runtime {
    // decides afresh; no deferred OFF is carried into an allowed ON context.
    const bool providerChanged=releasePending&&!context.steam&&!releaseReceipt.value("backend",std::string{}).empty()&&
      deps.retainConfirmedState&&!deps.retainConfirmedState(releaseReceipt);
-   const bool sameGameRelease=releasePending&&m==priorMode&&m!=Mode::Off&&sameConfirmedGameRelease(previous,context);
-   if(refresh||first||(context!=previous&&!sameGameRelease)||m!=priorMode||providerChanged){if(providerChanged)first=true;clearRelease();}
+   const bool sameRelease=releasePending&&m==priorMode&&(m==Mode::Off?
+     sameExplicitOffRoute(previous,context):sameConfirmedGameRelease(previous,context));
+   if(refresh||first||(context!=previous&&!sameRelease)||m!=priorMode||providerChanged){if(providerChanged)first=true;clearRelease();}
    // Only the unconfirmed legacy cleanup can defer a desktop enable. Reuse
    // the existing policy cadence; never spin or carry it to another owner.
    // Switching away from YMCC changes Context::desktopOnly.
@@ -358,12 +364,21 @@ class Runtime {
    confirmedState=Json::object();
    if(d.on&&m!=Mode::Off){std::unique_lock lock(mx);if(cv.wait_for(lock,std::chrono::milliseconds(180),[&]{return stopping.load()||revision.load()!=rev;})){first=true;continue;}}
    const auto revisionCurrent=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m;};
+   bool explicitOffFocusChanged=false;
    const auto current=[&](Context* latest=nullptr){
     if(!revisionCurrent())return false;
     auto live=deps.observe();
-    if(live!=context&&(d.on||m==Mode::Off||!sameConfirmedGameRelease(context,live)))return false;
+    if(live!=context){
+     if(m==Mode::Off){
+      if(!sameExplicitOffRoute(context,live))return false;
+      explicitOffFocusChanged=true;
+     }else if(d.on||!sameConfirmedGameRelease(context,live))return false;
+    }
     if((guard&&!guard->valid())||!revisionCurrent())return false;
-    if(latest)*latest=std::move(live);
+    if(latest){
+     if(explicitOffFocusChanged){live.window=0;live.pid=0;live.created=0;live.foregroundImage.clear();live.foregroundClass.clear();}
+     *latest=std::move(live);
+    }
     return true;
    };
    auto valid=[&]{return current();};
@@ -438,6 +453,7 @@ public:
  void start(Deps value,Mode initial){if(worker.joinable())return;deps=std::move(value);selected.store(initial);stopping.store(false);worker=std::thread([this]{run();});}
  void wake(){revision.fetch_add(1);{std::lock_guard lock(mx);dirty=true;}cv.notify_all();}
  void desktopProviderAvailable(){{std::lock_guard lock(mx);dirty=true;}cv.notify_all();}
+ void foregroundChanged(){if(current()==Mode::Off)desktopProviderAvailable();else wake();}
  void desktopSampleReady(){ {std::lock_guard lock(mx);sample=true;}cv.notify_all(); }
  // Admission is short and can share the settings transaction; waiting never
  // holds that external lock or delays a newer mode request.

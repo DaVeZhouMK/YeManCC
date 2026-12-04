@@ -42,6 +42,7 @@ assert.ok(unissuedReturn>returnScope.indexOf('msiNativeForegroundDurableReturn('
 assert.match(extract(main,'mouseModeApplyState').code,/next->focus=focus;[\s\S]*nativeDesktopMouseRequestMatches\(\*next\)[\s\S]*nativeDesktopMouseSetRequest\(std::move\(next\)\)/);
 assert.ok(extract(main,'focusLightRecheckOnUi').code.includes('msiNativeForegroundResumeAfterLightDecision()'));
 const observe=extract(main,'mouseModeObserveForeground').code;
+assert.match(extract(main,'mousePolicyForegroundEvent').code,/else g_mousePolicy\.foregroundChanged\(\);/);
 assert.ok(observe.indexOf('desktopMouseRefreshGameProof(classified')<observe.indexOf('classified.desktopProofWaitUntil=now+remaining'));
 assert.ok(observe.includes('automatic&&desktopScoped&&rulesCurrent&&!classified.classificationKnown'));
 assert.ok(extract(main,'desktopMouseActiveRemainingMs').code.includes('desktopMouseGameProofRemaining('));

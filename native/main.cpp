@@ -71813,7 +71813,7 @@ static void CALLBACK mousePolicyForegroundEvent(HWINEVENTHOOK,DWORD,HWND,LONG,LO
     const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
     if(request&&ymcc::mousePolicy::exclusiveProviderStopping(request->input.load(std::memory_order_acquire)))
         g_mousePolicy.desktopProviderAvailable(); // notify without invalidating the source-owned stop
-    else g_mousePolicy.wake();
+    else g_mousePolicy.foregroundChanged();
 }
 static json mousePolicyGet() {
     std::lock_guard lock(g_mouseModeMx);

@@ -383,6 +383,60 @@ static void testAutoForeground(bool joy,bool exclusive=true){
         "confirmed game overrides pending foreground immediately for either backend");
     worker.stop();
 }
+static void testExplicitOffDuringFocusChurn(bool joy){
+    Context base;base.desktopOnly=!joy;base.exclusiveDesktop=true;base.exclusiveInput=2;
+    base.window=1;base.pid=2;base.created=3;base.identityKnown=base.classificationKnown=base.desktop=true;
+    std::atomic<bool> active{false},fail{true};
+    std::atomic<unsigned> reads{0},attempts{0};
+    std::atomic<std::uint64_t> tick{0};
+    std::atomic<bool> offReceiptWithoutFocus{false};
+    Runtime worker;
+    Deps deps;
+    deps.observe=[&]{
+        auto c=base;
+        if(worker.current()==Mode::Off){
+            c.exclusiveInput=0;c.exclusiveDesktop=false;
+            const auto read=++reads;
+            c.window=100+read;
+            if(read<=3)worker.foregroundChanged();
+        }
+        return c;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        const bool ok=valid()&&(on||!fail.load());
+        if(!on)++attempts;
+        if(ok)active=on;
+        return Json{{"ok",ok},{"on",active.load()},{"stateKnown",true},{"controlAllowed",true},
+            {"provider","ymcc"},{"backend",joy?"joyxoff":"ymcc"}};
+    };
+    deps.now=[&]{return std::chrono::steady_clock::time_point{std::chrono::milliseconds(tick.load())};};
+    deps.publish=[&](const Json& receipt){
+        if(receipt.value("mode",std::string{})=="off"&&receipt.value("backendReadbackFresh",false)&&
+           receipt.value("ok",false)&&!receipt.value("on",true))
+            offReceiptWithoutFocus=receipt.value("foregroundWindow",std::string{})=="0";
+    };
+    deps.retainConfirmedState=[](const Json&){return true;};
+    worker.start(std::move(deps),Mode::Auto);
+    need(until([&]{return worker.state().value("on",false);})&&active,"desktop starts before explicit Off");
+    worker.request(Mode::Off);
+    need(until([&]{return worker.state().value("policyReason",std::string{})=="manual_off";})&&attempts==1&&active,
+        "explicit Off reaches the current provider during focus churn");
+    tick=999;const auto before=reads.load();worker.desktopProviderAvailable();
+    need(until([&]{return reads>before;})&&attempts==1,"explicit Off focus churn does not accelerate release retry");
+    tick=1000;fail=false;worker.desktopProviderAvailable();
+    need(until([&]{return !worker.state().value("on",true);})&&attempts==2&&!active,
+        "explicit Off retry settles even while focus keeps changing");
+    need(until([&]{return offReceiptWithoutFocus.load();}),"focus-unstable Off cannot authorize a same-window cue");
+    auto next=base;next.window=3;
+    need(sameExplicitOffRoute(base,next),"Ordinary window change retains the explicit Off route");
+    next.steam=true;need(!sameExplicitOffRoute(base,next),"Steam takeover invalidates ordinary Off dispatch");
+    next=base;next.desktopOnly=!base.desktopOnly;
+    need(!sameExplicitOffRoute(base,next),"Provider switch invalidates old Off dispatch");
+    next=base;next.virtualController=true;
+    need(!sameExplicitOffRoute(base,next),"Virtual takeover invalidates ordinary Off dispatch");
+    next.virtualStopPending=2;auto older=next;older.virtualStopPending=1;
+    need(!sameExplicitOffRoute(older,next),"Old virtual stop cannot settle a new owner");
+}
 static void testDesktopProviderGameBoundary(){
     for(const bool desktopOnly:{false,true})for(const bool exclusive:{false,true}){
         Context desktop;desktop.window=1;desktop.pid=2;desktop.created=3;
@@ -605,6 +659,7 @@ int main(){try{
     testLiveFilterReadback();
     testDesktopProofDeadline();testRenewalRouting(false);testRenewalRouting(true);
     testDesktopProviderGameBoundary();
+    testExplicitOffDuringFocusChurn(false);testExplicitOffDuringFocusChurn(true);
     testAutoForeground(false);testAutoForeground(true);testAutoForeground(true,false);
     std::cout<<json{{"status","PASS"},{"checks",checks},{"hardware","NOT_TOUCHED"}}.dump()<<'\n';return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

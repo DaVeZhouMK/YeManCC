@@ -28,7 +28,7 @@ for(const variant of selected==='isolation-stop'?['Checked','Optimized']:variant
  const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8');
  if(selected==='isolation-stop'){
   const hook=extract(main,'mousePolicyForegroundEvent').code;
-  assert.match(hook,/if\(request&&ymcc::mousePolicy::exclusiveProviderStopping\(request->input\.load\(std::memory_order_acquire\)\)\)\s*g_mousePolicy\.desktopProviderAvailable\(\);[^\n]*\n\s*else g_mousePolicy\.wake\(\);/);
+  assert.match(hook,/if\(request&&ymcc::mousePolicy::exclusiveProviderStopping\(request->input\.load\(std::memory_order_acquire\)\)\)\s*g_mousePolicy\.desktopProviderAvailable\(\);[^\n]*\n\s*else g_mousePolicy\.foregroundChanged\(\);/);
  }
  fs.writeFileSync(path.join(dir,'mouse_mode_application_consumer.inc'),['mousePolicyWakeConfirmedGame','mouseModeObserveForeground'].map(name=>extract(main,name).code).join('\n'));
  let policy=['mouseModeRequestExpired','mousePolicySavedModeValid','mousePolicySaveMode','mousePolicySet','mousePolicySetDirect','mousePolicyCycle'].map(name=>extract(main,name).code).join('\n');
