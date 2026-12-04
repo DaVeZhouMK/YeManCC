@@ -17,8 +17,10 @@ const props = defineProps<{
   modelValue: string | number;
   options: readonly DropdownOption[];
   disabled?: boolean;
-  /** A persisted selection owns its confirmation, independently of menu dismissal. */
+  /** An accepted selection owns its confirmation, independently of menu dismissal. */
   commit?: (value: string | number, accepted: () => void) => void | Promise<void>;
+  /** Only the accepted selection uses this cue; opening and canceling stay unchanged. */
+  selectionCue?: 'DefaultOk' | 'InnerTabs';
   /** The current value may own an explicit retry after failed application. */
   retryCurrent?: boolean;
   /** Settings that must not test their own sound or vibration on activation. */
@@ -269,7 +271,7 @@ function select(i: number, power: FeedbackPower, menu: HTMLElement | null | unde
       void nextTick(() => {
         const target = triggerEl.value;
         if (generation === feedbackOpenGeneration && props.modelValue === o.value && ownsTrigger(target)) {
-          sendKeyFeedback('DefaultOk', target, origin);
+          sendKeyFeedback(props.selectionCue ?? 'DefaultOk', target, origin);
         }
       });
     });

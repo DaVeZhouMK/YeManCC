@@ -172,6 +172,51 @@ try {
     assert.deepEqual(await saved(),edited);
     cases.push({height, path:'AC/DC forward and reverse; A switches only the draft view'});
 
+    const mode = workbench.getByRole('button',{name:'调度模式',exact:true});
+    const modes = page.locator('[role="listbox"][data-gp-dropdown-menu]:not([inert])');
+    const manual = modes.getByRole('option',{name:'手动模式',exact:true});
+    const automatic = modes.getByRole('option',{name:'自动模式',exact:true});
+    const schemes = workbench.locator('[data-field="performance.powerSchemes.ac"]');
+    const windowsScheme = schemes.getByRole('button',{name:'节能',exact:true});
+    const yemanScheme = schemes.getByRole('button',{name:'野蛮系统电源',exact:true});
+    const savesBeforeChoices = await saves();
+    if (await schemes.count()) {
+      await focus(mode); await action('confirm','DefaultOk');
+      await automatic.tap();
+      await schemes.waitFor({state:'detached'});
+    }
+    await focus(mode); await action('confirm','DefaultOk');
+    await action('nav-down','BasicNav'); assert.equal(await active(manual),true);
+    await action('confirm','InnerTabs');
+    assert.equal(await active(mode),true);
+    await schemes.waitFor();
+    await action('confirm','DefaultOk'); await action('back','DefaultOk');
+    assert.equal(await active(mode),true);
+    await action('confirm','DefaultOk'); await action('confirm',null);
+    assert.equal(await modes.count(),0,'Choosing the active mode closes without a cue');
+    await focus(yemanScheme); await action('nav-right','BasicNav'); assert.equal(await active(windowsScheme),true);
+    await action('confirm','DefaultOk');
+    assert.equal(await windowsScheme.getAttribute('aria-pressed'),'true');
+    await action('confirm',null);
+    await expects(()=>yemanScheme.tap(),'DefaultOk','touch selects a different draft power scheme');
+    await expects(()=>yemanScheme.tap(),null,'touch cannot reconfirm the current power scheme');
+    await focus(mode); await action('confirm','DefaultOk');
+    await expects(()=>automatic.tap(),'InnerTabs','touch changes the draft mode with the same cue');
+    await schemes.waitFor({state:'detached'});
+    await page.evaluate(()=>window.__bootFeedback.sound(false));
+    await focus(mode); await action('confirm',null);
+    await action('nav-down',null); assert.equal(await active(manual),true);
+    await action('confirm',null); await schemes.waitFor();
+    await expects(()=>windowsScheme.tap(),null,'mute does not block a power scheme change');
+    assert.equal(await windowsScheme.getAttribute('aria-pressed'),'true');
+    await expects(()=>yemanScheme.tap(),null,'restore the original draft scheme while muted');
+    await focus(mode); await action('confirm',null); await automatic.tap();
+    await schemes.waitFor({state:'detached'});
+    await page.evaluate(()=>window.__bootFeedback.sound(true));
+    assert.equal(await saves(),savesBeforeChoices,'Draft feedback cannot save or apply the preset');
+    assert.deepEqual(await saved(),edited);
+    cases.push({height,path:'draft mode and power scheme: real direction, A, touch, B, no-op, muted and no save'});
+
     await category('optimization').tap();
     const libraryEntry=workbench.getByRole('button',{name:'管理全局快捷应用',exact:true});
     const library=page.getByRole('dialog',{name:'全局快捷应用库',exact:true});

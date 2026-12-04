@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue';
 import { feedbackOnChange } from '@/bridge/keyFeedback';
 import Dropdown from './Dropdown.vue';
 import { CONTROL_POWER_SCHEMES, normalizeContinuousControls } from '@/bridge/performanceControls';
@@ -119,6 +119,22 @@ function set(path: string, value: unknown) {
     }
     emit('change', next);
 }
+function commitScheduleMode(value: string | number, accepted: () => void) {
+    if (props.module !== 'performance' || props.disabled || (value !== 'manual' && value !== 'auto')) return;
+    const path = 'controls.' + side.value + '.mode';
+    if (get(path) === value) return;
+    set(path, value);
+    accepted(); // Dropdown confirms only after the new draft value reaches its model.
+}
+const scheduleModeSelection = { commit: commitScheduleMode, selectionCue: 'InnerTabs' } as const;
+function changePowerScheme(event: MouseEvent, value: typeof CONTROL_POWER_SCHEMES[number]['value']) {
+    if (!performanceManual.value || props.disabled || powerScheme.value === value) return;
+    const bank = side.value;
+    return feedbackOnChange(event, 'DefaultOk', value, () => side.value === bank && performanceManual.value && !props.disabled ? powerScheme.value : undefined, async () => {
+        set('powerSchemes.' + bank, value);
+        await nextTick();
+    });
+}
 const fields = computed<Field[]>(() => {
     if (props.module === 'performance') {
         const prefix = 'controls.' + side.value + '.', bank = data.value.controls?.[side.value];
@@ -215,12 +231,12 @@ onBeforeUnmount(() => {
  <div v-else class="boot-fields" :class="{'monitor-fields':module==='monitor'}">
   <template v-for="field in fields" :key="field.path">
   <div v-if="performanceManual && field.path==='controls.'+side+'.tdpCeiling'" class="boot-power-schemes" role="group" aria-label="电源方案" :data-field="'performance.powerSchemes.'+side">
-   <button v-for="option in CONTROL_POWER_SCHEMES" :key="option.value" :aria-pressed="powerScheme===option.value" :disabled="disabled" @click="set('powerSchemes.'+side,option.value)">{{option.value==='yeman'?'野蛮系统电源':option.label}}</button>
+   <button v-for="option in CONTROL_POWER_SCHEMES" :key="option.value" :aria-pressed="powerScheme===option.value" :disabled="disabled" data-key-feedback-own-cue @click="changePowerScheme($event,option.value)">{{option.value==='yeman'?'野蛮系统电源':option.label}}</button>
   </div>
   <div class="boot-field" :data-field="module+'.'+field.path">
    <Toggle v-if="field.type==='toggle'" :model-value="get(field.path)===true" :label="field.label" :disabled="disabled||field.disabled" @update:model-value="set(field.path,$event)"/>
    <Slider v-else-if="field.type==='range'" :model-value="typeof get(field.path)==='number'?get(field.path):field.min" :label="field.label" :min="field.min" :max="field.max" :step="field.step" :unit="field.unit" :disabled="disabled||field.disabled" @update:model-value="set(field.path,$event)"/>
-   <label v-else><span>{{field.label}}</span><Dropdown :model-value="get(field.path)??''" :options="field.options||[]" :aria-label="field.label" :disabled="disabled||field.disabled" @update:model-value="set(field.path,$event)"/></label>
+   <label v-else><span>{{field.label}}</span><Dropdown :model-value="get(field.path)??''" :options="field.options||[]" :aria-label="field.label" :disabled="disabled||field.disabled" v-bind="field.path==='controls.'+side+'.mode' ? scheduleModeSelection : undefined" @update:model-value="set(field.path,$event)"/></label>
   </div>
   </template>
  </div>
