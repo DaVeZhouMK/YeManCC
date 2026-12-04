@@ -15,12 +15,18 @@ const {chromium}=createRequire(path.join(runtime,'_screen-touchpads-polish.cjs')
 const out=process.env.YEMAN_SCREEN_TOUCHPADS_POLISH_VALIDATION?path.resolve(process.env.YEMAN_SCREEN_TOUCHPADS_POLISH_VALIDATION):path.resolve(root,'../../Build/Validation/ScreenTouchpads-Polish');fs.mkdirSync(out,{recursive:true});
 const selected=process.argv.includes('--auto-hide-relative-only'),steamAllOnly=process.argv.includes('--steam-all-only'),presetOnly=process.argv.includes('--preset-defaults-only');
 const choicesOnly=process.argv.includes('--choice-feedback-only');
-const feedbackOnly=choicesOnly||process.argv.includes('--master-feedback-only');
-if([selected,steamAllOnly,presetOnly,feedbackOnly].filter(Boolean).length>1)throw Error('Select exactly one screen scope');
-if(process.argv.slice(2).some(arg=>!['--auto-hide-relative-only','--steam-all-only','--preset-defaults-only','--master-feedback-only','--choice-feedback-only'].includes(arg)))throw Error('Unknown screen touchpad case selection');
+const slidersOnly=process.argv.includes('--slider-feedback-only');
+const masterOnly=process.argv.includes('--master-feedback-only');
+const feedbackOnly=choicesOnly||slidersOnly||masterOnly;
+if([selected,steamAllOnly,presetOnly,choicesOnly,slidersOnly,masterOnly].filter(Boolean).length>1)throw Error('Select exactly one screen scope');
+if(process.argv.slice(2).some(arg=>!['--auto-hide-relative-only','--steam-all-only','--preset-defaults-only','--master-feedback-only','--choice-feedback-only','--slider-feedback-only'].includes(arg)))throw Error('Unknown screen touchpad case selection');
 const css=[fs.readFileSync(path.join(root,'src/styles/tokens.css'),'utf8')],cases=[],errors=[];
 const mocks={
- 'feedback-power':`export const getSharedPowerLifecycle=()=>({});export const sharedPowerWriteScope=()=>[7,2,11];`,
+ 'feedback-power':`export const getSharedPowerLifecycle=()=>window.__fixture.padPower;
+ export const isUiPowerReady=state=>state?.phase==='ready';
+ export const sharedPowerWriteScope=state=>isUiPowerReady(state)?[state.generation,state.suspendSerial,state.observedNotificationSequence]:null;
+ export const sharedPowerOperationKey=state=>sharedPowerWriteScope(state)?.join(':');
+ export function onSharedPowerLifecycle(fn){const listener=()=>fn(getSharedPowerLifecycle());window.addEventListener('fixture:pad-power',listener);listener();return()=>window.removeEventListener('fixture:pad-power',listener);}`,
  '@/router':`export const ROUTES=[];`,
  '@/bridge/uiSettings':`export function getUiSetting(key){return key==='windowPlacement'?(window.__windowPlacement||'right'):undefined} export async function loadUiSettings(){}` ,
  '@/bridge/performanceSchedule':`export async function loadPerformanceSchedule(){return {enabled:false}}`,
@@ -53,10 +59,11 @@ const mocks={
  throw new Error('Unexpected production IPC: '+type);}`,
 };
 const fixture=`<script setup lang="ts">
-import {ref} from 'vue';import Steam from './src/components/SteamDeckMouseSensitivity.vue';import Pads from './src/components/ScreenTouchpadsSettings.vue';import Slider from './src/components/Slider.vue';
+import {ref} from 'vue';import Steam from './src/components/SteamDeckMouseSensitivity.vue';import Pads from './src/components/ScreenTouchpadsSettings.vue';import Slider from './src/components/Slider.vue';import BootFields from './src/components/BootModeFields.vue';
 const disabled=ref(false),regular=ref(50),persona=ref('steamdeck'),targetEnabled=ref(true);const preset=ref();window.__setPreset=(p,c)=>{preset.value=c;window.__setPersona(p,false)};function savePreset(c){window.__fixture.presetUpdates.push({persona:persona.value,config:structuredClone(c)});preset.value=c;}window.__disableSteam=v=>disabled.value=v;
+const boot=ref();window.__setBoot=c=>{boot.value=c;};function saveBoot(c){const snapshot=structuredClone(JSON.parse(JSON.stringify(c)));window.__fixture.bootUpdates.push(snapshot);boot.value=c;}
 window.__setPersona=(p,on=true)=>{window.__fixture.currentPersona=p;window.__fixture.targetEnabled=on;persona.value=p;targetEnabled.value=on;};
-</script><template><section><Steam :disabled="disabled"/><Pads :preset-config="preset" @preset-update="savePreset" :key="persona" :persona="persona" :steam-deck-enabled="persona==='steamdeck' && targetEnabled" :ps5-enabled="['dualsense-edge','dualsense','dualshock4'].includes(persona) && targetEnabled"/><Slider v-model="regular" label="普通滑条" :min="0" :max="100" :step="5"/></section></template>`;
+</script><template><section><Steam :disabled="disabled"/><BootFields v-if="boot" module="touch" :value="boot" :persona="persona" :disabled="false" :support="{}" :apps="[]" @change="saveBoot"/><Pads v-else :preset-config="preset" @preset-update="savePreset" :key="persona" :persona="persona" :steam-deck-enabled="persona==='steamdeck' && targetEnabled" :ps5-enabled="['dualsense-edge','dualsense','dualshock4'].includes(persona) && targetEnabled"/><Slider v-model="regular" label="普通滑条" :min="0" :max="100" :step="5"/></section></template>`;
 function compile(source,filename,resolveDir){const {descriptor,errors}=parse(source,{filename});assert.equal(errors.length,0);const id='data-v-'+createHash('sha256').update(filename).digest('hex').slice(0,8);let script=compileScript(descriptor,{id,inlineTemplate:true}).content;for(const style of descriptor.styles){const c=compileStyle({source:style.content,id,scoped:style.scoped});assert.equal(c.errors.length,0);css.push(c.code)}script=script.replace('export default','const _component=')+`\n_component.__scopeId=${JSON.stringify(id)};export default _component;`;return {contents:script,loader:'ts',resolveDir};}
 const entry=compile(fixture,'screen-touchpads-polish.vue',root);
 const bundle=await build({stdin:{...entry,contents:entry.contents.replace('export default _component;',`
@@ -65,12 +72,13 @@ import {bindKeyFeedbackDocument,readKeyFeedback,withKeyFeedbackInputPower} from 
 import {withGamepadActivation} from './src/gamepad/activationEvidence';
 window.__fixture={steam:{ok:true,available:true,percent:100,pending:false,steamRunning:true,liveAvailable:true},pads:{...screenTouchpadDefaults('steamdeck'),ok:true,available:true,visible:true},savedSteam:[],savedPads:[],presetUpdates:[],currentPersona:'steamdeck',targetEnabled:true};
 window.__fixture.padProfiles=Object.fromEntries(['disabled','steamdeck','dualsense-edge','elite'].map(p=>[p,screenTouchpadDefaults(p)]));
+window.__fixture.padPower={phase:'ready',generation:7,suspendSerial:2,observedNotificationSequence:11};
 ${feedbackOnly ? `
 const f=window.__fixture;f.sounds=[];f.holdMaster=true;
 f.pressMaster=element=>withKeyFeedbackInputPower([7,2,11],undefined,()=>withGamepadActivation(element,()=>element.click()));
 window.addEventListener('native:keyFeedback.sound',event=>f.sounds.push(event.detail));
 bindKeyFeedbackDocument('pad-master',readKeyFeedback(undefined));` : ''}
-createApp(_component).mount('#app');startGamepad({router:{currentRoute:{value:{path:'/button-mapping'}},push:async()=>{}}});`)},bundle:true,write:false,format:'iife',platform:'browser',loader:{'.svg':'dataurl','.png':'dataurl'},alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'actual-screen-touchpads-controls',setup(b){b.onResolve({filter:/.*/},args=>{if(feedbackOnly&&args.path==='./powerLifecycleState'&&args.importer.endsWith('keyFeedback.ts'))return {path:'feedback-power',namespace:'mock'};const key=args.path==='./ipc' && /src[/\\]bridge[/\\]/.test(args.importer)?'@/bridge/ipc':args.path;return mocks[key]?{path:key,namespace:'mock'}:undefined});b.onLoad({filter:/.*/,namespace:'mock'},args=>({contents:mocks[args.path],loader:'ts',resolveDir:root}));b.onLoad({filter:/\.vue$/},args=>compile(fs.readFileSync(path.normalize(args.path)===path.join(root,'src/components/ScreenTouchpadsSettings.vue')&&process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE?process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE:args.path,'utf8'),args.path,path.dirname(args.path)));}}]});
+createApp(_component).mount('#app');startGamepad({router:{currentRoute:{value:{path:'/button-mapping'}},push:async()=>{}}});`)},bundle:true,write:false,format:'iife',platform:'browser',loader:{'.svg':'dataurl','.png':'dataurl'},alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'actual-screen-touchpads-controls',setup(b){b.onResolve({filter:/.*/},args=>{if((args.path==='@/bridge/powerLifecycleState'&&args.importer.endsWith('ScreenTouchpadsSettings.vue'))||(feedbackOnly&&args.path==='./powerLifecycleState'&&args.importer.endsWith('keyFeedback.ts')))return {path:'feedback-power',namespace:'mock'};const key=args.path==='./ipc' && /src[/\\]bridge[/\\]/.test(args.importer)?'@/bridge/ipc':args.path;return mocks[key]?{path:key,namespace:'mock'}:undefined});b.onLoad({filter:/.*/,namespace:'mock'},args=>({contents:mocks[args.path],loader:'ts',resolveDir:root}));b.onLoad({filter:/\.vue$/},args=>compile(fs.readFileSync(path.normalize(args.path)===path.join(root,'src/components/ScreenTouchpadsSettings.vue')&&process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE?process.env.YMCC_SCREEN_TOUCHPAD_COMPONENT_SOURCE:args.path,'utf8'),args.path,path.dirname(args.path)));}}]});
 const html=`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><style>${css.join('\n')}body{margin:0;padding:20px;background:var(--bg-solid);color:var(--text);font-family:system-ui}section{max-width:520px}button.focused,input.focused{outline:2px solid var(--accent)}</style><div id="app"></div><script src="/fixture.js"></script></html>`;
 const server=createServer((r,res)=>{res.setHeader('Content-Type',r.url==='/fixture.js'?'text/javascript':'text/html;charset=utf-8');res.end(r.url==='/fixture.js'?bundle.outputFiles[0].text:html)});await new Promise(r=>server.listen(0,'127.0.0.1',r));
 let browser;
@@ -109,7 +117,141 @@ try{browser=await chromium.launch({headless:true,executablePath:process.env.YMCC
   cases.push({name:'auto-hide-'+seconds+'-seconds-persists-across-persona-switch',ok:true});
  }
  }
- if(choicesOnly){
+ if(slidersOnly){
+  page.setDefaultTimeout(6000);
+  const writes=()=>page.evaluate(()=>structuredClone(window.__fixture.savedPads));
+  const sounds=()=>page.evaluate(()=>window.__fixture.sounds);
+  const clear=()=>page.evaluate(()=>{window.__fixture.sounds.length=0;});
+  const expected=(...cues)=>cues.map(cue=>({cue,document:'pad-master',power:[7,2,11]}));
+  const pad=async (action,stamp=[7,2,11])=>{
+   await clear();
+   await page.evaluate(([action,stamp])=>window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action,repeat:false,provenance:{keyFeedbackPower:stamp}}})),[action,stamp]);
+   await page.evaluate(()=>new Promise(requestAnimationFrame));
+   return sounds();
+  };
+  const range=label=>page.getByRole('slider',{name:label,exact:true});
+  const finish=()=>page.evaluate(()=>{const f=window.__fixture;const done=f.finishMaster;delete f.finishMaster;done('ok');});
+  const ready=label=>page.waitForFunction(label=>[...document.querySelectorAll('input[type=range]')].some(el=>!el.disabled&&el.getAttribute('aria-label')===label),label);
+  const held=()=>page.waitForFunction(()=>typeof window.__fixture.finishMaster==='function');
+  await page.evaluate(()=>{window.__fixture.holdMaster=false;});
+  await chooseControl('左触摸板映射模式','模拟鼠标');
+  await page.evaluate(()=>{window.__fixture.holdMaster=true;});
+  for(const height of [720,800]){
+   await page.setViewportSize({width:1280,height});
+   for(const [label,key] of [['触摸板缩放','scale'],['触摸板显示透明度','transparency'],['触摸板鼠标灵敏度','mouseSensitivity']]){
+    const slider=range(label),before=(await writes()).length;
+    await ready(label);
+    const start=Number(await slider.inputValue());
+    await slider.focus();assert.deepEqual(await pad('confirm'),expected('DefaultOk'));
+    assert.deepEqual(await pad('nav-right'),expected('SliderUp'));
+    assert.equal(await slider.inputValue(),String(start+5));
+    // Wait past the old debounce; a held edit is not a save.
+    await page.waitForTimeout(240);
+    assert.equal((await writes()).length,before,'A held draft must never write');
+    assert.deepEqual(await pad('back'),[]);
+    assert.equal(await slider.inputValue(),String(start));
+    assert.equal((await writes()).length,before);
+    await slider.focus();assert.deepEqual(await pad('confirm'),expected('DefaultOk'));
+    assert.deepEqual(await pad('nav-left'),expected('SliderDown'));
+    assert.deepEqual(await pad('confirm'),expected('DefaultOk'));
+    await held();
+    assert.deepEqual((await writes()).at(-1),{persona:'steamdeck',config:{[key]:start-5}});
+    await clear();await finish();await ready(label);
+    assert.deepEqual(await sounds(),[],'The receipt never replays the edit cue');
+    assert.equal(await slider.inputValue(),String(start-5));
+    assert.equal((await writes()).length,before+1);
+   }
+   const label='触摸板缩放';
+   const scale=range(label), start=await scale.inputValue(), before=(await writes()).length;
+   await scale.focus();await pad('confirm');await pad('nav-right');
+   await page.evaluate(()=>{
+    const f=window.__fixture;f.padPower={phase:'suspending',generation:8,suspendSerial:3,observedNotificationSequence:12};
+    window.dispatchEvent(new Event('fixture:pad-power'));
+   });
+   assert.equal(await scale.inputValue(),start);
+   await clear();
+   await scale.evaluate(el=>{el.value=String(Number(el.value)+5);el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));});
+   assert.equal((await writes()).length,before);
+   assert.deepEqual(await sounds(),[]);
+   await page.evaluate(()=>{
+    window.__fixture.padPower={phase:'ready',generation:7,suspendSerial:2,observedNotificationSequence:11};
+    window.dispatchEvent(new Event('fixture:pad-power'));
+   });
+   const box=await scale.boundingBox(), y=box.y+box.height/2;
+   const cdp=await page.context().newCDPSession(page);
+   try {
+    const send=(type,x)=>cdp.send('Input.dispatchTouchEvent',{type,touchPoints:x===undefined?[]:[{x,y}]});
+    await send('touchStart',box.x+box.width*.32);await send('touchMove',box.x+box.width*.7);
+    await page.waitForFunction(([name,value])=>document.querySelector('input[aria-label="'+name+'"]').value!==value,[label,start]);
+    assert.equal((await writes()).length,before);
+    await clear();await send('touchCancel');
+    await page.waitForFunction(([name,value])=>document.querySelector('input[aria-label="'+name+'"]').value===value,[label,start]);
+    assert.equal((await writes()).length,before);assert.deepEqual(await sounds(),[]);
+    await send('touchStart',box.x+box.width*.32);await send('touchMove',box.x+box.width*.7);
+    await page.waitForFunction(([name,value])=>document.querySelector('input[aria-label="'+name+'"]').value!==value,[label,start]);
+    const attempt=Number(await scale.inputValue());
+    await send('touchEnd');await held();
+    assert.equal((await writes()).length,before+1);
+    assert.deepEqual((await writes()).at(-1),{persona:'steamdeck',config:{scale:attempt}});
+    assert.deepEqual(await sounds(),expected(attempt>Number(start)?'SliderUp':'SliderDown'));
+    await clear();await finish();await ready(label);assert.deepEqual(await sounds(),[]);
+   } finally { await cdp.detach(); }
+   cases.push({name:'all live slider edits confirm once or cancel without writing at 1280x'+height,ok:true});
+   const liveWrites=(await writes()).length;
+   const boot={profiles:{steamdeck:{layout:'dual',enabled:true,leftMode:'mouse',scale:50,transparency:45,mouseSensitivity:100},elite:{scale:170}}};
+   const bootUpdates=()=>page.evaluate(()=>structuredClone(window.__fixture.bootUpdates));
+   await page.evaluate(config=>{window.__fixture.bootUpdates=[];window.__setBoot(config);},boot);
+   await ready(label);
+   assert.equal(await scale.inputValue(),'50');
+   for(const sliderLabel of ['触摸板缩放','触摸板显示透明度','触摸板鼠标灵敏度']){
+    const slider=range(sliderLabel), initial=await slider.inputValue();
+    await slider.focus();assert.deepEqual(await pad('confirm'),expected('DefaultOk'));
+    assert.equal(await slider.getAttribute('data-boot-slider-editing'),null,'No second draft in BootModeFields');
+    assert.deepEqual(await pad('nav-right'),expected('SliderUp'));
+    assert.equal(await slider.inputValue(),String(Number(initial)+5));
+    assert.deepEqual(await bootUpdates(),[]);
+    assert.deepEqual(await pad('back'),[]);
+    assert.equal(await slider.inputValue(),initial);
+    assert.deepEqual(await bootUpdates(),[]);
+   }
+   const bootBox=await scale.boundingBox();
+   const bootCdp=await page.context().newCDPSession(page);
+   try {
+    const touch=(type,ratio)=>bootCdp.send('Input.dispatchTouchEvent',{type,touchPoints:ratio===undefined?[]:[{x:bootBox.x+bootBox.width*ratio,y:bootBox.y+bootBox.height/2}]});
+    await clear();await touch('touchStart',.01);await touch('touchEnd');
+    assert.equal(await scale.inputValue(),'50');assert.deepEqual(await bootUpdates(),[]);assert.deepEqual(await sounds(),[]);
+    await touch('touchStart',.4);await touch('touchMove',.7);
+    await page.waitForFunction(()=>document.querySelector('input[aria-label="触摸板缩放"]').value!=='50');
+    await clear();await touch('touchCancel');
+    assert.equal(await scale.inputValue(),'50');assert.deepEqual(await bootUpdates(),[]);assert.deepEqual(await sounds(),[]);
+    await touch('touchStart',.4);await touch('touchMove',.7);
+    const value=Number(await scale.inputValue());assert.ok(value>50);
+    await touch('touchEnd');
+    assert.deepEqual(await bootUpdates(),[{profiles:{...boot.profiles,steamdeck:{...boot.profiles.steamdeck,scale:value}}}]);
+    assert.deepEqual(await sounds(),expected('SliderUp'));
+   } finally { await bootCdp.detach(); }
+   const transparency=range('触摸板显示透明度');
+   await transparency.focus();assert.deepEqual(await pad('confirm'),expected('DefaultOk'));
+   assert.deepEqual(await pad('nav-right'),expected('SliderUp'));
+   assert.deepEqual(await pad('confirm'),expected('DefaultOk'));
+   const updates=await bootUpdates();assert.equal(updates.length,2);
+   assert.deepEqual(updates[1],{profiles:{...updates[0].profiles,steamdeck:{...updates[0].profiles.steamdeck,transparency:50}}});
+   assert.equal((await writes()).length,liveWrites,'Boot draft must not touch the live profile');
+   await page.evaluate(()=>window.__setBoot(undefined));await ready(label);
+   cases.push({name:'real BootModeFields owns no nested slider draft and updates one field at 1280x'+height,ok:true});
+   const previousScale=await scale.inputValue();
+   await scale.focus();await pad('confirm');await pad(Number(previousScale)>50?'nav-left':'nav-right');
+   assert.notEqual(await scale.inputValue(),previousScale);
+   await switchPersona('dualsense-edge');
+   await switchPersona('steamdeck');
+   assert.equal(await scale.inputValue(),previousScale);
+   assert.equal((await writes()).length,liveWrites,'Changing profile must discard the draft');
+   cases.push({name:'profile switch discards an active slider draft at 1280x'+height,ok:true});
+  }
+  assert.deepEqual(errors,[]);
+  fs.writeFileSync(path.join(out,'browser-verification.json'),JSON.stringify({ok:true,selection:'slider-feedback-only',cases,errors,realGamepadEngine:true,realVueComponents:true,realDeviceWrites:false},null,2));
+  console.log(`SCREEN_SLIDER_FEEDBACK_OK ${cases.length}`);
+ }else if(choicesOnly){
   const reads=()=>page.evaluate(()=>window.__fixture.padReads);
   const writes=()=>page.evaluate(()=>structuredClone(window.__fixture.savedPads));
   const sounds=()=>page.evaluate(()=>window.__fixture.sounds);
@@ -379,19 +521,20 @@ try{browser=await chromium.launch({headless:true,executablePath:process.env.YMCC
  assert.equal(await scale.getAttribute('min'),'50');assert.equal(await scale.getAttribute('max'),'200');assert.equal(await scale.getAttribute('step'),'5');assert.equal(await scale.getAttribute('data-gp-accelerate'),'false');cases.push({name:'scale-bounds-step-and-no-acceleration',ok:true});
  await scale.focus();await action('confirm');await action('nav-right');await checkValue('scale-gamepad-right-105',105,scale);await action('nav-left');await checkValue('scale-gamepad-left-100',100,scale);
  await action('slider-increase');await checkValue('scale-gamepad-trigger-105',105,scale);await action('slider-decrease');await checkValue('scale-gamepad-trigger-100',100,scale);await action('confirm');await page.waitForTimeout(220);
- assert.ok((await page.evaluate(()=>window.__fixture.savedPads)).some(p=>p.persona==='steamdeck' && p.config.scale===100));cases.push({name:'scale-gamepad-save-through-production-bridge',ok:true});
+ assert.equal((await page.evaluate(()=>window.__fixture.savedPads)).some(p=>p.persona==='steamdeck' && p.config.scale===100),false);cases.push({name:'unchanged-scale-gamepad-confirm-does-not-save',ok:true});
  await scale.press('ArrowRight');await checkValue('scale-keyboard-right-exactly-5',105,scale);await scale.press('ArrowLeft');await checkValue('scale-keyboard-left-exactly-5',100,scale);await page.waitForTimeout(220);
  await setRange('触摸板缩放',50);await scale.focus();await action('confirm');await action('nav-left');await checkValue('scale-minimum-remains-50',50,scale);await action('nav-right');await checkValue('scale-minimum-right-55',55,scale);await action('confirm');await page.waitForTimeout(220);
  await setRange('触摸板缩放',200);await scale.focus();await action('confirm');await action('nav-right');await checkValue('scale-maximum-remains-200',200,scale);await action('nav-left');await checkValue('scale-maximum-left-195',195,scale);await action('confirm');await page.waitForTimeout(220);
  await setRange('触摸板缩放',100);
  async function setLayout(name){await page.locator('.screen-touchpad-layout button').click();await page.locator('.dd-menu:visible').last().getByRole('option',{name,exact:true}).click();await page.waitForTimeout(80)}
  async function enablePads(){await setLayout('双触摸板')}
- async function setRange(label,value){await page.locator('input[aria-label="'+label+'"]').evaluate((el,value)=>{el.value=String(value);el.dispatchEvent(new Event('input',{bubbles:true}))},value);await page.waitForTimeout(220)}
+ async function stageRange(label,value){const slider=page.getByRole('slider',{name:label,exact:true});await slider.focus();await action('confirm');await slider.evaluate((el,value)=>{el.value=String(value);el.dispatchEvent(new Event('input',{bubbles:true}));},value);}
+ async function setRange(label,value){await stageRange(label,value);await action('confirm');}
  for(const [persona,opacity,size] of [['disabled',35,50],['dualsense-edge',70,150],['elite',60,200]]){await switchPersona(persona);await enablePads();assert.equal(await controlValue('触摸板触摸反馈'),'中震动反馈');cases.push({name:persona+'-enabled-layout-inherits-medium-feedback',ok:true});await checkValue(persona+'-default-80',80,transparency);await checkValue(persona+'-default-scale-100',100,scale);await setRange('触摸板显示透明度',opacity);await checkValue(persona+'-independent-opacity',opacity,transparency);await setRange('触摸板缩放',size);await checkValue(persona+'-independent-scale',size,scale);}
  for(const [persona,opacity,size] of [['disabled',35,50],['dualsense-edge',70,150],['elite',60,200],['steamdeck',85,100]]){await switchPersona(persona);await checkValue(persona+'-restored-opacity',opacity,transparency);await checkValue(persona+'-restored-scale',size,scale);}
- await transparency.evaluate(el=>{el.value='95';el.dispatchEvent(new Event('input',{bubbles:true}))});await switchPersona('dualsense-edge');await setRange('触摸板显示透明度',65);const profiles=await page.evaluate(()=>window.__fixture.padProfiles);assert.equal(profiles.steamdeck.transparency,95);assert.equal(profiles['dualsense-edge'].transparency,65);assert.equal(profiles.disabled.transparency,35);cases.push({name:'fast-persona-switch-drains-save-to-original-slot',ok:true});
- await switchPersona('steamdeck');await scale.evaluate(el=>{el.value='105';el.dispatchEvent(new Event('input',{bubbles:true}))});await switchPersona('elite');await setRange('触摸板缩放',175);
- const scaleProfiles=await page.evaluate(()=>window.__fixture.padProfiles);assert.equal(scaleProfiles.steamdeck.scale,105);assert.equal(scaleProfiles.elite.scale,175);assert.equal(scaleProfiles['dualsense-edge'].scale,150);assert.equal(scaleProfiles.disabled.scale,50);cases.push({name:'fast-scale-switch-drains-save-to-original-profile',ok:true});
+ await stageRange('触摸板显示透明度',95);await switchPersona('dualsense-edge');await setRange('触摸板显示透明度',65);const profiles=await page.evaluate(()=>window.__fixture.padProfiles);assert.equal(profiles.steamdeck.transparency,85);assert.equal(profiles['dualsense-edge'].transparency,65);assert.equal(profiles.disabled.transparency,35);cases.push({name:'fast-persona-switch-discards-unconfirmed-transparency',ok:true});
+ await switchPersona('steamdeck');await stageRange('触摸板缩放',105);await switchPersona('elite');await setRange('触摸板缩放',175);
+ const scaleProfiles=await page.evaluate(()=>window.__fixture.padProfiles);assert.equal(scaleProfiles.steamdeck.scale,100);assert.equal(scaleProfiles.elite.scale,175);assert.equal(scaleProfiles['dualsense-edge'].scale,150);assert.equal(scaleProfiles.disabled.scale,50);cases.push({name:'fast-persona-switch-discards-unconfirmed-scale',ok:true});
  await switchPersona('disabled');await page.locator('.screen-touchpad-mode').first().locator('button').click();assert.equal(await page.locator('.dd-menu:visible').last().getByRole('option',{name:'SteamDeck 左触摸板 (Steam内设置)',exact:true}).count(),0);await page.keyboard.press('Escape');cases.push({name:'non-SteamDeck-mode-does-not-offer-native-Deck-pad',ok:true});
  await switchPersona('steamdeck',false);
  assert.ok((await page.locator('.screen-touchpad-mode').first().innerText()).replace(/\s+/g,'').includes('SteamDeck左触摸板Steam内设置'));

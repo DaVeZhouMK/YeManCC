@@ -1,12 +1,15 @@
 <script setup lang="ts">
 // [AI:USER:TOUCHPAD] 布局/映射/专用键/背键→改变相应屏幕控件；自动隐藏后触摸原区域可恢复，隐藏不代表释放手柄功能。
 // 不同虚拟输出可选项按实际支持呈现；触摸反馈不等于游戏震动，不能据同一开关推断全部反馈能力。
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue';
 import Toggle from '@/components/Toggle.vue';
 import Dropdown from '@/components/Dropdown.vue';
 import Slider from '@/components/Slider.vue';
 import { getUiSetting, loadUiSettings } from '@/bridge/uiSettings';
 import { isNativeRuntime, on } from '@/bridge/ipc';
+import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
+import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { resolveScreenTouchpadPreset } from '@/bridge/screenTouchpadDefaults';
 import { LEFT_TOUCHPAD_MODES, RIGHT_TOUCHPAD_MODES, SINGLE_TOUCHPAD_MODES, SCREEN_TOUCHPAD_LAYOUTS,
   screenSummonPositions, STANDALONE_SPECIAL_MODES, TOUCH_FEEDBACK_MODES, SCREEN_AUTO_HIDE_OPTIONS, screenTouchpadsGet, screenTouchpadsSet, screenTouchpadProfile, screenTouchpadDefaults,
@@ -22,14 +25,10 @@ const summonOptions=computed(()=>screenSummonPositions(placement.value));
 function syncPlacement(){placement.value=getUiSetting('windowPlacement');}
 const state = ref<ScreenTouchpadState>({ ...screenTouchpadDefaults(profile), persona: profile, ok: true, available: true, visible: false });
 const loading = ref(true), saving = ref(false);
-const committingChoice = ref(false);
 const error = ref('');
 let disposed = false, generation = 0;
 let feedbackEpoch = 0;
 let unsubscribe: (() => void) | undefined;
-let queued: Partial<ScreenTouchpadConfig> = {};
-let debounce: ReturnType<typeof setTimeout> | undefined;
-let inFlight: Promise<ScreenTouchpadState> | undefined;
 const baseLocked = computed(() => props.disabled || loading.value);
 const masterEnabled = computed(() => state.value.masterEnabled !== false);
 const locked = computed(() => baseLocked.value || !masterEnabled.value);
@@ -84,7 +83,7 @@ function nativeFailure(state: ScreenTouchpadState): string {
 }
 const status = computed(() => error.value || ((standaloneSpecial || profile === 'steamdeck' || state.value.standaloneSpecialMode === 'steamdeck') && specialErrors[state.value.standaloneSpecialStatus ?? '']) || nativeFailure(state.value));
 async function refresh(): Promise<void> {
-  if (disposed || saving.value || Object.keys(queued).length) return;
+  if (disposed || saving.value) return;
   if(props.presetConfig){state.value={...resolveScreenTouchpadPreset(profile,props.presetConfig),persona:profile,ok:true,available:true,visible:false,reason:'boot-mode-preset'};loading.value=false;return;}
   const ticket = ++generation;
   try {
@@ -94,19 +93,17 @@ async function refresh(): Promise<void> {
   }
   catch (e) { if (!disposed && ticket === generation) error.value = e instanceof Error ? e.message : String(e); }
 }
-async function flush(): Promise<ScreenTouchpadState | undefined> {
-  if (debounce !== undefined) { clearTimeout(debounce); debounce = undefined; }
-  if (disposed || baseLocked.value || saving.value || !Object.keys(queued).length) return;
-  const patch = queued; queued = {}; ++generation; saving.value = true;
+async function saveLivePatch(patch: Partial<ScreenTouchpadConfig>): Promise<ScreenTouchpadState | undefined> {
+  ++generation;
+  saving.value = true;
   try {
-    inFlight = screenTouchpadsSet(patch, profile);
-    const next = await inFlight;
+    const next = await screenTouchpadsSet(patch, profile);
     if (!disposed) {
       if (next?.persona !== profile || (isNativeRuntime ? next.settingsSaved !== true : next.ok !== true)) {
         error.value = next?.reason === 'settings-write-failed' ? '设置保存失败，未应用。' : '设置未成功应用，请重试。';
         await refreshAfterFailure();
       } else {
-        state.value = { ...next, ...queued };
+        state.value = next;
         // A committed config with a native error is rendered from actual state;
         // do not label it unsaved or freeze a stale runtime message in error.value.
         error.value = !next.ok && !next.error ? '设置已保存，但触摸板暂未就绪，请重新开启后重试。' : '';
@@ -114,51 +111,37 @@ async function flush(): Promise<ScreenTouchpadState | undefined> {
       }
     }
   } catch (e) { if (!disposed) { error.value = e instanceof Error ? e.message : String(e); await refreshAfterFailure(); } }
-  finally { inFlight = undefined; if (!disposed) { saving.value = false; if (Object.keys(queued).length) void flush(); } }
+  finally { saving.value = false; }
 }
 async function refreshAfterFailure(): Promise<void> {
   try {
     const actual = await screenTouchpadsGet(profile);
     if (actual?.persona === profile) {
-      if (!disposed) state.value = { ...actual, ...queued };
+      if (!disposed) state.value = actual;
       return;
     }
   } catch { /* retain failure */ }
-  if (!disposed) { queued = {}; loading.value = true; }
+  if (!disposed) loading.value = true;
 }
 function editPreset(preset: ScreenTouchpadConfig, patch: Partial<ScreenTouchpadConfig>): void {
   state.value = { ...state.value, ...patch };
   emit('preset-update', { ...preset, ...patch });
 }
-function changeSlider(patch: Partial<ScreenTouchpadConfig>): void {
-  if (locked.value || committingChoice.value || disposed) return;
-  if (props.presetConfig) { editPreset(props.presetConfig, patch); return; }
-  state.value = { ...state.value, ...patch };
-  queued = { ...queued, ...patch };
-  if (debounce !== undefined) clearTimeout(debounce);
-  debounce = setTimeout(() => { debounce = undefined; void flush(); }, 180);
-}
 function matchesPatch(config: ScreenTouchpadConfig, patch: Partial<ScreenTouchpadConfig>): boolean {
   return (Object.keys(patch) as (keyof ScreenTouchpadConfig)[]).every(key => config[key] === patch[key]);
 }
-async function commitChoice(patch: Partial<ScreenTouchpadConfig>, accepted: () => void): Promise<void> {
-  if (disposed || baseLocked.value || saving.value || committingChoice.value ||
+async function commitChoice(patch: Partial<ScreenTouchpadConfig>, accepted?: () => void): Promise<void> {
+  if (disposed || baseLocked.value || saving.value ||
       (!masterEnabled.value && patch.masterEnabled === undefined) || matchesPatch(state.value, patch)) return;
   const epoch = feedbackEpoch;
   if (props.presetConfig) {
     editPreset(props.presetConfig, patch);
-    accepted();
+    accepted?.();
     return;
   }
-  committingChoice.value = true;
-  queued = { ...queued, ...patch };
-  try {
-    const result = await flush();
-    if (!disposed && !props.presetConfig && epoch === feedbackEpoch && result?.ok === true &&
-        matchesPatch(result, patch) && matchesPatch(state.value, patch)) accepted();
-  } finally {
-    committingChoice.value = false;
-  }
+  const result = await saveLivePatch(patch);
+  if (accepted && !disposed && !props.presetConfig && epoch === feedbackEpoch && result?.ok === true &&
+      matchesPatch(result, patch) && matchesPatch(state.value, patch)) accepted();
 }
 function commitMaster(value: boolean, accepted: () => void): Promise<void> {
   if (value === masterEnabled.value) return Promise.resolve();
@@ -183,26 +166,95 @@ function commitLayout(layout: ScreenTouchpadConfig['layout'], accepted: () => vo
   if (layout === 'single' && state.value.singleMode === 'dualsense' && !psAllowed.value) patch.singleMode = 'mouse';
   return commitChoice(patch, accepted);
 }
+
+type SliderField = 'scale' | 'transparency' | 'mouseSensitivity';
+const sliderDraft = shallowRef<{ field: SliderField; input: HTMLInputElement; panel: HTMLElement;
+  from: number; value: number; power: string }>();
+let stopSliderPower: (() => void) | undefined;
+let stopSliderVisibility: (() => void) | undefined;
+function sliderPower(power = getSharedPowerLifecycle()) {
+  if (!power && !isNativeRuntime) return 'browser';
+  return isUiPowerReady(power) ? sharedPowerOperationKey(power) : undefined;
+}
+function ownsSlider(input: HTMLInputElement) {
+  if (!isUiVisible() || !isControlAvailable(input)) return false;
+  const modal = topGamepadModal(document);
+  return !modal || modal.contains(input);
+}
+function cancelSlider() {
+  sliderDraft.value = undefined;
+  stopSliderPower?.(); stopSliderPower = undefined;
+  stopSliderVisibility?.(); stopSliderVisibility = undefined;
+}
+function endSlider(event: Event) {
+  const draft = sliderDraft.value;
+  if (!draft || draft.input !== event.target) return;
+  // Slider signals edit end before commit. A no-change release has no commit.
+  queueMicrotask(() => { if (sliderDraft.value === draft) cancelSlider(); });
+}
+function invalidateSlider() {
+  const draft = sliderDraft.value;
+  if (!draft) return;
+  cancelSlider();
+  window.dispatchEvent(new CustomEvent('gp:slider-edit-invalidated', { detail: { panel: draft.panel, input: draft.input } }));
+}
+function beginSlider(field: SliderField, event: Event) {
+  const input = event.target;
+  const panel = event.currentTarget;
+  const power = sliderPower();
+  if (disposed || choicesLocked.value || !power || !(input instanceof HTMLInputElement) ||
+      !(panel instanceof HTMLElement) || !ownsSlider(input)) return;
+  if (sliderDraft.value?.input === input) return;
+  invalidateSlider();
+  const from = state.value[field];
+  const draft = { field, input, panel, from, value: from, power };
+  sliderDraft.value = draft;
+  const stopVisibility = onUiVisibilityChange(visibility => { if (!visibility.visible) invalidateSlider(); });
+  if (sliderDraft.value !== draft) { stopVisibility(); return; }
+  stopSliderVisibility = stopVisibility;
+  if (!isNativeRuntime) return;
+  const stopPower = onSharedPowerLifecycle(state => {
+    if (sliderDraft.value && sliderDraft.value.power !== sliderPower(state)) invalidateSlider();
+  }, { observeNotificationSequence: true, observeSuspendSerial: true });
+  if (sliderDraft.value === draft) stopSliderPower = stopPower;
+  else stopPower();
+}
+function sliderValue(field: SliderField): number {
+  const draft = sliderDraft.value;
+  return draft?.field === field ? draft.value : state.value[field];
+}
+function updateSlider(field: SliderField, value: number) {
+  const draft = sliderDraft.value;
+  if (draft?.field === field) sliderDraft.value = { ...draft, value };
+}
+function commitSlider(field: SliderField, value: number) {
+  const draft = sliderDraft.value;
+  if (!draft || draft.field !== field) return;
+  cancelSlider();
+  if (draft.value !== value || draft.from === value || draft.from !== state.value[field] ||
+      draft.power !== sliderPower() || choicesLocked.value || !ownsSlider(draft.input)) return;
+  void commitChoice({ [field]: value });
+}
+watch([state, choicesLocked, overlaysEnabled, mouseEnabled], () => {
+  const draft = sliderDraft.value;
+  if (draft && (choicesLocked.value || !overlaysEnabled.value || draft.from !== state.value[draft.field] ||
+      (draft.field === 'mouseSensitivity' && (state.value.layout === 'off' || !mouseEnabled.value)))) invalidateSlider();
+}, { flush: 'sync' });
+watch(() => props.presetConfig, invalidateSlider, { flush: 'sync' });
 watch(()=>props.presetConfig,()=>{if(props.presetConfig)void refresh();});
 onMounted(() => {
   window.addEventListener('ui-settings:loaded',syncPlacement);
   window.addEventListener('ui-settings:changed',syncPlacement);
   void loadUiSettings().then(syncPlacement).catch(()=>{}); void refresh(); if(props.presetConfig)return;unsubscribe = on<ScreenTouchpadState>('screenTouchpads.updated', next => {
-  if (!disposed && next.persona === profile && !saving.value && !Object.keys(queued).length) { ++generation; state.value = next; loading.value = false; }
+  if (!disposed && next.persona === profile && !saving.value) { ++generation; state.value = next; loading.value = false; }
 }); });
 onActivated(() => { syncPlacement();void refresh(); });
-onDeactivated(() => { ++feedbackEpoch; void flush(); });
+onDeactivated(() => { ++feedbackEpoch; invalidateSlider(); });
 onBeforeUnmount(() => {
   window.removeEventListener('ui-settings:loaded',syncPlacement);
   window.removeEventListener('ui-settings:changed',syncPlacement);
-  // Drain the final debounced value behind an existing save, including on fast navigation.
-  const finalPatch = queued; queued = {};
-  if (Object.keys(finalPatch).length) {
-    const prior = inFlight ?? Promise.resolve();
-    void prior.catch(() => undefined).then(() => screenTouchpadsSet(finalPatch, profile)).catch(() => undefined);
-  }
+  invalidateSlider();
   disposed = true; ++generation; unsubscribe?.();
-  if (debounce !== undefined) clearTimeout(debounce);
 });
 </script>
 
@@ -253,13 +305,16 @@ onBeforeUnmount(() => {
           aria-label="触摸板触摸反馈" :commit="(value, accepted) => commitChoice({ touchFeedback: value as ScreenTouchpadConfig['touchFeedback'] }, accepted)" />
       </div>
     </div>
-    <div v-if="overlaysEnabled" class="screen-touchpad-sliders">
-      <Slider :model-value="state.scale" label="触摸板缩放" unit="%" :min="50" :max="200" :step="5"
-        :accelerate="false" :disabled="locked || committingChoice" @update:model-value="changeSlider({ scale: $event })" />
-      <Slider :model-value="state.transparency" label="触摸板显示透明度" unit="%" :min="0" :max="100" :step="5" title="触摸板和屏幕按键按住时可见度提升 50%（最高 100%）并显示外发光，松开恢复。"
-        :disabled="locked || committingChoice" @update:model-value="changeSlider({ transparency: $event })" />
-      <Slider v-if="state.layout !== 'off' && mouseEnabled" class="screen-touchpad-mouse-sensitivity" :model-value="state.mouseSensitivity" label="触摸板鼠标灵敏度" unit="%"
-        :min="10" :max="300" :step="5" :disabled="locked || committingChoice" @update:model-value="changeSlider({ mouseSensitivity: $event })" />
+    <div v-if="overlaysEnabled" class="screen-touchpad-sliders" @gp:slider-edit-end="endSlider">
+      <Slider :model-value="sliderValue('scale')" require-edit-start data-gp-slider-draft label="触摸板缩放" unit="%" :min="50" :max="200" :step="5"
+        :accelerate="false" :disabled="choicesLocked" @gp:slider-edit-start="beginSlider('scale', $event)" @gp:slider-edit-cancel="cancelSlider"
+        @update:model-value="updateSlider('scale', $event)" @commit="commitSlider('scale', $event)" />
+      <Slider :model-value="sliderValue('transparency')" require-edit-start data-gp-slider-draft label="触摸板显示透明度" unit="%" :min="0" :max="100" :step="5" title="触摸板和屏幕按键按住时可见度提升 50%（最高 100%）并显示外发光，松开恢复。"
+        :disabled="choicesLocked" @gp:slider-edit-start="beginSlider('transparency', $event)" @gp:slider-edit-cancel="cancelSlider"
+        @update:model-value="updateSlider('transparency', $event)" @commit="commitSlider('transparency', $event)" />
+      <Slider v-if="state.layout !== 'off' && mouseEnabled" class="screen-touchpad-mouse-sensitivity" :model-value="sliderValue('mouseSensitivity')" require-edit-start data-gp-slider-draft label="触摸板鼠标灵敏度" unit="%"
+        :min="10" :max="300" :step="5" :disabled="choicesLocked" @gp:slider-edit-start="beginSlider('mouseSensitivity', $event)" @gp:slider-edit-cancel="cancelSlider"
+        @update:model-value="updateSlider('mouseSensitivity', $event)" @commit="commitSlider('mouseSensitivity', $event)" />
     </div>
     <p v-if="status" class="muted screen-touchpad-status" role="status">{{ status }}</p>
     </div>

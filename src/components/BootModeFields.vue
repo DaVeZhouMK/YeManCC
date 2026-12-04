@@ -183,7 +183,8 @@ const sliderDrafts = new Map<HTMLInputElement, BootConfig>();
 let activeSlider: HTMLInputElement | null = null;
 function beginSliderDraft(event: Event) {
     const input = event.target;
-    if (props.disabled || !(input instanceof HTMLInputElement) || input.type !== 'range') return;
+    // Screen touchpad fields own their drafts and commit only a single field.
+    if (props.module === 'touch' || props.disabled || !(input instanceof HTMLInputElement) || input.type !== 'range') return;
     if (!sliderDrafts.has(input)) sliderDrafts.set(input, cloneBootValue(props.value));
     activeSlider = input;
     input.dataset.bootSliderEditing = 'true';
