@@ -12,6 +12,7 @@
 // Only OS identity and existing game/rule snapshots are memory leaves. The
 // production consumer below is extracted verbatim from main.cpp by the runner.
 using HWND=void*;
+using DWORD=unsigned long;
 static ymcc::mousePolicy::Context applicationForeground;
 static std::uintptr_t applicationWindow=0;
 static unsigned applicationForegroundReads=0;
@@ -35,6 +36,7 @@ static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveOb
 // proof and its actual native consumers have their own production fixture.
 namespace ymcc::gameInventory {static std::atomic<std::uint64_t> invalidation{0};}
 static std::atomic<std::uint64_t> g_desktopMouseBoundary{0},g_desktopMouseSafety{0},g_desktopMouseSummonUntil{0};
+static std::atomic<std::uint64_t> g_desktopMouseFocusEpoch{1};
 static std::uint64_t GetTickCount64(){return 0;}
 static std::atomic<bool> g_desktopMouseBackendSelected{false};
 static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
@@ -57,6 +59,17 @@ static std::atomic<unsigned long long>g_gameRulesEpoch{100};
 static std::atomic<int>g_mousePolicyMode{1};
 static unsigned mouseRuleWakes=0;
 static struct {void wake(){++mouseRuleWakes;}ymcc::mousePolicy::Mode current()const{return g_mousePolicyMode.load()==1?ymcc::mousePolicy::Mode::Auto:g_mousePolicyMode.load()==2?ymcc::mousePolicy::Mode::On:ymcc::mousePolicy::Mode::Off;}} g_mousePolicy;
+static std::atomic<bool> g_desktopMouseFeeding{false};
+static unsigned GetCurrentProcessId(){return 9000;}
+static DWORD GetWindowThreadProcessId(HWND hwnd,DWORD* pid){
+ if(!hwnd)return 0;
+ *pid=applicationForeground.pid;return 1;
+}
+namespace ymcc::mousePolicy {struct ForegroundObserver {Context observe(bool steam){return observeForeground(steam);}};}
+static std::function<void()> queuedFocusIdentity;
+static unsigned focusIdentityOffers=0;
+static bool poolTrySubmitExisting(std::function<void()> work){++focusIdentityOffers;queuedFocusIdentity=std::move(work);return true;}
+static void desktopMouseObserveFocusVerdict(const ymcc::mousePolicy::Context&){}
 static std::vector<std::wstring> applicationWhitelist,applicationConfigured;
 static bool applicationRulesFail=false;static unsigned applicationRuleReads=0;
 static void nativeRefreshGameRulesEpochFromDiskLocked(){if(applicationRulesFail)throw std::runtime_error("rules unavailable");}
@@ -362,6 +375,72 @@ static void desktopOffObserverCases(){
  g_mousePolicyMode=prior;
 }
 
+static void asynchronousIdentityCases(){
+ const auto savedForeground=applicationForeground;
+ const auto savedWindow=applicationWindow;
+ const auto savedMode=g_mousePolicyMode.exchange(1);
+ g_desktopMouseBackendSelected=true;
+ applicationWindow=700;applicationForeground={700,20,200,true};applicationForeground.identityKnown=true;
+ const auto boundary=g_desktopMouseBoundary.load();
+ auto epoch=++g_desktopMouseFocusEpoch;
+ const auto offers=focusIdentityOffers,reads=applicationForegroundReads;
+ need(desktopMouseObserveIdentity(epoch,boundary).desktopFocusPending&&queuedFocusIdentity&&applicationForegroundReads==reads,
+     "desktop foreground identity queues without doing process IO on the mouse policy worker");
+ need(desktopMouseObserveIdentity(epoch,boundary).desktopFocusPending&&focusIdentityOffers==offers+1,
+     "an in-flight foreground read coalesces duplicate requests");
+ applicationWindow=701;applicationForeground.window=701;epoch=++g_desktopMouseFocusEpoch;
+ std::exchange(queuedFocusIdentity,{})();
+ need(applicationForegroundReads==reads,"superseded foreground job drops before inspecting the wrong process");
+ need(desktopMouseObserveIdentity(epoch,boundary).desktopFocusPending&&focusIdentityOffers==offers+2,
+     "the latest focus is offered after the superseded job retires");
+ std::exchange(queuedFocusIdentity,{})();
+ const auto fresh=desktopMouseObserveIdentity(epoch,boundary);
+ need(fresh.window==701&&fresh.identityKnown&&!fresh.desktopFocusPending&&applicationForegroundReads==reads+1,
+     "only the matching asynchronous foreground receipt can settle the request");
+ applicationForeground.pid=21;
+ need(desktopMouseObserveIdentity(epoch,boundary).desktopFocusPending&&focusIdentityOffers==offers+3,
+     "a different window owner cannot reuse cached foreground identity before the hook arrives");
+ std::exchange(queuedFocusIdentity,{})();
+ need(desktopMouseObserveIdentity(epoch,boundary).pid==21&&applicationForegroundReads==reads+2,
+     "a reused window needs the new owner's identity receipt");
+ applicationForeground.pid=GetCurrentProcessId();applicationWindow=702;++g_desktopMouseFocusEpoch;
+ const auto own=desktopMouseObserveIdentity(g_desktopMouseFocusEpoch.load(),boundary);
+ need(own.ymcc&&!own.desktopFocusPending&&!queuedFocusIdentity&&applicationForegroundReads==reads+2,
+     "YMCC is recognized immediately without allowing speculative input");
+ g_desktopMouseBackendSelected=false;g_mousePolicyMode=savedMode;
+ applicationForeground=savedForeground;applicationWindow=savedWindow;
+}
+
+static void pendingFocusRuntimeCase(){
+ Context ordinary{1,10,100,true};
+ ordinary.desktopOnly=ordinary.identityKnown=ordinary.classificationKnown=true;
+ Runtime runtime;
+ std::atomic<unsigned> phase{0},reads{0},samples{0},ons{0},offs{0},rebinds{0};
+ runtime.start({[&]{
+     auto observed=ordinary;const auto status=phase.load();
+     observed.desktopFocusEpoch=status+1;
+     if(status>0)observed.window=2;
+     observed.desktopFocusPending=status==1;observed.game=status==3;
+     ++reads;return observed;
+   },[&](bool on,const std::function<bool()>& valid){
+     if(on)++ons;else ++offs;
+     return Json{{"ok",valid()},{"on",on},{"stateKnown",true},{"controlAllowed",true},{"backend","ymcc"}};
+   },{}, {},[&](const Json& value){return !value.value("on",false)||phase.load()==0;}, {},[&]{++samples;}, {},
+   [&](const Context&,const std::function<bool()>& current){if(!current())return FocusRebind::Rejected;++rebinds;return FocusRebind::Rebound;}},Mode::Auto);
+ need(until([&]{return runtime.state().value("on",false);})&&ons==1,"cold qualified desktop starts once");
+ const auto seen=reads.load();phase=1;runtime.wake();
+ need(until([&]{return reads>seen;})&&offs==0,"pending foreground must not apply a guessed off decision");
+ const auto firstSample=samples.load();runtime.desktopSampleReady();
+ need(until([&]{return samples>firstSample;})&&offs==0&&runtime.state().value("on",false),
+      "sample handling continues while foreground classification waits");
+ phase=2;runtime.wake();
+ need(until([&]{return rebinds==1&&!runtime.state().value("pending",true);})&&ons==1&&offs==0,
+      "allowed focus adopts its result without cycling the provider");
+ phase=3;runtime.wake();
+ need(until([&]{return !runtime.state().value("on",true);})&&offs==1,"confirmed game stops the policy");
+ runtime.stop();
+}
+
 static void applicationScopeCases(){
  auto observe=[&](const std::string& image,std::uint32_t pid=10,std::uint64_t created=100){
   g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(g_gameValveTarget));
@@ -664,6 +743,10 @@ int main(int argc,char** argv){try{
    desktopOffObserverCases();
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
   }
+  if(selection=="desktop-async-focus"){
+   asynchronousIdentityCases();pendingFocusRuntimeCase();
+   std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
+  }
   if(selection=="desktop-focus"){
    desktopFocusCases();
    desktopFocusGapCases();
@@ -684,7 +767,7 @@ int main(int argc,char** argv){try{
  Context desktop{1,10,100,true,false,false},windowed{2,20,200,false,false,false},full{3,20,200,false,false,false},ymcc{4,30,300,false,true,false},unknown{};
  windowed.game=full.game=true;windowed.identityKnown=full.identityKnown=true;windowed.foregroundImage=full.foregroundImage="c:/games/title.exe";
  need(decide(Mode::Auto,desktop).on,"confirmed-desktop-enable");need(!decide(Mode::Auto,windowed).on,"windowed-game-off");need(!decide(Mode::Auto,full).on,"fullscreen-game-off");need(!decide(Mode::Auto,ymcc).on,"ymcc-pauses-auto");need(!decide(Mode::Auto,unknown).on,"null-foreground-never-desktop");need(decide(Mode::On,full).on,"manual-on-ignores-game");need(!decide(Mode::Off,desktop).on,"manual-off-ignores-desktop");auto sd=desktop;sd.steam=true;need(!decide(Mode::On,sd).on,"sd-admission-before-manual-on");
- desktopPowerOfferCases();desktopOffObserverCases();applicationScopeCases();
+ desktopPowerOfferCases();desktopOffObserverCases();applicationScopeCases();asynchronousIdentityCases();pendingFocusRuntimeCase();
  auto custom=desktop;custom.customRule=-1;
  need(!decide(Mode::Auto,custom).on,"custom-blacklist-overrides-desktop");
  need(!decide(Mode::On,custom).on,"manual-on-inherits-custom-blacklist");

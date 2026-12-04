@@ -40,6 +40,8 @@ struct Context {
  bool desktopOnly=false,powerReady=true,physicalDeck=false,gameRunning=false,pointerOnly=false,explorer=false;
  std::uint64_t desktopBoundary=0,desktopInventory=0,desktopSafety=0,desktopDeckToken=0;
  bool desktopDeckKnown=true;
+ bool desktopFocusPending=false;
+ std::uint64_t desktopFocusEpoch=0;
  bool operator==(const Context&)const=default;
 };
 struct Decision {bool on=false;const char* scene="unknown";const char* reason="foreground_unconfirmed";};
@@ -164,6 +166,9 @@ class Runtime {
     if(guard&&guard->expired.load()){settled=revision.load();cv.notify_all();continue;}
    }
    const auto context=deps.observe();
+   // Let input sampling and its deadline run while the foreground observer
+   // is pending. A force/boot request is still evaluated on the next verdict.
+   if(m!=Mode::Off&&context.desktopOnly&&context.desktopFocusPending)continue;
    // Legacy providers retain their existing activation grace. YMCC can use it
    // only after retiring output, to avoid clearing the pointer continuation.
    const bool nullForeground=m!=Mode::Off&&!context.window&&!context.steam&&(!first||focusRetry);

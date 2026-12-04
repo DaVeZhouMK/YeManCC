@@ -7,15 +7,15 @@ const [out,source=path.join(import.meta.dirname,'../native/main.cpp')]=process.a
 assert.ok(out,'Expected generated include path');
 const text=fs.readFileSync(source,'utf8');
 const functions=['inputHostBeginBuildPersona','inputHostEndBuildPersona','inputHostSetBoundPersona','inputHostClearBoundPersona',
-  'desktopMouseSetCursorDemand','desktopMouseRecordRouteFact',
+  'desktopMouseSetCursorDemand','desktopMouseRecordRouteFact','desktopMouseNoteForeground',
   'U2W','ascii_lower','hex_value','url_decode_path','sgBaseName','sgNamePatternMatches','sgNameExcludedBy','nativeIsConfiguredGameExe',
   'desktopMouseFocusBoundary','desktopMouseBoundary','nativeValveStoreObservation','desktopMousePhysicalFrame',
   'desktopMouseRetireExcludedXbox','desktopMouseObserveXboxIdentity','desktopMouseXboxSampleBinding','desktopMouseOfferInput','desktopMouseDisarm',
   'desktopMouseDeckPower','desktopMouseDeckCurrent','desktopMousePauseForFocus','desktopMouseFocusCanResume','desktopMouseResumePointer',
   'desktopMouseGameClear','desktopMouseSteamAppId','desktopMouseSteamGameLaunch','desktopMouseShellOpenLaunchPath','desktopMouseBeforeExecutableLaunch',
   'desktopMouseFinishExecutableLaunch','desktopMouseWithExecutableLaunch','desktopMouseSteamCliGameLaunch','desktopMouseWithSteamGameLaunch',
-  'desktopMouseWantsStartupWindowFact','desktopMouseGameStartupHint','desktopMouseOfferAutomaticGame','desktopMouseSourceKnownAbsent','desktopMouseReadDeckState','desktopMouseRefreshDeckProof','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseCurrent','desktopMouseFocusGap','desktopMouseRebindFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot',
-  'desktopMouseSourceCurrent','desktopMouseCursorVisibility','desktopMousePrepareCursorWake','desktopMousePopup','desktopMouseDispatch',
+  'desktopMouseWantsStartupWindowFact','desktopMouseGameStartupHint','desktopMouseOfferAutomaticGame','desktopMouseSourceKnownAbsent','desktopMouseReadDeckState','desktopMouseRefreshDeckProof','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseFocusCurrent','desktopMouseAuthorityCurrent','desktopMouseCurrent','desktopMouseCanBridgeFocus','desktopMouseObserveFocusVerdict','desktopMouseFocusGap','desktopMouseRebindFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot',
+  'desktopMouseSourceCurrent','desktopMouseCursorVisibility','desktopMousePrepareCursorWake','desktopMousePopup','desktopMouseDispatchPendingFocus','desktopMouseDispatch',
   'desktopMouseSilenceRemainingMs','desktopMouseActiveRemainingMs','desktopMouseDeadline','desktopMousePump'];
 const definitions=functions.map(name=>extract(text,name));
 const cursor=text.match(/^enum class DesktopCursor \{[^\r\n]+\};/m);

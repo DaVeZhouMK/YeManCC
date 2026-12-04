@@ -91,6 +91,8 @@ static struct SharedInputSnapshot {
     SharedPowerV1 sharedPower;
 } g_inputCaptureGamepadSnapshot;
 static std::atomic<bool> g_desktopMouseFeeding{true};
+static std::atomic<std::uint64_t> g_desktopMouseFocusEpoch{1};
+static std::optional<ULONGLONG> g_desktopMousePendingFocusSince;
 static std::atomic<ymcc::desktopMouse::StickInterest> g_desktopMouseStickInterest{};
 static std::atomic<std::uint64_t> g_desktopMouseLastHeldSeen{0},g_desktopMouseFeedSession{1};
 static std::mutex g_desktopMouseSampleMx;
@@ -102,6 +104,7 @@ static bool g_desktopMouseReleaseOwed=false,g_desktopMouseInputActive=false;
 static std::atomic<std::uint64_t> g_desktopMouseArmedAt{100};
 static struct Policy {
     unsigned samples=0,wakes=0;
+    auto current()const{return ymcc::mousePolicy::Mode::Auto;}
     void desktopSampleReady(){++samples;}
     void wake(){++wakes;}
 } g_mousePolicy;
@@ -1562,6 +1565,55 @@ int main(){
         verify(injected.size()==before+3&&injected.back().kind==Event::Down&&injected.back().action==action,
             "neutral followed by a new press re-arms desktop input");
         desktopMouseDisarm();
+    }
+
+    {
+        const auto savedTick=modeledTick;
+        g_xinputPads[1]={};hit=hwnd(30);cursor={-200,30};
+        armFocusCase(false);
+        g_desktopMouseContext.desktopFocusEpoch=g_desktopMouseFocusEpoch.load();
+        const auto feed=g_desktopMouseFeedSession.load(),boundary=g_desktopMouseBoundary.load();
+        const auto step=[&]{modeledTick+=16;read(2);desktopMousePump();};
+        step();
+        g_xinputPads[1].sThumbLX=32767;step();
+        observedWindow=11;hitRoot=hwnd(11);desktopMouseNoteForeground();
+        g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;
+        auto before=moves;const auto outputs=injected.size(),info=static_cast<size_t>(cursorInfoReads);
+        guiReady=false; // The provisional route never waits on the GUI thread.
+        step();
+        verify(moves==++before&&injected.size()==outputs+1&&injected.back().action==RightClick&&
+            g_desktopMouseFeeding&&g_desktopMouseFeedSession==feed&&g_desktopMouseBoundary==boundary,
+            "unclassified focus continues held stick and right-click without rearming or GUI observation");
+        g_xinputPads[1].wButtons=0;step();
+        verify(moves==++before&&injected.size()==outputs+2&&injected.back().kind==Event::Up&&cursorInfoReads==info,
+            "pending focus preserves right-button up without waking a hidden cursor");
+        auto known=g_desktopMouseContext;known.window=11;known.desktopFocusEpoch=g_desktopMouseFocusEpoch.load();
+        auto stale=known;--stale.desktopFocusEpoch;stale.game=true;
+        desktopMouseObserveFocusVerdict(stale);
+        verify(g_desktopMouseFeeding,"late negative verdict cannot stop a newer focus");
+        guiReady=true;
+        verify(desktopMouseRebindFocus(known,[]{return true;})==FocusRebind::Rebound&&
+            !g_desktopMousePendingFocusSince&&g_desktopMouseFeedSession==feed,
+            "confirmed desktop adopts the new window without clearing the live feed");
+        step();verify(moves==++before,"the same stick continues through the settled verdict");
+        observedWindow=10;hitRoot=hwnd(10);desktopMouseNoteForeground();step();
+        auto game=known;game.window=10;game.desktopFocusEpoch=g_desktopMouseFocusEpoch.load();game.game=true;
+        desktopMouseObserveFocusVerdict(game);
+        before=moves;step();
+        verify(!g_desktopMouseFeeding&&moves==before,"a current game verdict stops before any further mapped input");
+
+        g_xinputPads[1]={};armFocusCase(false);
+        g_desktopMouseContext.desktopFocusEpoch=g_desktopMouseFocusEpoch.load();step();
+        g_xinputPads[1].sThumbLX=32767;step();
+        observedWindow=0;desktopMouseNoteForeground();step();
+        verify(g_desktopMousePendingFocusSince.has_value(),"temporary null foreground starts the bounded grace");
+        const auto began=*g_desktopMousePendingFocusSince;
+        observedWindow=11;hitRoot=hwnd(11);desktopMouseNoteForeground();step();
+        verify(g_desktopMousePendingFocusSince==began,"focus churn does not renew the grace period");
+        modeledTick=began+ymcc::mousePolicy::ForegroundTransientGraceMs-16;
+        before=moves;step();
+        verify(!g_desktopMouseFeeding&&moves==before,"the grace expires even while the stick remains held");
+        desktopMouseDisarm();observedWindow=10;hitRoot=hwnd(10);g_xinputPads[1]={};modeledTick=savedTick;
     }
 
     for(const WORD button:std::array<WORD,2>{XINPUT_GAMEPAD_A,XINPUT_GAMEPAD_X}){

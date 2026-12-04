@@ -3,14 +3,14 @@ import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 const args=process.argv.slice(2),positional=[];let selected=null;
 for(let i=0;i<args.length;++i){
- if(args[i]==='--selected'){assert.equal(selected,null,'Duplicate selection');selected=args[++i];assert.ok(['release-retry','desktop-focus','desktop-off-observer'].includes(selected),'Unknown mouse policy selection');}
+ if(args[i]==='--selected'){assert.equal(selected,null,'Duplicate selection');selected=args[++i];assert.ok(['release-retry','desktop-focus','desktop-off-observer','desktop-async-focus'].includes(selected),'Unknown mouse policy selection');}
  else {assert.ok(!args[i].startsWith('--'),'Unknown mouse policy option: '+args[i]);positional.push(args[i]);}
 }
 assert.equal(positional.length,1,'Expected one evidence directory');
 const root=path.resolve(import.meta.dirname,'..'),out=path.resolve(positional[0]);fs.mkdirSync(out,{recursive:true});
 const inputs=['native/main.cpp','native/game_application_catalog.h','native/game_library_blacklist_entries.h','native/mouse_mode_application_rules.h','tools/fixtures/legion_motion_consumer/extract_main.mjs','native/mouse_mode_policy.h','native/mouse_mode_foreground.h','native/mouse_mode_foreground_rules.h','native/desktop_mouse_deck_proof.h','native/sleep_power_state.h','tools/mouse_mode_policy_selftest.cpp','deps/json/json.hpp'];const hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');const hashes=Object.fromEntries(inputs.map(f=>[f,hash(path.join(root,f))]));
 const prefix=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');const results=[];
-const variants=selected==='desktop-off-observer'?['Checked','Optimized']:selected==='desktop-focus'?['Checked','Optimized','desktop-focus-disabled','desktop-focus-gap-disabled','desktop-focus-busy-falls-through']:selected?['Checked','Optimized','release-retry-disabled','release-retry-no-backoff','release-retry-no-context-check','stale-off-publication']:['Checked','Optimized','desktop-guard-removed','old-shell-class-filter','stale-off-publication','old-desktop-only','category-guards-removed'];
+const variants=selected==='desktop-off-observer'||selected==='desktop-async-focus'?['Checked','Optimized']:selected==='desktop-focus'?['Checked','Optimized','desktop-focus-disabled','desktop-focus-gap-disabled','desktop-focus-busy-falls-through']:selected?['Checked','Optimized','release-retry-disabled','release-retry-no-backoff','release-retry-no-context-check','stale-off-publication']:['Checked','Optimized','desktop-guard-removed','old-shell-class-filter','stale-off-publication','old-desktop-only','category-guards-removed'];
 for(const variant of variants){
  const dir=path.join(out,variant);fs.mkdirSync(dir,{recursive:true});
  let header=fs.readFileSync(path.join(root,'native/mouse_mode_policy.h'),'utf8');if(variant==='desktop-guard-removed')header=header.replace('if(!c.window)return {false,"unknown","foreground_unconfirmed"};','if(!c.window)return {true,"desktop","foreground_unconfirmed"};');
@@ -29,7 +29,12 @@ for(const variant of variants){
  if(variant==='old-shell-class-filter')rules=rules.replace('if(image==windows+L"\\\\explorer.exe")return true;','if(image==windows+L"\\\\explorer.exe")return windowClass==L"Progman"||windowClass==L"Shell_TrayWnd";');
  fs.writeFileSync(path.join(dir,'mouse_mode_foreground_rules.h'),rules);
  const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8');
- fs.writeFileSync(path.join(dir,'mouse_mode_application_consumer.inc'),['desktopMouseDeckPower','mouseModeObserveForeground'].map(name=>extract(main,name).code).join('\n'));
+ const focusReceipt=main.match(/^static std::atomic<std::shared_ptr<const DesktopMouseFocusIdentity>> g_desktopMouseFocusIdentity;$/m);
+ assert.ok(focusReceipt,'Missing foreground identity publication');
+ fs.writeFileSync(path.join(dir,'mouse_mode_application_consumer.inc'),[
+  extract(main,'DesktopMouseFocusIdentity','struct').code,focusReceipt[0],
+  ...['desktopMouseDeckPower','desktopMouseObserveIdentity','mouseModeObserveForeground'].map(name=>extract(main,name).code)
+ ].join('\n'));
  fs.writeFileSync(path.join(dir,'mouse_policy_set_consumer.inc'),['mouseModeRequestExpired','mousePolicySet','mousePolicyCycle'].map(name=>extract(main,name).code).join('\n'));
  fs.writeFileSync(path.join(dir,'mouse_auto_rules_consumer.inc'),['mouseAutoRulesParse','mouseAutoRulesSnapshot','mouseAutoRulesSet'].map(name=>extract(main,name).code).join('\n'));
  fs.copyFileSync(path.join(root,'native/mouse_mode_application_rules.h'),path.join(dir,'mouse_mode_application_rules.h'));
