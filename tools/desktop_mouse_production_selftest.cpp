@@ -176,9 +176,9 @@ static DWORD modelWindowOwner(HWND window,DWORD* out){
     const auto pid=window==hwnd(99)||window==hwnd(56)?unsafePid:
          (window>=hwnd(50)&&window<=hwnd(55))||(window>=hwnd(62)&&window<=hwnd(64))?shellPid:observedPid;
     if(out)*out=pid;
-    return window&&pid?(window==hwnd(61)||window==hwnd(62)||window==hwnd(64)?2u:1u):0u;
+    return window&&pid?(window==hwnd(61)||window==hwnd(62)||window==hwnd(64)||window==hwnd(65)?2u:1u):0u;
 }
-static HWND modelRoot(HWND window,UINT){return window==hwnd(30)?hitRoot:window==hwnd(55)||window==hwnd(62)?shellChildRoot:window;}
+static HWND modelRoot(HWND window,UINT){return window==hwnd(30)||window==hwnd(65)?hitRoot:window==hwnd(55)||window==hwnd(62)?shellChildRoot:window;}
 static HWND modelShellWindow(){return shellWindow;}
 static int modelClass(HWND window,wchar_t* out,int capacity){
     const std::wstring_view name=window==hwnd(60)||window==hwnd(61)||window==hwnd(63)||window==hwnd(64)?L"#32768":window==hwnd(51)||window==hwnd(56)?L"Shell_TrayWnd":
@@ -1531,7 +1531,7 @@ int main(){
             "Explorer owns X before the captured popup activation gap");
 
         activeMissing=true;guiFlags=GUI_POPUPMENUMODE;menuOwner=modelForeground();
-        hitAtStart=capture=hit=hwnd(60);
+        capture=hwnd(60);hitAtStart=hit=hwnd(30);
         cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
         const auto beforeMove=moves,beforeWake=cursorWakeAttempts,beforeVisibility=cursorInfoReads;
         const auto noExtraInput=[&]{return injected.size()==beforeClick+2&&
@@ -1540,17 +1540,35 @@ int main(){
         step();
         verify(noExtraInput()&&injected.back().kind==Event::Up&&injected.back().action==RightClick&&
             !g_desktopMouseMapper.pointerButtonHeld(),"captured Explorer popup settles X once without a wake");
-        verify(moves==beforeMove+1,"captured Explorer popup keeps moving on X release with null active window");
+        verify(moves==beforeMove+1,"X release keeps moving toward an offset captured popup inside its original Explorer root");
+        hit=hwnd(60);
+        step();
+        verify(moves==beforeMove+2&&noExtraInput(),"held stick can enter the exact captured popup from its original Explorer root");
+        hitAtStart=hwnd(60);
         g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_LEFT_SHOULDER;
         step();
-        verify(moves==beforeMove+2&&noExtraInput(),"captured Explorer popup allows only positioning during the activation gap");
+        verify(moves==beforeMove+3&&noExtraInput(),"captured Explorer popup allows only positioning during the activation gap");
         g_xinputPads[1].wButtons=0;
 
         const auto denyMove=[&](const char* detail){
             const auto prior=moves;step();verify(moves==prior&&noExtraInput(),detail);
         };
-        hitAtStart=hwnd(30);
-        denyMove("captured Explorer popup cannot pull the pointer in from the folder");
+        hitAtStart=hwnd(11);
+        denyMove("captured Explorer popup cannot pull the pointer in from another same-process root");
+        hitAtStart=hwnd(99);
+        denyMove("captured Explorer popup cannot pull the pointer in from a foreign window");
+        hitAtStart=hwnd(65);
+        denyMove("another thread in the same Explorer root cannot approach the captured popup");
+        hitAtStart=hwnd(30);hit=hwnd(11);
+        denyMove("approach cannot enter another same-process root");
+        hit=hwnd(99);
+        denyMove("approach cannot enter a foreign window");
+        hit=hwnd(60);
+        onceAtHit=[]{onceAtHit=[]{hit=hwnd(99);};};
+        denyMove("a late hit replacement invalidates the approach to the captured popup");
+        hit=hwnd(60);
+        onceAtHit=[]{onceAtHit=[]{onceAtHit=[]{capture=hwnd(99);};};};
+        denyMove("recapture during the second approach hit check still stops movement");
         hitAtStart=hwnd(60);hit=hwnd(30);
         denyMove("captured Explorer popup cannot move out to the folder");
         hitAtStart=capture=hit=hwnd(61);

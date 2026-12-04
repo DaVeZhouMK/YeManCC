@@ -70267,6 +70267,12 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     HWND pointerWindow=nullptr;
     std::optional<HWND> startWindow;
     const auto atStart=[&]{if(!startWindow)startWindow=WindowFromPoint(start);return *startWindow;};
+    const auto onMenuOwnerRoot=[&](HWND window){
+        HWND root=nullptr;
+        return desktopMouseWindowPermitted(window,c.pid,&root)&&root==foreground&&
+            GetWindowThreadProcessId(window,nullptr)==menuThread;
+    };
+    bool approachCapturedPopup=false;
     DesktopCursorObservation* cursorObservation=nullptr;
     bool shellDesktopWake=false;
     bool returnToFolder=false;
@@ -70284,8 +70290,13 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         HWND pointerRoot=nullptr;
         const bool ownedHit=desktopMouseWindowPermitted(pointerWindow,c.pid,&pointerRoot)||isPopup(pointerWindow);
         if(foregroundPopupGap){
-            // The captured same-thread popup has its own root. Stay inside that exact window.
-            if(pointerWindow!=gui.hwndCapture||atStart()!=gui.hwndCapture)return deny(RouteFact::Destination);
+            // A menu can open beside the click. Allow positioning within its
+            // exact owner root toward the capture, but never back out of it.
+            approachCapturedPopup=atStart()!=gui.hwndCapture;
+            if(approachCapturedPopup){
+                if(!onMenuOwnerRoot(atStart())||(pointerWindow!=gui.hwndCapture&&!onMenuOwnerRoot(pointerWindow)))
+                    return deny(RouteFact::Destination);
+            }else if(pointerWindow!=gui.hwndCapture)return deny(RouteFact::Destination);
         }else if(startMenuGap||(capturedExplorerGap&&!shellCapture)){
             HWND startRoot=nullptr;
             if(!ownedHit||pointerRoot!=foreground||!desktopMouseWindowPermitted(atStart(),c.pid,&startRoot)||startRoot!=foreground)
@@ -70339,6 +70350,8 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     }
     if(startMenuGap||returnToFolder||capturedExplorerGap||activeTaskbarCapture){
         // Hit testing can overlap a fresh capture without a foreground event.
+        if(approachCapturedPopup&&(!onMenuOwnerRoot(WindowFromPoint(start))||WindowFromPoint(target)!=pointerWindow||
+           (pointerWindow!=gui.hwndCapture&&!onMenuOwnerRoot(pointerWindow))))return deny(RouteFact::GuiChangedAtHit);
         const bool trackedMenu=foregroundPopupGap||returnToFolder||(capturedExplorerGap&&shellCapture&&menuTaskbar==shellCapture);
         GUITHREADINFO current{};current.cbSize=sizeof(current);
         constexpr DWORD menuFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE;
@@ -70350,6 +70363,10 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         if(foregroundPopupGap&&(!desktopMousePopup(current.hwndCapture,menuThread,c.pid)||
            GetWindowThreadProcessId(current.hwndMenuOwner,nullptr)!=menuThread||
            GetAncestor(current.hwndMenuOwner,GA_ROOT)!=foreground))return deny(RouteFact::GuiChangedAtHit);
+        if(approachCapturedPopup){
+            POINT last{};
+            if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return deny(RouteFact::CursorPositionChanged);
+        }
     }
     static ULONGLONG nextWakeAt=0; // active motion only
     bool dueWake=cursorObservation&&cursorObservation->wakeRemaining&&!cursorObservation->confirmAt&&
