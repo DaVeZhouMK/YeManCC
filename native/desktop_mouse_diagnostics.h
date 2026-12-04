@@ -15,6 +15,7 @@ enum class RouteFact : std::uint8_t {
     FeedSafety, FeedDeckProof, FeedFocus, FeedRelease, FeedGameProof, FeedSilence, FeedOverflow, MapperReset,
     ProducerQueuedFrames, ProducerQueuedPointerFrames, ConsumerFrames, ConsumerPointerFrames,
     ConsumerLeaseRejected, MoveDispatch, PositionSubmitted, PositionNoop,
+    FirstMoveWakeSubmitted,
     Count
 };
 
@@ -26,7 +27,8 @@ class RouteFacts {
         "wakeRouteChanged", "wakeNotSubmitted", "wakeRejected", "wakeSubmitted",
         "feedSafety", "feedDeckProof", "feedFocus", "feedRelease", "feedGameProof", "feedSilence", "feedOverflow", "mapperReset",
         "producerQueuedFrames", "producerQueuedPointerFrames", "consumerFrames", "consumerPointerFrames",
-        "consumerLeaseRejected", "moveDispatch", "positionSubmitted", "positionNoop"
+        "consumerLeaseRejected", "moveDispatch", "positionSubmitted", "positionNoop",
+        "firstMoveWakeSubmitted"
     };
     static_assert(names.size()==static_cast<std::size_t>(RouteFact::Count));
     std::array<std::atomic<std::uint32_t>,names.size()> counts_{};

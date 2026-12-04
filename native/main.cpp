@@ -70574,6 +70574,17 @@ struct DesktopCursorObservation {
     DesktopCursor state=DesktopCursor::Unknown;
     unsigned wakeRemaining=2;
     ULONGLONG confirmAt=0;
+    bool firstMove=true;
+
+    bool wakeDue(bool trustedFirstMove) const noexcept {
+        return wakeRemaining&&!confirmAt&&((trustedFirstMove&&firstMove)||
+            state==DesktopCursor::Hidden||state==DesktopCursor::Suppressed);
+    }
+    void submitted(ULONGLONG recheckAt) noexcept {
+        firstMove=false;
+        --wakeRemaining;
+        confirmAt=recheckAt;
+    }
 };
 static DesktopCursorObservation* desktopMouseCursorVisibility(bool mayRead) {
     struct Cache {std::uint64_t epoch=0;ULONGLONG checkedAt=0,lastMove=0;bool newGesture=true;DesktopCursorObservation observed;};
@@ -70593,15 +70604,16 @@ static DesktopCursorObservation* desktopMouseCursorVisibility(bool mayRead) {
         CURSORINFO cursorInfo{};cursorInfo.cbSize=sizeof(cursorInfo);
         const auto state=!GetCursorInfo(&cursorInfo)?DesktopCursor::Unknown:
             (cursorInfo.flags&CURSOR_SUPPRESSED)?DesktopCursor::Suppressed:
-            (cursorInfo.flags&CURSOR_SHOWING)?DesktopCursor::Visible:DesktopCursor::Hidden;
+            (cursorInfo.flags&CURSOR_SHOWING)&&cursorInfo.hCursor?DesktopCursor::Visible:DesktopCursor::Hidden;
         using Fact=ymcc::desktopMouse::RouteFact;
         desktopMouseRecordRouteFact(state==DesktopCursor::Unknown?Fact::CursorUnknown:
             state==DesktopCursor::Suppressed?Fact::CursorSuppressed:
             state==DesktopCursor::Visible?Fact::CursorVisible:Fact::CursorHidden);
         // A failed observation or a change between invisible states is not a new episode.
-        if(cache.newGesture||state==DesktopCursor::Visible)cache.observed={state};
+        if(cache.newGesture)cache.observed={state};
         else {
             cache.observed.state=state;
+            if(state==DesktopCursor::Visible)cache.observed.wakeRemaining=2;
             if(confirm)cache.observed.confirmAt=0;
         }
         cache.epoch=epoch;cache.checkedAt=now;cache.newGesture=false;
@@ -70785,7 +70797,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     };
     bool approachCapturedPopup=false;
     DesktopCursorObservation* cursorObservation=nullptr;
-    bool shellDesktopWake=false;
+    bool shellChromeWake=false;
     bool returnToFolder=false;
     if(pointer){
         if(!GetCursorPos(&start))return deny(RouteFact::CursorPositionChanged);
@@ -70853,11 +70865,11 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
             if(mayWake&&c.explorer){
                 mayWake=pointerRoot==foreground;
                 if(mayWake&&c.foregroundClass!="CabinetWClass"&&c.foregroundClass!="ExploreWClass"){
-                    // A shell class or the Explorer PID alone does not prove
-                    // that a third-party surface is the desktop window.
-                    shellDesktopWake=(c.foregroundClass=="Progman"||c.foregroundClass=="WorkerW")&&
-                        GetShellWindow()==foreground;
-                    mayWake=shellDesktopWake;
+                    // Use the classified window on steady motion. Prove shell
+                    // ownership live only when about to submit a wake.
+                    shellChromeWake=c.foregroundClass=="Progman"||c.foregroundClass=="WorkerW"||
+                        c.foregroundClass=="Shell_TrayWnd"||c.foregroundClass=="Shell_SecondaryTrayWnd";
+                    mayWake=shellChromeWake;
                 }
             }
             cursorObservation=desktopMouseCursorVisibility(mayWake);
@@ -70893,15 +70905,19 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         }
     }
     static ULONGLONG nextWakeAt=0; // active motion only
-    bool dueWake=cursorObservation&&cursorObservation->wakeRemaining&&!cursorObservation->confirmAt&&
-        (cursorObservation->state==DesktopCursor::Hidden||cursorObservation->state==DesktopCursor::Suppressed)&&
+    // A successful position change does not establish that the user can see
+    // the pointer. Prime one eligible Explorer move per gesture.
+    const bool firstMoveWake=cursorObservation&&c.explorer&&cursorObservation->firstMove;
+    bool dueWake=cursorObservation&&cursorObservation->wakeDue(c.explorer)&&
         GetTickCount64()>=nextWakeAt&&cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
+    const auto shellWakeCurrent=[&](HWND window){return !shellChromeWake||GetShellWindow()==foreground||
+        desktopMouseShellChromeRoot(window,true)==foreground;};
     if(dueWake&&c.explorer){
         // An Explorer wake must start and end in the same authorized root.
         HWND root=nullptr;
         if(WindowFromPoint(target)!=pointerWindow||!desktopMouseWindowPermitted(pointerWindow,c.pid,&root)||
-           root!=foreground||(shellDesktopWake&&GetShellWindow()!=foreground))return deny(RouteFact::WakeRouteChanged);
-        dueWake=desktopMouseWindowPermitted(atStart(),c.pid,&root)&&root==foreground;
+           root!=foreground)return deny(RouteFact::WakeRouteChanged);
+        dueWake=shellWakeCurrent(pointerWindow)&&desktopMouseWindowPermitted(atStart(),c.pid,&root)&&root==foreground;
         POINT last{};
         if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return deny(RouteFact::CursorPositionChanged);
     }
@@ -70925,7 +70941,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
                 HWND root=nullptr;
                 if(WindowFromPoint(target)!=pointerWindow||!desktopMouseWindowPermitted(pointerWindow,c.pid,&root))return WakeRoute::Invalid;
                 if(c.explorer&&(root!=foreground||!desktopMouseWindowPermitted(WindowFromPoint(start),c.pid,&root)||
-                   root!=foreground||(shellDesktopWake&&GetShellWindow()!=foreground)))return WakeRoute::Invalid;
+                   root!=foreground||!shellWakeCurrent(pointerWindow)))return WakeRoute::Invalid;
                 GUITHREADINFO current{};current.cbSize=sizeof(current);
                 POINT last{};
                 if(!GetGUIThreadInfo(0,&current)||current.hwndActive!=foreground||current.hwndCapture||
@@ -70946,9 +70962,13 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
                 desktopMouseRecordRouteFact(RouteFact::WakeNotSubmitted);
             }else if(input){
                 nextWakeAt=submitAt+125;
-                // Even a successful submission needs a fresh visibility read before retry.
-                if(--cursorObservation->wakeRemaining)cursorObservation->confirmAt=nextWakeAt;
-                if(SendInput(1,&*input,sizeof(INPUT))==1){desktopMouseRecordRouteFact(RouteFact::WakeSubmitted);return 1;}
+                // Use active motion for confirmation; never schedule extra wakes.
+                cursorObservation->submitted(nextWakeAt);
+                if(SendInput(1,&*input,sizeof(INPUT))==1){
+                    desktopMouseRecordRouteFact(RouteFact::WakeSubmitted);
+                    if(firstMoveWake)desktopMouseRecordRouteFact(RouteFact::FirstMoveWakeSubmitted);
+                    return 1;
+                }
                 desktopMouseRecordRouteFact(RouteFact::WakeRejected);
                 if(wakeRoute()==WakeRoute::Invalid)return deny(RouteFact::WakeRouteChanged);
                 if(!desktopMouseCurrent())return deny(RouteFact::ContextRevoked);

@@ -619,15 +619,23 @@ static void msiNativeForegroundResumeAfterLightDecision() {
         msiNativeForegroundQueue();
 }
 static bool nativeDesktopMouseSupported() noexcept {
+    if(g_machineIdentity.deviceClass!="HandheldCompanion.Devices.GPDWin5")return false;
 #ifndef YMCC_MSI_FOREGROUND_ISOLATION_TEST
-    static const bool trial=[]() noexcept {
+    // Cache the process override. Unset uses the Win5 default; exact 1 remains
+    // accepted. Set 0 before launch for legacy behavior. Empty, malformed or
+    // unreadable overrides also keep the legacy path.
+    static const bool enabled=[]() noexcept {
         wchar_t value[2]{};
-        return GetEnvironmentVariableW(L"YMCC_DESKTOP_MOUSE_EXCLUSIVE",value,2)==1&&value[0]==L'1';
+        const auto previousError=GetLastError();
+        SetLastError(ERROR_SUCCESS);
+        const auto length=GetEnvironmentVariableW(L"YMCC_DESKTOP_MOUSE_EXCLUSIVE",value,2);
+        const auto error=length==0?GetLastError():ERROR_SUCCESS;
+        SetLastError(previousError);
+        return length==0?error==ERROR_ENVVAR_NOT_FOUND:length==1&&value[0]==L'1';
     }();
-    if(!trial)return false;
+    if(!enabled)return false;
 #endif
-    return nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd &&
-        g_machineIdentity.deviceClass=="HandheldCompanion.Devices.GPDWin5";
+    return nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd;
 }
 static void nativeDesktopMouseSetRequest(std::shared_ptr<const NativeDesktopMouseRequest> request) noexcept {
     const auto previous=g_nativeDesktopMouseRequest.exchange(request,std::memory_order_acq_rel);

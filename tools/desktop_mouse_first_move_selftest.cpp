@@ -1,0 +1,131 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <algorithm>
+#include <atomic>
+#include <cwchar>
+#include <iostream>
+#include <optional>
+#include <string>
+#include "desktop_mouse_diagnostics.h"
+
+namespace ymcc::desktopMouse {
+enum Action { LeftClick, RightClick, MiddleClick };
+struct Event {enum Kind { Move, Wheel, Down, Up }; Kind kind; Action action; int x,y; bool positionOnly;};
+struct Frame {bool fresh(ULONGLONG)const{return true;}};
+}
+using namespace ymcc::desktopMouse;
+
+static HWND window(unsigned n){return reinterpret_cast<HWND>(static_cast<UINT_PTR>(n));}
+static ULONGLONG now=1000;
+static DWORD flags=CURSOR_SHOWING,guiFlags=0;
+static bool demand=false,gameClear=true,sourceCurrent=true,cursorKnown=true,shape=true,failSubmit=false;
+static bool menuAtSubmission=false,loseFocusAtSubmission=false;
+static unsigned reads=0,positions=0,wakes=0,firstWakes=0,guiReads=0;
+static POINT pos{20,20};
+static HWND active=window(1),targetWindow=window(1),originWindow=window(1),capture=nullptr;
+static std::atomic<bool> g_desktopMouseCursorEvents{true};
+static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
+static std::optional<ULONGLONG> g_desktopMousePendingFocusSince;
+static struct Context {bool desktop=true,pointerOnly=false,explorer=true; DWORD pid=42;
+    UINT_PTR window=1; std::string foregroundClass="CabinetWClass"; unsigned desktopFocusEpoch=1;
+} g_desktopMouseContext;
+static struct Takeover { Takeover view() const{return *this;} bool owned()const{return false;} } g_desktopMouseTakeover;
+static struct Mapper { bool pointerContinuation()const{return true;} bool pointerButtonHeld()const{return false;} } g_desktopMouseMapper;
+
+static void desktopMouseRecordRouteFact(RouteFact fact){if(fact==RouteFact::FirstMoveWakeSubmitted)++firstWakes;}
+static bool desktopMouseSetCursorDemand(bool wanted){const auto old=demand;demand=wanted;return old!=wanted;}
+static bool desktopMouseCurrent(){return gameClear;}
+static bool desktopMouseSourceCurrent(const Frame&){return sourceCurrent;}
+static bool desktopMouseCanBridgeFocus(ULONGLONG){return gameClear;}
+static bool desktopMouseFocusCurrent(const Context&){return gameClear;}
+static bool desktopMouseAuthorityCurrent(){return gameClear;}
+static int desktopMouseSend(const Event&){return 1;}
+
+static BOOL cursorInfo(CURSORINFO* out){++reads;out->flags=flags;out->hCursor=shape?reinterpret_cast<HCURSOR>(1):nullptr;return cursorKnown;}
+static BOOL cursorPos(POINT* out){*out=pos;return TRUE;}
+static BOOL clip(RECT* out){*out={0,0,1000,800};return TRUE;}
+static BOOL position(int x,int y){++positions;pos={x,y};return TRUE;}
+static HWND hit(POINT pt){return pt.x==pos.x&&pt.y==pos.y?originWindow:targetWindow;}
+static DWORD owner(HWND h,LPDWORD pid){if(pid)*pid=h==window(8)?99:42;return h?6:0;}
+static HWND root(HWND h,UINT){return h;}
+static HWND shell(){return window(2);}
+static int className(HWND h,LPWSTR out,int n){
+    const auto* name=h==window(2)?L"Progman":h==window(3)||h==window(8)?L"Shell_TrayWnd":L"CabinetWClass";
+    return wcscpy_s(out,static_cast<size_t>(n),name)==0?static_cast<int>(std::wcslen(out)):0;
+}
+static BOOL gui(DWORD,GUITHREADINFO* out){
+    ++guiReads;out->hwndActive=active;out->hwndCapture=capture;out->flags=guiFlags;
+    if(menuAtSubmission&&guiReads==2)out->hwndMenuOwner=active;
+    if(loseFocusAtSubmission&&guiReads==2)gameClear=false;
+    return TRUE;
+}
+static int metrics(int index){return index==SM_CXVIRTUALSCREEN?1000:index==SM_CYVIRTUALSCREEN?800:0;}
+static HMONITOR monitor(POINT,DWORD){return reinterpret_cast<HMONITOR>(1);}
+static UINT send(UINT count,INPUT* input,int size){
+    if(count!=1||size!=sizeof(INPUT)||input->type!=INPUT_MOUSE||input->mi.dwFlags!=
+       (MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK))return 0;
+    ++wakes;
+    if(failSubmit)return 0;
+    pos={input->mi.dx*1000/65536,input->mi.dy*800/65536};return 1;
+}
+#define GetTickCount64() ::now
+#define GetCursorInfo ::cursorInfo
+#define GetCursorPos ::cursorPos
+#define GetClipCursor ::clip
+#define SetCursorPos ::position
+#define WindowFromPoint ::hit
+#define GetWindowThreadProcessId ::owner
+#define GetAncestor ::root
+#define GetShellWindow ::shell
+#define GetClassNameW ::className
+#define GetGUIThreadInfo ::gui
+#define GetSystemMetrics ::metrics
+#define MonitorFromPoint ::monitor
+#define SendInput ::send
+#include "consumer.inc"
+
+int main(){
+    unsigned total=0,failed=0;
+    const auto check=[&](bool ok,const char* name){++total;if(!ok)++failed;std::cout<<(ok?"PASS ":"FAIL ")<<name<<'\n';};
+    const auto reset=[&](unsigned n,const char* name){
+        now+=1000;g_desktopMouseContext={true,false,true,n==8?99UL:42UL,n,name,1};
+        active=targetWindow=originWindow=window(n);capture=nullptr;guiFlags=0;pos={20,20};
+        flags=CURSOR_SHOWING;demand=false;gameClear=sourceCurrent=cursorKnown=shape=true;
+        failSubmit=menuAtSubmission=loseFocusAtSubmission=false;g_desktopMousePendingFocusSince.reset();
+        reads=positions=wakes=firstWakes=guiReads=0;
+    };
+    const auto move=[](bool positionOnly=false){guiReads=0;return desktopMouseDispatch({Event::Move,LeftClick,2,0,positionOnly},{});};
+    reset(1,"CabinetWClass");
+    check(move()&&wakes==1&&firstWakes==1&&reads==1&&pos.x==22,"Explorer first thrust primes even when reported visible");
+    for(unsigned i=0;i<60;++i){now+=8;move();}
+    check(wakes==1&&reads==2,"visible steady motion stays position-only with one confirmation");
+    reset(2,"Progman");flags=CURSOR_SUPPRESSED;
+    check(move()&&wakes==1&&reads==1,"suppressed desktop wakes without touch");
+    now+=120;move();now+=5;move();now+=120;move();now+=5;move();
+    check(wakes==2&&reads==3,"unresolved suppression retries once and confirms on active motion");
+    reset(3,"Shell_TrayWnd");
+    check(move()&&wakes==1&&firstWakes==1,"genuine active taskbar primes");
+    reset(8,"Shell_TrayWnd");
+    check(move()&&!wakes&&positions==1,"taskbar class without real shell ownership cannot prime");
+    reset(1,"CabinetWClass");originWindow=window(2);
+    check(move()&&!wakes&&positions==1,"cross-root positioning does not inject a wake");
+    reset(1,"CabinetWClass");g_desktopMouseContext.pointerOnly=true;flags=0;
+    check(move()&&!reads&&!wakes&&positions==1,"Start11 pointer-only does not inject or read visibility");
+    reset(1,"CabinetWClass");capture=window(1);
+    check(move()&&!reads&&!wakes&&positions==1,"capture stays position-only");
+    reset(1,"CabinetWClass");menuAtSubmission=true;
+    check(move()&&reads==1&&!wakes&&positions==1,"late menu ownership cancels first injection, not positioning");
+    reset(1,"CabinetWClass");loseFocusAtSubmission=true;
+    check(!move()&&reads==1&&!wakes&&!positions,"late foreground revocation prevents output");
+    reset(1,"CabinetWClass");g_desktopMousePendingFocusSince=now;
+    check(move()&&!reads&&!wakes&&positions==1,"unknown focus grace stays position-only");
+    reset(1,"CabinetWClass");sourceCurrent=false;
+    check(!move()&&!wakes&&!positions,"stale physical source cannot prime");
+    reset(1,"CabinetWClass");failSubmit=true;
+    check(move()&&wakes==1&&firstWakes==0&&positions==1,"rejected wake falls back to positioning");
+    reset(1,"OtherDesktopApp");g_desktopMouseContext.explorer=false;shape=false;
+    check(move()&&wakes==1,"showing without a cursor handle is not visible");
+    std::cout<<total<<" checks, "<<failed<<" failed\n";
+    return failed?1:0;
+}
