@@ -550,8 +550,8 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
         nativeJobs=discovered=xusbReads=0;exactSource=inventoryComplete=true;dropJoyAfterHide=replaceXusbBeforeRefresh=false;
         xusbCount=1;xusbResult=0;pollResult=-1;
     };
-    auto request=[&](std::wstring_view path){auto mouse=std::make_shared<NativeDesktopMouseRequest>();
-        mouse->route=path;mouse->reader=joy;mouse->power=currentPowerGeneration();
+    auto request=[&](std::wstring_view path,bool ymcc=false){auto mouse=std::make_shared<NativeDesktopMouseRequest>();
+        mouse->route=path;if(!ymcc)mouse->reader=joy;mouse->power=currentPowerGeneration();
         mouse->suspend=g_sharedPowerSuspendSerial;mouse->started=GetTickCount64();
         mouse->boundary=g_desktopMouseSafety.load();mouse->mode=g_mousePolicyMode.load();
         nativeDesktopMouseSetRequest(mouse);return mouse;};
@@ -649,10 +649,10 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
         lease.active && lease.desktopMouse==mouse &&
         mouse->input==1 && hidden==isolated && writes==exactWrites && refreshes==forward);
     g_desktopMouseSafety=mouse->boundary;
-    ++g_gpdPreHostFixtureTick;observeAfterRefresh(mouse,1);
-    g_gpdPreHostFixtureTick+=249;observeAfterRefresh(mouse,1);
+    ++g_gpdPreHostFixtureTick;observeAfterRefresh(mouse,0);
+    g_gpdPreHostFixtureTick+=249;observeAfterRefresh(mouse,0);
     check("brief route loss retains the admitted request",mouse->input==1 && lease.active && hidden==isolated);
-    ++g_gpdPreHostFixtureTick;observeAfterRefresh(mouse,1);msiNativeForegroundHandleWork();
+    ++g_gpdPreHostFixtureTick;observeAfterRefresh(mouse,0);msiNativeForegroundHandleWork();
     check("sustained route loss revokes output without returning before provider stop",
         mouse->input==ymcc::mousePolicy::ExclusiveInputStopping && nativeDesktopMouseState()<0 && lease.active &&
         hidden==isolated && writes==exactWrites && refreshes==forward);
@@ -662,6 +662,25 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
     nativeDesktopMouseReturn(true);msiNativeForegroundHandleWork();
     check("confirmed provider stop returns exact own visibility after loss",mouse->input==-1 && nativeDesktopMouseState()==-1 &&
         !lease.active && !g_nativeDesktopMouseRefreshed.load() && hidden==baseline && writes==inverseWrites && refreshes==both);
+
+    for(DWORD mask:{3u,1u}){
+        reset();const auto liveJoy=request(route);msiNativeForegroundHandleWork();observeAfterRefresh(liveJoy,2);
+        const bool claimed=nativeDesktopMouseClaimOutput();
+        ++g_gpdPreHostFixtureTick;observeAfterRefresh(liveJoy,mask);
+        check(mask==3?"proven second pad revokes Joy without route-loss grace":"proven replacement pad revokes Joy without route-loss grace",
+            claimed && liveJoy->input==ymcc::mousePolicy::ExclusiveInputStopping && !nativeDesktopMouseClaimOutput() &&
+            lease.active && hidden==isolated && writes==exactWrites && refreshes==forward);
+        nativeDesktopMouseReturn(true);msiNativeForegroundHandleWork();
+        check("Joy stop returns only the selected paths",!lease.active && hidden==baseline && writes==inverseWrites && refreshes==both);
+    }
+
+    reset();g_desktopMouseBackendSelected=true;
+    const auto liveYmcc=request(route,true);msiNativeForegroundHandleWork();observeAfterRefresh(liveYmcc,2);
+    const bool claimedYmcc=nativeDesktopMouseClaimOutput();
+    ++g_gpdPreHostFixtureTick;observeAfterRefresh(liveYmcc,3);
+    check("YMCC retains its exact selected pad alongside a distinct physical pad",claimedYmcc &&
+        liveYmcc->input==NativeDesktopMouseRequest::kOutputClaimed && lease.active && hidden==isolated);
+    nativeDesktopMouseReturn();msiNativeForegroundHandleWork();
 
     reset();xusbResult=1;const auto old=request(route);msiNativeForegroundHandleWork();const auto successor=request(route);
     msiNativeForegroundHandleWork();

@@ -61257,16 +61257,22 @@ static void nativeDesktopMouseObserveXinput(const InputHostFallbackXinputRead& s
     if(!request || g_nativeDesktopMouseRequest.load(std::memory_order_acquire)!=request ||
        request->power!=power || !nativeDesktopMouseRequestCurrent(*request) ||
        sample.window.readStartedTick<=request->refreshedAt.load(std::memory_order_acquire))return;
-    bool found=false;
-    for(auto available=mask;available&&(request->reader.empty()||singlePad);available&=available-1){
-        if(nativeDesktopMouseSameRoute(static_cast<DWORD>(std::countr_zero(available)),sample.identity,power,*request)){
-            found=true;break;
+    const bool joy=!request->reader.empty();
+    bool found=false,otherJoyRoute=false;
+    for(auto available=mask;available;available&=available-1){
+        const auto slot=static_cast<DWORD>(std::countr_zero(available));
+        if(nativeDesktopMouseSameRoute(slot,sample.identity,power,*request)){
+            if(!joy||singlePad){found=true;break;}
+        }else if(joy && desktopMouseXboxSampleBinding(slot,sample.identity,power)){
+            // JoyXoff cannot restrict itself to our route. A confirmed other
+            // pad is not a transient gap in the selected pad's readings.
+            otherJoyRoute=true;break;
         }
     }
     if(found)request->missingSince=0;
     else {
         if(!request->missingSince)request->missingSince=now;
-        if(now-request->missingSince<250)return; // allow canonical identity to settle across a PnP edge
+        if(!otherJoyRoute && now-request->missingSince<250)return; // allow canonical identity to settle across a PnP edge
     }
     using Request=NativeDesktopMouseRequest;
     if(found){
