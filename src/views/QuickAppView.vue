@@ -6,7 +6,7 @@ import { ref, computed, nextTick, onMounted, onUnmounted, onActivated, onDeactiv
 import { OPTI_OFFLINE_GUIDE, optiAntiCheatWarning, optiMayOfferLaunch } from '@/bridge/optiImportPolicy';
 import { focusGamepadElement, getGamepadPopupPlacement } from '@/gamepad/focus';
 import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import {
   setLosslessScalingEnabled,
   oneClickOptiScaler,
@@ -459,19 +459,33 @@ async function readDisplayModes() {
     const r = await display.getModes();
     displayModes.value = Array.isArray(r.modes) ? r.modes : [];
     displayCurrent.value = r.current || '';
+    return r.known === true && !!currentDisplayMode.value;
   } catch (e) {
     errMsg.value = '读取当前显示器分辨率失败：' + (e as Error).message;
+    return false;
   }
 }
 
-async function refreshDisplayModes() {
+async function refreshDisplayModes(event?: MouseEvent) {
   if (displayBusy.value) return;
+  const confirm = event && captureKeyFeedbackAction(event);
+  const epoch = quickPageEpoch;
   displayBusy.value = true;
   try {
-    await readDisplayModes();
+    if (await readDisplayModes() && quickPageActive && epoch === quickPageEpoch) confirm?.();
   } finally {
     displayBusy.value = false;
   }
+}
+
+const musicScanBusy = ref(false);
+async function rescanMusic(event: MouseEvent) {
+  if (musicScanBusy.value || busy.value || !hasFolder.value || !quickPageActive) return;
+  const confirm = captureKeyFeedbackAction(event), epoch = quickPageEpoch;
+  musicScanBusy.value = true;
+  try {
+    if (await scanFolder() && quickPageActive && epoch === quickPageEpoch) confirm?.();
+  } finally { musicScanBusy.value = false; }
 }
 
 async function applyDisplayMode(selected: DisplayMode | null, fields: readonly ('resolution' | 'hz')[], accepted: () => void) {
@@ -1327,7 +1341,7 @@ onUnmounted(() => {
         </div>
         <div class="music-actions">
           <button class="quick-btn slim" @click="chooseFolder"><InlineIcon name="folder" /> 更换文件夹</button>
-          <button class="quick-btn slim" :disabled="busy" @click="scanFolder"><InlineIcon name="refresh" /> 重新扫描</button>
+          <button class="quick-btn slim" :disabled="busy || musicScanBusy" data-key-feedback-own-cue @click="rescanMusic"><InlineIcon name="refresh" /> 重新扫描</button>
         </div>
       </template>
       <div v-if="musicError" class="music-err">{{ musicError }}</div>
@@ -1338,7 +1352,7 @@ onUnmounted(() => {
       <section class="card display-block">
         <div class="sub-head">
           <span class="sub-title"><InlineIcon name="fullscreen" /> 屏幕分辨率调节</span>
-          <button class="add-app-btn" :disabled="displayBusy" @click="refreshDisplayModes">刷新</button>
+          <button class="add-app-btn" :disabled="displayBusy" data-key-feedback-own-cue @click="refreshDisplayModes">刷新</button>
         </div>
         <div class="display-row">
           <div class="display-control display-control-resolution">

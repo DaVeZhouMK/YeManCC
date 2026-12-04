@@ -78,7 +78,7 @@ export function initMusic(): Promise<void> {
       if (st.enabled && st.folder && st.baseUrl) {
         folder.value = st.folder;
         baseUrl.value = st.baseUrl;
-        await scanFolder();
+        if (!await scanFolder()) return;
       }
       // 恢复音量和播放顺序（与文件夹一样持久化在 native 配置）
       if (typeof st.volume === 'number' && st.volume >= 0 && st.volume <= 1) {
@@ -121,9 +121,22 @@ export async function chooseFolder(): Promise<void> {
   await scanFolder();
 }
 
-export async function scanFolder(): Promise<void> {
-  if (!folder.value) return;
-  const entries = await fs.readDir(folder.value);
+let folderScanRevision = 0;
+export async function scanFolder(): Promise<boolean> {
+  const directory = folder.value, url = baseUrl.value;
+  if (!directory) return false;
+  const revision = ++folderScanRevision;
+  const current = () => revision === folderScanRevision && directory === folder.value && url === baseUrl.value;
+  let entries: Awaited<ReturnType<typeof fs.readDir>>;
+  try {
+    entries = await fs.readDir(directory);
+    if (!Array.isArray(entries) || entries.some(entry => !entry || typeof entry.name !== 'string' || typeof entry.isFile !== 'boolean'))
+      throw new Error('目录列表未确认');
+  } catch (e) {
+    if (current()) error.value = '无法扫描音乐目录：' + (e as Error).message;
+    return false;
+  }
+  if (!current()) return false;
   const names = entries
     .filter((e: { isFile?: boolean; name?: string }) => e.isFile && AUDIO_EXT.has(extOf(e.name ?? '')))
     .map((e: { name?: string }) => e.name ?? '');
@@ -131,6 +144,7 @@ export async function scanFolder(): Promise<void> {
   index.value = tracks.value.length > 0 ? 0 : -1;
   error.value = tracks.value.length === 0 ? '所选目录没有可播放的音乐文件' : null;
   stop();
+  return true;
 }
 
 export function playCurrent(): void {

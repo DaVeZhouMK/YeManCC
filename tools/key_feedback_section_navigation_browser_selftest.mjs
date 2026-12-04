@@ -4874,6 +4874,85 @@ async function valueScannerFeedback(page,input,expected){
   }
   assert.deepEqual(await page.evaluate(()=>window.__trainerScanUi.launches),[]);
 }
+async function reachByDirection(page,input,expected,anchor,target,directions){
+  await anchor.focus();
+  for(const direction of directions){
+    const cues=await input('nav-'+direction);
+    if(await target.evaluate(el=>el===document.activeElement)){
+      assert.deepEqual(cues,expected('BasicNav'));
+      return;
+    }
+  }
+  assert.fail('Direction did not reach '+await target.textContent());
+}
+async function explicitReadsFeedback(page,input,expected){
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const power=()=>page.evaluate(()=>window.__sectionFeedback.scope());
+  await page.evaluate(()=>{window.__fixture.musicFeedback={};});
+  await page.locator('.music-folder-btn').tap();
+  const music=page.getByRole('button',{name:'重新扫描',exact:true}), display=page.getByRole('button',{name:'刷新',exact:true});
+  await page.locator('.music-err').waitFor();
+  for(const [key,target,anchor,directions,data,invalid] of [
+    ['music',music,page.getByRole('button',{name:'更换文件夹',exact:true}),['right'],[{name:'fixture.mp3',isFile:true}],{bad:true}],
+    ['display',display,page.getByRole('button',{name:/缩放和布局/}),['up','up'],{known:true,current:'1280x800@60/0',modes:[{id:'1280x800@60/0',width:1280,height:800,refresh:60,orientation:0}]},{known:false,current:'',modes:[]}],
+  ]){
+    const stamp=await power();
+    const expectedCurrent=cue=>expected(cue).map(receipt=>({...receipt,power:stamp}));
+    const currentInput=action=>input(action,stamp);
+    await page.evaluate(key=>{window.__fixture.explicitReads={[key]:{calls:0}};},key);
+    const held=()=>page.waitForFunction(key=>typeof window.__fixture.explicitReads[key].release==='function',key);
+    const release=value=>page.evaluate(({key,value})=>window.__fixture.explicitReads[key].release(value),{key,value});
+    const calls=()=>page.evaluate(key=>window.__fixture.explicitReads[key].calls,key);
+    for(const [kind,value,success] of [['A',data,true],['touch',key==='music'?[]:data,true],['invalid',invalid,false],['reject','reject',false],['stale',data,false],['covered',data,false],['away',data,false],['muted',data,false],['sleep',data,false]]){
+      if(kind==='A')await reachByDirection(page,currentInput,expectedCurrent,anchor,target,directions);
+      else if(kind==='stale')await target.focus();
+      await clear();
+      if(kind==='A'||kind==='stale')assert.deepEqual(await input('confirm',kind==='stale'?[2,2,9]:stamp),[]);
+      else await target.tap();
+      await held();assert.deepEqual(await sounds(),[]);
+      const before=await calls();
+      await target.evaluate(el=>el.click());assert.equal(await calls(),before);
+      if(kind==='covered')await page.evaluate(()=>{
+        const cover=document.createElement('div');cover.id='fixture-read-cover';cover.dataset.gpModal='';
+        cover.style.cssText='position:fixed;inset:0;z-index:99999';document.body.append(cover);
+      });
+      if(kind==='away'){
+        await page.evaluate(()=>window.__navigate('/settings'));
+        await target.waitFor({state:'hidden'});
+        await page.evaluate(()=>window.__navigate('/quick'));
+        await target.waitFor();await clear();
+      }
+      if(kind==='muted')await page.evaluate(()=>{const f=window.__sectionFeedback;f.setSound(false);f.setSound(true);});
+      if(kind==='sleep'){
+        const next=await page.evaluate(()=>{
+          const previous=window.__uiPowerFixture.state;
+          const state={...previous,generation:previous.generation+1,suspendSerial:previous.suspendSerial+1,
+            observedNotificationSequence:previous.observedNotificationSequence+1,publicationRevision:previous.publicationRevision+1};
+          window.__uiPowerFixture.state=state;window.__emitNativeEvent('power.lifecycleChanged',state);
+          return [state.generation,state.suspendSerial,state.observedNotificationSequence];
+        });
+        await page.waitForFunction(next=>JSON.stringify(window.__sectionFeedback.scope())===JSON.stringify(next),next);
+      }
+      await release(value);
+      await target.locator('xpath=self::button[not(@disabled)]').waitFor();
+      assert.deepEqual(await sounds(),success?expectedCurrent('DefaultOk'):[],`${key}: ${kind}`);
+      if(kind==='covered')await page.locator('#fixture-read-cover').evaluate(el=>el.remove());
+    }
+    assert.equal(await calls(),9);
+    if(key==='music'){
+      await clear();await music.tap();await held();
+      await page.evaluate(()=>{window.__fixture.musicFeedback.directory='C:/fixture/new-music';});
+      await page.getByRole('button',{name:'更换文件夹',exact:true}).tap();
+      await page.locator('.music-name').filter({hasText:/^current\.mp3$/}).waitFor();
+      await clear();await release([{name:'retired.mp3',isFile:true}]);
+      await music.locator('xpath=self::button[not(@disabled)]').waitFor();
+      assert.equal(await page.locator('.music-name').innerText(),'current.mp3');
+      assert.deepEqual(await sounds(),[],'Retired directory cannot replace the active list or confirm');
+      assert.equal(await calls(),10);
+    }
+  }
+}
 async function musicControlsFeedback(page,input,expected){
   const mode=page.locator('.music-btn.mode');
   const next=page.getByTitle('下一首',{exact:true});
@@ -5287,7 +5366,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning']];
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     if(mode==='library-handoff'&&modeFilter!==mode)continue;
@@ -5369,7 +5448,7 @@ try{
           }});
         });
       }
-      if(mode==='music'){params.set('controllerScope','global');params.set('keepAlive','1');}
+      if(mode==='music'||mode==='explicit-reads'){params.set('controllerScope','global');params.set('keepAlive','1');}
       await page.goto(`http://127.0.0.1:${server.address().port}/product.html?${params}`);
       await page.waitForFunction(()=>window.__previewReady);
       await page.evaluate(vibration=>{
@@ -5391,6 +5470,14 @@ try{
         return f.sounds.slice();
       },{action,stamp,keyFeedbackConfirm,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
+      if(mode==='explicit-reads'){
+        await explicitReadsFeedback(page,input,expected);
+        assert.deepEqual(errors,[]);
+        assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
+        cases.push(name);
+        console.log('PASS '+name);
+        continue;
+      }
       if(route==='/touch-mouse'&&mode==='custom-touch-ranges'){
         await customTouchRanges(page,input,expected);
         assert.deepEqual(errors,[]);

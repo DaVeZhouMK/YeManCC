@@ -598,7 +598,7 @@ export async function invoke(cmd:string,args:any={}){
   return new Promise(resolve=>{rules.releasePick=(value:string|null)=>{delete rules.releasePick;resolve(value);};});
  }
  if(cmd==='dialog.openFile')return fixture().selectedBackground||null;
- if(cmd==='dialog.openFolder'&&fixture().musicFeedback)return 'C:/fixture/music';
+ if(cmd==='dialog.openFolder'&&fixture().musicFeedback)return fixture().musicFeedback.directory??'C:/fixture/music';
  if(cmd==='music.setFolder'&&fixture().musicFeedback)return {enabled:true,folder:args.folder,baseUrl:'https://music-assets.invalid/',reloadRecommended:false,volume:0.8,mode:'sequential'};
  if(cmd==='music.setVolume'&&fixture().musicFeedback){
   const m=fixture().musicFeedback;
@@ -945,6 +945,14 @@ export async function invoke(cmd:string,args:any={}){
   }
  }
  if(cmd==='fs.exists')return true;
+ if(cmd==='fs.readDir'&&args.path==='C:/fixture/music'&&fixture().explicitReads?.music){
+  const control=fixture().explicitReads.music;control.calls++;
+  const result=await new Promise(resolve=>{control.release=resolve;});
+  delete control.release;
+  if(result==='reject')throw Error('Music directory unavailable');
+  return result;
+ }
+ if(cmd==='fs.readDir'&&args.path==='C:/fixture/new-music'&&fixture().explicitReads?.music)return [{name:'current.mp3',isFile:true}];
  if(cmd==='fs.readDir')return [];
  if(cmd==='fs.getFileIcon')return null;
  if(cmd==='fs.stat')return {exists:true,size:1024,isFile:true,isDirectory:false};
@@ -1022,6 +1030,13 @@ export async function invoke(cmd:string,args:any={}){
 
  if((cmd==='steam.settings.get'||cmd==='steam.settings.set')&&(args.scope==='mouse'||'mousePercent' in args)){const f=fixture();if(cmd==='steam.settings.get'&&f?.steamMouseHoldRead){f.steamMouseReadAttempts=(f.steamMouseReadAttempts??0)+1;await new Promise<void>(resolve=>{f.steamMouseReleaseRead=resolve;});}if('mousePercent' in args&&f){f.steamMousePercent=args.mousePercent;f.mouseSensitivityWrites=(f.mouseSensitivityWrites??0)+1;}return {ok:true,available:true,percent:f?.steamMousePercent??100,pending:false,steamRunning:true,liveAvailable:true,appliedLive:true};}
  if(cmd==='steam.settings.get'||cmd==='steam.settings.set')return {ok:true,available:true,pending:false,position:1,detail:2,scale:100,saturation:100,opacity:80};
+ if(cmd==='display.getModes'&&fixture().explicitReads?.display){
+  const control=fixture().explicitReads.display;control.calls++;
+  const result=await new Promise(resolve=>{control.release=resolve;});
+  delete control.release;
+  if(result==='reject')throw Error('Display query unavailable');
+  return result;
+ }
  if(cmd==='display.getModes')return {current:'1280x800',modes:[{width:1280,height:720,refreshRate:60},{width:1280,height:800,refreshRate:60}]};
  if(cmd==='input.shortcutRuntime.get')return virtualStartFixture?virtualStartShortcutRuntime:shortcutRuntimeFromMemory();
  if(cmd==='steam.startup.get')return {known:true,enabled:false,conflict:false};
