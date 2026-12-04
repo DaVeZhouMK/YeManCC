@@ -719,6 +719,76 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
     check("shared power hold can still force exact physical configuration return",
         sleepClaim && sleepDonor->input==-1 && !lease.active && hidden==baseline && writes==inverseWrites &&
         refreshes==forward && !nativeDesktopMouseClaimOutput());
+    unsigned exitPolls=0;
+    bool exitPolledBeforeConfig=false,signalExitHandle=true;
+    auto asyncExitRefresh=[&](const auto& target,const auto& where,bool xusb){
+        (void)refresh(target,where,xusb);
+        lease.cycleProcess=CreateEventW(nullptr,TRUE,signalExitHandle,nullptr);
+        return lease.cycleProcess?1:2;
+    };
+    io.poll=[&]{
+        if(!lease.cycleProcess)return pollResult;
+        ++exitPolls;
+        exitPolledBeforeConfig|=hidden!=baseline;
+        CloseHandle(lease.cycleProcess);lease.cycleProcess=nullptr;
+        return pollResult;
+    };
+    auto asyncInverse=[&](const auto& target,const auto& where,bool xusb){
+        return lease.cycleForRestore?asyncExitRefresh(target,where,xusb):refresh(target,where,xusb);
+    };
+    io.gameRefresh=[&](const auto& target,const auto& where){return asyncInverse(target,where,false);};
+    io.xusbRefresh=[&](const auto& target,const auto& where){return asyncInverse(target,where,true);};
+    const auto exitCleanup=[&]{
+        g_inputHostExitFence=true;
+        msiNativeForegroundExitCleanup();
+        if(lease.cycleProcess){CloseHandle(lease.cycleProcess);lease.cycleProcess=nullptr;}
+    };
+    reset();const auto exitDonor=request(route);msiNativeForegroundHandleWork();observeAfterRefresh(exitDonor,2);
+    const bool exitClaim=nativeDesktopMouseClaimOutput();
+    lease.deferredVirtualWork.push_back(wire);
+    g_inputHostExitFence=true;
+    {
+        std::lock_guard hostLock(g_inputHostMx);
+        std::lock_guard leaseLock(g_msiNativeForegroundMx);
+        check("an already queued return cannot bypass provider stop just because the exit fence rose",
+            !msiNativeForegroundRestoreLocked("foreground-or-config-transition") && hidden==isolated &&
+            writes==exactWrites && exitDonor->input==ymcc::mousePolicy::ExclusiveInputStopping);
+    }
+    pollResult=0;exitCleanup();
+    check("app exit completes both async inverse leaves without replaying virtual work",
+        exitClaim && exitDonor->input==-1 && hidden==baseline && writes==inverseWrites && refreshes==both &&
+        exitPolls==2 && !exitPolledBeforeConfig && !lease.active && !g_msiNativeForegroundCyclePending && virtualJobs.empty());
+
+    reset();exitPolls=0;exitPolledBeforeConfig=false;
+    io.xusbRefresh=[&](const auto& target,const auto& where){return asyncExitRefresh(target,where,true);};
+    request(route);msiNativeForegroundHandleWork();pollResult=0;exitCleanup();
+    check("app exit returns the exact config before waiting for its existing forward helper",
+        hidden==baseline && writes==inverseWrites && refreshes==both && exitPolls==3 && !exitPolledBeforeConfig &&
+        !lease.active && !g_msiNativeForegroundCyclePending);
+
+    reset();exitPolls=0;exitPolledBeforeConfig=false;
+    io.xusbRefresh=[&](const auto& target,const auto& where){return asyncInverse(target,where,true);};
+    request(route);msiNativeForegroundHandleWork();pollResult=2;exitCleanup();
+    const std::vector<std::pair<std::string,bool>> firstInverse{forward[0],forward[1],both[2]};
+    check("app exit retains a failed inverse leaf without replacing it or claiming success",
+        hidden==baseline && writes==inverseWrites && refreshes==firstInverse && exitPolls==1 &&
+        lease.active && lease.configurationReturned && lease.refreshFailed && !g_msiNativeForegroundCyclePending);
+
+    reset();exitPolls=0;signalExitHandle=false;
+    request(route);msiNativeForegroundHandleWork();
+    unsigned exitTicks=0;
+    io.clock=[&]()->ULONGLONG{return exitTicks++?15000:10000;};
+    auto snapshot=io.snapshot;
+    bool transientConfigQueryFailure=true;
+    io.snapshot=[&](HidHideVisibilitySnapshot& s){
+        if(std::exchange(transientConfigQueryFailure,false))return false;
+        return snapshot(s);
+    };
+    pollResult=0;exitCleanup();
+    check("app exit retries config readback but never polls or replaces an unsignalled helper after budget",
+        !transientConfigQueryFailure && hidden==baseline && writes==inverseWrites && refreshes==firstInverse &&
+        exitPolls==0 && lease.active && lease.configurationReturned && g_msiNativeForegroundCyclePending);
+
     check("no root cycle, other-root operation or cloak write",unexpectedIo==0);
 
     reset();g_gpdPreHostFixtureTick=0;g_mousePolicyMode=0;io={};g_msiForegroundTestIo={};

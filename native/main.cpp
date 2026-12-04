@@ -71391,6 +71391,11 @@ static HWINEVENTHOOK g_mouseForegroundHook=nullptr;
 static HWINEVENTHOOK g_mouseCursorHook=nullptr;
 static std::atomic<HWND> g_desktopMouseCursorHookWindow{nullptr};
 static bool g_mousePolicyStarted=false;
+static void mousePolicyJoinForExit() {
+    static std::mutex joinMx;
+    std::lock_guard lock(joinMx);
+    g_mousePolicy.stop();
+}
 static json mousePolicyRelease() {
     std::lock_guard lock(g_mouseModeMx);
     const bool nativeStopped=desktopMouseDisarm();
@@ -71405,9 +71410,21 @@ static json mousePolicyRelease() {
 }
 static void nativeDesktopMouseReleaseForExit() {
     const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
-    if(!request||request->reader.empty())return;
-    const auto release=mouseModeReleaseJoyxoff();
-    appendNativeLifecycleLog("desktop-mouse-exclusive-exit-release",release);
+    if(!request)return;
+    if(!request->reader.empty()){
+        appendNativeLifecycleLog("desktop-mouse-exclusive-exit-release",mouseModeReleaseJoyxoff());
+        return;
+    }
+    // The policy pump owns the mapper outside the provider lock. Join before
+    // taking that lock and releasing held inputs on the exit worker.
+    mousePolicyJoinForExit();
+    bool released;
+    {
+        std::lock_guard lock(g_mouseModeMx);
+        released=desktopMouseDisarm();
+        if(released)nativeDesktopMouseReturn();
+    }
+    appendNativeLifecycleLog("desktop-mouse-exclusive-exit-release",{{"backend","ymcc"},{"ok",released}});
 }
 static void mousePolicyWakeConfirmedGame(){
     const auto mode=g_mousePolicyMode.load(std::memory_order_relaxed);
@@ -71559,7 +71576,7 @@ static void mousePolicyStop() {
     if(g_mouseForegroundHook){UnhookWinEvent(g_mouseForegroundHook);g_mouseForegroundHook=nullptr;}
     if(!g_mousePolicyStarted)return;g_mousePolicyStarted=false;
     g_desktopMouseFocusEpoch.fetch_add(1,std::memory_order_release);
-    g_mouseFocusReads.suspend();g_mousePolicy.stop();
+    g_mouseFocusReads.suspend();mousePolicyJoinForExit();
     const auto release=mousePolicyRelease();appendNativeLifecycleLog("mouse-mode-exit-release",release);
 }
 

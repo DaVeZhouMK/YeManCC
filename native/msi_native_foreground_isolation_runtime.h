@@ -1846,7 +1846,7 @@ static bool msiPostHideMaintainOwner(const char* reason,bool exiting=false) {
     return true;
 }
 
-static bool msiNativeForegroundRestoreLocked(const char* reason) {
+static bool msiNativeForegroundRestoreLocked(const char* reason,bool exitOwner=false) {
     controllerIsolationHidWithdrawPermit();
     if(g_msiNativeForegroundLease.coldReturnCycle)return msiColdReturnCleanupLocked(reason);
     if(g_msiNativeForegroundLease.postHideCycle)return msiPostHideCleanupLocked(reason);
@@ -1855,8 +1855,10 @@ static bool msiNativeForegroundRestoreLocked(const char* reason) {
     s.restorePending=true;
     if(s.desktopMouse){
         using namespace ymcc::mousePolicy;
+        if(exitOwner || inputHostExitFenceRaised() || g_exitRequested.load(std::memory_order_acquire))
+            s.deferredVirtualWork.clear();
         auto& input=s.desktopMouse->input;
-        const bool forceReturn=inputHostExitFenceRaised() || g_exitRequested.load(std::memory_order_acquire) ||
+        const bool forceReturn=exitOwner ||
             s.power!=currentPowerGeneration() || s.suspendSerial!=g_sharedPowerSuspendSerial.load(std::memory_order_acquire) ||
             g_msiNativeForegroundPowerHold.load(std::memory_order_acquire) || g_sleepPowerDispatch.pendingSuspend() ||
             g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Ready;
@@ -2714,11 +2716,29 @@ static void msiNativeForegroundExitCleanup() {
     if(!nativeForegroundFamilyAllowed())return;
     std::lock_guard hostLock(g_inputHostMx);
     std::lock_guard<std::mutex> leaseLock(g_msiNativeForegroundMx);
-    if(g_msiNativeForegroundCyclePending && g_msiNativeForegroundLease.cycleProcess){
-        (void)WaitForSingleObject(g_msiNativeForegroundLease.cycleProcess,5000);
-        (void)msiNativeForegroundPollCycleLocked();
+    auto& s=g_msiNativeForegroundLease;
+    s.deferredVirtualWork.clear(); // exit never replays target commands
+    if(s.desktopMouse){
+        const auto deadline=msiNativeForegroundRetryTick()+5000;
+        (void)msiNativeForegroundRestoreLocked("app-exit",true);
+        // Retry an unconfirmed config return once, even if the same helper is
+        // still live. All remaining waits share the original exit budget.
+        if(s.active && !s.configurationReturned)(void)msiNativeForegroundRestoreLocked("app-exit",true);
+        while(s.active && g_msiNativeForegroundCyclePending){
+            if(s.cycleProcess){
+                const auto now=msiNativeForegroundRetryTick();
+                const DWORD remaining=now<deadline?static_cast<DWORD>(deadline-now):0;
+                if(WaitForSingleObject(s.cycleProcess,remaining)!=WAIT_OBJECT_0)break;
+            }
+            if(msiNativeForegroundPollCycleLocked()<0)break;
+            (void)msiNativeForegroundRestoreLocked("app-exit",true);
+        }
+    }else{
+        if(g_msiNativeForegroundCyclePending && s.cycleProcess){
+            (void)WaitForSingleObject(s.cycleProcess,5000);
+            (void)msiNativeForegroundPollCycleLocked();
+        }
+        (void)msiNativeForegroundRestoreLocked("app-exit");
     }
-    g_msiNativeForegroundLease.deferredVirtualWork.clear(); // exit never replays target commands
-    (void)msiNativeForegroundRestoreLocked("app-exit");
-    if(g_msiNativeForegroundLease.active)msiNativeForegroundReceipt("exit-unverified","config-and-helper-evidence-retained");
+    if(s.active)msiNativeForegroundReceipt("exit-unverified","config-and-helper-evidence-retained");
 }
