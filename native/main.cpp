@@ -70244,7 +70244,15 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     // Continue only a button we already own, inside that exact captured root.
     const HWND activeTaskbarCapture=move&&c.explorer&&!c.pointerOnly&&!activeMatches&&gui.hwndActive&&
         gui.hwndCapture&&!menuMode&&g_desktopMouseMapper.pointerButtonHeld()?activeCapturedTaskbar(gui):nullptr;
-    if(!activeMatches&&!taskbarMenuActive&&!explorerGap&&!startMenuGap&&!activeTaskbarCapture)return deny(RouteFact::ActiveWindow);
+    // Button-up can end capture before either the new foreground or a menu
+    // owner arrives. Only carry an existing gesture inside that taskbar.
+    const bool uncapturedHandoff=!gui.hwndCapture&&!gui.hwndMenuOwner&&!menuMode&&!(gui.flags&GUI_INMOVESIZE);
+    const HWND activeTaskbarHandoff=move&&c.explorer&&!c.pointerOnly&&!activeMatches&&gui.hwndActive&&
+        uncapturedHandoff&&!g_desktopMouseMapper.pointerButtonHeld()&&g_desktopMouseMapper.pointerContinuation()?
+        desktopMouseShellChromeRoot(gui.hwndActive,true):nullptr;
+    const auto handoffThread=activeTaskbarHandoff?GetWindowThreadProcessId(gui.hwndActive,nullptr):0;
+    if(!activeMatches&&!taskbarMenuActive&&!explorerGap&&!startMenuGap&&!activeTaskbarCapture&&!handoffThread)
+        return deny(RouteFact::ActiveWindow);
     // The active taskbar menu is not a general capture grant, even if
     // Explorer owns the capture or one of our mouse buttons is still down.
     if(taskbarMenuActive&&gui.hwndCapture&&!isTaskbarPopup(gui.hwndCapture)&&
@@ -70309,7 +70317,11 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         const bool usingTaskbarMenu=menuTaskbar&&(taskbarMenuActive||
             (!gui.hwndCapture&&(isTaskbarPopup(pointerWindow)||isTaskbarPopup(atStart()))));
         const HWND taskbarRoute=shellCapture?shellCapture:usingTaskbarMenu?menuTaskbar:nullptr;
-        if(taskbarRoute){
+        if(handoffThread){
+            const auto inActiveTaskbar=[&](HWND window){return desktopMouseShellChromeRoot(window,true)==activeTaskbarHandoff&&
+                GetWindowThreadProcessId(window,nullptr)==handoffThread;};
+            if(!inActiveTaskbar(pointerWindow)||!inActiveTaskbar(atStart()))return deny(RouteFact::Destination);
+        }else if(taskbarRoute){
             // Only leave a tracked popup toward the exact active file window
             // after capture and our own drag have both ended.
             returnToFolder=!gui.hwndCapture&&gui.hwndActive==foreground&&
@@ -70351,7 +70363,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         POINT last{};
         if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return deny(RouteFact::CursorPositionChanged);
     }
-    if(startMenuGap||returnToFolder||capturedExplorerGap||activeTaskbarCapture){
+    if(startMenuGap||returnToFolder||capturedExplorerGap||activeTaskbarCapture||handoffThread){
         // Hit testing can overlap a fresh capture without a foreground event.
         if(approachCapturedPopup&&(!onMenuOwnerRoot(WindowFromPoint(start))||WindowFromPoint(target)!=pointerWindow||
            (pointerWindow!=gui.hwndCapture&&!onMenuOwnerRoot(pointerWindow))))return deny(RouteFact::GuiChangedAtHit);
@@ -70361,7 +70373,10 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         if(!GetGUIThreadInfo(0,&current)||current.hwndCapture!=gui.hwndCapture||current.hwndActive!=gui.hwndActive||
            (trackedMenu&&(current.hwndMenuOwner!=gui.hwndMenuOwner||
              !(current.flags&menuFlags)))||
-           (activeTaskbarCapture&&((current.flags&menuFlags)||activeCapturedTaskbar(current)!=activeTaskbarCapture)))
+           (activeTaskbarCapture&&((current.flags&menuFlags)||activeCapturedTaskbar(current)!=activeTaskbarCapture))||
+           (handoffThread&&(current.hwndMenuOwner||(current.flags&(menuFlags|GUI_INMOVESIZE))||
+             desktopMouseShellChromeRoot(current.hwndActive,true)!=activeTaskbarHandoff||
+             GetWindowThreadProcessId(current.hwndActive,nullptr)!=handoffThread)))
             return deny(RouteFact::GuiChangedAtHit);
         if(foregroundPopupGap&&(!desktopMousePopup(current.hwndCapture,menuThread,c.pid)||
            GetWindowThreadProcessId(current.hwndMenuOwner,nullptr)!=menuThread||

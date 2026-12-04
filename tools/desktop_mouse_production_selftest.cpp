@@ -621,6 +621,38 @@ int main(){
         verify(step()&&moves==beforeCapturedGap+3&&injected.size()==beforeActions+2&&
             injected.back().kind==Event::Up&&injected.back().action==action,
             "taskbar release settles exactly once without forcing the stick to center");
+        {
+            const auto beforeHandoff=moves,beforeWake=cursorWakeAttempts,beforeVisibility=cursorInfoReads;
+            const auto beforeCursor=cursor;
+            activeMissing=false;activePopup=hwnd(51);
+            cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+            const auto onlyPositioning=[&]{return cursorWakeAttempts==beforeWake&&cursorInfoReads==beforeVisibility&&
+                injected.size()==beforeActions+2;};
+            verify(step()&&moves==beforeHandoff+1&&onlyPositioning(),
+                "after A or X release the active taskbar can keep moving before menu ownership and foreground settle");
+            verify(!desktopMouseDispatch(click,frame)&&!desktopMouseDispatch(scroll,frame)&&onlyPositioning(),
+                "an uncaptured activation handoff does not authorize clicks or scroll");
+            hit=hwnd(52);
+            verify(step()&&moves==beforeHandoff+1,"uncaptured taskbar handoff cannot cross onto another taskbar");
+            hit=hwnd(62);
+            verify(step()&&moves==beforeHandoff+1,"uncaptured taskbar handoff cannot cross into another GUI thread");
+            hit=hwnd(55);hitAtStart=hwnd(30);
+            verify(step()&&moves==beforeHandoff+1,"uncaptured taskbar handoff cannot pull a pointer in from the folder");
+            hitAtStart=hwnd(51);onceAtHit=[]{capture=hwnd(99);};
+            verify(step()&&moves==beforeHandoff+1,"uncaptured taskbar handoff stops on newly observed capture");
+            capture=nullptr;onceAtHit=[]{guiFlags=GUI_POPUPMENUMODE;};
+            verify(step()&&moves==beforeHandoff+1,"uncaptured taskbar handoff stops on newly observed menu mode");
+            guiFlags=0;onceAtHit=[]{activePopup=hwnd(52);};
+            verify(step()&&moves==beforeHandoff+1,"uncaptured taskbar handoff rechecks the exact active window");
+            activePopup=hwnd(51);revokeAtHit=true;
+            verify(step()&&moves==beforeHandoff+1&&onlyPositioning(),"uncaptured taskbar handoff cannot outlive the desktop lease");
+            observedWindow=10;revokeAtHit=false;
+            frame.pad.sThumbLX=0;
+            verify(step(),"centering ends the old pointer gesture");
+            frame.pad.sThumbLX=32767;
+            verify(step()&&moves==beforeHandoff+1,"an ambiguous taskbar handoff cannot start a new pointer gesture");
+            activePopup=nullptr;cursor=beforeCursor;
+        }
         activeMissing=false;capture=hwnd(55);menuOwner=hwnd(51);guiFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE;
         const auto afterRelease=moves,afterReleasePackets=cursorWakeAttempts;
         cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
