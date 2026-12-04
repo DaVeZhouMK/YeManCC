@@ -163,6 +163,9 @@ public:
 struct OutputFault { OutputFailure stage; HRESULT code; };
 
 class Endpoint {
+#ifdef YMCC_KEY_FEEDBACK_ENDPOINT_TEST
+    friend struct EndpointFixture;
+#endif
     struct Voice { const std::vector<int16_t>* pcm{}; size_t offset{}; };
     Receipt& r_;
     HANDLE gate_{}, renderEvent_{};
@@ -250,6 +253,15 @@ class Endpoint {
         count_ = live;
     }
 
+    template<class Current>
+    HRESULT startCurrent(const Current& current) {
+        if (!current()) { close(); return S_FALSE; }
+        const auto hr = client_->Start();
+        if (SUCCEEDED(hr)) { started_ = true; ++r_.starts; }
+        if (!current()) { close(); return S_FALSE; }
+        return hr;
+    }
+
 public:
     explicit Endpoint(Receipt& receipt) : r_(receipt) {}
     ~Endpoint() { close(); }
@@ -280,9 +292,12 @@ public:
         if (gate_) { CloseHandle(gate_); gate_ = nullptr; }
     }
 
-    HRESULT service() {
+    template<class Current>
+    HRESULT service(const Current& current) {
+        const auto discard = [this] { close(); return S_FALSE; };
         UINT32 padding{};
         auto hr = client_->GetCurrentPadding(&padding);
+        if (!current()) return discard();
         if (FAILED(hr)) return hr;
         if (!count_) {
             if (!padding) close();
@@ -295,12 +310,18 @@ public:
         if (!frames) return S_OK;
         BYTE* buffer{};
         hr = renderer_->GetBuffer(frames, &buffer);
-        if (FAILED(hr)) return hr;
+        if (FAILED(hr)) return current() ? hr : discard();
         const auto lead = (std::min)(leadFrames_,frames);
         leadFrames_ -= lead;
         if (lead) std::memset(buffer,0,lead*frameBytes);
         if (frames>lead) fill(reinterpret_cast<INT16*>(buffer)+lead*channels,frames-lead);
+        if (!current()) {
+            // Shared-mode GetBuffer must still be paired; zero commits no samples.
+            (void)renderer_->ReleaseBuffer(0, 0);
+            return discard();
+        }
         hr = renderer_->ReleaseBuffer(frames, 0);
+        if (!current()) return discard();
         if (SUCCEEDED(hr)) {
             r_.frames += frames-lead;
             stalledAt_ = Clock::now() + 3s;
@@ -315,20 +336,21 @@ public:
         playbackBegan = false;
         if (!current()) return true;
         const bool cold = !started_;
-        auto hr = cold ? open(volume,protectAttack) : S_OK;
-        if (FAILED(hr)) { fault = OutputFault{OutputFailure::Open, hr}; close(); return false; }
+        const auto opened = cold ? open(volume,protectAttack) : S_OK;
         if (!current()) { close(); return true; }
+        if (FAILED(opened)) { fault = OutputFault{OutputFailure::Open, opened}; close(); return false; }
         if (routeChanged()) return true;
         if (count_ == voices_.size()) { fault = OutputFault{OutputFailure::VoiceLimit, S_OK}; return false; }
         voices_[count_++] = {&clip,0};
         r_.peakVoices = std::max(r_.peakVoices, static_cast<unsigned>(count_));
         const auto previousFrames = r_.frames;
-        hr = service();
+        auto hr = service(current);
+        if (hr == S_FALSE) return true; // Old output was already retired on this thread.
         auto stage = cold ? OutputFailure::Prefill : OutputFailure::Render;
-        if (SUCCEEDED(hr) && cold && current() && !routeChanged()) {
+        if (SUCCEEDED(hr) && cold && !routeChanged()) {
             stage = OutputFailure::Start;
-            hr = client_->Start();
-            if (SUCCEEDED(hr)) { started_ = true; ++r_.starts; }
+            hr = startCurrent(current);
+            if (hr == S_FALSE) return true;
         }
         if (FAILED(hr)) { fault = OutputFault{stage, hr}; close(); return false; }
         // On a warm stream, only a successful write containing this cue counts.
@@ -596,7 +618,7 @@ class Owner {
             // Retire only this endpoint. The worker rechecks each pending cue against current power.
             if (routeChange && ready == WAIT_OBJECT_0 + routeIndex) output.close();
             else if (render && ready == WAIT_OBJECT_0 + renderIndex && current(activePower, activeEpoch)) {
-                const auto hr=output.service();
+                const auto hr=output.service([&]{return current(activePower,activeEpoch);});
                 if (hr==AUDCLNT_E_DEVICE_INVALIDATED) { output.close(); reportOutputFault({OutputFailure::DeviceInvalidated, hr}); }
                 else if (FAILED(hr)) {
                     output.close(); backoff(activePower, activeEpoch, activePresentation);

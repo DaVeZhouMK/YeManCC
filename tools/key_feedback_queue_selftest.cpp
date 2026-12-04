@@ -35,7 +35,8 @@ struct QueueFixture {
         HANDLE routeEvent() const { return nullptr; }
         bool routeChanged() const { return false; }
         Time deadline() const { return Time::max(); }
-        HRESULT service() const { return E_UNEXPECTED; }
+        template<class Current>
+        HRESULT service(const Current&) const { return E_UNEXPECTED; }
         void close() {}
 
         template<class Current>
