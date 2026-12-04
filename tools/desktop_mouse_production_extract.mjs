@@ -12,8 +12,8 @@ const functions=['inputHostBeginBuildPersona','inputHostEndBuildPersona','inputH
   'desktopMouseFocusBoundary','desktopMouseBoundary','nativeValveStoreObservation','desktopMousePhysicalFrame',
   'desktopMouseRetireExcludedXbox','desktopMouseObserveXboxIdentity','desktopMouseOfferInput','desktopMouseDisarm',
   'desktopMouseDeckPower','desktopMousePauseForFocus','desktopMouseFocusCanResume','desktopMouseResumePointer',
-  'desktopMouseGameClear','desktopMouseSteamGameLaunch','desktopMouseShellOpenLaunchPath','desktopMouseBeforeExecutableLaunch',
-  'desktopMouseFinishExecutableLaunch','desktopMouseWithExecutableLaunch','desktopMouseWithSteamGameLaunch',
+  'desktopMouseGameClear','desktopMouseSteamAppId','desktopMouseSteamGameLaunch','desktopMouseShellOpenLaunchPath','desktopMouseBeforeExecutableLaunch',
+  'desktopMouseFinishExecutableLaunch','desktopMouseWithExecutableLaunch','desktopMouseSteamCliGameLaunch','desktopMouseWithSteamGameLaunch',
   'desktopMouseWantsStartupWindowFact','desktopMouseGameStartupHint','desktopMouseOfferAutomaticGame','desktopMouseSourceKnownAbsent','desktopMouseReadDeckState','desktopMouseRefreshDeckProof','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseCurrent','desktopMouseFocusGap','desktopMouseRebindFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot',
   'desktopMouseSourceCurrent','desktopMouseCursorVisibility','desktopMousePrepareCursorWake','desktopMousePopup','desktopMouseDispatch',
   'desktopMouseSilenceRemainingMs','desktopMouseActiveRemainingMs','desktopMouseDeadline','desktopMousePump'];
@@ -25,7 +25,7 @@ const launchHandler=text.match(/ipc_on\("shell\.execute",[\s\S]+?\n    \}\);/)?.
 assert.match(launchHandler??'',/desktopMouseWithExecutableLaunch\(executable,\[&\]\(\) -> INT_PTR \{\s*return isDirectSteamShellTarget\(program\)[\s\S]+?shellExecute\(/);
 const openHandler=text.match(/ipc_on\("shell\.open",[\s\S]+?\n    \}\);/)?.[0];
 assert.match(openHandler??'',/is_allowed_shell_target\(target\)[\s\S]*?dispatchGenericSteamShell\([\s\S]*?desktopMouseWithExecutableLaunch\(desktopMouseShellOpenLaunchPath\(target\),\[&\]\{\s*return [^;]*shellExecute\([^;]*wideTarget\.c_str\(\)/);
-assert.match(extract(text,'dispatchGenericSteamShell').code,/if\(!dispatch\|\|!current\(\)\)throw[^;]*;\s*const auto result=desktopMouseWithSteamGameLaunch\(file\?file:L"",\[&\]\{\s*return [^;]*shellExecute\(window,verb,file,parameters,directory,show\)/);
+assert.match(extract(text,'dispatchGenericSteamShell').code,/if\(!dispatch\|\|!current\(\)\)throw[^;]*;\s*const auto result=desktopMouseWithSteamGameLaunch\(file\?file:L"",\[&\]\{\s*return [^;]*shellExecute\(window,verb,file,parameters,directory,show\)\);\s*\},parameters\);/);
 assert.match(text,/g_desktopMouseActiveProfile=g_desktopMouseProfile;\s*g_desktopMouseStickInterest\.store\(ymcc::desktopMouse::stickInterest\(g_desktopMouseActiveProfile\),std::memory_order_relaxed\);[\s\S]*?g_desktopMouseFeedSession\.fetch_add\(1,std::memory_order_release\);\s*g_desktopMouseFeeding\.store\(true,std::memory_order_release\);/);
 const inventory=fs.readFileSync(path.join(path.dirname(source),'game_process_inventory.h'),'utf8');
 const revoke=extract(inventory,'invalidateIfCurrent');

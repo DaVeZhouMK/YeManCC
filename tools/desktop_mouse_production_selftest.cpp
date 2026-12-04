@@ -9,6 +9,7 @@
 #include "../native/input_shortcut_toggle.h"
 #include "../native/xinput_identity_refresh_policy.h"
 #include "../native/steam_window_event_budget.h"
+#include <shellapi.h>
 #include <bit>
 #include <cstdlib>
 #include <filesystem>
@@ -1933,6 +1934,26 @@ int main(){
                 "Steam game dispatch does not alter non-YMCC ownership");
         }
         backend="ymcc";
+        for(const auto parameters:{L"-silent",L"-applaunch",L"-applaunch 0",L"-applaunch 440x",L"-applaunch \"440 next\"",
+                L"-name \"-applaunch 440\"",L"--applaunch 440",L"-- -applaunch 440"})
+            verify(desktopMouseWithSteamGameLaunch(L"C:\\Steam\\Steam.exe",launchResult,parameters)==33&&g_desktopMouseBoundary==before,
+                "ordinary or malformed Steam arguments do not retire desktop routing");
+        verify(desktopMouseWithSteamGameLaunch(L"steam://open/library",launchResult,L"-applaunch 440")==33&&g_desktopMouseBoundary==before,
+            "an ordinary Steam URI does not inherit Steam executable argument handling");
+        for(const auto provider:{"joyxoff","steamdeck"}){
+            backend=provider;
+            verify(desktopMouseWithSteamGameLaunch(L"Steam.exe",launchResult,L"-applaunch 440")==33&&g_desktopMouseBoundary==before,
+                "Steam command-line game launch does not alter non-YMCC ownership");
+        }
+        backend="ymcc";
+        armFocusCase(true);
+        verify(desktopMouseCurrent(),"desktop owns the route before the Steam CLI request");
+        const auto cliCutoff=g_desktopMouseGameProofAfterLaunch.load();
+        verify(desktopMouseWithSteamGameLaunch(L"C:\\Program Files\\Steam\\Steam.exe",[&]()->INT_PTR{
+            verify(g_desktopMouseGameLaunches==1&&!desktopMouseCurrent(),"Steam command-line game launch retires desktop routing before shell dispatch");
+            return 32;
+        },L"-silent \"-APPLAUNCH\" \"440\" -windowed")==32&&!g_desktopMouseGameLaunches&&
+            g_desktopMouseGameProofAfterLaunch==cliCutoff,"failed Steam command-line launch leaves no cutoff or hold");
         for(const auto target:{"C:\\Games\\Test-Game.Exe","file:///C:/My%20Games/Test-Game.Exe"}){
             const auto cutoff=g_desktopMouseGameProofAfterLaunch.load();
             verify(desktopMouseWithExecutableLaunch(desktopMouseShellOpenLaunchPath(target),[&]()->INT_PTR{
@@ -1960,6 +1981,16 @@ int main(){
         armFocusCase(true);
         verify(!desktopMouseCurrent()&&g_desktopMouseGameProofAfterLaunch==modeledTick,
             "post-dispatch routing cannot use the previous empty-game proof");
+        ++modeledTick;
+        auto afterUri=noGame;afterUri.qualificationObservedAt=modeledTick;publish(afterUri);
+        verify(desktopMouseCurrent(),"new empty proof retires the earlier URI launch cutoff");
+        verify(desktopMouseWithSteamGameLaunch(L"Steam.exe",[&]()->INT_PTR{
+            verify(g_desktopMouseGameLaunches==1&&!desktopMouseCurrent(),"accepted CLI launch has the same in-flight fence as a URI");
+            ++modeledTick;return 33;
+        },L"-applaunch 440")==33&&!g_desktopMouseGameLaunches&&g_desktopMouseGameProofAfterLaunch==modeledTick,
+            "accepted CLI launch retires pre-launch observations after Shell returns");
+        armFocusCase(true);
+        verify(!desktopMouseCurrent(),"a previously fresh empty proof cannot re-arm after the CLI launch");
     }
     desktopMouseDisarm();
     g_desktopMouseGameProofAfterLaunch=0;

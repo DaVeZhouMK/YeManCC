@@ -69746,6 +69746,10 @@ static bool desktopMouseGameClear(const NativeGameValveSnapshot* snapshot,ULONGL
     return proof.current(now,rules,power,inventory);
 }
 
+static bool desktopMouseSteamAppId(std::wstring_view id) {
+    return !id.empty()&&id.find_first_not_of(L"0123456789")==std::wstring_view::npos&&id.find_first_not_of(L'0')!=std::wstring_view::npos;
+}
+
 static bool desktopMouseSteamGameLaunch(std::wstring_view target) {
     const auto first=target.find_first_not_of(L" \t\r\n");
     if(first==std::wstring_view::npos)return false;
@@ -69756,7 +69760,7 @@ static bool desktopMouseSteamGameLaunch(std::wstring_view target) {
         auto id=target.substr(prefix.size());
         const auto end=id.find_first_of(L"/?#");
         id=id.substr(0,end);
-        return !id.empty()&&id.find_first_not_of(L"0123456789")==std::wstring_view::npos&&id.find_first_not_of(L'0')!=std::wstring_view::npos;
+        return desktopMouseSteamAppId(id);
     }
     return false;
 }
@@ -69816,8 +69820,30 @@ static INT_PTR desktopMouseWithExecutableLaunch(const std::wstring& path,const s
     return result;
 }
 
-static INT_PTR desktopMouseWithSteamGameLaunch(std::wstring_view target,const std::function<INT_PTR()>& dispatch) {
-    return desktopMouseSteamGameLaunch(target)?desktopMouseWithExecutableLaunch({},dispatch,true):dispatch();
+static bool desktopMouseSteamCliGameLaunch(std::wstring_view target,LPCWSTR parameters) {
+    if(!parameters||!*parameters)return false;
+    const auto first=target.find_first_not_of(L" \t\r\n\"");
+    if(first==std::wstring_view::npos)return false;
+    const auto file=target.substr(first,target.find_last_not_of(L" \t\r\n\"")-first+1);
+    // Only the existing Steam shell owner calls this for a direct Steam
+    // target. Arguments on a Steam URI are not client command-line switches.
+    if(file.size()>=6&&_wcsnicmp(file.data(),L"steam:",6)==0)return false;
+    // Supply argv[0] so Windows applies normal argument quoting to parameters.
+    std::wstring command=L"steam.exe ";command+=parameters;
+    int count=0;
+    const auto freeArgs=[](LPWSTR* args){LocalFree(args);};
+    const std::unique_ptr<LPWSTR,decltype(freeArgs)> args(CommandLineToArgvW(command.c_str(),&count),freeArgs);
+    if(!args)return false;
+    for(int i=1;i+1<count;++i){
+        if(wcscmp(args.get()[i],L"--")==0)break;
+        if(_wcsicmp(args.get()[i],L"-applaunch")==0)return desktopMouseSteamAppId(args.get()[i+1]);
+    }
+    return false;
+}
+
+static INT_PTR desktopMouseWithSteamGameLaunch(std::wstring_view target,const std::function<INT_PTR()>& dispatch,LPCWSTR parameters=nullptr) {
+    return (desktopMouseSteamGameLaunch(target)||desktopMouseSteamCliGameLaunch(target,parameters))
+        ?desktopMouseWithExecutableLaunch({},dispatch,true):dispatch();
 }
 
 static void desktopMouseGameStartupHint(std::uint64_t rules,bool recognized,
@@ -80232,7 +80258,7 @@ static INT_PTR dispatchGenericSteamShell(HWND window,LPCWSTR verb,LPCWSTR file,
     if(!dispatch||!current())throw std::runtime_error("STEAM_SHELL_REQUEST_REVOKED");
     const auto result=desktopMouseWithSteamGameLaunch(file?file:L"",[&]{
         return reinterpret_cast<INT_PTR>(ymcc::processEfficiency::shellExecute(window,verb,file,parameters,directory,show));
-    });
+    },parameters);
     dispatch.complete(result>32); // Shell acceptance only; no Steam health/effect proof.
     return result;
 }
