@@ -37,7 +37,7 @@ if (new URLSearchParams(location.search).get('sectionFeedback') === '1') {
   radialSettings:loadRadialSettings,
   concurrentRadialEdit:async()=>{const saved=await loadRadialSettings();return saveRadialSettings(saved.revision,{...saved,feedback:!saved.feedback});},
   scope:()=>sharedPowerWriteScope(getSharedPowerLifecycle()),
-  start:()=>{bindKeyFeedbackDocument('section-feedback',readKeyFeedback({sound:true}));preview.__gamepadAudit.startNative();}};
+  start:(vibration=false)=>{bindKeyFeedbackDocument('section-feedback',readKeyFeedback({sound:true,vibration}));preview.__gamepadAudit.startNative();}};
  if(new URLSearchParams(location.search).get('settingsSwitchReceipts')==='1') {
   const unexpected=()=>{throw new Error('Unexpected background update work in the switch receipt fixture');};
   // Use the actual policy consumer, without starting the background scheduler.

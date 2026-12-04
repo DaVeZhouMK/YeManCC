@@ -33,6 +33,88 @@ await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0
 const cases=[],failures=[];
 const routeFilter=process.env.YMCC_SECTION_FEEDBACK_ROUTE;
 const modeFilter=process.env.YMCC_SECTION_FEEDBACK_MODE;
+async function manualVibrationFeedback(page,input,expected){
+  await page.evaluate(()=>{window.__fixture.manualVibrationFeedback={calls:[]};});
+  const tab=page.locator('[data-controller-section="feedback"]');
+  const other=page.locator('[data-controller-section="calibration"]');
+  const test=page.locator('.vibrate-button');
+  const strength=page.locator('.rumble-row input[type=range]');
+  const status=page.locator('.vibration-test-receipt');
+  const active=el=>el.evaluate(node=>node===document.activeElement);
+  const history=()=>page.evaluate(()=>({sounds:window.__sectionFeedback.sounds.slice(),
+    confirms:window.__sectionFeedback.confirms.slice(),calls:window.__fixture.manualVibrationFeedback.calls.slice()}));
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=window.__sectionFeedback.confirms.length=0;});
+  const reset=()=>page.evaluate(()=>{window.__fixture.manualVibrationFeedback.calls.length=0;});
+  const waitCall=()=>page.waitForFunction(()=>window.__fixture.manualVibrationFeedback.release);
+  const reply=result=>page.evaluate(result=>window.__fixture.manualVibrationFeedback.release(result),result);
+  const ok={ok:true};
+  await other.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.ok(await active(tab));
+  assert.deepEqual(await input('confirm',[3,2,10],true),expected('InnerTabs'));
+  assert.equal((await history()).confirms.length,1,'An ordinary A still requests configured key vibration');
+  await page.waitForFunction(()=>!document.querySelector('.vibrate-button')?.disabled);
+  await strength.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.ok(await active(test),'Direction reaches the manual test from vibration strength');
+  const args={strength:Number(await strength.inputValue()),feedbackSource:'manual-test'};
+  assert.deepEqual((await history()).calls,[],'Direction alone never starts the manual test');
+  await clear();
+  const immediate=await input('confirm',[3,2,10],true);
+  await waitCall();
+  assert.deepEqual({immediate,...await history()},{immediate:[],sounds:[],confirms:[],calls:[args]},'A must not play early or request competing key vibration');
+  assert.ok(await test.isDisabled());
+  assert.deepEqual(await input('confirm',[3,2,10],true),[]);
+  await test.evaluate(el=>el.dispatchEvent(new MouseEvent('click',{bubbles:true})));
+  assert.deepEqual(await history(),{sounds:[],confirms:[],calls:[args]},'Busy test has only one request owner');
+  await reply(ok);await waitCall();
+  assert.deepEqual(await history(),{sounds:[],confirms:[],calls:[args,args]},'Wait for both requests');
+  await reply(ok);
+  await status.filter({hasText:'实际震感仍需手动确认'}).waitFor();
+  assert.deepEqual(await history(),{sounds:expected('DefaultOk'),confirms:[],calls:[args,args]});
+
+  const touch=async()=>{await clear();await reset();await test.tap();await waitCall();assert.deepEqual(await history(),{sounds:[],confirms:[],calls:[args]});};
+  await touch();await reply(ok);await waitCall();await reply(ok);
+  await status.filter({hasText:'实际震感仍需手动确认'}).waitFor();
+  assert.deepEqual(await history(),{sounds:expected('DefaultOk'),confirms:[],calls:[args,args]},'Touch owns the same single cue');
+  for(const [result,message] of [[{ok:false,reason:'source-pending'},'未就绪'],[{},'未被确认'],['timeout','未取得震动回执']]){
+    await touch();await reply(result);await status.filter({hasText:message}).waitFor();
+    assert.deepEqual(await history(),{sounds:[],confirms:[],calls:[args]});
+  }
+  await touch();await reply(ok);await waitCall();await reply({ok:false,reason:'source-changed'});
+  await status.filter({hasText:'后段请求未完成'}).waitFor();
+  assert.deepEqual(await history(),{sounds:[],confirms:[],calls:[args,args]});
+
+  await touch();await reply(ok);await waitCall();
+  await page.evaluate(()=>{window.__sectionFeedback.setSound(false);window.__sectionFeedback.setSound(true);});
+  await reply(ok);await status.filter({hasText:'实际震感仍需手动确认'}).waitFor();
+  assert.deepEqual(await history(),{sounds:[],confirms:[],calls:[args,args]},'Off/on retires the cue, not explicit motor testing');
+  await touch();await reply(ok);await waitCall();
+  await page.evaluate(()=>window.dispatchEvent(new CustomEvent('ipc:window.keyFeedbackEpoch',{detail:{epoch:'2'}})));
+  await reply(ok);await status.filter({hasText:'实际震感仍需手动确认'}).waitFor();
+  assert.deepEqual(await history(),{sounds:[],confirms:[],calls:[args,args]},'A retired window cannot replay its cue');
+
+  await touch();await other.tap();await test.waitFor({state:'detached'});await tab.tap();
+  await page.waitForFunction(()=>!document.querySelector('.vibrate-button')?.disabled);
+  await clear();await reply(ok);
+  await page.waitForTimeout(160);
+  assert.deepEqual(await history(),{sounds:[],confirms:[],calls:[args]},'Return to the section does not resume a departed test');
+
+  await test.focus();
+  const returned=await input('back');
+  assert.ok(await active(tab));
+  assert.deepEqual(returned,[{...expected('BasicNav')[0],windowEpoch:'2'}]);
+  await touch();
+  const nextPower=await page.evaluate(()=>{
+    const state={...window.__uiPowerFixture.state,generation:4,suspendSerial:3,observedNotificationSequence:11,publicationRevision:11};
+    window.__uiPowerFixture.state=state;window.__emitNativeEvent('power.lifecycleChanged',state);
+    return [4,3,11];
+  });
+  await page.waitForFunction(stamp=>JSON.stringify(window.__sectionFeedback.scope())===JSON.stringify(stamp),nextPower);
+  await reply(ok);
+  await status.filter({hasText:'电源或输入状态已变化'}).waitFor();
+  assert.deepEqual(await history(),{sounds:[],confirms:[],calls:[args]},'An old accepted reply cannot dispatch another pulse after wake');
+}
 async function calibrationFeedback(page,input,expected){
   await page.evaluate(()=>{window.__fixture.calibrationFeedback={calls:[]};});
   const tab=page.locator('[data-controller-section="calibration"]');
@@ -4879,7 +4961,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning']];
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     if(mode==='library-handoff'&&modeFilter!==mode)continue;
@@ -4964,13 +5046,13 @@ try{
       if(mode==='music'){params.set('controllerScope','global');params.set('keepAlive','1');}
       await page.goto(`http://127.0.0.1:${server.address().port}/product.html?${params}`);
       await page.waitForFunction(()=>window.__previewReady);
-      await page.evaluate(()=>{
+      await page.evaluate(vibration=>{
         const state={phase:'ready',known:true,generation:3,suspendSerial:2,observedNotificationSequence:10,
           publicationRevision:10,notificationPending:false,hardwareWritesAllowed:true,inputReady:true,hibernateAvailable:true};
         window.__uiPowerFixture.state=state;
         window.__emitNativeEvent('power.lifecycleChanged',state);
-        window.__sectionFeedback.start();
-      });
+        window.__sectionFeedback.start(vibration);
+      },mode==='manual-vibration');
       const power=[3,2,10];
       await page.waitForFunction(stamp=>JSON.stringify(window.__sectionFeedback.scope())===JSON.stringify(stamp),power);
       let seq=0;
@@ -4983,6 +5065,14 @@ try{
         return f.sounds.slice();
       },{action,stamp,keyFeedbackConfirm,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
+      if(mode==='manual-vibration'){
+        await manualVibrationFeedback(page,input,expected);
+        assert.deepEqual(errors,[]);
+        assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
+        cases.push(name);
+        console.log('PASS '+name);
+        continue;
+      }
       if(route==='/fan'||route==='/sleep'||route==='/rtss'||route==='/radial'||route==='/settings'||route==='/steam'||mode==='shortcuts'||mode==='calibration'||mode==='undervolt-actions'){
         if(route==='/fan')await fanCurveFeedback(page,input,expected);
         else if(route==='/sleep')await sleepControlFeedback(page,input,expected);

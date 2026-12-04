@@ -1340,7 +1340,7 @@ function activate(opts: GamepadEngineOptions, acceptPhysicalConfirm?: () => void
     } else {
       (el as any).click();
     }
-    if (feedbackAccepted) acceptPhysicalConfirm?.();
+    if (feedbackAccepted && acceptPhysicalConfirm && !el.closest('[data-key-feedback-own-vibration]')) acceptPhysicalConfirm();
   }
 }
 

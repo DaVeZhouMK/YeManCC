@@ -8,6 +8,8 @@ import Slider from '@/components/Slider.vue';
 import Toggle from '@/components/Toggle.vue';
 import { gamepadFeedback, type LedFeedbackCapabilities } from '@/bridge/api';
 import { invoke } from '@/bridge/ipc';
+import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
+import { getSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
 import { getSettingsRecoveryState, loadSettings, saveSettingsSection } from '@/bridge/settingsRepository';
 import { EDIT_REPEAT_BASE_MS } from '@/gamepad/sliderRepeat';
 
@@ -75,8 +77,21 @@ function vibrationFailure(reason?: string): string {
   if (reason === 'manual-pulse-active' || reason === 'queue-full' || reason === 'throttled') return '震动通路正忙，请稍后手动重试。';
   return '震动请求未被确认，请导出本次日志。';
 }
-async function triggerVibration(): Promise<void> {
+function vibrationTestPowerKey(): string | undefined {
+  const power = getSharedPowerLifecycle();
+  return power?.scopeReadbackPending ? undefined : sharedPowerOperationKey(power);
+}
+async function triggerVibration(event: MouseEvent): Promise<void> {
   if (!feedbackActive || !vibrationAvailable.value || vibrationTestBusy.value) return;
+  const power = vibrationTestPowerKey();
+  const powerCurrent = () => {
+    if (power && vibrationTestPowerKey() === power) return true;
+    vibrationTestFailed.value = true;
+    vibrationTestMessage.value = vibrationFailure('power-transition');
+    return false;
+  };
+  if (!powerCurrent()) return;
+  const confirmSound = captureKeyFeedbackAction(event);
   const epoch = feedbackEpoch, request = ++vibrationTestRequest;
   const strength = settings.value.vibrationStrength;
   const current = () => currentFeedbackSession(epoch) && request === vibrationTestRequest;
@@ -85,27 +100,28 @@ async function triggerVibration(): Promise<void> {
   vibrationTestMessage.value = '正在等待实体震动请求回执…';
   try {
     const first = await gamepadFeedback.vibrate(strength);
-    if (!current()) return;
+    if (!current() || !powerCurrent()) return;
     if (first?.ok !== true) {
       vibrationTestFailed.value = true;
       vibrationTestMessage.value = vibrationFailure(first?.reason);
       return;
     }
     await new Promise(resolve => window.setTimeout(resolve, 125));
-    if (!current()) return;
+    if (!current() || !powerCurrent()) return;
     if (!vibrationAvailable.value) {
       vibrationTestFailed.value = true;
       vibrationTestMessage.value = '实体手柄状态已变化，本次测试未完成。';
       return;
     }
     const second = await gamepadFeedback.vibrate(strength);
-    if (!current()) return;
+    if (!current() || !powerCurrent()) return;
     vibrationTestFailed.value = second?.ok !== true;
     vibrationTestMessage.value = second?.ok !== true
       ? '后段请求未完成：' + vibrationFailure(second?.reason)
       : strength === 0 ? '强度为 0，仅提交零强度请求，无法据此判断震感。' : '请求已受理，实际震感仍需手动确认。';
+    if (second?.ok === true) confirmSound?.();
   } catch {
-    if (!current()) return;
+    if (!current() || !powerCurrent()) return;
     vibrationTestFailed.value = true;
     vibrationTestMessage.value = '未取得震动回执，实际结果未确认；本次不会自动重试。';
   } finally {
@@ -487,7 +503,7 @@ onBeforeUnmount(deactivateFeedback);
             @update:model-value="onStrength"
             @commit="commitStrength"
           />
-          <button type="button" class="vibrate-button" :disabled="!vibrationAvailable || vibrationTestBusy" @click="triggerVibration">
+          <button type="button" class="vibrate-button" data-key-feedback-own-cue data-key-feedback-own-vibration :disabled="!vibrationAvailable || vibrationTestBusy" @click="triggerVibration">
             {{ vibrationTestBusy ? '测试中…' : '立即震动' }}
           </button>
         </div>

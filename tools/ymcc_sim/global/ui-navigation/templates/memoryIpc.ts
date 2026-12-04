@@ -1081,6 +1081,15 @@ export async function invoke(cmd:string,args:any={}){
  if(steamMouseSeed&&cmd==='summon.get')return {enabled:true,bDoubleMinimize:true,tdpShortcut:true,fpsShortcut:true,killGame:true,openKeyboard:true,returnDesktop:true,mouseToggle:true,mouseBackend:steamMouseSeed==='legacy-steam'?'steam':fixture()?.mouseModeState?.backend??'joyxoff'};
  if(cmd==='summon.get')return {enabled:true,bDoubleMinimize:true,tdpShortcut:true,fpsShortcut:true,killGame:true,openKeyboard:true,returnDesktop:true,mouseToggle:true};
  if(cmd==='gamepad.feedbackCapabilities')return {ledAvailable:true,brightnessAvailable:true,vibrationAvailable:true,familySupportsLighting:true,lightingBackendImplemented:true,physicalPrimarySlot:0,supportsSecondColor:true,ledEffects:['solid','breathing','rainbow'],ledPresets:[],vibrationReason:'ok',ledReason:'ok'};
+ if(cmd==='gamepad.vibrate'&&fixture()?.manualVibrationFeedback){
+  const f=fixture().manualVibrationFeedback;
+  f.calls.push(structuredClone(args));
+  return await new Promise((resolve,reject)=>{f.release=(receipt:any)=>{
+   delete f.release;
+   if(receipt==='timeout')reject(new Error('Manual vibration fixture timeout'));
+   else resolve(receipt);
+  };});
+ }
  if(cmd==='sys.info')return {totalMemoryGB:32,memoryGB:32,totalMemoryBytes:34359738368,batteryPresent:true,processor:'AMD Ryzen Z2 Extreme',cpu:'AMD Ryzen Z2 Extreme',systemManufacturer:'LENOVO',systemModel:'Legion Go 2',hasBattery:true};
  if(cmd==='power.activeScheme')return '1cb8b882-a900-4b9f-9bac-99d151e64441';
  if(cmd==='power.hibernateState')return {ok:true,enabled:true,supported:true,known:true,available:true,hibernateEnabled:true,enabledKnown:true,supportedKnown:true,source:'registry'};

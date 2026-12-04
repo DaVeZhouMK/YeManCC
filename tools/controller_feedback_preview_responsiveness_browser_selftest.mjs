@@ -83,14 +83,15 @@ window.__nodeReads=0;
 // Instrument the actual declarative model in memory; count renderer reads without editing product sources.
 function count(nodes){for(const node of nodes){const attrs=node.attrs;Object.defineProperty(node,'attrs',{get(){window.__nodeReads++;return attrs}});count(node.children||[])}}
 for(const model of Object.values(CONTROLLER_DIAGRAMS))count(model.nodes);
-let app;window.__tick=nextTick;window.__tdpRepeat=EDIT_REPEAT_BASE_MS;
-window.unmount=async()=>{app?.unmount();app=null;await nextTick()};
+let app,stopCardPower;window.__tick=nextTick;window.__tdpRepeat=EDIT_REPEAT_BASE_MS;
+window.unmount=async()=>{app?.unmount();app=null;stopCardPower?.();stopCardPower=undefined;await nextTick()};
 window.mount=async(mode,persona='steamdeck',keepAlive=false,feedback={})=>{await window.unmount();
 window.f={calls:[],vibrations:[],vibrationReplies:[],pendingVibrations:[],saved:[],committed:[],saveReplies:[],pendingSaves:[],applies:[],persistenceTest:feedback.persistenceTest===true,caps:{machineFamily:feedback.family,deviceClass:feedback.deviceClass,ledAvailable:feedback.led===true,brightnessAvailable:feedback.led===true,ledEffects:feedback.led?['solid']:[],oemRestoreAvailable:feedback.oemRestore===true,vibrationAvailable:true,physicalPrimarySlot:0},settings:{gamepad:{feedback:{vibrationStrength:feedback.strength??30,lighting:{enabled:false,off:false,mode:'solid',presetId:'',color:'#2ea6ff',color2:'#9d7cff',speed:55,brightness:65}}}}};
 if(feedback.presets){window.f.caps.ledEffects.push('preset');window.f.caps.ledPresets=[{id:'first',label:'预设一'},{id:'second',label:'预设二'}];window.f.caps.presetSupportsSecondColor=true;}
 if(mode==='bug'){localStorage.clear();startBugReports(()=>null,{async read(){return {enabled:true,hours:24}},async write(value){const f=window.f;f.saved.push(value);if(f.saveReplies.shift()?.deferred)await new Promise((resolve,reject)=>f.pendingSaves.push({resolve,reject}));f.committed.push(value)}})}
 const shown=ref(true),active=ref(true),reference=ref(30),highlight=ref([]),oem=ref(OEM_EMPTY_SNAPSHOT);window.highlight=async v=>{highlight.value=v;await nextTick()};window.catalog=async v=>{oem.value=normalizeOemKeysSnapshot(v);await nextTick()};window.show=async value=>{shown.value=value;await nextTick()};window.present=async value=>{active.value=value;await nextTick()};
 app=createApp({setup(){return()=>{const card=()=>h(mode==='bug'?BugReport:Card);return mode==='card'||mode==='bug'?(keepAlive?h(KeepAlive,null,()=>shown.value?card():null):card()):mode==='preview'?h(Visualizer,{settings:{},persona,presentationActive:active.value,showTestMode:false,minimumPressFeedback:true,matchSteamDeckHeight:true,highlightButtons:highlight.value,oemKeys:oem.value}):h(Slider,{modelValue:reference.value,'onUpdate:modelValue':v=>reference.value=v,min:0,max:100,step:1,label:'TDP reference',accelerate:true,repeatIntervalMs:EDIT_REPEAT_BASE_MS})}}});
+if(mode==='card')stopCardPower=onSharedPowerLifecycle(()=>{});
 app.mount('#app');await nextTick();await nextTick()};
 window.mount('card');`;
 const plugin = { name: 'feedback-preview-fixture', setup(b) {
