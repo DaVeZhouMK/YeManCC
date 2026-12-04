@@ -619,6 +619,24 @@ export async function invoke(cmd:string,args:any={}){
  if(trainerMenuSeed==='scanner-close' && cmd==='shell.hidden' && /[\\/]MemoryScan[\\/]MemoryScanHost\.exe$/i.test(String(args.program))){
   (window as any).__trainerScanUi.launches.push([...args.args]);throw Error('UI fixture forbids a scanner process launch');
  }
+ const speed=fixture()?.gameSpeedFeedback;
+ if(speed&&cmd==='fs.exists'&&String(args.path).endsWith('speedhack-blocklist.txt'))return false;
+ if(speed&&cmd==='shell.run'&&args.program==='powershell'){
+  const script=String(args.args?.[2]??'');
+  if(script.includes('POST_X1_SNAPSHOT:'))return {exitCode:0,stdout:'',stderr:''};
+  const factor=script.match(/^\$resp = Send-BridgeCommand 'SETSPEED ([\d.]+)'$/m)?.[1];
+  const identity=script.match(/^if \(-not \(Test-TargetIdentity (\d+) \[UInt64\](\d+)\)\) \{$/m);
+  if(factor&&identity){
+   if(speed.release)throw Error('Overlapping manual speed operations');
+   speed.calls.push({pid:Number(identity[1]),processCreated:identity[2],factor:Number(factor)});
+   return new Promise(resolve=>{speed.release=(reply:string)=>{
+    delete speed.release;
+    const result=reply==='ok'?{exitCode:0,stdout:Number(factor)===1?'SAFE_FALLBACK:1\nRESULT:ok':'RESULT:ok'}:
+     reply==='conflict'?{exitCode:12,stdout:'SAFE_SKIP:bridge_conflict\nSAFE_FALLBACK:1'}:{exitCode:2,stdout:'RESULT:failed'};
+    resolve({...result,stderr:''});
+   };});
+  }
+ }
  if(cmd==='fs.exists')return true;
  if(cmd==='fs.readDir')return [];
  if(cmd==='fs.getFileIcon')return null;

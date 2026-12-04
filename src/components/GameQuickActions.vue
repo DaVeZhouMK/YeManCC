@@ -105,6 +105,7 @@ const pauseStateKnown = ref(false);
 const statusMsg = ref('');
 const errMsg = ref('');
 const speedFactor = ref<number|'unknown'>(1);
+const speedMenu = ref<InstanceType<typeof Dropdown> | null>(null);
 const rulesOpen = ref(false);
 const speedOptions = SPEED_PRESETS.map((value) => ({ value, label: `${value}×` }));
 
@@ -501,6 +502,7 @@ function syncCurrentTarget(next: DetectedGame | null): void {
   if ((!previous && !next) || sameTarget(previous, next)) return;
   ++targetEpoch;
   ++menuStateEpoch;
+  speedMenu.value?.closeMenu();
   retireControlStateRead();
   ++losslessReadEpoch;
   trainerCancelRequested.value = true;
@@ -881,9 +883,9 @@ async function runFsr(event?: MouseEvent): Promise<void> {
   }
 }
 
-async function runSpeed(factor: number): Promise<void> {
-  if (speedBusy.value) return;
-  if (factor === 1 && speedFactor.value === 1) return;
+async function commitSpeed(value: string | number, accepted: () => void): Promise<void> {
+  const factor = Number(value);
+  if (!props.open || disabledForAction.value || factor === speedFactor.value) return;
   const release = tryAcquireQuickAction('top-speed');
   if (!release) { status('', '已有其它快捷操作正在执行，请稍候'); return; }
   const epoch = targetEpoch;
@@ -898,8 +900,13 @@ async function runSpeed(factor: number): Promise<void> {
       : await applyGameSpeed(target.pid, factor, target, 'user-factor');
     assertActionTarget(target);
     if (!result.ok || result.safeFallback || result.skipped) throw new Error(result.msgs.join('；') || '变速未应用');
-    speedFactor.value = factor === 1 ? 1 : factor;
+    const state = getGameSpeedState();
+    if (!state || !sameTarget(state, target) || !state.enabled || state.cleanupPending || state.factor !== factor) {
+      throw new Error('游戏变速结果与请求不一致');
+    }
+    speedFactor.value = factor;
     status(factor === 1 ? '已恢复 1×' : '已应用 ' + factor + '× 游戏变速');
+    accepted();
   } catch (error) {
     if (epoch === targetEpoch && !disposed && (!target || isActionTargetCurrent(target))) {
       await refreshSpeedState(targetGame.value);
@@ -942,7 +949,7 @@ function onRulesChanged(value: { currentBlacklisted?: boolean }): void {
   }
 }
 
-watch(() => props.open, (open) => { ++menuStateEpoch; ++taskViewSessionEpoch; taskViewTouch.cancel(); if (open) { pauseStateKnown.value = false; refreshMenuState(); } else { menuStateRefreshPending = false; retireControlStateRead(); resumePreflight?.abort(); trainerMenuOpen.value = false; closeLosslessMenu(); } });
+watch(() => props.open, (open) => { ++menuStateEpoch; ++taskViewSessionEpoch; taskViewTouch.cancel(); if (open) { pauseStateKnown.value = false; refreshMenuState(); } else { menuStateRefreshPending = false; retireControlStateRead(); resumePreflight?.abort(); trainerMenuOpen.value = false; closeLosslessMenu(); speedMenu.value?.closeMenu(); } });
 watch(disabledForAction, (busy) => { if (!busy) flushMenuStateRefresh(); });
 watch(() => [props.open, targetGame.value?.pid, targetGame.value?.processCreated, targetGame.value?.path, targetGame.value?.identityGeneration], () => { stopLosslessObservation?.();stopLosslessObservation=props.open?retainLosslessObservation():null;void refreshLosslessState(); });
 
@@ -1045,7 +1052,7 @@ onBeforeUnmount(() => {
       <GameTrainerMenu v-if="trainerMenuOpen" :origin="trainerMenuOrigin" :game="targetGame" :game-name="targetName" :has-game="!!targetGame" :busy="trainerBusy" :hint="trainerButtonHint" :message="statusMsg" :error="errMsg" @close="closeTrainerMenu" @launch="runTrainer" @status="onCustomStatus" />
       <div class="quick-speed" :class="{ 'is-disabled': disabledForAction || !targetGame }" data-gp-game-row="actions-2" data-gp-row="2" data-gp-col="1">
         <span class="quick-speed-title"><AppIcon name="speed" /> 游戏变速</span>
-        <Dropdown :model-value="speedFactor" :options="speedOptions" placeholder="待确认" :disabled="disabledForAction || !targetGame" aria-label="游戏变速倍率" gp-row="2" gp-col="1" @change="(v) => runSpeed(Number(v))" />
+        <Dropdown ref="speedMenu" :model-value="speedFactor" :options="speedOptions" :commit="commitSpeed" placeholder="待确认" :disabled="disabledForAction || !targetGame" aria-label="游戏变速倍率" gp-row="2" gp-col="1" />
       </div>
     </div>
 

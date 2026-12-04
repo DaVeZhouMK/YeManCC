@@ -2643,6 +2643,143 @@ async function losslessFeedback(page,input,expected){
   assert.deepEqual(await snapshot(),beforeSwitch);
 }
 
+async function gameSpeedFeedback(page,input,expected){
+  await page.evaluate(()=>{window.__fixture.gameSpeedFeedback={calls:[]};});
+  await input('edit-game');
+  const trainer=page.locator('[data-gp-game-control="trainer-menu"]');
+  const entry=page.getByRole('button',{name:'游戏变速倍率',exact:true});
+  const quick=page.locator('[data-gp-game-quick-menu]');
+  const menu=page.locator('[role=listbox][data-gp-dropdown-menu]:not([inert])');
+  const option=factor=>menu.getByRole('option',{name:`${factor}×`,exact:true});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const calls=()=>page.evaluate(()=>window.__fixture.gameSpeedFeedback.calls);
+  const retire=()=>menu.waitFor({state:'detached'});
+  const active=el=>el.evaluate(node=>node===document.activeElement);
+  const ready=()=>page.waitForFunction(()=>document.querySelector('button[aria-label="游戏变速倍率"]:enabled'));
+  const relaunch=title=>page.evaluate(title=>{
+    const f=window.__fixture;
+    f.game={...f.game,title,processCreated:String(Number(f.game.processCreated)+1)};
+    window.dispatchEvent(new CustomEvent('ipc:game.target.changed'));
+  },title);
+  async function waitForTarget(title){
+    await page.locator('.game-recognition-status').filter({hasText:title}).waitFor();
+    await quick.waitFor({state:'detached'});
+  }
+  async function open(touch=false){
+    if(touch){await clear();await entry.tap();assert.deepEqual(await sounds(),expected('DefaultOk'));}
+    else assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+    await menu.waitFor();
+  }
+  async function submit(factor,{touch=false,birth='100078'}={}){
+    const before=await calls();
+    if(touch){await clear();await option(factor).tap();assert.deepEqual(await sounds(),[]);}
+    else assert.deepEqual(await input('confirm'),[],'Selection must wait for the game receipt');
+    await page.waitForFunction(()=>window.__fixture.gameSpeedFeedback.release);
+    assert.deepEqual(await calls(),[...before,{pid:77,processCreated:birth,factor}]);
+    await retire();
+    assert.equal(await entry.isEnabled(),false);
+    await entry.evaluate(el=>el.click());
+    assert.deepEqual(await input('confirm'),[]);
+    assert.deepEqual(await calls(),[...before,{pid:77,processCreated:birth,factor}],'Busy A cannot dispatch again');
+  }
+  async function settle(reply,cues){
+    await page.evaluate(reply=>window.__fixture.gameSpeedFeedback.release(reply),reply);
+    await ready();
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.deepEqual(await sounds(),cues);
+  }
+
+  await trainer.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await active(entry),true,'D-pad must reach the speed dropdown from its neighbor');
+  await open();
+  assert.equal(await active(option(1)),true);
+  assert.deepEqual(await input('confirm'),[],'Selecting 1× when already at 1× must not play the closing cue');
+  await retire();
+  assert.deepEqual(await calls(),[]);
+
+  await open();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(option(1.2)),true);
+  assert.deepEqual(await input('back'),expected('DefaultOk'));
+  await retire();
+  assert.equal(await active(entry),true);
+  assert.deepEqual(await calls(),[]);
+
+  await open();
+  const oldOption=await option(2).elementHandle();
+  const oldMenu=await menu.elementHandle();
+  await clear();
+  await relaunch('Relaunched game');
+  await waitForTarget('Relaunched game');
+  await retire();
+  assert.equal(await oldMenu.evaluate(el=>!el.isConnected||el.inert),true);
+  await oldOption.evaluate(el=>el.click());
+  assert.deepEqual(await calls(),[],'An old option cannot operate on the new process with the same PID');
+  assert.deepEqual(await sounds(),[],'Game replacement is not a user dismissal');
+
+  await input('edit-game');
+  await entry.focus();
+  await open();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  await submit(1.2);
+  await settle('conflict',[]);
+  assert.match(await entry.textContent(),/1×/);
+
+  await entry.focus();
+  await open();
+  for(const factor of [1.2,1.5,2]){
+    assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+    assert.equal(await active(option(factor)),true);
+  }
+  await submit(2);
+  await settle('ok',expected('DefaultOk'));
+  assert.match(await entry.textContent(),/2×/);
+
+  const beforeRepeat=await calls();
+  await entry.focus();
+  await open();
+  assert.equal(await active(option(2)),true);
+  assert.deepEqual(await input('confirm'),[],'Confirmed non-default factor cannot be reapplied by selecting it again');
+  await retire();
+  assert.deepEqual(await calls(),beforeRepeat);
+
+  await open(true);
+  await submit(1,{touch:true});
+  await page.evaluate(()=>{
+    const cover=document.createElement('div');cover.dataset.gpModal='speed-cover';cover.style.height='10px';document.body.append(cover);
+  });
+  await settle('ok',[]);
+  await page.locator('[data-gp-modal="speed-cover"]').evaluate(el=>el.remove());
+  assert.match(await entry.textContent(),/1×/,'Covering the original control only suppresses sound');
+
+  await open(true);
+  await submit(4,{touch:true});
+  await page.evaluate(()=>{const feedback=window.__sectionFeedback;feedback.setSound(false);feedback.setSound(true);});
+  await settle('ok',[]);
+  assert.match(await entry.textContent(),/4×/,'Muting does not affect the business result');
+
+  await open(true);
+  await submit(1,{touch:true});
+  await settle('ok',expected('DefaultOk'));
+  assert.match(await entry.textContent(),/1×/);
+
+  await open(true);
+  await submit(8,{touch:true});
+  await settle('failed',[]);
+  assert.match(await entry.textContent(),/待确认/,'Denied confirmation must not show the attempted factor');
+
+  await open(true);
+  await submit(1,{touch:true});
+  await relaunch('Replacement game');
+  await waitForTarget('Replacement game');
+  await input('edit-game');
+  await settle('ok',[]);
+  assert.match(await entry.textContent(),/1×/);
+  assert.deepEqual(await calls(),[1.2,2,1,4,1,8,1].map(factor=>({pid:77,processCreated:'100078',factor})));
+}
+
 async function trainerMenuFeedback(page,input,expected){
   await input('edit-game');
   const entry=page.locator('[data-gp-game-control="trainer-menu"]');
@@ -3144,7 +3281,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -3161,7 +3298,7 @@ try{
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
       if(mode==='trainer-feedback'){params.set('trainerMenu','launch-uncertain');params.set('controllerScope','global');}
       if(mode==='lossless'){params.set('trainerMenu','lossless-xbox');params.set('controllerScope','global');}
-      if(mode==='opti'||mode==='launch-menu'||mode==='display-topology')params.set('controllerScope','global');
+      if(mode==='opti'||mode==='launch-menu'||mode==='display-topology'||mode==='game-speed')params.set('controllerScope','global');
       if(mode?.startsWith('choices'))params.set('controllerScope','global');
       if(mode==='calibration')params.set('controllerScope','global');
       if(mode==='choices-ccd'){
@@ -3223,6 +3360,7 @@ try{
         if(mode==='rules')await gameRulesBackFeedback(page,input,expected);
         else if(mode==='scanner')await valueScannerFeedback(page,input,expected);
         else if(mode==='trainer-feedback')await trainerMenuFeedback(page,input,expected);
+        else if(mode==='game-speed')await gameSpeedFeedback(page,input,expected);
         else if(mode==='opti')await optiPickerFeedback(page,input,expected);
         else if(mode==='lossless')await losslessFeedback(page,input,expected);
         else if(mode==='music')await musicControlsFeedback(page,input,expected);
