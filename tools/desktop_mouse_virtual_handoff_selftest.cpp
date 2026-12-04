@@ -74,7 +74,7 @@ struct MsiNativeForegroundLease {
     std::vector<std::wstring> diagnosticSelectedPaths{L"HID",L"XUSB"},owned,locations{L"ROOT-LOC"};
     bool desktopLateLeafSpent=false,nativeRootPortCycle=false,refreshSeriesActive=false,cycleAccepted=true,cycleForRestore=false;
     bool refreshPlanForRestore=false;
-    std::uint64_t refreshPlanAttemptEdge=0;
+    std::uint64_t refreshPlanAttemptEdge=0,desktopLateRefreshNotice=0;
     ymcc::nativeForeground::Profile profile=ymcc::nativeForeground::Profile::Gpd;
 } g_msiNativeForegroundLease;
 static auto nativeForegroundProfile(){return ymcc::nativeForeground::Profile::Gpd;}
@@ -618,6 +618,7 @@ static void testRefreshReadback(){
         need(lease.refreshSeriesActive&&lease.nextRefreshTarget==2&&lease.refreshTargets.size()==3&&
             !lease.refreshTargets[2].xusb&&lease.refreshTargets[2].source.deviceInstanceId=="HID-new",
             "append one HID refresh without revisiting the USB root");
+        if(joy)noteTopology(*request); // benign queue-time notification
         need(nativeForegroundRefreshLocked(false)==1&&lease.nextRefreshTarget==3&&lease.refreshSeriesActive&&
             g_msiNativeForegroundCyclePending&&refreshedTargets==std::vector<std::string>{"hide:hid:HID-new"},
             "the production refresh series launches just the late HID helper");
@@ -650,6 +651,12 @@ static void testRefreshReadback(){
     request=reset();newLeaf="HID-new";queueOk=false;reject("desktop-refresh-new-game-interface",1);
     need(lateActions.size()==4&&g_msiNativeForegroundLease.owned==std::vector<std::wstring>{L"HID-new"},
         "queue rejection returns the issued late hide");
+    request=reset();newLeaf="HID-new";
+    need(!nativeDesktopMouseCompleteRefreshLocked()&&!restoreCalls,"late HID refresh queues before next topology change");
+    secondLeaf="HID-also-new";noteTopology(*request);
+    need(nativeForegroundRefreshLocked(false)==2&&refreshedTargets.empty()&&!g_nativeDesktopMouseRefreshed.load()&&
+        g_msiNativeForegroundLease.owned==std::vector<std::wstring>{L"HID-new"},
+        "uncovered interface before queue drain rejects forward refresh and retains return ownership");
     request=reset();newLeaf="HID-new";
     need(!nativeDesktopMouseCompleteRefreshLocked()&&!restoreCalls&&nativeForegroundRefreshLocked(false)==1,
         "failed-helper case starts the deferred HID refresh");

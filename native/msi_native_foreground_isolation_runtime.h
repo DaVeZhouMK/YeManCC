@@ -96,6 +96,7 @@ struct MsiNativeForegroundLease {
     std::size_t nextRefreshTarget=0;
     bool refreshSeriesActive=false;
     bool desktopLateLeafSpent=false;
+    uint64_t desktopLateRefreshNotice=0;
     bool nativeRootPortCycle=false; // ROG: existing exact-root USB CyclePort helper
     uint64_t refreshPlanAttemptEdge=0;
     bool refreshPlanForRestore=false;
@@ -1095,6 +1096,11 @@ static bool msiNativeForegroundLeaseCurrent() {
     const auto facts=msiNativeForegroundFacts();
     return facts.powerReady && msiNativeForegroundLeaseScopeCurrent(facts);
 }
+static bool nativeDesktopMouseLateRefreshCurrent(const MsiNativeForegroundLease& lease) noexcept {
+    const auto& request=lease.desktopMouse;
+    return request && !request->topologyDirty.load(std::memory_order_acquire) &&
+        request->topologyNotice.load(std::memory_order_acquire)==lease.desktopLateRefreshNotice;
+}
 static bool msiNativeForegroundWin5SettledLeaseMayWaitForSuspendAdmission() {
     const auto& lease=g_msiNativeForegroundLease;
     if(lease.profile!=ymcc::nativeForeground::Profile::Gpd ||
@@ -1167,6 +1173,8 @@ static int msiNativeForegroundCycleLocked(bool restoring,const HidHidePhysicalId
         s.helperFailure="root-port-cycle-not-admitted";return 2;
     }
     if(s.locations.empty()){s.helperFailure="helper-location-missing";return 2;}
+    const bool lateDesktopLeaf=ordinary && !restoring && gameSource && s.desktopLateLeafSpent &&
+        s.nextRefreshTarget+1==s.refreshTargets.size();
     if(s.nativeRootPortCycle && !restoring && !msiNativeForegroundLeaseCurrent()){
         s.helperFailure="native-root-cycle-context-ended";return 2;
     }
@@ -1190,7 +1198,8 @@ static int msiNativeForegroundCycleLocked(bool restoring,const HidHidePhysicalId
 #ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
     if(ordinary && g_msiNativeForegroundTestIo.beforeCycleDispatch)g_msiNativeForegroundTestIo.beforeCycleDispatch();
     if(!powerCurrent())return MsiNativeForegroundLease::kPowerDeferred;
-    if(ordinary && !restoring && !msiNativeForegroundLeaseCurrent())return 2;
+    if(ordinary && !restoring && (!msiNativeForegroundLeaseCurrent() ||
+        (lateDesktopLeaf && !nativeDesktopMouseLateRefreshCurrent(s))))return 2;
     if(gameSource && xusbSource && g_msiNativeForegroundTestIo.xusbRefresh){
         markIssued();
         const int result=g_msiNativeForegroundTestIo.xusbRefresh(*gameSource,s.locations.front());
@@ -1293,7 +1302,8 @@ static int msiNativeForegroundCycleLocked(bool restoring,const HidHidePhysicalId
             (void)scope.creationReturned(nullptr);g_msiNativeForegroundCyclePending=true;
             const int terminal=msiNativeForegroundPollCycleLocked();return terminal<0?1:terminal;
         }
-        const bool cancelled=ordinary && !restoring && !msiNativeForegroundLeaseCurrent();
+        const bool cancelled=ordinary && !restoring && (!msiNativeForegroundLeaseCurrent() ||
+            (lateDesktopLeaf && !nativeDesktopMouseLateRefreshCurrent(s)));
         if(cancelled || !powerCurrent()){
             s.unissuedWriterRetirement=true;
             (void)scope.creationReturned(nullptr);g_msiNativeForegroundCyclePending=true;
@@ -1429,6 +1439,22 @@ static bool nativeDesktopMousePlanContains(const MsiNativeForegroundLease& lease
 static bool nativeDesktopMouseExactXusbRoot(const std::string& root,const std::vector<std::string>& targets) noexcept {
     return !root.empty() && targets.size()==1 && _stricmp(root.c_str(),targets.front().c_str())==0;
 }
+static bool nativeDesktopMouseLateRefreshAdmitted(MsiNativeForegroundLease& lease,const NativeForegroundRefreshTarget& late) {
+    if(nativeDesktopMouseLateRefreshCurrent(lease))return true;
+    // A notice during hide or queue wait invalidates the original inventory.
+    // Re-read once, and do not mutate a device based on another stale result.
+    const auto& request=*lease.desktopMouse;
+    request.topologyDirty.exchange(false,std::memory_order_acq_rel);
+    const auto notice=request.topologyNotice.load(std::memory_order_acquire);
+    std::vector<NativeForegroundRefreshTarget> current;
+    unsigned xusbCount=0;
+    if(!nativeForegroundBuildLeafPlan(lease.root,current,xusbCount) || xusbCount!=1 ||
+       std::any_of(current.begin(),current.end(),[&](const auto& target){return !nativeDesktopMousePlanContains(lease,target);}) ||
+       std::none_of(current.begin(),current.end(),[&](const auto& target){return !target.xusb &&
+           _stricmp(late.source.deviceInstanceId.c_str(),target.source.deviceInstanceId.c_str())==0;}))return false;
+    lease.desktopLateRefreshNotice=notice;
+    return nativeDesktopMouseLateRefreshCurrent(lease) && msiNativeForegroundLeaseCurrent();
+}
 static int nativeForegroundRefreshLocked(bool restoring) {
     auto& lease=g_msiNativeForegroundLease;
     if(lease.nativeRootPortCycle){
@@ -1478,6 +1504,8 @@ static int nativeForegroundRefreshLocked(bool restoring) {
         if((!restoring && !msiNativeForegroundLeaseCurrent()) || nativeForegroundProfile()!=lease.profile ||
             !ymcc::msi::samePhysicalLocation(lease.locations,msiForegroundIsolationLocations(lease.root))){lease.refreshSeriesActive=false;return 2;}
         const auto target=lease.refreshTargets[lease.nextRefreshTarget];
+        if(!restoring && lease.desktopLateLeafSpent && lease.nextRefreshTarget+1==lease.refreshTargets.size() &&
+           !nativeDesktopMouseLateRefreshAdmitted(lease,target)){lease.refreshSeriesActive=false;return 2;}
         const int result=msiNativeForegroundCycleLocked(restoring,&target.source,target.xusb);
         if(result==MsiNativeForegroundLease::kPowerDeferred)return result;
         ++lease.nextRefreshTarget;
@@ -2433,6 +2461,7 @@ static bool nativeDesktopMouseQueueLateLeafLocked(const NativeDesktopMouseReques
        !current() || !ymcc::msi::samePhysicalLocation(lease.locations,msiForegroundIsolationLocations(lease.root)) ||
        !current())return false;
     lease.desktopLateLeafSpent=true;
+    lease.desktopLateRefreshNotice=notice;
     if(!msiNativeForegroundDurableHide(leaf.source,{target},before) || !current())return false;
     if(!hidHideContainsPath(before.hidden,target)){
         if(!msiNativeForegroundBeforeHideDispatch(target))return false;

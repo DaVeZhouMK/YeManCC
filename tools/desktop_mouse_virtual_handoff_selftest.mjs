@@ -16,7 +16,8 @@ const consumer=['ascii_lower','inputHostLifecycleWorkIsCleanup','inputHostDeferF
   'nativeDesktopMouseColdFocusCurrent','nativeDesktopMouseCommitVisibility'].map(name=>extract(main,name).code)
   .concat([extract(requestGuard,'nativeDesktopMouseRequestMatches').code.replace('nativeDesktopMouseRequestMatches(', 'testNativeDesktopMouseRequestMatches(')])
   .concat([extract(sampler,'nativeDesktopMouseObserveXinput').code])
-  .concat(['nativeDesktopMousePlanContains','nativeDesktopMouseExactXusbRoot','nativeForegroundRefreshLocked','nativeDesktopMouseNewLeafLocked',
+  .concat(['nativeDesktopMousePlanContains','nativeDesktopMouseExactXusbRoot','nativeDesktopMouseLateRefreshCurrent',
+    'nativeDesktopMouseLateRefreshAdmitted','nativeForegroundRefreshLocked','nativeDesktopMouseNewLeafLocked',
     'nativeDesktopMouseVisibilityFailureLocked','nativeDesktopMouseQueueLateLeafLocked','nativeDesktopMouseCompleteRefreshLocked',
     'nativeDesktopMouseRecheckTopologyLocked','msiNativeForegroundLightOwnsFirstChoice',
     'msiNativeForegroundWaitForLightDecision','msiNativeForegroundResumeAfterLightDecision']
