@@ -354,6 +354,75 @@ async function gameRuleEditFeedback(page,input,expected){
   await page.evaluate(()=>window.__setPolicyGame(null));
   assert.deepEqual(await sounds(),expected('DefaultOk'),'Own rule receipt confirms before recognition retires the current game');
 }
+async function appearancePreferenceFeedback(page,input,expected){
+  const device=page.locator('[data-settings-section="device"]');
+  const appearance=page.locator('[data-settings-section="appearance"]');
+  const names=['悬浮呼出','离电暂停视频','跟随当前游戏背景'];
+  const [floating,video,dynamic]=names.map(name=>page.getByRole('switch',{name,exact:true}));
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const writes=()=>page.evaluate(()=>window.__fixture.appearancePreferences.writes.slice());
+  const events=()=>page.evaluate(()=>window.__fixture.appearancePreferences.events.slice());
+  const active=locator=>locator.evaluate(el=>el===document.activeElement);
+  const move=async (action,target)=>{
+    assert.deepEqual(await input(action),expected('BasicNav'));
+    assert.equal(await active(target),true,`${action} must reach ${target}`);
+  };
+  await page.evaluate(()=>{
+    const prefs=window.__fixture.appearancePreferences={writes:[],events:[]};
+    window.__fixture.game=null;
+    for(const name of ['background:video-battery-pause-changed','dynamic-background:settings-changed'])
+      window.addEventListener(name,()=>prefs.events.push(name));
+  });
+  await page.locator('.window-placement-options button').last().focus();
+  await move('nav-down',floating);
+  await move('back',appearance);
+  await dynamic.focus();
+  await move('nav-left',video);
+  await move('nav-right',dynamic);
+  await move('back',appearance);
+  const observations=[];
+  const wanted=[];
+  for(const [key,control,event] of [
+    ['floatingSummonEnabled',floating,null],
+    ['videoBatteryPause',video,'background:video-battery-pause-changed'],
+    ['dynamicBackgroundEnabled',dynamic,'dynamic-background:settings-changed'],
+  ]){
+    for(const mode of ['confirm','touch','reject','mismatch','roundtrip']){
+      const checked=async()=>(await control.getAttribute('aria-checked'))==='true';
+      const before=await checked(),next=!before,count=(await writes()).length,eventCount=(await events()).length;
+      await page.evaluate(patch=>Object.assign(window.__fixture.appearancePreferences,patch),{key,expected:next,reply:mode});
+      if(mode==='touch'){await clear();await control.tap();}
+      else{await control.focus();assert.deepEqual(await input('confirm'),[]);}
+      await page.waitForFunction(()=>typeof window.__fixture.appearancePreferences.release==='function')
+        .catch(error=>{throw new Error(`${key} ${mode}: write did not reach the hold point`,{cause:error});});
+      assert.deepEqual(await sounds(),[],'No switch cue before the receipt');
+      if(mode==='confirm'){
+        observations.push({key,mode:'pending',value:await checked(),disabled:await control.isDisabled()});
+        wanted.push({key,mode:'pending',value:before,disabled:true});
+        if(await control.isDisabled())await control.evaluate(el=>el.click());
+      }
+      assert.deepEqual((await writes()).slice(count),[{key,value:next}]);
+      if(mode==='roundtrip'){
+        await device.tap();await control.waitFor({state:'hidden'});
+        await appearance.tap();await control.waitFor({state:'visible'});await clear();
+      }
+      await page.evaluate(()=>window.__fixture.appearancePreferences.release());
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+      const accepted=!['reject','mismatch'].includes(mode);
+      assert.equal(await checked(),accepted?next:before,`${key} ${mode}: displayed readback`);
+      assert.deepEqual((await events()).slice(eventCount),accepted&&event?[event]:[],`${key} ${mode}: business event`);
+      assert.equal((await writes()).length,count+1,`${key} ${mode}: one write`);
+      const cue=await sounds();
+      if(mode==='roundtrip'){
+        observations.push({key,mode,cue});wanted.push({key,mode,cue:[]});
+      }else assert.deepEqual(cue,accepted?expected(next?'ToggleOn':'ToggleOff'):[],`${key} ${mode}`);
+      await page.evaluate(()=>{window.__fixture.appearancePreferences.key=null;});
+    }
+  }
+  assert.deepEqual(observations,wanted,'A busy switch cannot publish an unconfirmed value or play a stale cue');
+}
+
 async function settingsSwitchReceiptsFeedback(page,input,expected){
   const appearance=page.locator('[data-settings-section="appearance"]');
   const device=page.locator('[data-settings-section="device"]');
@@ -4691,7 +4760,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts']];
+  const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences']];
   for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
@@ -4805,6 +4874,7 @@ try{
         else if(mode==='update-actions')await settingsUpdateActionsFeedback(page,input,expected);
         else if(mode==='diagnostic-preferences')await diagnosticPreferencesFeedback(page,input,expected);
         else if(mode==='switch-receipts')await settingsSwitchReceiptsFeedback(page,input,expected);
+        else if(mode==='appearance-preferences')await appearancePreferenceFeedback(page,input,expected);
         else if(mode==='device-actions')await deviceActionFeedback(page,input,expected);
         else if(mode==='undervolt-actions')await undervoltActionFeedback(page,input,expected,route==='/settings');
         else if(mode==='wallpaper-position')await wallpaperPositionFeedback(page,input,expected);

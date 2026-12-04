@@ -638,7 +638,7 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='settings.location')return {directory:'G:\\YMCC-H5-Memory',file:'G:\\YMCC-H5-Memory\\yeman-settings.json',backup:'G:\\YMCC-H5-Memory\\yeman-settings.json.bak'};
  if(cmd==='settings.read')return {stamp:String(stamp),unchanged:false,content:files.get(args.path)||JSON.stringify({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:fixture().navigationShortcuts||[]}},outputTarget:{persona:'steamdeck',buttonMappingEnabled:true,gyroEnabled:true},gyroMotion:{enabled:true}},rtss:{monitorOutput:{enabled:true,output:'ymcc'}}})};
  if(cmd==='settings.write'){
-  const prefs=fixture()?.diagnosticPreferences;
+  const prefs=fixture()?.diagnosticPreferences??fixture()?.appearancePreferences;
   if(prefs?.key){
    const key=prefs.key,value=JSON.parse(args.content).ui?.[key];
    if(typeof value==='boolean'&&value===prefs.expected&&

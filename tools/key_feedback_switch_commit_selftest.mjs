@@ -78,7 +78,7 @@ const mocks = {
     import { updatePredownloadState, setUpdatePredownloadEnabled } from '@/bridge/updatePredownload';
     const settingsFeedbackEpoch=0; // This slice has no section navigation.
     const updateCacheState={busy:false}, errMsg=ref(''), floatingSummonBusy=ref(false), floatingSummonEnabled=ref(false);
-    const videoBatteryPause=ref(false);let videoBatteryPauseBusy=false;
+    const videoBatteryPause=ref(false), videoBatteryPauseBusy=ref(false);
     const getUiSetting=key=>key==='videoBatteryPause'?window.fixture.settings.videoBatteryPause===true:window.fixture.floating;
     async function setUiSettings(patch){const f=window.fixture;if('videoBatteryPause' in patch){await f.effect('video');if(!f.mismatch)Object.assign(f.settings,patch);}else{await f.effect('floating');if(!f.mismatch)f.floating=patch.floatingSummonEnabled;}}
     ${handlers.map(n=>n.getText(settingsScript)).join('\n')}

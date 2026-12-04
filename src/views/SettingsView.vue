@@ -138,11 +138,12 @@ const floatingSummonEnabled = ref(getUiSetting('floatingSummonEnabled'));
 const floatingSummonBusy = ref(false);
 async function onFloatingSummonChange(enabled: boolean, accepted: () => void): Promise<void> {
   if (floatingSummonBusy.value) return;
+  const epoch = settingsFeedbackEpoch;
   floatingSummonBusy.value = true;
   try {
     await setUiSettings({ floatingSummonEnabled: enabled });
     floatingSummonEnabled.value = getUiSetting('floatingSummonEnabled');
-    if (floatingSummonEnabled.value === enabled) accepted();
+    if (floatingSummonEnabled.value === enabled && epoch === settingsFeedbackEpoch) accepted();
   }
   catch (error) { errMsg.value = '悬浮呼出设置保存失败：' + (error as Error).message; }
   finally {
@@ -296,23 +297,26 @@ async function changeBackground(event: MouseEvent, clearing = false) {
   }
 }
 
+const dynamicToggleBusy = ref(false);
 async function onDynamicToggle(value: boolean, accepted: () => void): Promise<void> {
+  if (dynamicToggleBusy.value) return;
+  const epoch = settingsFeedbackEpoch;
   const generation = ++dynamicToggleGeneration;
-  dynamicEnabled.value = value;
+  dynamicToggleBusy.value = true;
+  errMsg.value = '';
   try {
     await setDynamicBackgroundEnabled(value);
+    dynamicEnabled.value = getDynamicBackgroundConfig().enabled;
+    if (dynamicEnabled.value !== value) throw new Error('保存回读不一致');
+    if (epoch === settingsFeedbackEpoch) accepted();
+    window.dispatchEvent(new CustomEvent('dynamic-background:settings-changed'));
+    dynamicStatus.value = value ? '正在识别当前游戏' : '已关闭';
+    if (value) void syncDynamicRecognition(generation);
   } catch (error) {
-    if (generation !== dynamicToggleGeneration) return;
-    dynamicEnabled.value = !value;
+    dynamicEnabled.value = getDynamicBackgroundConfig().enabled;
     dynamicStatus.value = '设置保存失败';
-    errMsg.value = `动态壁纸开关保存失败：${(error as Error).message || '未知错误'}`;
-    return;
-  }
-  if (generation !== dynamicToggleGeneration) return;
-  accepted();
-  window.dispatchEvent(new CustomEvent('dynamic-background:settings-changed'));
-  dynamicStatus.value = value ? '正在识别当前游戏' : '已关闭';
-  if (value) void syncDynamicRecognition(generation);
+    errMsg.value = `动态壁纸开关保存失败：${error instanceof Error ? error.message : String(error)}`;
+  } finally { dynamicToggleBusy.value = false; }
 }
 
 async function syncDynamicRecognition(generation = dynamicToggleGeneration): Promise<void> {
@@ -334,21 +338,22 @@ async function syncDynamicRecognition(generation = dynamicToggleGeneration): Pro
   }
 }
 
-let videoBatteryPauseBusy = false;
+const videoBatteryPauseBusy = ref(false);
 async function onVideoBatteryPauseChange(value: boolean, accepted: () => void): Promise<void> {
-  if (videoBatteryPauseBusy) return;
-  videoBatteryPauseBusy = true;
+  if (videoBatteryPauseBusy.value) return;
+  const epoch = settingsFeedbackEpoch;
+  videoBatteryPauseBusy.value = true;
   errMsg.value = '';
   try {
     await setUiSettings({ videoBatteryPause: value });
     videoBatteryPause.value = getUiSetting('videoBatteryPause');
     if (videoBatteryPause.value !== value) return;
     window.dispatchEvent(new CustomEvent('background:video-battery-pause-changed', { detail: { enabled: value } }));
-    accepted();
+    if (epoch === settingsFeedbackEpoch) accepted();
   } catch (error) {
     videoBatteryPause.value = getUiSetting('videoBatteryPause');
     errMsg.value = '离电暂停视频设置保存失败：' + (error instanceof Error ? error.message : String(error));
-  } finally { videoBatteryPauseBusy = false; }
+  } finally { videoBatteryPauseBusy.value = false; }
 }
 
 const themeSaving = ref(false);
@@ -1145,7 +1150,7 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
    <div class="background-actions" :aria-busy="bgBusy"><button type="button" class="bg-icon-btn" data-key-feedback-own-cue @click="changeBackground($event)"><InlineIcon name="edit"/>{{bgBusy?'处理中…':bgEnabled?'更换背景':'选择背景'}}</button><button type="button" class="bg-icon-btn danger" data-key-feedback-own-cue :disabled="!bgEnabled" @click="changeBackground($event,true)"><InlineIcon name="trash"/>清除背景</button></div>
    <div class="background-tuning"><Slider :model-value="bgOpacity" label="背景可见度" unit="%" :min="bgOpacityMin" :max="bgOpacityMax" :step="1" :accelerate="false" :disabled="!backgroundControlEnabled" @update:model-value="previewOpacity" @commit="saveOpacity"/><Slider :model-value="bgBlur" label="背景模糊" unit="px" :min="bgBlurMin" :max="bgBlurMax" :step="1" :accelerate="false" :disabled="!backgroundControlEnabled" @update:model-value="previewBlur" @commit="saveBlur"/></div>
  </div>
- <div class="settings-option-list wallpaper-footer"><Toggle :model-value="videoBatteryPause" label="离电暂停视频" color="accent" :commit="onVideoBatteryPauseChange"/><Toggle :model-value="dynamicEnabled" label="跟随当前游戏背景" color="accent" :commit="onDynamicToggle"/></div>
+ <div class="settings-option-list wallpaper-footer"><Toggle :model-value="videoBatteryPause" label="离电暂停视频" color="accent" :disabled="videoBatteryPauseBusy" :commit="onVideoBatteryPauseChange"/><Toggle :model-value="dynamicEnabled" label="跟随当前游戏背景" color="accent" :disabled="dynamicToggleBusy" :commit="onDynamicToggle"/></div>
  <p v-if="dynamicEnabled" class="background-feedback" role="status">{{dynamicStatus}}</p>
  </div>
 </section></div></div></template>
