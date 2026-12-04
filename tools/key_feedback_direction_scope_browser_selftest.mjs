@@ -130,6 +130,56 @@ try {
     assert.equal(await writes(), priorWrites, 'Navigation and dropdown back must not write preferences');
     assert.deepEqual(await page.evaluate(() => window.__previewErrors), []);
     cases.push({ height, path: 'new cover during dropdown focus rejects the underlying navigation cue' });
+
+    const fields = modal.locator('[data-settings-section="fields"]');
+    const preset = modal.getByRole('slider', { name: '数据预设', exact: true });
+    await fields.focus();
+    assert.deepEqual(await input('confirm'), cue('InnerTabs'));
+    for (let i = 0; i < 4 && !await active(preset); ++i) assert.deepEqual(await input('nav-down'), cue('BasicNav'));
+    assert.equal(await active(preset), true, 'The data preset is reachable by direction');
+    const original = await preset.inputValue();
+    const arm = async () => {
+      await preset.focus();
+      assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+      assert.deepEqual(await input('nav-right'), cue('SliderUp'));
+      assert.notEqual(await preset.inputValue(), original);
+    };
+    await arm();
+    await addCover(null);
+    assert.deepEqual(await input('nav-left'), cue('BasicNav'), 'Only the move to the new modal may sound');
+    assert.equal(await active(cover), true);
+    assert.equal(await preset.inputValue(), original);
+    await uncover();
+
+    await arm();
+    await addCover(null);
+    assert.deepEqual(await input('slider-decrease'), [], 'A dedicated edit step cannot reach the covered range');
+    assert.equal(await preset.inputValue(), original);
+    await uncover();
+
+    await arm();
+    await addCover(null);
+    await page.evaluate(() => window.addEventListener('ipc:gamepad-back', event => {
+      const cover = document.getElementById('direction-cover');
+      if (cover) { cover.remove(); event.preventDefault(); }
+    }, { capture: true, once: true }));
+    assert.deepEqual(await input('back'), [], 'B retires the covered draft and reaches the top modal');
+    assert.equal(await cover.count(), 0);
+    assert.equal(await preset.inputValue(), original);
+
+    await arm();
+    await addCover(null);
+    assert.deepEqual(await input('confirm'), [], 'A cannot commit a covered draft or activate the recovered focus');
+    assert.equal(await active(cover), true);
+    assert.equal(await preset.inputValue(), original);
+    await uncover();
+
+    await arm();
+    assert.deepEqual(await input('back'), [], 'B in the admitted editor cancels without committing');
+    assert.equal(await active(preset), true);
+    assert.equal(await preset.inputValue(), original);
+    assert.equal(await writes(), priorWrites, 'An interrupted edit cannot save a preset');
+    cases.push({ height, path: 'an armed range cannot step, sound, consume A or B, or save from under a new modal' });
     await page.close();
   }
   assert.deepEqual(errors, []);

@@ -1433,6 +1433,18 @@ function cancelPerformanceSliderEdit(): boolean {
   return true;
 }
 
+/** A retained DOM focus cannot keep editing after a higher layer takes over. */
+function keepSliderEditIn(modal: HTMLElement | null): boolean {
+  if (!sliderEditMode) return false;
+  const input = document.activeElement as HTMLElement | null;
+  if (isRangeInput(input) && (!modal || modal.contains(input)) && isGamepadFocusCandidate(input)) return true;
+  if (!cancelPerformanceSliderEdit()) {
+    sliderEditMode = false;
+    stopNativeSliderEdit(); resetSliderCadence();
+  }
+  return false;
+}
+
 // Performance edits keep a fixed grid step and shorten only the held repeat interval.
 // 仅当焦点在滑块（engine 调用前已判定）时由调用方传入左右/LT/RT 状态。
 function microAdjustSlider(now: number, heldL: boolean, heldR: boolean, lt: boolean, rt: boolean) {
@@ -1469,14 +1481,16 @@ function microAdjustSlider(now: number, heldL: boolean, heldR: boolean, lt: bool
 // These two actions are global controller commands. They must remain usable
 // even while simulated-mouse mode intentionally suppresses page controls.
 function handleGamepadBack(opts: GamepadEngineOptions): void {
-  if (cancelPerformanceSliderEdit()) { log(opts, 'B · 取消性能参数编辑'); return; }
+  const modal = topGamepadModal(document);
   // The first B exits an active slider before its enclosing modal handles B.
   // Otherwise a simulation/settings modal could close while leaving edit mode armed.
-  if (sliderEditMode) {
+  if (keepSliderEditIn(modal)) {
+    if (cancelPerformanceSliderEdit()) { log(opts, 'B · 取消性能参数编辑'); return; }
     sliderEditMode = false;
-    if (isRangeInput(document.activeElement as HTMLElement | null)) { log(opts, 'B · 退出滑块编辑'); return; }
+    log(opts, 'B · 退出滑块编辑');
+    return;
   }
-  const trigger = openGamepadDropdown(topGamepadModal(document))?.trigger;
+  const trigger = openGamepadDropdown(modal)?.trigger;
   if (trigger && !trigger.dispatchEvent(new CustomEvent('gp:dropdown-back', { bubbles: true, cancelable: true }))) return;
   if (offerPageCommand('back')) return;
   const backEvent = new CustomEvent('ipc:gamepad-back', { cancelable: true });
@@ -1531,13 +1545,17 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
     return;
   }
   if (action === 'confirm') {
+    if (sliderEditMode) keepSliderEditIn(topGamepadModal(document));
     activate(opts, acceptPhysicalConfirm);
     log(opts, 'A -> confirm');
     return;
   }
   if (action === 'slider-decrease' || action === 'slider-increase') {
+    const modal = topGamepadModal(document);
+    const editing = keepSliderEditIn(modal);
+    if (modal && !modal.contains(document.activeElement)) return;
     if (offerPageCommand(action)) return;
-    if (sliderEditMode && isRangeInput(document.activeElement as HTMLElement)) {
+    if (editing && sliderEditMode && isRangeInput(document.activeElement as HTMLElement)) {
       adjustSlider(action === 'slider-increase' ? 1 : -1);
     }
     return;
@@ -1558,12 +1576,12 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
     }));
     return;
   }
-  if (sliderEditMode && isRangeInput(document.activeElement as HTMLElement)) {
+  const modal = topGamepadModal(document);
+  if (keepSliderEditIn(modal)) {
     if (dx !== 0) adjustSlider(dx);
     else if (dy !== 0) { cancelPerformanceSliderEdit(); sliderEditMode = false; }
     return;
   }
-  const modal = topGamepadModal(document);
   const ddTrigger = openGamepadDropdown(modal)?.trigger;
   if (ddTrigger) {
     if (dy !== 0) {
