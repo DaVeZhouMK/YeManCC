@@ -354,6 +354,88 @@ async function gameRuleEditFeedback(page,input,expected){
   await page.evaluate(()=>window.__setPolicyGame(null));
   assert.deepEqual(await sounds(),expected('DefaultOk'),'Own rule receipt confirms before recognition retires the current game');
 }
+async function diagnosticPreferencesFeedback(page,input,expected){
+  const diagnostics=page.locator('[data-settings-section="diagnostics"]');
+  const appearance=page.locator('[data-settings-section="appearance"]');
+  const fx=page.getByRole('switch',{name:'FxSound 自动修复',exact:true});
+  const radial=page.getByRole('switch',{name:'轮盘侧边栏',exact:true});
+  const exportLogs=page.getByRole('button',{name:'导出日志',exact:true});
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  await page.evaluate(()=>{window.__fixture.diagnosticPreferences={writes:[]};});
+  const config=patch=>page.evaluate(patch=>Object.assign(window.__fixture.diagnosticPreferences,patch),patch);
+  const writes=()=>page.evaluate(()=>window.__fixture.diagnosticPreferences.writes.slice());
+  const checked=async control=>(await control.getAttribute('aria-checked'))==='true';
+  await diagnostics.focus();
+  assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  await exportLogs.focus();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(fx),true);
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(radial),true);
+  assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+  assert.equal(await active(fx),true);
+  assert.deepEqual(await input('back'),expected('BasicNav'));
+  assert.equal(await active(diagnostics),true);
+
+  const stale=[];
+  for(const [key,control,modes] of [
+    ['fxSoundAutoRepair',fx,['confirm','touch','reject','mismatch','covered','roundtrip']],
+    ['radialTestingEnabled',radial,['confirm','touch','radial-reject','radial-mismatch','roundtrip','power']],
+  ]){
+    for(const mode of modes){
+      const before=await checked(control),next=!before,count=(await writes()).length;
+      const radialReply=mode.startsWith('radial-')?mode.slice(7):null;
+      assert(!radialReply||next,'Radial denial cases must attempt to enable admission');
+      await config({key,expected:next,reply:mode,radialReply});
+      if(mode==='touch'){
+        await clear();
+        await control.tap();
+      }else{
+        await control.focus();
+        assert.deepEqual(await input('confirm'),[]);
+      }
+      await page.waitForFunction(()=>typeof window.__fixture.diagnosticPreferences.release==='function')
+        .catch(error=>{throw new Error(`${key} ${mode}: write did not reach the hold point`,{cause:error});});
+      assert.deepEqual(await sounds(),[],'No cue before a receipt');
+      assert.equal(await control.isDisabled(),true);
+      await control.evaluate(el=>el.click());
+      assert.deepEqual((await writes()).slice(count),[{key,value:next}]);
+      if(mode==='roundtrip'){
+        await appearance.tap();
+        await control.waitFor({state:'hidden'});
+        await diagnostics.tap();
+        await control.waitFor({state:'visible'});
+        await clear();
+      }
+      if(mode==='covered')await page.evaluate(()=>{
+        const cover=document.createElement('div');cover.id='diagnostic-preference-cover';cover.dataset.gpModal='';
+        cover.style='position:fixed;inset:0;z-index:99999';document.body.append(cover);
+      });
+      if(mode==='power')await page.evaluate(()=>{
+        const state={...window.__uiPowerFixture.state,generation:4,observedNotificationSequence:11,publicationRevision:11};
+        window.__uiPowerFixture.state=state;
+        window.__emitNativeEvent('power.lifecycleChanged',state);
+      });
+      await page.evaluate(()=>window.__fixture.diagnosticPreferences.release());
+      await page.waitForFunction(name=>{
+        const control=[...document.querySelectorAll('[role="switch"]')].find(el=>el.getAttribute('aria-label')===name);
+        return control&&!control.disabled;
+      },key==='fxSoundAutoRepair'?'FxSound 自动修复':'轮盘侧边栏');
+      assert.equal(await checked(control),['reject','mismatch','radial-reject','radial-mismatch'].includes(mode)?before:next,`${key} ${mode}: observed state`);
+      const actual=await sounds();
+      if(mode==='roundtrip')stale.push({key,actual});
+      else assert.deepEqual(actual,['confirm','touch'].includes(mode)?expected(next?'ToggleOn':'ToggleOff'):[],`${key} ${mode}`);
+      assert.equal((await writes()).length,count+1,'Feedback must not repeat the write');
+      await config({key:null,radialReply:null});
+      if(mode==='covered')await page.locator('#diagnostic-preference-cover').evaluate(el=>el.remove());
+    }
+  }
+  assert.deepEqual(stale,[{key:'fxSoundAutoRepair',actual:[]},{key:'radialTestingEnabled',actual:[]}],
+    'A returning section must not play either old switch receipt');
+}
+
 async function diagnosticControlsFeedback(page,input,expected){
   const diagnostics=page.locator('[data-settings-section="diagnostics"]');
   const appearance=page.locator('[data-settings-section="appearance"]');
@@ -4527,7 +4609,8 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  const diagnosticCase=['/settings','diagnostic-preferences'];
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],diagnosticCase,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     if(mode==='library-handoff'&&modeFilter!==mode)continue;
@@ -4538,7 +4621,7 @@ try{
     page.setDefaultTimeout(8000);
     try{
       const controller=route==='/button-mapping';
-      const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:mode&&mode!=='simulation'?'dedicated':'global'});
+      const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:mode&&mode!=='simulation'&&mode!=='diagnostic-preferences'?'dedicated':'global'});
       if(route==='/settings')params.set('settingsFeedback','1');
       if(mode==='device-actions')params.set('deviceActions','1');
       if(mode==='undervolt-actions')params.set('uvActions','1');
@@ -4628,6 +4711,7 @@ try{
         else if(route==='/steam')await (mode==='linked-launch'?steamLinkedLaunchFeedback:mode==='session-actions'?steamSessionFeedback:mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
         else if(mode==='calibration')await calibrationFeedback(page,input,expected);
         else if(mode==='update-actions')await settingsUpdateActionsFeedback(page,input,expected);
+        else if(mode==='diagnostic-preferences')await diagnosticPreferencesFeedback(page,input,expected);
         else if(mode==='device-actions')await deviceActionFeedback(page,input,expected);
         else if(mode==='undervolt-actions')await undervoltActionFeedback(page,input,expected,route==='/settings');
         else if(mode==='wallpaper-position')await wallpaperPositionFeedback(page,input,expected);

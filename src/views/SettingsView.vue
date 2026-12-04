@@ -95,11 +95,12 @@ const fxSoundAutoRepair = ref(getUiSetting('fxSoundAutoRepair'));
 const fxSoundRepairBusy = ref(false);
 async function onFxSoundRepairChange(enabled: boolean, accepted: () => void): Promise<void> {
   if (fxSoundRepairBusy.value) return;
+  const epoch = settingsFeedbackEpoch;
   fxSoundRepairBusy.value = true;
   try {
     await setUiSettings({ fxSoundAutoRepair: enabled });
     fxSoundAutoRepair.value = getUiSetting('fxSoundAutoRepair');
-    if (fxSoundAutoRepair.value === enabled) accepted();
+    if (fxSoundAutoRepair.value === enabled && epoch === settingsFeedbackEpoch) accepted();
   } catch (error) {
     fxSoundAutoRepair.value = getUiSetting('fxSoundAutoRepair');
     errMsg.value = 'FxSound 修复设置保存失败：' + (error as Error).message;
@@ -108,10 +109,11 @@ async function onFxSoundRepairChange(enabled: boolean, accepted: () => void): Pr
 const radialTestingBusy = ref(false);
 async function onRadialTestingChange(enabled: boolean, accepted: () => void): Promise<void> {
   if (radialTestingBusy.value) return;
+  const epoch = settingsFeedbackEpoch;
   radialTestingBusy.value = true;
   try {
     await setRadialTestingPreference(enabled);
-    if (radialTestingEnabled.value === enabled) accepted();
+    if (radialTestingEnabled.value === enabled && epoch === settingsFeedbackEpoch) accepted();
   }
   catch (error) { errMsg.value = (error as Error).message; }
   finally { radialTestingBusy.value = false; }

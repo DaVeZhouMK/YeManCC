@@ -511,7 +511,13 @@ export async function invoke(cmd:string,args:any={}){
  }
  // A bounded slow-save fixture exercises real Vue busy/disabled focus loss.
  if(cmd==='settings.write'&&fixture()?.scrollSaveDelay)await new Promise(resolve=>setTimeout(resolve,fixture().scrollSaveDelay));
- if(cmd==='radial.testing.configure'){if(typeof args.enabled!=='boolean'||Object.keys(args).length!==1)throw Error('Invalid testing contract');fixture().radialTestingEnabled=args.enabled;return {ok:true,enabled:args.enabled,available:args.enabled};}
+ if(cmd==='radial.testing.configure'){
+  if(typeof args.enabled!=='boolean'||Object.keys(args).length!==1)throw Error('Invalid testing contract');
+  const prefs=fixture()?.diagnosticPreferences;
+  if(prefs?.radialReply==='reject')return {ok:false,enabled:false,reason:'fixture-radial-denied'};
+  if(prefs?.radialReply==='mismatch')return {ok:true,enabled:!args.enabled,available:true};
+  fixture().radialTestingEnabled=args.enabled;return {ok:true,enabled:args.enabled,available:args.enabled};
+ }
  if(cmd==='radial.configure')return {ok:!!fixture().radialTestingEnabled,enabled:!!fixture().radialTestingEnabled&&args.enabled};
  if(cmd==='radial.status')return fixture()?.radialSourceStatus||{fullScreenInstalled:true,rawRegistered:true,rawObservedDevices:0,rawState:'registered-awaiting-touch-report'};
  if(cmd==='radial.request')return fixture().radialRequestRefused?{ok:false,reason:'轮盘呼出被拒绝'}:{ok:true};
@@ -611,6 +617,18 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='settings.location')return {directory:'G:\\YMCC-H5-Memory',file:'G:\\YMCC-H5-Memory\\yeman-settings.json',backup:'G:\\YMCC-H5-Memory\\yeman-settings.json.bak'};
  if(cmd==='settings.read')return {stamp:String(stamp),unchanged:false,content:files.get(args.path)||JSON.stringify({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:fixture().navigationShortcuts||[]}},outputTarget:{persona:'steamdeck',buttonMappingEnabled:true,gyroEnabled:true},gyroMotion:{enabled:true}},rtss:{monitorOutput:{enabled:true,output:'ymcc'}}})};
  if(cmd==='settings.write'){
+  const prefs=fixture()?.diagnosticPreferences;
+  if(prefs?.key){
+   const key=prefs.key,value=JSON.parse(args.content).ui?.[key];
+   if(typeof value==='boolean'&&value===prefs.expected&&
+       (value!==args.baseline?.ui?.[key]||key==='radialTestingEnabled')){
+    const reply=prefs.reply;
+    prefs.writes.push({key,value});
+    await new Promise<void>(resolve=>{prefs.release=()=>{prefs.release=null;resolve();};});
+    if(reply==='reject')return {ok:false,content:''};
+    if(reply==='mismatch')return {ok:true,content:files.get(args.path)||JSON.stringify(args.baseline)};
+   }
+  }
   const trainer=fixture()?.trainerFeedback;
   if(trainer?.writeReply){
    const value=JSON.parse(args.content).ui?.trainerAutoPrepare;
