@@ -92,6 +92,7 @@ static bool snapshotOk=true,ownerCurrent=true,retireDuringSnapshot=false,topolog
 static unsigned lateNotices=0;
 static bool removePathAfterRead=false;
 static bool restorePathAfterRead=false;
+static bool settleTopologyDuringInventory=false;
 static unsigned configReads=0,restoreCalls=0;
 static unsigned desktopProofWakes=0;
 static void nativeDesktopMouseInputChanged(){++desktopProofWakes;}
@@ -100,7 +101,13 @@ static std::string restoreReason,newLeaf;
 static std::string secondLeaf;
 static bool alternateXusb=false;
 static bool nativeForegroundBuildLeafPlan(const std::string& root,std::vector<NativeForegroundRefreshTarget>& out,unsigned& xusbCount){
-    if(!topologyComplete)return false;
+    if(!topologyComplete){
+        if(settleTopologyDuringInventory){
+            settleTopologyDuringInventory=false;topologyComplete=true;
+            noteTopology(*g_msiNativeForegroundLease.desktopMouse);
+        }
+        return false;
+    }
     xusbCount=1;
     out={{{alternateXusb?"XUSB-OTHER":root,root},true},{{newLeaf.empty()?"HID":newLeaf,root},false}};
     if(!secondLeaf.empty())out.push_back({{secondLeaf,root},false});
@@ -583,6 +590,7 @@ static void testRefreshReadback(){
         g_msiNativeForegroundLease={request,{"HID","XUSB"},{}};
         g_nativeDesktopMouseRefreshed.store({});
         observedConfig={};snapshotOk=ownerCurrent=true;retireDuringSnapshot=removePathAfterRead=false;
+        topologyComplete=true;restorePathAfterRead=settleTopologyDuringInventory=false;
         lateNotices=0;
         reserveOk=markOk=hideOk=queueOk=true;movedRoot=retireDuringReserve=alternateXusb=g_sleepPowerDispatch.pending=false;
         secondLeaf.clear();lateActions.clear();refreshedTargets.clear();g_msiNativeForegroundCyclePending=false;
@@ -670,6 +678,21 @@ static void testRefreshReadback(){
         lateActions==std::vector<std::string>{"reserve:XUSB:HID-new","queue:msi-native-foreground"},
         "an inherited hidden leaf is refreshed without adopting its visibility");
     for(const bool joy:{false,true}){
+        request=reset(joy);observedConfig.hidden={L"HID"};restorePathAfterRead=true;lateNotices=1;
+        need(nativeDesktopMouseCompleteRefreshLocked()&&configReads==2&&!restoreCalls&&
+            g_nativeDesktopMouseRefreshed.load()==request&&request->topologyChecked==1,
+            "a superseded negative startup filter read does not return the lease");
+        request=reset(joy);topologyComplete=false;settleTopologyDuringInventory=true;
+        need(nativeDesktopMouseCompleteRefreshLocked()&&configReads==2&&!restoreCalls&&
+            g_nativeDesktopMouseRefreshed.load()==request&&request->topologyChecked==1,
+            "a superseded incomplete startup inventory does not return the lease");
+        request=reset(joy);observedConfig.hidden={L"HID"};lateNotices=1;
+        reject("desktop-refresh-path-not-hidden",2);
+        request=reset(joy);observedConfig.hidden={L"HID"};lateNotices=3;
+        reject("desktop-refresh-topology-unstable",2);
+        need(lateNotices==1&&request->topologyDirty,"repeated stale negative reads are also bounded");
+        request=reset(joy);observedConfig.hidden={L"HID"};restorePathAfterRead=true;
+        reject("desktop-refresh-path-not-hidden",1);
         request=reset(joy);request->topologyDirty=true;lateNotices=1;removePathAfterRead=true;
         reject("desktop-refresh-path-not-hidden",2);
         request=reset(joy);lateNotices=1;

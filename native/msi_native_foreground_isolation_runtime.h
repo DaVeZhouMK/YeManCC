@@ -2484,21 +2484,23 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
         notice=request->topologyNotice.load(std::memory_order_acquire);
         HidHideVisibilitySnapshot verified;
         failure=nativeDesktopMouseVisibilityFailureLocked(*request,true,&verified);
-        if(failure)break;
         std::optional<NativeForegroundRefreshTarget> late;
-        auto leaf=nativeDesktopMouseNewLeafLocked(&late);
-        if(!leaf){failure="desktop-refresh-topology-unverified";break;}
-        if(notice==request->topologyNotice.load(std::memory_order_acquire) &&
-           !request->topologyDirty.load(std::memory_order_acquire)){
-            if(!leaf->empty()){
-                lease.gameSourceCandidate=std::move(*leaf);
-                try{if(late && nativeDesktopMouseQueueLateLeafLocked(*request,*late,verified,notice))return false;}
-                catch(...){} // The ordinary return still owns any reserved or issued path.
-                failure="desktop-refresh-new-game-interface";
-            }
+        auto leaf=failure?std::nullopt:nativeDesktopMouseNewLeafLocked(&late);
+        if(!failure && !leaf)failure="desktop-refresh-topology-unverified";
+        // A newer notice supersedes both positive and negative observations.
+        if(notice!=request->topologyNotice.load(std::memory_order_acquire) ||
+           request->topologyDirty.load(std::memory_order_acquire)){
+            if(pass==0)continue;
+            failure="desktop-refresh-topology-unstable";
             break;
         }
-        if(pass==1)failure="desktop-refresh-topology-unstable";
+        if(leaf && !leaf->empty()){
+            lease.gameSourceCandidate=std::move(*leaf);
+            try{if(late && nativeDesktopMouseQueueLateLeafLocked(*request,*late,verified,notice))return false;}
+            catch(...){} // The ordinary return still owns any reserved or issued path.
+            failure="desktop-refresh-new-game-interface";
+        }
+        break;
     }
     if(!failure && !current())failure="desktop-refresh-owner-retired";
     if(failure){
