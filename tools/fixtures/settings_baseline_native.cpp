@@ -13,6 +13,7 @@
 #include <chrono>
 #include "settings_baseline.h"
 #include "sleep_power_revocation.h"
+#include "desktop_mouse_deck_proof.h"
 #include "steam_monitor_settings.h"
 #include "settings_upgrade_recovery.h"
 #include "controller_persona_settings.h"
@@ -245,7 +246,9 @@ static ULONGLONG GetTickCount64(){if(simulateArchiveTimeout)timeAdvance+=2100;re
 static std::wstring YM_SETTINGS_FILE,YM_SETTINGS_BACKUP_FILE;
 static std::wstring isolatedMutexName(){return L"Local\\YMCC-ConfigStorm-"+std::to_wstring(GetCurrentProcessId());}
 namespace fspath=std::filesystem;
-struct InputHostTargetWriteGuard {bool admit(const json&,const json&){return true;}void commit(){}};
+using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
+static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
+struct InputHostTargetWriteGuard {bool admit(const json&,const json&,bool=false){return true;}void commit(){}};
 static bool sgWriteFileAtomic(const std::wstring&,const std::string&);
 static HANDLE WINAPI fixtureMutex(LPSECURITY_ATTRIBUTES security,BOOL owner,LPCWSTR){return CreateMutexW(security,owner,isolatedMutexName().c_str());}
 #define CreateMutexW fixtureMutex
@@ -550,6 +553,35 @@ static void lightingConcurrentWriters(const json& initial, const fspath::path& o
   need(fspath::remove(entry.path()),"lighting file cleanup failed");
  }
  need(fspath::remove(owned),"lighting IO root cleanup failed");
+}
+
+static void monitorUnderlayConcurrentWriters(const json& initial, const fspath::path& owned) {
+ const auto need=[](bool ok,const char* why){if(!ok)throw std::runtime_error(why);};
+ need(fspath::create_directory(owned),"underlay IO root must not exist");
+ YM_SETTINGS_FILE=(owned/L"yeman-settings.json").wstring();YM_SETTINGS_BACKUP_FILE=YM_SETTINGS_FILE+L".bak";
+ const auto original=initial.dump();
+ {std::ofstream output(YM_SETTINGS_FILE,std::ios::binary);output<<original;need(output.good(),"underlay seed failed");}
+ struct Reply{bool saved=false,conflict=false;json document;};
+ const auto write=[&](const char* image){
+  auto next=initial;next["rtss"]["monitorOutput"]["ymcc"]["underlayImage"]=image;Reply r;
+  r.saved=ymSettingsWriteDocument(next.dump(),nullptr,&initial,&r.document,false,-1,nullptr,nullptr,false,{},nullptr,nullptr,
+                                  {},nullptr,nullptr,nullptr,nullptr,&r.conflict);
+  return r;
+ };
+ auto one=std::async(std::launch::async,write,"data:image/webp;base64,BBA=");
+ auto two=std::async(std::launch::async,write,"data:image/webp;base64,CCA=");
+ const auto a=one.get(),b=two.get();
+ need(a.saved!=b.saved&&a.conflict==b.saved&&b.conflict==a.saved,"underlay race needs exactly one winner");
+ const auto& winner=a.saved?a.document:b.document;
+ need(a.document==winner&&b.document==winner&&json::parse(ymSettingsReadRaw(YM_SETTINGS_FILE))==winner,"underlay loser did not return winner or disturbed disk");
+ const auto& monitor=winner["rtss"]["monitorOutput"];
+ need(monitor["ymcc"]["underlayImage"]==monitor["ymccTemplates"]["B"]["underlayImage"],"underlay winner did not mirror the active bank");
+ need(ymSettingsReadRaw(YM_SETTINGS_BACKUP_FILE)==original,"underlay loser rotated backup");
+ for(const auto& entry:fspath::directory_iterator(owned)){
+  need(entry.is_regular_file(),"unexpected child in owned underlay IO root");
+  need(fspath::remove(entry.path()),"underlay file cleanup failed");
+ }
+ need(fspath::remove(owned),"underlay IO root cleanup failed");
 }
 
 // One original consumer block, shared by the default IO route and exact scope.
@@ -1450,6 +1482,8 @@ static int run(const json& defaults){
 #if !defined(YMCC_SETTINGS_SECTION_CACHE_SCOPE)
 namespace ymcc::gesturesummon { inline constexpr UINT kRefreshMessage=WM_APP+7; }
 namespace memoryFixture {
+using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
+static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
 static const std::wstring YM_SETTINGS_FILE=L"fixture\\yeman-settings.json";
 static const std::wstring YM_SETTINGS_BACKUP_FILE=YM_SETTINGS_FILE+L".bak";
 static std::map<std::wstring,std::string> files;
@@ -1498,7 +1532,7 @@ static void inputHostRecordSwitchTimeout(const ymcc::VirtualStartProtection::Vie
 static void appendNativeLifecycleLog(const char*,const json&);
 // SETTINGS_BASELINE_VIRTUAL_START_GUARD
 #else
-struct InputHostTargetWriteGuard{bool admit(const json&,const json&){if(beforeTargetAdmit)beforeTargetAdmit();++admitted;return true;}void commit(){}};
+struct InputHostTargetWriteGuard{bool admit(const json&,const json&,bool=false){if(beforeTargetAdmit)beforeTargetAdmit();++admitted;return true;}void commit(){}};
 #endif
 static bool boundedMonitorLarge=false,boundedMonitorArchive=false;
 static bool ymSettingsFileExceedsLimit(const std::wstring& p){return boundedMonitorLarge&&p==YM_SETTINGS_FILE;}
@@ -1547,13 +1581,14 @@ static json inputShortcutRuntimeSnapshot(){effect("shortcut-snapshot");return js
 static void ipc_emit(const char*,const json&){effect("shortcut-event");}
 static int g_hwnd=1;
 static BOOL PostMessageW(int,UINT,WPARAM,LPARAM){effect("gesture");return TRUE;}
-static std::function<json(const json&)> writeHandler,resetHandler,quickAppsWriteHandler,fanPresetWriteHandler,lightingWriteHandler;
+static std::function<json(const json&)> writeHandler,resetHandler,quickAppsWriteHandler,fanPresetWriteHandler,lightingWriteHandler,monitorUnderlayWriteHandler;
 static void ipc_on(const char* name,std::function<json(const json&)> handler){
  const std::string command(name);
  if(command=="settings.reset")resetHandler=std::move(handler);
  else if(command=="settings.quickApps.write")quickAppsWriteHandler=std::move(handler);
  else if(command=="settings.fanPreset.write")fanPresetWriteHandler=std::move(handler);
  else if(command=="settings.controllerLighting.write")lightingWriteHandler=std::move(handler);
+ else if(command=="settings.monitorUnderlay.write")monitorUnderlayWriteHandler=std::move(handler);
  else if(command=="settings.write")writeHandler=std::move(handler);
  else throw std::runtime_error("unexpected settings registration");
 }
@@ -1641,6 +1676,65 @@ static int runControllerLightingScope(int argc,char** argv) {
   std::cout<<json{{"status","PASS"},{"scope","controller-lighting"},{"handlerCases",cases},{"realIoWriters",2},{"installedSettingsWritten",false}}.dump()<<'\n';
   return 0;
  }catch(const std::exception& error){std::cerr<<"FAIL controller-lighting "<<error.what()<<'\n';return 1;}
+}
+
+static int runMonitorUnderlayScope(int argc,char** argv) {
+ if(argc!=4)return 2;
+ try {
+  std::ifstream input(argv[1]);json before;input>>before;need(!input.fail(),"defaults unavailable");
+  const auto monitor=[](json& document)->json&{return document["rtss"]["monitorOutput"];};
+  constexpr auto first="data:image/webp;base64,AAA=",wanted="data:image/webp;base64,BBA=";
+  const json appearance={{"underlayPreset","custom"},{"underlay","custom"},{"underlayImage",first},{"radius",4}};
+  monitor(before)={{"output","ymcc"},{"ymccCarrier","desktop"},{"ymccTemplate","B"},{"ymccTemplateRevision",21},
+   {"ymccTemplateResets",{{"B",4}}},{"ymcc",appearance},{"ymccTemplates",{{"A",{{"radius",5}}},{"B",appearance}}}};
+  auto next=before;
+  monitor(next)["ymcc"]["underlayImage"]=wanted;
+  monitor(next)["ymcc"]["radius"]=12;
+  monitor(next)["ymccTemplates"]["A"]["radius"]=40;
+  next["music"]["volume"]=0.23;
+  const auto request=[&](const json& base,const json& value){return json{{"path",W2U(YM_SETTINGS_FILE)},{"baseline",base},{"content",value.dump()}};};
+  registerWriteHandler();need(static_cast<bool>(monitorUnderlayWriteHandler),"guarded underlay IPC command absent");
+  int cases=0;
+  const auto reject=[&](const json& peer,json args,bool conflict=true){
+   seed(peer);files[YM_SETTINGS_BACKUP_FILE]=before.dump();effectCalls.clear();const auto original=files;
+   const auto reply=monitorUnderlayWriteHandler(args);
+   if(reply.value("ok",true))throw std::runtime_error("invalid or stale underlay succeeded in case "+std::to_string(cases+1));
+   if(conflict)need(reply.value("reason","")=="monitor-underlay-conflict"&&json::parse(reply["content"].get<std::string>())==peer,"underlay conflict lost disk receipt");
+   else need(reply.value("reason","")=="invalid-monitor-underlay-write","mixed underlay authority was not rejected");
+   need(files==original&&writes==0&&admitted==0&&effectCalls.empty(),"refusal changed bytes or ran refreshes");
+   ++cases;
+  };
+  const json changedContext={{"output","rtss"},{"ymccCarrier","game"},{"ymccTemplate","A"},{"ymccTemplateRevision",22}};
+  for(const auto& [key,value]:changedContext.items()){
+   auto peer=before;monitor(peer)[key]=value;reject(peer,request(before,next));
+  }
+  {auto peer=before;monitor(peer)["ymccTemplateResets"]["B"]=5;reject(peer,request(before,next));}
+  {auto peer=before;monitor(peer)["ymcc"]["underlayPreset"]="none";reject(peer,request(before,next));}
+  {auto peer=before;monitor(peer)["ymcc"]["underlayImage"]="data:image/webp;base64,CCA=";reject(peer,request(before,next));}
+  {auto peer=before;monitor(peer)["ymccTemplates"]["B"]["underlayImage"]="data:image/webp;base64,CCA=";reject(peer,request(before,next));}
+  {auto same=next;monitor(same)["ymcc"]["underlayImage"]=first;reject(before,request(before,same));}
+  {auto malformed=next;monitor(malformed)["ymcc"]["underlayImage"]="data:image/webp;base64,AA===A";reject(before,request(before,malformed));}
+  for(const auto* incompatible:{"expectedInputRevision","guardBootMode","inputRuntimePower","initialize"}){
+   auto args=request(before,next);args[incompatible]=true;reject(before,args,false);
+  }
+  for(int form=0;form<3;++form){
+   auto base=before;auto peer=before;auto& p=monitor(peer);
+   if(form==1){monitor(base).erase("ymccTemplates");p.erase("ymccTemplates");}
+   if(form==2){monitor(base).erase("ymcc");p.erase("ymcc");}
+   if(form!=2)p["ymcc"]["radius"]=17;
+   if(form!=1){p["ymccTemplates"]["A"]["radius"]=22;p["ymccTemplates"]["B"]["radius"]=18;}
+   peer["music"]["volume"]=0.76;
+   seed(peer);effectCalls.clear();
+   const auto reply=monitorUnderlayWriteHandler(request(base,next));
+   if(form!=2)p["ymcc"]["underlayImage"]=wanted;
+   if(form!=1)p["ymccTemplates"]["B"]["underlayImage"]=wanted;
+   need(reply.value("ok",false)&&disk()==peer&&json::parse(reply["content"].get<std::string>())==peer,"guard altered siblings or lost scoped selection");
+   ++cases;
+  }
+  settingsIoFixture::monitorUnderlayConcurrentWriters(before,std::filesystem::absolute(argv[3]));
+  std::cout<<json{{"status","PASS"},{"scope","monitor-underlay"},{"handlerCases",cases},{"realIoWriters",2},{"installedSettingsWritten",false}}.dump()<<'\n';
+  return 0;
+ }catch(const std::exception& error){std::cerr<<"FAIL monitor-underlay "<<error.what()<<'\n';return 1;}
 }
 
 static int runQuickAppListScope(int argc,char** argv) {
@@ -2235,6 +2329,7 @@ int main(int argc,char** argv){
  if(argc>=3&&std::string(argv[2])=="--quick-app-list")return memoryFixture::runQuickAppListScope(argc,argv);
  if(argc>=3&&std::string(argv[2])=="--fan-preset")return memoryFixture::runFanPresetScope(argc,argv);
  if(argc>=3&&std::string(argv[2])=="--controller-lighting")return memoryFixture::runControllerLightingScope(argc,argv);
+ if(argc>=3&&std::string(argv[2])=="--monitor-underlay")return memoryFixture::runMonitorUnderlayScope(argc,argv);
  if(argc>=3&&std::string(argv[2])=="--cleanup-history")return settingsIoFixture::runCleanupHistoryScope(argc,argv);
  if(argc>=3&&std::string(argv[2])=="--upgrade-boundaries")return settingsIoFixture::runUpgradeBoundaries(argc,argv);
  try{SettingsCleanupFrontendFixture frontend;const int code=memoryFixture::run(argc,argv);frontend.close();return code;}

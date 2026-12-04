@@ -1116,6 +1116,7 @@ async function writeSettings(
   guardQuickApps = false,
   fanPresetWrite?: 'select' | 'edit',
   controllerLightingWrite?: 'brightness' | 'speed',
+  confirmMonitorUnderlay?: (document: UnifiedSettings) => boolean,
 ): Promise<UnifiedSettings> {
   assertSettingsGeneration(generation);
   if (!settingsLocationResolved || (!validatedRead && recoveryState.status === 'runtime-fallback' &&
@@ -1125,7 +1126,8 @@ async function writeSettings(
   try {
     validatedRead?.();
     const content = JSON.stringify(next, null, 2);
-    const request = controllerLightingWrite ? settingsStore.writeControllerLighting(path, content, baseline, controllerLightingWrite)
+    const request = confirmMonitorUnderlay ? settingsStore.writeMonitorUnderlay(path, content, baseline)
+      : controllerLightingWrite ? settingsStore.writeControllerLighting(path, content, baseline, controllerLightingWrite)
       : fanPresetWrite ? settingsStore.writeFanPreset(path, content, baseline, fanPresetWrite)
       : guardQuickApps ? settingsStore.writeQuickApps(path, content, baseline) : settingsStore.write(path, content, {
       baseline, initialize, ...(expectedInputRevision === undefined ? {} : { expectedInputRevision }),
@@ -1135,6 +1137,18 @@ async function writeSettings(
     const result = await boundedSettingsIO(request, '统一配置写入');
     assertSettingsGeneration(generation);
     validatedRead?.();
+    if (confirmMonitorUnderlay) {
+      if (!isObject(result) || typeof result.ok !== 'boolean' || typeof result.content !== 'string')
+        throw Error('监控背景图片写入回执无效');
+      if (!result.ok && result.reason === 'monitor-underlay-conflict') {
+        const current: unknown = JSON.parse(result.content);
+        if (!isObject(current)) throw Error('监控背景图片冲突回执无效');
+        assertCompatibleSchema(current);
+        verifiedVersion = null;
+        cache = normalize(current);
+        throw new MonitorUnderlayWriteConflict(cache.rtss.monitorOutput);
+      }
+    }
     if (controllerLightingWrite) {
       if (!isObject(result) || typeof result.ok !== 'boolean' || typeof result.content !== 'string')
         throw new Error('灯光配置写入回执无效');
@@ -1191,11 +1205,13 @@ async function writeSettings(
         (fanPresetWrite === 'select' || equalSettingsDocuments(next.fan.nodes, committed.fan.presetCurves?.[next.fan.preset]))
       : guardQuickApps
       ? isObject(committed.quickApps) && equalSettingsDocuments(next.quickApps.apps, committed.quickApps.apps)
-      : initialize || expectedInputRevision !== undefined || settingsDeltaCommitted(baseline, next, committed);
+      : !!confirmMonitorUnderlay || initialize || expectedInputRevision !== undefined || settingsDeltaCommitted(baseline, next, committed);
     if (!confirmedDelta) {
       throw new Error('配置写入回执未确认请求的更改');
     }
     const normalized=normalize(committed);
+    // Confirm the narrow mutation before updating either cache or stamp.
+    if (confirmMonitorUnderlay && !confirmMonitorUnderlay(normalized)) throw Error('监控背景图片保存回读不一致');
     const stamp = typeof result === 'object' ? result.stamp : undefined;
     if (typeof stamp === 'string' && /^\d{1,20}:\d{1,20}:\d{1,12}$/.test(stamp)) {
       verifiedVersion = { document: normalized, stamp };
@@ -1206,7 +1222,7 @@ async function writeSettings(
   } catch (error) {
     assertSettingsGeneration(generation);
     validatedRead?.();
-    if (!(error instanceof ControllerLightingChanged) && !(error instanceof FanPresetChanged) && !(error instanceof QuickAppListChanged) && !(error instanceof InputSettingsCommitConflict) && !(error instanceof VirtualStartProtectionActive) && !(error instanceof InputRuntimePowerSuperseded)) {
+    if (!(error instanceof MonitorUnderlayWriteConflict) && !(error instanceof ControllerLightingChanged) && !(error instanceof FanPresetChanged) && !(error instanceof QuickAppListChanged) && !(error instanceof InputSettingsCommitConflict) && !(error instanceof VirtualStartProtectionActive) && !(error instanceof InputRuntimePowerSuperseded)) {
       recoveryState = { status: 'runtime-fallback', reason: 'write-failed',
         source: cache ? 'cache' : 'defaults', persisted: recoveryState.persisted,
         message: String((error as Error)?.message || error) };
@@ -1580,7 +1596,7 @@ export async function replaceSettingsSection(section: SettingsSection, value: Js
 }
 
 function queueSettingsUpdate(mutator: (settings: UnifiedSettings) => void, options: BootPreferenceWrite,
-  fanPresetWrite?: 'select' | 'edit'): Promise<UnifiedSettings> {
+  fanPresetWrite?: 'select' | 'edit', confirmMonitorUnderlay?: (document: UnifiedSettings) => boolean): Promise<UnifiedSettings> {
   const submittedOrigin = captureBootPreferenceWrite(options);
   const generation = settingsGeneration;
   const run = writeQueue.then(async () => {
@@ -1590,6 +1606,9 @@ function queueSettingsUpdate(mutator: (settings: UnifiedSettings) => void, optio
     const path = SETTINGS_FILE;
     const next = normalize(current);
     mutator(next);
+    if (confirmMonitorUnderlay) {
+      return cache = await writeSettings(next, current, generation, path, false, undefined, undefined, false, undefined, true, false, undefined, undefined, confirmMonitorUnderlay);
+    }
     if (fanPresetWrite) {
       return cache = await writeSettings(next, current, generation, path, false, undefined, undefined, false, undefined, true, false, fanPresetWrite);
     }
@@ -1611,6 +1630,15 @@ export async function updateSettings(mutator: (settings: UnifiedSettings) => voi
 export async function updateSettingsWithReceipt<T>(mutator: (settings: UnifiedSettings) => void,
   select: (committed: UnifiedSettings) => T): Promise<T> {
   return snapshotSettingsData(select(await queueSettingsUpdate(mutator, {})));
+}
+
+export class MonitorUnderlayWriteConflict extends Error {
+  constructor(readonly monitorOutput: unknown) { super('监控背景图片设置已更改，请重新选择'); }
+}
+
+export async function updateMonitorUnderlayWithReceipt<T>(mutator: (settings: UnifiedSettings) => void,
+  select: (committed: UnifiedSettings) => T, confirm: (committed: T) => boolean): Promise<T> {
+  return snapshotSettingsData(select(await queueSettingsUpdate(mutator, {}, undefined, settings => confirm(select(settings)))));
 }
 
 export class FanPresetChanged extends Error {

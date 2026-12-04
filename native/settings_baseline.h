@@ -115,6 +115,72 @@ inline bool mergeControllerLightingWrite(const Json& disk, const Json& baseline,
     next["gamepad"]["feedback"]["lighting"][field] = std::move(value);
     return true;
 }
+inline bool mergeMonitorUnderlayWrite(const Json& disk, const Json& baseline, Json& next) {
+    const auto field = [](const Json& parent, const char* key) -> const Json& {
+        static const Json missing;
+        if (!parent.is_object()) return missing;
+        const auto found = parent.find(key);
+        return found == parent.end() ? missing : *found;
+    };
+    const auto monitor = [&](const Json& root) -> const Json& { return field(field(root, "rtss"), "monitorOutput"); };
+    const auto bank = [&](const Json& output) { return field(output, "ymccTemplate") == "A" ? "A" : "B"; };
+    const auto active = [&](const Json& output) -> const Json& {
+        const auto& flat = field(output, "ymcc");
+        return flat.is_null() ? field(field(output, "ymccTemplates"), bank(output)) : flat;
+    };
+    const auto raster = [](const Json& image) {
+        if (!image.is_string()) return false;
+        const std::string_view url = image.get_ref<const std::string&>();
+        if (url.size() > 45000 || !(url.starts_with("data:image/webp;base64,") ||
+                url.starts_with("data:image/png;base64,") || url.starts_with("data:image/jpeg;base64,"))) return false;
+        const auto data = url.substr(url.find(',') + 1);
+        const auto end = data.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+        return !data.empty() && (end == data.npos || (end != 0 && (data.substr(end) == "=" || data.substr(end) == "==")));
+    };
+    const auto custom = [&](const Json& appearance) {
+        const auto known = [](const Json& mode) {
+            return mode == "none" || mode == "tifa" || mode == "ac8-pink" || mode == "game-logo" || mode == "custom";
+        };
+        const auto& preset = field(appearance, "underlayPreset");
+        if (known(preset)) return preset == "custom";
+        const auto& legacy = field(appearance, "underlay");
+        return known(legacy) ? legacy == "custom" : raster(field(appearance, "underlayImage"));
+    };
+    const auto& live = monitor(disk);
+    const auto& prior = monitor(baseline);
+    const auto& proposed = monitor(next);
+    if (!live.is_object() || !prior.is_object() || field(live, "output") == "rtss" ||
+        field(proposed, "output") != "ymcc" || std::string_view(bank(live)) != bank(proposed)) return false;
+    for (const auto* key : {"output", "ymccCarrier", "ymccTemplate", "ymccTemplateRevision"})
+        if (field(live, key) != field(prior, key)) return false;
+    const auto* selected = bank(live);
+    if (field(field(live, "ymccTemplateResets"), selected) != field(field(prior, "ymccTemplateResets"), selected)) return false;
+    const auto& liveBanks = field(live, "ymccTemplates");
+    const auto& liveBank = field(liveBanks, selected);
+    if ((!liveBanks.is_null() && !liveBanks.is_object()) || (!liveBank.is_null() && !liveBank.is_object())) return false;
+    const auto& current = active(live);
+    const auto& incoming = active(proposed);
+    const auto& image = field(incoming, "underlayImage");
+    if (!current.is_object() || !custom(current) || field(incoming, "underlayPreset") != "custom" ||
+        field(incoming, "underlay") != "custom" || !raster(image) || image == field(current, "underlayImage")) return false;
+    for (const auto* key : {"underlayPreset", "underlay", "underlayImage"}) {
+        if (field(current, key) != field(active(prior), key) ||
+            field(liveBank, key) != field(field(field(prior, "ymccTemplates"), selected), key)) return false;
+    }
+    const auto replacement = image;
+    const auto apply = [&](Json& appearance) {
+        appearance["underlayPreset"] = "custom";
+        appearance["underlay"] = "custom";
+        appearance["underlayImage"] = replacement;
+    };
+    // Keep legacy documents in their existing shape. An absent flat appearance
+    // reads from the active bank; an absent bank reads from the flat appearance.
+    next = disk;
+    auto& target = next["rtss"]["monitorOutput"];
+    if (field(live, "ymcc").is_object()) apply(target["ymcc"]);
+    if (liveBank.is_object()) apply(target["ymccTemplates"][selected]);
+    return true;
+}
 // A preset write may change the active pair and, for edits only, one curve.
 enum class FanPresetWrite { None, Select, Edit };
 inline bool mergeFanPresetWrite(const Json& old, const Json& baseline, Json& next, FanPresetWrite scope) {

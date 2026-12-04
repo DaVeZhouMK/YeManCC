@@ -1,6 +1,6 @@
 import { admitHudDragPlacement, type HudDragPlacement } from './monitorHudDrag';
 import { deckySidebar } from './deckySidebar';
-import { readSettingsSection, saveSettingsSection, updateSettings, updateSettingsWithReceipt, loadSettings, cachedBootStartupReceiptOwner, type UnifiedSettings } from './settingsRepository';
+import { readSettingsSection, saveSettingsSection, updateSettings, updateSettingsWithReceipt, updateMonitorUnderlayWithReceipt, MonitorUnderlayWriteConflict, loadSettings, cachedBootStartupReceiptOwner, type UnifiedSettings } from './settingsRepository';
 import { captureBootPreferenceWrite, assertBootPreferenceOwner, bootStartupReceiptOwner, projectBootPreferenceExtensions, type BootStartupReceiptOwner, type BootPreferenceWrite } from './bootModeGlobalPreferences';
 import { normalizeBootStartupResult } from './bootModeModel';
 import { equalSettingsDocuments } from './settingsBaseline';
@@ -8,7 +8,7 @@ import { steamSettings, type SteamMonitorState } from './steamSettings';
 import { rtssRunning, toggleRtss, readOverlayLayout, setOverlayLayout, readRtssZoom, monitorOn } from './yeman';
 import { createMonitorOutputCoordinator, type AppliedMonitorOutput, type OutputAck, type MonitorOutputCurrent } from './monitorOutputCoordinator';
 import { normalizeMonitorOutput, switchMonitorHudTemplate, type HudTemplateId, selectableMonitorOutput, type RtssMonitorTemplate, type MonitorOutputPreferences } from './monitorHudModel';
-import { applyMonitorHudChoice, matchesMonitorHudChoice, type MonitorHudChoice } from './monitorHudModel';
+import { applyMonitorHudChoice, matchesMonitorHudChoice, monitorHudChoiceContext, MonitorUnderlayChanged, type MonitorHudChoice } from './monitorHudModel';
 export interface YmccHudOutputAdapter {
   readonly global?:boolean;
   globalFor?(preferences:MonitorOutputPreferences):Promise<boolean>;
@@ -107,13 +107,27 @@ export async function saveMonitorHudPlacement(raw:HudDragPlacement):Promise<void
 export async function saveMonitorHudChoice(context: string, choice: MonitorHudChoice,
   admit?: () => boolean): Promise<MonitorOutputPreferences> {
   let requested: MonitorOutputPreferences | undefined;
-  const committed = await updateSettingsWithReceipt(settings => {
+  let committed: MonitorOutputPreferences;
+  const mutate = (settings: UnifiedSettings) => {
     if (admit && !admit()) throw Error('监控编辑已失效，请重新选择');
     const current = settings.rtss.monitorOutput;
     requested = applyMonitorHudChoice(selectableMonitorOutput(current), context, choice);
     settings.rtss.monitorOutput = mergeMonitorPreferences(current, requested);
-  }, settings => selectableMonitorOutput(settings.rtss.monitorOutput));
-  if (!matchesMonitorHudChoice(committed, context, choice, requested)) throw Error('监控设置保存回读不一致');
+  };
+  const selected = (settings: UnifiedSettings) => selectableMonitorOutput(settings.rtss.monitorOutput);
+  const confirms = (preferences: MonitorOutputPreferences) => matchesMonitorHudChoice(preferences, context, choice, requested);
+  try {
+    committed = choice.key === 'underlayImage' ? await updateMonitorUnderlayWithReceipt(mutate, selected, confirms)
+      : await updateSettingsWithReceipt(mutate, selected);
+  } catch (error) {
+    if (error instanceof MonitorUnderlayWriteConflict) {
+      const current = selectableMonitorOutput(error.monitorOutput);
+      if (monitorHudChoiceContext(current) === context && current.ymcc.underlayPreset === 'custom')
+        throw new MonitorUnderlayChanged(current.ymcc.underlayImage ?? '');
+    }
+    throw error;
+  }
+  if (!confirms(committed)) throw Error('监控设置保存回读不一致');
   for (const listener of preferenceListeners) { try { listener(committed, { origin: 'ordinary' }); } catch {} }
   return committed;
 }

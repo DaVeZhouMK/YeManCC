@@ -72,7 +72,7 @@ const bodies=[
  slice('static bool ymSettingsHasCompatibleWriteBase(', '// Explicit-read metadata validation;'),
  slice('static json ymSettingsResetApplication(', 'static json ymSettingsRead()'),
  slice('static bool ymSettingsWriteSection(', '// Native MSI shield writes'),
- slice('static bool ymSettingsPatchSection(', '// ================================================================\n// Native monitor daemon'),
+ slice(main.includes('static bool ymSettingsPatchSectionUnlocked(')?'static bool ymSettingsPatchSectionUnlocked(':'static bool ymSettingsPatchSection(', '// ================================================================\n// Native monitor daemon'),
  cleanupReservation.code,
 ];
 const ioBodies=[
