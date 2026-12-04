@@ -15,7 +15,7 @@ const functions=['inputHostBeginBuildPersona','inputHostEndBuildPersona','inputH
   'desktopMouseGameClear','desktopMouseSteamGameLaunch','desktopMouseShellOpenLaunchPath','desktopMouseBeforeExecutableLaunch',
   'desktopMouseFinishExecutableLaunch','desktopMouseWithExecutableLaunch','desktopMouseWithSteamGameLaunch',
   'desktopMouseWantsStartupWindowFact','desktopMouseGameStartupHint','desktopMouseOfferAutomaticGame','desktopMouseSourceKnownAbsent','desktopMouseReadDeckState','desktopMouseRefreshDeckProof','desktopMouseRefreshGameProof','desktopMouseForegroundCurrent','desktopMouseCurrent','desktopMouseFocusGap','desktopMouseRebindFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot',
-  'desktopMouseSourceCurrent','desktopMouseCursorVisibility','desktopMouseWakeCursor','desktopMousePopup','desktopMouseDispatch',
+  'desktopMouseSourceCurrent','desktopMouseCursorVisibility','desktopMousePrepareCursorWake','desktopMousePopup','desktopMouseDispatch',
   'desktopMouseSilenceRemainingMs','desktopMouseActiveRemainingMs','desktopMouseDeadline','desktopMousePump'];
 const definitions=functions.map(name=>extract(text,name));
 const cursor=text.match(/^enum class DesktopCursor \{[^\r\n]+\};/m);

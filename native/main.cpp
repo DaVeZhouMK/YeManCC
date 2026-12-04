@@ -70078,7 +70078,6 @@ static bool desktopMouseSourceCurrent(const ymcc::desktopMouse::Frame& frame) {
 
 enum class DesktopCursor { Unknown, Visible, Hidden, Suppressed };
 struct DesktopCursorObservation {
-    enum class WakeResult { NotSubmitted, Failed, Sent };
     DesktopCursor state=DesktopCursor::Unknown;
     unsigned wakeRemaining=2;
     ULONGLONG confirmAt=0;
@@ -70117,11 +70116,7 @@ static DesktopCursorObservation* desktopMouseCursorVisibility(bool mayRead) {
     return &cache.observed;
 }
 
-static DesktopCursorObservation::WakeResult desktopMouseWakeCursor(POINT target,DesktopCursorObservation& observed,ULONGLONG& nextAttempt) {
-    using Result=DesktopCursorObservation::WakeResult;
-    const auto now=GetTickCount64();
-    if(now<nextAttempt)return Result::NotSubmitted;
-    nextAttempt=now+125;
+static std::optional<INPUT> desktopMousePrepareCursorWake(POINT target) {
     // A real mouse-input packet lets Windows leave touch suppression. Use the
     // center of the checked pixel's absolute bucket, including on left monitors.
     const auto normalized=[](LONG point,int origin,int span,LONG& value){
@@ -70132,12 +70127,9 @@ static DesktopCursorObservation::WakeResult desktopMouseWakeCursor(POINT target,
     };
     INPUT input{};input.type=INPUT_MOUSE;
     if(!normalized(target.x,GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_CXVIRTUALSCREEN),input.mi.dx)||
-       !normalized(target.y,GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN),input.mi.dy))return Result::NotSubmitted;
+       !normalized(target.y,GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN),input.mi.dy))return {};
     input.mi.dwFlags=MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK;
-    // Even an accepted packet does not prove the cursor is visible. Before
-    // another attempt, read visibility again on motion after the cooldown.
-    if(--observed.wakeRemaining)observed.confirmAt=nextAttempt;
-    return SendInput(1,&input,sizeof(input))==1?Result::Sent:Result::Failed;
+    return input;
 }
 
 static bool desktopMousePopup(HWND window,DWORD thread,DWORD pid) {
@@ -70313,32 +70305,38 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
     if(move){
         if(dueWake){
-            // Hit testing can overlap a popup opening without a foreground
-            // event. Recheck only a due wake; the next frame routes any menu.
-            GUITHREADINFO current{};current.cbSize=sizeof(current);
-            if(!GetGUIThreadInfo(0,&current)||current.hwndActive!=foreground||current.hwndCapture||
-               (current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE)))return deny(RouteFact::WakeRouteChanged);
+            auto input=desktopMousePrepareCursorWake(target);
+            const auto wakeRouteCurrent=[&]{
+                HWND root=nullptr;
+                if(WindowFromPoint(target)!=pointerWindow||!desktopMouseWindowPermitted(pointerWindow,c.pid,&root))return false;
+                if(c.explorer&&(root!=foreground||!desktopMouseWindowPermitted(WindowFromPoint(start),c.pid,&root)||
+                   root!=foreground||(shellDesktopWake&&GetShellWindow()!=foreground)))return false;
+                GUITHREADINFO current{};current.cbSize=sizeof(current);
+                POINT last{};
+                return GetGUIThreadInfo(0,&current)&&current.hwndActive==foreground&&!current.hwndCapture&&
+                    !(current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))&&
+                    GetCursorPos(&last)&&last.x==start.x&&last.y==start.y;
+            };
+            // Desktop and menu authority may change during coordinate preparation.
+            if(!wakeRouteCurrent())return deny(RouteFact::WakeRouteChanged);
             if(!desktopMouseCurrent())return deny(RouteFact::ContextRevoked);
-            if(!frame.fresh(GetTickCount64()))return deny(RouteFact::StaleFrame);
+            const auto submitAt=GetTickCount64();
+            if(!frame.fresh(submitAt))return deny(RouteFact::StaleFrame);
             if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
             if(cursorEpoch!=g_desktopMouseCursorEpoch.load(std::memory_order_acquire))return deny(RouteFact::WakeRouteChanged);
-            using Result=DesktopCursorObservation::WakeResult;
-            const auto wake=desktopMouseWakeCursor(target,*cursorObservation,nextWakeAt);
-            if(wake==Result::Sent){desktopMouseRecordRouteFact(RouteFact::WakeSubmitted);return 1;}
-            desktopMouseRecordRouteFact(wake==Result::Failed?RouteFact::WakeRejected:RouteFact::WakeNotSubmitted);
-            // After a refused SendInput, recheck routing before positioning.
-            // Ordinary movement and cooldown deferrals need no second query.
-            if(wake==Result::Failed){
-                current={};current.cbSize=sizeof(current);
-                POINT last{};
-                if(!GetGUIThreadInfo(0,&current)||current.hwndActive!=foreground||current.hwndCapture||
-                   (current.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))||
-                   WindowFromPoint(target)!=pointerWindow||!desktopMouseWindowPermitted(pointerWindow,c.pid)||
-                   !GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return deny(RouteFact::WakeRouteChanged);
+            nextWakeAt=submitAt+125;
+            if(input){
+                // Even a successful submission needs a fresh visibility read before retry.
+                if(--cursorObservation->wakeRemaining)cursorObservation->confirmAt=nextWakeAt;
+                if(SendInput(1,&*input,sizeof(INPUT))==1){desktopMouseRecordRouteFact(RouteFact::WakeSubmitted);return 1;}
+                desktopMouseRecordRouteFact(RouteFact::WakeRejected);
+                if(!wakeRouteCurrent())return deny(RouteFact::WakeRouteChanged);
+                if(!desktopMouseCurrent())return deny(RouteFact::ContextRevoked);
+                if(!frame.fresh(GetTickCount64()))return deny(RouteFact::StaleFrame);
+                if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
+            }else{
+                desktopMouseRecordRouteFact(RouteFact::WakeNotSubmitted);
             }
-            if(!desktopMouseCurrent())return deny(RouteFact::ContextRevoked);
-            if(!frame.fresh(GetTickCount64()))return deny(RouteFact::StaleFrame);
-            if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
         }
         if(target.x==start.x&&target.y==start.y)return 1;
         return SetCursorPos(target.x,target.y)?1:deny(RouteFact::PositionRejected);

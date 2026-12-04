@@ -166,7 +166,7 @@ static bool cursorInfoReady=true,cursorEventAtHit=false;
 static POINT cursor{-100,30},hitPoint{};
 static RECT modeledClip{-500,0,101,101};
 static bool guiReady=true,activeMissing=false,hasMonitor=true,advancingCursor=false,revokeAtHit=false,remapAtHit=false;
-static std::function<void()> onceAtHit,onceAtWake,onceAtCursorInfo;
+static std::function<void()> onceAtHit,onceAtWake,onceAtCursorInfo,onceAtMetrics;
 static unsigned moves=0,cursorReads=0,guiReads=0;
 static constexpr DWORD unsafePid=42,shellPid=43;
 static HWND shellWindow=hwnd(50),shellChildRoot=hwnd(51);
@@ -206,7 +206,10 @@ static HWND modelHit(POINT point){
 static BOOL modelSetCursor(int x,int y){cursor={x,y};++moves;return TRUE;}
 static unsigned cursorWakePackets=0,cursorWakeAttempts=0;
 static bool cursorWakeSucceeds=true;
-static int modelMetrics(int field){return field==SM_XVIRTUALSCREEN?-500:field==SM_CXVIRTUALSCREEN?601:field==SM_CYVIRTUALSCREEN?101:0;}
+static int modelMetrics(int field){
+    if(auto callback=std::exchange(onceAtMetrics,{}))callback();
+    return field==SM_XVIRTUALSCREEN?-500:field==SM_CXVIRTUALSCREEN?601:field==SM_CYVIRTUALSCREEN?101:0;
+}
 static UINT modelWake(UINT n,INPUT* input,int size){
     if(n!=1||size!=sizeof(INPUT)||input->type!=INPUT_MOUSE||
        input->mi.dwFlags!=(MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK))return 0;
@@ -992,6 +995,39 @@ int main(){
         verify(step(64)&&step(61)&&cursorWakeAttempts==before+3,"suppressed retry reads afresh and cancels if visible without a hook event");
         modeledTick=xboxFrame.tick;
         verify(deckProof(DeckState::Clear,modeledTick),"restore qualification after persistent touch suppression");
+    }
+    {
+        auto frame=xboxFrame;
+        modeledTick=6600;
+        verify(deckProof(DeckState::Clear,modeledTick),"qualify the late wake routing cases");
+        cursor={-400,30};cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+        enum Late { Game, Summon, Sleep, Menu, Hit, Source, Foreground, Stale };
+        for(const auto change:{Game,Summon,Sleep,Menu,Hit,Source,Foreground,Stale}){
+            frame.tick=modeledTick;
+            const auto pointer=cursor;
+            const auto startMoves=moves,startWakes=cursorWakeAttempts;
+            onceAtMetrics=[&]{
+                if(change==Game){auto game=noGame;game.game.pid=55;publish(game);}
+                if(change==Summon)g_desktopMouseSummonUntil=modeledTick+100;
+                if(change==Sleep)sleepCurrent=false;
+                if(change==Menu)guiFlags=GUI_INMENUMODE;
+                if(change==Hit)hit=hwnd(99);
+                if(change==Source)++g_xinputSlotIdentityEpoch;
+                if(change==Foreground)observedWindow=11;
+                if(change==Stale)modeledTick+=101;
+            };
+            verify(!desktopMouseDispatch(move,frame)&&!onceAtMetrics&&cursorWakeAttempts==startWakes&&moves==startMoves&&
+                cursor.x==pointer.x&&cursor.y==pointer.y,"late revocation during wake preparation cannot submit or position");
+            publish(noGame);g_desktopMouseSummonUntil=0;sleepCurrent=true;guiFlags=0;hit=hwnd(30);observedWindow=10;
+            if(change==Source)--g_xinputSlotIdentityEpoch;
+            modeledTick+=16;
+        }
+        frame.tick=modeledTick;
+        const auto wakes=cursorWakeAttempts;
+        verify(desktopMouseDispatch(move,frame)==1&&cursorWakeAttempts==wakes+1,
+            "revocations before submission do not spend the next valid wake attempt");
+        cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;modeledTick=xboxFrame.tick;
+        verify(deckProof(DeckState::Clear,modeledTick),"restore qualification after late wake routing cases");
     }
     verify(dispatch(key)==1&&injected.back().action==Backspace,"known shell focus receives configured keys");
     ++g_desktopMouseBoundary;
