@@ -18,14 +18,11 @@ function selectSection(id:string,event:MouseEvent){
  if(power)sendKeyFeedback('InnerTabs',event.currentTarget as HTMLElement,power);
 }
 function backToSection(event:Event){
- if(event.defaultPrevented||[...document.querySelectorAll('.dd-open,[data-gp-modal]')].some(modal=>!modal.contains(root.value)))return;
+ if(event.defaultPrevented||props.layoutVariant==='c')return;
  const focused=document.activeElement as HTMLElement|null;
  if(!root.value?.contains(focused)||focused?.closest('.settings-section-tabs'))return;
  const target=root.value.querySelector<HTMLElement>('[data-settings-section="'+selected.value+'"]');
- if(target && props.layoutVariant!=='c'){
-   event.preventDefault();
-   feedbackOnGamepadReturn(target,focusGamepadElement);
- }
+ if(feedbackOnGamepadReturn(target,focusGamepadElement))event.preventDefault();
 }
 let listening=false;
 function listen(){if(!listening){window.addEventListener('ipc:gamepad-back',backToSection);listening=true;}}

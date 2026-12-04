@@ -4,7 +4,7 @@
 import { performancePanelTarget } from './performanceNavigation';
 import { EDIT_REPEAT_BASE_MS, editRepeatInterval } from './sliderRepeat';
 import { emitNativeEvent } from '@/bridge/ipc';
-import { acceptKeyFeedbackConfirm, captureKeyFeedbackInputPresentation, captureKeyFeedbackPower, sendKeyFeedback, withKeyFeedbackInputPower } from '@/bridge/keyFeedback';
+import { acceptKeyFeedbackConfirm, captureKeyFeedbackInputPresentation, captureKeyFeedbackPower, feedbackOnGamepadFocusMove, sendKeyFeedback, withKeyFeedbackInputPower } from '@/bridge/keyFeedback';
 import { watchMouseModeState } from '@/bridge/mouseModeState';
 import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle,
   requestSharedPowerLifecycleReconcile, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
@@ -921,16 +921,7 @@ function moveGameMenuFocus(menu: HTMLElement, base: HTMLElement, dy: number): HT
 
 function playDirectionalFocusChange(previous: Element | null): void {
   const target = document.activeElement;
-  if (target === previous || !(target instanceof HTMLElement) || !target.matches(FOCUSABLE) ||
-      target.closest('[data-gp-disable-nav-sounds]')) return;
-  const power = captureKeyFeedbackPower();
-  if (!power || !isGamepadFocusCandidate(target)) return;
-  // A synchronous focus handler can change the active layer. Check the one
-  // resulting target, not the full candidate list or pre-move measurements.
-  const modal = topGamepadModal(document);
-  const menu = target.closest(GAMEPAD_DROPDOWN_MENU);
-  if (menu ? menu !== openGamepadDropdown(modal)?.menu : modal && (target === modal || !modal.contains(target))) return;
-  sendKeyFeedback('BasicNav', target, power);
+  if (target instanceof HTMLElement && target.matches(FOCUSABLE)) feedbackOnGamepadFocusMove(previous, target);
 }
 
 function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fanEditor = keepFanNodeEditorIn(modal)) {

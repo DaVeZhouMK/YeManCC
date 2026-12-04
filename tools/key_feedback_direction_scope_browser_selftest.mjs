@@ -27,7 +27,8 @@ const server = createServer((req, res) => {
   res.end(fs.readFileSync(path.join(preview, 'site', name.slice(1))));
 });
 const cases = [], errors = [];
-const sourceHashes = fingerprints(['src/gamepad/engine.ts', 'src/gamepad/controlScope.ts', 'src/components/MonitorOutputSettings.vue',
+const sourceHashes = fingerprints(['src/gamepad/engine.ts', 'src/gamepad/controlScope.ts', 'src/bridge/keyFeedback.ts',
+  'src/components/SettingsSections.vue', 'src/components/MonitorOutputSettings.vue',
   'src/components/Dropdown.vue', `${template}/build.mjs`, `${template}/entry.ts`, 'tools/key_feedback_direction_scope_browser_selftest.mjs']);
 let browser;
 try {
@@ -259,6 +260,36 @@ try {
     assert.equal(await opacity.inputValue(), opacityBefore);
     assert.equal(await writes(), priorWrites, 'Changing slider focus does not save either field');
     cases.push({ height, path: 'edit ownership cannot transfer to a different range in the same panel' });
+
+    await picture.focus();
+    assert.deepEqual(await input('back'), cue('BasicNav'));
+    assert.equal(await active(appearance), true, 'An ordinary B returns to the current section title');
+
+    await picture.focus();
+    await addCover('[data-settings-section="appearance"]');
+    const coveredBack = await input('back');
+    await cover.waitFor();
+    await uncover();
+
+    await picture.focus();
+    await addCover(null);
+    await cover.evaluate(el => { el.parentElement.hidden = true; });
+    const hiddenSounds = await input('back');
+    const editorOpen = (await modal.count()) === 1;
+    const hiddenBack = { sounds: hiddenSounds, returned: editorOpen && await active(appearance), editorOpen };
+    await uncover();
+    assert.deepEqual({ coveredBack, hiddenBack }, {
+      coveredBack: [], hiddenBack: { sounds: cue('BasicNav'), returned: true, editorOpen: true },
+    }, 'B sounds only if the section title still owns focus, and a hidden modal never claims B');
+    await picture.focus();
+    assert.deepEqual(await input('back', [2,2,10]), [], 'An old playback stamp does not stop the return');
+    assert.equal(await active(appearance), true);
+    await page.evaluate(() => window.__sectionFeedback.setSound(false));
+    await picture.focus();
+    assert.deepEqual(await input('back'), [], 'Muted B still returns to the selected section');
+    assert.equal(await active(appearance), true);
+    assert.equal(await writes(), priorWrites, 'Returning to a section never writes preferences');
+    cases.push({ height, path: 'B returns to the section once, ignoring hidden modals but never sounding under a new cover' });
     await page.close();
   }
   assert.deepEqual(errors, []);

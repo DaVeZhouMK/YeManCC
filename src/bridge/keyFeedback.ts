@@ -2,7 +2,7 @@ import { nextTick } from 'vue';
 import { emitNativeEvent } from './ipc';
 import { getSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
 import { isGamepadActivation } from '@/gamepad/activationEvidence';
-import { topGamepadModal } from '@/gamepad/controlScope';
+import { gamepadTargetInCurrentLayer, isGamepadFocusCandidate, topGamepadModal } from '@/gamepad/controlScope';
 
 export type KeyFeedbackCue = 'ShowModal' | 'HideModal' | 'ToggleOn' | 'ToggleOff' |
   'SliderUp' | 'SliderDown' | 'ChangeTabs' | 'InnerTabs' | 'DefaultOk' | 'OpenSideMenu' | 'CloseSideMenu' | 'BasicNav' | 'FailedNav';
@@ -182,13 +182,22 @@ export function sendKeyFeedback(cue: KeyFeedbackCue, target?: Element | null, or
     power: [generation, suspendSerial, notificationSequence], ...(overlay ? { overlay } : epoch ? { windowEpoch: epoch } : {}) });
 }
 
-/** Explicit B return only; callers resolve the section and defer to modal owners. */
+/** Focus callbacks may synchronously open a new layer or disable the target. */
+export function feedbackOnGamepadFocusMove(previous: Element | null, target: HTMLElement,
+  power = captureKeyFeedbackPower()): void {
+  if (!soundAllowed || !power || target === previous || (target.getRootNode() as Document | ShadowRoot).activeElement !== target ||
+      target.closest('[data-gp-disable-nav-sounds]') || !isGamepadFocusCandidate(target) || !gamepadTargetInCurrentLayer(target)) return;
+  sendKeyFeedback('BasicNav', target, power);
+}
+
+/** An explicit return is handled only when its destination owns the active layer. */
 export function feedbackOnGamepadReturn(target: HTMLElement | null, focus: (target: HTMLElement) => boolean,
-  power = captureKeyFeedbackGamepadPower()): void {
-  if (!target || target === document.activeElement) return;
-  if (focus(target) && power && !target.closest('[aria-disabled="true"], [data-gp-disable-nav-sounds]')) {
-    sendKeyFeedback('BasicNav', target, power);
-  }
+  power = captureKeyFeedbackGamepadPower()): boolean {
+  if (!target || !gamepadTargetInCurrentLayer(target) || !isGamepadFocusCandidate(target)) return false;
+  const previous = (target.getRootNode() as Document | ShadowRoot).activeElement;
+  if (target === previous) return false;
+  if (focus(target)) feedbackOnGamepadFocusMove(previous, target, power);
+  return true;
 }
 
 export function feedbackOnChange<T>(event: MouseEvent, cue: 'ChangeTabs' | 'InnerTabs' | 'DefaultOk' | 'switch', expected: T,

@@ -40,14 +40,24 @@ export function ownedDropdownMenu(trigger: HTMLElement, modal: HTMLElement | nul
   return menu?.matches(GAMEPAD_DROPDOWN_MENU) && isGamepadFocusCandidate(menu, measurements) ? menu : null;
 }
 
-export function openGamepadDropdown(modal: HTMLElement | null, measurements?: SpatialMeasurements) {
-  const active = document.activeElement;
+export function openGamepadDropdown(modal: HTMLElement | null, measurements?: SpatialMeasurements, root: Document | ShadowRoot = document) {
+  const active = root.activeElement;
   let first: { trigger: HTMLElement; menu: HTMLElement } | null = null;
-  for (const trigger of (modal ?? document).querySelectorAll<HTMLElement>(EXPANDED_TRIGGER)) {
+  for (const trigger of (modal ?? root).querySelectorAll<HTMLElement>(EXPANDED_TRIGGER)) {
     const menu = ownedDropdownMenu(trigger, modal, measurements);
     if (!menu) continue;
     if (active === trigger || menu.contains(active)) return { trigger, menu };
     first ??= { trigger, menu };
   }
   return first;
+}
+
+export function gamepadTargetInCurrentLayer(target: HTMLElement): boolean {
+  if (!target.isConnected) return false;
+  const root = target.getRootNode() as Document | ShadowRoot;
+  const modal = topGamepadModal(root);
+  const menu = target.closest(GAMEPAD_DROPDOWN_MENU);
+  if (!menu && modal && (target === modal || !modal.contains(target))) return false;
+  const openMenu = openGamepadDropdown(modal, undefined, root)?.menu ?? null;
+  return menu === openMenu && target !== menu;
 }
