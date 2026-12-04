@@ -69953,6 +69953,7 @@ struct DesktopMouseFocusIdentity {
     bool desktopOnly=false;
     ymcc::mousePolicy::Mode mode=ymcc::mousePolicy::Mode::Off;
     ymcc::mousePolicy::Context context;
+    ULONGLONG retryAfter=0;
 };
 static std::atomic<std::shared_ptr<const DesktopMouseFocusIdentity>> g_desktopMouseFocusIdentity;
 // Independent of the IPC pool: an IPC worker can be waiting for this result.
@@ -72658,13 +72659,16 @@ static ymcc::mousePolicy::Context desktopMouseObserveIdentity(std::uint64_t epoc
         pending.ymcc=true;pending.foregroundPending=false;return pending;
     }
     const auto cached=g_desktopMouseFocusIdentity.load(std::memory_order_acquire);
+    bool delayedRetry=false;
     if(cached&&cached->epoch==epoch&&cached->boundary==boundary&&cached->window==window&&cached->pid==pid&&
         cached->desktopOnly==desktopOnly&&cached->mode==mode){
-        if(!cached->context.identityKnown&&!cached->context.ymcc&&
-            (mode==Mode::Auto||g_desktopMouseFeeding.load(std::memory_order_acquire)))return pending;
-        return cached->context;
+        if(cached->context.identityKnown||cached->context.ymcc||
+            (mode!=Mode::Auto&&!g_desktopMouseFeeding.load(std::memory_order_acquire)))return cached->context;
+        // No new timer: the existing policy cadence can retry this stamp once.
+        if(!cached->retryAfter||GetTickCount64()<cached->retryAfter)return pending;
+        delayedRetry=true;
     }
-    g_mouseFocusReads.post([epoch,boundary,window,pid,desktopOnly,mode]{
+    g_mouseFocusReads.post([epoch,boundary,window,pid,desktopOnly,mode,delayedRetry,cached]{
         const auto current=[&]{
             DWORD livePid=0;
             return g_desktopMouseFocusEpoch.load(std::memory_order_acquire)==epoch&&
@@ -72673,23 +72677,27 @@ static ymcc::mousePolicy::Context desktopMouseObserveIdentity(std::uint64_t epoc
                 g_mousePolicy.current()==mode&&GetForegroundWindow()==window&&
                 GetWindowThreadProcessId(window,&livePid)&&livePid==pid;
         };
-        if(!current())return;
+        if(!current()||g_desktopMouseFocusIdentity.load(std::memory_order_acquire)!=cached)return;
         const auto matches=[&](const Context& result){
             return !result.window||(result.window==reinterpret_cast<std::uintptr_t>(window)&&result.pid==pid);
         };
         ForegroundObserver observer;
         auto context=observer.observe(false);
         if(!current()||!matches(context))return;
-        // Spend one retry in this Auto job before caching a negative receipt.
-        // The existing completion wake and pending grace cover both attempts.
-        if(mode==Mode::Auto&&!context.identityKnown&&!context.ymcc){
+        if(mode==Mode::Auto&&!delayedRetry&&!context.identityKnown&&!context.ymcc){
             auto retried=observer.observe(false);
             if(!current())return;
             if(matches(retried))context=std::move(retried);
         }
+        const ULONGLONG retryAfter=mode==Mode::Auto&&!delayedRetry&&!context.identityKnown&&!context.ymcc?
+            GetTickCount64()+1000:0;
         g_desktopMouseFocusIdentity.store(std::make_shared<const DesktopMouseFocusIdentity>(
-            DesktopMouseFocusIdentity{epoch,boundary,window,pid,desktopOnly,mode,std::move(context)}),std::memory_order_release);
-    },[]{g_mousePolicy.foregroundChanged();});
+            DesktopMouseFocusIdentity{epoch,boundary,window,pid,desktopOnly,mode,std::move(context),retryAfter}),std::memory_order_release);
+    },[]{
+        // Wake even for obsolete reads: a newer window may have lost its post
+        // to this slot. Only the actual WinEvent invalidates the focus fence.
+        g_mousePolicy.desktopProviderAvailable();
+    });
     return pending;
 }
 

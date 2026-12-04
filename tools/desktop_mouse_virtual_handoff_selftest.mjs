@@ -46,7 +46,9 @@ assert.match(extract(main,'mouseModeApplyState').code,/next->focus=focus;[\s\S]*
 assert.ok(extract(main,'focusLightRecheckOnUi').code.includes('msiNativeForegroundResumeAfterLightDecision()'));
 const observe=extract(main,'mouseModeObserveForeground').code;
 assert.match(extract(main,'mousePolicyForegroundEvent').code,/else g_mousePolicy\.foregroundChanged\(\);/);
-assert.match(extract(main,'desktopMouseObserveIdentity').code,/\},\[\]\{g_mousePolicy\.foregroundChanged\(\);\}\);/);
+const identity=main.match(/^struct DesktopMouseFocusIdentity \{[\s\S]*?^\};/m)?.[0];
+assert.ok(identity);
+const identityConsumer=extract(main,'desktopMouseObserveIdentity').code;
 assert.ok(observe.indexOf('desktopMouseRefreshGameProof(classified')<observe.indexOf('classified.desktopProofWaitUntil=now+remaining'));
 assert.ok(observe.includes('automatic&&desktopScoped&&rulesCurrent&&!classified.classificationKnown'));
 assert.ok(extract(main,'desktopMouseActiveRemainingMs').code.includes('desktopMouseGameProofRemaining('));
@@ -58,6 +60,8 @@ const results={};
 for(const [variant,flags] of [['Checked','/Od /RTC1 /MDd'],['Optimized','/O2 /MD']]){
   const dir=path.join(out,variant);fs.mkdirSync(dir,{recursive:true});
   fs.writeFileSync(path.join(dir,'desktop_mouse_virtual_handoff_consumer.inc'),consumer);
+  fs.writeFileSync(path.join(dir,'desktop_mouse_focus_identity_type.inc'),identity);
+  fs.writeFileSync(path.join(dir,'desktop_mouse_focus_identity_consumer.inc'),identityConsumer);
   const cmd=path.join(dir,'compile.cmd'),exe=path.join(dir,'test.exe');
   fs.writeFileSync(cmd,preamble+`cl /nologo /std:c++20 /utf-8 /EHsc /W4 ${flags} /I"${dir}" /I"${root}/native" /I"${root}/deps/json" "${root}/tools/desktop_mouse_virtual_handoff_selftest.cpp" /Fo"${dir}/test.obj" /Fe"${exe}"\r\nexit /b %errorlevel%\r\n`);
   const build=spawnSync('cmd.exe',['/d','/c',cmd],{cwd:dir,encoding:'utf8',windowsHide:true,timeout:90000});

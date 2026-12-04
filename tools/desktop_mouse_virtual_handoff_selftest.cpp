@@ -1030,7 +1030,10 @@ static void testRelease(bool joy,bool steam){
     need(g_desktopMouseTakeover.view().pending()&&g_desktopMouseTakeover.view().owner()!=owner.owner(),"old stop cannot admit new virtual period");
     g_desktopMouseTakeover.setOwned(false);g_inputHostLifecycleWorkQueue.clear();g_inputHostLifecycleWorkRequested=false;
 }
+#include "fixtures/desktop_mouse_focus_identity_cases.inc"
+
 int main(){try{
+    focusIdentityFixture::test();
     testColdAutoFocus();
     testJoySourceCompetition();
     testExactXusbRoot();
