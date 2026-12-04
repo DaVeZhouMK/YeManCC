@@ -2,6 +2,7 @@ const pending = new Map();
 let requestId = 1;
 let libraryPlaybackFeedbackAvailable = false, libraryPlaybackFeedbackSequence = 0, libraryPlaybackFeedback = null;
 let libraryEditorSaveFeedbackAvailable = false, libraryEditorSaveFeedbackSequence = 0, libraryEditorSaveFeedback = null;
+let libraryInteractionFeedbackAvailable = false, libraryLaunchFileFeedbackSequence = 0;
 let snapshot = { config: {}, manualOverrides: { items: {} }, library: { games: [] }, steamPlan: { items: [], summary: {} } };
 let activeTab = 'not-in-steam';
 let selectedSteamTarget = { accountId: '', steamRoot: '' };
@@ -917,15 +918,18 @@ function askConfirm(title, message, confirmLabel = '确认', options = {}) {
     const prior=confirmationCurrent(confirmReturnFocus)?confirmReturnFocus:confirmationQueue.find(confirmationCurrent);
     let target=prior?.target||(!busy.classList.contains('hidden')?busyReturnFocus:null)||document.activeElement;
     if(!prior&&target?.closest?.('#confirm-modal,#busy,#steam-add-notice-modal,#steam-commit-modal,#steam-delete-modal'))target=$('#edit-modal').classList.contains('hidden')?libraryFocusFallback():$('#edit-back-button');
-    confirmationQueue.push({title,message,confirmLabel,resolve,target,descriptor:prior?.descriptor||libraryFocusDescriptor(target),inLibrary:prior?prior.inLibrary:Boolean(target?.closest?.('#library-view')),context:captureSteamActionContext(),current:options.current,alternativeLabel:options.alternativeLabel});
+    confirmationQueue.push({title,message,confirmLabel,resolve,target,descriptor:prior?.descriptor||libraryFocusDescriptor(target),inLibrary:prior?prior.inLibrary:Boolean(target?.closest?.('#library-view')),context:captureSteamActionContext(),current:options.current,alternativeLabel:options.alternativeLabel,onUserAccept:options.onUserAccept});
     presentQueuedConfirmations();
   });
 }
-function closeConfirm(result) {
+function closeConfirm(result,userAccepted=false) {
+  if(result===true&&confirmReturnFocus?.onUserAccept&&activeWorkspaceModal()!==$('#confirm-modal'))return;
+  const fromCurrentDialog=userAccepted&&result===true&&libraryRenderAllowed()&&workspaceFeedbackTarget($('#confirm-confirm'));
   $('#confirm-modal').classList.add('hidden');const resolve=confirmResolver;confirmResolver=null;
   const owner=confirmReturnFocus;confirmReturnFocus=null;
   if(!resolve)return;
   const current=confirmationCurrent(owner);
+  if(current&&fromCurrentDialog)owner.onUserAccept?.();
   try {
     // A refreshed row has a new DOM node. Restore its current path action,
     // while a retired page/root or inactive window cannot borrow that focus.
@@ -2449,6 +2453,16 @@ function handleModalGamepadKey(event) {
   }
   if (key === 'Enter' || key === ' ') {
     const active = document.activeElement;
+    if(event.workspaceAction&&modal.id==='confirm-modal'&&active?.id==='confirm-confirm'&&confirmReturnFocus?.onUserAccept){
+      event.preventDefault();event.stopPropagation();
+      if(workspaceInputTarget(active))closeConfirm(true,true);
+      return true;
+    }
+    if(event.workspaceAction&&modal.id==='edit-launch-modal'&&active?.id==='edit-launch-main'&&editLaunchMenu?.fileState==='missing'){
+      event.preventDefault();event.stopPropagation();
+      if(workspaceInputTarget(active))void performEditLaunchFile('createLaunchFile',workspaceFeedbackTarget(active));
+      return true;
+    }
     if(event.workspaceAction&&modal.id==='edit-modal'&&active?.id==='edit-save-content'){
       event.preventDefault();event.stopPropagation();
       if(workspaceInputTarget(active))void saveEditorContent(workspaceFeedbackTarget(active));
@@ -2940,7 +2954,7 @@ function renderEditLaunchMenu(owner,result=null,message='') {
   const main=$('#edit-launch-main'),update=$('#edit-launch-update'),remove=$('#edit-launch-delete');
   main.textContent=present?'编辑':'新建';main.disabled=owner.busy||!(present||missing);
   update.disabled=owner.busy||!(present||empty);remove.disabled=owner.busy||!present;
-  if(result?.script)$('#edit-launch-script').textContent=result.script;
+  if(typeof result?.script==='string'){owner.script=result.script;$('#edit-launch-script').textContent=result.script;}
   $('#edit-launch-status').textContent=message||(present?'已有启动文件':missing?'尚无启动文件':empty?'启动文件为空':owner.fileState==='unavailable'?'启动文件不可用':'正在读取…');
 }
 function editLaunchSavePending(draft) {
@@ -2972,8 +2986,26 @@ async function openEditLaunchMenu() {
     }
   }catch(error){owner.busy=false;renderEditLaunchMenu(owner,null,error.message);}
 }
-async function performEditLaunchFile(command) {
-  const owner=editLaunchMenu;if(!owner||owner.busy)return;
+function libraryInteractionMessage(command,args={}) {
+  if(!libraryInteractionFeedbackAvailable)return false;
+  try{window.chrome.webview.postMessage({id:0,command,arguments:args});return true;}catch{return false;}
+}
+function beginLaunchFileFeedback(owner) {
+  if(!editLaunchMenuCurrent(owner)||!libraryRenderAllowed()||!owner.script||!libraryInteractionFeedbackAvailable)return;
+  const sequence=++libraryLaunchFileFeedbackSequence;
+  if(libraryInteractionMessage('libraryLaunchFileFeedback',{sequence,committed:false}))owner.feedback=sequence;
+}
+function finishLaunchFileFeedback(owner,command,result,expectedScript) {
+  const sequence=owner.feedback;owner.feedback=null;
+  if(!sequence||!libraryRenderAllowed()||activeWorkspaceModal()!==$('#edit-launch-modal')||
+     !expectedScript||normalizedUiPath(result?.script)!==normalizedUiPath(expectedScript)||result?.unchanged===true)return;
+  const changed=command==='updateLaunchFile' ? result?.updated===true&&result.fileState==='present'&&typeof result.backup==='string'&&result.backup.length>0
+    : command==='createLaunchFile' ? result?.created===true&&result.fileState==='present'
+    : command==='deleteLaunchFile'&&result?.deleted===true&&result.fileState==='missing';
+  if(changed)libraryInteractionMessage('libraryLaunchFileFeedback',{sequence,committed:true});
+}
+async function performEditLaunchFile(command,withFeedback=false) {
+  const owner=editLaunchMenu;if(!owner||owner.busy||owner.awaiting||activeWorkspaceModal()!==$('#edit-launch-modal'))return;
   const current=()=>editLaunchMenuCurrent(owner);
   const ensureCurrent=()=>{
     if(current())return true;
@@ -2983,24 +3015,35 @@ async function performEditLaunchFile(command) {
   if(!ensureCurrent())return;
   if(command==='editLaunchFile'&&owner.fileState!=='present')return;
   if(command==='createLaunchFile'&&owner.fileState!=='missing')return;
-  let confirmed=true;
-  if(command==='deleteLaunchFile'){
-    if(owner.fileState!=='present')return;
-    confirmed=await askConfirm('删除启动文件 VBS','只删除本游戏的 StartGame.vbs。Steam 卡片仍在引用时不会删除。','删除',{current});
-  }else if(command==='updateLaunchFile'){
-    if(!['present','empty'].includes(owner.fileState))return;
-    confirmed=await askConfirm('更新启动文件 VBS','按已保存的配置重新生成 StartGame.vbs，手动编辑过的内容将替换并保留备份。引用此文件的 Steam 卡片下次启动将使用新脚本。','更新',{current});
+  const updating=command==='updateLaunchFile',deleting=command==='deleteLaunchFile',creating=command==='createLaunchFile';
+  const script=owner.script;
+  if(updating||deleting){
+    if(deleting?owner.fileState!=='present':!['present','empty'].includes(owner.fileState))return;
+    owner.awaiting=true;
+    let accepted;
+    try{
+      const options={current,onUserAccept:()=>beginLaunchFileFeedback(owner)};
+      accepted=deleting
+        ? await askConfirm('删除启动文件 VBS','只删除本游戏的 StartGame.vbs。Steam 卡片仍在引用时不会删除。','删除',options)
+        : await askConfirm('更新启动文件 VBS','按已保存的配置重新生成 StartGame.vbs，手动编辑过的内容将替换并保留备份。引用此文件的 Steam 卡片下次启动将使用新脚本。','更新',options);
+    }finally{owner.awaiting=false;}
+    if(!ensureCurrent()||!accepted||owner.busy)return;
   }
-  if(!ensureCurrent())return;
-  if(!confirmed||owner.busy)return;
   const args={...owner.args};
-  if(command==='createLaunchFile'||command==='updateLaunchFile')args.configuration=editorLaunchConfiguration(owner.draft.game);
+  if(creating||updating||deleting){
+    if(script)args.expectedScript=script;
+    args.editorExpectedLaunch=owner.draft.original.override?.launchConfiguration??null;
+  }
+  if(creating||updating)args.configuration=editorLaunchConfiguration(owner.draft.game);
+  if(creating&&withFeedback)beginLaunchFileFeedback(owner);
   owner.busy=true;renderEditLaunchMenu(owner,null,'正在处理…');
   try{
     const result=await invoke(command,args);
     if(!ensureCurrent())return;
+    finishLaunchFileFeedback(owner,command,result,script);
     owner.busy=false;renderEditLaunchMenu(owner,result,result?.updated?'已更新启动文件。旧文件备份：'+result.backup:result?.unchanged?'启动文件已是当前配置。':result?.created?'已生成启动文件。':result?.deleted?'已删除启动文件。':command==='editLaunchFile'?'已交给文本编辑器。':'已沿用已有文件，未覆盖。');
   }catch(error){
+    owner.feedback=null;
     if(!ensureCurrent())return;
     let state,message=error?.message||String(error);
     // The file may have changed after the menu opened. Recheck once without repeating the action.
@@ -3031,7 +3074,7 @@ $('#edit-launch-pick').addEventListener('click',async()=>{
   }catch(error){if(epoch===editPresentationEpoch)editLaunchFeedback(error.message);}
 });
 $('#edit-launch-open').addEventListener('click',openEditLaunchMenu);
-$('#edit-launch-main').addEventListener('click',()=>performEditLaunchFile(editLaunchMenu?.fileState==='present'?'editLaunchFile':'createLaunchFile'));
+$('#edit-launch-main').addEventListener('click',event=>performEditLaunchFile(editLaunchMenu?.fileState==='present'?'editLaunchFile':'createLaunchFile',workspaceTouchFeedback(event,event.currentTarget)));
 $('#edit-launch-update').addEventListener('click',()=>performEditLaunchFile('updateLaunchFile'));
 $('#edit-launch-delete').addEventListener('click',()=>performEditLaunchFile('deleteLaunchFile'));
 for(const id of ['edit-launch-close','edit-launch-cancel'])$('#'+id).addEventListener('click',()=>closeEditLaunchMenu());
@@ -4455,8 +4498,8 @@ $('#back-entry-button').addEventListener('click', () => { closeEdit(); invoke('c
 $('#refresh-artwork-button').addEventListener('click', startNonBlockingRefresh);
 $('#page-select-all').addEventListener('click', () => setPageSelection('all'));
 $('#page-invert-selection').addEventListener('click', () => setPageSelection('invert'));
-$('#directory-settings-toggle').addEventListener('click', () => { if(librarySidebarState()){librarySidebarPage('sources');return;}const panel = $('#directory-settings-panel'); if (!panel) return; const open = panel.classList.toggle('hidden') === false; if (open) closeLibraryMenuPanels('directory-settings-panel'); $('#directory-settings-toggle').setAttribute('aria-expanded', String(open)); });
-$('#manual-game-settings-toggle').addEventListener('click', () => { if(librarySidebarState()){librarySidebarPage('manual');return;}const panel = $('#manual-game-panel'); if (!panel) return; const open = panel.classList.toggle('hidden') === false; if (open) closeLibraryMenuPanels('manual-game-panel'); $('#manual-game-settings-toggle').setAttribute('aria-expanded', String(open)); });
+$('#directory-settings-toggle').addEventListener('click', event => { if(librarySidebarState()){librarySidebarPageClick('sources',event,event.currentTarget);return;}const panel = $('#directory-settings-panel'); if (!panel) return; const open = panel.classList.toggle('hidden') === false; if (open) closeLibraryMenuPanels('directory-settings-panel'); $('#directory-settings-toggle').setAttribute('aria-expanded', String(open)); });
+$('#manual-game-settings-toggle').addEventListener('click', event => { if(librarySidebarState()){librarySidebarPageClick('manual',event,event.currentTarget);return;}const panel = $('#manual-game-panel'); if (!panel) return; const open = panel.classList.toggle('hidden') === false; if (open) closeLibraryMenuPanels('manual-game-panel'); $('#manual-game-settings-toggle').setAttribute('aria-expanded', String(open)); });
 async function pickAndAddLibraryPath(command, addCommand, busyTitle, busyDetail, successMessage) {
   if (libraryPathPickerOwner && steamActionContextCurrent(libraryPathPickerOwner)) return;
   const context = captureSteamActionContext();libraryPathPickerOwner = context;
@@ -4787,7 +4830,7 @@ async function requestEditorSteamRemoval() {
   finally { editorSteamRemovalRequest=null; }
 }
 $('#edit-remove-from-steam').addEventListener('click',requestEditorSteamRemoval);
-$('#confirm-cancel').addEventListener('click', () => closeConfirm(false)); $('#confirm-confirm').addEventListener('click', () => closeConfirm(true)); $('#confirm-close').addEventListener('click', () => closeConfirm(false));
+$('#confirm-cancel').addEventListener('click', () => closeConfirm(false)); $('#confirm-confirm').addEventListener('click', event => closeConfirm(true,Boolean(confirmReturnFocus?.onUserAccept)&&workspaceTouchFeedback(event,event.currentTarget))); $('#confirm-close').addEventListener('click', () => closeConfirm(false));
 $('#confirm-alternative').addEventListener('click', () => { if (confirmReturnFocus?.alternativeLabel) closeConfirm('alternative'); });
 function routeWorkspaceKey(event) {
   // Native form controls must keep Enter/Space/arrows for text entry,
@@ -4882,6 +4925,9 @@ const workspaceDismissControls = new Set([
 ]);
 function workspaceFeedbackTarget(target) {
   return workspaceInputTarget(target) && !target.closest('[data-key-feedback-silent]');
+}
+function workspaceTouchFeedback(event,target) {
+  return event.isTrusted&&event.pointerType==='touch'&&workspaceFeedbackTarget(target);
 }
 function workspaceDraftDropdownValue(select) {
   if (!editDraft || !selectedActionGame) return undefined;
@@ -5059,11 +5105,15 @@ function resumeSilentRefresh(){
   else if(silentRenderPending)renderSilentSnapshot();
 }
 window.addEventListener('focus',resumeSilentRefresh);
-document.addEventListener('visibilitychange',()=>{if(document.hidden){libraryPlaybackFeedback=null;libraryEditorSaveFeedback=null;suspendCardOperationState();cancelEditReturnFocus();}resumeSilentRefresh();});
-document.addEventListener('focusin',()=>{if(libraryEditorSaveFeedback&&!editorSaveFeedbackCurrent())libraryEditorSaveFeedback=null;});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){libraryPlaybackFeedback=null;libraryEditorSaveFeedback=null;if(editLaunchMenu)editLaunchMenu.feedback=null;suspendCardOperationState();cancelEditReturnFocus();}resumeSilentRefresh();});
+document.addEventListener('focusin',()=>{
+  if(libraryEditorSaveFeedback&&!editorSaveFeedbackCurrent())libraryEditorSaveFeedback=null;
+  if(editLaunchMenu?.busy&&editLaunchMenu.feedback&&activeWorkspaceModal()!==$('#edit-launch-modal'))editLaunchMenu.feedback=null;
+});
 window.addEventListener('blur',()=>{
   libraryPlaybackFeedback=null;
   libraryEditorSaveFeedback=null;
+  if(editLaunchMenu)editLaunchMenu.feedback=null;
   syncLibraryAnimationActivity();
   syncEditorSearchActivity();
   suspendCardOperationState();cancelEditReturnFocus();
@@ -5073,6 +5123,7 @@ window.addEventListener('blur',()=>{
 window.addEventListener('pagehide',()=>{
   libraryPlaybackFeedback=null;
   libraryEditorSaveFeedback=null;
+  if(editLaunchMenu)editLaunchMenu.feedback=null;
   suspendCardOperationState();cancelEditReturnFocus();
   silentRefreshClosed=true;++silentRefreshEpoch;silentRefreshPending=true;
   cancelPendingConfirmations();
@@ -5098,6 +5149,10 @@ window.chrome.webview.addEventListener('message', event => {
   }
   if (message.kind==='event'&&message.event==='library-editor-save-feedback') {
     libraryEditorSaveFeedbackAvailable=true;
+    return;
+  }
+  if(message.kind==='event'&&message.event==='library-interaction-feedback'){
+    libraryInteractionFeedbackAvailable=true;
     return;
   }
   if (message.kind === 'response') {
@@ -6071,6 +6126,13 @@ function librarySidebarPage(page='library',restore=true){
  syncLibrarySidebarDock();
  if(restore){const target=page==='library'?$('#'+(previous==='sources'?'directory-settings-toggle':'manual-game-settings-toggle')):page==='sources'?$('#pick-root-button'):$('#pick-game-button');focusWorkspaceElement(target);}
 }
+function librarySidebarPageClick(page,event,target,restore=true){
+ const previous=librarySidebarState()?.page;
+ if(activeWorkspaceModal()||workspaceDropdownCurrent(openWorkspaceDropdownState)||!workspaceInputTarget(target))return;
+ const touch=previous!==page&&libraryRenderAllowed()&&workspaceTouchFeedback(event,target);
+ librarySidebarPage(page,restore);
+ if(touch&&librarySidebarState()?.page===page)libraryInteractionMessage('libraryManagementFeedback');
+}
 function syncLibrarySidebarDock(){
  const state=librarySidebarState();if(!state)return;
  const management=state.page!=='library';$('#library-dock-select').classList.toggle('hidden',management);$('#library-dock-edit').classList.toggle('hidden',management);
@@ -6164,12 +6226,12 @@ function installLibrarySidebar(){
  search.addEventListener('input',event=>{root._sidebarState.query=event.target.value.trim().toLocaleLowerCase();renderLibrary();});
  search.addEventListener('keydown',event=>{if(event.key==='Enter'&&search.readOnly)return;if(event.key==='ArrowDown'||event.key==='Enter'){event.preventDefault();event.stopPropagation();focusWorkspaceElement(libraryCards()[0]);}});
  tools.querySelectorAll('[data-library-density]').forEach(button=>button.addEventListener('click',()=>{const density=button.dataset.libraryDensity;root._sidebarState.density=density;root.dataset.libraryDensity=density;tools.querySelectorAll('[data-library-density]').forEach(item=>{item.classList.toggle('active',item===button);item.setAttribute('aria-pressed',String(item===button));});fitLibrarySidebarCards();}));
- $('#library-management-back').addEventListener('click',()=>librarySidebarPage());
+ $('#library-management-back').addEventListener('click',event=>librarySidebarPageClick('library',event,event.currentTarget));
  $('#library-dock-select').addEventListener('click',()=>{const game=librarySidebarCurrentGame();if(game)toggleGameSelection(game,true);});
  $('#library-dock-edit').addEventListener('click',()=>{const game=librarySidebarCurrentGame();if(game)openEdit(game);});
- $('#library-dock-back').addEventListener('click',()=>{if(root._sidebarState.page!=='library')librarySidebarPage();else focusWorkspaceElement(aside.querySelector('.page-tab.active'));});
+ $('#library-dock-back').addEventListener('click',event=>{if(root._sidebarState.page!=='library')librarySidebarPageClick('library',event,event.currentTarget);else focusWorkspaceElement(aside.querySelector('.page-tab.active'));});
  root.addEventListener('focusin',event=>{const card=event.target.closest('.game-card');if(card){root._sidebarState.lastCard=card.dataset.directory;syncLibrarySidebarDock();}});
- tabs.addEventListener('click',event=>{if(event.target.closest('.page-tab')&&root._sidebarState.page!=='library')librarySidebarPage('library',false);});
+ tabs.addEventListener('click',event=>{const tab=event.target.closest('.page-tab');if(tab&&root._sidebarState.page!=='library')librarySidebarPageClick('library',event,tab,false);});
  const observer=new ResizeObserver(()=>fitLibrarySidebarCards());observer.observe(scroll);
  window.addEventListener('pagehide',()=>observer.disconnect(),{once:true});
  syncLibrarySidebar();

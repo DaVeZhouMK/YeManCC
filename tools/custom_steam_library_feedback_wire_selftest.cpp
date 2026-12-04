@@ -49,18 +49,19 @@ void execute(std::wstring script) {
     until([&]{return done;},"script timeout");
     check(SUCCEEDED(result),"script failed or missed capability event");
 }
-void post(uint64_t sequence,bool committed,bool editor=false) {
-    const std::wstring command=editor?L"libraryEditorSaveFeedback":L"libraryPlaybackFeedback";
+void post(uint64_t sequence,bool committed,Action action=Action::Playback) {
+    const std::wstring command=action==Action::LaunchFile?L"libraryLaunchFileFeedback":
+        action==Action::EditorSave?L"libraryEditorSaveFeedback":L"libraryPlaybackFeedback";
     execute(L"window.fixtureReady === true && (chrome.webview.postMessage({id:0,command:'"+command+L"',arguments:{sequence:"+
         std::to_wstring(sequence)+L",committed:"+(committed?L"true":L"false")+L"}}),true)");
 }
-void begin(uint64_t sequence,bool editor=false) {
-    post(sequence,false,editor);
+void begin(uint64_t sequence,Action action=Action::Playback) {
+    post(sequence,false,action);
     until([&]{return g_libraryPlaybackFeedbackTicket.sequence==sequence;},"start receipt missing");
-    check(g_libraryPlaybackFeedbackTicket.action==(editor?Action::EditorSave:Action::Playback),"wrong receipt family");
+    check(g_libraryPlaybackFeedbackTicket.action==action,"wrong receipt family");
 }
-void finish(uint64_t sequence,bool editor=false) {
-    post(sequence,true,editor);
+void finish(uint64_t sequence,Action action=Action::Playback) {
+    post(sequence,true,action);
     until([]{return !g_libraryPlaybackFeedbackTicket.sequence;},"finish did not consume child receipt");
 }
 void checkEditorWrites(const fs::path& root) {
@@ -97,6 +98,38 @@ void checkEditorWrites(const fs::path& root) {
     check(partial&&readJson(file,json::object()).at("items").at(key).at("name")=="Partial name","partial failure claimed success or changed retained-write semantics");
     std::cout<<"EDITOR_SAVE_NATIVE_WRITES_OK\n";
 }
+void checkLaunchFileWrites(const fs::path& root) {
+    const auto game=root/L"game.exe", script=root/L"StartGame.vbs";
+    const auto file=g_dataRoot/L"config"/L"manual-overrides.json";
+    const auto key=toUtf8(normalizedPathKey(game));
+    auto document=readJson(file,json::object());
+    const json config={{"mode","auto"},{"source",""},{"workingDirectory",""},{"command",""}};
+    document["items"][key]["launchConfiguration"]=config;
+    writeJsonWithLocalBackup(file,document,false);
+    json args={{"gameDirectory",toUtf8(root.wstring())},{"executable",toUtf8(game.wstring())},
+        {"expectedScript",toUtf8(script.wstring())},{"editorExpectedLaunch",config},{"configuration",config}};
+    const json accounts={{"steamStatus","not-installed"},{"installed",false},{"accounts",json::array()}};
+    const auto run=[&](const char* verb,const json& input){return workspaceLaunchFileActionWithAccounts(verb,input,accounts);};
+    const auto created=run("createLaunchFile",args);
+    const auto bytes=readText(script,256*1024,true);
+    check(created.value("created",false)&&created.value("fileState","")=="present"&&!bytes.empty(),"VBS creation did not report actual bytes");
+    check(!run("createLaunchFile",args).contains("created"),"existing VBS was reported created");
+    const auto unchanged=run("updateLaunchFile",args);
+    check(unchanged.value("unchanged",false)&&!unchanged.contains("updated")&&!unchanged.contains("backup"),"same VBS reported an update");
+    const std::string edited="' original user VBS\r\n";
+    std::ofstream(script,std::ios::binary)<<edited;
+    const auto updated=run("updateLaunchFile",args);
+    check(updated.value("updated",false)&&readText(script,256*1024,true)==bytes&&
+        readText(fs::path(toWide(updated.at("backup").get<std::string>())),256*1024,true)==edited,"VBS exact update or backup not confirmed");
+    for(const auto* field:{"editorExpectedLaunch","expectedScript"}){
+        auto stale=args;
+        stale[field]=field==std::string_view("expectedScript")?json(toUtf8((root/L"other.vbs").wstring())):json(nullptr);
+        bool rejected=false;try{(void)run("updateLaunchFile",stale);}
+        catch(const std::runtime_error& error){rejected=std::string_view(error.what()).find("已变化")!=std::string_view::npos;}
+        check(rejected&&readText(script,256*1024,true)==bytes,"stale VBS config or script path escaped rejection");
+    }
+    std::cout<<"LAUNCH_FILE_NATIVE_WRITES_OK\n";
+}
 int child(const fs::path& root,DWORD parent) {
     check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"CoInitializeEx");
     g_launchOptions.inputOwner=L"parent";g_launchOptions.integration=L"YeManCC";
@@ -130,7 +163,7 @@ int child(const fs::path& root,DWORD parent) {
         navigateWorkspaceDocument();
         until([&]{return g_libraryFeedbackDocument&&g_libraryFeedbackDocument!=previous;},"navigation timeout");
         fixtureForeground=window;
-        execute(L"window.fixtureReady === true && window.fixtureEditorReady === true");
+        execute(L"window.fixtureReady === true && window.fixtureEditorReady === true && window.fixtureInteractionReady === true");
     };
     load();
     begin(1);finish(1);post(1,true);              // replay
@@ -145,10 +178,17 @@ int child(const fs::path& root,DWORD parent) {
     fixtureForeground=nullptr;post(7,false);post(7,true);
     check(!g_libraryPlaybackFeedbackTicket.sequence,"background began a receipt");
     fixtureForeground=window;
-    begin(8,true);post(8,true);finish(8,true);post(8,true); // wrong family, success, then replay
-    begin(9,true);begin(10,true);post(9,true,true);finish(10,true); // superseded begin
-    begin(11,true);finish(11,true); // policy retired in the parent
+    begin(8,Action::EditorSave);post(8,true);finish(8,Action::EditorSave);post(8,true); // wrong family, then replay
+    begin(9,Action::EditorSave);begin(10,Action::EditorSave);post(9,true,Action::EditorSave);finish(10,Action::EditorSave);
+    begin(11,Action::EditorSave);finish(11,Action::EditorSave); // policy retired in the parent
+    const auto local=L"(chrome.webview.postMessage({id:0,command:'libraryManagementFeedback'}),true)";
+    execute(local);
+    begin(12,Action::LaunchFile);post(12,true,Action::EditorSave);finish(12,Action::LaunchFile);
+    begin(13,Action::LaunchFile);finish(13,Action::LaunchFile); // power retired in the parent
+    fixtureForeground=nullptr;execute(local);post(14,false,Action::LaunchFile);
+    check(!g_libraryPlaybackFeedbackTicket.sequence,"background began a launch receipt");
     checkEditorWrites(root);
+    checkLaunchFileWrites(root);
     fixtureForeground=nullptr;
     check(!IsWindowVisible(window),"fixture stole focus or showed a window");
     g_controller->Close();g_webview.Reset();g_controller.Reset();g_webviewEnvironment.Reset();
@@ -159,11 +199,14 @@ int child(const fs::path& root,DWORD parent) {
 
 Pending grants(true);
 Pending editorGrants(Action::EditorSave);
+Pending launchGrants(Action::LaunchFile);
 std::vector<uint64_t> reached,accepted;
 std::vector<uint64_t> editorReached,editorAccepted;
+std::vector<uint64_t> launchReached,launchAccepted;
 DWORD childPid{};
 uint64_t starts{};
 uint64_t editorStarts{};
+uint64_t launchStarts{}, managementResults{};
 Scope parentScope{};
 
 LRESULT CALLBACK receive(HWND window,UINT msg,WPARAM w,LPARAM l) {
@@ -173,23 +216,31 @@ LRESULT CALLBACK receive(HWND window,UINT msg,WPARAM w,LPARAM l) {
     DWORD pid=0;GetWindowThreadProcessId(source,&pid);
     if(pid!=childPid||!data||!data->lpData)return FALSE;
     const bool editor=data->dwData==editorSaveBeginTag||data->dwData==editorSaveResultTag;
-    if((data->dwData==playbackBeginTag||data->dwData==editorSaveBeginTag)&&data->cbData==sizeof(Request)) {
+    const bool launch=data->dwData==launchFileBeginTag||data->dwData==launchFileResultTag;
+    if(data->dwData==localActionTag&&data->cbData==sizeof(Request)){
         Request request{};
         std::memcpy(&request,data->lpData,sizeof(request));
-        if(request.id||request.reserved||request.action!=(editor?Action::EditorSave:Action::Playback))return FALSE;
+        if(request.id||request.reserved||request.action!=Action::ManagementPage||cue(request.action,Result::Section)!=L"InnerTabs")return FALSE;
+        ++managementResults;return TRUE;
+    }
+    if((data->dwData==playbackBeginTag||data->dwData==editorSaveBeginTag||data->dwData==launchFileBeginTag)&&data->cbData==sizeof(Request)) {
+        Request request{};
+        std::memcpy(&request,data->lpData,sizeof(request));
+        if(request.id||request.reserved||request.action!=(launch?Action::LaunchFile:editor?Action::EditorSave:Action::Playback))return FALSE;
         parentScope.child=reinterpret_cast<uintptr_t>(source);parentScope.pid=pid;
-        const auto grant=(editor?editorGrants:grants).issue(request.action,parentScope,GetTickCount64());
+        const auto grant=(launch?launchGrants:editor?editorGrants:grants).issue(request.action,parentScope,GetTickCount64());
+        if(launch){if(++launchStarts==2)++parentScope.power.suspendSerial;return static_cast<LRESULT>(grant.id);}
         if(editor){if(++editorStarts==4)++parentScope.policy;return static_cast<LRESULT>(grant.id);}
         if(++starts==3)++parentScope.power.suspendSerial;
         if(starts==4)++parentScope.policy;
         return static_cast<LRESULT>(grant.id);
     }
-    if((data->dwData==playbackResultTag||data->dwData==editorSaveResultTag)&&data->cbData==sizeof(Receipt)&&reinterpret_cast<uintptr_t>(source)==parentScope.child) {
+    if((data->dwData==playbackResultTag||data->dwData==editorSaveResultTag||data->dwData==launchFileResultTag)&&data->cbData==sizeof(Receipt)&&reinterpret_cast<uintptr_t>(source)==parentScope.child) {
         Receipt receipt{};
         std::memcpy(&receipt,data->lpData,sizeof(receipt));
-        (editor?editorReached:reached).push_back(receipt.id);
-        if((editor?editorGrants:grants).take(receipt,parentScope,GetTickCount64()).cue==L"DefaultOk"){
-            (editor?editorAccepted:accepted).push_back(receipt.id);return TRUE;
+        (launch?launchReached:editor?editorReached:reached).push_back(receipt.id);
+        if((launch?launchGrants:editor?editorGrants:grants).take(receipt,parentScope,GetTickCount64()).cue==L"DefaultOk"){
+            (launch?launchAccepted:editor?editorAccepted:accepted).push_back(receipt.id);return TRUE;
         }
     }
     return FALSE;
@@ -205,10 +256,12 @@ int parent(const fs::path& root) {
     std::ofstream(custom_steam_library::workspaceUiPath(root)/L"index.html")<<
         "<!doctype html><meta charset=utf-8><script>chrome.webview.addEventListener('message',e=>{"
         "if(e.data.event==='library-playback-feedback')window.fixtureReady=true;"
-        "if(e.data.event==='library-editor-save-feedback')window.fixtureEditorReady=true;});</script>";
+        "if(e.data.event==='library-editor-save-feedback')window.fixtureEditorReady=true;"
+        "if(e.data.event==='library-interaction-feedback')window.fixtureInteractionReady=true;});</script>";
     const auto window=createHiddenWindow(L"QQ",receive);
     check(SetPropW(window,playbackCapability,reinterpret_cast<HANDLE>(1))!=FALSE,"advertise parent capability");
     check(SetPropW(window,editorSaveCapability,reinterpret_cast<HANDLE>(1))!=FALSE,"advertise editor capability");
+    check(SetPropW(window,interactionCapability,reinterpret_cast<HANDLE>(1))!=FALSE,"advertise interaction capability");
     parentScope.policy=1;parentScope.power.generation=1;
     parentScope.power.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
     wchar_t binary[MAX_PATH]{};
@@ -230,10 +283,13 @@ int parent(const fs::path& root) {
     until([&]{return WaitForSingleObject(childProcess.value,0)==WAIT_OBJECT_0;},"child did not exit",35000);
     DWORD exit=1;GetExitCodeProcess(childProcess.value,&exit);
     std::cout<<json{{"childExit",exit},{"starts",starts},{"reached",reached},{"accepted",accepted},
-        {"editorStarts",editorStarts},{"editorReached",editorReached},{"editorAccepted",editorAccepted}}.dump()<<'\n';
+        {"editorStarts",editorStarts},{"editorReached",editorReached},{"editorAccepted",editorAccepted},
+        {"launchStarts",launchStarts},{"launchReached",launchReached},{"launchAccepted",launchAccepted},{"managementResults",managementResults}}.dump()<<'\n';
     check(exit==0,"child failed; see child-failure.txt");
     check(starts==6&&reached==std::vector<uint64_t>{1,3,4,6}&&accepted==std::vector<uint64_t>{1,6},"unexpected wire receipt sequence");
     check(editorStarts==4&&editorReached==std::vector<uint64_t>{1,3,4}&&editorAccepted==std::vector<uint64_t>{1,3},"invalid editor receipt sequence");
+    check(launchStarts==2&&launchReached==std::vector<uint64_t>{1,2}&&launchAccepted==std::vector<uint64_t>{1}&&managementResults==1,
+        "invalid launch or local feedback sequence");
     DestroyWindow(window);
     until([&]{JOBOBJECT_BASIC_ACCOUNTING_INFORMATION stats{};return QueryInformationJobObject(job.value,JobObjectBasicAccountingInformation,&stats,sizeof(stats),nullptr)&&!stats.ActiveProcesses;},"fixture left a WebView process",10000);
     std::cout<<"PLAYBACK_FEEDBACK_NATIVE_WIRE_OK\n";

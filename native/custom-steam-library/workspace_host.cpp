@@ -5366,6 +5366,16 @@ static json workspaceLaunchFileActionWithAccounts(const std::string& command,con
     const auto configurations=workspaceLaunch::indexSavedLaunchConfigurations(document,toWide);
     const auto previous=configurations.find(pathKey);
     auto saved=previous!=configurations.end()&&previous->second.value.is_object()?previous->second.value:defaults;
+    const bool scriptMutation=command=="createLaunchFile"||command=="updateLaunchFile"||command=="deleteLaunchFile";
+    if(scriptMutation&&arguments.contains("expectedScript")){
+        const auto expected=toWide(jsonStringOr(arguments,"expectedScript"));
+        if(!workspaceLaunch::absolutePath(fs::path(expected))||!workspaceLaunch::samePath(script,fs::path(expected)))
+            throw std::runtime_error("启动文件路径已变化，请重新打开菜单后再操作");
+    }
+    if(scriptMutation&&arguments.contains("editorExpectedLaunch")){
+        const auto current=previous==configurations.end()?json(nullptr):previous->second.value;
+        if(arguments["editorExpectedLaunch"]!=current)throw std::runtime_error("启动配置已变化，请重新打开编辑后再操作");
+    }
     auto state=[&] {
         const bool present=workspaceLaunch::usableWrapper(script);
         return json{{"configuration",saved},{"script",toUtf8(script.wstring())},
@@ -10414,7 +10424,24 @@ struct LibrarySaveFeedbackTicket {
 };
 static LibrarySaveFeedbackTicket g_libraryPlaybackFeedbackTicket;
 
-static void handleLibrarySaveFeedback(const json& arguments,uint64_t binding,bool editorSave) {
+static bool libraryFeedbackDocumentCurrent(HWND window,uint64_t binding) {
+    return libraryFeedbackCurrent(window)&&g_libraryFeedbackDocument&&g_libraryFeedbackDocument==g_webviewExpectedNavigationId.load()&&
+        g_webviewMainDocumentReady.load()&&binding==g_webviewBindingEpoch.load();
+}
+
+static void handleLibraryManagementFeedback(uint64_t binding) {
+    using namespace ymcc::libraryfeedback;
+    const auto window=g_window.load();
+    if(!libraryFeedbackDocumentCurrent(window,binding))return;
+    const auto parent=librarySaveFeedbackParent(interactionCapability);
+    if(!parent)return;
+    Request request{0,Action::ManagementPage};
+    COPYDATASTRUCT data{localActionTag,sizeof(request),&request};
+    DWORD_PTR ignored=0;
+    (void)SendMessageTimeoutW(parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ignored);
+}
+
+static void handleLibrarySaveFeedback(const json& arguments,uint64_t binding,ymcc::libraryfeedback::Action action) {
     using namespace ymcc::libraryfeedback;
     if(!arguments.is_object()||!arguments.contains("sequence")||!arguments["sequence"].is_number_unsigned()||
        !arguments.contains("committed")||!arguments["committed"].is_boolean())return;
@@ -10424,17 +10451,16 @@ static void handleLibrarySaveFeedback(const json& arguments,uint64_t binding,boo
     const auto document=g_libraryFeedbackDocument;
     const auto focus=g_libraryFeedbackFocusEpoch;
     const auto now=GetTickCount64();
-    const auto action=editorSave?Action::EditorSave:Action::Playback;
-    const auto capabilityName=editorSave?editorSaveCapability:playbackCapability;
-    const bool current=libraryFeedbackCurrent(window)&&document&&document==g_webviewExpectedNavigationId.load()&&
-        g_webviewMainDocumentReady.load()&&binding==g_webviewBindingEpoch.load();
+    const bool editorSave=action==Action::EditorSave,launchFile=action==Action::LaunchFile;
+    const auto capabilityName=launchFile?interactionCapability:editorSave?editorSaveCapability:playbackCapability;
+    const bool current=libraryFeedbackDocumentCurrent(window,binding);
     if(!arguments["committed"].get<bool>()){
         g_libraryPlaybackFeedbackTicket={};
         if(!current)return;
         const auto parent=librarySaveFeedbackParent(capabilityName);
         if(!parent)return;
         Request request{0,action};
-        COPYDATASTRUCT data{editorSave?editorSaveBeginTag:playbackBeginTag,sizeof(request),&request};
+        COPYDATASTRUCT data{launchFile?launchFileBeginTag:editorSave?editorSaveBeginTag:playbackBeginTag,sizeof(request),&request};
         DWORD_PTR ticket=0;
         if(SendMessageTimeoutW(parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),
             SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ticket)&&ticket)
@@ -10447,7 +10473,7 @@ static void handleLibrarySaveFeedback(const json& arguments,uint64_t binding,boo
     DWORD pid=0;GetWindowThreadProcessId(saved.parent,&pid);
     if(!pid||pid!=g_launchOptions.parentPid||!GetPropW(saved.parent,capabilityName))return;
     Receipt receipt{saved.ticket,Result::Confirm};
-    COPYDATASTRUCT data{editorSave?editorSaveResultTag:playbackResultTag,sizeof(receipt),&receipt};
+    COPYDATASTRUCT data{launchFile?launchFileResultTag:editorSave?editorSaveResultTag:playbackResultTag,sizeof(receipt),&receipt};
     DWORD_PTR ignored=0;
     (void)SendMessageTimeoutW(saved.parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),
         SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ignored);
@@ -11168,6 +11194,7 @@ static void handleWorkspaceNavigationCompleted(
     g_libraryPlaybackFeedbackTicket = {};
     if(librarySaveFeedbackParent(ymcc::libraryfeedback::playbackCapability))postWebMessageNoThrow({{"kind","event"},{"event","library-playback-feedback"}});
     if(librarySaveFeedbackParent(ymcc::libraryfeedback::editorSaveCapability))postWebMessageNoThrow({{"kind","event"},{"event","library-editor-save-feedback"}});
+    if(librarySaveFeedbackParent(ymcc::libraryfeedback::interactionCapability))postWebMessageNoThrow({{"kind","event"},{"event","library-interaction-feedback"}});
     g_webviewNavigationRetries = 0;
     g_webviewProcessRecoveries = 0;
     finishWorkspaceNavigationPresentation();
@@ -11237,8 +11264,14 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                     const auto command = request.value("command", std::string{});
                     const auto arguments = request.value("arguments", json::object());
                     const auto browserId=request.value("id",uint64_t{0});
-                    if(!browserId&&(command=="libraryPlaybackFeedback"||command=="libraryEditorSaveFeedback")){
-                        handleLibrarySaveFeedback(arguments,binding,command=="libraryEditorSaveFeedback");
+                    if(!browserId&&command=="libraryManagementFeedback"){
+                        handleLibraryManagementFeedback(binding);
+                        return S_OK;
+                    }
+                    if(!browserId&&(command=="libraryPlaybackFeedback"||command=="libraryEditorSaveFeedback"||command=="libraryLaunchFileFeedback")){
+                        using ymcc::libraryfeedback::Action;
+                        handleLibrarySaveFeedback(arguments,binding,command=="libraryLaunchFileFeedback"?Action::LaunchFile:
+                            command=="libraryEditorSaveFeedback"?Action::EditorSave:Action::Playback);
                         return S_OK;
                     }
                     id=registerWorkspaceReply(browserId);

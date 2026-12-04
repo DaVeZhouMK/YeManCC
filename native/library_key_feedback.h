@@ -10,12 +10,15 @@ namespace ymcc::libraryfeedback {
 inline constexpr wchar_t capability[] = L"YeManCC.LibraryKeyFeedback.V1";
 inline constexpr wchar_t playbackCapability[] = L"YeManCC.LibraryPlaybackFeedback.V1";
 inline constexpr wchar_t editorSaveCapability[] = L"YeManCC.LibraryEditorSaveFeedback.V1";
+inline constexpr wchar_t interactionCapability[] = L"YeManCC.LibraryInteractionFeedback.V1";
 inline constexpr std::uint32_t requestTag=0x594D4641, resultTag=0x594D4652;
 inline constexpr std::uint32_t playbackBeginTag=0x594D4650, playbackResultTag=0x594D4653;
 inline constexpr std::uint32_t editorSaveBeginTag=0x594D4645, editorSaveResultTag=0x594D4646;
+inline constexpr std::uint32_t launchFileBeginTag=0x594D464C, launchFileResultTag=0x594D464D;
+inline constexpr std::uint32_t localActionTag=0x594D4656;
 inline constexpr std::uint64_t lifetimeMs=450;
 inline constexpr std::uint64_t playbackLifetimeMs=5000;
-enum class Action : std::uint32_t { None, Left, Right, Up, Down, Accept, Back, Previous, Next, Edit, Playback, EditorSave };
+enum class Action : std::uint32_t { None, Left, Right, Up, Down, Accept, Back, Previous, Next, Edit, Playback, EditorSave, LaunchFile, ManagementPage };
 enum class Result : std::uint32_t { Silent, Move, Section, Open, Close, Confirm };
 struct Request { std::uint64_t id{}; Action action{}; std::uint32_t reserved{}; };
 struct Receipt { std::uint64_t id{}; Result result{}; std::uint32_t reserved{}; };
@@ -31,7 +34,8 @@ inline constexpr Action action(std::wstring_view text) noexcept {
     return Action::None;
 }
 inline constexpr std::wstring_view cue(Action a,Result result) noexcept {
-    if(a==Action::Playback||a==Action::EditorSave)return result==Result::Confirm?L"DefaultOk":L"";
+    if(a==Action::Playback||a==Action::EditorSave||a==Action::LaunchFile)return result==Result::Confirm?L"DefaultOk":L"";
+    if(a==Action::ManagementPage)return result==Result::Section?L"InnerTabs":L"";
     if(a>=Action::Left&&a<=Action::Down)return result==Result::Move?L"BasicNav":L"";
     if(a==Action::Previous||a==Action::Next)return result==Result::Section?L"InnerTabs":L"";
     if(a==Action::Back){

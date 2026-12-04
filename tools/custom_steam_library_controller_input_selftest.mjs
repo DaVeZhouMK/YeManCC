@@ -17,8 +17,9 @@ fs.mkdirSync(root, { recursive: true });
 fs.mkdirSync(path.join(root,'case-observations'),{recursive:false});
 const selectedSidebarCases=process.env.YMCC_LIBRARY_CONTROLLER_CASES?JSON.parse(process.env.YMCC_LIBRARY_CONTROLLER_CASES):null;
 const editorSaveCases=[720,800].map(height=>'editor-save-feedback-'+height);
+const interactionCases=[720,800].map(height=>'vbs-and-management-feedback-'+height);
 const sidebarCaseNames=[[1280,720],[1280,800],[1920,1080]].map(([w,h])=>'single-card-action-row-and-controller-navigation-'+w+'x'+h).concat([...fs.readFileSync(fileURLToPath(import.meta.url),'utf8').matchAll(/await test\('([^']+)'\s*,/g)].map(match=>match[1]).filter(name=>!name.endsWith('-')));
-sidebarCaseNames.push(...editorSaveCases);
+sidebarCaseNames.push(...editorSaveCases,...interactionCases);
 if(selectedSidebarCases)assert(Array.isArray(selectedSidebarCases)&&selectedSidebarCases.length>0&&new Set(selectedSidebarCases).size===selectedSidebarCases.length&&selectedSidebarCases.every(name=>sidebarCaseNames.includes(name)),'Unknown/empty/duplicate controller sidebar selection');
 const ui = process.env.YEMAN_LIBRARY_UI_DIRECTORY ? path.resolve(process.env.YEMAN_LIBRARY_UI_DIRECTORY) : path.join(repo, 'CustomSteamLibrary/workspace-ui');
 assert(ui === path.join(repo, 'CustomSteamLibrary/workspace-ui') || ui.startsWith(build + path.sep), 'UI override must be an isolated Build package');
@@ -70,6 +71,7 @@ const mock = `
         result=structuredClone(window.fixtureSaveReply);window.fixtureSaveReply=null;
         if(window.fixtureHoldSave){window.fixtureReleaseSave=complete;return;}
       }
+      if(request.command==='updateLaunchFile'&&window.fixtureHoldLaunchUpdate){window.fixtureReleaseLaunchUpdate=complete;return;}
       if(request.command==='plan'&&window.fixtureHoldPlan){(window.fixturePlanReleases||=[]).push(complete);return;}
       if(request.command==='commit'&&window.fixtureHoldCommit){(window.fixtureCommitReleases||=[]).push(complete);return;}
       if(request.command==='refreshSteamArtwork'&&window.fixtureHoldArtworkRepair){window.fixtureReleaseArtworkRepair=complete;return;}
@@ -211,6 +213,102 @@ try {
         await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
         await evaluate(`(async()=>{await waitFor(()=>saveRequests().length===1);await checkSave(true);closeEdit();})()`);
+      }catch(cause){error=cause;}
+      cases.push({name,passed:!error,...(error?{error:error.message}:{})});
+      fs.writeFileSync(path.join(root,'case-observations',String(cases.length)+'.json'),JSON.stringify(cases.at(-1),null,2),{flag:'wx'});
+      if(error)throw error;
+    }
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
+  if(!selectedSidebarCases||interactionCases.some(name=>selectedSidebarCases.includes(name))){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    const run=expression=>evaluate('(async()=>{'+expression+'})()');
+    const touch=async selector=>{
+      const point=await evaluate(`(()=>{const el=$(${JSON.stringify(selector)});el.scrollIntoView({block:'nearest'});const r=el.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+      await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+      await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+    };
+    for(const [index,height] of [720,800].entries()){
+      const name=interactionCases[index];
+      if(selectedSidebarCases&&!selectedSidebarCases.includes(name))continue;
+      await command('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:1,mobile:false});
+      let error;
+      try{
+        await run(`
+          window.interactionAction=action=>{lastDirectionalActionAt=0;const e=new CustomEvent('workspace-action',{detail:action});e.ymccFeedback=0;window.dispatchEvent(e);return e.ymccFeedback;};
+          window.interactions=command=>fixtureCalls.filter(call=>call.command===command);
+          window.launchCues=()=>interactions('libraryLaunchFileFeedback').map(call=>call.arguments);
+          window.checkLaunch=async(command,changed,started=true)=>{
+            await waitFor(()=>interactions(command).length===1&&!editLaunchMenu?.busy);await frames();
+            const cues=launchCues();
+            check(cues.length===Number(started)+Number(changed),'VBS feedback count mismatch '+JSON.stringify(cues));
+            if(started)check(cues[0].committed===false,'Expected VBS feedback origin');
+            if(changed)check(cues[1].sequence===cues[0].sequence&&cues[1].committed===true,'Expected same VBS feedback receipt');
+          };
+          window.vbsPath='G:/Fixture/Games/Portal/StartGame.vbs';
+          window.vbsBase={mode:'auto',source:'G:/Fixture/Games/Portal/Launch.bat',workingDirectory:'',command:''};
+          window.stageLaunch=async(reply,state='present')=>{
+            if(editorOpen())closeEdit();
+            const data=structuredClone(fixtureSnapshot);
+            data.dataRoot='G:/Fixture/Data';data.manualOverrides={items:{[normalizedUiPath(fixtureGame.primaryExecutable)]:{launchConfiguration:vbsBase}}};
+            applyLibrarySnapshot(data);openEdit(mergedGames()[0]);await frames();
+            window.fixtureLaunchReplies={launchFileState:{fileState:state,script:vbsPath},updateLaunchFile:reply||{fileState:'present',script:vbsPath,updated:true,backup:vbsPath+'.bak'},createLaunchFile:{fileState:'present',script:vbsPath,created:true},deleteLaunchFile:{fileState:'missing',script:vbsPath,deleted:true}};
+            window.fixtureHoldLaunchUpdate=false;window.fixtureReleaseLaunchUpdate=null;
+            focusWorkspaceElement($('#edit-launch-open'));
+            check(interactionAction('accept')===3,'VBS A did not open menu');
+            await waitFor(()=>editLaunchMenu&&!editLaunchMenu.busy);await frames();fixtureCalls.length=0;
+          };
+          window.openVbsUpdate=()=>{
+            check(document.activeElement.id==='edit-launch-main','Menu did not focus first action');
+            check(interactionAction('navigate-right')===1&&document.activeElement.id==='edit-launch-update','Right did not reach update: '+document.activeElement.id);
+            check(interactionAction('accept')===3&&activeWorkspaceModal()?.id==='confirm-modal','VBS update did not open confirmation');
+          };
+          window.acceptVbs=()=>{
+            focusWorkspaceElement($('#confirm-cancel'));
+            check(interactionAction('navigate-right')===1&&document.activeElement.id==='confirm-confirm','Direction did not reach confirm');
+            check(interactionAction('accept')===0,'Successful VBS cue fired before write');
+          };
+          fixtureEmit({kind:'event',event:'library-interaction-feedback'});
+          await stageLaunch();openVbsUpdate();check(interactionAction('back')===4,'B did not dismiss confirmation');await frames();
+          check(interactions('updateLaunchFile').length===0&&launchCues().length===0,'Cancelled VBS update registered a save');
+          await stageLaunch();openVbsUpdate();acceptVbs();await checkLaunch('updateLaunchFile',true);
+          const args=interactions('updateLaunchFile')[0].arguments;
+          check(args.expectedScript===vbsPath&&args.editorExpectedLaunch.source===vbsBase.source,'VBS did not carry current script and saved baseline');
+          check(interactions('launchFileState').length===0,'VBS success used another state read');
+          await stageLaunch({fileState:'present',script:vbsPath,unchanged:true});openVbsUpdate();acceptVbs();await checkLaunch('updateLaunchFile',false);
+          await stageLaunch({fileState:'present',script:vbsPath+'.foreign',updated:true,backup:vbsPath+'.bak'});openVbsUpdate();acceptVbs();await checkLaunch('updateLaunchFile',false);
+          await stageLaunch();openVbsUpdate();fixtureFailures.updateLaunchFile='Saved launch config was changed';acceptVbs();await checkLaunch('updateLaunchFile',false);delete fixtureFailures.updateLaunchFile;
+          check(interactions('launchFileState').length===1,'Rejected VBS changed existing refresh behavior');
+          await stageLaunch();openVbsUpdate();fixtureHoldLaunchUpdate=true;acceptVbs();await waitFor(()=>fixtureReleaseLaunchUpdate);
+          interactionAction('back');fixtureReleaseLaunchUpdate();await checkLaunch('updateLaunchFile',false);
+          await stageLaunch();openVbsUpdate();fixtureHoldLaunchUpdate=true;acceptVbs();await waitFor(()=>fixtureReleaseLaunchUpdate);
+          window.dispatchEvent(new Event('blur'));fixtureReleaseLaunchUpdate();await checkLaunch('updateLaunchFile',false);
+          await stageLaunch();openVbsUpdate();$('#confirm-confirm').click();await checkLaunch('updateLaunchFile',false,false);
+          await stageLaunch(null,'missing');check(interactionAction('accept')===0,'Create fired confirmation before reply');await checkLaunch('createLaunchFile',true);
+          await stageLaunch();focusWorkspaceElement($('#edit-launch-delete'));
+          check(interactionAction('accept')===3,'Delete confirmation did not open');acceptVbs();await checkLaunch('deleteLaunchFile',true);
+          await stageLaunch();openVbsUpdate();
+        `);
+        await touch('#confirm-confirm');
+        await run(`
+          await checkLaunch('updateLaunchFile',true);closeEdit();delete window.fixtureLaunchReplies;fixtureCalls.length=0;
+          librarySidebarPage('library',false);
+          focusWorkspaceElement($('#manual-game-settings-toggle'));
+          check(interactionAction('navigate-up')===1&&document.activeElement.id==='directory-settings-toggle','Direction did not reach sources');
+          check(interactionAction('accept')===2&&librarySidebarState().page==='sources','Sources A did not report InnerTabs');
+          check(interactionAction('back')===2&&librarySidebarState().page==='library','B did not report actual return');
+          check(interactions('libraryManagementFeedback').length===0,'Controller page change invoked touch output as well');
+        `);
+        await touch('#directory-settings-toggle');
+        await run(`await waitFor(()=>interactions('libraryManagementFeedback').length===1);check(librarySidebarState().page==='sources','Touch failed to go to sources');`);
+        await touch('#directory-settings-toggle');
+        await run(`check(interactions('libraryManagementFeedback').length===1,'Touch reselect emitted feedback');`);
+        await touch('#manual-game-settings-toggle');
+        await run(`check(librarySidebarState().page==='manual'&&interactions('libraryManagementFeedback').length===2,'Touch did not switch to manual exactly once');`);
+        await touch('#library-management-back');
+        await run(`check(librarySidebarState().page==='library'&&interactions('libraryManagementFeedback').length===3,'Touch return did not report InnerTabs exactly once');`);
       }catch(cause){error=cause;}
       cases.push({name,passed:!error,...(error?{error:error.message}:{})});
       fs.writeFileSync(path.join(root,'case-observations',String(cases.length)+'.json'),JSON.stringify(cases.at(-1),null,2),{flag:'wx'});
