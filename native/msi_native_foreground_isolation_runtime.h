@@ -65,6 +65,7 @@ struct NativeDesktopMouseRequest {
     // ExclusiveInputStopping revokes output but retains visibility until stop.
     mutable std::atomic<int> input{0};
     mutable uint64_t missingSince=0; // canonical sampler only
+    mutable bool sourceRetrySpent=false; // native lease lock
 };
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest;
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRefreshed;
@@ -678,8 +679,26 @@ static void msiNativeForegroundObserveSource(const HidHidePhysicalIdentity& sour
     // under the same lease lock so a stale 'needed' observation cannot cycle an
     // already accepted lease. All identity/cache locks at the caller are free.
     std::unique_lock<std::mutex> leaseLock(g_msiNativeForegroundMx,std::try_to_lock);
-    if(!leaseLock.owns_lock() || !msiNativeForegroundUiEligible())return;
+    if(!leaseLock.owns_lock())return;
     auto& lease=g_msiNativeForegroundLease;
+    if(lease.desktopMouse){
+        const auto& mouse=*lease.desktopMouse;
+        // A settled desktop lease never changes devices on RawInput metadata.
+        // Only a parked pre-hide request may re-enter normal discovery, once.
+        if(lease.active || !g_msiNativeForegroundSourceRetryNeeded || mouse.sourceRetrySpent ||
+            lease.attemptedEdge!=g_msiNativeForegroundEdge.load(std::memory_order_acquire) ||
+            g_nativeDesktopMouseRequest.load(std::memory_order_acquire)!=lease.desktopMouse ||
+            !nativeDesktopMouseRequestCurrent(mouse) || !nativeDesktopMouseRequestMatches(mouse) ||
+            mouse.input.load(std::memory_order_acquire)!=0 || g_realStickTest.virtualTargetEnabled ||
+            g_sleepPowerDispatch.pendingSuspend() || source.baseContainerDevicePath.empty() ||
+            _wcsicmp(mouse.route.c_str(),U2W(source.baseContainerDevicePath).c_str())!=0 ||
+            msiNativeForegroundUiEligible())return;
+        msiNativeForegroundQueue();
+        mouse.sourceRetrySpent=true;
+        lease.attemptedEdge=0; // do not rotate the shared UI/virtual ownership edge
+        return;
+    }
+    if(!msiNativeForegroundUiEligible())return;
     if(lease.active){
         if(lease.restorePending || lease.configurationReturned ||
             ascii_lower(source.baseContainerDeviceInstanceId)!=ascii_lower(lease.root) ||

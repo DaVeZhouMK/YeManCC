@@ -37002,7 +37002,7 @@ static void hidHideObserveRawInputDevice(HANDLE rawDevice) {
     }
     (void)msiDinputObservePhysicalXinputReturn(resolved, GetTickCount64());
     msiForegroundIsolationObserveNative(resolved);
-    msiNativeForegroundObserveSource(resolved,resolvedGeneration); // MSI native-off failed discovery only; enqueue, never driver I/O
+    msiNativeForegroundObserveSource(resolved,resolvedGeneration); // owner-scoped source retry; enqueue only
     hidHideLogPhysicalIdentityObservation(resolved, resolvedGeneration, changed, generationNotification);
 }
 

@@ -611,6 +611,36 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
         !lease.active && !discovered && writes.empty() && refreshes.empty());
     reset();inventoryComplete=false;request(route);msiNativeForegroundHandleWork();
     check("incomplete game inventory prevents writes",discovered==1 && !lease.active && writes.empty() && refreshes.empty());
+    const auto waiting=request(route);msiNativeForegroundHandleWork();
+    const auto beforeSourceReady=nativeJobs;
+    const auto edgeBeforeSourceReady=g_msiNativeForegroundEdge.load();
+    inventoryComplete=true;
+    msiNativeForegroundObserveSource(source(false),11);
+    check("foreign controller report cannot wake a parked desktop request",nativeJobs==beforeSourceReady && writes.empty());
+    msiNativeForegroundObserveSource(source(true),11);
+    msiNativeForegroundObserveSource(source(true),11);
+    check("the selected controller's resolved report reoffers the desktop request once without a focus change",
+        nativeJobs==beforeSourceReady+1 && g_msiNativeForegroundEdge==edgeBeforeSourceReady && writes.empty());
+    msiNativeForegroundHandleWork();
+    check("ordinary dispatch hides and refreshes only the previously selected controller once its inventory is ready",
+        lease.active && lease.desktopMouse==waiting && hidden==isolated && writes==exactWrites && refreshes==forward);
+    reset();inventoryComplete=false;request(route);msiNativeForegroundHandleWork();
+    msiNativeForegroundObserveSource(source(true),11);msiNativeForegroundHandleWork();
+    const auto afterFailedSourceRetry=nativeJobs;
+    inventoryComplete=true;
+    msiNativeForegroundObserveSource(source(true),12);msiNativeForegroundHandleWork();
+    check("repeated source changes cannot give a pending request a second retry",nativeJobs==afterFailedSourceRetry &&
+        discovered==2 && !lease.active && writes.empty() && refreshes.empty());
+    reset();inventoryComplete=false;request(route);msiNativeForegroundHandleWork();
+    const auto beforeBlockedSourceRetry=nativeJobs;
+    inventoryComplete=true;
+    g_msiNativeForegroundPowerHold=true;msiNativeForegroundObserveSource(source(true),11);
+    g_msiNativeForegroundPowerHold=false;g_realStickTest.virtualTargetEnabled=true;
+    msiNativeForegroundObserveSource(source(true),11);
+    g_realStickTest.virtualTargetEnabled=false;++g_desktopMouseSafety;
+    msiNativeForegroundObserveSource(source(true),11);msiNativeForegroundHandleWork();
+    check("sleep, virtual priority and stale settings cannot spend the source retry or hide",
+        nativeJobs==beforeBlockedSourceRetry && discovered==1 && !lease.active && writes.empty() && refreshes.empty());
     reset();apps={module,joy+L".other"};request(route);msiNativeForegroundHandleWork();
     check("missing exact Joy allowlist path prevents writes",discovered==1 && !lease.active && writes.empty() && refreshes.empty());
     reset();dropJoyAfterHide=true;const auto removed=request(route);msiNativeForegroundHandleWork();
