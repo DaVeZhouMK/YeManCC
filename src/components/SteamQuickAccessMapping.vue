@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
 import { on } from '@/bridge/ipc';
-import { captureKeyFeedbackPopupActivation, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackPopupActivation, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { onInputSettingsChanged, readSettingsSection, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { CONTROLLER_TRIGGER_OPTIONS, formatControllerShortcutInputs, readControllerShortcutRules } from '@/bridge/controllerShortcutRules';
 
@@ -9,6 +9,7 @@ const ShortcutEditor = defineAsyncComponent(() => import('@/views/ControllerShor
 const props = defineProps<{ enabled: boolean }>();
 const rules = ref<ReturnType<typeof readControllerShortcutRules>>([]);
 const state = ref<'loading' | 'ready' | 'failed'>('loading');
+const reading = ref(false);
 const receipt = ref('');
 const editorOpen = ref(false);
 let editorOrigin: KeyFeedbackScope | null = null;
@@ -17,7 +18,7 @@ function openEditor(event: MouseEvent) {
   editorOrigin = captureKeyFeedbackPopupActivation(event);
   editorOpen.value = true;
 }
-let active = false, epoch = 0, reading = false, dirty = false;
+let active = false, epoch = 0, dirty = false;
 let unsubscribeInput: (() => void) | null = null;
 let unsubscribeReceipt: (() => void) | null = null;
 const mappedRules = computed(() => rules.value.filter(rule => rule.enabled && rule.inputs.length > 0));
@@ -36,23 +37,30 @@ const mappingText = computed(() => {
 function refreshMapping() {
   if (!active) return;
   dirty = true;
-  if (!reading) void readMapping();
+  if (!reading.value) void readMapping();
 }
-async function readMapping() {
-  if (!active || reading || !dirty) return;
+function retryMapping(event: MouseEvent) {
+  if (!active || reading.value || state.value !== 'failed' || editorOpen.value) return;
+  dirty = true;
+  void readMapping(captureKeyFeedbackAction(event));
+}
+async function readMapping(confirm?: () => void) {
+  if (!active || reading.value || !dirty) return;
   const generation = epoch;
-  reading = true;
+  reading.value = true;
   dirty = false;
   try {
     const input = await readSettingsSection<InputSettingsSnapshot>('input');
     if (!active || generation !== epoch) return;
     rules.value = readControllerShortcutRules(input.buttonMapping?.rules)
       .filter(rule => rule.actionId === 'input.frontendButton' && rule.params.button === 'steamQuickAccess');
+    // A queued settings change owns the next snapshot; it cannot inherit the retry cue.
+    if (!dirty && !editorOpen.value) confirm?.();
     state.value = 'ready';
   } catch {
     if (active && generation === epoch) state.value = 'failed';
   } finally {
-    reading = false;
+    reading.value = false;
     if (active && dirty) void readMapping();
   }
 }
@@ -108,7 +116,7 @@ onBeforeUnmount(stop);
     <div class="mapping-row">
       <span class="mapping-label">Steam 三点键</span>
       <span class="mapping-value" :class="{ mapped: state === 'ready' && mappedRules.length > 0 }" role="status" aria-live="polite">{{ mappingText }}</span>
-      <button v-if="state === 'failed'" type="button" class="mapping-button" data-gp-row="0" data-gp-col="3" @click="refreshMapping">重试</button>
+      <button v-if="state === 'failed'" type="button" class="mapping-button" data-gp-row="0" data-gp-col="3" :disabled="reading" data-key-feedback-own-cue @click="retryMapping">重试</button>
       <button type="button" class="mapping-button" data-gp-row="0" data-gp-col="4" data-key-feedback-own-cue @click="openEditor">设置映射</button>
     </div>
     <p class="mapping-hint">在“前端呼出按钮”中选择“Steam 三点键”，用于呼出大屏快捷菜单和插件入口。{{ props.enabled ? '' : '插件商店已关闭，按键映射仍保留。' }}</p>
