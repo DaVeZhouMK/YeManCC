@@ -707,6 +707,25 @@ export async function invoke(cmd:string,args:any={}){
   files.set(shortcutSettingsPath,JSON.stringify(current));stamp++;test.commits++;
   return {status:'changed',enabled:args.enabled};
  }
+ if(cmd==='settings.wallpaperPosition.write'){
+  const test=fixture()?.wallpaperPositionFeedback;
+  if(!test)throw Error('Unexpected wallpaper position write');
+  const {expected,position}=args,reply=test.reply;
+  test.writes.push([position.x,position.y]);
+  await holdSettingsFeedback();
+  const document=JSON.parse(files.get(shortcutSettingsPath)||'{}'),ui=document.ui??={};
+  const save=(value:{x:number;y:number})=>{
+   ui.backgroundPositionX=value.x;ui.backgroundPositionY=value.y;
+   files.set(shortcutSettingsPath,JSON.stringify(document));stamp++;
+  };
+  if(reply==='fail')return {status:'write-failed'};
+  if(reply==='mismatch')return {status:'changed',position:{x:expected.x,y:position.y}};
+  if(reply==='peer')save(position);
+  const live={x:ui.backgroundPositionX??50,y:ui.backgroundPositionY??50};
+  if(live.x!==expected.x||live.y!==expected.y)return {status:'conflict',position:live};
+  save(position);
+  return {status:'changed',position};
+ }
  if(cmd==='settings.write'||cmd==='settings.controllerLighting.write'){
   const retry=fixture()?.launchMenuFeedback?.retry;
   if(retry&&args.path===retry.path)retry.generalWrites++;
@@ -768,14 +787,6 @@ export async function invoke(cmd:string,args:any={}){
    const submitted=JSON.parse(args.content);
    const placement=submitted.ui?.windowPlacement;
    const theme=submitted.ui?.theme;
-   const position=fixture().wallpaperPositionFeedback;
-   if(position&&['backgroundPositionX','backgroundPositionY'].some(key=>submitted.ui?.[key]!==args.baseline?.ui?.[key])){
-    const reply=position.reply;
-    position.writes.push([submitted.ui.backgroundPositionX,submitted.ui.backgroundPositionY]);
-    await holdSettingsFeedback();
-    if(reply==='fail')return {ok:false,content:''};
-    if(reply==='mismatch')return {ok:true,content:files.get(args.path)||JSON.stringify(args.baseline)};
-   }
    if(settingsFeedback.themeWrites&&theme!==args.baseline?.ui?.theme){
     settingsFeedback.themeWrites.push(theme);
     await holdSettingsFeedback();

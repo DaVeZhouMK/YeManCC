@@ -5021,6 +5021,35 @@ static json ymSettingsWriteFanBootPreference(const json& args) {
     return {{"status","changed"},{"enabled",args["enabled"]}};
 }
 
+static json ymSettingsWriteWallpaperPosition(const json& args) {
+    const auto validAxis = [](const json& value) {
+        return value.is_number() && value >= 0 && value <= 100;
+    };
+    const auto atTenth = [](const json& value) { return std::round(value.get<double>() * 10) / 10; };
+    const auto pair = [&](const json& value) {
+        return value.is_object() && value.size() == 2 && value.contains("x") && value.contains("y") &&
+            validAxis(value["x"]) && validAxis(value["y"]) && value["x"] == atTenth(value["x"]) && value["y"] == atTenth(value["y"]);
+    };
+    if (!args.is_object() || args.size() != 2 || !args.contains("expected") || !args.contains("position") ||
+        !pair(args["expected"]) || !pair(args["position"]) || args["expected"] == args["position"])
+        return {{"status","invalid-request"}};
+    SettingsFileGuard guard;
+    const auto raw = ymSettingsReadRaw(YM_SETTINGS_FILE);
+    const auto all = ymcc::settingsBaseline::parseDocument(raw);
+    if (!ymcc::settingsBaseline::supported(all)) return {{"status","unavailable"}};
+    const auto ui = all.value("ui", json::object());
+    if (!ui.is_object()) return {{"status","unavailable"}};
+    const auto x = ui.value("backgroundPositionX", json(50));
+    const auto y = ui.value("backgroundPositionY", json(50));
+    if (!validAxis(x) || !validAxis(y)) return {{"status","unavailable"}};
+    const json live = {{"x",atTenth(x)},{"y",atTenth(y)}};
+    if (live != args["expected"]) return {{"status","conflict"},{"position",live}};
+    const auto& position = args["position"];
+    if (!ymSettingsPatchSectionUnlocked("ui", {{"backgroundPositionX",position["x"]},
+        {"backgroundPositionY",position["y"]}}, raw, all, ui)) return {{"status","write-failed"}};
+    return {{"status","changed"},{"position",position}};
+}
+
 // ================================================================
 // Native monitor daemon
 // ================================================================
@@ -81111,7 +81140,7 @@ static bool ipc_cmd_async(const std::string& cmd) {
     if (cmd == "game.rules.set") return false; // Rule-edit receipt and change notice share the WebView owner.
     if (cmd == "settings.quickApps.write" || cmd == "settings.fanPreset.write" || cmd == "settings.controllerLighting.write" ||
         cmd == "settings.monitorUnderlay.write" || cmd == "settings.monitorEditor.write" ||
-        cmd == "settings.fanBoot.write") return true; // File IO must stay off the UI in every mode.
+        cmd == "settings.fanBoot.write" || cmd == "settings.wallpaperPosition.write") return true; // File IO must stay off the UI in every mode.
     if(cmd=="gamepad.setLed" && std::string(ymccFamilyName(g_machineIdentity.family))=="ayanero")return true;
     // Memory-only observation/cancel must retain one ordered WebView owner,
     // including timeout cleanup using the client-known exact watch token.
@@ -81302,7 +81331,7 @@ static bool aiIsolatedIpcAllowed(const std::string& cmd, const json& a) {
     static const std::set<std::string> safe = {
         "app.pid", "app.exeDir", "app.dataDir", "app.powerControlDir", "app.exit",
         "app.aiFanMockSession", "app.aiFanMockAcceptRequest", "app.aiCpuIsolatedSession", "app.fanStateDir", "app.fanActivity",
-        "settings.read", "settings.write", "settings.quickApps.write", "settings.fanPreset.write", "settings.controllerLighting.write", "settings.monitorUnderlay.write", "settings.monitorEditor.write", "settings.fanBoot.write", "settings.reset", "settings.location", "settings.inputSnapshot", "summon.syncShortcutRules",
+        "settings.read", "settings.write", "settings.quickApps.write", "settings.fanPreset.write", "settings.controllerLighting.write", "settings.monitorUnderlay.write", "settings.monitorEditor.write", "settings.fanBoot.write", "settings.wallpaperPosition.write", "settings.reset", "settings.location", "settings.inputSnapshot", "summon.syncShortcutRules",
         "monitor.start", "monitor.stop", "monitor.snapshot", "monitor.takeover", "monitor.releaseRelay",
         "power.lifecycle", "power.fanLifecycle", "power.activeScheme", "power.schemeExists", "power.setActiveScheme", "power.hibernateState", "power.resumeComplete", "power.fanManualWake",
         "proc.running", "proc.findExact", "process.identity", "input.gameOverride.session", "bootMode.startup.identity", "input.shortcutRuntime.clear", "input.shortcutRuntime.get",
@@ -85112,6 +85141,7 @@ static void reg_fs() {
     ipc_on("settings.monitorUnderlay.write", [settingsWrite](const json& a) { return settingsWrite(a, false, false, false, true); });
     ipc_on("settings.monitorEditor.write", [settingsWrite](const json& a) { return settingsWrite(a, false, false, false, false, true); });
     ipc_on("settings.fanBoot.write", ymSettingsWriteFanBootPreference);
+    ipc_on("settings.wallpaperPosition.write", ymSettingsWriteWallpaperPosition);
     // FAN-927 §2.2：部署边界只对少量清单文件取摘要；复用本进程已有的 SHA-256 实现，
     // 不再为每个依赖文件起一次 certutil 子进程，也不新增第二条校验体系。
     ipc_on("controller.axisCalibration.get", [](const json& a) -> json {return axisCalibrationRuntime::read(a);});

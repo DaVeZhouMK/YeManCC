@@ -12,6 +12,8 @@ if(quickAppList&&process.argv.length!==3)throw Error('quick-app-list requires it
 const fanPreset=process.argv.includes('--fan-preset');
 const fanBootCas=process.argv.includes('--fan-boot-cas');
 if(fanBootCas&&process.argv.length!==3)throw Error('fan-boot-cas requires its own exclusive scope');
+const wallpaperPositionCas=process.argv.includes('--wallpaper-position-cas');
+if(wallpaperPositionCas&&process.argv.length!==3)throw Error('wallpaper-position-cas requires its own exclusive scope');
 if(fanPreset&&process.argv.length!==3)throw Error('fan-preset requires its own exclusive scope');
 const controllerLighting=process.argv.includes('--controller-lighting');
 if(controllerLighting&&process.argv.length!==3)throw Error('controller-lighting requires its own exclusive scope');
@@ -40,7 +42,7 @@ const setup=process.env.YMCC_BASELINE_ENV_CMD||'C:\\Program Files (x86)\\Microso
 if(!fs.existsSync(setup)||/["%\r\n]/.test(setup))throw Error('Invalid explicit compiler environment');
 for(const value of [root,out])if(/["%\r\n]/.test(value))throw Error('Unsupported shell path');
 // A referenced raw result is immutable. New attempts require a fresh output.
-if(virtualStartWriteFailure||quickAppList||fanPreset||controllerLighting||monitorUnderlay||monitorEditor){fs.mkdirSync(out);}
+if(virtualStartWriteFailure||quickAppList||fanPreset||controllerLighting||monitorUnderlay||monitorEditor||wallpaperPositionCas){fs.mkdirSync(out);}
 else if((sourceMainCandidate||serialConfigOnly)&&fs.existsSync(out)&&fs.readdirSync(out).length)throw Error('Explicit candidate evidence directory must be empty');
 fs.mkdirSync(out,{recursive:true});
 // Keep future compiler/native temporary files under this explicit Evidence.
@@ -71,6 +73,61 @@ const built=runRecorded('compile',process.env.ComSpec||'cmd.exe',['/d','/c',driv
 fs.writeFileSync(path.join(out,'compile.log'),(built.stdout||'')+(built.stderr||''));
 if(built.status!==0)throw Error('NATIVE_BASELINE_COMPILE_FAILED '+(built.error?.message||built.status));
 const nativeArgs=[path.join(root,'PowerControl/settings-defaults-v1.json')];
+if(wallpaperPositionCas){
+ const owned=path.join(out,'owned'),file=path.join(owned,'wallpaper-position-test.json'),backup=file+'.bak';
+ fs.mkdirSync(owned);
+ const mutex=crypto.randomBytes(16).toString('hex');
+ const seed={schemaVersion:1,ui:{backgroundPositionX:50,backgroundPositionY:50,opaque:9},extensions:{unrelated:{keep:true}}};
+ const snapshot=()=>[fs.readFileSync(file,'utf8'),fs.readFileSync(backup,'utf8')];
+ const set=value=>{fs.writeFileSync(file,typeof value==='string'?value:JSON.stringify(value));fs.writeFileSync(backup,JSON.stringify(seed));};
+ const assert=(value,message)=>{if(!value)throw Error(message);};
+ const program=path.join(out,'settings-baseline-native.exe'),cases=[];
+ const run=request=>new Promise((resolve,reject)=>{
+  const args=[...nativeArgs,'--wallpaper-position-cas',owned,mutex,JSON.stringify(request)];
+  const child=execFile(program,args,{cwd:out,env:processEnvironment,windowsHide:true,timeout:10000},(error,stdout,stderr)=>{
+   if(error)return reject(new Error(stderr||error.message));
+   try{const row=JSON.parse(stdout);assert(row.pid===child.pid,'writer PID mismatch');resolve(row);}catch(error){reject(error);}
+  });
+ });
+ const expected={x:50,y:50},position={x:59.3,y:50},request={expected,position};
+ const peer={...seed,ui:{...seed.ui,backgroundPositionY:65,opaque:10}};
+ set(peer);
+ const legacy=await run({legacy:true,before:seed,next:{...seed,ui:{...seed.ui,backgroundPositionX:59.3}}});
+ const legacyDisk=JSON.parse(snapshot()[0]);
+ assert(legacy.receipt.status==='changed'&&legacyDisk.ui.backgroundPositionX===59.3&&legacyDisk.ui.backgroundPositionY===65,'legacy writer did not produce the mixed coordinate pair');
+ cases.push({name:'legacy generic writer creates a mixed coordinate pair',legacy,legacyDisk});
+ async function rejectCase(name,doc,request,status,verify=()=>true){
+  set(doc);const raw=snapshot(),row=await run(request);
+  assert(row.receipt.status===status&&verify(row.receipt)&&JSON.stringify(snapshot())===JSON.stringify(raw),name+' changed files or returned the wrong receipt');
+  cases.push({name,...row});
+ }
+ await rejectCase('the other axis changed',peer,request,'conflict',r=>r.position.x===50&&r.position.y===65);
+ await rejectCase('peer already chose identical coordinates',{...seed,ui:{...seed.ui,backgroundPositionX:59.3}},request,'conflict',r=>r.position.x===59.3&&r.position.y===50);
+ await rejectCase('same value',seed,{expected,position:expected},'invalid-request');
+ await rejectCase('excess precision',seed,{expected,position:{x:23.456,y:32}},'invalid-request');
+ await rejectCase('invalid persisted coordinate',{...seed,ui:{...seed.ui,backgroundPositionY:'50'}},request,'unavailable');
+ await rejectCase('unsupported primary',{...seed,schemaVersion:2},request,'unavailable');
+ await rejectCase('damaged primary','{',request,'unavailable');
+ const sibling={...seed,ui:{...seed.ui,opaque:11}};
+ set(sibling);const raw=snapshot()[0];
+ const rows=await Promise.all([run(request),run({expected,position:{x:50,y:88.4}})]);
+ const winner=rows.find(row=>row.receipt.status==='changed'),loser=rows.find(row=>row.receipt.status==='conflict');
+ const [mainRaw,backupRaw]=snapshot(),committed=JSON.parse(mainRaw);
+ assert(winner&&loser&&winner.pid!==loser.pid&&backupRaw===raw,'competing writers did not keep one winner and one preimage backup');
+ assert(JSON.stringify(winner.receipt.position)===JSON.stringify(loser.receipt.position)&&
+   committed.ui.backgroundPositionX===winner.receipt.position.x&&committed.ui.backgroundPositionY===winner.receipt.position.y&&
+   committed.ui.opaque===11&&committed.extensions.unrelated.keep===true,'lost the accepted position or unrelated settings');
+ cases.push({name:'two independent Win32 writers use one mutex',rows});
+ set({schemaVersion:1,ui:{opaque:12}});
+ const migrated=await run(request);
+ assert(migrated.receipt.status==='changed'&&JSON.parse(snapshot()[0]).ui.opaque===12,'legacy missing coordinates did not accept the centered baseline');
+ cases.push({name:'missing legacy coordinates use the center',...migrated});
+ verifyInputs();
+ fs.writeFileSync(path.join(out,'wallpaper-position-cas-result.json'),JSON.stringify({status:'PASS',cases,installedSettingsWritten:false,
+   generatedConsumerSha256:sha(before),executableSha256:sha(fs.readFileSync(program))},null,2),{flag:'wx'});
+ console.log(`PASS native wallpaper position CAS: ${cases.length} cases`);
+ process.exit(0);
+}
 if(quickAppList)nativeArgs.push('--quick-app-list',path.join(out,'quick-app-list-owned'));
 if(fanPreset)nativeArgs.push('--fan-preset',path.join(out,'fan-preset-owned'));
 if(fanBootCas){

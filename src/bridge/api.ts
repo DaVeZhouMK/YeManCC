@@ -112,6 +112,8 @@ export const settingsStore = {
     invoke<{ ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.monitorEditor.write', { path, content, ...transaction }),
   writeFanBootPreference: (expected: boolean, enabled: boolean) =>
     invoke<unknown>('settings.fanBoot.write', { expected, enabled }),
+  writeWallpaperPosition: (expected: import('./backgroundPosition').BackgroundPosition, position: import('./backgroundPosition').BackgroundPosition) =>
+    invoke<unknown>('settings.wallpaperPosition.write', { expected, position }),
 };
 
 export interface WakePasswordState {

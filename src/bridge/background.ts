@@ -1,6 +1,6 @@
 import { invoke } from './ipc';
 import { normalizeBackgroundPosition, type BackgroundPosition } from './backgroundPosition';
-import { getUiSetting, setUiSettings } from './uiSettings';
+import { getUiSetting, setUiSettings, setUiWallpaperPosition } from './uiSettings';
 
 export const DEFAULT_BACKGROUND_VIDEO_PATH = 'C:\\SOFT\\YeMan\\Demo\\MP4\\SteamDeck.mp4';
 
@@ -156,11 +156,7 @@ export function previewBackgroundPosition(value: BackgroundPosition): Background
   return position;
 }
 
-export async function setBackgroundPosition(value: BackgroundPosition): Promise<BackgroundPosition> {
-  const position = normalizeBackgroundPosition(value);
-  await setUiSettings({ backgroundPositionX: position.x, backgroundPositionY: position.y });
-  return getBackgroundPosition();
-}
+export const setBackgroundPosition = setUiWallpaperPosition;
 
 export function notifyBackgroundChanged(state: BackgroundState): void {
   const detail = state.enabled && state.url

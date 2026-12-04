@@ -168,20 +168,21 @@ function cancelPositionEdit() {
 async function savePosition(value: BackgroundPosition, accepted?: () => void) {
   if (bgPositionSaving.value) return;
   const revision = bgPositionRevision, epoch = settingsFeedbackEpoch;
+  const scope = sharedPowerOperationKey(getSharedPowerLifecycle());
+  const current = () => revision === bgPositionRevision && epoch === settingsFeedbackEpoch && settingsActive.value &&
+    settingsSection.value === 'appearance' && isUiVisible() && !!scope && scope === sharedPowerOperationKey(getSharedPowerLifecycle());
   bgPositionSaving.value = true;
   try {
-    const saved = await setBackgroundPosition(value);
+    const saved = await setBackgroundPosition(bgPositionSaved.value, value, current);
     if (revision !== bgPositionRevision) return;
-    bgPosition.value = previewBackgroundPosition(saved);
-    if (saved.x !== value.x || saved.y !== value.y) {
-      errMsg.value = '壁纸位置未保存：配置已变化，请重试。';
-      return;
-    }
-    if (settingsActive.value && settingsSection.value === 'appearance' && epoch === settingsFeedbackEpoch) accepted?.();
+    bgPosition.value = previewBackgroundPosition(saved?.position ?? getBackgroundPosition());
+    if (!saved || !current()) return;
+    if (saved.changed) accepted?.();
+    else errMsg.value = '壁纸位置未保存：配置已变化，请重试。';
   } catch (error) {
     if (revision !== bgPositionRevision) return;
     bgPosition.value = previewBackgroundPosition(getBackgroundPosition());
-    errMsg.value = `壁纸位置保存失败：${(error as Error).message}`;
+    if (current()) errMsg.value = `壁纸位置保存失败：${(error as Error).message}`;
   } finally {
     bgPositionSaving.value = false;
     if (revision === bgPositionRevision) bgPositionEditing = false;

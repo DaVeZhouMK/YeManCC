@@ -1,7 +1,7 @@
-import { normalizeBackgroundPosition } from './backgroundPosition';
+import { normalizeBackgroundPosition, type BackgroundPosition } from './backgroundPosition';
 import { snapshotSettingsData } from './settingsSnapshot';
 import {captureBootPreferenceWrite} from './bootModeGlobalPreferences';
-import { getSettingsGeneration, assertSettingsGeneration, readSettingsSection, saveSettingsSection } from './settingsRepository';
+import { getSettingsGeneration, assertSettingsGeneration, readSettingsSection, saveSettingsSection, saveWallpaperPosition } from './settingsRepository';
 
 export interface UiSettings {
   theme: 'blue-black' | 'red-black' | 'cyberpunk';
@@ -164,6 +164,22 @@ export function setUiSettings(patch: Partial<UiSettings>, options: import('./boo
     window.dispatchEvent(new CustomEvent('ui-settings:changed', { detail: getUiSettings() }));
   });
   writeQueue = run.catch(() => {});
+  return run;
+}
+
+export function setUiWallpaperPosition(expected: BackgroundPosition, position: BackgroundPosition, isCurrent: () => boolean) {
+  const generation = getSettingsGeneration(), baseline = { ...expected }, requested = { ...position };
+  const run = writeQueue.then(async () => {
+    assertSettingsGeneration(generation);
+    const saved = await saveWallpaperPosition(baseline, requested, isCurrent);
+    assertSettingsGeneration(generation);
+    if (saved) {
+      settings = { ...settings, backgroundPositionX: saved.position.x, backgroundPositionY: saved.position.y };
+      window.dispatchEvent(new CustomEvent('ui-settings:changed', { detail: getUiSettings() }));
+    }
+    return saved;
+  });
+  writeQueue = run.then(() => {}, () => {});
   return run;
 }
 

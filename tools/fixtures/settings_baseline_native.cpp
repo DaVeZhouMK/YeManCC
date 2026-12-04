@@ -279,6 +279,21 @@ static int runFanBootCas(int argc,char** argv) {
   std::cout<<receipt.dump()<<'\n';return 0;
  }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
 }
+static int runWallpaperPositionCas(int argc,char** argv) {
+ if(argc!=6)return 2;
+ try {
+  const auto owned=std::filesystem::absolute(argv[3]);
+  const auto id=std::string(argv[4]);
+  if(!std::filesystem::is_directory(owned)||id.size()!=32||id.find_first_not_of("0123456789abcdef")!=std::string::npos)return 2;
+  sharedTestMutexId=std::wstring(id.begin(),id.end());
+  YM_SETTINGS_FILE=(owned/L"wallpaper-position-test.json").wstring();YM_SETTINGS_BACKUP_FILE=YM_SETTINGS_FILE+L".bak";
+  const auto request=json::parse(argv[5]);
+  const auto receipt=request.value("legacy",false)
+    ? json{{"status",ymSettingsWriteDocument(request.at("next").dump(),nullptr,&request.at("before"))?"changed":"write-failed"}}
+    : ymSettingsWriteWallpaperPosition(request);
+  std::cout<<json{{"pid",GetCurrentProcessId()},{"receipt",receipt}}.dump()<<'\n';return 0;
+ }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
+}
 #if !defined(YMCC_SETTINGS_SECTION_CACHE_SCOPE)
 static std::map<std::string,std::function<json(const json&)>> chargeHandlers;
 static void ipc_on(const std::string& name,std::function<json(const json&)> handler){chargeHandlers[name]=std::move(handler);}
@@ -1604,7 +1619,7 @@ static void ipc_on(const char* name,std::function<json(const json&)> handler){
  else if(command=="settings.controllerLighting.write")lightingWriteHandler=std::move(handler);
  else if(command=="settings.monitorUnderlay.write")monitorUnderlayWriteHandler=std::move(handler);
  else if(command=="settings.monitorEditor.write")monitorEditorWriteHandler=std::move(handler);
- else if(command=="settings.fanBoot.write")return; // Separate real-file fixture owns this endpoint.
+ else if(command=="settings.fanBoot.write"||command=="settings.wallpaperPosition.write")return; // Separate real-file scopes own these endpoints.
  else if(command=="settings.write")writeHandler=std::move(handler);
  else throw std::runtime_error("unexpected settings registration");
 }
@@ -2437,6 +2452,7 @@ static int runInputRuntimePowerScope(int argc,char** argv){
 
 int main(int argc,char** argv){
  if(argc>=3&&std::string(argv[2])=="--fan-boot-cas")return settingsIoFixture::runFanBootCas(argc,argv);
+ if(argc>=3&&std::string(argv[2])=="--wallpaper-position-cas")return settingsIoFixture::runWallpaperPositionCas(argc,argv);
 #if defined(YMCC_SETTINGS_VIRTUAL_START_WRITE_FAILURE_SCOPE)
  return memoryFixture::runVirtualStartWriteFailureScope(argc,argv);
 #endif

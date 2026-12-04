@@ -11,6 +11,7 @@ import { computeInputConfigHash } from './inputConfigHash';
 import { HC_MIN_GYRO_THRESHOLD_DPS } from './hcInputUtils';
 import type { VirtualStartProtectionState } from './virtualOutputStatus';
 import type { AxisCalibrationConfig } from './controllerCalibrationContract';
+import type { BackgroundPosition } from './backgroundPosition';
 
 /**
  * One durable user-settings document for the whole application.
@@ -1356,6 +1357,31 @@ export async function saveFanBootPreference(expected: boolean, enabled: boolean)
       // Publish the narrow locked receipt to readers without an extra IPC or a stale stamp.
       if (cache && recoveryState.persisted) cache = { ...cache, startupDesired: { ...cache.startupDesired, fanControl: enabled } };
       return { changed: result.status === 'changed', enabled };
+    } finally {
+      if (generation === settingsGeneration) verifiedVersion = null;
+    }
+  });
+  writeQueue = run.then(() => {}, () => {});
+  return run;
+}
+
+export function saveWallpaperPosition(expected: BackgroundPosition, position: BackgroundPosition, isCurrent: () => boolean) {
+  const generation = settingsGeneration, baseline = { ...expected }, requested = { ...position };
+  const run = writeQueue.then(async () => {
+    assertSettingsGeneration(generation);
+    if (!isCurrent() || (baseline.x === requested.x && baseline.y === requested.y)) return;
+    try {
+      const result = await boundedSettingsIO(settingsStore.writeWallpaperPosition(baseline, requested), '壁纸位置写入');
+      assertSettingsGeneration(generation);
+      if (!isObject(result) || !isObject(result.position) || (result.status !== 'changed' && result.status !== 'conflict')) {
+        throw Error('壁纸位置保存未确认');
+      }
+      const { x, y } = result.position;
+      const valid = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
+      if (!valid(x) || !valid(y) || (result.status === 'changed' && (x !== requested.x || y !== requested.y)) ||
+          (result.status === 'conflict' && x === baseline.x && y === baseline.y)) throw Error('壁纸位置回执不一致');
+      if (cache && recoveryState.persisted) cache = { ...cache, ui: { ...cache.ui, backgroundPositionX: x, backgroundPositionY: y } };
+      return { changed: result.status === 'changed', position: { x, y } };
     } finally {
       if (generation === settingsGeneration) verifiedVersion = null;
     }

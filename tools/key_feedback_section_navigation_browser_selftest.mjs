@@ -6127,7 +6127,7 @@ async function wallpaperPositionFeedback(page,input,expected){
   const held=()=>page.waitForFunction(()=>window.__settingsFeedback.release);
   const release=()=>page.evaluate(()=>{window.__settingsFeedback.release();});
   const writes=()=>page.evaluate(()=>window.__fixture.wallpaperPositionFeedback.writes);
-  const settingsWrites=()=>page.evaluate(()=>window.__previewCalls.filter(call=>call.cmd==='settings.write').length);
+  const settingsWrites=()=>page.evaluate(()=>window.__previewCalls.filter(call=>call.cmd==='settings.write'||call.cmd==='settings.wallpaperPosition.write').length);
   const settle=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   const waitPosition=expectedPosition=>page.waitForFunction(expectedPosition=>document.querySelector('.wallpaper-preview-media')?.style.objectPosition===expectedPosition,expectedPosition);
   const startDraft=async()=>{
@@ -6317,6 +6317,21 @@ async function wallpaperPositionFeedback(page,input,expected){
     assert.deepEqual({value:await current(),writes:await settingsWrites(),sounds:await sounds()},
       {value:pointerSaved,writes:beforeSuspend,sounds:[]},'A pre-suspend drag cannot commit after wake');
   }finally{await touch.detach();}
+  await startDraftAt([6,4,15]);
+  const proposed=await current(),beforePeer=await settingsWrites();
+  await hold('peer');
+  assert.deepEqual(await input('confirm',[6,4,15]),[]);
+  await held();await release();
+  await page.getByText('壁纸位置未保存：配置已变化，请重试。',{exact:true}).waitFor();
+  assert.equal(await current(),proposed,'Apply the peer coordinates from the conflict receipt');
+  assert.equal(await settingsWrites(),beforePeer+1,'No retry or unguarded write on conflict');
+  assert.deepEqual(await sounds(),[],'Even equal coordinates cannot acknowledge a peer write');
+  async function startDraftAt(power){
+    await trigger.focus();
+    const cue=name=>[{...expected(name)[0],power}];
+    assert.deepEqual(await input('confirm',power),cue('DefaultOk'));
+    assert.deepEqual(await input('nav-right',power),cue('SliderUp'));
+  }
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
