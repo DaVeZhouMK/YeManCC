@@ -69959,11 +69959,24 @@ static std::shared_ptr<const NativeDesktopMouseCandidate> nativeDesktopMouseCand
         now-tick<=ymcc::kVirtualOutputSourceWindowMaxAgeMs?candidate:nullptr;
 }
 
+static bool nativeDesktopMouseColdFocusCurrent(const NativeDesktopMouseRequest& request) noexcept {
+    return request.mode!=1 || request.focus==g_desktopMouseFocusEpoch.load(std::memory_order_acquire);
+}
+
 static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest& request) noexcept {
     return !g_exitRequested.load(std::memory_order_acquire)&&
         request.boundary==g_desktopMouseSafety.load(std::memory_order_acquire)&&
         request.mode==g_mousePolicyMode.load(std::memory_order_acquire)&&
-        request.reader.empty()==g_desktopMouseBackendSelected.load(std::memory_order_acquire);
+        request.reader.empty()==g_desktopMouseBackendSelected.load(std::memory_order_acquire)&&
+        (request.mode!=1 || request.visibilityStarted.load(std::memory_order_acquire) || nativeDesktopMouseColdFocusCurrent(request));
+}
+
+static bool nativeDesktopMouseCommitVisibility(const NativeDesktopMouseRequest& request) noexcept {
+    // Recheck the original focus after the durable reservation. Once this
+    // gate passes, only the normal provider and lease lifecycle can yield.
+    if(!nativeDesktopMouseColdFocusCurrent(request))return false;
+    request.visibilityStarted.store(true,std::memory_order_release);
+    return true;
 }
 
 static int nativeDesktopMouseState() noexcept {
@@ -71585,6 +71598,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
         if(!g_nativeDesktopMouseRequest.load(std::memory_order_acquire)){
             const auto boundary=g_desktopMouseSafety.load(std::memory_order_acquire);
             const auto mode=g_mousePolicyMode.load(std::memory_order_acquire);
+            const auto focus=g_desktopMouseFocusEpoch.load(std::memory_order_acquire);
             ymcc::sleeppower::SharedPowerV1 power;
             if(mode&&captureSharedPowerLifecycle(power)&&inputHostConfiguredPersona()=="disabled"){
                 const auto route=nativeDesktopMouseCandidate(power.generation);
@@ -71593,6 +71607,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
                     next->route=route->route;
                     if(backend=="joyxoff")next->reader=JOYXOFF_EXE;
                     next->boundary=boundary;next->mode=mode;next->power=power.generation;
+                    next->focus=focus;
                     next->suspend=g_sharedPowerSuspendSerial.load(std::memory_order_acquire);
                     next->started=GetTickCount64();
                     if(nativeDesktopMouseRequestMatches(*next)&&sharedPowerLifecycleCurrent(power)&&requestCurrent()&&

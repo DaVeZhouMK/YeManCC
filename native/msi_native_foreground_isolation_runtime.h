@@ -58,8 +58,9 @@ struct NativeForegroundRefreshTarget {HidHidePhysicalIdentity source;bool xusb=f
 struct NativeDesktopMouseRequest {
     static constexpr int kFresh=1,kOutputClaimed=2;
     std::wstring route,reader;
-    uint64_t power=0,suspend=0,started=0,boundary=0;
+    uint64_t power=0,suspend=0,started=0,boundary=0,focus=0;
     int mode=0;
+    mutable std::atomic<bool> visibilityStarted{false}; // lifecycle owner crosses the cold focus fence
     mutable std::atomic<uint64_t> refreshedAt{0};
     // 0 waiting, kFresh proved, kOutputClaimed may emit, -1 retired,
     // Stopping (failed input) and yielding (normal handoff) both withhold return until stop.
@@ -77,6 +78,7 @@ static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDes
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRefreshed;
 static void nativeDesktopMouseInputChanged();
 static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest&) noexcept;
+static bool nativeDesktopMouseCommitVisibility(const NativeDesktopMouseRequest&) noexcept;
 struct MsiColdReturnReceipt {
     uint64_t ticket=0,power=0,intent=0;
     std::string root;
@@ -2030,6 +2032,11 @@ static bool msiNativeForegroundRestoreLocked(const char* reason,bool exitOwner=f
         msiNativeForegroundReceipt("restore-wait","same-cycle-helper-still-live");return false;
     }
 
+    if(s.desktopMouse && !s.desktopMouse->visibilityStarted.load(std::memory_order_acquire)){
+        msiNativeForegroundReceipt("restored-config","desktop-visibility-not-issued");
+        msiNativeForegroundClearLeaseLocked();return !s.active;
+    }
+
     if(s.cycleForRestore && s.cycleIssued && s.cycleAccepted && !s.refreshSeriesActive){
         msiNativeForegroundReceipt("restored",reason);msiNativeForegroundClearLeaseLocked();return true;
     }
@@ -2698,6 +2705,10 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     }
     if(!msiNativeForegroundLeaseCurrent()){
         if(s.nativeVisibilitySession)(void)msiNativeForegroundRestoreLocked("native-owner-retired-after-reservation");
+        return;
+    }
+    if(s.desktopMouse && !nativeDesktopMouseCommitVisibility(*s.desktopMouse)){
+        if(s.nativeVisibilitySession)(void)msiNativeForegroundRestoreLocked("desktop-focus-retired-before-hide");
         return;
     }
     s.active=true;

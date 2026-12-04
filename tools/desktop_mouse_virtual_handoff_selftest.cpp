@@ -41,7 +41,9 @@ static json mouseModeStateLocked(){return {{"on",ymccHeld.load()||joyRunning.loa
 struct NativeDesktopMouseRequest {
     static constexpr int kFresh=1,kOutputClaimed=2;
     std::wstring reader;
-    std::uint64_t power=0;
+    std::uint64_t power=0,boundary=0,focus=0;
+    int mode=0;
+    mutable std::atomic<bool> visibilityStarted{false};
     mutable std::atomic<int> input{0};
     mutable std::atomic<bool> topologyDirty{false};
     mutable std::atomic<std::uint64_t> topologyNotice{0},topologyChecked{0};
@@ -112,6 +114,8 @@ struct NativeGameValveSnapshot {
 static std::atomic<std::uint64_t> g_desktopMouseGameLaunches{0},g_desktopMouseGameProofAfterLaunch{0};
 static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveObservation,g_focusLightFallbackObservation;
 static std::atomic<int> g_mousePolicyMode{0};
+static std::atomic<std::uint64_t> g_desktopMouseSafety{1},g_desktopMouseFocusEpoch{1};
+static std::atomic<bool> g_desktopMouseBackendSelected{false};
 static std::atomic<bool> g_focusIsolationPrepared{false},g_msiNativeForegroundWaitingForLight{false},g_msiNativeForegroundDesiredUi{false};
 static struct {std::string deviceClass;} g_machineIdentity;
 static bool radialOwns=false,libraryOwns=false,overlayOwns=false,steamFallback=false,qualified=false;
@@ -147,6 +151,30 @@ static bool nativeDesktopMouseSameRoute(DWORD slot,unsigned identity,std::uint64
 
 static int checks=0;
 static void need(bool value,const char* label){if(!value)throw std::runtime_error(label);++checks;}
+static void testColdAutoFocus(){
+    for(const bool ymcc:{false,true}){
+        g_desktopMouseBackendSelected=ymcc;g_mousePolicyMode=1;
+        NativeDesktopMouseRequest request;
+        request.mode=1;request.boundary=g_desktopMouseSafety.load();request.focus=g_desktopMouseFocusEpoch.load();
+        if(!ymcc)request.reader=L"JoyXoff.exe";
+        need(testNativeDesktopMouseRequestMatches(request),"current Auto desktop focus can prepare an exclusive lease");
+        ++g_desktopMouseFocusEpoch;
+        need(!testNativeDesktopMouseRequestMatches(request),"stale Auto focus cannot begin desktop isolation");
+        need(!nativeDesktopMouseCommitVisibility(request)&&!request.visibilityStarted,
+            "late foreground change after reservation still prevents visibility mutation");
+        request.focus=g_desktopMouseFocusEpoch.load();
+        need(nativeDesktopMouseCommitVisibility(request)&&request.visibilityStarted,
+            "current Auto focus commits the existing visibility path");
+        ++g_desktopMouseFocusEpoch;
+        need(testNativeDesktopMouseRequestMatches(request),"an already committed lease does not yield to an unknown focus");
+        ++g_desktopMouseSafety;
+        need(!testNativeDesktopMouseRequestMatches(request),"a hard owner boundary still revokes the committed lease");
+        request.visibilityStarted=false;request.mode=2;request.boundary=g_desktopMouseSafety.load();g_mousePolicyMode=2;
+        need(testNativeDesktopMouseRequestMatches(request)&&nativeDesktopMouseCommitVisibility(request),
+            "manual On does not inherit the Auto cold focus gate");
+    }
+    g_mousePolicyMode=0;
+}
 static void testJoySourceCompetition(){
     using R=NativeDesktopMouseRequest;
     const auto reset=[](int input,bool joy=true){
@@ -569,6 +597,7 @@ static void testRelease(bool joy,bool steam){
     g_desktopMouseTakeover.setOwned(false);g_inputHostLifecycleWorkQueue.clear();g_inputHostLifecycleWorkRequested=false;
 }
 int main(){try{
+    testColdAutoFocus();
     testJoySourceCompetition();
     testExactXusbRoot();
     testRelease(false,false);testRelease(true,true);testRefreshReadback();testLightChoice();
