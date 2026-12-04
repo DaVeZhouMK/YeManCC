@@ -636,8 +636,33 @@ export async function invoke(cmd:string,args:any={}){
   return f.backgroundState={...state,selector:'memory-background-'+f.backgroundSelectionSerial};
  }
  if(cmd==='settings.location')return {directory:'G:\\YMCC-H5-Memory',file:'G:\\YMCC-H5-Memory\\yeman-settings.json',backup:'G:\\YMCC-H5-Memory\\yeman-settings.json.bak'};
- if(cmd==='settings.read')return {stamp:String(stamp),unchanged:false,content:files.get(args.path)||JSON.stringify({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:fixture().navigationShortcuts||[]}},outputTarget:{persona:'steamdeck',buttonMappingEnabled:true,gyroEnabled:true},gyroMotion:{enabled:true}},rtss:{monitorOutput:{enabled:true,output:'ymcc'}}})};
+ if(cmd==='settings.read'){
+  const f=fixture()?.lightingTuning;
+  if(f&&!f.editDisk){
+   f.editDisk=(patch:any)=>{
+    const document=JSON.parse(files.get(args.path)!);
+    const feedback=(document.gamepad??={}).feedback??={};
+    Object.assign(feedback.lighting??={},patch);
+    files.set(args.path,JSON.stringify(document));stamp++;
+   };
+  }
+  return {stamp:String(stamp),unchanged:false,content:files.get(args.path)||JSON.stringify({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:fixture().navigationShortcuts||[]}},outputTarget:{persona:'steamdeck',buttonMappingEnabled:true,gyroEnabled:true},gyroMotion:{enabled:true}},rtss:{monitorOutput:{enabled:true,output:'ymcc'}}})};
+ }
  if(cmd==='settings.write'){
+  const lighting=fixture()?.lightingTuning;
+  if(lighting){
+   const proposed=JSON.parse(args.content).gamepad?.feedback?.lighting;
+   const previous=args.baseline?.gamepad?.feedback?.lighting;
+   const keys=Object.keys(proposed||{}).filter(key=>proposed[key]!==previous?.[key]);
+   if(keys.length){
+    const delta=Object.fromEntries(keys.map(key=>[key,proposed[key]]));
+    lighting.writes.push(delta);
+    const reply=lighting.hold ? await new Promise<string>(resolve=>{lighting.hold=false;lighting.release=(reply:string)=>{delete lighting.release;resolve(reply);};}) : 'accepted';
+    if(reply==='reject')return {ok:false,content:''};
+    if(reply!=='mismatch')lighting.editDisk(delta);
+    return {ok:true,content:files.get(args.path)};
+   }
+  }
   const tuning=fixture()?.appearanceTuning;
   if(tuning){
    const submitted=JSON.parse(args.content);
@@ -1081,6 +1106,10 @@ export async function invoke(cmd:string,args:any={}){
  if(steamMouseSeed&&cmd==='summon.get')return {enabled:true,bDoubleMinimize:true,tdpShortcut:true,fpsShortcut:true,killGame:true,openKeyboard:true,returnDesktop:true,mouseToggle:true,mouseBackend:steamMouseSeed==='legacy-steam'?'steam':fixture()?.mouseModeState?.backend??'joyxoff'};
  if(cmd==='summon.get')return {enabled:true,bDoubleMinimize:true,tdpShortcut:true,fpsShortcut:true,killGame:true,openKeyboard:true,returnDesktop:true,mouseToggle:true};
  if(cmd==='gamepad.feedbackCapabilities')return {ledAvailable:true,brightnessAvailable:true,vibrationAvailable:true,familySupportsLighting:true,lightingBackendImplemented:true,physicalPrimarySlot:0,supportsSecondColor:true,ledEffects:['solid','breathing','rainbow'],ledPresets:[],vibrationReason:'ok',ledReason:'ok'};
+ if(cmd==='gamepad.setLed'&&fixture()?.lightingTuning){
+  fixture().lightingTuning.applies.push(structuredClone(args));
+  return {ok:true,physicalEffectVerified:false};
+ }
  if(cmd==='gamepad.vibrate'&&fixture()?.manualVibrationFeedback){
   const f=fixture().manualVibrationFeedback;
   f.calls.push(structuredClone(args));

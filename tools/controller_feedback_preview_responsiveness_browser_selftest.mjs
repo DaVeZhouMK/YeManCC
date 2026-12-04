@@ -54,6 +54,7 @@ const mocks = {
   '@/bridge/yeman': `export async function summonGet(){return {enabled:true}};`,
   '@/robust/frontendDiagnostics': `export function reportFrontendTrace(){};export function observeGamepadOverlaySessionEntry(){};`,
   '@/bridge/settingsRepository': `export function getSettingsRecoveryState(){return {persisted:true}};export async function loadSettings(){return structuredClone(window.f.settings)};
+export async function saveControllerLightingTuning(){throw Error('Lighting tuning uses the full-navigation fixture and the real settings repository');}
 export async function saveSettingsSection(section,value){const state=window.f,snapshot=JSON.parse(JSON.stringify(value));state.saved.push({section,value:snapshot});const reply=state.saveReplies?.shift();if(reply?.deferred)await new Promise((resolve,reject)=>state.pendingSaves.push({resolve,reject}));if(reply?.reject)throw Error('MEMORY_SETTINGS_WRITE_UNCONFIRMED');
 const old=state.settings[section].feedback;state.settings[section].feedback={...old,...snapshot.feedback,lighting:{...old.lighting,...snapshot.feedback.lighting}};
 state.committed.push({section,value:structuredClone(state.settings[section])})};`,

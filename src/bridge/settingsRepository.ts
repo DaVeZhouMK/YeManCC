@@ -1281,6 +1281,36 @@ export async function saveSettingsSection(section: SettingsSection, value: JsonO
   await run;
 }
 
+export async function saveControllerLightingTuning(field: 'brightness' | 'speed', value: number,
+  baseline: { value: number; mode: string }, isCurrent: () => boolean): Promise<{ confirmed: boolean; lighting: JsonObject } | undefined> {
+  const generation = settingsGeneration;
+  const run = writeQueue.then(async () => {
+    assertSettingsGeneration(generation);
+    if (!isCurrent()) return;
+    const current = await loadSettings();
+    assertSettingsGeneration(generation);
+    if (!isCurrent()) return;
+    if (!recoveryState.persisted) throw Error('灯光设置尚未确认');
+    const lighting = current.gamepad.feedback.lighting;
+    const number = Number(lighting[field]);
+    const saved = Number.isFinite(number) ? Math.min(100, Math.max(0, Math.round(number))) : DEFAULTS.gamepad.feedback.lighting[field];
+    // Check the edited value and the saved policy that made this control available.
+    if (saved !== baseline.value || lighting.ownership === 'oem' || lighting.enabled !== true ||
+        (field === 'brightness' ? lighting.off === true : lighting.mode !== baseline.mode)) {
+      return { confirmed: false, lighting };
+    }
+    const next = normalize(current);
+    next.gamepad.feedback.lighting[field] = value;
+    const committed = await writeSettings(next, current, generation, SETTINGS_FILE);
+    cache = committed;
+    const actual = committed.gamepad.feedback.lighting;
+    return { confirmed: actual[field] === value && actual.ownership !== 'oem' && actual.enabled === true &&
+      (field === 'brightness' ? actual.off !== true : actual.mode === baseline.mode), lighting: snapshotSettingsData(actual) };
+  });
+  writeQueue = run.then(() => {}, () => {});
+  return run;
+}
+
 export class QuickAppListChanged extends Error {
   constructor() { super('应用列表已在别处更新，请重新读取后再修改'); }
 }

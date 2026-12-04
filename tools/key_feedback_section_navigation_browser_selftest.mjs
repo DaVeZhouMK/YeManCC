@@ -33,6 +33,110 @@ await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0
 const cases=[],failures=[];
 const routeFilter=process.env.YMCC_SECTION_FEEDBACK_ROUTE;
 const modeFilter=process.env.YMCC_SECTION_FEEDBACK_MODE;
+async function lightingTuningFeedback(page,input,expected){
+  await page.evaluate(()=>{window.__fixture.lightingTuning={writes:[],applies:[]};});
+  await page.locator('[data-controller-section="feedback"]').tap();
+  const enable=page.getByRole('switch',{name:'启用控制',exact:true});
+  const light=page.getByRole('switch',{name:'灯光亮度',exact:true});
+  const effect=page.getByRole('button',{name:'灯光效果',exact:true});
+  const brightness=page.getByRole('slider',{name:'亮度',exact:true});
+  const speed=page.getByRole('slider',{name:'速度',exact:true});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;window.__fixture.lightingTuning.writes=[];window.__fixture.lightingTuning.applies=[];});
+  const state=()=>page.evaluate(()=>{const f=window.__fixture.lightingTuning;return {writes:f.writes,applies:f.applies};});
+  const hold=()=>page.evaluate(()=>{window.__fixture.lightingTuning.hold=true;});
+  const held=()=>page.waitForFunction(()=>window.__fixture.lightingTuning.release);
+  const reply=value=>page.evaluate(value=>window.__fixture.lightingTuning.release(value),value);
+  const waitApplied=()=>page.waitForFunction(()=>window.__fixture.lightingTuning.applies.length===1);
+  await enable.focus();await clear();await hold();
+  assert.deepEqual(await input('confirm'),[]);await held();assert.deepEqual(await sounds(),[]);
+  await reply('accepted');await waitApplied();assert.deepEqual(await sounds(),expected('ToggleOn'));
+  await clear();await light.tap();await waitApplied();assert.deepEqual(await sounds(),expected('ToggleOff'));
+  assert.ok(await brightness.isDisabled(),'The switch disables rather than navigates into brightness');
+  await clear();await light.tap();await waitApplied();assert.deepEqual(await sounds(),expected('ToggleOn'));
+  await clear();await hold();await light.tap();await held();await reply('reject');
+  await page.locator('.feedback-save-receipt').waitFor();
+  assert.equal(await light.getAttribute('aria-checked'),'true');
+  assert.deepEqual(await sounds(),[],'A refused lighting switch does not play ToggleOff');
+  assert.deepEqual(await state(),{writes:[{off:true}],applies:[]});
+  await clear();
+  assert.ok(await speed.isDisabled(),'Solid has no adjustable speed');
+  await effect.tap();await page.getByRole('option',{name:/呼吸/}).tap();
+  await page.waitForFunction(()=>!document.querySelector('input[aria-label="速度"]').disabled);
+  await waitApplied();
+  await brightness.focus();await clear();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await speed.evaluate(el=>el===document.activeElement),true);
+  assert.deepEqual(await input('nav-left'),expected('BasicNav'));
+  assert.equal(await brightness.evaluate(el=>el===document.activeElement),true);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.deepEqual(await input('nav-right'),expected('SliderUp'));
+  assert.deepEqual(await input('nav-right'),expected('SliderUp'));
+  assert.equal(await brightness.inputValue(),'67');
+  assert.deepEqual(await input('back'),[]);
+  assert.deepEqual({value:await brightness.inputValue(),...await state()},{value:'65',writes:[],applies:[]},'B must undo draft and never save LED steps');
+
+  const step=async slider=>{await slider.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));assert.deepEqual(await input('nav-right'),expected('SliderUp'));};
+  await step(speed);assert.deepEqual(await input('confirm'),expected('DefaultOk'));await waitApplied();
+  assert.deepEqual((await state()).writes,[{speed:56}]);
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'The save never adds another cue');
+
+  await clear();await step(brightness);
+  await page.evaluate(()=>window.__fixture.lightingTuning.editDisk({brightness:43,speed:71}));
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await page.waitForFunction(()=>document.querySelector('input[aria-label="亮度"]').value==='43');
+  assert.equal(await speed.inputValue(),'71');
+  assert.deepEqual(await state(),{writes:[],applies:[]},'A same-field conflict keeps the newer value and sends no LED request');
+
+  await clear();await step(speed);await hold();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await held();await reply('mismatch');
+  await page.locator('.feedback-save-receipt').waitFor();
+  assert.equal(await speed.inputValue(),'71');
+  assert.deepEqual(await state(),{writes:[{speed:72}],applies:[]});
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Unconfirmed receipt cannot add accepted feedback');
+
+  await clear();await step(brightness);await hold();await input('confirm');await held();
+  await page.evaluate(()=>window.__fixture.lightingTuning.editDisk({color:'#f4d89d',speed:75}));
+  await reply('accepted');await waitApplied();
+  assert.deepEqual((await state()).writes,[{brightness:44}]);
+  assert.equal((await state()).applies[0].color,'#f4d89d');
+  assert.equal((await state()).applies[0].speed,75,'Apply the confirmed document, not stale siblings');
+
+  await clear();await speed.scrollIntoViewIfNeeded();
+  const track=await speed.boundingBox();assert.ok(track);
+  await page.touchscreen.tap(track.x+track.width*.25,track.y+track.height/2);
+  await waitApplied();
+  assert.equal((await state()).writes.length,1);
+  assert.deepEqual(await sounds(),expected('SliderDown'));
+
+  await clear();await step(brightness);
+  await page.evaluate(()=>window.dispatchEvent(new CustomEvent('ipc:window.hidden')));
+  await page.evaluate(()=>window.dispatchEvent(new CustomEvent('ipc:window.shown')));
+  assert.equal(await brightness.inputValue(),'44');
+  await brightness.evaluate(el=>{el.value='95';el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));});
+  assert.equal(await brightness.inputValue(),'44');
+  assert.deepEqual(await state(),{writes:[],applies:[]});
+
+  await step(brightness);await hold();assert.deepEqual(await input('confirm'),expected('DefaultOk'));await held();
+  await page.evaluate(()=>{
+    window.dispatchEvent(new CustomEvent('ipc:window.hidden'));
+    window.dispatchEvent(new CustomEvent('ipc:window.shown'));
+  });
+  await reply('accepted');
+  await page.waitForFunction(()=>!document.querySelector('input[aria-label="亮度"]').disabled);
+  assert.deepEqual(await state(),{writes:[{brightness:45}],applies:[]},'A committed value survives hiding without replaying hardware');
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'A late save never emits a second cue');
+  await clear();
+  await step(brightness);await clear();
+  const power=await page.evaluate(()=>{
+    const f=window.__uiPowerFixture;
+    const state={...f.state,generation:4,suspendSerial:3,observedNotificationSequence:11,publicationRevision:11};
+    f.state=state;window.__emitNativeEvent('power.lifecycleChanged',state);return [4,3,11];
+  });
+  await page.waitForFunction(stamp=>JSON.stringify(window.__sectionFeedback.scope())===JSON.stringify(stamp),power);
+  assert.equal(await brightness.inputValue(),'45');
+  assert.deepEqual(await state(),{writes:[],applies:[]});
+}
 async function manualVibrationFeedback(page,input,expected){
   await page.evaluate(()=>{window.__fixture.manualVibrationFeedback={calls:[]};});
   const tab=page.locator('[data-controller-section="feedback"]');
@@ -4961,7 +5065,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning']];
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     if(mode==='library-handoff'&&modeFilter!==mode)continue;
@@ -5065,8 +5169,8 @@ try{
         return f.sounds.slice();
       },{action,stamp,keyFeedbackConfirm,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
-      if(mode==='manual-vibration'){
-        await manualVibrationFeedback(page,input,expected);
+      if(mode==='manual-vibration'||mode==='lighting-tuning'){
+        await (mode==='manual-vibration'?manualVibrationFeedback:lightingTuningFeedback)(page,input,expected);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
         cases.push(name);
