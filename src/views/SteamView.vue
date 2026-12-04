@@ -562,6 +562,7 @@ function confirmSteamState(
 }
 
 let addonRefreshPending = false, addonRefreshRunning = false, addonViewEpoch = 0;
+const addonLaunchBusy = ref(false);
 function retireAddonRefresh() {
   ++addonViewEpoch;
   if (addonRefreshRunning) addonRefreshPending = true;
@@ -598,16 +599,20 @@ function refresh() {
   void flushAddonRefresh();
 }
 
+function ownsSteamButtonPresentation(target: HTMLElement) {
+  if (!steamActive || !isUiVisible() || !target.isConnected || !target.getClientRects().length ||
+      getComputedStyle(target).visibility !== 'visible') return false;
+  const modal = topGamepadModal(document);
+  return !modal || modal.contains(target);
+}
+
 function captureSteamButtonFeedback(event: MouseEvent) {
   const origin = captureKeyFeedbackPopupActivation(event);
   if (!origin) return;
   const target = event.currentTarget as HTMLElement;
   const epoch = steamSectionFeedbackEpoch;
   return () => {
-    if (epoch !== steamSectionFeedbackEpoch || !steamActive || !isUiVisible() ||
-        !target.isConnected || !target.getClientRects().length || getComputedStyle(target).visibility !== 'visible') return;
-    const modal = topGamepadModal(document);
-    if (!modal || modal.contains(target)) sendKeyFeedback('DefaultOk', target, origin);
+    if (epoch === steamSectionFeedbackEpoch && ownsSteamButtonPresentation(target)) sendKeyFeedback('DefaultOk', target, origin);
   };
 }
 
@@ -685,21 +690,24 @@ async function addCustomAddon() {
   }
 }
 
-async function launchCustomAddon(addon: SteamCustomAddon) {
+async function launchLinkedAddon(event: MouseEvent, exe: string) {
+  if (busy.value || addonLaunchBusy.value) return;
+  const target = event.currentTarget as HTMLElement;
+  if (!ownsSteamButtonPresentation(target)) return;
+  const accepted = captureSteamButtonFeedback(event);
+  const section = steamSectionFeedbackEpoch, view = addonViewEpoch;
+  const current = () => section === steamSectionFeedbackEpoch && view === addonViewEpoch &&
+    steamActive && isUiVisible() && target.isConnected;
   errMsg.value = '';
+  addonLaunchBusy.value = true;
   try {
-    await launchSteamAddon(addon.exe, { userInitiated: true });
+    const result = await launchSteamAddon(exe, { userInitiated: true, isCurrent: current,
+      onDispatched: () => { if (current()) accepted?.(); } });
+    if (result !== true && current()) errMsg.value = '启动失败：原生组件未确认启动请求';
   } catch (e) {
-    errMsg.value = '启动失败：' + (e as Error).message;
-  }
-}
-
-async function launchFixedAddon(exe: string) {
-  errMsg.value = '';
-  try {
-    await launchSteamAddon(exe, { userInitiated: true });
-  } catch (e) {
-    errMsg.value = '启动失败：' + (e as Error).message;
+    if (current()) errMsg.value = '启动失败：' + (e as Error).message;
+  } finally {
+    addonLaunchBusy.value = false;
   }
 }
 
@@ -1087,9 +1095,9 @@ onBeforeUnmount(() => {
      </section>
     <section class="card addon-card">
       <h3 class="card-title addon-card-title"><InlineIcon name="link" /> 联动启动项</h3>
-      <div id="steam-addon-list" class="addon-list">
+      <div id="steam-addon-list" class="addon-list" :aria-busy="addonLaunchBusy">
         <div v-for="(l, index) in STEAM_ADDONS" :key="l.key" class="addon-row" :data-gp-row="4 + index">
-          <button class="addon-launch-btn" :data-gp-row="4 + index" data-gp-col="1" :disabled="busy" title="启动程序" @click="launchFixedAddon(l.exe)">
+          <button class="addon-launch-btn" data-key-feedback-own-cue :data-gp-row="4 + index" data-gp-col="1" :disabled="busy" title="启动程序" @click="launchLinkedAddon($event, l.exe)">
             <InlineIcon name="play" /> 启动
           </button>
           <Toggle
@@ -1105,7 +1113,7 @@ onBeforeUnmount(() => {
         <div class="custom-addon-divider">自选联动启动项</div>
         <div v-if="customAddons.length === 0" class="empty-addon">暂无自选程序</div>
         <div v-for="(addon, index) in customAddons" :key="addon.id" class="custom-addon-row" :data-gp-row="4 + STEAM_ADDONS.length + index">
-          <button class="addon-launch-btn" :data-gp-row="4 + STEAM_ADDONS.length + index" data-gp-col="1" :disabled="busy" title="启动程序" @click="launchCustomAddon(addon)">
+          <button class="addon-launch-btn" data-key-feedback-own-cue :data-gp-row="4 + STEAM_ADDONS.length + index" data-gp-col="1" :disabled="busy" title="启动程序" @click="launchLinkedAddon($event, addon.exe)">
             <InlineIcon name="play" /> 启动
           </button>
           <Toggle

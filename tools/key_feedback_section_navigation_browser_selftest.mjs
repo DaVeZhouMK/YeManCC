@@ -2485,6 +2485,63 @@ async function monitorEditorFeedback(page,input,expected){
   await modal.waitFor({state:'detached'});
   assert.deepEqual(await sounds(),[],'Unmount never manufactures a closing cue');
 }
+async function steamLinkedLaunchFeedback(page,input,expected){
+  const integration=page.locator('[data-settings-section="integration"]');
+  const library=page.locator('[data-settings-section="library"]');
+  const list=page.locator('#steam-addon-list');
+  const fixed=list.locator('.addon-row').first();
+  const custom=list.locator('.custom-addon-row');
+  const launch=row=>row.getByRole('button',{name:'启动',exact:true});
+  const calls=()=>page.evaluate(()=>window.__fixture.steamLinkedLaunchFeedback.calls.slice());
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const held=()=>page.waitForFunction(()=>window.__fixture.steamLinkedLaunchFeedback.release);
+  const settle=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  const release=async result=>{
+    await page.evaluate(result=>window.__fixture.steamLinkedLaunchFeedback.release(result),result);
+    await settle();
+  };
+  const reach=async row=>{
+    await row.getByRole('switch').focus();
+    assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+    assert.equal(await launch(row).evaluate(node=>document.activeElement===node),true);
+  };
+  await integration.focus();assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  await launch(custom).waitFor();
+  await reach(fixed);
+  assert.deepEqual(await input('confirm'),[],'A must not confirm before the linked executable is dispatched');
+  await held();
+  assert.deepEqual(await calls(),[{cmd:'shell.execute',program:'C:\\SOFT\\Lossless.Scaling\\LosslessScaling.exe',args:[]}]);
+  assert.deepEqual(await input('confirm'),[]);
+  await launch(custom).tap();assert.equal((await calls()).length,1,'One dispatch across either button while pending');
+  await release(true);assert.deepEqual(await sounds(),expected('DefaultOk'));
+
+  for(const result of [false,{ok:true}]){
+    await reach(fixed);assert.deepEqual(await input('confirm'),[]);await held();
+    await release(result);assert.deepEqual(await sounds(),[]);
+  }
+  await clear();await launch(fixed).tap();await held();assert.deepEqual(await sounds(),[]);
+  await release(true);assert.deepEqual(await sounds(),expected('DefaultOk'));
+
+  await reach(custom);assert.deepEqual(await input('confirm'),[]);await held();
+  assert.deepEqual((await calls()).at(-1),{cmd:'steam.ui.launch',userInitiated:true,selectedExecutable:'C:\\Fixture\\Steam.exe'});
+  await release({ok:true,alreadyRunning:true,dispatched:false});assert.deepEqual(await sounds(),[]);
+  await reach(custom);assert.deepEqual(await input('confirm'),[]);await held();
+  await release({ok:true,alreadyRunning:false,dispatched:true});assert.deepEqual(await sounds(),expected('DefaultOk'));
+
+  await reach(custom);assert.deepEqual(await input('confirm'),[]);await held();
+  await library.tap();await integration.tap();await clear();
+  await release({ok:true,alreadyRunning:false,dispatched:true});
+  assert.deepEqual(await sounds(),[],'A replaced section does not replay a launch confirmation');
+
+  await reach(fixed);assert.deepEqual(await input('confirm'),[]);await held();
+  await page.evaluate(()=>{
+    window.dispatchEvent(new Event('ipc:window.minimized'));
+    window.dispatchEvent(new Event('ipc:window.restored'));
+  });
+  await release(true);assert.deepEqual(await sounds(),[]);
+  assert.equal((await calls()).length,8);
+}
 async function steamSessionFeedback(page,input,expected){
   const status=page.locator('.steam-state-card');
   const powerButton=page.locator('.steam-power-button');
@@ -3941,7 +3998,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','linked-launch'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -3960,6 +4017,12 @@ try{
           const url='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
           fixture.backgroundState={enabled:true,kind:'image',url,file:'existing.png',selector:'initial'};
           fixture.backgroundSelectionFeedback={url,picks:0,writes:[]};
+        }});
+      });
+      if(mode==='linked-launch')await page.addInitScript(()=>{
+        let fixture;
+        Object.defineProperty(window,'__fixture',{configurable:true,get:()=>fixture,set:value=>{
+          fixture=value;fixture.steamLinkedLaunchFeedback={calls:[],exe:'C:\\Fixture\\Steam.exe'};
         }});
       });
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
@@ -4012,7 +4075,7 @@ try{
       if(route==='/fan'||route==='/sleep'||route==='/rtss'||route==='/radial'||route==='/settings'||route==='/steam'||mode==='shortcuts'||mode==='calibration'){
         if(route==='/fan')await fanCurveFeedback(page,input,expected);
         else if(route==='/sleep')await sleepControlFeedback(page,input,expected);
-        else if(route==='/steam')await (mode==='session-actions'?steamSessionFeedback:mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
+        else if(route==='/steam')await (mode==='linked-launch'?steamLinkedLaunchFeedback:mode==='session-actions'?steamSessionFeedback:mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
         else if(mode==='calibration')await calibrationFeedback(page,input,expected);
         else if(mode==='wallpaper-position')await wallpaperPositionFeedback(page,input,expected);
         else if(mode==='wallpaper-selection')await wallpaperSelectionFeedback(page,input,expected);

@@ -201,6 +201,17 @@ if(losslessSeed){
  (window as any).__losslessMemory=losslessMemory;
 }
 export async function invoke(cmd:string,args:any={}){
+ const linkedLaunch=fixture()?.steamLinkedLaunchFeedback;
+ if(linkedLaunch){
+  const p=String(args.path??'');
+  if(cmd==='fs.readDir'&&p.endsWith('\\YeManSteam'))return [{name:'custom-steam.txt',isFile:true}];
+  if(cmd==='fs.readTextFile'&&p.endsWith('\\YeManSteam\\custom-steam.txt'))return linkedLaunch.exe+'\r\n';
+  if(cmd==='shell.execute'||cmd==='steam.ui.launch'){
+   linkedLaunch.calls.push({cmd,...structuredClone(args)});
+   if(linkedLaunch.release)throw Error('Overlapping link dispatch');
+   return new Promise(resolve=>{linkedLaunch.release=(result:any)=>{delete linkedLaunch.release;resolve(result);};});
+  }
+ }
  if(cmd.startsWith('controller.axisCalibration.') && fixture()?.calibrationFeedback) {
   return calibrationFeedbackCommand(fixture().calibrationFeedback,cmd,args,emitNativeEvent);
  }

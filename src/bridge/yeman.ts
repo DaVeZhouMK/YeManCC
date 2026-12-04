@@ -4190,13 +4190,20 @@ export async function launchSteam(options?: { userInitiated: true; isCurrent?:()
 }
 
 /** Explicit linked-program action. Only a literal Steam executable joins the Steam owner. */
-export async function launchSteamAddon(executable:string, options?:{userInitiated:true;isCurrent?:()=>boolean}):Promise<boolean> {
+export async function launchSteamAddon(executable:string, options?:{
+  userInitiated:true;isCurrent?:()=>boolean;onDispatched?:()=>void;
+}):Promise<boolean> {
   if (options?.userInitiated !== true) throw new Error('联动程序只允许手动启动');
   if (options.isCurrent && !options.isCurrent()) throw new Error('启动请求已取消或过期');
   if (/(?:^|[\\/])steam\.exe$/i.test(executable)) {
-    await launchSteam({ ...options, selectedExecutable:executable });
+    const dispatched = await launchSteam({ ...options, selectedExecutable:executable });
+    // Existing callers accept an already-running Steam session; only a new
+    // dispatch owns action feedback for the Steam linked-program button.
+    if (dispatched) options.onDispatched?.();
     return true;
   } else {
-    return await shell.execute(executable, []);
+    const dispatched = await shell.execute(executable, []);
+    if (dispatched === true) options.onDispatched?.();
+    return dispatched;
   }
 }
