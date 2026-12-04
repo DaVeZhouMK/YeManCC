@@ -9,7 +9,7 @@ import BootModeFields from './BootModeFields.vue';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { isControlAvailable, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
+import { isControlAvailable, isGamepadFocusCandidate, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
 import { BOOT_MODE_IDS, BOOT_MODE_LABELS, BOOT_MODE_CATEGORIES, cloneBootValue, previewBootMode, bootGlobalModuleUnresolved, adoptBootGlobalModule, setBootModeModuleScope, sameBootModeEditableContent, type BootModeDocument, type BootModeSnapshot, type BootModeId, type BootModeCategory, type BootModeModule, type BootConfig } from '@/bridge/bootModeModel';
 import type { BootDeviceCapabilities } from '@/bridge/bootModeModel';
 
@@ -281,10 +281,7 @@ function keydown(event: KeyboardEvent) {
 const rememberedFields = new Map<string, HTMLElement>();
 const fieldMemoryKey = () => selected.value + ':' + category.value;
 function admittedControl(el: HTMLElement): boolean {
-  const style = getComputedStyle(el);
-  return !el.matches(':disabled,[aria-disabled="true"],[tabindex="-1"],[data-gp-ignore]') &&
-    !el.closest('[inert],[hidden],[aria-hidden="true"]') && !!el.getClientRects().length &&
-    style.display !== 'none' && style.visibility !== 'hidden';
+  return !el.matches('[tabindex="-1"]') && isGamepadFocusCandidate(el);
 }
 function fieldRows() {
   const items = Array.from(scroll.value?.querySelectorAll<HTMLElement>(focusable) || [])
@@ -311,19 +308,22 @@ function enterCategoryFields() {
     ? remembered : fieldRows()[0]?.[0]?.el;
   if (target) focusGamepadElement(target);
 }
+function ownsCategoryNavigation(host: HTMLElement): boolean {
+  return !disposed && props.active && !blocked.value && !localModal.value && root.value === host &&
+    topGamepadModal(document) === host && !openGamepadDropdown(host);
+}
 function categoryNavigation(event: Event) {
-  if (event.defaultPrevented || !props.active || blocked.value || localModal.value) return;
+  if (event.defaultPrevented) return;
   const action = (event as CustomEvent<{ action?: string }>).detail?.action;
   if (!action || !['nav-left', 'nav-right', 'nav-up', 'nav-down'].includes(action)) return;
   const host = root.value, active = document.activeElement;
-  if (!host || !(active instanceof HTMLElement) || !host.contains(active) || active.closest('[inert]')) return;
-  const modals = Array.from(document.querySelectorAll<HTMLElement>('[data-gp-modal]')).filter(admittedControl);
-  if (modals[modals.length - 1] !== host || host.querySelector('[aria-expanded="true"][aria-haspopup="listbox"]')) return;
+  if (!host || !(active instanceof HTMLElement) || !host.contains(active) || !admittedControl(active) || !ownsCategoryNavigation(host)) return;
   if (active.matches('input[type="range"][data-boot-slider-editing]')) return;
   const rail = active.closest<HTMLElement>('[data-boot-category]');
   if (rail) {
     const buttons = Array.from(host.querySelectorAll<HTMLElement>('[data-boot-category]')).filter(admittedControl);
     const index = buttons.indexOf(rail);
+    if (index < 0) return;
     if (action === 'nav-up' && index === 0) return; // Keep the header reachable.
     event.preventDefault();
     if (action === 'nav-right') {
@@ -331,9 +331,14 @@ function categoryNavigation(event: Event) {
       if (id === category.value) enterCategoryFields();
       else {
         const power = captureKeyFeedbackGamepadPower();
+        const mode = selected.value;
         changeCategory(id);
         if (power && category.value === id) sendKeyFeedback('InnerTabs', rail, power);
-        void nextTick(() => { if (!disposed && props.active && !localModal.value && !props.externalModal) enterCategoryFields(); });
+        // The category change owns the cue, not the deferred focus placement.
+        void nextTick(() => {
+          if (document.activeElement === active && selected.value === mode && category.value === id &&
+              ownsCategoryNavigation(host) && admittedControl(rail)) enterCategoryFields();
+        });
       }
     } else if (action === 'nav-up' || action === 'nav-down') {
       const next = buttons[index + (action === 'nav-up' ? -1 : 1)];

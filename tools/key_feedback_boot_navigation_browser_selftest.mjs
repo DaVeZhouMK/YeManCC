@@ -9,6 +9,7 @@ import { buildBrowser } from './boot_modes_fixture/buildBrowser.mjs';
 
 assert(process.argv[2], 'Supply a fresh evidence path');
 const acceptanceOnly=process.argv.includes('--acceptance-only');
+const categoryOnly=process.argv.includes('--category-only');
 const out = path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 const runtime = await runtimeBundle(out);
@@ -58,6 +59,80 @@ try {
       await page.waitForFunction(name=>typeof window.__bootMemory[name]==='function',name);
       await page.evaluate(name=>window.__bootMemory[name](),name);
     };
+    if(categoryOnly){
+      await page.evaluate(()=>{window.__bootFeedback.startNative();});
+      let seq=0;
+      const input=(action,expected,label=action,stamp=[2,0,0],uiSeq=++seq)=>expects(()=>page.evaluate(async detail=>{
+        window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail}));
+        while(window.__bootFeedback.pending())await new Promise(requestAnimationFrame);
+      },{action,uiSeq,repeat:false,provenance:{session:'boot-category-fixture',keyFeedbackPower:stamp}}),expected,label);
+      const rail=name=>workbench.locator(`[data-boot-category="${name}"]`);
+      const perf=rail('performance'), controller=rail('input');
+      const inFields=()=>workbench.locator('[data-gp-pane="boot-mode-fields"]').evaluate(el=>el.contains(document.activeElement));
+      await focus(open);
+      await input('confirm','ShowModal');
+      await focus(controller);
+      await input('nav-right','InnerTabs','unselected category changes and enters without a second sound');
+      assert.equal(await controller.getAttribute('aria-pressed'),'true');
+      assert.equal(await inFields(),true);
+      await input('nav-left','BasicNav');
+      assert.equal(await active(controller),true);
+      await input('confirm',null,'A on the selected category is silent');
+      await input('nav-right','BasicNav','entering the current category only moves focus');
+      assert.equal(await inFields(),true);
+      await input('nav-right',null,'duplicate IPC cannot replay the cue',[2,0,0],seq);
+      await input('nav-left','BasicNav');
+      await input('nav-up','BasicNav');
+      assert.equal(await active(rail('optimization')),true);
+      await input('nav-up','BasicNav');
+      assert.equal(await active(perf),true);
+      await input('nav-right',null,'a stale feedback stamp cannot make sound',[1,0,0]);
+      assert.equal(await perf.getAttribute('aria-pressed'),'true');
+      assert.equal(await inFields(),true);
+      await expects(()=>controller.tap(),'InnerTabs','touch changes the same category');
+      await expects(()=>controller.tap(),null,'touch reselect does not make sound');
+      await focus(controller);
+      await input('nav-up','BasicNav');
+      const optimization=rail('optimization');
+      assert.equal(await active(optimization),true);
+      await input('confirm','InnerTabs','A confirms a different category, not generic confirmation');
+      assert.equal(await optimization.getAttribute('aria-pressed'),'true');
+      assert.equal(await saves(),0);
+      cases.push({height,path:'category navigation via Native UI input: switch, move, A, touch, duplicate, stale stamp; no save'});
+
+      await focus(perf);
+      await page.evaluate(()=>{
+        window.addEventListener('gp:page-command',()=>queueMicrotask(()=>{
+          const newer=document.querySelector('[data-boot-close]');
+          if (newer instanceof HTMLElement) newer.focus();
+        }),{once:true});
+      });
+      await input('nav-right','InnerTabs','the switch is accepted, but focus has moved before the render continuation');
+      assert.equal(await perf.getAttribute('aria-pressed'),'true');
+      assert.equal(await active(workbench.locator('[data-boot-close]')),true,'delayed field entry stole a newer focus');
+
+      await focus(controller);
+      await page.evaluate(()=>{
+        window.addEventListener('gp:page-command',()=>queueMicrotask(()=>{
+          const cover=document.createElement('div');
+          cover.id='boot-category-cover';cover.dataset.gpModal='';
+          cover.style.cssText='position:fixed;inset:0;z-index:99999';
+          cover.append(document.createElement('button'));
+          document.body.append(cover);
+        }),{once:true});
+      });
+      await input('nav-right','InnerTabs','a later cover does not undo a completed category switch');
+      assert.equal(await controller.getAttribute('aria-pressed'),'true');
+      assert.equal(await active(controller),true,'delayed field entry crossed a newer modal');
+      await page.locator('#boot-category-cover').evaluate(el=>el.remove());
+      await focus(controller);
+      await input('nav-right','BasicNav','fresh navigation works after the cover is removed');
+      assert.equal(await inFields(),true);
+      assert.deepEqual(await saved(),baseline,'category navigation never writes the stored document');
+      cases.push({height,path:'delayed field entry cannot steal newer focus or cross a top modal; no duplicate or stale cue'});
+      await page.close();
+      continue;
+    }
     if(acceptanceOnly){
       const retry=page.getByRole('button',{name:'重新读取',exact:true});
       const overview=()=>page.evaluate(()=>window.__bootMemory.overviewReads);
@@ -400,7 +475,7 @@ try {
     await page.close();
   }
   assert.deepEqual(errors,[]);
-  if(!acceptanceOnly){
+  if(!acceptanceOnly&&!categoryOnly){
     const settingsBefore=structuredClone(runtime.ports.settings);
     let storedWrites=0;
     runtime.ports.hooks.settingsWrite=()=>{storedWrites++;};

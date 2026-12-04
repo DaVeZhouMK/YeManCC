@@ -2264,6 +2264,8 @@ Steam 联动配置的固定开关和自选添加、开关、删除只走 `steam.
 
 内页标题实际切换用 `InnerTabs`（`deck_ui_misc_08.wav`），侧栏仍用 `ChangeTabs`（`deck_ui_tab_transition_01.wav`）。本机测试导出复制 Steam 原件到 YMCC 的 `sounds/key-feedback`，不处理素材、不从 Steam 路径直接播放；仍走唯一的 Native 按键音输出。
 
+开机模式工作台的分类栏应区分真实移焦与分类切换：上下移焦、进入已选分类和从字段左返只发 `BasicNav`；方向右键切到未选分类、A 或触摸实际换分类只发一次 `InnerTabs`。切分类后延迟入栏不再发音，并须复核原焦点、模式、目标分类以及当前弹窗和下拉归属；后来的焦点或上层浮层优先，同值、重复输入和旧反馈代次不补响。分类浏览不写配置，不新增 IPC、定时器或播放器。用 `key_feedback_boot_navigation_browser_selftest.mjs --category-only` 从 Native 手柄 IPC 入口验收两种分辨率的正反例。
+
 「通用开机启动」的真实方向移焦只响 `BasicNav`；A 和触摸经同一开关提交，只有原页面代次的有效回执发一次 `ToggleOn`／`ToggleOff`。风扇与 Steam 界面开关确认的是偏好保存，不代表服务已启动。控制中心的开关显示任务计划状态：仅保存偏好、任务拒绝或结果不匹配都不能确认开启，也不能挡住重试。配置拒绝、退出再进入、隐藏、上层弹窗和失效的反馈代次不得补响；不重放或撤销已提交的业务，不为发声新增读写或后台任务。用 `key_feedback_common_startup_browser_selftest.mjs` 核对两种分辨率的移焦、A、触摸和回执反例。
 
 风扇页和开机页共用 `startupDesired.fanControl`：提交时带界面原值，Native 在原设置文件锁内比较，只改这个布尔字段。其他入口先改成目标值时，同步为实际值但不写、不响；仅同一次真实变更回执且原页面还有效才发开关音。缺省字段沿用 OFF，配置损坏、错误回执及已退代的输入不补响。该偏好保存不启动风扇，不新增播放器、常驻任务、额外音效读回或重试。
