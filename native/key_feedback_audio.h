@@ -26,24 +26,31 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 using Time = Clock::time_point;
 
-struct Cue { int priority; std::wstring_view name; const wchar_t* file; bool protectAttack{}; };
+enum class CueIngress { NativeOnly, Page };
+struct Cue {
+    int priority;
+    std::wstring_view name;
+    const wchar_t* file;
+    CueIngress ingress = CueIngress::NativeOnly;
+    bool protectAttack{};
+};
 constexpr std::array cues{
-    Cue{11,L"ShowModal",L"deck_ui_show_modal.wav"},
-    Cue{12,L"HideModal",L"deck_ui_hide_modal.wav"},
+    Cue{11,L"ShowModal",L"deck_ui_show_modal.wav",CueIngress::Page},
+    Cue{12,L"HideModal",L"deck_ui_hide_modal.wav",CueIngress::Page},
     Cue{13,L"IntoGameDetail",L"deck_ui_into_game_detail.wav"},
     Cue{14,L"OutOfGameDetail",L"deck_ui_out_of_game_detail.wav"},
     Cue{15,L"PagedNavigation",L"deck_ui_navigation.wav"},
-    Cue{16,L"ToggleOn",L"deck_ui_switch_toggle_on.wav"},
-    Cue{17,L"ToggleOff",L"deck_ui_switch_toggle_off.wav"},
-    Cue{18,L"SliderUp",L"deck_ui_slider_up.wav",true},
-    Cue{19,L"SliderDown",L"deck_ui_slider_down.wav",true},
-    Cue{20,L"ChangeTabs",L"deck_ui_tab_transition_01.wav"},
-    Cue{21,L"DefaultOk",L"deck_ui_default_activation.wav"},
-    Cue{22,L"OpenSideMenu",L"deck_ui_side_menu_fly_in.wav"},
-    Cue{23,L"CloseSideMenu",L"deck_ui_side_menu_fly_out.wav"},
-    Cue{24,L"BasicNav",L"deck_ui_misc_10.wav"},
-    Cue{25,L"FailedNav",L"deck_ui_bumper_end_02.wav"},
-    Cue{20,L"InnerTabs",L"deck_ui_tile_scroll.wav"}
+    Cue{16,L"ToggleOn",L"deck_ui_switch_toggle_on.wav",CueIngress::Page},
+    Cue{17,L"ToggleOff",L"deck_ui_switch_toggle_off.wav",CueIngress::Page},
+    Cue{18,L"SliderUp",L"deck_ui_slider_up.wav",CueIngress::Page,true},
+    Cue{19,L"SliderDown",L"deck_ui_slider_down.wav",CueIngress::Page,true},
+    Cue{20,L"ChangeTabs",L"deck_ui_tab_transition_01.wav",CueIngress::Page},
+    Cue{21,L"DefaultOk",L"deck_ui_default_activation.wav",CueIngress::Page},
+    Cue{22,L"OpenSideMenu",L"deck_ui_side_menu_fly_in.wav",CueIngress::Page},
+    Cue{23,L"CloseSideMenu",L"deck_ui_side_menu_fly_out.wav",CueIngress::Page},
+    Cue{24,L"BasicNav",L"deck_ui_misc_10.wav",CueIngress::Page},
+    Cue{25,L"FailedNav",L"deck_ui_bumper_end_02.wav",CueIngress::Page},
+    Cue{20,L"InnerTabs",L"deck_ui_tile_scroll.wav",CueIngress::Page}
 };
 constexpr unsigned channels = 2, rate = 44100, frameBytes = 4;
 constexpr size_t maxAssetBytes = 384 * 1024;
@@ -54,10 +61,12 @@ constexpr int16_t pcmSample(int32_t sample, int gain = 100) {
     return static_cast<int16_t>(std::clamp(gain == 100 ? sample : sample * gain / 100, -32768, 32767));
 }
 
+// Common page IPC is not an authority for presentation edges or wheel paging.
 inline std::wstring_view wireCue(std::string_view name) {
     if(name.empty() || name.size()>16) return {};
     for(const auto& cue:cues)
-        if(name.size()==cue.name.size() && std::equal(name.begin(),name.end(),cue.name.begin())) return cue.name;
+        if(cue.ingress==CueIngress::Page && name.size()==cue.name.size() &&
+            std::equal(name.begin(),name.end(),cue.name.begin())) return cue.name;
     return {};
 }
 

@@ -32,7 +32,7 @@ class Overlay {
  struct State {
   Overlay* owner=nullptr;HWND window=nullptr,inputWindow=nullptr;int id=0;std::string nonce,url;
   bool ready=false,closed=false,closing=false,neutral=false;ULONGLONG deadline=0,lastPad=0;WORD previous=0;
-  bool feedbackPresented=false,feedbackRegions=false,feedbackOpened=false;unsigned feedbackPage=0;
+  bool feedbackPresented=false,feedbackRegions=false,feedbackOpened=false;std::size_t feedbackPage=0;
   std::string feedbackRequest,feedbackChoice;std::int64_t feedbackExpiresAt=0;bool feedbackAwaitingFanRelease=false;
   TouchFeedback touchFeedback;WORD direction=0;ULONGLONG directionStarted=0;
   enum class Control {Stick,Navigation,Pointer};Control control=Control::Stick;
@@ -107,8 +107,10 @@ class Overlay {
     const auto d=request.find("data");if(d==request.end()||!d->is_object()||!s->ready||s->closing||
       d->value("wheelId",0)!=s->id||d->value("nonce",std::string{})!=s->nonce)return;
     if(*event=="keyFeedback.radialShown"){s->feedbackPresented=true;feedbackOpen(s);}
-    else if(s->feedbackOpened&&*event=="keyFeedback.radialPage"){const auto page=d->value("page",32u);if(page<32&&page!=s->feedbackPage){s->feedbackPage=page;if(config.keyFeedback)config.keyFeedback(L"PagedNavigation");}}
-    else if(s->feedbackOpened&&config.keyFeedback){
+    else if(s->feedbackOpened&&*event=="keyFeedback.radialPage"){
+     if(const auto cue=keyfeedback::radialPageCue(*d,s->payload,s->feedbackPage);!cue.empty()&&config.keyFeedback)config.keyFeedback(cue);
+    }
+    else if(s->feedbackOpened&&*event=="keyFeedback.radialAction"&&config.keyFeedback){
      if(const auto cue=keyfeedback::radialActionCue(*d);!cue.empty())config.keyFeedback(cue);
     }
     return;

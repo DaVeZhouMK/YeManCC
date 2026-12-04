@@ -1,5 +1,7 @@
 #pragma once
 #include <charconv>
+#include <cstddef>
+#include <cstdint>
 #include <string_view>
 #include <utility>
 #include <json.hpp>
@@ -7,6 +9,20 @@
 
 namespace ymcc::keyfeedback {
 enum class Event { None, Sound, Settings, Confirm };
+
+inline std::wstring_view radialPageCue(const nlohmann::json& payload, const nlohmann::json& frame,
+                                      std::size_t& currentPage) {
+    const auto page=payload.find("page");
+    if(page==payload.end()||!page->is_number_unsigned()) return {};
+    const auto next=page->get<std::uint64_t>();
+    if(next==currentPage) return {};
+    const auto settings=frame.find("settings");
+    if(settings==frame.end()||!settings->is_object()) return {};
+    const auto pages=settings->find("pages");
+    if(pages==settings->end()||!pages->is_array()||next>=pages->size()) return {};
+    currentPage=static_cast<std::size_t>(next);
+    return L"PagedNavigation";
+}
 
 inline std::wstring_view radialActionCue(const nlohmann::json& payload) {
     const auto field=payload.find("cue");

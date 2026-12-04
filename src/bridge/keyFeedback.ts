@@ -4,7 +4,7 @@ import { getSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerWriteSc
 import { isGamepadActivation } from '@/gamepad/activationEvidence';
 import { topGamepadModal } from '@/gamepad/controlScope';
 
-export type KeyFeedbackCue = 'ShowModal' | 'HideModal' | 'PagedNavigation' | 'ToggleOn' | 'ToggleOff' |
+export type KeyFeedbackCue = 'ShowModal' | 'HideModal' | 'ToggleOn' | 'ToggleOff' |
   'SliderUp' | 'SliderDown' | 'ChangeTabs' | 'InnerTabs' | 'DefaultOk' | 'OpenSideMenu' | 'CloseSideMenu' | 'BasicNav' | 'FailedNav';
 
 export type KeyFeedbackSwitchCommit = (value: boolean, accepted: () => void, origin: KeyFeedbackScope | null) => void | Promise<void>;

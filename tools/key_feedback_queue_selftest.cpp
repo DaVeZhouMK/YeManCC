@@ -128,6 +128,7 @@ int wmain(int argc, wchar_t** argv) {
     writeWave(root / L"deck_ui_slider_down.wav", 19);
     writeWave(root / L"deck_ui_default_activation.wav", 21);
     writeWave(root / L"deck_ui_out_of_game_detail.wav", 14);
+    writeWave(root / L"deck_ui_navigation.wav", 15);
     unsigned checks{}, failures{};
     const auto test = [&](const char* name, auto exercise) {
         QueueFixture f(root);
@@ -137,8 +138,44 @@ int wmain(int argc, wchar_t** argv) {
     };
 
     test("normal navigation submits one clip", [](auto& f) {
-        f.cue(L"BasicNav"); f.drain();
+        f.cue(wireCue("BasicNav")); f.drain();
         return f.played({10}) && f.misses.empty();
+    });
+    test("all thirteen page cues are admitted by their exact names", [](auto&) {
+        constexpr std::array names{"ShowModal","HideModal","ToggleOn","ToggleOff","SliderUp","SliderDown",
+            "ChangeTabs","InnerTabs","DefaultOk","OpenSideMenu","CloseSideMenu","BasicNav","FailedNav"};
+        for (const std::string_view name : names) {
+            const auto accepted=wireCue(name);
+            if (accepted.size()!=name.size() || !std::equal(name.begin(),name.end(),accepted.begin())) return false;
+        }
+        return std::count_if(cues.begin(),cues.end(),[](const Cue& cue){return cue.ingress==CueIngress::Page;})==std::ssize(names);
+    });
+    test("page ingress rejects dedicated and malformed cues before admission", [](auto& f) {
+        for (const std::string_view name : {"IntoGameDetail","OutOfGameDetail","PagedNavigation","basicnav","BasicNav ",""}) {
+            if (!wireCue(name).empty()) return false;
+            f.cue(wireCue(name));
+        }
+        return !f.busy() && f.played({}) && f.misses.empty();
+    });
+    test("wheel only submits actual index changes in the current frame", [](auto& f) {
+        using Json=nlohmann::json;
+        auto frame=Json::parse(R"({"settings":{"pages":[{},{}]}})");
+        std::size_t page=0;
+        const auto send=[&](std::string_view text){f.cue(radialPageCue(Json::parse(text),frame,page));};
+        for (const auto* invalid : {R"({"page":0})",R"({"page":2,"cue":"BasicNav"})",R"({"page":-1})",
+                R"({"page":1.5})",R"({"page":1.0})",R"({"page":"1"})",R"({"page":4294967297})",R"({})"}) {
+            send(invalid);
+            if (page!=0 || f.busy()) return false;
+        }
+        send(R"({"page":1})"); f.drain();
+        if (page!=1 || !f.played({15})) return false;
+        send(R"({"page":1,"cue":"BasicNav"})");
+        if (f.busy()) return false;
+        f.advance(100ms); send(R"({"page":0})"); f.drain();
+        if (page!=0 || !f.played({15,15})) return false;
+        frame=Json::parse(R"({"settings":{"pages":[{}]}})");
+        send(R"({"page":1})");
+        return page==0 && f.played({15,15}) && f.misses.empty();
     });
     test("wheel cues use the same queue as page actions", [](auto& f) {
         f.cue(radialActionCue({{"cue","SliderDown"}}));
