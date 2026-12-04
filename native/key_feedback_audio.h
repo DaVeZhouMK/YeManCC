@@ -88,6 +88,11 @@ inline uint16_t u16(const char* src) { uint16_t n; std::memcpy(&n, src, 2); retu
 
 enum class PcmReadFailure { None, Open, SizeQuery, SizeRange, Read, Container, TruncatedChunk, Format, Data, Exception };
 
+constexpr bool canRetryPcmRead(PcmReadFailure failure) {
+    return failure == PcmReadFailure::Open || failure == PcmReadFailure::SizeQuery ||
+        failure == PcmReadFailure::Read || failure == PcmReadFailure::Exception;
+}
+
 constexpr const char* pcmReadFailureName(PcmReadFailure failure) {
     switch (failure) {
     case PcmReadFailure::Open: return "open-failed";
@@ -385,8 +390,7 @@ class Owner {
     };
     static_assert(cues.size() <= 32);
 
-    static bool nextAlternative(CueRequest& request, unsigned unavailable) {
-        request.alternatives &= ~unavailable;
+    static bool nextAlternative(CueRequest& request) {
         auto remaining = request.alternatives;
         if (!remaining) return false;
         auto best = static_cast<size_t>(std::countr_zero(remaining));
@@ -411,7 +415,7 @@ class Owner {
     sleeppower::SharedPowerV1 throttlePower_;
     Time due_{}, blocked_{}, retry_{}, presentationRetry_{};
     std::atomic<unsigned> epoch_{1};
-    std::atomic<unsigned> unavailable_{0};
+    std::array<Time, cues.size()> assetRetryAfter_{}; // Under mutex_; max() means no further reads.
     bool permitted_{}, retired_{};
     int volume_{100};
 #ifdef YMCC_KEY_FEEDBACK_TEST
@@ -426,7 +430,12 @@ class Owner {
 
     const std::vector<int16_t>& pcm(size_t index) {
         auto& asset = cache_[index];
-        if (asset.tried) return asset.pcm;
+        const bool first = !asset.tried;
+        if (!first) {
+            if (!asset.pcm.empty()) return asset.pcm;
+            std::lock_guard lock(mutex_);
+            if (now() < assetRetryAfter_[index]) return asset.pcm;
+        }
 #ifdef YMCC_KEY_FEEDBACK_TEST
         ++testReads;
 #endif
@@ -435,10 +444,14 @@ class Owner {
         catch (...) { failure = PcmReadFailure::Exception; }
         asset.tried = true;
         if (asset.pcm.empty()) {
-            unavailable_.fetch_or(1u << index, std::memory_order_relaxed);
+            {
+                std::lock_guard lock(mutex_);
+                assetRetryAfter_[index] = first && canRetryPcmRead(failure) ? now() + 2s : Time::max();
+            }
 #ifdef YMCC_KEY_FEEDBACK_TEST
             ++testMisses;
 #endif
+            if (!first) return asset.pcm;
             if (missing_) {
                 try { missing_(cues[index].file, failure); } catch (...) {}
             } else {
@@ -520,7 +533,7 @@ class Owner {
                 // Window edges keep only post-edge actions as alternatives. If the
                 // edge clip is missing, the fallback is an ordinary action.
                 if (clip->empty()) cue->presentation = false;
-                while (clip->empty() && nextAlternative(*cue, unavailable_.load(std::memory_order_relaxed)) &&
+                while (clip->empty() && nextAlternative(*cue) &&
                        current(cue->power, generation)) clip = &pcm(cue->index);
                 if (!clip->empty() && current(cue->power, generation)) {
                     {
@@ -677,7 +690,8 @@ private:
         const auto index = static_cast<size_t>(cue - cues.begin());
         std::lock_guard lock(mutex_);
         if (retired_ || !permitted_ || volume_ <= 0 || volume_ > maxPlaybackVolume) return;
-        const bool unavailable = (unavailable_.load(std::memory_order_relaxed) & (1u << index)) != 0;
+        const auto tick = now();
+        const bool unavailable = tick < assetRetryAfter_[index];
         if (!presentation && unavailable) return;
         if (!sleeppower::powerCurrent(readPower_, power)) return;
         if (!sleeppower::samePowerRevocation(throttlePower_, power)) {
@@ -685,7 +699,6 @@ private:
             pending_.reset();
             blocked_ = retry_ = presentationRetry_ = {};
         }
-        const auto tick = now();
         unsigned alternatives = 0;
         if (presentation) {
             const bool duringBackoff = tick < presentationRetry_ && !(pending_ && pending_->presentation);

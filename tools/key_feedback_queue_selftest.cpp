@@ -12,6 +12,7 @@ struct QueueFixture {
     sleeppower::SharedPowerV1 power;
     Owner owner;
     std::vector<std::wstring_view> misses;
+    std::vector<PcmReadFailure> missReasons;
     void (*onMiss)(QueueFixture&){};
     void (*onSubmit)(QueueFixture&){};
 
@@ -22,9 +23,9 @@ struct QueueFixture {
     }
 
     static void missing(const wchar_t* name, PcmReadFailure reason) {
-        if (reason != PcmReadFailure::Open) throw std::runtime_error("expected absent WAV");
         auto& f = *running;
         f.misses.emplace_back(name);
+        f.missReasons.push_back(reason);
         if (f.onMiss) f.onMiss(f);
     }
 
@@ -57,9 +58,6 @@ struct QueueFixture {
         power.flags = sleeppower::kKnown | sleeppower::kHardwareAllowed;
         owner.queueTestNow_ = Time{} + 1s;
         owner.configure(true, 100);
-        // Keep scheduling under test control while using the actual enqueue and drain paths.
-        owner.wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!owner.wake_) throw std::runtime_error("fixture event failed");
     }
 
     ~QueueFixture() {
@@ -68,8 +66,23 @@ struct QueueFixture {
     }
 
     void advance(std::chrono::milliseconds delta = 1ms) { owner.queueTestNow_ += delta; }
-    void cue(std::wstring_view name) { owner.request(name, power); }
-    void drain() { advance(); owner.drain(output); }
+    void arm() {
+        owner.wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!owner.wake_) throw std::runtime_error("fixture event failed");
+    }
+    template<class Request>
+    void admit(Request request) {
+        // A re-entry after drain must not launch the real system worker.
+        const bool temporary = !owner.wake_;
+        if (temporary) arm();
+        request();
+        if (temporary && !owner.pending_) CloseHandle(std::exchange(owner.wake_, nullptr));
+    }
+    void cue(std::wstring_view name) { admit([&] { owner.request(name, power); }); }
+    void present(bool visible, const sleeppower::SharedPowerV1& scope) {
+        admit([&] { owner.presentation(visible, scope); });
+    }
+    void drain() { if (!owner.wake_) arm(); advance(); owner.drain(output); }
     bool busy() const { return owner.wake_ != nullptr; }
     void seedDeviceBackoff() {
         owner.throttlePower_ = power;
@@ -173,29 +186,29 @@ int wmain(int argc, wchar_t** argv) {
         return f.played({}) && f.misses.size() == 1;
     });
     test("presentation supersedes ordinary fallback under the same power", [](auto& f) {
-        f.onMiss = [](QueueFixture& g) { g.owner.presentation(false, g.power); g.advance(); };
+        f.onMiss = [](QueueFixture& g) { g.present(false, g.power); g.advance(); };
         f.cue(L"BasicNav"); f.cue(L"ShowModal"); f.drain();
         return f.played({14}) && f.misses.size() == 1;
     });
     test("a missing presentation cannot revive a pre-edge action", [](auto& f) {
-        f.cue(L"BasicNav"); f.owner.presentation(true, f.power); f.drain();
+        f.cue(L"BasicNav"); f.present(true, f.power); f.drain();
         return f.played({}) && f.misses == std::vector<std::wstring_view>{L"deck_ui_into_game_detail.wav"};
     });
     test("a missing presentation does not silence a new post-edge action", [](auto& f) {
         f.onMiss = [](QueueFixture& g) { g.advance(); g.cue(L"BasicNav"); g.advance(); };
-        f.owner.presentation(true, f.power); f.drain();
+        f.present(true, f.power); f.drain();
         return f.played({10}) && f.misses == std::vector<std::wstring_view>{L"deck_ui_into_game_detail.wav"};
     });
     test("a cached missing edge retires the previous window's pending action", [](auto& f) {
-        f.owner.presentation(true, f.power); f.drain();
+        f.present(true, f.power); f.drain();
         f.advance(70ms); f.cue(L"DefaultOk");
-        f.owner.presentation(true, f.power); f.drain();
+        f.present(true, f.power); f.drain();
         return f.played({}) && f.misses.size() == 1;
     });
     test("a cached missing edge retires the previous window's in-flight fallback", [](auto& f) {
-        f.owner.presentation(true, f.power); f.drain();
+        f.present(true, f.power); f.drain();
         f.onMiss = [](QueueFixture& g) {
-            g.owner.presentation(true, g.power);
+            g.present(true, g.power);
             g.cue(L"DefaultOk"); g.advance();
         };
         f.cue(L"BasicNav"); f.cue(L"ShowModal"); f.drain();
@@ -204,9 +217,9 @@ int wmain(int argc, wchar_t** argv) {
     for (const bool cached : {false, true}) {
         test(cached ? "a cached missing edge clears only the old navigation cooldown" :
                       "a cold missing edge clears only the old navigation cooldown", [=](auto& f) {
-            if (cached) { f.owner.presentation(true, f.power); f.drain(); }
+            if (cached) { f.present(true, f.power); f.drain(); }
             f.cue(L"BasicNav"); f.drain();
-            f.owner.presentation(true, f.power);
+            f.present(true, f.power);
             f.cue(L"DefaultOk");
             if (f.busy()) f.drain();
             return f.played({10, 21}) && f.misses.size() == 1;
@@ -214,32 +227,32 @@ int wmain(int argc, wchar_t** argv) {
     }
     test("a valid edge coalesces post-edge actions without reading them", [](auto& f) {
         f.cue(L"DefaultOk");
-        f.owner.presentation(false, f.power);
+        f.present(false, f.power);
         f.cue(L"ShowModal"); f.cue(L"BasicNav"); f.drain();
         return f.played({14}) && f.misses.empty();
     });
     test("a missing edge selects only post-edge actions from its pending batch", [](auto& f) {
         f.cue(L"SliderUp");
-        f.owner.presentation(true, f.power);
+        f.present(true, f.power);
         f.cue(L"BasicNav"); f.cue(L"DefaultOk"); f.drain();
         return f.played({21}) && f.misses.size() == 1;
     });
     test("a second edge does not inherit actions from the first window", [](auto& f) {
-        f.owner.presentation(false, f.power);
+        f.present(false, f.power);
         f.cue(L"DefaultOk");
-        f.owner.presentation(true, f.power);
+        f.present(true, f.power);
         f.cue(L"BasicNav"); f.drain();
         return f.played({10}) && f.misses.size() == 1;
     });
     test("a stale edge cannot retire an action from the current window", [](auto& f) {
         auto stale = f.power;
         ++f.power.generation;
-        f.cue(L"DefaultOk"); f.owner.presentation(false, stale); f.drain();
+        f.cue(L"DefaultOk"); f.present(false, stale); f.drain();
         return f.played({21}) && f.misses.empty();
     });
     test("a cached missing edge at rest starts no new worker", [](auto& f) {
-        f.owner.presentation(true, f.power); f.drain();
-        f.owner.presentation(true, f.power);
+        f.present(true, f.power); f.drain();
+        f.present(true, f.power);
         return f.played({}) && f.misses.size() == 1;
     });
     test("a silent window change clears an idle old cooldown without starting work", [](auto& f) {
@@ -252,7 +265,7 @@ int wmain(int argc, wchar_t** argv) {
     });
     test("a current window edge does not bypass audio device backoff", [](auto& f) {
         f.seedDeviceBackoff();
-        f.owner.presentation(false, f.power);
+        f.present(false, f.power);
         f.drain();
         if (!f.played({})) return false;
         f.owner.cancel();
@@ -261,6 +274,56 @@ int wmain(int argc, wchar_t** argv) {
         if (!f.played({})) return false;
         f.advance(2s); f.cue(L"DefaultOk"); f.drain();
         return f.played({21}) && f.misses.empty();
+    });
+    test("a temporarily missing edge needs a fresh request and recovers after cooldown", [&](auto& f) {
+        f.present(true, f.power); f.drain();
+        if (!f.played({}) || f.misses.size() != 1) return false;
+        writeWave(root / L"deck_ui_into_game_detail.wav", 13);
+        f.advance(1999ms);
+        f.present(true, f.power);
+        if (f.busy() || !f.played({})) return false;
+        f.advance();
+        if (f.busy() || !f.played({})) return false;
+        auto stale = f.power;
+        ++f.power.generation; ++f.power.suspendSerial;
+        f.present(true, stale);
+        if (f.busy()) return false;
+        f.present(true, f.power);
+        if (!f.busy()) return false;
+        f.drain();
+        return f.played({13}) && f.misses.size() == 1;
+    });
+    test("a persistent miss makes only one later retry and does not relog", [&](auto& f) {
+        f.cue(L"OpenSideMenu"); f.drain();
+        if (!f.played({}) || f.misses.size() != 1) return false;
+        f.advance(2s); f.cue(L"OpenSideMenu");
+        if (!f.busy()) return false;
+        f.drain();
+        if (!f.played({}) || f.misses.size() != 1) return false;
+        writeWave(root / L"deck_ui_side_menu_fly_in.wav", 22);
+        f.advance(60s); f.cue(L"OpenSideMenu");
+        return f.played({}) && f.misses.size() == 1;
+    });
+    test("an eligible retry can still be the ordinary fallback of its own batch", [&](auto& f) {
+        f.cue(L"CloseSideMenu"); f.drain();
+        if (!f.played({}) || f.misses.size() != 1) return false;
+        writeWave(root / L"deck_ui_side_menu_fly_out.wav", 23);
+        f.advance(2s); f.cue(L"ShowModal"); f.cue(L"CloseSideMenu"); f.drain();
+        return f.played({23}) && f.misses.size() == 2;
+    });
+    test("a rejected format is not rechecked on later input", [&](auto& f) {
+        const auto path = root / L"deck_ui_bumper_end_02.wav";
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out << "invalid WAV data";
+            out.close();
+            if (!out) throw std::runtime_error("invalid fixture write failed");
+        }
+        f.cue(L"FailedNav"); f.drain();
+        if (!f.played({}) || f.missReasons != std::vector{PcmReadFailure::Container}) return false;
+        writeWave(path, 25);
+        f.advance(60s); f.cue(L"FailedNav");
+        return f.played({}) && f.misses.size() == 1;
     });
     std::cout << checks << " checks, " << failures << " failures\n";
     return failures ? 1 : 0;
