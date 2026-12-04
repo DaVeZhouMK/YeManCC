@@ -6,6 +6,8 @@ import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated
 import { controllerEditorBackgroundHoldKey } from '@/bridge/backgroundPolicy';
 import Dropdown from '@/components/Dropdown.vue';
 import { preserveControllerShortcutRecords } from '@/bridge/controllerShortcutStorage';
+import { controllerDiagramPersona } from '@/bridge/controllerDeviceDiagram';
+import { equalSettingsDocuments } from '@/bridge/settingsBaseline';
 import { globalShortcutContainer, hasModeShortcutOverride, hasStoredGlobalShortcuts } from '@/bridge/bootModeSharedShortcuts';
 import GamepadVisualizer from '@/components/GamepadVisualizer.vue';
 import { useControllerEditorViewport } from '@/composables/useControllerEditorViewport';
@@ -97,7 +99,21 @@ const diagramPersonaOptions = [{value:'steamdeck',label:'Steam Deck'},{value:'du
 watch(()=>props.persona,()=>{selectedDiagramPersona.value=''});
 const keyboardLiveCodes=useKeyboardPressFeedback(dialogEl);
 const diagramPersona = computed(() => selectedDiagramPersona.value || props.persona || (snapshot.value?.outputTarget?.buttonMappingEnabled ? snapshot.value.outputTarget.persona : 'xbox'));
-const diagramTitle = computed(() => diagramPersona.value === 'steamdeck' ? 'Steam Deck' : ['ps5', 'dualsense-edge'].includes(diagramPersona.value) ? 'PS5' : 'Xbox');
+const diagramSelection = computed(() => {
+  const persona = controllerDiagramPersona(diagramPersona.value);
+  return persona === 'ps5' ? 'dualsense-edge' : persona === 'xbox' ? 'elite' : persona;
+});
+const diagramTitle = computed(() => diagramPersonaOptions.find(option => option.value === diagramSelection.value)!.label);
+async function chooseDiagram(value: string | number, accepted: () => void): Promise<void> {
+  const previous = diagramSelection.value;
+  if (triggerDisabled.value || closing.value || editorDisposed) return;
+  await nextTick();
+  if (!canEditDraft() || previous !== diagramSelection.value || previous === value) return;
+  const option = diagramPersonaOptions.find(candidate => candidate.value === value);
+  if (!option) return;
+  selectedDiagramPersona.value = option.value;
+  accepted();
+}
 const gamepad = ref<GamepadSettings>({ enabled: true, bDoubleMinimize: true, startDoubleF7: false, tdpShortcut: true, fpsShortcut: true, killGame: true, openKeyboard: true, returnDesktop: true, mouseToggle: true, mouseBackend: 'joyxoff' });
 const rules = ref<ControllerShortcutRule[]>([]);
 const activeId = ref('');
@@ -750,27 +766,38 @@ function removeRule(id: string, event: MouseEvent): void {
 }
 function restoreNativeDefaults(event: MouseEvent): void {
   if (!canEditDraft()) return;
-  const origin = captureKeyFeedbackPopupActivation(event);
-  newDraft.value=null;creationProblem.value='';
-  explicitFields.clear();
+  const resetFields = new Map<string, Set<keyof ControllerShortcutRule>>();
   const entries = NATIVE_DEFAULT_SHORTCUTS.map((definition) => {
     const template = nativeDefaultRule(definition.defaultKey, true);
     const previous = rules.value.find(rule => rule.origin === 'native-default' && rule.defaultKey === definition.defaultKey);
     const ownedParameters = new Set(actionById(previous?.actionId || '')?.parameters?.map(parameter => parameter.id));
     const extensions = Object.fromEntries(Object.entries(previous?.params || {}).filter(([key]) => !ownedParameters.has(key)));
-    explicitFields.set(template.id, new Set(Object.keys(template) as (keyof ControllerShortcutRule)[]));
+    resetFields.set(template.id, new Set(Object.keys(template) as (keyof ControllerShortcutRule)[]));
     // Preset application returns these records directly to its outer draft;
     // retain unowned data here as well as at the global storage boundary.
     return { ...previous, ...template, params: { ...extensions, ...template.params } };
   });
+  // Hidden legacy actions are not user-reachable, but resetting visible defaults
+  // must not silently delete their previously saved definitions.
+  const restored = [...entries, ...rules.value.filter((rule) => !isControllerShortcutActionVisible(rule.actionId) &&
+    !(rule.origin === 'native-default' && NATIVE_DEFAULT_SHORTCUTS.some(definition => definition.defaultKey === rule.defaultKey)))];
+  if (!newDraft.value && !pendingCombination.value && equalSettingsDocuments(rules.value, restored)) {
+    if (props.presetDraft) return;
+    const raw = snapshot.value?.buttonMapping?.rules;
+    const baseline = readControllerShortcutRules(raw);
+    const pending = dirty.value ? preserveControllerShortcutRecords(raw, baseline, rules.value, explicitFields) : raw?.shortcutRules;
+    // Equal normalized rows can still hide a needed repair of stored fields.
+    if (equalSettingsDocuments(pending, preserveControllerShortcutRecords(raw, baseline, restored, resetFields))) return;
+  }
+  const origin = captureKeyFeedbackPopupActivation(event);
+  newDraft.value=null;creationProblem.value='';
+  explicitFields.clear();
+  for (const [id, fields] of resetFields) explicitFields.set(id, fields);
   gamepad.value = {
     ...gamepad.value,
     ...Object.fromEntries(NATIVE_DEFAULT_SHORTCUTS.map((definition) => [definition.defaultKey, true])),
   };
-  // Hidden legacy actions are not user-reachable, but resetting visible defaults
-  // must not silently delete their previously saved definitions.
-  rules.value = [...entries, ...rules.value.filter((rule) => !isControllerShortcutActionVisible(rule.actionId) &&
-    !(rule.origin === 'native-default' && NATIVE_DEFAULT_SHORTCUTS.some(definition => definition.defaultKey === rule.defaultKey)))];
+  rules.value = restored;
   selectRule(entries.find((rule) => rule.enabled)?.id || entries[0]?.id || '');
   touch();
   status.value = '已恢复原版默认设置；点击“应用保存”后写入。';
@@ -1297,7 +1324,7 @@ onBeforeUnmount(() => {
       <section ref="dialogEl" class="editor-dialog" :data-controller-editor-scale="editorScale" :inert="closeConfirm || closing || undefined" :data-layout-variant="layoutVariant" :data-global-layout="globalActionsLayout" :data-input-flow="'record'" :data-output-variant="outputActionVariant" role="dialog" aria-modal="true" aria-label="自定义快捷规则编辑器" tabindex="-1">
         <header class="editor-top">
           <div class="editor-heading"><div><h3>{{presetDraft?'手柄自定义':'快捷动作'}}</h3><small class="shortcut-scope">{{ presetDraft ? presetDraft.name : '全局快捷动作' }}</small></div><span class="editor-save-state" :class="{ dirty: dirty || Boolean(newDraft) }" aria-live="polite"><i aria-hidden="true" />{{ newDraft ? '正在新建' : dirty ? '未保存修改' : '已同步' }}</span></div>
-          <div class="editor-toolbar"><label class="preview-selector"><span>手柄图示</span><Dropdown :teleport-to="teleportTo" :model-value="selectedDiagramPersona || diagramPersona" :options="diagramPersonaOptions" aria-label="手柄图示" :disabled="busy || recording || recordingBusy" @update:model-value="selectedDiagramPersona=String($event)"/><small v-if="previewKind==='keyboard'">当前预览：键盘</small></label><ControllerEditorGlobalActions v-if="globalActionsLayout !== 'bottom'" :mode="globalActionsLayout === 'split' ? 'draft' : 'all'" :dirty="dirty" :pending="Boolean(pendingCombination || newDraft)" :busy="busy" :recording="recording || recordingBusy" @restore="restoreNativeDefaults" @discard="discardChanges" own-feedback @apply="applyFromClick" @close="requestClose(captureKeyFeedbackPopupActivation($event))" /></div>
+          <div class="editor-toolbar"><label class="preview-selector"><span>手柄图示</span><Dropdown :teleport-to="teleportTo" :model-value="diagramSelection" :options="diagramPersonaOptions" aria-label="手柄图示" :disabled="triggerDisabled" :commit="chooseDiagram"/><small v-if="previewKind==='keyboard'">当前预览：键盘</small></label><ControllerEditorGlobalActions v-if="globalActionsLayout !== 'bottom'" :mode="globalActionsLayout === 'split' ? 'draft' : 'all'" :dirty="dirty" :pending="Boolean(pendingCombination || newDraft)" :busy="busy" :recording="recording || recordingBusy" @restore="restoreNativeDefaults" @discard="discardChanges" own-feedback @apply="applyFromClick" @close="requestClose(captureKeyFeedbackPopupActivation($event))" /></div>
         </header>
         <main class="editor-layout">
           <aside class="preview-column">

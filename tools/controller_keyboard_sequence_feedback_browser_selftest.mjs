@@ -10,7 +10,8 @@ const pickerOnly = process.argv.includes('--output-picker');
 const triggerOnly = process.argv.includes('--trigger-timing');
 const parametersOnly = process.argv.includes('--action-parameters');
 const reloadOnly = process.argv.includes('--draft-reload');
-assert(process.argv.length === 3 || (process.argv.length === 4 && (pickerOnly || triggerOnly || parametersOnly || reloadOnly)), 'Unknown sequence feedback selection');
+const resetOnly = process.argv.includes('--reset-preview');
+assert(process.argv.length === 3 || (process.argv.length === 4 && (pickerOnly || triggerOnly || parametersOnly || reloadOnly || resetOnly)), 'Unknown sequence feedback selection');
 const out = path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
@@ -45,7 +46,136 @@ try {
   const apply = page.locator('[data-editor-action=apply]');
   const summary = page.locator('.output-summary');
   const key = code => keyboard.locator(`[data-key-code="${code}"]:is(button)`);
-  if (reloadOnly) for (const height of [720, 800]) {
+  if (resetOnly) for (const height of [720, 800]) {
+    await page.setViewportSize({ width: 1280, height });
+    for (const input of ['A', 'touch']) {
+      await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+      await once.waitFor();
+      const selector = page.getByRole('button', { name: '手柄图示', exact: true });
+      const menu = page.locator('[role=listbox]:not([inert])');
+      const option = name => menu.getByRole('option', { name, exact: true });
+      const title = page.locator('.preview-column h3');
+      const restore = page.locator('[data-editor-action=restore]');
+      const saved = () => page.evaluate(() => {
+        const p = window.__editorPreview;
+        return { rules: structuredClone(p.settings.input.buttonMapping.rules.shortcutRules), revision: p.settings.input.revision, writes: p.writes, syncs: p.nativeWrites };
+      });
+      const click = async control => {
+        if (input === 'touch') await control.tap();
+        else {
+          await control.scrollIntoViewIfNeeded();
+          await control.focus();
+          await controller('confirm');
+        }
+      };
+      const check = async (label, run, ...cues) => {
+        scenario = `${height}/${input}: ${label}`;
+        await resetCues();
+        await run();
+        await expectCues(...cues);
+        checks.push(scenario);
+      };
+      const open = () => click(selector);
+      const base = await saved();
+      await page.evaluate(() => window.__editorPreview.setPersona('xbox'));
+      await check('open normalized Xbox preview', async () => {
+        await open();
+        assert.equal(await option('Xbox').getAttribute('aria-selected'), 'true');
+        assert.equal(await title.innerText(), 'Xbox');
+      }, 'DefaultOk');
+      await check('same Xbox alias is silent and does not pin the inherited view', () => click(option('Xbox')));
+      await page.evaluate(() => window.__editorPreview.setPersona('ps5'));
+      await check('open normalized PS5 preview', async () => {
+        await open();
+        assert.equal(await option('PS5').getAttribute('aria-selected'), 'true');
+      }, 'DefaultOk');
+      await check('move direction only', async () => {
+        await controller('nav-down');
+        assert(await option('Xbox').evaluate(el => el === document.activeElement));
+      }, 'BasicNav');
+      await check('return leaves the PS5 preview unchanged', async () => {
+        await controller('back');
+        assert.equal(await title.innerText(), 'PS5');
+      }, 'DefaultOk');
+      await check('open ahead of actual diagram edit', open, 'DefaultOk');
+      await check('select Steam Deck changes preview only', async () => {
+        await click(option('Steam Deck'));
+        assert.equal(await title.innerText(), 'Steam Deck');
+        assert(await apply.isDisabled());
+        assert.deepEqual(await saved(), base);
+      }, 'DefaultOk');
+
+      await check('restoring custom rules changes draft only', async () => {
+        await click(restore);
+        assert.equal(await page.locator('.rule-row').count(), 8);
+        assert(await apply.isEnabled());
+        assert.deepEqual(await saved(), base);
+      }, 'DefaultOk');
+      await check('repeat restore is silent with unsaved defaults', async () => {
+        await click(restore);
+        assert(await apply.isEnabled());
+        assert.deepEqual(await saved(), base);
+      });
+      await click(apply);
+      await page.waitForFunction(() => window.__editorPreview.nativeWrites === 1);
+      await apply.evaluate(el => { if (!el.disabled) throw Error('Default save must finish'); });
+      const defaults = await saved();
+      await check('already saved defaults are unchanged by restore', async () => {
+        await click(restore);
+        assert(await apply.isDisabled());
+        assert.deepEqual(await saved(), defaults);
+      });
+
+      await page.evaluate(async () => {
+        const p = window.__editorPreview;
+        const input = p.settings.input;
+        input.buttonMapping.rules.shortcutRules[0].holdMs = 500;
+        input.buttonMapping.rules.shortcutRules.push({ id: 'opaque-future', futureExtension: { keep: 'yes' } });
+        input.revision++;
+        await p.setCatalog('none');
+      });
+      await page.locator('.timing-row').filter({ hasText: '250 ms' }).waitFor();
+      const legacy = await saved();
+      await check('raw legacy timing is an effective repair despite equal display', async () => {
+        await click(restore);
+        assert(await apply.isEnabled());
+        assert.deepEqual(await saved(), legacy);
+      }, 'DefaultOk');
+      await check('repeat raw repair emits no second confirmation', () => click(restore));
+      await click(apply);
+      await page.waitForFunction(() => window.__editorPreview.nativeWrites === 2);
+      const repaired = await saved();
+      assert.equal(repaired.rules[0].holdMs, 250);
+      assert.deepEqual(repaired.rules.at(-1), { id: 'opaque-future', futureExtension: { keep: 'yes' } });
+      assert.equal(repaired.writes, 2);
+      await check('restored raw document stays clean', async () => {
+        await click(restore);
+        assert(await apply.isDisabled());
+        assert.deepEqual(await saved(), repaired);
+      });
+      await page.evaluate(async () => {
+        const p = window.__editorPreview, input = p.settings.input;
+        input.buttonMapping.rules.shortcutRules[0].holdMs = 500;
+        input.revision++;
+        await p.setCatalog('none');
+      });
+      await page.locator('.timing-row').filter({ hasText: '250 ms' }).waitFor();
+      await check('restage the explicit raw repair', () => click(restore), 'DefaultOk');
+      await page.evaluate(() => {
+        const p = window.__editorPreview, input = p.settings.input;
+        input.buttonMapping.rules.shortcutRules[0].holdMs = 750;
+        input.revision++;
+      });
+      const remote = await saved();
+      await check('concurrent visible edit rejects the raw repair without overwrite', async () => {
+        await click(apply);
+        await page.locator('.status-bubble').filter({ hasText: '其他页面修改' }).waitFor();
+        assert.deepEqual(await saved(), remote);
+        assert.match(await page.locator('.timing-row').innerText(), /250 ms/);
+        assert(await apply.isEnabled());
+      });
+    }
+  } else if (reloadOnly) for (const height of [720, 800]) {
     await page.setViewportSize({ width: 1280, height });
     for (const input of ['A', 'touch']) {
       await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
