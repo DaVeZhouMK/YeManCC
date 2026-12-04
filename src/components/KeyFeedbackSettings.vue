@@ -68,7 +68,9 @@ async function commit(channel: 'sound' | 'vibration', patch: Partial<KeyFeedback
       settings.ui.keyFeedback = next;
     }, settings => readKeyFeedback(settings.ui.keyFeedback));
     saved.value = committed;
-    const matched = entries.every(([key, value]) => committed[key] === value);
+    // A concurrent volume write can mute an otherwise matching enabled tier.
+    const matched = entries.every(([key, value]) => committed[key] === value) &&
+      (patch.sound !== true || committed.volume > 0);
     if (matched) mute[channel] = false;
     else saveError.value = '按键反馈设置已在别处更改，请重试';
     effective.value = restricted(committed);

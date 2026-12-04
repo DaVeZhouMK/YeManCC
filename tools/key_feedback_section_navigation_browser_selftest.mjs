@@ -482,6 +482,7 @@ async function settingsControlsFeedback(page,input,expected){
   // The immediate safety mute precedes the policy publication after persistence.
   assert.deepEqual(await nextPolicy(4),{...muted,revision:4});
   assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.policies[2]),{...muted,revision:3});
+  await menuClosed();
   await sound.focus();
   assert.deepEqual(await input('nav-down'),[],'Turning sound off must also mute settings navigation');
   assert.equal(await active(vibration),true);
@@ -489,6 +490,32 @@ async function settingsControlsFeedback(page,input,expected){
   assert.deepEqual(await input('confirm',undefined,true),[]);
   assert.equal(await appearance.getAttribute('aria-pressed'),'true');
   assert.equal(await page.evaluate(()=>window.__sectionFeedback.confirms.length),1,'An ordinary A still requests vibration');
+  await device.focus();
+  assert.deepEqual(await input('confirm'),[]);
+  await page.locator('.key-feedback-settings .dd-trigger:enabled').first().waitFor();
+
+  await fixture({latePolicyDelta:{volume:0}});
+  await sound.focus();assert.deepEqual(await input('confirm'),[]);
+  await option('关闭').waitFor();
+  assert.deepEqual(await input('nav-down'),[]);
+  assert.equal(await active(option('轻')),true);
+  assert.deepEqual(await input('confirm'),[]);
+  assert.deepEqual(await nextPolicy(5),{...muted,sound:true,volume:0,revision:5},'Keep the newly committed zero gain');
+  await menuClosed();
+  assert.match(await sound.textContent(),/关闭/);
+  assert.match(await page.locator('.key-feedback-error').textContent({timeout:1000}),/已在别处更改/,
+    'An enabled tier is not a successful enable when the committed gain is zero');
+  await clear();await sound.tap();await option('轻').tap();
+  assert.deepEqual(await nextPolicy(6),{...muted,sound:true,volume:70,revision:6});
+  await menuClosed();
+  assert.match(await sound.textContent(),/轻/);
+  assert.equal(await page.locator('.key-feedback-error').count(),0);
+  assert.deepEqual(await sounds(),[],'Explicit retry does not preview a sound');
+  assert.deepEqual(await page.evaluate(()=>window.__settingsFeedback.policyFields),
+    [['sound','soundIntensity'],['intensity'],['sound'],['sound','soundIntensity'],['volume']]);
+  await sound.focus();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'),'The first valid action after enabling can play');
+  assert.equal(await active(vibration),true);
 }
 async function mousePolicyFeedback(page,input,expected){
   const controls=mode=>page.locator(`[data-mouse-policy="${mode}"]`);
