@@ -678,6 +678,7 @@ export interface MouseModeState {
   scene?: string;
   policyReason?: string;
   pending?: boolean;
+  superseded?: boolean;
   fallbackBackend?: MouseBackend;
   fallbackRestored?: boolean;
   mutated?: boolean;

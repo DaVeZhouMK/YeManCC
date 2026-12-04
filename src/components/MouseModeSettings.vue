@@ -6,7 +6,7 @@ import {isNativeRuntime} from '@/bridge/ipc';
 import {getSharedPowerLifecycle,onSharedPowerLifecycle,sharedPowerOperationKey,type SharedPowerLifecycleSnapshot} from '@/bridge/powerLifecycleState';
 import {getMouseModeState,setMouseModePolicy} from '@/bridge/gameproc';
 import {mouseModeState,acceptMouseModeState} from '@/bridge/mouseModeState';
-import {mouseModeText,type MousePolicyMode} from '@/bridge/mouseModePresentation';
+import {mouseModeText,type MouseModePresentation,type MousePolicyMode} from '@/bridge/mouseModePresentation';
 import {getMouseAutoRules,setMouseAutoRuleList,type MouseAutoRules,type MouseRuleKind} from '@/bridge/mouseAutoRules';
 import {focusGamepadElement} from '@/gamepad/focus';
 import {isControlAvailable,openGamepadDropdown,topGamepadModal} from '@/gamepad/controlScope';
@@ -30,7 +30,11 @@ const powerKey=(state:SharedPowerLifecycleSnapshot|null=getSharedPowerLifecycle(
 const ownsPower=(owner:AbortController|undefined)=>alive&&owner!==undefined&&scopeAbort===owner&&scope.value===powerKey();
 const current=(owner:AbortController|undefined,revision:number)=>ownsPower(owner)&&active&&revision===readRevision;
 const visibleMode=computed(()=>modeLoaded.value?mouseModeState.value:null);
-const desktopReady=computed(()=>!props.steamDeckActive&&visibleMode.value?.ok===true&&visibleMode.value.provider==='ymcc');
+function hasMouseModeReadback(state:MouseModePresentation|null):boolean {
+  // A provider may fail to apply the requested action yet still report its actual state and control rights.
+  return !!state&&(state.ok||(state.provider==='ymcc'&&state.stateKnown&&state.controlAllowed&&!state.pending));
+}
+const desktopReady=computed(()=>!props.steamDeckActive&&visibleMode.value?.provider==='ymcc'&&hasMouseModeReadback(visibleMode.value));
 const blocked=computed(()=>!desktopReady.value||props.disabled||visibleMode.value?.controlAllowed!==true||busy.value);
 const presentation=computed(()=>mouseModeText(visibleMode.value));
 async function refresh(){
@@ -51,7 +55,7 @@ async function refresh(){
         const admitted=acceptMouseModeState(state);
         // A newer same-owner notification can overtake the read, but an older cache cannot unlock the page.
         const latest=mouseModeState.value;
-        modeLoaded.value=admitted?state.ok===true:!!latest&&latest!==before&&latest.provider===state.provider&&latest.ok&&latest.sequence>(state.sequence??0);
+        modeLoaded.value=hasMouseModeReadback(latest)&&(admitted||!!latest&&latest!==before&&latest.provider===state.provider&&latest.sequence>(state.sequence??0));
       }finally{admittingRead=false;}
     }
     if(!modeLoaded.value&&!props.steamDeckActive)stateError=stateError||state?.error||'鼠标挡位读取失败';
@@ -84,21 +88,32 @@ watch([()=>props.persona,()=>props.steamDeckActive],refreshForPage,{flush:'sync'
 watch(()=>mouseModeState.value?.provider==='steam',()=>{if(!admittingRead)refreshForPage();},{flush:'sync'});
 async function selectMode(mode:MousePolicyMode,event:MouseEvent){
   const owner=scopeAbort,revision=readRevision;
-  if(blocked.value||!current(owner,revision))return;
+  if(blocked.value||!current(owner,revision)||!ownsRulesPanel())return;
   const before=mouseModeState.value;
   if(before?.mode===mode&&before.ok&&before.stateKnown&&!before.pending)return;
-  const origin=captureKeyFeedbackPopupActivation(event),target=event.currentTarget as HTMLElement;
+  const confirm=captureKeyFeedbackAction(event);
+  const target=event.currentTarget;
+  const retryTarget=target instanceof HTMLElement&&target===document.activeElement?target:null;
   busy.value=true;error.value='';
   try{
     const state=await setMouseModePolicy(mode,undefined,owner?.signal);
     if(!current(owner,revision))return;
     const admitted=acceptMouseModeState(state);
-    if(admitted)window.dispatchEvent(new CustomEvent('gp:mouse-mode',{detail:state}));
-    if(!state.ok)throw Error(state.error||'鼠标挡位切换失败');
-    if(origin&&current(owner,revision)&&admitted&&state.provider==='ymcc'&&state.controlAllowed===true&&state.policyChanged===true&&state.mode===mode&&mouseModeState.value?.mode===mode&&
-       target.getClientRects().length&&getComputedStyle(target).visibility==='visible')sendKeyFeedback('DefaultOk',target,origin);
+    if(!admitted&&state.provider==='steam'&&state.controlAllowed===false&&mouseModeState.value===before)modeLoaded.value=false;
+    if(admitted&&state.stateKnown===true)window.dispatchEvent(new CustomEvent('gp:mouse-mode',{detail:state}));
+    if(state.ok!==true)throw Error(state.error||'鼠标挡位切换失败');
+    if(confirm&&current(owner,revision)&&admitted&&state.provider==='ymcc'&&state.controlAllowed===true&&state.stateKnown===true&&
+       state.pending!==true&&state.superseded!==true&&state.desktopVirtualBlocked!==true&&state.policyChanged===true&&
+       state.mode===mode&&mouseModeState.value?.mode===mode&&ownsRulesPanel())confirm();
   }
-  catch(e){if(current(owner,revision))error.value=(e as Error).message;}finally{finish(owner);}
+  catch(e){
+    if(!current(owner,revision))return;
+    error.value=(e as Error).message;
+    if(retryTarget)void nextTick(()=>{
+      if(current(owner,revision)&&!blocked.value&&document.activeElement===document.body&&
+         ownsRulesPanel()&&isControlAvailable(retryTarget))focusGamepadElement(retryTarget,{scroll:'preserve'});
+    });
+  }finally{finish(owner);}
 }
 function focusAdd(kind:MouseRuleKind,backPower?:KeyFeedbackScope|null){void nextTick(()=>{
   const target=root.value?.querySelector<HTMLElement>(`[data-mouse-add="${kind}"]`)??null;

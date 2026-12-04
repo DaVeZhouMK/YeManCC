@@ -1059,7 +1059,10 @@ export async function invoke(cmd:string,args:any={}){
    f.mouseRules={...before,[kind]:values,[other]:before[other].filter((v:string)=>!values.includes(v))};
    return {ok:true,...f.mouseRules};
   }
-  if(cmd==='mouseMode.get')return base;
+  if(cmd==='mouseMode.get'){
+   if(f.mousePolicyFeedback)f.mousePolicyReads=(f.mousePolicyReads??0)+1;
+   return base;
+  }
   if(cmd==='mouseMode.history')return [];
   if(cmd==='mouseMode.releaseJoyxoff')return {ok:true,closed:base.on,stateKnown:true};
   if(sd)return {...base,ok:false,reason:'steamdeck_managed',error:'Steam 管理，仅显示状态'};
@@ -1073,11 +1076,16 @@ export async function invoke(cmd:string,args:any={}){
     await new Promise<void>(resolve=>{f.mousePolicyRelease=resolve;});
     f.mousePolicyRelease=null;
     const sequence=(base.sequence??0)+1;
-    if(reply==='denied')return {...base,ok:false,error:'Fixture refused mouse mode'};
-    if(reply==='pending')return {...state,sequence,pending:true,policyChanged:false};
-    if(reply==='superseded')return {...base,sequence,superseded:true,policyChanged:false};
+    if(reply==='denied')return {...base,sequence,ok:false,error:'Fixture refused mouse mode'};
+    if(reply==='retained'||reply==='revoked'||reply==='unknown'){
+     f.mouseModeState={...base,sequence,ok:false,stateKnown:reply!=='unknown',controlAllowed:reply!=='revoked',error:'Fixture refused mouse mode'};
+     return f.mouseModeState;
+    }
+    if(reply==='steam')return {ok:false,provider:'steam',on:false,controlAllowed:false,stateKnown:false,error:'Fixture Steam owns mouse mode'};
+    if(reply==='pending')return {...state,sequence,pending:true,policyChanged:true};
+    if(reply==='superseded')return {...state,sequence,superseded:true,policyChanged:true};
     if(reply==='observed')return {...state,sequence,policyChanged:false};
-    f.mouseModeState={...state,sequence};
+    f.mouseModeState={...state,sequence,ok:true};
     return {...f.mouseModeState,policyChanged:base.mode!==mode};
    }
    if(f){f.mouseModeState=state;f.mouseWrites=(f.mouseWrites??0)+1;}return state;

@@ -1490,6 +1490,8 @@ async function mousePolicyFeedback(page,input,expected){
   const held=()=>page.waitForFunction(()=>typeof window.__fixture.mousePolicyRelease==='function');
   const release=()=>page.evaluate(()=>window.__fixture.mousePolicyRelease());
   const ready=()=>page.locator('[data-mouse-policy="auto"]:enabled').waitFor();
+  const listEntry=page.locator('[data-mouse-add="blacklist"]');
+  const reads=()=>page.evaluate(()=>window.__fixture.mousePolicyReads??0);
   await ready();
   await set('accepted');
   await off.focus();
@@ -1509,10 +1511,18 @@ async function mousePolicyFeedback(page,input,expected){
   await release();await ready();
   assert.equal(await off.getAttribute('aria-pressed'),'true');
   assert.deepEqual(await sounds(),expected('DefaultOk'));
-  for(const reply of ['denied','pending','superseded','observed']){
-    await set(reply);await on.focus();assert.deepEqual(await input('confirm'),[]);
-    await held();await release();await ready();
+  for(const [reply,target] of [['denied',on],['pending',on],['superseded',on],['observed',off]]){
+    await set(reply);await target.focus();assert.deepEqual(await input('confirm'),[]);
+    const initialReads=await reads();
+    await held().catch(error=>{throw new Error(`No mouse policy request for ${reply}`,{cause:error});});
+    await release();await ready();
     assert.deepEqual(await sounds(),[],`${reply} is not a confirmation`);
+    assert.equal(await reads(),initialReads,`${reply} does not start a readback`);
+    if(reply==='denied'){
+      assert.equal(await off.getAttribute('aria-pressed'),'true','Known refusal preserves the observed mode');
+      assert.ok(await listEntry.isEnabled());
+      assert.ok(await active(on),'Recoverable failure leaves the original action reachable');
+    }
   }
   await set('accepted');await auto.focus();assert.deepEqual(await input('confirm',[2,2,9]),[]);
   await held();await release();await ready();
@@ -1526,6 +1536,34 @@ async function mousePolicyFeedback(page,input,expected){
   await mouse.tap();await ready();
   assert.equal(await on.getAttribute('aria-pressed'),'true');
   assert.equal(await counts(),8);
+  await set('retained');await off.focus();assert.deepEqual(await input('confirm'),[]);
+  await held();await release();await ready();
+  assert.deepEqual(await sounds(),[]);
+  await touch.tap();await mouse.tap();await ready();
+  assert.equal(await on.getAttribute('aria-pressed'),'true','A failed but known explicit readback is usable on reentry');
+  assert.ok(await listEntry.isEnabled());
+  for(const reply of ['revoked','unknown','steam']){
+    const previous=await page.evaluate(()=>window.__fixture.mouseModeState);
+    await set(reply);await off.focus();assert.deepEqual(await input('confirm'),[]);
+    await held();await release();
+    await page.locator('.mouse-settings-error').filter({hasText:reply==='steam'?'Fixture Steam owns mouse mode':'Fixture refused mouse mode'}).waitFor();
+    assert.ok(await off.isDisabled());assert.ok(await listEntry.isDisabled());
+    assert.deepEqual(await sounds(),[],`${reply} cannot confirm or admit another action`);
+    assert.deepEqual(await input('confirm'),[]);
+    await page.evaluate(previous=>{window.__fixture.mouseModeState={...previous,sequence:previous.sequence+2};},previous);
+    await touch.tap();await mouse.tap();await ready();
+  }
+  await set('accepted');await off.focus();assert.deepEqual(await input('confirm'),[]);
+  await held();
+  await page.evaluate(()=>{
+    const cover=document.createElement('div');cover.id='mouse-policy-cover';cover.dataset.gpModal='';
+    cover.style.cssText='position:fixed;inset:0;z-index:99999';cover.append(document.createElement('button'));document.body.append(cover);
+  });
+  await release();await ready();
+  assert.equal(await off.getAttribute('aria-pressed'),'true');
+  assert.deepEqual(await sounds(),[],'An otherwise successful application does not confirm through a modal');
+  await page.locator('#mouse-policy-cover').evaluate(el=>el.remove());
+  assert.equal(await counts(),13);
 }
 async function mouseRuleFeedback(page,input,expected){
   const add=kind=>page.locator(`[data-mouse-add="${kind}"]`);
