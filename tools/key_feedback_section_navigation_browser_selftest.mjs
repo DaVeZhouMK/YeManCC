@@ -2815,6 +2815,94 @@ async function gameRefreshFeedback(page,input,expected){
   assert.deepEqual(await sounds(),expected('DefaultOk'),'An authoritative no-game result still completes the refresh');
 }
 
+async function shellHandoffFeedback(page,input,expected){
+  await page.evaluate(()=>{window.__fixture.shellHandoffFeedback={calls:[]};});
+  const quick=page.locator('[data-gp-game-quick-menu]');
+  const program=quick.locator('[data-gp-game-control="switch-program"]');
+  const desktop=quick.locator('[data-gp-game-control="return-desktop"]');
+  const message=page.locator('.game-recognition-message');
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const calls=()=>page.evaluate(()=>window.__fixture.shellHandoffFeedback.calls);
+  const held=kind=>page.waitForFunction(kind=>{
+    const f=window.__fixture.shellHandoffFeedback;
+    return f.release&&f.calls.at(-1)?.kind===kind;
+  },kind);
+  const reply=value=>page.evaluate(value=>window.__fixture.shellHandoffFeedback.release(value),value);
+  const settle=async text=>{
+    await message.filter({hasText:text}).waitFor();
+    await program.and(page.locator(':enabled')).waitFor();
+    assert.deepEqual(await sounds(),[]);
+  };
+  const active=button=>button.evaluate(el=>el===document.activeElement);
+  const delivered={downAccepted:true,upAccepted:true,reason:'fixture accepted'};
+
+  assert.deepEqual(await input('edit-game'),expected('ShowModal'));
+  await page.waitForFunction(()=>document.activeElement?.getAttribute('data-gp-game-control')==='switch-program');
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await active(desktop),true);
+  assert.deepEqual(await input('nav-left'),expected('BasicNav'));
+  assert.equal(await active(program),true);
+
+  assert.deepEqual(await input('confirm'),[],'A must not play a generic cue before the system touch or Shell receipt');
+  await held('window.touchTaskViewButton');
+  assert.deepEqual((await calls()).map(c=>c.kind),['prepare','window.touchTaskViewButton']);
+  await reply({downAccepted:false,upAccepted:false,reason:'fixture declined'});
+  await settle('Windows 未接受触控切换');
+
+  assert.equal(await active(program),true);
+  assert.deepEqual(await input('confirm'),[]);
+  await held('window.touchTaskViewButton');
+  const {x,y,diagnosticActionId}= (await calls()).at(-1).args;
+  await reply(delivered);
+  assert.deepEqual(await sounds(),[],'An accepted injection alone is not a button activation');
+  await page.touchscreen.tap(x,y);
+  await held('shell.taskView');
+  const padAction=(await calls()).at(-1).args;
+  assert.equal(padAction.diagnosticActionId,diagnosticActionId);
+  assert.equal(padAction.diagnosticInputRoute,'system-touch');
+  assert.deepEqual(await sounds(),[]);
+  await reply(true);
+  await held('window.minimize');
+  assert.deepEqual((await calls()).at(-1).args,padAction);
+  await reply(false);
+  await settle('YMCC 未能收起');
+
+  await clear();await program.tap();await held('shell.taskView');
+  const touchAction=(await calls()).at(-1).args;
+  assert.notEqual(touchAction.diagnosticActionId,diagnosticActionId);
+  assert.deepEqual(await sounds(),[]);
+  await reply('fixture rejected Shell');await settle('fixture rejected Shell');
+  assert.equal((await calls()).filter(c=>c.kind==='window.minimize').length,1);
+
+  await clear();await program.tap();await held('shell.taskView');
+  await reply(true);await held('window.minimize');await reply(true);
+  await settle('已请求切换程序'); // A renderer request receipt is not a Native hide edge.
+
+  await program.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await active(desktop),true);
+  assert.deepEqual(await input('confirm'),[],'Desktop handoff delegates to the actual Native window edge too');
+  await held('shell.returnDesktop');
+  assert.deepEqual(await input('confirm'),[]);
+  assert.equal((await calls()).filter(c=>c.kind==='shell.returnDesktop').length,1);
+  await reply(false);await settle('返回桌面失败');
+
+  await clear();await desktop.tap();await held('shell.returnDesktop');await reply(true);
+  await quick.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),[],'Closing the menu after Win+D is not a second HideModal cue');
+  await page.evaluate(()=>window.__sectionFeedback.setSound(false));
+  assert.deepEqual(await input('edit-game'),[]);
+  await page.waitForFunction(()=>document.activeElement?.getAttribute('data-gp-game-control')==='switch-program');
+  assert.deepEqual(await input('nav-right'),[]);
+  assert.equal(await active(desktop),true);
+  assert.deepEqual(await input('confirm'),[]);
+  await held('shell.returnDesktop');await reply(true);
+  await quick.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),[],'Muted handoff still closes the menu');
+  assert.equal((await calls()).filter(c=>c.kind==='shell.returnDesktop').length,3);
+}
+
 async function gameControlsFeedback(page,input,expected){
   await input('edit-game');
   const quick=page.locator('[data-gp-game-quick-menu]');
@@ -3567,7 +3655,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -3584,7 +3672,7 @@ try{
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
       if(mode==='trainer-feedback'){params.set('trainerMenu','launch-uncertain');params.set('controllerScope','global');}
       if(mode==='lossless'){params.set('trainerMenu','lossless-xbox');params.set('controllerScope','global');}
-      if(mode==='opti'||mode==='launch-menu'||mode==='display-topology'||mode==='game-speed'||mode==='game-refresh'||mode==='game-menu'||mode==='game-controls')params.set('controllerScope','global');
+      if(mode==='opti'||mode==='launch-menu'||mode==='display-topology'||mode==='game-speed'||mode==='game-refresh'||mode==='game-menu'||mode==='game-controls'||mode==='shell-handoff')params.set('controllerScope','global');
       if(mode==='game-controls')await page.addInitScript(()=>{
         let fixture;
         Object.defineProperty(window,'__fixture',{configurable:true,get:()=>fixture,set:value=>{
@@ -3658,6 +3746,7 @@ try{
         else if(mode==='game-refresh')await gameRefreshFeedback(page,input,expected);
         else if(mode==='game-menu')await gameMenuFeedback(page,input,expected);
         else if(mode==='game-controls')await gameControlsFeedback(page,input,expected);
+        else if(mode==='shell-handoff')await shellHandoffFeedback(page,input,expected);
         else if(mode==='opti')await optiPickerFeedback(page,input,expected);
         else if(mode==='lossless')await losslessFeedback(page,input,expected);
         else if(mode==='music')await musicControlsFeedback(page,input,expected);

@@ -1051,10 +1051,10 @@ onBeforeUnmount(() => {
     <!-- 视觉顺序即手柄横向顺序：data-gp-col 必须与按钮的 DOM 顺序一致（0 切换程序、
          1 返回桌面、2 暂停游戏、3 关闭游戏），否则手柄左右与看到的图标对不上。 -->
     <div class="quick-game-controls" data-gp-group="game-quick-game-controls" data-gp-game-row="controls">
-      <button type="button" data-gp-row="0" data-gp-col="0" data-gp-game-control="switch-program" :disabled="disabledForAction" @click="openTaskView">
+      <button type="button" data-gp-row="0" data-gp-col="0" data-gp-game-control="switch-program" data-key-feedback-own-cue :disabled="disabledForAction" @click="openTaskView">
         <AppIcon name="monitor" />切换程序
       </button>
-      <button type="button" data-gp-row="0" data-gp-col="1" data-gp-game-control="return-desktop" :disabled="disabledForAction" title="Win+D" @click="returnDesktop">
+      <button type="button" data-gp-row="0" data-gp-col="1" data-gp-game-control="return-desktop" data-key-feedback-own-cue :disabled="disabledForAction" title="Win+D" @click="returnDesktop">
         <AppIcon name="return-desktop" />返回桌面
       </button>
       <button ref="pauseButtonEl" type="button" data-gp-row="0" data-gp-col="2" data-key-feedback-own-cue :disabled="disabledForAction || !pauseStateKnown || (!paused && !targetGame)" @click="togglePause">

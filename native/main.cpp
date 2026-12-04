@@ -108304,7 +108304,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if(w==WTS_SESSION_UNLOCK)nativeAyaLightingRequestRestore(8);
         return 0;
     case WM_TASK_VIEW_HANDOVER:
-        if(taskViewConsumeHandover(static_cast<std::uint64_t>(w)))
+        if(!taskViewConsumeHandover(static_cast<std::uint64_t>(w)))return 0;
+        if(g_gameOverlay.active())
+            hideWindowAnimated(h,false,"ipc.window.minimize");
+        else
             SendMessageW(h,WM_SYSCOMMAND,SC_MINIMIZE,0);
         return 0;
     case WM_LIGHT_ISOLATION_RECHECK:

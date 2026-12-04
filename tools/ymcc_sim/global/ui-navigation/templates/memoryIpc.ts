@@ -310,6 +310,17 @@ export async function invoke(cmd:string,args:any={}){
   return {...updateCacheFixture.next};
  }
  (window as any).__previewCalls??=[];(window as any).__previewCalls.push({cmd,args});
+ const handoff=fixture()?.shellHandoffFeedback;
+ if(handoff&&(cmd==='window.touchTaskViewButton'||cmd==='shell.taskView'||cmd==='window.minimize'||cmd==='shell.returnDesktop')){
+  const kind=cmd==='window.touchTaskViewButton'&&args.prepareTouch?'prepare':cmd;
+  handoff.calls.push({kind,args:structuredClone(args)});
+  if(kind==='prepare')return {touchTicket:handoff.calls.length,requestedAtUnixMs:args.requestedAtUnixMs};
+  if(handoff.release)throw Error('Overlapping shell handoff request');
+  return new Promise((resolve,reject)=>{handoff.release=(reply:unknown)=>{
+   delete handoff.release;
+   if(typeof reply==='string')reject(Error(reply));else resolve(reply);
+  };});
+ }
  if(cmd==='shell.returnDesktop'){
   const f=fixture();f.desktopRequests=(f.desktopRequests??0)+1;
   if(f.desktopHold)await new Promise<void>(resolve=>f.releaseDesktop=resolve);
