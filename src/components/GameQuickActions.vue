@@ -59,7 +59,7 @@ import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerL
 const props = defineProps<{ game: DetectedGame | null; open: boolean }>();
 const emit = defineEmits<{
   (e: 'status', value: { message?: string; error?: string }): void;
-  (e: 'close-request'): void;
+  (e: 'close-request', power?: KeyFeedbackScope | null): void;
 }>();
 
 const locked = ref<LockedGameTarget | null>(getLockedGameTarget());
@@ -274,6 +274,14 @@ async function refreshGame(power: KeyFeedbackScope | null): Promise<void> {
 
 function onRefreshClick(event: MouseEvent): void {
   void refreshGame(captureKeyFeedbackPopupActivation(event));
+}
+
+function onCloseClick(event: MouseEvent): void {
+  const target = event.currentTarget;
+  const modal = topGamepadModal(document);
+  if (target instanceof HTMLElement && (!modal || modal.contains(target))) {
+    emit('close-request', captureKeyFeedbackPopupActivation(event));
+  }
 }
 
 defineExpose({ refreshGame });
@@ -1078,7 +1086,7 @@ onBeforeUnmount(() => {
 
     <div class="game-quick-footer" data-gp-group="game-quick-footer" data-gp-game-row="footer">
       <button ref="refreshButton" type="button" data-key-feedback-own-cue :disabled="disabledForAction" @click="onRefreshClick"><span class="controller-key quick-key-y" data-controller-key="Y">Y</span>刷新游戏获取</button>
-      <button type="button" class="cancel" @click="$emit('close-request')"><span class="controller-key quick-key-b" data-controller-key="B">B</span>关闭页面</button>
+      <button type="button" class="cancel" data-key-feedback-own-cue @click="onCloseClick"><span class="controller-key quick-key-b" data-controller-key="B">B</span>关闭页面</button>
     </div>
 
     <Teleport to="body">

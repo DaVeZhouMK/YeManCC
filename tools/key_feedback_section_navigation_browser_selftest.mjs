@@ -2643,6 +2643,72 @@ async function losslessFeedback(page,input,expected){
   assert.deepEqual(await snapshot(),beforeSwitch);
 }
 
+async function gameMenuFeedback(page,input,expected){
+  const trigger=page.locator('.game-recognition-status');
+  const quick=page.locator('[data-gp-game-quick-menu]');
+  const close=quick.getByRole('button',{name:/关闭页面/});
+  const refresh=quick.getByRole('button',{name:/刷新游戏获取/});
+  const speed=quick.getByRole('button',{name:'游戏变速倍率',exact:true});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const opened=()=>close.waitFor();
+  const closed=()=>quick.waitFor({state:'detached'});
+
+  assert.deepEqual(await input('edit-game'),expected('ShowModal'),'Y must acknowledge the new menu, not a refresh');
+  await opened();
+  assert.deepEqual(await sounds(),expected('ShowModal'),'Lazy child mounting adds no second cue');
+  await page.evaluate(()=>{
+    const panel=document.createElement('div');panel.dataset.gpModal='quick-cover';panel.style.height='10px';document.body.append(panel);
+  });
+  assert.deepEqual(await input('back'),[],'B cannot close a covered root');
+  assert.equal(await quick.isVisible(),true);
+  await page.locator('[data-gp-modal="quick-cover"]').evaluate(el=>el.remove());
+  await speed.focus();
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.deepEqual(await input('back'),expected('DefaultOk'),'The dropdown owns the first B, not the root');
+  assert.equal(await quick.isVisible(),true);
+  assert.deepEqual(await input('back'),expected('HideModal'));
+  await closed();
+
+  assert.deepEqual(await input('edit-game'),expected('ShowModal'));
+  await opened();await refresh.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await close.evaluate(el=>el===document.activeElement),true);
+  assert.deepEqual(await input('confirm'),expected('HideModal'),'A closes the menu without a generic confirmation');
+  await closed();
+
+  await clear();await trigger.tap();await opened();
+  assert.deepEqual(await sounds(),expected('ShowModal'));
+  await clear();await close.tap();await closed();
+  assert.deepEqual(await sounds(),expected('HideModal'));
+
+  await clear();await trigger.evaluate(el=>el.click());await opened();
+  assert.deepEqual(await sounds(),[],'Programmatic presentation does not create an opening cue');
+  assert.deepEqual(await input('back'),[],'Do not invent an opening lease when dismissing a silent menu');
+  await closed();
+
+  assert.deepEqual(await input('edit-game',[2,2,9]),[]);
+  await opened();
+  assert.deepEqual(await input('back'),[]);
+  await closed();
+
+  assert.deepEqual(await input('edit-game'),expected('ShowModal'));
+  await opened();
+  await page.evaluate(()=>{const f=window.__sectionFeedback;f.setSound(false);f.setSound(true);});
+  assert.deepEqual(await input('back'),[],'Turning sound back on cannot reuse the previous opening');
+  await closed();
+
+  assert.deepEqual(await input('edit-game'),expected('ShowModal'));
+  await opened();await clear();
+  await page.evaluate(()=>{
+    const f=window.__fixture;
+    f.game={...f.game,title:'Game menu replacement',processCreated:String(Number(f.game.processCreated)+1)};
+    window.dispatchEvent(new CustomEvent('ipc:game.target.changed'));
+  });
+  await trigger.filter({hasText:'Game menu replacement'}).waitFor();await closed();
+  assert.deepEqual(await sounds(),[],'An automatic close on a different process is silent');
+}
+
 async function gameRefreshFeedback(page,input,expected){
   await input('edit-game');
   const quick=page.locator('[data-gp-game-quick-menu]');
@@ -2880,7 +2946,8 @@ async function gameSpeedFeedback(page,input,expected){
   await submit(1,{touch:true});
   await relaunch('Replacement game');
   await waitForTarget('Replacement game');
-  await input('edit-game');
+  assert.deepEqual(await input('edit-game'),expected('ShowModal'),'Reopening belongs to the new menu, not the old speed request');
+  await clear();
   await settle('ok',[]);
   assert.match(await entry.textContent(),/1×/);
   assert.deepEqual(await calls(),[1.2,2,1,4,1,8,1].map(factor=>({pid:77,processCreated:'100078',factor})));
@@ -3387,7 +3454,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -3404,7 +3471,7 @@ try{
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
       if(mode==='trainer-feedback'){params.set('trainerMenu','launch-uncertain');params.set('controllerScope','global');}
       if(mode==='lossless'){params.set('trainerMenu','lossless-xbox');params.set('controllerScope','global');}
-      if(mode==='opti'||mode==='launch-menu'||mode==='display-topology'||mode==='game-speed'||mode==='game-refresh')params.set('controllerScope','global');
+      if(mode==='opti'||mode==='launch-menu'||mode==='display-topology'||mode==='game-speed'||mode==='game-refresh'||mode==='game-menu')params.set('controllerScope','global');
       if(mode?.startsWith('choices'))params.set('controllerScope','global');
       if(mode==='calibration')params.set('controllerScope','global');
       if(mode==='choices-ccd'){
@@ -3468,6 +3535,7 @@ try{
         else if(mode==='trainer-feedback')await trainerMenuFeedback(page,input,expected);
         else if(mode==='game-speed')await gameSpeedFeedback(page,input,expected);
         else if(mode==='game-refresh')await gameRefreshFeedback(page,input,expected);
+        else if(mode==='game-menu')await gameMenuFeedback(page,input,expected);
         else if(mode==='opti')await optiPickerFeedback(page,input,expected);
         else if(mode==='lossless')await losslessFeedback(page,input,expected);
         else if(mode==='music')await musicControlsFeedback(page,input,expected);
