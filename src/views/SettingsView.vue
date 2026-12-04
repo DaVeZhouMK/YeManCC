@@ -120,7 +120,8 @@ async function onRadialTestingChange(enabled: boolean, accepted: () => void): Pr
 }
 const settingsSections=[{id:'appearance',title:'外观',description:'',icon:'layers'},{id:'device',title:'设置',description:'',icon:'battery'},{id:'diagnostics',title:'日志修复',description:'',icon:'signal'},{id:'updates',title:'更新反馈',description:'',icon:'tools'}];
 async function onUpdatePredownloadChange(enabled:boolean,accepted:()=>void){
-  try{if(await setUpdatePredownloadEnabled(enabled))accepted();}
+  const epoch = settingsFeedbackEpoch;
+  try{if(await setUpdatePredownloadEnabled(enabled) && epoch === settingsFeedbackEpoch)accepted();}
   catch(error){errMsg.value=(error as Error).message;}
 }
 const backgroundFileLabel=ref('未选择背景文件'),backgroundPreviewUrl=ref('');
@@ -759,6 +760,7 @@ async function onAcProcInput(idx: number, val: string) {
 
 async function onMsiControllerShieldToggle(enabled: boolean, accepted: () => void): Promise<void> {
   if (msiShieldBusy.value) return;
+  const epoch = settingsFeedbackEpoch;
   msiShieldBusy.value = true;
   msiShieldSnapshotCurrent.value = false;
   msiShieldStatus.value = '';
@@ -783,7 +785,7 @@ async function onMsiControllerShieldToggle(enabled: boolean, accepted: () => voi
       ? ''
       : '开关未更新，请重新进入设置';
     if (next.enabled !== enabled) msiShieldSnapshotCurrent.value = false;
-    else accepted();
+    else if (epoch === settingsFeedbackEpoch) accepted();
   } catch (e) {
     msiShieldStatus.value = '设置失败，请重新进入设置';
     console.warn('[msi-controller-shield] set failed', e);

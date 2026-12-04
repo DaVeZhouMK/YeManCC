@@ -1,6 +1,6 @@
 import {getUiVisibilityState,startUiPowerReconciliation} from '@/bridge/uiLifecycle';
 import {powerLifecycle} from '@/bridge/api';
-import {isNativeRuntime} from '@/bridge/ipc';
+import {invoke,isNativeRuntime} from '@/bridge/ipc';
 (window as any).__uiPowerState=getUiVisibilityState;
 import {setRadialTestingPreference} from '@/radial/testing';
 import {radialTestingEnabled} from '@/radial/testingState';
@@ -12,6 +12,7 @@ import * as logMaintenance from '@/bridge/diagnosticLogMaintenance';
 import * as updater from '@/bridge/updateManager';
 (window as any).__updater=updater;
 import * as predownload from '@/bridge/updatePredownload';
+import {createUpdatePredownloadScheduler,type PredownloadPolicy} from '@/bridge/updatePredownloadScheduler';
 (window as any).__predownload=predownload;
 import {emitNativeEvent,on} from '@/bridge/ipc';
 import { bindKeyFeedbackDocument, publishKeyFeedbackSettings, readKeyFeedback } from '@/bridge/keyFeedback';
@@ -37,6 +38,18 @@ if (new URLSearchParams(location.search).get('sectionFeedback') === '1') {
   concurrentRadialEdit:async()=>{const saved=await loadRadialSettings();return saveRadialSettings(saved.revision,{...saved,feedback:!saved.feedback});},
   scope:()=>sharedPowerWriteScope(getSharedPowerLifecycle()),
   start:()=>{bindKeyFeedbackDocument('section-feedback',readKeyFeedback({sound:true}));preview.__gamepadAudit.startNative();}};
+ if(new URLSearchParams(location.search).get('settingsSwitchReceipts')==='1') {
+  const unexpected=()=>{throw new Error('Unexpected background update work in the switch receipt fixture');};
+  // Use the actual policy consumer, without starting the background scheduler.
+  const scheduler=createUpdatePredownloadScheduler({now:Date.now,timer:unexpected,clearTimer:unexpected,online:()=>false,
+   readPolicy:()=>invoke('app.updatePredownloadRead') as Promise<PredownloadPolicy>,
+   setEnabled:enabled=>invoke('app.updatePredownloadSet',{enabled}) as Promise<PredownloadPolicy>,
+   saveSchedule:unexpected,initialize:async()=>{},refresh:unexpected,current:unexpected,check:unexpected,prepare:unexpected,
+   cancel:async()=>{preview.__fixture.settingsSwitchReceipts.cancels++;},notify:unexpected,notified:unexpected});
+  preview.__openPredownloadFeedbackProvider=()=>{
+   window.addEventListener('pagehide',predownload.registerUpdatePredownloadProvider(scheduler),{once:true});
+  };
+ }
 }
 import {loadSettings,compareAndSwapInputSettings,saveSettingsSection} from '@/bridge/settingsRepository';
 (window as any).__virtualStartConsumer={loadSettings,compareAndSwapInputSettings,saveSettingsSection};

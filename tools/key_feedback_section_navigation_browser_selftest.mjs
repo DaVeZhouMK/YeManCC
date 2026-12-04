@@ -354,6 +354,88 @@ async function gameRuleEditFeedback(page,input,expected){
   await page.evaluate(()=>window.__setPolicyGame(null));
   assert.deepEqual(await sounds(),expected('DefaultOk'),'Own rule receipt confirms before recognition retires the current game');
 }
+async function settingsSwitchReceiptsFeedback(page,input,expected){
+  const appearance=page.locator('[data-settings-section="appearance"]');
+  const device=page.locator('[data-settings-section="device"]');
+  const updates=page.locator('[data-settings-section="updates"]');
+  const msi=page.getByRole('switch',{name:'微星前端屏蔽',exact:true});
+  const predownload=page.getByRole('switch',{name:'自动后台预下载',exact:true});
+  const clearCache=page.getByRole('button',{name:'清理更新缓存',exact:true});
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const calls=()=>page.evaluate(()=>window.__fixture.settingsSwitchReceipts.calls.slice());
+  const checked=async control=>(await control.getAttribute('aria-checked'))==='true';
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  const go=async tab=>{
+    await tab.focus();
+    assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  };
+  const visibleEnabled=async control=>{
+    await control.waitFor();
+    const name=await control.getAttribute('aria-label');
+    await page.waitForFunction(name=>{
+      const button=[...document.querySelectorAll('[role="switch"]')].find(el=>el.getAttribute('aria-label')===name);
+      return button&&!button.disabled;
+    },name);
+  };
+  const retirement=[];
+  for(const [key,tab,control] of [['msi',device,msi],['predownload',updates,predownload]]){
+    await go(tab);
+    if(key==='predownload'){
+      assert.equal(await control.isDisabled(),true,'An unavailable provider is not a usable switch');
+      await page.evaluate(()=>window.__openPredownloadFeedbackProvider());
+    }
+    await visibleEnabled(control);
+    if(key==='msi'){
+      await control.focus();
+      assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+      assert.equal(await active(control),false);
+      assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+    }else{
+      await clearCache.focus();
+      assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+    }
+    assert.equal(await active(control),true,`${key} must be reachable by direction`);
+    assert.deepEqual(await input('back'),expected('BasicNav'));
+    assert.equal(await active(tab),true);
+
+    const endCases=key==='msi'?['roundtrip','on','malformed']:['malformed','roundtrip','muted'];
+    for(const mode of ['confirm','touch','on','reject','mismatch',...endCases]){
+      const before=await checked(control),next=!before,count=(await calls()).length;
+      const noncommit=['reject','mismatch','malformed'].includes(mode);
+      if(mode==='muted')await page.evaluate(()=>window.__sectionFeedback.setSound(false));
+      if(mode==='touch'){await clear();await control.tap();}
+      else{await control.focus();assert.deepEqual(await input('confirm'),[],`${key} must wait for a receipt`);}
+      await page.waitForFunction(()=>typeof window.__fixture.settingsSwitchReceipts.release==='function')
+        .catch(error=>{throw new Error(`${key} ${mode}: commit did not reach the hold point`,{cause:error});});
+      assert.deepEqual(await sounds(),[]);
+      assert.equal(await control.isDisabled(),true);
+      await control.evaluate(el=>el.click());
+      assert.deepEqual((await calls()).slice(count),[{key,enabled:next}]);
+      if(mode==='roundtrip'){
+        await appearance.tap();await control.waitFor({state:'hidden'});
+        await tab.tap();await control.waitFor({state:'visible'});await clear();
+      }
+      await page.evaluate(reply=>window.__fixture.settingsSwitchReceipts.release(reply),noncommit?mode:'match');
+      await visibleEnabled(control);
+      const cue=await sounds(),value=await checked(control);
+      assert.equal(await page.evaluate(key=>window.__fixture.settingsSwitchReceipts[key],key),noncommit?before:next,'Persisted input');
+      if(mode==='roundtrip'||mode==='malformed')retirement.push({key,mode,cue,value,wanted:noncommit?before:next});
+      else{
+        assert.deepEqual(cue,noncommit||mode==='muted'?[]:expected(next?'ToggleOn':'ToggleOff'),`${key} ${mode}`);
+        assert.equal(value,noncommit?before:next,`${key} ${mode}`);
+      }
+      assert.equal((await calls()).length,count+1);
+      if(mode==='muted')await page.evaluate(()=>window.__sectionFeedback.setSound(true));
+    }
+  }
+  assert.deepEqual(retirement,
+    retirement.map(({key,mode,wanted})=>({key,mode,cue:[],value:wanted,wanted})),
+    'A missing value or an old section receipt must not produce switch feedback');
+  assert.equal(await page.evaluate(()=>window.__fixture.settingsSwitchReceipts.cancels),2,
+    'Only the two actual predownload OFF commits request cancellation');
+}
+
 async function diagnosticPreferencesFeedback(page,input,expected){
   const diagnostics=page.locator('[data-settings-section="diagnostics"]');
   const appearance=page.locator('[data-settings-section="appearance"]');
@@ -4609,8 +4691,8 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  const diagnosticCase=['/settings','diagnostic-preferences'];
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],diagnosticCase,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts']];
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     if(mode==='library-handoff'&&modeFilter!==mode)continue;
@@ -4621,9 +4703,19 @@ try{
     page.setDefaultTimeout(8000);
     try{
       const controller=route==='/button-mapping';
-      const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:mode&&mode!=='simulation'&&mode!=='diagnostic-preferences'?'dedicated':'global'});
+      const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:mode&&mode!=='simulation'&&!settingsSwitchCases.some(([,name])=>name===mode)?'dedicated':'global'});
       if(route==='/settings')params.set('settingsFeedback','1');
       if(mode==='device-actions')params.set('deviceActions','1');
+      if(mode==='switch-receipts'){
+        params.set('settingsSwitchReceipts','1');
+        params.set('deviceActions','1');
+        await page.addInitScript(()=>{
+          let fixture;
+          Object.defineProperty(window,'__fixture',{configurable:true,get:()=>fixture,set:value=>{
+            fixture=value;fixture.settingsSwitchReceipts={msi:false,predownload:false,calls:[],cancels:0};
+          }});
+        });
+      }
       if(mode==='undervolt-actions')params.set('uvActions','1');
       if(mode==='update-actions')await page.addInitScript(()=>{
         let fixture;
@@ -4712,6 +4804,7 @@ try{
         else if(mode==='calibration')await calibrationFeedback(page,input,expected);
         else if(mode==='update-actions')await settingsUpdateActionsFeedback(page,input,expected);
         else if(mode==='diagnostic-preferences')await diagnosticPreferencesFeedback(page,input,expected);
+        else if(mode==='switch-receipts')await settingsSwitchReceiptsFeedback(page,input,expected);
         else if(mode==='device-actions')await deviceActionFeedback(page,input,expected);
         else if(mode==='undervolt-actions')await undervoltActionFeedback(page,input,expected,route==='/settings');
         else if(mode==='wallpaper-position')await wallpaperPositionFeedback(page,input,expected);

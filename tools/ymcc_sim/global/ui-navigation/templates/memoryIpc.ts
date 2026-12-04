@@ -265,6 +265,27 @@ function applySteamLinkMemoryEdit(port:SteamLinkMemory,args:any){
  return {status:'applied',...identity,row:structuredClone(row)};
 }
 export async function invoke(cmd:string,args:any={}){
+ const switches=fixture()?.settingsSwitchReceipts;
+ if(switches){
+  const msi=()=>({ok:true,supported:true,enabled:switches.msi,pending:true,applied:false,effective:false,reason:'request-queued'});
+  const policy=()=>({enabled:switches.predownload,bootId:'fixture',lastNotifiedBoot:'',failureCount:0,nextCheckAt:0});
+  if(cmd==='msiControllerShield.get')return msi();
+  if(cmd==='app.updatePredownloadRead')return policy();
+  if(cmd==='msiControllerShield.set'||cmd==='app.updatePredownloadSet'){
+   if(typeof args.enabled!=='boolean'||Object.keys(args).length!==1)throw Error('Invalid toggle request');
+   const key=cmd==='msiControllerShield.set'?'msi':'predownload';
+   switches.calls.push({key,enabled:args.enabled});
+   if(switches.release)throw Error('Duplicate toggle request while awaiting receipt');
+   const mode=await new Promise<string>(resolve=>{switches.release=(mode:string)=>{switches.release=null;resolve(mode);};});
+   if(mode==='reject'){
+    if(key==='msi')return {...msi(),ok:false,reason:'settings-revision-conflict'};
+    throw Error('fixture-predownload-save-rejected');
+   }
+   if(mode==='malformed')return key==='msi'?{ok:true,supported:true,pending:true}:{...policy(),enabled:undefined};
+   if(mode==='match')switches[key]=args.enabled;
+   return key==='msi'?msi():policy();
+  }
+ }
  const library=fixture()?.steamLibraryHandoffFeedback;
  if(library){
   if(cmd==='customSteamLibrary.mutationTicket')return ++library.ticket;

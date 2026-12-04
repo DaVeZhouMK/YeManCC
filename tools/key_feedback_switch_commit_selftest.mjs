@@ -76,6 +76,7 @@ const mocks = {
     import { ref } from 'vue';
     import Toggle from '@/components/Toggle.vue';
     import { updatePredownloadState, setUpdatePredownloadEnabled } from '@/bridge/updatePredownload';
+    const settingsFeedbackEpoch=0; // This slice has no section navigation.
     const updateCacheState={busy:false}, errMsg=ref(''), floatingSummonBusy=ref(false), floatingSummonEnabled=ref(false);
     const videoBatteryPause=ref(false);let videoBatteryPauseBusy=false;
     const getUiSetting=key=>key==='videoBatteryPause'?window.fixture.settings.videoBatteryPause===true:window.fixture.floating;

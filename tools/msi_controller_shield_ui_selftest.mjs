@@ -127,6 +127,7 @@ import Toggle from '@/components/Toggle.vue';
 import InlineIcon from '@/components/InlineIcon.vue';
 import { msiControllerShieldGet, msiControllerShieldSet, type MsiControllerShieldState } from '@/bridge/yeman';
 const errMsg = ref('');
+const settingsFeedbackEpoch = 0;
 ${stateSlice}
 ${toggleSlice}
 defineExpose({ msiControllerShield, msiShieldBusy, msiShieldStatus, msiShieldSnapshotCurrent,
@@ -149,7 +150,7 @@ function harness(p = port()) {
   return { p, ui, app, container, text: () => container.textContent, nodes,
     shieldToggle: () => nodes().find(node => node.props['data-test'] === 'shield-toggle'),
     async read(response) { p.gets.push(response); await ui.refreshMsiControllerShield(); await vue.nextTick(); },
-    async set(enabled, response) { p.sets.push(response); await ui.onMsiControllerShieldToggle(enabled); await vue.nextTick(); },
+    async set(enabled, response) { p.sets.push(response); await ui.onMsiControllerShieldToggle(enabled, () => {}); await vue.nextTick(); },
   };
 }
 
@@ -195,6 +196,13 @@ await check('get transport failures are failures; set transport failures propaga
   const state = await p.bridge.msiControllerShieldGet();
   assert.equal(state.ok, false); assert.equal(state.reason, 'offline');
   await assert.rejects(p.bridge.msiControllerShieldSet(false), /write-timeout/);
+});
+await check('set rejects missing boolean readback even on success or supported rollback', async () => {
+  const p = port();
+  for (const raw of [{ ok: true, supported: true }, { ok: true, enabled: false }, { ok: false, supported: true }]) {
+    p.sets.push(raw);
+    await assert.rejects(p.bridge.msiControllerShieldSet(false), /设置回执无效/);
+  }
 });
 await check('loading makes no enabled assumption; only a supported MSI card is visible', async () => {
   const h = harness();
@@ -354,11 +362,11 @@ await check('refresh and toggle serialize while a request is in flight', async (
   const h = harness(); await h.read(snapshot());
   let finish;
   h.p.sets.push(() => new Promise(resolve => { finish = resolve; }));
-  const inflight = h.ui.onMsiControllerShieldToggle(true);
+  const inflight = h.ui.onMsiControllerShieldToggle(true, () => {});
   await vue.nextTick();
   const count = h.p.calls.length;
   assert.equal(h.shieldToggle().props.disabled, true);
-  await h.ui.refreshMsiControllerShield(); await h.ui.onMsiControllerShieldToggle(false);
+  await h.ui.refreshMsiControllerShield(); await h.ui.onMsiControllerShieldToggle(false, () => {});
   assert.equal(h.p.calls.length, count);
   finish(snapshot({ enabled: true, applied: true })); await inflight;
   assert.equal(h.ui.msiShieldBusy, false);

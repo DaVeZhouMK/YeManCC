@@ -862,7 +862,13 @@ export async function msiControllerShieldGet(): Promise<MsiControllerShieldState
   }
 }
 export async function msiControllerShieldSet(enabled: boolean): Promise<MsiControllerShieldState> {
-  return normalizeMsiControllerShieldState(await invoke<Partial<MsiControllerShieldState>>('msiControllerShield.set', { enabled }, { timeoutMs: 5000 }));
+  const receipt = await invoke<Partial<MsiControllerShieldState>>('msiControllerShield.set', { enabled }, { timeoutMs: 5000 });
+  // Never turn an absent rollback/readback value into a confirmed OFF.
+  if ((receipt?.ok === true && typeof receipt.supported !== 'boolean') ||
+      ((receipt?.ok === true || receipt?.supported === true) && typeof receipt.enabled !== 'boolean')) {
+    throw new Error('微星屏蔽设置回执无效');
+  }
+  return normalizeMsiControllerShieldState(receipt);
 }
 
 // ── 更新加速器（steamcommunity_302 等）：手动按钮 + 文件/运行状态 ──
