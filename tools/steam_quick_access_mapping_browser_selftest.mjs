@@ -7,7 +7,7 @@ const {parse,compileScript,compileStyle}=require('vue/compiler-sfc');
 const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_steam-mapping.cjs')('playwright');
 const out=path.resolve(process.argv[2]||'G:/YeManCC-Work/Build/Validation/SteamQuickAccessMapping-20261017/browser');fs.mkdirSync(out,{recursive:true});
 const mocks={
- '@/bridge/settingsRepository':String.raw`export async function readSettingsSection(section){if(section!=='input')throw Error('unexpected section');const f=window.fixture;f.reads++;if(f.hold)await new Promise(r=>f.release=()=>{f.release=null;r()});if(f.fail)throw Error('fixture read unavailable');return {buttonMapping:{rules:{shortcutRules:structuredClone(f.rules)}}}}export function onInputSettingsChanged(fn){window.fixture.change=fn;return()=>{window.fixture.change=null}}`,
+ '@/bridge/settingsRepository':String.raw`export async function readSettingsSection(section){if(section!=='input')throw Error('unexpected section');const f=window.fixture;f.reads++;if(f.hold)await new Promise(r=>f.release=()=>{f.release=null;r()});if(f.fail)throw Error('fixture read unavailable');return {buttonMapping:{rules:{shortcutRules:structuredClone(f.rules)}}}}export function getSettingsRecoveryState(){const fallback=window.fixture.fallback;return fallback?{status:'runtime-fallback',source:fallback,persisted:fallback==='cache'}:{status:'ready',source:'main',persisted:true}}export function onInputSettingsChanged(fn){window.fixture.change=fn;return()=>{window.fixture.change=null}}`,
  '@/bridge/ipc':String.raw`export const isNativeRuntime=true,getLastGamepadState=()=>null;export async function invoke(name){if(name!=='power.lifecycle')throw Error(name);return {phase:'ready',known:true,generation:3,suspendSerial:2,observedNotificationSequence:10,publicationRevision:1,inputReady:true,hardwareWritesAllowed:true};}export function emitNativeEvent(name,value){if(name==='keyFeedback.sound')window.fixture.sounds.push(value);}export function on(event,listener){const fn=e=>listener(e.detail),tracked=event==='input.frontendButton';if(tracked)window.fixture.listeners++;window.addEventListener('ipc:'+event,fn);return()=>{if(tracked)window.fixture.listeners--;window.removeEventListener('ipc:'+event,fn)}}`,
  '@/router':`export const ROUTES=[];`,
  '@/bridge/yeman':`export const summonGet=async()=>({mouseBackend:'ymcc'});`,
@@ -68,7 +68,7 @@ try{
  const view=fs.readFileSync('src/views/SteamView.vue','utf8');assert(view.includes('<SteamQuickAccessMapping :enabled="deckyState?.enabled ?? true" />'));assert.equal(errors.length,0,errors.join('\n'));
  const power=[3,2,10],sound=cue=>[{cue,document:'steam-qam-fixture',power}];
  const retryFeedback=[];
- for(const height of [720,800])for(const scenario of ['A','touch','refused','superseded','hidden','retired','stale','covered','automatic','muted','repeat']){
+ for(const height of [720,800])for(const scenario of ['A','touch','refused','cache','defaults','superseded','hidden','retired','stale','covered','automatic','muted','repeat']){
    const probe=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
    probe.on('pageerror',e=>errors.push(e.message));
    if(scenario==='muted')await probe.addInitScript(()=>{window.fixtureMuted=true;});
@@ -105,15 +105,14 @@ try{
    if(scenario==='covered')await probe.evaluate(()=>{
      const modal=document.createElement('div');modal.dataset.gpModal='';modal.textContent='cover';document.body.append(modal);
    });
-   await probe.evaluate(ok=>{const f=window.fixture;f.hold=false;f.fail=!ok;f.release();},scenario!=='refused');
-   await probe.waitForFunction(()=>window.fixture.release===null);
-   if(scenario==='refused')await retry.waitFor();
-   else await retry.waitFor({state:'detached'});
+   await probe.evaluate(scenario=>{const f=window.fixture;f.hold=false;f.fail=scenario==='refused';f.fallback=['cache','defaults'].includes(scenario)?scenario:null;f.release();},scenario);
+   await probe.waitForFunction(()=>window.fixture.release===null&&!document.querySelector('.mapping-button[data-gp-col="3"]:disabled'));
    const settled=await heard(),reads=await probe.evaluate(before=>window.fixture.reads-before,baseline);
-   retryFeedback.push({height,scenario,navigation,pending,settled,reads});
+   retryFeedback.push({height,scenario,navigation,pending,settled,reads,retryVisible:await retry.isVisible()});
    await probe.close();
  }
- const errorsByRetry=retryFeedback.filter(({scenario,pending,settled,reads})=>pending.length||
+ const errorsByRetry=retryFeedback.filter(({scenario,pending,settled,reads,retryVisible})=>pending.length||
+   retryVisible!==['refused','cache','defaults'].includes(scenario)||
    reads!==(['superseded','retired'].includes(scenario)?2:1)||
    JSON.stringify(settled)!==JSON.stringify(['A','touch','repeat'].includes(scenario)?sound('DefaultOk'):[]));
  const report={ok:!errors.length&&!errorsByRetry.length,passed:cases.length,cases,retryFeedback,errorsByRetry,pageErrors:errors,realSteamActions:0,realSettingsWrites:0,sourceSha256:createHash('sha256').update(fs.readFileSync('src/components/SteamQuickAccessMapping.vue')).digest('hex'),editorBoundary:'existing editor substituted; mapping component, rule normalization, Vue lifecycle and gamepad engine executed'};

@@ -2,7 +2,7 @@
 import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
 import { on } from '@/bridge/ipc';
 import { captureKeyFeedbackAction, captureKeyFeedbackPopupActivation, type KeyFeedbackScope } from '@/bridge/keyFeedback';
-import { onInputSettingsChanged, readSettingsSection, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
+import { getSettingsRecoveryState, onInputSettingsChanged, readSettingsSection, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { CONTROLLER_TRIGGER_OPTIONS, formatControllerShortcutInputs, readControllerShortcutRules } from '@/bridge/controllerShortcutRules';
 
 const ShortcutEditor = defineAsyncComponent(() => import('@/views/ControllerShortcutEditorView.vue').then(module => module.default));
@@ -52,6 +52,11 @@ async function readMapping(confirm?: () => void) {
   try {
     const input = await readSettingsSection<InputSettingsSnapshot>('input');
     if (!active || generation !== epoch) return;
+    const recovery = getSettingsRecoveryState();
+    if (recovery.status !== 'ready' || !recovery.persisted) {
+      state.value = 'failed';
+      return;
+    }
     rules.value = readControllerShortcutRules(input.buttonMapping?.rules)
       .filter(rule => rule.actionId === 'input.frontendButton' && rule.params.button === 'steamQuickAccess');
     // A queued settings change owns the next snapshot; it cannot inherit the retry cue.
