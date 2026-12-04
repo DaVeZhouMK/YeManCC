@@ -199,7 +199,7 @@ class Runtime {
    // Legacy providers retain their existing activation grace. YMCC can use it
    // only after retiring output, to avoid clearing the pointer continuation.
     const bool nullForeground=m!=Mode::Off&&!context.foregroundPending&&!context.window&&!context.steam&&!context.ymcc&&
-      context.powerReady&&(!first||focusRetry);
+      context.powerReady&&!context.game&&!context.gameRunning&&(!first||focusRetry);
    const bool retiredDesktop=nullForeground&&context.desktopOnly&&!context.ymcc&&context.powerReady&&
      !context.physicalDeck&&context.desktopDeckKnown&&!context.gameRunning&&!context.game&&
      !guard&&!forced.load()&&(focusRetry||confirmedState.value("on",false))&&confirmedState.value("backend",std::string{})=="ymcc"&&

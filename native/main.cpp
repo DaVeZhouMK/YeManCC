@@ -72348,6 +72348,11 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
         context.desktopInventory!=ymcc::gameInventory::invalidation.load(std::memory_order_acquire)))){
         Context unknown;unknown.desktopOnly=desktopOnly;unknown.steam=context.steam;
         unknown.exclusiveDesktop=exclusiveDesktop;unknown.exclusiveInput=context.exclusiveInput;
+        // Losing the foreground identity does not revoke the game owner's verdict.
+        if(desktopScoped){
+            const auto currentGame=g_gameValveObservation.load(std::memory_order_acquire);
+            unknown.gameRunning=currentGame&&currentGame->game.pid!=0;
+        }
         // Retry an observation that lost only its foreground identity. A hard
         // boundary still disarms in the pump before any further output.
         unknown.foregroundPending=async&&!context.steam&&

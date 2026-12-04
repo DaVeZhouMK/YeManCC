@@ -16,7 +16,12 @@ using DWORD=unsigned long;
 static ymcc::mousePolicy::Context applicationForeground;
 static std::uintptr_t applicationWindow=0;
 static unsigned applicationForegroundReads=0;
-static HWND GetForegroundWindow(){return reinterpret_cast<HWND>(applicationWindow);}
+static unsigned applicationWindowReadsUntilChange=0;
+static std::function<void()> applicationWindowChange;
+static HWND GetForegroundWindow(){
+ if(applicationWindowReadsUntilChange&&!--applicationWindowReadsUntilChange)std::exchange(applicationWindowChange,{})();
+ return reinterpret_cast<HWND>(applicationWindow);
+}
 static bool mouseModeSteamDeckBlocked(){return applicationForeground.steam;}
 namespace ymcc::mousePolicy {
  inline Context observeForeground(bool steam,bool inspectIdentity=true){if(steam||!inspectIdentity){Context c;c.steam=steam;return c;}++applicationForegroundReads;auto c=applicationForeground;c.steam=steam;return c;}
@@ -667,6 +672,55 @@ static void joyAutoNativeGameGateCases(){
  g_mousePolicyMode=savedMode;g_desktopMouseBackendSelected=savedBackend;
 }
 
+static void exclusiveGameDuringFocusReadbackCases(){
+ const auto savedForeground=applicationForeground;
+ const auto savedWindow=applicationWindow,savedTick=applicationTick;
+ const auto savedTarget=g_gameValveObservation.load();
+ const auto savedMode=g_mousePolicyMode.exchange(1);
+ const auto savedBackend=g_desktopMouseBackendSelected.load();
+ const auto savedPower=applicationPowerReady,savedExclusive=applicationExclusive;
+ const auto savedExclusiveState=applicationExclusiveState;
+ applicationPowerReady=true;applicationTick=1000;applicationExclusiveState=2;
+ using namespace ymcc::desktopMouse;
+ need(g_desktopMouseDeckProof.publish(g_desktopMouseDeckProof.readToken(),DeckState::Clear,applicationTick,{1,0,0}),
+      "test has a current clear SteamDeck proof");
+ const auto empty=std::make_shared<const NativeGameValveSnapshot>();
+ NativeGameValveSnapshot positive;
+ positive.game={61,600,L"c:\\games\\target.exe"};
+ const auto game=std::make_shared<const NativeGameValveSnapshot>(positive);
+ for(const bool ymccProvider:{false,true}){
+  g_desktopMouseBackendSelected=ymccProvider;
+  for(const bool exclusive:{false,true}){
+   if(ymccProvider&&!exclusive)continue;
+   applicationExclusive=exclusive;
+   for(const bool knownGame:{false,true}){
+    g_gameValveObservation.store(empty);
+    ++g_desktopMouseFocusEpoch;
+    applicationWindow=900;applicationForeground={900,60,600,true};
+    applicationForeground.identityKnown=true;applicationForeground.foregroundImage="c:\\apps\\editor.exe";
+    need(awaitForeground(Mode::Auto,mouseModeObserveForeground())&&queuedFocusIdentity,
+         "desktop focus observation starts asynchronously");
+    std::exchange(queuedFocusIdentity,{})();
+    // The first call uses the cached identity; the second is the final HWND fence.
+    applicationWindowReadsUntilChange=2;
+    applicationWindowChange=[&]{applicationWindow=901;++g_desktopMouseFocusEpoch;if(knownGame)g_gameValveObservation.store(game);};
+    const auto changed=mouseModeObserveForeground();
+    need(!applicationWindowReadsUntilChange&&!changed.identityKnown&&changed.foregroundPending,
+         "superseded HWND identity is discarded without a new synchronous identity read");
+    const bool mustStop=exclusive&&knownGame;
+    need(changed.gameRunning==mustStop&&awaitForeground(Mode::Auto,changed)!=mustStop,
+         "foreground readback race must preserve a published game only for desktop-scoped ownership");
+    if(mustStop)need(std::string_view(decide(Mode::Auto,changed).scene)=="game"&&!decide(Mode::Auto,changed).on,
+                     "known game preempts focus grace");
+   }
+  }
+ }
+ {DeckProof::Change retire(g_desktopMouseDeckProof,true);}
+ applicationForeground=savedForeground;applicationWindow=savedWindow;applicationTick=savedTick;
+ g_gameValveObservation=savedTarget;g_mousePolicyMode=savedMode;g_desktopMouseBackendSelected=savedBackend;
+ applicationPowerReady=savedPower;applicationExclusive=savedExclusive;applicationExclusiveState=savedExclusiveState;
+}
+
 static void exclusivePendingCases(){
  for(const bool ymccProvider:{false,true}){
   std::mutex mx;
@@ -675,11 +729,13 @@ static void exclusivePendingCases(){
   c.desktopOnly=ymccProvider;c.exclusiveInput=1;c.exclusiveSource=17;
   const auto* backend=ymccProvider?"ymcc":"joyxoff";
   Runtime runtime;
-  std::atomic<unsigned> preparations{0},starts{0},stops{0},releases{0};
+  std::atomic<unsigned> preparations{0},starts{0},stops{0},releases{0},gameWithoutWindowReads{0};
+  unsigned readsBeforeOff=0;
   std::atomic<bool> running{false};
   const auto receipt=[&](bool on){return Json{{"ok",true},{"on",on},{"stateKnown",true},
     {"controlAllowed",true},{"backend",backend}};};
-  runtime.start({[&]{std::lock_guard lock(mx);return c;},[&](bool on,const auto& valid){
+  runtime.start({[&]{std::lock_guard lock(mx);if(c.gameRunning&&!c.window)++gameWithoutWindowReads;return c;},[&](bool on,const auto& valid){
+    if(!on)readsBeforeOff=gameWithoutWindowReads.load();
     if(!valid())return Json::object();
     if(!on){++stops;running=false;return receipt(false);}
     {std::lock_guard lock(mx);if(c.exclusiveInput==1){
@@ -702,6 +758,13 @@ static void exclusivePendingCases(){
   {std::lock_guard lock(mx);c.foregroundPending=c.gameRunning=false;}
   need(runtime.set(Mode::Auto).value("on",false)&&running&&starts==2,
        "refreshed exclusive provider can resume after a game");
+  {std::lock_guard lock(mx);c.window=0;c.gameRunning=true;}
+  runtime.wake();
+  need(until([&]{return runtime.state().value("scene",std::string{})=="game";})&&!running&&stops==2&&readsBeforeOff==2,
+       "a confirmed game without an HWND reaches OFF on the first policy pass");
+  {std::lock_guard lock(mx);c.window=2;c.gameRunning=false;}
+  need(runtime.set(Mode::Auto).value("on",false)&&running&&starts==3,
+       "exclusive provider resumes after the confirmed game without an HWND");
   // Install the guarded intent while the observer is held, so the expired
   // request and the source-loss observation are reconciled in one pass.
   const auto expiredRevision=[&]{
@@ -1045,7 +1108,7 @@ int main(int argc,char** argv){try{
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
   }
   if(selection=="desktop-async-focus"){
-   asynchronousIdentityCases(true);asynchronousIdentityCases(false);joyAutoIdentityRetryCases();pendingFocusRuntimeCase();joyAutoPendingCases();joyStaleNoopCases();joyAutoNativeGameGateCases();exclusivePendingCases();
+   asynchronousIdentityCases(true);asynchronousIdentityCases(false);joyAutoIdentityRetryCases();pendingFocusRuntimeCase();joyAutoPendingCases();joyStaleNoopCases();joyAutoNativeGameGateCases();exclusiveGameDuringFocusReadbackCases();exclusivePendingCases();
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
   }
   if(selection=="desktop-focus"){
