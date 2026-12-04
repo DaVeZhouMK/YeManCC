@@ -420,10 +420,45 @@ static void applicationScopeCases(){
 namespace requestRegression {
  static Json mouseModeSaveBootIntent(const Json&,const Json&){throw std::runtime_error("boot storage is outside ordinary policy-order regression");}
  static std::atomic<int> g_mousePolicyMode{2};static std::mutex g_gamepadSettingsMx,gateMx;static std::condition_variable gateCv;
- static Runtime g_mousePolicy;static bool savePaused=false,saveEntered=false,releaseSave=false;static std::string persisted="on";
+ static Runtime g_mousePolicy;static bool savePaused=false,saveEntered=false,releaseSave=false,writeFails=false;
+ static Json persisted={{"mouseMode","on"},{"unrelated",true}};
+ static unsigned writes=0;
  static bool mouseModeSteamDeckBlocked(){return false;}static json mouseModeSteamDeckState(bool){return {{"ok",false}};}
- static void summonSave(){persisted=g_mousePolicyMode.load()==1?"auto":g_mousePolicyMode.load()==2?"on":"off";if(savePaused&&persisted=="off"){std::unique_lock lock(gateMx);saveEntered=true;gateCv.notify_all();gateCv.wait_for(lock,std::chrono::seconds(2),[]{return releaseSave;});}}
+ static bool ymSettingsPatchSection(const char* section,const Json& patch,const std::function<bool(const Json&)>& admit){
+  if(std::string(section)!="gamepad"||patch.size()!=1||!patch.contains("mouseMode"))throw std::runtime_error("mode-save-only-patches-its-own-field");
+  if(!admit(persisted)||writeFails)return false;
+  if(savePaused&&patch.at("mouseMode")=="off"){std::unique_lock lock(gateMx);saveEntered=true;gateCv.notify_all();gateCv.wait_for(lock,std::chrono::seconds(2),[]{return releaseSave;});}
+  persisted.update(patch);++writes;return true;
+ }
 #include "mouse_policy_set_consumer.inc"
+ static void saveCases(){
+  const Json on="on", off="off";
+  auto receipt=[](bool enabled){return Json{{"ok",true},{"on",enabled},{"stateKnown",true},{"controlAllowed",true},{"provider","ymcc"}};};
+  std::atomic<bool> providerOn{false};
+  g_mousePolicy.start({[]{return Context{1,1,1,true,false,false};},[&](bool enabled,const auto&){providerOn=enabled;return receipt(enabled);},[&]{providerOn=false;return receipt(false);},{},{}},Mode::On);
+  g_mousePolicy.set(Mode::On);
+  writeFails=true;
+  const auto failed=mousePolicySetDirect("auto",{},nullptr,&on);
+  need(!failed.value("ok",true)&&!failed.value("policyChanged",true)&&failed.value("reason","")==std::string("mouse_policy_save_failed"),"failed-mode-write-cannot-confirm");
+  need(g_mousePolicy.current()==Mode::On&&writes==0&&persisted["mouseMode"]==on,"failed-enable-keeps-runtime-and-disk");
+  const auto stopped=mousePolicySetDirect("off",{},nullptr,&on);
+  need(!stopped.value("ok",true)&&!stopped.value("policyChanged",true)&&stopped.value("stateKnown",false)&&!stopped.value("on",true)&&!providerOn&&g_mousePolicy.current()==Mode::Off,"failed-off-save-still-releases-without-confirmation");
+  need(writes==0&&persisted["mouseMode"]==on,"failed-off-save-leaves-disk");
+  writeFails=false;
+  const auto conflict=mousePolicySetDirect("auto",{},nullptr,&off);
+  need(!conflict.value("ok",true)&&!conflict.value("policyChanged",true)&&conflict.value("reason","")==std::string("mouse_policy_save_conflict")&&conflict.at("savedMode")==on,"conflict-returns-observed-disk-mode-without-confirming");
+  need(g_mousePolicy.current()==Mode::Off&&writes==0,"conflict-cannot-enable-or-write");
+  const auto offSaved=mousePolicySetDirect("off",{},nullptr,&on);
+  need(offSaved.value("ok",false)&&offSaved.value("policyChanged",false)&&offSaved.at("savedMode")==off,"explicit-off-retry-confirms-the-first-real-save");
+  need(persisted==Json{{"mouseMode","off"},{"unrelated",true}}&&writes==1,"mode-write-preserves-unrelated-settings");
+  const auto noop=mousePolicySetDirect("off",{},nullptr,&off);
+  need(!noop.value("policyChanged",true)&&writes==1,"same-runtime-and-saved-mode-does-not-write-or-confirm");
+  const auto enabled=mousePolicySetDirect("on",{},nullptr,&off);
+  need(enabled.value("policyChanged",false)&&enabled.at("savedMode")==on&&providerOn,"matching-save-and-output-confirm");
+  const auto offConflict=mousePolicySetDirect("off",{},nullptr,&off);
+  need(!offConflict.value("ok",true)&&!offConflict.value("policyChanged",true)&&offConflict.at("savedMode")==on&&!providerOn&&persisted["mouseMode"]==on&&writes==2,"off-conflict-releases-without-overwriting-newer-mode");
+  g_mousePolicy.stop();
+ }
  static void run(){
   auto receipt=[](bool on){return Json{{"ok",true},{"on",on},{"stateKnown",true},{"controlAllowed",true},{"provider","ymcc"}};};
   g_mousePolicy.start({[]{return Context{1,1,1,true,false,false};},[&](bool on,const auto&){return receipt(on);},[&]{return receipt(false);},{},{}},Mode::On);g_mousePolicy.set(Mode::On);
@@ -431,13 +466,14 @@ namespace requestRegression {
   need(!mousePolicySetDirect("auto",{},nullptr).value("policyChanged",true),"direct-mode-handler-is-silent-for-same-mode");
   need(!mousePolicySetDirect("invalid",{},nullptr).value("policyChanged",true),"direct-mode-handler-is-silent-for-invalid-mode");
   g_mousePolicy.set(Mode::On);
+  persisted["mouseMode"]="on";
   savePaused=true;auto first=std::async(std::launch::async,[]{return mousePolicySet("off");});
   {std::unique_lock lock(gateMx);need(gateCv.wait_for(lock,std::chrono::seconds(2),[]{return saveEntered;}),"mode-save-gate-reached");}
   std::promise<void> started;auto ready=started.get_future();auto second=std::async(std::launch::async,[&]{started.set_value();return mousePolicySet("on");});ready.wait();
   std::this_thread::sleep_for(std::chrono::milliseconds(20));const bool admissionOrdered=g_mousePolicyMode.load()==0;
   {std::lock_guard lock(gateMx);releaseSave=true;}gateCv.notify_all();first.get();second.get();savePaused=false;
   need(admissionOrdered,"concurrent-mode-cannot-change-persisted-selection-outside-admission-lock");
-  need(persisted=="on"&&g_mousePolicyMode.load()==2&&g_mousePolicy.current()==Mode::On,"concurrent-save-and-runtime-have-same-final-authority");
+  need(persisted["mouseMode"]=="on"&&g_mousePolicyMode.load()==2&&g_mousePolicy.current()==Mode::On,"concurrent-save-and-runtime-have-same-final-authority");
   std::atomic<bool> blockOff{true};std::promise<void> entered,release;auto providerReady=entered.get_future(),providerRelease=release.get_future();
   g_mousePolicy.stop();Runtime blocked;
   blocked.start({[]{return Context{1,1,1,true,false,false};},[&](bool on,const auto&){if(!on&&blockOff.exchange(false)){entered.set_value();providerRelease.wait_for(std::chrono::seconds(2));}return receipt(on);},[&]{return receipt(false);},{},{}},Mode::On);
@@ -471,6 +507,10 @@ int main(int argc,char** argv){try{
  if(argc!=1){
   if(argc!=3||std::string(argv[1])!="--selected")throw std::runtime_error("unknown-mouse-policy-selection");
   const std::string selection=argv[2],prefix="release-retry:";
+  if(selection=="mode-save"){
+   requestRegression::saveCases();
+   std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
+  }
   if(selection!="release-retry"&&(selection.rfind(prefix,0)!=0||selection.size()==prefix.size()))throw std::runtime_error("unknown-mouse-policy-selection");
   releaseRetryCases(selection=="release-retry"?std::string{}:selection.substr(prefix.size()));
   std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection},{"scenarios",releaseRetryScenarios},{"consumer","production mouse_mode_policy::Runtime"},{"hardware","NOT_TOUCHED"}}.dump();return 0;

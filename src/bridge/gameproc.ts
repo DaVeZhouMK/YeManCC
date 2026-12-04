@@ -675,6 +675,7 @@ export type MouseBackend = 'ymcc' | 'joyxoff';
 export interface MouseModeState {
   mode?: 'auto' | 'on' | 'off';
   policyChanged?: boolean;
+  savedMode?: 'auto' | 'on' | 'off' | null;
   scene?: string;
   policyReason?: string;
   pending?: boolean;
@@ -700,8 +701,8 @@ export interface MouseModeState {
   error?: string;
 }
 
-export async function getMouseModeState(signal?: AbortSignal): Promise<MouseModeState> {
-  return invoke<MouseModeState>('mouseMode.get', {}, { signal });
+export async function getMouseModeState(signal?: AbortSignal, includeSavedMode=false): Promise<MouseModeState> {
+  return invoke<MouseModeState>('mouseMode.get', includeSavedMode ? { includeSavedMode } : {}, { signal });
 }
 
 export interface MouseBootContext {
@@ -717,8 +718,8 @@ export async function setMouseModeEnabled(on: boolean, bootContext?: MouseBootCo
   return invoke<MouseModeState>('mouseMode.set', { on, ...(bootContext ? { bootContext } : {}) });
 }
 
-export async function setMouseModePolicy(mode: 'auto' | 'on' | 'off', bootContext?: MouseBootContext, signal?: AbortSignal): Promise<MouseModeState> {
-  return invoke<MouseModeState>('mouseMode.setPolicy', { mode, ...(bootContext ? { bootContext } : {}) }, { signal });
+export async function setMouseModePolicy(mode: 'auto' | 'on' | 'off', bootContext?: MouseBootContext, signal?: AbortSignal, expectedMode?: MouseModeState['savedMode']): Promise<MouseModeState> {
+  return invoke<MouseModeState>('mouseMode.setPolicy', { mode, ...(bootContext ? { bootContext } : {}), ...(expectedMode === undefined ? {} : { expectedMode }) }, { signal });
 }
 
 export async function toggleMouseMode(): Promise<MouseModeState> {

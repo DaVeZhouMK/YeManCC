@@ -4,7 +4,7 @@ import AppIcon from './AppIcon.vue';
 import {dialog,keyboard} from '@/bridge/api';
 import {isNativeRuntime} from '@/bridge/ipc';
 import {getSharedPowerLifecycle,onSharedPowerLifecycle,sharedPowerOperationKey,type SharedPowerLifecycleSnapshot} from '@/bridge/powerLifecycleState';
-import {getMouseModeState,setMouseModePolicy} from '@/bridge/gameproc';
+import {getMouseModeState,setMouseModePolicy,type MouseModeState} from '@/bridge/gameproc';
 import {mouseModeState,acceptMouseModeState} from '@/bridge/mouseModeState';
 import {mouseModeText,type MouseModePresentation,type MousePolicyMode} from '@/bridge/mouseModePresentation';
 import {getMouseAutoRules,setMouseAutoRuleList,type MouseAutoRules,type MouseRuleKind} from '@/bridge/mouseAutoRules';
@@ -24,6 +24,7 @@ let active=false,refreshQueued=false,readRevision=0,admittingRead=false;
 let editorSession=0;
 const scope=ref<string>();
 const modeLoaded=ref(false);
+let savedMode:MouseModeState['savedMode'];
 let scopeAbort:AbortController|undefined,stopPower:(()=>void)|undefined;
 const powerKey=(state:SharedPowerLifecycleSnapshot|null=getSharedPowerLifecycle())=>
   isNativeRuntime===true?(state?.scopeReadbackPending?undefined:sharedPowerOperationKey(state)):'browser';
@@ -33,6 +34,10 @@ const visibleMode=computed(()=>modeLoaded.value?mouseModeState.value:null);
 function hasMouseModeReadback(state:MouseModePresentation|null):boolean {
   // A provider may fail to apply the requested action yet still report its actual state and control rights.
   return !!state&&(state.ok||(state.provider==='ymcc'&&state.stateKnown&&state.controlAllowed&&!state.pending));
+}
+function acceptSavedMode(state:MouseModeState|null){
+  const value=state?.savedMode;
+  if(value===null||value==='off'||value==='auto'||value==='on')savedMode=value;
 }
 const desktopReady=computed(()=>!props.steamDeckActive&&visibleMode.value?.provider==='ymcc'&&hasMouseModeReadback(visibleMode.value));
 const blocked=computed(()=>!desktopReady.value||props.disabled||visibleMode.value?.controlAllowed!==true||busy.value);
@@ -46,10 +51,11 @@ async function refresh(){
   let stateError='';
   try{
     const before=mouseModeState.value;
-    const state=await getMouseModeState(owner?.signal).catch(e=>{stateError=String(e.message||e);return null;});
+    const state=await getMouseModeState(owner?.signal,true).catch(e=>{stateError=String(e.message||e);return null;});
     if(!current(owner,revision))return;
-    modeLoaded.value=false;
+    modeLoaded.value=false;savedMode=undefined;
     if(state&&(!props.steamDeckActive||state.provider==='steam')){
+      acceptSavedMode(state);
       admittingRead=true;
       try{
         const admitted=acceptMouseModeState(state);
@@ -68,6 +74,7 @@ async function refresh(){
   finally{finish(owner);}
 }
 function invalidate(){
+  savedMode=undefined;
   ++readRevision;
   ++editorSession;editor.value=null;draft.value='';launchingKeyboard.value=false;
   loaded.value=modeLoaded.value=false;error.value='';
@@ -90,20 +97,21 @@ async function selectMode(mode:MousePolicyMode,event:MouseEvent){
   const owner=scopeAbort,revision=readRevision;
   if(blocked.value||!current(owner,revision)||!ownsRulesPanel())return;
   const before=mouseModeState.value;
-  if(before?.mode===mode&&before.ok&&before.stateKnown&&!before.pending)return;
+  if(before?.mode===mode&&savedMode===mode&&before.ok&&before.stateKnown&&!before.pending)return;
   const confirm=captureKeyFeedbackAction(event);
   const target=event.currentTarget;
   const retryTarget=target instanceof HTMLElement&&target===document.activeElement?target:null;
   busy.value=true;error.value='';
   try{
-    const state=await setMouseModePolicy(mode,undefined,owner?.signal);
+    const state=await setMouseModePolicy(mode,undefined,owner?.signal,savedMode??null);
     if(!current(owner,revision))return;
+    if(state.superseded!==true&&state.pending!==true)acceptSavedMode(state);
     const admitted=acceptMouseModeState(state);
     if(!admitted&&state.provider==='steam'&&state.controlAllowed===false&&mouseModeState.value===before)modeLoaded.value=false;
     if(admitted&&state.stateKnown===true)window.dispatchEvent(new CustomEvent('gp:mouse-mode',{detail:state}));
     if(state.ok!==true)throw Error(state.error||'鼠标挡位切换失败');
     if(confirm&&current(owner,revision)&&admitted&&state.provider==='ymcc'&&state.controlAllowed===true&&state.stateKnown===true&&
-       state.pending!==true&&state.superseded!==true&&state.desktopVirtualBlocked!==true&&state.policyChanged===true&&
+       state.pending!==true&&state.superseded!==true&&state.desktopVirtualBlocked!==true&&state.policyChanged===true&&state.savedMode===mode&&
        state.mode===mode&&mouseModeState.value?.mode===mode&&ownsRulesPanel())confirm();
   }
   catch(e){

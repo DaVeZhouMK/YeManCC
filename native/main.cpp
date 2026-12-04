@@ -10178,7 +10178,7 @@ static void sgSaveConfig(bool rememberOrdinary = false, const json& preferenceIn
 static std::wstring summonPath() {
     return L"C:\\SOFT\\YeMan\\PowerControl\\summon.json";
 }
-static void summonSave();
+static void summonSave(bool includeMouseMode=false);
 static std::shared_ptr<MouseAutoRulesState> mouseAutoRulesParse(const json& raw,std::uint64_t epoch){
  auto out=std::make_shared<MouseAutoRulesState>();out->overrides.epoch=epoch;
  try {
@@ -10251,9 +10251,9 @@ static void summonLoad() {
     // 首次启动、字段缺失或 JSON 损坏时只补齐当前文件，不覆盖已有合法用户配置。
     // Before WebView2 performs the one-time legacy migration, do not create a
     // partial unified file that could hide the other legacy sections.
-    if (needsSave && (ymSettingsExists() || !c.empty() && !settings.empty())) summonSave();
+    if (needsSave && (ymSettingsExists() || !c.empty() && !settings.empty())) summonSave(true);
 }
-static void summonSave() {
+static void summonSave(bool includeMouseMode) {
     json j = {
         {"enabled", g_summonEnabled},
         {"bDoubleMinimize", g_bDoubleMinimize},
@@ -10264,9 +10264,9 @@ static void summonSave() {
         {"openKeyboard", g_openKeyboard},
         {"returnDesktop", g_returnDesktop},
         {"mouseToggle", g_mouseToggle},
-        {"mouseBackend", g_legacyGamebarMouseRetirement.load(std::memory_order_acquire) ? "gamebar" : g_mouseBackend},
-        {"mouseMode", g_mousePolicyMode.load() == 1 ? "auto" : g_mousePolicyMode.load() == 2 ? "on" : "off"}
+        {"mouseBackend", g_legacyGamebarMouseRetirement.load(std::memory_order_acquire) ? "gamebar" : g_mouseBackend}
     };
+    if(includeMouseMode){const int mode=g_mousePolicyMode.load();j["mouseMode"]=mode==1?"auto":mode==2?"on":"off";}
     std::error_code ec;
     fspath::create_directories(fspath::path(summonPath()).parent_path(), ec);
     ymSettingsPatchSection("gamepad", j);
@@ -71736,34 +71736,66 @@ static json mousePolicyGet() {
     std::lock_guard lock(g_mouseModeMx);
     return g_mousePolicy.acceptBackendReadback(mouseModeStateLocked());
 }
+static bool mousePolicySavedModeValid(const json& mode) {
+    return mode.is_null()||mode=="auto"||mode=="on"||mode=="off";
+}
+static json mousePolicySaveMode(const char* selected,const json* expected) {
+    json observed;
+    bool conflict=false,unchanged=false;
+    bool committed=false;
+    try {
+        committed=ymSettingsPatchSection("gamepad",{{"mouseMode",selected}},[&](const json& gamepad){
+            observed=gamepad.value("mouseMode",json());
+            conflict=!mousePolicySavedModeValid(observed)||(expected&&observed!=*expected);
+            unchanged=!conflict&&observed==selected;
+            return !conflict&&!unchanged;
+        });
+    } catch (...) {}
+    if(committed||unchanged)return {{"savedMode",selected},{"savedModeChanged",committed}};
+    json result={{"reason",conflict?"mouse_policy_save_conflict":"mouse_policy_save_failed"},
+        {"error",conflict?"鼠标挡位配置已变化，本次未保存。":"鼠标挡位保存失败，原配置已保留。"}};
+    if(conflict&&mousePolicySavedModeValid(observed))result["savedMode"]=std::move(observed);
+    return result;
+}
 static json mousePolicySet(const std::string& mode,bool cycle=false,const std::function<bool()>& stillValid=std::function<bool()>(),const json* bootContext=nullptr,
-                           std::pair<const char*,const char*>* admission=nullptr,ymcc::mousePolicy::Runtime::WaitEvidence* waitEvidence=nullptr) {
+                           std::pair<const char*,const char*>* admission=nullptr,ymcc::mousePolicy::Runtime::WaitEvidence* waitEvidence=nullptr,
+                           const json* expectedMode=nullptr) {
     using namespace ymcc::mousePolicy;
     if(!cycle&&mode!="auto"&&mode!="on"&&mode!="off")return {{"ok",false},{"error","未知模拟鼠标挡位"}};
+    if(expectedMode&&(bootContext||!mousePolicySavedModeValid(*expectedMode)))return {{"ok",false},{"error","鼠标挡位原值无效"}};
     if(mouseModeSteamDeckBlocked())return mouseModeSteamDeckState(true);
     if(stillValid&&!stillValid())return mouseModeRequestExpired();
     Mode selected;std::uint64_t wanted=0;
+    json persisted;
     {
         std::lock_guard<std::mutex> lock(g_gamepadSettingsMx);
         if(stillValid&&!stillValid())return mouseModeRequestExpired();
         const auto current=g_mousePolicy.current();
         selected=cycle?(current==Mode::Off?Mode::Auto:current==Mode::Auto?Mode::On:Mode::Off):ymcc::mousePolicy::mode(mode);
         if(bootContext){const auto saved=mouseModeSaveBootIntent({{"mouseMode",ymcc::mousePolicy::name(selected)}},*bootContext);if(!saved.value("ok",false))return saved;}
+        if(!bootContext&&selected!=Mode::Off){
+            persisted=mousePolicySaveMode(name(selected),expectedMode);
+            if(persisted.contains("error")){auto result=g_mousePolicy.state();result.update(persisted);result["ok"]=false;return result;}
+        }
         if(selected==Mode::Off)desktopMouseBoundary();
         const int nextMode=selected==Mode::Auto?1:selected==Mode::On?2:0;
         const int oldMode=g_mousePolicyMode.exchange(nextMode,std::memory_order_acq_rel);
         if(oldMode!=nextMode)g_desktopMouseFocusEpoch.fetch_add(1,std::memory_order_release);
         if((oldMode==0)!=(nextMode==0))desktopMouseScheduleCursorHook();
-        if(!bootContext)summonSave();wanted=g_mousePolicy.request(selected,stillValid);
+        wanted=g_mousePolicy.request(selected,stillValid);
+        // Release remains necessary even if the saved mode changed or the disk rejects the write.
+        if(!bootContext&&selected==Mode::Off)persisted=mousePolicySaveMode(name(selected),expectedMode);
         if(admission)*admission={name(current),name(selected)};
     }
-    return g_mousePolicy.wait(selected,wanted,waitEvidence);
+    auto result=g_mousePolicy.wait(selected,wanted,waitEvidence);
+    if(!bootContext){result.update(persisted);if(persisted.contains("error"))result["ok"]=false;}
+    return result;
 }
-static json mousePolicySetDirect(const std::string& requested,const std::function<bool()>& owner,const json* bootContext) {
+static json mousePolicySetDirect(const std::string& requested,const std::function<bool()>& owner,const json* bootContext,const json* expectedMode=nullptr) {
     std::pair<const char*,const char*> admission{};
     ymcc::mousePolicy::Runtime::WaitEvidence evidence;
-    auto result=mousePolicySet(requested,false,owner,bootContext,&admission,&evidence);
-    result["policyChanged"]=admission.first&&admission.first!=admission.second&&
+    auto result=mousePolicySet(requested,false,owner,bootContext,&admission,&evidence,expectedMode);
+    result["policyChanged"]=admission.first&&(admission.first!=admission.second||result.value("savedModeChanged",false))&&
         result.value("mode",std::string{})==requested&&ymcc::mousePolicy::Runtime::directSelectionAccepted(result,evidence);
     return result;
 }
@@ -104067,8 +104099,13 @@ static void reg_extras() {
     ipc_on("shortcut.recording.get", [](const json&) -> json { return nativeShortcutRecordingSnapshot(); });
 
     // 模拟鼠标方案与统一开关。只在页面进入/用户操作时读取，不新增后台轮询。
-    ipc_on("mouseMode.get", [](const json&) -> json {
-        return mousePolicyGet();
+    ipc_on("mouseMode.get", [](const json& a) -> json {
+        auto result=mousePolicyGet();
+        if(a.value("includeSavedMode",false)&&result.value("provider",std::string{})=="ymcc"){
+            auto saved=ymSettingsField("gamepad","mouseMode");
+            if(mousePolicySavedModeValid(saved))result["savedMode"]=std::move(saved);
+        }
+        return result;
     });
     ipc_on("mouseMode.rules.get", [](const json&) -> json {return mouseAutoRulesSnapshot();});
     ipc_on("mouseMode.rules.set", [](const json& args) -> json {GamepadSerialEvent::ConfigurationWrite actionConfiguration(true);return mouseAutoRulesSet(args);});
@@ -104079,7 +104116,8 @@ static void reg_extras() {
     ipc_on("mouseMode.setPolicy", [](const json& a) -> json {
         const auto owner=mouseModeBootOwnerCheck(a);
         GamepadSerialEvent::ConfigurationWrite actionConfiguration(true);
-        return mousePolicySetDirect(a.value("mode",std::string{}),owner,a.contains("bootContext")?&a.at("bootContext"):nullptr);
+        return mousePolicySetDirect(a.value("mode",std::string{}),owner,a.contains("bootContext")?&a.at("bootContext"):nullptr,
+            a.contains("expectedMode")?&a.at("expectedMode"):nullptr);
     });
     ipc_on("mouseMode.history", [](const json&) -> json {
         return g_mousePolicy.records();

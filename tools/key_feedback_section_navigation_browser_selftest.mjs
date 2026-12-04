@@ -1564,6 +1564,28 @@ async function mousePolicyFeedback(page,input,expected){
   assert.deepEqual(await sounds(),[],'An otherwise successful application does not confirm through a modal');
   await page.locator('#mouse-policy-cover').evaluate(el=>el.remove());
   assert.equal(await counts(),13);
+  const saveMarker=()=>page.evaluate(()=>window.__fixture.mousePolicyExpectedMode);
+  const readCount=await reads();
+  await set('save-conflict');await auto.focus();assert.deepEqual(await input('confirm'),[]);
+  await held();await release();await ready();
+  assert.equal(await saveMarker(),'off');
+  assert.equal(await off.getAttribute('aria-pressed'),'true');
+  assert.deepEqual(await sounds(),[],'A changed saved mode cannot confirm or overwrite');
+  await set('accepted');await auto.tap();await held();await release();await ready();
+  assert.equal(await saveMarker(),'on','Explicit retry consumes the conflict value, not the old runtime mode');
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await clear();await set('save-failed-off');await off.focus();assert.deepEqual(await input('confirm'),[]);
+  await held();await release();await ready();
+  assert.equal(await off.getAttribute('aria-pressed'),'true','Runtime Off is distinct from saving Off');
+  assert.deepEqual(await sounds(),[]);
+  await set('accepted');await off.tap();await held();await release();await ready();
+  assert.equal(await saveMarker(),'auto','A failed release save does not impersonate a committed value');
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await clear();await set('no-saved-receipt');await on.focus();assert.deepEqual(await input('confirm'),[]);
+  await held();await release();await ready();
+  assert.deepEqual(await sounds(),[],'A runtime change without the matching saved receipt is silent');
+  assert.equal(await reads(),readCount);
+  assert.equal(await counts(),18);
 }
 async function mouseRuleFeedback(page,input,expected){
   const add=kind=>page.locator(`[data-mouse-add="${kind}"]`);

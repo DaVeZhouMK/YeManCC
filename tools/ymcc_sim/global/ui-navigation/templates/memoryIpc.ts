@@ -1061,7 +1061,7 @@ export async function invoke(cmd:string,args:any={}){
   }
   if(cmd==='mouseMode.get'){
    if(f.mousePolicyFeedback)f.mousePolicyReads=(f.mousePolicyReads??0)+1;
-   return base;
+   return args.includeSavedMode?{...base,savedMode:f.mouseSavedMode??base.mode}:base;
   }
   if(cmd==='mouseMode.history')return [];
   if(cmd==='mouseMode.releaseJoyxoff')return {ok:true,closed:base.on,stateKnown:true};
@@ -1076,6 +1076,20 @@ export async function invoke(cmd:string,args:any={}){
     await new Promise<void>(resolve=>{f.mousePolicyRelease=resolve;});
     f.mousePolicyRelease=null;
     const sequence=(base.sequence??0)+1;
+    f.mousePolicyExpectedMode=args.expectedMode;
+    if(reply==='save-conflict'){
+     f.mouseSavedMode='on';
+     return {...base,sequence,ok:false,policyChanged:false,savedMode:'on',error:'Fixture saved mode changed'};
+    }
+    if(reply==='save-failed-off'){
+     f.mouseSavedMode??=base.mode;
+     f.mouseModeState={...state,sequence,ok:false,error:'Fixture could not save Off'};
+     return {...f.mouseModeState,policyChanged:false};
+    }
+    if(reply==='no-saved-receipt'){
+     f.mouseModeState={...state,sequence,ok:true};
+     return {...f.mouseModeState,policyChanged:true};
+    }
     if(reply==='denied')return {...base,sequence,ok:false,error:'Fixture refused mouse mode'};
     if(reply==='retained'||reply==='revoked'||reply==='unknown'){
      f.mouseModeState={...base,sequence,ok:false,stateKnown:reply!=='unknown',controlAllowed:reply!=='revoked',error:'Fixture refused mouse mode'};
@@ -1085,8 +1099,10 @@ export async function invoke(cmd:string,args:any={}){
     if(reply==='pending')return {...state,sequence,pending:true,policyChanged:true};
     if(reply==='superseded')return {...state,sequence,superseded:true,policyChanged:true};
     if(reply==='observed')return {...state,sequence,policyChanged:false};
+    const previousSaved=f.mouseSavedMode??base.mode;
+    f.mouseSavedMode=mode;
     f.mouseModeState={...state,sequence,ok:true};
-    return {...f.mouseModeState,policyChanged:base.mode!==mode};
+    return {...f.mouseModeState,savedMode:mode,policyChanged:base.mode!==mode||previousSaved!==mode};
    }
    if(f){f.mouseModeState=state;f.mouseWrites=(f.mouseWrites??0)+1;}return state;
   }
