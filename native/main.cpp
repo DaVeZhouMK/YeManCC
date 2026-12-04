@@ -70266,7 +70266,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         if(move){
             // Sample only movement that could need a wake. Start menus and
             // drags use checked positioning regardless of cursor visibility.
-            bool mayWake=activeMatches&&ownedHit&&!c.pointerOnly&&!gui.hwndCapture&&
+            bool mayWake=activeMatches&&ownedHit&&!c.pointerOnly&&!e.positionOnly&&!gui.hwndCapture&&
                 !menuMode&&!(gui.flags&GUI_INMOVESIZE)&&!g_desktopMouseMapper.pointerButtonHeld()&&
                 cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
             if(mayWake&&c.explorer){

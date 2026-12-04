@@ -1415,6 +1415,43 @@ int main(){
         desktopMouseDisarm();
     }
 
+    // Earlier synthetic visibility cases use a later clock epoch.
+    // Do not inherit their absolute wake deadline when the model rewinds.
+    modeledTick=std::max<ULONGLONG>(modeledTick,8000);
+    for(const WORD button:std::array<WORD,2>{XINPUT_GAMEPAD_A,XINPUT_GAMEPAD_X}){
+        const auto action=button==XINPUT_GAMEPAD_A?LeftClick:RightClick;
+        for(bool hideOnRelease:{false,true}){
+            modeledTick+=160;
+            verify(deckProof(DeckState::Clear,modeledTick),"refresh Deck proof for the mouse button edge");
+            g_xinputPads[1]={};cursor={-200,30};
+            armFocusCase(false);
+            g_desktopMouseContext.explorer=true;
+            g_desktopMouseContext.foregroundClass="CabinetWClass";
+            read(2);desktopMousePump();
+            const auto step=[&]{modeledTick+=16;read(2);desktopMousePump();};
+            const auto beforeClick=injected.size();
+            if(hideOnRelease){
+                g_xinputPads[1].wButtons=button;step();
+                verify(injected.size()==beforeClick+1&&injected.back().kind==Event::Down&&injected.back().action==action,
+                    "Explorer owns the click before the hidden release edge");
+            }
+            cursorFlags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;
+            const auto beforeMove=moves,beforeWake=cursorWakeAttempts,beforeRead=cursorInfoReads;
+            g_xinputPads[1].sThumbLX=32767;g_xinputPads[1].wButtons=hideOnRelease?0:button;step();
+            verify(injected.size()==beforeClick+(hideOnRelease?2u:1u)&&injected.back().action==action&&
+                injected.back().kind==(hideOnRelease?Event::Up:Event::Down),"button edges retain exactly one intended click event");
+            verify(moves==beforeMove+1&&cursorWakeAttempts==beforeWake&&cursorInfoReads==beforeRead,
+                hideOnRelease?"hidden click release positions without sending a cursor wake before the menu state arrives":
+                    "hidden click press positions without sending a cursor wake before the button down");
+            g_xinputPads[1].wButtons=0;
+            if(!hideOnRelease)step();
+            step();
+            verify(injected.size()==beforeClick+2&&cursorWakeAttempts==beforeWake+1&&cursorInfoReads==beforeRead+1,
+                "ordinary movement can wake the hidden cursor after click processing ends");
+            desktopMouseDisarm();cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+        }
+    }
+
     g_xinputPads[1]={};cursor={-200,30};
     armFocusCase(false);read(2);desktopMousePump();
     g_xinputPads[1].sThumbLX=32767;modeledTick+=16;read(2);desktopMousePump();

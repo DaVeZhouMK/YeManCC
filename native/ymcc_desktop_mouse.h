@@ -91,7 +91,7 @@ struct Frame {
     std::uint64_t motionTime() const noexcept {return motionUs?motionUs:tick*1000;}
     bool fresh(std::uint64_t now) const noexcept {return now>=tick&&now-tick<=100;}
 };
-struct Event { enum Kind { Down, Up, Move, Wheel, OpenKeyboard, Pulse } kind; int action=0,x=0,y=0; };
+struct Event { enum Kind { Down, Up, Move, Wheel, OpenKeyboard, Pulse } kind; int action=0,x=0,y=0; bool positionOnly=false; };
 
 // The serialized sampler owns identity; the consumer sees revocation even
 // while its previous batch is already outside the mailbox lock.
@@ -174,6 +174,9 @@ class Mapper {
     std::optional<std::uint64_t> handoffStartedAt_;
     std::array<double,3> remainder_{};
     static bool pointerAction(int a){return a>=LeftClick&&a<=WheelDown;}
+    static bool pointerButtons(const std::bitset<ActionCount>& actions) noexcept {
+        return actions[LeftClick]||actions[RightClick]||actions[MiddleClick];
+    }
     static bool momentary(int a){return a==Win||a==Keyboard||a==WheelUp||a==WheelDown;}
 public:
     struct PointerContinuation {Source source;std::uint64_t serial;std::optional<std::uint64_t> handoffStartedAt;};
@@ -190,7 +193,7 @@ public:
         awaitStickNeutral_.fill(true);
     }
     bool hasHeldInputs() const noexcept {return held_.any();}
-    bool pointerButtonHeld() const noexcept {return held_[LeftClick]||held_[RightClick]||held_[MiddleClick];}
+    bool pointerButtonHeld() const noexcept {return pointerButtons(held_);}
     template<class Send> bool reset(Send&& send){
         armed_=haveSource_=pointerProven_=awaitDigitalNeutral_=false;
         awaitStickNeutral_={};previous_.reset();handoffStartedAt_.reset();tick_=0;remainder_={};
@@ -231,6 +234,9 @@ public:
             else if(!pointerOnly){if(nx>.45)desired.set(Right);if(nx<-.45)desired.set(Left);if(ny>.45)desired.set(Up);if(ny<-.45)desired.set(Down);}
         };
         stick(0,p.left,f.pad.sThumbLX,f.pad.sThumbLY);stick(1,p.right,f.pad.sThumbRX,f.pad.sThumbRY);
+        // Movement runs between button-up and button-down dispatch. A click
+        // frame must stay position-only even if Windows has not reported capture.
+        const bool clickMotion=pointerButtons(held_|previous_|desired);
         auto emit=[&](const Event& e,int expected){const int n=send(e);if(n!=expected)failed_=true;return n;};
         for(int a=1;a<ActionCount;++a)if(held_[a]&&!desired[a]&&emit({Event::Up,a},1)==1)held_.reset(a);
         if(failed_)return false;
@@ -243,7 +249,7 @@ public:
         // can resume it without requiring the stick to return to center.
         if(!pointing){pointerProven_=false;handoffStartedAt_.reset();}
         if(mx||my){
-            if(send({Event::Move,0,mx,my})==1){pointerProven_=true;handoffStartedAt_.reset();}
+            if(send({Event::Move,0,mx,my,clickMotion})==1){pointerProven_=true;handoffStartedAt_.reset();}
             else remainder_[0]=remainder_[1]=0;
         }
         // Wheel packets own no held input. A rejected wheel route must not
