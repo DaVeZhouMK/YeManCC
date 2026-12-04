@@ -75,7 +75,10 @@ static DWORD GetWindowThreadProcessId(HWND hwnd,DWORD* pid){
  if(!hwnd)return 0;
  *pid=applicationForeground.pid;return 1;
 }
-namespace ymcc::mousePolicy {struct ForegroundObserver {Context observe(bool steam){return observeForeground(steam);}};}
+static std::function<void(ymcc::mousePolicy::Context&)> focusIdentityReadback;
+namespace ymcc::mousePolicy {struct ForegroundObserver {Context observe(bool steam){
+ auto c=observeForeground(steam);if(focusIdentityReadback)focusIdentityReadback(c);return c;
+}};}
 static std::function<void()> queuedFocusIdentity;
 static unsigned focusIdentityOffers=0;
 static struct {
@@ -438,6 +441,55 @@ static void asynchronousIdentityCases(bool desktopOnly){
  need(applicationForegroundReads==reads+2,"manual mode cannot use a queued Auto observation");
  g_desktopMouseBackendSelected=false;g_mousePolicyMode=savedMode;
  applicationForeground=savedForeground;applicationWindow=savedWindow;
+}
+
+static void joyAutoIdentityRetryCases(){
+ const auto savedForeground=applicationForeground;
+ const auto savedWindow=applicationWindow;
+ const auto savedMode=g_mousePolicyMode.exchange(1);
+ const auto savedBackend=g_desktopMouseBackendSelected.exchange(false);
+ applicationWindow=704;applicationForeground={704,24,240,true};applicationForeground.identityKnown=true;
+ const auto boundary=g_desktopMouseBoundary.load();
+ auto epoch=++g_desktopMouseFocusEpoch;
+ const auto observe=[&]{return desktopMouseObserveIdentity(epoch,boundary,false,Mode::Auto);};
+ const auto runQueued=[&]{need(!!queuedFocusIdentity,"matching popup has an async identity job");std::exchange(queuedFocusIdentity,{})();};
+ const auto reads=applicationForegroundReads,offers=focusIdentityOffers,wakes=mouseRuleWakes;
+ const auto fail=[](Context& c){c.identityKnown=false;c.created=0;};
+ focusIdentityReadback=[&](Context& c){if(applicationForegroundReads==reads+1)fail(c);};
+ need(observe().foregroundPending&&applicationForegroundReads==reads,"popup identity retry makes no process reads on the policy worker");
+ runQueued();
+ const auto recovered=observe();
+ need(recovered.identityKnown&&!recovered.foregroundPending&&recovered.window==704&&applicationForegroundReads==reads+2,
+      "transient Joy Auto identity failure retries on the same popup without a new focus event");
+ need(observe()==recovered&&!queuedFocusIdentity&&focusIdentityOffers==offers+1&&mouseRuleWakes==wakes+1,
+      "recovered identity is cached and only the async completion signals the policy");
+
+ epoch=++g_desktopMouseFocusEpoch;
+ focusIdentityReadback=fail;
+ need(observe().foregroundPending,"new focus begins a new bounded read");runQueued();
+ need(observe().foregroundPending&&observe().foregroundPending&&!queuedFocusIdentity&&applicationForegroundReads==reads+4,
+      "a persistent failure stays pending without polling past one retry");
+
+ epoch=++g_desktopMouseFocusEpoch;
+ focusIdentityReadback=[&](Context& c){fail(c);++g_desktopMouseFocusEpoch;};
+ need(observe().foregroundPending,"supersedable failure is read asynchronously");runQueued();
+ need(applicationForegroundReads==reads+5,"focus invalidation during the failed read cancels its retry");
+
+ epoch=g_desktopMouseFocusEpoch.load();
+ focusIdentityReadback=[&](Context& c){if(applicationForegroundReads==reads+6)fail(c);else ++c.window;};
+ need(observe().foregroundPending,"current focus can retry after the superseded read");runQueued();
+ need(observe().foregroundPending&&!queuedFocusIdentity&&applicationForegroundReads==reads+7,
+      "a mismatched retry result cannot authorize the popup or reopen the retry budget");
+
+ epoch=++g_desktopMouseFocusEpoch;
+ focusIdentityReadback=[&](Context& c){if(applicationForegroundReads==reads+8)fail(c);else ++g_desktopMouseBoundary;};
+ need(observe().foregroundPending,"owner boundary can retire a read in flight");runQueued();
+ const auto receipt=g_desktopMouseFocusIdentity.load();
+ need(applicationForegroundReads==reads+9&&receipt&&receipt->epoch!=epoch,
+      "a successful identity from a retry crossing the owner boundary is not published");
+
+ focusIdentityReadback={};applicationForeground=savedForeground;applicationWindow=savedWindow;
+ g_mousePolicyMode=savedMode;g_desktopMouseBackendSelected=savedBackend;
 }
 
 static void pendingFocusRuntimeCase(){
@@ -944,7 +996,7 @@ int main(int argc,char** argv){try{
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
   }
   if(selection=="desktop-async-focus"){
-   asynchronousIdentityCases(true);asynchronousIdentityCases(false);pendingFocusRuntimeCase();joyAutoPendingCases();joyAutoNativeGameGateCases();exclusivePendingCases();
+   asynchronousIdentityCases(true);asynchronousIdentityCases(false);joyAutoIdentityRetryCases();pendingFocusRuntimeCase();joyAutoPendingCases();joyAutoNativeGameGateCases();exclusivePendingCases();
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
   }
   if(selection=="desktop-focus"){
@@ -967,7 +1019,7 @@ int main(int argc,char** argv){try{
  Context desktop{1,10,100,true,false,false},windowed{2,20,200,false,false,false},full{3,20,200,false,false,false},ymcc{4,30,300,false,true,false},unknown{};
  windowed.game=full.game=true;windowed.identityKnown=full.identityKnown=true;windowed.foregroundImage=full.foregroundImage="c:/games/title.exe";
  need(decide(Mode::Auto,desktop).on,"confirmed-desktop-enable");need(!decide(Mode::Auto,windowed).on,"windowed-game-off");need(!decide(Mode::Auto,full).on,"fullscreen-game-off");need(!decide(Mode::Auto,ymcc).on,"ymcc-pauses-auto");need(!decide(Mode::Auto,unknown).on,"null-foreground-never-desktop");need(decide(Mode::On,full).on,"manual-on-ignores-game");need(!decide(Mode::Off,desktop).on,"manual-off-ignores-desktop");auto sd=desktop;sd.steam=true;need(!decide(Mode::On,sd).on,"sd-admission-before-manual-on");
- desktopPowerOfferCases();desktopOffObserverCases();applicationScopeCases();asynchronousIdentityCases(true);asynchronousIdentityCases(false);pendingFocusRuntimeCase();joyAutoPendingCases();joyAutoNativeGameGateCases();exclusivePendingCases();
+ desktopPowerOfferCases();desktopOffObserverCases();applicationScopeCases();asynchronousIdentityCases(true);asynchronousIdentityCases(false);joyAutoIdentityRetryCases();pendingFocusRuntimeCase();joyAutoPendingCases();joyAutoNativeGameGateCases();exclusivePendingCases();
  auto custom=desktop;custom.customRule=-1;
  need(!decide(Mode::Auto,custom).on,"custom-blacklist-overrides-desktop");
  need(!decide(Mode::On,custom).on,"manual-on-inherits-custom-blacklist");

@@ -72140,11 +72140,21 @@ static ymcc::mousePolicy::Context desktopMouseObserveIdentity(std::uint64_t epoc
                 GetWindowThreadProcessId(window,&livePid)&&livePid==pid;
         };
         if(!current())return;
+        const auto matches=[&](const Context& result){
+            return !result.window||(result.window==reinterpret_cast<std::uintptr_t>(window)&&result.pid==pid);
+        };
         ForegroundObserver observer;
         auto context=observer.observe(false);
-        if(current()&&(!context.window||(context.window==reinterpret_cast<std::uintptr_t>(window)&&context.pid==pid)))
-            g_desktopMouseFocusIdentity.store(std::make_shared<const DesktopMouseFocusIdentity>(
-                DesktopMouseFocusIdentity{epoch,boundary,window,pid,desktopOnly,mode,std::move(context)}),std::memory_order_release);
+        if(!current()||!matches(context))return;
+        // Spend one retry in this Auto job before caching a negative receipt.
+        // The existing completion wake and pending grace cover both attempts.
+        if(mode==Mode::Auto&&!context.identityKnown&&!context.ymcc){
+            auto retried=observer.observe(false);
+            if(!current())return;
+            if(matches(retried))context=std::move(retried);
+        }
+        g_desktopMouseFocusIdentity.store(std::make_shared<const DesktopMouseFocusIdentity>(
+            DesktopMouseFocusIdentity{epoch,boundary,window,pid,desktopOnly,mode,std::move(context)}),std::memory_order_release);
     },[]{g_mousePolicy.wake();});
     return pending;
 }
