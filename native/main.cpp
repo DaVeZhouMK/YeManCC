@@ -69959,15 +69959,25 @@ static bool nativeDesktopMouseClaimOutput() noexcept {
     if(!nativeDesktopMouseSupported())return true;
     if(g_desktopMouseTakeover.view().owned())return false;
     const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
-    if(!request || g_nativeDesktopMouseRefreshed.load(std::memory_order_acquire)!=request ||
-       !nativeDesktopMouseRequestMatches(*request) || !nativeDesktopMouseRequestCurrent(*request))return false;
+    const auto current=[&]{return request && g_nativeDesktopMouseRefreshed.load(std::memory_order_acquire)==request &&
+        nativeDesktopMouseRequestMatches(*request) && nativeDesktopMouseRequestCurrent(*request) &&
+        g_nativeDesktopMouseRequest.load(std::memory_order_acquire)==request;};
+    if(!current())return false;
     // A pending device recheck fences the first output only. A running provider
     // keeps moving until the lifecycle owner actually proves loss of isolation.
     if(request->input.load(std::memory_order_acquire)==NativeDesktopMouseRequest::kOutputClaimed)return true;
     if(!request->startupTopologyReady())return false;
     int fresh=NativeDesktopMouseRequest::kFresh;
-    return request->input.compare_exchange_strong(fresh,NativeDesktopMouseRequest::kOutputClaimed,std::memory_order_acq_rel) ||
-        fresh==NativeDesktopMouseRequest::kOutputClaimed;
+    constexpr int claimed=NativeDesktopMouseRequest::kOutputClaimed;
+    if(!request->input.compare_exchange_strong(fresh,claimed,std::memory_order_acq_rel))return false;
+    // A notice may have arrived after the pre-claim read. No output has run
+    // yet, so return to Fresh unless the lifecycle owner already revoked it.
+    if(current()&&!g_desktopMouseTakeover.view().owned()&&request->startupTopologyReady()&&
+       request->input.load(std::memory_order_acquire)==claimed)return true;
+    int expected=claimed;
+    if(request->input.compare_exchange_strong(expected,NativeDesktopMouseRequest::kFresh,std::memory_order_acq_rel)&&
+       request->startupTopologyReady())nativeDesktopMouseInputChanged();
+    return false;
 }
 
 // Called under the provider lock, after held YMCC inputs and JoyXoff are stopped.

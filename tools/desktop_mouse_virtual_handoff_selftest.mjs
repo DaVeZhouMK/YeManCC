@@ -10,7 +10,7 @@ const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8');
 const isolation=fs.readFileSync(path.join(root,'native/msi_native_foreground_isolation_runtime.h'),'utf8');
 const consumer=['inputHostLifecycleWorkIsCleanup','inputHostDeferForDesktopMouse',
   'inputHostDesktopMouseStopped','mousePolicyRelease','focusLightFallbackMatches',
-  'desktopMouseGameProofRemaining','desktopMouseGameClear'].map(name=>extract(main,name).code)
+  'desktopMouseGameProofRemaining','desktopMouseGameClear','nativeDesktopMouseClaimOutput'].map(name=>extract(main,name).code)
   .concat(['nativeDesktopMouseVisibilityFailureLocked','nativeDesktopMouseCompleteRefreshLocked',
     'nativeDesktopMouseRecheckTopologyLocked','msiNativeForegroundLightOwnsFirstChoice',
     'msiNativeForegroundWaitForLightDecision','msiNativeForegroundResumeAfterLightDecision']

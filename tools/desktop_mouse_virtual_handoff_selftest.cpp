@@ -38,20 +38,26 @@ static Result set(const char*,bool on,void(*)()){
 static json mouseModeStateLocked(){return {{"on",ymccHeld.load()||joyRunning.load()},
     {"stateKnown",!g_desktopMouseTakeover.view().pending()}, {"controlAllowed",false}, {"backend","ymcc"}};}
 struct NativeDesktopMouseRequest {
-    static constexpr int kFresh=1;
+    static constexpr int kFresh=1,kOutputClaimed=2;
     std::wstring reader;
     mutable std::atomic<int> input{0};
     mutable std::atomic<bool> topologyDirty{false};
     mutable std::atomic<std::uint64_t> topologyNotice{0},topologyChecked{0};
     mutable std::atomic<std::uint64_t> refreshedAt{0};
-    bool startupTopologyReady() const noexcept {return topologyChecked.load()==topologyNotice.load();}
+    mutable void (*afterTopologyRead)(const NativeDesktopMouseRequest&,bool)=nullptr;
+    bool startupTopologyReady() const noexcept {
+        const bool ready=topologyChecked.load()==topologyNotice.load();
+        if(afterTopologyRead)afterTopologyRead(*this,ready);
+        return ready;
+    }
 };
 static struct {
     std::shared_ptr<const NativeDesktopMouseRequest> desktopMouse;
     std::vector<std::string> desktopHiddenTargets;
     std::string gameSourceCandidate;
 } g_msiNativeForegroundLease;
-static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRefreshed;
+static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest,g_nativeDesktopMouseRefreshed;
+static bool nativeDesktopMouseSupported(){return true;}
 struct HidHideVisibilitySnapshot {
     bool valid=true,cloaking=true;
     std::string inverseRaw="off";
@@ -401,6 +407,45 @@ static void testLiveFilterReadback(){
             "valid readback does not wake or interrupt an already claimed provider");
     }
 }
+static void testClaimOutput(){
+    for(const bool joy:{false,true}){
+        auto request=std::make_shared<NativeDesktopMouseRequest>();
+        if(joy)request->reader=L"JoyXoff.exe";
+        g_nativeDesktopMouseRequest.store(request);g_nativeDesktopMouseRefreshed.store(request);
+        ownerCurrent=true;request->input=NativeDesktopMouseRequest::kFresh;desktopProofWakes=0;
+        request->afterTopologyRead=[](const NativeDesktopMouseRequest& r,bool){
+            if(r.input==NativeDesktopMouseRequest::kFresh){r.afterTopologyRead=nullptr;noteTopology(r);}
+        };
+        need(!nativeDesktopMouseClaimOutput()&&request->input==NativeDesktopMouseRequest::kFresh&&!desktopProofWakes,
+            "notice after the pre-claim snapshot cannot admit stale first output");
+        request->topologyChecked=request->topologyNotice.load();
+        need(nativeDesktopMouseClaimOutput()&&request->input==NativeDesktopMouseRequest::kOutputClaimed,
+            "latest proof can claim the same lease");
+        noteTopology(*request);
+        need(nativeDesktopMouseClaimOutput()&&!request->startupTopologyReady()&&!desktopProofWakes,
+            "an already claimed provider does not stop for a notice alone");
+
+        request->input=NativeDesktopMouseRequest::kFresh;
+        request->topologyChecked=request->topologyNotice.load();
+        request->afterTopologyRead=[](const NativeDesktopMouseRequest& r,bool ready){
+            if(r.input==NativeDesktopMouseRequest::kFresh&&ready)noteTopology(r);
+            if(r.input==NativeDesktopMouseRequest::kOutputClaimed&&!ready){
+                r.afterTopologyRead=nullptr;r.topologyChecked=r.topologyNotice.load();
+            }
+        };
+        need(!nativeDesktopMouseClaimOutput()&&request->input==NativeDesktopMouseRequest::kFresh&&desktopProofWakes==1,
+            "readback completed before rollback still wakes a first-output retry");
+        need(nativeDesktopMouseClaimOutput(),"completed proof is not stranded after rollback");
+
+        request->input=NativeDesktopMouseRequest::kFresh;
+        request->afterTopologyRead=[](const NativeDesktopMouseRequest& r,bool){
+            if(r.input==NativeDesktopMouseRequest::kOutputClaimed)r.input=ExclusiveInputStopping;
+        };
+        need(!nativeDesktopMouseClaimOutput()&&request->input==ExclusiveInputStopping&&desktopProofWakes==1,
+            "lifecycle stop beats claim and cannot be rolled back");
+        g_nativeDesktopMouseRequest.store({});g_nativeDesktopMouseRefreshed.store({});
+    }
+}
 static void testRelease(bool joy,bool steam){
     const auto originalReturns=observedReturns.load();attempts=0;
     Runtime worker;
@@ -446,6 +491,7 @@ static void testRelease(bool joy,bool steam){
 }
 int main(){try{
     testRelease(false,false);testRelease(true,true);testRefreshReadback();testLightChoice();
+    testClaimOutput();
     testLiveFilterReadback();
     testDesktopProofDeadline();testRenewalRouting(false);testRenewalRouting(true);
     testDesktopProviderGameBoundary();
