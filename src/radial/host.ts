@@ -2,6 +2,7 @@ import type { Router } from 'vue-router';
 import { isRadialTestingEnabled } from './testingState';
 import { invoke, isNativeRuntime, on } from '@/bridge/ipc';
 import { powerLifecycle, shell, windowApi, type PowerLifecycleState } from '@/bridge/api';
+import { captureKeyFeedbackPower, sendKeyFeedback } from '@/bridge/keyFeedback';
 import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, onSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 import { getSettingsGeneration } from '@/bridge/settingsRepository';
 import { onPowerSourceNotification } from '@/bridge/powerSource';
@@ -30,6 +31,7 @@ const admissionCurrent=(admission:PowerAdmission,power:SharedPowerLifecycleSnaps
   admission.admissionRevision===(power.admissionRevision??0);
 const newerPeriod=(next:PowerPeriod,prior:PowerPeriod)=>next.powerGeneration>=prior.powerGeneration&&next.powerSuspendSerial>=prior.powerSuspendSerial&&
   (next.powerGeneration>prior.powerGeneration||next.powerSuspendSerial>prior.powerSuspendSerial);
+const pageRoutes:Readonly<Record<string,string>>={'page.schedule':'/schedule','page.fan':'/fan','page.monitor':'/rtss','page.settings':'/settings','page.radial':'/radial'};
 /** Main-document action owner. The overlay imports neither this file nor the
  * scheduler/settings tree, so there is only one performance scheduling owner. */
 export function startRadialHost(router:Router){
@@ -176,6 +178,9 @@ export function startRadialHost(router:Router){
       if(!Number.isSafeInteger(v.issuedAt)||!Number.isSafeInteger(v.expiresAt)||Number(v.issuedAt)>Date.now()+500||Number(v.expiresAt)<=Date.now()||Number(v.expiresAt)<=Number(v.issuedAt)||Number(v.expiresAt)-Number(v.issuedAt)>5000||v.revision!==s.settings.revision||typeof v.itemId!=='string')throw new Error('菜单操作已过期。');
       const item=findRadialItem(s.settings,v.itemId);const parent=s.settings.pages.flatMap(p=>p.items).find(p=>p.children?.some(c=>c.id===v.itemId));
       if(!item||!item.enabled||item.action==='none'||item.action==='submenu'||(parent&&(!parent.enabled||parent.action!=='submenu')))throw new Error('动作已停用。');
+      const targetRoute=pageRoutes[item.action];
+      const initialRoute=targetRoute?router.currentRoute.value:null;
+      const routeFeedback=targetRoute&&initialRoute?.path!==targetRoute?captureKeyFeedbackPower():null;
       const signal=s.powerRead.signal,sequence=observedNotificationSequence,expiresAt=Number(v.expiresAt);
       const scopeAdmitted=()=>{const shared=getSharedPowerLifecycle();return !ended&&s.generation===getSettingsGeneration()&&Date.now()<expiresAt&&!!shared&&admissionCurrent(s,shared)&&shared.observedNotificationSequence===sequence;};
       const actionAdmitted=()=>session===s&&!signal.aborted&&scopeAdmitted();
@@ -224,8 +229,22 @@ export function startRadialHost(router:Router){
         if(session!==s)return;s.snapshot=receipt;s.tdp.value=receipt.bank?.tdp??v.value;
         const proof=receipt.tdpWriteReceipt;await result(!!proof?.ok,proof?.ok?`TDP 已确认写入 ${proof.accepted} W`:'目标已保存；本次硬件写入尚未确认。',{tdp:s.tdp,proof:proof?.proof??'unconfirmed'});return;
       }
-      const routes:Record<string,string>={'page.schedule':'/schedule','page.fan':'/fan','page.monitor':'/rtss','page.settings':'/settings','page.radial':'/radial'};
-      if(item.action==='ymcc.show'||routes[item.action]){await result(true,'正在打开 YMCC');if(!actionAdmitted())return;await close();if(!scopeAdmitted())return;if(!await windowApi.show())throw new Error('YMCC 窗口未确认显示');if(routes[item.action]&&scopeAdmitted())await router.push(routes[item.action]);return;}
+      if(item.action==='ymcc.show'||targetRoute){
+        if(await result(true,'正在打开 YMCC')!==true||!actionAdmitted())return;
+        const closing=close(),handoff=epoch;
+        const handoffCurrent=()=>handoff===epoch&&scopeAdmitted();
+        await closing;if(!handoffCurrent())return;
+        if(!targetRoute){if(!await windowApi.show())throw new Error('YMCC 窗口未确认显示');return;}
+        const shown=await windowApi.showForPageHandoff();
+        if(shown!==true&&(!shown||shown.accepted!==true))throw new Error('YMCC 窗口未确认显示');
+        if(!handoffCurrent()||router.currentRoute.value!==initialRoute)return;
+        const navigation=await router.push(targetRoute);
+        if(navigation===undefined&&router.currentRoute.value.path===targetRoute&&handoffCurrent()&&
+            routeFeedback&&!routeFeedback[3]&&shown!==true&&shown.stableOrdinaryEpoch===routeFeedback[5]){
+          sendKeyFeedback('ChangeTabs',null,routeFeedback);
+        }
+        return;
+      }
       let ok=false;
       if(item.action==='windows.thisPc')ok=await shell.execute('explorer.exe',['shell:MyComputerFolder']);
       else if(item.action==='windows.browser')ok=await shell.open('https://www.bing.com/');

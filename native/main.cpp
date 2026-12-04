@@ -81332,7 +81332,13 @@ static void reg_window() {
         return json{{"ok", true}, {"pendingNavigation", !g_webviewNavigationReady},
             {"pendingInput", !ymcc::startupInputSettled(g_startupInputState.load(std::memory_order_acquire))}};
     });
-    ipc_on("window.show", [](const json&) -> json {
+    ipc_on("window.show", [](const json& args) -> json {
+        const bool report=args.is_object()&&args.contains("reportOrdinaryPresentation")&&args["reportOrdinaryPresentation"]==true;
+        const auto ordinaryPresented=[] {
+            return g_hwnd&&g_ctrl&&g_webviewReady&&!g_deferFirstShow&&!g_webviewRecoveryInProgress&&
+                !g_gameOverlay.active()&&!g_gameOverlaySurface&&gameOverlayMainPresented(g_hwnd);
+        };
+        const auto epoch=report&&ordinaryPresented()?g_keyFeedbackWindowEpoch:0;
         if(!g_gameOverlay.active()&&!gameOverlaySurfacePrepareMainShow())return false;
         showWindowAnimated(g_hwnd, IsIconic(g_hwnd) ? SW_RESTORE : SW_SHOW);
         refocusWebView();
@@ -82001,6 +82007,8 @@ static void appendTdpObservation(const char* event, json detail, bool raw = fals
         static std::array<FailureSummary,4> failures{};static size_t replacement=0;
         FailureSummary* failure=nullptr;
         if(floating && explicitFailure){
+        if(report)return {{"accepted",true},{"stableOrdinaryEpoch",
+            epoch&&epoch==g_keyFeedbackWindowEpoch&&ordinaryPresented()?json(std::to_string(epoch)):json(nullptr)}};
             const auto key=detail.value("error",detail.value("reason",detail.value("bootstrapFailureKind",std::string(event))))+
                 ":"+std::to_string(detail["powerGeneration"].get<unsigned long long>());
             auto found=std::find_if(failures.begin(),failures.end(),[&](const auto& f){return f.count && f.key==key;});

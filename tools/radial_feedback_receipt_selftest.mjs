@@ -15,9 +15,18 @@ const setup='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/A
 const sha=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const source=path.join(root,'tools/radial_feedback_receipt_selftest.cpp');
 const sources=Object.fromEntries([source,...['native/radial_overlay.h','native/key_feedback_wire.h'].map(file=>path.join(root,file))].map(file=>[file,sha(file)]));
+const nativeMain=path.join(root,'native/main.cpp');
+function windowShowHandler(){
+ const source=fs.readFileSync(nativeMain,'utf8');
+ const handlers=[...source.matchAll(/^    ipc_on\("window\.show",[\s\S]*?^    \}\);\r?$/gm)];
+ assert.equal(handlers.length,1,'Expected a unique window.show handler');
+ return handlers[0][0];
+}
+const showHandler=windowShowHandler();
+fs.writeFileSync(path.join(out,'window_show.inc'),showHandler+'\n');
 const compiler=path.join(out,'build.cmd'),exe=path.join(out,'receipt.exe');
 fs.writeFileSync(compiler,calibrationToolchainPreamble(setup)+[
- `cl /nologo /EHsc /std:c++20 /utf-8 /O2 /MT /DNOMINMAX /DUNICODE /D_UNICODE /I"${path.join(root,'deps/json')}" /I"${path.join(root,'deps/webview2/build/native/include')}" "${source}" /Fe:"${exe}" /Fo:"${path.join(out,'receipt.obj')}" /sourceDependencies "${path.join(out,'dependencies.json')}" /link user32.lib gdi32.lib ole32.lib shell32.lib`,
+ `cl /nologo /EHsc /std:c++20 /utf-8 /O2 /MT /DNOMINMAX /DUNICODE /D_UNICODE /I"${out}" /I"${path.join(root,'deps/json')}" /I"${path.join(root,'deps/webview2/build/native/include')}" "${source}" /Fe:"${exe}" /Fo:"${path.join(out,'receipt.obj')}" /sourceDependencies "${path.join(out,'dependencies.json')}" /link user32.lib gdi32.lib ole32.lib shell32.lib`,
  'exit /b %errorlevel%','',
 ].join('\r\n'));
 function run(command,args,log,timeout){
@@ -31,5 +40,6 @@ run(process.env.ComSpec||'cmd.exe',['/d','/c',compiler],'compile.log',90000);
 const result=run(exe,[],'run.log',20000);
 assert.match(result,/^RADIAL_FEEDBACK_RECEIPT_OK \d+$/);
 assert(Object.entries(sources).every(([file,hash])=>sha(file)===hash),'Selected sources changed');
-fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({pass:true,result,sources,executableSha256:sha(exe),scope:'Native Overlay receipt consumer; no WebView, hardware, audio device, Shell or installed YMCC'},null,2));
+assert.equal(windowShowHandler(),showHandler,'Selected window.show handler changed');
+fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({pass:true,result,sources,windowShowHandler:{file:nativeMain,sha256:createHash('sha256').update(showHandler).digest('hex')},executableSha256:sha(exe),scope:'Native Overlay and exact window.show handler with modeled presentation ports; no WebView, hardware, audio device, Shell or installed YMCC'},null,2));
 console.log(result);

@@ -46,15 +46,15 @@ const modules={
   enabled:()=>f.active,currentPreset:()=>f.preset,read:async()=>structuredClone(f.source),curves:(source,preset)=>source.presetCurves[preset],save:async(preset,expected)=>{if(JSON.stringify(expected)!==JSON.stringify(f.source))throw Error('SOURCE_CHANGED');f.preset=preset;f.source={...f.source,preset,nodes:structuredClone(f.source.presetCurves[preset])};f.calls.push('save:'+preset)},
   updateActive:()=>{},updateDuty:()=>{},power:async signal=>{const held=f.powerRead;if(held){f.powerRead=null;held.entered=true;held.signal=signal;await held.promise;}return s.nativePower()},featureAllowed:alive,uiBusy:()=>false,currentDisplay:()=>f.display,display:value=>f.display=value,nextRevision:()=>String(++f.revision)});`,
  '@/bridge/deckyFanDisplay':`export const onFanMirrorDisplay=()=>()=>{};export const onFanMirrorUiGate=()=>()=>{};`,
- '@/bridge/ipc':`const s=globalThis.__radialHostFixture;export const isNativeRuntime=true;export function on(k,cb){if(!s.handlers.has(k))s.handlers.set(k,new Set());s.handlers.get(k).add(cb);return()=>s.handlers.get(k).delete(cb)}export const invoke=(cmd,a={},options={})=>s.invoke(cmd,a,options);`,
- '@/bridge/api':`const s=globalThis.__radialHostFixture;export const powerLifecycle={get:async(_timeout,signal)=>{const held=s.powerRead;if(held&&!(held.skip>0&&held.skip--)){s.powerRead=null;held.entered=true;held.signal=signal;return held.promise;}return s.nativePower();}};const shellResult=async action=>{s.windows.push(action);const reply=s.nextShellReply;s.nextShellReply=undefined;return reply===undefined?true:reply;};export const shell={execute:async(...a)=>shellResult(a),open:async(...a)=>shellResult(a),taskView:async()=>shellResult('taskView')};export const windowApi={show:async()=>{s.windows.push('ymcc');return true}};`,
+ '@/bridge/ipc':`const s=globalThis.__radialHostFixture;export const isNativeRuntime=true;export function on(k,cb){if(!s.handlers.has(k))s.handlers.set(k,new Set());s.handlers.get(k).add(cb);return()=>s.handlers.get(k).delete(cb)}export const invoke=(cmd,a={},options={})=>s.invoke(cmd,a,options);export const emitNativeEvent=(event,data)=>s.feedback.push({event,data});`,
+ '@/bridge/api':`const s=globalThis.__radialHostFixture;export const powerLifecycle={get:async(_timeout,signal)=>{const held=s.powerRead;if(held&&!(held.skip>0&&held.skip--)){s.powerRead=null;held.entered=true;held.signal=signal;return held.promise;}return s.nativePower();}};const shellResult=async action=>{s.windows.push(action);const reply=s.nextShellReply;s.nextShellReply=undefined;return reply===undefined?true:reply;};export const shell={execute:async(...a)=>shellResult(a),open:async(...a)=>shellResult(a),taskView:async()=>shellResult('taskView')};export const windowApi={show:async()=>{s.windows.push('ymcc');return true},showForPageHandoff:async()=>{s.windows.push('ymcc');s.pageShows++;const reply=s.nextPageShow;s.nextPageShow=undefined;return reply===undefined?true:reply}};`,
  'radial-preference-repository':`const s=globalThis.__radialHostFixture;export const getSettingsGeneration=()=>s.generation;export const assertSettingsGeneration=value=>{if(value!==s.generation)throw Error('settings generation changed')};export const readSettingsSection=async key=>structuredClone(s.sections[key]);export const saveSettingsSection=async(key,patch,generation=s.generation)=>{assertSettingsGeneration(generation);s.sections[key]={...s.sections[key],...structuredClone(patch)}};`,
  '@/bridge/settingsRepository':`export const getSettingsGeneration=()=>globalThis.__radialHostFixture.generation;`,
  '@/bridge/yeman':`const s=globalThis.__radialHostFixture;export const getTdpExecutionCapability=async()=>{const value={ready:s.capable,minPL1:5,maxPL1:30},held=s.capabilityRead;if(held){s.capabilityRead=null;held.entered=true;await held.promise;}return value};`,
  '@/bridge/performanceSchedule':`const s=globalThis.__radialHostFixture;export const getContinuousPerformanceSnapshot=async()=>{const value=s.snapshot(),held=s.performanceRead;if(held){s.performanceRead=null;held.entered=true;await held.promise;}return value};export const updateContinuousPerformanceControls=async(identity,patch,admit)=>{if(admit&&!admit())throw Error('fixture scheduler admission refused');s.writes.push({identity,patch});s.bank=s.patch(s.bank,patch,'ac');s.bankRevision++;const held=s.performanceAck;if(held){held.entered=true;await held.promise;}return {...s.snapshot(),tdpWriteReceipt:{requested:s.bank.tdp,accepted:s.ack?s.bank.tdp:null,ok:s.ack,proof:s.ack?'write-ack':'unconfirmed'}};};`,
  'radial-settings':`export const loadRadialSettings=async()=>{const s=globalThis.__radialHostFixture,held=s.settingsRead;if(held&&!(held.skip>0&&held.skip--)){if(!held.shared)s.settingsRead=null;held.entered=true;held.reads=(held.reads??0)+1;const value=await held.promise;if(value?.pages)return value;}return structuredClone(s.model);};`,
 };
-const compiled=await build({stdin:{contents:`export {getSharedPowerLifecycle,getSharedPowerLifecycleDiagnostics,onSharedPowerLifecycle} from './src/bridge/powerLifecycleState';export {startForegroundPowerSourceRefresh} from './src/bridge/powerSource';export {startRadialHost} from './src/radial/host';export {defaultRadialSettings} from './src/radial/model';export {isRadialTestingEnabled} from './src/radial/testingState';export {RADIAL_USER_AVAILABLE} from './src/radial/availability';export {setRadialTestingPreference,syncRadialTestingPreference} from './src/radial/testing';export {loadUiSettings,getUiSetting} from './src/bridge/uiSettings';export {defaultContinuousBank,patchContinuousBank} from './src/bridge/performanceControls';`,resolveDir:root,loader:'ts'},bundle:true,write:false,metafile:true,platform:'node',format:'cjs',alias:{'@':path.join(root,'src')},plugins:[radialHostInputPlugin(toolScope),{name:'radial-memory-contract',setup(b){b.onResolve({filter:/.*/},a=>{const owner=a.importer.replaceAll('\\','/').endsWith('/radial/host.ts');const key=/\/bridge\/(powerLifecycleState|powerSource)\.ts$/.test(a.importer.replaceAll('\\','/'))&&a.path==='./ipc'?'@/bridge/ipc':a.importer.replaceAll('\\','/').endsWith('/bridge/uiSettings.ts')&&a.path==='./settingsRepository'?'radial-preference-repository':owner&&a.path==='./settings'?'radial-settings':owner&&a.path==='./fanHost'?'radial-fan-host':owner&&a.path==='./inputHost'?'radial-input-host':owner&&a.path==='./utilitiesHost'?'radial-utilities-host':a.path;if(key in modules)return{path:key,namespace:'fixture'};});b.onLoad({filter:/.*/,namespace:'fixture'},a=>({contents:modules[a.path],loader:'ts'}));}}]});
+const compiled=await build({stdin:{contents:`export {bindKeyFeedbackDocument,publishKeyFeedbackSettings} from './src/bridge/keyFeedback';export {getSharedPowerLifecycle,getSharedPowerLifecycleDiagnostics,onSharedPowerLifecycle} from './src/bridge/powerLifecycleState';export {startForegroundPowerSourceRefresh} from './src/bridge/powerSource';export {startRadialHost} from './src/radial/host';export {defaultRadialSettings} from './src/radial/model';export {isRadialTestingEnabled} from './src/radial/testingState';export {RADIAL_USER_AVAILABLE} from './src/radial/availability';export {setRadialTestingPreference,syncRadialTestingPreference} from './src/radial/testing';export {loadUiSettings,getUiSetting} from './src/bridge/uiSettings';export {defaultContinuousBank,patchContinuousBank} from './src/bridge/performanceControls';`,resolveDir:root,loader:'ts'},bundle:true,write:false,metafile:true,platform:'node',format:'cjs',alias:{'@':path.join(root,'src')},plugins:[radialHostInputPlugin(toolScope),{name:'radial-memory-contract',setup(b){b.onResolve({filter:/.*/},a=>{const owner=a.importer.replaceAll('\\','/').endsWith('/radial/host.ts');const key=/\/bridge\/(powerLifecycleState|powerSource|keyFeedback)\.ts$/.test(a.importer.replaceAll('\\','/'))&&a.path==='./ipc'?'@/bridge/ipc':a.importer.replaceAll('\\','/').endsWith('/bridge/uiSettings.ts')&&a.path==='./settingsRepository'?'radial-preference-repository':owner&&a.path==='./settings'?'radial-settings':owner&&a.path==='./fanHost'?'radial-fan-host':owner&&a.path==='./inputHost'?'radial-input-host':owner&&a.path==='./utilitiesHost'?'radial-utilities-host':a.path;if(key in modules)return{path:key,namespace:'fixture'};});b.onLoad({filter:/.*/,namespace:'fixture'},a=>({contents:modules[a.path],loader:'ts'}));}}]});
 completeRadialHostCompile(toolScope,compiled,Object.keys(modules));
 const module={exports:{}};new Function('require','module','exports',compiled.outputFiles[0].text)(require,module,module.exports);const {getSharedPowerLifecycle,getSharedPowerLifecycleDiagnostics,onSharedPowerLifecycle,startRadialHost,defaultRadialSettings,RADIAL_USER_AVAILABLE,isRadialTestingEnabled,setRadialTestingPreference,syncRadialTestingPreference,loadUiSettings,getUiSetting,defaultContinuousBank,patchContinuousBank}=module.exports;
 
@@ -74,7 +74,9 @@ state.invoke=async(cmd,args)=>{if(cmd==='power.lifecycle')return state.nativePow
 const nativePowerTransition=ready=>{state.ready=ready;state.hardwareWritesAllowed=ready;state.notificationPending=false;state.publicationRevision++;emit('power.lifecycleChanged',state.nativePower());};
 const emit=(event,data)=>{if(event==='radial.summon-request')data={issuedAt:Date.now(),expiresAt:Date.now()+4000,powerGeneration:state.power,powerSuspendSerial:state.suspendSerial,...data};for(const cb of state.handlers.get(event)||[])cb(data);};
 async function until(fn){for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,2));}throw Error('Radial owner did not settle');}
-let host=startRadialHost({push:async route=>state.windows.push(route)});
+state.feedback=[];state.pageShows=0;
+const router={currentRoute:{value:{path:'/schedule'}},async push(path){state.windows.push(path);const reply=state.nextRoute;state.nextRoute=null;if(reply)return reply(path);router.currentRoute.value={path};}};
+let host=startRadialHost(router);
 const check=(v)=>{assert.ok(v);checks++;};
 {
  for (const source of ['monitor','shortcut','fullscreen','fullscreen-raw','settings']) emit('radial.summon-request',{source});
@@ -91,7 +93,7 @@ phase='public-contract-admission';
 state.testingAck=true;await setRadialTestingPreference(true);check(isRadialTestingEnabled()&&getUiSetting('radialTestingEnabled'));check(state.testingRequests.some(value=>value.enabled===true));
 // Explicit menu data is local to the original memory settings terminal.
 state.model.enabled=true;
-host=startRadialHost({push:async route=>state.windows.push(route)});
+host=startRadialHost(router);
 phase='admitted-idle-heartbeat';
 assert.equal(heartbeatTimers.size,0,'An admitted host without an open wheel must own no heartbeat timer');checks++;
 const idleCallbacks=heartbeatCallbacks;await advanceHeartbeat(120000);
@@ -159,7 +161,7 @@ async function exerciseSleepBoundaries(){
    if(name==='same-scope-readmission')stopEarlier=onSharedPowerLifecycle(value=>{
     if(restore&&value.hardwareWritesAllowed===false){const next=restore;restore=null;emit('power.lifecycleChanged',next);}
    });
-   ready();host=startRadialHost({push:async route=>state.windows.push(route)});await sleepFlush();
+   ready();host=startRadialHost(router);await sleepFlush();
    if(name==='duplicate-ready'){
     state.invoke=(cmd,args,...rest)=>{
      if(!heldFrame&&cmd==='radial.frame')return heldFrame=new Promise((_,reject)=>{refuseFrame=reject;});
@@ -526,6 +528,55 @@ try{
  const fanFrame=()=>state.results.filter(r=>r.wheelId===owner.wheelId&&r.result.fan).at(-1)?.result.fan??state.calls.filter(c=>c.cmd==='radial.frame'&&c.args.wheelId===owner.wheelId).at(-1)?.args.frame.fan;
  result=await intent('fanControls',{fanChoice:'soft',fanRevision:'stale'});check(!result.outcome.ok&&state.fan.calls.length===0);
  let fanSource=fanFrame();check(fanSource.available&&fanSource.choice==='off');
+ phase='page-handoff-feedback';
+ const policy={sound:true,volume:100,vibration:false,intensity:1};
+ const {bindKeyFeedbackDocument,publishKeyFeedbackSettings}=module.exports;
+ document.visibilityState='visible';
+ bindKeyFeedbackDocument('radial-test',policy,'30');
+ const sounds=()=>state.feedback.filter(row=>row.event==='keyFeedback.sound').map(row=>row.data);
+ const registered={accepted:true,stableOrdinaryEpoch:'30'};
+ const pageAction=async({from='/schedule',reply=registered,route,pause}={})=>{
+   router.currentRoute.value={path:from};owner=await summon();
+   const before=state.pageShows;
+   state.nextPageShow=reply;state.nextRoute=route;
+   const {body}=await intent('settings');await until(()=>state.pageShows===before+1);
+   await pause?.();await sleepFlush();return body;
+ };
+ const opening=await pageAction();
+ assert.deepEqual(sounds(),[{cue:'ChangeTabs',document:'radial-test',power:[state.power,state.suspendSerial,state.publicationRevision],windowEpoch:'30'}]);checks++;
+ emit('radial.intent',{...owner,intent:opening});await sleepFlush();check(sounds().length===1);
+ await pageAction({from:'/settings'});check(sounds().length===1);
+ await pageAction({reply:{accepted:true,stableOrdinaryEpoch:null}});check(router.currentRoute.value.path==='/settings'&&sounds().length===1);
+ await pageAction({reply:true});check(router.currentRoute.value.path==='/settings'&&sounds().length===1);
+ await pageAction({reply:false});check(router.currentRoute.value.path==='/schedule'&&sounds().length===1);
+ await pageAction({reply:{accepted:true,stableOrdinaryEpoch:'29'}});check(router.currentRoute.value.path==='/settings'&&sounds().length===1);
+ await pageAction({route:async()=>{router.currentRoute.value={path:'/rtss'};}});check(router.currentRoute.value.path==='/rtss'&&sounds().length===1);
+ await pageAction({route:async()=>({type:4})});check(router.currentRoute.value.path==='/schedule'&&sounds().length===1);
+ for(const boundary of ['retarget','reconfigure','suspend']){
+   let release;
+   await pageAction({reply:new Promise(resolve=>{release=resolve;}),pause:async()=>{
+     if(boundary==='retarget')router.currentRoute.value={path:'/rtss'};
+     if(boundary==='reconfigure')window.dispatchEvent(new Event('ymcc:radial-settings-changed'));
+     if(boundary==='suspend')nativePowerTransition(false);
+     release(registered);
+   }});
+   check(router.currentRoute.value.path===(boundary==='retarget'?'/rtss':'/schedule')&&sounds().length===1);
+   if(boundary==='suspend')nativePowerTransition(true);
+ }
+ for(const boundary of ['mute-cycle','window-epoch']){
+   let release;
+   await pageAction({route:async path=>{
+     await new Promise(resolve=>{release=resolve;});router.currentRoute.value={path};
+   },pause:async()=>{
+     await until(()=>!!release);
+     if(boundary==='mute-cycle'){publishKeyFeedbackSettings({...policy,sound:false});publishKeyFeedbackSettings(policy);}
+     else window.dispatchEvent(new CustomEvent('ipc:window.keyFeedbackEpoch',{detail:{epoch:'31'}}));
+     release();
+   }});
+   check(router.currentRoute.value.path==='/settings'&&sounds().length===1);
+ }
+ document.visibilityState='hidden';
+ phase='original-host-business-scenarios';
  result=await intent('fanControls',{fanChoice:'soft',fanRevision:fanSource.sourceRevision});check(result.outcome.ok&&result.outcome.saved&&result.outcome.pending&&!result.outcome.applied);await until(()=>state.fan.active);check(state.fan.calls.includes('save:soft')&&state.fan.calls.filter(c=>c==='start').length===1);
  const fanCalls=state.fan.calls.length;emit('radial.intent',{...owner,intent:result.body});await new Promise(r=>setTimeout(r,5));check(state.fan.calls.length===fanCalls);
  result=await intent('fanControls',{fanChoice:'invalid',fanRevision:fanFrame().sourceRevision});check(!result.outcome.ok&&state.fan.calls.length===fanCalls);

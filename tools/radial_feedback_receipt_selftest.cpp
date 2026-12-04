@@ -16,6 +16,53 @@ struct OverlayTestAccess {
 };
 }
 
+namespace windowShowFixture {
+using json=ymcc::radial::Json;
+static HWND g_hwnd=nullptr,g_gameOverlaySurface=nullptr;
+static bool g_ctrl=true,g_webviewReady=true,g_deferFirstShow=false,g_webviewRecoveryInProgress=false;
+static std::uint64_t g_keyFeedbackWindowEpoch=30;
+static struct {bool activeFlag=false;bool active()const{return activeFlag;}} g_gameOverlay;
+static bool presented=false,mayShow=true,remainsPresented=true,epochChanges=false;
+static int reads=0,shows=0,focuses=0;
+static bool gameOverlayMainPresented(HWND){++reads;return presented;}
+static bool gameOverlaySurfacePrepareMainShow(){return mayShow;}
+static BOOL modelIsIconic(HWND){return !presented;}
+static void showWindowAnimated(HWND,int){++shows;presented=remainsPresented;if(epochChanges)++g_keyFeedbackWindowEpoch;}
+static void refocusWebView(){++focuses;}
+static std::function<json(const json&)> handler;
+static void ipc_on(std::string_view name,std::function<json(const json&)> callback){
+ if(name!="window.show")throw std::runtime_error("unexpected command");
+ handler=std::move(callback);
+}
+static void bind(){
+#define IsIconic modelIsIconic
+#include "window_show.inc"
+#undef IsIconic
+}
+template<class Check> void test(Check check){
+ bind();g_hwnd=reinterpret_cast<HWND>(1);presented=true;
+ const json request={{"reportOrdinaryPresentation",true}};
+ const json noStable={{"accepted",true},{"stableOrdinaryEpoch",nullptr}};
+ check(handler(json::object())==true&&reads==0&&shows==1&&focuses==1,"Legacy show remains boolean, with no new reads");
+ check(handler({{"reportOrdinaryPresentation",1}})==true&&reads==0,"Report flag must be boolean true");
+ check(handler(request)==json{{"accepted",true},{"stableOrdinaryEpoch","30"}}&&reads==2,"Same ordinary window has a stable epoch");
+ presented=false;
+ check(handler(request)==noStable&&presented,"Restoring an ordinary window does not prove stable presentation");
+ epochChanges=true;
+ check(handler(request)==noStable&&g_keyFeedbackWindowEpoch==31,"An intervening window edge retires the epoch");
+ epochChanges=false;remainsPresented=false;
+ check(handler(request)==noStable&&!presented,"Window must still be presented at return");
+ presented=remainsPresented=true;g_webviewRecoveryInProgress=true;
+ check(handler(request)==noStable,"An ordinary window in recovery cannot prove stable presentation");
+ g_webviewRecoveryInProgress=false;g_gameOverlay.activeFlag=true;
+ check(handler(request)==noStable,"Game overlay cannot claim the ordinary window epoch");
+ g_gameOverlay.activeFlag=false;g_gameOverlaySurface=g_hwnd;
+ check(handler(request)==noStable,"Attached carrier cannot claim the ordinary window epoch");
+ g_gameOverlaySurface=nullptr;mayShow=false;const int beforeShow=shows;
+ check(handler(request)==false&&shows==beforeShow,"Refusal does not focus or show the window");
+}
+}
+
 int main(){
  using namespace ymcc::radial;
  Overlay o;Config cfg;int cues=0,checks=0;
@@ -49,6 +96,7 @@ int main(){
   o.shutdown();OverlayTestAccess::start(o,2,"second");
   check(!o.result(1,"first",result("closing"))&&o.result(2,"second",result("closing"))&&cues==1,"New owner cannot inherit a request");
   check(ymcc::keyfeedback::radialActionCue({{"cue","DefaultOk"}}).empty(),"Renderer cannot send confirmation");
+  windowShowFixture::test(check);
   std::cout<<"RADIAL_FEEDBACK_RECEIPT_OK "<<checks<<'\n';
  }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
 }

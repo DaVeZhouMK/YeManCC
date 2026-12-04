@@ -573,6 +573,8 @@ export const windowApi = {
   /** Create a real top-level child window owned by the YMCC shell. */
   createChild: (options: { title: string; width: number; height: number; url: string }) =>
     invoke<number>('window.createChild', options, { timeoutMs: 5000 }),
+  showForPageHandoff: () => invoke<boolean | { accepted: boolean; stableOrdinaryEpoch: string | null }>(
+    'window.show', { reportOrdinaryPresentation: true }),
   closeChild: (id: number) => invoke<boolean>('window.closeChild', { id }, { timeoutMs: 3000 }),
   listChildren: () => invoke<number[]>('window.listChildren', {}, { timeoutMs: 3000 }),
 };
