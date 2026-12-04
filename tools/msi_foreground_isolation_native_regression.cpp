@@ -589,6 +589,49 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
     check("retried desktop request returns only its own paths",
         !lease.active && hidden==baseline && writes==inverseWrites && refreshes==both);
 
+    auto verifyOffHandoff=[&](bool historyReturned,bool keepDesktopRequest){
+        reset();
+        const auto originalColdReturn=io.coldReturn;
+        io.coldReturn=[&](const char*){return historyReturned;};
+        auto& history=ymcc::inputHost::targetReturnRuntime::state;
+        const bool originalHistory=history.coldHistoryPending;
+        const auto verificationTick=inputHostStartProtectionNow()+11000;
+        const auto ticket=g_virtualStartProtection.admit("disabled",verificationTick-11000).requestId;
+        const auto pendingMouse=request(route);
+        history.coldHistoryPending=true;
+        const auto beforeVerify=nativeJobs;
+        g_msiNativeForegroundTestIo.coldReturn=[](const char*){return false;};
+        msiNativeForegroundHandleWork();
+        check("old virtual return blocks desktop discovery without spending its request",nativeJobs==beforeVerify &&
+            !g_msiNativeForegroundVirtualYieldPending && !lease.active && discovered==0 && writes.empty());
+        io.coldReturn=[&](const char*){return historyReturned;};
+        history.coldHistoryPending=!historyReturned;
+        if(!keepDesktopRequest)++g_desktopMouseSafety;
+        const bool verifying=g_virtualStartProtection.beginVerification(ticket,"success",verificationTick-10001);
+        g_gpdPreHostFixtureTick=verificationTick;
+        {
+            std::lock_guard hostLock(g_inputHostMx);
+            inputHostSwitchVerificationMaintenanceLocked();
+            inputHostSwitchVerificationMaintenanceLocked();
+        }
+        const auto final=g_virtualStartProtection.view(inputHostStartProtectionNow());
+        const bool shouldReoffer=historyReturned&&keepDesktopRequest;
+        check("only successful final OFF reoffers a current desktop request exactly once without changing either owner",
+            verifying && final.phase==(historyReturned?"success":"failure") && final.requestId==ticket &&
+            g_nativeDesktopMouseRequest.load()==pendingMouse && pendingMouse->input==0 && !pendingMouse->refreshedAt &&
+            !lease.active && discovered==0 && writes.empty() && nativeJobs==beforeVerify+unsigned(shouldReoffer));
+        if(shouldReoffer && nativeJobs==beforeVerify+1){
+            msiNativeForegroundHandleWork();
+            check("resumed desktop request uses the original exact isolation path",lease.active &&
+                lease.desktopMouse==pendingMouse && hidden==isolated && writes==exactWrites && refreshes==forward);
+        }
+        history.coldHistoryPending=originalHistory;
+        io.coldReturn=originalColdReturn;
+    };
+    verifyOffHandoff(true,true);
+    verifyOffHandoff(false,true);
+    verifyOffHandoff(true,false);
+
     reset();request(route);
     g_inputHostVirtualIntentWriters=1;msiNativeForegroundHandleWork();
     nativeDesktopMouseReturn();
