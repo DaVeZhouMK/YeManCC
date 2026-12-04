@@ -73,13 +73,22 @@ export async function invoke(command:string,args:any){
 }
 export async function taskExists(name:string){record('common.read.taskExists',name);return name==='桌面模式-开机设置为桌面模式'&&state.legacyDesktop===true;}
 export async function searchState(){record('common.read.searchState');return 'full';}
-export async function readBootMirrorState(){record('common.read.bootMirror');return false;}
+export async function readBootMirrorState(){record('common.read.bootMirror');return (window as any).__bootCommonFixture?.taskOn === true;}
 export async function readBootRtssState(){record('common.read.rtss');return false;}
 export async function readHardwareGpuSchedule(){record('common.read.gpuSchedule');return false;}
 export async function readSettingsSection(section:string){record('common.read.settings',section);return copy(settings[section]||{});}
-export async function saveSettingsSection(section:string,value:any){record('common.write.settings',{section,value});settings[section]={...settings[section],...copy(value)};}
+export async function saveSettingsSection(section:string,value:any){
+ record('common.write.settings',{section,value});
+ const fixture=(window as any).__bootCommonFixture;
+ if(fixture)await fixture.save(section,value);
+ settings[section]={...settings[section],...copy(value)};
+}
 export async function toggleTask(name:string,enabled:boolean){record('common.write.task',{name,enabled});if(name==='桌面模式-开机设置为桌面模式')state.legacyDesktop=enabled;return enabled;}
-export async function toggleBootMirror(enabled:boolean){record('common.write.bootMirror',enabled);return enabled;}
+export async function toggleBootMirror(enabled:boolean){
+ record('common.write.bootMirror',enabled);
+ const fixture=(window as any).__bootCommonFixture;
+ return fixture ? await fixture.applyTask(enabled) : enabled;
+}
 export async function toggleBootRtss(enabled:boolean){record('common.write.rtss',enabled);return enabled;}
 export async function writeHardwareGpuSchedule(enabled:boolean){record('common.write.gpuSchedule',enabled);return true;}
 export async function openSearchFolder(){record('common.write.searchFolder');return true;}

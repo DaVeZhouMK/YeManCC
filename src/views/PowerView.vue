@@ -12,7 +12,7 @@ import {DESKTOP_MODE_BOOT_TASK,DESKTOP_MODE_BOOT_CHANGED_EVENT,setDesktopModeSta
 import {NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,readNetworkAccelerationStartup,setNetworkAccelerationStartup} from '@/bridge/networkAccelerationStartup';
 import {readSettingsSection,saveSettingsSection} from '@/bridge/settingsRepository';
 import {readGameBarControllerEnabled,setGameBarControllerEnabled,GAME_BAR_CONTROLLER_CHANGED_EVENT} from '@/bridge/gameBarControllerStartup';
-import {captureKeyFeedbackPopupActivation,sendKeyFeedback} from '@/bridge/keyFeedback';
+import {captureKeyFeedbackPopupActivation,sendKeyFeedback,type KeyFeedbackSwitchCommit} from '@/bridge/keyFeedback';
 const desktopBootOn=ref(false),bootOn=ref(false),fanControlOnBoot=ref(false),rtssBootOn=ref(false),steamCommunityBoot=ref(false);
 const steamOverlayOnBoot=ref(true);
 const gameBarControllerOn=ref(false),gameBarControllerKnown=ref(false);
@@ -24,7 +24,7 @@ const gpuScheduleDescription=computed(()=>{
 const tasks=reactive({energyStar:false,cleanMem:false});type TaskKey=keyof typeof tasks;
 const searchSt=ref<'hidden'|'trimmed'|'full'>('full');
 const busy=ref(false),errMsg=ref(''),taskToolsMsg=ref('');
-let startupToolEpoch=0;
+let startupFeedbackEpoch=0;
 let fanBootSettingRevision=0,desktopBootSettingRevision=0,networkBootSettingRevision=0,steamOverlayBootRevision=0,gameBarControllerRevision=0,refreshRevision=0;
 async function safeExists(name:string){return taskExists(name).catch(()=>false);}
 // Read-only presentation demand. Writes and their readbacks remain independent.
@@ -33,6 +33,14 @@ let refreshFlight:Promise<void>|null=null;
 let refreshVisible=isUiVisible();
 let stopRefreshVisibility:(()=>void)|undefined;
 function canRefresh(){return !refreshStopped&&refreshActive&&isUiVisible();}
+function ownsStartupFeedback(epoch:number){return epoch===startupFeedbackEpoch&&canRefresh();}
+function ownStartupSwitch(commit:KeyFeedbackSwitchCommit):KeyFeedbackSwitchCommit{
+ return (value,accepted,power)=>{
+  if(busy.value)return;
+  const epoch=startupFeedbackEpoch;
+  return commit(value,()=>{if(ownsStartupFeedback(epoch))accepted();},power);
+ };
+}
 function drainRefresh():Promise<void>{
  if(refreshFlight)return refreshFlight;
  if(!refreshDirty||!canRefresh()||busy.value)return Promise.resolve();
@@ -86,13 +94,13 @@ async function onDesktopBootToggle(v:boolean,accepted:()=>void) {
 async function onBootToggle(v: boolean, accepted: () => void) {
   errMsg.value = '';
   busy.value = true;
-  const prev = bootOn.value;
-  bootOn.value = v; // 乐观更新
   try {
     await saveSettingsSection('startupDesired', { bootControlCenter: v });
-    if (await toggleBootMirror(v) === v) accepted();
+    const taskOn = await toggleBootMirror(v);
+    bootOn.value = taskOn;
+    if (taskOn !== v) throw new Error('任务计划未达到请求状态');
+    accepted();
   } catch (e) {
-    bootOn.value = (await readSettingsSection<any>('startupDesired').catch(() => ({ bootControlCenter: prev }))).bootControlCenter === true; // Display the durable preference, including saved-but-not-applied intent.
     errMsg.value = '设置失败：' + (e as Error).message + '（创建开机任务需管理员权限，请右键以管理员身份运行 YeManCC）';
   } finally {
     busy.value = false;
@@ -167,12 +175,12 @@ async function runStartupTool(event: MouseEvent, failure: string, perform: () =>
   if (busy.value) return;
   const origin = captureKeyFeedbackPopupActivation(event);
   const target = event.currentTarget as HTMLElement;
-  const epoch = startupToolEpoch;
+  const epoch = startupFeedbackEpoch;
   busy.value = true;
   errMsg.value = '';
   if (refreshTasks) taskToolsMsg.value = '';
   try {
-    if (await perform() && origin && epoch === startupToolEpoch && isUiVisible() && target.isConnected &&
+    if (await perform() && origin && ownsStartupFeedback(epoch) && target.isConnected &&
         target.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
       sendKeyFeedback('DefaultOk', target, origin);
     }
@@ -273,6 +281,14 @@ function onSearch(event: MouseEvent) {
     return true;
   });
 }
+const startupSwitch = {
+ boot:ownStartupSwitch(onBootToggle),desktop:ownStartupSwitch(onDesktopBootToggle),
+ steam:ownStartupSwitch(onSteamOverlayBootToggle),gameBar:ownStartupSwitch(onGameBarControllerToggle),
+ fan:ownStartupSwitch(onFanControlBootToggle),rtss:ownStartupSwitch(onBootRtssToggle),
+ energy:ownStartupSwitch((v,accepted)=>toggleTaskSafe('节能-能源之星',v,'energyStar',accepted)),
+ memory:ownStartupSwitch((v,accepted)=>toggleTaskSafe('内存-开机自动内存清理并关闭',v,'cleanMem',accepted)),
+ network:ownStartupSwitch(onSteamCommunityBoot),gpu:ownStartupSwitch(onHardwareGpuSchedule),
+};
 const globalRefreshKey=inject<Ref<number>>('globalRefreshKey');if(globalRefreshKey)watch(globalRefreshKey,()=>{void refresh();});
 async function onBootMirrorChanged(){bootOn.value=await readBootMirrorState().catch(()=>bootOn.value);}
 function onDesktopModeBootChanged(event:Event){const value=(event as CustomEvent<{enabled:boolean}>).detail?.enabled;if(typeof value==='boolean'){++desktopBootSettingRevision;desktopBootOn.value=value;}}
@@ -281,24 +297,24 @@ onMounted(()=>{
  stopRefreshVisibility=onUiVisibilityChange(state=>{
   if(refreshVisible===state.visible)return;
   refreshVisible=state.visible;
-  if(!state.visible)startupToolEpoch++;
+  if(!state.visible)startupFeedbackEpoch++;
   void refresh();
  });
  window.addEventListener(BOOT_MIRROR_CHANGED_EVENT,onBootMirrorChanged);window.addEventListener(DESKTOP_MODE_BOOT_CHANGED_EVENT,onDesktopModeBootChanged);window.addEventListener(NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,onNetworkAccelerationBootChanged);window.addEventListener(GAME_BAR_CONTROLLER_CHANGED_EVENT,onGameBarControllerChanged);});
 onUnmounted(()=>{refreshStopped=true;refreshActive=false;refreshDirty=false;refreshRevision++;stopRefreshVisibility?.();window.removeEventListener(BOOT_MIRROR_CHANGED_EVENT,onBootMirrorChanged);window.removeEventListener(DESKTOP_MODE_BOOT_CHANGED_EVENT,onDesktopModeBootChanged);window.removeEventListener(NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,onNetworkAccelerationBootChanged);window.removeEventListener(GAME_BAR_CONTROLLER_CHANGED_EVENT,onGameBarControllerChanged);});
 onActivated(()=>{if(refreshStopped||refreshActive)return;refreshActive=true;void refresh();});
-onDeactivated(()=>{startupToolEpoch++;refreshActive=false;refreshRevision++;refreshDirty=true;});
+onDeactivated(()=>{startupFeedbackEpoch++;refreshActive=false;refreshRevision++;refreshDirty=true;});
 </script>
 
 <template>
 <IntegratedPage class="boot-startup-page" title="开机模式" hide-heading><div class="page startup-sections" data-gp-scope="power-startup"><BootModesPanel/><section class="boot-common-startup"><header class="boot-common-heading"><h2>通用开机启动</h2></header><div v-if="errMsg" class="err-bar">{{errMsg}}</div><div v-if="taskToolsMsg" class="info-bar">{{taskToolsMsg}}</div>
- <section class="settings-section-panel" aria-label="启动服务" data-boot-startup-group="services"><div class="startup-setting-list"><Toggle :model-value="bootOn" label="YeManCC野蛮系统控制中心" description="开机启动此程序，推荐开启" :disabled="busy" :commit="onBootToggle"/><Toggle :model-value="desktopBootOn" label="全局桌面模式" description="开启后解决桌面模式显示异常，推荐开启" :disabled="busy" :commit="onDesktopBootToggle"/><Toggle :model-value="steamOverlayOnBoot" label="游戏中启用 Steam 界面" description="三点菜单呼出必备；关闭后不显示 SteamOS 界面，推荐开启" :disabled="busy" :commit="onSteamOverlayBootToggle"/><Toggle :model-value="gameBarControllerOn" label="允许手柄打开 Game Bar" description="开启后可能导致 Steam 右下角弹出 Xbox 控制器错误提示，推荐关闭" :disabled="busy || !gameBarControllerKnown" :commit="onGameBarControllerToggle"/><Toggle
+ <section class="settings-section-panel" aria-label="启动服务" data-boot-startup-group="services"><div class="startup-setting-list"><Toggle :model-value="bootOn" label="YeManCC野蛮系统控制中心" description="开机启动此程序，推荐开启" :disabled="busy" :commit="startupSwitch.boot"/><Toggle :model-value="desktopBootOn" label="全局桌面模式" description="开启后解决桌面模式显示异常，推荐开启" :disabled="busy" :commit="startupSwitch.desktop"/><Toggle :model-value="steamOverlayOnBoot" label="游戏中启用 Steam 界面" description="三点菜单呼出必备；关闭后不显示 SteamOS 界面，推荐开启" :disabled="busy" :commit="startupSwitch.steam"/><Toggle :model-value="gameBarControllerOn" label="允许手柄打开 Game Bar" description="开启后可能导致 Steam 右下角弹出 Xbox 控制器错误提示，推荐关闭" :disabled="busy || !gameBarControllerKnown" :commit="startupSwitch.gameBar"/><Toggle
         :model-value="fanControlOnBoot"
         label="风扇控制"
         description="开机应用风扇挡位并启动"
         color="accent"
         :disabled="busy"
-        :commit="onFanControlBootToggle"
+        :commit="startupSwitch.fan"
       />
 <Toggle
         v-model="rtssBootOn"
@@ -306,13 +322,13 @@ onDeactivated(()=>{startupToolEpoch++;refreshActive=false;refreshRevision++;refr
         description="帧率锁定需要，推荐开启"
         color="accent"
         :disabled="busy"
-        :commit="onBootRtssToggle"
+        :commit="startupSwitch.rtss"
       />
-<Toggle :model-value="tasks.energyStar" label="能源之星" description="开机为软件启用节能标识，推荐开启" color="accent" :disabled="busy" :commit="(v,accepted)=>toggleTaskSafe('节能-能源之星',v,'energyStar',accepted)" />
-<Toggle :model-value="tasks.cleanMem" label="清理一次内存" description="开机执行一次内存清理，推荐开启" color="accent" :disabled="busy" :commit="(v,accepted)=>toggleTaskSafe('内存-开机自动内存清理并关闭',v,'cleanMem',accepted)" />
+<Toggle :model-value="tasks.energyStar" label="能源之星" description="开机为软件启用节能标识，推荐开启" color="accent" :disabled="busy" :commit="startupSwitch.energy" />
+<Toggle :model-value="tasks.cleanMem" label="清理一次内存" description="开机执行一次内存清理，推荐开启" color="accent" :disabled="busy" :commit="startupSwitch.memory" />
 
-<Toggle :model-value="steamCommunityBoot" label="网络加速" description="后台运行 Steam 网络加速，可能影响其他网络加速软件" color="accent" :disabled="busy" :commit="onSteamCommunityBoot" />
-<Toggle class="gpu-schedule-setting" :model-value="hardwareGpuSchedule" label="硬件加速GPU计划" :description="gpuScheduleDescription" color="accent" :disabled="busy || !gpuScheduleKnown" :commit="onHardwareGpuSchedule" /></div></section>
+<Toggle :model-value="steamCommunityBoot" label="网络加速" description="后台运行 Steam 网络加速，可能影响其他网络加速软件" color="accent" :disabled="busy" :commit="startupSwitch.network" />
+<Toggle class="gpu-schedule-setting" :model-value="hardwareGpuSchedule" label="硬件加速GPU计划" :description="gpuScheduleDescription" color="accent" :disabled="busy || !gpuScheduleKnown" :commit="startupSwitch.gpu" /></div></section>
  <section class="settings-section-panel" aria-label="系统工具" data-boot-startup-group="tools"><header class="settings-section-heading"><h3><InlineIcon name="tools"/>系统工具</h3></header><div class="startup-setting-list"><div class="row">
         <span><InlineIcon name="search" /> Windows 任务栏搜索</span>
         <button class="mini-btn" :disabled="busy || searchSt==='hidden'" data-key-feedback-own-cue @click="onSearch">{{searchSt==='hidden'?'不可用':searchSt==='trimmed'?'恢复搜索':'精简搜索'}}</button>
