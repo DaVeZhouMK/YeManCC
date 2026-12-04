@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { equalSettingsDocuments } from '../bridge/settingsBaseline';
 import BootModePreview from './BootModePreview.vue';
 import '@/styles/bootModeGlow.css';
@@ -9,6 +9,7 @@ import BootModeFields from './BootModeFields.vue';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { isControlAvailable, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
 import { BOOT_MODE_IDS, BOOT_MODE_LABELS, BOOT_MODE_CATEGORIES, cloneBootValue, previewBootMode, bootGlobalModuleUnresolved, adoptBootGlobalModule, setBootModeModuleScope, sameBootModeEditableContent, type BootModeDocument, type BootModeSnapshot, type BootModeId, type BootModeCategory, type BootModeModule, type BootConfig } from '@/bridge/bootModeModel';
 import type { BootDeviceCapabilities } from '@/bridge/bootModeModel';
 
@@ -66,9 +67,15 @@ function scope(module: BootModeModule, value: boolean) {
 function changeScope(event: MouseEvent, module: BootModeModule, value: boolean) {
   return feedbackOnChange(event, 'switch', value, () => own(module), () => scope(module, value));
 }
-function adoptGlobal(module: BootModeModule) {
-  if (blocked.value || selected.value !== 'global') return;
-  adoptBootGlobalModule(draft.value, module, snapshot.value[module]);
+function adoptGlobal(module: BootModeModule, event: MouseEvent) {
+  const host = root.value, target = event.currentTarget;
+  if (!host || !props.active || disposed || blocked.value || localModal.value || selected.value !== 'global' ||
+      !bootGlobalModuleUnresolved(draft.value, module) || topGamepadModal(document) !== host || openGamepadDropdown(host) ||
+      !(target instanceof HTMLElement) || !host.contains(target) || !isControlAvailable(target)) return;
+  const confirm = captureKeyFeedbackAction(event);
+  try { adoptBootGlobalModule(draft.value, module, snapshot.value[module]); }
+  catch (e) { notice.value = e instanceof Error ? e.message : String(e); return; }
+  if (!bootGlobalModuleUnresolved(draft.value, module)) confirm?.();
   notice.value = names[module] + '已确认为全局草稿，请保存更改。';
   void nextTick(() => {
     const article = root.value?.querySelector<HTMLElement>('[data-boot-module="' + module + '"]');
@@ -394,7 +401,7 @@ onBeforeUnmount(() => {
                 <div v-if="module === 'performance' && support.hybridCores?.state !== 'supported'" class="boot-core-notice"><span>大小核调度</span><button class="boot-support" :disabled="blocked" data-key-feedback-own-cue @click="showLocal($event, 'support', support.hybridCores?.reason || 'CPU 架构尚未确认')"><i>!</i>{{ support.hybridCores?.state === 'unsupported' ? '不支持' : '支持待确认' }}</button></div>
                 <div v-if="bootGlobalModuleUnresolved(draft, module)" class="boot-origin-warning" :data-boot-unresolved="module">
                   <span>{{ selected === 'global' ? '旧配置缺少此栏目的全局数据。当前显示值仅供参考，尚未保存为全局。' : '全局数据待确认；单独设置以当前显示值为起点，不会改写全局。' }}</span>
-                  <button v-if="selected === 'global'" type="button" :data-boot-adopt-global="module" :disabled="blocked" @click="adoptGlobal(module)">采用当前显示值</button>
+                  <button v-if="selected === 'global'" type="button" :data-boot-adopt-global="module" data-key-feedback-own-cue :disabled="blocked" @click="adoptGlobal(module, $event)">采用当前显示值</button>
                 </div>
                 <BootModeFields :module="module" :value="snapshot[module]" :disabled="readOnly(module) || blocked" :persona="String(snapshot.input.persona)" :support="support" :apps="apps" @change="update(module, $event)" @shared-apps="emit('shared-apps', $event)"/>
               </article>

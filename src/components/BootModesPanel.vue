@@ -3,13 +3,14 @@
 let mutedThisSession = false;
 </script>
 <script setup lang="ts">
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, feedbackOnSwitch, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, feedbackOnSwitch, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import BootModePreview from './BootModePreview.vue';
 import '@/styles/bootModeGlow.css';
-import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import InlineIcon from './InlineIcon.vue';
 import BootModeWorkbench from './BootModeWorkbench.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { BOOT_MODE_IDS, BOOT_MODE_LABELS, cloneBootValue, resolveBootMode, type BootModeDocument, type BootModeSnapshot, type BootModeId, type BootModeCategory, type BootDeviceCapabilities } from '@/bridge/bootModeModel';
 import { loadBootModes, readBootModeSupport, saveBootModes, chooseBootMode, bootModeConnections, addBootSharedApplication, type BootModeReceipt, type BootModeInitialSource } from '@/bridge/bootModes';
 
@@ -21,6 +22,8 @@ const panel = ref<HTMLElement | null>(null), requiresCapture = ref(false);
 let selectedByUser = false;
 let documentInitialSource: BootModeInitialSource | undefined, editorInitialSource: BootModeInitialSource | undefined;
 const busy = ref(false), reloadAvailable = ref(false), editorError = ref(''), saveReceipt = ref(0);
+const retryingOverview = ref(false);
+let overviewActivation = 0;
 const connections = ref<Array<{ label: string; connected: boolean; detail?: string }> | null>(null);
 const mute = ref(false), pendingMode = ref<BootModeId>('global');
 const appDialog = ref(false), appName = ref(''), appPath = ref(''), dialogError = ref('');
@@ -54,20 +57,35 @@ function overviewError(action: string, error: unknown) {
   reloadAvailable.value = true;
   console.warn(`[开机模式] ${action}：`, message(error));
 }
-async function load() {
-  if (busy.value) return;
+async function load(): Promise<boolean> {
+  if (busy.value) return false;
   busy.value = true; reloadAvailable.value = false;
   try {
     const state = await loadBootModes({ overviewOnly: true });
-    if (disposed) return;
+    if (disposed) return false;
     documentState.value = state.document; documentInitialSource = state.initialSource;
     requiresCapture.value = state.requiresCapture === true;
     // Keep the initial capture stable across saves and mode switches.
     baseline.value ??= cloneBootValue(state.baseline || state.document.global);
     if (!selectedByUser) selected.value = state.document.bootEnabled ? state.document.boot : 'global';
     support.value = state.support; apps.value = state.apps;
+    return true;
   } catch (e) { overviewError('读取未完成', e); }
   finally { if (!disposed) busy.value = false; }
+  return false;
+}
+async function retryOverview(event: MouseEvent) {
+  const target = event.currentTarget;
+  if (busy.value || retryingOverview.value || (documentState.value && !reloadAvailable.value) ||
+      disposed || editor.value || modalOpen.value || topGamepadModal(document) ||
+      !(target instanceof HTMLElement) || !isControlAvailable(target)) return;
+  const confirm = captureKeyFeedbackAction(event), activation = overviewActivation;
+  retryingOverview.value = true;
+  try {
+    if (await load() && !disposed && overviewActivation === activation) confirm?.();
+  } finally {
+    retryingOverview.value = false;
+  }
 }
 const editorOpener = ref<HTMLElement | null>(null);
 const editorFeedback = ref<KeyFeedbackScope | null>(null);
@@ -254,6 +272,7 @@ onBeforeUnmount(() => { disposed = true; noticeFeedback.close(false); editorSupp
 // The shared app-content may still carry the previous page's scroll offset.
 // Restore only on route activation, never while a user is editing or scrolling.
 onActivated(() => { const content = panel.value?.closest<HTMLElement>('.app-content'); if (content) content.scrollTop = 0; });
+onDeactivated(() => { ++overviewActivation; });
 function selectMode(id: BootModeId) { selectedByUser = true; selected.value = id; }
 function revealOverviewTop() {
   // The top mode row has no actionable title above it. Returning here must also
@@ -283,7 +302,7 @@ function revealOverviewTop() {
           <div class="boot-current"><template v-if="documentState"><div>当前：{{ BOOT_MODE_LABELS[documentState.current] }}</div><div>开机：{{ BOOT_MODE_LABELS[documentState.bootEnabled ? documentState.boot : 'global'] }}</div></template></div>
           <span>手柄<b>{{ personaLabels[String(snapshot?.input.persona)] || snapshot?.input.persona || '未读取' }}</b></span><span>鼠标<b>{{ mouseLabels[String(snapshot?.input.mouse)] || snapshot?.input.mouse || '未读取' }}</b></span><span>联动<b>{{ (snapshot?.softwareLaunch.paths as any[])?.length || 0 }} 个</b></span>
         </div>
-        <button v-if="!busy && (!documentState || reloadAvailable)" class="boot-panel-reload" @click="load">重新读取</button>
+        <button v-if="retryingOverview || (!busy && (!documentState || reloadAvailable))" type="button" class="boot-panel-reload" data-key-feedback-own-cue :disabled="busy || retryingOverview" @click="retryOverview">重新读取</button>
     </div>
     <BootModeWorkbench v-if="editorMounted && documentState" :document="documentState" :baseline="baseline" :active="editor" :initial-mode="selected" :return-focus="editorOpener" :open-feedback="editorFeedback" :support="support" :apps="apps" :saving="busy" :save-receipt="saveReceipt" :error="editorError" :external-modal="appDialog" @category-change="readEditorCategory" @save="save" @close="closeEditor" @minimize="minimize" @shared-apps="sharedApps"/>
     <Teleport to="body">

@@ -8,6 +8,7 @@ import { listenBootFixture, runtimeBundle } from './boot_modes_fixture/harness.m
 import { buildBrowser } from './boot_modes_fixture/buildBrowser.mjs';
 
 assert(process.argv[2], 'Supply a fresh evidence path');
+const acceptanceOnly=process.argv.includes('--acceptance-only');
 const out = path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 const runtime = await runtimeBundle(out);
@@ -31,6 +32,7 @@ try {
     page.setDefaultTimeout(5000);
     page.on('pageerror', error => errors.push(error.message));
     await page.route('**/*', route => route.request().url().startsWith(origin+'/') || route.request().url().startsWith('data:') ? route.continue() : route.abort());
+    if(acceptanceOnly)await page.addInitScript(()=>{window.__bootFailNextOverviewRead=true;});
     await page.goto(origin+'/');
     const workbench = page.locator('.boot-workbench');
     await page.evaluate(() => window.__bootFeedback.start());
@@ -56,6 +58,83 @@ try {
       await page.waitForFunction(name=>typeof window.__bootMemory[name]==='function',name);
       await page.evaluate(name=>window.__bootMemory[name](),name);
     };
+    if(acceptanceOnly){
+      const retry=page.getByRole('button',{name:'重新读取',exact:true});
+      const overview=()=>page.evaluate(()=>window.__bootMemory.overviewReads);
+      const global=page.locator('.boot-mode-cards').getByRole('button',{name:'全局',exact:true});
+      const cover=()=>page.evaluate(()=>{
+        const panel=document.createElement('div');panel.id='boot-acceptance-cover';panel.dataset.gpModal='';
+        panel.style.cssText='position:fixed;inset:0;z-index:99999';panel.append(document.createElement('button'));
+        document.body.append(panel);
+      });
+      const uncover=()=>page.locator('#boot-acceptance-cover').evaluate(el=>el.remove());
+      for(const [kind,expected] of [['failed A',null],['retired',null],['covered',null],['muted',null],['touch','DefaultOk'],['A','DefaultOk']]){
+        await page.goto(origin+'/');
+        await page.evaluate(()=>window.__bootFeedback.start());
+        await page.waitForFunction(()=>window.__bootFeedback.ready());
+        await retry.waitFor();
+        assert.deepEqual(await track(),[],'An initial read failure is silent');
+        if(kind==='failed A'||kind==='A'){
+          await focus(global);
+          await action('nav-down','BasicNav');
+          assert.equal(await active(retry),true,'Direction reaches the retry');
+        }
+        const before=await saved(), count=await overview();
+        await fixture({holdNextOverviewRead:true});
+        if(kind==='failed A')await page.evaluate(()=>{window.__bootFailNextOverviewRead=true;});
+        if(kind==='failed A'||kind==='A')await action('confirm',null);
+        else await expects(()=>retry.tap(),null,'touch waits for read');
+        await page.waitForFunction(()=>window.__bootMemory.releaseOverviewRead);
+        assert.equal(await overview(),count+1);
+        assert.ok(await retry.isDisabled());
+        await retry.evaluate(el=>el.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true})));
+        assert.equal(await overview(),count+1,'A pending retry cannot read twice');
+        if(kind==='retired'){
+          await page.evaluate(()=>window.__bootShowPower(false));
+          await page.locator('[data-boot-other-route]').waitFor({state:'attached'});
+          await page.evaluate(()=>window.__bootShowPower(true));
+          await page.locator('.boot-panel-content').waitFor();
+        }
+        if(kind==='covered')await cover();
+        if(kind==='muted')await page.evaluate(()=>{window.__bootFeedback.sound(false);window.__bootFeedback.sound(true);});
+        await expects(()=>release('releaseOverviewRead'),expected,kind+' overview receipt');
+        if(kind==='covered')await uncover();
+        if(kind==='failed A')assert.ok(await retry.isEnabled());
+        else {await retry.waitFor({state:'detached'});assert.ok(await open.isEnabled());}
+        assert.deepEqual(await saved(),before);
+        assert.equal(await saves(),0);
+        cases.push({height,path:kind+' overview receipt; no write'});
+      }
+      for(const kind of ['touch','A']){
+        await page.evaluate(()=>window.__bootMemory.markUnresolvedPerformance());
+        await expects(()=>open.tap(),'ShowModal','open unresolved workbench');
+        const adopt=workbench.locator('[data-boot-adopt-global="performance"]');
+        await adopt.waitFor();
+        await workbench.locator('[data-boot-module="performance"] .boot-support').waitFor({state:'detached'});
+        const card=workbench.locator('[data-boot-category="performance"]');
+        await focus(card);
+        await action('nav-right','BasicNav');
+        assert.equal(await active(adopt),true,'Direction reaches the adoption option');
+        assert.equal((await saved()).unresolvedGlobal.includes('performance'),true);
+        const before=await saved(), old=await adopt.elementHandle();
+        await cover();
+        await expects(()=>adopt.evaluate(el=>el.click()),null,'a covered adoption cannot update the draft');
+        assert.ok(await adopt.isVisible());
+        await uncover();
+        if(kind==='touch')await expects(()=>adopt.tap(),'DefaultOk','touch adopts a draft');
+        else await action('confirm','DefaultOk');
+        await adopt.waitFor({state:'detached'});
+        assert.deepEqual(await saved(),before);
+        assert.equal(await saves(),0);
+        await expects(()=>old.evaluate(el=>el.click()),null,'retired adoption is silent');
+        await action('back','ShowModal');
+        await expects(()=>page.getByRole('button',{name:'放弃并返回'}).tap(),'DefaultOk','discard only the local draft');
+        await workbench.waitFor({state:'detached'});
+        cases.push({height,path:kind+' adoption changes the unresolved draft only'});
+      }
+      await page.close();
+      continue;
+    }
     await fixture({holdNextEditorRead:true});
     await focus(open);
     await action('confirm',null);
@@ -321,18 +400,20 @@ try {
     await page.close();
   }
   assert.deepEqual(errors,[]);
-  const settingsBefore=structuredClone(runtime.ports.settings);
-  let storedWrites=0;
-  runtime.ports.hooks.settingsWrite=()=>{storedWrites++;};
-  await assert.rejects(runtime.boot.addBootSharedApplication('Conflicting App','C:\\FIXTURE\\App.exe'),/已在全局快捷应用库/);
-  assert.equal(storedWrites,0);
-  assert.deepEqual(runtime.ports.settings,settingsBefore);
-  await runtime.boot.addBootSharedApplication('New App','C:\\Fixture\\New.exe');
-  assert.equal(storedWrites,1);
-  assert.deepEqual(runtime.ports.settings.quickApps.apps.slice(0,-1),settingsBefore.quickApps.apps);
-  assert.equal(runtime.ports.settings.quickApps.apps.at(-1).path,'C:\\Fixture\\New.exe');
-  assert.deepEqual({...runtime.ports.settings,quickApps:settingsBefore.quickApps},settingsBefore);
-  cases.push({path:'actual boot bridge rejects a normalized duplicate inside the transaction; unique add touches only quickApps'});
+  if(!acceptanceOnly){
+    const settingsBefore=structuredClone(runtime.ports.settings);
+    let storedWrites=0;
+    runtime.ports.hooks.settingsWrite=()=>{storedWrites++;};
+    await assert.rejects(runtime.boot.addBootSharedApplication('Conflicting App','C:\\FIXTURE\\App.exe'),/已在全局快捷应用库/);
+    assert.equal(storedWrites,0);
+    assert.deepEqual(runtime.ports.settings,settingsBefore);
+    await runtime.boot.addBootSharedApplication('New App','C:\\Fixture\\New.exe');
+    assert.equal(storedWrites,1);
+    assert.deepEqual(runtime.ports.settings.quickApps.apps.slice(0,-1),settingsBefore.quickApps.apps);
+    assert.equal(runtime.ports.settings.quickApps.apps.at(-1).path,'C:\\Fixture\\New.exe');
+    assert.deepEqual({...runtime.ports.settings,quickApps:settingsBefore.quickApps},settingsBefore);
+    cases.push({path:'actual boot bridge rejects a normalized duplicate inside the transaction; unique add touches only quickApps'});
+  }
   console.log(JSON.stringify({passed:cases.length}));
 } finally {
   await browser?.close();
