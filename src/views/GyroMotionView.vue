@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { captureKeyFeedbackPopupActivation, feedbackOnSwitch, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackPopupActivation, feedbackOnSwitch, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 // [AI:USER:GYRO] 开启→按当前全局预设使用体感；关闭→停止体感效果；预设修改保存到全局输入设置。
 // 体感开关与“虚拟手柄联动”是不同选择；未识别来源不能当作已开启，校准未确认不能当作已保存。
 // 切页不代表关闭，用户关闭后旧请求不能重新开启；输入来源/输出支持查总库与现有实现，不按设备名称猜测。
@@ -250,6 +250,11 @@ const aimingSightsMultiplier = ref(0.3);
 const aimingSightsTrigger = ref('');
 const autoCalibrate = ref(true);
 const advancedOpen = ref(false);
+function toggleAdvanced(event: MouseEvent): void {
+  const accepted = captureKeyFeedbackAction(event);
+  advancedOpen.value = !advancedOpen.value;
+  accepted?.();
+}
 const loaded = ref(false);
 const sampleSequence = ref<number | null>(null);
 const sampleTimestamp = ref<string | null>(null);
@@ -1523,7 +1528,7 @@ async function detectMotionSources(event: MouseEvent): Promise<void> {
     <section class="card">
       <div class="advanced-head">
         <h3 class="card-title"><InlineIcon name="settings" /> 高级</h3>
-        <button type="button" class="expand" :aria-expanded="advancedOpen" data-gp-row="15" data-gp-col="0" @click="advancedOpen = !advancedOpen">
+        <button type="button" class="expand" :aria-expanded="advancedOpen" data-gp-row="15" data-gp-col="0" data-key-feedback-own-cue @click="toggleAdvanced">
           {{ advancedOpen ? '收起' : '展开' }}
         </button>
       </div>

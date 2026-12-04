@@ -1855,6 +1855,40 @@ async function gyroCommandFeedback(page,input,expected){
   await ready(probe);
   assert.deepEqual(await sounds(),expected('DefaultOk'),'Only the expand command may sound after closing the diagnostic section');
 }
+async function gyroAdvancedDisclosureFeedback(page,input,expected){
+  const expand=page.locator('.gyro-integrated-page .advanced-head .expand');
+  const start=page.locator('.gyro-integrated-page .calib-btn[data-gp-row="16"]');
+  const auto=page.getByRole('switch',{name:'自动校准',exact:true});
+  const active=locator=>locator.evaluate(el=>el===document.activeElement);
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const requests=()=>page.evaluate(()=>({writes:window.__gyroPresetFixture.writes.length,
+    commands:window.__gyroCommandFixture.calls.length}));
+  const before=await requests();
+  await start.focus();
+  assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+  assert.equal(await active(expand),true);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.equal(await expand.getAttribute('aria-expanded'),'false');
+  assert.equal(await start.count(),0);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.equal(await expand.getAttribute('aria-expanded'),'true');
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.ok(await active(start)||await active(auto),'Down from the disclosure must enter its calibration row');
+  await clear();await expand.tap();
+  assert.equal(await expand.getAttribute('aria-expanded'),'false');
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Touch collapse must match A');
+  await clear();await expand.tap();
+  assert.equal(await expand.getAttribute('aria-expanded'),'true');
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Touch expansion must match A');
+  await expand.focus();
+  assert.deepEqual(await input('confirm',[2,2,9]),[],'An old A cannot claim the new power scope');
+  assert.equal(await expand.getAttribute('aria-expanded'),'false');
+  await expand.evaluate(el=>el.click());
+  assert.equal(await expand.getAttribute('aria-expanded'),'true');
+  assert.deepEqual(await sounds(),[],'A programmatic expansion must not play a cue');
+  assert.deepEqual(await requests(),before,'Disclosure must not write settings or run a diagnostic');
+}
 async function gyroSwitchFeedback(page,input,expected){
   const powerButton=page.locator('.gyro-power-btn:not(.link)');
   const link=page.locator('.gyro-power-btn.link');
@@ -5264,6 +5298,7 @@ try{
         await gyroDropdownFeedback(page,input,expected);
         await gyroSwitchFeedback(page,input,expected);
         await gyroCommandFeedback(page,input,expected);
+        await gyroAdvancedDisclosureFeedback(page,input,expected);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
         cases.push(name);
