@@ -90,12 +90,14 @@ inline bool awaitForeground(Mode m,const Context& c){
  return m!=Mode::Off&&c.foregroundPending&&c.exclusiveInput>=0&&!c.virtualController&&!c.steam&&!c.ymcc&&c.powerReady&&
   !c.physicalDeck&&c.desktopDeckKnown&&!c.game&&!c.gameRunning&&!c.emulator&&!c.gameLibrary;
 }
-// A shared positive game observation does not depend on the foreground HWND.
-// Retain its OFF authority, not stale foreground evidence or a different owner.
+inline bool hasConfirmedGameRelease(const Context& c){
+ return (c.gameRunning||(c.game&&c.identityKnown))&&c.powerReady&&!c.steam&&!c.ymcc&&!c.physicalDeck&&
+  !c.virtualController&&!c.virtualStopPending;
+}
+// Both observations must still prove a game, but not the same HWND.
 inline bool sameConfirmedGameRelease(const Context& before,const Context& now){
- const auto owns=[](const Context& c){return c.gameRunning&&c.powerReady&&!c.steam&&!c.ymcc&&!c.physicalDeck&&
-  !c.virtualController&&!c.virtualStopPending;};
- return owns(before)&&owns(now)&&before.desktopOnly==now.desktopOnly&&before.exclusiveDesktop==now.exclusiveDesktop&&
+ return hasConfirmedGameRelease(before)&&hasConfirmedGameRelease(now)&&
+  before.desktopOnly==now.desktopOnly&&before.exclusiveDesktop==now.exclusiveDesktop&&
   before.desktopBoundary==now.desktopBoundary&&before.desktopSafety==now.desktopSafety&&
   before.desktopDeckKnown==now.desktopDeckKnown&&before.desktopDeckToken==now.desktopDeckToken&&
   before.desktopInventory==now.desktopInventory&&before.exclusiveInput==now.exclusiveInput&&before.exclusiveSource==now.exclusiveSource;
@@ -200,6 +202,7 @@ class Runtime {
  Deps deps;std::mutex mx;std::condition_variable cv;std::thread worker;
  std::shared_ptr<RequestGuard> requestGuard;
  std::atomic<bool> stopping{false};std::atomic<Mode> selected{Mode::Off};std::atomic<std::uint64_t> revision{1};
+ std::atomic<std::uint64_t> focusRevision{1};
  std::atomic<std::uint64_t> backendEpoch{1};
  std::atomic<bool> forced{false};bool dirty=true,sample=false;std::uint64_t settled=0,sequence=0,lastPublicationRevision=0;Json last=Json::object(),history=Json::array();
  static std::uint64_t wall(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();}
@@ -237,8 +240,8 @@ class Runtime {
    if(deps.desktopSample)deps.desktopSample();
    if(sampleOnly)continue;
    std::shared_ptr<RequestGuard> guard;
-   std::uint64_t rev;Mode m;
-   {std::lock_guard lock(mx);guard=requestGuard;rev=revision.load();m=selected.load();
+   std::uint64_t rev,focusRev;Mode m;
+   {std::lock_guard lock(mx);guard=requestGuard;rev=revision.load();focusRev=focusRevision.load();m=selected.load();
    }
    const auto context=deps.observe();
    // Virtual revocation is independent of an expired mouse-enable request.
@@ -319,6 +322,8 @@ class Runtime {
    first=false;focusRetry=false;previous=context;priorMode=m;
    // Only enable after the same desktop identity remains stable. Off is immediate.
    const auto d=decide(m,context);
+   const auto focusFence=m==Mode::Off||(!d.on&&hasConfirmedGameRelease(context))?0:focusRev;
+   const auto focusFresh=[&]{return !focusFence||focusRevision.load()==focusFence;};
    const auto expired=[&](Json result=Json::object()){
     guard->expired.store(true);clearRelease();clearMigration();confirmedState=Json::object();
     if(context.exclusiveDesktop&&(context.exclusiveInput>0||exclusiveProviderStopping(context.exclusiveInput))){
@@ -329,13 +334,13 @@ class Runtime {
     result["backendReadbackFresh"]=observed;if(!observed)result.erase("backendObservedAt");
     result["ok"]=false;result["reason"]="boot_request_expired";result["superseded"]=true;
     result["error"]="开机鼠标所属配置已变化，旧请求已停止。";
-    publish(std::move(result),m,context,rev,d,backendEpoch.load(),observed);
+    publish(std::move(result),m,context,rev,d,backendEpoch.load(),observed,focusFence);
    };
    if(guard&&!guard->valid()){expired();continue;}
    // Window and diagnostic changes do not require another provider command
    // when the admitted ON/OFF decision and provider are unchanged.
    const auto focusCurrent=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m&&
-       backendEpoch.load()==confirmedStateEpoch;};
+       focusFresh()&&backendEpoch.load()==confirmedStateEpoch;};
    bool retain=false,rebound=false;
    if(!refresh&&!context.steam&&!confirmedState.empty()&&
       confirmedState.value("desktopVirtualBlocked",false)==context.virtualController){
@@ -357,13 +362,13 @@ class Runtime {
      if(!retained.value("on",false))retained.erase("backendObservedAt");
      retained["on"]=true;retained["ymccOn"]=true;retained["reason"]="backend_started";
     }
-    if(!publish(retained,m,context,rev,d,confirmedStateEpoch,false)){first=true;wake();}
+    if(!publish(retained,m,context,rev,d,confirmedStateEpoch,false,focusFence)){first=true;wake();}
     else if(rebound)confirmedState=std::move(retained);
     continue;
    }
    confirmedState=Json::object();
-   if(d.on&&m!=Mode::Off){std::unique_lock lock(mx);if(cv.wait_for(lock,std::chrono::milliseconds(180),[&]{return stopping.load()||revision.load()!=rev;})){first=true;continue;}}
-   const auto revisionCurrent=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m;};
+   if(d.on&&m!=Mode::Off){std::unique_lock lock(mx);if(cv.wait_for(lock,std::chrono::milliseconds(180),[&]{return stopping.load()||revision.load()!=rev||!focusFresh();})){first=true;continue;}}
+   const auto revisionCurrent=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m&&focusFresh();};
    bool explicitOffFocusChanged=false;
    const auto current=[&](Context* latest=nullptr){
     if(!revisionCurrent())return false;
@@ -399,7 +404,7 @@ class Runtime {
    // A no-op did not start a process. Keep the previous Auto owner only until
    // the next context decides; an explicit mode change still revokes normally.
    if(d.on&&!stillCurrent&&!result.value("desktopInputPending",false)&&!(unchangedJoy&&selected.load()==Mode::Auto)){
-    try{const auto withdrawn=deps.release();if(!withdrawn.value("ok",false)){result=withdrawn;result["ok"]=false;result["reason"]="stale_enable_cleanup_failed";publish(result,m,context,rev,d,readEpoch);}}catch(...){}
+    try{const auto withdrawn=deps.release();if(!withdrawn.value("ok",false)){result=withdrawn;result["ok"]=false;result["reason"]="stale_enable_cleanup_failed";publish(result,m,context,rev,d,readEpoch,true,focusFence);}}catch(...){}
     previous={};first=true;wake();continue;
    }
    if(!stillCurrent){first=true;wake();continue;}
@@ -409,7 +414,7 @@ class Runtime {
      result.value("backend",std::string{})=="ymcc"&&result.value("reason",std::string{})=="legacy_mouse_retirement_failed"&&
      migrationRetries<LegacyRetirementRetryLimit;
    const auto completedAt=retryRelease||retryMigration?retryNow():std::chrono::steady_clock::time_point{};
-   const auto publishedEpoch=publish(result,m,latest,rev,d,readEpoch);
+   const auto publishedEpoch=publish(result,m,latest,rev,d,readEpoch,true,focusFence);
    if(!publishedEpoch){first=true;wake();continue;}
    // An OFF receipt while waiting for desktop ownership is not a completed
    // guarded enable. Revalidate that request when the async proof arrives.
@@ -431,7 +436,8 @@ class Runtime {
    }}
   }
  }
- std::uint64_t publish(Json result,Mode m,const Context& context,std::uint64_t rev,const Decision& d,std::uint64_t expectedEpoch,bool fresh=true){
+ std::uint64_t publish(Json result,Mode m,const Context& context,std::uint64_t rev,const Decision& d,std::uint64_t expectedEpoch,
+                       bool fresh,std::uint64_t expectedFocus){
   if(fresh){result["backendReadbackFresh"]=true;result["backendObservedAt"]=wall();}
   result["mode"]=name(m);result["scene"]=d.scene;result["policyReason"]=d.reason;result["requestedOn"]=d.on;result["foregroundPid"]=context.pid;
   result["foregroundCreated"]=std::to_string(context.created);result["foregroundWindow"]=std::to_string(context.window);result["pending"]=false;
@@ -443,7 +449,7 @@ class Runtime {
   if(context.steam){result["provider"]="steam";result["controlAllowed"]=false;result["stateKnown"]=false;result["verification"]="unobserved";result["mappingVerified"]=false;}
   std::uint64_t publishedEpoch=0;
   {std::lock_guard lock(mx);if(backendEpoch.load()!=expectedEpoch)return 0;
-   if(revision.load()!=rev||selected.load()!=m)return 0;
+   if(revision.load()!=rev||selected.load()!=m||(expectedFocus&&focusRevision.load()!=expectedFocus))return 0;
    if(fresh)backendEpoch.fetch_add(1);publishedEpoch=backendEpoch.load();result["sequence"]=++sequence;last=result;lastPublicationRevision=rev;settled=rev;history.push_back({{"at",result["observedAt"]},{"mode",name(m)},{"scene",d.scene},{"reason",d.reason},{"ok",result.value("ok",false)},{"on",result.value("on",false)},{"sequence",sequence}});if(history.size()>64)history.erase(history.begin());cv.notify_all();}
   if(deps.publish)deps.publish(result);
   return publishedEpoch;
@@ -453,7 +459,10 @@ public:
  void start(Deps value,Mode initial){if(worker.joinable())return;deps=std::move(value);selected.store(initial);stopping.store(false);worker=std::thread([this]{run();});}
  void wake(){revision.fetch_add(1);{std::lock_guard lock(mx);dirty=true;}cv.notify_all();}
  void desktopProviderAvailable(){{std::lock_guard lock(mx);dirty=true;}cv.notify_all();}
- void foregroundChanged(){if(current()==Mode::Off)desktopProviderAvailable();else wake();}
+ void foregroundChanged(){
+  {std::lock_guard lock(mx);focusRevision.fetch_add(1);dirty=true;}
+  cv.notify_all();
+ }
  void desktopSampleReady(){ {std::lock_guard lock(mx);sample=true;}cv.notify_all(); }
  // Admission is short and can share the settings transaction; waiting never
  // holds that external lock or delays a newer mode request.

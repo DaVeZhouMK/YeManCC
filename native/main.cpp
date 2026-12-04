@@ -72621,7 +72621,7 @@ static ymcc::mousePolicy::Context desktopMouseObserveIdentity(std::uint64_t epoc
         }
         g_desktopMouseFocusIdentity.store(std::make_shared<const DesktopMouseFocusIdentity>(
             DesktopMouseFocusIdentity{epoch,boundary,window,pid,desktopOnly,mode,std::move(context)}),std::memory_order_release);
-    },[]{g_mousePolicy.wake();});
+    },[]{g_mousePolicy.foregroundChanged();});
     return pending;
 }
 

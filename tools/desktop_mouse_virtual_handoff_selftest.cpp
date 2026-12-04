@@ -383,6 +383,57 @@ static void testAutoForeground(bool joy,bool exclusive=true){
         "confirmed game overrides pending foreground immediately for either backend");
     worker.stop();
 }
+static void testFocusEventStillFencesEnable(){
+    Context desktop;desktop.window=1;desktop.identityKnown=desktop.classificationKnown=desktop.desktop=true;
+    std::atomic<unsigned> attempts{0},starts{0},rejected{0};
+    Runtime worker;
+    Deps deps;
+    deps.observe=[&]{return desktop;};
+    deps.apply=[&](bool on,const auto& valid){
+        if(on&&++attempts==1)worker.foregroundChanged();
+        const bool ok=valid();
+        if(on){if(ok)++starts;else ++rejected;}
+        return Json{{"ok",ok},{"on",on&&ok},{"stateKnown",true},{"controlAllowed",true},{"backend","joyxoff"}};
+    };
+    deps.release=[] {return Json{{"ok",true},{"on",false},{"stateKnown",true},{"controlAllowed",true}};};
+    worker.start(std::move(deps),Mode::Auto);
+    need(until([&]{return worker.state().value("on",false);})&&rejected==1&&starts==1&&attempts==2,
+        "only the replacement enable can run after a focus event with identical context fields");
+}
+static void testConfirmedGameDuringFocusChurn(bool joy,bool sharedGame){
+    Context desktop;desktop.desktopOnly=!joy;desktop.exclusiveDesktop=true;desktop.exclusiveInput=2;
+    desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.classificationKnown=desktop.desktop=true;
+    desktop.rulesEpoch=desktop.desktopSafety=desktop.desktopBoundary=1;
+    std::atomic<bool> game{false},active{false};
+    std::atomic<unsigned> reads{0},starts{0},stops{0};
+    Runtime worker;
+    Deps deps;
+    deps.observe=[&]{
+        auto context=desktop;
+        if(game){
+            const auto read=++reads;
+            context.window=100+read;context.desktopFocusEpoch=read;
+            context.gameRunning=sharedGame;context.game=!sharedGame;context.desktop=false;
+            if(read<=4)worker.foregroundChanged();
+        }
+        return context;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        const bool ok=valid();
+        if(ok){active=on;if(on)++starts;else ++stops;}
+        return Json{{"ok",ok},{"on",active.load()},{"stateKnown",true},{"controlAllowed",true},
+            {"provider","ymcc"},{"backend",joy?"joyxoff":"ymcc"}};
+    };
+    deps.retainConfirmedState=[](const Json&){return true;};
+    worker.start(std::move(deps),Mode::Auto);
+    need(until([&]{return worker.state().value("on",false);})&&starts==1,"desktop is active before confirmed game focus churn");
+    game=true;worker.foregroundChanged();
+    need(until([&]{return worker.state().value("scene",std::string{})=="game";})&&stops==1&&!active,
+        "confirmed game release survives a change of its foreground window");
+    game=false;worker.foregroundChanged();
+    need(until([&]{return worker.state().value("on",false);})&&starts==2,
+        "ordinary desktop resumes after confirmed game release");
+}
 static void testExplicitOffDuringFocusChurn(bool joy){
     Context base;base.desktopOnly=!joy;base.exclusiveDesktop=true;base.exclusiveInput=2;
     base.window=1;base.pid=2;base.created=3;base.identityKnown=base.classificationKnown=base.desktop=true;
@@ -659,6 +710,8 @@ int main(){try{
     testLiveFilterReadback();
     testDesktopProofDeadline();testRenewalRouting(false);testRenewalRouting(true);
     testDesktopProviderGameBoundary();
+    testFocusEventStillFencesEnable();
+    for(bool joy:{false,true})for(bool tracked:{false,true})testConfirmedGameDuringFocusChurn(joy,tracked);
     testExplicitOffDuringFocusChurn(false);testExplicitOffDuringFocusChurn(true);
     testAutoForeground(false);testAutoForeground(true);testAutoForeground(true,false);
     std::cout<<json{{"status","PASS"},{"checks",checks},{"hardware","NOT_TOUCHED"}}.dump()<<'\n';return 0;
