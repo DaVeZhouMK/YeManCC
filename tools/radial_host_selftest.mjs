@@ -305,9 +305,14 @@ const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);re
     assert.equal(isClosed(current),false);
     if(post){const group=monitor?'monitor.templates':'steam.controls',selected=monitor?newTemplate:'bigpicture';
      assert.equal(frame().utilities[group].selected,selected,'current wheel must observe the submitted operation without replay');}
-    const successor=monitor?selectUtility('monitor.templates',post?oldTemplate:newTemplate):steam?selectUtility('steam.controls','stop'):selectPerf(18);
+    const monitorChoice=post?oldTemplate:newTemplate,monitorRevision=monitor?frame().utilities['monitor.templates'].sourceRevision:undefined;
+    const successor=monitor?selectUtility('monitor.templates',monitorChoice):steam?selectUtility('steam.controls','stop'):selectPerf(18);
     await until(()=>getResult(successor));assert.equal(getResult(successor).ok,true,getResult(successor).message);
-    if(monitor)assert.equal(getResult(successor).feedbackProof,'monitor-template-saved');
+    if(monitor){const receipt=getResult(successor);
+     assert.equal(receipt.feedbackProof,'monitor-template-saved');assert.equal(receipt.itemId,'utility-monitor');
+     assert.equal(receipt.utilityChoice,monitorChoice);assert.equal(receipt.utilityRevision,monitorRevision);
+     assert.equal(getResult(old)?.utilityRevision,undefined,'retired monitor selection does not carry audio authority');
+    }
     held.resolve();emit('power.lifecycleChanged',prior);await sleepFlush();
     const expectedCalls=monitor?(post?['template:'+newTemplate,'template:'+oldTemplate]:['template:'+newTemplate]):steam?(post?['bigpicture:123','stop:123']:['stop:123']):[];
     assert.deepEqual(state.utility.calls.slice(before),expectedCalls);
@@ -613,8 +618,9 @@ try{
  const afterOff=state.input.calls.length;result=await intent('gyro',{inputField:'gyroPreset',inputValue:'fps',inputRevision:inputFrame().sourceRevision});check(!result.outcome.ok&&state.input.calls.length===afterOff);
  result=await intent('virtualPad',{inputField:'padPersona',inputValue:'disabled',inputRevision:inputFrame().sourceRevision});check(result.outcome.ok&&!state.input.raw.outputTarget.buttonMappingEnabled);
  const utilityFrame=group=>state.results.filter(r=>r.wheelId===owner.wheelId&&r.result.utilities).at(-1)?.result.utilities[group]??state.calls.filter(c=>c.cmd==='radial.frame'&&c.args.wheelId===owner.wheelId).at(-1)?.args.frame.utilities[group];
- result=await intent('utility-monitor',{utilityChoice:'B',utilityRevision:'stale'});check(!result.outcome.ok&&state.utility.calls.length===0);
+ result=await intent('utility-monitor',{utilityChoice:'B',utilityRevision:'stale'});check(!result.outcome.ok&&!result.outcome.feedbackProof&&result.outcome.utilityRevision===undefined&&state.utility.calls.length===0);
  result=await intent('utility-monitor',{utilityChoice:'B',utilityRevision:utilityFrame('monitor.templates').sourceRevision});check(result.outcome.ok&&result.outcome.saved&&!result.outcome.applied&&result.outcome.proof==='settings-commit'&&result.outcome.feedbackProof==='monitor-template-saved');check(state.utility.monitor.ymccTemplate==='B'&&!state.utility.monitor.enabled);
+ check(result.outcome.itemId===result.body.itemId&&result.outcome.utilityChoice===result.body.utilityChoice&&result.outcome.utilityRevision===result.body.utilityRevision);
  const utilityCount=state.utility.calls.length;emit('radial.intent',{...owner,intent:result.body});await new Promise(r=>setTimeout(r,5));check(state.utility.calls.length===utilityCount);
  result=await intent('utility-monitor',{utilityChoice:'stop',utilityRevision:utilityFrame('monitor.templates').sourceRevision});check(!result.outcome.ok&&state.utility.calls.length===utilityCount);
  result=await intent('utility-steam',{utilityChoice:'bigpicture',utilityRevision:utilityFrame('steam.controls').sourceRevision});check(result.outcome.ok&&result.outcome.applied&&state.utility.calls.includes('bigpicture:123'));

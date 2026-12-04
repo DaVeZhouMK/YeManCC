@@ -195,8 +195,10 @@ export function startRadialHost(router:Router){
         }:undefined;
         refreshRetiredAction=()=>{if(signal.aborted)void refreshUtility(s,group);};
         try{const outcome=await utilityActions.apply(group,{choice:v.utilityChoice,sourceRevision:v.utilityRevision},{generation:s.powerGeneration,checkpoint:()=>utilityCheckpoint(s,expiresAt),readPower:actionPower,checkAdmission,observe,onSteamDispatched});
-          if(session!==s)return;s.utilities[group]=outcome.frame;await result(true,outcome.notice,{utilities:s.utilities,saved:outcome.saved,applied:outcome.applied,pending:outcome.pending,proof:outcome.proof,
-            ...(outcome.feedbackProof&&actionAdmitted()?{feedbackProof:outcome.feedbackProof}:{})});return;
+          if(session!==s)return;s.utilities[group]=outcome.frame;
+          const monitorFeedback=group==='monitor.templates'&&outcome.feedbackProof==='monitor-template-saved'&&actionAdmitted()
+            ?{feedbackProof:outcome.feedbackProof,itemId:item.id,utilityChoice:v.utilityChoice,utilityRevision:v.utilityRevision}:{};
+          await result(true,outcome.notice,{utilities:s.utilities,saved:outcome.saved,applied:outcome.applied,pending:outcome.pending,proof:outcome.proof,...monitorFeedback});return;
         }catch(error){if(session===s&&!signal.aborted){const next=await utilityActions.read(group,()=>utilityCheckpoint(s),false,observe).catch(()=>({...emptyRadialUtilities()[group],notice:(error as Error).message}));
           if(session===s&&!signal.aborted)s.utilities[group]=next;}throw error;}
       }

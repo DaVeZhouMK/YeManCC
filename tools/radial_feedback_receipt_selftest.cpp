@@ -15,6 +15,14 @@ struct OverlayTestAccess {
   Json intent={{"requestId",id},{"expiresAt",o.unixMilliseconds()+5000}};intent[field]=choice;
   o.rememberFeedbackRequest(*o.current,intent);
  }
+ static void armMonitor(Overlay& o,const char* request,const char* item="monitor-secondary",int revision=12,bool enabled=true){
+  o.current->payload={{"settings",{{"revision",12},{"pages",Json::array({
+   {{"items",Json::array({{{"id","other"},{"action","windows.thisPc"},{"enabled",true}}})}},
+   {{"items",Json::array({{{"id","monitor-secondary"},{"action","monitor.templates"},{"enabled",enabled}}})}}
+  })}}}};
+  o.rememberFeedbackRequest(*o.current,{{"requestId",request},{"expiresAt",o.unixMilliseconds()+5000},
+   {"itemId",item},{"revision",revision},{"utilityChoice","B"},{"utilityRevision","monitor-source"}});
+ }
  static void expire(Overlay& o){o.current->feedbackExpiresAt=o.unixMilliseconds()-1;}
  static void dismiss(Overlay& o){o.current->closing=true;}
  struct PadFixture {
@@ -157,8 +165,38 @@ int main(){
   verify("gyroOn","input-gyro-on-saved",true,false,"settings-commit",L"ToggleOn");
   verify("gyroOff","input-gyro-off-saved",true,false,"settings-commit",L"ToggleOff");
   verify("wrongInputProof","input-gyro-off-saved",true,false,"write-ack",L"");
-  verify("monitorTemplate","monitor-template-saved",true,false,"settings-commit",L"InnerTabs");
-  verify("monitorReplaced","monitor-template-saved",true,false,"superseded",L"");
+  const auto monitorSaved=[](const char* id){return Json{{"requestId",id},{"ok",true},{"saved",true},
+   {"proof","settings-commit"},{"feedbackProof","monitor-template-saved"},{"itemId","monitor-secondary"},
+   {"utilityChoice","B"},{"utilityRevision","monitor-source"}};};
+  const int priorMonitor=cues;
+  OverlayTestAccess::arm(o,"unrelatedMonitor");
+  check(o.result(2,"second",monitorSaved("unrelatedMonitor"))&&cues==priorMonitor,"A monitor proof cannot borrow an unrelated pending request");
+  for(const auto* key:{"itemId","utilityChoice","utilityRevision"}){
+   for(const bool omit:{true,false}){
+    OverlayTestAccess::armMonitor(o,key);
+    auto mismatched=monitorSaved(key);
+    if(omit)mismatched.erase(key);else mismatched[key]="different";
+    check(o.result(2,"second",mismatched)&&o.result(2,"second",monitorSaved(key))&&cues==priorMonitor,key);
+   }
+  }
+  OverlayTestAccess::armMonitor(o,"wrongChoiceB");
+  auto wrongChoice=monitorSaved("wrongChoiceB");wrongChoice["utilityChoice"]="A";
+  check(o.result(2,"second",wrongChoice)&&cues==priorMonitor,"A different valid target is not the requested target");
+  OverlayTestAccess::armMonitor(o,"wrongAction","other");
+  auto wrongAction=monitorSaved("wrongAction");wrongAction["itemId"]="other";
+  check(o.result(2,"second",wrongAction)&&cues==priorMonitor,"An A/B shaped intent on a different action has no monitor authority");
+  OverlayTestAccess::armMonitor(o,"monitorDisabled","monitor-secondary",12,false);
+  check(o.result(2,"second",monitorSaved("monitorDisabled"))&&cues==priorMonitor,"Disabled monitor item is silent");
+  OverlayTestAccess::armMonitor(o,"oldMonitorModel","monitor-secondary",11);
+  check(o.result(2,"second",monitorSaved("oldMonitorModel"))&&cues==priorMonitor,"Old wheel settings revision cannot authorize a monitor cue");
+  OverlayTestAccess::armMonitor(o,"monitorReplaced");
+  auto replaced=monitorSaved("monitorReplaced");replaced["proof"]="superseded";
+  check(o.result(2,"second",replaced)&&cues==priorMonitor,"A superseded monitor commit stays silent");
+  OverlayTestAccess::armMonitor(o,"wrongMonitorCue");
+  check(o.result(2,"second",result("wrongMonitorCue"))&&cues==priorMonitor,"A monitor intent cannot produce a Windows confirmation");
+  OverlayTestAccess::armMonitor(o,"monitorTemplate");
+  check(o.result(2,"second",monitorSaved("monitorTemplate"))&&o.result(2,"second",monitorSaved("monitorTemplate"))&&
+   cues==priorMonitor+1&&lastCue==L"InnerTabs","Exactly one genuine monitor receipt on a customized wheel page");
   const auto steam=[](const char* id,const char* choice){return Json{{"requestId",id},{"ok",true},{"feedbackOnly",true},{"proof","steam-shell-dispatch"},{"feedbackProof","steam-command-dispatched"},{"utilityChoice",choice}};};
   for(const auto* choice:{"start","bigpicture","stop"}){
    const int before=cues;OverlayTestAccess::armChoice(o,choice,"utilityChoice",choice);

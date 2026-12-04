@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 namespace ymcc::radial {
 using Json=nlohmann::json;
@@ -29,11 +30,13 @@ class Overlay {
 #endif
  static constexpr UINT expireTimer=0x5952,transitionTimer=0x5953,closeMessage=WM_APP+194;
  static constexpr unsigned enterMs=240,exitMs=200,exitFallbackMs=350;
+ struct MonitorFeedback {std::string itemId,choice,sourceRevision;};
  struct State {
   Overlay* owner=nullptr;HWND window=nullptr,inputWindow=nullptr;int id=0;std::string nonce,url;
   bool ready=false,closed=false,closing=false,neutral=false;ULONGLONG deadline=0,lastPad=0;WORD previous=0;
   bool feedbackPresented=false,feedbackRegions=false,feedbackOpened=false;std::size_t feedbackPage=0;
   std::string feedbackRequest,feedbackChoice;std::int64_t feedbackExpiresAt=0;bool feedbackAwaitingFanRelease=false;
+  std::optional<MonitorFeedback> feedbackMonitor;
   TouchFeedback touchFeedback;WORD direction=0;ULONGLONG directionStarted=0;
   enum class Control {Stick,Navigation,Pointer};Control control=Control::Stick;
   float previousX=0,previousY=0,claimX=0,claimY=0;bool stickWasNeutral=true;Json payload;RECT rect{};double scale=1;
@@ -53,6 +56,20 @@ class Overlay {
  static std::int64_t unixMilliseconds(){
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
  }
+ static bool monitorFeedbackItem(const Json& frame,const Json& id,const Json& revision){
+  const auto settings=frame.find("settings");if(settings==frame.end()||!settings->is_object())return false;
+  const auto pages=settings->find("pages"),currentRevision=settings->find("revision");
+  if(pages==settings->end()||!pages->is_array()||currentRevision==settings->end()||*currentRevision!=revision)return false;
+  for(const auto& page:*pages){
+   const auto items=page.find("items");if(items==page.end()||!items->is_array())continue;
+   for(const auto& item:*items){
+    const auto itemId=item.find("id");if(itemId==item.end()||*itemId!=id)continue;
+    const auto action=item.find("action"),enabled=item.find("enabled");
+    return action!=item.end()&&*action=="monitor.templates"&&enabled!=item.end()&&*enabled==true;
+   }
+  }
+  return false;
+ }
  static void rememberFeedbackRequest(State& s,const Json& intent){
   if(!s.feedbackOpened)return;
   const auto id=intent.find("requestId"),expiry=intent.find("expiresAt");
@@ -61,9 +78,16 @@ class Overlay {
   const auto now=unixMilliseconds();
   if(request.empty()||request.size()>100||expires<=now||expires>now+5500)return;
   s.feedbackRequest=request;s.feedbackExpiresAt=expires;
-  s.feedbackChoice.clear();s.feedbackAwaitingFanRelease=false;
+  s.feedbackChoice.clear();s.feedbackAwaitingFanRelease=false;s.feedbackMonitor.reset();
   const auto fan=intent.find("fanChoice"),utility=intent.find("utilityChoice");
-  if(fan!=intent.end()&&*fan=="off")s.feedbackChoice="off";
+  if(utility!=intent.end()&&(*utility=="A"||*utility=="B")){
+   const auto item=intent.find("itemId"),revision=intent.find("revision"),source=intent.find("utilityRevision");
+   if(item==intent.end()||!item->is_string()||revision==intent.end()||!revision->is_number_integer()||
+      source==intent.end()||!source->is_string()||source->get_ref<const std::string&>().empty()||
+      !monitorFeedbackItem(s.payload,*item,*revision))s.feedbackRequest.clear();
+   else s.feedbackMonitor.emplace(MonitorFeedback{item->get<std::string>(),utility->get<std::string>(),source->get<std::string>()});
+  }
+  else if(fan!=intent.end()&&*fan=="off")s.feedbackChoice="off";
   else if(utility!=intent.end()&&(*utility=="start"||*utility=="bigpicture"||*utility=="stop"))
    s.feedbackChoice=utility->get_ref<const std::string&>();
  }
@@ -209,12 +233,18 @@ public:
     s->feedbackAwaitingFanRelease=true;send(s,"radial.result",result);return true;
    }
    s->feedbackRequest.clear();
+   auto monitor=std::move(s->feedbackMonitor);s->feedbackMonitor.reset();
    // Explicit receipts from the main Host, never a generic OK or a renderer cue.
    const auto proof=result.find("feedbackProof");
    if(valid&&proof!=result.end()&&config.keyFeedback){
-    if(*proof=="windows-accepted"||(*proof=="tdp-write-ack"&&fieldIs("applied",true)&&fieldIs("proof","write-ack")))config.keyFeedback(L"DefaultOk");
+    if(monitor){
+     if(*proof=="monitor-template-saved"&&fieldIs("saved",true)&&fieldIs("proof","settings-commit")&&
+        fieldIs("itemId",monitor->itemId)&&fieldIs("utilityChoice",monitor->choice)&&fieldIs("utilityRevision",monitor->sourceRevision))
+      config.keyFeedback(L"InnerTabs");
+    }
+    else if(*proof=="windows-accepted"||(*proof=="tdp-write-ack"&&fieldIs("applied",true)&&fieldIs("proof","write-ack")))config.keyFeedback(L"DefaultOk");
     else if(fieldIs("saved",true)&&fieldIs("proof","settings-commit")){
-     if(*proof=="performance-mode-saved"||*proof=="monitor-template-saved")config.keyFeedback(L"InnerTabs");
+     if(*proof=="performance-mode-saved")config.keyFeedback(L"InnerTabs");
      else if(*proof=="performance-switch-on-saved"||*proof=="input-gyro-on-saved")config.keyFeedback(L"ToggleOn");
      else if(*proof=="performance-switch-off-saved"||*proof=="input-gyro-off-saved")config.keyFeedback(L"ToggleOff");
      else if(*proof=="fan-preset-saved"||*proof=="input-choice-saved")config.keyFeedback(L"DefaultOk");
