@@ -65,6 +65,11 @@ struct NativeDesktopMouseRequest {
     // Stopping (failed input) and yielding (normal handoff) both withhold return until stop.
     mutable std::atomic<int> input{0};
     mutable std::atomic<bool> topologyDirty{false}; // device notice -> lifecycle owner
+    mutable std::atomic<uint64_t> topologyNotice{0},topologyChecked{0};
+    bool startupTopologyReady() const noexcept {
+        const auto checked=topologyChecked.load(std::memory_order_acquire);
+        return checked==topologyNotice.load(std::memory_order_acquire);
+    }
     mutable uint64_t missingSince=0; // canonical sampler only
     mutable bool sourceRetrySpent=false; // native lease lock
 };
@@ -645,8 +650,9 @@ static void nativeDesktopMouseSetRequest(std::shared_ptr<const NativeDesktopMous
 }
 static void nativeDesktopMouseNoteTopologyChange() noexcept {
     const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
-    if(!request || request->input.load(std::memory_order_acquire)<0 ||
-        request->topologyDirty.exchange(true,std::memory_order_acq_rel))return;
+    if(!request || request->input.load(std::memory_order_acquire)<0)return;
+    request->topologyNotice.fetch_add(1,std::memory_order_acq_rel);
+    if(request->topologyDirty.exchange(true,std::memory_order_acq_rel))return;
     try{msiNativeForegroundQueue();}catch(const std::bad_alloc&){
         request->topologyDirty.store(false,std::memory_order_release);
     }
@@ -2395,11 +2401,13 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
         nativeDesktopMouseRequestCurrent(*request) && nativeDesktopMouseRequestMatches(*request) &&
         msiNativeForegroundLeaseCurrent();};
     const char* failure=nullptr;
+    uint64_t notice=0;
     for(unsigned pass=0;pass<2;++pass){
         if(!current()){failure="desktop-refresh-owner-retired";break;}
         // Spend only notices older than this snapshot. Clearing after the
         // snapshot could erase the sole wake for a concurrent filter change.
         request->topologyDirty.exchange(false,std::memory_order_acq_rel);
+        notice=request->topologyNotice.load(std::memory_order_acquire);
         failure=nativeDesktopMouseVisibilityFailureLocked(*request,true);
         if(failure)break;
         auto leaf=nativeDesktopMouseNewLeafLocked();
@@ -2408,7 +2416,8 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
             lease.gameSourceCandidate=std::move(*leaf);
             failure="desktop-refresh-new-game-interface";
         }
-        if(failure || !request->topologyDirty.load(std::memory_order_acquire))break;
+        if(failure || (notice==request->topologyNotice.load(std::memory_order_acquire) &&
+                       !request->topologyDirty.load(std::memory_order_acquire)))break;
         if(pass==1)failure="desktop-refresh-topology-unstable";
     }
     if(!failure && !current())failure="desktop-refresh-owner-retired";
@@ -2417,6 +2426,7 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
         (void)msiNativeForegroundRestoreLocked(failure);
         return false;
     }
+    request->topologyChecked.store(notice,std::memory_order_release);
     request->refreshedAt.store(GetTickCount64(),std::memory_order_release);
     g_nativeDesktopMouseRefreshed.store(request,std::memory_order_release);
     return true;
@@ -2428,11 +2438,18 @@ static void nativeDesktopMouseRecheckTopologyLocked(bool suspendPending) {
     if(!request || suspendPending || !nativeDesktopMouseRequestMatches(*request) ||
        request->input.load(std::memory_order_acquire)<0 ||
        !request->topologyDirty.exchange(false,std::memory_order_acq_rel))return;
+    const auto notice=request->topologyNotice.load(std::memory_order_acquire);
     auto leaf=nativeDesktopMouseNewLeafLocked();
     if(!msiNativeForegroundLeaseCurrent())return;
     const char* reason=!leaf?"desktop-topology-unverified":!leaf->empty()?"desktop-new-game-interface":
         nativeDesktopMouseVisibilityFailureLocked(*request,false);
-    if(!reason || !msiNativeForegroundLeaseCurrent())return;
+    if(!msiNativeForegroundLeaseCurrent())return;
+    if(!reason){
+        const auto previous=request->topologyChecked.exchange(notice,std::memory_order_acq_rel);
+        if(previous!=notice && request->input.load(std::memory_order_acquire)==NativeDesktopMouseRequest::kFresh &&
+           request->startupTopologyReady())nativeDesktopMouseInputChanged();
+        return;
+    }
     if(leaf&&!leaf->empty())lease.gameSourceCandidate=std::move(*leaf);
     try{msiNativeForegroundReceipt("desktop-topology-changed",reason);}catch(...){}
     (void)msiNativeForegroundRestoreLocked(reason,false,true);

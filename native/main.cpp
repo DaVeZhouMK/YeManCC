@@ -69949,7 +69949,8 @@ static int nativeDesktopMouseState() noexcept {
     if(ymcc::mousePolicy::exclusiveProviderStopping(input))return input;
     if(!nativeDesktopMouseRequestMatches(*request))return 1;
     if(!nativeDesktopMouseRequestCurrent(*request))return -1;
-    return (input==NativeDesktopMouseRequest::kFresh || input==NativeDesktopMouseRequest::kOutputClaimed) &&
+    return (input==NativeDesktopMouseRequest::kOutputClaimed ||
+            (input==NativeDesktopMouseRequest::kFresh && request->startupTopologyReady())) &&
         g_nativeDesktopMouseRefreshed.load(std::memory_order_acquire)==request?2:1;
 }
 
@@ -69960,6 +69961,10 @@ static bool nativeDesktopMouseClaimOutput() noexcept {
     const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
     if(!request || g_nativeDesktopMouseRefreshed.load(std::memory_order_acquire)!=request ||
        !nativeDesktopMouseRequestMatches(*request) || !nativeDesktopMouseRequestCurrent(*request))return false;
+    // A pending device recheck fences the first output only. A running provider
+    // keeps moving until the lifecycle owner actually proves loss of isolation.
+    if(request->input.load(std::memory_order_acquire)==NativeDesktopMouseRequest::kOutputClaimed)return true;
+    if(!request->startupTopologyReady())return false;
     int fresh=NativeDesktopMouseRequest::kFresh;
     return request->input.compare_exchange_strong(fresh,NativeDesktopMouseRequest::kOutputClaimed,std::memory_order_acq_rel) ||
         fresh==NativeDesktopMouseRequest::kOutputClaimed;

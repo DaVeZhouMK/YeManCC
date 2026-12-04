@@ -38,10 +38,13 @@ static Result set(const char*,bool on,void(*)()){
 static json mouseModeStateLocked(){return {{"on",ymccHeld.load()||joyRunning.load()},
     {"stateKnown",!g_desktopMouseTakeover.view().pending()}, {"controlAllowed",false}, {"backend","ymcc"}};}
 struct NativeDesktopMouseRequest {
+    static constexpr int kFresh=1;
     std::wstring reader;
     mutable std::atomic<int> input{0};
     mutable std::atomic<bool> topologyDirty{false};
+    mutable std::atomic<std::uint64_t> topologyNotice{0},topologyChecked{0};
     mutable std::atomic<std::uint64_t> refreshedAt{0};
+    bool startupTopologyReady() const noexcept {return topologyChecked.load()==topologyNotice.load();}
 };
 static struct {
     std::shared_ptr<const NativeDesktopMouseRequest> desktopMouse;
@@ -59,6 +62,9 @@ static bool snapshotOk=true,ownerCurrent=true,retireDuringSnapshot=false,topolog
 static unsigned lateNotices=0;
 static bool removePathAfterRead=false;
 static unsigned configReads=0,restoreCalls=0;
+static unsigned desktopProofWakes=0;
+static void nativeDesktopMouseInputChanged(){++desktopProofWakes;}
+static void noteTopology(const NativeDesktopMouseRequest& request){++request.topologyNotice;request.topologyDirty=true;}
 static std::string restoreReason,newLeaf;
 static std::optional<std::string> nativeDesktopMouseNewLeafLocked(){
     if(!topologyComplete)return std::nullopt;
@@ -69,7 +75,7 @@ static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest&){r
 static bool msiNativeForegroundLeaseCurrent(){return ownerCurrent;}
 static bool msiNativeForegroundSnapshot(HidHideVisibilitySnapshot& out){
     ++configReads;out=observedConfig;
-    if(lateNotices){--lateNotices;g_msiNativeForegroundLease.desktopMouse->topologyDirty=true;}
+    if(lateNotices){--lateNotices;noteTopology(*g_msiNativeForegroundLease.desktopMouse);}
     if(removePathAfterRead){removePathAfterRead=false;observedConfig.hidden={L"HID"};}
     if(retireDuringSnapshot)ownerCurrent=false;
     return snapshotOk;
@@ -336,7 +342,7 @@ static void testRefreshReadback(){
         reject("desktop-refresh-path-not-hidden",2);
         request=reset(joy);lateNotices=1;
         need(nativeDesktopMouseCompleteRefreshLocked()&&configReads==2&&!request->topologyDirty&&
-             g_nativeDesktopMouseRefreshed.load()==request&&!restoreCalls,
+             g_nativeDesktopMouseRefreshed.load()==request&&!restoreCalls&&request->topologyChecked==1,
              "one late device notice is rechecked before either provider receives a refresh fence");
         request=reset(joy);lateNotices=3;reject("desktop-refresh-topology-unstable",2);
         need(lateNotices==1&&request->topologyDirty,"continuous device events cannot extend startup rechecks");
@@ -380,6 +386,20 @@ static void testLiveFilterReadback(){
     // A snapshot callback can revoke the owner before returning the observed fault.
     nativeDesktopMouseRecheckTopologyLocked(false);
     need(configReads==1&&!restoreCalls,"a late readback cannot retire a changed owner");
+
+    for(const bool joy:{false,true}){
+        request=setup(joy);request->input=NativeDesktopMouseRequest::kFresh;desktopProofWakes=0;
+        noteTopology(*request);lateNotices=1;
+        nativeDesktopMouseRecheckTopologyLocked(false);
+        need(configReads==1&&request->topologyChecked==1&&!request->startupTopologyReady()&&!desktopProofWakes,
+            "recheck cannot advance startup proof over a newer notice received during its read");
+        nativeDesktopMouseRecheckTopologyLocked(false);
+        need(configReads==2&&request->startupTopologyReady()&&desktopProofWakes==1&&!restoreCalls,
+            "valid latest proof wakes either unclaimed provider exactly once");
+        request->input=2;noteTopology(*request);nativeDesktopMouseRecheckTopologyLocked(false);
+        need(configReads==3&&request->startupTopologyReady()&&desktopProofWakes==1&&!restoreCalls,
+            "valid readback does not wake or interrupt an already claimed provider");
+    }
 }
 static void testRelease(bool joy,bool steam){
     const auto originalReturns=observedReturns.load();attempts=0;
