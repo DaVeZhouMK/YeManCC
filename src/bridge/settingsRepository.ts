@@ -1117,6 +1117,7 @@ async function writeSettings(
   fanPresetWrite?: 'select' | 'edit',
   controllerLightingWrite?: 'brightness' | 'speed',
   confirmMonitorUnderlay?: (document: UnifiedSettings) => boolean,
+  confirmMonitorEditor?: (document: UnifiedSettings) => boolean,
 ): Promise<UnifiedSettings> {
   assertSettingsGeneration(generation);
   if (!settingsLocationResolved || (!validatedRead && recoveryState.status === 'runtime-fallback' &&
@@ -1126,7 +1127,9 @@ async function writeSettings(
   try {
     validatedRead?.();
     const content = JSON.stringify(next, null, 2);
-    const request = confirmMonitorUnderlay ? settingsStore.writeMonitorUnderlay(path, content, baseline)
+    const request = confirmMonitorEditor ? settingsStore.writeMonitorEditor(path, content, {
+      baseline, ...(expectedInputRevision === undefined ? {} : { expectedInputRevision }), ...(guardBootMode ? { guardBootMode: true } : {}),
+    }) : confirmMonitorUnderlay ? settingsStore.writeMonitorUnderlay(path, content, baseline)
       : controllerLightingWrite ? settingsStore.writeControllerLighting(path, content, baseline, controllerLightingWrite)
       : fanPresetWrite ? settingsStore.writeFanPreset(path, content, baseline, fanPresetWrite)
       : guardQuickApps ? settingsStore.writeQuickApps(path, content, baseline) : settingsStore.write(path, content, {
@@ -1137,6 +1140,18 @@ async function writeSettings(
     const result = await boundedSettingsIO(request, '统一配置写入');
     assertSettingsGeneration(generation);
     validatedRead?.();
+    if (confirmMonitorEditor) {
+      if (!isObject(result) || typeof result.ok !== 'boolean' || typeof result.content !== 'string')
+        throw Error('监控设置写入回执无效');
+      if (!result.ok && result.reason === 'monitor-editor-conflict') {
+        const current: unknown = JSON.parse(result.content);
+        if (!isObject(current)) throw Error('监控设置冲突回执无效');
+        assertCompatibleSchema(current);
+        verifiedVersion = null;
+        cache = normalize(current);
+        throw new MonitorEditorWriteConflict();
+      }
+    }
     if (confirmMonitorUnderlay) {
       if (!isObject(result) || typeof result.ok !== 'boolean' || typeof result.content !== 'string')
         throw Error('监控背景图片写入回执无效');
@@ -1212,6 +1227,7 @@ async function writeSettings(
     const normalized=normalize(committed);
     // Confirm the narrow mutation before updating either cache or stamp.
     if (confirmMonitorUnderlay && !confirmMonitorUnderlay(normalized)) throw Error('监控背景图片保存回读不一致');
+    if (confirmMonitorEditor && !confirmMonitorEditor(normalized)) throw Error('监控设置保存回读不一致');
     const stamp = typeof result === 'object' ? result.stamp : undefined;
     if (typeof stamp === 'string' && /^\d{1,20}:\d{1,20}:\d{1,12}$/.test(stamp)) {
       verifiedVersion = { document: normalized, stamp };
@@ -1222,7 +1238,7 @@ async function writeSettings(
   } catch (error) {
     assertSettingsGeneration(generation);
     validatedRead?.();
-    if (!(error instanceof MonitorUnderlayWriteConflict) && !(error instanceof ControllerLightingChanged) && !(error instanceof FanPresetChanged) && !(error instanceof QuickAppListChanged) && !(error instanceof InputSettingsCommitConflict) && !(error instanceof VirtualStartProtectionActive) && !(error instanceof InputRuntimePowerSuperseded)) {
+    if (!(error instanceof MonitorEditorWriteConflict) && !(error instanceof MonitorUnderlayWriteConflict) && !(error instanceof ControllerLightingChanged) && !(error instanceof FanPresetChanged) && !(error instanceof QuickAppListChanged) && !(error instanceof InputSettingsCommitConflict) && !(error instanceof VirtualStartProtectionActive) && !(error instanceof InputRuntimePowerSuperseded)) {
       recoveryState = { status: 'runtime-fallback', reason: 'write-failed',
         source: cache ? 'cache' : 'defaults', persisted: recoveryState.persisted,
         message: String((error as Error)?.message || error) };
@@ -1272,11 +1288,15 @@ export function cachedBootStartupReceiptOwner() {
   return cache && recoveryState.persisted ? bootStartupReceiptOwner(cache) : undefined;
 }
 
-async function writeBootPreference(next:UnifiedSettings,current:UnifiedSettings,generation:number,path:string,options:BootPreferenceWrite):Promise<UnifiedSettings> {
+async function writeBootPreference(next:UnifiedSettings,current:UnifiedSettings,generation:number,path:string,options:BootPreferenceWrite,
+  confirmMonitorEditor?: (document: UnifiedSettings) => boolean):Promise<UnifiedSettings> {
   if(!options.bootContext){
-    if(!guardFirstBootPreferenceWrite(current,next,options))return writeSettings(next,current,generation,path);
+    const write=(revision?:number)=>confirmMonitorEditor
+      ? writeSettings(next,current,generation,path,false,revision,undefined,revision!==undefined,undefined,true,false,undefined,undefined,undefined,confirmMonitorEditor)
+      : writeSettings(next,current,generation,path,false,revision,undefined,revision!==undefined);
+    if(!guardFirstBootPreferenceWrite(current,next,options))return write();
     try {
-      const committed=await writeSettings(next,current,generation,path,false,current.input.revision,undefined,true);
+      const committed=await write(current.input.revision);
       if(!settingsDeltaCommitted(current,next,committed))throw Error('配置写入回执未确认请求的更改');
       return committed;
     } catch(error) {
@@ -1596,7 +1616,8 @@ export async function replaceSettingsSection(section: SettingsSection, value: Js
 }
 
 function queueSettingsUpdate(mutator: (settings: UnifiedSettings) => void, options: BootPreferenceWrite,
-  fanPresetWrite?: 'select' | 'edit', confirmMonitorUnderlay?: (document: UnifiedSettings) => boolean): Promise<UnifiedSettings> {
+  fanPresetWrite?: 'select' | 'edit', confirmMonitorUnderlay?: (document: UnifiedSettings) => boolean,
+  confirmMonitorEditor?: (document: UnifiedSettings) => boolean): Promise<UnifiedSettings> {
   const submittedOrigin = captureBootPreferenceWrite(options);
   const generation = settingsGeneration;
   const run = writeQueue.then(async () => {
@@ -1614,7 +1635,7 @@ function queueSettingsUpdate(mutator: (settings: UnifiedSettings) => void, optio
     }
     rememberOrdinaryBootPreferences(current, next, submittedOrigin);
     const snapshot = normalize(next);
-    const committed = await writeBootPreference(snapshot, current, generation, path, submittedOrigin);
+    const committed = await writeBootPreference(snapshot, current, generation, path, submittedOrigin, confirmMonitorEditor);
     cache = committed;
     return committed;
   });
@@ -1634,6 +1655,15 @@ export async function updateSettingsWithReceipt<T>(mutator: (settings: UnifiedSe
 
 export class MonitorUnderlayWriteConflict extends Error {
   constructor(readonly monitorOutput: unknown) { super('监控背景图片设置已更改，请重新选择'); }
+}
+
+class MonitorEditorWriteConflict extends Error {
+  constructor() { super('监控配置已在别处更改，请重新操作'); }
+}
+
+export async function updateMonitorEditorWithReceipt<T>(mutator: (settings: UnifiedSettings) => void,
+  select: (committed: UnifiedSettings) => T, confirm: (committed: T) => boolean): Promise<T> {
+  return snapshotSettingsData(select(await queueSettingsUpdate(mutator, {}, undefined, undefined, settings => confirm(select(settings)))));
 }
 
 export async function updateMonitorUnderlayWithReceipt<T>(mutator: (settings: UnifiedSettings) => void,

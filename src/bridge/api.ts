@@ -108,6 +108,8 @@ export const settingsStore = {
     invoke<{ ok: boolean; content: string; stamp?: string; reason?: string }>('settings.controllerLighting.write', { path, content, baseline, scope }),
   writeMonitorUnderlay: (path: string, content: string, baseline: Record<string, any>) =>
     invoke<{ ok: boolean; content: string; stamp?: string; reason?: string }>('settings.monitorUnderlay.write', { path, content, baseline }),
+  writeMonitorEditor: (path: string, content: string, transaction: { baseline: Record<string, any>; expectedInputRevision?: number; guardBootMode?: boolean }) =>
+    invoke<{ ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.monitorEditor.write', { path, content, ...transaction }),
 };
 
 export interface WakePasswordState {

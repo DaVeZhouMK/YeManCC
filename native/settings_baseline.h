@@ -181,6 +181,66 @@ inline bool mergeMonitorUnderlayWrite(const Json& disk, const Json& baseline, Js
     if (liveBank.is_object()) apply(target["ymccTemplates"][selected]);
     return true;
 }
+// Compare only the preimages the regular recursive merge will publish. Missing
+// nodes are distinct from null, including an object first created by a peer.
+inline bool monitorEditDeltaMatches(const Json& live, const Json& before, const Json& next) {
+    if (before == next) return true;
+    if (!before.is_object() || !next.is_object() || !live.is_object()) return live == before;
+    for (auto it = before.cbegin(); it != before.cend(); ++it) {
+        const auto desired = next.find(it.key());
+        if (desired != next.end() && *desired == *it) continue;
+        const auto actual = live.find(it.key());
+        if (actual == live.end() || (desired == next.end() ? *actual != *it : !monitorEditDeltaMatches(*actual, *it, *desired))) return false;
+    }
+    for (auto it = next.cbegin(); it != next.cend(); ++it)
+        if (!before.contains(it.key()) && live.contains(it.key())) return false;
+    return true;
+}
+
+// Runs under SettingsFileGuard, before the existing boot guard and delta merge.
+inline bool monitorEditorWriteMatches(const Json& disk, const Json& baseline, const Json& proposed) {
+    const auto field = [](const Json& doc, const char* key) -> const Json& {
+        static const Json missing;
+        if (!doc.is_object()) return missing;
+        const auto it = doc.find(key);
+        return it == doc.end() ? missing : *it;
+    };
+    const auto monitor = [&](const Json& root) -> const Json& { return field(field(root, "rtss"), "monitorOutput"); };
+    const auto& live = monitor(disk);
+    const auto& before = monitor(baseline);
+    const auto& next = monitor(proposed);
+    if (!next.is_object() || before == next) return false;
+    for (const auto* key : {"output", "ymccCarrier", "ymccTemplate", "ymccTemplateRevision"})
+        if (field(live, key) != field(before, key)) return false;
+    // Switching/resetting consumes both banks, not just the changed leaves.
+    for (const auto* key : {"ymccTemplate", "ymccTemplateRevision", "ymccTemplateResets"})
+        if (field(before, key) != field(next, key)) return live == before;
+    const auto* bank = field(before, "ymccTemplate") == "A" ? "A" : "B";
+    if (field(field(live, "ymccTemplateResets"), bank) != field(field(before, "ymccTemplateResets"), bank)) return false;
+    const auto appearanceMatches = [&](const Json& actual, const Json& prior, const Json& desired) {
+        // A legacy flat/mirror materialization must not copy old defaults or
+        // an old image across a newer sibling in the source appearance.
+        if (actual.is_object() != prior.is_object() || desired.is_object() != prior.is_object()) return false;
+        const auto changed = [&](const char* key) { return field(prior, key) != field(desired, key); };
+        const auto current = [&](const char* key) { return field(prior, key) == field(actual, key); };
+        if (changed("fields") || changed("dataPresetFields") || changed("dataPreset") || changed("dataPresetVersion")) {
+            if (!current("dataPreset") || !current("dataPresetVersion")) return false;
+            if ((changed("dataPreset") || field(prior, "dataPresetVersion") != 1 || !field(prior, "dataPreset").is_string()) &&
+                (!current("fields") || !current("dataPresetFields"))) return false;
+        }
+        if ((changed("underlayPreset") || changed("underlay")) && !current("underlayImage")) return false;
+        return true;
+    };
+    const auto& priorFlat = field(before, "ymcc");
+    const auto& nextFlat = field(next, "ymcc");
+    const auto& priorBank = field(field(before, "ymccTemplates"), bank);
+    const auto& nextBank = field(field(next, "ymccTemplates"), bank);
+    if (priorFlat.is_object() != nextFlat.is_object() || priorBank.is_object() != nextBank.is_object()) return live == before;
+    return appearanceMatches(field(live, "ymcc"), priorFlat, nextFlat) &&
+        appearanceMatches(field(field(live, "ymccTemplates"), bank), priorBank, nextBank) &&
+        monitorEditDeltaMatches(live, before, next);
+}
+
 // A preset write may change the active pair and, for edits only, one curve.
 enum class FanPresetWrite { None, Select, Edit };
 inline bool mergeFanPresetWrite(const Json& old, const Json& baseline, Json& next, FanPresetWrite scope) {

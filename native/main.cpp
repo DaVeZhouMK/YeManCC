@@ -4344,7 +4344,8 @@ static bool ymSettingsWriteDocumentUnlocked(const std::string& content,
                                              bool* quickAppListConflict = nullptr,
                                              ymcc::settingsBaseline::FanPresetWrite fanPresetWrite = {},
                                              bool* fanPresetConflict = nullptr, const char* controllerLightingField = nullptr,
-                                             bool* controllerLightingConflict = nullptr, bool* monitorUnderlayConflict = nullptr) {
+                                             bool* controllerLightingConflict = nullptr, bool* monitorUnderlayConflict = nullptr,
+                                             bool* monitorEditorConflict = nullptr) {
     if (installed) *installed = {};
     if (startProtectionBlocked) *startProtectionBlocked = false;
     if (inputRevisionConflict) *inputRevisionConflict = false;
@@ -4352,6 +4353,7 @@ static bool ymSettingsWriteDocumentUnlocked(const std::string& content,
     if (fanPresetConflict) *fanPresetConflict = false;
     if (controllerLightingConflict) *controllerLightingConflict = false;
     if (monitorUnderlayConflict) *monitorUnderlayConflict = false;
+    if (monitorEditorConflict) *monitorEditorConflict = false;
     if(guardBootMode&&(!baseline||initialize||expectedInputRevision<0))return false;
     if(inputRuntimeCurrent&&(!baseline||initialize||expectedInputRevision<0||!inputRuntimeCurrent()))return false;
     json parsed;
@@ -4364,7 +4366,7 @@ static bool ymSettingsWriteDocumentUnlocked(const std::string& content,
     bool boundedHandled=false;
     // Runtime overlays cannot initialize/recover storage on a retired wake.
     if(inputRuntimeCurrent&&ymSettingsFileExceedsLimit(YM_SETTINGS_FILE))return false;
-    const bool boundedResult=!quickAppListConflict&&!fanPresetConflict&&!controllerLightingField&&!monitorUnderlayConflict&&!inputRuntimeCurrent&&ymSettingsWriteBoundedRecovery(parsed,baseline,committed,initialize,expectedInputRevision,&boundedHandled,startProtectionBlocked);
+    const bool boundedResult=!quickAppListConflict&&!fanPresetConflict&&!controllerLightingField&&!monitorUnderlayConflict&&!monitorEditorConflict&&!inputRuntimeCurrent&&ymSettingsWriteBoundedRecovery(parsed,baseline,committed,initialize,expectedInputRevision,&boundedHandled,startProtectionBlocked);
     if(boundedHandled)return boundedResult;
     const auto raw = ymSettingsReadRaw(YM_SETTINGS_FILE);
     json old;
@@ -4376,6 +4378,14 @@ static bool ymSettingsWriteDocumentUnlocked(const std::string& content,
         } catch (...) {}
     }
     if (oldValid && !ymcc::settingsBaseline::supported(old)) return false;
+    if (monitorEditorConflict) {
+        if (!oldValid || !baseline || !baseline->is_object() || initialize || inputRuntimeCurrent) return false;
+        if (!ymcc::settingsBaseline::monitorEditorWriteMatches(old, *baseline, parsed)) {
+            *monitorEditorConflict = true;
+            if (committed) *committed = std::move(old);
+            return false;
+        }
+    }
     if (monitorUnderlayConflict) {
         if (!oldValid || !baseline || initialize || expectedInputRevision >= 0) return false;
         if (!ymcc::settingsBaseline::mergeMonitorUnderlayWrite(old, *baseline, parsed)) {
@@ -4547,11 +4557,12 @@ static bool ymSettingsWriteDocument(const std::string& content,
                                     ymcc::settingsBaseline::FanPresetWrite fanPresetWrite = {},
                                     bool* fanPresetConflict = nullptr,
                                     std::uint64_t* feedbackCommitOrder = nullptr, const char* controllerLightingField = nullptr,
-                                    bool* controllerLightingConflict = nullptr, bool* monitorUnderlayConflict = nullptr) {
+                                    bool* controllerLightingConflict = nullptr, bool* monitorUnderlayConflict = nullptr,
+                                    bool* monitorEditorConflict = nullptr) {
     SettingsFileGuard guard;
     const bool ok = ymSettingsWriteDocumentUnlocked(content, staleInputDroppedRev, baseline, committed, initialize,
                                            expectedInputRevision, inputRevisionConflict, startProtectionBlocked, guardBootMode, inputRuntimeCurrent, installed, quickAppListConflict, fanPresetWrite, fanPresetConflict,
-                                           controllerLightingField, controllerLightingConflict, monitorUnderlayConflict);
+                                           controllerLightingField, controllerLightingConflict, monitorUnderlayConflict, monitorEditorConflict);
     // Runtime publication occurs outside this lock and may finish out of order.
     static std::uint64_t commitOrder = 0; // Protected by SettingsFileGuard.
     if (feedbackCommitOrder) *feedbackCommitOrder = ok ? ++commitOrder : 0;
@@ -81027,7 +81038,7 @@ static bool admitLosslessControl(const json& args, ymcc::sleeppower::SharedPower
 static bool ipc_cmd_async(const std::string& cmd) {
     if (cmd == "game.rules.set") return false; // Rule-edit receipt and change notice share the WebView owner.
     if (cmd == "settings.quickApps.write" || cmd == "settings.fanPreset.write" || cmd == "settings.controllerLighting.write" ||
-        cmd == "settings.monitorUnderlay.write") return true; // File IO must stay off the UI in every mode.
+        cmd == "settings.monitorUnderlay.write" || cmd == "settings.monitorEditor.write") return true; // File IO must stay off the UI in every mode.
     if(cmd=="gamepad.setLed" && std::string(ymccFamilyName(g_machineIdentity.family))=="ayanero")return true;
     // Memory-only observation/cancel must retain one ordered WebView owner,
     // including timeout cleanup using the client-known exact watch token.
@@ -81218,7 +81229,7 @@ static bool aiIsolatedIpcAllowed(const std::string& cmd, const json& a) {
     static const std::set<std::string> safe = {
         "app.pid", "app.exeDir", "app.dataDir", "app.powerControlDir", "app.exit",
         "app.aiFanMockSession", "app.aiFanMockAcceptRequest", "app.aiCpuIsolatedSession", "app.fanStateDir", "app.fanActivity",
-        "settings.read", "settings.write", "settings.quickApps.write", "settings.fanPreset.write", "settings.controllerLighting.write", "settings.monitorUnderlay.write", "settings.reset", "settings.location", "settings.inputSnapshot", "summon.syncShortcutRules",
+        "settings.read", "settings.write", "settings.quickApps.write", "settings.fanPreset.write", "settings.controllerLighting.write", "settings.monitorUnderlay.write", "settings.monitorEditor.write", "settings.reset", "settings.location", "settings.inputSnapshot", "summon.syncShortcutRules",
         "monitor.start", "monitor.stop", "monitor.snapshot", "monitor.takeover", "monitor.releaseRelay",
         "power.lifecycle", "power.fanLifecycle", "power.activeScheme", "power.schemeExists", "power.setActiveScheme", "power.hibernateState", "power.resumeComplete", "power.fanManualWake",
         "proc.running", "proc.findExact", "process.identity", "input.gameOverride.session", "bootMode.startup.identity", "input.shortcutRuntime.clear", "input.shortcutRuntime.get",
@@ -84867,11 +84878,15 @@ static void reg_fs() {
         return ymSettingsReadSnapshot(a.contains("stamp") && a["stamp"].is_string() ? a["stamp"].get<std::string>() : std::string{},path,nullptr,true);
     });
     const auto settingsWrite = [](const json& a, bool guardQuickAppList, bool guardFanPreset = false,
-                                  bool guardControllerLighting = false, bool guardMonitorUnderlay = false) -> json {
+                                  bool guardControllerLighting = false, bool guardMonitorUnderlay = false,
+                                  bool guardMonitorEditor = false) -> json {
         if (!sameWindowsPath(U2W(a.value("path", std::string{})), YM_SETTINGS_FILE))
             throw std::runtime_error("Invalid unified settings path");
         long long staleDroppedRev = -1;
         const json* baseline = a.contains("baseline") ? &a["baseline"] : nullptr;
+        if (guardMonitorEditor && (!baseline || !baseline->is_object() || a.contains("inputRuntimePower") ||
+            a.value("initialize", false)))
+            return {{"ok",false},{"reason","invalid-monitor-editor-write"},{"content",""}};
         if (guardMonitorUnderlay && (!baseline || !baseline->is_object() || a.contains("expectedInputRevision") ||
             a.contains("guardBootMode") || a.contains("inputRuntimePower") || a.value("initialize", false)))
             return {{"ok",false},{"reason","invalid-monitor-underlay-write"},{"content",""}};
@@ -84934,16 +84949,18 @@ static void reg_fs() {
         bool fanPresetConflict = false;
         bool controllerLightingConflict = false;
         bool monitorUnderlayConflict = false;
+        bool monitorEditorConflict = false;
         std::uint64_t feedbackCommitOrder = 0;
         auto result = ymSettingsWriteDocument(a.value("content", std::string{}), &staleDroppedRev, baseline,
             &committed, a.value("initialize", false), expectedInputRevision, &inputRevisionConflict, &startProtectionBlocked,a.value("guardBootMode",false),inputRuntimeCurrent,baseline ? &installed : nullptr,
             guardQuickAppList ? &quickAppListConflict : nullptr, fanPresetWrite, guardFanPreset ? &fanPresetConflict : nullptr, &feedbackCommitOrder,
             controllerLightingField, controllerLightingField ? &controllerLightingConflict : nullptr,
-            guardMonitorUnderlay ? &monitorUnderlayConflict : nullptr);
+            guardMonitorUnderlay ? &monitorUnderlayConflict : nullptr, guardMonitorEditor ? &monitorEditorConflict : nullptr);
         if (quickAppListConflict) return {{"ok",false},{"reason","quick-app-list-conflict"},{"content",""}};
         if (fanPresetConflict) return {{"ok",false},{"reason","fan-preset-conflict"},{"content",""}};
         if (controllerLightingConflict) return {{"ok",false},{"reason","controller-lighting-conflict"},{"content",committed.dump()}};
         if (monitorUnderlayConflict) return {{"ok",false},{"reason","monitor-underlay-conflict"},{"content",committed.dump()}};
+        if (monitorEditorConflict) return {{"ok",false},{"reason","monitor-editor-conflict"},{"content",committed.dump()}};
         msiTargetIntentDocumentWrite(a,committed,result,inputRevisionConflict,staleDroppedRev,expectedInputRevision);
         if(!result&&inputRuntimeCurrent&&!inputRuntimeCurrent())
             return {{"ok",false},{"reason","input-runtime-power-superseded"},{"content",""}};
@@ -85020,6 +85037,7 @@ static void reg_fs() {
     ipc_on("settings.fanPreset.write", [settingsWrite](const json& a) { return settingsWrite(a, false, true); });
     ipc_on("settings.controllerLighting.write", [settingsWrite](const json& a) { return settingsWrite(a, false, false, true); });
     ipc_on("settings.monitorUnderlay.write", [settingsWrite](const json& a) { return settingsWrite(a, false, false, false, true); });
+    ipc_on("settings.monitorEditor.write", [settingsWrite](const json& a) { return settingsWrite(a, false, false, false, false, true); });
     // FAN-927 §2.2：部署边界只对少量清单文件取摘要；复用本进程已有的 SHA-256 实现，
     // 不再为每个依赖文件起一次 certutil 子进程，也不新增第二条校验体系。
     ipc_on("controller.axisCalibration.get", [](const json& a) -> json {return axisCalibrationRuntime::read(a);});

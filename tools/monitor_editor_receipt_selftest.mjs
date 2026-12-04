@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { build } from 'esbuild';
 
 const [bundle] = (await build({ stdin: {
-  contents: `export * as output from './src/bridge/monitorOutput'; export * as model from './src/bridge/monitorHudModel';`,
+  contents: `export * as output from './src/bridge/monitorOutput'; export * as model from './src/bridge/monitorHudModel'; export { getSettingsRecoveryState } from './src/bridge/settingsRepository';`,
   resolveDir: process.cwd(), loader: 'ts',
 }, bundle: true, write: false, platform: 'browser', format: 'cjs', alias: { '@': './src' },
 define: { 'process.env.NODE_ENV': '"production"', 'import.meta.env.DEV': 'false' } })).outputFiles;
@@ -14,7 +14,7 @@ const originalImage = 'data:image/webp;base64,AAA=';
 const newImage = 'data:image/webp;base64,BBB=';
 
 function open() {
-  let state = structuredClone(defaults), receiver, writes = 0, mismatch = false;
+  let state = structuredClone(defaults), receiver, writes = 0, reply = 'accept';
   const initial = { output: 'ymcc', ymccCarrier: 'desktop', ymccTemplate: 'B', ymccTemplateRevision: 20,
     ymcc: { underlayPreset: 'custom', underlay: 'custom', underlayImage: originalImage, radius: 7 },
     ymccTemplates: { A: { radius: 13 } } };
@@ -29,12 +29,20 @@ function open() {
           let result;
           if (cmd === 'settings.location') result = { directory: 'Q:\\fixture', file: path, backup: path + '.bak' };
           else if (cmd === 'settings.read') result = { stamp: '1:1:123', unchanged: false, content: JSON.stringify(state) };
-          else if (cmd === 'settings.write') {
+          else if (cmd === 'settings.monitorEditor.write') {
             assert.equal(args.path, path);
+            assert.equal(args.guardBootMode, true, 'first-boot context must retain its original guard');
+            assert.equal(args.expectedInputRevision, 0);
             ++writes;
-            // Only the draft is stale here; the repository reads the new document before writing.
-            if (!mismatch) state = JSON.parse(args.content);
-            result = { ok: true, stamp: '1:1:999', content: JSON.stringify(state) };
+            if (reply === 'legacy') throw Error('unknown command');
+            if (reply === 'conflict') {
+              state.rtss.monitorOutput.ymccTemplateRevision++;
+              result = { ok: false, reason: 'monitor-editor-conflict', content: JSON.stringify(state) };
+            } else {
+              if (reply !== 'missing-edit') state = JSON.parse(args.content);
+              if (reply === 'wrong-context') state.rtss.monitorOutput.ymccTemplateRevision++;
+              result = { ok: true, stamp: '1:1:999', content: JSON.stringify(state) };
+            }
           } else throw Error('unexpected command: ' + cmd);
           receiver({ data: { id, result } });
         } catch (error) { receiver({ data: { id, error: error.message } }); }
@@ -50,7 +58,7 @@ function open() {
     CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
   });
   return { ...module.exports, initial, current: () => state.rtss.monitorOutput,
-    writes: () => writes, mismatch: () => { mismatch = true; } };
+    writes: () => writes, reply: value => { reply = value; } };
 }
 
 const results = [];
@@ -112,10 +120,32 @@ for (const kind of ['template', 'reset', 'output', 'field-preset']) {
   const receipt = await f.output.saveMonitorEditorChanges(new Map([['radius', edit(context, 'radius', 7)]]));
   assert.equal(receipt.changed.size, 0);
   assert.equal(f.writes(), 0);
-  f.mismatch();
+  f.reply('missing-edit');
   await assert.rejects(f.output.saveMonitorEditorChanges(new Map([['radius', edit(context, 'radius', 12)]])));
   assert.equal(f.writes(), 1);
   assert.equal(published, 0);
   results.push('unchanged and bad receipts do not publish');
+}
+for (const mode of ['conflict', 'legacy', 'wrong-context']) {
+  const f = open(), context = contextOf(f);
+  let published = 0;
+  f.output.onMonitorOutputPreferencesChanged(() => { ++published; });
+  f.reply(mode);
+  await assert.rejects(f.output.saveMonitorEditorChanges(new Map([['radius', edit(context, 'radius', 12)]])),
+    mode === 'conflict' ? /已在别处更改/ : mode === 'legacy' ? /unknown command/ : /回读不一致/);
+  assert.equal(f.writes(), 1);
+  assert.equal(published, 0);
+  if (mode === 'conflict') assert.equal(f.getSettingsRecoveryState().status, 'ready');
+  results.push(`${mode} reply cannot publish editor intent or fall back`);
+}
+{
+  const f = open(), context = f.model.monitorHudChoiceContext(f.model.selectableMonitorOutput(f.initial));
+  f.reply('conflict');
+  let published = false;
+  f.output.onMonitorOutputPreferencesChanged(() => { published = true; });
+  await assert.rejects(f.output.saveMonitorHudChoice(context, { key: 'layout', value: 'verticalLedger' }), /已在别处更改/);
+  assert.equal(f.writes(), 1);
+  assert.equal(published, false);
+  results.push('discrete dropdown rejects the same late lock conflict');
 }
 console.log(JSON.stringify({ cases: results, storage: 'simulated settings IPC' }, null, 2));

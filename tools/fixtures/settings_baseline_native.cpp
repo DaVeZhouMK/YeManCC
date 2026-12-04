@@ -244,7 +244,8 @@ static std::timed_mutex g_settingsFileMtx;
 static bool simulateArchiveTimeout=false;static unsigned long long timeAdvance=0;
 static ULONGLONG GetTickCount64(){if(simulateArchiveTimeout)timeAdvance+=2100;return ::GetTickCount64()+timeAdvance;}
 static std::wstring YM_SETTINGS_FILE,YM_SETTINGS_BACKUP_FILE;
-static std::wstring isolatedMutexName(){return L"Local\\YMCC-ConfigStorm-"+std::to_wstring(GetCurrentProcessId());}
+static std::wstring sharedTestMutexId;
+static std::wstring isolatedMutexName(){return L"Local\\YMCC-ConfigStorm-"+(sharedTestMutexId.empty()?std::to_wstring(GetCurrentProcessId()):sharedTestMutexId);}
 namespace fspath=std::filesystem;
 using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
 static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
@@ -1581,7 +1582,7 @@ static json inputShortcutRuntimeSnapshot(){effect("shortcut-snapshot");return js
 static void ipc_emit(const char*,const json&){effect("shortcut-event");}
 static int g_hwnd=1;
 static BOOL PostMessageW(int,UINT,WPARAM,LPARAM){effect("gesture");return TRUE;}
-static std::function<json(const json&)> writeHandler,resetHandler,quickAppsWriteHandler,fanPresetWriteHandler,lightingWriteHandler,monitorUnderlayWriteHandler;
+static std::function<json(const json&)> writeHandler,resetHandler,quickAppsWriteHandler,fanPresetWriteHandler,lightingWriteHandler,monitorUnderlayWriteHandler,monitorEditorWriteHandler;
 static void ipc_on(const char* name,std::function<json(const json&)> handler){
  const std::string command(name);
  if(command=="settings.reset")resetHandler=std::move(handler);
@@ -1589,6 +1590,7 @@ static void ipc_on(const char* name,std::function<json(const json&)> handler){
  else if(command=="settings.fanPreset.write")fanPresetWriteHandler=std::move(handler);
  else if(command=="settings.controllerLighting.write")lightingWriteHandler=std::move(handler);
  else if(command=="settings.monitorUnderlay.write")monitorUnderlayWriteHandler=std::move(handler);
+ else if(command=="settings.monitorEditor.write")monitorEditorWriteHandler=std::move(handler);
  else if(command=="settings.write")writeHandler=std::move(handler);
  else throw std::runtime_error("unexpected settings registration");
 }
@@ -1735,6 +1737,93 @@ static int runMonitorUnderlayScope(int argc,char** argv) {
   std::cout<<json{{"status","PASS"},{"scope","monitor-underlay"},{"handlerCases",cases},{"realIoWriters",2},{"installedSettingsWritten",false}}.dump()<<'\n';
   return 0;
  }catch(const std::exception& error){std::cerr<<"FAIL monitor-underlay "<<error.what()<<'\n';return 1;}
+}
+
+static int runMonitorEditorScope(int argc, char** argv) {
+ if(argc!=3)return 2;
+ try {
+  std::ifstream input(argv[1]);json before;input>>before;need(!input.fail(),"defaults unavailable");
+  const auto monitor=[](json& doc)->json&{return doc["rtss"]["monitorOutput"];};
+  const json appearance={{"radius",7},{"gap",8},{"underlayPreset","custom"},{"underlay","custom"},
+    {"underlayImage","data:image/webp;base64,AAA="},{"dataPreset","minimal"},{"dataPresetVersion",1},
+    {"fields",{{"fps",true},{"cpu",false}}},{"dataPresetFields",{{"simple",{{"fps",true},{"cpu",true}}}}}};
+  monitor(before)={{"output","ymcc"},{"ymccCarrier","desktop"},{"ymccTemplate","B"},{"ymccTemplateRevision",20},
+    {"ymccTemplateResets",{{"A",2},{"B",4}}},{"ymcc",appearance},{"ymccTemplates",{{"A",appearance},{"B",appearance}}}};
+  const auto request=[](const json& base,const json& next){return json{{"path",W2U(YM_SETTINGS_FILE)},{"baseline",base},{"content",next.dump()}};};
+  const auto both=[&](json& doc,const std::function<void(json&)>& edit){edit(monitor(doc)["ymcc"]);edit(monitor(doc)["ymccTemplates"]["B"]);};
+  auto next=before;both(next,[](json& p){p["radius"]=12;});
+  auto switched=before;monitor(switched)["ymccTemplate"]="A";monitor(switched)["ymccTemplateRevision"]=21;
+  registerWriteHandler();need(static_cast<bool>(monitorEditorWriteHandler),"editor handler missing");
+  seed(switched);
+  need(writeHandler(request(before,next)).value("ok",false)&&disk()["rtss"]["monitorOutput"]["ymcc"]["radius"]==12,
+    "original handler did not reproduce write to newer template");
+  json cases=json::array();
+  const auto reject=[&](const char* name,const json& peer,const json& args,const char* reason="monitor-editor-conflict"){
+   seed(peer);files[YM_SETTINGS_BACKUP_FILE]=before.dump();effectCalls.clear();const auto original=files;
+   const auto reply=monitorEditorWriteHandler(args);
+   if(reply.value("ok",true)||reply.value("reason","")!=reason)throw std::runtime_error(name+std::string(": wrong conflict reply ")+reply.dump());
+   if(std::string_view(reason)=="monitor-editor-conflict")need(json::parse(reply.at("content").get<std::string>())==peer,"wrong current document");
+   need(files==original&&writes==0&&admitted==0&&effectCalls.empty(),"refusal changed files or ran refreshes");
+   cases.push_back(name);
+  };
+  reject("switched bank",switched,request(before,next));
+  auto peer=before;monitor(peer)["ymccTemplateResets"]["B"]=5;reject("new reset",peer,request(before,next));
+  peer=before;monitor(peer)["output"]="rtss";reject("new output",peer,request(before,next));
+  peer=before;monitor(peer)["ymccCarrier"]="steam-preferred";reject("new carrier",peer,request(before,next));
+  peer=before;both(peer,[](json& p){p["radius"]=15;});reject("same field changed",peer,request(before,next));
+  peer=before;monitor(peer)["ymccTemplates"]["B"]["radius"]=15;reject("mirror field changed",peer,request(before,next));
+  auto toggle=before;both(toggle,[](json& p){p["fields"]["cpu"]=true;});
+  peer=before;both(peer,[](json& p){p["dataPreset"]="simple";});reject("field belongs to old preset",peer,request(before,toggle));
+  auto preset=before;both(preset,[](json& p){p["dataPreset"]="simple";p["fields"]["cpu"]=true;});
+  peer=before;both(peer,[](json& p){p["dataPresetFields"]["simple"]["fps"]=false;});reject("target preset bank advanced",peer,request(before,preset));
+  auto mode=before;both(mode,[](json& p){p["underlayPreset"]="none";p["underlay"]="none";});
+  peer=before;both(peer,[](json& p){p["underlayImage"]="data:image/webp;base64,BBB=";});reject("background changed under mode choice",peer,request(before,mode));
+  auto selection=switched;monitor(selection)["ymcc"]["radius"]=13;
+  peer=before;monitor(peer)["ymccTemplates"]["A"]["gap"]=13;reject("template selection reads target bank",peer,request(before,selection));
+  auto flat=before;monitor(flat).erase("ymccTemplates");
+  peer=flat;monitor(peer)["ymcc"]["underlayImage"]="data:image/webp;base64,BBB=";
+  reject("legacy mirror cannot copy old source image",peer,request(flat,next));
+  for(const auto* key:{"initialize","inputRuntimePower"}) {
+   auto args=request(before,next);args[key]=true;reject(key,before,args,"invalid-monitor-editor-write");
+  }
+  auto guarded=request(before,next);guarded["guardBootMode"]=true;guarded["expectedInputRevision"]=0;
+  peer=before;peer["input"]["revision"]=1;reject("boot input revision guard retained",peer,guarded,"revision-conflict");
+  peer=before;both(peer,[](json& p){p["gap"]=16;p["underlayImage"]="data:image/webp;base64,BBB=";});
+  monitor(peer)["ymccTemplates"]["A"]["radius"]=9;peer["music"]["volume"]=0.25;
+  seed(peer);effectCalls.clear();
+  const auto receipt=monitorEditorWriteHandler(request(before,next));
+  both(peer,[](json& p){p["radius"]=12;});
+  need(receipt.value("ok",false)&&disk()==peer&&json::parse(receipt.at("content").get<std::string>())==peer&&effectCalls.contains("input-refresh"),"independent edit did not preserve the current document");
+  cases.push_back("independent fields merged with real receipt");
+  std::cout<<json{{"status","PASS"},{"scope","monitor-editor"},{"oldHandlerCrossedTemplate",true},{"cases",cases},{"installedSettingsWritten",false}}.dump()<<'\n';
+  return 0;
+ }catch(const std::exception& error){std::cerr<<"FAIL monitor-editor "<<error.what()<<'\n';return 1;}
+}
+
+// Each child receives the same immutable earlier baseline. The mutable settings
+// document and named mutex are shared with the other process.
+static int runMonitorEditorFileWriter(int argc,char** argv) {
+ if(argc!=6)return 2;
+ try {
+  namespace io=settingsIoFixture;
+  const auto owned=std::filesystem::absolute(argv[3]);
+  const std::string token=argv[5];
+  need(token.size()==32&&token.find_first_not_of("0123456789abcdef")==token.npos,"invalid isolated mutex identity");
+  io::sharedTestMutexId.assign(token.begin(),token.end());
+  io::YM_SETTINGS_FILE=(owned/L"yeman-settings.json").wstring();
+  io::YM_SETTINGS_BACKUP_FILE=io::YM_SETTINGS_FILE+L".bak";
+  std::ifstream preimage(owned/L"before.json");json before;preimage>>before;need(!preimage.fail(),"missing preimage");
+  const auto radius=std::stoi(argv[4]);need(radius==11||radius==17,"unexpected test radius");
+  auto next=before;auto& monitor=next["rtss"]["monitorOutput"];
+  monitor["ymcc"]["radius"]=radius;monitor["ymccTemplates"]["B"]["radius"]=radius;
+  json committed;bool conflict=false;
+  const bool ok=io::ymSettingsWriteDocument(next.dump(),nullptr,&before,&committed,false,-1,nullptr,nullptr,false,{},nullptr,nullptr,
+    {},nullptr,nullptr,nullptr,nullptr,nullptr,&conflict);
+  need(ok!=conflict,"expected commit or typed conflict");
+  std::cout<<json{{"ok",ok},{"conflict",conflict},{"pid",::GetCurrentProcessId()},{"proposedRadius",radius},
+    {"mutexId",token},{"document",committed}}.dump()<<'\n';
+  return 0;
+ }catch(const std::exception& error){std::cerr<<"FAIL monitor-editor writer "<<error.what()<<'\n';return 1;}
 }
 
 static int runQuickAppListScope(int argc,char** argv) {
@@ -2330,6 +2419,8 @@ int main(int argc,char** argv){
  if(argc>=3&&std::string(argv[2])=="--fan-preset")return memoryFixture::runFanPresetScope(argc,argv);
  if(argc>=3&&std::string(argv[2])=="--controller-lighting")return memoryFixture::runControllerLightingScope(argc,argv);
  if(argc>=3&&std::string(argv[2])=="--monitor-underlay")return memoryFixture::runMonitorUnderlayScope(argc,argv);
+ if(argc>=3&&std::string(argv[2])=="--monitor-editor")return memoryFixture::runMonitorEditorScope(argc,argv);
+ if(argc>=3&&std::string(argv[2])=="--monitor-editor-file")return memoryFixture::runMonitorEditorFileWriter(argc,argv);
  if(argc>=3&&std::string(argv[2])=="--cleanup-history")return settingsIoFixture::runCleanupHistoryScope(argc,argv);
  if(argc>=3&&std::string(argv[2])=="--upgrade-boundaries")return settingsIoFixture::runUpgradeBoundaries(argc,argv);
  try{SettingsCleanupFrontendFixture frontend;const int code=memoryFixture::run(argc,argv);frontend.close();return code;}

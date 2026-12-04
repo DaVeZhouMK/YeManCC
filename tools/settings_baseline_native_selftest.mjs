@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFile } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import {pathToFileURL} from 'node:url';
 const root=process.cwd(), evidence=process.env.YMCC_BASELINE_EVIDENCE;
@@ -14,6 +14,8 @@ if(fanPreset&&process.argv.length!==3)throw Error('fan-preset requires its own e
 const controllerLighting=process.argv.includes('--controller-lighting');
 if(controllerLighting&&process.argv.length!==3)throw Error('controller-lighting requires its own exclusive scope');
 const monitorUnderlay=process.argv.includes('--monitor-underlay');
+const monitorEditor=process.argv.includes('--monitor-editor');
+if(monitorEditor&&process.argv.length!==3)throw Error('monitor-editor requires its own exclusive scope');
 if(monitorUnderlay&&process.argv.length!==3)throw Error('monitor-underlay requires its own exclusive scope');
 if(virtualStartWriteFailure&&process.argv.length!==3)throw Error('virtual-start-write-failure requires its own exclusive scope');
 const inputRuntimePower=process.argv.includes('--input-runtime-power');
@@ -36,7 +38,7 @@ const setup=process.env.YMCC_BASELINE_ENV_CMD||'C:\\Program Files (x86)\\Microso
 if(!fs.existsSync(setup)||/["%\r\n]/.test(setup))throw Error('Invalid explicit compiler environment');
 for(const value of [root,out])if(/["%\r\n]/.test(value))throw Error('Unsupported shell path');
 // A referenced raw result is immutable. New attempts require a fresh output.
-if(virtualStartWriteFailure||quickAppList||fanPreset||controllerLighting||monitorUnderlay){fs.mkdirSync(out);}
+if(virtualStartWriteFailure||quickAppList||fanPreset||controllerLighting||monitorUnderlay||monitorEditor){fs.mkdirSync(out);}
 else if((sourceMainCandidate||serialConfigOnly)&&fs.existsSync(out)&&fs.readdirSync(out).length)throw Error('Explicit candidate evidence directory must be empty');
 fs.mkdirSync(out,{recursive:true});
 // Keep future compiler/native temporary files under this explicit Evidence.
@@ -71,13 +73,14 @@ if(quickAppList)nativeArgs.push('--quick-app-list',path.join(out,'quick-app-list
 if(fanPreset)nativeArgs.push('--fan-preset',path.join(out,'fan-preset-owned'));
 if(controllerLighting)nativeArgs.push('--controller-lighting',path.join(out,'controller-lighting-owned'));
 if(monitorUnderlay)nativeArgs.push('--monitor-underlay',path.join(out,'monitor-underlay-owned'));
+if(monitorEditor)nativeArgs.push('--monitor-editor');
 if(virtualStartWriteFailure)nativeArgs.push('--virtual-start-write-failure');
 if(inputRuntimePower)nativeArgs.push('--input-runtime-power',...(selectedCase?[selectedCase]:[]));
 if(upgradeBoundaries)nativeArgs.push('--upgrade-boundaries',path.join(out,'upgrade-boundaries-owned'),...(selectedCase?[selectedCase]:[]));
 if(cleanupOnly)nativeArgs.push('--cleanup-history',path.join(out,'cleanup-history-owned'),...(selectedCase?[selectedCase]:[]));
 if(sectionCacheOnly)nativeArgs.push('--section-cache',path.join(out,'section-cache-owned'));
 if(serialConfigOnly)nativeArgs.push('--serial-config',path.join(out,'serial-config-owned'));
-fs.writeFileSync(path.join(out,'native-execution-identity.json'),JSON.stringify({generatedConsumerSha256:crypto.createHash('sha256').update(before).digest('hex'),executableSha256:crypto.createHash('sha256').update(fs.readFileSync(path.join(out,'settings-baseline-native.exe'))).digest('hex'),args:nativeArgs,scope:monitorUnderlay?'monitor-underlay':controllerLighting?'controller-lighting':fanPreset?'fan-preset':quickAppList?'quick-app-list':virtualStartWriteFailure?'virtual-start-write-failure':inputRuntimePower?'input-runtime-power':upgradeBoundaries?'upgrade-boundaries-real-win32-io':serialConfigOnly?'serial-config-storage':sectionCacheOnly?'section-cache-real-win32-io':cleanupOnly?'cleanup-history-only':'original-default'},null,2)+'\n');
+fs.writeFileSync(path.join(out,'native-execution-identity.json'),JSON.stringify({generatedConsumerSha256:crypto.createHash('sha256').update(before).digest('hex'),executableSha256:crypto.createHash('sha256').update(fs.readFileSync(path.join(out,'settings-baseline-native.exe'))).digest('hex'),args:nativeArgs,scope:monitorEditor?'monitor-editor':monitorUnderlay?'monitor-underlay':controllerLighting?'controller-lighting':fanPreset?'fan-preset':quickAppList?'quick-app-list':virtualStartWriteFailure?'virtual-start-write-failure':inputRuntimePower?'input-runtime-power':upgradeBoundaries?'upgrade-boundaries-real-win32-io':serialConfigOnly?'serial-config-storage':sectionCacheOnly?'section-cache-real-win32-io':cleanupOnly?'cleanup-history-only':'original-default'},null,2)+'\n');
 const ran=runRecorded('native',path.join(out,'settings-baseline-native.exe'),nativeArgs,{cwd:out,encoding:'utf8',timeout:60000,windowsHide:true});
 fs.writeFileSync(path.join(out,'result.log'),(ran.stdout||'')+(ran.stderr||''));
 if(sectionCacheOnly||sourceMainCandidate||serialConfigOnly||virtualStartWriteFailure)verifyInputs();
@@ -88,6 +91,34 @@ if(quickAppList&&(result.status!=='PASS'||result.scope!=='quick-app-list'||resul
 if(fanPreset&&(result.status!=='PASS'||result.scope!=='fan-preset'||result.fanHandlerCases!==5||result.fanRealIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_FAN_PRESET_SCOPE_MISMATCH');
 if(controllerLighting&&(result.status!=='PASS'||result.scope!=='controller-lighting'||result.handlerCases!==10||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_CONTROLLER_LIGHTING_SCOPE_MISMATCH');
 if(monitorUnderlay&&(result.status!=='PASS'||result.scope!=='monitor-underlay'||result.handlerCases!==17||result.realIoWriters!==2||result.installedSettingsWritten!==false))throw Error('NATIVE_MONITOR_UNDERLAY_SCOPE_MISMATCH');
+if(monitorEditor&&(result.status!=='PASS'||result.scope!=='monitor-editor'||result.oldHandlerCrossedTemplate!==true||result.cases?.length!==15||result.installedSettingsWritten!==false))throw Error('NATIVE_MONITOR_EDITOR_SCOPE_MISMATCH');
+if(monitorEditor){
+ const owned=path.join(out,'owned');fs.mkdirSync(owned);
+ const initial=JSON.parse(fs.readFileSync(nativeArgs[0],'utf8'));
+ const style={radius:7,gap:8,dataPreset:'minimal',dataPresetVersion:1};
+ initial.rtss.monitorOutput={output:'ymcc',ymccCarrier:'desktop',ymccTemplate:'B',ymccTemplateRevision:20,
+  ymcc:style,ymccTemplates:{B:style}};
+ const seed=JSON.stringify(initial),main=path.join(owned,'yeman-settings.json');
+ fs.writeFileSync(path.join(owned,'before.json'),seed);fs.writeFileSync(main,seed);
+ const mutexId=crypto.randomBytes(16).toString('hex');
+ const launch=radius=>new Promise(resolve=>{
+  const args=[nativeArgs[0],'--monitor-editor-file',owned,String(radius),mutexId], startedAtUtc=new Date().toISOString();
+  const child=execFile(path.join(out,'settings-baseline-native.exe'),args,{cwd:out,env:processEnvironment,windowsHide:true,timeout:30000},(error,stdout,stderr)=>{
+   const observation={pid:child.pid,args,out:stdout,stderr,exitCode:error?.code??0,error:error?.message??null,startedAtUtc,endedAtUtc:new Date().toISOString()};
+   fs.writeFileSync(path.join(out,`editor-writer-${radius}.json`),JSON.stringify(observation,null,2)+'\n');resolve(observation);
+  });
+ });
+ const processes=await Promise.all([launch(11),launch(17)]);
+ if(processes.some(p=>p.error))throw Error('NATIVE_MONITOR_EDITOR_PROCESS_FAILED');
+ const rows=processes.map(p=>JSON.parse(p.out.trim())), winners=rows.filter(row=>row.ok), losers=rows.filter(row=>row.conflict);
+ const disk=JSON.parse(fs.readFileSync(main,'utf8')), winner=winners[0], loser=losers[0];
+ if(winners.length!==1||losers.length!==1||winner.pid===loser.pid||rows.some((row,i)=>row.pid!==processes[i].pid||row.mutexId!==mutexId)||
+    JSON.stringify(winner.document)!==JSON.stringify(loser.document)||JSON.stringify(disk)!==JSON.stringify(winner.document)||
+    disk.rtss.monitorOutput.ymcc.radius!==winner.proposedRadius||disk.rtss.monitorOutput.ymccTemplates.B.radius!==winner.proposedRadius||
+    fs.readFileSync(main+'.bak','utf8')!==seed)throw Error('NATIVE_MONITOR_EDITOR_CROSS_PROCESS_SCOPE_MISMATCH');
+ verifyInputs();
+ result.realIoProcesses=rows.map(({document,...receipt})=>receipt);
+}
 if(virtualStartWriteFailure){
  const rows=result.caseRecords;
  if(result.status!=='PASS'||result.scope!=='virtual-start-write-failure'||result.cases!==1||!Array.isArray(rows)||rows.length!==1||rows[0].name!=='admitted-write-failure-and-explicit-retry'||rows[0].pass!==true||!Number.isInteger(rows[0].assertions)||rows[0].assertions<1||result.installedSettingsWritten!==false||result.hardwareValidated!==false)throw Error('NATIVE_VIRTUAL_START_WRITE_FAILURE_SCOPE_MISMATCH');

@@ -1,6 +1,6 @@
 import { admitHudDragPlacement, type HudDragPlacement } from './monitorHudDrag';
 import { deckySidebar } from './deckySidebar';
-import { readSettingsSection, saveSettingsSection, updateSettings, updateSettingsWithReceipt, updateMonitorUnderlayWithReceipt, MonitorUnderlayWriteConflict, loadSettings, cachedBootStartupReceiptOwner, type UnifiedSettings } from './settingsRepository';
+import { readSettingsSection, saveSettingsSection, updateSettings, updateSettingsWithReceipt, updateMonitorEditorWithReceipt, updateMonitorUnderlayWithReceipt, MonitorUnderlayWriteConflict, loadSettings, cachedBootStartupReceiptOwner, type UnifiedSettings } from './settingsRepository';
 import { captureBootPreferenceWrite, assertBootPreferenceOwner, bootStartupReceiptOwner, projectBootPreferenceExtensions, type BootStartupReceiptOwner, type BootPreferenceWrite } from './bootModeGlobalPreferences';
 import { normalizeBootStartupResult } from './bootModeModel';
 import { equalSettingsDocuments } from './settingsBaseline';
@@ -73,9 +73,11 @@ export async function saveMonitorEditorChanges(changes: ReadonlyMap<string, Moni
   let context: string | undefined;
   const changed = new Set<string>();
   class Unchanged extends Error { constructor(readonly saved: MonitorOutputPreferences) { super(); } }
+  const confirms = (saved: MonitorOutputPreferences) => monitorEditorContext(saved) === context &&
+    [...changes.values()].every(change => change.matches(saved));
   let saved: MonitorOutputPreferences;
   try {
-    saved = await updateSettingsWithReceipt(settings => {
+    saved = await updateMonitorEditorWithReceipt(settings => {
       const raw = settings.rtss.monitorOutput;
       const current = selectableMonitorOutput(raw);
       const initial = monitorEditorContext(current);
@@ -92,13 +94,10 @@ export async function saveMonitorEditorChanges(changes: ReadonlyMap<string, Moni
       const requested = normalizeMonitorOutput(current);
       context = monitorEditorContext(requested);
       settings.rtss.monitorOutput = mergeMonitorPreferences(raw, requested);
-    }, settings => selectableMonitorOutput(settings.rtss.monitorOutput));
+    }, settings => selectableMonitorOutput(settings.rtss.monitorOutput), confirms);
   } catch (error) {
     if (error instanceof Unchanged) return { saved: error.saved, changed };
     throw error;
-  }
-  if (monitorEditorContext(saved) !== context || [...changes.values()].some(change => !change.matches(saved))) {
-    throw Error('监控设置保存回读不一致');
   }
   for (const listener of preferenceListeners) { try { listener(saved, { origin: 'ordinary' }); } catch {} }
   return { saved, changed };
@@ -160,7 +159,7 @@ export async function saveMonitorHudChoice(context: string, choice: MonitorHudCh
   const confirms = (preferences: MonitorOutputPreferences) => matchesMonitorHudChoice(preferences, context, choice, requested);
   try {
     committed = choice.key === 'underlayImage' ? await updateMonitorUnderlayWithReceipt(mutate, selected, confirms)
-      : await updateSettingsWithReceipt(mutate, selected);
+      : await updateMonitorEditorWithReceipt(mutate, selected, confirms);
   } catch (error) {
     if (error instanceof MonitorUnderlayWriteConflict) {
       const current = selectableMonitorOutput(error.monitorOutput);
