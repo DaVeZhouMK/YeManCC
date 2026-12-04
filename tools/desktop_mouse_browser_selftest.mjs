@@ -36,9 +36,12 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
   import {createApp,nextTick} from 'vue';import Card from '@/components/ControllerShortcutsCard.vue';import {startGamepad} from '@/gamepad/engine';
   import {gamepadSerialPending} from '@/gamepad/serial';import {bindKeyFeedbackDocument} from '@/bridge/keyFeedback';
   import {getSharedPowerLifecycle,sharedPowerWriteScope} from '@/bridge/powerLifecycleState';
+  import {acceptMouseModeState} from '@/bridge/mouseModeState';
   const presets=${JSON.stringify(presets)};let saved=structuredClone(presets[0]),sequence=0,inputSequence=0,mode='auto',backend='ymcc';
   const session='desktop-mouse-fixture';
-  window.sounds=[];window.writes=[];window.widths=[];window.mock=async(name,args)=>{
+  const state=()=>({ok:true,mode,backend,on:false,stateKnown:true,controlAllowed:true,ymccAvailable:true,provider:'ymcc',scene:'ymcc',sequence:++sequence});
+  window.publishBackendFixture=()=>acceptMouseModeState(state());
+  window.sounds=[];window.writes=[];window.widths=[];window.backendCalls=[];window.mock=async(name,args)=>{
     if(name==='power.lifecycle')return {phase:'ready',known:true,generation:3,suspendSerial:2,observedNotificationSequence:10,publicationRevision:1,inputReady:true,hardwareWritesAllowed:true};
     if(name==='window.controllerEditorWidth'){window.widths.push(args);return {ok:true};}
     if(name==='mouseMode.profile.set'){
@@ -51,8 +54,20 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
     }
     if(name.startsWith('mouseMode.profile'))return {ok:true,profile:structuredClone(saved),presets};
     if(name==='mouseMode.rules.get')return {ok:true,blacklist:[],whitelist:[]};
-    if(name==='mouseMode.setPolicy')mode=args.mode;if(name==='mouseMode.setBackend')backend=args.backend;
-    return {ok:true,mode,backend,on:false,stateKnown:true,controlAllowed:true,ymccAvailable:true,provider:'ymcc',scene:'ymcc',sequence:++sequence};
+    if(name==='mouseMode.setPolicy')mode=args.mode;
+    if(name==='mouseMode.setBackend'){
+      window.backendCalls.push(args.backend);
+      const prior=state(),reply=window.backendReply;
+      if(reply)await new Promise(resolve=>{window.releaseBackend=()=>{window.releaseBackend=null;resolve();};});
+      if(reply==='denied')return {...prior,ok:false,error:'Fixture refused backend',fallbackRestored:true};
+      if(reply==='timeout')throw Error('IPC command timed out: mouseMode.setBackend');
+      if(reply==='mismatch')return prior;
+      if(reply==='pending')return {...prior,pending:true};
+      if(reply==='matching-pending'||reply==='unknown')return {...prior,backend:args.backend,pending:reply==='matching-pending',stateKnown:reply!=='unknown'};
+      if(reply==='superseded')return {...prior,backend:args.backend};
+      backend=args.backend;
+    }
+    return state();
   };
   const router={currentRoute:{value:{path:'/mouse'}},push:async()=>{window.navigated=true;}};
   bindKeyFeedbackDocument(session,{sound:true,volume:100,vibration:false,intensity:1});
@@ -90,7 +105,7 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
 await bound(fileURLToPath(import.meta.url));
 const appStyles=(await Promise.all(['tokens.css','gamepad.css','integratedConsole.css'].map(file=>bound(path.join(root,'src/styles',file))))).join('\n');
 const js=result.outputFiles[0].text;
-const html=`<!doctype html><meta charset="utf-8"><style>${appStyles}\n${styles.join('\n')}\nbody{background:var(--bg-solid)}#app{width:370px;margin:25px}</style><main class="app-root"><div class="integrated-page-body" id="app"></div></main><script src=/fixture.js></script>`;
+const html=`<!doctype html><meta charset="utf-8"><style>${appStyles}\n${styles.join('\n')}\nbody{background:var(--bg-solid)}#app{width:370px;margin:25px}</style><main class="app-root"><div class="integrated-page-body" id="app" data-gp-scope="touch-mouse-page" data-gp-spatial="nearest"></div></main><script src=/fixture.js></script>`;
 const server=createServer(async(req,res)=>{
   try{
     if(/^\/(?:desktop-mouse-glyphs\/[a-z_]+\.png|controller-diagrams\/xbox\.svg)$/.test(req.url)){
@@ -248,7 +263,68 @@ try{
     await page.locator('#fixture-cover').evaluate(el=>el.remove());
     await page.getByRole('button',{name:'关闭',exact:true}).click();await trigger.waitFor({state:'detached'});
     await page.getByRole('button',{name:'自动',exact:true}).click();await trigger.waitFor();
-    await page.getByRole('button',{name:'JoyXoff',exact:true}).click();await trigger.waitFor({state:'detached'});
+    const ymcc=page.getByRole('button',{name:'YMCC 鼠标',exact:true}),joy=page.getByRole('button',{name:'JoyXoff',exact:true});
+    const setBackendReply=value=>page.evaluate(value=>{window.backendReply=value;},value);
+    const heldBackend=()=>page.waitForFunction(()=>typeof window.releaseBackend==='function');
+    const finishBackend=async()=>{
+      await page.evaluate(()=>window.releaseBackend());
+      await page.locator('.mouse-backend-buttons button:enabled').first().waitFor();
+    };
+    const backendCalls=()=>page.evaluate(()=>window.backendCalls.slice());
+    const active=control=>control.evaluate(el=>el===document.activeElement);
+    const selected=control=>control.evaluate(el=>el.classList.contains('active'));
+    const closeNotice=page.getByRole('button',{name:'关闭提示',exact:true});
+    await ymcc.focus();const sameSound=await pad('confirm');
+    assert.deepEqual(await backendCalls(),[]);
+    assert.deepEqual(await pad('nav-right'),sound('BasicNav'));assert.ok(await active(joy));
+    await setBackendReply('accepted');
+    const earlyA=await pad('confirm');
+    await heldBackend();const pendingA=await sounds();assert.ok(await selected(ymcc));
+    await finishBackend();assert.ok(await selected(joy));const settledA=await sounds();
+    await trigger.waitFor({state:'detached'});
+    await clear();await ymcc.tap();await heldBackend();const pendingTouch=await sounds();
+    await finishBackend();assert.ok(await selected(ymcc));
+    assert.deepEqual({sameSound,earlyA,pendingA,settledA,pendingTouch,settledTouch:await sounds()},
+      {sameSound:[],earlyA:[],pendingA:[],settledA:sound('DefaultOk'),pendingTouch:[],settledTouch:sound('DefaultOk')});
+
+    for(const result of ['pending','mismatch','superseded','denied','timeout']){
+      await setBackendReply(result);await joy.focus();
+      assert.deepEqual(await pad('confirm'),[]);await heldBackend();
+      if(result==='superseded')await page.evaluate(()=>window.publishBackendFixture());
+      await finishBackend();assert.ok(await selected(ymcc));
+      assert.deepEqual(await sounds(),[],result+' must not confirm a backend switch');
+      if(result==='denied'){
+        await closeNotice.waitFor();await clear();await closeNotice.tap();
+        assert.deepEqual(await sounds(),sound('DefaultOk'),'Touch acknowledgement owns a distinct cue');
+        await closeNotice.waitFor({state:'detached'});
+        assert.ok(await active(joy),'Closing the focused notice restores the rejected choice');
+      }
+    }
+    await closeNotice.waitFor();await joy.focus();
+    assert.deepEqual(await pad('nav-down'),sound('BasicNav'));assert.ok(await active(closeNotice));
+    assert.deepEqual(await pad('back'),sound('DefaultOk'));await closeNotice.waitFor({state:'detached'});assert.ok(await active(joy));
+
+    await setBackendReply('denied');assert.deepEqual(await pad('confirm'),[]);await heldBackend();await finishBackend();
+    await closeNotice.focus();assert.deepEqual(await pad('confirm'),sound('DefaultOk'));await closeNotice.waitFor({state:'detached'});
+    await setBackendReply('denied');await joy.focus();assert.deepEqual(await pad('confirm'),[]);await heldBackend();await finishBackend();
+    await closeNotice.focus();assert.deepEqual(await pad('back',[2,2,9]),[]);await closeNotice.waitFor({state:'detached'});
+    await setBackendReply('accepted');await joy.focus();assert.deepEqual(await pad('confirm',[2,2,9]),[]);await heldBackend();await finishBackend();
+    assert.ok(await selected(joy));assert.deepEqual(await sounds(),[],'An old A may operate without borrowing sound');
+    assert.deepEqual(await backendCalls(),['joyxoff','ymcc',...Array(8).fill('joyxoff')]);
+
+    for(const result of ['matching-pending','unknown']){
+      await setBackendReply(result);await ymcc.focus();assert.deepEqual(await pad('confirm'),[]);await heldBackend();
+      await finishBackend();assert.ok(await selected(ymcc));assert.deepEqual(await sounds(),[],'Backend identity alone is not a settled confirmation');
+      await setBackendReply('accepted');await joy.focus();assert.deepEqual(await pad('confirm'),[]);await heldBackend();
+      await finishBackend();assert.ok(await selected(joy));assert.deepEqual(await sounds(),sound('DefaultOk'));
+    }
+    await ymcc.focus();assert.deepEqual(await pad('confirm'),[]);await heldBackend();
+    await page.evaluate(()=>{
+      window.dispatchEvent(new Event('ipc:window.hidden'));
+      window.dispatchEvent(new Event('ipc:window.shown'));
+    });
+    await finishBackend();assert.ok(await selected(ymcc));assert.deepEqual(await sounds(),[],'Leaving the window retires a pending cue');
+    assert.deepEqual((await backendCalls()).slice(10),['ymcc','joyxoff','ymcc','joyxoff','ymcc']);
     assert.deepEqual(errors,[]);cases.push({width:1280,height,passed:true,editorOpenCue:openSound,editorBackCue:backSound});await page.close();
   }
   for(const [file,digest] of [...sources])assert.equal(hash(await fs.readFile(file)),digest,`source changed: ${file}`);

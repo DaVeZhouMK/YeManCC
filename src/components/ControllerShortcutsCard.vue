@@ -2,8 +2,8 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref } from 'vue';
 import MouseModeSettings from '@/components/MouseModeSettings.vue';
 import DesktopMouseProfile from '@/components/DesktopMouseProfile.vue';
-import {acceptMouseModeState} from '@/bridge/mouseModeState';
-import {mouseModeState} from '@/bridge/mouseModeState';
+import { acceptMouseModeState, mouseModeState } from '@/bridge/mouseModeState';
+import { captureKeyFeedbackAction, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import SteamDeckMouseSensitivity from '@/components/SteamDeckMouseSensitivity.vue';
 import GamepadVisualizer from '@/components/GamepadVisualizer.vue';
 import { useShortcutPreviewFocus } from '@/composables/useShortcutPreviewFocus';
@@ -11,6 +11,7 @@ import InlineIcon from '@/components/InlineIcon.vue';
 import { oemKeysGet, summonGet, summonSet, type GamepadSettings } from '@/bridge/yeman';
 import { setMouseBackend, type MouseBackend, type MouseModeState } from '@/bridge/gameproc';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { preserveControllerShortcutRecords } from '@/bridge/controllerShortcutStorage';
 import { globalShortcutContainer, effectiveShortcutContainer, hasModeShortcutOverride, hasStoredGlobalShortcuts } from '@/bridge/bootModeSharedShortcuts';
 import { formatControllerShortcutDisplayInputs } from '@/bridge/controllerOemPresentation';
@@ -70,6 +71,8 @@ const gamepad = ref<GamepadSettings>({
 });
 const mouseBackendBusy = ref(false);
 const mouseBackendNotice = ref('');
+const mouseBackendNoticeElement = ref<HTMLElement|null>(null);
+let mouseBackendNoticeSource: HTMLElement|null = null;
 
 function cloneRules(value: readonly ControllerShortcutRule[]): ControllerShortcutRule[] {
   return value.map((rule) => ({ ...rule, inputs: rule.inputs.map((input) => ({ ...input })), params: { ...rule.params } }));
@@ -176,36 +179,68 @@ async function changePage(delta: number): Promise<void> {
 function onRulesUpdated(): void {
   if (!busy.value) void load().catch(() => undefined);
 }
-function applyMouseBackend(result: MouseModeState): void {
-  if (!acceptMouseModeState(result)) return;
+function applyMouseBackend(result: MouseModeState): boolean {
+  if ((result.backend !== 'ymcc' && result.backend !== 'joyxoff') || !acceptMouseModeState(result)) return false;
   gamepad.value = { ...gamepad.value, mouseBackend: result.backend };
   window.dispatchEvent(new CustomEvent('mouse-mode:backend-changed', { detail: { backend: result.backend } }));
   window.dispatchEvent(new CustomEvent('gp:mouse-mode', { detail: { ...result } }));
+  return true;
 }
-async function onMouseBackend(backend: MouseBackend): Promise<void> {
+async function onMouseBackend(backend: MouseBackend, event: MouseEvent): Promise<void> {
   if (props.disabled || props.steamDeckActive || mouseBackendBusy.value || gamepad.value.mouseBackend === backend) return;
+  const source = event.currentTarget as HTMLElement;
+  const confirm = captureKeyFeedbackAction(event);
+  const sequence = mouseModeState.value?.sequence ?? 0;
   mouseBackendBusy.value = true;
   mouseBackendNotice.value = '';
+  mouseBackendNoticeSource = null;
   const before = gamepad.value.mouseBackend;
   try {
     const result = await setMouseBackend(backend);
     if (!result.ok) {
       gamepad.value = { ...gamepad.value, mouseBackend: before };
       const message = result.error || '模拟鼠标方案不可用';
+      mouseBackendNoticeSource = source;
       mouseBackendNotice.value = result.fallbackRestored ? `${message} 已保留原鼠标方案。` : message;
       return;
     }
-    applyMouseBackend(result);
+    if (applyMouseBackend(result) && result.ok === true && result.backend === backend && result.provider === 'ymcc' &&
+        result.controlAllowed === true && result.stateKnown === true && result.pending !== true &&
+        !('superseded' in result && result.superseded === true) && !props.disabled && !props.steamDeckActive) {
+      const current = mouseModeState.value;
+      if (current?.backend === backend && current.sequence === result.sequence && current.sequence > sequence) confirm?.();
+    }
   } catch (error) {
     gamepad.value = { ...gamepad.value, mouseBackend: before };
     const message = error instanceof Error ? error.message : String(error);
+    mouseBackendNoticeSource = source;
     mouseBackendNotice.value = message.startsWith('IPC command timed out:') ? '鼠标方案响应超时，当前状态未确认。可以返回或重新选择方案。' : `方案切换失败：${message}`;
   }
   finally { mouseBackendBusy.value = false; }
 }
+function retireMouseBackendNotice(element: Element) {
+  if (element instanceof HTMLElement) element.inert = true;
+}
+function dismissMouseBackendNotice(origin: KeyFeedbackScope|null): boolean {
+  const notice = mouseBackendNoticeElement.value;
+  if (!mouseBackendNotice.value || !notice?.isConnected || !isControlAvailable(notice)) return false;
+  const modal = topGamepadModal(document);
+  if (modal && !modal.contains(notice)) return false;
+  const restore = notice.contains(document.activeElement) ? mouseBackendNoticeSource : null;
+  sendKeyFeedback('DefaultOk', notice, origin);
+  mouseBackendNotice.value = '';
+  mouseBackendNoticeSource = null;
+  if (restore) void nextTick(() => {
+    if (restore.isConnected && isControlAvailable(restore) &&
+        (document.activeElement === document.body || notice.contains(document.activeElement))) focusGamepadElement(restore);
+  });
+  return true;
+}
+function closeMouseBackendNotice(event: MouseEvent) {
+  dismissMouseBackendNotice(captureKeyFeedbackPopupActivation(event));
+}
 function onGamepadBack(event:Event) {
-  if(event.defaultPrevented||!mouseBackendNotice.value||document.querySelector('[data-gp-modal]'))return;
-  event.preventDefault();mouseBackendNotice.value='';
+  if (!event.defaultPrevented && dismissMouseBackendNotice(captureKeyFeedbackGamepadPower())) event.preventDefault();
 }
 
 onMounted(() => {
@@ -252,11 +287,11 @@ onBeforeUnmount(() => {
       <div class="mouse-mode-backends"><span>鼠标模式后端</span>
       <div class="mouse-backend-control">
         <div class="mouse-backend-buttons">
-          <button type="button" :class="{ active: !steamDeckActive && gamepad.mouseBackend === 'ymcc' }" :disabled="disabled || steamDeckActive || mouseBackendBusy || settingsBusy || mouseModeState?.ymccAvailable === false" @click="onMouseBackend('ymcc')">YMCC 鼠标</button>
-          <button type="button" :class="{ active: !steamDeckActive && gamepad.mouseBackend === 'joyxoff' }" :disabled="disabled || steamDeckActive || mouseBackendBusy || settingsBusy" @click="onMouseBackend('joyxoff')">JoyXoff</button>
+          <button type="button" :class="{ active: !steamDeckActive && gamepad.mouseBackend === 'ymcc' }" :aria-pressed="!steamDeckActive && gamepad.mouseBackend === 'ymcc'" :disabled="disabled || steamDeckActive || mouseBackendBusy || settingsBusy || mouseModeState?.ymccAvailable === false" data-key-feedback-own-cue @click="onMouseBackend('ymcc',$event)">YMCC 鼠标</button>
+          <button type="button" :class="{ active: !steamDeckActive && gamepad.mouseBackend === 'joyxoff' }" :aria-pressed="!steamDeckActive && gamepad.mouseBackend === 'joyxoff'" :disabled="disabled || steamDeckActive || mouseBackendBusy || settingsBusy" data-key-feedback-own-cue @click="onMouseBackend('joyxoff',$event)">JoyXoff</button>
           <button type="button" class="steamdeck-backend" :class="{active:steamDeckActive}" disabled :aria-pressed="steamDeckActive" :title="steamDeckActive ? '由 Steam 管理' : '仅 SD 虚拟手柄可用'">SteamDeck</button>
         </div>
-        <Transition name="mouse-pop"><div v-if="mouseBackendNotice" class="mouse-backend-popover" role="alert"><InlineIcon name="warning" size="15px" /><span>{{ mouseBackendNotice }}</span><button type="button" aria-label="关闭提示" @click="mouseBackendNotice = ''">×</button></div></Transition>
+        <Transition name="mouse-pop" @before-leave="retireMouseBackendNotice"><div v-if="mouseBackendNotice" ref="mouseBackendNoticeElement" class="mouse-backend-popover" role="alert"><InlineIcon name="warning" size="15px" /><span>{{ mouseBackendNotice }}</span><button type="button" aria-label="关闭提示" data-key-feedback-own-cue @click="closeMouseBackendNotice">×</button></div></Transition>
       </div></div>
       <small v-if="!steamDeckActive" class="sd-backend-hint">SteamDeck：仅 SD 虚拟手柄可用</small>
       <SteamDeckMouseSensitivity v-if="steamDeckActive" class="mouse-mode-sensitivity" :disabled="busy || mouseBackendBusy || settingsBusy" />
