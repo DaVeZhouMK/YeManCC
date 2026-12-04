@@ -50,7 +50,7 @@ void execute(std::wstring script) {
     check(SUCCEEDED(result),"script failed or missed capability event");
 }
 void post(uint64_t sequence,bool committed,Action action=Action::Playback) {
-    const std::wstring command=action==Action::ScanRootRemoval?L"libraryScanRootRemovalFeedback":action==Action::LaunchFile?L"libraryLaunchFileFeedback":
+    const std::wstring command=action==Action::SteamCardCommit?L"librarySteamCardCommitFeedback":action==Action::ScanRootRemoval?L"libraryScanRootRemovalFeedback":action==Action::LaunchFile?L"libraryLaunchFileFeedback":
         action==Action::EditorSave?L"libraryEditorSaveFeedback":L"libraryPlaybackFeedback";
     execute(L"window.fixtureReady === true && (chrome.webview.postMessage({id:0,command:'"+command+L"',arguments:{sequence:"+
         std::to_wstring(sequence)+L",committed:"+(committed?L"true":L"false")+L"}}),true)");
@@ -182,6 +182,29 @@ void checkScanRootWrites(const fs::path& root) {
     }
     std::cout<<"SCAN_ROOT_NATIVE_WRITES_OK\n";
 }
+void checkSteamAddReceipt(const fs::path& root) {
+    const auto plan=g_dataRoot/L"state"/L"steam-add-plan.json";
+    const auto steam=root/L"fixture-steam", shortcuts=steam/L"userdata"/L"1000"/L"config"/L"shortcuts.vdf";
+    const auto directory=toUtf8(root.wstring()), primary=toUtf8((root/L"game.exe").wstring());
+    const json target={{"accountId","1000"},{"steamRoot",toUtf8(steam.wstring())}};
+    const json valid={{"schemaVersion",1},{"mode","steam-library-add-commit"},{"committed",true},{"shortcutsVdfModified",true},
+        {"accountId","1000"},{"dataRoot",toUtf8(g_dataRoot.wstring())},{"libraryState",toUtf8((g_dataRoot/L"state"/L"library-scan.json").wstring())},
+        {"shortcutsVdf",toUtf8(shortcuts.wstring())},{"requestedSelections",json::array({directory})},{"summary",json::object()},
+        {"items",json::array({{{"gameDirectory",directory},{"primaryExecutable",primary},{"selectedForAdd",true},{"status","added-to-steam"}}})}};
+    writeJsonWithLocalBackup(plan,valid,false);
+    const auto line="STEAM_ADD_RESULT_RECEIPT: sha256-v1:"+custom_steam_library::plan_receipt::addCompletionDigest(valid)+"\n";
+    check(readSteamAddCompletion(ProcessResult{0,line},plan,target)==valid,"verified account receipt differs from original");
+    for(const auto& output:{std::string{},line+line,line+"WORKER_OUTPUT_TRUNCATED"}){
+        bool rejected=false;try{(void)readSteamAddCompletion(ProcessResult{0,output},plan,target);}catch(const std::runtime_error&){rejected=true;}
+        check(rejected,"missing, duplicate or truncated add receipt was accepted");
+    }
+    auto changed=valid;
+    changed["items"][0]["primaryExecutable"]=primary+".different";
+    writeJsonWithLocalBackup(plan,changed,false);
+    bool rejected=false;
+    try{(void)readSteamAddCompletion(ProcessResult{0,line},plan,target);}catch(const std::runtime_error&){rejected=true;}
+    check(rejected,"add receipt digest did not cover the written primary identity");
+}
 int child(const fs::path& root,DWORD parent) {
     check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"CoInitializeEx");
     g_launchOptions.inputOwner=L"parent";g_launchOptions.integration=L"YeManCC";
@@ -246,9 +269,16 @@ int child(const fs::path& root,DWORD parent) {
     fixtureForeground=nullptr;windowProcedure(window,WM_ACTIVATE,WA_INACTIVE,0);
     windowProcedure(window,WM_ACTIVATE,WA_ACTIVE,0);fixtureForeground=window;
     finish(17,Action::ScanRootRemoval);
+    begin(18,Action::SteamCardCommit);g_libraryPlaybackFeedbackTicket.started-=6000;
+    post(18,true,Action::ScanRootRemoval);finish(18,Action::SteamCardCommit);post(18,true,Action::SteamCardCommit);
+    begin(19,Action::SteamCardCommit);finish(19,Action::SteamCardCommit); // sleep retired in the parent
+    begin(20,Action::SteamCardCommit);finish(20,Action::SteamCardCommit); // policy retired in the parent
+    begin(21,Action::SteamCardCommit);g_libraryPlaybackFeedbackTicket.started-=receiptLifetime(Action::SteamCardCommit)+1;
+    finish(21,Action::SteamCardCommit);
     checkEditorWrites(root);
     checkLaunchFileWrites(root);
     checkScanRootWrites(root);
+    checkSteamAddReceipt(root);
     fixtureForeground=nullptr;
     check(!IsWindowVisible(window),"fixture stole focus or showed a window");
     g_controller->Close();g_webview.Reset();g_controller.Reset();g_webviewEnvironment.Reset();
@@ -261,15 +291,18 @@ Pending grants(true);
 Pending editorGrants(Action::EditorSave);
 Pending launchGrants(Action::LaunchFile);
 Pending scanRootGrants(Action::ScanRootRemoval);
+Pending steamCardGrants(Action::SteamCardCommit);
 std::vector<uint64_t> reached,accepted;
 std::vector<uint64_t> editorReached,editorAccepted;
 std::vector<uint64_t> launchReached,launchAccepted;
 std::vector<uint64_t> scanRootReached,scanRootAccepted;
+std::vector<uint64_t> steamCardReached,steamCardAccepted;
 DWORD childPid{};
 uint64_t starts{};
 uint64_t editorStarts{};
 uint64_t launchStarts{}, managementResults{};
 uint64_t scanRootStarts{};
+uint64_t steamCardStarts{};
 Scope parentScope{};
 
 LRESULT CALLBACK receive(HWND window,UINT msg,WPARAM w,LPARAM l) {
@@ -281,6 +314,20 @@ LRESULT CALLBACK receive(HWND window,UINT msg,WPARAM w,LPARAM l) {
     const bool editor=data->dwData==editorSaveBeginTag||data->dwData==editorSaveResultTag;
     const bool launch=data->dwData==launchFileBeginTag||data->dwData==launchFileResultTag;
     const bool scanRoot=data->dwData==scanRootRemovalBeginTag||data->dwData==scanRootRemovalResultTag;
+    if(data->dwData==steamCardCommitBeginTag&&data->cbData==sizeof(Request)){
+        Request request{};std::memcpy(&request,data->lpData,sizeof(request));
+        if(request.id||request.reserved||request.action!=Action::SteamCardCommit)return FALSE;
+        parentScope.child=reinterpret_cast<uintptr_t>(source);parentScope.pid=pid;
+        const auto grant=steamCardGrants.issue(request.action,parentScope,GetTickCount64()-(steamCardStarts==0?6000:0));
+        if(++steamCardStarts==2)++parentScope.power.suspendSerial;
+        if(steamCardStarts==3)++parentScope.policy;
+        return static_cast<LRESULT>(grant.id);
+    }
+    if(data->dwData==steamCardCommitResultTag&&data->cbData==sizeof(Receipt)&&reinterpret_cast<uintptr_t>(source)==parentScope.child){
+        Receipt receipt{};std::memcpy(&receipt,data->lpData,sizeof(receipt));steamCardReached.push_back(receipt.id);
+        if(steamCardGrants.take(receipt,parentScope,GetTickCount64()).cue!=L"DefaultOk")return FALSE;
+        steamCardAccepted.push_back(receipt.id);return TRUE;
+    }
     if(data->dwData==localActionTag&&data->cbData==sizeof(Request)){
         Request request{};
         std::memcpy(&request,data->lpData,sizeof(request));
@@ -350,13 +397,15 @@ int parent(const fs::path& root) {
     std::cout<<json{{"childExit",exit},{"starts",starts},{"reached",reached},{"accepted",accepted},
         {"editorStarts",editorStarts},{"editorReached",editorReached},{"editorAccepted",editorAccepted},
         {"launchStarts",launchStarts},{"launchReached",launchReached},{"launchAccepted",launchAccepted},{"managementResults",managementResults},
-        {"scanRootStarts",scanRootStarts},{"scanRootReached",scanRootReached},{"scanRootAccepted",scanRootAccepted}}.dump()<<'\n';
+        {"scanRootStarts",scanRootStarts},{"scanRootReached",scanRootReached},{"scanRootAccepted",scanRootAccepted},
+        {"steamCardStarts",steamCardStarts},{"steamCardReached",steamCardReached},{"steamCardAccepted",steamCardAccepted}}.dump()<<'\n';
     check(exit==0,"child failed; see child-failure.txt");
     check(starts==6&&reached==std::vector<uint64_t>{1,3,4,6}&&accepted==std::vector<uint64_t>{1,6},"unexpected wire receipt sequence");
     check(editorStarts==4&&editorReached==std::vector<uint64_t>{1,3,4}&&editorAccepted==std::vector<uint64_t>{1,3},"invalid editor receipt sequence");
     check(launchStarts==2&&launchReached==std::vector<uint64_t>{1,2}&&launchAccepted==std::vector<uint64_t>{1}&&managementResults==1,
         "invalid launch or local feedback sequence");
     check(scanRootStarts==3&&scanRootReached==std::vector<uint64_t>{1,2}&&scanRootAccepted==std::vector<uint64_t>{1},"invalid scan-root feedback sequence");
+    check(steamCardStarts==4&&steamCardReached==std::vector<uint64_t>{1,2,3}&&steamCardAccepted==std::vector<uint64_t>{1},"invalid Steam card feedback sequence");
     DestroyWindow(window);
     until([&]{JOBOBJECT_BASIC_ACCOUNTING_INFORMATION stats{};return QueryInformationJobObject(job.value,JobObjectBasicAccountingInformation,&stats,sizeof(stats),nullptr)&&!stats.ActiveProcesses;},"fixture left a WebView process",10000);
     std::cout<<"PLAYBACK_FEEDBACK_NATIVE_WIRE_OK\n";

@@ -4,6 +4,7 @@ let libraryPlaybackFeedbackAvailable = false, libraryPlaybackFeedbackSequence = 
 let libraryEditorSaveFeedbackAvailable = false, libraryEditorSaveFeedbackSequence = 0, libraryEditorSaveFeedback = null;
 let libraryInteractionFeedbackAvailable = false, libraryLaunchFileFeedbackSequence = 0;
 let libraryScanRootRemovalSequence = 0, libraryScanRootRemovalFeedback = null;
+let librarySteamCardCommitSequence = 0, librarySteamCardCommitFeedback = null;
 let snapshot = { config: {}, manualOverrides: { items: {} }, library: { games: [] }, steamPlan: { items: [], summary: {} } };
 let activeTab = 'not-in-steam';
 let selectedSteamTarget = { accountId: '', steamRoot: '' };
@@ -2492,6 +2493,11 @@ function handleModalGamepadKey(event) {
       if(workspaceInputTarget(active))void saveEditorContent(workspaceFeedbackTarget(active));
       return true;
     }
+    if(event.workspaceAction&&modal.id==='edit-modal'&&active?.id==='edit-add-to-steam'){
+      event.preventDefault();event.stopPropagation();
+      if(workspaceInputTarget(active))void joinEditedGameToSteam(workspaceFeedbackTarget(active));
+      return true;
+    }
     if (modal.id === 'edit-modal' && active?.matches?.('.artwork-dropzone[data-artwork-editable="true"]')) {
       event.preventDefault(); event.stopPropagation(); return openArtworkActionMenu(active.dataset.artworkType);
     }
@@ -4260,6 +4266,7 @@ async function persistEditDraft(onArtworkSaved,withFeedback=false) {
 function setBucketOptions(value) { const select = $('#edit-bucket-select'); if (select) { select.value = value || 'auto'; refreshWorkspaceDropdown(select); } }
 function closeEdit() {
   libraryEditorSaveFeedback=null;
+  librarySteamCardCommitFeedback=null;
   ++editPresentationEpoch;nativeArtworkRefreshOwner=null;editorArtworkRenderPending=false;
   closeSharedWallpaperPlayback(false);
   closeEditLaunchMenu(false);
@@ -4720,7 +4727,41 @@ async function requestSteamCommit(directories = selectedCommitDirectories()) {
   finally { if (steamCommitRequestInFlight === context) steamCommitRequestInFlight = false; }
 }
 $('#commit-button').addEventListener('click', () => requestSteamCommit());
-async function joinEditedGameToSteam() {
+function steamCardCommitInputCurrent(intent) {
+  return steamActionContextCurrent(intent.context)&&editPresentationEpoch===intent.epoch&&editDraft===intent.draft&&
+    keyFor(selectedActionGame)===intent.key&&normalizedUiPath(selectedActionGame?.primaryExecutable)===intent.primary&&
+    !editDraft?.primaryDirty&&!editDraft?.launchEdits&&editorSaveFeedbackCurrent();
+}
+function steamCardCommitConfirmed(result,intent,updating) {
+  const receipt=steamCommitReceipts.get(result);
+  // Only the raw, digest-verified completion from this invocation counts.
+  if(!receipt||receipt!==result.steamAddCompletion||result.readOnly===true||
+     receipt.mode!=='steam-library-add-commit-all-accounts'||receipt.allSteamAccounts!==true||
+     result.steamAccountWriteWarning||receipt.accountReadWarning||receipt.accountCommitWarning||
+     receipt.partialSteamAccounts||receipt.displayAccountCompletionConfirmed===false||!Array.isArray(receipt.accountResults))return false;
+  const accounts=new Set(), files=new Set();
+  let changed=false;
+  for(const account of receipt.accountResults){
+    const file=normalizedUiPath(account?.shortcutsVdf);
+    if(account?.mode!=='steam-library-add-commit'||account.schemaVersion!==1||typeof account.accountId!=='string'||!account.accountId||
+       !file||accounts.has(account.accountId)||files.has(file)||normalizedUiPath(account.dataRoot)!==intent.context.dataRoot||
+       !Array.isArray(account.requestedSelections)||account.requestedSelections.length!==1||
+       normalizedUiPath(account.requestedSelections[0])!==intent.key||!Array.isArray(account.items))return false;
+    accounts.add(account.accountId);files.add(file);
+    let selected;
+    for(const item of account.items){
+      if(normalizedUiPath(item?.gameDirectory)!==intent.key)continue;
+      if(selected)return false;
+      selected=item;
+    }
+    if(!selected||selected.selectedForAdd!==true||normalizedUiPath(selected.primaryExecutable)!==intent.primary||selected.launchError)return false;
+    if(account.committed===true&&account.shortcutsVdfModified===true&&
+       (selected.status==='added-to-steam'||(updating&&selected.status==='already-in-steam'&&selected.launchUpdated===true)))changed=true;
+    else if(!(account.committed===false&&account.reason==='nothing-ready-to-add'&&selected.status==='already-in-steam'&&selected.launchUpdated!==true))return false;
+  }
+  return changed;
+}
+async function joinEditedGameToSteam(withFeedback=false) {
   const game=selectedActionGame,draft=editDraft;
   if(!game||game.mediaOnly||isNativeSteamGame(game)||!game.primaryExecutable||!keyFor(game))return false;
   const key=keyFor(game),dataRoot=normalizedUiPath(snapshot.dataRoot);
@@ -4731,6 +4772,13 @@ async function joinEditedGameToSteam() {
   if(editDraft?.game===game&&(editDraft.primaryDirty||editDraft.launchEdits)){showSteamAddNotice('请先保存真实主程序和启动配置，再写入 Steam。',true,dataRoot);return false;}
   const target=selectedTargetArguments([key]);
   if(canUpdateEditSteamLaunch(game,status))target.updateVbsLaunch=true;
+  let intent;
+  if(withFeedback===true&&dataRoot&&editorSaveFeedbackCurrent()){
+    const pending={sequence:++librarySteamCardCommitSequence,context:captureSteamActionContext(),
+      epoch:editPresentationEpoch,draft,key,primary:normalizedUiPath(game.primaryExecutable)};
+    if(libraryInteractionMessage('librarySteamCardCommitFeedback',{sequence:pending.sequence,committed:false}))
+      librarySteamCardCommitFeedback=intent=pending;
+  }
   const task={phase:'queued',label:'排队加入 Steam',dataRoot,awaitingReceipt:true};
   steamCommitTasks.set(key,task);refreshCardOperationState();
   try{
@@ -4738,6 +4786,11 @@ async function joinEditedGameToSteam() {
     // Steam instance is reported in the shared notice dialog; never silently closed.
     const next=await invoke('commit',target);
     const matches=typeof next?.dataRoot!=='string'||normalizedUiPath(next.dataRoot)===dataRoot;
+    if(intent&&librarySteamCardCommitFeedback===intent&&steamCommitTasks.get(key)===task&&matches&&
+       steamCardCommitInputCurrent(intent)&&steamCardCommitConfirmed(next,intent,target.updateVbsLaunch===true)){
+      librarySteamCardCommitFeedback=null;
+      libraryInteractionMessage('librarySteamCardCommitFeedback',{sequence:intent.sequence,committed:true});
+    }
     const {outcomes,accountStates}=presentSteamAdd(matches?next:null,target.selectedGameDirectories,dataRoot,gameDisplayName(game),task);
     if(dataRoot===normalizedUiPath(snapshot.dataRoot)&&matches){
       snapshot=next;
@@ -4750,9 +4803,12 @@ async function joinEditedGameToSteam() {
     }
     return true;
   }catch(error){task.phase='failed';task.label='加入失败';task.error=error?.message||String(error);showSteamAddNotice(task.error,true,dataRoot);return false;}
-  finally{delete task.awaitingReceipt;refreshCardOperationState();}
+  finally{
+    if(intent&&librarySteamCardCommitFeedback===intent)librarySteamCardCommitFeedback=null;
+    delete task.awaitingReceipt;refreshCardOperationState();
+  }
 }
-$('#edit-add-to-steam').addEventListener('click',joinEditedGameToSteam);
+$('#edit-add-to-steam').addEventListener('click',event=>joinEditedGameToSteam(workspaceTouchFeedback(event,event.currentTarget)));
 $('#steam-runtime-state')?.addEventListener('click', async () => {
   if (steamRuntimeState.running === true) await closeSteamOnly(captureSteamClient(steamRuntimeState));
   else if (steamRuntimeState.running === false) await refreshSteamRuntimeState(true);
@@ -5167,15 +5223,17 @@ function resumeSilentRefresh(){
   else if(silentRenderPending)renderSilentSnapshot();
 }
 window.addEventListener('focus',resumeSilentRefresh);
-document.addEventListener('visibilitychange',()=>{if(document.hidden){libraryPlaybackFeedback=null;libraryEditorSaveFeedback=null;libraryScanRootRemovalFeedback=null;if(editLaunchMenu)editLaunchMenu.feedback=null;suspendCardOperationState();cancelEditReturnFocus();}resumeSilentRefresh();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){libraryPlaybackFeedback=null;libraryEditorSaveFeedback=null;libraryScanRootRemovalFeedback=null;librarySteamCardCommitFeedback=null;if(editLaunchMenu)editLaunchMenu.feedback=null;suspendCardOperationState();cancelEditReturnFocus();}resumeSilentRefresh();});
 document.addEventListener('focusin',()=>{
   if(libraryEditorSaveFeedback&&!editorSaveFeedbackCurrent())libraryEditorSaveFeedback=null;
+  if(librarySteamCardCommitFeedback&&!steamCardCommitInputCurrent(librarySteamCardCommitFeedback))librarySteamCardCommitFeedback=null;
   if(editLaunchMenu?.busy&&editLaunchMenu.feedback&&activeWorkspaceModal()!==$('#edit-launch-modal'))editLaunchMenu.feedback=null;
 });
 window.addEventListener('blur',()=>{
   libraryPlaybackFeedback=null;
   libraryEditorSaveFeedback=null;
   libraryScanRootRemovalFeedback=null;
+  librarySteamCardCommitFeedback=null;
   if(editLaunchMenu)editLaunchMenu.feedback=null;
   syncLibraryAnimationActivity();
   syncEditorSearchActivity();
@@ -5187,6 +5245,7 @@ window.addEventListener('pagehide',()=>{
   libraryPlaybackFeedback=null;
   libraryEditorSaveFeedback=null;
   libraryScanRootRemovalFeedback=null;
+  librarySteamCardCommitFeedback=null;
   if(editLaunchMenu)editLaunchMenu.feedback=null;
   suspendCardOperationState();cancelEditReturnFocus();
   silentRefreshClosed=true;++silentRefreshEpoch;silentRefreshPending=true;

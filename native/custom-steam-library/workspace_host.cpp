@@ -10478,7 +10478,8 @@ static void handleLibrarySaveFeedback(const json& arguments,uint64_t binding,ymc
     const auto now=GetTickCount64();
     const bool editorSave=action==Action::EditorSave,launchFile=action==Action::LaunchFile;
     const bool scanRootRemoval=action==Action::ScanRootRemoval;
-    const auto capabilityName=(launchFile||scanRootRemoval)?interactionCapability:editorSave?editorSaveCapability:playbackCapability;
+    const bool steamCardCommit=action==Action::SteamCardCommit;
+    const auto capabilityName=(launchFile||scanRootRemoval||steamCardCommit)?interactionCapability:editorSave?editorSaveCapability:playbackCapability;
     const bool current=libraryFeedbackDocumentCurrent(window,binding);
     if(!arguments["committed"].get<bool>()){
         g_libraryPlaybackFeedbackTicket={};
@@ -10486,7 +10487,7 @@ static void handleLibrarySaveFeedback(const json& arguments,uint64_t binding,ymc
         const auto parent=librarySaveFeedbackParent(capabilityName);
         if(!parent)return;
         Request request{0,action};
-        COPYDATASTRUCT data{scanRootRemoval?scanRootRemovalBeginTag:launchFile?launchFileBeginTag:editorSave?editorSaveBeginTag:playbackBeginTag,sizeof(request),&request};
+        COPYDATASTRUCT data{steamCardCommit?steamCardCommitBeginTag:scanRootRemoval?scanRootRemovalBeginTag:launchFile?launchFileBeginTag:editorSave?editorSaveBeginTag:playbackBeginTag,sizeof(request),&request};
         DWORD_PTR ticket=0;
         if(SendMessageTimeoutW(parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),
             SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ticket)&&ticket)
@@ -10495,11 +10496,11 @@ static void handleLibrarySaveFeedback(const json& arguments,uint64_t binding,ymc
     }
     if(g_libraryPlaybackFeedbackTicket.sequence!=sequence||g_libraryPlaybackFeedbackTicket.action!=action)return;
     const auto saved=std::exchange(g_libraryPlaybackFeedbackTicket,{});
-    if(!current||saved.binding!=binding||saved.document!=document||saved.focus!=focus||now-saved.started>playbackLifetimeMs)return;
+    if(!current||saved.binding!=binding||saved.document!=document||saved.focus!=focus||now-saved.started>receiptLifetime(action))return;
     DWORD pid=0;GetWindowThreadProcessId(saved.parent,&pid);
     if(!pid||pid!=g_launchOptions.parentPid||!GetPropW(saved.parent,capabilityName))return;
     Receipt receipt{saved.ticket,Result::Confirm};
-    COPYDATASTRUCT data{scanRootRemoval?scanRootRemovalResultTag:launchFile?launchFileResultTag:editorSave?editorSaveResultTag:playbackResultTag,sizeof(receipt),&receipt};
+    COPYDATASTRUCT data{steamCardCommit?steamCardCommitResultTag:scanRootRemoval?scanRootRemovalResultTag:launchFile?launchFileResultTag:editorSave?editorSaveResultTag:playbackResultTag,sizeof(receipt),&receipt};
     DWORD_PTR ignored=0;
     (void)SendMessageTimeoutW(saved.parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),
         SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ignored);
@@ -11294,9 +11295,9 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                         handleLibraryManagementFeedback(binding);
                         return S_OK;
                     }
-                    if(!browserId&&(command=="libraryPlaybackFeedback"||command=="libraryEditorSaveFeedback"||command=="libraryLaunchFileFeedback"||command=="libraryScanRootRemovalFeedback")){
+                    if(!browserId&&(command=="libraryPlaybackFeedback"||command=="libraryEditorSaveFeedback"||command=="libraryLaunchFileFeedback"||command=="libraryScanRootRemovalFeedback"||command=="librarySteamCardCommitFeedback")){
                         using ymcc::libraryfeedback::Action;
-                        handleLibrarySaveFeedback(arguments,binding,command=="libraryScanRootRemovalFeedback"?Action::ScanRootRemoval:command=="libraryLaunchFileFeedback"?Action::LaunchFile:
+                        handleLibrarySaveFeedback(arguments,binding,command=="librarySteamCardCommitFeedback"?Action::SteamCardCommit:command=="libraryScanRootRemovalFeedback"?Action::ScanRootRemoval:command=="libraryLaunchFileFeedback"?Action::LaunchFile:
                             command=="libraryEditorSaveFeedback"?Action::EditorSave:Action::Playback);
                         return S_OK;
                     }

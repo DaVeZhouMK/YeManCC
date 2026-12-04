@@ -19,8 +19,9 @@ const selectedSidebarCases=process.env.YMCC_LIBRARY_CONTROLLER_CASES?JSON.parse(
 const editorSaveCases=[720,800].map(height=>'editor-save-feedback-'+height);
 const interactionCases=[720,800].map(height=>'vbs-and-management-feedback-'+height);
 const scanRootCases=[720,800].map(height=>'scan-root-removal-feedback-'+height);
+const steamCardFeedbackCases=[720,800].map(height=>'single-card-steam-feedback-'+height);
 const sidebarCaseNames=[[1280,720],[1280,800],[1920,1080]].map(([w,h])=>'single-card-action-row-and-controller-navigation-'+w+'x'+h).concat([...fs.readFileSync(fileURLToPath(import.meta.url),'utf8').matchAll(/await test\('([^']+)'\s*,/g)].map(match=>match[1]).filter(name=>!name.endsWith('-')));
-sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases);
+sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases);
 if(selectedSidebarCases)assert(Array.isArray(selectedSidebarCases)&&selectedSidebarCases.length>0&&new Set(selectedSidebarCases).size===selectedSidebarCases.length&&selectedSidebarCases.every(name=>sidebarCaseNames.includes(name)),'Unknown/empty/duplicate controller sidebar selection');
 const ui = process.env.YEMAN_LIBRARY_UI_DIRECTORY ? path.resolve(process.env.YEMAN_LIBRARY_UI_DIRECTORY) : path.join(repo, 'CustomSteamLibrary/workspace-ui');
 assert(ui === path.join(repo, 'CustomSteamLibrary/workspace-ui') || ui.startsWith(build + path.sep), 'UI override must be an isolated Build package');
@@ -697,11 +698,16 @@ try {
     `);
   }
   await test('single-card-write-progress-stays-inline-until-complete', `
-    await resetCommitFixture();window.fixtureHoldCommit=true;const key=keyFor(selectedActionGame);await openSingleCommit();await frames();
-    check($('#busy').classList.contains('hidden')&&$('#steam-commit-modal').classList.contains('hidden')&&activeWorkspaceModal().id==='edit-modal','Commit progress took modal ownership');
-    check($('#edit-status').textContent.includes('排队')&&$('#edit-add-to-steam').disabled,'Current card omitted its pending status');
-    window.fixtureCommitReleases.shift()();await waitFor(()=>steamCommitTasks.get(key)?.phase==='completed');await frames();
-    check(editorOpen()&&!$('#edit-add-to-steam').disabled&&$('#edit-status').textContent.includes('已加入')&&activeWorkspaceModal()?.id==='steam-add-notice-modal','Completion did not restore controls with a result popup');window.fixtureHoldCommit=false;
+    await resetCommitFixture();window.fixtureHoldCommit=true;const key=keyFor(selectedActionGame);
+    const row=fixtureSnapshot.steamPlan.items.find(item=>keyFor(item)===key);
+    fixtureSnapshot.steamAddCompletion={mode:'steam-library-add-commit',committed:true,items:[{...row,status:'added-to-steam'}]};
+    try {
+      await openSingleCommit();await frames();
+      check($('#busy').classList.contains('hidden')&&$('#steam-commit-modal').classList.contains('hidden')&&activeWorkspaceModal().id==='edit-modal','Commit progress took modal ownership');
+      check($('#edit-status').textContent.includes('排队')&&$('#edit-add-to-steam').disabled,'Current card omitted its pending status');
+      window.fixtureCommitReleases.shift()();await waitFor(()=>steamCommitTasks.get(key)?.phase==='completed');await frames();
+      check(editorOpen()&&!$('#edit-add-to-steam').disabled&&$('#edit-status').textContent.includes('已加入')&&activeWorkspaceModal()?.id==='steam-add-notice-modal','Completion did not restore controls with a result popup');
+    } finally { delete fixtureSnapshot.steamAddCompletion;window.fixtureHoldCommit=false; }
   `);
   await test('single-card-target-survives-selection-page-and-background-changes', `
     await resetCommitFixture();window.fixtureHoldCommit=true;const key=keyFor(selectedActionGame);await openSingleCommit();
@@ -1000,6 +1006,97 @@ try {
     controllerBackLastAt=0;routeWorkspaceAction('back');await frames();check(editorOpen()&&$('#steam-add-notice-modal').classList.contains('hidden')&&document.activeElement===$('#edit-add-to-steam')&&commitCalls().length===1,'B failed to return to the editor without retry '+JSON.stringify({editor:editorOpen(),popup:!$('#steam-add-notice-modal').classList.contains('hidden'),focus:document.activeElement?.id,commits:commitCalls().length,queued:steamAddNotices.length}));
     routeWorkspaceAction('back');await frames();check(!editorOpen(),'Next B did not return to the library');
   `);
+  if(!selectedSidebarCases||steamCardFeedbackCases.some(name=>selectedSidebarCases.includes(name))){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    await evaluate(`
+      window.steamCardCueAction=action=>{lastDirectionalActionAt=0;controllerBackLastAt=0;const e=new CustomEvent('workspace-action',{detail:action});e.ymccFeedback=0;window.dispatchEvent(e);return e.ymccFeedback;};
+      window.steamCardCues=()=>fixtureCalls.filter(call=>call.command==='librarySteamCardCommitFeedback').map(call=>call.arguments);
+      window.expectSteamCardCues=(starts,completions)=>{
+        const cues=steamCardCues();
+        check(cues.length===starts+completions&&cues.filter(cue=>cue.committed).length===completions,'Wrong Steam card feedback: '+JSON.stringify(cues));
+        if(completions)check(cues[0].sequence===cues[1].sequence,'Confirmed a different Steam input');
+      };
+      window.stageSteamCardCue=async(updating=false)=>{
+        fixtureSnapshot.dataRoot='G:/Fixture/SteamFeedback';
+        delete fixtureSnapshot.steamAddCompletion;delete fixtureSnapshot.steamPlanSource;delete fixtureSnapshot.steamAccountWriteWarning;
+        await resetCommitFixture();fixtureEmit({kind:'event',event:'library-interaction-feedback'});
+        const item={gameDirectory:selectedActionGame.gameDirectory,primaryExecutable:selectedActionGame.primaryExecutable,selectedForAdd:true};
+        const account=(id,changed)=>({schemaVersion:1,mode:'steam-library-add-commit',accountId:id,
+          dataRoot:fixtureSnapshot.dataRoot,shortcutsVdf:'G:/Fixture/Steam/userdata/'+id+'/config/shortcuts.vdf',
+          requestedSelections:[item.gameDirectory],committed:changed,shortcutsVdfModified:changed,...(!changed?{reason:'nothing-ready-to-add'}:{}),
+          items:[{...item,status:changed?'added-to-steam':'already-in-steam'}]});
+        fixtureSnapshot.steamAddCompletion={mode:'steam-library-add-commit-all-accounts',allSteamAccounts:true,
+          accountResults:[account('1000',true),account('1001',false)]};
+        if(updating){
+          const key=keyFor(selectedActionGame);closeEdit();
+          fixtureSnapshot.steamPlan.items.find(row=>keyFor(row)===key).status='already-in-steam';
+          const [changed,current]=fixtureSnapshot.steamAddCompletion.accountResults;
+          changed.items[0].status='already-in-steam';changed.items[0].launchUpdated=true;current.items[0].launchAlreadyCurrent=true;
+          applyLibrarySnapshot(structuredClone(fixtureSnapshot));openEdit(mergedGames().find(row=>keyFor(row)===key));await frames();
+          check($('#edit-add-to-steam').textContent.includes('更新 Steam 启动'),'Wrong action for existing card');
+        }
+        focusWorkspaceElement($('#edit-save-content'));
+        check(steamCardCueAction('navigate-right')===1&&document.activeElement===$('#edit-add-to-steam'),'Direction did not reach the Steam action');
+        return keyFor(selectedActionGame);
+      };
+      window.useSteamCardA=async()=>{
+        check(steamCardCueAction('accept')===0,'A emitted generic confirmation or a premature result');
+        await waitFor(()=>commitCalls().length===1);
+      };
+      window.awaitSteamCard=async key=>{await waitFor(()=>commitCalls().length===1&&!steamCommitTasks.get(key)?.awaitingReceipt);await frames();};
+    `);
+    for(const [index,height] of [720,800].entries()){
+      const name=steamCardFeedbackCases[index];
+      if(selectedSidebarCases&&!selectedSidebarCases.includes(name))continue;
+      await command('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:1,mobile:false});
+      await test(name,`
+        let key=await stageSteamCardCue();window.fixtureHoldCommit=true;await useSteamCardA();expectSteamCardCues(1,0);
+        fixtureEmit({kind:'event',event:'steam-commit-progress',directories:[key],phase:'completed'});await frames();expectSteamCardCues(1,0);
+        const release=fixtureCommitReleases.shift();release();await awaitSteamCard(key);expectSteamCardCues(1,1);
+        release();await frames();expectSteamCardCues(1,1);
+
+        const noChange=account=>{account.committed=false;account.shortcutsVdfModified=false;account.reason='nothing-ready-to-add';account.items[0].status='already-in-steam';};
+        key=await stageSteamCardCue(true);await useSteamCardA();await awaitSteamCard(key);expectSteamCardCues(1,1);
+        check(commitCalls()[0].arguments.updateVbsLaunch===true,'Update did not use the original explicit launch transaction');
+        key=await stageSteamCardCue(true);
+        const alreadyCurrent=fixtureSnapshot.steamAddCompletion.accountResults[0];
+        noChange(alreadyCurrent);delete alreadyCurrent.items[0].launchUpdated;alreadyCurrent.items[0].launchAlreadyCurrent=true;
+        await useSteamCardA();await awaitSteamCard(key);expectSteamCardCues(1,0);
+        for(const mutate of [
+          result=>noChange(result.steamAddCompletion.accountResults[0]),
+          result=>{result.steamAddCompletion.partialSteamAccounts=true;},
+          result=>{result.steamAccountWriteWarning='unconfirmed account';},
+          result=>{result.steamAddCompletion.accountResults[0].items[0].primaryExecutable='G:/Other/Else.exe';},
+          result=>{result.steamAddCompletion.accountResults[0].requestedSelections=['G:/Other'];},
+          result=>{result.steamAddCompletion.accountResults[0].dataRoot='G:/Other';},
+          result=>{const [first,second]=result.steamAddCompletion.accountResults;second.accountId=first.accountId;},
+          result=>{result.steamAddCompletion.accountResults[0].shortcutsVdfModified=false;},
+          result=>{result.steamPlanSource='verified-steam-add-completion';result.steamPlan={...result.steamPlan,...result.steamAddCompletion};delete result.steamAddCompletion;},
+          result=>{result.steamAddCompletion.accountResults[1].items[0].launchError='launch failure';}
+        ]){
+          key=await stageSteamCardCue();mutate(fixtureSnapshot);await useSteamCardA();await awaitSteamCard(key);expectSteamCardCues(1,0);
+        }
+        key=await stageSteamCardCue();$('#edit-add-to-steam').click();await awaitSteamCard(key);expectSteamCardCues(0,0);
+        key=await stageSteamCardCue();fixtureSteamRunning=true;await useSteamCardA();await awaitSteamCard(key);expectSteamCardCues(1,0);
+        check(!fixtureCalls.some(call=>call.command==='closeSteam'),'Feedback authorized an implicit Steam close');
+
+        for(const revoke of [()=>{window.dispatchEvent(new Event('blur'));},()=>{steamCardCueAction('back');},()=>{void askConfirm('fixture overlay','covered');}]){
+          key=await stageSteamCardCue();window.fixtureHoldCommit=true;await useSteamCardA();revoke();
+          fixtureCommitReleases.shift()();await awaitSteamCard(key);expectSteamCardCues(1,0);
+        }
+      `,async()=>{
+        const key=await evaluate('stageSteamCardCue()');
+        const point=await evaluate(`(()=>{const r=$('#edit-add-to-steam').getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+        await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+        await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await evaluate(`awaitSteamCard(${JSON.stringify(key)}).then(()=>expectSteamCardCues(1,1))`);
+      });
+      await evaluate(`delete fixtureSnapshot.steamAddCompletion;delete fixtureSnapshot.steamPlanSource;delete fixtureSnapshot.steamAccountWriteWarning;true`);
+    }
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
   if(!selectedSidebarCases||selectedSidebarCases.includes('running-Steam-shows-popup-and-B-returns-to-editor')) {
     await evaluate(`resetCommitFixture().then(()=>{fixtureFailures.commit='Pointer dismissal';return joinEditedGameToSteam();})`);
     const point=await evaluate(`(()=>{const r=$('#steam-add-notice-confirm').getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+r.height/2};})()`);

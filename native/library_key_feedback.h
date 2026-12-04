@@ -17,9 +17,13 @@ inline constexpr std::uint32_t editorSaveBeginTag=0x594D4645, editorSaveResultTa
 inline constexpr std::uint32_t launchFileBeginTag=0x594D464C, launchFileResultTag=0x594D464D;
 inline constexpr std::uint32_t localActionTag=0x594D4656;
 inline constexpr std::uint32_t scanRootRemovalBeginTag=0x594D4657, scanRootRemovalResultTag=0x594D4658;
+inline constexpr std::uint32_t steamCardCommitBeginTag=0x594D4659, steamCardCommitResultTag=0x594D465A;
 inline constexpr std::uint64_t lifetimeMs=450;
 inline constexpr std::uint64_t playbackLifetimeMs=5000;
-enum class Action : std::uint32_t { None, Left, Right, Up, Down, Accept, Back, Previous, Next, Edit, Playback, EditorSave, LaunchFile, ManagementPage, ScanRootRemoval };
+enum class Action : std::uint32_t { None, Left, Right, Up, Down, Accept, Back, Previous, Next, Edit, Playback, EditorSave, LaunchFile, ManagementPage, ScanRootRemoval, SteamCardCommit };
+inline constexpr std::uint64_t receiptLifetime(Action deferred) noexcept {
+    return deferred==Action::None?lifetimeMs:deferred==Action::SteamCardCommit?30000:playbackLifetimeMs;
+}
 enum class Result : std::uint32_t { Silent, Move, Section, Open, Close, Confirm };
 struct Request { std::uint64_t id{}; Action action{}; std::uint32_t reserved{}; };
 struct Receipt { std::uint64_t id{}; Result result{}; std::uint32_t reserved{}; };
@@ -35,7 +39,7 @@ inline constexpr Action action(std::wstring_view text) noexcept {
     return Action::None;
 }
 inline constexpr std::wstring_view cue(Action a,Result result) noexcept {
-    if(a==Action::Playback||a==Action::EditorSave||a==Action::LaunchFile||a==Action::ScanRootRemoval)return result==Result::Confirm?L"DefaultOk":L"";
+    if(a==Action::Playback||a==Action::EditorSave||a==Action::LaunchFile||a==Action::ScanRootRemoval||a==Action::SteamCardCommit)return result==Result::Confirm?L"DefaultOk":L"";
     if(a==Action::ManagementPage)return result==Result::Section?L"InnerTabs":L"";
     if(a>=Action::Left&&a<=Action::Down)return result==Result::Move?L"BasicNav":L"";
     if(a==Action::Previous||a==Action::Next)return result==Result::Section?L"InnerTabs":L"";
@@ -92,7 +96,7 @@ public:
         if(slot.request.id!=receipt.id||slot.scope.child!=live.child||slot.scope.pid!=live.pid)return {};
         const auto request=slot.request;
         slot.request={};
-        if(now<slot.issued||now-slot.issued>(deferred_==Action::None?lifetimeMs:playbackLifetimeMs)||slot.scope.policy!=live.policy||
+        if(now<slot.issued||now-slot.issued>receiptLifetime(deferred_)||slot.scope.policy!=live.policy||
             !sleeppower::samePowerRevocation(slot.scope.power,live.power))return {};
         const auto selected=cue(request.action,receipt.result);
         return selected.empty()?Accepted{}:Accepted{selected,slot.scope.power};
