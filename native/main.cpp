@@ -70244,11 +70244,11 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     // Continue only a button we already own, inside that exact captured root.
     const HWND activeTaskbarCapture=move&&c.explorer&&!c.pointerOnly&&!activeMatches&&gui.hwndActive&&
         gui.hwndCapture&&!menuMode&&g_desktopMouseMapper.pointerButtonHeld()?activeCapturedTaskbar(gui):nullptr;
-    // Button-up can end capture before either the new foreground or a menu
-    // owner arrives. Only carry an existing gesture inside that taskbar.
+    // Activation, capture and menu ownership can arrive in either order,
+    // before or after button-up. Only carry an existing gesture inside that taskbar.
     const bool uncapturedHandoff=!gui.hwndCapture&&!gui.hwndMenuOwner&&!menuMode&&!(gui.flags&GUI_INMOVESIZE);
     const HWND activeTaskbarHandoff=move&&c.explorer&&!c.pointerOnly&&!activeMatches&&gui.hwndActive&&
-        uncapturedHandoff&&!g_desktopMouseMapper.pointerButtonHeld()&&g_desktopMouseMapper.pointerContinuation()?
+        uncapturedHandoff&&g_desktopMouseMapper.pointerContinuation()?
         desktopMouseShellChromeRoot(gui.hwndActive,true):nullptr;
     const auto handoffThread=activeTaskbarHandoff?GetWindowThreadProcessId(gui.hwndActive,nullptr):0;
     if(!activeMatches&&!taskbarMenuActive&&!explorerGap&&!startMenuGap&&!activeTaskbarCapture&&!handoffThread)

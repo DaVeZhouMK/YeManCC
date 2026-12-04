@@ -602,6 +602,25 @@ int main(){
             verify(step()&&moves==priorMoves+1&&onlyPositioning(),"active capture cannot outlive the exact foreground proof");
             observedWindow=10;revokeAtHit=false;activePopup=nullptr;cursor=priorCursor;
         }
+        {
+            const auto priorMoves=moves,priorWake=cursorWakeAttempts,priorReads=cursorInfoReads;
+            const auto priorCursor=cursor;
+            activePopup=hwnd(51);capture=nullptr;
+            const auto onlyPositioning=[&]{return cursorWakeAttempts==priorWake&&cursorInfoReads==priorReads&&
+                injected.size()==beforeActions+1;};
+            verify(step()&&moves==priorMoves+1&&onlyPositioning(),
+                "held A or X keeps moving when the taskbar activates without capture or menu ownership");
+            verify(!desktopMouseDispatch(click,frame)&&!desktopMouseDispatch(scroll,frame)&&onlyPositioning(),
+                "the uncaptured held handoff never issues another click or wheel");
+            hit=hwnd(62);
+            verify(step()&&moves==priorMoves+1,"an uncaptured held handoff stays on the active GUI thread");
+            hit=hwnd(55);hitAtStart=hwnd(30);
+            verify(step()&&moves==priorMoves+1,"an uncaptured held handoff cannot pull a drag out of the folder");
+            hitAtStart=hwnd(51);onceAtHit=[]{capture=hwnd(99);};
+            verify(step()&&moves==priorMoves+1&&onlyPositioning(),
+                "an uncaptured held handoff rejects foreign capture acquired during hit testing");
+            activePopup=capture=nullptr;cursor=priorCursor;
+        }
         const auto beforeCapturedGap=moves, beforeCapturedGapWake=cursorWakeAttempts;
         const auto beforeCapturedCursor=cursor;
         capture=hwnd(55);activeMissing=true;
