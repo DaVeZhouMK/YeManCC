@@ -109,7 +109,17 @@ try{
  check(seq.mode==='toggle'&&seq.steps[1].delayMs===2000&&seq.steps[0].keys.map(k=>k.code).join(',')==='ControlLeft,KeyS'&&seq.steps[2].keys.map(k=>k.code).join(',')==='ShiftLeft,KeyX','actual save retains Ctrl+S, two second wait, Shift+X and loop mode');
  check(macro.id===customF7.id&&JSON.stringify(macro.inputs)===JSON.stringify(customF7.inputs),'sequence upgrade keeps original input chord and identity');
  fs.writeFileSync(out+'/SEQUENCE-SAVED-INPUTS.json',JSON.stringify([{name:'actual editor combo sequence',input:receipt}],null,2));await defaultPage.evaluate(()=>window.__editorPreview.reopen());await defaultPage.locator('.rule-row').filter({hasText:'Ctrl + S'}).waitFor();await defaultPage.locator('.rule-row').filter({hasText:'Ctrl + S'}).click();check(await defaultPage.locator('.sequence-step').count()===4,'reopen restores all sequence rows without losing repeated keys');
- for(const height of [720,800]){await defaultPage.setViewportSize({width:1280,height});await defaultPage.locator('.sequence-key').first().click();const box=await defaultPage.locator('.keyboard-output-dialog').boundingBox();check(box.x>=0&&box.y>=0&&box.x+box.width<=1281&&box.y+box.height<=height+1,'combo keyboard stays complete at 1280x'+height);await defaultPage.locator('.keyboard-close').click();}
+ for(const height of [720,800]){
+   await defaultPage.setViewportSize({width:1280,height});
+   await defaultPage.locator('.sequence-key').first().click();
+   const box=await defaultPage.locator('.keyboard-output-dialog').boundingBox();
+   check(box.x>=0&&box.y>=0&&box.x+box.width<=1281&&box.y+box.height<=height+1,'combo keyboard stays complete at 1280x'+height);
+   const key=defaultPage.locator('.keyboard-hit-layer button[data-key-code="KeyS"]');
+   check(await key.evaluate(el=>{const r=el.getBoundingClientRect();return el.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));}),'top keyboard receives pointer input over the editor at 1280x'+height);
+   await key.click();
+   check(await key.getAttribute('aria-pressed')==='false','key click reaches the selected chord draft at 1280x'+height);
+   await defaultPage.locator('.keyboard-close').click();
+ }
  await defaultPage.locator('.sequence-key').first().click();await defaultPage.evaluate(()=>window.__editorPreview.controllerAction('nav-down'));check(await defaultPage.locator('.keyboard-combo-confirm').evaluate(el=>el===document.activeElement),'actual controller can leave keyboard grid for combo confirmation');await defaultPage.evaluate(()=>window.__editorPreview.controllerAction('confirm'));check(await defaultPage.locator('.keyboard-output-dialog').count()===0,'actual controller A confirms combo and closes popup');check(await defaultPage.evaluate(()=>document.activeElement?.matches('button:not(:disabled).focused')),'combo confirmation restores visible usable controller focus');
  await defaultPage.screenshot({path:out+'/keyboard-sequence-1280x800.png'});await defaultPage.close();
  check(errors.length===0,'no browser runtime errors');fs.writeFileSync(out+'/browser-acceptance.json',JSON.stringify({pass:true,boundary:"actual editor with explicit memory settings; no installed settings or physical input",checks,metrics,errors},null,2));console.log('PASS '+checks.length+' output/unified mixed recorder browser checks');
