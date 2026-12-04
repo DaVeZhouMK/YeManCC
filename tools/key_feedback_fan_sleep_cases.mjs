@@ -114,6 +114,78 @@ export async function fanCurveFeedback(page, input, expected) {
   assert.deepEqual(await output(page), expected('SliderDown'));
   assert.ok((await curve()).nodes[1].dutyPercent < settled.nodes[1].dutyPercent);
 
+  const cover = page.locator('[data-gp-modal="fan-curve-cover"]');
+  const coverButton = cover.getByRole('button');
+  const showCover = (focusable = true) => page.evaluate(focusable => {
+    const modal = document.createElement('section');
+    modal.dataset.gpModal = 'fan-curve-cover';
+    modal.style.cssText = 'position:fixed;inset:0;z-index:99999';
+    if (focusable) modal.append(Object.assign(document.createElement('button'), { textContent: 'Cover' }));
+    document.body.append(modal);
+  }, focusable);
+  const armDraft = async () => {
+    await second.focus();
+    const before = await label(second);
+    await tap('confirm', 'DefaultOk');
+    await tap('nav-up', 'SliderUp');
+    assert.notEqual(await label(second), before);
+    return before;
+  };
+  const beforeCoverCurve = await curve();
+  const beforeDirectionLabel = await armDraft();
+  await showCover();
+  assert.equal(await active(second), true, 'Cover must retain the old DOM focus');
+  const direction = await input('nav-up');
+  const directionResult = {
+    sounds: direction, atCover: await active(coverButton),
+    restored: await label(second) === beforeDirectionLabel, armed: await second.getAttribute('aria-pressed'),
+  };
+  await cover.evaluate(el => el.remove());
+  await first.focus();
+
+  const beforeBackLabel = await armDraft();
+  await showCover();
+  await page.evaluate(() => {
+    window.addEventListener('ipc:gamepad-back', event => {
+      const modal = document.querySelector('[data-gp-modal="fan-curve-cover"]');
+      modal.dataset.backClaimed = String(event.defaultPrevented);
+      if (!event.defaultPrevented) event.preventDefault();
+    }, { once: true });
+  });
+  const back = await input('back');
+  const backResult = {
+    sounds: back, alreadyClaimed: await cover.getAttribute('data-back-claimed'),
+    restored: await label(second) === beforeBackLabel, armed: await second.getAttribute('aria-pressed'),
+  };
+  await cover.evaluate(el => el.remove());
+
+  const beforeConfirmLabel = await armDraft();
+  await showCover(false);
+  const confirm = await input('confirm');
+  const confirmResult = {
+    sounds: confirm, restored: await label(second) === beforeConfirmLabel, armed: await second.getAttribute('aria-pressed'),
+  };
+  await cover.evaluate(el => el.remove());
+
+  const beforeCoveredDrag = await curve(), beforeCoveredDragLabel = await label(second);
+  await drag(18, false, async () => {
+    assert.notEqual(await label(second), beforeCoveredDragLabel, 'The captured pointer moved a draft');
+    await showCover();
+  });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const pointerResult = {
+    sounds: await output(page), restored: await label(second) === beforeCoveredDragLabel,
+    storedCurve: await curve(),
+  };
+  await cover.evaluate(el => el.remove());
+  assert.deepEqual({ directionResult, backResult, confirmResult, pointerResult }, {
+    directionResult: { sounds: expected('BasicNav'), atCover: true, restored: true, armed: 'false' },
+    backResult: { sounds: [], alreadyClaimed: 'false', restored: true, armed: 'false' },
+    confirmResult: { sounds: [], restored: true, armed: 'false' },
+    pointerResult: { sounds: [], restored: true, storedCurve: beforeCoveredDrag },
+  }, 'Fan draft must yield to the top modal regardless of retained focus or pointer capture');
+  assert.deepEqual(await curve(), beforeCoverCurve, 'Covered input cannot save a curve');
+
   // Sound is an output policy, not permission to edit the curve.
   await page.evaluate(() => window.__sectionFeedback.setSound(false));
   const muted = await curve();

@@ -107,27 +107,28 @@ function resetInlineEditCadence(): void {
   inlineEditLastRepeatAt = 0;
 }
 
-function activeFanNodeEditor(): HTMLElement | null {
+function keepFanNodeEditorIn(modal?: HTMLElement | null, hasDropdown?: boolean): HTMLElement | null {
   const active = document.activeElement as HTMLElement | null;
-  const activeEditor = active?.closest<HTMLElement>(
+  let editor = active?.closest<HTMLElement>(
     '[data-gp-inline-edit-scope="fan-curve-node"].edit-armed, ' +
     '[data-gp-inline-edit-active="true"][data-gp-inline-edit-scope="fan-curve-node"]',
   );
-  if (activeEditor) return activeEditor;
-  // Vue updates aria/class state one render turn after HTMLElement.click().
-  // Keep the armed node usable during that turn, even if WebView2 reports a
-  // transient focus target outside the graph button.
-  const candidates = document.querySelectorAll<HTMLElement>(
-    '[data-gp-inline-edit-scope="fan-curve-node"][data-gp-inline-edit-active="true"], ' +
-    '[data-gp-inline-edit-scope="fan-curve-node"][aria-pressed="true"], ' +
-    '[data-gp-inline-edit-scope="fan-curve-node"].edit-armed',
-  );
-  return Array.from(candidates).find((el) => {
-    const style = getComputedStyle(el);
-    const rect = el.getBoundingClientRect();
-    return style.display !== 'none' && style.visibility !== 'hidden' &&
-      rect.width > 0 && rect.height > 0 && !el.closest('[hidden], [inert]');
-  }) || null;
+  if (!editor) {
+    // WebView2 can briefly report a different focus while Vue renders A's edit marker.
+    const candidates = document.querySelectorAll<HTMLElement>(
+      '[data-gp-inline-edit-scope="fan-curve-node"][data-gp-inline-edit-active="true"], ' +
+      '[data-gp-inline-edit-scope="fan-curve-node"][aria-pressed="true"], ' +
+      '[data-gp-inline-edit-scope="fan-curve-node"].edit-armed',
+    );
+    editor = Array.from(candidates).find(el => isGamepadFocusCandidate(el));
+  }
+  if (!editor) return null;
+  const layer = modal === undefined ? topGamepadModal(document) : modal;
+  if ((!layer || layer.contains(editor)) && !(hasDropdown ?? !!openGamepadDropdown(layer)) &&
+      isGamepadFocusCandidate(editor)) return editor;
+  editor.dispatchEvent(new Event('gp:inline-edit-cancel'));
+  resetInlineEditCadence();
+  return null;
 }
 
 function fanNodeEditRepeatInterval(element: HTMLElement | null, now: number, directionKey: string): number {
@@ -932,7 +933,7 @@ function playDirectionalFocusChange(previous: Element | null): void {
   sendKeyFeedback('BasicNav', target, power);
 }
 
-function moveFocus(dx: number, dy: number, modal = topGamepadModal(document)) {
+function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fanEditor = keepFanNodeEditorIn(modal)) {
   const before = document.activeElement;
   if ((!modal || modal.contains(before)) &&
       offerPageCommand(dx < 0 ? 'nav-left' : dx > 0 ? 'nav-right' : dy < 0 ? 'nav-up' : 'nav-down')) {
@@ -947,7 +948,7 @@ function moveFocus(dx: number, dy: number, modal = topGamepadModal(document)) {
   // 可见的入口和可见的独立气泡内容都是真实焦点目标；只有 v-if 已移除、
   // inert/aria-hidden 或不可见的内容才由 focusables() 排除。
   const navEls = els;
-  const cur = activeFanNodeEditor() || document.activeElement as HTMLElement | null;
+  const cur = fanEditor || document.activeElement as HTMLElement | null;
   // 当前焦点元素必须在列表中，否则从第一个开始
   const baseIdx = cur ? navEls.indexOf(cur) : -1;
   if (baseIdx < 0) {
@@ -1271,6 +1272,7 @@ function isRangeInput(el: HTMLElement | null): el is HTMLInputElement {
 
 // ── 激活当前焦点 ──
 function activate(opts: GamepadEngineOptions, acceptPhysicalConfirm?: () => void) {
+  keepFanNodeEditorIn(); // Retire a covered edit even if the top layer has no focusable target.
   // A focused dropdown option either owns this press or is stale. Neither
   // case should redirect the same press to a parent page command.
   if (!document.activeElement?.closest(GAMEPAD_DROPDOWN_MENU) && offerPageCommand('confirm')) return;
@@ -1494,6 +1496,7 @@ function handleGamepadBack(opts: GamepadEngineOptions): void {
     return;
   }
   const trigger = openGamepadDropdown(modal)?.trigger;
+  keepFanNodeEditorIn(modal, !!trigger);
   if (trigger && !trigger.dispatchEvent(new CustomEvent('gp:dropdown-back', { bubbles: true, cancelable: true }))) return;
   if (offerPageCommand('back')) return;
   const backEvent = new CustomEvent('ipc:gamepad-back', { cancelable: true });
@@ -1566,11 +1569,14 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
 
   const dx = action === 'nav-right' ? 1 : action === 'nav-left' ? -1 : 0;
   const dy = action === 'nav-down' ? 1 : action === 'nav-up' ? -1 : 0;
+  if (dx === 0 && dy === 0) return;
+  const modal = topGamepadModal(document);
+  const ddTrigger = openGamepadDropdown(modal)?.trigger;
   // Native Raw Input is the authoritative controller path. When a fan node
   // is armed, forward the direction to the node's existing spatial-edit
   // handler instead of dropping the action and waiting for the disabled
   // browser Gamepad API loop.
-  const fanNodeEditor = (dx !== 0 || dy !== 0) ? activeFanNodeEditor() : null;
+  const fanNodeEditor = keepFanNodeEditorIn(modal, !!ddTrigger);
   if (fanNodeEditor) {
     fanNodeEditor.dispatchEvent(new CustomEvent('gp:spatial-edit', {
       bubbles: true,
@@ -1579,21 +1585,19 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
     }));
     return;
   }
-  const modal = topGamepadModal(document);
   if (keepSliderEditIn(modal)) {
     if (dx !== 0) adjustSlider(dx);
     else if (dy !== 0) cancelPerformanceSliderEdit();
     return;
   }
-  const ddTrigger = openGamepadDropdown(modal)?.trigger;
   if (ddTrigger) {
     if (dy !== 0) {
       ddTrigger.dispatchEvent(new CustomEvent('gp:dropdown-nav', { bubbles: true, detail: { dir: dy } }));
     }
     return;
   }
-  if (dx !== 0) moveFocus(dx, 0, modal);
-  else if (dy !== 0) moveFocus(0, dy, modal);
+  if (dx !== 0) moveFocus(dx, 0, modal, null);
+  else if (dy !== 0) moveFocus(0, dy, modal, null);
 }
 
 // ── 主循环 ──
@@ -1754,7 +1758,7 @@ function tick(opts: GamepadEngineOptions) {
         // （见上方 sliderEditMode 分支）。这修复了“焦点一上滑块、左右就被吃掉、无法选后续元素”。
         const dirX = heldRight ? 1 : heldLeft ? -1 : 0;
         const dirY = heldDown ? 1 : heldUp ? -1 : 0;
-        const inlineEditActive = activeFanNodeEditor();
+        const inlineEditActive = (dirX !== 0 || dirY !== 0) ? keepFanNodeEditorIn() : null;
         // A diagonal input is dispatched as one horizontal move by moveFocus;
         // use the same effective direction for the graph editor's acceleration
         // clock so changing axes never inherits the previous hold speed.
