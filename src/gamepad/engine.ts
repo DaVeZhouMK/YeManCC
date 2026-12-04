@@ -71,7 +71,7 @@ const SLIDER_ACCEL_CAP   = 12;  // 单帧最大步长（原 20）
 let gamepadConnected = false; // 追踪手柄连接状态
 let lastPadTs = 0;   // 上一帧手柄读数时间戳（用于检测唤醒后冻结快照）
 let stuckSince = 0;  // 读数停滞起始时间
-let sliderEditMode = false; // 滑块编辑模式：A 进入后，左右键调整数值，B/上下退出
+let sliderEditMode: HTMLInputElement | null = null; // Only the range armed by A owns directional edits.
 let testMode = false;       // 手柄测试模式：仅显示/检测输入，不操作程序 UI
 let testBHoldStart = 0;     // 测试模式中 B 按住退出计时
 const TEST_B_HOLD_MS = 3000;
@@ -471,7 +471,7 @@ if (typeof window !== 'undefined') {
     restartGamepadState();
     stopNativeSliderEdit();
     resetSliderCadence();
-    sliderEditMode = false;
+    sliderEditMode = null;
     startUsedAsModifier = false;
     testBHoldStart = 0;
     resetInlineEditCadence();
@@ -574,7 +574,6 @@ function offerPageCommand(action: string): boolean {
 function handleGamepadStart(_opts: GamepadEngineOptions): void {
   if (offerPageCommand('debug')) {
     cancelPerformanceSliderEdit();
-    sliderEditMode = false;
     resetInlineEditCadence();
     return;
   }
@@ -654,7 +653,7 @@ async function navigateNow(opts: GamepadEngineOptions, dir: -1 | 1, link: Native
 // 自动聚焦页面内首个可见可聚焦元素（手柄初值光标位置）
 function focusFirst(): boolean {
   // Page entry only selects a control. A is always required to edit a slider.
-  sliderEditMode = false;
+  cancelPerformanceSliderEdit();
   const els = focusables();
   if (els.length === 0) return false;
   const el = els.find(el => el.dataset.gpInitialFocus === 'true') ?? els[0];
@@ -952,7 +951,7 @@ function moveFocus(dx: number, dy: number, modal = topGamepadModal(document)) {
   // 当前焦点元素必须在列表中，否则从第一个开始
   const baseIdx = cur ? navEls.indexOf(cur) : -1;
   if (baseIdx < 0) {
-    sliderEditMode = false;
+    cancelPerformanceSliderEdit();
     if (recoverGamepadFocus(navEls)) playDirectionalFocusChange(before);
     return;
   }
@@ -1297,12 +1296,15 @@ function activate(opts: GamepadEngineOptions, acceptPhysicalConfirm?: () => void
   // 滑块：A 进入/退出编辑模式
   if (isRangeInput(el)) {
     sendKeyFeedback('DefaultOk', el);
-    if (sliderEditMode) {
-      commitSlider();
-      sliderEditMode = false;
+    if (sliderEditMode === el) {
+      sliderEditMode = null;
+      commitSlider(el);
+      if (nativeSliderEditInput === el) stopNativeSliderEdit();
+      resetSliderCadence();
       log(opts, 'A · 应用并退出滑块编辑');
     } else {
-      sliderEditMode = true;
+      cancelPerformanceSliderEdit();
+      sliderEditMode = el;
       resetSliderCadence();
       el.dispatchEvent(new CustomEvent('gp:slider-edit-start',{bubbles:true}));
       log(opts, 'A · 进入滑块编辑模式');
@@ -1378,11 +1380,8 @@ function adjustSlider(delta: number) {
   }
 }
 
-function commitSlider() {
-  const el = document.activeElement as HTMLElement | null;
-  if (el && el.tagName === 'INPUT' && (el as HTMLInputElement).type === 'range') {
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-  }
+function commitSlider(input: HTMLInputElement) {
+  input.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
 function resetSliderCadence(): void {
@@ -1404,8 +1403,11 @@ function syncNativeSliderEdit(event: Event): void {
   emitNativeEvent('gamepad.slider-edit', { active: true });
 }
 function endNativeSliderEdit(event: Event): void {
-  if (event.target !== nativeSliderEditInput) return;
-  stopNativeSliderEdit(); resetSliderCadence();
+  const ownsEdit = event.target === sliderEditMode;
+  const ownsRepeat = event.target === nativeSliderEditInput;
+  if (ownsEdit) sliderEditMode = null;
+  if (ownsRepeat) stopNativeSliderEdit();
+  if (ownsEdit || ownsRepeat) resetSliderCadence();
 }
 
 /** A panel context change cancels its edit without confirming the old value. */
@@ -1413,36 +1415,39 @@ function invalidateSliderEdit(event: Event): void {
   const detail = (event as CustomEvent<{panel?: HTMLElement; input?: HTMLInputElement}>).detail;
   const panel = detail?.panel ?? event.target;
   if (!(panel instanceof HTMLElement)) return;
-  if (nativeSliderEditInput && panel.contains(nativeSliderEditInput)) stopNativeSliderEdit();
-  resetSliderCadence();
-  if (panel.contains(document.activeElement) || (detail?.input && panel.contains(detail.input))) sliderEditMode = false;
+  const invalidates = (input: HTMLInputElement | null) => !!input && (input === detail?.input || panel.contains(input));
+  const ownsEdit = invalidates(sliderEditMode);
+  const ownsRepeat = invalidates(nativeSliderEditInput);
+  if (ownsEdit) sliderEditMode = null;
+  if (ownsRepeat) stopNativeSliderEdit();
+  if (ownsEdit || ownsRepeat) resetSliderCadence();
   for (const input of panel.querySelectorAll<HTMLInputElement>('input[type="range"]')) {
     input.dispatchEvent(new CustomEvent('gp:slider-edit-reset'));
   }
 }
 
-/** Cancel an explicitly owned slider draft; legacy ranges keep their existing behaviour. */
+/** Retire the armed range; only scoped editors restore a draft. */
 function cancelPerformanceSliderEdit(): boolean {
-  const input = document.activeElement as HTMLElement | null;
-  const panel = input?.closest<HTMLElement>('[data-gp-performance-panel],[data-gp-slider-draft]');
-  if (!sliderEditMode || !isRangeInput(input) || !panel) return false;
-  sliderEditMode = false;
-  stopNativeSliderEdit(); resetSliderCadence();
+  const input = sliderEditMode;
+  if (!input) return false;
+  sliderEditMode = null;
+  if (nativeSliderEditInput === input) stopNativeSliderEdit();
+  resetSliderCadence();
   input.dispatchEvent(new CustomEvent('gp:slider-edit-reset'));
-  panel.dispatchEvent(new CustomEvent(panel.matches('[data-gp-slider-draft]') ? 'gp:slider-edit-cancel' : 'gp:performance-edit-cancel'));
+  const panel = input.closest<HTMLElement>('[data-gp-performance-panel],[data-gp-slider-draft]');
+  if (!panel) return false;
+  if (panel.matches('[data-gp-slider-draft]')) input.dispatchEvent(new CustomEvent('gp:slider-edit-cancel', { bubbles: true }));
+  else panel.dispatchEvent(new CustomEvent('gp:performance-edit-cancel'));
   return true;
 }
 
 /** A retained DOM focus cannot keep editing after a higher layer takes over. */
-function keepSliderEditIn(modal: HTMLElement | null): boolean {
-  if (!sliderEditMode) return false;
-  const input = document.activeElement as HTMLElement | null;
-  if (isRangeInput(input) && (!modal || modal.contains(input)) && isGamepadFocusCandidate(input)) return true;
-  if (!cancelPerformanceSliderEdit()) {
-    sliderEditMode = false;
-    stopNativeSliderEdit(); resetSliderCadence();
-  }
-  return false;
+function keepSliderEditIn(modal: HTMLElement | null): HTMLInputElement | null {
+  const input = sliderEditMode;
+  if (!input) return null;
+  if (document.activeElement === input && isRangeInput(input) && (!modal || modal.contains(input)) && isGamepadFocusCandidate(input)) return input;
+  cancelPerformanceSliderEdit();
+  return null;
 }
 
 // Performance edits keep a fixed grid step and shorten only the held repeat interval.
@@ -1485,9 +1490,7 @@ function handleGamepadBack(opts: GamepadEngineOptions): void {
   // The first B exits an active slider before its enclosing modal handles B.
   // Otherwise a simulation/settings modal could close while leaving edit mode armed.
   if (keepSliderEditIn(modal)) {
-    if (cancelPerformanceSliderEdit()) { log(opts, 'B · 取消性能参数编辑'); return; }
-    sliderEditMode = false;
-    log(opts, 'B · 退出滑块编辑');
+    log(opts, cancelPerformanceSliderEdit() ? 'B · 取消性能参数编辑' : 'B · 退出滑块编辑');
     return;
   }
   const trigger = openGamepadDropdown(modal)?.trigger;
@@ -1498,7 +1501,7 @@ function handleGamepadBack(opts: GamepadEngineOptions): void {
   if (backEvent.defaultPrevented) {
     log(opts, 'B · 当前页面处理');
   } else if (sliderEditMode) {
-    sliderEditMode = false;
+    cancelPerformanceSliderEdit();
     log(opts, 'B · 退出滑块编辑');
   } else {
     setGamepadFocused(null);
@@ -1555,7 +1558,7 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
     const editing = keepSliderEditIn(modal);
     if (modal && !modal.contains(document.activeElement)) return;
     if (offerPageCommand(action)) return;
-    if (editing && sliderEditMode && isRangeInput(document.activeElement as HTMLElement)) {
+    if (editing && editing === sliderEditMode && editing === document.activeElement) {
       adjustSlider(action === 'slider-increase' ? 1 : -1);
     }
     return;
@@ -1579,7 +1582,7 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
   const modal = topGamepadModal(document);
   if (keepSliderEditIn(modal)) {
     if (dx !== 0) adjustSlider(dx);
-    else if (dy !== 0) { cancelPerformanceSliderEdit(); sliderEditMode = false; }
+    else if (dy !== 0) cancelPerformanceSliderEdit();
     return;
   }
   const ddTrigger = openGamepadDropdown(modal)?.trigger;
@@ -1737,12 +1740,11 @@ function tick(opts: GamepadEngineOptions) {
     if (startHeld) {
       startUsedAsModifier = gpSettings.tdpShortcut || gpSettings.fpsShortcut;
       lastNav = now;
-    } else if (sliderEditMode && isRangeInput(document.activeElement as HTMLElement)) {
+    } else if (sliderEditMode && sliderEditMode === document.activeElement) {
       // 滑块编辑模式：左右调整数值（线性加速），上下/B退出（B 在上方处理）
       microAdjustSlider(now, heldLeft, heldRight, b[6], b[7]);
       if (pressed(12) || pressed(13)) {
         cancelPerformanceSliderEdit();
-        sliderEditMode = false;
         log(opts, '方向键 · 退出滑块编辑');
       }
       lastNav = now;
@@ -1920,6 +1922,8 @@ export function stopGamepad() {
   traceGamepadOwnerResult('stop', 'engine-stop', 'close');
   publishOwnerTrace();
   restartGamepadState();
+  sliderEditMode = null;
+  stopNativeSliderEdit(); resetSliderCadence();
   summonActive = false;
   summonSuppress = false;
   overlayPresentationActive = false;

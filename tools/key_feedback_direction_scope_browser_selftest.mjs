@@ -180,6 +180,44 @@ try {
     assert.equal(await preset.inputValue(), original);
     assert.equal(await writes(), priorWrites, 'An interrupted edit cannot save a preset');
     cases.push({ height, path: 'an armed range cannot step, sound, consume A or B, or save from under a new modal' });
+
+    const appearance = modal.locator('[data-settings-section="appearance"]');
+    const contrast = modal.getByRole('slider', { name: '文字对比度/饱和度', exact: true });
+    const opacity = modal.getByRole('slider', { name: '背景不透明度', exact: true });
+    await appearance.focus();
+    assert.deepEqual(await input('confirm'), cue('InnerTabs'));
+    await contrast.focus();
+    assert.deepEqual(await input('nav-down'), cue('BasicNav'));
+    assert.equal(await active(opacity), true, 'The second slider is reachable in the same panel');
+    const opacityBefore = await opacity.inputValue();
+    await opacity.evaluate(el => {
+      window.__opacityChanges = [];
+      for (const type of ['input', 'change']) el.addEventListener(type, () => window.__opacityChanges.push(type));
+    });
+    const switchFocusWhileEditing = async () => {
+      await contrast.focus();
+      assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+      await opacity.focus();
+    };
+    await switchFocusWhileEditing();
+    assert.deepEqual(await input('slider-decrease'), [], 'The second range must not inherit dedicated edit steps');
+    assert.equal(await opacity.inputValue(), opacityBefore);
+    assert.deepEqual(await input('nav-up'), cue('BasicNav'), 'A moved focus uses navigation, not the previous slider mode');
+    assert.equal(await active(opacity), false);
+    assert.equal(await modal.evaluate(el => el.contains(document.activeElement)), true);
+
+    await switchFocusWhileEditing();
+    assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    assert.deepEqual(await page.evaluate(() => window.__opacityChanges), [], 'The first A on the second range must enter editing, not commit');
+    await contrast.evaluate(el => {
+      el.dispatchEvent(new CustomEvent('gp:slider-edit-end', { bubbles: true }));
+      el.closest('.slider').dispatchEvent(new CustomEvent('gp:slider-edit-invalidated', { bubbles: true, detail: { input: el } }));
+    });
+    assert.deepEqual(await input('back'), []);
+    assert.equal(await active(opacity), true, 'Late cancellation of the old range must not retire the new range');
+    assert.equal(await opacity.inputValue(), opacityBefore);
+    assert.equal(await writes(), priorWrites, 'Changing slider focus does not save either field');
+    cases.push({ height, path: 'edit ownership cannot transfer to a different range in the same panel' });
     await page.close();
   }
   assert.deepEqual(errors, []);

@@ -12,7 +12,7 @@ auditOptions.router.currentRoute = auditRouter;
  nativeCommand:(action:NativeUiAction)=>window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action}})),
  command: (action: NativeUiAction) => dispatchNativeUiAction(auditOptions, action),
  browserStart: (held: boolean, previouslyHeld: boolean, modified=false) => handleBrowserStartRelease(auditOptions,held,previouslyHeld,modified),
- editing: () => sliderEditMode,
- reset: () => { sliderEditMode = false; },
+ editing: () => Boolean(sliderEditMode),
+ reset: () => { sliderEditMode = null; },
  focus: focusGamepadElement,
 };

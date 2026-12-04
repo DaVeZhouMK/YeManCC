@@ -116,7 +116,7 @@ const plugin = { name: 'feedback-preview-fixture', setup(b) {
     let contents=source(a.path);
     if(keyFeedbackSelected&&a.path.replaceAll('\\','/').endsWith('/src/bug-report/availability.ts'))contents='export const BUG_REPORTING_AVAILABLE=true;';
     if(a.path.replaceAll('\\','/').endsWith('/src/gamepad/engine.ts')) contents+=`\nconst auditOptions={router:{currentRoute:{value:{path:'/button-mapping'}},push:async()=>{}}} as any;
-export const responsivenessAudit={command:(action:NativeUiAction)=>dispatchNativeUiAction(auditOptions,action),editing:()=>sliderEditMode,reset:()=>{sliderEditMode=false;resetSliderCadence()},repeat:(now:number,right:boolean)=>microAdjustSlider(now,!right,right,false,false)};`;
+export const responsivenessAudit={command:(action:NativeUiAction)=>dispatchNativeUiAction(auditOptions,action),editing:()=>Boolean(sliderEditMode),reset:()=>{sliderEditMode=null;resetSliderCadence()},repeat:(now:number,right:boolean)=>microAdjustSlider(now,!right,right,false,false)};`;
     return {contents,loader:a.path.endsWith('.json')?'json':'ts',resolveDir:path.dirname(a.path)};
   });
 } };
