@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, onActivated, onDeactivated, onBeforeUnmount } from 'vue';
 import Dropdown from './Dropdown.vue';
+import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
 import { gpuDedicatedMemory, parseDedicatedMemorySnapshot, formatDedicatedCapacity, dedicatedOptionLabel,
   dedicatedMemoryStatus, type DedicatedMemorySnapshot } from '@/bridge/gpuDedicatedMemory';
 const snapshot = ref<DedicatedMemorySnapshot | null>(null);
@@ -13,39 +14,52 @@ const options = computed(() => (snapshot.value?.options ?? []).map(o => ({ value
 const dirty = computed(() => !!snapshot.value && draft.value !== snapshot.value.selected);
 const status = computed(() => snapshot.value ? dedicatedMemoryStatus(snapshot.value) : '');
 function clearTimer() { if (timer !== undefined) clearInterval(timer); timer = undefined; }
+function sameAdapter(before: DedicatedMemorySnapshot, after: DedicatedMemorySnapshot | null): after is DedicatedMemorySnapshot {
+  return !!after && after.pnpId === before.pnpId && after.driverVersion === before.driverVersion &&
+    after.provider === before.provider && after.luid === before.luid;
+}
 function accept(raw: unknown, fromWrite = false) {
   const next = parseDedicatedMemorySnapshot(raw, !fromWrite);
   const previous = snapshot.value;
-  const keepDraft = !fromWrite && previous && draft.value !== previous.selected && next?.pnpId === previous.pnpId &&
-    next.driverVersion === previous.driverVersion && next.provider === previous.provider && next.luid === previous.luid &&
+  const keepDraft = !fromWrite && previous && draft.value !== previous.selected && sameAdapter(previous, next) &&
     next.options.some(o => o.id === draft.value);
   snapshot.value = next;
   receivedAt = Date.now(); clock.value = receivedAt;
-  if (!next) { clearTimer(); draft.value = ''; return; }
+  if (!next) { clearTimer(); draft.value = ''; return null; }
   if (!keepDraft) draft.value = next.selected;
   if (active && timer === undefined) timer = setInterval(() => { clock.value = Date.now(); void refresh(); }, 15000);
+  return next;
 }
-async function refresh() {
+async function refresh(feedback?: () => void) {
   if (!active || busy.value || pendingRead) return;
+  const current = feedback ? snapshot.value : null;
   const ticket = {}, epoch = generation; pendingRead = ticket;
   try {
     const raw = await gpuDedicatedMemory.read();
-    if (active && epoch === generation && pendingRead === ticket) accept(raw);
+    if (active && epoch === generation && pendingRead === ticket) {
+      const next = accept(raw);
+      if (feedback && current && sameAdapter(current, next)) feedback();
+    }
   } catch {
     if (active && epoch === generation && pendingRead === ticket) accept(null);
   } finally { if (pendingRead === ticket) pendingRead = null; }
 }
-function readCurrent() { error.value = ''; void refresh(); }
+function readCurrent(event: MouseEvent) { error.value = ''; void refresh(captureKeyFeedbackAction(event)); }
 function select(raw: string | number) { draft.value = String(raw); error.value = ''; }
-async function save() {
+async function save(event: MouseEvent) {
   const current = snapshot.value;
   if (!active || !visible.value || !current || !dirty.value || busy.value || Date.now() - receivedAt < 0 || Date.now() - receivedAt > 30000) return;
+  const feedback = captureKeyFeedbackAction(event);
+  const option = draft.value;
   busy.value = true; error.value = '';
   const epoch = ++generation; pendingRead = null;
   try {
-    const raw = await gpuDedicatedMemory.save(current.fence, draft.value);
+    const raw = await gpuDedicatedMemory.save(current.fence, option);
     if (active && epoch === generation) {
-      accept(raw, true);
+      const next = accept(raw, true);
+      // The same request must prove configuration readback, not post-reboot capacity adoption.
+      if (feedback && sameAdapter(current, next) && next.ok && next.selected === option &&
+          next.pendingOption === option && next.writeDiagnostics?.configurationReadback === true) feedback();
       if (raw && typeof raw === 'object' && 'ok' in raw && raw.ok !== true)
         error.value = '保存未确认，请读取';
     }
@@ -80,11 +94,11 @@ onBeforeUnmount(() => {
     <h3 class="card-title">专用显存</h3>
     <div class="memory-current">
       <span>当前</span><strong data-testid="dedicated-current">{{ formatDedicatedCapacity(snapshot.dedicatedBytes) }}</strong>
-      <button type="button" :disabled="busy" @click="readCurrent">读取</button>
+      <button type="button" :disabled="busy" data-key-feedback-own-cue @click="readCurrent">读取</button>
     </div>
     <div class="memory-edit">
       <Dropdown :model-value="draft" :options="options" :disabled="busy" width="140px" aria-label="专用显存容量" @update:model-value="select" />
-      <button type="button" :disabled="busy || !dirty" @click="save">{{ busy ? '保存中' : '保存' }}</button>
+      <button type="button" :disabled="busy || !dirty" data-key-feedback-own-cue @click="save">{{ busy ? '保存中' : '保存' }}</button>
     </div>
     <p v-if="status" class="memory-status" role="status">{{ status }}</p>
     <p v-if="error" class="memory-error" role="alert">{{ error }}</p>

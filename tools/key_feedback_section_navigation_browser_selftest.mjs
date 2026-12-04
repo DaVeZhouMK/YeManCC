@@ -545,6 +545,141 @@ async function settingsUpdateActionsFeedback(page,input,expected){
   await finish(true); // DOM click is not an activation proof.
 }
 
+async function deviceActionFeedback(page,input,expected){
+  const tab=page.locator('[data-settings-section="device"]');
+  const other=page.locator('[data-settings-section="appearance"]');
+  const battery=page.getByTestId('battery-charge-settings');
+  const gpu=page.getByRole('region',{name:'专用显存设置'});
+  const chargeChoice=battery.getByRole('button',{name:'充电上限档位'});
+  const gpuChoice=gpu.getByRole('button',{name:'专用显存容量'});
+  const apply=battery.getByRole('button',{name:'应用',exact:true});
+  const read=gpu.getByRole('button',{name:'读取',exact:true});
+  const save=gpu.getByRole('button',{name:'保存',exact:true});
+  const menu=page.getByRole('listbox');
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const calls=cmd=>page.evaluate(cmd=>window.__deviceActions.calls.filter(c=>c.cmd===cmd).map(c=>c.args),cmd);
+  const batteryState=()=>page.evaluate(()=>window.__batteryChargeFixture.state);
+  const gpuState=()=>page.evaluate(()=>window.__deviceActions.gpu);
+  const changeBattery=patch=>page.evaluate(patch=>Object.assign(window.__batteryChargeFixture.state,patch),patch);
+  const move=async (direction,target)=>{
+    assert.deepEqual(await input(direction),expected('BasicNav'));
+    assert.equal(await target.evaluate(el=>document.activeElement===el),true,`${direction} must reach ${target}`);
+  };
+  const start=async (button,cmd,mode='gamepad',focus=true)=>{
+    const before=(await calls(cmd)).length;
+    await page.evaluate(cmd=>{window.__deviceActions.hold=cmd;},cmd);
+    await clear();
+    if(mode==='touch')await button.tap();
+    else if(mode==='script')await button.evaluate(el=>el.click());
+    else {if(focus)await button.focus();assert.deepEqual(await input('confirm'),[],`${cmd} must wait for its own receipt`);}
+    await page.waitForFunction(()=>window.__deviceActions.release);
+    assert.deepEqual(await sounds(),[]);
+    const observed=await calls(cmd);
+    assert.equal(observed.length,before+1);
+    return observed.at(-1);
+  };
+  const finish=async(reply,cue)=>{
+    await page.evaluate(reply=>window.__deviceActions.release(reply),reply);
+    await page.evaluate(async()=>{await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);});
+    assert.deepEqual(await sounds(),cue?expected(cue):[]);
+  };
+  const choose=async(trigger,name)=>{
+    await clear();await trigger.tap();assert.deepEqual(await sounds(),expected('DefaultOk'));
+    await clear();await menu.getByRole('option',{name,exact:true}).tap();
+    assert.deepEqual(await sounds(),expected('DefaultOk'),'Choosing a draft only acknowledges the menu');
+    await menu.waitFor({state:'detached'});
+  };
+  const cover=()=>page.evaluate(()=>{
+    const m=document.createElement('div');m.id='device-cover';m.dataset.gpModal='';
+    m.style.cssText='position:fixed;inset:0;z-index:9999';document.body.append(m);
+  });
+  const uncover=()=>page.locator('#device-cover').evaluate(el=>el.remove());
+
+  await tab.focus();assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  await gpu.waitFor();await apply.isEnabled().then(enabled=>assert.equal(enabled,true));
+  await chargeChoice.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await move('nav-up',menu.getByRole('option',{name:'95%'}));
+  assert.deepEqual(await input('back'),expected('DefaultOk'));await menu.waitFor({state:'detached'});
+  assert.deepEqual(await calls('battery.charge.set'),[],'B discards the menu without writing');
+  await choose(chargeChoice,'80%');
+  assert.deepEqual(await calls('battery.charge.set'),[]);
+  await move('nav-right',apply);
+  const b=await batteryState();
+  const chargeSaved={...b,managed:true,currentLimit:80,requestedLimit:80,preferenceSaved:true};
+  assert.deepEqual(await start(apply,'battery.charge.set','gamepad',false),{fence:b.fence,target:80});
+  await finish(chargeSaved,'DefaultOk');
+  await start(apply,'battery.charge.set','touch');await finish(chargeSaved,'DefaultOk'); // Same target can persist preference.
+  await start(apply,'battery.charge.set','touch');await finish({...chargeSaved,preferenceSaved:false});
+  await start(apply,'battery.charge.set');await finish({...chargeSaved,currentLimit:75});
+  await choose(chargeChoice,'80%');
+  await start(apply,'battery.charge.set');await finish({...chargeSaved,ok:false,reason:'fixture fence changed'});
+  await start(apply,'battery.charge.set','script');await finish(chargeSaved);
+  await start(apply,'battery.charge.set');await finish({...chargeSaved,currentLimit:null,verification:'acknowledged'},'DefaultOk');
+  await start(apply,'battery.charge.set');await cover();await finish(chargeSaved);await uncover();
+  await changeBattery({...b,kind:'software-bypass-threshold',verification:'software-active',managed:true,requestedLimit:80,currentLimit:null,choices:[80,85,100]});
+  await other.tap();await tab.tap();await chargeChoice.waitFor();
+  await choose(chargeChoice,'85%');
+  const software={...await batteryState(),requestedLimit:85,preferenceSaved:true};
+  await start(apply,'battery.charge.set','touch');await finish(software,'DefaultOk');
+  await choose(chargeChoice,'100%');
+  await start(apply,'battery.charge.release');await finish({...software,requestedLimit:100});
+  const released={...software,requestedLimit:100,managed:false,verification:'unmanaged'};
+  // Restore the still-owned state after the contradictory fixture reply.
+  await other.tap();await tab.tap();await chargeChoice.waitFor();await choose(chargeChoice,'100%');
+  // Transport loss hides the last device identity but must not remove release.
+  await changeBattery({ok:false,supported:false,model:'',family:'',kind:'unsupported',choices:[],fence:'',
+    currentLimit:null,requestedLimit:null,managed:false,verification:'unknown'});
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await menu.waitFor({state:'detached'});
+  await page.waitForFunction(()=>document.querySelector('.charge-status')?.textContent==='当前不可用');
+  await start(apply,'battery.charge.release','touch');await finish(released,'DefaultOk');
+
+  const g=await gpuState();
+  await gpuChoice.focus();await move('nav-up',read);
+  assert.deepEqual(await start(read,'gpu.dedicatedMemory.get','gamepad',false),{});
+  await finish(g,'DefaultOk');
+  await start(read,'gpu.dedicatedMemory.get','touch');await finish(g,'DefaultOk');
+  await start(read,'gpu.dedicatedMemory.get');await cover();await finish(g);await uncover();
+  await start(read,'gpu.dedicatedMemory.get','script');await finish(g);
+  await start(read,'gpu.dedicatedMemory.get');
+  const readCount=(await calls('gpu.dedicatedMemory.get')).length;
+  await read.tap();assert.deepEqual(await sounds(),[]);
+  assert.equal((await calls('gpu.dedicatedMemory.get')).length,readCount);
+  await finish(g,'DefaultOk');
+  await start(read,'gpu.dedicatedMemory.get');await finish({...g,pnpId:'PCI\\REPLACEMENT'});
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await choose(gpuChoice,'8 GiB');assert.deepEqual(await calls('gpu.dedicatedMemory.set'),[]);
+  await move('nav-right',save);
+  const gpuSaved={...g,selected:'mib:8192',pendingOption:'mib:8192',verification:'pending_restart',writeDiagnostics:{configurationReadback:true}};
+  assert.deepEqual(await start(save,'gpu.dedicatedMemory.set','gamepad',false),{fence:g.fence,option:'mib:8192',confirmed:true});
+  await finish(gpuSaved,'DefaultOk');
+  assert.equal(await gpu.getByTestId('dedicated-current').textContent(),'2 GiB','Configuration save must not claim hardware adoption');
+  for(const reply of [{...gpuSaved,writeDiagnostics:{configurationReadback:false}},{...gpuSaved,pendingOption:'auto'},
+    {...gpuSaved,driverVersion:'2.0'},{...gpuSaved,ok:false,reason:'fixture conflict'},'fixture GPU error']){
+    await choose(gpuChoice,'8 GiB');await start(save,'gpu.dedicatedMemory.set','touch');await finish(reply);
+  }
+  // A refresh in flight is retired by a newer write, not coalesced into its cue.
+  await start(read,'gpu.dedicatedMemory.get');await choose(gpuChoice,'8 GiB');
+  const readReply=await page.evaluateHandle(()=>window.__deviceActions.release);
+  await start(save,'gpu.dedicatedMemory.set','touch');await finish(gpuSaved,'DefaultOk');
+  await clear();await readReply.evaluate((reply,g)=>reply(g),g);await readReply.dispose();
+  assert.deepEqual(await sounds(),[]);
+  await start(read,'gpu.dedicatedMemory.get');await other.tap();await tab.tap();await gpu.waitFor();
+  await clear();await finish(g);
+  await changeBattery(b);
+  await other.tap();await tab.tap();await choose(chargeChoice,'80%');
+  await start(apply,'battery.charge.set','touch');
+  const chargeReply=await page.evaluateHandle(()=>window.__deviceActions.release);
+  await start(read,'gpu.dedicatedMemory.get','touch');
+  await page.evaluate(()=>{
+    const state={...window.__uiPowerFixture.state,generation:4,suspendSerial:3,observedNotificationSequence:12,publicationRevision:12};
+    window.__uiPowerFixture.state=state;window.__emitNativeEvent('power.lifecycleChanged',state);
+  });
+  await finish(g);
+  await chargeReply.evaluate((reply,value)=>reply(value),chargeSaved);await chargeReply.dispose();
+  await apply.waitFor();assert.deepEqual(await sounds(),[],'Retired charging Apply cannot acknowledge after power scope changes');
+}
 async function settingsControlsFeedback(page,input,expected){
   await themeSelectionFeedback(page,input,expected);
   const appearance=page.locator('[data-settings-section="appearance"]');
@@ -4314,7 +4449,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','update-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','update-actions'],['/settings','device-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     if(mode==='library-handoff'&&modeFilter!==mode)continue;
@@ -4327,6 +4462,7 @@ try{
       const controller=route==='/button-mapping';
       const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:mode&&mode!=='simulation'?'dedicated':'global'});
       if(route==='/settings')params.set('settingsFeedback','1');
+      if(mode==='device-actions')params.set('deviceActions','1');
       if(mode==='update-actions')await page.addInitScript(()=>{
         let fixture;
         Object.defineProperty(window,'__fixture',{configurable:true,get:()=>fixture,set:value=>{
@@ -4413,6 +4549,7 @@ try{
         else if(route==='/steam')await (mode==='linked-launch'?steamLinkedLaunchFeedback:mode==='session-actions'?steamSessionFeedback:mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
         else if(mode==='calibration')await calibrationFeedback(page,input,expected);
         else if(mode==='update-actions')await settingsUpdateActionsFeedback(page,input,expected);
+        else if(mode==='device-actions')await deviceActionFeedback(page,input,expected);
         else if(mode==='wallpaper-position')await wallpaperPositionFeedback(page,input,expected);
         else if(mode==='wallpaper-selection')await wallpaperSelectionFeedback(page,input,expected);
         else if(mode==='theme-covered')await themeSelectionFeedback(page,input,expected,true);

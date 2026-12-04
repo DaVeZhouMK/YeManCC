@@ -183,6 +183,15 @@ const updateCacheFixture={clears:0,hold:false,release:null as null|(()=>void),ne
 // Explicit charging transport port for the real settings route; no hardware or alternate policy.
 const batteryChargeFixture={calls:[] as {cmd:string;args:any}[],revision:0,state:{schema:1,ok:true,supported:true,batteryPresent:true,model:'ClawCG3EM',family:'MSI',kind:'firmware-percent',choices:[50,55,60,65,70,75,80,85,90,95,100],currentLimit:100 as number|null,requestedLimit:null as number|null,managed:false,verification:'readback',fence:'a'.repeat(64),reason:''}};
 (window as any).__batteryChargeFixture=batteryChargeFixture;
+const deviceActions=new URLSearchParams(location.search).get('deviceActions')==='1'?{
+ calls:[] as {cmd:string;args:any}[],hold:'',release:null as null|((reply:unknown)=>void),
+ gpu:{schema:1,ok:true,available:true,settingRoute:'known-model',reason:'',provider:'rog-apu',
+  adapterName:'Fixture ROG',driverVersion:'1.0',pnpId:'PCI\\FIXTURE',luid:'0:1',capacityRead:true,dedicatedBytes:2147483648,
+  selected:'mib:2048',options:[{id:'auto',raw:0,capacityMiB:null,removeOverride:false},
+   {id:'mib:2048',raw:1,capacityMiB:2048,removeOverride:false},{id:'mib:8192',raw:2,capacityMiB:8192,removeOverride:false}],
+  fence:'gpu-fence',verification:'none'},
+}:null;
+if(deviceActions)(window as any).__deviceActions=deviceActions;
 // Independent read-only native power observation. Window/event delivery never
 // edits this state: missed commit and late-response regressions control both sides.
 const uiPowerFixture={state:{phase:'ready',generation:1,hardwareWritesAllowed:true,inputReady:true,resumeReady:false,hibernateAvailable:true},calls:0,holdNext:false,failNext:false,pending:[] as {value:any;resolve:(value:any)=>void}[],release(){const item=this.pending.shift();item?.resolve(item.value);}};
@@ -381,6 +390,18 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='power.lifecycle'){
   const port=uiPowerFixture;port.calls++;if(port.failNext){port.failNext=false;throw Error('memory native power read failed');}
   const value=structuredClone(port.state);if(port.holdNext){port.holdNext=false;return await new Promise(resolve=>port.pending.push({value,resolve}));}return value;
+ }
+ if(deviceActions&&(cmd.startsWith('battery.charge.')||cmd.startsWith('gpu.dedicatedMemory.'))){
+  deviceActions.calls.push({cmd,args:structuredClone(args)});
+  if(deviceActions.hold===cmd){
+   deviceActions.hold='';
+   return await new Promise((resolve,reject)=>{deviceActions.release=reply=>{
+    deviceActions.release=null;
+    if(typeof reply==='string')reject(new Error(reply));else resolve(reply);
+   };});
+  }
+  if(cmd==='gpu.dedicatedMemory.get')return structuredClone(deviceActions.gpu);
+  if(cmd==='gpu.dedicatedMemory.set'||cmd==='battery.charge.release')throw Error('Unscripted device mutation: '+cmd);
  }
  if(cmd.startsWith('battery.charge.')){
   const b=batteryChargeFixture;b.calls.push({cmd,args:structuredClone(args)});

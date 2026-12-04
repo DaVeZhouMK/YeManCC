@@ -8,6 +8,7 @@ export interface DedicatedMemorySnapshot {
   pnpId: string; luid: string; capacityRead: true; dedicatedBytes: number; selected: string;
   options: DedicatedMemoryOption[]; fence: string; verification: DedicatedMemoryVerification;
   pendingOption?: string;
+  writeDiagnostics?: { configurationReadback?: boolean };
 }
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const uint32 = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 0xffffffff;

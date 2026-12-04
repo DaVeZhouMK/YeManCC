@@ -4,6 +4,7 @@ import Dropdown from './Dropdown.vue';
 import { getUiVisibilityState, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { getSharedPowerLifecycle, onSharedPowerLifecycle, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 import { onPowerSourceNotification } from '@/bridge/powerSource';
+import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
 import InlineIcon from './InlineIcon.vue';
 import { batteryCharge, batteryChargeOptions, batteryChargeStatus, type BatteryChargeReadSource, type BatteryChargeState } from '@/bridge/batteryCharge';
 const state = ref<BatteryChargeState | null>(null);
@@ -45,6 +46,16 @@ function accept(next: BatteryChargeState) {
   if (next.kind === 'software-bypass-threshold') mayRunSoftware.value = next.managed || (mayRunSoftware.value && !next.ok);
   else if (next.ok) mayRunSoftware.value = false;
   if (!dirty.value) selected.value = next.currentLimit ?? next.requestedLimit ?? '';
+}
+function confirmedApply(next: BatteryChargeState, submitted: BatteryChargeState | null, target: number, release: boolean) {
+  if (!next.ok || !next.supported || next.preferenceSaved !== true || next.requestedLimit !== target) return false;
+  const sameDevice = submitted && next.model === submitted.model && next.family === submitted.family && next.kind === submitted.kind;
+  // BatteryHost checks the recovery owner even when the preceding transport read was unavailable.
+  if (release) return (sameDevice || (!submitted?.ok && !submitted?.model)) &&
+    next.kind === 'software-bypass-threshold' && !next.managed && next.verification === 'unmanaged';
+  if (!sameDevice || !next.managed) return false;
+  if (next.kind === 'software-bypass-threshold') return target < 100 && next.verification === 'software-active';
+  return next.verification === 'acknowledged' || (next.verification === 'readback' && next.currentLimit === target);
 }
 function stopTimer() { if (timer) clearTimeout(timer); timer = undefined; }
 function scheduleRead() {
@@ -99,10 +110,12 @@ async function refresh(source: Extract<BatteryChargeReadSource, `settings-${stri
     }
   }
 }
-async function apply() {
+async function apply(event: MouseEvent) {
   if (!canApply.value) return;
+  const feedback = captureKeyFeedbackAction(event);
   const epoch = generation, target = Number(selected.value);
   const release = mayRunSoftware.value && target === 100;
+  const submitted = state.value;
   let fence = state.value?.fence ?? '';
   busy.value = true; stopTimer(); error.value = '';
   // Keep recovery available even if navigation hides the page before the write reply.
@@ -128,6 +141,7 @@ async function apply() {
         preferenceWarning.value = '设备充电设置已接受，但' + (next.preferenceReason || '开机全局充电偏好未保存');
         error.value = preferenceWarning.value;
       } else preferenceWarning.value = '';
+      if (feedback && confirmedApply(next, submitted, target, release)) feedback();
     }
   } catch (e) {
     if (active && generation === epoch) {
@@ -216,7 +230,7 @@ onBeforeUnmount(() => {
     <div class="charge-controls">
       <Dropdown v-if="options.length" :model-value="selected" :options="options" :disabled="busy || loading || !canSelect" aria-label="充电上限档位" placeholder="请选择充电上限" @update:model-value="selected = $event; dirty = true" />
       <span class="charge-status" role="status" aria-live="polite">{{ error || (state ? batteryChargeStatus(state) : '当前读取中…') }}</span>
-      <button v-if="options.length" type="button" :disabled="!canApply" @click="apply()">{{ busy ? '正在应用…' : '应用' }}</button>
+      <button v-if="options.length" type="button" :disabled="!canApply" data-key-feedback-own-cue @click="apply">{{ busy ? '正在应用…' : '应用' }}</button>
     </div>
   </section>
 </template>

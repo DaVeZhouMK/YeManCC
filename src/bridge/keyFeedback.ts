@@ -224,6 +224,24 @@ export function captureKeyFeedbackPopupActivation(event: MouseEvent): KeyFeedbac
     !target.closest('[hidden], [inert], [aria-hidden="true"], [data-key-feedback-silent], [aria-disabled="true"], :disabled') ? power : null;
 }
 
+/** A delayed action owns its cue only while the originating control still owns the presentation. */
+export function captureKeyFeedbackAction(event: MouseEvent): (() => void) | undefined {
+  const scope = captureKeyFeedbackPopupActivation(event);
+  if (!scope) return;
+  const target = event.currentTarget as HTMLElement;
+  const root = target.getRootNode() as Document | ShadowRoot;
+  const modal = topGamepadModal(root);
+  if (modal && !modal.contains(target)) return;
+  let pending = true;
+  return () => {
+    if (!pending) return;
+    pending = false;
+    if (target.isConnected && visibleFeedbackTarget(target) && topGamepadModal(root) === modal) {
+      sendKeyFeedback('DefaultOk', target, scope);
+    }
+  };
+}
+
 export function feedbackOnSwitch(event: MouseEvent, expected: boolean, read: () => boolean,
   commit: KeyFeedbackSwitchCommit): void | Promise<void> {
   const target = event.currentTarget as HTMLElement;
