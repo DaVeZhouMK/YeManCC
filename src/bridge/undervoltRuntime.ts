@@ -173,7 +173,7 @@ export function useUndervoltPresentation(enabled:()=>boolean=()=>true):void{
   void refreshUndervoltRuntime();
  });
 }
-async function apply(enabled:boolean,value:number){
+async function apply(enabled:boolean,value:number,restoreTrial?:number){
  if(closed)return;
  if(!Number.isSafeInteger(value)||value>0){notice('仅允许非正整数电压偏移。');return;}
  if(!state.ready){void ensureUndervoltRuntime();notice('正在确认设备支持情况，请稍后重试。');return;}
@@ -187,19 +187,33 @@ async function apply(enabled:boolean,value:number){
  const p=state.capability;
  if(!undervoltAvailable.value||!p){notice(retryableProbe()?'设备能力暂未确认，请稍后重试。':'当前设备不支持降压，不能启用。');return;}
  if(!validOffset(value,p)){notice('电压偏移超出当前设备支持范围。');return;}
- retireTrialRead();const epoch=++operation;let trialToken=nativeTrial?.token;state.busy=true;state.error='';state.receipt=null;
+ retireTrialRead();if(closed||state.busy||!powerCurrent()||
+  (restoreTrial!==undefined&&(nativeTrial?.token!==restoreTrial||!nativeTrial.pending)))return;
+ const epoch=++operation;let trialToken=nativeTrial?.token;state.busy=true;state.error='';state.receipt=null;
  try{
   // Retire the previous save before starting another potentially slow hardware write.
   const begun=await invoke<NativeTrial>('cpu.undervolt.begin',{powerScope:scope});if(closed||epoch!==operation||!powerCurrent())return;
   if(!accept(begun)||begun.stage!=='applying'){notice('降压试用已被更新，本次不提交。');return;}trialToken=begun.token;
   if(!powerCurrent())return;
+  // The begin reply owns the current disk baseline, not the saved value last shown by the UI.
+  if(restoreTrial!==undefined){
+   const saved=begun.saved;
+   const baseline=saved&&sameDevice(saved,p)?saved:null;
+   enabled=baseline?.enabled===true;
+   value=baseline?.value??0;
+  }
   const result=await setUndervolt(enabled?value:0,p,scope);if(closed||epoch!==operation||!powerCurrent()||nativeTrial?.token!==begun.token)return;
   state.receipt=result.receipt??null;state.applicationState=result.applicationState;
   if(!result.accepted||!result.receipt){state.error=result.msg||'电压请求未取得接受回执，本次不保存';state.stage='failed';return;}
   state.enabled=enabled;state.value=value;
   const preference:UndervoltPreference={schema:1,enabled,value,vendor:p.vendor,unit:p.unit,identity:p.identity};
   const armed=await invoke<NativeTrial>('cpu.undervolt.arm',{token:begun.token,preference,receipt:result.receipt});
-  if(closed||epoch!==operation||!powerCurrent())return;if(!armed.ok)throw Error(armed.error||'降压参数保存倒计时未启动');if(!accept(armed))return;
+  if(closed||epoch!==operation||!powerCurrent()||nativeTrial?.token!==begun.token)return;
+  if(armed?.ok!==true||armed.token!==begun.token)throw Error(armed?.error||'降压参数保存倒计时未启动');
+  if(armed.stage==='failed'){accept(armed);return;}
+  const candidate=armed.candidate;
+  if(!armed.pending||armed.stage!=='pending'||!candidate||candidate.schema!==1||candidate.enabled!==enabled||
+     candidate.value!==value||!sameDevice(candidate,p)||!accept(armed))return;
   notice(`${enabled?'降压已开启':'降压已关闭'}。30 秒后自动保存，切换页面或进入后台仍继续计时。`);
   return {token:armed.token,epoch,key};
  }catch(error){if(!closed&&epoch===operation&&nativeTrial?.token===trialToken){state.error=(error as Error).message;state.stage='failed';}}
@@ -219,12 +233,19 @@ export function setUndervoltEnabled(enabled:boolean){return apply(enabled,state.
 export function toggleUndervolt(){return setUndervoltEnabled(!state.enabled);}
 export function applyUndervoltOffset(value:number){return apply(state.enabled,value);}
 export async function cancelUndervoltTrial(){
- if(closed||state.busy)return;const saved=state.saved;
- const restored=saved&&state.capability&&sameDevice(saved,state.capability)?await apply(saved.enabled,saved.value):await apply(false,0);
+ if(closed||state.busy||!nativeTrial?.pending)return false;
+ const restored=await apply(false,0,nativeTrial.token);
  const current=()=>!!restored&&!closed&&operation===restored.epoch&&sharedPowerOperationKey(getSharedPowerLifecycle())===restored.key;
- if(!restored||!current()||nativeTrial?.token!==restored.token||!nativeTrial.pending)return;
- const snapshot=await invoke<NativeTrial>('cpu.undervolt.cancel',{token:restored.token});
- if(current()&&(accept(snapshot)||snapshot.ok&&snapshot.stage==='cancelled'&&nativeTrial?.token===snapshot.token))notice('已恢复上次保存的参数。');
+ if(!restored||!current()||nativeTrial?.token!==restored.token||!nativeTrial.pending)return false;
+ try{
+  const snapshot=await invoke<NativeTrial>('cpu.undervolt.cancel',{token:restored.token});
+  if(!current()||snapshot?.ok!==true||snapshot.token!==restored.token+1||snapshot.stage!=='cancelled'||
+     snapshot.pending!==false||snapshot.remaining!==0||snapshot.error!==''||typeof snapshot.excluded!=='boolean')return false;
+  // Native can publish the exact terminal state before delivering its action reply.
+  if(!accept(snapshot)&&!(nativeTrial?.token===snapshot.token&&nativeTrial.stage==='cancelled'))return false;
+  notice('已恢复上次保存的参数。');
+  return true;
+ }catch{return false;}
 }
 export function resetUndervoltDefaults(){return apply(false,0);}
 // App lifetime only. Neither settings nor performance page owns/disposes this runtime.

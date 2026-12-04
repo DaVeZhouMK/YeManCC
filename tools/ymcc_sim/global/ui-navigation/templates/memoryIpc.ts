@@ -192,6 +192,13 @@ const deviceActions=new URLSearchParams(location.search).get('deviceActions')===
   fence:'gpu-fence',verification:'none'},
 }:null;
 if(deviceActions)(window as any).__deviceActions=deviceActions;
+const uvActions=new URLSearchParams(location.search).get('uvActions')==='1'?{
+ calls:[] as {cmd:string;args:any}[],hold:'',release:null as null|((mode:string)=>void),
+ probe:{supported:true,available:true,vendor:'amd',unit:'co_step',operation:'static_offset',encoding:'signed',command:'fixture',
+  identity:{vendor:'amd',family:'fixture'},offset:{min:-60,max:0,step:1},scope:{kind:'amd_all_core',planes:[]}},
+ trial:{ok:true,token:0,pending:false,remaining:0,stage:'idle',error:'',candidate:null as any,saved:null as any,excluded:false},
+}:null;
+if(uvActions)(window as any).__uvActions=uvActions;
 // Independent read-only native power observation. Window/event delivery never
 // edits this state: missed commit and late-response regressions control both sides.
 const uiPowerFixture={state:{phase:'ready',generation:1,hardwareWritesAllowed:true,inputReady:true,resumeReady:false,hibernateAvailable:true},calls:0,holdNext:false,failNext:false,pending:[] as {value:any;resolve:(value:any)=>void}[],release(){const item=this.pending.shift();item?.resolve(item.value);}};
@@ -390,6 +397,35 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='power.lifecycle'){
   const port=uiPowerFixture;port.calls++;if(port.failNext){port.failNext=false;throw Error('memory native power read failed');}
   const value=structuredClone(port.state);if(port.holdNext){port.holdNext=false;return await new Promise(resolve=>port.pending.push({value,resolve}));}return value;
+ }
+ if(uvActions&&cmd==='app.powerControlDir')return 'Q:\\UndervoltFixture\\PowerControl';
+ if(uvActions&&(cmd.startsWith('cpu.undervolt.')||(cmd==='shell.run'&&args.args?.[0]==='uv'))){
+  const u=uvActions,t=u.trial,key=cmd==='shell.run'?`uv.${args.args[1]}`:cmd.split('.').at(-1)!;
+  u.calls.push({cmd:key,args:structuredClone(args)});
+  const mode=u.hold===key?await new Promise<string>(resolve=>{u.hold='';u.release=value=>{u.release=null;resolve(value);};}):'';
+  if(mode==='transport')throw Error('fixture transport rejected');
+  if(mode==='reject')return {ok:false,error:'trial_superseded'};
+  if(key==='uv.probe')return {exitCode:0,stdout:JSON.stringify(u.probe),stderr:''};
+  if(key==='uv.set')return {exitCode:0,stdout:JSON.stringify({vendor:'amd',unit:'co_step',operation:'static_offset',ok:true,accepted:true,
+   requested:{value:Number(args.args[2])+(mode==='wrong'?-1:0),scope:'amd_all_core',planes:[]},applicationState:'unknown',applied:null,readback:false,observed:null}),stderr:''};
+  if(key==='state')return structuredClone(t);
+  if(key==='begin'){
+   if(JSON.stringify(args.powerScope)!==JSON.stringify([uiPowerFixture.state.generation,
+    (uiPowerFixture.state as any).suspendSerial,(uiPowerFixture.state as any).observedNotificationSequence]))return {ok:false,error:'trial_superseded'};
+   Object.assign(t,{token:t.token+1,stage:'applying',pending:false,remaining:0,candidate:null,error:''});
+  }
+  else if(args.token!==t.token)return {ok:false,error:'trial_superseded'};
+  else if(key==='arm'){
+   if(mode==='wrong-token')return {...t,token:t.token+1,stage:'pending',pending:true,remaining:30,candidate:args.preference};
+   if(mode==='wrong-candidate')return {...t,stage:'pending',pending:true,remaining:30,candidate:{...args.preference,value:-5}};
+   if(mode==='failed')Object.assign(t,{stage:'failed',error:'timer_start_failed'});
+   else Object.assign(t,{stage:'pending',pending:true,remaining:30,candidate:structuredClone(args.preference)});
+  }else if(key==='cancel'){
+   if(mode==='wrong-token')return {...t,stage:'cancelled',pending:false,remaining:0,candidate:null,token:t.token+2};
+   Object.assign(t,{token:t.token+1,stage:'cancelled',pending:false,remaining:0,candidate:null});
+  }else throw Error('Unscripted undervolt memory operation: '+key);
+  if((key==='arm'||key==='cancel')&&mode!=='reply-only')emitNativeEvent('cpu.undervolt.state',structuredClone(t));
+  return structuredClone(t);
  }
  if(deviceActions&&(cmd.startsWith('battery.charge.')||cmd.startsWith('gpu.dedicatedMemory.'))){
   deviceActions.calls.push({cmd,args:structuredClone(args)});

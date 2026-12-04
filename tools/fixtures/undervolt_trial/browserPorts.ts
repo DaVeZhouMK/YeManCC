@@ -42,14 +42,14 @@ export async function invoke(command:string,args:any={},options?:{signal?:AbortS
   if(command.endsWith('.cancel')&&(args.token!==state.token||!state.pending))return {ok:false,error:'trial_superseded'};
   if(command.endsWith('.begin')&&JSON.stringify(args.powerScope)!==JSON.stringify([power.generation,power.suspendSerial,power.observedNotificationSequence]))
    throw Error('trial begin did not carry the current power scope');
-  if(timer)clearInterval(timer);state.token++;state.pending=false;state.stage=command.endsWith('.cancel')?'cancelled':'applying';
+  if(timer)clearInterval(timer);state.token++;state.pending=false;state.remaining=0;state.candidate=null;state.stage=command.endsWith('.cancel')?'cancelled':'applying';
   const snapshot={...state};
   if(command.endsWith('.begin')&&++beginnings===1&&params.has('holdFirstBegin'))await new Promise<void>(resolve=>{releaseFirstBegin=resolve;});
   return snapshot;
  }
  if(command.endsWith('.arm')){
   if(args.token!==state.token)return {ok:false,error:'stale'};
-  state.pending=true;state.remaining=30;state.stage='pending';const candidate=structuredClone(args.preference);
+  state.pending=true;state.remaining=30;state.stage='pending';const candidate=state.candidate=structuredClone(args.preference);
   timer=setInterval(()=>{state.remaining--;if(state.remaining<=0){clearInterval(timer);state.pending=false;state.stage='saved';state.saved=candidate;stats.saves++;}emit();},1000);emit();return {...state};
  }
  throw Error('Unexpected IPC '+command);

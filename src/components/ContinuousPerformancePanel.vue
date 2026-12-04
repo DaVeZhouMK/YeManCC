@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { captureKeyFeedbackPopupActivation, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope, type KeyFeedbackCue } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackPopupActivation, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope, type KeyFeedbackCue } from '@/bridge/keyFeedback';
 // [AI:USER:PERFORMANCE] 调整参数→作用于当前编辑的AC/DC与公用/游戏专属范围；供电和游戏切换沿各自配置。
 // 切自动/手动→使用对应设置；保存成功、已下发上限与实测功耗分别呈现，不能互当成功证明。
 // 滑块先聚焦、按A再编辑；取消不误提交。UI最低1280×720/1280×800，具体执行读 bridge/performanceSchedule.ts。
@@ -29,12 +29,11 @@ async function changeCcd(value: number | string, accepted: () => void) {
   if (current()) void nextTick(() => panelElement.value?.querySelector('.save-note')?.scrollIntoView({block:'nearest'}));
 }
 function openUvSettings(){void uvRouter.push('/settings?section=device');}
-function toggleUv(event: MouseEvent) {
-  return feedbackOnChange(event, 'switch', !uv.enabled, () => uv.enabled, async () => {
-    quickAction.value = 'uv';
-    await toggleUndervolt();
-    nextTick(() => panelElement.value?.querySelector('.save-note')?.scrollIntoView({ block: 'nearest' }));
-  });
+async function toggleUv(event: MouseEvent) {
+  const feedback = captureKeyFeedbackAction(event, uv.enabled ? 'ToggleOff' : 'ToggleOn');
+  quickAction.value = 'uv';
+  if (await toggleUndervolt()) feedback?.();
+  nextTick(() => panelElement.value?.querySelector('.save-note')?.scrollIntoView({ block: 'nearest' }));
 }
 
 

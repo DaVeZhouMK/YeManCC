@@ -225,7 +225,7 @@ export function captureKeyFeedbackPopupActivation(event: MouseEvent): KeyFeedbac
 }
 
 /** A delayed action owns its cue only while the originating control still owns the presentation. */
-export function captureKeyFeedbackAction(event: MouseEvent): (() => void) | undefined {
+export function captureKeyFeedbackAction(event: MouseEvent, cue: 'DefaultOk' | 'ToggleOn' | 'ToggleOff' = 'DefaultOk'): (() => void) | undefined {
   const scope = captureKeyFeedbackPopupActivation(event);
   if (!scope) return;
   const target = event.currentTarget as HTMLElement;
@@ -237,7 +237,7 @@ export function captureKeyFeedbackAction(event: MouseEvent): (() => void) | unde
     if (!pending) return;
     pending = false;
     if (target.isConnected && visibleFeedbackTarget(target) && topGamepadModal(root) === modal) {
-      sendKeyFeedback('DefaultOk', target, scope);
+      sendKeyFeedback(cue, target, scope);
     }
   };
 }

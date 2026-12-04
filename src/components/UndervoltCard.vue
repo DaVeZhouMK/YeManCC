@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { feedbackOnChange } from '@/bridge/keyFeedback';
-import {computed,ref,watch,nextTick} from 'vue';
+import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
+import {computed,ref,watch} from 'vue';
 import Slider from './Slider.vue';
 import {undervoltState as uv,undervoltAvailable,useUndervoltPresentation,setUndervoltEnabled,applyUndervoltOffset,cancelUndervoltTrial,resetUndervoltDefaults} from '@/bridge/undervoltRuntime';
 const draft=ref(0);
@@ -11,9 +11,18 @@ const unit=computed(()=>capability.value?.unit==='mv'?'mV':'CO 步进');
 const supported=computed(()=>undervoltAvailable.value);
 const status=computed(()=>uv.pending?'正在试用 · 尚未保存':uv.stage==='saved'?'参数已自动保存':uv.stage==='interrupted'||uv.stage==='suspended'?'本次试用未保存':'即时试用 · 延后保存');
 function format(value:number){return `${value} ${unit.value}`;}
-function toggle(event: MouseEvent) {
+async function toggle(event: MouseEvent) {
   const next = !uv.enabled;
-  return feedbackOnChange(event, 'switch', next, () => uv.enabled, async () => { await setUndervoltEnabled(next); });
+  const feedback = captureKeyFeedbackAction(event, next ? 'ToggleOn' : 'ToggleOff');
+  if (await setUndervoltEnabled(next)) feedback?.();
+}
+async function restore(event: MouseEvent) {
+  const feedback = captureKeyFeedbackAction(event);
+  if (await resetUndervoltDefaults()) feedback?.();
+}
+async function cancel(event: MouseEvent) {
+  const feedback = captureKeyFeedbackAction(event);
+  if (await cancelUndervoltTrial()) feedback?.();
 }
 function commit(value:number){void applyUndervoltOffset(value);}
 </script>
@@ -26,7 +35,7 @@ function commit(value:number){void applyUndervoltOffset(value);}
   <Slider v-model="draft" :min="capability?.offset.min ?? 0" :max="Math.min(0,capability?.offset.max ?? 0)" :step="capability?.offset.step || 1" :disabled="!supported||!uv.enabled||uv.busy" :accelerate="false" label="电压偏移" :value-text="format(draft)" @commit="commit" @gp:slider-edit-cancel="draft=uv.value" />
   <p class="cpu-setting-hint">调整即刻提交，性能调度与这里共用同一开关。</p>
   <div class="uv-trial" role="status" aria-live="polite"><div><strong>{{status}}</strong><b>{{uv.pending?uv.remaining+' 秒':'30 秒'}}</b></div><div v-if="uv.pending" class="uv-progress"><i :style="{width:(30-uv.remaining)/30*100+'%'}" /></div><p>运行满 30 秒后自动保存；切换页面、隐藏到后台仍继续。期间死机或退出，本次设置不保存；再次调整会重新计时。</p></div>
-  <div class="cpu-setting-controls"><button type="button" :disabled="!supported||uv.busy" @click="resetUndervoltDefaults">恢复默认</button><button type="button" :disabled="!uv.pending||uv.busy" @click="cancelUndervoltTrial">取消本次调整</button></div>
+  <div class="cpu-setting-controls"><button type="button" :disabled="!supported||uv.busy" data-key-feedback-own-cue @click="restore">恢复默认</button><button type="button" :disabled="!uv.pending||uv.busy" data-key-feedback-own-cue @click="cancel">取消本次调整</button></div>
   <p class="cpu-setting-hint">已保存：{{uv.saved?.enabled?'开启':'关闭'}} · {{format(uv.saved?.value ?? 0)}}</p>
   <p v-if="uv.receipt" class="cpu-setting-hint">{{uv.receipt.accepted?'本次请求已接受；不代表实际偏移或稳定性已验证。':'本次请求未确认，本次不保存。'}} {{capability?.readbackCapability===false?'此通道无法回读当前偏移。':''}}</p>
   <p v-if="uv.error" class="cpu-setting-error" role="alert">{{uv.error}}</p>

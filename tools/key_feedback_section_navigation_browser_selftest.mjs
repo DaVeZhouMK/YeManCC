@@ -680,6 +680,84 @@ async function deviceActionFeedback(page,input,expected){
   await chargeReply.evaluate((reply,value)=>reply(value),chargeSaved);await chargeReply.dispose();
   await apply.waitFor();assert.deepEqual(await sounds(),[],'Retired charging Apply cannot acknowledge after power scope changes');
 }
+async function undervoltActionFeedback(page,input,expected,settings){
+  const device=page.locator('[data-settings-section="device"]');
+  const appearance=page.locator('[data-settings-section="appearance"]');
+  const toggle=page.getByRole('button',{name:'降压',exact:true});
+  const restore=page.getByRole('button',{name:'恢复默认',exact:true});
+  const cancel=page.getByRole('button',{name:'取消本次调整',exact:true});
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const calls=()=>page.evaluate(()=>window.__uvActions.calls.map(({cmd,args})=>({cmd,args})));
+  const trial=()=>page.evaluate(()=>window.__uvActions.trial);
+  const phase=()=>page.evaluate(async()=>{await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);});
+  const start=async(button,port,source='a',focus=true)=>{
+    await page.evaluate(key=>{window.__uvActions.hold=key;},port);
+    await clear();
+    if(source==='tap')await button.tap();
+    else if(source==='script')await button.evaluate(el=>el.click());
+    else {if(focus)await button.focus();assert.deepEqual(await input('confirm'),[],`${port}: no acknowledgment before the Native reply`);}
+    await page.waitForFunction(()=>window.__uvActions.release);
+    assert.deepEqual(await sounds(),[]);
+  };
+  const finish=async(mode,cue)=>{
+    await page.evaluate(mode=>window.__uvActions.release(mode),mode);
+    await phase();assert.deepEqual(await sounds(),cue?expected(cue):[]);
+  };
+  if(!settings){
+    await toggle.filter({hasText:'关闭'}).waitFor();
+    await start(toggle,'arm');await finish('failed');
+    assert.equal(await toggle.getAttribute('aria-pressed'),'true','The helper may accept voltage before the timer fails');
+    await start(toggle,'arm','tap');await finish('ok','ToggleOff');
+    return;
+  }
+  await device.focus();assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  await toggle.filter({hasText:'关闭'}).waitFor();
+  await toggle.focus();assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await restore.evaluate(el=>document.activeElement===el),true);
+  await start(restore,'arm','a',false);await finish('ok','DefaultOk');
+  assert.equal((await trial()).pending,true);
+  assert.deepEqual((await calls()).filter(c=>c.cmd==='uv.set').map(c=>c.args.args),[['uv','set','0','--receipt']]);
+  await restore.focus();assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await cancel.evaluate(el=>document.activeElement===el),true);
+  await start(cancel,'cancel','a',false);
+  const t=await trial(),sent=(await calls()).at(-1);
+  assert.deepEqual(sent,{cmd:'cancel',args:{token:t.token}});
+  await finish('ok','DefaultOk');
+  assert.equal((await trial()).token,t.token+1);
+  assert.equal((await trial()).pending,false);
+  await start(restore,'arm','tap');await finish('ok','DefaultOk');
+  await page.evaluate(()=>{
+    const u=window.__uvActions;
+    u.trial.saved={schema:1,enabled:true,value:-7,vendor:'amd',unit:'co_step',identity:u.probe.identity};
+  }); // A concurrent saved baseline change has not been published to the renderer.
+  await start(cancel,'cancel','tap');
+  assert.deepEqual((await calls()).filter(c=>c.cmd==='uv.set').at(-1).args.args,['uv','set','-7','--receipt']);
+  await finish('reply-only','DefaultOk');
+  for(const failure of ['failed','wrong-token','wrong-candidate','reject']){
+    await start(restore,'arm','tap');await finish(failure);
+  }
+  const priorArm=(await calls()).filter(c=>c.cmd==='arm').length;
+  await start(restore,'uv.set','tap');await finish('wrong');
+  assert.equal((await calls()).filter(c=>c.cmd==='arm').length,priorArm);
+  await start(restore,'arm','script');await finish('ok');
+  for(const failure of ['wrong-token','reject','transport']){
+    await start(cancel,'cancel','tap');await finish(failure);
+  }
+  await start(cancel,'cancel','tap');await finish('ok','DefaultOk');
+  await start(restore,'arm','tap');await finish('ok','DefaultOk');
+  await start(toggle,'arm','tap');await finish('ok','ToggleOn');
+  await start(toggle,'arm');await finish('failed');
+  await start(restore,'arm','tap');
+  await appearance.tap();await device.tap();await restore.waitFor();
+  await clear();await finish('ok');
+  await start(restore,'arm','tap');
+  await page.evaluate(()=>{
+    const s={...window.__uiPowerFixture.state,generation:4,suspendSerial:3,observedNotificationSequence:12,publicationRevision:12};
+    window.__uiPowerFixture.state=s;window.__emitNativeEvent('power.lifecycleChanged',s);
+  });
+  await finish('ok');
+}
 async function settingsControlsFeedback(page,input,expected){
   await themeSelectionFeedback(page,input,expected);
   const appearance=page.locator('[data-settings-section="appearance"]');
@@ -4449,7 +4527,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','update-actions'],['/settings','device-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     if(mode==='library-handoff'&&modeFilter!==mode)continue;
@@ -4463,6 +4541,7 @@ try{
       const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:mode&&mode!=='simulation'?'dedicated':'global'});
       if(route==='/settings')params.set('settingsFeedback','1');
       if(mode==='device-actions')params.set('deviceActions','1');
+      if(mode==='undervolt-actions')params.set('uvActions','1');
       if(mode==='update-actions')await page.addInitScript(()=>{
         let fixture;
         Object.defineProperty(window,'__fixture',{configurable:true,get:()=>fixture,set:value=>{
@@ -4541,7 +4620,7 @@ try{
         return f.sounds.slice();
       },{action,stamp,keyFeedbackConfirm,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
-      if(route==='/fan'||route==='/sleep'||route==='/rtss'||route==='/radial'||route==='/settings'||route==='/steam'||mode==='shortcuts'||mode==='calibration'){
+      if(route==='/fan'||route==='/sleep'||route==='/rtss'||route==='/radial'||route==='/settings'||route==='/steam'||mode==='shortcuts'||mode==='calibration'||mode==='undervolt-actions'){
         if(route==='/fan')await fanCurveFeedback(page,input,expected);
         else if(route==='/sleep')await sleepControlFeedback(page,input,expected);
         else if(route==='/steam'&&mode==='linked-config')await steamLinkedConfigFeedback(page,input,expected,power);
@@ -4550,6 +4629,7 @@ try{
         else if(mode==='calibration')await calibrationFeedback(page,input,expected);
         else if(mode==='update-actions')await settingsUpdateActionsFeedback(page,input,expected);
         else if(mode==='device-actions')await deviceActionFeedback(page,input,expected);
+        else if(mode==='undervolt-actions')await undervoltActionFeedback(page,input,expected,route==='/settings');
         else if(mode==='wallpaper-position')await wallpaperPositionFeedback(page,input,expected);
         else if(mode==='wallpaper-selection')await wallpaperSelectionFeedback(page,input,expected);
         else if(mode==='theme-covered')await themeSelectionFeedback(page,input,expected,true);
