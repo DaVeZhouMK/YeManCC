@@ -52,10 +52,10 @@ export function openGamepadDropdown(modal: HTMLElement | null, measurements?: Sp
   return first;
 }
 
-export function gamepadTargetInCurrentLayer(target: HTMLElement): boolean {
+export function gamepadTargetInCurrentLayer(target: HTMLElement, knownModal?: HTMLElement | null): boolean {
   if (!target.isConnected) return false;
   const root = target.getRootNode() as Document | ShadowRoot;
-  const modal = topGamepadModal(root);
+  const modal = knownModal === undefined ? topGamepadModal(root) : knownModal;
   const menu = target.closest(GAMEPAD_DROPDOWN_MENU);
   if (!menu && modal && (target === modal || !modal.contains(target))) return false;
   const openMenu = openGamepadDropdown(modal, undefined, root)?.menu ?? null;

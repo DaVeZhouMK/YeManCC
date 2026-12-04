@@ -18,6 +18,7 @@ const staticWakeFeedbackOnly = process.argv.includes('--static-wake-feedback-onl
 const sleepProtectionOnly = process.argv.includes('--sleep-protection-only');
 const fanFeedbackOnly = process.argv.includes('--fan-feedback-only');
 const outputFeedbackOnly = process.argv.includes('--output-feedback-only');
+const receiptLayerOnly = process.argv.includes('--receipt-layer-only');
 const dropdownOwnerCase = process.argv.find(arg => arg.startsWith('--dropdown-owner='))?.slice('--dropdown-owner='.length);
 const hibernateBoundary = process.argv.find(arg => arg.startsWith('--hibernate-boundary='))?.slice('--hibernate-boundary='.length);
 if (hibernateBoundary !== undefined) assert(['synthetic','covered','late'].includes(hibernateBoundary));
@@ -246,7 +247,16 @@ const mocks = {
     export const getSettingsRecoveryState=()=>({status:'ready'});
     export async function updateSettings(update){await window.fixture.effect('settings');update({ui:window.fixture.settings});}
     export async function updateSettingsWithReceipt(update,select){await updateSettings(update);return structuredClone(select({ui:window.fixture.settings}));}
-    export async function saveSettingsSection(_name,patch){await window.fixture.effect('settings');Object.assign(window.fixture.settings,patch)}`,
+    export async function saveSettingsSection(_name,patch){await window.fixture.effect('settings');Object.assign(window.fixture.settings,patch)}
+    export async function saveFanBootPreference(expected,enabled){
+      if(expected===enabled)return {changed:false,enabled};
+      const f=window.fixture;
+      await f.effect('settings');
+      const current=f.settings.fanControl===true;
+      if(current!==expected)return {changed:false,enabled:current};
+      f.settings.fanControl=enabled;
+      return {changed:true,enabled};
+    }`,
   '@/bridge/api': `export const shell={hidden:async()=>{throw Error('unexpected shell')},async execute(program,args){const f=window.fixture;f.startupLaunch={program,args};await f.effect('open-startup-tool');return f.toolAccepted!==false;}};`,
   '@/bridge/desktopModeStartup': `export const DESKTOP_MODE_BOOT_TASK='desktop',DESKTOP_MODE_BOOT_CHANGED_EVENT='fixture:desktop';export const setDesktopModeStartup=async()=>{};`,
   '@/bridge/networkAccelerationStartup': `export const NETWORK_ACCELERATION_BOOT_CHANGED_EVENT='fixture:network';export const readNetworkAccelerationStartup=async()=>false;export const setNetworkAccelerationStartup=async()=>{};`,
@@ -284,11 +294,12 @@ import {newControllerShortcutRule} from '@/bridge/controllerShortcutRules';
 import BackgroundPreview from './src/components/BackgroundEffectPreview.vue';
 import OverflowGameName from './src/components/OverflowGameName.vue';
 import Dropdown from './src/components/Dropdown.vue';
+import Toggle from './src/components/Toggle.vue';
 import Monitor from './src/components/MonitorOutputSettings.vue';
 import SleepRecovery from './src/components/SleepRecoveryPanel.vue';
 import SleepGuard from './src/views/SleepGuardView.vue';
 import {normalizeMonitorOutput} from '@/bridge/monitorHudModel';
-import {bindKeyFeedbackDocument,publishKeyFeedbackSettings,readKeyFeedback,withKeyFeedbackInputPower} from '@/bridge/keyFeedback';
+import {bindKeyFeedbackDocument,captureKeyFeedbackAction,feedbackOnChange,publishKeyFeedbackSettings,readKeyFeedback,withKeyFeedbackInputPower} from '@/bridge/keyFeedback';
 import {withGamepadActivation} from '@/gamepad/activationEvidence';
 import {startGamepad} from '@/gamepad/engine';
 import {enqueueGamepadTaskDetached,gamepadSerialPending} from '@/gamepad/serial';
@@ -384,6 +395,23 @@ const DropdownOwner=()=>h('div',[
   })]),
   dropdownCover.value?h('section',{'data-gp-modal':'cover',style:'width:360px;min-height:140px'},[h('button',{id:'cover-button'},'Cover action')]):null,
 ]);
+const receiptValues=ref({toggle:false,choice:'one',title:'one',action:false});
+f.receiptValues=()=>({...receiptValues.value});
+async function receiptCommit(kind,value,accepted){
+  await f.effect(kind);
+  receiptValues.value[kind]=value;
+  accepted?.();
+}
+const receiptOptions=[{value:'one',label:'One'},{value:'two',label:'Two'}];
+const ReceiptLayer=()=>h('section',{'data-gp-modal':'receipt-layer',style:'width:400px;min-height:160px'},[
+  h(Toggle,{label:'Receipt toggle',modelValue:receiptValues.value.toggle,commit:(value,accepted)=>receiptCommit('toggle',value,accepted)}),
+  h(Dropdown,{ariaLabel:'Receipt choice',modelValue:receiptValues.value.choice,options:receiptOptions,
+    commit:(value,accepted)=>receiptCommit('choice',value,accepted)}),
+  h('button',{'data-key-feedback-own-cue':'',onClick:event=>feedbackOnChange(event,'InnerTabs','two',
+    ()=>receiptValues.value.title,()=>receiptCommit('title','two'))},'Receipt title'),
+  h('button',{'data-key-feedback-own-cue':'',onClick:event=>receiptCommit('action',true,captureKeyFeedbackAction(event))},'Receipt action'),
+  h(Dropdown,{ariaLabel:'Cover choice',modelValue:'one',options:receiptOptions}),
+]);
 const MonitorPage=()=>h(Monitor,{previewOnly:true,overviewOnly:query.has('overview')});
 const sleepMounted=ref(true);
 f.leaveSleep=async()=>{sleepMounted.value=false;await nextTick();};
@@ -392,7 +420,7 @@ f.remountFeedback=async()=>{feedbackMounted.value=false;await nextTick();feedbac
 const FeedbackPage=()=>feedbackMounted.value?h(Feedback):null;
 const SleepPage=()=>h('div',{style:'width:480px'},[h('button',{id:'above-sleep'},'Previous'),sleepMounted.value?h(SleepRecovery):null]);
 const SleepGuardPage=()=>sleepMounted.value?h(SleepGuard):null;
-const Page={power:Power,rtss:Rtss,settings:Settings,feedback:FeedbackPage,fan:Fan,steam:Steam,gesture:Gesture,nav:Nav,keyboard:KeyboardPage,output:OutputPage,wallpaper:Wallpaper,name:LongName,form:Form,dropdown:Dropdowns,'dropdown-owner':DropdownOwner,monitor:MonitorPage,sleep:SleepPage,'sleep-guard':SleepGuardPage}[query.get('page')];
+const Page={power:Power,rtss:Rtss,settings:Settings,feedback:FeedbackPage,fan:Fan,steam:Steam,gesture:Gesture,nav:Nav,keyboard:KeyboardPage,output:OutputPage,wallpaper:Wallpaper,name:LongName,form:Form,dropdown:Dropdowns,'dropdown-owner':DropdownOwner,'receipt-layer':ReceiptLayer,monitor:MonitorPage,sleep:SleepPage,'sleep-guard':SleepGuardPage}[query.get('page')];
 f.fanPress=(el,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>withGamepadActivation(el,()=>el.click()));
 f.gamepadEvent=(el,kind,detail,overlay)=>withKeyFeedbackInputPower([f.power.gen,f.power.serial,f.power.sequence],overlay,()=>el.dispatchEvent(new CustomEvent(kind,{detail,bubbles:true,cancelable:true})));
 let uiSeq=0;
@@ -462,6 +490,7 @@ try {
     if (staticWakeFeedbackOnly && !pageName.startsWith('sleep-guard&staticWake=')) return;
     if (fanFeedbackOnly && !/^fan(?:&|$)/.test(pageName)) return;
     if (outputFeedbackOnly && !/^output(?:&|$)/.test(pageName)) return;
+    if (receiptLayerOnly && pageName !== 'receipt-layer') return;
     if (dropdownOwnerCase && pageName !== 'dropdown-owner&case='+dropdownOwnerCase) return;
     if (hibernateBoundary && pageName !== 'sleep-guard&hibernateBoundary='+hibernateBoundary) return;
     if (hibernateSizeCase && pageName !== 'sleep-guard&hibernateSize='+hibernateSizeCase) return;
@@ -490,6 +519,39 @@ try {
   };
   const keyboard=()=>page.locator('.keyboard-output-dialog');
   const outputSummary=()=>page.locator('.output-summary');
+  for (const height of [720,800]) for (const [kind,label,value,cue] of [
+    ['toggle','Receipt toggle',true,'ToggleOn'], ['choice','Receipt choice','two','DefaultOk'],
+    ['title','Receipt title','two','InnerTabs'], ['action','Receipt action',true,'DefaultOk'],
+  ]) {
+    for (const covered of [false,true]) await check(`Receipt ${kind} ${covered?'covered':'visible'} at 1280×${height}`, 'receipt-layer', async () => {
+      await page.setViewportSize({width:1280,height});
+      await page.evaluate(()=>window.fixture.startGamepad());
+      const control=page.getByRole(kind==='toggle'?'switch':'button',{name:label,exact:true});
+      const cover=page.getByRole('button',{name:'Cover choice',exact:true});
+      await control.focus();
+      if(kind==='choice'){
+        await pad('confirm');await expected('DefaultOk');
+        await pad('nav-down');await expected('BasicNav');
+      }
+      await set({hold:kind});
+      await pad('confirm');await waitHeld();
+      assert.deepEqual(await sounds(),[]);
+      if(covered){
+        await cover.focus();await pad('confirm');await expected('DefaultOk');
+        assert.equal(await cover.getAttribute('aria-expanded'),'true');
+        await clearCues();
+      }
+      await release();
+      await page.waitForFunction(([kind,value])=>window.fixture.receiptValues()[kind]===value,[kind,value]);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[kind]);
+      if(covered){
+        assert.equal(await cover.getAttribute('aria-expanded'),'true');
+        assert.deepEqual(await sounds(),[],'Successful writes cannot add an underlay acknowledgement');
+        await pad('back');await expected('DefaultOk');
+        assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[kind]);
+      }else await expected(cue);
+    });
+  }
   for (const height of [720,800]) {
     await check('Keyboard symbol switch owns one cue in both input paths at 1280x'+height, 'output', async () => {
       await page.setViewportSize({width:1280,height});

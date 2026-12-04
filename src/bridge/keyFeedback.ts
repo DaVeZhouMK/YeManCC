@@ -203,15 +203,15 @@ export function feedbackOnGamepadReturn(target: HTMLElement | null, focus: (targ
 export function feedbackOnChange<T>(event: MouseEvent, cue: 'ChangeTabs' | 'InnerTabs' | 'DefaultOk' | 'switch', expected: T,
   read: () => T, apply: () => void | Promise<void>): void | Promise<void> {
   const power = captureKeyFeedbackActivationPower(event);
-  if (!power || read() === expected) return apply();
   const target = event.currentTarget as HTMLElement;
-  const finish = (delayed = false) => {
-    if (target.isConnected && read() === expected && (!delayed || ownsVisibleFeedback(target))) {
+  if (!power || read() === expected || !ownsVisibleFeedback(target)) return apply();
+  const finish = () => {
+    if (read() === expected && ownsVisibleFeedback(target)) {
       sendKeyFeedback(cue === 'switch' ? expected ? 'ToggleOn' : 'ToggleOff' : cue, target, power);
     }
   };
   const pending = apply();
-  if (pending) return pending.then(() => finish(true));
+  if (pending) return pending.then(finish);
   finish();
 }
 
@@ -220,9 +220,7 @@ function visibleFeedbackTarget(target: HTMLElement): boolean {
 }
 
 function ownsVisibleFeedback(target: HTMLElement): boolean {
-  if (!visibleFeedbackTarget(target)) return false;
-  const modal = topGamepadModal(target.getRootNode() as Document | ShadowRoot);
-  return !modal || modal.contains(target);
+  return target.isConnected && visibleFeedbackTarget(target) && gamepadTargetInCurrentLayer(target);
 }
 
 // A teleported popup cannot inherit the opener's DOM feedback exclusions.
@@ -240,12 +238,13 @@ export function captureKeyFeedbackAction(event: MouseEvent, cue: 'DefaultOk' | '
   const target = event.currentTarget as HTMLElement;
   const root = target.getRootNode() as Document | ShadowRoot;
   const modal = topGamepadModal(root);
-  if (modal && !modal.contains(target)) return;
+  if (!gamepadTargetInCurrentLayer(target, modal)) return;
   let pending = true;
   return () => {
     if (!pending) return;
     pending = false;
-    if (target.isConnected && visibleFeedbackTarget(target) && topGamepadModal(root) === modal) {
+    if (target.getRootNode() === root && visibleFeedbackTarget(target) && topGamepadModal(root) === modal &&
+        gamepadTargetInCurrentLayer(target, modal)) {
       sendKeyFeedback(cue, target, scope);
     }
   };
@@ -255,12 +254,12 @@ export function feedbackOnSwitch(event: MouseEvent, expected: boolean, read: () 
   commit: KeyFeedbackSwitchCommit): void | Promise<void> {
   const target = event.currentTarget as HTMLElement;
   const power = target?.closest(silentFeedbackTarget) ? null : captureKeyFeedbackActivationPower(event);
-  let pending = !!power && read() !== expected;
+  let pending = !!power && read() !== expected && ownsVisibleFeedback(target);
   return commit(expected, () => {
     if (!pending) return;
     pending = false;
     void nextTick(() => {
-      if (target.isConnected && read() === expected && ownsVisibleFeedback(target)) {
+      if (read() === expected && ownsVisibleFeedback(target)) {
         sendKeyFeedback(expected ? 'ToggleOn' : 'ToggleOff', target, power);
       }
     });

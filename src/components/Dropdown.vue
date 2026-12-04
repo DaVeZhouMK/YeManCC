@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, onBeforeUnmount, onMounted, useId } from 'vue';
 import { focusGamepadElement, getGamepadPopupPlacement } from '@/gamepad/focus';
-import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
+import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, sameKeyFeedbackScope, sendKeyFeedback } from '@/bridge/keyFeedback';
 
 export interface DropdownOption {
@@ -138,13 +138,14 @@ function getMenuWidth(triggerWidth: number, scale: number): number {
 type FeedbackPower = ReturnType<typeof captureKeyFeedbackActivationPower>;
 let feedbackOpenPower: FeedbackPower = null;
 let feedbackOpenGeneration = 0;
-function ownsTrigger(trigger: HTMLElement | null): trigger is HTMLElement {
-  if (props.disabled || !trigger?.isConnected || !isControlAvailable(trigger)) return false;
-  const modal = topGamepadModal(trigger.getRootNode() as Document | ShadowRoot);
-  return !modal || modal.contains(trigger);
+function availableTrigger(trigger: HTMLElement | null): trigger is HTMLElement {
+  return !!trigger?.isConnected && !props.disabled && isControlAvailable(trigger);
 }
 function ownsMenu(menu: HTMLElement | null | undefined): menu is HTMLElement {
-  return !!(open.value && menu && menu === menuEl.value && !menu.inert && ownsTrigger(triggerEl.value) && isControlAvailable(menu));
+  const trigger = triggerEl.value;
+  if (!open.value || !menu || menu !== menuEl.value || menu.inert || !availableTrigger(trigger) || !isControlAvailable(menu)) return false;
+  const modal = topGamepadModal(trigger.getRootNode() as Document | ShadowRoot);
+  return !modal || modal.contains(trigger);
 }
 
 function openMenu(fromGamepad = false, power: FeedbackPower = null) {
@@ -270,7 +271,7 @@ function select(i: number, power: FeedbackPower, menu: HTMLElement | null | unde
       unacknowledged = false;
       void nextTick(() => {
         const target = triggerEl.value;
-        if (generation === feedbackOpenGeneration && props.modelValue === o.value && ownsTrigger(target)) {
+        if (generation === feedbackOpenGeneration && props.modelValue === o.value && availableTrigger(target) && gamepadTargetInCurrentLayer(target)) {
           sendKeyFeedback(props.selectionCue ?? 'DefaultOk', target, origin);
         }
       });
