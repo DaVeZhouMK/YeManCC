@@ -91,6 +91,7 @@ static HidHideVisibilitySnapshot observedConfig;
 static bool snapshotOk=true,ownerCurrent=true,retireDuringSnapshot=false,topologyComplete=true,sourceFailed=false;
 static unsigned lateNotices=0;
 static bool removePathAfterRead=false;
+static bool restorePathAfterRead=false;
 static unsigned configReads=0,restoreCalls=0;
 static unsigned desktopProofWakes=0;
 static void nativeDesktopMouseInputChanged(){++desktopProofWakes;}
@@ -112,6 +113,7 @@ static bool msiNativeForegroundSnapshot(HidHideVisibilitySnapshot& out){
     ++configReads;out=observedConfig;
     if(lateNotices){--lateNotices;noteTopology(*g_msiNativeForegroundLease.desktopMouse);}
     if(removePathAfterRead){removePathAfterRead=false;observedConfig.hidden={L"HID"};}
+    if(restorePathAfterRead){restorePathAfterRead=false;observedConfig.hidden={L"HID",L"XUSB"};}
     if(retireDuringSnapshot)ownerCurrent=false;
     return snapshotOk;
 }
@@ -729,6 +731,23 @@ static void testLiveFilterReadback(){
         request->input=2;noteTopology(*request);nativeDesktopMouseRecheckTopologyLocked(false);
         need(configReads==3&&request->startupTopologyReady()&&desktopProofWakes==1&&!restoreCalls,
             "valid readback does not wake or interrupt an already claimed provider");
+
+        request=setup(joy);observedConfig.hidden={L"HID"};restorePathAfterRead=true;
+        noteTopology(*request);lateNotices=1;
+        nativeDesktopMouseRecheckTopologyLocked(false);
+        need(configReads==2&&!restoreCalls&&request->input==NativeDesktopMouseRequest::kOutputClaimed&&
+             request->startupTopologyReady(),"superseded negative readback does not stop a still-isolated desktop provider");
+
+        request=setup(joy);observedConfig.hidden={L"HID"};noteTopology(*request);lateNotices=1;
+        nativeDesktopMouseRecheckTopologyLocked(false);
+        need(configReads==2&&restoreCalls==1&&sourceFailed&&restoreReason=="desktop-live-path-not-hidden",
+            "confirmed missing hide still requests provider stop and return");
+
+        request=setup(joy);observedConfig.hidden={L"HID"};noteTopology(*request);lateNotices=3;
+        nativeDesktopMouseRecheckTopologyLocked(false);
+        need(configReads==2&&restoreCalls==1&&sourceFailed&&lateNotices==1,
+            "repeated notices cannot keep an unverified provider active indefinitely");
+        lateNotices=0;
     }
 }
 static void testClaimOutput(){

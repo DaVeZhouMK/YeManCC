@@ -2531,21 +2531,31 @@ static void nativeDesktopMouseRecheckTopologyLocked(bool suspendPending) {
     if(!request || suspendPending || !nativeDesktopMouseRequestMatches(*request) ||
        request->input.load(std::memory_order_acquire)<0 ||
        !request->topologyDirty.exchange(false,std::memory_order_acq_rel))return;
-    const auto notice=request->topologyNotice.load(std::memory_order_acquire);
-    auto leaf=nativeDesktopMouseNewLeafLocked();
-    if(!msiNativeForegroundLeaseCurrent())return;
-    const char* reason=!leaf?"desktop-topology-unverified":!leaf->empty()?"desktop-new-game-interface":
-        nativeDesktopMouseVisibilityFailureLocked(*request,false);
-    if(!msiNativeForegroundLeaseCurrent())return;
-    if(!reason){
-        const auto previous=request->topologyChecked.exchange(notice,std::memory_order_acq_rel);
-        if(previous!=notice && request->input.load(std::memory_order_acquire)==NativeDesktopMouseRequest::kFresh &&
-           request->startupTopologyReady())nativeDesktopMouseInputChanged();
+    for(unsigned pass=0;pass<2;++pass){
+        const auto notice=request->topologyNotice.load(std::memory_order_acquire);
+        auto leaf=nativeDesktopMouseNewLeafLocked();
+        if(!msiNativeForegroundLeaseCurrent())return;
+        const char* reason=!leaf?"desktop-topology-unverified":!leaf->empty()?"desktop-new-game-interface":
+            nativeDesktopMouseVisibilityFailureLocked(*request,false);
+        if(!msiNativeForegroundLeaseCurrent())return;
+        if(!reason){
+            const auto previous=request->topologyChecked.exchange(notice,std::memory_order_acq_rel);
+            if(previous!=notice && request->input.load(std::memory_order_acquire)==NativeDesktopMouseRequest::kFresh &&
+               request->startupTopologyReady())nativeDesktopMouseInputChanged();
+            return;
+        }
+        // A newer device event makes this negative proof stale. Read once more
+        // on the lifecycle worker; repeated failures still return the lease.
+        if(pass==0 && notice!=request->topologyNotice.load(std::memory_order_acquire)){
+            if(g_sleepPowerDispatch.pendingSuspend())return;
+            request->topologyDirty.exchange(false,std::memory_order_acq_rel);
+            continue;
+        }
+        if(leaf&&!leaf->empty())lease.gameSourceCandidate=std::move(*leaf);
+        try{msiNativeForegroundReceipt("desktop-topology-changed",reason);}catch(...){}
+        (void)msiNativeForegroundRestoreLocked(reason,false,true);
         return;
     }
-    if(leaf&&!leaf->empty())lease.gameSourceCandidate=std::move(*leaf);
-    try{msiNativeForegroundReceipt("desktop-topology-changed",reason);}catch(...){}
-    (void)msiNativeForegroundRestoreLocked(reason,false,true);
 }
 
 static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* ready=nullptr) {
