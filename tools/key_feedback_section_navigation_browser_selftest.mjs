@@ -5103,6 +5103,131 @@ async function explicitReadsFeedback(page,input,expected){
     }
   }
 }
+async function musicTransportFeedback(page,input,expected){
+  const pick=page.locator('.music-folder-btn');
+  const change=page.getByRole('button',{name:'更换文件夹',exact:true});
+  const scan=page.getByRole('button',{name:'重新扫描',exact:true});
+  const prev=page.getByTitle('上一首',{exact:true});
+  const play=page.locator('.music-btn.play');
+  const next=page.getByTitle('下一首',{exact:true});
+  const name=page.locator('.music-name');
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const ok=expected('DefaultOk');
+  await page.evaluate(()=>{window.__fixture.musicTransport={picks:0,writes:[],tracks:['A.mp3','B.mp3','C.mp3']};});
+  const held=key=>page.waitForFunction(key=>typeof window.__fixture.musicTransport[key]==='function',key);
+  const finish=(key,value)=>page.evaluate(([key,value])=>{
+    const f=window.__fixture.musicTransport, cb=f[key];delete f[key];cb(value);
+  },[key,value]);
+  const reach=(anchor,target,...directions)=>reachByDirection(page,input,expected,anchor,target,directions);
+  const begin=(button,kind)=>kind==='A'?input('confirm'):button.tap();
+  const firstFolder='C:/fixture/transport-1', otherFolder='C:/fixture/transport-2';
+  for(const [kind,folder,reply,cues] of [
+    ['A',null,null,[]],['touch',firstFolder,'reject',[]],['touch',firstFolder,'mismatch',[]],['A',firstFolder,'accept',ok],
+    ['A',firstFolder,'accept',[]],['touch',otherFolder,'accept',ok],
+  ]){
+    const first=await pick.isVisible();
+    const target=first?pick:change;
+    if(kind==='A')await (first?reach(page.locator('.launch-card').first(),target,'down','down','down'):reach(scan,target,'left'));
+    await clear();await begin(target,kind);await held('finishPick');assert.deepEqual(await sounds(),[]);
+    const counts=await page.evaluate(()=>{const f=window.__fixture.musicTransport;return [f.picks,f.writes.length];});
+    // A second activation cannot overlap the picker, including across its write phase.
+    await target.evaluate(el=>el.click());
+    assert.deepEqual(await page.evaluate(()=>{const f=window.__fixture.musicTransport;return [f.picks,f.writes.length];}),counts);
+    await finish('finishPick',folder);
+    if(reply){
+      await held('finishWrite');assert.deepEqual(await sounds(),[]);
+      await target.evaluate(el=>el.click());
+      assert.equal(await page.evaluate(()=>window.__fixture.musicTransport.picks),counts[0]);
+      await finish('finishWrite',reply);
+    }
+    assert.deepEqual(await sounds(),cues,`${kind} folder ${folder} ${reply}`);
+    if(reply==='accept')await name.filter({hasText:/^A\.mp3$/}).waitFor();
+  }
+
+  const settle=(success=true,position=0)=>page.evaluate(([success,position])=>window.__musicTransportAudio.settle(success,position),[success,position]);
+  const pending=()=>page.evaluate(()=>window.__musicTransportAudio.pending.length);
+  for(const [button,anchor,direction,kind,track] of [
+    [play,prev,'right','A','A.mp3'],[next,play,'right','A','B.mp3'],[prev,play,'left','A','A.mp3'],
+    [next,play,'right','touch','B.mp3'],[prev,play,'left','touch','A.mp3'],
+  ]){
+    if(kind==='A')await reach(anchor,button,direction);
+    await clear();await begin(button,kind);
+    assert.deepEqual(await sounds(),[]);assert.equal(await pending(),1);
+    await settle();assert.equal(await name.innerText(),track);assert.deepEqual(await sounds(),ok);
+  }
+  await reach(prev,play,'right');assert.deepEqual(await input('confirm'),ok);
+  assert.equal(await play.getAttribute('title'),'播放');
+  await clear();await play.tap();await settle();assert.deepEqual(await sounds(),ok);
+  await clear();await play.tap();assert.deepEqual(await sounds(),ok);
+  assert.equal(await play.getAttribute('title'),'播放');
+  await clear();await play.tap();await settle(false);assert.deepEqual(await sounds(),[],'Rejected play');
+  await clear();await next.tap();await settle(false);assert.deepEqual(await sounds(),[],'Rejected track change');
+
+  await clear();await next.tap();await prev.tap();assert.equal(await pending(),2);
+  await settle(false,0);assert.deepEqual(await sounds(),[]);
+  await settle();assert.deepEqual(await sounds(),ok,'Only the latest confirmed play owns feedback');
+  await clear();await next.tap();await prev.tap();await settle();assert.deepEqual(await sounds(),[],'Superseded success is silent');
+  await settle();assert.deepEqual(await sounds(),ok);
+
+  for(const kind of ['away','covered','muted','old-input','sleep']){
+    await clear();
+    if(kind==='muted')await page.evaluate(()=>window.__sectionFeedback.setSound(false));
+    if(kind==='old-input'){await next.focus();assert.deepEqual(await input('confirm',[2,2,9]),[]);}
+    else await next.tap();
+    if(kind==='away'){
+      await page.evaluate(()=>window.__navigate('/settings'));await next.waitFor({state:'hidden'});
+      await page.evaluate(()=>window.__navigate('/quick'));await next.waitFor();await clear();
+    }
+    if(kind==='covered')await page.evaluate(()=>{
+      const cover=document.createElement('div');cover.id='fixture-music-cover';cover.dataset.gpModal='';
+      cover.style.cssText='position:fixed;inset:0;z-index:99999';document.body.append(cover);
+    });
+    if(kind==='sleep'){
+      const power=await page.evaluate(()=>{
+        const previous=window.__uiPowerFixture.state;
+        const state={...previous,generation:previous.generation+1,suspendSerial:previous.suspendSerial+1,
+          observedNotificationSequence:previous.observedNotificationSequence+1,publicationRevision:previous.publicationRevision+1};
+        window.__uiPowerFixture.state=state;window.__emitNativeEvent('power.lifecycleChanged',state);
+        return [state.generation,state.suspendSerial,state.observedNotificationSequence];
+      });
+      await page.waitForFunction(power=>JSON.stringify(window.__sectionFeedback.scope())===JSON.stringify(power),power);
+    }
+    await settle();assert.equal(await play.getAttribute('title'),'暂停');assert.deepEqual(await sounds(),[],kind);
+    if(kind==='covered')await page.locator('#fixture-music-cover').evaluate(el=>el.remove());
+    if(kind==='muted')await page.evaluate(()=>window.__sectionFeedback.setSound(true));
+  }
+  await clear();await page.evaluate(()=>window.__musicTransportAudio.dispatchEvent(new Event('ended')));
+  assert.equal(await pending(),1);await settle();assert.deepEqual(await sounds(),[],'Automatic continuation is silent');
+  await clear();await next.tap();
+  await page.evaluate(()=>window.__musicTransportAudio.dispatchEvent(new Event('error')));
+  assert.equal(await pending(),2);await settle(false);await settle();assert.deepEqual(await sounds(),[],'Automatic fallback does not inherit manual confirmation');
+  await next.tap();
+  for(let i=0;i<3;i++){
+    await page.evaluate(()=>window.__musicTransportAudio.dispatchEvent(new Event('error')));
+    await settle(false);
+  }
+  await page.locator('.music-err').filter({hasText:'所有曲目都无法播放'}).waitFor();
+  assert.equal(await pending(),0,'Three failed tracks stop rather than looping forever');
+  assert.deepEqual(await sounds(),[]);
+
+  for(const tracks of [['Only.mp3'],[]]){
+    await page.evaluate(tracks=>{window.__fixture.musicTransport.tracks=tracks;},tracks);
+    await scan.tap();await name.filter({hasText:tracks[0]??'未选择曲目'}).waitFor();
+    for(const button of [next,prev,...(tracks.length?[]:[play])]){
+      await clear();await button.tap();
+      assert.equal(await pending(),tracks.length?1:0);
+      if(tracks.length)await settle();
+      assert.deepEqual(await sounds(),[],'Same track or empty directory');
+    }
+  }
+  const currentPower=await page.evaluate(()=>window.__sectionFeedback.scope());
+  await next.focus();const leave=await input('back',currentPower);
+  assert.equal(await next.evaluate(el=>el!==document.activeElement),true);
+  assert.ok(leave.every(event=>event.cue==='BasicNav'),'B must never confirm a music action');
+  assert.equal(await pending(),0);
+}
+
 async function musicControlsFeedback(page,input,expected){
   const mode=page.locator('.music-btn.mode');
   const next=page.getByTitle('下一首',{exact:true});
@@ -5516,7 +5641,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning']];
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','shortcut-card-sync'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','shortcut-card-sync'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-transport'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     if(mode==='library-handoff'&&modeFilter!==mode)continue;
@@ -5527,6 +5652,22 @@ try{
     page.setDefaultTimeout(8000);
     try{
       const controller=route==='/button-mapping';
+      if(mode==='music-transport')await page.addInitScript(()=>{
+        window.Audio=class extends EventTarget {
+          src='';paused=true;ended=false;error=null;pending=[];
+          constructor(){super();window.__musicTransportAudio=this;}
+          getAttribute(){return this.src||null;}
+          removeAttribute(){this.src='';}
+          load(){}
+          play(){return new Promise((resolve,reject)=>this.pending.push({resolve,reject}));}
+          pause(){this.paused=true;this.dispatchEvent(new Event('pause'));}
+          settle(success,position){
+            const [request]=this.pending.splice(position,1);
+            if(!success){request.reject(Error('fixture playback failure'));return;}
+            this.paused=false;this.dispatchEvent(new Event('play'));request.resolve();
+          }
+        };
+      });
       const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:mode&&mode!=='simulation'&&!settingsSwitchCases.some(([,name])=>name===mode)?'dedicated':'global'});
       if(route==='/settings')params.set('settingsFeedback','1');
       if(mode==='device-actions')params.set('deviceActions','1');
@@ -5702,6 +5843,7 @@ try{
         else if(mode==='opti')await optiPickerFeedback(page,input,expected);
         else if(mode==='lossless')await losslessFeedback(page,input,expected);
         else if(mode==='music')await musicControlsFeedback(page,input,expected);
+        else if(mode==='music-transport')await musicTransportFeedback(page,input,expected);
         else if(mode==='music-volume')await musicVolumeFeedback(page,input,expected);
         else if(mode==='launch-menu')await launchMenuFeedback(page,input,expected);
         else if(mode==='display-topology')await displayTopologyFeedback(page,input,expected);

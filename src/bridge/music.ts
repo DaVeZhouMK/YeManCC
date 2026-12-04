@@ -37,6 +37,10 @@ export const hasFolder = computed(() => folder.value !== '' && baseUrl.value !==
 let brokenStreak = 0;
 let initialized = false;
 let initialization: Promise<void> | null = null;
+let choosingFolder = false;
+let folderRevision = 0;
+let playbackRevision = 0;
+type MusicAccepted = () => void;
 
 function extOf(name: string): string {
   const i = name.lastIndexOf('.');
@@ -56,10 +60,10 @@ function currentUrl(): string {
 
 // ── 音频事件：以媒体自身状态为唯一真相 ──
 audio.addEventListener('play', () => {
-  playing.value = true;
+  playing.value = !audio.paused;
 });
 audio.addEventListener('pause', () => {
-  playing.value = false;
+  playing.value = !audio.paused;
 });
 audio.addEventListener('ended', () => {
   playNext();
@@ -72,13 +76,15 @@ export function initMusic(): Promise<void> {
   if (initialization) return initialization;
   if (initialized) return Promise.resolve();
 
+  const revision = folderRevision;
   initialization = (async () => {
     try {
       const st = await musicApi.get();
+      if (revision !== folderRevision) return;
       if (st.enabled && st.folder && st.baseUrl) {
         folder.value = st.folder;
         baseUrl.value = st.baseUrl;
-        if (!await scanFolder()) return;
+        if (!await scanFolder() || revision !== folderRevision) return;
       }
       // 恢复音量和播放顺序（与文件夹一样持久化在 native 配置）
       if (typeof st.volume === 'number' && st.volume >= 0 && st.volume <= 1) {
@@ -97,36 +103,43 @@ export function initMusic(): Promise<void> {
   return initialization;
 }
 
-export async function chooseFolder(): Promise<void> {
-  const picked = await dialog.openFolder();
-  if (!picked) return;
-  let st: MusicState;
+export async function chooseFolder(onAccepted?: MusicAccepted): Promise<void> {
+  if (choosingFolder) return;
+  choosingFolder = true;
   try {
-    st = await musicApi.setFolder(picked);
+    const picked = await dialog.openFolder();
+    if (!picked) return;
+    if (initialization) await initialization;
+    const previousFolder = folder.value;
+    const st: MusicState = await musicApi.setFolder(picked);
+    if (!st.enabled || st.folder !== picked || st.baseUrl !== MUSIC_HOST) {
+      error.value = '无法设置音乐目录';
+      return;
+    }
+    ++folderRevision;
+    ++playbackRevision;
+    // Confirm the persisted choice before the initiating button is replaced or the page reloads.
+    if (st.folder !== previousFolder) onAccepted?.();
+    folder.value = st.folder;
+    baseUrl.value = st.baseUrl;
+    if (st.reloadRecommended) {
+      window.location.reload();
+      return;
+    }
+    await scanFolder();
   } catch (e) {
     error.value = '无法设置音乐目录：' + (e as Error).message;
-    return;
+  } finally {
+    choosingFolder = false;
   }
-  if (!st.enabled || !st.folder || !st.baseUrl) {
-    error.value = '无法设置音乐目录';
-    return;
-  }
-  folder.value = st.folder;
-  baseUrl.value = st.baseUrl;
-  // 动态映射可能需要刷新页面才能对当前页生效；刷新后由 initMusic 重新恢复列表。
-  if (st.reloadRecommended) {
-    window.location.reload();
-    return;
-  }
-  await scanFolder();
 }
 
 let folderScanRevision = 0;
 export async function scanFolder(): Promise<boolean> {
-  const directory = folder.value, url = baseUrl.value;
+  const directory = folder.value, url = baseUrl.value, selection = folderRevision;
   if (!directory) return false;
   const revision = ++folderScanRevision;
-  const current = () => revision === folderScanRevision && directory === folder.value && url === baseUrl.value;
+  const current = () => revision === folderScanRevision && selection === folderRevision && directory === folder.value && url === baseUrl.value;
   let entries: Awaited<ReturnType<typeof fs.readDir>>;
   try {
     entries = await fs.readDir(directory);
@@ -147,25 +160,32 @@ export async function scanFolder(): Promise<boolean> {
   return true;
 }
 
-export function playCurrent(): void {
+export function playCurrent(onAccepted?: MusicAccepted): void {
   const url = currentUrl();
   if (!url) {
     error.value = '没有可播放的曲目';
     return;
   }
   if (audio.src !== url) audio.src = url;
-  audio.play().catch(() => {
-    playing.value = false;
+  const revision = ++playbackRevision;
+  void audio.play().then(() => {
+    if (revision !== playbackRevision || currentUrl() !== url || audio.paused || audio.ended || audio.error) return;
+    brokenStreak = 0;
+    onAccepted?.();
+  }, () => {
+    if (revision === playbackRevision) playing.value = false;
   });
 }
 
-export function togglePlay(): void {
+export function togglePlay(onAccepted?: MusicAccepted): void {
   if (!hasFolder.value) {
     void chooseFolder();
     return;
   }
   if (playing.value) {
+    const wasPlaying = !audio.paused;
     pause();
+    if (wasPlaying && audio.paused) onAccepted?.();
     return;
   }
   // 尚未加载音源（初次开始、停止或重新扫描后）按播放模式选曲；暂停继续不换歌。
@@ -174,52 +194,48 @@ export function togglePlay(): void {
   } else if (index.value < 0 && tracks.value.length > 0) {
     index.value = 0;
   }
-  playCurrent();
+  playCurrent(onAccepted);
 }
 
 export function pause(): void {
+  ++playbackRevision;
   audio.pause();
+  playing.value = !audio.paused;
 }
 
 export function stop(): void {
+  ++playbackRevision;
   audio.pause();
   audio.removeAttribute('src');
   audio.load();
   playing.value = false;
 }
 
-export function playNext(): void {
-  if (tracks.value.length === 0) return;
-  if (mode.value === 'random') {
-    if (tracks.value.length === 1) {
-      playCurrent();
-      return;
-    }
-    let n = index.value;
-    while (n === index.value) n = Math.floor(Math.random() * tracks.value.length);
-    index.value = n;
-  } else {
-    index.value = (index.value + 1) % tracks.value.length;
-  }
+export function playNext(onAccepted?: MusicAccepted): void {
   brokenStreak = 0;
-  playCurrent();
+  stepTrack(1, onAccepted);
 }
 
-export function playPrev(): void {
-  if (tracks.value.length === 0) return;
+export function playPrev(onAccepted?: MusicAccepted): void {
+  brokenStreak = 0;
+  stepTrack(-1, onAccepted);
+}
+
+function stepTrack(direction: 1 | -1, onAccepted?: MusicAccepted) {
+  const count = tracks.value.length, previous = index.value;
+  if (!count) return;
   if (mode.value === 'random') {
-    if (tracks.value.length === 1) {
+    if (count === 1) {
       playCurrent();
       return;
     }
-    let n = index.value;
-    while (n === index.value) n = Math.floor(Math.random() * tracks.value.length);
-    index.value = n;
+    const hasCurrent = previous >= 0 && previous < count;
+    const n = Math.floor(Math.random() * (hasCurrent ? count - 1 : count));
+    index.value = hasCurrent && n >= previous ? n + 1 : n;
   } else {
-    index.value = (index.value - 1 + tracks.value.length) % tracks.value.length;
+    index.value = (previous + direction + count) % count;
   }
-  brokenStreak = 0;
-  playCurrent();
+  playCurrent(index.value !== previous ? onAccepted : undefined);
 }
 
 export async function setMode(m: MusicMode): Promise<boolean> {
@@ -253,7 +269,7 @@ function skipBroken(): void {
     error.value = '所有曲目都无法播放';
     return;
   }
-  playNext();
+  stepTrack(1);
 }
 
 // ── 音量控制 ──

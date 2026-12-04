@@ -479,6 +479,14 @@ async function refreshDisplayModes(event?: MouseEvent) {
 }
 
 const musicScanBusy = ref(false);
+function runMusicAction(event: MouseEvent, action: (accepted?: () => void) => void | Promise<void>) {
+  if (!quickPageActive) return;
+  const confirm = captureKeyFeedbackAction(event), epoch = quickPageEpoch;
+  return action(confirm && (() => {
+    if (quickPageActive && epoch === quickPageEpoch) confirm();
+  }));
+}
+
 async function rescanMusic(event: MouseEvent) {
   if (musicScanBusy.value || busy.value || !hasFolder.value || !quickPageActive) return;
   const confirm = captureKeyFeedbackAction(event), epoch = quickPageEpoch;
@@ -1314,7 +1322,7 @@ onUnmounted(() => {
       <h3 class="card-title"><InlineIcon name="music" /> 音乐播放</h3>
 
       <div v-if="!hasFolder" class="music-empty">
-        <button class="quick-btn music-folder-btn" :disabled="busy" @click="chooseFolder">
+        <button class="quick-btn music-folder-btn" :disabled="busy" data-key-feedback-own-cue @click="runMusicAction($event, chooseFolder)">
           <InlineIcon name="folder" />
           <span class="music-folder-label">选择音乐文件夹</span>
           <span class="quick-sub music-folder-desc">播放该目录内的音乐文件<br>(MP3/M4A/WAV/OGG/FLAC)</span>
@@ -1327,9 +1335,9 @@ onUnmounted(() => {
           <span class="music-folder">{{ folder }}</span>
         </div>
         <div class="music-ctrl">
-          <button class="music-btn" @click="playPrev" title="上一首"><InlineIcon name="prev" /></button>
-          <button class="music-btn play" @click="togglePlay" :title="playing ? '暂停' : '播放'"><InlineIcon :name="playing ? 'pause' : 'play'" /></button>
-          <button class="music-btn" @click="playNext" title="下一首"><InlineIcon name="next" /></button>
+          <button class="music-btn" data-key-feedback-own-cue @click="runMusicAction($event, playPrev)" title="上一首"><InlineIcon name="prev" /></button>
+          <button class="music-btn play" data-key-feedback-own-cue @click="runMusicAction($event, togglePlay)" :title="playing ? '暂停' : '播放'"><InlineIcon :name="playing ? 'pause' : 'play'" /></button>
+          <button class="music-btn" data-key-feedback-own-cue @click="runMusicAction($event, playNext)" title="下一首"><InlineIcon name="next" /></button>
           <button class="music-btn mode" :class="{ on: mode === 'random' }" :aria-busy="modeSaving" data-key-feedback-own-cue @click="toggleMusicMode" title="播放模式">{{ mode === 'random' ? '随机' : '顺序' }}</button>
         </div>
         <div class="music-volume">
@@ -1340,7 +1348,7 @@ onUnmounted(() => {
           <span class="vol-num">{{ Math.round(volume * 100) }}%</span>
         </div>
         <div class="music-actions">
-          <button class="quick-btn slim" @click="chooseFolder"><InlineIcon name="folder" /> 更换文件夹</button>
+          <button class="quick-btn slim" data-key-feedback-own-cue @click="runMusicAction($event, chooseFolder)"><InlineIcon name="folder" /> 更换文件夹</button>
           <button class="quick-btn slim" :disabled="busy || musicScanBusy" data-key-feedback-own-cue @click="rescanMusic"><InlineIcon name="refresh" /> 重新扫描</button>
         </div>
       </template>

@@ -605,6 +605,20 @@ export async function invoke(cmd:string,args:any={}){
   return new Promise(resolve=>{rules.releasePick=(value:string|null)=>{delete rules.releasePick;resolve(value);};});
  }
  if(cmd==='dialog.openFile')return fixture().selectedBackground||null;
+ const transport=fixture().musicTransport;
+ if(transport&&cmd==='dialog.openFolder'){
+  transport.picks++;
+  return new Promise(resolve=>{transport.finishPick=resolve;});
+ }
+ if(transport&&cmd==='music.setFolder'){
+  transport.writes.push(args.folder);
+  const reply=await new Promise<string>(resolve=>{transport.finishWrite=resolve;});
+  if(reply==='reject')throw Error('fixture music write rejected');
+  return {enabled:true,folder:reply==='mismatch'?'C:/fixture/wrong-folder':args.folder,
+   baseUrl:'https://music-assets.invalid/',reloadRecommended:false,volume:0.8,mode:'sequential'};
+ }
+ if(transport&&cmd==='fs.readDir'&&args.path.startsWith('C:/fixture/transport'))
+  return transport.tracks.map((name:string)=>({name,isFile:true}));
  if(cmd==='dialog.openFolder'&&fixture().musicFeedback)return fixture().musicFeedback.directory??'C:/fixture/music';
  if(cmd==='music.setFolder'&&fixture().musicFeedback)return {enabled:true,folder:args.folder,baseUrl:'https://music-assets.invalid/',reloadRecommended:false,volume:0.8,mode:'sequential'};
  if(cmd==='music.setVolume'&&fixture().musicFeedback){
