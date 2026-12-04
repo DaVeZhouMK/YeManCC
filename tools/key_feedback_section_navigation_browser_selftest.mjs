@@ -4885,6 +4885,111 @@ async function reachByDirection(page,input,expected,anchor,target,directions){
   }
   assert.fail('Direction did not reach '+await target.textContent());
 }
+async function shortcutCardSyncFeedback(page,input,expected){
+  const card=page.locator('.shortcuts-card');
+  const toggle=card.locator('.shortcut-toggle').first();
+  const retry=card.getByRole('button',{name:'重试同步',exact:true});
+  const press=card.getByRole('button',{name:'打开编辑器',exact:true});
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const saved=()=>page.evaluate(()=>window.__shortcutFixture.read());
+  const calls=()=>page.evaluate(()=>window.__fixture.shortcutCard.calls.slice());
+  const held=()=>page.waitForFunction(()=>typeof window.__fixture.shortcutCard.release==='function');
+  const release=reply=>page.evaluate(reply=>window.__fixture.shortcutCard.release(reply),reply);
+  const enabled=async()=>await toggle.locator('xpath=self::button[not(@disabled)]').waitFor();
+  await toggle.waitFor();
+  await page.evaluate(()=>{window.__fixture.shortcutCard={calls:[],read:{calls:0,mode:'normal'}};});
+  await reachByDirection(page,input,expected,press,toggle,['down','left']);
+  const initial=(await saved()).input.revision;
+  assert.deepEqual(await input('confirm'),[]);await held();
+  assert.equal((await saved()).input.revision,initial+1);
+  assert.equal((await saved()).input.buttonMapping.rules.shortcutRules[0].enabled,false);
+  assert.deepEqual(await sounds(),[]);await release('accept');await enabled();
+  assert.deepEqual(await sounds(),expected('ToggleOff'));
+  assert.equal((await saved()).gamepad.returnDesktop,false);
+  await clear();await toggle.tap();await held();assert.deepEqual(await sounds(),[]);
+  await release('accept');await enabled();assert.deepEqual(await sounds(),expected('ToggleOn'));
+  assert.equal((await saved()).gamepad.returnDesktop,true);
+
+  await page.evaluate(()=>{window.__fixture.shortcutCard.cas='conflict';});
+  await clear();await toggle.tap();await enabled();
+  await card.getByText(/配置已被其它页面更新/).waitFor();
+  assert.equal((await calls()).length,2);assert.deepEqual(await sounds(),[]);
+  assert.equal((await saved()).input.buttonMapping.rules.shortcutRules[0].enabled,true);
+
+  await toggle.focus();assert.deepEqual(await input('confirm'),[]);await held();
+  await release('failed');await retry.waitFor();assert.deepEqual(await sounds(),[]);
+  const retryRevision=(await saved()).input.revision;
+  const retryCount=(await calls()).length;
+
+  await page.evaluate(()=>{window.__fixture.shortcutCard.read.mode='fail';});
+  await clear();await retry.tap();await card.getByText(/已保存的快捷规则未能读取/).waitFor();
+  assert.equal((await calls()).length,retryCount);assert.deepEqual(await sounds(),[]);
+  await page.evaluate(()=>{window.__fixture.shortcutCard.read.mode='hold';});
+  await clear();await retry.tap();
+  await page.waitForFunction(()=>typeof window.__fixture.shortcutCard.read.release==='function');
+  await page.locator('[data-controller-section=feedback]').tap();
+  await retry.waitFor({state:'hidden'});
+  await page.locator('[data-controller-section=controller]').tap();
+  await page.evaluate(()=>window.__fixture.shortcutCard.read.release());
+  await retry.locator('xpath=self::button[not(@disabled)]').waitFor();
+  assert.equal((await calls()).length,retryCount,'An old presentation cannot dispatch after a held settings read');
+
+  for(const failure of ['conflict','wrong','missing']){
+    await clear();await retry.tap();await held();await release(failure);
+    await retry.locator('xpath=self::button[not(@disabled)]').waitFor();
+    assert.deepEqual(await sounds(),[],failure);
+    assert.equal((await saved()).input.revision,retryRevision);
+  }
+  await reachByDirection(page,input,expected,toggle,retry,['down','down']);
+  assert.deepEqual(await input('confirm'),[]);await held();
+  await release('accept');await retry.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.equal((await saved()).input.revision,retryRevision);
+
+  await clear();await toggle.tap();await held();await release('failed');await retry.waitFor();
+  assert.deepEqual(await sounds(),[]);
+  const touchRetryRevision=(await saved()).input.revision;
+  await retry.tap();await held();assert.deepEqual(await sounds(),[]);
+  await release('accept');await retry.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.equal((await saved()).input.revision,touchRetryRevision);
+
+  // Genuine work continues when its sound expires; neither A nor touch can
+  // restore an admission that belonged to the old window/power/section.
+  for(const kind of ['stale','covered','section','window','muted','sleep']){
+    await toggle.focus();await clear();
+    if(kind==='stale')assert.deepEqual(await input('confirm',[2,2,9]),[]);
+    else await toggle.tap();
+    await held();
+    if(kind==='section'){
+      await page.locator('[data-controller-section=feedback]').tap();
+      await toggle.waitFor({state:'hidden'});
+      await page.locator('[data-controller-section=controller]').tap();
+    }
+    if(kind==='covered')await page.evaluate(()=>{
+      const cover=document.createElement('div');cover.id='shortcut-sync-cover';cover.dataset.gpModal='';
+      cover.style.cssText='position:fixed;inset:0;z-index:99999';document.body.append(cover);
+    });
+    if(kind==='window')await page.evaluate(()=>{
+      window.dispatchEvent(new Event('ipc:window.hidden'));
+      window.dispatchEvent(new Event('ipc:window.shown'));window.dispatchEvent(new Event('ipc:window.focus'));
+    });
+    if(kind==='muted')await page.evaluate(()=>{const f=window.__sectionFeedback;f.setSound(false);f.setSound(true);});
+    if(kind==='sleep'){
+      await page.evaluate(()=>{
+        const previous=window.__uiPowerFixture.state;
+        const state={...previous,generation:4,suspendSerial:3,observedNotificationSequence:11,publicationRevision:11};
+        window.__uiPowerFixture.state=state;window.__emitNativeEvent('power.lifecycleChanged',state);
+      });
+      await page.waitForFunction(()=>window.__sectionFeedback.scope()?.[0]===4);
+    }
+    await clear();await release('accept');await enabled();assert.deepEqual(await sounds(),[],kind);
+    if(kind==='covered')await page.locator('#shortcut-sync-cover').evaluate(el=>el.remove());
+  }
+  assert.equal((await calls()).length,retryCount+12);
+  assert.ok((await calls()).every(args=>Object.keys(args).length===1&&Array.isArray(args.expectedRules)));
+}
 async function shortcutPagerFeedback(page,input,expected){
   const card=page.locator('.shortcuts-card'), rules=card.locator('.shortcut-toggle');
   const next=card.getByRole('button',{name:/下一页/}), previous=card.getByRole('button',{name:/上一页/});
@@ -5411,7 +5516,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning']];
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','shortcut-card-sync'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     if(mode==='library-handoff'&&modeFilter!==mode)continue;
@@ -5469,8 +5574,9 @@ try{
         }});
       });
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
-      if(mode==='shortcuts'||mode==='shortcut-pager'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
+      if(mode==='shortcuts'||mode==='shortcut-pager'||mode==='shortcut-card-sync'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
       if(mode==='shortcut-pager')params.set('shortcutPager','1');
+      if(mode==='shortcut-card-sync')params.set('shortcutCardSync','1');
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
       if(mode==='trainer-feedback'){params.set('trainerMenu','launch-uncertain');params.set('controllerScope','global');}
       if(mode==='lossless'){params.set('trainerMenu','lossless-xbox');params.set('controllerScope','global');}
@@ -5516,8 +5622,8 @@ try{
         return f.sounds.slice();
       },{action,stamp,keyFeedbackConfirm,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
-      if(mode==='explicit-reads'||mode==='shortcut-pager'){
-        await (mode==='explicit-reads'?explicitReadsFeedback:shortcutPagerFeedback)(page,input,expected);
+      if(mode==='explicit-reads'||mode==='shortcut-pager'||mode==='shortcut-card-sync'){
+        await (mode==='explicit-reads'?explicitReadsFeedback:mode==='shortcut-pager'?shortcutPagerFeedback:shortcutCardSyncFeedback)(page,input,expected);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
         cases.push(name);

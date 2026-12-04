@@ -6,7 +6,7 @@ import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated
 import { controllerEditorBackgroundHoldKey } from '@/bridge/backgroundPolicy';
 import Dropdown from '@/components/Dropdown.vue';
 import { preserveControllerShortcutRecords } from '@/bridge/controllerShortcutStorage';
-import { globalShortcutContainer, effectiveShortcutContainer, hasModeShortcutOverride, hasStoredGlobalShortcuts } from '@/bridge/bootModeSharedShortcuts';
+import { globalShortcutContainer, hasModeShortcutOverride, hasStoredGlobalShortcuts } from '@/bridge/bootModeSharedShortcuts';
 import GamepadVisualizer from '@/components/GamepadVisualizer.vue';
 import { useControllerEditorViewport } from '@/composables/useControllerEditorViewport';
 import { useShortcutPreviewFocus } from '@/composables/useShortcutPreviewFocus';
@@ -21,7 +21,7 @@ import { useKeyboardPressFeedback } from '@/composables/useKeyboardPressFeedback
 import ControllerKeyboardPreview from '@/components/ControllerKeyboardPreview.vue';
 import { on as onIpc, isNativeRuntime } from '@/bridge/ipc';
 import { windowApi } from '@/bridge/api';
-import { oemKeysGet, setShortcutRecording, getShortcutRecordingState, summonGet, summonSet, type GamepadSettings } from '@/bridge/yeman';
+import { oemKeysGet, setShortcutRecording, getShortcutRecordingState, summonGet, syncSummonShortcutRules, type GamepadSettings } from '@/bridge/yeman';
 import { compareAndSwapInputSettings, loadSettings, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
@@ -672,18 +672,16 @@ async function apply(): Promise<boolean> {
         : result.reason === 'cancelled' ? '保存已取消，草稿已保留。' : '专属配置正在接管，草稿已保留。';
       return false;
     }
-    snapshot.value = { ...result.value, buttonMapping: { ...result.value.buttonMapping, rules: result.globalShortcutRules ?? result.value.buttonMapping?.rules } };
-    rules.value = readControllerShortcutRules(snapshot.value.buttonMapping?.rules);
+    const committed = result.globalShortcutRules ?? result.value.buttonMapping?.rules ?? {};
+    snapshot.value = { ...result.value, buttonMapping: { ...result.value.buttonMapping, rules: committed } };
+    rules.value = readControllerShortcutRules(committed);
     explicitFields.clear();
-    const effectiveRules = readControllerShortcutRules(effectiveShortcutContainer({ input: result.value }));
-    const nativeSettings = Object.fromEntries(NATIVE_DEFAULT_SHORTCUTS.map((definition) => [definition.defaultKey, effectiveRules.some((rule) => rule.origin === 'native-default' && rule.defaultKey === definition.defaultKey && rule.enabled)]));
-    gamepad.value = await summonGet().catch(() => gamepad.value);
     let nativeSyncFailed = false;
-    gamepad.value = await summonSet(nativeSettings).catch(() => { nativeSyncFailed = true; return gamepad.value; });
+    gamepad.value = await syncSummonShortcutRules(committed).catch(() => { nativeSyncFailed = true; return gamepad.value; });
     dirty.value = nativeSyncFailed;
     // 单源同步（2026-09-28）：把原生开关推给前端手柄引擎，并通知控制器页卡片
     // 重新读取同一份规则，避免卡片停留在旧值（此前编辑器保存后两处不同步）。
-    window.dispatchEvent(new CustomEvent('ipc:gamepad.settings', { detail: gamepad.value }));
+    if (!nativeSyncFailed) window.dispatchEvent(new CustomEvent('ipc:gamepad.settings', { detail: gamepad.value }));
     window.dispatchEvent(new CustomEvent('ipc:controller-shortcuts.updated'));
     status.value = nativeSyncFailed ? '规则已保存，但默认快捷开关未同步，草稿已保留，请再次应用。'
       : hasModeShortcutOverride(await loadSettings()) ? '全局快捷已保存；当前模式使用单独设置，跟随全局的模式会使用新快捷键。'

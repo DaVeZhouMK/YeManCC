@@ -14,6 +14,7 @@ import { TdpRequestSupersededError } from '../robust/repairModel';
 // 任务计划只识别状态、不解析内容（schtasks 创建，/Query 判断存在即=开关状态）。
 import { fs, shell, registry, proc, rtss, tdpDaemon, powerLifecycle, systemHibernate, type RunResult, type RtssReloadResult, type HibernateState, type PowerLifecycleState } from './api';
 import { invoke, on } from './ipc';
+import { NATIVE_DEFAULT_SHORTCUTS, readControllerShortcutRules } from './controllerShortcutRules';
 import { readRtssSharedFlags, RTSS_OSD_VISIBLE, rtssIniValue, setRtssIniValue } from './rtssOverlay';
 import { getSettingsGeneration, assertSettingsGeneration, getSettingsRecoveryState, readSettingsSection, saveSettingsSection, setSettingsDirectory, updateSettings, loadSettings, cachedSleepPowerPlanOptimizationEnabled } from './settingsRepository';
 import { captureBootPreferenceWrite, assertBootPreferenceOwner, type BootPreferenceContext, type BootPreferenceWrite } from './bootModeGlobalPreferences';
@@ -728,9 +729,18 @@ export async function summonGet(): Promise<GamepadSettings> {
     return { ...DEFAULT_GAMEPAD_SETTINGS };
   }
 }
-export async function summonSet(settings: Partial<GamepadSettings>): Promise<GamepadSettings> {
-  const r = await invoke<Partial<GamepadSettings>>('summon.set', settings);
-  return { ...DEFAULT_GAMEPAD_SETTINGS, ...r };
+export async function syncSummonShortcutRules(container: { shortcutRules?: unknown }): Promise<GamepadSettings> {
+  if (!Array.isArray(container.shortcutRules)) throw new Error('已保存的快捷规则未能读取');
+  const reply = await invoke<{ ok: boolean; reason?: string; settings?: Partial<GamepadSettings> }>(
+    'summon.syncShortcutRules', { expectedRules: container.shortcutRules });
+  if (reply?.ok !== true) throw new Error(reply?.reason === 'rule-conflict' ? '快捷规则已变更，请重试' : '原生快捷开关未能同步');
+  const settings = reply.settings;
+  const effective = readControllerShortcutRules(container);
+  if (!settings || !NATIVE_DEFAULT_SHORTCUTS.every(({ defaultKey }) =>
+    settings[defaultKey] === effective.some(rule => rule.origin === 'native-default' && rule.defaultKey === defaultKey && rule.enabled))) {
+    throw new Error('快捷开关回执不匹配');
+  }
+  return { ...DEFAULT_GAMEPAD_SETTINGS, ...settings };
 }
 
 export interface ShortcutRecordingState {

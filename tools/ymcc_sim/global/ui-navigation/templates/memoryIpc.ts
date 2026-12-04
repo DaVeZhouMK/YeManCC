@@ -81,6 +81,9 @@ if(shortcutFeedback){
  const settings=JSON.parse(files.get(shortcutSettingsPath)!);
  settings.input.revision=1;
  settings.input.buttonMapping.rules={schemaVersion:2,shortcutRulesInitialized:true,shortcutRules:[{id:'feedback-rule',origin:'custom',enabled:true,actionId:'display.brightnessAdjust',inputs:[{source:'controller',code:'start'}],trigger:'press',holdMs:500,doubleWindowMs:500,intervalMs:150,params:{linearAcceleration:true}}]};
+ if(new URLSearchParams(location.search).has('shortcutCardSync')){
+  settings.input.buttonMapping.rules.shortcutRules.unshift({id:'native-returnDesktop',origin:'native-default',defaultKey:'returnDesktop',enabled:true,actionId:'os.returnDesktop',inputs:[{source:'controller',code:'back'},{source:'controller',code:'a'}],trigger:'press',holdMs:500,doubleWindowMs:500,intervalMs:150,params:{}});
+ }
  if(new URLSearchParams(location.search).has('shortcutPager')){
   const rules=settings.input.buttonMapping.rules.shortcutRules;
   for(let i=0;i<9;i++)rules.push({id:'pager-rule-'+i,origin:'custom',enabled:true,actionId:'keyboard.numeric',inputs:[{source:'controller',code:'a'}],trigger:'press',holdMs:500,doubleWindowMs:500,intervalMs:150,params:{key:'Digit'+i}});
@@ -641,6 +644,14 @@ export async function invoke(cmd:string,args:any={}){
  }
  if(cmd==='settings.location')return {directory:'G:\\YMCC-H5-Memory',file:'G:\\YMCC-H5-Memory\\yeman-settings.json',backup:'G:\\YMCC-H5-Memory\\yeman-settings.json.bak'};
  if(cmd==='settings.read'){
+  const read=fixture()?.shortcutCard?.read;
+  if(shortcutSeed&&args.path===shortcutSettingsPath&&read){
+   read.calls++;
+   if(read.mode==='fail')throw Error('Settings fixture read failed');
+   if(read.mode==='hold'){
+    read.mode='normal';await new Promise(resolve=>{read.release=resolve;});delete read.release;
+   }
+  }
   const f=fixture()?.lightingTuning;
   if(f&&!f.editDisk){
    f.editDisk=(patch:any)=>{
@@ -751,6 +762,12 @@ export async function invoke(cmd:string,args:any={}){
    const current=JSON.parse(files.get(args.path)!);
    current.input.revision++;
    current.input.buttonMapping.rules.shortcutRules=[];
+   const content=JSON.stringify(current);files.set(args.path,content);stamp++;
+   return {ok:false,reason:'revision-conflict',content};
+  }
+  if(shortcutSeed&&fixture().shortcutCard?.cas==='conflict'&&typeof args.expectedInputRevision==='number'){
+   fixture().shortcutCard.cas=null;
+   const current=JSON.parse(files.get(args.path)!);current.input.revision++;
    const content=JSON.stringify(current);files.set(args.path,content);stamp++;
    return {ok:false,reason:'revision-conflict',content};
   }
@@ -1126,6 +1143,31 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='oem.keys.get'&&new URLSearchParams(location.search).get('radialRecorder')==='1')return {familyId:'simulator',supported:true,keys:[{keyId:'back1',label:'背键 1',backIndex:1,triggerCapability:'full',captureImplemented:true}]};
  if(cmd==='oem.keys.get')return {keys:[],devices:[],source:'preview',ready:true};
  if(shortcutSeed&&cmd==='summon.get')return {...shortcutNativeState};
+ if(shortcutSeed&&cmd==='summon.syncShortcutRules'){
+  const expected=structuredClone(args.expectedRules);
+  if(shortcutFeedback&&fixture().shortcutSyncFailure)return {ok:false,reason:'write-failed'};
+  const port=fixture()?.shortcutCard;
+  let response='accept';
+  if(port){
+   port.calls.push(structuredClone(args));
+   response=await new Promise<string>(resolve=>{port.release=resolve;});delete port.release;
+  }
+  const doc=JSON.parse(files.get(shortcutSettingsPath)!);
+  const table=doc.input.buttonMapping.rules.shortcutRules;
+  if(response==='conflict'){
+   table[0].enabled=!table[0].enabled;
+   files.set(shortcutSettingsPath,JSON.stringify(doc));stamp++;
+  }
+  if(!Array.isArray(table)||JSON.stringify(table)!==JSON.stringify(expected))return {ok:false,reason:'rule-conflict'};
+  if(response==='failed')return {ok:false,reason:'write-failed'};
+  const keys=['enabled','bDoubleMinimize','tdpShortcut','fpsShortcut','killGame','openKeyboard','returnDesktop','mouseToggle'];
+  const flags=Object.fromEntries(keys.map(key=>[key,table.some((r:any)=>r?.origin==='native-default'&&r.defaultKey===key&&typeof r.actionId==='string'&&r.actionId&&r.enabled!==false)]));
+  if(response==='missing')return {ok:true,settings:{}};
+  if(response==='wrong')return {ok:true,settings:{...flags,enabled:!flags.enabled}};
+  Object.assign(shortcutNativeState,flags);
+  doc.gamepad={...doc.gamepad,...flags};files.set(shortcutSettingsPath,JSON.stringify(doc));stamp++;
+  return {ok:true,settings:{...shortcutNativeState,mouseBackend:'joyxoff'}};
+ }
  if(shortcutSeed&&cmd==='summon.set'){
   if(shortcutFeedback&&fixture().shortcutSyncFailure)throw Error('Shortcut native sync rejected');
   Object.assign(shortcutNativeState,args);return {...shortcutNativeState};

@@ -8,16 +8,16 @@ import SteamDeckMouseSensitivity from '@/components/SteamDeckMouseSensitivity.vu
 import GamepadVisualizer from '@/components/GamepadVisualizer.vue';
 import { useShortcutPreviewFocus } from '@/composables/useShortcutPreviewFocus';
 import InlineIcon from '@/components/InlineIcon.vue';
-import { oemKeysGet, summonGet, summonSet, type GamepadSettings } from '@/bridge/yeman';
+import { oemKeysGet, summonGet, syncSummonShortcutRules, type GamepadSettings } from '@/bridge/yeman';
 import { setMouseBackend, type MouseBackend, type MouseModeState } from '@/bridge/gameproc';
 import { isNativeRuntime } from '@/bridge/ipc';
 import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { preserveControllerShortcutRecords } from '@/bridge/controllerShortcutStorage';
-import { globalShortcutContainer, effectiveShortcutContainer, hasModeShortcutOverride, hasStoredGlobalShortcuts } from '@/bridge/bootModeSharedShortcuts';
+import { globalShortcutContainer, hasModeShortcutOverride, hasStoredGlobalShortcuts } from '@/bridge/bootModeSharedShortcuts';
 import { formatControllerShortcutDisplayInputs } from '@/bridge/controllerOemPresentation';
-import { compareAndSwapInputSettings, loadSettings, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
+import { compareAndSwapInputSettings, getSettingsRecoveryState, loadSettings, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import {
   NATIVE_DEFAULT_SHORTCUTS,
   OEM_EMPTY_SNAPSHOT,
@@ -55,6 +55,11 @@ const status = ref('读取快捷规则…');
 const independentMode = ref(false);
 const previewFocus = useShortcutPreviewFocus();
 const gridEl = ref<HTMLElement | null>(null);
+let shortcutPresentation = 0;
+function retireShortcutPresentation() { ++shortcutPresentation; }
+watch(() => props.previewActive, retireShortcutPresentation, { flush: 'sync' });
+onDeactivated(retireShortcutPresentation);
+onBeforeUnmount(retireShortcutPresentation);
 const activeId = previewFocus.activeId;
 const visibleRules = computed(() => rules.value.filter((rule) => isControllerShortcutActionVisible(rule.actionId)));
 const activeRule = computed(() => visibleRules.value.find((rule) => rule.id === activeId.value) || null);
@@ -139,13 +144,16 @@ async function persistRules(next: ControllerShortcutRule[]): Promise<boolean> {
   const result = await compareAndSwapInputSettings(snapshot.value.revision, {
     buttonMapping: { rules: { ...currentRules, schemaVersion: 2, closure: 'UNENCLOSED', shortcutRules: preserveControllerShortcutRecords(currentRules, readControllerShortcutRules(currentRules), next) } },
   }, undefined, { globalShortcuts: true });
-  snapshot.value = { ...result.value, buttonMapping: { ...result.value.buttonMapping, rules: result.globalShortcutRules ?? result.value.buttonMapping?.rules } };
+  const committed = result.globalShortcutRules ?? result.value.buttonMapping?.rules ?? {};
+  snapshot.value = { ...result.value, buttonMapping: { ...result.value.buttonMapping, rules: committed } };
   if (result.ok === false) throw new Error(result.reason === 'revision-conflict' ? '配置已被其它页面更新，已刷新为最新值'
     : result.reason === 'write-failed' ? '配置写入失败，请重试'
     : result.reason === 'cancelled' ? '本次保存已取消' : '专属配置正在接管，请稍后重试');
+  rules.value = readControllerShortcutRules(committed);
+  clampPage();
   window.dispatchEvent(new CustomEvent(SYNC_EVENT));
   try {
-    await syncNativeSettings(result.value);
+    await syncNativeSettings(committed);
     return true;
   } catch (error) {
     nativeSyncPending.value = true;
@@ -153,38 +161,53 @@ async function persistRules(next: ControllerShortcutRule[]): Promise<boolean> {
     return false;
   }
 }
-async function syncNativeSettings(input: InputSettingsSnapshot): Promise<void> {
-  const effective = readControllerShortcutRules(effectiveShortcutContainer({ input }));
-  const nativeSettings = Object.fromEntries(NATIVE_DEFAULT_SHORTCUTS.map(definition => [definition.defaultKey,
-    effective.some(rule => rule.origin === 'native-default' && rule.defaultKey === definition.defaultKey && rule.enabled)]));
-  gamepad.value = await summonSet(nativeSettings);
+async function syncNativeSettings(container: { shortcutRules?: unknown }, confirmed?: () => void): Promise<void> {
+  gamepad.value = await syncSummonShortcutRules(container);
+  confirmed?.();
   nativeSyncPending.value = false;
   window.dispatchEvent(new CustomEvent('ipc:gamepad.settings', { detail: gamepad.value }));
 }
-async function retryNativeSync(): Promise<void> {
-  if (busy.value) return;
+function shortcutControlLive(trigger: HTMLElement, presentation: number): boolean {
+  return presentation === shortcutPresentation && props.previewActive && !props.disabled && trigger.isConnected &&
+    trigger.getClientRects().length > 0 && getComputedStyle(trigger).visibility === 'visible' &&
+    !trigger.closest('[hidden], [inert], [aria-hidden="true"]') && !topGamepadModal(document);
+}
+async function retryNativeSync(event: MouseEvent): Promise<void> {
+  const trigger = event.currentTarget as HTMLElement, presentation = shortcutPresentation;
+  if (busy.value || !nativeSyncPending.value || !shortcutControlLive(trigger, presentation)) return;
+  const confirm = captureKeyFeedbackAction(event);
   busy.value = true;
   try {
     const settings = await loadSettings();
-    await syncNativeSettings(settings.input);
+    if (!shortcutControlLive(trigger, presentation)) return;
+    const recovery = getSettingsRecoveryState();
+    if (recovery.status !== 'ready' || !recovery.persisted || recovery.source !== 'main') throw new Error('已保存的快捷规则未能读取');
+    await syncNativeSettings(globalShortcutContainer(settings), () => {
+      if (shortcutControlLive(trigger, presentation)) confirm?.();
+    });
     independentMode.value = hasModeShortcutOverride(settings);
     status.value = independentMode.value ? '全局快捷已保存；当前模式使用单独设置。' : '快捷开关已同步。';
   } catch (error) {
     status.value = `配置已保存，但快捷开关同步失败：${(error as Error).message}。可点击“重试同步”。`;
   } finally { busy.value = false; }
 }
-async function toggleRule(rule: ControllerShortcutRule): Promise<void> {
-  if (busy.value || !isControllerShortcutActionVisible(rule.actionId)) return;
+async function toggleRule(rule: ControllerShortcutRule, event: MouseEvent): Promise<void> {
+  const trigger = event.currentTarget as HTMLElement, presentation = shortcutPresentation;
+  if (busy.value || !shortcutControlLive(trigger, presentation) || !isControllerShortcutActionVisible(rule.actionId)) return;
   const before = rules.value;
   const next = rules.value.map((item) => item.id === rule.id ? { ...item, enabled: !item.enabled } : item);
   const changed = next.find(item => item.id === rule.id)!;
   const problem = validateControllerShortcutRules([changed], oemKeys.value)[0];
   if (problem) { status.value = `无法启用：${problem}`; return; }
+  const confirm = captureKeyFeedbackAction(event, changed.enabled ? 'ToggleOn' : 'ToggleOff');
   busy.value = true;
   rules.value = next;
   try {
     const synced = await persistRules(next);
-    if (synced) status.value = independentMode.value ? '全局快捷已保存；当前模式使用单独设置。' : '已保存，开关立即生效。';
+    if (synced) {
+      status.value = independentMode.value ? '全局快捷已保存；当前模式使用单独设置。' : '已保存，开关立即生效。';
+      if (shortcutControlLive(trigger, presentation) && rules.value.find(item => item.id === rule.id)?.enabled === changed.enabled) confirm?.();
+    }
   } catch (error) {
     // 失败后一律回读磁盘真值（含 CAS 冲突场景），状态行再回显失败原因。
     await load().catch(() => { rules.value = before; });
@@ -319,8 +342,8 @@ onBeforeUnmount(() => {
     <div v-if="!visibleRules.length" class="shortcut-empty">尚无快捷规则。请打开编辑器新建，或恢复默认快捷键。</div>
     <div v-else ref="gridEl" class="shortcut-grid">
       <button v-for="rule in pagedRules" :key="rule.id" class="shortcut-toggle"
-        :class="{ on: rule.enabled, sel: activeId === rule.id }" :disabled="busy"
-        @mouseenter="previewFocus.enter(rule.id)" @mouseleave="previewFocus.leave(rule.id)" @focus="previewFocus.focus(rule.id)" @blur="previewFocus.blur(rule.id)" @click="toggleRule(rule)">
+        :class="{ on: rule.enabled, sel: activeId === rule.id }" :disabled="disabled || busy" data-key-feedback-own-cue
+        @mouseenter="previewFocus.enter(rule.id)" @mouseleave="previewFocus.leave(rule.id)" @focus="previewFocus.focus(rule.id)" @blur="previewFocus.blur(rule.id)" @click="toggleRule(rule, $event)">
         <span><b>{{ actionById(rule.actionId)?.label || '未知动作' }}</b><small>{{ originLabel(rule) }} · {{ formatInputs(rule.inputs) || '未录入输入' }}</small></span><i>{{ rule.enabled ? '开' : '关' }}</i>
       </button>
     </div>
@@ -347,7 +370,7 @@ onBeforeUnmount(() => {
     </div>
     </template></MouseModeSettings>
     <p v-if="!mouseSettingsOnly && status" class="status-line" role="status"><InlineIcon name="check" /> {{ status }}</p>
-    <button v-if="nativeSyncPending" type="button" class="shortcut-editor-open" :disabled="busy" @click="retryNativeSync">重试同步</button>
+    <button v-if="nativeSyncPending" type="button" class="shortcut-editor-open" :disabled="disabled || busy" data-key-feedback-own-cue @click="retryNativeSync">重试同步</button>
   </section>
 
 </template>

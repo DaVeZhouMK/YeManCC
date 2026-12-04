@@ -1,6 +1,7 @@
 #include "ymcc_desktop_mouse.h"
 #include "settings_baseline.h"
 #include "controller_persona_settings.h"
+#include "shortcut_settings_sync.h"
 #include <cstdlib>
 #include <functional>
 #include <iostream>
@@ -15,6 +16,7 @@ static const std::wstring YM_SETTINGS_FILE = L"settings.json", YM_SETTINGS_BACKU
 static std::map<std::wstring, std::string> files;
 static unsigned locks = 0, writes = 0, backups = 0, boundaries = 0, wakes = 0, reads = 0;
 static bool failWrite = false;
+static unsigned shortcutPublications = 0;
 static void require(bool condition, const char* why) {
     if (!condition) { std::cerr << why << '\n'; std::exit(2); }
 }
@@ -32,7 +34,7 @@ static bool ymSettingsPreserveMainBeforeWrite(const std::string&) { ++backups; r
 static json gamepadSerialActionRuleSnapshot(const json&) { return json::object(); }
 static bool gamepadSerialActionRulesDiffer(const json&, const json&) { return false; }
 namespace GamepadSerialEvent {
-struct ConfigurationWrite { explicit ConfigurationWrite(bool) {} };
+struct ConfigurationWrite { explicit ConfigurationWrite(bool changed) { if(changed) { require(locks==1, "publish outside settings lock"); ++shortcutPublications; } } };
 static void rulesPublished() {}
 }
 static bool sgWriteFileAtomic(const std::wstring& path, const std::string& value) {
@@ -53,6 +55,19 @@ static void desktopMouseBoundary() { ++boundaries; }
 static struct MousePolicy { void wake() { ++wakes; } } g_mousePolicy;
 
 #include "production.inc"
+
+static std::mutex g_gamepadSettingsMx;
+static bool g_summonEnabled, g_bDoubleMinimize, g_tdpShortcut, g_fpsShortcut, g_killGame, g_openKeyboard,
+    g_returnDesktop, g_mouseToggle = true, g_startDoubleF7 = true;
+static const std::string g_mouseBackend = "ymcc";
+static std::function<json(const json&)> shortcutHandler;
+static void ipc_on(const char* name, std::function<json(const json&)> handler) {
+    require(std::string(name)=="summon.syncShortcutRules", "wrong handler");
+    shortcutHandler = std::move(handler);
+}
+static void registerShortcut() {
+#include "shortcut-registration.inc"
+}
 
 static json readProfile() { return desktopMouseProfileIPC(json::object(), false); }
 static json saveProfile(const json& next, const json& expected) {
@@ -118,5 +133,43 @@ int main() {
     seed(document(base)); failWrite = true;
     require(saveProfile(first, base).at("ok") == false && writes == 0 && boundaries == 0 && wakes == 0, "failed IO updated runtime");
     cases.push_back("failed persistence cannot change runtime or return success");
-    std::cout << json{{"cases", cases}, {"platform", "in-memory settings and mouse ports"}}.dump() << '\n';
+    json shortcutCases = json::array();
+    registerShortcut();
+    const auto table = json::array({{{"origin","native-default"},{"defaultKey","enabled"},
+        {"enabled",true},{"actionId","window.summon"}}});
+    auto shortcutDoc = document(base);
+    shortcutDoc["input"] = {{"revision",7},{"buttonMapping",{{"rules",{{"shortcutRules",table}}}}}};
+    const json request = {{"expectedRules",table}};
+    auto newer = shortcutDoc;
+    newer["input"]["buttonMapping"]["rules"]["shortcutRules"][0]["enabled"] = false;
+    seed(newer);
+    require(shortcutHandler(request).at("reason")=="rule-conflict" && files.at(YM_SETTINGS_FILE)==newer.dump() &&
+        reads==1 && !writes && !backups && !shortcutPublications && !g_summonEnabled && g_mouseToggle,
+        "stale shortcut request reached write or publish");
+    shortcutCases.push_back("same-revision remote table wins; conflict does not write, back up, or publish");
+    require(shortcutHandler({{"expectedRules",table},{"enabled",true}}).at("reason")=="invalid-request" && reads==1,
+        "request attempting direct bool override entered the setting lock");
+    shortcutCases.push_back("direct switch injection cannot enter the guarded path");
+    seed(shortcutDoc); files[YM_SETTINGS_BACKUP_FILE] = shortcutDoc.dump(); files[YM_SETTINGS_FILE] = "{broken";
+    require(shortcutHandler(request).at("reason")=="settings-unavailable" && reads==1 && !writes && !backups && !shortcutPublications,
+        "missing primary reused backup to publish runtime");
+    shortcutCases.push_back("invalid primary is rejected even with a matching backup");
+    seed(shortcutDoc); failWrite = true;
+    require(shortcutHandler(request).at("reason")=="write-failed" && !writes && !shortcutPublications && !g_summonEnabled && g_mouseToggle,
+        "failed write changed runtime state or claimed success");
+    shortcutCases.push_back("durable write failure leaves runtime untouched");
+    seed(shortcutDoc); const auto applied=shortcutHandler(request);
+    auto committed = json::parse(files.at(YM_SETTINGS_FILE));
+    require(applied.at("ok")==true && applied.at("settings").at("enabled")==true && g_summonEnabled && !g_mouseToggle &&
+        readProfile().at("profile")==base && committed.at("input")==shortcutDoc.at("input") &&
+        committed.at("gamepad").at("untouched")==83 && writes==1 && backups==1 && shortcutPublications==1,
+        "accepted shortcut changed unrelated data or false native readback");
+    shortcutCases.push_back("one write and publication leave the input revision, mouse profile, and unrelated fields intact");
+    g_summonEnabled=false;
+    require(shortcutHandler(request).at("ok")==true && g_summonEnabled && writes==1 && backups==1 && shortcutPublications==2,
+        "runtime-only reconciliation repeated disk write");
+    require(shortcutHandler(request).at("ok")==true && writes==1 && backups==1 && shortcutPublications==2,
+        "idempotent sync wrote or published twice");
+    shortcutCases.push_back("matching persisted flags repair memory without disk rotation; complete repeat is a no-op");
+    std::cout << json{{"cases", cases}, {"shortcutCases", shortcutCases}, {"platform", "extracted production handlers with in-memory settings and runtime ports"}}.dump() << '\n';
 }

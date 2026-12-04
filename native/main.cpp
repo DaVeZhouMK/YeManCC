@@ -452,6 +452,7 @@ static bool fanHostOwnsLoopbackPort(DWORD pid, unsigned short port);
 #include "gyro_telemetry_record.h"
 #include "gyro_telemetry_empty_delivery.h"
 #include "boot_mode_shortcuts.h"
+#include "shortcut_settings_sync.h"
 #include "update_install_recovery.h"
 #include "maintenance_registry_receipt.h"
 #include "update_install_recovery_script.h"
@@ -4920,16 +4921,9 @@ static void gestureSummonRefresh(bool force) {
     g_gestureSummon.refresh(g_hwnd, enabled, left, force);
     ipc_emit("window.gestureSummonStatus", gestureSummonStatus());
 }
-static bool ymSettingsPatchSection(const char* section, const json& patch,
-                                   const std::function<bool(const json&)>& admit = nullptr) {
-    SettingsFileGuard guard;
-    const auto raw = ymSettingsReadRaw(YM_SETTINGS_FILE);
-    const auto all = ymSettingsReadUnlocked();
-    if (!ymSettingsHasCompatibleWriteBase(raw, all)) return false;
-    auto it = all.find(section);
-    auto current = it != all.end() && it->is_object() ? *it : json::object();
-    if (!current.is_object()) current = json::object();
-    if (admit && !admit(current)) return false;
+// Caller owns SettingsFileGuard and has admitted the document.
+static bool ymSettingsPatchSectionUnlocked(const char* section, const json& patch,
+                                           const std::string& raw, const json& all, json current) {
     if (patch.is_object()) {
         for (auto it = patch.begin(); it != patch.end(); ++it) current[it.key()] = it.value();
     }
@@ -4945,6 +4939,18 @@ static bool ymSettingsPatchSection(const char* section, const json& patch,
     ymSettingsBootOwnerCommitted(all, next);
     if(actionRulesChanged)GamepadSerialEvent::rulesPublished();
     return true;
+}
+static bool ymSettingsPatchSection(const char* section, const json& patch,
+                                   const std::function<bool(const json&)>& admit = nullptr) {
+    SettingsFileGuard guard;
+    const auto raw = ymSettingsReadRaw(YM_SETTINGS_FILE);
+    const auto all = ymSettingsReadUnlocked();
+    if (!ymSettingsHasCompatibleWriteBase(raw, all)) return false;
+    auto it = all.find(section);
+    auto current = it != all.end() && it->is_object() ? *it : json::object();
+    if (!current.is_object()) current = json::object();
+    if (admit && !admit(current)) return false;
+    return ymSettingsPatchSectionUnlocked(section, patch, raw, all, std::move(current));
 }
 
 // ================================================================
@@ -79841,7 +79847,7 @@ static bool aiIsolatedIpcAllowed(const std::string& cmd, const json& a) {
     static const std::set<std::string> safe = {
         "app.pid", "app.exeDir", "app.dataDir", "app.powerControlDir", "app.exit",
         "app.aiFanMockSession", "app.aiFanMockAcceptRequest", "app.aiCpuIsolatedSession", "app.fanStateDir", "app.fanActivity",
-        "settings.read", "settings.write", "settings.quickApps.write", "settings.fanPreset.write", "settings.controllerLighting.write", "settings.reset", "settings.location", "settings.inputSnapshot",
+        "settings.read", "settings.write", "settings.quickApps.write", "settings.fanPreset.write", "settings.controllerLighting.write", "settings.reset", "settings.location", "settings.inputSnapshot", "summon.syncShortcutRules",
         "monitor.start", "monitor.stop", "monitor.snapshot", "monitor.takeover", "monitor.releaseRelay",
         "power.lifecycle", "power.fanLifecycle", "power.activeScheme", "power.schemeExists", "power.setActiveScheme", "power.hibernateState", "power.resumeComplete", "power.fanManualWake",
         "proc.running", "proc.findExact", "process.identity", "input.gameOverride.session", "bootMode.startup.identity", "input.shortcutRuntime.clear", "input.shortcutRuntime.get",
@@ -102387,6 +102393,36 @@ static void reg_extras() {
             {"mouseToggle", g_mouseToggle},
             {"mouseBackend", g_mouseBackend}
         };
+    });
+    ipc_on("summon.syncShortcutRules", [](const json& a) -> json {
+        if (!a.is_object() || a.size() != 1 || !a.contains("expectedRules") || !a["expectedRules"].is_array())
+            return {{"ok",false},{"reason","invalid-request"}};
+        std::lock_guard<std::mutex> settingsLock(g_gamepadSettingsMx);
+        SettingsFileGuard guard;
+        const auto raw = ymSettingsReadRaw(YM_SETTINGS_FILE);
+        const auto document = ymcc::settingsBaseline::parseDocument(raw);
+        if (!ymcc::settingsBaseline::supported(document)) return {{"ok",false},{"reason","settings-unavailable"}};
+        return ymcc::shortcutSettingsSync::sync(document, a["expectedRules"],
+            [&](const json& flags) {
+                const auto section = document.find("gamepad");
+                return ymSettingsPatchSectionUnlocked("gamepad", flags, raw, document,
+                    section != document.end() && section->is_object() ? *section : json::object());
+            }, [&](const json& flags) {
+                const std::pair<const char*, bool*> bindings[] = {{"enabled", &g_summonEnabled},
+                    {"bDoubleMinimize", &g_bDoubleMinimize}, {"tdpShortcut", &g_tdpShortcut}, {"fpsShortcut", &g_fpsShortcut},
+                    {"killGame", &g_killGame}, {"openKeyboard", &g_openKeyboard}, {"returnDesktop", &g_returnDesktop},
+                    {"mouseToggle", &g_mouseToggle}};
+                bool changed = false;
+                for (const auto& [key, value] : bindings) if (flags.at(key) != *value) { changed = true; break; }
+                if (changed) {
+                    GamepadSerialEvent::ConfigurationWrite actionConfiguration(true);
+                    for (const auto& [key, value] : bindings) *value = flags.at(key).get<bool>();
+                }
+                auto reply = flags;
+                reply["startDoubleF7"] = g_startDoubleF7;
+                reply["mouseBackend"] = g_mouseBackend;
+                return reply;
+            });
     });
     ipc_on("summon.set", [](const json& a) -> json {
         std::lock_guard<std::mutex> settingsLock(g_gamepadSettingsMx);
