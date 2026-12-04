@@ -15,7 +15,9 @@ using Json=nlohmann::json;
 enum class Mode { Off, Auto, On };
 enum class ModeChange { Direct, Cycle, Toggle };
 inline constexpr int ForegroundTransientGraceMs=250;
+inline constexpr int ExclusiveInputStopping=-2;
 inline constexpr unsigned ReleaseRetryInitialMs=1000,ReleaseRetryMaxMs=30000;
+inline constexpr unsigned LegacyRetirementRetryInitialMs=1000,LegacyRetirementRetryLimit=3;
 inline constexpr std::uint64_t DesktopGameProofMaxAgeMs=30000;
 // Fields from the shared game owner's exhausted-inventory observation, not
 // its positive target identity or publication heartbeat.
@@ -37,19 +39,30 @@ struct Context {
  std::string applicationCategory,gameObservation;
  int customRule=0;bool customRulesKnown=true;std::uint64_t customRulesEpoch=0;
  bool desktopOnly=false,powerReady=true,physicalDeck=false,gameRunning=false,pointerOnly=false,explorer=false;
- bool virtualController=false;
- std::uint64_t desktopBoundary=0,desktopInventory=0,desktopSafety=0;
+ bool exclusiveDesktop=false,virtualController=false;
+ std::uint64_t desktopBoundary=0,desktopInventory=0,desktopSafety=0,desktopDeckToken=0;
+ bool desktopDeckKnown=true;
+ bool foregroundPending=false;
+ std::uint64_t desktopFocusEpoch=0;
+ int exclusiveInput=0; // 0 outside scope, 1 awaiting, 2 admitted; negative means output must stop
+ std::uint64_t exclusiveSource=0;
  bool operator==(const Context&)const=default;
 };
 struct Decision {bool on=false;const char* scene="unknown";const char* reason="foreground_unconfirmed";};
+inline bool awaitForeground(Mode m,const Context& c){
+ return m!=Mode::Off&&c.foregroundPending&&c.exclusiveInput>=0&&!c.virtualController&&!c.steam&&!c.ymcc&&c.powerReady&&
+  !c.physicalDeck&&c.desktopDeckKnown&&!c.game&&!c.gameRunning&&!c.emulator&&!c.gameLibrary;
+}
 inline Decision decide(Mode m,const Context& c){
  if(c.steam)return {false,"steam","steamdeck_managed"};
  if(m==Mode::Off)return {false,"off","manual_off"};
  if(c.virtualController)return {false,"virtual-controller","desktop_virtual_controller_active"};
  if(c.ymcc)return {false,"ymcc","ymcc_foreground_paused"};
- if(c.desktopOnly){
+ if(m==Mode::Auto&&!c.powerReady)return {false,"unknown","power_not_ready"};
+ if(c.desktopOnly||c.exclusiveDesktop){
   if(c.physicalDeck)return {false,"steam","physical_steamdeck"};
   if(!c.powerReady)return {false,"unknown","power_not_ready"};
+  if(!c.desktopDeckKnown)return {false,"unknown","desktop_input_owner_unconfirmed"};
   if(c.game||c.gameRunning)return {false,"game","game_foreground"};
   if(c.emulator)return {false,"emulator","emulator_foreground"};
   if(c.gameLibrary)return {false,"game-library","game_library_foreground"};
@@ -57,9 +70,16 @@ inline Decision decide(Mode m,const Context& c){
   // An empty inventory does not classify a newly launched foreground app.
   if(!c.desktop)return {false,"non-desktop","desktop_surface_required"};
  }
+ if(c.foregroundPending){
+  if(c.game||c.gameRunning)return {false,"game","game_foreground"};
+  if(c.emulator)return {false,"emulator","emulator_foreground"};
+  if(c.gameLibrary)return {false,"game-library","game_library_foreground"};
+  return {false,"unknown","foreground_unconfirmed"};
+ }
  if(!c.window)return {false,"unknown","foreground_unconfirmed"};
  if(!c.customRulesKnown)return {false,"unknown","mouse_rules_unavailable"};
  if(c.customRule<0)return {false,"blacklist","mouse_blacklist_foreground"};
+ if(c.exclusiveInput<0)return {false,"unknown","desktop_exclusive_input_lost"};
  if(c.customRule>0)return {true,"desktop","mouse_whitelist_foreground"};
  if(c.emulator)return {false,"emulator","emulator_foreground"};
  if(c.gameLibrary)return {false,"game-library","game_library_foreground"};
@@ -70,6 +90,28 @@ inline Decision decide(Mode m,const Context& c){
  if(c.identityKnown&&!c.foregroundImage.empty())return {true,"desktop","non_game_foreground"};
  return {false,"unknown","foreground_classification_unconfirmed"};
 }
+enum class FocusRebind { Rejected, Busy, Rebound };
+
+// One policy worker tries a warm rebind. Subscribe before trying the mutex
+// so an owner finishing concurrently cannot lose the worker's retry wake.
+class ProviderOperationLock {
+ std::mutex mutex;
+ std::atomic<bool> waiting{false};
+ void (*const available)();
+public:
+ explicit ProviderOperationLock(void (*notify)()) noexcept:available(notify){}
+ void lock(){mutex.lock();}
+ bool try_lock(){
+  waiting.store(true);
+  if(!mutex.try_lock())return false;
+  waiting.store(false);return true;
+ }
+ void unlock(){
+  mutex.unlock();
+  if(waiting.exchange(false))available();
+ }
+};
+
 struct Deps {
  std::function<Context()> observe;
  std::function<Json(bool,const std::function<bool()>&)> apply;
@@ -83,6 +125,8 @@ struct Deps {
  std::function<std::chrono::steady_clock::time_point()> now;
  std::function<void()> desktopSample;
  std::function<std::chrono::steady_clock::time_point()> desktopDeadline;
+ std::function<FocusRebind(const Context&,const std::function<bool()>&)> desktopFocus{};
+ std::function<bool(const Context&)> desktopFocusGap{};
 };
 class Runtime {
  struct RequestGuard {
@@ -110,19 +154,26 @@ class Runtime {
  }
  void run(){
   Context previous{};Mode priorMode=Mode::Off;bool first=true;Json confirmedState=Json::object();std::uint64_t confirmedStateEpoch=0;
+  bool focusRetry=false;
   bool releasePending=false;unsigned releaseDelay=ReleaseRetryInitialMs;Json releaseReceipt=Json::object();
   std::chrono::steady_clock::time_point releaseDue{};
+   unsigned migrationRetries=0;
+   std::chrono::steady_clock::time_point migrationDue{};
   const auto retryNow=[&]{return deps.now?deps.now():std::chrono::steady_clock::now();};
   const auto clearRelease=[&]{releasePending=false;releaseDelay=ReleaseRetryInitialMs;releaseReceipt=Json::object();};
+   const auto clearMigration=[&]{migrationRetries=0;migrationDue={};};
   std::chrono::steady_clock::time_point unknownSince{};
+   auto focusDue=std::chrono::steady_clock::time_point::max();bool focusExpired=false;
   auto nextPeriodic=std::chrono::steady_clock::now()+std::chrono::seconds(1);
   while(!stopping.load()){
    bool sampleOnly=false;
-   const auto waitDeadline=deps.desktopDeadline?std::min(nextPeriodic,deps.desktopDeadline()):nextPeriodic;
+    const auto pendingDeadline=focusExpired?nextPeriodic:std::min(nextPeriodic,focusDue);
+    const auto waitDeadline=deps.desktopDeadline?std::min(pendingDeadline,deps.desktopDeadline()):pendingDeadline;
    {std::unique_lock lock(mx);cv.wait_until(lock,waitDeadline,[&]{return dirty||sample||stopping.load();});
     const auto now=std::chrono::steady_clock::now();
-    const bool desktopTimedOut=waitDeadline<nextPeriodic&&now>=waitDeadline;
-    sampleOnly=(sample||desktopTimedOut)&&!dirty&&now<nextPeriodic;sample=false;dirty=false;
+     const bool desktopTimedOut=waitDeadline<pendingDeadline&&now>=waitDeadline;
+     const bool focusTimedOut=!focusExpired&&now>=focusDue;
+     sampleOnly=(sample||desktopTimedOut)&&!dirty&&!focusTimedOut&&now<nextPeriodic;sample=false;dirty=false;
     if(!sampleOnly)nextPeriodic=now+std::chrono::seconds(1);}
    if(stopping.load())break;
    if(deps.desktopSample)deps.desktopSample();
@@ -135,15 +186,32 @@ class Runtime {
     if(guard&&guard->expired.load()){settled=revision.load();cv.notify_all();continue;}
    }
    const auto context=deps.observe();
-   // A foreground HWND can temporarily be NULL during activation. Retain only
-   // the last admitted state for a bounded transition; this never enables from
-   // an unknown foreground. Real windows, explicit OFF and SD bypass the hold.
-   if(m!=Mode::Off&&!context.window&&!context.steam&&!context.desktopOnly&&!first){
+    // Keep the current provider while focus is unresolved. Repeated focus
+    // events cannot renew the grace, and a provider switch cannot inherit it.
+    if(awaitForeground(m,context)){
+     unknownSince={};
+     const auto now=std::chrono::steady_clock::now();
+     if(focusDue==std::chrono::steady_clock::time_point::max())focusDue=now+std::chrono::milliseconds(ForegroundTransientGraceMs);
+     const auto backend=confirmedState.value("backend",std::string{});
+     const bool handoff=!backend.empty()&&((backend=="ymcc")!=context.desktopOnly);
+     focusExpired=now>=focusDue;
+     if(!handoff&&!focusExpired)continue;
+    }else {focusDue=std::chrono::steady_clock::time_point::max();focusExpired=false;}
+   // Legacy providers retain their existing activation grace. YMCC can use it
+   // only after retiring output, to avoid clearing the pointer continuation.
+    const bool nullForeground=m!=Mode::Off&&!context.foregroundPending&&!context.window&&!context.virtualController&&!context.steam&&!context.ymcc&&
+      context.exclusiveInput>=0&&
+      context.powerReady&&!context.game&&!context.gameRunning&&(!first||focusRetry);
+   const bool retiredDesktop=nullForeground&&context.desktopOnly&&!context.ymcc&&context.powerReady&&
+     !context.physicalDeck&&context.desktopDeckKnown&&!context.gameRunning&&!context.game&&
+     !guard&&!forced.load()&&(focusRetry||confirmedState.value("on",false))&&confirmedState.value("backend",std::string{})=="ymcc"&&
+     deps.desktopFocusGap&&deps.desktopFocusGap(previous);
+   if(nullForeground&&(!context.desktopOnly||retiredDesktop)){
     const auto now=std::chrono::steady_clock::now();
     if(unknownSince==std::chrono::steady_clock::time_point{})unknownSince=now;
     const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-unknownSince).count();
     if(elapsed<ForegroundTransientGraceMs){
-     std::unique_lock lock(mx);cv.wait_for(lock,std::chrono::milliseconds(ForegroundTransientGraceMs-elapsed),[&]{return stopping.load()||revision.load()!=rev;});
+     std::unique_lock lock(mx);cv.wait_for(lock,std::chrono::milliseconds(ForegroundTransientGraceMs-elapsed),[&]{return stopping.load()||revision.load()!=rev||dirty;});
      dirty=true;continue;
     }
    }else unknownSince={};
@@ -167,13 +235,22 @@ class Runtime {
    const bool providerChanged=releasePending&&!context.steam&&!releaseReceipt.value("backend",std::string{}).empty()&&
      deps.retainConfirmedState&&!deps.retainConfirmedState(releaseReceipt);
    if(refresh||first||context!=previous||m!=priorMode||providerChanged){if(providerChanged)first=true;clearRelease();}
+   // Only the unconfirmed legacy cleanup can defer a desktop enable. Reuse
+   // the existing policy cadence; never spin or carry it to another owner.
+   // Switching away from YMCC changes Context::desktopOnly.
+   if(refresh||context!=previous||m!=priorMode)clearMigration();
+   const bool migrationPending=migrationDue!=std::chrono::steady_clock::time_point{};
+   if(migrationPending&&retryNow()<migrationDue){std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;}
    if(releasePending&&retryNow()<releaseDue){std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;}
-   if(!refresh&&!first&&context==previous&&m==priorMode&&!releasePending){std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;}
-   first=false;previous=context;priorMode=m;
+   if(!refresh&&!first&&!focusRetry&&context==previous&&m==priorMode&&!releasePending&&!migrationPending){std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;}
+   first=false;focusRetry=false;previous=context;priorMode=m;
    // Only enable after the same desktop identity remains stable. Off is immediate.
    const auto d=decide(m,context);
    const auto expired=[&](Json result=Json::object()){
-    guard->expired.store(true);clearRelease();confirmedState=Json::object();
+    guard->expired.store(true);clearRelease();clearMigration();confirmedState=Json::object();
+    if(context.exclusiveDesktop&&(context.exclusiveInput>0||context.exclusiveInput==ExclusiveInputStopping)){
+     try{if(deps.release)result=deps.release();}catch(...){}
+    }
     const bool observed=result.contains("verification");
     if(result.empty())result={{"on",false},{"stateKnown",false},{"controlAllowed",true}};
     result["backendReadbackFresh"]=observed;if(!observed)result.erase("backendObservedAt");
@@ -184,13 +261,32 @@ class Runtime {
    if(guard&&!guard->valid()){expired();continue;}
    // Window and diagnostic changes do not require another provider command
    // when the admitted ON/OFF decision and provider are unchanged.
+   const auto focusCurrent=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m&&
+       backendEpoch.load()==confirmedStateEpoch;};
+   bool retain=false,rebound=false;
    if(!refresh&&!context.steam&&!confirmedState.empty()&&
-      confirmedState.value("desktopVirtualBlocked",false)==context.virtualController&&
-      confirmedState.value("on",false)==d.on&&
-      deps.retainConfirmedState&&deps.retainConfirmedState(confirmedState)){
+      confirmedState.value("desktopVirtualBlocked",false)==context.virtualController){
+    retain=confirmedState.value("on",false)==d.on&&deps.retainConfirmedState&&deps.retainConfirmedState(confirmedState);
+    // A fresh readback can correctly report OFF after we retire the old
+    // window. Only native continuation proof can authorize a warm rebind.
+    if(!retain&&d.on&&context.desktopOnly&&!guard&&confirmedState.value("backend",std::string{})=="ymcc"&&deps.desktopFocus){
+     const auto rebind=focusCurrent()?deps.desktopFocus(context,focusCurrent):FocusRebind::Rejected;
+     if(rebind==FocusRebind::Busy){focusRetry=true;continue;}
+     if(!focusCurrent()){focusRetry=true;desktopProviderAvailable();continue;}
+     retain=rebound=rebind==FocusRebind::Rebound;
+    }
+   }
+   if(retain){
     if(revision.load()!=rev){first=true;wake();continue;}
+     clearMigration();
     auto retained=confirmedState;retained["backendReadbackFresh"]=false;
-    if(!publish(retained,m,context,rev,d,confirmedStateEpoch,false)){first=true;wake();}continue;
+    if(rebound){
+     if(!retained.value("on",false))retained.erase("backendObservedAt");
+     retained["on"]=true;retained["ymccOn"]=true;retained["reason"]="backend_started";
+    }
+    if(!publish(retained,m,context,rev,d,confirmedStateEpoch,false)){first=true;wake();}
+    else if(rebound)confirmedState=std::move(retained);
+    continue;
    }
    confirmedState=Json::object();
    if(d.on&&m!=Mode::Off){std::unique_lock lock(mx);if(cv.wait_for(lock,std::chrono::milliseconds(180),[&]{return stopping.load()||revision.load()!=rev;})){first=true;continue;}}
@@ -200,22 +296,34 @@ class Runtime {
    Json result;const auto readEpoch=backendEpoch.load();
    if(!current()||backendEpoch.load()!=readEpoch){if(guard&&guard->expired.load()){expired();continue;}first=true;wake();continue;}
    try {result=context.steam?deps.release():deps.apply(d.on,valid);}catch(const std::exception& e){result={{"ok",false},{"on",false},{"stateKnown",false},{"error",e.what()}};}
+   const auto unchanged=result.find("joyEnableUnchanged");
+   const bool unchangedJoy=m==Mode::Auto&&unchanged!=result.end()&&*unchanged==true;
+   if(unchanged!=result.end())result.erase(unchanged);
    // Re-observe after bounded provider IO. A late enable is withdrawn immediately.
    const bool stillCurrent=current();
    // The provider already owns withdrawal of its just-submitted enable. An
    // expired boot claim must not add another release against a newer owner.
    if(guard&&guard->expired.load()){expired(std::move(result));continue;}
-   if(d.on&&!stillCurrent){
+   // Acquisition has not enabled a provider. Its post-refresh read can race
+   // this receipt; reconcile that new observation without undoing the hide.
+   // A no-op did not start a process. Keep the previous Auto owner only until
+   // the next context decides; an explicit mode change still revokes normally.
+   if(d.on&&!stillCurrent&&!result.value("desktopInputPending",false)&&!(unchangedJoy&&selected.load()==Mode::Auto)){
     try{const auto withdrawn=deps.release();if(!withdrawn.value("ok",false)){result=withdrawn;result["ok"]=false;result["reason"]="stale_enable_cleanup_failed";publish(result,m,context,rev,d,readEpoch);}}catch(...){}
     previous={};first=true;wake();continue;
    }
    if(!stillCurrent){first=true;wake();continue;}
    // Anchor backoff to the completed IO, before observers can delay delivery.
    const bool retryRelease=!d.on&&!knownOff(result)&&!(context.steam&&result.value("ok",false)&&!result.value("on",false));
-   const auto completedAt=retryRelease?retryNow():std::chrono::steady_clock::time_point{};
+   const bool retryMigration=d.on&&context.desktopOnly&&!result.value("ok",false)&&!result.value("on",true)&&
+     result.value("backend",std::string{})=="ymcc"&&result.value("reason",std::string{})=="legacy_mouse_retirement_failed"&&
+     migrationRetries<LegacyRetirementRetryLimit;
+   const auto completedAt=retryRelease||retryMigration?retryNow():std::chrono::steady_clock::time_point{};
    const auto publishedEpoch=publish(result,m,context,rev,d,readEpoch);
    if(!publishedEpoch){first=true;wake();continue;}
-   if(guard&&confirmedReceipt(result)){
+   // An OFF receipt while waiting for desktop ownership is not a completed
+   // guarded enable. Revalidate that request when the async proof arrives.
+    if(guard&&context.desktopDeckKnown&&!context.foregroundPending&&confirmedReceipt(result)){
     std::lock_guard lock(mx);
     if(requestGuard==guard)requestGuard.reset();
    }
@@ -225,8 +333,8 @@ class Runtime {
     releasePending=true;releaseReceipt=result;releaseDue=completedAt+std::chrono::milliseconds(releaseDelay);
     releaseDelay=releaseDelay>=ReleaseRetryMaxMs/2?ReleaseRetryMaxMs:releaseDelay*2;
    }else clearRelease();
-   // Keep the epoch fence and confirmed-state reuse. Only the outstanding
-   // release above may bypass the unchanged-context shortcut after backoff.
+   if(retryMigration)migrationDue=completedAt+std::chrono::milliseconds(LegacyRetirementRetryInitialMs<<migrationRetries++);
+   else migrationDue={};
    {std::lock_guard lock(mx);if(backendEpoch.load()==publishedEpoch){
     confirmedStateEpoch=publishedEpoch;
     confirmedState=!context.steam&&confirmedReceipt(result)?last:Json::object();
@@ -254,6 +362,7 @@ public:
  ~Runtime(){stop();}
  void start(Deps value,Mode initial){if(worker.joinable())return;deps=std::move(value);selected.store(initial);stopping.store(false);worker=std::thread([this]{run();});}
  void wake(){revision.fetch_add(1);{std::lock_guard lock(mx);dirty=true;}cv.notify_all();}
+ void desktopProviderAvailable(){{std::lock_guard lock(mx);dirty=true;}cv.notify_all();}
  void desktopSampleReady(){ {std::lock_guard lock(mx);sample=true;}cv.notify_all(); }
  // Admission is short and can share the settings transaction; waiting never
  // holds that external lock or delays a newer mode request.

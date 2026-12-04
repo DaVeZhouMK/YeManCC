@@ -109,25 +109,28 @@ class InputShortcutRuntime {
     InputShortcutJson context_ = nullptr;
     InputShortcutJson target_ = nullptr;
     InputShortcutJson motion_ = nullptr;
-    bool revalidate(const InputShortcutJson& input, const std::string& session) {
-        if (active() && context_ != inputShortcutContext(input, session)) clear();
+    template<class BeforeClear>
+    bool revalidate(const InputShortcutJson& input, const std::string& session, BeforeClear beforeClear) {
+        if (active() && context_ != inputShortcutContext(input, session)) {beforeClear();clear();}
         return active();
     }
 public:
     bool active() const { return !context_.is_null(); }
     void clear() { context_ = nullptr; target_ = nullptr; motion_ = nullptr; }
-    InputShortcutJson effective(const InputShortcutJson& input, const std::string& session) {
+    template<class BeforeClear=void(*)()>
+    InputShortcutJson effective(const InputShortcutJson& input, const std::string& session,
+                                BeforeClear beforeClear=+[]{}) {
         auto result = effectiveGameInput(input, session);
-        if (revalidate(input, session)) {
+        if (revalidate(input, session, beforeClear)) {
             result["outputTarget"] = target_;
             result["gyroMotion"] = motion_;
         }
         return result;
     }
-    bool steamDeckTargetEnabled(const InputShortcutJson& input, const std::string& session) {
+    bool steamDeckTargetEnabled(const InputShortcutJson& input, const std::string& session) const {
         const auto& base = effectiveGameInputView(input, session);
         const auto saved = base.find("outputTarget");
-        const auto* target = revalidate(input, session) ? &target_ :
+        const auto* target = active() && context_ == inputShortcutContext(input, session) ? &target_ :
             (saved != base.end() ? &*saved : nullptr);
         if (!target || !target->is_object()) return false;
         const auto persona = target->find("persona");

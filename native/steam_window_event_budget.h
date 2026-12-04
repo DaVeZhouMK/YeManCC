@@ -35,6 +35,8 @@ class WindowProcessCache {
         ULONGLONG until = 0, order = 0;
         unsigned kind = 0;
         bool historicalCreateAttempted=false;
+        unsigned desktopGameOffers=0;
+        ULONGLONG desktopGameOfferAt=0;
         std::wstring observedImage;
         Entry() = default;
         Entry(const Entry&) = delete;
@@ -46,6 +48,22 @@ class WindowProcessCache {
 public:
     static constexpr size_t capacity = 256;
     void clear() { entries_.clear(); serial_ = 0; }
+    template<class Offer> bool offerDesktopGameCreate(DWORD pid,ULONGLONG now,Offer&& offer) {
+        const auto found=entries_.find(pid);
+        if(found==entries_.end())return false;
+        auto& entry=found->second;
+        // A later CREATE can retry once while a new process is loading.
+        // Nothing runs on a clock or retries from an idle desktop.
+        if(entry.kind||!entry.process||entry.observedImage.empty()||entry.desktopGameOffers>=2||
+           (entry.desktopGameOffers&&(now<entry.desktopGameOfferAt||now-entry.desktopGameOfferAt<750))||
+           WaitForSingleObject(entry.process,0)!=WAIT_TIMEOUT)return false;
+        FILETIME birth{},exit{},kernel{},user{};
+        if(!GetProcessTimes(entry.process,&birth,&exit,&kernel,&user))return false;
+        const auto created=(static_cast<ULONGLONG>(birth.dwHighDateTime)<<32)|birth.dwLowDateTime;
+        if(!created||!offer(created,entry.observedImage))return false;
+        ++entry.desktopGameOffers;entry.desktopGameOfferAt=now;
+        return true;
+    }
     template<class Fact> void knownCreate(DWORD pid,DWORD event,Fact&& fact) const {
         if(event!=EVENT_OBJECT_CREATE)return;
         ymcc::steamgamefacts::startupdiagnostic::Scope trace(pid,ymcc::steamgamefacts::startupdiagnostic::Stage::Cache,"cache-entry-missing");

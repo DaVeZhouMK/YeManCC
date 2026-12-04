@@ -69,19 +69,32 @@ inline bool outside(SHORT x,SHORT y,int deadzone){
     const int d=32767*deadzone/100;
     return static_cast<std::int64_t>(x)*x+static_cast<std::int64_t>(y)*y>static_cast<std::int64_t>(d)*d;
 }
-inline bool analog(const XINPUT_GAMEPAD& p,int deadzone){return outside(p.sThumbLX,p.sThumbLY,deadzone)||outside(p.sThumbRX,p.sThumbRY,deadzone);}
+struct StickInterest {
+    std::uint8_t deadzone=22,modes=7; // low two bits: enabled; next two: pointer
+    unsigned activeMask(const XINPUT_GAMEPAD& p) const noexcept {
+        return ((modes&1u)&&outside(p.sThumbLX,p.sThumbLY,deadzone)?1u:0u)|
+            ((modes&2u)&&outside(p.sThumbRX,p.sThumbRY,deadzone)?2u:0u);
+    }
+    bool pointing(unsigned active) const noexcept {return ((modes>>2)&active)!=0;}
+};
+inline constexpr StickInterest stickInterest(const Profile& p) noexcept {
+    return {static_cast<std::uint8_t>(p.deadzone),static_cast<std::uint8_t>((p.left!=Disabled?1u:0u)|(p.right!=Disabled?2u:0u)|
+        (p.left==Pointer?4u:0u)|(p.right==Pointer?8u:0u))};
+}
 enum SourceKind : unsigned { Xbox=1, MsiDinput=2 };
 struct Source {
     std::uint64_t topology=0;unsigned slot=0,kind=0;
     std::uint64_t identity=0,power=0,binding=0,mode=0;
     bool operator==(const Source&)const=default;
 };
+inline constexpr std::uint64_t InputSilenceLimitMs=400;
 struct Frame {
     XINPUT_GAMEPAD pad{};Source source{};
     std::uint64_t tick=0,lease=0;bool live=false;std::uint64_t sourceSerial=0,motionUs=0;
     std::uint64_t motionTime() const noexcept {return motionUs?motionUs:tick*1000;}
+    bool fresh(std::uint64_t now) const noexcept {return now>=tick&&now-tick<=100;}
 };
-struct Event { enum Kind { Down, Up, Move, Wheel, OpenKeyboard, Pulse } kind; int action=0,x=0,y=0; };
+struct Event { enum Kind { Down, Up, Move, Wheel, OpenKeyboard, Pulse } kind; int action=0,x=0,y=0; bool positionOnly=false; };
 
 // The serialized sampler owns identity; the consumer sees revocation even
 // while its previous batch is already outside the mailbox lock.
@@ -90,6 +103,12 @@ class SourceFence {
     bool live_=false;
     std::atomic<std::uint64_t> serial_{1};
 public:
+    bool xboxExcluded(DWORD mask) const noexcept {
+        return live_&&last_.kind==Xbox&&last_.slot<4&&!(mask&(1u<<last_.slot));
+    }
+    bool xboxBindingLost(unsigned slot,std::uint64_t binding) const noexcept {
+        return live_&&last_.kind==Xbox&&last_.slot==slot&&last_.binding!=binding;
+    }
     std::uint64_t publish(const Source& source,bool live) noexcept {
         if(live_==live&&last_==source)return serial_.load(std::memory_order_relaxed);
         last_=source;live_=live;
@@ -102,27 +121,28 @@ public:
 
 struct SampleCadence {
     static constexpr std::uint64_t analogIntervalUs=15000;
-    struct Admission {bool edge=false,queue=false,active=false;};
+    struct Admission {bool edge=false,queue=false,active=false;unsigned activeSticks=0;};
     template<class MotionClock>
-    Admission inspect(Frame& f,std::uint64_t session,int deadzone,MotionClock readMotion) const noexcept {
+    Admission inspect(Frame& f,std::uint64_t session,StickInterest interest,MotionClock readMotion) const noexcept {
         const auto buttons=f.live?digital(f.pad):0;
-        const bool stick=f.live&&analog(f.pad,deadzone);
+        const auto sticks=f.live?interest.activeMask(f.pad):0;
         const bool edge=session!=session_||f.lease!=lease_||f.live!=live_||f.source!=source_||
-            f.sourceSerial!=sourceSerial_||buttons!=buttons_||stick!=stick_;
+            f.sourceSerial!=sourceSerial_||buttons!=buttons_||sticks!=sticks_;
         // Every delivered live frame shares the same clock; unchanged neutral/buttons need no timestamp.
-        f.motionUs=f.live&&(edge||stick)?readMotion():0;
+        f.motionUs=f.live&&(edge||sticks)?readMotion():0;
         const auto time=f.motionTime();
-        return {edge,edge||(stick&&time>=tick_&&time-tick_>=analogIntervalUs),buttons!=0||stick};
+        return {edge,edge||(sticks&&time>=tick_&&time-tick_>=analogIntervalUs),buttons!=0||sticks!=0,sticks};
     }
-    void accepted(const Frame& f,std::uint64_t session,int deadzone) noexcept {
+    void accepted(const Frame& f,std::uint64_t session,StickInterest interest) noexcept {
         session_=session;lease_=f.lease;tick_=f.motionTime();source_=f.source;sourceSerial_=f.sourceSerial;live_=f.live;
-        buttons_=f.live?digital(f.pad):0;stick_=f.live&&analog(f.pad,deadzone);
+        buttons_=f.live?digital(f.pad):0;sticks_=f.live?interest.activeMask(f.pad):0;
     }
 private:
     std::uint64_t session_=0,lease_=0,tick_=0,sourceSerial_=0;
     Source source_{};
     std::uint32_t buttons_=0;
-    bool live_=false,stick_=false;
+    unsigned sticks_=0;
+    bool live_=false;
 };
 
 // The sampler and policy worker share the mailbox lock. Preserve digital,
@@ -154,27 +174,32 @@ class Mapper {
     bool armed_=false,haveSource_=false,failed_=false,pointerProven_=false,awaitDigitalNeutral_=false;
     std::array<bool,2> awaitStickNeutral_{};
     std::uint64_t tick_=0,sourceSerial_=0;
+    std::optional<std::uint64_t> handoffStartedAt_;
     std::array<double,3> remainder_{};
     static bool pointerAction(int a){return a>=LeftClick&&a<=WheelDown;}
+    static bool pointerButtons(const std::bitset<ActionCount>& actions) noexcept {
+        return actions[LeftClick]||actions[RightClick]||actions[MiddleClick];
+    }
     static bool momentary(int a){return a==Win||a==Keyboard||a==WheelUp||a==WheelDown;}
 public:
-    struct PointerContinuation {Source source;std::uint64_t serial;};
+    struct PointerContinuation {Source source;std::uint64_t serial;std::optional<std::uint64_t> handoffStartedAt;};
     std::optional<PointerContinuation> pointerContinuation() const noexcept {
         if(!armed_||!pointerProven_||failed_||!haveSource_)return {};
-        return PointerContinuation{source_,sourceSerial_};
+        return PointerContinuation{source_,sourceSerial_,handoffStartedAt_};
     }
-    // Only motion survives focus transfer. A button or non-pointer stick
-    // already held at the transfer must never act on the new window.
-    void resumePointer(PointerContinuation continuation) noexcept {
+    // Only motion survives a qualified interruption. Held actions wait for
+    // a fresh neutral observation before they can act again.
+    void resumePointer(const PointerContinuation& continuation,std::uint64_t handoffStartedAt) noexcept {
         source_=continuation.source;sourceSerial_=continuation.serial;
         armed_=haveSource_=awaitDigitalNeutral_=true;failed_=false;
+        pointerProven_=true;handoffStartedAt_=handoffStartedAt;
         awaitStickNeutral_.fill(true);
     }
     bool hasHeldInputs() const noexcept {return held_.any();}
-    bool pointerButtonHeld() const noexcept {return held_[LeftClick]||held_[RightClick]||held_[MiddleClick];}
+    bool pointerButtonHeld() const noexcept {return pointerButtons(held_);}
     template<class Send> bool reset(Send&& send){
         armed_=haveSource_=pointerProven_=awaitDigitalNeutral_=false;
-        awaitStickNeutral_={};previous_.reset();tick_=0;remainder_={};
+        awaitStickNeutral_={};previous_.reset();handoffStartedAt_.reset();tick_=0;remainder_={};
         for(int a=1;a<ActionCount;++a)if(held_[a]&&send({Event::Up,a})!=0)held_.reset(a);
         return held_.none();
     }
@@ -188,7 +213,7 @@ public:
         if(!raw)awaitDigitalNeutral_=false;
         const auto d=awaitDigitalNeutral_?0:raw;
         const auto time=f.motionTime();
-        if(!armed_){armed_=d==0&&!analog(f.pad,p.deadzone);tick_=time;return true;}
+        if(!armed_){armed_=d==0&&!stickInterest(p).activeMask(f.pad);tick_=time;return true;}
         const auto dt=static_cast<double>(std::min<std::uint64_t>(tick_&&time>tick_?time-tick_:0,32000))*.001;tick_=time;
         std::bitset<ActionCount> desired;
         auto pressed=[&](unsigned k){return (d&(k==LT?0x10000u:k==RT?0x20000u:buttonMasks[k]))!=0;};
@@ -212,6 +237,9 @@ public:
             else if(!pointerOnly){if(nx>.45)desired.set(Right);if(nx<-.45)desired.set(Left);if(ny>.45)desired.set(Up);if(ny<-.45)desired.set(Down);}
         };
         stick(0,p.left,f.pad.sThumbLX,f.pad.sThumbLY);stick(1,p.right,f.pad.sThumbRX,f.pad.sThumbRY);
+        // Movement runs between button-up and button-down dispatch. A click
+        // frame must stay position-only even if Windows has not reported capture.
+        const bool clickMotion=pointerButtons(held_|previous_|desired);
         auto emit=[&](const Event& e,int expected){const int n=send(e);if(n!=expected)failed_=true;return n;};
         for(int a=1;a<ActionCount;++a)if(held_[a]&&!desired[a]&&emit({Event::Up,a},1)==1)held_.reset(a);
         if(failed_)return false;
@@ -222,12 +250,14 @@ public:
         // A rejected step never reaches an unsafe target. Keep the proof of
         // earlier motion until this gesture ends so a checked shell handoff
         // can resume it without requiring the stick to return to center.
-        if(!pointing)pointerProven_=false;
+        if(!pointing){pointerProven_=false;handoffStartedAt_.reset();}
         if(mx||my){
-            if(send({Event::Move,0,mx,my})==1)pointerProven_=true;
+            if(send({Event::Move,0,mx,my,clickMotion})==1){pointerProven_=true;handoffStartedAt_.reset();}
             else remainder_[0]=remainder_[1]=0;
         }
-        if(mw&&emit({Event::Wheel,0,0,mw},1)!=1)return false;
+        // Wheel packets own no held input. A rejected wheel route must not
+        // reset otherwise valid cursor motion or release an unrelated button.
+        if(mw&&send({Event::Wheel,0,0,mw})!=1)remainder_[2]=0;
         for(int a=1;a<ActionCount&&!failed_;++a)if(desired[a]){
             if(a>=LeftClick&&a<=MiddleClick){
                 // A denied click must not latch the stick or replay a down on
@@ -237,7 +267,7 @@ public:
             else if(!previous_[a]){
                 if(a==Win){if(emit({Event::Pulse,a},2)==1)held_.set(a);}
                 else if(a==Keyboard)emit({Event::OpenKeyboard,a},1);
-                else emit({Event::Wheel,a,0,a==WheelUp?1:-1},1);
+                else send({Event::Wheel,a,0,a==WheelUp?1:-1});
             }
         }
         previous_=desired;

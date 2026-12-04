@@ -816,6 +816,16 @@ static void inputHostSwitchVerificationMaintenanceLocked() {
     g_inputHostSwitchVerificationPending.compare_exchange_strong(expected,0,std::memory_order_acq_rel);
     finishRogOffSignalLocked(current,std::strcmp(outcome,"success")==0);
     finalLogLocked(current,outcome,reason);
+    // Cold return can consume the original desktop work before the normal
+    // virtual-yield retry is armed. Reoffer only a still-pending request.
+    if(view.persona=="disabled" && std::strcmp(outcome,"success")==0){
+        const auto mouse=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
+        if(mouse && mouse->input.load(std::memory_order_acquire)==0 &&
+            !mouse->refreshedAt.load(std::memory_order_acquire) &&
+            nativeDesktopMouseRequestMatches(*mouse) && nativeDesktopMouseRequestCurrent(*mouse)){
+            try { msiNativeForegroundQueue(); } catch (...) { /* OFF remains verified */ }
+        }
+    }
 }
 
 static void inputHostSwitchVerificationForgetAcceptedLocked() noexcept {
