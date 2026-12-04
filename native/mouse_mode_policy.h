@@ -90,6 +90,16 @@ inline bool awaitForeground(Mode m,const Context& c){
  return m!=Mode::Off&&c.foregroundPending&&c.exclusiveInput>=0&&!c.virtualController&&!c.steam&&!c.ymcc&&c.powerReady&&
   !c.physicalDeck&&c.desktopDeckKnown&&!c.game&&!c.gameRunning&&!c.emulator&&!c.gameLibrary;
 }
+// A shared positive game observation does not depend on the foreground HWND.
+// Retain its OFF authority, not stale foreground evidence or a different owner.
+inline bool sameConfirmedGameRelease(const Context& before,const Context& now){
+ const auto owns=[](const Context& c){return c.gameRunning&&c.powerReady&&!c.steam&&!c.ymcc&&!c.physicalDeck&&
+  !c.virtualController&&!c.virtualStopPending;};
+ return owns(before)&&owns(now)&&before.desktopOnly==now.desktopOnly&&before.exclusiveDesktop==now.exclusiveDesktop&&
+  before.desktopBoundary==now.desktopBoundary&&before.desktopSafety==now.desktopSafety&&
+  before.desktopDeckKnown==now.desktopDeckKnown&&before.desktopDeckToken==now.desktopDeckToken&&
+  before.desktopInventory==now.desktopInventory&&before.exclusiveInput==now.exclusiveInput&&before.exclusiveSource==now.exclusiveSource;
+}
 inline bool canRetainDuringDesktopProofRenewal(Mode m,const Context& before,const Context& now){
  return m==Mode::Auto&&now.desktopProofWaitUntil&&(now.desktopOnly||now.exclusiveDesktop)&&
   before.desktopOnly==now.desktopOnly&&before.exclusiveDesktop==now.exclusiveDesktop&&
@@ -289,7 +299,8 @@ class Runtime {
    // decides afresh; no deferred OFF is carried into an allowed ON context.
    const bool providerChanged=releasePending&&!context.steam&&!releaseReceipt.value("backend",std::string{}).empty()&&
      deps.retainConfirmedState&&!deps.retainConfirmedState(releaseReceipt);
-   if(refresh||first||context!=previous||m!=priorMode||providerChanged){if(providerChanged)first=true;clearRelease();}
+   const bool sameGameRelease=releasePending&&m==priorMode&&m!=Mode::Off&&sameConfirmedGameRelease(previous,context);
+   if(refresh||first||(context!=previous&&!sameGameRelease)||m!=priorMode||providerChanged){if(providerChanged)first=true;clearRelease();}
    // Only the unconfirmed legacy cleanup can defer a desktop enable. Reuse
    // the existing policy cadence; never spin or carry it to another owner.
    // Switching away from YMCC changes Context::desktopOnly.
@@ -345,8 +356,15 @@ class Runtime {
    }
    confirmedState=Json::object();
    if(d.on&&m!=Mode::Off){std::unique_lock lock(mx);if(cv.wait_for(lock,std::chrono::milliseconds(180),[&]{return stopping.load()||revision.load()!=rev;})){first=true;continue;}}
-   auto current=[this,rev,m,context,guard]{return !stopping.load()&&revision.load()==rev&&selected.load()==m&&deps.observe()==context&&(!guard||guard->valid());};
-   // Currentness is independent of the requested ON/OFF direction.
+   const auto revisionCurrent=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m;};
+   const auto current=[&](Context* latest=nullptr){
+    if(!revisionCurrent())return false;
+    auto live=deps.observe();
+    if(live!=context&&(d.on||m==Mode::Off||!sameConfirmedGameRelease(context,live)))return false;
+    if((guard&&!guard->valid())||!revisionCurrent())return false;
+    if(latest)*latest=std::move(live);
+    return true;
+   };
    auto valid=[&]{return current();};
    Json result;const auto readEpoch=backendEpoch.load();
    if(!current()||backendEpoch.load()!=readEpoch){if(guard&&guard->expired.load()){expired();continue;}first=true;wake();continue;}
@@ -355,7 +373,8 @@ class Runtime {
    const bool unchangedJoy=m==Mode::Auto&&unchanged!=result.end()&&*unchanged==true;
    if(unchanged!=result.end())result.erase(unchanged);
    // Re-observe after bounded provider IO. A late enable is withdrawn immediately.
-   const bool stillCurrent=current();
+   Context latest;
+   const bool stillCurrent=current(&latest);
    // The provider already owns withdrawal of its just-submitted enable. An
    // expired boot claim must not add another release against a newer owner.
    if(guard&&guard->expired.load()){expired(std::move(result));continue;}
@@ -374,11 +393,11 @@ class Runtime {
      result.value("backend",std::string{})=="ymcc"&&result.value("reason",std::string{})=="legacy_mouse_retirement_failed"&&
      migrationRetries<LegacyRetirementRetryLimit;
    const auto completedAt=retryRelease||retryMigration?retryNow():std::chrono::steady_clock::time_point{};
-   const auto publishedEpoch=publish(result,m,context,rev,d,readEpoch);
+   const auto publishedEpoch=publish(result,m,latest,rev,d,readEpoch);
    if(!publishedEpoch){first=true;wake();continue;}
    // An OFF receipt while waiting for desktop ownership is not a completed
    // guarded enable. Revalidate that request when the async proof arrives.
-    if(guard&&context.desktopDeckKnown&&!context.foregroundPending&&confirmedReceipt(result)){
+    if(guard&&latest.desktopDeckKnown&&!latest.foregroundPending&&confirmedReceipt(result)){
     std::lock_guard lock(mx);
     if(requestGuard==guard)requestGuard.reset();
    }
