@@ -19,6 +19,7 @@ const sleepProtectionOnly = process.argv.includes('--sleep-protection-only');
 const fanFeedbackOnly = process.argv.includes('--fan-feedback-only');
 const outputFeedbackOnly = process.argv.includes('--output-feedback-only');
 const receiptLayerOnly = process.argv.includes('--receipt-layer-only');
+const rtssFeedbackOnly = process.argv.includes('--rtss-feedback-only');
 const dropdownOwnerCase = process.argv.find(arg => arg.startsWith('--dropdown-owner='))?.slice('--dropdown-owner='.length);
 const hibernateBoundary = process.argv.find(arg => arg.startsWith('--hibernate-boundary='))?.slice('--hibernate-boundary='.length);
 if (hibernateBoundary !== undefined) assert(['synthetic','covered','late'].includes(hibernateBoundary));
@@ -491,6 +492,7 @@ try {
     if (fanFeedbackOnly && !/^fan(?:&|$)/.test(pageName)) return;
     if (outputFeedbackOnly && !/^output(?:&|$)/.test(pageName)) return;
     if (receiptLayerOnly && pageName !== 'receipt-layer') return;
+    if (rtssFeedbackOnly && pageName !== 'rtss') return;
     if (dropdownOwnerCase && pageName !== 'dropdown-owner&case='+dropdownOwnerCase) return;
     if (hibernateBoundary && pageName !== 'sleep-guard&hibernateBoundary='+hibernateBoundary) return;
     if (hibernateSizeCase && pageName !== 'sleep-guard&hibernateSize='+hibernateSizeCase) return;
@@ -1438,6 +1440,14 @@ try {
   const rtssConfirm=()=>rtssLayer().getByRole('button',{name:'确认复位',exact:true});
   const rtssCalls=()=>page.evaluate(()=>window.fixture.calls);
   const resetPorts=['rtss','rtss-limit','rtss-ac','rtss-dc','rtss-boot','monitor'];
+  const coverRtss=async()=>{
+    await page.evaluate(()=>{
+      const panel=document.createElement('section');panel.id='rtss-cover';panel.dataset.gpModal='';
+      const target=document.createElement('button');target.textContent='Upper dialog';
+      panel.append(target);document.body.append(panel);target.focus();
+    });
+    return page.locator('#rtss-cover button');
+  };
   for(const height of [720,800]){
     await check('RTSS template direction and one accepted selection at 1280×'+height,'rtss',async()=>{
       await page.setViewportSize({width:1280,height});
@@ -1450,6 +1460,38 @@ try {
       await release();await expected('DefaultOk');assert.deepEqual(await rtssCalls(),['monitor']);
       await set({hold:null,fail:'monitor'});await clearCues();await wide.tap();
       await page.getByText(/布局切换失败/).waitFor();assert.equal(await vertical.evaluate(el=>el.classList.contains('active')),true);
+      assert.deepEqual(await sounds(),[]);
+    });
+    await check('RTSS template receipt cannot sound through a new dialog at 1280×'+height,'rtss',async()=>{
+      await page.setViewportSize({width:1280,height});await page.evaluate(()=>window.fixture.startGamepad());
+      await page.waitForFunction(()=>document.querySelector('[aria-label="监控数据"]').getAttribute('aria-checked')==='true');
+      const wide=page.getByRole('button',{name:'横版监控',exact:true}),vertical=page.getByRole('button',{name:'竖版监控',exact:true});
+      await wide.focus();await pad('nav-right');assert.equal(await active(vertical),true);await expected('BasicNav');
+      await set({hold:'monitor'});
+      if(height===720)await pad('confirm');else{await clearCues();await vertical.tap();}
+      await waitHeld();assert.deepEqual(await sounds(),[]);
+      const upper=await coverRtss();
+      await release();await page.getByText(/监控样式已完整切换/).waitFor();
+      assert.equal(await vertical.getAttribute('aria-pressed'),'true');assert.equal(await active(upper),true);
+      assert.deepEqual(await rtssCalls(),['monitor']);
+      assert.deepEqual(await sounds(),[],'A successful template selection updates state without acknowledging the covered control');
+      await page.locator('#rtss-cover').evaluate(el=>el.remove());
+      assert.deepEqual(await sounds(),[]);
+    });
+    await check('RTSS reset receipt cannot sound or take focus through a new dialog at 1280×'+height,'rtss',async()=>{
+      await page.setViewportSize({width:1280,height});await page.evaluate(()=>window.fixture.startGamepad());
+      await set({rtssResetFixture:true,hold:'monitor'});
+      await rtssReset().focus();await pad('confirm');await rtssLayer().waitFor();await expected('ShowModal');
+      await pad('nav-left');assert.equal(await active(rtssConfirm()),true);await expected('BasicNav');
+      if(height===720)await pad('confirm');else{await clearCues();await rtssConfirm().tap();}
+      await waitHeld();assert.deepEqual(await sounds(),[]);
+      const upper=await coverRtss();
+      await release();await rtssLayer().waitFor({state:'detached'});
+      assert.equal(await button('监控数据').getAttribute('aria-checked'),'false');
+      assert.deepEqual(await rtssCalls(),resetPorts);
+      assert.deepEqual({sound:await sounds(),focus:await active(upper)},{sound:[],focus:true},
+        'Finishing the original reset must not acknowledge or refocus its covered controls');
+      await page.locator('#rtss-cover').evaluate(el=>el.remove());
       assert.deepEqual(await sounds(),[]);
     });
   }

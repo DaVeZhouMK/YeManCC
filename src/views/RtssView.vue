@@ -5,7 +5,8 @@ import Toggle from '@/components/Toggle.vue';
 import SteamMonitorSettings from '@/components/SteamMonitorSettings.vue';
 import InlineIcon from '@/components/InlineIcon.vue';
 import SegButton from '@/components/SegButton.vue';
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { gamepadTargetInCurrentLayer } from '@/gamepad/controlScope';
 import { focusGamepadElement } from '@/gamepad/focus';
 import {
   rtssRunning,
@@ -248,8 +249,7 @@ async function doToggleRtssOff(request: PendingRtssRequest) {
 async function onOverlay(v: 'W' | 'L' | 'J', event: MouseEvent) {
   if (busy.value || confirmingReset.value || !rtssPageCurrent(rtssRequestEpoch) || (v === overlay.value && monOn.value)) return;
   const epoch = rtssRequestEpoch;
-  const origin = captureKeyFeedbackPopupActivation(event);
-  const target = event.currentTarget as HTMLElement;
+  const accepted = captureKeyFeedbackAction(event);
   ++overlayRevision;
   errMsg.value = '';
   busy.value = true;
@@ -258,9 +258,7 @@ async function onOverlay(v: 'W' | 'L' | 'J', event: MouseEvent) {
     if (!rtssPageCurrent(epoch)) return;
     overlay.value = v;
     monOn.value = true; // Choosing a visible template also enables monitoring.
-    if (origin && target.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
-      sendKeyFeedback('DefaultOk', target, origin);
-    }
+    accepted?.();
     monitorHint.value = result.mode === 'live' ? '监控样式已完整切换，无需重启' : '监控样式已保存，将在 RTSS 启动后生效';
     setTimeout(() => (monitorHint.value = ''), 6000);
   } catch (e) {
@@ -382,8 +380,11 @@ async function doReset(request: PendingRtssRequest) {
     await setOverlayLayout('off', undefined, current);
     requireRtssNoGame(request);
     monOn.value = false;
-    if (reset.approval.origin && reset.opener.getClientRects().length && getComputedStyle(reset.opener).visibility === 'visible') {
-      sendKeyFeedback('DefaultOk', reset.opener, reset.approval.origin);
+    // A confirmed request can also resume after its own dialog closed to wait for a game.
+    const target = confirmingReset.value ? resetCancel.value : reset.opener;
+    if (reset.approval.origin && target && target.getClientRects().length &&
+        getComputedStyle(target).visibility === 'visible' && gamepadTargetInCurrentLayer(target)) {
+      sendKeyFeedback('DefaultOk', target, reset.approval.origin);
     }
   } catch (e) {
     if (rtssRequestCurrent(request)) errMsg.value = '复位失败：' + (e as Error).message;
@@ -391,7 +392,9 @@ async function doReset(request: PendingRtssRequest) {
     if (request.effectsStarted) {
       const restoreFocus = rtssRequestCurrent(request);
       finishRtssRequest(request);
-      if (restoreFocus) void nextTick(() => focusGamepadElement(reset.opener));
+      if (restoreFocus) void nextTick(() => {
+        if (rtssPageCurrent(request.epoch) && gamepadTargetInCurrentLayer(reset.opener)) focusGamepadElement(reset.opener);
+      });
     }
     busy.value = false;
   }
