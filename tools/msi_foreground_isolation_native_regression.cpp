@@ -475,6 +475,7 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
     unsigned discovered=0,nativeJobs=0,unexpectedIo=0,xusbReads=0;
     bool exactSource=true,inventoryComplete=true,dropJoyAfterHide=false,replaceXusbBeforeRefresh=false;
     unsigned xusbCount=1;
+    bool xusbComplete=true;
     int xusbResult=0,pollResult=-1;
     auto source=[&](bool exact){HidHidePhysicalIdentity s;s.resolved=true;s.vendorId=0x045e;
         s.productId=0x028e;s.usagePage=1;s.usage=5;s.deviceInstanceId=exact?game:game+"-OTHER";
@@ -501,7 +502,7 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
     io.inventoryComplete=[&]{return inventoryComplete;};
     io.xusbInventory=[&](const HidHidePhysicalIdentity& selected){
         if(selected.baseContainerDeviceInstanceId!=root)++unexpectedIo;
-        MsiNativeForegroundXusbInventory result;result.complete=true;
+        MsiNativeForegroundXusbInventory result;result.complete=xusbComplete;
         result.interfaces.push_back({true,true,false,peerRoot,peerRoot});
         const bool replaced=++xusbReads==2 && replaceXusbBeforeRefresh;
         if(xusbCount>=1)result.interfaces.push_back({true,true,false,
@@ -549,7 +550,7 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
         for(auto& slot:g_xinputFeedbackIdentity)slot=ymcc::input::identityRefresh::Slot{};
         hidden=baseline;apps={module,joy};writes.clear();refreshes.clear();virtualJobs.clear();
         nativeJobs=discovered=xusbReads=0;exactSource=inventoryComplete=true;dropJoyAfterHide=replaceXusbBeforeRefresh=false;
-        xusbCount=1;xusbResult=0;pollResult=-1;
+        xusbCount=1;xusbComplete=true;xusbResult=0;pollResult=-1;
     };
     auto request=[&](std::wstring_view path,bool ymcc=false){auto mouse=std::make_shared<NativeDesktopMouseRequest>();
         mouse->route=path;if(!ymcc)mouse->reader=joy;mouse->power=currentPowerGeneration();
@@ -647,6 +648,33 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
         check(count?"ambiguous same-root XUSB rejected before hide":"no same-root XUSB rejected before hide",
             discovered==1 && !lease.active && writes.empty() && refreshes.empty());
     }
+    reset();xusbCount=0;const auto waitingXusb=request(route);msiNativeForegroundHandleWork();
+    const auto beforeXusbReady=nativeJobs;
+    const auto edgeBeforeXusbReady=g_msiNativeForegroundEdge.load();
+    xusbCount=1;
+    msiNativeForegroundObserveSource(source(false),11);
+    check("a foreign report cannot resume an unenumerated desktop XUSB interface",nativeJobs==beforeXusbReady && writes.empty());
+    msiNativeForegroundObserveSource(source(true),11);
+    msiNativeForegroundObserveSource(source(true),12);
+    check("a missing desktop XUSB interface can retry once on its own report",nativeJobs==beforeXusbReady+1 &&
+        g_msiNativeForegroundEdge==edgeBeforeXusbReady && writes.empty());
+    msiNativeForegroundHandleWork();
+    check("the retried XUSB discovery refreshes only the original exact desktop controller",lease.active &&
+        lease.desktopMouse==waitingXusb && hidden==isolated && writes==exactWrites && refreshes==forward);
+    reset();xusbComplete=false;const auto incompleteXusb=request(route);msiNativeForegroundHandleWork();
+    const auto beforeCompleteXusb=nativeJobs;
+    check("an incomplete XUSB inventory cannot hide even one matching interface",xusbReads==1 && !lease.active && writes.empty());
+    xusbComplete=true;msiNativeForegroundObserveSource(source(true),11);
+    check("a completed XUSB inventory can be discovered through the same source retry",nativeJobs==beforeCompleteXusb+1 && writes.empty());
+    msiNativeForegroundHandleWork();
+    check("the completed XUSB inventory uses the original owner",lease.active && lease.desktopMouse==incompleteXusb &&
+        hidden==isolated && writes==exactWrites && refreshes==forward);
+    reset();xusbCount=2;request(route);msiNativeForegroundHandleWork();
+    const auto beforeAmbiguousReport=nativeJobs;
+    xusbCount=1;
+    msiNativeForegroundObserveSource(source(true),11);msiNativeForegroundHandleWork();
+    check("a previously ambiguous desktop XUSB interface cannot take the missing-source retry",nativeJobs==beforeAmbiguousReport &&
+        discovered==1 && !lease.active && writes.empty());
     reset();g_machineIdentity.deviceClass="OtherGpd";request(route);msiNativeForegroundHandleWork();
     check("other GPD model cannot enter the desktop lease",!lease.active && !discovered && writes.empty());
     reset();const auto stale=request(route);++g_desktopMouseSafety;msiNativeForegroundHandleWork();

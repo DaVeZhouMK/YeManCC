@@ -2451,7 +2451,10 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
         hidHideAppendTarget(targets,item.instanceId);
     }
     const auto xusb=msiNativeForegroundXusbInventory(source);
-    if(!xusb.complete){msiNativeForegroundReceipt("deferred",xusb.reason.c_str());return;}
+    if(!xusb.complete){
+        if(s.desktopMouse)g_msiNativeForegroundSourceRetryNeeded=true;
+        msiNativeForegroundReceipt("deferred",xusb.reason.c_str());return;
+    }
     s.xusbTargets.clear();
     for(const auto& item:xusb.interfaces)if(nativeForegroundCurrentXusbTargetAdmitted(s.root,item)){
         hidHideAppendTarget(targets,item.instanceId);
@@ -2464,6 +2467,9 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
         msiNativeForegroundReceipt("deferred","rog-hid-game-node-refresh-unvalidated");return;
     }
     if(s.desktopMouse && s.xusbTargets.size()!=1){
+        // A missing interface can settle on the existing exact-source retry;
+        // an ambiguous complete inventory cannot spend that retry.
+        if(s.xusbTargets.empty())g_msiNativeForegroundSourceRetryNeeded=true;
         msiNativeForegroundReceipt("deferred","desktop-xusb-target-not-unique");return;
     }
     if(s.desktopMouse)s.desktopHiddenTargets=targets;
