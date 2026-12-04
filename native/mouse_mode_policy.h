@@ -38,15 +38,18 @@ struct Context {
  std::string applicationCategory,gameObservation;
  int customRule=0;bool customRulesKnown=true;std::uint64_t customRulesEpoch=0;
  bool desktopOnly=false,powerReady=true,physicalDeck=false,gameRunning=false,pointerOnly=false,explorer=false;
+ bool exclusiveDesktop=false;
  std::uint64_t desktopBoundary=0,desktopInventory=0,desktopSafety=0,desktopDeckToken=0;
  bool desktopDeckKnown=true;
  bool foregroundPending=false;
  std::uint64_t desktopFocusEpoch=0;
+ int exclusiveInput=0; // 0 outside scope, 1 awaiting, 2 admitted, -1 retired
+ std::uint64_t exclusiveSource=0;
  bool operator==(const Context&)const=default;
 };
 struct Decision {bool on=false;const char* scene="unknown";const char* reason="foreground_unconfirmed";};
 inline bool awaitForeground(Mode m,const Context& c){
- return m!=Mode::Off&&c.foregroundPending&&!c.steam&&!c.ymcc&&c.powerReady&&
+ return m!=Mode::Off&&c.foregroundPending&&c.exclusiveInput>=0&&!c.steam&&!c.ymcc&&c.powerReady&&
   !c.physicalDeck&&c.desktopDeckKnown&&!c.game&&!c.gameRunning&&!c.emulator&&!c.gameLibrary;
 }
 inline Decision decide(Mode m,const Context& c){
@@ -54,7 +57,7 @@ inline Decision decide(Mode m,const Context& c){
  if(m==Mode::Off)return {false,"off","manual_off"};
  if(c.ymcc)return {false,"ymcc","ymcc_foreground_paused"};
  if(m==Mode::Auto&&!c.powerReady)return {false,"unknown","power_not_ready"};
- if(c.desktopOnly){
+ if(c.desktopOnly||c.exclusiveDesktop){
   if(c.physicalDeck)return {false,"steam","physical_steamdeck"};
   if(!c.powerReady)return {false,"unknown","power_not_ready"};
   if(!c.desktopDeckKnown)return {false,"unknown","desktop_input_owner_unconfirmed"};
@@ -74,6 +77,7 @@ inline Decision decide(Mode m,const Context& c){
  if(!c.window)return {false,"unknown","foreground_unconfirmed"};
  if(!c.customRulesKnown)return {false,"unknown","mouse_rules_unavailable"};
  if(c.customRule<0)return {false,"blacklist","mouse_blacklist_foreground"};
+ if(c.exclusiveInput<0)return {false,"unknown","desktop_exclusive_input_lost"};
  if(c.customRule>0)return {true,"desktop","mouse_whitelist_foreground"};
  if(c.emulator)return {false,"emulator","emulator_foreground"};
  if(c.gameLibrary)return {false,"game-library","game_library_foreground"};
@@ -241,6 +245,9 @@ class Runtime {
    const auto d=decide(m,context);
    const auto expired=[&](Json result=Json::object()){
     guard->expired.store(true);clearRelease();clearMigration();confirmedState=Json::object();
+    if(context.exclusiveDesktop&&context.exclusiveInput>0){
+     try{if(deps.release)result=deps.release();}catch(...){}
+    }
     const bool observed=result.contains("verification");
     if(result.empty())result={{"on",false},{"stateKnown",false},{"controlAllowed",true}};
     result["backendReadbackFresh"]=observed;if(!observed)result.erase("backendObservedAt");
@@ -290,7 +297,9 @@ class Runtime {
    // The provider already owns withdrawal of its just-submitted enable. An
    // expired boot claim must not add another release against a newer owner.
    if(guard&&guard->expired.load()){expired(std::move(result));continue;}
-   if(d.on&&!stillCurrent){
+   // Acquisition has not enabled a provider. Its post-refresh read can race
+   // this receipt; reconcile that new observation without undoing the hide.
+   if(d.on&&!stillCurrent&&!result.value("desktopInputPending",false)){
     try{const auto withdrawn=deps.release();if(!withdrawn.value("ok",false)){result=withdrawn;result["ok"]=false;result["reason"]="stale_enable_cleanup_failed";publish(result,m,context,rev,d,readEpoch);}}catch(...){}
     previous={};first=true;wake();continue;
    }

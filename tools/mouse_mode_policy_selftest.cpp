@@ -61,6 +61,15 @@ static std::atomic<int>g_mousePolicyMode{1};
 static unsigned mouseRuleWakes=0;
 static struct {void wake(){++mouseRuleWakes;}ymcc::mousePolicy::Mode current()const{return g_mousePolicyMode.load()==1?ymcc::mousePolicy::Mode::Auto:g_mousePolicyMode.load()==2?ymcc::mousePolicy::Mode::On:ymcc::mousePolicy::Mode::Off;}} g_mousePolicy;
 static std::atomic<bool> g_desktopMouseFeeding{false};
+struct TestMouseSource {std::uint64_t ticket=0;bool singlePad=true;};
+static bool applicationExclusive=false;
+static int applicationExclusiveState=1;
+static std::atomic<std::shared_ptr<const int>> g_nativeDesktopMouseRequest;
+static bool nativeDesktopMouseSupported(){return applicationExclusive;}
+static bool nativeDesktopMouseRequestMatches(int){return true;}
+static int nativeDesktopMouseState(){return applicationExclusiveState;}
+static std::shared_ptr<const TestMouseSource> nativeDesktopMouseCandidate(std::uint64_t){return {};}
+static std::string inputHostConfiguredPersona(){return "disabled";}
 static unsigned GetCurrentProcessId(){return 9000;}
 static DWORD GetWindowThreadProcessId(HWND hwnd,DWORD* pid){
  if(!hwnd)return 0;
@@ -556,6 +565,42 @@ static void joyAutoNativeGameGateCases(){
  g_mousePolicyMode=savedMode;g_desktopMouseBackendSelected=savedBackend;
 }
 
+static void exclusivePendingCases(){
+ for(const bool ymccProvider:{false,true}){
+  std::mutex mx;
+  Context c{1,10,100,true};
+  c.identityKnown=c.classificationKnown=c.exclusiveDesktop=true;
+  c.desktopOnly=ymccProvider;c.exclusiveInput=1;c.exclusiveSource=17;
+  const auto* backend=ymccProvider?"ymcc":"joyxoff";
+  Runtime runtime;
+  std::atomic<unsigned> preparations{0},starts{0},stops{0},releases{0};
+  std::atomic<bool> running{false};
+  const auto receipt=[&](bool on){return Json{{"ok",true},{"on",on},{"stateKnown",true},
+    {"controlAllowed",true},{"backend",backend}};};
+  runtime.start({[&]{std::lock_guard lock(mx);return c;},[&](bool on,const auto& valid){
+    if(!valid())return Json::object();
+    if(!on){++stops;running=false;return receipt(false);}
+    {std::lock_guard lock(mx);if(c.exclusiveInput==1){
+      ++preparations;c.exclusiveSource=0;
+      // Same-route readback racing a not-yet-published acquisition receipt.
+      c.exclusiveInput=2;
+      return Json{{"desktopInputPending",true},{"on",false},{"stateKnown",false}};
+    }}
+    ++starts;running=true;return receipt(true);
+   },[&]{++releases;running=false;return receipt(false);},{},[&](const Json& state){return state.value("on",false)==running.load();}},Mode::Auto);
+  need(until([&]{return runtime.state().value("on",false);})&&preparations==1&&starts==1&&releases==0,
+       "same-route readiness racing preparation does not roll back an unstarted provider");
+  {std::lock_guard lock(mx);c.window=2;c.pid=20;c.foregroundPending=true;}
+  runtime.wake();std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  need(running&&starts==1&&stops==0,"exclusive provider retains input during the existing async focus grace");
+  {std::lock_guard lock(mx);c.gameRunning=true;}
+  runtime.wake();
+  need(until([&]{return runtime.state().value("scene",std::string{})=="game";})&&!running&&stops==1,
+       "confirmed game ends exclusive provider without waiting for pending focus");
+  runtime.stop();
+ }
+}
+
 static void applicationScopeCases(){
  applicationPowerReady=true;
  const auto readSettled=[&]{
@@ -887,7 +932,7 @@ int main(int argc,char** argv){try{
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
   }
   if(selection=="desktop-async-focus"){
-   asynchronousIdentityCases(true);asynchronousIdentityCases(false);pendingFocusRuntimeCase();joyAutoPendingCases();joyAutoNativeGameGateCases();
+   asynchronousIdentityCases(true);asynchronousIdentityCases(false);pendingFocusRuntimeCase();joyAutoPendingCases();joyAutoNativeGameGateCases();exclusivePendingCases();
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
   }
   if(selection=="desktop-focus"){
@@ -910,7 +955,7 @@ int main(int argc,char** argv){try{
  Context desktop{1,10,100,true,false,false},windowed{2,20,200,false,false,false},full{3,20,200,false,false,false},ymcc{4,30,300,false,true,false},unknown{};
  windowed.game=full.game=true;windowed.identityKnown=full.identityKnown=true;windowed.foregroundImage=full.foregroundImage="c:/games/title.exe";
  need(decide(Mode::Auto,desktop).on,"confirmed-desktop-enable");need(!decide(Mode::Auto,windowed).on,"windowed-game-off");need(!decide(Mode::Auto,full).on,"fullscreen-game-off");need(!decide(Mode::Auto,ymcc).on,"ymcc-pauses-auto");need(!decide(Mode::Auto,unknown).on,"null-foreground-never-desktop");need(decide(Mode::On,full).on,"manual-on-ignores-game");need(!decide(Mode::Off,desktop).on,"manual-off-ignores-desktop");auto sd=desktop;sd.steam=true;need(!decide(Mode::On,sd).on,"sd-admission-before-manual-on");
- desktopPowerOfferCases();desktopOffObserverCases();applicationScopeCases();asynchronousIdentityCases(true);asynchronousIdentityCases(false);pendingFocusRuntimeCase();joyAutoPendingCases();joyAutoNativeGameGateCases();
+ desktopPowerOfferCases();desktopOffObserverCases();applicationScopeCases();asynchronousIdentityCases(true);asynchronousIdentityCases(false);pendingFocusRuntimeCase();joyAutoPendingCases();joyAutoNativeGameGateCases();exclusivePendingCases();
  auto custom=desktop;custom.customRule=-1;
  need(!decide(Mode::Auto,custom).on,"custom-blacklist-overrides-desktop");
  need(!decide(Mode::On,custom).on,"manual-on-inherits-custom-blacklist");

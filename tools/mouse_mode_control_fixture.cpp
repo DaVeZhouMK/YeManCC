@@ -63,10 +63,35 @@ static std::atomic<std::uint64_t> g_desktopMouseArmedAt{0},g_desktopMouseFeedSes
 static std::atomic<ymcc::desktopMouse::StickInterest> g_desktopMouseStickInterest{};
 static bool g_desktopMouseOwnsJoyHandoff=false;
 static ymcc::desktopMouse::Profile g_desktopMouseProfile,g_desktopMouseActiveProfile;
-namespace ymcc::sleeppower {struct SharedPowerV1 {};}
+namespace ymcc::sleeppower {struct SharedPowerV1 {std::uint64_t generation=4;};}
 static ymcc::sleeppower::SharedPowerV1 g_desktopMousePower;
 static struct Cancellation {bool revoked=false;explicit operator bool()const{return true;}bool cancelled()const{return revoked;}} g_desktopMousePowerCancellation;
 static bool powerAvailable=true,powerRevoked=false,desktopCurrent=true,releaseSucceeds=true;
+struct NativeDesktopMouseRequest {
+ std::wstring route,reader;
+ std::uint64_t boundary=0,power=0,suspend=0,started=0;
+ int mode=0;
+};
+struct FixtureDesktopMouseSource {std::wstring route=L"physical-route";bool singlePad=true;};
+static bool exclusiveSupported=false,exclusiveSource=true,returnedWhileRunning=false;
+static std::atomic<bool> g_exitRequested{false};
+static int exclusiveState=1;
+static std::atomic<std::uint64_t> g_desktopMouseSafety{1},g_sharedPowerSuspendSerial{2};
+static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest;
+static bool nativeDesktopMouseSupported(){return exclusiveSupported;}
+static int nativeDesktopMouseState(){return exclusiveState;}
+static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest& req){return req.boundary==g_desktopMouseSafety&&req.mode==g_mousePolicyMode;}
+static std::shared_ptr<const FixtureDesktopMouseSource> nativeDesktopMouseCandidate(std::uint64_t){
+ static const auto source=std::make_shared<const FixtureDesktopMouseSource>();return exclusiveSource?source:nullptr;
+}
+static std::string inputHostConfiguredPersona(){return requestedPersona;}
+static void nativeDesktopMouseSetRequest(std::shared_ptr<const NativeDesktopMouseRequest> req){g_nativeDesktopMouseRequest=std::move(req);}
+static void nativeDesktopMouseReturn(bool=false){
+ if(g_nativeDesktopMouseRequest.load()&&(joyRunning||g_desktopMouseFeeding.load()))returnedWhileRunning=true;
+ g_nativeDesktopMouseRequest.store({});
+}
+static void nativeDesktopMouseFail(){exclusiveState=-1;}
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1&){return powerAvailable&&!powerRevoked;}
 static auto qualifiedDesktop(){ymcc::mousePolicy::Context c{1,1,1,true,false,false};c.identityKnown=c.classificationKnown=c.desktopOnly=true;return c;}
 static ymcc::mousePolicy::Context g_desktopMouseContext,observedDesktop=qualifiedDesktop();
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&){return powerAvailable;}
@@ -131,6 +156,7 @@ static void reset(){
  g_legacyGamebarMouseRetirement=false;g_desktopMouseFeeding=false;g_desktopMouseOwnsJoyHandoff=false;
  selectMouseBackendLocked("joyxoff");g_inputHostBuildPersona.clear();g_inputHostBoundPersona="xbox";requestedPersona="xbox";
  observedDesktop=qualifiedDesktop();powerAvailable=desktopCurrent=releaseSucceeds=true;powerRevoked=false;
+ exclusiveSupported=returnedWhileRunning=false;exclusiveSource=true;exclusiveState=1;g_nativeDesktopMouseRequest.store({});
  g_desktopMouseFocusResume=resumedPointer=0;g_desktopMouseFeedSession=0;
  requestedEnabled=true;joyRunning=false;joyKnown=true;joyAvailable=true;gamebarOn=false;g_machineIdentity.family=YmccFamily::Unknown;
  joyStartFails=joyStopFails=gamebarSetFails=switchToSdOnStart=settingsWriteFails=false;gamebarHr=S_OK;
@@ -138,6 +164,29 @@ static void reset(){
 }
 int main(){try{
  registerMouseHandlers();
+ for(const auto* backend:{"joyxoff","ymcc"}){
+  reset();selectMouseBackendLocked(backend);exclusiveSupported=true;requestedPersona="disabled";
+  const bool joy=std::string_view(backend)=="joyxoff";
+  auto pending=mouseModeApplyState(true);
+  const auto requested=g_nativeDesktopMouseRequest.load();
+  need(requested&&requested->route==L"physical-route"&&requested->reader.empty()!=joy&&
+       pending.value("desktopInputPending",false)&&!pending.value("on",true)&&
+       !joyRunning&&!g_desktopMouseFeeding,"desktop-exclusive-waits-before-provider-start");
+  exclusiveState=2;
+  const auto on=mouseModeApplyState(true);
+  need(on.value("on",false)&&(joy?joyRunning:g_desktopMouseFeeding.load()),"desktop-exclusive-same-route-readback-opens-selected-provider");
+  if(joy){
+   joyStopFails=true;
+   need(!mouseModeApplyState(false).value("ok",true)&&joyRunning&&g_nativeDesktopMouseRequest.load()==requested,
+        "desktop-exclusive-does-not-return-on-failed-joy-stop");
+   joyStopFails=false;
+  }
+  need(!mouseModeApplyState(false).value("on",true)&&!g_nativeDesktopMouseRequest.load()&&!returnedWhileRunning,
+       "desktop-exclusive-returns-after-selected-provider-stops");
+ }
+ reset();exclusiveSupported=true;requestedPersona="disabled";exclusiveSource=false;
+ need(mouseModeApplyState(true).value("desktopInputPending",false)&&!g_nativeDesktopMouseRequest.load()&&!joyStarts,
+      "desktop-exclusive-unproven-source-does-not-request-hide-or-start");
  reset();g_machineIdentity.family=YmccFamily::ValveSteamDeck;joyRunning=true;auto model=mouseModeSetBackend("ymcc");
  need(!model.value("ok",true)&&model.value("reason",std::string{})=="physical_steamdeck","physical-deck-selection-must-reject");
  need(writes==0&&saves==0&&joyRunning&&g_mouseBackend=="joyxoff","physical-deck-rejection-preserves-existing-backend");

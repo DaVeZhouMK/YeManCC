@@ -91,6 +91,12 @@ static struct SharedInputSnapshot {
     SharedPowerV1 sharedPower;
 } g_inputCaptureGamepadSnapshot;
 static std::atomic<bool> g_desktopMouseFeeding{true};
+struct NativeDesktopMouseRequest {};
+static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest;
+static bool nativeDesktopMouseSupported(){return false;}
+static void nativeDesktopMouseInputChanged(){}
+static bool nativeDesktopMouseSameRoute(DWORD,unsigned,std::uint64_t,const NativeDesktopMouseRequest&){return false;}
+static int nativeDesktopMouseState(){return 0;}
 static std::atomic<std::uint64_t> g_desktopMouseFocusEpoch{1};
 static std::optional<ULONGLONG> g_desktopMousePendingFocusSince;
 static std::atomic<ymcc::desktopMouse::StickInterest> g_desktopMouseStickInterest{};

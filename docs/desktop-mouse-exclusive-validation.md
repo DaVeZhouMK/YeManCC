@@ -1,5 +1,14 @@
 # Desktop mouse exclusive input: admission and field validation
 
+The trial is off by default and limited to a GPD Win5. Launch the test
+package's `YeManCC.exe` from an elevated PowerShell that sets
+`$env:YMCC_DESKTOP_MOUSE_EXCLUSIVE = '1'`, after exiting the previous instance.
+Use virtual gamepad Off. For JoyXoff, use only one connected Xbox controller;
+its exact configured executable must already be on the normal HidHide
+application allowlist. The trial does not
+add a JoyXoff exemption or change the inverse mode. Restart without the
+environment variable to use the normal desktop mouse path.
+
 The desktop mouse and the virtual gamepad need the same ownership guarantees,
 but they do not have the same input and return paths. Do not interpret a
 successful HidHide command or a device-list match as exclusive input.
@@ -16,10 +25,11 @@ successful HidHide command or a device-list match as exclusive input.
 - Do not use virtual START to acquire a desktop lease. It can publish a new
   endpoint. Do not use the virtual teardown's all-hidden-device sweep as the
   desktop lease's scoped return. Return only the duty acquired by that lease.
-- A successful configuration readback is not enough to open the mapper gate:
-  confirm fresh input reaches the chosen owner, with no matching input delivered
-  to an independent unlisted reader. JoyXoff is a separate process; confirming
-  that it is running is not proof that it can read the selected device.
+- The trial waits for a post-refresh input sample from the same physical
+  XUSB route. Before enabling this by default, field validation must also prove
+  that matching input is absent from an independent unlisted reader. JoyXoff
+  is a separate process; confirming that it runs does not prove it can read
+  the selected device.
 - On an unproven read, return any acquired duty without claiming exclusivity.
   A stale result, replug or source change must not authorize the old device or
   silently transfer the lease. Virtual/SteamDeck ownership, summon, confirmed
