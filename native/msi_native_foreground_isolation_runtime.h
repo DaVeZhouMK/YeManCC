@@ -95,6 +95,7 @@ struct MsiNativeForegroundLease {
     std::shared_ptr<const NativeDesktopMouseRequest> desktopMouse;
     std::size_t nextRefreshTarget=0;
     bool refreshSeriesActive=false;
+    bool desktopLateLeafSpent=false;
     bool nativeRootPortCycle=false; // ROG: existing exact-root USB CyclePort helper
     uint64_t refreshPlanAttemptEdge=0;
     bool refreshPlanForRestore=false;
@@ -2377,16 +2378,28 @@ static bool msiNativeForegroundReadyWorkAdmitted(const MsiNativeForegroundReadyW
 }
 // Reuse the refresh inventory without changing its plan. An incomplete
 // inventory is not proof that the planned paths still cover the source.
-static std::optional<std::string> nativeDesktopMouseNewLeafLocked() {
+static std::optional<std::string> nativeDesktopMouseNewLeafLocked(std::optional<NativeForegroundRefreshTarget>* late=nullptr) {
     const auto& lease=g_msiNativeForegroundLease;
     std::vector<NativeForegroundRefreshTarget> targets;
     unsigned xusbCount=0;
     if(!nativeForegroundBuildLeafPlan(lease.root,targets,xusbCount))return std::nullopt;
-    for(const auto& target:targets)
-        if(!nativeDesktopMousePlanContains(lease,target))return target.source.deviceInstanceId;
-    return std::string{};
+    if(late)late->reset();
+    std::string firstNew;
+    for(const auto& target:targets){
+        if(nativeDesktopMousePlanContains(lease,target))continue;
+        if(!firstNew.empty()){
+            if(late)late->reset();
+            return firstNew;
+        }
+        firstNew=target.source.deviceInstanceId;
+        if(!late)return firstNew;
+        if(!target.xusb && xusbCount==1 && nativeDesktopMouseExactXusbRoot(lease.root,lease.xusbTargets))
+            *late=target;
+    }
+    return firstNew;
 }
-static const char* nativeDesktopMouseVisibilityFailureLocked(const NativeDesktopMouseRequest& request,bool afterRefresh) {
+static const char* nativeDesktopMouseVisibilityFailureLocked(const NativeDesktopMouseRequest& request,bool afterRefresh,
+        HidHideVisibilitySnapshot* verified=nullptr) {
     const auto& targets=g_msiNativeForegroundLease.desktopHiddenTargets;
     HidHideVisibilitySnapshot after;
     if(!msiNativeForegroundSnapshot(after) || !after.valid)
@@ -2398,7 +2411,42 @@ static const char* nativeDesktopMouseVisibilityFailureLocked(const NativeDesktop
         return afterRefresh?"desktop-refresh-reader-not-exempt":"desktop-live-reader-not-exempt";
     if(targets.empty() || std::any_of(targets.begin(),targets.end(),[&](const auto& path){return !hidHideContainsPath(after.hidden,path);}))
         return afterRefresh?"desktop-refresh-path-not-hidden":"desktop-live-path-not-hidden";
+    if(verified)*verified=std::move(after);
     return nullptr;
+}
+// A root refresh can reopen the same controller with a new HID game leaf.
+// Use the original visibility transaction and extend its existing series by
+// just that leaf, once and before any provider is allowed to emit.
+static bool nativeDesktopMouseQueueLateLeafLocked(const NativeDesktopMouseRequest& request,
+        const NativeForegroundRefreshTarget& leaf,const HidHideVisibilitySnapshot& before,uint64_t notice) {
+    auto& lease=g_msiNativeForegroundLease;
+    const auto& target=leaf.source.deviceInstanceId;
+    const auto current=[&]{return request.input.load(std::memory_order_acquire)==0 &&
+        nativeDesktopMouseRequestCurrent(request) && nativeDesktopMouseRequestMatches(request) &&
+        msiNativeForegroundLeaseCurrent() && !g_sleepPowerDispatch.pendingSuspend() &&
+        notice==request.topologyNotice.load(std::memory_order_acquire) &&
+        !request.topologyDirty.load(std::memory_order_acquire);};
+    if(lease.desktopLateLeafSpent || lease.nativeRootPortCycle || lease.refreshSeriesActive ||
+       !lease.cycleAccepted || lease.cycleForRestore || lease.nextRefreshTarget!=lease.refreshTargets.size() ||
+       lease.desktopHiddenTargets.size()>=16 || g_nativeDesktopMouseRefreshed.load(std::memory_order_acquire) ||
+       leaf.xusb || _stricmp(leaf.source.baseContainerDeviceInstanceId.c_str(),lease.root.c_str())!=0 ||
+       !current() || !ymcc::msi::samePhysicalLocation(lease.locations,msiForegroundIsolationLocations(lease.root)) ||
+       !current())return false;
+    lease.desktopLateLeafSpent=true;
+    if(!msiNativeForegroundDurableHide(leaf.source,{target},before) || !current())return false;
+    if(!hidHideContainsPath(before.hidden,target)){
+        if(!msiNativeForegroundBeforeHideDispatch(target))return false;
+        const auto wide=U2W(target);
+        lease.owned.push_back(wide);
+        if(!current() || !msiNativeForegroundVisibility(wide,true))return false;
+    }
+    lease.desktopHiddenTargets.push_back(target);
+    lease.diagnosticSelectedPaths.push_back(U2W(target));
+    lease.refreshTargets.push_back(leaf);
+    lease.refreshSeriesActive=true;
+    if(!inputHostQueueLifecycleWork("msi-native-foreground"))return false;
+    try{msiNativeForegroundReceipt("desktop-refresh-late-interface","same-root-hid-refresh-queued");}catch(...){}
+    return true;
 }
 // The helper can finish asynchronously after the pre-refresh configuration
 // read. Revalidate on the lifecycle owner before the sampler can admit a frame.
@@ -2418,16 +2466,22 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
         // snapshot could erase the sole wake for a concurrent filter change.
         request->topologyDirty.exchange(false,std::memory_order_acq_rel);
         notice=request->topologyNotice.load(std::memory_order_acquire);
-        failure=nativeDesktopMouseVisibilityFailureLocked(*request,true);
+        HidHideVisibilitySnapshot verified;
+        failure=nativeDesktopMouseVisibilityFailureLocked(*request,true,&verified);
         if(failure)break;
-        auto leaf=nativeDesktopMouseNewLeafLocked();
-        if(!leaf)failure="desktop-refresh-topology-unverified";
-        else if(!leaf->empty()){
-            lease.gameSourceCandidate=std::move(*leaf);
-            failure="desktop-refresh-new-game-interface";
+        std::optional<NativeForegroundRefreshTarget> late;
+        auto leaf=nativeDesktopMouseNewLeafLocked(&late);
+        if(!leaf){failure="desktop-refresh-topology-unverified";break;}
+        if(notice==request->topologyNotice.load(std::memory_order_acquire) &&
+           !request->topologyDirty.load(std::memory_order_acquire)){
+            if(!leaf->empty()){
+                lease.gameSourceCandidate=std::move(*leaf);
+                try{if(late && nativeDesktopMouseQueueLateLeafLocked(*request,*late,verified,notice))return false;}
+                catch(...){} // The ordinary return still owns any reserved or issued path.
+                failure="desktop-refresh-new-game-interface";
+            }
+            break;
         }
-        if(failure || (notice==request->topologyNotice.load(std::memory_order_acquire) &&
-                       !request->topologyDirty.load(std::memory_order_acquire)))break;
         if(pass==1)failure="desktop-refresh-topology-unstable";
     }
     if(!failure && !current())failure="desktop-refresh-owner-retired";

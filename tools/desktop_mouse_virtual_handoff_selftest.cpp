@@ -56,11 +56,30 @@ struct NativeDesktopMouseRequest {
         return ready;
     }
 };
-static struct {
+struct HidHidePhysicalIdentity {std::string deviceInstanceId,baseContainerDeviceInstanceId;};
+struct NativeForegroundRefreshTarget {HidHidePhysicalIdentity source;bool xusb=false;};
+namespace ymcc::nativeForeground {
+enum class Profile {Gpd,Msi};
+static bool nativeRootPortCycleAllowed(Profile,const std::string&){return false;}
+}
+struct MsiNativeForegroundLease {
+    static constexpr int kPowerDeferred=3;
     std::shared_ptr<const NativeDesktopMouseRequest> desktopMouse;
     std::vector<std::string> desktopHiddenTargets;
     std::string gameSourceCandidate;
+    std::string root="XUSB";
+    std::vector<std::string> xusbTargets{"XUSB"};
+    std::vector<NativeForegroundRefreshTarget> refreshTargets{{{"HID","XUSB"},false},{{"XUSB","XUSB"},true}};
+    std::size_t nextRefreshTarget=2;
+    std::vector<std::wstring> diagnosticSelectedPaths{L"HID",L"XUSB"},owned,locations{L"ROOT-LOC"};
+    bool desktopLateLeafSpent=false,nativeRootPortCycle=false,refreshSeriesActive=false,cycleAccepted=true,cycleForRestore=false;
+    bool refreshPlanForRestore=false;
+    std::uint64_t refreshPlanAttemptEdge=0;
+    ymcc::nativeForeground::Profile profile=ymcc::nativeForeground::Profile::Gpd;
 } g_msiNativeForegroundLease;
+static auto nativeForegroundProfile(){return ymcc::nativeForeground::Profile::Gpd;}
+static std::atomic<std::uint64_t> g_msiNativeForegroundEdge{1};
+static bool g_msiNativeForegroundCyclePending=false,g_inputReady=true,g_msiNativeForegroundPowerHold=false;
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest,g_nativeDesktopMouseRefreshed;
 static bool nativeDesktopMouseSupported(){return true;}
 struct HidHideVisibilitySnapshot {
@@ -77,9 +96,14 @@ static unsigned desktopProofWakes=0;
 static void nativeDesktopMouseInputChanged(){++desktopProofWakes;}
 static void noteTopology(const NativeDesktopMouseRequest& request){++request.topologyNotice;request.topologyDirty=true;}
 static std::string restoreReason,newLeaf;
-static std::optional<std::string> nativeDesktopMouseNewLeafLocked(){
-    if(!topologyComplete)return std::nullopt;
-    return newLeaf;
+static std::string secondLeaf;
+static bool alternateXusb=false;
+static bool nativeForegroundBuildLeafPlan(const std::string& root,std::vector<NativeForegroundRefreshTarget>& out,unsigned& xusbCount){
+    if(!topologyComplete)return false;
+    xusbCount=1;
+    out={{{alternateXusb?"XUSB-OTHER":root,root},true},{{newLeaf.empty()?"HID":newLeaf,root},false}};
+    if(!secondLeaf.empty())out.push_back({{secondLeaf,root},false});
+    return true;
 }
 static bool nativeDesktopMouseRequestCurrent(const NativeDesktopMouseRequest&){return ownerCurrent;}
 static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest&){return true;}
@@ -97,10 +121,40 @@ static bool msiNativeForegroundRestoreLocked(const char* reason,bool=false,bool 
 }
 static std::wstring hidHideCurrentModulePath(){return L"YMCC.exe";}
 static std::string W2U(const std::wstring& path){return {path.begin(),path.end()};}
+static std::wstring U2W(const std::string& path){return {path.begin(),path.end()};}
 static bool hidHideContainsPath(const std::vector<std::wstring>& list,const std::string& path){
     return std::find(list.begin(),list.end(),std::wstring(path.begin(),path.end()))!=list.end();
 }
 static std::string hidHideInverseApplicationListState(const std::string& raw){return raw;}
+static bool reserveOk=true,markOk=true,hideOk=true,queueOk=true,movedRoot=false,retireDuringReserve=false;
+static struct {bool pending=false;bool pendingSuspend()const{return pending;}} g_sleepPowerDispatch;
+static bool hardwareWriteAllowed(){return !g_sleepPowerDispatch.pending;}
+static std::vector<std::string> lateActions;
+static std::vector<std::string> refreshedTargets;
+static int msiNativeForegroundCycleLocked(bool restoring,const HidHidePhysicalIdentity* source=nullptr,bool xusb=false){
+    refreshedTargets.push_back(std::string(restoring?"return:":"hide:")+(xusb?"xusb:":"hid:")+
+        (source?source->deviceInstanceId:"unspecified"));
+    g_msiNativeForegroundLease.cycleAccepted=false;
+    g_msiNativeForegroundCyclePending=true;
+    return 1;
+}
+static std::vector<std::wstring> msiForegroundIsolationLocations(const std::string&){return {movedRoot?L"OTHER":L"ROOT-LOC"};}
+namespace ymcc::msi {
+static bool samePhysicalLocation(const std::vector<std::wstring>& a,const std::vector<std::wstring>& b){return a==b;}
+}
+static bool msiNativeForegroundDurableHide(const HidHidePhysicalIdentity& source,const std::vector<std::string>& paths,
+        const HidHideVisibilitySnapshot&){
+    lateActions.push_back("reserve:"+source.baseContainerDeviceInstanceId+":"+paths.at(0));
+    if(retireDuringReserve)ownerCurrent=false;
+    return reserveOk;
+}
+static bool msiNativeForegroundBeforeHideDispatch(const std::string& path){lateActions.push_back("mark:"+path);return markOk;}
+static bool msiNativeForegroundVisibility(const std::wstring& path,bool hide){
+    lateActions.push_back(std::string(hide?"hide:":"unhide:")+W2U(path));
+    if(hideOk)observedConfig.hidden.push_back(path);
+    return hideOk;
+}
+static bool inputHostQueueLifecycleWork(const char* reason){lateActions.push_back(std::string("queue:")+reason);return queueOk;}
 static std::uint64_t testTick=900;
 static std::uint64_t GetTickCount64(){return testTick;}
 using ULONGLONG=std::uint64_t;
@@ -528,6 +582,8 @@ static void testRefreshReadback(){
         g_nativeDesktopMouseRefreshed.store({});
         observedConfig={};snapshotOk=ownerCurrent=true;retireDuringSnapshot=removePathAfterRead=false;
         lateNotices=0;
+        reserveOk=markOk=hideOk=queueOk=true;movedRoot=retireDuringReserve=alternateXusb=g_sleepPowerDispatch.pending=false;
+        secondLeaf.clear();lateActions.clear();refreshedTargets.clear();g_msiNativeForegroundCyclePending=false;
         restoreCalls=configReads=0;restoreReason.clear();newLeaf.clear();
         return request;
     };
@@ -552,9 +608,58 @@ static void testRefreshReadback(){
     reset();ownerCurrent=false;reject("desktop-refresh-owner-retired",0);
     reset();retireDuringSnapshot=true;reject("desktop-refresh-owner-retired",1);
     reset();topologyComplete=false;reject("desktop-refresh-topology-unverified",1);topologyComplete=true;
-    request=reset();request->topologyDirty=true;newLeaf="HID-new";reject("desktop-refresh-new-game-interface",1);
-    need(!request->topologyDirty&&g_msiNativeForegroundLease.gameSourceCandidate==newLeaf,
-        "refresh consumes the device notice and records the uncovered interface");
+    for(const bool joy:{false,true}){
+        request=reset(joy);newLeaf="HID-new";
+        need(!nativeDesktopMouseCompleteRefreshLocked()&&!restoreCalls&&!g_nativeDesktopMouseRefreshed.load(),
+            "first same-root HID replacement is refreshed before admitting desktop output");
+        auto& lease=g_msiNativeForegroundLease;
+        need(lateActions==std::vector<std::string>{"reserve:XUSB:HID-new","mark:HID-new","hide:HID-new","queue:msi-native-foreground"}
+            &&lease.owned==std::vector<std::wstring>{L"HID-new"},"late hide uses the original durable owner in order");
+        need(lease.refreshSeriesActive&&lease.nextRefreshTarget==2&&lease.refreshTargets.size()==3&&
+            !lease.refreshTargets[2].xusb&&lease.refreshTargets[2].source.deviceInstanceId=="HID-new",
+            "append one HID refresh without revisiting the USB root");
+        need(nativeForegroundRefreshLocked(false)==1&&lease.nextRefreshTarget==3&&lease.refreshSeriesActive&&
+            g_msiNativeForegroundCyclePending&&refreshedTargets==std::vector<std::string>{"hide:hid:HID-new"},
+            "the production refresh series launches just the late HID helper");
+        need(nativeForegroundRefreshLocked(false)==1&&refreshedTargets.size()==1&&!g_nativeDesktopMouseRefreshed.load(),
+            "pending helper does not relaunch or admit output");
+        g_msiNativeForegroundCyclePending=false;lease.cycleAccepted=true;
+        need(nativeForegroundRefreshLocked(false)==0&&!lease.refreshSeriesActive&&refreshedTargets.size()==1,
+            "terminal helper completes the same appended series");
+        if(joy){newLeaf="HID-replaced-again";configReads=0;reject("desktop-refresh-new-game-interface",1);}
+        else need(nativeDesktopMouseCompleteRefreshLocked()&&g_nativeDesktopMouseRefreshed.load()==request&&
+            !restoreCalls&&lease.desktopHiddenTargets.back()=="HID-new", "final readback admits fresh samples only after the extra refresh");
+        need(lateActions.size()==4,"one lease cannot spend a second late hide");
+    }
+    request=reset();newLeaf="HID-new";secondLeaf="HID-also-new";reject("desktop-refresh-new-game-interface",1);
+    need(lateActions.empty(),"multiple new interfaces cannot add a late hide");
+    request=reset();newLeaf="HID-new";alternateXusb=true;reject("desktop-refresh-new-game-interface",1);
+    need(lateActions.empty(),"a changed XUSB route cannot add a late hide");
+    request=reset();newLeaf="HID-new";movedRoot=true;reject("desktop-refresh-new-game-interface",1);
+    need(lateActions.empty(),"changed physical location cannot add a late hide");
+    request=reset();newLeaf="HID-new";g_sleepPowerDispatch.pending=true;reject("desktop-refresh-new-game-interface",1);
+    need(lateActions.empty(),"sleep admission preempts the late hide");
+    request=reset();newLeaf="HID-new";retireDuringReserve=true;reject("desktop-refresh-new-game-interface",1);
+    need(lateActions==std::vector<std::string>{"reserve:XUSB:HID-new"},"retired owner never dispatches a late hide");
+    request=reset();newLeaf="HID-new";reserveOk=false;reject("desktop-refresh-new-game-interface",1);
+    need(lateActions.size()==1&&g_msiNativeForegroundLease.owned.empty(),"failed reservation never issues a hide");
+    request=reset();newLeaf="HID-new";markOk=false;reject("desktop-refresh-new-game-interface",1);
+    need(lateActions.size()==2&&g_msiNativeForegroundLease.owned.empty(),"failed issue record never issues a hide");
+    request=reset();newLeaf="HID-new";hideOk=false;reject("desktop-refresh-new-game-interface",1);
+    need(lateActions.size()==3&&g_msiNativeForegroundLease.owned.size()==1,"possible write remains owned on hide failure");
+    request=reset();newLeaf="HID-new";queueOk=false;reject("desktop-refresh-new-game-interface",1);
+    need(lateActions.size()==4&&g_msiNativeForegroundLease.owned==std::vector<std::wstring>{L"HID-new"},
+        "queue rejection returns the issued late hide");
+    request=reset();newLeaf="HID-new";
+    need(!nativeDesktopMouseCompleteRefreshLocked()&&!restoreCalls&&nativeForegroundRefreshLocked(false)==1,
+        "failed-helper case starts the deferred HID refresh");
+    g_msiNativeForegroundCyclePending=false;
+    need(nativeForegroundRefreshLocked(false)==2&&!g_nativeDesktopMouseRefreshed.load()&&refreshedTargets.size()==1,
+        "failed helper cannot settle the series or replay the USB root");
+    request=reset();newLeaf="HID-new";observedConfig.hidden.push_back(L"HID-new");
+    need(!nativeDesktopMouseCompleteRefreshLocked()&&!restoreCalls&&g_msiNativeForegroundLease.owned.empty()&&
+        lateActions==std::vector<std::string>{"reserve:XUSB:HID-new","queue:msi-native-foreground"},
+        "an inherited hidden leaf is refreshed without adopting its visibility");
     for(const bool joy:{false,true}){
         request=reset(joy);request->topologyDirty=true;lateNotices=1;removePathAfterRead=true;
         reject("desktop-refresh-path-not-hidden",2);
