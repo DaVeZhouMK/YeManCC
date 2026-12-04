@@ -2230,6 +2230,8 @@ Steam 联动配置的固定开关和自选添加、开关、删除只走 `steam.
 
 手柄快捷卡片「上一页／下一页」是卡片翻页，不是内页标题切换。可用的翻页按钮须真实方向可达；移入只响一次 `BasicNav`。A 和触屏在页码真正变化且新页首条规则实际取得焦点后发一次 `DefaultOk`，落焦不另发导航音，也不写规则。边界、忙碌、离场、被弹窗覆盖、旧输入与关闭声音不得补响；B 回到当前分区标题仍只发 `BasicNav`。使用 `key_feedback_section_navigation_browser_selftest.mjs` 的 `shortcut-pager` 场景核对两种分辨率。
 
+快捷规则的「功能说明」是内容展开，不是开关、保存或内页标题切换。方向到达只发 `BasicNav`；手柄 A、可信触屏和原生键盘激活共用展开／收起动作，实际改变显示才发一次 `DefaultOk`，不叠手柄普通音。程序点击、已取消、遮挡、离场与旧输入代次不发声；展开状态不写草稿或配置。用 `controller_keyboard_sequence_feedback_browser_selftest.mjs --disclosure` 核对两种分辨率，不新增播放接口或空闲任务。
+
 共享快捷规则编辑器的翻页沿用卡片翻页规则。新建动作、重新录制输入、下一步、完成及取消由草稿命令确认实际状态变化后发一次 `DefaultOk`，手柄 A 不预发普通音。完成只把合法动作加入草稿列表，不代表已保存；非法完成退回输入步骤且无声。分页及向导不写规则、不推进 `input.revision`；程序初始化、忙碌、遮挡、无效输入和旧代次不得伪造成功音。用 `shortcut-editor-draft` 双分辨率检查方向到达、A、触屏、B 和反例，并保留 `shortcuts` 的配置冲突回归。
 
 内页标题实际切换用 `InnerTabs`（`deck_ui_misc_08.wav`），侧栏仍用 `ChangeTabs`（`deck_ui_tab_transition_01.wav`）。本机测试导出复制 Steam 原件到 YMCC 的 `sounds/key-feedback`，不处理素材、不从 Steam 路径直接播放；仍走唯一的 Native 按键音输出。

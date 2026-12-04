@@ -660,6 +660,19 @@ async function updateTiming(key: 'holdMs' | 'doubleWindowMs' | 'intervalMs', val
 function canEditParameter(): boolean {
   return !outputPickerOpen.value && (!creating.value || newStep.value === 'output' || newStep.value === 'finish') && canEditDraft();
 }
+function toggleActionHelp(event: MouseEvent): void {
+  const target = event.currentTarget;
+  if (!(target instanceof HTMLElement) || !event.cancelable || event.defaultPrevented || event.button !== 0) return;
+  const details = target.parentElement;
+  if (!(details instanceof HTMLDetailsElement)) return;
+  // Own the open-state change so the cue follows it for both native and gamepad clicks.
+  event.preventDefault();
+  if (closing.value || outputPickerOpen.value || !ownsFeedbackLayer(overlayEl.value) || !isControlAvailable(target)) return;
+  const power = captureKeyFeedbackActivationPower(event);
+  const open = !details.open;
+  details.open = open;
+  if (power && details.open === open) sendKeyFeedback('DefaultOk', target, power);
+}
 function updateParameter(id: string, value: string | number | boolean): boolean {
   const current = activeRule.value;
   const parameter = actionParameters.value.find(param => param.id === id);
@@ -1408,7 +1421,7 @@ onBeforeUnmount(() => {
               <div v-show="!creating || newStep==='output' || newStep==='finish'" class="editor-bubble output-bubble"><ControllerOutputAction :summary-label="outputLabel(activeRule)" :variant="outputActionVariant" :unselected="creating && !newOutputChosen" :rule="activeRule" :disabled="busy || recording || recordingBusy" @action="choosePickerAction" @keyboard="chooseKeyboardOutput" @sequence="chooseKeyboardSequence" @open="outputPickerOpen = $event">
                 <div v-if="actionParameters.length" :key="activeRule.id + ':' + activeRule.actionId" class="editor-bubble">
                   <span class="field-label">动作参数</span>
-                  <details v-if="activeAction?.description" class="output-help"><summary>功能说明</summary><p class="field-hint">{{ activeAction.description }}</p></details>
+                  <details v-if="activeAction?.description" class="output-help"><summary data-key-feedback-own-cue @click="toggleActionHelp">功能说明</summary><p class="field-hint">{{ activeAction.description }}</p></details>
                   <div class="parameter-grid">
                     <label v-for="parameter in actionParameters" :key="parameter.id" :class="{ 'parameter-toggle-field': parameter.type === 'boolean' }">
                       <span>{{ parameter.label }}</span>

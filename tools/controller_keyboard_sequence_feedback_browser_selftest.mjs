@@ -11,7 +11,8 @@ const triggerOnly = process.argv.includes('--trigger-timing');
 const parametersOnly = process.argv.includes('--action-parameters');
 const reloadOnly = process.argv.includes('--draft-reload');
 const resetOnly = process.argv.includes('--reset-preview');
-assert(process.argv.length === 3 || (process.argv.length === 4 && (pickerOnly || triggerOnly || parametersOnly || reloadOnly || resetOnly)), 'Unknown sequence feedback selection');
+const disclosureOnly = process.argv.includes('--disclosure');
+assert(process.argv.length === 3 || (process.argv.length === 4 && (pickerOnly || triggerOnly || parametersOnly || reloadOnly || resetOnly || disclosureOnly)), 'Unknown sequence feedback selection');
 const out = path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
@@ -19,7 +20,8 @@ const { chromium } = createRequire(path.join(runtime, '_sequence-feedback.cjs'))
 const initial = { version: 1, steps: [{ keys: [{ actionId: 'keyboard.letter', code: 'KeyA' }], holdMs: 80 }], mode: 'once', repeatCount: 1, intervalMs: 150 };
 const rule = { id: 'sequence-test', origin: 'custom', enabled: true, actionId: 'keyboard.letter', inputs: [{ source: 'controller', code: 'y' }], trigger: 'repeat', holdMs: 300, intervalMs: 180, params: { key: 'KeyA', keySequence: JSON.stringify(initial), future: 'preserve' } };
 const settingsPath = path.join(out, 'memory-settings.json');
-fs.writeFileSync(settingsPath, JSON.stringify({ input: { buttonMapping: { rules: { shortcutRulesInitialized: true, shortcutRules: [rule] } } }, gamepad: {}, quickApps: { apps: [] } }));
+const initialRule = disclosureOnly ? { ...rule, actionId: 'display.frameRateControl', trigger: 'press', params: { operation: 'toggle', fps: '60' } } : rule;
+fs.writeFileSync(settingsPath, JSON.stringify({ input: { buttonMapping: { rules: { shortcutRulesInitialized: true, shortcutRules: [initialRule] } } }, gamepad: {}, quickApps: { apps: [] } }));
 const preview = path.join(out, 'editor');
 await buildEditorPreview({ settingsPath, out: preview, withGamepadEngine: true, recordingFeedback: true });
 const browser = await chromium.launch({ channel: 'msedge', headless: true });
@@ -46,7 +48,68 @@ try {
   const apply = page.locator('[data-editor-action=apply]');
   const summary = page.locator('.output-summary');
   const key = code => keyboard.locator(`[data-key-code="${code}"]:is(button)`);
-  if (resetOnly) for (const height of [720, 800]) {
+  if (disclosureOnly) for (const height of [720, 800]) {
+    await page.setViewportSize({ width: 1280, height });
+    await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+    const disclosure = page.locator('.output-help > summary');
+    const body = page.locator('.output-help > .field-hint');
+    await disclosure.waitFor();
+    const initial = await snapshot();
+    const check = async (label, action, open, ...cues) => {
+      scenario = `${height}: ${label}`;
+      await resetCues();
+      await action();
+      assert.equal(await disclosure.evaluate(el => el.parentElement.open), open, scenario);
+      assert.equal(await body.isVisible(), open, scenario);
+      await expectCues(...cues);
+      const { writes, syncs, rule } = await snapshot();
+      assert.deepEqual({ writes, syncs, rule }, { writes: 0, syncs: 0, rule: initial.rule }, scenario);
+      checks.push(scenario);
+    };
+    await check('touch expands', () => disclosure.tap(), true, 'DefaultOk');
+    await check('touch collapses', () => disclosure.tap(), false, 'DefaultOk');
+    await check('direction reaches the collapsed disclosure', async () => {
+      await summary.focus();
+      await controller('nav-down');
+      assert(await disclosure.evaluate(el => el === document.activeElement));
+    }, false, 'BasicNav');
+    await check('A expands', () => controller('confirm'), true, 'DefaultOk');
+    await check('A collapses', () => controller('confirm'), false, 'DefaultOk');
+    await check('keyboard preserves native activation', () => disclosure.press('Space'), true, 'DefaultOk');
+    await check('scripted click still toggles silently', () => disclosure.evaluate(el => el.click()), false);
+    await check('canceled touch does not change the disclosure', async () => {
+      await disclosure.evaluate(el => el.addEventListener('click', event => event.preventDefault(), { capture: true, once: true }));
+      await disclosure.tap();
+    }, false);
+    await check('covered A cannot reach the disclosure', async () => {
+      await disclosure.focus();
+      await page.evaluate(() => {
+        const cover = document.createElement('div');
+        cover.id = 'disclosure-cover';
+        cover.dataset.gpModal = '';
+        cover.style.cssText = 'position:fixed;inset:0;z-index:2000';
+        cover.append(document.createElement('button'));
+        document.body.append(cover);
+      });
+      await controller('confirm');
+      await disclosure.evaluate(el => el.click());
+      await page.locator('#disclosure-cover').evaluate(el => el.remove());
+    }, false);
+    await check('old power stamp changes the disclosure without a cue', async () => {
+      await disclosure.focus();
+      await page.evaluate(() => window.__editorPreview.controllerAction('confirm', [6, 2, 10]));
+    }, true);
+    await check('fresh A after a stale press confirms once', () => controller('confirm'), false, 'DefaultOk');
+    await check('retired editor does not send a cue', async () => {
+      const oldNode = await disclosure.elementHandle();
+      await page.evaluate(() => window.__editorPreview.setCatalog('none'));
+      await oldNode.evaluate(el => {
+        if (el.isConnected) throw Error('Old editor is still connected');
+        el.click();
+      });
+      await disclosure.waitFor();
+    }, false);
+  } else if (resetOnly) for (const height of [720, 800]) {
     await page.setViewportSize({ width: 1280, height });
     for (const input of ['A', 'touch']) {
       await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
