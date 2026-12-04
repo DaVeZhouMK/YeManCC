@@ -355,7 +355,7 @@ const OutputPage=()=>outputMounted.value?h(OutputAction,{rule:outputRule.value,v
     if(f.rejectOutput) return;
     f.actions.push(id);outputRule.value={...outputRule.value,actionId:id};outputUnselected.value=false;accepted?.();
   },
-  onKey:(_id,code)=>f.selectedKeys.push(code),onSequence:value=>f.actions.push(JSON.parse(value)),onOpen:open=>{if(!open)f.claimOutputReturn?.();}}):null;
+  onKeyboard:(_id,keys,_kind,accept)=>{f.selectedKeys.push(...keys.map(key=>key.code));accept(true);},onSequence:(_id,value,accept)=>{f.actions.push(JSON.parse(value));accept(true);},onOpen:open=>{if(!open)f.claimOutputReturn?.();}}):null;
 const wallpaperPosition=ref({x:98,y:50});
 const Wallpaper=()=>h('div',{style:'width:200px'},[h(BackgroundPreview,{opacity:.6,blur:0,theme:'dark',position:wallpaperPosition.value,
   mediaUrl:'data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="50" height="50" fill="blue"/></svg>'),

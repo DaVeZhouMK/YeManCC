@@ -9,7 +9,7 @@ import { KEYBOARD_KEY_LAYOUT } from '@/bridge/keyboardKeyLayout';
 import { type KeyboardOutputKey, keyboardOutputKeyLabel } from '@/bridge/controllerKeyboardSequence';
 import { CONTROLLER_SHORTCUT_ACTIONS } from '@/bridge/controllerShortcutRules';
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
-const props=defineProps<{actionId:string;code:string;fixedAction?:boolean;initialKeys?:KeyboardOutputKey[];chordOnly?:boolean;openFeedback?:KeyFeedbackScope|null;commitSelection?:(keys:KeyboardOutputKey[], power:KeyFeedbackScope|null, target: HTMLElement)=>void|Promise<void>}>();
+const props=defineProps<{actionId:string;code:string;fixedAction?:boolean;initialKeys?:KeyboardOutputKey[];chordOnly?:boolean;openFeedback?:KeyFeedbackScope|null;commitSelection?:(keys:KeyboardOutputKey[], power:KeyFeedbackScope|null, target: HTMLElement, kind: 'single' | 'combo')=>void|Promise<void>}>();
 const emit=defineEmits<{(event:'select',actionId:string,code:string):void;(event:'combo',keys:KeyboardOutputKey[]):void;(event:'close'):void}>();
 const root=ref<HTMLElement|null>(null),focused=ref(props.code||'KeyA'),symbols=ref(props.actionId==='keyboard.symbol');
 const comboMode=ref(!!props.chordOnly||(props.initialKeys?.length||0)>1), selectedKeys=ref<KeyboardOutputKey[]>(props.initialKeys?.map(k=>({...k}))||[]);
@@ -39,11 +39,11 @@ function confirmChoice(event: MouseEvent){
   const power=captureKeyFeedbackActivationPower(event);
   if(power)sendKeyFeedback('DefaultOk',event.currentTarget as HTMLElement,power);
 }
-function finishSelection(keys: KeyboardOutputKey[], event: MouseEvent, legacy: () => void) {
+function finishSelection(keys: KeyboardOutputKey[], event: MouseEvent, kind: 'single' | 'combo', legacy: () => void) {
   if (!props.commitSelection) { confirmChoice(event); legacy(); return; }
-  void props.commitSelection(keys, captureKeyFeedbackPopupActivation(event), event.currentTarget as HTMLElement);
+  void props.commitSelection(keys, captureKeyFeedbackPopupActivation(event), event.currentTarget as HTMLElement, kind);
 }
-function confirmCombo(event: MouseEvent){if(canConfirm.value&&ownsControl(event)){const keys=selectedKeys.value.map(k=>({...k}));finishSelection(keys,event,()=>emit('combo',keys));}}
+function confirmCombo(event: MouseEvent){if(canConfirm.value&&ownsControl(event)){const keys=selectedKeys.value.map(k=>({...k}));finishSelection(keys,event,'combo',()=>emit('combo',keys));}}
 const previous=document.activeElement instanceof HTMLElement?document.activeElement:null;
 function outputFor(code:string){const ids=symbols.value?['keyboard.symbol','keyboard.letter','keyboard.numeric','keyboard.leftFunction','keyboard.rightFunction']:['keyboard.letter','keyboard.numeric','keyboard.leftFunction','keyboard.rightFunction'];for(const id of ids){const a=CONTROLLER_SHORTCUT_ACTIONS.find(a=>a.id===id),o=a?.parameters?.find(p=>p.id==='key')?.options?.find(o=>o.value===code);if(o)return{actionId:id,code,label:o.label}}return undefined}
 const enabledCodes=computed<string[]>(()=>KEYBOARD_KEY_LAYOUT.filter(k=>outputFor(k.code)).map(k=>k.code));
@@ -69,7 +69,7 @@ function select(code:string,event:MouseEvent){
   if(!ownsControl(event))return;
   const output=outputFor(code);
   if(!output)return;
-  if(!comboMode.value){finishSelection([{actionId:output.actionId,code:output.code}],event,()=>emit('select',output.actionId,output.code));return;}
+  if(!comboMode.value){finishSelection([{actionId:output.actionId,code:output.code}],event,'single',()=>emit('select',output.actionId,output.code));return;}
   const index=selectedKeys.value.findIndex(k=>k.code===code);
   if(index<0&&selectedKeys.value.length>=4)return;
   confirmChoice(event);
@@ -77,7 +77,14 @@ function select(code:string,event:MouseEvent){
   else selectedKeys.value.push({actionId:output.actionId,code:output.code});
 }
 onMounted(()=>{window.addEventListener('ipc:gamepad-back',back,true);feedback.show(root.value,props.openFeedback??null);const code=enabledCodes.value.includes(focused.value)?focused.value:enabledCodes.value[0];if(code)focusCode(code)});
-onBeforeUnmount(()=>{feedback.close(false);window.removeEventListener('ipc:gamepad-back',back,true);if(previous?.isConnected)focusGamepadElement(previous)});
+onBeforeUnmount(()=>{
+  feedback.close(false);
+  window.removeEventListener('ipc:gamepad-back',back,true);
+  const panel = root.value, focused = document.activeElement;
+  if (panel && previous?.isConnected && isControlAvailable(previous) &&
+      topGamepadModal(panel.getRootNode() as Document | ShadowRoot) === panel &&
+      (focused === document.body || panel.contains(focused))) focusGamepadElement(previous);
+});
 </script>
 <template><Teleport to="body"><div class="keyboard-output-overlay" @pointerdown.self="dismissFromActivation"><section ref="root" class="keyboard-output-dialog" role="dialog" aria-modal="true" aria-label="选择键盘输出" data-gp-modal="keyboard-output" data-gp-inline-edit @gp:spatial-edit="spatial" @keydown="keydown"><header><div><h3>键盘输出</h3><p>{{fixedAction?'默认快捷：更换键盘输出':'选择要发送的按键'}}</p></div><button v-if="!chordOnly" type="button" :aria-pressed="comboMode" data-key-feedback-own-cue @click="toggleComboMode">{{comboMode?'组合键':'单个按键'}}</button><button type="button" :aria-pressed="symbols" data-key-feedback-own-cue @click="toggleSymbols">符号层 {{symbols?'开':'关'}}</button><button type="button" class="keyboard-close" data-key-feedback-own-cue @click="dismissFromActivation"><span class="controller-key" data-controller-key="B">B</span> 返回</button></header><ControllerKeyboardPreview :inputs="previewInputs" selectable :focused-code="focused" :enabled-codes="enabledCodes" @select="select" @focus-key="focused=$event"/><div v-if="comboMode" class="keyboard-chord"><span>{{selectedKeys.length?selectedKeys.map(keyboardOutputKeyLabel).join(' + '):'选择 1 至 4 个键，例如 Ctrl + S'}}</span><button class="keyboard-combo-confirm" type="button" :disabled="!canConfirm" data-key-feedback-own-cue @click="confirmCombo">使用组合按键</button></div><footer><span class="keyboard-current"><KeyboardKeyGlyph :code="focused" :label="label"/><b>{{label}}</b></span><span>十字键 / 摇杆移动 <span class="controller-key" data-controller-key="A">A</span> 选择 <span class="controller-key" data-controller-key="B">B</span> 返回</span></footer></section></div></Teleport></template>
 <style scoped>

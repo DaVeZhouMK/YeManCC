@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { buildEditorPreview } from './controller_shortcut_editor_preview.mjs';
 
 assert(process.argv[2], 'Specify a fresh output directory');
+const pickerOnly = process.argv.includes('--output-picker');
 const out = path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
@@ -38,7 +39,126 @@ try {
   const add = page.locator('.sequence-add-delay'), addKey = page.locator('.sequence-add-key');
   const confirm = page.locator('.keyboard-combo-confirm'), keyboard = page.locator('.keyboard-output-dialog');
   const apply = page.locator('[data-editor-action=apply]');
-  for (const height of [720, 800]) {
+  const summary = page.locator('.output-summary');
+  const key = code => keyboard.locator(`[data-key-code="${code}"]:is(button)`);
+  if (pickerOnly) for (const height of [720, 800]) {
+    await page.setViewportSize({ width: 1280, height });
+    for (const input of ['touch', 'A']) {
+      await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+      await once.waitFor();
+      const macro = input === 'A';
+      await page.evaluate(async macro => {
+        const p = window.__editorPreview, r = p.settings.input.buttonMapping.rules.shortcutRules[0];
+        if (macro) {
+          const s = JSON.parse(r.params.keySequence);
+          s.mode = 'toggle';
+          s.intervalMs = 550;
+          s.steps = [{ delayMs: 120 }, { ...s.steps[0], holdMs: 220 }, { delayMs: 170 }, { ...s.steps[0], holdMs: 430 }];
+          r.params.keySequence = JSON.stringify(s);
+          r.trigger = 'press';
+        } else delete r.params.keySequence;
+        await p.setCatalog('none');
+      }, macro);
+      await once.waitFor();
+      const saved = (await snapshot()).rule;
+      const click = async control => {
+        if (input === 'touch') await control.tap();
+        else {
+          await control.scrollIntoViewIfNeeded();
+          await control.focus();
+          await controller('confirm');
+        }
+      };
+      async function gesture(label, control, ...cues) {
+        scenario = `${height}/${input}: ${label}`;
+        await resetCues();
+        await click(control);
+        await expectCues(...cues);
+        const state = await snapshot();
+        assert.equal(state.writes, 0);
+        assert.equal(state.syncs, 0);
+        assert.deepEqual(state.rule, saved);
+        checks.push(scenario);
+      }
+      await gesture('open output keyboard', summary, 'ShowModal');
+      await gesture('reselect stored key', key('KeyA'));
+      await keyboard.waitFor({ state: 'detached' });
+      assert(await apply.isDisabled(), 'equivalent key leaves the draft clean');
+      assert(await summary.evaluate(el => document.activeElement === el));
+
+      await gesture('reopen for a changed output', summary, 'ShowModal');
+      if (input === 'A') {
+        scenario = `${height}/${input}: real keyboard navigation`;
+        await resetCues();
+        await controller('nav-right');
+        assert(await key('KeyS').evaluate(el => document.activeElement === el), scenario);
+        await expectCues('BasicNav');
+        checks.push(scenario);
+      }
+      await gesture('move to combo mode', keyboard.getByRole('button', { name: '单个按键', exact: true }), 'DefaultOk');
+      await gesture('same one-key combo', confirm);
+      await keyboard.waitFor({ state: 'detached' });
+      assert(await apply.isDisabled(), 'equivalent chord leaves the draft clean');
+
+      await gesture('open for replacement', summary, 'ShowModal');
+      if (macro) {
+        await gesture('select combo mode', keyboard.getByRole('button', { name: '单个按键', exact: true }), 'DefaultOk');
+        await gesture('append B to first chord', key('KeyB'), 'DefaultOk');
+        await page.evaluate(() => {
+          const next = document.createElement('button');
+          next.id = 'new-focus-owner';
+          next.textContent = 'New focus owner';
+          document.body.append(next);
+          document.addEventListener('click', () => next.focus(), { once: true });
+        });
+        await gesture('accept changed chord', confirm, 'DefaultOk');
+      } else await gesture('replace single key', key('KeyB'), 'DefaultOk');
+      await keyboard.waitFor({ state: 'detached' });
+      if (macro) {
+        assert(await page.locator('#new-focus-owner').evaluate(el => document.activeElement === el), 'keyboard dismissal must not steal newer focus');
+        await page.locator('#new-focus-owner').evaluate(el => el.remove());
+      }
+      assert(await apply.isEnabled());
+      scenario = `${height}/${input}: save preserves other fields`;
+      await click(apply);
+      await page.waitForFunction(() => window.__editorPreview.nativeWrites === 1);
+      const state = await snapshot();
+      assert.equal(state.writes, 1);
+      assert.equal(state.rule.params.key, 'KeyB');
+      assert.equal(state.rule.params.future, saved.params.future);
+      for (const field of ['id', 'inputs', 'trigger', 'holdMs', 'intervalMs']) assert.deepEqual(state.rule[field], saved[field]);
+      if (macro) {
+        const expected = JSON.parse(saved.params.keySequence);
+        expected.steps[1].keys.push({ actionId: 'keyboard.letter', code: 'KeyB' });
+        assert.deepEqual(JSON.parse(state.rule.params.keySequence), expected);
+      } else assert.equal(state.rule.params.keySequence, undefined);
+      checks.push(scenario);
+      if (!macro) {
+        scenario = `${height}/${input}: concurrent key change wins over the captured draft`;
+        await apply.evaluate(el => { if (!el.disabled) throw Error('First save is not settled'); });
+        await summary.tap();
+        await key('KeyC').tap();
+        await keyboard.waitFor({ state: 'detached' });
+        const remote = await page.evaluate(() => {
+          const p = window.__editorPreview, r = p.settings.input.buttonMapping.rules.shortcutRules[0];
+          r.params.key = 'KeyD';
+          p.settings.input.revision++;
+          const save = p.save;
+          p.save = (...args) => { p.attempts = (p.attempts ?? 0) + 1; return save(...args); };
+          return structuredClone(r);
+        });
+        await resetCues();
+        await apply.tap();
+        await page.locator('.status-bubble').filter({ hasText: '其他页面修改' }).waitFor();
+        assert.equal(await page.evaluate(() => window.__editorPreview.attempts), 1);
+        assert.deepEqual(await snapshot(), { cues: [], writes: 1, syncs: 1, rule: remote });
+        assert.match(await summary.innerText(), /键盘 · C/);
+        assert(await apply.isEnabled());
+        checks.push(scenario);
+      }
+      console.log(`PASS output picker ${height}/${input}`);
+    }
+  } else for (const height of [720, 800]) {
     await page.setViewportSize({ width: 1280, height });
     for (const input of ['touch', 'A']) {
       await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);

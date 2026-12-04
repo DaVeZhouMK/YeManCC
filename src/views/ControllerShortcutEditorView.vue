@@ -15,7 +15,7 @@ import SegButton from '@/components/SegButton.vue';
 import ControllerActionControls from '@/components/ControllerActionControls.vue';
 import ControllerEditorGlobalActions from '@/components/ControllerEditorGlobalActions.vue';
 import ControllerComboInput from '@/components/ControllerComboInput.vue';
-import { keyboardSequenceFor, keyboardSequenceLabel, parseKeyboardSequence, type KeyboardOutputKey } from '@/bridge/controllerKeyboardSequence';
+import { KEYBOARD_OUTPUT_HOLD_MS, keyboardOutputKeyValid, keyboardSequenceFor, keyboardSequenceLabel, parseKeyboardSequence, type KeyboardOutputKey } from '@/bridge/controllerKeyboardSequence';
 import ControllerOutputAction from '@/components/ControllerOutputAction.vue';
 import { useKeyboardPressFeedback } from '@/composables/useKeyboardPressFeedback';
 import ControllerKeyboardPreview from '@/components/ControllerKeyboardPreview.vue';
@@ -533,27 +533,44 @@ function chooseKeyboardSequence(id: string, value: string, accept: (changed: boo
   }
   accept(changed || repairTrigger);
 }
-function chooseOutputCombo(keys: KeyboardOutputKey[]): void {
-  if (!keys.length) return;
-  const existing = activeRule.value?.actionId.startsWith('keyboard.') ? keyboardSequenceFor(activeRule.value) : {version:1 as const,steps:[],mode:'once' as const,repeatCount:1,intervalMs:150};
-  const index = existing.steps.findIndex(step => 'keys' in step);
-  if (index < 0) existing.steps.unshift({keys,holdMs:80});
-  else existing.steps[index] = {keys,holdMs:'keys' in existing.steps[index] ? existing.steps[index].holdMs : 80};
-  const first = keys[keys.length-1];
-  chooseAction(first.actionId);
-  updateRule({params:{...activeRule.value!.params,key:first.code,keySequence:JSON.stringify(existing)}});
-}
-function chooseOutputKey(actionId: string, code: string): void {
-  if (activeRule.value?.params.keySequence) { chooseOutputCombo([{actionId,code}]); return; }
-  if (activeRule.value?.actionId.startsWith('keyboard.') && isControllerShortcutActionVisible(actionId)) {
-    // The full keyboard changes the output key, leaving trigger/timing and
-    // unknown parameters with their current values.
-    updateRule({ actionId, params: { ...activeRule.value.params, key: code } });
-    if (creating.value) {newOutputChosen.value=true;newStep.value='finish';creationProblem.value=''}
-  } else {
-    chooseAction(actionId);
-    updateParameter('key', code);
+function chooseKeyboardOutput(id: string, keys: KeyboardOutputKey[], kind: 'single' | 'combo', accept: (changed: boolean) => void): void {
+  const rule = activeRule.value;
+  const primary = keys[keys.length - 1];
+  if (!rule || rule.id !== id || !primary || keys.length > 4 || (kind === 'single' && keys.length !== 1) ||
+      busy.value || closing.value || recording.value || recordingBusy.value || editorDisposed ||
+      !keys.every(key => keyboardOutputKeyValid(key) && isControllerShortcutActionVisible(key.actionId))) return;
+
+  const wasKeyboard = rule.actionId.startsWith('keyboard.');
+  const hasSequence = wasKeyboard && Object.prototype.hasOwnProperty.call(rule.params, 'keySequence');
+  const existing = hasSequence ? parseKeyboardSequence(rule.params.keySequence) : null;
+  const firstStep = existing?.steps.find(step => 'keys' in step);
+  const repairTrigger = existing?.mode === 'toggle' && rule.trigger === 'repeat';
+  const advancing = creating.value && !newOutputChosen.value;
+  const sameKeys = firstStep
+    ? firstStep.keys.length === keys.length && firstStep.keys.every((key, index) => key.code === keys[index].code && key.actionId === keys[index].actionId)
+    : !hasSequence && rule.actionId === primary.actionId && rule.params.key === primary.code && keys.length === 1;
+  if (sameKeys) {
+    if (repairTrigger) updateRule({ trigger: 'press' });
+    if (advancing) { newOutputChosen.value = true; newStep.value = 'finish'; creationProblem.value = ''; }
+    accept(Boolean(repairTrigger || advancing));
+    return;
   }
+
+  const owned = wasKeyboard ? null : new Set(actionById(rule.actionId)?.parameters?.map(parameter => parameter.id));
+  const params = wasKeyboard ? { ...rule.params } : Object.fromEntries(Object.entries(rule.params).filter(([key]) => key !== 'keySequence' && !owned?.has(key)));
+  params.key = primary.code;
+  if (kind === 'combo' || existing || hasSequence) {
+    const sequence = existing ?? { version: 1, steps: [], mode: 'once', repeatCount: 1, intervalMs: 150 };
+    const steps = [...sequence.steps];
+    if (firstStep) steps[steps.indexOf(firstStep)] = { ...firstStep, keys };
+    else steps.unshift({ keys, holdMs: KEYBOARD_OUTPUT_HOLD_MS });
+    const encoded = JSON.stringify({ ...sequence, steps });
+    if (!parseKeyboardSequence(encoded)) return;
+    params.keySequence = encoded;
+  }
+  updateRule({ actionId: primary.actionId, params, ...(repairTrigger ? { trigger: 'press' as const } : {}) });
+  if (creating.value) { newOutputChosen.value = true; newStep.value = 'finish'; creationProblem.value = ''; }
+  accept(true);
 }
 function updateNumber(key: 'holdMs' | 'doubleWindowMs' | 'intervalMs', event: Event): void {
   const value = Number((event.target as HTMLInputElement).value);
@@ -1222,7 +1239,7 @@ onBeforeUnmount(() => {
               <div v-show="(!creating || newStep==='input') && (!outputPickerOpen || outputActionVariant === 'library')" class="editor-bubble recorder-bubble"><ControllerComboInput :method="inputMethod" :variant="inputFlowVariant" :mode="recordMode" :persona="diagramPersona" :inputs="activeRule.inputs" :captured="recordingInputs" :candidate="pendingCombination" :catalog="oemKeys" :recording="recording" :busy="busy" :recording-busy="recordingBusy" :status="recordingStatus" @mode="onRecordingMode" @method="changeInputMethod" @oem-key="bindOemKey" @confirm-oem="confirmOemCombination" @cancel-oem="cancelOemCombination" @record="startRecording" @cancel-recording="cancelRecordingFromClick" @clear="clearCombination" @toggle-button="toggleManualButton" @accept="acceptCombination" @discard-candidate="pendingCombination = null" /></div>
 
               <div v-show="(!creating || newStep==='trigger') && (!outputPickerOpen || outputActionVariant === 'library')" class="editor-bubble action-trigger-bubble"><div class="action-trigger-grid"><div><span class="field-label">怎么触发</span><SegButton :model-value="activeRule.trigger" :options="oemTriggerOptions" full :disabled="busy || recording" @update:model-value="updateRule({ trigger: $event as ControllerShortcutRule['trigger'] })" /><p v-if="activeOemClickOnly" class="field-hint">当前专用键为一次性点击事件，仅支持按下/双击。</p><div class="timing-row"><label v-if="activeRule.trigger === 'hold' || activeRule.trigger === 'repeat'"><span>长按阈值</span><Dropdown :teleport-to="teleportTo" :model-value="activeRule.holdMs" :options="activeRule.trigger === 'repeat' ? repeatHoldTimeOptions : holdTimeOptions" color="accent" :disabled="busy || recording" @update:model-value="updateTiming('holdMs', $event)" /></label><label v-if="activeRule.trigger === 'double'"><span>双击窗口</span><Dropdown :teleport-to="teleportTo" :model-value="activeRule.doubleWindowMs" :options="doubleTimeOptions" color="accent" :disabled="busy || recording" @update:model-value="updateTiming('doubleWindowMs', $event)" /></label><label v-if="activeRule.trigger === 'repeat'"><span>连发间隔</span><Dropdown :teleport-to="teleportTo" :model-value="activeRule.intervalMs" :options="repeatIntervalOptions" color="accent" :disabled="busy || recording" @update:model-value="updateTiming('intervalMs', $event)" /></label></div></div></div></div>
-              <div v-show="!creating || newStep==='output' || newStep==='finish'" class="editor-bubble output-bubble"><ControllerOutputAction :summary-label="outputLabel(activeRule)" :variant="outputActionVariant" :unselected="creating && !newOutputChosen" :rule="activeRule" :disabled="busy || recording || recordingBusy" @action="choosePickerAction" @key="chooseOutputKey" @combo="chooseOutputCombo" @sequence="chooseKeyboardSequence" @open="outputPickerOpen = $event">
+              <div v-show="!creating || newStep==='output' || newStep==='finish'" class="editor-bubble output-bubble"><ControllerOutputAction :summary-label="outputLabel(activeRule)" :variant="outputActionVariant" :unselected="creating && !newOutputChosen" :rule="activeRule" :disabled="busy || recording || recordingBusy" @action="choosePickerAction" @keyboard="chooseKeyboardOutput" @sequence="chooseKeyboardSequence" @open="outputPickerOpen = $event">
               <div v-if="activeAction?.parameters?.some(p => p.presentation !== 'key-grid')" class="editor-bubble"><span class="field-label">动作参数</span><details v-if="activeAction.description" class="output-help"><summary>功能说明</summary><p class="field-hint">{{ activeAction.description }}</p></details><div class="parameter-grid" :class="{ 'keyboard-key-grid': keyGridParameter }" :style="keyGridParameter ? { '--key-grid-columns': keyGridParameter.gridColumns || 6 } : undefined"><template v-for="parameter in (activeAction?.parameters || []).filter(p => p.presentation !== 'key-grid')" :key="parameter.id"><template v-if="parameter.presentation === 'key-grid'"><button v-for="option in parameter.options || []" :key="option.value" class="keyboard-key-action" :class="{ active: String(activeRule.params[parameter.id] ?? parameter.default) === option.value }" type="button" :disabled="busy || recording" @click="updateParameter(parameter.id, option.value)">{{ option.label }}</button></template><label v-else-if="parameter.type !== 'boolean'"><span>{{ parameter.label }}</span><Dropdown :teleport-to="teleportTo" v-if="parameter.type === 'select'" :model-value="String(activeRule.params[parameter.id] ?? parameter.default)" :options="parameter.options || []" color="accent" :disabled="busy || recording" @update:model-value="updateParameter(parameter.id, $event)" /><input v-else type="number" :min="parameter.min" :max="parameter.max" :step="parameter.step || 1" :value="Number(activeRule.params[parameter.id] ?? parameter.default)" :disabled="busy || recording" @change="updateParameter(parameter.id, Number(($event.target as HTMLInputElement).value))"></label><label v-else class="parameter-toggle-field"><span>{{ parameter.label }}</span><button class="parameter-toggle-action" :class="{ active: Boolean(activeRule.params[parameter.id] ?? parameter.default) }" type="button" :disabled="busy || recording" role="switch" :aria-checked="Boolean(activeRule.params[parameter.id] ?? parameter.default)" data-key-feedback-own-cue @click="toggleParameter($event, parameter.id, parameter.default)">{{ parameter.label }}{{ Boolean(activeRule.params[parameter.id] ?? parameter.default) ? '已开启' : '已关闭' }}</button></label></template></div></div>
               </ControllerOutputAction></div>
 

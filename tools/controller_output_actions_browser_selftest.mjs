@@ -60,7 +60,9 @@ try{
 
    await page.screenshot({path:out+'/'+variant+'-keyboard-popup-1280x'+height+'.png'});
    await page.locator('.keyboard-hit-layer button[data-key-code="KeyK"]').click();check((await page.locator('.output-summary').innerText()).includes('键盘 · K'),variant+' selection returns to prominent output summary');
-   rule=await save();check(rule.actionId==='keyboard.letter'&&rule.params.key==='KeyK',variant+' reuses original keyboard action ID and parameter');
+   if(rule.actionId==='keyboard.letter'&&rule.params.key==='KeyK')check(await page.locator('[data-editor-action="apply"]').isDisabled(),variant+' reselecting K does not dirty the draft');
+   else rule=await save();
+   check(rule.actionId==='keyboard.letter'&&rule.params.key==='KeyK',variant+' reuses original keyboard action ID and parameter');
    const m=await page.evaluate(()=>{const q=s=>document.querySelector(s),b=[...document.querySelectorAll('.editor-global-actions button,.new-action,.record-action')].map(n=>[n.offsetWidth,n.offsetHeight,getComputedStyle(n).fontSize]);return{columns:getComputedStyle(q('.rule-list')).gridTemplateColumns.split(' ').length,count:document.querySelectorAll('.rule-row').length,stage:getComputedStyle(q('.editor-stage')).transform,buttons:b}});metrics.push({height,variant,...m});check(m.columns===2&&m.count>0&&m.count<=10&&m.stage==='none',variant+' preserves two-column ten-card list and unscaled stage at '+height);
   }
  }
