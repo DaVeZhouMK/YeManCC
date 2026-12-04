@@ -11,7 +11,8 @@ const withoutGuard = process.argv.includes('--without-preference-guard');
 const compiled = await build({
   stdin: { contents: `export * as repo from './src/bridge/settingsRepository';
     export { onSharedPowerLifecycle } from './src/bridge/powerLifecycleState';
-    export { captureStaticWakeAdmission, optimizeSleepPowerPlans, setSleepPowerPlanOptimizationEnabled } from './src/bridge/yeman';`,
+    export { captureStaticWakeAdmission, optimizeSleepPowerPlans, getSleepPowerPlanOptimizationEnabled, setSleepPowerPlanOptimizationEnabled,
+      getStaticWakeAutoScanEnabled, setStaticWakeAutoScanEnabled } from './src/bridge/yeman';`,
     resolveDir: process.cwd(), loader: 'ts' },
   bundle: true, write: false, metafile: true, format: 'cjs', platform: 'browser',
   define: { 'process.env.NODE_ENV': '"production"' },
@@ -46,11 +47,12 @@ async function fixture() {
       case 'settings.location': return { directory, file, backup: `${file}.bak` };
       case 'settings.read':
         assert.equal(args.path, file);
+        if (fx.readUnavailable) return { stamp: 'fixture-read-fail', readFault: 'unavailable', content: '' };
         return { stamp: fx.encoded, unchanged: args.stamp === fx.encoded, content: fx.encoded };
       case 'settings.write':
         assert.equal(args.path, file);
-        assert.equal(args.baseline.sleep.sleepPowerPlanOptimizationEnabled, true);
-        assert.equal(JSON.parse(args.content).sleep.sleepPowerPlanOptimizationEnabled, false);
+        assert.equal(args.baseline.sleep[fx.setting ?? 'sleepPowerPlanOptimizationEnabled'], true);
+        assert.equal(JSON.parse(args.content).sleep[fx.setting ?? 'sleepPowerPlanOptimizationEnabled'], false);
         await fx.ackGate?.hold();
         if (fx.commit === 'success') fx.encoded = args.content;
         return { ok: fx.commit !== 'reject', content: fx.encoded };
@@ -100,7 +102,8 @@ async function fixture() {
   assert.equal((await api.repo.readSettingsSection('sleep')).sleepPowerPlanOptimizationEnabled, true);
   const admission = api.captureStaticWakeAdmission();
   assert.ok(admission);
-  return { api, fx, stop, optimize: () => api.optimizeSleepPowerPlans({ ...admission, expectedPowerSuspendSerial: ready.suspendSerial, isCurrent: () => true }) };
+  return { api, fx, stop, optimize: () => api.optimizeSleepPowerPlans({ ...admission, expectedPowerSuspendSerial: ready.suspendSerial,
+    isCurrent: () => true, read: work => work(), write: work => work() }) };
 }
 
 const cases = [];
@@ -165,6 +168,28 @@ for (const [commit, error] of [['reject', /统一配置写入失败/], ['stale-d
     assert.equal(settingsCount(fx), settledSettings);
   });
 }
+
+await check('Separate persisted preferences do not overwrite or read back a sibling on success', async ({api,fx}) => {
+  assert.equal(await api.getStaticWakeAutoScanEnabled(), true);
+  const writes=()=>fx.calls.filter(({cmd})=>cmd==='settings.write').length;
+  await api.setSleepPowerPlanOptimizationEnabled(false);
+  assert.equal(JSON.parse(fx.encoded).sleep.staticWakeAutoScanEnabled,true);
+  fx.setting='staticWakeAutoScanEnabled';
+  await api.setStaticWakeAutoScanEnabled(false);
+  assert.equal(committedOff(fx),true);
+  assert.equal(await api.getStaticWakeAutoScanEnabled(),false);
+  assert.equal(await api.getSleepPowerPlanOptimizationEnabled(true),false);
+  assert.equal(writes(),2);
+});
+
+await check('A fallback value cannot enable either preference editor', async ({api,fx}) => {
+  fx.readUnavailable=true;
+  const writes=()=>fx.calls.filter(({cmd})=>cmd==='settings.write').length;
+  await assert.rejects(api.getStaticWakeAutoScanEnabled(), /自动扫描设置未确认/);
+  await assert.rejects(api.getSleepPowerPlanOptimizationEnabled(true), /睡眠电源修复设置未确认/);
+  assert.equal(await api.getSleepPowerPlanOptimizationEnabled(), true, 'The existing background reader still returns the trusted cached preference');
+  assert.equal(writes(),0);
+});
 
 const report = { passed: cases.every(c => c.passed), withoutGuard, cases,
   bundleSha256: createHash('sha256').update(compiled.outputFiles[0].text).digest('hex'),

@@ -41,6 +41,7 @@ const mocks={
     ${staticWakeBridge}
     ${autoScanBridge}
     async function readSettingsSection(){return {...window.__fixture.sleepSettings};}
+    function getSettingsRecoveryState(){return {status:'ready',persisted:true};}
     async function saveSettingsSection(section,patch){const f=window.__fixture;if(f.staticSaveFail)throw Error('fixture preference save failed');Object.assign(f.sleepSettings,patch);f.staticPreferenceWrites.push(patch.staticWakeAutoScanEnabled);}
     export const PW={YEMAN:'1cb8b882-a900-4b9f-9bac-99d151e64441'};
     export async function sleepGuardGet(){window.__fixture.guardReads++;return {...window.__fixture.guard,wakePasswordEnabled:window.__fixture.preference};}

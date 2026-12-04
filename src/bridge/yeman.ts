@@ -3445,6 +3445,8 @@ export interface SleepPowerPlanOptimizationResult {
 // Native owns the one-shot startup/wake/enable delay; saving ON never scans here.
 export async function getStaticWakeAutoScanEnabled(): Promise<boolean> {
   const sleep = await readSettingsSection<any>('sleep');
+  const state = getSettingsRecoveryState();
+  if (state.status !== 'ready' || !state.persisted) throw new Error('自动扫描设置未确认');
   return typeof sleep.staticWakeAutoScanEnabled === 'boolean'
     ? sleep.staticWakeAutoScanEnabled : sleep.sleepPowerPlanOptimizationEnabled !== false;
 }
@@ -3453,8 +3455,12 @@ export async function setStaticWakeAutoScanEnabled(enabled: boolean, options: Bo
   await saveSettingsSection('sleep', { staticWakeAutoScanEnabled: Boolean(enabled) }, undefined, options);
 }
 
-export async function getSleepPowerPlanOptimizationEnabled(): Promise<boolean> {
+export async function getSleepPowerPlanOptimizationEnabled(requirePersisted = false): Promise<boolean> {
   const sleep = await readSettingsSection<any>('sleep');
+  if (requirePersisted) {
+    const state = getSettingsRecoveryState();
+    if (state.status !== 'ready' || !state.persisted) throw new Error('睡眠电源修复设置未确认');
+  }
   return sleep.sleepPowerPlanOptimizationEnabled === true;
 }
 

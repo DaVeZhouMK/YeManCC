@@ -166,9 +166,12 @@ const mocks = {
     export const readTotalMemoryGB=async()=>16;
     export const readSleepTimeouts=async()=>({...f().sleepTimeouts});
     export async function setSleepTimeout(field,ac,value){await f().effect('sleep-timeout');if(f().mismatch)return {saved:false};const key=(ac?'ac':'dc')+field[0].toUpperCase()+field.slice(1);f().sleepTimeouts[key]=value;return {saved:true,applied:!f().inactiveSave};}
-    export const getSleepPowerPlanOptimizationEnabled=async()=>true,setSleepPowerPlanOptimizationEnabled=async()=>f().effect('sleep-plan');
-    export const getStaticWakeAutoScanEnabled=async()=>f().staticWakeAutoScan;
-    export async function setStaticWakeAutoScanEnabled(enabled){await f().effect('scan-preference');f().staticWakeAutoScan=enabled;}`,
+    const readPreference=key=>{const fixture=f();fixture.preferenceReads.push(key);if(fixture.unreadablePreferences)throw Error('fixture unknown preference');return fixture[key];};
+    const savePreference=async(port,key,value)=>{const fixture=f();await fixture.effect(port);fixture[key]=value;if(fixture.lostPreferenceAck===port)throw Error('fixture timeout after commit');};
+    export const getSleepPowerPlanOptimizationEnabled=async()=>readPreference('sleepPlan');
+    export const setSleepPowerPlanOptimizationEnabled=enabled=>savePreference('sleep-plan','sleepPlan',enabled);
+    export const getStaticWakeAutoScanEnabled=async()=>readPreference('staticWakeAutoScan');
+    export const setStaticWakeAutoScanEnabled=enabled=>savePreference('scan-preference','staticWakeAutoScan',enabled);`,
   'sleep-api': `export const wakePassword={async set(enabled){await window.fixture.effect('wake-password');return {ok:true,known:true,enabled,ac:Number(enabled),dc:Number(enabled)};}};`,
   'sleep-ipc': `export const isNativeRuntime=true;
     export const on=(event,fn)=>window.fixture.listen('ipc:'+event,e=>fn(e.detail));
@@ -283,6 +286,8 @@ f.sleepAuto=false; f.sleepWrites=[];
 const staticWakeSeed=query.get('staticWake');
 const staticWakeIdle={enabled:false,phase:'idle',lastScanEpoch:0,devices:0,software:0,timers:0,protectedDevices:0,failed:0,restorePending:0,diagnosticSourceReady:true,lastError:''};
 f.staticWakeAutoScan=staticWakeSeed!=='off';
+f.sleepPlan=true; f.preferenceReads=[];
+f.invalidGuardRead=f.unreadablePreferences=query.has('unknownProtection');
 f.staticWakeStatus=staticWakeSeed==='off'?{...staticWakeIdle,phase:'restore-pending',lastScanEpoch:1,devices:1,restorePending:1}:
   staticWakeSeed==='on'?{...staticWakeIdle,enabled:true,phase:'applied',lastScanEpoch:1,devices:1}:staticWakeIdle;
 f.staticWakeWrites=[];
@@ -431,7 +436,7 @@ try {
   const button = name => page.getByRole('switch', { name, exact:true });
   const sounds = () => page.evaluate(() => window.fixture.sounds);
   async function check(name, pageName, run) {
-    if (sleepProtectionOnly && pageName !== 'sleep-guard&protectionFeedback=1') return;
+    if (sleepProtectionOnly && !pageName.startsWith('sleep-guard&protectionFeedback=1')) return;
     if (staticWakeFeedbackOnly && !pageName.startsWith('sleep-guard&staticWake=')) return;
     if (fanFeedbackOnly && !/^fan(?:&|$)/.test(pageName)) return;
     if (outputFeedbackOnly && !/^output(?:&|$)/.test(pageName)) return;
@@ -779,6 +784,43 @@ try {
     ]);
   });
   for (const height of [720,800]) {
+    await check('Unknown protection preferences are disabled and silent at 1280×'+height,'sleep-guard&protectionFeedback=1&unknownProtection=1',async()=>{
+      await page.setViewportSize({width:1280,height});
+      await page.waitForFunction(()=>window.fixture.preferenceReads.length>=2 && window.fixture.guardReads>0);
+      await page.evaluate(()=>window.fixture.startGamepad());
+      for(const label of ['唤醒需要密码','睡眠电源修复','自动扫描并屏蔽']){
+        const control=button(label);
+        assert.equal(await control.isDisabled(),true,label);
+        await control.evaluate(el=>el.click());
+      }
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
+      await set({invalidGuardRead:false,unreadablePreferences:false,sleepPlan:false});
+      await page.evaluate(()=>window.fixture.refreshPage());
+      for(const [label,value] of [['唤醒需要密码','false'],['睡眠电源修复','false'],['自动扫描并屏蔽','true']]){
+        const control=button(label);await enabled(control);
+        assert.equal(await control.getAttribute('aria-checked'),value);
+      }
+      assert.deepEqual(await sounds(),[]);
+    });
+    await check('Lost preference receipts read back only their own setting and do not replay effects at 1280×'+height,'sleep-guard&protectionFeedback=1',async()=>{
+      await page.setViewportSize({width:1280,height});
+      const plan=button('睡眠电源修复'),auto=button('自动扫描并屏蔽');
+      await enabled(plan);await enabled(auto);
+      const reads=await page.evaluate(()=>window.fixture.preferenceReads);
+      for(const [control,sibling,port,key] of [[plan,auto,'sleep-plan','sleepPlan'],[auto,plan,'scan-preference','staticWakeAutoScan']]){
+        const before=await sibling.getAttribute('aria-checked');
+        await set({lostPreferenceAck:port,hold:port,release:null});
+        await control.tap();await waitHeld();
+        assert.equal(await control.getAttribute('aria-checked'),'true');
+        await release();await enabled(control);
+        assert.equal(await control.getAttribute('aria-checked'),'false');
+        assert.equal(await sibling.getAttribute('aria-checked'),before);
+        reads.push(key);
+      }
+      assert.deepEqual(await page.evaluate(()=>window.fixture.preferenceReads),reads);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['sleep-plan','scan-preference']);
+      assert.deepEqual(await sounds(),[]);
+    });
     await check('Sleep guard ignores an unsuccessful receipt and reconciles only its own state at 1280×'+height, 'sleep-guard&protectionFeedback=1', async () => {
       await page.setViewportSize({width:1280,height});
       const control=button('睡眠暂停游戏');

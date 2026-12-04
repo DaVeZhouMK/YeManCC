@@ -68,9 +68,9 @@ const acBtnIdx = ref<PowerBtnIdx | null>(null);
 const dcBtnIdx = ref<PowerBtnIdx | null>(null);
 let powerButtonReadRevision = 0;
 let powerButtonWriting = false;
-const sleepPowerPlanOptimizationEnabled = ref(true);
+const sleepPowerPlanOptimizationEnabled = ref<boolean | null>(null);
 let sleepPlanRevision = 0;
-const staticWakeAutoScanEnabled = ref(true);
+const staticWakeAutoScanEnabled = ref<boolean | null>(null);
 const staticWakePreferenceLoading = ref(true);
 let staticWakePreferenceRevision = 0;
 const staticWakeStatus = ref<StaticWakeStatus | null>(null);
@@ -82,7 +82,7 @@ let staticWakeRevision = 0;
 let staticWakeViewActive = true;
 let staticWakeRefreshPending = false;
 let stopStaticWakeVisibility: (() => void) | undefined;
-const staticWakeNeedsRestore = computed(() => !staticWakeAutoScanEnabled.value &&
+const staticWakeNeedsRestore = computed(() => staticWakeAutoScanEnabled.value === false &&
   (staticWakeStatus.value?.enabled || (staticWakeStatus.value?.restorePending ?? 0) > 0 ||
     staticWakeStatus.value?.phase === 'restore-pending' || staticWakeError.value !== ''));
 const staticWakeSummary = computed(() => {
@@ -92,7 +92,8 @@ const staticWakeSummary = computed(() => {
   const s = staticWakeStatus.value;
   if (!s) return '屏蔽状态未知';
   if (!s.enabled && s.phase === 'idle' && !s.restorePending && !s.failed && !s.lastError)
-    return staticWakeAutoScanEnabled.value ? '已开启自动扫描 · 等待单次扫描' :
+    return staticWakeAutoScanEnabled.value === null ? '自动扫描设置未知' :
+      staticWakeAutoScanEnabled.value ? '已开启自动扫描 · 等待单次扫描' :
       s.lastScanEpoch > 0 ? '本功能修改项已恢复' : '自动扫描已关闭';
   const phase = s.phase === 'restore-pending' || s.restorePending > 0 ? '恢复待完成' :
     s.phase === 'partial' || s.failed > 0 || s.lastError ? '部分完成' : s.phase === 'applied' ? '已应用支持项' : '尚未应用';
@@ -101,10 +102,11 @@ const staticWakeSummary = computed(() => {
   return [phase, ...warnings, '设备 ' + s.devices, '软件 ' + s.software, '定时器 ' + s.timers,
     s.protectedDevices ? '保护 ' + s.protectedDevices : ''].filter(Boolean).join(' · ');
 });
-// Default off, but do not read/apply Windows indices until a user toggles it.
+// Do not read/apply Windows indices until a user toggles it.
 // Reuse the existing sleepGuard snapshot for the remembered UI choice only.
-const wakePasswordOn = ref(false);
+const wakePasswordOn = ref<boolean | null>(null);
 let wakePasswordRevision = 0;
+let wakePasswordWriting = false;
 
 // Windows 11“屏幕、睡眠和休眠超时”卡片：数值统一使用分钟，0=从不。
 const timeoutExpanded = ref(false);
@@ -317,10 +319,11 @@ async function refreshSleepTimeouts() {
 }
 
 async function onWakePassword(enabled: boolean, accepted: () => void) {
-  if (busy.value) return;
+  if (!staticWakeViewActive || busy.value || wakePasswordOn.value === null || wakePasswordOn.value === enabled) return;
   const feedbackEpoch = staticWakeFeedbackEpoch;
   const previous = wakePasswordOn.value;
   ++wakePasswordRevision; // An older sleep-config refresh must not override ACK.
+  wakePasswordWriting = true;
   busy.value = true;
   msg.value = '';
   try {
@@ -343,6 +346,7 @@ async function onWakePassword(enabled: boolean, accepted: () => void) {
     msg.value = '唤醒密码设置失败：' + (e as Error).message;
   } finally {
     ++wakePasswordRevision; // Also invalidate snapshots taken during the write.
+    wakePasswordWriting = false;
     busy.value = false;
   }
 }
@@ -384,9 +388,19 @@ async function refreshStaticWakePreference() {
     const enabled = await getStaticWakeAutoScanEnabled();
     if (staticWakeViewActive && revision === staticWakePreferenceRevision) staticWakeAutoScanEnabled.value = enabled;
   } catch {
-    if (staticWakeViewActive && revision === staticWakePreferenceRevision) msg.value = '自动扫描设置读取失败';
+    if (staticWakeViewActive && revision === staticWakePreferenceRevision) staticWakeAutoScanEnabled.value = null;
   } finally {
     if (staticWakeViewActive && revision === staticWakePreferenceRevision) staticWakePreferenceLoading.value = false;
+  }
+}
+
+async function refreshSleepPlanPreference() {
+  const revision = ++sleepPlanRevision;
+  try {
+    const enabled = await getSleepPowerPlanOptimizationEnabled(true);
+    if (staticWakeViewActive && revision === sleepPlanRevision) sleepPowerPlanOptimizationEnabled.value = enabled;
+  } catch {
+    if (staticWakeViewActive && revision === sleepPlanRevision) sleepPowerPlanOptimizationEnabled.value = null;
   }
 }
 
@@ -402,7 +416,7 @@ async function refreshSleepGuardConfig(recoveringWrite = false) {
     cfg.retryOnSleepTimeout = s.retryOnSleepTimeout;
     cfg.retryOnNonUserWake = s.retryOnNonUserWake;
     sleepGuardReady.value = true;
-    if (!recoveringWrite && wakeRevision === wakePasswordRevision && !busy.value)
+    if (!recoveringWrite && wakeRevision === wakePasswordRevision && !wakePasswordWriting)
       wakePasswordOn.value = s.wakePasswordEnabled === true;
   } catch {
     /* 检测不到保持现状，绝不假定关闭 */
@@ -414,14 +428,8 @@ async function refresh() {
   const hibernateRefresh = refreshHibernateState();
   void refreshStaticWakeStatus();
   void refreshStaticWakePreference();
-  const planRevision = sleepPlanRevision;
+  void refreshSleepPlanPreference();
   await refreshSleepGuardConfig();
-  try {
-    const enabled = await getSleepPowerPlanOptimizationEnabled();
-    if (staticWakeViewActive && planRevision === sleepPlanRevision) sleepPowerPlanOptimizationEnabled.value = enabled;
-  } catch {
-    /* 配置读取失败保持现状，绝不假定关闭 */
-  }
   // 并行加载电源按钮、系统休眠状态
   const buttonsRevision = ++powerButtonReadRevision;
   const sizeRevision = ++hibSizeRevision;
@@ -563,7 +571,8 @@ async function onStaticWakeRestore(event: MouseEvent) {
 }
 
 async function onStaticWakeAutoScan(v: boolean, accepted: () => void) {
-  if (!staticWakeViewActive || busy.value || staticWakePreferenceLoading.value || staticWakePendingRequest.value) return;
+  if (!staticWakeViewActive || busy.value || staticWakePreferenceLoading.value || staticWakePendingRequest.value ||
+      staticWakeAutoScanEnabled.value === null || staticWakeAutoScanEnabled.value === v) return;
   const epoch = staticWakeFeedbackEpoch;
   const admission = v ? null : captureStaticWakeAdmission();
   ++staticWakePreferenceRevision;
@@ -581,7 +590,11 @@ async function onStaticWakeAutoScan(v: boolean, accepted: () => void) {
     // Finish the committed OFF after navigation; never replay an enable scan.
     if (!v) await applyStaticWake('restore', admission);
   } catch {
-    if (staticWakeViewActive) msg.value = '自动扫描设置保存失败';
+    if (staticWakeViewActive) {
+      msg.value = '自动扫描设置保存失败，结果未确认';
+      staticWakeAutoScanEnabled.value = null;
+      await refreshStaticWakePreference();
+    }
   } finally {
     ++staticWakePreferenceRevision;
     if (staticWakeViewActive) {
@@ -592,7 +605,8 @@ async function onStaticWakeAutoScan(v: boolean, accepted: () => void) {
 }
 
 async function onSleepPowerPlanOptimization(v: boolean, accepted: () => void) {
-  if (!staticWakeViewActive || busy.value || staticWakePendingRequest.value) return;
+  if (!staticWakeViewActive || busy.value || staticWakePendingRequest.value ||
+      sleepPowerPlanOptimizationEnabled.value === null || sleepPowerPlanOptimizationEnabled.value === v) return;
   const epoch = staticWakeFeedbackEpoch;
   ++sleepPlanRevision;
   busy.value = true;
@@ -605,7 +619,11 @@ async function onSleepPowerPlanOptimization(v: boolean, accepted: () => void) {
     }
     // Power-plan repair is independent of the automatic wake-source switch.
   } catch {
-    if (staticWakeViewActive) msg.value = '设置保存失败';
+    if (staticWakeViewActive) {
+      msg.value = '睡眠电源修复设置结果未确认';
+      sleepPowerPlanOptimizationEnabled.value = null;
+      await refreshSleepPlanPreference();
+    }
   } finally {
     ++sleepPlanRevision;
     if (staticWakeViewActive) busy.value = false;
@@ -817,10 +835,10 @@ refresh();
      </div>
      <div class="sleep-group">
       <div class="sleep-group-head"><h3><InlineIcon name="sleep"/>系统保护</h3><span>按需开启</span></div>
-      <Toggle :model-value="wakePasswordOn" label="唤醒需要密码" description="仅适用于野蛮系统电源" :disabled="busy" :commit="onWakePassword" />
-      <Toggle :model-value="sleepPowerPlanOptimizationEnabled" label="睡眠电源修复" description="启动及电源变动时修正睡眠设置" :disabled="busy||!!staticWakePendingRequest" :commit="onSleepPowerPlanOptimization" />
+      <Toggle :model-value="wakePasswordOn === true" label="唤醒需要密码" description="仅适用于野蛮系统电源" :disabled="busy||wakePasswordOn===null" :commit="onWakePassword" />
+      <Toggle :model-value="sleepPowerPlanOptimizationEnabled === true" label="睡眠电源修复" description="启动及电源变动时修正睡眠设置" :disabled="busy||sleepPowerPlanOptimizationEnabled===null||!!staticWakePendingRequest" :commit="onSleepPowerPlanOptimization" />
       <div class="sleep-static-wake">
-       <Toggle :model-value="staticWakeAutoScanEnabled" label="自动扫描并屏蔽" description="开启后及开机、唤醒1分钟后单次扫描" :disabled="busy||staticWakePreferenceLoading||!!staticWakePendingRequest" aria-describedby="sleep-static-wake-status" :commit="onStaticWakeAutoScan" />
+       <Toggle :model-value="staticWakeAutoScanEnabled === true" label="自动扫描并屏蔽" description="开启后及开机、唤醒1分钟后单次扫描" :disabled="busy||staticWakeAutoScanEnabled===null||staticWakePreferenceLoading||!!staticWakePendingRequest" aria-describedby="sleep-static-wake-status" :commit="onStaticWakeAutoScan" />
        <div v-if="staticWakeNeedsRestore||staticWakePendingRequest?.action==='restore'" class="sleep-static-action"><button :disabled="busy||staticWakeLoading||!!staticWakePendingRequest" data-key-feedback-own-cue @click="onStaticWakeRestore">{{staticWakeAction==='restore'?'恢复中…':'重试恢复'}}</button></div>
        <p id="sleep-static-wake-status" role="status" aria-label="静态唤醒屏蔽状态" :title="staticWakeSummary">{{staticWakeSummary}}</p>
       </div>
