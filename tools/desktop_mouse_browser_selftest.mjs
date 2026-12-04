@@ -13,7 +13,7 @@ const req=createRequire(path.join(root,'package.json'));
 const {build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compiler-sfc');
 const rt=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 const {chromium}=createRequire(path.join(rt,'fixture.cjs'))('playwright');
-const styles=[],sources=new Map(),cases=[],retryCases=[],screenshotHashes={};
+const styles=[],sources=new Map(),cases=[],retryCases=[],rangeCases=[],conflictCases=[],screenshotHashes={};
 const hash=value=>createHash('sha256').update(value).digest('hex');
 async function bound(file){const buf=await fs.readFile(file);const h=hash(buf);assert(!sources.has(file)||sources.get(file)===h,`changed: ${file}`);sources.set(file,h);return buf;}
 const presetTool=path.resolve(process.argv[3]);
@@ -21,7 +21,7 @@ await bound(presetTool);
 const presets=JSON.parse(execFileSync(presetTool,['--presets'],{encoding:'utf8'}));
 const mock={
   '@/router':`export const ROUTES=[];`,
-  '@/bridge/ipc':`export const isNativeRuntime=true;export const getLastGamepadState=()=>null;export const on=()=>()=>{};export const emitNativeEvent=(name,value)=>{if(name==='keyFeedback.sound')window.sounds.push(value);};export const invoke=async(method,args)=>window.mock(method,args);`,
+  '@/bridge/ipc':`export const isNativeRuntime=true;export const getLastGamepadState=()=>null;export const on=(name,callback)=>{const listener=e=>callback(e.detail);window.addEventListener('fixture:'+name,listener);return ()=>window.removeEventListener('fixture:'+name,listener);};export const emitNativeEvent=(name,value)=>{if(name==='keyFeedback.sound')window.sounds.push(value);};export const invoke=async(method,args)=>window.mock(method,args);`,
   '@/bridge/yeman':`export const summonGet=async()=>({mouseBackend:'ymcc'});export const oemKeysGet=async()=>({keys:[]});export const summonSet=async()=>({});`,
   '@/bridge/api':`export const dialog={};export const keyboard={};export const windowApi={controllerEditorWidth:(owner,enabled,scale)=>window.mock('window.controllerEditorWidth',{owner,enabled,scale})};`,
   '@/bridge/gameproc':`export const getMouseModeState=async()=>window.mock('mouseMode.get');export const setMouseModePolicy=async mode=>window.mock('mouseMode.setPolicy',{mode});export const setMouseBackend=async backend=>window.mock('mouseMode.setBackend',{backend});`,
@@ -41,8 +41,13 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
   const session='desktop-mouse-fixture';
   const state=()=>({ok:true,mode,backend,on:false,stateKnown:true,controlAllowed:true,ymccAvailable:true,provider:'ymcc',scene:'ymcc',sequence:++sequence});
   window.publishBackendFixture=()=>acceptMouseModeState(state());
+  let power={phase:'ready',known:true,generation:3,suspendSerial:2,observedNotificationSequence:10,publicationRevision:1,inputReady:true,hardwareWritesAllowed:true};
+  window.advancePower=()=>{
+    power={...power,generation:4,suspendSerial:3,observedNotificationSequence:11,publicationRevision:11};
+    window.dispatchEvent(new CustomEvent('fixture:power.lifecycleChanged',{detail:power}));
+  };
   window.sounds=[];window.writes=[];window.widths=[];window.backendCalls=[];window.retryReads=[];window.mock=async(name,args)=>{
-    if(name==='power.lifecycle')return {phase:'ready',known:true,generation:3,suspendSerial:2,observedNotificationSequence:10,publicationRevision:1,inputReady:true,hardwareWritesAllowed:true};
+    if(name==='power.lifecycle')return power;
     if(name==='window.controllerEditorWidth'){window.widths.push(args);return {ok:true};}
     if(window.retryProbe&&['mouseMode.get','mouseMode.profile.get','mouseMode.rules.get'].includes(name)){
       window.retryReads.push(name);
@@ -59,6 +64,9 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
       if(reply){await new Promise(resolve=>{window.releaseProfile=resolve;});window.releaseProfile=null;}
       if(reply==='denied')return {ok:false,error:'Fixture rejected profile save'};
       if(reply==='mismatch')return {ok:true,profile:{...profile,speed:saved.speed},presets};
+      if(reply==='conflict')saved={...saved,preset:2,speed:140};
+      if(JSON.stringify(args.expected)!==JSON.stringify(saved))
+        return {ok:false,reason:'desktop-mouse-profile-conflict',profile:structuredClone(saved)};
       saved=profile;
     }
     if(name.startsWith('mouseMode.profile'))return {ok:true,profile:structuredClone(saved),presets};
@@ -128,7 +136,8 @@ await fs.mkdir(out,{recursive:true});
 let browser;
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  if(!process.argv.includes('--retry-only'))for(const height of [720,800]){
+  const retryOnly=process.argv.includes('--retry-only'),rangesOnly=process.argv.includes('--ranges-only');
+  if(!retryOnly&&!rangesOnly)for(const height of [720,800]){
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];page.on('pageerror',e=>errors.push(e.message));
     await page.goto(`http://127.0.0.1:${server.address().port}`);
@@ -337,7 +346,7 @@ try{
     assert.deepEqual(errors,[]);cases.push({width:1280,height,passed:true,editorOpenCue:openSound,editorBackCue:backSound});await page.close();
   }
   const power=[3,2,10],sound=cue=>[{cue,document:'desktop-mouse-fixture',power}];
-  for(const height of [720,800])for(const [kind,method,label] of [
+  if(!rangesOnly)for(const height of [720,800])for(const [kind,method,label] of [
     ['profile','mouseMode.profile.get','重试'],['rules','mouseMode.rules.get','重新读取'],
   ])for(const scenario of ['A','touch','refused','timeout','stale','hidden','covered','programmatic','muted']){
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
@@ -387,13 +396,101 @@ try{
     retryCases.push({height,kind,scenario,navigation,pending,settled,readCommands:delta});
     await page.close();
   }
+  if(!retryOnly)for(const height of [720,800])for(const retirement of ['back','hidden','power','blur','unconfirmed-save']){
+    const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
+    const errors=[];page.on('pageerror',error=>errors.push(error.message));
+    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    let stamp=power;
+    const pad=action=>page.evaluate(({action,stamp})=>window.pad(action,stamp),{action,stamp});
+    const active=el=>el===document.activeElement;
+    const trigger=page.getByRole('button',{name:'编辑配置',exact:true});
+    await page.waitForFunction(stamp=>JSON.stringify(window.feedbackScope())===JSON.stringify(stamp),power);
+    await trigger.focus();assert.deepEqual(await pad('confirm'),sound('ShowModal'));
+    const modal=page.getByRole('dialog',{name:'编辑 YMCC 鼠标配置'});
+    const save=modal.getByRole('button',{name:'保存配置'});
+    const speed=modal.getByRole('slider',{name:'指针速度'}),deadzone=modal.getByRole('slider',{name:'摇杆死区'});
+    const startSpeed=Number(await speed.inputValue()),startDeadzone=Number(await deadzone.inputValue());
+    await save.focus();assert.deepEqual(await pad('nav-up'),sound('BasicNav'));
+    assert.ok(await deadzone.evaluate(active)||await speed.evaluate(active),'Direction from footer reaches the range row');
+    if(!await speed.evaluate(active))assert.deepEqual(await pad('nav-left'),sound('BasicNav'));
+    assert.ok(await speed.evaluate(active));
+    assert.deepEqual(await pad('confirm'),sound('DefaultOk'));
+    assert.deepEqual(await pad('slider-increase'),sound('SliderUp'));
+    const confirmedSpeed=Number(await speed.inputValue());assert.ok(confirmedSpeed>startSpeed);
+    assert.deepEqual(await pad('confirm'),sound('DefaultOk'));
+    assert.deepEqual(await pad('nav-right'),sound('BasicNav'));assert.ok(await deadzone.evaluate(active));
+    if(retirement!=='unconfirmed-save'){
+      const rect=await deadzone.boundingBox();
+      await page.evaluate(()=>{window.sounds.length=0;});
+      await page.touchscreen.tap(rect.x+rect.width*0.85,rect.y+rect.height*0.5);
+      assert.deepEqual(await page.evaluate(()=>window.sounds),sound('SliderUp'),'Touch range release uses one slider cue');
+    }
+    const confirmedDeadzone=Number(await deadzone.inputValue());
+    assert.ok(retirement==='unconfirmed-save'||confirmedDeadzone>startDeadzone);
+    assert.deepEqual(await page.evaluate(()=>window.writes),[],'Range confirmation only updates the editor draft');
+    assert.deepEqual(await pad('confirm'),sound('DefaultOk'));
+    assert.deepEqual(await pad('slider-decrease'),sound('SliderDown'));
+    const pending=Number(await deadzone.inputValue());assert.ok(pending<confirmedDeadzone);
+    if(retirement==='back')assert.deepEqual(await pad('back'),[]);
+    if(retirement==='hidden')await page.evaluate(()=>{
+      window.dispatchEvent(new Event('ipc:window.hidden'));
+      window.dispatchEvent(new Event('ipc:window.shown'));
+    });
+    if(retirement==='power'){
+      await page.evaluate(()=>window.advancePower());stamp=[4,3,11];
+      await page.waitForFunction(stamp=>JSON.stringify(window.feedbackScope())===JSON.stringify(stamp),stamp);
+    }
+    if(retirement==='blur')await save.focus();
+    if(retirement!=='unconfirmed-save')await deadzone.evaluate(el=>{
+      el.value='12';el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));
+    });
+    const visual=Number(await deadzone.inputValue());
+    // Direct touch can activate Save even while an earlier direction edit is outstanding.
+    if(retirement==='unconfirmed-save')await save.tap();
+    else{await save.focus();await pad('confirm');}
+    await modal.waitFor({state:'detached'});
+    const writes=await page.evaluate(()=>window.writes);assert.equal(writes.length,1);
+    assert.deepEqual(errors,[]);
+    rangeCases.push({height,retirement,confirmedSpeed,confirmedDeadzone,pending,visual,savedSpeed:writes[0].speed,savedDeadzone:writes[0].deadzone});
+    await page.close();
+  }
+  if(!retryOnly)for(const height of [720,800])for(const input of ['A','touch']){
+    const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
+    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    const pad=action=>page.evaluate(({action,stamp})=>window.pad(action,stamp),{action,stamp:power});
+    const trigger=page.getByRole('button',{name:'编辑配置',exact:true});
+    await page.waitForFunction(stamp=>JSON.stringify(window.feedbackScope())===JSON.stringify(stamp),power);
+    await trigger.focus();assert.deepEqual(await pad('confirm'),sound('ShowModal'));
+    const modal=page.getByRole('dialog',{name:'编辑 YMCC 鼠标配置'}),save=modal.getByRole('button',{name:'保存配置'});
+    const speed=modal.getByRole('slider',{name:'指针速度'});
+    await speed.focus();assert.deepEqual(await pad('confirm'),sound('DefaultOk'));
+    assert.deepEqual(await pad('slider-increase'),sound('SliderUp'));
+    assert.deepEqual(await pad('confirm'),sound('DefaultOk'));
+    await page.evaluate(()=>{window.profileReply='conflict';window.sounds.length=0;});
+    if(input==='A'){await save.focus();assert.deepEqual(await pad('confirm'),[]);}else await save.tap();
+    await page.waitForFunction(()=>typeof window.releaseProfile==='function');
+    assert.deepEqual(await page.evaluate(()=>window.sounds),[]);
+    await page.evaluate(()=>window.releaseProfile());
+    await modal.waitFor({state:'detached'});
+    await page.getByRole('alert').filter({hasText:'鼠标配置已更新，本次未保存。'}).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.sounds),[],'Conflict is not success or a user exit');
+    assert.equal(await page.evaluate(()=>window.writes.length),1,'A stale edit never retries itself');
+    await trigger.focus();assert.deepEqual(await pad('confirm'),sound('ShowModal'));
+    assert.equal(await speed.inputValue(),'140','Reopen from the authoritative conflict receipt');
+    conflictCases.push({height,input,writes:1,cues:[],reopenedSpeed:140});
+    await page.close();
+  }
   for(const [file,digest] of [...sources])assert.equal(hash(await fs.readFile(file)),digest,`source changed: ${file}`);
-  await fs.writeFile(path.join(out,'browser-result.json'),JSON.stringify({cases,retryCases,screenshotHashes,jsSha256:hash(js),sources:Object.fromEntries(sources)},null,2));
+  await fs.writeFile(path.join(out,'browser-result.json'),JSON.stringify({cases,retryCases,rangeCases,conflictCases,screenshotHashes,jsSha256:hash(js),sources:Object.fromEntries(sources)},null,2));
   for(const {kind,height,scenario,pending,settled} of retryCases){
     assert.deepEqual(pending,[],`${kind} ${height} ${scenario}: a pending read cannot confirm`);
     assert.deepEqual(settled,['A','touch'].includes(scenario)?sound('DefaultOk'):[],`${kind} ${height} ${scenario}: only an eligible explicit read may confirm`);
   }
-  console.log(`DESKTOP_MOUSE_BROWSER=${cases.length} VIEWPORTS; RETRY_CASES=${retryCases.length}`);
+  for(const {height,retirement,confirmedSpeed,confirmedDeadzone,visual,savedSpeed,savedDeadzone} of rangeCases){
+    if(retirement!=='unconfirmed-save')assert.equal(visual,confirmedDeadzone,`${height} ${retirement}: late input must not change a retired draft`);
+    assert.deepEqual([savedSpeed,savedDeadzone],[confirmedSpeed,confirmedDeadzone],`${height} ${retirement}: save only confirmed values`);
+  }
+  console.log(`DESKTOP_MOUSE_BROWSER=${cases.length} VIEWPORTS; RETRY_CASES=${retryCases.length}; RANGE_CASES=${rangeCases.length}; CONFLICT_CASES=${conflictCases.length}`);
 }finally{
   await browser?.close();
   await new Promise(resolve=>server.close(resolve));

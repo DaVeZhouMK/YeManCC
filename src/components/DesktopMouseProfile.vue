@@ -1,20 +1,23 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import Dropdown from './Dropdown.vue';
 import Slider from './Slider.vue';
 import InlineIcon from './InlineIcon.vue';
-import { desktopMouseProfile, mouseActions, mouseButtons, mousePresetNames, mouseSticks, type DesktopMouseProfile } from '@/bridge/desktopMouseProfile';
+import { desktopMouseProfile, DesktopMouseProfileConflict, mouseActions, mouseButtons, mousePresetNames, mouseSticks, writeDesktopMouseProfile, type DesktopMouseProfile } from '@/bridge/desktopMouseProfile';
 import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
 import { controllerEditorBackgroundHoldKey } from '@/bridge/backgroundPolicy';
+import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
+import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
 
 const props = defineProps<{ disabled?: boolean }>();
 const current = ref<DesktopMouseProfile>();
 const presets = ref<DesktopMouseProfile[]>([]);
 const draft = ref<DesktopMouseProfile>();
+let draftBase: DesktopMouseProfile | undefined;
 const busy = ref(false);
 const error = ref('');
 const profileRoot = ref<HTMLElement>();
@@ -23,7 +26,12 @@ const cancelButton = ref<HTMLElement>();
 const dialog = ref<HTMLElement>();
 const feedback = createPopupKeyFeedback();
 const layer = ref<0|1>(0);
-let sliderDraft: {key:'speed'|'deadzone'; value:number}|undefined;
+type SliderField = 'speed'|'deadzone';
+type SliderDraft = {field:SliderField; input:HTMLInputElement; panel:HTMLElement; profile:DesktopMouseProfile; power:string; value:number};
+const sliderDraft = shallowRef<SliderDraft>();
+const ranges = [{field:'speed',label:'指针速度',min:25,max:250},{field:'deadzone',label:'摇杆死区',min:12,max:45}] as const;
+let stopSliderPower: (() => void) | undefined;
+let stopSliderVisibility: (() => void) | undefined;
 const clone = (p:DesktopMouseProfile) => ({...p,buttons:[...p.buttons],alternate:[...p.alternate]});
 function sameProfile(expected:DesktopMouseProfile,actual:DesktopMouseProfile|undefined){
   return !!actual && (['version','preset','left','right','speed','deadzone'] as const).every(key=>expected[key]===actual[key]) &&
@@ -77,22 +85,28 @@ function retry(event:MouseEvent){
   if(props.disabled||busy.value||current.value)return;
   void refresh(captureKeyFeedbackAction(event));
 }
-async function save(profile:DesktopMouseProfile){
+async function save(profile:DesktopMouseProfile,expected:DesktopMouseProfile){
   if(props.disabled||busy.value||!alive)return false;
   busy.value=true;error.value='';
   try {
-    const reply=await desktopMouseProfile(profile);
+    const reply=await writeDesktopMouseProfile(profile,clone(expected));
     if(!sameProfile(profile,reply.profile))throw Error('鼠标配置回读与本次保存不一致');
     if(!alive)return false;
     current.value=reply.profile;
     return true;
   }
-  catch(e){if(alive)error.value=(e as Error).message;return false;}
+  catch(e){
+    if(alive){
+      if(e instanceof DesktopMouseProfileConflict){current.value=e.profile;if(draft.value)close();}
+      error.value=(e as Error).message;
+    }
+    return false;
+  }
   finally{if(alive)busy.value=false;}
 }
 async function preset(value:string|number,accepted:()=>void){
-  const p=presets.value[Number(value)];
-  if(!p||p.preset===current.value?.preset||!await save(clone(p))||props.disabled)return;
+  const p=presets.value[Number(value)],expected=current.value;
+  if(!p||!expected||p.preset===expected.preset||!await save(clone(p),expected)||props.disabled)return;
   const root=profileRoot.value;
   if(!root?.isConnected)return;
   const modal=topGamepadModal(document);
@@ -101,7 +115,8 @@ async function preset(value:string|number,accepted:()=>void){
 function open(event:MouseEvent){
   if(!current.value||draft.value||props.disabled||busy.value)return;
   const origin=captureKeyFeedbackPopupActivation(event);
-  error.value='';layer.value=0;draft.value=clone(current.value);
+  draftBase=current.value;
+  error.value='';layer.value=0;draft.value=clone(draftBase);
   const opened=draft.value;
   void nextTick(()=>{
     if(!alive||draft.value!==opened)return;
@@ -111,7 +126,7 @@ function open(event:MouseEvent){
 }
 function close(origin:KeyFeedbackScope|null=null){
   feedback.close(origin!==null,origin);
-  draft.value=undefined;sliderDraft=undefined;
+  retireSlider();draft.value=undefined;draftBase=undefined;
   void nextTick(()=>focusGamepadElement(editButton.value));
 }
 function cancel(event:MouseEvent){if(!busy.value)close(captureKeyFeedbackPopupActivation(event));}
@@ -127,19 +142,83 @@ function selectLayer(value:0|1,event:MouseEvent){
   feedbackOnChange(event,'InnerTabs',value,()=>layer.value,()=>{layer.value=value;});
 }
 async function applyDraft(event:MouseEvent){
-  const opened=draft.value;
-  if(!opened||props.disabled||busy.value)return;
+  const opened=draft.value,expected=draftBase;
+  if(!opened||!expected||props.disabled||busy.value)return;
+  retireSlider();
   const profile={...clone(opened),preset:2};
-  if(sameProfile(profile,current.value)){close();return;}
+  if(sameProfile(profile,expected)){close();return;}
   const origin=captureKeyFeedbackPopupActivation(event);
-  if(!await save(profile)||draft.value!==opened)return;
+  if(!await save(profile,expected)||draft.value!==opened)return;
   const panel=dialog.value;
   if(origin&&!props.disabled&&panel?.isConnected&&isControlAvailable(panel)&&topGamepadModal(document)===panel)
     sendKeyFeedback('DefaultOk',panel,origin);
   close();
 }
-function beginSlider(key:'speed'|'deadzone'){if(draft.value)sliderDraft={key,value:draft.value[key]};}
-function cancelSlider(){if(sliderDraft&&draft.value)draft.value[sliderDraft.key]=sliderDraft.value;sliderDraft=undefined;}
+function sliderPower(state=getSharedPowerLifecycle()){
+  if(!isNativeRuntime)return 'browser';
+  return isUiPowerReady(state)?sharedPowerOperationKey(state):undefined;
+}
+function ownsSlider(input:HTMLInputElement){
+  return !props.disabled&&!busy.value&&isUiVisible()&&input.isConnected&&isControlAvailable(input)&&
+    dialog.value?.contains(input)&&topGamepadModal(document)===dialog.value;
+}
+function cancelSlider(){
+  sliderDraft.value=undefined;
+  stopSliderVisibility?.();stopSliderVisibility=undefined;
+  stopSliderPower?.();stopSliderPower=undefined;
+}
+function invalidateSlider(panel:HTMLElement,input:HTMLInputElement){
+  window.dispatchEvent(new CustomEvent('gp:slider-edit-invalidated',{detail:{panel,input}}));
+}
+function retireSlider(){
+  const edit=sliderDraft.value;
+  if(!edit)return;
+  cancelSlider();
+  invalidateSlider(edit.panel,edit.input);
+}
+function beginSlider(field:SliderField,event:Event){
+  const {target:input,currentTarget:panel}=event;
+  if(!(input instanceof HTMLInputElement)||!(panel instanceof HTMLElement))return;
+  if(sliderDraft.value?.input===input)return;
+  retireSlider();
+  const power=sliderPower(),profile=draft.value;
+  if(!power||!profile||!ownsSlider(input)){invalidateSlider(panel,input);return;}
+  const edit={field,input,panel,profile,power,value:profile[field]};
+  sliderDraft.value=edit;
+  const stopVisibility=onUiVisibilityChange(({visible})=>{if(!visible)retireSlider();});
+  if(sliderDraft.value!==edit){stopVisibility();return;}
+  stopSliderVisibility=stopVisibility;
+  if(!isNativeRuntime)return;
+  const stopPower=onSharedPowerLifecycle(state=>{
+    if(sliderDraft.value&&sliderDraft.value.power!==sliderPower(state))retireSlider();
+  },{observeNotificationSequence:true,observeSuspendSerial:true});
+  if(sliderDraft.value===edit)stopSliderPower=stopPower;
+  else stopPower();
+}
+function sliderValue(field:SliderField){
+  const edit=sliderDraft.value;
+  return edit?.field===field?edit.value:draft.value![field];
+}
+function previewSlider(field:SliderField,value:number){
+  const edit=sliderDraft.value;
+  if(edit?.field===field)sliderDraft.value={...edit,value};
+}
+function endSlider(event:Event){
+  const edit=sliderDraft.value;
+  if(edit?.input!==event.target)return;
+  // Slider dispatches the end event before emitting commit, including on an unchanged release.
+  queueMicrotask(()=>{if(sliderDraft.value===edit)cancelSlider();});
+}
+function cancelSliderEvent(event:Event){
+  const edit=sliderDraft.value;
+  if(edit&&(edit.input===event.target||edit.panel===event.target))retireSlider();
+}
+function commitSlider(field:SliderField,value:number){
+  const edit=sliderDraft.value;
+  if(edit?.field!==field)return;
+  cancelSlider();
+  if(value===edit.value&&edit.profile===draft.value&&edit.power===sliderPower()&&ownsSlider(edit.input))edit.profile[field]=value;
+}
 watch(()=>props.disabled,value=>{if(value&&draft.value&&!busy.value)close();});
 watch(()=>!!draft.value,open=>{
   if(open)releaseBackgroundHold=acquireBackgroundHold?.();
@@ -149,6 +228,7 @@ watch(()=>!!draft.value,open=>{
 onMounted(()=>{void refresh();window.addEventListener('ipc:gamepad-back',back);});
 onBeforeUnmount(()=>{
   alive=false;
+  retireSlider();
   feedback.close(false);
   releaseBackgroundHold?.();releaseBackgroundHold=undefined;
   reconcileWidth();
@@ -191,9 +271,10 @@ onBeforeUnmount(()=>{
               </div>
             </section>
           </div>
-          <div class="sliders" data-gp-slider-draft @gp:slider-edit-cancel="cancelSlider">
-            <Slider v-model="draft.speed" label="指针速度" :min="25" :max="250" unit="%" :disabled="busy" @gp:slider-edit-start="beginSlider('speed')" @commit="sliderDraft=undefined" />
-            <Slider v-model="draft.deadzone" label="摇杆死区" :min="12" :max="45" unit="%" :disabled="busy" @gp:slider-edit-start="beginSlider('deadzone')" @commit="sliderDraft=undefined" />
+          <div class="sliders">
+            <Slider v-for="range in ranges" :key="range.field" :model-value="sliderValue(range.field)" :label="range.label" :min="range.min" :max="range.max" unit="%"
+              :disabled="disabled || busy" require-edit-start data-gp-slider-draft @gp:slider-edit-start="beginSlider(range.field,$event)"
+              @gp:slider-edit-cancel="cancelSliderEvent" @gp:slider-edit-end="endSlider" @update:model-value="previewSlider(range.field,$event)" @commit="commitSlider(range.field,$event)" />
           </div>
         </div>
         <footer class="editor-bar"><p v-if="error" class="error" role="alert">{{error}}</p><button class="apply" type="button" :disabled="disabled || busy" data-key-feedback-own-cue @click="applyDraft"><InlineIcon name="check" /> 保存配置</button></footer>

@@ -4,11 +4,30 @@ export interface DesktopMouseProfile {
   version: 1; preset: number; buttons: number[]; alternate: number[];
   left: number; right: number; speed: number; deadzone: number;
 }
-interface ProfileReply { ok: boolean; error?: string; profile: DesktopMouseProfile; presets: DesktopMouseProfile[] }
-export async function desktopMouseProfile(profile?: DesktopMouseProfile): Promise<ProfileReply> {
-  const reply = await invoke<ProfileReply>(profile ? 'mouseMode.profile.set' : 'mouseMode.profile.get', profile ? { profile } : {});
-  if (!reply.ok || !reply.profile || reply.presets?.length !== 2) throw Error(reply.error || '鼠标配置未确认');
+interface ProfileReply { ok: boolean; error?: string; reason?: string; profile: DesktopMouseProfile; presets: DesktopMouseProfile[] }
+export class DesktopMouseProfileConflict extends Error {
+  constructor(readonly profile: DesktopMouseProfile) { super('鼠标配置已更新，本次未保存。'); }
+}
+function validProfile(profile: DesktopMouseProfile | undefined): profile is DesktopMouseProfile {
+  const bounded=(n: number, min: number, max: number)=>Number.isInteger(n)&&n>=min&&n<=max;
+  return profile?.version===1&&bounded(profile.preset,0,2)&&bounded(profile.left,0,3)&&bounded(profile.right,0,3)&&
+    bounded(profile.speed,25,250)&&bounded(profile.deadzone,12,45)&&
+    Array.isArray(profile.buttons)&&profile.buttons.length===16&&profile.buttons.every(action=>bounded(action,0,22))&&
+    Array.isArray(profile.alternate)&&profile.alternate.length===16&&profile.alternate.every(action=>bounded(action,0,21));
+}
+function acceptProfileReply(reply: ProfileReply): ProfileReply {
+  if (reply?.ok !== true || !validProfile(reply.profile) || !Array.isArray(reply.presets) || reply.presets.length !== 2 || !reply.presets.every(validProfile))
+    throw Error(reply?.error || '鼠标配置未确认');
   return reply;
+}
+export async function desktopMouseProfile(signal?: AbortSignal): Promise<ProfileReply> {
+  return acceptProfileReply(await invoke<ProfileReply>('mouseMode.profile.get', {}, { signal }));
+}
+export async function writeDesktopMouseProfile(profile: DesktopMouseProfile, expected: DesktopMouseProfile, signal?: AbortSignal): Promise<ProfileReply> {
+  const reply = await invoke<ProfileReply>('mouseMode.profile.set', { profile, expected }, { signal });
+  if (reply?.ok === false && reply.reason === 'desktop-mouse-profile-conflict' && validProfile(reply.profile))
+    throw new DesktopMouseProfileConflict(reply.profile);
+  return acceptProfileReply(reply);
 }
 
 export const mouseActions = ['不绑定','鼠标左键','鼠标右键','鼠标中键','滚轮向上','滚轮向下','Enter','Backspace','空格','Page Up','Page Down',

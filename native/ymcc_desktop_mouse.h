@@ -25,6 +25,7 @@ inline constexpr std::array<WORD,ActionCount> keys{0,0,0,0,0,0,VK_RETURN,VK_BACK
 struct Profile {
     std::array<int,ButtonCount> buttons{},alternate{};
     int left=Pointer,right=Scroll,speed=100,deadzone=22,preset=0;
+    bool operator==(const Profile&)const=default;
 };
 inline Profile defaults(int preset=0) {
     Profile p;
