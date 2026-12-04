@@ -8,7 +8,8 @@ import { buildEditorPreview } from './controller_shortcut_editor_preview.mjs';
 assert(process.argv[2], 'Specify a fresh output directory');
 const pickerOnly = process.argv.includes('--output-picker');
 const triggerOnly = process.argv.includes('--trigger-timing');
-assert(process.argv.length === 3 || (process.argv.length === 4 && (pickerOnly || triggerOnly)), 'Unknown sequence feedback selection');
+const parametersOnly = process.argv.includes('--action-parameters');
+assert(process.argv.length === 3 || (process.argv.length === 4 && (pickerOnly || triggerOnly || parametersOnly)), 'Unknown sequence feedback selection');
 const out = path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
@@ -43,7 +44,163 @@ try {
   const apply = page.locator('[data-editor-action=apply]');
   const summary = page.locator('.output-summary');
   const key = code => keyboard.locator(`[data-key-code="${code}"]:is(button)`);
-  if (triggerOnly) for (const height of [720, 800]) {
+  if (parametersOnly) for (const height of [720, 800]) {
+    await page.setViewportSize({ width: 1280, height });
+    const field = label => page.locator('.parameter-grid label').filter({ hasText: label }).locator('.dd-trigger');
+    const menu = page.locator('[role=listbox]:not([inert])');
+    const option = name => menu.getByRole('option', { name, exact: true });
+    const management = page.locator('[data-gp-modal="controller-action-management"]');
+    const toggleRule = management.getByRole('switch'), deleteRule = management.locator('.action-delete');
+    const row = page.locator('[data-rule-id="sequence-test"]');
+    const parameterSwitch = page.locator('.parameter-grid [role=switch]');
+    const dirty = () => page.locator('[data-editor-action=discard]').isEnabled();
+    const focused = control => control.evaluate(el => el === document.activeElement);
+    async function load(virtual, layout = 'popover', blocked = false) {
+      await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+      await once.waitFor();
+      await page.evaluate(async ({ virtual, layout, blocked }) => {
+        const p = window.__editorPreview;
+        const r = p.settings.input.buttonMapping.rules.shortcutRules[0];
+        Object.assign(r, virtual ? { actionId: 'input.virtualGamepadToggle', enabled: false, trigger: 'press', params: { preset: blocked ? 'steamdeck' : 'elite', future: 'preserve' } }
+          : { actionId: 'power.tdpAdjust', trigger: 'press', params: { direction: 'up', amount: '1', linearAcceleration: true, future: 'preserve' } });
+        p.setLayout(layout);
+        if (blocked) p.state({ virtualTargetPolicy: { steamDeckSelfOutputBlocked: true } });
+        await p.setCatalog('none');
+      }, { virtual, layout, blocked });
+      await field(virtual ? '开启预设' : '每次调节').waitFor();
+    }
+    for (const input of ['A', 'touch']) {
+      await load(false, input === 'A' ? 'dock' : 'popover');
+      let stored = (await snapshot()).rule;
+      const click = async control => {
+        if (input === 'touch') await control.tap();
+        else {
+          await control.scrollIntoViewIfNeeded();
+          await control.focus();
+          await controller('confirm');
+        }
+      };
+      async function check(label, action, cues, changed) {
+        scenario = `${height}/${input}: ${label}`;
+        await resetCues();
+        await action();
+        await expectCues(...cues);
+        const state = await snapshot();
+        assert.equal(state.writes, 0);
+        assert.equal(state.syncs, 0);
+        assert.deepEqual(state.rule, stored);
+        assert.equal(await dirty(), changed);
+        checks.push(scenario);
+      }
+      const amount = field('每次调节'), direction = field('增加方向');
+      await direction.focus();
+      await check('direction moves to amount with navigation cue only', async () => {
+        await controller('nav-right');
+        assert(await focused(amount));
+      }, ['BasicNav'], false);
+      await check('open parameter menu', () => click(amount), ['DefaultOk'], false);
+      await check('same parameter is not edited', () => click(option('1W')), [], false);
+      await check('reopen parameter', () => click(amount), ['DefaultOk'], false);
+      await check('menu movement reaches new value', async () => {
+        await controller('nav-down');
+        assert(await focused(option('2W')));
+      }, ['BasicNav'], false);
+      await check('B closes parameter without changing it', async () => {
+        await controller('back');
+        assert(await focused(amount));
+      }, ['DefaultOk'], false);
+      await check('open parameter for actual change', () => click(amount), ['DefaultOk'], false);
+      await check('accept amount in draft', async () => {
+        await click(option('2W'));
+        assert.equal(await amount.innerText(), '2W');
+      }, ['DefaultOk'], true);
+      await check('open management', async () => {
+        await click(row);
+        assert(await focused(toggleRule));
+      }, ['ShowModal'], true);
+      await check('covered parameter switch cannot edit', async () => {
+        await parameterSwitch.evaluate(el => el.click());
+        assert.equal(await parameterSwitch.getAttribute('aria-checked'), 'true');
+      }, [], true);
+      await check('management switch and remove cannot run under a later popup', async () => {
+        await management.evaluate(el => {
+          const cover = document.createElement('div');
+          cover.setAttribute('data-gp-modal', 'fixture-cover');
+          cover.style.cssText = 'position:fixed;inset:0;z-index:2147483647';
+          document.body.append(cover);
+          el.querySelector('[role=switch]').click();
+          el.querySelector('.action-delete').click();
+          cover.remove();
+        });
+        assert.equal(await toggleRule.getAttribute('aria-checked'), 'true');
+        assert.equal(await row.count(), 1);
+      }, [], true);
+      await check('disable action in draft', async () => {
+        await click(toggleRule);
+        assert.equal(await toggleRule.getAttribute('aria-checked'), 'false');
+      }, ['ToggleOff'], true);
+      await check('enable action in draft', () => click(toggleRule), ['ToggleOn'], true);
+      await check('return to the original card', async () => {
+        if (input === 'A') await controller('back');
+        else await management.locator('.action-manage-cancel').tap();
+        assert(await focused(row));
+      }, ['HideModal'], true);
+      await check('change boolean parameter in draft', async () => {
+        await click(parameterSwitch);
+        assert.equal(await parameterSwitch.getAttribute('aria-checked'), 'false');
+      }, ['ToggleOff'], true);
+      stored = await page.evaluate(() => {
+        const p = window.__editorPreview, r = p.settings.input.buttonMapping.rules.shortcutRules[0];
+        r.params.amount = '3';
+        p.settings.input.revision++;
+        const save = p.save;
+        p.save = (...args) => { p.attempts = (p.attempts ?? 0) + 1; return save(...args); };
+        return structuredClone(r);
+      });
+      await check('parameter conflict preserves both versions', async () => {
+        await click(apply);
+        await page.locator('.status-bubble').filter({ hasText: '其他页面修改' }).waitFor();
+        assert.equal(await page.evaluate(() => window.__editorPreview.attempts), 1);
+        assert.equal(await amount.innerText(), '2W');
+      }, [], true);
+      await check('reopen action for removal', () => click(row), ['ShowModal'], true);
+      await check('removal is one draft confirmation, not modal close', async () => {
+        await click(deleteRule);
+        await row.waitFor({ state: 'detached' });
+        assert.equal(await management.count(), 0);
+        assert(await focused(page.locator('.new-action')));
+      }, ['DefaultOk'], true);
+
+      await load(true);
+      stored = (await snapshot()).rule;
+      const preset = field('开启预设');
+      await check('open initially available virtual targets', () => click(preset), ['DefaultOk'], false);
+      const steam = option('SteamDeck');
+      await steam.evaluate((el, touch) => el.addEventListener('click', () => {
+        window.__editorPreview.state({ virtualTargetPolicy: { steamDeckSelfOutputBlocked: true } });
+      }, { once: true, capture: touch }), input === 'touch');
+      await check('policy becomes blocked before draft acceptance', () => click(steam), [], false);
+      if (await menu.count()) {
+        await check('cancel menu after the blocked option retires', () => controller('back'), ['DefaultOk'], false);
+      }
+      await check('open revalidated virtual targets', async () => {
+        await click(preset);
+        assert(await menu.getByRole('option', { name: /SteamDeck.*本机不可用/ }).isDisabled());
+      }, ['DefaultOk'], false);
+      await check('valid virtual preset is accepted', () => click(option('PS5')), ['DefaultOk'], true);
+      await check('manage with allowed preset', () => click(row), ['ShowModal'], true);
+      await check('enable action using allowed preset', () => click(toggleRule), ['ToggleOn'], true);
+
+      await load(true, 'popover', true);
+      stored = (await snapshot()).rule;
+      await check('open a saved disabled action with a blocked preset', () => click(row), ['ShowModal'], false);
+      await check('blocked legacy preset cannot be enabled or dirty the draft', async () => {
+        await click(toggleRule);
+        assert.equal(await toggleRule.getAttribute('aria-checked'), 'false');
+        await page.locator('.status-bubble').filter({ hasText: '本机不可用' }).waitFor();
+      }, [], false);
+    }
+  } else if (triggerOnly) for (const height of [720, 800]) {
     await page.setViewportSize({ width: 1280, height });
     const triggers = page.locator('.action-trigger-bubble');
     const trigger = label => triggers.getByRole('button', { name: label, exact: true });

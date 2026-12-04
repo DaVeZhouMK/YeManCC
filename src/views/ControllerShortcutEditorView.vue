@@ -24,7 +24,8 @@ import { windowApi } from '@/bridge/api';
 import { oemKeysGet, setShortcutRecording, getShortcutRecordingState, summonGet, syncSummonShortcutRules, type GamepadSettings } from '@/bridge/yeman';
 import { compareAndSwapInputSettings, loadSettings, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { isControlAvailable } from '@/gamepad/controlScope';
+import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower, createPopupKeyFeedback, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { formatControllerShortcutDisplayInputs } from '@/bridge/controllerOemPresentation';
 import {
   CONTROLLER_BUTTONS,
@@ -220,10 +221,10 @@ const activeAction = computed(() => {
     parameters: action.parameters?.map(parameter => parameter.id === 'preset'
       ? { ...parameter, options: virtualTargetOptions(parameter.options || [], virtualTargetPolicy.value) } : parameter) };
 });
-const keyGridParameter = computed(() => activeAction.value?.parameters?.find((parameter) => parameter.presentation === 'key-grid'));
+const actionParameters = computed(() => activeAction.value?.parameters?.filter(parameter => parameter.presentation !== 'key-grid') || []);
 const validation = computed(() => validateControllerShortcutRules(rulesToValidate(rules.value), oemKeys.value));
 const inputIssue = computed(()=>creationProblem.value || validation.value[0] || '');
-const notice = computed(()=>/失败|异常|已保存|已取消全部|无法|未能|已加入|草稿已保留/.test(status.value)?status.value:'');
+const notice = computed(()=>/失败|异常|已保存|已取消全部|无法|未能|已加入|草稿已保留|本机不可用/.test(status.value)?status.value:'');
 
 // ── 掌机专用键（背部/专用）输入：机型库清单由 native oem.keys.get 提供 ──
 const oemKeys = ref<OemKeysSnapshot>(OEM_EMPTY_SNAPSHOT);
@@ -471,9 +472,34 @@ function focusRuleCard(id: string): void {
   const card = Array.from(root?.querySelectorAll<HTMLElement>('.rule-row') || []).find(el => el.dataset.ruleId === id);
   focusGamepadElement(card || root?.querySelector<HTMLElement>('.new-action:not(:disabled)') || null);
 }
+function openActionManagement(id: string, event: MouseEvent): void {
+  if (!canEditDraft() || !(event.currentTarget instanceof HTMLElement) || !isControlAvailable(event.currentTarget)) return;
+  if (id === newDraft.value?.id) {
+    if (id === activeId.value) return;
+    const confirm = captureKeyFeedbackAction(event);
+    selectRule(id);
+    if (id === activeId.value) confirm?.();
+    return;
+  }
+  selectRule(id, true, captureKeyFeedbackPopupActivation(event));
+}
+function canManageRule(id: string): boolean {
+  return managementId.value === id && activeRule.value?.id === id && !triggerDisabled.value &&
+    !closing.value && ownsFeedbackLayer(managementPanel());
+}
+function commitRuleEnabled(id: string, enabled: boolean, accepted: () => void): void {
+  const rule = activeRule.value;
+  if (!rule || !canManageRule(id) || enabled === rule.enabled) return;
+  if (enabled && rule.actionId === 'input.virtualGamepadToggle') {
+    const blocked = virtualTargetSelectionError(rule.params.preset ?? 'steamdeck', currentVirtualTargetPolicy());
+    if (blocked) { status.value = '本机不可用：' + blocked; return; }
+  }
+  updateRule({ enabled });
+  accepted();
+}
 function closeActionManagement(origin: KeyFeedbackScope | null): void {
   const owner = managementId.value;
-  if (!owner || busy.value || recordingBusy.value || !ownsFeedbackLayer(managementPanel())) return;
+  if (!owner || !canManageRule(owner)) return;
   managementFeedback.close(true, origin);
   managementId.value = '';
   void nextTick(() => { if (!managementId.value) focusRuleCard(owner); });
@@ -615,19 +641,51 @@ async function updateTiming(key: 'holdMs' | 'doubleWindowMs' | 'intervalMs', val
   }
   accepted();
 }
-function updateParameter(id: string, value: string | number | boolean): void {
+function canEditParameter(): boolean {
+  return !outputPickerOpen.value && (!creating.value || newStep.value === 'output' || newStep.value === 'finish') && canEditDraft();
+}
+function updateParameter(id: string, value: string | number | boolean): boolean {
   const current = activeRule.value;
-  if (!current) return;
+  const parameter = actionParameters.value.find(param => param.id === id);
+  if (!current || !parameter) return false;
+  const previous = current.params[id] ?? parameter.default;
+  if (parameter.type === 'select') {
+    if (typeof value !== 'string' || !parameter.options?.some(option => option.value === value) || value === String(previous)) return false;
+  } else if (parameter.type === 'boolean') {
+    if (typeof value !== 'boolean' || value === Boolean(previous)) return false;
+  } else if (typeof value !== 'number' || !Number.isFinite(value) || value === Number(previous) ||
+             value < (parameter.min ?? -Infinity) || value > (parameter.max ?? Infinity)) return false;
   if (current.actionId === 'input.virtualGamepadToggle' && id === 'preset') {
     const blocked = virtualTargetSelectionError(value, currentVirtualTargetPolicy());
-    if (blocked) { status.value = blocked; return; }
+    if (blocked) { status.value = '本机不可用：' + blocked; return false; }
   }
   updateRule({ params: { ...current.params, [id]: value } });
+  return true;
 }
-function toggleParameter(event: MouseEvent, id: string, fallback: unknown): void {
-  if (busy.value || closing.value || recording.value || recordingBusy.value || !activeRule.value) return;
-  const read = () => Boolean(activeRule.value?.params[id] ?? fallback);
-  feedbackOnChange(event, 'switch', !read(), read, () => updateParameter(id, !read()));
+async function chooseParameter(id: string, value: string | number, accepted: () => void): Promise<void> {
+  const rule = activeRule.value;
+  if (!rule || triggerDisabled.value || closing.value || editorDisposed) return;
+  // Do not mistake the dropdown's old DOM for a different open menu.
+  await nextTick();
+  if (rule === activeRule.value && canEditParameter() && updateParameter(id, value)) accepted();
+}
+function toggleParameter(event: MouseEvent, id: string, fallback: boolean | string | number): void {
+  const target = event.currentTarget;
+  const rule = activeRule.value;
+  if (!rule || !canEditParameter() || !(target instanceof HTMLElement) || !isControlAvailable(target)) return;
+  const value = !Boolean(rule.params[id] ?? fallback);
+  const confirm = captureKeyFeedbackAction(event, value ? 'ToggleOn' : 'ToggleOff');
+  if (updateParameter(id, value)) confirm?.();
+}
+function changeNumericParameter(id: string, event: Event): void {
+  const target = event.currentTarget as HTMLInputElement;
+  const previous = Number(activeRule.value?.params[id] ?? actionParameters.value.find(param => param.id === id)?.default);
+  const value = target.valueAsNumber;
+  if (!canEditParameter() || !isControlAvailable(target) || !target.validity.valid || !updateParameter(id, value)) {
+    target.value = String(previous);
+    return;
+  }
+  if (event.isTrusted) sendKeyFeedback('DefaultOk', target, captureKeyFeedbackPower());
 }
 function canEditDraft(allowRecording = false): boolean {
   return !closing.value && !busy.value && (allowRecording || !recording.value) && !recordingBusy.value && ownsFeedbackLayer(overlayEl.value);
@@ -674,14 +732,21 @@ function continueToOutputStep(): boolean {
   return true;
 }
 
-function removeRule(): void {
+function removeRule(id: string, event: MouseEvent): void {
   const current = activeRule.value;
-  if (!current || current.id===newDraft.value?.id) return;
+  const target = event.currentTarget;
+  if (!current || !canManageRule(id) || id === newDraft.value?.id || !(target instanceof HTMLElement) || !isControlAvailable(target)) return;
+  const confirm = captureKeyFeedbackAction(event);
+  const focused = document.activeElement;
   const index = visibleRules.value.findIndex((rule) => rule.id === current.id);
   rules.value = rules.value.filter((rule) => rule.id !== current.id);
   selectRule(visibleRules.value[Math.max(0, index - 1)]?.id || '');
   touch();
-  void nextTick(() => focusRuleCard(activeId.value));
+  confirm?.();
+  const next = activeId.value;
+  void nextTick(() => {
+    if (activeId.value === next && canEditDraft() && (document.activeElement === document.body || document.activeElement === focused)) focusRuleCard(next);
+  });
 }
 function restoreNativeDefaults(event: MouseEvent): void {
   if (busy.value || closing.value || recording.value || recordingBusy.value) return;
@@ -1235,12 +1300,14 @@ onBeforeUnmount(() => {
               <div v-if="!visibleRules.length" class="empty"><p>尚无动作</p></div>
               <div v-else class="rule-list">
                 <div v-for="(rule, index) in pagedRules" :key="rule.id" class="rule-item" :class="{ selected: activeId === rule.id, managing: managementId === rule.id, 'menu-above': index >= pagedRules.length - 2, creating: rule.id===newDraft?.id }">
-                  <button type="button" class="rule-row" :data-rule-id="rule.id" :class="{ active: activeId === rule.id, disabled: !rule.enabled, creating: rule.id===newDraft?.id }" :disabled="busy || recording || recordingBusy" :aria-expanded="managementId === rule.id" @mouseenter="previewFocus.enter(rule.id)" @mouseleave="previewFocus.leave(rule.id)" @focus="previewFocus.focus(rule.id)" @blur="previewFocus.blur(rule.id)" data-key-feedback-own-cue @click="selectRule(rule.id, true, captureKeyFeedbackPopupActivation($event))">
+                  <button type="button" class="rule-row" :data-rule-id="rule.id" :class="{ active: activeId === rule.id, disabled: !rule.enabled, creating: rule.id===newDraft?.id }" :disabled="busy || recording || recordingBusy" :aria-expanded="managementId === rule.id" @mouseenter="previewFocus.enter(rule.id)" @mouseleave="previewFocus.leave(rule.id)" @focus="previewFocus.focus(rule.id)" @blur="previewFocus.blur(rule.id)" data-key-feedback-own-cue @click="openActionManagement(rule.id, $event)">
                     <span class="rule-copy"><b><template v-if="rule.id===newDraft?.id"><i class="creation-dot" aria-hidden="true"/>正在新建</template><template v-else>{{ outputLabel(rule) }}</template></b><span class="rule-metadata"><small>{{ rule.id===newDraft?.id ? (rule.inputs.length ? '已录制输入 · 等待完成' : '先录制输入') : formatInputs(rule.inputs) || '未录入输入' }}</small><span v-if="rule.id!==newDraft?.id" class="rule-state" :class="{ enabled: rule.enabled }"><i aria-hidden="true" />{{ rule.enabled ? '已启用' : '已停用' }}</span></span></span>
                   </button>
                   <div v-if="managementId === rule.id && rule.id!==newDraft?.id && layoutVariant !== 'dock'" class="rule-context" data-gp-modal="controller-action-management" data-gp-scope="controller-action-management" data-gp-spatial="nearest" role="group" :aria-label="`${outputLabel(rule)}的动作操作`" @keydown="managementKeydown" :class="{ 'rule-context-popover': layoutVariant === 'popover' }">
                     <span v-if="layoutVariant === 'popover'" class="rule-context-title">{{ actionById(rule.actionId)?.label || '动作操作' }}</span>
-                    <ControllerActionControls :name="actionById(rule.actionId)?.label || '当前动作'" :enabled="rule.enabled" :disabled="busy || recording || recordingBusy" @toggle="updateRule({ enabled: !rule.enabled })" @remove="removeRule" @cancel="closeActionManagement(captureKeyFeedbackPopupActivation($event))" />
+                    <ControllerActionControls :name="actionById(rule.actionId)?.label || '当前动作'" :enabled="rule.enabled" :disabled="triggerDisabled"
+                      :commit-toggle="(enabled, accepted) => commitRuleEnabled(rule.id, enabled, accepted)"
+                      @remove="removeRule(rule.id, $event)" @cancel="closeActionManagement(captureKeyFeedbackPopupActivation($event))" />
                   </div>
                 </div>
               </div>
@@ -1248,7 +1315,9 @@ onBeforeUnmount(() => {
                 <div v-if="layoutVariant === 'dock'" class="action-management-dock" :class="{ open: managementId && activeRule }" :data-gp-modal="managementId && activeRule ? 'controller-action-management' : undefined" :data-gp-scope="managementId && activeRule ? 'controller-action-management' : undefined" data-gp-spatial="nearest" @keydown="managementKeydown">
                   <template v-if="managementId && activeRule">
                     <span class="rule-context-title">{{ activeAction?.label || '当前动作' }}</span>
-                    <ControllerActionControls :name="activeAction?.label || '当前动作'" :enabled="activeRule.enabled" :disabled="busy || recording || recordingBusy" @toggle="updateRule({ enabled: !activeRule.enabled })" @remove="removeRule" @cancel="closeActionManagement(captureKeyFeedbackPopupActivation($event))" />
+                    <ControllerActionControls :key="activeRule.id" :name="activeAction?.label || '当前动作'" :enabled="activeRule.enabled" :disabled="triggerDisabled"
+                      :commit-toggle="(enabled, accepted) => commitRuleEnabled(activeRule.id, enabled, accepted)"
+                      @remove="removeRule(activeRule.id, $event)" @cancel="closeActionManagement(captureKeyFeedbackPopupActivation($event))" />
                   </template>
                   <span v-else class="action-management-hint">选择卡片管理动作</span>
                 </div>
@@ -1292,7 +1361,23 @@ onBeforeUnmount(() => {
                 </div></div>
               </div>
               <div v-show="!creating || newStep==='output' || newStep==='finish'" class="editor-bubble output-bubble"><ControllerOutputAction :summary-label="outputLabel(activeRule)" :variant="outputActionVariant" :unselected="creating && !newOutputChosen" :rule="activeRule" :disabled="busy || recording || recordingBusy" @action="choosePickerAction" @keyboard="chooseKeyboardOutput" @sequence="chooseKeyboardSequence" @open="outputPickerOpen = $event">
-              <div v-if="activeAction?.parameters?.some(p => p.presentation !== 'key-grid')" class="editor-bubble"><span class="field-label">动作参数</span><details v-if="activeAction.description" class="output-help"><summary>功能说明</summary><p class="field-hint">{{ activeAction.description }}</p></details><div class="parameter-grid" :class="{ 'keyboard-key-grid': keyGridParameter }" :style="keyGridParameter ? { '--key-grid-columns': keyGridParameter.gridColumns || 6 } : undefined"><template v-for="parameter in (activeAction?.parameters || []).filter(p => p.presentation !== 'key-grid')" :key="parameter.id"><template v-if="parameter.presentation === 'key-grid'"><button v-for="option in parameter.options || []" :key="option.value" class="keyboard-key-action" :class="{ active: String(activeRule.params[parameter.id] ?? parameter.default) === option.value }" type="button" :disabled="busy || recording" @click="updateParameter(parameter.id, option.value)">{{ option.label }}</button></template><label v-else-if="parameter.type !== 'boolean'"><span>{{ parameter.label }}</span><Dropdown :teleport-to="teleportTo" v-if="parameter.type === 'select'" :model-value="String(activeRule.params[parameter.id] ?? parameter.default)" :options="parameter.options || []" color="accent" :disabled="busy || recording" @update:model-value="updateParameter(parameter.id, $event)" /><input v-else type="number" :min="parameter.min" :max="parameter.max" :step="parameter.step || 1" :value="Number(activeRule.params[parameter.id] ?? parameter.default)" :disabled="busy || recording" @change="updateParameter(parameter.id, Number(($event.target as HTMLInputElement).value))"></label><label v-else class="parameter-toggle-field"><span>{{ parameter.label }}</span><button class="parameter-toggle-action" :class="{ active: Boolean(activeRule.params[parameter.id] ?? parameter.default) }" type="button" :disabled="busy || recording" role="switch" :aria-checked="Boolean(activeRule.params[parameter.id] ?? parameter.default)" data-key-feedback-own-cue @click="toggleParameter($event, parameter.id, parameter.default)">{{ parameter.label }}{{ Boolean(activeRule.params[parameter.id] ?? parameter.default) ? '已开启' : '已关闭' }}</button></label></template></div></div>
+                <div v-if="actionParameters.length" :key="activeRule.id + ':' + activeRule.actionId" class="editor-bubble">
+                  <span class="field-label">动作参数</span>
+                  <details v-if="activeAction?.description" class="output-help"><summary>功能说明</summary><p class="field-hint">{{ activeAction.description }}</p></details>
+                  <div class="parameter-grid">
+                    <label v-for="parameter in actionParameters" :key="parameter.id" :class="{ 'parameter-toggle-field': parameter.type === 'boolean' }">
+                      <span>{{ parameter.label }}</span>
+                      <Dropdown v-if="parameter.type === 'select'" :teleport-to="teleportTo" :model-value="String(activeRule.params[parameter.id] ?? parameter.default)"
+                        :options="parameter.options || []" color="accent" :disabled="triggerDisabled"
+                        :commit="(value, accepted) => chooseParameter(parameter.id, value, accepted)" />
+                      <input v-else-if="parameter.type === 'number'" type="number" :min="parameter.min" :max="parameter.max" :step="parameter.step || 1"
+                        :value="Number(activeRule.params[parameter.id] ?? parameter.default)" :disabled="triggerDisabled" @change="changeNumericParameter(parameter.id, $event)">
+                      <button v-else class="parameter-toggle-action" :class="{ active: Boolean(activeRule.params[parameter.id] ?? parameter.default) }"
+                        type="button" :disabled="triggerDisabled" role="switch" :aria-checked="Boolean(activeRule.params[parameter.id] ?? parameter.default)"
+                        data-key-feedback-own-cue @click="toggleParameter($event, parameter.id, parameter.default)">{{ parameter.label }}{{ Boolean(activeRule.params[parameter.id] ?? parameter.default) ? '已开启' : '已关闭' }}</button>
+                    </label>
+                  </div>
+                </div>
               </ControllerOutputAction></div>
 
               <div v-if="creating && !recording" class="creation-controls">
